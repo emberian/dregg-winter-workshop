@@ -10,7 +10,7 @@ const buyer = 0,
 const fund: Step = {
   from: buyer,
   to: ledger,
-  label: "Reserve 10 units",
+  label: "Funding reserve",
   body: "The buyer sets aside 10 of the 140 quote units left after a local auction. Each group of 24 checked calculations pays 2 units.",
   facts: [
     ["Immediate change", "130"],
@@ -22,7 +22,7 @@ const fund: Step = {
 const firstGroup: Step = {
   from: buyer,
   to: worker,
-  label: "Send the first voucher",
+  label: "First voucher",
   body: "The worker runs matrix calculations on encrypted inputs. The buyer checks each signed receipt and answer before decryption, then sends a voucher authorizing payment.",
   facts: [
     ["Answers checked", "24"],
@@ -32,17 +32,19 @@ const firstGroup: Step = {
 
 export const inference: Flow = {
   id: "inference",
-  title: "Who gets paid for one token?",
-  intro:
-    "A buyer uses auction change to pay for encrypted inference with Ternary Bonsai 2B. A worker helps predict the period after “Paris”. Every 24 checks earn a voucher worth 2 units, up to 8 for all 96. What if the buyer leaves?",
-  environment: "15 Dec 2026 · Local ledger · Vulkan worker · Everyday80",
+  title: "Paid inference",
+  platform: "Bonsai 2B · Local fixture",
+  method: "PayWord",
+  chapter: [21, "ch-purchase"],
+  links: [["Buy inference", "buy"], ["Projection", "lab/roles/projection"], ["Auction proceeds", "protocol/market/fill"]],
+  environment: "15 Dec 2026 · Local ledger fixture · Bonsai 2B · Vulkan worker · Everyday80",
   actors: ["Buyer", "Worker", "Supervisor", "Ledger"],
   runs: [
     {
       id: "full",
-      name: "Finish the job",
+      name: "Completed job",
       outcome:
-        "The buyer gets the period. Four vouchers pay the worker 8 units, even after eight lost replies.",
+        "Bonsai 2B produced “Paris.” Four vouchers paid the worker 8 units despite eight lost replies.",
       metrics: [
         ["Worker earns", "8 units"],
         ["Buyer keeps", "132 units"],
@@ -53,7 +55,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: buyer,
-          label: "Start with the prompt",
+          label: "Local prompt",
           body: "The buyer checks the model file and runs “The capital of France is” locally. The model selects “Paris” before the worker answers a single request.",
           facts: [
             ["Prompt", "5 tokens"],
@@ -64,7 +66,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: worker,
-          label: "Send encrypted inputs",
+          label: "Encrypted requests",
           body: "The buyer and worker prepare 96 matrices for the next token. The worker sees the model weights, request sizes and timing while the inputs to each calculation stay encrypted.",
           facts: [
             ["Setup with cache", "40.390 s"],
@@ -75,7 +77,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: worker,
-          label: "Pay in four groups",
+          label: "Four voucher groups",
           body: "The buyer verifies each signed receipt and tests the encrypted answer against the model weights before decryption. Every 24 answers, a voucher authorizes the total earned so far.",
           facts: [
             ["Receipts checked", "96"],
@@ -86,7 +88,7 @@ export const inference: Flow = {
         {
           from: supervisor,
           to: buyer,
-          label: "Confirm each voucher once",
+          label: "Voucher acknowledgments",
           body: "The test drops two replies to each voucher after the worker saves it. The buyer retries with identical copies until the supervisor confirms delivery, so the total stays the same.",
           facts: [
             ["Lost replies", "8"],
@@ -97,7 +99,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: buyer,
-          label: "Choose the period",
+          label: "Token selection",
           body: "The buyer selects the period locally. Both tokens and the calculation history match a separate run on the buyer’s CPU.",
           facts: [
             ["Token ID", "13"],
@@ -108,7 +110,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: ledger,
-          label: "Collect once",
+          label: "Worker claim",
           body: "A fresh worker process proves the split using its last voucher. The ledger rejects a second claim and the buyer’s wallet shows the unused 2 units alongside the 130 in change.",
           facts: [
             ["Claim package", "270,697 B"],
@@ -124,7 +126,7 @@ export const inference: Flow = {
     },
     {
       id: "resume",
-      name: "Restart halfway",
+      name: "Restart after 48 checks",
       outcome: "Both processes restart after a lost reply. The worker finishes the job and earns 8 units once.",
       metrics: [
         ["Worker earns", "8 units"],
@@ -137,7 +139,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: buyer,
-          label: "Lose the reply to voucher 2",
+          label: "Lost reply on voucher 2",
           body: "The worker saves the second voucher, but the buyer disconnects before it hears back. The buyer and worker processes both stop.",
           facts: [
             ["Answers checked", "48"],
@@ -148,7 +150,7 @@ export const inference: Flow = {
         {
           from: supervisor,
           to: worker,
-          label: "Match the two records",
+          label: "Voucher reconciliation",
           body: "The supervisor stays online and verifies that the funds are still reserved. The worker’s voucher matches the buyer’s copy byte for byte, so work can resume at request 49.",
           facts: [
             ["Matching record", "108 B"],
@@ -158,7 +160,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: buyer,
-          label: "Rebuild the first half",
+          label: "Local replay",
           body: "The restarted buyer registers only the remaining matrices with the worker. It uses the same prompt and model to rebuild the first 48 results locally without paying twice.",
           facts: [
             ["Second setup", "20.60 s"],
@@ -169,7 +171,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: worker,
-          label: "Finish the second half",
+          label: "Remaining requests",
           body: "The buyer sends fresh encrypted requests, checks the last 48 answers and sends two more vouchers. The final token and calculation history match the local run.",
           facts: [
             ["Resumed step", "4.72 s"],
@@ -179,7 +181,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: ledger,
-          label: "Claim all four groups",
+          label: "Worker claim",
           body: "The worker’s last voucher covers both sessions. The ledger closes the original reservation once and returns the remaining 2 units to the buyer.",
           facts: [
             ["Voucher total", "8 units"],
@@ -194,9 +196,9 @@ export const inference: Flow = {
     },
     {
       id: "endwithhold",
-      name: "Withhold the last voucher",
+      name: "Final voucher withheld",
       outcome:
-        "The buyer gets the same period. The worker completes every calculation but collects only 6 units.",
+        "The buyer recovered the final token. The worker completed all 96 calculations and collected 6 units.",
       metrics: [
         ["Worker earns", "6 units"],
         ["Buyer keeps", "134 units"],
@@ -208,7 +210,7 @@ export const inference: Flow = {
         {
           from: supervisor,
           to: worker,
-          label: "Unlock the last group",
+          label: "Final group authorization",
           body: "The buyer sends two more vouchers. Once the worker saves the third, the supervisor allows it to answer the final 24 requests.",
           facts: [
             ["Answers checked", "72"],
@@ -218,7 +220,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: buyer,
-          label: "Deliver the final answers",
+          label: "Last 24 responses",
           body: "The buyer checks all 96 answers, withholds voucher four and selects the period locally. The worker has no further requests to refuse.",
           facts: [
             ["Token ID", "13"],
@@ -228,7 +230,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: ledger,
-          label: "Collect for three groups",
+          label: "Partial payout",
           body: "The ledger accepts the worker’s claim for 6 units and returns 4 to the buyer. The signed calculation receipts cannot authorize the missing payment.",
           facts: [
             ["Last voucher", "3"],
@@ -243,9 +245,9 @@ export const inference: Flow = {
     },
     {
       id: "stranded",
-      name: "Buyer disappears",
+      name: "Buyer disconnect",
       outcome:
-        "The buyer saves a second voucher but leaves before sending it. The worker collects for one group.",
+        "Only the first voucher reached the worker. The second remained in the buyer’s outbox.",
       metrics: [
         ["Worker earns", "2 units"],
         ["Buyer keeps", "138 units"],
@@ -257,7 +259,7 @@ export const inference: Flow = {
         {
           from: buyer,
           to: buyer,
-          label: "Stop before delivery",
+          label: "Buyer disconnect",
           body: "After 48 checked answers the buyer writes a second voucher to its outbox. The buyer process exits before it sends those bytes to the worker.",
           facts: [
             ["Saved by buyer", "4 units"],
@@ -267,7 +269,7 @@ export const inference: Flow = {
         {
           from: supervisor,
           to: worker,
-          label: "Check what arrived",
+          label: "Delivered vouchers",
           body: "The supervisor cannot use the buyer’s outbox in this test. It verifies the first voucher in the worker’s mailbox and ends the session.",
           facts: [
             ["Last delivery", "Voucher 1"],
@@ -277,7 +279,7 @@ export const inference: Flow = {
         {
           from: worker,
           to: ledger,
-          label: "Claim the first group",
+          label: "Worker claim",
           body: "A new worker process proves its claim from the first voucher. The worker receives 2 units and the buyer recovers the other 8 from the reserve.",
           facts: [
             ["Proof", "261,578 B"],

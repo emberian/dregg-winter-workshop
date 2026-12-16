@@ -9,7 +9,7 @@ const payer = 0,
 const reserve: Step = {
   from: payer,
   to: escrow,
-  label: "Reserve 5 SOL",
+  label: "SOL reservation",
   body: "The payer checked the named recipient, ETH vault and minimum payment. The recipient’s browser checked the funded order and closed before delivery.",
   facts: [
     ["Reserved", "5 SOL"],
@@ -20,10 +20,12 @@ const reserve: Step = {
 
 export const interchain: Flow = {
   id: "interchain",
-  title: "Pay across Solana and Ethereum",
-  intro:
-    "A solver delivers one currency to claim another held in escrow. The SOL → ETH tests try two outcomes for one funded order. Each ETH → SOL test starts a new purchase.",
-  environment: "15 Dec 2026 · Local Osaka Anvil · Signed LiteSVM transactions · Chrome with test credentials",
+  title: "Cross-chain payment",
+  platform: "LiteSVM + Osaka · Local fixture",
+  method: "History verifier",
+  chapter: [20, "ch-foreign"],
+  links: [["Ethereum invoices", "ethereum"]],
+  environment: "15 Dec 2026 · Local fixture · Osaka Anvil · Signed LiteSVM transactions · Chrome with test credentials",
   actors: ["Payer", "Escrow", "Solver", "Recipient"],
   runs: [
     {
@@ -40,7 +42,7 @@ export const interchain: Flow = {
         {
           from: solver,
           to: recipient,
-          label: "Deliver 100 wei",
+          label: "Recipient deposit",
           body: "The solver deposited 100 wei for the recipient in an ETH vault alongside five earlier deposits. The next block published a record of the updated vault.",
           facts: [
             ["Order minimum", "99 wei"],
@@ -51,7 +53,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: escrow,
-          label: "Check the earlier payment",
+          label: "Payment verification",
           body: "Starting from a trusted Ethereum checkpoint, the Solana program traced 64 blocks back to publication. It checked the deposit and publication receipts for this order.",
           facts: [
             ["Blocks traced", "64"],
@@ -62,7 +64,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: solver,
-          label: "Release the reserved SOL",
+          label: "Solver payout",
           body: "The reservation paid the solver once and kept the data needed to recover the ETH deposit. Resubmitting all the evidence could not move the money again.",
           facts: [
             ["Solver received", "5 SOL"],
@@ -73,7 +75,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: recipient,
-          label: "Reopen the same wallet",
+          label: "Wallet recovery",
           body: "A fresh browser used the original wallet key and order to check the recovery data from Solana. It found the recipient’s deposit without reading Ethereum history.",
           facts: [
             ["Recovery data", "1,588 bytes"],
@@ -84,7 +86,7 @@ export const interchain: Flow = {
         {
           from: recipient,
           to: recipient,
-          label: "Withdraw the ETH",
+          label: "ETH withdrawal",
           body: "The recipient proved ownership and withdrew the full deposit from the original vault. The five unrelated deposits stayed in place.",
           facts: [
             ["Vault before", "115 wei"],
@@ -112,7 +114,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: escrow,
-          label: "Wait for evidence",
+          label: "Order expiry",
           body: "In this separate history the order expired without a deposit. Passing the deadline on Solana left the money locked.",
           facts: [
             ["Still reserved", "5 SOL"],
@@ -122,7 +124,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: escrow,
-          label: "Prove the order went unpaid",
+          label: "Proof of absence",
           body: "The program followed 64 blocks back from this history’s trusted checkpoint. It checked the ETH vault’s records after expiry and proved the entry for this order was absent.",
           facts: [
             ["Blocks traced", "64"],
@@ -133,7 +135,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: payer,
-          label: "Return the principal",
+          label: "Principal returned",
           body: "Solana returned the full reserved amount to the payer. The reservation kept its account rent and could pay no one else.",
           facts: [
             ["Payer received", "5 SOL"],
@@ -161,7 +163,7 @@ export const interchain: Flow = {
         {
           from: recipient,
           to: payer,
-          label: "Issue a SOL invoice",
+          label: "SOL invoice",
           body: "The recipient created an invoice in Chrome. A separate billing service signed it and sent it encrypted to the payer.",
           facts: [
             ["Deposit", "0.05 SOL"],
@@ -172,7 +174,7 @@ export const interchain: Flow = {
         {
           from: payer,
           to: escrow,
-          label: "Fund the order in ETH",
+          label: "ETH escrow funding",
           body: "The payer approved the destination and price, then closed the wallet before the funding receipt arrived. A fresh process checked the encrypted order against the escrow.",
           facts: [
             ["Escrow", "0.00125 ETH"],
@@ -183,7 +185,7 @@ export const interchain: Flow = {
         {
           from: solver,
           to: recipient,
-          label: "Replace the first solver",
+          label: "Standby solver",
           body: "The first solver disappeared. A standby checked the funded order and paid the recipient’s invoice on Solana, also covering account rent and a signature.",
           facts: [
             ["Deposit", "50M lamports"],
@@ -193,7 +195,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: solver,
-          label: "Pay the solver who delivered",
+          label: "Solver payout",
           body: "A relay showed the Solana payment under a trusted bank checkpoint. Ethereum released the escrow to the standby named in that payment.",
           facts: [
             ["Standby", "0.00125 ETH"],
@@ -203,7 +205,7 @@ export const interchain: Flow = {
         {
           from: recipient,
           to: recipient,
-          label: "Withdraw and spend",
+          label: "Withdrawal and transfer",
           body: "After browser storage was cleared, Chrome found the same virtual passkey. The recipient withdrew 48 million lamports after fees and signed a separate transfer.",
           facts: [
             ["Withdrawal fee", "2M lamports"],
@@ -231,7 +233,7 @@ export const interchain: Flow = {
         {
           from: payer,
           to: escrow,
-          label: "Fund a new invoice",
+          label: "Invoice funding",
           body: "The payer locked ETH for a different SOL invoice. The wallet closed without the funding receipt and recovered the order from its encrypted records.",
           facts: [
             ["Escrow", "0.00125 ETH"],
@@ -241,7 +243,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: escrow,
-          label: "Request the refund",
+          label: "Refund request",
           body: "A caller paid to record expiry on Solana. A relay proved that outcome to the ETH contract, which started a waiting period.",
           facts: [
             ["Expiry caller paid", "1,168,320 lamports"],
@@ -251,7 +253,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: escrow,
-          label: "Finalize after the deadline",
+          label: "Finalization",
           body: "After the waiting period the vault released the ETH to an intermediate contract. The payer’s balance had still not changed.",
           facts: [
             ["Awaiting collection", "0.00125 ETH"],
@@ -261,7 +263,7 @@ export const interchain: Flow = {
         {
           from: escrow,
           to: payer,
-          label: "Collect the refund",
+          label: "Refund collection",
           body: "The reopened wallet identified the uncollected refund and prepared the exact call. A relay submitted it and the payer received the escrow amount.",
           facts: [
             ["Payer received", "0.00125 ETH"],
@@ -271,7 +273,7 @@ export const interchain: Flow = {
         {
           from: payer,
           to: escrow,
-          label: "Check after a lost reply",
+          label: "Lost reply recovery",
           body: "The final reply was dropped. A fresh process read the same order and confirmed the refund without issuing another payment.",
           facts: [
             ["Recovered status", "Refunded"],

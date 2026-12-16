@@ -417,19 +417,53 @@ When `mode` is `"worker_sealed"` (exit-hop relay delivery), also supply `"tick_i
 }
 ```
 
-## Developer protocol lab: `/v1/lab/*`
+## Protocol lab
 
-Routes that run the named constructions on demand and report what they returned (digests, sizes, verdicts, refusal reasons, timings). The web app shows them in a hidden workbench (`#lab`, `?lab=1`, `Ctrl+Shift+L`, or the footer `π`). State lives apart from the daemon's ledger state; at most two lab requests run at once and the rest get `429`. Bodies are JSON objects (an empty body is `{}`), at most 64 KiB. Every object response carries `route` and `total_ms`. Unknown actions, modes, tactics or traps are `400`; a refusal by the construction is a normal `200` with `accepted: false` and `refusal` unless noted. `GET /v1/lab/catalog` lists the routes.
+Open **Lab** in the app, use `#lab` or `?lab=1`, or press Ctrl+Shift+L.
+Opening a tool does not send a request. Switching between tools keeps inputs
+and results in the current page. Reloading clears those inputs and results.
+Changes on the daemon remain in place.
 
-The [protocol roles](../docs/OFFCHAIN.md) examples are independent. Open `#lab/roles` or deep link to `#lab/roles/market`, `#lab/roles/projection` or `#lab/roles/tab`. Each takes an integer `seed` from 0 through 65535 and returns `title`, `profile`, an ordered list of `steps` with `role`, `action` and `detail`, a list of `metrics` with `label` and `value`, and a `scope` description. A seed selects public sample inputs. No request needs a wallet, live keys or funds. To exercise the UI locally, run `node scripts/roles-check.mjs 'http://127.0.0.1:5178/?api=http://127.0.0.1:47923'` with Playwright, Chrome and the two servers running on the indicated ports.
+| View | Execution and state |
+| --- | --- |
+| `#lab/naming`, `#lab/ble`, `#lab/lair`, `#lab/poa`, `#lab/zolean` | The daemon runs the lab operations below. Directory, Lair and agent state are shared on that process, separate from its ledger. Use test data. The daemon sees names, scope secrets and plaintext messages. |
+| `#lab/roles/market`, `#lab/roles/projection`, `#lab/roles/tab` | Each [role trace](../docs/OFFCHAIN.md) runs independently on public sample inputs without a wallet or funds. `#lab/roles` opens operator selection. |
+| `#lab/prover` | The browser benchmarks WebAssembly proofs on synthetic or dummy inputs. No daemon or wallet is needed. |
+| `#lab/vault` | The browser reads Ethereum logs and vault state through the selected wallet provider. The leaf index stays in the browser. |
+| `#lab/zkml` | The selected endpoint supplies the latest inference report through `GET /v1/inference/status`. |
+| `#lab/requests`, `#lab/bounty` | Live POST requests for WIBE, RABE, onion submission and bounty proof verification can change daemon state. The Flappy bounty route records a claim locally. Payment requires an independent sponsor. |
 
-For local work without devnet RPC: `cargo run -p dreggference-node --example protocol_lab_serve -- 127.0.0.1:47921`, then open the app with `?api=http://127.0.0.1:47921#lab`.
+The [public gateway](ops/gateway.py) sends the catalog and the three role
+traces to the standalone lab. Other lab routes run on the Devnet relay.
+The catalog describes the standalone process, so a successful catalog read
+does not establish relay availability.
+
+To run the lab without Devnet RPC, start
+`cargo run -p dreggference-node --example protocol_lab_serve -- 127.0.0.1:47921`
+and open `?api=http://127.0.0.1:47921#lab`. This server handles only
+`/v1/lab/*`. Inference reports and live requests need separate services.
+With Playwright, Chrome and the web server running, use
+`node scripts/roles-check.mjs 'http://127.0.0.1:5173/?api=http://127.0.0.1:47921'`
+to check the three traces.
+
+### `/v1/lab/*` request contract
+
+`GET /v1/lab/catalog` lists the routes and the concurrent job limit.
+Each process accepts up to two lab jobs at a time and returns `429` when
+busy. POST bodies are JSON objects up to 64 KiB. An empty body means `{}`.
+Dispatched operations include `route` and `total_ms` in the response.
+Unknown actions, modes, tactics or traps return `400`. A protocol refusal
+normally returns `200` with `accepted: false` and `refusal`.
+
+All three role traces accept an integer `seed` from 0 through 65535 and
+return `title`, `profile`, ordered `steps` with `role`, `action` and
+`detail`, `metrics` with `label` and `value`, and a `scope` description.
 
 | Route | Body | Runs |
 | --- | --- | --- |
-| `POST /v1/lab/market/run` | `{seed}`. Verify signed offers against a local model manifest and simulated bonds. Redraw after the selected operator starts unbonding. |
-| `POST /v1/lab/projection/run` | `{seed}`. Run an encrypted pattern match on a small insecure test ring, including a signed incorrect answer that fails the arithmetic check. |
-| `POST /v1/lab/tab/run` | `{seed,ticks}`. Release 1–8 ticks, collect a cumulative voucher in the grace period and refund the unused balance in memory. |
+| `POST /v1/lab/market/run` | `{seed}` | Verify signed offers against a local model manifest and simulated bonds. Redraw after the selected operator starts unbonding. |
+| `POST /v1/lab/projection/run` | `{seed}` | Run an encrypted pattern match on a small insecure test ring, including a signed incorrect answer that fails the arithmetic check. |
+| `POST /v1/lab/tab/run` | `{seed,ticks}` | Release 1–8 ticks, collect a cumulative voucher in the grace period and refund the unused balance in memory. |
 | `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, lab_notary?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless `lab_notary: true`, which signs a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee (not a WebPKI attestation). |
 | `POST /v1/lab/naming/pir-query` | `{mode, name, domain?, scope_secret_hex?, owner_root_hex?, tamper?}` | `EpochPirMirror` snapshot of the lab directory (cached per root) and an `EpochPirClient` lookup: `result` `hit` \| `gap_miss` \| `rejected`, `gap_lo_hex`, `gap_hi_hex`, `non_existence_verified`, `record`, `sk_reads`, `pir_ms`, `compile_ms`. |
 | `POST /v1/lab/ble/demo` | `{message? (≤256 B), corrupt_roommate?, tier?: "everyday80" \| "standard128"}` | `DRGBLE1` depth-12, 3-choice Cuckoo: register alice and a roommate, encrypt, `Phi71LnpLiteZk` decryptability proof, verify, decrypt, roommate isolation. The message itself is sealed under the 32-byte `k_note` with AES-128-GCM by the route. |

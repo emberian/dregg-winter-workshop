@@ -1,15 +1,10 @@
-import { compact, fast, limit, phases, runs, sum, type Call, type Run } from "./settlement-runs";
+import { collections, limit, phases, sum, type Call, type Run } from "./settlement-runs";
 import { mountRecovery } from "./evm-recovery";
 
-const el = (id: string) => document.getElementById(id)!;
 const num = (n: number) => n.toLocaleString("en-US");
 const slots = (n: number) => n + (n === 1 ? " slot" : " slots");
 const seconds = (ms: number) => (ms / 1000).toFixed(2) + " s";
-const proofTime = (r: Run) => r.times![0] + r.times![1];
-const colors = ["var(--mint)", "#ffcf83", "var(--purple)"];
-const rail = el("gasRail");
-const price = el("price") as HTMLInputElement;
-const download = el("download") as HTMLAnchorElement;
+const total = (values: number[]) => values.reduce((a, b) => a + b, 0);
 const net = (group: Call[], contract: "vault" | "verifier") =>
   group.reduce((s, r) => s + r.storage![contract].added - r.storage![contract].cleared, 0);
 
@@ -19,111 +14,229 @@ function label(text: string, tag = "span") {
   return node;
 }
 
-const maxGas = Math.max(...runs.map(r => sum(r.calls)));
-const options = runs.map(run => {
-  const button = document.createElement("button");
-  const gas = sum(run.calls);
-  const track = label("", "span");
-  track.className = "track";
-  track.style.setProperty("--share", (100 * gas / maxGas) + "%");
-  button.append(label(run.name, "b"), track, label(num(gas) + " gas"),
-    label(run.calls.length + " tx"), label(run.times ? seconds(proofTime(run)) + " proving" : "Time unavailable"));
-  button.onclick = () => {
-    const url = new URL(location.href);
-    url.hash = run.id;
-    history.replaceState(null, "", url);
+function bar(fraction: number) {
+  const node = label("");
+  node.className = "evm-bar";
+  node.style.setProperty("--evm-share", String(fraction));
+  return node;
+}
+
+function button(fn: () => void) {
+  const control = document.createElement("button");
+  control.type = "button";
+  control.onclick = fn;
+  return control;
+}
+
+// Work in whole wei so an editable gwei price never leaves a floating-point
+// tail in the quoted ETH. Sub-wei gas prices cannot be used in a transaction.
+export function estimateEth(gas: number, gwei: string) {
+  if (!/^(?:\d+|\d*\.\d{1,9})$/.test(gwei) || gwei.length > 40) return;
+  const [integer, fraction = ""] = gwei.split(".");
+  const wei = BigInt(integer + fraction.padEnd(9, "0")) * BigInt(gas);
+  const raw = wei.toString().padStart(19, "0");
+  return (raw.slice(0, -18) + "." + raw.slice(-18)).replace(/\.?0+$/, "") + " ETH";
+}
+
+export function mountEthereum(view: HTMLElement) {
+  const el = <T extends HTMLElement = HTMLElement>(id: string) => view.querySelector<T>("#evm-" + id)!;
+  const price = el<HTMLInputElement>("price");
+  const rail = el("gas-rail");
+  const download = el<HTMLAnchorElement>("download");
+  let active: Run | undefined;
+
+  function choose(run: Run) {
+    history.replaceState(history.state, "", "#ethereum/" + run.id);
     select(run);
-  };
-  el("comparison").append(button);
-  return button;
-});
+  }
 
-el("tradeoff").textContent = "In these two folded runs, rate 8 saved " +
-  num(sum(fast.calls) - sum(compact.calls)) + " gas and took " +
-  seconds(proofTime(compact) - proofTime(fast)) + " longer to prove across the two browsers.";
+  const tabs = collections.map(group => {
+    const tab = button(() => choose(group.runs[0]!));
+    tab.textContent = group.name;
+    el("collections").append(tab);
+    return tab;
+  });
 
-function show(calls: Call[], i: number) {
-  const row = calls[i]!;
-  const prefix = calls.slice(0, i + 1);
-  Array.from(rail.children).forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
-  el("step").textContent = "#" + (i + 1) + " · " + row.phase + " · " + row.action;
-  el("detail").textContent = num(row.gas) + " gas · " + num(row.bytes) + " bytes of calldata";
-  const changes = el("changes");
-  changes.hidden = !row.storage;
-  changes.replaceChildren();
-  let running = "Through #" + (i + 1) + " · " + num(sum(prefix)) + " gas";
-  if (row.storage) {
-    const cells = ["Contract", "Added", "Updated", "Cleared"];
-    for (const key of ["vault", "verifier"] as const) {
-      const { added, changed, cleared } = row.storage[key];
-      cells.push(key === "vault" ? "Vault" : "Verifier", num(added), num(changed), num(cleared));
+  function compare(group: typeof collections[number]) {
+    tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(group === collections[i])));
+    el("scope").textContent = group.scope;
+    const [first, second] = group.runs;
+    const timing = first!.exit ? "Browser" : "Proving";
+    el("time-title").textContent = timing;
+    const max = Math.max(...group.runs.map(r => sum(r.calls)));
+    el("comparison").replaceChildren(...group.runs.map(run => {
+      const row = button(() => choose(run));
+      row.className = "evm-run-row";
+      const gas = num(sum(run.calls));
+      const duration = run.times ? seconds(total(run.times)) : "—";
+      const bytes = num(sum(run.calls, "bytes")) + " B";
+      row.setAttribute("aria-label", [run.name, gas + " gas", run.calls.length + " transactions",
+        timing + " " + (run.times ? duration : "unavailable"), bytes + " calldata"].join(", "));
+      row.append(label(run.name, "b"), bar(sum(run.calls) / max), label(gas), label(String(run.calls.length)),
+        label(duration), label(bytes));
+      return row;
+    }));
+    const tradeoff = el("tradeoff");
+    if (first!.exit) {
+      const savings = first!.exit.inclusiveCallGas.air - group.runs[2]!.exit!.inclusiveCallGas.air;
+      tradeoff.textContent = "Exit2 cut gate and wiring checks by " + num(savings) +
+        " gas in both trials. Browser time covers the Wasm withdrawal call.";
+    } else {
+      tradeoff.textContent = "Folded rate 8 saved " + num(sum(first!.calls) - sum(second!.calls)) +
+        " gas over rate 5 and took " + seconds(total(second!.times!) - total(first!.times!)) + " longer to prove.";
     }
-    changes.append(...cells.map(value => label(value)));
-    running += " · net vault " + slots(net(prefix, "vault")) + " · verifier " + slots(net(prefix, "verifier"));
   }
-  el("running").textContent = running;
-}
 
-function select(run: Run) {
-  const { calls, proofs, times } = run;
-  const total = sum(calls);
-  const storage = calls.every(c => c.storage);
-  options.forEach((button, i) => button.setAttribute("aria-pressed", String(runs[i] === run)));
-  el("selected").textContent = run.name + " / " + run.profile;
-  el("cost").replaceChildren(...phases.map((phase, j) => {
-    const group = calls.filter(c => c.phase === phase);
-    const button = document.createElement("button");
-    const title = label(phase + " × " + group.length, "b");
-    title.style.color = colors[j]!;
-    const k = j === 0 ? 0 : 1;
-    const work = phase === "Publish root" ? num(sum(group, "bytes")) + " B calldata" :
-      num(proofs[k]!) + " B proof · " + (times ? seconds(times[k]) : "time unavailable");
-    button.append(title, num(sum(group)) + " gas", label(work));
-    button.onclick = () => show(calls, calls.indexOf(group.at(-1)!));
-    return button;
-  }));
-  el("transport").textContent = num(proofs[0]! + proofs[1]!) + " bytes of proofs · " +
-    num(sum(calls, "bytes")) + " bytes of total calldata" +
-    (storage ? " including verifier programs, hints and intermediate results." : ".");
-  function estimate() {
-    const eth = total * price.valueAsNumber / 1e9;
-    el("eth").textContent = Number.isFinite(eth) && eth >= 0
-      ? eth.toLocaleString("en-US", {maximumFractionDigits: 18}) + " ETH for " + calls.length + " transactions"
-      : "Enter a nonnegative price";
+  function inspect(run: Run, i: number) {
+    const {calls, exit} = run;
+    const row = calls[i]!;
+    const prefix = calls.slice(0, i + 1);
+    Array.from(rail.children).forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
+    Array.from(el("cost").children).forEach(b =>
+      b.setAttribute("aria-pressed", String((b as HTMLElement).dataset.phase === row.phase)));
+    el("step").textContent = "#" + (i + 1) + " · " + row.phase + " · " + row.action;
+    const detail = el("detail");
+    detail.replaceChildren();
+    function field(name: string, value: string, digest = false) {
+      const pair = label("", "div");
+      if (digest) pair.className = "evm-digest";
+      pair.append(label(name, "dt"), label(value, "dd"));
+      detail.append(pair);
+    }
+    field("Gas used", num(row.gas));
+    field("Headroom", num(limit - row.gas) + " gas");
+    if (row.floor) field("Calldata floor", num(row.floor) + " gas");
+    field("Calldata", num(row.bytes) + " B" + (row.zeros === undefined ? "" : " · " + num(row.zeros) + " zero bytes"));
+    if (row.hash) field("Transaction hash", row.hash, true);
+    if (row.selector) field("Method selector", row.selector);
+    const components = el("components");
+    components.hidden = !exit;
+    if (exit) {
+      field("Wasm memory", (exit.browser.wasmBytes / 2 ** 20).toFixed(2) + " MiB");
+      field("Rejected inputs", num(exit.changedInputs));
+      field("Failed replay", num(exit.replayGas) + " gas");
+      if (exit.rejectedPayoutGas) field("Failed payout", num(exit.rejectedPayoutGas) + " gas");
+      // Both top-level calls include their children. Nested trace entries
+      // would double count work. Exit1 records only the inputs to the residual.
+      const {air, pcs} = exit.inclusiveCallGas;
+      const parts = {
+        "Intrinsic": exit.intrinsic,
+        "Gate and wiring": air,
+        "Opening": pcs,
+        "Vault and calls": row.gas - exit.intrinsic - air - pcs,
+      };
+      components.replaceChildren(...Object.entries(parts).map(([name, cost]) => {
+        const part = label("", "div");
+        part.append(label(name), bar(cost / row.gas), label(num(cost) + " gas"));
+        return part;
+      }));
+    }
+
+    const changes = el("changes");
+    changes.hidden = !row.storage;
+    changes.replaceChildren();
+    let running = "Through #" + (i + 1) + " · " + num(sum(prefix)) + " gas";
+    if (row.storage) {
+      const cells = ["Slots", "Added", "Updated", "Cleared"];
+      for (const key of ["vault", "verifier"] as const) {
+        const { added, changed, cleared } = row.storage[key];
+        cells.push(key === "vault" ? "Vault" : "Verifier", num(added), num(changed), num(cleared));
+      }
+      changes.append(...cells.map(value => label(value)));
+      running += " · net vault " + slots(net(prefix, "vault")) + " · verifier " + slots(net(prefix, "verifier"));
+    }
+    el("running").textContent = running;
   }
-  price.oninput = estimate;
-  estimate();
-  el("setup").textContent = (run.setup === undefined ? "Verifier setup cost unavailable." :
-    "Separate verifier setup consumed " + num(run.setup) + " gas.") +
-    (storage ? "" : " This run has no storage measurements.");
-  rail.replaceChildren(...calls.map((row, i) => {
-    const bar = document.createElement("button");
-    bar.style.setProperty("--bar", colors[phases.indexOf(row.phase)]!);
-    bar.style.setProperty("--gas", Math.max(1, 100 * row.gas / limit) + "%");
-    bar.title = "#" + (i + 1) + " · " + row.phase + " · " + num(row.gas) + " gas";
-    bar.setAttribute("aria-label", bar.title);
-    bar.onclick = () => show(calls, i);
-    return bar;
-  }));
-  show(calls, calls.length - 1);
 
-  if (download.href) URL.revokeObjectURL(download.href);
-  download.download = run.capture;
-  download.href = URL.createObjectURL(new Blob([JSON.stringify(run.data, null, 2)], {type:"application/json"}));
-  el("persistent").hidden = !storage;
-  if (!storage) return;
-  el("gas").textContent = num(total) + " gas";
-  el("retained").textContent = slots(net(calls, "vault"));
-  el("checkpoints").textContent = slots(net(calls, "verifier"));
-  el("survives").textContent = phases.map(phase =>
-    phase + "  +" + slots(net(calls.filter(c => c.phase === phase), "vault"))).join("  ·  ");
-  const frontier = calls.reduce((n, r) => n + r.storage!.frontier, 0);
-  el("frontier").textContent = "Each spend records two nullifiers, including the dummy input on exit. " +
-    "One published root brings the total to five new mapping entries. This run also populated " +
-    slots(frontier) + " in the reusable tree frontier.";
+  function select(run: Run) {
+    const group = collections.find(g => g.runs.includes(run))!;
+    if (!active || !group.runs.includes(active)) compare(group);
+    active = run;
+    const { calls, proofs, times, exit } = run;
+    const gas = sum(calls);
+    const storage = calls.every(c => c.storage);
+    Array.from(el("comparison").children).forEach((b,i) => b.setAttribute("aria-pressed", String(group.runs[i] === run)));
+    el("fee-label").textContent = run.name;
+    el("selected").textContent = run.name + (exit ? "" : " · " + run.profile);
+    el("transport").textContent = num(total(proofs)) + " B proof · " + num(sum(calls,"bytes")) +
+      " B calldata · " + num(limit) + " gas limit per tx";
+    el("cost").hidden = !!exit;
+    el("cost").replaceChildren(...(exit ? [] : phases.map((phase, j) => {
+      const subset = calls.filter(c => c.phase === phase);
+      const last = calls.indexOf(subset.at(-1)!);
+      const control = button(() => {
+        inspect(run, last);
+        revealCall();
+      });
+      control.dataset.phase = phase;
+      const k = j === 0 ? 0 : 1;
+      const proof = phase === "Publish root" ? num(sum(subset, "bytes")) + " B calldata" :
+        num(proofs[k]!) + " B proof" + (times ? " · " + seconds(times[k]!) : "");
+      control.append(label(phase + " × " + subset.length, "b"), label(num(sum(subset)) + " gas"), label(proof));
+      return control;
+    })));
+
+    function estimate() {
+      const value = estimateEth(gas, price.value);
+      el("eth").textContent = value ?? "Use a nonnegative price with up to 9 decimal places.";
+      price.setAttribute("aria-invalid", String(!value));
+    }
+    price.oninput = estimate;
+    estimate();
+    el("formula").textContent = num(gas) + " gas across " + calls.length + (calls.length === 1 ? " transaction" : " transactions");
+    el("setup").textContent = "Excludes funding and setup. " + (run.setup === undefined
+      ? "Verifier setup cost unavailable." : "Verifier setup used " + num(run.setup) + " gas.");
+    rail.replaceChildren(...calls.map((row, i) => {
+      const control = button(() => inspect(run, i));
+      control.className = "evm-call-row";
+      const share = (100 * row.gas / limit).toFixed(1) + "%";
+      const meter = bar(row.gas / limit);
+      meter.append(label(share));
+      control.title = row.action;
+      control.setAttribute("aria-label", "#" + (i + 1) + " · " + row.phase + " · " + row.action +
+        " · " + num(row.gas) + " gas · " + share + " of limit · " + num(row.bytes) + " bytes");
+      control.append(label(String(i + 1)), label(row.phase, "b"), label(num(row.gas)), meter, label(num(row.bytes) + " B"));
+      return control;
+    }));
+    inspect(run, calls.length - 1);
+    revealCall();
+
+    if (download.download !== run.capture) {
+      if (download.href) URL.revokeObjectURL(download.href);
+      download.download = run.capture;
+      download.href = URL.createObjectURL(new Blob([JSON.stringify(run.data, null, 2)], {type:"application/json"}));
+    }
+    el("scope-note").textContent = exit
+      ? "Each run pays one full note from an older root in a separate test vault. The total excludes deposits, setup and failed calls."
+      : storage ? "The Everyday80 run used a staged verifier. No browser timings were captured. Interrupted runs can leave a checkpoint in storage."
+      : "Proving combines both browsers and excludes confirmation. DirectP3Lab uses experimental Plonky3 proofs with open privacy and soundness questions. Storage changes were not recorded.";
+    el("persistent").hidden = !storage;
+    if (!storage) return;
+    el("retained").textContent = "Net vault " + slots(net(calls,"vault")) + " · Verifier " +
+      slots(net(calls,"verifier")) + " · " + phases.map(phase => phase + " +" +
+        net(calls.filter(c => c.phase === phase), "vault")).join(" · ");
+    const frontier = calls.reduce((n, r) => n + r.storage!.frontier, 0);
+    el("frontier").textContent = "Four nullifiers, one published root and " + slots(frontier) +
+      " in the tree frontier remain. The last call clears the verifier checkpoint. Counts cover nonzero 32-byte storage slots only.";
+  }
+
+  function revealCall() {
+    // Keep the current row inside a long staged trace without scrolling the page.
+    const row = rail.querySelector<HTMLElement>('[aria-pressed="true"]');
+    if (!row || !rail.clientHeight) return;
+    if (row.offsetTop < rail.scrollTop) rail.scrollTop = row.offsetTop;
+    else if (row.offsetTop + row.offsetHeight > rail.scrollTop + rail.clientHeight)
+      rail.scrollTop = row.offsetTop + row.offsetHeight - rail.clientHeight;
+  }
+
+  function fromLink() {
+    const [route, id] = location.hash.split("/");
+    if (route !== "#ethereum") return;
+    const run = collections.flatMap(c => c.runs).find(r => r.id === id) ?? active ?? collections[0]!.runs[0]!;
+    if (active !== run) select(run);
+  }
+  window.addEventListener("hashchange", fromLink);
+  new ResizeObserver(revealCall).observe(rail);
+  fromLink();
+  mountRecovery(view);
 }
-
-const fromLink = () => select(runs.find(r => r.id === location.hash.slice(1)) ?? fast);
-window.addEventListener("hashchange", fromLink);
-fromLink();
-mountRecovery();

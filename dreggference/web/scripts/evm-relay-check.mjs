@@ -18,8 +18,8 @@ try {
     server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
     await server.listen();
   }
-  const url = file ? pathToFileURL(file) : new URL("/flows/", server.resolvedUrls.local[0]);
-  url.hash = "payments/group-16";
+  const url = file ? pathToFileURL(file) : new URL("/", server.resolvedUrls.local[0]);
+  url.hash = "protocol/payments/group-16";
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   const page = await browser.newPage({ offline: !!file, viewport: { width: 375, height: 900 } });
   page.setDefaultTimeout(4000);
@@ -52,9 +52,9 @@ try {
   for (const {phases, result} of [...runs, ...salted.runs]) {
     const {width} = result;
     const id = (result.salted ? "salted-" : "group-") + width;
-    const link = '#runs a[href$="/' + id + '"]';
-    await page.click(link);
-    await page.waitForSelector(link + '[aria-current]');
+    await page.getByLabel("Recorded run", { exact: true }).selectOption(id);
+    await page.locator(`[data-protocol-run="${id}"]`).waitFor();
+    await page.getByRole("button", { name: "Batch relay" }).click();
     const cap = result.caps ?? {
       certificate: 10_000_000,
       row: 9_000_000,

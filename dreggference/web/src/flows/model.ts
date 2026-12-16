@@ -18,8 +18,11 @@ export interface Run {
 }
 export interface Flow {
   id: string;
-  title: string; // verb-led
-  intro: string;
+  title: string;
+  platform: string; // short environment label for comparison
+  method: string;
+  chapter: [number: number, destination: string];
+  links: [label: string, route: string][];
   environment: string; // exact test environment
   actors: string[]; // 3 or 4 short role names
   runs: Run[];

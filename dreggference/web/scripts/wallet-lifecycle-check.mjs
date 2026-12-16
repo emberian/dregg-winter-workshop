@@ -89,10 +89,7 @@ export async function checkClear(page) {
 
 export async function checkBenchmarkTimeout(page) {
   await page.evaluate(async () => {
-    const { openProtocolLab } = await import("/src/lab.ts");
-    const { DreggFiApi } = await import("/src/api.ts");
     const { VaultWasm } = await import("/src/vault.ts");
-    openProtocolLab(new DreggFiApi(location.origin));
     const load = VaultWasm.load.bind(VaultWasm);
     VaultWasm.load = options => load({ ...options, startupTimeoutMs: 20 });
     const fetch = window.fetch.bind(window);
@@ -105,7 +102,7 @@ export async function checkBenchmarkTimeout(page) {
       return fetch(url, options);
     };
   });
-  await page.getByRole("tab", { name: /Browser Prover/ }).click();
+  await page.evaluate(() => { location.hash = "lab/prover"; });
   await page.click("#prover-bench-run");
   await page.waitForFunction(() => document.querySelector("#prover-bench-status").textContent.includes("failed to start"));
   assert.equal(await page.isEnabled("#prover-bench-run"), true);

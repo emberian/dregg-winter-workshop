@@ -7,8 +7,9 @@ import { fixture } from "./pool5-fixture.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const args = process.argv.slice(2);
 const live = args[0] === "--devnet";
-const swap = !live || args[1] === "--swap";
-if (args.length !== (live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--devnet [--swap]]");
+const swapOnly = live && args[1] === "--swap-only";
+const swap = !live || args[1] === "--swap" || swapOnly;
+if (args.length !== (live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--devnet [--swap | --swap-only]]");
 let server, browser, relay;
 try {
   let origin = "https://fi-demo.dregg.pro";
@@ -40,7 +41,8 @@ try {
       const target = new URL(req.url());
       if (target.origin !== origin) return route.abort();
       if (req.method() === "POST") {
-        const allowed = ["/v1/devnet/faucet","/v1/relay/joinsplit","/v1/relay/joinsplit"];
+        const allowed = ["/v1/devnet/faucet"];
+        if (!swapOnly) allowed.push("/v1/relay/joinsplit","/v1/relay/joinsplit");
         if (swap) allowed.push("/v1/intent/swap");
         if (allowed[posts.length] !== target.pathname) return route.abort();
         posts.push(target.pathname);
@@ -111,18 +113,20 @@ try {
   await alice.open();
   await alice.balance("25");
   console.log("Deposit recovered on reopening.");
-  await alice.send(destination,"1");
-  await alice.balance("24");
-  await alice.cold();
-  await bob.open();
-  await bob.balance("1");
-  console.log("The recipient recovered 1 USDC with only the device passkey.");
-  await bob.send(sender,"0.5");
-  await bob.balance("0.5");
-  await bob.cold();
-  await alice.open();
-  await alice.balance("24.5");
-  console.log("Recipient spent 0.5 USDC. Original sender recovered 24.5 USDC.");
+  if (!swapOnly) {
+    await alice.send(destination,"1");
+    await alice.balance("24");
+    await alice.cold();
+    await bob.open();
+    await bob.balance("1");
+    console.log("The recipient recovered 1 USDC with only the device passkey.");
+    await bob.send(sender,"0.5");
+    await bob.balance("0.5");
+    await bob.cold();
+    await alice.open();
+    await alice.balance("24.5");
+    console.log("Recipient spent 0.5 USDC. Original sender recovered 24.5 USDC.");
+  }
   let swapped = false;
   if (swap && await alice.page.isEnabled("#swap-submit")) {
     await alice.page.click("#tab-swap");
@@ -132,10 +136,11 @@ try {
     await alice.action("swap");
     await alice.cold();
     await alice.open();
-    await alice.balance("14.5");
+    const remaining=swapOnly ? "15" : "14.5";
+    await alice.balance(remaining);
     const bought = await alice.page.textContent("#balance-wsol");
     assert.ok(Number(bought) >= 0.01);
-    console.log("Swap recovered after reopening, 14.5 USDC and",bought,"wSOL.");
+    console.log("Swap recovered after reopening,",remaining,"USDC and",bought,"wSOL.");
     swapped = true;
   } else if (swap) {
     throw new Error("Swap requested but relay registration unavailable.");
@@ -147,7 +152,7 @@ try {
     assert.equal(await alice.page.isEnabled("#settlement-direct"),false);
     assert.equal(await alice.page.isEnabled("#settlement-layerless"),true);
   }
-  assert.equal(posts.length,swapped ? 4 : 3);
+  assert.equal(posts.length,swapOnly ? 2 : swapped ? 4 : 3);
   assert.deepEqual(errors,[]);
   console.log(live ? "Real Devnet relay receipts and wallet snapshots." : "Local fixture only, no RPC or chain submission.");
 } finally {

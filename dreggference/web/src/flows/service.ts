@@ -1,206 +1,371 @@
-import { DreggFiApi, type JsonObject } from "../api";
+import { DreggFiApi } from "../api";
+import {
+  leaseTokens, offerCurrent, orderLimit, serviceSite as site, tokenPrice, watchWorker, type WorkerReport,
+} from "../inference-offer";
 import pins from "./service-pins.json";
 
-const site = "https://fi-demo.dregg.pro";
 const repository = "https://github.com/emberian/dregg-winter-workshop";
+const guide = repository + "/blob/main/docs/notes/buy-confidential.md";
 const gguf = pins.model + "-PTQ1_0.gguf";
 const weights =
   "https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf/resolve/a6032a5089ac27e96be3a80c7b42d1ad0bd89887/" +
   gguf;
-// The native buyer supports a single Devnet deployment. Only a recent
-// matching response may unlock a command. All shell arguments come from
-// the release pins and local variables, never from the network response.
-function offerTime(data: JsonObject) {
-  const now = Math.floor(Date.now() / 1000);
-  const checked = data.checked_unix_s;
-  if (
-    data.available !== true ||
-    typeof checked !== "number" ||
-    !Number.isSafeInteger(checked) ||
-    checked > now ||
-    now - checked >= 60 ||
-    Object.entries(pins).some(([name, value]) => data[name] !== value)
-  )
-    throw Error("Unsupported offer");
-  return checked * 1000;
-}
-
-const lamports = (n: number) => n + (n === 1 ? " lamport" : " lamports");
 const link = (url: string, title: string) =>
-  `<a href="${url}" target="_blank" rel="noopener noreferrer">${title} ↗</a>`;
+  `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
+const utc = (ms: number) => new Date(ms).toISOString().slice(11, 19) + " UTC";
 
-export function mountService(root: HTMLElement) {
-  root.classList.add("network-work", "service-work");
-  root.innerHTML = `
-    <div class="intro"><div class="label">Solana Devnet · Native buyer</div>
-      <h1>Buy a confidential token</h1>
-      <p>Your computer runs Ternary Bonsai 2B on your prompt and picks the first token.
-      A remote worker helps generate the next one. Your device checks 96 encrypted calculations
-      and authorizes payment after each group of 24.</p>
-    </div>
-    <section aria-label="Worker offer">
-      <div class="record network-target">
-        <div role="status"><div class="label">Ternary Bonsai 2B · PTQ1_0</div>
-          <strong>Checking for an offer…</strong><p></p>
-        </div>
-        <button type="button" data-refresh>Check again</button>
-      </div>
-      <div class="service-panel">
-        <div data-terms hidden>
-          <h2 data-price></h2>
-          <p>Devnet transaction fees and any initial vault rent are extra. If work stops early,
-          the worker can still claim payment for completed groups.</p>
-          <details><summary>Worker, pool and model identity</summary>
-            <p>Check these values against your trusted deployment before funding.</p>
-            <dl>
-              <div><dt>Worker payment owner</dt><dd data-owner></dd></div>
-              <div><dt>Ed448 public key</dt><dd data-ed448></dd></div>
-              <div><dt>ML-DSA-44 key hash</dt><dd data-mldsa></dd></div>
-              <div><dt>Pool</dt><dd data-pool></dd></div>
-              <div><dt>Encrypted service</dt><dd>${pins.endpoint}</dd></div>
-              <div><dt>GGUF SHA-256</dt><dd>${pins.model_sha256}</dd></div>
-            </dl>
-          </details>
-        </div>
-        <p>Your prompt, generated text and payer key stay on your computer. The service sees encrypted inputs,
-        traffic size, timing and payment details. Devnet publishes the deposit amount and payer address.</p>
-      </div>
-    </section>
-
-    <section class="service-steps" aria-label="Purchase instructions">
-      <div>
-        <h2>1. Prepare on your computer</h2>
-        <p>Follow the ${link(repository + "/blob/main/docs/notes/buy-confidential.md", "installation and recovery guide")} to set up your local buyer.</p>
-        <p>Use a Unix terminal, Rust, Python 3.11+ with <code>websockets</code> 15 or newer, and a funded
-        Solana keypair reserved for Devnet. To request test SOL, use only its public address
-        at the ${link("https://faucet.solana.com/", "Solana Devnet faucet")}. Keep all private files outside your checkout.</p>
-        <details><summary>Get the model and build the buyer</summary>
-          <p>Download the ${link(weights, "429 MB GGUF")} to <code>~/Downloads</code>.
-          Review the ${link(repository + "/blob/main/scripts/buy-confidential", "buyer script")}.
-          Run these commands from the root of the ${link(repository, "workshop repository")}.</p>
-          <pre>cargo build --locked -j2 -p dreggference-node --bin inference-tab --bin payword-settlement --example confidential_buyer
-export PATH="$PWD/target/debug:$PWD/target/debug/examples:$PATH"
-export DREGG_BONSAI_2B_GGUF="$HOME/Downloads/${gguf}"
-umask 077
+const checkout = `git clone ${repository}.git && cd dregg-winter-workshop`;
+const workspace = `umask 077
 export JOB="$HOME/.dregg-bonsai"
 export PRIVATE_SKETCH_DIR="$JOB/sketches"
-mkdir -p -m 700 "$PRIVATE_SKETCH_DIR"</pre>
-          <p>Save a short UTF-8 prompt at <code>$JOB/prompt.txt</code> (1–256 tokens, up to 16 KiB).
-          Use a private editor. Run the local preparation in the same terminal before paying.
-          The first run can take several minutes.</p>
-          <pre>scripts/buy-confidential prepare "$JOB/prompt.txt"</pre>
-          <p>Expected model SHA-256</p><code>${pins.model_sha256}</code>
-        </details>
+export DREGG_BONSAI_2B_GGUF="$JOB/${gguf}"`;
+const activate = `export PATH="$JOB/venv/bin:$PWD/target/debug:$PWD/target/debug/examples:$PATH" &&
+command -v inference-tab &&
+command -v payword-settlement &&
+command -v confidential_buyer`;
+const environment = `${workspace}
+${activate}`;
+// Match the two PATH entries even when Cargo has a custom target directory.
+const install = `${workspace}
+cargo build --locked -j2 --target-dir "$PWD/target" -p dreggference-node --bin inference-tab --bin payword-settlement --example confidential_buyer &&
+mkdir -p -m 700 "$PRIVATE_SKETCH_DIR" &&
+python3 -m venv "$JOB/venv" &&
+"$JOB/venv/bin/python" -m pip install 'websockets>=15' &&
+curl -fL --proto '=https' --proto-redir '=https' -o "$DREGG_BONSAI_2B_GGUF" '${weights}' &&
+${activate}`;
+
+const icon = (path: string) =>
+  `<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${path}"/></svg>`;
+const copyIcon = icon("M9 9h12v12H9z M15 5V3H3v12h2");
+const refreshIcon = icon("M21 4v6h-6 M3 20v-6h6 M20.5 10a8.6 8.6 0 0 0-16-2 M3.5 14a8.6 8.6 0 0 0 16 2");
+const downloadIcon = icon("M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5");
+
+function snippet(action: string, title: string, description: string) {
+  return `<section class="cp-snippet" data-action="${action}">
+    <div class="cp-line">
+      <h2>${title}</h2>
+      <button type="button" data-copy="${action}" aria-label="Copy ${action} command">
+        ${copyIcon}<span>${action === "buy" ? "Copy buy command" : "Copy"}</span>
+      </button>
+    </div>
+    <p>${description}</p>
+    <pre${action === "buy" ? " data-command" : ""}></pre>
+    <span role="status"></span>
+  </section>`;
+}
+
+function purchase() {
+  return `<div data-view="purchase">
+    ${snippet("prepare", "Local preparation", `Save the prompt as <code data-prompt></code> (1–256 tokens, up to 16 KiB).
+      The buyer checks the model and builds private verification data offline.`)}
+    <div data-purchase hidden>
+      ${snippet("buy", "Reserve and run", `Running <code>buy</code> authorizes up to <b data-public-cap></b> in public deposits plus network fees and any initial vault rent.
+        Set <code>DEVNET_PAYER</code> to a funded Devnet-only keypair file (mode 0600).`)}
+      <p>The buyer rechecks the worker and price before signing. Another order can take the slot before funding completes.
+        Keep the purchase directory for recovery.</p>
+    </div>
+    <p class="cp-hold" data-wait></p>
+  </div>`;
+}
+
+function recovery() {
+  return `<div data-view="recovery" hidden>
+    <p class="cp-hold">Use the original token count, directory and prompt. Keep <code>owner.prf</code> and all purchase files.
+      A missing reply can leave funds reserved. Check the existing deposit before making another.</p>
+    <label class="cp-lease">Lease to inspect<select data-lease></select></label>
+    ${snippet("status", "Reservation status", "Check the selected deposit on Devnet. An RPC error leaves the outcome unknown.")}
+    ${snippet("verify", "Replay saved output", "Verify the saved continuation offline using the original prompt and purchase directory, across all leases.")}
+    ${snippet("use-funded", "Reuse a live deposit", `Only before admission, with no outbox and at least 8,000 of 12,000 slots remaining.
+      <span data-reuse></span>`)}
+    ${snippet("refund", "Prepare a refund", `For an expired, unspent lease. This writes <code>settlement.json</code>.
+      A ${link(repository + "/blob/main/docs/notes/solana-payword-rpc.md#driver", "fee sponsor")} must submit it.
+      A worker claim may settle first.`)}
+  </div>`;
+}
+
+function setup() {
+  return `<div data-view="setup" hidden>
+    ${snippet("checkout", "Source checkout", `Use an existing ${link(repository, "workshop checkout")} or clone the repository.
+      The build requires a Unix shell, rustup, a C compiler, curl and Python 3.11+ with venv and pip.`)}
+    ${snippet("install", "Build buyer and fetch model", `Run from the repository root. This configures the current shell and prints the three executable paths.
+      The buyer verifies the 429 MB GGUF during local preparation.`)}
+    ${snippet("environment", "Reuse an installation", "In a new shell, restore the buyer environment from the same repository root.")}
+    <p>Set <code>DEVNET_PAYER</code> locally to a dedicated Solana keypair path.
+      The ${link("https://faucet.solana.com/", "Devnet faucet")} takes only the public address.</p>
+  </div>`;
+}
+
+function terms() {
+  return `<section class="cp-panel cp-terms" aria-label="Service terms">
+    <div class="cp-line"><h2>Ternary Bonsai 2B</h2><code>PTQ1_0</code></div>
+    <p>The buyer selects the first token locally. Each paid token requires 96 encrypted projections from the worker.</p>
+    <dl>
+      <div><dt>Network</dt><dd>Solana Devnet</dd></div>
+      <div><dt>Worker owner</dt><dd>${pins.worker_owner.slice(0, 10)}…${pins.worker_owner.slice(-8)}</dd></div>
+      <div><dt>Lease capacity</dt><dd>${leaseTokens} paid tokens</dd></div>
+      <div><dt>Billing unit</dt><dd>${pins.unit_price} lamport / 24 projections</dd></div>
+      <div><dt>Deposits</dt><dd data-deposits></dd></div>
+      <div><dt>Work ordered</dt><dd data-groups></dd></div>
+      <div><dt>Output</dt><dd data-output></dd></div>
+      <div class="cp-total"><dt data-price>Deposit cap</dt><dd data-limit></dd></div>
+    </dl>
+    <p>The buyer authorizes each verified group separately. The worker can collect earned groups after a disconnect.
+      Fees and any vault rent are additional.</p>
+    <details>
+      <summary>Worker, pool and model pins</summary>
+      <dl>
+        <div><dt>Payment owner</dt><dd>${pins.worker_owner}</dd></div>
+        <div><dt>Ed448 public key</dt><dd>${pins.worker_ed448_pk}</dd></div>
+        <div><dt>ML-DSA-44 key hash</dt><dd>${pins.worker_mldsa44_hash}</dd></div>
+        <div><dt>Pool</dt><dd>${pins.pool}</dd></div>
+        <div><dt>Service</dt><dd>${pins.endpoint}</dd></div>
+        <div><dt>GGUF SHA-256</dt><dd>${pins.model_sha256}</dd></div>
+      </dl>
+    </details>
+    <div data-export hidden>
+      <div class="cp-line">
+        <button type="button" data-download>${downloadIcon}Offer JSON</button>
+        <span data-until></span>
       </div>
-      <div>
-        <h2>2. Review and fund one token</h2>
-        <p data-wait>Check the offer above when you’re ready. Wait for a current price before funding.</p>
-        <div data-purchase hidden>
-          <p>Set <code>DEVNET_PAYER</code> to your private Solana keypair file path.
-          The launcher creates <code>$JOB/purchase</code> and checks the current price and worker.
-          Running this command can spend Devnet SOL. The worker takes one buyer at a time
-          and may become busy before your deposit lands.</p>
-          <pre data-command></pre>
-          <button type="button" data-copy>Copy purchase command</button>
-          <span role="status" data-copied></span>
+      <p data-export-note hidden>Append <code>--offer PATH</code> to <code>buy</code> to check this file alongside the live offer before signing.</p>
+    </div>
+  </section>`;
+}
+
+export function mountService(root: HTMLElement) {
+  root.classList.add("compute");
+  root.innerHTML = `
+    <div class="cp-head">
+      <div><h1>Confidential inference</h1>
+        <p class="cp-compact">Ternary Bonsai 2B · Solana Devnet</p>
+      </div>
+      <div class="cp-market">
+        <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>
+        <button type="button" data-refresh>${refreshIcon}Refresh offer</button>
+      </div>
+    </div>
+    <div class="cp-grid">
+      <section class="cp-panel cp-buyer" aria-label="Native buyer">
+        <div class="cp-tabs" role="group" aria-label="Buyer commands">
+          <button type="button" data-tab="purchase" aria-pressed="true">New purchase</button>
+          <button type="button" data-tab="setup" aria-pressed="false">Build buyer</button>
+          <button type="button" data-tab="recovery" aria-pressed="false">Recovery</button>
         </div>
+        <div class="cp-body">
+          <div class="cp-config">
+            <div class="cp-quantity">
+              <label><span>Paid tokens <span class="cp-range">1–${orderLimit}</span></span>
+                <input type="number" data-tokens min="1" max="${orderLimit}" step="1" value="${leaseTokens}"
+                  inputmode="numeric" autocomplete="off" aria-describedby="cp-quantity-error">
+              </label>
+              <div>Per token<strong>${tokenPrice} lamports</strong></div>
+              <div>Deposit cap<strong data-cap aria-live="polite"></strong></div>
+            </div>
+            <p class="cp-schedule" data-schedule>
+              <b data-lease-count></b> · <span data-split></span>
+              <span data-multiple>Each deposit incurs a fee. The buyer keeps model state and waits up to 10 minutes for settlement and a fresh offer between leases.</span>
+            </p>
+            <span role="alert" id="cp-quantity-error"></span>
+            <div class="cp-controls">
+            <label>Prompt format<select data-format>
+              <option value="text">UTF-8 text</option>
+              <option value="ids">JSON token IDs</option>
+            </select></label>
+            <label>Devnet RPC<select data-rpc>
+              <option value="default">Default</option>
+              <option value="helius">Configured Helius</option>
+            </select></label>
+            <label>Purchase directory<span class="cp-path"><span>$JOB/</span><input data-dir value="purchase"
+              autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="cp-error"></span></label>
+            <span role="alert" id="cp-error"></span>
+            </div>
+          </div>
+          ${purchase()}
+          ${recovery()}
+          ${setup()}
+          <div class="cp-links">${link(guide, "Native buyer guide")}${link(repository + "/blob/main/scripts/buy-confidential", "Launcher source")}</div>
+        </div>
+      </section>
+      <div class="cp-sidebar">
+        ${terms()}
+        <section class="cp-data" aria-label="Data visibility">
+          <h2>Data visibility</h2>
+          <dl>
+            <div><dt>Device</dt><dd>Prompt, output, verification data and payer key</dd></div>
+            <div><dt>Gateway &amp; worker</dt><dd>Encrypted inputs, traffic size, timing and payment details</dd></div>
+            <div><dt>Public ledger</dt><dd>Payer address and deposit amount</dd></div>
+          </dl>
+        </section>
       </div>
-      <div>
-        <h2>3. Verify or recover</h2>
-        <p>Keep the original prompt, keys and private purchase directory. If a connection drops after funding,
-        check the original payment before starting another. A missing reply can still leave funds reserved.</p>
-        <details><summary>Check the result or prepare a refund</summary>
-          <p>Check the original reservation. If its status is unclear, keep the files and avoid another deposit.</p>
-          <pre>scripts/buy-confidential status "$JOB/purchase"</pre>
-          <p>If the reservation is live and the buyer never started, wait for an available worker
-          and use that same deposit. This command stops if a local session already exists.</p>
-          <pre>scripts/buy-confidential use-funded "$JOB/prompt.txt" "$JOB/purchase"</pre>
-          <p>For a completed purchase, replay the saved result locally and read both tokens.</p>
-          <pre>scripts/buy-confidential verify "$JOB/prompt.txt" "$JOB/purchase"</pre>
-          <p>For an unspent reservation after expiry, prepare a refund from the same directory.</p>
-          <pre>scripts/buy-confidential refund "$JOB/purchase"</pre>
-          <p>Preparation alone returns no funds. Submit <code>$JOB/purchase/settlement.json</code> with a fee payer and a
-          sponsor journal using ${link(repository + "/blob/main/docs/notes/solana-payword-rpc.md", "settlement instructions")}.
-          A worker claim can still settle first.</p>
-        </details>
-      </div>
-    </section>
-    <div class="service-links"><a href="#inference/full">Review a recorded purchase →</a>
-      <a href="#network">Check network status →</a></div>`;
+    </div>`;
 
-  const get = (selector: string) => root.querySelector<HTMLElement>(selector)!;
-  const refresh = root.querySelector<HTMLButtonElement>("[data-refresh]")!;
-  const title = get("strong");
-  const note = get('[role="status"] p');
-  const command = get("[data-command]");
-  const copied = get("[data-copied]");
-  let expires = 0;
-  let timer: number | undefined;
+  const get = <T extends HTMLElement = HTMLElement>(selector: string) => root.querySelector<T>(selector)!;
+  const tokens = get<HTMLInputElement>("[data-tokens]");
+  const format = get<HTMLSelectElement>("[data-format]");
+  const lease = get<HTMLSelectElement>("[data-lease]");
+  const rpc = get<HTMLSelectElement>("[data-rpc]");
+  const dir = get<HTMLInputElement>("[data-dir]");
+  const refresh = get<HTMLButtonElement>("[data-refresh]");
+  const state = get("[data-state]");
+  const sections = Array.from(root.querySelectorAll<HTMLElement>("[data-action]"));
+  let offer: WorkerReport["offer"];
+  let watcher: ReturnType<typeof watchWorker> | undefined;
+  let feedback: number | undefined;
+  let disposed = false;
 
-  function close(heading: string, detail: string) {
-    window.clearTimeout(timer);
-    expires = 0;
-    title.textContent = heading;
-    note.textContent = detail;
-    get("[data-terms]").hidden = get("[data-purchase]").hidden = true;
-    get("[data-wait]").hidden = false;
-    command.textContent = copied.textContent = "";
-  }
-  if ("DREGG_FILES" in window || location.origin !== site) {
-    close("Live offers on fi-demo.dregg.pro", "Use the hosted workbench to check availability.");
-    refresh.outerHTML = link(site + "/#buy", "Open hosted workbench");
-    return;
-  }
-  function expire() {
-    close("Offer expired", "Check again for a current price and worker.");
-  }
-  async function check() {
-    close("Checking for an offer…", "");
-    refresh.disabled = true;
-    try {
-      const data = await new DreggFiApi(site).request("/v1/inference/offer", { timeoutMs: 6000 });
-      if (data.version === 1 && data.available === false) {
-        close("No worker available", "New purchases are closed. Try again later.");
-        return;
+  function update() {
+    const count = tokens.valueAsNumber;
+    const validCount = /^[1-9][0-9]*$/.test(tokens.value) && Number.isSafeInteger(count) && count <= orderLimit;
+    const total = count * tokenPrice;
+    const cap = validCount ? total + " lamports" : "—";
+    const leases = validCount ? Math.ceil(count / leaseTokens) : 0;
+    const size = (n: number) => Math.min(leaseTokens, count - (n - 1) * leaseTokens);
+    const full = Math.floor(count / leaseTokens);
+    const tail = count % leaseTokens;
+    const splits = [];
+    if (full > 0) splits.push(full + " × " + leaseTokens * tokenPrice);
+    if (tail > 0) splits.push("1 × " + tail * tokenPrice);
+    get("[data-schedule]").hidden = !validCount;
+    get("[data-lease-count]").textContent = leases + (leases === 1 ? " lease" : " leases");
+    get("[data-split]").textContent = splits.join(" + ") + " lamports";
+    get("[data-deposits]").textContent = validCount ? String(leases) : "—";
+    get("[data-multiple]").hidden = leases <= 1;
+    if (lease.dataset.count !== tokens.value) {
+      const selected = Number(lease.value) || 1;
+      lease.replaceChildren();
+      for (let n = 1; n <= leases; n++) {
+        const label = "Lease " + n + " of " + leases + " · " + (size(n) * tokenPrice) + " lamports";
+        lease.add(new Option(label, String(n)));
       }
-      const checked = offerTime(data);
-      const unit = Number(pins.unit_price);
-      const total = unit * pins.max_ticks;
-      expires = checked + 60_000;
-      timer = window.setTimeout(expire, Math.max(0, expires - Date.now()));
-      title.textContent = `Reserve ${lamports(total)}`;
-      note.textContent =
-        `Worker ${pins.worker_owner.slice(0, 8)}… · Checked ` +
-        new Date(checked).toISOString().slice(11, 19) +
-        " UTC";
-      get("[data-price]").textContent = `${pins.max_ticks} groups × ${lamports(unit)} per group`;
-      get("[data-owner]").textContent = pins.worker_owner;
-      get("[data-ed448]").textContent = pins.worker_ed448_pk;
-      get("[data-mldsa]").textContent = pins.worker_mldsa44_hash;
-      get("[data-pool]").textContent = pins.pool;
-      command.textContent = [
-        'scripts/buy-confidential buy "${JOB:?Set JOB}/prompt.txt" "$JOB/purchase"',
-        '--devnet-payer "${DEVNET_PAYER:?Set DEVNET_PAYER}"',
-        `--max-lamports ${total} --worker-owner ${pins.worker_owner}`,
-      ].join(" ");
-      get("[data-terms]").hidden = get("[data-purchase]").hidden = false;
-      get("[data-wait]").hidden = true;
-    } catch {
-      close("Offer unavailable", "We couldn’t confirm current terms. Check your connection and try again.");
-    } finally {
-      refresh.disabled = false;
+      lease.value = String(Math.min(selected, leases));
+      lease.dataset.count = tokens.value;
+    }
+    get(".cp-lease").hidden = leases <= 1;
+    const selected = Number(lease.value) || 1;
+    tokens.setAttribute("aria-invalid", String(!validCount));
+    get("#cp-quantity-error").textContent = validCount ? "" : "Enter a whole number from 1 to " + orderLimit + ".";
+    get("[data-cap]").textContent = get("[data-limit]").textContent = cap;
+    get("[data-public-cap]").textContent = validCount ? total + " Devnet lamports" : "";
+    get("[data-groups]").textContent = validCount ? count * pins.ticks_per_token + " groups" : "—";
+    get("[data-output]").textContent = validCount ? "1 local + " + count + " paid" : "—";
+    // Only a single, validated leaf under $JOB can enter the command.
+    const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(dir.value) && !/^(venv|sketches)$/i.test(dir.value);
+    dir.setAttribute("aria-invalid", String(!valid));
+    get("#cp-error").textContent = valid ? "" :
+      "Use 1–40 letters, digits, underscores or hyphens. Start with a letter or digit. The names venv and sketches are reserved.";
+    const ids = format.value === "ids";
+    const file = ids ? "prompt.json" : "prompt.txt";
+    const prompt = '"${JOB:?}/' + file + '"' + (ids ? " --ids" : "");
+    const directory = '"${JOB:?}/' + dir.value + '"';
+    const leaseDir = selected === 1 ? directory : '"${JOB:?}/' + dir.value + "/lease-" + selected + '"';
+    const retryFile = ids ? "restart.json" : "restart.txt";
+    const reusePrompt = selected === 1 ? prompt : '"${JOB:?}/' + retryFile + '"' + (ids ? " --ids" : "");
+    get("[data-reuse]").textContent = selected === 1
+      ? "This runs only the first lease."
+      : "Use a fresh prompt at $JOB/" + retryFile + " for this lease alone. It cannot resume the original continuation.";
+    const route = rpc.value === "helius" ? " --helius" : "";
+    const continued = " \\\n  ";
+    const owner = "--worker-owner " + pins.worker_owner;
+    const cli = "scripts/buy-confidential ";
+    const commands: Record<string, string> = {
+      checkout,
+      environment,
+      install,
+      prepare: cli + "prepare " + prompt,
+      buy: valid && validCount && offer ? cli + "buy " + prompt + " " + directory + route + continued +
+        '--devnet-payer "${DEVNET_PAYER:?}" --tokens ' + count + ' --max-lamports ' + total + continued + owner : "",
+      status: valid && validCount ? cli + "status " + leaseDir + route : "",
+      verify: valid ? cli + "verify " + prompt + " " + directory : "",
+      "use-funded": valid && validCount ? cli + "use-funded " + reusePrompt + " " + leaseDir + route +
+        " --tokens " + size(selected) + continued + owner : "",
+      refund: valid && validCount ? cli + "refund " + leaseDir + route : "",
+    };
+    get("[data-prompt]").textContent = "$JOB/" + file;
+    get("[data-purchase]").hidden = !offer || !valid || !validCount;
+    get("[data-wait]").hidden = !!offer;
+    for (const section of sections) {
+      const value = commands[section.dataset.action!]!;
+      section.hidden = !value;
+      const pre = section.querySelector("pre")!;
+      if (pre.textContent !== value) {
+        pre.textContent = value;
+        section.querySelector('[role="status"]')!.textContent = "";
+      }
     }
   }
-  refresh.onclick = () => void check();
-  get("[data-copy]").onclick = async () => {
-    if (Date.now() >= expires) return expire();
-    const text = command.textContent!;
-    try {
-      await navigator.clipboard.writeText(text);
-      if (text === command.textContent) copied.textContent = "Copied to clipboard.";
-    } catch {
-      copied.textContent = "Select the command above and copy it manually.";
-    }
+
+  function render(reading: WorkerReport) {
+    offer = reading.offer;
+    state.textContent = reading.title;
+    state.dataset.state = reading.state;
+    get("[data-time]").textContent = reading.observed ? "Checked " + utc(reading.observed) : "";
+    get("[data-export]").hidden = !offer;
+    get("[data-export-note]").hidden = true;
+    get("[data-until]").textContent = offer && reading.expires ? "Expires " + utc(reading.expires) : "";
+    get("[data-price]").textContent = offer ? "Deposit cap" : "Pinned cap";
+    const polling = !offer && reading.state !== "checking" && reading.state !== "reference";
+    get("[data-wait]").textContent = reading.detail + (polling ? " Checking again within 15 seconds." : "");
+    update();
+  }
+
+  function current() {
+    if (!offer || disposed) return false;
+    if (offerCurrent(offer)) return true;
+    void watcher?.refresh();
+    return false;
+  }
+
+  format.onchange = rpc.onchange = lease.onchange = dir.oninput = tokens.oninput = update;
+  const tabs = root.querySelectorAll<HTMLButtonElement>("[data-tab]");
+  for (const tab of tabs) {
+    tab.onclick = () => {
+      for (const button of tabs) button.setAttribute("aria-pressed", String(tab === button));
+      for (const view of root.querySelectorAll<HTMLElement>("[data-view]"))
+        view.hidden = tab.dataset.tab !== view.dataset.view;
+      get(".cp-config").hidden = tab.dataset.tab === "setup";
+      if (offer) current();
+    };
+  }
+  for (const section of sections) {
+    const pre = section.querySelector("pre")!;
+    const status = section.querySelector<HTMLElement>('[role="status"]')!;
+    section.querySelector("button")!.onclick = async () => {
+      if (section.dataset.action === "buy" && !current()) return;
+      const text = pre.textContent;
+      if (!text) return;
+      window.clearTimeout(feedback);
+      for (const item of sections) item.querySelector('[role="status"]')!.textContent = "";
+      try {
+        await navigator.clipboard.writeText(text);
+        if (!disposed && text === pre.textContent) {
+          status.textContent = "Command copied.";
+          feedback = window.setTimeout(() => { status.textContent = ""; }, 2500);
+        }
+      } catch {
+        status.textContent = "Clipboard unavailable. Select the command and copy manually.";
+      }
+    };
+  }
+  get("[data-download]").onclick = () => {
+    if (!current()) return;
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(offer, null, 2) + "\n"], { type: "application/json" }));
+    a.download = "dregg-offer.json";
+    a.click();
+    get("[data-export-note]").hidden = false;
+    window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
-  void check();
+  if ("DREGG_FILES" in window || location.origin !== site) {
+    render({ state: "reference", title: "Reference terms",
+      detail: "Live worker checks and new reservations are available on fi-demo.dregg.pro." });
+    refresh.outerHTML = link(site + "/#buy", "Open live service");
+  } else {
+    watcher = watchWorker(new DreggFiApi(site), root, render, refresh);
+  }
+  return () => {
+    disposed = true;
+    watcher?.dispose();
+    window.clearTimeout(feedback);
+    root.replaceChildren();
+  };
 }

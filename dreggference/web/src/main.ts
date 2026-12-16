@@ -4,7 +4,7 @@ import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
-import { watchInference } from "./payword";
+import { serviceSite, tokenPrice, leaseTokens, orderLimit, watchWorker } from "./inference-offer";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean,
   objectString, objectValue, responseSignature,
@@ -27,8 +27,9 @@ import {
   createDemoPasskey, createHardwarePasskey, demoPasskeyAvailable, unlockHardwarePasskey,
 } from "./webauthn_prf";
 
+const account = document.getElementById("account-view")!;
 function byId<T extends HTMLElement>(id: string): T {
-  const element = document.getElementById(id);
+  const element = account.querySelector(`#${id}`);
   if (!element) throw new Error(`Missing application element: ${id}`);
   return element as T;
 }
@@ -125,7 +126,7 @@ modulePromise.then((loaded) => {
     : "Single-threaded prover in this page (multi-threading needs a cross-origin-isolated page).";
   byId("prover-dot").classList.add("online");
 }, () => {
-  setText("prover-label", "PROVER · UNAVAILABLE");
+  setText("prover-label", "Unavailable");
   byId("prover-dot").classList.add("offline");
 });
 
@@ -179,8 +180,8 @@ let spentNullifiers = new Set<string>();
 
 function updateNetworkPresence(online: boolean): void {
   byId("network-dot").className = `status-dot ${online ? "online" : "offline"}`;
-  setText("network-label", online ? "DEVNET · CONNECTED" : "DEVNET · UNAVAILABLE");
-  document.querySelectorAll(".live-tag .status-dot").forEach((dot) => { dot.className = `status-dot ${online ? "online" : "offline"}`; });
+  setText("network-label", online ? "Solana Devnet" : "Devnet unavailable");
+  byId("network-error").hidden = online;
 }
 
 function spendTier() {
@@ -192,65 +193,84 @@ function renderTier(): void {
   setText("spend-tier", label);
 }
 
+function addressLink(id: string, address?: string): void {
+  const link = byId<HTMLAnchorElement>(id);
+  link.title = address ?? "";
+  link.removeAttribute("href");
+  if (address && /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) {
+    link.href = `https://explorer.solana.com/address/${address}?cluster=devnet`;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+  }
+  const text = address ? `${address.slice(0, 8)}…${address.slice(-6)}` : "—";
+  (link.firstElementChild ?? link).textContent = text;
+}
+
 function renderNetwork(): void {
   if (!network) return;
   renderTier();
   renderRoutes();
-  const pool = objectString(network.raw, "pool5_pda");
-  if (pool) {
-    const poolLink = byId<HTMLAnchorElement>("pool-link");
-    poolLink.href = `https://explorer.solana.com/address/${encodeURIComponent(pool)}?cluster=devnet`;
-    poolLink.title = pool;
-    poolLink.textContent = `${pool.slice(0, 9)}…${pool.slice(-7)} ↗`;
-  }
+  addressLink("pool-link", objectString(network.raw, "pool5_pda"));
+  addressLink("program-link", network.programId);
+  setText("network-slot", network.currentSlot?.toLocaleString() ?? "—");
   setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
   byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
   setText("hero-leaf-count", network.leafCount.toLocaleString());
   setText("hero-spine-tip", network.spineTip.toLocaleString());
-  setText("network-program", network.programId ? `Program ${network.programId.slice(0, 5)}…${network.programId.slice(-4)}` : "DreggFi Devnet Program");
-  const link = byId<HTMLAnchorElement>("program-link");
-  if (network.programId && /^[1-9A-HJ-NP-Za-km-z]{32,64}$/.test(network.programId)) {
-    link.href = `https://explorer.solana.com/address/${encodeURIComponent(network.programId)}?cluster=devnet`;
-  }
   renderRecentTransactions();
   renderBalances();
 }
 
+const transactions = new Map<string, [string, string]>([
+  ["faucet_usdc", ["Faucet deposit", "USDC"]],
+  ["faucet_wsol", ["Faucet deposit", "wSOL"]],
+  ["faucet_dregg", ["Faucet deposit", "DREGG"]],
+  ["flash_swap_usdc_to_wsol", ["Atomic swap", "USDC → wSOL"]],
+  ["flash_swap_wsol_to_usdc", ["Atomic swap", "wSOL → USDC"]],
+  ["joinsplit_direct_l1", ["Private send", "Pool5"]],
+  ["joinsplit_layerless_spine", ["Private send", "Spine"]],
+  ["init_pool5", ["Pool creation", "Pool5"]],
+  ["init_zk_spine_vault", ["Vault creation", "Spine"]],
+  ["init_wsol_usdc_amm", ["Market creation", "wSOL / USDC"]],
+]);
+
 function renderRecentTransactions(): void {
   const container = byId("recent-transactions");
   const value = objectValue(network?.raw, "recent_txs");
-  if (!Array.isArray(value) || value.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "empty-state";
-    empty.textContent = "No recent daemon activity.";
-    container.replaceChildren(empty);
-    return;
-  }
   const fragment = document.createDocumentFragment();
-  for (const entry of value.slice(-6).reverse()) {
-    const signature = objectString(entry, "tx_signature", "signature");
+  for (const entry of Array.isArray(value) ? value.slice(-6).reverse() : []) {
+    const signature = responseSignature(entry);
     if (!signature) continue;
-    try {
-      const link = document.createElement("a");
-      link.className = "transaction-link";
-      const external = explorerTransactionUrl(signature);
-      link.href = objectString(entry, "kind")?.startsWith("flash_swap_")
-        ? "/explorer/#" + signature : external;
+    const kind = objectString(entry, "kind", "type", "label") ?? "Transaction";
+    const [label, route] = transactions.get(kind) ?? [kind.replaceAll("_", " "), "—"];
+    const row = document.createElement("tr");
+    row.insertCell().textContent = label;
+    row.insertCell().textContent = route;
+    const link = document.createElement("a");
+    link.title = signature;
+    if (kind.startsWith("flash_swap_") || kind === "joinsplit_direct_l1") {
+      link.href = "#explorer/" + signature;
+    } else {
+      link.href = explorerTransactionUrl(signature);
       link.target = "_blank";
       link.rel = "noopener noreferrer";
-      const label = document.createElement("span");
-      label.textContent = objectString(entry, "kind", "type", "label") ?? "Devnet transaction";
-      const hash = document.createElement("span");
-      hash.textContent = `${signature.slice(0, 6)}…↗`;
-      link.append(label, hash);
-      fragment.append(link);
-    } catch { /* Ignore malformed daemon history entries. */ }
+    }
+    link.textContent = `${signature.slice(0, 8)}…${signature.slice(-6)} ${link.target ? "↗" : "→"}`;
+    row.insertCell().append(link);
+    fragment.append(row);
+  }
+  if (!fragment.childElementCount) {
+    const row = document.createElement("tr");
+    const cell = row.insertCell();
+    cell.colSpan = 3;
+    cell.textContent = online ? "No recent transactions reported." : "Relay history unavailable.";
+    fragment.append(row);
   }
   container.replaceChildren(fragment);
 }
 
 let statusGeneration = 0;
-async function refreshStatus(showError = false): Promise<boolean> {
+async function refreshStatus(): Promise<boolean> {
   const generation = ++statusGeneration;
   try {
     const status = readNetworkStatus(await api.status());
@@ -273,6 +293,7 @@ async function refreshStatus(showError = false): Promise<boolean> {
     keys = localKeys;
     network = status;
     online = true;
+    setText("network-updated", "Updated " + new Date().toLocaleTimeString());
     updateNetworkPresence(true);
     renderNetwork();
     cipherclerk.emit("status", { network: network.network, leafCount: network.leafCount });
@@ -282,7 +303,11 @@ async function refreshStatus(showError = false): Promise<boolean> {
     online = false;
     renderRoutes();
     updateNetworkPresence(false);
-    if (showError) toast(errorMessage(error), true);
+    setText("network-error", errorMessage(error));
+    if (!network) {
+      setText("network-updated", "No snapshot");
+      renderRecentTransactions();
+    }
     return false;
   }
 }
@@ -320,15 +345,39 @@ function treeSync(tree: LeafTree): TreeSync {
   return syncState.spine;
 }
 
+// A proof can spend at most two notes under a single tree root. Keep
+// the UI's limits and actual input selection on the same rule.
+function spendCandidates(asset: AssetInfo, tree: LeafTree): OwnedNote[] {
+  return availableNotes(asset, [tree])
+    .sort((a, b) => a.amount > b.amount ? -1 : a.amount === b.amount ? 0 : 1)
+    .slice(0, 2);
+}
+
+function spendLimit(asset: AssetInfo, tree: LeafTree): bigint {
+  return spendCandidates(asset, tree).reduce((sum, note) => sum + note.amount, 0n);
+}
+
+function renderSendAvailable(): void {
+  const asset = network?.assets[select("send-asset").value as AssetKey];
+  if (!asset || !syncState) return setText("send-available", "Available —");
+  const l1 = spendLimit(asset, "pool5_l1");
+  const spine = input("settlement-layerless").checked ? spendLimit(asset, "layerless_spine") : 0n;
+  setText("send-available", `Max incl. fee ${formatUnits(l1 > spine ? l1 : spine, asset.decimals)} ${asset.symbol}`);
+}
+
 function renderBalances(): void {
   for (const key of ["wsol", "usdc", "dregg"] as const) {
     const asset = network?.assets[key];
-    const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
+    const owned = asset ? availableNotes(asset) : [];
+    const total = owned.reduce((sum, note) => sum + note.amount, 0n);
+    addressLink(`mint-${key}`, asset?.mint);
+    setText(`notes-${key}`, asset && syncState ? owned.length.toLocaleString() : "—");
     setText(`balance-${key}`, asset && syncState ? formatUnits(total, asset.decimals) : "—");
   }
+  renderSendAvailable();
   const sellKey = select("swap-sell-asset").value as AssetKey;
   const asset = network?.assets[sellKey];
-  const total = asset ? availableNotes(asset, ["pool5_l1"]).reduce((sum, note) => sum + note.amount, 0n) : 0n;
+  const total = asset ? spendLimit(asset, "pool5_l1") : 0n;
   setText("swap-sell-available", asset && syncState ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
 }
 
@@ -515,27 +564,16 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     replaceDeliveries([]);
     notes.clear();
     spentNullifiers = new Set();
-    byId("workspace").hidden = false;
-    // A deep link can choose the initial panel only. It never populates
-    // payment fields or authorizes a wallet operation.
-    const task = new URLSearchParams(location.search).get("task");
-    if (task === "recover") {
-      activateTab("send");
-      byId<HTMLDetailsElement>("send-lookup").open = true;
-      byId("send-lookup").scrollIntoView({block: "center"});
-    } else if (task === "swap" || task === "send" || task === "ai" || task === "wallet") {
-      activateTab(task);
-      byId("workspace").scrollIntoView({block: "start"});
-    }
-    byId("locked-actions").hidden = true;
-    byId("unlocked-identity").hidden = false;
     setText("identity-short", shortHash(opened.ownerRoot));
-    setText("custody-badge", secret.demo ? "DEVNET DEMO" : "HARDWARE PRF");
+    setText("custody-badge", secret.demo ? "Temporary" : "Passkey");
     setText("receiving-address", `dreggfi5:${bytesToBase64Url(opened.raw)}`);
     setText("owner-root", bytesToHex(opened.ownerRoot));
     byId("owner-root").setAttribute("title", bytesToHex(opened.ownerRoot));
     setText("credential-id", credentialId);
-    toast(secret.demo ? "Demo vault open. Hardware PRF is not in use." : "Hardware passkey vault unlocked.");
+    if (new URLSearchParams(location.search).get("task") === "recover") {
+      byId<HTMLDetailsElement>("send-lookup").open = true;
+    }
+    renderIdentity();
     cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
     // A failed daemon scan does not invalidate a locally opened wallet.
     renderBalances();
@@ -548,9 +586,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     vault = undefined;
     descriptor = undefined;
     clearContacts();
-    byId("workspace").hidden = true;
-    byId("locked-actions").hidden = false;
-    byId("unlocked-identity").hidden = true;
+    renderIdentity();
     toast(errorMessage(error), true);
   } finally {
     secret?.prf.fill(0);
@@ -570,9 +606,11 @@ function lockWallet(): void {
   notes.clear();
   spentNullifiers = new Set();
   syncState = undefined;
-  byId("workspace").hidden = true;
-  byId("locked-actions").hidden = false;
-  byId("unlocked-identity").hidden = true;
+  byId<HTMLDialogElement>("audit-dialog").close();
+  for (const id of ["audit-form", "send-form", "swap-form", "faucet-form"]) byId<HTMLFormElement>(id).reset();
+  for (const id of ["identity-short", "custody-badge", "receiving-address", "owner-root", "credential-id"]) setText(id, "");
+  byId("owner-root").removeAttribute("title");
+  renderIdentity();
   clearContacts();
   input("send-reference").value = "";
   replaceDeliveries([]);
@@ -583,7 +621,7 @@ function lockWallet(): void {
   byId("send-result").hidden = true;
   setText("poi-status", "NOT SUBMITTED");
   byId("poi-status").className = "badge";
-  setText("scan-status-text", "No scan performed this session");
+  setText("scan-status-text", "Waiting for scan");
   byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
   renderBalances();
   byId("faucet-next").hidden = true;
@@ -591,6 +629,7 @@ function lockWallet(): void {
   byId("faucet-result").hidden = true;
   byId("swap-result").replaceChildren();
   byId("swap-result").hidden = true;
+  renderRoutes();
   if (closing) toast("Wallet locked. Clearing custody…");
 }
 
@@ -614,12 +653,11 @@ function selectInputs(asset: AssetInfo, required: bigint, trees: readonly LeafTr
   const { descriptor: activeDescriptor } = requireVault();
   const { depth } = requirePool();
   for (const tree of trees) {
-    const candidates = availableNotes(asset, [tree])
-      .sort((left, right) => left.amount === right.amount ? 0 : left.amount > right.amount ? -1 : 1);
+    const candidates = spendCandidates(asset, tree);
     const real: OwnedNote[] = [];
     let total = 0n;
     for (const note of candidates) {
-      if (real.length >= 2 || total >= required) break;
+      if (total >= required) break;
       real.push(note);
       total += note.amount;
     }
@@ -684,6 +722,7 @@ async function faucet(event: SubmitEvent): Promise<void> {
     });
     byId("faucet-next").hidden = false;
     select("send-asset").value = key;
+    renderSendAvailable();
     if (amount < 10n ** BigInt(asset.decimals)) input("send-amount").value = formatUnits(amount, asset.decimals);
   } catch (error) {
     if (session !== descriptor) return;
@@ -1072,17 +1111,74 @@ async function send(event: SubmitEvent): Promise<void> {
   }
 }
 
-const inference = watchInference(api, byId("ai-channel-state"), byId("ai-tick-state"), button("ai-refresh"), byId("ai-model"), byId("ai-phase"));
-inference(!document.hidden);
-document.addEventListener("visibilitychange", () => inference(!document.hidden));
+// Keep wallet balances and public service capacity independent. This view
+// survives navigation, so the watcher resumes when the wallet reopens.
+const workerRefresh = button("ai-refresh");
+const liveService = location.origin === serviceSite && !("DREGG_FILES" in window);
+const workerWatch = liveService ? watchWorker(new DreggFiApi(serviceSite), account, (reading) => {
+  const { title, detail, offer } = reading;
+  setText("ai-phase", title);
+  setText("ai-tick-state", detail);
+  byId("ai-phase").classList.toggle("available", !!offer);
+  byId("ai-terms").hidden = !offer;
+  if (offer) {
+    setText("ai-model", offer.model);
+    setText("ai-channel-state", tokenPrice + " lamports per token");
+    setText("ai-lease", "1–" + orderLimit + " tokens · " + leaseTokens + " per lease");
+  }
+}, workerRefresh) : undefined;
+if (!liveService) {
+  workerRefresh.hidden = true;
+  setText("ai-phase", "Service details");
+  setText("ai-tick-state", "Live offers are available on fi-demo.dregg.pro.");
+}
 
-function activateTab(name: string): void {
-  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
-    const active = tab.dataset.tab === name;
-    tab.classList.toggle("active", active);
-    tab.setAttribute("aria-selected", String(active));
-    byId(`panel-${tab.dataset.tab}`).hidden = !active;
-  });
+const actions = new Map([
+  ["faucet", "Devnet faucet"], ["send", "Private send"],
+  ["receive", "Receive"], ["swap", "Atomic swap"],
+]);
+let walletRoute = "wallet";
+
+// The shell retains this view across navigation. A route selects UI only,
+// never payment fields, credentials or operations.
+export function showWallet(name: string): void {
+  workerWatch?.resume();
+  walletRoute = actions.has(name) || name === "recover" || name === "ai" ? name : "wallet";
+  const unlocked = !!descriptor;
+  const active = walletRoute === "wallet" && unlocked ? "faucet" : walletRoute;
+  const title = actions.get(active);
+  byId("transaction-panel").hidden = !title;
+  byId("close-operation").hidden = walletRoute === "wallet";
+  setText("transaction-heading", title ?? "");
+  setText("wallet-route", walletRoute === "wallet" ? "" : title ?? (walletRoute === "recover" ? "Recovery" : "Inference"));
+  for (const key of actions.keys()) {
+    byId(`panel-${key}`).hidden = key !== active;
+    const tab = byId(`tab-${key}`);
+    if (key === walletRoute) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  byId("unlock-hint").hidden = unlocked;
+  setText("unlock-hint", active === "receive" ? "Unlock to view and copy your receiving descriptor." :
+    "Unlock your wallet to use this form.");
+  byId<HTMLFieldSetElement>("transaction-fields").disabled = !unlocked;
+  byId("transaction-fields").hidden = !unlocked && active === "receive";
+  setText("passkey-help", walletRoute === "recover"
+    ? "Unlock with the original passkey to check sends and saved orders."
+    : "Each wallet uses a separate passkey with PRF support.");
+  if (walletRoute === "recover" && unlocked) byId<HTMLDetailsElement>("send-lookup").open = true;
+  if (walletRoute === "ai") byId<HTMLDetailsElement>("panel-ai").open = true;
+}
+
+function renderIdentity(): void {
+  const unlocked = !!descriptor;
+  byId("locked-actions").hidden = unlocked;
+  byId("passkey-help").hidden = unlocked;
+  byId("balance-lock").hidden = unlocked;
+  byId("unlocked-identity").hidden = !unlocked;
+  byId("workspace").hidden = !unlocked;
+  button("demo-passkey").hidden = unlocked || !demoPasskeyAvailable();
+  showWallet(walletRoute);
+  document.dispatchEvent(new CustomEvent("dregg-wallet", { detail: { unlocked } }));
 }
 
 function reverseSwap(): void {
@@ -1132,8 +1228,19 @@ async function exportAuditKey(event: SubmitEvent): Promise<void> {
 }
 
 input("require-standard").addEventListener("change", renderTier);
-input("settlement-direct").addEventListener("change", renderRoutes);
-input("settlement-layerless").addEventListener("change", renderRoutes);
+for (const id of ["settlement-direct", "settlement-layerless"]) {
+  input(id).addEventListener("change", () => { renderRoutes(); renderSendAvailable(); });
+}
+select("send-asset").addEventListener("change", renderSendAvailable);
+button("refresh-network").addEventListener("click", async () => {
+  const control = button("refresh-network");
+  setBusy(control, true);
+  try {
+    if (descriptor) await syncNotes();
+    else await refreshStatus();
+  } catch (error) { toast(errorMessage(error), true); }
+  finally { setBusy(control, false); }
+});
 button("create-passkey").addEventListener("click", () => void unlock("create"));
 button("unlock-passkey").addEventListener("click", () => void unlock("existing"));
 button("demo-passkey").addEventListener("click", () => void unlock("demo"));
@@ -1208,41 +1315,29 @@ button("check-send").addEventListener("click", async () => {
   catch (error) { toast(errorMessage(error), true); }
   finally { setBusy(check, false); }
 });
-button("copy-address").addEventListener("click", () => void navigator.clipboard.writeText(byId("receiving-address").textContent ?? "").then(() => toast("Stealth descriptor copied.")).catch((error) => toast(errorMessage(error), true)));
+button("copy-address").addEventListener("click", async () => {
+  if (!descriptor) return;
+  const address = byId("receiving-address");
+  try {
+    await navigator.clipboard.writeText(address.textContent ?? "");
+    toast("Descriptor copied.");
+  } catch {
+    window.getSelection()?.selectAllChildren(address);
+    toast("Copy the selected descriptor manually.", true);
+  }
+});
 byId("faucet-form").addEventListener("submit", (event) => void faucet(event));
 byId("swap-form").addEventListener("submit", (event) => void swap(event));
 byId("send-form").addEventListener("submit", (event) => void send(event));
 byId("audit-form").addEventListener("submit", (event) => void exportAuditKey(event));
 button("open-audit-export").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").showModal());
 button("close-audit").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").close());
-for (const action of ["send", "swap"] as const) {
-  button(action + "-get-funds").addEventListener("click", () => {
-    activateTab("wallet");
-    byId("faucet-form").scrollIntoView({block: "center"});
-  });
-  button("next-" + action).addEventListener("click", () => {
-    activateTab(action);
-    byId("tab-" + action).scrollIntoView({block: "start"});
-  });
-}
 button("swap-direction").addEventListener("click", reverseSwap);
 select("swap-sell-asset").addEventListener("change", () => normalizeSwapAssets("sell"));
 select("swap-buy-asset").addEventListener("change", () => normalizeSwapAssets("buy"));
 select("faucet-asset").addEventListener("change", () => {
   const key = select("faucet-asset").value;
   input("faucet-amount").value = key === "usdc" ? "25" : key === "wsol" ? "0.25" : "100";
-});
-document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
-  tab.addEventListener("click", () => activateTab(tab.dataset.tab!));
-  tab.addEventListener("keydown", (event) => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-    const tabs = [...document.querySelectorAll<HTMLButtonElement>("[data-tab]")];
-    const current = tabs.indexOf(tab);
-    const next = tabs[(current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length]!;
-    event.preventDefault();
-    next.focus();
-    activateTab(next.dataset.tab!);
-  });
 });
 byId("endpoint-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -1263,29 +1358,5 @@ const cipherclerk = installCipherclerkBridge({
   getNetwork: () => network,
   lockVault: lockWallet,
 });
-// The standalone lab only serves /v1/lab/*, so wallet status errors do not belong over it.
 renderRoutes();
-void refreshStatus(!wantsLab());
-
-// Developer protocol lab: loaded only on request (#lab, #lab/roles, ?lab=1, Ctrl+Shift+L, footer trigger).
-function wantsLab(): boolean {
-  return /^#lab(?:\/(?:roles|prover)(?:\/|$)|$)/.test(window.location.hash) || new URLSearchParams(window.location.search).get("lab") === "1";
-}
-async function protocolLab(mode: "open" | "toggle"): Promise<void> {
-  try {
-    const lab = await import("./lab");
-    if (mode === "open") lab.openProtocolLab(api);
-    else lab.toggleProtocolLab(api);
-  } catch (error) {
-    toast(`Protocol lab failed to load: ${errorMessage(error)}`, true);
-  }
-}
-document.addEventListener("keydown", (event) => {
-  if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "l") {
-    event.preventDefault();
-    void protocolLab("toggle");
-  }
-});
-window.addEventListener("hashchange", () => { if (wantsLab()) void protocolLab("open"); });
-byId("lab-trigger").addEventListener("click", () => void protocolLab("toggle"));
-if (wantsLab()) void protocolLab("open");
+void refreshStatus();

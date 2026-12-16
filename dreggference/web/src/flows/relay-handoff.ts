@@ -96,8 +96,8 @@ export function mountHandoff(root: HTMLElement, run: string): void {
   const paid = run === "sol-eth-paid";
   if (!paid && run !== "sol-eth-refund") throw Error("Expected a SOL → ETH order");
   root.dataset.handoff = run;
-  root.innerHTML = `<h3>Take over a stalled relay</h3>
-    <p>The relay sent a page and disappeared before getting a reply. You can pay the next fee. Which work can you keep?</p>
+  root.innerHTML = `<h3>Relay recovery</h3>
+    <p>A replacement relay reconciles a missing reply against the bank and the previous relay’s journal.</p>
     <fieldset disabled>
       <label>Reply lost after<select data-step></select></label>
       <label>Fresh bank read<select data-bank>
@@ -106,7 +106,7 @@ export function mountHandoff(root: HTMLElement, run: string): void {
         <option value="changed">One byte differs</option>
         <option value="settled">Already settled</option>
       </select></label>
-      <label>Available to you<select data-access>
+      <label>Recovery material<select data-access>
         <option value="suffix">Signers + remaining headers</option>
         <option value="full">All headers, no old keys</option>
         <option value="pruned">Remaining headers, no keys</option>

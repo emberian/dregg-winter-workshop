@@ -34,19 +34,19 @@ function status(out: HTMLOutputElement, message: string, kind = "") {
 const problem = (e: unknown) => (e instanceof Error ? e.message : "Unexpected error");
 
 function swapCheck(root: HTMLElement) {
-  root.innerHTML = `<h3>Test the proof</h3>
-    <p>Check the original payment or change the amount by just one lamport.</p>
+  root.innerHTML = `<h3>Swap proof</h3>
+    <p>The proof binds the exact return to the order. The minimum was 0.08 wSOL.</p>
     <div class="proof-controls">
-      <label>Received · wSOL<input type="text" id="amount" inputmode="decimal" value="0.094965947" autocomplete="off" maxlength="21"></label>
-      <button type="button" class="primary" id="check">Verify proof <span aria-hidden="true">↗</span></button>
-      <button type="button" id="change">Add 1 lamport</button>
-      <button type="button" class="plain" id="restore">Reset</button>
+      <label>Received · wSOL<input type="text" id="pr-amount" inputmode="decimal" value="0.094965947" autocomplete="off" maxlength="21"></label>
+      <button type="button" class="primary" id="pr-check">Verify proof</button>
+      <button type="button" id="pr-change">Add 1 lamport</button>
+      <button type="button" class="plain" id="pr-restore">Reset</button>
     </div>
-    <output aria-live="polite">Ready to check the 224,106-byte proof in your browser.</output>
+    <output aria-live="polite">224,106-byte proof available for local verification.</output>
     <details><summary>Inspect the 80-byte receipt</summary><code></code><p class="subtle">The middle 32 bytes after the tag and key identify the original payment statement. Editing the amount changes that statement.</p><a download="coreceipt-proof.bin">Download proof ↓</a></details>`;
   const amount = root.querySelector("input")!;
   const out = root.querySelector("output")!;
-  const btn = root.querySelector<HTMLButtonElement>("#check")!;
+  const btn = root.querySelector<HTMLButtonElement>("#pr-check")!;
   const link = root.querySelector("a")!;
   const code = root.querySelector("code")!;
   link.href = window.DREGG_FILES
@@ -86,18 +86,18 @@ function swapCheck(root: HTMLElement) {
       v === undefined
         ? "Enter a nonnegative wSOL amount with up to 9 decimal places."
         : v === 94965947n
-          ? "Ready to check the 224,106-byte proof in your browser."
+          ? "224,106-byte proof available for local verification."
           : v >= 80000000n
-            ? "This amount still meets the minimum. Verify it against the original proof."
+            ? "Above or at the minimum. The proof binds a different return."
             : "This amount falls below the order’s minimum.",
     );
   }
   amount.oninput = edit;
-  root.querySelector<HTMLButtonElement>("#restore")!.onclick = () => {
+  root.querySelector<HTMLButtonElement>("#pr-restore")!.onclick = () => {
     amount.value = "0.094965947";
     edit();
   };
-  root.querySelector<HTMLButtonElement>("#change")!.onclick = () => {
+  root.querySelector<HTMLButtonElement>("#pr-change")!.onclick = () => {
     const v = (parse() ?? 94965947n) + 1n;
     amount.value = v / 1000000000n + "." + (v % 1000000000n).toString().padStart(9, "0");
     edit();
@@ -138,10 +138,10 @@ function swapCheck(root: HTMLElement) {
 
 function historyCheck(root: HTMLElement, run: string) {
   const mask = run.endsWith("refund") ? 2 : 1;
-  root.innerHTML = `<h3>Check a historical ${mask === 2 ? "absence" : "payment"}</h3>
-    <p>This separate local capture starts at block 74. Trace ${mask === 2 ? "48 links to an empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
+  root.innerHTML = `<h3>Historical ${mask === 2 ? "absence" : "payment"}</h3>
+    <p>Separate Osaka capture · Block 74 through ${mask === 2 ? "48 links to the empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
     <div class="buttons"><button>Verify history</button><button>Change block 42 &amp; verify</button></div>
-    <output>Ready to check the archive against the supplied block hash.</output>
+    <output>Pending verification against the supplied block hash.</output>
     <small>Assumes the recorded checkpoint. This checks execution evidence only. It cannot choose the canonical chain, pay a solver or issue a refund.</small>`;
   const out = root.querySelector("output")!;
   const buttons = root.querySelectorAll("button");
@@ -194,7 +194,7 @@ function historyCheck(root: HTMLElement, run: string) {
 }
 
 function quoteCheck(root: HTMLElement) {
-  root.innerHTML = `<h3>Price a SOL delivery</h3><p>The recorded quote adds 2 million lamports for the exit and a flat service charge. Test a different recipient amount.</p>
+  root.innerHTML = `<h3>SOL delivery quote</h3><p>The recorded rate includes an exit fee of 2,000,000 lamports and a flat service charge.</p>
     <label>Net lamports<input type="text" inputmode="numeric" value="48000000" maxlength="20"></label>
     <button class="plain">Reset</button><output></output>
     <small>Recalculates the local quote of 20,000,000 wei per lamport with a 250,000,000,000,000 wei service charge. Funding gas is extra. No current exchange rate or live order.</small>`;
@@ -237,13 +237,13 @@ function batchCheck(root: HTMLElement, run: string) {
   const split = "rankCheck" in batch
     ? splitDelivery.runs.find((entry) => entry.rate === r.rate)?.receipt
     : undefined;
-  root.innerHTML = `<h3>Who pays for verification?</h3>
-  <p>Compare actual gas from the same proofs on two local histories, including root publication and independent withdrawals.</p>
+  root.innerHTML = `<h3>Verification costs</h3>
+  <p>Gas for the same proofs on two local histories, including root publication and independent withdrawals.</p>
   <label>Gas price · gwei<input type="number" value="1" min="0" step="any"></label>
-  <label>Share of the bill<select><option value="1">Entire group</option><option value="${r.width}">Mean per wallet</option></select></label>
+  <label>Allocation<select><option value="1">Entire group</option><option value="${r.width}">Mean per wallet</option></select></label>
   <output></output>
   <small>Excludes funding and verifier setup. Average costs do not establish individual fees.</small>
-  <label>Follow a recipient<select data-recipient>${Array.from({length:r.width}, (_, i) =>
+  <label>Wallet<select data-recipient>${Array.from({length:r.width}, (_, i) =>
     `<option value="${i}">Recipient ${i+1}</option>`).join("")}</select></label>
   <div data-journey aria-live="polite"></div>
   ${cash ? `<details data-cash><summary>Withdraw one note in full</summary>
@@ -394,8 +394,8 @@ function batchCheck(root: HTMLElement, run: string) {
 
 // The reverse rehearsal retained distinct approval and collection stages.
 function refundCheck(root: HTMLElement) {
-  root.innerHTML = `<h3>When can the payer spend the refund?</h3>
-    <p>The payer put 0.00125 ETH in escrow. Inspect the recorded balance at each stage.</p>
+  root.innerHTML = `<h3>Refund balance</h3>
+    <p>The payer funded the escrow with 0.00125 ETH. Collection follows finalization.</p>
     <label>Last completed action<select><option value="request">Request refund</option><option value="finalize" selected>Finalize refund</option><option value="collect">Collect ETH</option></select></label>
     <output></output><small>This replays stages of the local test. Checking an actual order or collecting it requires the funded wallet and contract.</small>`;
   const select = root.querySelector("select")!,

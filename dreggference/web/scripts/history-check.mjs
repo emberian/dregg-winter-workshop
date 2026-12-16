@@ -30,11 +30,11 @@ if (process.argv[2]) {
   }
 }
 
-const server = await createServer({ server: { host: "127.0.0.1", port: 0, hmr: false } });
+const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
 let browser;
 try {
   await server.listen();
-  const url = new URL("history-test", server.resolvedUrls.local[0]);
+  const url = new URL("/#protocol/recursion/chain", server.resolvedUrls.local[0]);
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
   page.setDefaultTimeout(5000);
@@ -42,12 +42,6 @@ try {
   await page.route("**/*", async route => {
     const request = new URL(route.request().url());
     if (request.origin !== url.origin) return route.abort();
-    if (request.href === url.href) return route.fulfill({
-      contentType: "text/html",
-      body: `<link rel="stylesheet" href="/src/flows/style.css"><div class="tool"></div>
-        <script type="module">import { mountHistoryCheck } from "/src/flows/history-check.ts";
-        mountHistoryCheck(document.querySelector(".tool"))</script>`,
-    });
     if (corrupt && request.pathname.endsWith(corrupt.file) && !request.search.includes("url")) {
       const response = await route.fetch();
       const body = await response.body();
@@ -59,9 +53,9 @@ try {
   await page.goto(url.href);
   const output = page.locator("output[data-status]");
   assert.match(await output.innerText(), /match.*525,240.*999,003.*954.*43/);
-  await page.click("summary");
+  await page.click(".pr-check summary");
   await page.locator("input").press("Home");
-  assert.match(await page.locator("details").innerText(), /999,886.*109.*5\s+Original run · 527,256/);
+  assert.match(await page.locator(".pr-check details").innerText(), /999,886.*109.*5\s+Original run · 527,256/);
   await page.getByText("Swap calls 1 and 2").click();
   assert.match(await output.innerText(), /different history.*999,003.*954.*43/);
   assert.equal(await output.getAttribute("data-status"), "refused");

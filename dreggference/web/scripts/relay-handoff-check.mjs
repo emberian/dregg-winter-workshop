@@ -15,7 +15,7 @@ try {
     server = await createServer({ server: { host: "127.0.0.1", port: 5179, strictPort: false, hmr: false } });
     await server.listen();
   }
-  const url = file ? pathToFileURL(file) : new URL("/handoff-test", server.resolvedUrls.local[0]);
+  const url = file ? pathToFileURL(file) : new URL("/", server.resolvedUrls.local[0]);
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   const page = await browser.newPage({ offline: !!file, viewport: { width: 375, height: 820 } });
   const errors = [];
@@ -24,14 +24,6 @@ try {
   let corrupt = false;
   await page.route("**/*", async (route) => {
     const req = new URL(route.request().url());
-    if (!file && req.pathname === url.pathname)
-      return route.fulfill({
-        contentType: "text/html",
-        body: `<link rel="stylesheet" href="/src/flows/style.css"><div class="tool"></div>
-        <script type="module">import { mountHandoff } from "/src/flows/relay-handoff.ts";
-        const render = () => mountHandoff(document.querySelector(".tool"), location.hash.split("/")[1]);
-        window.onhashchange = render; render()</script>`,
-      });
     if (corrupt && req.pathname.endsWith("/osaka.json")) {
       const response = await route.fetch();
       const body = (await response.text()).replace(osaka[42], "A" + osaka[42].slice(1));
@@ -43,8 +35,9 @@ try {
   });
   for (const paid of [true, false]) {
     const run = paid ? "sol-eth-paid" : "sol-eth-refund";
-    url.hash = "interchain/" + run;
+    url.hash = "protocol/interchain/" + run;
     await page.goto(url.href);
+    await page.getByRole("button", { name: "Relay recovery" }).click();
     const panel = page.locator('[data-handoff="' + run + '"]');
     const output = panel.locator("output[data-status]");
     const choose = (field, value) => panel.locator("[data-" + field + "]").selectOption(value);
@@ -107,6 +100,7 @@ try {
   if (!file) {
     corrupt = true;
     await page.reload();
+    await page.getByRole("button", { name: "Relay recovery" }).click();
     assert.match(await page.locator("output[data-status]").innerText(), /Cannot plan.*header mismatch/);
     assert(await page.locator("[data-step]").isDisabled());
   }

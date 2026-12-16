@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { createServer } from "vite";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
-const server = await createServer({ server: { host: "127.0.0.1", port: 0 } });
+const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
 try {
   await server.listen();
   const url = new URL(server.resolvedUrls.local[0]);
@@ -12,29 +12,35 @@ try {
   url.hash = "lab";
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
-  const errors = [];
+  const errors = [], requests = [];
   page.on("pageerror", err => errors.push(err.message));
   await page.route("**/*", route => {
     const dest = new URL(route.request().url());
     if (dest.origin !== url.origin) return route.abort();
-    if (dest.pathname.startsWith("/v1/")) return route.fulfill({ json: {} });
+    if (dest.pathname.startsWith("/v1/")) {
+      requests.push(dest.pathname);
+      return route.fulfill({ json: {} });
+    }
     return route.continue();
   });
   await page.goto(url.href);
-  await page.getByRole("tab", { name: /Authmesh/ }).click();
-  const card = page.locator("article").filter({ hasText: "Register a test name" }).last();
-  const select = card.locator("select");
+  await page.getByRole("link", { name: /Authmesh/ }).click();
+  const panel = page.locator("#lab-view .lab-tool");
+  const select = panel.locator("select");
   const query = page.getByRole("button", {name:"Run EpochPIR query"});
   const send = async (btn, path) => {
     const next = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/v1/lab/naming/" + path));
     await btn.click();
     return (await next).postDataJSON();
   };
-  await card.getByLabel("Scope secret").fill("ab".repeat(32));
-  const register = card.getByRole("button", {name:"Register",exact:true});
+  await panel.getByLabel("Scope secret").fill("ab".repeat(32));
+  assert.deepEqual(requests, [], "Opening the lab must not poll the daemon or initialize a wallet");
+  assert.equal(await panel.getByLabel("Owner root").isVisible(), false);
+  const register = panel.getByRole("button", {name:"Register",exact:true});
   assert.equal((await send(register, "register")).scope_secret_hex, "ab".repeat(32));
   await select.selectOption("scoped_public");
-  await card.getByLabel("Owner root").fill("cd".repeat(32));
+  await panel.getByLabel("Owner root").fill("cd".repeat(32));
+  assert.equal(await panel.getByLabel("Scope secret").isVisible(), false);
   const pub = await send(query, "pir-query");
   assert.equal(pub.owner_root_hex, "cd".repeat(32));
   assert.equal(pub.scope_secret_hex, undefined);
@@ -42,7 +48,7 @@ try {
   await page.getByLabel(/Tamper PIR answer/).check();
   assert.deepEqual(await send(query, "pir-query"), { mode:"global_handle",name:"alice-lab",tamper:true });
   await select.selectOption("web_attested");
-  await card.getByLabel(/Lab notary/).check();
+  await panel.getByLabel(/Lab notary/).check();
   assert.deepEqual(await send(register, "register"), {mode:"web_attested",name:"alice-lab",domain:"example.org",lab_notary:true});
   await select.selectOption("scoped_secret");
   const scoped = await send(query, "pir-query");

@@ -101,6 +101,7 @@ export function poolInfo(p: Account, active?: Deployment) {
     address: active?.address ?? POOL,
     verifier: active ? CURRENT_VERIFIER : VERIFIER,
     fundingKey: hex(b.slice(104, 136)),
+    transferKey: hex(b.slice(200, 232)),
     id: b.slice(8, 40),
     scope: keccak_256(cat(text("DRGPOOL5/SCOPE/v1"), base58(PROGRAM), b.slice(40, 72), b.slice(8, 40))),
     vk: hex(b.slice(136, 168)),
@@ -132,7 +133,7 @@ export function pathRoot(cm: string, index: number, path: Step[]) {
 // Mirrors coreceipt_flash.rs::CoReceiptFillPublic::public_io, including wire indices.
 function statement(words: Uint8Array) {
   const count = words.length / 8;
-  check(count === 50 || count === 37, "Expected a Pool5 fill or funding statement");
+  check(count === 50 || count === 37 || count === 42, "Expected a Pool5 statement");
   const io = new Uint8Array(2 + 10 * count);
   io[0] = count;
   for (let i = 0; i < count; i++) {
@@ -141,6 +142,17 @@ function statement(words: Uint8Array) {
   }
   return hex(keccak_256(cat(Uint8Array.of(1, 0), keccak_256(io))));
 }
+
+function checkedReceipt(log: string, vk: string, pool: ReturnType<typeof poolInfo>) {
+    const prefix = "Program return: " + pool.verifier + " ";
+    const receipt = base64(log.slice(prefix.length));
+    const tier = receipt[74];
+    check(receipt.length === 80 && hex(receipt.slice(0, 8)) === hex(text("PQVERF02")) &&
+      receipt[72] === 1 && receipt[73] === 0 && receipt[75] === 0 &&
+      (tier === 1 || tier === 2) && tier >= pool.tier! &&
+      hex(receipt.slice(8, 40)) === vk, "Receipt format, tier or registered key mismatch");
+    return receipt;
+  }
 
 export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
   check(active || sig === SAMPLE, "Missing live Pool5 deployment");
@@ -195,16 +207,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
   const prefix = "Program return: " + pool.verifier + " ";
   const logs = meta.logMessages.filter(s => s.startsWith(prefix));
   check(logs.length === (funding ? 2 : 1), "Unexpected verifier return count");
-  function checkedReceipt(log: string, vk: string) {
-    const receipt = base64(log.slice(prefix.length));
-    const tier = receipt[74];
-    check(receipt.length === 80 && hex(receipt.slice(0, 8)) === hex(text("PQVERF02")) &&
-      receipt[72] === 1 && receipt[73] === 0 && receipt[75] === 0 &&
-      (tier === 1 || tier === 2) && tier >= pool.tier! &&
-      hex(receipt.slice(8, 40)) === vk, "Receipt format, tier or registered key mismatch");
-    return receipt;
-  }
-  const receipt = checkedReceipt(logs.at(-1)!, pool.vk);
+  const receipt = checkedReceipt(logs.at(-1)!, pool.vk, pool);
   const tier = receipt[74]!;
   let fundingRoot: string | undefined;
   if (funding) {
@@ -217,7 +220,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
       account(funding, 1) !== stage && account(fundingClose, 1) === account(funding, 1) &&
       hex(base58(fundingClose.data)) === "07" && meta.postBalances[funding.accounts[1]!] === 0,
       "Expected a shielded spend with its own verifier close");
-    const fundingReceipt = checkedReceipt(logs[0]!, pool.fundingKey);
+    const fundingReceipt = checkedReceipt(logs[0]!, pool.fundingKey, pool);
     fundingRoot = statement(cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233),
       fundingBinding(active, base58(solver))));
     check(hex(fundingReceipt.slice(40, 72)) === fundingRoot, "Incorrect funding statement");
@@ -374,5 +377,72 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
     exchange: keys[swap.programIdIndex]!,
     released, retained, marker,
     inputRoot: hex(b.slice(1, 33)),
+  };
+}
+
+// The public transfer archive contains the opcode 103 instruction, stage
+// history and two openings. It intentionally excludes the delivery feed.
+export const TRANSFER = "586Yyv9pV68AwdLionnRt9peWxj24L6e9a4tn6C95oWziKWBNV7nCcEkrPiXMvLSPQQzPvx3EF7HeR7WxZEAaohm";
+
+export function inspectTransfer(tx: Tx, p: Account, sig: string, active: Deployment) {
+  const { meta } = tx, m = tx.transaction.message, l = meta.loadedAddresses;
+  const keys = [...m.accountKeys, ...(l?.writable ?? []), ...(l?.readonly ?? [])];
+  const calls = m.instructions.filter(i => keys[i.programIdIndex] === PROGRAM && base58(i.data)[0] === 103);
+  if (!calls.length) return;
+  const ix = calls[0]!;
+  const at = m.instructions.indexOf(ix);
+  const b = base58(ix.data);
+  const info = poolInfo(p, active);
+  const pool = { ...info, vk: info.transferKey };
+  const key = (n: number) => keys[ix.accounts[n]!]!;
+  check(calls.length === 1 && b.length === 306 && tx.transaction.signatures[0] === sig &&
+    meta.err === null && tx.slot <= pool.slot && ix.accounts[0]! < m.header.numRequiredSignatures &&
+    key(2) === pool.address && key(7) === pool.verifier && key(6) && base58(key(6)).length === 32 &&
+    key(0) && base58(key(0)).length === 32, "Expected a successful Devnet Pool5 JoinSplit");
+  const stage = key(1);
+  const close = meta.innerInstructions.find(x => x.index === at)?.instructions.find(i => keys[i.programIdIndex] === pool.verifier);
+  check(close && keys[close.accounts[1]!] === stage && hex(base58(close.data)) === "07" &&
+    meta.postBalances[ix.accounts[1]!] === 0 && new Set([key(0),stage,key(4),key(5),key(2)]).size === 5,
+    "Invalid transfer verifier close or marker accounts");
+  const prefix = "Program return: " + pool.verifier + " ";
+  const logs = meta.logMessages.filter(s => s.startsWith(prefix));
+  check(logs.length === 1, "Expected one transfer receipt");
+  const receipt = checkedReceipt(logs[0]!, pool.vk, pool);
+  const shake = (...parts: Uint8Array[]) => turboshake256(cat(...parts), { D: 31, dkLen: 32 });
+  const route = shake(text("DRGJS5/ROUTE/v1"), base58(key(6)), base58(key(0)), pool.scope);
+  const binding = shake(text("DRGJS5/BIND/v1"), route, b.slice(201,209), b.slice(193,201), b.slice(273,305));
+  const rootForEdit = (changed: boolean) => {
+    const words = cat(b.slice(1,33),pool.scope,b.slice(33,209),binding,b.slice(209,273));
+    if (changed) words[128] = words[128]! ^ 1;
+    return statement(words);
+  };
+  const expected = hex(receipt.slice(40,72));
+  check(rootForEdit(false) === expected, "Transfer statement differs from the verifier receipt");
+  // sol_log_data fields in emit_joinsplit_discovery. Bind the published
+  // positions to the two commitments, both nullifiers and both PoI links.
+  const records = meta.logMessages.filter(s => s.startsWith("Program data: RFJHRElTQzI= "));
+  check(records.length === 1, "Missing or ambiguous DRGDISC2 transfer event");
+  const fields = records[0]!.slice("Program data: ".length).split(" ").map(base64);
+  check(fields.length === 9 && fields[4]!.length === 4 &&
+    [273,97,129,33,65,209,241].every((offset,i) =>
+      hex(b.slice(offset,offset+32)) === hex(fields[i < 3 ? i+1 : i+2]!)), "Transfer event differs from the instruction");
+  const first = new DataView(fields[4]!.buffer).getUint32(0,true);
+  check(first + 1 < pool.count, "Transfer outputs are outside this snapshot");
+  const amount = (n: number, post = false) => {
+    const v = (post ? meta.postBalances : meta.preBalances)[ix.accounts[n]!]!;
+    check(Number.isSafeInteger(v) && v >= 0, "Invalid transfer account balance");
+    return v;
+  };
+  const retained = amount(4,true) - amount(4) + amount(5,true) - amount(5);
+  check(amount(1) > 0 && retained >= 0, "Unexpected transfer stage or marker balance");
+  return {
+    pool, stage, expected, rootForEdit, first,
+    nf: hex(b.slice(33,65)), nf1: hex(b.slice(65,97)),
+    outputs: [hex(b.slice(97,129)),hex(b.slice(129,161))] as const,
+    withdrawal: new DataView(b.buffer).getBigUint64(193,true),
+    relayerFee: new DataView(b.buffer).getBigUint64(201,true),
+    solver: key(0), marker: key(4), marker1: key(5), inputRoot: hex(b.slice(1,33)),
+    released: amount(1), retained, receipt: hex(receipt), tier: receipt[74]!,
+    proofBytes: new DataView(receipt.buffer).getUint32(76,true),
   };
 }

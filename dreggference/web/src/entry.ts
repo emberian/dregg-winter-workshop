@@ -1,64 +1,188 @@
+import { DreggFiApi, configuredApiBase } from "./api";
 import walletStyle from "./styles.css?url";
-import flowStyle from "./flows/style.css?url";
+import computeStyle from "./compute.css?url";
+import poolStyle from "./activity.css?url";
+import receiptStyle from "./explorer.css?url";
+import ethStyle from "./settlement.css?url";
+import labStyle from "./lab.css?url";
+import researchStyle from "./protocol.css?url";
 
-// Vite's inline development styles are incompatible with the wallet's CSP.
-function stylesheet(href: string) {
-  const link = document.createElement("link");
-  link.rel = "stylesheet";
-  link.href = href;
-  document.head.append(link);
-}
+const manuals = new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url);
+const el = (id: string) => document.getElementById(id)!;
+(el("book") as HTMLAnchorElement).href = manuals.href;
 
-// Loading a public example must not initialize the wallet, poll the daemon
-// or ask for a credential. Existing endpoint and lab links open the wallet.
-function wantsWallet() {
-  const query = new URLSearchParams(location.search);
-  return (
-    query.has("api") || query.has("task") || query.get("lab") === "1" || /^#lab(?:\/|$)/.test(location.hash)
-  );
-}
-
-if (wantsWallet()) {
-  stylesheet(walletStyle);
-  const markup = await import("./wallet.html?raw");
-  document.title = "DreggFi · Devnet wallet";
-  document.body.insertAdjacentHTML("afterbegin", markup.default);
-  const tasks: Record<string, [string, string]> = {
-    recover: [
-      "Recover a payment",
-      "Unlock the same wallet to check a saved send or review an unresolved swap. This does not submit a transaction.",
-    ],
-    swap: [
-      "Exchange shielded notes",
-      "Unlock your wallet, choose two assets and set a minimum return. Review the relay result before retrying.",
-    ],
-    send: [
-      "Send a private payment",
-      "Unlock your wallet to choose notes, enter a recipient and review the relay fee.",
-    ],
-    ai: [
-      "Check inference activity",
-      "The network panel shows model availability and the latest public report. Unlock for detailed status, or try a payment in the workbench.",
-    ],
-  };
-  const task = new URLSearchParams(location.search).get("task") ?? "";
-  if (Object.hasOwn(tasks, task)) {
-    const [heading, description] = tasks[task]!;
-    document.getElementById("hero-title")!.textContent = heading;
-    document.querySelector(".hero-description")!.textContent = description;
+const styles = new Map<string, Promise<void>>();
+function sheet(href: string) {
+  if (!styles.has(href)) {
+    styles.set(href, new Promise<void>((ok, fail) => {
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.href = href;
+      link.onload = () => ok();
+      link.onerror = () => fail(new Error("Missing styles"));
+      document.head.append(link);
+    }));
   }
-  await import("./main");
-} else {
-  // Use the exact same shell in /flows/, at the site root and in the
-  // offline build. Only page elements from the bundled template are used.
-  stylesheet(flowStyle);
-  const markup = await import("../flows/index.html?raw");
-  const page = new DOMParser().parseFromString(markup.default, "text/html");
-  page.querySelectorAll("script").forEach((s) => s.remove());
-  document.body.replaceChildren(...page.body.childNodes);
-  window.addEventListener("hashchange", () => {
-    if (wantsWallet()) location.reload();
-  });
-  await import("./flows/app");
+  return styles.get(href)!;
 }
-export {};
+
+const groups = {
+  account: ["Wallet", walletStyle],
+  compute: ["Compute", computeStyle],
+  pool: ["Activity", poolStyle],
+  explorer: ["Solana explorer", receiptStyle],
+  ethereum: ["Ethereum", ethStyle],
+  lab: ["Lab", labStyle],
+  protocol: ["Research", researchStyle],
+} as const;
+type View = keyof typeof groups;
+function page(tab: string): View {
+  switch (tab) {
+    case "buy": case "ai": return "compute";
+    case "network": case "activity": return "pool";
+    case "explorer": case "ethereum": case "lab": case "protocol": return tab;
+    default: return "account";
+  }
+}
+
+function current() {
+  const query = new URLSearchParams(location.search);
+  const hash = location.hash.slice(1);
+  const id = hash.split("/")[0]!;
+  if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
+      || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
+  if (/^(wallet|receive|send|swap|recover|faucet|ai|buy|network|activity|explorer|ethereum|lab|protocol)(\/|$)/.test(hash))
+    return hash;
+  return query.get("lab") === "1" ? "lab" : (query.get("task") || "wallet");
+}
+const once = new Map<View, Promise<unknown>>();
+function setup(view: View, fn: () => Promise<unknown>) {
+  if (!once.has(view)) once.set(view, fn());
+  return once.get(view)!;
+}
+
+let generation = 0;
+let release: (() => void) | undefined;
+let selected = "";
+let last = "";
+async function route() {
+  const token = ++generation;
+  const path = current();
+  const [tab, id] = path.split("/") as [string, string?];
+  const view = page(tab);
+  const root = el(view + "-view");
+  const [title, css] = groups[view];
+  document.title = title + " · DreggFi";
+  const same = selected === view;
+  if (!same) {
+    for (const dialog of document.querySelectorAll<HTMLDialogElement>("#desk-page dialog[open]")) dialog.close();
+  }
+  selected = view;
+  const msg = el("desk-message");
+  msg.hidden = true;
+  release?.();
+  release = undefined;
+  for (const name of Object.keys(groups)) el(name + "-view").hidden = true;
+  document.querySelector<HTMLElement>(".df-subnav")!.hidden = !["explorer", "ethereum"].includes(view);
+  for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a,.df-subnav a")) {
+    const target = page(a.hash.slice(1));
+    if (target === view || (view === "ethereum" && target === "explorer" && a.closest(".df-nav"))) {
+      a.setAttribute("aria-current", "page");
+      if (!same && a.closest(".df-nav")) a.scrollIntoView({ block: "nearest", inline: "nearest" });
+    } else a.removeAttribute("aria-current");
+  }
+  if (!same || last !== path) window.scrollTo(0, 0);
+  last = path;
+  const loading = setTimeout(() => {
+    if (token === generation) {
+      msg.textContent = "Opening " + title + "…";
+      msg.hidden = false;
+    }
+  }, 320);
+  try {
+    await sheet(css);
+    if (token !== generation) return;
+    msg.hidden = true;
+    root.hidden = false;
+    switch (view) {
+      case "account": {
+        await setup(view, async () => {
+          root.innerHTML = (await import("./wallet.html?raw")).default;
+          return import("./main");
+        });
+        if (token === generation) (await import("./main")).showWallet(tab);
+        break;
+      }
+      case "compute": {
+        const { mountService } = await import("./flows/service");
+        if (token === generation) release = mountService(root);
+        break;
+      }
+      case "pool": {
+        const { mountActivity } = await import("./activity");
+        if (token === generation) release = mountActivity(root, tab === "network");
+        break;
+      }
+      case "lab": {
+        const { mountLab } = await import("./lab");
+        if (token === generation) mountLab(root, new DreggFiApi(configuredApiBase()), path);
+        break;
+      }
+      case "protocol": {
+        const { mountProtocol } = await import("./protocol");
+        if (token === generation) release = mountProtocol(root, path);
+        break;
+      }
+      case "explorer": {
+        const { mountExplorer } = await import("./explorer");
+        if (token !== generation) return;
+        const inspector = mountExplorer(root, id && /^[1-9A-HJ-NP-Za-km-z]{86,88}$/.test(id) ? id : undefined);
+        release = () => { inspector.dispose(); root.replaceChildren(); };
+        await inspector.ready;
+        break;
+      }
+      case "ethereum": {
+        await setup(view, async () => {
+          const [{ default: html }, { mountEthereum }] = await Promise.all([
+            import("../explorer/evm/index.html?raw"), import("./evm-capital"),
+          ]);
+          const fragment = new DOMParser().parseFromString(html, "text/html");
+          fragment.querySelectorAll("script").forEach(e => e.remove());
+          root.replaceChildren(...fragment.body.childNodes);
+          mountEthereum(root);
+        });
+        break;
+      }
+    }
+    if (token === generation) msg.hidden = true;
+  } catch (error) {
+    if (token !== generation) return;
+    console.error("View initialization failed", error instanceof Error ? error.name : "");
+    msg.textContent = title + " could not be opened. Check the connection and reload.";
+    const reload = document.createElement("button");
+    reload.textContent = "Reload";
+    reload.onclick = () => location.reload();
+    msg.append(reload);
+    msg.hidden = false;
+  } finally {
+    clearTimeout(loading);
+  }
+}
+
+document.addEventListener("dregg-wallet", e => {
+  const open = (e as CustomEvent<{unlocked: boolean}>).detail.unlocked;
+  const node = el("account-state");
+  node.toggleAttribute("data-open", open);
+  node.querySelector("span")!.textContent = open ? "Unlocked" : "Locked";
+  node.setAttribute("aria-label", open ? "Wallet unlocked" : "Wallet locked");
+});
+document.querySelector<HTMLAnchorElement>(".df-skip")!.onclick = e => {
+  e.preventDefault(); el("desk-page").focus();
+};
+window.addEventListener("hashchange", () => void route());
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "l") {
+    e.preventDefault(); location.hash = "lab";
+  }
+});
+void route();

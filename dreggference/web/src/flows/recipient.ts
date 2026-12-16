@@ -38,11 +38,11 @@ function opening(amount: bigint, frontier: Uint8Array) {
 }
 
 export function mountRecipient(root: HTMLElement): void {
-  root.innerHTML = `<h3>Recover the recipient’s ETH deposit</h3>
-    <p>The archived order requested at least <b></b> wei. Try a different amount that still meets the minimum, or change a neighboring leaf.</p>
+  root.innerHTML = `<h3>ETH deposit recovery</h3>
+    <p>Separate Osaka order · Minimum <b></b> wei. The recovered commitment must match the published vault root.</p>
     <label>Delivered · wei<input type="text" inputmode="numeric" autocomplete="off" maxlength="39" value="100"></label>
     <button type="button">Check deposit</button>
-    <button type="button">Try 101 wei</button>
+    <button type="button">Check 101 wei</button>
     <button type="button">Change neighbor</button>
     <button type="button" class="plain">Reset</button>
     <output aria-live="polite"></output>

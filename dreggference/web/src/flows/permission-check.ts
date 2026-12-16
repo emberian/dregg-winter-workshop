@@ -144,9 +144,9 @@ function check(code: DataView, run: string, choice: string, total: number): stri
 export function mountPermissionCheck(container: HTMLElement, run: string): void {
   const controls = document.createElement("fieldset");
   const legend = document.createElement("legend");
-  legend.textContent = "Test the tab rules";
+  legend.textContent = "Tab execution";
   const action = document.createElement("label");
-  action.textContent = run === "grant" ? "Who signs?" : run === "quote" ? "Quote evidence" : "After restart";
+  action.textContent = run === "grant" ? "Signer" : run === "quote" ? "Quote evidence" : "After restart";
   const select = document.createElement("select");
   const options = run === "restart" ? choices.restart : run === "quote" ? choices.quote : choices.grant;
   for (const [id, name] of options) select.add(new Option(name, id));
@@ -164,7 +164,7 @@ export function mountPermissionCheck(container: HTMLElement, run: string): void 
   result.textContent = "Loading the tab rules…";
   const note = document.createElement("small");
   note.textContent =
-    "Your browser runs the same tab program as Bushel. It assumes the selected permissions, skips signature and proof checks, and moves no funds.";
+    "The pinned Bushel tab program runs locally with the selected permissions. Signature checks, proof verification and payout are outside this program.";
   controls.append(legend, action);
   if (run !== "restart") controls.append(label);
   controls.append(result, note);

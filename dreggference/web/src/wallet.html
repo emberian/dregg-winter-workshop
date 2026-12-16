@@ -1,208 +1,295 @@
-<a class="skip-link" href="#main">Skip to wallet</a>
-  <header class="topbar">
-    <a class="brand" href="./" aria-label="DreggFi home">
-      <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true"><path d="M8 6h11c11 0 16 5 16 14S30 34 19 34H8V6zm8 8v12h3c5 0 7-2 7-6s-2-6-7-6h-3z" fill="currentColor"/></svg>
-      <span>DreggFi</span><span class="brand-version">/ Wallet</span>
-    </a>
-    <div class="topbar-right">
-      <a href="/explorer/"><span>Protocol </span>Explorer ↗</a>
-      <span class="network-pill" id="prover-pill"><span class="status-dot" id="prover-dot"></span><span id="prover-label">PROVER · LOADING</span></span>
-      <span class="network-pill"><span class="status-dot" id="network-dot"></span><span id="network-label">DEVNET · CONNECTING</span></span>
-      <details class="endpoint-config">
-        <summary aria-label="Configure API endpoint">Endpoint</summary>
-        <form id="endpoint-form" class="endpoint-popover">
-          <label for="endpoint-input">Daemon base URL</label>
-          <input id="endpoint-input" type="url" required spellcheck="false" autocomplete="off">
-          <p>Use <code>?api=http://…</code> to share a configuration.</p>
-          <button class="button secondary" type="submit">Apply endpoint</button>
-        </form>
-      </details>
-    </div>
-  </header>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="wallet-lock-icon" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
+  <symbol id="wallet-refresh-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6"/></symbol>
+  <symbol id="wallet-copy-icon" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol>
+</svg>
 
-  <main id="main">
-    <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-copy">
-        <p class="eyebrow"><span>TEST WALLET</span><span class="hairline"></span><span>SOLANA DEVNET</span></p>
-        <h1 id="hero-title">Your shielded<br><em>Devnet wallet.</em></h1>
-        <p class="hero-description">Open a test wallet to send, receive and exchange shielded notes. Use the workbench without a passkey to check a swap proof or explore recorded recovery cases.</p>
-        <div class="hero-actions" id="locked-actions">
-          <a class="button ghost large" href="/flows/">← Workbench</a>
-          <button class="button secondary large" id="create-passkey" type="button"><span class="button-icon">◉</span>Create a passkey wallet</button>
-          <button class="button primary large" id="unlock-passkey" type="button">Unlock existing passkey</button>
-          <button class="button demo" id="demo-passkey" type="button" hidden>Use a temporary test wallet · lost on lock</button>
-          <p class="fine-print" id="passkey-help">Use a device passkey with PRF support. Keep the same passkey to recover notes after closing your browser. A new passkey opens a different wallet.</p>
-        </div>
-        <div class="unlocked-identity" id="unlocked-identity" hidden>
-          <span class="avatar" aria-hidden="true">D5</span>
-          <div><span class="micro-label">ACTIVE SHIELDED IDENTITY</span><strong id="identity-short">—</strong></div>
-          <span class="badge success" id="custody-badge">HARDWARE PRF</span>
-        </div>
+<div class="account-heading">
+  <div class="title-group">
+    <h1><a id="tab-wallet" href="#wallet">Portfolio</a><span id="wallet-route"></span></h1>
+    <p id="passkey-help">Each wallet uses a separate passkey with PRF support.</p>
+  </div>
+  <div id="locked-actions" class="actions">
+    <button id="create-passkey" type="button">Create wallet</button>
+    <button id="unlock-passkey" class="primary" type="button">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="5"/><path d="M13 12h9m-2 0v4m-4-4v3"/></svg>
+      Unlock with passkey
+    </button>
+  </div>
+  <div id="unlocked-identity" class="actions" hidden>
+    <span class="identity"><code id="identity-short"></code><span class="badge" id="custody-badge"></span></span>
+    <button id="refresh-sync" type="button"><svg class="icon" aria-hidden="true"><use href="#wallet-refresh-icon"/></svg>Scan notes</button>
+    <button id="lock-wallet" type="button"><svg class="icon" aria-hidden="true"><use href="#wallet-lock-icon"/></svg>Lock</button>
+  </div>
+</div>
+
+<div class="wallet-grid">
+  <div class="column">
+    <section id="panel-wallet" class="panel" aria-labelledby="balances-heading">
+      <div class="panel-heading">
+        <h2 id="balances-heading">Shielded balances</h2>
+        <nav class="transfers" aria-label="Wallet actions">
+          <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>Send</a>
+          <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5 5 19M18 19H5V6"/></svg>Receive</a>
+          <a href="#swap" id="tab-swap"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4m5 14H4l4 4"/></svg>Swap</a>
+          <a href="#faucet" id="tab-faucet"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>Faucet</a>
+        </nav>
       </div>
-
-      <aside class="network-card" aria-label="Live Devnet pool status">
-        <div class="card-heading"><span class="micro-label">NETWORK STATUS</span><span class="live-tag">DEVNET</span></div>
-        <dl class="network-stats">
-          <div><dt>DEVNET POOL</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">Checking deployment…</a></dd></div>
-          <div><dt>DRGPOOL5 ROOT</dt><dd class="hash-value" id="hero-pool-root">Awaiting daemon</dd></div>
-          <div class="stat-pair"><span><dt>LEAVES</dt><dd id="hero-leaf-count">—</dd></span><span><dt>SPINE TIP</dt><dd id="hero-spine-tip">—</dd></span></div>
-          <div class="stat-pair"><span><dt>BONSAI 2B · MODEL</dt><dd id="ai-model">Checking…</dd></span><span><dt>DEMO CLIENT</dt><dd id="ai-phase">Checking…</dd></span></div>
-        </dl>
-        <div class="network-card-footer"><span id="network-program">DreggFi Devnet Program</span><a id="program-link" href="https://explorer.solana.com/?cluster=devnet" target="_blank" rel="noopener noreferrer">Solana ↗</a></div>
-      </aside>
-    </section>
-
-    <section class="architecture-bar" aria-label="Cryptographic architecture">
-      <span class="architecture-icon" aria-hidden="true">⌬</span>
-      <strong>Shielded test assets</strong>
-      <span class="architecture-detail">Pool5 · ML-KEM-1024 delivery · Solana Devnet</span>
-      <label class="spend-profile">Pool5 · <span id="spend-tier">Waiting for relay</span>
-        <input id="require-standard" type="checkbox"> Require Standard128</label>
-    </section>
-
-    <section class="workspace" id="workspace" hidden>
-      <details id="send-lookup" class="panel">
-        <summary><strong>Recover a send or swap</strong> <span id="recovery-summary" role="status"></span></summary>
-        <p>A scan checks for change returned to this wallet. It never submits a payment or sends your references to the relay.</p>
-        <p id="recovery-unavailable" role="status" hidden></p>
-        <p id="unsaved-swap">No swap ID saved here. For an interrupted swap, reopen the original tab or check with the relay before retrying.</p>
-        <section id="saved-swap" hidden>
-          <h3>Swap outcome unknown</h3>
-          <p id="saved-swap-warning"></p>
-          <div class="address-box"><code id="saved-order-id"></code><button class="icon-button" id="copy-order-id" type="button" aria-label="Copy order ID">⧉</button></div>
-          <button type="button" class="button secondary" id="forget-swap">Forget reviewed order</button>
-        </section>
-        <h3>Check an interrupted send</h3>
-        <div id="saved-send" hidden>
-          <p>We kept your last send reference in this tab. Check its outcome before sending again.</p>
-          <button type="button" class="button secondary" id="restore-send"></button>
-          <button type="button" class="button secondary" id="forget-send">Forget reviewed send</button>
+      <table class="holdings">
+        <thead><tr><th>Asset</th><th>Mint</th><th>Notes</th><th>Balance</th></tr></thead>
+        <tbody>
+          <tr>
+            <th scope="row">
+              <span class="asset">
+                <svg class="token" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="#2166bf"/><path d="M12 9a8 8 0 0 0 0 14m8 0a8 8 0 0 0 0-14m-1 4c0-1.3-1.5-2-3-2-4 0-4 5 0 5s4 5 0 5c-2 0-3-.8-3-2m3 2v2m0-14v2" stroke="white" fill="none" stroke-width="1.5" stroke-linecap="round"/></svg>
+                <span>USDC<small>USD Coin</small></span>
+              </span>
+            </th>
+            <td><a id="mint-usdc">—</a></td><td id="notes-usdc">—</td><td id="balance-usdc">—</td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <span class="asset">
+                <svg class="token" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="#191e24"/><path d="m7 12 3-3h15l-3 3zm0 2.5h15l3 3H10zM7 23l3-3h15l-3 3z" fill="#a8e0d5"/></svg>
+                <span>wSOL<small>Wrapped SOL</small></span>
+              </span>
+            </th>
+            <td><a id="mint-wsol">—</a></td><td id="notes-wsol">—</td><td id="balance-wsol">—</td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <span class="asset">
+                <svg class="token" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="#e5e9f2"/><path fill-rule="evenodd" d="M9 8h7a8 8 0 0 1 0 16H9zm4 4v8h3a4 4 0 0 0 0-8z" fill="#283852"/></svg>
+                <span>DREGG<small>Dregg</small></span>
+              </span>
+            </th>
+            <td><a id="mint-dregg">—</a></td><td id="notes-dregg">—</td><td id="balance-dregg">—</td>
+          </tr>
+        </tbody>
+      </table>
+      <div id="balance-lock" class="panel-row">
+        <svg class="icon" aria-hidden="true"><use href="#wallet-lock-icon"/></svg>
+        Unlock to scan for your notes.
+      </div>
+      <div id="workspace" hidden>
+        <div class="panel-row split">
+          <span id="scan-status" role="status"><span class="status-dot"></span><span id="scan-status-text">Waiting for scan</span></span>
+          <button type="button" class="text-action" id="open-audit-export">Export viewing key</button>
         </div>
-        <div id="recovered-sends" hidden>
-          <label>Paired deliveries by change returned to you<select id="recovered-send" autocomplete="off"></select></label>
-          <div id="recovered-pages" hidden>
-            <button type="button" class="button secondary" id="recovered-prev">Previous</button>
-            <button type="button" class="button secondary" id="recovered-next">Next</button>
+        <details class="drawer" id="send-lookup">
+          <summary>Recover a send or swap <span id="recovery-summary" role="status"></span></summary>
+          <div class="stack">
+            <p id="recovery-unavailable" role="status" hidden></p>
+            <div id="saved-send" hidden>
+              <p>A send from this tab needs review before you send again.</p>
+              <div class="actions">
+                <button type="button" id="restore-send"></button>
+                <button type="button" id="forget-send">Forget reviewed send</button>
+              </div>
+            </div>
+            <div id="recovered-sends" hidden>
+              <label>Deliveries matched to your change<select id="recovered-send" autocomplete="off"></select></label>
+              <div id="recovered-pages" class="actions" hidden>
+                <button type="button" id="recovered-prev">Previous</button>
+                <button type="button" id="recovered-next">Next</button>
+              </div>
+            </div>
+            <label>Send reference (optional)<input id="send-reference" autocomplete="off" spellcheck="false" placeholder="64 characters"></label>
+            <p>References stay in this tab. Scanning checks for returned change without submitting a payment.</p>
+            <button type="button" id="check-send">Scan and check sends</button>
+            <p id="send-placement" role="status"></p>
+            <p id="unsaved-swap">No swap ID saved here. For an interrupted swap, check the original tab or contact the relay before retrying.</p>
+            <section id="saved-swap" class="stack" hidden>
+              <h3>Swap outcome unknown</h3>
+              <p id="saved-swap-warning"></p>
+              <div class="address-box">
+                <code id="saved-order-id"></code>
+                <button id="copy-order-id" type="button"><svg class="icon" aria-hidden="true"><use href="#wallet-copy-icon"/></svg>Copy order ID</button>
+              </div>
+              <button type="button" id="forget-swap">Forget reviewed order</button>
+            </section>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="panel ledger" aria-labelledby="ledger-heading">
+      <div class="panel-heading"><h2 id="ledger-heading">Recent network activity</h2><a href="#activity">View all →</a></div>
+      <table>
+        <thead><tr><th>Transaction</th><th>Route</th><th>Signature</th></tr></thead>
+        <tbody id="recent-transactions"><tr><td colspan="3">Checking the relay…</td></tr></tbody>
+      </table>
+    </section>
+  </div>
+
+  <div class="column">
+    <section class="panel" id="transaction-panel" aria-labelledby="transaction-heading" hidden>
+      <div class="panel-heading">
+        <h2 id="transaction-heading"></h2>
+        <a href="#wallet" id="close-operation" aria-label="Back to portfolio"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></a>
+      </div>
+      <p id="unlock-hint" hidden></p>
+
+      <fieldset id="transaction-fields" disabled>
+        <div id="panel-receive" class="stack" hidden>
+          <p>Share this public descriptor with a sender to receive shielded notes. It contains no viewing or spending key.</p>
+          <div class="address-box">
+            <code id="receiving-address">—</code>
+            <button class="primary" id="copy-address" type="button"><svg class="icon" aria-hidden="true"><use href="#wallet-copy-icon"/></svg>Copy descriptor</button>
+          </div>
+          <dl class="credentials">
+            <dt>Owner root</dt><dd id="owner-root"></dd>
+            <dt>Passkey credential</dt><dd id="credential-id"></dd>
+          </dl>
+        </div>
+
+        <div id="panel-faucet" class="stack" hidden>
+          <form id="faucet-form" class="stack">
+            <div class="form-row">
+              <label>Asset<select id="faucet-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select></label>
+              <label>Amount<input id="faucet-amount" inputmode="decimal" value="25" required></label>
+            </div>
+            <p>The faucet publishes your deposit and owner root on Solana Devnet.</p>
+            <button class="primary" id="faucet-submit" type="submit" disabled>Deposit test funds</button>
+          </form>
+          <div class="operation-result" id="faucet-result" aria-live="polite" hidden></div>
+          <div id="faucet-next" class="actions" hidden>
+            <a href="#send" id="next-send">Send →</a>
+            <a href="#swap" id="next-swap">Swap →</a>
           </div>
         </div>
-        <label>Send reference (optional)<input id="send-reference" autocomplete="off" spellcheck="false" placeholder="Paste a saved reference"></label>
-        <button type="button" id="check-send" class="button secondary">Scan and check sends</button>
-        <p id="send-placement" role="status"></p>
-        <p>Keep references private. Locking hides them. This tab keeps an unresolved order ID and send reference until reviewed. Finding the saved send clears it from tab storage.</p>
-      </details>
 
-      <nav class="tabs" aria-label="Wallet features" role="tablist">
-        <button id="tab-wallet" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="panel-wallet" data-tab="wallet"><span>01</span>Vault</button>
-        <button id="tab-swap" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-swap" data-tab="swap"><span>02</span>Atomic swap</button>
-        <button id="tab-send" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-send" data-tab="send"><span>03</span>Private send</button>
-        <button id="tab-ai" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-ai" data-tab="ai"><span>04</span>Inference</button>
-      </nav>
-
-      <section id="panel-wallet" class="tab-panel active" role="tabpanel" aria-labelledby="tab-wallet">
-        <div class="section-heading"><div><p class="eyebrow">YOUR SHIELDED POSITION</p><h2>Your notes<br>and balances.</h2></div><button class="button secondary" id="lock-wallet" type="button">Lock vault</button></div>
-        <div class="balance-grid">
-          <article class="balance-card featured"><div class="asset-heading"><span class="asset-icon wsol">◎</span><span>Wrapped SOL</span><span class="asset-tag">wSOL</span></div><strong class="balance-value" id="balance-wsol">0</strong><span class="balance-unit">wSOL · shielded</span></article>
-          <article class="balance-card"><div class="asset-heading"><span class="asset-icon usdc">$</span><span>USD Coin</span><span class="asset-tag">USDC</span></div><strong class="balance-value" id="balance-usdc">0</strong><span class="balance-unit">USDC · Devnet</span></article>
-          <article class="balance-card"><div class="asset-heading"><span class="asset-icon dregg">D</span><span>Dregg</span><span class="asset-tag">$DREGG</span></div><strong class="balance-value" id="balance-dregg">0</strong><span class="balance-unit">DREGG · shielded</span></article>
-        </div>
-
-        <div class="vault-grid">
-          <article class="panel receiving-panel">
-            <div class="panel-title"><div><span class="micro-label">STEALTH RECEIVING ADDRESS</span><h3>Your public descriptor</h3></div><span class="badge">1,728 B</span></div>
-            <p>Share this to receive authenticated ML-KEM-1024 stealth notes. It contains no spend or viewing secret.</p>
-            <div class="address-box"><code id="receiving-address">—</code><button class="icon-button" id="copy-address" type="button" aria-label="Copy stealth receiving address">⧉</button></div>
-            <dl class="compact-kv"><div><dt>ownerRoot5</dt><dd id="owner-root">—</dd></div><div><dt>Passkey credential</dt><dd id="credential-id">—</dd></div></dl>
-            <div class="inline-actions"><button class="button secondary" id="open-audit-export" type="button">Export read-only viewing key</button><button class="button ghost" id="refresh-sync" type="button">Scan new notes ↻</button></div>
-            <div class="scan-status" id="scan-status"><span class="status-dot"></span><span id="scan-status-text">No scan performed this session</span></div>
-          </article>
-
-          <article class="panel faucet-panel">
-            <div class="panel-title"><div><span class="micro-label">DEVNET ONBOARDING</span><h3>Faucet &amp; Shield</h3></div><span class="badge success">0 SOL</span></div>
-            <p>Start with 25 test USDC. The faucet publishes the deposit and your owner root on Devnet. Your wallet scans the encrypted delivery before adding it to your balance.</p>
-            <form id="faucet-form" class="stack-form">
-              <div class="form-row"><label>Asset<select id="faucet-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select></label><label>Amount<input id="faucet-amount" inputmode="decimal" value="25" required></label></div>
-              <button class="button primary full" id="faucet-submit" type="submit">Faucet &amp; Shield <span>↗</span></button>
-            </form>
-            <div class="operation-result" id="faucet-result" aria-live="polite" hidden></div>
-            <div id="faucet-next" class="inline-actions" hidden><button type="button" id="next-send" class="button secondary">Send privately →</button><button type="button" id="next-swap" class="button ghost">Swap →</button></div>
-            <div class="recent-block"><span class="micro-label">RECENT DEVNET ACTIVITY</span><div id="recent-transactions" class="transaction-list"><p class="empty-state">No recent daemon activity.</p></div></div>
-          </article>
-        </div>
-      </section>
-
-      <section id="panel-swap" class="tab-panel" role="tabpanel" aria-labelledby="tab-swap" hidden>
-        <div class="feature-layout">
-          <div class="feature-intro"><p class="eyebrow">SHIELDED CORECEIPT INTENT</p><h2>Set a price.<br><em>Review the fill.</em></h2><p>Set the least you’ll accept. The relay sees the order and executes the swap on Devnet. If the reply is lost, check your saved order before trying again.</p><button type="button" id="swap-get-funds" class="button secondary">Open the faucet →</button><ul class="feature-list"><li><span>01</span>Proceeds go to your wallet</li><li><span>02</span>The proof binds the minimum return</li><li><span>03</span>Your browser checks the spend proof</li></ul></div>
-          <form class="transaction-card" id="swap-form">
-            <div class="transaction-card-head"><div><span class="micro-label">PRIVATE ATOMIC FLASH-SWAP</span><h3>Make an intent</h3></div><span class="badge">CoReceipt</span></div>
-            <div class="asset-box"><label for="swap-sell-asset">YOU SELL</label><div class="asset-input"><select id="swap-sell-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select><input id="swap-sell-amount" inputmode="decimal" value="10" required aria-label="Sell amount"></div><span class="available" id="swap-sell-available">Available —</span></div>
-            <button class="swap-direction" id="swap-direction" type="button" aria-label="Reverse swap direction">↓</button>
-            <div class="asset-box buy"><label for="swap-buy-asset">YOU BUY</label><div class="asset-input"><select id="swap-buy-asset"><option value="wsol">wSOL</option><option value="usdc">USDC</option></select><input id="swap-min-out" inputmode="decimal" value="0.01" required aria-label="Minimum buy amount"></div><span class="available">Minimum received</span></div>
-            <p class="form-note" id="swap-route-status" role="status">Checking the swap route…</p>
-            <div class="settlement-line"><span>SETTLEMENT</span><strong>FlashBegin → Swap → FlashSettle</strong><span class="badge success">ATOMIC</span></div>
-            <button class="button primary full" id="swap-submit" type="submit">Prove &amp; submit swap intent <span>↗</span></button>
-            <p class="form-note">Proving happens locally. Nothing is signed by a browser SOL key.</p>
+        <div id="panel-swap" hidden>
+          <form class="stack" id="swap-form">
+            <div class="swap-box">
+              <label for="swap-sell-asset">Sell</label>
+              <div class="form-row">
+                <select id="swap-sell-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select>
+                <input id="swap-sell-amount" inputmode="decimal" value="10" required aria-label="Sell amount">
+              </div>
+              <div class="split"><p id="swap-sell-available">Available —</p><a id="swap-get-funds" href="#faucet">Faucet →</a></div>
+            </div>
+            <button class="swap-direction" id="swap-direction" type="button" aria-label="Reverse swap direction">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21V4L3 8m14-5v17l4-4"/></svg>
+            </button>
+            <div class="swap-box">
+              <label for="swap-buy-asset">Minimum received</label>
+              <div class="form-row">
+                <select id="swap-buy-asset"><option value="wsol">wSOL</option><option value="usdc">USDC</option></select>
+                <input id="swap-min-out" inputmode="decimal" value="0.01" required aria-label="Minimum buy amount">
+              </div>
+            </div>
+            <p id="swap-route-status" role="status">Checking the swap route…</p>
+            <p>The relay sees your order. If a reply is lost, check the saved order before retrying.</p>
+            <button class="primary" id="swap-submit" type="submit" disabled>Prove and submit swap</button>
             <div class="operation-result" id="swap-result" aria-live="polite" hidden></div>
           </form>
         </div>
-      </section>
 
-      <section id="panel-send" class="tab-panel" role="tabpanel" aria-labelledby="tab-send" hidden>
-        <div class="feature-layout reverse">
-          <form class="transaction-card" id="send-form">
-            <div class="transaction-card-head"><div><span class="micro-label">GASLESS 2×2 JOINSPLIT</span><h3>Send shielded value</h3></div><span class="badge success">0 SOL NEEDED</span></div>
-            <div class="form-row"><label>Asset<select id="send-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option><option value="dregg">DREGG</option></select></label><label>Amount<input id="send-amount" inputmode="decimal" value="1" required></label></div>
+        <div id="panel-send" hidden>
+          <form class="stack" id="send-form">
+            <div class="form-row">
+              <label>Asset<select id="send-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option><option value="dregg">DREGG</option></select></label>
+              <label>Amount<input id="send-amount" inputmode="decimal" value="1" required></label>
+            </div>
+            <div class="split"><p id="send-available">Available —</p><a id="send-get-funds" href="#faucet">Faucet →</a></div>
             <label>Recipient<select id="send-contact" autocomplete="off"><option value="">Enter a descriptor manually</option></select></label>
-            <label>Recipient stealth descriptor<textarea id="send-recipient" autocomplete="off" rows="3" placeholder="dreggfi5:…" required spellcheck="false"></textarea></label>
+            <label>Recipient descriptor<textarea id="send-recipient" autocomplete="off" rows="2" placeholder="dreggfi5:…" required spellcheck="false"></textarea></label>
             <div id="contact-review" class="operation-result" role="status" hidden></div>
-            <details id="contact-add" class="operation-result">
-              <summary>Pin this recipient until lock</summary>
-              <label>Local name<input id="contact-name" placeholder="e.g. studio" maxlength="48" autocomplete="off" spellcheck="false"></label>
-              <p>Compare the owner fingerprint with the recipient through a trusted channel. Pins disappear on lock or reload.</p>
-              <button class="button secondary" type="button" id="pin-contact">Review and pin</button>
-              <p id="contact-error" role="alert" hidden></p>
+            <details id="contact-add">
+              <summary>Pin recipient until lock</summary>
+              <div class="stack">
+                <label>Local name<input id="contact-name" placeholder="Name" maxlength="48" autocomplete="off" spellcheck="false"></label>
+                <p>Check the owner fingerprint with the recipient through a trusted channel.</p>
+                <button type="button" id="pin-contact">Review and pin</button>
+                <p id="contact-error" role="alert" hidden></p>
+              </div>
             </details>
-            <button class="button secondary" type="button" id="restore-contact" hidden>Restore pinned address</button>
-            <button class="button secondary" type="button" id="forget-contact" hidden>Remove pin</button>
-            <div class="form-row compact"><label>Relayer fee<input id="send-fee" inputmode="decimal" value="0" required></label></div>
-            <fieldset class="settlement-options"><legend>SETTLEMENT ROUTE</legend>
-              <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span><strong>Direct L1 · Solana Devnet</strong><small id="direct-route-status">Checking the registered Pool5 key…</small></span></label>
-              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span><strong>Layerless Spine</strong><small id="spine-route-status">Checking the Spine key…</small></span></label>
+            <button type="button" id="restore-contact" hidden>Restore pinned address</button>
+            <button type="button" id="forget-contact" hidden>Remove pin</button>
+            <label>Relayer fee<input id="send-fee" inputmode="decimal" value="0" required></label>
+            <fieldset class="settlement-options">
+              <legend>Settlement route</legend>
+              <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span>Solana Devnet<small id="direct-route-status">Checking Pool5 registration…</small></span></label>
+              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span>Layerless Spine<small id="spine-route-status">Checking the Spine key…</small></span></label>
             </fieldset>
-            <div class="poi-strip"><span class="shield-icon">◇</span><span><strong>Association checks</strong><small>CleanInclusion / BadGapExclusion · relay-verified badge</small></span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
-            <button class="button primary full" id="send-submit" type="submit">Prove &amp; relay private send <span>↗</span></button>
-            <p class="form-note">The relay pays gas. Keep this tab open until the reply arrives. It saves a send reference until a scan finds your change or you forget it.</p>
+            <div class="split"><span>Association proof</span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
+            <button class="primary" id="send-submit" type="submit" disabled>Prove and send privately</button>
+            <p>The relay covers gas. This tab keeps a send reference until a scan finds your change or you forget it.</p>
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
           </form>
-          <div class="feature-intro"><p class="eyebrow">ASSOCIATION PROOFS</p><h2>Check eligibility.<br><em>Send privately.</em></h2><p>Ask the recipient for their public descriptor from the Vault tab. They can close their browser, unlock with the same passkey later and scan for the payment.</p><div class="metric-card"><span class="micro-label">NEED TEST FUNDS?</span><button type="button" id="send-get-funds" class="button secondary">Open the faucet →</button></div><div class="metric-card"><span class="micro-label">RELAYED TRANSACTION</span><strong>0 SOL</strong><span>Relayer fee is constrained inside the circuit</span></div></div>
         </div>
-      </section>
-
-      <section id="panel-ai" class="tab-panel" role="tabpanel" aria-labelledby="tab-ai" hidden>
-        <div class="feature-layout">
-          <div class="feature-intro"><p class="eyebrow">NATIVE INFERENCE</p><h2>Ternary<br><em>Bonsai 2B</em></h2><p>Follow the public demo session on the native client. The worker can read your prompt in verified replay mode.</p></div>
-          <div class="transaction-card">
-            <div class="transaction-card-head"><div><span class="micro-label">PUBLIC DEMO STATUS</span><h3>Client status</h3></div></div>
-            <div class="tick-status" aria-live="polite"><span id="ai-channel-state">Checking client…</span><span id="ai-tick-state"></span></div>
-            <p class="form-note">The model check matches the GGUF file on disk. The native client separately checks proofs and authorizes payments. This view reads its latest report. It cannot open a lease or spend a note.</p>
-            <a href="/#buy" target="_blank" rel="noopener noreferrer">Buy a confidential token ↗</a>
-            <button class="button primary full" id="ai-refresh" type="button">Refresh status</button>
-          </div>
-        </div>
-      </section>
+      </fieldset>
     </section>
-  </main>
 
-  <footer><span><strong>DreggFi</strong> · post-quantum value layer</span><span>Solana Devnet only · Not mainnet</span><a href="/explorer/">Protocol explorer ↗</a><button class="lab-trigger" id="lab-trigger" type="button" aria-label="Developer protocol lab" title="lab">π</button></footer>
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <section class="panel network" aria-labelledby="network-heading">
+      <div class="panel-heading">
+        <h2 id="network-heading"><span id="network-dot" class="status-dot"></span><span id="network-label">Connecting to Devnet</span></h2>
+        <button type="button" id="refresh-network" aria-label="Refresh network" title="Refresh network"><svg class="icon" aria-hidden="true"><use href="#wallet-refresh-icon"/></svg></button>
+      </div>
+      <p id="network-error" role="status" hidden></p>
+      <dl class="metrics">
+        <div><dt>Slot</dt><dd id="network-slot">—</dd></div>
+        <div><dt>Pool leaves</dt><dd id="hero-leaf-count">—</dd></div>
+        <div><dt>Spine tip</dt><dd id="hero-spine-tip">—</dd></div>
+      </dl>
+      <dl class="kv">
+        <div><dt>Pool5</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">—</a></dd></div>
+        <div><dt>Pool root</dt><dd id="hero-pool-root">—</dd></div>
+        <div><dt>Program</dt><dd><a id="program-link" target="_blank" rel="noopener noreferrer"><span id="network-program">—</span></a></dd></div>
+      </dl>
+      <div class="panel-row split"><span id="network-updated">Waiting for relay</span><a href="#network">Network details →</a></div>
+    </section>
 
-  <dialog id="audit-dialog" aria-labelledby="audit-title">
-    <form id="audit-form" method="dialog">
-      <div class="dialog-head"><div><span class="micro-label">SELECTIVE DISCLOSURE</span><h2 id="audit-title">Export ScopedViewingKey</h2></div><button class="icon-button" id="close-audit" type="button" aria-label="Close">×</button></div>
-      <p>This downloads a read-only <code>vk_audit</code> JSON scoped by auditor, epoch, and direction. It cannot spend notes or derive nullifiers.</p>
-      <label>Auditor / scope label<input id="audit-label" value="Devnet audit" required></label>
-      <div class="form-row"><label>Epoch start<input id="audit-start" type="number" min="0" value="0" required></label><label>Epoch end<input id="audit-end" type="number" min="0" value="10000" required></label></div>
-      <div class="check-row"><label><input id="audit-incoming" type="checkbox" checked> Incoming notes</label><label><input id="audit-outgoing" type="checkbox" checked> Outgoing notes</label></div>
-      <button class="button primary full" type="submit">Derive &amp; download vk_audit JSON</button>
-    </form>
-  </dialog>
+    <div class="column">
+      <section class="panel settings" aria-labelledby="settings-heading">
+        <div class="panel-heading"><h2 id="settings-heading">Proof settings</h2></div>
+        <dl class="kv">
+          <div><dt>Browser prover</dt><dd id="prover-pill"><span class="status-dot" id="prover-dot"></span><span id="prover-label">Loading…</span></dd></div>
+          <div><dt>Spend tier</dt><dd id="spend-tier">—</dd></div>
+        </dl>
+        <label class="check"><input id="require-standard" type="checkbox">Require Standard128</label>
+        <details class="drawer">
+          <summary>Relay endpoint</summary>
+          <form id="endpoint-form" class="stack">
+            <label for="endpoint-input">Daemon URL<input id="endpoint-input" type="url" required spellcheck="false" autocomplete="off"></label>
+            <p>Changing the relay reloads the page and locks this wallet.</p>
+            <button type="submit">Apply endpoint</button>
+          </form>
+        </details>
+      </section>
+
+      <details class="panel" id="panel-ai">
+        <summary id="tab-ai">Bonsai 2B<span id="ai-phase">Checking offer…</span></summary>
+        <div class="stack">
+          <dl class="kv" id="ai-terms" hidden>
+            <div><dt>Model</dt><dd id="ai-model"></dd></div>
+            <div><dt>Rate</dt><dd id="ai-channel-state"></dd></div>
+            <div><dt>Order size</dt><dd id="ai-lease"></dd></div>
+          </dl>
+          <p id="ai-tick-state" aria-live="polite"></p>
+          <div class="split"><a href="#buy">Compute →</a><button type="button" id="ai-refresh">Refresh offer</button></div>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
+
+<button id="demo-passkey" type="button" hidden>Temporary test wallet · lost on lock</button>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<dialog id="audit-dialog" aria-labelledby="audit-title">
+  <form id="audit-form" method="dialog" class="stack">
+    <div class="split"><h2 id="audit-title">Export viewing key</h2><button id="close-audit" type="button" aria-label="Close">×</button></div>
+    <p>This read-only key lets an auditor view the selected notes. It cannot spend them or derive nullifiers.</p>
+    <label>Auditor or scope<input id="audit-label" value="Devnet audit" required></label>
+    <div class="form-row">
+      <label>Epoch start<input id="audit-start" type="number" min="0" value="0" required></label>
+      <label>Epoch end<input id="audit-end" type="number" min="0" value="10000" required></label>
+    </div>
+    <div class="actions">
+      <label class="check"><input id="audit-incoming" type="checkbox" checked> Incoming notes</label>
+      <label class="check"><input id="audit-outgoing" type="checkbox" checked> Outgoing notes</label>
+    </div>
+    <button class="primary" type="submit">Download viewing key (JSON)</button>
+  </form>
+</dialog>

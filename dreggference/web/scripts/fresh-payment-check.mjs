@@ -19,8 +19,8 @@ try {
     server = await createServer({ server: { host: "127.0.0.1", strictPort: false, hmr: false } });
     await server.listen();
   }
-  const url = file ? pathToFileURL(file) : new URL("/flows/", server.resolvedUrls.local[0]);
-  url.hash = "payments";
+  const url = file ? pathToFileURL(file) : new URL("/", server.resolvedUrls.local[0]);
+  url.hash = "protocol/payments";
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   const page = await browser.newPage({ offline: !!file, viewport: { width: 375, height: 850 } });
   const errors = [];
@@ -44,6 +44,8 @@ try {
     return route.abort();
   });
   await page.goto(url.href);
+  const newProof = page.getByRole("button", { name: "New proof" });
+  await newProof.click();
   const form = page.locator("form[data-fresh-payment]");
   await form.waitFor({ timeout: 5000 });
   const input = form.locator("input");
@@ -101,7 +103,10 @@ try {
     return statement;
   }
   const first = await generate(41);
-  if (!file) await page.goto(new URL("/#payments", url).href);
+  if (!file) {
+    await page.goto(new URL("/#payments", url).href);
+    await newProof.click();
+  }
   const second = await generate(100);
   assert.notDeepEqual(first.subarray(32, 64), second.subarray(32, 64), "reused funding root");
   await form.locator("select").selectOption("redeem");
