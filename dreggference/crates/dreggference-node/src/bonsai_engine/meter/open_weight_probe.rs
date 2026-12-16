@@ -275,3 +275,6 @@ fn registered_open_weight_probe() {
         );
     }
 }
+
+#[cfg(test)]
+mod cohort;
