@@ -49,6 +49,8 @@ use crate::transcript::BinTranscript;
 
 #[path = "pcs_merkle.rs"]
 mod pcs_merkle;
+mod merged_budget;
+pub use merged_budget::merged_sibling_max;
 use pcs_merkle::MerkleOpeningCheck;
 pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
 

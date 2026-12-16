@@ -275,6 +275,15 @@ impl<'a> EndpointIvc<'a> {
         })
     }
 
+    /// Select the merged-opening frame ceiling for both writing and
+    /// reading this registration. The receiver chooses before reading
+    /// any bytes. Legacy frames remain the default and are never probed
+    /// as a fallback. The underlying relation and key are unchanged.
+    pub fn with_tight_frame(mut self) -> Result<Self, StepError> {
+        self.bound = self.relation.tight_receipt_bound()?;
+        Ok(self)
+    }
+
     pub fn relation(&self) -> &Transition {
         &self.relation
     }
@@ -318,6 +327,18 @@ impl<'a> EndpointIvc<'a> {
     /// count and canonical zero padding up to the registration's ceiling.
     pub fn frame_bytes(&self) -> usize {
         self.bound + 8
+    }
+
+    /// Pad a raw receipt for this transport. Framing does not verify it.
+    pub fn frame(&self, proof: &[u8]) -> Result<Vec<u8>, StepError> {
+        if proof.is_empty() || proof.len() > self.bound {
+            return Err(StepError::Codec);
+        }
+        let mut frame = Vec::with_capacity(self.frame_bytes());
+        frame.extend((proof.len() as u64).to_le_bytes());
+        frame.extend_from_slice(proof);
+        frame.resize(self.frame_bytes(), 0);
+        Ok(frame)
     }
 
     pub fn unframe<'b>(&self, bytes: &'b [u8]) -> Result<&'b [u8], StepError> {
@@ -419,14 +440,7 @@ impl<'a> EndpointIvc<'a> {
         let proof = self
             .relation
             .append_receipt(genesis.commitment(), predecessor, &rows, seed)?;
-        if proof.len() > self.bound {
-            return Err(StepError::Codec);
-        }
-        let mut frame = Vec::with_capacity(self.frame_bytes());
-        frame.extend((proof.len() as u64).to_le_bytes());
-        frame.extend_from_slice(&proof);
-        frame.resize(self.frame_bytes(), 0);
-        Ok((cursor, frame))
+        Ok((cursor, self.frame(&proof)?))
     }
 
     /// Pin both endpoints and the count from outside the proof.
@@ -447,6 +461,38 @@ impl<'a> EndpointIvc<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn payment_frame_ceiling_is_a_receiver_choice() {
+        let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
+            "../../tests/sem_payment/payment.sembook"
+        ))
+        .unwrap()
+        .with_hash_kind(HASH);
+        let legacy = EndpointIvc::register(&program, &[0, 1], 4).unwrap();
+        let tight = EndpointIvc::register(&program, &[0, 1], 4)
+            .unwrap()
+            .with_tight_frame()
+            .unwrap();
+        assert_eq!(legacy.relation().key_digest(), tight.relation().key_digest());
+        assert_eq!(legacy.frame_bytes(), 616_960);
+        assert_eq!(tight.frame_bytes(), 535_520);
+
+        // Test the transport independently of proof decoding.
+        let raw = vec![0x55; 525_240];
+        let old = legacy.frame(&raw).unwrap();
+        let mut new = tight.frame(legacy.unframe(&old).unwrap()).unwrap();
+        assert_eq!(tight.unframe(&new).unwrap(), raw);
+        assert!(legacy.unframe(&new).is_err());
+        assert!(tight.unframe(&old).is_err());
+        *new.last_mut().unwrap() = 1;
+        assert!(tight.unframe(&new).is_err());
+        assert!(tight.frame(&[]).is_err());
+        let full = vec![0x5a; tight.receipt_bound()];
+        assert_eq!(tight.unframe(&tight.frame(&full).unwrap()).unwrap(), full);
+        assert!(tight.frame(&vec![0; full.len() + 1]).is_err());
+    }
+
     #[test]
     fn bounded_arenas_preserve_the_payment_path() {
         let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
