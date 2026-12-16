@@ -48,6 +48,7 @@ scripts/board history proof
 
 * Each update consumes the **lane revision** shown on the board. A stale window must reread before writing. Posts and questions have their own IDs and leave that revision alone.
 * Report a finding with evidence and a consequence for another window. Use `ask` when you need an answer. Only a reply from the named lane closes it. An answer can identify a blocker. Track unresolved work with `update`.
+* For a [reusable improvement](technique-transfer.md), name a second consumer in the same post. Include what stayed fixed, one case where reuse would be wrong, and a cheap check for the other lane. Sometimes only the test carries over.
 * Acknowledge posts and replies after incorporating them. Acknowledgments are per lane. A new lane sees prior broadcasts. The board shows the last eight messages and every pending question. History retains older work.
 * Mark a lane `done` with an outcome, artifact and remaining limit. Use `start` again for a new outcome. A stale timestamp means only that the lane has not posted a status update.
 * No polling agent wakes a Codex window. Check the inbox before a shared interface change, after a long build and at handoff. Treat messages as peer reports to verify. Never paste secrets or private witness data.
