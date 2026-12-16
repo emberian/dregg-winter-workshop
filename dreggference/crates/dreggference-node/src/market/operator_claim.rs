@@ -1,13 +1,15 @@
-//! The private opening stays with the operator. Only an authenticated
-//! cumulative payment crosses to the independently funded host.
+//! The operator can prove directly from its retained channel and paid worker,
+//! or separately export a signed cumulative payment to the funded host.
 //! Both parties retain the expected tick separately to detect stale prefixes.
-use super::{close, ReservationRequest, Result};
+use super::{close, codec, escrow, LiveLease, ReservationRequest, Result, WorkerPin, QUOTE};
 use dreggference_node::{
     bonsai_engine::meter::{WorkerJournal, WorkerMeter},
     receipt_pq::ReceiptPqKey,
 };
+use dreggference_sdk::dreggfi_router::{ChainShieldedPool, WalletPublicDescriptor};
 use dreggference_wire::{
     mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
+    pool5::pool5_nullifier,
     pool5_payword::{Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier},
     receipt::sha256,
     tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES},
@@ -101,7 +103,27 @@ pub(super) fn export(args: &[String]) -> Result<()> {
         .into_vec()?
         .try_into()
         .map_err(|_| "invalid funded leaf")?;
-    let root = Path::new(root);
+    let paid = recover(Path::new(root), leaf, expected)?;
+    let envelope = Zeroizing::new(encode(&paid.key, leaf, paid.reservation, &paid.frame)?);
+    drop(paid);
+    std::io::stdout().lock().write_all(&envelope)?;
+    Ok(())
+}
+
+pub(super) struct Payment {
+    request: ReservationRequest,
+    reservation: Word,
+    frame: TabTickFrame,
+    key: ReceiptPqKey,
+    cache_key: Zeroizing<Word>,
+    secret: Zeroizing<Word>,
+    salt: Zeroizing<[u8; 24]>,
+    job: std::path::PathBuf,
+    // Keep the per-job journal locked through claim publication.
+    _meter: WorkerMeter,
+}
+
+pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment> {
     let job = root.join("jobs").join(bs58::encode(leaf).into_string());
     let saved = read(&job.join(OPEN), 56 + ReservationRequest::MAX_LEN, true)?;
     let (opening, body) = saved.split_at_checked(56).ok_or("short operator opening")?;
@@ -120,6 +142,16 @@ pub(super) fn export(args: &[String]) -> Result<()> {
         return Err("wrong operator, leaf or payment tick".into());
     }
     let request = r.plan.request;
+    // Validate the historical offer at its advertised start. Recovering a
+    // past purchase does not admit a new session.
+    r.offer.verify(
+        &request,
+        WorkerPin {
+            key_hash: r.operator,
+            payee: t.payee_owner_root,
+        },
+        r.offer.offer.ready_at,
+    )?;
     let journal = job.join("worker");
     let mut meter = WorkerMeter::open(
         request.scope,
@@ -140,10 +172,170 @@ pub(super) fn export(args: &[String]) -> Result<()> {
         t.unit_price,
         expected,
     )?;
-    drop(meter);
-    let envelope = Zeroizing::new(encode(&key, leaf, sha256(&[body]), &frame)?);
-    std::io::stdout().lock().write_all(&envelope)?;
-    Ok(())
+    Ok(Payment {
+        request: r,
+        reservation: sha256(&[body]),
+        frame,
+        key,
+        // The buyer also knows the channel opening, so authenticate worker
+        // storage with an operator-only key, independent of the channel.
+        cache_key: Zeroizing::new(blake3::derive_key(
+            "dreggference/operator/claim-cache-key/v1",
+            seed.as_slice(),
+        )),
+        secret: Zeroizing::new(*secret),
+        salt: Zeroizing::new(salt),
+        job,
+        _meter: meter,
+    })
+}
+
+impl Payment {
+    fn settlement(&self, index: u32) -> Result<(Word, u64)> {
+        let r = &self.request;
+        let t = r.terms;
+        if index >= 1 << 24
+            || r.plan.request.asset != QUOTE
+            || t.expiry_slot != 500
+            || escrow::worker_root()? != t.payee_owner_root
+        {
+            return Err("wrong local worker or settlement channel".into());
+        }
+        let nf = pool5_nullifier(
+            &t.channel_key(&self.secret),
+            &r.leaf,
+            u64::from(index),
+            &r.plan.request.scope,
+        );
+        let due = u64::from(self.frame.tick)
+            .checked_mul(t.unit_price)
+            .ok_or("operator earnings overflow")?;
+        Ok((nf, due))
+    }
+}
+
+impl Payment {
+    pub(super) fn key(&self) -> &ReceiptPqKey {
+        &self.key
+    }
+    pub(super) fn wire(&self) -> [u8; TAB_TICK_WIRE_BYTES] {
+        self.frame.to_wire_bytes()
+    }
+    pub(super) fn check_host(&self, index: u32, nf: Word, reservation: Word) -> Result<u64> {
+        let (expected, due) = self.settlement(index)?;
+        if expected != nf
+            || self.reservation != reservation
+            || self.request.plan.request.policy != super::policy_digest()
+        {
+            return Err("host differs from retained operator job".into());
+        }
+        Ok(due)
+    }
+}
+
+// Each proof includes fresh output salts and encrypted deliveries. Keep one
+// immutable result per authorized attempt, including across a lost response.
+// Never return an unrelated, damaged or substituted proof from this cache.
+fn cached_claim(
+    job: &Path,
+    id: Word,
+    cache_key: &Word,
+    create: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    const MAX: usize = 16 << 20;
+    let name = format!("claim-{}.bin", bs58::encode(id).into_string());
+    let path = job.join(&name);
+    let tag = |proof: &[u8]| {
+        let mut hash = blake3::Hasher::new_keyed(cache_key);
+        hash.update(b"dreggference/operator/claim-cache/v1");
+        hash.update(&id);
+        hash.update(proof);
+        hash.finalize()
+    };
+    if path.try_exists()? {
+        let mut bytes = read(&path, MAX + 32, true)?;
+        let end = bytes.len().checked_sub(32).ok_or("short worker claim")?;
+        let (proof, saved) = bytes.split_at(end);
+        if proof.is_empty() || tag(proof) != blake3::Hash::from_bytes(saved.try_into()?) {
+            return Err("wrong or damaged retained worker claim".into());
+        }
+        bytes.truncate(end);
+        return Ok(std::mem::take(&mut *bytes));
+    }
+    let mut bytes = create()?;
+    if bytes.is_empty() || bytes.len() > MAX {
+        return Err("invalid worker claim size".into());
+    }
+    let auth = tag(&bytes);
+    bytes.extend_from_slice(auth.as_bytes());
+    close::retain(job, &name, &bytes)?;
+    bytes.truncate(bytes.len() - 32);
+    Ok(bytes)
+}
+
+/// Prove on the worker after buyer departure. Authenticate the snapshot and
+/// refund descriptor independently before calling. No buyer secret, prompt,
+/// model or private order directory is required.
+pub(super) fn prove(
+    paid: &Payment,
+    pool: &ChainShieldedPool,
+    index: u32,
+    buyer: WalletPublicDescriptor,
+) -> Result<([u8; 72], Vec<u8>)> {
+    let (nf, due) = paid.settlement(index)?;
+    let terms = paid.request.terms;
+    if buyer.owner_root != terms.payer_refund_owner_root || buyer.verify().is_err() {
+        return Err("wrong or invalid refund descriptor".into());
+    }
+    let scope = paid.request.plan.request.scope;
+    LiveLease::admit_local(
+        pool,
+        scope,
+        QUOTE,
+        u64::from(index),
+        terms,
+        *paid.secret,
+        *paid.salt,
+        450,
+    )?;
+    let (_, pin) = pool.export_ledger()?;
+    let mut authority = [0; 72];
+    authority[..32].copy_from_slice(&pin);
+    authority[32..64].copy_from_slice(&nf);
+    authority[64..].copy_from_slice(&due.to_le_bytes());
+    let id = sha256(&[
+        b"dreggference/operator/claim/v1",
+        &authority,
+        &paid.reservation,
+        &paid.frame.to_wire_bytes(),
+        &buyer.dir_id,
+        &[super::tier().tag()],
+    ]);
+    let bytes = cached_claim(&paid.job, id, &paid.cache_key, || {
+        let (path, root) = pool
+            .tree()
+            .opening(index)
+            .ok_or("missing live worker path")?;
+        let opening = escrow::Opening {
+            secret: *paid.secret,
+            salt: *paid.salt,
+            scope,
+            index,
+            first: pool.tree().len(),
+            root,
+            path,
+            buyer,
+            worker: escrow::worker_descriptor(terms.payee_owner_root)?,
+        };
+        let claim = opening.prove(terms, paid.frame.tick.into(), paid.frame.preimage)?;
+        if claim.stmt.nf != nf || claim.stmt.pool_root != root || claim.stmt.pool_scope != scope {
+            return Err("worker claim differs from funded channel".into());
+        }
+        let mut bytes = Vec::new();
+        codec::write_claim(claim, &mut bytes)?;
+        Ok(bytes)
+    })?;
+    Ok((authority, bytes))
 }
 
 pub(super) fn import(
@@ -196,6 +388,27 @@ mod tests {
     use super::*;
     use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
     use std::fs;
+
+    #[test]
+    fn worker_claim_cache_binds_operator_and_attempt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let job = dir.path();
+        let key = [7; 32];
+        let id = [8; 32];
+        let other = [9; 32];
+        let never = || -> Result<Vec<u8>> { panic!("regenerated a retained claim") };
+        let original = cached_claim(job, id, &key, || Ok(vec![1, 2, 3]))?;
+        assert_eq!(cached_claim(job, id, &key, never)?, original);
+        assert!(cached_claim(job, id, &[12; 32], never).is_err());
+        let path = |name: Word| job.join(format!("claim-{}.bin", bs58::encode(name).into_string()));
+        fs::copy(path(id), path(other))?;
+        assert!(cached_claim(job, other, &key, never).is_err());
+        let mut damaged = fs::read(path(id))?;
+        damaged[0] ^= 1;
+        fs::write(path(id), damaged)?;
+        assert!(cached_claim(job, id, &key, never).is_err());
+        Ok(())
+    }
 
     #[test]
     fn signed_export_still_requires_the_actual_channel_and_payment() -> Result<()> {

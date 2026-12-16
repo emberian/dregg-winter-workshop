@@ -25,7 +25,7 @@ pub(super) fn retain(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     if !path.symlink_metadata()?.is_file() {
         return Err("expected a regular file".into());
     }
@@ -54,7 +54,7 @@ pub(super) fn lock(dir: &Path) -> Result<File> {
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     let [mode, dir, cap, rate, tick, trusted] = args else {
-        return Err("expected (--collect | --balance) DIR CAPACITY PRICE EXPECTED_TICK FUNDED_PIN or --timeout DIR CAPACITY PRICE SLOT FUNDED_PIN".into());
+        return Err("expected (--collect | --balance | --recover-balance) DIR CAPACITY PRICE EXPECTED_TICK FUNDED_PIN or --timeout DIR CAPACITY PRICE SLOT FUNDED_PIN".into());
     };
     let timeout = mode == "--timeout";
     let (tick, slot) = if timeout {
@@ -133,6 +133,16 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         "--timeout" => order.timeout(slot, market),
         "--collect" => order.collect(tick, due, market),
         "--balance" => order.balance(tick, due, amount, market, terminal, false),
+        "--recover-balance" => {
+            // The worker may have settled elsewhere and lost the reply.
+            // Resolve only the receipt from ordered history. The funding
+            // pin and expected tick remain independent buyer inputs.
+            let host = market.ok_or("balance recovery requires DREGG_MARKET_ROOT")?;
+            let accepted = host
+                .first_spend(nf)?
+                .ok_or("no accepted close for this channel")?;
+            order.balance(tick, due, amount, Some(host), accepted, false)
+        }
         _ => Err("unknown close mode".into()),
     }
 }

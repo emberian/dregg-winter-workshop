@@ -53,6 +53,58 @@ scripts/check-market-node paid MODEL.gguf NEW_PRIVATE_DIR ROW_CACHE
 
 The paid exercise exits the first buyer after controller admission and reopens the same request. The worker deliberately drops a payment acknowledgment after committing the frame. After reconciliation the operator exports its signed cumulative payment. Only the exported payment crosses to the settlement host. The host verifies the selected key, reservation digest, funded leaf, channel, tick and actual PayWord frame, then prepares a D12 withdrawal with the fixture wallet. The buyer reads its change and refund and recovers the result from its controller.
 
+## Collect from the operator after the buyer leaves
+
+To run the complete iroh purchase and operator payout on private loopback, build the same two binaries as above, then run the following with a new directory.
+
+```sh
+scripts/check-market-node payout MODEL.gguf NEW_PRIVATE_DIR ROW_CACHE
+```
+
+The buyer exits after recording admission, resumes, and verifies one token. The operator drops a payment acknowledgement. After the buyer reconciles it, the check stops the serving and funding peers and takes the buyer order directory offline. An independent operator process reopens its own paid journal, proves the D12 claim and withdraws, then asks again for the accepted receipt. Only after comparing the two terminal pins does the buyer return and independently recover the same balance.
+
+In the fresh hbox loopback run, the buyer received 20,138,843 proof bytes and reconnected once after a lost payment acknowledgement. The operator wallet proved a 263,520-byte withdrawal. The vault moved from 250 to 247, the worker received 3, and the buyer found 131 change plus 6 unused units. The original and recovered token matched. Both browser editions replayed the new claim from the worker's `STATE/jobs/LEAF/payout-HEAD/claim.bin`. Share only the claim if appropriate, never the ledger snapshot or operator state.
+
+### Separate commands
+
+Use the **payout host only on an explicitly private ledger**. It shares the current snapshot with the selected operator after validating a cumulative PayWord. Snapshots contain liabilities, encrypted memos and nullifier associations. They contain no prompts, wallet keys or buyer openings. The workshop uses public fixture PRFs, a fixed withdrawal destination and a trusted local ordering authority. Separate process execution demonstrates which records are required. It gives no production custody guarantee.
+
+On the ledger host, start the payout service. Keep the state directory private. Copy only its public `provider` file over an independently trusted route. Use the same auction tier at issuance and settlement.
+
+```sh
+DREGG_MARKET_ROOT="$LEDGER" market-node payout-host 127.0.0.1:0 "$PAYOUT_STATE"
+```
+
+After the operator stops serving, use its own state directory and the retained base58 leaf name from `STATE/jobs`. Supply the exact cumulative tick independently of any reply. Set the worker selector to the payee used at funding. This process needs the existing `earned_exit` executable. The model, buyer order directory and ledger mount can all be absent.
+
+```sh
+DREGG_LOCAL_WORKER=43 EARNED_EXIT="$EARNED_EXIT" \
+  market-node payout "$STATE" "$LEAF" "$TICK" "$PAYOUT_PROVIDER" > terminal.bin
+```
+
+Success writes exactly 32 binary bytes. A response can be lost after commit. Repeat the same command with a fresh output file and the original worker state. The buyer needs only its own opening, original funding checkpoint and trusted ordered host. This example uses the 3-tick lease at 3 quote per tick with one paid tick.
+
+```sh
+DREGG_MARKET_ROOT="$LEDGER" market-node recover-balance "$ORDER" 3 3 1 "$FUNDED_PIN"
+```
+
+Use tick 0 to recover a timeout. The ordinary `balance` command still checks an externally supplied terminal pin. Both paths validate the spend and current refund status. Recovering the original token from a controller remains a separate operation requiring its confirmed payment history.
+
+### Authority and recovery
+
+1. Before publishing funding, the host retains the awarded reservation, buyer public delivery descriptor, nullifier and exact funding pin. A pending record alone cannot authorize a read. This path requires a grant recorded at issuance.
+2. Each request on `/dreggference/payout/1` binds the operator's ML-DSA signature to the leaf, payload and live QUIC channel. The host checks the funded operator identity and the buyer's PayWord before returning a checkpoint. The worker independently checks its retained authorization, the refund owner and current opening.
+3. The worker proves on the current root and uses its wallet to inspect the exact receipt, prove the spend and confirm the candidate transition. It saves a signed candidate before submission. The host independently replays the claim and spend proofs, checks the public debit and destination, and compares the candidate pin. The wallet checks which private receipt it spent. The host relies on the operator signature for that association.
+4. Verification runs outside the ledger lock. If the predecessor changes before commit, the worker can try a fresh snapshot up to three times. The worker keeps its randomized claim and spend per attempt. After a committed spend, the original accepted terminal must match a signed candidate for this reservation and payment. A timeout or unrelated later deposit cannot supply that evidence.
+
+The following regression uses a completed one-token iroh job in an isolated fork. It creates an authentic grant from the original funding inputs, evicts the old root, removes buyer availability, kills the payout host immediately after commit, advances the ledger again and retrieves the original receipt twice. It exercises unauthorized reads, incorrect ticks, changed spend bytes, wrong debits and buyer recovery without a local exit package. The test-only `DREGG_CUT_PAYOUT_COMMIT=1` terminates the host with status 75.
+
+```sh
+DREGG_NETWORK_RUN="$PAID_RUN" VERIFIED_PURCHASE="$MARKET_NODE" EARNED_EXIT="$EARNED_EXIT" \
+  cargo test --profile dev --locked -j2 -p dreggference-node --bin market-node \
+  independent_worker_after_departure_and_lost_payout_reply -- --ignored --test-threads=1
+```
+
 ## Compare native claims in the workbench
 
 In Research, open **Full inference** (`#protocol/inference/full`), select **Audit report**, then **Open claims**. Use the binary files from the private directories created by the commands above. The paid path writes `host/order/exit/claim.bin`. The timeout path writes `host/order/timeout-claim.bin`. Keep the rest of the job directory private. This tool does not need an opening, recovery key, prompt or model.
@@ -104,9 +156,35 @@ Paid iroh sessions request a two-second transport heartbeat and ten-second silen
 
 The exposed commands still assume the local auction fixture, independent key provisioning, one active paid job per provider, and the original static slot model. External funding, a genuinely independent payout wallet, multi-host authority and an authenticated advancing clock are open. The local Unix harness still uses its own framing. There is no automatic retry onto an unrelated operator after a funded request.
 
+## Comparing local weights with registered openings
+
+The [projection probe](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight_probe.rs) checks a real two-token forward on the pinned Bonsai PTQ1 GGUF. It uses the existing integer projection path and activation quantization for both methods. It does not issue tokens, sample, fund a lease or change the model accepted by the service.
+
+On hbox with two computation threads, the probe ran all 97 projections, including the output head. Each proof timer surrounds the named prover or verifier. Timings are sums of those calls, measured sequentially within a single forward. Other workshop activity overlapped the run, particularly the output head.
+
+| Operation | Akita Standard128 replay | OpenWeight |
+| --- | ---: | ---: |
+| Projection proof generation | 288.080 s | 1.010 s |
+| Projection proof verification | 25.106 s | 1.030 s |
+| Weight opening bytes only | 15,176,570 | 0 |
+| Buyer prepares independent per-matrix checkpoints | Not measured | 1.866 s |
+
+OpenWeight still counts **16,015,747 bytes** for complete projection proofs. Opened inputs account for 4,734,976 bytes and outputs for 11,128,832. The byte counts use each library’s proof sizing functions. Whole network transfers and proofs linking the full computation are separate costs. The registered timing includes its weight-opening check. The open-weight verifier independently packs each matrix from the authenticated model and evaluates it at the transcript challenge. Prover checkpoint construction took 0.703 s, GGUF loading took 0.527 s and restoring checked worker preprocessing took 11.592 s. These setup costs are outside the proof timers. This harness uses the checked worker cache for the common forward, so its restore cost is not a demonstrated requirement for an open-weight-only worker.
+
+The probe checked opened activations against the forward, rejected 97 altered evaluations and refused a different real weight matrix of identical shape. Independently evaluating the weights at **the registered transcript's own points** took 1.025 s in total and matched every Akita evaluation. The two protocols still have different transcripts and verification assumptions. This result does not establish equal security or a speedup for an end-to-end purchase.
+
+In a separate run with another paid job active, three fresh sequence states using warm, authenticated weights completed the same forward locally in 0.731, 0.726 and 0.711 s. All 248,320 output logits matched bit for bit each time. Open-weight verification alone took 1.500 s in that run. A buyer who already has these weights and CPU resources can compute this result more cheaply than verifying this profile. Further work should measure where independent audits, shared verification or a constrained buyer justify the additional cost. Keep any alternate transcript under a separately negotiated registration.
+
+Run from the repository root with the worker row cache from a completed purchase. The default checks both methods on two matrices and OpenWeight on all 97. Set `DREGG_OPEN_FULL=1` to compare both methods on every matrix. The full run took 332 seconds including controls and setup.
+
+```sh
+DREGG_OPEN_FULL=1 DREGG_BONSAI_2B_GGUF="$MODEL" DREGG_OPEN_CACHE="$PAID_RUN/operator/state/rows" \
+  DSIG_THREADS=2 RAYON_NUM_THREADS=2 cargo test --profile dev --locked -j2 \
+  -p dreggference-node --lib registered_open_weight_probe -- --ignored --nocapture --test-threads=1
+```
+
 ## Cross-protocol follow-ups
 
-* **Worker exit after buyer departure.** The operator journal now suffices for a signed payment export. Building the D12 claim still needs a funding path and both delivery descriptors. The encrypted buyer already provisions these in `funded_inference/claim.rs`. For a remote worker, retain the provisioned opening at activation and get refreshed paths from the pinned funding host. Move inspection, spend proving and confirmation to the worker wallet together. Test after root eviction with the buyer directory absent and lose the final reply. Demand a single vault debit and an identical terminal pin on retry.
+* **Compact operator wallet.** Replace the full private checkpoint with authenticated membership paths and a transition witness. Preserve independent receipt discovery, spend verification and terminal confirmation across root eviction.
 * **Time and payment authority.** The funding observer signs a fresh challenge but uses a fixed slot. An independent advancing slot must travel with the accepted head and be checked again after a long computation. Exercise two orders, advance one to timeout while the other has pending work, and distinguish a new release from an already acknowledged payment. The SDK's delegated watch can schedule collection. It cannot sign a wallet spend.
-* **Alternative proof profile.** The registered path proves per-projection Akita openings. The four-Russians verifier in `hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs` can instead evaluate a weight opening locally. That would shift work to buyers with authenticated weights. Compare bounded shards, verifier memory, answer equality and whole-job latency under an explicitly distinct tender and transcript. Preserve the existing registered profile.
 * **Other roles.** Keygate already has policy-controlled anonymous tab release. Test whether it can hold the Pool5 payer authority and persist the exact verified Powercall before releasing a frame. Onion's relay gate meters cells separately. Require a proof retry to count actual relay traffic without advancing the inference meter twice. Neither integration is active here.

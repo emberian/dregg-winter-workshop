@@ -8,6 +8,9 @@ mod rpc_client;
 mod rpc_start;
 
 mod operator_claim;
+mod payout;
+mod payout_apply;
+mod payout_rpc;
 use dreggference_node::paid_service::unix::funding_peer;
 mod archive;
 mod capacity;
@@ -195,6 +198,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         require_market()?;
         return Ok(funding_peer::run(&args)?);
     }
+    if matches!(args[0].as_str(), "--payout-host" | "--payout") {
+        return payout::run(&args);
+    }
     if args[0] == "--export-payment" {
         return operator_claim::export(&args);
     }
@@ -240,7 +246,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     }
     if matches!(
         args.first().map(String::as_str),
-        Some("--collect" | "--balance" | "--timeout")
+        Some("--collect" | "--balance" | "--recover-balance" | "--timeout")
     ) {
         return close::run(&args);
     }
@@ -520,6 +526,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         if bank.live_leaf(terms)? != leaf {
             return Err("funding changed accepted leaf".into());
         }
+        let refund_descriptor = opening.buyer.clone();
         codec::provision(&dir, opening, terms)?;
         let (ledger, pin) = bank.funded_pool().export_ledger()?;
         close::retain(&dir, "funded.bin", &ledger)?;
@@ -554,6 +561,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                     std::env::var_os("DREGG_MARKET_ROOT").ok_or("missing market directory")?,
                 );
                 let observation = funding::inspect(&reservation, pin, index, secret, salt)?;
+                payout::register(&market_dir, &observation, &reservation, &refund_descriptor)?;
                 close::retain(
                     &market_dir,
                     &format!("observed-{}", bs58::encode(leaf).into_string()),
