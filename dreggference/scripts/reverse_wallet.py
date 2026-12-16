@@ -60,7 +60,7 @@ class _Wallet:
             raise RuntimeError("missing recipient descriptor")
         return descriptor
 
-    def withdraw(self, bank, send, message):
+    def withdraw(self, bank, send, message, *, interrupted=False):
         def marker(query):
             send(bank, query)
             return message(bank, "spent")
@@ -69,6 +69,12 @@ class _Wallet:
         recipient, onward = self._answer("destination").split()
         send(bank, recipient, onward)
         send(bank, bytes.fromhex(self._answer(message(bank, "withdraw"), marker)))
+        if interrupted:
+            message(bank, "cleaned")
+            if self._answer("recovered-unspent", marker) != "unspent":
+                raise RuntimeError("lost access after partial upload")
+            send(bank, "done")
+            return
         send(bank, bytes.fromhex(self._answer(message(bank, "onward"))))
         message(bank, "withdrawn")
         if self._answer("spent", marker) != "unavailable":
