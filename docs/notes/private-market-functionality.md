@@ -2,6 +2,8 @@
 
 Design review, 16 December 2026. This is a proposed functionality and a list of experiments that can refute it. There is no UC proof for the workshop stack.
 
+**Priority for investigation.** [Fix the trade now and discharge it later](#fix-the-trade-now-and-discharge-it-later). The workshop already has several ways of finding a crossing. Use those as possible ways to source delivery behind an existing promise.
+
 ## The security question
 
 In [universal composability](https://eprint.iacr.org/2000/067), for every permitted adversary there must be a simulator such that an environment cannot distinguish an execution of the protocol from interaction with the ideal service and simulator, up to the claimed advantage. The environment can run other protocols, supply correlated inputs and act on the outputs. A perfectly private computation of an overly revealing function can meet that definition.
@@ -42,9 +44,30 @@ For the repeatable positive ten-bit domain of the exact rule, group ordered rese
 
 **Trader learns another trader exists.** Compare adjacent books differing by one eligible seller. Give a corrupt buyer the only bid. Without other liquidity and without fabricating assets, the probability of a fill in the empty-seller world is zero. If the same buyer gets a fill with probability p in the other world, differential privacy of that observation requires p ≤ exp(ε)·0 + δ. A guaranteed fill requires δ ≥ 1. Encrypting the fill, randomizing the order of submissions, and suppressing public volume leave the buyer's test intact. Real cover liquidity can change the comparison, but examine depletion and the cover supplier's own observations. A relabelable minimum number of addresses is insufficient.
 
-## A candidate market
+## Fix the trade now and discharge it later
 
-I would begin with **a batch of funded limit curves whose owners can leave after admission**. No public exact reserve quote, order-by-order price impact or indefinitely held collective reserve key. Each liquidity provider signs a policy for one batch and receives spendable change. Another epoch needs another authorization or an explicit bounded delegation.
+The preceding bound uses an observable event that is impossible in one world. **Which event, by when?** A bid can be unmatched now in both worlds. It can also be irrevocably filled now in both worlds. For example, consider the same precommitted two-sided quote in both worlds. Once the buyer exercises it, the buyer has paid 40 Y and owns 10 X redeemable at slot T. The existence of another customer selling X today need have no effect on that right. A refund of 40 Y at T would break the promise. So would a unilateral option for the buyer to walk away if the price falls.
+
+Compare a seller arriving early with the same seller arriving late, and separately compare an arrival with **no future seller ever**. Deferral can hide the timing of the first distinction. For the second, let E be successful collection of X by the agreed deadline under a fixed live ledger schedule. If collection is impossible without that seller, the same bound applies to E. With independent cover, E can hold in both worlds. A promise to place a trade whenever counterparties arrive is a different service. A valid claim at T also need not be automatically submitted by T. Specify when a holder can force redemption and the ledger progress assumption for completion.
+
+### A concrete experiment
+
+1. A maker commits an exercisable quote, backed by 10 X through maturity. Reserve capacity once, including all simultaneously exercisable quotes. Exercise consumes the quote and the buyer's 40 Y atomically, producing private claims for the respective owners. Enforce the same price, quantity, maturity, fees and recovery path whether or not there is another customer. The maker bears the residual position.
+2. Give the buyer a self-contained opening to a transferable 10 X claim. Let them pay a worker 3 X due at T and retain 7 X due at T. The worker accepts those terms explicitly. Split consumes the parent once. Both successors inherit the asset, ledger, maturity and recourse, with independent redemption. The aggregate liability remains 10 X. No new trade, additional 3 X reserve or online parent should be required.
+3. A later seller can deliver 6 X for 24 Y at the same rate. In a single vault the 6 X can replace 6 X of maker cover atomically. The buyer's successors still have 10 X behind them. The maker supplies only 4 X net and keeps 16 Y net. The substitution also consumes 24 Y of the maker's 40 Y claim under prior authorization and assigns that 24 Y to the seller at T. If the maker already spent it, the replacement needs separate funding. Only a funded transfer or an enforceable earlier inflow can free cover. No future seller is required for the original promise.
+4. Stop the matcher, maker and original buyer after the split. Redeem the two claims in either order, with and without replacement. Require identical owner payouts, rejection of parent replay, and no reliance on a committee to reveal a missing key or attest that no better route exists. Repeat immediately before and after substitution. A late failed substitution leaves the old cover intact.
+
+The useful proof target is **preservation of outstanding rights under replacement of the delivery plan**. Preserve asset, owner, amount, earliest exercise, deadline, fees and unilateral recovery cost, including data availability for each outstanding claim. A replacement that requires the offline holder to acquire a fresh private witness breaks this property despite identical balances. Keep the holder's note independent of the particular backing lot, with a stable redemption rule against a solvent vault. If the holder needs a fresh public path, specify how to reconstruct it. Start with one ledger. Different ledgers have different finality and exit assumptions.
+
+The relevant prior work is the Breadstuffs Dark Netting Vault (`fhegg-fhe/tests/dark_netting_threshold.rs`), Obend's `settleNetting_agrees_with_gross` (`lean/Obend/Judge/Netting.lean`), and [RowService.Underwriting.exact_requirement](../../dreggference/lean/Dreggference/RowService/Underwriting.lean#L48). The first exercises encrypted netting with all shares. The second proves equality of final balances. The third characterizes feasibility of a fixed sequence of inflows and outflows. They answer different parts of the question. With fungible funds in one vault, scheduled enforceable receipts and same-step credits available before debits, the minimum initial cover per asset is the largest positive cumulative deficit. For uncertain paths take the worst permitted prefix over all paths. Never count the same collateral twice. Ten X due at slot 20 and ten X guaranteed in at 21 net to zero but need ten X at 20.
+
+### The next quote can leak the previous trade
+
+Suppose the initial 10 X exhausted the maker's X budget. If the next 1 X quote is granted exactly when new cover has been freed, a second account distinguishes the worlds even if the first claim and its redemption are identical. Charging a different fee or offering earlier delivery has the same problem. As a control, preallocate a schedule of independent quote rights and keep replenishment internal over the privacy horizon. Compare to immediate reuse. Measure foregone fills, required capital and inference over the entire transcript, including subsequent epochs, exits and the maker's own observations. [Twilight](https://www.usenix.org/system/files/sec22-dotan.pdf#page=6) studies the related cost of obscuring available payment-channel capacity. Any randomized admission policy here must still enforce hard cover before issuing an irrevocable claim.
+
+## An auction as a possible source of liquidity
+
+For price discovery, consider **a batch of funded limit curves whose owners can leave after admission**. No public exact reserve quote, order-by-order price impact or indefinitely held collective reserve key. Each liquidity provider signs a policy for one batch and receives spendable change. Another epoch needs another authorization or an explicit bounded delegation. If the auction sources delivery for an already filled quote, its result changes the maker's economics only. Auction failure leaves the holder's original right in force.
 
 A useful source of curves is [function-maximizing market making](https://arxiv.org/abs/2307.02074). Here is a discrete, conservative variant for an idealized two-asset, zero-fee batch. At increasing positive price ticks, a lot exchanges Q units of base for P of quote, with Q constant. An LP puts up x and y units. A signed z sells z lots when positive and buys when negative. Define T = Px − Qy.
 
@@ -68,7 +91,7 @@ The LP can commit to a finite monotone envelope and prove its bounds once when l
 
 The clearer's *search* may be replaceable. Its access pattern is still sensitive. A binary search over public memory leaks the hidden crossing through accessed indices. A fixed traversal may cost less than oblivious lookups for a small grid. Prove a compact certificate against commitments while evaluating candidate finders under the same disclosure model. Do not assume a single prover can receive the certificate witness in clear.
 
-## The functionality we would ask a proof to realize
+## Functionality for orders that still depend on the auction
 
 1. **Fund and admit.** Commit to the epoch, positive price grid, lot size, fixed capacity, arithmetic widths, priority rule, close height, abort height, release policy and chain domain before orders arrive. A wallet proves that the same private policy and funded notes underlie the reservation, the sealed row and the recovery destination. Authorize only that epoch. No public debit amount. Give an authenticated inclusion receipt before calling an order admitted. Define late and censored orders separately.
 2. **Freeze.** A finalized ordered root fixes all admitted slots including committed padding. Neither a matcher nor a retry may drop an unprofitable row. Equivocation and inclusion failure must yield an enforceable recovery action. Every attempt to re-clear a frozen root uses the same tie randomness and same economic decision.
@@ -84,9 +107,10 @@ For a first proof target, model fixed operators and static active corruptions, f
 | Design | What a trader learns | Who must still respond | Principal residual risk |
 |---|---|---|---|
 | Bilateral private quote | Agreed assets, size, price and counterparty | Both parties authorize the pair, then a submitter suffices if authorizations and evidence remain usable | No anonymous discovery and no best-price claim |
+| Firm trade with deferred delivery | Own fixed terms and maturity | Holder and live settlement ledger once funded rights are issued and recoverable | Capacity inference, solvency at each maturity and availability of redemption data |
 | Crossing at an independent reference price | Price and own fill | An authenticated reference source plus clearing and delivery | Oracle manipulation, stale prices and thin-market inference |
 | Endogenous auction with capped LP curves | Own fill and, ordinarily, its price | Admission, hidden clearing, available delivery and any conditional release mechanism | Manipulating the decision or probing rivals through one's own outcomes |
 
-Start with the reference-price market as a control. It isolates the cost of private admission, allocation, settlement and recovery. Compare it to the endogenous auction before deciding how much price discovery is worth. A fully hidden market pair is a separate requirement in all three designs.
+Start with a fixed quote and two delivery histories. Use the reference-price market as a control for price discovery. Compare it to the endogenous auction before deciding how much price discovery is worth. A fully hidden market pair is a separate requirement in all four designs.
 
 Compare an externally priced crossing, a sealed auction with the LP policy above, and the existing bilateral pair against exactly the same observation tests. Use a thin market, a monopolist LP, coordinated accounts bracketing a limit, a user who repeatedly opts out after seeing a provisional result, and an untrusted server that disappears at every handoff. Record who can distinguish the neighboring books, what capital is stranded, and who can recover from their own retained state. If the market fails there, a faster proof cannot repair the promise.
