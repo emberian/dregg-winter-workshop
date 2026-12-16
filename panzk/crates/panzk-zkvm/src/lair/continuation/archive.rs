@@ -18,6 +18,14 @@ fn address(bytes: &[u8]) -> Id {
     hash(b"LSOLEVM1/blob", &[bytes])
 }
 
+// Avoid concurrent calls to an external signer for the same admission.
+// The portal, not this advisory lock, enforces immutable decisions.
+pub(super) fn signing_lock(dir: &Path, id: Id) -> Result<File> {
+    let f = File::open(dir.join(name(id))).map_err(WireError::nested)?;
+    f.lock().map_err(WireError::nested)?;
+    Ok(f)
+}
+
 pub(super) fn read(dir: &Path, id: Id) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(dir.join(name(id)))
