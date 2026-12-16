@@ -1155,7 +1155,10 @@ impl EvalVmBuilder {
             }
         }
         let linear = a == self.one || b == self.one;
-        if self.has_xor7_capacity() && (linear || self.has_mul2_capacity()) {
+        // A full Mul2 bank can still supply a previously computed product.
+        if self.has_xor7_capacity()
+            && (linear || self.has_mul2_capacity() || self.mul_sym_cache.contains_key(&(a.min(b), a.max(b))))
+        {
             let product = self.mul(a, b);
             return self.emit_xor7([product, c, self.zero, self.zero, self.zero, self.zero, self.zero]);
         }
@@ -2334,6 +2337,27 @@ mod tests {
     }
 
     #[test]
+    fn cached_product_survives_full_multiply_bank() {
+        let layout = Layout::new(&[("arena", 16)]).unwrap();
+        let seg = layout.id("arena").unwrap();
+        let geom = EvalVmGeometry::single_segment(seg, 4, 1, 1, 2, 1, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0);
+        let mut vm = EvalVmBuilder::new(geom);
+        vm.mul(0, 1);
+        vm.mul(0, 2);
+        assert!(!vm.has_mul2_capacity());
+        let out = vm.fma(1, 0, 2) as usize;
+        let program = vm.try_finish().unwrap();
+        assert_eq!(program.exec_order.len(), 3);
+        let mut words = vec![0; layout.words()];
+        let [a, b, c] = [7, 11, 13].map(|x| BinExt::from_gf64(GF2_64(x)));
+        for (i, value) in [a, b, c].into_iter().enumerate() {
+            RowBinExtRegion::write_slot(&mut words, 3, 0, i, value);
+        }
+        program.execute(&layout, &mut words);
+        assert_eq!(RowBinExtRegion::read_slot(&words, 3, out / 8, out % 8), (a * b) ^ c);
+    }
+
+    #[test]
     fn odd_dot_and_spills_match_direct_field_arithmetic() {
         let layout = Layout::new(&[("arena", 16)]).unwrap();
         let seg = layout.id("arena").unwrap();
@@ -2487,6 +2511,10 @@ mod tests {
         let s_bg64 = b.tilde_beta_gf64_frob(0, &rho6_s);
         let s_rotr = b.shift_bilinear(ShiftOp::Rotr64(17), &r6_s, &rho6_s);
         let s_sar = b.shift_bilinear(ShiftOp::Sar(63), &r6_s, &rho6_s);
+        let start = b.used_dot2_lanes();
+        let odd_a = b.dot(&r6_s[..3], &rho6_s[..3]);
+        let odd_b = b.dot(&r6_s[3..], &rho6_s[3..]);
+        assert_eq!(b.used_dot2_lanes(), start + 4);
         let s_dot = b.dot(&r6_s, &rho6_s);
         let s_dot2 = b.dot(&r6_s[..2], &rho6_s[..2]);
         let s_eq6 = b.eq_eval(&r6_s, &rho6_s);
@@ -2525,6 +2553,8 @@ mod tests {
             (s_bg64, exp_bg64),
             (s_rotr, exp_rotr),
             (s_sar, exp_sar),
+            (odd_a, exp_dot2 ^ (r6[2] * rho6[2])),
+            (odd_b, exp_dot ^ exp_dot2 ^ (r6[2] * rho6[2])),
             (s_dot, exp_dot),
             (s_dot2, exp_dot2),
             (s_eq6, exp_eq6),
