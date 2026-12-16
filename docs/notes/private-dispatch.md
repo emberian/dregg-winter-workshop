@@ -2,6 +2,8 @@
 
 Research note, 16 December 2026. Companion to [firm fills with deferred delivery](private-market-functionality.md#fix-the-trade-now-and-discharge-it-later). All guarantees below are properties of small ideal models. No UC or implementation claim.
 
+**Different LP contract.** The sale-bit experiment below gives an LP a report per decision. With [irrevocable exit as the only LP report](dark-ladder.md), the appropriate observation is a terminal portfolio at a chosen stopping time. The repeated-miss experiment cannot be applied unchanged.
+
 ## Three clocks
 
 * **Award.** The trader irrevocably exchanges an input for a funded private right. A user can already act on the answer. Moving later events cannot hide this answer from that user. Consume the original order's refund authority at award.
