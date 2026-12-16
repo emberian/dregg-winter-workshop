@@ -245,6 +245,10 @@ struct stream_packed_job {
     std::vector<uint64_t> a1;  // out_blocks x n (when want_masks)
     std::vector<uint64_t> a2;  // out_blocks x n (when want_masks)
 };
+// Public spectra shared by the local verifier builder and worker geometry.
+void stream_r1_spectra(const stream_params & p, const digest & seed, uint64_t layer, int64_t k,
+                       std::vector<uint64_t> & a_hat, std::vector<uint64_t> & ksk_a_hat);
+
 void stream_pack_packed(const stream_params & p, const digest & seed, const uint64_t * ksk,
                         std::vector<stream_packed_job> & jobs,
                         stream_block_engine * engine = nullptr, stream_pack_stats * stats = nullptr);

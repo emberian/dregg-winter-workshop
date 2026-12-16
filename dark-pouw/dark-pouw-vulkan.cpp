@@ -131,6 +131,9 @@ const uint32_t SPV_STREAM_OUT_4096[] = {
 const uint32_t SPV_STREAM_CHAIN_256[] = {
 #include "stream_chain_pack_n256.spv.inc"
 };
+const uint32_t SPV_STREAM_ADJOINT_2048[] = {
+#include "stream_adjoint_n2048.spv.inc"
+};
 const uint32_t SPV_STREAM_CHAIN_2048[] = {
 #include "stream_chain_pack_n2048.spv.inc"
 };
@@ -2697,6 +2700,8 @@ static stream_pipe * stream_pipeline(stream_dev * d, stream_kernel k, int ring_n
         if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_DFT_256);
         if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_DFT_2048);
         if (ring_n == 4096) DPW_STREAM_SPV(SPV_STREAM_DFT_4096);
+    } else if (k == SK_R1_ADJOINT) {
+        if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_ADJOINT_2048);
     } else if (k == SK_CHAIN_PACK) {
         if (ring_n == 256) DPW_STREAM_SPV(SPV_STREAM_CHAIN_256);
         if (ring_n == 2048) DPW_STREAM_SPV(SPV_STREAM_CHAIN_2048);
@@ -2849,6 +2854,15 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
         barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
         if (do_prof) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d->prof_qpool, (uint32_t) (steps.size() + 1));
     }
+    const bool adjoint = !steps.empty() && steps.back().k == SK_R1_ADJOINT;
+    if (adjoint) {
+        // Probes and contractions are private buyer buffers. Order the
+        // clear after both shader access and the device-to-host copy.
+        barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (size_t i : {3u, 4u}) vkCmdFillBuffer(c->cb, steps.back().bufs[i]->b.b, 0, VK_WHOLE_SIZE, 0);
+    }
     vkEndCommandBuffer(c->cb);
     if (!submit_wait(c, err)) return false;
     if (do_prof && !steps.empty()) {
@@ -2874,7 +2888,7 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
                     by_k[SK_TRANSPOSE], cnt_k[SK_TRANSPOSE],
                     by_k[SK_DFT] + by_k[SK_SLOT_DFT], cnt_k[SK_DFT] + cnt_k[SK_SLOT_DFT],
                     by_k[SK_OUT], cnt_k[SK_OUT],
-                    by_k[SK_CHAIN_PACK], cnt_k[SK_CHAIN_PACK],
+                    by_k[SK_CHAIN_PACK] + by_k[SK_R1_ADJOINT], cnt_k[SK_CHAIN_PACK] + cnt_k[SK_R1_ADJOINT],
                     by_k[SK_COUNT + 1], cnt_k[SK_COUNT + 1],
                     by_k[SK_SCAN] + by_k[SK_SCAN_WMMA16] + by_k[SK_SCAN_WMMA64],
                     cnt_k[SK_SCAN] + cnt_k[SK_SCAN_WMMA16] + cnt_k[SK_SCAN_WMMA64]);
@@ -2890,6 +2904,14 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
     for (const stream_read & rd : reads) {
         memcpy(rd.dst, (const uint8_t *) d->down.map + at, rd.len);
         at += rd.len;
+    }
+    if (adjoint) {
+        auto wipe = [](void * ptr, size_t len) {
+            volatile uint8_t * p = (volatile uint8_t *) ptr;
+            for (size_t i = 0; i < len; ++i) p[i] = 0;
+        };
+        wipe(d->down.map, at);
+        wipe(c->up.map, steps.back().bufs[4]->b.size < c->up.size ? steps.back().bufs[4]->b.size : c->up.size);
     }
     return true;
 }

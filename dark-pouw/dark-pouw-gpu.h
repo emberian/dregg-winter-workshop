@@ -167,7 +167,7 @@ bool gpu_m31_gemm(gpu_ctx * ctx, int64_t m, int64_t k, int64_t n,
 // One thread at a time.
 struct stream_dev;
 struct stream_buf;
-enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_CHAIN_PACK, SK_SCAN_WMMA16, SK_SCAN_WMMA64, SK_TRANSPOSE, SK_SLOT_COL, SK_SLOT_DFT, SK_COUNT };
+enum stream_kernel { SK_COL = 0, SK_DFT, SK_OUT, SK_SCAN, SK_CHAIN_PACK, SK_SCAN_WMMA16, SK_SCAN_WMMA64, SK_TRANSPOSE, SK_SLOT_COL, SK_SLOT_DFT, SK_R1_ADJOINT, SK_COUNT };
 
 stream_dev * stream_dev_open(gpu_ctx * ctx, std::string & err);
 void stream_dev_close(stream_dev * d);
