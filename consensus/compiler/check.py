@@ -95,3 +95,9 @@ for args, code, fragment in [
     r = subprocess.run([binary, *args], text=True, capture_output=True, check=False)
     assert r.returncode == code and fragment in r.stdout + r.stderr, (args, r)
 print("CLI refusal statuses, fee boundary, overflow and demos passed")
+scope="a"*64
+head="b"*64
+for request,current,accepted in [(scope,head,True),("c"*64,head,False),(scope,"d"*64,False)]:
+    r=subprocess.run([binary,"personal",scope,head,request,current],check=False,text=True,capture_output=True)
+    assert r.returncode==int(not accepted),(r.stdout,r.stderr)
+print("personal identity handoff passed; this command does not evaluate real recovery resources")
