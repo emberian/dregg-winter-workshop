@@ -5,7 +5,7 @@ import {createRequire} from "node:module";
 import {createServer} from "vite";
 
 const [mode, scope, history, destination, schedule, serviceFee] = process.argv.slice(2);
-assert.ok(["claim", "invoice", "owners", "transfer", "recipient", "change", "paid", "paid-change"].includes(mode));
+assert.ok(["claim", "claim-legacy-agave", "invoice", "owners", "transfer", "recipient", "change", "paid", "paid-change"].includes(mode));
 const {chromium} = createRequire(import.meta.url)("playwright");
 const vite = await createServer({logLevel:"silent",server:{host:"127.0.0.1",port:0,strictPort:false}});
 let browser;
@@ -26,10 +26,10 @@ try {
     },seed);
     return {page,owner};
   };
-  if(mode==="claim"){
+  if(mode==="claim" || mode==="claim-legacy-agave"){
     const {claimSession}=await import("./solana-passkey.mjs");
     const [, , program, gross, billingFd] = process.argv.slice(2);
-    await claimSession(browser,vite.resolvedUrls.local[0],scope,program,gross,Number(billingFd));
+    await claimSession(browser,vite.resolvedUrls.local[0],scope,program,gross,Number(billingFd),mode==="claim-legacy-agave");
   }else if(mode==="invoice"){
     const {invoiceSession}=await import("./solana-invoice.mjs");
     await invoiceSession(open,scope,history);
