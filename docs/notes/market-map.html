@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; img-src data:">
+<link rel="icon" href="data:,">
+<title>Market routes · Dreggference</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#122f31;--green:#116259;--muted:#50635e;--edge:#ccd6cf;--lime:#dbf499;--paper:#f7f8f2}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+header{background:var(--ink);color:white}
+.bar,main,footer{width:min(1180px,92%);margin:auto}
+.bar,.row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.bar{height:74px}.brand{display:flex;align-items:center;gap:12px;font-size:18px}.brand svg{width:35px}
+.eyebrow,.flag,.num,.label{font:700 12px/1.4 ui-monospace,monospace;letter-spacing:.09em;text-transform:uppercase}
+.flag{color:var(--lime)}.flag::before{content:"◉ ";font-size:14px}
+main{display:grid;grid-template-columns:245px minmax(0,1fr);gap:clamp(22px,4vw,68px);padding:42px 0}
+h1,h2,p{margin:0}h1{font:500 clamp(31px,4.1vw,54px)/1.06 Georgia,serif;letter-spacing:-.032em;margin:10px 0 14px}
+h2{font-size:18px;line-height:1.3}p{max-width:72ch}
+aside h2{font-size:23px;letter-spacing:-.03em}aside p,.note,footer{font-size:14px;color:var(--muted)}
+aside p{margin-top:9px}nav{margin:20px 0}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible,select:focus-visible,a:focus-visible,pre:focus-visible{outline:3px solid #ca5a17;outline-offset:3px}
+nav button{display:flex;align-items:center;width:100%;gap:13px;background:none;border:none;border-top:1px solid var(--edge);padding:15px 10px;text-align:left;font-weight:600;font-size:15px}
+nav button:hover{background:#e2ece6}nav button[aria-current]{background:var(--ink);color:white;border-radius:7px}
+nav button[aria-current]::after{content:"→";margin-left:auto;color:var(--lime)}
+.num,.eyebrow{color:var(--green)}nav button[aria-current] .num{color:var(--lime)}
+#overview{font-size:17px;color:#345450}#choices{display:flex;flex-wrap:wrap;gap:15px;margin:22px 0}
+label{font-size:13px;font-weight:600;display:grid;gap:5px}select{background:white;border:1px solid #9db0ab;border-radius:6px;padding:9px 24px 9px 10px;font-size:15px}
+#metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:1px solid #aac5ad;border-radius:10px;background:#edf3e3;margin:18px 0}
+.metric{padding:14px 6%;border-left:1px solid #bfd1b9}.metric:first-child{border:0}
+.metric strong{display:block;font-size:clamp(18px,2.4vw,29px);line-height:1.23;letter-spacing:-.04em}
+.metric small{display:block;margin-top:6px;font-size:13px;line-height:1.3;color:#405d4f}
+.limit{font-size:15px;border-left:4px solid #c76b38;padding:3px 0 3px 14px;margin:18px 0 26px}
+.run{border-top:1px solid var(--edge);padding-top:19px}.step{margin:21px 0}
+.row button{font-size:13px;min-width:72px;border:1px solid #b2c5bc;padding:6px 11px;border-radius:6px;background:white;color:var(--green);font-weight:650}
+.row button:hover{background:var(--lime)}
+pre{background:#142e31;color:#eff8e9;font:14px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;padding:17px;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;margin:9px 0;tab-size:2}
+#result{padding:17px 19px;background:white;border:1px solid var(--edge);border-radius:8px}
+#result p{margin-top:6px}.links{display:flex;flex-wrap:wrap;gap:8px 20px;margin-top:18px}
+a{color:var(--green);text-underline-offset:3px;font-size:14px}footer{border-top:1px solid var(--edge);padding:22px 0 36px}
+[hidden]{display:none!important}
+@media(max-width:780px){main{display:block;padding-top:20px}nav{display:grid;grid-template-columns:1fr 1fr;gap:4px;margin:12px 0 26px}nav button{gap:7px;padding:11px 6px;font-size:14px}nav button[aria-current]::after{content:none}aside p{display:none}.flag{font-size:10px;letter-spacing:0}.bar{height:58px}.brand{font-size:16px;gap:5px}.label{font-size:10px}pre{font-size:13px}.metric small{font-size:12px}.metric{overflow-wrap:anywhere}}
+@media print{header,aside,button,footer{display:none}main{display:block;width:100%;padding:0}.step,pre,#result{break-inside:avoid}pre{color:black;background:white;border:1px solid}}
+</style>
+</head>
+<body>
+<header><div class="bar"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="#dbf499" fill-rule="evenodd" d="M5 4h12a16 16 0 0 1 0 32H5V22h7v7h5a9 9 0 0 0 0-18H5z"/><circle cx="8" cy="16" r="4" fill="white"/></svg><b>Dreggference</b></div><span class="flag">Offline guide</span></div></header>
+<main>
+<aside><h2>Market routes</h2><p>Choose what you want to do. Each route shows the checks and the limits of its evidence.</p><nav aria-label="Market routes"></nav>
+<p>All balances here are local test units. This guide makes no requests, reads no wallet files and runs no commands.</p></aside>
+<article>
+<div id="role" class="eyebrow"></div><h1 id="title"></h1>
+<p id="overview"></p>
+<div id="choices">
+<label id="modelLabel">Model<select id="model"><option value="synthetic">Four-layer fixture</option><option value="registered">Pinned Bonsai 2B</option></select></label>
+<label id="tierLabel">Pool5 proof tier<select id="tier"><option>Everyday80</option><option>Standard128</option></select></label>
+<label id="budgetLabel">Budget · quote<select id="budget"><option>20</option><option>40</option><option>140</option><option value="19">19 · refusal test</option></select></label>
+<label id="scenarioLabel">Delivery scenario<select id="scenario"><option value="full">Four delivered</option><option value="cold">Four + independent exit</option><option value="lost">Lost acknowledgement</option><option value="predelivery">Restore buyer outbox</option><option value="stranded">Outbox unavailable</option><option value="withhold">No voucher</option></select></label>
+</div>
+<div id="preview" aria-live="polite"><span class="label">Expected local outcome</span><div id="metrics"></div><p class="limit" id="limit"></p></div>
+<section class="run"><h2>Run from the workspace root</h2><p class="note">Use a Unix shell with a warm offline Cargo cache. Copy one step at a time in the same shell. Keep private inputs and outputs outside the checkout.</p><div id="steps"></div></section>
+<section id="result"><h2>What to check</h2><p id="check"></p></section>
+<div class="links" id="links"></div>
+</article>
+</main>
+<footer>Local reference · Source links use the workshop checkout. The guide works as a single file. Printed copies show the selected route only.</footer>
+<noscript>Enable local JavaScript to select a route and generate commands.</noscript>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const routes = {
+ local:['Local inference','Buyer · Interactive','Verify a token yourself','Use a local browser to reserve auction change. A child worker produces a pass and the native buyer replays it before releasing a payment.','model tier'],
+ private:['Encrypted service','Buyer · Loopback','Follow a private purchase','Run the encrypted buyer and C++ worker on loopback. One tick buys 24 accepted projections. The buyer runs the head and selection locally. Compare the last delivered voucher with the buyer’s authorization.','scenario'],
+ delegated:['Delegate a budget','Buyer · Lair','Approve a bounded purchase','Three operator processes compete for two leases. A local delegate gets one reserve action under Lair. The wallet retains spending authority.','model tier budget'],
+ exit:['Independent exit','Worker · Recovery','Collect after departure','After the buyer and prover processes exit, a fresh host and wallet verify a claim and withdraw the worker’s earnings.','tier'],
+ agent:['Check a bill','Agent · Accounting','Compare the receipt','Use independently retained purchase terms to check the buyer’s bill. The comparison outputs JSON for an agent.','model tier budget'],
+ broker:['Broker offers','Operator · Allocation','Inspect the award','Follow tender, signed offers, allocation, holds and worker acceptance through the local service network.','model tier'],
+ evidence:['Audit a reply','Challenger · Offline','Verify a signed projection','Inspect packed DPW evidence with independent pins. Signature checks and optional model replay answer different questions.',''],
+ archive:['Keep evidence','Auditor · Storage','Preserve the proof archive','Export synthetic response records for a second local copy. Retain the trusted digest independently from storage.','tier']
+};
+let current='local';
+const sdk='../../dreggference/crates/dreggference-sdk/examples/';
+const helpers='../../scripts/';
+const base='export DSIG_THREADS=2 RAYON_NUM_THREADS=2';
+const tmp='umask 077\nwork=$(mktemp -d /tmp/dregg-market.XXXXXXXX) && printf "%s\\n" "$work"';
+const modelVar='"${DREGG_BONSAI_2B_GGUF:?Set the pinned GGUF path}"';
+function exe(name){return '"${CARGO_TARGET_DIR:-target}/debug/examples/'+name+'"'}
+function build(name){return base+'\ncargo build --offline --locked --profile test -j2 -p dreggference-sdk --example '+name}
+function pathFor(name){return '"${work:?Create a private directory first}/'+name+'"'}
+function text(tag,value,cls){const t=document.createElement(tag);t.textContent=value;if(cls)t.className=cls;return t}
+async function copy(button,code,status){
+  try {await navigator.clipboard.writeText(code.textContent);button.textContent='Copied';status.textContent='Command copied.'}
+  catch {
+    const range=document.createRange();range.selectNodeContents(code);
+    const selection=window.getSelection();selection.removeAllRanges();selection.addRange(range);
+    button.textContent='Selected';status.textContent='Press Ctrl+C or ⌘C to copy the selected text.';
+  }
+  setTimeout(()=>{button.textContent='Copy';status.textContent=''},2200)
+}
+function step(name,cmd,hint){
+ const wrap=text('div','','step'),row=text('div','','row'),pre=text('pre',cmd),b=text('button','Copy');
+ b.type='button';b.setAttribute('aria-label','Copy '+name);b.onclick=()=>copy(b,pre,status);
+ row.append(text('strong',(el('steps').childElementCount+1)+'. '+name),b);
+ const status=text('small','','note');status.setAttribute('role','status');
+ wrap.append(row,pre,status,text('p',hint,'note'));el('steps').append(wrap);
+}
+function link(title,path){const a=text('a',title);a.href=path;el('links').append(a)}
+function show(values,labels,limit,check){
+ values.forEach((v,i)=>{const item=text('div','','metric');item.append(text('strong',v),text('small',labels[i]));el('metrics').append(item)});
+ el('limit').textContent=limit;el('check').textContent=check;
+}
+function render(){
+ const [label,role,title,overview,choices]=routes[current];
+ el('choices').hidden=!choices;
+ for(const id of ['role','title','overview'])el(id).textContent={role,title,overview}[id];
+ for(const key of ['model','tier','budget','scenario'])el(key+'Label').hidden=!choices.split(' ').includes(key);
+ const registered=el('model').value==='registered',model=registered?'registered':'synthetic';
+ const tier=el('tier').value==='Standard128'?'Standard128':'Everyday80';
+ const budget=[19,20,40,140].includes(+el('budget').value)?+el('budget').value:20;
+ const needModel=registered?'Set DREGG_BONSAI_2B_GGUF to the absolute path of the pinned Ternary-Bonsai-2-2B PTQ1_0 GGUF. Cold proving can take hours.':'Uses the four-layer model fixture. No GGUF is needed.';
+ const runEnv=base+'\nunset DREGG_BILL DREGG_ORDER_PIN DREGG_SYNTHETIC_ARCHIVE DREGG_BONSAI_2B_GGUF\nDREGG_AUCTION_TIER='+tier+' ';
+ const argv=(registered?'--registered-local '+modelVar:'--synthetic')+' --budget '+budget+' --tier '+tier;
+ const buy='python3 scripts/buy-verified-service.py '+argv;
+ const compare='node scripts/service-receipt.mjs '+pathFor('bill.json')+' --budget '+budget+' --tier '+tier+' --model '+model+' --max-unit-price 2';
+ const pair=(billCmd,pin)=>'(\n  IFS= read -r order_id < '+pin+' &&\n  '+billCmd+' --purchase-id "$order_id"\n)';
+ const shell=cmd=>'(\n  set -eu\n  '+cmd.split('\n').join('\n  ')+'\n)';
+ for(const id of ['steps','links','metrics'])el(id).replaceChildren();
+ switch(current){
+ case 'local':
+   show([10,2,5],['quote reserved','quote per token','token limit'],'Workers see the fixed prompt. Replay happens on the native buyer. This uses local wallets even with the 2B file.','Open the printed loopback URL. Fund 10 quote, verify one token, disconnect and collect. Expect 2 for the worker and 138 for the buyer including change. With no work, recover 140 at expiry.');
+   step('Build the controller',build('funded_inference'),needModel);
+   step('Start a session',shell(base+'\n'+(registered?'export DREGG_BONSAI_2B_GGUF='+modelVar:'unset DREGG_BONSAI_2B_GGUF')+'\nDREGG_AUCTION_TIER='+tier+' '+exe('funded_inference')+(registered?' --registered':' --synthetic')),'The page controls a local child process. Stop the controller with Ctrl+C after collection.');
+   link('Local buyer guide','funded-inference.md');link('Controller source',sdk+'funded_inference.rs');break;
+ case 'private':{
+   const modes={cold:[4,'The buyer leaves the claim for a fresh host. Confirm the vault falls from 250 to 242 and the same proof survives retry.'],full:[4,'Finish all four deliveries.'],lost:[2,'Drop the second acknowledgement after durable receipt.'],predelivery:[2,'Recover the second authorized payment from the buyer outbox.'],stranded:[1,'The buyer goes offline before delivering tick two. Only the first payment reached the provider.'],withhold:[0,'Withhold delivery. The buyer recovers the full reserve at expiry.']};
+   const mode=Object.hasOwn(modes,el('scenario').value)?el('scenario').value:'full', [count,scenario]=modes[mode];
+   show([count,count*2,140-count*2],['delivered ticks','worker quote','buyer quote'],'Everyday80 on a local ledger. The buyer checks signed responses with private sketches. The benchmark prompt is public, fixture keys are shared and both processes run on one machine. No transferable whole-token proof.',scenario+' Check the final provider tick against the expected amount. If there is no voucher, look for the expiry refund.');
+   const cold=mode==='cold';
+   step('Build the buyer and harness',build('private_purchase')+' -p dreggference-node --example private_step'+(cold?' --example earned_exit':''),'Requires a compatible C++ Vulkan worker with --pool5-window. Export absolute paths in DPW_LIVE_WORKER_BIN and DREGG_BONSAI_2B_GGUF before preparing the buyer. Use the pinned 2B GGUF.');
+   step('Prepare the private sketches',tmp+' &&\n'+(cold?'mkdir -m 700 '+pathFor('authority')+' &&\n':'')+'mkdir -m 700 '+pathFor('sketches')+' &&\nexport PRIVATE_SKETCH_DIR='+pathFor('sketches')+' &&\nPRIVATE_BUYER=$(realpath '+exe('private_step')+') &&\nexport PRIVATE_BUYER &&\nPREPARE_ONLY=1 "$PRIVATE_BUYER" decode','Keep the printed directory private. Sketches contain verifier secrets. Cold preparation can take minutes. Continue only after successful preparation.');
+   step('Run in a fresh directory',shell(base+'\nunset DREGG_EXIT_PIN\nfor file in "${DPW_LIVE_WORKER_BIN:?Missing worker}" "${PRIVATE_BUYER:?Missing buyer}"; do\n  case "$file" in /*) test -x "$file";; *) exit 1;; esac\ndone\ncase '+modelVar+' in /*) test -f "$DREGG_BONSAI_2B_GGUF";; *) exit 1;; esac\nrunner=$(realpath '+exe('private_purchase')+')\n'+(cold?'export DREGG_EXIT_PIN='+pathFor('authority/pin.bin'):'test -d '+pathFor('sketches'))+'\ncd "$work"\n"$runner" '+(cold?'full':mode)),cold?'Wait for “Cold exit ready” before continuing. The 72-byte pin and claim are private.':'Use a private terminal. Keep the printed temporary directory private. This scenario performs its own claim or refund.');
+   if(cold){
+    const locate='set -- '+pathFor('private-full-')+'*\ntest "$#" -eq 1 && test -d "$1" || exit 1\n';
+    step('Withdraw in a fresh process',shell(base+'\n'+locate+'set -C\nDREGG_AUCTION_TIER=Everyday80 '+exe('earned_exit')+' --withdraw "$1" < '+pathFor('authority/pin.bin')+' > '+pathFor('authority/end.bin')),'The 32-byte final pin goes to a new file. Keep it separate from the provider ledger. An existing end.bin stops this command.');
+    step('Check the recorded effects',shell(locate+'python3 scripts/check-earned-exit.py "$1" --require-spend --authority '+pathFor('authority')+' --due 8 --tier Everyday80 --self-test'),'Checks file consistency and the supplied pins. The Python tool treats proof bodies as opaque.');
+    link('Exit host',sdk+'earned_exit.rs');
+   }
+   link('What is verified','market-guarantees.md');link('Mailbox and payment logic',sdk+'private_purchase.rs');link('Cold claim',sdk+'private_purchase/cold.rs');break}
+ case 'delegated':
+   show(budget<20?[19,20,0]:[20,8,132],budget<20?['limit','required reserve','quote spent']:['quote reserved','quote paid','buyer quote'],'The budget is a ceiling. This fixture always reserves 20 and pays 8 for four tokens, regardless of tier or model. Both leases must be funded first. The delegate acts in the local Lair. Workers see the prompt.',budget<20?'The review must refuse before starting a worker. Increase the limit to at least 20 to continue.':'Expect 4 quote per worker, 12 released from the reserve and 120 change. The native audit uses private proof records. The exported bill is an unsigned summary.');
+   step('Review without spending',buy,needModel);
+   if(budget>=20){
+    step('Build the local network',build('service_network'),'Check the reviewed model, spending cap and proof tier before proceeding.');
+    step('Approve this local purchase',tmp+' &&\n'+buy+' --approve --bill '+pathFor('bill.json')+' --order-pin '+pathFor('order.pin'),'This starts the workers. The buyer tool checks the controller’s order pin before publishing the two new files. Keep order.pin separately from the unsigned bill. An interruption may leave only the pin, which cannot establish completion.');
+    step('Compare the bill with the order',pair(compare,pathFor('order.pin')),'Requires Node.js. Expect purchase_reference_compared true and proof_verified false. The purchase ID is visible in process arguments. On a shared host, use the local bill viewer to compare the ID instead.');
+   }
+   link('Buyer tool',helpers+'buy-verified-service.py');link('Reserve grant',sdk+'service_network/grant.rs');link('Bill viewer','../../dreggference/web/market.html');break;
+ case 'exit':
+   show([4,136,246],['worker withdrawal','buyer quote','vault after exit'],'This is a payment receipt fixture with two authorized ticks. No model runs. A copied ledger has no independent chain finality.','Look for a fresh host confirming vault 246 and buyer 136. Check that the worker withdrew 4 and that duplicate claim, withdrawal and redirection attempts were refused.');
+   step('Build the exit program',build('earned_exit'),'Use this route to isolate funding, claim verification, independent discovery and withdrawal.');
+   step('Run separate participants',tmp+' &&\nDREGG_AUCTION_TIER='+tier+' '+exe('earned_exit')+' --fixture '+pathFor('exit'),'The fixture creates its own directory beneath the printed path. Do not reuse these test identities or ledger files for real funds.');
+   step('Check the saved effects','python3 scripts/check-earned-exit.py '+pathFor('exit')+' --require-spend --tier '+tier+' --due 4 --self-test','Without independently supplied pins, this checks consistency only. For a real service run on local balances, choose Encrypted service → Four + independent exit.');
+   link('Effects check',helpers+'check-earned-exit.py');link('Exit host',sdk+'earned_exit.rs');link('Worker wallet',sdk+'earned_exit/wallet.rs');break;
+ case 'agent':
+   show([budget,2,0],['quote limit','max unit price','funds moved'],'A comparison has no payment authority. It cannot authenticate the unsigned bill, check a proof or determine finality.',budget<20?'A standard 20-quote reservation must be rejected under this limit.':'Expect comparison “matched” and proof_verified false for a matching local bill. The optional purchase reference must come from your own records.');
+   step('Check the available flags','node scripts/service-receipt.mjs --help','Use Node.js. For a new bill start with Delegate a budget. Keep the same model, tier and cap.');
+   const retained=compare.replace(pathFor('bill.json'),'"${SERVICE_BILL:?Set SERVICE_BILL to the bill path}"');
+   step('Compare the accounting',retained,'Export SERVICE_BILL as the absolute path of the private bill. This first comparison leaves the purchase identity unchecked.');
+   step('Match the purchase ID',pair(retained,'"${SERVICE_ORDER_PIN:?Set SERVICE_ORDER_PIN to the controller pin path}"'),'Export SERVICE_ORDER_PIN as the path to order.pin retained from the buyer. Never derive the expected ID from the bill being checked. The 64-digit hex ID will appear in process arguments. Use the bill viewer for a private comparison on shared hosts.');
+   step('Test the agent checks','node --test scripts/test-service-receipt.mjs','Uses offline test cases. No purchase is made.');
+   link('Bill viewer','../../dreggference/web/market.html');link('Comparison code',helpers+'service-receipt.mjs');break;
+ case 'broker':
+   show([12,19,0],['quote held','forecast with costs','quote paid'],'Pre-funding only. Directory, clock, prices and identities are local fixtures. No wallet spend, inference or PayWord payment occurs.','B and C receive proposals, A waits and D and E decline. The two unused queue holds expire. The estimate includes costs outside the holds.');
+   step('Build the broker',build('shared_service'),'The example exercises signed asks, buyer choices and queue reservations.');
+   step('Run allocation',exe('shared_service')+' --synthetic','Inspect the proposed finish slots and deadlines. Choose Delegate a budget for a separate funded run.');
+   link('Broker source',sdk+'shared_service.rs');break;
+ case 'evidence':{
+   const audit='"${CARGO_TARGET_DIR:-target}/debug/dreggference-node" bonsai-audit --evidence "${PACKED_EVIDENCE:?Set the capture path}" --pins "${PACKED_PINS:?Set the independent pins path}"';
+   show(['1:1','Optional',0],['pin sets to replies','model replay','funds moved'],'These inputs are packed evidence records and trusted expectations. A bill, payment frame or synthetic archive cannot substitute. No payment, court decision or deployment binding follows.','Check the receipt digest, sequence and matrix. Without a GGUF the replay field is null. When replaying, check the matching offset. A mismatch warrants reviewing the supplied model and CRS.');
+   step('Build the native auditor',base+'\ncargo build --offline --locked --profile test -j2 -p dreggference-node --bin dreggference-node','Export PACKED_EVIDENCE and PACKED_PINS as file paths. Obtain expectations independently of the party supplying the captures.');
+   step('Check signed records',audit,'Checks the client authorization and worker signatures offline. Keep the records private.');
+   step('Optionally replay with trusted weights',audit+' --gguf '+modelVar,'Requires the correct model manifest, placement of the head, MTP setting and CRS seed in the trusted pin set. Set DREGG_BONSAI_2B_GGUF to the independently trusted file for this capture.');
+   link('Pins and replay logic','../../dreggference/crates/dreggference-node/src/cli_total/packed_audit.rs');break}
+ case 'archive':
+   show([4,8,132],['verified steps','quote paid','buyer quote'],'Only synthetic proof records can be exported here. The copy check proves integrity relative to the supplied digest. A copy alone cannot establish who produced the record. Independent replay still needs authenticated expectations and the original model.','The producer prints DREGG_SYNTHETIC_SHA256. Supply that hex digest to the replica tool from your trusted record. A missing or mismatched digest must prevent a successful comparison.');
+   step('Build the local network',build('service_network'),'This route performs a new local purchase and creates a private copy of its response archive.');
+   step('Export synthetic responses',tmp+' &&\n'+shell(runEnv+'DREGG_SERVICE_BUDGET=20 DREGG_ORDER_PIN='+pathFor('order.pin')+' DREGG_BILL='+pathFor('bill.json')+' DREGG_SYNTHETIC_ARCHIVE='+pathFor('responses')+' '+exe('service_network')+' --synthetic'),'DREGG_ORDER_PIN records the purchase ID before service. DREGG_BILL writes an unsigned invoice after the audit. These files and the archive require three distinct new absolute paths. Keep the DREGG_SYNTHETIC_SHA256 digest separately for replication. The order pin is a different value.');
+   step('Create a replica','mkdir -m 700 '+pathFor('replica')+' &&\npython3 scripts/replicate-service-archive.py '+pathFor('responses')+' '+pathFor('replica')+' --sha256 -','Supply the trusted hex digest on standard input, then send EOF. Use a separate storage domain for an independent backup.');
+   step('Check the copy','python3 scripts/replicate-service-archive.py --verify-only '+pathFor('replica')+' --sha256 -','Supply the original digest again. This exercises two directories on the same host.');
+   link('Archive tool',helpers+'replicate-service-archive.py');link('Producer',sdk+'service_network.rs');break;
+ }
+ document.title=label+' · Dreggference';
+}
+const nav=document.querySelector('nav');
+for(const [i,key] of Object.keys(routes).entries()){
+ const button=text('button','');button.type='button';button.dataset.key=key;
+ button.append(text('span',String(i+1).padStart(2,'0'),'num'),document.createTextNode(routes[key][0]));
+ button.onclick=()=>{if(location.hash==='#'+key)selectRoute();else location.hash=key};
+ nav.append(button);
+}
+function selectRoute(){
+ const hash=location.hash.slice(1);
+ current=Object.hasOwn(routes,hash)?hash:'local';
+ for(const button of nav.children){
+  if(button.dataset.key===current)button.setAttribute('aria-current','page');
+  else button.removeAttribute('aria-current');
+ }
+ render();
+}
+window.addEventListener('hashchange',selectRoute);
+el('choices').addEventListener('change',render);
+selectRoute();
+</script>
+</body>
+</html>
