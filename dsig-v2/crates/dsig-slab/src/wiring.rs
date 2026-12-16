@@ -1659,14 +1659,54 @@ impl Wiring {
         }
     }
 
-    /// One degree-2 sumcheck of `sum_{x < 2^v} w(x) m(x) = claim`, `m` the `2^v` bits of `words`,
-    /// sending each round message `[c0, c2]` through `tx`. Returns the sent rounds, the point, and
-    /// the clear `m~(point)`.
+    // T[i,j] = sum_word W(word,i) m(word,j). The diagonal is the claim.
+    // Folding the same variable on both axes gives another such matrix.
+    // This answers the first six rounds without expanding either bit table.
+    fn packed_sumcheck_in(
+        &self, ch: &WiringChallenges, off: usize, words: &[u64], mut cross: Vec<BinExt>, tx: &mut Tx<'_>,
+    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+        let n = words.len().trailing_zeros() as usize + 6;
+        let mut rounds = Vec::with_capacity(n);
+        let mut point = Vec::with_capacity(n);
+        for k in 0..6 {
+            let width = 64 >> k;
+            let at = |i: usize, j: usize| cross[i * width + j];
+            let (mut c0, mut c2) = (BinExt::ZERO, BinExt::ZERO);
+            for i in (0..width).step_by(2) {
+                c0 ^= at(i, i);
+                c2 ^= at(i, i) ^ at(i, i + 1) ^ at(i + 1, i) ^ at(i + 1, i + 1);
+            }
+            rounds.push(tx.send_pair(LABEL_ROUND, [c0, c2]));
+            let r = tx.draw_challenge();
+            point.push(r);
+            let half = width / 2;
+            for i in 0..half {
+                for j in 0..half {
+                    let p = 2 * (i * width + j);
+                    let a = cross[p];
+                    let b = cross[p + 1] ^ cross[p + width];
+                    let d = cross[p + width + 1];
+                    cross[i * half + j] = a ^ r * (b ^ r * (a ^ b ^ d));
+                }
+            }
+        }
+        let eq: [BinExt; 64] = eq_table(&point).try_into().unwrap();
+        let map = dsig_binfield::poly::WordBitMap::new(&eq);
+        let m = par::map_range(words.len(), 1024, |j| map.eval(words[j]));
+        // Re-emit the public weights, specializing directly into one field
+        // element per word. Equal positions add, including cancellations.
+        let mut w = vec![BinExt::ZERO; words.len()];
+        self.for_each_weight(ch, |p, e| {
+            let local = p.wrapping_sub(off);
+            if local / 64 < w.len() {
+                w[local / 64] ^= e * eq[local % 64];
+            }
+        });
+        Self::finish_block(w, m, rounds, point, tx)
+    }
+
     fn block_sumcheck_in(
-        words: &[u64],
-        mut w: Vec<BinExt>,
-        mut claim: BinExt,
-        tx: &mut Tx<'_>,
+        words: &[u64], w: Vec<BinExt>, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
         let n = w.len().trailing_zeros() as usize;
         // Round 0 reads the block as bits.
@@ -1682,27 +1722,28 @@ impl Wiring {
         }
         let mut rounds = Vec::with_capacity(n);
         let mut point = Vec::with_capacity(n);
-        let mut step = |c0: BinExt, c2: BinExt, claim: &mut BinExt, tx: &mut Tx<'_>| {
-            let sent = tx.send_pair(LABEL_ROUND, [c0, c2]);
-            let r = tx.draw_challenge();
-            *claim = c0 ^ (r * ((*claim ^ c2) ^ (r * c2)));
-            rounds.push(sent);
-            point.push(r);
-            r
-        };
-        let r = step(c0, c2, &mut claim, tx);
+        rounds.push(tx.send_pair(LABEL_ROUND, [c0, c2]));
+        let r = tx.draw_challenge();
+        point.push(r);
         // `lo + r (lo + hi)` for the bit pair `lo | hi << 1`.
         let folded = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
-        let mut m: Vec<BinExt> =
+        let m: Vec<BinExt> =
             (0..1usize << (n - 1)).map(|j| folded[((words[j / 32] >> (2 * (j % 32))) & 3) as usize]).collect();
-        w = fold(&w, r);
-        for _ in 1..n {
+        Self::finish_block(fold(&w, r), m, rounds, point, tx)
+    }
+
+    fn finish_block(
+        mut w: Vec<BinExt>, mut m: Vec<BinExt>, mut rounds: Vec<[BinExt; 2]>, mut point: Vec<BinExt>, tx: &mut Tx<'_>,
+    ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+        while w.len() > 1 {
             let [c0, c2] = if w.len() >= 1 << 12 {
                 dsig_field::sumcheck::quadratic_message(&w, &m)
             } else {
                 pair_products_c02(&w, &m)
             };
-            let r = step(c0, c2, &mut claim, tx);
+            rounds.push(tx.send_pair(LABEL_ROUND, [c0, c2]));
+            let r = tx.draw_challenge();
+            point.push(r);
             w = fold(&w, r);
             m = fold(&m, r);
         }
@@ -1738,8 +1779,14 @@ impl Coprocessor for Wiring {
             slot[i] = j;
         }
 
-        // `W` restricted to each touched block, dense over the block only.
-        let mut w: Vec<Vec<BinExt>> = blocks.iter().map(|&i| vec![BinExt::ZERO; 1 << cover[i].1]).collect();
+        // Replaying all weights once per block would be quadratic on
+        // fragmented layouts. Only stream large blocks spanning >= 1/4 of
+        // touched bits, hence at most four replays regardless of layout.
+        let total: usize = blocks.iter().map(|&i| 1usize << cover[i].1).sum();
+        let packed = |i: usize| cover[i].1 >= 16 && (1usize << cover[i].1) >= total.div_ceil(4);
+        let mut w: Vec<Vec<BinExt>> = blocks.iter().map(|&i| {
+            vec![BinExt::ZERO; if packed(i) { 64 * 64 } else { 1 << cover[i].1 }]
+        }).collect();
         let (mut last, mut stray) = (0usize, false);
         self.for_each_weight(&ch, |pos, e| {
             let (off, vars) = cover[last];
@@ -1748,6 +1795,14 @@ impl Coprocessor for Wiring {
             }
             match slot[last] {
                 usize::MAX => stray = true,
+                j if packed(last) => {
+                    let row = &mut w[j][(pos % 64) * 64..][..64];
+                    let mut bits = table.words[pos / 64];
+                    while bits != 0 {
+                        row[bits.trailing_zeros() as usize] ^= e;
+                        bits &= bits - 1;
+                    }
+                }
                 j => w[j][pos - cover[last].0] ^= e,
             }
         });
@@ -1765,6 +1820,9 @@ impl Coprocessor for Wiring {
             .zip(&w)
             .map(|(&i, wb)| {
                 let mut acc = BinExt::ZERO;
+                if packed(i) {
+                    return (0..64).fold(acc, |a, j| a ^ wb[65 * j]);
+                }
                 for (k, &word) in block_words(i).iter().enumerate() {
                     let mut bits = word;
                     while bits != 0 {
@@ -1779,9 +1837,13 @@ impl Coprocessor for Wiring {
 
         let mut parts = Vec::with_capacity(blocks.len());
         let mut claims = Vec::with_capacity(blocks.len());
-        for (((&i, wb), &sum), sent_sum) in blocks.iter().zip(w).zip(&sums).zip(sent_sums) {
+        for ((&i, wb), sent_sum) in blocks.iter().zip(w).zip(sent_sums) {
             let (off, vars) = cover[i];
-            let (rounds, point, value) = Self::block_sumcheck_in(block_words(i), wb, sum, tx);
+            let (rounds, point, value) = if packed(i) {
+                self.packed_sumcheck_in(&ch, off, block_words(i), wb, tx)
+            } else {
+                Self::block_sumcheck_in(block_words(i), wb, tx)
+            };
             let sent_value = tx.send(LABEL_VALUE, &[value])[0];
             claims.push((block_table_point(&point, off, vars, n), value));
             parts.push(WiringPart { sum: sent_sum, rounds, value: sent_value });
@@ -2494,6 +2556,41 @@ mod block_wiring_tests {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(w, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn packed_block_matches_dense_with_pads_and_repeated_positions() {
+        let layout = Layout::new(&[("a", 16), ("b", 16)]).unwrap();
+        let mut wiring = Wiring::default();
+        let offset = 1usize << 16;
+        for i in 0..1024 {
+            wiring.equal(i * 63, offset + i * 64);
+            wiring.fix(offset + 63, i % 5 == 0);
+            wiring.fix_word(offset + i * 64, i as u64, 64);
+        }
+        let words: Vec<_> = (0..layout.words()).map(|i| (i as u64).wrapping_mul(0x9e3779b97f4a7c15)).collect();
+        let mut a = BinTranscript::new(b"wiring-gram");
+        let ch = wiring.weights(&layout, &mut a).unwrap();
+        let mut dense = vec![BinExt::ZERO; 1 << 16];
+        let mut cross = vec![BinExt::ZERO; 4096];
+        wiring.for_each_weight(&ch, |p, e| {
+            if p >= offset {
+                dense[p - offset] ^= e;
+                for j in 0..64 {
+                    if words[p / 64] >> j & 1 != 0 {
+                        cross[64 * (p % 64) + j] ^= e;
+                    }
+                }
+            }
+        });
+        let mut b = a.clone();
+        let pads = a.challenge_exts(32);
+        assert_eq!(b.challenge_exts(32), pads);
+        let block = &words[offset / 64..];
+        let expected = Wiring::block_sumcheck_in(block, dense, &mut Tx::padded(&mut a, &pads));
+        let actual = wiring.packed_sumcheck_in(&ch, offset, block, cross, &mut Tx::padded(&mut b, &pads));
+        assert_eq!(actual, expected);
+        assert_eq!(a.challenge_ext(), b.challenge_ext());
     }
 
     #[test]

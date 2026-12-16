@@ -317,8 +317,7 @@ impl CoProver for SimdXorAndCo<'_> {
         let per = lanes.div_ceil(64);
         let all = if b >= 6 { u64::MAX } else { (1u64 << lanes) - 1 };
 
-        // Evaluate every row's lanes bit-packed (`1` bit per (lane, row) instead of 40 bytes!),
-        // then run bit-packed Round 0 directly on the `u64` words with half-size `eq_hi`.
+        // Evaluate each row in whole words. Narrow rows are packed together below.
         let total_rows = 1usize << r;
         let row_words = per;
         let (mut va_all, mut vb_all, mut vc_all) = (
@@ -346,137 +345,37 @@ impl CoProver for SimdXorAndCo<'_> {
             }
         });
 
-        let outer_vars = b + r;
-        let mut outer = Vec::with_capacity(outer_vars);
-        let mut rho = Vec::with_capacity(outer_vars);
-        let finals = if outer_vars == 0 {
-            [
-                BinExt::from_bit(va_all[0] & 1 == 1),
-                BinExt::from_bit(vb_all[0] & 1 == 1),
-                BinExt::from_bit(vc_all[0] & 1 == 1),
-            ]
-        } else {
-            // Bit lookup helper for flattened index `idx = (row << b) | lane`.
-            let get_bit = |arr: &[u64], idx: usize| -> u64 {
-                let row = idx >> b;
-                let lane = idx & (lanes - 1);
-                (arr[row * row_words + (lane >> 6)] >> (lane & 63)) & 1
-            };
-            let t0 = BinExt::ONE ^ tau[0];
-            let eq_hi = eq_table(&tau[1..]);
-            let pairs = eq_hi.len();
-            let (u0, u1, u2) = if b >= 6 {
-                // Fast word-parallel path (`lanes >= 64`, `row_words = lanes / 64`, pairs align inside `u64` words).
-                let total_words = total_rows * row_words;
-                dsig_field::par::fold_range(
-                    total_words,
-                    1 << 8,
-                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                    |(mut x0, mut x1, mut x2), w_idx| {
-                        let (wa, wb, wc) = (va_all[w_idx], vb_all[w_idx], vc_all[w_idx]);
-                        let (a0, a1) = (wa & 0x5555_5555_5555_5555, (wa >> 1) & 0x5555_5555_5555_5555);
-                        let (b0, b1) = (wb & 0x5555_5555_5555_5555, (wb >> 1) & 0x5555_5555_5555_5555);
-                        let (c0, c1) = (wc & 0x5555_5555_5555_5555, (wc >> 1) & 0x5555_5555_5555_5555);
-                        let da = a0 ^ a1;
-                        let db = b0 ^ b1;
-                        let mut p0 = (a0 & b0) ^ c0;
-                        let mut p1 = (a0 & db) ^ (da & b0) ^ (c0 ^ c1);
-                        let mut p2 = da & db;
-                        let base = w_idx * 32;
-                        while p0 != 0 {
-                            let bit = p0.trailing_zeros() as usize;
-                            x0 ^= eq_hi[base + (bit >> 1)];
-                            p0 &= p0 - 1;
-                        }
-                        while p1 != 0 {
-                            let bit = p1.trailing_zeros() as usize;
-                            x1 ^= eq_hi[base + (bit >> 1)];
-                            p1 &= p1 - 1;
-                        }
-                        while p2 != 0 {
-                            let bit = p2.trailing_zeros() as usize;
-                            x2 ^= eq_hi[base + (bit >> 1)];
-                            p2 &= p2 - 1;
-                        }
-                        (x0, x1, x2)
-                    },
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 ^ b0, a1 ^ b1, a2 ^ b2),
-                )
-            } else {
-                dsig_field::par::fold_range(
-                    pairs,
-                    1 << 11,
-                    || (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO),
-                    |(mut x0, mut x1, mut x2), j| {
-                        let (a0, a1) = (get_bit(&va_all, 2 * j), get_bit(&va_all, 2 * j + 1));
-                        let (b0, b1) = (get_bit(&vb_all, 2 * j), get_bit(&vb_all, 2 * j + 1));
-                        let (c0, c1) = (get_bit(&vc_all, 2 * j), get_bit(&vc_all, 2 * j + 1));
-                        let da = a0 ^ a1;
-                        let db = b0 ^ b1;
-                        let eh = eq_hi[j];
-                        if ((a0 & b0) ^ c0) != 0 {
-                            x0 ^= eh;
-                        }
-                        if ((a0 & db) ^ (da & b0) ^ (c0 ^ c1)) != 0 {
-                            x1 ^= eh;
-                        }
-                        if (da & db) != 0 {
-                            x2 ^= eh;
-                        }
-                        (x0, x1, x2)
-                    },
-                    |(a0, a1, a2), (b0, b1, b2)| (a0 ^ b0, a1 ^ b1, a2 ^ b2),
-                )
-            };
-            let msg0 = crate::eval_deg3_nodes(t0 * u0, (t0 * u1) ^ u0, (t0 * u2) ^ u1, u2);
-            t.absorb_ext(LABEL_OUTER, &msg0);
-            let r0 = t.challenge_ext();
-            outer.push(msg0);
-            rho.push(r0);
-
-            let scale0 = t0 ^ r0;
-            let mut te = vec![BinExt::ZERO; pairs];
-            dsig_field::par::for_each_chunk_mut(&mut te, 1 << 12, |off, chunk| {
-                dsig_binfield::ext::scale_slice(scale0, &eq_hi[off..off + chunk.len()], chunk);
+        // Flatten in transcript order (lane first). The slab's packed zerocheck
+        // streams the equality weights and answers six rounds before expanding
+        // to field elements. A single region always has weight one.
+        let columns = [va_all, vb_all, vc_all];
+        let (packed, fields) = if b + r < 6 {
+            // Less than one word in the entire table.
+            let tiny = columns.map(|rows| {
+                (0..total_rows * lanes)
+                    .map(|i| BinExt::from_bit(rows[i >> b] >> (i % lanes) & 1 != 0))
+                    .collect()
             });
-            let folded = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
-            let fold_packed = |arr: &[u64]| -> Vec<BinExt> {
-                if b >= 6 {
-                    let mut out = vec![BinExt::ZERO; pairs];
-                    dsig_field::par::for_each_aligned_chunk_mut(&mut out, 32, 1 << 7, |off, chunk| {
-                        for (ci, sub) in chunk.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                            let mut w = arr[(off >> 5) + ci];
-                            for slot in sub.iter_mut() {
-                                *slot = folded[(w & 3) as usize];
-                                w >>= 2;
-                            }
-                        }
-                    });
-                    out
-                } else {
-                    dsig_field::par::map_range(pairs, 1 << 11, |j| {
-                        folded[(get_bit(arr, 2 * j) | (get_bit(arr, 2 * j + 1) << 1)) as usize]
-                    })
+            (vec![], vec![tiny])
+        } else {
+            let packed = columns.map(|mut rows| {
+                if b < 6 {
+                    let group = 64 / lanes;
+                    for i in 0..total_rows / group {
+                        rows[i] = rows[i * group..(i + 1) * group].iter().enumerate()
+                            .fold(0, |word, (j, bits)| word | (bits << (j * lanes)));
+                    }
+                    rows.truncate(total_rows / group);
                 }
-            };
-            let (mut ta, mut tb, mut tc) = (fold_packed(&va_all), fold_packed(&vb_all), fold_packed(&vc_all));
-            drop(va_all);
-            drop(vb_all);
-            drop(vc_all);
-
-            for _ in 1..outer_vars {
-                let msg = crate::outer_deg3_round(&te, &ta, &tb, &tc).to_vec();
-                t.absorb_ext(LABEL_OUTER, &msg);
-                let rk = t.challenge_ext();
-                outer.push(msg);
-                rho.push(rk);
-                te = dsig_binfield::poly::fold(&te, rk);
-                ta = dsig_binfield::poly::fold(&ta, rk);
-                tb = dsig_binfield::poly::fold(&tb, rk);
-                tc = dsig_binfield::poly::fold(&tc, rk);
-            }
-            [ta[0], tb[0], tc[0]]
+                rows
+            });
+            (vec![packed], vec![])
         };
+        let (outer, rho, triples) = dsig_slab::word_ops::prove_mixed_zerocheck(
+            &tau, BinExt::ONE, packed, fields, LABEL_OUTER, t,
+        );
+        let [finals] = triples.as_slice() else { unreachable!("one SIMD region") };
+        let finals = *finals;
         t.absorb_ext(LABEL_FINALS, &finals);
         let gamma = t.challenge_ext();
         let (rho_lane, rho_row) = rho.split_at(b);
@@ -695,6 +594,56 @@ mod tests {
         let mut words = vec![0u64; layout.words()];
         words[layout.word_range(SegId(0))].copy_from_slice(&simd_witness(circuit, b, lanes));
         (layout, words)
+    }
+
+    #[test]
+    fn outer_packing_crosses_word_and_lane_boundaries() {
+        // 64 inputs keep the witness word-aligned even with one lane.
+        let circuit = Circuit::from_rows(64, vec![crate::Row {
+            out: 64, a: Lin::wire(0), b: Lin::wire(1), c: Lin::wire(2),
+        }], vec![Lin::wire(64)]).unwrap();
+        for b in 0..=7 {
+            let inputs: Vec<_> = (0..1usize << b).map(|l| {
+                let mut lane = vec![false; 64];
+                lane[0] = l % 3 == 0;
+                lane[1] = l % 7 < 3;
+                lane[2] = l % 5 < 2;
+                lane
+            }).collect();
+            let (layout, words) = setup(&circuit, b, &inputs);
+            for extra in [0, 2] {
+                let co = SimdXorAndCo::new(&layout, "steps", &circuit, b, vec![Lin::zero(); extra]).unwrap();
+                let (ok, proof, _) = prove_verify(&co, &layout, &words);
+                ok.unwrap();
+
+                // Independent scalar transcript in flattened lane-first order.
+                let mut t = BinTranscript::new(b"simd");
+                let tau = co.bind(&layout, &mut t).unwrap();
+                let mut e = eq_table(&tau);
+                let mut columns = [0, 1, 2].map(|j| {
+                    let mut col = vec![BinExt::ZERO; e.len()];
+                    for (v, lane) in col.iter_mut().zip(&inputs) {
+                        *v = BinExt::from_bit(if j < 2 { lane[j] } else { lane[0] & lane[1] });
+                    }
+                    col
+                });
+                for round in &proof.outer {
+                    let expected = crate::outer_deg3_round(&e, &columns[0], &columns[1], &columns[2]);
+                    assert_eq!(round.as_slice(), &expected);
+                    t.absorb_ext(LABEL_OUTER, &expected);
+                    let r = t.challenge_ext();
+                    e = dsig_binfield::poly::fold(&e, r);
+                    columns = columns.map(|c| dsig_binfield::poly::fold(&c, r));
+                }
+                assert_eq!(proof.finals, columns.map(|c| c[0]));
+                for lane in [0, inputs.len() / 2, inputs.len() - 1] {
+                    let mut bad = words.clone();
+                    let p = co.position(&layout, lane, 64);
+                    bad[p / 64] ^= 1 << (p % 64);
+                    assert!(prove_verify(&co, &layout, &bad).0.is_err());
+                }
+            }
+        }
     }
 
     #[test]
