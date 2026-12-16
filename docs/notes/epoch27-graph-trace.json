@@ -1,0 +1,79 @@
+{
+  "model_sha256": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "graph_pin": "889511a69683a970f021da1c65555ad38e7be11c6eae2e93fbae151d87e7f05e",
+  "portable_plan_blake3": "ec494bfd7498d831cebcc830fdfc85a9c18880af6d526a3938aee21ae95b543e",
+  "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+  "prompt": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+  ],
+  "passes": [
+    {
+      "position": 0,
+      "rows": 5,
+      "token": 11751,
+      "wire_digests": 836,
+      "chained_sha256": "58623d759383a3850853fb20482743f387e72758b025c5f8e3a09b489f61ff51"
+    },
+    {
+      "position": 5,
+      "rows": 1,
+      "token": 13,
+      "wire_digests": 836,
+      "chained_sha256": "ab342a6923463443823f5de80b20414783e51fd93c19e59623f668c7f13494af"
+    },
+    {
+      "position": 6,
+      "rows": 1,
+      "token": 248046,
+      "wire_digests": 836,
+      "chained_sha256": "e52976bd862ad82659228f626b6d12dfcb9bbf5eb2d3f8f22c2f5fbf71c69538"
+    },
+    {
+      "position": 7,
+      "rows": 1,
+      "token": 198,
+      "wire_digests": 836,
+      "chained_sha256": "2aa16ace72bc660ff6dd11a8618feafd4711093ee4f385667a04f8c23079d8f9"
+    },
+    {
+      "position": 8,
+      "rows": 1,
+      "token": 248045,
+      "wire_digests": 836,
+      "chained_sha256": "d31617d19b2ef10eace5787f63298ffeb9198a4f83147b0205b2bb078465e23e"
+    }
+  ],
+  "serial_trunk_calls": 1280,
+  "serial_head_calls": 5,
+  "serial_trunk_projection_rows": 2304,
+  "gdn_layers": 48,
+  "attention_layers": 16,
+  "batch": {
+    "trunk_calls": 256,
+    "activation_blake3": "7ddb05220aa0e9e60aa74512cf98ba82add6c5fc9ba1198f891953b9ff0e842c",
+    "equal_binary32_words": {
+      "rotated_trunk_inputs": 19464192,
+      "trunk_outputs": 35094528,
+      "rotated_head_inputs": 25600,
+      "logits": 1241600
+    },
+    "final_state_bit_eq_including_gdn_conv_kv_position": true
+  },
+  "trace_pin": "13d5c7df6550531ab94b622ac6c1d16e4ffbbca1fedeae659e1023dc2ae44af6",
+  "negative_controls": {
+    "rewired_skip": "shared wire ffn_residual",
+    "aliased_state": "shared wire gdn",
+    "same_total_different_fusion": "GGUF group widths",
+    "swapped_calls": "live projection",
+    "same_shape_wrong_weight": "live projection",
+    "omitted_layer": "live projection",
+    "last_token": "token sequence or cursor",
+    "old_head_digest": "sampled logits",
+    "wrong_residual_digest": "trace pin changed"
+  },
+  "scope": "Local differential test on Ternary Bonsai 2.5 27B PTQ1_0 MTP with draft disabled. The Rust engine executed both runs, using ColMaxNorm7, 10-bit activations, ChunkBuf W=8. Catgrad supplies a typed schedule and shared ports. Names, fusion widths, shape, ordering, skip and state wiring were checked against the graph. BLAKE3 f32 digests cover each embedding, ordered residual, rotated input, projection output and unrotated input except the 64 mixer outputs before rotation. Reconstructed residuals matched engine activation hashes. RMS norms and SwiGLU inputs were recomputed using the same primitives. Mixer internals are opaque. The complete final state except MTP was compared across schedules inside the process. No per-layer state snapshots or private traces are included. A digest alone cannot authenticate computation by a malicious provider."
+}
