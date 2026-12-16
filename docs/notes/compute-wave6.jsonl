@@ -1,0 +1,21 @@
+{"case": "remote", "worker": 45, "step": "missing-channel", "tick": 3, "commits": 0, "returned": "none"}
+{"case": "remote", "worker": 45, "step": "wrong-wallet", "tick": 3, "commits": 0, "returned": "none"}
+{"case": "remote", "worker": 45, "step": "intent", "tick": 3, "commits": 0, "returned": "none"}
+{"case": "remote", "worker": 45, "step": "host-crash", "tick": 3, "commits": 1, "returned": "none"}
+{"case": "remote", "worker": 45, "step": "retry", "tick": 3, "commits": 0, "returned": "original"}
+{"case": "remote", "worker": 43, "step": "intent", "tick": 1, "commits": 0, "returned": "none"}
+{"case": "remote", "worker": 43, "step": "submit", "tick": 1, "commits": 1, "returned": "original"}
+{"case": "remote", "worker": 45, "step": "missing-intent", "tick": 3, "commits": 0, "returned": "none"}
+{"case": "remote", "worker": 45, "step": "retry", "tick": 3, "commits": 0, "returned": "original"}
+{"case": "remote", "worker": 43, "step": "retry", "tick": 1, "commits": 0, "returned": "original"}
+{"case":"one-seat","op":"reserve","token":"A","session":"","outcome":"reserved"}
+{"case":"one-seat","op":"reserve","token":"B","session":"","outcome":"busy"}
+{"case":"one-seat","op":"restart","token":"A","session":"","outcome":"unchanged"}
+{"case":"one-seat","op":"reserve","token":"B","session":"","outcome":"busy"}
+{"case":"one-seat","op":"reserve","token":"A","session":"","outcome":"recover"}
+{"case":"one-seat","op":"reserve","token":"B","session":"","outcome":"busy"}
+{"case":"one-seat","op":"release","token":"A","session":"","outcome":"released"}
+{"case":"one-seat","op":"restart","token":"A","session":"","outcome":"unchanged"}
+{"case":"one-seat","op":"reserve","token":"B","session":"","outcome":"reserved"}
+{"case":"one-seat","op":"reserve","token":"A","session":"","outcome":"refuse"}
+{"case":"one-seat","op":"credit-retry","token":"A","session":"","outcome":"recover"}

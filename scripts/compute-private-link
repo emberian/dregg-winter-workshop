@@ -140,17 +140,19 @@ def accept(peer, state):
 
 def seal(key, seq, data):
     header = LENGTH.pack(len(data))
-    return header + data + mac(key, b"data", seq.to_bytes(8, "little") + header + data)
+    # A zero-length authenticated close commits to the record count.
+    # No payment or completed inference is inferred from this marker.
+    return header + data + mac(key, b"data" if data else b"end", seq.to_bytes(8, "little") + header + data)
 
 
 def unseal(remote, key, seq):
     deadline = time.monotonic() + 90
     header = read(remote, LENGTH.size, deadline)
     size, = LENGTH.unpack(header)
-    require(0 < size <= MAX_CHUNK, "invalid private record size")
+    require(size <= MAX_CHUNK, "invalid private record size")
     data = read(remote, size, deadline)
     tag = read(remote, 32, deadline)
-    expected = mac(key, b"data", seq.to_bytes(8, "little") + header + data)
+    expected = mac(key, b"data" if size else b"end", seq.to_bytes(8, "little") + header + data)
     require(hmac.compare_digest(tag, expected), "private record rejected")
     return data
 
@@ -168,13 +170,12 @@ def relay(local, remote, outgoing, incoming):
             seq = 0
             while True:
                 data = local.recv(MAX_CHUNK)
-                if not data:
-                    break
                 remote.sendall(seal(outgoing, seq, data))
+                if not data:
+                    remote.shutdown(socket.SHUT_WR)
+                    return
                 seq += 1
         except OSError:
-            pass
-        finally:
             try:
                 remote.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -185,10 +186,16 @@ def relay(local, remote, outgoing, incoming):
     try:
         seq = 0
         while True:
-            local.sendall(unseal(remote, incoming, seq))
+            data = unseal(remote, incoming, seq)
+            if not data:
+                local.shutdown(socket.SHUT_WR)
+                sender.join(timeout=90)
+                require(not sender.is_alive(), "missing local close")
+                return
+            local.sendall(data)
             seq += 1
-    except EOFError:
-        pass
+    except EOFError as exc:
+        raise ConnectionError("private stream truncated without authenticated close") from exc
     finally:
         for sock in (local, remote):
             try:
@@ -251,8 +258,10 @@ def serve(endpoint, state, journal):
                 worker.close()
                 try:
                     relay(adapter, peer, replies, requests)
-                finally:
-                    os._exit(0)
+                except (OSError, ValueError) as exc:
+                    print(f"private link aborted: {exc}", file=sys.stderr, flush=True)
+                    os._exit(1)
+                os._exit(0)
             adapter.close()
             os.dup2(worker.fileno(), 0)
             worker.close()

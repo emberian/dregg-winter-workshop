@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Workshop regression. SSH coordinates the two isolated hosts. Actual
+payout goes directly from each provider to the pinned private QUIC peer.
+
+Usage: check-host-compact HBOX_CONFIG PERSVATI_CONFIG PRIVATE_HBOX_IPV4
+The two remote shell files follow the check-host-order contract. Both
+must also set MARKET_NODE. Stdout contains only aggregate JSONL events.
+"""
+import contextlib
+import ipaddress
+import json
+from pathlib import Path
+import runpy
+import shlex
+import subprocess as sp
+import sys
+
+link = runpy.run_path(str(Path(__file__).with_name("check-host-order")))
+THREADS = "export DSIG_THREADS=2 RAYON_NUM_THREADS=2; "
+COMPACT = ("unset DREGG_LINK_LEGACY EARNED_EXIT DREGG_OPERATOR_WALLET; "
+           "export DREGG_COMPACT_ORDER=1 DREGG_WALLET_ROSTER=$base/roster; " + THREADS)
+
+
+def check(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+class Role:
+    def __init__(self, host, config, worker):
+        self.host = host
+        self.config = config
+        self.worker = worker
+        self.base = link["trial"](host)
+        self.setup = link["setup"](config, self.base) + THREADS
+        print(host, self.base, file=sys.stderr, flush=True)
+
+    def call(self, script, data=None):
+        return link["remote"](self.host, self.setup + script, data)
+
+    def init_wallet(self):
+        # Generate the private wallet where the claim will be produced.
+        # The coordinator receives only a verified public descriptor.
+        return self.call(f'''
+        unset DREGG_OPERATOR_WALLET DREGG_WALLET_ROSTER
+        mkdir "$base/roster"
+        swarm-build taskset -c 4,5 "$PRIVATE_PURCHASE" wallet-init {self.worker} "$base/wallet" >"$base/roster/{self.worker}.wallet"
+        cat "$base/roster/{self.worker}.wallet"
+        ''')
+
+    def history(self):
+        # Only the ordered commitment list reaches the coordinator.
+        return self.call(r"""python3 - "$base/order/market" <<'CHECK'
+import hashlib, pathlib, sys
+market=pathlib.Path(sys.argv[1])
+raw=(market/"market-head").read_bytes()
+body=raw[:-32]
+if (not body or len(body)%32 or
+    hashlib.sha256(b"DREGGFI/LOCAL-MARKET/HEAD/v1"+body).digest()!=raw[-32:]):
+    raise ValueError("invalid ordered history")
+if list(market.parent.iterdir()) != [market]:
+    raise ValueError("buyer workspace came back online")
+sys.stdout.buffer.write(body)
+CHECK
+""")
+
+    def earned_hash(self):
+        # Read the operator mailbox, not the buyer's local mirror.
+        return self.call(r"""
+        set -- "$base"/private/*/earned
+        test "$#" = 1
+        test "$(wc -c <"$1")" = 108
+        sha256sum "$1" | cut -d' ' -f1
+        """)
+
+    def offline(self):
+        self.call(r'''
+        cd "$base"
+        mkdir offline
+        for f in order/*; do
+            if [ "$f" != order/market ]; then mv "$f" offline/; fi
+        done
+        mv offline/initial/worker initial-worker
+        mv offline/replacement/worker replacement-worker
+        test ! -e order/complete.json
+        ''')
+        check(len(self.history()) == 64, "expected just two funding transitions")
+
+    def reopen(self):
+        self.call(COMPACT + r'''
+        export DREGG_TENDER_DIR="$base"
+        unset DPW_REAL_WORKER DPW_LIVE_WORKER_BIN
+        for f in "$base"/offline/*; do mv "$f" "$base/order/"; done
+        cp "$base/order/market/market-head" "$base/expected-head"
+        for n in 1 2; do
+            swarm-build taskset -c 4,5 "$MARKET_NODE" buy-encrypted "$base/order" >"$base/replay-$n" 2>"$base/replay-$n.log"
+            grep -q "buyer 132" "$base/replay-$n.log"
+            cmp "$base/expected-head" "$base/order/market/market-head"
+            test ! -e "$base/order/initial/worker"
+            test ! -e "$base/order/replacement/worker"
+        done
+        cmp "$base/replay-1" "$base/replay-2"
+        python3 - "$base/replay-1" <<'CHECK'
+import json,sys
+with open(sys.argv[1]) as f:
+    r=json.load(f)
+if r["tokens"]!=[11751,13] or r["worker_quote"]!=[[43,2],[45,6]]:
+    raise ValueError("wrong buyer result or price")
+CHECK
+        ''')
+
+    def collect(self, step):
+        # Per-role process. The only wallet path is local to this machine.
+        tick = 1 if self.worker == 43 else 3
+        status = {"missing-channel": 1, "wrong-wallet": 1, "intent": 76, "host-crash": 1,
+                  "missing-intent": 1, "submit": 0, "retry": 0}[step]
+        return self.call(f"worker={self.worker}; ticks={tick}; step={step}; expected={status}; " + r'''
+        cd "$base/private"
+        set -- */earned
+        test "$#" = 1
+        job=${1%/earned}
+        test "${#job}" = 64
+        test "$(od -An -tu4 -j72 -N4 "$job/earned" | tr -d ' ')" = "$ticks"
+        test ! -e "$job/ledger.bin"
+        if [ "$worker" = 43 ] && [ "$step" = intent ]; then
+            cp seat "$base/first-seat"
+        fi
+        key="$base/wallet/prf"
+        if [ "$step" = wrong-wallet ]; then key="$base/wrong-wallet/prf"; fi
+        if [ "$step" = missing-channel ]; then
+          mv "$job/channel" "$base/hidden-channel"
+          trap 'mv "$base/hidden-channel" "$job/channel"' EXIT
+        fi
+        if [ "$step" = missing-intent ]; then
+          set -- "$job"/compact-intent-*
+          test "$#" = 1
+          intent=$1
+          mv "$intent" "$base/hidden-intent"
+          trap 'mv "$base/hidden-intent" "$intent"' EXIT
+        fi
+        cut=
+        if [ "$step" = intent ]; then cut=DREGG_CUT_PAYOUT_INTENT=1; fi
+        rc=0
+        swarm-build taskset -c 4,5 env -i RAYON_NUM_THREADS=2 DSIG_THREADS=2 DREGG_LOCAL_WORKER="$worker" \
+          DREGG_OPERATOR_WALLET="$key" $cut "$MARKET_NODE" encrypted-payout "$base/private" "$job" "$ticks" "$base/provider" \
+          >"$base/response" 2>>"$base/payout.log" || rc=$?
+        if [ "$rc" != "$expected" ]; then
+          echo "$step on operator $worker returned $rc, expected $expected; inspect $base/payout.log" >&2
+          exit 1
+        fi
+        if [ "$rc" != 0 ]; then test ! -s "$base/response"; fi
+        if [ "$step" = intent ]; then
+          set -- "$job"/compact-intent-*
+          test "$#" = 1 && test "$(wc -c <"$1")" = 2420
+          sha256sum "$1" >"$base/intent.sha"
+        elif [ "$step" = retry ] || [ "$step" = submit ] || [ "$step" = host-crash ]; then
+          sha256sum -c "$base/intent.sha" >/dev/null
+        fi
+        if find "$job" -name ledger.bin | grep -q .; then exit 1; fi
+        if [ "$step" = intent ] && [ "$worker" = 43 ]; then test ! -e "$job/released"; fi
+        if [ "$rc" = 0 ]; then test "$(wc -c <"$job/released")" = 73; fi
+        if [ "$worker" = 43 ] && [ "$rc" = 0 ]; then
+            cmp "$base/first-seat" "$job/released"
+            if [ "$step" = retry ]; then
+                cmp "$base/second-seat" seat
+                other=$(od -An -tx1 -v -j8 -N32 seat | tr -d ' \n')
+                test ! -e "$other/released"
+            fi
+        fi
+        cat "$base/response"
+        ''')
+
+    def rebook(self):
+        # Another order must obtain the freed seat. Halt that separate
+        # rehearsal before any query, leaving B active during A's replay.
+        self.call(COMPACT + r'''
+        mkdir "$base/next"
+        cp "$base/43.pin" "$base/45.pin" "$base/next/"
+        export DREGG_TENDER_DIR="$base/next"
+        "$PRIVATE_PURCHASE" signer 43 "$base/private" "$base/next/43.sock" 3 >"$base/check.pin" 2>"$base/next.log" &
+        pid=$!
+        trap 'kill "$pid" 2>/dev/null || true' EXIT
+        for n in $(seq 1 100); do
+            if test -s "$base/check.pin"; then break; fi
+            sleep .05
+        done
+        cmp "$base/check.pin" "$base/43.pin"
+        python3 - "$base/private/seat" <<'CHECK'
+import sys, pathlib
+if pathlib.Path(sys.argv[1]).read_bytes()!=b"DRGSEAT1"+bytes(65):
+    sys.exit("previous seat not released")
+CHECK
+        export DPW_LIVE_WORKER_BIN="$base/pause" REBOOK="$base/next"
+        cat >"$base/pause" <<'STOP'
+#!/bin/sh
+set -eu
+test "$DREGG_OPERATOR_ID" = 43
+mkdir "$REBOOK/launched"
+exit 77
+STOP
+        chmod 700 "$base/pause"
+        rc=0
+        swarm-build taskset -c 4,5 "$MARKET_NODE" buy-encrypted "$base/next-order" >"$base/new-answer" 2>"$base/new.log" || rc=$?
+        test "$rc" = 1
+        test ! -s "$base/new-answer"
+        test -d "$base/next/launched"
+        test "$(wc -c <"$base/next-order/market/market-head")" = 64
+        cp "$base/private/seat" "$base/second-seat"
+        python3 - "$base" <<'CHECK'
+import sys, pathlib
+base=pathlib.Path(sys.argv[1])
+seat=(base/"second-seat").read_bytes()
+if seat == (base/"first-seat").read_bytes() or not any(seat[8:40]):
+    sys.exit("replacement seat not distinct")
+held=base/"private"/seat[8:40].hex()
+if not (held/"channel").is_file() or (held/"released").exists():
+    sys.exit("missing live second channel")
+CHECK
+        ''')
+
+    def cold(self):
+        self.call(r'''
+        cd "$base/private"
+        mkdir "$base/proofs-offline"
+        for attempt in */compact-*; do
+          if test -d "$attempt"; then mv "$attempt" "$base/proofs-offline/"; fi
+        done
+        test -n "$(ls -A "$base/proofs-offline")"
+        ''')
+
+
+HOST = r"""
+import os, pathlib, subprocess, sys, time
+base=pathlib.Path(sys.argv[1])
+state=base/"payout"
+env=dict(RAYON_NUM_THREADS="2", DSIG_THREADS="2", DREGG_MARKET_ROOT=str(base/"order/market"))
+cut=sys.argv[3]=="cut"
+if cut:
+    env["DREGG_CUT_PAYOUT_COMMIT"]="1"
+log=base/("host-cut.log" if cut else "host-restart.log")
+with log.open("xb") as out:
+    proc=subprocess.Popen([os.environ["MARKET_NODE"],"compact-payout-host",sys.argv[2]+":0",state],
+                          cwd=base/"order/market",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=out,env=env)
+try:
+    deadline=time.monotonic()+15
+    while b"Payout peer ready" not in log.read_bytes():
+        if time.monotonic()>deadline or proc.poll() is not None:
+            raise RuntimeError("payout host unavailable")
+        time.sleep(.025)
+    print((state/"provider").read_text().strip(),flush=True)
+    sys.stdin.readline()
+    if cut and proc.wait(timeout=10)!=75:
+        raise RuntimeError("host did not stop after durable commit")
+finally:
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(timeout=10)
+"""
+
+
+@contextlib.contextmanager
+def serve(role, address, cut):
+    import select
+    cmd = role.setup + "exec swarm-build taskset -c 6,7 python3 -c " + shlex.quote(HOST)
+    cmd += ' "$base" ' + address + (" cut" if cut else " recover")
+    proc = sp.Popen(["ssh", "-T", role.host, cmd], stdin=sp.PIPE, stdout=sp.PIPE)
+    try:
+        check(select.select([proc.stdout], [], [], 25)[0], "no host descriptor")
+        provider = proc.stdout.readline(513)
+        check(1 < len(provider) <= 512 and provider.endswith(b"\n"), "bad provider descriptor")
+        yield provider
+    finally:
+        proc.stdin.close()
+        check(proc.wait(timeout=25) == 0, "host supervisor did not confirm shutdown")
+
+
+def payout(buyer, successor, address):
+    # Measure the ordered history around each operator command independently.
+    # Proof and wallet bytes stay local. An ACK alone is insufficient.
+    terminals = {}
+
+    def attempt(role, step):
+        before = buyer.history()
+        response = role.collect(step)
+        after = buyer.history()
+        check(after.startswith(before) and len(after) - len(before) in (0, 32), "unexpected history")
+        commits = (len(after) - len(before)) // 32
+        if commits:
+            check(role.worker not in terminals, "double debit")
+            terminals[role.worker] = after[-32:]
+        if response:
+            check(response == terminals.get(role.worker), "not this withdrawal's terminal")
+        print(json.dumps(dict(case="remote", worker=role.worker, step=step,
+                              tick=3 if role.worker == 45 else 1, commits=commits,
+                              returned="original" if response else "none")), flush=True)
+
+    with serve(buyer, address, True) as pin:
+        for role in (successor, buyer):
+            role.call('cat >"$base/provider"', pin)
+        attempt(successor, "missing-channel")
+        attempt(successor, "wrong-wallet")
+        attempt(successor, "intent")
+        attempt(successor, "host-crash")
+    check(45 in terminals, "host exited before settlement")
+
+    with serve(buyer, address, False) as again:
+        check(again == pin, "host identity or address changed")
+        attempt(successor, "retry")
+        attempt(buyer, "intent")
+        attempt(buyer, "submit")
+        successor.cold()
+        buyer.cold()
+        attempt(successor, "missing-intent")
+        attempt(successor, "retry")
+        buyer.rebook()
+        attempt(buyer, "retry")
+    check(len(buyer.history()) == 128 and set(terminals) == {43, 45}, "missing settlement")
+
+
+def main(buyer_config, operator_config, address):
+    address = ipaddress.IPv4Address(address)
+    check(any(address in ipaddress.ip_network(net) for net in
+              ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")), "expected private LAN address")
+    b = Role("hbox", buyer_config, 43)
+    p = Role("persvati", operator_config, 45)
+    wallets = {b: b.init_wallet(), p: p.init_wallet()}
+    for owner, peer in ((b, p), (p, b)):
+        record = wallets[owner]
+        check(len(record) == 1705 and record[:9] == b"R1WAL001" + bytes([owner.worker]), "invalid public wallet")
+        peer.call(f'cat >"$base/roster/{owner.worker}.wallet"', record)
+    p.call('swarm-build taskset -c 4,5 "$PRIVATE_PURCHASE" wallet-init 45 "$base/wrong-wallet" >/dev/null')
+    with contextlib.redirect_stdout(sys.stderr):
+        link["exercise"](buyer_config, operator_config, "compact", b.base, p.base, COMPACT)
+    for role in (b, p):
+        digest = bytes.fromhex(role.earned_hash().decode().strip())
+        check(len(digest) == 32, "wrong mailbox hash length")
+        b.call(f'cat >"$base/{role.worker}.earned-hash"', digest)
+    b.offline()
+    payout(b, p, str(address))
+    b.reopen()
+    observed = json.loads(b.call('scripts/compute-exit-model --host-order "$base"'))
+    check(observed["withdrawal_order"] == [45, 43] and observed["completed"],
+          "independent reader disagrees with payout or delivery")
+    print(json.dumps(observed), file=sys.stderr)
+    print("Buyer recovered 132 and the exact continuation. No duplicate withdrawal.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

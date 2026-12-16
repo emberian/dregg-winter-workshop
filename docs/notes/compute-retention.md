@@ -8,6 +8,18 @@ from the operator's baseline records, pinned provider and the matching
 2,420-byte signature. A different valid signature over the same earned
 payment can describe a different effect.
 
+## Independent wallet follow-up
+
+With `DREGG_TEST_OPERATOR_WALLETS=1` at purchase, the same probe reads
+the operator's private wallet directly on the test host. It additionally
+checks that omitting that key fails. The credential file is 41 bytes in
+addition to the original baseline. Both completed and interrupted orders
+passed 23 checks per role, 92 across four roles. The combined randomized
+attempts ranged from 529,595 to 536,641 bytes **per operator**. These are
+receipt-only retention tests. They do not include the active seat,
+admission journal or any copies required to resolve disputes.
+See [the compact host run](compute-host-compact.md).
+
 ## Paired decisions
 
 Consider losing a signature while keeping both proof files. A crash

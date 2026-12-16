@@ -39,6 +39,11 @@ counter. No application packet is released before its containing records
 authenticate. Records can split or combine DPW frames. The DPW parser
 and verifier must still check the completed frames. A truncated transport
 cannot turn an incomplete answer into an earned voucher.
+A zero-length record with its own end domain and sequence number
+authenticates the end of each direction. At the adapter, bare EOF even
+after a complete prior record is a disconnect. The worker and buyer
+still rely on application verification and durable authorization.
+A transport close cannot certify a delivered result.
 
 ## Discriminating tests
 
@@ -55,6 +60,7 @@ independently of the Rust signature checks and C++ admission logic.
 | Reuse a record on another connection, in reverse or at a different position | Reject before forwarding |
 | Start with consumed admission or stale credit | No worker execution |
 | Valid handshake and fresh zero credit | Exactly one probe starts with the correct projection base |
+| Drop the last record, alter its tag or substitute an end marker at an earlier count | Reject stream completion even when all previous records authenticated |
 | Simultaneous request and reply across the record boundary | Identical application bytes in both directions |
 
 The original test sent both endpoints' complete buffers before reading

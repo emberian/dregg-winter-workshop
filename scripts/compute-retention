@@ -112,6 +112,12 @@ def matrix(node, src, tmp, worker, pins):
     ticks = int.from_bytes(earned[72:76], "little")
     require(len(earned) == 108 and earned[:8] == b"DTIK0001" and ticks in (1, 3),
             "unexpected earned voucher")
+    wallet = src / (worker + "-wallet") / "prf"
+    if (state / "wallet.pin").is_file():
+        require(not wallet.is_symlink() and not wallet.parent.is_symlink()
+                and wallet.stat().st_size == 41, "missing independent wallet")
+    else:
+        wallet = None
     baseline = {name: read(state / name) for name in IDENTITY}
     baseline.update({name: read(held / name) for name in GRANT})
     proof = {name: read(src / (worker + ".attempt") / name) for name in PROOFS}
@@ -145,8 +151,11 @@ def matrix(node, src, tmp, worker, pins):
 
             # Always stop at the intent if the host says the lease is active.
             # A spent response is recovered before this cut in compact::collect.
+            keys = {}
+            if wallet and omit != "prf":
+                keys["DREGG_OPERATOR_WALLET"] = str(wallet)
             result = sp.run([node, "encrypted-payout", op, held.name, str(ticks), provider],
-                            cwd=op, env=dict(THREADS, DREGG_LOCAL_WORKER=worker,
+                            cwd=op, env=dict(THREADS, **keys, DREGG_LOCAL_WORKER=worker,
                                             DREGG_CUT_PAYOUT_INTENT="1"),
                             stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, timeout=120)
             require(result.returncode == want and (want == 0 or not result.stdout),
@@ -171,6 +180,8 @@ def matrix(node, src, tmp, worker, pins):
             node, Path(work), original, checkpoints, grants) as (ledger, provider):
         terminal = invoke("cold", 0, saved=True)
         index = pins.index(terminal)
+        if wallet:
+            invoke("omit-wallet", 1, saved=True, omit="prf")
         for name in baseline:
             invoke("omit-" + name, 1, saved=True, omit=name)
         invoke("proofs-without-intent", 1, cache=True)
@@ -221,7 +232,7 @@ def matrix(node, src, tmp, worker, pins):
         invoke("original-after-substitution", 0, saved=True)
 
     return dict(worker=int(worker), ticks=ticks, terminal_position=index + 1,
-                credential_bytes=sum(map(len, baseline.values())), endpoint_bytes=provider_size,
+                wallet_bytes=41 if wallet else 0, credential_bytes=sum(map(len, baseline.values())), endpoint_bytes=provider_size,
                 intent_bytes=len(intent), attempt_bytes=sum(map(len, proof.values())), checks=checks)
 
 

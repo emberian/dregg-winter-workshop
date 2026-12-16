@@ -178,6 +178,28 @@ class Binding(unittest.TestCase):
         with self.assertRaises(EOFError):
             unseal(b, request, 0)
 
+    def test_truncated_stream_after_a_complete_record(self):
+        tx, rx = self.exchange()
+        for ending in ("missing", "wrong-count", "corrupt", "valid"):
+            with self.subTest(ending=ending):
+                adapter, app = self.pair()
+                remote, peer = self.pair()
+                app.shutdown(socket.SHUT_WR)
+                peer.sendall(seal(rx, 0, b"prefix"))
+                if ending != "missing":
+                    end = seal(rx, int(ending != "wrong-count"), b"")
+                    if ending == "corrupt":
+                        end = end[:-1] + bytes([end[-1] ^ 1])
+                    peer.sendall(end)
+                peer.shutdown(socket.SHUT_WR)
+                if ending == "valid":
+                    link["relay"](adapter, remote, tx, rx)
+                    self.assertEqual(unseal(peer, tx, 0), b"")
+                else:
+                    with self.assertRaises((ConnectionError, ValueError)):
+                        link["relay"](adapter, remote, tx, rx)
+                self.assertEqual(app.recv(20), b"prefix")
+
     def test_spawn_only_for_fresh_authorized_grant(self):
         # The probe exercises actual exec and the inherited socket. It writes
         # one byte per invocation before looking at its private input.
@@ -233,6 +255,8 @@ class Binding(unittest.TestCase):
                                 remote.settimeout(5)
                                 self.assertEqual(unseal(remote, rx, 0), b"A")
                                 remote.sendall(seal(tx, 1, b"K"))
+                                remote.sendall(seal(tx, 2, b""))
+                                self.assertEqual(unseal(remote, rx, 1), b"")
                                 self.assertEqual(proc.wait(timeout=5), 0)
                     stderr = proc.communicate(timeout=5)[1]
                     if mode == "fresh":
@@ -267,7 +291,8 @@ class Binding(unittest.TestCase):
                     forward.result()
                     back.result()
         finally:
-            buyer.shutdown(socket.SHUT_RDWR)
+            buyer.shutdown(socket.SHUT_WR)
+            worker.shutdown(socket.SHUT_WR)
             for task in tasks:
                 task.join(2)
                 self.assertFalse(task.is_alive())
