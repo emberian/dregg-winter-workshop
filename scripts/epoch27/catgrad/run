@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Use path dependencies from the Hellas checkouts. Never edit either workspace.
+set -eu
+src=$(cd "$(dirname "$0")" && pwd)
+here=$(mktemp -d "${TMPDIR:-/tmp}/catgrad-circuit.XXXXXXXX")
+trap 'rm -f "$here/main.rs" "$here/Cargo.toml" "$here/Cargo.lock"; rmdir "$here" 2>/dev/null || true' EXIT
+hellas=$(cd "${HELLAS_ROOT:-$HOME/hellas}" && pwd)
+ln -s "$src/main.rs" "$here/main.rs"
+cat > "$here/Cargo.toml" <<TOML
+[workspace]
+[package]
+name = "catgrad-circuit"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "catgrad-circuit"
+path = "main.rs"
+
+[dependencies]
+catgrad = { path = "$hellas/catgrad/catgrad" }
+open-hypergraphs = { path = "$hellas/open-hypergraphs" }
+serde_json = "1"
+
+[patch.crates-io]
+open-hypergraphs = { path = "$hellas/open-hypergraphs" }
+TOML
+cd "$here"
+export CARGO_TARGET_DIR="${CATGRAD_CIRCUIT_TARGET:-${XDG_CACHE_HOME:-$HOME/.cache}/epoch27-catgrad}"
+cargo generate-lockfile --offline -q 2>/dev/null || cargo generate-lockfile -q
+cargo run --locked -j 2 -q -- "$@"

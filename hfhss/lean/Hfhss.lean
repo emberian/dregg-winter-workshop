@@ -57,6 +57,7 @@ import Hfhss.DeferredRmsNorm
 import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
 import Hfhss.BonsaiCapacity
+import Hfhss.BonsaiContinuation
 import Hfhss.BonsaiPolicy
 import Hfhss.BonsaiSyndrome
 import Hfhss.RadioLock
