@@ -9,21 +9,21 @@
 
 = Real-time worlds, anti-kleptographic telemetry, and the Public Operatorless Agent <ch-poa>
 
-Chapters 11 through 14 dealt with computations that finish: an inference request returns, a tensor is decrypted, an onion packet is delivered, a signature aggregate is verified. This chapter is about three workloads that never finish. A multiplayer world ticks a thousand times a second for as long as anyone is playing. A power meter on a datacenter feeder reports every interval of every epoch for years. A public agent wakes, reads its mail, thinks, and acts, epoch after epoch, with nobody holding the key that would stop it.
+Consider three workloads with no natural stopping point. A multiplayer world may tick a thousand times a second for as long as anyone is playing. A power meter on a datacenter feeder reports every interval of every epoch for years. An agent wakes, reads its mail, thinks, and acts, epoch after epoch.
 
-All three share a constraint that changes the engineering. None of them can afford to stop and produce a succinct proof for every event, and none of them can afford to let the party running the loop decide what the loop did. The sections below build, for each workload, the naive design an engineer reaches for first, show the concrete cheat that breaks it, and then assemble the DreggOS construction piece by piece from the gaps.
+From time to time someone outside that loop needs to rely on it. Did a player earn the bounty? Did a meter stay inside its envelope? Who may finish a payment when the person who authorized it has gone offline? We will follow each answer from the computation that produces it to the party that can act on it.
 
 == Kilohertz worlds with causal Silent-VOLE
 
-Consider a sandbox physics world, a distributed `gmod`-style server, or the arcade game Flappy DREGGon that ships with the workshop as a `427 KiB` WebAssembly bundle. Each runs a fixed-step simulation loop: read inputs, integrate positions, resolve contacts, publish state. Arcade loops tick at `60 Hz`; rigid-body and haptic loops tick at `240 Hz` to `4 kHz`. At `1 kHz` the whole budget for a frame is one millisecond.
+A fixed-step simulation reads inputs, integrates positions, resolves contacts and publishes state. The workshop's arcade game Flappy DREGGon runs at `60 Hz` in WebAssembly. Rigid-body and haptic loops may run at `240 Hz` to `4 kHz`. At `1 kHz` the whole budget for a frame is one millisecond.
 
 === Three designs that fail
 
 The first design trusts each client to report its own position. That is how teleport and wall-clip cheats are born: the client simply reports a position it never reached. The second design makes the server authoritative. That moves the trust to whoever runs the server, and it still leaves nothing a third party can check when a player claims an on-chain bounty for clearing a dungeon. The third design is the one a proof-system engineer reaches for: prove every frame with a succinct argument.
 
-The third design fails on latency alone. A Merkle-committed Fiat–Shamir proof needs the whole block of witness before it can compute the root that seeds its challenges, so it cannot even start until the frame is over. The fastest non-interactive run proof in the workshop, a `Qrom128` `MicroVoleith` proof over a full Flappy DREGGon run, takes `34.9 ms`. At `1 kHz` that proof would arrive thirty-five frames late, and the next thirty-four proofs would queue behind it.
+To test the third design, give one frame at `1 kHz` to a prover that takes `34.9 ms` per proof, the time recorded for one `Qrom128` Flappy DREGGon *run attestation*. The first proof would arrive thirty-five frames late. This comparison illustrates a latency budget. A run attestation and a proof of one physics step check different relations.
 
-DreggOS therefore runs real-time simulation in two gears. During live play, the prover and verifier authenticate every tick causally, as the packet arrives, using correlated randomness that was prepared before the match. When something must become public (a match ends, a dungeon room changes hands, a player claims a bounty), the session folds everything verified so far into one non-interactive post-quantum receipt and settles it through `Anchorcall`. @fig-vole-stream shows both gears.
+DreggOS uses two gears (@fig-vole-stream). During play the parties check each tick with correlated randomness prepared before the match. At a checkpoint they can export a non-interactive receipt committing to the verified prefix. What can a spectator learn from a commitment to a game they never saw? The bounty example shows why the answer depends on the checks the spectator performs.
 
 === Preparing correlations offline
 
@@ -117,7 +117,7 @@ The hiding theorem assumes what it says: fresh uniform masks. It does not model 
       [1. `freezeCheckpoint` (only if `pending = []`)\
        2. `MicroVoleith` `Qrom128` proof\
        3. `flappy_run_v1.slbc` binds 35 public words\
-       4. `Anchorcall` settles the bounty]
+       4. Sponsor checks quote and replay]
     }))
 
     // ---- Tick timeline ----
@@ -157,7 +157,7 @@ The hiding theorem assumes what it says: fresh uniform masks. It does not model 
   })),
   kind: image,
   supplement: [Figure],
-  caption: [The two gears of a real-time session. Offline, a `Half-Tree` GGM tree expands short seeds into VOLE correlations held in a ring. Online, each frame consumes one correlation set and is checked on arrival. Verified windows fold into a cold checkpoint that becomes a public, non-interactive receipt; ticks still in the pending window can never enter a checkpoint.],
+  caption: [The two gears of a real-time session. Offline, a `Half-Tree` GGM tree expands short seeds into VOLE correlations held in a ring. Online, each frame consumes one correlation set and is checked on arrival. Verified windows fold into a cold checkpoint that becomes a public, non-interactive receipt. The checkpoint model excludes pending ticks.],
 ) <fig-vole-stream>
 
 === At-most-once delivery without a growing set
@@ -195,7 +195,7 @@ The first risk is handled by localization: if any tick $t^*$ in the window has a
 
 === Contact physics as integer complementarity
 
-What exactly does a tick prove? For a physics world, it proves that the frame obeyed the laws of motion and that bodies did not pass through each other. Floating-point engines cannot serve here: as #link(<appD-numerics>)[Appendix D.4] shows, IEEE-754 addition is not associative, so two machines replaying the same inputs can disagree in the last bit and a replay proof becomes a coin toss. DreggOS writes rigid-body contact in fixed-point integers and states it as a Karush–Kuhn–Tucker certificate, which the verifier checks with comparisons and multiplications only.
+What exactly does a tick prove? The contact certificate below checks momentum and separation at the end of a discrete step. Two bodies could still cross between samples. Reproducible arithmetic also matters. As #link(<appD-numerics>)[Appendix D.4] shows, changing the order of floating-point additions can change their result. DreggOS writes rigid-body contact in fixed-point integers and states it as a Karush–Kuhn–Tucker certificate.
 
 For every contact $i$ with post-impulse separating velocity $d'_i$ (relative normal velocity plus a bias term) and normal impulse $lambda_i$, the certificate requires
 $ d'_i >= 0, quad lambda_i >= 0, quad d'_i dot lambda_i = 0. $
@@ -227,9 +227,9 @@ The engine that produces these certificates, `kkt_physics`, steps a 16-body scen
 
 === One Lean source for the bounty circuit
 
-When a run ends, someone must decide whether it earned a bounty. The legacy design was a 303-row circuit written by hand in Rust, and every drift between that circuit and the game rules was a potential exploit. The workshop's single-source rule, which the code calls Law \#1, says relations are authored in Lean and the Rust side only consumes artifacts. `FlappyRunSlabEmit.lean` is the authoritative `SlabDsl` description of the run circuit and defines the encoded bytes of `flappy_run_v1.slbc` (`flappyRunSlbcBytes`); the WebAssembly prover and the `FDRP0002` settlement envelope in the devnet daemon both load the checked-in artifact. One link is still manual: no build target yet regenerates the checked-in file from those bytes or compares the two, a gap Chapter 16 lists among the outer boundaries.
+Flappy DREGGon runs at `60 Hz`. The browser hosts the player, the keeper and the live verifier together. The tick circuit in `causal_vole.rs` checks the flap selector, acceleration, velocity clamp and score update with 24-bit arithmetic against the supplied tick context. For an outside observer, the interesting question is what survives export. The Lean builder in `FlappyRunSlabEmit.lean` defines the run attestation and its encoding, `flappyRunSlbcBytes`. The WebAssembly prover and the devnet daemon both load the checked-in `flappy_run_v1.slbc`. Comparing that file with the Lean encoding remains a separate step (Chapter 16).
 
-The circuit's public statement is 35 full-width 64-bit words, laid out in @fig-flappy-pub. Three single-block `TurboSHAKE256` commitments (domain byte `0x1F`) tie it together. Each preimage is a 7-byte ASCII prefix plus sixteen 64-bit words, $7 + 16 dot 8 = 135$ bytes, exactly one sponge block. The first binds the prover's key to the dungeon; the second binds the prover secret, dungeon root, input tape and the verified causal VOLE root from the hot gear; the third binds that digest to the bounty tag, the shielded winner's `owner_root` (Chapter 8), and the score, tick, crystal, portal and amount words.
+The public statement has 35 full-width 64-bit words (@fig-flappy-pub). Three single-block `TurboSHAKE256` calls use domain byte `0x1F` and seven-byte ASCII prefixes. The first hashes the prover secret and dungeon root, $7 + 8 dot 8 = 71$ bytes. The next adds the input tape commitment and the causal VOLE root to those two fields. The last binds the resulting digest to the bounty tag, the winner's `owner_root` (Chapter 8), and four words for score, ticks, crystals and portals, and amount. Each of these last two preimages occupies $7 + 16 dot 8 = 135$ bytes.
 
 #figure(
   bitfield-ruler(
@@ -250,17 +250,23 @@ The circuit's public statement is 35 full-width 64-bit words, laid out in @fig-f
   caption: [Public statement of `flappy_run_v1.slbc`, in 64-bit words. The seven scalars are `finalScore`, `ticks`, `crystalsPortals`, `bountyAmount`, `clearedFlag`, `bountyEnabled` and `bountyClaimable`. No field is truncated: ticks and amounts occupy full words.],
 ) <fig-flappy-pub>
 
-Inside the circuit, policy guards close the degenerate claims that the hand-written version admitted: both flags are bits, `bountyClaimable` equals `clearedFlag AND bountyEnabled`, an enabled bounty has a nonzero amount, and a cleared run has a nonzero tick count. A single-use run nullifier, derived from the same commitments, prevents the same input tape from claiming twice.
+The circuit requires two binary flags, `bountyClaimable = clearedFlag AND bountyEnabled`, a nonzero amount for an enabled bounty and a nonzero tick count for a clear. The daemon checks the proof against a registered challenge and records a local acknowledgement and nullifier. It holds no funds. In a useful control, a valid seal over synthetic run facts passes that check. Replaying the moves fails.
+
+#example-box("What the winner can spend")[
+  The separate local sponsor in `flappy_payout.rs` funds a quote for a built-in dungeon. The quote fixes the prover, proof profile, bounty terms and the wallet to pay. The headless exporter discloses `flapsHex`, one bit per tick, which the ordinary browser export omits. The sponsor replays up to 1,600 ticks, checks the input commitment, clear, score, ticks, crystals and portals, and verifies the `FDRP0002` proof.
+
+  In the sponsored test the challenge names 250,000,000 micro-DRG. The sponsor pays a separate reward of 2,500,000 test lamports in LiteSVM. The recipient spends it onward with its own key. The advertised shielded note remains unfunded. One escrow pays once within that bank, even if another proof could satisfy the quote. Each run of the local payout command creates a fresh bank.
+]
 
 #spec-card(
   "Causal physics session, checkpoint, and bounty receipt",
   tag: "StreamingVoleSession / flappy_run_v1.slbc / FDRP0002",
-  purpose: [Authenticate a kilohertz deterministic simulation tick by tick, then fold the verified prefix into one public post-quantum receipt that can pay a shielded bounty.],
+  purpose: [Check live ticks and bind a run summary. A local sponsor independently replays the disclosed inputs before paying.],
   inputs: [Pre-expanded VOLE ring under verifier secret $Delta in "GF"(2^320)$; per-tick masked wires and QuickSilver aggregate; on checkpoint, `dungeonRoot`, `inputTapeCommit`, `causalVoleRoot`, `bountyAppTag`, `winnerOwnerRoot` (32 B each) and seven scalars.],
-  outputs: [Per-tick accept or `FaultyTick(seq)`; cold `MicroVoleith` proof (`Fast128`, `Compact128` or `Qrom128`); `SLBC` statement with `attestationDigest`; settlement through `Anchorcall`.],
-  law: [At-most-once tick consumption; $2^(-319)$ forgery bound per opening; checkpoints only of verified ticks; KKT momentum conservation, complementarity and non-penetration over exact integers; full-width public words.],
-  refusals: [Replayed, expired or `u64::MAX` sequence numbers; reused pads; out-of-range headers; penetrating pairs without a separating plane; negative impulses; checkpoint with nonempty `pending`; zero-tick cleared runs; zero-amount enabled bounties.],
-  proof: [Dsig/Crypto/StreamingVoleAndKkt.lean · Dreggference/FlappyRunSlabEmit.lean (flappyRunCircuit_sound, flappyRunCircuit_shape). Measured: 60 Hz game, 40 µs VOLE per frame, 34.9 ms Qrom128 run proof.],
+  outputs: [Live tick verdicts and a portable `MicroVoleith` run attestation. The sponsor also requires a funded quote and a public tape.],
+  law: [The pipeline model excludes pending ticks. With a noncancelling challenge at most two field secrets accept a false opening. KKT checks discrete contact physics. The Flappy circuit checks the commitments and policy flags.],
+  refusals: [The bitmap refuses duplicate or expired sequences and `u64::MAX`. The pipeline refuses a checkpoint with pending ticks. The seal excludes zero-tick clears and zero-amount enabled bounties. Fresh pads are a precondition.],
+  proof: [Dsig/Crypto/StreamingVoleAndKkt.lean · Dreggference/FlappyRunSlabEmit.lean (flappyRunCircuit_sound, flappyRunCircuit_shape) · devnet/flappy_payout.rs (`check_replay`, `FundedGame::settle`)],
 )
 
 == Anti-kleptographic post-quantum telemetry
@@ -273,7 +279,7 @@ The naive design installs a tamper-resistant meter that signs each batch of read
 
 Deterministic signing in the style of RFC 6979 looks like a fix, but determinism that only the signer can check is a promise rather than a property. An outside verifier cannot recompute $k$ without the secret key, so a subverted meter can still choose freely and nobody can tell.
 
-DreggOS makes the determinism provable. The meter's attestation is a hash of exactly five inputs: the meter's enrolled secret key, a fresh nonce commitment from a host-side boundary diode, the commitment to the private batch, the epoch, and the meter identity. The zero-knowledge proof of each epoch shows that the published attestation equals that hash. Once those inputs are fixed, there is exactly one valid tag, so the meter has nothing left to choose and the channel has zero capacity. The host nonce matters too: because the diode contributes fresh randomness the meter cannot predict, the meter cannot precompute a table of tags for future epochs, and because the meter contributes its key, the host cannot forge attestations alone. Neither side can act unilaterally.
+The meter commits to an attestation computed from exactly five inputs. They are the enrolled secret key, a fresh nonce commitment from a host-side boundary diode, the commitment to the private batch, the epoch and the meter identity. The proof checks that the tag equals their hash. With all five fixed there is no remaining choice of tag. Fresh unpredictable host randomness also prevents the meter from tabulating future tags in advance.
 
 #invariant-box(
   "Zero subliminal capacity of the co-committed attestation",
@@ -295,7 +301,7 @@ next_state_commit  = Poseidon2(DOM_STATE, meter_id, epoch, next_energy, next_hig
 epoch_nullifier    = Poseidon2(DOM_NULL, meter_id, epoch, sk[0..2], prev_salt[0..2])
 ```
 
-The transition enforces four things. All 128 samples lie inside the envelope, compiled to an 11-state automaton and checked by a lookup argument. The epoch advances by exactly one, and the epoch nullifier, bound to the previous salt, blocks rollback to an earlier state. Cumulative energy and high-link counts increase by exactly the batch totals and stay under the public caps. And every commitment, including the co-committed attestation, is recomputed in the circuit. The verifier sees 24 public scalars and nothing else.
+The descriptor checks the 128 samples against an 11-state envelope automaton, advances the epoch by one and recomputes the cumulative totals under the public caps. It derives the epoch nullifier using the previous salt. To reject a replay the consumer must remember the accepted head and enforce non-reuse. The Lean list `epochPublicColumns` and Rust's `to_public_inputs` give 28 active public values. Four are meter identity, epoch and the two caps. Six groups of four bind the enrolled key, host nonce, previous state, next state, nullifier and attestation.
 
 #example-box("The envelope automaton on two sample runs")[
   The demonstration envelope requires every power reading to be at most 200 and forbids five consecutive intervals with interconnect utilization above 64. Feed the automaton the link readings `70, 80, 90, 65, 30`: the high-run counter climbs to 4 and resets on `30`, so the run is accepted. Feed it `70, 80, 90, 65, 66`: the fifth consecutive reading above 64 drives the automaton into its rejecting sink, and no satisfying witness exists. A single power reading of `201` is rejected the same way. The Rust test suite cross-checks the emitted transition table against the Lean predicate on 20,000 random batches and on exactly these boundary cases (4 against 5 high intervals, power 200 against 201).
@@ -339,7 +345,7 @@ The transition enforces four things. All 128 samples lie inside the envelope, co
   }),
   kind: image,
   supplement: [Figure],
-  caption: [The `aikwua` hiding state chain. Only state commitments, nullifiers and caps are public. Each epoch's private batch and the host diode's fresh nonce enter a proof $pi_e$ whose attestation is a deterministic function of its inputs, so a subverted meter has no free bits in which to hide data.],
+  caption: [The `aikwua` state chain. Each transition uses a private batch and a committed host nonce. The tag is unique for those fixed inputs and the enrolled key, meter and epoch.],
 ) <fig-aikwua-chain>
 
 === Paying for post-quantum keys once
@@ -354,23 +360,25 @@ A post-quantum signature key is large, and recomputing what depends only on the 
 
 Two deployed tiers exist. `Everyday80` (at least 80-bit QROM security at $2^40$ queries) produces `230,303 B` proofs in `876 ms` with `19.9 ms` verification; `Standard128` (at least 128-bit QROM security at $2^64$) produces `331,631 B` proofs in `843 ms` with `12.5 ms` verification, both at `84.6 MB` peak memory on a 32-core host. The descriptor is emitted by Lean as canonical dCBOR (`119,082 B`) and checked byte for byte against the copy the Rust prover loads.
 
-The scope is stated plainly in the repository and repeated in Chapter 16. The Lean theorems prove soundness of the descriptor, multi-epoch accounting and tag uniqueness. A composed honest-verifier zero-knowledge theorem for the hiding prover, and a byte-level refinement from the Rust verifier to the descriptor's satisfaction predicate, remain open in the upstream proof system. Verifying an external ML-DSA-65 signature over the enrolled leaf inside the circuit is a separate composition.
+Where did the samples come from? The proof starts with the supplied batch. A meter fed invented low readings can still compute an accurate total for that batch. A physical installation needs a trusted path from the sensor, independent control of the host nonce and a policy for missing intervals. Tag uniqueness also leaves the choice of inputs and other outputs outside its scope.
+
+The Lean theorems cover the descriptor, multi-epoch accounting and tag uniqueness. A composed honest-verifier zero-knowledge theorem for the hiding prover and a byte-level refinement from the Rust verifier to descriptor satisfaction remain open. Checking an external ML-DSA-65 signature on the enrolled leaf inside the circuit is a separate composition.
 
 == The Public Operatorless Agent
 
 In the late eighteenth century, the *Public Universal Friend* walked through New England as a preacher who had renounced a birth name, legal gender, and private proprietorship, answering to no human master while speaking and acting openly in the commons.
 
-A *Public Operatorless Agent* (`CommonsMind`) is the software realization of that stance. Once instantiated, nobody holds an admin key, spending key, or kill switch for the agent: neither its author, nor the server running inference, nor the relayer submitting transactions. Any untrusted *keeper* can step the agent's cognition forward and earn a bounded fee, yet no keeper can forge its thoughts, bias its randomness, spam its treasury to zero, or rewrite its constitution outside the rules pinned at genesis.
+A *Public Operatorless Agent* (`CommonsMind`) takes that stance as a design goal. Its charter specifies how to select the next input, how much to spend and when it may change its own rules. Any *keeper* should be able to propose a step for a bounded fee. No single operator should have an administrative key that permits rewriting the charter or withdrawing the treasury.
 
-#rationale("Why most autonomous agents fail the operatorless test")[
-  Systems advertised as autonomous on-chain agents are usually puppets with extra steps. A developer holds an enclave root key, an upgrade multisig, or an API billing account whose revocation silences or steers the agent. Making a Public Operatorless Agent genuine means defeating, without reintroducing a guardian, five attacks: keepers who reroll thoughts or grind the inbox; senders who pump the treasury dry with mail; a single compromised enclave that forges server replies; an API provider that deprecates the model the agent depends on; and poisoned mail that gets honest mail censored alongside it.
+#rationale("What can a keeper choose?")[
+  A keeper who sees the next thought before selecting the mail can search for an inbox that produces a convenient answer. A sender who pays nothing can exhaust an agent that pays for every message. Even a perfectly verified computation leaves both choices open. The protocol must fix the order of decisions and identify who pays.
 ]
 
-The naive designs fail in instructive order. An agent whose author holds a key is an agent with an operator. An agent inside a trusted enclave has an operator too: the enclave vendor's root key. An agent that anyone can step, with no further rules, belongs to whichever keeper is most willing to rerun it until it says what the keeper wants. An agent whose treasury pays for every message it receives can be drained by anyone with a script. Each subsection below closes one of these gaps, and the final subsection explains how three independent verification methods check that the closures hold.
+We will distinguish the rules in the Lean and Veil models from the checks a participant can exercise in the Protocol Workbench. A private agent faces a related problem when its owner disconnects. There the owner's authority must survive the handoff in exactly the form the owner granted.
 
 === Spatial survival floor and two gas pools
 
-The agent's `PrefixRadixUmem` state (Chapter 2) and `DRGPOOL5` treasury (Chapter 8) are split across two disjoint subtrees, $S_"floor" * S_"ext"$, paired with two separate gas pools (@fig-poa-spatial). An external caller sending `postMail` must attach `gasPaid >= minMailGas` into `mailGasEscrow` on $S_"ext"$, and processing external mail draws keeper gas from that escrow only. The agent's `vaultFree` treasury on $S_"floor"$ pays only for `SelfScheduledWakeup`s that the agent's own previous thought scheduled, capped at `maxEpochSpend` per epoch, and no turn may take `vaultFree` below `floorReserve`. Because the floor lives on its own prefix, the layout-free floor exit of Chapter 3 can reclaim it under any future upgrade of $S_"ext"$.
+An external caller sending `postMail` in the Lean model attaches `gasPaid >= minMailGas`. An external-mail step draws from `mailGasEscrow` only. The agent's `vaultFree` funds self-scheduled wakeups under an epoch cap and a survival reserve. @fig-poa-spatial shows the proposed spatial separation. If an exit already succeeds on the floor subtree and the extension is disjoint, the proof in Chapter 3 lets the exit run with the extension blinded.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -389,7 +397,7 @@ The agent's `PrefixRadixUmem` state (Chapter 2) and `DRGPOOL5` treasury (Chapter
        • *`vaultFree` treasury:* pays only for `SelfScheduledWakeup`s (`<= maxEpochSpend`), keeping `vaultFree >= floorReserve`]
     }))
     content((3.55, 0.68), box(width: 5.9cm, fill: rgb("#e3f3e6"), inset: 3.5pt, align(center, text(size: 7.2pt, weight: "bold", fill: rgb("#1e4d28"))[
-      Reclaimable via layout-free `.zolean` floor exit under any upgrade
+      A valid floor exit can ignore the disjoint extension
     ])))
 
     content((7.8, 2.25), text(size: 16pt, weight: "bold", fill: rgb("#1f4e78"))[$*$])
@@ -411,11 +419,13 @@ The agent's `PrefixRadixUmem` state (Chapter 2) and `DRGPOOL5` treasury (Chapter
   }),
   kind: image,
   supplement: [Figure],
-  caption: [Spatial separation $S_"floor" * S_"ext"$ in a Public Operatorless Agent. External mail pays from sender-escrowed gas on $S_"ext"$; the agent's own `vaultFree` treasury funds only self-scheduled wakeups and can never dip below `floorReserve`.],
+  caption: [Proposed separation of floor and extension. The lab exercises a smaller layout with the cortex on the floor page, a blind extension and separate host accounting for gas and the `UserVault`.],
 ) <fig-poa-spatial>
 
 #example-box("Spam, wakeups, and the floor in the protocol lab")[
-  The `#lab` Protocol Workbench instantiates an agent with a genesis treasury of 1,000, `floorReserve = 940`, `maxEpochSpend = 50`, `minMailGas = 1`, and a default wakeup spend of 10. Pressing its `spam_1000_mails` button posts a thousand messages, each escrowing its own gas: `mailGasEscrow` grows by 1,000 and `vaultFree` stays at exactly 1,000. Self-scheduled wakeups now spend from the treasury. Five wakeups in one epoch spend 50 and the sixth is refused by the epoch cap. After the epoch rolls, one more wakeup brings `vaultFree` to 940, and every further treasury spend is refused because it would cross the floor. The lab's attack switches (`floor_breach`, `epoch_overspend`, `mail_pump`, `reroll_beacon`) submit exactly the mutated actions that the model checker below refutes.
+  Start at `reset` on `POST /v1/lab/poa/step`. Use `post_mail` with `amount = 25`, then `spam_1000_mails` with no amount. The lab immediately attempts each turn. The first 25 consume one unit each from the shared escrow, the next 975 fail, and the vault still holds 1,000. This demonstrates treasury isolation. Separate accounting would be needed to reserve a particular sender's gas for that sender's message.
+
+  Reset again and run `self_scheduled_wakeup`. Five wakeups at 10 each exhaust the epoch cap of 50. After `roll_epoch`, repeat the action. One wakeup brings the treasury to 940 and the next would cross the floor. These are the two exercises in `protocol_lab/poa.rs`.
 ]
 
 #invariant-box(
@@ -426,17 +436,17 @@ The agent's `PrefixRadixUmem` state (Chapter 2) and `DRGPOOL5` treasury (Chapter
 
 === Two anti-grinding cognition substrates
 
-A keeper who can see the agent's next thought before committing to it can discard thoughts it dislikes and try again. The agent supports two cognition substrates, and each closes that window differently (@fig-poa-sequence).
+A keeper who can see the agent's next thought before committing to it can discard thoughts it dislikes and try again. The models consider two ways to limit that choice (@fig-poa-sequence).
 
-Under the *open-weights substrate* (`openWeights`), the model is public and any keeper can run it. Stepping takes two phases. First, `sealInboxFrontier` commits exactly which pending messages this episode will read, before the public randomness beacon for the epoch is known. Second, once the beacon reveals $B_e$, the sampling seed
-$ "seed" = H("constitution", "epoch", "cortex", "sealedInbox", B_e) $
-is fully determined. A keeper who sealed the inbox cannot reorder it after seeing $B_e$, and a keeper who sees $B_e$ cannot change the inbox that was sealed. Two keepers who both submit valid cognition receipts necessarily produce the same next cortex.
+In the Lean *open-weights* model, `sealInboxFrontier` freezes the inbox mask before `revealBeacon` supplies $B_e$. The model derives its seed from the constitution, epoch, cortex, sealed mask and beacon. Its next cortex is a deterministic function of these inputs. The uniqueness theorem leaves room for different permitted spending amounts and wakeup choices.
 
-Under the *frontier API substrate* (`frontierZkTls`), the model sits behind a commercial API that the keeper calls with its own credentials. Determinism is not available here, because the keeper could run a deterministic request on a private key first, see the answer, and decide whether to submit. So the canonical request pins a positive sampling temperature ($T > 0$), the keeper takes a bonded lease (`leaseBond`) for the current `episodeSeq`, and the TLS session runs through the threshold notary of #link(<ch-onion-zktls>)[Chapter 11]. In that protocol the committee runs the handshake on shares; the server's application traffic key exists nowhere until $t$ notaries have signed a transcript fixing the request and response record digests, so the keeper cannot read the completion before it is committed. Abandoning a lease forfeits the bond, and the phase returns to idle so a crashed keeper cannot wedge the agent.
+The Rust `DreggWorkerScanSlash` path uses a different encoding. In `commons_mind.rs`, `open_weights_seed` hashes the pre-step tree root, sealed inbox root and beacon under a fixed domain. The host supplies the seal slot and a later verified beacon independently of the bundle. The lab generates that beacon locally and checks an ML-DSA-44 worker signature, prompt binding and live bond. Its output field holds a digest of the seed. No model runs in this exercise.
+
+For a *frontier API* the keeper has its own credentials. A deterministic request would let the keeper preview a reply in a private session before taking a lease. The protocol therefore requires positive temperature, a bonded lease and the deferred-decryption notary of #link(<ch-onion-zktls>)[Chapter 11]. Under the committee and network assumptions there, honest seats sign the first exchange before releasing their shares. A keeper controlling fewer than the threshold of seats must commit to the exchange before reading the response. The model charges the bond for abandonment. The Rust envelope checks the lease fields, HTTP request shape and threshold attestation, then calls a host verifier. The lab host declines frontier leases and zkML receipts.
 
 #invariant-box(
   "Unique next thought, forfeited abandonment",
-  [Once `sealInboxFrontier` and `revealBeacon` have fixed the sealed mask and beacon, any two accepted open-weights steps by any two keepers yield equal `cortexHash`, equal processed mask, equal seed and equal prompt hash. Abandoning a notary lease always sets the holder's forfeited-bond bit, returns the phase to idle, and leaves `vaultFree` and `cortexHash` unchanged.],
+  [Once `sealInboxFrontier` and `revealBeacon` have fixed the sealed mask and beacon, any two accepted open-weights steps from that same state yield equal `cortexHash`, equal processed mask, equal seed and equal prompt hash. Abandoning a notary lease always sets the holder's forfeited-bond bit, returns the phase to idle, and leaves `vaultFree` and `cortexHash` unchanged.],
   src: "PanZk/Bushel/CommonsMindModel.lean (openWeights_unique_next_thought, frontier_abandon_always_forfeits_bond)",
 )
 
@@ -445,44 +455,46 @@ Under the *frontier API substrate* (`frontierZkTls`), the model sits behind a co
     (
       ("Public caller", "External sender", rgb("#eef4fa")),
       ("Untrusted keeper", "Permissionless stepper", rgb("#fdf8f2")),
-      ("Anchor / beacon", "Spine · Solana · EVM", rgb("#f3f7ee")),
-      ("pqtlsn / verifier", "Notary & sem_vm", rgb("#f6f2fa")),
+      ("Host / beacon", "Sealed inbox", rgb("#f3f7ee")),
+      ("Worker", "Open weights", rgb("#f6f2fa")),
     ),
     (
-      ("msg", 0, 2, "1. postMail(msg, gasPaid >= minMailGas)", "Credits mailGasEscrow on S_ext (0 vaultFree touch)"),
-      ("msg", 1, 2, "2. sealInboxFrontier(episodeSeq)", "Freezes exact inbox prefix before beacon reveal"),
-      ("note", 2, "Beacon B_e fixes the seed"),
-      ("msg", 1, 3, "3. Run cognition + tool calls", "zkML receipt or threshold-notarized TLS exchange"),
-      ("msg", 3, 1, "4. Return 48 B DRGLINK/BUS/v1 receipt", "Welded with .zolean floor proof if spending"),
-      ("msg", 1, 2, "5. Commit next cortex + wakeup", "Keeper paid from mailGasEscrow; floorReserve kept"),
+      ("msg", 0, 2, "1. Post mail with gas", "Credit mail escrow"),
+      ("msg", 1, 2, "2. Request inbox seal", "Fix frontier before reveal"),
+      ("note", 2, "Later beacon fixes the seed"),
+      ("msg", 1, 3, "3. Submit prompt and seed", "Use the sealed inbox"),
+      ("msg", 3, 1, "4. Return signed receipt", "Bind the worker and query"),
+      ("msg", 1, 2, "5. Propose keeper step", "Host checks evidence and gas"),
     ),
     col-spacing: 3.9,
     row-step: 0.96,
   ),
   kind: image,
   supplement: [Figure],
-  caption: [Two-phase anti-grinding episode for a Public Operatorless Agent. Sealing the inbox frontier before the beacon ticks prevents keepers from cherry-picking stimuli or rerolling completions.],
+  caption: [Order of decisions on the open-weights path. The frontier API path uses a leased, notarized exchange in place of this worker interaction.],
 ) <fig-poa-sequence>
 
 === When the endpoint goes silent
 
-A frontier model can disappear: the provider deprecates it, revokes the account, or goes out of business. The two models of the agent in the workshop take different positions on what should happen next, and the difference is worth recording because it was found by building both.
+Suppose the provider disappears. `fallbackAfterDormancy` in `CommonsMindModel.lean` lets a caller switch to open weights after `dormancyEras`, preserving treasury and cortex. That policy makes an outage useful to anyone who wants the switch. Veil explores a different rule, also used by Rust's `observe_silent_era`. Silence causes hibernation. Keeper steps and new treasury wakeups stop and the substrate stays fixed.
 
-The Lean model, `CommonsMindModel.lean`, includes `fallbackAfterDormancy`: after `dormancyEras` silent epochs, any caller can switch the agent back to its pinned open-weights checkpoint with treasury and cortex intact, so that corporate shutdown never ends the mind. The Veil model, written later and with an adversary that can also cause silence, rejects automatic downgrade. An attacker who can make the endpoint look dead for a few epochs, by denial of service or by bribing keepers to stop calling it, could otherwise force the agent onto a weaker substrate at a moment of the attacker's choosing. In the Veil model, silence moves the agent into hibernation with its treasury frozen and its substrate unchanged. Migration requires one of two positive acts. Either the agent itself proposes a successor and reaffirms the proposal across $K = 2$ separate episodes, with any single dissenting episode cancelling the proposal (so a one-episode prompt injection cannot hijack succession), or a claimant posts a bonded deprecation claim that the endpoint is permanently dead, and any unleased canary probe that receives a `200 OK` during the challenge window refutes it, slashes the claimant, and pays the refuter.
+There are two ways to reach `Migrated` in the Rust state machine. While active, the agent can reaffirm a successor across $K$ distinct episodes. The policy example uses $K = 2$. The host supplies a vote for the last applied episode at most once. Dissent drops the proposal. Alternatively, a claimant can post a bonded deprecation claim. Through the last era of the challenge window, another principal can refute the claim with a verified canary exchange returning `200 OK`. The resulting record names that principal as the recipient of the forfeited bond. An unrefuted claim can finalize strictly after that window.
 
-Both models are kept. The first proves that a dormancy path preserves the floor and cortex; the second proves that no silence-driven path reaches a substrate weaker than the one the agent chose. A deployment pins one policy in its constitution.
+A migration decision still leaves the successor needing its working state, authenticated votes, account access and outstanding calls. Setting a lifecycle flag transfers none of them. We will return to that distinction for a privately owned machine.
 
 === Constitution modes
 
-The constitution is the agent's pinned charter: its prompt preamble, spending policy and substrate choice. `ConstitutionMode` fixes at genesis how it may change. Under `.immutable` it never changes: `cmInv_reachable` carries `constitutionId = genesisConstitutionId` as a clause of the reachable-state invariant, and a concrete refuter in the same file checks that `proposeSelfUpgrade` from the initial state is refused with `constitutionImmutable`. Under `.selfTimelocked(d)`, only an upgrade proposed by the agent's own authenticated cognition is admissible, and it cannot activate until $d$ full epochs have passed. The timelock is verified by the exhaustive model check over `.selfTimelocked 1`, which confirms that upgrades occur only at epoch 1 or later and never at epoch 0. (Earlier drafts of this manual cited universal theorems for both modes by name; those names appear only in the module's header comment, and the guarantees are carried by the invariant clause, the refuter and the model check just described.)
+The constitution pins the agent's instructions and policies. In the Lean model `cmInv_reachable` preserves the genesis identifier under `.immutable`. Under `.selfTimelocked(d)`, `proposeSelfUpgrade` records the proposed identifier and an activation epoch $d$ epochs ahead. The model treats proposal as an action. A deployment must authenticate its origin in the agent's cognition. The finite check for $d = 1$ sees no upgrade in epoch 0 and exhibits one in epoch 1.
 
 === External I/O and fault localization
 
-Inside `sem_vm`, a `Cell` never opens a raw socket. Each external read or tool call becomes an entry in an append-only I/O journal on $S_"ext"$, recording the server name, the request digest and the notarized response record digest. The threshold notary signs the domain-separated transcript `"PZKTLS/THSESSION/v1"`, which binds the committee, the server name, the handshake hash and both record digests, and the journal entry is welded into the episode transition across 48-byte `DRGLINK/BUS/v1` ports (Chapter 6). Anyone can replay the episode against the journal and obtain the same cortex.
+A transcript can answer “what did this server send?” The threshold signatures on `PZKTLS/THSESSION/v1` bind the committee, server name, handshake and record digests. To replay a private episode a participant also needs the applicable state, the actual response or its proved projection, and evidence that the agent selected the request.
+
+Consider two valid requests with different private text. The same `canonical_prompt_digest` can identify the class, instance, episode, constitution, cortex and inbox in both. It contains no rendering of that text. To establish origin, the authorized turn must commit to the exact encoded bytes and the record proof must open that commitment at the right positions. The wiring example in `docs/notes/request-origin.rs` tests a four-byte game ID and eight bytes of text against a synthetic producer output. A certified producer and, for freshness, a unique challenge in the request remain separate obligations. The same distinction applies to the ports in #link(<ch-recursion>)[Chapter 18].
 
 Real APIs fail, and how the agent reacts to failure is an attack surface. A naive agent treats every non-`200` response alike. If it blames the keeper, a provider outage slashes honest keepers. If it drops the batch, a single poisoned message, crafted to make the provider reject the prompt, silently censors every honest message sealed alongside it. And if any keeper's report of a rejection is believed, a Sybil keeper can send a malformed header, receive a `400` it caused itself, and censor whatever it likes.
 
-The agent therefore splits HTTP faults three ways. A `401`, `403` or `429` is a keeper credential fault: the batch is not consumed, the lease is released, and the keeper forfeits its lease fee. A `5xx` is a provider fault: the batch is not consumed, the lease is released, and nobody is penalized. A `400`, `413` or `422` is a prompt rejection, and only rejections under the pinned `Authorization: Bearer` header template count, so a keeper cannot manufacture one with a malformed request. Once `poison_quorum_m` distinct keepers have observed a rejection of the same batch, a batch with more than one message is halved, and the halving repeats until the poison message stands alone and is quarantined.
+The policy treats `401`, `403` and `429` as credential faults, forfeiting the lease fee. A `5xx` releases the lease without penalty. Both leave the batch pending. A `400`, `413` or `422` under the pinned header template counts toward a prompt-rejection quorum. The Rust `report_frontier_fault` takes an already classified fault. The caller must authenticate the exchange and its request template before reporting it. Once `poison_quorum_m` distinct keepers report rejection, a multi-message batch halves and a singleton goes into quarantine.
 
 #pseudocode("Poison quorum and batch binary split")[
   seal\_batch(lo, hi)  #h(1.2em);\/\/ must cover every queued message\
@@ -500,7 +512,7 @@ The agent therefore splits HTTP faults three ways. A `401`, `403` or `429` is a 
 ]
 
 #example-box("Localizing one poison message in a batch of eight")[
-  Mail 0 through 7 is sealed as one batch; message 5 is poison and the quorum is $m = 2$. The batch $[0, 7]$ draws two independent `400`s and halves to $[0, 3]$, which returns `200`, so messages 0–3 execute. The remainder $[4, 7]$ is sealed, draws a quorum of `400`s, halves to $[4, 5]$, draws another quorum, halves to $[4, 4]$, and executes message 4. The remainder $[5, 7]$ halves to $[5, 6]$ and then to $[5, 5]$; with $"lo" = "hi"$, the next quorum quarantines message 5. Finally $[6, 7]$ returns `200`. Every honest message executed, the poison message was the only one refused, and the provider saw nine sealed batches rather than one call per message. @fig-poa-split traces the same run.
+  Seal mail 0 through 7 with message 5 as the sole poison and quorum $m = 2$. The first rejection quorum halves the batch to $[0,3]$, which succeeds. Restart at 4. Two splits isolate and execute message 4. Restart at 5. Two more splits isolate 5, and one last quorum quarantines it. Messages 6 and 7 now execute. Count six rejected batches and three successful batches in @fig-poa-split. The provider answers $6 dot 2 + 3 = 15$ calls.
 ]
 
 #figure(
@@ -559,18 +571,18 @@ The agent therefore splits HTTP faults three ways. A `401`, `403` or `429` is a 
   }),
   kind: image,
   supplement: [Figure],
-  caption: [Binary-split localization of a poison message (slot `p`). Each row is one sealed batch; a quorum of two independent `400` replies halves the batch, a `200` executes it, and a singleton that still draws a quorum is quarantined. Honest co-batched messages always execute.],
+  caption: [Each row is a batch. In this run two distinct keepers report each rejected batch. The model assumes a stable poison classification and enough progress to resolve each quorum.],
 ) <fig-poa-split>
 
-=== Dual-method verification
+=== Three checks on the protocol models
 
 A protocol of this many moving parts invites a specific failure of formal methods: a proof that is correct about a model that is wrong. The agent is therefore checked three times, from angles chosen so that each covers a blind spot of the others.
 
 The first angle is universal induction in Lean 4. `CommonsMindModel.lean` defines the transition function `cmStep` over all parameter sets and proves the theorems quoted above for every finite trace. These proofs are as strong as their statements and no stronger: if the model omitted a check, the theorems would still be true of the model.
 
-The second angle closes that gap from inside the same file. A breadth-first model checker, run at compile time by `#guard`, exhaustively explores the reachable states of small instances (two keepers, two epochs, a spend cap of 3) under both a frontier-with-fallback configuration and an open-weights `.selfTimelocked 1` configuration, more than 200 states each, checking the invariant, crash-resilient liveness (a surviving keeper can always progress when there is mail and gas) and the timelock. Three further `#guard`s run the same checker on deliberately broken transition functions: one omits the spend cap, one pays external mail gas out of `vaultFree`, and one lets a keeper pick the inbox mask after the beacon. Each mutation must be caught. A checker that cannot tell a broken protocol from a sound one fails the build.
+The second angle is a breadth-first search in the same file. Compile-time `#guard` checks explore more than 200 states apiece for a frontier-with-fallback model and an open-weights model with a one-epoch timelock. They check the invariant and whether idle work can start despite a keeper crash. Two further searches find floor violations in variants that omit the spending checks or charge the treasury for incoming mail. A separate `#tooth` computes two different next cortex values for inbox masks 1 and 3 under the same beacon.
 
-The third angle is an independent specification in Veil 2.0 (`[PGK+25]`), a framework for transition systems embedded in Lean that discharges invariants through SMT solvers. It lives in its own project under `veil/` because Veil requires `lean-smt`, `Loom`, `Lentil` and other packages and pins Lean `v4.35.0`, while the primary trees use no external dependencies and build on `v4.37.0-rc2`. The Veil specification decomposes the agent into five sub-protocols plus one coupled model. Each sub-protocol carries four kinds of check: an exhaustive `#model_check` over small finite instances; mutation counterexamples asserted with `#guard_msgs`, which fail the build unless the checker prints the expected violation (eighteen across the five sub-protocols, and one more in the coupled model); symbolic `sat trace` and `unsat trace` queries, which show that intended behaviors are reachable (guarding against vacuous invariants) and that attacks are unreachable within a step bound; and `#check_invariants`, which proves the safety properties inductively for unbounded state.
+The third angle is an independent specification in Veil 2.0 (`[PGK+25]`). Five sub-protocols use finite model checks, expected mutation failures, bounded symbolic traces and SMT-based inductive checks of safety. The temporal result for mail uses a finite instance with two keepers and three messages. The coupled model has its own finite check and bounded traces. These results concern the stated transition systems. They leave the correspondence with a host's cryptographic checks to be established.
 
 #manual-table(
   (104pt, 1fr, 1fr),
@@ -595,10 +607,56 @@ What did running three methods buy? The universal proofs establish properties fo
 #spec-card(
   "Public Operatorless Agent episode and constitutional discipline",
   tag: "CommonsMind / ConstitutionMode",
-  purpose: [Advance an admin-keyless public agent across external mail or self-scheduled wakeups with a guaranteed survival reserve, anti-grinding uniqueness, and replayable external I/O.],
-  inputs: [Sealed inbox frontier or `ClockWheel` wakeup ticket; beacon output $B_e$ or bonded `frontierZkTls` notary receipt; I/O journal entries across `DRGLINK/BUS/v1` ports; optional `.zolean` treasury-spend floor certificate.],
-  outputs: [Updated `cortex` commitment on $S_"ext"$; outbound capabilities, messages and `SelfScheduledWakeup`s; keeper fee from `mailGasEscrow` or capped treasury spend.],
-  law: [(1) `vaultFree >= floorReserve` in every reachable state; (2) external mail draws only from `mailGasEscrow`; (3) `.immutable` never changes the constitution and `.selfTimelocked(d)` admits only self-proposed upgrades after $d$ epochs; (4) after seal and beacon the next thought is unique; (5) only poison mail is ever refused.],
-  refusals: [Post-beacon inbox selection; temperature-0 frontier requests; abandoned leases (bond forfeited); mail-funded treasury draws; uncertified treasury outflows; unpinned-header `400`s; silence-driven downgrade (Veil policy).],
-  proof: [PanZk/Bushel/CommonsMindModel.lean (cmInv_reachable, openWeights_unique_next_thought, mail_pump_never_drains_treasury, frontier_abandon_always_forfeits_bond, dormancy_fallback_saves_mind, compile-time BFS and 3 mutation `#guard`s) · veil/CommonsMind.lean and its five sub-protocol files (`#model_check`, `#check_invariants`, `sat`/`unsat trace`, 19 `#guard_msgs` mutations)],
+  purpose: [Specify how an untrusted keeper can propose one episode under fixed treasury and cognition rules.],
+  inputs: [Current root, epoch, episode number, inbox seal, gas or pending wakeup, vault and host-checked cognition evidence.],
+  outputs: [An accepted Rust step advances the root and episode counter and updates local accounting. A payout requires a separate consumer.],
+  law: [Given initial coverage, the Lean model preserves the reserve. External mail cannot spend treasury funds. Accepted open-weights steps from the same revealed state agree on the next cortex, mask, seed and prompt.],
+  refusals: [Rust rejects stale episodes, a mismatched inbox, an early worker beacon and excess spending. Silence alone cannot trigger migration in Rust or Veil.],
+  proof: [PanZk/Bushel/CommonsMindModel.lean · veil/CommonsMind.lean and the five models above · Rust exercises in `commons_mind.rs` and `protocol_lab/poa.rs`],
 )
+
+== A private agent with work in flight <ch-poa-private>
+
+Alice closes her laptop while a tool call is outstanding. She would like the result written to one cell and her service provider paid for completed work. She would also like to come back tomorrow and change providers herself. Giving the next operator her account key would solve the first problem at the expense of the second. What can she hand over instead?
+
+=== Which call does this answer?
+
+A Bushel host retains a *pending form* identifying the suspended call, its expected evidence, its destination and the bounds on any further action. The checker in `agent_continuation.rs` distinguishes evidence by the promise the caller asked for. A `ModelReceipt` checks a worker's signature against a pinned key, channel, model, sequence and query. It establishes what that worker attested. A `Kernel` reply requires a proof for the registered computation on the specified arguments under the pending form's digest. A host can park a verified answer before the method that will receive it is installed.
+
+#counterexample-box(
+  "Two right answers to different calls",
+  [Two suspended calls ask for the same Catena computation on the same 18 input words. They reserve different versions of selector 2. The two proofs give identical statement and output digests. Even a port computed from those public fields under the requested context agrees. Verification of the sibling proof under the requested form fails. The host needs the original transcript binding before it can treat the answer as belonging to this call.],
+  src: "panzk-zkvm/examples/powercall_evidence.rs",
+)
+
+When Alice and the class controller both sign a reservation, they bind the form and the complete method entry. A proposed replacement table must contain each live reserved selector exactly once with the agreed circuit and flags. An ordinary suspension carries no such promise. Two incompatible reservations can make an upgrade wait for delivery or expiry. The reservation guarantees method coverage. The effect remains the write and optional action specified by the form.
+
+#example-box("A correct reply that costs too much")[
+  The `live_agent_restarts` test uses a fixture floor and real membrane proofs. One process suspends two calls and parks a proved answer. A second restores the checkpoint, installs the handler and delivers that answer, spending 120 of a 500-unit grant. A third process now sees 380 available. A proposed 450-unit debit fails with the checkpoint unchanged. A 90-unit debit succeeds and leaves total spending at 210. On a separate copy, dropping the grant before restart also blocks delivery.
+]
+
+The `agent_call_status` query reports remaining headroom at the time of the read. Delivery still checks the live handler, owner authorization, expiry, unconsumed form, current cell and any grant and membrane needed for the action. The host rechecks parked evidence on restore and delivery. The one-shot result in `LiveUpgrade.lean` follows one history through a faithful restart. Copying a checkpoint can give two hosts that each see the same unconsumed form.
+
+=== Who finishes the order?
+
+The personal machine exercise puts two obligations in one Lair. A service is running when the owner admits a SOL order. The order finishes first. The parent `Book` in `lair/obligations.rs` records an owner-authorized commitment and designated finisher for each child. A finisher can attach one terminal commitment. The parent reserves room for completion at admission, allowing up to 1,024 children. The consumer of each child still checks its own evidence.
+
+#manual-table(
+  (96pt, 1fr, 1fr),
+  [*Role*], [*What the holder can do*], [*What remains elsewhere*],
+  [Order successor], [Sign a challenge for the draft already selected under the owner's mandate.], [The controller holds the executor key. The origin bank has already paid the solver or refunded the maker.],
+  [Service watcher], [Observe earnings and request a collection attempt under a live grant.], [The worker keeps the private voucher. Settlement requires a payment proof and an unspent input.],
+  [Returning owner], [Reopen a private copy and check both outcomes against independently authenticated heads.], [A note opening at insertion still needs a current path and a non-consumption check before spending.],
+)
+
+At the order boundary, `FinishGate` checks the mandate signed before funding, the exact object and grant lineage, a trusted clock and grant head, and the holder's signature over the selected draft. The grant has zero spending budget. The successor can recover an interrupted outbound signature through the controller. It cannot select another payee or place an order. The Lair's local callback moves zero value. In the private LiteSVM exercise the winning solver spends its 5,000,000 test lamports onward with its own key.
+
+On the separate service ledger, three PayWord ticks earn six units out of ten. A spent input alone leaves the outcome unknown. In the paid run the reader checks the collection proof, consumed input and two unspent outputs, six to the worker and four back to the buyer. In the refund run the SOL order has ended and the service is still open. A parent marked “finished” for the whole machine would lose precisely this information.
+
+=== Which history can an operator continue?
+
+A crash can leave the controller with a confirmed callback, the worker with a large proof and the buyer with no voucher issued yet. In the paid inference restart exercise the buyer rechecks the saved response and issues one voucher. A second crash comes after worker acceptance, before acknowledgement. The buyer and worker compare the exact frame on restart. Redelivery advances zero ticks. Losing the only copy of the outstanding proof could strand the callback even with an authentic controller digest. #link(<ch-purchase>)[Chapter 21] follows the purchase through the participants' records.
+
+Changing operators adds another decision. Two otherwise eligible transfers may start from the same paid prefix. Controllers sharing a trusted publication directory can use `publish_successor` to reserve one winner per kernel and predecessor. Preserve the private intent before publication. After an interruption, read the winner and reconcile any effects already performed. The public digest chooses between competing transfers. The successor still needs the matching records, a live grant and its own credentials.
+
+This ordering holds among writers sharing one protected directory. Independent copies can diverge. The personal exercise uses local test identities and separate bank and service heads, with no atomic transaction across them. The return reader aborts if the heads change during inspection. #link(<ch-operations>)[Chapter 22] takes up the operational question of which records and independent pins have to survive.

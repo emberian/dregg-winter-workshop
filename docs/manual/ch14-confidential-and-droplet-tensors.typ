@@ -3,18 +3,182 @@
 
 = Confidential inference and distributed tensor computing <ch-confidential-tensors>
 
-Chapter 13 (@ch-dreggference) asked whether a worker computed the right thing. This chapter asks what the worker *learned* while doing it. The answer depends on what is secret. Sometimes only the prompt is private and the weights are public. Sometimes a user holds a private adapter on top of a public model. Sometimes the weights, the prompt and every intermediate activation must stay hidden from every single machine. Each case has a different cheapest protocol, and the protocols differ in how many parties must stay honest:
+The five prompt tokens `760 6511 314 9338 369` spell “The capital of France is”. In the funded encrypted example the buyer computes the prompt locally and chooses token `11751`. Only now does the worker enter the computation. The buyer feeds that token back into the model, delegates 96 matrix products and uses a local vocabulary head to select `13`. The two tokens decode to “ Paris.” The worker helped compute the period.
+
+The test prompt is public so that readers can reproduce the run. In the protocol the operator gets encrypted rows, public weights and parameters, message sizes, timing and signed authorizations bound to a channel. The buyer retains the prompt, embeddings, nonlinear operations, key/value and recurrent state, head and greedy selection. A shared machine in this demonstration provides no isolation from a compromised driver or another process with access to buyer memory.
 
 #manual-table(
-  (96pt, 92pt, 1fr, 98pt),
-  [*Setting*], [*What is secret*], [*Who must be honest*], [*Construction*],
-  [Crowd of edge devices], [Input rows $X$], [Nobody for correctness; privacy holds against any $T$ colluding devices, and above $T$ rests on LPN], [`Dragon's Breath` (`DRGBRTH1`)],
-  [One untrusted server], [A private adapter and its inputs], [Nobody for privacy (one key holder); no integrity], [$C_(127)^((7))$ `ct × ct` LoRA],
-  [Three custodians], [Weights, prompt, activations], [At least two of three; one may be actively malicious (security with abort)], [`HFHSS` two-plane RNS gates, `MaliciousTreeRam`],
-  [A proving committee], [The witness of a proof], [Soundness: nobody; zero knowledge: at least one seat], [`coAkita71`, `coZoda`],
+  (100pt, 100pt, 1fr),
+  [*Computation*], [*Private material*], [*Assumptions and scope*],
+  [One packed worker], [Activation rows], [Trusted buyer and private probes. The worker answers a field computation under ring-LWE assumptions.],
+  [Crowd of devices], [Input rows], [At most $T$ distinct droplets seen per ramp for unconditional privacy. More observations require a computational assumption.],
+  [Encrypted adapter], [LoRA and its inputs], [A single key holder. Ciphertext evaluation alone supplies no integrity guarantee.],
+  [Three custodians], [Weights and activations], [Authenticated sharing with at most one malicious custodian. The protocol may abort.],
+  [Proving committee], [Proof witness], [A public verifier checks the proof. Hiding relies on at least one honest participant under the protocol assumptions.],
 )
 
-== Dragon's Breath: exact products from an unreliable crowd
+== One private continuation on public weights
+
+The `private_purchase` SDK example funds a local depth-12 Pool5 lease. The `private_step` buyer and the C++ DPW1 operator use the same registered GGUF as @ch-dreggference. R1 means one packed row. This matters during decode because each new row depends on the last answer. `ChunkBuf` width 8 describes the local state configuration. It is a separate parameter.
+
+=== From a rotated row to a bounded integer product
+
+Retain the ten-bit activation rule of @ch-dreggference, writing $x$ for its integer row and $alpha$ for the scale. For this chapter use a $K times N$ matrix $W$ with one *column* per output, so the client wants $x W$. In column $j$ the group scales $d_(g j)$ and trits $t_(i j)$ give
+
+$ D_j = max_g d_(g j), quad beta_j = D_j/127, quad
+W_(i j) = t_(i j) "round"(127 d_(floor(i/128),j) / D_j). $
+
+A zero column gets zero multipliers and scale. `ColMaxNorm7` evaluates the scale ratio in binary64 with halfway rounding away from zero, stores the column step in binary32 and keeps weights in $[-127,127]$. After decryption the buyer combines the integer output with $alpha$ and $beta_j$ using binary64 products and rounds to binary32. Exact agreement with this local quantized model is a meaningful target. The half-scale example in @ch-dreggference shows why the two contracts can disagree.
+
+=== What runs on the worker
+
+`StreamReinsPIRe` uses $q=2^58 - 9 dot 2^28 + 1$ and the ring $FF_q[X] / (X^n+1)$, with $n=2048$ for `Everyday80`. Write $tau_g f = f(X^g)$ for odd $g$. The buyer samples a secret polynomial $s$ and errors $e_l,E_b$. Public polynomials $a_l^"ks"$ and $a_b$ come from a shared seed with distinct domains. Query masks also depend on the projection identifier. The client uploads eight key-switch polynomials once and masks each input block $b$ with the following equations, where $[f]_c$ is coefficient $c$.
+
+$ K_l = -a_l^"ks" s + e_l + 256^l tau_5(s), quad 0 <= l < 8, $
+$ B_(b n + c) = [-a_b s + E_b]_c + Delta x_(b n + c) mod q. $
+
+The flattened key $kappa$ costs $8 dot 2048 dot 58/8 = 118784$ bytes. One key spans the 96 distinct projection identifiers. Reusing a row and projection identifier would reuse the pad and expose differences, so the session rejects repeats.
+
+The operator can scan the encrypted row as $Y=B W$. The scan still contains an unwanted secret product. For output $j$ define
+$ F_j = sum_b a_b sum_(c=0)^(n-1) W_(b n+c,j) X^(-c). $
+Since $[f X^(-c)]_0 = [f]_c$, adding $[s F_j]_0$ to $Y_j$ leaves $Delta (x W)_j + (E W)_j$ modulo $q$. How can the operator help with that correction while the buyer keeps $s$?
+
+The sum over odd $g$ of $tau_g(f)$ is $n[f]_0$. Every nonconstant monomial cancels. The odd residues modulo $2n$ split into the two sequences $±5^k$ for $0 <= k < n/2$. The operator can therefore pack the constant terms for a whole block using two Horner recurrences. Each step decomposes the next public mask after $tau_5$ into balanced base-256 digits and multiplies them by the switching key. The minus branch uses the transformed key $tau_(-1)(K_l)$. Since the digits depend only on public parameters and weights, the correction is a linear map $H$ of the uploaded key. The returned column is
+
+$ b^* = (B W)^top + H kappa. $
+
+The implementation calls this map `H'`. The operator can start the correction before receiving $B$. The buyer can precompute the corresponding two public masks $A_(+), A_(-)$ and the adjoint of the map on its own test vectors. The two computations use the same public digits.
+
+=== Checking the ciphertext before decryption
+
+For each of two private uniform probe columns $rho$, the buyer stores $v=W rho$ and $c=H^top rho$. It checks the signed receipt and pending query context, canonical residues, geometry and mask digests. The essential arithmetic check is
+
+$ rho^top b^* = B v + c^top kappa. $
+
+Fix a wrong response independently of the probe. For any nonzero discrepancy coordinate, holding the other probe entries fixed leaves exactly one passing field value. Two independent probes give $q^(-2) approx 2^(-116)$ for this experiment. Reusing the same probes across successful checks does not multiply that exponent. The profile name and the per-attempt probability describe different properties.
+
+#example-box([Forging against a known probe over $FF_(17)$])[
+  Let the true answer row be $y = (5, 2, 9)$ and the client's probe $rho = (1, 3, 4)$, so the client expects $y dot rho = 5 + 6 + 36 = 47 equiv 13 mod 17$. A worker who has seen $rho$ wants to shift coordinate 0 by $+1$. It solves $Delta dot rho = 0$ with $Delta = (1, delta_1, 0)$. Then $1 + 3 delta_1 equiv 0$, so $delta_1 = -6 equiv 11$. It returns $y' = (6, 13, 9)$, and $y' dot rho = 6 + 39 + 36 = 81 equiv 13 mod 17$. The check passes.
+
+  Against a *secret* $rho$ the same forgery passes only if $rho_0 + 11 rho_1 equiv 0$, and for any value of $rho_0$ exactly one of the 17 values of $rho_1$ satisfies that. `direct_sound` in `StreamReinsPire.lean` states the general fact. If a response differs from the honest one at coordinate $i$ and the difference is cancellable, two probes that agree off coordinate $i$ and both pass must agree at $i$ as well, so exactly one value of $rho_i$ lets the forgery through.
+]
+
+In `StreamReinsPire.lean`, `direct_complete` and `direct_sound` justify the equation and the single-coordinate argument. `reject_reads_zero` describes a gate that never consults the decryption secret on rejection. An implementation that decrypts first and then decides whether to pay or retry based on the plaintext can expose a secret-dependent reaction. The probe is itself secret verification material. It remains separate from the decryption key. A failed relation retires the offending sketch.
+
+The scan root in a signed receipt can support later dispute evidence. The inner-product equation checks $b^*$ and does not authenticate every leaf of that separate root. A signature attributes the answer, including a wrong answer. In the signed fault experiment the operator changed a bit at answer 54. The buyer accepted 53 answers, recorded zero decryption-key reads for the rejected answer and issued only the first two group payments. Encryption had already used the key.
+
+=== Recovering the integer
+
+For local output slot $i$ in a block the accepted phase and decoded value are
+
+$ p_j = "center"_q (b^*_j + [A_(+) s + A_(-) tau_(-1)(s)]_i), quad
+y_j = floor((p_j+Delta/2)/Delta). $
+
+The phase equals $Delta(x W)_j + nu_j$ modulo $q$, with scan and key-switch noise in $nu_j$. If $abs(nu_j)<Delta/2$ and $Delta abs((x W)_j)+abs(nu_j)<q/2$, centering and rounding recover the exact integer. The first condition rules out a rounding error and the second rules out modular wrap. The layer must have a usable plaintext window. Where a row needs several balanced limbs, the buyer has to recombine their products before scaling.
+
+#rationale("Two assumptions behind a successful check")[
+  `decode_exact` gives a conditional decoding result. To assign a failure probability to all 96 products one must account for repeated use of the same key errors throughout both chains. A candidate bound in `docs/notes/stream-equations.md` collects those coefficients into centered rows of $H$ before estimating the tail. Counting each use as an independent error would need a separate justification.
+
+  Hiding also requires a privacy argument for the actual key-dependent upload and observable scheduling. `StreamReinsPireGame.lean` separates two key roles. Its two-hop game alone cannot establish that argument for this same-secret upload. The reaction-oracle reduction in `StreamReinsPire.lean` assumes passive security and accounts separately for forgery and noise overflow.
+]
+
+== The buyer's GPU and the worker's GPU
+
+The expensive setup is $H^top rho$. A dense $H$ for one projection would have $N$ rows of $8n$ field elements. The buyer only needs the action of its transpose on two vectors. If two stages send $kappa$ through matrices $L$ then $J$, testing the result against $rho$ requires $L^top(J^top rho)$. The verifier can run this calculation backwards once and retain a vector of key length.
+
+`private_step prepare-vulkan HELPER` starts `llama-dark-pouw-local-adjoint` on a trusted device controlled by the buyer. The CPU chooses the probes and prepares the integer weights, digests and bounds. The Vulkan kernel contracts the digit spectra with rotated probe coefficients. Rust combines both signs and all blocks modulo $q$, applies the transpose transform and writes 96 authenticated records. The roughly 1.54 GB of data moved by this helper traverses local pipes. Sending those probes to the outsourced operator would let it manufacture errors in the common kernel of the tests.
+
+The default setup compares one complete matrix with CPU preparation. `--audit` checks every matrix on the *same* probes. A separate audit on the Radeon 890M matched all 96 masks and contractions before the pipelining optimization. An independent registration comparison also reproduced the bytes of all 96 memos. Fresh builds draw new probes. Cache file equality across such builds would be surprising.
+
+#manual-table(
+  (111pt, 1fr, 1fr, 1fr),
+  [*Buyer hardware*], [*CPU preparation*], [*Local Vulkan preparation*], [*First registration*],
+  [Radeon 890M system], [249.31 s], [19.07 s], [1.62 s],
+  [RX 6750 XT system], [367.84 s], [13.97 s], [2.03 s],
+)
+
+The two hosts ran with two logical CPUs under shared load on December 15, 2026. The preparation times exclude loading the GGUF. The 43,786,990-byte `DRGSKT04` cache and its authentication key are buyer secrets. The helper must exit cleanly before publication. Separate authenticated registration records save repeated weight checks. They bind the corresponding sketch, tensor identity, shape, raw blocks and scale data. Registration still compares the operator's digests. A damaged memo costs a recheck. A retired sketch needs fresh probes.
+
+The table uses the second version of the helper protocol. The buyer
+prepares the integer weights and shares a bounded memory region with
+the local helper, waiting for its response before reusing the region.
+The two private pipes carry 166,339,584 bytes plus the greeting, 89%
+less than before. The earlier pipelined setup measured 24.82–30.15 s
+on the integrated device and 26.18 s on the discrete one. Reusing
+public data across jobs still requires fresh private probes.
+
+=== Timing one continuation
+
+A resident worker can retain public weights and spectra across leases. It still receives fresh session material. The hybrid worker prepares inputs and runs the Horner chains on Vulkan, then scans encrypted rows on the CPU. On the RX 6750 XT test host, scan shaders alone took about 95 ms, yet synchronous uploads spent 1.76–1.78 seconds waiting on the host. CPU scanning cut the upload wall time to 57–72 ms. The stages overlap, so their timers cannot simply be added.
+
+#manual-table(
+  (139pt, 1fr, 1fr, 1fr),
+  [*RX 6750 XT worker*], [*Registration*], [*Encrypted decode*], [*Through claim*],
+  [Fresh hybrid, warm buyer], [2.09 s], [3.71 s], [11.38 s],
+  [Warm Vulkan], [174–176 ms], [4.13–4.16 s], [9.84–9.89 s],
+  [Warm hybrid], [174–177 ms], [3.30–3.33 s], [9.02–9.23 s],
+)
+
+The warm figures cover two leases each, with a 10,240 MiB spectrum-cache budget. They exclude initial sketch construction and the later wallet withdrawal. A separate cold run took *43.40 s* from empty buyer cache through the purchase, private result replay, claim and independent local D12 withdrawal. After two interruptions the receiver recovered the same proof and terminal pin. The decode inside it took 3.63 s. All 96 outputs matched the CPU comparison bit for bit.
+
+A separate 46.01 s cold run on the Radeon 890M host included buyer replay and export for the browser, with settlement in the local host. The second helper protocol reduced that run to 36.40 s and the RX 6750 XT run through withdrawal to 29.46 s. The two stop at different events. The Radeon 890M host measured 5.47 and 5.77 s for two warm hybrid continuations. Its resident local quantized CPU reference took about 0.14 s. For speed on that machine, keep the computation local.
+
+`scripts/check-compute-backends` distinguishes input preparation, Horner packing and scanning on the returned answer. A device can prepare inputs while the CPU still runs Horner. These logs are observations from trusted local tests. Neither they nor a successful arithmetic comparison attest to a remote device. The reproducible controls are in `docs/notes/compute-adjoint.md`, `compute-hbox.md` and `compute-backends.md`.
+
+Each consecutive 24 checked projections earns two quote units. A worker may earn eight even if the buyer's local head subsequently fails. A later private replay checks the saved answer against the local model and an independent pin. It produces no public proof of the encrypted exchanges. @ch-purchase follows the evidence needed to collect an earned group after communication stops.
+
+== Obtaining a private probe without the weights
+
+The measured buyer already has the GGUF. A client without the matrix could instead obtain coded probe images through `fetch_raa_sketch_via_single_server_pir`. This addresses the storage needed to build a sketch. It leaves the local model operations and the provenance of those images as separate requirements.
+
+A seed defines a public Repeat-Accumulate-Accumulate code with repetition factor `r = 4`, two `TurboSHAKE256`-seeded permutations, and two prefix-sum accumulators over $FF_q$. The registrar applies it to fresh probes, commits all $M = 4 dot "packed_rows" dot n_"cols"$ coded probe images under a 32-byte Merkle root `raa_sketch_root`, and serves them over single-server ring-LWE PIR. The client privately retrieves $t$ secret indices in a single-use session. It checks each record's Merkle path against `raa_sketch_root` and combines the records with secret nonzero weights $alpha_s$. Because the sketch is linear, $sum_s alpha_s dot "record"_s$ is itself a valid probe image, and the server learns neither which records were fetched nor the $alpha_s$.
+
+What binds `raa_sketch_root` to the weights the chain committed is a `RaaSketchAttestation` (domain `DRGRAA02`, FIPS 204 context `"dreggference/raa-sketch-pir/mldsa44/v1"`). The model's on-chain registrar signs, with `ML-DSA-44`, the tuple of program, model, registrar address, matrix index, dimensions, the matrix's W root, the packed layer digest, and `raa_sketch_root`. The verifier requires the identity's operator to equal `ModelRecord.registrar` and requires `verified == 1`. It requires that the SHA-256 of the presented public key match `OperatorNodeIdentity.mldsa44_pk_hash` at the client's slot, honoring the rotation window used for bond slashing. It requires the W root to match `ModelRecord.w_mat_root`, directly or by a `ModelManifest` path. In the recorded measurement signing took `2.66 ms`. The public key and signature together are `3,732 B`.
+
+#figure(
+  sequence-ladder(
+    (
+      ("Thin client", "0 B weights", rgb("#eef4fa")),
+      ("RAA PIR server", "untrusted", rgb("#fdf8f2")),
+      ("Chain", "records, identities", rgb("#f3f7ee")),
+      ("Worker", "public PTQ1_0", rgb("#fcf6f6")),
+    ),
+    (
+      ("msg", 0, 2, "fetch model record + registrar identity", "W root, ML-DSA-44 key pin, slot"),
+      ("msg", 1, 0, "attestation (DRGRAA02)", "ML-DSA-44 over sketch root"),
+      ("note", 0, "pin, rotation window, sig: 0.063 ms"),
+      ("msg", 0, 1, "PIR query: t secret indices", "single-use RLWE session"),
+      ("msg", 1, 0, "probe records + paths", "checked vs sketch root"),
+      ("note", 0, "probe = sum of alpha_s * record_s"),
+      ("msg", 0, 3, "masked rows B_in + ksk", "StreamReinsPIRe query"),
+      ("msg", 3, 0, "b*, y_root, signed receipt", "scan retained for opening"),
+      ("note", 0, "check rho . b* before decryption"),
+      ("msg", 0, 3, "optional tab tick", "retire on failure and retain evidence"),
+    ),
+    col-spacing: 3.85,
+    row-step: 0.86,
+  ),
+  kind: image,
+  supplement: [Figure],
+  caption: [A possible thin-client exchange with a registrar-attested database. The probe is assembled from privately retrieved RAA-coded records whose root the registrar attests under a pinned `ML-DSA-44` key, with the choice of linear functional private under the PIR assumptions.],
+) <fig-raa-pir>
+
+The registrar's signature binds the advertised roots and identities. Correct derivation of the database from the named weights still depends on the registrar. PIR hides the selected records under its encryption assumptions. The measured 0.063 ms covers the signature check alone.
+
+A separate `DRGTAB01` service can release PayWord ticks per checked query. `Dispute58` distinguishes a wrong scan $Y=B W$ from a wrong correction $b^*-Y^top=H kappa$. A challenge needs attributable evidence and the relevant matrix commitments. The signed fault in the grouped Pool5 experiment stopped further payments locally. It did not invoke a court or demonstrate a slash. The deployment and evidence requirements differ across the entry points in `docs/notes/inference-protocol-paths.md`.
+
+#spec-card(
+  "Registrar-attested RAA sketch",
+  tag: "RaaSketchAttestation / DRGRAA02",
+  purpose: [Bind a single-server PIR database of RAA-coded probe images to the weights committed on chain, so a weightless client can assemble a secret verification sketch.],
+  inputs: [`ModelRecord` (`registrar`, `w_mat_root`), registrar `OperatorNodeIdentity` (`mldsa44_pk_hash`, rotation window, `verified`), client slot, packed layer digest, `raa_sketch_root`, `ML-DSA-44` public key (`1312 B`) and signature (`2420 B`).],
+  outputs: [An accepted root against which every PIR record's Merkle path is checked; a `SketchBank` MACed under the client's key.],
+  law: [Operator equals registrar; pin matches at the slot; the W root is proven against `w_mat_root` directly or by manifest path; the signed message binds program, model, registrar, matrix, dimensions and both roots.],
+  refusals: [Wrong program, model, layer, RAA root or W root; flipped signature byte; unpinned or swapped key; another registrar's signature or identity; `verified = 0`; a rotated-out key after its window.],
+  proof: [hfhss/lean/Hfhss/StreamReinsPire.lean (direct relation soundness, decryption-key-independent verdict, conditional reaction-oracle reduction) · StreamReinsPireGame.lean (two-key game)],
+)
+
+== Distributing a product with Dragon’s Breath
 
 === What breaks first
 
@@ -26,13 +190,13 @@ Splitting the *inner* dimension $K$ instead, so that each device holds a slice o
 
 Waiting for every device makes the whole product as slow as the slowest phone, and a single device that returns garbage poisons the result undetectably.
 
-`Dragon's Breath` addresses each failure on its own axis. All arithmetic is over the Mersenne field $FF_p$ with $p = 2^(31) - 1$ (`M31`), so results are exact integers. The wire protocol `DRGBRTH1` has three steps: *spray* turns private rows into masked droplets, *catalyze* is a device multiplying a droplet by a public weight strip, and *ignite* is the client filtering, decoding and unmasking.
+`Dragon's Breath` addresses each failure on its own axis. The Mersenne field $FF_p$ with $p = 2^(31) - 1$ (`M31`) gives exact residues. Recovering integer outputs requires range bounds. In the `DRGBRTH1` protocol the client first turns private rows into masked droplets (*spray*). Each device multiplies a droplet by a public weight strip (*catalyze*). The client filters, decodes and unmasks the products (*ignite*).
 
-=== The row axis: a ramp, a fountain and a noise floor
+=== Protecting input rows with a ramp and a fountain
 
 $X$ is cut into $k$ row blocks $X_1, ..., X_k$, and the client draws $T$ uniform mask blocks $R_1, ..., R_T$. Droplet $m$ is
 $ q_m = sum_j a_(m j) X_j + sum_(t) c_(m t) R_t + G e_m. $
-The data coefficients $a_m$ are systematic for $m < k$ and afterwards a robust-soliton LT draw, so the code is rateless: any identifier below $2^(31) - T - 1$ names a valid droplet, and the client can keep spraying until enough answers return. The mask coefficients form a Cauchy row, $c_(m t) = 1 / (beta_m - t)$ with $beta_m = T + 1 + m$. Any $T$ rows of a Cauchy matrix are linearly independent, so any $T$ droplets are jointly uniform whatever $X$ is. That is Shannon secrecy, with no computational assumption. The last term is a Dual-LPN mask: $G$ comes from a public Repeat-Accumulate-Accumulate code and $e_m$ is sparse noise. It protects $X$ once a coalition holds *more* than $T$ droplets, at which point the ramp alone would be solvable.
+The data coefficients $a_m$ are systematic for $m < k$ and afterwards a robust-soliton LT draw, so the code is rateless: any identifier below $2^(31) - T - 1$ names a valid droplet, and the client can keep spraying until enough answers return. The mask coefficients form a Cauchy row, $c_(m t) = 1 / (beta_m - t)$ with $beta_m = T + 1 + m$. Any $T$ rows of a Cauchy matrix are linearly independent, so any $T$ droplets are jointly uniform whatever $X$ is. That is Shannon secrecy, with no computational assumption. The last term is a Dual-LPN mask: $G$ comes from a public Repeat-Accumulate-Accumulate code and $e_m$ is sparse noise. For coalitions that see more than $T$ droplets, protection beyond the ramp guarantee depends on the hardness of the resulting noisy problem.
 
 The device computes $q_m W$, one plain matrix product. The client never computes $R_t W$. Those products are simply further unknowns of the decoding system, which is why ignition needs $k + T$ independent droplets rather than $k$. Ignition subtracts the noise contribution $e_m^top H W$ using a precomputed hint $H W = G^top W$, peels the sparse LT rows with inactivation, and solves the dense remainder by Gaussian elimination.
 
@@ -52,7 +216,7 @@ The device computes $q_m W$, one plain matrix product. The client never computes
 
 The LPN floor is sized by an information-set-decoding cost model. At inner dimension 576 and code length 2304, the default `Everyday80` preset uses noise weight 73, which the README's Prange table credits with 80.9 bits post-quantum and 141.6 classical. `Standard128` uses weight 116, for 128.2 and 236.0 bits. Tests check that one weight lower misses the target at inner dimensions 576, 1536 and 4096. The repository is explicit about what this rests on. LPN hardness is an assumption, the model covers Prange only, and the RAA minimum distance (lightest word found: 2297, against a Gilbert–Varshamov floor of 1664) is a measured upper bound, not a proof.
 
-=== The column axis: a Reed–Solomon strip fountain
+=== Coding the output columns
 
 $W$ is cut along its output columns into $B$ strips $W_0, ..., W_(B-1)$. The device assigned task point $a$ holds one coded strip
 $ C_a = sum_(s=0)^(B-1) a^s W_s $
@@ -117,19 +281,27 @@ and answers $q C_a$. For each output column, the answers across tasks are evalua
   caption: [The two axes of `Dragon's Breath`. Rows carry privacy (Cauchy ramp, LT droplets, LPN noise); columns carry memory, bandwidth and fault tolerance (Reed–Solomon strip fountain). Each droplet goes to every strip task, and the client decodes each droplet's row of answers before checking and igniting.],
 ) <fig-dragons-grid>
 
-=== Filtering, blame and the court
+=== Checking a returned strip
 
-Before a decoded response reaches the peeler, the `Sieve` runs a spark check. It holds secret Freivalds probes $r_p$ and, for each issued droplet, the probe images $q_m r_p$. A response $y$ passes if $y r_p = q_m (W r_p)$ for every probe, and a wrong response passes with probability about $p^(-"probes")$ against a device that does not know the probes. The `Sieve` never touches the ramp, the masks or the noise, so a failing response is discarded before any decoder state is read. (The README describes this check as "secret-free", meaning it is free of the *mask* secrets; the probes themselves are private. It also quotes about 3 µs per check on a $576 times 1536$ weight; no benchmark in the tree backs that figure.) For deployments that want no long-lived secret at all, `SprayEngine` offers a second mode: fresh per-query Freivalds probes derived by Fiat–Shamir *after* the devices commit, with a four-challenge cross-strip Lagrange check. `postcommit_freivalds_k_probe_exact_cheat_rate` proves that a wrong committed output survives $k$ post-commit probes with probability exactly $abs(FF)^(-k)$.
+Before a decoded response reaches the peeler, the `Sieve` runs a spark check. It holds secret Freivalds probes $r_p$ and, for each issued droplet, the probe images $q_m (W r_p)$. A response $y$ passes if $y r_p = q_m (W r_p)$ for every probe, and a wrong response passes with probability about $p^(-"probes")$ against a device that does not know the probes. The `Sieve` never touches the ramp, the masks or the noise, so a failing response is discarded before any decoder state is read. The probes stay private even though the check needs no mask secrets. A second mode in `SprayEngine` derives fresh per-query Freivalds probes by Fiat–Shamir after the devices commit and uses a four-challenge cross-strip Lagrange check. `postcommit_freivalds_k_probe_exact_cheat_rate` proves that a wrong committed output survives $k$ post-commit probes with probability exactly $abs(FF)^(-k)$.
 
-When decoding flags an entry that also fails `verify_against_strip` against the public strip, the client emits a `SlashCert` with fields `strips`, `max_errors`, `context`, `column`, `accused_task` and `responses`. It is the input to a single-column claim in the on-chain `PTJ1` court, and responses are `Ed448`-signed so a device cannot disown its answer. `slash_cert_sound` is the standard unique-decoding statement behind it: when $k + T + 2 e <= n$, the decoded codeword equals the true one, so a flagged position really disagrees.
+When decoding flags an entry that also fails `verify_against_strip` against the public strip, the client emits a `SlashCert` with fields `strips`, `max_errors`, `context`, `column`, `accused_task` and `responses`. Signed responses identify the signers. The decoding argument in `slash_cert_sound` requires the appropriate distance bound for its code. For the strip polynomial above that means $n >= B + 2e$ received evaluations with at most $e$ errors. The older `PTJ1` court is retired. This certificate by itself gives no penalty on the buyer's Pool5 lease.
 
 #counterexample-box(
   "Where the guarantees stop",
-  [Three mechanized or tested failures bound the design. If one observer receives *all* droplets of a call, $k + T$ evaluations determine $X$ and every mask, which is why the engine refuses any assignment where an observer would read more than `ramp_t` droplets of one ramp. If the Freivalds challenge is known before devices commit, a single device forges with any $delta$ satisfying $chevron.l gamma, delta chevron.r = 0$ for the known challenge $gamma$. And with more colluding liars than the decoding radius, the decoder can miscorrect and blame *honest* devices (test `over_radius_miscorrection_blames_honest_workers`), so the blame guarantee holds only within $e$.],
+  [Three mechanized or tested failures bound the design. In a noiseless ramp, $k + T$ linearly independent observations determine $X$ and every ramp mask, which is why the engine refuses any assignment where an observer would read more than `ramp_t` droplets of one ramp. If the Freivalds challenge is known before devices commit, a single device forges with any $delta$ satisfying $chevron.l gamma, delta chevron.r = 0$ for the known challenge $gamma$. And with more colluding liars than the decoding radius, the decoder can miscorrect and blame *honest* devices (test `over_radius_miscorrection_blames_honest_workers`), so the blame guarantee holds only within $e$.],
   src: "dragons-breath/lean/DragonsBreath/CauchyRampAndFloors.lean (broadcast and pre-commit refuters)",
 )
 
-=== What it runs, and what it costs
+=== A public proof of the decoded aggregate
+
+In `dragons-breath-condenser/tests/proved_projection.rs`, six local TCP workers compute a synthetic $24 times 16$ integer up projection. The host uses the decoded values as its proof witness. Here write the public claim in column notation as $(y,x)=(A x,x)$. The echoed input lets the verifier check which vector was used. For challenge vectors $c,e$ the equality reduces to
+
+$ c^top y + e^top x = (A^top c + e)^top x. $
+
+The verifier checks the right side against the committed input. Before moving from `M31` to the proof field the bridge bounds each output by $sum_j abs(A_(i j)) max_t abs(X_(t j)) < 2^30$. Without that condition a perfectly valid field result could be lifted to the wrong integer. The test rejects a changed input, a different weight and even a fresh proof produced from an incorrect output. This `TestFast` example exposes the input publicly. It checks the aggregate product and leaves worker attribution, rescaling and further model operations outside the proof.
+
+=== What a larger fleet can run
 
 The condenser crate turns whole programs into sprayed contractions interleaved with barriers that rescale fixed-point accumulators (`RmsNorm`, `SiLU`, `GelU`, `Softmax`, `RoPE`, `Clip`, `SgdUpdate`), and a static bound check rejects any program whose accumulators could wrap modulo `M31`. The benchmark (`dragon_bench`, results in `dragons-breath/validation/results/dragons_breath_benchmarks.json`) simulates 48 devices with 25% stragglers and 10% Byzantine poisoners at `Everyday80`, `ramp_t = 2`:
 
@@ -146,9 +318,9 @@ The return-wire figure of $1.5 times$ is the modeled strip-mode profile at the 2
 
 Generation is where batching pays. A one-row query costs $T + 1$ droplets, while a batch of $K$ positions costs $K + T + 2$, so `speculative_sprayed_generate` drafts up to $K - 1$ tokens with a local n-gram drafter, sprays them as one causal batch, and keeps the longest agreeing prefix. The output is exactly greedy decoding. With 32 real worker processes (3 silent, 2 corrupting), one prompt took 6 sprayed rounds instead of 49 and caught 39,060 bad answers with no honest worker blamed; most of that gain came from batching the prompt. The same crate carries a `sparse_moe` combinator, which pads every expert to the same row count so workers see identical shapes. It also carries a `dead_drop` epoch board from which results are picked up by two-server DPF-XOR PIR or single-server `StreamReinsPIRe-PIR`, and a TEE triad that verifies AMD SEV-SNP, Intel TDX and AWS Nitro attestations and requires three distinct vendors before releasing a seed.
 
-== One key holder: a private adapter over a public model
+== A private adapter under one key
 
-=== Why not a council, and why not the whole model
+=== Separating the low-rank path
 
 Threshold protocols assume several independent operators who stay online through a session. For most users there is no such council: three untrusted machines run by strangers over a wide-area network are hard to find and slower still to coordinate. Fully homomorphic evaluation of a whole model on one server needs no council, but it is far too slow at current parameters. The cheaper observation is that, in a fine-tuned model, almost all the FLOPs belong to the public base weights and only a small low-rank adapter is private. The `hfhss` README puts the public share at 99.2% of FLOPs for rank-32 adapters on `PTQ1_0` bases. Encrypting only the adapter path shrinks the homomorphic work to $X A B$ with $A in ZZ^(K times r)$, $B in ZZ^(r times N)$ and $r = 32$.
 
@@ -311,7 +483,7 @@ Some programs must read memory at a secret address: an embedding row selected by
 
 A committee that computed on shares often has to prove something about the result: that every activation lies in range, or that a committed table satisfies a public linear constraint. The naive answer is to reconstruct the witness at one prover, which hands that prover everything the sharing protected. Running a hash-based prover generically inside MPC avoids reconstruction but pays for every hash as a circuit.
 
-=== coAkita71: linear commitments add up
+=== Adding linear commitments with coAkita71
 
 `coAkita71` (`dsig-lattice-pcs/src/co_akita71.rs`) works with the lattice PCS over $"Ring"_(71) = ZZ_(p_(61))[X] \/ Phi_(71)(X)$. Because $p_(61)$ has order 70 modulo 71, $Phi_(71)$ is irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-mlwe-msis>)[Appendix C] covers Ajtai commitments). An Ajtai commitment is linear, so $N$ principals ($2 <= N <= 256$, any threshold $1 <= t < N$, including dishonest majority) can each commit their share and add the commitments: $t_x = sum_i t_(x, i)$, with no hashing inside MPC. The output is one receipt under 64 KiB at `Standard128` that an ordinary single verifier checks; the tests assert that bound for live receipts up to 256 activations.
 
@@ -373,7 +545,7 @@ In a committee the leak has more routes. Summing per-seat boxes produces an Irwi
 
 To show $abs(w) <= "max_abs"$ for a shared $w$, `coAkita71` commits to 32 Boolean bits $b_i$ and public weights $W_i$ with $sum_i W_i = 2 dot "max_abs"$, then checks booleanity and $w = sum_i b_i W_i - "max_abs"$ (`signed_subset_range_gate_sound`, for $"max_abs" <= 2^(30)$). The weights are $1, 2, 4, ...$ up to the largest power that fits, then a remainder, then zeros, so every subset sum from 0 to the span is reachable and nothing beyond it is. For $"max_abs" = 5$ the span is 10 and the weights are $(1, 2, 4, 3, 0, ...)$. Their subset sums are exactly ${0, ..., 10}$, so $w$ ranges over $[-5, 5]$.
 
-=== coZoda: the same idea over a binary field
+=== Sharing binary field elements with coZoda
 
 `coZoda` (`dsig-binfield/src/cosnark_zoda.rs`) applies the pattern to the tensor ZODA commitment of Chapter 13. Seats hold XOR shares in $"GF"(2^(64))$. Reed–Solomon encoding and Merkle leaf preparation are linear over that field, and addition in characteristic 2 has no carries, so encoding commutes with sharing. The committee produces an ordinary `Qrom128` `TensorZodaPlan` or prefix `BinPcs` proof that a public verifier checks without knowing a committee existed. A `CoZodaStatement` fixes the plan, the evaluation point, the expected value and any linear constraints, and in hiding mode refuses constraints outside the data region. Before any commitment, a pre-opening gate checks a random combination of the witness relation and aborts with `InvalidWitnessRelation`, with pairwise 320-bit IT-MACs giving identifiable abort. Soundness does not depend on the committee behaving: the test `co_zoda_0ofn_colluding_committee_bypassing_precheck_rejected_by_verifier` has all seats skip the pre-check, and the public verifier still rejects. Zero knowledge holds against up to $N - 1$ colluding seats.
 

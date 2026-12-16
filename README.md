@@ -4,6 +4,8 @@ a messy winter workshop that definitely isn't Santa's
 
 # Dregg Winter Workshop
 
+[DreggOS Manual (PDF)](docs/manual/dregg-manual.pdf) · [Follow a stipend through the system](docs/manual/one-turn.md) · [Workshop handoff, December 15](docs/notes/workshop-2026-12-15.md)
+
 Unified R&D workshop for post-quantum custody, zero-knowledge spines, and confidential inference.
 
 Each flagship research repository lives in its own top-level directory with full Git commit history preserved (`git subtree`), wired together into a single Cargo workspace (`resolver = "3"`, 66 workspace member crates), plus deterministic standalone export tooling (`scripts/release_over_wall.py`) for over-the-wall per-repository releases.

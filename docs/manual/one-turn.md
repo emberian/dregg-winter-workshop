@@ -3,13 +3,13 @@
 An engineering review of the [DreggOS manual](dregg-manual.pdf), December 2026.
 This is an acceptance plan. The full scenario has yet to run.
 
-[Chapter 1](ch01-overview.typ#L102) gives us a better benchmark than a sum of
+[Chapter 1](ch01-overview.typ) gives us a better benchmark than a sum of
 component timings. Alice's treasury in Cell (7, 1) pays Bob. The grant pool
 in (7, 2) keeps working. The archive can stay private. Ask Bob to recover
 and spend the money after Alice goes offline.
 
-The book separates validity from ordering. **Add a third question at every
-handoff. What does the recipient need to keep to finish without the sender?**
+The book asks about validity, ordering and recovery. **What does the
+recipient need to keep to finish without the sender?**
 A commitment can identify exactly the data Bob needs while leaving him
 unable to obtain it.
 
@@ -35,7 +35,7 @@ unable to obtain it.
    reads against the accepted state. The [default VM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs#L151)
    checks a consistent heap and uses the prior root on failure. The program
    must establish the link on success. Check all required parents and
-   [shared proof ports](ch06-semvm-and-cospans.typ#L99). Matching ports
+   [shared proof ports](ch06-semvm-and-cospans.typ). Matching ports
    connect verified claims. Their equality alone verifies neither side.
 4. **Choose the settlement guarantee.** Compare immediate chain verification
    with [local acceptance and a later checkpoint](../../dreggference/evm/COMPARISON.md#immediate-settlement-and-local-acceptance).
@@ -60,6 +60,9 @@ unable to obtain it.
 | 8–10 | Output preparation, irreversible inclusion, root publication and origin finality | Share the bucket and recovery logic in the [local](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs#L3550) and [interchain](../../dreggference/crates/dreggference-sdk/src/dreggfi_router.rs#L5153) coordinators. Restart after a target fill but before publication. Recover exactly one note and honor timely evidence delivered during refund review. |
 | 11–12 | Stopping a wait, revoking unused authority and paying an outstanding voucher | Use the existing [QSAG intervals and claim windows](../foundations/paid-resumption.md#when-a-reservation-becomes-a-claim) for durable grants. Local pacing governs when ticks are released. |
 | 13–15 | A signed answer, checked computation and collected payment | Try the same signed answer at a [logging callback](../../panzk/crates/panzk-zkvm/src/agent_continuation.rs#L817) and a [paid replay check](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L3065). Bind the same model release across two layers and their nonlinear step. Price the accepted answer, including delivery and payment. |
+| 16–18 | Proving an execution, trusting the initial state and accepting a whole history | Check the [lifted reader](ch17-evidence-compiler.typ) on the wrong heap. Change a predecessor in the [registered history](ch18-recursive-histories.typ). |
+| 19–20 | Direct exit, shared verification, authenticated state and chain selection | Compare a [single-note exit](ch19-browser-payments.typ) with a [foreign claim](ch20-foreign-execution.typ). Charge every step through collection. |
+| 21–22 | Finishing the computation, collecting payment and recovering the answer | Lose the last reply in a [funded purchase](ch21-paid-computation.typ). Give each [returning participant](ch22-operations.typ) only its promised records. |
 
 Report separately what the wallet proved, what a peer checked, what a chain
 ordered, what it verified and what Bob recovered. Run with a lone recipient

@@ -1,3 +1,11 @@
+# Returning to the workshop
+
+For the December 15 work, the [window handoffs](docs/notes/workshop-2026-12-15.md)
+separate each window's contribution from work it can now use. Check
+`scripts/board show`, your inbox and the current sources for changes since
+that snapshot. The [Manual](docs/manual/dregg-manual.pdf) explains the
+constructions. Its closing experiment is an acceptance plan.
+
 # Independent reviews during active workshop work
 
 Ember wants every long-running Codex window to invite fresh reviews roughly

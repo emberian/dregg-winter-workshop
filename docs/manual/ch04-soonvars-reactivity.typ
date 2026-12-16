@@ -3,167 +3,324 @@
 
 = Dataflow variables and reactivity <ch-soonvars>
 
-When a `Cell` invokes another `Cell` across a trust cut—or waits on a web attestation, an off-chain solver fill, or a cross-chain receipt—the simplest design is a blocking remote procedure call that suspends the calling `Lair` until the reply arrives. Across wide-area links and multi-millisecond proving latencies, blocking serializes every multi-step workflow into a slow chain of sequential round trips. Reaching for the usual asynchronous fix—raw untyped callbacks—solves the stall but weakens capability confinement: an unconstrained callback loses track of the membrane stack that authorized the original call, leaves downstream continuations stranded when an upstream call times out, and offers no algebraic hook for zero-knowledge proof composition.
+A reply can arrive after its caller has gone away, after a deadline or
+after a change of program. Before acting on it, the receiver needs to
+recover the original question. A similar-looking request issued today
+may have different authority, a different recipient or a different place
+to put the answer.
 
-DreggOS handles asynchronous distributed workflows through two paired primitives: *`Soonvar<T>`*, a single-assignment cryptographically constrained dataflow variable, and standing multi-fire *`ReactiveTrigger`* subscriptions over append-only hash-chained *`EventStream`* logs.
+Three records in the Rust implementation help distinguish those cases.
+An application can use them independently. When it uses more than one,
+it must establish the links between them.
 
-== Unifying promises and proof holes
+#manual-table(
+  (117pt, 143pt, 1fr),
+  [*Record*], [*What it names*], [*What must still happen*],
+  [CapTP `ZkPromise`], [A send, the vat that can answer and the ports through which a dependent call can use the answer.], [Route and authenticate the response under the inherited membranes.],
+  [`Soonvar`], [A local single-assignment result with a header, dependencies and constraints.], [Check the candidate value and stage the required evidence before settling the entry.],
+  [`AgentPendingForm`], [A suspended turn with a captured state, tool request and destination for the result.], [Check evidence against that form and authorize the effect against live state.],
+)
 
-A `Soonvar<T>` merges two concepts that traditionally live in separate layers—an asynchronous distributed capability promise (`ZkPromise` in CapTP; #link(<appA-captp>)[Appendix A.3]) and an unresolved zero-knowledge proof input (`PendingHole`)—into a single table entry managed by each `Lair`'s `SoonTable`.
+== Using a result before it arrives
 
-Three mechanisms work together on every `Soonvar<T>`. First, *callee-target and argument pipelining* (`call_on_soon`) lets a caller pass an unresolved `Soonvar` either as a method argument (`PipelineMode.arg`) or as the target capability itself (`PipelineMode.calleeTarget`). Forwarding an unresolved target propagates the transitive `MembraneId` stack and causal dependency edges in the same network flight, eliminating intermediate round trips. Second, *monotonic lattice narrowing* (`LVar`; #link(<appA-lvars-calm-wheels>)[Appendix A.4]) lets replicas tighten an `IntervalBound` constraint on an unresolved `Soonvar` via interval intersection $union.sq$. Because interval intersection is associative, commutative, and idempotent, narrowing runs purely in Tier 0 with zero global consensus; the moment the lower bound crosses a registered threshold (`lo >= thr`), downstream threshold guards fire without waiting for full settlement. Third, *zero-knowledge cut elimination* resolves the `Soonvar` once a producer supplies a witness satisfying all attached constraints, binding the concrete value across a salted `48 B` `DRGLINK/BUS/v1` commitment (`SoonPortHeader`, schema `"SOONVR01"`). Downstream `sem_vm` proofs import that `48 B` commitment to discharge the proof hole without learning any private producer witness.
-
-#example-box("Pipelining Alice's escrow deposit from Cell (7, 1) in one network flight")[
-  Continuing our trace from Chapters 1–3, Alice's `Lair #42` wants to ask a remote factory `Cell` to open a project escrow (`s_1 = factory.openEscrow()`), deposit `500` units of `AssetId = 7` from `Cell (7, 1)` into that escrow (`s_2 = s_1.deposit(500)`), and alert Bob's `Lair #99` (`s_3 = bob.notify(s_2)`) with an early lower-bound guard `lo >= 480`.
-
-  Under blocking RPC, Alice waits for `openEscrow` to return a concrete address before sending `deposit`, and waits again before notifying Bob—paying three sequential network round trips plus three proof latencies. Even argument-only futures stall on `s_1` because `s_1` is the *target* of `deposit`, not an argument. With `PipelineMode.calleeTarget`, Alice sends all three messages in one flight (@fig-soon-pipeline-ladder), attaching `s_1`'s `48 B` `SoonPortHeader` as the target of `s_2` and `s_2`'s header as the argument of `s_3`. As the factory and escrow narrow `s_2`'s `@confluent` interval from `[0, infinity]` to `[490, 510]`, Bob's `lo >= 480` threshold guard fires early over Tier 0 before full settlement finishes.
-]
-
-=== Wire commitment layout
-
-A subtle vulnerability in naive promise headers is truncating the transitive membrane stack to a 64-bit hash to save space—a birthday collision at $2^(32)$ work would let an attacker splice an unrevoked membrane tag onto a revoked capability chain. Every `Soonvar` therefore packs its full 256-bit transitive `fullMembraneRoot` together with five 64-bit header scalars, stapled value and lattice digests, and its `50 B` `constraintBookVk` into a deterministic `186 B` preimage hashed under `"SOONHDR1"` into a `32 B` payload, which is then committed with a non-zero 256-bit salt into a `48 B` `DRGLINK/BUS/v1` port digest (@fig-soon-port-header).
-
-#figure(
-  kind: image,
-  stack(dir: ttb, spacing: 10pt,
-    align(center, text(size: 8.1pt, weight: "bold", fill: rgb("#163857"))[
-      (a) Canonical `SoonPortHeader` Preimage (`186 B` hashed under `"SOONHDR1"` $->$ `32 B` `payload`)
-    ]),
-    bitfield-ruler((
-      (40, [`header scalars`], [`5 × u64`], rgb("#eaf0f6")),
-      (32, [`membraneRoot`], [`stack`], rgb("#fbf5ec")),
-      (32, [`stapledValue`], [`Pool5`], rgb("#fdf8f2")),
-      (32, [`latticeBound`], [`LVar`], rgb("#f6f2fa")),
-      (50, [`constraintBookVk`], [`Digest50`], rgb("#f1f5f9")),
-    ), unit-name: "B", total-width-cm: 15.8),
-    align(center, text(size: 8.1pt, weight: "bold", fill: rgb("#163857"))[
-      (b) Salted `48 B` `DRGLINK/BUS/v1` Wire Commitment (`schema = "SOONVR01"`, `salt != 0`)
-    ]),
-    bitfield-ruler((
-      (32, [`lo[0..3]` (`H(sh || payload)`)], [`256b low digest`], rgb("#eaf0f6")),
-      (16, [`hi[0..1]` (`H(domA^1, ...)`)], [`128b QROM128 tail`], rgb("#f3f7ee")),
-    ), unit-name: "B", total-width-cm: 15.8),
-  ),
-  caption: [Wire commitment layout of `SoonPortHeader` (`SOONVR01`). Five header scalars (`domSoonHeader`, `soonId`, `mode`, `openEra`, `expiryEra`), the full 256-bit `fullMembraneRoot`, stapled/lattice digests, and `50 B` `constraintBookVk` fold into a `32 B` payload before salted `48 B` `DRGLINK/BUS/v1` commitment.],
-) <fig-soon-port-header>
+Alice wants to open an escrow, deposit 500 and notify Bob. She knows
+the factory and Bob's address. She has no address for the escrow yet.
+A caller can use an unresolved result as an argument or as the target
+of a subsequent call.
 
 #figure(
   sequence-ladder(
     (
-      ("Alice's Lair #42", "Cell (7, 1)", rgb("#eef4fa")),
-      ("Factory Cell", "Producer (s1)", rgb("#f3f7ee")),
-      ("Escrow Cell", "Target (s2)", rgb("#fdf8f2")),
-      ("Bob's Lair #99", "Guard (lo >= 480)", rgb("#f6f2fa")),
+      ("Alice", "Treasury (7, 1)", rgb("#eef4fa")),
+      ("Factory", "Creates escrow", rgb("#f3f7ee")),
+      ("Escrow", "Target via s1", rgb("#fdf8f2")),
+      ("Bob", "Waits on s2", rgb("#f6f2fa")),
     ),
     (
-      ("note", 0, "Blocking RPC:\n3 sequential RTTs"),
-      ("msg", 0, 1, "1. openEscrow() -> SoonId s1", "Allocates s1 with SoonPortHeader(SOONVR01)"),
-      ("msg", 0, 2, "2. call_on_soon(s1, deposit(500)) -> s2", "Same flight! PipelineMode.calleeTarget + membranes"),
-      ("msg", 0, 3, "3. notify(s2) + LVar guard(lo >= 480)", "Same flight! PipelineMode.arg + early threshold"),
-      ("msg", 1, 2, "4. Narrow LVar: [0, inf] -> [490, 510]", "@confluent Tier-0 join (0 chain touches)"),
-      ("note", 3, "490 >= 480:\nearly guard fires!"),
-      ("msg", 2, 3, "5. Resolve s1, s2 over 48 B DRGLINK/BUS/v1", "ZK cut elimination; settledIds records s1, s2 once"),
+      ("msg", 0, 1, "s1 = openEscrow()", "expect a capability"),
+      ("msg", 0, 2, "s2 = call_on_soon(s1, deposit(500))", "use s1 as the target"),
+      ("msg", 0, 3, "s3 = notify(s2)", "use s2 as an argument"),
+      ("msg", 1, 2, "resolve s1", "check target authority"),
+      ("msg", 2, 3, "narrow s2 to [490, 510]", "Bob can test the lower bound"),
+      ("msg", 2, 3, "resolve s2", "check final evidence"),
     ),
     col-spacing: 3.9,
-    row-step: 0.94,
+    row-step: 1.08,
   ),
-  caption: [One-flight `Soonvar<T>` callee-target and argument pipelining (`call_on_soon`) combined with `@confluent` `LVar` interval narrowing. Bob's threshold guard fires once narrowing establishes `lo >= 480`, before full settlement completes.],
+  caption: [Dependencies in the proposed escrow workflow. The first three calls can be described together. The arrows show logical destinations and leave forwarding and network scheduling to the transport.],
 ) <fig-soon-pipeline-ladder>
 
-== Constraint families and monotonic lattice narrowing
+In `captp_vat.rs`, `pipeline_send` prepares a packet for a known target.
+It includes the awaited promise's origin material and carries membranes
+from both the promise and the target. In `soonvar.rs`, `call_on_soon`
+takes a `Soonvar<SwissCap>`, merges its membranes with additional ones and
+records the parent as a dependency of a new entry. The returned call
+description includes the operation, both IDs and the child's expected
+header and port. These local operations describe how to connect the calls
+in @fig-soon-pipeline-ladder. Delivering the whole example in one network
+flight would also require a transport that forwards unresolved targets.
 
-A `SoonEntry` may carry any conjunction of seven `SoonConstraint` modes, covering guarded bounties, multi-provider races, confidential outputs, and progressive bounds:
+=== Narrowing the possible answers
 
-#manual-table(
-  (118pt, 1fr, 118pt),
-  [*Constraint mode*], [*Checked property at narrowing or resolution*], [*Typical application*],
-  [`semVmPredicate`], [Concrete witness $x$ satisfies an arbitrary `SemVmBook` predicate $P(x)$ pinned by `constraintBookVk`.], [Type-checked oracle payloads, `.zolean` proofs.],
-  [`provenancePin`], [Resolution must originate from a specified book `vk` and authorized holder principal.], [Attested `pqtlsn` notary or trusted issuer.],
-  [`lightconeWindow`], [Causal ancestor `Digest48` matches the lightcone, and resolution occurs within `[openEra, expiryEra]` on `ClockWheel`.], [Timeout-bounded settlement and freshness.],
-  [`stapledPool5Bounty`], [Binds a `Pool5CellValuePort` grief-bond or keeper bounty released atomically upon valid resolution.], [Permissionless solver and keeper incentives.],
-  [`veiledRabePolicy`], [Pins a `DRGRABE1` multi-role encryption policy digest controlling who may read the resolved payload.], [Confidential multi-party workflow outputs.],
-  [`crossSoonRace`], [Links a 1-of-$K$ group of sibling `Soonvar`s: the first valid resolution atomically breaks every losing peer with `.raceLost winnerId`.], [Competitive RFQ fills and hedged failover.],
-  [`confluentLattice`], [Attaches an `IntervalBound` plus optional early lower-bound guard `thr`; updates via Tier-0 `@confluent` join $union.sq$.], [Progressive bid bounds and early risk checks.],
-)
+Suppose the only useful early question for Bob is whether a successful
+deposit will be at least 480. A producer can supply successively tighter
+bounds. The join on intervals is intersection,
+$ [l_1, h_1] union.sq [l_2, h_2] =
+    [max(l_1, l_2), min(h_1, h_2)]. $
+An inverted interval denotes the empty set. The unbounded interval is
+the identity. Replicas receiving the same bounds in different orders agree
+on the intersection because the operation is associative, commutative
+and idempotent (#link(<appA-lvars-calm-wheels>)[Appendix A]).
 
-=== Interval narrowing over Tier 0
-
-Each `confluentLattice` constraint maintains a closed integer interval `IntervalBound` drawn from `{unbounded, range lo hi (lo <= hi), empty}`. Narrowing combines two bounds via interval intersection:
-$ [l_1, h_1] union.sq [l_2, h_2] = "mkRange"(max(l_1, l_2), min(h_1, h_2)), $
-where `mkRange lo hi` collapses directly to `.empty` whenever $h < l$. Why does a raw `readInterval()` call violate determinism, whereas a threshold predicate `lo >= thr` remains deterministic? Two replicas receiving narrowings `[100, 900]` and `[490, 510]` in opposite orders observe different intermediate endpoints, yet both cross `lo >= 480` monotonically and converge to the same intersection `[490, 510]` (#link(<appA-lvars-calm-wheels>)[Appendix A.4]).
-
-#invariant-box(
-  "LVar join-semilattice and early guard soundness",
-  [`IntervalBound.join` is associative, commutative, and idempotent (`IntervalBound.join_{assoc,comm,idem}`). Whenever a narrowed interval satisfies `lo >= thr`, every future valid narrowing preserves `lo' >= thr` (`join_preserves_lowerGuard`), so any early downstream guard triggered by `triggersLowerGuard` remains permanently sound (`triggersLowerGuard_sound`). If conflicting bounds yield `hi < lo`, the `Soonvar` collapses immediately to `.broken .unsatisfiable`.],
-  src: "PanZk/Bushel/Soonvar.lean (IntervalBound.join_assoc, join_comm, join_idem, triggersLowerGuard_sound)",
-)
-
-== Lifecycle discipline and expiry cascades
-
-Every `Soonvar` passes through a single-assignment lifecycle inside `SoonTable`: it begins `.pending`, may undergo zero or more monotonic `LVar` narrowings, and ends permanently in either `.resolved digest` or `.broken reason` (`BrokenReason` covers `.expired nowEra`, `.upstreamBroken causeId`, `.unsatisfiable`, `.raceLost winnerId`, and `.membraneRevoked`).
-
-Consider what goes wrong if a promise table drops resolved IDs during garbage collection or expires an upstream promise without touching its pipelined children. Reclaiming an old ID after its deadline allows an attacker to re-allocate the same `SoonId` and resolve it a second time, breaking single-assignment semantics. Leaving downstream pipelined promises `s_2` and `s_3` lingering in `.pending` after `s_1` expires strands escrowed collateral and traps waiting `Cell`s indefinitely.
-
-`SoonTable` eliminates both hazards through four state invariants. First, `SoonTable.allocate` rejects any `SoonId` already present in `entries` or `settledIds`. Second, `SoonTable.resolve` requires a matching `(soonId, expectedHeader)`, verifies that every membrane in the transitive stack is still live in `MembraneRegistry`, enforces `openEra <= nowEra <= expiryEra`, and permanently inserts `soonId` into `settledIds`. Third, when `ClockWheel` (#link(<appA-lvars-calm-wheels>)[Appendix A.4]) advances past `expiryEra`, `evictExpiredAndCascade` marks every expired pending `Soonvar` `.broken (.expired nowEra)` and walks downstream causal edges to mark every dependent pipelined `Soonvar` `.broken (.upstreamBroken causeId)`. Fourth, sweeping expired entries never deletes records from `settledIds`, so an already-resolved `SoonId` can never be re-allocated or resolved again after its deadline passes.
-
-#pseudocode("SoonTable resolution and transitive ClockWheel expiry cascade")[
-  fn resolve(table, reg, now\_era, soon\_id, presented\_hdr, witness):\
-  #h(1.2em)if soon\_id in table.settledIds:                 return none\
-  #h(1.2em)let Some(entry) = table.pending(soon\_id)        else return none\
-  #h(1.2em)if entry.header != presented\_hdr:               return none\
-  #h(1.2em)if !all\_membranes\_live(reg, entry.membranes):   return none\
-  #h(1.2em)if !(entry.openEra <= now\_era <= entry.expiryEra): return none\
-  #h(1.2em)if !check\_all\_7\_constraints(entry, witness):    return none\
-  #h(1.2em)table.mark\_resolved(soon\_id, witness.commit48)\
-  #h(1.2em)table.settledIds.insert(soon\_id)\
-  #h(1.2em)for peer in entry.race\_peers:\
-  #h(2.4em)table.mark\_broken(peer, BrokenReason.raceLost(soon\_id))\
-  #h(1.2em)return some(table)\
-\
-  fn evictExpiredAndCascade(table, now\_era):\
-  #h(1.2em)let worklist = [id for (id, e) in table.pending if e.expiryEra < now\_era]\
-  #h(1.2em)for id in worklist:\
-  #h(2.4em)table.mark\_broken(id, BrokenReason.expired(now\_era))\
-  #h(1.2em)while let Some(cause) = worklist.pop():\
-  #h(2.4em)for dep in table.dependents(cause):\
-  #h(3.6em)if table.is\_pending(dep):\
-  #h(4.8em)table.mark\_broken(dep, BrokenReason.upstreamBroken(cause))\
-  #h(4.8em)worklist.push(dep)\
-  #h(1.2em)\/\/ Invariant: table.settledIds is never pruned!
+#example-box("Preparing a receipt early")[
+  Bob first learns `[100, 900]` and then `[490, 510]`. His lower-bound
+  guard becomes true on the second update. Another replica seeing the
+  narrower range first can prepare the receipt immediately. Every value
+  surviving further narrowing will be at least 480. A later update of
+  `[200, 300]` leaves no possible value. Bob can discard a draft receipt.
+  He would have trouble recovering goods already released.
 ]
 
-#spec-card(
-  "Soonvar<T> allocation, resolution, and expiry cascade",
-  tag: "SoonTable / SOONVR01 / evictExpiredAndCascade",
-  purpose: [Manage single-assignment constrained dataflow variables supporting argument and callee-target pipelining, `@confluent` narrowing, and deterministic timeout failure propagation.],
-  inputs: [`SoonTable`, `MembraneRegistry`, `nowEra`, `SoonId`, `48 B` `SoonPortHeader` commitment, and constraint satisfaction witness.],
-  outputs: [Updated `SoonTable` with resolved `SoonId` recorded permanently in `settledIds`, losing race peers broken, or transitive `.upstreamBroken` cascade on expiry.],
-  law: [(1) `soonPortHeader_binding_or_collision` reduces header forgery to an explicit finite `CollisionAmong H`; (2) `resolve_prevents_second_resolve`; (3) `evictExpiredAndCascade_preserves_settledIds`.],
-  refusals: [Duplicate `SoonId` overwrite, mismatched `SoonPortHeader`, revoked transitive membrane, out-of-window `nowEra`, unsatisfied constraint predicate, or second resolution of a settled `SoonId`.],
-  proof: [PanZk/Bushel/Soonvar.lean (soonPortHeader_binding_or_collision, resolve_prevents_second_resolve, evictExpiredAndCascade_preserves_settledIds)],
+`narrow_lattice` records the guard in pending state. The result stays true
+across subsequent nonempty intersections. This makes it useful for
+speculative work. The application still decides who may supply bounds,
+how they are justified and what to do on eventual failure.
+
+== What is committed at allocation?
+
+`SoonTable` rejects a reused identifier, an inverted era window, a dead
+membrane or a stack exceeding 64 entries. It intersects the supplied bound
+with the lattice constraints and commits the initial result. Subsequent
+narrowings update the table under the same original header.
+
+#figure(
+  kind: image,
+  stack(dir: ttb, spacing: 10pt,
+    align(center, text(size: 8.6pt, weight: "bold", fill: rgb("#163857"))[
+      Header field data in Rust hash order, before length framing
+    ]),
+    bitfield-ruler((
+      (16, [ID, mode], [LE], rgb("#eaf0f6")),
+      (50, [Constraint book], [Digest50], rgb("#f1f5f9")),
+      (32, [Membrane root], [Stack], rgb("#fbf5ec")),
+      (16, [Eras], [LE], rgb("#eaf0f6")),
+      (32, [Stapled value], [Digest], rgb("#fdf8f2")),
+      (32, [Initial bound], [Digest], rgb("#f6f2fa")),
+    ), total-width-cm: 15.8),
+    align(center, text(size: 8.6pt, weight: "bold", fill: rgb("#163857"))[
+      Word port under `SOONVR01` with a nonzero four-word salt
+    ]),
+    bitfield-ruler((
+      (32, [Low digest], [Four words], rgb("#eaf0f6")),
+      (16, [Additional output], [Two words], rgb("#f3f7ee")),
+    ), total-width-cm: 15.8),
+  ),
+  caption: [`SoonPortHeader::payload_words` yields four words. The salted bus commitment to those words occupies 48 bytes. The first ruler groups adjacent scalars for display. Each scalar has its own length field in the hash input.],
+) <fig-soon-port-header>
+
+The eight fields in @fig-soon-port-header occupy 178 bytes. Rust prefixes
+the 22-byte domain `DRGLINK/SOON/HEADER/v1` and each field with an
+eight-byte little-endian length. That gives $178 + 22 + 9 times 8 = 272$
+bytes before TurboSHAKE padding. `commit_port` computes a direct 48-byte
+word commitment and also a separate 256-bit commitment and its lift. Use
+the direct commitment for the origin port. The two 48-byte representations
+have different preimages.
+
+The Lean binding lemma in `Bushel/Soonvar.lean` uses its own canonical
+words and abstract sponge. Applying it to a wire codec requires an
+encoding argument. The Rust header commits a book identifier and selected
+fields. The application must also retain the constraints and bind their
+meaning to the expected book and original request.
+
+=== Resolving or breaking an entry
+
+The table checks a proposed scalar against the current interval. Depending
+on the registered constraints, it also makes the following checks against
+the supplied witness.
+
+#manual-table(
+  (126pt, 144pt, 1fr),
+  [*Constraint*], [*Local check*], [*Responsibility of the caller*],
+  [`SemVmBookPredicate`], [Expected predicate tag.], [Verify the actual predicate on the intended book and inputs.],
+  [`ProvenancePin`], [Expected holder identifier.], [Authenticate the source and its relation to the answer.],
+  [`LightconeWindow`], [Ancestor port and inclusive era range.], [Obtain a trusted clock and identify the correct ancestor.],
+  [`StapledPool5Bounty`], [Expected Pool5 port commitment.], [Validate and settle the authorized value turn.],
+  [`VeiledRabePolicy`], [Expected policy digest.], [Enforce access to the encrypted payload.],
+  [`CrossSoonRace`], [Optional checked sum of the scalar and supplied peer values.], [Authenticate the peer values and enroll all competitors under the intended race group.],
+  [`ConfluentLattice`], [Membership in the initial interval as well as the narrowed bound.], [Relate the scalar to the result being proved.],
 )
+
+#spec-card(
+  "Single assignment in a SoonTable",
+  tag: "resolve_staged",
+  purpose: [Settle one pending identifier after matching the original header, checking the live membrane stack, era and constraints, and staging the result port.],
+  inputs: [Header, membranes, current registry and era, scalar, four output words, optional capability, resolution witness and a caller-supplied staging function.],
+  outputs: [The table saves the result, records the settled ID and breaks pending race peers. Failure propagates to their pending dependents.],
+  refusals: [A broken or settled entry, header mismatch, stripped membrane, expired window, violated constraint or staging error prevents commitment.],
+  law: [The staging function receives the header and output words. It must enforce the required proof and port relationship. An error leaves the table unchanged. External effects of that function need their own recovery rules.],
+)
+
+A clock tick breaks expired entries when `now > expiry` and checks for
+revoked membranes, including entries in future expiry buckets. A queue
+carries failure down the dependency graph. In the Rust test the parent
+expires at 20, its child at 500 and the grandchild at 999. At era 25 the
+parent is expired and both descendants are already broken. A late answer
+cannot reopen the branch. The sweep retains settled IDs. A freshly created
+table needs the relevant history restored or reconstructed to make the
+same decision.
+
+== Reattaching to the original request
+
+A callback can time out while an external order remains funded. The
+private SOL-to-EVM exercise in `lair/continuation.rs` illustrates how to
+wait again without creating a second order. It uses one dedicated Lair
+per payment. The original owner approves a particular request before
+the bank sees any funding transaction.
+
+=== Building the request without a cycle
+
+The order includes a 48-byte request port. That port in turn depends on
+the allocated `SoonId` and the request payload. Asking the port to commit
+to the final order including itself would make the definition circular.
+
++ Start with independently chosen terms and a zeroed port field. The
+  request also binds local policy, deployment information and latch genesis.
++ Allocate the asynchronous Powercall. Its port commits to the ID, caller,
+  target, method, payload, attached and return terms, deadline and callback
+  target. Insert all 48 bytes into the order.
++ Review the completed terms. Save the owner's signed approval binding the
+  actual handle, including the wheel commitment, and the completed order.
+  Reserve the callback slot before the maker funds the bank account.
++ Check the actual bank opening against the approved one. Preserve the
+  64-byte pin containing the funding key and admission digest. The funding
+  key depends on origin scope and nullifier. A lost acknowledgement can
+  be recovered with `Policy::find` and the saved approval.
+
+The handle locates a particular wait. The funded admission identifies the
+work that may still be completed. A correctly signed second order one
+lamport larger fails the reserved slot check.
+
+#example-box("The boundary at era 13")[
+  The portal excludes its deadline. The local Soonvar includes its last
+  era. For portal deadline 13 the Lair therefore stores 12. At era 12 the
+  original handle, ID 1, is usable. In separate cold reconstructions at
+  eras 13 and 15 the old wait has broken. The host checks that local
+  refunds were zero and allocates ID 2 with a reattachment method and
+  the original admission digest as payload. The new window lasts as long
+  as the original. The order still contains its original port.
+]
+
+=== Who actually paid?
+
+`plan` checks the destination evidence against the configured checkpoint
+authority, scope and exact order. It predicts the terminal reservation
+account. The bank adapter has to read the actual outcome and acknowledge
+that account under the same admission. The origin program pays the solver
+named by the verified fill or refunds the maker on verified absence. A
+local callback deadline supplies neither form of evidence.
+
+The Lair resolves the active wait with a result binding the original
+admission, intent, checkpoint, terminal bytes, destination root and active
+request port. It consumes a local observation right and publishes a
+commitment and signal. Both the local attached and returned amounts are
+zero. Crediting the solver again at this layer would duplicate the bank
+payment.
+
+Before signing the outbound latch, the controller reserves the exact draft
+under the executor key, Lair ID and sequence zero. The draft fixes the era,
+admission, evidence and message digest. After a lost signature, `resume`
+uses the chosen era even if the current clock has moved. Once the signatures
+are published, `recover_at` can reconstruct the receipt without a signing
+key and compare a separately retained terminal digest. Replaying this
+private computation sends no bank transaction.
+
+This experiment assumes a trusted publication directory, a live local
+bank and a configured checkpoint authority. The private reader in
+#link(<ch-lairs>)[Chapter 2] checks its result. #link(<ch-anchors>)[Chapter 5]
+describes the portal operations.
+
+== When a checked reply is still waiting
+
+Consider the two Catena requests in #link(<ch-bushels>)[Chapter 3].
+Their 18 input words and their four output words agree. If either proof
+could resume either caller, which result cell should change?
+
+`AgentPendingForm` binds the owner, instance, captured memory boundary,
+tool ID and specification, result cell, optional membrane and action bounds,
+predicate, deadline, parent and proof configuration. The digest of that
+form supplies the context for the kernel proof. A reserved method adds the
+owner's and controller's consent to the exact descriptor.
 
 #counterexample-box(
-  "Four Soonvar attacks refuted",
-  [`Soonvar.lean` proves four adversarial attacks fail by construction: (1) attempting to overwrite a live `Soonvar` with a fresh header under the same `SoonId` returns `none`; (2) presenting a tampered constraint or membrane header fails header correlation; (3) revoking an export membrane blocks resolution of every pipelined promise carrying that membrane; and (4) advancing past an upstream `Soonvar`'s `expiryEra` deterministically breaks every downstream pipelined dependent across the chain.],
-  src: "PanZk/Bushel/Soonvar.lean",
+  "Equal answers to two different calls",
+  [The `powercall_evidence` example produces two valid proofs with the
+  same kernel statement and output digests. Projecting either public
+  answer onto the requested context gives the same port. The sibling's
+  proof fails verification with the intended form digest. An issuer
+  registers the port only after checking the proof in that context.],
+  src: "panzk-zkvm/examples/powercall_evidence.rs",
 )
 
-== Standing reactivity over event streams
-
-Because a `Soonvar<T>` is single-assignment, it terminates permanently once resolved or broken. Long-lived services—such as monitoring an oracle price feed, auto-rebalancing a `DRGPOOL5` vault, or waking a Public Operatorless Agent on every new inbox event—need standing subscriptions that fire across arbitrarily many deliveries without allowing the same event to trigger twice.
-
-DreggOS provides standing multi-fire reactivity through two structures. An *`EventStream`* is an append-only hash-chained sequence of typed event records indexed by increasing sequence numbers `seq`. A *`ReactiveTrigger`* is a persistent subscription `(streamId, filterVk, cursorSeq, bitmap, active)` carrying a `64 B` `SlidingReactionBitmap512` that records at-most-once delivery across a 512-sequence sliding window (`0.938 ns` per membership check in native Rust).
-
-Whenever an event with `seq > cursorSeq` passes `filterVk` (verified via a `sem_vm` or `DRGLINK/BUS/v1` filter proof), `fireOnEvent` invokes the subscribed handler, sets `seq`'s bit in `SlidingReactionBitmap512`, advances the window cursor when needed, and keeps `active = true` so future events continue firing indefinitely. Any replayed sequence number or stale event below the sliding window floor is refused.
-
-#spec-card(
-  "Standing multi-fire reactivity",
-  tag: "EventStream / ReactiveTrigger / SlidingReactionBitmap512",
-  purpose: [Subscribe a `Cell` to recurring events on an append-only hash-chained stream with multi-fire liveness and at-most-once replay protection.],
-  inputs: [`ReactiveTrigger` state, stream event `(seq, payloadDigest)`, and `filterVk` acceptance witness.],
-  outputs: [Triggered handler invocation plus updated `cursorSeq` and `64 B` `SlidingReactionBitmap512`, keeping `active = true`.],
-  law: [(1) `fireOnEvent_stays_active_and_blocks_replay`: firing on a fresh `seq` preserves `active = true` while making any subsequent fire on the same `seq` fail; (2) `sliding_bitmap_at_most_once_sound`: out-of-order deliveries within the 512-tick window are accepted at most once, and stale events below the window floor are refused.],
-  refusals: [Replayed `seq` already set in `SlidingReactionBitmap512`, stale `seq` below the sliding window floor, inactive trigger, or event failing `filterVk`.],
-  proof: [PanZk/Bushel/Soonvar.lean (fireOnEvent_stays_active_and_blocks_replay) · Dsig/Crypto/StreamingVoleAndKkt.lean (sliding_bitmap_at_most_once_sound)],
+#block(breakable: false)[
+#manual-table(
+  (84pt, 1fr),
+  [*Stage*], [*What the Bushel host checks or changes*],
+  [Suspend], [Authenticate the form at the current boundary. Capture the grant identity for a bounded action. Other forms may remain pending.],
+  [Park], [Verify the answer under this form and its registered kernel. Keep the proof even if its handler is unavailable. A different parked reply is refused.],
+  [Restore], [Authenticate the checkpoint under local policy, rebuild supported registrations and check retained evidence again. Preserve the difference between an open and a blinded view of the same root.],
+  [Deliver], [Require a live, unfrozen pending form and any reserved handler. Check the owner's tag over form, output and proposed action. Recheck evidence and any membrane proof, grant identity, authority and cumulative debit.],
+  [Commit], [Apply the designated write to live memory, retaining compatible sibling writes. Consume this form and record the result. Refuse a conflicting change to the result cell.],
 )
+]
+
+`agent_call_status` reports availability, expiry, freeze state, parked
+output, spending and grant headroom. In the three-process restart test a
+grant of 500 has already authorized a debit of 120. A second request for
+450 fails even though it would have fit at suspension. A debit of 90
+succeeds, leaving both writes and 210 spent. Removing the grant on a
+separate branch prevents the action.
+
+`LiveUpgrade.lean` proves single delivery along a modeled history with
+faithful restoration. A fork can retain an older pending form. In the
+Powercall example a shared portal refuses a second use of the same consumed
+port even on a stale host. Distinct requests can still succeed on distinct
+branches. Selecting one actor history requires a shared decision at the
+relevant predecessor.
+
+=== Replaying a paid controller
+
+The recorded buyer in `paid_service/client/recorded.rs` follows another
+recovery rule. Start with the approved lease, sealed history and latest
+independent pin. Reconstruct the original calls at their historical eras,
+checking the policy and request commitments. Only then advance the portal
+to the fresh bank observation, reattach the handles and compare the job
+with the authenticated token history. This dedicated lease refuses a
+request expiring during that advance. A rejected restore leaves the
+original portal and Soonvar state available for a corrected retry.
+
+In the lost-acknowledgement test a worker saves its proof, the controller
+confirms the callback and the buyer stops before paying. The worker must
+still supply the matching proof on restart. After the buyer pays, a
+second interruption loses the acknowledgement. Reopening both journals
+and comparing the exact payment frame reconciles that tick. Redelivery
+advances zero additional ticks. #link(<ch-purchase>)[Chapter 21] follows
+the buyer and worker through collection.
+
+== Recurring events
+
+A price monitor needs to hear about many events. `EventStream` chains
+each stream ID, sequence, era and four payload words to the previous head.
+`ReactiveTrigger` tracks a subscription, a cursor and a 512-bit sliding
+bitmap. The caller supplies a filter and handler.
+
+`fire_on_event` rejects the wrong stream, an inactive trigger and any event
+at or below the cursor or already marked. Although the bitmap can represent
+gaps, the cursor requires increasing delivery. Filtering an event out still
+advances the cursor. A successful handler advances it and increments the
+fire count. Both leave the subscription active.
+
+A handler error leaves that trigger's cursor unchanged. `publish_and_react`
+has already appended the event, and earlier subscribers may have run.
+Retry the original event for the affected subscriber. If a handler can
+move value, bind the effect to an independently consumed right. A cursor
+alone cannot tell Bob whether the treasury paid before a crash.

@@ -6,53 +6,52 @@
 
 = Proof-carrying metatheory <ch-zolean>
 
-Several mechanisms in earlier chapters end in the same request: *check this Lean 4 theorem*. A `MetaBushel` upgrade floor (Chapter 3) admits a new class verifying key only with a proof that the new class refines the old one. A `MeasureRatchet` pays a bounty only for a proof that an optimization preserves its specification. A contract-side `Powercall` (Chapter 5) may require a theorem about its own arguments before it moves value. In each case the verifier is a chain program or a remote peer that cannot run the Lean toolchain, and the prover may not want to publish the proof term, which can be the valuable part.
+Suppose a class accepts an upgrade only if its new implementation preserves withdrawals. A contributor offers a faster implementation and a proof. Which code does the proof describe? Which operations count as withdrawals? Does the theorem assume a lemma the class has never accepted? A receiver can settle these questions before looking at the proof. It chooses the goal, the definitions under which to interpret it, the permitted checker and the evidence it will accept for any premises.
 
-`.zolean` answers that request with a succinct zero-knowledge proof that a Lean 4 kernel accepted a declaration. It compiles the checking rules of Lean's Calculus of Inductive Constructions (#link(<appD-cic>)[Appendix D.1]) into a `SemVmBook`, a program of narrow regions executed on `sem_vm` (Chapter 6), and proves its run under hiding `ZKU1` openings. This chapter starts from the two designs that come to mind first and explains why neither works, then walks through the pieces: a holographic environment commitment, a 24-region kernel book, a two-word encoding of universe levels, a checker for user-declared inductive types, a witness optimizer, and four reflective tactic engines.
+A `.zolean` receipt certifies execution of a particular checking program on `sem_vm`. The `ZkLean` book implements rules of a Lean-style Calculus of Inductive Constructions (#link(<appD-cic>)[Appendix D.1]). The `ZkHol` book checks higher-order logic. Both support hiding proofs. Neither requires the receiver to run the elaborator or inspect a private proof term. The assurance depends on the chosen environment, the book's rules, the proof system and the discharge of imports. The same theorem can have several receipts, and a single receipt can contribute to many later proofs.
 
-== Two designs that do not work
+== Two designs and their costs
 
-The first design is a *judge server*. A bounty contract trusts a well-known service that runs `lean` on submitted proofs and signs "accepted". It is cheap and it works until someone has a reason to bribe, censor, or impersonate the judge. Every verifier of the bounty now trusts the operator's key, the binary it runs, and the honesty of whoever administers the box. The prover must also hand the full proof term to the judge. For a protocol whose point is that no single operator holds authority, a signature from one server is the wrong primitive.
+A *judge server* could run Lean and sign an acceptance message. Every receiver would then delegate judgment to the operator, including the choice of binary and library. A contributor with a valuable proof term would also have to disclose it to that operator.
 
-The second design is to *compile the Lean kernel to RISC-V and prove its execution* in a general-purpose zkVM. This removes the judge, and the benchmark suite in the repository uses exactly such systems (a `lean-succinct` checker and an SP1-based Lean checker) as its comparison targets. The cost is structural. A generic zkVM proves every instruction of the kernel binary: the pointer chasing of expression traversal, every allocation, every hash-map probe in the definitional-equality cache, and every hash computed to intern an expression. Those are exactly the operations a proof system handles worst. The environment is a second problem. A theorem about natural numbers depends on hundreds of library declarations, and a generic checker must load and hash them all inside the proof before checking a single line of the theorem. Proving times measured in minutes on GPU hardware are the result, and proof size and latency both grow with the library rather than with the theorem.
-
-`.zolean` removes both costs. The environment is committed once, as a Merkle root, so a proof pays only for the declarations it actually cites. The kernel is not a binary executed instruction by instruction. It is a set of typing rules, each compiled to a narrow arithmetic region that checks one rule application. The untrusted host does the search (elaboration, reduction strategy, hash-consing) and hands the circuit a ranked derivation that only needs to be checked.
+Another design compiles the kernel to RISC-V and proves the resulting execution. This preserves the instruction-level behavior of a selected binary. Its trace includes the allocator, hash-table probes and expression traversal used to find a derivation. With `.zolean` the producer can do that search locally. It supplies a ranked graph of judgments to a specialized book and opens the library entries each judgment needs. This choice moves work into specifying and justifying the checking rules. #link(<ch-compiler>)[Chapter 17] follows the compilation of the underlying SemVM operations.
 
 == Holographic environments
 
-An `EnvRoot` is a `48 B` commitment to a Lean environment. Each declaration contributes one or more leaves of the form $"ts12"("ZLENVLF1" || "kind" || ...)$, where `ts12` is `TurboSHAKE128` over eight 64-bit words and `kind` is one of `DeclTyping` (a constant and its type), `DeclDelta` (a definition's body), `RecRuleSchema` (a recursor rule), `NatConfig`, or `OpaqueSubterm`; unused slots hold the all-zero `EmptyPad` leaf. Leaves are folded into a binary tree with $"ts12"(l || r)$ nodes. The root is then hashed twice under the `"ZLENVRT1"` domain, once with the depth, the leaf count, and the four root words, and once more with the domain flipped and the first output word mixed in. The result is six words. The Merkle depth is written into the low byte of the last word, so a proof against a tree of the wrong height is rejected before any path is opened. Expression and level nodes have their own domain tags (`"ZLEXPND1"`, `"ZLLVLND1"`), so a hash of an expression can never be presented as a hash of a declaration.
+An `EnvRoot` commits to a Lean environment in six 64-bit words. A `DeclTyping` leaf authenticates a constant's type. Unfolding a definition additionally needs a `DeclDelta` leaf. Other leaves describe recursor computation (`RecRuleSchema`), the natural-number primitives (`NatConfig`) and opaque syntax (`OpaqueSubterm`). An opaque handle carries an expression hash and a summary. A consumer that only compares hashes can leave the interior unopened.
 
-The point of the commitment is that *uncited declarations cost nothing*. A proof that cites `Nat.add_comm` opens one `DeclTyping` leaf and climbs one Merkle path; the other declarations of the library contribute zero rows. Subterms that the checker never needs to inspect, such as the body of a lemma used only by its type, travel as `OpaqueSubterm` handles: a hash and a type, which reflexivity and congruence steps can compare without unfolding.
+`HolographicEnv` hashes a tagged eight-word leaf with `ts12`, folds the resulting four-word hashes in a binary Merkle tree and binds the root, count and depth with two domain-separated hashes. The last word stores the depth in its low byte. Leaves use `ZLENVLF1`, expressions `ZLEXPND1` and levels `ZLLVLND1`. An alignment leaf (`EmptyPad`) has zero hash and cannot serve as a declaration.
 
-#example-box("Citing one lemma from a large environment")[
-  Suppose the environment holds $2^(14)$ leaves, so the tree has depth 14 and the depth byte of `EnvRoot` is `0x0e`. A theorem's derivation cites `Nat.add_comm` and `Nat.succ_le_succ`. The witness supplies two `DeclTyping` leaves and two 14-step authentication paths. Region `R_1` (`merkle_climb`) checks each path one level per row, region `R_2` (`merkle_open`) checks that the leaf at the bottom hashes to the claimed declaration, and region `R_0` (`zklean_root`) checks that the climb ends at the public `EnvRoot` with depth byte `0x0e`. The other 16,382 leaves of the environment never enter the proof. Citing a third lemma adds one more path, not one more library.
+#example-box("Citing two lemmas from a large environment")[
+  Suppose a tree has $2^(14)$ leaves. To cite the types of `Nat.add_comm` and `Nat.succ_le_succ` the witness supplies two typing leaves and two 14-step paths. `R_2` checks the openings with the help of `R_1`, which climbs the tree. `R_0` checks the outer commitment, including depth byte `0x0e`. Sibling hashes summarize the other 16,382 entries. The checker never reads their bodies. Adding a third citation costs another opening. Enlarging the tree can lengthen every path.
 ]
 
-How an `EnvRoot` is built from a Lean export file matters, because the root is only as trustworthy as the declarations hashed into it. `zolean_export.rs` offers two loaders. The *trusted* loader (`from_trusted_lean_export`, with prefix variants that stop before a named declaration) checks only that every explicit axiom is one of `propext`, `Classical.choice`, or `Quot.sound`, and refuses `sorryAx`; it accepts the bodies of theorems, definitions, opaque constants, and inductive blocks as given. It is appropriate for a library whose export was produced by an honest Lean toolchain, such as the core prelude pinned by a project.
+A path authenticates the declaration under the selected root. How did the receiver come to accept that root? The two loaders in `zolean_export.rs` make different assumptions.
 
-The *checked* loader (`from_untrusted_export_checked`) is for exports supplied by strangers. For each `#DEF`, `#THM`, and `#OPAQUE` it typechecks the value against the declared type in the preceding prefix and executes the resulting witness on `zklean_semvm`, at the all-zero universe instantiation. For each `#IND` it requires a safe, single-type, non-nested block and checks strict positivity of every constructor field and the shape of every constructor's result. A `#CTOR` is accepted only if its parent `#IND` was validated. For `#REC` the checked loader verifies only that the parent was validated and that the number of rules equals the number of constructors; it does not check the rules' right-hand sides. Recursor rules for user-submitted types are certified in circuit by the custom-inductive regions later in this chapter, so an untrusted export that needs a new inductive should submit it through that path.
+- `from_trusted_lean_export` accepts the library bodies. The standard axiom policy admits `propext`, `Classical.choice` and `Quot.sound` and rejects `sorryAx`. A prefix loader can stop before the theorem under test. Otherwise a producer might simply cite the requested result.
+- `from_untrusted_export_checked` checks the bodies of `#DEF`, `#THM` and `#OPAQUE` against the preceding prefix, executing each witness with the universe parameters set to zero. It checks safe, single, non-nested inductives, constructor results and positivity. For `#REC` it checks the parent and rule count. The right-hand sides and the generality of the zero-level instantiation remain separate obligations. The custom-inductive entry below checks a restricted block with its recursor rules.
 
-Three invariants of the kernel hold regardless of the witness. The axiom whitelist `StdAxiomKind` has three constructors with closed canonical types, each of `piArity >= 2`; `sorryAx : ∀ α : Sort u, α` has `piArity = 1`, so it can never be registered under any whitelisted kind. Every certified level, expression, and derivation fact carries a rank, and every premise's rank must be less than its conclusion's, so a cyclic derivation in which `A` justifies `B` and `B` justifies `A` cannot be satisfied. Reflected runtime values are accepted only as closed applications of constructors registered in `EnvRoot` (`isCtorNF`), so an unreduced redex or a defined constant cannot pose as a value, and no `native_decide`-style trust extension is needed.
+Within a derivation, every premise has a lower rank than its conclusion. A cycle would require a strictly decreasing sequence back to its starting rank. For reflected values the checker also requires constructor normal form (`isCtorNF`) with registered constructors. A reducible expression and its computed value can therefore require different evidence.
 
 == A typechecker cut into regions
 
-A flat circuit for a typechecker has one row layout wide enough for its most complicated rule. Every fact then pays for the widest rule, even a trivial "this variable has the type in the context" step. `sem_vm` instead runs *ragged regions*: each typing rule is its own small program, and a derivation fact is checked by whichever region implements its rule. `zklean_semvm.sembook` has 24 such regions (@tbl-zolean-regions). `R_0` through `R_16` implement the CIC kernel over the committed environment; `R_17` through `R_23` check user-declared inductive types.
+A flat circuit for a typechecker has one row layout wide enough for its most complicated rule. Every fact then pays for the widest rule, even a trivial "this variable has the type in the context" step. With *ragged regions*, `sem_vm` can check a fact in a region sized for its family of rules. `zklean_semvm.sembook` has 24 such regions (@tbl-zolean-regions). `R_0` through `R_16` implement the CIC kernel over the committed environment. `R_17` through `R_23` check user-declared inductive types.
 
 #figure(
   kind: table,
   align(left, manual-table(
     (64pt, 128pt, 1fr),
     [*Region*], [*Name in the book*], [*What it checks*],
-    [`R_0`], [`zklean_root`], [Public `EnvRoot`, goal hash, and bus port; the run's root.],
+    [`R_0`], [`zklean_root`], [Public `EnvRoot`, goal hash, and ordered bus commitments.],
     [`R_1`–`R_2`], [`merkle_climb`, `merkle_open`], [Authentication paths into `EnvRoot` and the leaf at the bottom.],
-    [`R_3`–`R_4`], [`bus_port_chain`, `build_table_tree`], [The `DRGLINK/BUS/v1` port chain; the in-proof table of certified objects.],
+    [`R_3`–`R_4`], [`bus_port_chain`, `build_table_tree`], [The `DRGLINK/BUS/v1` port chain and the in-proof table of certified objects.],
     [`R_5`], [`check_lvl`], [Universe level nodes.],
     [`R_6`–`R_7`], [`check_expr_leaf`, `check_expr_node`], [Expression leaves (`bvar`, `fvar`, `sort`, `const`) and interior nodes.],
     [`R_8`], [`check_cite_and_ctx`], [Citations into the environment and context lookups, including the canonical-universe-list path used by `CiteEnvCanon` facts.],
     [`R_9`], [`check_eq_struct`], [Structural equality of certified expressions.],
     [`R_10`], [`check_cong_subst_app`], [Congruence, substitution, application typing, and hash-equivalence (sub-rule 10).],
     [`R_11`], [`check_bind_iota`], [Binder rules and recursor $iota$-reduction.],
-    [`R_12`–`R_13`], [`open_entry`, `get_premise`], [Opening a table entry; fetching a lower-ranked premise.],
+    [`R_12`–`R_13`], [`open_entry`, `get_premise`], [Open a table entry and fetch a lower-ranked premise.],
     [`R_14`], [`check_nat_mul`], [Kernel `Nat` arithmetic on 64-bit literals.],
     [`R_15`], [`reflect_upgrade`], [The reflected upgrade-policy statement used by `MetaBushel`.],
     [`R_16`], [`check_lvl_list_eq`], [Equality of universe instantiation lists.],
@@ -123,8 +122,8 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
     }
     // Row labels
     content((0.15, y1 + bh / 2), anchor: "west", text(size: 6.6pt, fill: luma(60))[env /\ syntax])
-    content((7.9, y2 - 0.25), text(size: 6.8pt, style: "italic", fill: luma(65))[derivation facts: each row opens lower-ranked premises through #dm("R_12") and #dm("R_13")])
-    content((7.9, y3 - 0.32), text(size: 6.8pt, style: "italic", fill: luma(65))[custom block: levels, positivity, constructors, minors, recursor, fold, new root])
+    content((7.9, y2 - 0.25), text(size: 6.8pt, style: "italic", fill: luma(65))[Each derivation row opens lower-ranked premises through #dm("R_12") and #dm("R_13")])
+    content((7.9, y3 - 0.32), text(size: 6.8pt, style: "italic", fill: luma(65))[Custom block checks levels, positivity, constructors, minors, recursor, fold, new root])
     // Arrow from R_23 up to R_0 (new EnvRoot)
     let xr23 = x3 + 6 * (bw + 0.3) + bw
     let xr0 = 0.35 + 0.85
@@ -132,32 +131,40 @@ A flat circuit for a typechecker has one row layout wide enough for its most com
       stroke: (paint: rgb("#5b3a7a"), thickness: 0.7pt, dash: "dashed"), mark: (end: ">", fill: rgb("#5b3a7a"), scale: 0.6))
     content((8.0, y1 + bh + 0.48), text(size: 6.8pt, fill: rgb("#5b3a7a"))[extended #dm("EnvRoot") (custom IDs $>= 2^(48)$)])
   }),
-  caption: [The 24 regions of `zklean_semvm.sembook`. Rows 1 and 2 are the kernel over a committed environment; row 3 is the custom-inductive pipeline whose final region folds a validated block into an extended environment root.],
+  caption: [The 24 regions of `zklean_semvm.sembook`. Rows 1 and 2 are the kernel over a committed environment. Row 3 is the custom-inductive pipeline whose final region folds a validated block into an extended environment root.],
 ) <fig-zolean-regions>
 
-Ragged regions put each boundary condition in one place, and three of those boundaries were found wrong in adversarial review and are now fixed and pinned by theorems.
+#invariant-box(
+  "What the root theorem assumes",
+  [`zlRootSrc_refines_closed_hasType` starts from a successful evaluation of the root source, a valid reply log, the bounded requested goal and its hash, and an interpretation of the empty context. It assumes that successful calls to `R_12` and `R_13` return valid expression and premise records. Under those assumptions it derives either a collision among the relevant hash inputs or a term `pf` with `HasType ⟨env, []⟩ [] pf goal`. An end-to-end justification from serialized bytes must also establish those premises and connect the proof verifier to that execution.],
+  src: "PanZk/ZkLean/ZkLeanKernelRefine.lean",
+)
 
 #counterexample-box(
   "Three region boundaries that admitted forgeries",
-  [In `R_6`, a de Bruijn index was checked for closedness by computing `index + 1` in 64-bit arithmetic, so `bvar (2^64 - 1)` wrapped to zero and was certified as a closed term. The region now requires `index < 65535` for `bvar` and `index < 0xFFFFFFFF` for `fvar` before the increment (`zlCheckExprLeafSrc_index_bounds`). In `R_14`, a 64-bit `Nat.mul` checked only the low bit of the high product word, so an overflowing product such as $2^(63) dot 4$, whose high word is `2`, passed as zero; the region now requires all 64 bits of `prodHi` to be zero, and negative tests cover $2^(63) dot 4$, $2^(63) dot 2$, and the square of `u64::MAX` (`zlCheckNatMulSrc_eval_sound`). In `R_10`, the hash-equivalence sub-rule compared two nodes' stored hashes without always opening the left node, so an unopened cell relocated to a matching hash could pass; the region now opens both sides unconditionally before comparing.],
+  [In `R_6`, a de Bruijn index was checked for closedness by computing `index + 1` in 64-bit arithmetic, so `bvar (2^64 - 1)` wrapped to zero and was certified as a closed term. The region now requires `index < 65535` for `bvar` and `index < 0xFFFFFFFF` for `fvar` before the increment (`zlCheckExprLeafSrc_index_bounds`). In `R_14`, a 64-bit `Nat.mul` checked only the low bit of the high product word, so an overflowing product such as $2^(63) dot 4$, whose high word is `2`, passed as zero. The region now requires all 64 bits of `prodHi` to be zero, and negative tests cover $2^(63) dot 4$, $2^(63) dot 2$, and the square of `u64::MAX` (`zlCheckNatMulSrc_eval_sound`). In `R_10`, the hash-equivalence sub-rule compared two nodes' stored hashes without always opening the left node, so an unopened cell relocated to a matching hash could pass. The region now opens both sides unconditionally before comparing.],
   src: "PanZk/ZkLean/ZkLeanStructuralSound.lean · PanZk/ZkLean/SemVmBookLeafBounds.lean",
 )
 
 === The HOL bridge
 
-Some upgrade policies are stated and proved in a higher-order-logic fragment that is simpler than CIC. `zkhol_semvm.sembook` checks those with 12 regions (`hol_root`, `merkle_climb`, `merkle_open`, `hol_build_tree`, `hol_node`, `hol_sort`, `hol_memo`, `hol_step`, `hol_eq_parts`, `hol_env_entry`, `hol_env_sort`, `hol_bus_port_chain`), and it hides which inference rules a proof used. It replaced an unrolled circuit, `zkhol_upgrade.slbc`, of `7.97 MB`; the current books are `572,463 B` (`zkhol_semvm.sembook`) and `931,547 B` (`zklean_semvm.sembook`). A proposition proved in HOL is exported on a `48 B` `DRGLINK/BUS/v1` port with schema `ZOLEAN_PROP_BUS_SCHEMA = 0x5052_4F50_5631` (`"PROPV1"`), and a `.zolean` derivation imports it as a hypothesis. The import is sound in the sense of `modusPonens_busLink48_sound_on`: if the HOL book proved `P` and the CIC book proved `P -> Q` with `P` taken from the bus, then the linked pair proves `Q`.
+The 12 regions of `zkhol_semvm.sembook` check typed terms, substitution records, hypotheses and inference steps under a HOL theory root. To use the conclusion in the Lean book, the producer exports the sequent via a salted 48-byte `DRGLINK/BUS/v1` commitment with schema `PROPV1`. The interpretation matters. Write $P$ for the reflected proposition and $Q$ for the requested Lean goal.
+
+`ZkHolToZkLeanBundle` gives the Lean derivation two ordered imports. Slot 0 supplies $P arrow.r Q$ and slot 1 supplies $P$. The kernel combines them by modus ponens. `verify_conditional` verifies the HOL parent, matches its export to slot 1 and checks the expected commitment at slot 0. The implication remains an assumption. `verify_with_bridge_cert` additionally requires a closed certificate for the independently requested bridge goal under the Lean root and checks that its export supplies slot 0. A shared encoding alone gives no translation theorem between logics.
 
 == Universe levels in two machine words
 
-Lean definitions can be universe-polymorphic: `List.{u} : Type u -> Type u` works at every universe `u`. The kernel must therefore decide inequalities such as `Level.leq (max u 1) (succ u)` *for every assignment* of natural numbers to the parameters. A symbolic decision procedure branches on the shape of both levels, and a circuit pays for every branch it might take. Enumerating assignments is hopeless, since there are infinitely many.
+The universe-polymorphic definition `List.{u} : Type u -> Type u` works at every universe `u`. The kernel must decide inequalities such as `Level.leq (max u 1) (succ u)` *for every assignment* of natural numbers to the parameters. How can a bounded circuit check infinitely many assignments?
 
-The escape is that the only operator that inspects its arguments is `imax`, and it only asks whether its second argument is zero (#link(<appD-cic>)[Appendix D.1]). Once we know which parameters are zero, every level is a maximum of terms of the form "parameter plus constant" and "constant", and those compare coordinate-wise. With at most three parameters there are $2^3 = 8$ *zero-sets*. For each zero-set $m$ (bit $p$ set means parameter $p$ is zero), the level is summarized by a tuple $chevron.l hat(c), k_0, k_1, k_2 chevron.r$: $hat(c)$ is the level's value when the zeroed parameters are `0` and the others are `1`, and $k_p$ is `0` if parameter $p$ does not occur and otherwise records a term $sigma_p + k_p - 1$. The level's value is then $max(hat(c), max_p (sigma_p + k_p - 1))$. Coordinates that a zero-set forces to zero are dropped, which leaves exactly 20 coordinates across the eight tuples: 1 for the all-zero set, 2 for each set with one live parameter, 3 for each set with two, and 4 for the set with none zeroed.
+The key is the zero test in `imax` (#link(<appD-cic>)[Appendix D.1]). Once we know which parameters are zero, each level is a maximum of constants and parameters plus offsets. For three parameters there are $2^3=8$ *zero-sets*. In mask $m$, bit $p$ marks parameter $p$ as zero. For each mask record a tuple $chevron.l hat(c), k_0, k_1, k_2 chevron.r$. Evaluate the level with all live parameters set to one to obtain $hat(c)$. A nonzero $k_p$ represents a term $sigma_p + k_p - 1$. A zero $k_p$ contributes no term. For any assignment $sigma$ matching the mask, take the maximum of $hat(c)$ and all contributing terms.
 
-Each coordinate is a 6-bit lane, and twenty lanes fit in two 64-bit words with four spare bits each, `Swar128 = (nfLo, nfHi)`. The packing is fixed: `nfLo` holds, from lane 0, the coordinates of zero-sets 7, 6, 5, 3, and 4, and `nfHi` holds those of zero-sets 2, 1, and 0. Lane 0 is the level's value when every parameter is zero, so `Level.isNeverZero` is one test, `(nfLo & 0x3F) != 0`, and `Level.isZero` is `(nfLo | nfHi) == 0`.
+We can omit the offsets of zeroed parameters. The all-zero mask needs one coordinate, the three masks with one live parameter need two each, the three with two live parameters need three each, and the last mask needs four. That gives $1+6+9+4=20$ coordinates. Each takes six bits. `Swar128` packs ten lanes per word with four bits to spare. `nfLo` holds the coordinates of masks 7, 6, 5, 3 and 4, starting at lane 0. `nfHi` holds masks 2, 1 and 0. Lane 0 is the value when all parameters are zero, so `Level.isNeverZero` becomes `(nfLo & 0x3F) != 0` and `Level.isZero` becomes `(nfLo | nfHi) == 0`.
 
-Comparing two levels is now twenty independent unsigned comparisons of 6-bit lanes, and those can run in parallel inside one subtraction if no lane borrows from its neighbour. `swarEvenLeq` compares the five even lanes of a word at once (@fig-swar64-layout). It sets a guard bit just above each even lane in the subtrahend's operand, subtracts, and checks that every guard bit survived:
+The checker compares twenty pairs of unsigned six-bit lanes. `swarEvenLeq` compares the five even lanes of a word in one subtraction (@fig-swar64-layout). It sets a guard bit above each selected lane of $b_E$, subtracts $a_E$ and tests whether every guard survives. The test is
+
 $ "swarEvenLeq"(a_E, b_E) := (((b_E | "borrowGuard60") - a_E) \& "borrowGuard60") = "borrowGuard60", $
-with `evenMask60 = 0x003F_03F0_3F03_F03F` selecting lanes 0, 2, 4, 6, 8 and `borrowGuard60 = 0x0040_0400_4004_0040` setting bits 6, 18, 30, 42, 54. Each lane computes $(64 + b_i) - a_i$, which lies in $[1, 127]$, so it never borrows past its own guard bit, and the guard bit stays set exactly when $a_i <= b_i$. The odd lanes are compared the same way after a 6-bit shift. Two words, two halves each: four subtractions decide `Level.leq` for every assignment of up to three parameters (`level_leq_iff_swar128Leq`, under the side conditions that the parameters are among the first three and that the level's value at all-ones is below 64, so no lane overflows).
+
+with `evenMask60 = 0x003F_03F0_3F03_F03F` selecting lanes 0, 2, 4, 6, 8 and `borrowGuard60 = 0x0040_0400_4004_0040` setting bits 6, 18, 30, 42, 54. Each lane computes $(64 + b_i) - a_i$, which lies in $[1, 127]$, so it never borrows past its own guard bit, and the guard bit stays set exactly when $a_i <= b_i$. The odd lanes are compared the same way after a 6-bit shift. Across the two words, four subtractions decide `Level.leq` for every assignment of up to three parameters (`level_leq_iff_swar128Leq`, under the side conditions that the parameters are among the first three and that the level's value at all-ones is below 64, so no lane overflows).
 
 #figure(
   kind: image,
@@ -177,89 +184,149 @@ with `evenMask60 = 0x003F_03F0_3F03_F03F` selecting lanes 0, 2, 4, 6, 8 and `bor
       (4, [`0`], [], luma(238)),
     ), unit-name: "b", total-width-cm: 15.8),
     align(center, text(size: 7.7pt, fill: luma(60))[
-      One 64-bit half-word during `swarEvenLeq`: five even 6-bit lanes, a guard bit in the low bit of each odd slot, four zero pad bits.
+      Each odd slot lends its low bit to guard the preceding even lane. The top four bits are zero.
     ]),
   ),
   caption: [Bit layout of a `Swar128` half-word during `swarEvenLeq`. The odd slots double as borrow guards, so five unsigned comparisons share one 64-bit subtraction.],
 ) <fig-swar64-layout>
 
 #example-box([Deciding `max u 1 <= succ u` in four subtractions])[
-  Take `u` as parameter 0 and let a second parameter `v` exist but not occur. For `max u 1`: in every zero-set where `u` is zeroed the value is the constant `1`, giving $chevron.l 1, 0, 0, 0 chevron.r$; where `u` is live, `max u 1 = u` because a live parameter is at least `1`, giving $chevron.l 1, 1, 0, 0 chevron.r$. For `succ u`, the zeroed sets give $chevron.l 1, 0, 0, 0 chevron.r$ and the live sets give $chevron.l 2, 2, 0, 0 chevron.r$, since `succ` adds one to $hat(c)$ and to every non-zero $k_p$.
+  Take `u` as parameter 0. In every mask that sets `u` to zero, `max u 1` has constant value `1` and tuple $chevron.l 1, 0, 0, 0 chevron.r$. Where `u` is live it is at least `1`, so `max u 1 = u`, giving $chevron.l 1, 1, 0, 0 chevron.r$. For `succ u`, the zeroed sets give $chevron.l 1, 0, 0, 0 chevron.r$ and the live sets give $chevron.l 2, 2, 0, 0 chevron.r$, since `succ` adds one to $hat(c)$ and to every non-zero $k_p$.
 
-  Packing the lanes (lane 0 first) gives `nfLo = [1,1,1,1,0,1,0,1,1,0]` = `0x1040040041041` for `max u 1` and `[1,2,2,1,0,1,0,2,2,0]` = `0x2080040042081` for `succ u`. The even lanes of the first are $a_E$ = `0x1000000001001` and of the second $b_E$ = `0x2000000002001`. Setting guards gives $b_E | "borrowGuard60"$ = `0x42040040042041`; subtracting $a_E$ gives `0x41040040041040`, whose lanes are `64, 65, 64, 64, 65`. Masking with the guard pattern returns `0x40040040040040`, equal to `borrowGuard60`, so all five even lanes satisfy $a_i <= b_i$. The odd lanes and both halves of `nfHi` pass the same way, and `swar128Leq` returns `true`.
+  Packing the lanes (lane 0 first) gives `nfLo = [1,1,1,1,0,1,0,1,1,0]` = `0x1040040041041` for `max u 1` and `[1,2,2,1,0,1,0,2,2,0]` = `0x2080040042081` for `succ u`. The even lanes of the first are $a_E$ = `0x1000000001001` and of the second $b_E$ = `0x2000000002001`. Setting guards gives $b_E | "borrowGuard60"$ = `0x42040040042041`. Subtracting $a_E$ gives `0x41040040041040`, whose lanes are `64, 65, 64, 64, 65`. Masking with the guard pattern returns `0x40040040040040`, equal to `borrowGuard60`, so all five even lanes satisfy $a_i <= b_i$. The odd lanes and both halves of `nfHi` pass the same way, and `swar128Leq` returns `true`.
 
-  The reverse comparison `succ u <= max u 1` fails in every lane where `succ u` holds a `2` and `max u 1` a `1`, lanes 1, 2, 7, and 8 of `nfLo` among them. In the odd-lane subtraction, lane 1 computes $(64 + 1) - 2 = 63$, its guard bit clears (as does lane 7's), the masked odd-lane result is `0x40000040040000` instead of `borrowGuard60`, and the check returns `false` without any branch.
+  The reverse comparison `succ u <= max u 1` fails in every lane where `succ u` holds a `2` and `max u 1` a `1`, lanes 1, 2, 7, and 8 of `nfLo` among them. In the odd-lane subtraction, lane 1 computes $(64 + 1) - 2 = 63$, its guard bit clears (as does lane 7's), and the masked odd-lane result is `0x40000040040000`. The check returns `false`.
 ]
 
 == User-declared inductive types
 
-A Lean development that defines its own data types—an escrow state machine, a protocol message type, a tree—needs the kernel to accept those definitions. The kernel's checks for an inductive declaration are where Lean's soundness is most delicate (#link(<appD-positivity>)[Appendix D.2]): a negative occurrence proves `False`, a universe bump smuggles a large type into a small universe, large elimination from a two-constructor `Prop` proves `0 = 1`, and a wrong recursor rule makes the system compute nonsense. Regions `R_17` to `R_23` perform those checks on a submitted block, using the expression and level certificates the kernel regions have already authenticated, so the block's syntax is never re-hashed.
+An escrow proof may introduce a new state type. Its recursor can distinguish open, locked and settled accounts. Accepting the declaration requires checking positivity, universe bounds and recursor rules (#link(<appD-positivity>)[Appendix D.2]).
 
-Identity comes first. Custom constants receive identifiers at or above `customIndConstIdBase = 2^48`, so a submitted block cannot shadow a constant already in the base `EnvRoot`, which all live below that line. Within the custom range, `R_18` forbids any reference from a constructor to a constant whose identifier is at or above the block's own `indId`, and forbids `OpaqueSubterm` handles in constructor types altogether. Later blocks may therefore build on earlier verified blocks, whose identifiers are smaller, but a block cannot refer forward to one that has not been checked, and it cannot hide part of a constructor's type behind an unopened hash. `R_23` checks `customIndConstIdBase <= indId < recId` and allows at most four recursor instantiations per block.
+`R_23` checks `customIndConstIdBase <= indId < recId`. References to other declarations must precede the block. `R_18` disallows opaque handles in constructor types. A recursive occurrence at the final codomain of a field can pass. An occurrence to the left of an arrow fails strict positivity.
 
-Strict positivity (`R_18`) is a single pass over each constructor field with fuel equal to the field's $Pi$-arity, so its cost is linear in the size of the field type. It requires every occurrence of the inductive being defined to appear only as the final codomain of a field, never to the left of an arrow, and never inside an alias that would hide such an occurrence. Universe checks (`R_17`) apply `swar128Leq` to each constructor field's sort against the inductive's result sort whenever that result sort can be non-zero, so a field of type `Type 1` inside an inductive declared in `Type 0` is rejected. The `Prop` elimination guard computes `swarSmallOnlyOf`, proved equal to Lean's `smallOnlyOf`. It allows a `Prop` inductive to eliminate into arbitrary sorts only if it has no constructors, or one constructor whose fields all lie in `Prop` or appear as indices of the result. `R_21` enforces it as a hard constraint: if the block is small-only, the recursor's motive universe must be zero. Finally the checker synthesizes the canonical recursor, with parameters, motive, minor premises, indices, and major premise in that order, and `R_20` and `R_21` check that every `RecRule` right-hand side is exactly the $iota$-reduction the recursor must perform (`recursorSynth_iota_sound`). `R_22` folds the accepted declarations into a Merkle tree and `R_23` produces the extended root.
+`R_17` compares field and result sorts using `swar128Leq`. A field in `Type 1` exceeds a result in `Type 0`. A proposition admits large elimination only for an empty type or a single constructor whose fields are propositions or appear as result indices. For small elimination `R_21` requires motive universe zero.
+
+The canonical recursor takes parameters, motive, minor premises, indices and major premise in order. `R_20` and `R_21` check the submitted rules against the expected $iota$-reductions.
 
 #example-box([Submitting a custom `MyNat` and computing with it])[
-  The end-to-end custom-inductive test submits four blocks. One is `CustomMyNat` with constructors `zero : CustomMyNat` and `succ : CustomMyNat -> CustomMyNat`, living in `Type` with no universe parameters. Its constant identifiers are allocated above $2^(48)$, with the recursor's identifier above the type's.
-
-  `R_17` compares the sort of `succ`'s single field, `Type`, with the result sort `Type`: both levels have the constant normal form whose every lane holds the same value, so `swar128Leq` passes. `R_18` walks the field type `CustomMyNat`: the inductive appears as the whole field, which is the codomain position, so positivity passes; no constant at or above `indId` other than the type itself occurs. `R_19` checks that both constructors return `CustomMyNat` applied to the block's parameters (none here). The type is not a `Prop`, so the elimination guard places no restriction on the motive.
+  Consider `CustomMyNat : Type` with constructors `zero` and `succ : CustomMyNat → CustomMyNat`. The field of `succ` has the same sort as the result. Its whole type is the recursive occurrence, so positivity passes. `R_19` checks the result type of each constructor.
 
   The synthesized recursor has the type
   ```lean
   CustomMyNat.rec : (motive : CustomMyNat → Sort u) → motive zero →
     ((n : CustomMyNat) → motive n → motive (succ n)) → (t : CustomMyNat) → motive t
   ```
-  and `R_20`/`R_21` check its two rules: applied to `zero` it returns the first minor premise, and applied to `succ n` it returns the second minor premise applied to `n` and the recursive call on `n`. With the block folded into the environment, the test's theorem about `double (succ (succ zero))` checks by $delta$-unfolding `double` and one $iota$-step per constructor of the argument, all in the ordinary kernel regions. The same test also submits a parameterized `CustomBox (α)`, a one-constructor `CustomPropUnit : Prop` that is permitted large elimination, and an escrow state type with an $iota$-computed theorem.
+  Applied to `zero` the recursor returns the first minor premise. Applied to `succ n` it returns the second minor premise applied to `n` and the recursive result at `n`. Choose the constant motive `Nat`, base case zero and a step that increments the recursive result twice. The recursor computes four on `succ (succ zero)`. The test also checks `CustomBox`, large elimination for `CustomPropUnit` and an escrow recursor returning 42 on `Locked 42 100`.
+
 ]
 
 #spec-card(
   "Custom inductive blocks (R_17..R_23)",
   tag: "Swar128 · customIndConstIdBase = 2^48",
-  purpose: [Admit user-declared, universe-polymorphic inductive types with their constructors and canonical recursors into an extended `EnvRoot`, in zero knowledge and without re-hashing syntax.],
-  inputs: [Authenticated expression and level certificate pointers; `indId >= 2^48`; `Swar128` normal forms; constructor list; recursor rules.],
+  purpose: [Check a single inductive type, its constructors and its recursor.],
+  inputs: [Authenticated syntax, `Swar128` levels, constructors and recursor rules.],
   outputs: [Merkle fold of the accepted declarations (`R_22`) and the extended root (`R_23`).],
-  law: [`level_leq_iff_swar128Leq`; strict positivity soundness; `swarSmallOnlyOf = smallOnlyOf` with the motive-universe guard; `recursorSynth_iota_sound`; references only to identifiers below `indId`.],
-  refusals: [Negative or aliased recursive occurrences, `OpaqueSubterm` in a constructor type, forward references, a field sort above the result sort, large elimination from a small-only `Prop`, a recursor rule that differs from the canonical $iota$-reduction, more than four recursor instantiations.],
+  law: [`level_leq_iff_swar128Leq`, strict positivity, `swarSmallOnlyOf = smallOnlyOf` with the motive-universe guard, and `recursorSynth_iota_sound`.],
+  refusals: [Negative occurrences, hidden or forward references, invalid universes, noncanonical rules or more than four recursor instantiations.],
   proof: [PanZk/ZkLean/InductiveKernelCheck.lean · PanZk/ZkLean/ZkLeanInductiveSound.lean · zolean_export.rs (custom inductive end-to-end test)],
 )
 
 == Witness compression
 
-The host turns a Lean export into a witness: a ranked DAG of facts, each naming its rule and its premises. `zolean_export.rs` parses the standard `lean4export` text format (`#NS`, `#NI`, `#U*`, `#E*`, `#AX`, `#DEF`, `#THM`, `#IND`, `#CTOR`, `#REC`, `#RR`) and a search-free derivation compiler memoizes every sub-derivation. None of this is trusted. Soundness rests only on the `zklean_semvm.sembook` binary, identified by its `48 B` digest pin, so the host may transform the witness in any way that still checks.
+In a proof of $(Q and Q) and (Q and Q)$ the two branches might each recompute $Q$. A checker can share a proof of $Q$ once the local context and proposition agree. If the next type depends on the *value* of an argument, its concrete term may also matter. This distinction drives both proof compilers.
 
-That freedom is what `ProofCompiler` uses. The first path (called Half B in the code) keeps the book, `EnvRoot`, and the goal hash unchanged and shrinks the witness alone. It hash-conses structurally equal subterms so that each is certified once. It then applies `CertCut`, which replaces chains of `Nat.add` and `Nat.mul` unfoldings with single `R_14` steps backed by a proved equivalence, and replaces closed sub-proofs with citations into the environment or hypotheses imported from the bus. A scaffolding pass removes redundant conversions, symmetries, transitivities, and congruences that the kernel would accept but does not need. Up to four rounds of `quotientPropDag` then exploit proof irrelevance: any two proofs of the same proposition are interchangeable, so each `Prop`-valued sub-DAG is replaced by its cheapest equivalent. A final reachability pass discards facts the goal no longer depends on. The test suite requires at least a 3× reduction in total rows without `CertCut`, and at least 8× fewer facts and 5× fewer rows with it.
+=== A compiler for checked judgments
 
-#pseudocode("ProofCompiler universal path (Half B)")[
-  fn compile(dag, env\_root, goal):\
-  #h(1.2em);dag = hash\_cons(dag)              \/\/ one certificate per distinct subterm\
-  #h(1.2em);dag = cert\_cut(dag)                \/\/ Nat chains -> single R\_14 rows; closed lemmas -> cite\
-  #h(1.2em);dag = elim\_scaffolding(dag)        \/\/ drop TyConv\/Symm\/Trans\/CongApp detours\
-  #h(1.2em);repeat up to 4 times:\
-  #h(2.4em);dag = quotient\_prop\_dag(dag)      \/\/ proof irrelevance: cheapest proof per Prop\
-  #h(1.2em);dag = prune\_unreachable(dag, goal)\
-  #h(1.2em);assert book\_digest, env\_root, goal unchanged\
-  #h(1.2em);return dag
+`ProofCompiler.lean` starts with a typing certificate `c`. The baseline is a direct encoding of that derivation. `compileTyCertWith` tries to eliminate redundant conversions, group a function with its successive arguments into an application spine and replace long conversion trees with directed reduction scripts. A script names the subexpression to reduce at each step. The checker replays both sides of the conversion to a common expression. If replay fails, the compiler can keep the original conversion. A reflection rule may also replace a subproof with a compact certificate when the corresponding checker has a soundness argument.
+
+An output slot records a context, an optional term and a type. An absent term can express that some proof exists. `shareExact` compares all three fields, so a slot with an absent term stays distinct from one supplying a dependent argument. After remapping indices it replays the candidate. `shareExact_checkedRoot` preserves the complete root judgment of this pass, including failure.
+
+#invariant-box(
+  "The compiler's cost guarantee",
+  [If `checkTy` returns the input proof and requested type in the empty context, `compileTyCertWith_complete` gives acceptance of the compiled certificate for that type. `compileKnownProof_cost_nonincreasing` bounds `compiledCertCost` by the baseline sum of rule costs. In the four-branch example with $Q$ the equation `peanoAdd 5 5 = 10`, Lean proves at least a fourfold reduction without cuts and a tenfold reduction with the verified addition cut. This measure charges a directed reduction once regardless of the length of the path to its redex.],
+  src: "PanZk/ZkLean/ProofCompiler.lean",
+)
+
+Path lengths matter in the upgrade proofs. For `floor_self`, guided scripts and exact sharing took the compiled cost from 1,915 to 572 and the graph from 120 to 100 nodes. Counting nested path constructors too gives 1,935 to 1,417. For `floor_upgraded` the corresponding costs are 2,148 to 842 and 2,187 to 1,670. Both comparisons hold the environment fixed and use no reflection cuts.
+
+=== A compiler for the SemVM witness
+
+The Rust `ProofCompiler` in `proof_compiler.rs` works directly on `ZoleanWitness` under a fixed book, `EnvRoot` and goal. It interns equal syntax, replaces eligible arithmetic conversions with `R_14` facts, removes redundant steps and makes up to four passes sharing exact fact tuples and interchangeable proofs at supported uses. It prunes unreachable facts, expressions and levels. A registered `CertCut` can propose an authenticated citation or a bus hypothesis. The latter still requires a matching export. The receiver checks the resulting proof against its own request.
+
+A separate specialization, `OneTimeFutamuraBridge`, compiles an upgrade predicate into a book with 44 `WordAnd` rows and no `IntMul` rows. The demonstration also checks a reusable implication, a per-instance `FastCheckOk` certificate and the linked goal. Its fixture supplies axiom entries for the implication and the fast fact. The 44 rows measure the specialized predicate alone. Deploying that link requires justifying those entries under the receiver's policy.
+
+=== When a smaller witness changes the circuit
+
+The direct Slab emitter flattens a `TyCert`. It checks the source first, reuses a typing row for an identity conversion and combines changes to a function and its argument into one congruence. It can use `elimScaffolding` before compacting. It accepts a candidate only when the public words agree and neither live facts nor declared size increases. Requiring the source to check catches an invalid intermediate conversion even if its final type happens to be correct.
+
+#manual-table(
+  (1fr, 76pt, 76pt, 86pt, 87pt),
+  [*Upgrade witness*], [*Original facts*], [*Final facts*], [*Final slots*], [*Final words*],
+  [`floor_self`], [5,054], [4,089], [4,096], [1,499,206],
+  [`floor_upgraded`], [6,210], [4,924], [8,192], [2,662,540],
+  [`bad_weak_refined`], [6,248], [4,964], [8,192], [2,662,540],
+)
+
+All three started at 8,192 slots. Only the first crossed the padding threshold, reducing the declared layout by 43.7%. The Rust consumer of the regenerated witnesses rejects the weak statement under the strong floor. That statement checks under its own weaker policy. On the SemVM path the reference execution fell from 7,105,524 to 6,223,409 live region words while its lane exponents stayed fixed. Receipt length also depends on the padded layout. `scripts/check-spine-cert --compiler` compares the three regenerated witnesses and their public interfaces with the files the Rust consumer reads.
+
+== Incremental certification <sec-zolean-incremental>
+
+What can a verifier keep after answering the first request? While constructing a proof it can retain checked rows. Once a proof has been sealed, a downstream verifier may have access only to its public exports. Each case admits a different reuse rule.
+
+=== Extending an open derivation
+
+In Lean, `SharedCert.Prefix` holds valid slots under one context of declarations and one reflection table. `link?` evaluates a standalone certificate, remaps indices into the prefix and rechecks the new suffix. The extension must preserve the standalone root and stay within its structural cost. The receiver compares every requested type with its own root in the empty local context. It can request the same type twice. Swapping two distinct roots fails.
+
+#example-box("Sharing across two upgrade proofs")[
+  After `floor_self` the compiler has 100 checked nodes. The standalone `floor_upgraded` has 171. Appending it adds 170 nodes at cost 841, saving a single slot. Requesting `floor_self` again adds zero. `SharedCert.composed` relates successive extensions to replay of their concatenation. `Extension.sound` supplies a proof of the requested goal. Most savings in this example come from shortening conversions within a derivation.
 ]
 
-The second path (Half A, `OneTimeFutamuraBridge`) is a first Futamura projection. A policy that is checked over and over, such as the upgrade policy of a popular `MetaBushel`, does not need a general typechecker each time. The policy is specialized once into a small dedicated `SemVmBook`; the upgrade policy book is `44` `WordAnd` rows with no integer multiplications. A one-time `.zolean` proof then establishes, across `DRGLINK/BUS/v1`, that the specialized book's acceptance implies the policy theorem (`FastCheckOk -> Goal`). Every later upgrade runs only the 44-row book and inherits the general kernel's guarantee through the bus link.
+In HOL, `CheckedDag` owns the checked base, including term and memo tables, with a fixed list of axioms. New steps can refer only to earlier indices. Therefore appending a suffix cannot change the premises used by the old steps. `PanZk.ZkHol.Incremental.append_exact` states the resulting Boolean equality
+
+$ "checkDag"("extend"(D, S)) = "checkDag"(D) and "delta"(D, S). $
+
+`delta_sound` derives each accepted sequent relative to the original axioms. Rust checks a suffix in one or two pieces and discards the entire suffix on failure. In article order, a replay of 221 exports from seven OpenTheory articles needed a median of 47 new steps per export after base admission. This measures checking an open graph. Extending a private table changes its commitment, so a previously issued hiding receipt cannot simply acquire those steps.
+
+=== Reusing sealed Lean proofs
+
+A receiver creates a `TheoremDag` for one environment and proof policy. It verifies each ordinary zkLean theorem against the goal it requested and discharges every `PROPV1` import from earlier accepted exports. A terminal proof needs no export. A proof that exports its conclusion can itself have imports. Reusing a commitment as an import costs no new node in the verification budget. Publishing a duplicate export fails.
+
+```rust
+let mut dag = TheoremDag::hiding(env, BinZkProfile::Everyday80);
+dag.verify(&p, &hypothesis)?;
+dag.verify(&p_implies_q, &implication)?;
+drop((hypothesis, implication));
+dag.verify(&q, &terminal)?;
+dag.verify(&q, &exportable)?;
+```
+
+The corpus example starts with the 262-entry prefix before `ZoleanCorpus.lemma1`. Two producers establish `ChainP` and `ChainP → ChainQ`. The receiver keeps a 48-byte port commitment and a 48-byte goal digest per export, plus the map and verification context. It drops both parent buffers before checking either child. Both children prove `ChainQ`. The second publishes a fresh export. Swapping the two known imports in the proof fails. A failed check changes neither the exports nor the accepted count.
+
+These 96 bytes per export are useful to the receiver that checked the parents. A new receiver must verify the dependencies or have a justified checkpoint. Repeated commitments can reveal a shared dependency. Resource accounting uses a separate graph of SemVM transitions. Reusing a proposition conveys no additional right to spend or deliver a pending call.
 
 == Reflective tactic engines
 
-Some proofs are mostly search: a SAT refutation of a bit-blasted statement, a linear-arithmetic infeasibility, a polynomial identity, a chain of equalities. Lean's `decide`-style tactics produce enormous CIC terms for such proofs, and replaying those terms through the kernel regions would cost far more than checking a compact certificate directly. `reflective_tactics.sembook` checks four kinds of certificate natively and exports the resulting proposition across `R_11` (`bus_export`) with schema `PROPV1`, where the kernel imports it as a hypothesis (@fig-zolean-tactic-arch). The book has 15 regions: `reflective_root`, `lrat_root`, `rup_assign`, `rup_clause_scan`, `lrat_rup`, `farkas_lia`, `farkas_col`, `pac_grobner`, `pac_merge`, `pac_crt4_horner`, `cc_node`, `bus_export`, `stmt_fold`, `pac_merge_driver`, and `pac_crt4_sum`.
+Searching for a SAT refutation or a polynomial identity can be much more expensive than checking a proposed solution. The 15 regions of `reflective_tactics.sembook` check four families of certificates and can export a statement through `R_11` (`bus_export`). A receiver still needs to connect that statement to its requested goal (@fig-zolean-tactic-arch).
 
 === SAT refutations with generation stamps
 
-An LRAT certificate (#link(<appD-lrat-rup>)[Appendix D.3]) proves a CNF unsatisfiable by a sequence of clauses, each justified by reverse unit propagation: assume the clause false, propagate through listed earlier clauses, and reach a conflict. The obvious implementation keeps an assignment array and clears it between steps. In a circuit, mutable memory that must be reset is expensive, and hashing the assignment to authenticate it is worse. The LRAT region keeps no mutable state. Each assignment entry is a `RupAssignMeta` word packing a 24-bit step identifier, a 24-bit variable, a sign bit, and a 2-bit justification kind. An entry counts only if its step identifier matches the current step, so "clearing" the assignment is just incrementing the step counter, and lookups use keyed table reads with no hashing.
+An LRAT step (#link(<appD-lrat-rup>)[Appendix D.3]) justifies a new clause by reverse unit propagation. Assume the clause false, propagate through listed earlier clauses and reach a conflict. A fresh assignment for every step appears to require clearing a table. Instead, each `RupAssignMeta` word carries a 24-bit step identifier, a 24-bit variable, a sign bit and a two-bit justification kind. Only entries stamped with the current step count. Incrementing the identifier makes the previous assignment inaccessible.
 
-The benchmark statement `∀ x : UInt64, u64_roundtrip x` says that unpacking a 64-bit integer into eight little-endian bytes and repacking them returns the original. Bit-blasted, its negation is a CNF of `258` variables and `643` clauses: two unit clauses, ten gate clauses for each of the 64 output bits, and one large disjunction asserting that some bit differs. The LRAT refutation of that CNF, checked in `lrat_rup` and exported on the bus, proves the universally quantified statement over all $2^(64)$ inputs.
+The example unpacks a 64-bit integer into eight little-endian bytes and repacks them. Its negation asks whether any output bit differs. The CNF has 258 variables and 643 clauses, including ten gate clauses for each bit, two unit clauses and one final disjunction. `lratRupBook_u64_roundtrip_forall_sound` connects a checked refutation of this formula to the round trip for every `UInt64`. The linked benchmark calls `verify_conditional`. Its slot 0 still assumes the implication from the reflected predicate to the precise exported Lean goal.
 
 === Linear arithmetic, polynomial identities, and congruence closure
 
-`R_farkas_lia` checks Farkas certificates for integer linear infeasibility: a non-negative combination of the hypotheses whose left-hand side cancels and whose right-hand side is a negative constant. Coefficients are `SignedCoeff` words, a sign bit and a 31-bit magnitude, and every multiplication checks that its high word is zero, the same discipline as the `R_14` fix above.
+`farkas_lia` checks a nonnegative linear combination of inequalities whose left sides cancel while the right side becomes negative. A `SignedCoeff` has a sign bit and a 31-bit magnitude. Multiplication checks the high product word for overflow.
 
-`R_pac_grobner` checks that a polynomial lies in an ideal by verifying an explicit identity $p = sum_i c_i g_i$ over $ZZ[x_0, ..., x_3]$. Its first mode computes both sides exactly as sorted sparse coefficient lists and merges them. That mode is exact but its cost grows with the number of monomials. The second mode evaluates both sides at `max_deg + 1` distinct points modulo four primes, $2^(61) - 1$, $2^(61) - 31$, $2^(61) - 45$, and $2^(61) - 229$, using Horner's rule. After the four variables are substituted into a single variable $t$, two univariate polynomials of degree at most `max_deg` that agree at `max_deg + 1` points are identical, and a bound on the coefficients' $ell_1$ norm below the product of the four primes (which exceeds $2^(243)$) guarantees that the residues determine the integer coefficients uniquely. The host first verifies the identity exactly over $ZZ[t]$ and derives the evaluation points from a `ts12` Fiat–Shamir chain in $[0, 2^(15))$, so the prover cannot choose them.
+The sparse mode of `pac_grobner` checks $p = sum_i c_i g_i$ in $ZZ[x_0, ..., x_3]$ by merging sorted monomial lists. Horner mode checks an evaluation at a supplied point modulo four primes. The scope of the resulting proposition changes with the mode.
 
-`R_cc_node` checks congruence-closure certificates for chains of equalities between applications. The certificate is a union-find forest: each node points to a parent whose `ccRank` is lower, so the forest has no cycles and every path to a root terminates. No hashing is needed, because the nodes are already certified expressions.
+#counterexample-box(
+  "Four primes at one point",
+  [Take generator $t$, cofactor $2$ and goal $t+2$. At $t=2$ both $2t$ and $t+2$ evaluate to four, even over the integers. At zero their constant terms disagree, so $t+2$ cannot belong to the ideal generated by $t$. `verify_pac_ideal_membership_zk` requires sparse mode. A separate host builder checks a univariate coefficient identity before emitting several CRT evaluations and rejects this example.],
+  src: "panzk-zkvm/src/reflective_tactics.rs",
+)
+
+`cc_node` checks equalities using a ranked union-find forest. A justification cites a hypothesis or identifies applications whose functions and arguments already agree. Strictly decreasing ranks on parent edges rule out cycles. Interpreting the result as kernel conversion also requires the hypotheses to denote definitional equalities.
 
 #figure(
   kind: image,
@@ -287,46 +354,108 @@ The benchmark statement `∀ x : UInt64, u64_roundtrip x` says that unpacking a 
       #set par(justify: false, leading: 0.42em)
       *`zklean_semvm.sembook`*\
       #text(size: 7.1pt)[
-        `R_0`–`R_16`: CIC over `EnvRoot`\
-        `R_17`–`R_23`: custom inductives\
+        `R_0`–`R_16` CIC over `EnvRoot`\
+        `R_17`–`R_23` custom inductives\
         bus hypotheses, modus ponens
       ]
     ],
     node((2, 1), fill: rgb("#f3f7ee"), inset: 5.5pt, corner-radius: 4pt, width: 136pt)[
       #set par(justify: false, leading: 0.42em)
       *Hiding `ZKU1` receipt*\
-      #text(size: 7.1pt)[goal holds under `EnvRoot`;\ no proof term revealed]
+      #text(size: 7.1pt)[`EnvRoot` and goal\ check both imports]
     ],
     edge((0, 0), (2, 0), "->", label: text(size: 7.0pt)[ranked DAG witness]),
     edge((0, 1), (1, 1), "->"),
     edge((1, 1), (2, 0), "->", stroke: 0.85pt + rgb("#7a4b1e")),
     edge((2, 0), (2, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 7.0pt, fill: rgb("#2f6b3c"))[`ZKU1`]),
   ),
-  caption: [`.zolean` verification pipeline. Untrusted export derivations, custom inductive blocks, and reflective-tactic certificates are linked across `DRGLINK/BUS/v1` into the pinned 24-region kernel book.],
+  caption: [The producer supplies syntax and a derivation to the kernel. A tactic export supplies one premise of modus ponens. The receiver must also discharge the bridge implication.],
 ) <fig-zolean-tactic-arch>
 
-#spec-card(
+#block(breakable: false, spec-card(
   "Reflective tactic book",
   tag: "reflective_tactics.sembook · PROPV1",
   purpose: [Check SAT, linear-arithmetic, polynomial-ideal, and congruence certificates natively and export the proved proposition to the kernel.],
-  inputs: [LRAT step list with `RupAssignMeta` stamps; Farkas multipliers as `SignedCoeff`; ideal cofactors with mode 0 (sparse merge) or mode 1 (CRT4 Horner); ranked union-find forest.],
+  inputs: [Stamped LRAT steps, signed Farkas multipliers, sparse polynomial terms, CRT evaluations or a ranked union-find forest.],
   outputs: [A `48 B` bus commitment to the proved statement under schema `PROPV1`.],
   law: [`lratRupBook_sound`, `lratRupBook_u64_roundtrip_forall_sound`, `farkasLiaBook_sound`, `pacMergeBook_sound`, `pacCrt4Book_sound`, `ccBook_sound`, `ccBook_defEq_sound`.],
-  refusals: [Stale or forged stamps, non-conflicting RUP step, Farkas product overflow, CRT $ell_1$ bound violation, non-descending `ccRank`.],
+  refusals: [Stale or forged stamps, non-conflicting RUP step, Farkas product overflow, single-point evaluation offered as ideal membership, non-descending `ccRank`.],
   proof: [PanZk/ZkLean/ReflectiveTacticBooks.lean · PanZk/ZkLean/ReflectiveTacticLratU64.lean · reflective_tactics.rs],
-)
+))
 
 == Measured latency
 
-The repository's reproducible benchmark (`examples/zklean_reproducible_bench.rs`) proves each workload at the `Standard128` profile with hiding `ZKU1` and no synthetic environment axioms, and prints prove and verify times. The table records one run; the benchmark prints its numbers rather than storing them, so a reader should rerun it rather than treat these as fixed.
+A producer searching for a smaller proof starts with a receiver-supplied `Claim`. The search in `zolean/search.rs` accepts padded hiding certificates for ordinary theorem entries with no bus ports. Every candidate must match the domain, root, goal, profile and an allowed public capacity. A new derivation is admissible under that policy. Changing the checker or the theory requires fresh justification.
+
+The following local measurements use `Everyday80` on arm64 macOS with two workers. The Lean example checks $1+1=2$ under a trusted `Init` prefix. In HOL let $P(n)$ mean that a prime at least $n$ exists. The producer specializes an approved result under the pinned prime library and can compose two equalities before transporting the proof or transport it twice.
 
 #manual-table(
-  (180pt, 64pt, 64pt, 1fr),
-  [*Workload (`Standard128`, hiding `ZKU1`)*], [*Prove*], [*Verify*], [*Regions exercised*],
-  [`one_add_one` (exported CIC theorem)], [`1.72 s`], [`21.5 ms`], [`zklean_semvm.sembook`, `R_0`–`R_16`],
-  [`∀ x : UInt64, u64_roundtrip x`, standalone], [`0.83 s`], [—], [`lrat_rup` in `reflective_tactics.sembook`],
-  [`∀ x : UInt64, u64_roundtrip x`, linked], [`1.59 s`], [`25.1 ms`], [`lrat_rup` $->$ `PROPV1` $->$ `zklean_semvm`],
-  [Custom inductive block], [`615 ms`], [`23.8 ms`], [`zklean_semvm.sembook`, `R_17`–`R_23`],
+  (1fr, 72pt, 76pt, 80pt),
+  [*Goal and candidate*], [*Produce*], [*Check*], [*Receipt*],
+  [Lean export, small], [3.665 s], [32.985 ms], [782,440 B],
+  [Lean compiled, small], [3.550 s], [32.303 ms], [780,152 B],
+  [Lean compiled, wide], [7.454 s], [34.336 ms], [838,656 B],
+  [$P(2026)$, transitivity, small], [0.909 s], [14.534 ms], [451,488 B],
+  [$P(2026)$, two transports, small], [0.857 s], [14.209 ms], [450,704 B],
 )
 
-The verify column is what a chain program or remote peer pays. It is tens of milliseconds whether the theorem was a one-line arithmetic fact, a SAT refutation over all 64-bit integers, or a new inductive type, because the receipt's size depends on the book and not on the library the proof drew from.
+Production begins with a prepared derivation and ends with serialization. Checking is the median of five decodes and verifications with the expected statement already loaded. The Lean optimizer removed seven of 715 facts. Changing the capacity affected these times more than eliminating those facts. Fresh proof randomness and timing noise can change the ranking. The measurements in `docs/notes/math-certificates.md` exclude theory loading and report elapsed time on the local host.
+
+== A repository of mathematical proofs <sec-zolean-repository>
+
+Suppose another producer finds a cheaper proof of $P(2026)$. How can a library keep both receipts, a reader substitute one for the other and a storage provider recover exactly the first one? The `proof_repository` example gives these choices separate identifiers.
+
+#manual-table(
+  (90pt, 1fr),
+  [*Identifier*], [*What the digest binds*],
+  [Theorem], [Closed domain, verifier book digest, theory or environment root and requested goal.],
+  [Permit], [Theorem ID, profile and exact public capacity including region widths, arena and hash capacities and fuel. A receiver chooses a set of permits.],
+  [Realization], [SHA-256 of the complete receipt. A separate manifest ID identifies the encoded storage groups.],
+  [Release], [Admission policy, sorted parent IDs, count and Merkle root of sorted triples of theorem, receipt and manifest IDs.],
+)
+
+A release can fork. In the example two branches inherit a Lean proof. One adds $P(2026)$ and the other adds a bundle of eight conclusions for 2026 through 2033. Merging in either order yields the same release ID. A second proof of the bundle brings the collection to four receipts for three theorems. `advance` checks exact inclusion against previously trusted parents and verifies new evidence. `audit` follows history and checks all artifacts. `resolve` needs only one available, verified realization of the requested theorem.
+
+A release parent records publication history. A proof parent supplies a premise. `ProofAnchor` can establish membership in a published catalog, and `ApprovedUnion` checks the union of admitted catalogs. `ProofRepository.lean` proves inheritance of admission in the abstract model unless a commitment opens to distinct catalogs. A fresh theorem still needs admission under the reader's policy. The example runs that verifier on the host.
+
+=== Linking conclusions from independent producers
+
+The HOL linker takes two sealed inputs, $P(2026)$ and the eight-conclusion bundle. It reconstructs a local theory whose two assumptions match the full parent sequents in order, including their hypothesis lists. Selector 7 projects $P(2033)$. Pairing this with the first input gives the ordered result $(P(2026), P(2033))$.
+
+A receiver can replay the public projection and pairing or verify a new receipt under the two-assumption root. `verify_closed` excludes open bus imports. The local theory still includes both assumptions. To obtain the result under the original library the receiver checks both parents and matches their sequents. Replacing the bundle with a second approved realization worked without reissuing the link. Changing selector 7 to 6 failed.
+
+#example-box("One bundle, two projections and one join")[
+  The `hol_diamond` example uses the bundle alone as rank 0. Ranks 1 and 2 each import rank 0, selecting indices 0 and 7 respectively. Rank 3 imports ranks 1 and 2 in order. The verifier checks the shared parent once, rejects cycles and requires every rank to contribute to the requested result. One cold run checked all four receipts, 1,985,808 bytes, in 67.68 ms excluding plan construction. Swapping the two projections failed. Substituting the other bundle succeeded with the same plan ID.
+]
+
+A cold reader of this diamond needs all four proofs. #link(<ch-recursion>)[Chapter 18] examines the stronger requirement of accepting a descendant from prior joins after the original leaves have disappeared.
+
+== Planning evidence and delivery <sec-zolean-planning>
+
+The `evidence_plans` example chooses one admitted producer for each missing output and charges shared dependencies once. It records ordered imports, including repetitions, and rejects a dependency on a pending ancestor. The planner enumerates small catalogs. The receiver runs the checker for the entire candidate plan.
+
+For the same ordered HOL pair, the receiver can permit the public recipe, require sealed links or insist on two separately proved projections. In the `Everyday80` example each policy selected the smallest admissible set of receipts that passed verification.
+
+#manual-table(
+  (77pt, 1fr, 92pt),
+  [*Policy*], [*Receipts and inference*], [*Payload*],
+  [Public], [Single proof and bundle, with public projection and pairing], [992,832 B],
+  [Sealed], [Single proof, bundle and conditional link], [1,491,048 B],
+  [Diamond], [Bundle, two projections and a join], [1,985,808 B],
+)
+
+Substituting the smaller single proof in the bundle position failed. Retrying with a second bundle succeeded at 1,987,384 bytes. Corrupting the join too left no valid diamond. These totals exclude failed attempts and transport. #link(<ch-recursion>)[Chapter 18] shows how a second request can change the cheapest plan. For its two competing sets, the 54,792-byte difference disappears under coded pickup. Both require 4,195,072 reply bytes.
+
+For $R$ readers each checking $K$ times, let $A$ include one production or the whole search, plus publication. Let $V$ be the cost of one verification, $t$ the transfer cost per byte, $B$ the missing pickup bytes per reader and $D$ the per-reader reconstruction cost. The serial cost model is
+$ A + R (K V + t B + D). $
+For a posted receipt, production and publication are sunk costs. A retained authenticated group can reduce $B$ for one realization only.
+
+In a separate `Everyday80` search for $P(2026)$, small transitivity cost 51.26 ms more to produce than small equality transport and saved 0.1605 ms per check. At a hypothetical 80 ns per byte with whole-object slots sized to each proof, choosing transitivity in advance broke even at 77 readers. Paying for all four trials took 4,995 readers against the same baseline. A second run favored transitivity at one reader. `python3 docs/notes/receipt-pricing.py --sweep` reproduces the model. Public shapes, timing, repeated commitments and selection across trials can disclose information. Hiding of an individual witness supplies no joint privacy argument for the search.
+
+=== Paying for a theorem and recovering its bytes
+
+The repository uses four groups of eight encoded rows per receipt. Any two intact groups supply the 16 rows needed to reconstruct it. The reader checks the manifest, padding and re-encoding, compares the receipt digest and verifies the theorem. Losing a group can leave enough rows for recovery. Losing a replica of the two-server pickup protocol is a different failure.
+
+In the local `scripts/check-proof-delivery --paid` example, two receipts for $P(2026)$ had different digests. The first earned 4,000,000 lamports and the second earned zero. After removal of the direct copies, group 2 alone failed. Adding group 3 recovered the exact winner and earned a separate 1,000,000-lamport recovery award. Both recipients spent their awards. Repeating recovery earned zero. A request for 2027 or a changed library root failed.
+
+The sponsor verified HOL on the host and controlled the escrow keys. LiteSVM checked signed transfers in one local bank. Both loopback replicas held every group. The exercise establishes pickup and payment within those conditions. Continued custody, independent operators and collection without sponsor cooperation require additional mechanisms.

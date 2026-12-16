@@ -3,33 +3,30 @@
 
 = Protocol classes and upgrades <ch-bushels>
 
-Chapter 2 established where private state lives (`Lair`s and `PrefixRadixUmem`) and how individual `Cell` instances guard their capabilities. This chapter specifies how program behavior is defined, upgraded, and optimized without forking asset identities, bricking user funds, or handing confiscation power to an upgrade multisig.
+Bob goes offline with a claim against Alice's treasury. While he is away,
+the class controller changes the program. Can Bob still identify his asset?
+Can he use the old exit circuit? Is there anything left to withdraw? Each
+question needs a different invariant. A fourth question arises if Bob left
+a call pending. The new program may owe him a particular reply handler.
 
-== Bushel classes and reflective MetaBushel
+== The address of a class
 
-Smart-contract platforms usually force protocol authors into a painful binary choice. If an application's asset identity is derived from a fixed code or verification-key hash (`AssetId = H(vk)`), fixing a bug or adopting a faster proving circuit changes `vk` and splits every circulating token and liquidity pool into two incompatible namespaces (`vk_derived_id_forks`). The usual alternative—routing every call through an on-chain mutable proxy owned by a developer multisig—preserves the address, yet gives the multisig unrestricted power to replace the logic with code that steals or freezes every user's balance.
-
-DreggOS escapes both halves of that dilemma through the *`Bushel`*: an anchor-free behavioral and conservation class whose instances are `Cell`s. Rather than storing class descriptors inside a privileged chain-level registry, every `Bushel`'s class descriptor is itself an object—an instance of the reflective root class `MetaBushel` (`metaBushelId = 0`). Because `MetaBushel` governs all class descriptors including its own, it forms a reflective fixed point (`meta_is_instance_of_itself`, a definitional identity over ID assignment). Upgrading a class, rotating its circuit, or pinning a transfer hook is therefore an ordinary capability-authenticated invocation against that class's `MetaState` object (@fig-metabushel-hierarchy).
-
-Each class descriptor's `MetaState` holds seven fields:
-- `vk` (`Digest50`): digest of the currently active `methodTable` (`SVB6` `.sembook`).
-- `floorSpec` (`Digest50`): the *immutable* genesis safety-and-liveness floor specification that no future upgrade can weaken or overwrite.
-- `upgradePolicy` (`AuthPolicy`): the class controller principal together with an optional `ratchetMinDrop` threshold enabling permissionless circuit optimization.
-- `defaultDomain`: advisory default ordering domain for newly spawned `Cell`s (live custody belongs per-cell in `CellAnchorRecord`, never on `MetaState`).
-- `minConservationGrade`: minimum asset-conservation verification tier enforced across the class.
-- `transferHook` (`Option Digest50`): optional pinned `SVB6` `IssuerHook` residual membrane that must co-sign every non-zero `MixedJoint` or `CoReceipt` transfer delta involving this class's issued asset.
-- `layout` (`Digest50`) and `layoutEpoch` (`Nat`): the state-commitment layout identifier and its monotonic migration counter.
+A *Bushel* defines the behavior of a class of cells. Its own descriptor is
+a cell of `MetaBushel`, class zero. The descriptor for class 7 lives at
+`(0, 7)`. The reflective base case is `(0, 0)`, the class object of
+`MetaBushel` itself. Bob's power to invoke a method on `(7, 1)` gives him
+no corresponding authority over `(0, 7)`.
 
 #figure(
   diagram(
-    spacing: (16pt, 18pt),
+    spacing: (10pt, 18pt),
     node-stroke: 0.7pt + luma(60),
     edge-stroke: 0.8pt + rgb("#1f4e78"),
     node((1, 0), fill: rgb("#eaf0f6"), inset: 6.5pt, corner-radius: 4pt, width: 175pt)[
       #set par(justify: false, leading: 0.42em)
       *`MetaBushel` (`metaBushelId = 0`)*\
       #text(size: 7.4pt)[
-        Reflective root class (`MetaOp`):\
+        Class operations\
         `upgradeVk` · `ratchetOptimize` · `setTransferHook`
       ]
     ],
@@ -37,217 +34,310 @@ Each class descriptor's `MetaState` holds seven fields:
       #set par(justify: false, leading: 0.42em)
       #text(size: 7.3pt, fill: rgb("#1f4e78"))[
         *`InstanceOf`*\
-        _(reflective fixed point:\ `meta_is_instance_of_itself`)_
+        _Meta is its own class_
       ]
     ],
     edge((1, 0), (2, 0), "->", bend: -24deg, stroke: 0.8pt + rgb("#1f4e78")),
     edge((2, 0), (1, 0), "->", bend: -24deg, stroke: 0.8pt + rgb("#1f4e78")),
-    node((1, 1), fill: rgb("#f3f7ee"), inset: 6.5pt, corner-radius: 4pt, width: 225pt)[
+    node((1, 1), fill: rgb("#f3f7ee"), inset: 6.5pt, corner-radius: 4pt, width: 214pt)[
       #set par(justify: false, leading: 0.42em)
       *`Bushel` Class Object (`BushelId = 7`)*\
       #text(size: 7.4pt)[
-        • Immutable: `BushelId = 7`, `floorSpec`, `AssetId == 7`\
-        • Evolvable: `vk` (method table), `layout` + `layoutEpoch`, optional `SVB6` `IssuerHook`
+        • Fixed `BushelId = 7`, `floorSpec`, `AssetId == 7`\
+        • Mutable `vk` (method table), `layout` + `layoutEpoch`, transfer hook
       ]
     ],
     edge((1, 0), (1, 1), "->", label-side: right, label: text(size: 7.2pt)[`classInstance 7`]),
-    node((0, 2), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
+    node((0, 2), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 105pt)[
       #set par(justify: false, leading: 0.42em)
       *`Cell (7, 1)`*\
       #text(size: 7.3pt)[
-        Treasury on Spine\
+        Treasury\
         Survives `vk -> vk'`
       ]
     ],
-    node((1, 2), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
+    node((1, 2), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 105pt)[
       #set par(justify: false, leading: 0.42em)
       *`Cell (7, 2)`*\
       #text(size: 7.3pt)[
-        Grant pool on Solana\
-        Independent `CellAnchorRecord`
+        Grant pool\
+        Independent ordering record
       ]
     ],
-    node((2, 2), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
+    node((2, 2), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 105pt)[
       #set par(justify: false, leading: 0.42em)
       *Issued Asset*\
       #text(size: 7.3pt)[
         `AssetId == 7`\
         Upgrade-invariant\
-        (zero liquidity fork)
+        class identifier
       ]
     ],
     edge((1, 1), (0, 2), "->"),
     edge((1, 1), (1, 2), "->"),
     edge((1, 1), (2, 2), "->", stroke: 0.8pt + rgb("#7a4b1e")),
   ),
-  caption: [Reflective `MetaBushel` hierarchy illustrated on `Bushel #7`. `MetaBushel` (`id = 0`) is its own class object; `Bushel #7` separates immutable identity (`AssetId == 7`, `floorSpec`) from mutable proving code (`vk`), while sibling instances `Cell (7, 1)` and `Cell (7, 2)` retain independent anchor custody.],
+  caption: [Class 7 is object `(0, 7)`. Replacing its table preserves the identifiers of the class, both cells and the issued asset. Each cell retains its own ordering record.],
 ) <fig-metabushel-hierarchy>
 
-=== Upgrade-invariant asset identity and surface elaboration
+The class identifier names the asset (`upgrade_keeps_identity` in
+`Bushel/Meta.lean`). An injective encoding of the program digest would give
+every version a new name.
 
-Because `AssetId` is defined directly as the issuing `BushelId`—never as a hash of `vk`—an accepted `upgradeVk` rotates the active proving circuit while leaving `BushelId = 7`, every existing `CellId` such as `(7, 1)` and `(7, 2)`, and every circulating note of `AssetId = 7` intact.
-
-Authors write bushels in Lean 4 using the `protocol_class` surface elaborator. The elaborator checks packed `<= 64`-bit state layouts (`sem_packed`), named `DRGLINK/BUS/v1` ports (`conservation`, `promise`, `notify`, `issuerHook`), and `@confluent` versus `@ordered` method annotations. It also verifies statically that one and only one `floor` exit method sets `exitMethodBit = 0x8000000000000000` (while clearing that bit on every non-floor method), compiling the verified specification directly into a canonical `SVB6` `.sembook`.
-
-#counterexample-box(
-  "VK-derived asset forking and instance-grant escalation",
-  [Two structural refuters pin class boundaries in `Meta.lean`. First, any injective mapping from `vk` to `AssetId` produces distinct asset identifiers before and after a nontrivial circuit upgrade, stranding circulating balances and splitting liquidity pools. Second, a capability grant scoped to instances of a bushel (such as Bob's stipend grant on `Cell (7, 1)`) can never invoke `upgradeVk` on the bushel's `MetaBushel` class object, even if the caller attempts to spoof `AuthCtx.target`.],
-  src: "PanZk/Bushel/Meta.lean",
+#manual-table(
+  (148pt, 1fr),
+  [*Rust `MetaState` fields*], [*Meaning to the receiving host*],
+  [`vk`, `method_table`], [The digest covers ordered entries with a 64-bit selector, 50-byte circuit digest and flags for confluence and reading the era.],
+  [`floor_spec`, `controller`], [The fixed safety and progress commitment and the upgrade principal.],
+  [`layout`, `layout_epoch`], [The state encoding and a counter incremented on accepted layout changes.],
+  [`ratchet_min_drop`, `current_measure`], [The optimization threshold and current cost in the receiver's measure.],
+  [`default_domain`], [A suggested ordering domain for new cells. Existing cells have their own records.],
+  [`min_conservation_grade`, `transfer_hook`], [Required conservation grade and optional issuer condition for value transfers. Check the actual transfer path for enforcement.],
 )
 
-== Proof-carrying upgrade floors and unilateral exit
+The method table names circuits. The receiver must resolve those names,
+choose its checker and connect the checked statement to the proposed
+table. For authoring and compiling methods see
+#link(<ch-compiler>)[Chapter 17].
 
-When a controller calls `MetaOp.upgradeVk newTable newLayout cert`, `MetaBushel` does not rely on a timelock or social consensus to keep the controller honest. Instead, `metaStep` gates the upgrade on three cryptographic checks. First, the caller's self-bound `AuthCtx` must act for `upgradePolicy.controller` on operation bit `0` of the class object itself. Second, if `newLayout != layout`, the certificate must satisfy `checkLayout`, proving that every state commitment readable under the old layout remains readable under `newLayout` and advancing `layoutEpoch` by one. Third, and most importantly, a `.zolean` proof (#link(<appD-cic>)[Appendix D.1], Chapter 7) must pass `FloorTheory.check`, certifying *both* safety refinement (`Refines`: every transition admitted by `vk'` is permitted by `floorSpec`) *and* liveness (`FloorLive`: from every state that `floorSpec` considers live, `vk'` admits a progress transition).
+== What an upgrade must preserve
 
-#rationale("Why safety refinement alone lets an attacker brick the class")[
-  A subtle trap catches naive proof-carrying upgrade designs: *dead code refines every safety specification*. A circuit that unconditionally rejects every invocation has an empty set of admitted transitions, so every transition it admits vacuously satisfies the genesis safety predicate (`dead_code_refines_every_floor`). Under a safety-only gate, a hostile or buggy controller could push a bricked circuit and freeze every user's assets forever. Requiring `FloorLive` alongside `Refines` proves `dead_code_has_no_certificate` and makes `metaStep` reject dead upgrades with `.refused .floorRegression`.
+The *floor* specifies permitted behavior and identifies situations in
+which progress is due. The controller can propose `UpgradeVk` against the
+class object. The host authenticates the call, checks its target and
+sequence, and asks its configured `FloorChecker` about the new table.
+The Lean interface `FloorTheory` states the contract of a successful check.
+
+- *Refinement* requires every behavior of the candidate to be permitted
+  by the floor.
+- *Liveness* requires some progress behavior of the candidate from each
+  situation the floor counts as live.
+- *Layout compatibility* requires the new layout to read the commitments
+  readable by its predecessor. The host checks compatibility on a layout
+  change and refuses overflow of the layout epoch.
+
+#rationale("Why an empty program passes the first test")[
+  A program refusing every call admits no forbidden behavior. It satisfies
+  refinement vacuously. If the floor names even one live situation, that
+  program cannot provide a progress step there. A floor that promises some
+  progress may still permit losing a particular method. Write down what
+  counts as progress before entrusting value to the class.
 ]
 
-=== Layout-free genesis exit
+These are semantic obligations of the checker. A Rust trait implementation
+can return a Boolean for any reason. The argument in `Meta.lean` assumes
+soundness, and each deployment has to supply it. The witness format and
+admitted propositions depend on that deployment
+(#link(<ch-zolean>)[Chapter 7]).
 
-Even a valid `FloorLive` proof establishes only that a live transition *exists* mathematically for `vk'`; it cannot force a hostile controller to publish the proving key or circuit source of `vk'` off-chain. If the controller upgrades to a valid circuit and then hides its proving key, users still cannot generate proofs under `vk'`.
+=== Carrying the old exit
 
-DreggOS closes proving-key withholding through the admission predicate `admitsTurnVk ms isExit turnVk`. Ordinary turns (`isExit = false`) are admitted only under the current active `ms.vk`, preventing users from bypassing upgraded business rules by replaying old code. Floor exits (`isExit = true`), by contrast, are permanently admitted under *either* `ms.vk` *or* the immutable genesis `ms.floorSpec` (`unilateral_floor_exit_survives_any_upgrade`).
-
-When an upgraded bushel extends its memory spatially on `PrefixRadixUmem` as $S_"new" = S_"floor" * S_"ext"$ (`pFloor ⊥ pExt`), a user exercising genesis floor exit runs the original genesis circuit directly over `S_floor` (prefix `[0, 1]` in Alice's `Cell (7, 1)`) while carrying `S_ext` as an untouched `50 B` `blindSibling` digest—needing zero layout-migration cooperation from the controller (`spatial_floor_exit_layout_free`).
+An owner who retained the floor table and its exit circuit may be able to
+leave even when the new circuit is unavailable. `admits_turn_vk` allows
+the current table for ordinary methods, and also the immutable floor digest
+for exits. The high bit of the selector marks an exit.
 
 #spec-card(
-  "Proof-carrying class upgrade and permanent floor exit",
-  tag: "MetaOp.upgradeVk / admitsTurnVk",
-  purpose: [Upgrade a `Bushel`'s proving code and optional memory layout without changing `BushelId` or `AssetId`, while guaranteeing safety, liveness, and permanent unilateral user exit.],
-  inputs: [Class `MetaState`, self-bound controller `AuthCtx`, candidate `newTable`, `newLayout`, and `.zolean` `FloorTheory` certificate `cert`.],
-  outputs: [Updated `MetaState` with `vk := tableDigest newTable`, unchanged `floorSpec` and `BushelId`, and `layoutEpoch + 1` if `newLayout != layout`.],
-  law: [(1) `Refines vk' floorSpec` and `FloorLive vk' floorSpec` hold in every reachable state; (2) `admitsTurnVk` permanently accepts floor exits proved under immutable `floorSpec`; (3) under spatial extension `S_floor * S_ext`, floor exit executes layout-free.],
-  refusals: [`.unauthorizedCaller` (wrong principal or instance-scoped grant), `.floorRegression` (safety violation or dead/bricking code), `.incompatibleLayout` (unreadable prior commitments), or attempting a non-exit turn under `floorSpec`.],
-  proof: [PanZk/Bushel/Meta.lean (upgrade_keeps_identity, meta_floor_invariant, unilateral_floor_exit_survives_any_upgrade, spatial_floor_exit_layout_free)],
+  "A user-supplied exit circuit",
+  tag: "submit_floor_exit_with_witness_circuit",
+  purpose: [Let a user bring the floor table and serialized slab circuit to a host that lacks them.],
+  inputs: [A class turn under the floor digest, the ordered floor table and the exit circuit. The user needs enough current state and witness data to prove the turn.],
+  law: [The table must hash to `floor_spec`. The method and supplied circuit must match, and the selector must mark an exit even if the floor is also current. The proof binds the instance, table, circuit, nullifier and next commitment.],
+  refusals: [Frozen cell, wrong table, non-exit, missing instance, stale pre-state, mismatched post-state, repeated nullifier, wrong proof configuration or failed proof.],
+  outputs: [The host records the nullifier, installs the next commitment and journals an acceptance with an empty asset delta vector. A payment needs a value path that consumes the authorized result.],
+  proof: [`bushel_host.rs`, `verify_and_journal_class_turn`],
 )
+
+Check how the class was registered. This path needs a table whose digest
+actually equals the floor. A deployment using a commitment to a theorem
+statement as its floor needs its own link to executable exit code. A
+theorem digest alone supplies no such table.
+
+=== Keeping value behind the exit
+
+Separate the protected region of memory from the extension. If the
+original exit sees all its inputs at $p_F$ and $p_F perp p_E$, the
+extension at $p_E$ can be replaced by its digest. The layout result in
+`PrefixUmem.lean` gives the same exit deltas and post-root with either
+view whenever the floor exit succeeds.
 
 #counterexample-box(
-  "Dead code refines every floor, and genesis floors refuse non-exits",
-  [A dead verification key that rejects every call satisfies `T.Refines vk' floor` vacuously (`dead_code_refines_every_floor`). Coupling `FloorLive` into `FloorTheory.check` proves `dead_code_has_no_certificate` and causes `metaStep` to return `.refused .floorRegression`. Conversely, invoking a non-exit method under an older genesis `floorSpec` is refused so users cannot bypass upgraded business logic.],
-  src: "PanZk/Bushel/Meta.lean",
+  "A successful exit returning nothing",
+  [In `UmemPcm.lean` an exit returns 100 units for a funded page. A new
+  method changes that page to a drained one while preserving both paths.
+  The exit still runs on the full and blinded trees. Both return empty
+  deltas. The agreement is exact, and the owner gets nothing.],
+  src: "tooth_spatial_upgrade_without_reserve_drains_exit_value",
 )
 
-== Permissionless circuit optimization with MeasureRatchet
+The stronger theorem starts with a funded, separated state. Every method
+in the sequence must preserve the spatial split and a predicate describing
+the protected reserve. The original exit must recover the promised value
+whenever that predicate holds. By induction the reserve survives, and the
+exit recovers its value with the extension hidden. A method confined to a
+disjoint subtree preserves the reserve automatically. A method touching the
+treasury needs a semantic argument about what remains owed. The full statement is
+`spatial_upgrade_preserves_floor_exit_value` in `Bushel/UmemPcm.lean`.
 
-Suppose an external cryptographer discovers a tighter `sem_vm` compilation that cuts `Bushel #7`'s proving cost from `1,000` rows to `600` rows without altering its semantics. Requiring the original controller to stay online forever to sign performance improvements re-introduces a human bottleneck.
+For Bob, instantiate the recovery predicate with his payment and check the
+actual recipient, amount and resulting root. Merely requiring a nonempty
+delta would allow a payment of one unit to somebody else.
 
-When a class sets `upgradePolicy.ratchetMinDrop = some d` with `d >= 1`, `MetaOp.ratchetOptimize` lets *any* unprivileged stranger install a cheaper circuit `vk'` with zero controller signature (`stranger_optimization_accepted`). Making permissionless optimization safe, however, requires defeating two attacks that break a naive "accept any smaller circuit passing `FloorTheory`" rule (@fig-upgrade-ratchet-gates).
+== Opening optimization to a contributor
 
-The first attack is *Goodhart feature lobotomy*. If the cost metric counts circuit rows, an attacker can "optimize" a rich protocol by deleting optional methods that users rely on. Because the stripped circuit still satisfies genesis safety and still admits the genesis floor exit, it sails past `Refines` and `FloorLive`! `MeasureRatchet` blocks this by requiring `FloorTheory.PreservesDefined oldVk newVk`: every behavior admitted by the currently active `oldVk` must remain admitted by `newVk`. Any candidate that drops an existing behavior is refused as `.goodhartFeatureLoss`.
-
-The second attack is *zero-drop cache churn*. Without a positive descent requirement, a griefer could repeatedly submit equivalent circuits of equal cost (or drop cost by zero) to invalidate every client's proving-key cache forever. `ratchetOptimize` therefore mandates `s'.currentMeasure + d <= s.currentMeasure` with `d >= 1`. Sub-threshold submissions fail with `.measureNotReduced`, and because `currentMeasure` is a natural number, every chain of accepted ratchets is finite—bounded above by the initial measure divided by `d`.
-
-#example-box("Accepting a 600-row speedup while blocking a 200-row lobotomy on Bushel #7")[
-  Suppose `Bushel #7` runs `vk_1`, which admits `{exit, spendPartial}` at `currentMeasure = 1,000` rows with `ratchetMinDrop = some 100`.
-  1. *Honest stranger optimization:* An external researcher compiles `{exit, spendPartial}` into `vk_2` at `600` rows with a `.zolean` certificate proving `Refines`, `FloorLive`, layout compatibility, and `PreservesDefined vk_1 vk_2`. Because `600 + 100 <= 1,000`, `metaStep` accepts `vk_2` with no controller signature; `AssetId = 7` and `Cell (7, 1)` continue undisturbed at `40%` lower proving cost.
-  2. *Adversarial feature lobotomy:* A malicious stranger strips `spendPartial` to submit an exit-only circuit `vk_lob` at `200` rows. Although `vk_lob` refines `floorSpec`, remains `FloorLive`, and beats `600` by `400` rows, it fails `PreservesDefined vk_2 vk_lob` and is rejected as `.refused .goodhartFeatureLoss`.
-  3. *Zero-drop griefing:* Resubmitting an isomorphic `600`-row circuit fails `600 + 100 <= 600` and is rejected as `.refused .measureNotReduced`.
-]
+A *ratchet* is a replacement that preserves every previously admitted
+behavior and decreases a natural-number measure. With a positive
+`ratchet_min_drop` the class permits any authenticated principal to offer
+one. With zero or no threshold, the controller retains the right and
+must still improve the measure by at least one.
 
 #figure(
-  diagram(
-    spacing: (20pt, 18pt),
-    node-stroke: 0.7pt + luma(60),
-    edge-stroke: 0.8pt + rgb("#1f4e78"),
-    node((0, 0), fill: rgb("#eaf0f6"), inset: 5.5pt, corner-radius: 4pt, width: 108pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`upgradeVk`*\
-      #text(size: 7.1pt)[Controller `AuthCtx`\ (semantic evolution)]
-    ],
-    node((2, 0), fill: rgb("#f3f7ee"), inset: 5.5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`ratchetOptimize`*\
-      #text(size: 7.1pt)[Any stranger when\ `ratchetMinDrop = some d >= 1`]
-    ],
-    node((1, 1), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 146pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Gate 1: Floor safety & liveness*\
-      #text(size: 7.1pt)[`Refines vk' floorSpec` $and$\ `FloorLive vk' floorSpec`]
-    ],
-    edge((0, 0), (1, 1), "->"),
-    edge((2, 0), (1, 1), "->"),
-    node((2, 1), fill: rgb("#fcf6f6"), inset: 5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Refuse: `.floorRegression`*\
-      #text(size: 6.9pt)[Blocks safety drift &\ dead-code bricking]
-    ],
-    edge((1, 1), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.9pt, fill: rgb("#8a2424"))[fail]),
-    node((1, 2), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 146pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Gate 2: Layout compatibility*\
-      #text(size: 7.1pt)[`newLayout == layout` or\ `checkLayout` passes]
-    ],
-    edge((1, 1), (1, 2), "->", label: text(size: 6.9pt)[pass]),
-    node((2, 2), fill: rgb("#fcf6f6"), inset: 5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Refuse: `.incompatibleLayout`*\
-      #text(size: 6.9pt)[Blocks unreadable state\ commitment stranding]
-    ],
-    edge((1, 2), (2, 2), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.9pt, fill: rgb("#8a2424"))[fail]),
-    node((1, 3), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 146pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Gate 3 (Ratchet only)*\
-      #text(size: 7.1pt)[`PreservesDefined oldVk vk'`\ $and$ `measure' + d <= measure`]
-    ],
-    edge((1, 2), (1, 3), "->", label: text(size: 6.9pt)[ratchet]),
-    node((2, 3), fill: rgb("#fcf6f6"), inset: 5pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Refuse: `.goodhartFeatureLoss`\ / `.measureNotReduced`*\
-      #text(size: 6.9pt)[Blocks feature lobotomy\ & zero-drop churn]
-    ],
-    edge((1, 3), (2, 3), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.9pt, fill: rgb("#8a2424"))[fail]),
-    node((0, 3), fill: rgb("#e8f5e9"), inset: 6pt, corner-radius: 4pt, width: 108pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Admit `vk'`*\
-      #text(size: 7.1pt)[`AssetId` unchanged;\ genesis exit intact]
-    ],
-    edge((1, 2), (0, 3), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label-pos: 0.42, label: text(size: 6.9pt, fill: rgb("#2f6b3c"))[`upgradeVk`]),
-    edge((1, 3), (0, 3), "->", stroke: 0.85pt + rgb("#2f6b3c"), label: text(size: 6.9pt, fill: rgb("#2f6b3c"))[pass]),
+  manual-table(
+    (103pt, 130pt, 1fr),
+    [*Check in order*], [*`UpgradeVk`*], [*`RatchetOptimize`*],
+    [Authority], [Acts for the controller on the upgrade operation.], [Acts for the controller on the ratchet operation or the class opens this operation.],
+    [Measure], [Record the new measure on acceptance.], [Checked addition of new measure and minimum drop must fit and be at most the old measure.],
+    [Floor], [Refinement and liveness.], [Same floor check.],
+    [Old behavior], [Bounded by the floor.], [Also require `check_preserves` for this ordered pair of tables.],
+    [Layout], [Check changes and increment epoch.], [Same compatibility and epoch checks.],
+    [Live handlers], [Preserve all unexpired reservations.], [Same host check before installation.],
   ),
-  caption: [Threefold verification gate governing `upgradeVk` and permissionless `ratchetOptimize`. Each gate corresponds directly to a mechanized attack class refuted in Lean 4.],
+  caption: [Two routes through `bushel_host.rs`. The first five checks belong to the class operation. The host then checks obligations to actual suspended callers.],
 ) <fig-upgrade-ratchet-gates>
 
-#pseudocode("MetaBushel upgrade and anti-Goodhart MeasureRatchet evaluation")[
-  fn metaStep(theory, ctx, state, op):\
-  #h(1.2em)let is\_ratchet = match op \{ ratchetOptimize(..) => true, \_ => false \}\
-  #h(1.2em)if is\_ratchet:\
-  #h(2.4em)let Some(d) = state.upgradePolicy.ratchetMinDrop with d >= 1\
-  #h(3.6em)else require\_controller(ctx, state)\
-  #h(1.2em)else:\
-  #h(2.4em)require\_controller(ctx, state)   \/\/ else .refused(.unauthorizedCaller)\
-\
-  #h(1.2em)let vk' = tableDigest(op.newTable)\
-  #h(1.2em)if !theory.checkFloor(vk', state.floorSpec, op.cert):\
-  #h(2.4em)return .refused(.floorRegression)  \/\/ blocks safety drift & dead code\
-  #h(1.2em)if op.newLayout != state.layout and !theory.checkLayout(state.layout, op.newLayout, op.cert):\
-  #h(2.4em)return .refused(.incompatibleLayout)\
-  #h(1.2em)if is\_ratchet:\
-  #h(2.4em)if !theory.checkPreservesDefined(state.vk, vk', op.cert):\
-  #h(3.6em)return .refused(.goodhartFeatureLoss)\
-  #h(2.4em)if theory.measure(vk') + d > state.currentMeasure:\
-  #h(3.6em)return .refused(.measureNotReduced)\
-\
-  #h(1.2em)return .accepted(state with \{\
-  #h(2.4em)vk := vk', currentMeasure := theory.measure(vk'),\
-  #h(2.4em)layout := op.newLayout,\
-  #h(2.4em)layoutEpoch := state.layoutEpoch + (if op.newLayout != state.layout then 1 else 0)\
-  #h(1.2em)\})
+#example-box("Why the smallest table can lose")[
+  Suppose the treasury admits exit and partial spend. The program has a
+  measure of 1,000 rows and a required drop of 100. A 600-row candidate
+  preserving both methods clears the measure test. A 200-row version
+  keeping only exit can satisfy the floor yet fail `PreservesDefined`.
+  Repeating the 600-row version after installation fails the measure test.
+  Row counts here illustrate the rule. Elapsed proving time needs its own
+  measurement.
 ]
 
-#spec-card(
-  "Permissionless self-optimization (MeasureRatchet)",
-  tag: "MetaOp.ratchetOptimize / FloorTheory.PreservesDefined",
-  purpose: [Allow any unprivileged principal to replace a class's active proving circuit with a cheaper circuit without sacrificing safety, liveness, or existing user features.],
-  inputs: [Class `MetaState` with `ratchetMinDrop = some d` (`d >= 1`), candidate `newTable`, `newLayout`, and certificate `cert` proving floor, layout, and `PreservesDefined`.],
-  outputs: [Updated `MetaState` with smaller `currentMeasure` (`s'.currentMeasure + d <= s.currentMeasure`), intact `floorSpec`, and preserved `AssetId`.],
-  law: [(1) `ratchet_preserves_floor_and_exit`; (2) `ratchet_preserves_old_behaviours` (`PreservesDefined s.vk s'.vk`); (3) `ratchet_strictly_decreases_measure`; (4) `ratchet_chain_finite_bounded_by_initial_measure` (any accepted ratchet chain has length `<= initialMeasure`).],
-  refusals: [`.unauthorizedCaller` (when `ratchetMinDrop` is `none` or `some 0` and caller is not controller), `.goodhartFeatureLoss` (dropping any old admitted behavior), `.measureNotReduced` (drop `< d` or zero-drop griefing).],
-  proof: [PanZk/Bushel/Meta.lean (stranger_optimization_accepted, ratchet_strictly_decreases_measure, ratchet_chain_finite_bounded_by_initial_measure, ratchet_feature_loss_refused)],
+For a run of ratchets with fixed minimum drop $d >= 1$ and initial
+measure $m$, at most $floor(m/d)$ can succeed. An ordinary controller
+upgrade can establish a new starting measure. This bounds one descending
+sequence, leaving the cost of processing rejected proposals unbounded.
+
+=== A reservation that can delay installation
+
+A caller may need a handler that a future table will install. With
+`suspend_agent_for_method`, owner and class controller both authenticate the
+pending form digest and the exact method entry. A plain suspension creates
+no such reservation. For each unexpired reservation the proposed table
+must have exactly one entry with that selector, with the required circuit
+and both flags. `missing_agent_handler` reports the first blocking instance,
+form and method. The host applies this check to both routes in
+@fig-upgrade-ratchet-gates.
+
+In the funded workshop example, two calls on agent `(5, 2)` reserve
+different implementations of selector 2. No table can cover both. The
+second proof arrives early and the host parks it. The first reservation
+blocks the replacement through era 1. At era 2 it expires, the identical
+signed proposal passes and the second reply becomes deliverable. The
+result is a write to the captured cell. The handler check establishes
+availability of the descriptor. It never executes an arbitrary replacement
+method on a suspended stack.
+
+=== One proposal, three policies
+
+The rehearsal in `scripts/check-funded-upgrade` replaces repeated spend
+with saturating batch subtraction. In the local model, spending eight
+from thirteen leaves five on either version. The measure counts tab
+constructions for this operation and drops from nine to one. Each receiver
+pins the original zkLean floor, the exact supported code pair and a
+preservation argument for that pair.
+
+#manual-table(
+  (65pt, 182pt, 1fr),
+  [*Receiver*], [*Replacement evidence*], [*Observed result*],
+  [A], [Reflected zkLean floor], [Waited for the old handler, then installed and awarded the funded bounty.],
+  [B], [zkLean and an independent zkHOL table], [Refused A's authentication and a local Lean-only proposal. Accepted both proofs together.],
+  [C], [zkHOL with a local interpretation and separate batch induction], [Installed in a new process without the replacement Lean certificate.],
 )
 
-#counterexample-box(
-  "Goodhart feature lobotomy and zero-drop griefing are refused",
-  [`RatchetDemo` in `Meta.lean` constructs a concrete protocol admitting `{exit, spendPartial}` at measure `1,000` and a hostile "optimized" circuit admitting only `{exit}` at measure `200`: although the lobotomized circuit refines the floor and remains live, `metaStep` returns `.refused .goodhartFeatureLoss`. Submitting a zero-drop circuit or invoking a closed-policy ratchet as a stranger is likewise refused with `.measureNotReduced` or `.unauthorizedCaller`.],
-  src: "PanZk/Bushel/Meta.lean",
+C relies on an explicit correspondence between the pinned code, the
+observations verified in HOL and the batch rule. The connection from
+`UpgradeBridge.lean` to the Rust encoding and interpreter is a manual
+argument for these definitions. Changing an entry or a flag changes what
+the receiver has to establish.
+
+For A, `ratchet_optimize_class` prepares a Pool5 reward for the specified
+class and cost ceiling. It checks the measure actually being installed
+and signs the receipt before committing the prepared turn. A failed
+signature leaves the previous class, log and ledger available for retry.
+The successful test gives the designated contributor a 25-unit note.
+The contributor spends it in a separate signed turn. Delivering the
+parked reply pays no second reward.
+
+The restart exercise in `scripts/check-funded-recovery` checks a combined
+host, ledger and signed latch against a supervisor's latest pin. Before
+delivery it also needs the detached 45,868-byte Catena proof. Deleting
+that object in the test blocked delivery. Restoring it let the next process
+continue. The supervisor supplies trusted local setup and a funded prefix.
+This single-writer exercise leaves external publication to the caller.
+
+== Keeping the rules across a restart
+
+A restart can change an answer by losing a rule. Suppose Alice requires
+a signed price observation for a delegated withdrawal. Registration tells
+the host what a valid observation looks like. A requirement tells it which
+grant root and object need that observation. A spent set tells it whether
+the approval was used already. Reconstruct all three before replay.
+
+The private deployment in `spined/delegation.rs` starts with independently
+held principal public keys, issuer and credential pins, minimum epoch, grant
+registry, root grant, object, signed PQTLSN terms and initial checkpoint
+digest. It rebuilds the verifier, registers the declaration and installs
+the requirement with `require_delegated_oracle`. Only then does it restore
+the private checkpoint. For a nonempty policy the Bushel snapshot binds a
+digest of declarations and requirements. It records spent approvals by
+`(verifier, discharge_nonce)` across caveats of that verifier. A receipt
+log alone omits those keys.
+
+Consider a restore that keeps a signed oracle declaration and drops the
+requirement. Every signature still verifies, but a subsequent delegate
+could omit the evidence altogether. The checkpoint comparison rejects
+a changed policy before opening. For a different test, keep both rules
+and drop the spent keys. On an otherwise valid new action the host would then have no record
+of a previously used approval. Protect the full checkpoint independently
+and replay from that authenticated state.
+
+=== Reading after a lost acknowledgement
+
+#block(breakable: false)[
+#spec-card(
+  "Recover a lost answer without another submission",
+  tag: "Deployment::audit",
+  purpose: [Find the first acceptance of an exact signed packet in a private tagged journal.],
+  inputs: [Save the 50-byte `request_id` before sending. Keep the deployment, handoff checkpoint, journal and an independently trusted prefix. Reproving may change the packet and its locator.],
+  outputs: [Replay includes refusals. A match returns the original receipt and authority at execution. `tab_position` reads the replayed tab, sequence, vault balances and spent keys at the resulting head.],
+  law: [An auditor can start with a known prefix. Authenticate the resulting tip before treating it as current. A writer requires the exact latest head.],
 )
+]
+
+`Deployment::create` establishes the genesis head once. `Deployment::open`
+takes the independently held latest head and a callback that durably
+compares and advances it. The writer syncs a request and advances that pin
+before releasing the answer. If publication fails after sync, the frame can still be found
+by audit. The writer stops acknowledging mutations. Reconcile the extra
+frame with the external authority before reopening.
+
+#example-box("A delegate settles 350 of 1,000")[
+  In the private loopback run in `docs/notes/personal-log.md`, a prepared
+  two-hop delegation works with the owner and approver offline. A duplicate
+  packet fails sequence checking. A new request for tick 351 using the
+  original approval fails the spent check. The auditor recovers the first
+  acceptance. The tab has 650 left and the grant interval ends 150 above
+  the settled tick. The payee vault balance is zero. The delegate cannot extend the tab. With the payer's signature the owner
+  rolls expiry from 100 to 200 without another settlement.
+]
+
+This mode uses fixed policy and a genesis-era clock, replays the full
+journal and has its own genesis format. The caller selects this deployment in Rust. The ordinary daemon loader
+rejects its genesis. Moving to a live clock and rotating requirements
+would need authenticated ordering for those changes.
+A parked tool reply uses the agent checkpoint and live delivery checks
+of #link(<ch-soonvars>)[Chapter 4]. Its evidence and authority must survive
+independently of a receipt for a previous turn.

@@ -9,136 +9,141 @@
 
 = Formal verification and trust boundaries <ch-verification>
 
-Dijkstra drew a line that every verified system has to draw again: on one side, the properties a proof establishes about a mathematical model; on the other, the unproved assumptions that the model describes the running system and that the world behaves as the model assumes (`[Dij76]`). A manual that blurs the line overstates what was proved. A manual that never draws it leaves the reader unable to tell a theorem from a test.
+A worker restarts after a crash. The buyer's funded note is spent. Has the worker been paid?
 
-This closing chapter draws the line for all fifteen chapters. It explains what the word *mechanized* means in this manual and which mechanisms enforce that meaning. It describes the eight Lean 4 verification roots in the workshop, records a chapter-by-chapter ledger of the claims each chapter rests on together with the boundary each claim stops at, and gathers the outer trust boundaries into one place. The bibliography for the main text and Appendices A–D follows.
+In the signed `short_close_d12` experiment, two local banks start from the same funded Pool5 lease. At expiry one accepts five earned ticks, paying the worker 5,000 units and returning 7,000 to the buyer. The other accepts a timeout and returns all 12,000 to the buyer. Both produce a 152-byte account at the same address. The first 145 bytes are identical. A wallet reading only that prefix sees the same evidence in both worlds. If it credits the worker, it is wrong in one of them.
+
+The public close for opcode 116 writes seven more bytes. They encode the opcode, version, tick and first output index. Now the wallet can distinguish the outcomes. To spend the result, it must also establish which bank to believe, which output belongs to it and whether that output remains unspent.
+
+#manual-table(
+  (102pt, 1fr, 155pt),
+  [*Question*], [*Evidence in the short-close example*], [*Where the claim ends*],
+  [What was recorded?], [`ShortReceipt.lean` proves the encoding round trip and characterizes accepted records with `observe_iff`. A zero tick denotes timeout.], [The model starts with the seven-byte suffix. The lease, account address, deployment and authenticated prefix come from the caller.],
+  [What can I spend?], [`spendable_iff` requires a definite `some false` from the spent check. `entitlement` derives ownership of the amount at the selected index and freshness.], [The proof takes authenticated membership and sound negative answers as hypotheses. An unavailable lookup leaves the wallet waiting.],
+  [Does the implementation agree?], [`docs/notes/check-short-receipt.sh` feeds Lean vectors to the Rust SDK test. The separate signed LiteSVM test rejects a zeroed suffix and restoration against the other branch's root.], [The vectors compare particular inputs. The signed test exercises the program and fresh wallets on two local histories. Neither selects a canonical remote bank.],
+)
+
+The declarations in the table are in `docs/notes/ShortReceipt.lean`. The signed fixture, `pool5_short.rs` under the SDK's `tests/support`, uses a local 4 KiB packet allowance and synthetic credentials. It checks both withdrawals after collection and the buyer's withdrawal after timeout.
+
+Use this method throughout the manual. Write down the decision the receiver intends to take. Read the exact conclusion of each theorem, then find the source of every premise needed for that decision. Keep an example that would pass a weaker check. It tells you why the next step is necessary.
 
 == What a mechanized claim means
 
-The naive meaning of "verified" is "the proof assistant accepted the file". That meaning fails in at least six concrete ways, and each failure has been seen in practice. A file can contain `sorry`, a placeholder the kernel accepts as a proof of anything. It can declare a custom `axiom`, which proves whatever it asserts. It can close goals with `native_decide`, which trusts the compiled evaluator instead of the kernel. It can state a theorem that is true but empty, such as an implication from a false premise or a conclusion `P` derived from the hypothesis `P`. Its definitions can drift from the code they claim to describe, so that the proof concerns a mirror rather than the system. And a later edit can weaken a theorem statement while the build stays green. The workshop closes each gap with a separate mechanism, and the rest of this section takes them in turn.
+A Lean theorem certifies a proposition in a particular environment. Its hypotheses may include a working signature verifier, an ordered history, or a bound on the mass of a bad event. Lean checks the implication even when no one has established those hypotheses for a particular installation. A state-machine or API theorem describes calls to the functions in its statement. Connecting that result to a Rust process that decodes a packet, updates persistent storage and acknowledges a caller requires a further argument about those operations.
 
-=== Axioms: a subset check rather than an exact pin
+=== Axiom dependencies
 
-The six roots on the shared toolchain assert their axioms with `#assert_std_axioms`, defined in `Dsig/Tactics/StdAxioms.lean`, either at the end of each proof file or in one central audit file per root. For each listed constant, the command collects the axioms its proof depends on and fails the build unless they form a subset of Lean's three standard axioms: propositional extensionality (`propext`), the axiom of choice (`Classical.choice`), and quotient soundness (`Quot.sound`). It explicitly rejects `sorryAx`, every declared `axiom`, and the auxiliary axioms that `native_decide` and `bv_decide` introduce. Two self-tests in the same file confirm that a probe theorem proved with a custom axiom, and another proved with `native_decide`, are both refused.
+The command `#assert_std_axioms` in `Dsig/Tactics/StdAxioms.lean` follows the dependencies of named constants. Their axioms must form a subset of `propext`, `Classical.choice` and `Quot.sound`. A subset test lets a proof use fewer axioms and tolerates changes to the implementation of tactics within that allowance. A forgotten `sorry` introduces `sorryAx`. A helper using `native_decide` can introduce an auxiliary axiom for compiled evaluation. Either dependency propagates to a theorem that uses the helper. The file constructs negative probes in a temporary environment to exercise these refusals.
 
-The check is a subset test, and the reason is mundane. Lean `v4.37` moved well-founded recursion and the `omega` decision procedure onto `Classical.choice`, so a theorem whose printed axiom list was `[propext, Quot.sound]` on one toolchain prints all three on the next without any change to the proof. Pinning exact sets would turn every toolchain bump into a flood of false alarms, and a gate that cries wolf gets switched off. The `qsag/lean` root goes the other way and is stricter: its `audit-axioms` executable walks the transitive closure of every public and private declaration and allows only `propext` and `Quot.sound`, with no `Classical.choice` at all.
+The repository check `--axioms` imports each configured root and inspects theorem declarations owned by modules under the selected prefix. It reads axiom information from built `.olean` files and follows dependencies. The import graph matters. For example, `Dreggference.lean` imports `Evm.GuardKat`, which imports `Evm.Zku1SemVmVerifier`. A sibling module built only for an executable can be absent from that graph. A stale build can describe yesterday's source.
 
-In-file assertions cover only the constants someone remembered to list. A repository-wide gate, `scripts/check_lean_spec_lock.py --axioms`, closes that gap by running `AxiomGate.lean` over the built `.olean` files. It reads the exported axiom extension for every theorem each root owns, listed or not, and applies the same three-axiom allowlist. Two modules in this manual, `CommonsMindModel.lean` and `GaloisRingRlweFba.lean`, carry no in-file assertions and rely on the gate alone.
+The separate `qsag/lean` executable `audit-axioms` restricts its closure to `propext` and `Quot.sound`, checking that the audit catches `Classical.choice`. The generated `QsagChallenge.lean` restates propositions for a comparator with placeholder proofs. Read the proofs under `Qsag/`. The source scanner's exception for the generated file grants no additional axiom to an audited theorem.
 
-#example-box("What the axiom check sees")[
-  Take `kkt_contact_certificate_conserves_momentum_and_nonpenetration` from Chapter 15. Its proof uses `omega` and well-founded sums, so `#print axioms` reports `[propext, Classical.choice, Quot.sound]`. That is a subset of the allowlist, and the build continues.
+=== How to read the repository checks
 
-  Now suppose someone shortened the proof of the integer Cauchy–Schwarz lemma it depends on by closing a concrete inequality with `native_decide`. The lemma would now depend on an auxiliary axiom named `_native.native_decide.ax_…`, which asserts that the compiled evaluator's answer is true. The dependency propagates through every theorem that uses the lemma, and `#assert_std_axioms` fails on the KKT theorem with that axiom named in the error. The same happens with a forgotten `sorry`, which shows up as `sorryAx`. The proof cannot be committed in that state without the gate saying so.
-]
+The manifest `scripts/lean_spec_locks.json` defines the scope of `scripts/check_lean_spec_lock.py`. For an audit of a particular revision, read its `anticheat.roots`, `axiom_roots`, `artifact_theorems` and `kat_exes` alongside the result. The sets differ. Use the package's own toolchain and matching builds for checks that read compiled modules.
 
-=== Anti-cheat scanning and locked specifications
-
-The axiom check runs only on built trees. A cheaper scan runs on source: `check_lean_spec_lock.py` strips comments and string literals and rejects the tokens `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `implemented_by` and `@[extern]` across seven roots. Four baseline exceptions are recorded by hand, and the `--tighten` flag can only lower them. The largest deserves a sentence: `qsag/lean/QsagChallenge.lean` holds 132 `sorry` placeholders because it is a generated comparator file that states the challenge theorems for an external checker to compare against the proved versions. It contains statements only, and no proof in the workshop imports it.
-
-Weakened statements are caught by locking them. The same script stores SHA-256 digests of 42 specification files, among them the onion combiner game, the Cauchy ramp floors, the court non-framing reduction and the binary polynomial-commitment security files. Editing a locked specification fails the gate until someone deliberately re-locks it, which turns "the statement changed" from an invisible event into a reviewed one. A list of 23 protected constructions is checked for existence, so that research constructions without current callers are not deleted as dead code.
-
-=== Definitional and substantive claims
-
-Some theorems are true by construction. `meta_is_instance_of_itself` in Chapter 3 holds because of how identifiers are assigned, and it would be misleading to count it beside a soundness theorem. The ledger below marks such identities `[Mech-Def]` and marks substantive inductive, algebraic and cryptographic theorems `[Mech]`. The tags are an editorial convention of this manual. No script checks them, and a reader who disagrees with a tag can check the statement directly.
-
-Vacuity is attacked from two directions. In `dsig-v2/lean`, the `#audit_iacr_theorem` command flags any audited theorem whose conclusion is `True`, whose premises include `False`, or whose conclusion is one of its own hypotheses. Across all roots, every major invariant is paired with a refuter: a concrete counterexample, proved in Lean, showing that removing one guard from the protocol admits a specific exploit. A refuter does more than illustrate. If the invariant were vacuous, dropping the guard would change nothing, and the refuter could not be proved.
-
-#counterexample-box(
-  "Without the notary, a fabricated record is accepted",
-  [The provenance model of the post-quantum TLS notary in Chapter 11 proves that a discharged record came from the pinned server through the notary committee. Its paired refuter takes the same acceptance check with the notary clause removed and exhibits a record that no server sent, accepted in a world where no signature is forged, no hash collides, no proof is forged and no authenticated encryption is broken. None of the excuses the soundness theorem allows is available, so the notary clause carries the guarantee.],
-  src: "PanZk/Bushel/ZkTlsProvenance.lean (discharge_sound, discharge_provenance, threshold_discharge_provenance)",
+#manual-table(
+  (72pt, 1fr, 155pt),
+  [*Option*], [*What a successful check says*], [*What to inspect separately*],
+  [`--check`], [Locked files match their SHA-256 digests. Source tokens fall within the per-file exceptions. Protected files and applicable Rust module declarations are present. The artifact check can run on available builds.], [A locked file can import an unlocked definition. Review changed locks and check which artifact entries actually ran.],
+  [`--axioms`], [Theorems in the chosen import closure and module prefixes pass the repository allowlist.], [Check that the declaration is reachable. Definitions returning data can also carry a security claim.],
+  [`--artifacts`], [Requires the selected builds. `ArtifactGate.lean` examines listed theorem types, the occurrence of artifact and target constants, their logical placement and axiom dependencies.], [Inspect the hypotheses and the meaning of the target predicate. Compare serialized bytes independently.],
+  [`--self-test`], [The artifact gate distinguishes its positive and negative probes, including a disconnected helper and a reversed implication.], [A structural check can miss a logically vacuous statement.],
+  [`--kats`], [Runs the configured compiled known-answer and rejection checks, including `dsig-kats`.], [Record the tested inputs. A passing vector gives one observation of compiled behavior.],
 )
 
-=== Collisions as values rather than axioms
+For example, to inspect the book check on a prepared tree, select the root and the artifact module independently.
 
-Binding theorems about hash commitments face a counting problem: a hash from 512 bits to 256 bits cannot be injective, so an axiom asserting injectivity is false and would make the logic inconsistent. Following Rogaway's treatment of collision resistance without keys (`[Rog06]`), the workshop states binding as a constructive sum in `Type`. Given two openings of one commitment, a function returns either a proof that the openings agree or an explicit `CollisionAmong H`, a pair of distinct inputs with equal hash; lattice variants return a short Module-SIS vector instead. Two of these, `blindedPort_compose_or_collision` (Chapter 6) and `cuckoo_tree_binding_extracts_short_msis` (Chapter 9), are definitions whose result type carries the claim, and the ledger lists them as such. The security argument then becomes a reduction: an adversary that breaks binding hands you a collision.
+```sh
+python3 scripts/check_lean_spec_lock.py --axioms PanZk
+python3 scripts/check_lean_spec_lock.py --artifacts PanZk.ZkLean.SemVmBookSound
+```
 
-=== Fast evaluators proved equal to their specifications
+=== What falsifies an invariant?
 
-Mathematical definitions are written for proof, not speed. A binomial coefficient defined by Pascal's rule takes exponential time; a binary-tower multiplication defined by the tower recursion is slower than Karatsuba. When the same definitions must also run (inside a KAT, a `#guard`, or an emitter), the workshop writes a fast version and proves it equal to the specification, then tags the equation `@[csimp]` so that compiled code uses the fast version. Twelve such equations exist in `dsig-v2/lean`, among them `chooseNat_eq_chooseNatFast` in `TailExtraction.lean`, and one in `qsag/lean`, `towerMul_eq_karatsuba`. The kernel never sees the substitution; only compiled evaluation does, and the equation makes the substitution harmless.
+A useful negative control can be another theorem. Chapter 3's `dead_code_refines_every_floor` shows how to pass a one-sided refinement test by accepting no behaviors. `dead_code_not_live` then exhibits the missing obligation whenever the floor has a live situation. In `upgrade_never_bricks`, look for the successful run from genesis and the situation that was live at the original floor. The conclusion gives that situation an exit under the resulting verifier key. It says nothing about a participant's ability to recover a lost witness or obtain inclusion.
 
-=== One source for every artifact
+#counterexample-box(
+  "A signed response the server never sent",
+  [In Chapter 11's threshold model, `threshold_discharge_provenance` requires the pinned keys and threshold and a protocol hypothesis that includes fewer corrupt members than the threshold. It yields provenance or one of six named failures. The counterexample sets the committee size and threshold to one, with that member corrupt. The response passes acceptance, the server sent nothing, and none of the six events occurred. Even a perfect record check needs the premise about who had the key during delivery.],
+  src: "ZkTlsProvenance.lean  ·  tooth_without_deferred_release_a_fabricated_response_is_accepted",
+)
 
-The last gap, drift between proof and code, is the hardest, and the workshop's answer is a rule it calls Law \#1: relations are authored in Lean, and other languages consume bytes that Lean emits. @fig-verif-pipeline shows the path. A Lean module defines a circuit, a verifier book or a contract; theorems about that definition are checked by the kernel and the axiom gate; an emitter executable serializes the same definition into an artifact; and Rust, WebAssembly, Solana and EVM consumers load the artifact, usually pinned by a 48-byte digest.
+A refuter establishes the effect of the particular change it models. To check that a theorem also has useful positive instances, exhibit an admitted run and show how a caller obtains its premises. A declaration that follows by unfolding definitions, such as `meta_is_instance_of_itself`, serves yet another purpose. It checks that the representation has the intended identity.
+
+=== Collisions as values
+
+A function from 512 bits to 256 bits cannot be injective. A useful binding result narrows the claim to the inputs that matter in a particular dispute. Chapter 6's `blindedPort_compose_or_collision` returns a composition or concrete collision evidence. Chapter 9's `cuckoo_tree_binding_extracts_short_msis` extracts a short Module-SIS witness under its stated conditions. Both are definitions whose result types carry information. This form of reduction lets a caller recover evidence of the exceptional case. Bounding the probability of producing that evidence is another argument.
+
+== From a definition to the running system
+
+When Lean supplies a shared definition, the proof and the emitter can start at the same place. @fig-verif-pipeline separates their jobs. A proved `@[csimp]` equation such as `chooseNat_eq_chooseNatFast` authorizes a faster definition for compiled evaluation. The equation is one link in the path through the compiler, serializer, loader and consumer.
 
 #figure(
   fig-raw16({
     set text(size: 7.6pt)
     set par(justify: false, leading: 0.42em)
     diagram(
-      spacing: (22pt, 20pt),
+      spacing: (12pt, 18pt),
       node-stroke: 0.7pt + luma(60),
       edge-stroke: 0.8pt + rgb("#1f4e78"),
       node((0, 0), fill: rgb("#eaf0f6"), inset: 5pt, corner-radius: 4pt, width: 78pt)[
         *Lean definition*\
         #text(size: 6.6pt)[circuit, book, contract, descriptor]
       ],
-      node((1, 0), fill: rgb("#f3faf4"), inset: 5pt, corner-radius: 4pt, width: 92pt)[
-        *Kernel-checked*\ *theorems*\
+      node((0, 1), fill: rgb("#f3faf4"), inset: 5pt, corner-radius: 4pt, width: 92pt)[
+        *Statement*\ *and proof*\
         #text(size: 6.6pt)[`#assert_std_axioms`, `AxiomGate`, refuters]
       ],
-      node((2, 0), fill: rgb("#fdf8f2"), inset: 5pt, corner-radius: 4pt, width: 92pt)[
+      node((1, 0), fill: rgb("#fdf8f2"), inset: 5pt, corner-radius: 4pt, width: 92pt)[
         *Emitter executable*\
         #text(size: 6.6pt)[`panzk-zkvm-emit`, `emit-dreggfi-evm`, `aikwua-emit`, `dsig-emit`]
       ],
-      node((3, 0), fill: rgb("#f3eef9"), inset: 5pt, corner-radius: 4pt, width: 86pt)[
+      node((2, 0), fill: rgb("#f3eef9"), inset: 5pt, corner-radius: 4pt, width: 86pt)[
         *Artifact bytes*\
         #text(size: 6.6pt)[`.sembook`, `.slbc`,\ `.bin`, `.dsig.cbor`]
       ],
+      edge((0, 0), (0, 1), "->"),
       edge((0, 0), (1, 0), "->"),
-      edge((1, 0), (2, 0), "->"),
+
       edge((2, 0), (3, 0), "->"),
-      node((3, 1), fill: rgb("#eef4fa"), inset: 5pt, corner-radius: 4pt, width: 86pt)[
+      node((3, 0), fill: rgb("#eef4fa"), inset: 5pt, corner-radius: 4pt, width: 86pt)[
         *Consumers*\
-        #text(size: 6.6pt)[Rust, WASM, Solana, EVM (48 B digest pin)]
+        #text(size: 6.6pt)[Rust, Wasm, Solana, EVM]
       ],
-      edge((3, 0), (3, 1), "->"),
-      node((1.5, 1), fill: luma(246), inset: 5pt, corner-radius: 4pt, width: 196pt)[
-        *Side gates in* `check_lean_spec_lock.py`\
-        #text(size: 6.6pt)[`--check` locked specs and anti-cheat scan · `--axioms` olean axiom gate · `--artifacts` kernel type check of each emitted constant · `--kats` compiled vectors]
+      edge((1, 0), (2, 0), "->"),
+      node((2, 1), fill: luma(246), inset: 5pt, corner-radius: 4pt, width: 132pt)[
+        *Selected checks in* `check_lean_spec_lock.py`\
+        #text(size: 6.6pt)[`--check` source locks and scanner · `--axioms` theorem dependencies · `--artifacts` theorem structure · `--kats` compiled vectors]
       ],
-      edge((1.5, 1), (1, 0), "->", stroke: (paint: luma(120), thickness: 0.7pt, dash: "dashed")),
-      edge((1.5, 1), (3, 0), "->", stroke: (paint: luma(120), thickness: 0.7pt, dash: "dashed")),
+      edge((2, 1), (0, 1), "->", stroke: (paint: luma(120), thickness: 0.7pt, dash: "dashed")),
     )
   }),
   kind: image,
   supplement: [Figure],
-  caption: [Single-source emission (Law \#1). The definition the theorems talk about is the definition the emitter serializes; side gates lock specifications, check axioms on built trees, type-check each artifact constant against its semantic target, and run compiled known-answer tests.],
+  caption: [Single-source emission. The theorem and the emitter share a definition. The receiver checks the identity of the resulting bytes and the conditions under which the theorem applies.],
 ) <fig-verif-pipeline>
 
-The emitters are concrete. `panzk-zkvm-emit` writes the `sem_vm` verifier books (`.sembook`, including the `.zolean` checker of Chapter 7) and permuted-conservation and salted-cell `.slbc` circuits. `emit-dreggfi-evm` writes the EVM runtime bytecode (`.bin`) of Chapter 5's portal and Chapter 8's vault; Foundry installs those exact bytes with `vm.etch`, no Solidity compiler is involved, and each `.bin` carries a refinement theorem against the `jaune` EVM semantics (`[Bae26]`). `emit-oblivious-name` writes Chapter 9's naming circuit. `aikwua-emit` writes Chapter 15's telemetry descriptor as canonical dCBOR and has a `--check` mode that compares the checked-in file byte for byte. `dsig-emit` writes the proof-system descriptors and their KATs. The artifact gate goes one step further for selected artifacts: it type-checks in the kernel that the emitted constant satisfies its semantic target, for example that the `.zolean` book's regions are sound with respect to the higher-order logic derivation relation of Chapter 7.
+=== Which meaning travels with a program?
 
-#pseudocode("Repository gate, as run after every merge")[
-  check\_lean\_spec\_lock.py \-\-check\
-  #h(1.2em);for each locked spec: sha256(file) == lock[file], else FAIL "spec changed"\
-  #h(1.2em);for each root in {panzk, dsig, hfhss, dreggference, dragons-breath, qsag, veil}:\
-  #h(2.4em);src := strip\_comments\_and\_strings(file)\
-  #h(2.4em);count(sorry, admit, axiom, native\_decide, unsafe, implemented\_by, \@[extern])\
-  #h(3.6em);<= baseline[file], else FAIL\
-  #h(1.2em);for each protected construction: exists(decl), else FAIL\
-  check\_lean\_spec\_lock.py \-\-axioms  #h(1.2em);\/\/ needs built .olean files\
-  #h(1.2em);for each theorem t owned by root R:\
-  #h(2.4em);axioms(t) ⊆ {propext, Classical.choice, Quot.sound}, else FAIL t\
-  check\_lean\_spec\_lock.py \-\-artifacts  #h(1.2em);\/\/ kernel type check per artifact\
-  check\_lean\_spec\_lock.py \-\-kats  #h(1.2em);\/\/ lake exe dsig-kats
-]
+The artifact manifest pairs `zkHolSemBook` with `Deriv` through `zkHolSemBook_regions_sound`. Open the theorem in `PanZk/ZkLean/ZkHolBookSound.lean`. A successful entry at region zero, an empty carry, a committed theory tree, well-formed tables and the specified hashes figure among its premises. The result allows a collision or an empty-leaf preimage. Otherwise it supplies a checked derivation of the requested sequent under the theory axioms and a matching settled root. The receiver must approve those axioms. A perfectly valid derivation from a theory chosen by the sender could be useless.
 
-== The eight verification roots
+For the upgrade examples of Chapter 7, run `scripts/check-spine-cert --compiler` to compare the regenerated private witnesses, public statements and interfaces with pinned files. In the Rust integration suite, `zklean_upgrade_gate_trace_satisfies_pinned_circuit` exercises the resulting floor. A weak statement executes under its own weak policy and fails under the strong floor. Keep the policy pin independent of the packet.
 
-The workshop does not have one proof tree. It has eight, because they grew around different deliverables and because two of them need toolchains the others cannot share. None depends on Mathlib. Six build on Lean `v4.37.0-rc2` and import the shared `dsig-v2/lean` library as a path dependency; `qsag/lean` and the Veil project build on `v4.35.0` and stand alone. @fig-verif-roots shows the dependency structure and which gate covers which root.
+Single sourcing also has a limit visible in Chapter 15. `flappyRunCircuit_sound` gives public words and `FlappyRunValid` from circuit satisfaction. The game and daemon embed `flappy_run_v1.slbc`. The theorem does not compare that file with `flappyRunSlbcBytes`. The daemon's acknowledgement records a submission. The separate paid path checks a public tape against a funded sponsor quote.
 
-#manual-table(
-  (88pt, 58pt, 50pt, 1fr),
-  [*Root*], [*Files / theorems*], [*Axiom check*], [*What it carries*],
-  [`dsig-v2/lean`], [431 / ~12,300], [in-file + gate], [The proof-system foundation: binary fields and towers, sumcheck and PIOP cores, `BinPcs` and `ZKU1` soundness and hiding, `Ring71` lattice protocols (`SecGatedRelease`, `WitnessKemAndPolicyRabe`, `CuckooModuleBleRbe`, `PqPtlcUnboundedHops`, `GaloisRingRlweFba`, `TailExtraction`), `TensorZoda`, `CoAkita71`, `StreamingVoleAndKkt`, `CutTheHash`, the categorical port calculus (`Dsig.Category`) and the spine verifiers (`Dsig.Spine`).],
-  [`panzk/lean`], [322 / ~8,000], [in-file + gate], [The kernel abstractions: `Lair`, `PrefixUmem`, `Meta` (protocol classes and the measure ratchet), `Soonvar`, `Pool5CellBridge`, `CommonsMindModel`, `ZkTlsProvenance`; `sem_vm` refinement (`SemBookWP`, `SemVmRefine`, `PancakeSemVmWeld`); the `.zolean` checker (`ZkLean`, 42 files); `Layerless` conservation and fork choice; nine `Authmesh` circuit emitters.],
-  [`dreggference/lean`], [35 / ~810], [in-file + gate], [Applications and settlement: `ObliviousNaming`, `InterchainConservation`, `TabEscrow`, `ZivCanonicalMatmul`, `VaultInvariants`, `FlappyRunSlabEmit`, and the EVM layer (`DreggPortal`, `Zku1SemVmVerifier`, `PikkuFoldVerifier`, `VaultRefine`) refined against `jaune`.],
-  [`qsag/lean`], [392 / ~18,600], [closure audit, no choice], [Post-quantum signature aggregation: `ZkHemV2JohnsonCert` and `ZkHemV2RateHalfCert` schedule certificates, `Qsag.Cred.TabAllowance`, and `SpirvPoseidon2FullEquiv` (GPU shader equivalence). Toolchain `v4.35.0`.],
-  [`hfhss/lean`], [204 / ~3,800], [central audit file], [Homomorphic and secret-shared inference: `StreamReinsPire` and its IND-CPA game, `MaxFreeSoftmax`, `MaliciousTreeDoram`, and the `C127` single-server FHE chain (`C127SingleServerFhe`, `C127Rescale30`, `C127LeveledChain30`, `C127CoeffGemm`, `C127OutputSwitch`).],
-  [`dragons-breath/lean`], [12 / ~300], [central audit file], [Droplet tensors and onion keys: `DropletSwarm`, `CauchyRampAndFloors`, `PositiveCryptanalysis`, `OnionHybridKemGame`, `TwistedPauli`.],
-  [`aikwua/lean`], [9 / 83], [own `Axioms.lean`], [Telemetry state chain: `Envelope`, `EnvelopeDescriptor`, `AntiKleptoPq`, `SecurityTiers`, `StateChain`, `StateChainSound`.],
-  [`veil/`], [7 / none], [SMT and finite checks], [The Public Operatorless Agent as a `verse-lab/veil` 2.0 specification (`[PGK+25]`): one coupled model and five sub-protocols. Toolchain `v4.35.0`, depends on `lean-smt` and `cvc5` (`[BBB+22]`).],
-)
+=== Two compiler theorems with different conclusions
+
+In `PanZk/Zkvm/SemVmRefine.lean`, `compile_refines` starts from an enabled compiled region, positive cost below $2^64$, circuit satisfaction and `FieldSat`. Source evaluation using the trace's arguments, carry and replies reproduces the return, remaining fuel, status and effects log. This direction is useful for checking a supplied trace. A caller must still justify the replies and the starting state. The public read projection in `docs/notes/ReadProjection.lean` fixes the initial heap on the receiver's side. `raw_projection` characterizes the admissible routed reads and their enable masks. #link(<ch-compiler>)[Chapter 17] follows those obligations into a running compiler.
+
+The EVM theorem compares two executions. In `Dreggference/Evm/VaultRefine.lean`, the list `dreggFiArtifacts` includes the portal, vault, bridge, Keccak and PikkuFold verifiers and the join-split vault. Given list membership, successful compilation, matching code in the frame and a running entry from `Jaune.enter`, `dreggFiArtifacts_refine_entered` equates the settled result of bytecode execution with the settled structured program result under `jaune`. The emitter in `Evm/EmitMain.lean` also has `extraArtifacts`. Check the theorem for the program in use. For instance `P3NativeRegular.joint_refines` gives `ExitObsEq` from an empty stack with matching code.
+
+A compiler can faithfully implement a verifier that accepts the wrong statement. To establish a payment, inspect the arithmetic and acceptance predicate, the caller's scope and destination checks, the deployed code and the effect on live balances. To claim a fee, also supply a transaction and a host configuration. A local Osaka receipt answers that last question for its recorded execution.
+
+== Finding the relevant proof tree
+
+@fig-verif-roots maps the main packages used in Chapters 1–15. The toolchain pins come from `lean-toolchain` in each package. The source scan covers the directories listed in the manifest, with `aikwua/lean` outside that list and its own `Axioms.lean`. The built gate selects imports under `PanZk`, `Dsig`, `Dreggference`, `Hfhss`, `DragonsBreath`, `Qsag` and `CommonsMind`. A Veil check has its own evidence even when its module is imported.
 
 #figure(
   fig-raw16(cetz.canvas(length: 1cm, {
@@ -154,7 +159,7 @@ The workshop does not have one proof tree. It has eight, because they grew aroun
     }
     // gate region (v4.37 family)
     rect((0.1, 0.1), (11.0, 5.4), radius: 0.18, fill: rgb("#fafcfe"), stroke: (paint: blue, thickness: 0.6pt, dash: "dashed"))
-    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Lean `v4.37.0-rc2`, no Mathlib])
+    content((0.3, 5.15), anchor: "west", text(size: 6.8pt, fill: blue)[Lean `v4.37.0-rc2`])
     box-at((5.55, 2.7), 2.7, 0.95, [`dsig-v2/lean`], [shared foundation], rgb("#eaf0f6"), 0.9pt + blue)
     let sat = (
       ((2.0, 4.4), [`panzk/lean`], [kernel, `sem_vm`, `.zolean`]),
@@ -182,170 +187,127 @@ The workshop does not have one proof tree. It has eight, because they grew aroun
     box-at((9.1, 2.7), 1.9, 0.75, [`jaune`], [EVM semantics], rgb("#fdf8f2"), 0.6pt + rgb("#7a4b1e"))
     line((9.1, 3.95), (9.1, 3.08), stroke: 0.7pt + rgb("#7a4b1e"), mark: (end: ">", fill: rgb("#7a4b1e")))
     // aikwua outside gate marker
-    content((9.1, 0.32), text(size: 5.9pt, fill: rgb("#8a2424"))[outside repo-wide gate])
+    content((9.1, 0.32), text(size: 5.9pt, fill: rgb("#8a2424"))[own axiom assertions])
     // v4.35 family
     rect((11.5, 0.1), (15.7, 5.4), radius: 0.18, fill: rgb("#fbf8f3"), stroke: (paint: rgb("#7a4b1e"), thickness: 0.6pt, dash: "dashed"))
     content((11.7, 5.15), anchor: "west", text(size: 6.8pt, fill: rgb("#7a4b1e"))[Lean `v4.35.0`])
-    box-at((13.6, 4.0), 3.8, 0.95, [`qsag/lean`], [`propext`, `Quot.sound` only], white, 0.7pt + luma(60))
+    box-at((13.6, 4.0), 3.8, 0.95, [`qsag/lean`], [separate closure audit], white, 0.7pt + luma(60))
     box-at((13.6, 2.1), 3.8, 0.95, [`veil/`], [`verse-lab/veil` 2.0], white, 0.7pt + luma(60))
     box-at((13.6, 0.75), 3.8, 0.75, [`lean-smt` + `cvc5`], [SMT back end], rgb("#f3eef9"), 0.6pt + rgb("#5b3f86"))
     line((13.6, 1.62), (13.6, 1.14), stroke: 0.7pt + rgb("#5b3f86"), mark: (end: ">", fill: rgb("#5b3f86")))
   })),
   kind: image,
   supplement: [Figure],
-  caption: [The eight verification roots. Five roots import `dsig-v2/lean` by path on one toolchain; `dreggference` additionally refines its EVM artifacts against `jaune`. `qsag` and the Veil project build on `v4.35.0`. The repository axiom gate and anti-cheat scan cover every root except `aikwua`, which carries its own axiom file.],
+
+  caption: [Selected proof packages and their dependencies. The arrows point to libraries. Gate coverage follows the manifest and imported modules.],
 ) <fig-verif-roots>
 
-#rationale("Why the agent is specified twice")[
-  Chapter 15's Public Operatorless Agent appears in two roots: a universal Lean model with compile-time model checks in `panzk/lean`, and a Veil specification in `veil/`. Keeping both was deliberate. The Lean model proves properties for every parameter set; the Veil model has a richer adversary and discharges invariants for unbounded state through SMT. Written independently, the two disagreed about one policy, automatic fallback when the frontier endpoint falls silent, and the disagreement is recorded in Chapter 15 rather than resolved by deleting one model.
+The map covers selected roots. For example, `dsig-v2/lean-proximity`, `dsig-v2/lean-real` and `hfhss/lean-real` have separate Lake configurations with Mathlib dependencies. The Aeneas trees under `qsag/aeneas` and the short-close and settlement models in `docs/notes` also need their own checks. To locate a claim, find the declaration, its enclosing namespace, its imports and the command that builds or exercises it. Counting files or theorem names misses each of these distinctions.
+
+#rationale("What the second model buys")[
+  For the Public Operatorless Agent, `cmInv_reachable` ranges over action lists with the initial reserve covered. `#guard` evaluates particular model checks in Lean, and `#tooth` marks negative controls. Veil's `#model_check` explores finite instances, while `#check_invariants` sends proof obligations to the SMT backend. Check the policy in each model before comparing results. The Lean transition `fallbackAfterDormancy` and Veil's `no_silent_auto_downgrade` make the meaning of a change of substrate especially important.
 ]
 
-== Mechanization ledger, Chapters 1–15
+== Mechanization ledger for Chapters 1–15
 
-The table below records, for each chapter, the primary Lean modules, the claims they mechanize, and the boundary at which the mechanized claim stops. Module paths are relative to the root named in the first row of each group. Identifiers are exact; a claim not listed here is not claimed to be mechanized.
+The middle column names selected declarations and the conclusions to look for. Each row also gives a way to tell whether a stronger interpretation would be justified. Module names are searchable within the package shown. Read all binders before applying a result to a new profile.
 
 #{
-  set text(size: 8.0pt)
   show raw.where(block: false): it => {
     let s = it.text
       .replace("_", "_\u{200b}")
       .replace("/", "/\u{200b}")
       .replace(".", ".\u{200b}")
-      .replace("::", "::\u{200b}")
       .replace(regex("([a-z0-9])([A-Z])"), m => m.captures.at(0) + "\u{200b}" + m.captures.at(1))
-    text(font: "DejaVu Sans Mono", size: 6.9pt, fill: luma(28), hyphenate: false, s)
+    text(font: "DejaVu Sans Mono", size: 7.3pt, fill: luma(28), hyphenate: false, s)
   }
   manual-table(
-    (70pt, 116pt, 1fr, 120pt),
-    [*Chapter / scope*], [*Primary Lean modules*], [*Mechanized claims*], [*Boundary of the claim*],
-
-    [*Ch. 1–2*\ `Lair`, `Cell`, `BeltLatch`, `PrefixRadixUmem`],
-    [`panzk`: `PanZk/Bushel/Lair.lean`, `PrefixUmem.lean`],
-    [`[Mech]` `emit_preserves_historyUnique`, `slashBond_full_worker_loss`, `disjoint_iff_diverges`, `getAt_setAt_disjoint`, `blindFrame_root_invariant`, `unblinded_root_binding_or_collision`; refuters for forged exports and unauthorized cell freezes.],
-    [Rust `lair.rs` and browser `Cipherclerk` WASM mirror the transitions and are tested, not refined; `WebAuthn prf` hardware and OS entropy are assumed.],
-
-    [*Ch. 3*\ `Bushel`, `MetaBushel`, measure ratchet],
-    [`panzk`: `PanZk/Bushel/Meta.lean` (incl. ratchet), `TabFloorInstance.lean`, `ProtocolClassElab.lean`],
-    [`[Mech-Def]` `meta_is_instance_of_itself`. `[Mech]` `upgrade_never_bricks`, `dead_code_refines_every_floor`, `unilateral_floor_exit_survives_any_upgrade`, `spatial_floor_exit_layout_free`, `ratchet_chain_finite_bounded_by_initial_measure`, `ratchet_chain_length_le_initial_measure`, `ratchet_preserves_floor_and_exit`, `ratchet_without_drop_refused`, `ratchet_feature_loss_refused`.],
-    [`FloorTheory` is abstract and instantiated per class; faithfulness of user classes to their circuits rests on `protocol_class` elaboration and `SemBookWP`.],
-
-    [*Ch. 4*\ `Soonvar<T>`, reactivity],
-    [`panzk`: `PanZk/Bushel/Soonvar.lean`],
-    [`[Mech]` `soonPortHeader_binding_or_collision`, `join_assoc`, `triggersLowerGuard_sound`, `resolve_prevents_second_resolve`, `evictExpiredAndCascade_preserves_settledIds`, `fireOnEvent_stays_active_and_blocks_replay`; four attack refuters.],
-    [Binding reduces to an explicit `CollisionAmong H`; Rust `soonvar.rs` mirrors the `SoonTable` state machine under test.],
-
-    [*Ch. 5*\ Anchors, migration, `Anchorcall`, `Powercall`],
-    [`panzk`: `PanZk/Layerless/`, `PanZk/Bushel/Meta.lean`; `dsig`: `Dsig/Spine/StatelessGapAndClockWheel.lean`; `dreggference`: `Evm/DreggPortal.lean`, `Evm/VaultRefine.lean`],
-    [`[Mech]` `no_dual_spend_window_across_anchors`, `one_phase_migration_double_spends` (refuter), `stateless_delta_ring_fastforward_sound`, `positive_lease_non_amplification_and_wheel_eviction_sound`, `lax_split_inflates_supply` (refuter), `dpwtSpineStep_weight_sound_or_collision`, `dreggPortal_refine`, `dreggPortal_refine_entered`.],
-    [`DreggPortal.lean` defines the contract and holds no theorems itself; its refinement lives in `VaultRefine.lean`. Source-anchor finality is assumed by migration; Solana `SBPFv3` programs are checked by LiteSVM tests.],
-
-    [*Ch. 6*\ `sem_vm`, `ZKU1`, cospans, EVM sub-verifiers],
-    [`panzk`: `PanZk/Zkvm/SemBookWP.lean`, `SemVmRefine.lean`, `PancakeSemVmWeld.lean`; `dsig`: `Dsig/Crypto/UniformZkWholeProofHvzk.lean`, `Dsig/Category/`, `Dsig/Spine/UniformZkVerifySound.lean`; `dreggference`: `Evm/Zku1SemVmVerifier.lean`],
-    [`[Mech]` `prove_sembook_sound`, `certifiedTable_of_tree_freeze`, `compile_refines`, `book_sound_ports`, `pancake_semvm_bus_weld_sound`, `uniform_whole_proof_prhl_zero_dist`, `shipped_uniform_plans_pad_null_ge_five`, `uniformZkVerify_sound_extracts_sat`, `openPiop_kirchhoff_sound`, `independent_pads_preserve_zk_budget`, `zku1Prog_refines`. Constructive definition: `blindedPort_compose_or_collision`. Refuters: uncertified depth overflow; `pad_null < 5` leaks claim coupling.],
-    [HVZK is proved for the interactive protocol with ideal commitments; Fiat–Shamir and salted Merkle hiding sit outside. `Zku1SemVmVerifier.bin` covers sub-verifiers only, and the module is outside the axiom gate's import root (it carries its own assertion).],
-
-    [*Ch. 7*\ `.zolean`, `Swar128` inductives, reflective tactics],
-    [`panzk`: `PanZk/ZkLean/` (`SemVmBook.lean`, `ZkLeanKernelRefine.lean`, `ReflectiveTacticLratU64.lean`, and 39 more)],
-    [`[Mech]` `rankedTable_sound`, `modusPonens_busLink48_sound_on`, `zkHolSemVm_exports_sound`, `zlCheckEqStructSrc_refines_kernel`, `zlCheckEtaLam_refines_defEq`, `zlRootSrc_refines_closed_hasType`, `lratRupBook_u64_roundtrip_forall_sound` (all 64-bit inputs, 258 variables, 643 clauses, no `native_decide`); refuter: `sorryAx` is refused by the book.],
-    [The `lean4export` parser and `ProofCompiler` are untrusted witness generators; soundness rests on the book pinned by its 48 B digest and on the artifact gate's `zkHolSemBook_regions_sound`.],
-
-    [*Ch. 8*\ `DRGPOOL5`, flash `CoReceipt`, dark CoW, tabs],
-    [`panzk`: `PanZk/Bushel/Pool5CellBridge.lean`, `PanZk/Authmesh/Pool5SpendSlabEmit.lean`; `dsig`: `Dsig/Crypto/GaloisRingRlweFba.lean`; `dreggference`: `TabEscrow.lean`, `VaultInvariants.lean`, `Evm/VaultRefine.lean`],
-    [`[Mech]` `preimageBytes_eq_135`, `pool5_cell_port_delta_conservation`, `pool5_cell_port_seq_zero_inflation`, `pool5SpendCircuit_sound`, `gr128_all_31_points_pairwise_diffs_invertible`, `farkas_cert_global_gap_sound`, `per_order_complementary_slackness_prevents_surplus_theft`, `never_overpays`, `refund_conservation`, `slash_split_conserves_bond`, `reputation_weight_capped_by_sqrt`, `dreggFiVault_refine_entered`; refuters: duplicate nullifier unsatisfiable, uncapped zero-fee reward admits wash trading.],
-    [`GaloisRingRlweFba.lean` relies on the olean axiom gate (no in-file list). Solana flash and PayWord programs are covered by LiteSVM and Rust parity suites.],
-
-    [*Ch. 9*\ `ObliviousNaming`, `EpochPIR`, `DRGDISC2`/`RABE1`/`WIBE1`/`BLE1`],
-    [`dreggference`: `ObliviousNaming.lean`; `dsig`: `SecGatedRelease.lean`, `WitnessKemAndPolicyRabe.lean`, `CuckooModuleBleRbe.lean`],
-    [`[Mech]` `zero_reveal_name_syntax_and_gap_uniqueness_sound`, `obliviousNameCircuit_sound`, `pir_query_zero_leak_pRHL`, `directory_zone_non_enumerable_pRHL`, `sec_unauthorised_coalition_cannot_certify`, `identifiable_abort_blames_only_deviating_seat`, `rabe1_wire_bytes_exact_and_le_4096`, `honest_seat_never_slashed`, `ble_arity_cost_minimized_at_ternary`, `ble_level_hop_reduces_to_mlwe_and_smudge`. Constructive definition: `cuckoo_tree_binding_extracts_short_msis`.],
-    [Core-SVP estimates are computed in Rust (`lwe_estimator.rs`); Module-LWE and Module-SIS hardness are assumed; relational reductions run in ideal MLWE hybrids.],
-
-    [*Ch. 10*\ `Ring71` PTLCs, interchain conservation],
-    [`dsig`: `PqPtlcUnboundedHops.lean`, `RlweIpfeAndPqAdaptor.lean`; `dreggference`: `InterchainConservation.lean`],
-    [`[Mech]` `ptlc_unbounded_hop_norm_const`, `ptlc_atomic_extract_or_msis`, `ptlc_verified_hop_link_atomic_extract_or_msis`, `ptlc_post_settlement_prhl_zero_loss_256`, `rlwe_ipfe_eval_correct`, `rlwe_ipfe_ind_cpa_prhl_reduction`, `pq_adaptor_adapt_completeness`, `shipped_ipfe_profiles_noise_valid`, `multichain_value_conserved`, `async_2phase_refund_challenge_blocks_inflight_race`; refuter: target fill and origin refund cannot both occur.],
-    [Three-phase persistence in `pq_ptlc.rs` and cross-chain timeouts are tested end to end; chain finality is assumed.],
-
-    [*Ch. 11*\ Onion routing, `pqtlsn`, identities, `keygate`],
-    [`dragons-breath`: `OnionHybridKemGame.lean`; `panzk`: `PanZk/Bushel/ZkTlsProvenance.lean`],
-    [`[Mech]` `hybrid_kem_ind_cca_of_mlkem`, `hybrid_kem_ind_cca_of_decaf448`, `drgblnd1_link_decorrelation`; refuters: an unframed combiner is CCA-malleable, a stateless hello replays the session key. `discharge_sound`, `discharge_provenance`, `threshold_discharge_provenance`; refuter: without the notary a fabricated record is accepted.],
-    [`dregg-onion` and `panzk-zktls` (distributed handshake, threshold notary) are Rust, tested against the formal models; `keygate` is specified in prose; ML-KEM, Decaf448 and TLS 1.3 (`[RFC8446]`) security assumed.],
-
-    [*Ch. 12*\ Signature aggregation, custody, credentials],
-    [`qsag`: `Qsag/Protocol/Aggregation/ZkHemV2JohnsonCert.lean`, `ZkHemV2RateHalfCert.lean`, `Qsag/Cred/TabAllowance.lean`, `Qsag/Machine/SpirvPoseidon2FullEquiv.lean`; `dsig`: `Dsig/Crypto/CutTheHash.lean`; `panzk`: `Authmesh/UniformBlindVcSlabEmit.lean`],
-    [`[Mech]` `zkHemV2_deployed_johnson400_succinct_qrom_soundness_128`, `inhabited_deployedJohnsonScheduleCert_all13`, `zkHemV2_rateHalf_all13_budget_lt_128`, `tab_trace_preserves_invariant`, `disjoint_budget_intervals_prevent_cross_payee_overcommit`, `spirv_poseidon2_perm12_entry_kat_and_equiv`, `spirv_fp_mul_refines_goldilocks`, `cutTheHash_abort_zero_secret_leakage`, `beltLatch_disjoint_leases_under_byzantine_minority`, `uniformBlindVcCircuit_sound`; refuters: a 256-bit digest violates the QROM budget, caveat escalation is unsatisfiable.],
-    [`qsag` allows only `propext` and `Quot.sound`. `QsagChallenge.lean` holds 132 `sorry` statements for an external comparator and is imported by no proof. Hash functions are modeled as random oracles.],
-
-    [*Ch. 13*\ Verifiable inference, ZODA],
-    [`dsig`: `TensorZoda.lean`, `Dsig/Category/HypergraphOptic.lean`; `dreggference`: `ZivCanonicalMatmul.lean`; `hfhss`: `StreamReinsPire.lean`, `StreamReinsPireGame.lean`],
-    [`[Mech]` `unique_decodability_ball`, `zoda_tensor_check_equals_mle_eval`, `zoda_das_128_rate4_bound`, `zoda_qrom128_rbr_rate4_bound`, `split_prefix_fold_equals_unified`, `mulLayer_sumcheck_soundness`, `hadamard_selfAdjoint`, `bf16_rn_unique`, `ziv_cross_hardware_bit_deterministic`, `direct_sound`, `verdict_secret_independent`, `stream_reins_pire_ind_cpa_two_hop`.],
-    [Quantized sumcheck modes (four-Russians, `MXFP4`) are tested, not mechanized; MoE routing and VRF sampling rest on Rust tests and the cited lookup arguments.],
-
-    [*Ch. 14*\ Confidential inference, distributed tensors],
-    [`hfhss`: `C127SingleServerFhe.lean`, `C127Rescale30.lean`, `RnsTruncation.lean`, `C127LeveledChain30.lean`, `C127OutputSwitch.lean`, `MaxFreeSoftmax.lean`, `MaliciousTreeDoram.lean`; `dsig`: `CoAkita71.lean`; `dragons-breath`: `DropletSwarm.lean`, `CauchyRampAndFloors.lean`, `PositiveCryptanalysis.lean`, `TwistedPauli.lean`],
-    [`[Mech]` `joint_vector_indcpad_flooding_bound`, `ckks_rescale_round_err_bound`, `leveled_chain_rescale_invariant`, `switch_decrypts`, `score_in_table`, `maliciousTree_sublinear_and_1tib_bounds`, `stage1_preopen_selective_failure_immunity_and_forgery_bound`, `no_mod_p61_wrap_of_bounded_shares`, `smudging_drowning_prhl_triple`, `t_collusion_privacy`, `droplet_reconstruction_exact`, `cauchy_ramp_disjoint_t_privacy`, `postcommit_freivalds_k_probe_exact_cheat_rate`, `dual_distance_fools_low_degree`, `matrix_triple_reconstruction`; refuters: broadcasting every droplet breaks ramp privacy, a value-dependent abort leaks a secret bit.],
-    [`hfhss` has no single run-level malicious UC theorem (`[Can01]`); lattice hardness and FHE noise estimates are assumed beyond the proved per-step bounds.],
-
-    [*Ch. 15*\ Real-time worlds, telemetry, Public Operatorless Agent],
-    [`dsig`: `StreamingVoleAndKkt.lean`; `dreggference`: `FlappyRunSlabEmit.lean`; `aikwua`: `AntiKleptoPq.lean`, `StateChain.lean`, `StateChainSound.lean`, `Envelope.lean`; `panzk`: `PanZk/Bushel/CommonsMindModel.lean`; `veil/`: `CommonsMind.lean` and five sub-protocols],
-    [`[Mech]` `sliding_bitmap_at_most_once_sound`, `causal_vole_quicksilver_tick_sound`, `causal_vole_tick_mask_hiding`, `pipeline_state_machine_checkpoint_verified_only`, `kkt_contact_certificate_conserves_momentum_and_nonpenetration`, `kkt_bitvec_sep_normal_13bit_refines_int`, `flappyRunCircuit_sound`, `subliminal_channel_capacity_zero`, `staticPk_keccak_reduction`, `envDfa_accepts_iff`, `stateChainDescriptor_sound`, `stateChain_multi_epoch_sound`, `cmInv_reachable`, `openWeights_unique_next_thought`, `mail_pump_never_drains_treasury`, `frontier_abandon_always_forfeits_bond`, `floor_reserve_spatial_exit_preserved`; compile-time BFS and three mutation `#guard`s; Veil `#check_invariants` over five sub-protocols.],
-    [VOLE hiding assumes fresh uniform masks, not LPN expansion; `#guard` checks trust Lean's evaluator; Veil invariants trust SMT; `aikwua` composed HVZK is open upstream and `aikwua` sits outside the repository gate; no build target regenerates `flappy_run_v1.slbc` from `flappyRunSlbcBytes`.],
+    (87pt, 1.2fr, 1fr),
+    [*Chapter and source*], [*Checked statement*], [*Question at the boundary*],
+    [*1–2* · `panzk`\ `Lair`, `PrefixUmem`],
+    [`emit_preserves_historyUnique` keeps the recorded sequence numbers distinct and below the next counter. `getAt_setAt_disjoint` protects a disjoint read through a successful write.],
+    [Who keeps the latest head after a restart? An old copy of the latch can satisfy its local invariant.],
+    [*3* · `panzk`\ `Bushel/Meta`],
+    [`upgrade_never_bricks` preserves modeled exits. `ratchet_chain_length_le_initial_measure` bounds the length of a decreasing chain.],
+    [Does the class supply a live situation and its witness? Dead code passes refinement alone.],
+    [*4* · `panzk`\ `Soonvar`],
+    [`resolve_prevents_second_resolve` refuses a second resolution on the returned table. `fireOnEvent_stays_active_and_blocks_replay` advances a standing trigger and refuses the same event.],
+    [Can a restart recover both the trigger cursor and the associated state change? Replay the same event across that cut.],
+    [*5* · `panzk`\ `Bushel/Meta`],
+    [`no_dual_spend_window_across_anchors` gives equality of domains for two enabled transitions in a reachable migration state.],
+    [`one_phase_migration_double_spends` enables both domains when the destination goes live while the source remains live. Who authenticates the freeze?],
+    [*6* · `panzk`, `dsig-v2`\ `SemVmRefine`, `UniformZkVerifySound`],
+    [`compile_refines` relates satisfying traces to evaluation. `uniformZkVerify_sound_extracts_sat` obtains a satisfying member when acceptance mass exceeds the specified bound under its binding and list hypotheses.],
+    [One accepted receipt gives no measurement of that mass. Where are the verifier coins, replies and initial heap bound?],
+    [*7* · `panzk`\ `ZkLean`],
+    [`rankedTable_sound` lifts local validity through ranked dependencies. `zkHolSemVm_exports_sound` derives a checked export relative to the DAG's axioms.],
+    [Change an allowed axiom or the goal. Does the receiver still check the intended theory and sequent?],
+    [*8* · `dreggference`\ `TabEscrow`],
+    [`never_overpays` equates paid value to settled ticks times price and bounds it by the deposit. `refund_conservation` adds the returned refund to recover the deposit.],
+    [The refund equation requires an actual refund in the modeled run. A pending claim or a vanished submitter can leave the tab open.],
+    [*9* · `dreggference`\ `ObliviousNaming`],
+    [`pir_query_zero_leak_pRHL` gives equal observer mass for two masked bucket queries in the specified distribution.],
+    [Does the observer also see timing, retries or the selected network endpoint? Add those observations before applying a privacy claim.],
+    [*10* · `dsig-v2`, `dreggference`\ `PqPtlcUnboundedHops`, `InterchainConservation`],
+    [`ptlc_verified_hop_link_atomic_extract_or_msis` relates verified linked hops to extraction or a short vector. `multichain_value_conserved` is a separate state invariant.],
+    [Which observations place the two settlements on admitted histories? An algebraic linkage supplies no chain finality.],
+    [*11* · `panzk`\ `ZkTlsProvenance`],
+    [`threshold_discharge_provenance` binds the claimed response to the protocol assumptions or a named bad event. `tooth_repeated_signer_refused` rules out duplicate signers.],
+    [Can the claimant control the threshold or receive keys early? A signed injected record is possible in the countermodel above.],
+    [*12* · `qsag`\ `ZkHemV2JohnsonCert`],
+    [`inhabited_deployedJohnsonScheduleCert_all13` supplies the schedule certificate over its table-size range. The quantum soundness theorem uses additional premises.],
+    [Are the verifier's hash width, query budget, transcript and schedule the ones in that theorem?],
+    [*13* · `dreggference`\ `ZivCanonicalMatmul`],
+    [`ziv_cross_hardware_bit_deterministic` gives identical canonical rounding for two evaluations with valid error bounds about the same exact result.],
+    [Who checked the intervening nonlinear operations? Omitting SiLU passed the isolated matrix checks in `docs/notes/nonlinear-replay.md`. Full replay exposed the changed tensor.],
+    [*14* · `dragons-breath`\ `CauchyRampAndFloors`],
+    [`cauchy_ramp_disjoint_t_privacy` covers the specified disjoint evaluation points for a coalition within its share limit.],
+    [Count everything the coalition receives across retries and roles. Component privacy alone gives no malicious security theorem for an entire inference run.],
+    [*15* · `dsig-v2`, `aikwua`\ `StreamingVoleAndKkt`, `StateChain`],
+    [`causal_vole_tick_mask_hiding` assumes uniform masks. `stateChain_multi_epoch_sound` concerns telemetry accounting under the modeled checks.],
+    [Deriving the masks from short seeds by LPN expansion needs a computational argument. Does the byte verifier enforce the descriptor, and where is the enrolled signature checked?],
   )
 }
 
-== Outer trust boundaries
+== Composing evidence across boundaries
 
-Everything outside the kernel-checked core is assumed, tested, or checked by a weaker engine. @fig-verif-trust arranges these layers by the strength of the evidence behind them. The subsections that follow say what sits in each layer, so that an auditor deploying the system knows what to monitor.
+Two sound checks can leave a gap if they refer to different requests, histories or moments in time. A receiver should be able to point to the value that joins each pair. In the Powercall example in `docs/notes/powercall-evidence.md`, sibling requests had identical arguments and identical statement and output digests. The proof for one failed under the other's pending form. Test the converse too. Two different proofs can justify the same single-use effect.
 
 #figure(
-  fig-raw16(cetz.canvas(length: 1cm, {
-    import cetz.draw: *
-    let layers = (
-      ((0.2, 0.0), (15.4, 6.5), rgb("#fbf3ea"), rgb("#7a4b1e"), rgb("#5c3612"), 6.2, [Assumed: lattice and hash hardness, QROM bounds, chain finality, hardware entropy]),
-      ((0.9, 0.65), (14.7, 5.9), rgb("#f6f1fa"), rgb("#5b3f86"), rgb("#5b3f86"), 5.6, [Tested against the models: Rust runtime, WASM, Solana programs, `dregg-onion`, `panzk-zktls`]),
-      ((1.6, 1.2), (14.0, 5.3), rgb("#eef4fa"), rgb("#1f4e78"), rgb("#163857"), 5.0, [Engine-checked: `#guard` checks and KATs (Lean evaluator), Veil (SMT)]),
-      ((2.3, 1.75), (13.3, 4.7), rgb("#eaf5ec"), rgb("#2f6b3c"), rgb("#1e4d28"), 4.4, [Kernel-checked]),
-    )
-    for (a, b, f, s, tc, ly, lbl) in layers {
-      rect(a, b, radius: 0.25, fill: f, stroke: 0.8pt + s)
-      content((7.8, ly), text(size: 7pt, weight: "bold", fill: tc)[#lbl])
-    }
-    content((7.8, 3.2), box(width: 9.5cm, align(center, {
-      set par(justify: false, leading: 0.42em)
-      text(size: 6.8pt)[theorems whose axioms lie in {`propext`, `Classical.choice`, `Quot.sound`}; EVM bytecode refined against `jaune`; emitted artifact constants type-checked against their semantic targets; `@[csimp]` equations]
-    })))
-    content((7.8, 0.3), text(size: 6.4pt, fill: luma(60))[Between the kernel and the assumed layer: Fiat–Shamir compilation and salted Merkle hiding of `ZKU1`; LPN expansion behind the VOLE masks])
-  })),
+  manual-table(
+    (92pt, 1fr, 154pt),
+    [*Receiver asks*], [*Bind before accepting*], [*Negative control*],
+    [Is this my result?], [The approved program, inputs, public outputs and pending form.], [Swap sibling proofs with equal output digests.],
+    [Is it still usable?], [The live handler, scope, current head, expiry and owner authorization.], [Restore an earlier image or use a superseded handler.],
+    [What changes once?], [A consumption key for the approved effect and an atomic state change in the same ordering domain.], [Submit two valid encodings concurrently, then retry after losing the reply.],
+    [What can I recover?], [The authenticated outcome, retained private opening and independently obtained current state.], [Remove the issuer, supply the other branch's root or withhold a spent lookup.],
+  ),
   kind: image,
   supplement: [Figure],
-  caption: [Layers of evidence. Kernel-checked theorems carry only the standard axioms. Around them sit results checked by other engines (Lean's compiled evaluator for `#guard` and known-answer tests, SMT solvers for Veil), then implementations checked by tests against the formal models, then the cryptographic, physical and economic assumptions that no artifact in this repository can discharge.],
+  caption: [Following a result into use. Each row asks for additional evidence. A failed recovery may leave a valid payment inaccessible.],
 ) <fig-verif-trust>
 
-=== Cryptographic hardness and proximity bounds
+#link(<ch-recursion>)[Chapter 18] illustrates the third row of @fig-verif-trust. The receiver in `dreggference/scripts/receipt_terminal.py` verifies SDG1 or SDG2 for one approved history with a trusted native binary. It uses the full graph statement as the SQLite key. In `docs/notes/receipt-terminal.md` two fresh processes race and record one checkpoint. A changed child passes the statement check and fails native verification. The checkpoint covers that database. Its output explicitly sets `evmAuthorized` to false. A second database, rollback or a payout after the commit needs its own treatment.
 
-Post-quantum soundness rests on Module-LWE and Module-SIS over `Ring71` (#link(<app-lattices-pq>)[Appendix C]), on FIPS 203 `ML-KEM` and FIPS 204 `ML-DSA`, on `TurboSHAKE128/256` and width-16 `Poseidon2` behaving as random oracles, and on Reed–Solomon proximity bounds (#link(<appB-rs-whir>)[Appendix B.2]). The proximity bounds deserve the most care, because the conjectured bounds near list-decoding capacity have published counterexamples (`[CS25]`, `[KKH26]`). The workshop uses bounds proved in the literature, the affine-combiner theorem of `[CWYZ26]` up to the Johnson radius and the beyond-Johnson decoding results of `[DKT26]`, and carries them as named hypotheses with the QROM transform of `[CDHZ25]`. Where a parameter set depends on a bound, the dependence is a hypothesis of the theorem, visible in its statement.
+=== Privacy and post-quantum claims
 
-=== Interactive proofs and their Fiat–Shamir compilation
+Attach a security claim to a game, adversary, parameter set and view of the transcript. In `ZkHemV2JohnsonCert.lean`, the Johnson-400 succinct soundness result restricts `logCells` to 16 through 28 and the quantum query count to at most $2^64$. For a false statement under its root consistency and Merkle collision hypotheses, it bounds acceptance mass by less than $2^(-128)$. That number belongs to the specified quantum random-oracle experiment. Recheck the proximity regime, hash model and budgets for each schedule (#link(<appB-rs-whir>)[Appendix B]). A reduction to a short vector likewise depends on the chosen lattice instance (#link(<app-lattices-pq>)[Appendix C]). Follow the entire route through custody, authorization and any foreign signatures before assigning a security level to a payment.
 
-`ZKU1` honest-verifier zero knowledge (`uniform_whole_proof_prhl_zero_dist`) is proved for the interactive protocol with ideal commitments. The non-interactive proof additionally relies on salted Merkle openings for hiding and on the Fiat–Shamir transform for soundness, both outside the mechanized statement. The causal VOLE stream of Chapter 15 has the analogous gap: its hiding theorem assumes uniform one-time masks, while the implementation derives them from LPN expansion of short seeds, a computational step the theorem does not model.
+For hiding, `uniform_whole_proof_prhl_zero_dist` equates the distributions of the modeled interactive ZKU1 view for two valid witnesses under its mask and coupling hypotheses. The view includes opened pads, claim coupling, sumcheck polynomials and fold information. Applying this argument to the serialized noninteractive proof requires accounting for the actual commitment openings and Fiat–Shamir transcript. A concrete failure in the same file, `tooth_pad_null_lt_five_prhl_maximal_dist`, gives a distinguishing view for a deficient mask construction. For another example, `MixedLaneDisclosure.counterexample` exhibits two tables with equal diagonal claims and equal mixed scalar whose additional projected measurement differs for every mixing challenge. Giving a verifier one extra measurement can change the privacy question.
 
-=== Checks run by engines other than the kernel
+The browser route in #link(<ch-browser>)[Chapter 19] has its own analysis. In `docs/notes/p3-salted-simulation.lean`, `retries` preserves the multiset of observations of bounded, ordered attempts when both implementations satisfy the screening model over a complete uniform coin space. `untilHit` treats a finite adaptive classical observer until a hidden query. The accompanying argument in `p3-salted-simulation.md` uses ideal randomness and classical oracle hybrids. Applying it to seeded wallet code needs the implementation link, the randomness argument and the actual screening policy. Witness indistinguishability in that model leaves efficient simulation and quantum observers open. The local rate-5 two-recipient and change run in `p3-salted-joint.md` omitted the optional rank check. Its successful withdrawals test recovery and settlement.
 
-Three kinds of check in this manual are not kernel proofs. `#guard` commands, including the breadth-first model checks and mutation tests of the Public Operatorless Agent, evaluate a Boolean with Lean's compiled evaluator, so they trust the compiler and the `@[csimp]` substitutions (which are themselves proved). Known-answer tests run by `lake exe dsig-kats` are evaluated the same way. Veil's `#check_invariants` hands its verification conditions to `lean-smt` and `cvc5`, and its `#model_check` explores finite instances only. These checks are strong evidence, of a different kind from a theorem, and the ledger names them separately.
+=== Finality, recovery and production
 
-=== Host lowering
+#invariant-box("A resumed search keeps the same history")[
+  Fix one order and an ordered chain with a persistent fill marker. In `docs/notes/ResumedSettlement.lean`, `exclusive_after_restart` rules out both a timely committed fill and a later empty marker reached by resumed searches from the same tip. Page boundaries may differ. The theorem `control` shows why the history matters. At time two one fixture commits the fill and the other reverts. At time three only the second can answer “empty”. Authenticating the selected tip and the interpretation of receipt and storage bytes remains the receiver's job.
+]
 
-The Cancun EVM artifacts are the deepest lowering in the workshop. Six contracts are emitted from Lean as runtime bytecode (`DreggPortal`, `DreggFiVault`, `DreggFiSpineBridge`, `KeccakReceiptVerifier`, `PikkuFoldVerifier` and `Zku1SemVmVerifier`), and each is refined against the `jaune` EVM semantics inside Lean: the first five through `dreggFiArtifacts_refine`, the sixth through its own `zku1Prog_refines`. Everything else crosses into another language through a tested seam. The Rust `Lair` runtime, `dregg-onion`, `panzk-zktls` and the Solana `SBPFv3` programs consume Lean-emitted artifacts or mirror Lean state machines, and are checked by parity suites, end-to-end tests and LiteSVM rather than by machine-code refinement. `Zku1SemVmVerifier.bin` verifies modular `ZKU1` sub-steps on chain and omits a single-block `verifyReceipt`; single-transaction Ethereum settlement routes through `PikkuFoldVerifier.bin` at `12.77M–15.34M` gas.
+#link(<ch-foreign>)[Chapter 20] follows that problem across hosts. In the private Osaka replay of archived local Agave orders, `BankGate` itself holds publication authority. A direct publication from the earlier signer fails. The recorded profile assumes valid execution and one enrolled validator with all stake, uses a BLS certificate and restricts the deployment and epoch. The WebAuthn order run uses a separate trusted RPC publisher. Transferring the bank checks from one report to the other would change who authorized the payment. See `docs/notes/solana-bank-gate.md`.
 
-=== Links that are not yet wired
+For a purchase in #link(<ch-purchase>)[Chapter 21], keep evidence of the requested work, the buyer's spending authority, the accepted bill and the worker's collection separate. The theorem `recovered_balance` in `docs/notes/MarketAllocation.lean` starts with actual funds covering the reservation and an approved award with ticks within bounds. Change plus refund equals initial funds less earned payment. Substituting the buyer's spending cap for initial funds can satisfy a budget check while predicting the wrong balance. In `docs/notes/market-native.md` a worker can collect after the buyer leaves using retained local records. A copied old directory can fork that history. Check that the buyer can reopen the result and reconcile change against an independently retained head.
 
-Single-source emission is a discipline, and a few links in it are still manual. `FlappyRunSlabEmit.lean` defines `flappyRunSlbcBytes`, but no executable writes those bytes and no gate compares them with the checked-in `flappy_run_v1.slbc` that the game and the devnet daemon load. Several `Authmesh` circuit emitters are library functions without an executable target. `Zku1SemVmVerifier.lean` is imported only by the EVM emitter, so the olean axiom gate does not reach it, although it carries its own in-file assertion. Each of these is a place where the proved object and the deployed bytes could diverge without a red build.
-
-=== Gate coverage
-
-The anti-cheat scan and the olean axiom gate cover seven roots. `aikwua/lean` is not among them: it runs its own `Axioms.lean` with eleven assertions over its main theorems, and its source is not scanned for forbidden tokens by the repository gate. The two `v4.35.0` roots differ in a second way: `qsag/lean` audits the closure of every declaration against a stricter allowlist, while `veil/` contains no Lean theorems at all, only Veil checks.
-
-=== Open upstream obligations
-
-Some theorems that the deployed system would need are stated in the repositories as open. In `aikwua`, a composed honest-verifier zero-knowledge theorem for the hiding prover and a byte-level refinement from the Rust verifier to the descriptor's satisfaction predicate remain open in `dsig-v2`, and an in-circuit ML-DSA-65 signature check over the enrolled key leaf is a separate composition. In `hfhss`, there is no single run-level malicious UC theorem; the security of a full inference run is assembled from per-component results. In `qsag`, the challenge statements in `QsagChallenge.lean` are the specification an external comparator checks the proofs against.
+Finally, #link(<ch-operations>)[Chapter 22] distinguishes the installed services from these local experiments. The public lab uses sample inputs and disposable identities. A Devnet preflight reads the selected pool and verifier accounts. A supervisor checks process state. To substantiate a production payment, identify the actual network, approved deployment, verifier keys, ordering authority and transaction, then recover the intended output under the recipient's own credentials. An operator can keep a service running while every one of those questions remains unanswered.
 
 == Bibliography
 

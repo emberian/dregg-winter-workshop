@@ -3,7 +3,7 @@
 
 = Foundations of sumcheck, proximity testing, and lookup IOPs <app-iops-proximity>
 
-DreggOS's proving stack—`sem_vm`, `ZKU1`, `BinPcs`, `WHIR`, `LogUp-GKR`, `Twist & Shout`, `MicroVoleith`, and quantized zkML—builds on modern Interactive Oracle Proofs (IOPs) over multilinear polynomials rather than pairing-based elliptic-curve SNARKs. This appendix explains those cryptographic building blocks from scratch, with pen-and-paper arithmetic over small fields so a systems engineer with no prior zero-knowledge background can trace every check by hand.
+A verifier can check a sum over a million entries with twenty rounds and one evaluation at a random point. Where does the answer at that last point come from? What does the verifier learn along the way? This appendix follows the sum through polynomial commitments, memory lookups and transcript challenges. We use small fields for the arithmetic and the browser payment of #link(<ch-browser>)[Chapter 19] for a concrete example of what a proof can reveal.
 
 == Multilinear extensions and the sumcheck protocol <appB-sumcheck>
 
@@ -69,9 +69,9 @@ By induction and Schwartz–Zippel, if the prover's initial claim $H^*$ is false
 
 == Reed–Solomon codes, additive-subspace FFTs, the Johnson bound, and WHIR <appB-rs-whir>
 
-Sumcheck reduces checking a giant computation to evaluating a committed polynomial $f$ at one random point $bold(r)$. To instantiate that oracle cleanly without elliptic-curve pairings (which fall to Shor's algorithm), post-quantum systems commit to the *Reed–Solomon encoding* of $f$ inside a Merkle tree.
+Sumcheck leaves the verifier with a claim about a polynomial at a single point. A prover free to choose the table at that point could simply agree. A polynomial commitment binds the prover to a table before the challenges and supplies an opening for the claimed evaluation. A Merkle tree can authenticate selected rows of a codeword. The protocol must still establish proximity to the code and link the final evaluation to that same commitment.
 
-Given a message polynomial $p(X)$ of degree $< k$ over a finite field $FF$ and an evaluation domain $L subset.eq FF$ of size $N = |L| > k$, the Reed–Solomon codeword is the vector of evaluations $(p(x))_(x in L) in FF^N$, with *rate* $rho = k / N$. Because two distinct polynomials of degree $< k$ agree on at most $k - 1$ points, any two distinct codewords disagree in at least $N - k + 1$ positions—giving relative minimum Hamming distance $delta = 1 - rho$.
+Given a message polynomial $p(X)$ of degree $< k$ over a finite field $FF$ and an evaluation domain $L subset.eq FF$ of size $N = |L| > k$, the Reed–Solomon codeword is the vector of evaluations $(p(x))_(x in L) in FF^N$, with *rate* $rho = k / N$. Because two distinct polynomials of degree $< k$ agree on at most $k - 1$ points, any two distinct codewords disagree in at least $N - k + 1$ positions—giving relative minimum Hamming distance $delta = 1 - rho + 1/N$.
 
 === Why binary towers need additive-subspace FFTs
 
@@ -81,7 +81,7 @@ In a binary extension tower such as $FF_(2^(64)) subset FF_(2^(320))$ (`dsig-bin
 
 Instead, binary-field polynomial commitments (`BinPcs`, `[LCH14]`, `[DP24]`) replace multiplicative cosets with *$FF_2$-linear additive subspaces* $V subset FF_(2^k)$ of size $2^ell$. Pick a non-zero subspace element $c in V$ and form the quadratic linearized polynomial
 $ q(X) = X^2 + c X = X(X + c). $
-Because $(x + y)^2 = x^2 + y^2$ in characteristic 2, $q$ is an *additive homomorphism*: $q(x + y) = q(x) + q(y)$, and $q(x) = q(x + c)$ maps every pair `{x, x + c}` onto the same point in a half-sized subspace $V' = q(V)$ of dimension $ell - 1$! Iterating this 2-to-1 additive folding gives an $O(N log N)$ *additive FFT* (Lin–Chung–Han) and lets `BaseFold` / `BinPcs` fold multilinear claims directly over binary towers with free XORs and single-cycle `PCLMULQDQ` carryless products.
+The identity $(x + y)^2 = x^2 + y^2$ in characteristic two makes $q$ additive. We have $q(x + y) = q(x) + q(y)$, and $q(x) = q(x + c)$ maps every pair `{x, x + c}` onto the same point in a half-sized subspace $V' = q(V)$ of dimension $ell - 1$! Iterating this 2-to-1 additive folding gives an $O(N log N)$ *additive FFT* (Lin–Chung–Han) and lets `BaseFold` / `BinPcs` fold multilinear claims directly over binary towers using XOR and carryless multiplication.
 
 #example-box("2-to-1 additive subspace folding over GF(16)")[
   Work in $FF_(2^4) = FF_2 [alpha] slash (alpha^4 + alpha + 1)$ (`16` elements, multiplicative group order `15`, which is odd and has zero powers of 2). Represent elements as 4-bit nibbles `b3 b2 b1 b0` for $b_3 alpha^3 + b_2 alpha^2 + b_1 alpha + b_0$. Choose the 4-element $FF_2$-subspace $V = {0, 1, alpha, alpha + 1}$ (`{0000, 0001, 0010, 0011}`) and folding element $c = 1$, giving $q(X) = X^2 + X$:
@@ -89,18 +89,19 @@ Because $(x + y)^2 = x^2 + y^2$ in characteristic 2, $q$ is an *additive homomor
   - $q(1) = 1 + 1 = 0$ (`0000`),
   - $q(alpha) = alpha^2 + alpha$ (`0110`),
   - $q(alpha + 1) = (alpha^2 + 1) + (alpha + 1) = alpha^2 + alpha$ (`0110`).
-  Check additivity: $q(1) + q(alpha) = 0 + (alpha^2 + alpha) = q(alpha + 1)$. Every pair `{x, x + 1}` collapses onto one element of the half-sized 2-element subspace $V' = {0, alpha^2 + alpha}$ (`{0000, 0110}`). Similarly, folding the 8-element subspace $W = "span"{1, alpha, alpha^2}$ collapses 8 points onto the 4-element subspace ${0, 1, alpha^2 + alpha, alpha^2 + alpha + 1}$, demonstrating one full stage of an additive-subspace FFT with zero multiplicative roots of unity!
+  For example, $q(1) + q(alpha) = 0 + (alpha^2 + alpha) = q(alpha + 1)$. Every pair `{x, x + 1}` collapses onto one element of the half-sized 2-element subspace $V' = {0, alpha^2 + alpha}$ (`{0000, 0110}`). Similarly, folding the 8-element subspace $W = "span"{1, alpha, alpha^2}$ collapses 8 points onto the 4-element subspace ${0, 1, alpha^2 + alpha, alpha^2 + alpha + 1}$, demonstrating one full stage of an additive-subspace FFT without a multiplicative subgroup of order two.
 ]
 
 === Proximity regimes, the Johnson bound, and WHIR
 
-A *proximity test* checks that a Merkle-committed vector $u in FF^N$ is close in relative Hamming distance $Delta(u, "RS"[FF, L, k])$ to some valid low-degree codeword. How close must $u$ be before random folding stays sound? Three distance regimes govern Reed–Solomon codes (@fig-appB-proximity):
+A *proximity test* checks whether a word is near a code in relative Hamming distance. At rate $rho = 1/8$, two useful thresholds are visible in @fig-appB-proximity.
 
-- *Unique decoding radius* $theta < (1 - rho)/2$: every received vector $u$ has *at most one* codeword within distance $theta$. At rate $rho = 1/8$, unique decoding stops at $theta = 7/16 = 0.4375$.
-- *Johnson bound (list decoding)* $theta < 1 - sqrt(rho)$: beyond $(1 - rho)/2$, more than one codeword can sit inside a Hamming ball, yet up to $1 - sqrt(rho)$ the number of nearby codewords stays polynomially small! At rate $rho = 1/8$, the Johnson bound reaches $1 - sqrt(0.125) approx 0.6464$—nearly `50%` wider than unique decoding, meaning each verifier Merkle query catches a cheating word with probability `0.6464` instead of `0.4375`, slashing proof sizes and query counts dramatically.
-- *Mutual correlated agreement (`[BCIKS20]`, `[CWYZ26]`, `[DKT26]`)*: proves that if a random affine or linear combination of several committed vectors lands within distance $theta$ of the code with non-negligible probability, then *all* the original vectors already share a large agreed-upon set of coordinates matching valid codewords—extending soundness cleanly up to the Johnson bound (and, under recent capacity conjectures `[DKT26]`, toward $1 - rho$).
+- Below $(1-rho)/2 = 0.4375$ at most one codeword can be close, by the triangle inequality.
+- The Johnson bound controls the list of nearby codewords at radii below $1-sqrt(rho) approx 0.6464$. Several candidates can remain. A protocol using this larger radius has to keep the candidates consistent through successive folds.
 
-*WHIR* (`[ACFY25]`) combines multilinear sumcheck and Reed–Solomon proximity testing into a single interleaved loop (@fig-appB-proximity). In each round, rather than only folding the code as in plain FRI, WHIR folds the evaluation domain by a factor of $2^k$ while *simultaneously* shrinking the code rate ($rho_(i+1) = rho_i / 2$), samples out-of-domain (OOD) challenge points to pin the folded polynomial uniquely, and links the new OOD evaluation claims straight into the next sumcheck round. Because the rate drops geometrically at every stage, the verifier achieves 128-bit security with far fewer Merkle opening queries than FRI—yielding the `~38 ms` weightless verifier latency for zkML checkpoints in Chapter 11.
+The radius alone gives no detection probability for a complete proof. Against *one fixed candidate* at distance $theta$, a uniform coordinate exposes a mismatch with probability $theta$. With $s$ independent samples with replacement the chance of missing all mismatches is $(1-theta)^s$. If the verifier could accept any of $L$ candidates at least that far away, a union bound gives $L (1-theta)^s$ for that test. Adaptive folds need a further argument about agreement on common coordinates across the words being combined.
+
+*WHIR* (`[ACFY25]`) interleaves sumcheck with proximity tests. Folding $k$ variables cuts the message length by $2^k$. In the illustrated schedule the next domain shrinks by $2^(k-1)$, so the rate halves. Evaluations outside the domain help distinguish candidate polynomials. Each such evaluation becomes a claim to check as the verifier reduces the next sum. The rates, sample counts, field and transcript rules all enter a concrete soundness calculation.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -124,7 +125,7 @@ A *proximity test* checks that a Merkle-committed vector $u in FF^N$ is close in
     content((12.01, y0 + h/2), text(size: 7.1pt, fill: rgb("#5c3612"))[Capacity $1-rho$])
 
     rect((13.82, y0), (15.8, y0 + h), fill: rgb("#fcf6f6"), stroke: 0.65pt + rgb("#8a2424"))
-    content((14.81, y0 + h/2), text(size: 6.9pt, fill: rgb("#8a2424"))[Unsound])
+    content((14.81, y0 + h/2), text(size: 6.9pt, fill: rgb("#8a2424"))[Beyond capacity])
 
     // Ticks below
     for t in ((0.0, "0"), (6.91, "0.438"), (10.21, "0.646"), (13.82, "0.875"), (15.8, "1.0")) {
@@ -136,7 +137,7 @@ A *proximity test* checks that a Merkle-committed vector $u in FF^N$ is close in
     content((7.9, 3.15), text(size: 8.2pt, weight: "bold", fill: rgb("#163857"))[(b) WHIR Interleaved Sumcheck + Rate-Decreasing Fold Pipeline])
     let boxes = (
       (0.1, 3.4, rgb("#eaf0f6"), rgb("#1f4e78"), [Initial Codeword], [Domain $L_0$, rate $rho_0$\ Merkle commit]),
-      (4.2, 7.6, rgb("#f3faf4"), rgb("#2f6b3c"), [Sumcheck + Fold], [Fold $k$ vars; OOD\ query pins $f_1$]),
+      (4.2, 7.6, rgb("#f3faf4"), rgb("#2f6b3c"), [Sumcheck + Fold], [Fold $k$ variables\ and query $f_1$]),
       (8.4, 11.8, rgb("#fdf8f2"), rgb("#7a4b1e"), [Tighter Code $L_1$], [Rate $rho_1 = rho_0 / 2$\ fewer Merkle queries]),
       (12.6, 15.7, rgb("#f6f2fa"), rgb("#4a2d70"), [Final Poly], [Send coeffs directly;\ check final sum]),
     )
@@ -155,10 +156,10 @@ A *proximity test* checks that a Merkle-committed vector $u in FF^N$ is close in
       }
     }
     content((7.9, 0.55), text(size: 7.3pt, style: "italic", fill: luma(65))[
-      Iterating Sumcheck + OOD shift + rate-halving fold shrinks verifier query work while staying inside the Johnson bound
+      An example schedule halves the rate after each group of sumcheck rounds.
     ])
   }),
-  caption: [(a) Reed–Solomon proximity regimes at rate $rho = 1/8$: list decoding up to the Johnson bound ($1 - sqrt(rho) approx 0.646$) catches cheating words far more aggressively per query than unique decoding ($0.438$). (b) WHIR folding stages combining sumcheck rounds with shrinking code rates.],
+  caption: [Decoding thresholds at rate $1/8$ and an example of interleaved WHIR folds. The capacity marker gives a reference point for list decoding.],
 ) <fig-appB-proximity>
 
 == Lookup IOPs: LogUp-GKR versus Twist and Shout <appB-lookups>
@@ -171,7 +172,9 @@ Suppose each table entry $t_i$ is accessed $m_i$ times across the witness $w$. A
 $ product_(i=1)^T (X - t_i)^(m_i) = product_(j=1)^M (X - w_j). $
 Checking grand products directly inside a circuit requires committing to running partial-product columns. Ulrich Haböck (`[Hab22]`) took the *logarithmic derivative* ($(d / (d X)) ln P(X) = (P'(X)) / P(X)$) of both sides and evaluated at a random verifier challenge $alpha <- FF$:
 $ sum_(i=1)^T m_i / (alpha - t_i) = sum_(j=1)^M 1 / (alpha - w_j). $
-Because the left- and right-hand sides are *sums* of rational fractions (with poles only at $t_i$ and $w_j$), they reduce cleanly via sumcheck. Even better, Papini and Haböck (`[PH23]`) observed that the prover does not need to commit to any field-inverse columns at all: a binary *GKR* circuit adds pairs of fractions $(p_1 / q_1) + (p_2 / q_2) = (p_1 q_2 + p_2 q_1) / (q_1 q_2)$ up a logarithmic tree, reducing the entire lookup check to a sequence of small sumchecks over `LogUp-GKR` (used in DreggOS's `D1b` nonlinearities and MoE routing in Chapter 11).
+Papini and Haböck (`[PH23]`) represent a fraction by its numerator and denominator. A binary *GKR* circuit combines two pairs using $(p_1 / q_1) + (p_2 / q_2) = (p_1 q_2 + p_2 q_1) / (q_1 q_2)$. A tree of these additions reduces the lookup check to a sequence of small sumchecks without committing to a column of inverses. Chapter 13 uses this `LogUp-GKR` construction for nonlinear operations.
+
+There are two qualifications to the fraction check. The protocol must handle a challenge that hits a pole. Also, a multiplicity enters the sum as a field element. In characteristic two, two identical queries contribute zero, even in an extension field with hundreds of bits. The bare identity loses that count. Using it to establish membership requires an appropriate characteristic or extra machinery to distinguish repeated occurrences.
 
 #example-box([Pen-and-paper LogUp check over $FF_(17)$])[
   Let $FF = FF_(17)$, public table $t = [1, 3, 7]$, and witness $w = [3, 7, 3, 1]$. The table multiplicities are $m = [1, 2, 1]$ (`1` appears once, `3` appears twice, `7` appears once). Suppose the verifier draws challenge $alpha = 5$. First compute the needed inverses mod `17`:
@@ -192,54 +195,66 @@ LogUp excels when table entries are dense or unsorted, yet when checking RAM ins
 
 For each memory access $j$ to address $a_j in [0, K)$, the prover commits to a length-$K$ Boolean vector $bold("ra")_j$ containing a single `1` at index $a_j$ and `0` everywhere else (factored into $d$-dimensional tensor chunks of size $K^(1/d)$ so commitment cost stays tiny). For a read-only table `Val` (*Shout*), the value read at step $j$ is simply the inner product
 $ "rv"(j) = sum_(k=0)^(K-1) "ra"(k, j) dot "Val"(k), $
-checked across all $T$ accesses by a single sumcheck with zero sorting and zero hashes. For read-write RAM (*Twist*), each write at step $j$ records only the sparse *increment* $Delta_j = v_"new" - v_"old"$ at the written address; the value stored at cell $k$ at time $j$ equals the prefix sum of all prior increments to cell $k$:
-$ "Val"(k, j) = sum_(j' < j) "wa"(k, j') dot Delta_(j'). $
-Because only one cell changes per cycle, the increment table is sparse, enabling `rwTwistPage` RAM inside `sem_vm` with zero hash calls per load or store—which is also why a `rwTwistPage` is committed as one indivisible multilinear polynomial that cannot be sub-sliced internally (Chapter 2).
+which can be checked across many accesses by sumcheck. For read-write RAM (*Twist*), each write records the increment $Delta_j = v_"new" - v_"old"$ at its address. Before step $j$ the value is
+$ "Val"(k, j) = "Val"_"initial"(k) + sum_(j' < j) "wa"(k, j') dot Delta_(j'). $
+The protocol also needs to tie the one-hot selectors to the claimed addresses and the increments to the values read and written. For instance, a vector with two ones could return the sum of two valid cells. The inner-product equation alone would accept that answer.
 
-== Quantum Fiat–Shamir (QROM) and Silent-VOLE / QuickSilver IT-MACs <appB-qrom-vole>
+== Fiat–Shamir challenges, witness privacy and VOLE <appB-qrom-vole>
 
-Converting an interactive proof into a non-interactive proof replaces each verifier challenge $r_i$ with a cryptographic hash of the transcript so far (the *Fiat–Shamir transform*). Against classical adversaries making $Q$ hash queries, a protocol with round-by-round soundness error $epsilon_"RBR"$ and digest length $sigma$ loses roughly $Q dot epsilon_"RBR" + Q^2 / 2^sigma$ in security, so 256-bit hashes and 128-bit challenge fields suffice.
+In the interactive game the verifier samples $r_i$ *after* the prover fixes $g_i$. Return to the example over $FF_(17)$. If the prover knew $r_1 = 4$ first, it could add $12(X-4)$ to the honest first message. The endpoint sum would change by $12(1-8) equiv 1 mod 17$, turning $6$ into $7$. Yet the evaluation at $4$ stays $16$. Every subsequent message can be honest. This is why the order of two short messages matters.
 
-Against a quantum adversary evaluating the hash function in superposition—the *Quantum Random Oracle Model (QROM)*—Grover search and quantum collision-finding tighten the bound dramatically (`[CDHZ25]`):
-$ epsilon_"QROM" approx O(Q^2 dot epsilon_"RBR" + Q^3 / 2^sigma). $
-Plug in concrete numbers for 128-bit post-quantum security against $Q = 2^(64)$ quantum queries:
-- *Hash collision term:* $Q^3 / 2^sigma = 2^(192 - sigma) <= 2^(-128)$ forces $sigma >= 320$ bits! Adding margin for multi-target Merkle trees and proof-of-work slack pushes DreggOS to *`384`-bit (`48 B` `Digest48`)* and *`400`-bit (`50 B` `Digest50`)* digests across `DRGLINK/BUS/v1`, `EnvRoot`, and `PrefixRadixUmem`.
-- *Round-by-round state-restoration term:* $Q^2 dot epsilon_"RBR" = 2^(128) dot epsilon_"RBR" <= 2^(-128)$ requires $epsilon_"RBR" <= 2^(-256)$. Once sumcheck degree $d$, folding rounds, and the $M <= 2^(20)$ `DagPcd` causal-cone union bound (`Qrom148` = `285` RBR bits, Chapter 6) are included, a 256-bit challenge field falls short without expensive proof-of-work grinding! That single inequality explains why DreggOS builds all three primary proof substrates over `>= 305–320`-bit extension fields: `GF(2^320)`, pure-quintic Goldilocks $E_"GL" approx 2^(320)$, and `Ext5(p_61)` $approx 2^(305)$.
+The *Fiat–Shamir transform* derives each public challenge by hashing the transcript through the corresponding prover message. The verifier reconstructs the transcript in the same order. The computation is deterministic. Any bound on an adversary's ability to try many prefixes must come from the security analysis of the transform.
 
-=== Silent-VOLE and QuickSilver IT-MACs
+=== What opening a salted row reveals <appB-salted>
 
-For sub-2 ms zero-wait Proof-of-Innocence (`MicroVoleith`, Chapter 8) and kHz-rate real-time physics (`StreamingVole`, Chapter 11), polynomial commitments are heavier than necessary. *Vector Oblivious Linear Evaluation (VOLE)* and *QuickSilver* (`[BCG+19]`, `[YSWW21]`) authenticate every private witness wire $x in FF_2$ (or $FF_(2^64)$) with an information-theoretic MAC (IT-MAC) over the large extension field $E = FF_(2^(320))$:
-$ M_x = K_x + Delta dot x in E. $
-Here the prover holds $(x, M_x)$ while the verifier holds the local key $K_x$ and a single global secret $Delta in E$. Notice two properties that make IT-MACs extraordinarily fast:
-1. *Free linear combinations:* Because $M_(x + y) = M_x + M_y = (K_x + K_y) + Delta (x + y)$, XOR gates and constant additions require zero communication and zero prover multiplications.
-2. *Single-check multiplication gates:* For a nonlinear gate $z = x dot y$, expand $M_x dot M_y$:
-   $ M_x M_y = (K_x + Delta x)(K_y + Delta y) = underbrace(K_x K_y, A_0) + underbrace((K_x y + K_y x), A_1) Delta + x y Delta^2. $
-   Subtracting $Delta dot M_z = Delta K_z + z Delta^2$ cancels the $Delta^2$ term if and only if $z = x y$, leaving a degree-1 equation in $Delta$ checked across *all* multiplication gates simultaneously by one random linear combination!
+In the browser payment profile `DWWP3S03`, the prover builds a table containing shares $(X xor S, S)$ of the logical witness. It commits before sampling the gate points. In `dreggference/scripts/p3_native.rs`, the initial state hashes the program identifier, public statement and first root under tag 4. Each call to `draw` hashes the previous state and the serialized message under tag 5, then decodes a field element. Even an empty message advances the state. After 22 gate rounds and 23 wiring rounds the opening must match the original root and the point derived from those rounds.
 
-In *Silent-VOLE* (and non-interactive *VOLE-in-the-Head* / `MicroVoleith`), the prover expands millions of correlated $(x, M_x)$ pairs locally from a tiny `Half-Tree` GGM PRF seed tree using `TurboSHAKE128`—turning a multi-thousand-gate circuit into a `~1.88 ms` post-quantum proof over `GF(2^320)` with $2^(-319)$ per-gate soundness.
+Two other tags derive *private* seeds from 32 bytes of fresh entropy. Tag 6 supplies the mask stream and tag 7 supplies the salt stream. The leaf hash uses the eight bytes `DWWP3S03`, byte 0, the row and 64 salt bytes. A parent uses the same prefix, byte 1 and two 32-byte child digests. Reopening one position uses the same salt. The proof carries opened rows, their salts and authentication data.
 
-#example-box([QuickSilver IT-MAC multiplication gate check over $FF_(17)$])[
-  Work over $FF_(17)$ with verifier global secret $Delta = 11$ and verifier MAC keys $K_x = 5$, $K_y = 8$, $K_z = 2$. Suppose the prover holds private wires $x = 4$, $y = 3$, and honest product $z = x dot y = 12$. Their IT-MACs $M = K + Delta dot w mod 17$ are:
-  $ M_x = 5 + 11(4) = 49 equiv 15, quad M_y = 8 + 11(3) = 41 equiv 7, quad M_z = 2 + 11(12) = 134 equiv 15. $
-  The prover sends the linear coefficient $A_1 = K_x y + K_y x - K_z$ (in practice blinded by a random VOLE mask, here shown unblinded so the algebra is transparent):
-  $ A_0 = K_x K_y = 5 dot 8 = 40 equiv 6, quad A_1 = 5(3) + 8(4) - 2 = 45 equiv 11. $
-  *Verifier check:* compute $M_x M_y - Delta M_z = 15(7) - 11(15) = -60 equiv 8 mod 17$, and compare against $A_0 + A_1 Delta = 6 + 11(11) = 127 equiv 8 mod 17$. Both equal `8`!
+#example-box("A hidden neighbor and a visible equation")[
+  Suppose a two-leaf tree opens its left leaf. The authentication path gives the verifier the digest of the right leaf. If the right row has two possible values and the hash is deterministic over that row alone, the verifier can hash both guesses. A fresh undisclosed salt adds a secret input to this test.
 
-  *Now suppose the prover cheats with $z^* = 13 != 12$:* then $M_z^* = 2 + 11(13) = 145 equiv 9 mod 17$, so the verifier obtains $M_x M_y - Delta M_z^* = 105 - 99 = 6 mod 17 != 8$. The discrepancy is $(x y - z^*) Delta^2 = (12 - 13) dot 11^2 = -121 equiv 15 = (6 - 8) mod 17$: without knowing the secret $Delta$, the prover cannot cancel the nonzero $Delta^2$ term except with probability $1 / abs(E)$ (`2^(-320)` in `MicroVoleith`)!
+  Now let the two rows contain $X xor S$ and $S$. Opening *both* reveals $X$ by a single XOR, even with perfect leaf hiding. The same problem occurs if two linear measurements reveal their sum. A privacy argument has to account for the joint distribution of the answers.
 ]
 
-=== QROM security budgets and IOP lineage in DreggOS
+The algebraic proof in `Dreggference/Evm/P3Privacy.lean` fixes a complete list of challenges and queries, called a tape. Its `Maps` structure asks for two ways to choose masks. One reproduces all the opening measurements $H$. The other can set the free wiring observations $W$ arbitrarily while leaving $H$ unchanged. Combining them lets the prover match both sets of observations at once. With the reversible gate transformation, this gives a permutation of the uniform coins and hence equal multiplicities of observed views.
 
-The table below collects the concrete bit-budget thresholds derived in Section B.4 and maps each IOP primitive from this appendix to the DreggOS modules that deploy it:
+How does this help if the challenges themselves depend on the messages? In the ideal experiment of `docs/notes/p3-salted-simulation.lean`, replace each distinct leaf digest with an independent random label and build the parent hashes as usual. Fix the labels, public input and observation policy for both witnesses. For each candidate tape, keep a view only when replay produces that tape and the common disclosure policy releases the packet. Applying the same filter to equal multisets preserves equality. Concatenate the surviving lists and regroup by coins. The premise `Implements` requires each coin choice to contribute exactly the packet the implementation releases, or no packet on refusal.
+
+The theorem `screened` gives equal packet multiplicities and equal totals for a single generic refusal. The theorem `retries` extends this to deterministic observations of an ordered list of independent attempts, including the index of the first success. The browser harness can retry a local disclosure refusal up to twice. Distinct failure messages, time, the concrete seed expansion, and the correspondence between the actual packet and the abstract observations still require separate arguments. The lemma `untilHit` compares two classical oracle interactions as long as the observer never queries a hidden input. Bounding that event requires a probabilistic argument. This conditional comparison of witnesses leaves the construction of an efficient witness-free packet simulator open.
+
+=== Reading a quantum security budget
+
+As a budgeting exercise, suppose a quantum random oracle analysis charges terms proportional to $Q^2 epsilon_"RBR"$ and $Q^3 / 2^sigma$, where $Q$ counts queries, $epsilon_"RBR"$ is a round-by-round error and $sigma$ is a digest length in bits. At $Q = 2^(64)$, keeping each displayed term individually below or equal to $2^(-128)$ with unit coefficients requires $epsilon_"RBR" <= 2^(-256)$ and $sigma >= 320$. Adding the terms, allowing for constants and composing many proofs all consume further margin.
+
+For example, a union bound over at most $2^(20)$ nodes spends up to 20 extra bits of per-node error budget (#link(<ch-recursion>)[Chapter 18]). The `Qrom148` profile in Chapter 6 and the browser's `Poly192` challenges and 32-byte Keccak digests belong to different parameter sets. Each needs its own argument. The calculation above is conditional on the displayed loss terms.
+
+=== VOLE and QuickSilver authentication
+
+A *vector oblivious linear evaluation* (VOLE) correlation lets a prover hold $(x,M_x)$ and a verifier hold a local key $K_x$ and secret $Delta$, with
+$ M_x = K_x + Delta x. $
+Using the same $Delta$ for a batch makes linear combinations local. For example, adding authenticated values gives $M_x + M_y = (K_x + K_y) + Delta (x+y)$. For a multiplication gate $z = x y$, express the verifier's keys using the prover's tags and expand
+$ K_x K_y + Delta K_z = M_x M_y + Delta (M_z - x M_y - y M_x) + Delta^2 (x y - z). $
+The prover can compute both coefficients of the linear part with its own inputs. The verifier can compute the left side with its keys. This division of knowledge is the point of the check. QuickSilver combines many gate checks and blinds the transmitted coefficients. Generating the correlations and protecting the masks are separate parts of the protocol.
+
+#example-box([One unblinded multiplication check over $FF_(17)$])[
+  Take $Delta=11$, $(K_x,K_y,K_z)=(5,8,2)$ and $(x,y,z)=(4,3,12)$. The corresponding tags are $(15,7,15)$. The prover computes
+  $ A_0 = 15 dot 7 equiv 3, quad A_1 = 15 - 4 dot 7 - 3 dot 15 equiv 10. $
+  The verifier finds $5 dot 8 + 11 dot 2 equiv 11$, matching $3 + 11 dot 10 equiv 11$.
+
+  Change $z$ to $13$ with the same keys. The tag $M_z$ becomes $9$, giving $A_1 equiv 4$. The linear part evaluates to $3+11 dot 4 equiv 13$. The missing quadratic term is $-11^2 equiv -2$, precisely the discrepancy. For a false gate and a linear answer fixed independently of uniform $Delta$, the nonzero quadratic difference has at most two roots.
+]
+
+=== Where the checks enter the system
 
 #manual-table(
-  (118pt, 128pt, 1fr),
-  [*IOP primitive / parameter*], [*DreggOS module / profile*], [*Quantitative role in Chapters 6–11*],
-  [Multilinear sumcheck (`LFKN92`)], [`sem_vm`, `EinSumcheck`, `Four-Russians`], [Reduces $2^m$ circuit, lookup, and matrix-multiply constraints to one random point evaluation (Chapters 6 & 11).],
-  [Additive-subspace FFT (`LCH14`)], [`BinPcs` (`ZKU1`), `dsig-binfield`], [Folds multilinear polynomials over $FF_(2^64) subset FF_(2^320)$ using $q(X) = X^2 + c X$ with zero multiplicative roots of unity (Chapter 6).],
-  [Johnson bound & WHIR (`ACFY25`)], [`Akita`, `PikkuFold`, zkML weight PCS], [Interleaves sumcheck with rate-halving proximity folds (`~38 ms` weightless zkML verification; Chapter 11).],
-  [LogUp-GKR (`Hab22`, `PH23`)], [`D1b` nonlinearities & MoE Top-$K$], [Eliminates bit decompositions and committed inverse columns for `SiLU`, `RMSNorm`, and `Softmax` (Chapter 11).],
-  [Twist & Shout (`ST25`)], [`rwTwistPage`, `!roShoutPage`, `PointerLinkCo`], [One-hot ROM and increment-only RAM with zero hash calls per memory op inside `sem_vm` (Chapters 2 & 6).],
-  [QROM Fiat–Shamir (`CDHZ25`)], [`Qrom128` (`265`b RBR) / `Qrom148` (`285`b)], [At $Q = 2^(64)$, forces `>= 305–320`-bit challenge fields and `384–400`-bit digests (`48 B` `Digest48`, `50 B` `Digest50`) across $<= 2^(20)$ `DagPcd` nodes (Chapter 6).],
-  [Silent-VOLE & QuickSilver], [`MicroVoleith` PoI & `StreamingVole`], [Half-Tree GGM IT-MACs over `GF(2^320)` (`1.88 ms` native PoI in Chapter 8; kHz physics frames in Chapter 11).],
+  (98pt, 116pt, 1fr),
+  [*Primitive*], [*Example*], [*Obligation*],
+  [Sumcheck], [Gate and wiring rounds], [Bind the terminal point and value to the original table (Chapter 19).],
+  [Additive FFT], [`BinPcs`], [Pair $x$ with $x+c$ in a binary subspace (Chapter 6).],
+  [WHIR], [Weight openings], [Connect successive encoded words and their evaluation claims (Chapter 13).],
+  [LogUp-GKR], [Lookup tables], [Check multiplicities and denominator conditions (Chapter 13).],
+  [Twist and Shout], [`rwTwistPage`], [Link one-hot addresses, initial contents and write increments (Chapters 2 and 6).],
+  [Fiat–Shamir], [Recursive receipts], [Reconstruct transcript order and budget error across the accepted history (Chapter 18).],
+  [VOLE], [`StreamingVole`], [Authenticate the arithmetic of each certified frame (Chapter 15).],
 )

@@ -1,51 +1,66 @@
 #import "_style.typ": *
 
+#set document(title: "DreggOS · Architecture and Protocol Manual", author: "ember arlynx",
+  description: "Distributed capabilities, proof compilation, settlement and independent recovery")
 #show: apply-manual-style
 
-// Title Page (Zenodo System Monograph & Architecture Manual)
-#page(header: none, numbering: none)[
-  #v(0.40in)
-  #text(size: 10.2pt, weight: "bold", tracking: 0.12em, fill: rgb("#1f4e78"))[
-    ARCHITECTURAL MONOGRAPH & PROTOCOL SPECIFICATION
+#page(header: none, numbering: none, margin: (x: 0.9in, top: 0.85in, bottom: 0.8in))[
+  #set par(justify: false)
+  #set text(hyphenate: false)
+  #let navy = rgb("#14374c")
+  #let sea = rgb("#16615a")
+  #let tag(txt) = text(size: 9pt, weight: "bold", tracking: 0.10em, fill: sea, txt)
+  #grid(columns: (1fr, auto), tag[ARCHITECTURE AND PROTOCOLS], tag[15 DECEMBER 2026])
+  #v(5pt)
+  #line(length: 100%, stroke: 1pt + navy)
+  #v(22pt)
+  #text(size: 53pt, fill: navy, weight: "bold")[DreggOS]
+  #v(4pt)
+  #text(size: 20pt, fill: navy)[A distributed capability operating system]
+  #v(7pt)
+  #text(size: 13.2pt, fill: sea)[Private execution, semantic proofs and independent recovery]
+  #v(27pt)
+  #block(width: 100%, radius: 4pt, fill: navy, inset: (x: 19pt, y: 18pt))[
+    #set text(fill: white)
+    #set par(leading: 0.65em)
+    #text(size: 13pt)[Alice authorizes a payment to Bob. Her machine goes offline.]
+    #v(12pt)
+    #for (i, title, q) in (
+      ("01", "Validity", "Did the computation obey the approved rules?"),
+      ("02", "Ordering", "Which use of the balance became final?"),
+      ("03", "Recovery", "Can Bob find the output and spend it alone?"),
+    ) {
+      line(length: 100%, stroke: 0.45pt + rgb("#4c6b7e"))
+      v(3pt)
+      grid(columns: (25pt, 76pt, 1fr), align: horizon,
+        text(size: 10pt, fill: rgb("#a6e6c8"), i),
+        text(weight: "bold", size: 11pt, title),
+        text(size: 10.5pt, q))
+      v(4pt)
+    }
   ]
-  #v(8pt)
-  #{
-    set par(justify: false)
-    set text(hyphenate: false)
-    text(size: 23.5pt, weight: "bold", fill: luma(12))[
-      DreggOS: A Post-Quantum Distributed Capability Operating System and Semantic zkVM
-    ]
-    v(8pt)
-    text(size: 12.2pt, fill: luma(55))[
-      Private Execution Lairs, Proof-Carrying Protocol Classes, Constrained Dataflow Pipelining, Escrow-Free Post-Quantum Naming and Value Exchange, and the Public Operatorless Agent
-    ]
-  }
-  #v(12pt)
-  #line(length: 100%, stroke: 1.4pt + rgb("#1f4e78"))
-  #v(11pt)
-  #grid(
-    columns: (95pt, 1fr),
-    row-gutter: 6pt,
-    text(weight: "bold", fill: luma(50))[Author], [ember arlynx (`ember@lunar.town`)],
-    text(weight: "bold", fill: luma(50))[Date], [December 2026],
-    text(weight: "bold", fill: luma(50))[Mechanization], [Lean 4 (`v4.37.0`, zero Mathlib, zero `sorry`, standard axioms only)],
-    text(weight: "bold", fill: luma(50))[Settlement], [Local `Lair` / Browser `Cipherclerk` WASM · Layerless Spine · Solana `SBPFv3` · Cancun EVM (`Jaune`)],
-  )
-  #v(14pt)
-  #block(
-    width: 100%,
-    fill: rgb("#f5f8fc"),
-    stroke: 0.5pt + rgb("#c5d5e6"),
-    radius: 3pt,
-    inset: 11pt,
-  )[
-    #set text(size: 9.2pt)
-    #set par(leading: 0.50em, spacing: 0.72em)
-    *Abstract.* Blockchain virtual machines usually fuse *validity* (whether a state transition obeyed its program and capability rules) with *ordering* (which of two conflicting spends by strangers came first), forcing private state and ordinary object messaging onto a globally replicated computer. DreggOS separates the two across six distinct kernel abstractions: private execution homes (`Lair`), mobile durable instances (`Cell`) backed by prefix-radix memory with 50-byte blind spatial frames, anchor-free protocol classes (`Bushel` and reflective `MetaBushel`) governed by Lean 4 proof-carrying upgrade floors (`.zolean`) and anti-Goodhart self-optimizing ratchets, single-assignment constrained dataflow variables (`Soonvar<T>`) with callee-target pipelining and standing reactivity, minimal stateless ordering accumulators (`NecessityState`), and a narrow bidirectional syscall membrane (`Anchorcall` and `Powercall`). Across trust cuts, heterogeneous computations—from Lean 4 dependent type derivations and 1-RTT post-quantum TLS attestations (`pqtlsn`) to shielded value transfers (`DRGPOOL5`), one-step zero-reveal private naming (`ObliviousNaming` and `EpochPIR`), four escrow-free post-quantum encryption regimes (`DRGDISC2`, `DRGRABE1`, `DRGWIBE1`, `DRGBLE1`), unbounded-hop lattice PTLCs, real-time causal VOLE physics, quantized zkML, and the *Public Operatorless Agent*—compose in zero knowledge inside `sem_vm` across salted 48-byte cospan ports (`DRGLINK/BUS/v1`).
+  #v(21pt)
+  #tag[ABOUT THIS MANUAL]
+  #v(4pt)
+  #set text(size: 11pt)
+  #set par(leading: 0.62em, spacing: 0.95em)
+  DreggOS lets a participant keep private state, delegate a bounded action
+  and require evidence before accepting its consequences. A semantic virtual
+  machine checks computations. Ordering services resolve conflicting claims.
+  Wallets and returning processes need enough evidence and authority to finish
+  the work after another participant leaves.
 
-    Written as a self-contained systems and cryptography reference book rather than a compressed conference paper, this manual builds each mechanism from the naive design that breaks, follows a concrete running trace across Chapters 1–6, and closes with four pedagogical foundations appendices (Appendices A–D) covering capability kernels, sumcheck and proximity IOPs, lattice cryptography and Galois rings, and dependent type checking, SAT certificates, and exact numerics.
-  ]
+  This edition follows those responsibilities from the kernel to browser
+  payments, cross-chain settlement and encrypted inference. It develops
+  proof production as a compilation problem. Worked examples identify
+  the assumptions of each construction, the artifacts a reader can check
+  and the costs that remain after verification.
   #v(1fr)
+  #line(length: 100%, stroke: 0.55pt + navy)
+  #v(6pt)
+  #grid(columns: (1fr, auto),
+    text(size: 11pt, weight: "bold", fill: navy)[ember arlynx],
+    text(size: 10pt, fill: sea)[#manual-version])
 ]
 
 // Table of Contents
@@ -55,7 +70,7 @@
   #v(4pt)
   #line(length: 100%, stroke: 0.9pt + rgb("#1f4e78"))
   #v(8pt)
-  #outline(title: none, indent: 1.4em, depth: 3)
+  #outline(title: none, indent: 1.4em, depth: 2)
 ]
 
 #counter(page).update(1)
@@ -76,6 +91,13 @@
 #include "ch14-confidential-and-droplet-tensors.typ"
 #include "ch15-realtime-worlds-and-poa.typ"
 #include "ch16-verification-and-boundaries.typ"
+
+#include "ch17-evidence-compiler.typ"
+#include "ch18-recursive-histories.typ"
+#include "ch19-browser-payments.typ"
+#include "ch20-foreign-execution.typ"
+#include "ch21-paid-computation.typ"
+#include "ch22-operations.typ"
 
 #show: appendices
 #include "appA-capability-systems.typ"

@@ -3,7 +3,7 @@
 
 = Foundations of dependent type checking, SAT certificates, and exact numerics <app-cic-numerics>
 
-Three specialized areas underpin `.zolean` (Chapter 7), `reflective_tactics.sembook`, verifiable machine learning, and real-time physics (Chapter 11): the type theory of Lean 4's Calculus of Inductive Constructions (CIC), checkable SAT unsatisfiability certificates (`LRAT`/`RUP`), and bit-exact floating-point and contact mechanics arithmetic. This appendix introduces each from first principles with concrete counterexamples and small hand-checkable traces.
+A prover can hand the receiver a type derivation, a list of clauses, or a set of contact impulses. In each case the receiver can check a proposed answer without repeating the search. The harder question is what the check implies. We follow the premises from the kernel of Chapter 7 to an emitted payment program, a numerical rounding decision and a rigid-body certificate.
 
 == The Calculus of Inductive Constructions and universe arithmetic <appD-cic>
 
@@ -21,15 +21,40 @@ A function type `Π x : A, B x` where `A : Sort u` and `B x : Sort v` lives in u
 $ "imax"(u, v) = cases(0 &"if" v = 0, max(u, v) &"if" v > 0). $
 Why `imax` instead of plain `max`? Suppose `P : Type 0 -> Prop` is a predicate over all types (so `A = Type 0 : Sort 2`, `v = 0`). Because `v = 0`, `imax 2 0 = 0`, keeping `∀ α : Type 0, P α` inside `Prop = Sort 0`! That impredicativity allows higher-order logic inside `Prop` while preventing larger `Type` universes from collapsing into smaller `Type` universes when `v > 0`.
 
-When a theorem or inductive type is *universe-polymorphic* over parameters $u_1, ..., u_k$, the kernel must verify inequalities `Level.leq u v` across *all* assignments of $u_1, ..., u_k in NN$. Notice that `imax` only branches on whether a parameter is `0` or `> 0`: for $k <= 3$ parameters, there are just $2^3 = 8$ zero-subsets! `.zolean`'s `Swar128` representation (Chapter 7) evaluates the normal form of `u` and `v` across all zero-sets into `20 × 6`-bit packed lanes so `Level.leq u v` executes as a single loop-free, branch-free subtraction with borrow guards.
+For universe-polymorphic declarations the checker must decide `Level.leq u v` for all assignments. With three parameters there are eight ways to choose which parameters vanish. Within each case a normal form records a constant bound and offsets for the remaining parameters. These summaries fit in twenty six-bit lanes when both levels mention only parameters 0, 1 and 2 and each level evaluates below 64 with every parameter set to one. These are explicit hypotheses of `level_leq_iff_swar128Leq`. The implementation compares even and odd lanes separately in each of two words, using four guarded subtractions.
 
 #example-box("Branchless Swar128 borrow-guard comparison across packed 6-bit lanes")[
   To see how `swarEvenLeq` compares five 6-bit lanes in one integer subtraction with zero inter-lane borrow, illustrate two even lanes packed into bits `0..5` (lane 0) and `12..17` (lane 2), with guard bits at bit `6` and bit `18` (`guardMask = 0x040040`, setting value `64` immediately above each lane):
   - *Passing comparison `a = [5, 10] <= b = [9, 12]` (`a = 0x00a005`, `b = 0x00c009`):*
     Setting guards gives `b | guardMask = 0x04c049`. Subtracting `a` yields lane 0 = $(64 + 9) - 5 = 68 = "0x44"$ (bit 6 stays `1`!) and lane 2 = $(64 + 12) - 10 = 66 = "0x42"$ (bit 18 stays `1`!). Masking with `guardMask` returns `0x040040 == guardMask` $->$ `true`.
   - *Failing comparison `a = [5, 14]` vs. `b = [9, 10]` (`a = 0x00e005`, `b = 0x00a009`):*
-    `b | guardMask = 0x04a049`. Subtracting `a` yields `0x03c044`: lane 0 computes `68` (guard bit 6 = `1`, `5 <= 9`), while lane 2 computes $(64 + 10) - 14 = 60 = "0x3c"$ (consuming its guard bit so bit 18 flips to `0`, yet never borrowing out of bit 18 into any higher lane!). Masking with `guardMask` gives `0x000040 != 0x040040` $->$ `false`, catching the violation in one straight-line instruction.
+    `b | guardMask = 0x04a049`. Subtracting `a` yields `0x03c044`: lane 0 computes `68` (guard bit 6 = `1`, `5 <= 9`), while lane 2 computes $(64 + 10) - 14 = 60 = "0x3c"$ (consuming its guard bit so bit 18 flips to `0`, yet never borrowing out of bit 18 into any higher lane!). Masking with `guardMask` gives `0x000040 != 0x040040` $->$ `false`, catching the violation with the same sequence of word operations.
 ]
+
+=== Checking the statement that a program implements <appD-statement>
+
+Suppose a theorem says that accepting an encoded derivation implies a judgment $J$. A proof about a helper that constructs the encoding can be useful, yet the receiver still needs to find the program that actually checks it. In `scripts/lean_spec_locks.json`, one entry associates `zkHolSemBook_regions_sound` with the book `zkHolSemBook` and the judgment `PanZk.HolMeta.Deriv`. The parameter names in a comment could survive a change of theorem. The artifact gate inspects the compiled declaration type.
+
+From a workshop build host with the selected modules built, the focused check is
+
+```sh
+python3 scripts/check_lean_spec_lock.py --artifacts \
+  PanZk.ZkLean.SemVmBookSound
+```
+
+The gate opens the quantified binders and separates hypotheses from the conclusion. It requires a premise mentioning the designated artifact and looks for the target judgment in the conclusion. It rejects a target imported through a premise, as well as several vacuous forms such as a conclusion that repeats a premise. The checks are structural.
+
+Now read the theorem itself in `PanZk/ZkLean/ZkHolBookSound.lean`. The run starts in region zero with empty carry and succeeds in closed mode. Its premises include a committed theory, well-formed tables, and a matching goal hash. The conclusion offers three possibilities. There is a collision among the relevant hash inputs, the trace queried a leaf hashing to the empty digest, or the checker extracts a valid derivation graph and establishes the requested judgment relative to the theory axioms. A reader who searched only for the judgment name would miss both exceptional cases.
+
+#example-box("Read a compiler theorem from the outside in")[
+  Consider `saltedDelivery_refines` in `Dreggference/Evm/NativePayment.lean`, used to reason about the program of #link(<ch-browser>)[Chapter 19].
+
+  + Fix the component addresses and the batch flag. Assume compilation of that configuration returns the specified byte array, the call context contains those bytes and the initial machine stack is empty.
+  + The conclusion compares `Jaune.Frame.run` from program counter zero with evaluation of the source program. In `CompileSoundAux.lean`, `ExitObsEq` requires matching exit kinds and compares faults, returned or reverted bytes, or halt reasons as applicable. For successful machine exits it also compares memory, gas, return data, world, substate and trail. Frame settlement discards the machine stack.
+  + Substitute the wrong verifier address in both the program and its compilation. The same theorem can still apply. The receiver must independently authenticate the intended links and code. A correct compilation can also faithfully reproduce a rejection.
+]
+
+The technical distinction matters when combining results. A proof of compilation preserves the specified behavior. A proof about accepted statements must address what that behavior authorizes. A witness privacy proof has its own observations and premises (#link(<appB-salted>)[Appendix B]). #link(<ch-compiler>)[Chapter 17] follows the same question through the construction of a verifier.
 
 == Strict positivity, Prop elimination, and recursor iota-reduction <appD-positivity>
 
@@ -52,7 +77,7 @@ An inductive type `I` is *strictly positive* if every recursive mention of `I` i
   def omega : Bad := Bad.mk selfApply
   theorem absurd : False := selfApply omega
   ```
-  Every line typechecks cleanly without a single axiom! Trace what happens when you unfold `absurd` via recursor $iota$-reduction:
+  The actual checker rejects the declaration of `Bad`. In the hypothetical system its recursor would allow the following loop upon unfolding `absurd` and reducing the match.
   $ "selfApply" ("Bad.mk" "selfApply") arrow.r.bar_iota "selfApply" ("Bad.mk" "selfApply") arrow.r.bar_iota dots $
   The term reduces to itself forever (Curry's paradox, mirroring untyped lambda calculus's $Omega = (lambda x. thick x x)(lambda x. thick x x)$), inhabiting `False` with an infinite loop! That is why `.zolean` regions `R_18..R_19` (`checkStrictPosFuel`) check that every recursive occurrence of `I` lies to the right of arrows—and also block hiding `I` inside an alias definition (`Hide Bad`) or an unopened `OpaqueSubterm`.
 ]
@@ -73,7 +98,7 @@ In Lean 4, `Prop` satisfies *Proof Irrelevance*: any two proofs `h1, h2 : P` of 
   Evaluating `toNat PBool.ptrue` gives `0` while `toNat PBool.pfalse` gives `1`, contradicting `PBool.ptrue = PBool.pfalse`!
 ]
 
-Lean 4 and `.zolean`'s `smallOnlyOf` rule (`R_21`) therefore allow a `Prop` inductive to eliminate into `Type u` *only* when it cannot distinguish two distinct proofs: either it has `0` constructors (such as `False`, where elimination holds vacuously) or it has `1` constructor whose every non-index field also lives in `Prop` (such as `Eq`, `And`, or well-founded `Acc`). Any multi-constructor `Prop` (such as `Or` or `Exists`) is restricted to `smallOnly = true` and may eliminate only into `Prop`.
+For a single inductive type in `Prop`, `smallOnlyOf` in `R_21` allows elimination into larger universes when there are no constructors, as for `False`, or one constructor whose fields are proofs or occur as result indices. `Or` has two constructors. `Exists` has one constructor whose witness can carry data outside `Prop` and does not appear as an index. Both therefore require small elimination.
 
 === Recursor $iota$-reduction synthesis
 
@@ -145,12 +170,12 @@ Suppose we want to prove a bitvector theorem such as `∀ x : UInt64, u64_roundt
   Expanding a deep chain of `XOR` gates directly into CNF by distributivity blows up exponentially ($2^(n-1)$ clauses for an $n$-bit parity chain). Tseitin avoids blowup by introducing one helper variable $t_1$ for the `AND` gate ($t_1 <-> a and b$) and $t_2$ for the `XOR` gate ($t_2 <-> t_1 xor c$):
   - *Gate 1 ($t_1 <-> a and b$, 3 clauses):* $(not t_1 or a)$, $(not t_1 or b)$, $(t_1 or not a or not b)$.
   - *Gate 2 ($t_2 <-> t_1 xor c$, 4 clauses):* $(not t_2 or t_1 or c)$, $(not t_2 or not t_1 or not c)$, $(t_2 or not t_1 or c)$, $(t_2 or t_1 or not c)$.
-  Only `7` clauses of width `<= 3` encode the entire 2-gate circuit, and asserting `y = 0` adds a single unit clause $(not t_2)$. Every 64-bit arithmetic identity bitblasts linearly at this exact rate of 3–4 clauses per gate.
+  Only `7` clauses of width `<= 3` encode the entire 2-gate circuit, and asserting `y = 0` adds a single unit clause $(not t_2)$. The size bound is linear in the expanded gate circuit. The cost of producing that circuit depends on the arithmetic operation and the word width.
 ]
 
-Finding an UNSAT proof requires a complex CDCL SAT solver, yet *checking* an UNSAT proof is remarkably simple thanks to *Reverse Unit Propagation (RUP)* and *LRAT* (`[HKB17]`). A new clause $C = (ell_1 or ... or ell_k)$ is *RUP-implied* by the current clause database $cal(F)$ if assuming the negation of $C$—setting $not ell_1, ..., not ell_k$ true—triggers a chain of forced *unit propagations* (clauses with all literals falsified except one, forcing that last literal true) that ends in a *conflict* (a clause with every literal falsified). Because any satisfying assignment of $cal(F)$ that falsified $C$ would trigger the exact same contradiction, $cal(F)$ entails $C$!
+A SAT solver can supply a certificate whose steps are checked by *Reverse Unit Propagation (RUP)*, a rule used in *LRAT* (`[HKB17]`). A new clause $C = (ell_1 or ... or ell_k)$ is *RUP-implied* by the current clause database $cal(F)$ if assuming the negation of $C$—setting $not ell_1, ..., not ell_k$ true—triggers a chain of forced *unit propagations* (clauses with all literals falsified except one, forcing that last literal true) that ends in a *conflict* (a clause with every literal falsified). Because any satisfying assignment of $cal(F)$ that falsified $C$ would trigger the exact same contradiction, $cal(F)$ entails $C$!
 
-In an *LRAT* certificate, every derived clause carries an explicit list of *hint clause IDs* specifying the exact order in which to inspect unit clauses—eliminating all searching and backtracking inside the checker. Once the empty clause $bot$ is derived by RUP, the original CNF is proved unsatisfiable.
+In the RUP portion of an *LRAT* certificate, each derived clause carries an explicit list of *hint clause IDs* specifying the exact order in which to inspect unit clauses—eliminating all searching and backtracking inside the checker. Once the empty clause $bot$ is derived by RUP, the original CNF is proved unsatisfiable.
 
 #example-box("Four-clause RUP/LRAT UNSAT trace")[
   Consider the four-clause CNF database $cal(F)$ over variables $x_1, x_2, x_3$:
@@ -204,7 +229,7 @@ In an *LRAT* certificate, every derived clause carries an explicit list of *hint
     content((11.92, 4.82), text(size: 8.0pt, weight: "bold", fill: rgb("#5c3612"))[(b) Kulisch / Ziv 640-Bit Exact Accumulator])
     line((8.35, 4.55), (15.5, 4.55), stroke: 0.4pt + rgb("#dcc0a3"))
 
-    content((11.92, 4.25), text(size: 7.0pt, fill: luma(55))[Every `BF16` product $a_i dot b_i$ (`16b` exact mantissa, `9b` exp)])
+    content((11.92, 4.25), text(size: 7.0pt, fill: luma(55))[Finite `BF16` products use at most 16 significand bits])
     rect((8.55, 3.55), (11.55, 4.02), radius: 0.06, fill: rgb("#eaf0f6"), stroke: 0.65pt + rgb("#1f4e78"))
     content((10.05, 3.78), text(size: 6.8pt, weight: "bold")[Product $a_i b_i$ (exp $e_i$)])
     rect((12.30, 3.55), (15.30, 4.02), radius: 0.06, fill: rgb("#f6f2fa"), stroke: 0.65pt + rgb("#4a2d70"))
@@ -218,45 +243,46 @@ In an *LRAT* certificate, every derived clause carries an explicit list of *hint
       rect((rx0 + w * rw, 2.08), (rx0 + (w + 1) * rw, 2.72), fill: col, stroke: 0.55pt + rgb("#7a4b1e"))
       content((rx0 + (w + 0.5) * rw, 2.40), text(font: "DejaVu Sans Mono", size: 6.4pt)[W#(9 - w)])
     }
-    content((11.92, 1.82), text(size: 6.7pt, weight: "bold", fill: rgb("#5c3612"))[`640`-bit (`10 × 64b`) Fixed-Point Super-Accumulator])
+    content((11.92, 1.82), text(size: 6.7pt, weight: "bold", fill: rgb("#5c3612"))[One of two 640-bit magnitudes, unit $2^(-266)$])
     line((10.05, 3.55), (10.52, 2.72), stroke: 0.8pt + rgb("#1f4e78"), mark: (end: ">", fill: rgb("#1f4e78")))
     line((13.80, 3.55), (13.95, 2.72), stroke: 0.8pt + rgb("#4a2d70"), mark: (end: ">", fill: rgb("#4a2d70")))
 
     // Final single rounding
     rect((8.45, 0.44), (15.40, 1.24), radius: 0.08, fill: rgb("#f3faf4"), stroke: 0.75pt + rgb("#2f6b3c"))
-    content((11.92, 0.84), box(width: 6.6cm, align(center, text(size: 6.6pt, fill: rgb("#1e4d28"))[*Commutative integer addition + ONE final round*\ Identical bits on NVIDIA, AMD, Apple Silicon, & CPU])))
+    content((11.92, 0.84), box(width: 6.6cm, align(center, text(size: 6.6pt, fill: rgb("#1e4d28"))[*Subtract magnitudes and round once*\ Round to nearest, breaking ties toward even])))
     line((11.92, 1.62), (11.92, 1.24), stroke: 0.85pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
   }),
-  caption: [(a) Generation-stamped LRAT/RUP derivation of $bot$ from four clauses. (b) Kulisch/Ziv 640-bit fixed-point super-accumulator eliminating floating-point non-associativity across GPU vendors.],
+  caption: [(a) Generation-stamped LRAT/RUP derivation of $bot$ from four clauses. (b) One magnitude of the exact accumulator used when a rounding decision needs more precision.],
 ) <fig-appD-rup-kulisch>
 
 == Exact floating-point accumulation and KKT contact complementarity <appD-numerics>
 
-Two physical and numerical workloads in Chapter 11—verifiable neural network inference (`ZivCanonicalMatmul`) and kHz-rate rigid-body physics (`StreamingVoleAndKkt`)—fail immediately if implemented over standard floating-point arithmetic.
+For inference (Chapter 13), the receiver needs a specified rounding decision. For contact physics (Chapter 15), it needs a state satisfying fixed-point constraints. Both checks depend on the exact meaning of the represented numbers.
 
 === IEEE-754 non-associativity and the Kulisch–Ziv accumulator
 
-In IEEE-754 floating-point arithmetic, addition is *not associative*. Take three representable numbers: $a = 10^(20)$, $b = -10^(20)$, and $c = 1.0$. Because IEEE-754 `float32`/`BF16` has finite mantissa precision, adding `1.0` to `-1e20` rounds completely away:
-$ (10^(20) + (-10^(20))) + 1.0 = 0.0 + 1.0 = 1.0, quad "but" quad 10^(20) + ((-10^(20)) + 1.0) = 10^(20) + (-10^(20)) = 0.0! $
-During a transformer matrix multiplication (`BF16` GEMM), NVIDIA Tensor Cores, AMD Matrix Cores, and CPU AVX-512 kernels split dot products across different warp reduction trees and fused-multiply-add widths. Even on identical inputs and weights, non-associativity produces slightly different logit bits—breaking deterministic hash commitments and causing honest provers on different hardware to fail verification.
+Floating-point addition rounds after each operation. In a parallel dot product a change in the reduction tree can therefore change the answer, even with identical finite inputs.
 
-Ulrich Kulisch (`[Kul13]`)—brought into verifiable LLM inference by Khodaiemehr, Bagheri, and Feng (`[KBF26]`)—eliminated order dependence completely using an *exact fixed-point super-accumulator* (@fig-appD-rup-kulisch). Every `BF16` number has an 8-bit biased exponent ($e in [-126, 127]$) and an 8-bit significand (including the implicit leading `1`), so the product $a_i dot b_i$ of two `BF16` numbers has an exact 16-bit integer significand shifted by an exponent spanning at most `~512` bit positions. Shifting every exact product $a_i b_i$ directly into its bit position inside a *`640`-bit (`10 × 64`-bit word) fixed-point signed integer register* (`Ziv` accumulator) converts the entire dot product $sum_(i=1)^K a_i b_i$ into pure *commutative, associative integer addition* with zero intermediate rounding and zero overflow across millions of terms! Only after every term has been summed does the accumulator round *once* to the target output format—making `ziv_cross_hardware_bit_deterministic` bit-identical across every CPU and GPU regardless of thread schedule or tile size.
+The Rust `ExactBf16Accum` in `dreggference-node/src/verifiable_math.rs` keeps two 640-bit unsigned magnitudes, one for each sign (@fig-appD-rup-kulisch). Every finite `BF16` value can be written as $s M 2^(Q-133)$ for sign $s in {-1,1}$, integer significand $0 <= M <= 255$ and $0 <= Q <= 253$. This includes subnormals. In units of $2^(-266)$ a product contributes the integer $M_a M_b$ shifted left by $Q_a+Q_b$ places to the selected magnitude. A single product needs at most $16+506=522$ bits. Summing up to $2^20$ products needs at most 542 bits per sign, well within the ten 64-bit words. Subtract the magnitudes and round once.
 
 #example-box("Exact 640-bit Kulisch trace defeating cancellation error")[
   Revisit the catastrophic-cancellation dot product $a = [2^(66), -2^(66), 1]$, $b = [1, 1, 1]$ (where $2^(66) approx 7.38 times 10^(19)$).
   - *IEEE-754 `BF16` left-to-right:* $(2^(66) + (-2^(66))) + 1 = 0 + 1 = 1.0$.
   - *IEEE-754 `BF16` right-to-left:* $2^(66) + ((-2^(66)) + 1) = 2^(66) + (-2^(66)) = 0.0$ (because `1` sits `66` bits below the `8`-bit significand of $-2^(66)$ and rounds away!).
-  - *Kulisch 640-bit super-accumulator:* Place fixed point at bit `268` (leaving headroom above and below for all `BF16` product exponents). Term 1 adds `+1` at bit `268 + 66 = 334` (inside word `W5`), term 2 subtracts `1` at bit `334`, and term 3 adds `+1` at bit `268` (inside word `W4`). Regardless of whether a GPU adds `[term1, term2, term3]` or `[term3, term2, term1]`, bit `334` cancels to `0`, bit `268` holds `1`, and the single final rounding outputs `1.0` bit-for-bit identically on every chip!
+  - *Kulisch accumulation.* The first two products set bit $266 + 66 = 332$ in the positive and negative magnitudes respectively. The third sets bit 266 of the positive magnitude. Subtraction cancels bit 332 and leaves bit 266, representing exactly one.
 ]
+
+=== When can the fast path round safely?
+
+Ziv's test starts with an approximation $a$ to an exact sum $s$ and a certified bound $abs(a-s) <= e$. If the approximation is in range and the nearest rounding boundary is strictly farther away than $e$, every point in the interval rounds the same way. Otherwise the implementation needs the exact result. At a power of two even the distances on the two sides differ. The `BF16` neighbors of one are $1-2^(-8)$ and $1+2^(-7)$. The closest midpoint is therefore only $2^(-9)$ away. A symmetric margin of $2^(-8)$ would be too generous below one.
+
+In `ZivCanonicalMatmul.lean`, `ziv_cross_hardware_bit_deterministic` takes *two* error bounds relative to *one* exact rational sum. It proves equality of the two canonical rounding results, including the `none` outcome on overflow. Applying this theorem to an accelerator requires establishing its bound and the correspondence of its fallback with exact arithmetic.
 
 === KKT contact complementarity in fixed-point physics
 
-Rigid-body physics engines on desktops iterate floating-point Gauss–Seidel or projected-gradient loops until velocities "look close enough," introducing nondeterminism and subtle penetration drift. Checking an iterative float solver inside a zero-knowledge circuit is prohibitively expensive.
-
-DreggOS's physics engine (Chapter 11) separates *solving* (untrusted off-circuit impulse finding) from *certifying* (in-circuit fixed-point checking) via the *Karush–Kuhn–Tucker (KKT) linear complementarity conditions*. For every candidate contact $i$ between two rigid bodies (or a player and a dungeon wall), let $d'_i$ be the post-impulse signed separation distance and let $lambda_i$ be the normal contact impulse applied along the contact normal. A physically valid, non-penetrating, non-sticky contact satisfies three exact fixed-point integer inequalities (@fig-appD-kkt-contact):
-$ d'_i >= 0 quad "(non-penetration)", #h(1.6em) lambda_i >= 0 quad "(repulsive only)", #h(1.6em) d'_i dot lambda_i = 0 quad "(complementarity)". $
-
-Think about the two cases encoded by $d'_i dot lambda_i = 0$. Either the bodies separate cleanly after the tick ($d'_i > 0$), in which case the complementarity product forces $lambda_i = 0$ (no ghost impulse pushing objects that are not touching); or the bodies rest in flush contact ($d'_i = 0$), in which case a nonnegative repulsive impulse $lambda_i >= 0$ cancels the incoming approach velocity without pulling the objects together (no negative "glue" force) and without letting them clip through each other ($d'_i < 0$).
+A solver proposes impulses. For each contact the certificate in `StreamingVoleAndKkt.lean` uses a normal velocity slack $g = n dot (v'_B-v'_A) + b$, with bias $b$ and wall velocity zero. The normal impulse $lambda$ must satisfy
+$ g >= 0, quad lambda >= 0, quad lambda g = 0. $
+A positive slack forces zero normal impulse. The friction cone then forces zero tangential impulse too. A positive normal impulse forces zero slack. In the one-dimensional unit step below, choosing the bias equal to the initial gap makes $g$ numerically equal to the final gap $d'$. This special choice lets us draw the two cases in distance units.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -283,7 +309,7 @@ Think about the two cases encoded by $d'_i dot lambda_i = 0$. Either the bodies 
     line((2.45, 1.35), (2.45, 3.35), stroke: 2.2pt + rgb("#2f6b3c"))
     circle((2.45, 2.75), radius: 0.09, fill: rgb("#2f6b3c"), stroke: none)
     line((2.58, 2.75), (2.98, 2.75), stroke: 0.6pt + rgb("#2f6b3c"))
-    content((5.05, 2.75), box(width: 3.9cm, { set par(justify: false, leading: 0.38em); text(size: 6.6pt, fill: rgb("#1e4d28"))[*Flush contact:* $d' = 0, lambda = 3$\ (block stops on floor)] }))
+    content((5.05, 2.75), box(width: 3.9cm, { set par(justify: false, leading: 0.38em); text(size: 6.6pt, fill: rgb("#1e4d28"))[*Flush contact* $d' = 0, lambda = 3$\ (block reaches floor)] }))
 
     circle((5.10, 1.35), radius: 0.09, fill: rgb("#1f4e78"), stroke: none)
     content((5.10, 1.88), box(width: 3.4cm, { set par(justify: false, leading: 0.38em); align(center, text(size: 6.6pt, fill: rgb("#163857"))[*Free separation:*\ $d' > 0, lambda = 0$]) }))
@@ -301,10 +327,12 @@ Think about the two cases encoded by $d'_i dot lambda_i = 0$. Either the bodies 
     content((11.92, 1.68), text(size: 6.9pt, weight: "bold", fill: rgb("#163857"))[Case 2: Rising away ($d = 2, v = +4$)])
     content((11.92, 1.02), box(width: 6.6cm, { set par(justify: false, leading: 0.40em); align(center, text(size: 6.5pt)[Solver supplies $lambda = 0 => v' = +4, d' = 6$.\ Check: $d' = 6 >= 0$, $lambda = 0 >= 0$, $6 dot 0 = 0$ (PASS!).\ Ghost push $lambda = 1$ fails $d' dot lambda = 7 != 0$.]) }))
   }),
-  caption: [Karush–Kuhn–Tucker (KKT) contact complementarity in fixed-point arithmetic. Valid physical states lie exclusively on the nonnegative green L-curve (`d' = 0` flush contact or `lambda = 0` free separation), certified in three exact integer checks with zero square roots or floats.],
+  caption: [The normal contact condition for a unit tick with bias equal to the initial gap. The green curve shows the pairs that pass this local check.],
 ) <fig-appD-kkt-contact>
 
-For example, suppose a unit-mass block sits `2` fixed-point units above a floor (`d = 2`) moving downward at velocity `v = -5` over one unit tick (`Δt = 1`). Without contact impulse (`λ = 0`), the block would land at `d' = 2 + (-5) = -3 < 0` (violating non-penetration). An untrusted solver computes `λ = 3`, setting post-impulse velocity `v' = -5 + 3 = -2` and final separation `d' = 2 + (-2) = 0`. Inside the circuit, checking `d' = 0 >= 0`, `λ = 3 >= 0`, and `d' * λ = 0 * 3 = 0` takes three integer operations—zero square roots, zero floating-point divisions, and bit-exact determinism across every machine (`kkt_contact_certificate_conserves_momentum_and_nonpenetration`).
+For the approaching block at gap 2 with velocity $-5$, the impulse $3$ gives velocity $-2$ and gap zero. The block reaches the floor with a nonzero velocity. A following tick must satisfy its own constraints.
+
+The premise `KktCertValid` also checks the position update, momentum equation, signs, scales and friction bounds. For *every* pair of bodies with center difference $p$ after the tick it requires a separating vector $n$ with $norm(n)^2 <= S^2$ and $n dot p >= S(r_i+r_j)$ for positive scale $S$. Cauchy–Schwarz gives $norm(p)^2 >= (r_i+r_j)^2$. Omitting a touching pair from the contact list cannot remove this all-pairs obligation. The theorem `kkt_contact_certificate_conserves_momentum_and_nonpenetration` uses these premises to derive separation, the contact dichotomy and global momentum balance including walls and gravity.
 
 === Mapping verification and numeric foundations onto DreggOS
 
@@ -314,6 +342,6 @@ For example, suppose a unit-mass block sits `2` fixed-point units above a floor 
   [CIC kernel & `imax` `Swar128`], [`zklean_semvm.sembook` (`R_0..R_23`)], [Zero-knowledge verification of Lean 4 upgrade floors, `MeasureRatchet` certificates, and custom inductives (Chapters 3 & 7).],
   [Positivity & `smallOnlyOf`], [`InductiveKernelCheck.lean`], [Blocks Curry's paradox (`Bad -> False`) and `0 = 1` large elimination in zero-rehash custom inductives (Chapter 7).],
   [Tseitin & LRAT/RUP SAT], [`R_lrat_rup` (`reflective_tactics`)], [Zero-hash generation-stamped UNSAT checking for universal 64-bit theorems exported over `PROPV1` (Chapter 7).],
-  [Kulisch / Ziv `640`-bit accum.], [`ZivCanonicalMatmul.lean`], [Bit-identical `BF16` matrix multiplication across NVIDIA, AMD, Apple Silicon, and CPUs for verifiable AI (Chapter 11).],
-  [Fixed-point KKT contact], [`StreamingVoleAndKkt.lean`], [Deterministic `2,957.9 Hz` rigid-body collision certification paired with kHz `StreamingVole` frames (Chapter 11).],
+  [Kulisch / Ziv `640`-bit accum.], [`ZivCanonicalMatmul.lean`], [Canonical rounding under certified error bounds (Chapter 13).],
+  [Fixed-point KKT contact], [`StreamingVoleAndKkt.lean`], [Momentum balance and pairwise separation for a valid certificate (Chapter 15).],
 )

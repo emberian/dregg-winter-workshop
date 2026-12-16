@@ -1,5 +1,7 @@
 # Winter workshop · 15 December 2026
 
+[Cross-window handoff](notes/workshop-2026-12-15.md) · [Revised Manual](manual/dregg-manual.pdf) · [Stipend acceptance plan](manual/one-turn.md)
+
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
 ## Existing testnet wallets

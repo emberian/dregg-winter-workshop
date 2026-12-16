@@ -1,51 +1,228 @@
 #import "_style.typ": *
 #import "_diagrams.typ": *
 
-= Interchain transfers and unbounded-hop lattice PTLCs <ch-interchain>
+= Interchain orders and unbounded-hop lattice PTLCs <ch-interchain>
 
-Alice holds a stable asset in a shielded `DRGPOOL5` note on Solana. Dave wants to be paid in a different asset inside a bilateral peer cohort that never touches Solana at all. Between them sit three exchange pools, each run by a router `Vat` that holds liquidity on two networks: one bridging Solana and the Layerless Spine, one bridging the Spine and a Cancun EVM vault, and one bridging the EVM vault and Dave's peer cohort. No single chain sees both ends of the payment, and no chain can read another chain's state.
+Alice reserves five test SOL to buy at least 99 wei of ETH for Dave. Dave closes his browser. Suppose a solver deposits 100 wei into the agreed vault, publishes the new note root and goes offline. When Dave returns, what lets him spend the hundred? What lets someone else pay the solver? What would let Alice recover her five SOL if the deposit never happened?
 
-We want three properties from such a transfer. *Atomicity*: either every hop settles or every hop refunds, so no router is left holding an inbound lock it cannot claim. *Conservation*: no network mints a wrapped IOU, and the sum of reserves across all chains plus the Spine treasury plus withdrawals always equals cumulative deposits. *Unlinkability*: an observer who reads all four ledgers after settlement cannot tell that the four hops belong to one payment. And because shielded notes are meant to last decades, all three must survive an adversary with a quantum computer.
+Follow the money on each ledger. The *maker* funds an order at the origin. A *solver* uses its own inventory to make the requested deposit at the destination. A *relayer* brings evidence back to the origin. A successful *claim* transfers the reserved principal to the solver's nominated account. The *recipient* has a separate right to spend the deposited note. Its opening, its spending authority and its spent status matter even after everyone agrees the solver earned payment.
 
-This chapter builds the DreggOS answer one broken design at a time: optimistic bridges, hashlocks, elliptic-curve adaptor signatures, and three naive lattice constructions. What survives is a `Ring71` adaptor-signature PTLC whose per-hop secret telescopes through XOR while its norm stays fixed at $2^(17)$ for every path length, plus a two-phase refund protocol for chains whose clocks and states cannot see each other. The lattice background lives in #link(<app-lattices-pq>)[Appendix C], and the adaptor primitive is introduced in #link(<appC-adaptors-ptlc>)[Appendix C.5].
+#manual-table(
+  (74pt, 1fr, 1fr),
+  [*Question*], [*SOL → ETH*], [*ETH → SOL*],
+  [What is held?], [Native lamports in a Solana reservation], [Native wei in an EVM vault through an adapter],
+  [Who delivers?], [A solver funds a vault note and publishes its root.], [A solver funds a public native SOL deposit with a recovery capsule.],
+  [Who wins?], [The 32-byte Solana account in a verified fill], [The 20-byte EVM address in a committed Solana outcome],
+  [How can the maker recover?], [Under the strict policy, prove a storage gap after expiry.], [Seal an expiry outcome, request a refund, wait and collect.],
+)
 
-== Why bridges and hashlocks fall short
+These are two independently funded purchases. The workshop exercises them on private Osaka Anvil and local Solana banks. A public reservation or deposit can reveal amounts and timing. An observer can correlate the two ledgers even if a later spend hides its input. The lattice routing experiment in #link(<ch10-ptlc>)[the second half of this chapter] explores a different way of linking payments, through signature witnesses. Neither purchase runs that protocol.
 
-=== Optimistic bridges trust a watcher
+== What the payer authorizes
 
-The simplest cross-chain transfer locks funds on chain A and asks a relayer to post a message on chain B saying "Alice locked 100; mint 100 for Dave". An *optimistic* bridge accepts that message unless some watcher submits a fraud proof within a challenge window. The design has two weak points. First, safety rests on at least one honest, online, uncensored watcher during every window. Second, the acceptance logic itself is unverified code, and a single wrong default can make every message look proven.
+The order names both domains, assets, amounts, recipient commitments, deadline and nonce. A *scope* binds a chain and the selected deployment to a particular pool. A *pin* is a value the reader already expects, such as the hash of approved code. Accepting a relay's choice of both proof and pin would let it answer a different question. The payer fixes the route and refund policy before funding. A signed reply from a scoped contact authenticates what the billing service offered. Only an authenticated read of the funding account establishes what the maker reserved.
 
-That second failure is not hypothetical. In August 2022 the Nomad bridge (a descendant of the Optics design) shipped an upgrade that initialized the trusted root to `0x00..00`. Since an unproven message also maps to root zero, every message became "confirmed", and roughly 190 million dollars left the bridge as hundreds of copycats replayed the first exploit transaction with their own addresses.
+The shared terms have a 376-byte packed representation. The intent ID hashes the domain tag `DRGXC/TERMS/v1` and all 376 bytes with Keccak-256. A fill key also binds the target scope. On the forward route, compare the complete 596-byte order with the reservation. It contains the 188-byte deployment and scope prefix, a 32-byte salt and the packed terms. Even the Spine scope, which the EVM event cannot attest, must match. The reverse payer separately binds the adapter and expected Solana account. A directory change after approval has no authority to redirect either purchase.
 
-DreggOS settles Spine tips only with an upfront validity proof and pessimistic per-domain books. The Lean state machine `stepInterchain` refuses `settleSpineTipVerified` whenever the tip root is zero, the statements root is zero, or the validity proof is absent, and it caps every external domain's outflow at that domain's own verified inflow. When a tip passes, it finalizes at the same timestamp with no challenge window at all (`upfront_verified_settlement_zero_window_and_domain_isolated`), leaving every other domain's balance untouched.
+#rationale("Why a callback needs its own identity")[
+  A request port occupies zero-based offsets 296 through 343 of the packed terms. To bind the original Powercall, commit the independent choices first. Allocate the callback, compute all 48 port bytes with the port itself excluded from the input, then derive the completed intent, accounts and approval. Feeding the derived account back into that calculation creates a cycle.
 
-#example-box("Blast-radius containment with a shared treasury")[
-  Domain 2 deposits `1000` units and domain 1 deposits `100` units into the shared Spine treasury, so `spineTreasury = 1100`. Domain 1's prover is then compromised and submits a perfectly valid-looking tip paying out `101`. A single global treasury check would accept, since $101 <= 1100$. The pessimistic book compares against `domainNetDeposited 1 = 100` instead, and the step returns `none`. The compromise of domain 1 can cost at most domain 1's own `100` units. The Lean development pins this exact trace as a closed theorem in `InterchainConservation.lean`.
+  In the reverse capture, the fixture builds the field from deployment data and part of the invoice pin. Changing the last nonce byte changes the intent and outcome address while leaving all 48 bytes the same. Matching this field alone cannot identify the original invocation. The forward demonstration binds a real request port. #link(<ch-compiler>)[Chapter 17] follows the request across representations.
 ]
 
-=== Hashlocks link every hop
+== Buying ETH with SOL <ch10-forward>
 
-A *hash time-locked contract* (HTLC) removes the trusted relayer. Dave picks a secret $r$ and publishes $h = H(r)$. Alice locks funds on Solana payable to whoever reveals a preimage of $h$ before time $T_0$; each router locks funds on the next chain under the same $h$ with a shorter timeout $T_k < T_(k-1)$. When Dave claims on the last chain he reveals $r$, and each router replays $r$ one hop upstream.
+The maker signs the terms, adapter, Spine scope and refund rule. The Solana program reserves native lamports in a program-derived address (PDA) keyed by the intent. On restart, read its owner, address and bytes under the expected genesis and deployment. Verify the maker, amount, order and policy. A solver also needs confidence that this funding is final and enough destination time remains to fill. The bank announcement tells the wallet which program to check. An announcement alone gives the solver no assurance of funding.
 
-Atomicity and conservation work. Privacy does not. The value $h$ appears verbatim in four contracts on four ledgers, and after settlement so does $r$. An analyst who indexes every hashlock on every chain joins the four hops with a single equality query, recovering sender, receiver, path, amounts and timing (@fig-ch10-three-designs, left panel).
+=== From deposit to claim
 
-=== Elliptic-curve adaptors fall to Shor
+In the opening example Dave's wallet checks ownership before closing. Five earlier notes totaling 15 wei already occupy the ETH vault. The solver calls `fillSolanaIntentOnTarget` and `commitRoot` in one EVM transaction. The first call declares 99 wei and supplies 100. The second publishes the tree after the insertion at zero-based index 5. In the atomic form a failed second call reverts the deposit and its logs. The sender still pays gas.
 
-*Point* time-locked contracts fix the linkage on elliptic curves. Each hop is locked to a curve point $T_k = t_k G$ instead of a hash, through an *adaptor signature*: a pre-signature $tilde(sigma)_k$ that becomes a valid Schnorr signature only once the secret $t_k$ is added, and from which anyone holding both $tilde(sigma)_k$ and the final signature can subtract to recover $t_k$. The sender gives router $k$ a private offset $delta_k$ and sets $t_k = t_(k+1) + delta_k$, so $T_k = T_(k+1) + delta_k G$. Every hop now shows a different, uniformly distributed point, and the hops no longer share a public value.
+Three commitments answer different questions.
 
-The construction is elegant and it is dead against a quantum adversary. Shor's algorithm computes $t_k$ from $T_k$ in polynomial time; with all $T_k$ public on chain, the attacker recovers every secret, steals every lock in flight, and computes every offset $delta_k = t_k - t_(k+1)$, which re-links the path.
++ The *execution block hash* anchors the headers, receipt proofs and account state. Check the chain ID, vault, runtime hash and stored pool scope against policy.
++ The *note root* authenticates the recipient's position. Verify the successful receipt, ordered insertion, fill and publication events from that vault, actual proceeds commitment, timestamp and full payout key. Rebuild the root from the note and the insertion frontier, the hashes of occupied subtrees to its left. Publication must cover exactly six notes in this example.
++ The *outbox root* authenticates the solver's claim. The native adapter produces a singleton record. The origin recomputes its leaf from the reservation, verified fill time and all 32 payout bytes. Matching it authorizes release of the principal. A relayer may submit this evidence while the winning account is offline.
 
-=== Naive lattice translations
+The fill must occur at or before expiry. Its immediate insertion root can be published later. The separate-call format accepts ordered receipts in one block or a fill in the publication block's direct parent. Unrelated transactions may intervene. Another insertion before publication changes the count and defeats this proof. Packing both calls into one transaction removes that particular risk.
 
-The obvious post-quantum repair replaces $t G$ with a Module-SIS syndrome $Y = A y mod q$ for a short vector $y$ (#link(<appC-mlwe-msis>)[Appendix C.2]) and keeps the additive telescoping. Each version that we tried first breaks in a different place, and the Lean file `PqPtlcUnboundedHops.lean` carries a mechanized refuter for each.
+=== Evidence of an empty order
 
-*Additive noise grows with the path.* Setting $y_k = y_(k+1) + r_k$ with short $r_k$, $norm(r_k)_infinity <= B$, makes the first hop's witness a sum of $H$ short vectors. Its worst-case norm is $H B$, and lattice security and adaptor completeness both need a fixed ceiling $B_"max"$. For every ceiling and every $B >= 1$, the route of $H = floor(B_"max" slash B) + 1$ hops exceeds it. With $B = 2^(17)$ and a generous $B_"max" = 2^(20)$, the ninth hop already breaks. Any additive design therefore ships with a hard hop cap, and every hop spent near the cap weakens the lattice instance.
+Let $E$ be the expiry in seconds. With `ProvenEmpty`, both the Solana clock and the authenticated destination header time must exceed $E$. At time $E$ the destination still accepts a fill. After $E$ the adapter checks an authenticated storage-trie gap under the selected vault's storage root. For the 32-byte fill key $K$ and a 32-byte encoding of mapping slot 103 the trie path is
 
-*Two-valued signs collapse to binary LWE.* To keep norms flat, one can encode each secret bit as $y[j] in {-2^(17), +2^(17)}$ and flip signs per hop. The norm is now constant, but the scheme is algebraically fragile: adding $2^(17) A bold(1)$ to $Y$ and multiplying by the public scalar $(2^(18))^(-1) mod p_(61) = "2,287,819,883,330,666,497"$ transforms the instance identically into $A b mod p_(61)$ with $b in {0, 1}^m$. Binary LWE at these dimensions is weak: the shipped test estimates primal-uSVP blocksize near `231` at module rank `23`, far below the `Standard128` floor.
+$ "Keccak"("Keccak"(K parallel "word"(103))). $
 
-*Sign flips alone leak magnitudes.* Drawing wide witnesses in $[-B, B]$ and flipping only signs per hop avoids the collapse, but magnitudes carry over: $|y_k [i]| = |y_(k+1) [i]|$ in every coordinate. After settlement both witnesses are public, and the distinguisher "do the absolute values match?" accepts with probability `1` on linked hops versus $1 slash B$ on independent ones.
+Both destination payout formats occupy the same mapping. Any present entry rules out the gap. This depends on a persistent sentinel and stable code and storage semantics. A missing RPC response, a truncated trie path or a search that finds no receipt leaves the order unresolved.
 
-A fourth family avoided all three problems by assuming *Evasive LWE*, a non-falsifiable assumption about auxiliary trapdoor samples. Between 2024 and 2026 several Evasive-LWE constructions were broken by concrete correlations between the auxiliary samples and the public matrices (#link(<appC-adaptors-ptlc>)[Appendix C.5]). DreggOS uses no assumption beyond plain Module-LWE and Module-SIS over `Ring71`.
+#counterexample-box("A payment with neither admissible outcome")[
+  A solver fills on time in a separate call. Another deposit lands before anyone publishes a root. The fill key is present, so a strict refund fails. The published prefix is too long for this claim. Waiting another day changes neither fact. Losing the insertion frontier can have the same effect even with the right publication. A service promising recovery must arrange publication and preserve the required history until acceptance.
+]
+
+For a fixed order and one admitted history, the model in `ResumedSettlement.lean` excludes acceptance of both a timely committed atomic fill and a strict post-expiry gap under the same retained tip. It assumes a binding lookup, ordered clocks and a faithful projection of committed EVM actions, including rollback. This is a safety result. It leaves open whether anyone can obtain and submit either witness.
+
+=== Recovering after the solver leaves
+
+A replacement relay can start from a retained execution tip. The history cursor checks up to 64 parent links, matching each hash, consecutive height and earlier timestamp through the last edge into the evidence. The limit is cumulative across packets. This walk covers the distance *from the tip to publication*. It leaves the tighter fill-to-publication rule intact.
+
+Keep the cursor key and the expected state before and after the pending page. If a reply is lost, read the reservation first. A closed temporary account can mean the terminal packet succeeded. Otherwise match the authenticated cursor's address, owner and full bytes to an independent prediction and regenerate the remaining suffix. The witness upload uses its own key and verified prefix. Neither temporary account alone can release the principal. A missing suffix can stall the relay. Losing the key can strand rent even when a new relay can start over.
+
+In the forward Powercall run the original callback expired at local era 13. At era 15 a controller reattached an observation to the funded approval and checked the bank's actual decision. Repeating the observation at era 16 returned the same decision. A callback timeout changes who is watching. It has no effect on the SOL balance. The Lair holds zero local units of this externally escrowed asset.
+
+#example-box("Finding Dave's hundred wei without replaying vault events")[
+  A strict paid reservation keeps the actual amount and the occupied left siblings of the insertion. At a nonzero index $i$, the extra storage is $4 + 32 sum_j d_j$ bytes where $d_j$ are the base-four digits of $i$. At $5 = (11)_4$, two occupied siblings and the index cost 68 bytes. Subtrees to the right were empty at publication. At index zero all siblings are known empty.
+
+  A fresh process reconstructs a 1,588-byte opening from the reservation and order. It contains a 32-byte root, 16-byte amount, four-byte index and 48 sibling hashes for a depth-16 quaternary tree. The wallet derives the note for *100*, checks ownership and membership, and proves the withdrawal on the original vault. Dave receives 100 wei and the earlier 15 remain. The public opening alone gives no spending key. A refund carries no such opening.
+]
+
+The local receiver trusts the checkpoint provider for history selection, execution validity and finality. The Lair checks a local signature and bank acknowledgement. The Solana adapter consumes the configured checkpoint account. An independently verified path from a bad tip can still lead to the wrong payment. #link(<ch-foreign>)[Chapter 20] examines the authority behind foreign state.
+
+== Buying SOL with ETH <ch10-reverse>
+
+Now Alice wants Dave to receive 48 million spendable lamports. She approves an invoice for 50 million, including a two-million-lamport exit fee. At the fixture price of 20 million wei per gross lamport and a solver service charge of $2.5 times 10^14$ wei, the EVM escrow holds $1.25 times 10^15$ wei. The fee for sending the funding transaction comes on top. These figures illustrate a test order. They carry no market-price assumption.
+
+=== The first solver disappears
+
+Dave's browser creates a 169-byte `DRGINV02` invoice. A separate billing signer attests it for the scoped contact. Alice's payment book reserves the note commitment before dispatch and retains the approved terms and invoice. The maker process can disappear before receiving the funding receipt. A new process opens the book with the wallet unlock and checks the escrow, deadline and adapter pin together at one authenticated EVM block. A lost reply gives no authority to fund again.
+
+The original solver leaves *before making a deposit*. A standby obtains the same order and invoice. It checks the route, funding and vault backing, target vacancy, clocks, allowable price, fees, rent and its available balance. In particular, the funding adapter accepts a maker-supplied target address. The solver independently derives the canonical PDA from the program, `JSP2REV1` and the intent ID and checks the stored pin. A deposit at the correct PDA against an escrow pinned elsewhere could leave it unpaid.
+
+A standby supplies its own EVM payout address. Alice's earlier quote fixes the authorized economics. The winner is determined by the committed outcome. If an outcome already exists, a replacement should relay it and leave the payee unchanged. After a successful fill the original solver and the relayer can both leave without changing who earned the claim. Someone still has to publish and deliver the evidence.
+
+=== Expiry is a recorded outcome
+
+The Solana program uses one permanent PDA for either decision. Both branches require the correct intent and a nonzero 32-byte payer. The time is the Solana Clock's Unix timestamp, measured here against the order's expiry $E$.
+
+#manual-table(
+  (60pt, 65pt, 1fr, 100pt),
+  [*Opcode*], [*Clock*], [*Effect on Solana*], [*EVM payee*],
+  [`FILL`], [$t <= E$], [Validate the pinned invoice, deposit exactly its gross amount with capsule, and write the outcome.], [Nonzero 20-byte address],
+  [`EXPIRE`], [$t > E$], [Pay rent to seal the empty order with an expiry outcome. No note is inserted.], [Twenty zero bytes],
+)
+
+The packed minimum is a big-endian 128-bit integer. This route requires an exact native amount that fits in 64 bits and agrees with the little-endian invoice amount. The program checks the invoice hash, profile, scope and deposit commitment recomputed from the amount, owner and salt. It creates the marker account, performs the deposit and writes the outcome in the same transaction. Only a committed transaction counts. A failed deposit or a later instruction failure must leave no usable fill marker.
+
+#example-box("Reading the right 101 bytes")[
+  The account concatenates an eight-byte tag, 32-byte intent ID, one-byte kind, eight-byte big-endian time, 32-byte payer and 20-byte payee. Prefix it with the program, genesis and PDA, each 32 bytes, to form the 197-byte checkpoint record. The adapter checks the hash of those first 96 bytes against the funding pin. The relay supplies the record and its ordered inclusion branch under an admitted root. The payee comes from the record. A later credit to the marker account cannot nominate a new winner.
+]
+
+The committed expiry is positive evidence that the destination closed this intent without a fill. An empty PDA read at one instant only tells the standby it may try to act. An omitted key in a table of changed accounts says even less. A previous fill can persist unchanged for many blocks.
+
+=== Claim, refund and collection
+
+For a fill, `ReverseOrigin.relay` checks the membership proof, order, branch, time and payee. It clears the order pin and settles the exact payout through the Spine and vault in that transaction. In the standby experiment only the standby received the ETH. For an expiry, the relay requests a refund subject to the vault's own clock rules. The adapter is the maker *as seen by the vault*. This distinction matters when reading a finalized refund.
+
+#manual-table(
+  (135pt, 1fr),
+  [*Authenticated observation*], [*Action from the recovering payer's book*],
+  [Open escrow], [`CheckDestination` restores the approved invoice. Look for the outcome before inviting another solver.],
+  [Refund requested, time at or before deadline], [`WaitThrough` retains the inclusive deadline. Read again after it passes.],
+  [Past deadline, or vault refunded with original pin still present], [`Collect` supplies the exact zero-value call to the pinned adapter. Anyone may submit it. Read again after inclusion.],
+  [Matching settled or refunded escrow, cleared pin], [Record `Paid` or `Refunded` for this order. An identical read can safely repeat.],
+)
+
+A direct vault finalizer can move the ETH into the adapter and stop there. The maker is still owed the principal. The collection call checks the escrow, finalizes if necessary, clears that order's pin and sends the exact amount to the maker authenticated at funding. If the receiver rejects ETH, the call reverts. A missing checkpoint, an unavailable relay or a permanently rejecting receiver can delay or prevent recovery. A terminal reply lost after recording the result can be recovered from the book. The encrypted guard used in the rehearsal shares a filesystem with the working copy. Rolling both back can erase that protection.
+
+=== Recovering the deposited note
+
+Dave needs the deposit history as well as his wallet. The 101-byte outcome tells the origin which branch won. It omits the note's location and authentication path. The wallet finds the committed deposit and recovery capsule, checks the note against its own secrets and the accepted pool history, verifies membership and checks whether it has been spent. A later scan can still find a deposited note after withdrawal. The spent check then rules it out. A public invoice discloses owner and salt at fill, while the recipient retains spending authority.
+
+In a separate private Agave run, Chrome recovered a 13.7-million-lamport deposit on a fresh page with the same virtual authenticator. After a 2.7-million fee the wallet withdrew 11 million and signed a one-million-lamport onward transfer. The earlier page and local storage were gone. The authenticator survived. The solver had already been paid when an earlier trial ran short of temporary rent for withdrawal. A paid solver and a recipient able to exit are two independently testable outcomes. #link(<ch-browser>)[Chapter 19] follows the wallet.
+
+=== Who may publish a winning record?
+
+In the fresh browser run, a trusted local publisher reads the bank and submits the root to the EVM. The contract checks the branch under that root. A dishonest publisher can undermine settlement and a silent one can freeze it. The separate `BankGate` replay puts a contract in the publication role for three historical orders on a new private chain. A courier supplies public evidence. One admitted bank supports two distinct expiry records, each with its own order pin and collection.
+
+That replay restricts validation to one enrolled genesis validator, a fixed deployment profile and a checked set of account changes. It assumes valid execution, an honest non-equivocating anchor and binding of the bank difference. The browser payment still trusts its publisher. See #link(<ch-foreign>)[Chapter 20] for what the Votor certificate, bank footer, account images and EVM verifier establish.
+
+#rationale("Price publication separately")[
+  On the first 50-million-lamport LiteSVM fill the solver paid 61,328,320 lamports including account rent and a signature. At the test rate that cost 1,226,566,400,000,000 wei, leaving 23,433,600,000,000 wei from the quoted principal. Adding the actual checkpoint and relay bills turned the combined result into a loss of 337,304,274,633,577 wei. Those bills belonged to different actors. The example excludes deployment, capital costs, retries and the separately priced exit. The expiry caller also needs someone willing to pay rent.
+]
+
+For local reproduction, run `scripts/check-solana-intents --both` from a warmed workshop checkout with the verifier, browser and private-chain tools available. Inspect the recipient's balance, solver's payout and maker's collected principal separately. In the recorded forward example, five signed Solana packets covered reservation through payout across 64 history links. The subsequent ETH withdrawal required nine EVM transactions. The forward success and absence branches fork one funded state. The reverse fill and expiry runs use separate orders.
+
+== What a challenge window buys <ch10-challenge>
+
+The strict forward policy and the recorded reverse expiry both demand destination evidence. The alternative Solana `Challenge` reservation lets the maker act on origin time alone. This shifts the cost of unavailable evidence to the solver. The asynchronous model in `InterchainConservation.lean` shows where timing enters.
+
+Take expiry 1000 and grace 600. A solver fills at destination time 900. At origin time 1601 the relay has yet to arrive. A one-step timer refund pays the maker even though the solver has delivered. Split that action in two (@fig-ch10-refund-sm). A request at 1601 with a challenge window of 600 leaves the principal untouched through 2201. A finalized timely fill can preempt the request. In the absence of a finalized fill, finalization first becomes possible at 2202.
+
+#figure(
+  diagram(
+    spacing: (44pt, 30pt),
+    node-stroke: 0.7pt + luma(60),
+    edge-stroke: 0.8pt + rgb("#1f4e78"),
+    node((0, 0), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 106pt)[
+      #set par(justify: false, leading: 0.42em)
+      *`open`*\
+      #text(size: 7.2pt)[origin escrow locked\ maker funds held]
+    ],
+    node((1, 0), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
+      #set par(justify: false, leading: 0.42em)
+      *`refundRequested(dl)`*\
+      #text(size: 7.2pt)[challenge window open\ nothing released]
+    ],
+    node((2, 0), fill: rgb("#f6f2fa"), inset: 6pt, corner-radius: 4pt, width: 108pt)[
+      #set par(justify: false, leading: 0.42em)
+      *`refundedToMaker`*\
+      #text(size: 7.2pt)[terminal]
+    ],
+    node((0, 1), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 112pt, stroke: (paint: luma(90), thickness: 0.7pt, dash: "dashed"))[
+      #set par(justify: false, leading: 0.42em)
+      *Target-chain fill*\
+      #text(size: 7.2pt)[target clock $<=$ `expiry`\ no earlier fill]
+    ],
+    node((1, 1), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
+      #set par(justify: false, leading: 0.42em)
+      *`settledToSolver`*\
+      #text(size: 7.2pt)[solver paid\ on origin chain]
+    ],
+    node((2, 1), fill: rgb("#fcf6f6"), inset: 6pt, corner-radius: 4pt, width: 108pt)[
+      #set par(justify: false, leading: 0.42em)
+      *Refused (`none`)*\
+      #text(size: 7.2pt)[too early or\ already settled]
+    ],
+    edge((0, 0), (1, 0), "->", label: text(size: 6.8pt)[request], label-side: left),
+    edge((1, 0), (2, 0), "->", label: text(size: 6.8pt)[finalize], label-side: left),
+    edge((0, 1), (1, 1), "->", stroke: (paint: rgb("#2f6b3c"), thickness: 0.8pt, dash: "dashed"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[relay], label-side: right),
+    edge((0, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[settle], label-pos: 0.35, label-side: right),
+    edge((1, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[preempt], label-side: left),
+    edge((1, 0), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[early], label-pos: 0.6, label-side: left),
+    edge((1, 1), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[later], label-side: right),
+  ),
+  kind: image,
+  supplement: [Figure],
+  caption: [The asynchronous challenge model. A target fill becomes visible to the origin only through relay. Finalization is refused through the deadline and at every time after settlement.],
+) <fig-ch10-refund-sm>
+
+`async_2phase_refund_challenge_blocks_inflight_race` proves that early finalization fails, the delayed fill can settle during the window and finalization then fails at every later clock. The theorem supplies a successful sequence of steps. The network must still deliver it. Accounting for clock skew, target finality, publication, relay and inclusion is essential. Delay beyond the actual refund can leave a solver unpaid.
+
+=== Conservation in the synchronous model
+
+`stepInterchain` models all chains in one state. For a finite list of distinct chains and each asset separately, `multichain_value_conserved` gives
+
+$ "chain reserves" + "Spine treasury" + "withdrawals" = "deposits". $
+
+Each chain's note liability plus locked escrows equals its reserve. The Spine treasury covers its outbox. In this model target fill and origin refund exclude one another for the same intent. The shared state is a strong premise. The asynchronous example shows exactly which observation is missing on independent chains.
+
+#example-box("A limit on a shared treasury")[
+  Domain 2 deposits 1,000 units and domain 1 deposits 100. The treasury can afford a payment of 101, yet the domain 1 book rejects it. Its outflow is bounded by its own net deposits. The modeled verified-tip rule also rejects a zero tip root, zero statements root or absent proof. It can settle a passing tip immediately. Correct interpretation of the proof at a foreign boundary remains a separate obligation.
+]
+
+== Research in multi-hop lattice payments <ch10-ptlc>
+
+Suppose Alice wants to route a payment to Dave through three liquidity providers. Each provider can pay on one network and recover on another. In this experiment the networks are labels on local escrows. A router needs a way to learn how to claim upstream as soon as its downstream payment completes. Publishing the same evidence at every hop would reveal the path.
+
+A hash time-locked contract gives Dave a secret $r$ and locks each hop under $h = H(r)$. Dave reveals $r$ to claim and each router repeats it upstream. Given staggered timeouts and timely inclusion this works mechanically. The common hash lets an observer join every hop (@fig-ch10-three-designs).
+
+A point time-locked contract (PTLC) uses a different statement at each hop. With an elliptic-curve adaptor a pre-signature becomes a signature when the holder adds $t_k$ for the point $T_k = t_k G$. A router with both signatures recovers $t_k$ by subtraction. Private offsets $t_k = t_(k+1) + delta_k$ link the claims. This hides the common hash, but a quantum adversary running Shor's algorithm could recover the scalars from the public points. #link(<appC-adaptors-ptlc>)[Appendix C.5] develops the adaptor abstraction.
+
+=== Three pitfalls in moving to lattices
+
+Use the syndrome $Y = A y mod q$ of a short vector $y$ (#link(<appC-mlwe-msis>)[Appendix C.2]). The following counterexamples in `PqPtlcUnboundedHops.lean` motivate the embedding.
+
++ *Additive offsets accumulate.* If $y_k = y_(k+1) + r_k$ with steps bounded by $B$, choosing every step $+B$ in one coordinate reaches $H B$. At $B=2^17$ and ceiling $2^20$, nine steps suffice to exceed the bound.
++ *Two values give a binary instance.* With all coordinates equal to $plus.minus B$, adding $B A bold(1)$ to $Y$ and multiplying by $(2B)^(-1) mod q$ yields $A b mod q$ for binary $b$. The original wide-witness hardness estimate no longer applies.
++ *Changing signs preserves magnitudes.* If only signs change, adjacent witnesses agree in absolute value at every position. For one independent pair of magnitudes uniform from 1 through $B$, agreement has probability $1 slash B$. This leak matters even after settlement.
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -56,7 +233,7 @@ A fourth family avoided all three problems by assuming *Evasive LWE*, a non-fals
     let chains = ("Solana", "Spine", "EVM", "Peer")
 
     // Panel A: HTLC
-    content((2.35, 5.55), text(size: 8pt, weight: "bold")[HTLC: one hash everywhere])
+    content((2.35, 5.55), text(size: 8pt, weight: "bold")[HTLC with one hash everywhere])
     for (i, c) in chains.enumerate() {
       let y = 4.55 - i * 1.12
       rect((0.1, y - 0.38), (4.6, y + 0.38), radius: 0.08, fill: rgb("#fcf6f6"), stroke: 0.6pt + luma(90))
@@ -68,7 +245,7 @@ A fourth family avoided all three problems by assuming *Evasive LWE*, a non-fals
 
     // Panel B: additive lattice PTLC
     let bx = 5.45
-    content((bx + 2.3, 5.55), text(size: 8pt, weight: "bold")[Additive: $y_k = y_(k+1) + r_k$])
+    content((bx + 2.3, 5.55), text(size: 8pt, weight: "bold")[Additive $y_k = y_(k+1) + r_k$])
     line((bx, 0.95), (bx + 4.7, 0.95), stroke: 0.6pt + luma(60))
     line((bx, 0.95), (bx, 5.1), stroke: 0.6pt + luma(60))
     for h in range(1, 10) {
@@ -80,11 +257,11 @@ A fourth family avoided all three problems by assuming *Evasive LWE*, a non-fals
     }
     line((bx, 0.95 + 8 * 0.43), (bx + 4.7, 0.95 + 8 * 0.43), stroke: (paint: red, thickness: 0.8pt, dash: "dashed"))
     content((bx + 1.25, 0.95 + 8 * 0.43 + 0.22), text(size: 6.6pt, fill: red)[$B_"max" = 2^(20)$])
-    content((bx + 2.35, 0.3), text(size: 6.8pt)[hop count $H$; bar $= H dot 2^(17)$])
+    content((bx + 2.35, 0.3), text(size: 6.8pt)[hop count $H$, bar $= H dot 2^(17)$])
 
     // Panel C: Ring71 telescoping
     let cx = 10.9
-    content((cx + 2.4, 5.55), text(size: 8pt, weight: "bold")[`Ring71`: $s_k = s_(k+1) xor delta_k$])
+    content((cx + 2.4, 5.55), text(size: 8pt, weight: "bold")[`Ring71` $s_k = s_(k+1) xor delta_k$])
     line((cx, 0.95), (cx + 4.8, 0.95), stroke: 0.6pt + luma(60))
     line((cx, 0.95), (cx, 5.1), stroke: 0.6pt + luma(60))
     for h in range(1, 10) {
@@ -99,14 +276,14 @@ A fourth family avoided all three problems by assuming *Evasive LWE*, a non-fals
   }),
   kind: image,
   supplement: [Figure],
-  caption: [Three designs for multi-hop locks. Left: an HTLC repeats one hash value on every chain, so a single equality query links the route. Middle: additive lattice telescoping accumulates one short vector per hop and crosses any fixed norm ceiling (here the ninth hop crosses $2^(20)$ at step size $2^(17)$). Right: DreggOS telescopes only the 256-bit sign key and redraws every magnitude per hop, so the witness norm is the same at hop 1 and hop $H$.],
+  caption: [The hashlock repeats one public value across four networks. In the middle, aligned additive steps of $2^17$ first exceed $2^20$ at step nine. On the right, only a sign key telescopes. Fresh magnitudes keep the same upper bound at every hop.],
 ) <fig-ch10-three-designs>
 
-== The lattice adaptor signature underneath
+== How a lattice adaptor releases a witness
 
-Every PTLC hop rests on a two-party adaptor signature over $R_q = ZZ_(p_(61)) [X] slash Phi_(71)(X)$, the degree-70 prime-cyclotomic ring with $q = p_(61) = 2^(61) - 2^(54) + 1$ (#link(<appC-cyclotomics>)[Appendix C.1]). The public matrix is $A_"full" = [A_"left" | I_k] in R_q^(k times m)$ with $m = 2k + 4$. At `Standard128` the module rank is $k = 23$, so a witness is $m = 50$ ring elements, or $70 dot 50 = 3500$ integer coordinates; at `Everyday80` it is $k = 17$ and `2660` coordinates. The hard relation is $Y = A_"full" y$ with $norm(y)_infinity <= B_y = 2^(17)$.
+The experiment uses a two-party adaptor signature over $R_q = ZZ_(p_(61)) [X] slash Phi_(71)(X)$, the degree-70 prime-cyclotomic ring with $q = p_(61) = 2^(61) - 2^(54) + 1$ (#link(<appC-cyclotomics>)[Appendix C.1]). The public matrix is $A_"full" = [A_"left" | I_k] in R_q^(k times m)$ with $m = 2k + 4$. At `Standard128` the module rank is $k = 23$, so a witness is $m = 50$ ring elements, or $70 dot 50 = 3500$ integer coordinates. At `Everyday80` it is $k = 17$ and `2660` coordinates. The hard relation is $Y = A_"full" y$ with $norm(y)_infinity <= B_y = 2^(17)$.
 
-The signer's key is a short $s$ with $norm(s)_infinity <= eta_"sk" = 2^(17)$ and $"pk" = A_"full" s$. To pre-sign message $mu$ against statement $Y$, the signer samples a mask $r in [-gamma_1, gamma_1]^(3500)$ with $gamma_1 = 2^(36)$, forms the shifted commitment $w = A_"full" r + Y$, derives the Fiat–Shamir challenge $c$ from $("pk", mu, w)$, and sets $tilde(z) = r + c s$. The pre-signature is kept only if $tilde(z)$ falls in a *tightened* box:
+For the rest of the example take `Standard128`. The signer's key is a short $s$ with $norm(s)_infinity <= eta_"sk" = 2^(17)$ and $"pk" = A_"full" s$. To pre-sign message $mu$ against statement $Y$, the signer samples a mask $r in [-gamma_1, gamma_1]^(3500)$ with $gamma_1 = 2^(36)$, forms the shifted commitment $w = A_"full" r + Y$, derives the Fiat–Shamir challenge $c$ from $("pk", mu, w)$, and sets $tilde(z) = r + c s$. The pre-signature is kept only if $tilde(z)$ obeys the tightened bound
 $ norm(tilde(z))_infinity <= gamma_"pre" = gamma_1 - beta - B_y, quad beta = 2 norm(c)_1 eta_"sk". $
 Anyone can pre-verify by recomputing $A_"full" tilde(z) - c dot "pk" + Y$ and checking the challenge. The holder of $y$ *adapts* with $z = tilde(z) + y$, which always satisfies $norm(z)_infinity <= gamma_"sig" = gamma_1 - beta$ and therefore verifies as an ordinary signature with no reference to $Y$. Once $z$ is public, anyone holding $tilde(z)$ *extracts* $y = z - tilde(z)$.
 
@@ -114,26 +291,26 @@ Anyone can pre-verify by recomputing $A_"full" tilde(z) - c dot "pk" + Y$ and ch
   A `Standard128` challenge has $norm(c)_1 = 30 + 2 dot 11 = 52$ (thirty $plus.minus 1$ and eleven $plus.minus 2$ coefficients). Then
   $ beta = 2 dot 52 dot 2^(17) = "13,631,488", quad gamma_"sig" = 2^(36) - beta = "68,705,845,248", $
   $ gamma_"pre" = gamma_"sig" - 2^(17) = "68,705,714,176". $
-  Adding any witness coordinate in $[-"131,072", "131,072"]$ to a coordinate of $tilde(z)$ inside $plus.minus gamma_"pre"$ lands inside $plus.minus gamma_"sig"$, so adaptation never aborts. Extraction yields a difference of norm at most $gamma_"sig" + gamma_"pre"$, and Module-SIS at that radius makes it equal to the honest witness.
+  Adding any witness coordinate in $[-"131,072", "131,072"]$ to a coordinate of $tilde(z)$ inside $plus.minus gamma_"pre"$ lands inside $plus.minus gamma_"sig"$, so adaptation never aborts. Extraction yields a difference of norm at most $gamma_"sig" + gamma_"pre"$. Equality to the intended witness relies on hardness of finding a short kernel vector at the corresponding difference bound.
 ]
 
-The tightened box is the subtle part. An earlier draft rejected onto $gamma_1 - beta$ without subtracting $B_y$. At the upper edge of that box, a positive witness coordinate pushes $z$ outside the verification bound and a non-positive one does not, so whether a seller's adaptation succeeds reveals the sign of $y$. The mechanized refuter in `RlweIpfeAndPqAdaptor.lean` exhibits a distinguisher with gap at least `1` for every box radius.
+The subtraction of $B_y$ prevents an observable failure. Imagine admitting a pre-signature coordinate equal to $gamma_1 - beta$. Adding a positive witness coordinate pushes it beyond the verification bound. Adding a small negative one keeps it inside. An observer who sees whether adaptation succeeds learns something about the witness. The tightened box reserves room for either sign.
 
 #invariant-box(
   "Adaptor completeness, extraction and witness uniqueness",
-  [Four statements carry the primitive. `pq_adaptor_adapt_completeness`: a pre-signature passing `preverifyBool` and any witness with $A y equiv Y$ and $norm(y)_infinity <= B_y$, where $gamma_"pre" + B_y <= gamma_"sig"$, adapt with zero aborts. `pq_adaptor_extract_sound`: a verified adapted signature sharing the pre-signature's commitment yields $z - tilde(z)$ satisfying the relation. `pq_adaptor_sis_witness_uniqueness`: two distinct short solutions give a nonzero short Module-SIS kernel vector. `pq_adaptor_presig_witness_independent`: the accepted pre-signature distribution is identical for any two challenge-times-secret values (zero-loss pRHL coupling).],
+  [`pq_adaptor_adapt_completeness` uses $gamma_"pre" + B_y <= gamma_"sig"$ and a valid short witness. `pq_adaptor_extract_sound` requires a verified signature sharing the pre-signature's commitment. `pq_adaptor_sis_witness_uniqueness` turns two distinct short solutions into a nonzero short kernel vector. `pq_adaptor_presig_witness_independent` compares the distributions in the modeled rejection sampler.],
   src: "Dsig/Crypto/RlweIpfeAndPqAdaptor.lean",
 )
 
-== Constant-norm telescoping across unbounded hops
+== A fixed witness bound at any path length
 
-The three failures above point at the same requirement: the per-hop secrets must be *linked* (so router $k$ can derive its secret from router $k+1$'s), yet the published witnesses must be *fresh* in every magnitude (so norms stay flat and no coordinate carries over). DreggOS separates the two. What telescopes is a 256-bit sign key; what is published is a vector whose magnitudes are redrawn at every hop.
+A 256-bit key carries the dependency between adjacent locks. Each hop independently draws the randomness that determines its magnitudes and remaining coordinates.
 
-For a path of $H$ hops, the sender samples Dave's final key $s_(H-1) in {0, 1}^(256)$ and, for each $k < H - 1$, a uniform XOR mask $delta_k$ and a fresh seed $rho_k$. Keys telescope backward,
+Number $H$ hops from 0 through $H-1$. The setup samples a final key $s_(H-1) in {0, 1}^(256)$, an independent seed $rho_k$ for each hop and a private uniform XOR mask $delta_k$ for each adjacent pair. Working backward gives
 $ s_k = s_(k+1) xor delta_k, $
-and each hop's witness is an embedding $y_k = "Embed"(s_k; rho_k)$. The seed $rho_k$ expands through `TurboSHAKE256` into 256 magnitudes $m_k [i] in [1, 2^(17)]$ and $3500 - 256 = 3244$ tail coordinates $u_k [t] in [-2^(17), 2^(17)]$. Coordinate $i < 256$ of $y_k$ is $+m_k [i]$ if bit $i$ of $s_k$ is set and $-m_k [i]$ otherwise; every coordinate $t >= 256$ is $u_k [t]$. Router $B_k$ receives $(delta_k, rho_k)$ inside its onion layer, in a `PtlcOnionHopPayload` that redacts itself from debug output and zeroizes both fields on drop.
+and each hop's witness is an embedding $y_k = "Embed"(s_k, rho_k)$. The seed $rho_k$ expands through `TurboSHAKE256` into 256 magnitudes $m_k [i] in [1, 2^(17)]$ and $3500 - 256 = 3244$ tail coordinates $u_k [t] in [-2^(17), 2^(17)]$. Coordinate $i < 256$ of $y_k$ is $+m_k [i]$ if bit $i$ of $s_k$ is set and $-m_k [i]$ otherwise. Every coordinate $t >= 256$ is $u_k [t]$. Router $B_k$ receives $(delta_k, rho_k)$ inside its onion layer, in a `PtlcOnionHopPayload` that redacts itself from debug output and zeroizes both fields on drop.
 
-Each attack from the previous section now fails for a concrete reason. No noise accumulates, since $y_k$ is drawn afresh from a fixed box regardless of $k$: `ptlc_unbounded_hop_norm_const` proves $norm(y_k)_infinity <= 2^(17)$ for every $H in NN$ and every $k <= H$, that every sign coordinate is nonzero, and that the signs of $y_k [0..256]$ spell exactly $s_k$. Magnitudes range over $2^(17)$ values per coordinate, so there is no two-point structure to rescale into binary LWE; the shipped adaptor relation certifies BKZ blocksize between `548` and `770` at `Standard128`. And magnitudes are independent across hops, so the absolute-value distinguisher has nothing to compare.
+Given those coordinate bounds, `ptlc_unbounded_hop_norm_const` proves $norm(y_k)_infinity <= 2^17$ and exact sign recovery at every hop, for arbitrary path length. Each payload magnitude is nonzero. The proof never sums the witnesses. Total proof size, work, collateral and elapsed time can all grow with path length.
 
 #example-box("Byte-level telescoping on a four-hop route")[
   Follow the first key byte and the first witness coordinate. Bits are read least-significant first, so bit 0 of each byte governs coordinate 0.
@@ -147,26 +324,26 @@ Each attack from the previous section now fails for a concrete reason. No noise 
     [0 (Alice)], [`0xD2` = `1101 0010`], [`0x33`], [`121,005`], [bit 0 is `0`, so $-"121,005"$],
   )
 
-  Check the chain: $"0xB4" xor "0x5A" = "0xEE"$, $"0xEE" xor "0x0F" = "0xE1"$, $"0xE1" xor "0x33" = "0xD2"$. The magnitudes `90,211`, `3,874`, `17,406`, `121,005` are unrelated draws from four different seeds, and all four lie below $2^(17) = "131,072"$. A reader of all four ledgers sees four 3500-coordinate vectors in the same box with no shared value and no shared magnitude.
+  Start with Dave's byte. XOR with `0x5A` to obtain `0xEE`, then with `0x0F` to obtain `0xE1`, then with `0x33` to obtain `0xD2`. The magnitudes are separate draws, all at most 131,072. Two fresh draws may coincide by chance.
 ]
 
-Why is this *exactly* unlinkable after settlement, rather than merely hard to link? Fix the downstream key $s_(k+1)$. Because $delta_k$ is uniform and private, $s_k = s_(k+1) xor delta_k$ is uniform and independent of $s_(k+1)$: XOR with a fixed value is a bijection on 256-bit strings. Because $rho_k$ is fresh, the magnitudes and tail of $y_k$ are independent of those of $y_(k+1)$. The joint distribution of the published pair $(y_k, y_(k+1))$ is therefore *identical* to that of two unrelated payments. `ptlc_post_settlement_prhl_zero_loss_256` states this as a probabilistic relational Hoare triple with loss `0`, proved by exhibiting the bijection on the coin space; every distinguisher has advantage exactly zero.
+For fixed $s_(k+1)$, XOR with a uniform secret mask gives a uniform $s_k$. The mask-to-key map is a bijection. With independent per-hop coins, `ptlc_post_settlement_prhl_zero_loss_256` pairs the modeled adjacent witnesses with two independent ones at zero loss. The observation consists of that witness pair. A router holding the mask, an observer comparing deadlines and amounts, or an operator retaining the entire session sees more. Independence of the model's coins is also a premise when interpreting a concrete generator.
 
 === Proving the hop link before forwarding
 
-Router $B_k$ must not lock its own outbound funds until it is sure that the downstream secret will let it claim upstream. Concretely, it must check that the statement $Y_(k+1)$ it is about to lock against hides a short witness whose sign bits, XORed with $delta_k$ and embedded with $rho_k$, give a preimage of $Y_k$.
+Before locking its outbound funds, router $B_k$ checks that the statement $Y_(k+1)$ it is about to lock against hides a short witness whose sign bits, XORed with $delta_k$ and embedded with $rho_k$, give a preimage of $Y_k$.
 
-Because $B_k$ knows $(delta_k, rho_k)$, the magnitudes $m_k$ and the tail $u_k$ are public constants from its point of view, and $y_k$ becomes an *affine* function of the 256 unknown bits $s_(k+1)$: coordinate $i$ equals $2 tilde(m)_i s_(k+1,i) - tilde(m)_i$ where $tilde(m)_i = plus.minus m_k [i]$ depending on $delta_k [i]$ (`ptlc_affine_hop_link_eq`). The downstream witness itself also decomposes affinely into bits. A sign coordinate $y_(k+1)[i] in [-2^(17), -1] union [1, 2^(17)]$ is written with one sign bit and 17 offset bits,
+Because $B_k$ knows $(delta_k, rho_k)$, the magnitudes $m_k$ and the tail $u_k$ are public constants from its point of view, and $y_k$ becomes an *affine* function of the 256 unknown bits $s_(k+1)$. Coordinate $i$ equals $2 tilde(m)_i s_(k+1,i) - tilde(m)_i$ where $tilde(m)_i = plus.minus m_k [i]$ depending on $delta_k [i]$ (`ptlc_affine_hop_link_eq`). The downstream witness itself also decomposes affinely into bits. A sign coordinate $y_(k+1)[i] in [-2^(17), -1] union [1, 2^(17)]$ is written with one sign bit and 17 offset bits,
 $ y_(k+1)[i] = (2^(17) + 1) s_i + sum_(j=0)^(16) 2^j e_(i,j) - 2^(17), $
 which is nonzero, bounded by $2^(17)$, and has sign $s_i$ for every choice of bits (`ptlc_signed_bit_decomp_exact`). A tail coordinate uses 19 bits, $sum_(j=0)^(17) 2^j b_(t,j) + b_(t,18) - 2^(17)$, which always lies in $[-2^(17), 2^(17)]$ (`ptlc_tail_bit_decomp_exact`). No quadratic sign-times-magnitude gate is needed anywhere.
 
-At `Standard128` this gives $N = 256 dot 18 + 3244 dot 19 = "66,244"$ witness bits, packed into $ceil(66244 slash 70) = 947$ ring elements. The `PtlcHopLinkProof` proves knowledge of a bit vector $b in {0, 1}^N$ satisfying both linear relations, entirely over `Ring71` and with no hash evaluations inside the relation. It uses a Module-LWE-hiding Ajtai commitment; 256 masked ternary projection rows whose accept radius $T_"proj" = "995,904"$ keeps the Booleanity lift $N dot 2 T_"proj" dot (2 T_"proj" + 1)$ about 8.7 times below $p_(61)$; three trace-dual linear checks for soundness error $p_(61)^(-3) < 2^(-182)$; and a single palindromic challenge from a set of size $15^(35) - 1 > 2^(136.7)$. The transcript absorbs a hop context so a proof for one escrow cannot be replayed against another (@fig-ch10-hop-context).
+At `Standard128` this gives $N = 256 dot 18 + 3244 dot 19 = "66,244"$ witness bits, packed into $ceil(66244 slash 70) = 947$ ring elements. The `PtlcHopLinkProof` checks a commitment to bits satisfying both linear relations. The Rust protocol uses a Module-LWE hiding commitment, masked ternary projections, trace checks and a Fiat–Shamir challenge. The transcript absorbs the hop context in @fig-ch10-hop-context so that a router can check the proof against its own session.
 
 #figure(
   bitfield-ruler(
     (
       (22, [Domain tag], [ASCII label], rgb("#eef4fa")),
-      (32, [Escrow identifier], [session, hop and terms digest], rgb("#fdf8f2")),
+      (32, [Escrow identifier], [session, hop and statement], rgb("#fdf8f2")),
       (11, [Scope, hop], [3 fields], rgb("#f3f7ee")),
       (8, [Expiry], [u64 LE], rgb("#fcf6f6")),
     ),
@@ -174,14 +351,20 @@ At `Standard128` this gives $N = 256 dot 18 + 3244 dot 19 = "66,244"$ witness bi
   ),
   kind: image,
   supplement: [Figure],
-  caption: [The hop context absorbed by `TurboSHAKE256` (domain byte `0x1F`) into every hop-link transcript, shown for hop 2 of the worked route. The 22-byte tag is `DRG/PQ-PTLC/HOP-CTX/v1`; it is followed by the 32-byte `escrow_id`, a little-endian `u32` length and the network scope (here the 3 bytes `evm`), the `u32` `hop_idx`, and the `u64` `expiry_ts_sec`. The 32-byte digest of this preimage enters the Fiat–Shamir transcript under label `ptlc/hop-ctx`, binding each proof to one escrow, one network, one hop index and one deadline.],
+  caption: [The 22-byte tag `DRG/PQ-PTLC/HOP-CTX/v1` precedes the escrow identifier. For the network label `evm`, a four-byte length, three label bytes and a four-byte hop index occupy 11 bytes. The eight-byte expiry field carries the session's slot value. The integers are little-endian. The transcript absorbs the 32-byte digest under `ptlc/hop-ctx`.],
 ) <fig-ch10-hop-context>
 
-The payoff is an extraction theorem with no escape hatch. `ptlc_atomic_extract_or_msis` states that whenever the inbound and outbound pre-signatures verify, the downstream adapted signature verifies, and the hop link holds, then *either* extraction recovers exactly $y_(k+1)$ and $s_(k+1)$, so the rebuilt $y_k$ adapts the inbound pre-signature with zero aborts, *or* the difference between the extracted and the committed witness is a nonzero vector $v$ with $A v equiv 0$ and $norm(v)_infinity <= gamma_"sig" + gamma_"pre" + B_y$, which is a Module-SIS solution. The companion `ptlc_verified_hop_link_atomic_extract_or_msis` discharges all four algebraic premises directly from a verified production proof, so the theorem quantifies over what `verify_hop_link_with_context` actually checks.
+#invariant-box(
+  "What a router can extract",
+  [Assume both pre-signatures verify, the downstream signature verifies with the same commitment as its pre-signature, the link relation holds and the radii and coordinate bounds hold. Then `ptlc_atomic_extract_or_msis` gives an upstream adaptation with the correct extracted witness, or a nonzero kernel vector $v$ with $A v equiv 0$ and $norm(v)_infinity <= gamma_"sig" + gamma_"pre" + B_y$.
 
-== Forward locking and backward extraction across chains
+  The companion theorem takes a `VerifiedPtlcHopLink` containing bits and the two equations. Knowledge extraction from an accepted Rust proof and hardness of the associated Module-SIS problem remain assumptions at this boundary.],
+  src: "Dsig/Crypto/PqPtlcUnboundedHops.lean",
+)
 
-With the primitive in hand, a route runs in two sweeps (@fig-ch10-ladder). The forward sweep locks one pre-signature per hop, outermost first, and each router verifies the hop-link proof before it pre-signs its own outbound lock. The backward sweep starts when Dave adapts the last pre-signature and publishes an ordinary signature on his network; each router reads the signature on its outbound chain, extracts, XORs, rebuilds, and adapts its inbound pre-signature one chain upstream.
+== Forward locking and backward extraction
+
+In the proposed route Alice's first lock allows router $B_0$ to verify its inbound pre-signature and hop link before committing outbound liquidity. Each router repeats the check. Dave adapts the last pre-signature. Each router then reads the published downstream signature, extracts the witness, recovers its sign key, applies the private XOR mask and rebuilds its own witness (@fig-ch10-ladder).
 
 #figure(
   sequence-ladder(
@@ -199,7 +382,7 @@ With the primitive in hand, a route runs in two sweeps (@fig-ch10-ladder). The f
       ("msg", 3, 4, [lock $Y_3$ on peer], [$T_3 = T + Delta$]),
       ("note", 4, [adapt $z_3 = tilde(z)_3 + y_3$]),
       ("msg", 4, 3, [publish $z_3$], [claims $B_2$'s lock]),
-      ("note", 3, [$s_2 = s_3 xor delta_2$; rebuild $y_2$]),
+      ("note", 3, [$s_2 = s_3 xor delta_2$, rebuild $y_2$]),
       ("msg", 3, 2, [publish $z_2$ on EVM], [claims $B_1$'s lock]),
       ("msg", 2, 1, [publish $z_1$ on Spine], [claims $B_0$'s lock]),
       ("msg", 1, 0, [publish $z_0$ on Solana], [claims Alice's lock]),
@@ -209,17 +392,17 @@ With the primitive in hand, a route runs in two sweeps (@fig-ch10-ladder). The f
   ),
   kind: image,
   supplement: [Figure],
-  caption: [Forward locking and backward extraction on the four-hop route. Each router verifies the hop-link proof before pre-signing its outbound lock; timeouts decrease by one $Delta$ per hop toward Dave. In the backward sweep each published signature reveals $y_(k+1)$ to router $B_k$, which rebuilds $y_k$ from $(delta_k, rho_k)$ and claims one chain upstream.],
+  caption: [The four-hop protocol in the model. Each router needs its retained pre-signature and private payload to turn the downstream publication into an upstream claim. Timeouts decrease by $Delta$ per hop toward Dave.],
 ) <fig-ch10-ladder>
 
 === Timelocks and griefing bonds
 
-Timelocks must decrease toward the receiver, or a router could be forced to pay downstream after its upstream claim has expired. `PtlcEscrowTerms.check_monotonic_against_outbound` requires `inbound.timelock_expiry_slot >= outbound.timelock_expiry_slot + min_timelock_delta_slots`, and the router sets hop $k$'s expiry to $T + (H - k) Delta$. Slots on different networks tick at different rates, so a second check converts each expiry to UTC through a per-network `PtlcNetworkClockSpec` (genesis timestamp, conservative slot duration, clock-skew margin) and demands the inbound deadline exceed the outbound one by both skew margins plus a safety delta.
+A router needs time to observe a downstream claim and submit the upstream one. The session checks that each inbound expiry slot exceeds the outbound slot by at least the required delta. Comparing raw slots across networks with different clocks is insufficient. The separate UTC check in `PtlcEscrowTerms` uses genesis, slot duration, skew margins and a safety delta. A deployment must supply defensible clock bounds and allow for observation and inclusion delays.
 
-Timelocks alone leave a *free American option* on cross-asset hops: a sender can lock, watch the exchange rate for the whole timeout, and let the hop expire if the rate moves against them, tying up the router's liquidity at no cost. Every hop therefore carries symmetric bonds, each at least `min_grief_bond_bps` of the principal. On settlement both bonds return to their owners. On timeout the principal and fee go back upstream and the sender's griefing bond goes to the downstream liquidity provider. If a router accepts a verified hop link and inbound lock and then defaults, its liveness bond goes upstream. Each terminal payout checks with overflow-safe `u128` arithmetic that the two sides sum exactly to the collateral locked.
+A sender could otherwise tie up liquidity while watching the exchange rate and walk away if it moves adversely. Symmetric bonds put a price on that choice. At settlement each bond returns to its owner. At timeout principal and fee go upstream, and both bonds go downstream. A counterparty default sends all collateral upstream. These payout rules require an external way to establish default. Each terminal payout checks the sum with overflow-checked 128-bit arithmetic.
 
-#example-box("A four-hop value crawl from Solana to a peer cohort")[
-  Alice sells `1,000,000` base units of her source asset. `find_best_intersecting_pool_path` returns three pool steps, so the route has $3 + 1 = 4$ PTLC hops. Take base expiry $T = "10,000"$ normalized slots, $Delta = 600$, and a bond floor of `50` basis points, so each bond is $ceil("principal" dot 50 slash 10000)$.
+#example-box("Four local escrows with staggered deadlines")[
+  Assume three pool steps, zero explicit fee on each lock, base expiry $T = "10,000"$ normalized slots, $Delta = 600$ and two bonds per lock, each rounded up from 50 basis points of its principal.
 
   #manual-table(
     (28pt, 66pt, 70pt, 60pt, 44pt, 1fr),
@@ -230,133 +413,38 @@ Timelocks alone leave a *free American option* on cross-asset hops: a sender can
     [3], [`local-peer`], [$B_2$ (pool 2)], [`997,300`], [`4,987`], [$"10,600"$],
   )
 
-  Each adjacent pair satisfies the monotonicity check with equality, for example $"12,400" >= "11,800" + 600$. Every witness has 3500 coordinates bounded by $2^(17)$, the same at hop 3 as at hop 0. When hop 0 settles, router $B_0$ receives Alice's `1,000,000` plus its own returned liveness bond `5,000`, and Alice recovers her griefing bond `5,000`. Had hop 3 timed out unclaimed, $B_2$ would recover `997,300` and Dave's side would collect $B_2$'s griefing bond `4,987` together with his own returned bond. Either way the two payout columns sum to $"997,300" + 2 dot "4,987" = "1,007,274"$, the collateral locked on that hop. Dave finally receives `997,300` units as power-of-two bucketed shielded notes in the peer cohort's pool.
+  The first pair satisfies $"12,400" = "11,800" + 600$. On settlement of hop 0, router $B_0$ receives 1,005,000 units including its returned bond and Alice recovers 5,000. On a timeout at hop 3, $B_2$ recovers 997,300 and Dave's side receives 9,974. These total 1,007,274, exactly the last hop's locked collateral. Conservation is checked in each lock's own units.
 ]
 
-=== Crash-safe three-phase settlement
+=== The coordinator's local commit
 
-A router that crashes after adapting hop 2 but before recording that it did would wake up with an inconsistent view: one escrow marked settled, the next still locked, and possibly no record of the extracted key. `execute_ptlc_path_backward` avoids partial states by never mutating escrow state until every hop has been computed and checked.
+`setup_unbounded_ptlc_path_with_rng` receives every payer secret key in one process. Its output session contains the final witness and hop material. `execute_ptlc_path_backward` works on that session in three phases.
 
-#pseudocode("Three-phase backward settlement")[
-  \/\/ Phase 1: preflight, no mutation\
-  for k in 0..H:\
-  #h(1.2em);require hops[k].state == Locked\
-  #h(1.2em);validate escrow terms; check monotone timelock vs. hop k+1\
-  #h(1.2em);verify\_presignature(hops[k])\
-  #h(1.2em);if k < H-1: require onion (delta\_k, rho\_k) and verify hop-link proof\
-  \
-  \/\/ Phase 2: stage every adaptation in a buffer\
-  z\_last = adapt(presig[H-1], y\_final); require verify(z\_last)\
-  s = recover\_key32(extract(presig[H-1], z\_last))\
-  for k in (0..H-1).rev():\
-  #h(1.2em);s\_k = s xor delta\_k\
-  #h(1.2em);y\_k = embed(s\_k; expand(rho\_k))\
-  #h(1.2em);require A\_full \* y\_k == Y\_k          \/\/ else Module-SIS violation\
-  #h(1.2em);z\_k = adapt(presig[k], y\_k); require verify(z\_k)\
-  #h(1.2em);require recover\_key32(extract(presig[k], z\_k)) == s\_k\
-  #h(1.2em);stage (k, z\_k, s\_k, settle\_payouts(k)); require payouts conserve\
-  #h(1.2em);s = s\_k\
-  \
-  \/\/ Phase 3: infallible commit\
-  for each staged record: hops[k].state = Settled(z\_k, s\_k, payouts)
-]
++ Check every lock, term, slot ordering, pre-signature and required context-bound hop proof.
++ Adapt and verify the final signature. Work backward, checking each rebuilt statement and recovered key. Stage the signatures, keys and conserving payouts in a buffer.
++ After all checks pass, install the staged results in the local hop states.
 
-Any failure in Phase 1 or Phase 2 returns an error with every escrow still `Locked`, so a restart can rerun the whole procedure. The escrow lifecycle has four states, `Locked`, `Settled`, `TimedOutAndCompensated` and `CounterpartyDefaultSlashed`, and every transition out of `Locked` carries a conserving payout record.
+An error during the first two phases leaves the input hop states unchanged. Distributed execution still needs independent key custody, durable recovery after publication, enforceable locks on each host and delivery before the deadlines. The local commit cannot roll back a signature already accepted by a remote chain.
 
-== Timeouts across chains that cannot see each other
+=== Clearing cycles
 
-The PTLC protects routers inside one payment. A different hazard arises for cross-chain *intents*, where a maker escrows funds on an origin chain and any solver may fill on a target chain, later claiming the origin escrow through a fill record relayed and finalized via the Spine. The target chain cannot read the origin escrow's status, and the origin chain cannot see target fills until they are relayed.
+Three makers might respectively sell $a$ for $b$, $b$ for $c$ and $c$ for $a$. `detect_and_clear_conservation_cycles` searches the intent graph for directed simple cycles. A necessary condition for positive flows is that the product of minimum buys does not exceed the product of sells. Multiply the per-leg inequalities
+$ f_(j+1) dot "sell"_j >= f_j dot "minBuy"_j $
+around the ring and cancel the positive flows to see why. Integer rounding and capacity still matter. The coordinator checks the chosen flows and can exercise a closed PTLC ring with `settle_conservation_cycle_with_ptlc_ring`. Finding a cycle alone transfers no funds.
 
-The Lean model `InterchainConservation.lean` makes the sound rules explicit. A target fill is admitted only while the target clock reads at most `expiry`, with a unique `fillKey`; it inspects nothing on the origin chain. An origin settlement needs a finalized fill record with matching intent, target chain and fill key and `fillTimestamp <= expiry`. A maker refund is possible only once the origin clock exceeds `expiry + gracePeriod` and no fill for that intent is known.
+=== Releasing an inner product
 
-Even those rules fail if the refund completes in one step. Take `expiry = 1000`, `gracePeriod = 600`. A solver fills on the target chain at target time `900`, well before expiry, but the Spine relay is slow. At origin time `1601 > 1600` the origin chain has seen no finalized fill, so a one-step refund pays the maker. When the fill record finally arrives the escrow is already empty, and the honest solver has delivered `buyDelivered` units for nothing. The Lean file proves this exact trace reachable.
-
-The repair splits the refund into a request and a finalization, with a challenge window between them (@fig-ch10-refund-sm). Phase 1, `requestOriginRefund`, moves an open escrow to `refundRequested(deadline)` with `deadline = originClock + challengeWindow`, releasing nothing. Origin settlement accepts both `open` and `refundRequested`, so a fill relayed during the window preempts the refund and pays the solver. Phase 2, `finalizeOriginRefund`, completes only after the origin clock passes the deadline and only if the status is still `refundRequested` with no finalized fill. `async_2phase_refund_challenge_blocks_inflight_race` proves that, from any open escrow with a pre-expiry target fill, early finalization is refused at every clock up to the deadline, the relayed fill settles to the solver, and finalization is then refused at every later clock. The challenge window must exceed the worst-case relay latency, which is an operational parameter and the only timing assumption in the protocol.
-
-#figure(
-  diagram(
-    spacing: (44pt, 30pt),
-    node-stroke: 0.7pt + luma(60),
-    edge-stroke: 0.8pt + rgb("#1f4e78"),
-    node((0, 0), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 106pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`open`*\
-      #text(size: 7.2pt)[origin escrow locked;\ maker funds held]
-    ],
-    node((1, 0), fill: rgb("#fdf8f2"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`refundRequested(dl)`*\
-      #text(size: 7.2pt)[challenge window open;\ nothing released]
-    ],
-    node((2, 0), fill: rgb("#f6f2fa"), inset: 6pt, corner-radius: 4pt, width: 108pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`refundedToMaker`*\
-      #text(size: 7.2pt)[terminal]
-    ],
-    node((0, 1), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 112pt, stroke: (paint: luma(90), thickness: 0.7pt, dash: "dashed"))[
-      #set par(justify: false, leading: 0.42em)
-      *Target-chain fill*\
-      #text(size: 7.2pt)[admitted iff target clock\ $<=$ `expiry`; unique key]
-    ],
-    node((1, 1), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 118pt)[
-      #set par(justify: false, leading: 0.42em)
-      *`settledToSolver`*\
-      #text(size: 7.2pt)[terminal; solver paid\ on origin chain]
-    ],
-    node((2, 1), fill: rgb("#fcf6f6"), inset: 6pt, corner-radius: 4pt, width: 108pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Refused (`none`)*\
-      #text(size: 7.2pt)[early or late\ finalization]
-    ],
-    edge((0, 0), (1, 0), "->", label: text(size: 6.8pt)[request], label-side: left),
-    edge((1, 0), (2, 0), "->", label: text(size: 6.8pt)[finalize], label-side: left),
-    edge((0, 1), (1, 1), "->", stroke: (paint: rgb("#2f6b3c"), thickness: 0.8pt, dash: "dashed"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[relay], label-side: right),
-    edge((0, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[settle], label-pos: 0.35, label-side: right),
-    edge((1, 0), (1, 1), "->", stroke: 0.8pt + rgb("#2f6b3c"), label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[preempt], label-side: left),
-    edge((1, 0), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[early], label-pos: 0.6, label-side: left),
-    edge((1, 1), (2, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[later], label-side: right),
-  ),
-  kind: image,
-  supplement: [Figure],
-  caption: [Two-phase origin refund for chains that cannot observe each other. A request is allowed once the origin clock exceeds `expiry + gracePeriod` with no finalized fill, and it opens a challenge window ending at deadline `dl` without releasing funds. A pre-expiry target fill relayed during the window preempts the request and pays the solver. Finalization requires the origin clock to pass `dl` with still no fill, and is refused before `dl` and at every clock after settlement.],
-) <fig-ch10-refund-sm>
-
-The synchronous model in the same file states the global accounting. `multichain_value_conserved` holds for any finite list of distinct chains, any asset, and any trace of deposits, private spends, flash fills, escrows, target fills, Spine settlements, outbox payouts, refunds and clock advances: each chain's note liability plus its open escrows equals its reserve, the Spine treasury covers its outbox liability, and
-$ "totalChainReserves" + "spineTreasury" + "totalWithdrawn" = "totalDeposited". $
-A second theorem shows that no reachable state contains both a refunded escrow and a fill for the same intent, and that once either exists the other operation returns `none`.
-
-== Netting cycles before routing
-
-Many intents need no route at all. If one maker sells asset $a$ on Solana for asset $b$ on the EVM vault, a second sells $b$ on the EVM vault for $c$ on the Spine, and a third sells $c$ on the Spine for $a$ on Solana, the three can clear against each other without touching any pool. `detect_and_clear_conservation_cycles` searches the intent graph for directed simple cycles of length $K >= 2$ and accepts one only when the product of minimum buy amounts does not exceed the product of sell amounts, compared exactly in big-integer arithmetic. It then computes the largest integer flows $f_j$ with $f_(j+1) dot "sell"_j >= f_j dot "minBuy"_j$ around the cycle and settles them over a closed $K$-hop PTLC ring, so the same atomicity and unlinkability hold. The coordinator runs this netting first, routes only residual amounts through crawls like the one above, refunds sub-bucket dust inside the source pool, and finally audits that every network's native balances are conserved with zero wrapped IOUs minted.
-
-== Zero-round inner-product release
-
-The same ring supports a companion primitive used when a payment releases a *function* of private data rather than a key. `RLWE-IPFE` is an Agrawal–Libert–Stehlé inner-product functional encryption over `Ring71`: a vector $x in [-B_x, B_x]^d$ is encrypted once, and the holder of a functional key for $w$ computes $chevron.l w, x chevron.r$ with no interaction by rounding a noisy inner product on a grid of step $Delta = floor(q slash (2 d B_x B_w + 2))$. `shipped_ipfe_profiles_noise_valid` checks every exact-recovery inequality for the shipped profiles: `Standard128` at module rank `43` with $d in {256, 1024}$ and $B_x = B_w = 128$, and `Everyday80` at rank `31` with $d = 256$ and $B_x = B_w = 256$, all with smudging bound `32768`. Issuing $d$ linearly independent keys would reconstruct $x$ outright by solving a linear system, so a `QuerySubspaceGuard` tracks exact rational row-echelon bases of issued queries and refuses any key whose span would reach the full rank or a protected direction.
+A related Ring71 experiment asks what a payment may reveal. With inner-product functional encryption, a functional key for $w$ lets its holder recover $chevron.l w, x chevron.r$ from an encrypted $x$ by rounding on a grid of step $Delta = floor(q slash (2 d B_x B_w + 2))$. Here $d$ is the dimension and $B_x, B_w$ bound the two vectors' coordinates. `shipped_ipfe_profiles_noise_valid` checks the modeled recovery bounds. Issuing $d$ independent queries permits recovery of the entire vector by solving a linear system. The `QuerySubspaceGuard` tracks the rational span of issued queries and refuses a full-rank span or a protected direction.
 
 #spec-card(
-  "Unbounded-hop Ring71 PQ-PTLC",
-  tag: "pq_ptlc / PqAdaptorParams(Standard128) / B_y = 2^17",
-  purpose: [Route an atomic post-quantum payment across arbitrarily many networks, with per-hop witness norm independent of path length and settled transcripts distributed exactly like unrelated payments.],
-  inputs: [Per-hop `PtlcHopDescriptor` (network label, payer key, payment message, `PtlcEscrowTerms`); onion payloads `PtlcOnionHopPayload { delta_k, rho_k }` (32 B each); `PtlcHopLinkCrs` derived from `PqAdaptorParams`.],
-  outputs: [`PtlcPathSession` of `PtlcHopLock`s, then `PtlcPathSettlementReport` with per-hop adapted signatures, recovered 32-byte keys, conserving payouts, and maximum witness norm $<= 2^(17)$.],
-  law: [(1) `ptlc_unbounded_hop_norm_const`; (2) `ptlc_signed_bit_decomp_exact`, `ptlc_tail_bit_decomp_exact`, `ptlc_affine_hop_link_eq`; (3) `ptlc_atomic_extract_or_msis` and its verified-proof corollary; (4) `ptlc_post_settlement_prhl_zero_loss_256` (loss `0`).],
-  refusals: [Hop-link proof failure or context mismatch; witness above $2^(17)$; non-monotone slot or UTC timelocks; bonds below `min_grief_bond_bps`; any hop not `Locked` at settlement; rebuilt $y_k$ not matching $Y_k$; recovered key mismatch; non-conserving payout.],
-  proof: [Dsig/Crypto/PqPtlcUnboundedHops.lean · Dsig/Crypto/RlweIpfeAndPqAdaptor.lean · dsig-dark-coord/src/pq\_ptlc.rs, pq\_adaptor\_sig.rs],
+  "Ring71 PTLC research interface",
+  tag: "pq_ptlc / Standard128",
+  purpose: [Exercise multi-hop adaptation with a path-independent witness bound.],
+  inputs: [One descriptor and payer key per hop, adaptor parameters, hop-link proof parameters and fresh randomness.],
+  outputs: [A local path session and a settlement report with adapted signatures, extracted keys and conserving payouts. Treat this material as private.],
+  law: [Each embedded witness has infinity norm at most $2^17$. Extraction is conditional on the link equations and signature checks. The zero-loss comparison concerns the modeled pair of witnesses.],
+  refusals: [Mismatched keys, invalid terms or slot ordering, absent proof, wrong context, failed reconstruction or nonconserving payout.],
+  proof: [`PqPtlcUnboundedHops.lean`, `RlweIpfeAndPqAdaptor.lean`, `dsig-dark-coord/src/pq_ptlc.rs`],
 )
 
-#spec-card(
-  "Interchain conservation and two-phase refund",
-  tag: "stepInterchain / AsyncCrossChainState",
-  purpose: [Keep value conserved across $C$ chains plus the Layerless Spine and make target fills and origin refunds mutually exclusive, including when chains observe each other only through delayed relays.],
-  inputs: [`CrossChainEscrow` (`expiry`, `gracePeriod`, `fillKey`), `TargetFillRecord`, `challengeWindow`, independent origin and target clocks, Spine tips with validity proofs.],
-  outputs: [Escrow status in `open`, `refundRequested(dl)`, `settledToSolver`, or `refundedToMaker`; finalized tip roots; per-domain balance sheets.],
-  law: [(1) `multichain_value_conserved`; (2) target fill and origin refund never coexist for one intent; (3) `async_2phase_refund_challenge_blocks_inflight_race`; (4) `pessimistic_domain_balance_sheet_conserved` and `upfront_verified_settlement_zero_window_and_domain_isolated`.],
-  refusals: [Target fill after `expiry` or on the wrong chain; settlement claim with wrong key, chain, or late timestamp; refund request before `expiry + gracePeriod`; finalization before the deadline or after settlement; zero tip root, zero statements root, or missing proof; domain payout above its net deposit.],
-  proof: [Dreggference/InterchainConservation.lean],
-)
-
-#counterexample-box(
-  "Interchain designs that fail",
-  [Additive lattice telescoping exceeds any finite norm ceiling $B_"max"$ after $floor(B_"max" slash B) + 1$ hops. Two-valued sign encodings become binary LWE after one public shift and one public scalar multiplication modulo $p_(61)$. Sign-only flips keep $|y_k [i]| = |y_(k+1)[i]|$, giving a distinguisher gap of $4 B (B - 1)$ on a coin space of size $4 B^2$. An untightened adaptor box leaks the sign of the witness at its boundary. A one-step origin refund at clock `1601` coexists with an in-flight target fill made at `900` against `expiry = 1000`, `gracePeriod = 600`. A zero tip root or a missing validity proof is refused before it can repeat the Nomad failure. Each is a closed Lean statement in the files below.],
-  src: "Dsig/Crypto/PqPtlcUnboundedHops.lean · Dsig/Crypto/RlweIpfeAndPqAdaptor.lean · Dreggference/InterchainConservation.lean",
-)
+Return to Alice and Dave. Before releasing the maker's funds, identify the exact order and the authority for the winning fact. Before reporting a refund, find the account that actually received it. Before telling Dave he can spend, recover the note and check his remaining right. Each question can have a different answer after a process disappears.

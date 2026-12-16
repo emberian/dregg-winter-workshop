@@ -2,7 +2,7 @@
 // Modeled on the seL4 Reference Manual, Project Oberon, and Isabelle/HOL manuals:
 // single-column technical manual layout, plain lucid prose, structured reference cards.
 
-#let manual-version = "Second Edition (December 2026)"
+#let manual-version = "Revised edition · December 2026"
 
 #let in-appendix = state("in-appendix", false)
 
@@ -30,7 +30,7 @@
           columns: (auto, 1fr),
           column-gutter: 18pt,
           align: (left + bottom, right + bottom),
-          [_DreggOS Architectural Monograph_],
+          [_DreggOS · Architecture and Protocols_],
           emph(ch-title),
         )
         v(-4pt)
@@ -43,6 +43,7 @@
   set par(justify: true, leading: 0.58em, spacing: 0.95em)
   set heading(numbering: "1.1")
   set figure(gap: 8pt)
+  set text(lang: "en")
 
   show heading: set text(hyphenate: false)
   show heading: set par(justify: false)
@@ -120,7 +121,8 @@
       (bottom: 0.35pt + luma(215))
     },
     fill: (x, y) => if y == 0 { rgb("#f1f5f9") } else { none },
-    ..cells.pos(),
+    table.header(..cells.pos().slice(0, cols.len())),
+    ..cells.pos().slice(cols.len()),
   ))
 }
 
