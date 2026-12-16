@@ -73,3 +73,21 @@ Reserve loopback ports 28421–28423 and 28500–28600. Use only disposable
 local keypairs and keep the ledger private. The new public extract is
 v1/boundary.json. The harness targets the exact two-stake, one-validator
 schedule above and assumes timely activation, rewards and contiguous slots.
+
+## Independent Lean implementation
+
+On hbox the sibling lean-Solana-client at bd073d9 reproduced its checked-in
+tests/expected/bls.txt exactly, including four-key fast and slow threshold
+cases. [compare_lean.py](compare_lean.py) then fed the same four captured
+fast certificates to its Alpenglow.finalProven and Agave's native verifier.
+All 20 decisions matched. Both accepted the genuine certificates and the
+one-lamport single-rank control, and refused changed slot, shred version and
+block ID. Both received decoded fields and a supplied key. This comparison
+does not exercise parsing, stake provenance, replay or settlement.
+
+In a private Linux scratch directory containing the sibling's bootstrap/leanc,
+lib and rt from that revision, set E to this epoch directory and run
+
+```sh
+SWARM_MEM_MAX=4G swarm-build python3 -B "$E/compare_lean.py" "$E/boundary.json" "$E/../../agave/target/debug/frozen-cert"
+```
