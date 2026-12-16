@@ -39,8 +39,11 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
     const proof=await vault.proveEvm({asset:new Uint8Array(32),poolScope:s.poolScope,root:s.root,
       inputs:s.paths.map((path,i)=>({index:i,path,note:{amount:100n,ownerRoot,salt:new Uint8Array(24).fill(i+1)}})),
       outputs,withdrawal:0n,recipient:new Uint8Array(20),memoHash:keccak_256(memo)},schedule,true);
+    const proofMs=performance.now()-start;
+    const stats=await vault.stats();
+    if (vault.prover.mode === "mt" && !stats.threadHighWater) throw new Error("No prover worker ran");
     return {statement:bytesToHex(proof.statement),proof:bytesToHex(proof.proofBytes),memo:bytesToHex(memo),
-      memoMs,proofMs:performance.now()-start,walletMemoryBytes:(await vault.stats()).memoryBytes};
+      memoMs,proofMs,walletMemoryBytes:stats.memoryBytes,threads:vault.prover.threads,workerHighWater:stats.threadHighWater};
   },{address:vault,descriptor,schedule});
   await source.page.context().close();
   source=null;
@@ -194,7 +197,7 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
   assert.equal(await balance(vault),0n);
   const transfer=wireCost(tx,gas(receipt));
   console.log(JSON.stringify({deliverySettled:true,rate:rows.rate,salted:!!rows.salted,proofBytes:packet.proof.length/2,independentGasAccounts:true,invoiceRetained:false,memoBytes:packet.memo.length/2,
-    memoMs:packet.memoMs,proofMs:packet.proofMs,walletMemoryBytes:packet.walletMemoryBytes,transfer,publication:gas(pub),exits,
+    threads:packet.threads,workerHighWater:packet.workerHighWater,memoMs:packet.memoMs,proofMs:packet.proofMs,walletMemoryBytes:packet.walletMemoryBytes,transfer,publication:gas(pub),exits,
     throughRecipientExit:transfer.gas+gas(pub)+exits[0].wire.gas+exits[0].publication,
     throughAllExits:transfer.gas+gas(pub)+exits.reduce((n,e)=>n+e.wire.gas+e.publication,0),emptyReserves:true}));
 }

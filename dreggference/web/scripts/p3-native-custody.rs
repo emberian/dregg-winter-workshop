@@ -20,7 +20,13 @@ impl WasmPool5Vault {
             }
         }
         let proof = crate::p3_native::prove(&trace, &public, entropy)
-            .map_err(|_| "Direct Plonky3 generation failed")?;
+            .map_err(|error| {
+                if error.starts_with("mask rank check refused this packet:") {
+                    "Local disclosure check declined this proof"
+                } else {
+                    "Direct Plonky3 generation failed"
+                }
+            })?;
         if proof.is_empty() {
             return Err("Empty direct proof".into());
         }

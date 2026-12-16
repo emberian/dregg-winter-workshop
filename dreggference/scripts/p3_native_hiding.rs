@@ -48,9 +48,11 @@ fn reduce(m: &mut [Vec<K>]) -> Vec<usize> {
             continue;
         };
         m.swap(k, sel);
-        let inv = m[k][h].invert_or_zero();
-        for x in &mut m[k][h..] {
-            *x *= inv
+        if m[k][h] != J {
+            let inv = m[k][h].invert_or_zero();
+            for x in &mut m[k][h..] {
+                *x *= inv
+            }
         }
         let col = m[k].clone();
         for (i, r) in m.iter_mut().enumerate() {
@@ -58,8 +60,16 @@ fn reduce(m: &mut [Vec<K>]) -> Vec<usize> {
                 continue;
             }
             let v = r[h];
-            for (a, &b) in r[h..].iter_mut().zip(&col[h..]) {
-                *a += b * v
+            // The first 192 high rows are binary until mixed with field pivots.
+            let pairs = r[h..].iter_mut().zip(&col[h..]);
+            if v == J {
+                for (a, &b) in pairs {
+                    *a += b;
+                }
+            } else {
+                for (a, &b) in pairs {
+                    *a += b * v;
+                }
             }
         }
         pivots.push(h);
@@ -300,9 +310,7 @@ impl WordResponses {
     fn new(d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
         let prefix = (0..=8).map(|i| eq(&v[6..6 + i])).collect();
         let high: Vec<_> = (0..7).map(|i| eq(&v[14..14 + i])).collect();
-        let mut triangles = Vec::with_capacity(64);
-        let mut tails = Vec::with_capacity(64);
-        for q in 0..64 {
+        let response = |q: usize| {
             let mut table = vec![Z; 256];
             let mut tail = [[Z; 2]; 7];
             let shift = K::new(1 << q);
@@ -339,9 +347,13 @@ impl WordResponses {
             for k in 0..7 {
                 levels.push(collapse(&levels[k], v[6 + k]))
             }
-            triangles.push(levels);
-            tails.push(tail);
-        }
+            (levels, tail)
+        };
+        #[cfg(p3_cosets)]
+        let answers = dsig_field::par::map_range(64, 1, response).into_iter();
+        #[cfg(not(p3_cosets))]
+        let answers = (0..64).map(response);
+        let (triangles, tails) = answers.unzip();
         Self {
             triangles,
             tails,
@@ -456,10 +468,11 @@ fn filtered(
     if piv.len() != 3 {
         return Err(Error::FirstFold);
     }
-    let mut out = Vec::with_capacity(9216);
+
     let prefix: Vec<_> = (0..7).map(|i| eq(&v[..i])).collect();
     let words = WordResponses::new(d, ws, v, &prefix[6]);
-    for b in 0..16 {
+    let block = |b: usize| -> Result<Vec<Col>, Error> {
+        let mut out = Vec::with_capacity(9 * 64);
         let raw = make_rows(sparse, d, v, b, &prefix, &words)?;
         let off = 4;
         for i in 0..12 {
@@ -478,6 +491,15 @@ fn filtered(
                 out.push(r);
             }
         }
+        Ok(out)
+    };
+    #[cfg(p3_cosets)]
+    let blocks = dsig_field::par::map_range(16, 1, block).into_iter();
+    #[cfg(not(p3_cosets))]
+    let blocks = (0..16).map(block);
+    let mut out = Vec::with_capacity(9216);
+    for part in blocks {
+        out.extend(part?);
     }
     Ok(out)
 }
@@ -543,24 +565,38 @@ fn test_extra(
     depth: usize,
 ) -> Result<(), Error> {
     let n = 1usize << depth;
-    let mut table = vec![O; n];
-    table[..d.len()].copy_from_slice(d);
-    let mut x = vec![O; n];
-    for i in 1..n {
-        x[i] = x[i & (i - 1)] + K::cantor_basis(i.trailing_zeros() as usize);
-    }
-    for k in (0..depth).rev() {
-        let step = 1usize << k;
-        for j in (0..n).step_by(step * 2) {
-            let r = x[j >> k];
-            for i in j..j + step {
-                let b = table[i + step];
-                table[i] += b * r;
-                let a = table[i];
-                table[i + step] += a;
+    #[cfg(p3_cosets)]
+    let mut table = {
+        use p3_binary_dft::{AdditiveNtt, LchNtt};
+        use p3_matrix::dense::RowMajorMatrix;
+        let message = RowMajorMatrix::new_col(d.to_vec());
+        assert!(d.len().is_power_of_two() && d.len() <= n);
+        LchNtt::<K>::default()
+            .ntt_batch_borrowed(message.as_view(), depth - d.len().ilog2() as usize)
+            .values
+    };
+    #[cfg(not(p3_cosets))]
+    let mut table = {
+        let mut table = vec![O; n];
+        table[..d.len()].copy_from_slice(d);
+        let mut x = vec![O; n];
+        for i in 1..n {
+            x[i] = x[i & (i - 1)] + K::cantor_basis(i.trailing_zeros() as usize);
+        }
+        for k in (0..depth).rev() {
+            let step = 1usize << k;
+            for j in (0..n).step_by(step * 2) {
+                let r = x[j >> k];
+                for i in j..j + step {
+                    let b = table[i + step];
+                    table[i] += b * r;
+                    let a = table[i];
+                    table[i + step] += a;
+                }
             }
         }
-    }
+        table
+    };
     let mut known = vec![false; n];
     for i in indices[..count]
         .iter()

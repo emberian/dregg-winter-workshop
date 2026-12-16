@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 PIN = "0d803737b681774186cd283b1fd2d8e493655c82"
@@ -49,7 +50,11 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--p3", type=Path, default=Path.home() / "src/Plonky3")
     cli.add_argument("--work", type=Path, required=True)
+    cli.add_argument("--cosets", action="store_true", help="Build the S03 opening-only RS adapter from a private copy of the pinned source")
+    cli.add_argument("--threads", action="store_true", help="Use the shared-memory WASI browser wallet")
     args = cli.parse_args()
+    if args.threads and not args.cosets:
+        cli.error("--threads requires --cosets")
     p3 = args.p3.resolve(strict=True)
     work = args.work.resolve()
     if (p3 / ".git").exists():
@@ -61,9 +66,20 @@ if __name__ == "__main__":
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
         cli.error("--work must be empty, reuse its target directly on subsequent runs")
-    (work / "src").mkdir()
-    (work / "src/lib.rs").write_text("#![no_std]\n")
-    path = work / "Cargo.toml"
+    if args.cosets:
+        source = work / "Plonky3"
+        archive = work / "source.tar"
+        subprocess.run(["git", "archive", PIN, "-o", archive], cwd=p3, check=True)
+        with tarfile.open(archive) as files:
+            files.extractall(source, filter="data")
+        archive.unlink()
+        patch = Path(__file__).with_name("p3-cosets.patch").resolve()
+        subprocess.run(["git", "apply", patch], cwd=source, check=True)
+        p3 = source
+    package = work / "adapter" if args.cosets else work
+    (package / "src").mkdir(parents=True)
+    (package / "src/lib.rs").write_text("#![no_std]\n")
+    path = package / "Cargo.toml"
     path.write_text(manifest(p3))
     env = dict(
         os.environ,
@@ -80,7 +96,7 @@ if __name__ == "__main__":
             "--release",
             "-j2",
             "--target",
-            "wasm32-unknown-unknown",
+            "wasm32-wasip1-threads" if args.threads else "wasm32-unknown-unknown",
             "--manifest-path",
             path,
         ],
@@ -88,4 +104,8 @@ if __name__ == "__main__":
         env=env,
         check=True,
     )
+    if args.cosets:
+        (work / "target/cosets").write_text(PIN + "\n")
+    if args.threads:
+        (work / "target/threads").write_text("2\n")
     print("Browser Plonky3 target", work / "target")

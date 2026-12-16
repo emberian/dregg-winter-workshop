@@ -158,7 +158,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const reopen = async (key, terms = []) => {
     const prf = Array.isArray(key) ? key : Array(32).fill(key);
     const page = await browser.newPage();
-    if (native) await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM);
+    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM) : 1;
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
@@ -171,10 +171,11 @@ async function browserChecks(send, descriptor, deploy, transact) {
       await workloads.selectOption("evm-transfer-" + schedule);
       assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
     }
-    const owner = await page.evaluate(async ({prf, terms, fields}) => {
+    const owner = await page.evaluate(async ({prf, terms, fields, threads}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
-      const vault = await VaultWasm.load({threads:1});
+      const vault = await VaultWasm.load({threads});
+      if (threads === 2 && vault.prover.mode !== "mt") throw new Error("Threaded prover unavailable");
       const { ownerRoot } = await vault.open(new Uint8Array(prf));
       if (!fields) {
         window.fixture = {vault, ownerRoot};
@@ -184,7 +185,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
       const order = {program,genesis,originPool,chainId:31337n,vault:address,targetPool,spineScope,salt};
       window.fixture = {vault, ownerRoot, terms:new Uint8Array(terms), order};
       return bytesToHex(ownerRoot);
-    }, {prf, terms, fields:solanaExit ? null : orderBytes.map(b => [...b])});
+    }, {prf, terms, threads, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
   if (native && rows.delivery && !rows.batch) {
