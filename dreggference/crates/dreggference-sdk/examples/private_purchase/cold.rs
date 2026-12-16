@@ -3,7 +3,7 @@ use super::{escrow, QUOTE};
 use super::verify;
 use std::{fs, path::Path};
 #[path = "../funded_inference/claim.rs"]
-mod codec;
+pub(super) mod codec;
 pub use codec::{parse, provision};
 use codec::{read_opening, write_claim};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -2,6 +2,8 @@
 //! For full/cut with DREGG_MARKET_ROOT, retain a fresh DREGG_EXIT_PIN.
 //! Run earned_exit --withdraw on the same private directory and market.
 //! Keep the caller-supplied head directory protected across participants.
+#[path = "private_purchase/renew.rs"]
+mod renew;
 #[path = "private_purchase/cold.rs"]
 mod cold;
 #[path = "funded_inference/escrow.rs"]
@@ -130,7 +132,14 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected resident, full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+        .ok_or("expected renew DIR, resident, full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if arg == "renew" {
+        let dir = env::args_os().nth(2).ok_or("expected renew DIR")?;
+        if env::args_os().nth(3).is_some() {
+            return Err("expected renew DIR".into());
+        }
+        return renew::run(Path::new(&dir));
+    }
     if arg == "prove" {
         return cold::prove(Path::new(&env::args().nth(2).ok_or("missing directory")?));
     }
