@@ -1,0 +1,28 @@
+/* The two networks share the activity grid and desk palette. */
+#pool-view .ea {
+  .ea-status:not(:empty) {margin-top:18px;color:var(--negative)}
+  .ac-title button:disabled {color:var(--muted)}
+  .ac-tools input {width:min(400px,100% - 86px)}
+  .ea-rows {max-height:650px;overflow:auto}
+  .ea-rows a {color:inherit;font-size:13px}
+  .ea-rows small {font-size:12px;color:var(--muted);font-weight:400}
+  .ea-rows a:hover {background:var(--soft);text-decoration:none}
+  .ea-rows a[aria-current] {box-shadow:inset 3px 0 var(--blue);background:var(--selected)}
+  .ea-rows a[aria-current] strong {color:var(--blue)}
+  .ac-actions {margin-top:10px;gap:8px 14px}
+  .ac-detail>p:first-child {margin-top:0}
+  .ea-lease {display:grid;gap:4px;margin:10px 0}
+  .ea-lease a {display:flex;justify-content:space-between;gap:8px;align-items:center;padding:7px 9px;border-radius:4px;font-size:13px}
+  .ea-lease a[aria-current] {background:var(--selected)}
+  .ea-lease code {font-size:12px}
+  .ea-back {display:none}
+  @media(max-width:1000px) {
+    .ea-back {display:inline-block;margin-top:16px}
+  }
+  @media(max-width:670px) {
+    .ea-rows {max-height:340px}
+    .ac-tools input {width:100%}
+    .ac-detail {padding:15px}
+    dl>div {gap:10px}
+  }
+}
