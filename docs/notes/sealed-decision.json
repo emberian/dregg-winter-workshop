@@ -1,0 +1,123 @@
+{
+  "platform": "Apple M2 Max, Rust 1.99.1, release, LTO off, 8 codegen units, DSIG_THREADS=2, RAYON_NUM_THREADS=2",
+  "scope": "Random synthetic releases and inputs. Three issuances of each identical statement with fresh proof coins. Proving includes witness cloning and serialization, and verification includes decoding. Clear is the average of 512 executions, excluding statement setup and graph compilation.",
+  "measurements": [
+    {
+      "batch": 1,
+      "wires": 43374,
+      "rows": 41838,
+      "committed": 41615,
+      "clear_us": 2.349,
+      "witness_us": 200.5
+    },
+    {
+      "batch": 1,
+      "backend": "Vole",
+      "rep": 0,
+      "bytes": 189292,
+      "prove_ms": 194.2255,
+      "verify_ms": 185.0209
+    },
+    {
+      "batch": 1,
+      "backend": "Vole",
+      "rep": 1,
+      "bytes": 189292,
+      "prove_ms": 205.6479,
+      "verify_ms": 183.7575
+    },
+    {
+      "batch": 1,
+      "backend": "Vole",
+      "rep": 2,
+      "bytes": 189292,
+      "prove_ms": 189.8263,
+      "verify_ms": 194.2725
+    },
+    {
+      "batch": 1,
+      "backend": "Slab",
+      "rep": 0,
+      "bytes": 77304,
+      "prove_ms": 58.9333,
+      "verify_ms": 6.7616
+    },
+    {
+      "batch": 1,
+      "backend": "Slab",
+      "rep": 1,
+      "bytes": 75368,
+      "prove_ms": 40.591,
+      "verify_ms": 6.6746
+    },
+    {
+      "batch": 1,
+      "backend": "Slab",
+      "rep": 2,
+      "bytes": 76392,
+      "prove_ms": 40.8904,
+      "verify_ms": 6.4345
+    },
+    {
+      "batch": 8,
+      "wires": 176752,
+      "rows": 169840,
+      "committed": 169575,
+      "clear_us": 19.965,
+      "witness_us": 694.959
+    },
+    {
+      "batch": 8,
+      "backend": "Vole",
+      "rep": 0,
+      "bytes": 716007,
+      "prove_ms": 812.7738,
+      "verify_ms": 763.4978
+    },
+    {
+      "batch": 8,
+      "backend": "Vole",
+      "rep": 1,
+      "bytes": 716007,
+      "prove_ms": 795.958,
+      "verify_ms": 712.443
+    },
+    {
+      "batch": 8,
+      "backend": "Vole",
+      "rep": 2,
+      "bytes": 716007,
+      "prove_ms": 754.2069,
+      "verify_ms": 723.3617
+    },
+    {
+      "batch": 8,
+      "backend": "Slab",
+      "rep": 0,
+      "bytes": 136648,
+      "prove_ms": 80.5972,
+      "verify_ms": 9.7736
+    },
+    {
+      "batch": 8,
+      "backend": "Slab",
+      "rep": 1,
+      "bytes": 136392,
+      "prove_ms": 60.9182,
+      "verify_ms": 9.6414
+    },
+    {
+      "batch": 8,
+      "backend": "Slab",
+      "rep": 2,
+      "bytes": 135656,
+      "prove_ms": 72.3088,
+      "verify_ms": 9.9173
+    }
+  ],
+  "controls": [
+    "differential_states=512 tie=true zero_threshold=true invalid_trit_rejected=true",
+    "output_only_classes=[(1, 2), (2, 4), (4, 10), (8, 26), (16, 65), (32, 128), (64, 192)] all_256_different_by_query=72",
+    "PASS all_state_equal_winners=256 distinct_score_vectors=256 fresh_proofs=true altered_pin_input_job_winner_proof_rejected=true"
+  ]
+}
