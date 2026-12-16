@@ -5,7 +5,7 @@ import { offerPath, report, serviceSite, type ServicePins } from "../inference-o
 const chunkSize = 65536;
 const timeout = () => new Error("The encrypted worker did not respond in time.");
 
-function delay(ms: number, signal: AbortSignal) {
+export function delay(ms: number, signal: AbortSignal) {
   return new Promise<void>((resolve, reject) => {
     signal.throwIfAborted();
     const id = setTimeout(() => {
@@ -21,15 +21,27 @@ function delay(ms: number, signal: AbortSignal) {
 }
 
 // Never use a user-supplied API override or a URL from an offer for paid work.
-export async function waitForOffer(continuing: boolean, signal: AbortSignal, service: ServicePins = pins) {
-  const minutes = "chain_id" in service ? 15 : 10;
+export async function waitForOffer(
+  continuing: boolean, signal: AbortSignal, service: ServicePins = pins, onWait?: () => Promise<void>,
+) {
+  const minutes = "chain_id" in service ? 60 : 10;
   const deadline = Date.now() + minutes * 60_000;
+  let interval = 5000;
   do {
+    await onWait?.();
     const response = await fetch(serviceSite + offerPath(service), {
       cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
       signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    });
-    if (!response.ok || !response.body) throw new Error("Worker offer unavailable.");
+    }).catch(() => undefined);
+    signal.throwIfAborted();
+    if (continuing && "chain_id" in service &&
+        (!response || response.status === 429 || response.status === 408 || response.status >= 500)) {
+      await response?.body?.cancel().catch(() => {});
+      await delay(interval, signal);
+      interval = Math.min(interval * 2, 30_000);
+      continue;
+    }
+    if (!response?.ok || !response.body) throw new Error("Worker offer unavailable.");
     const reader = response.body.getReader();
     const bytes = new Uint8Array(16384);
     let length = 0;
@@ -45,11 +57,12 @@ export async function waitForOffer(continuing: boolean, signal: AbortSignal, ser
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
     const status = report(data, service);
-    if (Date.now() >= deadline) break;
     if (status.offer) return status.offer;
+    if (Date.now() >= deadline) break;
     if (!continuing || !["busy", "settlement_pending", "sponsor_waiting", "offline"].includes(status.state))
       throw new Error(status.detail);
-    await delay(5000, signal);
+    await delay(interval, signal);
+    if ("chain_id" in service) interval = Math.min(interval * 2, 20_000);
   } while (Date.now() < deadline);
   throw new Error("No new worker lease became available within " + minutes + " minutes.");
 }
