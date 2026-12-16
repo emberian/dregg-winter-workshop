@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE svg
+  PUBLIC '-//W3C//DTD SVG 1.0//EN'
+  'http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd'>
+<svg width="462" height="112" preserveAspectRatio="xMinYMin meet" viewBox="0 0 462 112" xmlns="http://www.w3.org/2000/svg" version="1.0" fill-rule="evenodd" xmlns:xlink="http://www.w3.org/1999/xlink">
+	<title>...</title>
+	<desc>...</desc>
+	<clipPath id="clip">
+		<rect x="0" y="0" width="462" height="112"/>
+	</clipPath>
+	<g id="group" transform="scale(1,-1) translate(0,-112)" style="clip-path: url(#clip)">
+		<g transform="">
+			<rect x="3" y="75" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(91%,93%,93%); fill-rule: evenodd;"/>
+			<text x="16.664" y="83" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,166) scale(1,-1)">a</text>
+			<rect x="39" y="75" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(83%,89%,90%); fill-rule: evenodd;"/>
+			<text x="52.334" y="83" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,166) scale(1,-1)">b</text>
+			<rect x="75" y="75" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(73%,83%,84%); fill-rule: evenodd;"/>
+			<text x="88.664" y="83" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,166) scale(1,-1)">c</text>
+			<rect x="111" y="75" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(56%,74%,76%); fill-rule: evenodd;"/>
+			<text x="124.334" y="83" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,166) scale(1,-1)">d</text>
+			<rect x="3" y="49" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(83%,89%,90%); fill-rule: evenodd;"/>
+			<text x="16.334" y="57" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,114) scale(1,-1)">b</text>
+			<rect x="39" y="49" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(73%,83%,84%); fill-rule: evenodd;"/>
+			<text x="52.664" y="57" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,114) scale(1,-1)">c</text>
+			<rect x="75" y="49" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(56%,74%,76%); fill-rule: evenodd;"/>
+			<text x="88.334" y="57" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,114) scale(1,-1)">d</text>
+			<rect x="111" y="49" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(46%,67%,70%); fill-rule: evenodd;"/>
+			<text x="124.664" y="57" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,114) scale(1,-1)">e</text>
+			<rect x="3" y="23" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(73%,83%,84%); fill-rule: evenodd;"/>
+			<text x="16.664" y="31" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,62) scale(1,-1)">c</text>
+			<rect x="39" y="23" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(56%,74%,76%); fill-rule: evenodd;"/>
+			<text x="52.334" y="31" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,62) scale(1,-1)">d</text>
+			<rect x="75" y="23" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(46%,67%,70%); fill-rule: evenodd;"/>
+			<text x="88.664" y="31" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,62) scale(1,-1)">e</text>
+			<rect x="111" y="23" width="34" height="24" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(34%,59%,62%); fill-rule: evenodd;"/>
+			<text x="126.002" y="31" style="font-family: Libertinus Serif; font-size: 12px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,62) scale(1,-1)">f</text>
+			<text x="12.719000000000001" y="6" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(28%,37%,42%); stroke:none;" transform="translate(0,12) scale(1,-1)">Six independent field elements</text>
+			<path d="M 166,16 L 166,103 Z" style="stroke: rgb(66%,75%,76%); stroke-linecap: butt; stroke-width: 1;"/>
+			<text x="184" y="84" style="font-family: Libertinus Serif; font-size: 11px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,168) scale(1,-1)">b u + c v + d w</text>
+			<path d="M 275,87 L 299,87 Z" style="stroke: rgb(28%,37%,42%); stroke-linecap: butt; stroke-width: 1;"/>
+			<polygon points="299 87, 294 84, 294 90" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(28%,37%,42%); fill-rule: evenodd;"/>
+			<text x="310" y="84" style="font-family: Libertinus Serif; font-size: 10px;fill: rgb(8%,40%,32%); stroke:none;" transform="translate(0,168) scale(1,-1)">3. Solve for b</text>
+			<text x="184" y="58" style="font-family: Libertinus Serif; font-size: 11px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,116) scale(1,-1)">c u + d v + e w</text>
+			<path d="M 275,61 L 299,61 Z" style="stroke: rgb(28%,37%,42%); stroke-linecap: butt; stroke-width: 1;"/>
+			<polygon points="299 61, 294 58, 294 64" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(28%,37%,42%); fill-rule: evenodd;"/>
+			<text x="310" y="58" style="font-family: Libertinus Serif; font-size: 10px;fill: rgb(8%,40%,32%); stroke:none;" transform="translate(0,116) scale(1,-1)">2. Solve for c</text>
+			<text x="184" y="32" style="font-family: Libertinus Serif; font-size: 11px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,64) scale(1,-1)">d u + e v + f w</text>
+			<path d="M 275,35 L 299,35 Z" style="stroke: rgb(28%,37%,42%); stroke-linecap: butt; stroke-width: 1;"/>
+			<polygon points="299 35, 294 32, 294 38" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(28%,37%,42%); fill-rule: evenodd;"/>
+			<text x="310" y="32" style="font-family: Libertinus Serif; font-size: 10px;fill: rgb(8%,40%,32%); stroke:none;" transform="translate(0,64) scale(1,-1)">1. Solve for d</text>
+			<text x="182" y="6" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(28%,37%,42%); stroke:none;" transform="translate(0,12) scale(1,-1)">Fix a, e, f and the output. Read from the bottom up.</text>
+		</g>
+	</g>
+</svg>

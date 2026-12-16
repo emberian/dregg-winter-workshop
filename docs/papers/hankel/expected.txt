@@ -1,0 +1,70 @@
+Checking Dsig/Piop/Core
+Checking Dsig/BinField/Poly
+Checking Dsig/BinField/Algebra
+Checking Dsig/BinField/Quot
+Checking Dsig/BinField/Irred
+Checking Dsig/BinField/GF2
+Checking Dsig/Tactics/StdAxioms
+Checking Dsig/Crypto/SmallWoodField
+Checking Dsig/ConcreteSecurity/Counting
+Checking Dsig/Crypto/SmallWoodHankel
+Checking Dsig/Piop/Twist
+Checking Dsig/Piop/TwistSumcheck
+Checking Dsig/Piop/TwistMultilinear
+Checking Dsig/Piop/TwistNodes
+Checking Dsig/Crypto/SmallWoodDegree
+Checking Dsig/Crypto/SmallWoodTeam
+Checking Dsig/Crypto/SmallWoodExtract
+Checking Dsig/Crypto/SmallWoodRetries
+Checking Dsig/Crypto/SmallWoodSampling
+46 Lean output words matched direct and recursive products
+width=32 rows=33 cols=244 queries=28 dense=225456 structured=67676 challenge_words=276
+width=36 rows=34 cols=219 queries=28 dense=208488 structured=66360 challenge_words=252
+width=64 rows=44 cols=130 queries=34 dense=194480 structured=68748 challenge_words=173
+width=89 rows=51 cols=98 queries=38 dense=189924 structured=72542 challenge_words=148
+width=128 rows=62 cols=73 queries=45 dense=203670 structured=84375 challenge_words=134
+flatten=1 checkpoint_and_input_cells=1596
+flatten=2 checkpoint_and_input_cells=3496
+flatten=4 checkpoint_and_input_cells=7296
+flatten=8 checkpoint_and_input_cells=14896
+bytes=37900 floor=1537000 verification_allowance=1285216
+bytes=41300 floor=1673000 verification_allowance=1230816
+bytes=45000 floor=1821000 verification_allowance=1171616
+bytes=49475 floor=2000000 verification_allowance=1100016
+Binary exhaustive check: fixed errors 4/16 each, adaptive union 16/16
+wallets=1 direct=66360 assisted=57003 extra_bytes=1904
+wallets=2 direct=132720 assisted=91664 extra_bytes=3808
+wallets=4 direct=265440 assisted=160480 extra_bytes=7616
+wallets=8 direct=530880 assisted=297353 extra_bytes=15232
+wallets=16 direct=1061760 assisted=578942 extra_bytes=30464
+wallets=22 direct=1459920 assisted=783872 extra_bytes=41888
+Joint distribution, cancellation, missing answer and replacement controls passed
+gamma_strip b_strip wallets direct_mul direct_xor assisted_mul assisted_xor answer_bytes gamma_setup_xor b_setup_xor
+0 0 1 66360 144158 57003 111318 1904 3822 150
+0 0 2 132720 284494 91664 177003 3808 3822 308
+0 0 4 265440 565166 160480 306855 7616 3822 624
+0 0 8 530880 1126510 297353 564276 15232 3822 1250
+0 0 16 1061760 2249198 578942 1082377 30464 3822 2472
+0 0 22 1459920 3091214 783872 1471431 41888 3822 3424
+219 56 1 22148 437607 29383 295367 1904 30907 657
+219 56 2 44296 844307 50129 507253 3808 30907 2047
+219 56 4 88592 1657707 93139 855151 7616 30907 4094
+219 56 8 177184 3284507 179159 1550947 15232 30907 8188
+219 56 16 354368 6538107 351199 2942539 30464 30907 16376
+219 56 22 487256 8978307 480229 3986233 41888 30907 22517
+219 14 1 22148 437607 29383 271633 1904 30907 452
+219 14 2 44296 844307 51647 383911 3808 30907 904
+219 14 4 88592 1657707 96175 608467 7616 30907 1808
+219 14 8 177184 3284507 185231 1057579 15232 30907 3616
+219 14 16 354368 6538107 363343 1955803 30464 30907 7232
+219 14 22 487256 8978307 496927 2629471 41888 30907 9944
+73 14 1 24864 290600 30256 214344 1904 16116 452
+73 14 2 49728 565084 52520 326622 3808 16116 904
+73 14 4 99456 1114052 97048 551178 7616 16116 1808
+73 14 8 198912 2211988 186104 1000290 15232 16116 3616
+73 14 16 397824 4407860 364216 1898514 30464 16116 7232
+73 14 22 547008 6054764 497800 2572182 41888 16116 9944
+t h b max_attempts minus_log2 direct_mul direct_xor assisted_mul assisted_xor answer_bytes
+28 34 9 1 123.68274 487256 8978307 480229 3986233 41888
+30 35 9 1 132.05469 524040 9940411 516162 4253534 46200
+34 37 10 65536 130.69904 600644 11388541 601182 5014844 55352

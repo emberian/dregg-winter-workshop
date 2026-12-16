@@ -1,5 +1,17 @@
 # Cooperative checks for SmallWood+ degree enforcement
 
+**Follow-up.** The [preprint and standalone checker](../papers/hankel/README.md)
+extend this calculation to adaptive retries, sampling and a faster direct
+algorithm. The 46.3% saving below uses the original recursive split.
+With the [binary CRT schedule](../../dreggference/scripts/hankel_schedule.py)
+at strip widths 219 and 56, the direct count falls to 487,256 products.
+The assisted count is 480,229. XOR savings matter more than product
+savings in this comparison. At the revised 34-query retry parameters
+the assisted route actually uses 538 more products per group. Before
+selecting a route, measure a full receiver including transcript, memory,
+interpolation and data charges, then compare at the same error budget.
+The 28-query example fails the enlarged three-term budget at 22 tables.
+
 **Result.** We can use a random Hankel matrix in the interactive
 degree-test counting argument. A second independent check can delegate
 the product on columns that would already be opened. For the geometry

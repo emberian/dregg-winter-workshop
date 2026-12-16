@@ -10,7 +10,7 @@ mkdir -p "$work/Dsig/Crypto"
 (
   cd dsig-v2/lean
   base="$PWD/.lake/build/lib/lean/Dsig"
-  for name in Tactics/StdAxioms BinField/GF2 Piop/TwistNodes Piop/PiopSoundBus ConcreteSecurity/Counting; do
+  for name in Tactics/StdAxioms BinField/GF2 Piop/TwistNodes ConcreteSecurity/Counting; do
     if [[ ! -f "$base/$name.olean" ]]; then
       echo "Missing warm Lean import Dsig/$name" >&2
       exit 1
@@ -20,7 +20,7 @@ mkdir -p "$work/Dsig/Crypto"
   for dir in "$base"/*; do
     if [[ -d "$dir" && ${dir##*/} != Crypto ]]; then ln -s "$dir" "$work/Dsig/"; fi
   done
-  for name in Hankel Field Degree Team Extract; do
+  for name in Hankel Field Degree Team Extract Retries Sampling; do
     file="Dsig/Crypto/SmallWood$name"
     lean -j1 -DwarningAsError=true -o "$work/$file.olean" "$file.lean"
   done
@@ -29,3 +29,4 @@ mkdir -p "$work/Dsig/Crypto"
   }
 )
 python3 -B dreggference/scripts/exit_smallwood.py --team --vectors "$work/vectors"
+python3 -B dreggference/scripts/hankel_schedule.py
