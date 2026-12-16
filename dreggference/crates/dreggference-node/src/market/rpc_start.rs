@@ -94,6 +94,20 @@ fn opening(
     })
 }
 
+// A buyer killed between checkpoint and Prove leaves no FIN. Negotiate
+// transport silence independently of the application deadline: iroh keeps
+// sending heartbeats while either participant is persisting or proving.
+fn session_options(heartbeat: Duration) -> iroh::endpoint::ConnectOptions {
+    let transport = iroh::endpoint::QuicTransportConfig::builder()
+        .keep_alive_interval(heartbeat)
+        .default_path_keep_alive_interval(heartbeat)
+        .max_idle_timeout(Some(
+            (heartbeat * 5).try_into().expect("short QUIC timeout"),
+        ))
+        .build();
+    iroh::endpoint::ConnectOptions::new().with_transport_config(transport)
+}
+
 pub(super) fn start(
     socket: &Path,
     dir: &Path,
@@ -116,15 +130,20 @@ pub(super) fn start(
     let runtime = peer::runtime()?;
     let endpoint = runtime.block_on(peer::bind(peer::local_addr(dest)?, None, rpc::ALPN))?;
     let result: Result<_> = runtime.block_on(async {
-        let connection = peer::connect(&endpoint, remote, rpc::ALPN)
-            .await
-            .map_err(|e| {
-                if e == peer::INTERRUPTED {
-                    INTERRUPTED.to_owned()
-                } else {
-                    e
-                }
-            })?;
+        let connection = peer::connect_with(
+            &endpoint,
+            remote,
+            rpc::ALPN,
+            session_options(Duration::from_secs(2)),
+        )
+        .await
+        .map_err(|e| {
+            if e == peer::INTERRUPTED {
+                INTERRUPTED.to_owned()
+            } else {
+                e
+            }
+        })?;
         let client = Client::<MarketProtocol>::boxed(connection.clone());
         let identity = receive(client.rpc(rpc::Identify {
             reservation: reservation.to_bytes()?,
@@ -157,6 +176,59 @@ mod tests {
     use super::*;
     use dreggference_node::{paid_service::market_rpc::MarketMessage, receipt_pq::ReceiptPqKey};
     use std::{sync::mpsc, thread};
+
+    #[test]
+    fn heartbeats_preserve_idle_work_but_detect_a_silent_buyer() {
+        // Park a current-thread buyer runtime to simulate abrupt loss without
+        // closing its connection. The operator runs on independent threads.
+        let operator = peer::runtime().unwrap();
+        let buyer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let server = operator
+            .block_on(peer::bind(addr, None, rpc::ALPN))
+            .unwrap();
+        let route = peer::descriptor(&server).unwrap();
+        let incoming = operator.spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            (server, conn)
+        });
+        let (client, conn) = buyer.block_on(async {
+            let client = peer::bind(addr, None, rpc::ALPN).await.unwrap();
+            let conn = peer::connect_with(
+                &client,
+                &route,
+                rpc::ALPN,
+                session_options(Duration::from_millis(200)),
+            )
+            .await
+            .unwrap();
+            // More than one negotiated idle window with no application calls.
+            tokio::time::sleep(Duration::from_millis(1600)).await;
+            let mut tx = conn.open_uni().await.unwrap();
+            tx.write_all(b"alive").await.unwrap();
+            tx.finish().unwrap();
+            tx.stopped().await.unwrap();
+            (client, conn)
+        });
+        operator.block_on(async {
+            let (server, active) = incoming.await.unwrap();
+            let mut rx = active.accept_uni().await.unwrap();
+            assert_eq!(rx.read_to_end(16).await.unwrap(), b"alive");
+            let reason = tokio::time::timeout(Duration::from_secs(6), active.closed())
+                .await
+                .expect("silent buyer retained the operator");
+            assert!(
+                matches!(reason, iroh::endpoint::ConnectionError::TimedOut),
+                "{reason:?}"
+            );
+            server.close().await;
+        });
+        drop(conn);
+        buyer.block_on(client.close());
+    }
 
     #[test]
     fn opening_signature_binds_exact_order_and_connection() -> Result<()> {

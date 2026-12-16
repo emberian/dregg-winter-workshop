@@ -156,7 +156,7 @@ fn buyer_quote(
         return Err("missing auction proceeds".into());
     };
     if (goods.note.asset_id, goods.note.amount) != (fixture::GOODS, 10)
-        || recovered(host, std::slice::from_ref(quote))? != 140
+        || recovered(host, std::slice::from_ref(quote))? != dreggference_sdk::provider_market::workshop::EXPECTED_PROCEEDS
     {
         return Err("unexpected partial fill".into());
     }

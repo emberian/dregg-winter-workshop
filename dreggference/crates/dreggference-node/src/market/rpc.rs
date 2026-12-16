@@ -131,7 +131,7 @@ pub(super) fn listen(
     let mut completed = 0;
     while completed < jobs {
         let (conn, first) = rx.recv().map_err(|_| "operator listener stopped")?;
-        match dispatch(provider, rt, &conn, first) {
+        match dispatch(provider, rt, &conn, first, jobs - completed) {
             Ok(true) => completed += 1,
             Ok(false) => (),
             Err(e) => eprintln!("Operator RPC ended: {e}"),
@@ -139,8 +139,13 @@ pub(super) fn listen(
         let drain = async move {
             let _ = tokio::time::timeout(Duration::from_millis(500), conn.closed()).await;
         };
-        if completed == jobs {
+        let progress = provider.holds.check_jobs(jobs - completed);
+        if completed == jobs || progress.is_err() {
             rt.block_on(drain);
+            if let Err(e) = progress {
+                listener.abort();
+                return Err(e.into());
+            }
         } else {
             rt.spawn(drain);
         }
@@ -148,7 +153,13 @@ pub(super) fn listen(
     listener.abort();
     Ok(())
 }
-fn dispatch(p: &mut Provider, rt: &Runtime, conn: &Connection, first: Call) -> super::Result<bool> {
+fn dispatch(
+    p: &mut Provider,
+    rt: &Runtime,
+    conn: &Connection,
+    first: Call,
+    remaining: usize,
+) -> super::Result<bool> {
     let identify = match first {
         Call::Quote(m) => {
             let reply = (|| -> super::Result<_> {
@@ -158,6 +169,7 @@ fn dispatch(p: &mut Provider, rt: &Runtime, conn: &Connection, first: Call) -> s
                 }
                 if !p.holds.available() {
                     p.holds.reconcile(&p.ledger)?;
+                    p.holds.check_jobs(remaining)?;
                 }
                 Ok(
                     directory::bid_reply(request, &p.key, p.price, p.capacity, &p.holds)?

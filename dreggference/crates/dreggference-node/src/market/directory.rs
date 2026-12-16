@@ -199,13 +199,30 @@ fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<Sig
     replies
 }
 
+#[cfg(test)]
 pub(super) fn ranked(
     directory: &Path,
     tender: Request,
     policy: BuyerPolicy,
 ) -> Result<Vec<Candidate>, String> {
+    ranked_for(directory, tender, policy, None)
+}
+
+pub(super) fn ranked_for(
+    directory: &Path,
+    tender: Request,
+    policy: BuyerPolicy,
+    operator: Option<[u8; 32]>,
+) -> Result<Vec<Candidate>, String> {
     check_tender(&tender)?;
-    let peers = endpoints(directory)?;
+    let mut peers = endpoints(directory)?;
+    if let Some(key) = operator {
+        // Never disclose even the tender to an unselected route.
+        peers.retain(|(_, pin)| pin.key_hash == key);
+        if peers.is_empty() {
+            return Err("no eligible bid matches the selected operator and payout".into());
+        }
+    }
     let replies = if is_iroh(&peers[0].0)? {
         let addresses = peers
             .iter()
@@ -229,8 +246,25 @@ fn rank_replies(
     }
     let mut candidates = Vec::with_capacity(peers.len());
     for ((socket, pin), reply) in peers.into_iter().zip(replies) {
-        let Some(signed) = reply else { continue };
+        let Some(signed) = reply else {
+            eprintln!(
+                "No usable reply from operator {}",
+                bs58::encode(pin.key_hash).into_string()
+            );
+            continue;
+        };
+        let reason = |reason: &str| {
+            eprintln!(
+                "Skipped operator {} ({reason})",
+                bs58::encode(pin.key_hash).into_string()
+            )
+        };
         if signed.offer.ready_at != SLOT || signed.offer.slots_per_tick != 1 {
+            reason("outside workshop schedule");
+            continue;
+        }
+        if signed.offer.unit_price > policy.max_price || signed.offer.capacity < policy.ticks {
+            reason("advertised price or capacity outside buyer limits");
             continue;
         }
         let Ok(plan) = Market::default().award(
@@ -240,6 +274,7 @@ fn rank_replies(
             std::slice::from_ref(&signed),
             SLOT,
         ) else {
+            reason("offer failed verification or eligibility checks");
             continue;
         };
         let winner = plan.leases[0];

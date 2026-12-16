@@ -148,13 +148,27 @@ fn handshake_error(e: iroh::endpoint::ConnectError) -> String {
     }
 }
 pub async fn connect(endpoint: &Endpoint, remote: &str, alpn: &[u8]) -> Result<Connection, String> {
+    connect_with(endpoint, remote, alpn, Default::default()).await
+}
+
+/// Apply connection-specific transport settings under the same route, timeout
+/// and identity checks as ordinary market discovery.
+pub async fn connect_with(
+    endpoint: &Endpoint,
+    remote: &str,
+    alpn: &[u8],
+    options: iroh::endpoint::ConnectOptions,
+) -> Result<Connection, String> {
     protocol(alpn)?;
     let addr = parse(remote)?;
     let expected = addr.id;
-    let connection = tokio::time::timeout(HANDSHAKE, endpoint.connect(addr, alpn))
-        .await
-        .map_err(|_| INTERRUPTED)?
-        .map_err(handshake_error)?;
+    let connection = tokio::time::timeout(HANDSHAKE, async {
+        let connecting = endpoint.connect_with_opts(addr, alpn, options).await?;
+        Ok::<_, iroh::endpoint::ConnectError>(connecting.await?)
+    })
+    .await
+    .map_err(|_| INTERRUPTED)?
+    .map_err(handshake_error)?;
     if connection.remote_id() != expected || connection.alpn() != alpn {
         connection.close(1u32.into(), b"unexpected peer");
         return Err("unexpected market peer or protocol".into());
