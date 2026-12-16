@@ -2,6 +2,8 @@
 // the private lease. The provider simulates the escrow's public ABI only.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { createServer } from "vite";
 
@@ -18,6 +20,9 @@ const model = (await server.ssrLoadModule("/src/flows/service-pins.json")).defau
 const s = deployment.service = { ...model, network: "ethereum-sepolia", chain_id: 11155111,
   pool: "0x" + "11".repeat(20), worker: "0x" + "22".repeat(20), p12: "0x" + "33".repeat(20),
   endpoint: "wss://fi-demo.dregg.pro/eth/bonsai", unit_price: "1000000000000" };
+const opted = process.argv.includes("--early");
+if (opted) s.early_ticks = 4;
+const { ethStatus } = await server.ssrLoadModule("/src/buyer/eth-payment.ts");
 const { buy, listOrders } = await server.ssrLoadModule("/src/buyer/session.ts");
 const { waitForOffer } = await server.ssrLoadModule("/src/buyer/session-transport.ts");
 const { selector } = await server.ssrLoadModule("/src/buyer/evm-lease.ts");
@@ -25,6 +30,7 @@ await server.close();
 
 const payer = "0x" + "12".repeat(20);
 const tx = "0x" + "34".repeat(32);
+const refundHash = "0x" + "d9".repeat(32);
 const blockHash = "0x" + "56".repeat(32);
 const event = digest(Buffer.from("Opened(bytes32,address,uint64,uint64)"));
 const values = new Map(["p12", "worker", "workerOwner", "modelSha256", "weiPerTick"].map((name, i) =>
@@ -65,6 +71,10 @@ function opening(data) {
 async function exercise(mode) {
   clock = 0;
   const controller = new AbortController();
+  const tokens = mode === "larger" ? 2 : 1;
+  const ticks = tokens * 4;
+  const early = mode === "early" || mode === "expiredOffer";
+  let deposit, reads = 0, refunding = false, refundSent = false;
   const db = new Map(), seen = [];
   const storage = {
     read: key => db.get(key)?.slice(),
@@ -85,7 +95,7 @@ async function exercise(mode) {
       case "eth_getBlockByNumber": {
         if (arg === "safe" && mode === "finalized") throw Error("Safe unavailable");
         const lag = clock < maturity || mode === "timeout";
-        const height = arg === "safe" || arg === "finalized" ? (lag ? 99 : 100)
+        const height = arg === "safe" || arg === "finalized" ? (lag ? 99 : refundSent ? 101 : 100)
           : arg === "latest" ? (sends ? 200 : 99) : Number(BigInt(arg));
         return { number: qty(height), hash: blockHash,
           timestamp: qty(epoch + (arg === "latest" ? Math.floor(clock / 1000) : 0)) };
@@ -95,28 +105,52 @@ async function exercise(mode) {
         if (values.has(arg.data)) return values.get(arg.data);
         assert.equal(arg.data, selector("leases(bytes32)") + lease.channel.slice(2));
         if (!stalled) { stalled = true; throw Error("Slow publication"); }
-        return "0x" + word(payer) + word(4) + lease.expiry + lease.scope.slice(2) + lease.root + word(0).repeat(3);
+        if (mode === "expiredOffer" && reads === 2) clock += 61_000;
+        const tail = refunding ? word(1) + word(1) + word(Number(refundSent)) : word(0).repeat(3);
+        return "0x" + word(payer) + word(mode === "badState" ? 8 : ticks) + lease.expiry + lease.scope.slice(2) + lease.root + tail;
       case "eth_sendTransaction":
+        if (refunding) {
+          assert(!refundSent);
+          assert.equal(arg.value, "0x0");
+          assert.equal(arg.data, selector("refund(bytes32)") + lease.channel.slice(2));
+          refundSent = true;
+          return refundHash;
+        }
         sends++;
+        deposit = arg;
         assert.equal(sends, 1);
         assert.equal(arg.to, s.pool);
-        assert.equal(arg.value, qty(BigInt(s.unit_price) * 4n));
+        assert.equal(arg.value, qty(BigInt(s.unit_price) * BigInt(ticks)));
         lease = opening(arg.data);
         assert.equal(lease.expiry, word(epoch + 7200));
         if (mode === "lost") throw Error("Lost wallet response");
         return tx;
+      case "eth_getTransactionByHash":
+        reads++;
+        assert.equal(arg, tx);
+        return { ...deposit, hash: tx, blockHash: mode === "reorg" ? tx : blockHash, blockNumber: qty(100),
+          from: mode === "badSender" ? s.worker : payer, value: mode === "badValue" ? "0x1" : deposit.value,
+          input: mode === "badInput" ? "0x1234" : deposit.data };
       case "eth_getTransactionReceipt":
+        if (arg === refundHash) return { transactionHash: refundHash, to: s.pool, from: payer,
+          status: "0x1", blockNumber: qty(101), blockHash, logs: [] };
         assert.equal(arg, tx);
         receiptReads++;
         if (clock < minute) return null;
         if (clock >= 10 * minute && !lagged) { lagged = true; throw Error("RPC rate limited"); }
         return { transactionHash: tx, to: s.pool, from: payer, status: mode === "failed" ? "0x0" : "0x1",
-          blockNumber: qty(100), blockHash, logs: [{ address: s.pool,
-            topics: [event, lease.channel, "0x" + word(payer)], data: "0x" + word(4) + lease.expiry }] };
+          blockNumber: qty(100), blockHash: mode === "reorg" ? tx : blockHash, logs: [{ address: s.pool,
+            topics: [event, lease.channel, "0x" + word(payer)], data: "0x" + word(mode === "badEvent" ? 8 : ticks) + lease.expiry }] };
       default: throw Error("Unexpected call " + method);
     }
   } };
   globalThis.fetch = async () => {
+    if (mode === "onlyWorker") return Response.json({ ...await offer().json(), early_ticks: 4 });
+    if (mode === "onlyBuyer" || (sends && mode === "revoked")) {
+      const ready = await offer().json();
+      delete ready.early_ticks;
+      return Response.json(ready);
+    }
     if (sends && mode === "changed") return Response.json({ ...await offer().json(), pool: payer });
     if (sends && mode === "busy" && clock < maturity + minute)
       return Response.json({ version: 1, status: "busy", available: false, observed_unix_s: Math.floor(Date.now() / 1000) });
@@ -126,12 +160,15 @@ async function exercise(mode) {
     static OPEN = 1;
     readyState = 1;
     constructor(url) {
-      assert(clock >= maturity);
+      assert(early ? clock < maturity : clock >= maturity);
       if (url.endsWith("/compute")) opened++;
       queueMicrotask(() => this.onopen());
     }
     send(bytes) {
-      assert.equal(JSON.parse(Buffer.from(bytes.slice(0, -32)).toString()).channel, lease.channel);
+      const grant = JSON.parse(Buffer.from(bytes.slice(0, -32)).toString());
+      assert.equal(grant.channel, lease.channel);
+      assert.equal(Object.hasOwn(grant, "fundingTx"), early);
+      if (early) assert.equal(grant.fundingTx, tx);
       admitted++;
       queueMicrotask(() => this.onmessage({ data: Uint8Array.of(0).buffer }));
     }
@@ -146,16 +183,22 @@ async function exercise(mode) {
       throw Error("Test reached compute");
     },
   };
-  const error = ({ changed: /differ/, failed: /failed or mismatched/, lost: /Lost wallet/, stop: /aborted/, timeout: /timed out/ })[mode];
+  const error = ({ onlyBuyer: /differ/, revoked: /differ/, badInput: /included transaction/, badSender: /included transaction/, badValue: /included transaction/,
+    badEvent: /event mismatch/, badState: /lease differs/, reorg: /reorg/, changed: /differ/, failed: /failed or mismatched/, lost: /Lost wallet/, stop: /aborted/, timeout: /timed out/ })[mode];
   await assert.rejects(buy({
-    runtime, prompt: "private prompt", tokens: 1, payer: { address: payer, provider },
-    maxWei: BigInt(s.unit_price) * 4n, signal: controller.signal, storage,
+    runtime, prompt: "private prompt", tokens, payer: { address: payer, provider },
+    maxWei: BigInt(s.unit_price) * BigInt(ticks), signal: controller.signal, storage,
     onProgress(order) {
       const progress = order.leases[0]?.confirmation;
       if (progress) seen.push(progress);
       if (mode === "stop" && progress?.included) controller.abort();
     },
   }), error ?? /Test reached compute/);
+  if (mode === "onlyBuyer") {
+    assert.equal(sends, 0);
+    assert.equal(admitted, 0);
+    return [mode, clock / 1000, sends, receiptReads, opened];
+  }
   assert.equal(sends, 1);
   assert.equal(admitted, error ? 0 : 1);
   assert.equal(opened, admitted);
@@ -163,18 +206,35 @@ async function exercise(mode) {
   assert.equal(order.leases.length, 1);
   assert.equal(order.leases[0].signature, mode === "lost" ? "" : tx);
   assert.equal([...db.keys()].filter(key => key.startsWith("eth.deposit.")).length, 1);
+  assert.equal(!!order.leases[0].admittedOnInclusion, early);
+  if (early) {
+    assert(reads && stalled && clock < maturity);
+    if (mode === "expiredOffer") assert(reads >= 3 && clock > 2 * minute);
+    const computeTime = clock;
+    refunding = true;
+    globalThis.window = { ethereum: provider };
+    const status = await ethStatus(storage, order.orderId, 0, controller.signal);
+    assert.equal(await status.refund(), refundHash);
+    assert(clock >= maturity && refundSent);
+    return [mode, computeTime / 1000, sends, receiptReads, opened, "refund after", clock / 1000];
+  }
   if (!error) {
+    assert.equal(reads, 0);
     assert(lagged && stalled && receiptReads < 200);
     if (mode === "busy") assert(seen.some(p => p.waitingForWorker && p.elapsed >= 18 * 60));
     assert(seen.some(p => !p.included) && seen.some(p => p.retrying));
     assert(seen.some(p => p.included === "100" && p.head?.height === "99" &&
       p.head.kind === (mode === "finalized" ? "finalized" : "safe")));
-    assert(clock >= maturity && clock <= maturity + minute * 2);
+    // A busy worker can delay the offer by another minute, plus backoff
+    // for both the receipt and the lease response after that offer.
+    assert(clock >= maturity && clock <= maturity + minute * (mode === "busy" ? 3 : 2));
   }
   if (mode === "timeout") assert.equal(clock, 58 * minute);
   return [mode, clock / 1000, sends, receiptReads, opened];
 }
-for (const mode of ["safe", "finalized", "late", "busy", "changed", "timeout", "lost", "stop", "failed"])
+for (const mode of opted
+  ? ["early", "expiredOffer", "larger", "busy", "onlyBuyer", "revoked", "badInput", "badSender", "badValue", "badEvent", "badState", "reorg"]
+  : ["safe", "finalized", "late", "busy", "changed", "timeout", "lost", "stop", "failed", "onlyWorker"])
   console.log("mode, elapsed seconds, deposits, receipt reads, compute sockets", await exercise(mode));
 
 clock = 0;
@@ -190,3 +250,6 @@ globalThis.fetch = async () => {
 assert.equal((await waitForOffer(true, new AbortController().signal, s)).network, s.network);
 assert(clock >= 16 * minute && calls < 60);
 console.log("Continuation received fresh offer after", clock / 1000, "seconds");
+
+// A second module graph simulates a separately installed, opted-in build.
+if (!opted) execFileSync(process.execPath, [fileURLToPath(import.meta.url), "--early"], { stdio: "inherit" });
