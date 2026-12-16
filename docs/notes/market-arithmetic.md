@@ -70,6 +70,8 @@ The [clear queue](epoch-mpc/prefix_net.py) starts full and removes insolvent suf
 
 For instance, dispatching exactly one machine per job to maximize the product of row-softmax probabilities only needs the sum of chosen logits. The denominators cancel. Idling can invalidate this shortcut. The Lean result assumes certified score intervals. It does not establish their provenance, verify inference or preserve probabilities observed by another program.
 
+[Which private policies can share one settlement?](common-plan.md) adds a permission test for every action. Independent policy choices admit a common plan for guaranteed upward-closed goals. A single private bit shared across two actions can change that conclusion.
+
 ## Scale and trust
 
 [Robinhood's November 2026 metrics](https://investors.robinhood.com/static-files/0c7e39de-bc88-45cb-af0f-d15d028ad3b9) report 28.8 million funded customers and daily averages of 5.1 million equity and 2.4 million options trades. Executions distributed uniformly over a hypothetical 6.5-hour replay would average 321 per second. This does not give peak rates, cancellations, distinct traders, amendments or proofs. In a separate [eight-instrument trace](epoch-mpc/participant_flow.md), active owners fell 1.7% at a burst while changed side quantities rose 17-fold. Test correlated bursts, withdrawals, proof queues and restart recovery before extrapolating.

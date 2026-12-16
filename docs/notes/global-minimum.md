@@ -61,6 +61,16 @@ Thus discarded information can participate in evidence. For ReLU require y ≥ 0
 
 For z = Wx+b, expand d as ‖y‖²+‖v‖²−‖z‖²+2ψ(y)+2ψ*(v). The weighted sum is again convex under the affine wiring since s‖x‖²−‖Wx+b‖² has positive semidefinite curvature whenever s ≥ ‖W‖². These local tests still cost work. A terminal energy check alone would lose the dissipated part.
 
+### Two useful distinctions
+
+For pairwise GroupSort, use the **reflection** of projection onto the cone of descending pairs. Projection averages an out-of-order pair. Reflection through that average swaps it. For a reflected proximal gate with input z and proposed output y, put p = (z+y)/2 and u = (z−y)/2. Against any exact pair p*,u* one obtains
+
+    ‖y−y*‖² − ‖z−z*‖² = −4⟨p−p*,u−u*⟩ ≤ 4(ψ(p)+ψ*(u)−⟨p,u⟩).
+
+This is a usable upper bound on the supremum discrepancy. Equality with the least bound is a separate question. For an orthogonal mixer with bias b, the telescoping calculation simply charges the gate relative to ‖Wx+b‖². The final budget therefore subtracts Σ(2⟨Wx,b⟩+‖b‖²) over candidate inputs x in addition to subtracting the initial squared norm.
+
+For [monotone equilibrium networks](https://arxiv.org/abs/2006.08591), the exact operator matters. Suppose A+∂ψ is μ-strongly monotone and has a zero x*. Given y, set z = prox_ψ(y−A(y)). Then v = y−A(y)−z belongs to ∂ψ(z). Strong monotonicity and Cauchy give ‖z−x*‖ ≤ ‖A(z)+v‖/μ. This verifies a solution to tolerance independently of the route taken by a solver. Substituting ‖y−z‖/μ as a bound on ‖y−x*‖ fails already for A(y) = 2y, ψ the indicator of [0,∞), y = 1 and μ = 2. Here z = x* = 0. Strong monotonicity of the residual map itself would justify that substitution. A nonsymmetric linear operator with a nonzero skew component also need not be a scalar energy gradient.
+
 ## 3. A precision experiment
 
 [Exact integer experiment](../../scripts/epoch27/sort_energy.py) · [output](sort-energy.json). The same 128 random inputs traverse the same 64 layers at each precision. Each layer uses a signed permutation, a normalized four-point Walsh transform and pairwise sorting, width 128. The reference carries exact dyadic numerators. The candidate rounds the larger value up and the smaller down. Positive homogeneity lets us change grid precision while keeping the real problem fixed.
@@ -113,3 +123,34 @@ For a softmax readout with logits z, negative entropy Ω on the simplex gives Ω
     lean +v4.37.0-rc2 -j2 docs/notes/GlobalMinimum.lean
     python3 -B scripts/epoch27/sort_energy.py
     python3 -B scripts/epoch27/kl_flow.py
+
+## Follow-up. Can a different flow certify the same decision?
+
+The [new arithmetic control](../../scripts/epoch27/kl_coupling.py) holds all the rounded state distributions from §4 fixed. The original per-source integer rounding produced a valid coupling between consecutive states. The certificate can use **any** coupling with the same marginals if all we need is the terminal comparison. This substitution changes the conditional path law and would be invalid for a promise about who paid whom, or for verification of those particular rounding operations.
+
+Let q and b be successive proposed distributions, K a strictly positive row-stochastic matrix, and v any nonnegative, nonzero column of length d. Use elementwise vector operations. Compute
+
+    z = K v
+    e = b − v ⊙ Kᵀ(q / z)
+    Tᵢⱼ = Kᵢⱼ vⱼ / zᵢ + eⱼ.
+
+The entries of e sum to zero. Hence each row of T sums to one and qᵀT = bᵀ exactly. Require eⱼ maxᵢ zᵢ + vⱼ minᵢ Kᵢⱼ ≥ 0 for each j. This sufficient test can abstain. When it passes, fᵢⱼ = qᵢ Tᵢⱼ is an admissible coupling. The uncorrected multiplicative tilt alone would generally have the wrong second marginal.
+
+By log u ≤ u−1 and expansion, the local KL charge is at most the following χ² cost, with Hᵢⱼ = 1/Kᵢⱼ (entrywise).
+
+    ⟨q / z², K(v²)⟩ − 1 + 2⟨v,e⟩ Σᵢ qᵢ/zᵢ + ⟨e², Hᵀ q⟩.
+
+This uses a constant number of vectors and fixed matrix applications. The dense K, reciprocal table, column minima, arithmetic widths and their authentication still matter. The script proposes v proportional to b / (Kᵀq), rescaled and rounded to integers in 0…4095. No optimality condition on v is needed.
+
+For top probabilities a,b use the lower bound (a−b)²/[2(a+b)] + (a−b)⁴/[12(a+b)³]. This retains the first two positive terms in the tie cost expansion in (a−b)/(a+b), with the endpoint obtained by continuity. Compare the sum of the upper charges to this lower threshold strictly.
+
+| Mass units | Correct IDs | Original KL certificate | Positivity passed all steps | Implicit coupling | Rounded charge sum |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 107 | 0 | 120 | 0 | 0 |
+| 64 | 124 | 4 | 128 | 38 | 38 |
+| 256 | 127 | 66 | 128 | 96 | 96 |
+| 1,024 | 128 | 117 | 128 | 124 | 124 |
+
+The 128 fixtures have four states and eight transitions each. The control independently expands every accepted step, checks both marginals and compares the exact χ² charge. No original success was lost on these fixtures. Eight instances at 16 units abstained at the positivity check. Rounding each charge up and the threshold down to multiples of 2⁻³² preserved all decisions. Exact reduced denominators reached 863 bits across a trajectory and 179 bits within a single step. The rounded experiment still computed exact charges before rounding. A bounded finite-field implementation remains open.
+
+    python3 -B scripts/epoch27/kl_coupling.py

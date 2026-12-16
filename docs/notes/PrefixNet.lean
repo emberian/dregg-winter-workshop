@@ -94,7 +94,7 @@ theorem confluence {x y : Plan I} (px : Certificate m x) (py : Certificate m y) 
 
 -- A complete run exists on finite rosters. Start at the caps. As long as
 -- some position is insolvent, removing its last action is a valid cut.
-private theorem strict_mass (xs : List I) (x y : Plan I) (h : Below y x)
+theorem strict_mass (xs : List I) (x y : Plan I) (h : Below y x)
     (i : I) (present : i ∈ xs) (lt : y i < x i) :
     (xs.map y).sum < (xs.map x).sum := by
   have weak : ∀ l : List I, (l.map y).sum ≤ (l.map x).sum := by
