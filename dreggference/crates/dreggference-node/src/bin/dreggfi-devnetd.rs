@@ -49,6 +49,8 @@ mod pool_deployment;
 mod helius;
 #[path = "devnet/native_history.rs"]
 mod native_history;
+#[path = "devnet/crank.rs"]
+mod crank;
 use helius::helius_endpoint;
 use pool_deployment::Registration;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -1548,12 +1550,21 @@ fn rpc_raw_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, Str
             Ok(r) => {
                 let val: Value = r.into_json().map_err(|e| format!("RPC decode: {e}"))?;
                 if let Some(err) = val.get("error") {
-                    let msg = err.to_string();
-                    if (msg.contains("429") || msg.contains("Too many")) && attempt < 4 {
-                        thread::sleep(Duration::from_millis(600 * (attempt + 1)));
+                    // A lagging validator may not yet see the confirmed blockhash.
+                    // Retry identical signed bytes, never a fresh payment.
+                    if crank::retryable(method, err) && attempt < 4 {
+                        thread::sleep(Duration::from_millis(300 * (attempt + 1)));
                         continue;
                     }
-                    return Err(format!("RPC {method} error: {msg}"));
+                    if method == "sendTransaction" && crank::preflight(err, "AlreadyProcessed") {
+                        return Err("AlreadyProcessed".into());
+                    }
+                    if method == "sendTransaction" && err["code"].as_i64() == Some(-32002)
+                        && !crank::retryable(method, err)
+                    {
+                        return Err(format!("preflight rejected: {}", err["data"]["err"]));
+                    }
+                    return Err(format!("RPC {method} error: {err}"));
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
@@ -1615,7 +1626,7 @@ fn send_signed_wire(rpc_url: &str, wire: &[u8], local_sig: Option<String>) -> Re
         None => match response {
             Ok(value) => value.as_str()
                 .ok_or_else(|| ChainError::Rpc("sendTransaction non-string".into()))?.to_string(),
-            Err(e) if e.contains("AlreadyProcessed") || e.contains("already been processed") => {
+            Err(e) if e == "AlreadyProcessed" => {
                 let tx: VersionedTransaction = wincode::deserialize(wire)
                     .map_err(|_| ChainError::Decode("missing local v1 transaction".into()))?;
                 tx.signatures.first().ok_or_else(|| ChainError::Decode("missing local signature".into()))?.to_string()
@@ -2154,22 +2165,8 @@ fn stage_and_crank_proof_devnet(
         rpc_url, writer, &stage_pda, ZK_OP_WRITE_STAGE, dsig_solana_wire::wire::STAGE_WRITTEN, &packets, label,
     )?;
 
-    for crank in 0..800 {
-        // Read only the 168-byte stage header (avoids transferring 688 KB account data on every crank!).
-        let data = read_pda_slice::<{ dsig_solana_wire::wire::STAGE_STATE_OFF }>(rpc_url, &stage_pda, 0)?;
-        if zk_stage_verified(&data) {
-            eprintln!("[{label}] Stage {stage_pda} VERIFIED after one fused and {crank} standalone cranks");
-            return Ok(stage_pda);
-        }
-        let crank_ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &data);
-        let wire = signed_progress_v1(writer, crank_ix, get_latest_blockhash(rpc_url)?, crank)?;
-        send_raw_wire_and_confirm(rpc_url, &wire)
-            .map_err(|e| format!("verify_crank {label} #{crank}: {e}"))?;
-        if (crank + 1) % 25 == 0 {
-            eprintln!("[{label}] cranked {} txs...", crank + 1);
-        }
-    }
-    Err(format!("stage {label} did not verify within 800 cranks"))
+    crank::advance(rpc_url, verifier, writer, vk_pda, &stage_pda, &vk_view, label)?;
+    Ok(stage_pda)
 }
 
 // -------------------------------------------------------------------------------------------------
