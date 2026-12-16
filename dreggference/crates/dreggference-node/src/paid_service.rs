@@ -7,6 +7,8 @@ mod collection;
 mod job;
 pub mod purchase;
 pub mod session;
+#[cfg(unix)]
+pub mod unix;
 pub use job::SettlementPackage;
 mod worker;
 use crate::bonsai_engine::{
@@ -45,6 +47,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Only checked model bytes can create a verifier for paid service.
 pub struct PaidVerifier<'a>(StapledReplayModel<'a>);
+
+impl PaidVerifier<'_> {
+    /// Quote the registered execution plan without creating a payment channel.
+    pub fn plan_digest(&self) -> [u8; 32] {
+        crate::bonsai_engine::meter::model_plan(&self.0, &config())
+    }
+}
 
 pub struct PaidModel {
     weights: RegisteredWorkerCache,

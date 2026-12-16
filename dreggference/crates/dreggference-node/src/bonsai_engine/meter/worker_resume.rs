@@ -720,6 +720,18 @@ impl WorkerMeter {
         tick: u32,
         digest: [u8; 32],
     ) -> Result<bool, InferenceError> {
+        self.acknowledge_recorded(frame, tick, digest, || Ok(()))
+    }
+
+    /// Record the independent operator decision after validating the exact
+    /// response and voucher, but before publishing the new worker snapshot.
+    pub(crate) fn acknowledge_recorded(
+        &mut self,
+        frame: &[u8],
+        tick: u32,
+        digest: [u8; 32],
+        record: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, InferenceError> {
         let received = TabTickFrame::from_wire_bytes(frame)
             .map_err(|_| engine_err("invalid payment frame"))?;
         let current = self.voucher().tick;
@@ -731,7 +743,7 @@ impl WorkerMeter {
         if tick == 0 || received.tick != tick || saved != Some(digest) {
             return Err(engine_err("payment and confirmed response differ"));
         }
-        self.acknowledge(frame)
+        self.acknowledge_inner(frame, record)
     }
 
     pub fn paid_digest(&self) -> Option<[u8; 32]> {
@@ -741,10 +753,19 @@ impl WorkerMeter {
     /// Acknowledge the next token and its payment in the same replacement.
     /// An exact retry returns false without clearing a newer response.
     pub fn acknowledge(&mut self, frame: &[u8]) -> Result<bool, InferenceError> {
+        self.acknowledge_inner(frame, || Ok(()))
+    }
+
+    fn acknowledge_inner(
+        &mut self,
+        frame: &[u8],
+        record: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, InferenceError> {
         let received = TabTickFrame::from_wire_bytes(frame)
             .map_err(|_| engine_err("invalid payment frame"))?;
         let v = self.voucher();
         if self.paid_frame() == Some(received) {
+            record().map_err(engine_err)?;
             return Ok(false);
         }
         let Phase::AwaitingPayment(token, digest, _) = self.phase else {
@@ -756,6 +777,7 @@ impl WorkerMeter {
         let mut next = self.verifier;
         next.verify_wire_tick(frame)
             .map_err(|e| engine_err(format!("invalid payment: {e:?}")))?;
+        record().map_err(engine_err)?;
         let mut snapshot = self.snapshot_prefix();
         snapshot.truncate(HEADER + self.accepted.len() * 4);
         snapshot[..FRAME].copy_from_slice(frame);
@@ -870,6 +892,41 @@ mod tests {
             [6; 32], leaf, [7; 32], [4; 32], 2, terms, &[8; 32], [9; 24], journal,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn payment_recording_follows_validation_and_precedes_snapshot() {
+        use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("worker");
+        let mut meter = worker(1, WorkerJournal::Create(&file));
+        let digest = [19; 32];
+        meter.phase = Phase::AwaitingPayment(23, digest, Mutex::new(None));
+        let mut payer =
+            ShieldedPayWordPayer::new([1; 32], [6; 32], 4, 2, 500, [4; 32], [5; 32]).unwrap();
+        let mut frame = payer.issue_tick(1).unwrap();
+        let good = frame.to_wire_bytes();
+        frame.preimage[0] ^= 1;
+        let invalid = frame.to_wire_bytes();
+        let before = std::fs::read(&file).unwrap();
+        for (wire, hash) in [(&invalid, digest), (&good, [20; 32])] {
+            assert!(meter
+                .acknowledge_recorded(wire, 1, hash, || panic!("recorded unverified payment"))
+                .is_err());
+        }
+        assert!(meter
+            .acknowledge_recorded(&good, 1, digest, || Err("unavailable storage".into()))
+            .is_err());
+        assert_eq!(meter.voucher().tick, 0);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(meter
+            .acknowledge_recorded(&good, 1, digest, || {
+                assert_eq!(std::fs::read(&file).unwrap(), before);
+                Ok(())
+            })
+            .unwrap());
+        assert_eq!(meter.voucher().tick, 1);
+        assert!(!meter.acknowledge_confirmed(&good, 1, digest).unwrap());
     }
 
     #[test]

@@ -1,10 +1,71 @@
 //! Registered purchases use checked funding and serving identity.
-use super::session::{SessionChallenge, VerifiedSession};
+use super::session::{SessionChallenge, SessionResponse, VerifiedSession};
 use super::{ClientFrontier, FundingSummary, LiveLease, PaidClient, PaidVerifier, PaidWorker};
-use crate::bonsai_engine::meter::InferencePolicy;
+use crate::bonsai_engine::meter::{ControllerHistory, InferencePolicy, VrfServerCommitment};
+use dreggference_wire::tab_voucher::TabTickVoucher;
 use panzk_zkvm::bushel_host::{CallAuthenticator, FloorChecker};
 use std::path::Path;
 type Word = [u8; 32];
+/// Transport observations are untrusted until checked against the buyer's
+/// issued frame and complete independently verified token prefix.
+pub struct WorkerPaymentHistory {
+    pub leaf: Word,
+    pub index: u64,
+    pub voucher: TabTickVoucher,
+    pub accepted_tokens: Vec<u32>,
+}
+
+/// The same buyer verification path serves local workers and remote transports.
+/// Implementations must preserve exact nonce/response retries. A successful
+/// transport acknowledgement alone never confirms payment delivery.
+pub trait ServingWorker {
+    fn authenticate_session(
+        &mut self,
+        challenge: &SessionChallenge,
+    ) -> Result<SessionResponse, String>;
+    fn offer(&mut self, slot: u64) -> Result<VrfServerCommitment, String>;
+    fn respond(&mut self, nonce: Word, slot: u64) -> Result<Vec<u8>, String>;
+    fn payment_history(&mut self) -> Result<WorkerPaymentHistory, String>;
+    fn reconcile_payment(
+        &mut self,
+        frame: &[u8],
+        expected_tick: u32,
+        digest: Word,
+    ) -> Result<bool, String>;
+}
+
+impl ServingWorker for PaidWorker<'_> {
+    fn authenticate_session(
+        &mut self,
+        challenge: &SessionChallenge,
+    ) -> Result<SessionResponse, String> {
+        PaidWorker::authenticate_session(self, challenge)
+    }
+    fn offer(&mut self, slot: u64) -> Result<VrfServerCommitment, String> {
+        PaidWorker::offer(self, slot)
+    }
+    fn respond(&mut self, nonce: Word, slot: u64) -> Result<Vec<u8>, String> {
+        PaidWorker::respond(self, nonce, slot)
+    }
+    fn payment_history(&mut self) -> Result<WorkerPaymentHistory, String> {
+        let (leaf, index) = self.lease_identity();
+        Ok(WorkerPaymentHistory {
+            leaf,
+            index,
+            voucher: self.voucher(),
+            accepted_tokens: self.accepted_tokens().to_vec(),
+        })
+    }
+    fn reconcile_payment(
+        &mut self,
+        frame: &[u8],
+        expected_tick: u32,
+        digest: Word,
+    ) -> Result<bool, String> {
+        PaidWorker::reconcile_payment(self, frame, expected_tick, digest)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PurchaseRequest {
     pub prompt: Vec<u32>,
@@ -56,6 +117,7 @@ pub struct Purchase<'a> {
     client: PaidClient<'a>,
     lease: Option<&'a LiveLease>,
     approval: Option<FundingSummary>,
+    recovery_required: bool,
 }
 impl<'a> Purchase<'a> {
     pub fn new(
@@ -83,6 +145,7 @@ impl<'a> Purchase<'a> {
             client,
             lease: None,
             approval: None,
+            recovery_required: false,
         })
     }
     /// Reconnect to the same funded purchase using the existing controller's
@@ -100,17 +163,7 @@ impl<'a> Purchase<'a> {
         frontier: &ClientFrontier,
         session: &VerifiedSession,
     ) -> Result<Self, String> {
-        request.reservation()?;
-        if lease.scope != request.scope
-            || lease.asset != request.asset
-            || lease.terms.max_ticks != u64::from(request.max_ticks)
-            || lease.terms.unit_price != request.unit_price
-            || lease.terms.expiry_slot != request.expiry_slot
-            || lease.terms.payee_owner_root != request.worker
-            || lease.terms.payer_refund_owner_root != request.buyer
-        {
-            return Err("retained purchase differs from funded lease".into());
-        }
+        Self::check_request_lease(request, lease)?;
         let client = PaidClient::resume(
             model,
             &request.prompt,
@@ -130,7 +183,80 @@ impl<'a> Purchase<'a> {
             client,
             lease: Some(lease),
             approval: None,
+            recovery_required: false,
         })
+    }
+
+    fn check_request_lease(request: &PurchaseRequest, lease: &LiveLease) -> Result<(), String> {
+        request.reservation()?;
+        if lease.scope != request.scope
+            || lease.asset != request.asset
+            || lease.terms.max_ticks != u64::from(request.max_ticks)
+            || lease.terms.unit_price != request.unit_price
+            || lease.terms.expiry_slot != request.expiry_slot
+            || lease.terms.payee_owner_root != request.worker
+            || lease.terms.payer_refund_owner_root != request.buyer
+        {
+            return Err("retained purchase differs from funded lease".into());
+        }
+        Ok(())
+    }
+
+    /// Seal controller authority together with the payer frontier. The returned
+    /// pin must be retained independently of the candidate checkpoint bytes.
+    pub fn checkpoint<A: CallAuthenticator, F: FloorChecker>(
+        &self,
+        policy: &InferencePolicy<'_, A, F>,
+        history: &mut ControllerHistory,
+        custody: &Word,
+    ) -> Result<(Vec<u8>, Word), String> {
+        self.client.checkpoint(policy, history, custody)
+    }
+
+    /// Restore a durable buyer and its controller from the original genesis.
+    /// Supply a freshly admitted lease and an independently retained latest pin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_recorded<A: CallAuthenticator, F: FloorChecker>(
+        model: &'a PaidVerifier<'a>,
+        request: &PurchaseRequest,
+        lease: &'a LiveLease,
+        outbox: &Path,
+        custody: &Word,
+        policy: &mut InferencePolicy<'_, A, F>,
+        bytes: &[u8],
+        pin: Word,
+        session: &VerifiedSession,
+    ) -> Result<(Self, ControllerHistory), String> {
+        Self::check_request_lease(request, lease)?;
+        session.check_lease(lease, model.plan_digest(), lease.observed_slot)?;
+        let portal = policy.portal.clone();
+        let soons = policy.lair.soons.clone();
+        let (client, history) = PaidClient::resume_recorded(
+            model,
+            &request.prompt,
+            request.temperature_q16,
+            lease,
+            outbox,
+            custody,
+            policy,
+            bytes,
+            pin,
+        )?;
+        if client.tokens().len() > request.steps as usize {
+            *policy.portal = portal;
+            policy.lair.soons = soons;
+            return Err("retained purchase exceeds requested output length".into());
+        }
+        Ok((
+            Self {
+                request: request.clone(),
+                client,
+                lease: Some(lease),
+                approval: None,
+                recovery_required: false,
+            },
+            history,
+        ))
     }
 
     /// Release the local journal lock while retaining references to the live
@@ -184,6 +310,7 @@ impl<'a> Purchase<'a> {
             client,
             lease: None,
             approval: Some(approved.clone()),
+            recovery_required: false,
         })
     }
     /// Record the caller's explicit consent before submitting a funding action.
@@ -214,6 +341,9 @@ impl<'a> Purchase<'a> {
     pub fn plan_digest(&self) -> Word {
         self.client.plan_digest()
     }
+    pub fn acknowledged_ticks(&self) -> u32 {
+        self.client.acknowledged_ticks()
+    }
     pub fn tokens(&self) -> &[u32] {
         self.client.tokens()
     }
@@ -223,12 +353,55 @@ impl<'a> Purchase<'a> {
     /// Reconcile an issued payment before requesting further work.
     /// Calling again after the requested output count returns an explicit
     /// completion error and cannot request or pay for an additional token.
-    pub fn execute_next<A: CallAuthenticator, F: FloorChecker>(
+    pub fn execute_next<A: CallAuthenticator, F: FloorChecker, W: ServingWorker + ?Sized>(
         &mut self,
         policy: &mut InferencePolicy<'_, A, F>,
-        worker: &mut PaidWorker<'_>,
+        worker: &mut W,
         challenge: SessionChallenge,
     ) -> Result<StepResult, String> {
+        self.execute_next_inner(policy, worker, challenge, None)
+    }
+
+    /// Persist admission before exposing its challenge, resolution before
+    /// releasing a payment, and acknowledgement before returning success.
+    /// On an uncertain storage error discard this handle and resume from the
+    /// latest independently retained checkpoint pin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_next_recorded<
+        A: CallAuthenticator,
+        F: FloorChecker,
+        W: ServingWorker + ?Sized,
+    >(
+        &mut self,
+        policy: &mut InferencePolicy<'_, A, F>,
+        worker: &mut W,
+        challenge: SessionChallenge,
+        history: &mut ControllerHistory,
+        custody: &Word,
+        mut save: impl FnMut(Vec<u8>, Word) -> Result<(), String>,
+    ) -> Result<StepResult, String> {
+        self.execute_next_inner(
+            policy,
+            worker,
+            challenge,
+            Some((history, custody, &mut save)),
+        )
+    }
+
+    fn execute_next_inner<A: CallAuthenticator, F: FloorChecker, W: ServingWorker + ?Sized>(
+        &mut self,
+        policy: &mut InferencePolicy<'_, A, F>,
+        worker: &mut W,
+        challenge: SessionChallenge,
+        mut recording: Option<(
+            &mut ControllerHistory,
+            &Word,
+            &mut dyn FnMut(Vec<u8>, Word) -> Result<(), String>,
+        )>,
+    ) -> Result<StepResult, String> {
+        if self.recovery_required {
+            return Err("resume purchase after uncertain checkpoint write".into());
+        }
         let lease = self.lease.ok_or("purchase is not funded")?;
         let response = worker.authenticate_session(&challenge)?;
         let session = challenge.verify(&response, policy.portal.current_era())?;
@@ -245,11 +418,36 @@ impl<'a> Purchase<'a> {
                 Some(o) => o,
                 None => worker.offer(policy.portal.current_era())?,
             };
-            let nonce = self.client.request(policy, offer)?;
+            let nonce = match recording.as_mut() {
+                Some((history, custody, save)) => {
+                    self.client
+                        .request_recorded(policy, offer, history, custody, &mut **save)?
+                }
+                None => self.client.request(policy, offer)?,
+            };
             let response = worker.respond(nonce, policy.portal.current_era())?;
-            self.client.fulfill(policy, response)?;
+            match recording.as_mut() {
+                Some((history, custody, save)) => {
+                    self.client.fulfill_recorded(
+                        policy,
+                        response,
+                        history,
+                        custody,
+                        &mut **save,
+                    )?;
+                }
+                None => {
+                    self.client.fulfill(policy, response)?;
+                }
+            }
         }
         self.client.reconcile_worker(worker)?;
+        if let Some((history, custody, save)) = recording {
+            self.recovery_required = true;
+            let (bytes, pin) = self.client.checkpoint(policy, history, custody)?;
+            save(bytes, pin)?;
+            self.recovery_required = false;
+        }
         let tick = self.client.acknowledged_ticks();
         let token = *self
             .client
@@ -437,7 +635,7 @@ mod tests {
         let mut registry = MembraneRegistry::new();
         registry.create_membrane(1, lair.lair_id, [4; 50]).unwrap();
         let mut portal = AnchorPortalHost::new([5; 32], 20, 6, false).unwrap();
-        let policy = InferencePolicy {
+        let mut policy = InferencePolicy {
             portal: &mut portal,
             lair: &mut lair,
             registry: &registry,
@@ -484,7 +682,49 @@ mod tests {
         .unwrap();
         assert_eq!(resumed.terms(), &terms);
         assert!(resumed.tokens().is_empty());
+        let mut history = ControllerHistory::new(&policy, request.scope, terms).unwrap();
+        let (record, pin) = resumed.checkpoint(&policy, &mut history, &[9; 32]).unwrap();
         drop(resumed);
+        assert!(Purchase::resume_recorded(
+            &verifier,
+            &request,
+            &live,
+            &directory.join("outbox"),
+            &[9; 32],
+            &mut policy,
+            &record,
+            [0; 32],
+            &valid_session
+        )
+        .is_err());
+        assert!(Purchase::resume_recorded(
+            &verifier,
+            &request,
+            &live,
+            &directory.join("outbox"),
+            &[9; 32],
+            &mut policy,
+            &record,
+            pin,
+            &wrong_session
+        )
+        .is_err());
+        let (restored, restored_history) = Purchase::resume_recorded(
+            &verifier,
+            &request,
+            &live,
+            &directory.join("outbox"),
+            &[9; 32],
+            &mut policy,
+            &record,
+            pin,
+            &valid_session,
+        )
+        .unwrap();
+        assert_eq!(restored.acknowledged_ticks(), 0);
+        assert_eq!(restored_history.len(), 0);
+        assert_eq!(restored.terms(), &terms);
+        drop(restored);
         std::fs::remove_dir_all(directory).unwrap();
     }
 }

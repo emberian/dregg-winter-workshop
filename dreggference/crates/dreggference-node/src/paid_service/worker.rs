@@ -227,12 +227,30 @@ impl<'a> PaidWorker<'a> {
             .map_err(|_| "worker receipt does not match confirmed payment".into())
     }
 
+    /// Persist validated authorization for recovery before the journal
+    /// advances. Invalid payments never reach the recording callback.
+    pub fn reconcile_recorded(
+        &mut self,
+        frame: &[u8],
+        tick: u32,
+        digest: [u8; 32],
+        record: impl FnOnce() -> Result<(), String>,
+    ) -> Result<bool, String> {
+        self.meter
+            .acknowledge_recorded(frame, tick, digest, record)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn accepted_tokens(&self) -> &[u32] {
         self.meter.accepted_tokens()
     }
 
     pub fn paid_frame(&self) -> Option<dreggference_wire::tab_voucher::TabTickFrame> {
         self.meter.paid_frame()
+    }
+
+    pub(super) fn lease_identity(&self) -> ([u8; 32], u64) {
+        (self.leaf, self.index)
     }
 
     pub(super) fn matches_lease(&self, leaf: [u8; 32], index: u64) -> bool {
