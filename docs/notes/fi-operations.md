@@ -126,3 +126,41 @@ A separate pair of test passkeys completed a [one-unit send](https://explorer.so
 The relay replays top-level native deposits and PayWord closes into its mirror. It checks the exact on-chain count and root before accepting the result. A failure to reconstruct intervening writes stops the service. Preserve the existing ledger, the encrypted memos and the pending records. Do not initialize a new ledger to bypass this check.
 
 The original pool is retired from the app. Its data and asset vaults remain on Devnet because this program has no Pool5 close instruction. The existing SPL swap pool is independent of the Pool5 deployment. Test proof stages can be closed separately after confirming abandonment. The [smoke close](../../scripts/fi-retire-smoke-stage.py) and [failed test cleanup](../../scripts/fi-abort-test-stage.py) apply only to identified workshop attempts. A failed response alone does not establish abandonment.
+
+## First paid Sepolia browser run
+
+On December 16 a local Chrome release candidate used the pinned 429,183,456-byte
+Ternary Bonsai 2B model, a virtual test passkey and a separately controlled
+test payer. The harness served the reviewed static bundle on loopback,
+fetched the public offer, and forwarded the encrypted control and compute
+connections to the public gateway and persvati worker. It relayed read-only
+RPC results to the browser. A separate signing process checked the chain,
+target, price, tick limit and expiry before sending the one approved deposit.
+The wallet and compute site are available on [fi-demo](https://fi-demo.dregg.pro/#buy/ethereum).
+
+The prompt was `The capital of France is`. The output decoded to
+` Paris.`. Token 11751 was local and token 13 was paid. The browser
+checked 96 projections, authorized four groups and received four
+acknowledgments. The same passkey reopened the saved result after reload.
+
+| Public transaction | Block | Gas used | Fee in wei |
+|---|---:|---:|---:|
+| [Reserve four ticks](https://sepolia.etherscan.io/tx/0x8a761798d9716d8081c371f8e9e8ad2b49b5229763f4662bce03394cf1cc906d) | 12,347,559 | 469,462 | 3,321,786,357,260 |
+| [Collect four ticks](https://sepolia.etherscan.io/tx/0x97d0767296134eb691f709cff38b72cb5e54224ba2a365e7d07ec3aa7598e139) | 12,347,625 | 491,378 | 5,765,107,126,340 |
+
+Block timestamps are 864 seconds apart. From the deposit timestamp to
+the first control connection took 733 seconds. The two-minute calculation
+then ran while the operator shared its hardware with other workshop jobs.
+The browser verified the answer. Public receipts establish voucher
+settlement and contain no token text or evidence of model correctness.
+The operator earned 4,000,000,000,000 wei and spent 1,765,107,126,340 wei
+more than that on collection, before accounting for the compute itself.
+The fixed 10,000,000 wei per gas priority fee alone cost 4,913,780,000,000
+wei. This is a subsidized test service.
+
+The browser and worker used the safe-head admission policy. The
+[optional early policy](eth-operator.md#optional-early-computation)
+limits the operator to one unresolved token. Enabling it needs
+`early_ticks: 4` in both the operator configuration and the buyer's pinned
+service terms. It does not shorten the time to safe payment. Default
+configuration, larger orders and refunds retain their existing waits.
