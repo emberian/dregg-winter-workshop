@@ -14,8 +14,10 @@ LIBS = ("p3_binary_field", "p3_binary_pcs", "p3_challenger", "p3_keccak",
         "p3_merkle_tree", "p3_whir", "p3_multilinear_util", "p3_symmetric", "postcard", "rand")
 
 
-def build(deps, exe, env, browser=False):
+def build(deps, exe, env, browser=False, two_trees=False):
     opts = ["rustc", "--edition=2024", "-O", "-C", "codegen-units=1", "-L", f"dependency={deps}"]
+    if two_trees:
+        opts += ["--cfg", "exit_two_trees"]
     libs = LIBS if browser else (*LIBS, "serde_json")
     if browser and (deps.parents[2] / "cosets").is_file():
         marker = runpy.run_path(str(HERE.parent / "web/scripts/p3-native-build.py"))["marker"]
@@ -76,7 +78,10 @@ def main():
     cli.add_argument("--meter", action="store_true", help="measure data alone on loopback Anvil")
     cli.add_argument("--out", type=Path, help="New directory for synthetic EVM packet inputs")
     cli.add_argument("--settle", action="store_true", help="Fund and withdraw a fresh browser note on loopback Osaka")
+    cli.add_argument("--two-trees", action="store_true", help="Native-only opening schedule experiment (5/4/6)")
     args = cli.parse_args()
+    if args.two_trees and (args.settle or args.browser_target):
+        cli.error("the two-tree schedule currently supports native proving and verification only")
     if args.settle and (not args.browser_target or args.meter or not __debug__):
         cli.error("--settle requires --browser-target, assertions, and no --meter")
     with TemporaryDirectory(prefix="dww-exit-") as tmp:
@@ -87,7 +92,7 @@ def main():
         plan.write_text(f"Permutation {{ rc: {RC}, rho: {RHO} }}")
         env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="1", EXIT_KECCAK=str(plan))
         exe = root / "exit"
-        build(args.deps.resolve(strict=True), exe, dict(env, RUSTUP_TOOLCHAIN="nightly"))
+        build(args.deps.resolve(strict=True), exe, dict(env, RUSTUP_TOOLCHAIN="nightly"), two_trees=args.two_trees)
         subprocess.run([exe, "plan", root], check=True, env=env)
         subprocess.run([exe, "issue", root], check=True, env=env)
         subprocess.run([exe, "verify", root], check=True, env=env)
