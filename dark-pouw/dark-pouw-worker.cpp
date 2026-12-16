@@ -4,7 +4,7 @@
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
-//                          [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--pool5-window operator-credit-file [--pool5-admissions dir] [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--private-socket] [--once] [--verbose] [--dead-drop]
 //
@@ -23,6 +23,7 @@
 //
 // Clients are not authenticated: listen on a loopback or private address only.
 #include "dead-drop.h"
+#include "dpw-resident-journal.h"
 #include "dpw-split.h"
 #ifdef DPW_HAVE_GPU
 #include "stream-gpu.h"
@@ -2614,7 +2615,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
-                    "       [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--pool5-window operator-credit-file [--pool5-admissions dir] [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
                     "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
@@ -2633,6 +2634,7 @@ int main(int argc, char ** argv) {
     bool resident = false, ticks_set = false;
     uint64_t lease_limit = 4096;
     std::set<digest> admitted;
+    dpw_resident_journal journal;
     bool use_gpu = true, once = false, drop = false, private_socket = false;
     uint64_t model_id = 1;
     uint64_t max_frame_mb = 256;
@@ -2651,6 +2653,12 @@ int main(int argc, char ** argv) {
         if (a == "--model") model = value();
         else if (a == "--pool5-window") window.path = value();
         else if (a == "--pool5-resident") resident = true;
+        else if (a == "--pool5-admissions") {
+            if (!journal.attach(value())) {
+                fprintf(stderr, "expected one persistent owner-only 0700 admission directory\n");
+                return 2;
+            }
+        }
         else if (a == "--pool5-base") {
             const auto s = value();
             if (window.base || !parse_u64_strict(s, window.base) || s != std::to_string(window.base) ||
@@ -2736,6 +2744,7 @@ int main(int argc, char ** argv) {
 
     // Only a fresh, privately supervised lease supports multiple steps.
     // The legacy single-step example can resume at a paid group boundary.
+    if (journal.active() && window.path.empty()) usage();
     if (window.base) {
         // A new suffix lease covers exactly the rest of one token. It
         // always starts with zero local credit, even on loopback.
@@ -2760,7 +2769,8 @@ int main(int argc, char ** argv) {
         uint8_t paid = 0;
         if (host != "127.0.0.1" || opt.mode != "stream" || (!resident &&
             (!window.read_credit(window.leaf, paid) || paid >= window.max_ticks ||
-             ((private_socket || window.base) && paid != 0) || window.leaf == digest{}))) usage();
+             ((private_socket || window.base || journal.active()) && paid != 0) || window.leaf == digest{} ||
+             !journal.available(window.leaf)))) usage();
         // Only the operator can restart, at a durable paid boundary with
         // the previous connection gone. GIDs restart, QAUTH sequences do not.
         window.prefix = window.answered = window.base + window.group_size * paid;
@@ -2991,7 +3001,9 @@ int main(int argc, char ** argv) {
                     c.in_bytes += payload.size();
                     uint32_t rt = 0;
                     bytes reply;
-                    const bool refused = !window.path.empty() && !window.admit(type, payload);
+                    const bool registering = !window.path.empty() && type == MSG_REGISTER_PACKED_GROUP;
+                    const bool refused = !window.path.empty() && (!window.admit(type, payload) ||
+                        (registering && !window.current_credit()));
                     if (!refused && !window.path.empty() && c.packed_state &&
                         (type == MSG_STAGE_PACKED_KSK || (type == MSG_QUERY_PACKED_MULTI && window.answered % window.group_size == 0))) {
                         c.packed_state->limit_prestage(window.group_offset() + window.group_size);
@@ -3000,8 +3012,16 @@ int main(int argc, char ** argv) {
                     if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
                         // A health probe or failed HELLO must not consume the
                         // grant. Only one client can register on this operator.
-                        if (resident && rt == MSG_OK && type == MSG_REGISTER_PACKED_GROUP && !window.registered)
-                            admitted.insert(window.leaf);
+                        if (registering && rt == MSG_OK && !window.registered) {
+                            // Recheck after weight preparation. If another process
+                            // won, discard this connection and its prepared state.
+                            if (!window.current_credit() || !journal.consume(window.leaf)) {
+                                open = false;
+                                close_reason = "stale or unavailable Pool5 admission";
+                                break;
+                            }
+                            if (resident) admitted.insert(window.leaf);
+                        }
                         if (!window.path.empty() && rt == MSG_OK) window.accepted(type);
                         c.out_bytes += reply.size();
                         c.enqueue_frame(rt, reply);
@@ -3056,7 +3076,7 @@ int main(int argc, char ** argv) {
                     fresh.path = window.path;
                     uint8_t paid = 0;
                     if (!fresh.read_credit(fresh.leaf, paid) || paid != 0 || fresh.leaf == digest{} ||
-                        admitted.count(fresh.leaf) != 0) {
+                        admitted.count(fresh.leaf) != 0 || !journal.available(fresh.leaf)) {
                         ::close(fd);
                         continue;
                     }
