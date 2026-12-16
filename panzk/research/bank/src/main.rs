@@ -55,7 +55,23 @@ fn wrong_last(data: &[u8], parent: &[u8], child: &mut [u8], fault: &str) {
     }
 }
 
-fn main() {
+// Bound each decoded workshop file before building large tables.
+fn load(path: &str) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+    const MAX: u64 = 32 << 20;
+    let mut v = Vec::new();
+    fs::File::open(path)
+        .map_err(|_| "missing file")?
+        .take(MAX + 1)
+        .read_to_end(&mut v)
+        .map_err(|_| "file read")?;
+    if v.len() as u64 > MAX {
+        return Err("workshop file budget");
+    }
+    Ok(v)
+}
+
+fn main() -> Result<(), &'static str> {
     let args: Vec<_> = env::args().collect();
     // Hash oracle for the offline Python Origin.bank_proof differential.
     if args.get(1).map(String::as_str) == Some("keccak") {
@@ -64,10 +80,10 @@ fn main() {
             "{}",
             hex::encode(Keccak256::digest(hex::decode(&args[2]).unwrap()))
         );
-        return;
+        return Ok(());
     }
     let started = Instant::now();
-    let v: Value = serde_json::from_slice(&fs::read(&args[2]).unwrap()).unwrap();
+    let v: Value = serde_json::from_slice(&load(&args[2])?).unwrap();
     let parent = bytes(&v["parent_raw"]);
     assert_eq!(parent.len(), 2048);
     let mut images = vec![];
@@ -104,14 +120,14 @@ fn main() {
     let shared = args[4].as_str();
     assert!(matches!(
         shared,
-        "repeat" | "prefix" | "shared" | "wide" | "joined" | "single"
+        "repeat" | "prefix" | "shared" | "wide" | "joined" | "single" | "packed"
     ));
     let now = Instant::now();
     if args[1] == "native" || args[1] == "replay" {
         let child = native(&images, parent.clone());
         eprintln!("native={:?}", now.elapsed());
         if args[1] == "replay" {
-            let policy: Value = serde_json::from_slice(&fs::read(&args[5]).unwrap()).unwrap();
+            let policy: Value = serde_json::from_slice(&load(&args[5])?).unwrap();
             gate::accept(&v, &policy, &child);
         } else {
             println!("{}", hex::encode(gate::bank(&v, &child)));
@@ -127,20 +143,23 @@ fn main() {
         if fault == "high" {
             child[2047] ^= 128;
         }
-        let proof = proof::run(&images, &parent, &child, shared, None, fault);
+        let proof = proof::run(&images, &parent, &child, shared, None, fault)?;
         child.extend(proof);
         eprintln!("archive={} prove={:?}", child.len(), now.elapsed());
         fs::write(&args[3], child).unwrap();
     } else {
         assert!(matches!(args[1].as_str(), "verify" | "accept"));
-        let archive = fs::read(&args[3]).unwrap();
-        let (child, proof) = archive.split_at(2048);
-        proof::run(&images, &parent, child, shared, Some(proof), "");
+        let archive = load(&args[3])?;
+        let (child, proof) = archive
+            .split_at_checked(2048)
+            .ok_or("missing child vector")?;
+        proof::run(&images, &parent, child, shared, Some(proof), "")?;
         if args[1] == "accept" {
-            let policy: Value = serde_json::from_slice(&fs::read(&args[5]).unwrap()).unwrap();
+            let policy: Value = serde_json::from_slice(&load(&args[5])?).unwrap();
             gate::accept(&v, &policy, child);
         }
         eprintln!("verified={:?}", now.elapsed());
     }
     eprintln!("including input and gate={:?}", started.elapsed());
+    Ok(())
 }

@@ -21,6 +21,8 @@ def main(directory, proofs, cert):
     for name, result, archive in [("credit","fill","credit.bin"), ("expire","expire","expire.bin"),
                                   ("second","second","expire.bin")]:
         receipt = load(directory/(result+".result"))
+        check({"duplicate checkpoint", "replayed outcome", "duplicate collection"}.issubset(
+            receipt["rejected"]), "missing replay controls")
         start = time.monotonic()
         out = verify([name], archive)
         check(out["root"] == receipt["root"] and out["records"] == [receipt["checkpoint"]]

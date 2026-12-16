@@ -163,6 +163,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equal_suffix_with_different_predecessors_stays_distinct() {
+        let a = vec![0; 174];
+        let mut b = a.clone();
+        b[0] = 1;
+        let (calls, ends) = plan(&[(false, a), (false, b)], &[0; 2048], true);
+        assert_eq!(calls[1].bits, calls[35].bits);
+        assert_ne!(calls[1].links, calls[35].links);
+        assert_eq!(intern(calls, ends).0.len(), 68);
+    }
+
+    #[test]
     fn every_root_bit_and_signed_coordinate_matches_native() {
         let circuit = circuit();
         // Nonzero history, exact chunk boundary, incomplete and unbalanced trees.
