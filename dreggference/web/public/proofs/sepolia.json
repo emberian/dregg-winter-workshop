@@ -1,0 +1,188 @@
+{
+  "chainId": 11155111,
+  "profile": "DWWP3S03",
+  "vault": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+  "verifier": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+  "scope": "0x2b05b1fba993f4b13ace01904a89ef4f0383cece6e6a05747c9f3ad344ae73c6",
+  "spendVkDigest": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+  "steps": [
+    {
+      "kind": "deposit",
+      "tx": "0xcc26e2bc58417b5a5a82bd86ddf4f4f934d05c70ddbd7a8c5cb45ac7383f564e",
+      "block": 12347514,
+      "blockHash": "0xa15c933271efaac9c2a4f3378da1751365f141661c0f86c0aea34c950feb3f73",
+      "timestamp": 1797397908,
+      "from": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "to": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+      "method": "depositEthAndCommit(bytes32,bytes32,bytes24)",
+      "valueWei": "200",
+      "gasUsed": 601686,
+      "effectiveGasPriceWei": "7228555",
+      "feeWei": "4349320343730",
+      "receiptUrl": "/proofs/sepolia-1-deposit-receipt.json",
+      "calldataUrl": "/proofs/sepolia-1-deposit-calldata.bin",
+      "calldataBytes": 100,
+      "calldataKeccak256": "0x480ec1a16c3c93654ed5f15d22e11ea33ef33d19ca276ee855ce00495669db21",
+      "commitments": [
+        "0x3d05696f150035fbed296875b5502a93c69c7c3c888db2cbfb9dcafe17e9dd48"
+      ],
+      "nullifiers": [],
+      "memos": [],
+      "root": "0xf260defd07346d631ad42656e988ebf50dfd2bc1c509becedd05678bd0b72ee0"
+    },
+    {
+      "kind": "transfer",
+      "tx": "0x7abced4a62afcf5d09c57224a2012f467346c63b315cf27fd2b56dd6c6eb1636",
+      "block": 12347516,
+      "blockHash": "0x6c2c00f269a853a280336de1cee3e7a9832b92ab18067871415de68890ebd109",
+      "timestamp": 1797397932,
+      "from": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "to": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+      "method": "spendDelivered(bytes,bytes,bytes)",
+      "valueWei": "0",
+      "gasUsed": 11739401,
+      "effectiveGasPriceWei": "7073380",
+      "feeWei": "83037244245380",
+      "receiptUrl": "/proofs/sepolia-2-transfer-receipt.json",
+      "calldataUrl": "/proofs/sepolia-2-transfer-calldata.bin",
+      "calldataBytes": 70468,
+      "calldataKeccak256": "0x48e42131feba930108a50836ff7a4fc6bc02949b8966c6088c6df73f6aa1459c",
+      "commitments": [
+        "0x9e79b94db9972b975f64eaceec7d32fa2a782fd90321a9093c271fb5fcc19880",
+        "0xc4c5880f8b26eba9f2b7fd9bdcaf7e56dfabf83b03a1f182f16707865d9bb9c2",
+        "0x4ebf16439c62144aab75f3af67de3488ed20d48123053dd58b01762706f75d69"
+      ],
+      "nullifiers": [
+        "0xc7ea8e371dfd363531f6d27ee2630efd0048ac7db70f11ffb5d6546b0a0a8b82",
+        "0x1ef8f428464b05b5969b6197b1a7ab535d46314d4045e6dfa7514fb5ceab310a"
+      ],
+      "memos": [
+        {
+          "offset": 516,
+          "bytes": 6386,
+          "url": "/proofs/sepolia-2-transfer-memo.bin",
+          "keccak256": "0x4990108edf0d77fc0ce202425e3193eeb0ffc2fc2ce65cfcf6888d65d1a65443"
+        }
+      ],
+      "statement": {
+        "offset": 132,
+        "bytes": 352,
+        "url": "/proofs/sepolia-2-transfer-statement.bin",
+        "keccak256": "0x58141b150e5dfa66dad7262d8d40e9af0f346b7b1264149da5103c1fcf4378f2"
+      },
+      "proof": {
+        "offset": 6948,
+        "bytes": 63520,
+        "url": "/proofs/sepolia-2-transfer-proof.bin",
+        "keccak256": "0x2ae309a8f4702c5d6d4ace1ab1d950ae5256156541259e373cfa531dccc4889d"
+      },
+      "root": "0xf260defd07346d631ad42656e988ebf50dfd2bc1c509becedd05678bd0b72ee0",
+      "memoHash": "0x4990108edf0d77fc0ce202425e3193eeb0ffc2fc2ce65cfcf6888d65d1a65443",
+      "deliveryDigest": "0xd5e577276f1acde87fe2729700b3e773cf4f1a3ea12ae8eef922fe5da1c414de"
+    },
+    {
+      "kind": "publish",
+      "tx": "0xe3d5d56bf0c52766c5463656319e914e4dbc47e5d2e06217360f4866f2b67a1b",
+      "block": 12347517,
+      "blockHash": "0x9df94e5aebe4ea723adda5c6e55f1ecf16467a5e2c7550af3bf40d127b0432f9",
+      "timestamp": 1797397944,
+      "from": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "to": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+      "method": "commitRoot()",
+      "valueWei": "0",
+      "gasUsed": 165855,
+      "effectiveGasPriceWei": "6928666",
+      "feeWei": "1149153899430",
+      "receiptUrl": "/proofs/sepolia-3-publish-receipt.json",
+      "calldataUrl": "/proofs/sepolia-3-publish-calldata.bin",
+      "calldataBytes": 4,
+      "calldataKeccak256": "0x933469d33fb07b0d40384162c94e1053900d7859533f8416a3c63a744bc55e5c",
+      "commitments": [],
+      "nullifiers": [],
+      "memos": [],
+      "root": "0xf9bcd0884637b10ce019332b98e4b9191d1852928877818e503fd28176863ed7"
+    },
+    {
+      "kind": "exit",
+      "tx": "0xc2fd2524c871226c31947b47277ce4a3fcaabffa31838d5fa3ba3e8466c264de",
+      "block": 12347519,
+      "blockHash": "0x46bedfeebaa26d8639683c7b29dff3140d93a88b3ac80d909fda3d230f74b002",
+      "timestamp": 1797397968,
+      "from": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "to": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+      "method": "spendDelivered(bytes,bytes,bytes)",
+      "valueWei": "0",
+      "gasUsed": 11259423,
+      "effectiveGasPriceWei": "6924745",
+      "feeWei": "77968633122135",
+      "receiptUrl": "/proofs/sepolia-4-exit-receipt.json",
+      "calldataUrl": "/proofs/sepolia-4-exit-calldata.bin",
+      "calldataBytes": 64196,
+      "calldataKeccak256": "0x9eaa9ea39d3087f317c5f2058c51d870c4f0000ca9d6cfcee9da2ab988a3dea4",
+      "commitments": [],
+      "nullifiers": [
+        "0x364b6b76eadbdda2a9f5a2ce0ce128d77278fb60672d5c81688a3bb98c5233e7",
+        "0x291f2ffd88a24bdd76c90e9086bcc5df82378ae0efce5fe255a7c25dbaf94db8"
+      ],
+      "memos": [],
+      "statement": {
+        "offset": 132,
+        "bytes": 352,
+        "url": "/proofs/sepolia-4-exit-statement.bin",
+        "keccak256": "0x858122649bc79df6b071c0112d1d2485074e361e50996350c3aab9eace7ee0b4"
+      },
+      "proof": {
+        "offset": 548,
+        "bytes": 63648,
+        "url": "/proofs/sepolia-4-exit-proof.bin",
+        "keccak256": "0x87ec55c2552538a0b03e59259b0a2417809b9d3d8efcc9d61eda01325d807727"
+      },
+      "root": "0xf9bcd0884637b10ce019332b98e4b9191d1852928877818e503fd28176863ed7",
+      "memoHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+      "exitWei": "150",
+      "recipient": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "deliveryDigest": "0xd619c981f29654bdd6956d60846750ee5603843532e4c03413c1f7310270425b"
+    },
+    {
+      "kind": "exit",
+      "tx": "0xf1b8ddf8e15146a0bde81ff31c82ece42bfcc6c1f3a03d0a0a21162728fa10ef",
+      "block": 12347520,
+      "blockHash": "0x483c7f1f4414de20e9c279a1faf4802398fd85db7fa9fc24e26f4c72310a8572",
+      "timestamp": 1797397992,
+      "from": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "to": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+      "method": "spendDelivered(bytes,bytes,bytes)",
+      "valueWei": "0",
+      "gasUsed": 11246440,
+      "effectiveGasPriceWei": "7151693",
+      "feeWei": "80431086222920",
+      "receiptUrl": "/proofs/sepolia-5-exit-receipt.json",
+      "calldataUrl": "/proofs/sepolia-5-exit-calldata.bin",
+      "calldataBytes": 64164,
+      "calldataKeccak256": "0x4bdaab121540050aaa67c4b1df380ac212d71f32253dfa7e68e031ad497adf25",
+      "commitments": [],
+      "nullifiers": [
+        "0x1291fa4511d81fd31835860a1f0d78369354237b230251a3fa2d8dec5b1993ab",
+        "0xf2dc366a2aaf4c28ddbd7cbad7ae7d341c1a072cd4e98eb26088bbc63b511871"
+      ],
+      "memos": [],
+      "statement": {
+        "offset": 132,
+        "bytes": 352,
+        "url": "/proofs/sepolia-5-exit-statement.bin",
+        "keccak256": "0x4617af4a1b8878b5b1aa285fb6009300eb5386b1a061f866d16ed4a6fe064d2c"
+      },
+      "proof": {
+        "offset": 548,
+        "bytes": 63616,
+        "url": "/proofs/sepolia-5-exit-proof.bin",
+        "keccak256": "0x9b9665e2b9787887ae8304b48d2a2656692f459b1f5f58c1a1c5cad46d00a954"
+      },
+      "root": "0xf9bcd0884637b10ce019332b98e4b9191d1852928877818e503fd28176863ed7",
+      "memoHash": "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+      "exitWei": "50",
+      "recipient": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+      "deliveryDigest": "0x313d5f1bb24fafe855eb451c2de3ff60164059cc23f835b0871bcb9e1e1e9d12"
+    }
+  ]
+}
