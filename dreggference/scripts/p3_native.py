@@ -51,8 +51,8 @@ if __name__ == "__main__":
     )
     ap.add_argument("--split", action="store_true", help="Use three independent output recipients")
     args = ap.parse_args()
-    if args.split and (not args.salted or args.batch):
-        ap.error("--split requires direct --salted delivery")
+    if args.split and not args.salted:
+        ap.error("--split requires --salted delivery")
     if args.salted and (not args.delivery or args.export_public):
         ap.error("--salted requires --delivery, without packet export")
     if args.delivery and (

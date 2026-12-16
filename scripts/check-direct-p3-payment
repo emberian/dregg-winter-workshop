@@ -132,25 +132,32 @@ def check_trade(rows, rate, target):
 
 def check_batch(run, target):
     check_setup(run["setup"], batch=True)
-    payment, withdrawal = run["phases"]
+    phases = run["phases"]
     result = run["result"]
     width = result["width"]
+    split = result.get("split", False)
+    amounts = [80, 70, 50] if split else [200]
+    if len(phases) != 1 + len(amounts) or result.get("amounts", [200]) != amounts:
+        raise ValueError("wrong withdrawal schedule")
+    if split and (not result.get("salted") or [p["slot"] for p in phases] != [-1, 0, 1, 2]):
+        raise ValueError("missing recipient or change phase")
+    scans = width * len(amounts)
     encrypted=result.get("encryptedDelivery",False)
-    if encrypted and (result.get("invoiceRetained") is not False or result.get("coldScans")!=width
-                      or result.get("spentRescans")!=width or result.get("memoBytes")!=6386):
+    if encrypted and (result.get("invoiceRetained") is not False or result.get("coldScans")!=scans
+                      or result.get("spentRescans")!=scans or result.get("memoBytes")!=6386):
         raise ValueError("missing independent discovery evidence")
     salted = result.get("salted", False)
     if salted and not encrypted:
         raise ValueError("salted batch must include encrypted delivery")
-    roots = payment["roots"] + withdrawal["roots"]
-    if width not in (8,16) or len(set(roots)) != width//4:
+    roots = [root for phase in phases for root in phase["roots"]]
+    if width not in (8,16) or len(set(roots)) != len(phases)*width//8:
         raise ValueError("wrong number of independent subtrees")
     if (result.get("batchSettled") is not True or result.get("emptyReserves") is not True
             or result["allPaidWei"] != 200*width or len(result["funding"]) != 2*width
-            or any(len(phase["roots"]) != width//8 for phase in (payment,withdrawal))):
+            or any(len(phase["roots"]) != width//8 for phase in phases)):
         raise ValueError("incomplete batch settlement")
     fit = True
-    for exit_mode, phase in enumerate((payment, withdrawal)):
+    for exit_mode, phase in enumerate(phases):
         if phase.get("salted", False) is not salted:
             raise ValueError("mixed batch transcript profiles")
         if (phase["scope"] != "DirectP3Lab" or phase["rate"] != result["rate"]
@@ -193,13 +200,16 @@ def check_batch(run, target):
                 or phase["perPayment"]*width != phase["total"]):
             raise ValueError("wrong full phase costs")
         fit &= phase["total"] <= target*width
-        label = "withdrawals" if exit_mode else "transfers"
+        label = "change withdrawals" if exit_mode == 3 else "withdrawals" if exit_mode else "transfers"
         print(f'rate {phase["rate"]}  {width} {label}  {phase["total"]:,} gas  {phase["perPayment"]:,} per row including certificate and publication')
-    if (payment["total"] + withdrawal["total"] != result["throughExit"]
-            or payment["controlTotal"]+withdrawal["controlTotal"] != result["controlThroughExit"]
+    if (sum(p["total"] for p in phases) != result["throughExit"]
+            or sum(p["controlTotal"] for p in phases) != result["controlThroughExit"]
             or result["perPaymentThroughExit"]*width != result["throughExit"]):
         raise ValueError("wrong combined payment and withdrawal accounting")
-    print(f'per payment through withdrawal  {result["perPaymentThroughExit"]:,} gas')
+    if split:
+        print(f'per external payment {phases[0]["total"]/(2*width):,.1f} gas, through both recipient exits and change {result["throughExit"]/(2*width):,.1f} gas')
+    else:
+        print(f'per payment through withdrawal  {result["perPaymentThroughExit"]:,} gas')
     return fit
 
 
@@ -279,10 +289,10 @@ def main():
     cli.add_argument("--delivery",action="store_true",help="Encrypted discovery and withdrawal from public logs without a retained invoice")
     cli.add_argument("--salted",action="store_true",help="isolated S03 salted Merkle delivery profile")
     cli.add_argument("--stream-salts", action="store_true", help="Build S03 with seed-backed salt rows")
-    cli.add_argument("--split", action="store_true", help="One exact-value S03 spend to three recipients with independent exits")
+    cli.add_argument("--split", action="store_true", help="Three S03 outputs, with the third as fresh change in batch mode")
     args = cli.parse_args()
-    if args.split and (not args.salted or args.batch):
-        cli.error("--split requires direct --salted delivery")
+    if args.split and not args.salted:
+        cli.error("--split requires --salted delivery")
     if args.salted and (not args.delivery or args.rfq):
         cli.error("--salted requires --delivery")
     if args.delivery and (args.rfq or args.unfolded or args.export_public):
@@ -316,9 +326,15 @@ def main():
         archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
         if args.salted:
             archive="p3-salted-joint.json"
+        if args.split:
+            archive="p3-change-joint.json"
         batch = json.loads((ROOT/"docs/notes"/archive).read_text())
         runs=batch["runs"]
         expected={(5,8),(8,16)} if args.delivery else {(5,8),(8,8),(8,16)}
+        if args.split:
+            expected={(5,8)}
+        if any(run["result"].get("split", False) is not args.split for run in runs):
+            raise ValueError("wrong batch output profile")
         if len(runs) != len(expected) or any(run["result"].get("salted", False) is not args.salted for run in runs):
             raise ValueError("wrong batch archive profile")
         if any(bool(run["result"].get("encryptedDelivery"))!=args.delivery for run in runs) or {(r["result"]["rate"],r["result"]["width"]) for r in runs}!=expected:
@@ -420,7 +436,7 @@ def main():
         print(output, end="")
         if args.batch:
             record = batch_record(output)
-            if record["result"].get("salted", False) is not args.salted:
+            if record["result"].get("salted", False) is not args.salted or record["result"].get("split", False) is not args.split:
                 raise ValueError("wrong batch transcript profile")
             if bool(record["result"].get("encryptedDelivery")) != args.delivery or record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
                 raise ValueError("inconsistent batch profile")

@@ -7,6 +7,7 @@ import { createServer, preview } from "vite";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
+const change = require("../../../docs/notes/p3-change-joint.json").runs[0];
 const split = require("../../../docs/notes/p3-split-delivery.json");
 const salted = require("../../../docs/notes/p3-salted-joint.json");
 const [file, dir] = process.argv.slice(2);
@@ -120,6 +121,14 @@ try {
       assert.ok((await result()).includes(String(throughExit / 1e9)));
       await page.selectOption("[data-recipient]", String(width - 1));
       const journey = await text("[data-journey]");
+      if (change.result.width === width) {
+        await page.click("[data-change] summary");
+        for (const n of [0, 2, 3]) {
+          await page.selectOption("[data-exits]", String(n));
+          const total = change.phases.slice(0, n + 1).reduce((sum, phase) => sum + phase.total, 0);
+          assert.ok((await text("[data-change-total]")).includes(total.toLocaleString("en-US")));
+        }
+      }
       const payment = split.runs.find((r) => r.rate === batch.result.rate).receipt;
       await page.click("[data-split] summary");
       assert.ok((await text("[data-split-bill]")).includes(payment.throughAllExits.toLocaleString("en-US")));
