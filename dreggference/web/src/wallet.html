@@ -2,11 +2,21 @@
   <symbol id="wallet-lock-icon" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></symbol>
   <symbol id="wallet-refresh-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-3L3 10m0-6v6h6m-5 4a8 8 0 0 0 14 3l3-3m0 6v-6h-6"/></symbol>
   <symbol id="wallet-copy-icon" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol>
+  <linearGradient id="wallet-sol-foil" x2=".4" y2="1"><stop stop-color="#63ffbf"/><stop offset=".54" stop-color="#64c9f9"/><stop offset="1" stop-color="#bc8cff"/></linearGradient>
+  <linearGradient id="wallet-glass" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".48"/><stop offset=".48" stop-color="#fff" stop-opacity=".13"/><stop offset=".5" stop-opacity=".08"/><stop offset="1" stop-opacity=".2"/></linearGradient>
+  <symbol id="wallet-sol-icon" viewBox="0 0 32 32">
+    <circle cx="16" cy="16" r="16" fill="#13203b"/>
+    <path d="m6 12 3.5-4H26l-3.5 4zm0 2h16.5l3.5 4H9.5zm0 10 3.5-4H26l-3.5 4z" fill="url(#wallet-sol-foil)"/>
+  </symbol>
 </svg>
 
 <div class="account-heading">
   <div class="title-group">
     <h1><a id="tab-wallet" href="#wallet">Portfolio</a><span id="wallet-route"></span></h1>
+    <div class="wallet-chain">
+      <svg class="coin" aria-hidden="true" viewBox="0 0 32 32"><use href="#wallet-sol-icon"/><circle cx="16" cy="16" r="15" fill="url(#wallet-glass)"/></svg>
+      Solana Devnet <a href="#sepolia">Open Sepolia wallet →</a>
+    </div>
     <p id="passkey-help">Each wallet uses a separate passkey with PRF support.</p>
   </div>
   <div id="locked-actions" class="actions">
@@ -29,10 +39,10 @@
       <div class="panel-heading">
         <h2 id="balances-heading">Shielded balances</h2>
         <nav class="transfers" aria-label="Wallet actions">
-          <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>Send</a>
-          <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 5 5 19M18 19H5V6"/></svg>Receive</a>
-          <a href="#swap" id="tab-swap"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4m5 14H4l4 4"/></svg>Swap</a>
-          <a href="#faucet" id="tab-faucet"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>Faucet</a>
+          <a href="#send" id="tab-send"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 10 22 2 14 22l-3-9z" fill="currentColor" fill-opacity=".19"/><path d="M11 13 22 2"/></svg>Send</a>
+          <a href="#receive" id="tab-receive"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v12M7 9l5 5 5-5"/><path d="M3 14v7h18v-7" fill="currentColor" fill-opacity=".17"/></svg>Receive</a>
+          <a href="#swap" id="tab-swap"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18l-5-5m5 13H3l5 5"/></svg>Swap</a>
+          <a href="#faucet" id="tab-faucet"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2C10 6 5 11 5 15a7 7 0 1 0 14 0C19 11 14 6 12 2Z" fill="currentColor" fill-opacity=".19"/><path d="M9 15a3 3 0 0 0 3 3"/></svg>Faucet</a>
         </nav>
       </div>
       <table class="holdings">
@@ -50,7 +60,7 @@
           <tr>
             <th scope="row">
               <span class="asset">
-                <svg class="token" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="16" fill="#191e24"/><path d="m7 12 3-3h15l-3 3zm0 2.5h15l3 3H10zM7 23l3-3h15l-3 3z" fill="#a8e0d5"/></svg>
+                <svg class="token" viewBox="0 0 32 32" aria-hidden="true"><use href="#wallet-sol-icon"/></svg>
                 <span>wSOL<small>Wrapped SOL</small></span>
               </span>
             </th>
@@ -70,6 +80,7 @@
       <div id="balance-lock" class="panel-row">
         <svg class="icon" aria-hidden="true"><use href="#wallet-lock-icon"/></svg>
         Unlock to scan for your notes.
+        <a href="#recover">Recover a send or swap →</a>
       </div>
       <div id="workspace" hidden>
         <div class="panel-row split">
@@ -119,6 +130,7 @@
         <thead><tr><th>Transaction</th><th>Route</th><th>Signature</th></tr></thead>
         <tbody id="recent-transactions"><tr><td colspan="3">Checking the relay…</td></tr></tbody>
       </table>
+      <div class="panel-row"><span>Public Solana Devnet transactions</span><a href="#explorer">Inspect a proof →</a></div>
     </section>
   </div>
 
@@ -132,7 +144,7 @@
 
       <fieldset id="transaction-fields" disabled>
         <div id="panel-receive" class="stack" hidden>
-          <p>Share this public descriptor with a sender to receive shielded notes. It contains no viewing or spending key.</p>
+          <p>Share this descriptor to receive shielded notes on Solana Devnet. It contains no viewing or spending key.</p>
           <div class="address-box">
             <code id="receiving-address">—</code>
             <button class="primary" id="copy-address" type="button"><svg class="icon" aria-hidden="true"><use href="#wallet-copy-icon"/></svg>Copy descriptor</button>
@@ -141,6 +153,7 @@
             <dt>Owner root</dt><dd id="owner-root"></dd>
             <dt>Passkey credential</dt><dd id="credential-id"></dd>
           </dl>
+          <a href="#send">Send to a contact →</a>
         </div>
 
         <div id="panel-faucet" class="stack" hidden>
@@ -180,8 +193,15 @@
               </div>
             </div>
             <p id="swap-route-status" role="status">Checking the swap route…</p>
-            <p>The relay sees your order. If a reply is lost, check the saved order before retrying.</p>
-            <button class="primary" id="swap-submit" type="submit" disabled>Prove and submit swap</button>
+            <div class="swap-visibility" id="swap-privacy">
+              <strong>Public trade · shielded inputs</strong>
+              <p>Devnet publishes the tokens, amount, minimum and fill. Your owner root links swaps from this wallet.</p>
+              <p>The relay gets your receiving address, fill secret and order salt. It creates your proceeds note. Your browser encrypts your change note before sending it.</p>
+              <a href="#image/swap">Trace a settled swap →</a>
+              <a href="#lab/exchange">Compare two shielded payments in Workshop →</a>
+            </div>
+            <p>If a reply is lost, check the saved order before retrying.</p>
+            <button class="primary" id="swap-submit" type="submit" aria-describedby="swap-privacy" disabled>Prove and submit swap</button>
             <div class="operation-result" id="swap-result" aria-live="polite" hidden></div>
           </form>
         </div>
@@ -193,7 +213,8 @@
               <label>Amount<input id="send-amount" inputmode="decimal" value="1" required></label>
             </div>
             <div class="split"><p id="send-available">Available —</p><a id="send-get-funds" href="#faucet">Faucet →</a></div>
-            <label>Recipient<select id="send-contact" autocomplete="off"><option value="">Enter a descriptor manually</option></select></label>
+            <div class="split"><label for="send-contact">Recipient</label><a href="#receive">My descriptor →</a></div>
+            <select id="send-contact" autocomplete="off"><option value="">Enter a descriptor manually</option></select>
             <label>Recipient descriptor<textarea id="send-recipient" autocomplete="off" rows="2" placeholder="dreggfi5:…" required spellcheck="false"></textarea></label>
             <div id="contact-review" class="operation-result" role="status" hidden></div>
             <details id="contact-add">
@@ -215,7 +236,7 @@
             </fieldset>
             <div class="split"><span>Association proof</span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
             <button class="primary" id="send-submit" type="submit" disabled>Prove and send privately</button>
-            <p>The relay covers gas. This tab keeps a send reference until a scan finds your change or you forget it.</p>
+            <p>The relay covers gas. This tab keeps a send reference until a scan finds your change or you forget it. <a href="#recover">Check a previous send →</a></p>
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
           </form>
         </div>
@@ -243,7 +264,7 @@
 
     <div class="column">
       <section class="panel settings" aria-labelledby="settings-heading">
-        <div class="panel-heading"><h2 id="settings-heading">Proof settings</h2></div>
+        <div class="panel-heading"><h2 id="settings-heading">Proof settings</h2><a href="#lab/prover">Benchmark →</a></div>
         <dl class="kv">
           <div><dt>Browser prover</dt><dd id="prover-pill"><span class="status-dot" id="prover-dot"></span><span id="prover-label">Loading…</span></dd></div>
           <div><dt>Spend tier</dt><dd id="spend-tier">—</dd></div>
