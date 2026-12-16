@@ -6,6 +6,9 @@ use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use row_invoice::decode;
 use solana_transaction::Transaction;
 
+#[path = "recovery.rs"]
+mod recovery;
+
 fn read() -> String {
     let mut line = String::new();
     assert!(std::io::stdin().read_line(&mut line).unwrap() > 0);
@@ -94,6 +97,10 @@ fn bank() {
     assert!(exit_range(CAPITAL, UPLOAD, costs, NET + FEE, NET)
         .unwrap()
         .contains(&FEE));
+    let recovery = std::env::var("AGAVE_RECOVERY").ok();
+    if recovery.is_some() {
+        recovery::admit(marker_rent, writes as u64 + 1, MAX_TURNS as u64);
+    }
     println!("@scope {}", hex(&vault.scope()));
     let issued = decode(&read());
     let invoice = &issued[..169];
@@ -133,9 +140,15 @@ fn bank() {
     let [(index, capsule)] = snapshot.capsules.as_slice() else {
         panic!("missing capsule")
     };
+    let writer_key = if recovery.is_some() {
+        println!("@writer");
+        read().parse().unwrap()
+    } else {
+        writer.pubkey()
+    };
     let fee = RowFeeQuote {
         sponsor,
-        writer: writer.pubkey(),
+        writer: writer_key,
         total: FEE,
         capital_bps: CAPITAL,
         upload_bps: UPLOAD,
@@ -154,7 +167,7 @@ fn bank() {
         hex(&hints),
         hex(program.as_ref()),
         hex(sponsor.as_ref()),
-        hex(writer.pubkey().as_ref()),
+        hex(writer_key.as_ref()),
         quote.net().unwrap()
     );
     let proof = decode(&wallet_reply(vault, &[false, false]));
@@ -162,66 +175,97 @@ fn bank() {
     let stmt = v::statement(public, proof[352..384].try_into().unwrap());
     println!("@slot");
     let slot: u64 = read().parse().unwrap();
-    let stage = RowStage::new(program, writer.pubkey(), vault.schedule, &stmt)
+    let partial = matches!(recovery.as_deref(), Some("partial" | "last"));
+    let stage = RowStage::new(program, writer_key, vault.schedule, &stmt)
         .unwrap()
-        .leased(sponsor, slot + 2000);
+        .leased(
+            sponsor,
+            slot + match recovery.as_deref() {
+                Some("partial") => 24,
+                Some("last") => 130,
+                _ => 2000,
+            },
+        );
     quote.check(&stage, &stmt).unwrap();
     let lease = stage.lease.unwrap();
     let size = size(STATEMENT + proof.len() - 384).unwrap() + LEASE_HEADER - HEADER;
     println!("@rent {size}");
     let line: u64 = read().parse().unwrap();
     assert!((1..=2_500_000_000).contains(&line));
-    let reserve = lease.reserve(program, writer.pubkey());
-    assert!(account(reserve).is_none());
-    submit(
-        &payer,
-        &[
-            transfer(&sponsor, &writer.pubkey(), 10_000_000),
-            transfer(&sponsor, &closer.pubkey(), 10_000_000),
-            lease.fund(program, writer.pubkey(), line),
-        ],
-    );
-    let packets = stage.packets(&stmt, &proof[384..], false).unwrap();
-    let mut it = packets.into_iter().flatten();
-    submit(&writer, &[it.next().unwrap()]);
-    // Legacy packets get one contiguous write each. A nonempty write
-    // already grows the stage, so empty v1 growth cranks are redundant.
-    // Rechunk the whole payload, not each pre-existing v1 page.
-    let template = it.find(|ix| ix.data[0] == WRITE).unwrap();
-    let payload = [&stmt[..], &proof[384..]].concat();
-    for (page, b) in payload.chunks(CHUNK).enumerate() {
-        let offset = u32::try_from(page * CHUNK).unwrap();
-        let data = [&[WRITE][..], &offset.to_le_bytes(), b].concat();
-        submit(
-            &writer,
-            &[Instruction {
-                data,
-                ..template.clone()
-            }],
+    let reserve = lease.reserve(program, writer_key);
+    let turns = if recovery.is_some() {
+        let count = recovery::drive(
+            &payer,
+            vault,
+            stage,
+            quote,
+            line,
+            &stmt,
+            &proof[384..],
+            marker_rent,
+            partial,
         );
-    }
-    let mut turns = 0;
-    while let Some((owner, data)) = account(stage.address) {
-        let packet = quote
-            .next_packet(
-                &vault,
-                &stage,
-                owner,
-                &data,
-                closer.pubkey(),
-                snapshot.first,
-                snapshot.next(),
-            )
-            .unwrap();
-        assert!(turns < MAX_TURNS);
-        submit(&closer, &packet);
-        turns += 1;
-    }
-    assert_eq!(vault.read_outcome(&t, account).unwrap(), outcome);
-    println!("@recall {reserve} {} {}", writer.pubkey(), closer.pubkey());
-    assert_eq!(read(), "ok");
-    submit(&payer, &[lease.reclaim(program, writer.pubkey(), true)]);
-    assert!(account(reserve).is_none());
+        assert!(account(reserve).is_none());
+        assert_eq!(vault.read_outcome(&t, account).unwrap(), outcome);
+        if partial {
+            println!("@cleaned");
+            assert_eq!(wallet_reply(vault, &[false, false]), "done");
+            return;
+        }
+        count
+    } else {
+        assert!(account(reserve).is_none());
+        submit(
+            &payer,
+            &[
+                transfer(&sponsor, &writer.pubkey(), 10_000_000),
+                transfer(&sponsor, &closer.pubkey(), 10_000_000),
+                lease.fund(program, writer.pubkey(), line),
+            ],
+        );
+        let packets = stage.packets(&stmt, &proof[384..], false).unwrap();
+        let mut it = packets.into_iter().flatten();
+        submit(&writer, &[it.next().unwrap()]);
+        // Legacy packets get one contiguous write each. A nonempty write
+        // already grows the stage, so empty v1 growth cranks are redundant.
+        // Rechunk the whole payload, not each pre-existing v1 page.
+        let template = it.find(|ix| ix.data[0] == WRITE).unwrap();
+        let payload = [&stmt[..], &proof[384..]].concat();
+        for (page, b) in payload.chunks(CHUNK).enumerate() {
+            let offset = u32::try_from(page * CHUNK).unwrap();
+            let data = [&[WRITE][..], &offset.to_le_bytes(), b].concat();
+            submit(
+                &writer,
+                &[Instruction {
+                    data,
+                    ..template.clone()
+                }],
+            );
+        }
+        let mut turns = 0;
+        while let Some((owner, data)) = account(stage.address) {
+            let packet = quote
+                .next_packet(
+                    &vault,
+                    &stage,
+                    owner,
+                    &data,
+                    closer.pubkey(),
+                    snapshot.first,
+                    snapshot.next(),
+                )
+                .unwrap();
+            assert!(turns < MAX_TURNS);
+            submit(&closer, &packet);
+            turns += 1;
+        }
+        assert_eq!(vault.read_outcome(&t, account).unwrap(), outcome);
+        println!("@recall {reserve} {} {}", writer.pubkey(), closer.pubkey());
+        assert_eq!(read(), "ok");
+        submit(&payer, &[lease.reclaim(program, writer.pubkey(), true)]);
+        assert!(account(reserve).is_none());
+        turns
+    };
     println!(
         "@net {} {} {} {}",
         recipient,

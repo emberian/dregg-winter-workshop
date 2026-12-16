@@ -73,10 +73,24 @@ def account(key, commitment="confirmed"):
 
 
 def run(bank, origin, mint):
+    recovery = None
+    if mode := os.environ.get("AGAVE_RECOVERY"):
+        from agave_recovery import Recovery
+
+        assert mode in ("partial", "last", "full", "handoff")
+        recovery = Recovery(mode, rpc, balance, account)
+    try:
+        _exercise(bank, origin, mint, recovery)
+    finally:
+        if recovery:
+            recovery.stop()
+
+
+def _exercise(bank, origin, mint, recovery):
     genesis = dec(rpc("getGenesisHash"))
     rent = rpc("getMinimumBalanceForRentExemption", 8)
     send(bank, PROGRAM, genesis, rent)
-    scope = message(bank, "scope")
+
     stats = []
     net = []
     stage = {}
@@ -116,7 +130,10 @@ def run(bank, origin, mint):
                     and image != "-"
                     and image[32:40] == b"DRGROW01"
                 ):
-                    assert len(image) == stage["bytes"] + 32
+                    if recovery and recovery.partial:
+                        assert 32 < len(image) <= stage["bytes"] + 32
+                    else:
+                        assert len(image) == stage["bytes"] + 32
                     stage["locked"] = balance(arg)
                 send(bank, image)
             elif op == "hash":
@@ -143,10 +160,13 @@ def run(bank, origin, mint):
             elif op == "net":
                 net.extend(arg.split())
                 assert balance(net[0]) == NET and balance(net[1]) == 0
+            elif recovery:
+                recovery.dispatch(bank, op, arg, stage, handle, post)
             else:
                 raise RuntimeError(op)
         raise RuntimeError("bank stopped before " + tag)
 
+    scope = handle(bank, "scope")
     with Recipient(scope, PROGRAM.hex(), AMOUNT, legacy_agave=True) as wallet:
         wallet.issue(bank)
         invoice = bytes.fromhex(message(bank, "invoice"))
@@ -187,7 +207,42 @@ def run(bank, origin, mint):
         print("locally finalized fill paid", result["solver_delta"], flush=True)
         pre_service = balance(mint)
         send(bank, "paid")
-        wallet.withdraw(bank, send, handle)
+        partial = recovery is not None and recovery.partial
+        wallet.withdraw(bank, send, handle, interrupted=partial)
+        if recovery:
+            assert not balance(recovery.reserve) and not balance(recovery.addr)
+            assert account(key) == a
+            assert balance(pool) == backing - (0 if partial else AMOUNT)
+            assert [probe[0] for probe in recovery.probes] == (
+                ["keeper"] if partial else ["writer", "closer"]
+            )
+            assert all(fee == 5000 for _, _, fee in stats)
+            if not partial:
+                assert (
+                    balance(net[1]) == 1_000_000 and balance(net[0]) == NET - 1_005_000
+                )
+            # Exclude service floats when calculating sponsor profit.
+            expected = 25000 - 15000 - 3 * 5000 if partial else 54000 - 5 * 5000
+            if recovery.handoff:
+                expected -= 5000
+            assert (
+                balance(mint) - pre_service + sum(recovery.initial.values()) == expected
+            )
+            print(
+                json.dumps(
+                    {
+                        "partial": partial,
+                        "stage": stage,
+                        "starting": recovery.initial,
+                        "probes": recovery.probes,
+                        "transactions": len(stats),
+                        "limits": recovery.limits,
+                        "pool_debit": backing - balance(pool),
+                        "sponsor_change": balance(mint) - pre_service,
+                    }
+                )
+            )
+            return
         assert balance(pool) == backing - AMOUNT
         assert balance(net[1]) == 1000000 and balance(net[0]) == NET - 1005000
         assert account(key) == a

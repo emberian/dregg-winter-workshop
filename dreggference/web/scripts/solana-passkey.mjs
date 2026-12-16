@@ -138,6 +138,12 @@ export async function claimSession(browser,base,scope,program,gross,billingFd,le
     assert.notEqual(proof,"unavailable");
     reply(proof);
     const blockhash = await read();
+    if (legacyAgave && blockhash==="recovered-unspent") {
+      // Reopen after an expired partial upload. Never expose the second proof.
+      assert.notEqual(await reopen(page=>spend(page)),"unavailable");
+      reply("unspent");
+      return;
+    }
     reply(await reopen(page=>signOnward(page,blockhash)));
     assert.equal(await read(),"spent");
     assert.equal(await reopen(page=>spend(page)),"unavailable");
