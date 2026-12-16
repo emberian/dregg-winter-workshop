@@ -78,7 +78,7 @@ impl SettlementPackage {
     }
 
     fn prepare(
-        mut route: Route,
+        route: Route,
         witness: &Pool5PayWordSettleWitness,
         notes: [Option<DrgPool5Note>; 2],
         recipients: [Option<&WalletPublicDescriptor>; 2],
@@ -117,7 +117,9 @@ impl SettlementPackage {
         if envelopes.is_empty() {
             return Err("empty settlement".into());
         }
-        route.memo_hash = digest(&envelopes);
+        let route = route
+            .bind_delivery(digest(&envelopes))
+            .map_err(|e| e.to_string())?;
         let job = Job::prove(route, witness, tier).map_err(|e| e.to_string())?;
         Ok(Self { job, envelopes })
     }
@@ -128,10 +130,14 @@ impl SettlementPackage {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        serde_json::to_writer(&mut temp, self).map_err(|e| e.to_string())?;
-        temp.flush()
-            .and_then(|_| temp.as_file().sync_all())
-            .map_err(|e| e.to_string())?;
+        // Large proof arrays otherwise generate a file write for each
+        // integer and comma. Surface any buffered error before publishing.
+        {
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, &mut temp);
+            serde_json::to_writer(&mut out, self).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
         temp.persist_noclobber(path)
             .map_err(|e| e.error.to_string())?;
         File::open(dir)
@@ -236,7 +242,12 @@ fn offline_collection_reopens_for_both_wallets() {
     package.save_new(&path).unwrap();
     drop(package);
     let reopened = SettlementPackage::load(&path).unwrap();
-    reopened.job.verify().unwrap();
+    let tier = SolanaSecurityTier::Everyday80;
+    reopened.job.verify_claim(&w, route, tier).unwrap();
+    let mut pinned = reopened.job.route();
+    reopened.job.verify_claim(&w, pinned, tier).unwrap();
+    pinned.memo_hash[0] ^= 1;
+    assert!(reopened.job.verify_claim(&w, pinned, tier).is_err());
     let statement = w.build_statement_and_trace().unwrap().0;
     let cms = [statement.payee_proceeds_cm, statement.payer_refund_cm];
     tree.insert(cms[0]).unwrap();

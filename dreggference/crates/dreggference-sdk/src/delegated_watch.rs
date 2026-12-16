@@ -3,7 +3,7 @@
 //! Keep the latest checkpoint pin independently of the sealed bytes. No signing authority travels.
 use crate::{
     dreggfi_router::{ChainShieldedPool, WalletPublicDescriptor},
-    service_watch::{ServiceWatch, WatchAction},
+    service_watch::{PayerEvidence, ServiceWatch, SettlementStatus, WatchAction},
 };
 use dreggference_wire::{pool5_payword::Pool5PayWordChannelTerms, receipt::sha256};
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
@@ -84,6 +84,40 @@ pub struct CollectionLimits {
     pub last_pool_slot: u64,
 }
 
+/// The exact request handed to the settler. A request ID identifies the
+/// signed observation locally, never a receipt of host consumption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectionAttempt {
+    pub request_id: [u8; 32],
+    pub ticks: u32,
+    pub amount: u64,
+    pub grant_era: u64,
+    pub pool_slot: u64,
+}
+
+/// Private controller view. Keep scheduling history separate from observed
+/// host effects. Cancellation only withdraws an unanswered recommendation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollectionProgress {
+    pub verified_ticks: u32,
+    pub pending: Option<[u8; 32]>,
+    pub last_cancelled: Option<[u8; 32]>,
+    pub last_attempt: Option<CollectionAttempt>,
+    pub settlement: SettlementStatus,
+}
+
+impl CollectionProgress {
+    /// True if the winning payout matches the last request. This does not
+    /// attribute that spend to a specific sponsor, transaction or relay.
+    pub fn payout_matches_attempt(&self) -> Option<bool> {
+        let attempt = self.last_attempt?;
+        let SettlementStatus::Applied { ticks, paid, .. } = self.settlement else {
+            return None;
+        };
+        Some(ticks == u64::from(attempt.ticks) && paid == attempt.amount)
+    }
+}
+
 struct Pending {
     issued_era: u64,
     last_pool_slot: u64,
@@ -96,6 +130,8 @@ pub struct DelegatedWatch {
     recipient: WalletPublicDescriptor,
     watch: ServiceWatch,
     pending: Option<Pending>,
+    last_attempt: Option<CollectionAttempt>,
+    last_cancelled: Option<[u8; 32]>,
 }
 impl DelegatedWatch {
     pub fn new(
@@ -111,6 +147,8 @@ impl DelegatedWatch {
             authority,
             recipient,
             pending: None,
+            last_attempt: None,
+            last_cancelled: None,
         })
     }
     pub fn accept(&mut self, frame: &[u8]) -> Result<(), String> {
@@ -122,6 +160,59 @@ impl DelegatedWatch {
     pub fn plan(&mut self, pool: &ChainShieldedPool, slot: u64) -> Result<WatchAction, String> {
         self.watch.plan(pool, slot)
     }
+    /// The controller can still inspect the result after revocation or
+    /// expiry. Never expose this method directly to a former delegate.
+    /// The authenticated pool and optional payer evidence are independent
+    /// of the actor whose acknowledgement may have gone missing.
+    pub fn progress<A: CallAuthenticator, F: FloorChecker>(
+        &mut self,
+        host: &BushelHost<A, F>,
+        pool: &ChainShieldedPool,
+        now: WatchTime,
+        payer: Option<PayerEvidence<'_>>,
+    ) -> Result<CollectionProgress, String> {
+        if host.host_id() != &self.authority.host_id {
+            return Err("different watch host".into());
+        }
+        let settlement = self.watch.settlement_status(pool, now.pool_slot, payer)?;
+        let pending = if let Some(p) = &self.pending {
+            if now.grant_era >= p.issued_era
+                && now.pool_slot <= p.last_pool_slot
+                && self
+                    .authority
+                    .permission(host, REQUEST_COLLECTION, now)
+                    .ok()
+                    == Some(p.cap)
+                && self.watch.plan(pool, now.pool_slot)? == p.action
+            {
+                Some(p.pin)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(CollectionProgress {
+            verified_ticks: self.watch.verified_ticks(),
+            pending,
+            last_attempt: self.last_attempt,
+            last_cancelled: self.last_cancelled,
+            settlement,
+        })
+    }
+
+    /// Cancel only the request the caller observed. A later handoff,
+    /// submitted attempt or already earned payment is never cancelled.
+    /// Checkpoint before reporting a durable cancellation to the caller.
+    pub fn cancel_pending(&mut self, pin: [u8; 32]) -> Result<(), String> {
+        if self.pending.as_ref().map(|p| p.pin) != Some(pin) {
+            return Err("not the current pending watch".into());
+        }
+        self.pending = None;
+        self.last_cancelled = Some(pin);
+        Ok(())
+    }
+
     /// Publish the encrypted observation and its independent pin. Return
     /// success from the callback only after durable handoff. A failed send
     /// leaves the previous reply eligible, subject to live checks below.
@@ -214,7 +305,7 @@ impl DelegatedWatch {
     ) -> [u8; 32] {
         let context = authority.collection_message(&[0; 50], &recipient.dir_id);
         sha256(&[
-            b"DRGWCH01/controller/v2",
+            b"DRGWCH01/controller/v3",
             &context,
             &recipient.owner_root,
             bytes,
@@ -222,7 +313,7 @@ impl DelegatedWatch {
     }
 
     /// Private checkpoint for the controller's own recovery key. Persist
-    /// bytes and advance the independently protected pin before dispatching
+    /// bytes (including private progress metadata) and advance the independently protected pin before dispatching
     /// an external attempt. Neither value goes in the delegate's ticket.
     pub fn checkpoint(
         &self,
@@ -230,6 +321,18 @@ impl DelegatedWatch {
     ) -> Result<(Vec<u8>, [u8; 32]), String> {
         let (mut bytes, pin) = self.watch.seal_for(controller)?;
         bytes.extend(pin);
+        let flags =
+            u8::from(self.last_attempt.is_some()) | (u8::from(self.last_cancelled.is_some()) << 1);
+        bytes.push(flags);
+        if let Some(a) = self.last_attempt {
+            bytes.extend(a.request_id);
+            bytes.extend(a.ticks.to_le_bytes());
+            bytes.extend(a.grant_era.to_le_bytes());
+            bytes.extend(a.pool_slot.to_le_bytes());
+        }
+        if let Some(pin) = self.last_cancelled {
+            bytes.extend(pin);
+        }
         if let Some(Pending {
             cap,
             pin,
@@ -262,7 +365,13 @@ impl DelegatedWatch {
     ) -> Result<Self, String> {
         const W: usize = NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES;
         const BASE: usize = W + 32;
-        if (bytes.len() != BASE && bytes.len() != BASE + 110)
+        const ATTEMPT: usize = 32 + 4 + 8 + 8;
+        const REQUEST: usize = 50 + 32 + 4 + 8 + 8 + 8;
+        let flags = *bytes.get(BASE).ok_or("short watch checkpoint")?;
+        let offset =
+            BASE + 1 + usize::from(flags & 1) * ATTEMPT + usize::from((flags >> 1) & 1) * 32;
+        if flags > 3
+            || (bytes.len() != offset && bytes.len() != offset + REQUEST)
             || Self::checkpoint_pin(&authority, &recipient, bytes) != latest
         {
             return Err("wrong watch checkpoint or authority".into());
@@ -276,7 +385,31 @@ impl DelegatedWatch {
             bytes[W..BASE].try_into().unwrap(),
         )?;
         let mut c = Self::new(watch, authority, recipient)?;
-        let tail = &bytes[BASE..];
+        if flags & 1 != 0 {
+            let record = &bytes[BASE + 1..BASE + 1 + ATTEMPT];
+            let ticks = u32::from_le_bytes(record[32..36].try_into().unwrap());
+            let pool_slot = u64::from_le_bytes(record[44..52].try_into().unwrap());
+            if ticks == 0
+                || ticks > c.watch.verified_ticks()
+                || pool_slot > slot
+                || pool_slot >= terms.expiry_slot
+            {
+                return Err("inconsistent watch attempt".into());
+            }
+            c.last_attempt = Some(CollectionAttempt {
+                request_id: record[..32].try_into().unwrap(),
+                ticks,
+                amount: u64::from(ticks)
+                    .checked_mul(terms.unit_price)
+                    .ok_or("bad watch amount")?,
+                grant_era: u64::from_le_bytes(record[36..44].try_into().unwrap()),
+                pool_slot,
+            });
+        }
+        if flags & 2 != 0 {
+            c.last_cancelled = Some(bytes[offset - 32..offset].try_into().unwrap());
+        }
+        let tail = &bytes[offset..];
         if !tail.is_empty() {
             let ticks = u32::from_le_bytes(tail[82..86].try_into().unwrap());
             let amount = u64::from_le_bytes(tail[86..94].try_into().unwrap());
@@ -329,8 +462,40 @@ impl DelegatedWatch {
         {
             return Err("collection no longer matches observation".into());
         }
+        let WatchAction::Collect { ticks, amount } = pending.action else {
+            return Err("no collection".into());
+        };
         let action = self.watch.submit(pool, now.pool_slot)?;
+        self.last_attempt = Some(CollectionAttempt {
+            request_id: approved,
+            ticks,
+            amount,
+            grant_era: now.grant_era,
+            pool_slot: now.pool_slot,
+        });
         self.pending = None;
         Ok(action)
+    }
+
+    /// Persist the exact request ID and submitted cursor before returning
+    /// work to the external settler. On failure reopen from the protected
+    /// latest pin. Resolve ambiguous writes in the store before retrying.
+    pub fn schedule_durable<A: CallAuthenticator, F: FloorChecker>(
+        mut self,
+        host: &mut BushelHost<A, F>,
+        pool: &ChainShieldedPool,
+        now: WatchTime,
+        tag: &[u8],
+        controller: &WalletPublicDescriptor,
+        commit: impl FnOnce(CollectionAttempt, Vec<u8>, [u8; 32]) -> Result<(), String>,
+    ) -> Result<(Self, CollectionAttempt), String> {
+        controller
+            .verify()
+            .map_err(|_| "invalid controller descriptor")?;
+        self.schedule(host, pool, now, tag)?;
+        let attempt = self.last_attempt.ok_or("missing watch attempt")?;
+        let (bytes, head) = self.checkpoint(controller)?;
+        commit(attempt, bytes, head)?;
+        Ok((self, attempt))
     }
 }

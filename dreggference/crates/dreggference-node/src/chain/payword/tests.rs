@@ -10,6 +10,12 @@ use std::{
 
 type Reply = (&'static str, Value);
 fn mock(script: Vec<Reply>) -> (RpcChainClient, thread::JoinHandle<Vec<Value>>) {
+    mock_delivery(script, |_| {})
+}
+fn mock_delivery(
+    script: Vec<Reply>,
+    mut delivered: impl FnMut(&Value) + Send + 'static,
+) -> (RpcChainClient, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = RpcChainClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let server = thread::spawn(move || {
@@ -38,6 +44,7 @@ fn mock(script: Vec<Reply>) -> (RpcChainClient, thread::JoinHandle<Vec<Value>>) 
                 let tx: solana_transaction::versioned::VersionedTransaction =
                     wincode::deserialize(&bytes).unwrap();
                 assert_eq!(tx.verify_with_results(), vec![true]);
+                delivered(&req["params"]);
                 json!(tx.signatures[0].to_string())
             } else {
                 result
@@ -439,6 +446,18 @@ fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
     exercise_verified_header(true);
 }
 
+fn verified_stage(job: &Job, payer: &Keypair) -> Vec<u8> {
+    let mut stage = vec![0; STAGE_STATE_OFF];
+    stage[..8].copy_from_slice(STAGE_MAGIC);
+    stage[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(payer.pubkey().as_ref());
+    stage[STAGE_VK_KEY..STAGE_VK_DIGEST].copy_from_slice(&job.route.vk);
+    stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&sbf_key_digest());
+    stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&job.statement().unwrap().1);
+    stage[STAGE_TIER] = job.tier;
+    stage[STAGE_PHASE] = PHASE_VERIFIED;
+    stage
+}
+
 fn exercise_verified_header(delayed: bool) {
     let (mut job, mut pool, _) = fixture();
     let payer = Keypair::new();
@@ -467,14 +486,7 @@ fn exercise_verified_header(delayed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("job");
     SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
-    let mut stage = vec![0; STAGE_STATE_OFF];
-    stage[..8].copy_from_slice(STAGE_MAGIC);
-    stage[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(payer.pubkey().as_ref());
-    stage[STAGE_VK_KEY..STAGE_VK_DIGEST].copy_from_slice(&job.route.vk);
-    stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&sbf_key_digest());
-    stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&job.statement().unwrap().1);
-    stage[STAGE_TIER] = job.tier;
-    stage[STAGE_PHASE] = PHASE_VERIFIED;
+    let stage = verified_stage(&job, &payer);
     let confirmed = status(json!({"slot":55,"confirmationStatus":"confirmed","err":null}));
     let (mut rpc, server) = mock(vec![
         genesis(),
@@ -561,6 +573,8 @@ fn restaging_keeps_one_obligation_and_cannot_spend_another_jobs_cleanup_reserve(
     a.proof[0] ^= 1;
     assert_eq!(a.obligation().unwrap(), key);
     assert!(Journal::open(&path, payer, &a, "proof2".into(), false).is_err());
+    // A close request for the wrong proof cannot strand the real pending ticket.
+    assert!(Journal::open(&path, payer, &a, "proof2".into(), true).is_err());
     let mut j = Journal::open(&path, payer, &b, "other".into(), false).unwrap();
     let mut duplicate = packet(Kind::Upload, 1);
     duplicate.signature = "sig-0".into();
@@ -694,4 +708,100 @@ fn restart_keeps_ambiguous_signatures_charged_across_jobs() {
         (book.committed(), book.cleanup_reserve(), book.unresolved()),
         (5000, 5000, 1)
     );
+}
+
+#[path = "disruption.rs"]
+pub(super) mod disruption;
+
+#[test]
+fn delivery_templates_and_exact_memo_pins_have_distinct_roles() {
+    let (job, _, _) = fixture();
+    let digest = job.memo_hash();
+    let template = Route {
+        memo_hash: [0; 32],
+        ..job.route
+    };
+    assert!(template.bind_delivery(digest).unwrap() == job.route);
+    assert!(job.route.bind_delivery(digest).unwrap() == job.route);
+    let mut changed = digest;
+    changed[0] ^= 1;
+    assert!(job.route.bind_delivery(changed).is_err());
+}
+
+#[test]
+fn cancellation_waits_for_late_payment_status_when_marker_already_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    let (job, pool, _) = fixture();
+    let payer = Keypair::new();
+    let id = bs58::encode(Session::salt(&job, payer.pubkey()).unwrap()).into_string();
+    SponsorBook::create(&path, payer.pubkey(), 10_000).unwrap();
+    Journal::open(&path, payer.pubkey(), &job, id, false)
+        .unwrap()
+        .prepare(packet(Kind::Consume, 0))
+        .unwrap();
+    let (mut rpc, server) = mock(vec![
+        genesis(),
+        status(Value::Null),
+        ("isBlockhashValid", json!({"value":false})),
+        ("getBlockHeight", json!(124)),
+        genesis(),
+        bank(57, json!([null, pool, marker(&job, 55)])),
+        status(Value::Null),
+        genesis(),
+        bank(56, json!([null, pool, null])),
+        genesis(),
+        bank(58, json!([null, pool, marker(&job, 55)])),
+        status(json!({"slot":55,"confirmationStatus":"confirmed","err":null})),
+        bank(58, json!([marker(&job, 55)])),
+    ]);
+    for expected in ["expired", "payment outcome unknown", "stale bank"] {
+        let error = job.close(&mut rpc, &payer, &path).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        let book = SponsorBook::read(&path).unwrap();
+        assert_eq!(
+            (book.committed(), book.cleanup_reserve(), book.unresolved()),
+            (5_000, 5_000, 1)
+        );
+        assert!(!book.states().next().unwrap().closed);
+    }
+    assert_eq!(
+        job.close(&mut rpc, &payer, &path).unwrap(),
+        Progress::Confirmed {
+            signature: "sig-0".into(),
+            slot: 55
+        }
+    );
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!(
+        (book.committed(), book.cleanup_reserve(), book.unresolved()),
+        (5_000, 0, 0)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn malformed_validity_is_an_error_without_spending_or_releasing_the_ticket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    let (job, _, _) = fixture();
+    let payer = Keypair::new();
+    let id = bs58::encode(Session::salt(&job, payer.pubkey()).unwrap()).into_string();
+    SponsorBook::create(&path, payer.pubkey(), 10_000).unwrap();
+    Journal::open(&path, payer.pubkey(), &job, id, false)
+        .unwrap()
+        .prepare(packet(Kind::Consume, 0))
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for malformed in [json!({"value":null}), json!({}), json!({"value":"false"})] {
+        let (mut rpc, server) = mock(vec![
+            genesis(),
+            status(Value::Null),
+            ("isBlockhashValid", malformed),
+        ]);
+        let err = job.step(&mut rpc, &payer, &path).unwrap_err();
+        assert!(err.to_string().contains("blockhash validity"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        server.join().unwrap();
+    }
 }
