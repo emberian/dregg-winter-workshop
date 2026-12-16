@@ -1133,6 +1133,7 @@ struct packed_worker_state {
     // credit, and credit comes from queries the barrier gate admitted and the worker served.
     bool prestage_metered = false;
     uint64_t prestage_credit = 0;
+    uint64_t last_allowed_gid = UINT64_MAX;
 
     packed_shared_state * shared = nullptr;
 #ifdef DPW_HAVE_GPU
@@ -1275,6 +1276,14 @@ struct packed_worker_state {
         s.evicted = true;
     }
 
+    void limit_prestage(uint64_t last_gid) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            last_allowed_gid = last_gid;
+        }
+        cv.notify_all();
+    }
+
     void set_prestage_metered() {
         std::lock_guard<std::mutex> lk(mu);
         prestage_metered = true;
@@ -1310,6 +1319,7 @@ struct packed_worker_state {
         if (!opt.prestage || (prestage_metered && prestage_credit == 0)) return false;
         for (auto & s : sessions) {
             for (uint64_t gid : order) {
+                if (gid > last_allowed_gid) continue;
                 const auto git = groups.find(gid);
                 if (git == groups.end()) continue;
                 auto & ms = s->masks[gid];
@@ -2174,7 +2184,7 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
 // Optional, single-use local operator policy for the private_purchase example.
 // Only the operator may publish this file, after checking the live Pool5 leaf
 // and durably verifying the cumulative voucher. It is not a bank witness.
-// One KSK stages all masks. Limit online answers independently of that cost.
+// A single KSK serves all groups. Bound both the packer and online answers.
 struct pool5_decode_window {
     std::string path;
     digest leaf{};
@@ -2853,6 +2863,10 @@ int main(int argc, char ** argv) {
                     uint32_t rt = 0;
                     bytes reply;
                     const bool refused = !window.path.empty() && !window.admit(type, payload);
+                    if (!refused && !window.path.empty() && c.packed_state &&
+                        (type == MSG_STAGE_PACKED_KSK || (type == MSG_QUERY_PACKED_MULTI && window.answered % 24 == 0))) {
+                        c.packed_state->limit_prestage(window.answered + 24);
+                    }
                     if (refused) write_error_reply("Pool5 window refused: check voucher and projection order", rt, reply);
                     if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
                         if (!window.path.empty() && rt == MSG_OK) window.accepted(type);
