@@ -116,18 +116,22 @@ try {
   funded.meta.preBalances.push(1000);
   const data98 = Buffer.alloc(266);
   data98[0] = 98;
-  data98.fill(1,1,225);
+  data98.fill(1,1,193);
   data98[65] = 2;
-  let n98 = BigInt("0x" + data98.toString("hex")), wire = "";
-  while (n98) {
-    wire = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[Number(n98%58n)] + wire;
-    n98 /= 58n;
+  data98.fill(9,233,265);
+  function wire98() {
+    let n98 = BigInt("0x" + data98.toString("hex")), wire = "";
+    while (n98) {
+      wire = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[Number(n98%58n)] + wire;
+      n98 /= 58n;
+    }
+    return wire;
   }
   funded.transaction.message.instructions.splice(1,0,
-    {programIdIndex:6,accounts:[0,stageIndex,7,8,9,10,0,22,18],data:wire});
+    {programIdIndex:6,accounts:[0,stageIndex,7,8,9,10,0,22,18],data:wire98()});
   for (const row of funded.meta.innerInstructions) row.index++;
   funded.meta.innerInstructions.unshift({index:1,instructions:[{programIdIndex:22,accounts:[0,stageIndex],data:"8"}]});
-  const binding = fundingBinding(repinned,base58ToBytes(fill.solver));
+  const binding = fundingBinding(repinned,base58ToBytes(fill.solver),data98.subarray(233,265));
   const words = Buffer.concat([data98.subarray(1,33),fill.pool.scope,data98.subarray(33,233),binding]);
   const encoded = Buffer.alloc(372);
   encoded.writeUInt16LE(37);
@@ -142,6 +146,13 @@ try {
   const log98 = () => "Program return: "+VERIFIER+" "+receipt98.toString("base64");
   funded.meta.logMessages.unshift(log98());
   assert.equal(inspect(funded,updated,SAMPLE,repinned).fundingRoot,Buffer.from(root98).toString("hex"));
+  for (const index of [193,225,233,264,265]) {
+    data98[index] ^= 1;
+    funded.transaction.message.instructions[1].data = wire98();
+    assert.throws(()=>inspect(funded,updated,SAMPLE,repinned),index===233 || index===264 ? /funding statement/ : /shielded spend/);
+    data98[index] ^= 1;
+  }
+  funded.transaction.message.instructions[1].data = wire98();
   receipt98[41] ^= 1;
   funded.meta.logMessages[0] = log98();
   assert.throws(()=>inspect(funded,updated,SAMPLE,repinned),/funding statement/);

@@ -6,31 +6,58 @@ export async function loseOrder(page, slot) {
   await page.evaluate(async () => {
     const { VaultWasm } = await import("/src/vault.ts");
     const { DreggFiApi } = await import("/src/api.ts");
-    const { bytesToHex, hexToBytes } = await import("/src/encoding.ts");
+    const { bytesToHex, hexToBytes, base64ToBytes } = await import("/src/encoding.ts");
     window.swapProbe = { submits: 0 };
+    const seal = VaultWasm.prototype.sealSwapChange;
+    VaultWasm.prototype.sealSwapChange = async function(...args) {
+      if (window.fault === "seal") throw new Error("Unable to seal change");
+      return seal.apply(this,args);
+    };
+    const status = DreggFiApi.prototype.status;
+    DreggFiApi.prototype.status = async function() {
+      const current = await status.call(this);
+      if (window.fault === "downgrade" && window.swapProbe.proved) delete current.atomic_swap_change;
+      return current;
+    };
     VaultWasm.prototype.proveCoReceipt = async function(request) {
+      window.swapProbe.proved = true;
       window.swapProbe.salt = bytesToHex(request.orderSalt);
       window.swapProbe.start = new DataView(request.terms.buffer, request.terms.byteOffset).getBigUint64(88, true).toString();
-      return { statement: { cm_out0: "a7".repeat(32) }, tier: request.tier, batchCount: 1,
+      const statement = { cm_out0: "a7".repeat(32), cm_out1: bytesToHex(await this.noteCommitment(request.changeNote)),
+        cm_out2: bytesToHex(await this.noteCommitment(request.feeNote)), binding: bytesToHex(request.binding) };
+      if (window.fault in statement) statement[window.fault] = "00".repeat(32);
+      return { statement, tier: request.tier, batchCount: 1,
         vkDigest: hexToBytes((await this.pool5Keys(request.depth)).funding), statementsRoot: new Uint8Array(32), proofBytes: new Uint8Array(1) };
     };
     DreggFiApi.prototype.swap = async request => {
       window.swapProbe.submits++;
       window.swapProbe.orderSalt = request.order_salt;
-      window.swapProbe.startSlot = request.terms.auction_start_slot;
+      window.swapProbe.startSlot = new DataView(base64ToBytes(request.terms_bytes).buffer).getBigUint64(88, true).toString();
       window.swapProbe.mode = request.settlement_mode;
+      window.swapProbe.saved = Object.values(sessionStorage).includes(request.coreceipt_proof.statement.cm_out0);
       throw new Error("Relay reply lost");
     };
   });
   await page.click("#tab-swap");
   await page.selectOption("#swap-sell-asset", "wsol");
   await page.fill("#swap-sell-amount", "0.000000001");
+  for (const fault of ["seal", "cm_out1", "cm_out2", "binding", "downgrade"]) {
+    await page.evaluate(f => { window.fault = f; window.swapProbe.proved = false; },fault);
+    await page.click("#swap-submit");
+    await page.waitForSelector("#swap-submit:not([disabled])");
+    assert.match(await page.textContent("#swap-result"), fault === "seal" ? /Unable to seal change/ :
+      fault === "downgrade" ? /route changed/ : /proof does not match your encrypted change/);
+    assert.deepEqual(await page.evaluate(() => Object.values(sessionStorage)), []);
+    assert.equal(await page.evaluate(() => window.swapProbe.submits), 0);
+  }
+  await page.evaluate(() => { window.fault = ""; });
   await page.click("#swap-submit");
   await page.waitForSelector("#swap-submit:not([disabled])");
   assert.match(await page.textContent("#swap-result"), /A note scan cannot rule out a pending order/);
   assert.deepEqual(await page.evaluate(() => Object.values(sessionStorage)), ["a7".repeat(32)]);
   const probe = await page.evaluate(() => window.swapProbe);
   assert.equal(probe.submits, 1);
+  assert.equal(probe.saved, true);
   assert.equal(probe.startSlot, String(slot));
   assert.equal(probe.start, String(slot));
   assert.equal(probe.mode, "atomic_flash_swap");

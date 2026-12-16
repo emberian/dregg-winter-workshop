@@ -39,6 +39,29 @@ try {
   for (const wrong of ["", "a".repeat(63), "../status", token + "?token", [token]]) {
     await assert.rejects(bridge.pickupReceipt(wrong), /receipt token/);
   }
+  // No legacy fallback via the generic bridge, including custom serializers.
+  const legacy = { change_note:"unsealed" };
+  for (const body of [legacy, { toJSON:()=>legacy }, { coreceipt_proof:legacy },
+      { ...legacy,order_leaf_idx:1 }, { ...legacy,settlement_mode:"dark_cow_queue" }]) {
+    await assert.rejects(bridge.submitSwap(body), /cleartext funding note/);
+  }
+  await assert.rejects(api.request("/v1/intent/swap?test=1", { method:"POST",body:legacy }), /cleartext funding note/);
+  const intent = { sell_asset:"wsol", buy_asset:"usdc", settlement_mode:"atomic_flash_swap",
+    receive_descriptor:"descriptor", terms_bytes:"terms", fill_secret:"secret", order_salt:"salt",
+    coreceipt_proof:{}, memo_hash:"00".repeat(32), drgdisc3_memos:["",""] };
+  await assert.rejects(bridge.submitSwap({ ...intent, ownerRoot5:"duplicate" }), /encrypted change/);
+  await assert.rejects(bridge.submitSwap({ ...intent, drgdisc3_memos:undefined }), /encrypted change/);
+  await assert.rejects(bridge.submitSwap(intent), /sealed swap output/);
+  const frames = [0,1].map(slot => {
+    const memo = Buffer.alloc(2136);
+    memo.write("DRGJSM03");
+    memo[9] = slot;
+    memo.write("DRGDISC2",10);
+    memo.writeUInt32LE(512,memo.length-516);
+    return memo.toString("base64");
+  });
+  await assert.rejects(bridge.submitSwap({ ...intent, drgdisc3_memos:frames }), /memo hash differs/);
+  assert.deepEqual(requests,[]);
   assert.deepEqual(await bridge.pickupReceipt(token), receipt);
   assert.deepEqual(await bridge.inferenceStatus(), { phase: "offline" });
   assert.deepEqual(await bridge.wibe.cohort(), cohort);

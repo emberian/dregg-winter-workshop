@@ -12,7 +12,7 @@ export const deployment = {
   pool5_pda: "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc",
   pool_scope: "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034",
   relayer_pubkey: "07".repeat(32),
-  pool_depth: 12, atomic_swap_available: true,
+  pool_depth: 12, atomic_swap_available: true, atomic_swap_change: "DRGJSM03",
   direct_joinsplit_vk_digest: "17bde09e12a441d03a1390acadcbd5f75397de3ad0b0f03f771ffcfc17c6d43d",
   spine_joinsplit_vk_digest: "9b3a8de7eaf10b8dd71c1790a040da2935712602535762f096e913f9eafa26be",
   coreceipt_funding_vk_digest: "6ed8efa2c150572787070485e484a5801a73d473502b6bebf3b0d6386d8b82d1",
@@ -29,6 +29,23 @@ const bytes = value => Buffer.from(value, "hex");
 const word = n => Buffer.alloc(8).fill(0).map((_, i) => Number(BigInt(n) >> (8n * BigInt(i)) & 255n));
 const hash = (tag,...parts) => Buffer.from(turboshake256(Buffer.concat([Buffer.from(tag),...parts]), {D:31,dkLen:32}));
 const node = leaves => hash("DRGPQN1", ...leaves);
+
+function acceptPair(body) {
+  assert.equal(body.drgdisc3_memos.length,2);
+  const envelopes = body.drgdisc3_memos.map((s, slot) => {
+    const memo = Buffer.from(s,"base64"), size = Buffer.alloc(4);
+    assert.equal(memo.length,2136);
+    assert.equal(memo.subarray(0,8).toString(),"DRGJSM03");
+    assert.equal(memo[8],0);
+    assert.equal(memo[9],slot);
+    assert.equal(memo.subarray(10,18).toString(),"DRGDISC2");
+    assert.equal(memo.readUInt32LE(memo.length-516),512);
+    size.writeUInt32LE(memo.length);
+    return Buffer.concat([size,memo]);
+  });
+  const hashInput = Buffer.concat([Buffer.from("DRGJS5/MEMO/v1"),Buffer.of(2,0,0,0),...envelopes]);
+  assert.equal(body.memo_hash,hex(keccak_256(hashInput)));
+}
 
 function tree(items, depth) {
   let empty = Buffer.alloc(32);
@@ -68,8 +85,8 @@ export async function fixture(server) {
         bad_gap_lo:"0",bad_gap_hi:String(2n**64n-1n),gap_slot_idx:"0",gap_path:gap.paths[0],
       })) };
   }
-  async function deposit(desc,asset,amount,preimage) {
-    const note = preimage ?? Buffer.concat([Buffer.from("DRGPN5\x01"),bytes(asset),word(amount),desc.ownerRoot,Buffer.alloc(32),randomBytes(24)]);
+  async function deposit(desc,asset,amount) {
+    const note = Buffer.concat([Buffer.from("DRGPN5\x01"),bytes(asset),word(amount),desc.ownerRoot,Buffer.alloc(32),randomBytes(24)]);
     const cm = await vault.noteCommitment(note);
     const index = commitments.length;
     const env = await vault.call("pool5_seal_discovery_memo", [desc.ek1024,desc.dirId,note,word(index),Buffer.alloc(0),randomBytes(32)],"pz");
@@ -88,31 +105,34 @@ export async function fixture(server) {
       return {tx_signature,pool_scope:status.pool_scope,...await deposit(desc,status.assets[body.asset],body.amount)};
     }
     if (path === "/v1/intent/swap") {
+      assert.deepEqual(Object.keys(body).sort(), ["buy_asset","coreceipt_proof","drgdisc3_memos","fill_secret",
+        "memo_hash","order_salt","receive_descriptor","sell_asset","settlement_mode","terms_bytes"]);
       const desc = descriptorFromBytes(Buffer.from(body.receive_descriptor,"base64"));
       const terms = Buffer.from(body.terms_bytes,"base64");
       const stmt = body.coreceipt_proof.statement;
       assert.equal(body.settlement_mode,"atomic_flash_swap");
-      assert.equal(body.allow_dark_cow_netting,false);
+      assert.equal(body.sell_asset,"usdc");
+      assert.equal(body.buy_asset,"wsol");
+      acceptPair(body);
       assert.equal(body.coreceipt_proof.vk_digest,status.coreceipt_funding_vk_digest);
       assert.equal(terms.readBigUInt64LE(64),10000000n);
       assert.equal(terms.readBigUInt64LE(72),10000000n);
       assert.equal(terms.readBigUInt64LE(80),10000000n);
       assert.equal(hex(terms.subarray(120,152)),hex(desc.ownerRoot));
+      assert.equal(hex(terms.subarray(152,184)),hex(desc.ownerRoot));
+      assert.equal(hex(terms.subarray(248)),hex(keccak_256(Buffer.concat([Buffer.from("DRGPOOL5/SWAP-DESCRIPTOR/v1"),
+        bytes(body.order_salt),desc.raw]))));
       assert.equal(stmt.pool_root,snapshot().pool_root);
       assert.equal(stmt.pool_scope,status.pool_scope);
       assert.equal(stmt.pub_out,"0");
       const { base58ToBytes } = await server.ssrLoadModule("/src/encoding.ts");
       const binding = keccak_256(Buffer.concat([Buffer.from("DRGPOOL5/SPEND/v1"),
-        base58ToBytes(status.dreggfi_program_id),bytes(status.pool_id),bytes(status.relayer_pubkey),Buffer.alloc(65)]));
+        base58ToBytes(status.dreggfi_program_id),bytes(status.pool_id),bytes(status.relayer_pubkey),Buffer.alloc(33),bytes(body.memo_hash)]));
       assert.equal(stmt.binding,hex(binding));
-      const change = Buffer.from(body.change_note,"base64");
-      assert.equal(hex(await vault.noteCommitment(change)),stmt.cm_out1);
-      assert.equal(change.readBigUInt64LE(39),14000000n);
-      assert.equal(hex(change.subarray(47,79)),hex(desc.ownerRoot));
       spent.push(stmt.nf0,stmt.nf1);
-      commitments.push(bytes(stmt.cm_out0));
-      await deposit(desc,null,null,change);
-      commitments.push(bytes(stmt.cm_out2));
+      pairs.push({first_leaf_index:String(commitments.length+1),cm_out0:stmt.cm_out1,cm_out1:stmt.cm_out2,
+        atomic_swap:true,memo_hash:body.memo_hash,memos:body.drgdisc3_memos});
+      commitments.push(bytes(stmt.cm_out0),bytes(stmt.cm_out1),bytes(stmt.cm_out2));
       const proceeds = await deposit(desc,status.assets.wsol,20000000n);
       return {tx_signature,order_id:stmt.cm_out0,settlement_route:"atomic_flash_swap",sold_amount:"10000000",
         buy_delivered:"20000000",buy_proceeds_cm:proceeds.note_cm};
@@ -134,13 +154,7 @@ export async function fixture(server) {
         assert.equal(poi.statement.bad_gap_root,gap.root);
         assert.equal(poi.profile,"Qrom128");
       }
-      const envelope = s => {
-        const memo = Buffer.from(s,"base64"), size = Buffer.alloc(4);
-        size.writeUInt32LE(memo.length);
-        return Buffer.concat([size,memo]);
-      };
-      const hashInput=Buffer.concat([Buffer.from("DRGJS5/MEMO/v1"),Buffer.of(2,0,0,0),...body.drgdisc3_memos.map(envelope)]);
-      assert.equal(body.memo_hash,hex(keccak_256(hashInput)));
+      acceptPair(body);
       assert.ok(!spent.includes(stmt.nf0) && !spent.includes(stmt.nf1));
       const first = commitments.length;
       commitments.push(bytes(stmt.cm_out0),bytes(stmt.cm_out1));

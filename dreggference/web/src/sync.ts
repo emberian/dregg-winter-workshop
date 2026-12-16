@@ -40,6 +40,8 @@ export interface NetworkInfo {
 }
 
 export interface JoinSplitPlacement {
+  /** Display hint only. The vault checks every pair the same way. */
+  atomicSwap?: boolean;
   firstIndex: bigint;
   commitments: [Uint8Array, Uint8Array];
   memoHash: Uint8Array;
@@ -219,6 +221,7 @@ function readPlacements(raw: JsonObject, paths: TreeSync["paths"], count: number
     const path1 = paths.get(String(first + 1));
     if (!path0 || !path1) throw new Error("Both JoinSplit outputs need Merkle paths.");
     return {
+      atomicSwap: objectBoolean(pair, "atomic_swap") === true,
       firstIndex: BigInt(first),
       commitments: [hexToBytes(objectString(pair, "cm_out0") ?? "", 32), hexToBytes(objectString(pair, "cm_out1") ?? "", 32)],
       memoHash: hexToBytes(objectString(pair, "memo_hash") ?? "", 32),
@@ -325,30 +328,28 @@ export async function sealTransfer(
   vault: VaultWasm, scope: Uint8Array, recipients: [WalletDescriptor, WalletDescriptor],
   outputs: [Uint8Array, Uint8Array], tree: LeafTree,
 ) {
-  const memos = [
-    await vault.sealJoinSplitMemo(recipients[0], scope, outputs, tree, 0),
-    await vault.sealJoinSplitMemo(recipients[1], scope, outputs, tree, 1),
-  ];
+  const memos = await vault.sealJoinSplitPair(scope, recipients, outputs, tree);
   return { memos, relayFields: { output_tree: tree, drgdisc3_memos: memos.map(bytesToBase64) } };
 }
 
 export type SendPlacement = { tree: LeafTree; firstIndex: bigint };
+export type OwnedNote = DiscoveredNote & { tree: LeafTree; pairHash: string | null };
 
 /** Only record pairs whose change slot we opened. A legacy envelope at
  * the same index must never count as evidence for a paired delivery. */
 export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync,
                                returns?: Map<string, SendPlacement>) {
-  const found = await vault.scan(scope, sync.envelopes);
-  const singleCount = found.length;
+  const found: OwnedNote[] = (await vault.scan(scope, sync.envelopes)).map(note => ({ ...note, tree, pairHash: null }));
   for (const pair of sync.placements) {
     if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
     const opened = await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair);
-    if (returns && opened.some(note => note.memoIndex === 1)) {
-      returns.set(bytesToHex(pair.memoHash), { tree, firstIndex: pair.firstIndex });
+    const pairHash = bytesToHex(pair.memoHash);
+    if (returns && !pair.atomicSwap && opened.some(note => note.memoIndex === 1)) {
+      returns.set(pairHash, { tree, firstIndex: pair.firstIndex });
     }
-    found.push(...opened);
+    for (const note of opened) found.push({ ...note, tree, pairHash });
   }
-  return found.map((note, i) => ({ ...note, tree, single: i < singleCount }));
+  return found;
 }
 
 /** Retain one page plus owned witnesses. Pairs include both paths, but
@@ -417,7 +418,7 @@ export async function scanSyncPages(
   // position after the last witness page, before it can affect a balance.
   // Paired deliveries already verified both paths inside the vault.
   for (const note of found) {
-    if (!note.single || note.amount === 0n || note.appTag.some(Boolean)) continue;
+    if (note.pairHash || note.amount === 0n || note.appTag.some(Boolean)) continue;
     const tree = note.tree === "pool5_l1" ? sync : sync.spine;
     const path = tree?.paths.get(String(note.leafIndex));
     const scope = sync.poolScope ?? defaults.poolScope;
