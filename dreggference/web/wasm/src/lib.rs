@@ -5,6 +5,7 @@
 
 use std::sync::Mutex;
 
+mod evm_delivery;
 mod payment;
 
 use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;

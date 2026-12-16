@@ -175,6 +175,11 @@ Both `npm run dev` and `npm run build` compile the vaults into the local
 `public/` directory. To refresh just the Wasm files after editing Rust,
 run `npm run build:wasm`.
 
+For Ethereum test payments, [prepare the two Plonky3 targets](../../docs/notes/p3-native-browser.md#s03-wallet-build)
+and export `DREGGFI_P3_ST_TARGET` and `DREGGFI_P3_MT_TARGET` before the
+build. This adds the S03 rate-8 prover to both vaults. The default
+build omits S03, so the Ethereum wallet will decline deposits and spends.
+
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
 - `#lab` → **Browser Prover** compares single-threaded and threaded Wasm on the same workload without a daemon.

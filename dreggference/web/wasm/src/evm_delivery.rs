@@ -1,4 +1,8 @@
-// Local-only EVM note discovery ABI. No keys leave the custody module.
+//! EVM note discovery ABI. No keys leave the custody module.
+use super::{Fields, Pool5WalletDescriptor, Zeroizing, evm_note, request, respond, with_vault};
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_evm_seal(ptr: *const u8, len: usize) -> i32 {
     use panzk_passkey_wasm::uniform_memo::{MemoKind, MemoRecipient, seal_evm_spend_memo};
@@ -46,6 +50,8 @@ pub unsafe extern "C" fn dw_evm_seal(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_evm_discover(ptr: *const u8, len: usize) -> i32 {
     respond(unsafe { request(ptr, len) }, |req| {
@@ -68,6 +74,8 @@ pub unsafe extern "C" fn dw_evm_discover(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_evm_spent(ptr: *const u8, len: usize) -> i32 {
     respond(unsafe { request(ptr, len) }, |req| {

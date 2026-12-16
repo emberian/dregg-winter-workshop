@@ -17,6 +17,8 @@ import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "
 
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
+/** Pool5 Boolean plan v2, folded S03, log inverse rate 8. */
+export const DIRECT_P3_PROGRAM = "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45";
 
 export interface SolanaOrder {
   program: Uint8Array;
@@ -837,20 +839,33 @@ export class VaultWasm {
 
   /** The S03 prover runs inside the open vault. Never retry with a different proof profile. */
   async proveEvmDirect(input: EvmJoinSplit) {
-    await this.evmProgramKey();
-    const entropy = randomBytes(32);
+    // Freeze the note openings and public fields across asynchronous calls.
+    const spend = evmJoinSplitFields(input).map(field => new Uint8Array(field));
     try {
-      const fields = fieldsExactly(await this.call("dw_evm_prove_direct", [
-        ...evmJoinSplitFields(input), entropy,
-      ]), 3, "Direct P3 proof");
-      const proofBytes = fields[2]!;
-      if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
-        throw new Error("Unexpected direct payment proof format.");
+      await this.evmProgramKey();
+      // A rank refusal discards the packet inside WASM. As in the S03 batch
+      // wallet, allow up to three independent draws for this one local spend.
+      for (let attempt = 1; ; attempt++) {
+        const entropy = randomBytes(32);
+        try {
+          const fields = fieldsExactly(await this.call("dw_evm_prove_direct", [
+            ...spend, entropy,
+          ]), 3, "Direct P3 proof");
+          const proofBytes = fields[2]!;
+          if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
+            throw new Error("Unexpected direct payment proof format.");
+          }
+          return { statement: expectLength(fields[0]!, 352, "Statement"),
+            digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes };
+        } catch (error) {
+          if (attempt >= 3 || !(error instanceof Error) ||
+              error.message !== "Local disclosure check declined this proof") throw error;
+        } finally {
+          entropy.fill(0);
+        }
       }
-      return { statement: expectLength(fields[0]!, 352, "Statement"),
-        digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes };
     } finally {
-      entropy.fill(0);
+      spend.forEach(field => field.fill(0));
     }
   }
 
