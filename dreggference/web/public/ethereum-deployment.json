@@ -1,0 +1,82 @@
+{
+  "chainId": 11155111,
+  "deployer": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+  "nonce": 4,
+  "rate": 8,
+  "profile": "DWWP3S03",
+  "vault": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+  "verifier": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+  "spendVkDigest": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+  "scope": "0x2b05b1fba993f4b13ace01904a89ef4f0383cece6e6a05747c9f3ad344ae73c6",
+  "poolId": "0x1b359ad52bdc7fe92a3f8005f71b706574bf10b77f238e419e7558fea9935812",
+  "contracts": [
+    {
+      "name": "ring",
+      "address": "0x1da762b34f5f533936cc3d262b7e354c4ff50769",
+      "runtimeHash": "0xcbeeac8fd35ad99236e1ab545402a790ae6f303dce5899f37086d33ed955de04"
+    },
+    {
+      "name": "transcript",
+      "address": "0x774d12d7da10c4d07c1a88d51f3d55d745926c71",
+      "runtimeHash": "0xa8cce3556ec7c443c9bba46cc8731a0c5b145425b72fbcca19ec113651ecbf87"
+    },
+    {
+      "name": "merkle",
+      "address": "0x461ddbee9f262036b1f3570bf4ebafb09f65ee79",
+      "runtimeHash": "0xb3484c52e67c426dfdb64680dc3b4cba0a4e27a1f5028539dea21cc000363d37"
+    },
+    {
+      "name": "fold",
+      "address": "0x25f93e5774d789e33db2d41f60a9a0fcb91c510e",
+      "runtimeHash": "0x785c8b3ddac911a870ebe233aab4f111c45642dfb4c973d1e26df79ec893869a"
+    },
+    {
+      "name": "constraints",
+      "address": "0x6924fa0610d63e4db282b0fc2588f65fbe341b9a",
+      "runtimeHash": "0xf357d95473db2e63f522f66d64b943bc91bb118d83398c2c7579074ebe287dff"
+    },
+    {
+      "name": "pcs",
+      "address": "0x91014f03e17686be9f6b392f2eed2e951c772b29",
+      "runtimeHash": "0x7020f3948b2d58128a05941cd52ae15fcabd278e84ff173294c60371673f05df"
+    },
+    {
+      "name": "regular",
+      "address": "0x6b973fe682e1c5e1068e788675a15416ecc50534",
+      "runtimeHash": "0x105e78e7a74633a00e4513cedf7e3345e4c53271f3a8fd7e57983eb596ef5b33"
+    },
+    {
+      "name": "book",
+      "address": "0xff609759e6109667bad8b109839fb61c1ceadccd",
+      "runtimeHash": "0x3c7447a220aca481584f48fdd6fcf142cbaf2c0e055517ca39669a6f961a613e"
+    },
+    {
+      "name": "ordinary",
+      "address": "0xbc50813f40df7f52ccdd8ed2fda9c559b4c33af5",
+      "runtimeHash": "0x9cbc4712dd077477bbea334594a0daecd62243af405103280352eec64b59d47f"
+    },
+    {
+      "name": "air",
+      "address": "0x40065b32606d27a1cd3e7cf3ab47679d4b853790",
+      "runtimeHash": "0xaa89935c3966b28c7d1323842d5c65bfee9d3534e8ac0ba6097de918d63a8aad"
+    },
+    {
+      "name": "router",
+      "address": "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+      "runtimeHash": "0xc19b3d765c22072a2886039c468c77329d629e98e20ad89813dc0432b69d3b3c"
+    },
+    {
+      "name": "bootstrap",
+      "address": "0xfa041c60edf91e9a05127d668a7af7322cebf047",
+      "runtimeHash": "0x2451445de446d278512ff1eedde6f7cdfd6a01b16d0a0de35d2f60e96e15280f"
+    },
+    {
+      "name": "vault",
+      "address": "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+      "runtimeHash": "0x61f1251c91f7862d658cae45a88d2f8fbe249b6231bc19a52790da2917fbfb22"
+    }
+  ],
+  "deploymentBlock": 12347498,
+  "deploymentHash": "0xa0f7ccf2d0d94ce46700cc7f853698a753b6a31bd67d711d9c73651d4d59de11",
+  "deploymentTx": "0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd"
+}
