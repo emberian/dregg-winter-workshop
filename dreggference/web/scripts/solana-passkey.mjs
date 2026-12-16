@@ -72,9 +72,13 @@ async function signOnward(page, blockhash) {
   },blockhash);
 }
 
-export async function claimSession(browser,base,scope,program,gross,billingFd) {
+export async function claimSession(browser,base,scope,program,gross,billingFd,legacyAgave=false) {
   assert.ok(Number.isInteger(billingFd) && billingFd > 2,"Expected a private billing pipe");
   const schedule = "quarter-everyday";
+  // Choose the quote locally before issuing a public payment request.
+  if (legacyAgave) assert.equal(gross,"13700000");
+  const price = legacyAgave ? {fee:"2700000",capitalBps:200,uploadBps:2000}
+    : {fee:"2000000",capitalBps:200,uploadBps:600};
   const wallet = await device(browser,base);
   const lines = createInterface({input:process.stdin});
   const input = lines[Symbol.asyncIterator]();
@@ -94,7 +98,7 @@ export async function claimSession(browser,base,scope,program,gross,billingFd) {
       reply(issued.slice(2*169)); // public descriptor
       return issued.slice(2*105,2*137); // order commitment, no opening
     });
-    const claim = {commitment,program,gross,fee:"2000000",capitalBps:200,uploadBps:600};
+    const claim = {commitment,program,gross,...price};
     const reopen = action=>wallet.cold(scope,commitment,false,action);
     const command = await input.next();
     if (command.done) return; // expired order
@@ -126,7 +130,9 @@ export async function claimSession(browser,base,scope,program,gross,billingFd) {
       const reject = edits=>assert.rejects(spend(page,Object.assign([...request],edits)),/Exit differs/);
       await reject({4:payout.split(" ")[1]});
       await reject({8:"00".repeat(32)});
-      await reject({0:"2000001",13:String(BigInt(gross)-2000001n)});
+      const raised = BigInt(price.fee)+1n;
+      await reject({0:String(raised),13:String(BigInt(gross)-raised)});
+      await reject({12:String(price.uploadBps+1)});
       return spend(page);
     });
     assert.notEqual(proof,"unavailable");

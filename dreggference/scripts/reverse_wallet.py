@@ -8,9 +8,11 @@ import subprocess
 
 
 @contextmanager
-def Recipient(scope, program, amount):
+def Recipient(scope, program, amount, *, legacy_agave=False):
     web = Path(__file__).resolve().parents[1] / "web"
     cmd = ["node", "scripts/solana-rows.mjs", "claim", scope, program, str(amount)]
+    if legacy_agave:
+        cmd[2] = "claim-legacy-agave"
     with ExitStack() as stack:
         wallet = _Wallet(cmd, web, stack)
         try:

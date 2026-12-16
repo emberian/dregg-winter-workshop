@@ -1040,3 +1040,6 @@ mod row_reverse_order;
 fn reverse_order() {
     row_reverse_order::exercise();
 }
+
+#[path = "support/agave_wallet.rs"]
+mod agave_wallet;
