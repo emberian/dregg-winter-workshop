@@ -321,3 +321,5 @@
   .pr-split .fund-label { grid-column: 1/-1 }
   .pr-split .fund-label + .wires, .pr-split .groups div { display: none }
 }
+
+.df-protocol [data-quote-output] {white-space:pre-wrap;overflow-wrap:anywhere}

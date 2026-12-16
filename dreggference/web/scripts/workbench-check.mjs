@@ -47,7 +47,7 @@ try {
     });
     await page.goto(url.href + "#protocol");
     const go = async (id) => {
-      await page.click('.df-nav a[href="#protocol"]');
+      await page.click('.ws-tabs a[href="#protocol"], .df-nav a[href="#protocol"]');
       await page.locator(`.pr-list a[href^="#protocol/${id}/"]`).first().click();
       await page.waitForSelector(".pr-check:visible");
     };
@@ -184,7 +184,7 @@ try {
     assert.match(await result(), /still required/);
     await page.selectOption(".pr-check select", "collect");
     assert.match(await result(), /0.00125 ETH returned/);
-    await page.click('.pr-return a[href="#protocol/recover"]');
+    await page.click('.ws-tabs a[href="#protocol/recover"], .pr-return a[href="#protocol/recover"]');
     await page.waitForSelector(".pr-cases details");
     await layout();
     assert.equal(await page.locator(".pr-cases details").count(), 10);

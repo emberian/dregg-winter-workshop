@@ -2,6 +2,7 @@
 // Server strings go through textContent or h(), never through an HTML parser.
 
 import { labTools, type LabPath } from "./lab-tools";
+import { buildExchange } from "./private-exchange";
 import { LabActions } from "./lab-actions";
 import { encodeObjects, inspectObject, offerObject, reachable, type Inspectable } from "./image";
 import { benchmarkGraph, labGraph, type LabGraph } from "./lab-objects";
@@ -341,6 +342,7 @@ const glyphs: Record<LabPath, string> = {
   lair: "m2 5 7-3 7 3-7 3zM2 9l7 3 7-3M2 13l7 3 7-3",
   poa: "M2 6h14v9H2zM9 6V2M8 2h2M6 10v1M12 10v1",
   zolean: "M6 3 1 9l5 6M12 3l5 6-5 6M10 5l-2 8",
+  exchange: "M2 6H16L12 2M16 12H2L6 16",
   "roles/market": "M2 4h5v5H2zM11 2h5v5h-5zM2 12h5v4H2zM10 13l2 2 4-5",
   "roles/projection": "M2 3h5v5H2zM11 10h5v5h-5zM2 11v4h5M11 3h5v4M7 8l4 2",
   "roles/tab": "M2 5h14v9H2zM2 8h14M5 11h2",
@@ -376,6 +378,7 @@ class ProtocolLab {
       lair: () => this.lairPanel(),
       poa: () => this.poaPanel(),
       zolean: () => this.zoleanPanel(),
+      exchange: () => buildExchange(),
       "roles/market": name => this.rolePanel("market", name),
       "roles/projection": name => this.rolePanel("projection", name),
       "roles/tab": name => this.rolePanel("tab", name),
@@ -407,6 +410,7 @@ class ProtocolLab {
     const strip = (mode: string, target: string, url?: string) =>
       h("div", { class: "lab-endpoint", "data-live": live },
         h("strong", {}, mode), target, url && h("code", {}, url));
+    if (path === "exchange") return strip("Local replay", "Two browser proofs · deployed Solana binaries in LiteSVM");
     if (path === "prover") return strip("Local only", "This browser");
     if (path === "vault") return strip("Read only", "Ethereum wallet provider");
     return strip(live ? "Live request" : path === "zkml" ? "Read only" : "Test data", "Daemon", this.api.baseUrl);

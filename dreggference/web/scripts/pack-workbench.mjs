@@ -66,7 +66,7 @@ const content = `<!doctype html>
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#f6f6f2">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
-  <title>Research · DreggFi</title>
+  <title>Workshop · DreggFi</title>
   <link rel="icon" href="${icon}">
   <script>${read("public/appearance.js")}</script>
   <style>${styles}</style>
@@ -75,7 +75,7 @@ const content = `<!doctype html>
   <header class="df-top"><div class="df-top-inner">
     <a class="df-brand" href="#protocol"><img src="${icon}" width="30" height="30" alt="">DreggFi</a>
     <nav class="df-nav" aria-label="Main">
-      <a href="#protocol">Research</a>
+      <a href="#protocol">Workshop</a>
       <a href="#buy">Compute</a>
       <a href="#network">Network</a>
     </nav>

@@ -11,6 +11,8 @@ export const labTools = [
     description: "Send test mail and track the agent’s treasury and wakeups." },
   { path: "zolean", group: "Experiments", label: "Reflective kernel",
     description: "Prove a statement and inspect the Zolean rules used." },
+  { path: "exchange", group: "Role traces", label: "Paired exchange",
+    description: "Check two shielded payments, public commitments and atomic rollback." },
   { path: "roles/market", group: "Role traces", label: "Operator selection",
     description: "Verify signed offers and draw an operator by bond weight." },
   { path: "roles/projection", group: "Role traces", label: "Encrypted projection",
