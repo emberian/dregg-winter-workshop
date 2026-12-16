@@ -66,3 +66,40 @@ theorem terminal_weight {c z r : Nat → E} {base : Nat → Nat → E}
 
 #assert_std_axioms terminal_weight
 end PanZk.Zkvm.FoldedWeight
+
+namespace PanZk.Zkvm.FoldedWeight
+open Dsig.Piop.Twist Dsig.BinField
+
+/-- Three low Boolean coordinates select one of the eight words in
+    an extension slot. The identity also holds at non-Boolean points. -/
+private theorem slot_eq (x y z : E) (hi : List E) (s i : Nat) (h : i < 8) :
+    eqTab ([x,y,z] ++ hi) (i + 8*s) = eqTab [x,y,z] i * eqTab hi s := by
+  change _ = Dsig.Piop.CommRingOps.mul (eqTab [x,y,z] i) (eqTab hi s)
+  simp only [List.cons_append, List.nil_append, eqTab]
+  rw [show (i+8*s)%2 = i%2 by omega, show (i+8*s)/2%2 = i/2%2 by omega,
+    show (i+8*s)/2/2%2 = i/2/2%2 by omega, show (i+8*s)/2/2/2 = s by omega]
+  simp only [Dsig.Piop.LawfulCommRing.mul_one, Dsig.Piop.LawfulCommRing.mul_assoc]
+
+/-- For any aligned copy list, precontract the five live limb selectors
+    once per position in the list. The source and destination may alias,
+    repeat or appear out of order. The list weight uses stride five, while
+    the physical addresses use stride eight. -/
+theorem slot_query (x y z : E) (hi : List E) (pair : Nat → E)
+    (src dst : Nat → Nat) (n : Nat) :
+    sumTo (fun j => sumTo (fun i =>
+      pair (i+5*j) * (eqTab ([x,y,z] ++ hi) (i+8*src j) +
+                      eqTab ([x,y,z] ++ hi) (i+8*dst j))) 5) n =
+    sumTo (fun j => (eqTab hi (src j) + eqTab hi (dst j)) *
+      sumTo (fun i => pair (i+5*j) * eqTab [x,y,z] i) 5) n := by
+  apply sumTo_congr
+  intro j _
+  refine Eq.trans ?_ (sumTo_mul_left (eqTab hi (src j) + eqTab hi (dst j))
+    (fun i => pair (i+5*j) * eqTab [x,y,z] i) 5)
+  apply sumTo_congr
+  intro i h
+  rw [slot_eq x y z hi (src j) i (by omega), slot_eq x y z hi (dst j) i (by omega)]
+  change _ = (eqTab hi (src j) + eqTab hi (dst j)) * (pair (i+5*j) * eqTab [x,y,z] i)
+  grind
+
+#assert_std_axioms slot_query
+end PanZk.Zkvm.FoldedWeight

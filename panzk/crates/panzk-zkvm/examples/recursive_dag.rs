@@ -221,6 +221,70 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "replace-opening" => {
+            let original = fs::read(&args[4]).unwrap();
+            let start = Instant::now();
+            let key = graph.register_compact_fold().unwrap();
+            let packet = key.prove(expected, &original, [63; 32]).unwrap();
+            println!(
+                "SFC1 {} bytes from {} in {:?}",
+                packet.len(),
+                original.len(),
+                start.elapsed()
+            );
+            fs::write(dest, packet).unwrap();
+        }
+        "check-replacement" | "reject-replacement" => {
+            let packet = fs::read(dest).unwrap();
+            let start = Instant::now();
+            let key = graph.register_compact_fold().unwrap();
+            let setup = start.elapsed();
+            let now = Instant::now();
+            let result = key.verify(expected, &packet);
+            if action == "reject-replacement" {
+                let err = result.unwrap_err();
+                assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
+                println!("refused {err:?}");
+                return;
+            }
+            result.unwrap();
+            println!(
+                "SFC1 verified {} bytes setup={setup:?} decision={:?}",
+                packet.len(),
+                now.elapsed()
+            );
+            let mut wrong = expected;
+            wrong[2] ^= 1;
+            assert!(key.verify(wrong, &packet).is_err());
+            let offset = 8 + (nodes.len() - 1) * 32;
+            for at in [0, 8, offset, offset + 16, packet.len() - 1] {
+                let mut bad = packet.clone();
+                bad[at] ^= 1;
+                assert!(key.verify(expected, &bad).is_err());
+            }
+            assert!(key.verify(expected, &packet[..packet.len() - 1]).is_err());
+            let mut extra = packet.clone();
+            extra.push(0);
+            assert!(key.verify(expected, &extra).is_err());
+            assert!(graph.verify_folded(expected, &packet).is_err());
+            assert!(
+                plan(false, true, relations, nodes)
+                    .unwrap()
+                    .register_compact_fold()
+                    .is_err()
+            );
+            let alternate = plan(false, true, &[single.relation(), single.relation()], nodes)
+                .unwrap()
+                .with_fold_profile(profile);
+            assert!(
+                alternate
+                    .register_compact_fold()
+                    .unwrap()
+                    .verify(expected, &packet)
+                    .is_err()
+            );
+            println!("wrong tip, prefix, key, schema and framing refused");
+        }
         "opening-fixture" => {
             let key = graph.register_folded().unwrap();
             let fixture = key
@@ -275,6 +339,7 @@ fn main() {
                 key.dimensions()
             );
             if action == "check-folded" {
+                println!("{}", key.weight_cost());
                 let mut wrong = expected;
                 wrong[3] ^= 1;
                 assert!(key.verify(wrong, &packet).is_err());

@@ -8,6 +8,11 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
+[ThreeStage opening](authenticated-opening.md) binds all directed paths
+and affine folds to SFT1 inside one proof. An independent reader accepted
+the 364,168-byte SFC1 packet. Its 84,264-byte prefix still needs an
+in-circuit verifier. The journal keeps its SFR2 policy.
+
 [Resumed journal and successor](folded-successor.md) connects SFR2 to
 one local Anchorcall at payment 12. The next terminal verifier consumes
 the actual SFR2 opening messages with one shared FFT and tuple lookup.

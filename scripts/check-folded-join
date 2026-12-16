@@ -31,12 +31,15 @@ def main():
     cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
     cli.add_argument("run", type=Path, help="original check-recursive-dag --bridge --seals 2 run directory")
     cli.add_argument("--fixtures", type=Path, help="export this verified profile for the SFT1 differential")
+    cli.add_argument("--replace-opening", action="store_true", help="also prove and verify the ThreeStage opening inside Sheetpan")
     cli.add_argument("--negative", action="store_true", help="also issue complete descendants of three invalid joins")
     cli.add_argument("--reuse", type=Path, help="artifact directory from a previous run of this script")
     profiles = cli.add_mutually_exclusive_group()
     profiles.add_argument("--three-stage", action="store_true", help="use rate 1/16 with fewer authentication paths")
     profiles.add_argument("--rate16", action="store_true", help="use the smaller packet profile with twice the encoded domain")
     args = cli.parse_args()
+    if args.replace_opening and not args.three_stage:
+        cli.error("--replace-opening requires --three-stage")
     flags = ["--three-stage"] if args.three_stage else ["--rate16"] if args.rate16 else []
     binary = args.binary.resolve(strict=True)
     output = Path(tempfile.mkdtemp(prefix="sheetpan-folded-"))
@@ -52,6 +55,33 @@ def main():
             print(result.stdout, end="", flush=True)
             if expect not in result.stdout:
                 raise RuntimeError(f"{command[0]} did not produce {expect}")
+
+    def replace(packet, damage=False):
+        label = "damaged" if damage else "valid"
+        issuer = output / ("replace-" + label)
+        cold = output / ("cold-" + label)
+        for folder in (issuer, cold):
+            folder.mkdir()
+            run(folder, "pin", "request")
+        original = packet.read_bytes()
+        if damage:
+            original = changed_sibling(original, three_stage=True)
+        (issuer / "source").write_bytes(original)
+        run(issuer, "replace-opening", "request", "proof", "source")
+        raw = (issuer / "proof").read_bytes()
+        pos = 80
+        for _ in range(3):
+            pos += 8 + struct.unpack_from("<Q", original, pos)[0]
+        if raw[:8] != b"SFC1" + bytes(4) or original[8:pos] != raw[8:pos]:
+            raise ValueError("changed graph or reduction prefix")
+        if raw[pos:pos+48] != original[pos+16:pos+64] or raw[pos+48:pos+56] != b"SFA1" + bytes(4):
+            raise ValueError("wrong commitment root or opening format")
+        print("prefix", pos, "root", 48, "opening", len(raw) - pos - 48, flush=True)
+        shutil.copyfile(issuer / "proof", cold / "proof")
+        if damage:
+            run(cold, "reject-replacement", "request", "proof", expect="Coprocessor(InnerFinal)")
+        else:
+            run(cold, "check-replacement", "request", "proof")
 
     def exercise(source, dest, last=None):
         print("case", source, "profile", flags[0] if flags else "standard", flush=True)
@@ -93,6 +123,11 @@ def main():
             run(receiver, "reject-folded", "request", dest, expect=f"Coprocessor({reason})")
 
     exercise("fold", "folded")
+    if args.replace_opening:
+        source = output / "receiver-fold" / "folded"
+        replace(source)
+        if args.negative:
+            replace(source, damage=True)
     if args.negative:
         exercise("wrong-path", "wrong-path.sfr")
         exercise("wrong-child", "wrong-child.sfr")

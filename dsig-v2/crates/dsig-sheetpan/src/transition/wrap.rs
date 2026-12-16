@@ -6,6 +6,33 @@ pub mod successor;
 #[path = "wrap/transcript.rs"]
 pub mod transcript;
 
+// Reserve 256 rows at the front of the shared tree for the opening transcript.
+const TREE_BASE: usize = 256;
+
+// Static registration shared by routing, hashes, expansion and arithmetic.
+// The compiler checks this whole shape against the selected PCS profile.
+const DRAWS: usize = 87;
+const DEPTHS: [usize; 3] = [6, 4, 4];
+const HEIGHTS: [usize; 3] = [21, 17, 13];
+const INSTANCES: usize = 8192;
+
+#[path = "wrap/authenticated.rs"]
+pub mod authenticated;
+#[path = "wrap/branch.rs"]
+mod branch;
+#[path = "wrap/fold_arith.rs"]
+mod fold_arith;
+#[path = "wrap/leaves.rs"]
+mod leaves;
+#[path = "wrap/pathdata.rs"]
+mod pathdata;
+#[path = "wrap/selector.rs"]
+mod selector;
+#[path = "wrap/twiddle.rs"]
+mod twiddle;
+#[path = "wrap/weight_cost.rs"]
+pub(super) mod weight_cost;
+
 use super::*;
 use crate::circuit_layout::CANOPY_LEAVES;
 use dsig_binfield::{BinDigest, merkle::bin_canopy_root, pcs::BinPcsParams};
