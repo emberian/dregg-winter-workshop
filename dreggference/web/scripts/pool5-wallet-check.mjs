@@ -131,7 +131,7 @@ try {
   if (swap && await alice.page.isEnabled("#swap-submit")) {
     await alice.page.click("#tab-swap");
     await alice.page.waitForSelector("#swap-privacy");
-    assert.match(await alice.page.textContent("#swap-privacy"), /Devnet.*owner root.*relay.*fill secret.*encrypts.*change note/);
+    assert.match(await alice.page.textContent("#swap-privacy"), /Devnet.*owner root.*relay.*fill secret.*encrypts.*change note/s);
     const sendCount = await alice.page.locator("#recovered-send option").count();
     if (relay) {
       // Compare actual outbound browser requests to the synthetic private

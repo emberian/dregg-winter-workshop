@@ -173,12 +173,15 @@ try {
     pool_root: hash([hash(first), ...top.siblings]), leaf_count: 2,
     paths: { 0: [{ position: 0, siblings: first.slice(1) }, top],
       1: [{ position: 1, siblings: [outputs[0], zero, zero] }, top] },
-    drgdisc3_pairs: [{ first_leaf_index: 0, cm_out0: outputs[0], cm_out1: outputs[1], ...memo }],
+    // Mislabel the send as a swap. The relay can influence the picker but
+    // cannot suppress recovery by the exact locally saved reference.
+    drgdisc3_pairs: [{ first_leaf_index: 0, cm_out0: outputs[0], cm_out1: outputs[1], atomic_swap: true, ...memo }],
   };
   await page.reload();
   await open();
   assert.match(await page.textContent("#send-placement"), /leaves 0 and 1.*does not establish chain finality/);
   assert.match(await page.textContent("#recovery-summary"), /Saved send found in scan/);
+  assert.equal(await page.locator("#recovered-send option").count(), 0);
   assert.equal(await page.inputValue("#send-reference"), memo.memo_hash);
   assert.deepEqual(await storage(), [order]);
   page.once("dialog", dialog => dialog.dismiss());

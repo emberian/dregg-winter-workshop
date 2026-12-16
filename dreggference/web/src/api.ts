@@ -34,7 +34,10 @@ function checkSwapBody(wire: string) {
   });
   // Explicit dark orders and existing order leaves do not fund a new L1 order.
   if (body.settlement_mode === "dark_cow_queue" || body.settlement_mode === "dark_cow_netting" ||
-      body.order_leaf_idx !== undefined) return;
+      body.order_leaf_idx !== undefined) {
+    if ("drgdisc3_memos" in body || "memo_hash" in body) throw new Error("This route has no new funding outputs.");
+    return;
+  }
   const fields = ["sell_asset", "buy_asset", "receive_descriptor", "terms_bytes", "fill_secret",
     "order_salt", "coreceipt_proof", "memo_hash", "drgdisc3_memos", "settlement_mode"];
   if (Object.keys(body).length !== fields.length || fields.some(k => !Object.hasOwn(body, k)) ||

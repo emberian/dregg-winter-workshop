@@ -16,7 +16,11 @@ export async function loseOrder(page, slot) {
     const status = DreggFiApi.prototype.status;
     DreggFiApi.prototype.status = async function() {
       const current = await status.call(this);
-      if (window.fault === "downgrade" && window.swapProbe.proved) delete current.atomic_swap_change;
+      if (window.swapProbe.proved) {
+        if (window.fault === "downgrade") delete current.atomic_swap_change;
+        if (window.fault === "offline") current.current_slot = null;
+        if (window.fault === "expired") current.current_slot = String(Number(current.current_slot) + 1201);
+      }
       return current;
     };
     VaultWasm.prototype.proveCoReceipt = async function(request) {
@@ -41,12 +45,15 @@ export async function loseOrder(page, slot) {
   await page.click("#tab-swap");
   await page.selectOption("#swap-sell-asset", "wsol");
   await page.fill("#swap-sell-amount", "0.000000001");
-  for (const fault of ["seal", "cm_out1", "cm_out2", "binding", "downgrade"]) {
+  const mismatch = /proof does not match your encrypted change/;
+  for (const [fault, reason] of Object.entries({
+    seal: /Unable to seal change/, cm_out1: mismatch, cm_out2: mismatch, binding: mismatch,
+    downgrade: /route changed/, offline: /No fresh auction slot/, expired: /outside this order/,
+  })) {
     await page.evaluate(f => { window.fault = f; window.swapProbe.proved = false; },fault);
     await page.click("#swap-submit");
     await page.waitForSelector("#swap-submit:not([disabled])");
-    assert.match(await page.textContent("#swap-result"), fault === "seal" ? /Unable to seal change/ :
-      fault === "downgrade" ? /route changed/ : /proof does not match your encrypted change/);
+    assert.match(await page.textContent("#swap-result"),reason);
     assert.deepEqual(await page.evaluate(() => Object.values(sessionStorage)), []);
     assert.equal(await page.evaluate(() => window.swapProbe.submits), 0);
   }

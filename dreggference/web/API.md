@@ -65,7 +65,7 @@ The demo prefers `Everyday80` and supports explicit `Standard128`. Missing
 floor metadata defaults to Standard128 in the browser. Both requests include
 the actual tier returned by the prover. PoI has a separate Qrom128 pin.
 
-`asset_id` may be omitted when `mint` encodes the same 32 bytes. `current_slot` may be omitted when `rpc_url` supports `getSlot`. `recent_txs` entries use `tx_signature` and an optional `kind`.
+`asset_id` may be omitted when `mint` encodes the same 32 bytes. Browser swaps require a fresh `current_slot` from the relay before and after proving. If the slot is missing, moves backwards or exceeds the expiry, the wallet stops without following `rpc_url`. `recent_txs` entries use `tx_signature` and an optional `kind`.
 
 ## `GET /v1/sync?after=0&limit=512`
 
