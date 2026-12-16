@@ -65,7 +65,7 @@ fn recover_evicted_encrypted_earnings() -> Result<()> {
     // Neither the other schedule nor a changed price reconstructs the leaf.
     let (o, terms) = opening(&dir)?;
     let other = match terms.max_ticks {
-        2 => 5,
+        1..=3 => 5,
         5 => 2,
         _ => panic!("unexpected channel capacity"),
     };

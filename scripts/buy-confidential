@@ -244,6 +244,9 @@ async def purchase(offer, directory, prompt, options, helius=False, *, tokens=1,
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = cli.add_subparsers(dest="action", required=True)
+    local = actions.add_parser("buy-local", allow_abbrev=False,
+        help="One fixed encrypted Bonsai continuation with local fixture settlement and worker recovery")
+    local.add_argument("directory", type=Path, help="Private order path. Reuse it for recovery.")
     for name, help_text in [
         ("prepare", "Validate the model and prompt and prepare private sketches offline"),
         ("buy", "Buy encrypted tokens at four Devnet lamports each plus fees and any rent"),
@@ -308,6 +311,10 @@ async def next_lease(args, directory, first, offset, count):
 
 
 def run(args):
+    if args.action == "buy-local":
+        subprocess.run([os.environ.get("MARKET_NODE", "market-node"), "buy-encrypted",
+                        args.directory.absolute()], check=True, stdin=subprocess.DEVNULL)
+        return
     directory = args.directory.absolute() if args.action != "prepare" else None
     if args.action not in ("prepare", "buy"):
         private_directory(directory)

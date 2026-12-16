@@ -24,27 +24,43 @@ fn key(i: usize) -> ReceiptPqKey {
     ReceiptPqKey::from_classical_seed(&[46 + i as u8; 57])
 }
 
-fn select(request: &Request, pins: &[WorkerPin; 2], bids: &[SignedOffer; 2]) -> Result<Plan> {
+fn select(
+    request: &Request,
+    pins: &[WorkerPin; 2],
+    bids: &[SignedOffer; 2],
+    remaining: u32,
+) -> Result<Plan> {
+    if !(1..=3).contains(&remaining) {
+        return Err("expected one to three unpaid groups".into());
+    }
     // Both signed quotes are mandatory. Omission cannot change the award.
     for (bid, pin) in bids.iter().zip(pins) {
         bid.verify(request, *pin, NOW)?;
     }
     let policy = BuyerPolicy {
-        ticks: 2,
-        cap: 4,
+        ticks: remaining,
+        cap: 2 * u64::from(remaining),
         max_price: 2,
         incumbent: None,
         switch_cost: 0,
     };
     let plan = Market::default().award(request, &policy, pins, bids, NOW)?;
-    if plan.leases.len() != 1 || plan.leases[0].ticks != 2 || plan.reserved != 4 {
-        return Err("expected one complete two-group award".into());
+    if plan.leases.len() != 1 || plan.leases[0].ticks != remaining || plan.reserved != policy.cap {
+        return Err("expected one complete suffix award".into());
     }
     Ok(plan)
 }
 
 impl Tender {
     fn request(prefix: &handoff::Prefix, nonce: Word) -> Request {
+        let remaining = prefix.remaining;
+        // Keep the existing v1 encoding for previously issued two-group awards.
+        let policy = format!(
+            "R1/Everyday80/ColMaxNorm7/10/greedy/paid{}/remaining{}/group24/one-retry/cap{}/v1",
+            (4 - remaining) * 24,
+            remaining * 24,
+            remaining * 2
+        );
         Request {
             // Commit to the one-use generation, funding pin, nullifier,
             // amount and verified voucher without publishing that preimage.
@@ -57,9 +73,7 @@ impl Tender {
                 b"760,6511,314,9338,369/11751",
             ]),
             model_plan: REGISTERED,
-            policy: sha256(&[
-                b"R1/Everyday80/ColMaxNorm7/10/greedy/paid48/remaining48/group24/one-retry/cap4/v1",
-            ]),
+            policy: sha256(&[policy.as_bytes()]),
             buyer: root(42),
             scope: prefix.scope,
             asset: QUOTE,
@@ -87,22 +101,23 @@ impl Tender {
                 request,
                 payee: pins[i].payee,
                 unit_price: 2,
-                capacity: 2,
+                capacity: prefix.remaining,
                 ready_at: NOW,
                 slots_per_tick: duration[i],
             }
             .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
         };
         let bids = [bid(0)?, bid(1)?];
-        Self::from_bids(nonce, request, pins, bids)
+        Self::from_bids(nonce, request, pins, bids, prefix.remaining)
     }
     fn from_bids(
         nonce: Word,
         request: Request,
         pins: [WorkerPin; 2],
         bids: [SignedOffer; 2],
+        remaining: u32,
     ) -> Result<Self> {
-        let plan = select(&request, &pins, &bids)?;
+        let plan = select(&request, &pins, &bids, remaining)?;
         let winner = pins
             .iter()
             .position(|p| p.key_hash == plan.leases[0].key_hash)
@@ -122,7 +137,7 @@ impl Tender {
     pub(super) fn terms(&self, seed: &Word) -> Result<Terms> {
         Terms::open_registered(
             seed,
-            2,
+            u64::from(self.plan.leases[0].ticks),
             2,
             500,
             self.plan.leases[0].payee,
@@ -205,7 +220,8 @@ impl Tender {
         if f.read(&mut [0])? != 0 {
             return Err("trailing award bytes".into());
         }
-        let saved = Self::from_bids(nonce, request(nonce), Self::pins(), bids)?;
+        let remaining = u32::try_from(terms.max_ticks)?;
+        let saved = Self::from_bids(nonce, request(nonce), Self::pins(), bids, remaining)?;
         let hold = saved.hold(&saved.bids[saved.winner], terms, leaf);
         saved.plan.verify_reservations(&[hold], &[sig], NOW)?;
         Ok(saved)

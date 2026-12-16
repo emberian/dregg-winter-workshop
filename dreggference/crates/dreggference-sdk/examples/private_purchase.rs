@@ -195,15 +195,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("expected registration window 1..=16".into());
         }
     }
-    if arg == "suffix" && env::var_os("DREGG_MARKET_ROOT").is_none() {
-        return Err("suffix requires an ordered market".into());
+    if matches!(arg.as_str(), "managed" | "suffix") && env::var_os("DREGG_MARKET_ROOT").is_none() {
+        return Err("managed service requires an ordered market".into());
     }
     if env::var_os("DREGG_MARKET_ROOT").is_some() {
-        if !matches!(arg.as_str(), "full" | "cut" | "kill" | "suffix")
+        if !matches!(arg.as_str(), "full" | "managed" | "cut" | "kill" | "suffix")
             || env::var_os("DREGG_EXIT_PIN").is_none()
         {
             return Err(
-                "shared encrypted purchase requires full, cut, kill or suffix and a fresh DREGG_EXIT_PIN".into(),
+                "shared encrypted purchase requires full, managed, cut, kill or suffix and a fresh DREGG_EXIT_PIN".into(),
             );
         }
         escrow::configure_buyer_from_env()?;
@@ -257,6 +257,7 @@ fn purchase(
     assert!(matches!(
         arg,
         "full"
+            | "managed"
             | "cut"
             | "kill"
             | "suffix"
@@ -303,7 +304,13 @@ fn purchase(
             }
         }
     }
-    let dir = env::current_dir()?.join(format!("private-{arg}-{}-{run}", std::process::id()));
+    let managed =
+        arg == "managed" || (arg == "suffix" && env::var_os("DREGG_MANAGED_ORDER").is_some());
+    let dir = if managed {
+        env::current_dir()?.join("worker")
+    } else {
+        env::current_dir()?.join(format!("private-{arg}-{}-{run}", std::process::id()))
+    };
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let start = Instant::now();
@@ -407,12 +414,16 @@ fn purchase(
     if let Some((operator, _)) = resident {
         publish(operator, leaf, 0)?;
     } else {
-        publish(&dir, leaf, cursor(arg, 0))?;
+        publish(&dir, leaf, cursor(arg, 0, terms))?;
         fs::write(dir.join("key"), [if winner == 45 { 47u8 } else { 46 }; 57])?;
     }
-    let outbox = dir.with_file_name(format!("buyer-{}-{run}", std::process::id()));
+    let outbox = if managed {
+        dir.with_file_name("buyer")
+    } else {
+        dir.with_file_name(format!("buyer-{}-{run}", std::process::id()))
+    };
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
-    if shared && arg == "kill" {
+    if shared && matches!(arg, "kill" | "managed") {
         // Retain the buyer's own opening before service. The successor
         // needs no access to the failed worker's directory.
         cold::provision(&outbox, bank.opening()?, terms)?;
@@ -447,9 +458,11 @@ fn purchase(
     let last = fs::read(dir.join("earned"))?;
     let tick = verify(terms, bank.scope, &last)?;
     assert_eq!(tick, expected);
-    let mut forged = last.clone();
-    forged[107] ^= 1;
-    assert!(bank.collect(terms, &forged).is_err());
+    if !managed {
+        let mut forged = last.clone();
+        forged[107] ^= 1;
+        assert!(bank.collect(terms, &forged).is_err());
+    }
     assert_eq!(bank.live_leaf(terms)?, leaf);
     eprintln!(
         "buyer gone elapsed={:?} worker voucher={} bytes tick={tick}",
@@ -458,6 +471,23 @@ fn purchase(
     );
     let t = Instant::now();
     let paid = u64::from(tick) * terms.unit_price;
+    // Commit the agreed progress before starting an expensive randomized
+    // proof. A restarted node can prove from this point without inference.
+    if managed {
+        let mut receiver = exit.ok_or("missing order authority")?;
+        receiver.write_all(&paid.to_le_bytes())?;
+        receiver.sync_all()?;
+        if fs::read(outbox.join("authorized"))? != last {
+            return Err("ambiguous buyer and worker checkpoints".into());
+        }
+        let mut state = fs::File::create_new("state.tmp")?;
+        state.write_all(&[winner, tick as u8])?;
+        state.write_all(&leaf)?;
+        state.sync_all()?;
+        fs::rename("state.tmp", "state")?;
+        fs::File::open(".")?.sync_all()?;
+        return Ok(());
+    }
     let result = Command::new(env::current_exe()?)
         .arg("prove")
         .arg(&dir)
@@ -686,14 +716,20 @@ fn serve(
     }
 
     if arg == "suffix" {
-        input.write_all(&[if terms.payee_owner_root == root(45) {
-            47
-        } else {
-            46
-        }])?;
+        input.write_all(&[
+            if terms.payee_owner_root == root(45) {
+                47
+            } else {
+                46
+            },
+            terms.max_ticks as u8,
+        ])?;
     }
+    let managed =
+        arg == "managed" || (arg == "suffix" && env::var_os("DREGG_MANAGED_ORDER").is_some());
     let expected = match arg {
-        "full" | "resume" => 4,
+        "full" | "managed" | "resume" => 4,
+        "suffix" => terms.max_ticks as u32,
         "endwithhold" => 3,
         "withhold" => 0,
         _ => 2,
@@ -722,6 +758,34 @@ fn serve(
             eprintln!("recovered undelivered buyer tick 2, worker held tick 1");
             break;
         }
+        if managed {
+            // EOF between complete frames only. A torn frame, bad proof,
+            // payment error or ambiguous checkpoint cannot fund a successor.
+            if output.read(&mut wire[..1])? == 0 {
+                let status = child.wait()?;
+                if arg != "managed" || status.code() != Some(74) || i == 1 {
+                    return Err(format!("service stopped before tick {i}: {status}").into());
+                }
+                let prior = fs::read(dir.join("earned"))?;
+                if prior != fs::read(outbox.join("authorized"))?
+                    || verify(terms, bank.scope, &prior)? != i - 1
+                    || outbox.join("result.bin").try_exists()?
+                {
+                    return Err("ambiguous disconnect".into());
+                }
+                check_live(dir, bank, terms)?;
+                return Ok(i - 1);
+            }
+            output.read_exact(&mut wire[1..])?;
+            if verify(terms, bank.scope, &wire)? != i {
+                return Err("unexpected voucher sequence".into());
+            }
+            check_live(dir, bank, terms)?;
+            mailbox(dir, terms, bank.scope, &wire, false)?;
+            publish(dir, leaf, cursor(arg, i as u8, terms))?;
+            input.write_all(&[i as u8])?;
+            continue;
+        }
         output.read_exact(&mut wire)?;
         let mut bad = wire;
         bad[107] ^= 1;
@@ -738,7 +802,7 @@ fn serve(
         publish(
             resident.map_or(dir, |(operator, _)| operator),
             leaf,
-            cursor(arg, i as u8),
+            cursor(arg, i as u8, terms),
         )?;
         if i == prior + 1 {
             first = Some(wire);
@@ -779,8 +843,8 @@ fn serve(
         assert_eq!(status.code(), Some(76));
     } else if matches!(arg, "predelivery" | "stranded") {
         assert_eq!(status.code(), Some(77));
-    } else {
-        assert!(status.success());
+    } else if !status.success() {
+        return Err(format!("buyer stopped: {status}").into());
     }
     drop(worker);
     if expected == 0 {
@@ -788,7 +852,7 @@ fn serve(
         return Ok(0);
     }
     let expected = if arg == "stranded" { 1 } else { expected };
-    if expected > prior + 1 {
+    if !managed && expected > prior + 1 {
         assert!(receive(dir, terms, bank.scope, &first.unwrap()).is_err());
     }
     drop(output);
