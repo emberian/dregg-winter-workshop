@@ -5,7 +5,8 @@ import { decodeEvidence, encodeEvidence, loadEvidence, prepareVerifier, type Evi
 import { bundleFor, reflectEvidence } from "./image-evidence";
 import { Inspector, linkTo, save, display } from "./image-inspector";
 import { readPool } from "./image-network";
-import { Connections } from "./image-links";
+import { SpeedDial, speeds } from "./shuttle";
+import { Connections } from "./patchbay";
 import { PAYWORD } from "./payword-statement";
 import { BROWSER_PAYWORD } from "./payword-statement";
 import { FUNDED_SWAP } from "./proof-history";
@@ -21,13 +22,13 @@ const Sepolia=lazy(()=>import("./plates/sepolia"));
 // Only public objects inhabit this space. Drafts and local application
 // credentials remain with their owners. Nothing here can submit a payment.
 const entries = [
-  ["tx/"+PAYWORD, "Encrypted inference"],
-  ["tx/"+BROWSER_PAYWORD, "Browser settlement"],
-  ["tx/"+TRANSFER, "Private payment"],
-  ["sepolia", "Ethereum Sepolia"],
-  ["tx/"+FUNDED_SWAP,"Funded swap"],
-  ["history/32","Recursive history"],
-  ["pool","Live pool"],
+  ["tx/"+PAYWORD, "Encrypted inference", "inference"],
+  ["tx/"+BROWSER_PAYWORD, "Browser settlement", "browser"],
+  ["tx/"+TRANSFER, "Private payment", "transfer"],
+  ["sepolia", "Ethereum Sepolia", "sepolia"],
+  ["tx/"+FUNDED_SWAP,"Funded swap", "swap"],
+  ["history/32","Recursive history", "history"],
+  ["pool","Live pool", "pool"],
 ] as const;
 const marks=new Set<string>();
 const calls:Array<{when:string;name:string;receiver:string;result:string}>=[];
@@ -36,11 +37,8 @@ const viewId=(v:string)=>v.startsWith("tx/")?v.split("/").slice(0,2).join("/"):
 const sepoliaTime=(id:string)=>Number(/^sepolia\/([0-4])(?:\/|$)/.exec(id)?.[1]??0)*5;
 const labelFor=(v:string)=>entries.find(([id])=>id===v)?.[1]??objects.get(v)?.title??"Object";
 function safeId(value?:string){
-  const routes: Record<string,string>={
-    history:"history/32", transfer:"tx/"+TRANSFER, swap:"tx/"+FUNDED_SWAP,
-    inference:"tx/"+PAYWORD, browser:"tx/"+BROWSER_PAYWORD,
-  };
-  if(value&&Object.hasOwn(routes,value)) return routes[value]!;
+  const route=entries.find(entry=>entry[2]===value);
+  if(route) return route[0];
   try {return value&&value.length<2200?decodeURIComponent(value):entries[0][0];}
   catch {return "";}
 }
@@ -69,17 +67,30 @@ function ImageDesk(props:{initial:string;position:number}){
   const [notice,setNotice]=createSignal("");
   const [search,setSearch]=createSignal("");
   const [open,setOpen]=createSignal(false);
+  const [matchIndex,highlight]=createSignal(0);
   const [clock,setClock]=createSignal(0);
+  const [speed,setSpeed]=createSignal(3);
   const [playing,setPlaying]=createSignal(false);
-  const [related,setRelated]=createSignal(false);
+  const plateMode=location.hash.split("/").at(-1);
+  const [related,setRelated]=createSignal(plateMode==="patch" || plateMode==="copper");
+  const [copper,setCopper]=createSignal(plateMode==="copper");
   const [refresh,setRefresh]=createSignal(false);
   const [generation,remount]=createSignal(0);
   let file!:HTMLInputElement, side!:HTMLDivElement;
   let epoch=0, frame=0, last=0;
   const put=(id:string,pos?:number,replace=false)=>{
-    const hash=linkTo(id,pos);
+    const view=related() ? (copper()?"/copper":"/patch") : "";
+    const route=entries.find(([key])=>key===id);
+    const name=route?.[2]??id;
+    const hash=linkTo(name,pos)+view;
     if(location.hash!==hash)history[replace?"replaceState":"pushState"](null,"",hash);
   };
+  function showWiring(next:boolean,back=copper()){
+    if (next===related() && back===copper()) return;
+    stop();
+    batch(()=>{setRelated(next);setCopper(back);});
+    put(focus(),at()>=0?at():undefined,true);
+  }
   const update=()=>bump(n=>n+1);
   const objectCount=createMemo(()=>{version();return objects.size;});
   const pinned=createMemo(()=>{version();return Array.from(marks);});
@@ -110,7 +121,7 @@ function ImageDesk(props:{initial:string;position:number}){
       if(dt>=32){
         last=t;
         const before=page();
-        if(!document.hidden)setClock(x=>Math.min(duration(),x+Math.min(dt,100)/1000));
+        if(!document.hidden)setClock(x=>Math.min(duration(),x+Math.min(dt,100)*speeds[speed()]!/1000));
         if(before!==page()&&!related())scrollScene(page());
       }
       if(clock()<duration())frame=requestAnimationFrame(advance);
@@ -151,7 +162,7 @@ function ImageDesk(props:{initial:string;position:number}){
     put(id,pos,replace);
     queueMicrotask(()=>{
       side?.scrollTo(0,0);
-      if((pos!==undefined||isSepolia())&&matchMedia("(max-width:950px)").matches)side?.scrollIntoView({block:"start"});
+      if(!related()&&(pos!==undefined||isSepolia())&&matchMedia("(max-width:950px)").matches)side?.scrollIntoView({block:"start"});
     });
   };
   async function load(id:string,pos?:number,push=true){
@@ -162,13 +173,13 @@ function ImageDesk(props:{initial:string;position:number}){
       if(current!==epoch)return;
       if(!x)throw Error("This object belongs to another session. Import its JSON or open it at the source.");
       batch(()=>{
-        setFocus(x.id);setOrigin(viewId(x.id));setAt(pos??-1);setRelated(false);
+        setFocus(x.id);setOrigin(viewId(x.id));setAt(pos??-1);if(push)setRelated(false);
         setStage(bundleFor(x.id)?.proofs.find(p=>x.id.includes("/"+p.kind+"/"))?.kind??"");
         remount(n=>n+1);setClock(sepoliaTime(id));setRefresh(id==="pool");update();
       });
       const lane = id.endsWith("/stage") || id.includes("/output/") ? 2 :
         id.endsWith("/proof") || id.endsWith("/key") ? 1 : 0;
-      if(bundle()&&lane)queueMicrotask(()=>go(lane));
+      if(!related()&&bundle()&&lane)queueMicrotask(()=>go(lane));
       if(push)put(id,pos);
     }catch(e){if(current===epoch)setFailure(e instanceof Error?e.message:"Could not load this object.");}
     finally{if(current===epoch)setBusy(false);}
@@ -264,14 +275,30 @@ function ImageDesk(props:{initial:string;position:number}){
         </select>
       </div>
       <div class="im-finder">
-        <input type="search" aria-label="Find object" placeholder="Find object, ID or value" value={search()}
-          onFocus={()=>setOpen(true)} onInput={e=>{setOpen(true);setSearch(e.currentTarget.value)}}
-          onKeyDown={e=>{if(e.key==="Escape")setOpen(false);if(e.key==="Enter"&&matching().length)select(matching()[0]!.id)}}/>
+        <input type="search" role="combobox" aria-label="Find object" placeholder="Find object, ID or value"
+          value={search()} aria-controls="im-options" aria-autocomplete="list" aria-expanded={open()}
+          aria-activedescendant={open()&&matching()[matchIndex()]?"im-option-"+matchIndex():undefined}
+          onClick={()=>{highlight(0);setOpen(true)}}
+          onFocusOut={()=>setOpen(false)}
+          onInput={e=>{highlight(0);setOpen(true);setSearch(e.currentTarget.value)}}
+          onKeyDown={e=>{
+            if(e.key==="Escape"){e.preventDefault();setOpen(false);return;}
+            if(e.key==="Enter"&&open()){
+              const obj=matching()[matchIndex()];
+              if(obj){e.preventDefault();setSearch("");select(obj.id);}
+            }
+            if(e.key!=="ArrowDown"&&e.key!=="ArrowUp")return;
+            e.preventDefault();
+            const next=open()?matchIndex()+(e.key==="ArrowDown"?1:-1):0;
+            highlight(Math.max(0,Math.min(matching().length-1,next)));setOpen(true);
+            document.getElementById("im-option-"+matchIndex())?.scrollIntoView({block:"nearest"});
+          }}/>
         <Show when={open()}>
-          <div class="im-shade" onClick={()=>setOpen(false)}/>
-          <div class="im-menu">
-            <For each={matching()} fallback={<small>No matching objects</small>}>{v=>
-              <button onClick={()=>{setSearch("");select(v.id)}}><span>{v.kind}</span>{v.title}</button>}
+          <div class="im-menu" role="listbox" id="im-options" aria-label="Matching objects">
+            <For each={matching()} fallback={<small>No matching objects</small>}>{(v,i)=>
+              <button role="option" tabindex="-1" id={"im-option-"+i()} aria-selected={matchIndex()===i()}
+                onMouseDown={e=>e.preventDefault()}
+                onClick={()=>{setSearch("");select(v.id)}}><span>{v.kind}</span>{v.title}</button>}
             </For>
           </div>
         </Show>
@@ -286,15 +313,41 @@ function ImageDesk(props:{initial:string;position:number}){
     <Show when={item()}>{_item=><>
       <div class="im-play">
         <Show when={bundle()||isHistory()||isSepolia()}>
-          <button aria-label={playing()?"Pause playback":"Play computation"} class="im-transport" onClick={play}>
+          <div class="im-deck">
+          <button class="im-rewind" title="Return to start" aria-label="Return to start" onClick={()=>{showWiring(false);go(0)}}>
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor"><path d="M2 3h2v14H2zm15 0L6 10l11 7z"/></svg>
+          </button>
+          <button aria-label={playing()?"Pause playback":"Play computation"} class="im-transport" aria-pressed={playing()}
+            onClick={()=>{showWiring(false);play()}}>
             <svg viewBox="0 0 18 18" width="16" height="16" fill="currentColor"><path d={playing()?"M3 2h4v14H3zM11 2h4v14h-4z":"M4 2l12 7-12 7Z"}/></svg>
             {playing()?"Pause":"Play"}
           </button>
-          <input type="range" aria-label="Computation time" min={0} max={duration()} step="0.02" value={clock()} onInput={e=>{stop();setClock(+e.currentTarget.value)}}/>
+          </div>
+          <div class="im-track" style={{"--cue":clock()/duration()*100+"%"}}>
+            <input type="range" aria-label="Computation time" min={0} max={duration()} step="0.02" value={clock()}
+              aria-valuetext={clock().toFixed(1)+" seconds of "+duration()}
+              onKeyDown={e=>{
+                if(e.key==="PageUp" || e.key==="PageDown"){
+                  e.preventDefault();showWiring(false);
+                  go(Math.min(stages().length-1,Math.max(0,page()+(e.key==="PageUp"?-1:1))));
+                } else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
+                  e.preventDefault();stop();showWiring(false);
+                  setClock(t=>Math.max(0,Math.min(duration(),t+(e.key==="ArrowLeft"?-1:1)*(e.shiftKey ? .1 : 1))));
+                }
+              }}
+              onInput={e=>{stop();showWiring(false);setClock(+e.currentTarget.value)}}/>
+            <time title="Animation time, seconds">{clock().toFixed(1).padStart(4,"0")}<small> / {duration()}s</small></time>
+          </div>
+          <SpeedDial step={speed()} change={setSpeed}/>
           <div class="im-steps"><For each={stages()}>{(name,i)=>
-            <button aria-pressed={!related()&&i()===page()} onClick={()=>{setRelated(false);go(i())}}>{name}</button>
+            <button aria-pressed={!related()&&i()===page()} onClick={()=>{showWiring(false);go(i())}}>{name}</button>
           }</For></div>
-          <button aria-pressed={related()} onClick={()=>{stop();setRelated(!related());}}>Relations</button>
+          <button class="im-back" aria-pressed={related()} title="Turn over the panel to trace object connections" onClick={()=>showWiring(!related())}>
+            <svg aria-hidden="true" viewBox="0 0 26 22" width="24" height="19" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M5 6C5 23 20 0 20 16M5 16C10 16 12 6 20 6"/>
+              <circle cx="5" cy="6" r="3"/><circle cx="20" cy="16" r="3"/><circle cx="20" cy="6" r="2"/><circle cx="5" cy="16" r="2"/>
+            </svg>Relations
+          </button>
           <Show when={!isSepolia()}><button class="im-fit" aria-pressed={fit()} onClick={()=>setFit(v=>!v)}>{fit()?"Detail":"Fit"}</button></Show>
         </Show>
         <Show when={isPool()}>
@@ -306,8 +359,7 @@ function ImageDesk(props:{initial:string;position:number}){
       <div class="im-surface">
         <div class="im-work">
           <Show when={related()||(!bundle()&&!isHistory()&&!isSepolia())}>
-            <div class="im-heading"><span>References</span><strong>{item()!.title}</strong></div>
-            <Connections item={item()!} select={select} revision={version()}/>
+            <Connections onDetach={()=>side?.focus()} copper={copper()} flip={()=>showWiring(true,!copper())} item={item()!} select={select} revision={version()}/>
           </Show>
           <Show when={!related()&&isSepolia()}>
             <Sepolia progress={phase(0)} selected={focus()} offset={at()} select={select}/>

@@ -9,6 +9,7 @@
     "prebuild": "npm run build:wasm",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
+    "preview:watch": "node scripts/live-preview.mjs",
     "build:wasm": "bash scripts/build-wasm.sh && bash scripts/build-explorer.sh && npm run build:buyer",
     "build:buyer": "sh buyer-wasm/build.sh",
     "test:buyer-wasm": "node buyer-wasm/smoke.mjs",
