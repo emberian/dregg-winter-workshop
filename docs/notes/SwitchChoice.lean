@@ -42,7 +42,7 @@ private theorem wire : ∀ x y,
     Q y (P x 0) = P x (if x && y then 2 else 0) := by decide
 
 theorem forced (x y a b : Bool) :
-    Fits x y a b ↔ a ^^ b = (x && y) := by
+    Fits x y a b ↔ (a ^^ b) = (x && y) := by
   constructor
   · rintro ⟨u,v,w,c,d,e,ha,h₁,h₂,hc,hcd,hd,he,heb⟩
     have first := h₁ 0
@@ -76,7 +76,7 @@ theorem forced (x y a b : Bool) :
 
 -- Fix any common coins. Each scheduler sees only its own switch.
 -- Averaging pointwise over coins independent of uniform x,y preserves 3/4.
-def ok (x y a b : Bool) : Nat := if a ^^ b = (x && y) then 1 else 0
+def ok (x y a b : Bool) : Nat := if (a ^^ b) = (x && y) then 1 else 0
 
 theorem classical_bound : ∀ a₀ a₁ b₀ b₁,
     ok false false a₀ b₀ + ok false true a₀ b₁ +
