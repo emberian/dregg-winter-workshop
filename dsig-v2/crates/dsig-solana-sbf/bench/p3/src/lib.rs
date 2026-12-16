@@ -8,6 +8,8 @@ pinocchio::nostd_panic_handler!();
 pinocchio::no_allocator!();
 pinocchio::program_entrypoint!(process, 2);
 
+#[cfg(feature = "rate8")]
+mod exit;
 mod fold;
 mod merkle;
 
@@ -96,6 +98,23 @@ fn process(program: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Progra
             )?;
         }
         return Ok(());
+    }
+    #[cfg(feature = "rate8")]
+    if let [5, args @ ..] = ix {
+        let [scratch, reference] = accounts else {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        };
+        let data = scratch.try_borrow()?;
+        if !scratch.owned_by(program) || data.len() < 36 {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        // Only expose the contiguous bytes already uploaded. A non-final
+        // tree can be metered as soon as its last sibling is available.
+        let cursor = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
+        let uploaded = data[36..]
+            .get(..cursor)
+            .ok_or(ProgramError::InvalidAccountData)?;
+        return exit::run(args, uploaded, data.len() - 36, &reference.try_borrow()?);
     }
     if ix == [4] {
         let [payer, scratch] = accounts else {

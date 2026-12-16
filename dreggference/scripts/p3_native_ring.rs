@@ -20,10 +20,15 @@ pub fn first_draws(trace: &[u8], rate: usize) -> Vec<u8> {
         8 => [27, 22, 17],
         _ => return Vec::new(),
     };
-    extract(trace, q, [4, 4, 4]).unwrap_or_default()
+    extract(trace, q, [4, 4, 4], 5).unwrap_or_default()
 }
 
-fn extract(mut trace: &[u8], q: [usize; 3], folds: [usize; 3]) -> Option<Vec<u8>> {
+fn extract<const N: usize>(
+    mut trace: &[u8],
+    q: [usize; N],
+    folds: [usize; N],
+    tail: usize,
+) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(768);
     let mut read = |n: usize, queries: usize| -> Option<()> {
         let skip = queries * 8;
@@ -44,17 +49,18 @@ fn extract(mut trace: &[u8], q: [usize; 3], folds: [usize; 3]) -> Option<Vec<u8>
         for _ in 0..folds[round] {
             read(1, 0)?;
         }
-        if round < 2 {
+        if round + 1 < N {
             read(1, 0)?;
             read(1, count)?;
         } else {
             read(0, count)?;
         }
     }
-    for _ in 0..5 {
+    for _ in 0..tail {
         read(1, 0)?;
     }
-    (trace.is_empty() && out.len() == 24 * (20 + folds.iter().sum::<usize>())).then_some(out)
+    (trace.is_empty() && out.len() == 24 * (9 + 2 * N + tail + folds.iter().sum::<usize>()))
+        .then_some(out)
 }
 
 fn field(bytes: &[u8]) -> F {
@@ -170,7 +176,12 @@ pub fn exit_advice(
     if opening.len() != 2064 {
         return None;
     }
-    let draws = extract(trace, [27, 22, 18], [4, 3, 3])?;
+    if cfg!(exit_two_trees) {
+        let draws = extract(trace, [27, 18], [5, 4], 6)?;
+        let input = [opening, &draws].concat();
+        return fold_advice::<15>(&input, b"P3Ring/exit2/v02", (11..16).chain(18..28), hash);
+    }
+    let draws = extract(trace, [27, 22, 18], [4, 3, 3], 5)?;
     let input = [opening, &draws].concat();
     fold_advice::<15>(
         &input,

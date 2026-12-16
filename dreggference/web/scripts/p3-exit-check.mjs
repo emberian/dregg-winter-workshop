@@ -52,11 +52,15 @@ try {
     const length = prover.issue();
     const ms = performance.now() - start;
     const proof = new Uint8Array(prover.memory.buffer, prover.proof_ptr(), length);
-    return {ms, memory:prover.memory.buffer.byteLength, data:proof.toBase64()};
+    const call = new Uint8Array(prover.memory.buffer, prover.call_ptr(), prover.call_size());
+    return {ms, memory:prover.memory.buffer.byteLength, data:proof.toBase64(), call:call.toBase64()};
   }, readFileSync(join(dir, "exit.wasm")).toString("base64"));
   const proof = Buffer.from(result.data, "base64");
   assert.notDeepEqual(proof.subarray(0,32),readFileSync(join(dir,"proof")).subarray(0,32));
   writeFileSync(join(dir, "browser", "proof"), proof, {flag:"wx"});
+  const call = Buffer.from(result.call, "base64");
+  assert.deepEqual(call.subarray(0, request.length), request);
+  writeFileSync(join(dir, "browser", "calldata.bin"), call, {flag:"wx"});
   console.log("Chrome", proof.length, "bytes,", Math.round(result.ms), "ms,", result.memory, "bytes Wasm");
 } finally {
   await browser.close();

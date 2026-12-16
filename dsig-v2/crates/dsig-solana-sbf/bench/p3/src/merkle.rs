@@ -39,13 +39,24 @@ pub struct Frame<'a> {
 
 #[inline(never)]
 pub fn verify(tree: u8, input: &Frame<'_>) -> ProgramResult {
+    verify_shape(*crate::SHAPE.get(tree as usize).ok_or(BAD)?, input, None)
+}
+
+#[inline(never)]
+pub(super) fn verify_shape(
+    (depth, count, width): (u32, usize, usize),
+    input: &Frame<'_>,
+    salts: Option<&[u8]>,
+) -> ProgramResult {
+    if count > MAX || salts.is_some_and(|s| s.len() != count * 64) {
+        return Err(BAD);
+    }
     let Frame {
         root,
         rows,
         draws,
         mut tape,
     } = *input;
-    let (depth, count, width) = *crate::SHAPE.get((tree) as usize).ok_or(BAD)?;
     if rows.len() != count * width || draws.len() != count * 4 {
         return Err(BAD);
     }
@@ -72,7 +83,13 @@ pub fn verify(tree: u8, input: &Frame<'_>) -> ProgramResult {
         let key = keys[i];
         let pos = key >> 6;
         let start = (key & 63) as usize * width;
-        let leaf = Hash.keccak256(&rows[start..start + width]);
+        let row = &rows[start..start + width];
+        let leaf = if let Some(s) = salts {
+            let off = (key & 63) as usize * 64;
+            Hash.keccak256_slices(&[b"DWWP3S03\0", row, &s[off..off + 64]])
+        } else {
+            Hash.keccak256(row)
+        };
         if n > 0 && keys[n - 1] == pos {
             if hashes[n - 1] != leaf {
                 return Err(BAD);
@@ -106,7 +123,11 @@ pub fn verify(tree: u8, input: &Frame<'_>) -> ProgramResult {
             } else {
                 [other, node]
             };
-            hashes[write] = Hash.keccak256(pair.as_flattened());
+            hashes[write] = if salts.is_some() {
+                Hash.keccak256_slices(&[b"DWWP3S03\x01", pair.as_flattened()])
+            } else {
+                Hash.keccak256(pair.as_flattened())
+            };
             keys[write] = index >> 1;
             write += 1;
         }

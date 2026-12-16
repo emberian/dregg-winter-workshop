@@ -7,6 +7,16 @@ a bit ring switch for this opening and handles 64-bit words directly.
 The Solana measurements below cover a subset of the decision. They do
 not establish a spend, a theorem, a hiding property or an Everyday80 bound.
 
+## Shared base weights
+
+The original results below predate the [Exit2 comparison](p3-exit.md#signed-solana-comparison).
+The base tree now computes the interpolation weights once across all
+queries. This also applies to the original wallet meter. On a 52,556-byte
+rate-8 wallet export the immediate before/after comparison on identical
+bytes was 1,358,192 → 1,307,944 CU in 14 signed packets. On the rate-5
+65,100-byte wallet export the current program took 1,696,985 CU in 19
+packets. Neither figure includes the rest of the decision.
+
 ## Signed local results
 
 One run on the actual Osaka product-table exports, using the binary
@@ -118,5 +128,5 @@ python3 -B dreggference/scripts/solana_p3.py "$P3_EXPORT" "$P3_INPUT"
 # Add --features rate8 to cargo-build-sbf for log_inverse_rate = 8.
 (cd "$bench" && cargo-build-sbf --arch v3 -j2 --sbf-out-dir "$P3_INPUT")
 export P3_METER_SO="$P3_INPUT/p3_meter.so"
-cargo test -j2 --locked -p dreggference-sdk --test p3_meter -- --ignored --nocapture
+cargo test -j2 --locked -p dreggference-sdk --test p3_meter -- price_binary_whir_sections --ignored --nocapture
 ```

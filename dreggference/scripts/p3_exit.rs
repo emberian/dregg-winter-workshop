@@ -589,13 +589,8 @@ mod browser {
     pub extern "C" fn issue() -> usize {
         let seed = ENTROPY.with(|cell| cell.take());
         assert_ne!(seed, [0; 32]);
-        let plan = KECCAK;
         let (request, witness) = fixture();
-        let packet = prove(&plan, &request, &witness, seed).unwrap();
-        verify(&plan, &request, &packet, salted::Tag::<2>).unwrap();
-        let len = packet.len();
-        PROOF.with(|proof| proof.replace(packet));
-        len
+        encode_call(request, witness, seed)
     }
 
     #[unsafe(no_mangle)]
@@ -657,6 +652,10 @@ mod browser {
                 },
             )
         });
+        encode_call(request, opening, seed)
+    }
+
+    fn encode_call(request: Request, opening: Opening, seed: [u8; 32]) -> usize {
         let packet = prove(&KECCAK, &request, &opening, seed).unwrap();
         let recorder = p3_exit_wire::Recorder::default();
         let verified = verify(&KECCAK, &request, &packet, recorder.clone()).unwrap();
@@ -749,9 +748,8 @@ fn main() {
                     ext.rows.iter().map(Vec::len).sum::<usize>(),
                     whir.final_poly.as_ref().unwrap().as_slice().len()
                 );
-            } else {
-                p3_exit_wire::export(dir, &proof, &verified, recorder).unwrap();
             }
+            p3_exit_wire::export(dir, &proof, &verified, recorder).unwrap();
             for i in 0..request.len() {
                 let mut changed = request;
                 changed[i] ^= 1;

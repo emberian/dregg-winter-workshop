@@ -56,7 +56,7 @@ def build(deps, exe, env, browser=False, two_trees=False):
 
 def measure(path):
     from row_effects import local_osaka, transaction_sender
-    payload = (path / "request").read_bytes() + (path / "proof").read_bytes()
+    payload = (path / "request").read_bytes() + (path / "body.bin").read_bytes()
     with local_osaka() as rpc:
         address = rpc("eth_accounts")[1]
         if rpc("eth_getCode", address, "latest") != "0x":
@@ -78,10 +78,10 @@ def main():
     cli.add_argument("--meter", action="store_true", help="measure data alone on loopback Anvil")
     cli.add_argument("--out", type=Path, help="New directory for synthetic EVM packet inputs")
     cli.add_argument("--settle", action="store_true", help="Fund and withdraw a fresh browser note on loopback Osaka")
-    cli.add_argument("--two-trees", action="store_true", help="Native-only opening schedule experiment (5/4/6)")
+    cli.add_argument("--two-trees", action="store_true", help="Experimental opening schedule (5/4/6)")
     args = cli.parse_args()
-    if args.two_trees and (args.settle or args.browser_target):
-        cli.error("the two-tree schedule currently supports native proving and verification only")
+    if args.two_trees and args.settle:
+        cli.error("the two-tree schedule has no Osaka vault yet")
     if args.settle and (not args.browser_target or args.meter or not __debug__):
         cli.error("--settle requires --browser-target, assertions, and no --meter")
     with TemporaryDirectory(prefix="dww-exit-") as tmp:
@@ -99,7 +99,7 @@ def main():
         packet = root
         if args.browser_target:
             deps = args.browser_target.resolve(strict=True) / "wasm32-unknown-unknown/release/deps"
-            build(deps, root / "exit.wasm", env, browser=True)
+            build(deps, root / "exit.wasm", env, browser=True, two_trees=args.two_trees)
             if args.settle:
                 from p3_exit_evm import run
                 print(json.dumps(run(root, env)))
@@ -108,6 +108,8 @@ def main():
             packet.mkdir()
             subprocess.run(["node", HERE.parent / "web/scripts/p3-exit-check.mjs", root], check=True, env=env)
             subprocess.run([exe, "verify", packet], check=True, env=env)
+            from p3_exit_evm import packet as check_packet
+            check_packet(packet)
         if args.meter:
             measure(packet)
 

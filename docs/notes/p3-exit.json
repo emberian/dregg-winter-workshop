@@ -227,5 +227,183 @@
   "graphs": {
     "Exit1": "a9d5bc17905a336c6b9bc380cc041a86b413721c3177846cf227c045ec9bc5ba",
     "Exit2": "dc8283dfd60f518c8b692e98af6c4e3342573dba0ff6dd642249ef8e6d871152"
+  },
+  "differenceFold": [
+    {
+      "profile": "Exit2",
+      "setup": {
+        "vault": 683078,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 3116862,
+        "constraints": 4497990,
+        "pcs": 308462,
+        "regular": 4103939,
+        "book": 1247347,
+        "ordinary": 2399281,
+        "air": 3635934
+      },
+      "funding": [
+        476863,
+        171149,
+        173235,
+        153190,
+        171149,
+        156135,
+        158221
+      ],
+      "laterGas": 155276,
+      "browser": {
+        "browserMs": 1907.8999999761581,
+        "wasmBytes": 28639232,
+        "proofBytes": 53461
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "rejectedPayoutGas": 7788895,
+      "changedInputs": 19,
+      "replayGas": 2146910,
+      "bytes": 53552,
+      "zeros": 539,
+      "floor": 2146910,
+      "intrinsic": 871364,
+      "gas": 7815676,
+      "vaultAndCallGas": 87509,
+      "inclusiveCallGas": {
+        "air": 2569487,
+        "regular": 927926,
+        "ordinary": 1025445,
+        "book": 1876,
+        "pcs": 4287316,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 391398,
+        "fold": 1015161,
+        "constraints": 1030704,
+        "payment": 0
+      }
+    },
+    {
+      "profile": "Exit2",
+      "setup": {
+        "vault": 683078,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 3116862,
+        "constraints": 4497990,
+        "pcs": 308462,
+        "regular": 4103939,
+        "book": 1247347,
+        "ordinary": 2399281,
+        "air": 3635934
+      },
+      "funding": [
+        476863,
+        171137,
+        173235,
+        153190,
+        171149,
+        156135,
+        158221
+      ],
+      "laterGas": 155264,
+      "browser": {
+        "browserMs": 1928.1000000238419,
+        "wasmBytes": 28639232,
+        "proofBytes": 53139
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "rejectedPayoutGas": 7780647,
+      "changedInputs": 19,
+      "replayGas": 2134260,
+      "bytes": 53232,
+      "zeros": 534,
+      "floor": 2134260,
+      "intrinsic": 866304,
+      "gas": 7807428,
+      "vaultAndCallGas": 87384,
+      "inclusiveCallGas": {
+        "air": 2569487,
+        "regular": 927926,
+        "ordinary": 1025445,
+        "book": 1876,
+        "pcs": 4284253,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 388454,
+        "fold": 1015161,
+        "constraints": 1030704,
+        "payment": 0
+      }
+    }
+  ],
+  "solanaMeter": {
+    "scope": "LiteSVM v1 partial only. Oracle coins, indices, answers and points. No payout.",
+    "cases": [
+      {
+        "source": "differenceFold[0]",
+        "treesCU": [
+          364480,
+          265940,
+          348616
+        ],
+        "oracleBytes": 7100,
+        "trees": 3,
+        "wire": 53552,
+        "rent": 272877280,
+        "packets": 15,
+        "bytes": 57166,
+        "max_bytes": 4075,
+        "cu": 981585,
+        "peak": 364633,
+        "fees": 80000,
+        "intrinsic": 871364,
+        "floor": 2146910
+      },
+      {
+        "source": "differenceFold[1]",
+        "treesCU": [
+          363731,
+          263575,
+          349366
+        ],
+        "oracleBytes": 7100,
+        "trees": 3,
+        "wire": 53232,
+        "rent": 271251680,
+        "packets": 15,
+        "bytes": 56846,
+        "max_bytes": 4075,
+        "cu": 979221,
+        "peak": 363884,
+        "fees": 80000,
+        "intrinsic": 866304,
+        "floor": 2134260
+      },
+      {
+        "source": "two-tree synthetic browser",
+        "treesCU": [
+          602542,
+          685427
+        ],
+        "oracleBytes": 4956,
+        "trees": 2,
+        "wire": 45848,
+        "rent": 233740960,
+        "packets": 13,
+        "bytes": 48974,
+        "max_bytes": 4075,
+        "cu": 1290213,
+        "peak": 685679,
+        "fees": 70000,
+        "intrinsic": 748112,
+        "floor": 1838780
+      }
+    ]
   }
 }
