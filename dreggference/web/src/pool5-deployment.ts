@@ -51,14 +51,21 @@ export function routeKey(status: JsonObject, keys: PoolKeys, route: Route) {
   switch (route) {
     case "direct_l1": return status.direct_joinsplit_vk_digest === keys.direct ? keys.direct : undefined;
     case "layerless_spine": return status.spine_joinsplit_vk_digest === keys.spine ? keys.spine : undefined;
-    case "atomic_flash_swap": return status.atomic_swap_available === true &&
+    case "atomic_flash_swap": return status.atomic_swap_available === true && status.atomic_swap_change === "DRGJSM03" &&
       status.coreceipt_funding_vk_digest === keys.funding ? keys.funding : undefined;
   }
 }
 
-// pool5_spend_binding(program, pool_id, relayer, ZERO_TOKEN, 0, ZERO_MEMO)
-// for a shielded order with no public withdrawal (opcode 98).
-export function fundingBinding(pool: Deployment, relayer: Uint8Array) {
-  if (relayer.length !== 32) throw new Error("Invalid relayer.");
-  return keccak_256(concatBytes(textBytes("DRGPOOL5/SPEND/v1"), program, pool.id, relayer, new Uint8Array(65)));
+// Opcode 98 binds the relayer, zero token account, zero decimals and
+// the digest of the ordered change and fee envelopes.
+export function fundingBinding(pool: Deployment, relayer: Uint8Array, memoHash: Uint8Array) {
+  if (relayer.length !== 32 || memoHash.length !== 32) throw new Error("Invalid relayer or memo hash.");
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SPEND/v1"), program, pool.id, relayer, new Uint8Array(33), memoHash));
+}
+
+// The public owner root alone cannot prevent substitution of the KEM key
+// used by the relay to seal proceeds. Commit the whole descriptor in terms.
+export function swapDescriptorNonce(orderSalt: Uint8Array, descriptor: Uint8Array) {
+  if (orderSalt.length !== 24 || descriptor.length !== 1728) throw new Error("Invalid order salt or swap descriptor.");
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SWAP-DESCRIPTOR/v1"), orderSalt, descriptor));
 }

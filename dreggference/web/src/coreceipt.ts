@@ -225,14 +225,15 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
     const bytes = base58(funding.data);
     const fundingClose = meta.innerInstructions.find(x => x.index === at - 1)
       ?.instructions.find(i => keys[i.programIdIndex] === pool.verifier);
-    check(active && fundingClose && bytes.length === 266 && !bytes.slice(225).some(Boolean) &&
+    check(active && fundingClose && bytes.length === 266 && !bytes.slice(193, 233).some(Boolean) && bytes[265] === 0 &&
       account(funding, 0) === solver && account(funding, 2) === pool.address &&
       account(funding, 6) === solver && account(funding, 7) === pool.verifier &&
       account(funding, 1) !== stage && account(fundingClose, 1) === account(funding, 1) &&
       hex(base58(fundingClose.data)) === "07" && meta.postBalances[funding.accounts[1]!] === 0,
       "Expected a shielded spend with its own verifier close");
     const fundingReceipt = checkedReceipt(logs[0]!, pool.fundingKey, pool);
-    const words = cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233), fundingBinding(active, base58(solver)));
+    const words = cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233),
+      fundingBinding(active, base58(solver), bytes.slice(233, 265)));
     fundingRoot = statement(words);
     check(hex(fundingReceipt.slice(40, 72)) === fundingRoot, "Incorrect funding statement");
     fundingStatement = { stage: account(funding, 1), words, receipt: hex(fundingReceipt) };

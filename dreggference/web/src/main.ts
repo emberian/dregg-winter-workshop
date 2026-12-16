@@ -1,5 +1,5 @@
 import { freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
-import { deployment, fundingBinding, routeKey, type PoolKeys, type Route } from "./pool5-deployment";
+import { deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
 import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, describeSend, relayFailure } from "./settlement";
@@ -14,13 +14,13 @@ import {
   asArrayBuffer, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
-import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SendPlacement, SyncInfo, TreeSync } from "./sync";
+import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, OwnedNote, SendPlacement, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, encodeCoReceiptTerms,
   makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
-  DiscoveredNote, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
+  PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
 import { installCipherclerkBridge } from "./cipherclerk";
 import {
@@ -141,7 +141,8 @@ function renderRoutes(): void {
   input("settlement-layerless").disabled = !spine;
   setText("direct-route-status", direct ? "Both notes settle in the Devnet pool." : "The relay has no matching Pool5 registration.");
   setText("spine-route-status", spine ? "Outputs stay on the Spine. Only Spine sends can spend them." : "No matching Spine key available.");
-  setText("swap-route-status", swap ? "This order uses Pool5 notes. The relay pays the network fee." : "Atomic swaps are unavailable on this relay.");
+  setText("swap-route-status", swap ? "This order uses Pool5 notes. The relay pays the network fee." :
+    "This relay has no available atomic swap route with encrypted change.");
   for (const [id, available] of [["faucet-submit", direct || spine], ["send-submit", input("settlement-direct").checked ? direct : spine], ["swap-submit", swap]] as const) {
     const action = button(id);
     action.disabled = !available || action.classList.contains("is-busy");
@@ -172,8 +173,6 @@ let syncState: SyncInfo | undefined;
 let vault: VaultWasm | undefined;
 let descriptor: WalletDescriptor | undefined;
 let credentialId = "";
-/** A discovered note plus the tree its memo was found in; its leaf index is relative to that tree. */
-type OwnedNote = DiscoveredNote & { tree: LeafTree };
 const notes = new Map<string, OwnedNote>();
 let spentNullifiers = new Set<string>();
 
@@ -751,6 +750,8 @@ async function swap(event: SubmitEvent): Promise<void> {
   showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof", pending: true });
   let submitted = false;
   let fillSecret: Uint8Array | undefined;
+  let change: Uint8Array | undefined;
+  let feeNote: Uint8Array | undefined;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
@@ -772,48 +773,53 @@ async function swap(event: SubmitEvent): Promise<void> {
     const startMinBuy = endMinBuy;
     requireRoute("atomic_flash_swap");
     if (!network?.relayer) throw new Error("Missing Devnet relayer.");
-    const binding = fundingBinding(deployment(network.raw), network.relayer);
+    const pool = deployment(network.raw), relayer = network.relayer;
     // The CoReceipt proof is checked against DRGPOOL5 roots, so only DRGPOOL5 notes can fund it.
     const { inputs, root } = selectInputs(sell, totalSell, ["pool5_l1"]);
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
     const startSlot = await freshAuctionSlot(api, scope);
     if (descriptor !== session) return;
     const endSlot = startSlot;
-    const termsInput = {
+    const orderSalt = randomBytes(24);
+    const terms = encodeCoReceiptTerms({
       sellMint: sell.id, buyMint: buy.id, totalSell, startMinBuy, endMinBuy,
       auctionStartSlot: startSlot, auctionEndSlot: endSlot, expirySlot: endSlot + 1200n,
       minLot: 1n, receivePrecommit: activeDescriptor.receivePrecommit,
-      ownerRoot: activeDescriptor.ownerRoot, nonce: randomBytes(32),
-    };
-    const terms = encodeCoReceiptTerms(termsInput);
+      ownerRoot: activeDescriptor.ownerRoot, nonce: swapDescriptorNonce(orderSalt, activeDescriptor.raw),
+    });
+    // Even an exact spend has two encrypted outputs. Bind their ordered
+    // frames into the funding proof before sending anything to the relay.
+    const changeAmount = inputTotal - totalSell;
+    change = makeStandardNote(sell.id, changeAmount, activeDescriptor.ownerRoot);
+    feeNote = makeStandardNote(sell.id, 0n, activeDescriptor.ownerRoot);
+    const sealed = await activeVault.sealSwapChange(scope, sell.id, changeAmount, change, feeNote);
+    if (descriptor !== session) return;
+    const binding = fundingBinding(pool, relayer, sealed.memoHash);
     fillSecret = randomBytes(32);
-    const change = makeStandardNote(sell.id, inputTotal - totalSell, activeDescriptor.ownerRoot);
-    const feeNote = makeStandardNote(sell.id, 0n, activeDescriptor.ownerRoot);
-    const orderSalt = randomBytes(24);
     const proof = await activeVault.proveCoReceipt({
       depth, tier: spendTier(), poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
       orderSalt, changeNote: change, feeNote, binding, entropy: randomBytes(32),
     });
+    change.fill(0);
+    feeNote.fill(0);
     if (descriptor !== session) return;
+    if (proof.statement.binding !== bytesToHex(binding) ||
+        proof.statement.cm_out1 !== sealed.commitments[0] || proof.statement.cm_out2 !== sealed.commitments[1]) {
+      throw new Error("The funding proof does not match your encrypted change.");
+    }
     await confirmRoute("atomic_flash_swap", scope, proof.vkDigest);
     if (descriptor !== session) return;
+    if (!network.relayer || bytesToHex(network.relayer) !== bytesToHex(relayer)) throw new Error("The relay changed. Scan again.");
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the order.");
     const request = {
-      ownerRoot5: bytesToHex(activeDescriptor.ownerRoot),
       receive_descriptor: bytesToBase64(activeDescriptor.raw),
       sell_asset: sell.key, buy_asset: buy.key,
-      terms: {
-        sell_mint: sell.mint, buy_mint: buy.mint, total_sell: totalSell.toString(),
-        start_min_buy: startMinBuy.toString(), end_min_buy: endMinBuy.toString(),
-        auction_start_slot: startSlot.toString(), auction_end_slot: endSlot.toString(), expiry_slot: (endSlot + 1200n).toString(),
-        min_lot: "1", receive_precommit: bytesToHex(activeDescriptor.receivePrecommit),
-        owner_root: bytesToHex(activeDescriptor.ownerRoot), nonce: bytesToHex(termsInput.nonce),
-      },
       terms_bytes: bytesToBase64(terms), fill_secret: bytesToHex(fillSecret), order_salt: bytesToHex(orderSalt),
       coreceipt_proof: spendProofToJson(proof, depth),
-      change_note: bytesToBase64(change), allow_dark_cow_netting: false,
+      memo_hash: bytesToHex(sealed.memoHash), drgdisc3_memos: sealed.memos.map(bytesToBase64),
       settlement_mode: "atomic_flash_swap",
     };
+    fillSecret.fill(0);
     orderId = proof.statement.cm_out0;
     if (!orderId) throw new Error("Missing order commitment.");
     review.begin(orderId, pending);
@@ -830,15 +836,14 @@ async function swap(event: SubmitEvent): Promise<void> {
     }
     const { sold: soldAmount, delivered, route } = outcome;
     const proceeds = objectString(response, "buy_proceeds_cm");
-    fillSecret.fill(0);
     showResult("swap-result", { title: "Checking your proceeds", pending: true, signature });
     await syncNotes();
     if (session !== descriptor) return;
-    const changeAmount = inputTotal - totalSell;
-    const contains = (asset: AssetInfo, cm: string | undefined, amount: bigint) =>
-      availableNotes(asset, ["pool5_l1"]).some(n => bytesToHex(n.commitment) === cm && n.amount === amount);
-    if (!contains(buy, proceeds, BigInt(delivered)) ||
-        (changeAmount > 0n && !contains(sell, proof.statement.cm_out1, changeAmount))) {
+    const contains = (asset: AssetInfo, cm: string | undefined, amount: bigint, pairHash?: string) =>
+      availableNotes(asset, ["pool5_l1"]).some(n => bytesToHex(n.commitment) === cm && n.amount === amount &&
+        (!pairHash || n.pairHash === pairHash));
+    if (!contains(buy, proceeds, BigInt(delivered)) || !contains(sell, proof.statement.cm_out1, changeAmount, request.memo_hash) ||
+        !contains(sell, proof.statement.cm_out2, 0n, request.memo_hash)) {
       throw new Error("Unable to find the matching proceeds and change. Save the transaction signature and scan again.");
     }
     review.filled(orderId);
@@ -865,6 +870,8 @@ async function swap(event: SubmitEvent): Promise<void> {
       : failure);
   } finally {
     fillSecret?.fill(0);
+    change?.fill(0);
+    feeNote?.fill(0);
     setBusy(submit, false);
     renderRoutes();
   }

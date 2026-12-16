@@ -1,3 +1,6 @@
+import { base64ToBytes, bytesToHex } from "./encoding";
+import { checkSwapMemos, pool5JoinSplitMemoHash } from "./pool5-discovery";
+
 export type JsonObject = Record<string, unknown>;
 
 export interface ApiRequestOptions {
@@ -18,6 +21,33 @@ export class ApiError extends Error {
 }
 
 const DEFAULT_LOCAL_API = "http://127.0.0.1:47920";
+const SWAP_ROUTE = "/v1/intent/swap";
+
+// Also applies to the generic Cipherclerk bridge. Check the exact serialized
+// body once, before fetch, so a getter or toJSON cannot change it afterwards.
+function checkSwapBody(wire: string) {
+  const body: JsonObject = JSON.parse(wire, (key, value) => {
+    if (["change_note", "changeNote", "fee_note", "feeNote"].includes(key)) {
+      throw new Error("Refusing to send a cleartext funding note.");
+    }
+    return value;
+  });
+  // Explicit dark orders and existing order leaves do not fund a new L1 order.
+  if (body.settlement_mode === "dark_cow_queue" || body.settlement_mode === "dark_cow_netting" ||
+      body.order_leaf_idx !== undefined) return;
+  const fields = ["sell_asset", "buy_asset", "receive_descriptor", "terms_bytes", "fill_secret",
+    "order_salt", "coreceipt_proof", "memo_hash", "drgdisc3_memos", "settlement_mode"];
+  if (Object.keys(body).length !== fields.length || fields.some(k => !Object.hasOwn(body, k)) ||
+      body.settlement_mode !== "atomic_flash_swap" || !Array.isArray(body.drgdisc3_memos) ||
+      !body.drgdisc3_memos.every(m => typeof m === "string")) {
+    throw new Error("Expected a swap order with encrypted change.");
+  }
+  const memos = body.drgdisc3_memos.map(base64ToBytes);
+  checkSwapMemos(memos);
+  if (body.memo_hash !== bytesToHex(pool5JoinSplitMemoHash(memos))) {
+    throw new Error("Swap memo hash differs from the encrypted outputs.");
+  }
+}
 
 function defaultApiBase(): string {
   if (typeof document !== "undefined" && document.querySelector('meta[name="fi-local-preview"]'))
@@ -54,13 +84,16 @@ export class DreggFiApi {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), options.timeoutMs ?? 180_000);
     try {
-      const response = await fetch(`${this.baseUrl}${path}`, {
+      const body = options.body && JSON.stringify(options.body);
+      const url = `${this.baseUrl}${path}`;
+      if (body && new URL(url).pathname.endsWith(SWAP_ROUTE)) checkSwapBody(body);
+      const response = await fetch(url, {
         method: options.method ?? "GET",
         headers: {
           Accept: "application/json",
           ...(options.body ? { "Content-Type": "application/json" } : {}),
         },
-        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+        ...(body ? { body } : {}),
         credentials: "omit",
         cache: "no-store",
         redirect: "error",
@@ -155,7 +188,7 @@ export class DreggFiApi {
   }
 
   swap(body: JsonObject): Promise<JsonObject> {
-    return this.request("/v1/intent/swap", { method: "POST", body, timeoutMs: 900_000 });
+    return this.request(SWAP_ROUTE, { method: "POST", body, timeoutMs: 900_000 });
   }
 
   relayJoinSplit(body: JsonObject): Promise<JsonObject> {

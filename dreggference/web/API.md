@@ -19,6 +19,7 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "spine_joinsplit_vk_digest": "64 hex digits",
   "coreceipt_funding_vk_digest": "64 hex digits",
   "atomic_swap_available": true,
+  "atomic_swap_change": "DRGJSM03",
   "spine_vault_pda": "base58",
   "assets": {
     "wsol": { "mint": "base58", "asset_id": "64 hex digits", "decimals": 9 },
@@ -55,8 +56,9 @@ Devnet program. It checks the scope using Devnet genesis and compares the
 announced verification keys with its own Wasm circuits. A missing, null or
 mismatched digest disables that route. Direct JoinSplit uses the segmented
 Solana digest for oversized keys. Spine uses the flat host digest. Atomic
-swaps also require `atomic_swap_available`. The relay checks the on-chain
-registrations. These status fields are its report.
+swaps also require `atomic_swap_available: true` and `atomic_swap_change: "DRGJSM03"`.
+The browser checks these fields again after proving. The relay checks the
+on-chain registrations. These status fields are its report.
 
 `min_security_tier` is the relay floor for both Pool5 sends and swap funding.
 The demo prefers `Everyday80` and supports explicit `Standard128`. Missing
@@ -125,6 +127,12 @@ nullifier at the actual index, here 7 or 8. Read all pages of a single
 snapshot before reporting balances. Restart the scan if the snapshot
 changes.
 
+The same format carries encrypted swap change. The relay marks these
+pairs with `"atomic_swap": true` so the wallet can omit them from its
+list of recovered sends. The wallet applies the same checks to every pair.
+Here the pair’s `cm_out0` and `cm_out1` correspond to funding outputs
+`cm_out1` and `cm_out2`. The funding order itself precedes the pair.
+
 An inclusion path establishes membership relative to the supplied root.
 Authenticating the root and the append transaction independently requires
 a trusted source of settlement state. The devnet wallet relies on the
@@ -181,54 +189,67 @@ relay snapshot. The app constructs `https://explorer.solana.com/tx/<signature>?c
 
 ## `POST /v1/intent/swap`
 
-The request contains public owner/receive handles, human-readable asset keys, canonical `terms_bytes`, the fill secret needed by the solver, the self-verified `coreceipt_proof`, and routing policy:
+The browser funds a new order with a fixed minimum and fills it in the
+same Devnet transaction. Anyone can read the order terms, including the
+owner root, receive handle, mints, limits and expiry, along with the fill
+amounts. Repeated use of the same owner root links those orders. The relay
+also receives the descriptor, fill secret and order salt, and constructs
+the proceeds note. The wallet encrypts the change and fee notes locally.
 
 ```json
 {
-  "ownerRoot5": "64 hex digits",
   "receive_descriptor": "base64 1728-byte descriptor",
   "sell_asset": "wsol",
   "buy_asset": "usdc",
-  "terms": {
-    "sell_mint": "base58",
-    "buy_mint": "base58",
-    "total_sell": "1",
-    "start_min_buy": "1",
-    "end_min_buy": "1",
-    "auction_start_slot": "100",
-    "auction_end_slot": "100",
-    "expiry_slot": "1400",
-    "min_lot": "1",
-    "receive_precommit": "64 hex digits",
-    "owner_root": "64 hex digits",
-    "nonce": "64 hex digits"
-  },
   "terms_bytes": "base64 280 bytes",
   "fill_secret": "64 hex digits",
   "order_salt": "48 hex digits",
-  "change_note": "base64 135-byte note preimage",
+  "memo_hash": "64 hex digits",
+  "drgdisc3_memos": ["base64 change frame", "base64 fee frame"],
   "coreceipt_proof": {
     "depth": 12,
     "security_tier": "Everyday80",
     "vk_digest": "64 hex digits",
     "statements_root": "64 hex digits",
     "batch_count": 1,
-    "statement": {},
+    "statement": {
+      "pool_root": "64 hex digits",
+      "pool_scope": "64 hex digits",
+      "nf0": "64 hex digits",
+      "nf1": "64 hex digits",
+      "cm_out0": "64 hex digits",
+      "cm_out1": "64 hex digits",
+      "cm_out2": "64 hex digits",
+      "pub_asset": "64 zeroes",
+      "pub_out": "0",
+      "binding": "64 hex digits"
+    },
     "proof_bytes": "base64",
     "proof_encoding": "base64"
   },
-  "allow_dark_cow_netting": false,
   "settlement_mode": "atomic_flash_swap"
 }
 ```
 
-The browser requests a fixed minimum and funds a new order in the same
-transaction as its fill. The private spend binds the pool ID and program,
-the relayer as public recipient, zero token account, zero decimals and zero
-memo hash. It has no public withdrawal. The relay receives the preimage of
-the maker’s change, checks it against `cm_out1` and seals it for discovery
-when positive. The browser checks the returned `order_id` against `cm_out0`
-and looks for both proceeds and any change before clearing the saved order.
+Use the canonical [CoReceipt terms](../crates/dreggference-wire/src/coreceipt_flash.rs)
+and a fresh 24-byte order salt. The last 32 bytes of the terms are
+`keccak256("DRGPOOL5/SWAP-DESCRIPTOR/v1" || order_salt || receive_descriptor)`,
+using decoded bytes. This binds the proceeds encryption key as well as
+the owner root. The browser omits duplicate JSON terms and owner fields.
+
+Seal the change and zero-value fee note to the maker in two ordered
+Pool5 L1 frames, including for an exact spend. Use the [JoinSplit memo
+hash](../crates/dreggference-wire/src/pool5_joinsplit.rs) over both decoded
+frames as the final argument to `pool5_spend_binding` for opcode 98.
+The other arguments are program, pool ID, relayer, zero token account
+and zero decimals. There is no public withdrawal. The relay can check
+the framing and binding. Only the wallet checks that the encrypted notes
+open its intended funding commitments.
+
+The wallet saves only the order commitment before submitting. It checks
+the returned `order_id` against `cm_out0`, then looks for the proceeds and
+both encrypted outputs in the relay snapshot before clearing that reference.
+A lost reply leaves the order pending review. There is no plaintext retry.
 The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. Dark CoW netting settles inside the daemon with no on-chain insert, so netted proceeds (`proceeds_leaf_index`, `peer_proceeds_leaf_index`, `output_tree: "layerless_spine"`) and their memos live in the `spine_tree` section of `/v1/sync`.
 
 ## `POST /v1/relay/joinsplit`

@@ -130,12 +130,40 @@ try {
   let swapped = false;
   if (swap && await alice.page.isEnabled("#swap-submit")) {
     await alice.page.click("#tab-swap");
+    await alice.page.waitForSelector("#swap-privacy");
+    assert.match(await alice.page.textContent("#swap-privacy"), /Devnet.*owner root.*relay.*fill secret.*encrypts.*change note/);
+    const sendCount = await alice.page.locator("#recovered-send option").count();
+    if (relay) {
+      // Compare actual outbound browser requests to the synthetic private
+      // witness in memory. Only the pass/fail flags leave this test tab.
+      await alice.page.evaluate(async () => {
+        const { VaultWasm } = await import("/src/vault.ts");
+        const { bytesToBase64, bytesToBase64Url, bytesToHex } = await import("/src/encoding.ts");
+        const prove = VaultWasm.prototype.proveCoReceipt, fetch = window.fetch;
+        VaultWasm.prototype.proveCoReceipt = async function(input) {
+          const notes = [input.changeNote,input.feeNote,...input.inputs.map(i=>i.note)];
+          const forbidden = [...notes,...notes.map(n=>n.subarray(111)),input.entropy]
+            .flatMap(b=>[bytesToBase64(b),bytesToBase64Url(b),bytesToHex(b),JSON.stringify([...b])]);
+          window.privacy = {seen:false,leak:false};
+          window.fetch = (url,options) => {
+            const wire = String(url)+JSON.stringify(options?.headers)+String(options?.body);
+            if (forbidden.some(value=>wire.includes(value))) window.privacy.leak = true;
+            if (String(url).endsWith("/v1/intent/swap")) window.privacy.seen = true;
+            return fetch.call(window,url,options);
+          };
+          return prove.call(this,input);
+        };
+      });
+    }
     assert.equal(await alice.page.inputValue("#swap-sell-asset"),"usdc");
     assert.equal(await alice.page.inputValue("#swap-sell-amount"),"10");
     assert.equal(await alice.page.inputValue("#swap-min-out"),"0.01");
     await alice.action("swap");
+    if (relay) assert.deepEqual(await alice.page.evaluate(()=>window.privacy),{seen:true,leak:false});
     await alice.cold();
     await alice.open();
+    assert.equal(await alice.page.locator("#recovered-send option").count(),sendCount,
+      "a swap pair must not appear in recovered sends");
     const remaining=swapOnly ? "15" : "14.5";
     await alice.balance(remaining);
     const bought = await alice.page.textContent("#balance-wsol");
@@ -147,10 +175,12 @@ try {
   }
   if (relay) {
     relay.status.direct_joinsplit_vk_digest = relay.status.spine_joinsplit_vk_digest;
+    delete relay.status.atomic_swap_change;
     await alice.cold();
     await alice.open();
     assert.equal(await alice.page.isEnabled("#settlement-direct"),false);
     assert.equal(await alice.page.isEnabled("#settlement-layerless"),true);
+    assert.equal(await alice.page.isEnabled("#swap-submit"),false);
   }
   assert.equal(posts.length,swapOnly ? 2 : swapped ? 4 : 3);
   assert.deepEqual(errors,[]);
