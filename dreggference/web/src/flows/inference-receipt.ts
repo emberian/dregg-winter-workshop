@@ -153,6 +153,9 @@ export function mountInferenceReceipt(root: HTMLElement): void {
   const panel = document.createElement("section");
   root.append(panel);
   mountLocalClaim(panel);
+  const quotes = document.createElement("section");
+  root.append(quotes);
+  mountMarketQuotes(quotes);
 }
 
 function claimWorker(packed?: Record<string, string>) {
@@ -239,6 +242,83 @@ function mountLocalClaim(panel: HTMLElement) {
         details.hidden = false;
       };
       active.postMessage({ files, wasm: packed?.["dregg_explorer.wasm"] });
+    } catch {
+      failed();
+    }
+  };
+}
+
+function mountMarketQuotes(panel: HTMLElement) {
+  panel.innerHTML = `<h3>Compare signed operator quotes</h3>
+    <p>Open the .bids file from market-node quotes. To confirm the file came from your buyer, get its SHA-256 pin separately from the buyer’s terminal.</p>
+    <label>Buyer SHA-256 pin (optional)
+      <input data-quote-pin type="text" placeholder="64 hex digits" autocomplete="off" spellcheck="false" autocapitalize="off">
+    </label>
+    <button type="button" data-quote-open>Open quotes</button>
+    <input data-quote-file type="file" hidden accept=".bids">
+    <button type="button" data-quote-clear hidden>Clear quotes</button>
+    <p role="status" data-quote-status></p>
+    <code hidden data-quote-digest></code>
+    <pre hidden data-quote-output style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    <small>Files stay in this browser. Signatures cover the recorded offers. No operator is contacted, capacity reserved or payment made.</small>`;
+  const pin = panel.querySelector<HTMLInputElement>("[data-quote-pin]")!;
+  const input = panel.querySelector<HTMLInputElement>("[data-quote-file]")!;
+  const clear = panel.querySelector<HTMLButtonElement>("[data-quote-clear]")!;
+  const status = panel.querySelector<HTMLElement>("[data-quote-status]")!;
+  const digest = panel.querySelector<HTMLElement>("[data-quote-digest]")!;
+  const output = panel.querySelector<HTMLElement>("[data-quote-output]")!;
+  let worker: Worker | undefined;
+  let idle: number | undefined;
+  function stop() {
+    window.clearTimeout(idle);
+    worker?.terminate();
+    worker = undefined;
+  }
+  function reset() {
+    stop();
+    status.textContent = digest.textContent = output.textContent = "";
+    digest.hidden = output.hidden = true;
+    clear.hidden = !pin.value;
+  }
+  pin.oninput = reset;
+  clear.onclick = () => { pin.value = ""; reset(); };
+  panel.querySelector<HTMLButtonElement>("[data-quote-open]")!.onclick = () => input.click();
+  input.onchange = () => {
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    // Only retain a worker after it has completed a successful check. Stop
+    // in-flight jobs on replacement so a late result cannot take its place.
+    if (output.hidden) stop();
+    window.clearTimeout(idle);
+    digest.textContent = output.textContent = "";
+    digest.hidden = output.hidden = true;
+    clear.hidden = false;
+    const expected = pin.value.trim().toLowerCase();
+    const reject = (message: string) => { stop(); status.textContent = message; };
+    const file = files[0];
+    if (files.length !== 1 || !file || !/\.bids$/i.test(file.name) || !file.size || file.size > 1_100_000)
+      return reject("Rejected. Choose one .bids file up to 1.1 MB.");
+    if (expected && !/^[0-9a-f]{64}$/.test(expected))
+      return reject("Rejected. The buyer pin must contain 64 hexadecimal digits.");
+    status.textContent = "Checking signed quotes…";
+    const failed = () => reject("Verifier unavailable. No quotes were verified.");
+    try {
+      const packed = worker ? undefined : window.DREGG_FILES;
+      const active = worker ?? claimWorker(packed);
+      worker = active;
+      active.onerror = () => { if (worker === active) failed(); };
+      active.onmessage = ({ data }) => {
+        if (worker !== active) return;
+        if (data.error) return reject(data.error);
+        status.textContent = expected
+          ? "Signatures verified. Buyer pin matched."
+          : "Signatures verified. Origin unconfirmed. The file supplied the operator keys.";
+        digest.textContent = "SHA-256 " + data.digest;
+        output.textContent = data.text;
+        digest.hidden = output.hidden = false;
+        idle = window.setTimeout(stop, 60_000);
+      };
+      active.postMessage({ quotes: file, pin: expected, wasm: packed?.["dregg_explorer.wasm"] });
     } catch {
       failed();
     }

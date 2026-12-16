@@ -1,5 +1,5 @@
-// Only the bundled verifier and D12 circuit are fetched. Claim bytes and
-// results stay in this browser. Only immutable verifier assets are reused.
+// The explorer Wasm is shared by both checks. Only claims need the D12
+// circuit. Files stay local and each selection gets fresh Wasm memory.
 import circuitUrl from "../../../crates/dreggference-wire/artifacts/pool5_payword_d12_s16.wprg.gz?url";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
@@ -27,21 +27,44 @@ async function key() {
   return payload;
 }
 
-function loadAssets(embedded?: string) {
+let modulePromise: Promise<WebAssembly.Module> | undefined;
+let keyPromise: Promise<Uint8Array> | undefined;
+
+async function verifier(embedded?: string) {
   const wasm = embedded ? "data:application/wasm;base64," + embedded
     : import.meta.env.BASE_URL + "dregg_explorer.wasm";
-  return Promise.all([asset(wasm).then(bytes => WebAssembly.compile(bytes)), key()]);
-}
-let assets: ReturnType<typeof loadAssets> | undefined;
-
-async function replay(files: File[], embedded?: string) {
-  const [module, vk] = await (assets ??= loadAssets(embedded));
+  const module = await (modulePromise ??= asset(wasm).then(bytes => WebAssembly.compile(bytes)));
   const instance = await WebAssembly.instantiate(module);
-  const api = instance.exports as unknown as {
+  return instance.exports as unknown as {
     memory: WebAssembly.Memory;
     reserve: (len: number) => number;
     verify_market_claim: (len: number) => number;
+    verify_market_quotes: () => number;
+    market_quote_output: () => number;
   };
+}
+
+async function quotes(file: File, pin: string, embedded?: string) {
+  if (!file.size || file.size > 1_100_000) return { error: "Rejected. Choose one .bids file up to 1.1 MB." };
+  const bytes = await file.arrayBuffer();
+  const digest = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+  if (pin && digest !== pin) return { error: "Rejected. The file does not match the buyer pin." };
+  const api = await verifier(embedded);
+  const ptr = api.reserve(bytes.byteLength);
+  if (!ptr) return { error: "Rejected. Invalid quote file length." };
+  new Uint8Array(api.memory.buffer, ptr, bytes.byteLength).set(new Uint8Array(bytes));
+  // Rust verifies the signed offers and renders the exact plan it checked.
+  // Verification may grow Wasm memory, so read through a fresh view.
+  const length = api.verify_market_quotes();
+  if (length <= 0) return { error: "Rejected. Could not verify the quote file and its signed offers." };
+  const output = api.market_quote_output();
+  if (!output || length > 128 * 1024) throw Error();
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(api.memory.buffer, output, length));
+  return { digest, text };
+}
+
+async function replay(files: File[], embedded?: string) {
+  const [api, vk] = await Promise.all([verifier(embedded), keyPromise ??= key()]);
   const claims = [];
   for (const file of files) {
     self.postMessage({ progress: `Checking claim ${claims.length + 1} of ${files.length}…` });
@@ -78,8 +101,11 @@ async function replay(files: File[], embedded?: string) {
   return { claims, comparison };
 }
 
-self.onmessage = ({ data }: MessageEvent<{ files: File[]; wasm?: string }>) => {
-  replay(data.files, data.wasm).then(
+type Check = { files: File[]; wasm?: string } | { quotes: File; pin: string; wasm?: string };
+
+self.onmessage = ({ data }: MessageEvent<Check>) => {
+  const check = "quotes" in data ? quotes(data.quotes, data.pin, data.wasm) : replay(data.files, data.wasm);
+  check.then(
     result => self.postMessage(result),
     () => self.postMessage({ unavailable: true, error: "Could not run the local verifier. Check that the workbench assets are available." }),
   );
