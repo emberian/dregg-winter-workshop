@@ -2,6 +2,8 @@
 
 16 December 2026. The [streaming receipt](sparse-bonsai.md) commits to an answer using 32 extra bytes with no retained activation tape. A provider can make a commitment to a wrong answer just as cheaply. These experiments test what makes the difference visible.
 
+See [gluing, geometry and hidden random checks](bonsai-gluing.md) for the subsequent experiments.
+
 ## Two signals through the whole 27B trunk
 
 [The experiment](../../scripts/epoch27/syndrome.rs) attaches two scalar checks to each output row over M31, the field modulo 2³¹−1. For an integer matrix W and input row x, take the sum of y and its first moment with respect to output index j. Compare them with x times the two precomputed columns W·1 and W·j. Accumulate discrepancies with bitwise OR to prevent cancellation across operations.
