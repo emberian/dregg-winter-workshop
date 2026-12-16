@@ -70,7 +70,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
   // A base58 string supplied by the URL could equally be a private key.
   // Match it locally against this pool's public history. Never use the URL
   // as an RPC parameter, cursor, share link or transaction label.
-  const requested=!network && target && signature.test(target) ? target : undefined;
+  let requested=!network && target && signature.test(target) ? target : undefined;
   const base=configuredApiBase();
   const api=new DreggFiApi(base);
   const controller=new AbortController();
@@ -126,7 +126,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     details.className="ac-data ac-network";
     details.replaceChildren(addresses,service);
   }
-  async function history(d:JsonObject){
+  async function showHistory(d:JsonObject){
     const records=new Map<string,RecordRow>();
     if(Array.isArray(d.recent_txs)) for(const rec of [...d.recent_txs].reverse()) {
       if(typeof rec?.tx_signature!=="string" || !signature.test(rec.tx_signature) || typeof rec.kind!=="string")continue;
@@ -174,7 +174,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         const codes=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
           i.accounts.some(index=>keys[index]===pins.pool))
           .map(i=>base58ToBytes(i.data)[0]!).filter(i=>operations.has(i));
-        if(row.sig===requested && !codes.length)throw Error("No matching pool instruction");
+        if(row.sig===target && !codes.length)throw Error("No matching pool instruction");
         note.remove();
         values(summary,[["Network fee",amount(tx.meta.fee)+" lamports"],["Compute",amount(tx.meta.computeUnitsConsumed)+" CU"],
           ["Instructions",String(msg.instructions.length)],["Pool opcodes",codes.join(" · ")||"—"]]);
@@ -194,6 +194,10 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       const q=search.value.trim().toLowerCase();
       const rows=Array.from(records.values()).sort((a,b)=>(b.slot??0)-(a.slot??0)).filter(r=>
         [r.sig,r.label,String(r.slot??"")].some(field=>field.toLowerCase().includes(q)));
+      if(!initial && requested && !rows.some(row=>row.sig===requested)){
+        requested=undefined;
+        history.replaceState(null,"","#activity");
+      }
       total.textContent=rows.length+" of "+records.size;
       list.replaceChildren();
       for(const row of rows){
@@ -203,6 +207,11 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         b.append(element("strong",row.label),element("code",compact(row.sig)),
           element("span",row.slot?amount(row.slot):"—"),element("span",row.slot?(row.failed?"Failed":"Finalized"):"Relay",row.failed?"ac-red":row.slot?"ac-green":""));
         b.onclick=()=>{
+          // Only a finalized pool row can be restored on Back or reload.
+          // Never copy filter text or an unconfirmed relay reference to the URL.
+          requested=row.slot ? row.sig : undefined;
+          const hash=requested ? "#activity/"+row.sig : "#activity";
+          if(location.hash!==hash)history.pushState(null,"",hash);
           void pick(row);
           if(matchMedia("(max-width:1000px)").matches)detail.scrollIntoView({block:"start"});
         };
@@ -246,7 +255,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       area("metrics").replaceChildren(metric("Pool",compact(pins.pool)),metric("Leaves",amount(Number(d.leaf_count))),
         metric("Spine height",amount(Number(d.spine_tip_height))),metric("Relay slot",d.slot_error?"Unavailable":amount(Number(d.current_slot))));
       if(network){networkDetails(d);status.textContent="Reported by the relay at "+new Date().toLocaleTimeString();}
-      else await history(d);
+      else await showHistory(d);
     }catch{
       if(current()){
         ++seq;

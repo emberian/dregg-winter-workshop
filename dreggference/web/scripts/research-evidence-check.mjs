@@ -46,6 +46,7 @@ try {
   assert.equal(await page.locator("html").getAttribute("data-theme"), null);
   await page.waitForSelector(".pr-list tbody a");
   const paths = await page.locator(".pr-list tbody a").evaluateAll(links => links.map(a => a.hash));
+  const openRun = page.getByRole("link", { name: /Open recorded run/ });
   for (const [i, path] of paths.entries()) {
     // Chrome throttles a burst of more than ten file downloads in one second.
     if (i && i % 10 === 0) await new Promise(resolve => setTimeout(resolve, 1100));
@@ -62,6 +63,10 @@ try {
       const [stage] = doc.evidence.proofs;
       assert.deepEqual(Buffer.from(stage.proof.base64, "base64"), await readFile("public/coreceipt-proof.bin"));
       assert.deepEqual(Buffer.from(stage.key.base64, "base64"), await readFile("public/coreceipt-vk.bin"));
+      if (!file) {
+        await page.click("[data-inspect-run]");
+        assert.equal(await openRun.getAttribute("href"), path);
+      }
       continue;
     }
     assert.equal(doc.format, "dregg.image/1");
@@ -114,6 +119,7 @@ try {
     if (file) continue;
     await page.click("[data-inspect-run]");
     await page.waitForURL(/#image\//);
+    assert.equal(await openRun.getAttribute("href"), path);
     const live = await page.evaluate(async text => {
       const { objects, readObjects, reachable } = await import("/src/image.ts");
       const imported = readObjects(text);
@@ -151,6 +157,16 @@ try {
     assert.equal(live.count, doc.objects.length);
     assert.equal(live.imported, live.count);
     if (historical || flow === "recursion" || flow === "payments") assert.equal(live.decisions[0], "accepted");
+  }
+  if (!file) {
+    const path = "#protocol/inference/stranded";
+    await page.goto(url.href + path);
+    await page.locator(".pr-evidence details summary").first().click();
+    await page.getByRole("link", { name: "Inspect event" }).first().click();
+    assert.equal(await openRun.getAttribute("href"), path);
+    await openRun.click();
+    await page.locator('[data-protocol-run="stranded"]').waitFor();
+    assert.equal(new URL(page.url()).hash, path);
   }
   if (!file) await page.evaluate(async () => {
     const { queryOsaka, osakaCapture } = await import("/src/flows/osaka-history.ts");
