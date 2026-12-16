@@ -51,6 +51,8 @@ mod helius;
 mod native_history;
 #[path = "devnet/crank.rs"]
 mod crank;
+#[path = "devnet/swap.rs"]
+mod swap;
 use helius::helius_endpoint;
 use pool_deployment::Registration;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -388,7 +390,7 @@ struct RecentTx {
 struct LeafEntry {
     leaf_index: u32,
     note_cm_hex: String,
-    // Only on output zero of a v3 JoinSplit. Its position and both commitments
+    // Only on the first leaf of a v3 pair. Its position and both commitments
     // come from the two actual leaf records, never from the relay request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     discovery_v3: Option<Box<DiscoveryPair>>,
@@ -399,10 +401,31 @@ struct DiscoveryPair {
     tx_signature: String,
     memo_hash: String,
     memos: [String; 2],
+    // Display hint only. Omit false to preserve existing ledger and journal digests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    atomic_swap: bool,
 }
 
 impl DiscoveryPair {
-    fn validate(&self, tree: LeafTree) -> Result<(), String> {
+    fn parse(
+        body: &Value, tree: LeafTree, memo_hash: &[u8; 32], maker: Option<&Pool5WalletDescriptor>,
+    ) -> Result<Box<Self>, String> {
+        let pair = Box::new(Self {
+            tx_signature: String::new(),
+            memo_hash: hex_encode(memo_hash),
+            memos: serde_json::from_value(body["drgdisc3_memos"].clone())
+                .map_err(|_| "drgdisc3_memos must contain exactly two base64 frames")?,
+            atomic_swap: maker.is_some(),
+        });
+        pair.validate(tree, maker)?;
+        Ok(pair)
+    }
+
+    fn validate(&self, tree: LeafTree, maker: Option<&Pool5WalletDescriptor>) -> Result<(), String> {
+        use panzk_passkey::prf_custody::{compute_ephemeral_hint_tag, NoteDiscoveryEnvelope};
+        if self.atomic_swap && tree != LeafTree::Pool5L1 {
+            return Err("atomic swap discovery requires Pool5 L1".into());
+        }
         let tree_id = match tree {
             LeafTree::Pool5L1 => TREE_POOL5_L1,
             LeafTree::LayerlessSpine => TREE_LAYERLESS_SPINE,
@@ -410,8 +433,15 @@ impl DiscoveryPair {
         let mut raw = [Vec::new(), Vec::new()];
         for (slot, (encoded, bytes)) in self.memos.iter().zip(&mut raw).enumerate() {
             *bytes = BASE64.decode(encoded).map_err(|e| format!("invalid v3 memo base64: {e}"))?;
-            v3_envelope(bytes, tree_id, slot as u8)
+            let envelope = v3_envelope(bytes, tree_id, slot as u8)
                 .ok_or_else(|| format!("invalid {} v3 discovery frame at slot {slot}", tree.as_str()))?;
+            if let Some(maker) = maker {
+                // Hints catch misaddressed frames. Only the wallet authenticates openings.
+                let env = NoteDiscoveryEnvelope::decode(envelope).map_err(|_| "invalid change envelope")?;
+                if env.hint_tag != compute_ephemeral_hint_tag(&maker.dir_id, &env.kem_ciphertext) {
+                    return Err("swap discovery hint does not match the maker descriptor".into());
+                }
+            }
         }
         if pool5_joinsplit_memo_hash(&[&raw[0], &raw[1]]) != hex_decode_fixed::<32>(&self.memo_hash)? {
             return Err("memo_hash does not match drgdisc3_memos".into());
@@ -958,7 +988,7 @@ fn replay_leaf_entries(
     for entry in entries {
         let cm = hex_decode_fixed::<32>(&entry.note_cm_hex)?;
         if let Some(pair) = &entry.discovery_v3 {
-            pair.validate(which)?;
+            pair.validate(which, None)?;
             let next = entries.get(entry.leaf_index as usize + 1)
                 .ok_or("corrupt ledger.json: missing second v3 leaf")?;
             if next.discovery_v3.is_some() {
@@ -1349,12 +1379,12 @@ impl DaemonState {
     fn append_discovery_pair(
         &mut self,
         tree: LeafTree,
-        stmt: &Pool5JoinSplitPublic,
+        commitments: [[u8; 32]; 2],
         mut pair: Box<DiscoveryPair>,
         tx_sig: &str,
     ) -> Result<(u32, u32, [u8; 32]), String> {
-        let (idx0, _) = self.record_leaf_in(tree, stmt.cm_out0)?;
-        let (idx1, root) = self.record_leaf_in(tree, stmt.cm_out1)?;
+        let (idx0, _) = self.record_leaf_in(tree, commitments[0])?;
+        let (idx1, root) = self.record_leaf_in(tree, commitments[1])?;
         let leaves = match tree {
             LeafTree::Pool5L1 => &mut self.ledger.leaves,
             LeafTree::LayerlessSpine => &mut self.ledger.spine_leaves,
@@ -1372,7 +1402,9 @@ impl DaemonState {
         pair: Box<DiscoveryPair>,
         tx_sig: &str,
     ) -> Result<(u32, u32, [u8; 32]), String> {
-        let (idx0, idx1, root) = self.append_discovery_pair(settlement.output_tree(), stmt, pair, tx_sig)?;
+        let (idx0, idx1, root) = self.append_discovery_pair(
+            settlement.output_tree(), [stmt.cm_out0, stmt.cm_out1], pair, tx_sig,
+        )?;
         // `DRGPOOL5` records the nullifiers of a direct-L1 spend itself; a spine spend of
         // `DRGPOOL5` notes is invisible to it.
         let cross_layer =
@@ -2911,6 +2943,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "spine_joinsplit_vk_digest": hex_encode(&pool5_joinsplit_vk(POOL_DEPTH).unwrap().1),
             "coreceipt_funding_vk_digest": coreceipt_funding,
             "atomic_swap_available": atomic_swap_available,
+            "atomic_swap_change": "DRGJSM03",
             "spine_vault_pda": spine_vault_pda,
             "amm_pool_pda": amm_swap_state,
             "assets": {
@@ -3062,6 +3095,7 @@ fn leaf_page_json(page: LeafPageRaw) -> (Value, Value, Vec<Value>) {
         "tx_signature": pair.tx_signature,
         "memo_hash": pair.memo_hash,
         "memos": pair.memos,
+        "atomic_swap": pair.atomic_swap,
     })).collect();
     (Value::Object(paths_map), Value::Array(witnesses), pairs)
 }
@@ -3381,29 +3415,6 @@ fn relay_tier(pool_tag: u8, operator: Option<&str>) -> Result<SolanaSecurityTier
     Ok(if pool.tag() > requested.tag() { pool } else { requested })
 }
 
-/// Opcode 98 creates the order and change together, before opcode 99 reads the root.
-/// The proof, change opening and maker descriptor must all agree before buying stage rent.
-fn swap_change(
-    body: &Value, stmt: &Pool5SpendPublic, owner: [u8; 32], mint: [u8; 32],
-    program: &Address, pool_id: &[u8; 32], relayer: &Address,
-) -> Result<DrgPool5Note, String> {
-    let bytes = BASE64.decode(body["change_note"].as_str().ok_or("missing change_note")?)
-        .map_err(|_| "invalid change_note")?;
-    let change = DrgPool5Note::from_preimage(bytes.as_slice().try_into().map_err(|_| "wrong change_note size")?)
-        .ok_or("invalid change_note preimage")?;
-    if change.owner_root != owner || change.asset_id != mint || change.app_tag != [0; 32]
-        || change.commitment() != stmt.cm_out[1]
-    {
-        return Err("change_note must pay the maker and open funding output 1".into());
-    }
-    if stmt.pub_out != 0 || stmt.pub_asset != [0; 32] || stmt.binding != pool5_spend_binding(
-        program.as_array(), pool_id, relayer.as_array(), &[0; 32], 0, &[0; 32],
-    ) {
-        return Err("funding must be a private spend bound to this pool and relayer".into());
-    }
-    Ok(change)
-}
-
 fn project_order(
     tree: &SparsePool5Tree, outputs: &[[u8; 32]; 3],
 ) -> Result<(u32, Vec<QuadStep>, [u8; 32]), String> {
@@ -3419,6 +3430,9 @@ fn project_order(
 }
 
 fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
+    if body.get("change_note").is_some() {
+        return (400, json!({"error": "plaintext change_note is not accepted"}));
+    }
     let sell_key = match body.get("sell_asset").and_then(Value::as_str) {
         Some(v) => v,
         None => return (400, json!({"error": "missing sell_asset"})),
@@ -3642,8 +3656,8 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         if !st.known_roots.contains(&sp.pool_root) {
             return (400, json!({"error": "coreceipt_proof references unknown pool_root"}));
         }
-        if st.spent_nullifiers.contains(&sp.nf0) || st.spent_nullifiers.contains(&sp.nf1) {
-            return (409, json!({"error": "coreceipt_proof nullifier already spent"}));
+        if let Err(response) = st.check_local_inputs_unspent([sp.nf0, sp.nf1]) {
+            return response;
         }
         (
             sell_cfg,
@@ -3700,6 +3714,11 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     // internal 3-custodian `DarkFbaSettlement` uniform-price netting against resting opposing
     // orders BEFORE touching any public AMM!
     if allow_dark_cow || settlement_mode == "dark_cow_queue" || settlement_mode == "dark_cow_netting" {
+        // Immediate Dark CoW has no L1 spend instruction and uses the zero binding.
+        // Never divert an authorized L1 funding proof by stripping its discovery pair.
+        if opt_order_leaf_idx.is_none() && sp.binding != [0; 32] {
+            return (400, json!({"error": "L1 funding cannot be routed through immediate Dark CoW"}));
+        }
         let mut st = state.lock().unwrap();
         let now_slot = if st.probe_l1_nullifiers_onchain {
             match st.rpc.get_slot() {
@@ -3929,15 +3948,15 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     let relayer_pk = relayer_copy.pubkey();
     // When no order leaf exists, predict the root after the three public
     // funding commitments. If another appender wins, neither spend lands.
-    let change = if opt_order_leaf_idx.is_none() {
-        if terms.owner_root != desc.owner_root {
-            return (400, json!({"error": "funding change requires the maker's receive descriptor"}));
-        }
-        match swap_change(body, &sp, desc.owner_root, terms.sell_mint, &program_id, &pool_id, &relayer_pk) {
-            Ok(note) => Some(note),
+    let funding = if opt_order_leaf_idx.is_none() {
+        match swap::Funding::parse(body, &sp, &terms, &order_salt, &desc, &cfg_clone) {
+            Ok(funding) => Some(funding),
             Err(e) => return (400, json!({"error": e})),
         }
     } else {
+        if body.get("drgdisc3_memos").is_some() {
+            return (400, json!({"error": "pre-funded orders cannot attach a funding pair"}));
+        }
         None
     };
     let (order_leaf_idx, order_path, pool_root, before_root) = {
@@ -3955,6 +3974,10 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             };
             (idx, path, root, before)
         } else {
+            let capacity = 1u64 << (2 * st.cfg.pool_depth.min(st.cfg.poi_depth));
+            if u64::from(st.tree.len()) + 4 > capacity {
+                return (409, json!({"error": "insufficient capacity for funding and proceeds"}));
+            }
             match project_order(&st.tree, &sp.cm_out) {
                 Ok((index, path, root)) => (index, path, root, before),
                 Err(e) => return (409, json!({"error": e})),
@@ -4079,9 +4102,21 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     };
     let fill_vk_pda = Address::from_str(&fill_vk_pda_str).unwrap();
     let (fill_vk_payload, _) = coreceipt_fill_d12_vk();
-    let funding_vk = if change.is_some() {
+    let funding_vk = if let Some(funding) = &funding {
+        // The mirror retains every historical root. Check the actual program's
+        // bounded history and the projected insertion point before renting stages.
+        let bytes = match load_checked_pool(&rpc, &cfg_clone) {
+            Ok(bytes) => bytes,
+            Err(e) => return (502, json!({"error": e})),
+        };
+        let Some(pool) = Pool5State::load(bytes.as_slice()) else {
+            return (502, json!({"error": "invalid DRGPOOL5 account"}));
+        };
+        if !pool.is_known_root(&sp.pool_root) || pool.current_root() != before_root {
+            return (409, json!({"error": "stale funding root or order placement, rebuild the order"}));
+        }
         match cfg_clone.spend_vk_pda.as_deref().and_then(|s| Address::from_str(s).ok()) {
-            Some(key) => Some(key),
+            Some(key) => Some((key, &funding.args)),
             None => return (503, json!({"error": "missing frozen funding key"})),
         }
     } else { None };
@@ -4169,7 +4204,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     };
     let mut stages = vec![stage_pda];
     let mut ixs = Vec::new();
-    if let Some(vk) = funding_vk {
+    if let Some((vk, args)) = funding_vk {
         let funding_stage = match stage_and_crank_proof_devnet(
             &rpc_url, &verifier_id, &relayer_copy, &vk, spend_vk_payload,
             &proved.statements_root, claimed_tier.tag(), &proved.proof_bytes, "pool5_spend_d12",
@@ -4183,12 +4218,8 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             }
         };
         stages.push(funding_stage);
-        let funding = SpendPool5PrivateArgs {
-            pool_root: sp.pool_root, nf0: sp.nf0, nf1: sp.nf1, cm_out: sp.cm_out,
-            pub_asset: sp.pub_asset, pub_out: sp.pub_out, memo_hash: [0; 32], decimals: 0,
-        };
         ixs.push(ix_spend_pool5_private(
-            &program_id, &relayer_pk, &verifier_id, &funding_stage, &pool_id, &relayer_pk, &funding, None,
+            &program_id, &relayer_pk, &verifier_id, &funding_stage, &pool_id, &relayer_pk, args, None,
         ));
     } else {
         ixs.push(ix_compute_unit_limit(1_400_000));
@@ -4235,16 +4266,8 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                 &desc.ek_1024, &desc.dir_id, &pool_scope, note, u64::from(idx), tag, &seed,
             ).map(|env| BASE64.encode(env)).map_err(|e| format!("seal swap discovery: {e}"))
         };
-        if let Some(note) = change {
-            for (index, cm) in sp.cm_out.iter().enumerate() {
-                if *cm == [0; 32] { continue; }
-                let (idx, _) = st.record_leaf(*cm)?;
-                if index == 1 && note.amount > 0 {
-                    let memo = seal(&note, idx, b"flash-swap-change")?;
-                    st.ledger.drgdisc2_memos_b64.push(memo);
-                }
-            }
-            if st.tree.root() != pool_root { return Err("projected order root mismatch".into()); }
+        if let Some(funding) = funding {
+            funding.append(&mut st, &prepared.1, pool_root)?;
         }
         for id in [sp.nf0, sp.nf1, nf] { st.mark_nullifier_spent(id); }
         let (idx, _) = st.record_leaf(buy_proceeds_cm)?;
@@ -4437,13 +4460,8 @@ fn parse_relay_request(
     if body.get("output_tree").and_then(Value::as_str) != Some(tree.as_str()) {
         return Err((400, json!({"error": "output_tree must match settlement_mode"})));
     }
-    let pair = Box::new(DiscoveryPair {
-        tx_signature: String::new(),
-        memo_hash: hex_encode(&req.memo_hash),
-        memos: serde_json::from_value(body["drgdisc3_memos"].clone())
-            .map_err(|_| (400, json!({"error": "drgdisc3_memos must contain exactly two base64 frames"})))?,
-    });
-    pair.validate(tree).map_err(|e| (400, json!({"error": e})))?;
+    let pair = DiscoveryPair::parse(body, tree, &req.memo_hash, None)
+        .map_err(|e| (400, json!({"error": e})))?;
     Ok((req, pair))
 }
 
@@ -6938,7 +6956,8 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
             // `DRGPOOL5` then either).
             let commit_res = (|| -> Result<(u32, u32, [u8; 32], u64, [u8; 32]), String> {
                 let (idx0, idx1, spine_root) = st.append_discovery_pair(
-                    LeafTree::LayerlessSpine, &stmt, pair, onchain_tx_sig.as_deref().unwrap_or_default(),
+                    LeafTree::LayerlessSpine, [stmt.cm_out0, stmt.cm_out1], pair,
+                    onchain_tx_sig.as_deref().unwrap_or_default(),
                 )?;
                 st.mark_cross_layer_l1_spent(stmt.nf0, "wibe_sweep_and_graduate");
                 st.mark_cross_layer_l1_spent(stmt.nf1, "wibe_sweep_and_graduate");
@@ -8719,31 +8738,13 @@ mod tests {
             tree.insert([i; 32]).unwrap();
             chain.insert_leaf([i; 32]).unwrap();
         }
-        let program = Address::new_from_array([1; 32]);
-        let relayer = Address::new_from_array([2; 32]);
-        let pool_id = [3; 32];
-        let owner = [4; 32];
-        let mint = [5; 32];
-        let change = DrgPool5Note::standard(mint, 8, owner, [66; 24]);
-        let mut stmt = Pool5SpendPublic {
-            pool_root: tree.root(), pool_scope: [6; 32], nf0: [7; 32], nf1: [8; 32],
-            cm_out: [[9; 32], change.commitment(), [10; 32]], pub_asset: [0; 32], pub_out: 0,
-            binding: pool5_spend_binding(program.as_array(), &pool_id, relayer.as_array(), &[0; 32], 0, &[0; 32]),
-        };
-        let (idx, path, root) = project_order(&tree, &stmt.cm_out).unwrap();
+        let outputs = [[9; 32], [10; 32], [11; 32]];
+        let (idx, path, root) = project_order(&tree, &outputs).unwrap();
         assert_eq!(idx, tree.len());
         assert_eq!(path.len(), POOL_DEPTH);
-        for cm in stmt.cm_out { chain.insert_leaf(cm).unwrap(); }
+        for cm in outputs { chain.insert_leaf(cm).unwrap(); }
         assert_eq!(root, chain.current_root());
         assert_ne!(root, tree.root());
-        let body = json!({"change_note": BASE64.encode(change.preimage())});
-        assert_eq!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).unwrap(), change);
-        assert!(swap_change(&body, &stmt, [11; 32], mint, &program, &pool_id, &relayer).is_err());
-        stmt.cm_out[1][0] ^= 1;
-        assert!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).is_err());
-        stmt.cm_out[1][0] ^= 1;
-        stmt.binding[0] ^= 1;
-        assert!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).is_err());
     }
 
     #[test]
@@ -11010,6 +11011,7 @@ mod tests {
         let frames = [0, 1].map(|slot| frame_v3(&envelope, tree_id, slot).unwrap());
         Box::new(DiscoveryPair {
             tx_signature: String::new(),
+            atomic_swap: false,
             memo_hash: hex_encode(&pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]])),
             memos: frames.map(|frame| BASE64.encode(frame)),
         })
