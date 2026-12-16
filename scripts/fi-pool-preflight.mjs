@@ -5,13 +5,19 @@ import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { keccak_256 } from "../dreggference/web/node_modules/@noble/hashes/sha3.js";
 
-// Public deployment in dreggference/web/src/coreceipt.ts. Never accept a
+// Same deployment as scripts/fi-provision-pool.py. Never accept a
 // supplied endpoint, wallet, key file, or a daemon-selected authority.
 const genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const program = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
-const verifier = "2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14";
-const pool = "2gYTLsbLGVQgEqkcQHNteHWmCDHVAaXJoQvS7pdD2QDS";
-const scope = "b6ab1d290191f31446cf698578c28a144affb870cb2a32679d04d39010cd0dff";
+const verifier = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS";
+const pool = "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc";
+const scope = "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034";
+const registrations = {
+  spend: "CFE7Apt3Fmrj7baxrBye3B4b2pDhXRrVifhCCfcszEFT",
+  fill: "HEKyT5qaj4S1sdjUJBcu6VHRHSQdNdmoEG6dEjDmtNNq",
+  payword: "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9",
+  joinsplit: "7apwVHUgxtMXg9dzPt5By6RhBnSwNoxWhqEk5LyNXUj2",
+};
 const roles = [
   ["spend", "pool5_spend_d12", 37, 104, "private spend (98)"],
   ["fill", "coreceipt_fill_d12", 50, 136, "flash fill (99/100)"],
@@ -88,7 +94,7 @@ function data(account, owner, length) {
 function poolHeader(account) {
   const d = data(account, program, 240);
   check(account.space === 10096 && d.subarray(0, 8).equals(Buffer.from("DRGPOOL5")) &&
-    d[232] === 12 && d[233] === 255 && [1, 2].includes(d[234]) && d[235] === 0 &&
+    d[232] === 12 && d[233] === 254 && [1, 2].includes(d[234]) && d[235] === 0 &&
     d.readUInt32LE(236) <= 4 ** 12, "Invalid D12 pool shape or tier");
   check(d.subarray(40, 72).equals(address(genesis)) && d.subarray(72, 104).equals(address(verifier)) &&
     hex(hash("DRGPOOL5/SCOPE/v1", address(program), address(genesis), d.subarray(8, 40))) === scope,
@@ -128,11 +134,12 @@ async function devnet() {
   check(Number.isSafeInteger(slot) && slot > 0 && accounts.value[1]?.executable === true &&
     accounts.value[2]?.executable === true, "Missing executable or invalid slot");
   const header = poolHeader(accounts.value[0]);
-  const keys = await read("getProgramAccounts", [verifier, {...opts, withContext: true,
-    minContextSlot: slot, dataSlice: {offset: 0, length: 84},
-    filters: [{memcmp: {offset: 0, encoding: "base64", bytes: Buffer.from("WPRGVK01").toString("base64")}}]}]);
+  const addresses = Object.values(registrations);
+  const keys = await read("getMultipleAccounts", [addresses, {...opts,
+    minContextSlot: slot, dataSlice: {offset: 0, length: 84}}]);
   check(Number.isSafeInteger(keys.context.slot) && keys.context.slot >= slot, "Stale VK observation");
-  return {pool, program, verifier, slot, ...header, keySlot: keys.context.slot, keys: keys.value.map(keyHeader)};
+  return {pool, program, verifier, slot, ...header, keySlot: keys.context.slot,
+    keys: keys.value.flatMap((account, i) => account ? [keyHeader({pubkey: addresses[i], account})] : [])};
 }
 
 function compare(local, observed) {
@@ -143,7 +150,7 @@ function compare(local, observed) {
     const errors = [], actions = [];
     if (pin !== sbf) errors.push(pin === host ? "flat host pin differs from SBF" : "pool pin differs from both local digests");
     if (pin !== sbf) actions.push("Require a separate pool pinned to the SBF digest before funding.");
-    if (observed && !observed.keys.some(k => k.frozen && k.digest === sbf && k.bytes === bytes)) {
+    if (observed && !observed.keys.some(k => k.pubkey === registrations[role] && k.frozen && k.digest === sbf && k.bytes === bytes)) {
       errors.push("no frozen SBF key of the required size and digest");
       actions.push("Require a matching frozen key under the pinned verifier.");
     }
@@ -165,10 +172,10 @@ function selfTest(local) {
   const asAccount = (owner, d, space) => ({owner, executable: false, space, data: [d.toString("base64"), "base64"]});
   const header = Buffer.alloc(240);
   header.write("DRGPOOL5");
-  header.write("87b2cc7aa305720172a794dadf45a03ec35a937c8d1e1c375025aa67f9e41240", 8, "hex");
+  header.write("5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a", 8, "hex");
   address(genesis).copy(header, 40);
   address(verifier).copy(header, 72);
-  header.set([12, 255, 1], 232);
+  header.set([12, 254, 1], 232);
   const keys = roles.map(([role,,, offset]) => {
     const {sbf, bytes} = local[role];
     header.write(sbf, offset, "hex");
@@ -178,7 +185,7 @@ function selfTest(local) {
     v[72] = 1;
     v.writeUInt32LE(bytes, 76);
     v.writeUInt32LE(bytes, 80);
-    const decode = () => keyHeader({pubkey: role, account: asAccount(verifier, v, 84 + bytes)});
+    const decode = () => keyHeader({pubkey: registrations[role], account: asAccount(verifier, v, 84 + bytes)});
     v.writeUInt32LE(bytes - 1, 80);
     assert.throws(decode);
     v.writeUInt32LE(bytes, 80);
@@ -189,6 +196,7 @@ function selfTest(local) {
   assert.throws(() => poolHeader(asAccount(program, header, 10095)));
   const observation = {...parse(), keys};
   assert.ok(Object.values(compare(local, observation)).every(r => r.verdict === "pins-match"));
+  assert.equal(compare(local, {...observation, keys: keys.map(k => ({...k, pubkey: "wrong"}))}).spend.verdict, "blocked");
   keys[2].frozen = false;
   assert.equal(compare(local, observation).payword.verdict, "blocked");
   observation.pins.joinsplit = local.joinsplit.host;
