@@ -85,10 +85,16 @@ or `#recover` for a wallet action. Opening a link does not authorize it.
 selects a transaction from the latest 1,000 finalized signatures for the
 active pool. The Solana and Ethereum
 [explorers](#protocol-explorer) use `#explorer` and `#ethereum`.
-The protocol lab opens at `#lab`, with role traces under `#lab/roles/…`
-and browser proving at `#lab/prover`.
+The [Workshop](https://fi-demo.dregg.pro/#lab) has three sections.
+**Tools** offers 14 experiments, role traces, inspections and live
+request forms. Each tool labels where it runs. The browser prover is
+at `#lab/prover`. The [paired exchange](https://fi-demo.dregg.pro/#lab/exchange)
+compares atomic and standalone execution on local Solana program images.
+Use **Find**, the slash key or Command/Control + K to jump to a tool,
+diagram, record, or recovery case. Search uses a static index in the tab.
+It never scans personal notes, addresses or saved prompts.
 
-[Research](src/protocol.ts) at `#protocol` opens independently of the
+[Recorded runs](src/protocol.ts) at `#protocol` opens independently of the
 wallet and daemon. Filter 20 recorded runs by operation or search the
 archive. Each run contains the original figures, event evidence, links to
 its sources and a JSON download. Local calculations and proof checks
@@ -135,7 +141,7 @@ node scripts/fresh-payment-check.mjs - dist
 | `#protocol/authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
 | `#protocol/recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
 
-The single-file edition includes Research, the Compute reference
+The single-file edition includes the Workshop records and recovery cases, the Compute reference
 commands and the public fixtures. It contains no wallet or node.
 All checks run offline. Links marked ↗ open external resources.
 
@@ -267,9 +273,22 @@ The recipient can spend their note immediately after discovery. A
 **Layerless Spine** payment instead creates notes spendable on the Spine.
 The wallet will not switch settlement routes automatically.
 
-**Atomic swap** uses Pool5 notes and a fixed minimum return. The relay
-receives the order terms, fill secret and opening of the change note.
-An interrupted swap keeps its local reference pending review.
+**Atomic swap** spends shielded Pool5 notes into a public AMM. The chain
+reveals the asset pair, quantity, floor, fill, expiry and a stable owner root.
+The relay also gets the receiving descriptor, fill secret and order salt and
+constructs the proceeds note. The browser encrypts its change and zero-fee
+note to itself. The pair hash is bound to the funding proof. No plaintext
+change opening is sent. Timing and known deposits can still reveal or
+narrow a change amount.
+
+Refresh tabs opened before the encrypted-change release. The new browser
+requires the `atomic_swap_change` capability and never falls back to
+plaintext. The new relay rejects a legacy `change_note`. The old tab may
+still transmit one before receiving the error. An interrupted swap keeps
+its local reference pending review. Check its outcome before starting
+another. Recovery depends on the relay retaining the ciphertext.
+See [request fields](API.md#post-v1intentswap) and
+[the two-wallet experiment](../../docs/notes/fi-private-exchange.md).
 
 With Chrome, Playwright and the built vaults, run
 `node scripts/pool5-wallet-check.mjs` to exercise two virtual passkeys,
@@ -534,11 +553,11 @@ to read its value and jump to the upload that carried it.
 
 **Proof JSON** saves the signed settlement, public inputs, receipts, keys,
 proofs, stage history and available Merkle paths. **Open proof JSON**
-accepts this file or a Research swap export. It checks the settlement
+accepts this file or a Workshop swap export. It checks the settlement
 signature, statements and available paths, then reruns every proof with
 the app's own verifier. A funded swap includes both proofs in verifier log
 order. Each entry of `proofs` carries `proof.base64`, `key.base64`,
-`receiptHex`, and `statement.wordsLE64Hex`. A Research export puts the
+`receiptHex`, and `statement.wordsLE64Hex`. A Workshop export puts the
 same document under `evidence`.
 
 **Refresh RPC** reads finalized Devnet records and queries the daemon for

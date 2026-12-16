@@ -312,9 +312,21 @@ export function buildExchange(): HTMLElement {
       el("dl", "ex-metrics", meter("Packets", n(totals.packets)), meter("Traffic", n(totals.bytes) + " B"),
         meter("Compute units", n(totals.cu)), meter("Fees · lamports", n(totals.feeLamports))),
       muted("Spent markers retain another " + n(pair.markerLamports) + " lamports. The public withdrawal and relay fee are zero. The public recipient and relay fields name each writer. The private payee receives an encrypted note.")));
+  const transaction = el("a", "", "See the public Devnet swap ↗");
+  transaction.href = "https://explorer.solana.com/tx/57xzpSgVSx3Gb2iyEoUdY7sTzq9Hqe93xXvca2k1YjHKu97LCuSpcQqsU1TywaXzyKV2dTYVq3UokGxU8g31Zfmx?cluster=devnet";
+  transaction.target = "_blank";
+  transaction.rel = "noopener noreferrer";
+  const guide = el("a", "", "How to reproduce these checks ↗");
+  guide.href = "https://github.com/emberian/dregg-winter-workshop/blob/130a5a72151a8dec45ae07fb766c5b6f9c6ba463/docs/notes/fi-private-exchange.md";
+  guide.target = "_blank";
+  guide.rel = "noopener noreferrer";
+  const compare = div("ex-visibility",
+    el("p", "", el("strong", "", "Wallet · public AMM"), "The pool hides the input notes. The trade publishes both tokens, the amount, minimum, fill and a reusable owner root. ", transaction),
+    el("p", "", el("strong", "", "Workshop · bilateral test"), "Alice and Bob agree privately. Their public payment statements omit the traded assets, amounts and recipients. The sponsor can link the two payments. ", guide));
   return div("exchange", sheet,
     div("ex-row", el("h2", "", "Paired exchange"), download),
     muted("Can Alice pay without getting Bob’s payment? Compare the pair with either payment alone, then switch views to see what each party learns."),
+    compare,
     muted("Unsigned LiteSVM recording · synthetic pool · signature checks disabled · no submission"),
     face, options, result, costs, verifier(), signedRun());
 }

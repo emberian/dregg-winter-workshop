@@ -16,7 +16,7 @@ and Fiat–Shamir soundness for that profile are still under study.
 * **Activity** lists finalized Solana signatures and relay observations, or [Sepolia receipts](https://fi-demo.dregg.pro/#activity/ethereum) labeled by inclusion and safe head. An RPC report is the source of the chain observation. A light client does not run here.
 * **Explorer** decodes the selected Solana transaction. The [first transfer](https://fi-demo.dregg.pro/#explorer/586Yyv9pV68AwdLionnRt9peWxj24L6e9a4tn6C95oWziKWBNV7nCcEkrPiXMvLSPQQzPvx3EF7HeR7WxZEAaohm) and earlier swap have downloadable captures for local verification. [Ethereum](https://fi-demo.dregg.pro/#ethereum) links to the public payment run and the separate local Osaka gas comparisons.
 * **Image** connects five [Sepolia calls](https://fi-demo.dregg.pro/#image/sepolia) to calldata, three statements, three proofs, an encrypted memo and the Rust and Lean definitions. The viewer checks bytes and digests. Run `node scripts/rebuild-sepolia.mjs --check` from `dreggference/web` to reproduce the capture through a historical RPC.
-* **Lab** executes bounded tools against the selected host. **Research** holds recorded workloads and local checks. Keep experiment inputs separate from live wallet data.
+* **Workshop** groups [Tools](https://fi-demo.dregg.pro/#lab), [Recorded runs](https://fi-demo.dregg.pro/#protocol) and [Recovery cases](https://fi-demo.dregg.pro/#protocol/recover). Each tool identifies its execution context. Keep experiment inputs separate from live wallet data. The finder searches the public directory locally.
 
 ## Installation
 
@@ -194,3 +194,40 @@ settlement is pending. The operator defers new ETH admissions until the
 previous payment resolves. See [overlapping collections](eth-queue.md)
 for the offline follow-up and [early recovery](eth-operator.md#optional-early-computation)
 for displaced deposits.
+
+## Solana change delivery and bilateral exchange
+
+The public AMM and the [paired exchange](https://fi-demo.dregg.pro/#lab/exchange)
+are different operations. Public swaps hide the witness that spends the
+inputs. They reveal the pair, prices, size, fill, stable owner root and
+timing. A relay learns the receiving descriptor and fill secret, constructs
+the proceeds note, and can associate the request with the connection.
+Even encrypted change may be inferred from known deposits. A user seeking
+a private trade should not submit a public AMM order.
+
+On December 16 the relay at hbox switched to `DRGJSM03` for new atomic
+funding. Pool count, verification keys and ledger bytes matched across the
+restart. The Chrome client encrypts the change and zero-fee openings before
+transmission, even when change is zero. The spend binds both ordered
+envelopes. Old tabs can still send the rejected plaintext format, so
+refresh before submitting. The [API](../../dreggference/web/API.md#post-v1intentswap)
+describes the exact request and placement checks.
+
+A disposable virtual passkey received a [25 USDC test deposit](https://explorer.solana.com/tx/6VrhTA3XHBgK87UfcVYHDr9n1zPqnaPFyYYWGfhWMiKoL6wYZUVRp9dRB2Nmo3SBHgPBPUaesPUnT4rFdMhox5s?cluster=devnet).
+After a cold reopen, the browser submitted a [10 USDC swap](https://explorer.solana.com/tx/57xzpSgVSx3Gb2iyEoUdY7sTzq9Hqe93xXvca2k1YjHKu97LCuSpcQqsU1TywaXzyKV2dTYVq3UokGxU8g31Zfmx?cluster=devnet)
+at slot 533,622,557. Another cold reopen recovered 15 USDC and
+0.054961587 wSOL. The test device was discarded when the browser closed.
+From `dreggference/web`, run `node scripts/swap-discovery-check.mjs` to
+recompute the digest over both 2,136-byte frames and match it and the
+two commitments to the finalized funding instruction. This checks public
+placement evidence via RPC. Decryption requires the original passkey.
+The encrypted notes depend on continued availability of the journal.
+
+The [separate bilateral tests](fi-private-exchange.md) use disposable
+wallets and synthetic initial balances in LiteSVM with the installed
+program images. Each trader knows the negotiated amounts. The public
+payment statements omit them. Each writer must authorize exactly the
+combined two-payment message. The browser verifies the recorded signatures,
+statement hashes and output paths. Proof execution, failed transaction
+rollback and note recovery are results from the local bank and wallet run.
+The live website cannot yet complete a bilateral trade.
