@@ -22,6 +22,49 @@ pub trait WeightSink {
             }
         }
     }
+    /// Add a sum of word weights sharing one 64-bit factor. Each
+    /// emitted address receives the same coefficient, with multiplicity.
+    /// The default implementation expands the tensor literally.
+    fn add_word_product(
+        &mut self,
+        bits: &[BinExt],
+        emit: impl FnOnce(&mut dyn FnMut(&[usize], BinExt)),
+    ) {
+        assert_eq!(bits.len(), 64);
+        emit(&mut |addresses, value| {
+            for &word in addresses {
+                for (i, &b) in bits.iter().enumerate() {
+                    self.add(word * 64 + i, b * value);
+                }
+            }
+        });
+    }
+    /// Batch a whole stream of GF(2^64) words under the same X basis.
+    fn add_gf64_product(&mut self, emit: impl FnOnce(&mut dyn FnMut(&[usize], BinExt))) {
+        let mut basis = [BinExt::ZERO; 64];
+        crate::structured::expand_gf64_frob_weights(&mut basis, 0, BinExt::ONE);
+        self.add_word_product(&basis, emit);
+    }
+    /// Factor the 320 identity-Frobenius basis weights into five
+    /// Y powers and one shared 64-element X basis. Each emitted pair
+    /// is the word address of limb zero and its extension coefficient.
+    /// Slot storage uses stride 1, planar FFT storage uses the plane size.
+    fn add_extension_product(
+        &mut self,
+        stride: usize,
+        emit: impl FnOnce(&mut dyn FnMut(usize, BinExt)),
+    ) {
+        self.add_gf64_product(|add| {
+            emit(&mut |base, mut c| {
+                for k in 0..5 {
+                    add(&[base + k * stride], c);
+                    if k < 4 {
+                        c = c.mul_y();
+                    }
+                }
+            });
+        });
+    }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt);
 }
 impl WeightSink for [BinExt] {
@@ -128,6 +171,28 @@ impl WeightSink for Cross<'_> {
             mask &= mask - 1;
         }
     }
+    fn add_word_product(
+        &mut self,
+        bits: &[BinExt],
+        emit: impl FnOnce(&mut dyn FnMut(&[usize], BinExt)),
+    ) {
+        assert_eq!(bits.len(), 64);
+        // Project the word combination before taking the outer product.
+        // Correct even for false witnesses and repeated addresses.
+        let mut sums = [BinExt::ZERO; 64];
+        emit(&mut |addresses, value| {
+            let mut mask = addresses.iter().fold(0u64, |m, &i| m ^ self.words[i]);
+            while mask != 0 {
+                sums[mask.trailing_zeros() as usize] ^= value;
+                mask &= mask - 1;
+            }
+        });
+        for (i, &bit) in bits.iter().enumerate() {
+            for (j, &sum) in sums.iter().enumerate() {
+                self.entries[i * 64 + j] ^= bit * sum;
+            }
+        }
+    }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
         if scale == BinExt::ZERO {
             return;
@@ -181,6 +246,25 @@ impl WeightSink for Bound<'_> {
             self.weights[i / 64] ^= self.eq[i % 64] * v;
         }
     }
+    fn add_word_product(
+        &mut self,
+        bits: &[BinExt],
+        emit: impl FnOnce(&mut dyn FnMut(&[usize], BinExt)),
+    ) {
+        assert_eq!(bits.len(), 64);
+        // eq already includes the binary view multiplier.
+        let scale = self
+            .eq
+            .iter()
+            .zip(bits)
+            .fold(BinExt::ZERO, |z, (&a, &b)| z ^ a * b);
+        emit(&mut |addresses, value| {
+            let contribution = scale * value;
+            for &word in addresses {
+                self.weights[word] ^= contribution;
+            }
+        });
+    }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
         assert_eq!(self.len(), 1 << z.len());
         crate::unified::add_prior_claim(
@@ -220,6 +304,72 @@ pub(crate) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factored_basis_matches_slot_and_planar_expansion() {
+        let mut t = BinTranscript::new(b"slot-layout");
+        let coeffs = t.challenge_exts(7);
+        for stride in [1, 8] {
+            let mut dense = vec![BinExt::ZERO; 64 * 64];
+            let mut got = dense.clone();
+            let emit = |f: &mut dyn FnMut(usize, BinExt)| {
+                for (j, &c) in coeffs.iter().enumerate() {
+                    f(if stride == 1 { j * 8 } else { j }, c);
+                }
+                f(0, coeffs[1]);
+            };
+            emit(&mut |off, c| {
+                let mut tmp = [BinExt::ZERO; 320];
+                crate::structured::expand_binext_frob_weights(&mut tmp, 0, c);
+                for (i, v) in tmp.into_iter().enumerate() {
+                    dense[(off + (i / 64) * stride) * 64 + i % 64] ^= v;
+                }
+            });
+            got.add_extension_product(stride, emit);
+            assert_eq!(got, dense);
+        }
+    }
+
+    #[test]
+    fn word_products_match_expansion_on_overlaps_and_nonzero_residuals() {
+        let mut tx = BinTranscript::new(b"word-product");
+        let words = [0, 1, u64::MAX, 0xcafe, 0xcafe, 0xdead, 0xf0, 0x80];
+        let bits = tx.challenge_exts(64);
+        let terms = tx.challenge_exts(6);
+        let emit = |f: &mut dyn FnMut(&[usize], BinExt)| {
+            f(&[0], terms[0]);
+            f(&[1, 2], terms[1]);
+            f(&[3, 4], terms[2]);
+            f(&[2, 5, 5], terms[3]);
+            f(&[7, 6, 1], terms[4]);
+            f(&[1, 2], terms[5]);
+        };
+        let mut dense = vec![BinExt::ZERO; 512];
+        dense.add_word_product(&bits, emit);
+        let mut ref_cross = Cross::new(&words);
+        for (i, &v) in dense.iter().enumerate() {
+            ref_cross.add(i, v);
+        }
+        let mut cross = Cross::new(&words);
+        cross.add_word_product(&bits, emit);
+        assert_eq!(cross.entries, ref_cross.entries);
+        for point in [
+            tx.challenge_exts(6),
+            vec![BinExt::ZERO; 6],
+            vec![BinExt::ONE; 6],
+        ] {
+            for scale in [tx.challenge_ext(), BinExt::ZERO, BinExt::ONE] {
+                let mut expected = [BinExt::ZERO; 8];
+                let mut actual = expected;
+                let mut bound = Bound::scaled(&point, &mut expected, scale);
+                for (i, &v) in dense.iter().enumerate() {
+                    bound.add(i, v);
+                }
+                Bound::scaled(&point, &mut actual, scale).add_word_product(&bits, emit);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     #[test]
     fn projected_inner_matches_dense_messages_and_challenges() {
         for vars in [6, 7, 10, 14, 18] {

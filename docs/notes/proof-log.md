@@ -10,9 +10,11 @@ every dependency or delegating the receiver's choice of authority.
 
 The [folded join](folded-join.md) now checks the original two-key
 SDW1 reductions and opening inside one proof. A cold reader accepted
-526,280 bytes and rejected two complete descendants of false histories.
+428,696 bytes by default, 374,560 for the shorter receipt and
+380,368 for fewer authentication paths. All three profiles share one
+Keccak table across the entire transcript and both authentication trees.
 The earlier [compact join](compact-join.md) still provides a native
-prefix control. **The remaining recursion problem is to consume SFR1
+prefix control. **The remaining recursion problem is to consume SFR2
 itself**, with both prior joins and no leaf files.
 
 Use the [proof queue](proof-queue.md) for the current work split and

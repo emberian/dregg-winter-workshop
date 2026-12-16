@@ -1,4 +1,5 @@
-//! Circuit for the SDW1 PCS transcript, starting immediately after align().
+//! SDW1 PCS transcript. Continue the existing recorder for a full join.
+//! A standalone SDO1 verifier instead starts immediately after align().
 //! A fixed 25-word state is the boundary with the prefix verifier. It
 //! includes rate word 16, so the zero-origin SSP1 tape cannot be used
 //! unchanged. Here we bind every padded absorb word by exact XOR links.
@@ -119,6 +120,33 @@ pub fn compile_into(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<Ports, String> {
+    compile_tape(layout, segs, Origin::Standalone(state), op, words, spec).map(|(ports, _)| ports)
+}
+
+/// The standalone SDO1 boundary starts from externally supplied state.
+/// A folded join continues recording on the exact same transcript.
+pub(in crate::transition::join) enum Origin {
+    Standalone(State),
+    Joined(TranscriptRecorder, Vec<SqueezeDstSpan>),
+}
+
+pub(in crate::transition::join) fn compile_tape(
+    layout: &Layout,
+    segs: Segs,
+    origin: Origin,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(Ports, usize), String> {
+    let joined = matches!(origin, Origin::Joined(..));
+    let (mut recorder, dst) = match origin {
+        Origin::Standalone(state) => (TranscriptRecorder::from_aligned_state(state), Vec::new()),
+        Origin::Joined(rec, dst) => (rec, dst),
+    };
+    let (state, prior) = recorder.checkpoint();
+    if joined && !(1..=INSTANCES).contains(&prior) {
+        return Err("invalid verifier prefix length".into());
+    }
     let p = &op.pcs;
     let params = super::params().map_err(|e| format!("{e:?}"))?;
     if op.batch.is_some()
@@ -135,18 +163,22 @@ pub fn compile_into(
     if words.len() != layout.words()
         || spec.squeeze.is_some()
         || data == tape
-        || [(keccak, 23), (tape, 22), (data, 22)]
-            .iter()
-            .any(|(seg, vars)| layout.segments().get(seg.0).is_none_or(|s| s.vars != *vars))
+        || [
+            (keccak, if joined { 25 } else { 23 }),
+            (tape, 22),
+            (data, 22),
+        ]
+        .iter()
+        .any(|(seg, vars)| layout.segments().get(seg.0).is_none_or(|s| s.vars != *vars))
     {
         return Err("SDW1 transcript layout".into());
     }
     let dw = layout.word_range(data);
     let mut t = Tape {
-        rec: TranscriptRecorder::from_aligned_state(state),
+        rec: recorder,
         seg: data,
         data: &mut words[dw.clone()],
-        dst: vec![],
+        dst,
     };
     let outer = root(&op.commitment.root);
     let inner = root(&p.inner_roots[0]);
@@ -188,15 +220,10 @@ pub fn compile_into(
     t.word(POW);
     let raw_queries = (0..params.queries).map(|i| t.word(QUERY + i)).collect();
     let rec = t.rec.finish();
-    let calls = rec.call_inputs.len();
+    let calls = rec.call_inputs.len() - prior;
     if calls > INSTANCES {
         return Err("SDW1 transcript call overflow".into());
     }
-    spec.squeeze = Some(SqueezeCheckSpec {
-        keccak_seg: keccak,
-        call_runs: SqueezeCheckSpec::coalesce_call_used(&rec.call_used_words),
-        dst_spans: SqueezeCheckSpec::coalesce_dst_spans(&t.dst),
-    });
     let mut ctrl = StructWordRegion::new(data, 11, 5);
     ctrl.push_and(
         POW / 32,
@@ -207,6 +234,70 @@ pub fn compile_into(
     );
     spec.word_regions.push(ctrl);
 
+    let auth_start = if joined {
+        crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
+            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+        // A single argument now covers every absorb, squeeze and
+        // capacity handoff, including the prefix-to-PCS permutation.
+        let ports = crate::transition::join::prefix::tape::compile_recorded(
+            layout, keccak, rec, &t.dst, words, spec,
+        )?;
+        let out = layout.word_range(keccak).len() / 2;
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: keccak,
+            src_word_base: out + 32 * (prior - 1),
+            src_stride_log: 0,
+            dst_seg: data,
+            dst_word_base: PREFIX,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: (0..25).map(|i| (i, i)).collect(),
+        });
+        ports.calls
+    } else {
+        compile_standalone(layout, segs, rec, &t.dst, words, spec)?;
+        0
+    };
+    Ok((
+        Ports {
+            tape,
+            seg: data,
+            final_word: FINAL,
+            lane_evals_word: LANES,
+            eta_word: ETA,
+            start_word: START,
+            round_word: ROUNDS,
+            alpha_word: ALPHA,
+            beta_word: BETA,
+            query_word: QUERY,
+            state_word: PREFIX,
+            root_word: ROOT,
+            inner_root_word: INNER,
+            folds,
+            raw_queries,
+            pins,
+            calls,
+        },
+        auth_start,
+    ))
+}
+
+fn compile_standalone(
+    layout: &Layout,
+    segs: Segs,
+    rec: crate::transcript_tape::RecordedTranscript,
+    dst: &[SqueezeDstSpan],
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    let Segs { keccak, tape, data } = segs;
+    let dw = layout.word_range(data);
+    let calls = rec.call_inputs.len();
+    spec.squeeze = Some(SqueezeCheckSpec {
+        keccak_seg: keccak,
+        call_runs: SqueezeCheckSpec::coalesce_call_used(&rec.call_used_words),
+        dst_spans: SqueezeCheckSpec::coalesce_dst_spans(dst),
+    });
     // Each 16-word message sits at the start of a padded 32-word lane.
     // Keeping the five limbs of each extension together at its source
     // also allows the ring, FFT and fiber verifiers to reuse these ports.
@@ -295,25 +386,7 @@ pub fn compile_into(
         kw[OUT + 32 * i..OUT + 32 * i + 25]
             .copy_from_slice(rec.call_outputs.get(i).unwrap_or(&empty));
     }
-    Ok(Ports {
-        tape,
-        seg: data,
-        final_word: FINAL,
-        lane_evals_word: LANES,
-        eta_word: ETA,
-        start_word: START,
-        round_word: ROUNDS,
-        alpha_word: ALPHA,
-        beta_word: BETA,
-        query_word: QUERY,
-        state_word: PREFIX,
-        root_word: ROOT,
-        inner_root_word: INNER,
-        folds,
-        raw_queries,
-        pins,
-        calls,
-    })
+    Ok(())
 }
 
 #[cfg(test)]

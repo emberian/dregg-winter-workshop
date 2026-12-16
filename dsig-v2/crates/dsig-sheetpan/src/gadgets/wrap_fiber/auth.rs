@@ -430,6 +430,21 @@ use dsig_binfield::pcs::{BinPcsProof, OpenedFibers, final_codeword};
 
 /// Minimum component layout for the SDW1 verifier. The Keccak segment
 /// has free instances above 4,106 for the surrounding verifier.
+pub(crate) fn check_space(start: usize, q: usize) -> Result<(), BinPcsError> {
+    let need = q.checked_mul(13 + PATHS).and_then(|n| n.checked_add(NODES));
+    if need.is_none_or(|n| n > 8192usize.saturating_sub(start)) {
+        return Err(BinPcsError::Size);
+    }
+    Ok(())
+}
+
+#[test]
+fn packed_permutation_boundary() {
+    assert!(check_space(4086, 116).is_ok());
+    assert!(check_space(4087, 116).is_err());
+    assert!(check_space(usize::MAX, 116).is_err());
+}
+
 pub const SEGMENTS: [(&str, usize); 6] = [("fold", 24), ("keccak", 25), ("alg", 23), ("sw", 19), ("ind", 16), ("addresses", 21)];
 
 /// Emit both folds, both addressed leaf hashes, the directed paths and
@@ -447,6 +462,22 @@ pub fn build(
     coins: &[(BinExt, BinExt)],
     proof: &BinPcsProof,
     canopies: &[Vec<BinDigest>; 2],
+) -> Result<Vec<usize>, BinPcsError> {
+    build_at(layout, words, spec, raw, coins, proof, canopies, 0)
+}
+
+/// Reserve the first `start` Keccak rows for a preceding argument. The
+/// input/output halves share the same instance indices and capacity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_at(
+    layout: &Layout,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    raw: &[u64],
+    coins: &[(BinExt, BinExt)],
+    proof: &BinPcsProof,
+    canopies: &[Vec<BinDigest>; 2],
+    start: usize,
 ) -> Result<Vec<usize>, BinPcsError> {
     let params = crate::transition::join::wrap::params().map_err(|_| BinPcsError::Size)?;
     let n = params.queries;
@@ -469,7 +500,9 @@ pub fn build(
     let g = super::super::subspace_g0_invs(26, 26);
     let f = WrapBaseFoldLayout { q_count: n };
     let stage = WrapExtensionFoldLayout { fiber_base: 0, fold_base: 2 * n, chal_lane: 4 * n, q_count: n };
-    let auth = WrapAuth { start: 0, q_count: n, canopy_slot: 8192, mirror_lane: stage.end_lane() + 13 };
+    let auth = WrapAuth { start, q_count: n, canopy_slot: 8192, mirror_lane: stage.end_lane() + 13 };
+    check_space(start, n)?;
+    debug_assert_eq!(auth.end(), start + n * (13 + PATHS) + NODES);
     let ports = WrapFiberPorts {
         algebra: alg,
         alpha_word: stage.end_lane() * 64 + 24,
@@ -514,8 +547,11 @@ pub fn build(
     let k_words = &mut words[layout.word_range(k)];
     let mut zero = [0; 25];
     keccak_p(&mut zero, 12);
-    for row in k_words[8192 * 32..].chunks_exact_mut(32) {
-        row[..25].copy_from_slice(&zero);
+    // A preceding transcript already initialized every unused instance.
+    if start == 0 {
+        for row in k_words[8192 * 32..].chunks_exact_mut(32) {
+            row[..25].copy_from_slice(&zero);
+        }
     }
     f.fill_leaves(&ports, k_words, &pos, &fibers);
     let got = f.fill(

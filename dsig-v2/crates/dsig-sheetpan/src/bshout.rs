@@ -21,7 +21,7 @@ use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Layout, SegId};
 
 use crate::structured::{
-    eq_shifted_range, expand_binext_frob_weights, quad_next_claim, read_quad_rounds,
+    eq_shifted_range, quad_next_claim, read_quad_rounds,
     verify_quad_inner, write_quad_rounds,
 };
 
@@ -473,30 +473,32 @@ impl BinExtShoutSpec {
         sc_ind: BinExt,
         w_table: &mut (impl WeightSink + ?Sized),
     ) {
-        // 1. Arena: `sum_k eq(r_k, k) * beta(b)` in `arena_seg`.
-        let eq_rk = eq_table(&ob.r_k);
-        let a_off = layout.segment(self.arena_seg).offset;
-        for (k, &ek) in eq_rk.iter().enumerate() {
-            let c = sc_arena * ek;
-            if c != BinExt::ZERO {
-                let off = a_off + (k << SLOT_BIT_VARS);
-                w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, c));
-            }
-        }
-
-        // 2. Val sources: `sum_i eq(tau_i, i) * val[i]`.
-        let eq_ti = eq_table(&ob.tau_i);
-        for vr in &self.val_sources {
-            let v_off = layout.segment(vr.seg).offset;
-            for t in 0..vr.count {
-                let c = sc_val * eq_ti[vr.q_start + t];
+        w_table.add_extension_product(1, |add| {
+            // 1. Arena: `sum_k eq(r_k, k) * beta(b)` in `arena_seg`.
+            let eq_rk = eq_table(&ob.r_k);
+            let a_off = layout.segment(self.arena_seg).offset;
+            for (k, &ek) in eq_rk.iter().enumerate() {
+                let c = sc_arena * ek;
                 if c != BinExt::ZERO {
-                    let slot_global = ((vr.lane_start + t) << vr.slot_vars) | vr.slot_idx;
-                    let off = v_off + (slot_global << SLOT_BIT_VARS);
-                    w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, c));
+                    let off = a_off + (k << SLOT_BIT_VARS);
+                    add(off >> 6, c);
                 }
             }
-        }
+
+            // 2. Val sources: `sum_i eq(tau_i, i) * val[i]`.
+            let eq_ti = eq_table(&ob.tau_i);
+            for vr in &self.val_sources {
+                let v_off = layout.segment(vr.seg).offset;
+                for t in 0..vr.count {
+                    let c = sc_val * eq_ti[vr.q_start + t];
+                    if c != BinExt::ZERO {
+                        let slot_global = ((vr.lane_start + t) << vr.slot_vars) | vr.slot_idx;
+                        let off = v_off + (slot_global << SLOT_BIT_VARS);
+                        add(off >> 6, c);
+                    }
+                }
+            }
+        });
 
         // 3. Indicator segment (`ind_seg`, 1 `u64` word per query `i in 0..2^log_n`).
         let d = self.digits();

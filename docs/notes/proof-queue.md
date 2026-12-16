@@ -11,7 +11,7 @@ the child is never a premise.
 
 ## Current boundary
 
-[SFR1](folded-join.md) has taken the two-key SDW1 prefix and
+[SFR2](folded-join.md) has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
 ordered reduction and the alignment into the PCS are constrained.
 All 187 external opening words of [SDC1](compact-join.md) have been
@@ -20,7 +20,7 @@ the issued bytes. This discharges the earlier tasks 1a–c for SDW1.
 
 The next input has a different proof language. SDW1 contains a packed
 Keccak reduction, a packed lookup and two views with one joint inner
-proof. SFR1 contains three Keccak arguments, a lookup, one larger unified
+proof. SFR2 contains one Keccak argument, a lookup, one larger unified
 reduction and the terminal PCS. Equal table widths do not make those
 verifiers interchangeable. Keep the typed relation, the schedule and
 the final acceptance test together.
@@ -37,8 +37,8 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Close the output opening schedule. Classify the real [SFR1](folded-join.md) PCS. | Compare constraining its four-stage opening to issuing with a two-stage schedule and full canopies. Include the next verifier's cost. | Reject changed roots, work and address bits with recomputed sibling data. |
-| 1b | Compile the verifier of the compiled table. | Derive its weight at the queried point, including fixed VM links, three pairs of Keccak claims and lookup. Compare a committed static wiring query to expanding every edge. | Substitute a same-shape graph with one changed pin or source mapping. |
+| 1a | Close the output opening schedule. Use the actual [SFR2](folded-join.md) profiles with 117 and 87 draws. | Constrain the [6, 4, 4] opening and compare its 5,655 directed hashes to a shared path gadget bounded at 4,209. Include routing and transcript work. Compare the four-stage and full-canopy controls. | Reject changed roots, work and address bits with recomputed sibling data. |
+| 1b | Compile the verifier of the compiled table. | Derive its weight at the queried point, including fixed VM links, one pair of Keccak claims and lookup. Compare a committed static wiring query to expanding every edge. | Substitute a same-shape graph with one changed pin or source mapping. |
 | 1c | Build the two-input transition and close its successor registration. | The verifier can consume either valid previous join under the named application policy, validate the ordered dependency and reissue in the same admitted family. Report the full cost of any alternating key. | Mix valid proofs from unrelated origins and retain the claimed final endpoint. |
 | 1d | Exercise [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | A fresh prover with only two prior joins and a receiver request issues the next proof. A cold receiver checks with only the descendant. Repeat with a diamond and repeated ancestor. | A complete descendant of an invalid join fails even after its issuer leaves. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |
@@ -46,7 +46,7 @@ result should be useful. Coordinate shared edits on the board first.
 | 2c | Price [Lean floor witnesses](lean-judgments.md) in the consuming prover. | Compare the original and compact exports under identical approved goals and privacy envelopes. Report cold verification, proof size and RSS separately for direct Slab and SemVM. | An upgrade for the wrong code, weak policy or invalid intermediate conversion fails. |
 
 Work 1a and 1b can proceed in parallel against the same verified
-SFR1 wire example. Agree on a single layout
+SFR2 wire example. Agree on a single layout
 before paying for another full registration. Work 2a–c can proceed
 without changing the recursive proof format.
 

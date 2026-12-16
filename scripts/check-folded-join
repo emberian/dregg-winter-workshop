@@ -8,14 +8,16 @@ import struct
 import subprocess
 import tempfile
 
+from sdw1_fixture import changed_sibling
+
 
 def account(packet):
     raw = packet.read_bytes()
-    if raw[:8] != b"SFR1" + bytes(4) or raw[72:80] != b"SDF1" + bytes(4):
+    if raw[:8] != b"SFR2" + bytes(4) or raw[72:80] != b"SDF2" + bytes(4):
         raise ValueError("expected folded three-node graph")
     pos = 80
     sizes = {}
-    for name in ("paths", "opening-tape", "prefix-tape", "lookup", "unified", "opening"):
+    for name in ("keccak", "lookup", "unified", "opening"):
         size, = struct.unpack_from("<Q", raw, pos)
         sizes[name] = size
         pos += 8 + size
@@ -28,18 +30,30 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
     cli.add_argument("run", type=Path, help="original check-recursive-dag --bridge --seals 2 run directory")
-    cli.add_argument("--negative", action="store_true", help="also issue complete descendants of both invalid joins")
-    cli.add_argument("--reuse", type=Path, help="directory with previously issued folded, sibling.sfr and wrong-child.sfr")
+    cli.add_argument("--negative", action="store_true", help="also issue complete descendants of three invalid joins")
+    cli.add_argument("--reuse", type=Path, help="artifact directory from a previous run of this script")
+    profiles = cli.add_mutually_exclusive_group()
+    profiles.add_argument("--three-stage", action="store_true", help="use rate 1/16 with fewer authentication paths")
+    profiles.add_argument("--rate16", action="store_true", help="use the smaller packet profile with twice the encoded domain")
     args = cli.parse_args()
+    flags = ["--three-stage"] if args.three_stage else ["--rate16"] if args.rate16 else []
     binary = args.binary.resolve(strict=True)
     output = Path(tempfile.mkdtemp(prefix="sheetpan-folded-"))
     print("Artifacts in", output, flush=True)
     env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
 
-    def run(cwd, *command):
-        subprocess.run([binary, "--bridge", "--seals", "2", *command], cwd=cwd, check=True, env=env)
+    def run(cwd, *command, expect=None):
+        result = subprocess.run(
+            [binary, "--bridge", *flags, "--seals", "2", *command],
+            cwd=cwd, check=True, env=env, text=True, stdout=subprocess.PIPE if expect else None,
+        )
+        if expect:
+            print(result.stdout, end="", flush=True)
+            if expect not in result.stdout:
+                raise RuntimeError(f"{command[0]} did not produce {expect}")
 
     def exercise(source, dest, last=None):
+        print("case", source, "profile", flags[0] if flags else "standard", flush=True)
         issuer = output / ("issuer-" + source)
         receiver = output / ("receiver-" + source)
         issuer.mkdir()
@@ -53,18 +67,28 @@ def main():
                 request = directory / "request"
                 request.write_bytes(request.read_bytes()[:-32] + last)
         if args.reuse:
-            shutil.copyfile(args.reuse / dest, issuer / dest)
+            shutil.copyfile(args.reuse / receiver.name / dest, issuer / dest)
         else:
-            shutil.copyfile(args.run / "receiver" / source, issuer / "source")
+            if source == "wrong-path":
+                original = (args.run / "receiver" / "fold").read_bytes()
+                (issuer / "source").write_bytes(changed_sibling(original))
+                run(issuer, "reject", "request", "source")
+            else:
+                shutil.copyfile(args.run / "receiver" / source, issuer / "source")
             if source == "fold":
                 run(issuer, "check-wiring", "request", "source", "statement")
             run(issuer, "fold-join", "request", dest, "source")
         shutil.copyfile(issuer / dest, receiver / dest)
         account(receiver / dest)
-        run(receiver, "check-folded" if source == "fold" else "reject-folded", "request", dest)
+        if source == "fold":
+            run(receiver, "check-folded", "request", dest)
+        else:
+            reason = "Shape" if source == "wrong-path" else "OuterFinal"
+            run(receiver, "reject-folded", "request", dest, expect=f"Coprocessor({reason})")
 
     exercise("fold", "folded")
     if args.negative:
+        exercise("wrong-path", "wrong-path.sfr")
         exercise("wrong-child", "wrong-child.sfr")
         # Only the public current state is taken from the test sibling,
         # never an admission flag or its owner’s copy of the initial state.
