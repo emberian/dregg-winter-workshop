@@ -182,11 +182,52 @@ pub fn fund(
 
 /// A selected provider can sign the proposed leaf before the buyer spends.
 pub fn fund_with_opening(
-    mut host: ChainShieldedPool,
+    host: ChainShieldedPool,
     delivery: AuctionDelivery,
     terms: Pool5PayWordChannelTerms,
     secret: [u8; 32],
     salt: [u8; 24],
+) -> Result<Escrow, String> {
+    let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
+    let quote = buyer_quote(&host, delivery, &wallet)?;
+    fund_input(host, terms, secret, salt, wallet, quote)
+}
+
+/// The original channel is immutable. Spend its buyer change into an
+/// independent lease, using the current path and rejecting reuse.
+#[allow(dead_code)]
+pub(super) fn fund_change(
+    host: ChainShieldedPool,
+    funded: &ChainShieldedPool,
+    index: u32,
+    terms: Pool5PayWordChannelTerms,
+) -> Result<Escrow, String> {
+    let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
+    let memo = funded.published_memos().last().ok_or("missing change memo")?;
+    let mut notes = wallet.scan_pool5_discovery_memos(&host.pool_scope(), &[memo]);
+    if host.pool_scope() != funded.pool_scope()
+        || recovered(&host, &notes)? != 130
+        || notes[0].leaf_idx != u64::from(index) + 1
+    {
+        return Err("expected the original unspent buyer change".into());
+    }
+    fund_input(
+        host,
+        terms,
+        draw_os_bytes().map_err(err)?,
+        draw_os_bytes().map_err(err)?,
+        wallet,
+        notes.remove(0),
+    )
+}
+
+fn fund_input(
+    mut host: ChainShieldedPool,
+    terms: Pool5PayWordChannelTerms,
+    secret: [u8; 32],
+    salt: [u8; 24],
+    wallet: WasmPool5Vault,
+    quote: DiscoveredPool5Note,
 ) -> Result<Escrow, String> {
     let buyer = descriptor(buyer_prf()?)?;
     let worker = worker_descriptor(terms.payee_owner_root)?;
@@ -195,8 +236,6 @@ pub fn fund_with_opening(
         return Err("unexpected channel terms".into());
     }
     let scope = host.pool_scope();
-    let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
-    let quote = buyer_quote(&host, delivery, &wallet)?;
     let change = DrgPool5Note::standard(
         QUOTE,
         quote
