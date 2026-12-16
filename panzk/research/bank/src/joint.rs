@@ -93,6 +93,14 @@ impl Joint {
 // joint prove|verify general|zero registration.json jobs.json packet
 // jobs is receiver-controlled on verification and never read from packet.
 pub(crate) fn dispatch(args: &[String]) -> Check<()> {
+    let (args, trace_dir) = match args {
+        [op, mode, _, _, _, dir]
+            if op == "verify" && mode.starts_with("keccak-") && cfg!(feature = "evm-trace") =>
+        {
+            (&args[..5], Some(Path::new(dir)))
+        }
+        _ => (args, None),
+    };
     let [op, mode, registration, jobs, dir] = args else {
         return Err("joint arguments");
     };
@@ -101,7 +109,17 @@ pub(crate) fn dispatch(args: &[String]) -> Check<()> {
         "verify" => false,
         _ => return Err("bad operation"),
     };
-    if !matches!(mode.as_str(), "general" | "zero" | "zero-local") {
+    // The receiver selects the suite and shape, never the packet.
+    let (keccak, shape) = match mode.strip_prefix("keccak-") {
+        #[cfg(feature = "evm-bank")]
+        Some(shape) => (true, shape),
+        #[cfg(not(feature = "evm-bank"))]
+        Some(_) => return Err("rebuild with evm-bank for the Keccak experiment"),
+        None => (false, mode.as_str()),
+    };
+    let explicit = keccak && shape.starts_with("full-");
+    let shape = if explicit { &shape[5..] } else { shape };
+    if !matches!(shape, "general" | "zero" | "zero-local") {
         return Err("unknown joint mode");
     }
     let reg = json(registration)?;
@@ -175,12 +193,12 @@ pub(crate) fn dispatch(args: &[String]) -> Check<()> {
             return Err("wrong route");
         }
         let (images, mut views) = fragments::prepare(e, &reg, full.as_ref(), false, None);
-        if mode != "general" {
+        if shape != "general" {
             zero_sites(&images, &mut views, proving, &mut zeros)?;
         }
         let (calls, ends) = plan::project(&images, &parent, true, &views);
         // Control retaining all operations across bank boundaries.
-        if mode == "zero-local" {
+        if shape == "zero-local" {
             dag.public.clear();
         }
         dag.add(calls, ends, child);
@@ -189,7 +207,13 @@ pub(crate) fn dispatch(args: &[String]) -> Check<()> {
         return Err("single opening budget");
     }
     let mut h = Sha256::new();
-    h.update(b"PanZK/joint-bank/v1");
+    if keccak && !explicit {
+        // The recipe covers every public input to projection, interning,
+        // lane assignment, links and pins. Bump on any compiler change.
+        h.update(b"PanZK/joint-bank/generated-wiring/v1");
+    } else {
+        h.update(b"PanZK/joint-bank/v1");
+    }
     h.update(pin);
     h.update(fragments::canonical(&serde_json::json!([mode, edges])));
     h.update(&children);
@@ -200,13 +224,21 @@ pub(crate) fn dispatch(args: &[String]) -> Check<()> {
         zeros.len(),
         started.elapsed().as_micros()
     );
-    let proof = proof::execute_ports(
+    let mut replay = proof::Replay::default();
+    let proof = proof::execute_recorded(
         &dag.calls,
         &dag.outputs,
-        "joint",
+        if explicit {
+            "joint-keccak-full"
+        } else if keccak {
+            "joint-keccak"
+        } else {
+            "joint"
+        },
         (!proving).then_some(wire.as_slice()),
         "",
         &h.finalize(),
+        trace_dir.map(|_| &mut replay),
     )?;
     if proving {
         fs::create_dir(packet).map_err(|_| "new packet directory required")?;
@@ -221,6 +253,19 @@ pub(crate) fn dispatch(args: &[String]) -> Check<()> {
             .zip(children.chunks_exact(2048))
             .map(|((e, r), child)| gate::answer(e, r, child))
             .collect::<Vec<_>>();
+        if let Some(dir) = trace_dir {
+            // Only export public verifier inputs after the entire request succeeds.
+            fs::create_dir(dir).map_err(|_| "new trace directory required")?;
+            fs::write(
+                dir.join("trees.json"),
+                serde_json::to_vec(&replay.trees).unwrap(),
+            )
+            .map_err(|_| "tree write")?;
+            fs::write(dir.join("tape.bin"), &replay.tape).map_err(|_| "tape write")?;
+            fs::write(dir.join("frame.hex"), &replay.frame).map_err(|_| "frame write")?;
+            fs::write(dir.join("statement.hex"), &replay.statement)
+                .map_err(|_| "statement write")?;
+        }
         println!("{}", Value::Array(answers));
     }
     eprintln!("total_us={}", started.elapsed().as_micros());

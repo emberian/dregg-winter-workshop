@@ -1,0 +1,235 @@
+{
+  "native": {
+    "joint-zero": {
+      "proof": 298796,
+      "manifest": 25570,
+      "floor": 12956040,
+      "sha256": "16c126d6b408a8e867eb22cf6d8c7369fd154e9cf54f44c30ebcdf61bcab40e1",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 288280,
+      "fibers": 136056,
+      "path_and_canopy": 104160
+    },
+    "joint-general": {
+      "proof": 388268,
+      "manifest": 25570,
+      "floor": 16526370,
+      "sha256": "45299807baa074dd5079f74373b64880702889842296d094032a53f401573e90",
+      "simd": 4552,
+      "wiring": 2256,
+      "opening": 377352,
+      "fibers": 140528,
+      "path_and_canopy": 188208
+    },
+    "joint-zero-local": {
+      "proof": 349588,
+      "manifest": 25570,
+      "floor": 14982080,
+      "sha256": "e7f33c3db577f0b4e70d08f3023a3f2db426b98faa44cb3c63ea338b2f9698ea",
+      "simd": 4432,
+      "wiring": 2176,
+      "opening": 338872,
+      "fibers": 141984,
+      "path_and_canopy": 168912
+    },
+    "solo-credit": {
+      "proof": 253708,
+      "manifest": 12412,
+      "floor": 10629170,
+      "sha256": "cfa16ca334e31635bf7cbf44dde0d2eea1c149e45e6c830f63684fb473726da1",
+      "simd": 4192,
+      "wiring": 2016,
+      "opening": 245440,
+      "fibers": 93264,
+      "path_and_canopy": 104352
+    },
+    "solo-expire": {
+      "proof": 294780,
+      "manifest": 13159,
+      "floor": 12298720,
+      "sha256": "3e9831c49bbeb4030b89941d251fe849c912a0234e9a036e202cebdcde40417e",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 286312,
+      "fibers": 136056,
+      "path_and_canopy": 102192
+    }
+  },
+  "keccak": {
+    "joint-zero": {
+      "proof": 295484,
+      "manifest": 25570,
+      "floor": 12822330,
+      "sha256": "d03c5154de6d596e839221bf6516c84da3d2f50655ed885e284ee10186cfe2a7",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 284968,
+      "fibers": 136056,
+      "path_and_canopy": 100848
+    },
+    "joint-general": {
+      "proof": 389532,
+      "manifest": 25570,
+      "floor": 16573540,
+      "sha256": "2386f7503d599502b52f3d8d3274b793aa6da023e97317cc83c3d78d74d64a17",
+      "simd": 4552,
+      "wiring": 2256,
+      "opening": 378616,
+      "fibers": 140208,
+      "path_and_canopy": 189792
+    },
+    "joint-zero-local": {
+      "proof": 342292,
+      "manifest": 25570,
+      "floor": 14688140,
+      "sha256": "0a1925ff1857e2ca5b7daa0e9972d78d371d5800a24bdb5092009a7d8f02e8a8",
+      "simd": 4432,
+      "wiring": 2176,
+      "opening": 331576,
+      "fibers": 140064,
+      "path_and_canopy": 163536
+    },
+    "solo-credit": {
+      "proof": 252716,
+      "manifest": 12412,
+      "floor": 10591620,
+      "sha256": "b7e91eeac88b652d8368218fd95bc26f43614749a3f3bf10466909ef36211dc8",
+      "simd": 4192,
+      "wiring": 2016,
+      "opening": 244448,
+      "fibers": 92944,
+      "path_and_canopy": 103680
+    },
+    "solo-expire": {
+      "proof": 297468,
+      "manifest": 13159,
+      "floor": 12404440,
+      "sha256": "f75ebf93ed9fa5a72d64d14c531ec3f1cd20f419c09517f46a63f94cb3a2fe74",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 289000,
+      "fibers": 137016,
+      "path_and_canopy": 103920
+    },
+    "joint-explicit": {
+      "proof": 299148,
+      "manifest": 25570,
+      "floor": 12968350,
+      "sha256": "6ad15f4955200feca0a4fbfeb07e3544e075af761cc6c845ecb2674b8a5a7c30",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 288632,
+      "fibers": 136696,
+      "path_and_canopy": 103872
+    },
+    "joint-reversed": {
+      "proof": 298300,
+      "manifest": 25570,
+      "floor": 12935750,
+      "sha256": "c56cdd9a253f20c5892ba68de24cb6f793d931ee7c89bef7da0d3f57b40f99ef",
+      "simd": 4312,
+      "wiring": 2096,
+      "opening": 287784,
+      "fibers": 136376,
+      "path_and_canopy": 103344
+    }
+  },
+  "replay_bytes": {
+    "joint-explicit": 3633795,
+    "joint-reversed": 70812,
+    "joint-zero": 70812
+  },
+  "osaka": {
+    "joint-zero": {
+      "key": "33b8b17f07d9bb1a6af30ed49fa43938f5f1f74da1ec1b970a634fc804744f54",
+      "frame": "ec7b6703d087a99b1f40cc6c74d3c236c05e1bf6ae359286fc86311c9a9aefb1",
+      "packet_sha256": "d03c5154de6d596e839221bf6516c84da3d2f50655ed885e284ee10186cfe2a7",
+      "calldata": 328580,
+      "advice": 7266,
+      "body_gas": 3462210,
+      "gas": 13115150,
+      "floor": 13115150,
+      "leaves": [
+        173,
+        170
+      ],
+      "deployment": 2249520,
+      "refused": [
+        "registration",
+        "manifest",
+        "trailing",
+        "index",
+        "elided",
+        "short-advice",
+        "duplicate-query",
+        "out-of-order",
+        "extra-advice",
+        "child0",
+        "child1",
+        "length",
+        "outer",
+        "inner",
+        "wiring",
+        "magic",
+        "root",
+        "batch",
+        "lanes",
+        "sumcheck",
+        "fold",
+        "inner-root",
+        "final",
+        "base-length",
+        "base",
+        "sibling",
+        "nonce",
+        "canopy"
+      ]
+    },
+    "joint-reversed": {
+      "key": "b0977c003e4d814fa17034b982c18bd685a0f781e03bc3e40907a089281dcddc",
+      "frame": "9797604079ac273be70b584ae26e8f5cde0be060110c0fd3034470b7ea8fc7a8",
+      "packet_sha256": "c56cdd9a253f20c5892ba68de24cb6f793d931ee7c89bef7da0d3f57b40f99ef",
+      "calldata": 331396,
+      "advice": 7266,
+      "body_gas": 3517310,
+      "gas": 13228720,
+      "floor": 13228720,
+      "leaves": [
+        173,
+        171
+      ],
+      "deployment": 2249520,
+      "refused": [
+        "registration",
+        "manifest",
+        "trailing",
+        "index",
+        "elided",
+        "short-advice",
+        "duplicate-query",
+        "out-of-order",
+        "extra-advice",
+        "child0",
+        "child1",
+        "length",
+        "outer",
+        "inner",
+        "wiring",
+        "magic",
+        "root",
+        "batch",
+        "lanes",
+        "sumcheck",
+        "fold",
+        "inner-root",
+        "final",
+        "base-length",
+        "base",
+        "sibling",
+        "nonce",
+        "canopy"
+      ]
+    }
+  }
+}

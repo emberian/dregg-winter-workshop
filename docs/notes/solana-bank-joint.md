@@ -87,12 +87,12 @@ two domain-separated KECCAK256 evaluations to produce 48 bytes from the
 same children and address fields. It changes both framing and digest.
 Neither benchmark is on the funded BankGate route. Agave account hashing
 there still requires BLAKE3. The [joint prover](../../panzk/research/bank/src/proof.rs)
-uses the generic binary transcript and [addressed TurboSHAKE tree](../../dsig-v2/crates/dsig-binfield/src/merkle.rs).
-The [row-specific Keccak tree](../../dsig-v2/crates/dsig-binfield/src/row_tree.rs)
-and EVM transcript are precedents. Switching the transcript alone would
-leave the generic PCS tree unchanged. A new backend needs newly produced
-proofs, a distinct domain, matched prover and verifier, and its own
-security analysis.
+defaults to the binary transcript and addressed TurboSHAKE tree.
+The [Keccak packet experiment](solana-bank-keccak.md) now implements a
+second suite for both the transcript and the tree. A signed local Osaka
+transaction checked the original packet's sampling and Merkle paths at
+13,115,150 gas. Field arithmetic remains in Rust and the experimental
+suite requires an independent security analysis.
 
 The direct [ImageBook](../../dreggference/scripts/bank_gate/ImageBook.sol)
 can also benefit. Its optional [constant generator](../../dreggference/scripts/bank_gate/zero_book.rs)
