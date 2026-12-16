@@ -33,6 +33,28 @@ If a primary auditor checks k distinct random layers, and the only independent r
 
 A complete audit sampled independently with probability q catches at least one of m inconsistent records with probability 1−(1−q)^m, assuming exact replay and binding. At q = 1%, that reaches 99% after 459 inconsistent records. It leaves a single targeted deviation with 99% escape probability. Deterrence also requires an enforceable consequence. For a high-stakes individual response, use complete replay or a proof covering every transition.
 
+## What every request can afford
+
+The example's `issue` command keeps 65 incremental boundary hashers and one logits hasher as the pinned model decodes. It consumes live values once and writes the 2,132-byte pin record. The 32-byte root can travel with the answer. A verifier must obtain the root independently from an authenticated receipt. The command writes no activation archive. This suffices for `locate` and challenger-supplied disputes. To open an arbitrary layer on demand, the provider needs retained data or recomputation.
+
+```sh
+umask 077
+bin=target/debug/examples/sparse_audit
+"$bin" "$model" issue new-pins
+# Use the independently pinned provider digest. The last path is created only on a disputed layer.
+"$bin" "$model" locate "$provider" new-pins new-witness
+```
+
+On the 27B fixture the streaming record was byte-identical to the Pinned archive. The independent replay accepted all boundaries and draws. On persvati, the completed command spent 7.67 ms encoding and hashing within 8.31 s of CPU generation. Replay took 7.86 s. Times exclude loading, model-plan hashing and writing the file. For an order-of-magnitude check, a separate instrumented CPU run in one process took 1.15 s to hash the model plan once, 19.69/19.77/20.73 s for ordinary generation and 19.90/19.85/19.85 s with incremental commitments. Directly timed commitment work was 5.89–6.02 ms. The difference between wall times is too noisy to infer a precise overhead. GPU synchronization, production serving, proving and network costs remain unmeasured.
+
+## What the client can infer
+
+A commitment is useful for accountability even if the client cannot replay. A lightweight client can insist that its own request be challenged immediately after commitment. One randomly chosen layer check per request gives evidence about that particular layer. A model-holding client can do this itself, or an auditor can do it and leave a recheckable record. A client relying on the auditor still needs a reason to believe the verdict, such as independent rechecks or a cryptographic proof. The 184,320-byte opening grows by 20 KiB per input position. At 4,096 positions it is 80 MiB. Even with a layer-specific loader, the four packed projection weights for a layer alone occupy 81,428,480 or 83,722,240 bytes on this GGUF. The current checker loads the complete model.
+
+[Verity's proof layer](https://github.com/compute-verification/verity/blob/66a76f326df502047360dbbfa9eec6e104d71f03/verity/protocols/proof/README.md) samples committed circuit blocks with SPOT and uses Flock to prove the sampled statements. Its statistical bound concerns the population of blocks. [Attestable's benchmark](https://attestable.com/blog/proving-llms-scale) describes a proof of the whole benchmarked execution after decoding, with dynamically quantized integer matrix operations. The execution contract must fix precisely which quantization the buyer accepts.
+
+[FlashProve-Next](https://arxiv.org/abs/2611.33741) is an independent experiment in sampling within each request. Its [published bundle](https://github.com/s-JoL/FlashProve-Next/tree/8cff1243ef4d761980e3584ddb1672ce5ee5e0de/demo/real_llm_bundle) contains a Qwen3-4B proof. On an M2 Max the supplied WebAssembly verifier in Node checked that proof in 210 ms first call and 172–174 ms warm, with the descriptor, proof and pins already in memory. It rejected a one-byte proof edit and an incorrect statement pin. This exercises the published verifier on a supplied fixture. It does not reproduce the GPU prover, audit its soundness or time a phone.
+
 ## Running the experiment
 
 Use the [pinned GGUF](../../scripts/epoch27/run-open) and the designated build wrapper. Build with `cargo build --locked -p dreggference-node --example sparse_audit`. These are local research commands. The verifier expects the exact model and plan. Keep activation openings private to authorized parties.
