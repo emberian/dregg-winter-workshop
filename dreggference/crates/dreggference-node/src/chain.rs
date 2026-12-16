@@ -461,7 +461,9 @@ impl RpcChainClient {
                     backoff_ms = (backoff_ms * 2).min(8_000);
                     continue;
                 }
-                Err(e) => return Err(ChainError::Http(format!("{method}: {e}"))),
+                // ureq's Display includes the URL, which may carry an RPC credential.
+                Err(ureq::Error::Status(code, _)) => return Err(ChainError::Http(format!("{method}: HTTP {code}"))),
+                Err(ureq::Error::Transport(e)) => return Err(ChainError::Http(format!("{method}: {:?}", e.kind()))),
             };
             let val: Value = resp
                 .into_json()

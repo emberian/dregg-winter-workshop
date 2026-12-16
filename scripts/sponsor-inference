@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Pull one verified private-worker claim at a time from persvati.
+
+Run beside the Devnet fee payer, outside the web service. Use one durable
+payword-settlement book and a private directory that survives restarts.
+The worker never receives a signing key or the journal. --check performs
+only local validation and a read-only SSH inventory.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import subprocess
+import tempfile
+import time
+
+PROGRAM = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a"
+VERIFIER = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS"
+VK = "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9"
+RPC = "https://api.devnet.solana.com"
+SCOPE = "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034"
+POOL = hashlib.sha256(b"DreggFi/Devnet/workshop/2026-12-15/D12/SBF/v1").digest()
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+HEX = re.compile("[a-f0-9]{64}")
+SIG = re.compile(f"[{B58}]{{80,88}}")
+RESERVE = 800_000  # a conservative admission threshold, not a rent estimate
+SSH = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+       "-oForwardAgent=no", "-oConnectTimeout=12", "persvati"]
+# Fixed commands and file names. No private lease opening, seed, or worker
+# journal is in the remote read set. Owner root is a public configuration pin.
+REMOTE = r"""
+import json, os, re, stat, sys, tempfile, time
+from pathlib import Path
+root, op, owner, *args = sys.argv[1:]
+base = Path.home() / root
+leases = base / "leases"
+def require(x):
+    if not x:
+        raise ValueError("invalid operator or claim")
+def publish(path, text):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write((text + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    os.fsync(fd)
+    os.close(fd)
+require(json.loads((base / "deployment.json").read_bytes())["worker_owner"] == owner)
+if op == "list":
+    pending = []
+    for p in leases.iterdir():
+        if (re.fullmatch("[0-9a-f]{64}", p.name) and not p.is_symlink()
+                and (p / "settlement.json").is_file() and not (p / "settled.signature").exists()):
+            pending.append(p.name)
+            require(len(pending) <= 32)
+    print(json.dumps(sorted(pending)))
+elif op == "ready":
+    publish(base / "sponsor.ready", str(int(time.time())))
+else:
+    require(re.fullmatch("[0-9a-f]{64}", args[0]))
+    path = leases / args[0]
+    require(not path.is_symlink())
+    fd = os.open(path / "settlement.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    require(stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 4 << 20 and not st.st_mode & 0o077)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read((4 << 20) + 1)
+    require(len(data) == st.st_size)
+    if op == "get":
+        sys.stdout.buffer.write(data)
+    elif op == "ack":
+        import hashlib
+        require(hashlib.sha256(data).hexdigest() == args[1])
+        target = path / "settled.signature"
+        require(not target.exists() or target.read_text().strip() == args[2])
+        publish(target, args[2])
+"""
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def remote(a, op, *args):
+    # SSH invokes a shell on the other side. Only bounded alphanumerics pass.
+    owner = a.worker_owner
+    root = a.worker_root
+    require(all(re.fullmatch("[A-Za-z0-9._-]{1,100}", part) and part not in (".", "..")
+                for part in root.split("/")), "expected worker path relative to the remote home")
+    require(all(re.fullmatch("[A-Za-z0-9]{1,88}", x) for x in (op, owner, *args)),
+            "invalid remote argument")
+    return subprocess.run(SSH + ["python3", "-", root, op, owner, *args], input=REMOTE.encode(),
+                          check=True, stdout=subprocess.PIPE, timeout=40).stdout
+
+
+def address(text):
+    n = 0
+    for c in text:
+        n = 58 * n + B58.index(c)
+    return list(n.to_bytes(32, "big"))
+
+
+def validate(data, owner):
+    """Constrain the sole eligible signed operation before opening any key."""
+    require(0 < len(data) <= 4 << 20, "bad package length")
+    job = json.loads(data)["job"]
+    route = job["route"]
+    args = bytes(job["args"])
+    require(job["scope"] == list(bytes.fromhex(SCOPE)) and job["tier"] == 1
+            and route["program"] == address(PROGRAM) and route["pool_id"] == list(POOL)
+            and route["verifier"] == address(VERIFIER) and route["vk"] == address(VK)
+            and route["recipient"] == list(bytes.fromhex(owner))
+            and route["recipient_token"] is None, "unexpected deployment, tier or recipient")
+    require(len(args) == 177 and args[0] == 102 and any(args[65:97])
+            and args[137:145] == bytes(8), "expected worker collection, never timeout")
+    # payword-settlement separately checks memo binding, proof, deployment,
+    # genesis, live root and nullifier before authorizing the first packet.
+
+
+def private(path, directory=False):
+    st = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    require(st.st_uid == os.getuid() and kind(st.st_mode) and not st.st_mode & 0o077,
+            "use private, owned files and directory")
+
+
+def persist(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def inventory(state):
+    attempts = {}
+    for p in state.glob("*.package"):
+        require(HEX.fullmatch(p.stem), "invalid sponsored lease name")
+        private(p)
+        attempts[p.stem] = (state / (p.stem + ".confirmed")).is_file()
+    return attempts
+
+
+def step(a):
+    book = a.state / "book.json"
+    private(book)
+    exposure = json.loads(book.read_bytes())
+    require(exposure["budget"] <= a.fee_limit, "book budget above configured ceiling")
+    remaining = exposure["budget"] - 5000 * exposure["next"]
+    jobs = inventory(a.state)
+    pending = [k for k, done in jobs.items() if not done]
+    require(len(pending) <= 1, "more than one unresolved sponsor job")
+    queue = json.loads(remote(a, "list"))
+    require(type(queue) is list and all(HEX.fullmatch(x) for x in queue), "bad worker queue")
+    if a.check:
+        print(f"{len(jobs)} retained claims, {len(pending)} unresolved, "
+              f"{len(queue)} awaiting delivery, {remaining} uncharged signature lamports")
+        return False
+    # Re-acknowledge after a lost reply, without running another settlement.
+    for key in queue:
+        if jobs.get(key):
+            sig = (a.state / (key + ".confirmed")).read_text().strip()
+            require(SIG.fullmatch(sig), "bad retained signature")
+            sha = hashlib.sha256((a.state / (key + ".package")).read_bytes()).hexdigest()
+            remote(a, "ack", key, sha, sig)
+    queue = [k for k in queue if k not in jobs]
+    if not pending:
+        if len(jobs) >= a.max_tabs or remaining < RESERVE:
+            print("No further sponsor capacity. Readiness will expire.", flush=True)
+            return False
+        if not queue:
+            remote(a, "ready")
+            return True
+    key = pending[0] if pending else queue[0]
+    package = a.state / (key + ".package")
+    data = package.read_bytes() if pending else remote(a, "get", key)
+    validate(data, a.worker_owner)
+    if not pending:
+        persist(package, data)
+    # Keep one package and book for every retry, including an interrupted
+    # consume. A fresh public prefix can rescue a root evicted during upload.
+    prefix = a.state / (key + ".prefix")
+    cmd = [a.driver, "settle", package, book, "--helius" if a.helius else RPC, a.devnet_payer, PROGRAM, VERIFIER, "1000"]
+    if prefix.exists():
+        cmd.append(prefix)
+    result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
+    m = re.fullmatch(r"Confirmed (\w+) in slot (\d+)\s*", result.stdout)
+    require(m and SIG.fullmatch(m[1]), "expected confirmed spend marker")
+    sig = m[1]
+    persist(a.state / (key + ".confirmed"), (sig + "\n").encode())
+    remote(a, "ack", key, hashlib.sha256(data).hexdigest(), sig)
+    print(f"Confirmed worker collection {sig} in slot {m[2]}", flush=True)
+    return True
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--helius", action="store_true", help="use private ~/.helius-key in the Rust driver")
+    p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--worker-owner", required=True)
+    p.add_argument("--worker-root", default=".local/lib/dreggfi-bonsai/operator",
+                   help="operator directory relative to the persvati account home")
+    p.add_argument("--max-tabs", type=int, required=True)
+    p.add_argument("--fee-limit", type=int, required=True)
+    p.add_argument("--driver", type=Path, default=Path(__file__).resolve().with_name("payword-settlement"))
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--devnet-payer", type=Path)
+    a = p.parse_args()
+    require(HEX.fullmatch(a.worker_owner) and any(bytes.fromhex(a.worker_owner)), "bad owner pin")
+    require(1 <= a.max_tabs <= 32 and RESERVE <= a.fee_limit <= a.max_tabs * RESERVE,
+            "invalid lifetime tab or signature-fee ceiling")
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    private(a.state, True)
+    if not a.check:
+        private(a.devnet_payer)
+    with (a.state / "sponsor.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        while True:
+            try:
+                if not step(a):
+                    return
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                # Transient transport failure, same private durable attempt.
+                print(f"Waiting for transport or settlement recovery ({type(exc).__name__})", flush=True)
+                if a.check:
+                    raise
+            time.sleep(20)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,6 +4,11 @@
 mod cold;
 #[path = "paid-inference/recovery.rs"]
 mod recovery;
+#[path = "paid-inference/wallet.rs"]
+mod wallet;
+#[cfg(test)]
+use wallet::hex;
+use wallet::{private_bytes, private_json, Hex, Opening, Request, Word};
 #[cfg(test)]
 #[path = "paid-inference/reservation_tests.rs"]
 mod reservation_tests;
@@ -28,13 +33,13 @@ use panzk_zkvm::{
     clock_wheel::CLOCK_WHEEL_SPAN,
     lair::Lair,
 };
-use serde::{de::DeserializeOwned, Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::json;
 use solana_address::Address;
 use std::{
     env,
-    fs::{self, File, OpenOptions},
-    io::{self, IsTerminal, Read, Write},
+    fs::{self, File},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -56,30 +61,6 @@ This program reads a trusted non-mainnet RPC. It never submits a transaction.
 See docs/notes/paid-inference-cli.md for the private wallet protocol.";
 
 type Result<T> = std::result::Result<T, String>;
-type Word = Hex<32>;
-
-#[derive(Clone, Copy)]
-struct Hex<const N: usize>([u8; N]);
-
-impl<'de, const N: usize> Deserialize<'de> for Hex<N> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let raw = <&str>::deserialize(d)?;
-        if raw.len() != 2 * N || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(serde::de::Error::custom("invalid fixed-width hex"));
-        }
-        let mut out = [0; N];
-        for (i, byte) in out.iter_mut().enumerate() {
-            *byte =
-                u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).map_err(serde::de::Error::custom)?;
-        }
-        Ok(Self(out))
-    }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Purchase {
@@ -181,66 +162,6 @@ fn validate(p: &Purchase) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Opening {
-    version: u8,
-    commitment: Word,
-    index: u64,
-    siblings: [[Word; 3]; POOL5_QUAD_DEPTH],
-}
-
-fn private_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let input: Box<dyn Read> = if path == Path::new("-") {
-        if io::stdin().is_terminal() {
-            return Err("pipe private JSON or use a file".into());
-        }
-        Box::new(io::stdin())
-    } else {
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(path).map_err(|_| "cannot open private JSON")?;
-        let meta = file.metadata().map_err(|_| "cannot inspect private JSON")?;
-        if !meta.is_file() {
-            return Err("expected regular file".into());
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err("private JSON must be owner-only".into());
-            }
-        }
-        Box::new(file)
-    };
-    let mut data = Zeroizing::new(Vec::new());
-    const MAX: u64 = 1 << 20;
-    input
-        .take(MAX + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| "cannot read private JSON")?;
-    if data.len() as u64 > MAX {
-        return Err("private JSON exceeds 1 MiB".into());
-    }
-    Ok(data)
-}
-
-fn private_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let data = private_bytes(path)?;
-    serde_json::from_slice(&data).map_err(|e| {
-        format!(
-            "invalid private JSON at line {} column {}",
-            e.line(),
-            e.column()
-        )
-    })
-}
-
 fn save(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or("missing private destination")?;
     let mut file = NamedTempFile::new_in(dir).map_err(|_| "cannot create private output")?;
@@ -322,24 +243,10 @@ fn save_request_at(
     secret: &[u8; 32],
     salt: &[u8; 24],
 ) -> Result<[u8; 32]> {
-    let note = terms.channel_note(pool.asset, amount, secret, *salt);
-    let cm = note.commitment();
-    let request = Zeroizing::new(
-        json!({
-            "version":1, "scope":hex(&pool.scope), "asset":hex(&pool.asset),
-            "program":hex(pool.program.as_array()), "pool_id":hex(&pool.pool_id),
-            "verifier":hex(pool.verifier.as_array()),"payword_vk":hex(&pool.payword_vk),
-            "pay_root":hex(&terms.pay_root),"payee_owner_root":hex(&terms.payee_owner_root),
-            "payer_refund_owner_root":hex(&terms.payer_refund_owner_root),
-            "channel_secret":hex(secret),"channel_salt":hex(salt),
-            "commitment":hex(&cm),"note_preimage":hex(&note.preimage()),
-            "amount":amount.to_string(),"max_ticks":terms.max_ticks.to_string(),
-            "unit_price":terms.unit_price.to_string(),"expiry_slot":terms.expiry_slot.to_string()
-        })
-        .to_string(),
-    );
-    save(target, request.as_bytes())?;
-    Ok(cm)
+    let request = Request::new(pool, terms, amount, secret, salt);
+    let bytes = Zeroizing::new(serde_json::to_vec(&request).map_err(|_| "cannot encode request")?);
+    save(target, &bytes)?;
+    Ok(request.commitment.0)
 }
 
 fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {

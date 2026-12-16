@@ -6,7 +6,7 @@
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
 //                          [--pool5-window operator-credit-file [--pool5-resident]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
-//                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
+//                          [--inject-fault-call n] [--private-socket] [--once] [--verbose] [--dead-drop]
 //
 // The stream packing blocks are computed on the GPU; --no-gpu-pack computes them on the CPU (same blocks, for timing).
 // The quantized weights of packed (S4) registrations and their GPU copies are shared by all connections; up to
@@ -17,6 +17,9 @@
 //
 // --dead-drop adds the dead-drop board (dead-drop.h): epochs outlive connections, several clients may stay connected,
 // and --model is optional. With --once the worker exits when its last client has left.
+//
+// --private-socket accepts one connection on an inherited AF_UNIX socket pair (stdin) instead
+// of listening on TCP. The supervisor handles authentication before handing it any requests.
 //
 // Clients are not authenticated: listen on a loopback or private address only.
 #include "dead-drop.h"
@@ -2609,7 +2612,7 @@ int main(int argc, char ** argv) {
     bool resident = false;
     uint64_t lease_limit = 4096;
     std::set<digest> admitted;
-    bool use_gpu = true, once = false, drop = false;
+    bool use_gpu = true, once = false, drop = false, private_socket = false;
     uint64_t model_id = 1;
     uint64_t max_frame_mb = 256;
     uint64_t max_fused_mb = 0; // 0 => auto (max(model_file.size, 256 MiB))
@@ -2692,12 +2695,21 @@ int main(int argc, char ** argv) {
         } else if (a == "--min-query-fee") {
             if (!parse_u64_strict(value(), min_query_fee) || min_query_fee == UINT64_MAX) usage();
         } else if (a == "--once") once = true;
+        else if (a == "--private-socket") private_socket = true;
         else if (a == "--dead-drop") drop = true;
         else if (a == "--verbose") opt.verbose = true;
         else usage();
     }
     if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
 
+    if (private_socket) {
+        sockaddr_storage peer{};
+        socklen_t n = sizeof(peer);
+        if (drop || resident || !port_file.empty() || port != "0" || host != "127.0.0.1" || opt.mode != "stream" ||
+            getpeername(STDIN_FILENO, (sockaddr *) &peer, &n) != 0 || peer.ss_family != AF_UNIX ||
+            !set_nonblocking(STDIN_FILENO)) usage();
+        once = true;
+    }
     if (resident) {
         if (window.path.empty() || once || drop) usage();
         if (const char * count = std::getenv("DPW_RESIDENT_LEASES")) {
@@ -2770,52 +2782,55 @@ int main(int argc, char ** argv) {
     (void) use_gpu;
 #endif
 
-    addrinfo hints{}, * res = nullptr;
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
-        fprintf(stderr, "dark-pouw worker: cannot resolve %s:%s\n", host.c_str(), port.c_str());
-#ifdef DPW_HAVE_GPU
-        if (g) gpu_free(g);
-#endif
-        return 1;
-    }
-    const int ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    const int one = 1;
-    if (ls < 0 || setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 || ::bind(ls, res->ai_addr, res->ai_addrlen) != 0 ||
-        ::listen(ls, 64) != 0 || !set_nonblocking(ls)) {
-        fprintf(stderr, "dark-pouw worker: cannot listen on %s:%s (%s)\n", host.c_str(), port.c_str(), strerror(errno));
-        if (ls >= 0) ::close(ls);
-        freeaddrinfo(res);
-#ifdef DPW_HAVE_GPU
-        if (g) gpu_free(g);
-#endif
-        return 1;
-    }
-    freeaddrinfo(res);
-    sockaddr_storage ss{};
-    socklen_t sl = sizeof(ss);
-    getsockname(ls, (sockaddr *) &ss, &sl);
-    char svc[16] = {};
-    getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
-    const std::string pk_hex = hex_encode(id->pubkey.data(), id->pubkey.size());
-    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream device requested=%d, verify_twice %d, y_ring %zu per session in %zu MiB, worker_pubkey=%s, listening on %s:%s\n",
-            backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? 1 : 0,
-            opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, opt.y_ring_budget_mb, pk_hex.c_str(), host.c_str(), svc);
-    if (!port_file.empty()) {
-        const std::string tmp = port_file + ".tmp";
-        FILE * f = fopen(tmp.c_str(), "w");
-        if (!f) {
-            ::close(ls);
+    int ls = -1;
+    if (!private_socket) {
+        addrinfo hints{}, * res = nullptr;
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE;
+        if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+            fprintf(stderr, "dark-pouw worker: cannot resolve %s:%s\n", host.c_str(), port.c_str());
 #ifdef DPW_HAVE_GPU
             if (g) gpu_free(g);
 #endif
             return 1;
         }
-        fprintf(f, "%s\n", svc);
-        fclose(f);
-        rename(tmp.c_str(), port_file.c_str());
+        ls = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        const int one = 1;
+        if (ls < 0 || setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0 || ::bind(ls, res->ai_addr, res->ai_addrlen) != 0 ||
+            ::listen(ls, 64) != 0 || !set_nonblocking(ls)) {
+            fprintf(stderr, "dark-pouw worker: cannot listen on %s:%s (%s)\n", host.c_str(), port.c_str(), strerror(errno));
+            if (ls >= 0) ::close(ls);
+            freeaddrinfo(res);
+#ifdef DPW_HAVE_GPU
+            if (g) gpu_free(g);
+#endif
+            return 1;
+        }
+        freeaddrinfo(res);
+        sockaddr_storage ss{};
+        socklen_t sl = sizeof(ss);
+        getsockname(ls, (sockaddr *) &ss, &sl);
+        char svc[16] = {};
+        getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
+        const std::string pk_hex = hex_encode(id->pubkey.data(), id->pubkey.size());
+        fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream device requested=%d, verify_twice %d, y_ring %zu per session in %zu MiB, worker_pubkey=%s, listening on %s:%s\n",
+                backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? 1 : 0,
+                opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, opt.y_ring_budget_mb, pk_hex.c_str(), host.c_str(), svc);
+        if (!port_file.empty()) {
+            const std::string tmp = port_file + ".tmp";
+            FILE * f = fopen(tmp.c_str(), "w");
+            if (!f) {
+                ::close(ls);
+#ifdef DPW_HAVE_GPU
+                if (g) gpu_free(g);
+#endif
+                return 1;
+            }
+            fprintf(f, "%s\n", svc);
+            fclose(f);
+            rename(tmp.c_str(), port_file.c_str());
+        }
     }
 
     dead_drop_store store(opt.verbose);
@@ -2890,7 +2905,10 @@ int main(int argc, char ** argv) {
                 clamp_timeout(io_timeout_ms - elapsed_ms(cp->tx_started_at, now0));
             }
         }
-        if (listening) fds.push_back({ls, POLLIN, 0});
+        if (listening) {
+            if (private_socket) poll_timeout_ms = 0; // already connected
+            else fds.push_back({ls, POLLIN, 0});
+        }
 
         const int ready = ::poll(fds.data(), (nfds_t) fds.size(), poll_timeout_ms);
         if (ready < 0) {
@@ -2973,18 +2991,18 @@ int main(int argc, char ** argv) {
             }
         }
 
-        if (listening && (fds.back().revents & POLLIN)) {
+        if (listening && (private_socket || (fds.back().revents & POLLIN))) {
             for (;;) {
                 const bool can_accept = drop ? (clients.size() < max_clients) : clients.empty();
                 if (!can_accept) break;
-                const int fd = ::accept(ls, nullptr, nullptr);
+                const int fd = private_socket ? STDIN_FILENO : ::accept(ls, nullptr, nullptr);
                 if (fd < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) break;
                     break;
                 }
-                wire_tune_socket(fd);
-                if (!set_nonblocking(fd)) {
+                if (!private_socket) wire_tune_socket(fd);
+                if (!private_socket && !set_nonblocking(fd)) {
                     ::close(fd);
                     continue;
                 }
@@ -3035,7 +3053,7 @@ int main(int argc, char ** argv) {
     for (size_t i = clients.size(); i-- > 0;) {
         close_client(i, "shutdown");
     }
-    ::close(ls);
+    if (ls >= 0) ::close(ls);
     packed_shared.cache.clear();
 #ifdef DPW_HAVE_GPU
     packed_shared.pack_gpu.reset();
