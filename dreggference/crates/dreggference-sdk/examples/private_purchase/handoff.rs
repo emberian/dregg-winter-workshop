@@ -1,17 +1,6 @@
 //! One fixed-order local handoff. No worker-to-worker state transfer.
 use super::*;
 
-// The loopback worker uses the absolute projection group to select the
-// next matrix. Only this adapter translates relative voucher ticks.
-pub(super) fn cursor(mode: &str, tick: u8, terms: Terms) -> u8 {
-    if mode == "suffix" {
-        assert!((1..=3).contains(&terms.max_ticks) && u64::from(tick) <= terms.max_ticks);
-        4 - terms.max_ticks as u8 + tick
-    } else {
-        tick
-    }
-}
-
 pub(super) fn request_tag() -> Result<Option<String>, Box<dyn std::error::Error>> {
     match env::var("DREGG_BUYER_TAG") {
         Err(env::VarError::NotPresent) => Ok(None),

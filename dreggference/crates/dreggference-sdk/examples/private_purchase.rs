@@ -6,6 +6,8 @@
 mod cold;
 #[path = "funded_inference/escrow.rs"]
 mod escrow;
+#[path = "private_purchase/finalize.rs"]
+mod finalize;
 #[path = "private_purchase/handoff.rs"]
 mod handoff;
 #[path = "private_purchase/renew.rs"]
@@ -140,6 +142,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
         .ok_or("expected renew DIR, resident, full, cut, kill, suffix, audit DIR, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if arg == "signer" {
+        return tender::signer();
+    }
+    if arg == "reconcile-final" {
+        return finalize::recover();
+    }
     if arg == "audit" {
         return handoff::audit(Path::new(
             &env::args_os().nth(2).ok_or("expected audit DIR")?,
@@ -238,7 +246,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dir = env::current_dir()?.join(format!("operator-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         fs::write(dir.join("key"), [46u8; 57])?;
-        let (_worker, port) = spawn_worker("resident", &dir, 0)?;
+        let (_worker, port) = spawn_worker("resident", &dir, 0, None)?;
         for i in 1..=3 {
             let start = Instant::now();
             purchase("full", Some((&dir, port)), i)?;
@@ -249,7 +257,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     purchase(&arg, None, 0)
 }
 
-use handoff::{cursor, replacement};
+use handoff::replacement;
 
 fn purchase(
     arg: &str,
@@ -316,6 +324,13 @@ fn purchase(
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let start = Instant::now();
+    let _guard = if managed {
+        let lock = fs::File::open(".")?;
+        lock.try_lock()?;
+        Some(lock)
+    } else {
+        None
+    };
     let mut market = env::var_os("DREGG_MARKET_ROOT")
         .map(|root| LocalMarket::open(Path::new(&root)))
         .transpose()?;
@@ -335,6 +350,12 @@ fn purchase(
     };
     let winner = award.as_ref().map_or(43, tender::Tender::worker);
     let leaf = bank.live_leaf(terms)?;
+    let operator = tender::pin(winner)?;
+    if let Some(pin) = operator {
+        let mut f = fs::File::create_new(dir.join("operator.pin"))?;
+        f.write_all(&pin)?;
+        f.sync_all()?;
+    }
     if let Some(a) = &award {
         a.reserve(&dir, terms, leaf)?;
     }
@@ -416,8 +437,10 @@ fn purchase(
     if let Some((operator, _)) = resident {
         publish(operator, leaf, 0)?;
     } else {
-        publish(&dir, leaf, cursor(arg, 0, terms))?;
-        fs::write(dir.join("key"), [if winner == 45 { 47u8 } else { 46 }; 57])?;
+        publish(&dir, leaf, 0)?;
+        if operator.is_none() {
+            fs::write(dir.join("key"), [if winner == 45 { 47u8 } else { 46 }; 57])?;
+        }
     }
     let outbox = if managed {
         dir.with_file_name("buyer")
@@ -425,10 +448,26 @@ fn purchase(
         dir.with_file_name(format!("buyer-{}-{run}", std::process::id()))
     };
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
-    if shared && matches!(arg, "kill" | "managed") {
+    if shared && (managed || arg == "kill") {
         // Retain the buyer's own opening before service. The successor
         // needs no access to the failed worker's directory.
         cold::provision(&outbox, bank.opening()?, terms)?;
+        if managed {
+            let mut f = fs::File::create_new(outbox.join("claim.pin"))?;
+            f.write_all(&fs::read(dir.join("claim.pin"))?)?;
+            f.sync_all()?;
+            if award.is_some() {
+                let mut saved = fs::File::create_new(outbox.join("award"))?;
+                saved.write_all(&fs::read(dir.join("award"))?)?;
+                saved.sync_all()?;
+            }
+            if let Some(tag) = handoff::request_tag()? {
+                let mut f = fs::File::create_new(outbox.join("request.tag"))?;
+                f.write_all(tag.as_bytes())?;
+                f.sync_all()?;
+            }
+            fs::File::open(&outbox)?.sync_all()?;
+        }
         fs::File::open(env::current_dir()?)?.sync_all()?;
     }
     let expected = if arg == "resume" {
@@ -482,15 +521,7 @@ fn purchase(
         if fs::read(outbox.join("authorized"))? != last {
             return Err("ambiguous buyer and worker checkpoints".into());
         }
-        let mut state = fs::File::create_new("state.tmp")?;
-        state.write_all(&[winner, tick as u8])?;
-        state.write_all(&leaf)?;
-        if let Some(tag) = handoff::request_tag()? {
-            state.write_all(tag.as_bytes())?;
-        }
-        state.sync_all()?;
-        fs::rename("state.tmp", "state")?;
-        fs::File::open(".")?.sync_all()?;
+        finalize::publish_state(winner, tick, leaf)?;
         return Ok(());
     }
     let result = Command::new(env::current_exe()?)
@@ -582,6 +613,7 @@ fn spawn_worker(
     arg: &str,
     dir: &Path,
     prior: u32,
+    lease: Option<Terms>,
 ) -> Result<(Worker, u16), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let mut cmd = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing C++ worker")?);
@@ -591,13 +623,30 @@ fn spawn_worker(
     if arg == "fault" {
         cmd.args(["--inject-fault-call", "54"]);
     }
+    if arg == "suffix" {
+        let ticks = lease.ok_or("missing suffix terms")?.max_ticks;
+        cmd.arg("--pool5-base")
+            .arg(((4 - ticks) * 24).to_string())
+            .arg("--pool5-ticks")
+            .arg(ticks.to_string());
+    }
+    if dir.join("operator.pin").try_exists()? {
+        let id = if lease.ok_or("missing worker terms")?.payee_owner_root == root(45) {
+            45
+        } else {
+            43
+        };
+        cmd.env("DREGG_OPERATOR_ID", id.to_string());
+    } else {
+        cmd.arg("--key-file").arg(dir.join("key"));
+    }
     let mut worker = Worker(
         cmd.arg("--model")
             .arg(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("no model")?)
             .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
             .arg(dir.join(format!("port-{prior}")))
-            .arg("--key-file")
-            .arg(dir.join("key"))
+            .env_remove("DREGG_TENDER_DIR")
+            .env_remove("DPW_ORDER_PIN")
             .arg("--pool5-window")
             .arg(dir.join("credit"))
             .args([
@@ -685,10 +734,17 @@ fn serve(
     let (mut worker, port) = if let Some((_, port)) = resident {
         (None, port)
     } else {
-        let (worker, port) = spawn_worker(arg, dir, prior)?;
+        let (worker, port) = spawn_worker(arg, dir, prior, Some(terms))?;
         (Some(worker), port)
     };
-    let mut child = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?)
+    let mut buyer = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?);
+    buyer
+        .env_remove("DPW_ORDER_PIN")
+        .env_remove("DREGG_TENDER_DIR");
+    if dir.join("operator.pin").try_exists()? {
+        buyer.env("DPW_ORDER_PIN", dir.join("operator.pin"));
+    }
+    let mut child = buyer
         .arg("decode")
         .env("BUYER_OUTBOX", &outbox)
         .env("POOL5_PORT", port.to_string())
@@ -770,7 +826,7 @@ fn serve(
             // payment error or ambiguous checkpoint cannot fund a successor.
             if output.read(&mut wire[..1])? == 0 {
                 let status = child.wait()?;
-                if arg != "managed" || status.code() != Some(74) || i == 1 {
+                if status.code() != Some(74) || i == 1 {
                     return Err(format!("service stopped before tick {i}: {status}").into());
                 }
                 let prior = fs::read(dir.join("earned"))?;
@@ -788,8 +844,9 @@ fn serve(
                 return Err("unexpected voucher sequence".into());
             }
             check_live(dir, bank, terms)?;
+            tender::credit(terms, leaf, &wire, i)?;
             mailbox(dir, terms, bank.scope, &wire, false)?;
-            publish(dir, leaf, cursor(arg, i as u8, terms))?;
+            publish(dir, leaf, i as u8)?;
             input.write_all(&[i as u8])?;
             continue;
         }
@@ -809,7 +866,7 @@ fn serve(
         publish(
             resident.map_or(dir, |(operator, _)| operator),
             leaf,
-            cursor(arg, i as u8, terms),
+            i as u8,
         )?;
         if i == prior + 1 {
             first = Some(wire);
