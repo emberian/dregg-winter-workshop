@@ -1,6 +1,6 @@
 import { concatBytes, randomBytes } from "../encoding";
 import pins from "../flows/service-pins.json";
-import { report, serviceSite } from "../inference-offer";
+import { offerPath, report, serviceSite, type ServicePins } from "../inference-offer";
 
 const chunkSize = 65536;
 const timeout = () => new Error("The encrypted worker did not respond in time.");
@@ -21,10 +21,11 @@ function delay(ms: number, signal: AbortSignal) {
 }
 
 // Never use a user-supplied API override or a URL from an offer for paid work.
-export async function waitForOffer(continuing: boolean, signal: AbortSignal) {
-  const deadline = Date.now() + 600_000;
+export async function waitForOffer(continuing: boolean, signal: AbortSignal, service: ServicePins = pins) {
+  const minutes = "chain_id" in service ? 15 : 10;
+  const deadline = Date.now() + minutes * 60_000;
   do {
-    const response = await fetch(serviceSite + "/v1/inference/offer", {
+    const response = await fetch(serviceSite + offerPath(service), {
       cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "no-referrer",
       signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
     });
@@ -43,14 +44,14 @@ export async function waitForOffer(continuing: boolean, signal: AbortSignal) {
       length += value.length;
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
-    const status = report(data);
+    const status = report(data, service);
     if (Date.now() >= deadline) break;
     if (status.offer) return status.offer;
     if (!continuing || !["busy", "settlement_pending", "sponsor_waiting", "offline"].includes(status.state))
       throw new Error(status.detail);
     await delay(5000, signal);
   } while (Date.now() < deadline);
-  throw new Error("No new worker lease became available within ten minutes.");
+  throw new Error("No new worker lease became available within " + minutes + " minutes.");
 }
 
 // DPW is a byte stream. Control is a sequence of individual binary replies.
@@ -63,9 +64,9 @@ class Channel {
   private opening?: (reason: Error) => void;
   private buffered = 0;
 
-  constructor(private readonly lane: "control" | "compute", private readonly signal: AbortSignal) {
+  constructor(endpoint: string, private readonly lane: "control" | "compute", private readonly signal: AbortSignal) {
     signal.throwIfAborted();
-    this.socket = new WebSocket(pins.endpoint + "/" + lane);
+    this.socket = new WebSocket(endpoint + "/" + lane);
     this.socket.binaryType = "arraybuffer";
     this.socket.onclose = this.socket.onerror = () => this.close();
     this.socket.onmessage = ({ data }) => {
@@ -178,9 +179,9 @@ export class LeaseLink {
   bytesIn = 0;
   bytesOut = 0;
 
-  constructor(private readonly count: number, signal: AbortSignal) {
+  constructor(private readonly count: number, signal: AbortSignal, private readonly endpoint = pins.endpoint) {
     this.signal = AbortSignal.any([signal, AbortSignal.timeout(660_000)]);
-    this.control = new Channel("control", this.signal);
+    this.control = new Channel(this.endpoint, "control", this.signal);
   }
 
   async admit(grant: Uint8Array) {
@@ -190,7 +191,7 @@ export class LeaseLink {
 
   async open() {
     if (this.compute) throw new Error("The lease already has a worker connection.");
-    this.compute = new Channel("compute", this.signal);
+    this.compute = new Channel(this.endpoint, "compute", this.signal);
     await this.compute.open();
   }
 

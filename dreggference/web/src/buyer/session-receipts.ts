@@ -41,10 +41,10 @@ function inspect(bytes: Uint8Array, channel: string, sequence: number, service: 
 // stay inside the authenticated private store.
 export async function saveGroup(
   storage: PaymentStorage, orderId: string, offset: number, tick: number, channel: string,
-  receipts: Uint8Array[], voucher: Uint8Array, record?: Uint8Array, pin?: Uint8Array,
+  receipts: Uint8Array[], voucher: Uint8Array, record?: Uint8Array, pin?: Uint8Array, service: WorkerKeys = pins,
 ) {
   if (receipts.length !== group) throw new Error("Missing projection receipts.");
-  receipts.forEach((bytes, i) => inspect(bytes, channel, (tick - 1) * group + i + 1));
+  receipts.forEach((bytes, i) => inspect(bytes, channel, (tick - 1) * group + i + 1, service));
   const data = concatBytes(...receipts, voucher, ...(record && pin ? [pin, record] : []));
   try {
     await storage.write(groupId(orderId, offset * 4 + tick - 1), data, true);
@@ -66,7 +66,10 @@ export function publicReceipt(order: BuyerOrder) {
     worker_ed448_pk, worker_mldsa44_hash } = order.service;
   return {
     kind: "DreggFi/Bonsai2B/Order/v1", network, pool, model, model_sha256, worker_owner, unit_price,
-    worker_ed448_pk, worker_mldsa44_hash, ticks_per_token, tokens: order.tokens, maxLamports: order.maxLamports,
+    worker_ed448_pk, worker_mldsa44_hash, ticks_per_token, tokens: order.tokens,
+    ...("chain_id" in order.service
+      ? { chain_id: order.service.chain_id, worker: order.service.worker, maxWei: order.maxWei }
+      : { maxLamports: order.maxLamports }),
     verifiedTokens: order.result ? order.result.tokens.length - 1 : 0,
     leases: order.leases.map(({ offset, count, signature, authorized, acknowledged, dpwBytesIn, dpwBytesOut }) =>
       ({ offset, count, signature, authorized, acknowledged, projections: group * authorized, dpwBytesIn, dpwBytesOut })),

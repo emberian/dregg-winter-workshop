@@ -2,7 +2,9 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58ToBytes, bytesToHex as hex, concatBytes, readU64le, textBytes, utf8 } from "../encoding";
 import pins from "../flows/service-pins.json";
-import { leaseTokens, offerCurrent, orderLimit, serviceSite, tokenPrice } from "../inference-offer";
+import { offerCurrent, orderLimit, serviceSite, tokenPrice, type ServicePins } from "../inference-offer";
+import { ethPayment, type EthPayer } from "./eth-payment";
+import { ethDeployment } from "./eth-pins";
 import type { PaymentStorage } from "./payment-storage";
 import type { BuyerHandlers, BuyerResult, BuyerRuntime } from "./runtime";
 import { saveGroup } from "./session-receipts";
@@ -23,9 +25,10 @@ type Lease = {
 export type BuyerOrder = {
   orderId: string;
   created: number;
-  service: typeof pins;
+  service: ServicePins;
   tokens: number;
-  maxLamports: number;
+  maxLamports?: number;
+  maxWei?: string;
   phase: "waiting" | "funding" | "admitting" | "computing" | "complete" | "stopped";
   leases: Lease[];
   result?: Pick<BuyerResult, "tokens" | "text">;
@@ -40,23 +43,21 @@ type Request = {
   runtime: Pick<BuyerRuntime, "buy" | "dispose">;
   prompt: string;
   tokens: number;
-  maxLamports: number;
-  fund: FundLease;
   storage: PaymentStorage;
   signal: AbortSignal;
   onProgress: (order: BuyerOrder) => void;
-};
+} & ({ maxLamports: number; fund: FundLease } | { maxWei: bigint; payer: EthPayer });
 
 const orderPrefix = "session.order.";
 
-export async function listOrders(storage: PaymentStorage) {
+export async function listOrders(storage: PaymentStorage, ethereum?: boolean) {
   const orders: BuyerOrder[] = [];
   for (const key of await storage.keys(orderPrefix)) {
     const data = await storage.read(key);
     if (!data) throw new Error("Saved order unavailable.");
     const order: BuyerOrder = JSON.parse(utf8(data));
     if (key !== orderPrefix + order.orderId) throw new Error("Mismatched order.");
-    orders.push(order);
+    if (ethereum === undefined || ("chain_id" in order.service) === ethereum) orders.push(order);
   }
   return orders.sort((a, b) => b.created - a.created);
 }
@@ -67,9 +68,10 @@ function hash(tag: string, ...parts: Uint8Array[]) {
 
 // Payment checks the live opening. Bind the two handoffs here, before any
 // grant leaves this browser, and check each voucher against those terms.
-function checkLease({ grant, prefix, signature }: Funded, count: number) {
+function checkLease({ grant, prefix, signature }: Funded, count: number, service: ServicePins) {
   if (grant.length > 16384 || prefix.length !== 224 || signature.length > 88 ||
-      base58ToBytes(signature).length !== 64) throw new Error("Incomplete funding receipt.");
+      ("chain_id" in service ? !/^0x[0-9a-f]{64}$/.test(signature) : base58ToBytes(signature).length !== 64))
+    throw new Error("Incomplete funding receipt.");
   const ticks = count * 4;
   const word = (offset: number) => hex(prefix.subarray(offset, offset + 32));
   const n = (offset: number) => readU64le(prefix.subarray(offset, offset + 8));
@@ -84,13 +86,17 @@ function checkLease({ grant, prefix, signature }: Funded, count: number) {
     throw new Error("Cannot read the private worker grant.");
   }
   const r = data?.request;
-  if (r?.version !== 1 || r.asset !== pins.asset ||
-      r.scope !== scope || r.commitment !== channel || data.opening?.commitment !== channel ||
-      r.payee_owner_root !== pins.worker_owner || word(96) !== pins.worker_owner ||
-      r.payer_refund_owner_root !== word(128) || word(128) === pins.worker_owner || r.pay_root !== root ||
-      n(192) !== BigInt(ticks) || n(200) !== 1n || r.max_ticks !== String(ticks) ||
+  const mismatch = "chain_id" in service
+    ? data?.version !== 1 || data.network !== service.network || data.escrow !== service.pool ||
+      data.channel !== "0x" + channel || !/^0x[0-9a-f]{64}$/.test(data.admissionSecret) ||
+      word(128) !== scope || expiry - n(216) < 3600n
+    : r?.version !== 1 || r.asset !== service.asset || r.scope !== scope || r.commitment !== channel ||
+      data.opening?.commitment !== channel || r.payee_owner_root !== service.worker_owner ||
+      r.payer_refund_owner_root !== word(128) || r.pay_root !== root || r.max_ticks !== String(ticks) ||
       r.amount !== String(ticks) || r.unit_price !== "1" || r.expiry_slot !== String(expiry) ||
-      expiry - n(216) < 8000n || [0, 32, 64, 128, 160].some(i => word(i) === "0".repeat(64)))
+      expiry - n(216) < 8000n;
+  if (mismatch || word(96) !== service.worker_owner || word(128) === service.worker_owner ||
+      n(192) !== BigInt(ticks) || n(200) !== 1n || [0, 32, 64, 128, 160].some(i => word(i) === "0".repeat(64)))
     throw new Error("The deposit and worker lease disagree.");
   const domain = hash("DRGPWDOM/1", prefix.subarray(192, 216), prefix.subarray(96, 160));
   let check = prefix.subarray(0, 32);
@@ -125,29 +131,34 @@ function checkResult(result: BuyerResult, order: BuyerOrder, channel: string, pa
 }
 
 export async function buy(request: Request) {
-  const { tokens, maxLamports, prompt, signal } = request;
+  const { tokens, prompt, signal } = request;
   signal.throwIfAborted();
-  if (location.origin !== serviceSite || pins.endpoint !== "wss://fi-demo.dregg.pro/bonsai" ||
-      tokenPrice !== 4 || pins.ticks_per_token !== 4 || leaseTokens !== 4 || pins.unit_price !== "1")
+  const service = "maxWei" in request ? ethDeployment?.service : pins;
+  if (location.origin !== serviceSite || !service || service.ticks_per_token !== 4 || service.max_ticks !== 16 ||
+      (!("chain_id" in service) && (service.endpoint !== "wss://fi-demo.dregg.pro/bonsai" || service.unit_price !== "1")))
     throw new Error("Use the installed buyer on the pinned service site.");
   if (!Number.isInteger(tokens) || tokens < 1 || tokens > orderLimit ||
-      !Number.isSafeInteger(maxLamports) || tokens * tokenPrice > maxLamports)
+      ("maxWei" in request ? typeof request.maxWei !== "bigint" || BigInt(tokens * 4) * BigInt(service.unit_price) > request.maxWei
+        : !Number.isSafeInteger(request.maxLamports) || tokens * tokenPrice > request.maxLamports))
     throw new Error("This order exceeds the token or service limit.");
   if (!prompt || textBytes(prompt).length > 16384) throw new Error("Expected 1–16384 prompt bytes.");
   return navigator.locks.request("DreggFi/Bonsai/Devnet", { ifAvailable: true }, async lock => {
     if (!lock) throw new Error("A purchase is already in progress in another tab.");
-    return run(request);
+    return run(request, service);
   });
 }
 
-async function run({ tokens, maxLamports, runtime, prompt, storage, signal: cancel, fund, onProgress }: Request) {
+async function run(request: Request, service: ServicePins) {
+  const { tokens, runtime, prompt, storage, signal: cancel, onProgress } = request;
   // A Worker can exit while a funding callback is awaiting the wallet.
   // An eventual resolution must not open sockets or release another tick.
   const lifetime = new AbortController();
   const signal = AbortSignal.any([cancel, lifetime.signal]);
   const orderId = crypto.randomUUID();
   const order: BuyerOrder = {
-    orderId, created: Date.now(), service: { ...pins }, tokens, maxLamports, phase: "waiting", leases: [],
+    orderId, created: Date.now(), service: { ...service }, tokens,
+    ...("maxWei" in request ? { maxWei: String(request.maxWei) } : { maxLamports: request.maxLamports }),
+    phase: "waiting", leases: [],
   };
   let offset = 0;
   let previous = "0".repeat(64);
@@ -176,8 +187,8 @@ async function run({ tokens, maxLamports, runtime, prompt, storage, signal: canc
     async lease() {
       if (active || offset >= tokens || order.phase !== "waiting")
         throw new Error("Unexpected lease request.");
-      const count = Math.min(leaseTokens, tokens - offset);
-      const offer = await waitForOffer(offset > 0, signal);
+      const count = Math.min(service.max_ticks / service.ticks_per_token, tokens - offset);
+      const offer = await waitForOffer(offset > 0, signal, service);
       signal.throwIfAborted();
       const lease: Lease = {
         offset, count, signature: "", channel: "", authorized: 0, acknowledged: 0, dpwBytesIn: 0, dpwBytesOut: 0,
@@ -185,15 +196,22 @@ async function run({ tokens, maxLamports, runtime, prompt, storage, signal: canc
       order.leases.push(lease);
       await save("funding");
       if (!offerCurrent(offer)) throw new Error("The offer expired before funding.");
+      const fund = "maxWei" in request
+        ? ethPayment(request.payer, storage, () => offerCurrent(offer), async hash => {
+            signal.throwIfAborted();
+            lease.signature = hash;
+            await save("funding");
+          })
+        : request.fund;
       const funded = await fund({ orderId, offset, count, signal });
       try {
         signal.throwIfAborted();
-        const terms = checkLease(funded, count);
+        const terms = checkLease(funded, count, service);
         if (order.leases.some(l => l.channel === terms.channel)) throw new Error("Repeated reservation.");
         lease.signature = terms.signature;
         lease.channel = terms.channel;
         await save("admitting");
-        const link = new LeaseLink(count, signal);
+        const link = new LeaseLink(count, signal, service.endpoint);
         active = { link, lease, terms };
         await link.admit(funded.grant);
         await save("computing");
@@ -218,7 +236,7 @@ async function run({ tokens, maxLamports, runtime, prompt, storage, signal: canc
           previous = checkResult(result, order, lease.channel, offset + tick / 4, previous);
           order.result = { tokens: result.tokens, text: result.text };
         }
-        await saveGroup(storage, orderId, offset, tick, lease.channel, receipts, voucher, result?.record, result?.pin);
+        await saveGroup(storage, orderId, offset, tick, lease.channel, receipts, voucher, result?.record, result?.pin, service);
         signal.throwIfAborted();
         lease.dpwBytesIn = link.bytesIn;
         lease.dpwBytesOut = link.bytesOut;
@@ -247,7 +265,7 @@ async function run({ tokens, maxLamports, runtime, prompt, storage, signal: canc
   cancel.addEventListener("abort", stop, { once: true });
   try {
     const result = await runtime.buy(prompt, tokens, {
-      ed448: pins.worker_ed448_pk, mldsa44: pins.worker_mldsa44_hash,
+      ed448: service.worker_ed448_pk, mldsa44: service.worker_mldsa44_hash,
     }, handlers);
     if (offset !== tokens || !order.result || result.text !== order.result.text ||
         JSON.stringify(result.tokens) !== JSON.stringify(order.result.tokens))

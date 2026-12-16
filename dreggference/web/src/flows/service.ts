@@ -4,6 +4,7 @@ import {
 } from "../inference-offer";
 import pins from "./service-pins.json";
 import type { mountBuyer } from "../buyer/console";
+import { mountEthService } from "../buyer/eth-service";
 
 const repository = "https://github.com/emberian/dregg-winter-workshop";
 const guide = repository + "/blob/main/docs/notes/buy-confidential.md";
@@ -133,13 +134,14 @@ function terms() {
   </section>`;
 }
 
-export function mountService(root: HTMLElement) {
+export function mountService(root: HTMLElement, network: "solana" | "ethereum" = "solana") {
+  if (network === "ethereum") return mountEthService(root, weights);
   const live = !("DREGG_FILES" in window) && location.origin === site;
   root.classList.add("compute");
   root.innerHTML = `
     <div class="cp-head">
       <div><h1>Confidential inference</h1>
-        <p class="cp-compact">Ternary Bonsai 2B · Solana Devnet</p>
+        <p>Ternary Bonsai 2B · Solana Devnet · <a href="#buy/ethereum">Use Ethereum</a></p>
       </div>
       <div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>

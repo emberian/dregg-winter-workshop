@@ -1,5 +1,7 @@
 // Run from web/ with a local isolated operator (including synthetic bank):
 // node scripts/buyer-session-check.mjs 47926 model.gguf [tokens] [new-bank-file]
+// For a local Ethereum worker, set BUYER_ANVIL_PORT to your loopback Anvil
+// port. Uses real escrow on chain 31337 instead of the simulated bank.
 // Set BUYER_WEBGPU=1 for local WebGPU preparation instead of WASM CPU.
 // The test accepts only an alternate identity on loopback. Chrome routes
 // the pinned site to a disposable local TLS server. No real transactions.
@@ -12,6 +14,7 @@ import { connect } from "node:net";
 import { resolve } from "node:path";
 import { build } from "esbuild";
 import { createServer as vite } from "vite";
+import { anvilFixture } from "./buyer-eth-fixture.mjs";
 import { simulatePayment } from "./buyer-payment-fixture.mjs";
 
 const require = createRequire(import.meta.url);
@@ -32,7 +35,14 @@ async function offer() {
 const alt = { ...pins };
 const status = await offer();
 assert.equal(status.status, "ready");
+const ethereum = !!process.env.BUYER_ANVIL_PORT;
+const service = { ...status };
+for (const name of ["observed_unix_s", "checked_unix_s", "status", "available"]) delete service[name];
+const anvil = ethereum ? await anvilFixture(Number(process.env.BUYER_ANVIL_PORT), service) : undefined;
+const path = ethereum ? "/eth/bonsai" : "/bonsai";
+const sockets = [path + "/control", path + "/compute"];
 for (const field of ["worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"]) {
+  if (ethereum && field === "worker_owner") continue;
   assert.notEqual(status[field], pins[field]);
   assert.equal(status[field].length, pins[field].length);
   alt[field] = status[field];
@@ -46,6 +56,8 @@ const main = await build({
       import { BuyerRuntime, compileBuyer } from "./runtime";
       import { paymentStorage } from "./payment-storage";
       import * as session from "./session";
+      import { connectEth, ethStatus } from "./eth-payment";
+      Object.assign(window, { connectEth, ethStatus });
       Object.assign(window, { session, paymentStorage, BuyerRuntime, compileBuyer });
     `,
     resolveDir: resolve("src/buyer"),
@@ -53,7 +65,9 @@ const main = await build({
   plugins: [{
     name: "isolated-worker",
     setup(builder) {
-      builder.onLoad({ filter: /service-pins\.json$/ }, () => ({ contents: JSON.stringify(alt), loader: "json" }));
+      if (anvil) builder.onLoad({ filter: /eth-service-pins\.json$/ },
+        () => ({ contents: JSON.stringify(anvil.deployment), loader: "json" }));
+      builder.onLoad({ filter: /\/service-pins\.json$/ }, () => ({ contents: JSON.stringify(alt), loader: "json" }));
     },
   }],
 });
@@ -74,7 +88,7 @@ const { cert, key, pin } = buyerTestOrigin();
 
 const tls = createServer({ key, cert }, async (req, res) => {
   const path = new URL(req.url, origin).pathname;
-  const route = path === "/v1/inference/offer" ? ["application/json", JSON.stringify(await offer())] : routes[path];
+  const route = path === (ethereum ? "/v1/eth/inference/offer" : "/v1/inference/offer") ? ["application/json", JSON.stringify(await offer())] : routes[path];
   if (!route) return res.writeHead(404).end();
   res.writeHead(200, {
     "Content-Type": route[0], "Cross-Origin-Opener-Policy": "same-origin",
@@ -84,7 +98,7 @@ const tls = createServer({ key, cert }, async (req, res) => {
 
 const connections = [];
 tls.on("upgrade", (req, socket, head) => {
-  if (req.headers.origin !== origin || !["/bonsai/control", "/bonsai/compute"].includes(req.url))
+  if (req.headers.origin !== origin || !sockets.includes(req.url))
     return socket.destroy();
   connections.push(req.url);
   const relay = connect(port, "127.0.0.1", () => {
@@ -119,9 +133,13 @@ try {
     funded += count;
     return { grant: Array.from(grant), prefix: Array.from(prefix), signature };
   });
+  if (anvil) {
+    await page.exposeFunction("anvilRequest", anvil.request);
+    await page.addInitScript(() => { window.ethereum = { request: args => window.anvilRequest(args) }; });
+  }
   await page.goto(origin);
   await page.setInputFiles("input", gguf);
-  await page.evaluate(async ({ tokens, webgpu }) => {
+  await page.evaluate(async ({ tokens, webgpu, unit }) => {
     const storage = await paymentStorage(new Uint8Array(32).fill(12));
     const model = document.querySelector("input").files[0];
     const prompt = "The capital of France is";
@@ -139,11 +157,12 @@ try {
       if (backend !== (webgpu ? "webgpu" : "cpu")) throw Error("Unexpected preparation backend.");
       console.log("Prepared", backend);
       await session.buy({
-        storage, runtime, prompt, tokens, maxLamports: tokens * 4, signal: new AbortController().signal,
-        fund: async ({ offset, count }) => {
+        storage, runtime, prompt, tokens, signal: new AbortController().signal,
+        ...(unit ? { maxWei: BigInt(unit) * BigInt(tokens * 4), payer: await connectEth() } : {
+        maxLamports: tokens * 4, fund: async ({ offset, count }) => {
           const { grant, prefix, signature } = await reserve(offset, count);
           return { grant: Uint8Array.from(grant), prefix: Uint8Array.from(prefix), signature };
-        },
+        } }),
         onProgress(order) {
           const l = order.leases.at(-1);
           console.log(order.phase, l?.authorized ?? 0, l?.acknowledged ?? 0, l?.dpwBytesIn ?? 0);
@@ -152,12 +171,21 @@ try {
     } finally {
       runtime.dispose();
     }
-  }, { tokens, webgpu });
+  }, { tokens, webgpu, unit: anvil?.deployment.service.unit_price });
   await page.reload();
-  const result = await page.evaluate(async tokens => {
+  const result = await page.evaluate(async ({ tokens, ethereum }) => {
     const storage = await paymentStorage(new Uint8Array(32).fill(12));
-    const [order] = await session.listOrders(storage);
+    const [order] = await session.listOrders(storage, ethereum);
     const summary = session.publicReceipt(order);
+    if (ethereum) {
+      if (summary.maxWei !== String(BigInt(summary.unit_price) * BigInt(tokens * 4)) || "maxLamports" in summary)
+        throw Error("Invalid Ethereum price.");
+      for (const lease of order.leases) {
+        const status = await ethStatus(storage, order.orderId, lease.offset, new AbortController().signal);
+        if (status.tx !== lease.signature || status.channel !== "0x" + lease.channel ||
+            status.lease.maxTicks !== lease.count * 4) throw Error("Mismatched escrow.");
+      }
+    }
     const evidence = await session.signedReceipt(storage, order);
     if (evidence.receipts.length !== 96 * tokens || evidence.result || order.phase !== "complete")
       throw Error("Incomplete saved order.");
@@ -176,13 +204,16 @@ try {
       if (!rejected) throw Error("Accepted a corrupted receipt.");
     }
     return { count: summary.verifiedTokens, tokens: order.result.tokens, text: order.result.text };
-  }, tokens);
+  }, { tokens, ethereum });
   assert.equal(result.count, tokens);
   assert.equal(result.tokens.length, tokens + 1);
   // Fixed prompt and pinned model, independently replayed by the native buyer.
   assert.deepEqual(result.tokens.slice(0, 3), [11751, 13, 198].slice(0, tokens + 1));
-  assert.equal(funded, tokens);
-  assert.deepEqual(connections, Array(Math.ceil(tokens / 4)).fill(["/bonsai/control", "/bonsai/compute"]).flat());
+  if (anvil) {
+    assert.equal(anvil.sends.length, Math.ceil(tokens / 4));
+    assert.equal(anvil.sends.reduce((sum, tx) => sum + BigInt(tx.value), 0n), BigInt(tokens * 4) * BigInt(service.unit_price));
+  } else assert.equal(funded, tokens);
+  assert.deepEqual(connections, Array(Math.ceil(tokens / 4)).fill(sockets).flat());
   console.log("Browser purchase, reload and signed projection checks passed", result);
 } finally {
   await browser?.close();
