@@ -6,6 +6,14 @@ change, and can the contributor get paid once? We have exercised those
 operations separately. The next work is to connect them without replaying
 every dependency or delegating the receiver's choice of authority.
 
+## Integrated results
+
+The [swarm integration](proof-swarm.md) measures a two-key SDW1 receipt,
+the two-stage fold on real openings, whole call receipts, the expanded
+compiler census and its limits. The original census below is retained
+as the baseline. The leading acceptance test is a join of prior joins
+with no access to their input receipts.
+
 ## Forelog
 
 **Ranked work for the proof lane.** The first two fronts can proceed
@@ -14,7 +22,7 @@ a saving in one stage cannot conceal a more expensive total result.
 
 | Priority | Work | Decisive experiment |
 |---|---|---|
-| 1 | Compile real SemVM computations | Price and lower Arena reads, calls, carries and return bindings. Start with the HOL memo and step regions, the Lean substitution region and the reflected upgrade. Require a full invocation and altered-reply refusal. |
+| 1 | Compile real SemVM computations | Combine [calls](ivc-calls.md) and [allocation](ivc-arena.md) in program order. Target the HOL memo and step regions, the Lean substitution region and the reflected upgrade. Require a full invocation and altered-reply refusal. |
 | 1 | Close the recursive join | [SDG2](wrap-shapes.md) is terminal. Compare a two-input wrap and direct self-recursion. Supply only two previous join proofs to a fresh prover, remove the original SSP1 files and verify descendants of both valid and invalid joins. |
 | 2 | Let the computation choose the certificate | On the same exported theorem, compare application spines, rewrite endpoints, shared substitutions, a direct bundle and pre-existing sealed imports. Measure producer memory and cold and warm consumer cost. Search must preserve the exact requested theorem and assumptions. |
 | 2 | Prove what actually runs | Derive the local semantics of the emitted entry, heap reads, status and account hashes. Connect the Rust lowering, packed selector equations, proof codec and Fiat–Shamir transcript to the Lean statements. Exercise valid siblings and broken ancestry. |
@@ -22,7 +30,7 @@ a saving in one stage cannot conceal a more expensive total result.
 | 3 | Make a proofbody upgrade survive independent controllers | Replace an assumption with a proved export, propagate only affected dependencies, and let two Lairs evaluate an upgrade with different policies. Recover a signed publication across loss of the Lair and portal themselves. |
 | 3 | Connect proof cost to delivery and recovery | Have the original contributor exit. Recover the exact objects needed to link again, verify independently and claim one award. Compare the bill for retransmission, retention and settlement, including the recipient's exit. |
 
-### What changed the ranking
+### Original census before wiring and scheduling changes
 
 The [region census](../../panzk/crates/panzk-zkvm/examples/endpoint_census.rs)
 decodes every tracked SemVM book, measures raw dimensions, compiles a

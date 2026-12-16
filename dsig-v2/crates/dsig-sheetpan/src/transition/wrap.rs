@@ -1,0 +1,78 @@
+//! SDW1 freezes the two-stage PCS input to a future recursive verifier.
+//! The native verifier authenticates both canopies before returning the
+//! public query replay. No existing recursive circuit admits this format.
+use super::*;
+use crate::circuit_layout::CANOPY_LEAVES;
+use dsig_binfield::{BinDigest, merkle::bin_canopy_root, pcs::BinPcsParams};
+
+pub(super) const LABEL: &[u8] = b"dsig-sheetpan/wrap-input/v1";
+pub(super) const MAGIC: &[u8; 4] = b"SDW1";
+type Trees = [Vec<BinDigest>; 2];
+
+pub fn params() -> Result<BinPcsParams, StepError> {
+    BinPcsParams::new_with_schedule(29, 3, vec![7, 4], 12, BinTarget::Classical128, 20)
+        .map_err(|_| StepError::Codec)
+}
+
+pub struct Replay {
+    pub opening: SlabOpening,
+    pub canopies: Trees,
+    pub folds: Vec<(BinExt, BinExt)>,
+    pub raw_queries: Vec<u64>,
+}
+
+pub(super) fn read(r: &mut Reader<'_>, op: &SlabOpening) -> Result<Trees, StepError> {
+    let mut next = || r.digests(CANOPY_LEAVES).ok_or(StepError::Codec);
+    let trees = [next()?, next()?];
+    let [inner] = op.pcs.inner_roots.as_slice() else {
+        return Err(StepError::Codec);
+    };
+    if op.batch.is_some()
+        || bin_canopy_root(0, 19, &trees[0]) != Some(op.commitment.root)
+        || bin_canopy_root(1, 15, &trees[1]) != Some(*inner)
+    {
+        return Err(StepError::Verifier("invalid wrap opening or canopy".into()));
+    }
+    Ok(trees)
+}
+
+pub(super) fn replay(
+    mut t: BinTranscript,
+    mut end: BinTranscript,
+    opening: SlabOpening,
+    canopies: Trees,
+) -> Result<Replay, StepError> {
+    let p = &opening.pcs;
+    t.align();
+    t.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
+    t.challenge_ext();
+    t.challenge_ext();
+    let mut folds = Vec::new();
+    for (i, m) in p.sumcheck.iter().enumerate() {
+        if i == 11 {
+            t.absorb_ext(b"binpcs/final", &p.final_coeffs);
+        }
+        t.absorb_ext(b"binpcs/sumcheck", m);
+        if i < 11 {
+            t.absorb_ext(b"binpcs/fold_terms", &p.fold_terms[i]);
+            folds.push((t.challenge_ext(), t.challenge_ext()));
+            if i == 6 {
+                t.absorb_digest(b"binpcs/inner_root", &p.inner_roots[0]);
+            }
+        } else {
+            t.challenge_ext();
+        }
+    }
+    t.absorb_word(b"binpcs/pow", p.pow_nonce);
+    t.draw_word();
+    let raw_queries = (0..params()?.queries).map(|_| t.draw_word()).collect();
+    if t.challenge_ext() != end.challenge_ext() {
+        return Err(StepError::Verifier("wrap replay mismatch".into()));
+    }
+    Ok(Replay {
+        opening,
+        canopies,
+        folds,
+        raw_queries,
+    })
+}
