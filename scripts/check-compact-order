@@ -283,22 +283,54 @@ def run(base, mode):
                     collect(worker, leaf, tick, reject=True, key="alternate")
             collect(worker, leaf, 2, reject=True)
             collect("45" if worker == "43" else "43", leaf, tick, reject=True)
+        def restart_seat(worker, label, expected):
+            # Signer owns the active pointer. An operator crash cannot free
+            # the seat. A verified terminal must free it even after restart.
+            slots = next(s for _, w, s in ROLES if worker == w)
+            tmp = base / (worker + label + ".pin")
+            with tmp.open("xb") as out, (base / (worker + ".log")).open("ab") as log:
+                proc = sp.Popen([env["PRIVATE_PURCHASE"], "signer", worker, base / worker,
+                                 base / (worker + label + ".sock"), slots],
+                                env=signer_env, stdin=sp.DEVNULL, stdout=out, stderr=log)
+            try:
+                ready(proc, tmp, 89)
+                require(tmp.read_bytes() == (public / (worker + ".pin")).read_bytes(),
+                        "signer identity changed on restart")
+                require((base / worker / "seat").read_bytes() == expected,
+                        "wrong capacity on restart: " + label)
+            finally:
+                stop(proc)
+
         receipts = {}
         for job in (jobs if finish else reversed(jobs)):
             prior = history(ledger)
+            seat = (base / job[0] / "seat").read_bytes()
+            release = base / job[0] / job[1] / "released"
+            partial = job[2] == 1
+            vacant = b"DRGSEAT1" + bytes(65)
+            if partial:
+                require(seat[8:40].hex() == job[1] and not release.exists(),
+                        "partial credit alone retired a seat")
+            else:
+                require(seat == vacant and release.is_file(), "complete lease still active")
             collect(*job, interrupt="intent")
+            restart_seat(job[0], "-prepared", seat)
             intent = list((base / job[0] / job[1]).glob("compact-intent-*"))
             require(len(intent) == 1 and intent[0].stat().st_size == 2420, "missing operator intent")
             original = intent[0].read_bytes()
             if not receipts:
                 collect(*job, interrupt="commit")
                 require(len(history(ledger)) == len(prior) + 1, "lost response without commit")
+                restart_seat(job[0], "-unconfirmed", seat)
                 host = start_host(False)
                 require((state / "provider").read_bytes() == provider.read_bytes(), "changed payout pin")
             terminal = collect(*job)
             require(intent[0].read_bytes() == original, "replaced signed intent")
             require(terminal not in prior and history(ledger) == prior + [terminal],
                     "expected exactly one independent payout")
+            if partial:
+                require(release.read_bytes() == seat, "terminal did not retire its exact seat")
+            restart_seat(job[0], "-confirmed", vacant)
             receipts[job] = terminal
         settled = history(ledger)
         require(len(settled) == 4 and settled[:2] == funded, "unexpected order history")

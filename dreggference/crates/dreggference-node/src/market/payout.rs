@@ -518,6 +518,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     if encrypted || cmd == "--compact-payout" {
         let terminal = compact::collect(&job, &paid, leaf, expected, call)?;
+        if encrypted {
+            paid.retire_paid_seat()?;
+        }
         return Ok(std::io::stdout().lock().write_all(&terminal)?);
     }
     for _ in 0..3 {

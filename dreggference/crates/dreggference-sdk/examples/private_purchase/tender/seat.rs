@@ -14,21 +14,9 @@ impl std::fmt::Display for Busy {
 }
 impl std::error::Error for Busy {}
 
-type Record = [u8; 73];
-const MAGIC: &[u8; 8] = b"DRGSEAT1";
-
-fn encode(leaf: Word, digest: Word, compact: bool) -> Record {
-    let mut bytes = [0; 73];
-    bytes[..8].copy_from_slice(MAGIC);
-    bytes[8..40].copy_from_slice(&leaf);
-    bytes[40..72].copy_from_slice(&digest);
-    bytes[72] = u8::from(compact);
-    bytes
-}
-
-fn vacant() -> Record {
-    encode([0; 32], [0; 32], false)
-}
+#[path = "seat_record.rs"]
+mod wire;
+use wire::{encode, for_hold as record, vacant, Record, MAGIC};
 
 fn state(dir: &Path) -> Result<Record> {
     let bytes: Record = exact(&dir.join("seat"), true)?;
@@ -84,11 +72,6 @@ pub(super) fn open(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn record(hold: &ReservationRequest, compact: bool) -> Result<Record> {
-    let digest = hold.plan.reservation_digest(0, &hold.reservation(), NOW)?;
-    Ok(encode(hold.leaf, digest, compact))
 }
 
 pub(super) fn acquire(

@@ -72,8 +72,12 @@ worker launch from consuming one leaf twice.
 
 A partial lease, lost opening or pre-activation crash may leave a seat
 occupied. A local timeout, stale host response or saved pre-submit
-withdrawal intent cannot establish closure. A separate authenticated
-terminal path is needed to free partial leases safely. There is no
+withdrawal intent cannot establish closure. After the [compact exit](compute-host-compact.md) verifies a terminal
+for the original signed intent, the wallet writes a release record while
+holding the signer lock. The next signer restart opens the slot only if
+that record matches its exact active reservation. A stale wallet retry
+cannot clear a different holder. The test restarts both signers after
+intent, after an ambiguous host commit and after a verified response. There is no
 automatic migration of legacy active holds or protection from rollback
 of the operator's entire trusted directory. Reclamation and multi-seat
 scheduling remain open.
