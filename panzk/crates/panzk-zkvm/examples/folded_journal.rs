@@ -26,7 +26,10 @@ fn program() -> SemVmProgram {
 fn root([a, b, c]: [u64; 3]) -> Root {
     HASH.hash64([0x4452475041590001, a, b, c, 17, 19, 23, 29])
 }
-fn fresh<'a>(key: &'a EndpointIvc<'a>) -> EndpointJournal<'a> {
+fn fresh<'a>(key: &'a EndpointIvc<'a>, projected: bool) -> EndpointJournal<'a> {
+    if projected {
+        return EndpointJournal::projected(key, [7; 32], root([1_000_000, 0, 0])).unwrap();
+    }
     EndpointJournal::segmented(key, [7; 32], root([1_000_000, 0, 0]), PROFILE).unwrap()
 }
 // Independent public arithmetic for the expected checkpoint. Only the
@@ -66,10 +69,11 @@ impl FloorChecker for NoUpgrades {
     }
 }
 fn main() {
-    let action = env::args().nth(1).unwrap();
+    let projected = env::args().nth(1).is_some_and(|s| s == "--project");
+    let action = env::args().nth(if projected { 2 } else { 1 }).unwrap();
     let program = program();
     let key = EndpointIvc::register(&program, &[0, 1], LANES).unwrap();
-    let mut journal = fresh(&key);
+    let mut journal = fresh(&key, projected);
     let (genesis, _) = journal.frontiers().unwrap();
     let mut requests = vec![];
     let mut state = [1_000_000, 0, 0];
@@ -147,6 +151,26 @@ fn main() {
             fs::write("folded", &folded).unwrap();
             println!("folded {} bytes {:?}", folded.len(), start.elapsed());
         }
+        "project" if projected => {
+            let graph = key
+                .segment_join(start_cursor, [LANES as u64; 2], PROFILE)
+                .unwrap();
+            let tip: [u8; 32] = fs::read("tip").unwrap().try_into().unwrap();
+            let tip = core::array::from_fn(|i| {
+                u64::from_le_bytes(tip[i * 8..i * 8 + 8].try_into().unwrap())
+            });
+            let projected = graph.register_projected().unwrap();
+            let packet = projected
+                .prove(tip, &fs::read("folded").unwrap(), [79; 32])
+                .unwrap();
+            fs::write("projected", &packet).unwrap();
+            println!(
+                "projected {} bytes {:?}, public query {} bytes",
+                packet.len(),
+                start.elapsed(),
+                projected.query_bytes()
+            );
+        }
         "reject-detached" => {
             let mut wrong = key.extend(genesis, &requests[..2 * LANES]).unwrap();
             wrong.history[1] ^= 1;
@@ -154,11 +178,16 @@ fn main() {
                 .extend(wrong, &requests[2 * LANES..])
                 .unwrap()
                 .commitment();
-            let packet = fs::read("folded").unwrap();
+            let packet = fs::read(if projected { "projected" } else { "folded" }).unwrap();
             let graph = key
                 .segment_join(start_cursor, [LANES as u64; 2], PROFILE)
                 .unwrap();
-            let err = graph.verify_folded(tip, &packet).unwrap_err();
+            let err = if projected {
+                graph.register_projected().unwrap().verify(tip, &packet)
+            } else {
+                graph.verify_folded(tip, &packet)
+            }
+            .unwrap_err();
             assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
             println!(
                 "refused disconnected segment with its actual tip {} bytes {err:?}",
@@ -169,7 +198,7 @@ fn main() {
             let image = fs::read("image").unwrap();
             let pin: [u8; 32] = fs::read("pin").unwrap().try_into().unwrap();
             let mut journal = journal.resume(&image, pin).unwrap();
-            let bytes = fs::read("folded").unwrap();
+            let bytes = fs::read(if projected { "projected" } else { "folded" }).unwrap();
             let steps = &requests[LANES..];
             let update = journal
                 .verify_folded_extension(steps, LANES, &bytes)
@@ -207,11 +236,14 @@ fn main() {
                     .is_err()
             );
             assert!(strict.advance(&update).is_err());
+            let other = fresh(&key, !projected);
+            assert_ne!(other.registration(), journal.registration());
+            assert!(other.resume(&image, pin).is_err());
             let mut altered = bytes.clone();
             altered[8] ^= 1;
             assert!(check(steps, LANES, &altered).is_err());
             assert!(
-                fresh(&key)
+                fresh(&key, projected)
                     .verify_folded_extension(steps, LANES, &bytes)
                     .is_err()
             );
@@ -260,7 +292,7 @@ fn main() {
                 home.anchor_journal(&mut portal, &mut journal, &update, &signer)
                     .is_err()
             );
-            let mut stale = fresh(&key).resume(&image, pin).unwrap();
+            let mut stale = fresh(&key, projected).resume(&image, pin).unwrap();
             assert!(
                 home.anchor_journal(&mut portal, &mut stale, &update, &signer)
                     .is_err()
@@ -268,7 +300,7 @@ fn main() {
             assert_eq!(stale.pin(), pin);
             assert_eq!(home.latch.next_seq(), 1);
             assert_eq!(
-                fresh(&key)
+                fresh(&key, projected)
                     .resume(&journal.checkpoint(), journal.pin())
                     .unwrap()
                     .frontiers()

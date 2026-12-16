@@ -1,4 +1,4 @@
-//! The two-view SDG2 Keccak reduction. This uses the entire 23-variable
+//! The SDG2 two-view and SFR2 single-view Keccak reductions share a 23-variable
 //! Keccak GKR segment, including lanes that SSP1 lends to its EvalVm.
 //! The transcript and the two outgoing claims must be bound by the caller.
 
@@ -20,30 +20,30 @@ use dsig_slab::{Bits, Layout, SegId};
 
 pub const STATEMENT: &[u8] = b"dsig-sheetpan/packed-keccak/v1";
 pub const SEGMENT_VARS: usize = K::LANE_VARS + K::SLOT_VARS + 9;
-const LOG: usize = STEP_KECCAK_LOG_INSTANCES + 1;
+// The statement absorbed by the ordinary Slab KeccakCo. Exercise the
+// actual coprocessor in tests so a change on either side is detected.
+const SLAB_STATEMENT: &[u8] = b"dsig-spine/keccak";
 const POS: usize = ROW_VARS;
 const INPUT: usize = POS + PACK.trailing_zeros() as usize;
-const POINT: usize = POS + LOG;
-const PACKS: usize = POINT - INPUT;
+const PACKED_POINT: usize = POS + STEP_KECCAK_LOG_INSTANCES + 1;
+const FOLDED_POINT: usize = POS + 13;
+const MAX_PACKS: usize = PACKED_POINT - INPUT;
 const LAST: usize = N - 1;
 
 // KA and KB hold 512 slots per lane. Reinterpret unused lanes 12..16
 // and 30 as groups of 64 small lanes for the existing sumcheck gadgets.
 // Each chain occupies one extra small lane for its final claim.
 const PACK_BASE: usize = K::VM_LANE_START * 64;
-const POS_BASE: usize = PACK_BASE + N * (PACKS + 1);
+const POS_BASE: usize = PACK_BASE + N * (MAX_PACKS + 1);
 const SPLIT: usize = (K::VM_LANE_END * 64 - POS_BASE) / (POS + 1);
 const POS_TAIL: usize = (K::KB_LANE0 + N + 1) * 64;
 const INPUT_BASE: usize = POS_TAIL + (N - SPLIT) * (POS + 1);
 const BOUNDARY: usize = 31;
-const R0: usize = (BOUNDARY + 1) * 512 - POINT;
+const R0: usize = (BOUNDARY + 1) * 512 - PACKED_POINT;
 const TOP: usize = R0 - 1;
 const BELOW: usize = R0 - 2;
 const _: () = assert!(SPLIT < N && INPUT_BASE + INPUT + 1 <= BOUNDARY * 64);
 
-fn packs(l: usize) -> usize {
-    PACK_BASE + l * (PACKS + 1)
-}
 fn positions(l: usize) -> usize {
     if l < SPLIT {
         POS_BASE + l * (POS + 1)
@@ -65,23 +65,44 @@ fn next_rc(l: usize) -> u64 {
     }
 }
 
+/// SDG2 appends a view selector as the last coordinate. Split that
+/// coordinate off before inserting I/O and lifting the local segment.
+pub type PackedKeccak = KeccakReduction<PACKED_POINT>;
+
+/// SFR2 uses an ordinary 8,192-instance KeccakCo. Append I/O directly
+/// after coordinate 23, then lift into the parent table.
+pub type FoldedKeccak = KeccakReduction<FOLDED_POINT>;
+
+/// POINT fixes both the recursive key and its Fiat–Shamir schedule.
+/// Keep the position and boundary slots fixed across the two layouts.
+/// Only the packed chains shrink from eleven rounds to nine per layer.
 #[derive(Clone, Copy, Debug)]
-pub struct PackedKeccak {
+pub struct KeccakReduction<const POINT: usize> {
     pub seg: SegId,
 }
 
-impl PackedKeccak {
+impl<const POINT: usize> KeccakReduction<POINT> {
+    const HEADER: &'static [u8] = match POINT {
+        PACKED_POINT => STATEMENT,
+        FOLDED_POINT => SLAB_STATEMENT,
+        _ => panic!("unsupported Keccak reduction width"),
+    };
+    const LOG: usize = POINT - POS;
+    const PACKS: usize = POINT - INPUT;
+
+    fn packs(l: usize) -> usize {
+        PACK_BASE + l * (Self::PACKS + 1)
+    }
+
     /// Segment-relative BinExt slot numbers, each eight u64 words.
-    /// Output first, then input. The final coordinate of each point is
-    /// the view selector. Split it off before adding I/O and lifting the
-    /// Keccak segment, then append it as the highest joint coordinate.
+    /// The output claim comes first, then the input claim.
     pub fn boundary_slots(&self) -> [([usize; POINT], usize); 2] {
         let output = core::array::from_fn(|i| R0 + i);
         let input = core::array::from_fn(|i| {
             if i < INPUT {
                 (INPUT_BASE + i) * 8 + 3
             } else {
-                (packs(LAST) + i - INPUT) * 8 + 4
+                (Self::packs(LAST) + i - INPUT) * 8 + 4
             }
         });
         [(output, TOP), (input, BELOW)]
@@ -94,7 +115,7 @@ impl PackedKeccak {
         // The two large regions check canonical slot tails for all lanes.
         a.tail_lane_end = b.tail_lane_start;
         b.tail_lane_end = 1 << K::LANE_VARS;
-        // SDG2 always has a predecessor. There is no genesis bypass or
+        // Both verifier profiles always have a predecessor. There is no genesis bypass or
         // external constant lookup for the next round's iota mask.
         b.push_lin(
             K::NZ_LANE,
@@ -120,7 +141,7 @@ impl PackedKeccak {
 
         let mut chains = Region::new(self.seg, 11, 3);
         chains.tail_lane_end = 0;
-        emit_sumcheck_gruen_rows(&mut chains, PACK_BASE, POS_BASE - PACK_BASE - 1);
+        emit_sumcheck_gruen_rows(&mut chains, PACK_BASE, Self::packs(N) - PACK_BASE - 1);
         emit_sumcheck_deg3_monomial_rows(&mut chains, POS_BASE, SPLIT * (POS + 1) - 1);
         emit_sumcheck_deg3_monomial_rows(&mut chains, POS_TAIL, INPUT_BASE - POS_TAIL - 1);
         emit_sumcheck_deg2_rows(&mut chains, INPUT_BASE, INPUT);
@@ -142,14 +163,14 @@ impl PackedKeccak {
             });
         };
         for l in 0..N {
-            let (p, x) = (packs(l), positions(l));
+            let (p, x) = (Self::packs(l), positions(l));
             if l == 0 {
-                link(R0 + INPUT, 3, p * 8 + 3, 6, PACKS);
+                link(R0 + INPUT, 3, p * 8 + 3, 6, Self::PACKS);
             } else {
-                link(packs(l - 1) * 8 + 4, 6, p * 8 + 3, 6, PACKS);
+                link(Self::packs(l - 1) * 8 + 4, 6, p * 8 + 3, 6, Self::PACKS);
             }
             link(kb(l, K::B_UEVAL), 3, p * 8, 3, 1);
-            link((p + PACKS) * 8, 3, x * 8, 3, 1);
+            link((p + Self::PACKS) * 8, 3, x * 8, 3, 1);
             link(x * 8 + 4, 6, ka(l, K::A_X), 3, POS);
             let (ux, end) = if l == LAST {
                 (INPUT_BASE * 8 + 3, INPUT_BASE + INPUT)
@@ -175,7 +196,7 @@ impl PackedKeccak {
     ) -> Result<(), &'static str> {
         if words.len() != 1 << (SEGMENT_VARS - 6)
             || proof.variant() != Variant::TurboShake12
-            || proof.log_instances() as usize != LOG
+            || proof.log_instances() as usize != Self::LOG
             || !proof.has_valid_shape()
         {
             return Err("bad packed Keccak shape");
@@ -192,15 +213,15 @@ impl PackedKeccak {
             });
             rec.challenge_ext().0
         };
-        rec.absorb_const_small(&[Variant::TurboShake12.tag(), LOG as u8]);
-        rec.absorb_const_header(STATEMENT);
+        rec.absorb_const_small(&[Variant::TurboShake12.tag(), Self::LOG as u8]);
+        rec.absorb_const_header(Self::HEADER);
         let r0: [BinExt; POINT] = core::array::from_fn(|i| draw(rec, R0 + i, dst));
         for (i, x) in r0.into_iter().enumerate() {
             Region::write_slot(words, 0, R0 + i, 0, x);
         }
         rec.absorb_witness_exts(self.seg, TOP * 8, proof.top());
         Region::write_slot(words, 0, TOP, 0, proof.top()[0]);
-        let mut y = [[BinExt::ZERO; PACKS]; N];
+        let mut y = [[BinExt::ZERO; MAX_PACKS]; N];
         let mut layers = Vec::with_capacity(N);
         for (l, lp) in proof.layers().iter().enumerate() {
             rec.absorb_witness_exts(self.seg, kb(l, K::B_U) * 8, &lp.product);
@@ -210,7 +231,7 @@ impl PackedKeccak {
                 return Err("packed Keccak challenge lies in a proper subfield");
             }
             for (k, msg) in lp.packs.chunks_exact(2).enumerate() {
-                let base = (packs(l) + k) * 8;
+                let base = (Self::packs(l) + k) * 8;
                 rec.absorb_witness_exts(self.seg, (base + 1) * 8, msg);
                 y[l][k] = draw(rec, base + 4, dst);
             }
@@ -252,9 +273,19 @@ impl PackedKeccak {
         let mut pack_end = [BinExt::ZERO; N];
         let mut end = [BinExt::ZERO; N];
         for (l, lp) in proof.layers().iter().enumerate() {
-            let point = if l == 0 { &r0[INPUT..] } else { &y[l - 1] };
-            pack_end[l] =
-                fill_sumcheck_gruen(words, packs(l), out[l].u_at_s, &lp.packs, point, &y[l]);
+            let point = if l == 0 {
+                &r0[INPUT..]
+            } else {
+                &y[l - 1][..Self::PACKS]
+            };
+            pack_end[l] = fill_sumcheck_gruen(
+                words,
+                Self::packs(l),
+                out[l].u_at_s,
+                &lp.packs,
+                point,
+                &y[l][..Self::PACKS],
+            );
             end[l] = fill_sumcheck_deg3_monomial(
                 words,
                 positions(l),
@@ -264,7 +295,12 @@ impl PackedKeccak {
             );
         }
         for l in 0..LAST {
-            fill_sumcheck_gruen_boundary(words, packs(l) + PACKS, pack_end[l], out[l + 1].u_at_s);
+            fill_sumcheck_gruen_boundary(
+                words,
+                Self::packs(l) + Self::PACKS,
+                pack_end[l],
+                out[l + 1].u_at_s,
+            );
             if l + 1 != SPLIT {
                 fill_sumcheck_deg3_monomial_boundary(
                     words,
@@ -410,16 +446,25 @@ pub fn check_recording(
     native: BinTranscript,
     proof: &GkrProof,
 ) -> Result<(), String> {
-    differential(rec, native, proof).map(|_| ())
+    differential::<PACKED_POINT>(rec, native, proof).map(|_| ())
 }
 
-fn differential(
+/// Differential for an SFR2 prefix immediately after run index zero.
+pub fn check_folded_recording(
+    rec: TranscriptRecorder,
+    native: BinTranscript,
+    proof: &GkrProof,
+) -> Result<(), String> {
+    differential::<FOLDED_POINT>(rec, native, proof).map(|_| ())
+}
+
+fn differential<const POINT: usize>(
     mut rec: TranscriptRecorder,
     mut native: BinTranscript,
     proof: &GkrProof,
 ) -> Result<(Layout, UnifiedStepSpec, Vec<u64>), String> {
     let layout = Layout::new(&[("kg", SEGMENT_VARS)]).map_err(|e| format!("{e:?}"))?;
-    let kg = PackedKeccak {
+    let kg = KeccakReduction::<POINT> {
         seg: layout.id("kg").unwrap(),
     };
     let spec = UnifiedStepSpec {
@@ -450,8 +495,8 @@ fn differential(
 
     let claims = dsig_keccak_gkr::verify(
         Variant::TurboShake12,
-        1 << LOG,
-        STATEMENT,
+        1 << KeccakReduction::<POINT>::LOG,
+        KeccakReduction::<POINT>::HEADER,
         proof,
         &mut native,
     )
@@ -476,7 +521,7 @@ fn differential(
     // Check every absorb location against the wire payload, and every
     // squeeze destination against the corresponding permutation output.
     let tape = rec.finish();
-    let count = 2 + N * (2 + PACKS + POS) + INPUT;
+    let count = 2 + N * (2 + KeccakReduction::<POINT>::PACKS + POS) + INPUT;
     let start = tape
         .witness_spans
         .len()
@@ -533,23 +578,66 @@ mod tests {
 
     #[test]
     fn packed_keccak_matches_native_and_constrains_the_view_round() {
+        exercise::<PACKED_POINT>(STATEMENT);
+    }
+
+    #[test]
+    fn folded_keccak_matches_native_and_constrains_all_pack_rounds() {
+        exercise::<FOLDED_POINT>(SLAB_STATEMENT);
+    }
+
+    fn exercise<const POINT: usize>(header: &[u8]) {
         let label = b"packed-keccak-test";
         let variant = Variant::TurboShake12;
         let mut rng = SplitMix64::new(0x73646732);
-        let states: Vec<_> = (0..1 << LOG)
+        let states: Vec<_> = (0..1 << KeccakReduction::<POINT>::LOG)
             .map(|_| [(); 25].map(|_| rng.next_u64()))
             .collect();
         let (_, proof) =
-            dsig_keccak_gkr::prove(variant, STATEMENT, &states, &mut BinTranscript::new(label));
-        let (layout, spec, mut words) = differential(
+            dsig_keccak_gkr::prove(variant, header, &states, &mut BinTranscript::new(label));
+        let (layout, spec, mut words) = differential::<POINT>(
             TranscriptRecorder::new(label),
             BinTranscript::new(label),
             &proof,
         )
         .unwrap();
-        let kg = PackedKeccak {
+        let kg = KeccakReduction::<POINT> {
             seg: layout.id("kg").unwrap(),
         };
+        if POINT == FOLDED_POINT {
+            // Read the actual Slab statement, append the I/O bit, and
+            // lift through the segment selector. The native verifier
+            // must agree on both 29-coordinate claims in the same order.
+            use dsig_slab::{CoVerifier, KeccakCo};
+            let table = Layout::new(&[("other", 28), ("tree", 25)]).unwrap();
+            let co = KeccakCo {
+                seg: table.id("tree").unwrap(),
+                instances: 1 << 13,
+                variant,
+            };
+            let claims = co
+                .verify(&table, &proof, &mut BinTranscript::new(label))
+                .unwrap();
+            assert_eq!(claims.len(), 2);
+            for (j, (xyz, val)) in kg.boundary_slots().into_iter().enumerate() {
+                let mut point = xyz.map(|id| Region::read_slot(&words, 0, id, 0)).to_vec();
+                point.push(BinExt::from_bit(j == 0));
+                let lifted = table.lift(co.seg, &point);
+                assert_eq!(lifted.len(), 29);
+                assert_eq!(claims[j], (lifted, Region::read_slot(&words, 0, val, 0)));
+            }
+            let other = PackedKeccak { seg: kg.seg };
+            assert!(
+                other
+                    .record(
+                        &mut TranscriptRecorder::new(label),
+                        &mut vec![],
+                        &proof,
+                        &mut words
+                    )
+                    .is_err()
+            );
+        }
         let check = |words: &[u64]| {
             spec.check_witness(
                 &Bits {
@@ -593,21 +681,22 @@ mod tests {
             words[slot * 8] ^= 1;
         }
 
-        // Mutate the extra (eleventh) pack message on either side of
+        // Mutate the last pack message on either side of
         // the position-chain split. Recompute all dependent witnesses.
         let layer = &proof.layers()[0];
         let width =
             layer.product.len() + layer.packs.len() + layer.positions.len() + layer.values.len();
         for l in [0, SPLIT - 1, SPLIT, LAST] {
             let mut bytes = wire.clone();
-            let index = 1 + l * width + layer.product.len() + 2 * (PACKS - 1);
+            let index =
+                1 + l * width + layer.product.len() + 2 * (KeccakReduction::<POINT>::PACKS - 1);
             bytes[16 + BIN_EXT_BYTES * index] ^= 1;
             let bad = GkrProof::from_bytes(&bytes).unwrap();
             assert!(
                 dsig_keccak_gkr::verify(
                     variant,
                     states.len(),
-                    STATEMENT,
+                    header,
                     &bad,
                     &mut BinTranscript::new(label)
                 )

@@ -8,10 +8,15 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
-[ThreeStage opening](authenticated-opening.md) binds all directed paths
-and affine folds to SFT1 inside one proof. An independent reader accepted
-the 364,168-byte SFC1 packet. Its 84,264-byte prefix still needs an
-in-circuit verifier. The journal keeps its SFR2 policy.
+[SFQ1](projected-successor.md) consumes the complete SFR2 verifier
+messages. The two-key receipt measured 308,624 bytes. A separately
+registered projected journal advanced payments 4 to 12 with 306,464
+bytes and one local Anchorcall. The receiver computes two public
+matrix responses at 207 proof-bound coordinates. The remaining problem
+is to compose this obligation over arbitrary depth.
+
+The [ThreeStage opening](authenticated-opening.md) remains the
+control with a native prefix.
 
 [Resumed journal and successor](folded-successor.md) connects SFR2 to
 one local Anchorcall at payment 12. The next terminal verifier consumes
@@ -25,8 +30,7 @@ SDW1 reductions and opening inside one proof. A cold reader accepted
 380,368 for fewer authentication paths. All three profiles share one
 Keccak table across the entire transcript and both authentication trees.
 The earlier [compact join](compact-join.md) still provides a native
-prefix control. **The remaining recursion problem is to consume SFR2
-itself**, with both prior joins and no leaf files.
+prefix control. **The new recursion target is SFQ1 itself**, with two prior joins and no leaf files.
 
 Use the [proof queue](proof-queue.md) for the current work split and
 acceptance tests. The [public observation runner](observation-replay.md)

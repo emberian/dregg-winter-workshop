@@ -168,7 +168,7 @@ pub(in crate::transition::join) fn compile_tape(
 
 // Both callers register a 29-variable, single-claim PCS. The schedule,
 // tree count, work and number of draws never come from the witness.
-fn compile_pcs(
+pub(in crate::transition::join) fn compile_pcs(
     layout: &Layout,
     segs: Segs,
     origin: Origin,
@@ -290,8 +290,14 @@ fn compile_pcs(
     spec.word_regions.push(ctrl);
 
     let auth_start = if joined {
-        crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
-            .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+        if params.total_folds() == 14 {
+            if prior + calls > super::PREFIX_TREE_BASE {
+                return Err("projected transcript exceeds reserved rows".into());
+            }
+        } else {
+            crate::gadgets::wrap_fiber::auth::check_space(prior + calls, params.queries)
+                .map_err(|_| "insufficient Keccak rows for opening authentication")?;
+        }
         // A single argument now covers every absorb, squeeze and
         // capacity handoff, including the prefix-to-PCS permutation.
         let ports = crate::transition::join::prefix::tape::compile_recorded(

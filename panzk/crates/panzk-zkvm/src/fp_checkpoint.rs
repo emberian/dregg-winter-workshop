@@ -105,9 +105,15 @@ impl JournalPolicy {
 }
 
 #[derive(Clone, Copy)]
+enum SegmentProof {
+    Folded(FoldProfile),
+    Projected,
+}
+
+#[derive(Clone, Copy)]
 enum Admission<'a> {
     Leaf(JournalPolicy),
-    Inductive(&'a EndpointIvc<'a>, Root, Option<FoldProfile>),
+    Inductive(&'a EndpointIvc<'a>, Root, Option<SegmentProof>),
 }
 
 /// Receiver-owned registration and current state. One registration per
@@ -181,7 +187,22 @@ impl<'a> EndpointJournal<'a> {
     ) -> Result<Self, DagPcdError> {
         Self::register(
             key.program(),
-            Admission::Inductive(key, genesis, Some(profile)),
+            Admission::Inductive(key, genesis, Some(SegmentProof::Folded(profile))),
+            domain,
+            genesis,
+        )
+    }
+
+    /// Full histories or SFQ1 suffixes only. The receiver chooses the
+    /// projected matrix query at enrollment. There is no packet fallback.
+    pub fn projected(
+        key: &'a EndpointIvc<'a>,
+        domain: [u8; 32],
+        genesis: Root,
+    ) -> Result<Self, DagPcdError> {
+        Self::register(
+            key.program(),
+            Admission::Inductive(key, genesis, Some(SegmentProof::Projected)),
             domain,
             genesis,
         )
@@ -202,7 +223,7 @@ impl<'a> EndpointJournal<'a> {
         key.extend(position.encode());
         match admission {
             Admission::Inductive(relation, _, profile) => {
-                if let Some(profile) = profile {
+                if let Some(SegmentProof::Folded(profile)) = profile {
                     key.push(3);
                     key.extend(b"SFR2");
                     key.push(match profile {
@@ -210,6 +231,9 @@ impl<'a> EndpointJournal<'a> {
                         FoldProfile::Compact => 1,
                         FoldProfile::ThreeStage => 2,
                     });
+                } else if let Some(SegmentProof::Projected) = profile {
+                    key.push(4);
+                    key.extend(b"SFQ1");
                 } else {
                     key.push(2);
                 }
@@ -400,8 +424,12 @@ impl<'a> EndpointJournal<'a> {
             .ok_or(StatementMismatch("journal count exhausted"))?;
         let (_, current) = self.frontiers()?;
         let (a, b) = steps.split_at(split);
+        let source_profile = match profile {
+            SegmentProof::Folded(p) => p,
+            SegmentProof::Projected => FoldProfile::ThreeStage,
+        };
         let graph = key
-            .segment_join(current, [a.len() as u64, b.len() as u64], profile)
+            .segment_join(current, [a.len() as u64, b.len() as u64], source_profile)
             .map_err(|_| StatementMismatch("invalid journal segments"))?;
         let mid = key
             .extend(current, a)
@@ -409,10 +437,16 @@ impl<'a> EndpointJournal<'a> {
         let end = key
             .extend(mid, b)
             .map_err(|_| StatementMismatch("invalid second segment"))?;
-        graph
-            .register_folded()
-            .and_then(|k| k.verify_outputs(&[mid.commitment(), end.commitment()], receipt))
-            .map_err(|_| StatementMismatch("invalid folded extension"))?;
+        let outputs = [mid.commitment(), end.commitment()];
+        match profile {
+            SegmentProof::Folded(_) => graph
+                .register_folded()
+                .and_then(|k| k.verify_outputs(&outputs, receipt)),
+            SegmentProof::Projected => graph
+                .register_projected()
+                .and_then(|k| k.verify_outputs(&outputs, receipt)),
+        }
+        .map_err(|_| StatementMismatch("invalid folded extension"))?;
         Ok(self.checked_extension(end, count))
     }
 

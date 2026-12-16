@@ -2,6 +2,7 @@
 //! to the root in its route lane. Witness construction accepts arbitrary
 //! siblings. The enclosing verifier binds the route and runs KeccakCo on
 //! the tree segment. There is no witness-dependent topology.
+#[cfg(test)]
 use super::TREE_BASE;
 use crate::structured::{
     CrossSegMask, LinkRangeRule, StructWordLin as W, StructWordRegion, StructWordTerm as T,
@@ -15,6 +16,7 @@ use super::DRAWS;
 use super::HEIGHTS;
 use super::INSTANCES;
 use super::leaves::LAST as LEAVES;
+#[cfg(test)]
 const FIRST: usize = TREE_BASE + (LEAVES[2] + 1) * DRAWS;
 const COUNT: usize = (HEIGHTS[0] + HEIGHTS[1] + HEIGHTS[2]) * DRAWS;
 
@@ -29,6 +31,8 @@ pub(super) fn build(
     spec: &mut UnifiedStepSpec,
     paths: &[Vec<Vec<BinDigest>>],
 ) -> Result<(), String> {
+    let tree_base = super::tree_base(spec);
+    let first = tree_base + (LEAVES[2] + 1) * DRAWS;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let route = layout.id("route").ok_or("missing route segment")?;
     let branches = layout.id("branches").ok_or("missing branches segment")?;
@@ -39,7 +43,7 @@ pub(super) fn build(
         || k.len() != 2 * INSTANCES * 32
         || r.len() != 128 * 32
         || b.len() < 2 * (ADDR + COUNT)
-        || FIRST + COUNT > INSTANCES
+        || first + COUNT > INSTANCES
     {
         return Err("incompatible ThreeStage path layout".into());
     }
@@ -67,18 +71,18 @@ pub(super) fn build(
         src_word_base: 2 * ADDR,
         src_stride_log: 1,
         dst_seg: tree,
-        dst_word_base: 32 * FIRST,
+        dst_word_base: 32 * first,
         dst_stride_log: 5,
         count: COUNT,
         word_pairs: vec![(0, 14)],
     });
-    let mut start = FIRST;
+    let mut start = first;
     // Place tree 2 first so its last leaf and all its paths have the
     // same draw stride. This keeps the entire mux region under 32 rows.
     for stage in (0..HEIGHTS.len()).rev() {
         let height = HEIGHTS[stage];
-        let leaf = TREE_BASE + LEAVES[stage] * DRAWS;
-        let base = ADDR + start - FIRST;
+        let leaf = tree_base + LEAVES[stage] * DRAWS;
+        let base = ADDR + start - first;
         for (column, op) in [(0, ShiftOp::Srl(1)), (1, ShiftOp::Sll(63))] {
             addr.push_cross_and(
                 base,
@@ -117,7 +121,7 @@ pub(super) fn build(
                         lane_vars: addr.lane_vars,
                         word_vars: 1,
                         word_idx: 1,
-                        lane_base: ADDR + row - FIRST,
+                        lane_base: ADDR + row - first,
                         op: ShiftOp::Sar(63),
                     },
                     0,
@@ -191,7 +195,7 @@ pub(super) fn build(
         });
         start = last + DRAWS;
     }
-    if start != FIRST + COUNT {
+    if start != first + COUNT {
         return Err("incorrect directed path extent".into());
     }
     spec.word_regions.extend([fixed, addr, mux]);

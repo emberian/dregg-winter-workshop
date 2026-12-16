@@ -8,6 +8,14 @@ pub mod transcript;
 
 // Reserve 256 rows at the front of the shared tree for the opening transcript.
 const TREE_BASE: usize = 256;
+const PREFIX_TREE_BASE: usize = 2304;
+fn tree_base(spec: &crate::unified::UnifiedStepSpec) -> usize {
+    if spec.transcript.is_some() {
+        PREFIX_TREE_BASE
+    } else {
+        TREE_BASE
+    }
+}
 
 // Static registration shared by routing, hashes, expansion and arithmetic.
 // The compiler checks this whole shape against the selected PCS profile.

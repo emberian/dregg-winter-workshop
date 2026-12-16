@@ -16,21 +16,22 @@ use dsig_slab::{
     KeccakCo, Layout, SelfShoutCo, ShoutDigitBase, SlabOpening, keccak::Variant, word_ops::ShiftOp,
 };
 
-pub(super) enum Protocol {
+pub(in crate::transition::join) enum Protocol {
     Standalone,
     Folded,
     Successor,
     Authenticated,
+    Projected,
 }
 
 /// Fixed wiring for one schedule. Supply the pins from the enclosing
 /// transcript, never from an untrusted assignment.
 pub struct Key {
-    pub(super) protocol: Protocol,
+    pub(in crate::transition::join) protocol: Protocol,
     pub(in crate::transition::join) layout: Layout,
     pub(in crate::transition::join) spec: UnifiedStepSpec,
     pub(in crate::transition::join) keccak: Vec<KeccakCo>,
-    pub(super) lookup: SelfShoutCo,
+    pub(in crate::transition::join) lookup: SelfShoutCo,
     pub(in crate::transition::join) pcs: dsig_binfield::BinPcsParams,
 }
 
@@ -426,22 +427,32 @@ impl Key {
             Protocol::Folded => b"SDF2",
             Protocol::Successor => b"SFT1",
             Protocol::Authenticated => b"SFA1",
+            Protocol::Projected => b"SFP1",
         }
     }
-    fn label(&self) -> &'static [u8] {
+    pub(in crate::transition::join) fn label(&self) -> &'static [u8] {
         match self.protocol {
             Protocol::Standalone => LABEL,
             Protocol::Folded => b"dsig-sheetpan/folded-join/v2",
             Protocol::Successor => b"dsig-sheetpan/folded-pcs-terminal/v1",
             Protocol::Authenticated => b"dsig-sheetpan/folded-pcs-authenticated/v1",
+            Protocol::Projected => b"dsig-sheetpan/projected-successor/v1",
         }
     }
 
     /// Statement and circuit are fixed before the table commitment.
-    fn statement(&self, values: &[u64]) -> Vec<u8> {
+    pub(in crate::transition::join) fn statement(&self, values: &[u64]) -> Vec<u8> {
+        self.statement_for(&self.spec.spec_digest(), values)
+    }
+
+    pub(in crate::transition::join) fn statement_for(
+        &self,
+        digest: &[u8; 50],
+        values: &[u64],
+    ) -> Vec<u8> {
         let mut w = Writer::new();
         w.tag(self.tag());
-        w.part(&self.spec.spec_digest());
+        w.part(digest);
         for &v in values {
             w.word(v);
         }

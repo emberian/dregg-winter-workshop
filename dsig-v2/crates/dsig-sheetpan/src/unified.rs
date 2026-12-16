@@ -1249,9 +1249,31 @@ impl<'a> UnifiedStepCo<'a> {
             _ => return Err(UnifiedError::Shape),
         };
 
+        self.linear_query(layout, Some(proof), 0, r_outer, bshout_ob, rf_ob, fft_ob, &mut |n| t.challenge_exts(n))
+    }
+
+    /// Separate the public linear query from the transcript interpreter.
+    /// With finals omitted, the caller reserves the first powers for its
+    /// constrained prior claims. Zero scalar obligations then leave only
+    /// the public correction and the registered table weight.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_query<'b>(
+        &'b self,
+        layout: &'b Layout,
+        finals: Option<&UnifiedStepProof>,
+        skip_prior: usize,
+        r_outer: Vec<BinExt>,
+        bshout_ob: Option<crate::bshout::BinExtShoutObligation>,
+        rf_ob: Option<crate::ring_frob_gkr::RingFrobGkrObligation>,
+        fft_ob: Option<crate::fft_gkr::Radix4FftGkrObligation>,
+        draw: &mut dyn FnMut(usize) -> Vec<BinExt>,
+    ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
+        let k_w = self.spec.word_regions.len();
+        let k_be = self.spec.binext_regions.len();
         // 3. Draw inner challenges & accumulate scalar target.
-        let alpha_in = t.challenge_ext();
+        let alpha_in = draw(1)[0];
         let mut a_cur = BinExt::ONE;
+        for _ in 0..skip_prior { a_cur *= alpha_in; }
         let mut next_a = || {
             let v = a_cur;
             a_cur *= alpha_in;
@@ -1268,7 +1290,7 @@ impl<'a> UnifiedStepCo<'a> {
         }
 
         let (word_gamma, word_scales, eq_r_j) = if k_w > 0 {
-            let gamma = t.challenge_ext();
+            let gamma = draw(1)[0];
             let g2 = gamma.square();
             let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
             let mut scales = Vec::with_capacity(k_w);
@@ -1278,7 +1300,7 @@ impl<'a> UnifiedStepCo<'a> {
                 let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
                 let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
                 let const_sum = StructuredWordCo::eval_region_const_sum(reg, &eq_r_j, r_i, r_lane, gamma);
-                let [va, vb, vc] = proof.word_finals[m];
+                let [va, vb, vc] = finals.map_or([BinExt::ZERO; 3], |proof| proof.word_finals[m]);
                 target ^= sc * (va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum);
                 scales.push(sc);
             }
@@ -1288,11 +1310,11 @@ impl<'a> UnifiedStepCo<'a> {
         };
 
         let (be_gamma, shared_tail, be_scales) = if k_be > 0 {
-            let gamma = t.challenge_ext();
+            let gamma = draw(1)[0];
             let g2 = gamma.square();
             let max_sv = self.spec.binext_regions.iter().map(|r| r.slot_vars).max().unwrap_or(0);
             let max_lv = self.spec.binext_regions.iter().map(|r| r.lane_vars).max().unwrap_or(0);
-            let tail = (t.challenge_exts(SLOT_BIT_VARS), t.challenge_exts(max_sv), t.challenge_exts(max_lv));
+            let tail = (draw(SLOT_BIT_VARS), draw(max_sv), draw(max_lv));
             let mut scales = Vec::with_capacity(k_be);
             for (m, reg) in self.spec.binext_regions.iter().enumerate() {
                 let sc = next_a();
@@ -1300,7 +1322,7 @@ impl<'a> UnifiedStepCo<'a> {
                 let r_i = &r_outer[..rv];
                 let r_lane = &r_outer[rv..rv + reg.lane_vars];
                 let const_sum = RowSimdBinExtCo::eval_region_const_sum(reg, r_i, r_lane, gamma);
-                let [va, vb, vc] = proof.be_finals[m];
+                let [va, vb, vc] = finals.map_or([BinExt::ZERO; 3], |proof| proof.be_finals[m]);
                 target ^= sc * (va ^ (gamma * vb) ^ (g2 * vc) ^ const_sum);
                 scales.push(sc);
             }
@@ -1311,12 +1333,12 @@ impl<'a> UnifiedStepCo<'a> {
 
         let sc_link = next_a();
         let (r_vars, l_vars, p_vars) = self.spec.link_dims();
-        let tau_b = t.challenge_exts(BIT_VARS);
-        let tau_r = t.challenge_exts(r_vars);
-        let tau_l = t.challenge_exts(l_vars);
-        let tau_p = t.challenge_exts(p_vars);
-        let beta_t = t.challenge_ext();
-        let beta_f = t.challenge_ext();
+        let tau_b = draw(BIT_VARS);
+        let tau_r = draw(r_vars);
+        let tau_l = draw(l_vars);
+        let tau_p = draw(p_vars);
+        let beta_t = draw(1)[0];
+        let beta_f = draw(1)[0];
 
         let eq_tr = eq_table(&tau_r);
         let mut dyn_sum = BinExt::ZERO;
@@ -1354,8 +1376,8 @@ impl<'a> UnifiedStepCo<'a> {
 
         let tr_params = if let Some(ts) = &self.spec.transcript {
             let sc_tr = next_a();
-            let zeta = t.challenge_ext();
-            let eta = t.challenge_ext();
+            let zeta = draw(1)[0];
+            let eta = draw(1)[0];
             target ^= sc_tr * ts.eval_public_target(zeta, eta);
             Some((sc_tr, zeta, eta))
         } else {
@@ -1364,7 +1386,7 @@ impl<'a> UnifiedStepCo<'a> {
 
         let sq_params = if self.spec.squeeze.is_some() {
             let sc_sq = next_a();
-            let zeta_sqz = t.challenge_ext();
+            let zeta_sqz = draw(1)[0];
             Some((sc_sq, zeta_sqz))
         } else {
             None

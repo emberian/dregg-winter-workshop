@@ -21,6 +21,24 @@ pub mod view;
 #[path = "prefix/weights.rs"]
 pub mod weights;
 
+#[path = "prefix/query.rs"]
+mod query;
+#[path = "prefix/standard.rs"]
+mod standard;
+#[path = "prefix/standard_bs.rs"]
+mod standard_bs;
+#[path = "prefix/standard_claims.rs"]
+mod standard_claims;
+#[path = "prefix/standard_fft.rs"]
+mod standard_fft;
+#[path = "prefix/standard_lookup.rs"]
+mod standard_lookup;
+#[path = "prefix/standard_target.rs"]
+mod standard_target;
+#[path = "prefix/standard_unified.rs"]
+mod standard_unified;
+pub use standard::ProjectedVerifier;
+
 const MAIN: [&str; 2] = ["left", "right"];
 const EXTRA: [[&str; 6]; 2] = [
     ["l0", "l1", "l2", "l3", "l4", "l5"],
