@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Check one-token local D12 recovery decisions. Reads only aggregate observations.
+See docs/notes/compute-recovery-model.md for the evidence required at the cut.
+"""
+import argparse
+import json
+import sys
+from dataclasses import dataclass, replace
+
+GROUP, GROUPS, PRICE = 24, 4, 2
+HOLD = ("hold", 0)
+REDELIVER = ("redeliver", 0)
+RECOVER = ("recover", 0)
+
+
+@dataclass(frozen=True)
+class View:
+    base: int           # groups already paid on a previous channel
+    answered: int       # projections on THIS channel only
+    verified: int
+    authorized: int     # highest durable buyer tick
+    earned: int         # highest durable mailbox tick
+    saved: bool         # verified, published result for this order
+    checkpoint: bool = True
+    disconnected: bool | None = None
+    ack: int | None = None
+    spent: int = 0      # prior irreversible settlement in ticks
+    expired: bool = False
+
+    @property
+    def cap(self):
+        return GROUPS - self.base  # service limit, independent of collateral
+
+
+def decide(v, policy):
+    """Next safe effect given authenticated matching records and an ordered head."""
+    if not (0 <= v.verified <= v.answered <= min(v.verified + 1, GROUP * v.cap)
+            and 0 <= v.earned <= v.authorized <= v.earned + 1
+            and GROUP * v.authorized <= v.verified
+            and v.answered <= GROUP * (v.earned + 1)
+            and (v.ack is None or 0 <= v.ack <= v.earned)):
+        return HOLD
+    if v.saved and v.verified != GROUP * v.cap:
+        return HOLD
+    if v.spent:
+        # A paid claim cannot become payable again, even after expiry or ACK loss.
+        return RECOVER if v.spent == v.earned == v.authorized else HOLD
+    if v.authorized == v.cap:
+        if not v.saved:
+            return HOLD
+        if v.earned < v.authorized:
+            return REDELIVER if policy == "proposed" and not v.checkpoint else HOLD
+        if not v.checkpoint and policy != "proposed":
+            return HOLD
+    elif v.saved or v.authorized != v.earned:
+        # A lower valid claim could extinguish a right still in transit.
+        return HOLD
+    elif not (v.checkpoint and v.earned and v.base == 0 and v.disconnected is not False
+              and v.verified // GROUP == v.earned):
+        # An ordinary paid-prefix checkpoint requires a clean disconnect.
+        # An interrupted replacement cannot start a third lease.
+        return HOLD
+    return ("settle", PRICE * v.earned)
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def parse(row):
+    require(isinstance(row, dict), "expected JSON object")
+    require(isinstance(row.get("case"), str) and row["case"], "missing case")
+    require(isinstance(row.get("decision"), str) and type(row.get("quote")) is int,
+            "expected decision and integer quote")
+    body = {k: val for k, val in row.items() if k not in ("case", "decision", "quote")}
+    v = View(**body)
+    for k in ("base", "answered", "verified", "authorized", "earned", "spent"):
+        require(type(getattr(v, k)) is int and getattr(v, k) >= 0, f"invalid {k}")
+    for k in ("saved", "checkpoint", "expired"):
+        require(type(getattr(v, k)) is bool, f"invalid {k}")
+    require(v.disconnected is None or type(v.disconnected) is bool, "invalid disconnected")
+    require(v.ack is None or type(v.ack) is int, "invalid ack")
+    require(v.base < GROUPS, "no work left")
+    return v
+
+
+def check(row, policy):
+    v = parse(row)
+    if v.spent and v.spent != v.authorized:
+        raise ValueError("irreversible conflict between settlement and authorization")
+    expected = decide(v, policy)
+    observed = (row["decision"], row["quote"])
+    require(observed == expected, f"expected {expected}, observed {observed}")
+    return v
+
+
+def check_trace(lines, policy):
+    # A case groups observations of one purchase in chronological order.
+    # Suffix-only traces are useful too, hence no inferred missing predecessor.
+    terminals = {}
+    n = 0
+    for n, line in enumerate(lines, 1):
+        try:
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            v = check(row, policy)
+            paid = terminals.setdefault(row["case"], {})
+            if v.base in paid:
+                require(v.spent == paid[v.base], "previous terminal lost or changed")
+            if v.base:
+                require(not (set(paid) - {0, v.base}), "another successor exists")
+                if 0 in paid:
+                    require(paid[0] == v.base, "suffix starts at the wrong paid boundary")
+            if v.spent or row["decision"] == "settle":
+                paid[v.base] = v.spent or v.earned
+                require(sum(paid.values()) <= GROUPS, "service cap exceeded")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"line {n}: {exc}") from exc
+    require(n > 0, "empty trace")
+    return n
+
+
+def cuts(base):
+    """Generate a causal history, independently labeling the consequences of each cut."""
+    groups = GROUPS - base
+    total = groups * GROUP
+    v = View(base, 0, 0, 0, 0, False, checkpoint=False, ack=0)
+    yield "fund", v, HOLD, HOLD
+    for i in range(1, total + 1):
+        v = replace(v, answered=i)
+        yield "answer", v, HOLD, HOLD
+        v = replace(v, verified=i)
+        yield "verify", v, HOLD, HOLD
+        if i % GROUP == 0:
+            tick = i // GROUP
+            if i == total:
+                v = replace(v, saved=True)
+                yield "publish", v, HOLD, HOLD
+            v = replace(v, authorized=tick)
+            yield "authorize", v, HOLD, REDELIVER if i == total else HOLD
+            v = replace(v, earned=tick)
+            next_if_restored = ("settle", PRICE * groups) if i == total else HOLD
+            yield "receive", v, HOLD, next_if_restored
+            v = replace(v, ack=tick)
+            yield "ack", v, HOLD, next_if_restored
+        # An alternate history loses the next transport call. Only the initial
+        # lease can produce a checkpoint for an incomplete paid prefix.
+        prefix = i // GROUP
+        if i < total:
+            loss = replace(v, disconnected=True)
+            yield "loss", loss, HOLD, HOLD
+            if base or not prefix:
+                continue
+            ready = replace(loss, checkpoint=True)
+        else:
+            ready = replace(v, checkpoint=True)
+        due = ("settle", PRICE * prefix)
+        yield "checkpoint", ready, due, due
+        yield "proof", ready, due, due
+        committed = replace(ready, spent=prefix)
+        yield "commit", committed, RECOVER, RECOVER
+        yield "wallet-retry", committed, RECOVER, RECOVER
+
+
+def mutations(v, safe):
+    """Deliberately plausible but unsound shortcuts. Each must change a verdict."""
+    if v.answered >= GROUP:
+        yield "pay answers", ("settle", PRICE * (v.answered // GROUP))
+    if v.earned and v.authorized > v.earned:
+        yield "close lower claim", ("settle", PRICE * v.earned)
+    if v.saved and v.authorized < v.cap:
+        yield "pay publication alone", ("settle", PRICE * v.cap)
+    if v.earned == v.cap and v.ack != v.earned and not v.checkpoint:
+        yield "require voucher ACK", HOLD
+    if v.spent:
+        yield "repeat wallet debit", ("settle", PRICE * v.spent)
+    if safe[0] == "settle" and v.base:
+        yield "charge paid prefix again", ("settle", PRICE * (v.base + v.earned))
+    if v.expired and v.earned and not v.spent:
+        yield "expire earned rights", ("refund", 0)
+    if v.disconnected and not v.checkpoint and not v.earned:
+        yield "pay incomplete group", ("settle", PRICE)
+
+
+def selftest():
+    witnesses = {}
+    total = 0
+    pairs = 0
+    for base in range(GROUPS):
+        views = {}
+        for label, v, baseline, restored in cuts(base):
+            for expired in (False, True):
+                x = replace(v, expired=expired)
+                for policy, want in (("node", baseline), ("proposed", restored)):
+                    got = decide(x, policy)
+                    require(got == want, f"{label} {policy} {x}: expected {want}, got {got}")
+                    total += 1
+                for name, wrong in mutations(x, restored):
+                    if wrong != restored:
+                        witnesses.setdefault(name, (label, x.base, x.answered))
+            if label in ("answer", "authorize"):
+                # Only the worker's view. Neither the buyer's checks nor its
+                # private outbox are available to an isolated operator.
+                key = (v.answered, v.earned, v.ack)
+                if key in views:
+                    other = views[key]
+                    require(other.authorized + 1 == v.authorized, "pair did not differ")
+                    pairs += 1
+                views[key] = v
+    require(len(witnesses) == 8, "undetected mutation")
+    require(pairs == 10, "missing indistinguishable pair")
+    # Across the two leases only the orphaned partial group repeats.
+    for count in range(GROUP, GROUP * GROUPS):
+        base, extra = divmod(count, GROUP)
+        first = View(0, count, count, base, base, False, disconnected=True)
+        remaining = GROUPS - base
+        suffix = View(base, GROUP * remaining, GROUP * remaining, remaining, remaining, True)
+        payments = [decide(v, "node")[1] for v in (first, suffix)]
+        require(sum(payments) == GROUPS * PRICE, "lost or duplicated payment")
+        require(first.answered + suffix.answered == GROUP * GROUPS + extra, "wrong work")
+    # The final terminal cannot be minted from the buyer's tick alone.
+    bad = View(0, 96, 96, 4, 3, False, checkpoint=False)
+    require(decide(bad, "proposed") == HOLD, "missing saved result")
+    row = dict(case="loss", base=0, answered=53, verified=53, authorized=2,
+               earned=2, saved=False, disconnected=True, decision="settle", quote=4)
+    check(row, "node")
+    suffix = dict(case="loss", base=2, answered=48, verified=48, authorized=2,
+                  earned=2, saved=True, decision="settle", quote=4)
+    retry = dict(row, decision="recover", spent=2, quote=0)
+    check_trace(map(json.dumps, [row, suffix, retry]), "node")
+    for sequence in ([row, row], [row, suffix, suffix],
+                     [row, dict(suffix, base=1, answered=72, verified=72,
+                                authorized=3, earned=3, quote=6)]):
+        try:
+            check_trace(map(json.dumps, sequence), "node")
+        except ValueError:
+            continue
+        raise ValueError("accepted duplicate or overlapping spend")
+    for edits in (dict(quote=6), dict(spent=1), dict(verified=47), dict(ack=3),
+                  dict(base=True), dict(saved="false"), dict(earned=1), dict(unknown=0)):
+        try:
+            check({**row, **edits}, "node")
+        except (ValueError, TypeError):
+            continue
+        raise ValueError(f"accepted trace mutation {edits}")
+    print(f"{total} policy checks, {pairs} indistinguishable pairs, {len(witnesses)} mutants killed")
+    print(f"{GROUP * (GROUPS - 1)} two-lease continuations, 3 conflicting histories rejected")
+    for name, (label, base, answered) in witnesses.items():
+        print(f"  {name}: {label}, base={base}, answered={answered}")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate field")
+    return fields
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--policy", choices=("node", "proposed"), default="node")
+    p.add_argument("--trace", help="JSONL file or - for stdin; omit for self-test")
+    args = p.parse_args()
+    if not args.trace:
+        return selftest()
+    with (sys.stdin if args.trace == "-" else open(args.trace, encoding="utf8")) as f:
+        n = check_trace(f, args.policy)
+    print(f"{n} lease observations match {args.policy}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as e:
+        sys.exit(str(e))
