@@ -423,7 +423,10 @@ fn main() {
         assert!(check_dag(&bad).is_err());
         return;
     }
-    let mut d = check_sections(b.finish(), &ends);
+    // A merged environment can mention terms outside an individual slice.
+    // Keep the source of any rebuild unmerged and pack each final DAG once.
+    let full = if slices { b.finish() } else { b.finish_shared() };
+    let mut d = check_sections(full, &ends);
     let mut hist = [0; 11];
     for m in &d.w.memo {
         hist[m.kind as usize] += 1
@@ -644,7 +647,7 @@ fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
     let t = sl.term(s.concl);
     let hs = sl.hyps(s.hyps);
     assert_eq!(sl.b.seq(p), &Seq { concl: t, hyps: hs });
-    let small = sl.b.finish();
+    let small = sl.b.finish_shared();
     check_dag(&small).unwrap();
     small
 }
