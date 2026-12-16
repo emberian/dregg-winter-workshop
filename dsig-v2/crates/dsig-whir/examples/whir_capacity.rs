@@ -93,10 +93,12 @@ fn main() {
     // infer a valid Keccak computation from a polynomial evaluation.
     let signs = std::env::var_os("WHIR_EXIT_SIGNS").map(|path| std::fs::read(path).unwrap());
     let paired = signs.is_some() && std::env::var("WHIR_PAIRS").as_deref() == Ok("1");
+    let two = paired && signs.as_ref().is_some_and(|table| table.len() == 1 << 21);
     for e in [primary, late].into_iter().flatten() {
         assert!(
-            (4..=5).contains(&e) || (e == 6 && signs.is_some()) || ((7..=8).contains(&e) && paired),
-            "WHIR_TUNE selects 4 or 5 extra domain bits (also 6 for sign tables, 7 or 8 for pairs)"
+            (4..=5).contains(&e) || (e == 6 && signs.is_some())
+                || (paired && (7..=if two { 7 } else { 8 }).contains(&e)),
+            "WHIR_TUNE selects 4 or 5 extra domain bits (also 6 for sign tables, up to domain 2^27 for pairs)"
         );
     }
     let mut profiles = Vec::new();
@@ -117,7 +119,7 @@ fn main() {
             continue;
         }
         let extra = if n == 20 { primary } else { late };
-        let n = if paired { 19 } else { n };
+        let n = if paired && !two { 19 } else { n };
         let tier = match std::env::var("WHIR_TIER").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("Qrom128") => EvmTier::Qrom128,
             Ok("Johnson106") => EvmTier::Johnson106,

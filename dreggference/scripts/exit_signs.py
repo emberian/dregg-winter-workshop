@@ -87,7 +87,8 @@ def permutation(message, table):
     return bytes(sum((state[i+j] == -1) << j for j in range(8)) for i in range(0, 256, 8))
 
 
-def trace(host):
+def trace(host, index=5, requests=None):
+    assert index in (4, 5)
     test_identity()
     for x, y, z in product(range(2), repeat=3):
         a, b, c = (1-2*i for i in (x, y, z))
@@ -103,12 +104,12 @@ def trace(host):
     def sample(i):
         return host.hash(b"EXIT/KAT", le(i))
 
-    key, salt, amount, asset = sample(1), sample(2), le(739) + le(0), bytes(32)
+    key, asset = sample(1), bytes(32)
+    salt, amount = (sample(2), le(739)+le(0)) if index == 5 else (sample(9), le(1)+le(0))
     vault = bytes.fromhex("5fbdb2315678afecb367f032d93f642f64180aa3")
     scope = host.hash(b"EXIT/EVM", le(31337), vault)
     owner = digest(b"EXIT/OWN", key)
     note = digest(b"EXIT/CMT", asset, amount, owner, salt)
-    index = 5
     nf = digest(b"EXIT/NUL", scope, key, note, le(index))
 
     def prior(i):
@@ -120,7 +121,7 @@ def trace(host):
     for level in range(16):
         children = [root, empty, empty, empty]
         if level == 0:
-            children[:2] = [prior(4), root]
+            children[:2] = [prior(4), host.hash(b"EXIT/CMT", asset, le(739), le(0), owner, sample(2))]
         elif level == 1:
             children[:2] = [host.hash(*(prior(i) for i in range(4))), root]
         assert children[(index >> (2*level)) & 3] == root
@@ -133,12 +134,14 @@ def trace(host):
     table.extend(intermediate)
     assert set(table) == {-1, 1}
     table.extend([1] * ((1 << 20) - len(table)))
-    request = scope + root + nf + asset + amount + le(17) + le(18) + le(19)
+    request = scope + root + nf + asset + amount + le(12+index) + le(18) + le(19)
     # Cross-check the public statement against the original browser test
     # vector when supplied, including all 168 bytes.
-    if "EXIT_REQUEST" in os.environ:
+    if requests is not None:
+        requests.append(request)
+    if index == 5 and "EXIT_REQUEST" in os.environ:
         assert request == Path(os.environ["EXIT_REQUEST"]).read_bytes()
-    controls(table, request)
+    controls(table, request, index)
     return bytes((1 - x) // 2 for x in table)
 
 
@@ -204,12 +207,12 @@ def check_rounds(table):
                         assert balanced(b0, b1, b2, sign, out)
 
 
-def controls(table, request):
+def controls(table, request, index):
     check_rounds(table)
     check_links(table, request)
     # Column parity, next state, secret domain, index, selected child and owner link.
     for check, pos in [(check_rounds, 1600), (check_rounds, 2048), (check_links, 64),
-                       (check_links, 50*2048+832), (check_links, 75*2048+256),
+                       (check_links, 50*2048+832), (check_links, 75*2048+256*(index%4)),
                        (check_links, 25*2048+448), (check_links, 19*25*2048)]:
         prev = table[pos]
         table[pos] = 2 if pos == 64 else -prev
@@ -250,37 +253,50 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--extra", choices=[4, 5, 6, 7, 8], type=int, default=5)
     cli.add_argument("--pairs", action="store_true", help="pack sign pairs and verify the decoding sumcheck")
+    cli.add_argument("--two-notes", action="store_true", help="combine two traces from a single synthetic wallet")
     cli.add_argument("--control", action="store_true", help="also open a trace with a wrong column")
     args = cli.parse_args()
+    if args.two_notes:
+        args.pairs = True
+        if args.extra > 7:
+            cli.error("two notes support up to --extra 7")
     if args.extra >= 7 and not args.pairs:
         cli.error("--extra 7 or 8 requires --pairs")
     with TemporaryDirectory(prefix="exit-signs-") as tmp:
         out = Path(tmp)
         with local_osaka() as rpc:
-            table = trace(Local(rpc))
-        print("All 19 hashes matched loopback Keccak. Sign cells", len(table))
+            host = Local(rpc)
+            requests = []
+            table = trace(host, 5, requests)
+            if args.two_notes:
+                table += trace(host, 4, requests)
+                a, b = requests
+                assert a[:64] == b[:64] and a[64:96] != b[64:96] and a[144:] != b[144:]
+        print(19*len(requests), "hashes matched loopback Keccak. Sign cells", len(table))
         (out / "signs").write_bytes(table)
         proof_dir = out / "whir"
         env = dict(os.environ, WHIR_EXIT_SIGNS=str(out / "signs"), WHIR_TIER="Johnson106",
                    WHIR_PAIRS=str(int(args.pairs)), WHIR_TUNE=str(args.extra), DSIG_THREADS="2", RAYON_NUM_THREADS="1", LEAN_NUM_THREADS="1")
         capacity = os.getenv("WHIR_CAPACITY", ROOT / "target/debug/examples/whir_capacity")
         subprocess.run([capacity, proof_dir], check=True, env=env)
-        meter(out, proof_dir, env, 19 if args.pairs else 20, args.control, capacity, table)
+        meter(out, proof_dir, env, 19 if args.pairs and not args.two_notes else 20, args.control, capacity, table)
 
 
 def meter(out, proof_dir, env, n, control=False, capacity=None, table=None):
+    paired = (proof_dir / "unpack.bin").exists()
+    suffix = 40 + 160*n
     plans = (proof_dir / "profiles.txt").read_text()
     assert plans.count("numVars :=") == 1 and f"numVars := {n}," in plans
     source = out / "Signs.lean"
     emitter = EMIT.replace("PLANS", plans)
     code = SOURCE.read_text()
-    if n == 19:
+    if paired:
         pair = SOURCE.with_name("ExitSignPair.lean").read_text().replace(
             "import Dreggference.Evm.WhirKeccakVerifier", ""
         )
         code += "\n" + pair
         emitter += """
-  let .ok kernel := (ExitSignPair.prog 0x5fbdb2315678afecb367f032d93f642f64180aa3).compile
+  let .ok kernel := (ExitSignPair.prog DIMENSION 0x5fbdb2315678afecb367f032d93f642f64180aa3).compile
     | throw (IO.userError "unpack")
   let .ok deployPair := wrapCreationBytecode kernel | throw (IO.userError "unpack init")
   IO.println s!"adapter bytes {kernel.size}"
@@ -297,7 +313,7 @@ def meter(out, proof_dir, env, n, control=False, capacity=None, table=None):
   let .ok countInit := wrapCreationBytecode counter | throw (IO.userError "count init")
   IO.FS.writeBinFile (args[2]!) countInit
 """
-    source.write_text(code + emitter)
+    source.write_text(code + emitter.replace("DIMENSION", str(n)))
     with lean_slot():
         subprocess.run(["lake", "env", "lean", "-j1", "-s65536", "--run", source,
                         out / "Signs.init.bin", out / "Pairs.init.bin", out / "Counter.init.bin"], cwd=LEAN, check=True, env=env)
@@ -315,7 +331,7 @@ def meter(out, proof_dir, env, n, control=False, capacity=None, table=None):
         host.send("Exit signs opening only", target, data, proof=len(proof))
         print(json.dumps(host.rows[-1]))
 
-        if n == 19:
+        if paired:
             assert target.lower() == "0x5fbdb2315678afecb367f032d93f642f64180aa3"
             check = deploy(host, out, "Pairs")
             counter = deploy(host, out, "Counter")
@@ -324,28 +340,28 @@ def meter(out, proof_dir, env, n, control=False, capacity=None, table=None):
             print("WHIR general Ext5 kernel calls", products)
             combined = data[:132+len(proof)] + (proof_dir / "unpack.bin").read_bytes()
             assert host.read(check, combined) == word(1)
-            for at in [0, 36, 132, 200, 960, len(combined)-3080, len(combined)-3040,
+            for at in [0, 36, 132, 200, 200+40*n, len(combined)-suffix, len(combined)-suffix+40,
                        len(combined)-1520, len(combined)-1]:
                 bad = bytearray(combined)
                 bad[at] ^= 1
                 host.reject(check, bytes(bad))
             host.reject(check, combined[:-1])
             host.reject(check, combined + b"\0")
-            host.send("Paired reading + opening", check, combined, proof=len(proof)+3080)
+            host.send("Paired reading + opening", check, combined, proof=len(proof)+suffix)
             print(json.dumps(host.rows[-1]))
         if control:
             wrong = bytearray(table)
-            wrong[1600] ^= 1  # First column parity, rejected in controls().
+            wrong[len(table) - (1 << 20) + 1600] ^= 1  # First column parity, rejected in controls().
             (out / "signs").write_bytes(wrong)
             subprocess.run([capacity, out / "wrong"], check=True, env=env)
             other = (out / "wrong" / f"n{n}.bin").read_bytes()
             assert other[:32] == fixture[:32] and other[32:64] != fixture[32:64]
             other_data = data[:4] + other[:64] + word(96) + blob(other[64:])
             assert host.read(target, other_data) == word(1)
-            if n == 19:
+            if paired:
                 other_combined = other_data[:132+len(other)-64] + (out / "wrong/unpack.bin").read_bytes()
                 assert host.read(check, other_combined) == word(1)
-                host.reject(check, combined[:-3080] + other_combined[-3080:])
+                host.reject(check, combined[:-suffix] + other_combined[-suffix:])
             print("Opening verified on a different commitment to an inconsistent trace")
 
 

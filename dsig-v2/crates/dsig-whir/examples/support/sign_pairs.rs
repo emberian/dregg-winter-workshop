@@ -9,7 +9,7 @@ use dsig_field::{
 use dsig_whir::{Commitment, Keccak256, evm::KeccakChannel};
 
 pub fn pack(signs: &[u8]) -> Vec<Fp> {
-    assert_eq!(signs.len(), 1 << 20);
+    assert!([1 << 20, 1 << 21].contains(&signs.len()));
     signs
         .chunks_exact(2)
         .map(|p| {
@@ -27,14 +27,31 @@ fn bytes(xs: &[E]) -> Vec<u8> {
 }
 
 pub fn reduce(c: &Commitment<Keccak256>, packed: &[Fp], signs: &[u8]) -> (Vec<E>, Vec<u8>) {
+    let n = packed.len().ilog2() as usize;
+    assert!(matches!(n, 19 | 20) && packed.len() == 1 << n && signs.len() == 2 << n);
     let mut fs = KeccakChannel::evm();
-    fs.absorb(b"sign-pairs/v1", &[c.root, c.tree_nonce.unwrap()].concat());
-    let v: Vec<E> = (0..20).map(|_| fs.challenge()).collect();
+    fs.absorb(
+        if n == 19 {
+            b"sign-pairs/v1"
+        } else {
+            b"sign-pairs/v2"
+        },
+        &[c.root, c.tree_nonce.unwrap()].concat(),
+    );
+    let v: Vec<E> = (0..=n).map(|_| fs.challenge()).collect();
     let logical: Vec<_> = signs
         .iter()
         .map(|&b| if b == 0 { Fp::ONE } else { -Fp::ONE })
         .collect();
     let mut claim = mle_eval_base(&logical, &v);
+    if n == 20 {
+        // The most significant coordinate interpolates the two logical readings.
+        let (lo, hi) = logical.split_at(1 << n);
+        let l = mle_eval_base(lo, &v[..n]);
+        let h = mle_eval_base(hi, &v[..n]);
+        assert_ne!(l, h);
+        assert_eq!(claim, l + v[n] * (h - l));
+    }
     let mut proof = bytes(&[claim]);
     fs.absorb(b"sign-value", &proof);
     // D(x) = (1-v0)(7x-x^3)/6 + v0(5-2x^2)/3.
@@ -44,7 +61,7 @@ pub fn reduce(c: &Commitment<Keccak256>, packed: &[Fp], signs: &[u8]) -> (Vec<E>
     let mut values: Vec<_> = packed.iter().copied().map(E::from_base).collect();
     let mut weights = eq_table(&v[1..]);
     let mut point = Vec::new();
-    for _ in 0..19 {
+    for _ in 0..n {
         let mut h = [E::ZERO; 5];
         for (pair, eq) in values.chunks_exact(2).zip(weights.chunks_exact(2)) {
             let a = pair[0];
