@@ -210,7 +210,7 @@ async def local_purchase(root, model, buyer, rpc, config, relay_dir):
     check(delivered["complete"] and delivered["paid_tokens"] == 1, "cold replay failed")
     check(delivered["tokens"] == [11751, 13] and delivered["text"] == " Paris.", "wrong completion")
     print("Cold buyer verified ' Paris.' (1 paid token), 96 projections, 4 acknowledged ticks", flush=True)
-    return channel, pin
+    return channel, pin, bytes.fromhex(offer["worker_ed448_pk"])
 
 
 async def collect(rpc, config, relay_dir, channel, pin):
@@ -275,12 +275,36 @@ async def relay(path):
     print(trace.count(("broadcast", True)))
 
 
+def transfer(binary, role, path, data):
+    """Run each release role in a fresh process with only its own inputs."""
+    driver = ROOT / "docs/notes/faest/adaptor/transfer.py"
+    return subprocess.check_output([sys.executable, "-I", driver, binary, role, path],
+                                   input=data, timeout=30, env={})
+
+
+def cold_measure(binary, path, public, private, packet, count):
+    import statistics
+    for role, data, output in [("audit", public, b""), ("open", public + private.read_bytes(), packet)]:
+        samples = []
+        for _ in range(count):
+            start = time.perf_counter_ns()
+            observed = transfer(binary, role, path, data)
+            samples.append((time.perf_counter_ns() - start) / 1e6)
+            check(observed == output, "cold result changed")
+        print(f"cold {role} n={count} ms median={statistics.median(samples):.3f} "
+              f"p95={sorted(samples)[(95 * count - 1) // 100]:.3f} max={max(samples):.3f}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("buyer", type=Path)
     parser.add_argument("worker", type=Path)
     parser.add_argument("gguf", type=Path)
+    parser.add_argument("--faest", type=Path, help="exercise the pinned adaptor-faest release fixture")
+    parser.add_argument("--cold-trials", type=int, default=0, help="extra isolated audits and opens")
     args = parser.parse_args()
+    if args.cold_trials < 0 or (args.cold_trials and not args.faest):
+        parser.error("use a nonnegative number of trials with --faest")
     check(COMPILER.is_file(), "build the Lean activity compiler first")
     os.umask(0o077)
     buyer, worker, model = (path.resolve(strict=True) for path in (args.buyer, args.worker, args.gguf))
@@ -290,6 +314,10 @@ def main():
     os.environ["DSIG_THREADS"] = "2"
     with tempfile.TemporaryDirectory() as relay_tmp, contextlib.ExitStack() as chain:
         relay_dir = Path(relay_tmp)
+        if args.faest:
+            archive = Path(chain.enter_context(tempfile.TemporaryDirectory()))
+            pending = Path(chain.enter_context(tempfile.TemporaryDirectory())) / "pending"
+            private = Path(chain.enter_context(tempfile.TemporaryDirectory())) / "holder"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "operator").mkdir()
@@ -304,10 +332,58 @@ def main():
             rpc = chain.enter_context(local_osaka())
             port = inspect.getclosurevars(rpc).nonlocals["port"]
             config = deploy(rpc, port, root / "operator")
-            channel, pin = asyncio.run(asyncio.wait_for(
-                local_purchase(root, model, buyer, rpc, config, relay_dir), timeout=270))
+            destination = relay_dir
+            if args.faest:
+                destination = root / "selected"
+                destination.mkdir()
+            channel, pin, owner = asyncio.run(asyncio.wait_for(
+                local_purchase(root, model, buyer, rpc, config, destination), timeout=270))
+            if args.faest:
+                from Crypto.Signature import eddsa
+                order = channel + eth.unhex(pin, 32)
+                eth.persist(archive / "other", transfer(args.faest, "controls", destination, order))
+                encoded = transfer(args.faest, "seal", destination, order)
+                # Bind the one chosen descriptor to the disposable worker
+                # identity pinned by the buyer before it began computing.
+                signing = eddsa.import_private_key((root / "operator/worker.key").read_bytes())
+                check(signing.public_key().export_key(format="raw") == owner, "wrong approval key")
+                descriptor = encoded[:64]
+                certificate = eddsa.new(signing, "rfc8032", context=b"DWW/test/lease-approval/v1").sign(
+                    order + descriptor)
+                del signing
+                eth.persist(archive / "approved", descriptor + certificate)
+                boundary = 64 + 16 + 96 + 5940
+                eth.persist(private, encoded[64:80])
+                eth.persist(pending, encoded[80:boundary])
+                eth.persist(archive / "sealed", encoded[boundary:])
+                del encoded
         # No worker state, signing key, buyer or outbox remains for the fresh relay.
         check(not root.exists(), "private state still present")
+        if args.faest:
+            # The independent holder ticket and sealed bytes predate completion.
+            # A separate process can complete from the pending assignment alone.
+            check(not list(relay_dir.iterdir()), "unexpected plaintext handoff")
+            full = transfer(args.faest, "complete", pending, b"")
+            check(len(full) == 11912, "unexpected completion size")
+            envelope = archive / "release"
+            eth.persist(envelope, (archive / "approved").read_bytes() + full + (archive / "sealed").read_bytes())
+            pending.unlink()
+            public = order + owner
+            transfer(args.faest, "check", envelope, public)
+            transfer(args.faest, "bad-seed", envelope, public + private.read_bytes())
+            check(transfer(args.faest, "audit", envelope, public) == b"", "unexpected audit output")
+            packet = transfer(args.faest, "open", envelope, public + private.read_bytes())
+            if args.cold_trials:
+                cold_measure(args.faest, envelope, public, private, packet, args.cold_trials)
+            package = relay_dir / channel.hex()
+            package.mkdir(mode=0o700)
+            eth.persist(package / "earned", packet[:108])
+            eth.persist(package / "claim.json", packet[108:])
+            print(f"FAEST-128f v2: {envelope.stat().st_size} B public release, "
+                  f"{len(public)} B pins, {private.stat().st_size} B private seed, "
+                  f"{len(packet)} B recovered")
+            print("Rejected alternate valid completion, changed order, pin, ciphertext and seed")
+            print("Counterexample: certified AES witness, wrong sealing key, payload unavailable")
         asyncio.run(collect(rpc, config, relay_dir, channel, pin))
 
 
