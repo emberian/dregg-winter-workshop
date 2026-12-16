@@ -4,7 +4,7 @@
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
-//                          [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--private-socket] [--once] [--verbose] [--dead-drop]
 //
@@ -2240,7 +2240,8 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
     return {};
 }
 
-// The supervisor binds --pool5-ticks to the grant checked by inference-tab.
+// The trusted supervisor must bind --pool5-base, --pool5-ticks and the
+// leaf to the accepted grant. These parameters alone confer no authority.
 // Only the operator may publish this file, after checking the live Pool5 leaf
 // and durably verifying the cumulative voucher. It is not a bank witness.
 // Each token needs a fresh KSK for the same 96 registrations. Only the
@@ -2251,7 +2252,9 @@ struct pool5_decode_window {
     std::string path;
     digest leaf{};
     uint64_t max_ticks = 4;
-    uint64_t registered = 0, answered = 0, prefix = 0;
+    // Absolute model positions: prefix starts this connection, base starts
+    // this lease. They differ only on a legacy same-lease loopback restart.
+    uint64_t registered = 0, answered = 0, prefix = 0, base = 0;
     bool staged = false;
 
     bool read_credit(digest & channel, uint8_t & paid) const {
@@ -2269,7 +2272,7 @@ struct pool5_decode_window {
     bool current_credit() const {
         digest channel{};
         uint8_t paid = 0;
-        return read_credit(channel, paid) && channel == leaf && paid == answered / group_size;
+        return read_credit(channel, paid) && channel == leaf && paid == (answered - base) / group_size;
     }
 
     bool admit(uint32_t type, const bytes & p) const {
@@ -2277,7 +2280,7 @@ struct pool5_decode_window {
         if (type == MSG_REGISTER_PACKED_GROUP)
             return prefix + registered < token_size && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
                 && read_u64_le(p.data() + 8) == prefix + registered;
-        if (answered >= max_ticks * group_size) return false;
+        if (answered - base >= max_ticks * group_size) return false;
         if (type == MSG_STAGE_PACKED_KSK)
             return prefix + registered == token_size && !staged && group_offset() == 0 &&
                 p.size() >= 61 && read_u64_le(p.data()) == session() && read_u32_le(p.data() + 53) == 1 &&
@@ -2611,7 +2614,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
-                    "       [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16 | --pool5-base 24|48|72 --pool5-ticks 3|2|1]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
                     "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
@@ -2627,7 +2630,7 @@ int main(int argc, char ** argv) {
     pool5_decode_window window;
     // Bounded replay history per process. Exit after the last admitted
     // connection instead of evicting a leaf or staying up but refusing all.
-    bool resident = false;
+    bool resident = false, ticks_set = false;
     uint64_t lease_limit = 4096;
     std::set<digest> admitted;
     bool use_gpu = true, once = false, drop = false, private_socket = false;
@@ -2648,9 +2651,16 @@ int main(int argc, char ** argv) {
         if (a == "--model") model = value();
         else if (a == "--pool5-window") window.path = value();
         else if (a == "--pool5-resident") resident = true;
+        else if (a == "--pool5-base") {
+            const auto s = value();
+            if (window.base || !parse_u64_strict(s, window.base) || s != std::to_string(window.base) ||
+                !window.base || window.base >= window.token_size || window.base % window.group_size) usage();
+        }
         else if (a == "--pool5-ticks") {
-            if (!parse_u64_strict(value(), window.max_ticks) || window.max_ticks == 0 ||
-                window.max_ticks > 16 || window.max_ticks % 4 != 0) usage();
+            const auto s = value();
+            if (ticks_set || !parse_u64_strict(s, window.max_ticks) || s != std::to_string(window.max_ticks) ||
+                !window.max_ticks || window.max_ticks > 16) usage();
+            ticks_set = true;
         }
         else if (a == "--host") host = value();
         else if (a == "--port") port = value();
@@ -2726,7 +2736,12 @@ int main(int argc, char ** argv) {
 
     // Only a fresh, privately supervised lease supports multiple steps.
     // The legacy single-step example can resume at a paid group boundary.
-    if (window.max_ticks != 4 && (!private_socket || window.path.empty())) usage();
+    if (window.base) {
+        // A new suffix lease covers exactly the rest of one token. It
+        // always starts with zero local credit, even on loopback.
+        if (!ticks_set || window.path.empty() || resident || drop ||
+            window.base + window.max_ticks * window.group_size != window.token_size) usage();
+    } else if (window.max_ticks % 4 || (window.max_ticks != 4 && (!private_socket || window.path.empty()))) usage();
     if (private_socket) {
         sockaddr_storage peer{};
         socklen_t n = sizeof(peer);
@@ -2745,10 +2760,10 @@ int main(int argc, char ** argv) {
         uint8_t paid = 0;
         if (host != "127.0.0.1" || opt.mode != "stream" || (!resident &&
             (!window.read_credit(window.leaf, paid) || paid >= window.max_ticks ||
-             (private_socket && paid != 0) || window.leaf == digest{}))) usage();
+             ((private_socket || window.base) && paid != 0) || window.leaf == digest{}))) usage();
         // Only the operator can restart, at a durable paid boundary with
         // the previous connection gone. GIDs restart, QAUTH sequences do not.
-        window.prefix = window.answered = window.group_size * paid;
+        window.prefix = window.answered = window.base + window.group_size * paid;
         max_clients = 1;
         once = !resident;
     }
