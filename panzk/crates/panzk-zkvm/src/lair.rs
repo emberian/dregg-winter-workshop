@@ -13,6 +13,7 @@
 pub mod continuation;
 pub mod interchain;
 pub mod journal;
+pub mod obligations;
 
 use std::collections::BTreeMap;
 
