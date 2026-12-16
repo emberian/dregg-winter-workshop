@@ -164,22 +164,31 @@ async function prepare(review: Review, d: Deployment, fresh: Scan) {
 
 // Save only public receipt identifiers across reloads. Record the attempt
 // before invoking the provider, which can broadcast and lose its reply.
-type Pending = { action: Action; from: string; to: string; hash: string; match: string[]; block: string };
-const pendingKey = (d: Deployment) => "dreggfi.ethereum." + d.chainId + "." + d.vault;
-function recover(d: Deployment): Pending | undefined {
-  const raw = sessionStorage.getItem(pendingKey(d));
+type Pending = {
+  action: Action; from: string; to: string; hash: string; match: string[]; block: string;
+  value: string; included?: string;
+};
+const pendingKey = (d: Deployment, s: Session) =>
+  "dreggfi.ethereum." + d.chainId + "." + d.vault + "." + bytesToHex(sha256(s.descriptor.ownerRoot));
+function recover(d: Deployment, key: string): Pending | undefined {
+  const raw = sessionStorage.getItem(key);
   if (!raw) return;
   const tx: Pending = JSON.parse(raw);
   if (tx.hash) checkedHex(tx.hash, 32);
+  checkedHex(tx.from, 20);
+  checkedHex(tx.value);
+  if (tx.included) checkedHex(tx.included, 32);
   if ((tx.to !== d.vault && tx.to !== d.verifier) || !Object.hasOwn(labels, tx.action)
-      || BigInt(checkedHex(tx.block)) < BigInt(d.deploymentBlock) || !tx.match?.[0])
+      || BigInt(checkedHex(tx.block)) < BigInt(d.deploymentBlock) || !Array.isArray(tx.match) || !tx.match[0])
     throw new Error("Unknown pending transaction.");
+  for (const t of tx.match) if (t) checkedHex(t, 32);
   return tx;
 }
 
-function matches(tx: Pending, log: { address: string; topics: string[]; removed?: boolean }) {
+function matches(tx: Pending, log: { address: string; topics: string[]; data: string; removed?: boolean }) {
   return !log.removed && checkedHex(log.address, 20) === tx.to &&
-    tx.match.every((t, i) => !t || checkedHex(log.topics[i], 32) === t);
+    tx.match.every((t, i) => !t || checkedHex(log.topics[i], 32) === t) &&
+    (tx.action !== "deposit" || checkedHex(log.data, 32) === "0x" + word(BigInt(tx.value)));
 }
 
 // A lost provider reply may still have resulted in a public effect. Search
@@ -197,8 +206,8 @@ async function receipt(p: Provider, tx: Pending) {
   const hash = await findHash(p, tx);
   if (!hash) return;
   const r = await rpc(p, "eth_getTransactionReceipt", hash) as {
-    status: string; transactionHash: string; from: string; to: string; blockNumber: string;
-    logs: { address: string; topics: string[]; removed?: boolean }[];
+    status: string; transactionHash: string; from: string; to: string; blockNumber: string; blockHash: string;
+    logs: { address: string; topics: string[]; data: string; removed?: boolean }[];
   } | null;
   if (!r) return;
   if (checkedHex(r.transactionHash, 32) !== hash || checkedHex(r.from, 20) !== tx.from
@@ -206,7 +215,12 @@ async function receipt(p: Provider, tx: Pending) {
     throw new Error("The receipt does not match the submitted transaction.");
   if (r.status === "0x1" && !r.logs.some(l => matches(tx, l)))
     throw new Error("The receipt is missing the expected Dregg event. Check it before retrying.");
-  return { hash, block: BigInt(checkedHex(r.blockNumber)), success: r.status === "0x1" };
+  const block = BigInt(checkedHex(r.blockNumber));
+  const header = await rpc(p, "eth_getBlockByNumber", quantity(block), false) as { hash: unknown } | null;
+  const included = checkedHex(r.blockHash, 32);
+  if (block < BigInt(tx.block) || checkedHex(header?.hash, 32) !== included)
+    throw new Error("The receipt block changed. Refresh before retrying.");
+  return { hash, block, included, success: r.status === "0x1" };
 }
 
 type Props = { session: () => Session | undefined; controls?: Controls | undefined };
@@ -222,6 +236,7 @@ export function EthereumWallet(props: Props) {
   const [result, setResult] = createSignal("");
   const [hash, setHash] = createSignal("");
   const [pending, setPending] = createSignal<Pending>();
+  const [brokenRecord, setBrokenRecord] = createSignal(false);
   const [wrongNetwork, setWrongNetwork] = createSignal(false);
   const [scan, setScan] = createSignal<Scan>();
   const [sender, setSender] = createSignal("");
@@ -237,7 +252,7 @@ export function EthereumWallet(props: Props) {
   const chainId = () => deployment()?.chainId ?? SEPOLIA;
   const sepolia = () => chainId() === SEPOLIA;
   const network = () => sepolia() ? "Ethereum Sepolia" : "Local Anvil";
-  const disabled = () => !!busy() || !!pending() || !sender() || !session() || !scan();
+  const disabled = () => !!busy() || !!pending() || brokenRecord() || !sender() || !session() || !scan();
   const ready = () => !!session() && !!scan();
   const needsRoot = () => {
     const s = scan()?.status;
@@ -257,6 +272,8 @@ export function EthereumWallet(props: Props) {
     reset();
     setHash("");
     setResult("");
+    setPending(undefined);
+    setBrokenRecord(false);
     setScan(undefined);
     setFunds(undefined);
     setSender("");
@@ -296,13 +313,17 @@ export function EthereumWallet(props: Props) {
     setSender(address);
     setFunds(value);
     if (!d) return;
-    const tx = recover(d);
+    const s = session();
+    let tx: Pending | undefined;
+    try { tx = s && recover(d, pendingKey(d, s)); setBrokenRecord(false); }
+    catch { setBrokenRecord(true); }
     setPending(tx);
     if (tx) {
       setHash(tx.hash);
-      await check(d, tx, live);
+      setResult("");
+      try { await check(d, tx, live); }
+      catch (e) { if (live()) setError(message(e)); }
     }
-    const s = session();
     const snapshot = await inspect(p, d, s);
     if (live() && s?.descriptor === props.session()?.descriptor) setScan(snapshot);
   }
@@ -386,8 +407,12 @@ export function EthereumWallet(props: Props) {
   }
   async function check(d: Deployment, tx: Pending, live: () => boolean) {
     const status = await receipt(p!, tx);
-    if (!live() || !status || await chain(p!) !== BigInt(d.chainId)) return false;
-    if (recover(d)?.hash === tx.hash) sessionStorage.removeItem(pendingKey(d));
+    if (!status || !live() || await chain(p!) !== BigInt(d.chainId) || !live()) return false;
+    // Keep the public reference until the next operation. A later scan can
+    // then detect a transaction which disappeared in a chain reorganization.
+    const key = pendingKey(d, session()!);
+    if (recover(d, key)?.hash !== tx.hash) return false;
+    sessionStorage.setItem(key, JSON.stringify({ ...tx, hash: status.hash, included: status.included }));
     setHash(status.hash);
     setPending(undefined);
     const label = labels[tx.action] + (status.success ? " included" : " reverted");
@@ -397,8 +422,12 @@ export function EthereumWallet(props: Props) {
   function forget() {
     const d = deployment()!;
     if (window.confirm("Have you checked the transaction in your browser wallet? Clearing this reminder cannot cancel a transaction.")) {
-      sessionStorage.removeItem(pendingKey(d));
+      try { sessionStorage.removeItem(pendingKey(d, session()!)); }
+      catch { setError("Allow storage for this tab before submitting a transaction."); return; }
       setPending(undefined);
+      setBrokenRecord(false);
+      setResult("");
+      setHash("");
       refresh();
     }
   }
@@ -416,24 +445,28 @@ export function EthereumWallet(props: Props) {
       if (!current()) return;
       if (item.payment) setBusy("Building the proof in this browser…");
       const { to, data, value, match } = await prepare(item, d, fresh);
+      const key = pendingKey(d, item.session);
+      const prior = recover(d, key);
+      if (prior && (!prior.included || (await receipt(p, prior))?.included !== prior.included))
+        throw new Error("Refresh to check the previous transaction before continuing.");
       await verify();
-      if (recover(d)) throw new Error("Check the previous transaction before continuing.");
       const from = item.sender;
-      const tx = { action: item.action, from, to, hash: "", match, block: fresh.status.block };
-      sessionStorage.setItem(pendingKey(d), JSON.stringify(tx));
+      const tx = { action: item.action, from, to, value, hash: "", match, block: fresh.status.block };
+      sessionStorage.setItem(key, JSON.stringify(tx));
       setPending(tx);
       setBusy("Approve in your Ethereum wallet…");
       reset();
       try {
         const txid = await rpc(p, "eth_sendTransaction", { from, to, data, value, chainId: quantity(d.chainId) });
         tx.hash = checkedHex(txid, 32);
-        sessionStorage.setItem(pendingKey(d), JSON.stringify(tx));
+        sessionStorage.setItem(key, JSON.stringify(tx));
+        if (!current()) return;
         setPending({ ...tx });
         setHash(tx.hash);
       } catch (e) {
         if ((e as { code?: number })?.code === 4001) {
           if (item.payment) throw new Error("Gas approval declined. Refresh to check the shared spend proof before retrying.");
-          sessionStorage.removeItem(pendingKey(d));
+          sessionStorage.removeItem(key);
           setPending(undefined);
           throw new Error("Transaction declined.");
         }
@@ -523,7 +556,7 @@ export function EthereumWallet(props: Props) {
             }}>Connect your public account</a> to pay gas.</p></Show>
           </Show>
           <Show when={needsRoot()}>
-            <p>Some notes are waiting for a root update. Anyone can publish the root to make these notes available.</p>
+            <p>Only published notes count toward your balance. Publish the root to make pending payments and change available.</p>
             <button id="eth-publish" disabled={disabled()} onClick={() => start("publish")}>Publish root</button>
           </Show>
           <Show when={action()}>{kind =>
@@ -587,8 +620,8 @@ export function EthereumWallet(props: Props) {
           <p id="eth-error" role="alert">{error()}</p>
           <p role="status" id="eth-result">{[result(), busy()].filter(Boolean).join(" ")}</p>
           <Show when={hash()}><a id="eth-tx" href={external("tx", hash())} target="_blank" rel="noreferrer"><code>{hash()}</code></a></Show>
-          <Show when={pending() && !busy()}>
-            <p>Outcome unknown. Check your wallet history and refresh before sending another transaction.</p>
+          <Show when={(pending() || brokenRecord()) && !busy()}>
+            <p>{brokenRecord() ? "The saved transaction record is unreadable." : "Outcome unknown."} Check your wallet history and refresh before sending another transaction.</p>
             <button onClick={forget}>Clear after checking</button>
           </Show>
         </section>
