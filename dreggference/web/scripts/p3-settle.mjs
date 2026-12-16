@@ -11,6 +11,8 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   assert.equal(await rpc("eth_chainId"),"0x7a69");
   assert.match(await rpc("web3_clientVersion"),/anvil/i);
   const plan=JSON.parse(readFileSync(process.env.P3_NATIVE_INIT,"utf8"));
+  const {checkNativeWalletKey}=await import("./p3-native-browser.mjs");
+  checkNativeWalletKey(process.env.P3_NATIVE_WASM,plan.key,!!plan.salted);
   const setup=[];
   async function create(code) {
     const receipt=await transact(code,"0x0");
@@ -34,7 +36,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   }
   const script=fileURLToPath(new URL("../../scripts/p3_native.py",import.meta.url));
   const programs=JSON.parse(execFileSync("python3",["-B",script,"--rate",String(plan.rate),
-    ...(plan.folded?["--folded"]:[]),...(plan.batch?["--batch","--width",String(plan.width)]:[]),...(plan.delivery?["--delivery"]:[]),"--link",pool,...addresses],
+    ...(plan.folded?["--folded"]:[]),...(plan.batch?["--batch","--width",String(plan.width)]:[]),...(plan.delivery?["--delivery"]:[]),...(plan.salted?["--salted"]:[]),"--link",pool,...addresses],
     {encoding:"utf8",maxBuffer:4*1024*1024,stdio:["ignore","pipe","inherit"]}));
   assert.deepEqual(programs.map(p=>p.name),plan.names);
   for(const [i,p] of programs.entries()) {
@@ -176,5 +178,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     return {...result,directP3:true,proofBytes:legs[index].proof.length/2,proofMs:legs[index].proofMs};
   }
   const batch = plan.batch ? {width:plan.width,rate:plan.rate,book:addresses[plan.names.indexOf("wiring")],encode,wireCost} : null;
-  return {verifier,vk:plan.key,batch,delivery:plan.delivery,encode,wireCost,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
+  const saltedKernels=plan.salted?{air:addresses[plan.names.indexOf("air")],
+    pcs:addresses[plan.names.indexOf("pcs")]}:undefined;
+  return {verifier,vk:plan.key,batch,saltedKernels,delivery:plan.delivery,rate:plan.rate,salted:plan.salted,encode,wireCost,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
 }

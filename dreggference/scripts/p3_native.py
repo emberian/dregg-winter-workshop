@@ -46,7 +46,12 @@ if __name__ == "__main__":
     ap.add_argument("--axis-prover", type=Path, help="Local p3_batch_axis executable")
     ap.add_argument("--width", type=int, choices=(8, 16), default=8)
     ap.add_argument("--delivery", action="store_true")
+    ap.add_argument(
+        "--salted", action="store_true", help="isolated S03 salted delivery profile"
+    )
     args = ap.parse_args()
+    if args.salted and (not args.delivery or args.batch or args.export_public):
+        ap.error("--salted requires --delivery, without batch or packet export")
     if args.delivery and (
         args.rfq
         or args.solana_exit
@@ -95,6 +100,7 @@ if __name__ == "__main__":
                     joint=args.batch,
                     width=args.width,
                     delivery=args.delivery,
+                    salted=args.salted,
                 )
             )
         )
@@ -103,11 +109,12 @@ if __name__ == "__main__":
             data = {
                 "rate": args.rate,
                 "folded": args.folded,
-                "key": "0x" + key(profile, args.folded).hex(),
+                "key": "0x" + key(profile, args.folded, salted=args.salted).hex(),
                 "names": names,
                 "batch": args.batch,
                 "width": args.width,
                 "delivery": args.delivery,
+                "salted": args.salted,
             }
             if args.wasm is None:
                 print(json.dumps(data))
@@ -122,6 +129,7 @@ if __name__ == "__main__":
                     P3_NATIVE_WASM=str(args.wasm.resolve()),
                     P3_NATIVE_INIT=str(target),
                 )
+                env["P3_NATIVE_FORMAT"] = "DWWP3S03" if args.salted else "DWWP3N01"
                 env.pop("P3_NATIVE_PUBLIC", None)
                 if args.batch:
                     env["P3_AXIS_PROVER"] = str(args.axis_prover.resolve(strict=True))

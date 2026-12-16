@@ -19,7 +19,15 @@ def hash256(data):
     )
 
 
-def key(profile, folded=False):
+def key(profile, folded=False, *, salted=False):
+    if salted:
+        if not folded:
+            raise ValueError("S03 requires the folded profile")
+        return hash256(
+            b"DWWP3S03\x03Pool5/Poly64-192/Keccak256/23/104/4/2/4/ood1/pow0/salt8/fold6/"
+            + bytes([profile.rate])
+            + Plan().encode()
+        )
     return hash256(
         b"DREGG/P3/NATIVE/v1".ljust(32, b"\0")
         + hash256(Plan().encode())

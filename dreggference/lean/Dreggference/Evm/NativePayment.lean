@@ -59,16 +59,17 @@ private def solo (l : Links) (off : Nat) := seqList [
   need (eNe (eShr (cd (off+320)) (c 224)) (c tag))]
 
 -- The reduction writes root || point || value over its own input buffer.
-private def reduce (l : Links) (s p : EvmStmt) (batch : Bool := false) := seqList [
-  need (eEq (eShr (eCalldataLoad p) (c 192)) (c 0x44575750334e3031)),
+private def reduce (l : Links) (s p : EvmStmt) (batch : Bool := false) (salted : Bool := false) := seqList [
+  need (eEq (eShr (eCalldataLoad p) (c 192)) (c (if salted then 0x4457575033533033 else 0x44575750334e3031))),
   calldataCopy (c data) s (c 352),
   calldataCopy (c (data+352)) (eAdd p (c 8)) (c 2840),
   if batch then calldataCopy (c (data+3192)) (eAdd p (c 2848)) (c 192) else .skip,
   need (eStaticCall eGas (c l.air) (c data) (c (if batch then 3384 else 3192)) (c data) (c 608)),
   need (eEq eReturndataSize (c 608))]
-private def opening (l : Links) (p n : EvmStmt) := seqList [
+private def opening (l : Links) (p n : EvmStmt) (salted : Bool := false) := seqList [
   calldataCopy (c (data+608)) p n,
-  need (eStaticCall eGas (c l.pcs) (c data) (eAdd (c 608) n) (c result) (c 32)),
+  if salted then calldataCopy (eAdd (c (data+608)) n) (c 132) (c 352) else .skip,
+  need (eStaticCall eGas (c l.pcs) (c data) (eAdd (c (if salted then 960 else 608)) n) (c result) (c 32)),
   need (eEq eReturndataSize (c 32)), need (eEq (m result) (c 1))]
 private def verify (l : Links) (s : EvmStmt) (p : Nat) := seqList [
   reduce l s (c p), opening l (c (p+2848)) (eSub (m len) (c 2848))]
@@ -162,7 +163,7 @@ private def viaBook (l : Links) := seqList [
   pay l 100 leftId,stopOk]
 
 -- Delivery bytes and vault effects share one atomic transaction.
-private def delivered (l : Links) (batch : Bool) :=
+private def delivered (l : Links) (batch salted : Bool) :=
  let extra := if batch then 192 else 0
  seqList [
   check 4 96,check 36 480,check 68 6912,check 484 6386,
@@ -171,8 +172,8 @@ private def delivered (l : Links) (batch : Bool) :=
   need (eEq (eKeccakMem (c data) (c 6386)) (cd 452)),
   need (eEq (eShr (cd 516) (c 192)) (c 0x445247554d454d31)),
   fresh l 132 [64,96],
-  reduce l (c 132) (c 6948) batch,
-  opening l (c (6948+2848+extra)) (eSub (m len) (c (2848+extra))),
+  reduce l (c 132) (c 6948) batch salted,
+  opening l (c (6948+2848+extra)) (eSub (m len) (c (2848+extra))) salted,
   pay l 132 leftId,
   put data (c 32),put (data+32) (c (352+6386)),
   calldataCopy (c (data+64)) (c 132) (c 352),
@@ -188,8 +189,8 @@ def configured (l : Links) (batch delivery : Bool) : EvmProg := {
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
-        [("spendDelivered(bytes,bytes,bytes)",delivered l false)] ++
-        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true)] else [])
+        [("spendDelivered(bytes,bytes,bytes)",delivered l false false)] ++
+        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true false)] else [])
       else [
       ("spend(bytes,bytes)", spend l),
       ("prepare(bytes,bytes)", prepare l),
@@ -200,6 +201,16 @@ def configured (l : Links) (batch delivery : Bool) : EvmProg := {
       ("settlePair(uint256,bytes,bytes)", settle l false),
       ("clearExpired(uint256,bytes,bytes)", settle l true)] ++
       (if batch then [("spendViaBook(bytes,bytes)", viaBook l)] else []))
+      (revertErr "InvalidPayment()")] }
+
+-- The salted deployment exposes only the statement-bound delivery ABI.
+def saltedDelivery (l : Links) : EvmProg := {
+  fns := #[]
+  main := seqList [
+    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    selectorDispatch [
+      ("verifyReceipt(bytes32,bytes32,bytes)",callback l),
+      ("spendDelivered(bytes,bytes,bytes)",delivered l false true)]
       (revertErr "InvalidPayment()")] }
 
 def linked (l : Links) (batch : Bool) := configured l batch false
@@ -230,4 +241,12 @@ theorem configured_refines (l : Links) (b d : Bool) (code : ByteArray)
     ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((configured l b d).eval ctx s) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 #assert_std_axioms configured_refines
+
+theorem saltedDelivery_refines (l : Links) (code : ByteArray)
+    (hc : (saltedDelivery l).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms saltedDelivery_refines
 end Dreggference.Evm.NativePayment

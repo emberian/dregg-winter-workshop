@@ -20,8 +20,26 @@ const directMethod = `async proveEvm(input, schedule = EVM_DEMO_SCHEDULE, rowLab
   }
   `;
 
+// Key is checked before the local browser receives funded notes.
+export function checkNativeWalletKey(path, key, requireKey) {
+  const module=new WebAssembly.Module(readFileSync(path));
+  const exports=new WebAssembly.Instance(module).exports;
+  if(typeof exports.dw_evm_program_key!=="function") {
+    assert.ok(!requireKey, "Expected a wallet with a compiled program key");
+    return;
+  }
+  assert.equal(exports.dw_evm_program_key(),0);
+  const ptr=exports.dw_result_ptr();
+  assert.equal(exports.dw_result_len(),32);
+  const actual="0x"+Buffer.from(exports.memory.buffer,ptr,32).toString("hex");
+  exports.dw_result_clear();
+  assert.equal(actual,key,"Wallet and deployment proof keys differ");
+}
+
 export async function installNativeVault(page, path) {
   assert.equal(page.url(), "about:blank", "Install the opt-in vault before navigation");
+  const format=process.env.P3_NATIVE_FORMAT || "DWWP3N01";
+  assert.ok(["DWWP3N01","DWWP3S03"].includes(format));
   const wasm = readFileSync(path);
   const module = new WebAssembly.Module(wasm);
   assert.deepEqual(WebAssembly.Module.imports(module), [], "Unexpected browser vault host import");
@@ -45,7 +63,7 @@ export async function installNativeVault(page, path) {
     assert.ok(start >= 0 && end > start && text.slice(start,end).includes('"dw_evm_prove"'),
       "Vault client ABI changed. Refuse the older proof path.");
     await route.fulfill({ status:200, contentType:"text/javascript",
-      body: text.slice(0,start) + directMethod + text.slice(end),
+      body: text.slice(0,start) + directMethod.replace("DWWP3N01",format) + text.slice(end),
       headers: { "Cache-Control": "no-store" } });
   });
 }

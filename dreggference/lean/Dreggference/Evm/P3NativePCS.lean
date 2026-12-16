@@ -58,9 +58,12 @@ private def paths (m : Modules) := rows m + bytesRows m
 
 -- P3 absorbs the full point via high coordinates and 64 low weights.
 -- The tensor supplied to this transcript must open to the claimed value.
-private def transcript (m : Modules) := seqList [
+private def extra (salted : Bool) (n : Nat) := if salted then n*64 else 0
+private def suffix (salted : Bool) := if salted then 352 else 0
+private def transcript (salted : Bool) (m : Modules) := seqList [
   read work 0 584, read (work+584) 608 3256,
-  invoke m.transcript (c 3840) coins (bytesDraws m)]
+  if salted then calldataCopy (c (work+3840)) (eSub eCalldataSize (c 352)) (c 352) else .skip,
+  invoke m.transcript (c (3840+suffix salted)) coins (bytesDraws m)]
 
 private def switchRing (m : Modules) := seqList [
   read work 584 24, read (work+24) 32 552, read (work+576) 608 1536,
@@ -68,22 +71,31 @@ private def switchRing (m : Modules) := seqList [
   if m.folded then read (work+2880) body (advice m) else seqList [],
   invoke m.ring (c (2880+advice m)) close 48]
 
-private def authenticate (m : Modules) :=
+-- Rows remain contiguous for the fold kernel. Salt columns are only
+-- transmitted to the authentication kernel. The public statement suffix
+-- is supplied by the router and never consumed as a Merkle path.
+private def authenticate (salted : Bool) (m : Modules) :=
   let a := 128*m.n0
   let b := 384*m.n1
   let d := 384*m.n2
-  let j := work+32+a+4*m.n0
-  let k := j+32+b+4*m.n1
-  let endRows := k+32+d+4*m.n2
-  let trailing := eSub eCalldataSize (c (paths m))
+  let x := extra salted m.n0
+  let y := extra salted m.n1
+  let z := extra salted m.n2
+  let j := work+32+a+x+4*m.n0
+  let k := j+32+b+y+4*m.n1
+  let endRows := k+32+d+z+4*m.n2
+  let trailing := eSub eCalldataSize (c (paths m+x+y+z+suffix salted))
   seqList [
     read work 0 32, read (work+32) (rows m) a,
-    move (work+32+a) (coins+768) (4*m.n0),
+    if salted then read (work+32+a) (paths m) x else .skip,
+    move (work+32+a+x) (coins+768) (4*m.n0),
     read j 2360 32, read (j+32) (rows m+a) b,
-    move (j+32+b) (coins+768+4*m.n0) (4*m.n1),
+    if salted then read (j+32+b) (paths m+x) y else .skip,
+    move (j+32+b+y) (coins+768+4*m.n0) (4*m.n1),
     read k 2608 32, read (k+32) (rows m+a+b) d,
-    move (k+32+d) (coins+768+4*(m.n0+m.n1)) (4*m.n2),
-    calldataCopy (c endRows) (c (paths m)) trailing,
+    if salted then read (k+32+d) (paths m+x+y) z else .skip,
+    move (k+32+d+z) (coins+768+4*(m.n0+m.n1)) (4*m.n2),
+    calldataCopy (c endRows) (c (paths m+x+y+z)) trailing,
     check m.merkle (eAdd (c (endRows-work)) trailing)]
 
 -- STATICCALL consumes all input before the output overwrites it.
@@ -98,17 +110,21 @@ private def decide (m : Modules) := seqList [
   read (work+1464) 3624 240, read (work+1704) 2856 768,
   check m.constraints (c (2472 + bytesFold m))]
 
-def prog (m : Modules) (meter : Bool) : EvmProg :=
-  let calls := [transcript m, switchRing m, authenticate m, foldRows m, decide m]
+def profile (salted : Bool) (m : Modules) (meter : Bool) : EvmProg :=
+  let start := paths m + extra salted (m.n0+m.n1+m.n2) + suffix salted
+  let calls := [transcript salted m, switchRing m, authenticate salted m, foldRows m, decide m]
   let mark := fun i => if meter then put (32*i) eGas else seqList []
   let maxPaths := 32*(m.n0*m.height+m.n1*(m.height-2)+m.n2*(m.height-3))
   { fns := #[]
     main := seqList [
-      need (eIsZero eCallvalue), need (eGe eCalldataSize (c (paths m))),
-      need (eLe eCalldataSize (c (paths m+maxPaths))),
+      need (eIsZero eCallvalue), need (eGe eCalldataSize (c start)),
+      need (eLe eCalldataSize (c (start+maxPaths))),
+      if salted then need (eIsZero (eMod (eSub eCalldataSize (c start)) (c 32))) else .skip,
       mark 0, seqList (calls.zipIdx.flatMap fun (action,i) => [action,mark (i+1)]),
       if meter then returnWords ((List.range 6).map fun i => atM (32*i))
       else returnWords [c 1]] }
+
+def prog := profile false
 
 theorem prog_refines (m : Modules) (meter : Bool) (code : ByteArray)
     (hc : (prog m meter).compile = .ok code)
@@ -118,4 +134,12 @@ theorem prog_refines (m : Modules) (meter : Bool) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem profile_refines (s : Bool) (m : Modules) (meter : Bool) (code : ByteArray)
+    (hc : (profile s m meter).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((profile s m meter).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms profile_refines
 end Dreggference.Evm.P3NativePCS

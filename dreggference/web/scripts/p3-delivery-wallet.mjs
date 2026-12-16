@@ -40,13 +40,34 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
       inputs:s.paths.map((path,i)=>({index:i,path,note:{amount:100n,ownerRoot,salt:new Uint8Array(24).fill(i+1)}})),
       outputs,withdrawal:0n,recipient:new Uint8Array(20),memoHash:keccak_256(memo)},schedule,true);
     return {statement:bytesToHex(proof.statement),proof:bytesToHex(proof.proofBytes),memo:bytesToHex(memo),
-      memoMs,proofMs:performance.now()-start};
+      memoMs,proofMs:performance.now()-start,walletMemoryBytes:(await vault.stats()).memoryBytes};
   },{address:vault,descriptor,schedule});
   await source.page.context().close();
   source=null;
   const action=(p,m=packet.memo)=>encode("spendDelivered(bytes,bytes,bytes)",p.statement,m,p.proof);
   const refuse=async data=>assert.rejects(()=>rpc("eth_call",{to:verifier,data,gas:"0x1000000"},"latest"),/revert/i);
   const change=s=>(s[0]==="0"?"1":"0")+s.slice(1);
+  if(rows.salted) {
+    assert.equal(Buffer.from(packet.proof.slice(0,16),"hex").toString(),"DWWP3S03");
+    const [a,b,d]=rows.rate===5?[43,31,22]:[27,22,17];
+    const start=8+2840+3256+3624+128*a+384*(b+d);
+    // S03 sends all row salts contiguously before the path frontiers.
+    for(const offset of [start,start+64*a,start+64*(a+b),start+64*(a+b+d)-1]) {
+      const pos=offset*2;
+      await refuse(action({...packet,proof:packet.proof.slice(0,pos)+change(packet.proof.slice(pos))}));
+    }
+    await refuse(action({...packet,proof:packet.proof.slice(0,start*2)+packet.proof.slice((start+1)*2)}));
+    await refuse(action({...packet,proof:packet.proof.slice(0,start*2)+"00"+packet.proof.slice(start*2)}));
+    // Isolate the final statement binding from the router's memo check.
+    const {air,pcs}=rows.saltedKernels;
+    const read=await rpc("eth_call",{to:air,data:"0x"+packet.statement+packet.proof.slice(16,5696)},"latest");
+    assert.equal(read.length,2+1216);
+    const opening=read+packet.proof.slice(5696);
+    assert.equal(await rpc("eth_call",{to:pcs,data:opening+packet.statement},"latest"),"0x"+word(1));
+    await assert.rejects(()=>rpc("eth_call",{to:pcs,data:opening+change(packet.statement)},"latest"),/revert/i);
+    const n01=Buffer.from("DWWP3N01").toString("hex")+packet.proof.slice(16);
+    await refuse(action({...packet,proof:n01}));
+  }
   await refuse(action(packet,change(packet.memo)));
   await refuse(action(packet,packet.memo.slice(2)));
   await refuse(action({...packet,proof:packet.proof.slice(0,-2)+change(packet.proof.slice(-2))}));
@@ -172,8 +193,8 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
   assert.equal(await rpc("eth_getTransactionCount",relay,"latest"),relayNonce);
   assert.equal(await balance(vault),0n);
   const transfer=wireCost(tx,gas(receipt));
-  console.log(JSON.stringify({deliverySettled:true,independentGasAccounts:true,invoiceRetained:false,memoBytes:packet.memo.length/2,
-    memoMs:packet.memoMs,proofMs:packet.proofMs,transfer,publication:gas(pub),exits,
+  console.log(JSON.stringify({deliverySettled:true,rate:rows.rate,salted:!!rows.salted,proofBytes:packet.proof.length/2,independentGasAccounts:true,invoiceRetained:false,memoBytes:packet.memo.length/2,
+    memoMs:packet.memoMs,proofMs:packet.proofMs,walletMemoryBytes:packet.walletMemoryBytes,transfer,publication:gas(pub),exits,
     throughRecipientExit:transfer.gas+gas(pub)+exits[0].wire.gas+exits[0].publication,
     throughAllExits:transfer.gas+gas(pub)+exits.reduce((n,e)=>n+e.wire.gas+e.publication,0),emptyReserves:true}));
 }

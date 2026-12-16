@@ -129,7 +129,7 @@ private def positions (count height offset : Nat) : EvmStmt :=
 -- Consecutive draws share a digest. A new absorption discards any
 -- unused bytes. At a query boundary, position draws precede a field
 -- draw, which can straddle the last two digests.
-private def squeeze (len start draws : Nat) (count : Nat := 0) (height : Nat := 0) (offset : Nat := 0) : EvmStmt :=
+private def squeeze (salted : Bool) (len start draws : Nat) (count : Nat := 0) (height : Nat := 0) (offset : Nat := 0) : EvmStmt :=
   let skip := 8*count
   let hashes := (skip+24*draws+31)/32
   let rounds := (List.range hashes).map fun i =>
@@ -138,7 +138,10 @@ private def squeeze (len start draws : Nat) (count : Nat := 0) (height : Nat := 
     let copied := pos-skip
     let n := min (32-dropped) (24*draws-copied)
     seqList [
-      put buf (eKeccakMem (c buf) (c (if i=0 then len else 32))),
+      if salted then seqList [
+        put (buf-32) (c 0x445757503353303302),
+        put buf (eKeccakMem (c (buf-9)) (c (9 + if i=0 then len else 32)))]
+      else put buf (eKeccakMem (c buf) (c (if i=0 then len else 32))),
       if pos < skip then put (raw+pos) (get buf) else .skip,
       if n > 0 then seqList [
         .callFn 0, mcopy (c (result+24*start+copied)) (c (reversed+dropped)) (c n)]
@@ -147,45 +150,52 @@ private def squeeze (len start draws : Nat) (count : Nat := 0) (height : Nat := 
 
 -- Ring input is exactly the six low coordinates. An empty address,
 -- a failed call or a different return size cannot provide the weights.
-private def initial (ring : Nat) : EvmStmt := seqList [
+private def initial (ring vk : Nat) : EvmStmt := seqList [
   tag 0 commitTag, read (buf+112) 0 32,
   tag 144 claimsTag, read (buf+288) 32 408,
   read low 440 144,
   c 1536, c (buf+696), c 144, c low, c ring, eGas, op 0xfa,
   c ok, op 0x52, need (eAnd (get ok) (eEq eReturndataSize (c 1536))),
-  read (buf+2232) 584 1536, squeeze 3768 0 9]
+  read (buf+2232) 584 1536,
+  if vk == 0 then squeeze false 3768 0 9 else seqList [
+    -- S03 challenger starts with the program and 352-byte statement.
+    mcopy (c (buf+384)) (c buf) (c 3768),
+    put buf (c vk), read (buf+32) 3840 352, squeeze true 4152 0 9]]
 
 -- The first pair in each group absorbs a protocol label, including
 -- the distinct label for the final five quadratic rounds.
-private def quadratic (src start n : Nat) (label : List Nat) : EvmStmt :=
+private def quadratic (salted : Bool) (src start n : Nat) (label : List Nat) : EvmStmt :=
   seqList ((List.range n).map fun i =>
     let pos := if i=0 then 152 else 32
     seqList [
       if i=0 then tag 32 label else .skip,
-      read (buf+pos) (src+48*i) 48, squeeze (pos+48) (start+i) 1])
+      read (buf+pos) (src+48*i) 48, squeeze salted (pos+48) (start+i) 1])
 
-private def commitRound (src start count height offset : Nat) : EvmStmt :=
+private def commitRound (salted : Bool) (src start count height offset : Nat) : EvmStmt :=
   seqList [
-    read (buf+32) src 32, squeeze 64 start 1,
-    read (buf+32) (src+32) 24, squeeze 56 (start+1) 1 count height offset]
+    read (buf+32) src 32, squeeze salted 64 start 1,
+    read (buf+32) (src+32) 24, squeeze salted 56 (start+1) 1 count height offset]
 
-def prog (rate ring : Nat) : EvmProg :=
+def profile (rate ring vk : Nat) : EvmProg :=
+  let salted := vk != 0
   let (n₀,n₁,n₂) := if rate=8 then (27,22,17) else (43,31,22)
   { fns := #[reverseDigest]
     main := if (rate=5 ∨ rate=8) ∧ 0 < ring ∧ ring < 2^160 then seqList [
-      need (eIsZero eCallvalue), need (eEq eCalldataSize (c 3840)),
-      initial ring,
-      tag 32 oodTag, squeeze 200 9 1,
-      read (buf+32) 2120 24, tag 56 (whirTag rate), squeeze 672 10 1,
-      quadratic 2144 11 4 quadTag,
-      commitRound 2336 15 n₀ (rate+13) 0,
-      quadratic 2392 17 4 quadTag,
-      commitRound 2584 21 n₁ (rate+11) n₀,
-      quadratic 2640 23 4 quadTag,
-      read (buf+32) 2832 768, squeeze 800 27 0 n₂ (rate+10) (n₀+n₁),
-      quadratic 3600 27 5 lastTag,
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c (if salted then 4192 else 3840))),
+      initial ring vk,
+      tag 32 oodTag, squeeze salted 200 9 1,
+      read (buf+32) 2120 24, tag 56 (whirTag rate), squeeze salted 672 10 1,
+      quadratic salted 2144 11 4 quadTag,
+      commitRound salted 2336 15 n₀ (rate+13) 0,
+      quadratic salted 2392 17 4 quadTag,
+      commitRound salted 2584 21 n₁ (rate+11) n₀,
+      quadratic salted 2640 23 4 quadTag,
+      read (buf+32) 2832 768, squeeze salted 800 27 0 n₂ (rate+10) (n₀+n₁),
+      quadratic salted 3600 27 5 lastTag,
       c (768+4*(n₀+n₁+n₂)), c result, .halt .returnOp]
     else revertErr "InvalidP3NativeConfig()" }
+
+def prog (rate ring : Nat) := profile rate ring 0
 
 theorem prog_refines (rate ring : Nat) (code : ByteArray)
     (hc : (prog rate ring).compile = .ok code)
@@ -196,4 +206,12 @@ theorem prog_refines (rate ring : Nat) (code : ByteArray)
 
 #assert_std_axioms prog_refines
 
+
+theorem profile_refines (r a vk : Nat) (code : ByteArray)
+    (hc : (profile r a vk).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((profile r a vk).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms profile_refines
 end Dreggference.Evm.P3NativeTranscript

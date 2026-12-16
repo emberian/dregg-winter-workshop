@@ -9,7 +9,7 @@ const selector = (s:string) => "0x"+bytesToHex(keccak_256(textBytes(s)).slice(0,
 
 export function encodeDeliveredSpend(statement:Uint8Array, memo:Uint8Array, proof:Uint8Array) {
   if(statement.length!==352 || memo.length!==6386 || bytesToHex(keccak_256(memo))!==bytesToHex(statement.slice(320)) ||
-      bytesToHex(proof.slice(0,8))!==bytesToHex(textBytes("DWWP3N01"))) throw new Error("Invalid delivered spend");
+      !["DWWP3N01","DWWP3S03"].some(tag=>bytesToHex(proof.slice(0,8))===bytesToHex(textBytes(tag)))) throw new Error("Invalid delivered spend");
   let head="",body="";
   for(const bytes of [statement,memo,proof]) {
     head+=word(96+body.length/2);

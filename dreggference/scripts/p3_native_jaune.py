@@ -133,7 +133,17 @@ def main (args : List String) : IO Unit := do
         }
 
 
-def bundle(profile, folded, pool, addresses, *, joint=False, width=8, delivery=False):
+def bundle(
+    profile,
+    folded,
+    pool,
+    addresses,
+    *,
+    joint=False,
+    width=8,
+    delivery=False,
+    salted=False,
+):
     links = [int(a, 16) for a in [pool, *addresses]]
     if any(not 0 < a < 2**160 for a in links) or len(set(links)) != len(links):
         raise ValueError("invalid local deployment addresses")
@@ -142,7 +152,7 @@ def bundle(profile, folded, pool, addresses, *, joint=False, width=8, delivery=F
     ]
     schedule_args = (profile.depths[0], *profile.counts)
     schedule_text = " ".join(map(str, schedule_args))
-    vk = int.from_bytes(key(profile, folded), "big")
+    vk = int.from_bytes(key(profile, folded, salted=salted), "big")
     book_prog, wire_prog = schedule(book)
     params = ", ".join(map(str, (*schedule_args, *links[1:6])))
     mode = str(folded).lower()
@@ -197,6 +207,18 @@ def bundle(profile, folded, pool, addresses, *, joint=False, width=8, delivery=F
     if delivery:
         programs["router"] = (
             f"NativePayment.configured ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()} true"
+        )
+    if salted:
+        if not delivery or joint or not folded:
+            raise ValueError("S03 is an isolated folded delivery profile")
+        programs.update(
+            {
+                "transcript": f"P3NativeTranscript.profile {rate} {ring} {vk}",
+                "merkle": f"P3Merkle.profile true {schedule_text}",
+                "pcs": f"P3NativePCS.profile true ⟨{mode}, {params}⟩ false",
+                "air": f"P3NativeAir.profile true {vk} {regular} {ordinary_addr} 0",
+                "router": f"NativePayment.saltedDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩",
+            }
         )
     programs = compile_programs(names, programs)
     return [
