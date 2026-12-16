@@ -332,3 +332,105 @@ with resident weights, local calculation remains far cheaper. The next
 performance target is retaining independently verified prepared weights
 across leases on both sides while refreshing session masks and retaining
 retirement state. No result here establishes a speed advantage.
+
+## Performance pass · 15 December, persvati
+
+Run the reproduction above with the new worker and the same trusted
+R1 cache. The final binaries in the private tree can also be run directly.
+
+```sh
+cd ~/mdpool/dww-compute
+export DPW_LIVE_WORKER_BIN="$PWD/operator" PRIVATE_BUYER="$PWD/buyer-final"
+export PRIVATE_SKETCH_DIR="$PWD/purchase-sketch" RAYON_NUM_THREADS=2
+export DREGG_BONSAI_2B_GGUF="$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
+export AUDIT_PROJECTIONS=1 DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240
+export DPW_RESIDENT_LEASES=3
+SWARM_MEM_MAX=16G swarm-build taskset -c 6,7 /usr/bin/time -v ./perf-purchase resident
+```
+
+`resident` buys the same fixed continuation on three independent local
+auction ledgers. Each has a fresh funding leaf, keys for encrypted work,
+buyer process, outbox, claim and settlement. One C++ process retains
+public weights and their device copies. It admits each new leaf once, one
+client at a time. Set DPW_RESIDENT_LEASES from 1 to 4096 (default 4096).
+The worker exits at that limit instead of evicting replay history. Only the trusted local operator
+writes the credit file. Restart and export tests remain separate.
+
+| Controlled change | Measurement |
+|---|---|
+| PTQ1 panels, packed trit extraction | Worker registration 18.87 → 8.25 s |
+| Four independent TurboSHAKE leaves per vector | 8.25 → 6.59 s |
+| 16×16 byte transpose in registers | 6.59 → 1.43 s |
+| Buyer registration memo hit | Non-worker portion about 21 s → 0.2 s |
+| Reuse warm device and quantized weights | Both sides together 0.19 s |
+| Joint Vulkan dispatch, 8 blocks | CHAIN timestamps 7240 → 3173 ms, decode 9.59 → 6.46 s |
+| CPU AVX512 scan plus Vulkan packing | Warm 5.19 / 5.18 s vs 6.19 / 7.29 s for both GPU stages |
+
+The CPU reconstructs signed dot products from two 31-bit radix limbs
+in i128 before reducing modulo the stream modulus. The Vulkan path
+remains available by unsetting DPW_STREAM_CPU_SCAN. GPU scans were
+only 45 ms of shader time in one warm run, but synchronous uploads
+waited 1889 ms on the queue. In the hybrid path those waits fell to
+40 ms. Timings overlap. Staging before prefill moved some work into
+local prefill without a consistent total improvement, so it was dropped.
+
+For a joint pack the DFT still uses the distinct public spectra for
+each matrix. Consecutive results occupy different ranges of a common
+buffer, followed by one dispatch of independent Horner chains. At
+n=2048, scratch costs 32 MiB per block. DPW_WINDOW_BLOCKS defaults to
+8 (256 MiB), 1 disables grouping, maximum 16. No batch crosses a paid
+window or KSK. A larger F-hat cache matters on this APU. With the old
+8192 MiB budget, repeated sweeps evicted public spectra. At 10240 MiB
+the warm traces had no column transform or transpose work. A resident
+DRM sample reported 9525 MiB of VRAM allocations. The integrated GPU
+shares system memory. Do not add this figure to process RSS as if both
+were disjoint. Cold / warm hybrid host uploads were 356474888 / 2621440 B.
+GPU readback was 4620288 B. DPW payload sizes did not change.
+
+Buyer memos total 2288640 B and are built only after full registration.
+Their keyed tags cover the sketch entry digest, raw PTQ1 blocks,
+dimensions, name, index and scales. A hit still checks the authenticated
+record, non-degeneracy, scheme, CRS, layer, geometry and remote hashes.
+A damaged memo caused one miss and 95 hits. The sketch itself remains
+mandatory. Corruption at answer 54 burned one record. The next purchase
+refreshed just that one in 1.90 s and invalidated the corresponding memo.
+
+GLM and Kimi suggested byte comparisons, resource bounds, failed memo
+I/O and zero-column controls. Optional memo I/O now falls back to full
+registration. The C++ regression passed including partial columns,
+zero/invalid scales, SIMD/scalar digests and signed scan extremes. The
+Rust packed client passed 14 tests with 3 ignored. DPW_WINDOW_PARITY=1
+compared all 96 masks against independent per-matrix dispatches. With
+GPU verification doubled and a first-run fault injected the worker
+still stopped at 24 accepted queries without payment. Restart finished
+48 + 48, and signed corruption earned only the first two ticks.
+
+Registration memo 4902488b2, kernels aa07b4eef, resident driver 29074fa38.
+The registration sequence was measured progressively on the same file.
+No pre-existing memo means full buyer validation (about 21 s beyond
+worker preparation). Creating the private sketches is still a separate
+249 s first-use cost. Profile traces are from persvati in the private
+compute tree (memo1, memo2, joint8, simd-gpu, simd-hybrid, transpose,
+parity, serial, allgpu). Independent leases retain no previous buyer
+session. The grade of confidentiality is unchanged. A trusted operator
+must rotate the process and never republish a spent grant.
+
+A follow-up review suggested checking the high-limb accumulator and
+admission at capacity. Both the source and test binary use the high
+accumulator for the high product; the reported low-accumulator typo
+was absent. The signed extreme-value test and real projection oracle
+passed. An idle TCP connection could have burned a leaf before work.
+Admission now consumes the grant on first successful group registration.
+
+Final unprofiled operator.log included a zero-frame probe before the first
+registration and retirement at three leases. One operator quantized
+96 matrices total. All three jobs passed bitwise CPU comparisons, 96
+receipt checks, four ticks, 16 malformed-claim controls and 8 / 132
+collection. First lease with buyer memos but a new worker took 13.46 s.
+Warm leases were 11.25 / 10.98 s end to end, including 5.77 / 5.47 s
+for decode, 189 / 201 ms registration. Peak process RSS 2339196 KiB.
+The fastest warm hybrid control was 5.11 s at 10.36 s end to end.
+The public registration cache changes startup cost, not the protocol's
+network volume. Roughly 3.2 s of measured CHAIN shader work remains per
+decode even after grouping. These timings are observations, not a lower
+bound. Local CPU decode with resident weights was still around 0.14 s.
