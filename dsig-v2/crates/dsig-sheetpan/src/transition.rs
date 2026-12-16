@@ -345,6 +345,33 @@ impl Transition {
     /// stage has at most Q complete fibers and one sibling per level per
     /// query. Merging paths and eliding folded symbols can only save bytes.
     pub fn receipt_bound(&self) -> usize {
+        let p = &self.vk.pcs_params;
+        self.fixed_receipt_bytes()
+            + p.queries
+                * p.fold_schedule
+                    .iter()
+                    .zip(p.stage_leaf_bits())
+                    .enumerate()
+                    .map(|(i, (&fold, height))| {
+                        (1usize << fold)
+                            * if i == 0 {
+                                8
+                            } else {
+                                dsig_binfield::BIN_EXT_BYTES
+                            }
+                            + height * dsig_binfield::BIN_DIGEST_BYTES
+                    })
+                    .sum::<usize>()
+    }
+
+    /// Opt-in receipt ceiling for merged openings, including the same
+    /// two external canopies as [`Self::receipt_bound`]. No framing prefix.
+    pub fn tight_receipt_bound(&self) -> Result<usize, StepError> {
+        let payload = self.vk.pcs_params.merged_payload_bound().map_err(|_| StepError::Codec)?;
+        self.fixed_receipt_bytes().checked_add(payload).ok_or(StepError::Codec)
+    }
+
+    fn fixed_receipt_bytes(&self) -> usize {
         let parent = crate::circuit_layout::genesis_dummy_for_batch(
             self.key_digest(),
             self.vk.slots.batch_tau_l.len(),
@@ -363,23 +390,7 @@ impl Transition {
             o.ext_fibers.clear();
             o.siblings.clear();
         }
-        let p = &self.vk.pcs_params;
         skeleton.to_bytes().len()
-            + p.queries
-                * p.fold_schedule
-                    .iter()
-                    .zip(p.stage_leaf_bits())
-                    .enumerate()
-                    .map(|(i, (&fold, height))| {
-                        (1usize << fold)
-                            * if i == 0 {
-                                8
-                            } else {
-                                dsig_binfield::BIN_EXT_BYTES
-                            }
-                            + height * dsig_binfield::BIN_DIGEST_BYTES
-                    })
-                    .sum::<usize>()
     }
 
     /// Check a concrete application block locally, including every link.
