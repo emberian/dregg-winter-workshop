@@ -153,3 +153,45 @@ local bases and multiplying child masses with the complementary bit
 therefore gives the same recursion on bounded-size pieces. The executable
 tests cover the K₄ family. No balanced bounded-piece decomposition is
 assumed for arbitrary regular matroids.
+
+## How much can be promised before a draw?
+
+Freeze the pool with positive weights. A portfolio S owns the aggregate
+proceeds of some labelled edges. Each selected edge pays one fungible
+unit with the same maturity and recourse. The minimum total in any draw
+is exactly the number of components of the graph after deleting S, minus
+one. Every tree must bridge those components using owned edges. Conversely,
+span each component with unowned edges, contract the components and pick a
+tree between them. All these choices have positive probability.
+
+[claim_floor.py](claim_floor.py) evaluates this minimum on the same
+recursive network. At a node keep the two minima F,T conditional on the
+outside state. A tree can shed an edge on its terminal path to make a
+separating forest. A separating forest can add a crossing edge to make
+a tree. Consequently T−F is zero or one. Add the child F values, then
+use the six difference bits to index a table of 64 pairs of corrections.
+This follows by minimizing the child payouts over the sampler's legal
+patterns. After building the tree, changing membership of one leaf needs
+one such recombination per ancestor. This gives a guaranteed total. The
+distribution of the residual for arbitrary holdings can still be complex.
+
+On 11 edges the table agreed with explicit minimization over 192 trees
+and with the deletion formula for all 2,048 portfolios. On a full depth
+seven network, all 46,656 tickets in one top-level child pay **exactly**
+18,662 plus its one connection bit. Among the six children exactly three
+such bits pay. Pooling all six therefore frees three more certain units
+than summing their separate minima. Those units cannot also be sold as
+unencumbered contingent claims. Two equal-size portfolios scattered by
+a seeded shuffle guaranteed 438 and 463 units. These are examples, not
+a distributional estimate. Neither the certain amount nor the identity
+of a bundle should be assumed safe to disclose.
+
+One possible use is to irrevocably pledge a portfolio, issue a fixed
+claim against its floor, then pay the residual to its owner when needed.
+This requires control of the aggregate proceeds, a single accounting of
+encumbrances through splits and exits, and independently usable backing.
+It does not give the venue permission to reduce existing individual
+payouts. There is no private custody, funding or availability protocol in
+this calculation.
+
+    python3 -B docs/notes/epoch-mpc/claim_floor.py
