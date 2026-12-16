@@ -1,5 +1,7 @@
 # Bonsai and encrypted verification on one TPU v5e
 
+The [whole-model follow-up](whole-bonsai.md) includes compiler memory estimates for full 27B decode, capture, prefill and replay. Physical timings here cover kernels.
+
 16 December 2026. We ran seven benchmark groups on one Cloud TPU v5e with JAX 0.12.0.1. The [measurement records](tpu-vfhe-v5e.json) contain synchronized timings and correctness results. All groups passed. The inputs on the TPU were deterministic synthetic arrays. The encrypted verification kernels also have separate CPU checks, including a comparison on actual ciphertext digits. No model, prompt, client key or live ciphertext fixture went to the cloud.
 
 Two different problems have different winners here.

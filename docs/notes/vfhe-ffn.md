@@ -1,5 +1,7 @@
 # Verifying the encrypted C127 stack
 
+For synchronized readback and an optimized clear GPU denominator see the [matched pipeline measurements](whole-bonsai.md#single-server-fhe-and-cpugpu-overlap). The ratios below use encrypted evaluation alone as the denominator.
+
 The [checker](../../hfhss/crates/dark-pouw/src/single_server_fhe/folded.rs) verifies the actual ciphertexts coming out of three biased gated feed-forward blocks before the client decrypts anything. It authenticates the deterministic Fast30 arithmetic against the client's original input, public model and evaluation keys. One fresh private challenge checks all coefficients in a channel combination. The public model and keys are trusted local inputs. The evaluator's output is untrusted.
 
 The benchmark uses 9,216 packed positions, width 64, intermediate width 128, degree 18,432 (18 planes of 1,024), ten data primes and one special prime. These polynomial blocks omit SiLU, attention, token selection and bootstrapping. The result establishes no 27B encrypted inference, public proof, hidden model or mobile deployment.

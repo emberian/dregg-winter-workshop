@@ -1,0 +1,321 @@
+{
+  "target": "v5e:1x1",
+  "jax": "0.12.0.1",
+  "upstream": "8345ca30e4d4664c35d2f27805b7932b04dd1cac",
+  "scope": "Compiler estimates in bytes. 64 layers, 4096-token state, scalar decode and 32-row batches. No execution.",
+  "programs": {
+    "clear": {
+      "argument": 7629943808,
+      "output": 427296768,
+      "alias": 427295232,
+      "temp": 138649088,
+      "schedule": {
+        "entry_instructions": 16670,
+        "entry_counts": {
+          "fusion": 3327,
+          "while": 16,
+          "copy": 1051,
+          "concatenate": 0,
+          "copy-start": 715,
+          "slice-start": 994,
+          "tpu_custom_call": 257
+        },
+        "projection_calls_in_order": 257,
+        "other_mosaic_calls": 0,
+        "packed_routes": {
+          "w": {
+            "direct_parameters": 179,
+            "direct_bytes": 5569904640,
+            "copy_parameters": 29,
+            "copy_bytes": 228065280,
+            "slice_parameters": 49,
+            "slice_bytes": 601620480
+          },
+          "s": {
+            "slice_parameters": 164,
+            "slice_bytes": 290160640,
+            "copy_parameters": 92,
+            "copy_bytes": 89948160,
+            "direct_parameters": 1,
+            "direct_bytes": 19865600
+          }
+        },
+        "packed_dma": {
+          "w": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 50,
+              "1": 14,
+              "2": 85,
+              "3": 21,
+              "4": 38,
+              "5": 2,
+              "6": 15
+            },
+            "peak_outstanding_logical_bytes": 38010880
+          },
+          "s": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 300,
+              "1": 223,
+              "2": 53,
+              "3": 34,
+              "4": 13,
+              "5": 11
+            },
+            "peak_outstanding_logical_bytes": 5324800
+          }
+        },
+        "explicit_dma_logical_bytes": {
+          "copy_to_vmem": 510146560,
+          "slice_to_vmem": 1260879872,
+          "copy_to_other": 369098752
+        },
+        "non_vmem_dma_by_shape": {
+          "f32[48,128,128]": 32,
+          "bf16[4,4096,256]": 32
+        },
+        "packed_weight_and_scale_bytes": 6799564800,
+        "largest_scoped_vmem_region": 2245632,
+        "projection_results_in_space_1": 257,
+        "xla_bytes_accessed_hint": 9238642688
+      }
+    },
+    "record": {
+      "argument": 7629943808,
+      "output": 429602816,
+      "alias": 427295232,
+      "temp": 141859328,
+      "schedule": {
+        "entry_instructions": 16884,
+        "entry_counts": {
+          "fusion": 3327,
+          "while": 16,
+          "copy": 1051,
+          "concatenate": 1,
+          "copy-start": 794,
+          "slice-start": 990,
+          "tpu_custom_call": 257
+        },
+        "projection_calls_in_order": 257,
+        "other_mosaic_calls": 0,
+        "packed_routes": {
+          "w": {
+            "direct_parameters": 180,
+            "direct_bytes": 5592186880,
+            "slice_parameters": 49,
+            "slice_bytes": 587202560,
+            "copy_parameters": 28,
+            "copy_bytes": 220200960
+          },
+          "s": {
+            "slice_parameters": 163,
+            "slice_bytes": 288768000,
+            "copy_parameters": 92,
+            "copy_bytes": 89948160,
+            "direct_parameters": 2,
+            "direct_bytes": 21258240
+          }
+        },
+        "packed_dma": {
+          "w": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 53,
+              "1": 14,
+              "2": 82,
+              "3": 21,
+              "4": 38,
+              "5": 2,
+              "6": 14
+            },
+            "peak_outstanding_logical_bytes": 38010880
+          },
+          "s": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 296,
+              "1": 227,
+              "2": 51,
+              "3": 33,
+              "4": 13,
+              "5": 10
+            },
+            "peak_outstanding_logical_bytes": 5324800
+          }
+        },
+        "explicit_dma_logical_bytes": {
+          "copy_to_vmem": 503080960,
+          "slice_to_vmem": 1245069312,
+          "copy_to_other": 370911232
+        },
+        "non_vmem_dma_by_shape": {
+          "f32[5120]": 40,
+          "f32[48,128,128]": 32,
+          "bf16[4,4096,256]": 32,
+          "f32[248320]": 1
+        },
+        "packed_weight_and_scale_bytes": 6799564800,
+        "largest_scoped_vmem_region": 2245632,
+        "projection_results_in_space_1": 257,
+        "xla_bytes_accessed_hint": 9173152768
+      }
+    },
+    "prefill": {
+      "argument": 7629944320,
+      "output": 427296768,
+      "alias": 427295232,
+      "temp": 264840704,
+      "schedule": {
+        "entry_instructions": 12257,
+        "entry_counts": {
+          "fusion": 1972,
+          "while": 16,
+          "copy": 829,
+          "concatenate": 0,
+          "copy-start": 1050,
+          "slice-start": 1398,
+          "tpu_custom_call": 513
+        },
+        "projection_calls_in_order": 257,
+        "other_mosaic_calls": 256,
+        "packed_routes": {
+          "w": {
+            "slice_parameters": 99,
+            "slice_bytes": 1840250880,
+            "copy_parameters": 45,
+            "copy_bytes": 803471360,
+            "direct_parameters": 113,
+            "direct_bytes": 3755868160
+          },
+          "s": {
+            "slice_parameters": 148,
+            "slice_bytes": 268533760,
+            "copy_parameters": 107,
+            "copy_bytes": 108789760,
+            "direct_parameters": 2,
+            "direct_bytes": 22650880
+          }
+        },
+        "packed_dma": {
+          "w": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 204,
+              "1": 62,
+              "2": 130,
+              "3": 28,
+              "4": 1,
+              "5": 2,
+              "7": 14
+            },
+            "peak_outstanding_logical_bytes": 95682560
+          },
+          "s": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 229,
+              "1": 256,
+              "2": 116
+            },
+            "peak_outstanding_logical_bytes": 4669440
+          }
+        },
+        "explicit_dma_logical_bytes": {
+          "copy_to_vmem": 1093994770,
+          "slice_to_vmem": 2671869952,
+          "copy_to_other": 485767296
+        },
+        "non_vmem_dma_by_shape": {
+          "f32[48,32]": 45,
+          "f32[1,32,48,128]": 43,
+          "f32[48,32,128]": 45,
+          "bf16[4,4096,256]": 32,
+          "s32[32]": 1,
+          "f32[48,128,128]": 47
+        },
+        "packed_weight_and_scale_bytes": 6799564800,
+        "largest_scoped_vmem_region": 2965504,
+        "projection_results_in_space_1": 257,
+        "xla_bytes_accessed_hint": 20033118208
+      }
+    },
+    "replay": {
+      "argument": 7629944320,
+      "output": 427297280,
+      "alias": 427295232,
+      "temp": 263937536,
+      "schedule": {
+        "entry_instructions": 12177,
+        "entry_counts": {
+          "fusion": 1965,
+          "while": 16,
+          "copy": 826,
+          "concatenate": 0,
+          "copy-start": 1040,
+          "slice-start": 1390,
+          "tpu_custom_call": 514
+        },
+        "projection_calls_in_order": 257,
+        "other_mosaic_calls": 257,
+        "packed_routes": {
+          "w": {
+            "slice_parameters": 98,
+            "slice_bytes": 1832386560,
+            "copy_parameters": 47,
+            "copy_bytes": 829685760,
+            "direct_parameters": 112,
+            "direct_bytes": 3737518080
+          },
+          "s": {
+            "slice_parameters": 147,
+            "slice_bytes": 267141120,
+            "copy_parameters": 108,
+            "copy_bytes": 110182400,
+            "direct_parameters": 2,
+            "direct_bytes": 22650880
+          }
+        },
+        "packed_dma": {
+          "w": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 201,
+              "1": 63,
+              "2": 129,
+              "3": 30,
+              "4": 1,
+              "5": 1,
+              "7": 14
+            },
+            "peak_outstanding_logical_bytes": 95682560
+          },
+          "s": {
+            "projection_calls_strictly_between_start_and_done": {
+              "0": 227,
+              "1": 257,
+              "2": 114
+            },
+            "peak_outstanding_logical_bytes": 4669440
+          }
+        },
+        "explicit_dma_logical_bytes": {
+          "copy_to_vmem": 1119985810,
+          "slice_to_vmem": 2662612992,
+          "copy_to_other": 484182016
+        },
+        "non_vmem_dma_by_shape": {
+          "f32[48,32]": 43,
+          "f32[1,32,48,128]": 43,
+          "f32[48,32,128]": 43,
+          "bf16[4,4096,256]": 32,
+          "f32[48,128,128]": 47
+        },
+        "packed_weight_and_scale_bytes": 6799564800,
+        "largest_scoped_vmem_region": 2965504,
+        "projection_results_in_space_1": 257,
+        "xla_bytes_accessed_hint": 20163866624
+      }
+    }
+  },
+  "interpretation": [
+    "All 257 packed weight/scale pairs reach Mosaic in 64-layer order through direct operands or copy/slice DMA and concatenation only. No visible full weight unpack before Mosaic.",
+    "Entry order supplies scheduling opportunities, not actual overlap, wall time or DMA bandwidth. Only entry operations are counted. Pallas bodies and loop iterations are opaque.",
+    "DMA payload is the logical unpadded destination size at done. Outstanding bytes count start-to-done intervals only, not live buffers after done or allocator high-water marks.",
+    "S(1) denotes VMEM. XLA bytes-accessed is a compiler hint, not a measured HBM traffic figure."
+  ]
+}

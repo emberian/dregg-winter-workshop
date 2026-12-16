@@ -129,7 +129,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A fixed workload keeps all compared arms on the same nine rows.
     let prompt = [760, 6511, 314, 9338, 369];
     let steps = 5;
-    assert_eq!(&args[2..4], ["france", "5"]);
+    let compare = args[3] == "paired";
+    if compare {
+        assert!(
+            args[2] == "france"
+                && args.len() == 6
+                && args[5] == "paired"
+                && std::env::var_os("AUDIT").is_none()
+        );
+    } else {
+        assert_eq!(&args[2..4], ["france", "5"]);
+    }
     let mut child = if args.len() > 4 {
         let mut c = Command::new(&args[4])
             .arg(path)
@@ -155,6 +165,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rx: BufReader::new(c.stdout.take().unwrap()),
         }),
     };
+    if compare {
+        paired(&model, &mut run)?;
+        drop(run.pipe);
+        assert!(child.unwrap().wait()?.success());
+        return Ok(());
+    }
     let cfg = BonsaiRunConfig {
         chunk_w: 8,
         ..Default::default()
@@ -201,5 +217,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
+    Ok(())
+}
+
+include!("matched.rs");
+
+// Measure inference after loading the release and hashing its plan once.
+// Both paths use the same portable arithmetic and the same output digests.
+fn paired(model: &BonsaiGgufModel, run: &mut Run) -> Result<(), Box<dyn std::error::Error>> {
+    let prompt = [760, 6511, 314, 9338, 369];
+    let cfg = BonsaiRunConfig {
+        chunk_w: 8,
+        ..Default::default()
+    };
+    let chunk = cfg.try_chunk_buf_config()?;
+    let mode = VerifiableTokenMode::ChunkBuf;
+    let t = Instant::now();
+    let pin = model.verifiable_model_plan_digest(mode, chunk, 10, (MODE, 10));
+    eprintln!("pin_s={:.6}", t.elapsed().as_secs_f64());
+    let expected = "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691";
+    for (trial, checking) in MATCHED.into_iter().enumerate() {
+        let start = Instant::now();
+        let mut state = BonsaiModelState::new_for_model(model, chunk);
+        let mut transcript = VerifiablePassTranscript::new(pin, None, 0);
+        let mut ids = prompt.to_vec();
+        let mut tokens = vec![];
+        let mut times = vec![];
+        let before = run.remote;
+        for _ in 0..5 {
+            let tick = Instant::now();
+            let pos = state.pos;
+            let (_, logits, a, l) = forward_tokens_verifiable(
+                model,
+                run,
+                &mut state,
+                &ids,
+                mode,
+                false,
+                Some((MODE, 10)),
+            )?;
+            let next = argmax_f32(&logits);
+            transcript.push_pass(pos as u64, *ids.last().unwrap(), a, l, next);
+            ids = vec![next];
+            tokens.push(next);
+            times.push(tick.elapsed().as_secs_f64() * 1000.);
+        }
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        let digest = transcript
+            .verify()?
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        assert_eq!(digest, expected);
+        assert_eq!(state.total_gdn_wraps(), 0);
+        assert_eq!(run.calls, 1280 * (trial + 1));
+        println!("trial={trial} checks={checking} elapsed_ms={elapsed:.3} rpc_ms={:.3} steps_ms={times:?} tokens={tokens:?} transcript={digest}",(run.remote-before).as_secs_f64()*1000.);
+    }
     Ok(())
 }

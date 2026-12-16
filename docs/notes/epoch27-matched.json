@@ -1,0 +1,398 @@
+{
+  "host": "persvati",
+  "cpus": "0-7",
+  "checkpoint": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "prompt": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+  ],
+  "generated": [
+    11751,
+    13,
+    248046,
+    198,
+    248045
+  ],
+  "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+  "scope": "7 full requests per pair. Trial 0 warmup. 64 layers, five draws, ColMaxNorm7, ten-bit inputs. Timer includes local transitions, head, per-step transcript and projection IPC. Per-pair setup excluded. Compare only within pairs. Checked means masked-pilot verification on clear activations (matched), or buyer masks plus isolated worker and four private probes (buyer). Optional tags uses five masked M31 probes compiled into 112 ternary output channels.",
+  "runs": {
+    "matched": {
+      "summary": {
+        "checked": {
+          "wall_ms": 5987.704,
+          "first_ms": 2693.527,
+          "decode_ms": 817.38
+        },
+        "clear": {
+          "wall_ms": 5839.436,
+          "first_ms": 2621.121,
+          "decode_ms": 798.962
+        },
+        "ratio": 1.0253908082903898
+      },
+      "setup": [
+        "loaded \"Ternary-Bonsai-2.5-27B\" 2.132s",
+        "ready_s=45.617118 helper_setup_s=17.822268",
+        "pin_s=1.126141"
+      ],
+      "trials": [
+        {
+          "trial": 0,
+          "checked": true,
+          "wall_ms": 6048.636,
+          "projection_pipe_ms": 4662.657,
+          "step_ms": [
+            2676.506,
+            736.846,
+            741.698,
+            1024.989,
+            776.795
+          ],
+          "scan_ms": 4210.942,
+          "tag_verify_ms": 123.521
+        },
+        {
+          "trial": 1,
+          "checked": false,
+          "wall_ms": 5839.436,
+          "projection_pipe_ms": 4520.306,
+          "step_ms": [
+            2621.121,
+            721.289,
+            720.384,
+            1001.625,
+            752.55
+          ],
+          "scan_ms": 4192.941,
+          "tag_verify_ms": 0.0
+        },
+        {
+          "trial": 2,
+          "checked": true,
+          "wall_ms": 5987.704,
+          "projection_pipe_ms": 4667.729,
+          "step_ms": [
+            2695.748,
+            742.708,
+            743.68,
+            1003.695,
+            779.437
+          ],
+          "scan_ms": 4219.43,
+          "tag_verify_ms": 124.262
+        },
+        {
+          "trial": 3,
+          "checked": true,
+          "wall_ms": 6117.003,
+          "projection_pipe_ms": 4787.588,
+          "step_ms": [
+            2693.527,
+            802.508,
+            820.605,
+            1016.403,
+            761.501
+          ],
+          "scan_ms": 4328.68,
+          "tag_verify_ms": 125.08
+        },
+        {
+          "trial": 4,
+          "checked": false,
+          "wall_ms": 5815.646,
+          "projection_pipe_ms": 4482.829,
+          "step_ms": [
+            2625.551,
+            714.929,
+            720.053,
+            983.055,
+            750.308
+          ],
+          "scan_ms": 4159.108,
+          "tag_verify_ms": 0.0
+        },
+        {
+          "trial": 5,
+          "checked": false,
+          "wall_ms": 5849.426,
+          "projection_pipe_ms": 4534.47,
+          "step_ms": [
+            2598.328,
+            722.526,
+            719.538,
+            1004.148,
+            782.873
+          ],
+          "scan_ms": 4211.924,
+          "tag_verify_ms": 0.0
+        },
+        {
+          "trial": 6,
+          "checked": true,
+          "wall_ms": 5954.315,
+          "projection_pipe_ms": 4635.619,
+          "step_ms": [
+            2684.665,
+            736.632,
+            733.644,
+            1004.243,
+            773.283
+          ],
+          "scan_ms": 4186.62,
+          "tag_verify_ms": 123.939
+        }
+      ]
+    },
+    "buyer": {
+      "summary": {
+        "checked": {
+          "wall_ms": 4053.083,
+          "first_ms": 1710.031,
+          "decode_ms": 590.6062499999999
+        },
+        "clear": {
+          "wall_ms": 3705.769,
+          "first_ms": 1547.572,
+          "decode_ms": 529.8765
+        },
+        "ratio": 1.0937225175125596
+      },
+      "setup": [
+        "loaded \"Ternary-Bonsai-2.5-27B\" 2.716s",
+        "buyer prep=[18.901987051000013, 13.169598322999992, 12.444782172000012] ready=44.5183",
+        "pin_s=1.617863",
+        "verified scan calls=5120 sent=311437312 received=561512448 mixer_local=false"
+      ],
+      "trials": [
+        {
+          "trial": 0,
+          "checked": true,
+          "wall_ms": 4240.199,
+          "projection_pipe_ms": 2651.1,
+          "step_ms": [
+            1751.06,
+            466.192,
+            470.66,
+            894.48,
+            522.134
+          ]
+        },
+        {
+          "trial": 1,
+          "checked": false,
+          "wall_ms": 3848.062,
+          "projection_pipe_ms": 2315.938,
+          "step_ms": [
+            1547.572,
+            455.786,
+            498.217,
+            851.04,
+            471.185
+          ]
+        },
+        {
+          "trial": 2,
+          "checked": true,
+          "wall_ms": 4097.094,
+          "projection_pipe_ms": 2616.665,
+          "step_ms": [
+            1710.031,
+            463.205,
+            475.852,
+            887.93,
+            535.438
+          ]
+        },
+        {
+          "trial": 3,
+          "checked": true,
+          "wall_ms": 3946.033,
+          "projection_pipe_ms": 2643.129,
+          "step_ms": [
+            1756.796,
+            493.593,
+            459.381,
+            683.414,
+            529.114
+          ]
+        },
+        {
+          "trial": 4,
+          "checked": false,
+          "wall_ms": 3705.769,
+          "projection_pipe_ms": 2305.708,
+          "step_ms": [
+            1614.281,
+            355.67,
+            352.481,
+            848.35,
+            511.611
+          ]
+        },
+        {
+          "trial": 5,
+          "checked": false,
+          "wall_ms": 3439.244,
+          "projection_pipe_ms": 2082.627,
+          "step_ms": [
+            1296.263,
+            338.539,
+            441.263,
+            857.135,
+            482.569
+          ]
+        },
+        {
+          "trial": 6,
+          "checked": true,
+          "wall_ms": 4053.083,
+          "projection_pipe_ms": 2625.562,
+          "step_ms": [
+            1651.402,
+            475.815,
+            478.307,
+            896.334,
+            527.142
+          ]
+        }
+      ]
+    },
+    "tags": {
+      "summary": {
+        "checked": {
+          "wall_ms": 3094.602,
+          "first_ms": 1304.633,
+          "decode_ms": 439.24350000000004
+        },
+        "clear": {
+          "wall_ms": 2977.354,
+          "first_ms": 1257.378,
+          "decode_ms": 425.96250000000003
+        },
+        "ratio": 1.0393799326516096
+      },
+      "setup": [
+        "loaded \"Ternary-Bonsai-2.5-27B\" 2.039s",
+        "ready_s=29.920160 auth_setup_s=14.944549 base=6287392768 extra=62562304",
+        "pin_s=1.150092"
+      ],
+      "trials": [
+        {
+          "trial": 0,
+          "checked": true,
+          "wall_ms": 3420.834,
+          "projection_pipe_ms": 2206.394,
+          "step_ms": [
+            1506.282,
+            374.539,
+            363.716,
+            661.178,
+            428.797
+          ],
+          "scan_ms": 1524.58,
+          "fold_ms": 1.249,
+          "verify_ms": 87.21
+        },
+        {
+          "trial": 1,
+          "checked": false,
+          "wall_ms": 2958.828,
+          "projection_pipe_ms": 1853.511,
+          "step_ms": [
+            1257.378,
+            328.297,
+            331.555,
+            640.92,
+            377.524
+          ],
+          "scan_ms": 1464.162,
+          "fold_ms": 0.0,
+          "verify_ms": 0.0
+        },
+        {
+          "trial": 2,
+          "checked": true,
+          "wall_ms": 3094.602,
+          "projection_pipe_ms": 1992.397,
+          "step_ms": [
+            1301.645,
+            366.494,
+            362.281,
+            651.909,
+            386.89
+          ],
+          "scan_ms": 1517.187,
+          "fold_ms": 1.088,
+          "verify_ms": 82.331
+        },
+        {
+          "trial": 3,
+          "checked": true,
+          "wall_ms": 3144.302,
+          "projection_pipe_ms": 2018.374,
+          "step_ms": [
+            1364.196,
+            380.887,
+            349.183,
+            637.666,
+            389.238
+          ],
+          "scan_ms": 1541.503,
+          "fold_ms": 1.263,
+          "verify_ms": 87.758
+        },
+        {
+          "trial": 4,
+          "checked": false,
+          "wall_ms": 3082.369,
+          "projection_pipe_ms": 1951.422,
+          "step_ms": [
+            1340.174,
+            365.833,
+            334.504,
+            636.574,
+            382.189
+          ],
+          "scan_ms": 1545.169,
+          "fold_ms": 0.0,
+          "verify_ms": 0.0
+        },
+        {
+          "trial": 5,
+          "checked": false,
+          "wall_ms": 2977.354,
+          "projection_pipe_ms": 1858.623,
+          "step_ms": [
+            1250.47,
+            329.595,
+            349.199,
+            637.634,
+            387.422
+          ],
+          "scan_ms": 1476.187,
+          "fold_ms": 0.0,
+          "verify_ms": 0.0
+        },
+        {
+          "trial": 6,
+          "checked": true,
+          "wall_ms": 3056.395,
+          "projection_pipe_ms": 1959.051,
+          "step_ms": [
+            1304.633,
+            350.332,
+            348.576,
+            643.607,
+            386.519
+          ],
+          "scan_ms": 1483.052,
+          "fold_ms": 1.083,
+          "verify_ms": 82.488
+        }
+      ]
+    }
+  }
+}

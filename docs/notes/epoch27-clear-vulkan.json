@@ -1,0 +1,133 @@
+{
+  "date": "2026-12-16",
+  "machine": "persvati",
+  "device": "AMD Radeon Graphics (RADV STRIX1)",
+  "model": "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+  "arithmetic": "native PTQ1_0, greedy over all 248320 logits; no EOS stopping; identical token IDs do not imply bit-identical logits to ColMaxNorm7",
+  "prompt": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+  ],
+  "controls": "Vulkan 66/66 layers offloaded per loader, 64 trunk layers, flash attention auto, context 256, batch 256, ubatch 256, 8 CPU threads pinned 0-7. Memory cleared and synchronized before each trial; synchronize and greedy argmax at every draw.",
+  "sha256": {
+    "libllama.so": "e26a2f96d5ec411a7993ad223a17cb22f69f766c908f2b2296444e3364e0a3dd",
+    "libggml-vulkan.so": "5625472e5a4762347303f50537c917c006411386a0db4d1d5329c47730287eab"
+  },
+  "columns_ms": [
+    "first_token_including_prefill",
+    "mean_subsequent_token",
+    "request_total"
+  ],
+  "trials": [
+    {
+      "draws": 5,
+      "tokens": [
+        11751,
+        13,
+        248046,
+        198,
+        248045
+      ],
+      "setup_ms": 757.293304,
+      "first_trial": [
+        217.877613,
+        104.174237,
+        634.57456
+      ],
+      "warm": [
+        [
+          161.015784,
+          103.121367,
+          573.501251
+        ],
+        [
+          166.853871,
+          103.009809,
+          578.893106
+        ],
+        [
+          163.892177,
+          103.158842,
+          576.527546
+        ],
+        [
+          163.4431,
+          102.93595,
+          575.186898
+        ],
+        [
+          165.017729,
+          101.779873,
+          572.13722
+        ],
+        [
+          162.635217,
+          104.602597,
+          581.045604
+        ],
+        [
+          167.707971,
+          105.063245,
+          587.960951
+        ]
+      ],
+      "warm_median": [
+        163.892177,
+        103.121367,
+        576.527546
+      ]
+    },
+    {
+      "draws": 16,
+      "tokens": [
+        11751,
+        13,
+        248046,
+        198,
+        248045,
+        248068,
+        198,
+        760,
+        1156,
+        682,
+        10661,
+        264,
+        2029,
+        25,
+        328,
+        760
+      ],
+      "setup_ms": 804.69059,
+      "first_trial": [
+        222.046903,
+        99.159506,
+        1709.439495
+      ],
+      "warm": [
+        [
+          166.16882,
+          99.10824,
+          1652.792421
+        ],
+        [
+          167.788012,
+          99.733334,
+          1663.788021
+        ],
+        [
+          166.925696,
+          99.178943,
+          1654.609838
+        ]
+      ],
+      "warm_median": [
+        166.925696,
+        99.178943,
+        1654.609838
+      ]
+    }
+  ]
+}

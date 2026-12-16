@@ -1,0 +1,1749 @@
+{
+  "date": "2026-12-16",
+  "setup": "persvati, Vulkan PTQ1_0 27B native reference as in epoch27-clear-vulkan.json. Same pinned GGUF. Warm trial medians after one logit-comparison run per arm. Two contexts. All 66/66 offloaded. Timing includes synchronization and all greedy draws. Batch replay time includes loading the claimed token IDs into the input array and checking all 248320 logits per draw. Excludes weights and context startup, memory clear, the warmup-only logit capture and numerical comparison. Trials alternate arm order.",
+  "prompt": [
+    760,
+    6511,
+    314,
+    9338,
+    369
+  ],
+  "measurements": [
+    {
+      "draws": 5,
+      "positions": 9,
+      "chunk": "one call",
+      "load_two_contexts_ms": 903.8062,
+      "medians": {
+        "serial_ms": 608.36135,
+        "replay_ms": 996.5027,
+        "first_ms": 192.75400000000002
+      },
+      "ratio": 1.6380111918681224,
+      "max_abs": 0.2027487755,
+      "changed_bits_logit_count": 1241595,
+      "total_logits": 1241600,
+      "mean_abs": 0.020394194778,
+      "min_greedy_gap": 0.2917871475,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 624.2629,
+          "first_ms": 203.3009,
+          "replay_ms": 1033.8571,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 604.211,
+          "first_ms": 193.0574,
+          "replay_ms": 990.3055,
+          "mismatch": -1
+        },
+        {
+          "run": 3,
+          "serial_ms": 602.4535,
+          "first_ms": 191.6452,
+          "replay_ms": 1010.1584,
+          "mismatch": -1
+        },
+        {
+          "run": 4,
+          "serial_ms": 603.6484,
+          "first_ms": 192.4506,
+          "replay_ms": 1002.6999,
+          "mismatch": -1
+        },
+        {
+          "run": 5,
+          "serial_ms": 612.5117,
+          "first_ms": 185.422,
+          "replay_ms": 950.9538,
+          "mismatch": -1
+        },
+        {
+          "run": 6,
+          "serial_ms": 619.3891,
+          "first_ms": 194.0976,
+          "replay_ms": 967.1897,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 2,
+          "first_mismatch": 2
+        },
+        {
+          "changed": 4,
+          "first_mismatch": 4
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 248319,
+          "mae": 0.01756735244,
+          "rmse": 0.02219831443,
+          "max_abs": 0.1314549446,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.36638546
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248317,
+          "mae": 0.01248467238,
+          "rmse": 0.01578351934,
+          "max_abs": 0.08287811279,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.196720123
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248320,
+          "mae": 0.01558143356,
+          "rmse": 0.01967346626,
+          "max_abs": 0.09941864014,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.2957811356
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248320,
+          "mae": 0.03058312685,
+          "rmse": 0.03868787438,
+          "max_abs": 0.2027487755,
+          "serial_gap": 8.03875351,
+          "batch_gap": 8.196203232
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248319,
+          "mae": 0.02575438866,
+          "rmse": 0.0327901972,
+          "max_abs": 0.2023062706,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.269790649
+        }
+      ]
+    },
+    {
+      "draws": 16,
+      "positions": 20,
+      "chunk": "one call",
+      "load_two_contexts_ms": 707.7892,
+      "medians": {
+        "serial_ms": 1663.40205,
+        "replay_ms": 1043.0839,
+        "first_ms": 178.6092
+      },
+      "ratio": 0.6270786428332226,
+      "max_abs": 1.204817772,
+      "changed_bits_logit_count": 3973101,
+      "total_logits": 3973120,
+      "mean_abs": 0.035154646968125,
+      "min_greedy_gap": 0.1339588165,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 1650.8295,
+          "first_ms": 175.9091,
+          "replay_ms": 1049.0223,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 1662.8229,
+          "first_ms": 180.6783,
+          "replay_ms": 1045.309,
+          "mismatch": -1
+        },
+        {
+          "run": 3,
+          "serial_ms": 1654.4423,
+          "first_ms": 176.5401,
+          "replay_ms": 1034.6222,
+          "mismatch": -1
+        },
+        {
+          "run": 4,
+          "serial_ms": 1674.8344,
+          "first_ms": 187.0894,
+          "replay_ms": 1043.5817,
+          "mismatch": -1
+        },
+        {
+          "run": 5,
+          "serial_ms": 1663.9812,
+          "first_ms": 175.5008,
+          "replay_ms": 1032.5942,
+          "mismatch": -1
+        },
+        {
+          "run": 6,
+          "serial_ms": 1664.7113,
+          "first_ms": 182.7476,
+          "replay_ms": 1042.5861,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 8,
+          "first_mismatch": 8
+        },
+        {
+          "changed": 15,
+          "first_mismatch": 15
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 248319,
+          "mae": 0.02575428057,
+          "rmse": 0.03291413165,
+          "max_abs": 0.2009010315,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.234375
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248317,
+          "mae": 0.026860863,
+          "rmse": 0.03453330556,
+          "max_abs": 0.4390201569,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.2109375
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248320,
+          "mae": 0.02562381034,
+          "rmse": 0.0328678536,
+          "max_abs": 0.2202548981,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.296875
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248319,
+          "mae": 0.03442034766,
+          "rmse": 0.04377497878,
+          "max_abs": 0.2354593277,
+          "serial_gap": 8.03875351,
+          "batch_gap": 8.21875
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248320,
+          "mae": 0.02815871454,
+          "rmse": 0.03572305935,
+          "max_abs": 0.2960548401,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.25
+        },
+        {
+          "row": 5,
+          "serial": 248068,
+          "batch": 248068,
+          "bit_changes": 248320,
+          "mae": 0.1590209418,
+          "rmse": 0.201770231,
+          "max_abs": 1.204817772,
+          "serial_gap": 1.467294693,
+          "batch_gap": 1.859375
+        },
+        {
+          "row": 6,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248318,
+          "mae": 0.03230032877,
+          "rmse": 0.04057656435,
+          "max_abs": 0.4235420227,
+          "serial_gap": 2.384475708,
+          "batch_gap": 2.046875
+        },
+        {
+          "row": 7,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248320,
+          "mae": 0.02975008934,
+          "rmse": 0.03659576203,
+          "max_abs": 0.2105331421,
+          "serial_gap": 7.389371872,
+          "batch_gap": 7.34375
+        },
+        {
+          "row": 8,
+          "serial": 1156,
+          "batch": 1156,
+          "bit_changes": 248319,
+          "mae": 0.02671978198,
+          "rmse": 0.03425291698,
+          "max_abs": 0.3633785248,
+          "serial_gap": 9.973918915,
+          "batch_gap": 10.21875
+        },
+        {
+          "row": 9,
+          "serial": 682,
+          "batch": 682,
+          "bit_changes": 248318,
+          "mae": 0.02529758463,
+          "rmse": 0.03230861514,
+          "max_abs": 0.4866256714,
+          "serial_gap": 3.415306091,
+          "batch_gap": 3.671875
+        },
+        {
+          "row": 10,
+          "serial": 10661,
+          "batch": 10661,
+          "bit_changes": 248320,
+          "mae": 0.0230151033,
+          "rmse": 0.02941872013,
+          "max_abs": 0.1974906921,
+          "serial_gap": 1.135189056,
+          "batch_gap": 1.078125
+        },
+        {
+          "row": 11,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248317,
+          "mae": 0.02733660034,
+          "rmse": 0.0347216208,
+          "max_abs": 0.5426158905,
+          "serial_gap": 2.990678787,
+          "batch_gap": 3.390625
+        },
+        {
+          "row": 12,
+          "serial": 2029,
+          "batch": 2029,
+          "bit_changes": 248317,
+          "mae": 0.0281270139,
+          "rmse": 0.03543765846,
+          "max_abs": 0.2204666138,
+          "serial_gap": 0.1339588165,
+          "batch_gap": 0.140625
+        },
+        {
+          "row": 13,
+          "serial": 25,
+          "batch": 25,
+          "bit_changes": 248319,
+          "mae": 0.02039285878,
+          "rmse": 0.02599915492,
+          "max_abs": 0.2753715515,
+          "serial_gap": 8.069690704,
+          "batch_gap": 8.234375
+        },
+        {
+          "row": 14,
+          "serial": 328,
+          "batch": 328,
+          "bit_changes": 248318,
+          "mae": 0.01813192787,
+          "rmse": 0.0232293623,
+          "max_abs": 0.1878376007,
+          "serial_gap": 5.437932968,
+          "batch_gap": 5.359375
+        },
+        {
+          "row": 15,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248320,
+          "mae": 0.03156410467,
+          "rmse": 0.03854642909,
+          "max_abs": 0.2291193008,
+          "serial_gap": 9.592460632,
+          "batch_gap": 9.734375
+        }
+      ]
+    },
+    {
+      "draws": 5,
+      "positions": 9,
+      "chunk": 8,
+      "load_two_contexts_ms": 995.2544,
+      "medians": {
+        "serial_ms": 617.9265,
+        "replay_ms": 375.2658,
+        "first_ms": 188.88004999999998
+      },
+      "ratio": 0.6072984408339827,
+      "max_abs": 0.1328952312,
+      "changed_bits_logit_count": 744950,
+      "total_logits": 1241600,
+      "mean_abs": 0.009567685094,
+      "min_greedy_gap": 0.2917871475,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 613.689,
+          "first_ms": 185.6685,
+          "replay_ms": 384.4029,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 627.6275,
+          "first_ms": 194.4421,
+          "replay_ms": 377.9761,
+          "mismatch": -1
+        },
+        {
+          "run": 3,
+          "serial_ms": 618.947,
+          "first_ms": 191.0369,
+          "replay_ms": 372.5555,
+          "mismatch": -1
+        },
+        {
+          "run": 4,
+          "serial_ms": 616.906,
+          "first_ms": 186.7232,
+          "replay_ms": 371.947,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 2,
+          "first_mismatch": 2
+        },
+        {
+          "changed": 4,
+          "first_mismatch": 4
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.347877502
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.190813065
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248319,
+          "mae": 0.01156720506,
+          "rmse": 0.01464887276,
+          "max_abs": 0.07362604141,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.2919301987
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248317,
+          "mae": 0.02114030954,
+          "rmse": 0.026733086,
+          "max_abs": 0.1328952312,
+          "serial_gap": 8.03875351,
+          "batch_gap": 7.907950401
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248314,
+          "mae": 0.01513091087,
+          "rmse": 0.01919438937,
+          "max_abs": 0.10324049,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.16664505
+        }
+      ]
+    },
+    {
+      "draws": 16,
+      "positions": 20,
+      "chunk": 8,
+      "load_two_contexts_ms": 947.3923,
+      "medians": {
+        "serial_ms": 1754.5317,
+        "replay_ms": 763.50635,
+        "first_ms": 188.6406
+      },
+      "ratio": 0.4351624709886974,
+      "max_abs": 0.2144598961,
+      "changed_bits_logit_count": 3724777,
+      "total_logits": 3973120,
+      "mean_abs": 0.0130109025655625,
+      "min_greedy_gap": 0.1339588165,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 1757.5917,
+          "first_ms": 188.3619,
+          "replay_ms": 809.768,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 1758.5211,
+          "first_ms": 188.9193,
+          "replay_ms": 762.1682,
+          "mismatch": -1
+        },
+        {
+          "run": 3,
+          "serial_ms": 1751.4717,
+          "first_ms": 188.0302,
+          "replay_ms": 761.3009,
+          "mismatch": -1
+        },
+        {
+          "run": 4,
+          "serial_ms": 1740.1396,
+          "first_ms": 191.686,
+          "replay_ms": 764.8445,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 8,
+          "first_mismatch": 8
+        },
+        {
+          "changed": 15,
+          "first_mismatch": 15
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.347877502
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248315,
+          "mae": 0.009218880079,
+          "rmse": 0.01161750641,
+          "max_abs": 0.05684706569,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.187188148
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248319,
+          "mae": 0.0124134968,
+          "rmse": 0.0156467855,
+          "max_abs": 0.08547282219,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.2951984406
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248319,
+          "mae": 0.01910504746,
+          "rmse": 0.02408597243,
+          "max_abs": 0.1183900833,
+          "serial_gap": 8.03875351,
+          "batch_gap": 7.972842216
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248319,
+          "mae": 0.01697490106,
+          "rmse": 0.0214304887,
+          "max_abs": 0.1114053726,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.238759995
+        },
+        {
+          "row": 5,
+          "serial": 248068,
+          "batch": 248068,
+          "bit_changes": 248318,
+          "mae": 0.02720133628,
+          "rmse": 0.0343154301,
+          "max_abs": 0.2144598961,
+          "serial_gap": 1.467294693,
+          "batch_gap": 1.419933319
+        },
+        {
+          "row": 6,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248319,
+          "mae": 0.01485772788,
+          "rmse": 0.01876932325,
+          "max_abs": 0.1000123024,
+          "serial_gap": 2.384475708,
+          "batch_gap": 2.364582062
+        },
+        {
+          "row": 7,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248319,
+          "mae": 0.01439447109,
+          "rmse": 0.01820590223,
+          "max_abs": 0.1023437977,
+          "serial_gap": 7.389371872,
+          "batch_gap": 7.38151741
+        },
+        {
+          "row": 8,
+          "serial": 1156,
+          "batch": 1156,
+          "bit_changes": 248319,
+          "mae": 0.01339915699,
+          "rmse": 0.01692270803,
+          "max_abs": 0.08643245697,
+          "serial_gap": 9.973918915,
+          "batch_gap": 9.975934029
+        },
+        {
+          "row": 9,
+          "serial": 682,
+          "batch": 682,
+          "bit_changes": 248319,
+          "mae": 0.01250229523,
+          "rmse": 0.01577954989,
+          "max_abs": 0.1001014709,
+          "serial_gap": 3.415306091,
+          "batch_gap": 3.455606461
+        },
+        {
+          "row": 10,
+          "serial": 10661,
+          "batch": 10661,
+          "bit_changes": 248318,
+          "mae": 0.01207937702,
+          "rmse": 0.01526047358,
+          "max_abs": 0.09092801809,
+          "serial_gap": 1.135189056,
+          "batch_gap": 1.091259003
+        },
+        {
+          "row": 11,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248319,
+          "mae": 0.009898852625,
+          "rmse": 0.01251250417,
+          "max_abs": 0.06251049042,
+          "serial_gap": 2.990678787,
+          "batch_gap": 3.049211502
+        },
+        {
+          "row": 12,
+          "serial": 2029,
+          "batch": 2029,
+          "bit_changes": 248318,
+          "mae": 0.0129210987,
+          "rmse": 0.0163534651,
+          "max_abs": 0.08435153961,
+          "serial_gap": 0.1339588165,
+          "batch_gap": 0.1176490784
+        },
+        {
+          "row": 13,
+          "serial": 25,
+          "batch": 25,
+          "bit_changes": 248318,
+          "mae": 0.011488657,
+          "rmse": 0.01437779567,
+          "max_abs": 0.07340621948,
+          "serial_gap": 8.069690704,
+          "batch_gap": 8.049861908
+        },
+        {
+          "row": 14,
+          "serial": 328,
+          "batch": 328,
+          "bit_changes": 248319,
+          "mae": 0.009419715535,
+          "rmse": 0.01186341124,
+          "max_abs": 0.05618643761,
+          "serial_gap": 5.437932968,
+          "batch_gap": 5.441865921
+        },
+        {
+          "row": 15,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248319,
+          "mae": 0.0122994273,
+          "rmse": 0.01555156543,
+          "max_abs": 0.08213675022,
+          "serial_gap": 9.592460632,
+          "batch_gap": 9.589981079
+        }
+      ]
+    },
+    {
+      "draws": 16,
+      "positions": 20,
+      "chunk": 4,
+      "load_two_contexts_ms": 818.3831,
+      "medians": {
+        "serial_ms": 1728.93325,
+        "replay_ms": 806.56855,
+        "first_ms": 188.329
+      },
+      "ratio": 0.46651225546156855,
+      "max_abs": 1.227285206,
+      "changed_bits_logit_count": 3476456,
+      "total_logits": 3973120,
+      "mean_abs": 0.0220833991248125,
+      "min_greedy_gap": 0.1339588165,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 1793.3212,
+          "first_ms": 192.3004,
+          "replay_ms": 872.7174,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 1721.0043,
+          "first_ms": 187.6124,
+          "replay_ms": 808.7157,
+          "mismatch": -1
+        },
+        {
+          "run": 3,
+          "serial_ms": 1691.7299,
+          "first_ms": 177.4217,
+          "replay_ms": 804.4214,
+          "mismatch": -1
+        },
+        {
+          "run": 4,
+          "serial_ms": 1736.8622,
+          "first_ms": 189.0456,
+          "replay_ms": 788.8026,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 8,
+          "first_mismatch": 8
+        },
+        {
+          "changed": 15,
+          "first_mismatch": 15
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.347877502
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.190813065
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248319,
+          "mae": 0.01156720506,
+          "rmse": 0.01464887276,
+          "max_abs": 0.07362604141,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.2919301987
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248317,
+          "mae": 0.02114030954,
+          "rmse": 0.026733086,
+          "max_abs": 0.1328952312,
+          "serial_gap": 8.03875351,
+          "batch_gap": 7.907950401
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248314,
+          "mae": 0.01513091087,
+          "rmse": 0.01919438937,
+          "max_abs": 0.10324049,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.16664505
+        },
+        {
+          "row": 5,
+          "serial": 248068,
+          "batch": 248068,
+          "bit_changes": 248320,
+          "mae": 0.1806662099,
+          "rmse": 0.2272412661,
+          "max_abs": 1.227285206,
+          "serial_gap": 1.467294693,
+          "batch_gap": 1.266971588
+        },
+        {
+          "row": 6,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248320,
+          "mae": 0.01421985006,
+          "rmse": 0.01798865509,
+          "max_abs": 0.09963691235,
+          "serial_gap": 2.384475708,
+          "batch_gap": 2.344018936
+        },
+        {
+          "row": 7,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248319,
+          "mae": 0.01529895884,
+          "rmse": 0.01929892779,
+          "max_abs": 0.1023097038,
+          "serial_gap": 7.389371872,
+          "batch_gap": 7.379816055
+        },
+        {
+          "row": 8,
+          "serial": 1156,
+          "batch": 1156,
+          "bit_changes": 248318,
+          "mae": 0.01245400837,
+          "rmse": 0.01575119032,
+          "max_abs": 0.08783340454,
+          "serial_gap": 9.973918915,
+          "batch_gap": 10.01906586
+        },
+        {
+          "row": 9,
+          "serial": 682,
+          "batch": 682,
+          "bit_changes": 248317,
+          "mae": 0.01243789511,
+          "rmse": 0.01572561218,
+          "max_abs": 0.07804965973,
+          "serial_gap": 3.415306091,
+          "batch_gap": 3.552734375
+        },
+        {
+          "row": 10,
+          "serial": 10661,
+          "batch": 10661,
+          "bit_changes": 248320,
+          "mae": 0.01221667611,
+          "rmse": 0.01545784101,
+          "max_abs": 0.08141565323,
+          "serial_gap": 1.135189056,
+          "batch_gap": 1.0991745
+        },
+        {
+          "row": 11,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248316,
+          "mae": 0.01005124029,
+          "rmse": 0.01270397568,
+          "max_abs": 0.07003593445,
+          "serial_gap": 2.990678787,
+          "batch_gap": 3.023265839
+        },
+        {
+          "row": 12,
+          "serial": 2029,
+          "batch": 2029,
+          "bit_changes": 248320,
+          "mae": 0.01360950984,
+          "rmse": 0.01718846733,
+          "max_abs": 0.08692598343,
+          "serial_gap": 0.1339588165,
+          "batch_gap": 0.08414840698
+        },
+        {
+          "row": 13,
+          "serial": 25,
+          "batch": 25,
+          "bit_changes": 248320,
+          "mae": 0.0103141892,
+          "rmse": 0.01304495052,
+          "max_abs": 0.1011791229,
+          "serial_gap": 8.069690704,
+          "batch_gap": 8.118124008
+        },
+        {
+          "row": 14,
+          "serial": 328,
+          "batch": 328,
+          "bit_changes": 248316,
+          "mae": 0.009357866887,
+          "rmse": 0.01183818636,
+          "max_abs": 0.06718921661,
+          "serial_gap": 5.437932968,
+          "batch_gap": 5.495483398
+        },
+        {
+          "row": 15,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248320,
+          "mae": 0.01486955592,
+          "rmse": 0.01854964707,
+          "max_abs": 0.08221197128,
+          "serial_gap": 9.592460632,
+          "batch_gap": 9.560668945
+        }
+      ]
+    },
+    {
+      "draws": 64,
+      "positions": 68,
+      "chunk": 8,
+      "load_two_contexts_ms": 776.3021,
+      "medians": {
+        "serial_ms": 6419.76335,
+        "replay_ms": 2247.0188,
+        "first_ms": 174.89405
+      },
+      "max_abs": 0.2144598961,
+      "changed_bits_logit_count": 15644064,
+      "total_logits": 15892480,
+      "mean_abs": 0.01282098568565625,
+      "min_greedy_gap": 0.1339588165,
+      "mismatches": 0,
+      "first_mismatch": -1,
+      "ratio": 0.3500158304121911,
+      "trials": [
+        {
+          "run": 1,
+          "serial_ms": 6369.7031,
+          "first_ms": 172.8513,
+          "replay_ms": 2212.3579,
+          "mismatch": -1
+        },
+        {
+          "run": 2,
+          "serial_ms": 6469.8236,
+          "first_ms": 176.9368,
+          "replay_ms": 2281.6797,
+          "mismatch": -1
+        }
+      ],
+      "negative_controls": [
+        {
+          "changed": 0,
+          "first_mismatch": 0
+        },
+        {
+          "changed": 32,
+          "first_mismatch": 32
+        },
+        {
+          "changed": 63,
+          "first_mismatch": 63
+        }
+      ],
+      "logit_rows": [
+        {
+          "row": 0,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 0,
+          "mae": 0,
+          "rmse": 0,
+          "max_abs": 0,
+          "serial_gap": 3.347877502,
+          "batch_gap": 3.347877502
+        },
+        {
+          "row": 1,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248315,
+          "mae": 0.009218880079,
+          "rmse": 0.01161750641,
+          "max_abs": 0.05684706569,
+          "serial_gap": 2.190813065,
+          "batch_gap": 2.187188148
+        },
+        {
+          "row": 2,
+          "serial": 248046,
+          "batch": 248046,
+          "bit_changes": 248319,
+          "mae": 0.0124134968,
+          "rmse": 0.0156467855,
+          "max_abs": 0.08547282219,
+          "serial_gap": 0.2917871475,
+          "batch_gap": 0.2951984406
+        },
+        {
+          "row": 3,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248319,
+          "mae": 0.01910504746,
+          "rmse": 0.02408597243,
+          "max_abs": 0.1183900833,
+          "serial_gap": 8.03875351,
+          "batch_gap": 7.972842216
+        },
+        {
+          "row": 4,
+          "serial": 248045,
+          "batch": 248045,
+          "bit_changes": 248319,
+          "mae": 0.01697490106,
+          "rmse": 0.0214304887,
+          "max_abs": 0.1114053726,
+          "serial_gap": 1.211750031,
+          "batch_gap": 1.238759995
+        },
+        {
+          "row": 5,
+          "serial": 248068,
+          "batch": 248068,
+          "bit_changes": 248318,
+          "mae": 0.02720133628,
+          "rmse": 0.0343154301,
+          "max_abs": 0.2144598961,
+          "serial_gap": 1.467294693,
+          "batch_gap": 1.419933319
+        },
+        {
+          "row": 6,
+          "serial": 198,
+          "batch": 198,
+          "bit_changes": 248319,
+          "mae": 0.01485772788,
+          "rmse": 0.01876932325,
+          "max_abs": 0.1000123024,
+          "serial_gap": 2.384475708,
+          "batch_gap": 2.364582062
+        },
+        {
+          "row": 7,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248319,
+          "mae": 0.01439447109,
+          "rmse": 0.01820590223,
+          "max_abs": 0.1023437977,
+          "serial_gap": 7.389371872,
+          "batch_gap": 7.38151741
+        },
+        {
+          "row": 8,
+          "serial": 1156,
+          "batch": 1156,
+          "bit_changes": 248319,
+          "mae": 0.01339915699,
+          "rmse": 0.01692270803,
+          "max_abs": 0.08643245697,
+          "serial_gap": 9.973918915,
+          "batch_gap": 9.975934029
+        },
+        {
+          "row": 9,
+          "serial": 682,
+          "batch": 682,
+          "bit_changes": 248319,
+          "mae": 0.01250229523,
+          "rmse": 0.01577954989,
+          "max_abs": 0.1001014709,
+          "serial_gap": 3.415306091,
+          "batch_gap": 3.455606461
+        },
+        {
+          "row": 10,
+          "serial": 10661,
+          "batch": 10661,
+          "bit_changes": 248318,
+          "mae": 0.01207937702,
+          "rmse": 0.01526047358,
+          "max_abs": 0.09092801809,
+          "serial_gap": 1.135189056,
+          "batch_gap": 1.091259003
+        },
+        {
+          "row": 11,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248319,
+          "mae": 0.009898852625,
+          "rmse": 0.01251250417,
+          "max_abs": 0.06251049042,
+          "serial_gap": 2.990678787,
+          "batch_gap": 3.049211502
+        },
+        {
+          "row": 12,
+          "serial": 2029,
+          "batch": 2029,
+          "bit_changes": 248318,
+          "mae": 0.0129210987,
+          "rmse": 0.0163534651,
+          "max_abs": 0.08435153961,
+          "serial_gap": 0.1339588165,
+          "batch_gap": 0.1176490784
+        },
+        {
+          "row": 13,
+          "serial": 25,
+          "batch": 25,
+          "bit_changes": 248318,
+          "mae": 0.011488657,
+          "rmse": 0.01437779567,
+          "max_abs": 0.07340621948,
+          "serial_gap": 8.069690704,
+          "batch_gap": 8.049861908
+        },
+        {
+          "row": 14,
+          "serial": 328,
+          "batch": 328,
+          "bit_changes": 248319,
+          "mae": 0.009419715535,
+          "rmse": 0.01186341124,
+          "max_abs": 0.05618643761,
+          "serial_gap": 5.437932968,
+          "batch_gap": 5.441865921
+        },
+        {
+          "row": 15,
+          "serial": 760,
+          "batch": 760,
+          "bit_changes": 248319,
+          "mae": 0.0122994273,
+          "rmse": 0.01555156543,
+          "max_abs": 0.08213675022,
+          "serial_gap": 9.592460632,
+          "batch_gap": 9.589981079
+        },
+        {
+          "row": 16,
+          "serial": 6511,
+          "batch": 6511,
+          "bit_changes": 248318,
+          "mae": 0.01384315719,
+          "rmse": 0.01742963298,
+          "max_abs": 0.09541845322,
+          "serial_gap": 13.90954304,
+          "batch_gap": 13.89818764
+        },
+        {
+          "row": 17,
+          "serial": 314,
+          "batch": 314,
+          "bit_changes": 248318,
+          "mae": 0.0121501172,
+          "rmse": 0.01535447398,
+          "max_abs": 0.08137106895,
+          "serial_gap": 14.83840179,
+          "batch_gap": 14.78406429
+        },
+        {
+          "row": 18,
+          "serial": 9338,
+          "batch": 9338,
+          "bit_changes": 248320,
+          "mae": 0.01768843645,
+          "rmse": 0.02238842179,
+          "max_abs": 0.1234288812,
+          "serial_gap": 11.54699516,
+          "batch_gap": 11.54457474
+        },
+        {
+          "row": 19,
+          "serial": 369,
+          "batch": 369,
+          "bit_changes": 248315,
+          "mae": 0.0120564355,
+          "rmse": 0.01522119384,
+          "max_abs": 0.08111810684,
+          "serial_gap": 14.45759678,
+          "batch_gap": 14.46008682
+        },
+        {
+          "row": 20,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 248317,
+          "mae": 0.015694128,
+          "rmse": 0.01982509255,
+          "max_abs": 0.1288990974,
+          "serial_gap": 11.2912674,
+          "batch_gap": 11.28496742
+        },
+        {
+          "row": 21,
+          "serial": 1149,
+          "batch": 1149,
+          "bit_changes": 248320,
+          "mae": 0.01210737652,
+          "rmse": 0.0152514294,
+          "max_abs": 0.08240699768,
+          "serial_gap": 14.96217537,
+          "batch_gap": 14.96549702
+        },
+        {
+          "row": 22,
+          "serial": 1061,
+          "batch": 1061,
+          "bit_changes": 248319,
+          "mae": 0.0111835405,
+          "rmse": 0.01414930526,
+          "max_abs": 0.1264828444,
+          "serial_gap": 11.24096298,
+          "batch_gap": 11.26107216
+        },
+        {
+          "row": 23,
+          "serial": 369,
+          "batch": 369,
+          "bit_changes": 248319,
+          "mae": 0.01114545058,
+          "rmse": 0.01400437557,
+          "max_abs": 0.07812595367,
+          "serial_gap": 9.525579453,
+          "batch_gap": 9.595479965
+        },
+        {
+          "row": 24,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248319,
+          "mae": 0.0117633647,
+          "rmse": 0.01484755588,
+          "max_abs": 0.07673835754,
+          "serial_gap": 4.425584793,
+          "batch_gap": 4.44694519
+        },
+        {
+          "row": 25,
+          "serial": 4145,
+          "batch": 4145,
+          "bit_changes": 248320,
+          "mae": 0.01291035373,
+          "rmse": 0.01628849255,
+          "max_abs": 0.0935997963,
+          "serial_gap": 0.8359661102,
+          "batch_gap": 0.7708778381
+        },
+        {
+          "row": 26,
+          "serial": 9166,
+          "batch": 9166,
+          "bit_changes": 248320,
+          "mae": 0.01534263424,
+          "rmse": 0.01928207098,
+          "max_abs": 0.09128856659,
+          "serial_gap": 0.7830791473,
+          "batch_gap": 0.8080768585
+        },
+        {
+          "row": 27,
+          "serial": 1340,
+          "batch": 1340,
+          "bit_changes": 248317,
+          "mae": 0.01699265656,
+          "rmse": 0.0215479943,
+          "max_abs": 0.1288678944,
+          "serial_gap": 7.668981552,
+          "batch_gap": 7.634126663
+        },
+        {
+          "row": 28,
+          "serial": 4952,
+          "batch": 4952,
+          "bit_changes": 248320,
+          "mae": 0.01418499295,
+          "rmse": 0.01791707789,
+          "max_abs": 0.09362125397,
+          "serial_gap": 4.049707413,
+          "batch_gap": 3.983501434
+        },
+        {
+          "row": 29,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248320,
+          "mae": 0.0144303338,
+          "rmse": 0.01840284731,
+          "max_abs": 0.1218910217,
+          "serial_gap": 1.598403931,
+          "batch_gap": 1.499471664
+        },
+        {
+          "row": 30,
+          "serial": 2302,
+          "batch": 2302,
+          "bit_changes": 248319,
+          "mae": 0.01197917832,
+          "rmse": 0.01509366949,
+          "max_abs": 0.09603118896,
+          "serial_gap": 2.762464523,
+          "batch_gap": 2.615047455
+        },
+        {
+          "row": 31,
+          "serial": 8719,
+          "batch": 8719,
+          "bit_changes": 248318,
+          "mae": 0.01204816796,
+          "rmse": 0.01523516687,
+          "max_abs": 0.08158648014,
+          "serial_gap": 1.411708832,
+          "batch_gap": 1.420543671
+        },
+        {
+          "row": 32,
+          "serial": 914,
+          "batch": 914,
+          "bit_changes": 248320,
+          "mae": 0.01613624423,
+          "rmse": 0.02033733348,
+          "max_abs": 0.1005618572,
+          "serial_gap": 15.00247955,
+          "batch_gap": 14.97542191
+        },
+        {
+          "row": 33,
+          "serial": 4439,
+          "batch": 4439,
+          "bit_changes": 248318,
+          "mae": 0.0142546131,
+          "rmse": 0.0179936937,
+          "max_abs": 0.1011867523,
+          "serial_gap": 7.471855164,
+          "batch_gap": 7.447919846
+        },
+        {
+          "row": 34,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248318,
+          "mae": 0.01319756909,
+          "rmse": 0.01636932334,
+          "max_abs": 0.07363986969,
+          "serial_gap": 3.18614006,
+          "batch_gap": 3.165977478
+        },
+        {
+          "row": 35,
+          "serial": 3296,
+          "batch": 3296,
+          "bit_changes": 248319,
+          "mae": 0.01230098516,
+          "rmse": 0.01553119289,
+          "max_abs": 0.08254241943,
+          "serial_gap": 13.85050392,
+          "batch_gap": 13.84068871
+        },
+        {
+          "row": 36,
+          "serial": 466,
+          "batch": 466,
+          "bit_changes": 248319,
+          "mae": 0.01077329422,
+          "rmse": 0.01364910222,
+          "max_abs": 0.08828353882,
+          "serial_gap": 1.650346756,
+          "batch_gap": 1.622213364
+        },
+        {
+          "row": 37,
+          "serial": 1801,
+          "batch": 1801,
+          "bit_changes": 248319,
+          "mae": 0.01399047169,
+          "rmse": 0.01767901739,
+          "max_abs": 0.08546638489,
+          "serial_gap": 0.2063446045,
+          "batch_gap": 0.1864051819
+        },
+        {
+          "row": 38,
+          "serial": 264,
+          "batch": 264,
+          "bit_changes": 248317,
+          "mae": 0.01291619926,
+          "rmse": 0.01635356534,
+          "max_abs": 0.09907793999,
+          "serial_gap": 9.527597427,
+          "batch_gap": 9.5390625
+        },
+        {
+          "row": 39,
+          "serial": 1622,
+          "batch": 1622,
+          "bit_changes": 248316,
+          "mae": 0.01427338599,
+          "rmse": 0.01804561504,
+          "max_abs": 0.08620548248,
+          "serial_gap": 6.238191605,
+          "batch_gap": 6.298231125
+        },
+        {
+          "row": 40,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248320,
+          "mae": 0.01100794567,
+          "rmse": 0.01391794695,
+          "max_abs": 0.0734872818,
+          "serial_gap": 2.941383362,
+          "batch_gap": 2.93788147
+        },
+        {
+          "row": 41,
+          "serial": 353,
+          "batch": 353,
+          "bit_changes": 248318,
+          "mae": 0.01084789162,
+          "rmse": 0.01369400582,
+          "max_abs": 0.06240987778,
+          "serial_gap": 7.156181335,
+          "batch_gap": 7.188146591
+        },
+        {
+          "row": 42,
+          "serial": 1220,
+          "batch": 1220,
+          "bit_changes": 248320,
+          "mae": 0.01181726673,
+          "rmse": 0.01495792248,
+          "max_abs": 0.09148561954,
+          "serial_gap": 6.611005783,
+          "batch_gap": 6.632833481
+        },
+        {
+          "row": 43,
+          "serial": 23868,
+          "batch": 23868,
+          "bit_changes": 248319,
+          "mae": 0.01313818324,
+          "rmse": 0.01661546872,
+          "max_abs": 0.08629655838,
+          "serial_gap": 4.309879303,
+          "batch_gap": 4.424053192
+        },
+        {
+          "row": 44,
+          "serial": 279,
+          "batch": 279,
+          "bit_changes": 248316,
+          "mae": 0.01025922497,
+          "rmse": 0.01296265665,
+          "max_abs": 0.07997298241,
+          "serial_gap": 1.703449249,
+          "batch_gap": 1.677368164
+        },
+        {
+          "row": 45,
+          "serial": 4952,
+          "batch": 4952,
+          "bit_changes": 248316,
+          "mae": 0.01209637918,
+          "rmse": 0.01524550798,
+          "max_abs": 0.08187484741,
+          "serial_gap": 6.109067917,
+          "batch_gap": 6.12915802
+        },
+        {
+          "row": 46,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248320,
+          "mae": 0.01333333415,
+          "rmse": 0.01683675993,
+          "max_abs": 0.1121845245,
+          "serial_gap": 0.6223869324,
+          "batch_gap": 0.702835083
+        },
+        {
+          "row": 47,
+          "serial": 1049,
+          "batch": 1049,
+          "bit_changes": 248319,
+          "mae": 0.0130790757,
+          "rmse": 0.01660529156,
+          "max_abs": 0.1567621231,
+          "serial_gap": 3.039907455,
+          "batch_gap": 3.139181137
+        },
+        {
+          "row": 48,
+          "serial": 579,
+          "batch": 579,
+          "bit_changes": 248319,
+          "mae": 0.0102494114,
+          "rmse": 0.01294769746,
+          "max_abs": 0.07092046738,
+          "serial_gap": 3.839668274,
+          "batch_gap": 3.784469604
+        },
+        {
+          "row": 49,
+          "serial": 4252,
+          "batch": 4252,
+          "bit_changes": 248320,
+          "mae": 0.01181404623,
+          "rmse": 0.01496010574,
+          "max_abs": 0.08541679382,
+          "serial_gap": 0.3867263794,
+          "batch_gap": 0.3797454834
+        },
+        {
+          "row": 50,
+          "serial": 471,
+          "batch": 471,
+          "bit_changes": 248319,
+          "mae": 0.01202086574,
+          "rmse": 0.01522224482,
+          "max_abs": 0.1458177567,
+          "serial_gap": 2.149011612,
+          "batch_gap": 2.237285614
+        },
+        {
+          "row": 51,
+          "serial": 11751,
+          "batch": 11751,
+          "bit_changes": 248319,
+          "mae": 0.01219933534,
+          "rmse": 0.01541979121,
+          "max_abs": 0.0919958353,
+          "serial_gap": 8.268564224,
+          "batch_gap": 8.366130829
+        },
+        {
+          "row": 52,
+          "serial": 369,
+          "batch": 369,
+          "bit_changes": 248320,
+          "mae": 0.01012850154,
+          "rmse": 0.0127706083,
+          "max_abs": 0.06677699089,
+          "serial_gap": 10.72262573,
+          "batch_gap": 10.78955173
+        },
+        {
+          "row": 53,
+          "serial": 12456,
+          "batch": 12456,
+          "bit_changes": 248316,
+          "mae": 0.01168658148,
+          "rmse": 0.01476876241,
+          "max_abs": 0.07515954971,
+          "serial_gap": 11.69961929,
+          "batch_gap": 11.81028366
+        },
+        {
+          "row": 54,
+          "serial": 279,
+          "batch": 279,
+          "bit_changes": 248318,
+          "mae": 0.01226860188,
+          "rmse": 0.01549544335,
+          "max_abs": 0.07897472382,
+          "serial_gap": 15.50940037,
+          "batch_gap": 15.57014465
+        },
+        {
+          "row": 55,
+          "serial": 6511,
+          "batch": 6511,
+          "bit_changes": 248319,
+          "mae": 0.01414318434,
+          "rmse": 0.01787464124,
+          "max_abs": 0.09179401398,
+          "serial_gap": 13.76442337,
+          "batch_gap": 13.78462219
+        },
+        {
+          "row": 56,
+          "serial": 314,
+          "batch": 314,
+          "bit_changes": 248317,
+          "mae": 0.0116408613,
+          "rmse": 0.01467771651,
+          "max_abs": 0.07686901093,
+          "serial_gap": 5.792804718,
+          "batch_gap": 5.736221313
+        },
+        {
+          "row": 57,
+          "serial": 9338,
+          "batch": 9338,
+          "bit_changes": 248318,
+          "mae": 0.01662575229,
+          "rmse": 0.0209728763,
+          "max_abs": 0.1213788986,
+          "serial_gap": 13.77698708,
+          "batch_gap": 13.76016617
+        },
+        {
+          "row": 58,
+          "serial": 13,
+          "batch": 13,
+          "bit_changes": 248319,
+          "mae": 0.008734886813,
+          "rmse": 0.01104509766,
+          "max_abs": 0.08923530579,
+          "serial_gap": 9.392770767,
+          "batch_gap": 9.413305283
+        },
+        {
+          "row": 59,
+          "serial": 353,
+          "batch": 353,
+          "bit_changes": 248319,
+          "mae": 0.01039635968,
+          "rmse": 0.01315431673,
+          "max_abs": 0.08156490326,
+          "serial_gap": 4.088634491,
+          "batch_gap": 4.095870972
+        },
+        {
+          "row": 60,
+          "serial": 3172,
+          "batch": 3172,
+          "bit_changes": 248320,
+          "mae": 0.01272828985,
+          "rmse": 0.01603497182,
+          "max_abs": 0.08604466915,
+          "serial_gap": 9.019096375,
+          "batch_gap": 8.930891037
+        },
+        {
+          "row": 61,
+          "serial": 4777,
+          "batch": 4777,
+          "bit_changes": 248318,
+          "mae": 0.01225574432,
+          "rmse": 0.01551318893,
+          "max_abs": 0.09131669998,
+          "serial_gap": 1.436416626,
+          "batch_gap": 1.402832031
+        },
+        {
+          "row": 62,
+          "serial": 7440,
+          "batch": 7440,
+          "bit_changes": 248316,
+          "mae": 0.01274866375,
+          "rmse": 0.01608982821,
+          "max_abs": 0.09575891495,
+          "serial_gap": 5.397195816,
+          "batch_gap": 5.423107147
+        },
+        {
+          "row": 63,
+          "serial": 411,
+          "batch": 411,
+          "bit_changes": 248317,
+          "mae": 0.01378516868,
+          "rmse": 0.01716371148,
+          "max_abs": 0.08819788694,
+          "serial_gap": 1.349660873,
+          "batch_gap": 1.347625732
+        }
+      ]
+    }
+  ]
+}
