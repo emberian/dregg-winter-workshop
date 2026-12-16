@@ -7,6 +7,7 @@ import { discoverWalletEvmPayments, evmMemoHash } from "./evm-discovery";
 import { readEvmHeader, type Provider, type SepoliaPins } from "./evm-snapshot";
 import { evmLogPages } from "./evm-spent";
 import { buildEvmSpend } from "./evm-wallet-spend";
+import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
 import type { VaultWasm, WalletDescriptor } from "./vault";
 
 type Session = { vault: VaultWasm; descriptor: WalletDescriptor };
@@ -230,6 +231,47 @@ async function receipt(p: Provider, tx: Pending) {
 
 type Props = { session: () => Session | undefined; controls?: Controls | undefined };
 const labels = { deposit: "Deposit", send: "Send", withdraw: "Withdraw", publish: "Publish root" };
+
+function EthCoin() {
+  return <svg class="eth-coin" viewBox="0 0 32 32" aria-hidden="true">
+    <circle cx="16" cy="16" r="16" fill="#435cc5"/>
+    <path fill="white" d="M16 4 9 16l7 4 7-4zM9 17.5 16 28l7-10.5-7 4z"/>
+    <path fill="#afc3ff" d="M16 4v16l7-4zM16 21.5V28l7-10.5z"/>
+    <path fill="#fff" opacity=".22" d="M1 15a15 15 0 0 1 30 0q-15 6-30 0"/>
+  </svg>;
+}
+
+// Public activity is independent of the provider and never used for balances.
+function RecentSepolia() {
+  const [rows, setRows] = createSignal<SepoliaActivity>();
+  const [notice, setNotice] = createSignal("Reading public calls…");
+  const controller = new AbortController();
+  onMount(async () => {
+    try {
+      const data = await readSepoliaActivity(controller.signal);
+      if (controller.signal.aborted) return;
+      setRows(data);
+      setNotice("No calls in these blocks.");
+    } catch {
+      if (!controller.signal.aborted) setNotice("Sepolia history unavailable.");
+    }
+  });
+  onCleanup(() => controller.abort());
+  return <section class="eth-history">
+    <header><h2>Recent contract activity</h2><a href="#activity/ethereum">View all →</a></header>
+    <Show when={rows()?.transactions.length} fallback={<p role="status">{notice()}</p>}>
+      <table>
+        <thead><tr><th>Call</th><th>Block</th><th>Status</th><th>Transaction</th></tr></thead>
+        <tbody><For each={rows()?.transactions.slice(0,6)}>{tx =>
+          <tr><td>{tx.name}</td><td>{tx.block.toLocaleString()}</td>
+            <td>{tx.block <= (rows()?.safe ?? -1) ? "Safe" : "Included"}</td>
+            <td><a href={"#activity/ethereum/" + tx.hash} title={tx.hash}><code>{short(tx.hash)}</code> →</a></td></tr>
+        }</For></tbody>
+      </table>
+    </Show>
+    <footer><p>Successful public calls on Sepolia</p><a href="#image/sepolia">Trace a sample payment →</a></footer>
+  </section>;
+}
 
 export function EthereumWallet(props: Props) {
   const p = provider();
@@ -517,11 +559,17 @@ export function EthereumWallet(props: Props) {
 
   return <div class="eth-wallet">
     <header>
-      <div><h1>Portfolio</h1><p>{network()} · Use test ETH and a dedicated test passkey.</p></div>
+      <div><h1>Portfolio</h1>
+        <div class="eth-chain"><EthCoin/>{network()} <a href="#wallet">Open Solana wallet →</a></div>
+        <p>Use test ETH and a dedicated test passkey.</p>
+      </div>
       <div class="eth-row">
         <Show when={session()} fallback={<Show when={props.controls}>
           <button id="eth-create" disabled={!!busy()} onClick={() => unlock("create")}>Create wallet</button>
-          <button id="eth-unlock" disabled={!!busy()} class="eth-primary" onClick={() => unlock("existing")}>Unlock with passkey</button>
+          <button id="eth-unlock" disabled={!!busy()} class="eth-primary" onClick={() => unlock("existing")}>
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><circle cx="8" cy="12" r="5"/><path d="M13 12h9m-2 0v4m-4-4v3"/></svg>
+            Unlock with passkey
+          </button>
           <Show when={props.controls?.demo}>
             <button onClick={() => unlock("demo")} disabled={!!busy()}>Temporary wallet</button>
           </Show>
@@ -538,11 +586,7 @@ export function EthereumWallet(props: Props) {
             <Show when={p}><button id="eth-refresh" disabled={!!busy()} onClick={refresh}>Refresh</button></Show>
           </header>
           <div class="eth-amount">
-            <svg width="34" height="34" viewBox="0 0 32 32" aria-hidden="true">
-              <circle cx="16" cy="16" r="16" fill="#506ad4"/>
-              <path fill="white" d="M16 4 9 16l7 4 7-4zM9 17.5 16 28l7-10.5-7 4z"/>
-              <path fill="#afc3ff" d="M16 4v16l7-4zM16 21.5V28l7-10.5z"/>
-            </svg>
+            <EthCoin/>
             <div><strong>ETH</strong><p>{ready() ? notes().length + (notes().length === 1 ? " note" : " notes") : "Dregg vault"}</p></div>
             <strong id="eth-balance">{ready() ? ether(balance(scan())) : "—"}</strong>
           </div>
@@ -647,7 +691,7 @@ export function EthereumWallet(props: Props) {
             <header><h2>Receive a Dregg payment</h2>
               <button id="eth-copy" onClick={copy}>{copied() ? "Copied" : "Copy descriptor"}</button>
             </header>
-            <p>Share this descriptor with another Dregg wallet. Ask the sender to compare your owner fingerprint.</p>
+            <p>Share this descriptor to receive notes on {network()}. Ask the sender to compare your owner fingerprint.</p>
             <textarea id="eth-descriptor" readonly aria-label="Ethereum Dregg descriptor" rows="2" value={receive()} />
             <details>
               <summary>Owner fingerprint</summary>
@@ -655,6 +699,7 @@ export function EthereumWallet(props: Props) {
             </details>
           </section>
         }</Show>
+        <Show when={deployment() && sepolia()}><RecentSepolia/></Show>
       </div>
       <div class="eth-stack">
         <section>
@@ -700,8 +745,9 @@ export function EthereumWallet(props: Props) {
             </>}</Show>
           </>}</Show>
           <p>The provider sees requests for public vault history. Your browser checks ownership and spent notes locally.</p>
-          <div class="eth-row"><a href="#lab/vault">Inspect a vault</a><a href="#ethereum">Ethereum explorer</a>
-            <a href="#lab/prover">Try a local proof</a></div>
+          <div class="eth-tools"><a href="#lab/vault">Inspect a vault →</a>
+            <a href="#lab/prover">Benchmark the prover →</a>
+            <Show when={sepolia()}><a href="#ethereum">Ethereum explorer →</a></Show></div>
         </section>
       </div>
     </div>
