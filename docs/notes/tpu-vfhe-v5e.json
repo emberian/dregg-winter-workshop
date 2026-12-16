@@ -1,0 +1,862 @@
+{
+  "date": "2026-12-16",
+  "hardware": "one Cloud TPU v5e",
+  "scope": "Synthetic resident projection kernels only. Separate processes, synchronized calls. No complete model execution or full vFHE check timed on TPU.",
+  "reps": {
+    "ternary": 12,
+    "fused": 16,
+    "wide": 16,
+    "channel": 16,
+    "flat": 16,
+    "matvec": 12,
+    "ring": 16
+  },
+  "runs": {
+    "ternary": [
+      {
+        "device": "TPU v5 lite",
+        "jax": "0.12.0.1",
+        "compile_only": false,
+        "smoke": false
+      },
+      {
+        "format": "s8",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 0.5138,
+        "resident_weight_bytes": 178257920,
+        "argument_bytes": 178278400,
+        "temp_bytes": 0,
+        "median_ms": 0.37144900000000003,
+        "minimum_ms": 0.36728,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 34816
+      },
+      {
+        "format": "u2",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 0.6295,
+        "resident_weight_bytes": 45957120,
+        "argument_bytes": 45977600,
+        "temp_bytes": 267483648,
+        "median_ms": 1.010769,
+        "minimum_ms": 1.008759,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 34816
+      },
+      {
+        "format": "ptq",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 0.9165,
+        "resident_weight_bytes": 37601280,
+        "argument_bytes": 37621760,
+        "temp_bytes": 351622656,
+        "median_ms": 26.478953,
+        "minimum_ms": 26.471843,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 34816
+      },
+      {
+        "format": "s8",
+        "m": 128,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 1.3067,
+        "resident_weight_bytes": 178257920,
+        "argument_bytes": 179568640,
+        "temp_bytes": 0,
+        "median_ms": 0.4410895,
+        "minimum_ms": 0.436439,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 4456448
+      },
+      {
+        "format": "u2",
+        "m": 128,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 1.3543,
+        "resident_weight_bytes": 45957120,
+        "argument_bytes": 47267840,
+        "temp_bytes": 267709440,
+        "median_ms": 1.0859785,
+        "minimum_ms": 1.079959,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 4456448
+      },
+      {
+        "format": "ptq",
+        "m": 128,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 1.7623,
+        "resident_weight_bytes": 37601280,
+        "argument_bytes": 38912000,
+        "temp_bytes": 351590400,
+        "median_ms": 26.565758000000002,
+        "minimum_ms": 26.556092,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 4456448
+      },
+      {
+        "format": "s8",
+        "m": 256,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 1.9031,
+        "resident_weight_bytes": 178257920,
+        "argument_bytes": 180879360,
+        "temp_bytes": 0,
+        "median_ms": 0.6770095,
+        "minimum_ms": 0.67105,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 8912896
+      },
+      {
+        "format": "u2",
+        "m": 256,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 1.9874,
+        "resident_weight_bytes": 45957120,
+        "argument_bytes": 48578560,
+        "temp_bytes": 267709440,
+        "median_ms": 1.343794,
+        "minimum_ms": 1.335459,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 8912896
+      },
+      {
+        "format": "ptq",
+        "m": 256,
+        "k": 5120,
+        "n": 34816,
+        "compile_s": 2.3873,
+        "resident_weight_bytes": 37601280,
+        "argument_bytes": 40222720,
+        "temp_bytes": 351590400,
+        "median_ms": 26.8187725,
+        "minimum_ms": 26.801082,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 8912896
+      },
+      {
+        "format": "s8",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 0.3665,
+        "resident_weight_bytes": 89128960,
+        "argument_bytes": 89198592,
+        "temp_bytes": 0,
+        "median_ms": 0.1741795,
+        "minimum_ms": 0.163,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 5120
+      },
+      {
+        "format": "u2",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 0.5697,
+        "resident_weight_bytes": 22978560,
+        "argument_bytes": 23048192,
+        "temp_bytes": 66943488,
+        "median_ms": 0.4038945,
+        "minimum_ms": 0.39962,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 5120
+      },
+      {
+        "format": "ptq",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 0.9419,
+        "resident_weight_bytes": 18800640,
+        "argument_bytes": 18870272,
+        "temp_bytes": 89257984,
+        "median_ms": 11.3439285,
+        "minimum_ms": 11.310858,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 5120
+      },
+      {
+        "format": "s8",
+        "m": 128,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 4.5574,
+        "resident_weight_bytes": 89128960,
+        "argument_bytes": 93585408,
+        "temp_bytes": 0,
+        "median_ms": 0.28500499999999995,
+        "minimum_ms": 0.279009,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 655360
+      },
+      {
+        "format": "u2",
+        "m": 128,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 4.4116,
+        "resident_weight_bytes": 22978560,
+        "argument_bytes": 27435008,
+        "temp_bytes": 67169280,
+        "median_ms": 0.5178145000000001,
+        "minimum_ms": 0.514209,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 655360
+      },
+      {
+        "format": "ptq",
+        "m": 128,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 1.3993,
+        "resident_weight_bytes": 18800640,
+        "argument_bytes": 23257088,
+        "temp_bytes": 89225728,
+        "median_ms": 11.3392185,
+        "minimum_ms": 11.331508,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 655360
+      },
+      {
+        "format": "s8",
+        "m": 256,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 4.6362,
+        "resident_weight_bytes": 89128960,
+        "argument_bytes": 98041856,
+        "temp_bytes": 0,
+        "median_ms": 0.42386,
+        "minimum_ms": 0.419809,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 1310720
+      },
+      {
+        "format": "u2",
+        "m": 256,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 4.6298,
+        "resident_weight_bytes": 22978560,
+        "argument_bytes": 31891456,
+        "temp_bytes": 66911232,
+        "median_ms": 0.660085,
+        "minimum_ms": 0.655909,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 1310720
+      },
+      {
+        "format": "ptq",
+        "m": 256,
+        "k": 17408,
+        "n": 5120,
+        "compile_s": 2.0084,
+        "resident_weight_bytes": 18800640,
+        "argument_bytes": 27713536,
+        "temp_bytes": 89225728,
+        "median_ms": 11.4683235,
+        "minimum_ms": 11.459738,
+        "reps": 12,
+        "oracle_columns": 32,
+        "checked_values": 1310720
+      },
+      {
+        "cases": 18,
+        "result": "passed"
+      }
+    ],
+    "fused": [
+      {
+        "device": "TPU v5 lite",
+        "jax": "0.12.0.1",
+        "topology": null
+      },
+      {
+        "mode": "s8",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 178278400,
+        "median_ms": 0.3871595,
+        "min_ms": 0.38472,
+        "checked_values": 34816
+      },
+      {
+        "mode": "fused",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 45977600,
+        "median_ms": 0.6275495,
+        "min_ms": 0.62343,
+        "checked_values": 34816
+      },
+      {
+        "mode": "s8",
+        "m": 128,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 179568640,
+        "median_ms": 0.4464245,
+        "min_ms": 0.44214,
+        "checked_values": 4456448
+      },
+      {
+        "mode": "fused",
+        "m": 128,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 47267840,
+        "median_ms": 0.7676795000000001,
+        "min_ms": 0.762939,
+        "checked_values": 4456448
+      },
+      {
+        "mode": "s8",
+        "m": 256,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 180879360,
+        "median_ms": 0.6922790000000001,
+        "min_ms": 0.689669,
+        "checked_values": 8912896
+      },
+      {
+        "mode": "fused",
+        "m": 256,
+        "k": 5120,
+        "n": 34816,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 48578560,
+        "median_ms": 1.045524,
+        "min_ms": 1.039579,
+        "checked_values": 8912896
+      },
+      {
+        "mode": "s8",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 89198592,
+        "median_ms": 0.16795,
+        "min_ms": 0.16379,
+        "checked_values": 5120
+      },
+      {
+        "mode": "fused",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 23048192,
+        "median_ms": 0.3831295,
+        "min_ms": 0.37823,
+        "checked_values": 5120
+      },
+      {
+        "mode": "s8",
+        "m": 128,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 93585408,
+        "median_ms": 0.28982600000000003,
+        "min_ms": 0.286171,
+        "checked_values": 655360
+      },
+      {
+        "mode": "fused",
+        "m": 128,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 27435008,
+        "median_ms": 0.4581465,
+        "min_ms": 0.452921,
+        "checked_values": 655360
+      },
+      {
+        "mode": "s8",
+        "m": 256,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 98041856,
+        "median_ms": 0.4300615,
+        "min_ms": 0.424901,
+        "checked_values": 1310720
+      },
+      {
+        "mode": "fused",
+        "m": 256,
+        "k": 17408,
+        "n": 5120,
+        "bn": 256,
+        "temp_bytes": 0,
+        "argument_bytes": 31891456,
+        "median_ms": 0.6157665,
+        "min_ms": 0.613032,
+        "checked_values": 1310720
+      },
+      {
+        "result": "passed",
+        "cases": 12
+      }
+    ],
+    "wide": [
+      {
+        "device": "TPU v5 lite",
+        "jax": "0.12.0.1",
+        "topology": null
+      },
+      {
+        "mode": "s8",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "bn": 1024,
+        "temp_bytes": 0,
+        "argument_bytes": 178278400,
+        "median_ms": 0.391961,
+        "min_ms": 0.388951,
+        "checked_values": 34816
+      },
+      {
+        "mode": "fused",
+        "m": 1,
+        "k": 5120,
+        "n": 34816,
+        "bn": 1024,
+        "temp_bytes": 0,
+        "argument_bytes": 45977600,
+        "median_ms": 0.360946,
+        "min_ms": 0.35913,
+        "checked_values": 34816
+      },
+      {
+        "mode": "s8",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "bn": 1024,
+        "temp_bytes": 0,
+        "argument_bytes": 89198592,
+        "median_ms": 0.17665,
+        "min_ms": 0.172271,
+        "checked_values": 5120
+      },
+      {
+        "mode": "fused",
+        "m": 1,
+        "k": 17408,
+        "n": 5120,
+        "bn": 1024,
+        "temp_bytes": 0,
+        "argument_bytes": 23048192,
+        "median_ms": 0.26449100000000003,
+        "min_ms": 0.260811,
+        "checked_values": 5120
+      },
+      {
+        "result": "passed",
+        "cases": 4
+      }
+    ],
+    "channel": [
+      {
+        "device": "TPU v5 lite",
+        "layout": "padded",
+        "version": "0.12.0.1",
+        "mode": "synthetic"
+      },
+      {
+        "level": 10,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<256x512xi8>, tensor<512x18432xi8>) -> tensor<256x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 4718592,
+        "entry_cycle_hints": 113648,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[256,18432]{1,0:T(8,128)S(1)} convolution(%fusion.16, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "level": 8,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<192x512xi8>, tensor<512x18432xi8>) -> tensor<192x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 3538944,
+        "entry_cycle_hints": 107930,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[192,18432]{1,0:T(8,128)S(1)} convolution(%fusion.16, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "level": 6,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<128x512xi8>, tensor<512x18432xi8>) -> tensor<128x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 2359296,
+        "entry_cycle_hints": 102122,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[128,18432]{1,0:T(8,128)S(1)} convolution(%fusion.16, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "checked": 19611648,
+        "reps": 16,
+        "sum_median_ms": 4.208953999970788
+      }
+    ],
+    "flat": [
+      {
+        "device": "TPU v5 lite",
+        "layout": "flat",
+        "version": "0.12.0.1",
+        "mode": "synthetic"
+      },
+      {
+        "level": 10,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<224x512xi8>, tensor<512x18432xi8>) -> tensor<224x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 4128768,
+        "entry_cycle_hints": 144234,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[224,18432]{1,0:T(8,128)S(1)} convolution(%fusion.12, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "level": 8,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<168x512xi8>, tensor<512x18432xi8>) -> tensor<168x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 3538944,
+        "entry_cycle_hints": 138985,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[168,18432]{1,0:T(8,128)S(1)} convolution(%fusion.12, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "level": 6,
+        "dot": "%17 = stablehlo.dot_general %arg0, %16, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<112x512xi8>, tensor<512x18432xi8>) -> tensor<112x18432xi32>",
+        "temp_bytes": 0,
+        "outputs": 2359296,
+        "entry_cycle_hints": 122178,
+        "entry_copy_ops": 0,
+        "device_ops": [
+          "ROOT %convolution.1 = s32[112,18432]{1,0:T(8,128)S(1)} convolution(%fusion.12, %fusion.1), dim_labels=bf_io->bf, metadata={op_name=\"jit(<lambda>)/dot_general\" s"
+        ]
+      },
+      {
+        "checked": 19611648,
+        "reps": 16,
+        "sum_median_ms": 4.294493499997998
+      }
+    ],
+    "matvec": [
+      {
+        "platform": "tpu",
+        "device": "TPU v5 lite",
+        "jax": "0.12.0.1",
+        "reps": 12,
+        "reduced": false
+      },
+      {
+        "case": "gate_up",
+        "k": 64,
+        "n": 256,
+        "padded_k": 128,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "xla",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "all",
+        "words": 4718592,
+        "kernel_ms": [
+          0.2873100000044815,
+          0.26601999999797954,
+          0.26359000000297783,
+          0.2615400000252066,
+          0.26049999999600004,
+          0.2650300000084371,
+          0.26432999999315143,
+          0.2595400000018344,
+          0.25733000001082473,
+          0.2610100000026705,
+          0.2581900000109272,
+          0.2578099999936967
+        ],
+        "median_ms": 0.26127500001393855,
+        "min_ms": 0.25733000001082473
+      },
+      {
+        "case": "gate_up",
+        "k": 64,
+        "n": 256,
+        "padded_k": 128,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "pallas",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "every_output_matches_independently_checked_xla",
+        "words": 4718592,
+        "kernel_ms": [
+          0.30290999998783263,
+          0.2858100000082686,
+          0.2810200000169516,
+          0.27044999998793173,
+          0.2767699999992601,
+          0.27073999999061016,
+          0.26883000001021173,
+          0.28578999999240295,
+          0.2729400000021087,
+          0.26870000002077177,
+          0.2680099999849972,
+          0.2687599999831036
+        ],
+        "median_ms": 0.27183999999635944,
+        "min_ms": 0.2680099999849972
+      },
+      {
+        "case": "down",
+        "k": 128,
+        "n": 64,
+        "padded_k": 128,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "xla",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "all",
+        "words": 1179648,
+        "kernel_ms": [
+          0.23144900001170754,
+          0.21582900001249072,
+          0.20714000001476052,
+          0.20312000000899388,
+          0.20620000000803884,
+          0.20803999998975087,
+          0.20377999999254826,
+          0.2013709999744151,
+          0.20318899998983397,
+          0.2041109999879609,
+          0.21772899998495632,
+          0.20775000001549415
+        ],
+        "median_ms": 0.20667000001139968,
+        "min_ms": 0.2013709999744151
+      },
+      {
+        "case": "down",
+        "k": 128,
+        "n": 64,
+        "padded_k": 128,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "pallas",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "every_output_matches_independently_checked_xla",
+        "words": 1179648,
+        "kernel_ms": [
+          0.23686000000111562,
+          0.21671999999739455,
+          0.21646900000860114,
+          0.20369999998592903,
+          0.20399999999654028,
+          0.2093499999773485,
+          0.20321000002354594,
+          0.2000000000066393,
+          0.20205000001283224,
+          0.19992000000002008,
+          0.20137999999292333,
+          0.20226999998840256
+        ],
+        "median_ms": 0.20345500000473749,
+        "min_ms": 0.19992000000002008
+      },
+      {
+        "case": "square",
+        "k": 5120,
+        "n": 5120,
+        "padded_k": 5120,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "xla",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "12_columns_8_signs",
+        "words": 94371840,
+        "kernel_ms": [
+          14.393419000015228,
+          14.369058999989193,
+          14.368227999995042,
+          14.386328999989928,
+          14.369388000005756,
+          14.365139000005911,
+          14.365998000016589,
+          14.364319000009118,
+          14.374488000015617,
+          14.391248999999107,
+          14.387248999980784,
+          14.384927999998354
+        ],
+        "median_ms": 14.371938000010687,
+        "min_ms": 14.364319000009118
+      },
+      {
+        "case": "square",
+        "k": 5120,
+        "n": 5120,
+        "padded_k": 5120,
+        "points": 18432,
+        "p": 1072896001,
+        "backend": "pallas",
+        "device": "TPU v5 lite",
+        "ok": true,
+        "checks": "every_output_matches_independently_checked_xla",
+        "words": 94371840,
+        "kernel_ms": [
+          22.650207999987515,
+          22.61787699998763,
+          22.63885700000401,
+          22.62141799999995,
+          22.623218000006773,
+          22.629816999995,
+          22.64962800001058,
+          22.650618000000122,
+          22.638706999998703,
+          22.632648000012523,
+          22.62689799999862,
+          22.63161799999125
+        ],
+        "median_ms": 22.632133000001886,
+        "min_ms": 22.61787699998763
+      },
+      {
+        "success": true,
+        "errors": 0,
+        "cases": 3
+      }
+    ],
+    "ring": [
+      {
+        "jax": "0.12.0.1",
+        "device": "TPU_0(process=0,(0,0,0,0))",
+        "kind": "TPU v5 lite",
+        "mode": "execute"
+      },
+      {
+        "width": 320,
+        "points": 36864,
+        "dot": "%24 = stablehlo.dot_general %6, %23, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<20x36864xi8>, tensor<1280x36864xi8>) -> tensor<20x1280xi32>",
+        "memory": "CompiledMemoryStats(generated_code_size_in_bytes=476672, argument_size_in_bytes=49545216, output_size_in_bytes=49664, alias_size_in_bytes=0, temp_size_in_bytes=0, host_generated_code_size_in_bytes=0, host_argument_size_in_bytes=0, host_output_size_in_bytes=0, host_alias_size_in_bytes=0, host_temp_size_in_bytes=0)",
+        "optimized_dots": [
+          "ROOT %convolution.1 = s32[20,1280]{1,0:T(8,128)S(1)} convolution(%fusion.10, %fusion.1), dim_labels=bf_oi->bf, metadata={op_name=\"jit(tap)/dot_general\" stack_frame_id=24}"
+        ]
+      },
+      {
+        "width": 192,
+        "points": 36864,
+        "dot": "%24 = stablehlo.dot_general %6, %23, contracting_dims = [1] x [1], precision = [DEFAULT, DEFAULT] : (tensor<20x36864xi8>, tensor<768x36864xi8>) -> tensor<20x768xi32>",
+        "memory": "CompiledMemoryStats(generated_code_size_in_bytes=434688, argument_size_in_bytes=30670848, output_size_in_bytes=33280, alias_size_in_bytes=0, temp_size_in_bytes=0, host_generated_code_size_in_bytes=0, host_argument_size_in_bytes=0, host_output_size_in_bytes=0, host_alias_size_in_bytes=0, host_temp_size_in_bytes=0)",
+        "optimized_dots": [
+          "ROOT %convolution.1 = s32[20,768]{1,0:T(8,128)S(1)} convolution(%fusion.10, %fusion.1), dim_labels=bf_oi->bf, metadata={op_name=\"jit(tap)/dot_general\" stack_frame_id=24}"
+        ]
+      },
+      {
+        "level": 10,
+        "k": 64,
+        "n_out": 256,
+        "checked": 10
+      },
+      {
+        "level": 10,
+        "k": 128,
+        "n_out": 64,
+        "checked": 19
+      },
+      {
+        "level": 8,
+        "k": 64,
+        "n_out": 256,
+        "checked": 27
+      },
+      {
+        "level": 8,
+        "k": 128,
+        "n_out": 64,
+        "checked": 34
+      },
+      {
+        "level": 6,
+        "k": 64,
+        "n_out": 256,
+        "checked": 40
+      },
+      {
+        "level": 6,
+        "k": 128,
+        "n_out": 64,
+        "checked": 45
+      },
+      {
+        "checked": 45,
+        "m": 36864,
+        "projection_values": 117120,
+        "controls": "pass",
+        "reps": 16,
+        "device_ms_sum_medians": 15.629839000055767
+      }
+    ]
+  }
+}

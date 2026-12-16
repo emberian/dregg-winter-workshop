@@ -28,6 +28,9 @@ use crate::par::par_map;
 use crate::xof::{ds, Digest, SeedSource, Ts};
 use std::time::Instant;
 
+mod folded;
+pub use folded::CheckedFfnOutput;
+
 /// Rescaling schedule and RNS chain for single-server leveled Matrix-FHE over
 /// `C_127^(7)[Y]/(Y^ring_n + 1)` (`N_RLWE = 18 * ring_n`) with `l_data + l_special` 30-bit primes.
 ///

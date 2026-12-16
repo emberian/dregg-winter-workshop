@@ -24,6 +24,8 @@ See [coding and sampling alternatives](coded-open.md) and the [closed-weight dis
 
 ## Single-server FHE
 
+The follow-up [C127 checker](vfhe-ffn.md) verifies every block of the three-FFN profile before decryption. [Physical TPU results](tpu-bonsai.md) cover individual arithmetic kernels. [The related experiments](vfhe-branches.md) address reversible state, late polynomial challenges and coded gates.
+
 The implementation now streams key switching by prime and channel, shares rotation preparation, dispatches 30-bit arithmetic to AVX-512 where available, consumes temporary ciphertexts, and encodes constant biases once per W plane. The ordinary encrypted FFN path runs through Vulkan with dense evaluation keys. All three FFNs remain encrypted until final decryption.
 
 On the existing AMD Strix Halo host with 12 CPU threads, unchanged synthetic benchmark suites measured the following server time.
