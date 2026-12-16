@@ -28,7 +28,7 @@ function Wheel(p:RackProps) {
   const handle=(e:PointerEvent & {currentTarget:SVGGElement})=>{
     const rect=e.currentTarget.ownerSVGElement!.getBoundingClientRect();
     const x=e.clientX-rect.left-rect.width/2,y=e.clientY-rect.top-rect.height/2;
-    if(Math.hypot(x,y)>rect.width*.04){
+    if(Math.hypot(x,y)>rect.width*.14){
       const theta=Math.atan2(y,x)*180/Math.PI+90;
       p.choose(Math.floor((theta+360)/15)%24,p.matrix);
     }

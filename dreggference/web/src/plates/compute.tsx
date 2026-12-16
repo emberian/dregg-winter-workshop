@@ -139,7 +139,7 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
         <g {...button("Inspect the selected projection",p.inspect)}>
           <text x="481" y="111" fill={gold} font-size="12" text-anchor="middle">W · {dims().k} × {dims().n} ↗</text>
         </g>
-        {chip(399,150,165,"H′ × K",()=>dims().n/2048+" blocks × 2,048",lilac)}
+        {chip(399,150,165,"H′ × K",()=>Math.ceil(dims().n/2048)+" blocks × 2,048",lilac)}
         <For each={["B × W","Mask M"]}>{(value,i)=>{
           const y=()=>i()?177:69,ink=()=>i()?lilac:gold;
           return <g>
@@ -162,6 +162,7 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
       </svg>
     </div>
     <div class="lr-guide"><b>{dims().n/64} CPU tiles</b>
+      <Show when={dims().n%2048!==0}><span>Last mask block · {fmt(dims().n%2048)} live outputs, {fmt(2048-dims().n%2048)} padding slots</span></Show>
       <span>Each tile reads {fmt(dims().k)} input values. Choose a band of W to follow the same columns in both branches.</span>
       <Show when={pin()!==undefined}><button onClick={()=>setPin()}>Resume sweep</button></Show>
       <small>The paths show dependencies in the CPU scan configuration. Their timing is illustrative.</small>
