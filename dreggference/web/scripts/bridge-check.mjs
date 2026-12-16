@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer } from "vite";
 
-const server = await createServer({ server: { middlewareMode: true, hmr: false } });
+const server = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true } });
 const originalFetch = globalThis.fetch;
 try {
   const { DreggFiApi } = await server.ssrLoadModule("/src/api.ts");
@@ -52,6 +52,8 @@ try {
   await assert.rejects(bridge.submitSwap({ ...intent, ownerRoot5:"duplicate" }), /encrypted change/);
   await assert.rejects(bridge.submitSwap({ ...intent, drgdisc3_memos:undefined }), /encrypted change/);
   await assert.rejects(bridge.submitSwap(intent), /sealed swap output/);
+  await assert.rejects(bridge.submitSwap({ ...intent, order_leaf_idx:1 }), /no new funding outputs/);
+  await assert.rejects(bridge.submitSwap({ ...intent, settlement_mode:"dark_cow_queue" }), /no new funding outputs/);
   const frames = [0,1].map(slot => {
     const memo = Buffer.alloc(2136);
     memo.write("DRGJSM03");

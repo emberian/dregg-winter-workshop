@@ -36,7 +36,6 @@ export interface NetworkInfo {
   relayer: Uint8Array | undefined;
   relayerOwnerRoot: Uint8Array | undefined;
   programId: string | undefined;
-  rpcUrl: string | undefined;
 }
 
 export interface JoinSplitPlacement {
@@ -123,7 +122,6 @@ export function readNetworkStatus(raw: JsonObject): NetworkInfo {
     relayer: optionalBytes32(raw, "relayer", "relayer_pubkey", "relayer_account"),
     relayerOwnerRoot: optionalBytes32(raw, "relayer_owner_root", "relayer_owner_root5"),
     programId: objectString(raw, "dreggfi_program_id"),
-    rpcUrl: objectString(raw, "rpc_url"),
   };
 }
 
@@ -332,7 +330,7 @@ export async function sealTransfer(
   return { memos, relayFields: { output_tree: tree, drgdisc3_memos: memos.map(bytesToBase64) } };
 }
 
-export type SendPlacement = { tree: LeafTree; firstIndex: bigint };
+export type SendPlacement = { tree: LeafTree; firstIndex: bigint; swapHint?: boolean };
 export type OwnedNote = DiscoveredNote & { tree: LeafTree; pairHash: string | null };
 
 /** Only record pairs whose change slot we opened. A legacy envelope at
@@ -344,8 +342,9 @@ export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTr
     if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
     const opened = await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair);
     const pairHash = bytesToHex(pair.memoHash);
-    if (returns && !pair.atomicSwap && opened.some(note => note.memoIndex === 1)) {
-      returns.set(pairHash, { tree, firstIndex: pair.firstIndex });
+    if (returns && opened.some(note => note.memoIndex === 1)) {
+      // A wrong display hint must never suppress a match by exact hash.
+      returns.set(pairHash, { tree, firstIndex: pair.firstIndex, ...(pair.atomicSwap && { swapHint: true }) });
     }
     for (const note of opened) found.push({ ...note, tree, pairHash });
   }

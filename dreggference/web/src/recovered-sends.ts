@@ -27,7 +27,7 @@ export function recoveredSends(
     // hints instead of letting feed order select the displayed amount.
     change.set(key, change.has(key) && change.get(key) !== label ? undefined : label);
   }
-  return Array.from(placements, ([reference, { tree, firstIndex }]) => {
+  return Array.from(placements).filter(([, placement]) => !placement.swapHint).map(([reference, { tree, firstIndex }]) => {
     const name = tree === "pool5_l1" ? "Pool5" : "Spine";
     const amount = change.get(`${tree}/${firstIndex + 1n}`);
     const label = `${name} #${firstIndex}${amount ? " · change " + amount : ""} · ${reference.slice(0, 8)}…`;

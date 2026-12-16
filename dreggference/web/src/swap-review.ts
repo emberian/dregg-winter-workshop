@@ -1,9 +1,18 @@
 // Review locally before authorizing another order. The relay's sync feed
 // cannot distinguish an unsent order from one accepted but not yet matched.
 import { sha256 } from "@noble/hashes/sha2.js";
-import { objectNumber, objectString, type DreggFiApi } from "./api";
+import { objectNumber, type DreggFiApi, type JsonObject } from "./api";
 import { bytesToHex, concatBytes, textBytes } from "./encoding";
 import { readNetworkStatus } from "./sync";
+
+export function auctionSlot(status: JsonObject): bigint {
+  // An unavailable slot is a relay outage. Never let a status response
+  // redirect this wallet's traffic to a new RPC host.
+  if (status.current_slot == null) throw new Error("No fresh auction slot available. Retry when the relay is online.");
+  const n = objectNumber(status, "current_slot");
+  if (n === undefined || !Number.isSafeInteger(n) || n < 0) throw new Error("Invalid auction slot.");
+  return BigInt(n);
+}
 
 export async function freshAuctionSlot(api: Pick<DreggFiApi, "status">, scope: Uint8Array): Promise<bigint> {
   // The current daemon queries its RPC on every /status call.
@@ -12,25 +21,7 @@ export async function freshAuctionSlot(api: Pick<DreggFiApi, "status">, scope: U
   if (!current.poolScope || bytesToHex(current.poolScope) !== bytesToHex(scope)) {
     throw new Error("Pool changed. Rescan before creating an order.");
   }
-  const slot = objectString(status, "current_slot", "slot");
-  if (slot !== undefined) {
-    const n = objectNumber(status, "current_slot", "slot");
-    if (n === undefined || !Number.isSafeInteger(n) || n < 0) throw new Error("Invalid auction slot.");
-    return BigInt(n);
-  }
-  if (!current.rpcUrl) throw new Error("No fresh auction slot available. Retry when the daemon is online.");
-  const response = await fetch(current.rpcUrl, {
-    method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", referrerPolicy: "no-referrer",
-    redirect: "error", signal: AbortSignal.timeout(15_000),
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [{ commitment: "confirmed" }] }),
-  });
-  if (!response.ok) throw new Error(`Solana getSlot returned HTTP ${response.status}.`);
-  const payload = await response.json();
-  const n = objectNumber(payload, "result");
-  if (n === undefined || !Number.isSafeInteger(n) || n < 0 || payload.error) {
-    throw new Error("Solana getSlot returned an invalid slot.");
-  }
-  return BigInt(n);
+  return auctionSlot(status);
 }
 
 export const SWAP_UNCERTAIN = "A note scan cannot rule out a pending order. Check with the relay before submitting another swap.";

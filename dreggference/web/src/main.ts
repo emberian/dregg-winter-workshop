@@ -1,4 +1,4 @@
-import { freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
+import { auctionSlot, freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
 import { deployment, fundingBinding, routeKey, swapDescriptorNonce, type PoolKeys, type Route } from "./pool5-deployment";
 import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
@@ -168,6 +168,7 @@ async function confirmRoute(mode: Route, scope: Uint8Array, digest: Uint8Array) 
       routeKey(current.raw, keys, mode) !== expected || bytesToHex(digest) !== expected) {
     throw new Error("The pool or proof route changed. Scan again before submitting.");
   }
+  return current;
 }
 let syncState: SyncInfo | undefined;
 let vault: VaultWasm | undefined;
@@ -459,7 +460,7 @@ function renderRecovery(placements?: ReadonlyMap<string, SendPlacement>): void {
 }
 
 let latestScan = 0;
-async function syncNotes(): Promise<void> {
+async function syncNotes(): Promise<ReadonlyMap<string, SendPlacement> | undefined> {
   const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
   const scan = ++latestScan;
   const syncButton = button("refresh-sync");
@@ -506,6 +507,7 @@ async function syncNotes(): Promise<void> {
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
     cipherclerk.emit("sync", { envelopes: envelopeCount, found: found.length, ownedTotal: notes.size });
+    return sendPlacements;
   } catch (error) {
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
     setText("scan-status-text", syncState ? "Scan failed · showing previous snapshot" : "Scan unavailable · try again");
@@ -779,11 +781,11 @@ async function swap(event: SubmitEvent): Promise<void> {
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
     const startSlot = await freshAuctionSlot(api, scope);
     if (descriptor !== session) return;
-    const endSlot = startSlot;
+    const expirySlot = startSlot + 1200n;
     const orderSalt = randomBytes(24);
     const terms = encodeCoReceiptTerms({
       sellMint: sell.id, buyMint: buy.id, totalSell, startMinBuy, endMinBuy,
-      auctionStartSlot: startSlot, auctionEndSlot: endSlot, expirySlot: endSlot + 1200n,
+      auctionStartSlot: startSlot, auctionEndSlot: startSlot, expirySlot,
       minLot: 1n, receivePrecommit: activeDescriptor.receivePrecommit,
       ownerRoot: activeDescriptor.ownerRoot, nonce: swapDescriptorNonce(orderSalt, activeDescriptor.raw),
     });
@@ -807,9 +809,11 @@ async function swap(event: SubmitEvent): Promise<void> {
         proof.statement.cm_out1 !== sealed.commitments[0] || proof.statement.cm_out2 !== sealed.commitments[1]) {
       throw new Error("The funding proof does not match your encrypted change.");
     }
-    await confirmRoute("atomic_flash_swap", scope, proof.vkDigest);
+    const current = await confirmRoute("atomic_flash_swap", scope, proof.vkDigest);
     if (descriptor !== session) return;
-    if (!network.relayer || bytesToHex(network.relayer) !== bytesToHex(relayer)) throw new Error("The relay changed. Scan again.");
+    if (!current.relayer || bytesToHex(current.relayer) !== bytesToHex(relayer)) throw new Error("The relay changed. Scan again.");
+    const slot = auctionSlot(current.raw);
+    if (slot < startSlot || slot > expirySlot) throw new Error("The auction slot is outside this order’s window. Rebuild the order.");
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the order.");
     const request = {
       receive_descriptor: bytesToBase64(activeDescriptor.raw),
@@ -1082,9 +1086,12 @@ async function send(event: SubmitEvent): Promise<void> {
     const signature = responseSignature(response);
     const verified = objectBoolean(response, "poi_verified") === true;
     showResult("send-result", { title: "Checking output placement", pending: true, ...(signature ? { signature } : {}) });
-    await syncNotes().catch(error => toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
+    const placements = await syncNotes().catch(error => {
+      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true);
+      return undefined;
+    });
     if (descriptor !== session) return;
-    const placement = deliveries.find(item => item.reference === request.memo_hash);
+    const placement = placements?.get(request.memo_hash);
     const consistent = verified && signature && placement && placement.tree === relayFields.output_tree &&
       objectString(response, "out0_leaf_index") === String(placement.firstIndex) &&
       objectString(response, "out1_leaf_index") === String(placement.firstIndex + 1n) &&

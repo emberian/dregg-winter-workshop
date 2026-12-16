@@ -17,11 +17,11 @@ try {
   await assert.rejects(freshAuctionSlot(status({ current_slot: "9".repeat(400) }), scope), /invalid auction slot/i);
   await assert.rejects(freshAuctionSlot(status({ current_slot: 14 }), new Uint8Array(32)), /pool changed/i);
   await assert.rejects(freshAuctionSlot(status({}), scope), /no fresh/i);
-  globalThis.fetch = async (_url, options) => {
-    assert.equal(JSON.parse(options.body).params[0].commitment, "confirmed");
-    return Response.json({ result: 32 });
-  };
-  assert.equal(await freshAuctionSlot(status({ rpc_url: "http://localhost" }), scope), 32n);
+  let rpcCalls = 0;
+  globalThis.fetch = async () => { rpcCalls++; return Response.json({ result: 32 }); };
+  await assert.rejects(freshAuctionSlot(status({ current_slot: null, rpc_url: "https://fixture.invalid" }), scope), /no fresh/i);
+  assert.equal(await freshAuctionSlot(status({ current_slot: "32" }), scope), 32n);
+  assert.equal(rpcCalls, 0);
   const store = {
     getItem(k) { return this[k] ?? null; },
     setItem(k, v) { this[k] = v; },
