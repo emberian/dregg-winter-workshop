@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Maverick RAA-Code Zero-Secret-State Information-Theoretic Verifier (`vMVMD` + Recursive Sparse
+//! Maverick RAA-Code Public Verifier (`vMVMD` + Recursive Sparse
 //! Batch Delegation) and Upfront Per-Request Ceremony (`RequestCeremony`) over `M31` (`2^31 - 1`)
-//! and `Q_STREAM` (`18_014_398_508_400_641`).
+//! and `Q_STREAM` (`288_230_373_735_792_641`).
 //!
-//! ## Why This Surpasses `DirectStreamSketch` for Zero-Download Thin Clients (`Tier P`)
+//! ## Comparison with `DirectStreamSketch` for thin clients (`Tier P`)
 //! - [`crate::stream_reinspire::DirectStreamSketch`] holds a **client-private** `rho_seed` (which
 //!   must retire permanently after the first failed verification and requires per-client private
 //!   sketch preprocessing).
-//! - Following **Maverick** (`arXiv:2609.10264`, §5 & Appendix B), this module constructs a **100%
-//!   public, transparent, zero-secret-verifier-state, information-theoretically post-quantum**
-//!   verifier:
+//! - Following **Maverick** (`arXiv:2609.10264`, §5 & Appendix B), this module implements a public verifier
+//!   with no secret verifier state:
 //!   1. **Linear-time Repeat-Accumulate-Accumulate (`RAA`) encoder `G : F^N -> F^{4N}`** (`r = 4`
 //!      repetition + two public Fisher-Yates permutations `pi_1, pi_2` with prefix-sum accumulators:
 //!      `O(N)` field additions, **`0` multiplications**).
@@ -17,7 +16,7 @@
 //!      each row of `W_b`, reusable by every client on earth with `0` secret state).
 //!   3. **Post-response `t`-sparse Fiat-Shamir challenge & Recursive Sparse Delegation (Protocol 2):**
 //!      After the server commits to `Y_b`, the verifier draws public `t`-sparse challenges `e_1`
-//!      (`Everyday80`: `<= 2^-80` IT soundness; `Standard128`: `<= 2^-128` IT soundness) and checks
+//!      (conditional interactive targets of 80 or 128 bits) and checks
 //!      either directly (`B_b * (W_b * G^T e_1) == E_G(Y_b) · e_1`) or via **zero-weight recursive
 //!      sparse delegation** (`u_b = Q_b * e_1` delegated to the server and verified via
 //!      `e_2^T Q_aux e_1 == e_2^T E_{G_2}(u)`, touching only `t_1 * t_2` committed entries of
@@ -28,7 +27,8 @@
 //!      `Standard128` per row) before any prompt activation exists, and enforces zero-secret-state
 //!      RAA verification before any secret key read (`sk_reads == 0` on tamper).
 //!
-//! Formalized with `0 sorry` in `lean/Hfhss/RaaMvmdSound.lean`.
+//! The Lean bounds in `lean/Hfhss/RaaMvmdSound.lean` assume the code distance.
+//! They do not certify the instantiated permutations or Fiat–Shamir security.
 
 use crate::bonsai_ternary_pouw::IntWeight;
 use crate::c127_ctct_lora::zeroize_slice;
@@ -44,10 +44,9 @@ use crate::xof::{ds, merkle_verify, Digest, FieldStream, Merkle, SeedSource, Ts}
 
 /// Default RAA repetition factor (`r = 4`, rate `1/4`, `0` multiplications).
 pub const RAA_REP_FACTOR: usize = 4;
-/// Certified conservative relative minimum distance numerator (`delta = 1/4`) for `r = 4` RAA codes
-/// over large prime fields (`p >= M31`).
+/// Assumed relative minimum distance numerator (`delta = 1/4`); see the module caveat.
 pub const RAA_DIST_NUM: usize = 1;
-/// Certified conservative relative minimum distance denominator (`delta = 1/4`).
+/// Assumed relative minimum distance denominator (`delta = 1/4`).
 pub const RAA_DIST_DEN: usize = 4;
 /// Entries per column-Merkle leaf in `Q_aux` commitments.
 pub const QAUX_LEAF_CHUNK: usize = 64;
@@ -131,7 +130,7 @@ impl RaaField {
         v.rem_euclid(self.modulus() as i128) as u64
     }
 
-    /// Exact inner product `sum_i a[i] * b[i] mod p` with chunked reduction to prevent `u128` overflow.
+    /// Exact inner product of canonical residues with chunked reduction.
     pub fn dot(self, a: &[u64], b: &[u64]) -> u64 {
         assert_eq!(a.len(), b.len());
         match self {
@@ -145,7 +144,11 @@ impl RaaField {
             }
             Self::QStream => {
                 let mut acc = 0u64;
-                for (ca, cb) in a.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+                // Each term is below 2^116. Even one more than 4,096
+                // worst-case terms exceeds u128 for the 58-bit modulus.
+                const CHUNK: usize = 1 << 12;
+                const _: () = assert!(Q_STREAM < 1 << 58);
+                for (ca, cb) in a.chunks(CHUNK).zip(b.chunks(CHUNK)) {
                     let s: u128 = ca.iter().zip(cb).map(|(&x, &y)| x as u128 * y as u128).sum();
                     acc = self.add(acc, (s % Q_STREAM as u128) as u64);
                 }
@@ -154,12 +157,18 @@ impl RaaField {
         }
     }
 
-    /// Exact inner product of a field vector with a signed `i64` vector (e.g., centered `StreamPending` query).
+    /// Exact inner product of canonical residues with arbitrary signed `i64` entries.
     pub fn dot_signed(self, a: &[u64], b: &[i64]) -> u64 {
         assert_eq!(a.len(), b.len());
         let p = self.modulus() as i128;
         let mut acc = 0u64;
-        for (ca, cb) in a.chunks(1 << 15).zip(b.chunks(1 << 15)) {
+        // |i64::MIN| = 2^63. At Q_STREAM, 64 terms have absolute sum
+        // strictly below 2^127. The M31 bound is below 2^109.
+        let chunk = match self {
+            Self::M31 => 1 << 15,
+            Self::QStream => 1 << 6,
+        };
+        for (ca, cb) in a.chunks(chunk).zip(b.chunks(chunk)) {
             let s: i128 = ca.iter().zip(cb).map(|(&x, &y)| x as i128 * y as i128).sum();
             acc = self.add(acc, s.rem_euclid(p) as u64);
         }
@@ -243,9 +252,9 @@ impl RaaTier {
     }
 }
 
-/// Complete certified parameter bundle for RAA `vMVMD` and recursive batch delegation.
+/// Parameters for RAA `vMVMD` and recursive batch delegation.
 ///
-/// Every shipping profile is certified by exact kernel arithmetic in `lean/Hfhss/RaaMvmdSound.lean`:
+/// Conditional on code distance, `lean/Hfhss/RaaMvmdSound.lean` checks the arithmetic:
 /// `2 * (((dist_den - dist_num)^t * (p - 1) + dist_den^t) / (dist_den^t * (p - 1)))^ell <= 2^-kappa`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaaProfile {
@@ -290,7 +299,7 @@ impl RaaProfile {
         }
     }
 
-    /// `Everyday80` over `Q_STREAM` (`~2^54`): `r = 4`, `delta = 1/4`, `t = 100`, `ell = 2`
+    /// `Everyday80` over `Q_STREAM` (`~2^58`): `r = 4`, `delta = 1/4`, `t = 100`, `ell = 2`
     /// (`<= 2^-82.0` 2-stage recursive batch IT soundness, `< 2^-80`).
     pub const fn everyday80_qstream() -> Self {
         Self {
@@ -305,7 +314,7 @@ impl RaaProfile {
         }
     }
 
-    /// `Standard128` over `Q_STREAM` (`~2^54`): `r = 4`, `delta = 1/4`, `t = 108`, `ell = 3`
+    /// `Standard128` over `Q_STREAM` (`~2^58`): `r = 4`, `delta = 1/4`, `t = 108`, `ell = 3`
     /// (`<= 2^-133.4` 2-stage recursive batch IT soundness, `< 2^-128`).
     pub const fn standard128_qstream() -> Self {
         Self {
@@ -1682,6 +1691,22 @@ mod tests {
             .map(|_| ((rng.next_u64() % (2 * amp as u64 + 1)) as i64 - amp) as i8)
             .collect();
         IntWeight::from_integers(k, n, w).expect("valid IntWeight")
+    }
+
+    #[test]
+    fn raa_dot_wide_residues_and_signed_extremes() {
+        for field in [RaaField::M31, RaaField::QStream] {
+            let p = field.modulus();
+            for len in [0, 63, 64, 65, 4095, 4096, 4097, 5120, 6144, 17408, 32769, 34816, 248320] {
+                let minus_one = vec![p - 1; len];
+                // This formula is independent of both chunking and reduction.
+                assert_eq!(field.dot(&minus_one, &minus_one), len as u64);
+                for value in [i64::MIN, i64::MAX, (p / 2) as i64, -(p as i64 / 2)] {
+                    let expected = (-(value as i128) * len as i128).rem_euclid(p as i128);
+                    assert_eq!(field.dot_signed(&minus_one, &vec![value; len]), expected as u64);
+                }
+            }
+        }
     }
 
     #[test]

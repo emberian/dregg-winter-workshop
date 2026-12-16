@@ -3772,6 +3772,7 @@ pub mod pw32 {
     pub const MULADD_VC: u32 = 11;
     pub const DOT_CH: u32 = 12;
     pub const BCAST: u32 = 13;
+    pub(crate) const ADD_PLANES: u32 = 14;
 }
 
 /// CPU 64-bit Montgomery residues (`C127Ring` storage) to the device's 32-bit Montgomery form of the same
@@ -3841,6 +3842,14 @@ impl GpuFhe<'_> {
             return Err(format!("dot_ch32: {} / {} words for {k} channels of {}", s.len, v.len, d.len));
         }
         self.pw32_raw("dot_ch32", pw32::DOT_CH, d, Some(s), Some(v), j, j, accumulate as u32, 0, k as u32, 1)
+    }
+
+    /// Add one public scalar per (channel, W) plane.
+    pub(crate) fn add_planes32(&mut self, j: usize, d: &DVec32, bias: &DVec32) -> Result<(), String> {
+        if bias.len.checked_mul(self.ring.n) != Some(d.len) {
+            return Err("add_planes32: mismatched plane count".into());
+        }
+        self.pw32_raw("bias32", pw32::ADD_PLANES, d, Some(bias), None, j, j, 0, 0, 0, self.ring.n)
     }
 
     /// `d[c rl + i] = s[i] v[c]`: one `R` element times a per-channel constant (`pw32` `BCAST`).

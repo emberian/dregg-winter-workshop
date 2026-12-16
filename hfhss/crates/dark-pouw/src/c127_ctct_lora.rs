@@ -56,6 +56,10 @@
 //! secret, CBD(1) noise, largest modulus `Q P` (`162` bits): primal and dual both above 128 bits classical.
 //! Ring sizes below `N_SECURE` exist for tests only.
 
+mod rvec_switch;
+#[cfg(target_arch = "x86_64")]
+mod simd30;
+
 use crate::compact_mlwe::SampleCapExceeded;
 use crate::par::{par_chunks_mut, par_map};
 use crate::xof::{ds, BatchCounter, Digest, FieldStream, SeedSource, Ts};
@@ -210,6 +214,11 @@ impl FastNtt {
     }
 
     pub fn forward(&self, a: &mut [u64]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.p < 1 << 30 && self.n >= 16 && is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime instruction check and prime bound above.
+            return unsafe { simd30::transform::<false>(self, a) };
+        }
         let (n, p2) = (self.n, 2 * self.p);
         let (mut t, mut m) = (n >> 1, 1usize);
         while m < n {
@@ -232,6 +241,11 @@ impl FastNtt {
     }
 
     pub fn inverse(&self, a: &mut [u64]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.p < 1 << 30 && self.n >= 16 && is_x86_feature_detected!("avx512f") {
+            // SAFETY: runtime instruction check and prime bound above.
+            return unsafe { simd30::transform::<true>(self, a) };
+        }
         let (n, p2) = (self.n, 2 * self.p);
         let (mut t, mut m) = (1usize, n >> 1);
         while m >= 1 {
@@ -541,6 +555,11 @@ impl PrimeRing {
     /// The same map on one `R` element (`plane = n`), on the calling thread.
     fn slot_apply_block(&self, inverse: bool, blk: &mut [u64], plane: usize) {
         assert_eq!(blk.len(), DEG_W * plane);
+        #[cfg(target_arch = "x86_64")]
+        if self.p < 1 << 30 && plane % 8 == 0 && is_x86_feature_detected!("avx512f") {
+            // SAFETY: detected CPU feature and complete eight-word strips.
+            return unsafe { simd30::slots(self, inverse, blk, plane) };
+        }
         for p0 in (0..plane).step_by(SLOT_BLOCK) {
             // SAFETY: `blk` holds `18 * plane` values and is exclusively borrowed.
             unsafe { self.slot_points(inverse, blk.as_mut_ptr(), plane, p0, SLOT_BLOCK.min(plane - p0)) };
@@ -573,6 +592,14 @@ impl PrimeRing {
             let row = |r: usize| unsafe { std::slice::from_raw_parts_mut(base.get().add(pl * n * n + r * n + z0), cb) };
             if inverse { self.fntt.inverse_strips(row) } else { self.fntt.forward_strips(row) }
         });
+    }
+
+    /// Encode an X-constant polynomial. The X transform broadcasts
+    /// each of these W-plane residues unchanged to all n points.
+    pub(crate) fn eval_constant_x(&self, coefficients: &[i128; DEG_W]) -> [u64; DEG_W] {
+        let mut values = coefficients.map(|v| self.from_i128(v));
+        self.slot_apply_block(false, &mut values, 1);
+        values
     }
 
     fn fwd_block(&self, blk: &mut [u64]) {
