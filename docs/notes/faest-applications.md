@@ -44,8 +44,8 @@ settled four ticks once. A second relay sent nothing.
 | Public release including worker certificate, FAEST completion and ciphertext | 13,015 B | Auditor and holder |
 
 The 16-byte seed alone is insufficient. The holder also needs the
-independently retained order and identity pins, release availability and a verifier
-for this FAEST revision. The original buyer result was verified **before**
+order and identity pins, release bytes and a matching verifier
+for this run. The original buyer result was verified **before**
 worker departure. This is collection after payment authorization, rather
 than a solution to buyer withholding.
 
@@ -115,9 +115,10 @@ The present worker certificate is Ed448. It authenticates the
 descriptor in this local fixture, while the FAEST completion controls
 recovery of the payload. A quantum-resistant application needs a
 quantum-resistant selection anchor and transport identity as well.
-Long-lived pending releases need an explicit verifier revision and a
-retention policy covering the private seed, public completion and
-original order pins.
+The winter workshop can replace this format between experiments.
+No compatibility with an earlier experiment is required. Within one
+run, recovery still depends on retaining its private seed, public
+completion and original order pins until the run finishes.
 
 ## Other grounded uses
 
@@ -146,10 +147,10 @@ original order pins.
   so compare a narrow relation against that implementation before
   adding a separate stack.
 
-[Frank Denis](https://00f.net/2026/12/04/minisign2/) judged FAEST
-attractive for updatable applications and chose standardized SLH-DSA
-for durable software signatures because the FAEST format may still
-change. [Hacker News](https://news.ycombinator.com/item?id=50819011)
+[Frank Denis](https://00f.net/2026/12/04/minisign2/) chose
+standardized SLH-DSA for durable Minisign signatures because the FAEST
+format may still change. That concern does not constrain this workshop.
+[Hacker News](https://news.ycombinator.com/item?id=50819011)
 had a direct signature-size objection, and [another thread](https://news.ycombinator.com/item?id=50784424)
 questioned the complexity of independently reviewing the scheme.
 An [X announcement](https://x.com/jedisct1/status/2132409099421680011)
