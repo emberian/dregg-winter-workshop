@@ -2,7 +2,7 @@
 //! only. A paid window must additionally verify each draw and its predecessor.
 use super::{BonsaiGgufModel, BonsaiModelState, BonsaiRunConfig, LocalProjections};
 use crate::bonsai_engine::{
-    forward_tokens_impl, forward_tokens_verifiable, TokenMathMode, VerifiableTokenMode,
+    forward_tokens_impl, forward_tokens_verifiable, SpeculativeFlush, TokenMathMode, VerifiableTokenMode,
 };
 
 #[test]
@@ -47,7 +47,7 @@ fn check_window(model: &BonsaiGgufModel, prompt: [u32; 5], draws: [u32; 4]) {
         true,
         None,
         TokenMathMode::Portable,
-        true,
+        Some(SpeculativeFlush::Eager),
     )
     .unwrap();
     let width = model.config.vocab_size;
