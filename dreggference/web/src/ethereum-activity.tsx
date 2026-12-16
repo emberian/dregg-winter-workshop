@@ -1,0 +1,252 @@
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { render } from "solid-js/web";
+import { formatUnits } from "./encoding";
+import pins from "./flows/eth-service-pins.json";
+
+type Tx = {
+  hash: string; block: number; time: number; from: string; to: string; name: string;
+  gas: number; fee: string; value: string; data_bytes: number; selector: string;
+  ticks?: number; paid_wei?: string; channel?: string;
+};
+type Snapshot = {
+  chain_id: number; first: number; head: number; safe: number | null; observed: number;
+  contracts: Record<"vault" | "verifier" | "escrow", string>;
+  transactions: Tx[];
+};
+
+const endpoint = "/v1/eth/activity";
+const scan = "https://sepolia.etherscan.io/";
+const contracts = {
+  vault: "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
+  verifier: "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
+  escrow: pins.service.pool,
+};
+const contract = (t: Tx) => t.to === contracts.vault ? "Vault" : t.to === contracts.verifier ? "Verifier" : "Escrow";
+// Indices in proofs/sepolia.json. Other transactions can use the same
+// contract, payer and amount without belonging to this published run.
+const image = [
+  "0xcc26e2bc58417b5a5a82bd86ddf4f4f934d05c70ddbd7a8c5cb45ac7383f564e",
+  "0x7abced4a62afcf5d09c57224a2012f467346c63b315cf27fd2b56dd6c6eb1636",
+  "0xe3d5d56bf0c52766c5463656319e914e4dbc47e5d2e06217360f4866f2b67a1b",
+  "0xc2fd2524c871226c31947b47277ce4a3fcaabffa31838d5fa3ba3e8466c264de",
+  "0xf1b8ddf8e15146a0bde81ff31c82ece42bfcc6c1f3a03d0a0a21162728fa10ef",
+];
+const route = (t: Tx) => "#activity/ethereum/" + t.hash;
+const count = (n: number) => n.toLocaleString("en-US");
+const compact = (s: string) => s.slice(0, 8) + "…" + s.slice(-7);
+const utc = (s: number) => new Date(s * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC";
+const amount = (wei: string) => BigInt(wei) < 1_000_000_000n
+  ? BigInt(wei).toLocaleString("en-US") + " wei" : formatUnits(BigInt(wei), 18) + " ETH";
+const publicValue = (t: Tx) => t.paid_wei ?? (t.value !== "0" ? t.value : undefined);
+const word = (s: string) => typeof s === "string" && /^0x[0-9a-f]{64}$/.test(s);
+const integer = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const timestamp = (n: number) => integer(n) && n < 253402300800;
+const wei = (s: string) => typeof s === "string" && /^\d{1,78}$/.test(s);
+
+function validate(d: Snapshot) {
+  if (d.chain_id !== 11155111 || d.contracts.vault !== contracts.vault ||
+      d.contracts.verifier !== contracts.verifier || d.contracts.escrow !== contracts.escrow ||
+      !timestamp(d.observed) || !integer(d.first) || !integer(d.head) || d.first > d.head ||
+      (d.safe !== null && (!integer(d.safe) || d.safe > d.head)) ||
+      !Array.isArray(d.transactions) || d.transactions.length > 100)
+    throw Error("Wrong Sepolia snapshot");
+  const seen = new Set<string>();
+  let previous = d.head;
+  for (const t of d.transactions) {
+    if (!word(t.hash) || seen.has(t.hash) || !integer(t.block) || t.block > previous || t.block < d.first ||
+        typeof t.from !== "string" || !/^0x[0-9a-f]{40}$/.test(t.from) || !Object.values(contracts).includes(t.to) ||
+        typeof t.name !== "string" || typeof t.selector !== "string" || !/^0x[0-9a-f]{8}$/.test(t.selector) ||
+        !integer(t.gas) || !timestamp(t.time) || !integer(t.data_bytes) || !wei(t.value) || !wei(t.fee) ||
+        (t.paid_wei !== undefined && !wei(t.paid_wei)) || (t.ticks !== undefined && !integer(t.ticks)) ||
+        (t.to === contracts.escrow ? !t.channel || !word(t.channel) : t.channel !== undefined))
+      throw Error("Inconsistent Sepolia receipt");
+    previous = t.block;
+    seen.add(t.hash);
+  }
+  return d;
+}
+
+function Block(props: { n: number | null }) {
+  return <Show when={props.n !== null} fallback="Unavailable">
+    <a href={scan + "block/" + props.n} target="_blank" rel="noreferrer">{count(props.n!)}</a>
+  </Show>;
+}
+
+function Identifier(props: { label: string; value: string; path?: string }) {
+  let code!: HTMLElement;
+  const [copied, setCopied] = createSignal(false);
+  let timer: number | undefined;
+  onCleanup(() => clearTimeout(timer));
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(props.value);
+      clearTimeout(timer);
+      setCopied(true);
+      timer = window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      getSelection()?.selectAllChildren(code);
+    }
+  }
+  return <div class="ac-id">
+    <span>{props.label}</span>
+    <code ref={code}><Show when={props.path} fallback={props.value}>
+      <a href={scan + props.path + props.value} target="_blank" rel="noreferrer">{props.value}</a>
+    </Show></code>
+    <button aria-label={"Copy " + props.label} onClick={copy}>{copied() ? "Copied" : "Copy"}</button>
+  </div>;
+}
+
+function Activity(props: { id: string }) {
+  const [feed, setFeed] = createSignal<Snapshot>();
+  const [busy, setBusy] = createSignal(true);
+  const [error, setError] = createSignal(false);
+  const [query, setQuery] = createSignal("");
+  // Neither a fragment nor a pasted search term is ever sent to the server.
+  const [target, setTarget] = createSignal(props.id.toLowerCase());
+  const rows = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return feed()?.transactions.filter(t => [t.hash, t.from, t.to, t.name, contract(t),
+      t.channel ?? "", String(t.block), count(t.block), t.selector].some(s => s.toLowerCase().includes(q))) ?? [];
+  });
+  const selected = createMemo(() => target() ? rows().find(t => t.hash === target()) : rows()[0]);
+  const safe = (t: Tx) => t.block <= (feed()?.safe ?? -1);
+  const controller = new AbortController();
+  let detail!: HTMLElement, records!: HTMLElement;
+  function focus() {
+    if (matchMedia("(max-width:1000px)").matches) detail.scrollIntoView({block: "start"});
+  }
+  function choose(e: MouseEvent, t: Tx) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    if (location.hash !== route(t)) history.pushState(null, "", route(t));
+    if (!rows().includes(t)) setQuery("");
+    setTarget(t.hash);
+    focus();
+  }
+  function filter(q: string) {
+    setQuery(q);
+    if (target() && !selected()) {
+      history.replaceState(null, "", "#activity/ethereum");
+      setTarget("");
+    }
+  }
+  async function refresh() {
+    setBusy(true);
+    setError(false);
+    try {
+      const response = await fetch(endpoint, {
+        cache: "no-store", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+      });
+      if (!response.ok) throw Error("Sepolia history unavailable");
+      const data = validate(await response.json());
+      if (controller.signal.aborted) return;
+      const follow = !feed() && target();
+      setFeed(data);
+      if (follow) focus();
+    } catch {
+      if (!controller.signal.aborted) setError(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+  onMount(refresh);
+  onCleanup(() => controller.abort());
+
+  return <div class="ea">
+    <div class="ac-title">
+      <div><h1>Contract activity</h1>
+        <p>Ethereum Sepolia
+          <For each={Object.entries(contracts)}>{([name, address]) => <> · <a
+            href={scan + "address/" + address} title={address} target="_blank" rel="noreferrer">
+            {name[0]!.toUpperCase() + name.slice(1)}</a></>}</For>
+        </p>
+      </div>
+      <div><a href="#sepolia">Wallet</a><a href="#buy/ethereum">Compute</a>
+        <button onClick={refresh} disabled={busy()}>{busy() ? "Reading…" : "Refresh"}</button></div>
+    </div>
+    <p role="status" class="ea-status">
+      <Show when={error()}>{feed() ? "Refresh failed. Showing the previous snapshot." :
+        "Sepolia activity is unavailable. Refresh to try again."}</Show>
+    </p>
+    <Show when={feed()}>{d => <>
+      <div class="ac-metrics">
+        <div><span>First block</span><strong><Block n={d().first}/></strong></div>
+        <div><span>Latest block</span><strong><Block n={d().head}/></strong></div>
+        <div><span>Safe through</span><strong><Block n={d().safe}/></strong></div>
+        <div><span>Transactions</span><strong>{count(d().transactions.length)}</strong></div>
+      </div>
+      <div class="ac-data ac-history">
+        <section class="ac-sheet ac-records" ref={records} aria-label="Recent transactions">
+          <div class="ac-tools">
+            <input type="search" aria-label="Filter transactions" placeholder="Hash, address, block or channel"
+              spellcheck={false} autocomplete="off" value={query()} onInput={e => filter(e.currentTarget.value)}/>
+            <span>{rows().length} of {d().transactions.length}</span>
+          </div>
+          <div class="ac-row ac-caption"><span>Operation</span><span>Transaction</span><span>Block</span><span>Status</span></div>
+          <div class="ea-rows">
+            <For each={rows()} fallback={<p>{query() ? "No match in these blocks." : "No calls in these blocks."}</p>}>
+              {t => <a class="ac-row" href={route(t)} onClick={e => choose(e, t)}
+                aria-current={selected() === t ? "true" : undefined}>
+                <strong>{t.name}<Show when={publicValue(t)}>{value =>
+                  <small> · {amount(value())}</small>}</Show></strong>
+                <code title={t.hash}>{compact(t.hash)}</code>
+                <span>{count(t.block)}</span>
+                <span classList={{"ac-green": safe(t)}}>{safe(t) ? "Safe" : "Included"}</span>
+              </a>}
+            </For>
+          </div>
+        </section>
+        <section class="ac-sheet ac-detail" ref={detail} aria-label="Selected transaction">
+          <Show when={selected()} keyed fallback={<p>{target() ?
+            "The requested transaction is outside this snapshot. Refresh or select a transaction." :
+            "No transaction selected."}</p>}>{t => <>
+            <h2>{t.name}</h2>
+            <div class="ac-actions">
+              <a href={scan + "tx/" + t.hash} target="_blank" rel="noreferrer">Etherscan ↗</a>
+              <Show when={image.includes(t.hash)}>
+                <a href={"#image/sepolia%2F" + image.indexOf(t.hash)}>Inspect call</a>
+                <a href="#image/sepolia">Wallet run</a>
+              </Show>
+            </div>
+            <dl>
+              <div><dt>Block</dt><dd><Block n={t.block}/> · {safe(t) ? "Safe" : "Included"}</dd></div>
+              <div><dt>Time</dt><dd>{utc(t.time)}</dd></div>
+              <div><dt>Call value</dt><dd>{amount(t.value)}</dd></div>
+              <Show when={t.ticks !== undefined}><div>
+                <dt>{t.name === "Open lease" ? "Tick limit" : "Ticks collected"}</dt><dd>{count(t.ticks!)}</dd>
+              </div></Show>
+              <Show when={t.paid_wei}>{paid => <div>
+                <dt>{t.name === "Refund" ? "Refunded" : t.name === "Withdraw" ? "Withdrawn" : "Worker payout"}</dt>
+                <dd>{amount(paid())}</dd>
+              </div>}</Show>
+              <div><dt>Network fee</dt><dd>{amount(t.fee)}</dd></div>
+              <div><dt>Gas used</dt><dd>{count(t.gas)}</dd></div>
+              <div><dt>Calldata</dt><dd>{count(t.data_bytes)} bytes · <code>{t.selector}</code></dd></div>
+            </dl>
+            <Show when={t.channel}>{channel => <>
+              <Identifier label="Lease channel" value={channel()}/>
+              <div class="ea-lease">
+                <For each={d().transactions.filter(r => r.channel === channel()).reverse()}>{r =>
+                  <a href={route(r)} onClick={e => choose(e, r)} aria-current={r === t ? "true" : undefined}>
+                    <span>{r.name}</span><code>{compact(r.hash)}</code>
+                  </a>}
+                </For>
+              </div>
+            </>}</Show>
+            <Identifier label="Transaction" path="tx/" value={t.hash}/>
+            <Identifier label="From" path="address/" value={t.from}/>
+            <Identifier label={"To · " + contract(t)} path="address/" value={t.to}/>
+            <button class="ea-back" onClick={() => records.scrollIntoView({block: "start"})}>↑ Transactions</button>
+          </>}</Show>
+        </section>
+      </div>
+      <p class="ac-foot">Up to 100 recent successful calls · <a href={endpoint} target="_blank"
+        rel="noreferrer">Snapshot</a> at {utc(d().observed)}</p>
+    </>}</Show>
+  </div>;
+}
+
+export function mountEthActivity(root: HTMLElement, id = "") {
+  return render(() => <Activity id={id}/>, root);
+}
