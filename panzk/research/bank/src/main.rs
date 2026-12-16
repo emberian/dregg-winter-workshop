@@ -120,7 +120,7 @@ fn main() -> Result<(), &'static str> {
     let shared = args[4].as_str();
     assert!(matches!(
         shared,
-        "repeat" | "prefix" | "shared" | "wide" | "joined" | "single" | "packed"
+        "repeat" | "prefix" | "shared" | "wide" | "joined" | "single" | "packed" | "columns"
     ));
     let now = Instant::now();
     if args[1] == "native" || args[1] == "replay" {

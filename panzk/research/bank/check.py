@@ -52,10 +52,12 @@ def controls():
     v, p = HERE / "marker.json", HERE / "policy.json"
     records = check(v, p, "shared", "good")
     assert check(v, p, "repeat", "repeat") == records
-    for mode in ["shared", "packed"]:
+    for mode in ["shared", "packed", "columns"]:
         for fault in ["counter", "splice", "high"]:
             run("prove", v, fault, mode, fault)
             run("verify", v, fault, mode, reject=True)
+    assert check(v, p, "columns", "sorted") == records
+    run("verify", v, "sorted", "packed", reject=True)
     blob = Path("good").read_bytes()
     for bad in [blob[:2047], blob[:2050], blob[:-1], blob + b"!", blob[:2048]+b"\xff"*4+blob[2052:]]:
         Path("broken").write_bytes(bad)

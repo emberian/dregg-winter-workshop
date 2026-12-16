@@ -3,9 +3,9 @@
 15 December 2026 · [compiler and receiver](../../panzk/research/bank) · 866f1a536 and 200764952
 
 **Use native replay for public CPU readers.** For a consumer that must
-check PanZK evidence, the single schedule now fits the slot 5 fixture
-under a 512 MiB process budget. Choose packed for a faster verifier
-or shared under tighter memory. The single archive was 346,724 B. The same complete changes and footer compressed to 8,808 B.
+check PanZK evidence, choose columns for fast verification, single
+for the smallest measured archive, or shared for a low-memory prover.
+The single archive was 346,724 B. The same complete changes and footer compressed to 8,808 B.
 The proof still needs the changes. It becomes interesting for a recursive
 consumer only if we can replace replay inside that consumer and bind a
 smaller public interface. This experiment does not demonstrate that step.
@@ -41,6 +41,62 @@ the prover's expected result independently. The proof receiver derives
 the plan without evaluating a compression. Input parsing, canonical
 changes, SHA256 parent and child bank hashes, footer, policy, PDAs and
 record checks execute in the local verifier outside the arithmetic proof.
+
+## Where the cold verifier spent its time
+
+The old packed verifier spent 846 ms on wiring in the run10 profile,
+473 ms building and deduplicating the schedule, 31 ms checking the
+compression rows and 41 ms opening commitments. The compiler was hashing
+1,409 separate booleans per compression. It now retains block bytes and
+scalar fields. It transposes the bit masks and values in 64-lane tiles.
+For copies with address lane + 2^b × (base + i), equality weights factor
+into the lane weight and a shared sum over high bits. The slab verifier
+caches that sum by b, count and base for one point only. The cache is
+bounded. All five previously measured schedules regenerated identical
+archives and old packed proofs passed the new verifier.
+
+The extra **columns** schedule changes the transcript. Within each
+4096-lane slab, physically group calls with the same local copy ranges.
+A partial word of pins becomes one descriptor per contiguous run of
+public bits. A copied zero is still a copy. Evaluation remains in DAG
+order, with every source, destination, export and final output mapped
+to its physical lane. The receiver chooses the schedule independently.
+
+Medians of alternating fresh hbox processes, two threads. Each time
+includes startup, parsing, bank hash, policy and record checks at the
+Rust accept boundary. Certificate and Python footer costs are separate.
+The baseline binary preceded both verifier optimizations. RSS in KiB.
+
+| Capture | Schedule | Archive B | Check ms | Peak KiB |
+|---|---|---:|---:|---:|
+| Slot 5, six runs | old packed | 543584 | 184.81 | 51558 |
+| same proof | current packed | 543584 | 103.15 | 45502 |
+| same changes | columns | 349020 | 48.69 | 23396 |
+| Run10 program + credit, three runs | old packed | 6183484 | 1799.20 | 290296 |
+| same proof | current packed | 6183484 | 1077.25 | 105476 |
+| same changes | columns | 3724492 | 232.52 | 83420 |
+
+The comparison had no concurrent build in this lane. With concurrent
+jobs, the slot 5 medians were 408, 321 and 129 ms. Run10 columns took
+22.46 s to prove at 284,908 KiB. Its certified result matched the paid
+record. The same schedule re-proved run7 credit and both expiries, with
+350,652 and 344,108 byte archives. Reuse the commands below with
+`frozen.py columns` or add `--schedule columns` to settled.py.
+
+The independent GLM review led to scattering tests across bases,
+strides, counts and fresh points. The Kimi review questioned producer
+binding of exports. A new test forges one accumulator bit between slabs,
+recomputes the downstream witness and matching false endpoint, and
+checks rejection at the producer wiring. The widths and dependencies
+come from the verifier, and cut bytes are fixed at both ends.
+
+**Remaining cost.** Even the faster verifier needs every changed image.
+For independent readers the strongest next experiment is a public
+statement binding the accepted bank and requested records while the
+prover alone holds the rest of the changes. It would need canonical
+ordering, unique keys, absence, account encoding, signs and membership
+proved together, plus the endpoint binding. A free residual or unchecked
+digest would lose the signed-difference argument.
 
 ## Streaming the first six rounds
 
