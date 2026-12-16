@@ -1,0 +1,76 @@
+{
+  "scope": "Known-score signatures under permutation of the 248271 rows that never tied for maximum. Counts uniform assignment classes. No free choice of hidden inputs.",
+  "population": {
+    "movable": 248271,
+    "frozen": 49,
+    "rank": 72,
+    "scalar_constraints": 17879040,
+    "rational_dimension_per_column_left": 5048
+  },
+  "prefixes": [
+    {
+      "draws": 1,
+      "rank": 1,
+      "distinct": 218008,
+      "singleton": 190834,
+      "largest_class": 5,
+      "assignment_bits": 4059054.722
+    },
+    {
+      "draws": 2,
+      "rank": 2,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 4,
+      "rank": 4,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 8,
+      "rank": 8,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 16,
+      "rank": 16,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 24,
+      "rank": 24,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 48,
+      "rank": 48,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    },
+    {
+      "draws": 72,
+      "rank": 72,
+      "distinct": 248271,
+      "singleton": 248271,
+      "largest_class": 1,
+      "assignment_bits": 4091233.632
+    }
+  ]
+}
