@@ -17,6 +17,7 @@
 //! collision resistance, just like the other typed instruments.
 
 use crate::{
+    anon_pool::PoolNullifierRecord,
     pool5::{DrgPool5Note, POOL5_QUAD_DEPTH},
     pool5_payword::{payword_chain_ts12, Pool5PayWordChannelTerms as Terms},
     pool_spend::{quad_node_hash, QuadStep, POOL_HASH_DOMAIN},
@@ -192,6 +193,25 @@ impl ShortLease {
         )
     }
 
+    /// Public reconstruction alone does not authenticate a particular close.
+    /// Require a confirmed marker and the real append positions for that.
+    pub fn outputs_at(&self, index: u32, tick: u8) -> Option<[Option<DrgPool5Note>; 2]> {
+        let terms = self.terms;
+        let paid = terms.unit_price.checked_mul(tick.into())?;
+        let change = (terms.unit_price * terms.max_ticks).checked_sub(paid)?;
+        let nf = self.nullifier(index);
+        let output = |amount, owner, role| {
+            let h = hash(b"DRGSHORT/output/1", &[&nf, &[tick, role]]);
+            let mut salt = [0; 24];
+            salt.copy_from_slice(&h[..24]);
+            (amount != 0).then(|| DrgPool5Note::standard(self.asset, amount, owner, salt))
+        };
+        Some([
+            output(paid, terms.payee_owner_root, 0),
+            output(change, terms.payer_refund_owner_root, 1),
+        ])
+    }
+
     /// Irrevocable. Persist the selected close before giving it to a sponsor.
     /// Do not accept more work or expose another tick's worker opening.
     pub fn collect<'a>(
@@ -241,6 +261,48 @@ impl ShortLease {
         };
         args.check(&self.scope, self.terms.expiry_slot)?;
         Some(args)
+    }
+}
+
+/// Only opcode 116 fills the final seven bytes of a Pool5 nullifier.
+/// Untagged records still establish consumption, never an economic outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortReceipt {
+    pub tick: u8,
+    pub first_output: u32,
+}
+
+impl ShortReceipt {
+    const START: usize = PoolNullifierRecord::LEN - 7;
+    const TAG: [u8; 2] = [OP, 1];
+
+    /// Extend the freshly initialized marker once, after all appends.
+    pub fn attach(self, marker: &mut [u8]) -> Option<()> {
+        let tail = marker.get_mut(Self::START..)?;
+        if tail != [0; 7] || self.tick as usize > CAP || self.first_output == 0 {
+            return None;
+        }
+        tail[..2].copy_from_slice(&Self::TAG);
+        tail[2] = self.tick;
+        tail[3..].copy_from_slice(&self.first_output.to_le_bytes());
+        Some(())
+    }
+
+    /// Layout check only. The reader must pin owner, PDA, lease and tree.
+    pub fn read(marker: &[u8]) -> Option<(PoolNullifierRecord, Self)> {
+        let record = PoolNullifierRecord::unpack(marker)?;
+        let tail = &marker[Self::START..];
+        let tick = tail[2];
+        let first_output = u32::from_le_bytes(tail[3..].try_into().ok()?);
+        if tail[..2] != Self::TAG
+            || tick as usize > CAP
+            || first_output == 0
+            || record.chan_nym != ZERO
+            || record.channel_pda != ZERO
+        {
+            return None;
+        }
+        Some((record, Self { tick, first_output }))
     }
 }
 
@@ -401,20 +463,7 @@ impl<'a> ShortClose<'a> {
     /// Reconstruct both standard notes in append order. This alone grants
     /// no credit. Authenticate the close and actual output positions first.
     pub fn outputs(&self) -> Option<[Option<DrgPool5Note>; 2]> {
-        let terms = self.lease.terms;
-        let paid = terms.unit_price.checked_mul(self.tick.into())?;
-        let change = (terms.unit_price * terms.max_ticks).checked_sub(paid)?;
-        let nf = self.lease.nullifier(self.index);
-        let output = |amount, owner, role| {
-            let h = hash(b"DRGSHORT/output/1", &[&nf, &[self.tick, role]]);
-            let mut salt = [0; 24];
-            salt.copy_from_slice(&h[..24]);
-            (amount != 0).then(|| DrgPool5Note::standard(self.lease.asset, amount, owner, salt))
-        };
-        Some([
-            output(paid, terms.payee_owner_root, 0),
-            output(change, terms.payer_refund_owner_root, 1),
-        ])
+        self.lease.outputs_at(self.index, self.tick)
     }
 
     /// The host must still check root recognition, burn this marker and
