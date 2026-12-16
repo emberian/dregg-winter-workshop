@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Linux benchmark build. Run from the workspace with the normal resource wrapper.
+set -euo pipefail
+cd "$(dirname "$0")"/../..
+dest=$(realpath -m "${1:?absolute binary directory required}")
+mkdir -p "$dest"
+src=$PWD/scripts/epoch27
+target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
+export CARGO_TARGET_DIR="$target"
+jobs=${CARGO_BUILD_JOBS:-2}
+# A release arithmetic engine and a separate model process let the
+# workshop reuse its existing node build without mixing Rust crate ABIs.
+export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
+cargo build --locked --release -j "$jobs" -p dark-pouw -p bonsai-model --lib
+if [[ -z ${EPOCH_NODE_RLIB:-} ]]; then
+    cargo build --locked -j "$jobs" --lib -p dreggference-node
+    EPOCH_NODE_RLIB="$target/debug/libdreggference_node.rlib"
+    node_deps="$target/debug/deps"
+else
+    node_deps=$(dirname "$EPOCH_NODE_RLIB")
+fi
+rustc --edition=2021 -O -C strip=debuginfo -L dependency="$node_deps" \
+    --extern dreggference_node="$EPOCH_NODE_RLIB" "$src/driver.rs" -o "$dest/driver"
+compile() {
+    rustc --edition=2021 -O -C overflow-checks=yes -L dependency="$target/release/deps" \
+        --extern dark_pouw="$target/release/libdark_pouw.rlib" \
+        --extern bonsai_model="$target/release/libbonsai_model.rlib" "$@"
+}
+for arm in prepare epoch stock check_public; do compile "$src/$arm.rs" -o "$dest/$arm"; done
+for arm in stock test_scan epoch; do
+    compile --test "$src/$arm.rs" -o "$dest/check-$arm"
+    "$dest/check-$arm"
+done
+# Optional trusted Vulkan R1 comparison. Use the same headers and libraries
+# as llama-dark-pouw-test-stream from the existing DPW CMake build.
+if [[ -n ${EPOCH_DPW_BUILD:-} ]]; then
+    flags="$EPOCH_DPW_BUILD/CMakeFiles/llama-dark-pouw-test-stream.dir/flags.make"
+    read -r -a cxxflags <<<"$(sed -n 's/^CXX_.* = //p' "$flags" | xargs)"
+    c++ -std=c++17 "${cxxflags[@]}" -c "$src/compare.cpp" -o "$dest/compare.o"
+    ggml=${EPOCH_GGML_LIB:?directory containing libggml.so required}
+    compile "$src/r1.rs" -o "$dest/r1" -C link-arg="$dest/compare.o" \
+        -C link-arg="$EPOCH_DPW_BUILD/libdark-pouw.a" -C link-arg="-Wl,-rpath,$ggml" \
+        -L "native=$ggml" -C "link-args=-lggml -lggml-cpu -lggml-vulkan -lggml-base -lcrypto -l:libvulkan.so.1 -lstdc++"
+fi

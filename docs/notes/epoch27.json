@@ -1,0 +1,282 @@
+{
+  "reference": {
+    "process_wall_s": 40.09,
+    "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+    "tokens": [
+      11751,
+      13,
+      248046,
+      198,
+      248045
+    ],
+    "step_ms_including_audit": [
+      19516.70414,
+      4366.126002,
+      2931.727085,
+      3629.0248749999996,
+      4580.149163
+    ],
+    "generation_s": 36.912,
+    "audit_s": 0.0
+  },
+  "epoch_initial": {
+    "process_wall_s": 182.71,
+    "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+    "tokens": [
+      11751,
+      13,
+      248046,
+      198,
+      248045
+    ],
+    "step_ms_including_audit": [
+      39990.279798,
+      7389.416508,
+      6733.070610000001,
+      7137.324441,
+      21776.635419000002
+    ],
+    "generation_s": 84.843,
+    "audit_s": 38.517,
+    "max_rss_kib": 10201136,
+    "step_s_net": [
+      17.19088,
+      3.06502,
+      2.92217,
+      3.41752,
+      3.02544
+    ],
+    "projection_pipe_s_net": [
+      16.3777,
+      2.7841,
+      2.5569,
+      2.4831,
+      2.5843
+    ],
+    "median_decode_s_net": 3.04523,
+    "generation_s_net": 31.437,
+    "crypto_s": [
+      5.064194585999997,
+      15.758799506999996,
+      5.456109771000001
+    ],
+    "logical_tx_rx": [
+      141156352,
+      254450688
+    ],
+    "uncached_last_row_s": 14.889,
+    "client_products_bytes": 3103784960,
+    "model_load_and_records_s": [
+      33.513,
+      47.7618
+    ],
+    "worker_tables_bytes": 10280370176,
+    "worker_scan_incl_controls_s": 17.0928,
+    "client_init_s": 9.2508,
+    "setup_mask_bytes": 3992977408,
+    "ciphertext_pipe_incl_controls": [
+      173160452,
+      311992320
+    ],
+    "preparation": {
+      "matrix_count": 256,
+      "digit_bytes": 80857792512,
+      "private_record_bytes": 3172786688,
+      "total_wall_s": 2003.3964,
+      "keygen_s": 0.16806573,
+      "stage_s": {
+        "weights": 69.626,
+        "compile": 1459.5277,
+        "sketch": 337.477,
+        "key0": 54.1707,
+        "key1": 53.2281
+      },
+      "separate_live_mask_s": 52.7456,
+      "peak_kib": 6586656
+    }
+  },
+  "r1": {
+    "process_wall_s": 1065.2,
+    "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+    "tokens": [
+      11751,
+      13,
+      248046,
+      198,
+      248045
+    ],
+    "step_ms_including_audit": [
+      31864.259572000003,
+      6099.649996,
+      5757.690096,
+      6877.465477000001,
+      5848.863352
+    ],
+    "generation_s": 58.609,
+    "audit_s": 39.365,
+    "max_rss_kib": 7074160,
+    "step_s_net": [
+      8.37306,
+      2.03175,
+      2.00399,
+      2.61967,
+      2.05476
+    ],
+    "projection_pipe_s_net": [
+      7.7088,
+      1.6581,
+      1.6397,
+      1.7047,
+      1.6249
+    ],
+    "median_decode_s_net": 2.0432550000000003,
+    "generation_s_net": 19.244,
+    "crypto_s": [
+      4.684642536000002,
+      7.013695742999995,
+      2.215894556000002
+    ],
+    "logical_tx_rx": [
+      141170688,
+      254527488
+    ],
+    "load_s": 98.872,
+    "adjoint_s": 304.765,
+    "packs_s": [
+      103.6165401079999,
+      61.42219434799997,
+      62.54147549499998,
+      63.62558548699995,
+      62.788560323999995,
+      61.842464148000026,
+      60.59676718100001,
+      60.165046825000026,
+      59.711718560999984
+    ]
+  },
+  "stock": {
+    "process_wall_s": 183.96,
+    "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+    "tokens": [
+      11751,
+      13,
+      248046,
+      198,
+      248045
+    ],
+    "step_ms_including_audit": [
+      29713.611784,
+      4945.7762680000005,
+      5491.885629,
+      4812.607661999999,
+      5334.326655
+    ],
+    "generation_s": 51.73,
+    "audit_s": 36.972,
+    "max_rss_kib": 6716520,
+    "step_s_net": [
+      6.85051,
+      1.50628,
+      1.60099,
+      1.73901,
+      1.62893
+    ],
+    "projection_pipe_s_net": [
+      6.1756,
+      1.1385,
+      1.226,
+      1.0416,
+      1.1877
+    ],
+    "median_decode_s_net": 1.61496,
+    "generation_s_net": 14.758,
+    "fill_s": [
+      10.768262541000018,
+      10.74630379300001
+    ],
+    "stock_bytes": 280903680,
+    "online_bytes": 218234880,
+    "verifier_and_redeem_s": [
+      56.586,
+      1.275
+    ]
+  },
+  "epoch": {
+    "process_wall_s": 90.68,
+    "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+    "tokens": [
+      11751,
+      13,
+      248046,
+      198,
+      248045
+    ],
+    "step_ms_including_audit": [
+      17337.101842,
+      2767.183663,
+      2761.113253,
+      3025.3097040000002,
+      10618.265275
+    ],
+    "generation_s": 37.717,
+    "audit_s": 17.336,
+    "max_rss_kib": 6716084,
+    "step_s_net": [
+      6.752,
+      1.09328,
+      1.09231,
+      1.35981,
+      1.17157
+    ],
+    "projection_pipe_s_net": [
+      6.3619,
+      0.9386,
+      0.9375,
+      0.9429,
+      0.9766
+    ],
+    "median_decode_s_net": 1.132425,
+    "generation_s_net": 12.6766,
+    "crypto_s": [
+      0.08012414700000003,
+      7.404511843999999,
+      2.4417726370000046
+    ],
+    "logical_tx_rx": [
+      141156352,
+      254450688
+    ],
+    "uncached_last_row_s": 7.7044,
+    "client_products_bytes": 3103784960,
+    "model_load_and_records_s": [
+      16.7525,
+      24.302
+    ],
+    "worker_tables_bytes": 6599385088,
+    "worker_scan_incl_controls_s": 8.1158,
+    "client_init_s": 4.6542,
+    "setup_mask_bytes": 311992320,
+    "ciphertext_pipe_incl_controls": [
+      173160452,
+      311992320
+    ],
+    "preparation": {
+      "matrix_count": 256,
+      "digit_bytes": 80857792512,
+      "private_record_bytes": 3172786688,
+      "total_wall_s": 1175.883,
+      "keygen_s": 0.14513120499999999,
+      "stage_s": {
+        "weights": 63.7137,
+        "compile": 860.1815,
+        "sketch": 145.6778,
+        "batch": 88.1336
+      },
+      "separate_live_mask_s": null,
+      "peak_kib": 1108152
+    },
+    "tag_setup_s": 0.654103,
+    "noise_setup_s": 2.473516,
+    "public_coefficients_matched": 249561088
+  }
+}
