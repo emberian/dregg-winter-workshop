@@ -7,6 +7,11 @@ LAB = "http://127.0.0.1:47923"
 OFFER = "http://100.64.0.1:47924/v1/inference/offer"
 SETTLEMENT = {"/v1/intent/swap", "/v1/relay/joinsplit"}
 LAB_ENDPOINTS = {"/v1/lab/catalog", "/v1/lab/market/run", "/v1/lab/projection/run", "/v1/lab/tab/run"}
+MODEL_FILES = {
+    "/models/ternary-bonsai-2-2b.gguf": "Ternary-Bonsai-2-2B-PTQ1_0.gguf",
+    "/models/LICENSE": "LICENSE",
+    "/models/NOTICE.txt": "NOTICE.txt",
+}
 
 
 def upstream(path):
@@ -116,7 +121,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if path.startswith("/flappy/"):
+        if path.startswith("/models/"):
+            if path not in MODEL_FILES:
+                self.send_error(404, "Not Found")
+                return
+            base = os.path.join(ROOT, "models-ptq1-0")
+            sub = MODEL_FILES[path]
+        elif path.startswith("/flappy/"):
             sub = path[len("/flappy/"):] or "index.html"
             base = os.path.join(ROOT, "flappy")
         elif path.startswith("/map/"):
@@ -134,12 +145,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not os.path.isfile(full):
             self.send_error(404, "Not Found")
             return
-        ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        ctype = "text/plain" if path == "/models/LICENSE" else mimetypes.guess_type(full)[0] or "application/octet-stream"
         with open(full, "rb") as src:
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(os.fstat(src.fileno()).st_size))
-            self.send_header("Cache-Control", "public, max-age=300" if full.endswith(".wasm") else "no-cache")
+            cache = "public, max-age=300" if full.endswith(".wasm") else "no-cache"
+            self.send_header("Cache-Control", "no-store" if path in MODEL_FILES else cache)
             self.end_headers()
             if self.command != "HEAD":
                 while chunk := src.read(CHUNK):

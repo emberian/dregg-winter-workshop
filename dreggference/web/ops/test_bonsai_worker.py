@@ -3,6 +3,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import struct
@@ -231,6 +232,30 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             check.assert_not_called()
         self.assertFalse(s.ready())
 
+    async def test_websocket_origin_requires_native_or_exact_demo(self):
+        s = self.service
+        # Both upgrade paths must pass the Origin check before reading frames.
+        s.pending = (self.nonce, None, 1)
+        site = "https://fi-demo.dregg.pro"
+        denied = ("null", "", "http://fi-demo.dregg.pro", site + "/", site + ":444",
+                  site + ".example.org", "https://dregg.pro", "http://localhost:5173")
+        # Suppress websockets' expected handshake refusal tracebacks.
+        quiet = logging.Logger("origin-check", level=logging.CRITICAL)
+        async with bw.serve(s.handle, "127.0.0.1", 0, process_request=s.request, logger=quiet,
+                            origins=bw.WS_ORIGINS, compression=None) as server:
+            port = server.sockets[0].getsockname()[1]
+            for path in (bw.CONTROL, bw.COMPUTE):
+                url = f"ws://127.0.0.1:{port}{path}"
+                for origin in (None, site):
+                    async with connect(url, proxy=None, origin=origin, compression=None):
+                        pass
+                for origin in denied:
+                    with self.subTest(path=path, origin=origin), self.assertRaises(InvalidStatus) as err:
+                        await connect(url, proxy=None, origin=origin)
+                    self.assertEqual(err.exception.response.status_code, 403)
+                with self.assertRaises(InvalidStatus):
+                    await connect(url, proxy=None, origin=site, additional_headers={"Origin": site})
+
     async def test_websocket_nonce_and_disconnect(self):
         s = self.service
         started = asyncio.Event()
@@ -253,7 +278,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 finished.set()
 
         async with bw.serve(s.handle, "127.0.0.1", 0, process_request=s.request,
-                            origins=[None], compression=None) as server:
+                            origins=bw.WS_ORIGINS, compression=None) as server:
             port = server.sockets[0].getsockname()[1]
             url = f"ws://127.0.0.1:{port}"
 

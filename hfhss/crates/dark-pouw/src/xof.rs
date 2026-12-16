@@ -17,7 +17,18 @@ pub mod ds {
     };
 }
 
+/// 32 bytes from the OS CSPRNG. A WASI host provides `random_get`
+/// directly and need not expose a filesystem device.
+#[cfg(target_os = "wasi")]
+pub fn from_os_rng() -> Digest {
+    use rand_core::{OsRng, RngCore};
+    let mut out = [0u8; 32];
+    OsRng.fill_bytes(&mut out);
+    out
+}
+
 /// 32 bytes from the operating system CSPRNG (`/dev/urandom`, `std` only).
+#[cfg(not(target_os = "wasi"))]
 pub fn from_os_rng() -> Digest {
     use std::io::Read;
     let mut out = [0u8; 32];

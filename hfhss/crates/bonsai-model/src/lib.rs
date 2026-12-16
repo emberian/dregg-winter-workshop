@@ -20,10 +20,12 @@
 //! - [`distributed`]: one custodian of a 3-host deployment over the authenticated TCP mesh.
 
 pub mod algebraic;
+#[cfg(unix)]
 pub mod algebraic_mpc;
 pub mod argmax;
 pub mod attn_rns;
 pub mod backend;
+#[cfg(unix)]
 pub mod co_stapled_mpc;
 pub mod config;
 pub mod distributed;
@@ -48,6 +50,7 @@ pub use algebraic::{
     AttnKvState, CrossLangParityReport, EmbeddingStorage, GoldenParityBundle,
     PowerRetentionChunkState, StockGdnState,
 };
+#[cfg(unix)]
 pub use algebraic_mpc::{
     build_synthetic_bonsai_2b_algebraic3_24l, run_algebraic3_2seat_mpc,
     run_algebraic3_2seat_mpc_with_fixed_seed_for_testing, run_algebraic3_3pc_rss,
@@ -61,6 +64,7 @@ pub use backend::{
     OverrideProjection, ProjectionBackend, ShareFountainBackend, ShareFountainExecutor, ShareFountainRegime,
     StreamReinsPIReBackend, StreamReinsPIReExecutor, M31, M61,
 };
+#[cfg(unix)]
 pub use co_stapled_mpc::{
     compute_encrypted_output_commitment, compute_model_weights_digest,
     decrypt_verified_client_output, derive_stapled_crs_seed, run_algebraic3_2seat_co_stapled,

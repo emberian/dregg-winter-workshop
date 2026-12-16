@@ -7,15 +7,70 @@ projections. The buyer checks signed answers in groups of 24. Each
 verified group earns one Devnet lamport. The buyer saves the verified
 text before authorizing the fourth group of each token.
 
-**Running `buy` signs one public deposit per lease of up to four paid
+**Funding an order signs one public deposit per lease of up to four paid
 tokens.** The service costs four lamports per paid token. Transaction
 fees on each deposit and any initial vault rent are extra. The payer
 address and deposits are public. The gateway and worker see payment
 details, encrypted inputs, sizes and timing. Keep the prompt, local
-verification data and wallet files on a computer you trust. Read the
-result in a private terminal.
+verification data and wallet files on a computer you trust.
 
-## Install on your computer
+## Buy in the browser
+
+Open [Compute](https://fi-demo.dregg.pro/#buy) directly in a browser
+with WebAssembly, shared memory and WebAuthn PRF support. A recent
+desktop Chrome and a platform passkey are a good starting point.
+
+1. Choose the paid token count. Select **Load model · 429 MB** to check
+   the browser cache and download [Bonsai by Prism ML](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)
+   if missing. The browser checks the SHA-256 before use and saves a
+   verified copy when supported. **Cancel** stops the transfer.
+   **Delete cached model** removes that copy and leaves your local
+   orders alone. The browser may evict the file between visits. If you
+   already have the GGUF, use the file picker to skip the download
+   and cache. See the [license](https://fi-demo.dregg.pro/models/LICENSE)
+   and [notices](https://fi-demo.dregg.pro/models/NOTICE.txt).
+2. Enter a prompt of 1–256 tokens, up to 16 KiB of UTF-8. Choose
+   **Prepare locally**. Initial verification data can take several
+   minutes to build. Preparation costs nothing. CPU is the default.
+   If you enable WebGPU, your graphics hardware processes private
+   verification data. In two separate Chrome runs on an Apple M2 Max,
+   first preparation took about 84 seconds with WebGPU and 9½ minutes
+   with CPU. Both runs included the file hash check and WebAssembly startup.
+   Times vary with hardware and load. An unavailable adapter falls back to CPU.
+   After a GPU error, turn off WebGPU and prepare again.
+3. Unlock your DreggFi passkey or create one. Connect a Devnet payer
+   that supports Wallet Standard transaction signing. Alternatively,
+   choose **Temporary address**, connect and send it Devnet SOL.
+   **Reloading or closing the tab loses access to any balance left at
+   the temporary address.** The buyer passkey protects your order
+   records and refund identity independently of this payer.
+4. **Check balance** after a transfer. Review the total cap including
+   up to 5,000 lamports per deposit in network fees. The wallet also
+   needs a rent reserve. Select **Fund and run** to authorize the
+   order. Keep Compute open while it verifies each group. A worker
+   can become busy before admission even after you fund a deposit.
+
+**Local orders** shows verified output, authorized groups and worker
+acknowledgments. After an interruption, unlock with the same passkey in
+the same browser profile. Choose the original order and **Check deposit**
+on each lease before considering another purchase. A spent marker shows
+that the lease closed. A matching settlement also shows what the worker
+collected and what returned to the buyer. Unconfirmed deposits may still
+land. The browser can check expired deposits but cannot submit refunds.
+
+Open a deposit in Activity, a signed projection in Image or a settlement
+in Explorer. Leaving Compute clears the prompt and private sketches.
+Activity looks for the deposit in the latest 1,000 finalized pool
+signatures. A recent payment may still be finalizing. Downloading
+public receipts can link deposits and worker activity. Settlement references
+link a payer to a close. Both exports omit the prompt, output text, token
+IDs, secret payment material and private verification data.
+In Image, **Check signatures and saved hash** checks the two Ed448
+signatures, worker key pins and the exact bytes loaded from the local
+order. The buyer checks the ML-DSA signature during the purchase.
+Clearing site storage removes local orders even if you keep the passkey.
+
+## Install the terminal buyer
 
 Use a Unix machine with Git, curl, a C compiler and linker, rustup and
 Python 3.11+ with venv and pip. The workspace pins Rust 1.99.1. The CPU

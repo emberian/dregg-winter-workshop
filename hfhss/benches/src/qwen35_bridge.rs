@@ -4,10 +4,29 @@
 use crate::{GDN_DIM, GDN_HEADS};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub use json::Json;
+
+// Stable WASI lacks FileExt. Keep the cursor private and serialize each
+// seek + read so shared shards preserve Unix positioned-read semantics.
+#[cfg(not(unix))]
+struct ShardFile(std::sync::Mutex<File>);
+
+#[cfg(not(unix))]
+impl ShardFile {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = self.0.lock().map_err(|_| std::io::Error::other("shard lock poisoned"))?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)
+    }
+}
+
+#[cfg(unix)]
+type ShardFile = File;
 
 // ============================================================================
 // 1. Minimal JSON reader (tokenizer.json and the safetensors header)
@@ -302,7 +321,7 @@ impl TensorMeta {
 /// A `safetensors` shard read through `pread` (`FileExt::read_exact_at`): only the tensors a
 /// caller asks for are ever read, and only the requested rows of the embedding table.
 pub struct SafetensorsShard {
-    file: File,
+    file: ShardFile,
     data_start: u64,
     pub tensors: BTreeMap<String, TensorMeta>,
 }
@@ -340,6 +359,8 @@ impl SafetensorsShard {
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let file_len = file.metadata().map_err(|e| format!("metadata: {e}"))?.len();
+        #[cfg(not(unix))]
+        let file = ShardFile(std::sync::Mutex::new(file));
         let mut len8 = [0u8; 8];
         file.read_exact_at(&mut len8, 0)
             .map_err(|e| format!("read header length: {e}"))?;

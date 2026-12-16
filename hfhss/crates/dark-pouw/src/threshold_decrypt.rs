@@ -64,6 +64,7 @@ use dark_nonlin::rns_trunc::{
 };
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use rand_core::{OsRng, RngCore};
@@ -1114,10 +1115,12 @@ pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 256;
 
 /// Byte stream under a [`ThresholdLink`]: a Unix socket on one host or TCP between hosts.
 pub enum ThresholdStream {
+    #[cfg(unix)]
     Unix(UnixStream),
     Tcp(TcpStream),
 }
 
+#[cfg(unix)]
 impl From<UnixStream> for ThresholdStream {
     fn from(s: UnixStream) -> Self { Self::Unix(s) }
 }
@@ -1133,6 +1136,7 @@ impl From<TcpStream> for ThresholdStream {
 impl ThresholdStream {
     fn try_clone(&self) -> std::io::Result<Self> {
         Ok(match self {
+            #[cfg(unix)]
             Self::Unix(s) => Self::Unix(s.try_clone()?),
             Self::Tcp(s) => Self::Tcp(s.try_clone()?),
         })
@@ -1140,6 +1144,7 @@ impl ThresholdStream {
 
     fn shutdown(&self) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.shutdown(std::net::Shutdown::Both),
             Self::Tcp(s) => s.shutdown(std::net::Shutdown::Both),
         }
@@ -1147,6 +1152,7 @@ impl ThresholdStream {
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(timeout),
             Self::Tcp(s) => s.set_read_timeout(timeout),
         }
@@ -1154,6 +1160,7 @@ impl ThresholdStream {
 
     fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.set_read_timeout(timeout).and_then(|()| s.set_write_timeout(timeout)),
             Self::Tcp(s) => s.set_read_timeout(timeout).and_then(|()| s.set_write_timeout(timeout)),
         }
@@ -1163,6 +1170,7 @@ impl ThresholdStream {
 impl Read for ThresholdStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.read(buf),
             Self::Tcp(s) => s.read(buf),
         }
@@ -1172,6 +1180,7 @@ impl Read for ThresholdStream {
 impl Write for ThresholdStream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.write(buf),
             Self::Tcp(s) => s.write(buf),
         }
@@ -1179,6 +1188,7 @@ impl Write for ThresholdStream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
+            #[cfg(unix)]
             Self::Unix(s) => s.flush(),
             Self::Tcp(s) => s.flush(),
         }
@@ -1415,6 +1425,7 @@ impl ThresholdLink {
     }
 }
 
+#[cfg(unix)]
 fn connect_unix_retry(path: &Path, timeout: Duration) -> Result<UnixStream, ThresholdDecryptError> {
     let t0 = Instant::now();
     loop {
@@ -1439,6 +1450,14 @@ pub struct ThresholdMesh {
 }
 
 impl ThresholdMesh {
+    // This transport needs socket pairs and one worker thread per custodian.
+    // Fail before computing any shares on hosts without Unix sockets.
+    #[cfg(not(unix))]
+    pub fn local_three() -> Result<(Vec<Self>, Vec<ThresholdLink>), ThresholdDecryptError> {
+        Err(ThresholdDecryptError::Transport("local custody requires Unix sockets".into()))
+    }
+
+    #[cfg(unix)]
     /// Three role-local meshes connected by `UnixStream::pair()` sockets (zero shared state between roles).
     pub fn local_three() -> Result<(Vec<Self>, Vec<ThresholdLink>), ThresholdDecryptError> {
         let io = |e: std::io::Error| ThresholdDecryptError::Transport(e.to_string());
@@ -1473,6 +1492,7 @@ impl ThresholdMesh {
     }
 
     /// Bind `peer{id}.sock`, connect to peers `< id`, accept peers `> id`, and connect to `client.sock`.
+    #[cfg(unix)]
     pub fn connect(id: usize, dir: &Path) -> Result<Self, ThresholdDecryptError> {
         if id >= 3 {
             return Err(ThresholdDecryptError::InvalidParams("custodian id must be in 0..3"));

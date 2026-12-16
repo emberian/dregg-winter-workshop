@@ -27,6 +27,8 @@ POOL = "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc"
 POOL_ID = "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a"
 CONTROL = "/bonsai/control"
 COMPUTE = "/bonsai/compute"
+# Native clients omit Origin. Browser connections must come from this exact site.
+WS_ORIGINS = (None, "https://fi-demo.dregg.pro")
 TICKS_PER_TOKEN = 4
 TICK_CAPS = (4, 8, 12, 16)
 HEX = re.compile("[0-9a-f]{64}")
@@ -422,7 +424,7 @@ class Operator:
             hosts.append(self.bind)
         self.pending_claim = True
         async with serve(self.handle, hosts, port, process_request=self.request,
-                         origins=[None], compression=None, max_size=65536, max_queue=8,
+                         origins=WS_ORIGINS, compression=None, max_size=65536, max_queue=8,
                          open_timeout=5, close_timeout=3, server_header=None):
             refresh = asyncio.create_task(self.refresh())
             try:
