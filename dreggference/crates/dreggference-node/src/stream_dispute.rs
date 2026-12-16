@@ -1520,6 +1520,9 @@ impl<'a> StreamDisputeChallenger<'a> {
     /// [`DisputeTxExecutor`]: a live cluster over JSON-RPC ([`crate::chain::RpcChainClient`]) or an
     /// in-process SBF VM. The driver is a function of the on-chain case state alone: each turn
     /// reads the PDA, and whoever the court is waiting on moves.
+    /// Repeating the same opening after a lost reply first checks the
+    /// derived PDA. A live case must match the full evidence and cell before
+    /// any further move. A tombstone alone cannot reconstruct that evidence.
     ///
     /// * [`Dispute58Opening::Bond`] is the production path: the challenger's `ML-DSA-44` job for
     ///   the receipt (`OPEN` / `WRITE` / `STEP_MLDSA_RECEIPT_JOB`) is cranked to `ACCEPTED`, then
@@ -1573,6 +1576,10 @@ impl<'a> StreamDisputeChallenger<'a> {
         let receipt_digest = evidence.receipt.digest();
         let mut log = CourtTxLog::default();
 
+        // A prior OPEN may have landed even when its reply was lost. Probe
+        // before re-signing or re-uploading a consumed receipt job. Reuse
+        // this read for the first turn, including all case identity checks.
+        let mut observed_state = None;
         let (pda, source_record) = match opening {
             Dispute58Opening::Standalone { worker_open_sig } => {
                 let (b_val, b_path) = self.open_b_star(row_t, col_j);
@@ -1597,20 +1604,23 @@ impl<'a> StreamDisputeChallenger<'a> {
                     b_star_path: b_path,
                 };
                 let (pda, _) = d58_standalone_pda(&court_id, &open_args);
-                let open_sig: [u8; 64] = match (worker_open_sig, in_process) {
-                    (Some(sig), _) => *sig,
-                    (None, Some(worker)) => worker
-                        .sign_message(&d58_open_statement_message(&court_id, &open_args))
-                        .into(),
-                    (None, None) => {
-                        return Err(
-                            "a standalone open against a remote worker needs its signed open statement".into(),
-                        )
-                    }
-                };
-                let ed_ix = ix_d58_open_statement_sig(&court_id, &open_args, &open_sig, 1);
-                let open_ix = ix_d58_open_dispute(&court_id, &chal_addr, &open_args);
-                court_send(exec, &mut log, &[ed_ix, open_ix], challenger, "OPEN_DISPUTE")?;
+                observed_state = exec.account_data(&pda)?;
+                if observed_state.is_none() {
+                    let open_sig: [u8; 64] = match (worker_open_sig, in_process) {
+                        (Some(sig), _) => *sig,
+                        (None, Some(worker)) => worker
+                            .sign_message(&d58_open_statement_message(&court_id, &open_args))
+                            .into(),
+                        (None, None) => {
+                            return Err(
+                                "a standalone open against a remote worker needs its signed open statement".into(),
+                            )
+                        }
+                    };
+                    let ed_ix = ix_d58_open_statement_sig(&court_id, &open_args, &open_sig, 1);
+                    let open_ix = ix_d58_open_dispute(&court_id, &chal_addr, &open_args);
+                    court_send(exec, &mut log, &[ed_ix, open_ix], challenger, "OPEN_DISPUTE")?;
+                }
                 (pda, None)
             }
             Dispute58Opening::Bond {
@@ -1619,32 +1629,35 @@ impl<'a> StreamDisputeChallenger<'a> {
                 h_manifest,
                 pq_step_rows,
             } => {
-                // Post-quantum gate: the worker's ML-DSA-44 attestation of this receipt is verified
-                // on chain in the challenger's job account before the dispute may open.
-                ensure_receipt_job(
-                    exec, &mut log, program_id, challenger, &worker_addr,
-                    &receipt_digest, &evidence.receipt.pq, *pq_step_rows,
-                )?;
-                let bond_args = self.build_open_bond_args(
-                    &evidence.receipt,
-                    &evidence.auth,
-                    row_t,
-                    col_j,
-                    manifest.clone(),
-                    h_manifest.clone(),
-                    true,
-                );
-                let sig_ix = ix_stream_receipt_sig(
-                    &evidence.receipt.receipt,
-                    &evidence.receipt.worker_sig,
-                    &evidence.auth.client_pubkey,
-                    evidence.auth.min_slot,
-                    &evidence.auth.signature,
-                );
-                let open_ix = ix_open_bond_dispute(program_id, &court_id, &chal_addr, &bond_args);
-                court_send(exec, &mut log, &[sig_ix, open_ix], challenger, "OPEN_BOND_DISPUTE")?;
                 let (pda, _) =
                     dispute58_program_pda(&court_id, program_id, &worker_addr, &receipt_digest, &chal_addr);
+                observed_state = exec.account_data(&pda)?;
+                if observed_state.is_none() {
+                    // Post-quantum gate: the worker's ML-DSA-44 attestation of this receipt is verified
+                    // on chain in the challenger's job account before the dispute may open.
+                    ensure_receipt_job(
+                        exec, &mut log, program_id, challenger, &worker_addr,
+                        &receipt_digest, &evidence.receipt.pq, *pq_step_rows,
+                    )?;
+                    let bond_args = self.build_open_bond_args(
+                        &evidence.receipt,
+                        &evidence.auth,
+                        row_t,
+                        col_j,
+                        manifest.clone(),
+                        h_manifest.clone(),
+                        true,
+                    );
+                    let sig_ix = ix_stream_receipt_sig(
+                        &evidence.receipt.receipt,
+                        &evidence.receipt.worker_sig,
+                        &evidence.auth.client_pubkey,
+                        evidence.auth.min_slot,
+                        &evidence.auth.signature,
+                    );
+                    let open_ix = ix_open_bond_dispute(program_id, &court_id, &chal_addr, &bond_args);
+                    court_send(exec, &mut log, &[sig_ix, open_ix], challenger, "OPEN_BOND_DISPUTE")?;
+                }
                 (pda, Some(bond_dispute_record_pda(program_id, &pda)))
             }
             Dispute58Opening::Resume { pda, source_record } => (*pda, *source_record),
@@ -1659,8 +1672,18 @@ impl<'a> StreamDisputeChallenger<'a> {
         let mut picked_chunk: Option<usize> = None;
         let mut resolved_step_local: Option<usize> = None;
         let mut decided: Option<Vec<u8>> = None;
+        // The validated cell and selected case cannot change between turns.
+        // Keep only its local arithmetic. Never cache remote sums or status.
+        let honest = std::cell::OnceCell::new();
+        let mut picked_prefix = None;
         for _ in 0..COURT_MAX_TURNS {
-            let st = court_state(&*exec, &pda)?;
+            let st = match observed_state.take() {
+                Some(st) => st,
+                None => court_state(&*exec, &pda)?,
+            };
+            if tombstone_verdict(&st).is_some() {
+                return Err("Dispute58 case already closed; full case evidence unavailable".into());
+            }
             let status = check_state_magic(&st).map_err(|e| format!("{e:?}"))?;
             self.validate_court_case_identity(
                 &st,
@@ -1703,27 +1726,19 @@ impl<'a> StreamDisputeChallenger<'a> {
                             status,
                             Some(lie_step),
                         )?,
-                        (Some(_), _) => {
-                            exec.wait_until_slot(state_u64(&st, off::DEADLINE_SLOT).saturating_add(1))?;
-                            court_send(
-                                exec,
-                                &mut log,
-                                &[ix_d58_claim_timeout(&court_id, &pda, &chal_addr)],
-                                challenger,
-                                "CLAIM_TIMEOUT(worker round)",
-                            )?;
-                        }
-                        (None, _) => {
-                            let st_now = await_court_round(exec, &pda, status)?;
-                            if check_state_magic(&st_now).ok() == Some(status) {
-                                court_send(
-                                    exec,
-                                    &mut log,
-                                    &[ix_d58_claim_timeout(&court_id, &pda, &chal_addr)],
-                                    challenger,
-                                    "CLAIM_TIMEOUT(worker round)",
-                                )?;
+                        _ => {
+                            if in_process.is_some() {
+                                exec.wait_until_slot(state_u64(&st, off::DEADLINE_SLOT).saturating_add(1))?;
+                            } else {
+                                let latest = await_court_round(exec, &pda, status)?;
+                                if check_state_magic(&latest).ok() != Some(status) {
+                                    observed_state = Some(latest);
+                                    continue;
+                                }
                             }
+                            observed_state = claim_court_timeout(
+                                exec, &mut log, &court_id, &pda, challenger, status,
+                            )?;
                         }
                     }
                 }
@@ -1755,17 +1770,22 @@ impl<'a> StreamDisputeChallenger<'a> {
                     case_kind = kind;
                 }
                 Dispute58Status::WaitingPickChunk => {
-                    let c_star = match self.pick_bad_chunk_args(&st, case_kind, row_t, col_j) {
-                        Some((c, _)) => c,
-                        // An honest challenge still needs a valid chunk to elicit the fine round
-                        // and reach exoneration. This is not recovery from an unknown case/chunk.
-                        None if self.honest_dots(case_kind, row_t, col_j).is_some() => 0,
-                        None => {
-                            return Err(
-                                "cannot pick a Dispute58 chunk without selected-case honest dots".into(),
-                            )
-                        }
-                    };
+                    let dots = honest
+                        .get_or_init(|| self.honest_dots(case_kind, row_t, col_j))
+                        .as_deref()
+                        .ok_or("cannot pick a Dispute58 chunk without selected-case honest dots")?;
+                    let posted = read_onchain_coarse_sums(&st).ok_or("invalid posted coarse sums")?;
+                    let (prefix, coarse) = build_prefix_coarse_window_q58(
+                        dots, st[off::COARSE_LEVEL], st[off::SUPER_CHUNK],
+                    );
+                    if posted.len() != coarse.len() || coarse.is_empty() {
+                        return Err("Dispute58 coarse window differs from the selected case".into());
+                    }
+                    // An honest answer still needs a valid pick to reach exoneration.
+                    let c_star = find_first_bad_coarse_chunk(&posted, &coarse).unwrap_or(0);
+                    if st[off::COARSE_LEVEL] == 0 {
+                        picked_prefix = Some(prefix);
+                    }
                     court_send(
                         exec,
                         &mut log,
@@ -1786,8 +1806,29 @@ impl<'a> StreamDisputeChallenger<'a> {
                         return Err("RESOLVE_STEP left the case undecided".into());
                     }
                     let deadline = state_u64(&st, off::DEADLINE_SLOT);
-                    match self.resolve_bad_step_args(&st, case_kind, row_t, col_j, c_star) {
-                        Some((s_local, _)) => {
+                    // A cold resume at FinePosted reconstructs just once. A
+                    // running challenger already computed the same prefix
+                    // during chunk selection. Build Merkle paths only for
+                    // the final instruction, never for a discarded argument.
+                    let prefix = match picked_prefix.take() {
+                        Some(prefix) => prefix,
+                        None => {
+                            let dots = self.honest_dots(case_kind, row_t, col_j)
+                                .ok_or("missing Dispute58 honest dots at fine round")?;
+                            build_prefix_coarse_q58(&dots).0
+                        }
+                    };
+                    let posted = read_onchain_fine_sums(&st).ok_or("invalid posted fine sums")?;
+                    let steps = prefix.len() - 1;
+                    if steps != state_u32(&st, off::TOTAL_STEPS) as usize {
+                        return Err("Dispute58 step count differs from the selected case".into());
+                    }
+                    let fine = extract_fine_slice_q58(&prefix, steps, c_star);
+                    if posted.len() != fine.len() {
+                        return Err("Dispute58 fine window differs from the selected case".into());
+                    }
+                    match find_first_bad_fine_step(&posted, &fine) {
+                        Some(s_local) => {
                             let res_ix = self.build_resolve_step_ix(
                                 &court_id, &pda, &chal_addr, case_kind, row_t, col_j, c_star, s_local,
                             )?;
@@ -1795,47 +1836,20 @@ impl<'a> StreamDisputeChallenger<'a> {
                             resolved_step_local = Some(s_local);
                         }
                         // Every posted fine step is the honest one: the challenge has failed.
-                        None => match in_process {
-                            Some(worker) => {
-                                // The court must refuse a resolve on an honest step.
-                                let probe = self.build_resolve_step_ix(
-                                    &court_id, &pda, &chal_addr, case_kind, row_t, col_j, c_star, 0,
-                                )?;
-                                match exec.submit(&[probe], challenger) {
-                                    Ok(()) => {
-                                        return Err("court accepted a resolve on an honest step".into())
-                                    }
-                                    Err(DisputeTxError::Rejected(_)) => {}
-                                    Err(e) => return Err(format!("honest-step resolve probe: {e}")),
-                                }
-                                exec.wait_until_slot(deadline.saturating_add(1))?;
-                                court_send(
-                                    exec,
-                                    &mut log,
-                                    &[ix_d58_claim_timeout(&court_id, &pda, &worker.pubkey())],
-                                    worker,
-                                    "CLAIM_TIMEOUT(Exonerate)",
-                                )?;
-                            }
-                            None => {
-                                // Concede: once the round expires anyone may claim it. The worker
-                                // usually has; losing that race is not an error.
-                                exec.wait_until_slot(deadline.saturating_add(1))?;
-                                let st_now = court_state(&*exec, &pda)?;
-                                if check_state_magic(&st_now).ok() == Some(Dispute58Status::FinePosted) {
-                                    match court_send(
-                                        exec,
-                                        &mut log,
-                                        &[ix_d58_claim_timeout(&court_id, &pda, &chal_addr)],
-                                        challenger,
-                                        "CLAIM_TIMEOUT(Concede)",
-                                    ) {
-                                        Ok(()) | Err(DisputeTxError::Rejected(_)) => {}
-                                        Err(e) => return Err(e.into()),
-                                    }
-                                }
-                            }
-                        },
+                        None => {
+                            // Negative resolve probes belong in the processor tests.
+                            // No fee-bearing instruction is needed to concede.
+                            exec.wait_until_slot(deadline.saturating_add(1))?;
+                            let latest = court_state(&*exec, &pda)?;
+                            observed_state = if check_state_magic(&latest).ok() == Some(status) {
+                                claim_court_timeout(
+                                    exec, &mut log, &court_id, &pda,
+                                    in_process.unwrap_or(challenger), status,
+                                )?
+                            } else {
+                                Some(latest)
+                            };
+                        }
                     }
                 }
                 other => return Err(format!("unexpected Dispute58 court status {other:?}")),
@@ -1852,17 +1866,28 @@ impl<'a> StreamDisputeChallenger<'a> {
         };
         let tombstone = match source_record {
             None => {
-                court_send(
+                let delivery = court_send(
                     exec,
                     &mut log,
                     &[ix_d58_close_dispute(&court_id, &pda, &chal_addr, &worker_addr, None)],
                     challenger,
                     "CLOSE_DISPUTE",
-                )?;
-                let tomb: [u8; DISPUTE58_TOMBSTONE_LEN] = court_state(&*exec, &pda)?
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "bad tombstone len".to_string())?;
+                );
+                if let Err(DisputeTxError::Rejected(reason)) = &delivery {
+                    return Err(format!("rejected: {reason}"));
+                }
+                // A CLOSE reply may be lost after the account shrinks. We can
+                // reconcile it here because we still have the validated final
+                // state. A transport failure alone never establishes closure.
+                let bytes = court_state(&*exec, &pda)?;
+                if tombstone_verdict(&bytes) != Some(verdict)
+                    || bytes[9] != st_final[off::FAULT_KIND]
+                {
+                    delivery?;
+                    return Err("Dispute58 tombstone differs from the verified verdict".into());
+                }
+                let tomb: [u8; DISPUTE58_TOMBSTONE_LEN] =
+                    bytes.try_into().map_err(|_| "bad tombstone len")?;
                 Some(tomb)
             }
             Some(_) => None,
@@ -2174,6 +2199,7 @@ fn court_send<E: DisputeTxExecutor + ?Sized>(
     signer: &dyn SolSigner,
     label: &str,
 ) -> Result<(), DisputeTxError> {
+    // new_unsigned reserves every required signature at its full wire width.
     let unsigned = Transaction::new_unsigned(Message::new(ixs, Some(&signer.pubkey())));
     let tx_len = bincode::serialize(&unsigned)
         .map_err(|e| DisputeTxError::Transport(format!("{label}: bincode: {e}")))?
@@ -2286,6 +2312,33 @@ fn ensure_receipt_job<E: DisputeTxExecutor + ?Sized>(
         }
     }
     Err("ML-DSA-44 receipt job did not reach a verdict".into())
+}
+
+/// A competing keeper may have already consumed this turn. Do not
+/// suppress a rejected or lost claim unless a fresh read shows progress.
+/// The caller checks the full case identity before acting on that read.
+fn claim_court_timeout<E: DisputeTxExecutor + ?Sized>(
+    exec: &mut E,
+    log: &mut CourtTxLog,
+    court: &Address,
+    pda: &Address,
+    signer: &Keypair,
+    waiting: Dispute58Status,
+) -> Result<Option<Vec<u8>>, String> {
+    match court_send(
+        exec, log, &[ix_d58_claim_timeout(court, pda, &signer.pubkey())],
+        signer, "CLAIM_TIMEOUT",
+    ) {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            if let Ok(Some(data)) = exec.account_data(pda) {
+                if check_state_magic(&data).is_ok_and(|status| status != waiting) {
+                    return Ok(Some(data));
+                }
+            }
+            Err(error.into())
+        }
+    }
 }
 
 fn court_state<E: DisputeTxExecutor + ?Sized>(exec: &E, pda: &Address) -> Result<Vec<u8>, String> {
@@ -4989,6 +5042,7 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
 #[cfg(test)]
 mod tests {
     mod meter;
+    mod restart;
 
     use super::*;
     use crate::inference::{Ptq1MatrixWorker, StreamReinsPireServer};
@@ -5926,8 +5980,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn qauth_and_stream_receipt_wire_roundtrip_and_court_processor_role_gates() {
+    fn signed_case_fixture() -> (
+        SigningKey,
+        StreamModelCommitments,
+        PendingDispute58Evidence,
+        StreamReceiptExpectation,
+    ) {
         let client_sk = SigningKey::from_bytes(&[0x41; 32]);
         let worker_sk = SigningKey::from_bytes(&[0x52; 32]);
         let params = StreamParams::insecure_test(128);
@@ -6018,7 +6076,12 @@ mod tests {
             m_rows: 2,
         };
         ev.verify_admissibility(&expected, 5_005, 10).unwrap();
+        (worker_sk, model_commits, ev, expected)
+    }
 
+    #[test]
+    fn qauth_and_stream_receipt_wire_roundtrip_and_court_processor_role_gates() {
+        let (worker_sk, model_commits, ev, expected) = signed_case_fixture();
         let stranger = SigningKey::from_bytes(&[0x53; 32]);
         let mut wrong_worker = ev.clone();
         wrong_worker.receipt.receipt.worker = stranger.verifying_key().to_bytes();
