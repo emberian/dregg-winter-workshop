@@ -1,0 +1,1661 @@
+{
+  "scope": "Local Osaka two groups of eight senders, three recipients each, two notes each withdrawal",
+  "runs": [
+    {
+      "setup": {
+        "directSetup": [
+          3882593,
+          1452926,
+          643162,
+          2996556,
+          4339651,
+          309014,
+          4083208,
+          5239921,
+          2399929,
+          3597938,
+          1212685,
+          1937900,
+          1161952,
+          3132998,
+          2434161,
+          259481
+        ],
+        "gas": 39084075,
+        "program": "0xd3f3d1eb9c6d506155751b4bfd29ce31472eebf4ee723323ef31a62d85f9777a",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 17793,
+          "transcript": 6534,
+          "merkle": 2757,
+          "fold": 13653,
+          "constraints": 19868,
+          "pcs": 1204,
+          "regular": 18690,
+          "book": 24002,
+          "ordinary": 10905,
+          "air": 16456,
+          "router": 5487,
+          "project": 8760,
+          "combined": 5148,
+          "joint": 14273,
+          "axis": 11054,
+          "wiring": 970
+        }
+      },
+      "phases": [
+        {
+          "exit": false,
+          "slot": -2,
+          "rate": 5,
+          "salted": true,
+          "relayMs": 570,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x1ed0067d33c388c035f0b5809ebffa6c6633e2d4045a913a65439786ebf8cfc7"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 930,
+            "floor": 659980,
+            "gas": 8471284
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            35586048,
+            36634624,
+            36634624
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 83332,
+              "zeros": 702,
+              "floor": 3333220,
+              "gas": 8290738
+            },
+            {
+              "bytes": 83076,
+              "zeros": 653,
+              "floor": 3324450,
+              "gas": 8288088
+            },
+            {
+              "bytes": 83428,
+              "zeros": 642,
+              "floor": 3338860,
+              "gas": 8295121
+            },
+            {
+              "bytes": 82948,
+              "zeros": 655,
+              "floor": 3319270,
+              "gas": 8284448
+            },
+            {
+              "bytes": 82788,
+              "zeros": 675,
+              "floor": 3312270,
+              "gas": 8276297
+            },
+            {
+              "bytes": 82788,
+              "zeros": 652,
+              "floor": 3312960,
+              "gas": 8302086
+            },
+            {
+              "bytes": 83172,
+              "zeros": 653,
+              "floor": 3328290,
+              "gas": 8288518
+            },
+            {
+              "bytes": 83588,
+              "zeros": 665,
+              "floor": 3344570,
+              "gas": 8303177
+            }
+          ],
+          "publication": 78191,
+          "total": 74877948,
+          "perPayment": 9359743.5,
+          "control": [
+            12536281,
+            12533585,
+            12540618,
+            12529911,
+            12521806,
+            12547573,
+            12533981,
+            12548630
+          ],
+          "ordinaryPublication": 78191,
+          "controlTotal": 100370576,
+          "staleGas": 3333220,
+          "proofBytes": [
+            76192,
+            75936,
+            76288,
+            75808,
+            75648,
+            75648,
+            76032,
+            76448
+          ],
+          "walletMs": [
+            1444,
+            1460,
+            1464,
+            1505,
+            1443,
+            1469,
+            1452,
+            1456
+          ]
+        },
+        {
+          "exit": false,
+          "slot": -1,
+          "rate": 5,
+          "salted": true,
+          "relayMs": 566,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x6f02d22c1fe4e616b3bf224a66fb5ad0f02e2ba1226f7f076bd003586bc3bb9a"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 933,
+            "floor": 659890,
+            "gas": 8471248
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            36634624,
+            35586048,
+            36634624,
+            36634624,
+            35586048,
+            35586048,
+            36634624,
+            36634624
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 83396,
+              "zeros": 659,
+              "floor": 3337070,
+              "gas": 8295221
+            },
+            {
+              "bytes": 83300,
+              "zeros": 653,
+              "floor": 3333410,
+              "gas": 8296693
+            },
+            {
+              "bytes": 83236,
+              "zeros": 673,
+              "floor": 3330250,
+              "gas": 8323096
+            },
+            {
+              "bytes": 83044,
+              "zeros": 662,
+              "floor": 3322900,
+              "gas": 8285672
+            },
+            {
+              "bytes": 82980,
+              "zeros": 656,
+              "floor": 3320520,
+              "gas": 8280507
+            },
+            {
+              "bytes": 83076,
+              "zeros": 667,
+              "floor": 3324030,
+              "gas": 8286122
+            },
+            {
+              "bytes": 83428,
+              "zeros": 678,
+              "floor": 3337780,
+              "gas": 8294893
+            },
+            {
+              "bytes": 83876,
+              "zeros": 681,
+              "floor": 3355610,
+              "gas": 8318713
+            }
+          ],
+          "publication": 71711,
+          "total": 74923876,
+          "perPayment": 9365484.5,
+          "control": [
+            12540740,
+            12542178,
+            12568617,
+            12531147,
+            12526040,
+            12531633,
+            12540368,
+            12564166
+          ],
+          "ordinaryPublication": 71711,
+          "controlTotal": 100416600,
+          "staleGas": 3337070,
+          "proofBytes": [
+            76256,
+            76160,
+            76096,
+            75904,
+            75840,
+            75936,
+            76288,
+            76736
+          ],
+          "walletMs": [
+            1488,
+            1451,
+            1518,
+            1451,
+            1444,
+            1460,
+            1466,
+            1476
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 0,
+          "rate": 5,
+          "salted": true,
+          "relayMs": 578,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0xc336d5bc82ef64b8bd81d9f093e8234da8fd0371048bcb27dbdca09a826dfdec"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 751,
+            "floor": 665350,
+            "gas": 8473432
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 83332,
+              "zeros": 628,
+              "floor": 3335440,
+              "gas": 8335033
+            },
+            {
+              "bytes": 83076,
+              "zeros": 652,
+              "floor": 3324480,
+              "gas": 8327139
+            },
+            {
+              "bytes": 82884,
+              "zeros": 627,
+              "floor": 3317550,
+              "gas": 8320735
+            },
+            {
+              "bytes": 83492,
+              "zeros": 645,
+              "floor": 3341330,
+              "gas": 8339305
+            },
+            {
+              "bytes": 83204,
+              "zeros": 633,
+              "floor": 3330170,
+              "gas": 8330884
+            },
+            {
+              "bytes": 83268,
+              "zeros": 629,
+              "floor": 3332850,
+              "gas": 8340491
+            },
+            {
+              "bytes": 83300,
+              "zeros": 640,
+              "floor": 3333800,
+              "gas": 8332188
+            },
+            {
+              "bytes": 83460,
+              "zeros": 608,
+              "floor": 3341160,
+              "gas": 8338970
+            }
+          ],
+          "publication": 78215,
+          "total": 75216392,
+          "perPayment": 9402049,
+          "control": [
+            12580552,
+            12572636,
+            12566220,
+            12584780,
+            12576369,
+            12585954,
+            12577675,
+            12584435
+          ],
+          "ordinaryPublication": 78215,
+          "controlTotal": 100706836,
+          "staleGas": 3335440,
+          "proofBytes": [
+            76192,
+            75936,
+            75744,
+            76352,
+            76064,
+            76128,
+            76160,
+            76320
+          ],
+          "walletMs": [
+            1439,
+            1440,
+            1546,
+            1703,
+            1476,
+            1450,
+            1451,
+            1479
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 1,
+          "rate": 5,
+          "salted": true,
+          "relayMs": 574,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x34a9307ed648dcbfd4bece757619c320fd98efa03037c880a836c1c79a7e3cdf"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 753,
+            "floor": 665290,
+            "gas": 8473408
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            35586048,
+            36634624,
+            36634624,
+            35586048,
+            36634624,
+            36634624,
+            36634624,
+            36634624
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 82724,
+              "zeros": 596,
+              "floor": 3312080,
+              "gas": 8318210
+            },
+            {
+              "bytes": 83044,
+              "zeros": 615,
+              "floor": 3324310,
+              "gas": 8327783
+            },
+            {
+              "bytes": 83236,
+              "zeros": 628,
+              "floor": 3331600,
+              "gas": 8340326
+            },
+            {
+              "bytes": 83684,
+              "zeros": 599,
+              "floor": 3350390,
+              "gas": 8344659
+            },
+            {
+              "bytes": 83332,
+              "zeros": 640,
+              "floor": 3335080,
+              "gas": 8331726
+            },
+            {
+              "bytes": 83364,
+              "zeros": 645,
+              "floor": 3336210,
+              "gas": 8336085
+            },
+            {
+              "bytes": 83364,
+              "zeros": 633,
+              "floor": 3336570,
+              "gas": 8334145
+            },
+            {
+              "bytes": 83748,
+              "zeros": 632,
+              "floor": 3351960,
+              "gas": 8375849
+            }
+          ],
+          "publication": 71717,
+          "total": 75253908,
+          "perPayment": 9406738.5,
+          "control": [
+            12563765,
+            12573268,
+            12585847,
+            12590110,
+            12577211,
+            12581560,
+            12579620,
+            12621314
+          ],
+          "ordinaryPublication": 71717,
+          "controlTotal": 100744412,
+          "staleGas": 3312080,
+          "proofBytes": [
+            75584,
+            75904,
+            76096,
+            76544,
+            76192,
+            76224,
+            76224,
+            76608
+          ],
+          "walletMs": [
+            1459,
+            1451,
+            1453,
+            1448,
+            1491,
+            1448,
+            1452,
+            1450
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 2,
+          "rate": 5,
+          "salted": true,
+          "relayMs": 590,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x9bf93672f6bce8757bba8a12b6e2a41a31e721d960e7cb9b4d7f9fdad95c646f"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 760,
+            "floor": 665080,
+            "gas": 8473324
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624,
+            36634624
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 83012,
+              "zeros": 643,
+              "floor": 3322190,
+              "gas": 8324485
+            },
+            {
+              "bytes": 83588,
+              "zeros": 647,
+              "floor": 3345110,
+              "gas": 8342188
+            },
+            {
+              "bytes": 82948,
+              "zeros": 673,
+              "floor": 3318730,
+              "gas": 8324787
+            },
+            {
+              "bytes": 83300,
+              "zeros": 636,
+              "floor": 3333920,
+              "gas": 8332518
+            },
+            {
+              "bytes": 83236,
+              "zeros": 653,
+              "floor": 3330850,
+              "gas": 8328896
+            },
+            {
+              "bytes": 83236,
+              "zeros": 646,
+              "floor": 3331060,
+              "gas": 8340669
+            },
+            {
+              "bytes": 83236,
+              "zeros": 665,
+              "floor": 3330490,
+              "gas": 8333290
+            },
+            {
+              "bytes": 82980,
+              "zeros": 650,
+              "floor": 3320700,
+              "gas": 8323482
+            }
+          ],
+          "publication": 78215,
+          "total": 75201854,
+          "perPayment": 9400231.75,
+          "control": [
+            12570004,
+            12587685,
+            12570296,
+            12577981,
+            12574405,
+            12586156,
+            12578765,
+            12568935
+          ],
+          "ordinaryPublication": 78215,
+          "controlTotal": 100692442,
+          "staleGas": 3322190,
+          "proofBytes": [
+            75872,
+            76448,
+            75808,
+            76160,
+            76096,
+            76096,
+            76096,
+            75840
+          ],
+          "walletMs": [
+            1470,
+            1446,
+            1445,
+            1536,
+            1514,
+            1480,
+            1458,
+            1442
+          ]
+        }
+      ],
+      "result": {
+        "batchSettled": true,
+        "rate": 5,
+        "width": 8,
+        "salted": true,
+        "split": false,
+        "paired": true,
+        "amounts": [
+          80,
+          70,
+          50
+        ],
+        "funding": [
+          95913,
+          61713,
+          61713,
+          68236,
+          44601,
+          44601,
+          44613,
+          68236,
+          44613,
+          44613,
+          44613,
+          68236,
+          44613,
+          44613,
+          44601,
+          74747,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          74759
+        ],
+        "depositRoot": 88817,
+        "throughExit": 375473978,
+        "encryptedDelivery": true,
+        "caps": {
+          "certificate": 10000000,
+          "solo": 14000000,
+          "row": 9000000,
+          "publication": 150000,
+          "feeWei": 758122594
+        },
+        "invoiceRetained": false,
+        "coldScans": 24,
+        "spentRescans": 24,
+        "memoBytes": 6386,
+        "controlThroughExit": 502930866,
+        "allPaidWei": 3200,
+        "emptyReserves": true,
+        "incomingNotes": 48,
+        "withdrawals": 24
+      },
+      "rankCheck": false,
+      "vaultSetupGas": 5194315
+    },
+    {
+      "setup": {
+        "directSetup": [
+          3882593,
+          1280531,
+          643162,
+          3046017,
+          4339651,
+          309014,
+          4083208,
+          5239921,
+          2399929,
+          3597938,
+          1212685,
+          1937900,
+          1161952,
+          3132998,
+          2434161,
+          259481
+        ],
+        "gas": 38961141,
+        "program": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 17793,
+          "transcript": 5736,
+          "merkle": 2757,
+          "fold": 13882,
+          "constraints": 19868,
+          "pcs": 1204,
+          "regular": 18690,
+          "book": 24002,
+          "ordinary": 10905,
+          "air": 16456,
+          "router": 5487,
+          "project": 8760,
+          "combined": 5148,
+          "joint": 14273,
+          "axis": 11054,
+          "wiring": 970
+        }
+      },
+      "phases": [
+        {
+          "exit": false,
+          "slot": -2,
+          "rate": 8,
+          "salted": true,
+          "relayMs": 590,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x2384c9fb2ea20f5b1a028bfda216cbaaaecf1f33a79ee2df7a1d8ebc6b780dd4"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 925,
+            "floor": 660130,
+            "gas": 8471344
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            42991616,
+            43450368,
+            42991616,
+            43450368,
+            42991616,
+            42991616,
+            42991616,
+            42991616
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 70628,
+              "zeros": 608,
+              "floor": 2827880,
+              "gas": 7030573
+            },
+            {
+              "bytes": 70820,
+              "zeros": 566,
+              "floor": 2836820,
+              "gas": 7038115
+            },
+            {
+              "bytes": 70500,
+              "zeros": 605,
+              "floor": 2822850,
+              "gas": 7030776
+            },
+            {
+              "bytes": 70628,
+              "zeros": 628,
+              "floor": 2827280,
+              "gas": 7033810
+            },
+            {
+              "bytes": 70532,
+              "zeros": 603,
+              "floor": 2824190,
+              "gas": 7026808
+            },
+            {
+              "bytes": 70468,
+              "zeros": 601,
+              "floor": 2821690,
+              "gas": 7053390
+            },
+            {
+              "bytes": 70596,
+              "zeros": 617,
+              "floor": 2826330,
+              "gas": 7031316
+            },
+            {
+              "bytes": 70148,
+              "zeros": 620,
+              "floor": 2808320,
+              "gas": 7017240
+            }
+          ],
+          "publication": 78191,
+          "total": 64811563,
+          "perPayment": 8101445.375,
+          "control": [
+            11276080,
+            11283600,
+            11276285,
+            11279285,
+            11272293,
+            11298865,
+            11276791,
+            11262681
+          ],
+          "ordinaryPublication": 78191,
+          "controlTotal": 90304071,
+          "staleGas": 2827880,
+          "proofBytes": [
+            63488,
+            63680,
+            63360,
+            63488,
+            63392,
+            63328,
+            63456,
+            63008
+          ],
+          "walletMs": [
+            8880,
+            8825,
+            8790,
+            8895,
+            8756,
+            13343,
+            8780,
+            8753
+          ]
+        },
+        {
+          "exit": false,
+          "slot": -1,
+          "rate": 8,
+          "salted": true,
+          "relayMs": 564,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x966d6bc31e59d092bf17c2facfc0a4dd3c93ae7058d2722db9b68bb5af486c9d"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 927,
+            "floor": 660070,
+            "gas": 8471320
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            2,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 70660,
+              "zeros": 620,
+              "floor": 2828800,
+              "gas": 7028496
+            },
+            {
+              "bytes": 70564,
+              "zeros": 618,
+              "floor": 2825020,
+              "gas": 7029111
+            },
+            {
+              "bytes": 70820,
+              "zeros": 602,
+              "floor": 2835740,
+              "gas": 7068930
+            },
+            {
+              "bytes": 70820,
+              "zeros": 611,
+              "floor": 2835470,
+              "gas": 7039526
+            },
+            {
+              "bytes": 70468,
+              "zeros": 624,
+              "floor": 2821000,
+              "gas": 7025053
+            },
+            {
+              "bytes": 70724,
+              "zeros": 609,
+              "floor": 2831690,
+              "gas": 7035684
+            },
+            {
+              "bytes": 70564,
+              "zeros": 589,
+              "floor": 2825890,
+              "gas": 7029217
+            },
+            {
+              "bytes": 70500,
+              "zeros": 597,
+              "floor": 2823090,
+              "gas": 7036447
+            }
+          ],
+          "publication": 71711,
+          "total": 64835495,
+          "perPayment": 8104436.875,
+          "control": [
+            11274039,
+            11274608,
+            11314439,
+            11285025,
+            11270538,
+            11281147,
+            11274692,
+            11281888
+          ],
+          "ordinaryPublication": 71711,
+          "controlTotal": 90328087,
+          "staleGas": 2828800,
+          "proofBytes": [
+            63520,
+            63424,
+            63680,
+            63680,
+            63328,
+            63584,
+            63424,
+            63360
+          ],
+          "walletMs": [
+            8962,
+            8889,
+            8850,
+            9113,
+            8750,
+            12971,
+            8851,
+            8674
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 0,
+          "rate": 8,
+          "salted": true,
+          "relayMs": 572,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x68b61d87d99f0cf5cf855a7b8493bd37691b4f92af87fde1b3a6266ea320d811"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 743,
+            "floor": 665590,
+            "gas": 8473528
+          },
+          "attempts": [
+            1,
+            1,
+            2,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            42991616,
+            42991616,
+            43909120,
+            42991616,
+            42991616,
+            43450368,
+            42991616,
+            42991616
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 70596,
+              "zeros": 609,
+              "floor": 2826570,
+              "gas": 7069349
+            },
+            {
+              "bytes": 70948,
+              "zeros": 622,
+              "floor": 2840260,
+              "gas": 7081581
+            },
+            {
+              "bytes": 70820,
+              "zeros": 597,
+              "floor": 2835890,
+              "gas": 7078975
+            },
+            {
+              "bytes": 70692,
+              "zeros": 585,
+              "floor": 2831130,
+              "gas": 7074596
+            },
+            {
+              "bytes": 70532,
+              "zeros": 612,
+              "floor": 2823920,
+              "gas": 7066649
+            },
+            {
+              "bytes": 70660,
+              "zeros": 596,
+              "floor": 2829520,
+              "gas": 7078897
+            },
+            {
+              "bytes": 70692,
+              "zeros": 586,
+              "floor": 2831100,
+              "gas": 7074029
+            },
+            {
+              "bytes": 70692,
+              "zeros": 586,
+              "floor": 2831100,
+              "gas": 7073150
+            }
+          ],
+          "publication": 78215,
+          "total": 65148969,
+          "perPayment": 8143621.125,
+          "control": [
+            11314868,
+            11327114,
+            11324472,
+            11320071,
+            11312134,
+            11324384,
+            11319516,
+            11318615
+          ],
+          "ordinaryPublication": 78215,
+          "controlTotal": 90639389,
+          "staleGas": 2826570,
+          "proofBytes": [
+            63456,
+            63808,
+            63680,
+            63552,
+            63392,
+            63520,
+            63552,
+            63552
+          ],
+          "walletMs": [
+            8722,
+            8689,
+            12995,
+            8645,
+            8652,
+            8836,
+            9103,
+            8645
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 1,
+          "rate": 8,
+          "salted": true,
+          "relayMs": 571,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x3ffec771c0ba26c4a01b55b1313a8203083dc06ecb652b148aab861e3f43ba59"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 755,
+            "floor": 665230,
+            "gas": 8473384
+          },
+          "attempts": [
+            1,
+            1,
+            2,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            43450368,
+            42991616,
+            42991616,
+            43450368
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 70628,
+              "zeros": 616,
+              "floor": 2827640,
+              "gas": 7068333
+            },
+            {
+              "bytes": 70404,
+              "zeros": 588,
+              "floor": 2819520,
+              "gas": 7067982
+            },
+            {
+              "bytes": 70500,
+              "zeros": 558,
+              "floor": 2824260,
+              "gas": 7075173
+            },
+            {
+              "bytes": 70308,
+              "zeros": 598,
+              "floor": 2815380,
+              "gas": 7061416
+            },
+            {
+              "bytes": 70756,
+              "zeros": 601,
+              "floor": 2833210,
+              "gas": 7074091
+            },
+            {
+              "bytes": 70532,
+              "zeros": 572,
+              "floor": 2825120,
+              "gas": 7068291
+            },
+            {
+              "bytes": 70948,
+              "zeros": 579,
+              "floor": 2841550,
+              "gas": 7081309
+            },
+            {
+              "bytes": 70692,
+              "zeros": 590,
+              "floor": 2830980,
+              "gas": 7102975
+            }
+          ],
+          "publication": 71717,
+          "total": 65144671,
+          "perPayment": 8143083.875,
+          "control": [
+            11313864,
+            11313491,
+            11320682,
+            11306879,
+            11319624,
+            11313778,
+            11326808,
+            11348488
+          ],
+          "ordinaryPublication": 71717,
+          "controlTotal": 90635331,
+          "staleGas": 2827640,
+          "proofBytes": [
+            63488,
+            63264,
+            63360,
+            63168,
+            63616,
+            63392,
+            63808,
+            63552
+          ],
+          "walletMs": [
+            8648,
+            8660,
+            12957,
+            8703,
+            8847,
+            8627,
+            8869,
+            8973
+          ]
+        },
+        {
+          "exit": true,
+          "slot": 2,
+          "rate": 8,
+          "salted": true,
+          "relayMs": 608,
+          "scope": "DirectP3Lab",
+          "roots": [
+            "0x44a732d1b34292090dad0c6b3048abf003e9a70bd79ba87e84f568cb0ceaa8f7"
+          ],
+          "batch": {
+            "bytes": 16672,
+            "zeros": 761,
+            "floor": 665050,
+            "gas": 8473312
+          },
+          "attempts": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "walletMemoryBytes": [
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            42991616,
+            43450368
+          ],
+          "threads": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "workerHighWater": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "spends": [
+            {
+              "bytes": 70212,
+              "zeros": 626,
+              "floor": 2810700,
+              "gas": 7057487
+            },
+            {
+              "bytes": 70820,
+              "zeros": 597,
+              "floor": 2835890,
+              "gas": 7076145
+            },
+            {
+              "bytes": 70980,
+              "zeros": 587,
+              "floor": 2842590,
+              "gas": 7082808
+            },
+            {
+              "bytes": 70852,
+              "zeros": 616,
+              "floor": 2836600,
+              "gas": 7080485
+            },
+            {
+              "bytes": 70788,
+              "zeros": 614,
+              "floor": 2834100,
+              "gas": 7074823
+            },
+            {
+              "bytes": 70916,
+              "zeros": 579,
+              "floor": 2840270,
+              "gas": 7085934
+            },
+            {
+              "bytes": 70788,
+              "zeros": 591,
+              "floor": 2834790,
+              "gas": 7076998
+            },
+            {
+              "bytes": 70820,
+              "zeros": 593,
+              "floor": 2836010,
+              "gas": 7073730
+            }
+          ],
+          "publication": 78215,
+          "total": 65159937,
+          "perPayment": 8144992.125,
+          "control": [
+            11303018,
+            11321642,
+            11328317,
+            11325984,
+            11320332,
+            11331409,
+            11322497,
+            11319207
+          ],
+          "ordinaryPublication": 78215,
+          "controlTotal": 90650621,
+          "staleGas": 2810700,
+          "proofBytes": [
+            63072,
+            63680,
+            63840,
+            63712,
+            63648,
+            63776,
+            63648,
+            63680
+          ],
+          "walletMs": [
+            8649,
+            8706,
+            8667,
+            8715,
+            8699,
+            8742,
+            9055,
+            8761
+          ]
+        }
+      ],
+      "result": {
+        "batchSettled": true,
+        "rate": 8,
+        "width": 8,
+        "salted": true,
+        "split": false,
+        "paired": true,
+        "amounts": [
+          80,
+          70,
+          50
+        ],
+        "funding": [
+          95913,
+          61713,
+          61713,
+          68236,
+          44601,
+          44601,
+          44613,
+          68236,
+          44613,
+          44613,
+          44613,
+          68236,
+          44613,
+          44613,
+          44601,
+          74747,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          51136,
+          44613,
+          44613,
+          44613,
+          74759
+        ],
+        "depositRoot": 88817,
+        "throughExit": 325100635,
+        "encryptedDelivery": true,
+        "caps": {
+          "certificate": 10000000,
+          "solo": 13000000,
+          "row": 8000000,
+          "publication": 150000,
+          "feeWei": 758122594
+        },
+        "invoiceRetained": false,
+        "coldScans": 24,
+        "spentRescans": 24,
+        "memoBytes": 6386,
+        "controlThroughExit": 452557499,
+        "allPaidWei": 3200,
+        "emptyReserves": true,
+        "incomingNotes": 48,
+        "withdrawals": 24
+      },
+      "rankCheck": true,
+      "vaultSetupGas": 5194315
+    }
+  ]
+}

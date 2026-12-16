@@ -7,6 +7,7 @@ import { createServer, preview } from "vite";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
+const pairs = require("../../../docs/notes/p3-paired-exits.json");
 const change = require("../../../docs/notes/p3-change-joint.json").runs[0];
 const split = require("../../../docs/notes/p3-split-delivery.json");
 const salted = require("../../../docs/notes/p3-salted-joint.json");
@@ -121,6 +122,14 @@ try {
       assert.ok((await result()).includes(String(throughExit / 1e9)));
       await page.selectOption("[data-recipient]", String(width - 1));
       const journey = await text("[data-journey]");
+      const paired = pairs.runs.find((entry) => entry.result.rate === batch.result.rate);
+      await page.click("[data-pair] summary");
+      for (const exit of paired.phases.filter((phase) => phase.exit)) {
+        await page.selectOption("[data-note-pair]", String(exit.slot));
+        const quote = await text("[data-pair-gas]");
+        assert.ok(quote.includes((exit.total / paired.result.width).toLocaleString("en-US")));
+        assert.ok(quote.includes((exit.total / (2 * paired.result.width)).toLocaleString("en-US")));
+      }
       if (change.result.width === width) {
         await page.click("[data-change] summary");
         for (const n of [0, 2, 3]) {

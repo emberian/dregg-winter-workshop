@@ -53,10 +53,10 @@ try {
     assert.equal(download.suggestedFilename(), "local-jspe-" + name + ".bin");
     return readFile(await download.path());
   }
-  async function generate(n, expected = "ok") {
+  async function generate(n, expected = "ok", redeem = false) {
     await input.fill(String(n));
     assert.equal(await form.locator("a").count(), 0, "stale downloads");
-    assert.match(await output.innerText(), new RegExp(n + " to the recipient · " + (100 - n) + " in change"));
+    assert.match(await output.innerText(), new RegExp(n + (redeem ? " withdrawn · " : " to the recipient · ") + (100 - n) + " in change"));
     await submit.click();
     await form.locator('output[data-status="ok"],output[data-status="error"]').waitFor({ timeout: 60000 });
     assert.equal(await output.getAttribute("data-status"), expected, await output.innerText());
@@ -71,7 +71,11 @@ try {
     assert.equal(proof.subarray(0, 8).toString(), "JSPE\0\0\0\0");
     assert(proof.length > 8 && proof.length <= 96200);
     assert.equal(statement.length, 352);
-    assert.deepEqual(statement.subarray(224), Buffer.alloc(128));
+    if (redeem) {
+      assert.equal(statement.readBigUInt64BE(280), BigInt(n));
+      assert.notDeepEqual(statement.subarray(300,320), Buffer.alloc(20));
+      assert.notDeepEqual(statement.subarray(64,96),statement.subarray(96,128));
+    } else assert.deepEqual(statement.subarray(224), Buffer.alloc(128));
     assert.equal(new Set(Array.from({ length: 7 }, (_, i) =>
       statement.subarray(i * 32, i * 32 + 32).toString("hex"))).size, 7);
     await form.locator("summary").click();
@@ -90,8 +94,13 @@ try {
   if (!file) await page.goto(new URL("/#payments", url).href);
   const second = await generate(100);
   assert.notDeepEqual(first.subarray(32, 64), second.subarray(32, 64), "reused funding root");
+  await form.locator("select").selectOption("redeem");
+  assert.equal(await form.locator("a").count(), 0);
+  await generate(95, "ok", true);
+  await generate(100, "ok", true);
+  await form.locator("select").selectOption("send");
   if (!file) {
-    assert.equal(loads, 2);
+    assert.equal(loads, 4);
     // Spoil the returned digest after WASM's own verification. The UI must withhold both files.
     await page.evaluate(async () => {
       const { VaultWasm } = await import("/src/vault.ts");

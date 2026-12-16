@@ -50,7 +50,10 @@ if __name__ == "__main__":
         "--salted", action="store_true", help="isolated S03 salted delivery profile"
     )
     ap.add_argument("--split", action="store_true", help="Use three independent output recipients")
+    ap.add_argument("--pair-notes", action="store_true", help="Redeem two independent incoming notes per recipient")
     args = ap.parse_args()
+    if args.pair_notes and (not args.batch or not args.salted or args.split):
+        ap.error("--pair-notes needs --batch --salted without --split")
     if args.split and not args.salted:
         ap.error("--split requires --salted delivery")
     if args.salted and (not args.delivery or args.export_public):
@@ -132,6 +135,7 @@ if __name__ == "__main__":
                     P3_NATIVE_WASM=str(args.wasm.resolve()),
                     P3_NATIVE_INIT=str(target),
                 )
+                env["P3_PAIR_NOTES"] = "1" if args.pair_notes else "0"
                 env["P3_SPLIT"] = "1" if args.split else "0"
                 env["P3_NATIVE_FORMAT"] = "DWWP3S03" if args.salted else "DWWP3N01"
                 env.pop("P3_NATIVE_PUBLIC", None)
