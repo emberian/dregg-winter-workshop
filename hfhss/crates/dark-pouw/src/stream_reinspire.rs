@@ -5245,6 +5245,23 @@ impl PackedStreamLayerParams {
         mask_digest: Digest,
         env: &WeightEnvelope,
     ) -> Result<Self, StreamError> {
+        let mut layer = Self::checked_geometry(params, seed, layer, w, packed_rows, block_cols, mask_digest, env)?;
+        layer.base.w_digest = weight_digest_i8(&w.w, w.k, w.n);
+        Ok(layer)
+    }
+
+    // Internal only: callers must bind the weight before returning the layer.
+    #[allow(clippy::too_many_arguments)]
+    fn checked_geometry(
+        params: &StreamParams,
+        seed: &Digest,
+        layer: u64,
+        w: &IntWeight,
+        packed_rows: usize,
+        block_cols: usize,
+        mask_digest: Digest,
+        env: &WeightEnvelope,
+    ) -> Result<Self, StreamError> {
         params.validate()?;
         if packed_rows == 0
             || block_cols == 0
@@ -5272,7 +5289,7 @@ impl PackedStreamLayerParams {
             col_l1_max: env.col_l1_max,
             col_l2sq_max: env.col_l2sq_max,
             max_rows: packed_rows,
-            w_digest: weight_digest_i8(&w.w, w.k, w.n),
+            w_digest: [0; 32],
             mask_digest,
             noise_bound,
         };
@@ -6323,7 +6340,7 @@ impl PackedStreamServerLayer {
         }
         let env = WeightEnvelope::of([w]);
         // Validate weight window before running the streaming pass.
-        let mut public = PackedStreamLayerParams::derive_in_envelope(
+        let mut public = PackedStreamLayerParams::checked_geometry(
             params,
             seed,
             layer,
@@ -6342,7 +6359,22 @@ impl PackedStreamServerLayer {
             PackedEngine::new(params, seed, layer, w, packed_rows, block_cols)
                 .stream_packed_blocks_and_adjoint(Some(&rho))
         };
-        let (mask, c_rows) = if let Some(accel) = device {
+        let bind = || {
+            let digest = weight_digest_i8(&w.w, w.k, w.n);
+            let u: Vec<Vec<u64>> = rho
+                .iter()
+                .map(|r| {
+                    let mut u_flat = Vec::with_capacity(packed_rows * w.k);
+                    for row in 0..packed_rows {
+                        let rho_row = &r[row * w.n..(row + 1) * w.n];
+                        u_flat.extend_from_slice(&scan_image(w, rho_row));
+                    }
+                    u_flat
+                })
+                .collect();
+            (digest, u)
+        };
+        let (mask, c_rows, (w_digest, u)) = if let Some(accel) = device {
             if *params != StreamReinsPireProfile::Everyday80.params()
                 || packed_rows != 1
                 || block_cols != params.n
@@ -6370,7 +6402,13 @@ impl PackedStreamServerLayer {
                 }
             }
             let mut output = Zeroizing::new(vec![0u64; 2 * blocks * n * (1 + 2 * ell)]);
-            accel.contract(params, seed, layer, w, &probes, &mut output)?;
+            // Hash the immutable weight and scan the probes while the
+            // trusted device computes the contraction. Join before publication.
+            let binding = std::thread::scope(|scope| {
+                let cpu_work = scope.spawn(bind);
+                accel.contract(params, seed, layer, w, &probes, &mut output)?;
+                cpu_work.join().map_err(|_| StreamError::Weight)
+            })?;
             if output.iter().any(|&v| v >= Q_STREAM) {
                 return Err(StreamError::Shape);
             }
@@ -6399,12 +6437,12 @@ impl PackedStreamServerLayer {
                     return Err(StreamError::Weight);
                 }
             }
-            (mask, c_rows)
+            (mask, c_rows, binding)
         } else {
-            cpu()
+            let (mask, c_rows) = cpu();
+            (mask, c_rows, bind())
         };
-        // The mask digest is the sole unknown at the original derivation.
-        // Reuse its checked geometry and canonical digest of the same borrowed W.
+        public.base.w_digest = w_digest;
         public.base.mask_digest = packed_mask_public_digest(
             params,
             seed,
@@ -6416,17 +6454,6 @@ impl PackedStreamServerLayer {
             &mask.a2,
         );
 
-        let u: Vec<Vec<u64>> = rho
-            .iter()
-            .map(|r| {
-                let mut u_flat = Vec::with_capacity(packed_rows * w.k);
-                for row in 0..packed_rows {
-                    let rho_row = &r[row * w.n..(row + 1) * w.n];
-                    u_flat.extend_from_slice(&scan_image(w, rho_row));
-                }
-                u_flat
-            })
-            .collect();
         let sketch = PackedDirectStreamSketch::new_internal(
             *params,
             layer,

@@ -60,7 +60,7 @@ use zeroize::Zeroizing;
 use crate::verified_receipt::{sketch_verify_packed, SketchVerifiedOutput};
 
 use crate::gguf_import::{
-    quantize_ptq1_columns, quantize_q4_0_columns, transcode_tensor, w_matrix_root, w_matrix_root_from_ptq1_tiles,
+    ptq1_with_column_roots, quantize_q4_0_columns, w_matrix_root, w_matrix_root_from_ptq1_tiles,
     GgufHeader, ScaleQuantMode, GGML_TYPE_PTQ1_0, GGML_TYPE_Q4_0,
 };
 use crate::inference::{InferenceError, Ptq1MatrixWorker, StreamReinsPireServer};
@@ -1396,15 +1396,12 @@ fn read_gguf_matrix<R: Read + Seek>(
                 if let Some(bytes) = raw_ptq1.as_mut() {
                     bytes.extend_from_slice(&raw);
                 }
-                let part_roots = transcode_tensor(&raw, k, n)
-                    .ok()
-                    .and_then(|(tiles, _)| w_matrix_root_from_ptq1_tiles(&tiles, k, n).ok())
-                    .map(|(_, roots)| roots);
+                let (iw, part_roots) = ptq1_with_column_roots(&raw, k, n, part_name)?;
                 col_roots = col_roots.zip(part_roots).map(|(mut all, part)| {
                     all.extend(part);
                     all
                 });
-                quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7)?.to_int_weight(part_name)?
+                iw
             }
             GGML_TYPE_Q4_0 => {
                 let (k, n, raw) = header.read_q4_0_bytes(r, part_name)?;
@@ -1610,12 +1607,61 @@ pub fn build_dsketch_local(
     key: &SketchMacKey,
     spec: &DsketchBuildSpec,
     entropy: &SeedSource,
-    mut device: Option<&mut dyn dark_pouw::stream_reinspire::LocalR1Adjoint>,
+    device: Option<&mut dyn dark_pouw::stream_reinspire::LocalR1Adjoint>,
     audit: bool,
     private_memos: Option<&Path>,
 ) -> Result<DsketchBuildReport, DsketchError> {
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
+    build_from_matrices(out, key, spec, entropy, device, audit, private_memos, |idx| {
+        let mut largest = 0;
+        let mut raw = Vec::new();
+        let m = read_gguf_matrix(
+            &header, &mut f, &spec.tensors[idx].0, &mut largest,
+            private_memos.map(|_| &mut raw),
+        )?;
+        Ok((m, std::borrow::Cow::Owned(raw), largest))
+    })
+}
+
+/// Build from the already pinned trunk. The layer number is the canonical
+/// model index, even for a single-layer audit. Never reopen the input path.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dsketch_from_loaded(
+    model: &crate::bonsai_engine::BonsaiGgufModel,
+    out: &Path,
+    key: &SketchMacKey,
+    spec: &DsketchBuildSpec,
+    entropy: &SeedSource,
+    device: Option<&mut dyn dark_pouw::stream_reinspire::LocalR1Adjoint>,
+    audit: bool,
+    private_memos: Option<&Path>,
+) -> Result<DsketchBuildReport, DsketchError> {
+    let weights = model.trunk_only_weights();
+    build_from_matrices(out, key, spec, entropy, device, audit, private_memos, |idx| {
+        let (name, layer) = &spec.tensors[idx];
+        let index = usize::try_from(*layer).map_err(|_| DsketchError::Format("invalid trunk index"))?;
+        let w = weights.get(index).ok_or(DsketchError::Format("missing trunk projection"))?;
+        if name != &w.name || !matches!(w.quant, crate::bonsai_engine::BonsaiWeightQuant::Ptq1_0) {
+            return Err(DsketchError::Format("expected canonical PTQ1 trunk projection"));
+        }
+        let (iw, roots) = ptq1_with_column_roots(&w.raw_blocks, w.k, w.n, name)?;
+        let w_mat_root = roots.map(|columns| w_matrix_root(&columns));
+        Ok((GgufMatrix { iw, w_mat_root }, std::borrow::Cow::Borrowed(w.raw_blocks.as_slice()), w.raw_blocks.len()))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_from_matrices<'a>(
+    out: &Path,
+    key: &SketchMacKey,
+    spec: &DsketchBuildSpec,
+    entropy: &SeedSource,
+    mut device: Option<&mut dyn dark_pouw::stream_reinspire::LocalR1Adjoint>,
+    audit: bool,
+    private_memos: Option<&Path>,
+    mut source: impl FnMut(usize) -> Result<(GgufMatrix, std::borrow::Cow<'a, [u8]>, usize), DsketchError> + Send,
+) -> Result<DsketchBuildReport, DsketchError> {
     let mut writer = DsketchWriter::create(out, key, &spec.crs)?;
     let mut report = DsketchBuildReport::default();
     let accelerated = device.is_some();
@@ -1625,19 +1671,11 @@ pub fn build_dsketch_local(
     let mut need_canary = accelerated;
     let mut load = |idx: usize| -> Result<_, DsketchError> {
         let start = Instant::now();
-        let mut largest = 0;
-        let mut raw = Vec::new();
-        let m = read_gguf_matrix(
-            &header,
-            &mut f,
-            &spec.tensors[idx].0,
-            &mut largest,
-            private_memos.map(|_| &mut raw),
-        )?;
+        let (m, raw, largest) = source(idx)?;
         Ok((m, raw, largest, start.elapsed()))
     };
     let mut consume = |idx: usize,
-                       (m, raw, largest, read_time): (GgufMatrix, Vec<u8>, usize, std::time::Duration)|
+                       (m, raw, largest, read_time): (GgufMatrix, std::borrow::Cow<'a, [u8]>, usize, std::time::Duration)|
      -> Result<(), DsketchError> {
         let t0 = Instant::now();
         let (name, layer) = &spec.tensors[idx];
@@ -2515,7 +2553,7 @@ mod tests {
         let mut f = BufReader::new(File::open(&gguf).unwrap());
         let header = GgufHeader::read(&mut f).unwrap();
         let (k, n, raw) = header.read_ptq1_bytes(&mut f, name).unwrap();
-        let iw = quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7).unwrap().to_int_weight(name).unwrap();
+        let iw = crate::gguf_import::quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7).unwrap().to_int_weight(name).unwrap();
         let plp = rec.layer;
         let shares = PackedDirectStreamSketch::sample_probe_shares(&plp, 2, 2, &SeedSource::OsEntropy).unwrap();
         let t = Instant::now();
