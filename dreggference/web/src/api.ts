@@ -27,6 +27,9 @@ function defaultApiBase(): string {
 }
 
 export function configuredApiBase(): string {
+  // Local harnesses can select a relay. Public wallet links cannot redirect
+  // a wallet to a different relay, even if a deployment relaxes its CSP.
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname)) return window.location.origin;
   const candidate = new URLSearchParams(window.location.search).get("api") ?? defaultApiBase();
   let parsed: URL;
   try {

@@ -526,13 +526,17 @@ let cleanup = Promise.resolve();
 let cleanupFailed = false;
 
 function clearCustody(module: VaultWasm, announce: boolean): void {
-  cleanup = module.clear().then(() => {
+  let timer: number;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => reject(new Error("Vault cleanup timed out.")), 15_000);
+  });
+  cleanup = Promise.race([module.clear(), deadline]).then(() => {
     if (announce) toast("Vault locked. In-memory spend custody cleared.");
   }, () => {
     cleanupFailed = true;
     module.dispose();
     toast("Wallet locked. Vault cleanup failed. Reload before unlocking again.", true);
-  });
+  }).finally(() => clearTimeout(timer));
 }
 
 async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
@@ -554,7 +558,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     const opened = await module.open(secret.prf);
     secret.prf.fill(0);
     if (epoch !== walletEpoch) {
-      clearCustody(module, true);
+      clearCustody(module, false);
       return;
     }
     vault = module;
@@ -577,7 +581,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
     // A failed daemon scan does not invalidate a locally opened wallet.
     renderBalances();
-    if (epoch === walletEpoch) void syncNotes().catch(error => {
+    if (!account.hidden && epoch === walletEpoch) void syncNotes().catch(error => {
       if (epoch === walletEpoch) toast(errorMessage(error), true);
     });
   } catch (error) {
@@ -1358,5 +1362,20 @@ const cipherclerk = installCipherclerkBridge({
   getNetwork: () => network,
   lockVault: lockWallet,
 });
-renderRoutes();
-void refreshStatus();
+export const accountSession = () => vault && descriptor ? { vault, descriptor } : undefined;
+export const accountControls = { unlock, lock: lockWallet, demo: demoPasskeyAvailable() };
+let started = false;
+export function showSolana(name: string) {
+  showWallet(name);
+  if (!started) {
+    started = true;
+    renderRoutes();
+    if (!descriptor) void refreshStatus();
+  }
+  if (descriptor && !syncState && !button("refresh-sync").disabled) {
+    const current = descriptor;
+    void syncNotes().catch(error => {
+      if (descriptor === current) toast(errorMessage(error), true);
+    });
+  }
+}
