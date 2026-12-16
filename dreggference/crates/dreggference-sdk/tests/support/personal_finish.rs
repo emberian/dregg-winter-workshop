@@ -209,38 +209,92 @@ pub(super) fn resume(root: &Path, p: &Policy, pin: Pin, now: u64) -> [u8; 32] {
     let (mut current, right, id, mandate) = restore(root, p);
     let (approved, draft) = p.finish_binding(&dir, pin).unwrap();
     assert_eq!(id, FinishRight::approval_id(&approved));
-    super::personal_view::coverage::pending_at(root,p,pin,draft,now,&current,&right,&mandate);
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "personal_finish::holder",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env_clear()
-        .current_dir(root.join("holder"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&[draft.as_slice(), &now.to_le_bytes()].concat())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let start = out
-        .stdout
-        .windows(MARKER.len())
-        .position(|w| w == MARKER)
-        .unwrap()
-        + MARKER.len();
-    let answer: Signature = out.stdout[start..start + MLDSA44_SIG_LEN]
-        .try_into()
-        .unwrap();
+    let pending = super::personal_view::coverage::pending_at(
+        root, p, pin, draft, now, &current, &right, &mandate,
+    );
+    let bindings = [
+        super::hex(&pending.intent()),
+        super::hex(&draft),
+        super::hex(&pending.premise_id()),
+        super::hex(&pending.challenge()),
+    ];
+    let planner = |reply: bool, valid: bool, changed: Option<usize>| {
+        let Some(binary) = std::env::var_os("PERSONAL_COVERAGE_LEAN") else {
+            return;
+        };
+        let mut actual = bindings.clone();
+        if let Some(i) = changed {
+            actual[i] = "00".repeat(32);
+        }
+        let mut args = vec!["finish".to_owned()];
+        args.extend(bindings.clone());
+        args.extend(actual);
+        args.extend(["1", "1", if reply { "1" } else { "0" }].map(str::to_owned));
+        args.extend(bindings.clone());
+        args.push(if valid { "1" } else { "0" }.to_owned());
+        let out = Command::new(binary).args(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            out.status.success(),
+            changed.is_none() && (!reply || valid),
+            "{text}"
+        );
+        if changed.is_none() && !reply {
+            assert!(text.starts_with("request-reply "));
+        }
+        if changed.is_none() && reply && valid {
+            assert!(text.starts_with("propose-finish "));
+        }
+    };
+    for index in 0..4 {
+        planner(false, false, Some(index));
+    }
+    planner(false, false, None);
+    let respond = || -> Signature {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "personal_finish::holder",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .current_dir(root.join("holder"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[draft.as_slice(), &now.to_le_bytes()].concat())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let start = out
+            .stdout
+            .windows(MARKER.len())
+            .position(|w| w == MARKER)
+            .unwrap()
+            + MARKER.len();
+        let answer: Signature = out.stdout[start..start + MLDSA44_SIG_LEN]
+            .try_into()
+            .unwrap();
+
+        answer
+    };
+    // Response loss must not change the grant or the selected latch.
+    let grant_before = current.caps().table_root();
+    let authority_before = fs::read(root.join("finish-head")).unwrap();
+    let binding_before = p.finish_binding(&dir, pin).unwrap();
+    let _ = respond();
+    assert_eq!(current.caps().table_root(), grant_before);
+    assert_eq!(fs::read(root.join("finish-head")).unwrap(), authority_before);
+    assert_eq!(p.finish_binding(&dir, pin).unwrap(), binding_before);
+    planner(false, false, None);
+    let answer = respond();
 
     let head = |file: &str| -> Result<[u8; 50], String> {
         fs::read(root.join(file))
@@ -288,9 +342,38 @@ pub(super) fn resume(root: &Path, p: &Policy, pin: Pin, now: u64) -> [u8; 32] {
             .unwrap_err(),
         "stale grant table"
     );
-    let result = gate
-        .finish(fresh, &mut current, &right, pin, &mandate, &answer)
+    let expected_heads = pending.heads();
+    let prepared = dreggference_sdk::personal::repair::Prepared::new(
+        pending, p, &dir, &executor, &active, fresh, &current, &right, &mandate,
+    )
+    .unwrap();
+    planner(true, prepared.reply_valid(&impostor), None);
+    planner(true, prepared.reply_valid(&answer), None);
+    let mut sibling_challenge = prepared.challenge();
+    sibling_challenge[0] ^= 1;
+    let sibling_reply = key(5).sign(&sibling_challenge, MLDSA44_AUTH_CONTEXT).unwrap();
+    assert!(!prepared.reply_valid(&sibling_reply));
+    assert!(prepared
+        .finish(|| Ok(expected_heads), fresh, &mut current, &sibling_reply)
+        .is_err());
+    let mut advanced = expected_heads;
+    advanced.service.controller[0] ^= 1;
+    assert!(prepared
+        .finish(|| Ok(advanced), fresh, &mut current, &answer)
+        .is_err());
+    assert!(prepared
+        .finish(|| Ok(expected_heads), fresh, &mut current, &impostor)
+        .is_err());
+    let result = prepared
+        .finish(|| Ok(expected_heads), fresh, &mut current, &answer)
         .unwrap();
+    assert_eq!(
+        prepared
+            .finish(|| Ok(expected_heads), fresh, &mut current, &answer)
+            .unwrap(),
+        result
+    );
+    println!("Lean requested exact response after loss; repaired holder reply and exact retries returned the same terminal");
     assert_eq!(
         gate.finish(fresh, &mut current, &right, pin, &mandate, &answer)
             .unwrap(),

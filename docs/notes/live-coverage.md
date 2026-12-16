@@ -93,15 +93,15 @@ uniqueness. The existing FinishGate and publication path remain responsible
 for actual authorization. The tests do not infer custody, available
 capital or an inclusion bound from a coherent read.
 
-## Next integration boundary
+## Repair integration and remaining boundary
 
-The new prepared-latch reader is now checked. Next bind its authenticated
-grant and funding observations, a dedicated reserve revision and available recovery
-material to the Lean Context. Each proposed repair must be admitted
-through the original grant and publication machinery and confirmed
-before its effect is used as a new premise. The old report must remain
-invalid throughout that transition.
+[Finish repair](finish-repair.md) now connects the prepared-latch reader
+to a Lean proposal, actual holder response acquisition, native signature
+verification and the original FinishGate. Lost response, changed premises
+and exact retry are exercised in the paid and refund journeys.
 
-This work supplies checked premises and executable conditional laws.
-The complete before-departure query and live repair application remain
-unfinished. They require the consumer and resource connection described above.
+General before-departure coverage remains unfinished. Dedicated reserve
+revisions, resource availability and evidence retention must be bound to
+the live context. A coherent snapshot is not a promise that later
+permitted disposal preserves a recovery route, nor an atomic transaction
+across the service and payment children.

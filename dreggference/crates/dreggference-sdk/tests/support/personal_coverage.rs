@@ -108,7 +108,7 @@ pub fn pending_at(
     grants: &BushelHost<panzk_zkvm::spined::Mldsa44Keyring, Closed>,
     right: &dreggference_sdk::personal::finish::FinishRight,
     mandate: &[u8; dreggference_wire::mldsa44::MLDSA44_SIG_LEN],
-) {
+) -> dreggference_sdk::personal::coverage::Pending {
     use dreggference_sdk::personal::coverage::{Pending, PendingHeads};
     let heads = PendingHeads {
         payment: pin,
@@ -176,5 +176,6 @@ pub fn pending_at(
         .is_err());
         assert_eq!(calls, 2);
         println!("Pending coverage: original payment draft and service request checked, no completion issued");
-    });
+        checked
+    })
 }

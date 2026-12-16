@@ -1,4 +1,5 @@
 import Live
+import Finish
 import Exit
 import Explain
 import Disclosure
@@ -25,3 +26,6 @@ import Remedy
 #print axioms Live.changed
 
 #print axioms Live.registered_sound
+
+#print axioms Finish.finish_exact
+#print axioms Finish.request_exact

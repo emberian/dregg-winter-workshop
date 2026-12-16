@@ -6,6 +6,7 @@ import Portfolio
 import Coverage
 import Remedy
 import Live
+import Finish
 
 def number (s : String) : Except String Nat :=
   match s.toNat? with
@@ -13,6 +14,17 @@ def number (s : String) : Except String Nat :=
   | none => .error "natural input required"
 
 def run (args : List String) : Except String String := do
+  if let ["finish",r,d,h,c,cr,cd,ch,cc,grant,evidence,available,rr,rd,rh,rc,valid] := args then
+    for text in [r,d,h,c,cr,cd,ch,cc,rr,rd,rh,rc] do
+      if text.length != 64 || !text.toList.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) then
+        throw "canonical digest required"
+    for flag in [grant,evidence,available,valid] do
+      if flag != "0" && flag != "1" then throw "boolean required"
+    return Finish.render (Finish.evaluate {
+      expected := ⟨r,d,h,c⟩, current := ⟨cr,cd,ch,cc⟩,
+      grantLive := grant=="1", challengeChecked := evidence=="1",
+      replyAvailable := available=="1", replyBinding := ⟨rr,rd,rh,rc⟩,
+      replyChecked := valid=="1"})
   if args == ["ideas"] then
     return Disclosure.demo ++ "\n" ++ Coordination.demo ++ "\n" ++ Portfolio.demo
   if let ["personal", expected, old, current, head] := args then
@@ -49,4 +61,4 @@ def main (args : List String) : IO UInt32 := do
   | .error why => IO.eprintln why; return 2
   | .ok text =>
     IO.println text
-    return if args == ["ideas"] || args == ["live"] || text.startsWith "accepted " then 0 else 1
+    return if args == ["ideas"] || args == ["live"] || text.startsWith "accepted " || text.startsWith "request-reply " || text.startsWith "propose-finish " then 0 else 1
