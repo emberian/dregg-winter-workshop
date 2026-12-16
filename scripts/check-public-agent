@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Reproduce the Run10 public observer in a private workshop checkout.
+# The first positional argument must name a new directory. Keep its trusted
+# policy independent of any sender-provided packet directories.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dest=${1:?usage: scripts/check-public-agent NEW_DIRECTORY}
+if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Choose a fresh destination" >&2
+    exit 2
+fi
+mkdir -p "$dest"
+dest=$(cd "$dest" && pwd)
+src="$PWD/panzk/research/public_agent"
+bank="$PWD/panzk/research/bank"
+agave="$PWD/consensus/agave"
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 SWARM_MEM_MAX=3G
+runner=()
+if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+if [[ -z "${PUBLIC_AGENT_CERT:-}" ]]; then
+    "${runner[@]}" cargo build --offline --locked -j2 --manifest-path "$agave/Cargo.toml" --bin frozen-cert
+    export PUBLIC_AGENT_CERT="$agave/target/debug/frozen-cert"
+fi
+[[ -x "$PUBLIC_AGENT_CERT" ]] || { echo "Certificate verifier unavailable" >&2; exit 2; }
+"${runner[@]}" cargo build --offline --locked -j2 --release --manifest-path "$bank/Cargo.toml" --bin bank-xof
+export PUBLIC_AGENT_FIXTURES="$dest/evidence"
+"${runner[@]}" python3 -B "$bank/fragment_demo.py" build "$PUBLIC_AGENT_FIXTURES/public" --public
+"${runner[@]}" python3 -B "$bank/fragment_demo.py" build "$PUBLIC_AGENT_FIXTURES/proof"
+"${runner[@]}" python3 -B -m unittest discover -s "$src" -v
+"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 "$src/Agent.lean"
+"${runner[@]}" python3 -B "$src/experiment.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/run"
