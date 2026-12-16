@@ -6,7 +6,7 @@ writer authorized it.** A wallet using this construction must control its own
 writer and restrict its final signature to the complete pair. The current
 SPL swap cannot give the relay the same privacy.
 
-The [capture](fi-private-exchange.json) uses two disposable instances of the
+The [unsigned capture](fi-private-exchange.json) uses two disposable instances of the
 website wallet under Node. A paid 100 units of asset A from 125. B paid 250
 units of asset B from 300. Each wallet reopened its incoming payment and
 change after clearing and unlocking the vault. The experiment starts with two
@@ -55,6 +55,52 @@ Imported bundles are checked locally. Their report sets `fixture` and
 frames. The driver cannot determine the agreed price, validate private
 ownership, recover notes or establish live unspentness from it. Only use test
 data. A released proof and its public fields may be linkable.
+
+## Signed rollback and recovery in an isolated bank
+
+The [signed capture](fi-private-exchange-signed.json) is an independent run.
+It uses new proofs, commitments, blockhash and disposable signers. It requires
+the cached public images and rejects both external bundles and network mode.
+
+```sh
+uv run --offline --script scripts/fi-private-exchange.py --images "$images" --signed-local
+```
+
+All stage packets and the final pair were signed and sent to the same
+in-memory LiteSVM bank with signature checks enabled. Three fresh keys
+belong to the two independent stage writers and the final fee payer. No
+real wallet, RPC or broadcast is involved. The `authorization` records
+contain the versioned message bytes and ordered public signatures. Verify
+each Ed25519 signature against the exact bytes decoded from `messageHex`.
+
+1. The payer signed each isolated transfer and attached that writer's
+   signature from the pair. Both attempts failed signature verification.
+   The bank charged no fee and changed no tracked account.
+2. All three signers deliberately signed a pair with the first byte of the
+   second payment commitment changed by one bit. The first instruction
+   succeeded, the second failed with error 35. The driver compared complete
+   bank accounts before and after `send_transaction`. The pool including
+   its root, both stages and both writer accounts were unchanged. The
+   four marker accounts remained absent. Only the fee payer lost 15,000
+   lamports.
+3. The original signed pair then succeeded using the same stages. The payer
+   spent another 15,000 lamports. Execution used 362,838 CU in this run.
+   Both stages closed, four markers held 2,884,000 lamports and each
+   writer's balance reconciled against stage fees and permanent marker rent.
+   The pool's SOL balance was unchanged. A public asset vault was absent
+   before and after execution. No actual SPL backing was tested.
+
+The wallet harness checks each real input's amount, mint and nullifier,
+then verifies both recipients' note openings against the projected root.
+The committed bank root matched that projection. A recovered 25 A and 250 B.
+B recovered 100 A and 50 B. Totals remained 125 A and 300 B. Adding one
+unit to an output failed during wallet witness construction. This is
+a prover-side refusal. The test does not establish a general soundness
+result for conservation. An unrelated wallet opened none of the four
+frames. The process running this fixture created both wallets and knows
+their synthetic terms. This test does not demonstrate isolation from a
+host running both wallets, resistance to metadata inference, a real
+wallet signing policy, or a permissionless timeout.
 
 ## What the installed programs accepted
 
@@ -156,7 +202,7 @@ and network metadata also support inference.
    A guard instruction appended by a relay controlling ordinary writers
    can simply be omitted. Neither guard nor a core upgrade was deployed.
 5. Both routes need independent liquidity, a private invoice channel,
-   wallet authorization tests with real signatures, policy and unspent
+   production wallet authorization tests, policy and unspent
    checks, and a durable relay journal for both stages, encrypted deliveries
    and four appends. Reconcile a missing reply against finalized state and
    prove each party can spend its proceeds on restart. Never silently
