@@ -23,6 +23,24 @@ const captions: Record<string, [string, string, string]> = {
   authority: ["Delegated access", "Tab program", "M12 2 3 6v6c0 5 5 8 9 10 4-2 9-5 9-10V6Zm-4 10 3 3 5-6"],
   recursion: ["Recursive history", "Statement replay", "M21 12a9 9 0 1 1-3-7l2 2M20 2v5h-5m1 5a4 4 0 1 1-4-4"],
 };
+// Named PDF destinations survive repagination. Vite ships the edition that
+// matches this workbench. The portable HTML only links out when requested.
+const chapters: Record<string, [string, string]> = {
+  swap: ["8.4", "sec-exchange"],
+  payments: ["19", "ch-browser"],
+  market: ["8.5", "sec-batch-auction"],
+  interchain: ["20", "ch-foreign"],
+  inference: ["21", "ch-purchase"],
+  authority: ["3", "ch-bushels"],
+  recursion: ["18", "ch-recursion"],
+};
+function reading(id: string) {
+  const [section, destination] = chapters[id] ?? ["1", "ch-overview"];
+  const pdf = location.protocol === "file:"
+    ? "https://github.com/emberian/dregg-winter-workshop/blob/main/docs/manual/dregg-manual.pdf"
+    : new URL("../../../../docs/manual/dregg-manual.pdf", import.meta.url).href + "#nameddest=" + destination;
+  return '<a href="' + pdf + '" target="_blank" rel="noopener">DreggOS Manual · §' + section + ' (PDF) ↗</a>';
+}
 const tools = [
   ["Proof explorer", "/explorer/", "M10 18a8 8 0 1 0 0-16 8 8 0 1 0 0 16Zm6-2 6 6"],
   ["Ethereum costs", "/explorer/evm/", "M12 2 5 12l7 4 7-4ZM5 15l7 7 7-7"],
@@ -144,6 +162,7 @@ function drawRecord(flow: Flow, run: Run) {
     flowLinks[flow.id]!.map(
       ([title, path]) => '<a href="' + href(path) + '" target="_blank" rel="noopener">' + title + " ↗</a>",
     ).join("") +
+    reading(flow.id) +
     (current ? "<small>" + current + "</small>" : "");
   el("source-body").innerHTML =
     '<p class="source-name">' +
