@@ -21,7 +21,7 @@ def load(path):
         return json.loads(data)
 
 
-def receive(policy, edge, proof, schedule):
+def receive(policy, edge, proof, schedule, fragments=None):
     block = bytes.fromhex(policy["block"])
     bank, last, _ = footer.extract(policy["slot"], policy["version"], block, edge["footer"])
     # Construct exactly one normalized input. Never reopen the sender's path
@@ -29,7 +29,7 @@ def receive(policy, edge, proof, schedule):
     witness = {k: edge[k] for k in ("genesis", "parent_inner", "parent_raw", "signatures", "changes")}
     witness["last"] = last.hex()
     local = dict(bank=bank.hex(), routes=policy["routes"])
-    if schedule in ("fragment","frontier"):
+    if schedule in ("fragment","frontier","reuse","cached"):
         if (proof is None) != (schedule=="frontier"):
             raise ValueError("wrong mode for selected evidence")
         local["registration"] = policy["registration"]
@@ -40,6 +40,10 @@ def receive(policy, edge, proof, schedule):
         p.write_text(json.dumps(local))
         method = "replay" if proof is None else "accept"
         cmd = [HERE/"target/release/bank-xof", method, v, proof or "-", schedule, p]
+        if schedule in ("reuse","cached"):
+            if fragments is None:
+                raise ValueError("missing subtree certificate or receiver state")
+            cmd.append(fragments)
         result = json.loads(subprocess.check_output(cmd))
     return dict(result, slot=policy["slot"], block=block.hex(), bank=bank.hex(),
                 genesis=witness["genesis"], method=method)

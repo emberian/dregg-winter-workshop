@@ -70,7 +70,7 @@ pub fn frontier_xof(first: &[u8], siblings: &[[u8; 32]], out: &mut [u8; 2048]) {
 const SIDES: [&str; 2] = ["old", "new"];
 
 // Do not copy other source fields (e.g. a duplicate witness or record).
-fn manifest(edge: &Value, reg: &Value, public: bool) -> Value {
+pub fn manifest(edge: &Value, reg: &Value, public: bool) -> Value {
     let mut out = json!({});
     for field in [
         "slot",
@@ -146,6 +146,7 @@ fn prepare(
     reg: &Value,
     full: Option<&Value>,
     public: bool,
+    checked: Option<&reuse::Checked>,
 ) -> (Vec<(bool, Vec<u8>)>, Vec<View>) {
     assert_eq!(reg["version"], 1);
     assert_eq!(reg["genesis"], edge["genesis"]);
@@ -193,10 +194,18 @@ fn prepare(
                 let mut buf = vec![0; n];
                 buf[i] = b as u8;
                 a["data"] = json!(hex::encode(buf));
-                views.push(View::Body {
-                    pivot: i,
-                    same_middle: same && s == "new",
-                });
+                if a.get("imports").is_some() {
+                    assert!(!same);
+                    views.push(View::Reused {
+                        pivot: i,
+                        imports: reuse::imports(a, checked.expect("missing certificate")),
+                    });
+                } else {
+                    views.push(View::Body {
+                        pivot: i,
+                        same_middle: same && s == "new",
+                    });
+                }
             } else {
                 assert!(a.get("deployment").is_none());
                 assert!(public || bytes(&a["data"]).len() <= 128);
@@ -240,7 +249,10 @@ fn prepare(
 
 pub fn dispatch(args: &[String], v: &Value, parent: &[u8]) -> Result<(), &'static str> {
     let start = Instant::now();
-    let proving = matches!(args[1].as_str(), "export" | "public-export");
+    let proving = matches!(
+        args[1].as_str(),
+        "export" | "public-export" | "reuse-export" | "cached-export"
+    );
     let public = args[1] == "public-export" || (!proving && args[4] == "frontier");
     let policy: Value =
         serde_json::from_slice(&load(if proving { &args[3] } else { &args[5] })?).unwrap();
@@ -256,9 +268,31 @@ pub fn dispatch(args: &[String], v: &Value, parent: &[u8]) -> Result<(), &'stati
             }
         }
     }
-    let projected;
+    let batch = if args[1] == "cached-export" || (!proving && args[4] == "cached") {
+        let trusted: Value = serde_json::from_slice(&load(&args[6])?).unwrap();
+        Some(reuse::restore(&trusted))
+    } else if args[1] == "reuse-export" || (!proving && args[4] == "reuse") {
+        let dir = std::path::Path::new(&args[6]);
+        let ports: Value =
+            serde_json::from_slice(&load(dir.join("ports.json").to_str().unwrap())?).unwrap();
+        Some(reuse::verify(
+            &ports,
+            &load(dir.join("proof.bin").to_str().unwrap())?,
+        )?)
+    } else {
+        None
+    };
+    let mut projected;
     let edge = if proving {
         projected = manifest(v, reg, public);
+        if batch.is_some() {
+            reuse::collect(
+                v,
+                &mut projected,
+                &mut Default::default(),
+                &mut Default::default(),
+            );
+        }
         &projected
     } else {
         assert_eq!(args[1], if public { "replay" } else { "accept" });
@@ -276,7 +310,7 @@ pub fn dispatch(args: &[String], v: &Value, parent: &[u8]) -> Result<(), &'stati
         }
         v
     };
-    let (images, views) = prepare(edge, reg, proving.then_some(v), public);
+    let (images, views) = prepare(edge, reg, proving.then_some(v), public, batch.as_ref());
     if public {
         let child = accumulate(&images, parent.to_vec(), &views);
         if proving {
