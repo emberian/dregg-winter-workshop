@@ -19,14 +19,16 @@ if [[ -z ${EPOCH_NODE_RLIB:-} ]]; then
 else
     node_deps=$(dirname "$EPOCH_NODE_RLIB")
 fi
-rustc --edition=2021 -O -C strip=debuginfo -L dependency="$node_deps" \
-    --extern dreggference_node="$EPOCH_NODE_RLIB" "$src/driver.rs" -o "$dest/driver"
+for arm in driver quality mtp; do
+    rustc --edition=2021 -O -C strip=debuginfo -L dependency="$node_deps" \
+    --extern dreggference_node="$EPOCH_NODE_RLIB" "$src/$arm.rs" -o "$dest/$arm"
+done
 compile() {
     rustc --edition=2021 -O -C overflow-checks=yes -L dependency="$target/release/deps" \
         --extern dark_pouw="$target/release/libdark_pouw.rlib" \
         --extern bonsai_model="$target/release/libbonsai_model.rlib" "$@"
 }
-for arm in prepare epoch stock check_public; do compile "$src/$arm.rs" -o "$dest/$arm"; done
+for arm in prepare epoch stock check_public check_inventory buyer; do compile "$src/$arm.rs" -o "$dest/$arm"; done
 for arm in stock test_scan epoch; do
     compile --test "$src/$arm.rs" -o "$dest/check-$arm"
     "$dest/check-$arm"

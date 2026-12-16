@@ -64,11 +64,11 @@ fn run_worker(path: &str) {
         workers.push(Worker { weight, masks });
     }
     assert_eq!(workers.len(), 256);
-    eprintln!("worker weights+masks={resident}");
+    assert_eq!(resident, 6_599_385_088);
     output.write_all(b"WORKER27").unwrap();
     output.flush().unwrap();
     let mut count = 0;
-    let mut elapsed = 0.;
+
     loop {
         let mut h = [0; 4];
         if input.read(&mut h[..1]).unwrap() == 0 {
@@ -90,8 +90,7 @@ fn run_worker(path: &str) {
                 .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
                 .collect(),
         };
-        let (r, dt) = timed(|| w.respond(id, &q));
-        elapsed += dt;
+        let r = w.respond(id, &q);
         count += 1;
         for v in r.b_star {
             output.write_all(&v.to_le_bytes()).unwrap();
@@ -99,13 +98,13 @@ fn run_worker(path: &str) {
         output.flush().unwrap();
     }
     assert_eq!(count, 256 * (5 + 1) + 1);
-    eprintln!("worker calls={count} scan+add={elapsed:.4}");
 }
-use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout};
 struct Remote {
     tx: BufWriter<ChildStdin>,
     rx: BufReader<ChildStdout>,
     sent: usize,
+    calls: usize,
     received: usize,
 }
 impl Remote {
@@ -126,6 +125,7 @@ impl Remote {
         let mut bytes = vec![0; 8 * n * q.active_rows];
         self.rx.read_exact(&mut bytes).unwrap();
         self.received += bytes.len();
+        self.calls += 1;
         BsgsSubringResponse {
             row_offset: q.row_offset,
             active_rows: q.active_rows,
@@ -157,80 +157,23 @@ fn load(i: usize, tx: &mut impl Write) -> (BsgsSketchRecord, usize) {
         .unwrap();
     (r, sent)
 }
-// Construct the worker namespace in the trusted launcher before exec.
-// In particular, never bind the buyer's job directory. Bubblewrap closes
-// unrelated inherited descriptors. No network or host PID namespace.
-fn isolated_worker(model: &str, mode: &str) -> std::process::Child {
-    Command::new("bwrap")
-        .args([
-            "--unshare-all",
-            "--new-session",
-            "--die-with-parent",
-            "--clearenv",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--proc",
-            "/proc",
-            "--ro-bind",
-        ])
-        .arg(std::env::current_exe().unwrap())
-        .args(["/epoch", "--ro-bind"])
-        .arg(std::fs::canonicalize(model).unwrap())
-        .args(["/model", "--ro-bind"])
-        .arg(std::fs::canonicalize("index").unwrap())
-        .args([
-            "/index",
-            "--chdir",
-            "/",
-            "--remount-ro",
-            "/",
-            "/epoch",
-            "/model",
-            mode,
-        ])
-        .arg(std::env::current_dir().unwrap())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("launch isolated epoch worker")
-}
-
+mod sandbox;
+use sandbox::isolated_worker;
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    if args.get(2).is_some_and(|s| s == "worker" || s == "probe") {
-        let host = std::path::Path::new(&args[3]);
-        assert!(host.is_absolute());
-        for name in (0..256)
-            .map(|i| format!("layer-{i}"))
-            .chain(["private-0".into(), "private-1".into()])
-        {
-            let denied = File::open(host.join(name)).unwrap_err().kind();
-            assert!(matches!(
-                denied,
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ));
-        }
-        File::open("index").unwrap();
-        File::open(&args[1]).unwrap();
-        eprintln!("worker namespace denied 258 private paths");
-        if args[2] == "probe" {
-            return;
-        }
-        return run_worker(&args[1]);
-    }
-    if args.get(2).is_some_and(|s| s == "test-namespace") {
-        assert!(isolated_worker(&args[1], "probe").wait().unwrap().success());
+    if sandbox::preflight(&args) {
         return;
+    }
+    if args.get(2).is_some_and(|s| s == "worker") {
+        assert_eq!(args.len(), 3);
+        return run_worker(&args[1]);
     }
     let mut child = isolated_worker(&args[1], "worker");
     let mut remote = Remote {
         tx: BufWriter::new(child.stdin.take().unwrap()),
         rx: BufReader::new(child.stdout.take().unwrap()),
         sent: 0,
+        calls: 0,
         received: 0,
     };
     let mut file = File::open(&args[1]).unwrap();
@@ -240,6 +183,7 @@ fn main() {
     let mut records = vec![];
     let mut scales = vec![];
     let mut mask_bytes = 0;
+    let mut weight_bytes = 0;
     let mut weight_time = 0.;
     let mut reload_time = 0.;
     let mut input_count = [0usize; 2];
@@ -253,6 +197,7 @@ fn main() {
         assert_eq!((w.k, w.n), (lp.k, lp.n_cols));
         assert!(lp.col_l1_max * 511 <= lp.msg_abs_max as u64);
         input_count[i / 128] += w.k;
+        weight_bytes += w.k * w.n / 4 + w.k / 128 * w.n + 4 * w.n;
         records.push(r);
         scales.push(w.scales);
         if i % 32 == 31 {
@@ -281,6 +226,7 @@ fn main() {
         );
     }
     assert_eq!(mask_bytes, 311_992_320);
+    eprintln!("worker weights+masks={}", weight_bytes + mask_bytes);
     let start = Instant::now();
     let sessions: [_; 2] = std::array::from_fn(|id| {
         let seed = std::fs::read(format!("private-{id}")).unwrap();
@@ -388,6 +334,8 @@ fn main() {
         "actual ciphertext pipe incl control and fault tx={} rx={}",
         remote.sent, remote.received
     );
+    assert_eq!(remote.calls, 1537);
+    eprintln!("buyer completed worker calls={}", remote.calls);
     drop(remote);
     assert!(child.wait().unwrap().success());
     eprintln!("PASS rejected slot reuse and wrong epoch on last down projection, sketch retired");

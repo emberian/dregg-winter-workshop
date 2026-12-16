@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A fresh private directory per experiment. The only outputs safe to share are the logs.
+# A fresh private directory per experiment. Treat raw logs as buyer-local.
 set -euo pipefail
 umask 077
 ulimit -c 0
@@ -8,7 +8,7 @@ bin=$(realpath "${1:?binary directory}")
 model=$(realpath "${2:?path to the 27B MTP GGUF}")
 dir=${3:?new private output directory}
 arm=${4:-epoch}
-case $arm in epoch|r1|stock) ;; *) exit 2 ;; esac
+case $arm in epoch|r1|stock|buyer|mixer) ;; *) exit 2 ;; esac
 mkdir -m 700 "$dir"
 cd "$dir"
 pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
@@ -22,6 +22,7 @@ if [[ $arm == epoch ]]; then
 fi
 /usr/bin/time -v "$bin/driver" "$model" france 5 >ref.log 2>&1
 args=()
+helper=$arm
 if [[ $arm == epoch ]]; then
     /usr/bin/time -v "$bin/prepare" "$model" >prepare.log 2>&1
     # Detect unintended changes within this private run directory. The
@@ -29,13 +30,19 @@ if [[ $arm == epoch ]]; then
     sha256sum index private-{0,1} layer-{0..255} >inventory.sha256
     sha256sum --status --check --strict inventory.sha256
     [[ $(sha256sum "$model" | cut -d' ' -f1) == "$pin" ]]
-else
+elif [[ $arm == mixer ]]; then
+    helper=buyer
+    args+=(mixer)
+elif [[ $arm != buyer ]]; then
     args+=(9)
 fi
-AUDIT=1 /usr/bin/time -v "$bin/driver" "$model" france 5 "$bin/$arm" "${args[@]}" >"$arm.log" 2>&1
+AUDIT=1 /usr/bin/time -v "$bin/driver" "$model" france 5 "$bin/$helper" "${args[@]}" >"$arm.log" 2>&1
 grep -E '^(completed|generation|transcript|PASS)' "$arm.log"
 grep -q '^completed calls=1280 rows=9$' "$arm.log"
 cmp <(grep '^transcript ' ref.log) <(grep '^transcript ' "$arm.log")
+if [[ $arm == epoch ]]; then
+    "$bin/check_inventory" >inventory-check.log
+fi
 if [[ $arm == epoch && ${GPU_REBUILD:-0} == 1 ]]; then
     /usr/bin/time -v "$bin/rebuild" "$model" >gpu-full.log 2>&1
     if [[ -n ${RETAIN_DOWN:-} ]]; then
