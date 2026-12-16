@@ -74,6 +74,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub mod colshard;
+mod adjoint_tiles;
+mod compile_fast;
+pub mod epoch_batch;
+mod epoch_check;
+pub use epoch_check::{BsgsCheckKey, BsgsCheckTable};
+mod epoch_client;
+pub use epoch_client::BsgsEpochClient;
 pub mod sketch_io;
 pub mod cpp_header;
 pub mod ntt_q_simd;
@@ -6395,7 +6402,6 @@ impl PackedStreamServerLayer {
                 || packed_rows != 1
                 || block_cols != params.n
                 || tau_probes != 2
-                || w.n > 16 * params.n
             {
                 return Err(StreamError::Params);
             }
@@ -6421,12 +6427,12 @@ impl PackedStreamServerLayer {
             // Hash the immutable weight and scan the probes while the
             // trusted device computes the contraction. Join before publication.
             let binding = if crate::par::num_threads() <= 1 {
-                accel.contract(params, seed, layer, w, &probes, &mut output)?;
+                adjoint_tiles::contract(accel, params, seed, layer, w, &probes, &mut output)?;
                 bind()
             } else {
                 std::thread::scope(|scope| {
                     let cpu_work = scope.spawn(bind);
-                    accel.contract(params, seed, layer, w, &probes, &mut output)?;
+                    adjoint_tiles::contract(accel, params, seed, layer, w, &probes, &mut output)?;
                     cpu_work.join().map_err(|_| StreamError::Weight)
                 })?
             };
@@ -8340,6 +8346,9 @@ impl BsgsSubringBatchQuery {
 /// Client-private pending state for one [`BsgsSubringBatchQuery`] (consumed once by
 /// [`BsgsSubringSession::verify_and_decrypt_slice`]).
 pub struct BsgsSubringPending {
+    // A response under a different KSK may satisfy its own public equation
+    // while decrypting the original query incorrectly.
+    session_id: Arc<()>,
     layer: u64,
     row_offset: usize,
     active_rows: usize,
@@ -8447,6 +8456,8 @@ fn secret_pair_trivially_related(a: &[i8], b: &[i8], g_gen: usize, d_feat: usize
 /// Client session for `BSGS-Epoch-StreamReinsPIRe` with three independent full-ring secrets
 /// `s, u, v <- CBD(8)^n` (`s -> u -> v`, zero circular/KDRLWE assumption).
 pub struct BsgsSubringSession {
+    session_id: Arc<()>,
+    crs: Digest,
     config: BsgsSubringConfig,
     noise_seed: Digest,
     s: Vec<i8>,
@@ -8494,7 +8505,9 @@ impl BsgsSubringSession {
         Self::from_secrets(config, crs, noise_seed, s, u, v)
     }
 
-    /// Construct from explicit secrets `s, u, v`. Enforces full-ring support (rejecting any
+    /// Construct from explicit secrets `s, u, v`. Restoring identical secrets and noise
+    /// starts a fresh in-memory slot ledger. Never do that after use without a separate
+    /// durable allocation mechanism preventing repeat queries. Enforces full-ring support (rejecting any
     /// subring secret in `L = F_q[U]/(U^T + 1)` with `StreamError::SecretReuse`) and acyclicity.
     pub fn from_secrets(
         config: &BsgsSubringConfig,
@@ -8584,6 +8597,8 @@ impl BsgsSubringSession {
         crate::c127_ctct_lora::zeroize_slice(&mut u_q, 0u64);
 
         Ok(Self {
+            session_id: Arc::new(()),
+            crs: *crs,
             config: *config,
             noise_seed,
             s,
@@ -8607,16 +8622,22 @@ impl BsgsSubringSession {
         self.sk_reads.load(Ordering::SeqCst)
     }
 
+    fn query_noise(&self, layer: u64, slot: usize) -> FieldStream {
+        bsgs_noise_stream(&self.noise_seed, b"bsgs-query-noise", layer, slot as u64)
+    }
+
     fn query_slice_inner<T: QueryActScalar>(
         &self,
         lp: &BsgsSubringLayerParams,
         x: &[T],
         row_offset: usize,
         active_rows: usize,
+        inputs: Option<(&[u64], usize)>,
     ) -> Result<(BsgsSubringBatchQuery, BsgsSubringPending), StreamError> {
         lp.check_ranges()?;
         let t_slots = self.config.t_slots();
         if lp.config != self.config
+            || lp.seed != self.crs
             || active_rows == 0
             || row_offset >= t_slots
             || active_rows > t_slots - row_offset
@@ -8637,32 +8658,27 @@ impl BsgsSubringSession {
             }
         }
 
-        let ntt = NttQ::for_degree(self.config.n);
         let eta = self.config.cbd_eta();
         let d_feat = self.config.d_feat;
 
-        let mut s_hat = Zeroizing::new(self.s.iter().map(|&c| res_small(c as i64)).collect::<Vec<u64>>());
-        ntt.fwd(&mut s_hat);
-        let mut s_shoup = ntt_q_simd::ShoupPoly::from_canonical(&s_hat);
         let mut b_packed = vec![0i64; active_rows * lp.k];
         let mut noise_buf = Zeroizing::new(vec![0i64; d_feat]);
-        let mut row_streams: Vec<FieldStream> = (row_offset..row_offset + active_rows)
-            .map(|t| bsgs_noise_stream(&self.noise_seed, b"bsgs-query-noise", lp.layer, t as u64))
+        let ready = inputs.map_or(0, |(_, rows)| rows);
+        let mut row_streams: Vec<_> = (row_offset..row_offset + active_rows)
+            .map(|t| (t >= ready).then(|| self.query_noise(lp.layer, t)))
             .collect();
 
-        for b in 0..lp.k_tiles {
-            let mut sa = Zeroizing::new(expand_bsgs_a_block(&lp.seed, &self.config, lp.layer, b));
-            ntt.fwd(&mut sa);
-            ntt_q_simd::pointwise_mul_shoup_lazy_inplace(&mut sa, &s_shoup.w, &s_shoup.ws62);
-            ntt.inv(&mut sa);
-
+        let mut encrypt = |b: usize, sa: &[u64]| {
             let k0 = b * d_feat;
             let rem = d_feat.min(lp.k - k0);
             for dr in 0..active_rows {
                 let t = row_offset + dr;
-                let st = &mut row_streams[dr];
-                for nv in &mut noise_buf[..rem] {
-                    *nv = cbd_with_eta(st, eta);
+                if let Some(st) = &mut row_streams[dr] {
+                    for nv in &mut noise_buf[..rem] {
+                        *nv = cbd_with_eta(st, eta);
+                    }
+                } else {
+                    noise_buf[..rem].fill(0);
                 }
                 let slot_base = t * d_feat;
                 T::encrypt_slot_center(
@@ -8673,8 +8689,15 @@ impl BsgsSubringSession {
                     &mut b_packed[dr * lp.k + k0..dr * lp.k + k0 + rem],
                 );
             }
+        };
+        if let Some((inputs, _)) = inputs {
+            for (b, sa) in inputs.chunks_exact(self.config.n).enumerate() {
+                encrypt(b, sa);
+            }
+        } else {
+            epoch_client::products(&self.s, lp.k_tiles,
+                |b| expand_bsgs_a_block(&lp.seed, &self.config, lp.layer, b), encrypt);
         }
-        s_shoup.zeroize();
 
         let query = BsgsSubringBatchQuery {
             layer: lp.layer,
@@ -8684,6 +8707,7 @@ impl BsgsSubringSession {
             b_packed: b_packed.clone(),
         };
         let pending = BsgsSubringPending {
+            session_id: Arc::clone(&self.session_id),
             layer: lp.layer,
             row_offset,
             active_rows,
@@ -8703,7 +8727,7 @@ impl BsgsSubringSession {
         active_rows: usize,
     ) -> Result<(BsgsSubringBatchQuery, BsgsSubringPending), StreamError> {
         lp.check_window_i8(x)?;
-        self.query_slice_inner(lp, x, row_offset, active_rows)
+        self.query_slice_inner(lp, x, row_offset, active_rows, None)
     }
 
     /// Encrypt `active_rows` (`i16`) into subring time slots `[row_offset .. row_offset + active_rows)`.
@@ -8715,7 +8739,7 @@ impl BsgsSubringSession {
         active_rows: usize,
     ) -> Result<(BsgsSubringBatchQuery, BsgsSubringPending), StreamError> {
         lp.check_window_i16(x)?;
-        self.query_slice_inner(lp, x, row_offset, active_rows)
+        self.query_slice_inner(lp, x, row_offset, active_rows, None)
     }
 
     /// Verify `resp` strictly BEFORE reading destination secret `v` (`sk_reads == 0` on shape,
@@ -8728,8 +8752,25 @@ impl BsgsSubringSession {
         mask: &BsgsPublicMask,
         sketch: &BsgsSubringSketch,
     ) -> Result<Vec<i64>, StreamReject> {
-        if lp.check_ranges().is_err()
+        lp.check_ranges().map_err(|_| StreamReject::Shape)?;
+        epoch_client::check_mask(lp, mask)?;
+        self.check_reply(&pending, lp, resp, sketch)?;
+        let mut out = vec![0; resp.b_star.len()];
+        self.phase_products(mask, |ob, phase| {
+            epoch_client::round_block(lp, resp, ob, phase, &mut out);
+        });
+        Ok(out)
+    }
+
+    fn check_reply_shape(
+        &self,
+        pending: &BsgsSubringPending,
+        lp: &BsgsSubringLayerParams,
+        resp: &BsgsSubringResponse,
+    ) -> Result<(), StreamReject> {
+        if !Arc::ptr_eq(&self.session_id, &pending.session_id)
             || lp.config != self.config
+            || lp.seed != self.crs
             || pending.layer != lp.layer
             || pending.k != lp.k
             || pending.context != lp.query_context()
@@ -8744,11 +8785,17 @@ impl BsgsSubringSession {
         {
             return Err(StreamReject::Shape);
         }
-        if !mask.is_canonical(self.config.n, lp.out_blocks)
-            || mask.digest(&self.config, &lp.seed, lp.layer, &lp.w_digest) != lp.mask_digest
-        {
-            return Err(StreamReject::MaskPublic);
-        }
+        Ok(())
+    }
+
+    fn check_reply(
+        &self,
+        pending: &BsgsSubringPending,
+        lp: &BsgsSubringLayerParams,
+        resp: &BsgsSubringResponse,
+        sketch: &BsgsSubringSketch,
+    ) -> Result<(), StreamReject> {
+        self.check_reply_shape(pending, lp, resp)?;
         if !sketch.verify_slice(
             lp,
             pending.row_offset,
@@ -8759,50 +8806,12 @@ impl BsgsSubringSession {
         ) {
             return Err(StreamReject::Direct);
         }
-        Ok(self.decrypt_verified_slice(lp, &resp.b_star, mask, pending.row_offset, pending.active_rows))
+        Ok(())
     }
 
-    fn decrypt_verified_slice(
-        &self,
-        lp: &BsgsSubringLayerParams,
-        b_star: &[u64],
-        mask: &BsgsPublicMask,
-        row_offset: usize,
-        active_rows: usize,
-    ) -> Vec<i64> {
+    fn phase_products(&self, mask: &BsgsPublicMask, visit: impl FnMut(usize, &[u64])) {
         self.sk_reads.fetch_add(1, Ordering::SeqCst);
-        let n = self.config.n;
-        let d_feat = self.config.d_feat;
-        let ntt = NttQ::for_degree(n);
-
-        let mut v_hat = Zeroizing::new(self.v.iter().map(|&c| res_small(c as i64)).collect::<Vec<u64>>());
-        ntt.fwd(&mut v_hat);
-        let mut v_shoup = ntt_q_simd::ShoupPoly::from_canonical(&v_hat);
-
-        let mut out = vec![0i64; active_rows * lp.n_cols];
-        let mut phase = Zeroizing::new(vec![0u64; n]);
-        for ob in 0..lp.out_blocks {
-            phase.copy_from_slice(&mask.a_pub[ob]);
-            ntt.fwd(&mut phase);
-            ntt_q_simd::pointwise_mul_shoup_lazy_inplace(&mut phase, &v_shoup.w, &v_shoup.ws62);
-            ntt.inv(&mut phase);
-
-            let c0 = ob * d_feat;
-            let rem = d_feat.min(lp.n_cols - c0);
-            for dr in 0..active_rows {
-                let t = row_offset + dr;
-                let slot_lo = t * d_feat;
-                let row_off = dr * lp.n_cols + c0;
-                ntt_q_simd::decrypt_round_shift(
-                    &phase[slot_lo..slot_lo + rem],
-                    &b_star[row_off..row_off + rem],
-                    lp.delta_bits,
-                    &mut out[row_off..row_off + rem],
-                );
-            }
-        }
-        v_shoup.zeroize();
-        out
+        epoch_client::products(&self.v, mask.a_pub.len(), |i| mask.a_pub[i].clone(), visit);
     }
 }
 
@@ -8908,49 +8917,23 @@ impl BsgsSubringEngine {
         layer: u64,
         w: &IntWeight,
     ) -> Result<(Vec<BsgsCompiledBlock>, BsgsPublicMask), StreamError> {
+        if w.k == 0 || w.n == 0 || w.k.checked_mul(w.n) != Some(w.w.len()) {
+            return Err(StreamError::Shape);
+        }
         let cfg = &self.config;
         let n = cfg.n;
         let two_n = 2 * n;
         let d_feat = cfg.d_feat;
-        let k_tiles = w.k.div_ceil(d_feat);
         let out_blocks = w.n.div_ceil(d_feat);
         let d_inv = powq(d_feat as u64, Q_STREAM - 2);
 
-        let a_in_hat: Vec<ntt_q_simd::ShoupPoly> = par_map(k_tiles, |b| {
-            let mut a = expand_bsgs_a_block(seed, cfg, layer, b);
-            self.ntt.fwd(&mut a);
-            ntt_q_simd::ShoupPoly::from_canonical(&a)
-        });
+        let inputs = compile_fast::Inputs::new(&self.ntt, cfg, seed, layer, w);
 
         let blocks: Vec<BsgsCompiledBlock> = par_map(out_blocks, |ob| {
             let c0 = ob * d_feat;
             let rem_cols = d_feat.min(w.n - c0);
 
-            // 1. Compute `F_hat[j_loc] = sum_b a_b_hat * NTT(w~_{b, c0 + j_loc})` directly in NTT slots.
-            let mut f_hat = vec![vec![0u64; n]; rem_cols];
-            let mut w_poly = vec![0u64; n];
-            for j_loc in 0..rem_cols {
-                let col = c0 + j_loc;
-                let acc = &mut f_hat[j_loc];
-                for b in 0..k_tiles {
-                    w_poly.fill(0);
-                    let k_base = b * d_feat;
-                    let rem_k = d_feat.min(w.k - k_base);
-                    for i in 0..rem_k {
-                        let wv = w.w[(k_base + i) * w.n + col] as i64;
-                        if i == 0 {
-                            w_poly[0] = res_small(wv);
-                        } else {
-                            w_poly[n - i] = res_small(-wv);
-                        }
-                    }
-                    self.ntt.fwd(&mut w_poly);
-                    ntt_q_simd::pointwise_mul_shoup_acc_lazy(acc, &w_poly, &a_in_hat[b].w, &a_in_hat[b].ws62);
-                }
-                for v in acc.iter_mut() {
-                    *v = red_q(*v);
-                }
-            }
+            let f_hat = inputs.spectra(&self.ntt, w, c0, d_feat);
 
             // 2. Acyclic `B1 x B2` BSGS decomposition:
             //    `T_{p, r} = sigma^r(V_{B1*p + r}) = d_feat^{-1} sum_j sigma^{-B1*p}(X^j) * sigma^r(F_j)`.
@@ -9050,88 +9033,7 @@ impl BsgsSubringEngine {
         n_cols: usize,
         ksk: &BsgsSubringKskUpload,
     ) -> Result<BsgsPrestagedMasks, StreamError> {
-        let cfg = &self.config;
-        if !ksk.is_canonical(cfg) || blocks.len() != n_cols.div_ceil(cfg.d_feat) {
-            return Err(StreamError::Shape);
-        }
-        let n = cfg.n;
-        let k1_hat: Vec<Vec<ntt_q_simd::ShoupPoly>> = ksk
-            .b1
-            .iter()
-            .map(|key| {
-                key.iter()
-                    .map(|p| {
-                        let mut v = p.clone();
-                        self.ntt.fwd(&mut v);
-                        ntt_q_simd::ShoupPoly::from_canonical(&v)
-                    })
-                    .collect()
-            })
-            .collect();
-        let k2_hat: Vec<Vec<ntt_q_simd::ShoupPoly>> = ksk
-            .b2
-            .iter()
-            .map(|key| {
-                key.iter()
-                    .map(|p| {
-                        let mut v = p.clone();
-                        self.ntt.fwd(&mut v);
-                        ntt_q_simd::ShoupPoly::from_canonical(&v)
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let m_blocks: Vec<Vec<u64>> = par_map(blocks.len(), |ob| {
-            let blk = &blocks[ob];
-            let mut m_hat = vec![0u64; n];
-            let mut mp_hat = vec![0u64; n];
-            let mut dig_hat = vec![0u64; n];
-            for p in 0..cfg.b2 {
-                mp_hat.fill(0);
-                for r in 0..cfg.b1 {
-                    let pr_base = (p * cfg.b1 + r) * cfg.ell * n;
-                    for l in 0..cfg.ell {
-                        let d_sl = &blk.d1[pr_base + l * n..pr_base + (l + 1) * n];
-                        for c in 0..n {
-                            dig_hat[c] = res_small(d_sl[c] as i64);
-                        }
-                        self.ntt.fwd(&mut dig_hat);
-                        let kb = &k1_hat[r][l];
-                        ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut mp_hat, &dig_hat, &kb.w, &kb.ws62);
-                    }
-                }
-                for v in &mut mp_hat {
-                    *v = red_q(*v);
-                }
-                let perm_p = &self.perm_giant[p];
-                for s in 0..n {
-                    m_hat[s] = addq(m_hat[s], mp_hat[perm_p[s]]);
-                }
-                let p_base = p * cfg.ell * n;
-                for l in 0..cfg.ell {
-                    let d_sl = &blk.d2[p_base + l * n..p_base + (l + 1) * n];
-                    for c in 0..n {
-                        dig_hat[c] = res_small(d_sl[c] as i64);
-                    }
-                    self.ntt.fwd(&mut dig_hat);
-                    let kb = &k2_hat[p][l];
-                    ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut m_hat, &dig_hat, &kb.w, &kb.ws62);
-                }
-                for v in &mut m_hat {
-                    *v = red_q(*v);
-                }
-            }
-            self.ntt.inv(&mut m_hat);
-            m_hat
-        });
-
-        Ok(BsgsPrestagedMasks {
-            d_feat: cfg.d_feat,
-            t_slots: cfg.t_slots(),
-            n_cols,
-            m_blocks,
-        })
+        epoch_batch::prestage_single(self, blocks, n_cols, ksk)
     }
 
     /// Exact slot-domain transpose computing **ONLY row-0 adjoint** `c0 = (H'_0)^T rho`
@@ -9158,85 +9060,85 @@ impl BsgsSubringEngine {
         let num_polys = cfg.num_ksk_polys();
         let (ni, nis) = self.ntt.simd.n_inv;
 
-        let blk_contribs: Vec<Vec<Vec<Vec<u64>>>> = par_map(blocks.len(), |ob| {
-            let blk = &blocks[ob];
-            let c0 = ob * d_feat;
-            let rem = d_feat.min(n_cols - c0);
-
-            // w_hat[pt][s] = ((NTT^{-1})^T (rho_blk))[s] = n^{-1} * NTT(rho_blk)[n - 1 - s].
-            let mut w_hat = vec![vec![0u64; n]; tau_probes];
-            let mut rho_blk = vec![0u64; n];
-            for pt in 0..tau_probes {
-                rho_blk.fill(0);
-                rho_blk[..rem].copy_from_slice(&probes[pt][c0..c0 + rem]);
-                self.ntt.fwd(&mut rho_blk);
-                for s in 0..n {
-                    w_hat[pt][s] = ntt_q_simd::mul_shoup62_q(rho_blk[n - 1 - s], ni, nis);
-                }
-            }
-
+        // Bound partial sums by the worker count. A 34,816-column gate/up
+        // projection has 1,088 blocks and each accumulator takes 5.06 MiB at Everyday80.
+        // Keep one zero range for the empty projection.
+        let ranges = crate::par::num_threads().min(blocks.len()).max(1);
+        let partials = par_map(ranges, |range| {
             let mut c_hat = vec![vec![vec![0u64; n]; num_polys]; tau_probes];
             let mut dig_hat = vec![0u64; n];
-            let mut w_inv_p = vec![0u64; n];
+            let mut rho_blk = Zeroizing::new(vec![0u64; n]);
+            let mut w_hat = Zeroizing::new(vec![ntt_q_simd::ShoupPoly {
+                w: vec![0u64; n], ws62: vec![0u64; n],
+            }; tau_probes]);
+            let mut w_inv = Zeroizing::new(w_hat.to_vec());
+            let (base, extra) = (blocks.len() / ranges, blocks.len() % ranges);
+            let lo = range * base + range.min(extra);
+            let hi = lo + base + usize::from(range < extra);
+            for ob in lo..hi {
+                let blk = &blocks[ob];
+                let c0 = ob * d_feat;
+                let rem = d_feat.min(n_cols - c0);
 
-            for p in 0..cfg.b2 {
-                let perm_p = &self.perm_giant[p];
-                // Stage 1: accumulate `w_hat[pt][s] * D1_hat[p,r,l][perm_p[s]]` into slot `perm_p[s]`.
-                // Pre-scatter `w_inv_p[perm_p[s]] = w_hat[pt][s]` per probe so the inner loop is contiguous.
-                for r in 0..cfg.b1 {
-                    let pr_base = (p * cfg.b1 + r) * cfg.ell * n;
-                    let pidx_base = r * cfg.ell;
-                    for l in 0..cfg.ell {
-                        let d_sl = &blk.d1[pr_base + l * n..pr_base + (l + 1) * n];
+                // (NTT^{-1})^T rho = n^{-1} * reverse(NTT(rho)). Precompute the
+                // Shoup factors for the probes once each, rather than for every digit.
+                for pt in 0..tau_probes {
+                    rho_blk.fill(0);
+                    rho_blk[..rem].copy_from_slice(&probes[pt][c0..c0 + rem]);
+                    self.ntt.fwd(&mut rho_blk);
+                    let wh = &mut w_hat[pt];
+                    for s in 0..n {
+                        let v = ntt_q_simd::mul_shoup62_q(rho_blk[n - 1 - s], ni, nis);
+                        (wh.w[s], wh.ws62[s]) = ntt_q_simd::shoup62_q(v);
+                    }
+                }
+
+                // Each MAC reduces modulo 2q, so range length does not affect the
+                // bound. Canonicalize once before merging independent partials.
+                let mut accumulate = |digits: &[i8], first: usize, factors: &[ntt_q_simd::ShoupPoly]| {
+                    for (l, digit) in digits.chunks_exact(n).enumerate() {
                         for c in 0..n {
-                            dig_hat[c] = res_small(d_sl[c] as i64);
+                            dig_hat[c] = res_small(digit[c] as i64);
                         }
                         self.ntt.fwd(&mut dig_hat);
-                        let dig_sh = ntt_q_simd::ShoupPoly::from_canonical(&dig_hat);
-                        for pt in 0..tau_probes {
-                            for s in 0..n {
-                                w_inv_p[perm_p[s]] = w_hat[pt][s];
-                            }
-                            let dst = &mut c_hat[pt][pidx_base + l];
-                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(dst, &w_inv_p, &dig_sh.w, &dig_sh.ws62);
+                        for (dst, f) in c_hat.iter_mut().zip(factors) {
+                            ntt_q_simd::pointwise_mul_shoup_acc_lazy(&mut dst[first + l], &dig_hat, &f.w, &f.ws62);
                         }
                     }
-                }
-                // Stage 2: accumulate `w_hat[pt][s] * D2_hat[p,l][s]` into slot `s`.
-                let p_base = p * cfg.ell * n;
-                let pidx2_base = (cfg.b1 + p) * cfg.ell;
-                for l in 0..cfg.ell {
-                    let d_sl = &blk.d2[p_base + l * n..p_base + (l + 1) * n];
-                    for c in 0..n {
-                        dig_hat[c] = res_small(d_sl[c] as i64);
+                };
+                let span = cfg.ell * n;
+                for p in 0..cfg.b2 {
+                    // Stage 1: scatter each probe by the giant permutation once,
+                    // shared by all baby steps and all digits in this giant step.
+                    for (src, dst) in w_hat.iter().zip(w_inv.iter_mut()) {
+                        for (s, &slot) in self.perm_giant[p].iter().enumerate() {
+                            dst.w[slot] = src.w[s];
+                            dst.ws62[slot] = src.ws62[s];
+                        }
                     }
-                    self.ntt.fwd(&mut dig_hat);
-                    let dig_sh = ntt_q_simd::ShoupPoly::from_canonical(&dig_hat);
-                    for pt in 0..tau_probes {
-                        let dst = &mut c_hat[pt][pidx2_base + l];
-                        ntt_q_simd::pointwise_mul_shoup_acc_lazy(dst, &w_hat[pt], &dig_sh.w, &dig_sh.ws62);
+                    for r in 0..cfg.b1 {
+                        let base = (p * cfg.b1 + r) * span;
+                        accumulate(&blk.d1[base..base + span], r * cfg.ell, &w_inv);
                     }
+                    // Stage 2: no permutation.
+                    accumulate(&blk.d2[p * span..(p + 1) * span], (cfg.b1 + p) * cfg.ell, &w_hat);
                 }
             }
-            for pt in 0..tau_probes {
-                for poly in &mut c_hat[pt] {
-                    for v in poly.iter_mut() {
-                        *v = red_q(*v);
-                    }
-                }
+            for v in c_hat.iter_mut().flatten().flatten() {
+                *v = red_q(*v);
             }
             c_hat
         });
 
-        let mut c0 = vec![vec![vec![0u64; n]; num_polys]; tau_probes];
-        for blk_c in blk_contribs {
-            for pt in 0..tau_probes {
-                for pidx in 0..num_polys {
-                    for s in 0..n {
-                        c0[pt][pidx][s] = addq(c0[pt][pidx][s], blk_c[pt][pidx][s]);
-                    }
+        let mut partials = partials.into_iter();
+        let mut c0 = partials.next().expect("at least one adjoint range");
+        for mut partial in partials {
+            for (dst, src) in c0.iter_mut().flatten().zip(partial.iter().flatten()) {
+                for (v, &x) in dst.iter_mut().zip(src) {
+                    *v = addq(*v, x);
                 }
             }
+            partial.zeroize();
         }
         // Convert slot-domain adjoint weights on `NTT(ksk)` back to coefficient-domain weights on `ksk`.
         for pt in 0..tau_probes {
@@ -9272,6 +9174,7 @@ impl BsgsSubringEngine {
 /// Server-side compiled layer for `BSGS-Epoch-StreamReinsPIRe`.
 pub struct BsgsSubringServerLayer {
     pub public: BsgsSubringLayerParams,
+    setup_digest: Digest,
     engine: BsgsSubringEngine,
     blocks: Vec<BsgsCompiledBlock>,
 }
@@ -9289,7 +9192,7 @@ impl BsgsSubringServerLayer {
         let w_digest = weight_digest_i8(&w.w, w.k, w.n);
         let mask_digest = mask.digest(config, seed, layer, &w_digest);
         let public = BsgsSubringLayerParams::derive(config, seed, layer, w, mask_digest)?;
-        Ok((Self { public, engine, blocks }, mask))
+        Ok((Self { setup_digest: public.digest(), public, engine, blocks }, mask))
     }
 
     /// Setup layer and immediately build its constant-time 3-probe shift-equivariant [`BsgsSubringSketch`].
@@ -9343,7 +9246,11 @@ impl BsgsSubringServerLayer {
         prestaged: &BsgsPrestagedMasks,
     ) -> Result<(BsgsSubringResponse, Vec<u64>), StreamError> {
         let cfg = &self.public.config;
-        if query.layer != self.public.layer
+        if self.public.digest() != self.setup_digest
+            || w.k.checked_mul(w.n) != Some(w.w.len())
+            || prestaged.m_blocks.len() != self.public.out_blocks
+            || prestaged.m_blocks.iter().any(|poly| poly.len() != cfg.n)
+            || query.layer != self.public.layer
             || query.k != self.public.k
             || query.active_rows == 0
             || query.row_offset >= cfg.t_slots()
@@ -9369,6 +9276,9 @@ impl BsgsSubringServerLayer {
                 let ob = j / d_feat;
                 let j_loc = j % d_feat;
                 let m_val = prestaged.m_blocks[ob][t * d_feat + j_loc];
+                if m_val >= Q_STREAM {
+                    return Err(StreamError::Shape);
+                }
                 b_star[row_off + j] = addq(y_q, m_val);
             }
         }
@@ -9390,9 +9300,11 @@ impl BsgsSubringServerLayer {
         entropy: &SeedSource,
         tau_probes: usize,
     ) -> Result<BsgsSubringSketch, StreamError> {
-        if weight_digest_i8(&w.w, w.k, w.n) != self.public.w_digest
+        if self.public.digest() != self.setup_digest
             || w.k != self.public.k
             || w.n != self.public.n_cols
+            || w.k.checked_mul(w.n) != Some(w.w.len())
+            || weight_digest_i8(&w.w, w.k, w.n) != self.public.w_digest
             || !(BSGS_MIN_SKETCH_TAU..=64).contains(&tau_probes)
         {
             return Err(StreamError::Weight);
@@ -9419,9 +9331,11 @@ impl BsgsSubringServerLayer {
         w: &IntWeight,
         rho: Vec<Vec<u64>>,
     ) -> Result<BsgsSubringSketch, StreamError> {
-        if weight_digest_i8(&w.w, w.k, w.n) != self.public.w_digest
+        if self.public.digest() != self.setup_digest
             || w.k != self.public.k
             || w.n != self.public.n_cols
+            || w.k.checked_mul(w.n) != Some(w.w.len())
+            || weight_digest_i8(&w.w, w.k, w.n) != self.public.w_digest
         {
             return Err(StreamError::Weight);
         }
@@ -9433,16 +9347,11 @@ impl BsgsSubringServerLayer {
         }
         let c0 = self.engine.build_row0_adjoint(&self.blocks, self.public.n_cols, &rho)?;
         let u: Vec<Vec<u64>> = rho.iter().map(|r| scan_image(w, r)).collect();
-        Ok(BsgsSubringSketch::new_internal(
-            self.public.config,
-            self.public.layer,
-            self.public.k,
-            self.public.n_cols,
-            rho,
-            u,
-            c0,
-            false,
-        ))
+        let sketch = BsgsSubringSketch::new_internal(&self.public, rho, u, c0, false);
+        if sketch.is_degenerate() {
+            return Err(StreamError::Shape);
+        }
+        Ok(sketch)
     }
 
     /// Extract single row-0 court row `H'_0[col_j]` for `Dispute58` Case A.
@@ -9524,7 +9433,7 @@ impl ZeroizeOnDrop for BsgsSubringProbes {}
 
 pub struct BsgsSubringSketch {
     config: BsgsSubringConfig,
-    layer: u64,
+    layer_digest: Digest,
     k: usize,
     n_cols: usize,
     tau_count: usize,
@@ -9552,10 +9461,7 @@ impl ZeroizeOnDrop for BsgsSubringSketch {}
 
 impl BsgsSubringSketch {
     pub(crate) fn new_internal(
-        config: BsgsSubringConfig,
-        layer: u64,
-        k: usize,
-        n_cols: usize,
+        lp: &BsgsSubringLayerParams,
         rho: Vec<Vec<u64>>,
         u: Vec<Vec<u64>>,
         c0: Vec<Vec<Vec<u64>>>,
@@ -9567,10 +9473,10 @@ impl BsgsSubringSketch {
             inner.zeroize();
         }
         Self {
-            config,
-            layer,
-            k,
-            n_cols,
+            config: lp.config,
+            layer_digest: lp.digest(),
+            k: lp.k,
+            n_cols: lp.n_cols,
             tau_count,
             probes_inner: RwLock::new(inner),
             retired: AtomicBool::new(retired),
@@ -9592,7 +9498,7 @@ impl BsgsSubringSketch {
     }
 
     pub fn matches(&self, lp: &BsgsSubringLayerParams) -> bool {
-        (self.config, self.layer, self.k, self.n_cols) == (lp.config, lp.layer, lp.k, lp.n_cols)
+        self.layer_digest == lp.digest()
     }
 
     pub fn row0_adjoint(&self) -> Vec<Vec<Vec<u64>>> {
@@ -9766,6 +9672,9 @@ impl BsgsSketchRecord {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, BundleError> {
+        if !self.sketch.matches(&self.layer) {
+            return Err(BundleError::Invalid);
+        }
         let tau = self.sketch.probes();
         let g = self.sketch.probes_inner.read().unwrap_or_else(|e| e.into_inner());
         let count = Self::residue_count(&self.layer, tau).ok_or(BundleError::Invalid)?;
@@ -9935,16 +9844,7 @@ impl BsgsSketchRecord {
             c0.push(polys);
         }
         debug_assert!(cursor.is_empty());
-        let sketch = BsgsSubringSketch::new_internal(
-            config,
-            layer_id,
-            k,
-            n_cols,
-            rho,
-            u,
-            c0,
-            retired,
-        );
+        let sketch = BsgsSubringSketch::new_internal(&layer, rho, u, c0, retired);
         if !retired && sketch.is_degenerate() {
             return Err(BundleError::Invalid);
         }

@@ -77,7 +77,7 @@ int main() {
         if (!got && feof(stdin)) return 0;
         if (got != sizeof(header) || memcmp(header, "DRGADJ02", 8)) return 2;
         const uint64_t layer = header[1], k = header[2], n = header[3];
-        if (k < 2048 || k > 16384 || k % 128 || n == 0 || n > 32768 || k * n > weight_mapping::capacity) return 2;
+        if (k < 2048 || k > 17408 || k % 128 || n == 0 || n > 32768 || k * n > weight_mapping::capacity) return 2;
         digest seed;
         private_words probes(2 * ((n + 2047) / 2048) * 2048);
         if (fread(seed.data(), 1, seed.size(), stdin) != seed.size() ||
