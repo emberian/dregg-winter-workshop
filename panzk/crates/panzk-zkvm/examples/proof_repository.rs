@@ -6,8 +6,18 @@
 mod da;
 #[path = "repository/identity.rs"]
 mod identity;
+#[path = "hol_diamond/interface.rs"]
+mod interface;
+#[path = "repository/package.rs"]
+mod package;
+#[path = "evidence_plans/planner.rs"]
+#[allow(dead_code)] // Repository packages price actual bytes, not CPU estimates.
+mod planner;
 #[path = "repository/portal.rs"]
 mod portal;
+#[path = "math_support/prime.rs"]
+#[allow(dead_code)] // Closed classes come from the local admission list.
+mod prime;
 use dsig_binfield::BinZkProfile;
 use dsig_realcrypto::sha256::sha256;
 use identity::{Key, hex};
@@ -311,12 +321,13 @@ fn run() -> Res<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [dir, policy, cmd, params @ ..] = args.as_slice() else {
         return Err(
-            "proof_repository DIR POLICY add|merge|advance|audit|resolve|open|anchor ...".into(),
+            "proof_repository DIR POLICY add|merge|advance|audit|resolve|pack|receive|open|anchor ...".into(),
         );
     };
     let dir = Path::new(dir);
     let policy = Policy::load(Path::new(policy))?;
     match (cmd.as_str(), params) {
+        ("pack" | "receive", _) => package::run(dir, &policy, cmd, params)?,
         ("add", [receipt]) | ("add", [receipt, _]) => {
             let bytes = read(Path::new(receipt), 8 << 20)?;
             let (claim, _) = policy.verify(&bytes)?;

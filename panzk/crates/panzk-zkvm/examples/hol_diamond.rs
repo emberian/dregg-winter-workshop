@@ -2,45 +2,22 @@
 //! conditional certificates. See docs/notes/hol-diamond.md.
 #[path = "repository/identity.rs"]
 mod identity;
+#[path = "hol_diamond/interface.rs"]
+mod interface;
+use interface::{EIGHT, budget};
 #[path = "hol_diamond/plan.rs"]
 mod plan;
 #[path = "math_support/prime.rs"]
 mod prime;
 
 use panzk_zkvm::{
-    zkhol::{Builder, Dag, check_dag},
-    zolean::{HolTheory, ZoleanCert, ZoleanSmoothBucket, hol_sequent_hash48, zkhol_semvm_program},
+    zkhol::{Dag, check_dag},
+    zolean::{HolTheory, ZoleanCert, hol_sequent_hash48},
 };
 use plan::{Plan, Row};
 use std::{fs, io::Write, path::Path, time::Instant};
 
-const EIGHT: [u32; 8] = [2026, 2027, 2028, 2029, 2030, 2031, 2032, 2033];
 const FILES: [&str; 3] = ["left.zolean", "right.zolean", "join.zolean"];
-
-// Verifier-specified capacity, shared by the two projections.
-fn budget(join: bool) -> ZoleanSmoothBucket {
-    let mut b = if join {
-        ZoleanSmoothBucket {
-            region_lane_vars: vec![3, 4, 4, 9, 7, 7, 7, 4, 4, 4, 4, 3],
-            hash_log_instances: 9,
-            arena_log_k: 14,
-            fuel_bucket: 0,
-        }
-    } else {
-        ZoleanSmoothBucket {
-            region_lane_vars: vec![3, 4, 4, 11, 9, 9, 8, 8, 9, 4, 4, 3],
-            hash_log_instances: 11,
-            arena_log_k: 16,
-            fuel_bucket: 0,
-        }
-    };
-    let mut env = b.to_envelope();
-    env.fuel_bucket = None;
-    b.fuel_bucket = env
-        .resolved_fuel_bucket(zkhol_semvm_program())
-        .fuel_envelope;
-    b
-}
 
 struct Diamond {
     indices: [usize; 2],
@@ -58,27 +35,11 @@ impl Diamond {
         })
     }
 
-    fn projection_input() -> Result<(Builder, Vec<u32>), String> {
-        let mut b = prime::library_builder();
-        let terms = prime::terms(&mut b, &EIGHT);
-        let bundle = b.bundle_goal(&terms)?;
-        b.axiom(&[], bundle);
-        Ok((b, terms))
-    }
-
-    fn join_input(&self) -> Builder {
-        let mut b = prime::library_builder();
-        for term in prime::terms(&mut b, &self.pair) {
-            b.axiom(&[], term);
-        }
-        b
-    }
-
     fn plan(&self) -> Result<Plan, String> {
         let base = prime::budgets(EIGHT.len(), true).remove(0).1;
         let mut rows = vec![Row::library(prime::requested_goal(&EIGHT), base)];
         for bound in self.pair {
-            let (b, _) = Self::projection_input()?;
+            let (b, _) = interface::projection_input(false)?;
             rows.push(Row::link(
                 b.finish(),
                 prime::requested_goal(&[bound]),
@@ -88,7 +49,7 @@ impl Diamond {
         }
         let requested = prime::requested_goal(&self.pair);
         rows.push(Row::link(
-            self.join_input().finish(),
+            interface::join_input(&self.pair).finish(),
             requested,
             budget(true),
             vec![1, 2],
@@ -99,12 +60,12 @@ impl Diamond {
     // Only the producer executes the selector and pairing derivations.
     fn derive(&self, rank: usize) -> Result<Dag, String> {
         let b = if rank == 3 {
-            let mut b = self.join_input();
+            let mut b = interface::join_input(&self.pair);
             let imports = [b.use_axiom(0), b.use_axiom(1)];
             b.bundle(&imports)?;
             b
         } else {
-            let (mut b, terms) = Self::projection_input()?;
+            let (mut b, terms) = interface::projection_input(false)?;
             let source = b.use_axiom(0);
             b.project_bundle(source, &terms, self.indices[rank - 1])?;
             b
@@ -292,7 +253,6 @@ fn public_conclusions_match_all_ordered_pairs() {
     }
 }
 
-
 #[test]
 fn runtime_diamond_resumes_completed_ranks_without_clobbering() {
     let dir = std::env::temp_dir().join(format!("diamond-retry-{}", std::process::id()));
@@ -304,7 +264,10 @@ fn runtime_diamond_resumes_completed_ranks_without_clobbering() {
     assert!(!second.exists());
     let partial = dir.join(".diamond-interrupted.pending");
     fs::write(&partial, [0]).unwrap();
-    assert_eq!(load_or_publish(&first, || panic!("reproved rank")).unwrap(), vec![1]);
+    assert_eq!(
+        load_or_publish(&first, || panic!("reproved rank")).unwrap(),
+        vec![1]
+    );
     assert_eq!(load_or_publish(&second, || Ok(vec![2])).unwrap(), vec![2]);
     assert_eq!(fs::read(&partial).unwrap(), vec![0]);
     for path in [first, second, partial] {

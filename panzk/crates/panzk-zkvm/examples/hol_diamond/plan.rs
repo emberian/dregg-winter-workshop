@@ -1,11 +1,11 @@
 //! Verifier-owned plan for the prime library. The index of a row is its
 //! rank. Public assumptions are rebuilt before any receipt is opened.
 use super::{identity, prime};
-use dsig_binfield::{BinDigest, BinZkProfile};
+use dsig_binfield::BinDigest;
 use dsig_realcrypto::sha256::sha256;
 use panzk_zkvm::{
-    zkhol::{Dag, check_dag},
-    zolean::{HolTheory, ZoleanDomain, ZoleanSmoothBucket, expr_hash_to_digest48, search::Claim},
+    zkhol::Dag,
+    zolean::{ZoleanSmoothBucket, search::Claim},
 };
 use std::collections::BTreeSet;
 
@@ -33,25 +33,9 @@ impl Row {
         budget: ZoleanSmoothBucket,
         sources: Vec<usize>,
     ) -> Result<Self, String> {
-        check_dag(&interface)?;
-        let theory = HolTheory::from_dag(&interface);
-        if theory.tables != prime::library_builder().finish().w.tb {
-            return Err("incompatible HOL signature".into());
-        }
-        prime::check_signature(&theory.tables);
-        let premises = theory
-            .axiom_seq_hashes
-            .into_iter()
-            .map(expr_hash_to_digest48)
-            .collect();
+        let (claim, premises) = super::interface::local(&interface, goal, budget)?;
         Ok(Self {
-            claim: Claim {
-                domain: ZoleanDomain::ZkHol,
-                root: theory.theory_root,
-                goal,
-                profile: BinZkProfile::Everyday80,
-                budgets: vec![budget],
-            },
+            claim,
             sources,
             premises,
         })
