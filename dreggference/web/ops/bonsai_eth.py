@@ -33,6 +33,7 @@ MAX_GAS = 2_000_000
 MAX_FEE = 1_000_000_000
 BUDGET = 20_000_000_000_000_000
 MIN_REMAINING = 3600
+SUBMIT_MARGIN = 60
 ZERO = bytes(32)
 
 
@@ -325,11 +326,33 @@ class Operator(bw.Operator):
             total += gas * MAX_FEE
         return total
 
+    def issued(self):
+        # The dedicated Sepolia signer starts at zero. Refuse to authorize
+        # fresh spending after a rolled-back snapshot or unrelated signing.
+        nonces = []
+        for path in self.leases.glob("*/claim.json"):
+            loss = path.parent / "expired.json"
+            if loss.exists() and json.loads(loss.read_bytes())["nonce_used"] is False:
+                continue
+            nonces.append(json.loads(path.read_bytes())["nonce"])
+        require(sorted(nonces) == list(range(len(nonces))))
+        return len(nonces)
+
+    async def idle_nonce(self):
+        e = self.bank
+        nonce = qty(await e.rpc("eth_getTransactionCount", e.signer, "latest"))
+        require(qty(await e.rpc("eth_getTransactionCount", e.signer, "pending")) == nonce)
+        return nonce
+
     async def capacity(self, base):
         e = self.bank
         next_cost = MAX_GAS * MAX_FEE
         require(base < MAX_FEE and self.reserved() + next_cost <= BUDGET)
         require(qty(await e.rpc("eth_getBalance", e.signer, "latest")) >= next_cost)
+        nonce = await self.idle_nonce()
+        if e.chain == 11155111:
+            require(self.issued() == nonce)
+        return nonce
 
     async def stage(self, grant, staging):
         async with asyncio.timeout(45):
@@ -363,8 +386,37 @@ class Operator(bw.Operator):
             value=0, data=data, gas=gas, maxFeePerGas=MAX_FEE,
             maxPriorityFeePerGas=10_000_000))
 
+    async def expire(self, directory, channel, lease):
+        # A missing receipt alone cannot retire work. Prove the collection
+        # window has actually closed and the worker received nothing.
+        e = self.bank
+        head = await e.rpc("eth_getBlockByNumber", e.safe, False)
+        require(qty(head["timestamp"]) >= lease.expiry)
+        observed = await e.lease(channel, e.safe)
+        require(observed.expiry == lease.expiry and observed.paid == 0)
+        journal = directory/"claim.json"
+        used = False
+        if journal.exists():
+            entry = json.loads(journal.read_bytes())
+            nonce = await self.idle_nonce()
+            txid = entry["hash"]
+            receipt = await e.rpc("eth_getTransactionReceipt", txid)
+            if receipt is None:
+                require(nonce == entry["nonce"])
+                require(await e.rpc("eth_getTransactionByHash", txid) is None)
+            else:
+                require(nonce == entry["nonce"] + 1 and receipt["transactionHash"] == txid
+                        and qty(receipt["status"]) == 0
+                        and qty(receipt["blockNumber"]) <= qty(head["number"]))
+                used = True
+        # Never return the gas reservation, even for a lost submission.
+        record(directory/"expired.json", nonce_used=used, observed_block=head["number"])
+        self.ready_at = 0
+        bw.LOG.warning("ETH collection expired unpaid")
+
     async def collect(self, directory):
-        if not (directory/"earned").exists() or (directory/"settled.json").exists():
+        if (not (directory/"earned").exists() or (directory/"settled.json").exists()
+                or (directory/"expired.json").exists()):
             return
         e = self.bank
         channel = bytes.fromhex(directory.name)
@@ -374,29 +426,36 @@ class Operator(bw.Operator):
         stamp, base = await e.pin()
         lease = await e.lease(channel, "latest")
         lease.verify(voucher, tick, e.owner)
+        if not lease.paid and stamp >= lease.expiry:
+            await self.expire(directory, channel, lease)
+            return
         data = digest(b"collect(bytes32,bytes)")[:4] + channel + word(64) + word(108) + voucher.ljust(128, b"\x00")
         require(self.files == self.pinned_files())
         if journal.exists():
             entry = json.loads(journal.read_bytes())
-            signed = self.sign(data, entry["gas"], entry["nonce"])
-            require(encode(signed.hash) == entry["hash"])
         else:
-            require(not lease.closed and stamp < lease.expiry)
-            await self.capacity(base)
+            require(not lease.closed and max(stamp, time.time()) + SUBMIT_MARGIN < lease.expiry)
+            nonce = await self.capacity(base)
             tx = dict(to=e.address, data=encode(data), **{"from": e.signer})
             estimate = qty(await e.rpc("eth_estimateGas", tx))
             gas = (estimate*5 + 3)//4
-            nonce = qty(await e.rpc("eth_getTransactionCount", e.signer, "pending"))
+            require(time.time() + SUBMIT_MARGIN < lease.expiry)
             signed = self.sign(data, gas, nonce)
-            record(journal, gas=gas, nonce=nonce, hash=encode(signed.hash))
+            entry = dict(gas=gas, nonce=nonce, hash=encode(signed.hash))
+            record(journal, **entry)
 
         # Replay the same signed bytes across timeouts, never a new nonce.
-        txid = encode(signed.hash)
+        txid = entry["hash"]
         receipt = await e.rpc("eth_getTransactionReceipt", txid)
         if receipt is None:
             require(not lease.closed and stamp < lease.expiry)
             known = await e.rpc("eth_getTransactionByHash", txid)
             if known is None:
+                require(await self.idle_nonce() == entry["nonce"])
+                latest = await e.rpc("eth_getBlockByNumber", "latest", False)
+                require(max(time.time(), qty(latest["timestamp"])) + SUBMIT_MARGIN < lease.expiry)
+                signed = self.sign(data, entry["gas"], entry["nonce"])
+                require(encode(signed.hash) == txid)
                 require(await e.rpc("eth_sendRawTransaction", encode(signed.raw_transaction)) == txid)
                 # Propagation isn't inclusion, even on Anvil. Try once after
                 # a short delay, then let refresh reconcile the same claim.
