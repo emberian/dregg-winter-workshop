@@ -278,3 +278,115 @@ pub fn exit_range(
     let ceiling = gross.checked_sub(min_net.max(1))?;
     (floor <= ceiling).then_some(floor..=ceiling)
 }
+
+/// Lamports required *before* a leased legacy full withdrawal, independent
+/// of profitability. Distinct fee payers, no reusable marker deposits, one
+/// signer per transaction. Keep the payer rent exempt after every fee.
+/// Rent debits on the final spend precede the atomic closer reimbursement.
+/// Assumes the final closer payment covers the payer floor and that both
+/// 8-byte nullifier markers are new. Stage rent is separate sponsor capital.
+#[derive(Clone, Copy, Debug)]
+pub struct ExitLiquidity {
+    pub fee: u64,
+    pub payer_floor: u64,
+    pub marker_rent: u64,
+}
+
+/// A lost writer cannot finish this incomplete stage. After expiry a
+/// sweep recovers stage capital. A fresh wallet attempt is a separate path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitPlan {
+    Upload { writer: u64, then_closer: u64 },
+    Finish { closer: u64 },
+    WaitForSweep,
+    Sweep { keeper: u64 },
+}
+
+impl ExitLiquidity {
+    /// Remaining writer signatures, including init iff the bond is unpaid.
+    pub fn writer(self, packets: u64, init: bool) -> Option<u64> {
+        if packets == 0 {
+            return (!init).then_some(0);
+        }
+        self.payer_floor
+            .checked_add(self.fee.checked_mul(packets)?)?
+            .checked_add(if init { WRITER_BOND } else { 0 })
+    }
+
+    /// Total balance needed by a fresh closer with this many signatures
+    /// left, including settlement and any additional fee-only retries.
+    pub fn closer(self, packets: u64) -> Option<u64> {
+        if packets == 0 {
+            return None;
+        }
+        self.marker_rent
+            .checked_mul(2)?
+            .max(self.payer_floor)
+            .checked_add(self.fee.checked_mul(packets)?)
+    }
+
+    /// Sweep and permissionless recall in separate transactions. Only
+    /// after a confirmed sweep can the keeper reuse its received reward.
+    pub fn keeper(self) -> Option<u64> {
+        self.payer_floor
+            .checked_add(self.fee)?
+            .checked_add(self.fee.saturating_sub(SWEEP_REWARD))
+    }
+
+    /// Conservative service balance before funding a fresh stage. Assumes
+    /// a single sponsor supplies all service floats. Include init in uploads
+    /// and the settling packet in turns. A departing closer consumes some
+    /// of those turns and strands another payer floor. The alternative sweep
+    /// here is for an incomplete upload, before any closer starts. For
+    /// expiry during verification reserve another keeper separately.
+    /// Sponsor packets include all planned funding, retries and recall.
+    pub fn provision(
+        self,
+        line: u64,
+        uploads: u64,
+        turns: u64,
+        departing: u64,
+        sponsor_packets: u64,
+    ) -> Option<u64> {
+        if departing >= turns || line < self.payer_floor || sponsor_packets == 0 {
+            return None;
+        }
+        let finish = self.closer(turns)?
+            .checked_add(self.payer_floor.checked_mul(departing)?)?;
+        line.checked_add(self.writer(uploads, true)?)?
+            .checked_add(finish.max(self.keeper()?))?
+            .checked_add(self.payer_floor)?
+            .checked_add(self.fee.checked_mul(sponsor_packets)?)
+    }
+
+    /// Live bonded stage. The caller supplies a confirmed remaining upload
+    /// count and an upper bound on the remaining verification packets.
+    /// Availability of the writer means both signing key and payload.
+    /// The finish path also requires a valid proof, inclusion and enough
+    /// time before expiry. An open deadline alone does not guarantee those.
+    pub fn plan(
+        self,
+        writes: u64,
+        writer_available: bool,
+        turns: u64,
+        expired: bool,
+    ) -> Option<ExitPlan> {
+        if expired {
+            return Some(ExitPlan::Sweep {
+                keeper: self.keeper()?,
+            });
+        }
+        if writes != 0 && !writer_available {
+            return Some(ExitPlan::WaitForSweep);
+        }
+        let closer = self.closer(turns)?;
+        if writes == 0 {
+            Some(ExitPlan::Finish { closer })
+        } else {
+            Some(ExitPlan::Upload {
+                writer: self.writer(writes, false)?,
+                then_closer: closer,
+            })
+        }
+    }
+}
