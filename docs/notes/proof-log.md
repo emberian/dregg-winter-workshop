@@ -8,6 +8,13 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Integrated results
 
+[Judgments and alternative evidence](judgment-plans.md) compares eight
+separate OpenTheory observations to their interleaved proof, shows
+where physical ordering determines registration, and connects the Lean
+and HOL experiments to Powercall authority and recursion. The two
+[SDW1 folds are linked](wrap-selector.md) on a real opening. A complete
+proof of the surrounding verifier remains the leading recursion task.
+
 The [swarm integration](proof-swarm.md) measures a two-key SDW1 receipt,
 the two-stage fold on real openings, whole call receipts, the expanded
 compiler census and its limits. The original census below is retained

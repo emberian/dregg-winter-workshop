@@ -62,6 +62,7 @@ fn main() {
     let mut ends = Vec::new();
     let mut search = false;
     let mut guest = None;
+    let mut environment = None;
     let mut derivation = None;
     let mut save = None;
     let mut verify = None;
@@ -76,6 +77,13 @@ fn main() {
                     .unwrap(),
             ),
             "--prove" => prove = true,
+            "--prove-env" | "--verify-env" => {
+                let export = args.next().expect("export index").parse::<usize>().unwrap();
+                let entry = args.next().expect("environment index").parse::<usize>().unwrap();
+                let count = args.next().expect("entry count").parse::<usize>().unwrap();
+                let path = args.next().expect("receipt path");
+                environment = Some((arg == "--prove-env", export, entry, count, path));
+            }
             "--guest" => guest = Some(args.next().expect("supply fresh guest certificate path")),
             "--compare" => {
                 compare = true;
@@ -111,6 +119,9 @@ fn main() {
         derivation.is_none() || (verify.is_none() && !compare),
         "derivation selection is for proof production"
     );
+    if environment.is_some() {
+        assert!(!files.is_empty() && queries.is_empty() && !prove && guest.is_none());
+    }
     if guest.is_some() {
         assert!(!prove && files.len() == 1 && !queries.is_empty(),
             "--guest takes a pinned article and prime bounds, separately from search");
@@ -421,6 +432,42 @@ fn main() {
         assert_ne!(last.concl, bad.axs[0].1);
         last.concl = bad.axs[0].1;
         assert!(check_dag(&bad).is_err());
+        return;
+    }
+    if let Some((produce, export, entry, count, path)) = environment {
+        use panzk_zkvm::word_ivc::arena::projection::{ArenaQuery, ReadPlan};
+        use panzk_zkvm::zolean::hol_input_image;
+        use std::io::Write;
+        let dag = slice(&b.finish(), exports[export]);
+        let theory = HolTheory::from_dag(&dag);
+        let image = hol_input_image(&dag, &theory, dag.steps.len() - 1, &[]).unwrap();
+        assert!(count > 0 && count <= image.environment_len().saturating_sub(entry));
+        let mut goals: Vec<_> = (entry..entry + count).map(|i| image.environment(i).unwrap()).collect();
+        let query = goals[0];
+        println!("export={export} env={entry}+{count}/{} cells={} first={:?}",
+            image.environment_len(), query.image.len() / 2, query.expected);
+        if produce {
+            let plans: Vec<_> = goals.iter().map(|q| q.project().unwrap()).collect();
+            let (mut rows, mut words) = (if count > 1 { 8 * count } else { 0 }, 0);
+            for (q, plan) in goals.iter().zip(&plans) {
+                let r = q.compile(plan).unwrap();
+                rows += r.system().num_rows();
+                words = words.max(r.system().word_count);
+            }
+            words *= count;
+            println!("{rows} rows, {words} words, full decoder fits first={}", query.compile(&ReadPlan::Full).is_ok());
+            let packet = ArenaQuery::prove_all(&goals, &plans, [69; 32]).unwrap();
+            std::fs::File::create_new(path).unwrap().write_all(&packet).unwrap();
+            println!("{} bytes for {count} environment entries", packet.len());
+        } else {
+            let packet = std::fs::read(path).unwrap();
+            ArenaQuery::verify_all(&goals, &packet).unwrap();
+            if image.environment_len() > 1 {
+                goals[count - 1] = image.environment((entry + count) % image.environment_len()).unwrap();
+                assert!(ArenaQuery::verify_all(&goals, &packet).is_err());
+            }
+            println!("checked the requested environment entries");
+        }
         return;
     }
     // A merged environment can mention terms outside an individual slice.

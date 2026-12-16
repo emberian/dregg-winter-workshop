@@ -797,6 +797,44 @@ impl SemRegion {
         words
     }
 
+    /// Solve a flat memory-only lane against an immutable image. Preserve
+    /// the native allocator's alignment and copy only the appended suffix.
+    /// Like the unrestricted interpreter this constructs witness values.
+    /// The surrounding relation decides which replies are admissible.
+    pub fn arena_lane(&self, args: [u64; 2], image: &[u64]) -> Result<Vec<u64>, SemVmError> {
+        let bad = || SemVmError::Execution("expected a flat Arena lane".into());
+        if !self.carry_words().is_empty() || image.len() % 2 != 0
+            || self.effects.iter().any(|e| !matches!(e, SemEffect::Read(_) | SemEffect::Alloc { .. }))
+        {
+            return Err(bad());
+        }
+        let mut words = self.lane_start(&[u64::MAX, args[0], args[1], self.cost]);
+        let mut tail = Vec::<[u64; 2]>::new();
+        let start = image.len() / 2;
+        let mut stage = 0;
+        self.lane_advance::<false>(&mut words, &mut stage, &mut |effect, w| match effect {
+            SemEffect::Read(p) => {
+                let i = usize::try_from(w[p.addr_word]).map_err(|_| bad())?;
+                if i < start {
+                    Ok(image[2*i..2*i+2].to_vec())
+                } else {
+                    Ok(tail.get(i-start).ok_or_else(bad)?.to_vec())
+                }
+            }
+            SemEffect::Alloc { cells, .. } => {
+                if !(1..=2).contains(&cells.len()) {
+                    return Err(bad());
+                }
+                let ptr = (start + tail.len()).next_multiple_of(cells.len());
+                tail.resize(ptr - start, [0, 0]);
+                tail.extend(cells.iter().map(|&[_, a, b]| [w[a], w[b]]));
+                Ok(vec![ptr as u64])
+            }
+            _ => Err(bad()),
+        })?;
+        Ok(words)
+    }
+
     /// Run a lane from `stage` (its rows not yet solved): solve each stage and perform its effect,
     /// field rows natively and every other enabled effect but a call with `perform`, until an
     /// enabled call is due (returns its effect index; the stage's rows are solved) or the lane

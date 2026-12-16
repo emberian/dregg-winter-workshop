@@ -4065,6 +4065,62 @@ pub fn execute_hol_semvm_with_bus(
     target_step_idx: usize,
     bus_ports: &[ZoleanBusWitness],
 ) -> Result<(SemExecution, BinDigest), ZoleanError> {
+    let image = hol_input_image(dag, theory, target_step_idx, bus_ports)?;
+    let exec = zkhol_semvm_program().execute(0, image.header, 0, 1u64 << 30, image.pre, image.words)?;
+    if exec.statement.outcome != SemOutcome::Ok {
+        return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
+    }
+    debug_assert_eq!(exec.statement.settled_root, image.settled);
+    Ok((exec, image.goal))
+}
+
+/// Immutable input to the HOL book, before any execution. An environment
+/// observation is relative to this image and is not a proof of the theorem.
+pub struct HolInputImage {
+    words: Vec<u64>,
+    header: u64,
+    pre: [u64; 4],
+    settled: [u64; 4],
+    goal: BinDigest,
+    bundle: u64,
+    entries: u64,
+    certificates: u64,
+    count: usize,
+}
+
+impl HolInputImage {
+    /// Sorted non-sentinel entries, indexed from zero.
+    pub fn environment_len(&self) -> usize {
+        self.count - 2
+    }
+
+    /// The requested tuple comes from the certificate table independently
+    /// of the region's item input. No region is evaluated to decide the goal.
+    pub fn environment(&self, index: usize) -> Option<crate::word_ivc::arena::projection::ArenaQuery<'_>> {
+        // R_0 and R_3 establish these bounds on a whole-book run.
+        // Standalone observations take them from this immutable image.
+        let encoded = self.words[2 * self.bundle as usize + 27] >> 48;
+        if index >= self.environment_len() || encoded as usize != self.count {
+            return None;
+        }
+        let ptr = |array: u64| self.words[2 * (array as usize + index + 1) + 1];
+        let offset = 2 * ptr(self.certificates) as usize;
+        Some(crate::word_ivc::arena::projection::ArenaQuery {
+            program: zkhol_semvm_program(),
+            entry: 9,
+            args: [ptr(self.entries), self.bundle],
+            image: &self.words,
+            expected: self.words[offset..offset + 4].try_into().ok()?,
+        })
+    }
+}
+
+pub fn hol_input_image(
+    dag: &HolDag,
+    theory: &HolTheory,
+    target_step_idx: usize,
+    bus_ports: &[ZoleanBusWitness],
+) -> Result<HolInputImage, ZoleanError> {
     if bus_ports.iter().any(|p| p.direction != BusPortDir::Export) {
         return Err(ZoleanError::InvalidWitness(
             "zkHolSemBook only permits BusPortDir::Export ports".into(),
@@ -4377,13 +4433,17 @@ pub fn execute_hol_semvm_with_bus(
     let bus_acc = fold_bus_port_commits(&pub_ports);
     let (pre_root, expected_settled) =
         compute_zolean_roots(&theory.theory_root, bus_acc, &goal_hash48, 0);
-    let prog = zkhol_semvm_program();
-    let exec = prog.execute(0, hdr_ptr, 0, 1u64 << 30, pre_root, ar.finish())?;
-    if exec.statement.outcome != SemOutcome::Ok {
-        return Err(ZoleanError::ExecutionTrapped(exec.statement.outcome));
-    }
-    debug_assert_eq!(exec.statement.settled_root, expected_settled);
-    Ok((exec, goal_hash48))
+    Ok(HolInputImage {
+        words: ar.finish(),
+        header: hdr_ptr,
+        pre: pre_root,
+        settled: expected_settled,
+        goal: goal_hash48,
+        bundle: bundle_ptr,
+        entries: env_arr,
+        certificates: env_cert_arr,
+        count: all_env_rows.len(),
+    })
 }
 
 // ------------------------------------------------------------------------------------------------

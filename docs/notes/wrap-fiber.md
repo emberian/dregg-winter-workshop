@@ -102,7 +102,7 @@ beta, low value, high coefficient and intermediate coordinates fail.
 A compensating change to both the high coordinate and low value that
 preserves the final product also fails.
 
-The two regions still receive their common values from the replay
-harness. The enclosing proof must connect them and bind each incoming
-twiddle, leaf, challenge and codeword lookup. This is an arithmetic
-differential on a full receipt. Neither test authorizes an SDW1 child.
+The [subsequent selector proof](wrap-selector.md) connects both
+regions, including the query alignment and symbol lookup, on all 116
+draws. The surrounding verifier must still bind the transcript, paths
+and final codeword. Neither test authorizes an SDW1 child.
