@@ -9,12 +9,19 @@ existing cost to beat. A future parent needs to establish the validity of
 each child under an approved relation. An issuer's report that it checked
 the child is never a premise.
 
-## Cross-workshop experiments
+## Current boundary
 
-[Technique transfers](technique-transfer.md) lists second consumers
-and the checks that decide whether each optimization carries over.
-The binary memory experiment serves 1c below. The frame calculation
-concerns transport only. Neither changes the acceptance criteria for 1d.
+[SDC1](compact-join.md) now checks the SDW1 opening inside a proof.
+Both authentication paths, transcript, ring switch, 23 sumcheck rounds,
+terminal weight, FFT and codeword lookup share one assignment. The
+prefix verifier supplies its 187 public words. The fresh receiver still
+runs that prefix and verifies the resulting proof. The new packet
+cannot serve as the child of another join yet.
+
+[Six-round streaming](inner-stream.md) landed. The [sharper frame](merged-frame.md)
+is an explicit transport choice. [Bank planning](bank-planning.md)
+and [per-hop recovery](relay-recovery.md) exercised two more
+[transfers](technique-transfer.md) in other consumers.
 
 ## Ready to pick up
 
@@ -23,16 +30,16 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Bind SDW1 opening data. Start at [WrapSelector](../../dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber/selector.rs) and the [two-stage test](wrap-selector.md). | The extension leaf hash, both directed paths, tree domains and canopy indices are constrained against the same two roots on the 116 issued draws. Count the complete proof. | Change a sibling or exchange paths while preserving the selected value. Issue the candidate and reject it at the joint verifier. |
-| 1b | Derive [replay ports](../../dsig-v2/crates/dsig-sheetpan/src/transition/wrap.rs) from the parent's authenticated transcript. | The receiver supplies the statement, format and approved key. Every draw, challenge, root, high coefficient and queried low codeword value follows from the proof. List remaining public words by origin. | Recompute a consistent fold under an unrelated challenge or alternate polynomial. Require refusal of the resulting proof. |
-| 1c | Close the two [outer reductions](wrap-gkr.md), lookup boundary and [joint inner claim](binary-inner.md). | Connect both verifier tables, all six obligations, the terminal PCS check and the key binding. Register the resulting layout under its own successor budget. | Mix two individually valid public views with mismatched provenance. |
+| 1a | Bind the prefix in the parent. Reuse [packed Keccak](wrap-gkr.md) and the [shared lookup](../../dsig-v2/crates/dsig-sheetpan/src/transition/axis.rs). | Registration, graph statement, run counters, proof messages and all boundary points derive the exact aligned state now supplied to SDO1. | A valid transcript suffix from a different graph cannot substitute. |
+| 1b | Lower both outer reductions and the [binary inner verifier](binary-inner.md). | The six input claims, both evaluation programs and ordered mix constrain the same 29-coordinate point and value used by the opening gadget. | Incorrect left value and nonempty second inner proof fail in the parent equations. |
+| 1c | Compose 1a and 1b with [the opening constraints](../../dsig-v2/crates/dsig-sheetpan/src/transition/wrap/opening.rs). | Replace external pins by internal links, bind authorized keys, and measure whether the full result fits its own successor. Price direct inclusion against recursively verifying the extra SDO1 packet. | Recompute a child with valid opening arithmetic on an unauthorized key or a detached branch. |
 | 1d | Compose 1a–c in [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | Fresh producer has only two previous joins. Cold receiver has only the new descendant plus its own request. Exercise a diamond and a repeated ancestor, with no original leaves. Record proof bytes, time, peak memory, key and live ports at each depth. | A complete descendant of an invalid join must fail, including a wrong-origin branch. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |
 | 2b | Put [calls](ivc-calls.md) and [allocation](ivc-arena.md) on one ordered trace. | An emitted HOL memo or Lean substitution call reads an earlier allocated value, preserving carries, status, fuel and the root result. | Read before allocation and change only a returned alias. |
 | 2c | Price [Lean floor witnesses](lean-judgments.md) in the consuming prover. | Compare the original and compact exports under identical approved goals and privacy envelopes. Report cold verification, proof size and RSS separately for direct Slab and SemVM. | An upgrade for the wrong code, weak policy or invalid intermediate conversion fails. |
 
-Work 1a, 1b and 1c can proceed in parallel. They share exactly the
-existing SDW1 replay and its typed ports. Agree on a single layout
+Work 1a and 1b can proceed in parallel against the existing SDW1
+replay. Use the SDO1 interface for 1c. Agree on a single layout
 before paying for another full registration. Work 2a–c can proceed
 without changing the recursive proof format.
 

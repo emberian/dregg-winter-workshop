@@ -12,12 +12,21 @@ pub(super) const LABEL: &[u8] = b"dsig-sheetpan/wrap-input/v1";
 pub(super) const MAGIC: &[u8; 4] = b"SDW1";
 type Trees = [Vec<BinDigest>; 2];
 
+#[path = "wrap/sumcheck.rs"]
+pub mod sumcheck;
+
+#[path = "wrap/opening.rs"]
+pub mod opening;
+
 pub fn params() -> Result<BinPcsParams, StepError> {
     BinPcsParams::new_with_schedule(29, 3, vec![7, 4], 12, BinTarget::Classical128, 20)
         .map_err(|_| StepError::Codec)
 }
 
 pub struct Replay {
+    /// Public diagnostic input to the PCS arithmetic and transcript tests.
+    pub aligned_state: [u64; 25],
+    pub claim: Claim,
     pub opening: SlabOpening,
     pub canopies: Trees,
     pub folds: Vec<(BinExt, BinExt)>,
@@ -44,9 +53,11 @@ pub(super) fn replay(
     mut end: BinTranscript,
     opening: SlabOpening,
     canopies: Trees,
+    claim: Claim,
 ) -> Result<Replay, StepError> {
     let p = &opening.pcs;
     t.align();
+    let aligned_state = *t.state();
     t.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
     t.challenge_ext();
     t.challenge_ext();
@@ -73,6 +84,8 @@ pub(super) fn replay(
         return Err(StepError::Verifier("wrap replay mismatch".into()));
     }
     Ok(Replay {
+        aligned_state,
+        claim,
         opening,
         canopies,
         folds,

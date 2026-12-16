@@ -8,6 +8,12 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
+[Compact joins](compact-join.md) replace the two-key opening with a
+proof under the native prefix, reducing this receipt from 617,688 to
+536,896 bytes at higher verifier cost. [Binary streaming](inner-stream.md)
+keeps the original transcript and changes prover memory. The unclosed
+boundary is the prefix and recursive consumption of the result.
+
 Use the [proof queue](proof-queue.md) for the current work split and
 acceptance tests. The [public observation runner](observation-replay.md)
 checks a complete 136-entry environment in 17 receipts. The [Lean

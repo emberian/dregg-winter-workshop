@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Convert a two-key SDW1 join, then check SDC1 without its source or issuer files."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+
+def changed_sibling(data):
+    # SDW1, three nodes, two intermediate states. Skip the four
+    # length-prefixed reductions to the original Slab opening.
+    bad = bytearray(data)
+    if bad[:8] != b"SDW1" + bytes(4):
+        raise ValueError("expected SDW1")
+    at = 8 + 2 * 32
+
+    def count():
+        nonlocal at
+        n, = struct.unpack_from("<Q", bad, at)
+        at += 8
+        return n
+
+    for _ in range(4):
+        n = count()
+        at += n
+    n = count()
+    end = at + n
+    if bad[at:at+8] != b"SPO2" + bytes(4):
+        raise ValueError("expected Slab opening")
+    at += 8 + 48
+    if count() != 0:
+        raise ValueError("unexpected claim batch")
+    for stride in [64 * 40, 80, 80, 48, 40]:
+        n = count()
+        at += n * stride
+    if count() != 2:
+        raise ValueError("expected two stages")
+    for stride in [8, 40]:
+        n = count()
+        at += n * stride
+    if not count() or at + 48 > end:
+        raise ValueError("expected lower path sibling")
+    bad[at] ^= 1
+    return bad
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
+    cli.add_argument("join", type=Path, help="receiver/fold from --bridge --seals 2")
+    cli.add_argument("--negative", action="store_true", help="issue another complete proof for a changed lower sibling")
+    args = cli.parse_args()
+    stage = Path(tempfile.mkdtemp(prefix="compact-join-"))
+    print("Artifacts in", stage, flush=True)
+    pack, cold = stage / "converter", stage / "receiver"
+    pack.mkdir()
+    cold.mkdir()
+    tool = args.binary.resolve(strict=True)
+    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+
+    def run(cwd, *op, expect=None):
+        result = subprocess.run([tool, "--bridge", "--seals", "2", *op], cwd=cwd, check=True,
+                                env=env, text=True, stdout=subprocess.PIPE)
+        print(result.stdout, end="", flush=True)
+        if expect and expect not in result.stdout:
+            raise RuntimeError(f"expected failure at {expect}")
+
+    # Each side obtains the expected statement locally, never from the proof.
+    for directory in [pack, cold]:
+        run(directory, "pin", "request")
+    shutil.copyfile(args.join, pack / "join")
+    run(pack, "compact", "request", "result", "join")
+    shutil.copyfile(pack / "result", cold / "result")
+    run(cold, "check-compact", "request", "result")
+    original = (cold / "result").read_bytes()
+    at = 8 + 2 * 32
+    cases = []
+    for name in ("keccak", "lookup", "joint-value", "second-value"):
+        length, = struct.unpack_from("<Q", original, at)
+        at += 8 + length
+        cases.append((name, at - 1))
+    cases.extend([("root-0", at), ("root-1", at + 48)])
+    if original[8:at] != (pack / "join").read_bytes()[8:at]:
+        raise RuntimeError("join prefix changed")
+    print(f"prefix={at} roots=96 opening={len(original) - at - 96}", flush=True)
+    pos = at + 96
+    if original[pos:pos+8] != b"SDO1" + bytes(4):
+        raise RuntimeError("expected SDO1")
+    pos += 8
+    for label in ("paths", "transcript", "codeword", "unified", "terminal"):
+        size, = struct.unpack_from("<Q", original, pos)
+        print(f"{label}={size}", flush=True)
+        pos += 8 + size
+    if pos != len(original):
+        raise RuntimeError("component lengths do not cover packet")
+    if args.negative:
+        # Only the named part changes. In particular both original outer
+        # proofs survive the joint-value mutation.
+        for name, index in cases:
+            changed = bytearray(original)
+            changed[index] ^= 1
+            (cold / name).write_bytes(changed)
+            expected = {"joint-value": "joint inner equation", "second-value": "second inner proof"}
+            run(cold, "reject-compact", "request", name, expect=expected.get(name, "Verifier("))
+        (pack / "changed").write_bytes(changed_sibling((pack / "join").read_bytes()))
+        run(pack, "reject", "request", "changed")
+        run(pack, "compact", "request", "candidate", "changed")
+        shutil.copyfile(pack / "candidate", cold / "candidate")
+        run(cold, "reject-compact", "request", "candidate", expect="Verifier(")
+
+
+if __name__ == "__main__":
+    main()
