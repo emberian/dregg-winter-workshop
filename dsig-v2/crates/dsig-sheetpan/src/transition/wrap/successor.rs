@@ -124,6 +124,7 @@ pub(in crate::transition::join) fn dummy(params: &BinPcsParams) -> SlabOpening {
         .inner_roots
         .resize(params.fold_schedule.len() - 1, [0; 48]);
     op.pcs.openings.clear();
+    op.pcs.sumcheck.resize(params.word_vars, [E::ZERO; 2]);
     op.pcs
         .final_coeffs
         .resize((1 << params.final_vars) + 1, E::ZERO);
@@ -333,14 +334,17 @@ pub(in crate::transition::join) fn assemble_in(
         }
     }
     if let Some(((root, off), main, point, value)) = links {
-        if !auth || spec.dynamic_positions.len() != 181 || spec.transcript.is_none() {
+        if !auth
+            || spec.dynamic_positions.len() != 31 + 5 * (p.bit_vars + 1)
+            || spec.transcript.is_none()
+        {
             return Err("expected authenticated opening ports".into());
         }
         // The combined tape binds the state. Supply the root and
         // the unified terminal evaluation by internal copies.
         for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
             (root, off, 0, t.root_word, 0, 1, 6),
-            (main, point, 6, sumcheck::POINT_WORD, 3, 29, 5),
+            (main, point, 6, sumcheck::POINT_WORD, 3, p.bit_vars, 5),
             (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
         ] {
             spec.link_ranges.push(LinkRangeRule {
@@ -382,11 +386,11 @@ pub(in crate::transition::join) fn assemble_in(
             if layout.committed_vars() != 27 {
                 return Err("unexpected projected width".into());
             }
-            BinPcsParams::new_with_schedule(27, 4, vec![6, 3, 3], 9, BinTarget::Classical128, 22)
+            super::compact_params()?
         } else {
             BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128)
-        }
-        .map_err(why)?,
+                .map_err(why)?
+        },
         layout,
         spec,
         keccak: vec![KeccakCo {

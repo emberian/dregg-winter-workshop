@@ -154,10 +154,7 @@ scripts/check-folded-journal target/debug/examples/folded_journal --project --ne
 
 ## What prevents a fixed point
 
-SFQ1 proves an SFR2 relation. Its own verifier sees a different opening
-schedule, a tuple lookup, a larger public statement and another registered
-matrix query. A parent that simply outsourced each child's query again
-would accumulate work with depth. The next test must bind or fold those
-outstanding queries, consume two projected receipts and return to a
-repeatable registered shape. Neither a producer's Boolean nor an
-unverified cache of the two public responses can close that obligation.
+[The next experiment](recursive-trees.md) now consumes SFQ1 itself
+and combines two or three such receipts in a tree. Repeated wrapping
+still forwards all previous public query coordinates. The outstanding
+matrix work and the tree parent's own registration remain open.

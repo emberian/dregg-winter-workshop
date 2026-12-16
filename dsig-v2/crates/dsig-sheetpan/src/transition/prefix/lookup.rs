@@ -61,19 +61,19 @@ fn rho(i: usize) -> usize {
     (LINEAR + i) * 8 + 3
 }
 
-fn read(w: &[u64], slot: usize) -> E {
+pub(super) fn read(w: &[u64], slot: usize) -> E {
     Region::read_slot(w, 0, slot, 0)
 }
-fn put(w: &mut [u64], slot: usize, value: E) {
+pub(super) fn put(w: &mut [u64], slot: usize, value: E) {
     Region::write_slot(w, 0, slot, 0, value)
 }
-fn at(id: usize) -> L {
+pub(super) fn at(id: usize) -> L {
     L::zero().with_term(T::fixed((id % 64) as u32, 0, (id / 64) as u32))
 }
 fn sum(it: impl IntoIterator<Item = L>) -> L {
     it.into_iter().fold(L::zero(), |acc, v| acc.xor_with(&v))
 }
-fn one() -> L {
+pub(super) fn one() -> L {
     L::constant(E::ONE)
 }
 
@@ -292,20 +292,20 @@ impl Lookup {
     }
 }
 
-struct Tape<'a> {
-    seg: SegId,
-    rec: &'a mut TranscriptRecorder,
-    dst: &'a mut Vec<SqueezeDstSpan>,
-    w: &'a mut [u64],
+pub(super) struct Tape<'a> {
+    pub(super) seg: SegId,
+    pub(super) rec: &'a mut TranscriptRecorder,
+    pub(super) dst: &'a mut Vec<SqueezeDstSpan>,
+    pub(super) w: &'a mut [u64],
 }
 impl Tape<'_> {
-    fn send(&mut self, id: usize, vs: &[E]) {
+    pub(super) fn send(&mut self, id: usize, vs: &[E]) {
         self.rec.absorb_witness_exts(self.seg, id * 8, vs);
         for (j, &x) in vs.iter().enumerate() {
             put(self.w, id + j, x);
         }
     }
-    fn draw(&mut self, id: usize) -> E {
+    pub(super) fn draw(&mut self, id: usize) -> E {
         self.dst.push(SqueezeDstSpan {
             sqz_word_offset: self.rec.squeezed_words(),
             sqz_word_stride: 0,
@@ -319,7 +319,7 @@ impl Tape<'_> {
         put(self.w, id, v);
         v
     }
-    fn rounds(&mut self, msgs: &[Vec<E>], slot: fn(usize) -> usize) -> Vec<E> {
+    pub(super) fn rounds(&mut self, msgs: &[Vec<E>], slot: fn(usize) -> usize) -> Vec<E> {
         msgs.iter()
             .enumerate()
             .map(|(i, msg)| {
@@ -331,7 +331,7 @@ impl Tape<'_> {
     }
 }
 
-fn execute(reg: &Region, w: &mut [u64], lane: usize) {
+pub(super) fn execute(reg: &Region, w: &mut [u64], lane: usize) {
     for row in &reg.rows {
         if row.c.terms.is_empty() {
             continue;
@@ -408,27 +408,32 @@ fn product_chain(r: &mut Region, form: Form) {
 }
 
 // Fixed-slot scalar gates for the four end checks.
-struct Gates<'a> {
-    reg: &'a mut Region,
-    next: usize,
+pub(super) struct Gates<'a> {
+    pub(super) reg: &'a mut Region,
+    pub(super) next: usize,
 }
 impl Gates<'_> {
-    fn mul(&mut self, a: L, b: L) -> L {
+    pub(super) fn mul(&mut self, a: L, b: L) -> L {
         let out = at(self.next);
         self.next += 1;
         self.reg.push_mul(0, 1, a, b, out.clone());
         out
     }
-    fn check(&mut self, id: usize, rhs: L) {
+    pub(super) fn check(&mut self, id: usize, rhs: L) {
         self.reg
             .push_mul(0, 1, at(id).xor_with(&rhs), one(), L::zero());
     }
-    fn eq(&mut self, n: usize, a: impl Fn(usize) -> usize, b: impl Fn(usize) -> usize) -> L {
+    pub(super) fn eq(
+        &mut self,
+        n: usize,
+        a: impl Fn(usize) -> usize,
+        b: impl Fn(usize) -> usize,
+    ) -> L {
         (0..n).fold(one(), |p, i| {
             self.mul(p, at(a(i)).xor_with(&at(b(i))).with_const(E::ONE))
         })
     }
-    fn table(&mut self, n: usize, id: impl Fn(usize) -> usize) -> Vec<L> {
+    pub(super) fn table(&mut self, n: usize, id: impl Fn(usize) -> usize) -> Vec<L> {
         let mut eq = vec![one()];
         for j in 0..n {
             for i in 0..eq.len() {

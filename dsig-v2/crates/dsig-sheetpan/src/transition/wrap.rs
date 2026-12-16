@@ -9,9 +9,21 @@ pub mod transcript;
 // Reserve 256 rows at the front of the shared tree for the opening transcript.
 const TREE_BASE: usize = 256;
 const PREFIX_TREE_BASE: usize = 2304;
+const COMPACT_TREE_BASE: usize = 3100;
+fn depths(compact: bool) -> [usize; 3] {
+    if compact { [6, 3, 3] } else { DEPTHS }
+}
+pub(in crate::transition::join) fn compact_params() -> Result<BinPcsParams, String> {
+    BinPcsParams::new_with_schedule(27, 4, depths(true).to_vec(), 9, BinTarget::Classical128, 22)
+        .map_err(reason)
+}
 fn tree_base(spec: &crate::unified::UnifiedStepSpec) -> usize {
     if spec.transcript.is_some() {
-        PREFIX_TREE_BASE
+        if spec.fft_gkr.as_ref().is_some_and(|f| f.total_folds == 12) {
+            COMPACT_TREE_BASE
+        } else {
+            PREFIX_TREE_BASE
+        }
     } else {
         TREE_BASE
     }

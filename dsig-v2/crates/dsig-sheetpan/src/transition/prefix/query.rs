@@ -23,9 +23,11 @@ impl Query {
         v.extend(&s.bs_r_k);
         v.extend(&s.bs_r_i);
         v.extend(&s.bs_zp);
-        v.push(s.bs_gamma_ind);
+        if !s.bs_tau_i.is_empty() {
+            v.push(s.bs_gamma_ind);
+        }
         v.extend(&s.fft_r0);
-        v.extend((0..12).map(|i| fft::R_COEFFS_WORD / 8 + i));
+        v.extend((0..if s.rho.len() == 27 { 10 } else { 12 }).map(|i| fft::R_COEFFS_WORD / 8 + i));
         v.extend(&s.rho);
         // Remaining challenges in UnifiedStepCo::linear_query order.
         v.extend([s.alpha_in, s.gamma_w, s.gamma_be]);
@@ -76,7 +78,7 @@ impl Query {
         coords: &[E],
     ) -> Result<[E; 2], String> {
         if self.len() != coords.len()
-            || layout.bit_vars() != 29
+            || !matches!(layout.bit_vars(), 27 | 29)
             || pins.len() != spec.dynamic_positions.len()
             || spec.ring_frob.is_some()
             || spec.transcript.is_none()
@@ -84,9 +86,12 @@ impl Query {
         {
             return Err("unsupported projected key".into());
         }
-        let bs = spec.bshout.as_ref().ok_or("missing lookup")?;
+        let compact = layout.bit_vars() == 27;
+        if compact == spec.bshout.is_some() {
+            return Err("wrong lookup schedule".into());
+        }
         let fg = spec.fft_gkr.as_ref().ok_or("missing FFT")?;
-        if fg.final_vars != 12 {
+        if fg.final_vars != (if compact { 10 } else { 12 }) {
             return Err("wrong child polynomial size".into());
         }
         let mut at = 0usize;
@@ -103,7 +108,7 @@ impl Query {
             }
         };
         let outer = draw(spec.max_outer_vars());
-        let bs_ob = BinExtShoutObligation {
+        let bs_ob = spec.bshout.as_ref().map(|bs| BinExtShoutObligation {
             tau_i: draw(bs.log_n),
             r_k: draw(bs.log_k),
             r_i: draw(bs.log_n),
@@ -113,7 +118,7 @@ impl Query {
             read: E::ZERO,
             t_val: E::ZERO,
             ind_target: E::ZERO,
-        };
+        });
         let fft_ob = Radix4FftGkrObligation {
             r0: draw(fg.d_final()),
             r_coeffs: draw(fg.final_vars),
@@ -128,16 +133,7 @@ impl Query {
             prior_claims: &[],
         };
         let (correction, weight) = co
-            .linear_query(
-                layout,
-                None,
-                4,
-                outer,
-                Some(bs_ob),
-                None,
-                Some(fft_ob),
-                &mut draw,
-            )
+            .linear_query(layout, None, 4, outer, bs_ob, None, Some(fft_ob), &mut draw)
             .map_err(|e| format!("{e:?}"))?;
         if overflow || at != coords.len() {
             return Err("inconsistent public query schedule".into());

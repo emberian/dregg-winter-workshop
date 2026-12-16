@@ -110,14 +110,15 @@ impl<'a> Cross<'a> {
     /// Entry (i,j) sums W[h,i] M[h,j] over word addresses h. The view
     /// selector is part of h, so mixing the two matrices is linear.
     /// Future equality additions must see the entire concatenated table.
-    pub fn join(mut self, right: Self, words: &'a [u64], scale: BinExt) -> Self {
-        let (lo, hi) = words.split_at(words.len() / 2);
-        assert!(std::ptr::eq(self.words, lo) && std::ptr::eq(right.words, hi));
-        for (x, y) in self.entries.iter_mut().zip(right.entries) {
+    pub fn add_view(&mut self, index: usize, view: Self, scale: BinExt) {
+        let n = view.words.len();
+        assert!(std::ptr::eq(
+            &self.words[index * n..(index + 1) * n],
+            view.words
+        ));
+        for (x, y) in self.entries.iter_mut().zip(view.entries) {
             *x ^= scale * y;
         }
-        self.words = words;
-        self
     }
 
     pub fn rounds(

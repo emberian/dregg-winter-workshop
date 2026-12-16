@@ -1,4 +1,4 @@
-//! SFR2 proof-dependent contribution to the unified inner target.
+//! SFR2 and SFQ1 proof-dependent contributions to the unified inner target.
 //! The caller binds the correction at CORRECTION_WORD independently from
 //! public matrix constants, dynamic pin weights and the transcript target.
 //! Four prior claims enter separately through standard_claims::finish.
@@ -33,6 +33,13 @@ pub fn finish(
     spec: &mut UnifiedStepSpec,
 ) -> Result<E, String> {
     let n = slots.word_finals.len() + slots.be_finals.len();
+    // These counts are fixed by the registered child and its recorder.
+    // A missing lookup on an SFR2 transcript must never enable compact mode.
+    let with_lookup = match (slots.rho.len(), slots.bs_r_k.len()) {
+        (29, 14) => true,
+        (27, 0) => false,
+        _ => return Err("unsupported unified target profile".into()),
+    };
     if words.len() != layout.words()
         || layout
             .segments()
@@ -44,24 +51,21 @@ pub fn finish(
             .is_none_or(|s| s.vars != VARS)
         || n > MAX_TRIPLES
     {
-        return Err("SFR2 inner target layout".into());
+        return Err("inner target layout".into());
     }
     let w = &mut words[layout.word_range(main)];
     Region::write_slot(w, 0, BASE, 0, correction);
     let mut g = Gates::new(main, w, BASE + 1);
     let alpha = at(slots.alpha_in);
 
-    // Reverse Horner expansion in the exact order of next_a(). SFR2 has
-    // no RingFrob argument. The link coefficient is wholly in correction,
-    // so reserve its exponent with a zero term.
-    let mut acc = at(COEFFS_WORD / 8);
-    for i in [
-        CW_WORD / 8,
-        IND_TARGET_WORD / 8,
-        slots.bs_read,
-        slots.bs_t_val,
-    ] {
-        acc = g.fma(alpha.clone(), acc, at(i));
+    // Reverse Horner expansion in the exact order of next_a(). SFQ1
+    // consumes no lookup scales. Both profiles must still reserve one
+    // link exponent, whose contribution lives wholly in correction.
+    let mut acc = g.fma(alpha.clone(), at(COEFFS_WORD / 8), at(CW_WORD / 8));
+    if with_lookup {
+        for i in [IND_TARGET_WORD / 8, slots.bs_read, slots.bs_t_val] {
+            acc = g.fma(alpha.clone(), acc, at(i));
+        }
     }
     acc = g.mul(alpha.clone(), acc);
 
@@ -94,6 +98,16 @@ pub fn finish(
 
 #[test]
 fn inner_target_matches_forward_powers() {
+    compare_target(true);
+}
+
+#[test]
+fn sfq1_target_skips_lookup_powers() {
+    compare_target(false);
+}
+
+#[cfg(test)]
+fn compare_target(with_lookup: bool) {
     use crate::transition::join::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
@@ -103,7 +117,9 @@ fn inner_target_matches_forward_powers() {
     let claims = layout.id("claims").unwrap();
     let mut tx = BinTranscript::new(b"sfr2/target-test");
     let mut cells = (0..35).map(|i| [5 + 3 * i, 6 + 3 * i, 7 + 3 * i]);
-    let s = Slots {
+    let mut s = Slots {
+        rho: vec![0; if with_lookup { 29 } else { 27 }],
+        bs_r_k: if with_lookup { vec![0; 14] } else { vec![] },
         alpha_in: 0,
         gamma_w: 1,
         gamma_be: 2,
@@ -136,7 +152,9 @@ fn inner_target_matches_forward_powers() {
             }
         }
         scale *= alpha;
-        for i in [s.bs_t_val, s.bs_read].into_iter().chain(end) {
+        let tail = [s.bs_t_val, s.bs_read, end[0], end[1], end[2]];
+        let first = if with_lookup { 0 } else { 3 };
+        for &i in &tail[first..] {
             expected ^= scale * read(i);
             scale *= alpha;
         }
@@ -174,8 +192,15 @@ fn inner_target_matches_forward_powers() {
                 continue;
             }
             words[j] ^= 1;
-            assert!(check(&words).is_err());
+            if j == base + IND_TARGET_WORD && !with_lookup {
+                check(&words).unwrap();
+            } else {
+                assert!(check(&words).is_err());
+            }
             words[j] ^= 1;
         }
     }
+    s.rho.resize(if with_lookup { 27 } else { 29 }, 0);
+    let mut words = vec![0; layout.words()];
+    assert!(finish(&layout, main, claims, &s, E::ZERO, &mut words, &mut empty()).is_err());
 }

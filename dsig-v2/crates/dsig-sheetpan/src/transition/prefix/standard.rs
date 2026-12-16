@@ -1,6 +1,7 @@
 //! A proof of the ThreeStage verifier under a receiver-selected table.
 //! Only the public wiring query remains outside the proof. The receiver
 //! recomputes its responses from registered data and bound challenges.
+use super::tuple_lookup as tuples;
 use super::*;
 use super::{
     query::Query, standard_claims as claims, standard_lookup as ss, standard_unified as uni,
@@ -29,23 +30,38 @@ impl Input {
         wire[8] = 13;
         Ok(Self {
             kg: GkrProof::from_bytes(&wire).ok_or("Keccak shape")?,
-            lookup: SelfShoutProof {
-                read: z,
-                k_rounds: vec![vec![z; 2]; 18],
-                t_val: z,
-                e_val: z,
-                prod_rounds: vec![vec![z; 10]; 10],
-                prod_finals: vec![z; 9],
-                one_hot: Some((vec![vec![z; 3]; 14], [z; 6])),
-                lin_rounds: vec![vec![z; 2]; 17],
-                value: z,
+            lookup: if child.pcs.bit_vars == 27 {
+                SelfShoutProof {
+                    read: z,
+                    k_rounds: vec![vec![z; 2]; 13],
+                    t_val: z,
+                    e_val: z,
+                    prod_rounds: vec![vec![z; 14]; 7],
+                    prod_finals: vec![z; 13],
+                    one_hot: None,
+                    lin_rounds: vec![vec![z; 2]; 16],
+                    value: z,
+                }
+            } else {
+                SelfShoutProof {
+                    read: z,
+                    k_rounds: vec![vec![z; 2]; 18],
+                    t_val: z,
+                    e_val: z,
+                    prod_rounds: vec![vec![z; 10]; 10],
+                    prod_finals: vec![z; 9],
+                    one_hot: Some((vec![vec![z; 3]; 14], [z; 6])),
+                    lin_rounds: vec![vec![z; 2]; 17],
+                    value: z,
+                }
             },
             unified: uni::dummy(&child.spec),
             op: successor::dummy(&child.pcs),
         })
     }
-    fn read(r: &mut Reader<'_>) -> Result<Self, StepError> {
-        r.tag(b"SDF2").ok_or(StepError::Codec)?;
+    fn read(r: &mut Reader<'_>, compact: bool) -> Result<Self, StepError> {
+        r.tag(if compact { b"SFP1" } else { b"SDF2" })
+            .ok_or(StepError::Codec)?;
         let result = Self {
             kg: GkrProof::from_bytes(part(r)?).ok_or(StepError::Codec)?,
             lookup: SelfShoutProof::from_bytes(part(r)?).ok_or(StepError::Codec)?,
@@ -70,6 +86,59 @@ fn packed_header(child: &Key, digest: &[u8; 50], pins: &[u64]) -> (usize, Vec<u6
     (b.len(), out)
 }
 
+// The Slab statement is a tag and a 50-byte spec digest followed by
+// the public words. Link the unaligned packed bytes directly to the
+// original pins so the public interface grows once per query, not twice.
+fn bind_header(
+    layout: &Layout,
+    h: SegId,
+    main: SegId,
+    digest: &[u8; 50],
+    pins: &[u64],
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    use crate::structured::{StructWordLin as W, StructWordRegion, StructWordTerm as T};
+    use dsig_slab::word_ops::ShiftOp;
+    let raw = pins.len() + 8 + 6;
+    let range = layout.word_range(h);
+    if pins.is_empty() || raw + pins.len() > range.len() {
+        return Err("compact header layout".into());
+    }
+    words[range.start + raw..range.start + raw + pins.len()].copy_from_slice(pins);
+    for start in (0..pins.len()).step_by(250) {
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: main,
+            src_word_base: 0,
+            src_stride_log: 0,
+            dst_seg: h,
+            dst_word_base: raw,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: (start..(start + 250).min(pins.len()))
+                .map(|i| (uni::compact_pin_word(i), i))
+                .collect(),
+        });
+    }
+    let mut reg = StructWordRegion::new(h, layout.segment(h).vars - 6, 0);
+    let d = raw as i32 - 7;
+    let lo = T::shifted(0, ShiftOp::Sll(16), d);
+    let hi = T::shifted(0, ShiftOp::Srl(48), d - 1);
+    reg.push_xor(
+        7,
+        1,
+        W::same(0)
+            .with_term(lo)
+            .with_const(u16::from_le_bytes([digest[48], digest[49]]) as u64),
+    );
+    if pins.len() > 1 {
+        reg.push_xor(8, pins.len() - 1, W::same(0).with_term(lo).with_term(hi));
+    }
+    reg.push_xor(7 + pins.len(), 1, W::same(0).with_term(hi));
+    spec.word_regions.push(reg);
+    Ok(())
+}
+
 struct Compiled {
     assembly: successor::Assembly,
     query: Query,
@@ -91,15 +160,25 @@ fn compile(
 ) -> Result<Compiled, String> {
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
+    let compact = child.pcs.bit_vars == 27;
     let mut segments = successor::segments(13, true);
     segments.extend([
         ("kg", SEGMENT_VARS),
-        ("ss", ss::SEGMENT_VARS),
+        (
+            "ss",
+            if compact {
+                tuples::SEGMENT_VARS
+            } else {
+                ss::SEGMENT_VARS
+            },
+        ),
         ("main", uni::SEGMENT_VARS),
         ("claims", claims::VARS),
         (
             "header",
-            6 + (header + 6).next_power_of_two().ilog2() as usize,
+            6 + (header + 6 + if compact { pins.len() } else { 0 })
+                .next_power_of_two()
+                .ilog2() as usize,
         ),
     ]);
     let layout = Layout::new(&segments).map_err(reason)?;
@@ -113,9 +192,17 @@ fn compile(
     rec.absorb_const_count(size);
     let h = id("header");
     let first = layout.word_range(h).start;
-    spec.dynamic_positions.extend(first..first + header);
+
     words[first..first + header].copy_from_slice(&public);
-    rec.absorb_witness_words(h, 0, &public);
+    if compact {
+        rec.absorb_const_words(&public[..7]);
+        rec.absorb_witness_words(h, 7, &public[7..]);
+        bind_header(&layout, h, id("main"), &digest, pins, &mut words, &mut spec)?;
+        public.clear();
+    } else {
+        spec.dynamic_positions.extend(first..first + header);
+        rec.absorb_witness_words(h, 0, &public);
+    }
     for (i, w) in input.op.commitment.root.chunks_exact(8).enumerate() {
         words[first + header + i] = u64::from_le_bytes(w.try_into().unwrap());
     }
@@ -132,30 +219,54 @@ fn compile(
     spec.binext_regions.extend(kg.regions());
     spec.link_ranges.extend(kg.links());
     rec.absorb_const_word(1);
-    let shout = ss::StandardLookup {
-        seg: id("ss"),
-        arena: child.layout.id("cw").unwrap(),
-        queries: child.layout.id("reads").unwrap(),
-    };
-    shout.record(
-        &mut rec,
-        &mut dst,
-        &input.lookup,
-        &mut words[layout.word_range(shout.seg)],
-    )?;
-    spec.binext_regions.extend(shout.regions());
-
     let main = id("main");
     let aux = id("claims");
-    let prior = claims::prepare(
-        &layout,
-        main,
-        &child.layout,
-        &kg,
-        &shout,
-        &mut words,
-        &mut spec,
-    )?;
+    let prior = if compact {
+        let shout = tuples::TupleLookup {
+            seg: id("ss"),
+            arena: child.layout.id("tuples").unwrap(),
+            queries: child.layout.id("reads").unwrap(),
+        };
+        shout.record(
+            &mut rec,
+            &mut dst,
+            &input.lookup,
+            &mut words[layout.word_range(shout.seg)],
+        )?;
+        spec.binext_regions.extend(shout.regions());
+        claims::prepare_tuple(
+            &layout,
+            main,
+            &child.layout,
+            &kg,
+            &shout,
+            &mut words,
+            &mut spec,
+        )?
+    } else {
+        let shout = ss::StandardLookup {
+            seg: id("ss"),
+            arena: child.layout.id("cw").unwrap(),
+            queries: child.layout.id("reads").unwrap(),
+        };
+        shout.record(
+            &mut rec,
+            &mut dst,
+            &input.lookup,
+            &mut words[layout.word_range(shout.seg)],
+        )?;
+        spec.binext_regions.extend(shout.regions());
+
+        claims::prepare(
+            &layout,
+            main,
+            &child.layout,
+            &kg,
+            &shout,
+            &mut words,
+            &mut spec,
+        )?
+    };
     rec.absorb_const_word(2);
     let proof = &input.unified;
     let ports = uni::record(
@@ -172,7 +283,9 @@ fn compile(
     )?;
     public.extend_from_slice(pins);
     let s = &ports.slots;
-    standard_bs::finish(&layout, main, s, &mut words, &mut spec)?;
+    if !compact {
+        standard_bs::finish(&layout, main, s, &mut words, &mut spec)?;
+    }
     standard_fft::finish(
         &layout,
         main,
@@ -288,7 +401,7 @@ impl ProjectedVerifier<'_, '_> {
         let mut r = Reader::new(source);
         r.tag(MAGIC).ok_or(StepError::Codec)?;
         let outputs = read_outputs(&mut r, self.child.graph.nodes.len(), expected)?;
-        let input = Input::read(&mut r)?;
+        let input = Input::read(&mut r, false)?;
         let compiled = compile(
             &self.child.key,
             self.digest,
@@ -327,7 +440,7 @@ impl ProjectedVerifier<'_, '_> {
         }
         // Independent reference evaluation on the native transcript.
         // Compare both scalars before the inner equation, not just its result.
-        let input = Input::read(&mut Reader::new(wire))?;
+        let input = Input::read(&mut Reader::new(wire), false)?;
         let pins = self.child.values(&outputs)?;
         let child = &self.child.key;
         let mut native = BinTranscript::new(child.label());
@@ -444,3 +557,7 @@ impl ProjectedVerifier<'_, '_> {
             .map_err(StepError::Verifier)
     }
 }
+
+#[path = "ladder.rs"]
+mod ladder;
+pub use ladder::LayeredVerifier;

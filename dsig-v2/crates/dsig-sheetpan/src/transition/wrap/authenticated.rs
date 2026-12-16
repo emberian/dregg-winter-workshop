@@ -2,7 +2,7 @@
 //! the aligned state, commitment root and evaluation claim.
 use super::super::prefix::FoldProfile;
 use super::{
-    TREE_BASE, branch, fold_arith, leaves,
+    branch, fold_arith, leaves,
     opening::Key,
     pathdata, selector,
     successor::{self, Scope},
@@ -22,7 +22,40 @@ pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("twiddles", 18),
 ];
 const PROFILE: FoldProfile = FoldProfile::ThreeStage;
-use super::{DEPTHS, DRAWS as N, HEIGHTS};
+use super::{DRAWS as N, HEIGHTS, INSTANCES};
+
+/// Registered parameters fix every row before assigning a witness.
+/// Hash the packed base payload or all five limbs of each extension.
+/// Each payload is followed by the address and sponge padding.
+#[derive(Clone, Copy)]
+pub(super) struct PathLayout {
+    pub heights: [usize; 3],
+    pub widths: [usize; 3],
+    pub last: [usize; 3],
+}
+
+impl PathLayout {
+    pub fn new(compact: bool) -> Self {
+        let heights = if compact { [19, 16, 13] } else { HEIGHTS };
+        let depths = super::depths(compact);
+        let widths = [1 << depths[0], 5 << depths[1], 5 << depths[2]];
+        let mut blocks = 0;
+        let last = widths.map(|width| {
+            blocks += (width + 1) / leaves::RATE + 1;
+            blocks - 1
+        });
+        Self {
+            heights,
+            widths,
+            last,
+        }
+    }
+
+    fn fits(self, base: usize, calls: usize) -> bool {
+        let per_draw = self.last[2] + 1 + self.heights.into_iter().sum::<usize>();
+        calls <= base && N * per_draw <= INSTANCES.saturating_sub(base)
+    }
+}
 
 pub struct AuthenticatedOpening {
     key: Key,
@@ -88,15 +121,24 @@ pub(super) fn wire(
     t: &Ports,
     registration: bool,
 ) -> Result<(), String> {
-    if p.queries != N
-        || p.fold_schedule != DEPTHS
-        || p.stage_leaf_bits() != HEIGHTS
-        || p.word_vars + p.log_inv_rate != 27
+    let compact = p.bit_vars == 27;
+    let shape = PathLayout::new(compact);
+    let heights = shape.heights;
+    let expected = if compact {
+        super::compact_params()?
+    } else {
+        PROFILE.params(29)?
+    };
+    if *p != expected
+        || p.queries != N
+        || p.fold_schedule != super::depths(compact)
+        || p.stage_leaf_bits() != heights
     {
-        return Err("ThreeStage profile does not fit the opening circuit".into());
+        return Err("unregistered directed opening shape".into());
     }
-    if t.calls > TREE_BASE
-        || t.folds.len() != 14
+    let calls = spec.transcript.as_ref().map_or(t.calls, |rec| rec.t_calls);
+    if !shape.fits(super::tree_base(spec), calls)
+        || t.folds.len() != p.total_folds()
         || t.raw_queries.len() != N
         || op.pcs.inner_roots.len() != 2
     {
@@ -114,13 +156,13 @@ pub(super) fn wire(
     });
     let prefix = (data + t.state_word..data + t.state_word + 25)
         .chain(data + t.root_word..data + t.root_word + 6);
-    let claim = (0..29)
+    let claim = (0..p.bit_vars)
         .flat_map(|i| {
             let start = data + sumcheck::POINT_WORD + 8 * i;
             start..start + 5
         })
         .chain(data + sumcheck::VALUE_WORD..data + sumcheck::VALUE_WORD + 5);
-    if spec.dynamic_positions.len() != 193
+    if spec.dynamic_positions.len() != 43 + (p.bit_vars + 1) * 5
         || !spec.dynamic_positions[..31].iter().copied().eq(prefix)
         || !spec.dynamic_positions[43..].iter().copied().eq(claim)
         || !spec.dynamic_positions[31..43].iter().copied().eq(inner)
@@ -148,8 +190,26 @@ pub(super) fn wire(
         });
     };
     link(t.seg, t.query_word, 0, route, 0, 5, N, 1);
-    link(t.seg, t.alpha_word, 6, affine, fold_arith::ALPHA, 3, 14, 5);
-    link(t.seg, t.beta_word, 3, affine, fold_arith::BETA, 3, 14, 5);
+    link(
+        t.seg,
+        t.alpha_word,
+        6,
+        affine,
+        fold_arith::ALPHA,
+        3,
+        p.total_folds(),
+        5,
+    );
+    link(
+        t.seg,
+        t.beta_word,
+        3,
+        affine,
+        fold_arith::BETA,
+        3,
+        p.total_folds(),
+        5,
+    );
     link(
         affine,
         fold_arith::OUT[2] * 8,
@@ -165,8 +225,8 @@ pub(super) fn wire(
     for (q, &raw) in t.raw_queries.iter().enumerate() {
         words[start + q * 32] = raw;
     }
-    for (stage, height) in HEIGHTS.into_iter().enumerate() {
-        let shift = HEIGHTS[0] - height;
+    for (stage, height) in heights.into_iter().enumerate() {
+        let shift = heights[0] - height;
         let mask = (1u64 << height) - 1;
         let root = if stage == 0 {
             t.root_word
@@ -198,15 +258,15 @@ pub(super) fn wire(
     }
     spec.word_regions.push(indices);
     let paths = if registration {
-        pathdata::dummy()
+        pathdata::dummy(shape)
     } else {
-        pathdata::build(layout, words, p, &op.pcs, &t.raw_queries, &t.folds)?
+        pathdata::build(layout, words, p, &op.pcs, &t.raw_queries, &t.folds, shape)?
     };
-    leaves::build(layout, words, spec)?;
-    branch::build(layout, words, spec, &paths)?;
-    twiddle::build(layout, words, spec)?;
-    fold_arith::build(layout, words, spec, &t.folds)?;
-    selector::build(layout, words, spec)
+    leaves::build(layout, words, spec, shape)?;
+    branch::build(layout, words, spec, &paths, shape)?;
+    twiddle::build_for(layout, words, spec, compact)?;
+    fold_arith::build_for(layout, words, spec, &t.folds, compact)?;
+    selector::build_for(layout, words, spec, compact)
 }
 
 #[cfg(test)]
@@ -214,6 +274,21 @@ mod tests {
     use super::*;
     use dsig_binfield::wire::Reader;
     use dsig_slab::Bits;
+    #[test]
+    fn path_reservation_matches_both_registered_profiles() {
+        for (compact, heights, last, room) in [
+            (false, [21, 17, 13], [3, 8, 13], 2537),
+            (true, [19, 16, 13], [3, 6, 9], 3146),
+        ] {
+            let shape = PathLayout::new(compact);
+            assert_eq!(shape.heights, heights);
+            assert_eq!(shape.last, last);
+            assert!(shape.fits(room, room));
+            assert!(!shape.fits(room + 1, room));
+            assert!(!shape.fits(room, room + 1));
+        }
+    }
+
     #[test]
     #[ignore = "DWW_SFX_DIR native differential"]
     fn actual_authenticated_opening() {

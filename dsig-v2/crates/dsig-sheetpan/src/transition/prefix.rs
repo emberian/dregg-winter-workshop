@@ -37,7 +37,15 @@ mod standard_lookup;
 mod standard_target;
 #[path = "prefix/standard_unified.rs"]
 mod standard_unified;
+#[path = "prefix/tuple_lookup.rs"]
+mod tuple_lookup;
 pub use standard::ProjectedVerifier;
+#[path = "prefix/forest.rs"]
+mod forest;
+#[path = "prefix/forest_co.rs"]
+mod forest_co;
+pub use forest::{ProofTree, Segment, TreeNode};
+pub use standard::LayeredVerifier;
 
 const MAIN: [&str; 2] = ["left", "right"];
 const EXTRA: [[&str; 6]; 2] = [

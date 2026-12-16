@@ -1,5 +1,5 @@
-//! Binary reduction with the same six-coordinate projection as a single
-//! UnifiedStepCo. Only the transcript that receives the two original
+//! Ordered multi-view reduction with the same six-coordinate projection as a single
+//! UnifiedStepCo. Only the transcript that receives the original
 //! prefixes, boundaries and joint messages advances the live protocol.
 
 use super::{LABEL_UNI_INNER, UnifiedError, UnifiedStepCo, UnifiedStepProof};
@@ -16,53 +16,68 @@ pub(crate) fn binary_inner(
     views: [(UnifiedStepCo<'_>, &Layout); 2],
     mix: impl FnOnce(&mut BinTranscript) -> (BinExt, Vec<BinExt>),
 ) -> Result<(Vec<UnifiedStepProof>, Inner), UnifiedError> {
-    let half = words.len() / 2;
-    if half == 0
-        || views
-            .iter()
-            .any(|(_, layout)| layout.words() * 2 != words.len())
+    many_inner(words, boundary, t, &views, |tx| {
+        let (m, c) = mix(tx);
+        (vec![BinExt::ONE, m], c)
+    })
+}
+
+/// The final coordinates choose a view. Apply the same mixer to each
+/// view in both passes. Padded views have zero local weights. The shared
+/// boundary still sees the entire table, including its padding.
+pub(crate) fn many_inner(
+    words: &[u64],
+    boundary: &[Claim],
+    t: &mut BinTranscript,
+    views: &[(UnifiedStepCo<'_>, &Layout)],
+    mix: impl FnOnce(&mut BinTranscript) -> (Vec<BinExt>, Vec<BinExt>),
+) -> Result<(Vec<UnifiedStepProof>, Inner), UnifiedError> {
+    let n = views.first().ok_or(UnifiedError::Shape)?.1.words();
+    if n.checked_mul(views.len().next_power_of_two()) != Some(words.len())
+        || views.iter().any(|(_, layout)| layout.words() != n)
     {
         return Err(UnifiedError::Shape);
     }
-    let (lo, hi) = words.split_at(half);
-    let [(left, a), (right, b)] = views;
-    let tables = [
-        Bits {
-            layout: a,
-            words: lo,
-        },
-        Bits {
-            layout: b,
-            words: hi,
-        },
-    ];
+    let table = |i: usize| Bits {
+        layout: views[i].1,
+        words: &words[i * n..(i + 1) * n],
+    };
     let mut replay = t.clone();
-    let mut l = Cross::new(lo);
-    let mut r = Cross::new(hi);
-    let p = left.prove_prefix_into(&tables[0], t, &mut l)?;
-    let q = right.prove_prefix_into(&tables[1], t, &mut r)?;
-    let (m, coeffs) = mix(t);
-    assert_eq!(coeffs.len(), boundary.len());
-    let mut joint = l.join(r, words, m);
+    let mut crosses = Vec::with_capacity(views.len());
+    let mut proofs = Vec::with_capacity(views.len());
+    for (i, (co, _)) in views.iter().enumerate() {
+        let local = table(i);
+        let mut cross = Cross::new(local.words);
+        proofs.push(co.prove_prefix_into(&local, t, &mut cross)?);
+        crosses.push(cross);
+    }
+    let (scales, coeffs) = mix(t);
+    if scales.len() != views.len() || coeffs.len() != boundary.len() {
+        return Err(UnifiedError::Shape);
+    }
+    let mut joint = Cross::new(words);
+    for (i, child) in crosses.into_iter().enumerate() {
+        joint.add_view(i, child, scales[i]);
+    }
     for ((z, _), &c) in boundary.iter().zip(&coeffs) {
         joint.add_eq(z, c);
     }
     let (rounds, point) = joint.rounds(LABEL_UNI_INNER, t);
-
-    // The same six challenges bind both children. Place each directly
-    // into its half, with the mixer on the right child only. Equality
-    // terms already span both views and have their own coefficients.
     let mut weights = vec![BinExt::ZERO; words.len()];
-    let (lo, hi) = weights.split_at_mut(half);
-    let a = left.prove_prefix_into(&tables[0], &mut replay, &mut Bound::new(&point, lo))?;
-    let b = right.prove_prefix_into(&tables[1], &mut replay, &mut Bound::scaled(&point, hi, m))?;
-    assert!(p == a && q == b, "nondeterministic binary prefix");
+    for (i, (co, _)) in views.iter().enumerate() {
+        let mut slice = Bound::scaled(&point, &mut weights[i * n..(i + 1) * n], scales[i]);
+        if proofs[i] != co.prove_prefix_into(&table(i), &mut replay, &mut slice)? {
+            return Err(UnifiedError::Shape);
+        }
+    }
     let mut bound = Bound::new(&point, &mut weights);
     for ((z, _), c) in boundary.iter().zip(coeffs) {
         bound.add_eq(z, c);
     }
-    let inner = finish(weights, words, LABEL_UNI_INNER, t, rounds, point);
-    Ok((vec![p, q], inner))
+    Ok((
+        proofs,
+        finish(weights, words, LABEL_UNI_INNER, t, rounds, point),
+    ))
 }
 
 #[cfg(test)]
@@ -76,10 +91,21 @@ mod tests {
     #[test]
     fn joint_matches_dense_transcript() {
         let mut rng = SplitMix64::new(0x5d62);
-        for vars in [14, 15, 16, 18] {
-            let layout = Layout::new(&[("child", vars - 1)]).unwrap();
+        for (count, vars) in [
+            (2usize, 14),
+            (2, 15),
+            (2, 16),
+            (2, 18),
+            (1, 14),
+            (3, 15),
+            (4, 16),
+            (5, 17),
+        ] {
+            let physical = count.next_power_of_two();
+            let local = vars - physical.ilog2() as usize;
+            let layout = Layout::new(&[("child", local)]).unwrap();
             let n = layout.words();
-            let mut words: Vec<_> = (0..2 * n)
+            let mut words: Vec<_> = (0..physical * n)
                 .map(|i| match i % 6 {
                     1 => 0,
                     2 => u64::MAX,
@@ -89,7 +115,7 @@ mod tests {
             for lane in words.chunks_exact_mut(4) {
                 lane[2] = lane[0] & lane[1];
             }
-            let mut region = StructWordRegion::new(layout.id("child").unwrap(), vars - 9, 2);
+            let mut region = StructWordRegion::new(layout.id("child").unwrap(), local - 8, 2);
             region.push_and(
                 0,
                 n / 4,
@@ -114,7 +140,9 @@ mod tests {
                     t.absorb_ext(b"sheetpan/boundary-point", z);
                     t.absorb_ext(b"sheetpan/boundary-value", &[*v]);
                 }
-                (t.challenge_ext(), t.challenge_exts(boundary.len()))
+                let mut scales = vec![BinExt::ONE];
+                scales.extend(t.challenge_exts(count - 1));
+                (scales, t.challenge_exts(boundary.len()))
             };
 
             // Each prefix adds a local equality and overlapping word pins.
@@ -132,12 +160,20 @@ mod tests {
                 transcript: None,
                 squeeze: None,
             };
-            let pins = [0, n].map(|k| [words[k], words[k + n - 1], words[k]]);
-            let prior = [0, n].map(|k| {
-                let z = t.challenge_exts(vars - 1);
-                let v = mle_eval_bits(&words[k..k + n], &z);
-                [(z, v)]
-            });
+            let pins: Vec<_> = (0..count)
+                .map(|i| {
+                    let k = i * n;
+                    [words[k], words[k + n - 1], words[k]]
+                })
+                .collect();
+            let prior: Vec<_> = (0..count)
+                .map(|i| {
+                    let k = i * n;
+                    let z = t.challenge_exts(local);
+                    let v = mle_eval_bits(&words[k..k + n], &z);
+                    [(z, v)]
+                })
+                .collect();
             let view = |i: usize| UnifiedStepCo {
                 spec: &spec,
                 vk_digest: [i as u8; 50],
@@ -145,11 +181,11 @@ mod tests {
                 prior_claims: &prior[i],
             };
             let mut dense = t.clone();
-            let views = std::array::from_fn(|i| (view(i), &layout));
-            let (proofs, inner) = binary_inner(&words, &boundary, &mut t, views, mix).unwrap();
+            let views: Vec<_> = (0..count).map(|i| (view(i), &layout)).collect();
+            let (proofs, inner) = many_inner(&words, &boundary, &mut t, &views, mix).unwrap();
 
             let mut w = vec![BinExt::ZERO; 1 << vars];
-            for (i, dst) in w.chunks_mut(n * 64).enumerate() {
+            for (i, dst) in w.chunks_mut(n * 64).take(count).enumerate() {
                 let table = Bits {
                     layout: &layout,
                     words: &words[i * n..(i + 1) * n],
@@ -160,8 +196,10 @@ mod tests {
                 );
             }
             let (m, coeffs) = mix(&mut dense);
-            for x in &mut w[n * 64..] {
-                *x *= m;
+            for (row, scale) in w.chunks_mut(n * 64).zip(m) {
+                for x in row {
+                    *x *= scale;
+                }
             }
             for ((z, _), c) in boundary.iter().zip(coeffs) {
                 add_prior_claim(&mut w, z, c);

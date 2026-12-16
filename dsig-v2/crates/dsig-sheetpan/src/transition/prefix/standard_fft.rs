@@ -1,4 +1,4 @@
-//! Six radix-four FFT-GKR finals for the SFR2 verifier. The recorder
+//! Radix-four FFT-GKR finals for SFR2 and projected proofs. The recorder
 //! supplies the round chains and their challenges. These rows bind the
 //! chains to one another and to the two outgoing linear obligations.
 use super::{
@@ -11,17 +11,18 @@ use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt as E, pcs::Subspaces};
 use dsig_slab::{Layout, SegId};
 
-const D: usize = 15;
-const LAYERS: usize = 6;
+const MAX_D: usize = 15;
+const MAX_FINAL_VARS: usize = 12;
 const START: usize = 7000;
 
-// One contiguous output block on the unified segment. All offsets are
-// segment-relative words. Every extension occupies 8 words.
+// Fixed output starts for both profiles, in segment-relative words.
+// Active extents are d_final and final_vars, respectively. Inactive
+// suffixes never enter the lookup or query. Each slot is eight words.
 pub const CW_WORD: usize = 8 * START;
 pub const COEFFS_WORD: usize = CW_WORD + 8;
 pub const R0_WORD: usize = COEFFS_WORD + 8;
-pub const R_COEFFS_WORD: usize = R0_WORD + 8 * D;
-const SCRATCH: usize = R_COEFFS_WORD / 8 + 2 * LAYERS;
+pub const R_COEFFS_WORD: usize = R0_WORD + 8 * MAX_D;
+const SCRATCH: usize = R_COEFFS_WORD / 8 + MAX_FINAL_VARS;
 
 pub fn finish(
     layout: &Layout,
@@ -31,31 +32,46 @@ pub fn finish(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
+    // A first projection contains the original 26-bit planar FFT.
+    // A second projection consumes a 27-bit tuple FFT. Subsequent
+    // projected children use the same tuple terminal at d0 = 25.
+    match (
+        fg.order,
+        fg.d0,
+        fg.total_folds,
+        fg.final_vars,
+        fg.log_inv_rate,
+    ) {
+        (CodewordOrder::Planar, 26, 11, 12, 3)
+        | (CodewordOrder::Tuple, 27, 14, 10, 3)
+        | (CodewordOrder::Tuple, 25, 12, 10, 3) => (),
+        _ => return Err("unsupported FFT profile".into()),
+    }
+    let d = fg.d_final();
+    let layers = fg.num_layers();
     if words.len() != layout.words()
         || layout
             .segments()
             .get(main.0)
             .is_none_or(|s| s.vars != SEGMENT_VARS)
-        || (fg.d0, fg.total_folds, fg.final_vars, fg.log_inv_rate) != (26, 11, 12, 3)
-        || fg.order != CodewordOrder::Planar
-        || slots.fft_r0.len() != D
-        || slots.fft_initial.len() != LAYERS
-        || slots.fft_final.len() != LAYERS
-        || slots.fft_rho.len() != LAYERS
-        || slots.fft_finals.len() != LAYERS
-        || slots.fft_betas.len() != LAYERS
+        || slots.fft_r0.len() != d
+        || slots.fft_initial.len() != layers
+        || slots.fft_final.len() != layers
+        || slots.fft_rho.len() != layers
+        || slots.fft_finals.len() != layers
+        || slots.fft_betas.len() != layers
     {
-        return Err("SFR2 FFT finals layout".into());
+        return Err("FFT finals layout".into());
     }
     let mut chain = Gates::new(main, &mut words[layout.word_range(main)], SCRATCH);
     let subs = Subspaces::coset(fg.d0, fg.total_folds + fg.final_vars);
     let mut r = slots.fft_r0.clone();
     let mut carried = at(slots.fft_cw_val);
-    for layer in 0..LAYERS {
-        let q = D - 2 * layer - 2;
+    for layer in 0..layers {
+        let q = d - 2 * layer - 2;
         let rho = &slots.fft_rho[layer];
         if rho.len() != q {
-            return Err("SFR2 FFT sumcheck width".into());
+            return Err("FFT sumcheck width".into());
         }
         chain
             .row
@@ -115,24 +131,36 @@ pub fn finish(
 
 #[test]
 fn sfr2_fft_layer_finals_match_native() {
+    compare_fft(CodewordOrder::Planar, 26, 11, 12);
+}
+
+#[test]
+fn projected_fft_layer_finals_match_native() {
+    compare_fft(CodewordOrder::Tuple, 27, 14, 10);
+    compare_fft(CodewordOrder::Tuple, 25, 12, 10);
+}
+
+#[cfg(test)]
+fn compare_fft(order: CodewordOrder, d0: usize, total_folds: usize, final_vars: usize) {
     use crate::fft_gkr::{deg4_monomial_next_claim, eval_additive_fft_layers, write_planar_cw};
     use crate::structured::RowBinExtRegion as Region;
     use dsig_binfield::{BinTranscript, GF2_64};
     use dsig_field::rng::SplitMix64;
     use dsig_slab::Bits;
+    let d = final_vars + 3;
     let layout = Layout::new(&[
-        ("cw", 24),
-        ("coeffs", 21),
+        ("cw", d + 9),
+        ("coeffs", final_vars + 9),
         ("main", super::standard_unified::SEGMENT_VARS),
     ])
     .unwrap();
     let main = layout.id("main").unwrap();
     let fg = Radix4FftGkrSpec {
-        d0: 26,
-        total_folds: 11,
-        final_vars: 12,
+        d0,
+        total_folds,
+        final_vars,
         log_inv_rate: 3,
-        order: CodewordOrder::Planar,
+        order,
         cw_seg: layout.id("cw").unwrap(),
         coeffs_seg: layout.id("coeffs").unwrap(),
         coeffs_sub: 0,
@@ -140,14 +168,22 @@ fn sfr2_fft_layer_finals_match_native() {
     assert!(fg.validate(&layout));
     let mut words = vec![0; layout.words()];
     let mut rng = SplitMix64::new(0x4f50454e);
-    let coeffs: Vec<_> = (0..4096)
+    let coeffs: Vec<_> = (0..1usize << final_vars)
         .map(|_| E([(); 5].map(|_| GF2_64(rng.next_u64()))))
         .collect();
     for (i, &c) in coeffs.iter().enumerate() {
         Region::write_slot(&mut words[layout.word_range(fg.coeffs_seg)], 0, i, 0, c);
     }
-    let code = eval_additive_fft_layers(&coeffs, 26, 11, 12, 3);
-    write_planar_cw(&mut words[layout.word_range(fg.cw_seg)], D, &code[0]);
+    let code = eval_additive_fft_layers(&coeffs, d0, total_folds, final_vars, 3);
+    let cw = &mut words[layout.word_range(fg.cw_seg)];
+    match order {
+        CodewordOrder::Planar => write_planar_cw(cw, d, &code[0]),
+        CodewordOrder::Tuple => {
+            for (i, &x) in code[0].iter().enumerate() {
+                Region::write_slot(cw, 0, i, 0, x);
+            }
+        }
+    }
     let mut tx = BinTranscript::new(b"three-stage-fft-finals");
     let (proof, _) = fg.prove(&layout, &words, &mut tx.clone());
     let native = fg.verify(&proof, &mut tx.clone()).unwrap();
@@ -164,7 +200,7 @@ fn sfr2_fft_layer_finals_match_native() {
             n += 1;
             i
         };
-        slots.fft_r0 = tx.challenge_exts(D).into_iter().map(&mut put).collect();
+        slots.fft_r0 = tx.challenge_exts(d).into_iter().map(&mut put).collect();
         tx.absorb_ext(b"cw", &[proof.cw_val]);
         slots.fft_cw_val = put(proof.cw_val);
         let mut current = proof.cw_val;
@@ -204,14 +240,20 @@ fn sfr2_fft_layer_finals_match_native() {
     };
     check(&words).unwrap();
     let out = &words[layout.word_range(main)];
-    let expected = [native.cw_val, native.coeffs_val]
-        .into_iter()
-        .chain(native.r0)
-        .chain(native.r_coeffs);
-    for (j, target) in expected.enumerate() {
-        assert_eq!(Region::read_slot(out, 0, START + j, 0), target);
+    let expected = [
+        (CW_WORD / 8, native.cw_val),
+        (COEFFS_WORD / 8, native.coeffs_val),
+    ]
+    .into_iter()
+    .chain((R0_WORD / 8..).zip(native.r0))
+    .chain((R_COEFFS_WORD / 8..).zip(native.r_coeffs));
+    for (i, target) in expected {
+        assert_eq!(Region::read_slot(out, 0, i, 0), target);
     }
-    for i in (0..n).chain(START..SCRATCH) {
+    for i in (0..n)
+        .chain(START..R0_WORD / 8 + d)
+        .chain(R_COEFFS_WORD / 8..R_COEFFS_WORD / 8 + final_vars)
+    {
         let at = layout.word_range(main).start + 8 * i;
         words[at] ^= 1;
         assert!(check(&words).is_err(), "unbound FFT scalar {i}");
