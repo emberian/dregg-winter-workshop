@@ -21,6 +21,22 @@ fn read<'a>(bytes: &mut &'a [u8]) -> Checked<&'a [u8]> {
     take(bytes, n as usize)
 }
 
+// Templates are compiler-derived, never decoded from the archive.
+// Keep the export key unambiguous even if new call kinds are added.
+fn validate_links(calls: &[Call]) -> Checked<()> {
+    for (i, c) in calls.iter().enumerate() {
+        for &(dst, src, start, len) in &c.links {
+            if src >= i
+                || !matches!((start, len), (0, 256) | (512, 512))
+                || dst.checked_add(len).is_none_or(|end| end > c.bits.len())
+            {
+                return Err("invalid dependency");
+            }
+        }
+    }
+    Ok(())
+}
+
 // Both sides derive every input source and the last 16,384 output positions.
 // Verification never evaluates a BLAKE3 compression.
 pub fn run(
@@ -36,8 +52,14 @@ pub fn run(
     // Bound memory before building lane templates, even for repeat mode.
     // Each chunk contributes ceil(bytes/64) calls and each parent adds
     // one. Replace the final call with 32 outputs, or repeat every tree.
+    if images.is_empty() || parent.len() != 2048 || child.len() != 2048 {
+        return Err("invalid transition dimensions");
+    }
     let mut count = 0;
     for (_, data) in images {
+        if data.is_empty() {
+            return Err("empty image");
+        }
         let tree = data.len().div_ceil(64) + data.len().div_ceil(1024) - 1;
         count += if mode == "repeat" {
             32 * tree
@@ -49,11 +71,13 @@ pub fn run(
         }
     }
     let (calls, ends) = plan(images, parent, mode != "repeat");
+    assert_eq!(count, calls.len(), "schedule cost");
     let (calls, ends) = if matches!(mode, "shared" | "wide" | "joined" | "single" | "packed") {
         intern(calls, ends)
     } else {
         (calls, ends)
     };
+    validate_links(&calls)?;
     let circuit = circuit();
     // Memory policy belongs to the caller, never the receipt.
     let limit = match mode {
@@ -228,7 +252,9 @@ pub fn run(
                 }
                 wiring.fix(p, buf[j / 8] >> (j % 8) & 1 != 0);
             }
-            archive.extend_from_slice(buf);
+            if proof.is_none() {
+                archive.extend_from_slice(buf);
+            }
             stmt.extend_from_slice(buf);
         }
         eprintln!(
@@ -278,6 +304,27 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_forward_and_mis_sized_cuts() {
+        let (mut nodes, _) = plan(&[(false, vec![0; 174])], &[0; 2048], true);
+        validate_links(&nodes).unwrap();
+        nodes[1].links[0].1 = 2;
+        assert_eq!(validate_links(&nodes), Err("invalid dependency"));
+        nodes[1].links[0] = (0, 0, 0, 512);
+        assert_eq!(validate_links(&nodes), Err("invalid dependency"));
+        assert_eq!(
+            run(
+                &[(false, vec![])],
+                &[0; 2048],
+                &[0; 2048],
+                "shared",
+                None,
+                ""
+            ),
+            Err("empty image")
+        );
+    }
 
     #[test]
     fn full_packed_column_and_signed_accumulator_link() {
