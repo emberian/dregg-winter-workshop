@@ -1,6 +1,6 @@
 # Can a remote encrypted worker tell which lease opened the stream?
 
-16 December 2026 · private Unix socket pilot · compact successor grants only
+16 December 2026 · private Unix socket pilot · compact primary and successor grants
 
 **Keep the grant, activation and first registration distinct.** Provisioning
 records the private channel and its funding pin. The new handshake confirms
@@ -31,6 +31,22 @@ invitation header and a digest of the reservation, acceptance and funding
 pin. Changing the grant, operator or funding snapshot changes the proof.
 The buyer's DPW client still pins the operator's Ed448 and ML-DSA keys.
 
+The count at byte 40 of the 73-byte buyer hello measures **work still
+to serve**. The [signed reservation](../../dreggference/crates/dreggference-sdk/src/provider_market/wire.rs)
+and signer-side `ticks` instead measure collateral. An initial order
+reserves five ticks but purchases at most four groups. Its invitation ID
+binds the initial leaf. A suffix reserves only the remaining groups.
+Both roles check the signed ask and selected lease against this mapping.
+The [worker](../../dark-pouw/dark-pouw-worker.cpp) always starts with zero
+credit on a fresh leaf.
+
+| Lease | Reserved ticks | Hello and worker cap | Worker projection base |
+|---|---:|---:|---|
+| Primary | 5 | 4 | 0 (omit `--pool5-base`) |
+| After 24 | 3 | 3 | 24 |
+| After 48 | 2 | 2 | 48 |
+| After 72 | 1 | 1 | 72 |
+
 Authenticating only the opening would leave room for subsequent byte
 substitution. Separate request and reply keys derived from the handshake
 authenticate each ordered record, up to 65,536 payload bytes. A 4-byte
@@ -56,6 +72,8 @@ independently of the Rust signature checks and C++ admission logic.
 |---|---|
 | Replay the buyer proof against a different operator nonce | Reject before launch |
 | Change the seat during confirmation | Reject even though the proof still matches |
+| Both sides agree on a primary with only four reserved ticks or a substituted invitation ID | Reject even when both copies match |
+| Buyer supplies no projection offset or tick count for a fresh compact primary | Request four service groups and start the worker without an offset |
 | Change either funding pin, held request digest, public pin, signed record or activation key | No joint session |
 | Reuse a record on another connection, in reverse or at a different position | Reject before forwarding |
 | Start with consumed admission or stale credit | No worker execution |

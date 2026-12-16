@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bind a single R1 successor to its signed grant and private stream.
+"""Bind one R1 primary or successor to its signed grant and private stream.
 
 DRGACT02 authenticates both directions using the compact grant's dedicated
 activation key. The trusted private transport still supplies confidentiality.
@@ -75,20 +75,34 @@ def match_seat(state, leaf, job):
             and not (state / leaf.hex() / "released").exists(), "inactive operator seat")
 
 
+def reserved_ticks(ticks):
+    # DRGACT02 carries the service budget. The funded primary has a
+    # fifth collateral tick which must never reach the worker as credit.
+    require(1 <= ticks <= 4, "invalid service budget")
+    return 5 if ticks == 4 else ticks
+
+
 def context(job_dir, leaf, ticks, *, operator=False):
     # Fixed one-lease DRGHLD01 format. Both Rust endpoints verified ML-DSA
     # before provisioning activation.key. It commits to the channel opening,
     # funding pin, index, reservation and acceptance. Do not open the channel
     # or the operator signing key in this adapter.
-    require(len(leaf) == 32 and any(leaf) and 1 <= ticks <= 3, "invalid suffix")
+    require(len(leaf) == 32 and any(leaf), "invalid activation leaf")
+    capacity = reserved_ticks(ticks)
     reservation = exact_file(job_dir / "reservation", 4199)
     acceptance = exact_file(job_dir / "acceptance", 2420)
     key = exact_file(job_dir / "activation.key", 32)
     require(any(key) and reservation[:11] == b"DRGHLD01\1\0\0"
             and reservation[43:75] == leaf and reservation[115:123] == b"DRGASK01"
-            and int.from_bytes(reservation[-20:-16], "little") == ticks,
-            "inconsistent suffix grant")
+            # DRGASK01 starts at 115, its capacity at 115+248. The
+            # trailing 84-byte lease stores its selected ticks at 64.
+            and int.from_bytes(reservation[363:367], "little") == capacity
+            and int.from_bytes(reservation[-20:-16], "little") == capacity,
+            "inconsistent activation grant")
     job = reservation[123:155]
+    if ticks == 4:
+        require(job == digest(b"bonsai/private-primary/v1" + leaf),
+                "primary invitation differs from funded leaf")
     if operator:
         match_seat(job_dir.parent, leaf, job)
     else:
@@ -243,7 +257,7 @@ def serve(endpoint, state, journal):
             session = None
         else:
             held, leaf, ticks, session = accept(peer, state)
-        require(exact_file(held / "ticks", 1) == bytes([ticks]), "wrong reservation")
+        require(exact_file(held / "ticks", 1) == bytes([reserved_ticks(ticks)]), "wrong reservation")
         require(exact_file(held / "credit", 33) == leaf + b"\0", "expected fresh credit")
         # The C++ journal owns the atomic first-registration decision.
         # This early check merely avoids relaunching a known consumed leaf.
@@ -266,10 +280,12 @@ def serve(endpoint, state, journal):
             os.dup2(worker.fileno(), 0)
             worker.close()
         exe = os.environ["DPW_REAL_WORKER"]
+        # A primary starts at matrix zero. Only a suffix takes --pool5-base.
+        offset = [] if ticks == 4 else ["--pool5-base", str(96 - 24 * ticks)]
         os.execv(exe, [exe, "--private-socket", "--mode", "stream", "--model-id", "1",
                        "--threads", "2", "--model", os.environ["DREGG_BONSAI_2B_GGUF"],
                        "--key-file", str(state / "key"), "--pool5-window", str(held / "credit"),
-                       "--pool5-admissions", str(journal), "--pool5-base", str(96 - 24 * ticks),
+                       "--pool5-admissions", str(journal), *offset,
                        "--pool5-ticks", str(ticks), "--verbose"])
 
 
@@ -281,9 +297,12 @@ def bridge():
     require("--key-file" not in sys.argv, "unexpected key")
     window = Path(field("--pool5-window"))
     credit = exact_file(window, 33)
-    ticks = int(field("--pool5-ticks"))
-    require(credit[-1] == 0 and 1 <= ticks <= 3
-            and int(field("--pool5-base")) == 96 - ticks * 24, "bad suffix")
+    require(credit[-1] == 0, "expected fresh credit")
+    ticks = int(field("--pool5-ticks")) if "--pool5-ticks" in sys.argv else 4
+    if ticks == 4:
+        require("--pool5-base" not in sys.argv and not legacy(), "bad primary activation")
+    else:
+        require(1 <= ticks <= 3 and int(field("--pool5-base")) == 96 - ticks * 24, "bad suffix")
     endpoint = Path(os.environ["DREGG_TENDER_DIR_REMOTE"])
     port = Path(field("--port-file"))
     with socket.socket() as listener:
