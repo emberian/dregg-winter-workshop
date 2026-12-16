@@ -35,6 +35,8 @@ import Hfhss.LpnDigits
 import Hfhss.RssWeights
 import Hfhss.MaxFreeSoftmax
 import Hfhss.GdnChunk
+import Hfhss.ChunkInverse
+import Hfhss.CounterfactualGdn
 import Hfhss.GdnForest
 import Hfhss.PcgSacrifice
 import Hfhss.RnsBconvBytes
