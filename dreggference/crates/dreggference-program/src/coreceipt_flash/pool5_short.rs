@@ -8,7 +8,7 @@ use super::{
     AccountView, Address, Clock, DreggError, Pool5Error, Pool5State, ProgramError, ProgramResult,
     Sysvar, POOL5_QUAD_DEPTH, SEED_POOL5,
 };
-use dreggference_wire::pool5_short::ShortClose;
+use dreggference_wire::pool5_short::{ShortClose, ShortReceipt};
 
 /// [sponsor (signer, w), pool (w), nullifier (w), system].
 /// The sponsor has no choice of amounts or destinations. The existing
@@ -24,7 +24,7 @@ pub(crate) fn close(
     };
     require_program_owned(pool, program_id)?;
     let slot = Clock::get()?.slot;
-    let (pool_id, result) = {
+    let (pool_id, tick, result) = {
         let data = pool.try_borrow()?;
         let state = Pool5State::load(&*data).ok_or(err(DreggError::Pool5Invalid))?;
         check_bump(
@@ -43,13 +43,19 @@ pub(crate) fn close(
         if args.index >= state.next_leaf_index() || !state.is_known_root(&result.pool_root) {
             return Err(perr(Pool5Error::UnknownRoot));
         }
-        (*state.pool_id(), result)
+        (*state.pool_id(), args.tick, result)
     };
     create_pool5_nullifier(program_id, payer, marker, &pool_id, &result.nullifier, slot)?;
+    let mut first = None;
     for cm in [result.payee, result.refund] {
         if cm != [0; 32] {
-            insert_pool5_leaf(pool, cm)?;
+            first.get_or_insert(insert_pool5_leaf(pool, cm)?);
         }
     }
-    Ok(())
+    ShortReceipt {
+        tick,
+        first_output: first.ok_or(err(DreggError::Pool5Invalid))?,
+    }
+    .attach(&mut super::writable_data(marker)?)
+    .ok_or(err(DreggError::InvalidAccountData))
 }
