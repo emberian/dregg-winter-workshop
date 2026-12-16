@@ -2188,7 +2188,7 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
 struct pool5_decode_window {
     std::string path;
     digest leaf{};
-    uint64_t registered = 0, answered = 0;
+    uint64_t registered = 0, answered = 0, prefix = 0;
     bool staged = false;
 
     bool read_credit(digest & channel, uint8_t & paid) const {
@@ -2203,10 +2203,10 @@ struct pool5_decode_window {
     bool admit(uint32_t type, const bytes & p) const {
         if (type == MSG_HELLO) return !registered;
         if (type == MSG_REGISTER_PACKED_GROUP)
-            return registered < 96 && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
-                && read_u64_le(p.data() + 8) == registered;
+            return prefix + registered < 96 && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
+                && read_u64_le(p.data() + 8) == prefix + registered;
         if (type == MSG_STAGE_PACKED_KSK)
-            return registered == 96 && !staged && p.size() >= 61 && read_u32_le(p.data() + 53) == 1;
+            return prefix + registered == 96 && !staged && p.size() >= 61 && read_u32_le(p.data() + 53) == 1;
         // Exactly one inline-authorized query per barrier, with no DRGTAB01
         // fee or ticks. serve_packed_multi verifies the signature and roots.
         constexpr size_t sub = DPW_MULTI_HEADER_BYTES_CONST + 4;
@@ -2217,7 +2217,7 @@ struct pool5_decode_window {
         const uint8_t * auth = q + 20;
         digest channel{};
         uint8_t paid = 0;
-        return (q[19] & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) && read_u64_le(q + 8) == answered + 1
+        return (q[19] & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) && read_u64_le(q + 8) == answered - prefix + 1
             && read_u64_le(auth + 32) == answered + 1 && read_u64_le(auth + 112) == 0
             && std::equal(leaf.begin(), leaf.end(), auth) && read_credit(channel, paid)
             && channel == leaf && paid == answered / 24;
@@ -2643,7 +2643,10 @@ int main(int argc, char ** argv) {
     if (!window.path.empty()) {
         uint8_t paid = 0;
         if (host != "127.0.0.1" || opt.mode != "stream" || !window.read_credit(window.leaf, paid)
-            || paid || window.leaf == digest{}) usage();
+            || paid >= 4 || window.leaf == digest{}) usage();
+        // Only the operator can restart, at a durable paid boundary with
+        // the previous connection gone. GIDs restart, QAUTH sequences do not.
+        window.prefix = window.answered = 24 * paid;
         max_clients = 1;
         once = true;
     }
@@ -2865,7 +2868,7 @@ int main(int argc, char ** argv) {
                     const bool refused = !window.path.empty() && !window.admit(type, payload);
                     if (!refused && !window.path.empty() && c.packed_state &&
                         (type == MSG_STAGE_PACKED_KSK || (type == MSG_QUERY_PACKED_MULTI && window.answered % 24 == 0))) {
-                        c.packed_state->limit_prestage(window.answered + 24);
+                        c.packed_state->limit_prestage(window.answered - window.prefix + 24);
                     }
                     if (refused) write_error_reply("Pool5 window refused: check voucher and projection order", rt, reply);
                     if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {

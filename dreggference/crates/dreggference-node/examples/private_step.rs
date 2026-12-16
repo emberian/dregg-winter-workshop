@@ -52,6 +52,8 @@ struct Purchase {
     payer: dreggference_wire::pool5_payword::ShieldedPayWordPayer,
     leaf: [u8; 32],
     mode: String,
+    prefix: usize,
+    replayed: usize,
 }
 impl Purchase {
     fn open(mode: String) -> std::io::Result<Self> {
@@ -67,11 +69,34 @@ impl Purchase {
         .unwrap();
         assert_eq!(payer.terms().pay_root, root);
         assert_ne!(leaf, [0; 32]);
-        Ok(Self { payer, leaf, mode })
+        let prefix = if mode == "resume" {
+            use dreggference_wire::pool5_payword::ShieldedPayWordVerifier;
+            let dir = PathBuf::from(
+                env::var_os("BUYER_OUTBOX")
+                    .ok_or_else(|| std::io::Error::other("missing outbox"))?,
+            );
+            let mut v = ShieldedPayWordVerifier::new(*payer.terms(), scope, 5).unwrap();
+            v.verify_wire_tick(&fs::read(dir.join("authorized"))?)
+                .map_err(|_| std::io::Error::other("bad paid checkpoint"))?;
+            assert_eq!(v.current_voucher().tick, 2);
+            48
+        } else {
+            0
+        };
+        Ok(Self {
+            payer,
+            leaf,
+            mode,
+            prefix,
+            replayed: 0,
+        })
     }
     fn release(&mut self, completed: usize) -> std::io::Result<()> {
         use std::io::{Read, Write};
-        if self.mode == "withhold" || completed % 24 != 0 {
+        if self.mode == "withhold"
+            || (self.mode == "endwithhold" && completed == 96)
+            || completed % 24 != 0
+        {
             return Ok(());
         }
         let tick = (completed / 24) as u32;
@@ -81,10 +106,10 @@ impl Purchase {
             env::var_os("BUYER_OUTBOX")
                 .ok_or_else(|| std::io::Error::other("missing buyer outbox"))?,
         );
-        let mut f = fs::File::create_new(dir.join("next"))?;
+        let mut f = tempfile::NamedTempFile::new_in(&dir)?;
         f.write_all(&wire)?;
-        f.sync_all()?;
-        fs::rename(dir.join("next"), dir.join("authorized"))?;
+        f.as_file().sync_all()?;
+        f.persist(dir.join("authorized"))?;
         fs::File::open(&dir)?.sync_all()?;
         if self.mode == "predelivery" && tick == 2 {
             std::process::exit(77);
@@ -115,12 +140,19 @@ struct Run {
     client: Option<DpwPackedGpuClient>,
     scope: Scope,
     remote_calls: usize,
+    worker_setup_ms: f64,
+    audit: bool,
+    audit_time: Duration,
 }
 impl BonsaiProjectionBackend for Run {
     fn prepare_weight(&mut self, w: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         if let Some(c) = &mut self.client {
             if self.scope.includes(w) {
-                c.prepare_weight(w)?;
+                if c.registered_group_ids(&w.name).is_none() {
+                    let index = u64::from(c.manifest_idx_for(&w.name));
+                    self.worker_setup_ms +=
+                        c.register_packed_weight(w, index, MODE)?.remote_setup_ms;
+                }
             }
         }
         Ok(())
@@ -150,7 +182,30 @@ impl BonsaiProjectionBackend for Run {
                 {
                     return Err(InferenceError::Gguf("cut after 53 projections".into()));
                 }
+                // After restart reconstruct the paid state from fixed inputs.
+                // Only the remaining matrices have worker registrations.
+                if let Some(p) = &mut self.purchase {
+                    if p.replayed < p.prefix {
+                        p.replayed += 1;
+                        return w.apply_col_quant_rows(x, rows, MODE, 10);
+                    }
+                }
                 let y = c.project_rotated(w, x, rows)?;
+                if self.audit {
+                    let check = Instant::now();
+                    let expected = w.apply_col_quant_rows(x, rows, MODE, 10)?;
+                    if !y
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(expected.iter().map(|v| v.to_bits()))
+                    {
+                        return Err(InferenceError::Gguf(format!(
+                            "projection parity failed: {}",
+                            w.name
+                        )));
+                    }
+                    self.audit_time += check.elapsed();
+                }
                 self.remote_calls += 1;
                 if let Some(p) = &mut self.purchase {
                     let n = self.remote_calls as u64;
@@ -158,7 +213,7 @@ impl BonsaiProjectionBackend for Run {
                     assert_eq!(c.stats().compact_stream_receipts, n);
                     assert_eq!(c.stats().sk_reads, n);
                     assert_eq!(c.stats().rejected_queries, 0);
-                    p.release(self.remote_calls)
+                    p.release(p.prefix + self.remote_calls)
                         .map_err(|e| InferenceError::Gguf(e.to_string()))?;
                 }
                 eprintln!(
@@ -306,6 +361,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         purchase: None,
         scope,
         remote_calls: 0,
+        worker_setup_ms: 0.0,
+        audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
+        audit_time: Duration::ZERO,
     })?;
     eprintln!(
         "local {:?} ms={:?}",
@@ -331,7 +389,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if funded {
         assert!(matches!(
             purchase.as_ref().unwrap().mode.as_str(),
-            "full" | "fault" | "cut" | "lost" | "withhold" | "predelivery"
+            "full"
+                | "fault"
+                | "cut"
+                | "lost"
+                | "withhold"
+                | "predelivery"
+                | "resume"
+                | "endwithhold"
         ));
         assert_eq!(scope, Scope::Decode);
         assert_eq!(packed_rows, 1);
@@ -501,25 +566,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.load_dsketch(&cache, &mac)?;
     }
     let t = Instant::now();
+    let prefix = purchase.as_ref().map_or(0, |p| p.prefix);
+    if prefix > 0 {
+        c.resume_qauth_seq(prefix as u64 + 1);
+    }
     let mut run = Run {
         client: Some(c),
         purchase,
         scope,
         remote_calls: 0,
+        worker_setup_ms: 0.0,
+        audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
+        audit_time: Duration::ZERO,
     };
     let weights = model.trunk_only_weights();
-    for (i, w) in weights.iter().enumerate() {
+    for (i, w) in weights.iter().enumerate().skip(prefix) {
         run.client
             .as_mut()
             .unwrap()
             .register_manifest_index(&w.name, i as u32);
         run.prepare_weight(w)?;
     }
-    eprintln!("prepare {:?}", t.elapsed());
+    eprintln!(
+        "prepare {:?} worker_setup_ms={:.2}",
+        t.elapsed(),
+        run.worker_setup_ms
+    );
     if cached {
         assert_eq!(
             run.client.as_ref().unwrap().stats().dsketch_hits,
-            spec.tensors.len() as u64
+            (spec.tensors.len() - prefix) as u64
         );
     }
     // A new pass starts from the same prompt, with fresh session masks.
@@ -537,6 +613,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let err = result.err().ok_or("worker served an unpaid group")?;
                 assert!(err.to_string().contains("Pool5 window refused"), "{err}");
                 assert_eq!(run.remote_calls, 24);
+                assert_eq!(c.stats().verified_receipts, 24);
+                assert_eq!(c.stats().sk_reads, 24);
                 eprintln!("unpaid 25th refused {err}");
                 return Ok(());
             }
@@ -576,13 +654,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         let got = result?;
+        if run.audit {
+            eprintln!(
+                "CPU bit equality {} projections {:?}",
+                run.remote_calls, run.audit_time
+            );
+        }
+        if let Some(p) = &run.purchase {
+            assert_eq!(p.replayed, p.prefix);
+        }
         c.settle_pending_ticks()?;
         assert_eq!(
             run.remote_calls,
-            iteration * spec.tensors.len() * if scope == Scope::Decode { 1 } else { 2 }
+            iteration * (spec.tensors.len() - prefix) * if scope == Scope::Decode { 1 } else { 2 }
         );
         let count = iteration
-            * spec.tensors.len()
+            * (spec.tensors.len() - prefix)
             * (if scope == Scope::Decode {
                 1
             } else {
