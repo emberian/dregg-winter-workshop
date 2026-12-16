@@ -20,10 +20,28 @@ const directMethod = `async proveEvm(input, schedule = EVM_DEMO_SCHEDULE, rowLab
   }
   `;
 
+function threadedModule(module) {
+  const imports = WebAssembly.Module.imports(module);
+  if (!imports.length) return false;
+  assert.ok(imports.some(i => i.module === "env" && i.name === "memory" && i.kind === "memory"));
+  assert.ok(imports.some(i => i.module === "wasi" && i.name === "thread-spawn"));
+  return true;
+}
+
 // Key is checked before the local browser receives funded notes.
 export function checkNativeWalletKey(path, key, requireKey) {
   const module=new WebAssembly.Module(readFileSync(path));
-  const exports=new WebAssembly.Instance(module).exports;
+  const imports = {};
+  if (threadedModule(module)) {
+    // This local key read must never perform I/O or start workers.
+    imports.env = {memory:new WebAssembly.Memory({initial:512, maximum:65536, shared:true})};
+    for (const entry of WebAssembly.Module.imports(module)) {
+      if (entry.kind === "memory") continue;
+      assert.ok(["wasi_snapshot_preview1", "wasi"].includes(entry.module) && entry.kind === "function");
+      (imports[entry.module] ??= {})[entry.name] = () => { throw new Error("Unexpected host call during key check"); };
+    }
+  }
+  const exports=new WebAssembly.Instance(module,imports).exports;
   if(typeof exports.dw_evm_program_key!=="function") {
     assert.ok(!requireKey, "Expected a wallet with a compiled program key");
     return;
@@ -42,11 +60,13 @@ export async function installNativeVault(page, path) {
   assert.ok(["DWWP3N01","DWWP3S03"].includes(format));
   const wasm = readFileSync(path);
   const module = new WebAssembly.Module(wasm);
-  assert.deepEqual(WebAssembly.Module.imports(module), [], "Unexpected browser vault host import");
+  const threaded = threadedModule(module);
+  const walletPath = threaded ? "/dreggfi_vault_mt.wasm" : "/dreggfi_vault.wasm";
+  const method = threaded ? directMethod.replace('"st"', '"mt"').replace("single-threaded","threaded") : directMethod;
   const names = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
   assert.ok(names.has("dw_evm_prove_direct") && !names.has("dw_evm_prove"), "Expected direct-only vault");
   const local = url => url.protocol === "http:" && url.hostname === "127.0.0.1";
-  await page.route(url => local(url) && url.pathname === "/dreggfi_vault.wasm", async route => {
+  await page.route(url => local(url) && url.pathname === walletPath, async route => {
     if (route.request().method() !== "GET" ||
         new URL(page.url()).origin !== new URL(route.request().url()).origin) return route.abort();
     await route.fulfill({ status: 200, contentType: "application/wasm", body: wasm,
@@ -63,7 +83,8 @@ export async function installNativeVault(page, path) {
     assert.ok(start >= 0 && end > start && text.slice(start,end).includes('"dw_evm_prove"'),
       "Vault client ABI changed. Refuse the older proof path.");
     await route.fulfill({ status:200, contentType:"text/javascript",
-      body: text.slice(0,start) + directMethod.replace("DWWP3N01",format) + text.slice(end),
+      body: text.slice(0,start) + method.replace("DWWP3N01",format) + text.slice(end),
       headers: { "Cache-Control": "no-store" } });
   });
+  return threaded ? 2 : 1;
 }

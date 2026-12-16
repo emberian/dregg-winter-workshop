@@ -107,8 +107,11 @@ rate-8 first attempt returned the generic generation error. A fresh run
 completed all three proofs, as did two fixed-entropy native synthetic
 proof checks. Native differential tests also checked a mixed-height
 batch, fresh seeds after cloning, and salt tamper rejection against the
-stock MMCS. GLM and Kimi returned model recognition errors, so this work
-has no new external review.
+stock MMCS. Correction to the initial review log: both reviewers produced reports
+after printing model warnings. Kimi pointed out that the encoder still
+returned a dense matrix. GLM suggested checking the salt RNG and the
+cost of two hashes per row. The wallet supplies fresh browser entropy
+per proof and separates salt generation from masking with tag 7.
 
 ### Coset-local commitment and opening
 
@@ -133,12 +136,66 @@ shared coset and the final row of the domain. The stock binary MMCS
 verified both. These are native CPU measurements for the base tree.
 The Chrome measurements above still use the dense codeword.
 
-The WHIR integration needs a commitment path that accepts the unexpanded
-matrix and can return an opening handle backed by coset roots and the
-original coefficients. The current streamed sink accepts finished rows
-but still returns a dense encoded matrix. The later extension rounds
-also need a coset-aware encoder or they can become the new peak. Measure
-all rounds together in Chrome before changing the default.
+### Funded browser coset runs
+
+The opt-in dependency builder extracts the pinned Git tree under the
+requested work directory and applies the small RS adapter there. WHIR
+can give the base and both flattened extension messages to the commitment
+backend before encoding. The handle supports openings only. Code that
+needs a dense matrix must use the ordinary dependency target. This
+adapter assumes the S03 additive domain and a single-root cap.
+
+The wallet keeps the message, upper tree and a fresh secret matrix seed.
+Tag 9 expands that seed and the little-endian 64-bit coset index into a
+dedicated StdRng seed. Each coset regenerates its salt stream in row
+order. This trades two Keccaks per row for one per coset plus the
+pseudorandom generator. The earlier host probe used tag 8 and public
+synthetic seeds. The browser tests use the existing S03 EVM key and
+verify all opened rows, salt bytes and authentication paths.
+
+The SIMD version hashes equal-width tagged rows and pairs of child
+digests in batches. The threaded build uses the wallet's WASI pool on
+a cross-origin-isolated page. One calling thread and one helper compute
+coset roots in order. The browser starts spare workers for the general
+wallet pool. The recorded allocation is the shared Wasm linear memory
+after proving. Total Chrome RSS, worker startup and the Node key check
+are outside this metric.
+
+| Rate and implementation | Rank check | Wasm MiB | Transfer proof | Transfer gas | Recipient exit gas |
+|---|---|---:|---:|---:|---:|
+| 8 scalar cosets | yes | 41.13 | 18.04 s | 11,916,572 | 11,933,864 |
+| 8 SIMD cosets | yes | 41.50 | 14.97 s | 11,913,583 | 11,944,036 |
+| 8 SIMD, two threads | yes | 34.94 | 12.23 s | 11,907,292 | 11,933,488 |
+| 8 SIMD, two threads, parallel rank | yes | 41.00 | 8.72 s | 11,905,684 | 11,926,593 |
+| 8 SIMD, two threads, timing control | no | 34.94 | 4.48 s | 11,909,998 | 11,936,040 |
+| 5 SIMD, two threads | no | 34.94 | 1.45 s | 13,192,240 | 13,236,928 |
+
+Each row represents one fresh funded Chrome run. Variations in page
+allocation between targets also reflect allocator and runtime differences.
+Each run recovered both notes from published data and emptied the vault.
+The rate-8 control isolates the optional public disclosure diagnostic.
+The two-thread rate-8 screened and rate-5 runs overlapped briefly.
+
+The final screened run produced a 63,232-byte proof. Through publication
+and the independent 150-wei recipient withdrawal it cost 23,975,705 gas.
+With the 50-wei change withdrawal the total was 35,973,282 gas. The
+preceding attempt returned the generic generation error during recovery.
+Its cause is unknown. A subsequent custody change distinguishes a rank
+refusal from a generic failure without exporting the rejected packet.
+
+Parallel rank generation dispatches the 64 independent word responses
+and 16 independent filtered blocks in order. Extra temporary block storage
+cost about 6 MiB in this run. Reduction uses XOR directly for unit
+multipliers. The zero-padded additive transform for the public scale
+check matched every scalar evaluation at depths 16 and 19 on a synthetic
+512-word input. Rank thresholds and the publication decision still apply.
+
+Both reviewers called for direct opening tests on the new handle.
+The host tests compare rows to dense NTT output and check single and
+pruned openings through the stock verifier, including repeat indices,
+a height-one tree, multiple cosets and changes to each sibling. WHIR
+calls the multiproof path once per tree, which already groups repeated
+cosets. Parallel regeneration of distinct queried subtrees remains open.
 
 ## Findings from the parallel review
 
@@ -171,3 +228,13 @@ python3 -B dreggference/scripts/p3_salted_probe.py --cosets --deps "$P3_NATIVE_D
 
 Use warm dependencies for the isolated build. The checker launches
 loopback Anvil and Chrome. The archive mode recomputes the bill.
+
+For cosets, use a fresh dependency directory once and reuse its target.
+Omit `--threads` for a single-threaded SIMD build. The payment commands run
+against local test wallets.
+
+```sh
+python3 -B dreggference/web/scripts/p3-native-deps.py --cosets --threads --work "$COSET_WORK"
+scripts/check-direct-p3-payment --salted --delivery --stream-salts --rate 8 --rank-check --p3-target "$COSET_WORK/target"
+scripts/check-direct-p3-payment --salted --delivery --stream-salts --rate 5 --p3-target "$COSET_WORK/target"
+```

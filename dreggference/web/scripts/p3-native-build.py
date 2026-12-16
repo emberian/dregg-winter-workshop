@@ -117,6 +117,8 @@ def compile_module(
     ]
     if salted:
         opts += ["--cfg", "p3_salted"]
+    if stream_salts and "p3_binary_dft" in libs:
+        opts += ["--cfg", "p3_cosets"]
     if stream_salts:
         opts += ["--cfg", "p3_stream_salts"]
     if rank_check:
@@ -153,7 +155,8 @@ def build(
     stream_salts=False,
 ):
     web, wallet = warm(release)
-    for name in EXT + (("p3_merkle_tree",) if salted else ()):
+    extras = ("p3_binary_dft",) if stream_salts and (p3_deps.parents[2] / "cosets").is_file() else ()
+    for name in EXT + extras + (("p3_merkle_tree",) if salted else ()):
         candidates = list(p3_deps.glob(f"lib{name}-*.rlib"))
         if len(candidates) != 1:
             raise ValueError(f"expected one {name} dependency in {p3_deps}")
@@ -279,6 +282,11 @@ if __name__ == "__main__":
     cli.add_argument("--plan", type=Path, default=os.environ.get("P3_NATIVE_PLAN"))
     cli.add_argument("--out", type=Path, required=True)
     args = cli.parse_args()
+    if (args.p3_target / "threads").is_file():
+        if not args.stream_salts:
+            cli.error("threaded coset target requires --stream-salts")
+        TARGET = "wasm32-wasip1-threads"
+        FLAGS += ["-C", "link-arg=--max-memory=4294967296"]
     if args.salted and not args.folded:
         cli.error("--salted requires --folded")
     if args.stream_salts and not args.salted:
