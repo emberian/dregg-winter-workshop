@@ -4,7 +4,23 @@
 
 [Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
 
-## Next parallel cycle
+## 20:41 · After the first EVM bank decisions
+
+[The local gate](../solana-bank-gate.md) replaced the independent root
+signer for three replayed orders. The path version checked all three
+for 82.64M gas with deployment. It is not wired into the separate fresh
+[Agave browser journey](../solana-agave-wallet.md). The [obligations
+register](OBLIGATIONS.md) describes the remaining assumptions.
+
+| Next experiment | Acceptance condition |
+|---|---|
+| Same fresh order from browser approval through bank gate | Remove the direct publisher. Preserve the approved invoice and order across Agave capture. Reopen the recipient and withdraw. Submit the correct bank for a different funded order as a refusal control. |
+| Independent committee succession | Pin a genesis quorum, derive scheduled stake changes and cross a real boundary with several validators. Require the same strict subset to be refused on one side and accepted on the other. Detect conflicting decisions before settlement. |
+| Program meaning and byte refinement | Derive the committed marker from the executable deposit path including CPI, rollback, Clock and code policy. Refuse a marker left by an incompatible deployment. Connect the decoded table law to EVM execution. |
+| Price and availability | Reuse authenticated unchanged bank subtrees on representative dense blocks. Lose the original posting process halfway through the first bank. Measure all costs to resume, including durable storage, before asking a wallet to rely on this route. |
+| Other direction | Require the Solana checkpoint writer to check Ethereum finality and execution payload identity before the existing historical walk. Keep the trusted-tip control explicit. |
+
+## Earlier parallel cycle
 
 [Powercall compilation and recovery experiments](COMPILATION.md) follow
 the [64-link execution checkpoint run](../solana-history.md). Begin with
