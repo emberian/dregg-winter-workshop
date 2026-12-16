@@ -16,6 +16,11 @@ export class EvmRootMismatch extends Error {
   }
 }
 
+/** The public prefix was rebuilt and verified, but contains no such note. */
+export class EvmInvoiceMissing extends Error {
+  constructor() { super("Invoice missing from the published prefix."); }
+}
+
 const inserted = "0x5ce0ba598187230f65a277f1004e92db75fd513d935ffd3e7810cbd7c656f1f7";
 const quantity = (n: bigint) => "0x" + n.toString(16);
 function hex(value: unknown, bytes?: number): string {
@@ -117,16 +122,18 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
   }
   if (received !== Number(count)) throw new Error("Missing leaves. Check the deployment block and RPC log limits.");
   // Locate an invoice locally. Request the same public logs for every invoice.
+  let invoiceMissing = false;
   if (!Array.isArray(selection)) {
     const { invoice } = selection;
     const match = invoiceIndices(leaves, invoice).next();
-    if (match.done) throw new Error("Invoice missing from the published prefix.");
-    indices[0] = match.value;
+    if (match.done) invoiceMissing = true;
+    else indices[0] = match.value;
   }
   const {root, paths} = await vault.evmPaths(leaves, ...indices);
   const rebuilt = "0x" + bytesToHex(root);
   if (rebuilt !== current) throw new EvmRootMismatch(rebuilt);
   await stable();
+  if (invoiceMissing) throw new EvmInvoiceMissing();
   const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
   return { ...status, state: "verified", root, paths, indices, commitments, poolScope: hexToBytes(scope, 32) } as const;
 }
