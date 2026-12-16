@@ -827,7 +827,8 @@ impl<'a> UnifiedStepCo<'a> {
             let tau_tail_bit = t.challenge_exts(SLOT_BIT_VARS);
             let tau_tail_slot_all = t.challenge_exts(max_sv);
             let tau_tail_lane_all = t.challenge_exts(max_lv);
-            let eq_tb = eq_table(&tau_tail_bit);
+            let tail_bits = eq_table(&tau_tail_bit[..BIT_VARS]);
+            let tail_words = eq_table(&tau_tail_bit[BIT_VARS..]);
 
             for reg in &self.spec.binext_regions {
                 let sc = next_a();
@@ -885,12 +886,13 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                     }
                 }
-                for (dst, &coeff) in slot_id.iter().enumerate() {
-                    if coeff != BinExt::ZERO {
-                        let off = seg_bit_start + (dst << SLOT_BIT_VARS);
-                        w_table.expand::<BINEXT_BITS>(off, |dst| expand_binext_frob_weights(dst, 0, coeff));
+                w_table.add_extension_product(1, |add| {
+                    for (dst, &coeff) in slot_id.iter().enumerate() {
+                        if coeff != BinExt::ZERO {
+                            add((seg_bit_start + (dst << SLOT_BIT_VARS)) >> BIT_VARS, coeff);
+                        }
                     }
-                }
+                });
                 if !frob_acc.is_empty() {
                     frob_acc.sort_unstable_by_key(|&(d, f, _)| (d, f));
                     let mut idx = 0;
@@ -931,22 +933,26 @@ impl<'a> UnifiedStepCo<'a> {
                 let eq_ts = eq_table(tau_tail_slot);
                 let eq_tl = eq_table(tau_tail_lane);
                 let (t_start, t_end) = reg.tail_lane_range();
-                for l in t_start..t_end {
-                    let gl = sc * g3 * eq_tl[l];
-                    for s in 0..n_slots {
-                        if reg.is_packed_gf64_slot(s) {
-                            continue;
-                        }
-                        let es = gl * eq_ts[s];
-                        if es == BinExt::ZERO {
-                            continue;
-                        }
-                        let off = seg_bit_start + (((l << reg.slot_vars) | s) << SLOT_BIT_VARS);
-                        for b in BINEXT_BITS..(1usize << SLOT_BIT_VARS) {
-                            w_table.add(off | b, es * eq_tb[b]);
+                // Canonical extension tails consist of three complete
+                // words. The low six equality coordinates are shared.
+                w_table.add_word_product(&tail_bits, |add| {
+                    for l in t_start..t_end {
+                        let gl = sc * g3 * eq_tl[l];
+                        for s in 0..n_slots {
+                            if reg.is_packed_gf64_slot(s) {
+                                continue;
+                            }
+                            let es = gl * eq_ts[s];
+                            if es == BinExt::ZERO {
+                                continue;
+                            }
+                            let base = (seg_bit_start + (((l << reg.slot_vars) | s) << SLOT_BIT_VARS)) >> BIT_VARS;
+                            for b in (BINEXT_BITS >> BIT_VARS)..tail_words.len() {
+                                add(&[base + b], es * tail_words[b]);
+                            }
                         }
                     }
-                }
+                });
             }
         }
 
@@ -965,55 +971,46 @@ impl<'a> UnifiedStepCo<'a> {
         let eq_tl = eq_table(&tau_l);
         let eq_tp = eq_table(&tau_p);
 
-        let mut w_word = vec![BinExt::ZERO; layout.words()];
-        for (ri, r) in self.spec.link_ranges.iter().enumerate() {
-            let er = sc_link * eq_tr[ri];
-            if er == BinExt::ZERO || r.count == 0 {
-                continue;
-            }
-            let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
-            let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
-            for l in 0..r.count {
-                let erl = er * eq_tl[l];
-                let s_off = s_start + (l << r.src_stride_log);
-                let d_off = d_start + (l << r.dst_stride_log);
-                for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
-                    let wt = erl * eq_tp[pi];
-                    w_word[s_off + sw] ^= wt;
-                    w_word[d_off + dw] ^= wt;
+        // Stream link coefficients straight into the current six-bit
+        // projection instead of allocating another table-wide vector.
+        w_table.add_word_product(&eq_tb, |add| {
+            for (ri, r) in self.spec.link_ranges.iter().enumerate() {
+                let er = sc_link * eq_tr[ri];
+                if er == BinExt::ZERO || r.count == 0 {
+                    continue;
+                }
+                let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
+                let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
+                for l in 0..r.count {
+                    let erl = er * eq_tl[l];
+                    let s_off = s_start + (l << r.src_stride_log);
+                    let d_off = d_start + (l << r.dst_stride_log);
+                    for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
+                        let wt = erl * eq_tp[pi];
+                        add(&[s_off + sw, d_off + dw], wt);
+                    }
                 }
             }
-        }
-        for (ti, r) in self.spec.link_triples.iter().enumerate() {
-            let et = sc_link * beta_t * eq_tr[ti];
-            if et == BinExt::ZERO || r.count == 0 {
-                continue;
-            }
-            let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
-            let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
-            let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
-            for l in 0..r.count {
-                let etl = et * eq_tl[l];
-                let a_off = a_start + (l << r.a_stride_log);
-                let b_off = b_start + (l << r.b_stride_log);
-                let c_off = c_start + (l << r.c_stride_log);
-                for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
-                    let wt = etl * eq_tp[pi];
-                    w_word[a_off + aw] ^= wt;
-                    w_word[b_off + bw] ^= wt;
-                    w_word[c_off + cw] ^= wt;
+            for (ti, r) in self.spec.link_triples.iter().enumerate() {
+                let et = sc_link * beta_t * eq_tr[ti];
+                if et == BinExt::ZERO || r.count == 0 {
+                    continue;
+                }
+                let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
+                let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
+                let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
+                for l in 0..r.count {
+                    let etl = et * eq_tl[l];
+                    let a_off = a_start + (l << r.a_stride_log);
+                    let b_off = b_start + (l << r.b_stride_log);
+                    let c_off = c_start + (l << r.c_stride_log);
+                    for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
+                        let wt = etl * eq_tp[pi];
+                        add(&[a_off + aw, b_off + bw, c_off + cw], wt);
+                    }
                 }
             }
-        }
-        for (wi, &ww) in w_word.iter().enumerate() {
-            if ww != BinExt::ZERO {
-                let base = wi << BIT_VARS;
-                for b in 0..64 {
-                    w_table.add(base | b, ww * eq_tb[b]);
-                }
-            }
-        }
-        drop(w_word);
+        });
         for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
             let coeff = sc_link * beta_f * eq_tr[fi];
             if coeff != BinExt::ZERO {

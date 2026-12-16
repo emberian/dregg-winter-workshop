@@ -37,7 +37,7 @@ use dsig_field::duplex::{DUPLEX_BLOCK, DUPLEX_RATE};
 use dsig_field::keccak::{DOMAIN_DUPLEX, State, keccak_p12};
 use dsig_slab::{Layout, SegId};
 
-use crate::structured::{expand_gf64_frob_weights, tilde_beta_gf64};
+use crate::structured::tilde_beta_gf64;
 
 /// Message words per duplex call (`16`).
 pub const BLOCK_WORDS: usize = DUPLEX_BLOCK;
@@ -221,6 +221,10 @@ impl WitnessSpan {
         if scale == BinExt::ZERO || self.count == 0 {
             return;
         }
+        w_table.add_gf64_product(|add| self.emit_words(layout, scale, zeta, add));
+    }
+
+    fn emit_words(&self, layout: &Layout, scale: BinExt, zeta: BinExt, add: &mut dyn FnMut(&[usize], BinExt)) {
         let seg_start = layout.word_range(self.seg).start;
         let z_off0 = scale * pow_ext(zeta, self.stream_word_offset as u64);
         let z_step = if self.count > 1 { pow_ext(zeta, self.stream_word_stride as u64) } else { BinExt::ONE };
@@ -231,8 +235,7 @@ impl WitnessSpan {
                 WitnessElemKind::RawWords { num_words } => {
                     let mut zw = z_lane;
                     for w_off in 0..num_words {
-                        let bit_base = (lane_w + w_off) << 6;
-                        w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
+                        add(&[lane_w + w_off], zw);
                         zw *= zeta;
                     }
                 }
@@ -240,8 +243,7 @@ impl WitnessSpan {
                     let mut zw = z_lane;
                     for e in 0..num_exts {
                         for limb in 0..5 {
-                            let bit_base = (lane_w + e * 8 + limb) << 6;
-                            w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
+                            add(&[lane_w + e * 8 + limb], zw);
                             zw *= zeta;
                         }
                     }
@@ -558,6 +560,13 @@ impl TranscriptRecorder {
         self.squeezing = false;
         self.len = 0;
         self.pos = 0;
+    }
+
+    /// Keep recording on the same duplex after a protocol alignment.
+    /// The count locates the exact permutation that supplied this state.
+    pub(crate) fn checkpoint(&mut self) -> (State, usize) {
+        self.align();
+        (self.state, self.call_outputs.len())
     }
 
     /// Total 64-bit words squeezed so far across all calls (current global squeeze word index).
@@ -1016,62 +1025,54 @@ impl TranscriptCheckSpec {
         let k_start = layout.word_range(self.keccak_seg).start;
         let k_vars = layout.segment(self.keccak_seg).vars;
         let half_words = 1usize << (k_vars - 6 - 1);
-        let z16 = pow_ext(zeta, 16);
-
-        // 1. S_KECCAK duplex calls `M[p][0..17] = Input[p][0..17] ^ Output[p-1][0..17]`.
-        let mut zp = scale;
-        for p in 0..self.t_calls {
-            let in_base = k_start + p * 32;
-            let mut zw = zp;
-            for w in 0..BLOCK_WORDS {
-                let bit_base = (in_base + w) << 6;
-                w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
-                zw *= zeta;
-            }
-            let in16_base = (in_base + BLOCK_WORDS) << 6;
-            w_table.expand::<64>(in16_base, |dst| expand_gf64_frob_weights(dst, 0, zp * eta));
-
-            if p + 1 < self.t_calls {
-                let out_base = k_start + half_words + p * 32;
-                let zp_next = zp * z16;
-                let mut zw_next = zp_next;
-                for w in 0..BLOCK_WORDS {
-                    let bit_base = (out_base + w) << 6;
-                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw_next));
-                    zw_next *= zeta;
-                }
-                let out16_base = (out_base + BLOCK_WORDS) << 6;
-                w_table.expand::<64>(out16_base, |dst| expand_gf64_frob_weights(dst, 0, zp_next * eta));
-            }
-            zp *= z16;
-        }
-
-        // 2. Witness spans.
-        for sp in &self.witness_spans {
-            sp.accumulate_weights(layout, scale, zeta, w_table);
-        }
-
-        // 3. Optional `P_PROG`-pinned `const_words_table`.
-        if let Some(ct) = &self.const_words_table {
-            let c_start = layout.word_range(ct.seg).start + ct.base_word;
-            for e in &ct.entries {
-                let mut z_occ = BinExt::ZERO;
-                for &(off, st, cnt) in &e.occurrences {
-                    let z_off = pow_ext(zeta, off as u64);
-                    z_occ ^= if cnt == 1 {
-                        z_off
+        w_table.add_gf64_product(|add| {
+            // Pair each input with its predecessor output under the same
+            // coefficient. The initial state is zero. Word 16 uses eta
+            // and consumes no extra power of zeta in the message stream.
+            let mut zw = scale;
+            for p in 0..self.t_calls {
+                let input = k_start + p * 32;
+                let mut pair = |i, coeff| {
+                    if p == 0 {
+                        add(&[input + i], coeff);
                     } else {
-                        z_off * geom_sum_ext(pow_ext(zeta, st as u64), cnt)
-                    };
-                }
-                let mut zw = scale * z_occ;
-                for w_off in 0..e.word_len {
-                    let bit_base = (c_start + e.word_offset + w_off) << 6;
-                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
+                        add(&[input + i, input + half_words - 32 + i], coeff);
+                    }
+                };
+                let top = zw * eta;
+                for w in 0..BLOCK_WORDS {
+                    pair(w, zw);
                     zw *= zeta;
                 }
+                pair(BLOCK_WORDS, top);
             }
-        }
+
+            // 2. Witness spans.
+            for sp in &self.witness_spans {
+                sp.emit_words(layout, scale, zeta, add);
+            }
+
+            // 3. Optional `P_PROG`-pinned `const_words_table`.
+            if let Some(ct) = &self.const_words_table {
+                let c_start = layout.word_range(ct.seg).start + ct.base_word;
+                for e in &ct.entries {
+                    let mut z_occ = BinExt::ZERO;
+                    for &(off, st, cnt) in &e.occurrences {
+                        let z_off = pow_ext(zeta, off as u64);
+                        z_occ ^= if cnt == 1 {
+                            z_off
+                        } else {
+                            z_off * geom_sum_ext(pow_ext(zeta, st as u64), cnt)
+                        };
+                    }
+                    let mut zw = scale * z_occ;
+                    for w_off in 0..e.word_len {
+                        add(&[c_start + e.word_offset + w_off], zw);
+                        zw *= zeta;
+                    }
+                }
+            }
+        });
     }
 
     /// Analytical verifier evaluation of the word-duplex weight at `rho`.
@@ -1487,39 +1488,39 @@ impl SqueezeCheckSpec {
         let k_vars = layout.segment(self.keccak_seg).vars;
         let half_words = 1usize << (k_vars - 6 - 1);
 
-        // LHS: `S_KECCAK` squeeze outputs.
-        for r in &self.call_runs {
-            let mut z_cur = scale * pow_ext(zeta_sqz, r.sqz_word_offset as u64);
-            for t in 0..r.count {
-                let p = r.p_start + t * r.p_stride;
-                let out_base = k_start + half_words + p * 32;
-                for w in 0..r.used_words {
-                    let bit_base = (out_base + w) << 6;
-                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, z_cur));
-                    z_cur *= zeta_sqz;
+        w_table.add_gf64_product(|add| {
+            // LHS: `S_KECCAK` squeeze outputs.
+            for r in &self.call_runs {
+                let mut z_cur = scale * pow_ext(zeta_sqz, r.sqz_word_offset as u64);
+                for t in 0..r.count {
+                    let p = r.p_start + t * r.p_stride;
+                    let out_base = k_start + half_words + p * 32;
+                    for w in 0..r.used_words {
+                        add(&[out_base + w], z_cur);
+                        z_cur *= zeta_sqz;
+                    }
                 }
             }
-        }
 
-        // RHS: destination spans.
-        for sp in &self.dst_spans {
-            if sp.count == 0 {
-                continue;
-            }
-            let d_start = layout.word_range(sp.seg).start + sp.base_word;
-            let z_step = if sp.count > 1 { pow_ext(zeta_sqz, sp.sqz_word_stride as u64) } else { BinExt::ONE };
-            let mut z_lane = scale * pow_ext(zeta_sqz, sp.sqz_word_offset as u64);
-            for t in 0..sp.count {
-                let w_base = d_start + t * sp.stride_words;
-                let mut zw = z_lane;
-                for limb in 0..sp.elem_words {
-                    let bit_base = (w_base + limb) << 6;
-                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
-                    zw *= zeta_sqz;
+            // RHS: destination spans.
+            for sp in &self.dst_spans {
+                if sp.count == 0 {
+                    continue;
                 }
-                z_lane *= z_step;
+                let d_start = layout.word_range(sp.seg).start + sp.base_word;
+                let z_step = if sp.count > 1 { pow_ext(zeta_sqz, sp.sqz_word_stride as u64) } else { BinExt::ONE };
+                let mut z_lane = scale * pow_ext(zeta_sqz, sp.sqz_word_offset as u64);
+                for t in 0..sp.count {
+                    let w_base = d_start + t * sp.stride_words;
+                    let mut zw = z_lane;
+                    for limb in 0..sp.elem_words {
+                        add(&[w_base + limb], zw);
+                        zw *= zeta_sqz;
+                    }
+                    z_lane *= z_step;
+                }
             }
-        }
+        });
     }
 
     pub fn eval_weight(&self, layout: &Layout, scale: BinExt, zeta_sqz: BinExt, rho: &[BinExt]) -> BinExt {

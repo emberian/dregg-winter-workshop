@@ -3,7 +3,7 @@
 //! Additive FFT of `final_coeffs` (`2^{final_vars}` `BinExt` slots) on `U^(total_folds)`.
 
 use crate::weight_sink::WeightSink;
-use crate::structured::{expand_binext_frob_weights, expand_gf64_frob_weights, quad_next_claim};
+use crate::structured::quad_next_claim;
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::pcs::Subspaces;
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
@@ -964,30 +964,26 @@ impl Radix4FftGkrSpec {
             let cw_off = layout.segment(self.cw_seg).offset;
             let eq_r0 = eq_table(&ob.r0);
             let n_cw = 1usize << d_final;
-            for (pos, &ep) in eq_r0.iter().enumerate() {
-                let mut c = sc_cw * ep;
-                if c == BinExt::ZERO {
-                    continue;
-                }
-                for limb in 0..5usize {
-                    let bit_base = cw_off + (((limb * n_cw) + pos) << 6);
-                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, c));
-                    if limb + 1 < 5 {
-                        c = c.mul_y();
+            w_table.add_extension_product(n_cw, |add| {
+                for (pos, &ep) in eq_r0.iter().enumerate() {
+                    let c = sc_cw * ep;
+                    if c != BinExt::ZERO {
+                        add((cw_off >> 6) + pos, c);
                     }
                 }
-            }
+            });
         }
         if sc_coeffs != BinExt::ZERO {
             let c_off = layout.segment(self.coeffs_seg).offset + (self.coeffs_sub << (SLOT_BIT_VARS + self.final_vars));
             let eq_rc = eq_table(&ob.r_coeffs);
-            for (c, &ec) in eq_rc.iter().enumerate() {
-                let coeff = sc_coeffs * ec;
-                if coeff != BinExt::ZERO {
-                    let off = c_off + (c << SLOT_BIT_VARS);
-                    w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, coeff));
+            w_table.add_extension_product(1, |add| {
+                for (c, &ec) in eq_rc.iter().enumerate() {
+                    let coeff = sc_coeffs * ec;
+                    if coeff != BinExt::ZERO {
+                        add((c_off + (c << SLOT_BIT_VARS)) >> 6, coeff);
+                    }
                 }
-            }
+            });
         }
     }
 

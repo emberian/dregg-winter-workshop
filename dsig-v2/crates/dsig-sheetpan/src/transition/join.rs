@@ -186,6 +186,7 @@ pub struct Graph<'a> {
     layout: Layout,
     shared: Option<axis::Shared<'a>>,
     bridge: bool,
+    fold_profile: prefix::FoldProfile,
 }
 // Keep the historical SDW1 transcript for the common prefix. Only the
 // terminal evidence and framing differ. The receiver selects its route.
@@ -264,6 +265,7 @@ impl<'a> Graph<'a> {
             layout,
             shared: None,
             bridge: false,
+            fold_profile: prefix::FoldProfile::Standard,
         })
     }
 

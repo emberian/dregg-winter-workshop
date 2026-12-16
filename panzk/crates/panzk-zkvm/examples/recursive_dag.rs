@@ -84,6 +84,16 @@ fn main() {
     if packed || bridge {
         args.remove(1);
     }
+    use dsig_sheetpan::transition::join::prefix::FoldProfile;
+    let profile = match args.get(1).map(String::as_str) {
+        Some("--rate16") => FoldProfile::Compact,
+        Some("--three-stage") => FoldProfile::ThreeStage,
+        _ => FoldProfile::Standard,
+    };
+    if profile != FoldProfile::Standard {
+        assert!(bridge, "profile applies to folded joins");
+        args.remove(1);
+    }
     let width = if args.get(1).is_some_and(|v| v == "--seals") {
         args.remove(1);
         args.remove(1).parse::<usize>().unwrap()
@@ -206,7 +216,9 @@ fn main() {
             Ok(key)
         }
     }
-    let graph = plan(packed, bridge, relations, nodes).unwrap();
+    let graph = plan(packed, bridge, relations, nodes)
+        .unwrap()
+        .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
         "check-wiring" => {
@@ -218,14 +230,17 @@ fn main() {
             if let Some(out) = args.get(4) {
                 fs::write(out, trace.statement).unwrap();
             }
-            println!("registered verifier, 29-coordinate claim and aligned state match");
+            println!(
+                "registered verifier, 29-coordinate claim and aligned state match, {} transcript calls",
+                trace.transcript_calls
+            );
         }
         "fold-join" => {
             let source = fs::read(&args[4]).unwrap();
             let start = Instant::now();
             let packet = graph.fold_join(expected, &source, [87; 32]).unwrap();
             println!(
-                "SFR1 {} bytes from {} in {:?}",
+                "SFR2 {} bytes from {} in {:?}",
                 packet.len(),
                 source.len(),
                 start.elapsed()
@@ -247,7 +262,7 @@ fn main() {
             }
             result.unwrap();
             println!(
-                "SFR1 verified {} bytes setup={setup:?} decision={:?} dimensions={:?}",
+                "SFR2 verified {} bytes setup={setup:?} decision={:?} dimensions={:?}",
                 packet.len(),
                 now.elapsed(),
                 key.dimensions()
@@ -261,18 +276,34 @@ fn main() {
                     damaged[offset] ^= 1;
                     assert!(key.verify(expected, &damaged).is_err());
                 }
-                let alternate =
-                    plan(false, true, &[single.relation(), single.relation()], nodes).unwrap();
+                let alternate = plan(false, true, &[single.relation(), single.relation()], nodes)
+                    .unwrap()
+                    .with_fold_profile(profile);
                 assert!(matches!(
                     alternate.verify_folded(expected, &packet),
                     Err(dsig_sheetpan::StepError::Verifier(_))
                 ));
                 assert!(key.verify(expected, &packet[..packet.len() - 1]).is_err());
+                for other in [
+                    FoldProfile::Standard,
+                    FoldProfile::Compact,
+                    FoldProfile::ThreeStage,
+                ] {
+                    if other != profile {
+                        let different = plan(false, true, relations, nodes)
+                            .unwrap()
+                            .with_fold_profile(other);
+                        assert!(matches!(
+                            different.verify_folded(expected, &packet),
+                            Err(dsig_sheetpan::StepError::Verifier(_))
+                        ));
+                    }
+                }
                 let mut extra = packet;
                 extra.push(0);
                 assert!(key.verify(expected, &extra).is_err());
                 println!(
-                    "wrong key, tip, altered intermediates, tag, opening, truncation and trailing bytes refused"
+                    "wrong rate or schedule, key, tip, altered intermediates, tag, opening, truncation and trailing bytes refused"
                 );
             }
         }

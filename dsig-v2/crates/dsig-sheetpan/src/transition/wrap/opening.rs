@@ -23,6 +23,7 @@ pub struct Key {
     pub(in crate::transition::join) spec: UnifiedStepSpec,
     pub(in crate::transition::join) keccak: Vec<KeccakCo>,
     lookup: SelfShoutCo,
+    pub(in crate::transition::join) pcs: dsig_binfield::BinPcsParams,
 }
 
 pub fn pins(state: &[u64; 25], roots: &[BinDigest; 2], claim: &Claim) -> Vec<u64> {
@@ -99,8 +100,17 @@ fn build(
 ) -> Result<(Key, Vec<u64>), String> {
     let layout = Layout::new(&segments()).map_err(reason)?;
     let words = vec![0; layout.words()];
-    build_in(layout, words, empty(), state, claim, op, trees, wiring_only)
-        .map(|(key, words, _)| (key, words))
+    build_in(
+        layout,
+        words,
+        empty(),
+        transcript::Origin::Standalone(state),
+        claim,
+        op,
+        trees,
+        wiring_only,
+    )
+    .map(|(key, words, _)| (key, words))
 }
 
 pub(in crate::transition::join) fn segments() -> Vec<(&'static str, usize)> {
@@ -136,19 +146,21 @@ pub(in crate::transition::join) fn build_in(
     layout: Layout,
     mut words: Vec<u64>,
     mut spec: UnifiedStepSpec,
-    state: [u64; 25],
+    origin: transcript::Origin,
     claim: &Claim,
     op: &SlabOpening,
     trees: &[Vec<BinDigest>; 2],
     wiring_only: bool,
 ) -> Result<(Key, Vec<u64>, Inputs), String> {
     let id = |s: &str| layout.id(s).unwrap();
+    let joined = matches!(origin, transcript::Origin::Joined(..));
     let segs = transcript::Segs {
-        keccak: id("sponge"),
+        keccak: id(if joined { "keccak" } else { "sponge" }),
         tape: id("tape"),
         data: id("data"),
     };
-    let mut t = transcript::compile_into(&layout, segs, state, op, &mut words, &mut spec)?;
+    let (mut t, auth_start) =
+        transcript::compile_tape(&layout, segs, origin, op, &mut words, &mut spec)?;
     sumcheck::compile_into(
         &layout,
         id("mle"),
@@ -163,7 +175,7 @@ pub(in crate::transition::join) fn build_in(
     if wiring_only {
         t.raw_queries.fill(0);
     }
-    let ports = auth::build(
+    let ports = auth::build_at(
         &layout,
         &mut words,
         &mut spec,
@@ -171,6 +183,7 @@ pub(in crate::transition::join) fn build_in(
         &t.folds,
         &op.pcs,
         trees,
+        auth_start,
     )
     .map_err(|e| format!("{e:?}"))?;
     let n = t.raw_queries.len();
@@ -285,17 +298,28 @@ pub(in crate::transition::join) fn build_in(
     });
     spec.validate(&layout)
         .map_err(|e| format!("combined layout: {e:?}"))?;
-    let keccak =
-        [(k, 8192), (segs.keccak, transcript::INSTANCES)].map(|(seg, instances)| KeccakCo {
-            seg,
-            instances,
+    let mut keccak = vec![KeccakCo {
+        seg: k,
+        instances: 8192,
+        variant: Variant::TurboShake12,
+    }];
+    if !joined {
+        keccak.push(KeccakCo {
+            seg: segs.keccak,
+            instances: transcript::INSTANCES,
             variant: Variant::TurboShake12,
         });
+    }
     Ok((
         Key {
+            pcs: dsig_binfield::BinPcsParams::for_target(
+                layout.committed_vars(),
+                BinTarget::Classical128,
+            )
+            .map_err(reason)?,
             layout,
             spec,
-            keccak: keccak.to_vec(),
+            keccak,
             lookup,
         },
         words,
@@ -319,7 +343,7 @@ use dsig_field::rng::XofRng;
 use dsig_slab::{SelfShoutProof, SlabProver, SlabVerifier, keccak::GkrProof};
 
 const LABEL: &[u8] = b"dsig-sheetpan/sdw1-sampled-opening/v1";
-const BAD: &str = "invalid SDO1 packet";
+const BAD: &str = "invalid verifier proof packet";
 
 fn part<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
     let n = r.count()?;
@@ -335,6 +359,7 @@ impl Key {
         self.layout.descriptor_words() == other.layout.descriptor_words()
             && self.keccak == other.keccak
             && self.lookup == other.lookup
+            && self.pcs == other.pcs
             && self.spec.spec_digest() == other.spec.spec_digest()
     }
 
@@ -384,14 +409,14 @@ impl Key {
         if self.keccak.len() == 2 {
             b"SDO1"
         } else {
-            b"SDF1"
+            b"SDF2"
         }
     }
     fn label(&self) -> &'static [u8] {
         if self.keccak.len() == 2 {
             LABEL
         } else {
-            b"dsig-sheetpan/folded-join/v1"
+            b"dsig-sheetpan/folded-join/v2"
         }
     }
 
@@ -433,10 +458,10 @@ impl Key {
     ) -> Result<Vec<u8>, String> {
         let mut tx = BinTranscript::new(self.label());
         let mut rng = XofRng::from_seed(seed);
-        let mut sp = SlabProver::commit(
+        let mut sp = SlabProver::commit_with_params(
             self.layout.clone(),
             words,
-            BinTarget::Classical128,
+            self.pcs.clone(),
             &self.statement(values),
             &mut tx,
         )
@@ -497,10 +522,10 @@ impl Key {
         let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         r.finish().ok_or(BAD)?;
         let mut tx = BinTranscript::new(self.label());
-        let mut sv = SlabVerifier::new(
+        let mut sv = SlabVerifier::new_with_params(
             self.layout.clone(),
             &opening.commitment,
-            BinTarget::Classical128,
+            self.pcs.clone(),
             &self.statement(values),
             &mut tx,
         )

@@ -9,7 +9,7 @@ use crate::structured::{LinkRangeRule, RowBinExtLin as L, RowBinExtRegion};
 use crate::transcript_tape::TranscriptRecorder;
 use dsig_binfield::BinDigest;
 use dsig_keccak_gkr::Variant;
-use dsig_slab::{KeccakCo, SegId};
+use dsig_slab::SegId;
 #[path = "prefix/inner.rs"]
 pub mod inner;
 #[path = "prefix/lookup.rs"]
@@ -26,8 +26,41 @@ const EXTRA: [[&str; 6]; 2] = [
     ["l0", "l1", "l2", "l3", "l4", "l5"],
     ["r0", "r1", "r2", "r3", "r4", "r5"],
 ];
-const INSTANCES: usize = 2048;
-const MAGIC: &[u8; 4] = b"SFR1";
+const MAGIC: &[u8; 4] = b"SFR2";
+
+/// Receiver-selected output profile. This never changes the source
+/// SDW1 relation, the 22 work bits or the Classical128 target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldProfile {
+    /// Rate 1/8. Smaller encoded domain.
+    Standard,
+    /// Rate 1/16. Minimize expected bytes.
+    Compact,
+    /// Rate 1/16. Reduce directed authentication paths in a successor.
+    ThreeStage,
+}
+
+impl FoldProfile {
+    fn params(self, vars: usize) -> Result<dsig_binfield::BinPcsParams, String> {
+        if vars != 29 {
+            return Err("unsupported folded verifier width".into());
+        }
+        let (log_rate, folds) = match self {
+            Self::Standard => (3, vec![6, 3, 3, 2]),
+            Self::Compact => (4, vec![6, 3, 3, 2]),
+            Self::ThreeStage => (4, vec![6, 4, 4]),
+        };
+        dsig_binfield::BinPcsParams::new_with_schedule(
+            vars,
+            log_rate,
+            folds,
+            9,
+            BinTarget::Classical128,
+            22,
+        )
+        .map_err(reason)
+    }
+}
 
 struct Evidence {
     keccak: GkrProof,
@@ -175,6 +208,7 @@ fn public(statement: &[u8], views: &[View<'_>]) -> Vec<u64> {
 /// of this record are consumed by the proof verifier or producer.
 pub struct Differential {
     pub statement: Vec<u8>,
+    pub transcript_calls: usize,
     pub aligned_state: [u64; 25],
     pub claim: Claim,
 }
@@ -199,6 +233,7 @@ fn build(
     let values = public(&statement, &views);
     let header = statement.len().div_ceil(8);
     let mut segments = opening::segments();
+    segments.retain(|&(name, _)| name != "sponge");
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", lookup::SEGMENT_VARS),
@@ -207,7 +242,6 @@ fn build(
             "header",
             6 + (header + 6).next_power_of_two().ilog2() as usize,
         ),
-        ("prefix", 23),
     ]);
     for i in 0..2 {
         segments.push((MAIN[i], view::VARS));
@@ -326,26 +360,26 @@ fn build(
         &mut words,
         &mut spec,
     )?;
-    rec.align();
-    let recorded = rec.finish();
-    let state = *recorded.call_outputs.last().ok_or("empty prefix")?;
-    let prefix = id("prefix");
+
     let claim = (ports.point, ports.value);
-    let (mut key, mut words, inputs) = opening::build_in(
+    let (mut key, words, inputs) = opening::build_in(
         layout,
         words,
         spec,
-        state,
+        wrap::transcript::Origin::Joined(rec, dst),
         &claim,
         &e.opening,
         &e.trees,
         wiring_only,
     )?;
+    key.pcs = graph.fold_profile.params(key.layout.committed_vars())?;
     let spec = &mut key.spec;
     inputs.internalize(&key.layout, spec, values.len())?;
     let data = inputs.data;
-    let tape = tape::compile_recorded(&key.layout, prefix, recorded, &dst, &mut words, spec)?;
-    tape.link_state(spec, data, inputs.state);
+    let base = key.layout.word_range(data).start + inputs.state;
+    let state = words[base..base + 25]
+        .try_into()
+        .map_err(|_| "invalid state width")?;
     link(spec, h, header, data, inputs.root, 6);
     // The inner root is witness, absorbed by the suffix and checked by
     // its second Merkle tree. No public opening ports remain.
@@ -360,12 +394,8 @@ fn build(
         word_pairs: (0..5).map(|i| (i, i)).collect(),
     });
     link(spec, inner, ports.value_word, data, inputs.value, 5);
-    key.keccak.push(KeccakCo {
-        seg: prefix,
-        instances: INSTANCES,
-        variant: Variant::TurboShake12,
-    });
     spec.validate(&key.layout).map_err(reason)?;
+    let transcript_calls = spec.transcript.as_ref().ok_or("missing tape")?.t_calls;
     Ok(Assembly {
         key,
         words,
@@ -373,6 +403,7 @@ fn build(
         trace: Differential {
             statement,
             aligned_state: state,
+            transcript_calls,
             claim,
         },
     })
@@ -392,6 +423,13 @@ fn read_outputs(r: &mut Reader<'_>, len: usize, expected: State) -> Result<Vec<S
 }
 
 impl<'a> Graph<'a> {
+    /// Choose before issuance or registration. Never infer the profile
+    /// from a packet or retry a failed verification under another key.
+    pub fn with_fold_profile(mut self, profile: FoldProfile) -> Self {
+        self.fold_profile = profile;
+        self
+    }
+
     fn read_source(
         &self,
         expected: State,
