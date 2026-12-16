@@ -426,8 +426,7 @@ async function startup<T>(label: string, timeoutMs: number, load: (signal: Abort
 class InlineBackend implements VaultBackend {
   private constructor(private readonly exports: VaultExports, readonly info: ProverInfo) {}
 
-  static async load(signal: AbortSignal): Promise<InlineBackend> {
-    const url = new URL("dreggfi_vault.wasm", document.baseURI);
+  static async load(signal: AbortSignal, url = new URL("dreggfi_vault.wasm", document.baseURI)): Promise<InlineBackend> {
     const response = await fetch(url, { credentials: "omit", cache: "no-cache", signal });
     if (!response.ok) throw new Error(`Could not load the browser vault (HTTP ${response.status}).`);
     let instance: WebAssembly.Instance;
@@ -548,6 +547,9 @@ export function defaultProverThreads(): number {
 }
 
 export interface VaultLoadOptions {
+  /** Override only for a first-party embedded, single-threaded test vault.
+   * Never take this value from a user, a link or an endpoint response. */
+  singleThreadUrl?: URL;
   /** Threads per parallel stage; `1` selects the single-threaded module. */
   threads?: number;
   /** Per-backend startup budget, including fetching and instantiating the module. */
@@ -574,7 +576,7 @@ export class VaultWasm {
         console.warn("Threaded vault unavailable; using the single-threaded vault.", error);
       }
     }
-    return new VaultWasm(await startup("single-threaded", timeout, signal => InlineBackend.load(signal)));
+    return new VaultWasm(await startup("single-threaded", timeout, signal => InlineBackend.load(signal, options.singleThreadUrl)));
   }
 
   get prover(): ProverInfo {

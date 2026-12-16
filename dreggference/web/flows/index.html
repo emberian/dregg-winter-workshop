@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' data: http://127.0.0.1:47920; base-uri 'none'">
+  <meta name="theme-color" content="#102924">
+  <title>DreggFi · Workbench</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/src/flows/style.css">
+</head>
+<body>
+<a class="skip" href="#operation">Skip to experiment</a>
+<aside>
+  <a class="brand" href="#inference" aria-label="DreggFi workbench home">
+    <svg width="34" height="38" viewBox="0 0 36 40" fill="none" aria-hidden="true">
+      <path d="M18 2C11 2 3 17 3 23a15 15 0 0 0 30 0C33 17 25 2 18 2Z" stroke="currentColor" stroke-width="2.2"/>
+      <path d="m12 26 14-9m-16 4 13-8m-9 18 13-8" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+    </svg>DreggFi
+  </a>
+  <small>Workbench</small>
+  <select id="mobile" aria-label="Choose an experiment"></select>
+  <nav id="menu" aria-label="Experiments"></nav>
+  <div class="tools"><small>Tools</small><nav id="links" aria-label="Other tools"></nav></div>
+  <div class="sidebar-end"><strong>Test environments</strong><p>Historical records and local checks. No wallet required.</p></div>
+</aside>
+<div class="page">
+  <header>
+    <div id="crumb"></div>
+    <div class="tools-top">
+      <a href="#recover" id="desk-link">Recovery desk</a>
+      <button id="sources">Data &amp; limits</button>
+      <a class="wallet" id="wallet">Devnet wallet ↗</a>
+    </div>
+  </header>
+  <main id="operation" tabindex="-1">
+    <div id="desk" hidden></div>
+    <div id="network" hidden></div>
+    <div id="experiment">
+    <div class="intro"><div id="scope"></div><h1 id="title"></h1><p id="intro"></p></div>
+    <nav id="runs" aria-label="Choose a recorded run"></nav>
+    <section class="record" aria-label="Recorded result">
+      <div class="record-label">Recorded outcome</div>
+      <div id="diagram"></div>
+      <div id="values"></div>
+      <div class="result"><span aria-live="polite" id="outcome"></span></div>
+    </section>
+    <section class="tool" aria-label="Try this locally">
+      <div class="label" id="kind"></div>
+      <div id="check-body"></div>
+    </section>
+    <section class="tool additional" id="additional" aria-label="Additional local computation" hidden></section>
+    <section class="tool additional" id="operator" aria-label="Operator controls" hidden></section>
+    <div class="lower">
+      <section id="activity"><h2>Operation record</h2><div id="steps"></div></section>
+      <section class="custody"><h2>What survives?</h2><p id="retained"></p>
+        <h3>What this run establishes</h3><p id="limit"></p><div id="more"></div>
+      </section>
+    </div>
+    <footer><span>Recorded operations · Local checks</span><button id="export">Download recorded run ↓</button></footer>
+    </div>
+  </main>
+</div>
+<dialog id="evidence" aria-labelledby="sources-title">
+  <div class="line"><h2 id="sources-title">Data &amp; limits</h2><button id="close">Close ×</button></div>
+  <div id="source-body"></div>
+</dialog>
+<noscript>Enable JavaScript to run the local checks.</noscript>
+<script type="module" src="/src/flows/app.ts"></script>
+</body></html>

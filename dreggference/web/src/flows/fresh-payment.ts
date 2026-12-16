@@ -1,0 +1,216 @@
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import { bytesToBase64, bytesToHex, concatBytes, randomBytes, textBytes } from "../encoding";
+import type { EvmJoinSplit, EvmNote, VaultWasm } from "../vault";
+
+const balance = 100n;
+const fields = [
+  "Pool scope",
+  "Pool root",
+  "Input nullifier",
+  "Padding nullifier",
+  "Payment commitment",
+  "Change commitment",
+  "Padding commitment",
+  "Public asset",
+  "Public withdrawal",
+  "Withdrawal address",
+  "Memo hash",
+];
+
+function vaultUrl() {
+  const name = "dreggfi_vault.wasm";
+  const packed = window.DREGG_FILES?.[name];
+  if (packed) return new URL("data:application/wasm;base64," + packed);
+  if (location.protocol === "file:") throw Error("This file does not include the browser vault.");
+  return new URL("/" + name, document.baseURI);
+}
+
+async function freshOwner(vault: VaultWasm) {
+  const seed = randomBytes(32);
+  try {
+    return (await vault.open(seed)).ownerRoot;
+  } finally {
+    seed.fill(0);
+  }
+}
+
+// Rebuild the DRGPN5K preimage separately from the vault. The local balance fits in u64,
+// in the low half of the 16-byte, big-endian amount.
+function commitment(asset: Uint8Array, note: EvmNote) {
+  const amount = new Uint8Array(16);
+  new DataView(amount.buffer).setBigUint64(8, note.amount);
+  return keccak_256(
+    concatBytes(
+      textBytes("DRGPN5K"),
+      asset,
+      amount,
+      note.ownerRoot,
+      note.appTag ?? new Uint8Array(32),
+      note.salt,
+    ),
+  );
+}
+
+async function prove(amount: bigint, active: () => boolean) {
+  const { VaultWasm } = await import("../vault");
+  const vault = await VaultWasm.load({ threads: 1, singleThreadUrl: vaultUrl() });
+  try {
+    if (!active()) return;
+    // Generate the recipient first, then discard its credentials before opening the sender.
+    const payee = await freshOwner(vault);
+    await vault.clear();
+    const sender = await freshOwner(vault);
+    const note = (amount: bigint, ownerRoot = sender): EvmNote => ({
+      amount,
+      ownerRoot,
+      salt: randomBytes(24),
+    });
+    const asset = new Uint8Array(32);
+    const funded = note(balance);
+    const leaf = await vault.evmCommitment(asset, funded);
+    const { root, paths } = await vault.evmPaths(leaf, 0, 0);
+    const payment: EvmJoinSplit = {
+      asset,
+      root,
+      poolScope: randomBytes(32),
+      inputs: [
+        { note: funded, index: 0, path: paths[0] },
+        { note: note(0n), index: 0, path: paths[1], dummy: true },
+      ],
+      outputs: [note(amount, payee), note(balance - amount), note(0n)],
+      withdrawal: 0n,
+      recipient: new Uint8Array(20),
+      memoHash: new Uint8Array(32),
+    };
+    const preview = await vault.previewEvm(payment);
+    // Change only the withdrawal. Only a conservation error counts as a successful control.
+    try {
+      await vault.previewEvm({ ...payment, withdrawal: 1n });
+      throw Error("The preview accepted an extra unit.");
+    } catch (error) {
+      if (!(error instanceof Error && error.message.includes("ConservationViolation"))) throw error;
+    }
+
+    // The ordinary JSPE prover calls verify_with_schedule before returning the proof.
+    const result = await vault.proveEvm(payment, "quarter-everyday");
+    const { statement, digest } = result;
+    const expected = concatBytes(
+      payment.poolScope,
+      root,
+      preview.slice(64, 128),
+      ...payment.outputs.map((output) => commitment(asset, output)),
+      new Uint8Array(128),
+    );
+    if (bytesToHex(preview) !== bytesToHex(expected) || bytesToHex(statement) !== bytesToHex(expected))
+      throw Error("The public statement disagrees with this payment.");
+    // DreggFiVault packs the uint128 and address without their high ABI padding.
+    const spend = keccak_256(
+      concatBytes(
+        textBytes("DRGPOOL5/EVM/SPEND/v1"),
+        statement.slice(0, 256),
+        statement.slice(272, 288),
+        statement.slice(300),
+      ),
+    );
+    if (bytesToHex(spend) !== bytesToHex(digest)) throw Error("The spend digest disagrees with the statement.");
+    return result;
+  } finally {
+    try {
+      await vault.clear();
+    } finally {
+      vault.dispose();
+    }
+  }
+}
+
+function inspect(root: HTMLElement, result: Awaited<ReturnType<VaultWasm["proveEvm"]>>) {
+  const { proofBytes, statement, digest } = result;
+  const details = document.createElement("details");
+  details.innerHTML = `<summary>Inspect the proof and public statement</summary>
+    <p>The payment and change appear as commitments. The last four fields are zero because there’s no public withdrawal or memo.</p>
+    <dl></dl>`;
+  const list = details.querySelector("dl")!;
+  const add = (name: string, bytes: Uint8Array) => {
+    const title = document.createElement("dt");
+    const value = document.createElement("dd");
+    title.textContent = name;
+    const hex = document.createElement("code");
+    hex.textContent = bytesToHex(bytes);
+    value.append(hex);
+    list.append(title, value);
+  };
+  add("Proof · first 32 bytes", proofBytes.slice(0, 32));
+  add("Proof · Keccak-256", keccak_256(proofBytes));
+  add("Spend digest", digest);
+  fields.forEach((name, i) => add(name, statement.slice(i * 32, (i + 1) * 32)));
+  const download = (name: string, bytes: Uint8Array) => {
+    const link = document.createElement("a");
+    link.href = "data:application/octet-stream;base64," + bytesToBase64(bytes);
+    link.download = "local-jspe-" + name + ".bin";
+    link.textContent = "Download " + name + " · " + bytes.length.toLocaleString("en-US") + " bytes ↓";
+    return link;
+  };
+  root.replaceChildren(download("proof", proofBytes), download("statement", statement), details);
+}
+
+export function mountFreshPayment(root: HTMLElement): void {
+  root.innerHTML = `<form data-fresh-payment>
+    <h2>Prove a private payment</h2>
+    <p>Split a synthetic 100-unit note between a recipient and your change. Each run uses fresh keys in this tab. No wallet, real funds or network transaction.</p>
+    <label>Payment · 1 to 100 units<input type="text" inputmode="numeric" autocomplete="off" value="35"></label>
+    <button class="primary" type="submit">Generate proof</button>
+    <output aria-live="polite"></output>
+    <div data-files></div>
+    <small>EVM JoinSplit · JSPE · Everyday80. The vault checks its own proof. This example has no chain state, delivery or settlement.</small>
+  </form>`;
+  const form = root.querySelector("form")!;
+  const input = form.querySelector("input")!;
+  const button = form.querySelector("button")!;
+  const output = form.querySelector("output")!;
+  const files = form.querySelector<HTMLElement>("[data-files]")!;
+  const show = (message: string, status = "") => {
+    output.value = message;
+    output.dataset.status = status;
+  };
+  const parse = () => (/^(?:[1-9]\d?|100)$/.test(input.value) ? BigInt(input.value) : null);
+  const split = (n: bigint) => `${n} to the recipient · ${balance - n} in change`;
+  function edit() {
+    const amount = parse();
+    files.replaceChildren();
+    button.disabled = amount === null;
+    input.setAttribute("aria-invalid", String(button.disabled));
+    if (amount === null) show("Enter a whole number from 1 to 100.", "refused");
+    else show(split(amount) + ". Proving may pause this tab for a few seconds.");
+  }
+  input.oninput = edit;
+  edit();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const amount = parse();
+    if (amount === null || input.disabled) return;
+    input.disabled = button.disabled = true;
+    files.replaceChildren();
+    show("Preparing the local note and checking the proof…");
+    // Give the browser time to paint before the synchronous single-threaded proof.
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    const active = () => form.isConnected && root.contains(form) && parse() === amount;
+    try {
+      if (!active()) return;
+      const result = await prove(amount, active);
+      if (!result || !active()) return;
+      inspect(files, result);
+      show(
+        split(amount) + ". The proof passed its local self-check. The preview rejected an extra unit.",
+        "ok",
+      );
+    } catch (error) {
+      show(
+        "Couldn’t produce a checked proof. " + (error instanceof Error ? error.message : "Try again."),
+        "error",
+      );
+    } finally {
+      input.disabled = false;
+      button.disabled = parse() === null;
+    }
+  };
+}

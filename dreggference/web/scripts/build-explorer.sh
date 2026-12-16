@@ -5,3 +5,5 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/explorer/verify/target}"
 cargo build --release --locked --target wasm32-unknown-unknown --manifest-path explorer/verify/Cargo.toml
 mkdir -p public
 cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/dregg_explorer.wasm" public/dregg_explorer.wasm
+cargo build --release --locked -j2 --target wasm32-unknown-unknown --manifest-path ../../consensus/Cargo.toml --example history_web
+cp "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/examples/history_web.wasm" public/dregg_history.wasm

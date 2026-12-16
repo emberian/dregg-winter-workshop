@@ -1,4 +1,5 @@
-import { freshAuctionSlot, SwapReview, SWAP_UNCERTAIN } from "./swap-review";
+import { freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
+import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, refreshAfterReceipt, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
@@ -12,7 +13,7 @@ import {
   asArrayBuffer, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
-import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
+import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SendPlacement, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, encodeCoReceiptTerms,
   makeStandardNote, spendProofToJson, walletProofTier,
@@ -286,6 +287,60 @@ function replaceDeliveries(items: RecoveredSend[]): void {
   renderDeliveries();
 }
 
+let recovery: OperationRecovery | undefined;
+let recoveryScope = "";
+let savedSend: string | null = null;
+
+// Never enumerate storage. Only inspect the slots for the unlocked owner and
+// the current pool. No scan (even an empty one) settles a pending swap.
+function renderRecovery(placements?: ReadonlyMap<string, SendPlacement>): void {
+  const scope = network?.poolScope;
+  const current = descriptor && scope ? bytesToHex(scope) : "";
+  const field = input("send-reference");
+  if (recoveryScope && current !== recoveryScope) {
+    field.value = "";
+    setText("send-placement", "");
+  }
+  recoveryScope = current;
+  let order: string | null = null;
+  let problem = "";
+  let matched = false;
+  recovery = undefined;
+  savedSend = null;
+  if (descriptor && scope) {
+    try {
+      recovery = new OperationRecovery(scope, descriptor.ownerRoot, sessionStorage);
+      order = recovery.swap.current();
+      savedSend = recovery.pendingSend();
+      if (savedSend && !field.value.trim()) field.value = savedSend;
+      // Keep the exact match on screen after retiring the tab record. If the
+      // user is checking something else, let them return to this one first.
+      if (savedSend && field.value.trim().toLowerCase() === savedSend && placements?.has(savedSend)) {
+        recovery.forgetSend(savedSend);
+        matched = true;
+        savedSend = null;
+      }
+    } catch {
+      problem = "Cannot read or update this tab’s saved references. Check with the relay before retrying.";
+    }
+  } else if (descriptor) {
+    problem = "Connect to the original pool to check this tab’s saved references.";
+  }
+  byId("recovery-unavailable").hidden = !problem;
+  setText("recovery-unavailable", problem);
+  byId("saved-swap").hidden = !order;
+  byId("unsaved-swap").hidden = !!(order || problem);
+  setText("saved-order-id", order ?? "");
+  setText("saved-swap-warning", order ? SWAP_UNCERTAIN + " Give the relay this order ID." : "");
+  byId("saved-send").hidden = !savedSend;
+  setText("restore-send", savedSend ? `Load send ${savedSend.slice(0, 8)}…` : "");
+  const count = deliveries.length;
+  setText("recovery-summary", [
+    savedSend && "Send needs review", matched && "Saved send found in scan", order && "Swap needs review",
+    problem && "Check unavailable", count && (count === 1 ? "1 paired delivery" : `${count} paired deliveries`),
+  ].filter(Boolean).join(" · "));
+}
+
 let latestScan = 0;
 async function syncNotes(): Promise<void> {
   const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
@@ -295,6 +350,7 @@ async function syncNotes(): Promise<void> {
   try {
     if (!network) await refreshStatus();
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
+    renderRecovery();
     if (!network) throw new Error("Connect to the daemon before scanning notes.");
     const started = performance.now();
     const { sync: next, found, envelopeCount, sendPlacements } = await scanSyncPages(activeVault, async cursor => {
@@ -321,6 +377,7 @@ async function syncNotes(): Promise<void> {
     spentNullifiers = next.spentNullifiers;
     syncState = next;
     replaceDeliveries(recoveredSends(sendPlacements, found, network.assets));
+    renderRecovery(sendPlacements);
     const reference = input("send-reference").value;
     setText("send-placement", reference.trim() ? describeSend(reference, sendPlacements) :
       deliveries.length ? "" : "No paired change found in this scan. A delayed send may still settle.");
@@ -334,6 +391,7 @@ async function syncNotes(): Promise<void> {
     setText("scan-status-text", syncState ? "Scan failed · showing previous snapshot" : "Scan unavailable · try again");
     byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
     replaceDeliveries([]);
+    renderRecovery();
     setText("send-placement", "Scan failed. The send is still unconfirmed.");
     throw error;
   } finally {
@@ -386,6 +444,17 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     notes.clear();
     spentNullifiers = new Set();
     byId("workspace").hidden = false;
+    // A deep link can choose the initial panel only. It never populates
+    // payment fields or authorizes a wallet operation.
+    const task = new URLSearchParams(location.search).get("task");
+    if (task === "recover") {
+      activateTab("send");
+      byId<HTMLDetailsElement>("send-lookup").open = true;
+      byId("send-lookup").scrollIntoView({block: "center"});
+    } else if (task === "swap" || task === "send" || task === "ai" || task === "wallet") {
+      activateTab(task);
+      byId("workspace").scrollIntoView({block: "start"});
+    }
     byId("locked-actions").hidden = true;
     byId("unlocked-identity").hidden = false;
     setText("identity-short", shortHash(opened.ownerRoot));
@@ -435,6 +504,7 @@ function lockWallet(): void {
   clearContacts();
   input("send-reference").value = "";
   replaceDeliveries([]);
+  renderRecovery();
   byId<HTMLDetailsElement>("send-lookup").open = false;
   setText("send-placement", "");
   byId("send-result").replaceChildren();
@@ -541,7 +611,7 @@ async function swap(event: SubmitEvent): Promise<void> {
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
     if (session !== activeDescriptor) return;
     const { scope, depth } = requirePool();
-    const review = new SwapReview(scope, activeDescriptor.ownerRoot, sessionStorage);
+    const review = new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).swap;
     const pending = review.current();
     if (pending !== null && !window.confirm(`Previous order: ${pending}\n\n${SWAP_UNCERTAIN}\n\nHave you confirmed its outcome and want to create another order?`)) {
       showResult("swap-result", { title: "Previous order needs review", fields: [["Order ID", pending]], output: SWAP_UNCERTAIN, error: true });
@@ -600,6 +670,7 @@ async function swap(event: SubmitEvent): Promise<void> {
     orderId = proof.statement.cm_out0;
     if (!orderId) throw new Error("Missing order commitment.");
     review.begin(orderId, pending);
+    renderRecovery();
     submitted = true;
     const response = await api.swap(request);
     if (descriptor !== session) return;
@@ -611,6 +682,7 @@ async function swap(event: SubmitEvent): Promise<void> {
     }
     if (outcome.kind === "unknown") throw new Error("Incomplete swap receipt.");
     review.filled(orderId);
+    renderRecovery();
     const signature = responseSignature(response);
     const { sold: soldAmount, delivered, route } = outcome;
     const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
@@ -729,6 +801,13 @@ button("forget-contact").addEventListener("click", () => {
 async function send(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("send-submit");
+  if (submit.disabled) return;
+  if (savedSend) {
+    byId<HTMLDetailsElement>("send-lookup").open = true;
+    byId("restore-send").focus();
+    toast("Review your previous send before starting another.", true);
+    return;
+  }
   setBusy(submit, true);
   setText("poi-status", "PROVING");
   showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit…" });
@@ -803,12 +882,8 @@ async function send(event: SubmitEvent): Promise<void> {
     if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
     checkRecipient();
-    select("recovered-send").value = "";
-    input("send-reference").value = bytesToHex(proof.memoHash);
-    byId<HTMLDetailsElement>("send-lookup").open = true;
-    setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
-    submitted = true;
-    const response = await api.relayJoinSplit({
+    if (!network.poolScope || bytesToHex(scope) !== bytesToHex(network.poolScope)) throw new Error("Pool changed. Rescan before sending.");
+    const request = {
       joinsplit: spendProofToJson(proof, depth),
       memo_hash: bytesToHex(proof.memoHash),
       ...relayFields,
@@ -816,7 +891,15 @@ async function send(event: SubmitEvent): Promise<void> {
       poi_mode: poiMode, settlement_mode: settlementMode,
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
       input_tree: tree,
-    });
+    };
+    new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).beginSend(request.memo_hash);
+    select("recovered-send").value = "";
+    input("send-reference").value = request.memo_hash;
+    renderRecovery();
+    byId<HTMLDetailsElement>("send-lookup").open = true;
+    setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
+    submitted = true;
+    const response = await api.relayJoinSplit(request);
     if (descriptor !== session) return;
     const signature = responseSignature(response);
     const verified = objectBoolean(response, "poi_verified") === true;
@@ -919,6 +1002,38 @@ button("demo-passkey").addEventListener("click", () => void unlock("demo"));
 button("demo-passkey").hidden = !demoPasskeyAvailable();
 button("lock-wallet").addEventListener("click", lockWallet);
 button("refresh-sync").addEventListener("click", () => void syncNotes().catch((error) => toast(errorMessage(error), true)));
+button("copy-order-id").addEventListener("click", () => {
+  const order = byId("saved-order-id").textContent;
+  if (!order) return;
+  const manual = () => toast("Select the order ID to copy it manually.", true);
+  if (!navigator.clipboard) return manual();
+  void navigator.clipboard.writeText(order).then(() => toast("Order ID copied."), manual);
+});
+button("restore-send").addEventListener("click", () => {
+  if (!savedSend) return;
+  select("recovered-send").value = "";
+  input("send-reference").value = savedSend;
+  setText("send-placement", "Checking saved send…");
+  button("check-send").click();
+});
+for (const kind of ["send", "swap"] as const) {
+  button(`forget-${kind}`).addEventListener("click", () => {
+    const reference = kind === "send" ? savedSend : byId("saved-order-id").textContent;
+    if (!recovery || !reference) return;
+    if (!window.confirm(`Have you verified this ${kind}’s outcome? Forgetting its reference removes the retry warning. It cannot cancel the ${kind}.`)) return;
+    try {
+      if (kind === "swap") recovery.swap.filled(reference);
+      else {
+        recovery.forgetSend(reference);
+        if (input("send-reference").value.trim().toLowerCase() === reference) {
+          input("send-reference").value = "";
+          setText("send-placement", "");
+        }
+      }
+      renderRecovery();
+    } catch (error) { toast(errorMessage(error), true); }
+  });
+}
 button("recovered-prev").addEventListener("click", () => {
   deliveryOffset = Math.max(0, deliveryOffset - deliveryPage);
   renderDeliveries();
@@ -1005,7 +1120,7 @@ void refreshStatus(!wantsLab());
 
 // Developer protocol lab: loaded only on request (#lab, #lab/roles, ?lab=1, Ctrl+Shift+L, footer trigger).
 function wantsLab(): boolean {
-  return /^#lab(?:\/roles(?:\/|$)|$)/.test(window.location.hash) || new URLSearchParams(window.location.search).get("lab") === "1";
+  return /^#lab(?:\/(?:roles|prover)(?:\/|$)|$)/.test(window.location.hash) || new URLSearchParams(window.location.search).get("lab") === "1";
 }
 async function protocolLab(mode: "open" | "toggle"): Promise<void> {
   try {
