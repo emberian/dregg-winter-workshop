@@ -1,5 +1,7 @@
 # Which order matters to a sealed market?
 
+See [Open markets](open-markets.md) for the million-ticket run, shared-resource constraints, and a separate collaborative proof of a five-party decision.
+
 16 December 2026. [Clearing model](PositionCross.lean) · [Inclusion model](EpochInclusion.lean) · [Masked execution](epoch-mpc/positions.py) · [Cost measurements](epoch-mpc/measurements.json) · [LP policies](dark-ladder.md).
 
 A trader escrows a limit position and can leave. The position participates in successive calls until it fills or the trader's mandate ends. An LP funds a reversible ladder. Its consumed lots can reverse later. In this experiment the roster and the first eligible call for every ticket are committed **before** the first call. Everyone receives a terminal result at a fixed horizon. Early withdrawal, signing amendments during the run, and live settlement remain outside the prototype.

@@ -1,0 +1,215 @@
+{
+  "ticket_host": "AMD Ryzen AI 9 HX PRO 370, Linux, one Python 3.14.4 process, NumPy 2.4.6, cryptography 50.0.2, synthetic fixtures",
+  "ticket_runs": [
+    {
+      "grid": 256,
+      "seats": 100000,
+      "prices": [
+        128,
+        127
+      ],
+      "ticket_B": 235600000,
+      "issue_ms": 18519.81,
+      "freeze_ms": 6135.89,
+      "decrypt_ms": 10786.84,
+      "calls": [
+        {
+          "ands": 12015300,
+          "selectors": 200000,
+          "rounds": 14,
+          "offline_B": 25598337,
+          "online_B": 27779082,
+          "kernel_ms": 316.14,
+          "dealer_ms": 70.45
+        },
+        {
+          "ands": 12015300,
+          "selectors": 200000,
+          "rounds": 14,
+          "offline_B": 25598337,
+          "online_B": 27779082,
+          "kernel_ms": 384.4,
+          "dealer_ms": 68.7
+        }
+      ],
+      "output_shares_B": 1200000,
+      "publication_B": 400000,
+      "wall_s": 38.99,
+      "peak_rss_kib": 1679136
+    },
+    {
+      "grid": 256,
+      "seats": 1000000,
+      "prices": [
+        128,
+        128
+      ],
+      "ticket_B": 2356000000,
+      "issue_ms": 270754.24,
+      "freeze_ms": 84283.29,
+      "decrypt_ms": 172149.5,
+      "calls": [
+        {
+          "ands": 120015300,
+          "selectors": 2000000,
+          "rounds": 14,
+          "offline_B": 255773337,
+          "online_B": 277529082,
+          "kernel_ms": 3777.22,
+          "dealer_ms": 997.02
+        },
+        {
+          "ands": 120015300,
+          "selectors": 2000000,
+          "rounds": 14,
+          "offline_B": 255773337,
+          "online_B": 277529082,
+          "kernel_ms": 4345.37,
+          "dealer_ms": 993.07
+        }
+      ],
+      "output_shares_B": 12000000,
+      "publication_B": 4000000,
+      "wall_s": 567.256,
+      "peak_rss_kib": 16336564
+    }
+  ],
+  "elimination_host": "macOS, one Python process, synthetic fixtures",
+  "elimination_runs": [
+    {
+      "owners": 5,
+      "states": 2,
+      "budget": 1,
+      "comparisons": 65,
+      "ands": 3965,
+      "rounds": 57,
+      "offline_B": 8406,
+      "online_B": 9156,
+      "cost_shares_B": 480,
+      "pad_shares_B": 6,
+      "dealer_ms": 1.33,
+      "kernel_ms": 1.29,
+      "fixture_only": {
+        "surplus": 6,
+        "active": 3,
+        "permits": 1
+      },
+      "case": "five-owner"
+    },
+    {
+      "owners": 5,
+      "states": 2,
+      "budget": 1,
+      "comparisons": 65,
+      "ands": 3965,
+      "rounds": 57,
+      "offline_B": 8406,
+      "online_B": 9156,
+      "cost_shares_B": 480,
+      "pad_shares_B": 6,
+      "dealer_ms": 1.49,
+      "kernel_ms": 1.47,
+      "fixture_only": {
+        "surplus": 5,
+        "active": 2,
+        "permits": 1
+      },
+      "case": "five-owner"
+    },
+    {
+      "owners": 64,
+      "states": 2,
+      "budget": 2,
+      "comparisons": 2270,
+      "ands": 138470,
+      "rounds": 161,
+      "offline_B": 292851,
+      "online_B": 318594,
+      "cost_shares_B": 9216,
+      "pad_shares_B": 96,
+      "dealer_ms": 5.26,
+      "kernel_ms": 6.08,
+      "case": "dense"
+    },
+    {
+      "owners": 512,
+      "states": 2,
+      "budget": 2,
+      "comparisons": 18398,
+      "ands": 1122278,
+      "rounds": 233,
+      "offline_B": 2373363,
+      "online_B": 2581890,
+      "cost_shares_B": 73728,
+      "pad_shares_B": 768,
+      "dealer_ms": 20.67,
+      "kernel_ms": 27.05,
+      "case": "dense"
+    },
+    {
+      "owners": 4096,
+      "states": 2,
+      "budget": 2,
+      "comparisons": 147422,
+      "ands": 8992742,
+      "rounds": 305,
+      "offline_B": 19017459,
+      "online_B": 20688258,
+      "cost_shares_B": 589824,
+      "pad_shares_B": 6144,
+      "dealer_ms": 161.77,
+      "kernel_ms": 208.82,
+      "case": "dense"
+    },
+    {
+      "owners": 4096,
+      "states": 2,
+      "budget": 2,
+      "comparisons": 147422,
+      "ands": 8992742,
+      "rounds": 305,
+      "offline_B": 19017459,
+      "online_B": 20688258,
+      "cost_shares_B": 589824,
+      "pad_shares_B": 6144,
+      "dealer_ms": 157.36,
+      "kernel_ms": 213.52,
+      "fixture_only": {
+        "surplus": 16821,
+        "active": 970,
+        "permits": 2
+      },
+      "case": "sparse"
+    },
+    {
+      "owners": 512,
+      "states": 2,
+      "budget": 5,
+      "comparisons": 73589,
+      "ands": 4488929,
+      "rounds": 313,
+      "offline_B": 9493014,
+      "online_B": 10322826,
+      "cost_shares_B": 147456,
+      "pad_shares_B": 960,
+      "dealer_ms": 93.72,
+      "kernel_ms": 117.68,
+      "case": "dense"
+    },
+    {
+      "owners": 512,
+      "states": 4,
+      "budget": 2,
+      "comparisons": 171698,
+      "ands": 10473578,
+      "rounds": 305,
+      "offline_B": 22149060,
+      "online_B": 24082980,
+      "cost_shares_B": 294912,
+      "pad_shares_B": 1152,
+      "dealer_ms": 163.04,
+      "kernel_ms": 219.93,
+      "case": "dense"
+    }
+  ]
+}
