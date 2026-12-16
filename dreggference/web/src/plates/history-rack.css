@@ -1,0 +1,28 @@
+#image-view .im-scene:has(.history-rack) {padding:0;background:var(--enamel)}
+#image-view .history-rack {
+  --sky:#75ddfd;--gold:#f3c984;--mint:#77f2be;--amber:#ffc058;--cream:#fff3d9;
+  fill:var(--ink);font:13px var(--mono);user-select:none;
+  .hr-title {font:650 17px var(--sans);letter-spacing:-.015em}
+  .hr-etch {fill:var(--engrave);font-size:12px;font-weight:600;letter-spacing:1px}
+  .hr-print {font:14px var(--sans);fill:var(--muted)}
+  .hr-key {fill:var(--blue);font-weight:600}
+  .hr-plate {stroke:#7f867f;stroke-width:1;fill:light-dark(#f8f7ef,#30495c)}
+  .hr-plate.on {fill:url(#hr-blue);stroke:#054965}
+  .hr-glass {fill:url(#hr-well);stroke:#051d32;stroke-width:2}
+  .hr-board {fill:var(--cream)}
+  .hr-board text {text-shadow:0 1px 2px #041320}
+  .hr-board .hr-title {font-size:16px}
+  .hr-glow {filter:drop-shadow(0 0 4px #ffc664)}
+  .hr-wire {fill:none;stroke-linejoin:round;stroke-linecap:round;stroke-width:2.5}
+  .hr-lamp {stroke:#02172a;stroke-width:1}
+  .hr-pulse {fill:none;stroke:var(--amber);stroke-width:4;stroke-linecap:round}
+  .hr-slot {fill:#0a263d;stroke:#011524;stroke-width:1}
+  .hr-etching {fill:url(#hr-dots);pointer-events:none}
+  .hr-divider {stroke:var(--control-border);stroke-width:1}
+  .hr-chip {fill:url(#hr-chip);stroke:#7396a7}
+  [role=button]:is(:focus-visible,:hover), [role=slider]:focus-visible {outline:2px solid var(--blue);outline-offset:2px;border-radius:3px}
+  .hr-board :is([role=button],[role=slider]):is(:focus-visible,:hover) {outline-color:var(--amber)}
+  [role=button]:active {filter:brightness(.9)}
+  .im-code rect {fill:light-dark(#f8f7ef,#30495c);stroke:var(--key-edge)}
+  .im-code text {fill:var(--blue)}
+}
