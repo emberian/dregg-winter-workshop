@@ -31,6 +31,10 @@ use panzk_zkvm::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
+mod proof_file;
+pub use proof_file::ProofFile;
+
+const RECORD_HEADER: usize = 68;
 const PROOFS: &[u8; 8] = b"DRGAUD01";
 const PINS: &[u8; 8] = b"DRGPIN01";
 const MAX_PIN_BYTES: usize = PINS.len() + 285 * MAX_GENERATION_STEPS;
@@ -161,6 +165,9 @@ impl ExpectedCall {
                     .confirm_tip(key, paid)
                     .map_err(|e| format!("lease {i} terminal boundary: {e}"))?;
                 break;
+            }
+            if paid == 0 {
+                return Err(format!("missing published donor work on lease {i}"));
             }
             let boundary =
                 PortalHandoff::at_boundary(portal, directory, scope, lease, paid, response)
@@ -359,6 +366,22 @@ fn lease_limit(lease: &Terms) -> Result<u64, String> {
         .ok_or_else(|| "lease limit overflow".into())
 }
 
+fn record_header(nonce: Digest, offer: VrfServerCommitment, len: usize) -> [u8; RECORD_HEADER] {
+    let mut header = [0; RECORD_HEADER];
+    header[..32].copy_from_slice(&nonce);
+    header[32..64].copy_from_slice(&offer.0);
+    header[64..].copy_from_slice(&(len as u32).to_le_bytes());
+    header
+}
+
+fn response_len(header: &[u8; RECORD_HEADER], limit: usize) -> Result<usize, String> {
+    let len = u32::from_le_bytes(header[64..].try_into().unwrap()) as usize;
+    if len > limit || len < STAPLED_REPLAY_MAGIC.len() {
+        return Err("response length outside audit limit".into());
+    }
+    Ok(len)
+}
+
 struct Entry {
     nonce: Digest,
     offer: VrfServerCommitment,
@@ -396,9 +419,7 @@ impl Archive {
     pub fn write_to(&self, mut out: impl Write) -> std::io::Result<()> {
         out.write_all(PROOFS)?;
         for e in &self.0 {
-            out.write_all(&e.nonce)?;
-            out.write_all(&e.offer.0)?;
-            out.write_all(&(e.response.len() as u32).to_le_bytes())?;
+            out.write_all(&record_header(e.nonce, e.offer, e.response.len()))?;
             out.write_all(&e.response)?;
         }
         Ok(())
@@ -406,21 +427,31 @@ impl Archive {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
-            PROOFS.len() + self.0.iter().map(|e| 68 + e.response.len()).sum::<usize>(),
+            PROOFS.len()
+                + self
+                    .0
+                    .iter()
+                    .map(|e| RECORD_HEADER + e.response.len())
+                    .sum::<usize>(),
         );
         self.write_to(&mut out).expect("writing to memory");
         out
     }
 
     fn read_entry(reader: &mut impl Read, limit: usize) -> Result<Entry, String> {
-        let mut header = [0; 68];
+        let mut header = [0; RECORD_HEADER];
         reader
             .read_exact(&mut header)
             .map_err(|_| "truncated audit header")?;
-        let len = u32::from_le_bytes(header[64..].try_into().unwrap()) as usize;
-        if len > limit || len < STAPLED_REPLAY_MAGIC.len() {
-            return Err("response length outside audit limit".into());
-        }
+        let len = response_len(&header, limit)?;
+        Self::read_body(reader, header, len)
+    }
+
+    fn read_body(
+        reader: &mut impl Read,
+        header: [u8; RECORD_HEADER],
+        len: usize,
+    ) -> Result<Entry, String> {
         let mut response = Vec::new();
         reader
             .take(len as u64)
@@ -813,6 +844,17 @@ mod tests {
             .unwrap();
         assert!(check(&[first, second]).is_err());
         assert_eq!(check(&[first, second, third]).unwrap(), [grant]);
+        // A and B both have published work. Inserting an idle lease
+        // between them cannot create a second valid transfer.
+        let idle = Terms::open_from_seed(&[3; 32], 4, 2, 500, [3; 32], [42; 32]).unwrap();
+        let skipped = ExpectedCall::check_publications(
+            &[first, second, third],
+            &auditor,
+            path,
+            &[a, idle, b],
+        )
+        .unwrap_err();
+        assert!(skipped.contains("missing published donor work on lease 1"));
         assert!(check(&[
             first,
             second,
@@ -1042,6 +1084,25 @@ mod tests {
         let mut archive = Archive::default();
         archive.push(nonce, offer, bytes).unwrap();
         let wire = archive.to_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("responses");
+        let mut durable = ProofFile::create(&path, size).unwrap();
+        durable
+            .append(0, nonce, offer, &archive.0[0].response)
+            .unwrap();
+        drop(durable);
+        let reopened = ProofFile::resume(&path, size, &[pin]).unwrap();
+        let from_file = Archive::verify_reader(
+            std::fs::File::open(reopened.path()).unwrap(),
+            size,
+            &expected,
+            &cfg,
+            &prompt,
+            temp,
+            &[pin],
+        )
+        .unwrap();
+        assert_eq!(from_file.tokens, [token]);
         let pins = ExpectedCall::encode_all(&[pin]);
         assert_eq!(wire.len(), 8 + 68 + size);
         assert_eq!(pins.len(), 8 + 285);
@@ -1176,6 +1237,13 @@ mod tests {
             &wire
         )
         .is_err());
+        // The response itself is valid. Model replay cannot detect a
+        // different controller pin without the separate wire digest check.
+        let mut mismatched = pin;
+        mismatched.response[0] ^= 1;
+        assert!(run(&[mismatched], &wire)
+            .unwrap_err()
+            .contains("request or response mismatch"));
         let mut altered = wire.clone();
         altered[8] ^= 1;
         assert!(run(&[pin], &altered).is_err());

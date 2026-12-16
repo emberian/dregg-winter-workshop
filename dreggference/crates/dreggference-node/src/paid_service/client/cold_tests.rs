@@ -104,9 +104,7 @@ fn run_phase(stage: u64, real: bool) {
         let path = env::var_os("DREGG_BONSAI_2B_GGUF").expect("registered GGUF path");
         PaidModel::load(Path::new(&path)).unwrap()
     } else {
-        PaidModel {
-            weights: synth_bonsai_model(false, &mut 0x57A9_1ED1),
-        }
+        PaidModel::from_weights(synth_bonsai_model(false, &mut 0x57A9_1ED1))
     };
     let prompt: &[u32] = if real {
         &[760, 6511, 314, 9338, 369]
@@ -116,7 +114,7 @@ fn run_phase(stage: u64, real: bool) {
     let model = if real {
         weights.verifier().unwrap()
     } else {
-        PaidVerifier(StapledReplayModel::commit(&weights.weights).unwrap())
+        PaidVerifier(StapledReplayModel::commit(weights.weights.model()).unwrap())
     };
     let mut lair = observer::observer(START);
     let mut registry = MembraneRegistry::new();
@@ -272,10 +270,11 @@ fn run_phase(stage: u64, real: bool) {
         }
     }
     let mut request = |offer| {
-        let nonce = client.request(&mut policy, offer).unwrap();
-        let (bytes, pin) = client.checkpoint(&policy, &mut history, &CUSTODY).unwrap();
-        save(bytes, pin, receipt).unwrap();
-        nonce
+        client
+            .request_recorded(&mut policy, offer, &mut history, &CUSTODY, |bytes, pin| {
+                save(bytes, pin, receipt)
+            })
+            .unwrap()
     };
     let response = if real {
         let mut worker = PaidWorker::open(
@@ -310,7 +309,7 @@ fn run_phase(stage: u64, real: bool) {
         )
         .unwrap();
         let mut generation = worker
-            .generation(&weights.weights, &config(), prompt, TEMP)
+            .generation(weights.weights.model(), &config(), prompt, TEMP)
             .unwrap();
         let nonce = request(worker.offer(slot).unwrap());
         generation.respond(&mut worker, nonce, slot).unwrap().1

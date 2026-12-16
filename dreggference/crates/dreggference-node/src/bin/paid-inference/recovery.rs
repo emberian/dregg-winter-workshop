@@ -353,9 +353,8 @@ fn delivery_phase_distinguishes_lost_ack_from_unverified_work() {
     assert_eq!(delivery_phase(2, 4, false), "inconsistent");
 }
 
-fn checked_request(p: &Purchase) -> Result<(Request, Terms)> {
-    let dir = &p.session_dir;
-    let r: Request = private_json(&dir.join("request.json"))?;
+fn checked_request(p: &Purchase, path: &Path) -> Result<(Request, Terms)> {
+    let r: Request = private_json(path)?;
     let terms = r.terms(r.commitment)?;
     if r.scope.0 != p.scope.0
         || r.asset.0 != p.asset.0
@@ -376,7 +375,7 @@ fn checked_request(p: &Purchase) -> Result<(Request, Terms)> {
 pub(super) fn reservation(
     p: &Purchase,
 ) -> Result<(Terms, Zeroizing<[u8; 32]>, Zeroizing<[u8; 24]>, [u8; 32])> {
-    let (r, terms) = checked_request(p)?;
+    let (r, terms) = checked_request(p, &cold::request_path(p)?)?;
     Ok((
         terms,
         Zeroizing::new(r.channel_secret.0),
@@ -389,7 +388,7 @@ pub(super) fn reservation(
 /// It never issues a new tick and cannot create a missing worker journal.
 pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
     let dir = &p.session_dir;
-    let (r, terms) = checked_request(p)?;
+    let (r, terms) = checked_request(p, &dir.join("request.json"))?;
     if tick.is_some_and(|n| n == 0 || n > p.steps) {
         return Err("invalid paid tick".into());
     }
@@ -454,7 +453,7 @@ pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
     dead_code,
     reason = "The observer tests also inspect raw reserve accounts in this shared fixture."
 )]
-mod bank;
+pub(super) mod bank;
 
 #[cfg(test)]
 pub(super) fn test_purchase(d: &Path) -> Purchase {

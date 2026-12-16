@@ -22,6 +22,7 @@ use dreggference_wire::receipt::sha256;
 pub use policy::{handoff_predecessor, HandoffWinner, InferenceCall, InferencePolicy};
 mod publication;
 pub use publication::PortalHandoff;
+pub(crate) use worker_resume::RegisteredWorkerCache;
 pub use worker_resume::{WorkerGeneration, WorkerJournal, WorkerMeter};
 
 #[cfg(test)]

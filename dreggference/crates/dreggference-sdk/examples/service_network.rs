@@ -22,9 +22,9 @@ use dark_pouw::xof::SeedSource;
 use dreggference_node::{
     bonsai_engine::{
         meter::{
-            audit::{Archive, ExpectedCall},
-            handoff_predecessor, model_plan, GenerationHandoff, HandoffWinner, InferenceCall,
-            InferenceMeter, InferencePolicy, PortalHandoff,
+            audit::{Archive, ExpectedCall, ProofFile},
+            handoff_predecessor, model_plan, ControllerHistory, GenerationHandoff, HandoffWinner,
+            InferenceCall, InferenceMeter, InferencePolicy, PortalHandoff,
         },
         stapled_prompt_digest_for_tokens, StapledReplayModel,
     },
@@ -45,6 +45,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Instant,
 };
 use worker::Worker;
 
@@ -144,7 +145,8 @@ impl<'a> Donor<'a> {
 
 struct Evidence {
     scope: [u8; 32],
-    archive: Archive,
+    archive: ProofFile,
+    history: ControllerHistory,
     pins: Vec<ExpectedCall>,
     publication: PathBuf,
     leases: [Terms; 2],
@@ -196,7 +198,10 @@ fn buy(
     )?;
     let offer = worker.offer()?;
     let call = policy.request(client, offer)?;
+    evidence.history.observe(policy, &call)?;
+    let start = Instant::now();
     let response = worker.respond(call.nonce())?;
+    let proof = start.elapsed();
     // Lose the successor's first reply before the buyer sees it. Only the
     // pending journal entry may answer the original challenge on retry.
     let response = if client.released() == 0 && client.chain().steps_taken() > 0 {
@@ -206,7 +211,7 @@ fn buy(
         if sha256(&[&retry]) != digest {
             return Err("replacement worker changed its pending response".into());
         }
-        println!("recovered first successor reply before payment");
+        eprintln!("recovered first successor reply before payment");
         retry
     } else {
         response
@@ -220,20 +225,30 @@ fn buy(
     let mut pending = retry
         .map(|donor| donor.replica("retry", (0, [0; 32]), Some(call.nonce())))
         .transpose()?;
+    let verify = Instant::now();
     let (token, frame) = policy.fulfill(client, &call, response.clone())?;
+    evidence.history.observe(policy, &call)?;
+    eprintln!(
+        "proof response {} B in {:?}, verified and paid in {:?}",
+        response.len(),
+        proof,
+        verify.elapsed()
+    );
     // Replay the saved challenge after the first callback has committed.
     if let Some(replica) = pending.as_mut() {
         let (again, duplicate) = policy.fulfill(replica, &call, response.clone())?;
         assert!(again == token && duplicate == frame);
         assert_eq!(replica.chain().digest(), client.chain().digest());
         assert_eq!(replica.released(), 1);
-        println!("identical published callback recovered the same first payment");
+        eprintln!("identical published callback recovered the same first payment");
     }
     let pin = ExpectedCall::confirmed(policy, &call, *client.terms(), scope)?;
-    evidence.archive.push(call.nonce(), offer, response)?;
+    evidence
+        .archive
+        .append(evidence.pins.len(), call.nonce(), offer, &response)?;
     evidence.pins.push(pin);
     worker.ack(&frame.to_wire_bytes())?;
-    println!(
+    eprintln!(
         "worker {} generation step {} → token {}, lease tick {}",
         worker.pid(),
         client.chain().steps_taken(),
@@ -247,30 +262,34 @@ impl Evidence {
     // Keep controller pins and observed Pool5 outcomes off the archive channel.
     fn check(&self, chain: [u8; 32], paid: [u64; 2], idle: bool) -> Result<()> {
         // Separate transport paths do not isolate same-user processes.
-        let audit_dir = Scratch::new()?;
-        let archive = audit_dir.0.join("responses");
-        self.archive.write_to(File::create(&archive)?)?;
+        let archive = self.archive.path();
         let mut child = Command::new(env::current_exe()?)
             .arg(if idle { "--audit-idle" } else { "--audit" })
-            .arg(&archive)
+            .arg(archive)
             .arg(&self.publication)
             .env_clear()
             .envs(env::var_os(model::PATH).map(|path| (model::PATH, path)))
             .env("DSIG_THREADS", "2")
             .stdin(Stdio::piped())
             .spawn()?;
-        let mut tx = child.stdin.take().ok_or("missing auditor input")?;
-        tx.write_all(&self.scope)?;
-        tx.write_all(&ExpectedCall::encode_terms(&self.leases))?;
-        for fee in paid {
-            tx.write_all(&fee.to_le_bytes())?;
+        let sent = (|| -> Result<()> {
+            let mut tx = child.stdin.take().ok_or("missing private child input")?;
+            tx.write_all(&self.scope)?;
+            tx.write_all(&ExpectedCall::encode_terms(&self.leases))?;
+            for fee in paid {
+                tx.write_all(&fee.to_le_bytes())?;
+            }
+            tx.write_all(&chain)?;
+            tx.write_all(&ExpectedCall::encode_all(&self.pins))?;
+            Ok(())
+        })();
+        // Reap even when an early exit broke the input pipe. Prefer the
+        // child's failure over an incidental transport error.
+        let result = child.wait_with_output()?;
+        if !result.status.success() {
+            return Err(format!("independent audit failed ({})", result.status).into());
         }
-        tx.write_all(&chain)?;
-        tx.write_all(&ExpectedCall::encode_all(&self.pins))?;
-        drop(tx);
-        if !child.wait()?.success() {
-            return Err("independent audit failed".into());
-        }
+        sent?;
         Ok(())
     }
 }
@@ -523,10 +542,298 @@ fn resume_transfer<'a>(
     Ok((target, packet, pin))
 }
 
+type Policy<'a> = InferencePolicy<'a, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>;
+
+struct Controller {
+    portal: AnchorPortalHost,
+    registry: MembraneRegistry,
+    lair: panzk_zkvm::lair::Lair<panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
+}
+impl Controller {
+    fn new() -> Result<Self> {
+        let lair = observer::observer(400);
+        let mut registry = MembraneRegistry::new();
+        registry
+            .create_membrane(1, lair.lair_id, BOOK)
+            .map_err(|e| format!("{e:?}"))?;
+        let portal = AnchorPortalHost::new(KERNEL, 400, 6, false).map_err(|e| format!("{e:?}"))?;
+        Ok(Self {
+            portal,
+            registry,
+            lair,
+        })
+    }
+    fn policy<'a>(&'a mut self, publication: &'a Path) -> Policy<'a> {
+        InferencePolicy {
+            portal: &mut self.portal,
+            lair: &mut self.lair,
+            registry: &self.registry,
+            publication: Some(publication),
+            membrane: 1,
+            constraint_book: BOOK,
+        }
+    }
+}
+
+// Only a private pipe carries these keys and externally retained pins.
+struct Restart {
+    scope: [u8; 32],
+    terms: [Terms; 2],
+    custody: [u8; 32],
+    key: [u8; 32],
+    grant: [u8; 32],
+    frontier: [u8; 32],
+}
+
+fn read<const N: usize>(input: &mut impl Read) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+impl Restart {
+    fn load(
+        &self,
+        policy: &mut Policy,
+        dir: &Path,
+        archive: &Path,
+        paid: bool,
+    ) -> Result<(Evidence, GenerationHandoff)> {
+        let start = Instant::now();
+        let publication = policy.publication.ok_or("missing publication")?;
+        let scope = self.scope;
+        let terms = self.terms;
+        if policy
+            .portal
+            .published_successor(publication, funding_key())?
+            != Some(funding_digest(&scope, &terms))
+        {
+            return Err("reopened funding differs from the retained award".into());
+        }
+        let packet = GenerationHandoff::from_bytes(&fs::read(dir.join("grant"))?, self.grant)?;
+        let bytes = fs::read(dir.join(if paid {
+            "controller-paid"
+        } else {
+            "controller-idle"
+        }))?;
+        let history = ControllerHistory::restore_network(
+            policy,
+            scope,
+            terms,
+            &packet,
+            &bytes,
+            &self.key,
+            self.frontier,
+        )?;
+        assert!(history.seal(&self.key)? == bytes);
+        // Call three is a competing donor proposal, never a payment.
+        let mut pins = vec![];
+        for id in [1, 2, 4].into_iter().take(if paid { 3 } else { 2 }) {
+            let call = history.call(policy, id)?;
+            pins.push(ExpectedCall::confirmed(
+                policy,
+                &call,
+                terms[usize::from(id == 4)],
+                scope,
+            )?);
+        }
+        let grants = ExpectedCall::check_publications(&pins, policy.portal, publication, &terms)?;
+        assert_eq!(grants, [self.grant]);
+        let replay = start.elapsed();
+        let archive = ProofFile::resume(archive, 64 << 20, &pins)?;
+        eprintln!(
+            "controller {} restored {} receipts from {} B in {:?}, proof file checked in {:?}",
+            std::process::id(),
+            pins.len(),
+            bytes.len(),
+            replay,
+            start.elapsed().saturating_sub(replay)
+        );
+        Ok((
+            Evidence {
+                scope,
+                archive,
+                pins,
+                publication: publication.to_owned(),
+                leases: terms,
+                history,
+            },
+            packet,
+        ))
+    }
+
+    fn continue_elsewhere(
+        &mut self,
+        dir: &Path,
+        publication: &Path,
+        archive: &Path,
+        operator: &Path,
+        opening: escrow::Opening,
+    ) -> Result<()> {
+        let mut child = Command::new(env::current_exe()?)
+            .arg("--continue")
+            .args([dir, publication, archive, operator])
+            .env_clear()
+            .env("DSIG_THREADS", "2")
+            .envs(env::var_os("DREGG_INFERENCE_CENSUS").map(|v| ("DREGG_INFERENCE_CENSUS", v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let sent = (|| -> Result<()> {
+            let mut tx = child.stdin.take().ok_or("missing private child input")?;
+            for field in [
+                self.scope,
+                self.custody,
+                self.key,
+                self.grant,
+                self.frontier,
+                opening.leaf,
+                opening.secret,
+            ] {
+                tx.write_all(&field)?;
+            }
+            tx.write_all(&opening.salt)?;
+            tx.write_all(&ExpectedCall::encode_terms(&self.terms))?;
+            Ok(())
+        })();
+        // Reap even when an early exit broke the input pipe. Prefer the
+        // child's failure over an incidental transport error.
+        let result = child.wait_with_output()?;
+        if !result.status.success() {
+            return Err(format!("successor process failed ({})", result.status).into());
+        }
+        sent?;
+        self.frontier = result
+            .stdout
+            .try_into()
+            .map_err(|_| "bad returned controller pin")?;
+        Ok(())
+    }
+}
+
+// No inherited controller or execution state. Restore the idle transfer,
+// settle the pending race and purchase B's first token in this process.
+fn continue_purchase() -> Result<()> {
+    let mut args = env::args_os().skip(2).map(PathBuf::from);
+    let mut path = || args.next().ok_or("missing restart path");
+    let dir = path()?;
+    let publication = path()?;
+    let archive = path()?;
+    let operator = path()?;
+    let mut input = std::io::stdin().lock();
+    let scope = read(&mut input)?;
+    let custody = read(&mut input)?;
+    let key = read(&mut input)?;
+    let grant = read(&mut input)?;
+    let frontier = read(&mut input)?;
+    let leaf = read(&mut input)?;
+    let secret = read(&mut input)?;
+    let salt = read(&mut input)?;
+    let terms = ExpectedCall::decode_terms(&read::<240>(&mut input)?)?;
+    let restart = Restart {
+        scope,
+        terms,
+        custody,
+        key,
+        grant,
+        frontier,
+    };
+    let mut controller = Controller::new()?;
+    let mut policy = controller.policy(&publication);
+    let (mut evidence, packet) = restart.load(&mut policy, &dir, &archive, false)?;
+    let last = evidence.history.call(&policy, 2)?;
+    let late = evidence.history.call(&policy, 3)?;
+    let paid = policy.checkpoint(&last)?;
+    let weights = model::load()?;
+    let model = StapledReplayModel::commit(&weights)?;
+    let pending = fs::read(dir.join("competing"))?;
+    let mut rival = InferenceMeter::resume(
+        &model,
+        &config(),
+        model::prompt(),
+        TEMP,
+        scope,
+        terms[0],
+        &dir.join("competing"),
+        &custody,
+        paid.0,
+        paid.1,
+        Some(late.nonce()),
+    )?;
+    let response = fs::read(dir.join("late"))?;
+    // Bypass the advisory check deliberately. The ordinary callback
+    // must still reject this delayed response under the policy itself.
+    let refusal = policy
+        .fulfill(&mut rival, &late, response)
+        .err()
+        .ok_or("late donor continuation released payment")?;
+    assert!(
+        refusal
+            .to_string()
+            .contains("paid boundary already consumed"),
+        "unexpected donor refusal {refusal}"
+    );
+    assert!(
+        policy.checkpoint(&late).is_err(),
+        "losing callback was resolved"
+    );
+    assert_eq!(policy.checkpoint(&last)?, paid);
+    assert_eq!(rival.released(), paid.0);
+    assert!(fs::read(dir.join("competing"))? == pending);
+    drop(rival);
+    eprintln!(
+        "ordinary fulfill refused competing donor result after transfer, payment stayed at tick {}",
+        paid.0
+    );
+
+    let mut b = InferenceMeter::resume_handoff(
+        &model,
+        &config(),
+        model::prompt(),
+        TEMP,
+        scope,
+        terms[1],
+        &dir.join("buyer-1"),
+        &custody,
+        0,
+        [0; 32],
+        None,
+        &packet,
+    )?;
+    assert_eq!((b.released(), b.chain().steps_taken()), (0, 2));
+    let mut second = Worker::start(
+        &operator.join("operator-1"),
+        scope,
+        leaf,
+        terms[1],
+        &secret,
+        salt,
+        44,
+        None,
+    )?;
+    second.handoff(&packet.to_bytes(), grant)?;
+    let first_b = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
+    assert_eq!(first_b.id(), 4);
+    assert_eq!(policy.checkpoint(&first_b)?.0, 1);
+    evidence.history.check_job(
+        b.plan_digest(),
+        model::prompt(),
+        TEMP,
+        &[packet.tokens(), b.tokens()].concat(),
+        None,
+    )?;
+    let sealed = evidence.history.seal(&key)?;
+    fs::write(dir.join("controller-paid"), &sealed)?;
+    std::io::stdout().lock().write_all(&sha256(&[&sealed]))?;
+    Ok(())
+}
+
 fn market() -> Result<()> {
     let dir = Scratch::new()?;
     let operators = [Scratch::new()?, Scratch::new()?];
     let retained = Scratch::new()?;
+    let proofs = Scratch::new()?;
+    let archive = proofs.0.join("responses");
     let tier = match env::var("DREGG_AUCTION_TIER").as_deref() {
         Ok("Standard128") => SolanaSecurityTier::Standard128,
         Ok("Everyday80") | Err(env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
@@ -563,34 +870,22 @@ fn market() -> Result<()> {
         assert_eq!(a.plan_digest(), plan.request.model_plan);
         let terms = [*a.terms(), *b.terms()];
         plan.check_terms(&terms)?;
-        evidence = Evidence {
-            scope,
-            archive: Archive::default(),
-            pins: vec![],
-            publication: retained.0.clone(),
-            leases: terms,
-        };
         let pool = escrow::fund(host, deliveries, terms, tier, &award)?;
         assert_eq!(pool.pool().pool_scope(), scope);
-        let mut lair = observer::observer(400);
-        let mut registry = MembraneRegistry::new();
-        registry
-            .create_membrane(1, lair.lair_id, BOOK)
-            .map_err(|e| format!("{e:?}"))?;
-        let mut portal =
-            AnchorPortalHost::new(KERNEL, 400, 6, false).map_err(|e| format!("{e:?}"))?;
-        portal.publish_successor(
-            &evidence.publication,
+        let mut controller = Controller::new()?;
+        let mut policy = controller.policy(&retained.0);
+        policy.portal.publish_successor(
+            &retained.0,
             funding_key(),
             funding_digest(&scope, &terms),
         )?;
-        let mut policy = InferencePolicy {
-            publication: Some(&retained.0),
-            portal: &mut portal,
-            lair: &mut lair,
-            registry: &registry,
-            membrane: 1,
-            constraint_book: BOOK,
+        evidence = Evidence {
+            scope,
+            archive: ProofFile::create(&archive, 64 << 20)?,
+            history: ControllerHistory::new_network(&policy, scope, terms)?,
+            pins: vec![],
+            publication: retained.0.clone(),
+            leases: terms,
         };
         let mut first = open(&operators[0].0, &pool, 0, None)?;
         let donor = Donor {
@@ -618,8 +913,13 @@ fn market() -> Result<()> {
             rival.handoff_digest(),
         )?;
         let late = policy.request(&mut rival, first.offer()?)?;
-        let response = first.respond(late.nonce())?;
-        let pending = fs::read(dir.0.join("competing"))?;
+        evidence.history.observe(&policy, &late)?;
+        let key = SeedSource::OsEntropy.draw(b"network/controller");
+        let prior = evidence.history.seal(&key)?;
+        let prior_pin = sha256(&[&prior]);
+        fs::write(dir.0.join("controller-prior"), prior)?;
+        fs::write(dir.0.join("late"), first.respond(late.nonce())?)?;
+        drop(rival);
         drop(first);
         // The old worker cannot assist the handoff. Only the client
         // authorizes disclosure of its already verified two-token prefix.
@@ -627,32 +927,16 @@ fn market() -> Result<()> {
             .portal
             .advance_era(405)
             .map_err(|e| format!("{e:?}"))?;
-        let (mut b, packet, pin) =
+        let (b, packet, pin) =
             resume_transfer(a, b, &last, &policy, &model, &dir.0, scope, &custody)?;
-        // Bypass the advisory check deliberately. The ordinary callback
-        // must still reject this delayed response under the policy itself.
-        let refusal = policy
-            .fulfill(&mut rival, &late, response)
-            .err()
-            .ok_or("late donor continuation released payment")?;
-        assert!(
-            refusal
-                .to_string()
-                .contains("paid boundary already consumed"),
-            "unexpected donor refusal {refusal}"
-        );
-        assert!(
-            policy.checkpoint(&late).is_err(),
-            "losing callback was resolved"
-        );
-        assert_eq!(policy.checkpoint(&last)?, paid);
-        assert_eq!(rival.released(), paid.0);
-        assert!(fs::read(dir.0.join("competing"))? == pending);
-        drop(rival);
-        println!(
-            "ordinary fulfill refused competing donor result after transfer, payment stayed at tick {}",
-            paid.0
-        );
+        evidence.history.transfer(&policy, &packet)?;
+        evidence.history.check_job(
+            plan.request.model_plan,
+            model::prompt(),
+            TEMP,
+            packet.tokens(),
+            None,
+        )?;
         assert!(evidence
             .check_active(policy.portal, &terms[0], paid.0, None)
             .is_err());
@@ -690,9 +974,68 @@ fn market() -> Result<()> {
         assert_eq!((idle.buyer, idle.seller), (136, 110));
         evidence.check(b.chain().digest(), idle.paid, true)?;
         let idle_len = evidence.pins.len();
-        let mut second = open(&operators[1].0, &pool, 1, None)?;
-        second.handoff(&bytes, pin)?;
-        let first_b = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
+        let sealed = evidence.history.seal(&key)?;
+        let idle_pin = sha256(&[&sealed]);
+        // If the host stops after publication but before saving the new
+        // decision, only this externally confirmed grant may fill the gap.
+        let catch_up = |p: &mut Policy, packet: &GenerationHandoff| -> Result<ControllerHistory> {
+            let prior = fs::read(dir.0.join("controller-prior"))?;
+            Ok(ControllerHistory::recover_published(
+                p, scope, terms, packet, &prior, &key, prior_pin, 405,
+            )?)
+        };
+        {
+            let mut isolated = Controller::new()?;
+            let recovered = catch_up(&mut isolated.policy(&retained.0), &packet)?;
+            assert!(recovered.seal(&key)? == sealed);
+            println!("pre-transfer controller recovered the identical published grant");
+        }
+        let mut restart = Restart {
+            scope,
+            terms,
+            custody,
+            key,
+            grant: pin,
+            frontier: idle_pin,
+        };
+        fs::write(dir.0.join("controller-idle"), sealed)?;
+        fs::write(dir.0.join("grant"), bytes)?;
+        drop((policy, late, last, packet, b, evidence));
+        drop(controller);
+
+        // A different process reopens the buyer and signs off on B1.
+        // It returns only the new controller pin over its private pipe.
+        restart.continue_elsewhere(
+            &dir.0,
+            &retained.0,
+            &archive,
+            &operators[1].0,
+            pool.opening(1)?,
+        )?;
+        let mut controller = Controller::new()?;
+        let mut policy = controller.policy(&retained.0);
+        // Both authenticated records were usable before B earned a tick.
+        // Neither may rewind B, even if its original pin is supplied.
+        let stale = GenerationHandoff::from_bytes(&fs::read(dir.0.join("grant"))?, pin)?;
+        let idle_bytes = fs::read(dir.0.join("controller-idle"))?;
+        assert!(catch_up(&mut policy, &stale).is_err());
+        assert!(ControllerHistory::restore_network(
+            &mut policy,
+            scope,
+            terms,
+            &stale,
+            &idle_bytes,
+            &key,
+            idle_pin
+        )
+        .is_err());
+        assert_eq!(policy.portal.current_era(), 400);
+        assert!(policy.portal.async_powercall(1).is_none() && policy.lair.soons.get(1).is_none());
+        let (restored, packet) = restart.load(&mut policy, &dir.0, &archive, true)?;
+        evidence = restored;
+        let last = evidence.history.call(&policy, 2)?;
+        let first_b = evidence.history.call(&policy, 4)?;
+        assert_eq!(policy.checkpoint(&last)?, paid);
         // The idle snapshot passed before this callback. Once B has a
         // published payment, the same snapshot cannot attest the live tip.
         assert!(
@@ -713,12 +1056,9 @@ fn market() -> Result<()> {
         )?;
         println!("superseded idle evidence rejected after first successor payment");
         let boundary = policy.checkpoint(&first_b)?;
-        drop(second);
-        drop(b);
         // A delayed recovery request can arrive after B has earned a tick.
         // Re-open the grant from the durable record, without the old packet.
         drop(packet);
-        drop(bytes);
         let successor = dir.0.join("buyer-1");
         let after_payment = fs::read(&successor)?;
         let observer = AnchorPortalHost::new(KERNEL, terms[1].expiry_slot + 1, 6, false)
@@ -782,10 +1122,24 @@ fn market() -> Result<()> {
             &packet,
         )?;
         assert_eq!((b.released(), b.chain().steps_taken()), (1, 3));
+        evidence.history.check_job(
+            plan.request.model_plan,
+            model::prompt(),
+            TEMP,
+            &[packet.tokens(), b.tokens()].concat(),
+            None,
+        )?;
         let mut second = open(&operators[1].0, &pool, 1, Some(1))?;
         second.handoff(&packet.to_bytes(), pin)?;
         buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
         assert_eq!(b.chain().steps_taken(), 4);
+        evidence.history.check_job(
+            plan.request.model_plan,
+            model::prompt(),
+            TEMP,
+            &[packet.tokens(), b.tokens()].concat(),
+            None,
+        )?;
         (pool, b.chain().digest(), idle)
     };
     // Fresh worker processes need no model for collection. The client and
@@ -810,6 +1164,7 @@ fn market() -> Result<()> {
 
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
+        Some("--continue") if !model::real() => continue_purchase(),
         Some("--worker") => Ok(worker::serve()?),
         Some("--audit") => audit(false),
         Some("--audit-idle") => audit(true),

@@ -281,10 +281,80 @@ mod tests {
         .unwrap();
         assert_eq!(policy.portal.current_era(), 21);
         assert!(client.tokens().is_empty());
-        let nonce = client
-            .request(&mut policy, VrfServerCommitment([11; 32]))
-            .unwrap();
-        let (pending, pin) = client.checkpoint(&policy, &mut history, &custody).unwrap();
+        // Failure before publication: no challenge was returned, the
+        // independently retained pin and buyer file both still name tick 0.
+        let offer = VrfServerCommitment([11; 32]);
+        let original = std::fs::read(&journal).unwrap();
+        let wrong = [72; 32];
+        assert!(client.checkpoint(&policy, &mut history, &wrong).is_err());
+        assert!(client
+            .request_recorded(&mut policy, offer, &mut history, &wrong, |_, _| panic!(
+                "invalid custody published"
+            ))
+            .is_err());
+        assert!(policy.portal.async_powercall(1).is_none());
+        assert!(history.is_empty());
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        let mut unpublished = None;
+        assert!(client
+            .request_recorded(&mut policy, offer, &mut history, &custody, |body, _| {
+                assert_eq!(std::fs::read(&journal).unwrap(), original);
+                unpublished = Some(body);
+                Err("pin publication failed".into())
+            })
+            .is_err());
+        assert!(client.request(&mut policy, offer).is_err());
+        drop(client);
+        *policy.portal = genesis();
+        *policy.lair = observer::observer(20);
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        assert!(PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &unpublished.unwrap(),
+            pin
+        )
+        .is_err());
+        let (mut client, mut history) = PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &first,
+            pin,
+        )
+        .unwrap();
+        assert!(client.pending_offer().is_none());
+
+        // Crash after publication but before updating the payer. A failed
+        // callback is deliberately ambiguous: only the independent pin
+        // decides whether the staged record can be used.
+        let mut published = None;
+        assert!(client
+            .request_recorded(&mut policy, offer, &mut history, &custody, |body, pin| {
+                published = Some((body, pin));
+                Err("lost publication acknowledgement".into())
+            })
+            .is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        let (pending, latest) = published.unwrap();
+        // Compare the challenge with the exact authenticated controller
+        // record. Neither the unpinned attempt nor a new RNG draw is usable.
+        let n = u32::from_le_bytes(pending[..4].try_into().unwrap()) as usize;
+        let front = &pending[4..4 + n];
+        let pinned =
+            ClientFrontier::restore(front, sha256(&[front]), &custody, &bank, &policy).unwrap();
+        let nonce = pinned.pending.unwrap().call.nonce();
+        let old = pin;
+        let pin = latest;
         drop(client);
         *policy.portal = genesis();
         *policy.lair = observer::observer(20);
@@ -308,7 +378,8 @@ mod tests {
         assert!(policy.portal.async_powercall(1).is_none());
         assert!(policy.lair.soons.get(1).is_none());
         assert!(!policy.lair.soons.is_settled(1));
-        let (mut resumed, _) = PaidClient::resume_recorded_inner(
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        let (mut resumed, mut history) = PaidClient::resume_recorded_inner(
             &model,
             &prompt,
             65536,
@@ -321,13 +392,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(policy.portal.current_era(), 22);
+        assert!(resumed
+            .fulfill_recorded(
+                &mut policy,
+                Vec::new(),
+                &mut history,
+                &wrong,
+                |_, _| panic!("invalid custody paid")
+            )
+            .is_err());
+        assert_eq!(resumed.pending_offer(), Some(offer));
+        let repaired = std::fs::read(&journal).unwrap();
+        assert_ne!(repaired, original);
+        assert!(resumed
+            .request_recorded(
+                &mut policy,
+                VrfServerCommitment([12; 32]),
+                &mut history,
+                &custody,
+                |_, _| panic!("replaced admitted offer")
+            )
+            .is_err());
         assert_eq!(
             resumed
-                .request(&mut policy, VrfServerCommitment([11; 32]))
+                .request_recorded(&mut policy, offer, &mut history, &custody, |_, _| panic!(
+                    "published duplicate"
+                ))
                 .unwrap(),
             nonce
         );
         assert!(resumed.tokens().is_empty());
+        drop(resumed);
+        *policy.portal = genesis();
+        *policy.lair = observer::observer(20);
+        // A stale controller cannot erase a challenge once the payer has
+        // committed it, even if its old pin is supplied as authoritative.
+        assert!(PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &first,
+            old
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), repaired);
+        let (resumed, history) = PaidClient::resume_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &pending,
+            pin,
+        )
+        .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(resumed.pending_offer(), Some(offer));
+        assert_eq!(std::fs::read(&journal).unwrap(), repaired);
     }
 
     #[test]

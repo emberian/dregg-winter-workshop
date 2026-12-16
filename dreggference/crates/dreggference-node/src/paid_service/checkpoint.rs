@@ -3,14 +3,20 @@
 //! Publish each pin independently before exposing the corresponding effect.
 //! Only the caller can establish pin freshness and verify sealed contents,
 //! authority and funding. Possession of these files grants no authority.
+//!
+//! The first record can bind an approved pre-funding intent to the proposed
+//! note commitment. Publish its pin before exposing a funding request. Later
+//! records can carry a confirmed admission and a pending buyer decision. The
+//! consumer checks the phase, grant, bank slot and leaf index. A pre-funding
+//! record never implies that any funds were actually deposited.
 use dreggference_wire::receipt::sha256;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, IoSlice, Read, Write},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type Word = [u8; 32];
 const MAGIC: &[u8; 8] = b"DRGCP001";
@@ -32,6 +38,7 @@ pub struct CheckpointStore {
     lease: Word,
     heads: [Option<Word>; 2],
     current: Option<usize>,
+    poisoned: bool,
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -70,18 +77,23 @@ fn private(path: &Path, lock: bool) -> Result<Option<File>, String> {
 
 type Image = Zeroizing<Vec<u8>>;
 fn read(path: &Path) -> Result<Option<Image>, String> {
-    let Some(f) = private(path, false)? else {
+    let Some(mut f) = private(path, false)? else {
         return Ok(None);
     };
     let n = f.metadata().map_err(|_| "cannot inspect checkpoint")?.len();
     if !(HEADER as u64..=LIMIT as u64).contains(&n) {
         return Err("invalid checkpoint length".into());
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(n as usize));
-    f.take(LIMIT as u64 + 1)
-        .read_to_end(&mut bytes)
+    // An exact read never doubles the allocation to discover EOF on
+    // a maximum-sized image. Reject both shrinkage and growth.
+    let mut bytes = Zeroizing::new(vec![0u8; n as usize]);
+    f.read_exact(bytes.as_mut_slice())
         .map_err(|_| "cannot read checkpoint")?;
-    if bytes.len() as u64 != n {
+    let mut sentinel = [0u8; 1];
+    if f.read(&mut sentinel)
+        .map_err(|_| "cannot check checkpoint length")?
+        != 0
+    {
         return Err("checkpoint changed while reading".into());
     }
     Ok(Some(bytes))
@@ -107,6 +119,24 @@ fn decode(bytes: &[u8], scope: Word, lease: Word) -> Result<(&[u8], &[u8]), Stri
         return Err("invalid checkpoint payload lengths".into());
     }
     Ok(bytes[HEADER..].split_at(a))
+}
+
+/// One writev on native files in the usual case. A short write can
+/// straddle the context/controller boundary. Preserve the v1 wire exactly.
+fn stage(out: &mut impl Write, parts: &[&[u8]; 8]) -> io::Result<usize> {
+    let mut buffers = parts.each_ref().map(|part| IoSlice::new(*part));
+    let mut pending = &mut buffers[..];
+    let mut calls = 0;
+    while !pending.is_empty() {
+        calls += 1;
+        match out.write_vectored(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => IoSlice::advance_slices(&mut pending, written),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(calls)
 }
 
 impl CheckpointStore {
@@ -139,7 +169,22 @@ impl CheckpointStore {
             lease,
             heads: [None; 2],
             current: None,
+            poisoned: false,
         })
+    }
+
+    fn check_lock(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self.lock.metadata().map_err(|_| "lost checkpoint lock")?;
+            let named = fs::symlink_metadata(sibling(&self.paths[0], ".lock"))
+                .map_err(|_| "missing checkpoint lock")?;
+            if held.nlink() != 1 || held.ino() != named.ino() || held.dev() != named.dev() {
+                return Err("checkpoint lock replaced".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn create(path: &Path, scope: Word, lease: Word) -> Result<Self, String> {
@@ -150,6 +195,7 @@ impl CheckpointStore {
                 return Err("checkpoint already exists or inaccessible".into());
             }
         }
+        store.check_lock()?;
         Ok(store)
     }
 
@@ -168,18 +214,28 @@ impl CheckpointStore {
         let mut selected = None;
         let mut prior = [[0u8; 32]; 2];
         for i in 0..2 {
-            if let Some(bytes) = read(&store.paths[i])? {
+            if let Some(mut bytes) = read(&store.paths[i])? {
                 let (frontier, controller) = decode(&bytes, scope, lease)?;
                 prior[i].copy_from_slice(&bytes[72..104]);
+                if i == 1 && prior[i] == [0; 32] {
+                    return Err("initial checkpoint in wrong slot".into());
+                }
                 let hash = digest(&bytes);
                 store.heads[i] = Some(hash);
                 if hash == pin {
                     if selected.is_some() {
                         return Err("ambiguous checkpoint slots".into());
                     }
+                    // Reuse the bounded image for the larger payload. Erase
+                    // the duplicate tail before transferring the allocation.
+                    let len = controller.len();
+                    let frontier = frontier.to_vec();
+                    bytes.copy_within(HEADER + frontier.len().., 0);
+                    bytes[len..].zeroize();
+                    bytes.truncate(len);
                     selected = Some(Checkpoint {
-                        frontier: frontier.to_vec(),
-                        controller: controller.to_vec(),
+                        frontier,
+                        controller: std::mem::take(&mut *bytes),
                     });
                     store.current = Some(i);
                 }
@@ -191,6 +247,7 @@ impl CheckpointStore {
                 return Err("unrelated checkpoint slots".into());
             }
         }
+        store.check_lock()?;
         Ok((
             store,
             selected.ok_or("checkpoint does not match retained pin")?,
@@ -201,6 +258,9 @@ impl CheckpointStore {
     /// recoverable until the next call. Do not save again or expose a new
     /// effect until the returned pin is durably published.
     pub fn save(&mut self, frontier: &[u8], controller: &[u8]) -> Result<Word, String> {
+        if self.poisoned {
+            return Err("checkpoint write interrupted, reopen with independent pin".into());
+        }
         if !(1..=FRONTIER).contains(&frontier.len())
             || !(1..=CONTROLLER).contains(&controller.len())
         {
@@ -219,42 +279,26 @@ impl CheckpointStore {
             frontier,
             controller,
         ];
-        let head = sha256(&[
-            DOMAIN,
-            MAGIC,
-            &self.scope,
-            &self.lease,
-            &prior,
-            &a,
-            &b,
-            frontier,
-            controller,
-        ]);
+        let mut hashed: [&[u8]; 9] = [DOMAIN; 9];
+        hashed[1..].copy_from_slice(&parts);
+        let head = sha256(&hashed);
         let target = self.current.map_or(0, |i| 1 - i);
         let path = &self.paths[target];
         let mut tmp = NamedTempFile::new_in(path.parent().ok_or("missing checkpoint directory")?)
             .map_err(|_| "cannot stage checkpoint")?;
-        for part in parts {
-            tmp.write_all(part).map_err(|_| "cannot write checkpoint")?;
-        }
+        stage(tmp.as_file_mut(), &parts).map_err(|_| "cannot write checkpoint")?;
         tmp.as_file()
             .sync_all()
             .map_err(|_| "cannot sync checkpoint")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let held = self.lock.metadata().map_err(|_| "lost checkpoint lock")?;
-            let named = fs::symlink_metadata(sibling(&self.paths[0], ".lock"))
-                .map_err(|_| "missing checkpoint lock")?;
-            if held.nlink() != 1 || held.ino() != named.ino() || held.dev() != named.dev() {
-                return Err("checkpoint lock replaced".into());
-            }
-        }
+        self.check_lock()?;
         for i in 0..2 {
             if read(&self.paths[i])?.as_ref().map(digest) != self.heads[i] {
                 return Err("checkpoint changed beneath writer".into());
             }
         }
+        // A failure from this point may have replaced a slot. Force a fresh
+        // pin lookup before allowing any subsequent write in that case.
+        self.poisoned = true;
         if self.heads[target].is_some() {
             tmp.persist(path).map_err(|_| "cannot replace checkpoint")?;
         } else {
@@ -266,6 +310,7 @@ impl CheckpointStore {
             .map_err(|_| "cannot sync checkpoint directory")?;
         self.heads[target] = Some(head);
         self.current = Some(target);
+        self.poisoned = false;
         Ok(head)
     }
 }
@@ -360,5 +405,197 @@ mod tests {
         assert!(CheckpointStore::resume(&alias, S, L, pin).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(CheckpointStore::resume(&path, S, L, pin).is_err());
+    }
+
+    #[test]
+    fn prefunding_admission_survives_both_publication_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval");
+        let mut store = CheckpointStore::create(&path, S, L).unwrap();
+        // The independently retained intent is the only recovery point
+        // before the bank response and controller state become durable.
+        let intent = store.save(b"unfunded", b"approved terms").unwrap();
+        let uncommitted = store.save(b"index 7", b"pending 1").unwrap();
+        drop(store);
+        let (mut store, checkpoint) = CheckpointStore::resume(&path, S, L, intent).unwrap();
+        assert_eq!(checkpoint.frontier, b"unfunded");
+        assert_eq!(checkpoint.controller, b"approved terms");
+        let admitted = store.save(b"index 8", b"pending 2").unwrap();
+        drop(store);
+        assert!(CheckpointStore::resume(&path, S, L, uncommitted).is_err());
+        let (mut store, checkpoint) = CheckpointStore::resume(&path, S, L, admitted).unwrap();
+        assert_eq!(checkpoint.frontier, b"index 8");
+        assert_eq!(checkpoint.controller, b"pending 2");
+        // A crash on the next write must also preserve the alternate slot.
+        store.save(b"index 8", b"response 2").unwrap();
+        drop(store);
+        assert!(CheckpointStore::resume(&path, S, L, intent).is_err());
+        let (_, pending) = CheckpointStore::resume(&path, S, L, admitted).unwrap();
+        assert_eq!(pending.controller, b"pending 2");
+    }
+
+    #[test]
+    fn rejects_misplaced_genesis_and_changed_spare_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let spare = sibling(&path, ".previous");
+        let mut store = CheckpointStore::create(&path, S, L).unwrap();
+        let first = store.save(b"frontier", b"body").unwrap();
+        drop(store);
+        fs::rename(&path, &spare).unwrap();
+        assert!(CheckpointStore::resume(&path, S, L, first).is_err());
+        fs::rename(&spare, &path).unwrap();
+        let (mut store, _) = CheckpointStore::resume(&path, S, L, first).unwrap();
+        let second = store.save(b"frontier", b"next").unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        changed[HEADER] ^= 1;
+        fs::write(&path, &changed).unwrap();
+        let pinned = fs::read(&spare).unwrap();
+        assert!(store.save(b"context", b"third").is_err());
+        assert_eq!(fs::read(&spare).unwrap(), pinned);
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        drop(store);
+        assert!(CheckpointStore::resume(&path, S, L, second).is_err());
+        fs::write(&path, original).unwrap();
+        let (_, record) = CheckpointStore::resume(&path, S, L, second).unwrap();
+        assert_eq!(record.controller, b"next");
+    }
+
+    #[test]
+    fn gather_write_preserves_v1_bytes_on_short_writes() {
+        struct Limited {
+            bytes: Vec<u8>,
+            limit: usize,
+            interrupt: bool,
+        }
+        impl Write for Limited {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.limit);
+                self.bytes.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+                if std::mem::take(&mut self.interrupt) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                let mut n = 0;
+                for b in parts {
+                    let k = b.len().min(self.limit - n);
+                    self.bytes.extend_from_slice(&b[..k]);
+                    n += k;
+                    if n == self.limit {
+                        break;
+                    }
+                }
+                Ok(n)
+            }
+        }
+        let parts: [&[u8]; 8] = [
+            MAGIC,
+            &S,
+            &L,
+            &[0; 32],
+            &3u32.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            b"abc",
+            b"body",
+        ];
+        let expected = parts.concat();
+        for size in [1, 7, 32, HEADER - 1, HEADER + 1, expected.len()] {
+            let mut writer = Limited {
+                bytes: vec![],
+                limit: size,
+                interrupt: true,
+            };
+            let calls = stage(&mut writer, &parts).unwrap();
+            assert_eq!(writer.bytes, expected);
+            assert_eq!(calls, 1 + expected.len().div_ceil(size));
+        }
+        let mut zero = Limited {
+            bytes: vec![],
+            limit: 0,
+            interrupt: false,
+        };
+        assert_eq!(
+            stage(&mut zero, &parts).unwrap_err().kind(),
+            io::ErrorKind::WriteZero
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let mut store = CheckpointStore::create(&path, S, L).unwrap();
+        let pin = store.save(b"abc", b"body").unwrap();
+        assert_eq!(fs::read(path).unwrap(), expected);
+        assert_eq!(pin, sha256(&[DOMAIN, &expected]));
+    }
+
+    /// This measures only the local store. External pin publication and
+    /// controller verification are separate costs. Use a representative
+    /// filesystem, since tmpfs timings do not predict durable disk latency.
+    #[test]
+    #[ignore = "local filesystem cost probe"]
+    fn profile_checkpoint_io() {
+        use std::time::Instant;
+        for len in [4096, 320 * 1024, CONTROLLER] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("profile");
+            let context = [4; 256];
+            let body = vec![9; len];
+            let mut store = CheckpointStore::create(&path, S, L).unwrap();
+            store.save(&context, &body).unwrap();
+            store.save(&context, &body).unwrap();
+            let mut saves = vec![];
+            let mut restores = vec![];
+            for _ in 0..7 {
+                let start = Instant::now();
+                let pin = store.save(&context, &body).unwrap();
+                saves.push(start.elapsed());
+                drop(store);
+                let start = Instant::now();
+                let (next, decoded) = CheckpointStore::resume(&path, S, L, pin).unwrap();
+                restores.push(start.elapsed());
+                assert_eq!(decoded.frontier, context);
+                assert_eq!(decoded.controller, body);
+                store = next;
+            }
+            saves.sort();
+            restores.sort();
+            let record = HEADER + context.len() + body.len();
+            assert_eq!(fs::metadata(&path).unwrap().len(), record as u64);
+            // Isolate syscall overhead. Alternate order and overwrite the
+            // same temporary inode. Neither timing includes fsync here.
+            use std::io::Seek;
+            let mut scratch = tempfile::tempfile_in(dir.path()).unwrap();
+            let a = (context.len() as u32).to_le_bytes();
+            let b = (body.len() as u32).to_le_bytes();
+            let parts: [&[u8]; 8] = [MAGIC, &S, &L, &[0; 32], &a, &b, &context, &body];
+            let mut runs = [Vec::new(), Vec::new()];
+            let mut writes = 0;
+            for round in 0..24 {
+                for k in [round % 2, 1 - round % 2] {
+                    scratch.rewind().unwrap();
+                    let start = Instant::now();
+                    if k == 0 {
+                        for part in parts {
+                            scratch.write_all(part).unwrap();
+                        }
+                    } else {
+                        writes += stage(&mut scratch, &parts).unwrap();
+                    }
+                    runs[k].push(start.elapsed());
+                }
+            }
+            for run in &mut runs {
+                run.sort();
+            }
+            scratch.rewind().unwrap();
+            let mut image = Vec::new();
+            scratch.read_to_end(&mut image).unwrap();
+            assert_eq!(image, parts.concat());
+            eprintln!("checkpoint n=7, write={record} B, validated input={} B, median save={:?}, median reopen={:?}; staging n=24 scalar={:?} gathered={:?} gathered write calls={writes}",2*record,saves[3],restores[3],runs[0][12],runs[1][12]);
+        }
     }
 }

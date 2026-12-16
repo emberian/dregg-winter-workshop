@@ -4,6 +4,9 @@
 mod cold;
 #[path = "paid-inference/recovery.rs"]
 mod recovery;
+#[cfg(test)]
+#[path = "paid-inference/reservation_tests.rs"]
+mod reservation_tests;
 use dreggference_node::{
     bonsai_engine::meter::{ControllerHistory, InferencePolicy, WorkerJournal},
     chain::{ChainClient, RpcChainClient},
@@ -299,8 +302,20 @@ fn wait_for_wallet(p: &Purchase) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn save_request(
     dir: &Path,
+    pool: &FundingPool,
+    terms: &dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+    amount: u64,
+    secret: &[u8; 32],
+    salt: &[u8; 24],
+) -> Result<[u8; 32]> {
+    save_request_at(&dir.join("request.json"), pool, terms, amount, secret, salt)
+}
+
+fn save_request_at(
+    target: &Path,
     pool: &FundingPool,
     terms: &dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
     amount: u64,
@@ -323,7 +338,7 @@ fn save_request(
         })
         .to_string(),
     );
-    save(&dir.join("request.json"), request.as_bytes())?;
+    save(target, request.as_bytes())?;
     Ok(cm)
 }
 
@@ -356,8 +371,33 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
         .verifier()
         .map_err(|_| "cannot initialize registered verifier")?;
     let mut fresh_client = None;
+    let mut store = None;
+    let mut saved = None;
     let (terms, secret, salt, cm) = if resume {
-        recovery::reservation(p)?
+        let (terms, secret, salt, cm) = recovery::reservation(p)?;
+        let (durable, bytes, pin) =
+            cold::Store::restore(p, pin_path.ok_or("missing independent pin")?, cm)?;
+        if durable.index().is_none() {
+            let grant = cold::restore_approval(p, &bytes, pin, terms)?;
+            let client = PaidClient::resume_approved(
+                &verifier,
+                &p.prompt,
+                p.temperature_q16,
+                &p.session_dir.join("client.journal"),
+                &p.custody.0,
+                &grant,
+            )?;
+            if client.plan_digest().as_slice()
+                != private_bytes(&p.session_dir.join("model.plan"))?.as_slice()
+            {
+                return Err("approved execution plan changed".into());
+            }
+            fresh_client = Some(client);
+        } else {
+            saved = Some((bytes, pin));
+        }
+        store = Some(durable);
+        (terms, secret, salt, cm)
     } else {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -389,29 +429,40 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
         let salt =
             Zeroizing::new(draw_os_bytes::<24>().map_err(|_| "channel entropy unavailable")?);
         save(&p.session_dir.join("model.plan"), &client.plan_digest())?;
-        let cm = save_request(
-            &p.session_dir,
+        let name = if pin_path.is_some() {
+            "wallet.intent"
+        } else {
+            "request.json"
+        };
+        let cm = save_request_at(
+            &p.session_dir.join(name),
             &pool,
             &terms,
             approved.amount,
             &secret,
             &salt,
         )?;
-        eprintln!("Private reservation request ready. Waiting for wallet opening.");
-        wait_for_wallet(p)?;
-
+        if let Some(path) = pin_path {
+            store = Some(cold::Store::approve(p, path, cm, slot, approved.nonce)?);
+        }
         fresh_client = Some(client);
         (terms, secret, salt, cm)
     };
-
+    if saved.is_none() {
+        if store.is_some() {
+            cold::expose(p)?;
+        }
+        eprintln!("Private reservation request ready. Waiting for wallet opening.");
+        wait_for_wallet(p)?;
+    }
     let initial: Opening = private_json(&p.session_dir.join("opening.json"))?;
     let index = initial.index;
-    let mut store = None;
-    let mut saved = None;
-    if let (true, Some(path)) = (resume, pin_path) {
-        let (durable, bytes, pin) = cold::Store::resume(p, path, cm, index)?;
-        saved = Some((bytes, pin));
-        store = Some(durable);
+    if store
+        .as_ref()
+        .and_then(cold::Store::index)
+        .is_some_and(|prior| prior != index)
+    {
+        return Err("funded leaf index changed".into());
     }
     // Refreshable path, fixed index and leaf. Each read checks backing and
     // non-consumption at a single confirmed bank, with a monotone slot floor.
@@ -437,6 +488,11 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
     };
     let floor = store.as_ref().map_or(slot, |s| slot.max(s.floor()));
     let (lease, bank) = observe(floor)?;
+    if let Some(active) = store.as_mut() {
+        if active.index().is_none() {
+            active.bind(bank, index)?;
+        }
+    }
     let start = store.as_ref().map_or(bank, cold::Store::initial_slot);
     let mut controller = lair(p, start);
     let mut registry = MembraneRegistry::new();
@@ -486,8 +542,7 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
     } else {
         let mut client = fresh_client.ok_or("missing approved session")?;
         client.bind(&lease)?;
-        if let Some(path) = pin_path {
-            store = Some(cold::Store::create(p, path, cm, bank, index)?);
+        if store.is_some() {
             history = Some(
                 ControllerHistory::new(&policy, p.scope.0, terms)
                     .map_err(|_| "cannot record controller")?,
@@ -544,11 +599,14 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
         };
         // Cold preprocessing and proving may each take many slots.
         let before = refresh(policy.portal)?.1;
-        let nonce = client
-            .request(&mut policy, offer)
-            .map_err(|_| "request refused by local policy")?;
         if let (Some(store), Some(history)) = (&mut store, &mut history) {
-            store.publish(before, client.checkpoint(&policy, history, &p.custody.0)?)?;
+            let nonce = client.request_recorded(
+                &mut policy,
+                offer,
+                history,
+                &p.custody.0,
+                |bytes, pin| store.publish(before, (bytes, pin)),
+            )?;
             let response = worker.respond(nonce, before)?;
             let (_, observed) = refresh(policy.portal)?;
             client.fulfill_recorded(
@@ -559,6 +617,9 @@ fn run(p: &Purchase, pin_path: Option<&Path>, resume: bool) -> Result<()> {
                 |bytes, pin| store.publish(observed, (bytes, pin)),
             )?;
         } else {
+            let nonce = client
+                .request(&mut policy, offer)
+                .map_err(|_| "request refused by local policy")?;
             // Keep the independent pin in the running controller. Bytes on disk
             // can only point to its records, never recreate a missing receipt.
             let (snapshot, pin) = client.frontier()?.seal(&p.custody.0)?;
