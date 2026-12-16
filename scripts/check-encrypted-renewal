@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Local fixtures only. Run from the repository root after building private_purchase
+# and earned_exit. Use the private, trusted R1 environment in compute-hbox.md.
+set -euo pipefail
+umask 077
+if [[ $# != 2 || ( $1 != full && $1 != cut ) ]]; then
+    echo 'usage: check-encrypted-renewal full|cut NEW_PRIVATE_DIR' >&2
+    exit 2
+fi
+: "${DREGG_BONSAI_2B_GGUF:?missing registered model}" "${PRIVATE_BUYER:?missing buyer}"
+: "${PRIVATE_SKETCH_DIR:?missing private R1 cache}" "${DPW_LIVE_WORKER_BIN:?missing local operator}"
+examples=${CARGO_TARGET_DIR:-target}/debug/examples
+PRIVATE_PURCHASE=$(realpath "${PRIVATE_PURCHASE:-$examples/private_purchase}")
+EARNED_EXIT=$(realpath "${EARNED_EXIT:-$examples/earned_exit}")
+export PRIVATE_PURCHASE EARNED_EXIT
+test -x "$PRIVATE_PURCHASE" && test -x "$EARNED_EXIT" || { echo 'build both examples first' >&2; exit 2; }
+for key in DREGG_BONSAI_2B_GGUF PRIVATE_BUYER PRIVATE_SKETCH_DIR DPW_LIVE_WORKER_BIN; do
+    [[ ${!key} == /* ]] || { echo "$key must be absolute" >&2; exit 2; }
+done
+mkdir -m700 "$2"
+run=$(cd "$2" && pwd -P)
+export DREGG_MARKET_ROOT="$run/market" DREGG_EXIT_PIN="$run/start.pin"
+export DREGG_AUCTION_TIER=Everyday80 AUDIT_PROJECTIONS=1 RAYON_NUM_THREADS=2
+unset DREGG_LOCAL_WORKER DREGG_LOCAL_BUYER BUYER_RESULT_PIN
+(cd "$run"; "$PRIVATE_PURCHASE" "$1" >run.log 2>&1)
+jobs=("$run"/private-"$1"-*)
+[[ ${#jobs[@]} == 1 && -f ${jobs[0]}/claim.bin ]]
+export DREGG_ENCRYPTED_JOB="${jobs[0]}"
+if [[ $1 == full ]]; then
+    "$PRIVATE_BUYER" verify "$run"/buyer-*/result.bin "$run"/buyer-*/result.pin
+else
+    if compgen -G "$run/buyer-*/result.bin" >/dev/null; then exit 1; fi
+fi
+unset DREGG_MARKET_ROOT
+if [[ -n ${RENEWAL_TEST_BIN:-} ]]; then
+    "$RENEWAL_TEST_BIN" --list | grep -Fx 'renew::tests::recover_evicted_encrypted_earnings: test'
+    "$RENEWAL_TEST_BIN" --ignored --nocapture --exact renew::tests::recover_evicted_encrypted_earnings
+else
+    cargo test --locked --profile dev -j2 -p dreggference-sdk --example private_purchase \
+        recover_evicted_encrypted_earnings -- --ignored --nocapture
+fi
