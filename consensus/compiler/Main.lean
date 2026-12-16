@@ -3,6 +3,9 @@ import Explain
 import Disclosure
 import Coordination
 import Portfolio
+import Coverage
+import Remedy
+import Live
 
 def number (s : String) : Except String Nat :=
   match s.toNat? with
@@ -12,6 +15,12 @@ def number (s : String) : Except String Nat :=
 def run (args : List String) : Except String String := do
   if args == ["ideas"] then
     return Disclosure.demo ++ "\n" ++ Coordination.demo ++ "\n" ++ Portfolio.demo
+  if let ["personal", expected, old, current, head] := args then
+    if expected != current || old != head then return "blocked changed personal premises"
+    if expected.length != 64 || old.length != 64 then throw "expected two 32-byte hex identifiers"
+    return "accepted personal identity and heads only"
+  if args == ["live"] then
+    return Coverage.demo ++ "\n" ++ Remedy.demo ++ "\n" ++ Live.demo "illustrative-request" "illustrative-head"
   let [mode,complete,now,deadline,turns,latency,cash] := args
     | throw "MODE COMPLETE NOW DEADLINE TURNS LATENCY CASH | ideas"
   let m ← match mode with
@@ -40,4 +49,4 @@ def main (args : List String) : IO UInt32 := do
   | .error why => IO.eprintln why; return 2
   | .ok text =>
     IO.println text
-    return if args == ["ideas"] || text.startsWith "accepted " then 0 else 1
+    return if args == ["ideas"] || args == ["live"] || text.startsWith "accepted " then 0 else 1

@@ -1,8 +1,11 @@
+import Live
 import Exit
 import Explain
 import Disclosure
 import Coordination
 import Portfolio
+import Coverage
+import Remedy
 
 #print axioms Exit.required_exact
 #print axioms Explain.explain_exact
@@ -14,3 +17,11 @@ import Portfolio
 #print axioms Portfolio.sharp
 
 #print axioms Exit.quote_exact
+
+#print axioms Coverage.recheck_exact
+#print axioms Remedy.suggestion_safe
+
+#print axioms Live.sound
+#print axioms Live.changed
+
+#print axioms Live.registered_sound

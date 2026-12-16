@@ -14,5 +14,5 @@ build() {
 here=$PWD
 for m in ExitLiquidity RecoveryRights; do build ../../docs/notes "$m"; done
 build "$here" Exit
-for m in Explain Disclosure Coordination Portfolio Main; do build "$here" "$m"; done
-leanc "$v" -O1 -o "$out/recovery" "$out/Main.o" "$out/Exit.o" "$out/Explain.o" "$out/Disclosure.o" "$out/Coordination.o" "$out/Portfolio.o" "$out/RecoveryRights.o" "$out/ExitLiquidity.o"
+for m in Explain Disclosure Coordination Portfolio Coverage Remedy Live Main; do build "$here" "$m"; done
+leanc "$v" -O1 -o "$out/recovery" "$out/Main.o" "$out/Exit.o" "$out/Explain.o" "$out/Disclosure.o" "$out/Coordination.o" "$out/Portfolio.o" "$out/Coverage.o" "$out/Remedy.o" "$out/Live.o" "$out/RecoveryRights.o" "$out/ExitLiquidity.o"
