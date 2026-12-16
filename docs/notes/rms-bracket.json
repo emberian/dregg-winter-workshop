@@ -1,0 +1,63 @@
+{
+  "model_sha256": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "graph_trace_tip": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+  "site_order": "2*l = input RMS, 2*l+1 = post-mixer RMS, 128 = readout norm. Nine positions including five prompt rows. Positions 0\u20133 at site 128 diagnostic only.",
+  "width": 5120,
+  "epsilon": 9.999999974752427e-07,
+  "epsilon_bits": "0x3eb0c6f7a0000000",
+  "all": {
+    "rows": 1161,
+    "equal_integer_rms_outputs": 5944320,
+    "candidate_counts": {
+      "1": 872,
+      "2": 289,
+      "3": 0
+    },
+    "changed_scalars": {
+      "single": 314,
+      "reverse_inv": 1110,
+      "eps_decimal_inv": 1049,
+      "fp32_inv": 1161
+    },
+    "floor_surrogate_rejects_honest": 629,
+    "reverse_sums_changed": 1131,
+    "changed_f32_outputs": {
+      "reverse_words": 0,
+      "fp32_words": 5475877,
+      "ulp_plus_words": 0
+    }
+  },
+  "serial_live": {
+    "rows": 1157,
+    "equal_integer_rms_outputs": 5923840,
+    "candidate_counts": {
+      "1": 871,
+      "2": 286,
+      "3": 0
+    },
+    "changed_scalars": {
+      "single": 313,
+      "reverse_inv": 1106,
+      "eps_decimal_inv": 1048,
+      "fp32_inv": 1157
+    },
+    "floor_surrogate_rejects_honest": 627,
+    "reverse_sums_changed": 1127,
+    "changed_f32_outputs": {
+      "reverse_words": 0,
+      "fp32_words": 5455397,
+      "ulp_plus_words": 0
+    }
+  },
+  "first_single_rounded_disagreement": {
+    "site": 0,
+    "row": 0,
+    "bits": {
+      "arg": "0x3f2921ef25f33333",
+      "root": "0x3f8c5bf1b261c70b",
+      "inv": "0x40520ddbb0490985",
+      "single": "0x40520ddbb0490984"
+    }
+  },
+  "source_scope": "Local instrumented portable Rust. The checker starts from trusted f32 input/gain bits. Integer target output and scale checks include the active sites and diagnostic rows. fp32_words changes only the inverse computation, keeping both subsequent products in binary64. No authentication or proof cost measured."
+}

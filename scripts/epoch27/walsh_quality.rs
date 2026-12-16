@@ -164,8 +164,6 @@ struct Backend<'a> {
     mode: Mode,
     costs: &'a mut [[f64; 64]],
     stats: &'a mut Stats,
-    calls: usize,
-    hidden: Vec<f32>,
 }
 impl Backend<'_> {
     fn project(&mut self, w: &BonsaiPtq1Weight, x: &[f32], rows: usize, layer: usize) -> Vec<f32> {
@@ -284,7 +282,14 @@ impl Backend<'_> {
     }
 }
 
-impl BonsaiProjectionBackend for Backend<'_> {
+struct DownProbe<F> {
+    transform: F,
+    calls: usize,
+    hidden: Vec<f32>,
+}
+impl<F: FnMut(&BonsaiPtq1Weight, &[f32], usize, usize) -> Vec<f32>> BonsaiProjectionBackend
+    for DownProbe<F>
+{
     fn prepare_weight(&mut self, _: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         Ok(())
     }
@@ -298,7 +303,7 @@ impl BonsaiProjectionBackend for Backend<'_> {
         self.calls += 1;
         let modified;
         let input = if idx % 4 == 3 {
-            modified = self.project(w, x, rows, idx / 4);
+            modified = (self.transform)(w, x, rows, idx / 4);
             &modified[..]
         } else {
             x
@@ -324,16 +329,27 @@ fn run(
     stats: &mut Stats,
     tokens: &[u32],
 ) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let mut probe = Backend { mode, costs, stats };
+    teacher_with_down(model, tokens, |w, x, rows, layer| {
+        probe.project(w, x, rows, layer)
+    })
+}
+
+/// Teacher-force every supplied next ID and expose all 64 rotated FFN down inputs.
+pub(crate) fn teacher_with_down(
+    model: &BonsaiGgufModel,
+    tokens: &[u32],
+    transform: impl FnMut(&BonsaiPtq1Weight, &[f32], usize, usize) -> Vec<f32>,
+) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    assert!(tokens.len() >= 2);
     let ids = &tokens[..tokens.len() - 1];
     let cfg = BonsaiRunConfig {
         chunk_w: 8,
         ..Default::default()
     };
     let mut state = BonsaiModelState::new_for_model(model, cfg.try_chunk_buf_config()?);
-    let mut b = Backend {
-        mode,
-        costs,
-        stats,
+    let mut b = DownProbe {
+        transform,
         calls: 0,
         hidden: model.embed(ids)?,
     };
@@ -367,7 +383,7 @@ fn run(
     Ok(logits)
 }
 
-fn logz(x: &[f32]) -> f64 {
+pub(crate) fn logz(x: &[f32]) -> f64 {
     let m = x[argmax_f32(x) as usize] as f64;
     m + x.iter().map(|&v| (v as f64 - m).exp()).sum::<f64>().ln()
 }
