@@ -76,6 +76,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub mod colshard;
 mod adjoint_tiles;
 mod compile_fast;
+mod coeff_fold;
+pub mod digit_cache;
 pub mod epoch_batch;
 mod epoch_check;
 pub use epoch_check::{BsgsCheckKey, BsgsCheckTable};
@@ -8074,7 +8076,10 @@ impl BsgsSubringLayerParams {
         mask_digest: Digest,
     ) -> Result<Self, StreamError> {
         config.validate()?;
-        if w.k == 0 || w.n == 0 || w.w.iter().any(|&v| v == i8::MIN) {
+        if w.k == 0 || w.n == 0 || w.k.checked_mul(w.n) != Some(w.w.len()) {
+            return Err(StreamError::Shape);
+        }
+        if w.w.iter().any(|&v| v == i8::MIN) {
             return Err(StreamError::Weight);
         }
         let entries = config.t_slots().checked_mul(w.n).ok_or(StreamError::Weight)?;
@@ -8920,20 +8925,48 @@ impl BsgsSubringEngine {
         if w.k == 0 || w.n == 0 || w.k.checked_mul(w.n) != Some(w.w.len()) {
             return Err(StreamError::Shape);
         }
+        let inputs = compile_fast::Inputs::new(&self.ntt, &self.config, seed, layer, w);
+        self.compile_blocks(w.n, inputs.correlated(), |c0| {
+            std::borrow::Cow::Owned(inputs.columns(&self.ntt, w, c0, self.config.d_feat))
+        })
+    }
+
+    /// Finish public compilation after a local coprocessor computes the
+    /// negacyclic correlations. Each column is a natural-order polynomial.
+    /// This checks dimensions and residues, not the origin of the columns.
+    /// The caller must validate the result against an independent registration
+    /// before using it as verifier material.
+    pub fn compile_coefficients(
+        &self,
+        columns: &[Vec<u64>],
+    ) -> Result<(Vec<BsgsCompiledBlock>, BsgsPublicMask), StreamError> {
+        if self.config.d_feat != 32 || columns.is_empty() || columns.iter().any(|col|
+            col.len() != self.config.n || col.iter().any(|&x| x >= Q_STREAM)
+        ) {
+            return Err(StreamError::Shape);
+        }
+        self.compile_blocks(columns.len(), true, |c0| {
+            std::borrow::Cow::Borrowed(&columns[c0..(c0 + 32).min(columns.len())])
+        })
+    }
+
+    fn compile_blocks<'a>(
+        &self,
+        n_cols: usize,
+        coefficients: bool,
+        make_columns: impl Fn(usize) -> std::borrow::Cow<'a, [Vec<u64>]> + Sync,
+    ) -> Result<(Vec<BsgsCompiledBlock>, BsgsPublicMask), StreamError> {
         let cfg = &self.config;
         let n = cfg.n;
         let two_n = 2 * n;
         let d_feat = cfg.d_feat;
-        let out_blocks = w.n.div_ceil(d_feat);
+        let out_blocks = n_cols.div_ceil(d_feat);
         let d_inv = powq(d_feat as u64, Q_STREAM - 2);
-
-        let inputs = compile_fast::Inputs::new(&self.ntt, cfg, seed, layer, w);
 
         let blocks: Vec<BsgsCompiledBlock> = par_map(out_blocks, |ob| {
             let c0 = ob * d_feat;
-            let rem_cols = d_feat.min(w.n - c0);
-
-            let f_hat = inputs.spectra(&self.ntt, w, c0, d_feat);
+            let rem_cols = d_feat.min(n_cols - c0);
+            let columns = make_columns(c0);
 
             // 2. Acyclic `B1 x B2` BSGS decomposition:
             //    `T_{p, r} = sigma^r(V_{B1*p + r}) = d_feat^{-1} sum_j sigma^{-B1*p}(X^j) * sigma^r(F_j)`.
@@ -8950,31 +8983,30 @@ impl BsgsSubringEngine {
                 let g_neg = self.g_neg_bp[p];
                 for r in 0..cfg.b1 {
                     let perm_r = &self.perm_baby[r];
-                    for s in 0..n {
-                        let u_odd = 2 * s + 1;
-                        let step_e = (u_odd * g_neg) % two_n;
-                        let s_r = perm_r[s];
-                        let mut sum = 0u64;
-                        let mut e = 0usize;
-                        for j_loc in 0..rem_cols {
-                            let tw = self.ntt.psi_pow[e].0;
-                            sum = addq(sum, mulq(tw, f_hat[j_loc][s_r]));
-                            e += step_e;
-                            if e >= two_n {
-                                e -= two_n;
+                    if coefficients {
+                        coeff_fold::fold_32(&columns, g_neg, perm_r, &mut rot_ap, &mut t_buf);
+                    } else {
+                        for s in 0..n {
+                            let u_odd = 2 * s + 1;
+                            let step_e = (u_odd * g_neg) % two_n;
+                            let s_r = perm_r[s];
+                            let mut sum = 0u64;
+                            let mut e = 0usize;
+                            for j_loc in 0..rem_cols {
+                                let tw = self.ntt.psi_pow[e].0;
+                                sum = addq(sum, mulq(tw, columns[j_loc][s_r]));
+                                e += step_e;
+                                if e >= two_n {
+                                    e -= two_n;
+                                }
                             }
+                            t_buf[s] = mulq(sum, d_inv);
                         }
-                        t_buf[s] = mulq(sum, d_inv);
+                        self.ntt.inv(&mut t_buf);
                     }
-                    self.ntt.inv(&mut t_buf);
 
                     let pr_base = (p * cfg.b1 + r) * cfg.ell * n;
-                    for c in 0..n {
-                        let digs = decompose(t_buf[c], cfg.z_bits, cfg.ell);
-                        for l in 0..cfg.ell {
-                            d1[pr_base + l * n + c] = digs[l] as i8;
-                        }
-                    }
+                    coeff_fold::digits(&t_buf, &mut d1[pr_base..pr_base + cfg.ell * n], cfg.z_bits);
                     for l in 0..cfg.ell {
                         let d_sl = &d1[pr_base + l * n..pr_base + (l + 1) * n];
                         for c in 0..n {
@@ -8997,12 +9029,7 @@ impl BsgsSubringEngine {
                 self.ntt.inv(&mut rot_ap);
 
                 let p_base = p * cfg.ell * n;
-                for c in 0..n {
-                    let digs = decompose(rot_ap[c], cfg.z_bits, cfg.ell);
-                    for l in 0..cfg.ell {
-                        d2[p_base + l * n + c] = digs[l] as i8;
-                    }
-                }
+                coeff_fold::digits(&rot_ap, &mut d2[p_base..p_base + cfg.ell * n], cfg.z_bits);
                 for l in 0..cfg.ell {
                     let d_sl = &d2[p_base + l * n..p_base + (l + 1) * n];
                     for c in 0..n {
@@ -9187,11 +9214,12 @@ impl BsgsSubringServerLayer {
         layer: u64,
         w: &IntWeight,
     ) -> Result<(Self, BsgsPublicMask), StreamError> {
+        // No public polynomial is needed to check the window or hash W.
+        // Bind the mask last using the digest of this same immutable borrow.
+        let mut public = BsgsSubringLayerParams::derive(config, seed, layer, w, [0; 32])?;
         let engine = BsgsSubringEngine::new(config, seed)?;
         let (blocks, mask) = engine.compile_layer(seed, layer, w)?;
-        let w_digest = weight_digest_i8(&w.w, w.k, w.n);
-        let mask_digest = mask.digest(config, seed, layer, &w_digest);
-        let public = BsgsSubringLayerParams::derive(config, seed, layer, w, mask_digest)?;
+        public.mask_digest = mask.digest(config, seed, layer, &public.w_digest);
         Ok((Self { setup_digest: public.digest(), public, engine, blocks }, mask))
     }
 
@@ -9304,7 +9332,6 @@ impl BsgsSubringServerLayer {
             || w.k != self.public.k
             || w.n != self.public.n_cols
             || w.k.checked_mul(w.n) != Some(w.w.len())
-            || weight_digest_i8(&w.w, w.k, w.n) != self.public.w_digest
             || !(BSGS_MIN_SKETCH_TAU..=64).contains(&tau_probes)
         {
             return Err(StreamError::Weight);
@@ -9322,6 +9349,7 @@ impl BsgsSubringServerLayer {
                 (0..self.public.n_cols).map(|_| st.next_below(Q_STREAM)).collect()
             })
             .collect();
+        // The explicit-probe entry point authenticates W before construction.
         self.build_sketch_with_probes(w, rho)
     }
 

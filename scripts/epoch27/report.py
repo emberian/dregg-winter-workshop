@@ -113,6 +113,32 @@ def preparation(text):
     )
 
 
+def rebuild(d):
+    text = (d / "gpu-full.log").read_text()
+    rows = [line.split()[1:] for line in text.splitlines() if line.startswith("rebuild ")]
+    require([int(r[0]) for r in rows] == list(range(256)), "incomplete GPU rebuild")
+    require(sum(int(r[1]) for r in rows) == 3899392, "wrong public width")
+    m = match(r"^matched 256 499122176 65135443968 saved=(\d+) times=(\[.*?\]) wall=([.0-9]+)", text)
+    require("Exit status: 0" in text, "GPU comparison failed")
+    fields = ["gpu_kernel", "gpu_pipeline", "cpu_fold", "encode", "decode", "personalize"]
+    times = json.loads(m[2])
+    require(len(times) == len(fields), "missing stage")
+    require(all(abs(sum(float(r[i+2]) for r in rows) - t) < 0.002
+                for i, t in enumerate(times)), "GPU accounting")
+    result = dict(matrix_count=len(rows), public_coefficients=249561088,
+                  key_mask_coefficients=499122176, packed_bytes=65135443968,
+                  stored_bytes=int(m[1]), stage_s=dict(zip(fields, times)),
+                  wall_s=float(m[3]), peak_rss_kib=int(match(
+                      r"Maximum resident set size \(kbytes\): (\d+)", text)[1]))
+    if result["stored_bytes"]:
+        r = match(r"^replay 64 cells=41943040 bytes=5473566720 times=(\[.*?\]) wall=([.0-9]+)",
+                  (d / "replay-down.log").read_text())
+        result["down_replay"] = dict(matrix_count=64, key_mask_coefficients=41943040,
+            stage_s=dict(zip(["read", "decode", "personalize"], json.loads(r[1]))),
+            wall_s=float(r[2]))
+    return result
+
+
 def collect(dirs):
     results = {}
     for d in dirs:
@@ -147,6 +173,9 @@ def collect(dirs):
                             r"Matched (\d+) public coefficients and 256 layer descriptors",
                             (d / "same.log").read_text())[1])
             results[name] = res
+        if (d / "gpu-full.log").exists():
+            require("gpu_rebuild" not in results, "duplicate GPU control")
+            results["gpu_rebuild"] = rebuild(d)
         require(found, f"no experiment in {d}")
     return results
 

@@ -3,8 +3,7 @@
 //! In the coefficient domain this is a bank of short cross-correlations:
 //! F_j[t] = sum_{b,i} w[32*b+i,j] a_b[t+i], extending a_b[t+n] = -a_b[t].
 //! Compute 32 columns together using unsigned-byte x signed-byte dot products,
-//! then transform each completed F_j once. The key-switching code downstream
-//! still receives natural-order, canonical NTT slots.
+//! then fold coefficients directly. The fallback uses natural-order NTT slots.
 
 use super::*;
 
@@ -51,7 +50,11 @@ impl Inputs {
         }
     }
 
-    pub(super) fn spectra(
+    pub(super) fn correlated(&self) -> bool {
+        !matches!(self.method, Method::Ntt(_))
+    }
+
+    pub(super) fn columns(
         &self,
         ntt: &NttQ,
         w: &IntWeight,
@@ -63,11 +66,8 @@ impl Inputs {
             #[cfg(target_arch = "x86_64")]
             Method::Dot(a) => {
                 // SAFETY: Inputs::new constructs Dot only with both ISA features.
-                let mut columns = unsafe { correlate(a, w, c0, ntt.n) };
-                for column in &mut columns {
-                    ntt.fwd(column);
-                }
-                columns
+                assert_eq!(d_feat, 32);
+                unsafe { correlate(a, w, c0, ntt.n) }
             }
         }
     }
@@ -147,7 +147,14 @@ unsafe fn correlate(a: &[Windows], w: &IntWeight, c0: usize, n: usize) -> Vec<Ve
     }
     let mut cols = vec![vec![0u64; n]; 32];
     let stride = n / 4 + 7;
-    for t in 0..n {
+    // At K=17408, visit the eight-word sliding windows in order: advancing
+    // by four coefficients retains seven of eight words in each bank.
+    for step in 0..n {
+        let t = if w.k == 17408 {
+            step / (n / 4) + 4 * (step % (n / 4))
+        } else {
+            step
+        };
         let offset = (t % 4) * stride + t / 4;
         let mut lo = [_mm512_setzero_si512(); 8];
         let mut hi = [_mm512_setzero_si512(); 8];
@@ -239,7 +246,12 @@ mod tests {
                     })
                     .collect();
                 for c0 in (0..columns).step_by(32) {
-                    let got = plan.spectra(&ntt, &w, c0, 32);
+                    let mut got = plan.columns(&ntt, &w, c0, 32);
+                    if plan.correlated() {
+                        for col in &mut got {
+                            ntt.fwd(col);
+                        }
+                    }
                     let expected = reference(&ntt, &w, c0, 32, &baseline);
                     assert_eq!(got, expected);
                 }

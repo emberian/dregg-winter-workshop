@@ -38,7 +38,9 @@ if [[ -n ${EPOCH_DPW_BUILD:-} ]]; then
     read -r -a cxxflags <<<"$(sed -n 's/^CXX_.* = //p' "$flags" | xargs)"
     c++ -std=c++17 "${cxxflags[@]}" -c "$src/compare.cpp" -o "$dest/compare.o"
     ggml=${EPOCH_GGML_LIB:?directory containing libggml.so required}
-    compile "$src/r1.rs" -o "$dest/r1" -C link-arg="$dest/compare.o" \
+    for arm in r1 rebuild; do
+        compile "$src/$arm.rs" -o "$dest/$arm" -C link-arg="$dest/compare.o" \
         -C link-arg="$EPOCH_DPW_BUILD/libdark-pouw.a" -C link-arg="-Wl,-rpath,$ggml" \
         -L "native=$ggml" -C "link-args=-lggml -lggml-cpu -lggml-vulkan -lggml-base -lcrypto -l:libvulkan.so.1 -lstdc++"
+    done
 fi

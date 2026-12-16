@@ -201,6 +201,33 @@
       1.275
     ]
   },
+  "gpu_rebuild": {
+    "matrix_count": 256,
+    "public_coefficients": 249561088,
+    "key_mask_coefficients": 499122176,
+    "packed_bytes": 65135443968,
+    "stored_bytes": 5473566720,
+    "stage_s": {
+      "gpu_kernel": 289.77368543079723,
+      "gpu_pipeline": 419.54765880900015,
+      "cpu_fold": 109.945345939,
+      "encode": 9.772922236000003,
+      "decode": 9.762366054000003,
+      "personalize": 104.92196330799995
+    },
+    "wall_s": 423.7897,
+    "peak_rss_kib": 3190112,
+    "down_replay": {
+      "matrix_count": 64,
+      "key_mask_coefficients": 41943040,
+      "stage_s": {
+        "read": 1.25624625,
+        "decode": 0.5805349419999998,
+        "personalize": 6.770720242
+      },
+      "wall_s": 10.5108
+    }
+  },
   "epoch": {
     "process_wall_s": 90.68,
     "transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",

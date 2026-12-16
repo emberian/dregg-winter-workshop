@@ -215,6 +215,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bsgs_post_prefix_honest_then_wrong_key() {
+        let cfg = BsgsSubringConfig::insecure_test(64, 4, 2, 2).unwrap();
+        let seed = [11; 32];
+        let w = IntWeight::from_integers(32, 32, vec![1; 1024]).unwrap();
+        let entropy = SeedSource::FixedForBenchmark(&[17; 32]);
+        let (srv, mask, sketch) =
+            BsgsSubringServerLayer::setup_and_build_sketch(&cfg, &seed, 3, &w, &entropy).unwrap();
+        let rec = BsgsSketchRecord::new(srv.public, mask, sketch).unwrap();
+        let s = BsgsSubringSession::new(&cfg, &seed, &entropy).unwrap();
+        let other = BsgsSubringSession::new(&cfg, &seed, &SeedSource::FixedForBenchmark(&[18; 32]))
+            .unwrap();
+        let good = srv.prestage_ksk(s.ksk()).unwrap();
+        let wrong = srv.prestage_ksk(other.ksk()).unwrap();
+        let mut client = BsgsEpochClient::new(&s, &rec).unwrap();
+        client.stage_inputs(9).unwrap();
+        client
+            .prepare_checks(&BsgsCheckKey::new(&s).unwrap())
+            .unwrap();
+        for t in [8, 9, 10] {
+            let (q, p) = client.query_slice_i16(&[1; 32], t, 1).unwrap();
+            let r = srv
+                .respond_slice(&w, &q, if t == 10 { &wrong } else { &good })
+                .unwrap();
+            let got = client.verify_and_decrypt_slice(p, &r);
+            if t == 10 {
+                assert_eq!(got, Err(StreamReject::Direct));
+            } else {
+                assert_eq!(got, Ok(vec![32; 32]));
+            }
+            assert_eq!(s.sk_reads(), 1);
+            assert_eq!(rec.sketch.is_retired(), t == 10);
+        }
+    }
+
+    #[test]
     fn bsgs_refuse_malformed_staged_data_and_mutated_descriptor() {
         let cfg = BsgsSubringConfig::insecure_test(32, 8, 4, 2).unwrap();
         let mut w = IntWeight::from_integers(32, 32, vec![1; 1024]).unwrap();

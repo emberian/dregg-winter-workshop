@@ -53,7 +53,7 @@ impl BsgsEpochBatch {
         &self,
         layer: &BsgsSubringServerLayer,
     ) -> Result<Vec<BsgsPrestagedMasks>, StreamError> {
-        self.collect_masks(&layer.engine, layer.blocks(), layer.public.n_cols)
+        self.prestage_blocks(&layer.engine, layer.blocks(), layer.public.n_cols)
     }
 
     /// Deliver each output block in order, as one polynomial per upload.
@@ -68,7 +68,10 @@ impl BsgsEpochBatch {
         self.for_blocks(&layer.engine, layer.blocks(), layer.public.n_cols, emit)
     }
 
-    fn collect_masks(
+    /// Contract a block slice read from the public cache. Its order,
+    /// model binding and CRS are caller responsibilities, just as for
+    /// the single-upload BsgsSubringEngine::prestage_ksk entry point.
+    pub fn prestage_blocks(
         &self,
         engine: &BsgsSubringEngine,
         blocks: &[BsgsCompiledBlock],
@@ -177,7 +180,7 @@ pub(super) fn prestage_single(
     ksk: &BsgsSubringKskUpload,
 ) -> Result<BsgsPrestagedMasks, StreamError> {
     let batch = BsgsEpochBatch::new(&engine.config, std::slice::from_ref(ksk))?;
-    let mut result = batch.collect_masks(engine, blocks, n_cols)?;
+    let mut result = batch.prestage_blocks(engine, blocks, n_cols)?;
     Ok(result.remove(0))
 }
 
