@@ -98,15 +98,21 @@ def main():
         wait_for_exit(pids[0], binary)
         # Allow a manually installed replacement to announce itself first.
         time.sleep(10)
-    require_install(STATE, args.sha256)
+    binary = require_install(STATE, args.sha256)
     # An alternate binary or another user can still own the listener.
     # Refuse a new writer before it opens any application state.
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("0.0.0.0", 47920))
-    claim(STATE / (NAME + ".pid"))
-    os.execv(binary, [str(binary), "serve", "--bind", BIND,
-                      "--state-dir", str(STATE), "--relayer-keypair", str(STATE / "relayer.json")])
+    # Pin the open executable through the handoff, even if a new install
+    # replaces the file by name. Linux supports fd-based execve.
+    with binary.open("rb") as exe:
+        if hashlib.file_digest(exe, "sha256").hexdigest() != args.sha256:
+            raise ValueError("executable changed at takeover")
+        claim(STATE / (NAME + ".pid"))
+        os.execve(exe.fileno(), [str(binary), "serve", "--bind", BIND,
+                                 "--state-dir", str(STATE), "--relayer-keypair", str(STATE / "relayer.json")],
+                  os.environ)
 
 
 if __name__ == "__main__":
@@ -114,4 +120,6 @@ if __name__ == "__main__":
         main()
     except (OSError, ValueError) as exc:
         print(f"Relay guard stopped: {exc}", file=sys.stderr)
-        sys.exit(1)
+        # A new pin is a manual decision. Transient OS errors such as a
+        # listener still releasing its socket may be retried by systemd.
+        sys.exit(78 if isinstance(exc, ValueError) else 1)
