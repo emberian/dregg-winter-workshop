@@ -21,6 +21,8 @@ use std::collections::HashMap;
 mod bundle;
 #[path = "zkhol/incremental.rs"]
 mod incremental;
+#[path = "zkhol/sharing.rs"]
+mod sharing;
 pub use incremental::CheckedDag;
 
 pub const T_TYVAR: u8 = 0;
