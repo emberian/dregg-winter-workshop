@@ -20,7 +20,7 @@ use dreggference_wire::solana_fill::{
 };
 use dsig_field::keccak::keccak256;
 use std::path::Path;
-mod archive;
+pub(in crate::lair) mod archive;
 mod decision;
 
 type Id = [u8; 32];
