@@ -72,11 +72,10 @@ pub fn run(
     parent: &[u8],
     child: &[u8],
     mode: &str,
-    mut proof: Option<&[u8]>,
+    proof: Option<&[u8]>,
     fault: &str,
 ) -> Checked<Vec<u8>> {
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
     // Bound memory before building lane templates, even for repeat mode.
     // Each chunk contributes ceil(bytes/64) calls and each parent adds
     // one. Replace the final call with 32 outputs, or repeat every tree.
@@ -116,23 +115,6 @@ pub fn run(
     if calls.len() > budget {
         return Err("workshop compression budget");
     }
-    validate_links(&calls)?;
-    let circuit = circuit();
-    // Memory policy belongs to the caller, never the receipt.
-    let limit = match mode {
-        "wide" => 1024,
-        "joined" | "packed" => 2048,
-        "single" | "columns" => 4096,
-        _ => 256,
-    };
-    let mut exports = BTreeMap::new();
-    for (i, c) in calls.iter().enumerate() {
-        for &(_, src, start, len) in &c.links {
-            if src / limit != i / limit {
-                exports.entry((src, start)).or_insert(vec![0u8; len / 8]);
-            }
-        }
-    }
     let mut header = Sha256::new();
     header.update(mode.as_bytes());
     for (neg, data) in images {
@@ -143,6 +125,39 @@ pub fn run(
     header.update(parent);
     header.update(child);
     let digest = header.finalize();
+    execute(&calls, ends, child, mode, proof, fault, &digest)
+}
+
+pub fn execute(
+    calls: &[Call],
+    ends: [usize; 32],
+    child: &[u8],
+    mode: &str,
+    mut proof: Option<&[u8]>,
+    fault: &str,
+    digest: &[u8],
+) -> Checked<Vec<u8>> {
+    use std::collections::BTreeMap;
+    if child.len() != 2048 || calls.is_empty() || calls.len() > 65_536 {
+        return Err("invalid execution dimensions");
+    }
+    validate_links(calls)?;
+    let circuit = circuit();
+    // Memory policy belongs to the caller, never the receipt.
+    let limit = match mode {
+        "wide" => 1024,
+        "joined" | "packed" => 2048,
+        "single" | "columns" | "fragment" => 4096,
+        _ => 256,
+    };
+    let mut exports = BTreeMap::new();
+    for (i, c) in calls.iter().enumerate() {
+        for &(_, src, start, len) in &c.links {
+            if src / limit != i / limit {
+                exports.entry((src, start)).or_insert(vec![0u8; len / 8]);
+            }
+        }
+    }
     let mut archive = vec![];
     eprintln!(
         "total_calls={} cut_bytes={}",
@@ -160,7 +175,7 @@ pub fn run(
         // order topological. Cluster equal holes in the public bit mask so
         // entire 64-lane words can be pinned with a single descriptor.
         let mut physical: Vec<_> = (0..lanes).collect();
-        if mode == "columns" {
+        if matches!(mode, "columns" | "fragment") {
             let mut order: Vec<_> = (0..calls.len()).collect();
             order.sort_by_cached_key(|&i| {
                 calls[i]
@@ -183,7 +198,7 @@ pub fn run(
             vec![]
         };
         let mut links = 0;
-        let packed = matches!(mode, "packed" | "columns");
+        let packed = matches!(mode, "packed" | "columns" | "fragment");
         // Transpose public input constants into the slab's native lane order.
         // A hole in the mask belongs to a copy, never silently assert zero.
         let mut pins = if packed {
@@ -194,6 +209,14 @@ pub fn run(
         for (lane, c) in calls.iter().enumerate() {
             let mut inputs = c.template();
             let mut mask = [u64::MAX; WORDS];
+            // These bytes remain witness inputs. Their compression gates,
+            // downstream links and signed outputs are still mandatory.
+            let mut free = c.free;
+            while free != 0 {
+                let j = free.trailing_zeros() as usize;
+                mask[4 + j / 8] &= !(255u64 << (8 * (j % 8)));
+                free &= free - 1;
+            }
             for &(dst, src, start, len) in &c.links {
                 if src < base {
                     put_bits(&mut inputs, dst, &exports[&(src, start)]);
@@ -257,7 +280,7 @@ pub fn run(
         for (word, (mut mask, value)) in transpose(&pins).into_iter().enumerate() {
             if mask == u64::MAX {
                 wiring.fix_word(64 * word, value, 64);
-            } else if mode == "columns" {
+            } else if matches!(mode, "columns" | "fragment") {
                 while mask != 0 {
                     let j = mask.trailing_zeros() as usize;
                     let n = (mask >> j).trailing_ones() as usize;

@@ -29,6 +29,11 @@ def receive(policy, edge, proof, schedule):
     witness = {k: edge[k] for k in ("genesis", "parent_inner", "parent_raw", "signatures", "changes")}
     witness["last"] = last.hex()
     local = dict(bank=bank.hex(), routes=policy["routes"])
+    if schedule in ("fragment","frontier"):
+        if (proof is None) != (schedule=="frontier"):
+            raise ValueError("wrong mode for selected evidence")
+        local["registration"] = policy["registration"]
+        local["fragment_sha256"] = policy["fragment_sha256"]
     with tempfile.TemporaryDirectory() as tmp:
         v, p = Path(tmp)/"edge", Path(tmp)/"policy"
         v.write_text(json.dumps(witness))

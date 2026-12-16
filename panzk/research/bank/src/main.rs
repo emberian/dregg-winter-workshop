@@ -1,3 +1,4 @@
+mod fragments;
 mod gate;
 mod plan;
 mod proof;
@@ -6,13 +7,22 @@ use std::{env, fs, time::Instant};
 fn bytes(v: &Value) -> Vec<u8> {
     hex::decode(v.as_str().unwrap()).unwrap()
 }
-fn native(images: &[(bool, Vec<u8>)], mut raw: Vec<u8>) -> Vec<u8> {
-    for (neg, data) in images {
-        let mut xof = [0u8; 2048];
-        blake3::Hasher::new()
-            .update(data)
-            .finalize_xof()
-            .fill(&mut xof);
+fn native(images: &[(bool, Vec<u8>)], raw: Vec<u8>) -> Vec<u8> {
+    accumulate(images, raw, &[])
+}
+fn accumulate(images: &[(bool, Vec<u8>)], mut raw: Vec<u8>, views: &[plan::View]) -> Vec<u8> {
+    for (i, (neg, data)) in images.iter().enumerate() {
+        let mut xof = [0; 2048];
+        match views.get(i) {
+            Some(plan::View::Frontier(siblings)) => {
+                fragments::frontier_xof(data, siblings, &mut xof)
+            }
+            Some(plan::View::Body { .. }) => panic!("omitted body requires a proof"),
+            _ => blake3::Hasher::new()
+                .update(data)
+                .finalize_xof()
+                .fill(&mut xof),
+        }
         for (a, b) in raw.chunks_exact_mut(2).zip(xof.chunks_exact(2)) {
             let x = u16::from_le_bytes((&*a).try_into().unwrap());
             let y = u16::from_le_bytes(b.try_into().unwrap());
@@ -84,39 +94,26 @@ fn main() -> Result<(), &'static str> {
     }
     let started = Instant::now();
     let v: Value = serde_json::from_slice(&load(&args[2])?).unwrap();
+    if args[1] == "enroll" {
+        let registration = fragments::enroll(&v, &load(&args[3])?);
+        use sha2::{Digest, Sha256};
+        let bytes = fragments::canonical(&registration);
+        let mut enrolled = v;
+        enrolled["fragment_sha256"] = Value::String(hex::encode(Sha256::digest(&bytes)));
+        fs::write(&args[4], bytes).unwrap();
+        println!("{}", enrolled);
+        return Ok(());
+    }
     let parent = bytes(&v["parent_raw"]);
     assert_eq!(parent.len(), 2048);
-    let mut images = vec![];
-    let mut prev = vec![];
-    assert!(v["changes"].as_array().unwrap().len() <= 65536);
-    for row in v["changes"].as_array().unwrap() {
-        let key = bytes(&row["key"]);
-        assert!(key.len() == 32 && key > prev && row["old"] != row["new"]);
-        assert!(row.get("old").is_some() && row.get("new").is_some());
-        let old = images.len();
-        prev = key.clone();
-        for side in ["old", "new"] {
-            let a = &row[side];
-            if a.is_null() {
-                continue;
-            }
-            let lamports = a["lamports"].as_u64().unwrap();
-            assert!(lamports > 0);
-            let owner = bytes(&a["owner"]);
-            assert_eq!(owner.len(), 32);
-            let mut buf = lamports.to_le_bytes().to_vec();
-            buf.extend(bytes(&a["data"]));
-            buf.push(a["executable"].as_bool().unwrap() as u8);
-            buf.extend(owner);
-            buf.extend(&key);
-
-            images.push((side == "old", buf));
-        }
-        if images.len() == old + 2 {
-            assert_ne!(images[old].1, images[old + 1].1, "cancelled image");
-        }
+    if matches!(args[1].as_str(), "export" | "public-export")
+        || args
+            .get(4)
+            .is_some_and(|a| matches!(a.as_str(), "fragment" | "frontier"))
+    {
+        return fragments::dispatch(&args, &v, &parent);
     }
-    assert!(!images.is_empty());
+    let images = decode_images(&v);
     let shared = args[4].as_str();
     assert!(matches!(
         shared,
@@ -162,4 +159,39 @@ fn main() -> Result<(), &'static str> {
     }
     eprintln!("including input and gate={:?}", started.elapsed());
     Ok(())
+}
+
+fn decode_images(v: &Value) -> Vec<(bool, Vec<u8>)> {
+    let mut images = vec![];
+    let mut prev = vec![];
+    assert!(v["changes"].as_array().unwrap().len() <= 65536);
+    for row in v["changes"].as_array().unwrap() {
+        let key = bytes(&row["key"]);
+        assert!(key.len() == 32 && key > prev && row["old"] != row["new"]);
+        assert!(row.get("old").is_some() && row.get("new").is_some());
+        let old = images.len();
+        prev = key.clone();
+        for side in ["old", "new"] {
+            let a = &row[side];
+            if a.is_null() {
+                continue;
+            }
+            let lamports = a["lamports"].as_u64().unwrap();
+            assert!(lamports > 0);
+            let owner = bytes(&a["owner"]);
+            assert_eq!(owner.len(), 32);
+            let mut buf = lamports.to_le_bytes().to_vec();
+            buf.extend(bytes(&a["data"]));
+            buf.push(a["executable"].as_bool().unwrap() as u8);
+            buf.extend(owner);
+            buf.extend(&key);
+
+            images.push((side == "old", buf));
+        }
+        if images.len() == old + 2 {
+            assert_ne!(images[old].1, images[old + 1].1, "cancelled image");
+        }
+    }
+    assert!(!images.is_empty());
+    images
 }

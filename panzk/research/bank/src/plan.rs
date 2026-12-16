@@ -56,6 +56,10 @@ pub fn circuit() -> Circuit {
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub struct Call {
     block: [u8; 64],
+    pub free: u64,
+    // Symbolic identity of omitted input bytes. Live data is never
+    // consulted to decide which witness variables the verifier equates.
+    origin: Option<(usize, usize)>,
     counter: u64,
     length: u32,
     flags: u32,
@@ -103,6 +107,8 @@ fn call(block: &[u8], counter: u64, flags: u32) -> Call {
     buf[..block.len()].copy_from_slice(block);
     Call {
         block: buf,
+        free: 0,
+        origin: None,
         counter,
         length: block.len() as u32,
         flags,
@@ -144,11 +150,72 @@ fn tree(calls: &mut Vec<Call>, data: &[u8], chunk: u64) -> Call {
     unreachable!("positive account encoding")
 }
 
+pub enum View {
+    Literal,
+    Body { pivot: usize, same_middle: bool },
+    Frontier(Vec<[u8; 32]>),
+}
+
 pub fn plan(images: &[(bool, Vec<u8>)], parent: &[u8], shared: bool) -> (Vec<Call>, [usize; 32]) {
+    project(images, parent, shared, &[])
+}
+
+pub fn project(
+    images: &[(bool, Vec<u8>)],
+    parent: &[u8],
+    shared: bool,
+    views: &[View],
+) -> (Vec<Call>, [usize; 32]) {
     let mut calls = vec![];
     let mut ends = [0; 32];
     for (idx, (neg, data)) in images.iter().enumerate() {
-        let root = tree(&mut calls, data, 0);
+        let begin = calls.len();
+        let mut root = tree(&mut calls, data, 0);
+        match views.get(idx) {
+            None | Some(View::Literal) => {}
+            Some(View::Body { pivot, same_middle }) => {
+                // Leaf compression calls appear in byte order, interspersed
+                // with parent nodes. The 65-byte suffix keeps the root block
+                // outside the payload, so no free data repeats across counters.
+                let mut at = 0;
+                for node in calls[begin..].iter_mut().chain(std::iter::once(&mut root)) {
+                    if node.flags & PARENT != 0 {
+                        continue;
+                    }
+                    let offset = at;
+                    for j in 0..node.length as usize {
+                        if (8..data.len() - 65).contains(&at) && at != 8 + pivot {
+                            node.free |= 1 << j;
+                        }
+                        at += 1;
+                    }
+                    if node.free != 0 {
+                        // Only complete chunks strictly inside the body.
+                        let chunk = offset / 1024;
+                        let owner =
+                            if *same_middle && chunk > 0 && (chunk + 1) * 1024 <= data.len() - 65 {
+                                idx - 1
+                            } else {
+                                idx
+                            };
+                        node.origin = Some((owner, offset));
+                    }
+                }
+                assert_eq!(at, data.len());
+                assert_eq!(root.free, 0);
+            }
+            Some(View::Frontier(right)) => {
+                assert_eq!(data.len(), 1024);
+                assert!(!right.is_empty());
+                for cv in right {
+                    let left = push(&mut calls, root);
+                    let mut block = [0; 64];
+                    block[32..].copy_from_slice(cv);
+                    root = call(&block, 0, PARENT);
+                    root.links.push((256, left, 0, 256));
+                }
+            }
+        }
         for (j, end) in ends.iter_mut().enumerate() {
             let mut c = if shared || j == 0 {
                 root.clone()
@@ -179,9 +246,16 @@ pub fn intern(calls: Vec<Call>, mut ends: [usize; 32]) -> (Vec<Call>, [usize; 32
         for (_, src, _, _) in &mut call.links {
             *src = ids[*src];
         }
-        let id = *seen
-            .entry(call.clone())
-            .or_insert_with(|| push(&mut unique, call));
+        let mut key = call.clone();
+        if key.free != 0 {
+            assert!(key.origin.is_some());
+            for j in 0..64 {
+                if key.free >> j & 1 != 0 {
+                    key.block[j] = 0;
+                }
+            }
+        }
+        let id = *seen.entry(key).or_insert_with(|| push(&mut unique, call));
         ids.push(id);
     }
     for x in &mut ends {

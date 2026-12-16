@@ -18,7 +18,7 @@ CLOCK = decode("SysvarC1ock11111111111111111111111111111111")
 SYSVAR = decode("Sysvar1111111111111111111111111111111111111")
 
 
-def certified(anchor, orders, edge, archive, schedule, cert, credit=False):
+def certified(anchor, orders, edge, archive, schedule, cert, credit=False, registration=None):
     # Anchor and orders are independently supplied by the receiver. Checking
     # the ELF label here cannot establish the historical loader state.
     for field in ("genesis", "program", "elf", "version"):
@@ -34,6 +34,12 @@ def certified(anchor, orders, edge, archive, schedule, cert, credit=False):
         routes.append(dict(program=anchor["program"], genesis=anchor["genesis"],
                            tier=order["tier"], terms=order["terms"], pin=order["pin"]))
     policy = dict(block=edge["block"], slot=slot, version=anchor["version"], routes=routes)
+    if schedule in ("fragment","frontier"):
+        check(registration is not None, "missing local registration")
+        for field in ("program","genesis","elf"):
+            check(registration[field] == anchor[field], "wrong registration")
+        policy["registration"] = registration
+        policy["fragment_sha256"] = anchor["fragment_sha256"]
     result = receive(policy, edge, archive, schedule)
     rows = {bytes.fromhex(row["key"]).hex(): row for row in edge["changes"]}
     clock = rows[CLOCK]["new"]
@@ -54,6 +60,8 @@ def certified(anchor, orders, edge, archive, schedule, cert, credit=False):
         record = bytes.fromhex(text)
         check(record[145:177].hex()==order["payer"] and record[177:].hex()==order["payee"],
               "settlement parties")
+        if "outcome" in order:
+            check(order["outcome"] == ("fill" if record[136] == 1 else "expiry"), "wrong outcome")
         stamp = int.from_bytes(record[137:145], "big")
         row = rows[record[64:96].hex()]
         old = row["old"]
@@ -77,7 +85,9 @@ if __name__ == "__main__":
     p.add_argument("--credit", action="store_true")
     p.add_argument("--schedule", default="joined")
     p.add_argument("--cert", type=Path, default=HERE.parents[2]/"consensus/agave/target/debug/frozen-cert")
+    p.add_argument("--registration", type=Path, help="receiver-enrolled deployment. Never use an untrusted export here")
     a = p.parse_args()
     pins = load(a.orders)
     print(json.dumps(certified(load(a.anchor), [pins[n] for n in a.names], load(a.edge),
-                               a.proof, a.schedule, a.cert, a.credit)))
+                               a.proof, a.schedule, a.cert, a.credit,
+                               load(a.registration) if a.registration else None)))
