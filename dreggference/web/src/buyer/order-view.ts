@@ -3,7 +3,7 @@ import { inspectObject, offerObject, type Inspectable } from "../image";
 import type { VaultWasm } from "../vault";
 import { paymentStatus, type PaymentStorage } from "./payment";
 import { ethStatus, type EthConfirmation } from "./eth-payment";
-import { ethAmount } from "./eth-pins";
+import { allowsInclusion, ethAmount } from "./eth-pins";
 import { projectionObject } from "./projection-object";
 import { projection, publicReceipt, signedReceipt, type BuyerOrder } from "./session";
 
@@ -175,6 +175,11 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     details.textContent = "Lease " + (index + 1) + " · " + depositAmount(summary, lease.count) + " · " +
       lease.authorized + " authorized · " + lease.acknowledged + " acknowledged";
     item.append(details);
+    if (lease.admittedOnInclusion) {
+      const note = document.createElement("p");
+      note.textContent = "Inference started on deposit inclusion, before safe confirmation. Check the receipt for settlement.";
+      item.append(note);
+    }
     if (live && "chain_id" in summary && order.phase === "funding" &&
         lease === order.leases.at(-1) && lease.signature) {
       const wait = document.createElement("p");
@@ -184,7 +189,10 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
       item.append(wait, ethLink(lease.signature, summary.chain_id));
       if (summary.chain_id === 11155111) {
         const note = document.createElement("p");
-        note.textContent = "The safe or finalized block must reach the deposit block. Keep this tab open. " +
+        const early = "chain_id" in order.service && allowsInclusion(order.service, order.tokens);
+        note.textContent = (early
+          ? "Inference can start on inclusion. A chain reorganization could remove the deposit. "
+          : "The safe or finalized block must reach the deposit block. ") + "Keep this tab open. " +
           "Stopping does not cancel the transaction. Check the deposit before ordering again.";
         item.append(note);
       }

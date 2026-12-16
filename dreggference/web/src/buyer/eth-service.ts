@@ -1,6 +1,6 @@
 import { DreggFiApi } from "../api";
 import { orderLimit, serviceSite, watchWorker, type WorkerReport } from "../inference-offer";
-import { ethAmount, ethDeployment, ethNetwork } from "./eth-pins";
+import { allowsInclusion, ethAmount, ethDeployment, ethNetwork } from "./eth-pins";
 import type { mountBuyer } from "./console";
 
 export function mountEthService(root: HTMLElement, weights: string) {
@@ -40,6 +40,8 @@ export function mountEthService(root: HTMLElement, weights: string) {
             <div>Deposit cap<strong data-cap aria-live="polite"></strong></div>
           </div>
           <p class="cp-schedule" data-schedule></p>
+          <p data-inclusion hidden>With one paid token, inference can start when the deposit appears in a block.
+            The payment is still provisional. A chain reorganization could remove it.</p>
           <span role="alert" id="eth-quantity-error"></span>
           <div data-view="browser"><p role="status">Opening buyer…</p></div>
         </div>
@@ -58,7 +60,8 @@ export function mountEthService(root: HTMLElement, weights: string) {
           </dl>
           <p>Each lease requires a public test ETH deposit. The wallet shows gas separately.
             Another order may take the slot before confirmation. ${service.chain_id === 11155111
-              ? "Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block. Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
+              ? "Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
+          <p data-safe hidden>Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block.</p>
           <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
             after collection or expiry, about two hours after opening. Refunds require gas and go to the
             original payer. Use a wallet that can receive ETH directly from a contract.</p>
@@ -88,10 +91,13 @@ export function mountEthService(root: HTMLElement, weights: string) {
   let buyer: ReturnType<typeof mountBuyer> | undefined;
   let report: WorkerReport | undefined;
   let disposed = false;
-  function update() {
+  const update = () => {
     const count = tokens.valueAsNumber;
     const valid = /^[1-9][0-9]*$/.test(tokens.value) && Number.isSafeInteger(count) && count <= orderLimit;
     const leases = valid ? Math.ceil(count / capacity) : 0;
+    const early = valid && allowsInclusion(service, count);
+    root.querySelector<HTMLElement>("[data-inclusion]")!.hidden = !early;
+    root.querySelector<HTMLElement>("[data-safe]")!.hidden = early || service.chain_id !== 11155111;
     tokens.setAttribute("aria-invalid", String(!valid));
     root.querySelector("#eth-quantity-error")!.textContent = valid ? "" : "Enter a whole number from 1 to " + orderLimit + ".";
     root.querySelector("[data-cap]")!.textContent = root.querySelector("[data-limit]")!.textContent = valid ? cost(count) : "—";
@@ -100,7 +106,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
       " · One wallet approval per deposit." + (leases > 1
         ? " The buyer waits up to an hour for settlement and a fresh offer between leases." : "") : "";
     buyer?.update(valid ? count : 0, report?.offer, report?.detail ?? "");
-  }
+  };
   tokens.oninput = update;
   update();
   if ("DREGG_FILES" in window || location.origin !== serviceSite) {

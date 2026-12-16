@@ -4,7 +4,7 @@ import { base58ToBytes, bytesToHex as hex, concatBytes, readU64le, textBytes, ut
 import pins from "../flows/service-pins.json";
 import { offerCurrent, orderLimit, serviceSite, tokenPrice, type ServicePins } from "../inference-offer";
 import { ethPayment, type EthConfirmation, type EthPayer } from "./eth-payment";
-import { ethDeployment } from "./eth-pins";
+import { allowsInclusion, ethDeployment } from "./eth-pins";
 import type { PaymentStorage } from "./payment-storage";
 import type { BuyerHandlers, BuyerResult, BuyerRuntime } from "./runtime";
 import { saveGroup } from "./session-receipts";
@@ -19,6 +19,7 @@ type Lease = {
   authorized: number;
   acknowledged: number;
   confirmation?: EthConfirmation;
+  admittedOnInclusion?: boolean;
   dpwBytesIn: number;
   dpwBytesOut: number;
 };
@@ -69,7 +70,7 @@ function hash(tag: string, ...parts: Uint8Array[]) {
 
 // Payment checks the live opening. Bind the two handoffs here, before any
 // grant leaves this browser, and check each voucher against those terms.
-function checkLease({ grant, prefix, signature }: Funded, count: number, service: ServicePins) {
+function checkLease({ grant, prefix, signature }: Funded, count: number, service: ServicePins, offset: number) {
   if (grant.length > 16384 || prefix.length !== 224 || signature.length > 88 ||
       ("chain_id" in service ? !/^0x[0-9a-f]{64}$/.test(signature) : base58ToBytes(signature).length !== 64))
     throw new Error("Incomplete funding receipt.");
@@ -90,6 +91,7 @@ function checkLease({ grant, prefix, signature }: Funded, count: number, service
   const mismatch = "chain_id" in service
     ? data?.version !== 1 || data.network !== service.network || data.escrow !== service.pool ||
       data.channel !== "0x" + channel || !/^0x[0-9a-f]{64}$/.test(data.admissionSecret) ||
+      (data.fundingTx !== undefined && (!allowsInclusion(service, count, offset) || data.fundingTx !== signature)) ||
       word(128) !== scope || expiry - n(216) < 3600n
     : r?.version !== 1 || r.asset !== service.asset || r.scope !== scope || r.commitment !== channel ||
       data.opening?.commitment !== channel || r.payee_owner_root !== service.worker_owner ||
@@ -106,7 +108,7 @@ function checkLease({ grant, prefix, signature }: Funded, count: number, service
   const tag = hex(hash("DRGPAYW/v1", prefix.subarray(160, 192), domain));
   let previous = root;
   return {
-    channel, signature,
+    channel, signature, early: "chain_id" in service && data.fundingTx !== undefined,
     checkVoucher(frame: Uint8Array, tick: number) {
       if (frame.length !== 108 || tick > ticks || utf8(frame.subarray(0, 8)) !== "DTIK0001" ||
           hex(frame.subarray(8, 40)) !== tag || hex(frame.subarray(40, 72)) !== scope ||
@@ -205,12 +207,12 @@ async function run(request: Request, service: ServicePins) {
             lease.confirmation = status;
             if (initial) await save("funding");
             else onProgress(structuredClone(order));
-          })
+          }, offer)
         : request.fund;
       const funded = await fund({ orderId, offset, count, signal });
       try {
         signal.throwIfAborted();
-        const terms = checkLease(funded, count, service);
+        const terms = checkLease(funded, count, service, offset);
         if (order.leases.some(l => l.channel === terms.channel)) throw new Error("Repeated reservation.");
         delete lease.confirmation;
         lease.signature = terms.signature;
@@ -219,6 +221,7 @@ async function run(request: Request, service: ServicePins) {
         const link = new LeaseLink(count, signal, service.endpoint);
         active = { link, lease, terms };
         await link.admit(funded.grant);
+        if (terms.early) lease.admittedOnInclusion = true;
         await save("computing");
         return concatBytes(funded.prefix, link.nonce);
       } finally {

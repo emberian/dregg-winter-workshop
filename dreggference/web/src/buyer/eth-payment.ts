@@ -1,7 +1,8 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, hexToBytes, randomBytes, textBytes, u64le, utf8 } from "../encoding";
 import type { Provider } from "../evm-snapshot";
-import { ethDeployment, ethNetwork, type EthDeployment } from "./eth-pins";
+import { offerCurrent, type WorkerReport } from "../inference-offer";
+import { allowsInclusion, ethDeployment, ethNetwork, type EthDeployment } from "./eth-pins";
 import { decodeLease, evmLease, leaseData, refundData, selector } from "./evm-lease";
 import type { PaymentStorage } from "./payment-storage";
 import type { FundLease } from "./session";
@@ -34,7 +35,7 @@ type Reservation = {
 };
 type Header = { number: string; hash: string; timestamp: string };
 type Receipt = { transactionHash: string; blockNumber: string; blockHash: string; status: string;
-  from: string; to: string; logs: { address: string; topics: string[]; data: string }[] };
+  from: string; to: string; logs: { removed?: boolean; address: string; topics: string[]; data: string }[] };
 const p12Hash = "0x85ebc83ab3f0120f07335bee6314ba852ffbfefc3971dfde7eea04f5d84fdbc3";
 const quantity = (x: number | bigint) => "0x" + x.toString(16);
 const hex = (x: Uint8Array) => "0x" + bytesToHex(x);
@@ -128,7 +129,7 @@ async function observe(p: Provider, r: Reservation) {
   const lease = decodeLease(raw);
   for (const field of ["payer", "scope", "payRoot", "maxTicks", "expiry"] as const)
     if (lease[field] !== r[field]) throw Error("The Ethereum lease differs from the saved reservation.");
-  return { ...lease, now: view.now };
+  return { ...lease, now: view.now, height: BigInt(view.number) };
 }
 
 async function send(p: Provider, r: Reservation, data: string, value: bigint, signal: AbortSignal,
@@ -149,7 +150,7 @@ function observer(p: Provider, signal: AbortSignal): Provider {
   return {
     async request(args) {
       signal.throwIfAborted();
-      if (!["eth_chainId", "eth_getTransactionReceipt", "eth_getBlockByNumber", "eth_getCode", "eth_call"]
+      if (!["eth_chainId", "eth_getTransactionReceipt", "eth_getTransactionByHash", "eth_getBlockByNumber", "eth_getCode", "eth_call"]
         .includes(args.method)) throw Error("Expected a read-only Ethereum request.");
       const timeout = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
       return new Promise((resolve, reject) => {
@@ -165,19 +166,35 @@ function observer(p: Provider, signal: AbortSignal): Provider {
 type Progress = (hash: string, status: EthConfirmation) => Promise<void>;
 
 function checkOpened(receipt: Receipt, r: Reservation) {
-  if (!receipt.logs.some(log => checked(log.address, 20) === r.deployment.service.pool && log.topics.length === 3 &&
+  if (!receipt.logs.some(log => !log.removed && checked(log.address, 20) === r.deployment.service.pool && log.topics.length === 3 &&
       checked(log.topics[0], 32) === opened && checked(log.topics[1], 32) === r.channel &&
       checked(log.topics[2], 32) === "0x" + r.payer.slice(2).padStart(64, "0") &&
       checked(log.data, 64) === "0x" + word(r.maxTicks) + word(r.expiry))) throw Error("Deposit event mismatch.");
 }
 
-async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortSignal, progress?: Progress) {
+type Opening = { data: string; value: bigint; early: boolean };
+type Transaction = { hash: string; from: string; to: string; value: string; input: string;
+  blockHash: string; blockNumber: string; chainId?: string };
+
+async function checkTransaction(p: Provider, r: Reservation, receipt: Receipt, opening: Opening) {
+  const tx = await rpc<Transaction | null>(p, "eth_getTransactionByHash", r.tx);
+  if (!tx) throw new TemporaryRpcFailure("Ethereum transaction unavailable.");
+  if (checked(tx.hash, 32) !== r.tx || checked(tx.from, 20) !== r.payer ||
+      checked(tx.to, 20) !== r.deployment.service.pool || checked(tx.input) !== opening.data ||
+      BigInt(checked(tx.value)) !== opening.value || checked(tx.blockHash, 32) !== checked(receipt.blockHash, 32) ||
+      BigInt(checked(tx.blockNumber)) !== BigInt(receipt.blockNumber) ||
+      (tx.chainId !== undefined && BigInt(checked(tx.chainId)) !== BigInt(r.deployment.service.chain_id)))
+    throw Error("The included transaction differs from the approved deposit.");
+}
+
+async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortSignal,
+  opening?: Opening, progress?: Progress) {
   const { service } = r.deployment;
   const start = Date.now();
   // The worker needs an hour left on the channel. Leave a further two
   // minutes for admission and clock skew. Refunds can occur after expiry.
   const cutoff = (r.expiry - admissionSeconds - headroomSeconds) * 1000;
-  const deadline = service.chain_id === 11155111 && hash === r.tx
+  const deadline = service.chain_id === 11155111 && opening
     ? Math.min(start + maxWaitMs, cutoff) : start + maxWaitMs;
   const polling = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0, deadline - start))]);
   const reader = observer(p, polling);
@@ -194,19 +211,30 @@ async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortS
         if (checked(receipt.transactionHash, 32) !== hash || checked(receipt.to, 20) !== service.pool ||
             checked(receipt.from, 20) !== r.payer || receipt.status !== "0x1")
           throw Error("Ethereum transaction failed or mismatched.");
-        if (hash === r.tx) checkOpened(receipt, r);
+        if (opening) checkOpened(receipt, r);
         const included = BigInt(checked(receipt.blockNumber));
         status = { elapsed: 0, included: String(included) };
         const head = service.chain_id === 31337 ? undefined : await confirmedHeader(reader);
         if (head) status.head = { kind: head.kind, height: String(BigInt(head.number)) };
-        if (!head || BigInt(head.number) >= included) {
+        const pending = head && BigInt(head.number) < included;
+        if (!pending || opening?.early) {
+          let early = false;
+          let offer: WorkerReport["offer"];
           // The quote checked before signing can be minutes old. Wait for
           // the same worker and terms again without reopening the deposit.
-          if (service.chain_id === 11155111 && hash === r.tx) {
-            await waitForOffer(true, polling, service, async () => {
+          if (service.chain_id === 11155111 && opening) {
+            offer = await waitForOffer(true, polling, service, async () => {
               await progress?.(hash, { ...status, waitingForWorker: true,
                 elapsed: Math.floor((Date.now() - start) / 1000) });
             });
+            // The safe head can advance while the operator is busy. Send
+            // fundingTx only when starting before the normal checkpoint.
+            if (pending && opening.early && BigInt((await confirmedHeader(reader)).number) < included) {
+              if (!("chain_id" in offer) || offer.early_ticks !== 4 || r.maxTicks !== 4)
+                throw Error("The worker did not authorize admission on inclusion.");
+              await checkTransaction(reader, r, receipt, opening);
+              early = true;
+            }
           }
           // Re-check canonical inclusion and the complete lease on the same
           // pinned chain before any admission secret is handed to the worker.
@@ -214,10 +242,16 @@ async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortS
           if (BigInt(block.number) !== included || block.hash !== checked(receipt.blockHash, 32))
             throw Error("Ethereum receipt reorg.");
           const state = await observe(reader, r);
-          if (!state || state.now < block.now) throw new TemporaryRpcFailure("Ethereum state unavailable.");
+          if (!state || state.now < block.now || state.height < included)
+            throw new TemporaryRpcFailure("Ethereum state unavailable.");
+          if (early) {
+            const age = Date.now() / 1000 - state.now;
+            if (!offer || !offerCurrent(offer) || age < -60 || age > 180)
+              throw new TemporaryRpcFailure("Waiting for current Ethereum and worker data.");
+          }
           polling.throwIfAborted();
           if (Date.now() >= deadline) break;
-          return state;
+          return { ...state, early };
         }
       }
     } catch (error) {
@@ -235,7 +269,7 @@ async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortS
 }
 
 export function ethPayment({ provider: p, address: payer }: EthPayer, storage: PaymentStorage,
-  current: () => boolean, progress?: Progress): FundLease {
+  current: () => boolean, progress?: Progress, offer?: WorkerReport["offer"]): FundLease {
   return async ({ orderId, offset, count, signal }) => {
     if (!ethDeployment) throw Error("Ethereum service unavailable.");
     const { service: s } = ethDeployment;
@@ -267,13 +301,14 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
       r.tx = await send(p, r, lease.openData, lease.value, signal, current);
       await storage.write(id, textBytes(JSON.stringify(r)));
       await progress?.(r.tx, { elapsed: 0 });
-      const state = await confirm(p, r, r.tx, signal, progress);
+      const early = allowsInclusion(s, count, offset) && !!offer && "chain_id" in offer && offer.early_ticks === 4;
+      const state = await confirm(p, r, r.tx, signal, { data: lease.openData, value: lease.value, early }, progress);
       signal.throwIfAborted();
       if (state.closed || expiry - state.now < admissionSeconds + headroomSeconds)
         throw Error("Deposit unavailable or near expiry.");
       prefix.set(u64le(state.now), 216);
       const grant = textBytes(JSON.stringify({ version: 1, network: s.network, escrow: s.pool,
-        channel, admissionSecret: hex(admissionSecret) }));
+        channel, admissionSecret: hex(admissionSecret), ...(state.early ? { fundingTx: r.tx } : {}) }));
       return { grant, prefix, signature: r.tx };
     } catch (error) {
       prefix?.fill(0);
