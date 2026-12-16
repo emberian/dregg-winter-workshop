@@ -1,0 +1,25 @@
+# Native purchases and remaining deployment work
+
+15 December 2026. The reusable API lives in `paid_service::purchase`, with serving-key authentication in `paid_service::session`. This uses the existing registered whole-model replay contract. It does not substitute for the encrypted grouped-projection contract.
+
+`PurchaseRequest` supplies prompt token IDs, temperature, requested output length, reserved capacity, unit price, budget, asset and parties. Approval is stable across repeated display. The caller approves before submitting funding, obtains an independently admitted `LiveLease`, and binds an authenticated serving session. Every executed step checks the key held by the actual worker before driving the existing request, response, verification and payment-acknowledgment sequence.
+
+`resume_approved` reopens a retained authenticated approval before funding attachment. `resume` reopens a funded purchase using the original request and controller frontier. Neither creates another funded reservation. Existing journal, model, policy and lease checks remain authoritative. The application must persist consent and its independent pin, preserve controller authority, and supply current authenticated funding observations.
+
+The runtime caller is deliberately named and gated as a local fixture. Build the node example `verified_purchase` on the designated host with two build jobs. Its command is:
+
+```sh
+DSIG_THREADS=2 RAYON_NUM_THREADS=2 verified_purchase --local-fixture MODEL.gguf NEW_PRIVATE_DIR 760,314 2 4 3 20 SHARED_ROW_CACHE
+```
+
+The arguments after the output directory are prompt tokens, requested steps, reserved ticks, price per tick and budget. The optional final path holds disposable public preprocessing for the registered model. Output directories must be new. Multi-step runs reopen the buyer after the first acknowledged step and require the same verified prefix. An actual worker holding the wrong operator key is refused before the successful run. The funding fixture is reused from the FundingObserver tests, including its HTTP and bank-decoding path. It supplies local state, not external finality.
+
+The result names its accounting `projected_accounting` and settlement `not_submitted`. The native caller does not establish collection or refund completion. The separate funded service lifecycle still exercises real local Pool5 collection and unused-balance recovery after disconnect, using its explicit synthetic workload. Its bill now comes from the SDK accounting contract; Python and browser consumers compare original approved order terms instead of predetermined outcomes.
+
+Completed validation includes nine Rust bill tests with actual Rust output consumed by JavaScript and viewer handlers, twelve Python boundary tests, six JavaScript validator tests, one SDK lease-identity regression, serving-session refusals, registered-model approval/binding/resume checks, two FundingObserver controls, two client-frontier controls and the delivery acknowledgment control. The funded Everyday80 lifecycle produced four verified steps, paid eight units and recovered twelve unused units. Its actual bill passed offline Chromium at multiple widths, with no remote requests. Runtime registered purchases remain in progress at this writing.
+
+Remaining deployment gates are remote transport with handshake before prompt disclosure, long-lived participant key custody, authenticated external bank/clock observations, durable award and funding outcomes across lost replies, and exact collection/refund integration for this runtime caller. The local worker currently receives the prompt during construction, before execution authentication. An operator signature establishes key possession; verification of inference remains the model verifier's separate job.
+
+The first registered runtime purchase completed with prompt token IDs [760,6511,314,9338,369], one output step, capacity three, price two and budget nine. The independently checked output token was 1076. The meter acknowledged two payable units; the SDK projection showed six reserved, four unused and seven remaining. This was the first caller binary, before additive approved-state recovery and private-output hardening; the execution loop is unchanged. The final library and caller compile, and the added registered recovery controls pass. The second runtime purchase remains pending.
+
+The most useful next implementation is a long-lived serving process using the same model object and worker journals. Its handshake must authenticate the selected operator and lease before accepting the prompt. Keep buyer-owned challenge state and verification on the client; transport offers and exact retained responses across the process boundary. A lost response must trigger redelivery before another generation. Share only immutable registered preprocessing across leases. Then attach the independently observed funding/clock adapter and existing collection path to that same request. This would address remote custody, prompt ordering, repeated preparation and interruption recovery together without changing inference semantics.
