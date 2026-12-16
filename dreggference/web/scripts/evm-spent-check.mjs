@@ -1,0 +1,127 @@
+// Run with node scripts/evm-spent-check.mjs. Real scan and synthetic custody/RPC.
+import assert from "node:assert/strict";
+import { createServer } from "vite";
+const server = await createServer({ server: { middlewareMode: true, hmr: false } });
+try {
+  const { discoverUnspentEvmPayments, evmMemoHash } = await server.ssrLoadModule("/src/evm-discovery.ts");
+  const { bytesToHex, concatBytes, hexToBytes, textBytes } = await server.ssrLoadModule("/src/encoding.ts");
+  const hex = bytes => "0x" + bytesToHex(bytes);
+  const word = n => "0x" + n.toString(16).padStart(64, "0");
+  const topic = s => hex(evmMemoHash(textBytes(s)));
+  const vault = "0x" + "01".repeat(20), router = "0x" + "02".repeat(20);
+  const scope = word(3), root = word(4), cm = word(17);
+  const inserted = topic("NoteInserted(uint32,bytes32)");
+  const spend = topic("ShieldedSpend(bytes32,bytes32,bytes32,uint128,address)");
+  const memo = topic("SpendMemo(bytes32,bytes32)");
+  const flash = topic("FlashCoReceiptSettled(bytes32,bytes32,address,uint128,uint128,bytes32,bytes32)");
+  const escrow = topic("CrossChainIntentEscrowed(bytes32,bytes32,bytes32,bytes32,uint128,uint64)");
+
+  function fixture(options = {}) {
+    const requests = [], deliveries = [], logs = [], checks = [];
+    const event = (tx, topics, data) => logs.push({ address: vault, blockNumber: "0x7d1",
+      transactionHash: word(tx), topics, data });
+    let next = 0, chains = 0, headers = 0;
+    const leaf = tx => event(tx, [inserted, word(next++), cm], "0x");
+    function payment(tx, a, b, outputs) {
+      const ciphertext = new Uint8Array(6386);
+      ciphertext[8] = tx;
+      const digest = hex(evmMemoHash(ciphertext));
+      const statement = concatBytes(...[scope, root, word(a), word(b), ...outputs, word(0), word(0), word(0), digest]
+        .map(w => hexToBytes(w)));
+      const hash = evmMemoHash(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
+        statement.subarray(0, 256), statement.subarray(272, 288), statement.subarray(300, 352)));
+      const data = concatBytes(hexToBytes(word(32)), hexToBytes(word(6738)), statement, ciphertext, new Uint8Array(14));
+      deliveries.push({ address: router, transactionHash: word(tx), blockNumber: "0x7d1",
+        topics: [topic("Delivery(bytes32,bytes32,bytes)"), hex(hash), digest], data: hex(data) });
+      for (const output of outputs) if (output !== word(0)) leaf(tx);
+      event(tx, [spend, word(a), word(b), word(0)], hex(new Uint8Array(64)));
+      event(tx, [memo, word(a)], digest);
+    }
+    leaf(9); // A deposit with the same commitment is outside the payment.
+    payment(10, 20, 21, [cm, word(0), cm]);
+    payment(11, 101, 102, [cm, cm, cm]); // Spends both copies, creates three more.
+    payment(12, 22, 23, [word(0), word(0), word(0)]); // Unreadable but funded.
+    event(13, [flash, word(55), word(103), word(77)], hex(new Uint8Array(128)));
+    event(14, [escrow, word(88), word(104), word(99)], hex(new Uint8Array(96)));
+    options.edit?.(logs, deliveries);
+    const provider = { async request({ method, params }) {
+      requests.push({ method, params });
+      if (method === "eth_blockNumber") return "0x7d1";
+      if (method === "eth_chainId") return ++chains > 1 && options.switchChain ? "0x2" : "0x1";
+      if (method === "eth_getBlockByNumber") {
+        assert.equal(params[0], "0x7d1");
+        return { hash: word(++headers > 1 && options.reorg ? 5 : 6) };
+      }
+      if (method === "eth_call") {
+        assert.equal(params[0].to, vault);
+        assert.equal(params[1], "0x7d1");
+        const views = { "0xccd666bf": scope, "0xfdab463d": root, "0x7861eda1": word(options.count ?? next),
+          "0x0be4f422": word(next), ["0x4e73da7d" + root.slice(2)]: word(1) };
+        assert.ok(Object.hasOwn(views, params[0].data));
+        return views[params[0].data];
+      }
+      assert.equal(method, "eth_getLogs");
+      const filter = params[0];
+      if (filter.address === router) {
+        assert.deepEqual(filter.topics, [topic("Delivery(bytes32,bytes32,bytes)")]);
+        return deliveries;
+      }
+      assert.equal(filter.address, vault);
+      assert.deepEqual(filter.topics, [[inserted, spend, memo, flash, escrow]]);
+      if (filter.fromBlock === "0x1") {
+        assert.equal(filter.toBlock, "0x7d0");
+        return [];
+      }
+      assert.equal(filter.fromBlock, "0x7d1");
+      assert.equal(filter.toBlock, "0x7d1");
+      return logs;
+    } };
+    const wallet = {
+      async discoverEvmNotes(_, bytes) {
+        if (bytes[8] === 12) throw new Error("Invalid EVM memo");
+        return options.stranger ? [] : [0, 1, 2].map(slot => ({ slot, commitment: hexToBytes(cm) }));
+      },
+      async evmNoteSpent(pool, commitment, index, nfs) {
+        assert.equal(hex(pool), scope);
+        assert.equal(hex(commitment), cm);
+        assert.equal(hex(nfs), hex(concatBytes(...[20, 21, 101, 102, 22, 23, 103, 104].map(n => hexToBytes(word(n))))));
+        checks.push(index);
+        if (options.walletFailure) throw new Error("Custody stopped");
+        return hex(nfs).slice(2).match(/.{64}/g).includes(word(100 + index).slice(2));
+      },
+      async evmPaths(prefix) {
+        assert.equal(prefix.length, 32 * (options.count ?? next));
+        return { root: hexToBytes(options.badRoot ? word(0) : root), paths: [] };
+      },
+    };
+    return { requests, checks, run: () => discoverUnspentEvmPayments(provider, wallet, vault, router, 1n) };
+  }
+  const owner = fixture(), stranger = fixture({ stranger: true });
+  const found = await owner.run();
+  assert.deepEqual(owner.checks, [1, 2, 3, 4, 5]);
+  assert.deepEqual(found.map(({ snapshot }) => snapshot.indices[0]), [5]);
+  assert.deepEqual(await stranger.run(), []);
+  assert.deepEqual(stranger.requests, owner.requests);
+  assert.deepEqual(await fixture({ count: 5 }).run(), []); // Last output awaiting publication.
+  assert.deepEqual(await fixture({ count: 0 }).run(), []);
+  await assert.rejects(fixture({ walletFailure: true }).run, /Custody stopped/);
+  await assert.rejects(fixture({ stranger: true, badRoot: true }).run, /Rebuilt root/);
+  await assert.rejects(fixture({ reorg: true }).run, /changed/);
+  await assert.rejects(fixture({ switchChain: true }).run, /changed/);
+  for (const edit of [
+    logs => logs.splice(0, 1),
+    logs => logs.splice(3, 1),
+    logs => logs.splice(4, 1),
+    logs => { logs[1].transactionHash = word(9); },
+    logs => { logs[1].topics[2] = word(33); },
+    logs => { logs[3].topics[2] = word(33); },
+    logs => { logs[4].data = word(44); },
+    logs => { logs.at(-1).removed = true; },
+    logs => { logs.at(-1).topics[2] = word(103); },
+    logs => { logs.at(-1).blockNumber = "0x7d2"; },
+    logs => { logs.at(-2).data = "0x"; },
+    (_, deliveries) => deliveries.pop(),
+    (_, deliveries) => deliveries.push(deliveries[0]),
+  ]) await assert.rejects(fixture({ edit }).run, /vault|spend|delivery/i);
+  console.log("EVM spent scan passed for both spend inputs, flash, escrow, duplicate leaves, pending outputs, pinned history, corruption and identical owner/stranger RPC requests.");
+} finally { await server.close(); }

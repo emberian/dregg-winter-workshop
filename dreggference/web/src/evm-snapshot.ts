@@ -21,7 +21,7 @@ export class EvmInvoiceMissing extends Error {
   constructor() { super("Invoice missing from the published prefix."); }
 }
 
-const inserted = "0x5ce0ba598187230f65a277f1004e92db75fd513d935ffd3e7810cbd7c656f1f7";
+export const inserted = "0x5ce0ba598187230f65a277f1004e92db75fd513d935ffd3e7810cbd7c656f1f7";
 const quantity = (n: bigint) => "0x" + n.toString(16);
 function hex(value: unknown, bytes?: number): string {
   if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)
@@ -42,9 +42,7 @@ function pin(value: string, bytes: number, name: string) {
   return raw.toLowerCase();
 }
 
-export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
-  address: string, deployment: bigint, selection: [number, number] | { invoice: Uint8Array }, sepolia?: SepoliaPins) {
-  const indices: [number, number] = Array.isArray(selection) ? selection : [0, 0];
+export async function readEvmHeader(provider: Provider, address: string, deployment: bigint, sepolia?: SepoliaPins) {
   const to = hex(address.trim(), 20);
   const rpc = (method: string, ...params: unknown[]) => provider.request({ method, params });
   const chain = async () => hex(await rpc("eth_chainId"));
@@ -87,19 +85,43 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
   const count = BigInt(size);
   const total = BigInt(next);
   if (count > total || total > 1n << 32n) throw new Error("Invalid vault leaf counts.");
-  if (!indices.every(i => Number.isInteger(i) && i >= 0 && i < 2 ** 32)) throw new Error("Invalid leaf index.");
   const status = { sepoliaPins: expected, chainId, block, hash, to, scope, current, count, total };
   const stable = async () => {
     if (await chain() !== chainId || await blockHash() !== hash) throw new Error("Chain or block changed. Refresh the snapshot.");
   };
+  const checkRoot = async () => {
+    if (BigInt(await view("0x4e73da7d" + current.slice(2))) !== 1n) throw new Error("Unknown root.");
+    // This in-memory reader is for local deployments. Larger pools need a
+    // streaming path builder and a persisted, block-hash-keyed index.
+    if (count > 1_000_000n) throw new Error("Snapshot exceeds the browser's in-memory limit.");
+  };
+  return { status, stable, checkRoot };
+}
+
+export async function verifyEvmPaths(vault: VaultWasm, status: Awaited<ReturnType<typeof readEvmHeader>>["status"],
+  leaves: Uint8Array, indices: [number, number]) {
+  const { current, scope, count } = status;
+  if (leaves.length !== Number(count) * 32 || indices.some(i => !Number.isInteger(i) || i < 0 || i >= count))
+    throw new Error("Invalid published prefix or index.");
+  const {root, paths} = await vault.evmPaths(leaves, ...indices);
+  const rebuilt = "0x" + bytesToHex(root);
+  if (rebuilt !== current) throw new EvmRootMismatch(rebuilt);
+  const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
+  return { ...status, state: "verified", root, paths, indices, commitments, poolScope: hexToBytes(scope, 32) } as const;
+}
+
+export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
+  address: string, deployment: bigint, selection: [number, number] | { invoice: Uint8Array }, sepolia?: SepoliaPins) {
+  const indices: [number, number] = Array.isArray(selection) ? selection : [0, 0];
+  const { status, stable, checkRoot } = await readEvmHeader(provider, address, deployment, sepolia);
+  const { count, total, to, block } = status;
+  if (!indices.every(i => Number.isInteger(i) && i >= 0 && i < 2 ** 32)) throw new Error("Invalid leaf index.");
   if (indices.some(i => BigInt(i) >= count)) {
     await stable();
     return { ...status, state: indices.some(i => BigInt(i) >= total) ? "absent" : "pending" } as const;
   }
-  if (BigInt(await view("0x4e73da7d" + current.slice(2))) !== 1n) throw new Error("Unknown root.");
-  // This in-memory reader is for local deployments. Larger pools need a
-  // streaming path builder and a persisted, block-hash-keyed index.
-  if (count > 1_000_000n) throw new Error("Snapshot exceeds the browser's in-memory limit.");
+  await checkRoot();
+  const rpc = (method: string, ...params: unknown[]) => provider.request({ method, params });
   const leaves = new Uint8Array(Number(count) * 32);
   const seen = new Uint8Array(Number(count));
   let received = 0;
@@ -129,13 +151,10 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
     if (match.done) invoiceMissing = true;
     else indices[0] = match.value;
   }
-  const {root, paths} = await vault.evmPaths(leaves, ...indices);
-  const rebuilt = "0x" + bytesToHex(root);
-  if (rebuilt !== current) throw new EvmRootMismatch(rebuilt);
+  const snapshot = await verifyEvmPaths(vault, status, leaves, indices);
   await stable();
   if (invoiceMissing) throw new EvmInvoiceMissing();
-  const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
-  return { ...status, state: "verified", root, paths, indices, commitments, poolScope: hexToBytes(scope, 32) } as const;
+  return snapshot;
 }
 
 /** Recover a fill from public logs and the recipient's copy of the terms.
