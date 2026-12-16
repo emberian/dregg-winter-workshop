@@ -1,5 +1,7 @@
 //! One Keccak WHIR opening per independent bit table. See docs/notes/whir-capacity.md.
 //! Fixed RNG for benchmarking only. No parity, wiring or bitness argument.
+#[path = "support/sign_pairs.rs"]
+mod sign_pairs;
 use dsig_field::{Fp, keccak::keccak256, poly::mle_eval_base, rng::XofRng};
 use dsig_whir::{
     Keccak256, WhirParams, commit_with,
@@ -90,10 +92,11 @@ fn main() {
     // Optional synthetic +/-1 Exit2 trace. Measure a single opening, never
     // infer a valid Keccak computation from a polynomial evaluation.
     let signs = std::env::var_os("WHIR_EXIT_SIGNS").map(|path| std::fs::read(path).unwrap());
+    let paired = signs.is_some() && std::env::var("WHIR_PAIRS").as_deref() == Ok("1");
     for e in [primary, late].into_iter().flatten() {
         assert!(
-            (4..=5).contains(&e) || (e == 6 && signs.is_some()),
-            "WHIR_TUNE selects 4 or 5 extra domain bits (also 6 for sign tables)"
+            (4..=5).contains(&e) || (e == 6 && signs.is_some()) || ((7..=8).contains(&e) && paired),
+            "WHIR_TUNE selects 4 or 5 extra domain bits (also 6 for sign tables, 7 or 8 for pairs)"
         );
     }
     let mut profiles = Vec::new();
@@ -114,6 +117,7 @@ fn main() {
             continue;
         }
         let extra = if n == 20 { primary } else { late };
+        let n = if paired { 19 } else { n };
         let tier = match std::env::var("WHIR_TIER").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("Qrom128") => EvmTier::Qrom128,
             Ok("Johnson106") => EvmTier::Johnson106,
@@ -168,7 +172,9 @@ fn main() {
             .as_bytes(),
         ));
         let mut bits = vec![Fp::ZERO; 1 << n];
-        if let Some(table) = &signs {
+        if paired {
+            bits = sign_pairs::pack(signs.as_ref().unwrap());
+        } else if let Some(table) = &signs {
             assert_eq!(table.len(), bits.len());
             for (x, &b) in bits.iter_mut().zip(table) {
                 *x = match b {
@@ -187,7 +193,13 @@ fn main() {
         let start = Instant::now();
         let (c, state) = commit_with::<Keccak256>(&params, &bits, &mut rng);
         let commit = start.elapsed();
-        let point: Vec<_> = (0..n).map(|_| rng.ext5()).collect();
+        let point: Vec<_> = if paired {
+            let (point, messages) = sign_pairs::reduce(&c, &bits, signs.as_ref().unwrap());
+            std::fs::write(dir.join("unpack.bin"), messages).unwrap();
+            point
+        } else {
+            (0..n).map(|_| rng.ext5()).collect()
+        };
         let value = mle_eval_base(&bits, &point);
         let claims = [(point, value)];
         let root = statements_root(&c, &claims);

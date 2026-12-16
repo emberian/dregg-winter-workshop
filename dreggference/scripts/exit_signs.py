@@ -231,7 +231,7 @@ def controls(table, request):
 
 
 EMIT = """
-open Dreggference.Evm Dreggference.Evm.WhirKeccak
+open Dreggference.Evm Dreggference.Evm.WhirKeccak Dreggference.Evm.EvmDsl
 def signPlans : List Kat.Profile := [
 PLANS]
 #guard signPlans.all profileFits
@@ -248,9 +248,12 @@ def main():
     if not __debug__:
         raise RuntimeError("enable assertions")
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--extra", choices=[4, 5, 6], type=int, default=5)
+    cli.add_argument("--extra", choices=[4, 5, 6, 7, 8], type=int, default=5)
+    cli.add_argument("--pairs", action="store_true", help="pack sign pairs and verify the decoding sumcheck")
     cli.add_argument("--control", action="store_true", help="also open a trace with a wrong column")
     args = cli.parse_args()
+    if args.extra >= 7 and not args.pairs:
+        cli.error("--extra 7 or 8 requires --pairs")
     with TemporaryDirectory(prefix="exit-signs-") as tmp:
         out = Path(tmp)
         with local_osaka() as rpc:
@@ -259,39 +262,91 @@ def main():
         (out / "signs").write_bytes(table)
         proof_dir = out / "whir"
         env = dict(os.environ, WHIR_EXIT_SIGNS=str(out / "signs"), WHIR_TIER="Johnson106",
-                   WHIR_TUNE=str(args.extra), DSIG_THREADS="2", RAYON_NUM_THREADS="1", LEAN_NUM_THREADS="1")
+                   WHIR_PAIRS=str(int(args.pairs)), WHIR_TUNE=str(args.extra), DSIG_THREADS="2", RAYON_NUM_THREADS="1", LEAN_NUM_THREADS="1")
         capacity = os.getenv("WHIR_CAPACITY", ROOT / "target/debug/examples/whir_capacity")
         subprocess.run([capacity, proof_dir], check=True, env=env)
-        plans = (proof_dir / "profiles.txt").read_text()
-        assert plans.count("numVars :=") == 1 and "numVars := 20" in plans
-        source = out / "Signs.lean"
-        source.write_text(SOURCE.read_text() + EMIT.replace("PLANS", plans))
-        with lean_slot():
-            subprocess.run(["lake", "env", "lean", "-j1", "-s65536", "--run", source,
-                            out / "Signs.init.bin"], cwd=LEAN, check=True, env=env)
-        fixture = (proof_dir / "n20.bin").read_bytes()
-        proof = fixture[64:]
-        data = sig("verifyReceipt(bytes32,bytes32,bytes)") + fixture[:64] + word(96) + blob(proof)
-        with local_osaka() as rpc:
-            host = Local(rpc)
-            target = deploy(host, out, "Signs")
-            assert host.read(target, data) == word(1)
-            for at in (4, 36, 132, 132 + 68 + 20*40, 131 + len(proof)):
-                bad = bytearray(data)
+        meter(out, proof_dir, env, 19 if args.pairs else 20, args.control, capacity, table)
+
+
+def meter(out, proof_dir, env, n, control=False, capacity=None, table=None):
+    plans = (proof_dir / "profiles.txt").read_text()
+    assert plans.count("numVars :=") == 1 and f"numVars := {n}," in plans
+    source = out / "Signs.lean"
+    emitter = EMIT.replace("PLANS", plans)
+    code = SOURCE.read_text()
+    if n == 19:
+        pair = SOURCE.with_name("ExitSignPair.lean").read_text().replace(
+            "import Dreggference.Evm.WhirKeccakVerifier", ""
+        )
+        code += "\n" + pair
+        emitter += """
+  let .ok kernel := (ExitSignPair.prog 0x5fbdb2315678afecb367f032d93f642f64180aa3).compile
+    | throw (IO.userError "unpack")
+  let .ok deployPair := wrapCreationBytecode kernel | throw (IO.userError "unpack init")
+  IO.println s!"adapter bytes {kernel.size}"
+  IO.FS.writeBinFile (args[1]!) deployPair
+  -- A separate counter build, excluded from receipts. Offset 0x600
+  -- is between the DSL temporaries and the verifier's variables.
+  let mul := { fExtMul with body := seqList [
+    st 0x600 (eAdd (ld 0x600) (c 1)), fExtMul.body] }
+  let original := whirKeccakProgFor signPlans
+  let counted := { original with
+    fns := original.fns.set! 0 mul
+    main := seqList [decodeArgs, .callFn fnVerify, returnWords [ld 0x600]] }
+  let .ok counter := counted.compile | throw (IO.userError "count")
+  let .ok countInit := wrapCreationBytecode counter | throw (IO.userError "count init")
+  IO.FS.writeBinFile (args[2]!) countInit
+"""
+    source.write_text(code + emitter)
+    with lean_slot():
+        subprocess.run(["lake", "env", "lean", "-j1", "-s65536", "--run", source,
+                        out / "Signs.init.bin", out / "Pairs.init.bin", out / "Counter.init.bin"], cwd=LEAN, check=True, env=env)
+    fixture = (proof_dir / f"n{n}.bin").read_bytes()
+    proof = fixture[64:]
+    data = sig("verifyReceipt(bytes32,bytes32,bytes)") + fixture[:64] + word(96) + blob(proof)
+    with local_osaka() as rpc:
+        host = Local(rpc)
+        target = deploy(host, out, "Signs")
+        assert host.read(target, data) == word(1)
+        for at in (4, 36, 132, 132 + 68 + n*40, 131 + len(proof)):
+            bad = bytearray(data)
+            bad[at] ^= 1
+            host.reject(target, bytes(bad))
+        host.send("Exit signs opening only", target, data, proof=len(proof))
+        print(json.dumps(host.rows[-1]))
+
+        if n == 19:
+            assert target.lower() == "0x5fbdb2315678afecb367f032d93f642f64180aa3"
+            check = deploy(host, out, "Pairs")
+            counter = deploy(host, out, "Counter")
+            products = int.from_bytes(host.read(counter, data), "big")
+            assert products > 0
+            print("WHIR general Ext5 kernel calls", products)
+            combined = data[:132+len(proof)] + (proof_dir / "unpack.bin").read_bytes()
+            assert host.read(check, combined) == word(1)
+            for at in [0, 36, 132, 200, 960, len(combined)-3080, len(combined)-3040,
+                       len(combined)-1520, len(combined)-1]:
+                bad = bytearray(combined)
                 bad[at] ^= 1
-                host.reject(target, bytes(bad))
-            host.send("Exit signs opening only", target, data, proof=len(proof))
+                host.reject(check, bytes(bad))
+            host.reject(check, combined[:-1])
+            host.reject(check, combined + b"\0")
+            host.send("Paired reading + opening", check, combined, proof=len(proof)+3080)
             print(json.dumps(host.rows[-1]))
-            if args.control:
-                wrong = bytearray(table)
-                wrong[1600] ^= 1  # First column parity, rejected in controls().
-                (out / "signs").write_bytes(wrong)
-                subprocess.run([capacity, out / "wrong"], check=True, env=env)
-                other = (out / "wrong/n20.bin").read_bytes()
-                assert other[:32] == fixture[:32] and other[32:64] != fixture[32:64]
-                other_data = data[:4] + other[:64] + word(96) + blob(other[64:])
-                assert host.read(target, other_data) == word(1)
-                print("Opening verified on a different commitment to an inconsistent trace")
+        if control:
+            wrong = bytearray(table)
+            wrong[1600] ^= 1  # First column parity, rejected in controls().
+            (out / "signs").write_bytes(wrong)
+            subprocess.run([capacity, out / "wrong"], check=True, env=env)
+            other = (out / "wrong" / f"n{n}.bin").read_bytes()
+            assert other[:32] == fixture[:32] and other[32:64] != fixture[32:64]
+            other_data = data[:4] + other[:64] + word(96) + blob(other[64:])
+            assert host.read(target, other_data) == word(1)
+            if n == 19:
+                other_combined = other_data[:132+len(other)-64] + (out / "wrong/unpack.bin").read_bytes()
+                assert host.read(check, other_combined) == word(1)
+                host.reject(check, combined[:-3080] + other_combined[-3080:])
+            print("Opening verified on a different commitment to an inconsistent trace")
 
 
 if __name__ == "__main__":
