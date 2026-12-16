@@ -11,12 +11,13 @@ the child is never a premise.
 
 ## Current boundary
 
-The [projected successor](projected-successor.md) now proves the whole
-ThreeStage SFR2 verifier with only its registered public query outside
-the circuit. A Lair can opt into that statement at enrollment. SFQ1
-uses a different output language and cannot consume itself. A parent
-must also bind the child query response without accumulating a list
-of unchecked or individually replayed evaluations.
+[Repeated projected proofs and tree parents](recursive-trees.md)
+now consume SFQ1. A cold receiver accepted all 12 measured layers and
+parents with two and three independent histories. Depth 13 exceeds
+the current statement arena. The tree parent is terminal. Close the
+accumulated query and stable registration obligations before calling
+this a fixed point. The [single projection](projected-successor.md)
+remains the Lair admission route.
 
 The [authenticated opening](authenticated-opening.md) and the original
 [segmented journal](folded-successor.md) remain separate controls.
@@ -47,16 +48,16 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Compile the SFQ1 output verifier. | Use the live 27-variable [6,3,3] receipt, tuple lookup, five-layer FFT, and the registered child projection. Measure repeated-key shape and memory over two iterations. | Change the bound query coordinates, FFT order or lookup tuple at the same opening point. |
-| 1b | Fold the outstanding public queries. | Bind two independently issued 207-coordinate requests to their own registered tables and reduce the receiver obligation without a growing log. Compare against the existing direct evaluator. | Switch the requested matrix, omit a repeated dependency, or substitute a response while keeping the right final tip. |
-| 1c | Build the two-input transition and close its successor registration. | The verifier can consume either valid previous join under the named application policy, validate the ordered dependency and reissue in the same admitted family. Report the full cost of any alternating key. | Mix valid proofs from unrelated origins and retain the claimed final endpoint. |
-| 1d | Exercise [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | A fresh prover with only two prior joins and a receiver request issues the next proof. A cold receiver checks with only the descendant. Repeat with a diamond and repeated ancestor. | A complete descendant of an invalid join fails even after its issuer leaves. |
+| 1a | Lower the [public query](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/query.rs) into fixed matrix claims. | Identify the register, polynomial, point and claimed value for each term. Show that products, changing headers and public constants are covered. Compare to the direct evaluator across all twelve levels. | Change one operand, its table or one scale while retaining the same public endpoint. |
+| 1b | Wire the [adaptive fold](../../panzk/lean/PanZk/Zkvm/MatrixFold.lean) into the child statement. | Preserve every pending obligation, including singleton and shared dependencies, and decide a bounded frontier without replaying old queries. Price the Fiat–Shamir reduction separately. | Omit an old claim, substitute a response or change the order after the mixer. |
+| 1c | Close the output registration of [ProofTree](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/forest.rs). | Consume the forest proof as an input, enforce joins across two generations and repeat with unchanged public width and verifier cost. Measure any alternating key. | Combine valid proofs with an unauthorized seam or replay an evidence-only edge as execution. |
+| 1d | Transfer the tree to configuration retention. | Bind program identity and a no-skips update cursor across all changes, including the maximum deadline under intervening policies. | A reduced window at the final slot must not erase an earlier obligation. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |
 | 2b | Put [calls](ivc-calls.md) and [allocation](ivc-arena.md) on one ordered trace. | An emitted HOL memo or Lean substitution call reads an earlier allocated value, preserving carries, status, fuel and the root result. | Read before allocation and change only a returned alias. |
 | 2c | Price [Lean floor witnesses](lean-judgments.md) in the consuming prover. | Compare the original and compact exports under identical approved goals and privacy envelopes. Report cold verification, proof size and RSS separately for direct Slab and SemVM. | An upgrade for the wrong code, weak policy or invalid intermediate conversion fails. |
 
 Work 1a and 1b can proceed in parallel against the same verified
-SFQ1 wire example. Agree on a single layout
+layered receipt. Agree on a single layout
 before paying for another full registration. Work 2a–c can proceed
 without changing the recursive proof format.
 

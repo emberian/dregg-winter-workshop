@@ -10,27 +10,23 @@ use dsig_slab::Layout;
 
 use super::DRAWS;
 use super::INSTANCES;
-const RATE: usize = 17;
+pub(super) const RATE: usize = 17;
 // The route reserves its next six columns for three addresses,
 // the domain delimiter, the top padding bit and the capacity origin.
 const ADDR: usize = 22;
 const DOMAIN: usize = ADDR + 3;
 const TOP: usize = DOMAIN + 1;
 const ZERO: usize = TOP + 1;
-const WIDTHS: [usize; 3] = [64, 16 * 5, 16 * 5];
-pub(super) const LAST: [usize; 3] = {
-    let a = WIDTHS[0].div_ceil(RATE);
-    let b = a + WIDTHS[1].div_ceil(RATE);
-    [a - 1, b - 1, b + WIDTHS[2].div_ceil(RATE) - 1]
-};
+use super::authenticated::PathLayout;
 
 /// Blocks are stored draw-major within each round, so a previous
 /// permutation output is always INSTANCES - DRAWS lanes ahead of its
-/// successor's input. The last output rows are TREE_BASE + [3,8,13] * DRAWS + draw.
+/// successor's input. PathLayout::last gives the leaf output blocks.
 pub(super) fn build(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
+    shape: PathLayout,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let fibers = layout.id("affine").ok_or("missing affine segment")?;
@@ -42,6 +38,7 @@ pub(super) fn build(
         || k.len() != 2 * INSTANCES * 32
         || f.len() != 128 << STRIDE
         || r.len() != 128 * 32
+        || (shape.last[2] + 1) * DRAWS > INSTANCES.saturating_sub(super::tree_base(spec))
     {
         return Err("incompatible ThreeStage leaf layout".into());
     }
@@ -62,7 +59,7 @@ pub(super) fn build(
         words[row + ZERO] = 0;
     }
     let mut first = super::tree_base(spec);
-    for (stage, width) in WIDTHS.into_iter().enumerate() {
+    for (stage, width) in shape.widths.into_iter().enumerate() {
         let blocks = width.div_ceil(RATE);
         let last = first + (blocks - 1) * DRAWS;
         let suffix = width % RATE;
@@ -130,7 +127,7 @@ pub(super) fn build(
         }
 
         // The final rate absorbs the address, the domain word,
-        // one or two zero words, and the top bit.
+        // zero words, and the top bit.
         let padding = (suffix..RATE)
             .map(|w| {
                 let col = match w - suffix {
@@ -187,6 +184,13 @@ pub(super) fn build(
 
 #[test]
 fn three_stage_leaf_blocks_match_native() {
+    for compact in [false, true] {
+        check_leaf_blocks(PathLayout::new(compact));
+    }
+}
+
+#[cfg(test)]
+fn check_leaf_blocks(shape: PathLayout) {
     use crate::transition::join::wrap::opening::empty;
     use dsig_binfield::merkle::{bin_hash_leaf, squeeze_bin_digest};
     use dsig_slab::Bits;
@@ -198,9 +202,13 @@ fn three_stage_leaf_blocks_match_native() {
     let r = start("route");
     let mut words = vec![0u64; layout.words()];
     for q in 0..DRAWS {
-        let base = if q == 0 { 0 } else { (1 << 21) - q as u64 };
-        for (stage, width) in WIDTHS.into_iter().enumerate() {
-            words[r + 32 * q + 1 + stage] = base >> (4 * stage);
+        let base = if q == 0 {
+            0
+        } else {
+            (1 << shape.heights[0]) - q as u64
+        };
+        for (stage, width) in shape.widths.into_iter().enumerate() {
+            words[r + 32 * q + 1 + stage] = base >> (shape.heights[0] - shape.heights[stage]);
             let src = f + (q << STRIDE);
             for i in 0..width {
                 words[src + payload(stage, i)] =
@@ -210,13 +218,16 @@ fn three_stage_leaf_blocks_match_native() {
     }
     // Leave sentinel words in both adjacent regions used by the
     // transcript and the first path, including their output halves.
-    let guards = [super::TREE_BASE - 1, super::TREE_BASE + 14 * DRAWS];
+    let guards = [
+        super::TREE_BASE - 1,
+        super::TREE_BASE + (shape.last[2] + 1) * DRAWS,
+    ];
     for row in guards {
         words[k + row * 32] = 1;
         words[k + (row + INSTANCES) * 32] = 2;
     }
     let mut spec = empty();
-    build(&layout, &mut words, &mut spec).unwrap();
+    build(&layout, &mut words, &mut spec, shape).unwrap();
     spec.validate(&layout).unwrap();
     let check = |words: &[u64]| {
         spec.check_witness(
@@ -232,9 +243,14 @@ fn three_stage_leaf_blocks_match_native() {
         assert_eq!(words[k + row * 32], 1);
         assert_eq!(words[k + (row + INSTANCES) * 32], 2);
     }
-    for (stage, width) in WIDTHS.into_iter().enumerate() {
-        let first = super::TREE_BASE + [0, 4, 9][stage] * DRAWS;
-        let last = super::TREE_BASE + [3, 8, 13][stage] * DRAWS;
+    for (stage, width) in shape.widths.into_iter().enumerate() {
+        let first = super::TREE_BASE
+            + (if stage == 0 {
+                0
+            } else {
+                shape.last[stage - 1] + 1
+            }) * DRAWS;
+        let last = super::TREE_BASE + shape.last[stage] * DRAWS;
         for q in 0..DRAWS {
             let src = f + (q << STRIDE);
             let bytes: Vec<_> = (0..width)

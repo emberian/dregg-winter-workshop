@@ -8,6 +8,12 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
+[Projected layers and payment trees](recursive-trees.md) exercised
+12 nested receipts, a shared evidence edge and three independent
+children under one opening. Five Lean modules cover the induction,
+conditional privacy, affine fold, matrix accumulator and multi-view
+mixing. Receiver work and query bytes still grow.
+
 [SFQ1](projected-successor.md) consumes the complete SFR2 verifier
 messages. The two-key receipt measured 308,624 bytes. A separately
 registered projected journal advanced payments 4 to 12 with 306,464
@@ -30,7 +36,7 @@ SDW1 reductions and opening inside one proof. A cold reader accepted
 380,368 for fewer authentication paths. All three profiles share one
 Keccak table across the entire transcript and both authentication trees.
 The earlier [compact join](compact-join.md) still provides a native
-prefix control. **The new recursion target is SFQ1 itself**, with two prior joins and no leaf files.
+prefix control. The new recursion target is a bounded public query frontier and a reusable tree parent.
 
 Use the [proof queue](proof-queue.md) for the current work split and
 acceptance tests. The [public observation runner](observation-replay.md)

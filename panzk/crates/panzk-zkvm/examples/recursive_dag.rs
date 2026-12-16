@@ -221,6 +221,78 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "layer-capacity" => {
+            let last = args[3].parse::<usize>().unwrap();
+            let key = graph.register_layered(last).unwrap();
+            println!("depth {last} has {} public words", key.public_words());
+            match graph.register_layered(last + 1) {
+                Err(dsig_sheetpan::StepError::BadStatement(
+                    "projected statement exceeds arena",
+                )) => println!(
+                    "next depth refused at registration: projected statement exceeds arena"
+                ),
+                Err(e) => panic!("unexpected registration failure {e:?}"),
+                Ok(_) => panic!("capacity increased; extend the depth sweep"),
+            }
+        }
+        "layer" | "layer-check" | "layer-wiring" | "layer-reject" => {
+            let depth = args[4].parse::<usize>().unwrap();
+            let start = Instant::now();
+            let key = graph.register_layered(depth).unwrap();
+            let setup = start.elapsed();
+            let bytes = fs::read(dest).unwrap();
+            let start = Instant::now();
+            match action {
+                "layer" => {
+                    let result = key.prove(expected, &bytes, [80; 32]).unwrap();
+                    println!(
+                        "layer {depth} {} bytes from {}, {} coordinates, {} words, setup={setup:?} issue={:?}",
+                        result.len(),
+                        bytes.len(),
+                        key.query_count(),
+                        key.public_words(),
+                        start.elapsed()
+                    );
+                    fs::write(&args[5], result).unwrap();
+                }
+                "layer-check" => {
+                    key.verify(expected, &bytes).unwrap();
+                    println!(
+                        "accepted layer {depth} setup={setup:?} decision={:?}",
+                        start.elapsed()
+                    );
+                    let mut wrong = expected;
+                    wrong[0] ^= 1;
+                    assert!(key.verify(wrong, &bytes).is_err());
+                    let q = 16 + 32 * (nodes.len() - 1);
+                    for offset in [0, 8, 16, q, q + key.query_count() * 40 - 1, bytes.len() - 1] {
+                        let mut changed = bytes.clone();
+                        changed[offset] ^= 1;
+                        assert!(key.verify(expected, &changed).is_err());
+                    }
+                    assert!(key.verify(expected, &bytes[..bytes.len() - 1]).is_err());
+                    assert!(
+                        graph
+                            .register_layered(depth - 1)
+                            .unwrap()
+                            .verify(expected, &bytes)
+                            .is_err()
+                    );
+                    println!(
+                        "wrong depth, endpoint, seams, child and parent queries, opening and length refused"
+                    );
+                }
+                "layer-wiring" => println!(
+                    "matched native opening and {} prefix calls",
+                    key.check_wiring(expected, &bytes).unwrap()
+                ),
+                _ => {
+                    let err = key.verify(expected, &bytes).unwrap_err();
+                    assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
+                    println!("refused layer {depth} {err:?}");
+                }
+            }
+        }
         "project" | "project-wiring" | "check-projected" | "reject-projected" => {
             let start = Instant::now();
             let key = graph.register_projected().unwrap();

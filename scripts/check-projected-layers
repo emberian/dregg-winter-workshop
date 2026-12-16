@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Wrap an SFQ1 payment join repeatedly, giving each issuer only its immediate input."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
+cli.add_argument("run", type=Path, help="check-folded-join --three-stage --project output directory")
+cli.add_argument("--depth", type=int, default=3, help="last registered depth, counting SFQ1 as one")
+cli.add_argument("--from-depth", type=int, default=1, help="resume from that receiver depth in an earlier layered run")
+cli.add_argument("--negative", action="store_true", help="also propagate a complete false-history receipt")
+args = cli.parse_args()
+if not 1 <= args.from_depth < args.depth:
+    cli.error("require 1 <= from-depth < depth")
+root = Path(tempfile.mkdtemp(prefix="projected-layers-"))
+print("Artifacts in", root, flush=True)
+binary = args.binary.resolve(strict=True)
+env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+
+
+def run(cwd, *command):
+    subprocess.run([binary, "--bridge", "--three-stage", "--seals", "2", *command], cwd=cwd, env=env, check=True)
+
+
+def exercise(case, valid):
+    source = args.run / ("decision-" + case) / "candidate"
+    if args.from_depth > 1:
+        source = args.run / case / f"receiver-{args.from_depth}" / "proof"
+    for level in range(args.from_depth + 1, args.depth + 1):
+        issuer = root / case / f"issuer-{level}"
+        receiver = root / case / f"receiver-{level}"
+        for directory in (issuer, receiver):
+            directory.mkdir(parents=True)
+            run(directory, "pin", "request")
+        shutil.copyfile(source, issuer / "source")
+        run(issuer, "layer", "request", "source", str(level), "proof")
+        source = receiver / "proof"
+        shutil.copyfile(issuer / "proof", source)
+        run(receiver, "layer-check" if valid else "layer-reject", "request", "proof", str(level))
+        if valid:
+            run(issuer, "layer-wiring", "request", "source", str(level))
+
+
+exercise("fold", True)
+if args.negative:
+    exercise("wrong-child", False)

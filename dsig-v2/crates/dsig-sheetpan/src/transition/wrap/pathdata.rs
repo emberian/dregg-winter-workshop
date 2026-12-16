@@ -1,7 +1,7 @@
 //! Witness expansion for the ThreeStage merged opening. The sort and
 //! deduplication below affect only assignment generation. Every original
 //! draw gets a separate payload and a path from the leaf to the root.
-use super::super::prefix::FoldProfile;
+use super::authenticated::PathLayout;
 use dsig_binfield::{
     BinDigest, BinExt, BinPcsParams, BinPcsProof,
     merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64},
@@ -10,11 +10,10 @@ use dsig_binfield::{
 use dsig_slab::Layout;
 
 use super::DRAWS;
-use super::HEIGHTS;
 use super::fold_arith::{STRIDE, payload};
 
-pub(super) fn dummy() -> Vec<Vec<Vec<BinDigest>>> {
-    HEIGHTS.map(|h| vec![vec![[0; 48]; h]; DRAWS]).into()
+pub(super) fn dummy(shape: PathLayout) -> Vec<Vec<Vec<BinDigest>>> {
+    shape.heights.map(|h| vec![vec![[0; 48]; h]; DRAWS]).into()
 }
 
 pub(super) fn build(
@@ -24,17 +23,18 @@ pub(super) fn build(
     proof: &BinPcsProof,
     raw: &[u64],
     folds: &[(BinExt, BinExt)],
+    shape: PathLayout,
 ) -> Result<Vec<Vec<Vec<BinDigest>>>, String> {
     let seg = layout.id("affine").ok_or("missing affine segment")?;
     if layout.segment(seg).vars != 24
         || words.len() != layout.words()
-        || *p != FoldProfile::ThreeStage.params(29)?
+        || p.stage_leaf_bits() != shape.heights
         || raw.len() != DRAWS
         || !proof.canopies.is_empty()
     {
         return Err("invalid ThreeStage opening shape".into());
     }
-    let mask = (1 << HEIGHTS[0]) - 1;
+    let mask = (1 << shape.heights[0]) - 1;
     let mut positions: Vec<usize> = raw.iter().map(|&r| r as usize & mask).collect();
     // Every subsequent stage drops low bits. One permutation therefore
     // groups equal positions at every level of all three trees.
@@ -46,7 +46,7 @@ pub(super) fn build(
         .map_err(|e| format!("ThreeStage fibers: {e:?}"))?;
 
     let payloads = &mut words[layout.word_range(seg)];
-    let mut paths = dummy();
+    let mut paths = dummy(shape);
     for (tree, stage) in rebuilt.stages.iter().enumerate() {
         let width = 1 << p.fold_schedule[tree];
         let opening = &proof.openings[tree];
@@ -81,7 +81,7 @@ pub(super) fn build(
                 hash_leaf_ext(tree as u64, index as u64, fiber)
             };
             for &draw in &order[start..end] {
-                let width = if tree == 0 { 64 } else { 80 };
+                let width = shape.widths[tree];
                 for (j, &word) in row[..width].iter().enumerate() {
                     payloads[(draw << STRIDE) + payload(tree, j)] = word;
                 }
@@ -203,4 +203,78 @@ fn directed_expansion_matches_canonical_paths() {
         sent.truncate(sent.len() - 2);
         assert!(expand(2, &order, nodes, &sent, &mut paths).is_err());
     }
+}
+
+#[test]
+fn compact_paths_restore_elided_symbols_and_repeated_draws() {
+    use dsig_binfield::{BinMerkleTree, GF2_64, pcs::TreeOpening};
+    let p = super::compact_params().unwrap();
+    let shape = PathLayout::new(true);
+    // Take every leaf under one height-six subtree in a scrambled order.
+    // All symbols at both later stages are now absent from the wire.
+    let raw: Vec<_> = (0..DRAWS)
+        .map(|i| ((i as u64) << 19) | ((11 * i % 64) as u64))
+        .collect();
+    let mut proof = super::successor::dummy(&p).pcs;
+    proof.openings = (0..3)
+        .map(|stage| TreeOpening {
+            base_fibers: if stage == 0 {
+                (1..=4096).map(GF2_64).collect()
+            } else {
+                vec![]
+            },
+            ext_fibers: vec![],
+            siblings: (0..13).map(|i| [stage * 13 + i; 48]).collect(),
+        })
+        .collect();
+    let folds: Vec<_> = (0..12)
+        .map(|i| (BinExt::from_gf64(GF2_64(3 + i)), BinExt::Y))
+        .collect();
+    let layout = Layout::new(&[("affine", 24)]).unwrap();
+    let mut words = vec![0; layout.words()];
+    let paths = build(&layout, &mut words, &p, &proof, &raw, &folds, shape).unwrap();
+    let rebuilt = OpenedFibers::rebuild(
+        &p,
+        &proof,
+        (0..64).collect(),
+        &folds,
+        &p.subspaces(p.word_vars + 1),
+    )
+    .unwrap();
+    let start = layout.word_range(layout.id("affine").unwrap()).start;
+    for stage in 0..3 {
+        let rows: Vec<Vec<u64>> = if stage == 0 {
+            proof.openings[0]
+                .base_fibers
+                .chunks_exact(64)
+                .map(|xs| xs.iter().map(|x| x.0).collect())
+                .collect()
+        } else {
+            rebuilt.stages[stage]
+                .fibers
+                .chunks_exact(8)
+                .map(|xs| xs.iter().flat_map(|x| x.0.map(|a| a.0)).collect())
+                .collect()
+        };
+        let leaves = rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let bytes: Vec<_> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
+                dsig_binfield::merkle::bin_hash_leaf(stage as u64, i as u64, &bytes)
+            })
+            .collect();
+        let tree = BinMerkleTree::new(stage as u64, leaves);
+        for (q, &draw) in raw.iter().enumerate() {
+            let pos = (draw as usize & 63) >> (3 * stage);
+            let mut path = tree.path(pos, 0);
+            path.extend_from_slice(&proof.openings[stage].siblings);
+            assert_eq!(path, paths[stage][q]);
+            for (j, &word) in rows[pos].iter().enumerate() {
+                assert_eq!(words[start + (q << STRIDE) + payload(stage, j)], word);
+            }
+        }
+    }
+    proof.openings[2].ext_fibers.push(BinExt::ONE);
+    assert!(build(&layout, &mut words, &p, &proof, &raw, &folds, shape).is_err());
 }

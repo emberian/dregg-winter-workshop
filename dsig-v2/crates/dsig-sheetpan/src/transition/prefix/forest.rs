@@ -1,0 +1,199 @@
+//! Collapse independently issued projected histories into one ordered
+//! commitment. The receiver chooses the DAG and every state boundary.
+//! An evidence edge checks an additional ancestor without executing it.
+use super::standard::LayeredVerifier;
+use super::*;
+const TAG: &[u8; 4] = b"SFT2";
+
+/// One registered segment comprises two consecutive seals. The receipt
+/// must be a projection at exactly the requested (positive) depth.
+#[derive(Clone, Copy)]
+pub struct Segment<'g, 'a> {
+    pub graph: &'g Graph<'a>,
+    pub depth: usize,
+    pub middle: State,
+    pub tip: State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeNode {
+    Leaf,
+    Join(usize, usize),
+    Read(usize, usize),
+}
+#[derive(Clone, Copy)]
+struct Span {
+    start: State,
+    tip: State,
+    steps: u64,
+}
+struct Branch<'g, 'a> {
+    cycle: LayeredVerifier<'g, 'a>,
+    outputs: [State; 2],
+}
+pub struct ProofTree<'g, 'a> {
+    branches: Vec<Branch<'g, 'a>>,
+    statement: Vec<u8>,
+    root: Span,
+}
+
+impl<'g, 'a> ProofTree<'g, 'a> {
+    /// Every node must be reachable from the last. Each distinct leaf
+    /// consumes one proof in node order. Join checks the common frontier
+    /// and adds both counts. Read preserves the left execution.
+    pub fn register(leaves: &[Segment<'g, 'a>], plan: &[TreeNode]) -> Result<Self, StepError> {
+        let bad = || StepError::BadStatement("invalid projected tree");
+        if leaves.is_empty() || plan.is_empty() {
+            return Err(bad());
+        }
+        let mut used = vec![false; plan.len()];
+        let mut spans: Vec<Span> = Vec::with_capacity(plan.len());
+        let mut next = leaves.iter();
+        let mut w = Writer::new();
+        w.tag(TAG);
+        w.count(plan.len());
+        for &node in plan {
+            let span = match node {
+                TreeNode::Leaf => {
+                    let leaf = next.next().ok_or_else(bad)?;
+                    let [
+                        Node::Seal {
+                            from: Source::Literal(start),
+                            steps: a,
+                        },
+                        Node::Seal {
+                            from: Source::Node(0),
+                            steps: b,
+                        },
+                    ] = leaf.graph.nodes.as_slice()
+                    else {
+                        return Err(bad());
+                    };
+                    if leaf.depth == 0 || *a == 0 || *b == 0 {
+                        return Err(bad());
+                    }
+                    w.word(0);
+                    w.count(leaf.depth);
+                    for state in [*start, leaf.middle, leaf.tip] {
+                        for word in state {
+                            w.word(word);
+                        }
+                    }
+                    w.word(*a);
+                    w.word(*b);
+                    Span {
+                        start: *start,
+                        tip: leaf.tip,
+                        steps: a.checked_add(*b).ok_or_else(bad)?,
+                    }
+                }
+                TreeNode::Join(i, j) | TreeNode::Read(i, j) => {
+                    let a = *spans.get(i).ok_or_else(bad)?;
+                    let b = *spans.get(j).ok_or_else(bad)?;
+                    used[i] = true;
+                    used[j] = true;
+                    let join = matches!(node, TreeNode::Join(..));
+                    w.word(if join { 1 } else { 2 });
+                    w.count(i);
+                    w.count(j);
+                    if join {
+                        if a.tip != b.start {
+                            return Err(bad());
+                        }
+                        Span {
+                            start: a.start,
+                            tip: b.tip,
+                            steps: a.steps.checked_add(b.steps).ok_or_else(bad)?,
+                        }
+                    } else {
+                        a
+                    }
+                }
+            };
+            spans.push(span);
+        }
+        if next.next().is_some() || used[..plan.len() - 1].contains(&false) {
+            return Err(bad());
+        }
+        let mut branches = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let depth = leaf.depth.checked_add(1).ok_or_else(bad)?;
+            branches.push(Branch {
+                cycle: leaf.graph.register_layered(depth)?,
+                outputs: [leaf.middle, leaf.tip],
+            });
+        }
+        Ok(Self {
+            branches,
+            statement: w.finish(),
+            root: spans.pop().unwrap(),
+        })
+    }
+    pub fn start(&self) -> State {
+        self.root.start
+    }
+    pub fn tip(&self) -> State {
+        self.root.tip
+    }
+    pub fn steps(&self) -> u64 {
+        self.root.steps
+    }
+
+    /// Synthesize each child verifier independently. No native child
+    /// verification or external acceptance bit is used for issuance.
+    pub fn prove(&self, children: &[&[u8]], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
+        if children.len() != self.branches.len() {
+            return Err(StepError::BadStatement("tree leaf count"));
+        }
+        let n = self.branches[0].cycle.key().layout.words();
+        let capacity = n
+            .checked_mul(
+                children
+                    .len()
+                    .checked_next_power_of_two()
+                    .ok_or(StepError::Codec)?,
+            )
+            .ok_or(StepError::Codec)?;
+        let mut words = Vec::with_capacity(capacity);
+        let mut public = vec![];
+        let mut w = Writer::new();
+        w.tag(TAG);
+        for (branch, &source) in self.branches.iter().zip(children) {
+            let p = branch.cycle.parent(branch.outputs[1], source)?;
+            if p.outputs != branch.outputs || p.words.len() != n {
+                return Err(StepError::BadStatement("tree branch statement"));
+            }
+            w.exts(&p.coordinates);
+            words.extend(p.words);
+            public.push(p.public);
+        }
+        words.resize(capacity, 0);
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        let proof =
+            forest_co::prove(&views, words, &self.statement, seed).map_err(StepError::Prover)?;
+        w.part(&proof);
+        Ok(w.finish())
+    }
+
+    pub fn verify(&self, packet: &[u8]) -> Result<(), StepError> {
+        let mut r = Reader::new(packet);
+        r.tag(TAG).ok_or(StepError::Codec)?;
+        let mut public = vec![];
+        for branch in &self.branches {
+            let coords = r.exts(branch.cycle.query_count()).ok_or(StepError::Codec)?;
+            public.push(branch.cycle.values(&branch.outputs, &coords)?);
+        }
+        let views: Vec<_> = self
+            .branches
+            .iter()
+            .zip(&public)
+            .map(|(b, p)| (b.cycle.key(), p.as_slice()))
+            .collect();
+        forest_co::verify(&views, &self.statement, r.rest()).map_err(StepError::Verifier)
+    }
+}

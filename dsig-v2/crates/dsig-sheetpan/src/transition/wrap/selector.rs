@@ -13,14 +13,15 @@ use dsig_slab::{Layout, word_ops::ShiftOp};
 use super::DRAWS;
 use super::fold_arith::SLOT_VARS;
 const WORD_VARS: usize = SLOT_VARS + 3;
-// Per selector, four separate GF64 bits in a single slot followed by
-// 8 + 4 + 2 internal nodes. The last node is the prior fold output.
+// Each selector uses one slot for the address bits and one per
+// internal node, except the root which is the previous fold output.
 const SCRATCH: usize = 192;
 
-pub(super) fn build(
+pub(super) fn build_for(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
+    compact: bool,
 ) -> Result<(), String> {
     let affine = layout.id("affine").ok_or("missing affine segment")?;
     let route = layout.id("route").ok_or("missing route segment")?;
@@ -34,12 +35,14 @@ pub(super) fn build(
     let mut bits = StructWordRegion::new(affine, 7, WORD_VARS);
     let mut mux = RowBinExtRegion::new(affine, 7, SLOT_VARS);
     mux.tail_lane_end = 0; // checked by fold_arith on the same slots
+    let depths = super::depths(compact);
     for stage in 0..2 {
+        let depth = depths[stage + 1];
         let addr = 1 + stage;
-        let scratch = SCRATCH + 15 * stage;
+        let scratch = SCRATCH + ((1 << depths[1]) - 1) * stage;
         let mut src = EXT[stage];
         let mut dst = scratch + 1;
-        for b in 0..4 {
+        for b in 0..depth {
             // Constrain the complete GF64 word, so no separate boolean
             // equation or extension-field padding is needed for the bit.
             let control = 8 * scratch + b;
@@ -59,7 +62,7 @@ pub(super) fn build(
                 W::same(control as u32),
             );
             let bit = E::zero().with_term(RowBinExtTerm::same_gf64(scratch as u32, b as u8));
-            let pairs = 8 >> b;
+            let pairs = 1usize << (depth - b - 1);
             for i in 0..pairs {
                 let left = (src + 2 * i) as u32;
                 let result = if pairs == 1 { OUT[stage] } else { dst + i };
@@ -96,6 +99,18 @@ pub(super) fn build(
 
 #[test]
 fn three_stage_selectors_bind_each_draw() {
+    check_selectors(false, 4);
+}
+
+#[test]
+fn projected_selectors_bind_each_draw() {
+    check_selectors(true, 3);
+}
+
+#[cfg(test)]
+fn check_selectors(compact: bool, depth: usize) {
+    let width = 1usize << depth;
+    let mask = width - 1;
     use dsig_slab::Bits;
     let layout = Layout::new(&[("affine", 24), ("route", 18)]).unwrap();
     let mut words = vec![0; layout.words()];
@@ -106,21 +121,23 @@ fn three_stage_selectors_bind_each_draw() {
     // address bits. Every limb carries distinct stage, offset and lane data.
     for q in 0..DRAWS {
         let lane = affine + (q << WORD_VARS);
-        let addr = 0x15500 + q % 16 + ((q * 13 + 5) % 16) * 16;
+        let addr = 0x15500 + q % width + ((q * 13 + 5) % width) * width;
         for stage in 0..2 {
-            let pos = addr >> (4 * stage);
+            let pos = addr >> (depth * stage);
             words[route + 32 * q + 1 + stage] = pos as u64;
-            for i in 0..16 {
+            for i in 0..width {
                 for j in 0..5 {
                     words[lane + (EXT[stage] + i) * 8 + j] =
                         (1 + j + (i << 4) + (q << 8) + (stage << 16)) as u64;
                 }
             }
-            let from = lane + (EXT[stage] + (pos & 15)) * 8;
+            let from = lane + (EXT[stage] + (pos & mask)) * 8;
             words.copy_within(from..from + 5, lane + 8 * OUT[stage]);
         }
     }
-    build(&layout, &mut words, &mut spec).unwrap();
+    build_for(&layout, &mut words, &mut spec, compact).unwrap();
+    assert_eq!(spec.word_regions.last().unwrap().rows.len(), 2 * depth);
+    assert_eq!(spec.binext_regions.last().unwrap().rows.len(), 2 * mask);
     spec.validate(&layout).unwrap();
     let check = |words: &[u64]| {
         spec.check_witness(
@@ -136,11 +153,11 @@ fn three_stage_selectors_bind_each_draw() {
         let q = DRAWS - 1;
         let lane = affine + (q << WORD_VARS);
         let index = route + 32 * q + 1 + stage;
-        let offset = words[index] as usize & 15;
+        let offset = words[index] as usize & mask;
         for (i, mask) in [
-            (index, 8),
-            (lane + (SCRATCH + stage * 15) * 8, 2),
-            (lane + (SCRATCH + stage * 15 + 14) * 8, 1),
+            (index, 1 << (depth - 1)),
+            (lane + (SCRATCH + stage * mask) * 8, 2),
+            (lane + (SCRATCH + stage * mask + mask - 1) * 8, 1),
             (lane + (EXT[stage] + offset) * 8 + 4, 1),
             (lane + OUT[stage] * 8 + 2, 1),
         ] {

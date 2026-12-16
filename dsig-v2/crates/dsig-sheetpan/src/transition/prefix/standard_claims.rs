@@ -1,9 +1,10 @@
-//! Lift the four SFR2 coprocessor claims, check the ragged outer terminal,
+//! Lift the four SFR2 or SFQ1 coprocessor claims, check the ragged outer terminal,
 //! and bind the unified inner chain to those claims plus the remaining
 //! (already scaled) obligations. The caller must bind both remainder ports.
 use super::{
     standard_lookup::StandardLookup,
     standard_unified::{self, Slots},
+    tuple_lookup::TupleLookup,
 };
 use crate::keccak_gkr::packed::FoldedKeccak;
 use crate::structured::{LinkRangeRule, RowBinExtLin as L, RowBinExtRegion as Region};
@@ -15,7 +16,10 @@ use dsig_slab::{Claim, Layout, SegId};
 pub const VARS: usize = 19;
 pub const TARGET_WORD: usize = 0;
 pub const WEIGHT_WORD: usize = 8;
-const N: usize = 29;
+// One 32-slot row per lifted point plus its adjacent value. The width
+// follows the registered child, never the proof's claimed dimension.
+const STRIDE: usize = 32;
+type Boundary = [(Vec<usize>, usize); 2];
 const SLOT_VARS: usize = VARS - 9;
 
 fn link(spec: &mut UnifiedStepSpec, src: SegId, dst: SegId, slots: &[(usize, usize)]) {
@@ -45,20 +49,81 @@ pub fn prepare(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<[Claim; 4], String> {
-    if child_layout.bit_vars() != N
-        || layout.segment(main).vars < 16
-        || words.len() != layout.words()
+    if child_layout.bit_vars() != 29
+        || child_layout.id("cw") != Some(ss.arena)
+        || child_layout.id("reads") != Some(ss.queries)
     {
         return Err("SFR2 prior layout".into());
     }
-    let k = child_layout.id("keccak").ok_or("missing Keccak segment")?;
+    prepare_inner(
+        layout,
+        main,
+        child_layout,
+        kg,
+        "keccak",
+        ss.seg,
+        [ss.arena, ss.queries],
+        ss.boundary_slots(),
+        words,
+        spec,
+    )
+}
+
+pub fn prepare_tuple(
+    layout: &Layout,
+    main: SegId,
+    child_layout: &Layout,
+    kg: &FoldedKeccak,
+    ss: &TupleLookup,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<[Claim; 4], String> {
+    if child_layout.bit_vars() != 27
+        || child_layout.id("tuples") != Some(ss.arena)
+        || child_layout.id("reads") != Some(ss.queries)
+    {
+        return Err("SFQ1 prior layout".into());
+    }
+    prepare_inner(
+        layout,
+        main,
+        child_layout,
+        kg,
+        "tree",
+        ss.seg,
+        [ss.arena, ss.queries],
+        ss.boundary_slots(),
+        words,
+        spec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_inner(
+    layout: &Layout,
+    main: SegId,
+    child_layout: &Layout,
+    kg: &FoldedKeccak,
+    keccak_name: &str,
+    lookup: SegId,
+    [arena, reads]: [SegId; 2],
+    [(a, av), (q, qv)]: Boundary,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<[Claim; 4], String> {
+    if layout.segment(main).vars < 16 || words.len() != layout.words() {
+        return Err("prior claim arena".into());
+    }
+    let dim = child_layout.bit_vars();
+    let k = child_layout
+        .id(keccak_name)
+        .ok_or("missing Keccak segment")?;
     let [(o, ov), (i, iv)] = kg.boundary_slots();
-    let [(a, av), (q, qv)] = ss.boundary_slots();
     let inputs = [
         (kg.seg, o.to_vec(), ov, k, Some(E::ONE)),
         (kg.seg, i.to_vec(), iv, k, Some(E::ZERO)),
-        (ss.seg, a, av, ss.arena, None),
-        (ss.seg, q, qv, ss.queries, None),
+        (lookup, a, av, arena, None),
+        (lookup, q, qv, reads, None),
     ];
     let mut reg = Region::new(main, layout.segment(main).vars - 16, 7);
     reg.tail_lane_end = 1;
@@ -75,13 +140,13 @@ pub fn prepare(
         }
         let point = child_layout.lift(local, &z);
         let v = Region::read_slot(row, 0, value, 0);
-        let base = j * 32;
+        let base = j * STRIDE;
         let mut copies: Vec<_> = low
             .iter()
             .enumerate()
             .map(|(i, &slot)| (slot, base + i))
             .collect();
-        copies.push((value, base + N));
+        copies.push((value, base + dim));
         link(spec, source, main, &copies);
         for (i, &x) in point.iter().enumerate().skip(low.len()) {
             reg.push_lin(0, 1, L::same((base + i) as u32).with_const(x));
@@ -162,10 +227,12 @@ pub fn finish(
     spec: &mut UnifiedStepSpec,
 ) -> Result<(), String> {
     let max = child_spec.max_outer_vars();
+    let dim = slots.rho.len();
     if words.len() != layout.words()
         || main == seg
         || layout.segment(seg).vars != VARS
-        || slots.rho.len() != N
+        || !matches!(dim, 27 | 29)
+        || proof.inner.len() != dim
         || slots.r_outer.len() != max
         || slots.tau_outer.len() != max
         || slots.word_finals.len() != child_spec.word_regions.len()
@@ -173,7 +240,7 @@ pub fn finish(
         || max == 0
         || slots.word_finals.is_empty()
     {
-        return Err("SFR2 claims shape".into());
+        return Err("projected claims shape".into());
     }
     let mut b = Arithmetic {
         reg: Region::new(seg, 0, SLOT_VARS),
@@ -188,9 +255,9 @@ pub fn finish(
     let mut targets = Vec::new();
     let mut weights = Vec::new();
     for j in 0..4 {
-        let point: Vec<_> = (0..N).map(|i| b.read(src, j * 32 + i)).collect();
+        let point: Vec<_> = (0..dim).map(|i| b.read(src, j * STRIDE + i)).collect();
         weights.push(b.eq(&point, &rho));
-        targets.push(b.read(src, j * 32 + N));
+        targets.push(b.read(src, j * STRIDE + dim));
     }
     let target = rest_target.xor_with(&b.horner(&ai, targets.into_iter()));
     let weight = rest_weight.xor_with(&b.horner(&ai, weights.into_iter()));
@@ -245,17 +312,38 @@ pub fn finish(
 
 #[test]
 fn lifted_priors_and_ragged_finals() {
+    check_lifted_priors(false)
+}
+
+#[test]
+fn lifted_tuple_priors_and_ragged_finals() {
+    check_lifted_priors(true)
+}
+
+#[cfg(test)]
+fn check_lifted_priors(tuple: bool) {
     use crate::gadgets::emit_sumcheck_deg2_rows;
     use crate::structured::{StructWordRegion, quad_next_claim};
     use crate::transition::join::wrap::opening::empty;
     use dsig_binfield::BinTranscript;
     use dsig_slab::Bits;
 
-    let child = Layout::new(&[("aux", 28), ("keccak", 25), ("cw", 24), ("reads", 17)]).unwrap();
+    let child = if tuple {
+        Layout::new(&[("aux", 26), ("tree", 25), ("tuples", 22), ("reads", 16)])
+    } else {
+        Layout::new(&[("aux", 28), ("keccak", 25), ("cw", 24), ("reads", 17)])
+    }
+    .unwrap();
+    let dim = child.bit_vars();
+    let lookup_vars = if tuple {
+        super::tuple_lookup::SEGMENT_VARS
+    } else {
+        super::standard_lookup::SEGMENT_VARS
+    };
     let layout = Layout::new(&[
         ("main", standard_unified::SEGMENT_VARS),
         ("kg", crate::keccak_gkr::packed::SEGMENT_VARS),
-        ("ss", super::standard_lookup::SEGMENT_VARS),
+        ("ss", lookup_vars),
         ("claims", VARS),
     ])
     .unwrap();
@@ -264,38 +352,68 @@ fn lifted_priors_and_ragged_finals() {
     let kg = FoldedKeccak {
         seg: layout.id("kg").unwrap(),
     };
+    let k = child.id(if tuple { "tree" } else { "keccak" }).unwrap();
     let ss = StandardLookup {
         seg: layout.id("ss").unwrap(),
-        arena: child.id("cw").unwrap(),
+        arena: child.id(if tuple { "tuples" } else { "cw" }).unwrap(),
         queries: child.id("reads").unwrap(),
+    };
+    let ts = TupleLookup {
+        seg: ss.seg,
+        arena: ss.arena,
+        queries: ss.queries,
+    };
+    let lookup = if tuple {
+        ts.boundary_slots()
+    } else {
+        ss.boundary_slots()
     };
     let mut words = vec![0; layout.words()];
     let mut rng = BinTranscript::new(b"SFR2/claims-ragged");
-    for (s, boundary) in [
-        (kg.seg, kg.boundary_slots().map(|(p, v)| (p.to_vec(), v))),
-        (ss.seg, ss.boundary_slots()),
+    let mut expected = Vec::new();
+    let [(out, ov), (input, iv)] = kg.boundary_slots();
+    let [(arena, av), (queries, qv)] = lookup;
+    for (s, point, value, local, io) in [
+        (kg.seg, out.to_vec(), ov, k, Some(E::ONE)),
+        (kg.seg, input.to_vec(), iv, k, Some(E::ZERO)),
+        (ss.seg, arena, av, ss.arena, None),
+        (ss.seg, queries, qv, ss.queries, None),
     ] {
-        for (p, v) in boundary {
-            for slot in p.into_iter().chain([v]) {
-                Region::write_slot(
-                    &mut words[layout.word_range(s)],
-                    0,
-                    slot,
-                    0,
-                    rng.challenge_ext(),
-                );
-            }
+        let mut z = vec![];
+        let row = &mut words[layout.word_range(s)];
+        for slot in point {
+            let x = rng.challenge_ext();
+            Region::write_slot(row, 0, slot, 0, x);
+            z.push(x);
         }
+        z.extend(io);
+        let v = rng.challenge_ext();
+        Region::write_slot(row, 0, value, 0, v);
+        expected.push((child.lift(local, &z), v));
     }
     let mut spec = empty();
-    let prior = prepare(&layout, main, &child, &kg, &ss, &mut words, &mut spec).unwrap();
+    let prior = if tuple {
+        assert!(prepare(&layout, main, &child, &kg, &ss, &mut words, &mut spec).is_err());
+        prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec)
+    } else {
+        assert!(prepare_tuple(&layout, main, &child, &kg, &ts, &mut words, &mut spec).is_err());
+        prepare(&layout, main, &child, &kg, &ss, &mut words, &mut spec)
+    }
+    .unwrap();
+    assert_eq!(&prior[..], &expected);
     assert_eq!(prior[0].0[24], E::ONE);
     assert_eq!(prior[1].0[24], E::ZERO);
     let mut widths = empty();
-    widths
-        .word_regions
-        .push(StructWordRegion::new(ss.arena, 9, 9));
-    widths.binext_regions.push(Region::new(ss.queries, 5, 3));
+    widths.word_regions.push(StructWordRegion::new(
+        ss.arena,
+        child.segment(ss.arena).vars - 15,
+        9,
+    ));
+    widths.binext_regions.push(Region::new(
+        ss.queries,
+        child.segment(ss.queries).vars - 12,
+        3,
+    ));
     let max = widths.max_outer_vars();
     let inner = standard_unified::INNER;
     let slots = Slots {
@@ -308,8 +426,8 @@ fn lifted_priors_and_ragged_finals() {
         tau_outer: (220..220 + max).collect(),
         r_outer: (260..260 + max).collect(),
         inner_init: inner * 8,
-        inner_final: (inner + N) * 8,
-        rho: (0..N).map(|i| (inner + i) * 8 + 3).collect(),
+        inner_final: (inner + dim) * 8,
+        rho: (0..dim).map(|i| (inner + i) * 8 + 3).collect(),
         ..Slots::default()
     };
     let w = &mut words[layout.word_range(main)];
@@ -325,11 +443,13 @@ fn lifted_priors_and_ragged_finals() {
     let tau: Vec<_> = slots.tau_outer.iter().copied().map(&mut sample).collect();
     let r: Vec<_> = slots.r_outer.iter().copied().map(&mut sample).collect();
     let rho: Vec<_> = slots.rho.iter().copied().map(&mut sample).collect();
-    let mask = r[5..].iter().fold(E::ONE, |acc, &x| acc * (E::ONE ^ x));
+    let mask = r[widths.binext_regions[0].outer_vars()..]
+        .iter()
+        .fold(E::ONE, |acc, &x| acc * (E::ONE ^ x));
     let outer = eq_eval(&tau, &r) * ((a * b) ^ c ^ (beta * mask * ((d * e) ^ f)));
     Region::write_slot(w, 0, slots.outer_final, 0, outer);
     let target = rng.challenge_ext();
-    let inner_messages: Vec<_> = (0..N)
+    let inner_messages: Vec<_> = (0..dim)
         .map(|_| [rng.challenge_ext(), rng.challenge_ext()])
         .collect();
     let weight = inner_messages
@@ -348,7 +468,7 @@ fn lifted_priors_and_ragged_finals() {
         table_val: E::ONE,
     };
     let mut chain = Region::new(main, standard_unified::SEGMENT_VARS - 12, 3);
-    emit_sumcheck_deg2_rows(&mut chain, inner, N);
+    emit_sumcheck_deg2_rows(&mut chain, inner, dim);
     spec.binext_regions.push(chain);
     let rest = subtract_prior(&prior, alpha, &rho, [target, weight]);
     finish(
@@ -368,7 +488,10 @@ fn lifted_priors_and_ragged_finals() {
     check(&words).unwrap();
     for (s, i) in [
         (main, 24 * 8),
-        (main, 8 * (32 * 3 + 28)),
+        (main, 8 * (STRIDE * 3 + dim - 1)),
+        (main, 8 * (STRIDE * 2 + dim)),
+        (ss.seg, 8 * qv),
+        (kg.seg, 8 * ov),
         (main, slots.outer_final * 8),
         (main, slots.rho[0] * 8),
         (main, slots.table_val * 8),

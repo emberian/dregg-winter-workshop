@@ -1,5 +1,5 @@
 //! Affine folding of the three independently authenticated fibers of
-//! each [6,4,4] draw. The selector consumes the first two outputs. The
+//! each [6,4,4] or [6,3,3] draw. The selector consumes the first two outputs. The
 //! enclosing circuit binds the last to the queried final codeword and
 //! supplies the transcript challenges at ALPHA and BETA.
 
@@ -10,8 +10,11 @@ use crate::unified::UnifiedStepSpec;
 use dsig_binfield::{BinExt, pcs::Subspaces};
 use dsig_slab::Layout;
 
-use super::DEPTHS;
 use super::DRAWS;
+
+// Both fixed profiles end at a 13-bit codeword. Stage outputs, the two
+// input fibers and the challenge ports keep the same addresses.
+pub(super) const FINAL_BITS: usize = 13;
 pub(super) const SLOT_VARS: usize = 8;
 pub(super) const STRIDE: usize = SLOT_VARS + 3;
 const SHARED: usize = 127;
@@ -50,11 +53,12 @@ fn term(t: T) -> L {
     L::zero().with_term(t)
 }
 
-pub(super) fn build(
+pub(super) fn build_for(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     folds: &[(BinExt, BinExt)],
+    compact: bool,
 ) -> Result<(), String> {
     let segment = |name: &str, vars| {
         layout
@@ -64,7 +68,10 @@ pub(super) fn build(
     };
     let affine = segment("affine", 24)?;
     let twiddles = segment("twiddles", 18)?;
-    if words.len() != layout.words() || folds.len() != 14 {
+    let depths = super::depths(compact);
+    let steps: usize = depths.iter().sum();
+    let coordinates = steps + depths.len();
+    if words.len() != layout.words() || folds.len() != steps {
         return Err("ThreeStage affine fold shape".into());
     }
 
@@ -76,12 +83,12 @@ pub(super) fn build(
         dst_word_base: COORD,
         dst_stride_log: STRIDE,
         count: DRAWS,
-        word_pairs: (0..17).map(|j| (j, j)).collect(),
+        word_pairs: (0..coordinates).map(|j| (j, j)).collect(),
     });
     for q in 0..DRAWS {
         let a = layout.word_range(twiddles).start + (q << 5);
         let b = layout.word_range(affine).start + (q << STRIDE) + COORD;
-        words.copy_within(a..a + 17, b);
+        words.copy_within(a..a + coordinates, b);
     }
 
     let w = &mut words[layout.word_range(affine)];
@@ -104,12 +111,14 @@ pub(super) fn build(
         reg.push_mul(start, count, a, b, c.with_same(slot as u32));
     };
 
-    let subs = Subspaces::coset(27, 15);
+    let subs = Subspaces::coset(FINAL_BITS + steps, steps + 1);
     let delta = |s, j| BinExt::from_gf64(subs.twiddle(s, j) ^ subs.twiddle(s, 0));
     let mut step = 0;
-    let mut next = 48;
     let mut delta_slot = DELTA;
-    for (stage, depth) in DEPTHS.into_iter().enumerate() {
+    for (stage, depth) in depths.into_iter().enumerate() {
+        // Each output tree has 2^depth - 1 products. Align its root
+        // to the shared port so reducing a fiber leaves only an unused gap.
+        let mut next = OUT[stage] + 2 - (1 << depth);
         let mut prev = if stage == 0 { 0 } else { EXT[stage - 1] };
         for local in 0..depth {
             let bits = depth - local - 1;
@@ -119,7 +128,7 @@ pub(super) fn build(
             // At pair u, y differs from y_base by the low bit of u
             // and the linear part of twiddle(step+1,u/2). At the last
             // pair y_base is the actual point, including leaf parity.
-            let y = if bits == 0 { 14 + stage } else { step + 1 };
+            let y = if bits == 0 { steps + stage } else { step + 1 };
             assign(
                 false,
                 PRODUCT + step,
@@ -174,14 +183,25 @@ pub(super) fn build(
         }
         debug_assert_eq!(prev, OUT[stage]);
     }
-    debug_assert_eq!(next, PRODUCT);
-    debug_assert_eq!(delta_slot, DELTA + 16);
+    debug_assert_eq!(step, steps);
+    debug_assert!(delta_slot <= DELTA + 16);
     spec.binext_regions.push(reg);
     Ok(())
 }
 
 #[test]
 fn three_stage_affine_matches_native() {
+    check_affine(false, [6, 4, 4], 27, 123);
+}
+
+#[test]
+fn projected_affine_matches_native() {
+    // 77 pair products + 12 beta*y + 12 shared delta products.
+    check_affine(true, [6, 3, 3], 25, 101);
+}
+
+#[cfg(test)]
+fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
     use dsig_binfield::{GF2_64, pcs::fold_pair};
     use dsig_slab::Bits;
 
@@ -190,8 +210,9 @@ fn three_stage_affine_matches_native() {
     let base = |name: &str| layout.word_range(layout.id(name).unwrap()).start;
     let mut rng = dsig_field::rng::SplitMix64::new(0x53465232);
     let mut sample = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
-    let folds: Vec<_> = (0..14).map(|_| (sample(), sample())).collect();
-    let subs = Subspaces::coset(27, 15);
+    let steps: usize = depths.iter().sum();
+    let folds: Vec<_> = (0..steps).map(|_| (sample(), sample())).collect();
+    let subs = Subspaces::coset(domain, steps + 1);
     let mut expected = vec![];
     for q in 0..DRAWS {
         let raw = match q {
@@ -200,10 +221,10 @@ fn three_stage_affine_matches_native() {
             _ => rng.next_u64(),
         };
         words[base("route") + 32 * q] = raw;
-        let mut pos = raw as usize & ((1 << 21) - 1);
+        let mut pos = raw as usize & ((1 << (domain - depths[0])) - 1);
         let mut step = 0;
         let mut results = [BinExt::ZERO; 3];
-        for (stage, depth) in DEPTHS.into_iter().enumerate() {
+        for (stage, depth) in depths.into_iter().enumerate() {
             let offset = base("affine") + (q << STRIDE) + payload(stage, 0);
             let mut fiber: Vec<_> = (0..1 << depth)
                 .map(|i| {
@@ -236,15 +257,18 @@ fn three_stage_affine_matches_native() {
                 step += 1;
             }
             results[stage] = fiber[0];
-            pos >>= 4;
+            if stage + 1 < depths.len() {
+                pos >>= depths[stage + 1];
+            }
         }
         expected.push(results);
     }
     let mut spec = crate::transition::join::wrap::opening::empty();
-    super::twiddle::build(&layout, &mut words, &mut spec).unwrap();
-    build(&layout, &mut words, &mut spec, &folds).unwrap();
+    super::twiddle::build_for(&layout, &mut words, &mut spec, compact).unwrap();
+    assert!(build_for(&layout, &mut words, &mut spec, &folds, !compact).is_err());
+    build_for(&layout, &mut words, &mut spec, &folds, compact).unwrap();
     spec.validate(&layout).unwrap();
-    assert_eq!(spec.binext_regions.last().unwrap().rows.len(), 123);
+    assert_eq!(spec.binext_regions.last().unwrap().rows.len(), rows);
     let affine = base("affine");
     for (q, results) in expected.into_iter().enumerate() {
         for (slot, expected) in OUT.into_iter().zip(results) {
@@ -266,10 +290,10 @@ fn three_stage_affine_matches_native() {
     check(&words).unwrap();
     let last = (DRAWS - 1) << STRIDE;
     for word in [
-        ALPHA + 8 * 13,
+        ALPHA + 8 * (steps - 1),
         BETA,
         last + 63,
-        last + COORD + 16,
+        last + COORD + steps + 2,
         last + 8 * EXT[1] + 5,
         last + 8 * OUT[2],
         (SHARED << STRIDE) + 8 * DELTA,

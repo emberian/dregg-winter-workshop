@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Prove consecutive eight-payment SFQ1 intervals from the four-payment checkpoint."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("binary", type=Path, help="compiled folded_journal example")
+reuse = cli.add_mutually_exclusive_group()
+reuse.add_argument("--reuse", type=Path, help="reuse first SFQ1 from check-folded-journal --project")
+reuse.add_argument("--parents-only", type=Path, help="reuse children from an earlier tree run")
+reuse.add_argument("--extend", type=Path, help="reuse a shorter tree run and issue additional segments")
+cli.add_argument("--leaves", type=int, default=2)
+cli.add_argument("--negative", action="store_true", help="also issue a disconnected final interval")
+args = cli.parse_args()
+if args.leaves < 2:
+    cli.error("at least two leaves are required")
+binary = args.binary.resolve(strict=True)
+root = Path(tempfile.mkdtemp(prefix="sheetpan-payment-tree-"))
+print("Artifacts in", root, flush=True)
+env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+
+
+def run(role, *inputs, index=None, detached=False):
+    base = root if index is None else root / ("disconnected" if detached else f"interval-{index}")
+    folder = base / role
+    folder.mkdir(parents=True)
+    for source in inputs:
+        path, name = source if isinstance(source, tuple) else (source, source.name)
+        shutil.copyfile(path, folder / name)
+    flags = ["--leaves", str(args.leaves)] if index is None else ["--index", str(index)]
+    subprocess.run([binary, "--project", *flags, role], cwd=folder, env=env, check=True)
+    return folder
+
+
+def child(i, detached=False):
+    which = "detached" if detached else "third"
+    second = root / f"interval-{i}" / "second" / "second" if detached else run("second", index=i) / "second"
+    third = run(which, index=i, detached=detached) / which
+    joined = run("join", second, (third, "third"), index=i, detached=detached)
+    folded = run("fold", joined / "bridge", joined / "tip", index=i, detached=detached)
+    return run("project", folded / "folded", joined / "tip", index=i, detached=detached) / "projected"
+
+
+def combine(inputs, detached=False):
+    role = "tree-detached" if detached else "tree"
+    parent = run(role, *((path, f"leaf-{i}") for i, path in enumerate(inputs)))
+    run("tree-reject" if detached else "tree-check", checkpoint / "image", checkpoint / "pin", parent / "parent")
+
+
+# Only the receiver gets the retained image and independently trusted pin.
+# The combining process has only the registered request and child receipts.
+if args.parents_only or args.extend:
+    previous = args.parents_only or args.extend
+    checkpoint = previous / "tree-check"
+    count = len(list((previous / "tree").glob("leaf-*")))
+    if not (count == args.leaves if args.parents_only else 0 < count < args.leaves):
+        cli.error("previous tree width does not match the requested operation")
+    children = [previous / "tree" / f"leaf-{i}" for i in range(count)]
+elif args.reuse:
+    checkpoint = args.reuse / "anchor"
+    children = [checkpoint / "projected"]
+else:
+    checkpoint = run("checkpoint", run("first", index=0) / "first", index=0)
+    children = []
+children.extend(child(i) for i in range(len(children), args.leaves))
+combine(children)
+if args.negative:
+    last = args.leaves - 1
+    bad = args.parents_only / "tree-detached" / f"leaf-{last}" if args.parents_only else child(last, True)
+    combine([*children[:-1], bad], True)

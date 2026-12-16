@@ -13,15 +13,10 @@ use dsig_field::keccak::{DOMAIN_NODE, keccak_p12};
 use dsig_slab::{Layout, word_ops::ShiftOp};
 
 use super::DRAWS;
-use super::HEIGHTS;
-use super::INSTANCES;
-use super::leaves::LAST as LEAVES;
-#[cfg(test)]
-const FIRST: usize = TREE_BASE + (LEAVES[2] + 1) * DRAWS;
-const COUNT: usize = (HEIGHTS[0] + HEIGHTS[1] + HEIGHTS[2]) * DRAWS;
+use super::{INSTANCES, authenticated::PathLayout};
 
 // The first 128 lanes of 32 words hold the constants 0..21, the node
-// delimiter and the last padding bit. All 51 levels reuse those columns.
+// delimiter and the last padding bit. All levels reuse those columns.
 // Remaining lanes are pairs (parent index, low child bit moved to bit 63).
 const ADDR: usize = 128 * 32 / 2;
 
@@ -30,9 +25,11 @@ pub(super) fn build(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     paths: &[Vec<Vec<BinDigest>>],
+    shape: PathLayout,
 ) -> Result<(), String> {
+    let count = shape.heights.into_iter().sum::<usize>() * DRAWS;
     let tree_base = super::tree_base(spec);
-    let first = tree_base + (LEAVES[2] + 1) * DRAWS;
+    let first = tree_base + (shape.last[2] + 1) * DRAWS;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let route = layout.id("route").ok_or("missing route segment")?;
     let branches = layout.id("branches").ok_or("missing branches segment")?;
@@ -42,15 +39,15 @@ pub(super) fn build(
     if words.len() != layout.words()
         || k.len() != 2 * INSTANCES * 32
         || r.len() != 128 * 32
-        || b.len() < 2 * (ADDR + COUNT)
-        || first + COUNT > INSTANCES
+        || b.len() < 2 * (ADDR + count)
+        || first + count > INSTANCES
     {
         return Err("incompatible ThreeStage path layout".into());
     }
-    if paths.len() != HEIGHTS.len()
+    if paths.len() != shape.heights.len()
         || paths
             .iter()
-            .zip(HEIGHTS)
+            .zip(shape.heights)
             .any(|(draws, h)| draws.len() != DRAWS || draws.iter().any(|path| path.len() != h))
     {
         return Err("wrong ThreeStage sibling counts".into());
@@ -73,15 +70,15 @@ pub(super) fn build(
         dst_seg: tree,
         dst_word_base: 32 * first,
         dst_stride_log: 5,
-        count: COUNT,
+        count,
         word_pairs: vec![(0, 14)],
     });
     let mut start = first;
     // Place tree 2 first so its last leaf and all its paths have the
     // same draw stride. This keeps the entire mux region under 32 rows.
-    for stage in (0..HEIGHTS.len()).rev() {
-        let height = HEIGHTS[stage];
-        let leaf = tree_base + LEAVES[stage] * DRAWS;
+    for stage in (0..shape.heights.len()).rev() {
+        let height = shape.heights[stage];
+        let leaf = tree_base + shape.last[stage] * DRAWS;
         let base = ADDR + start - first;
         for (column, op) in [(0, ShiftOp::Srl(1)), (1, ShiftOp::Sll(63))] {
             addr.push_cross_and(
@@ -195,7 +192,7 @@ pub(super) fn build(
         });
         start = last + DRAWS;
     }
-    if start != first + COUNT {
+    if start != first + count {
         return Err("incorrect directed path extent".into());
     }
     spec.word_regions.extend([fixed, addr, mux]);
@@ -204,6 +201,14 @@ pub(super) fn build(
 
 #[test]
 fn directed_paths_match_native_and_bind_addresses() {
+    for compact in [false, true] {
+        check_paths(PathLayout::new(compact));
+    }
+}
+
+#[cfg(test)]
+fn check_paths(shape: PathLayout) {
+    let first = TREE_BASE + (shape.last[2] + 1) * DRAWS;
     use super::opening::empty;
     use dsig_binfield::merkle::bin_climb_path;
     use dsig_slab::Bits;
@@ -217,7 +222,7 @@ fn directed_paths_match_native_and_bind_addresses() {
     let mut paths = vec![];
     // Route copies are independent in this unit test. The composed
     // verifier links every copy of a stage to the same commitment.
-    for (stage, height) in HEIGHTS.into_iter().enumerate() {
+    for (stage, height) in shape.heights.into_iter().enumerate() {
         let mut draws = vec![];
         for q in 0..DRAWS {
             let mask = (1usize << height) - 1;
@@ -233,7 +238,7 @@ fn directed_paths_match_native_and_bind_addresses() {
             let root = bin_climb_path(stage as u64, index, leaf, &siblings);
             let route = r + 32 * q;
             words[route + 1 + stage] = index as u64;
-            let output = k + 32 * (INSTANCES + TREE_BASE + LEAVES[stage] * DRAWS + q);
+            let output = k + 32 * (INSTANCES + TREE_BASE + shape.last[stage] * DRAWS + q);
             for (at, digest) in [(output, leaf), (route + 4 + stage * 6, root)] {
                 for (i, bytes) in digest.chunks_exact(8).enumerate() {
                     words[at + i] = u64::from_le_bytes(bytes.try_into().unwrap());
@@ -244,7 +249,7 @@ fn directed_paths_match_native_and_bind_addresses() {
         paths.push(draws);
     }
     let mut spec = empty();
-    build(&layout, &mut words, &mut spec, &paths).unwrap();
+    build(&layout, &mut words, &mut spec, &paths, shape).unwrap();
     spec.validate(&layout).unwrap();
     let check = |words: &[u64]| {
         spec.check_witness(
@@ -257,10 +262,10 @@ fn directed_paths_match_native_and_bind_addresses() {
     };
     check(&words).unwrap();
     for stage in 0..3 {
-        let before: usize = HEIGHTS[stage + 1..].iter().sum();
-        let row = FIRST + before * DRAWS;
+        let before: usize = shape.heights[stage + 1..].iter().sum();
+        let row = first + before * DRAWS;
         let parent = b + 2 * (ADDR + before * DRAWS);
-        let leaf = k + 32 * (INSTANCES + TREE_BASE + LEAVES[stage] * DRAWS);
+        let leaf = k + 32 * (INSTANCES + TREE_BASE + shape.last[stage] * DRAWS);
         // First draw goes left, second goes right through every level.
         for at in [
             leaf,
@@ -283,11 +288,11 @@ fn directed_paths_match_native_and_bind_addresses() {
     }
     // Even after recomputing the entire path, the independently supplied
     // root rejects an altered sibling under the identical specification.
-    paths[1][DRAWS - 1][HEIGHTS[1] - 1][47] ^= 1;
+    paths[1][DRAWS - 1][shape.heights[1] - 1][47] ^= 1;
     let mut changed = empty();
-    build(&layout, &mut words, &mut changed, &paths).unwrap();
+    build(&layout, &mut words, &mut changed, &paths, shape).unwrap();
     assert_eq!(spec.spec_digest(), changed.spec_digest());
     assert!(check(&words).is_err());
     paths[2][0].pop();
-    assert!(build(&layout, &mut words, &mut empty(), &paths).is_err());
+    assert!(build(&layout, &mut words, &mut empty(), &paths, shape).is_err());
 }

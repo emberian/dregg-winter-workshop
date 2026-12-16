@@ -1,6 +1,7 @@
 //! Independent payment segments, a folded suffix, and a local Lair publication.
-//! Run with scripts/check-folded-journal. Public fixtures and deterministic seeds.
-use dsig_sheetpan::transition::join::prefix::FoldProfile;
+//! Run with scripts/check-folded-journal or scripts/check-payment-tree.
+//! Public fixtures and deterministic seeds.
+use dsig_sheetpan::transition::join::prefix::{FoldProfile, ProofTree, Segment, TreeNode};
 use panzk_zkvm::{
     anchor_powercall::AnchorPortalHost,
     bushel_host::{
@@ -69,28 +70,58 @@ impl FloorChecker for NoUpgrades {
     }
 }
 fn main() {
-    let projected = env::args().nth(1).is_some_and(|s| s == "--project");
-    let action = env::args().nth(if projected { 2 } else { 1 }).unwrap();
+    let mut args = env::args().skip(1).peekable();
+    let projected = args.next_if(|s| s == "--project").is_some();
+    let index: usize = if projected && args.next_if(|s| s == "--index").is_some() {
+        args.next().unwrap().parse().unwrap()
+    } else {
+        0
+    };
+    let leaves: usize = if projected && args.next_if(|s| s == "--leaves").is_some() {
+        args.next().unwrap().parse().unwrap()
+    } else {
+        2
+    };
+    let action = args.next().expect("payment role");
+    assert!(args.next().is_none(), "extra arguments");
+    let tree = projected
+        && matches!(
+            action.as_str(),
+            "tree" | "tree-check" | "tree-detached" | "tree-reject"
+        );
+    if index > 0 {
+        assert!(matches!(
+            action.as_str(),
+            "second" | "third" | "detached" | "join" | "fold" | "project"
+        ));
+    }
     let program = program();
     let key = EndpointIvc::register(&program, &[0, 1], LANES).unwrap();
     let mut journal = fresh(&key, projected);
     let (genesis, _) = journal.frontiers().unwrap();
     let mut requests = vec![];
     let mut state = [1_000_000, 0, 0];
+    let from_block = 1 + 2 * index;
     let issuing = match action.as_str() {
         "first" => Some(0),
-        "second" => Some(1),
-        "third" | "detached" => Some(2),
+        "second" => Some(from_block),
+        "third" | "detached" => Some(from_block + 1),
         _ => None,
     };
     let mut arenas = vec![];
-    for n in 0..3 {
+    let blocks = if tree { 1 + 2 * leaves } else { from_block + 2 };
+    for n in 0..blocks {
         let (w, r, next) = block(n * LANES, issuing == Some(n), state);
         requests.extend(r);
         arenas.extend(w);
         state = next;
     }
-    let start_cursor = key.extend(genesis, &requests[..LANES]).unwrap();
+    if tree {
+        return payment_tree(&key, journal, &requests, &action);
+    }
+    let start_cursor = key
+        .extend(genesis, &requests[..from_block * LANES])
+        .unwrap();
     let start = Instant::now();
     match action.as_str() {
         "first" | "second" | "third" | "detached" => {
@@ -100,7 +131,7 @@ fn main() {
                 cursor.history[1] ^= 1;
             }
             let (end, frame) = key
-                .append(cursor, None, &arenas, [n as u8 + 1; 32])
+                .append(cursor, None, &arenas, [(n as u8).wrapping_add(1); 32])
                 .unwrap();
             assert_eq!(end, key.extend(cursor, &requests[n..n + LANES]).unwrap());
             fs::write(&action, &frame).unwrap();
@@ -312,4 +343,140 @@ fn main() {
         }
         _ => panic!("unknown role"),
     }
+}
+
+fn payment_tree(
+    key: &EndpointIvc<'_>,
+    journal: EndpointJournal<'_>,
+    requests: &[(Invocation, Root)],
+    role: &str,
+) {
+    use TreeNode::{Join, Leaf, Read};
+    let issue = matches!(role, "tree" | "tree-detached");
+    let detached = matches!(role, "tree-detached" | "tree-reject");
+    let genesis = journal.frontiers().unwrap().0;
+    let first = key.extend(genesis, &requests[..LANES]).unwrap();
+    if !issue {
+        // Only the earlier receiver supplies the trusted pin. Check both
+        // count and frontier before the independent tree registration.
+        let pin = fs::read("pin").unwrap().try_into().unwrap();
+        let restored = journal.resume(&fs::read("image").unwrap(), pin).unwrap();
+        assert_eq!(restored.head().unwrap().count() as usize, LANES);
+        assert_eq!(restored.frontiers().unwrap().1, first);
+    }
+    let count = (requests.len() / LANES - 1) / 2;
+    assert!(count >= 2);
+    let mut points = vec![first];
+    for (i, block) in requests[LANES..].chunks_exact(LANES).enumerate() {
+        let mut prior = *points.last().unwrap();
+        if detached && i + 1 == count * 2 {
+            prior.history[1] ^= 1;
+        }
+        points.push(key.extend(prior, block).unwrap());
+    }
+    let start = Instant::now();
+    let counts = [LANES as u64; 2];
+    let graphs: Vec<_> = (0..count)
+        .map(|i| key.segment_join(points[i * 2], counts, PROFILE).unwrap())
+        .collect();
+    let leaves: Vec<_> = graphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| Segment {
+            graph: g,
+            depth: 1,
+            middle: points[2 * i + 1].commitment(),
+            tip: points[2 * i + 2].commitment(),
+        })
+        .collect();
+    let mut plan = vec![Leaf; count];
+    let mut layer: Vec<_> = (0..count).collect();
+    while layer.len() > 1 {
+        layer = layer
+            .chunks(2)
+            .map(|pair| {
+                if let [a, b] = pair {
+                    plan.push(Join(*a, *b));
+                    plan.len() - 1
+                } else {
+                    pair[0]
+                }
+            })
+            .collect();
+    }
+    // The final node refers to the leftmost proof as additional evidence.
+    plan.push(Read(layer[0], 0));
+    let tree = ProofTree::register(&leaves, &plan).unwrap();
+    assert_eq!(tree.start(), first.commitment());
+    assert_eq!(tree.tip(), points[2 * count].commitment());
+    assert_eq!(tree.steps(), (2 * count * LANES) as u64);
+    let setup = start.elapsed();
+    if issue {
+        let packets: Vec<_> = (0..count)
+            .map(|i| fs::read(format!("leaf-{i}")).unwrap())
+            .collect();
+        let children: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+        let input: usize = packets.iter().map(Vec::len).sum();
+        let start = Instant::now();
+        let bytes = tree.prove(&children, [89; 32]).unwrap();
+        println!(
+            "{role} {} bytes from {count} leaves totaling {input} bytes setup={setup:?} proof={:?}",
+            bytes.len(),
+            start.elapsed()
+        );
+        fs::write("parent", bytes).unwrap();
+        return;
+    }
+    let bytes = fs::read("parent").unwrap();
+    let start = Instant::now();
+    let decision = tree.verify(&bytes);
+    if detached {
+        let err = decision.unwrap_err();
+        assert!(
+            matches!(err, dsig_sheetpan::StepError::Verifier(_)),
+            "{err:?}"
+        );
+        println!(
+            "refused parent of disconnected right history at actual tip {} bytes {err:?}",
+            bytes.len()
+        );
+        return;
+    }
+    decision.unwrap();
+    println!(
+        "cold payments 4..{}, {count} leaves plus shared evidence, {} bytes setup={setup:?} decision={:?}",
+        requests.len(),
+        bytes.len(),
+        start.elapsed()
+    );
+    assert!(tree.verify(&bytes[..bytes.len() - 1]).is_err());
+    let mut altered = bytes.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(tree.verify(&altered).is_err());
+    let mut reversed = plan.clone();
+    reversed[count] = Join(1, 0);
+    assert!(ProofTree::register(&leaves, &reversed).is_err());
+    assert!(
+        ProofTree::register(&leaves, &plan[..plan.len() - 1])
+            .unwrap()
+            .verify(&bytes)
+            .is_err()
+    );
+    let stale = key.segment_join(genesis, counts, PROFILE).unwrap();
+    let longer = key
+        .segment_join(first, [LANES as u64, (2 * LANES) as u64], PROFILE)
+        .unwrap();
+    for different in [&stale, &longer] {
+        let mut wrong = leaves.clone();
+        wrong[0].graph = different;
+        assert!(
+            ProofTree::register(&wrong, &plan)
+                .unwrap()
+                .verify(&bytes)
+                .is_err()
+        );
+    }
+    println!(
+        "stale anchor, reversed order, changed count, changed topology and damaged packet refused"
+    );
 }

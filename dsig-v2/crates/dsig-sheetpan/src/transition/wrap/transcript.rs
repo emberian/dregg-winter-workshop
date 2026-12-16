@@ -1,4 +1,4 @@
-//! SDW1 and SFR2 PCS transcripts. Continue the recorder for a full join.
+//! SDW1, SFR2 and SFQ1 PCS transcripts. Continue the recorder for a full join.
 //! A standalone SDO1 verifier instead starts immediately after align().
 //! A fixed 25-word state is the boundary with the prefix verifier. It
 //! includes rate word 16, so the zero-origin SSP1 tape cannot be used
@@ -166,8 +166,8 @@ pub(in crate::transition::join) fn compile_tape(
     compile_pcs(layout, segs, origin, op, words, spec, &params)
 }
 
-// Both callers register a 29-variable, single-claim PCS. The schedule,
-// tree count, work and number of draws never come from the witness.
+// All callers register a single-claim PCS. The schedule, tree count,
+// work and number of draws never come from the witness.
 pub(in crate::transition::join) fn compile_pcs(
     layout: &Layout,
     segs: Segs,
@@ -183,11 +183,18 @@ pub(in crate::transition::join) fn compile_pcs(
         Origin::Joined(rec, dst) => (rec, dst),
     };
     let (state, prior) = recorder.checkpoint();
-    if joined && !(1..=INSTANCES).contains(&prior) {
+    let n_folds = params.total_folds();
+    let compact = match (params.word_vars, n_folds, params.final_vars) {
+        (23, 11, 12) | (23, 14, 9) => false,
+        (21, 12, 9) if params.fold_schedule == [6, 3, 3] => true,
+        _ => return Err("unsupported verifier schedule".into()),
+    };
+    // The compact tree uses fewer rows, so its prefix may run past
+    // the standalone table. Bound the complete tape below instead.
+    if joined && (prior == 0 || (!compact && prior > INSTANCES)) {
         return Err("invalid verifier prefix length".into());
     }
     let p = &op.pcs;
-    let n_folds = params.total_folds();
     if op.batch.is_some()
         || p.lane_evals.len() != 1
         || p.sumcheck.len() != params.word_vars
@@ -290,8 +297,13 @@ pub(in crate::transition::join) fn compile_pcs(
     spec.word_regions.push(ctrl);
 
     let auth_start = if joined {
-        if params.total_folds() == 14 {
-            if prior + calls > super::PREFIX_TREE_BASE {
+        if compact || n_folds == 14 {
+            let limit = if compact {
+                super::COMPACT_TREE_BASE
+            } else {
+                super::PREFIX_TREE_BASE
+            };
+            if prior + calls > limit {
                 return Err("projected transcript exceeds reserved rows".into());
             }
         } else {
@@ -589,6 +601,60 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn compact_transcript_matches_native_at_tree_boundary() {
+        let params =
+            BinPcsParams::new_with_schedule(27, 4, vec![6, 3, 3], 9, BinTarget::Classical128, 22)
+                .unwrap();
+        let layout = Layout::new(&[("k", 25), ("t", 21), ("d", 22)]).unwrap();
+        let segs = Segs {
+            keccak: layout.id("k").unwrap(),
+            tape: layout.id("t").unwrap(),
+            data: layout.id("d").unwrap(),
+        };
+        let mut op = super::super::successor::dummy(&params);
+        op.pcs.sumcheck.truncate(21);
+        op.pcs.inner_roots = vec![[6; 48], [9; 48]];
+        op.pcs.sumcheck[20][1] = BinExt::ONE;
+        let mut words = vec![0; layout.words()];
+        let run = |origin, words: &mut [u64]| {
+            let mut spec = super::super::opening::empty();
+            let result = compile_pcs(&layout, segs, origin, &op, words, &mut spec, &params)?;
+            spec.validate(&layout).map_err(|e| format!("{e:?}"))?;
+            Ok::<_, String>(result)
+        };
+        let (standalone, _) = run(Origin::Standalone([0; 25]), &mut words).unwrap();
+        let limit = super::super::COMPACT_TREE_BASE;
+        let max_prefix = limit - standalone.calls;
+        assert!(max_prefix > INSTANCES);
+        let record = |n: usize| {
+            let mut rec = TranscriptRecorder::from_aligned_state([0; 25]);
+            rec.absorb_const_words(&vec![17; n * 16]);
+            let (state, count) = rec.checkpoint();
+            assert_eq!(count, n);
+            (state, Origin::Joined(rec, vec![]))
+        };
+        let (state, origin) = record(max_prefix);
+        let (ports, total) = run(origin, &mut words).unwrap();
+        assert_eq!(total, limit);
+        let (folds, mut native) = replay(state, &op.pcs, &[6, 9]);
+        assert_eq!(ports.folds, folds);
+        assert_eq!(ports.pins.len(), 43);
+        assert_eq!(
+            words[layout.word_range(segs.data).start + ports.query_word - 1],
+            native.draw_word()
+        );
+        assert_eq!(
+            ports.raw_queries,
+            (0..87).map(|_| native.draw_word()).collect::<Vec<_>>()
+        );
+        let (_, too_long) = record(max_prefix + 1);
+        assert_eq!(
+            run(too_long, &mut words).err().as_deref(),
+            Some("projected transcript exceeds reserved rows")
+        );
     }
 
     fn exercise(
