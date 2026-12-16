@@ -1,4 +1,6 @@
 //! Explicit signed driver, independent of paid-inference and the daemon.
+#[path = "devnet/helius.rs"]
+mod helius;
 use dreggference_node::{
     chain::{
         load_keypair_file,
@@ -11,6 +13,7 @@ use solana_address::Address;
 use std::{num::NonZeroUsize, path::Path, process::ExitCode};
 
 const USAGE: &str = "Optional DREGG_PAYWORD_TIMEOUT_MS limits settlement/close wall time. Retain the journal on timeout.\n\
+Use --helius instead of RPC to read ~/.helius-key inside the driver.\n\
 payword-settlement verify PACKAGE\n\
 payword-settlement (init|raise-limit) JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS\n\
 payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER\n\
@@ -46,6 +49,15 @@ fn build_prefix(root: &str, input: &str, output: &str) -> Result<(), String> {
     std::fs::File::create_new(output)
         .and_then(|mut file| file.write_all(&proof))
         .map_err(|e| e.to_string())
+}
+
+fn connection(rpc: &str) -> Result<RpcChainClient, String> {
+    let url = if rpc == "--helius" {
+        helius::helius_endpoint()?
+    } else {
+        rpc.into()
+    };
+    RpcChainClient::new(url).map_err(|_| "invalid RPC endpoint".into())
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -101,7 +113,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("program or verifier does not match local deployment pins".into());
     }
     if args[0] == "observe" {
-        let mut client = RpcChainClient::new(&args[3]).map_err(|e| e.to_string())?;
+        let mut client = connection(&args[3])?;
         let progress = job
             .observe(&mut client, Path::new(&args[2]))
             .map_err(|e| e.to_string())?;
@@ -130,7 +142,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         job.attach_prefix(proof);
     }
-    let mut client = RpcChainClient::new(&args[3]).map_err(|e| e.to_string())?;
+    let mut client = connection(&args[3])?;
     let payer = load_keypair_file(Path::new(&args[4])).map_err(|e| e.to_string())?;
     let start = std::time::Instant::now();
     let deadline = std::env::var_os("DREGG_PAYWORD_TIMEOUT_MS")

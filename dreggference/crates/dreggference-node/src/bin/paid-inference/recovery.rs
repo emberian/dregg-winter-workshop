@@ -13,35 +13,6 @@ use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 use panzk_passkey_wasm::pool5::{Pool5WalletDescriptor, POOL5_DESCRIPTOR_LEN};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    version: u8,
-    scope: Word,
-    asset: Word,
-    program: Word,
-    pool_id: Word,
-    verifier: Word,
-    payword_vk: Word,
-    pay_root: Word,
-    payee_owner_root: Word,
-    payer_refund_owner_root: Word,
-    channel_secret: Word,
-    channel_salt: Hex<24>,
-    commitment: Word,
-    note_preimage: Hex<135>,
-    amount: String,
-    max_ticks: String,
-    unit_price: String,
-    expiry_slot: String,
-}
-impl Drop for Request {
-    fn drop(&mut self) {
-        self.channel_secret.0.zeroize();
-        self.channel_salt.0.zeroize();
-        self.note_preimage.0.zeroize();
-    }
-}
 impl Request {
     fn recover_worker(&self, terms: Terms, path: &Path) -> Result<WorkerMeter> {
         WorkerMeter::open(
@@ -56,40 +27,6 @@ impl Request {
             WorkerJournal::Resume(path),
         )
         .map_err(|_| "worker journal unavailable, damaged or already open".into())
-    }
-
-    fn terms(&self, expected: Word) -> Result<Terms> {
-        let number = |s: &str| s.parse::<u64>().map_err(|_| "bad wallet amount");
-        let t = Terms {
-            pay_root: self.pay_root.0,
-            max_ticks: number(&self.max_ticks)?,
-            unit_price: number(&self.unit_price)?,
-            expiry_slot: number(&self.expiry_slot)?,
-            payee_owner_root: self.payee_owner_root.0,
-            payer_refund_owner_root: self.payer_refund_owner_root.0,
-        };
-        let amount = number(&self.amount)?;
-        if self.version != 1
-            || t.max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
-            || amount == 0
-            || t.max_ticks.checked_mul(t.unit_price) != Some(amount)
-            || self.payword_vk.0 != sbf_key_digest()
-        {
-            return Err("wrong channel parameters or deployment key".into());
-        }
-        let note = t.channel_note(
-            self.asset.0,
-            amount,
-            &self.channel_secret.0,
-            self.channel_salt.0,
-        );
-        if note.preimage() != self.note_preimage.0
-            || note.commitment() != expected.0
-            || self.commitment.0 != expected.0
-        {
-            return Err("request differs from wallet reservation".into());
-        }
-        Ok(t)
     }
 }
 
