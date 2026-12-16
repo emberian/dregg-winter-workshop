@@ -136,6 +136,46 @@ evaluations, and the factored ordinary graph matched a direct independent
 evaluation. Kimi's review prompted the graph version check and explicit
 top-level gas residual. GLM returned no report.
 
+## Two-tree control and the 5M budget
+
+The native-only `--two-trees` experiment uses the same Exit2 gates and
+request, with a distinct transcript tag. It folds five variables first,
+reduces the domain by one bit, folds four more and terminates with six.
+The pinned constructor accepted the same 104-bit PCS target with zero
+grinding. Native proof generation, separate verification and all 29
+receiver controls passed.
+
+| Synthetic native proof | Funded layout 4/3/3/5 | Candidate 5/4/6 |
+|---|---:|---:|
+| Proof bytes before EVM conversion | 53,492 | 46,194 |
+| Queries | 67 | 45 |
+| Base symbols | 432 | 864 |
+| Extension symbols | 320 | 288 |
+| Terminal coefficients | 32 | 64 |
+| Native proving, one run | 1.19 s | 1.00 s |
+| Native verification, one run | 9.19 ms | 8.62 ms |
+
+The two-tree packet plus 168-byte request cost 1,870,260 gas to send
+to an empty account. Its ordinary intrinsic charge was 760,704 gas.
+A paying verifier would need a new ring advice schedule, the two-tree
+transcript, wider base folding and a larger terminal polynomial.
+Calldata alone cannot establish the total. The host result justifies
+testing the wider fold against the savings in authentication.
+
+I also screened 1,280 raw WHIR geometries across packed and unpacked
+tables, log inverse rates 2–9, first folds 2–6, domain reductions 1
+through the first fold width, and later folds 2–5. Putting one bit per
+base field element would let the verifier ask a direct field question
+but expands the initial table by 64 at equal rate. For rate 8 and
+the current 4/3 fold settings the raw configuration changes from
+27/22/18 queries to 27/22/18/16/14. This still needs a bitness
+check. One potential check is to authenticate both W(r) and W(r²)
+for a fresh random point r and require W(r)² = W(r²), squaring
+coordinates individually. In characteristic two this tests whether
+all the coefficients of the multilinear polynomial are binary. The
+protocol must commit before sampling r and account for both claims
+and their disclosure. This is a proposal only.
+
 ## Remaining work
 
 The 5M target requires another 2.85M gas of savings. In the second
@@ -166,6 +206,12 @@ Run from the workshop root.
 
 ```sh
 DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1 python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --settle
+```
+
+To run the separate native schedule and data-only control.
+
+```sh
+python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --two-trees --meter
 ```
 
 The optional `--out` takes a new directory for local test artifacts.
