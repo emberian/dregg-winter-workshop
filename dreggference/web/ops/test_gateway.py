@@ -5,7 +5,7 @@ from unittest import TestCase, main
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from gateway import CHUNK, Handler, MAX_BODY
+from gateway import CHUNK, Handler, MAX_BODY, LAB, UPSTREAM, upstream
 
 
 class Response(BytesIO):
@@ -25,6 +25,13 @@ class Response(BytesIO):
 
 
 class GatewayTest(TestCase):
+    def test_public_exercises(self):
+        for route in ("catalog", "market/run", "projection/run", "tab/run"):
+            self.assertEqual(upstream("/v1/lab/" + route + "?v=1"), LAB)
+        for path in ("/v1/lab/naming/register", "/v1/status", "/v1/sync", "/v1/lab/lair/step",
+                     "/v1/lab/tab/run-extra", "/v1/swap?next=/v1/lab/market/run"):
+            self.assertEqual(upstream(path), UPSTREAM)
+
     def setUp(self):
         upstream = patch("gateway.urllib.request.urlopen")
         self.open = upstream.start()
