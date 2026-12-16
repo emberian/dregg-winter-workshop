@@ -2,6 +2,7 @@
 mod chunk_relation;
 mod fragments;
 mod gate;
+mod joint;
 mod plan;
 mod proof;
 mod reuse;
@@ -86,6 +87,9 @@ fn load(path: &str) -> Result<Vec<u8>, &'static str> {
 
 fn main() -> Result<(), &'static str> {
     let args: Vec<_> = env::args().collect();
+    if args.get(1).is_some_and(|op| op == "joint") {
+        return joint::dispatch(&args[2..]);
+    }
     // Hash oracle for the offline Python Origin.bank_proof differential.
     if args.get(1).map(String::as_str) == Some("keccak") {
         use sha3::{Digest, Keccak256};

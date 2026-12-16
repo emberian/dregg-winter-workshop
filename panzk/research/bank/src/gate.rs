@@ -70,6 +70,11 @@ pub(crate) fn record(v: &Value, p: &Value) -> Vec<u8> {
 }
 
 pub fn accept(v: &Value, p: &Value, child: &[u8]) {
+    println!("{}", answer(v, p, child));
+}
+
+// Buffer both answers before publishing any result of a joint check.
+pub(crate) fn answer(v: &Value, p: &Value, child: &[u8]) -> Value {
     assert_eq!(bank(v, child), fixed(&p["bank"]));
     let mut leaves = vec![];
     let mut records = vec![];
@@ -92,8 +97,5 @@ pub fn accept(v: &Value, p: &Value, child: &[u8]) {
             .map(|x| k(&[b"DRGSPV02/EVM/NODE/v1", &x[0], &x[1]]))
             .collect();
     }
-    println!(
-        "{}",
-        serde_json::json!({"root":hex::encode(leaves[0]),"records":records})
-    );
+    serde_json::json!({"root":hex::encode(leaves[0]),"records":records})
 }

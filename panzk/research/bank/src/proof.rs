@@ -180,6 +180,7 @@ pub fn execute_ports(
     let circuit = circuit();
     // Memory policy belongs to the caller, never the receipt.
     let limit = match mode {
+        "joint" => 8192,
         "wide" => 1024,
         "joined" | "packed" => 2048,
         "single" | "columns" | "fragment" => 4096,
@@ -210,7 +211,7 @@ pub fn execute_ports(
         // order topological. Cluster equal holes in the public bit mask so
         // entire 64-lane words can be pinned with a single descriptor.
         let mut physical: Vec<_> = (0..lanes).collect();
-        if matches!(mode, "columns" | "fragment") {
+        if matches!(mode, "columns" | "fragment" | "joint") {
             let mut order: Vec<_> = (0..calls.len()).collect();
             order.sort_by_cached_key(|&i| {
                 calls[i]
@@ -233,7 +234,7 @@ pub fn execute_ports(
             vec![]
         };
         let mut links = 0;
-        let packed = matches!(mode, "packed" | "columns" | "fragment");
+        let packed = matches!(mode, "packed" | "columns" | "fragment" | "joint");
         // Transpose public input constants into the slab's native lane order.
         // A hole in the mask belongs to a copy, never silently assert zero.
         let mut pins = if packed {
@@ -315,7 +316,7 @@ pub fn execute_ports(
         for (word, (mut mask, value)) in transpose(&pins).into_iter().enumerate() {
             if mask == u64::MAX {
                 wiring.fix_word(64 * word, value, 64);
-            } else if matches!(mode, "columns" | "fragment") {
+            } else if matches!(mode, "columns" | "fragment" | "joint") {
                 while mask != 0 {
                     let j = mask.trailing_zeros() as usize;
                     let n = (mask >> j).trailing_ones() as usize;
