@@ -61,6 +61,15 @@ Actions run exclusively in the installed app. The signed Solana evidence
 decoder checks transaction bindings and replays proofs before importing.
 See `scripts/build-code-index.mjs --check` and `scripts/evidence-check.mjs`.
 
+## Local Ethereum wallet exercise
+
+The [Pool5 wallet experiment](../../docs/notes/pool5-wallet.md) exercises
+the current S03 prover and the ordinary delivery router on loopback Osaka.
+It adds a second note selector, partial withdrawals with encrypted change,
+and an optional Ethereum receiving code for delivery without public routing
+hints. Older readers cannot recover that format. Use synthetic accounts.
+The public deployment description below is separate.
+
 ## Application routes
 
 Use the network selector to switch between Solana Devnet and Ethereum Sepolia.

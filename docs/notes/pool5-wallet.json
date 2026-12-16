@@ -1,0 +1,127 @@
+{
+  "profile": "S03 rate 8, loopback Osaka Anvil, Chrome virtual credentials",
+  "chainId": 31337,
+  "unitWei": 100000000000000,
+  "comparison": {
+    "sameSnapshot": true,
+    "separate": [
+      {
+        "action": "Withdraw",
+        "block": 21,
+        "gas": 11067282,
+        "confirmationMs": 7906
+      },
+      {
+        "action": "Withdraw",
+        "block": 22,
+        "gas": 11065044,
+        "confirmationMs": 7411
+      }
+    ],
+    "combined": {
+      "action": "Withdraw",
+      "block": 21,
+      "gas": 11067310,
+      "confirmationMs": 8005
+    },
+    "split": 22132326,
+    "joined": 11067310,
+    "saved": 11065016
+  },
+  "continuingHistory": [
+    {
+      "action": "Deposit",
+      "block": 15,
+      "gas": 154486,
+      "confirmationMs": 752
+    },
+    {
+      "action": "Send",
+      "block": 16,
+      "gas": 11298991,
+      "confirmationMs": 5871
+    },
+    {
+      "action": "Publish root",
+      "block": 17,
+      "gas": 69435,
+      "confirmationMs": 156
+    },
+    {
+      "action": "Deposit",
+      "block": 18,
+      "gas": 88262,
+      "confirmationMs": 726
+    },
+    {
+      "action": "Send",
+      "block": 21,
+      "gas": 11262205,
+      "confirmationMs": 7392
+    },
+    {
+      "action": "Publish root",
+      "block": 22,
+      "gas": 71605,
+      "confirmationMs": 225
+    },
+    {
+      "action": "Send",
+      "block": 23,
+      "gas": 11246219,
+      "confirmationMs": 7997
+    },
+    {
+      "action": "Publish root",
+      "block": 24,
+      "gas": 78079,
+      "confirmationMs": 138
+    },
+    {
+      "action": "Withdraw",
+      "block": 25,
+      "gas": 11280227,
+      "confirmationMs": 8469
+    },
+    {
+      "action": "Publish root",
+      "block": 26,
+      "gas": 78079,
+      "confirmationMs": 297
+    },
+    {
+      "action": "Withdraw",
+      "block": 27,
+      "gas": 11065755,
+      "confirmationMs": 12097
+    },
+    {
+      "action": "Withdraw",
+      "block": 28,
+      "gas": 11056910,
+      "confirmationMs": 7579
+    }
+  ],
+  "continuingGasIncludingDeposits": 67750253,
+  "continuingGasAfterDeposits": 67507505,
+  "scanSingleThreadNodeMs": {
+    "foreignMemos": 64,
+    "runs": [
+      {
+        "standardMs": 1.0380839999999694,
+        "scanMs": 41.23154199999993
+      },
+      {
+        "standardMs": 0.7307499999999436,
+        "scanMs": 34.97037499999999
+      },
+      {
+        "standardMs": 0.6837500000000318,
+        "scanMs": 33.252207999999996
+      }
+    ],
+    "initial": 50.53970800000002,
+    "repeat": 16.304624999999987,
+    "afterLock": 49.419165999999905
+  }
+}
