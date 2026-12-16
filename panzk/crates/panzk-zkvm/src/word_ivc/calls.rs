@@ -202,19 +202,32 @@ impl<'a> CallRelation<'a> {
     /// Fix a verifier-supplied prefix of the initial Arena in the key.
     /// For example, bind the term DAG and leave the proof steps as advice.
     pub fn bind_prefix(mut self, cells: &[[u64; 2]]) -> Result<Self, StepError> {
-        let indices = self.arena.initial_words();
-        if cells.len() > indices.len() / 2 {
-            return Err(StepError::BadStatement("prefix exceeds initial Arena"));
-        }
-        if self.system.num_rows() + 2 * cells.len() > 2048 {
+        self.arena.bind_prefix(&mut self.system, cells)?;
+        Ok(self)
+    }
+
+    /// Every transition under this key must return Ok, even when a
+    /// subsequent invocation ignores its predecessor's status.
+    pub fn require_success(mut self) -> Result<Self, StepError> {
+        if self.system.num_rows() >= 2048 {
             return Err(TOO_LARGE);
         }
-        let z = L::zero();
-        for (idx, &value) in indices.zip(cells.iter().flatten()) {
-            self.system
-                .push_lin(&z, &z, &L::word(idx).xor_with(&L::from_const(value)));
-        }
+        let status = self.ports().output[2];
+        self.system
+            .push_lin(&L::zero(), &L::zero(), &L::word(status));
         Ok(self)
+    }
+
+    /// Bind every initial cell in the registration and require success.
+    /// Each call uses the same immutable input image.
+    pub fn fixed(
+        program: &'a SemVmProgram,
+        tree: &CallTree,
+        cells: &[[u64; 2]],
+    ) -> Result<Self, StepError> {
+        Self::compile_read_only(program, tree, cells.len())?
+            .bind_prefix(cells)?
+            .require_success()
     }
 
     pub fn system(&self) -> &WordSystem {
@@ -506,6 +519,12 @@ mod tests {
         let row = compare(&program, &calls, 2, 10, 48, &arena);
         assert_eq!(row[calls.ports().output[2]], SemOutcome::Ok as u64);
         // The only link of arg1 into the loop is its carry word.
+        let pairs: Vec<_> = arena.chunks_exact(2).map(|c| [c[0], c[1]]).collect();
+        let fixed = CallRelation::fixed(&program, &tree, &pairs).unwrap();
+        assert!(fixed.system().eval_check(&row));
+        let mut other = arena;
+        other[7] ^= 1;
+        assert!(fixed.witness_read_only(2, 10, 48, &other).is_err());
         let mut bad = row.clone();
         bad[calls.frames[0].region.arg1_word] ^= 1;
         recompute_root(&calls, &mut bad);
@@ -556,6 +575,12 @@ mod tests {
         let mut bad = compare(&program, &calls, meta, 3, 40, &arena);
         let status = calls.ports().output[2];
         assert_eq!(bad[status], SemOutcome::Trap as u64);
+        let successful = CallRelation::compile_read_only(&program, &tree, 5)
+            .unwrap()
+            .require_success()
+            .unwrap();
+        assert!(successful.system().eval_check(&row));
+        assert!(!successful.system().eval_check(&bad));
         bad[status] = SemOutcome::Ok as u64;
         assert!(!calls.system.eval_check(&bad));
         // Asking for a different rule violates the enabled target link.
@@ -573,7 +598,7 @@ mod tests {
     #[ignore = "two full Sheetpan proofs"]
     fn recursive_call_receipt() {
         let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
-        let calls = CallRelation::compile(&program, &dispatch(3)).unwrap();
+        let calls = CallRelation::fixed(&program, &dispatch(3), &[]).unwrap();
         let key = calls.transition().unwrap();
         let initial = [0, 101, 2, 50];
         let run = |[_, a, b, fuel]: [u64; 4]| {

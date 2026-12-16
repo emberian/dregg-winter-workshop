@@ -11,10 +11,12 @@ chooses the program, call tree and Arena size before constructing the key.
 The four inputs are `[entry, arg0, arg1, fuel_in]`. The four outputs are
 `[entry, ret0, status, fuel_out]`. A successor under the same key takes
 the previous return and status as arguments and spends the remaining fuel.
-A receiver requiring success should demand status zero. The relation
-also describes traps and fuel exhaustion. An application that must reject
-any failed intermediate invocation needs a success condition on every
-step.
+The default relation also describes traps and fuel exhaustion.
+Checking the last status alone can miss an earlier failure. Register
+`require_success()` to constrain the root invocation to status zero on
+**every** recursive step. This leaves internal exception handling to the
+program. `CallRelation::fixed(program, tree, cells)` adds this condition
+and pins every initial cell. It rejects changes even to an unread suffix.
 
 Each `CallTree` node lists exactly one child slot per call in program
 order. A missing child forces that call off. A supplied child can be
@@ -74,3 +76,9 @@ The focused tests live under `word_ivc::calls::tests`. The ignored
 `recursive_call_receipt` test produces two receipts for the dispatch
 book, drops the predecessor bytes, rebuilds the key, checks the second
 receipt alone and rejects changes to each expected output word.
+
+The success-constrained run spent fuel 50 → 45 → 42. The two separate
+SSP1 receipts measured 524,704 and 525,624 bytes. The dispatch book has
+no heap. The fixed-heap control uses the outlined branch book with four
+cells. These tests exercise distinct properties. Neither establishes
+persistent writable memory across calls.
