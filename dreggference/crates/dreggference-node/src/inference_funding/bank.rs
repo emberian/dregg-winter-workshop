@@ -159,8 +159,9 @@ pub fn with_terms(
     )
     .unwrap();
     let terms = agreed.unwrap_or(*channel.terms());
+    let amount = terms.max_ticks.checked_mul(terms.unit_price).unwrap();
     let leaf = terms
-        .channel_note(pool.asset, 10, &[7; 32], [8; 24])
+        .channel_note(pool.asset, amount, &[7; 32], [8; 24])
         .commitment();
     let nf = pool5_nullifier(&terms.channel_key(&[7; 32]), &leaf, 1, &scope);
     let keys = [
@@ -180,8 +181,8 @@ pub fn with_terms(
     Pool5AssetVault {
         pool_id,
         asset_mint: pool.asset,
-        liability: 10,
-        total_inflow: 11,
+        liability: amount,
+        total_inflow: amount.checked_add(1).unwrap(),
         total_outflow: 1,
         decimals: 0,
         bump: vault_bump,
@@ -189,7 +190,7 @@ pub fn with_terms(
     }
     .pack(&mut data)
     .unwrap();
-    let account = |bytes: &[u8]| json!({"owner":program.to_string(),"lamports":110,"executable":false,"data":[STANDARD.encode(bytes),"base64"]});
+    let account = |bytes: &[u8]| json!({"owner":program.to_string(),"lamports":amount.checked_add(100).unwrap(),"executable":false,"data":[STANDARD.encode(bytes),"base64"]});
     let good =
         json!({"context":{"slot":20},"value":[account(state.as_bytes()),account(&data),null]});
 
