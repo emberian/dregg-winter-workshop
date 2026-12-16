@@ -25,6 +25,7 @@ pub mod pq_tab;
 pub mod preflight;
 pub mod provider_market;
 pub mod root_refresh;
+pub mod recovery_shards;
 pub mod service_bill;
 pub mod service_watch;
 pub mod scan_slash;
