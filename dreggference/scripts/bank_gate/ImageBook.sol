@@ -25,7 +25,7 @@ contract ImageBook {
     {
         return sha256(abi.encodePacked("DRGIMG01", sha256(head[8:]), sha256(middle), sha256(tail)));
     }
-    mapping(bytes32 => bytes32) private subtrees;
+    mapping(bytes32 => bytes32) internal subtrees;
     // A later lamport credit changes only the first eight bytes.
     // Cache the verified sibling chain from chunk zero through the root.
     mapping(bytes32 => bytes32[]) private paths;
@@ -37,7 +37,7 @@ contract ImageBook {
         xof = IImageXof(engine);
     }
 
-    function id(uint32 start, uint8 width, bytes32 hash) private pure returns (bytes32) {
+    function id(uint32 start, uint8 width, bytes32 hash) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(start, width, hash));
     }
 
