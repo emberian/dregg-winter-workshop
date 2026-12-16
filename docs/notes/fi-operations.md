@@ -164,3 +164,33 @@ limits the operator to one unresolved token. Enabling it needs
 `early_ticks: 4` in both the operator configuration and the buyer's pinned
 service terms. It does not shorten the time to safe payment. Default
 configuration, larger orders and refunds retain their existing waits.
+
+## Early admission on Sepolia
+
+The December 16 deployment enables `early_ticks: 4` on the ETH worker
+and in the buyer's [pinned offer](../../dreggference/web/src/flows/eth-service-pins.json).
+[One paid token](https://fi-demo.dregg.pro/#buy/ethereum) is selected
+initially. Orders of 2–64 tokens and all refunds retain the safe-head rule.
+Pinning the worker, escrow and fee does not reserve capacity.
+
+In the second run the [four-tick deposit](https://sepolia.etherscan.io/tx/0x910581d7aa5469d48c272197332280c18254404fa85932dd6a16125ee2a92b41)
+was included at Sepolia block 12,347,729. The control connection opened
+before safe confirmation, and the compute connection opened 11.25 seconds
+after the block timestamp. At a read during computation the RPC safe head
+was still at 12,347,675. Chrome checked 96 encrypted projections and
+reopened the result after reload. The first check after completion showed
+zero groups collected, as expected for provisional funding.
+
+The [worker claim](https://sepolia.etherscan.io/tx/0x3d5cda18334c1dd1f5df5d55dfe5a3aec9d308c831091b64f4171c661e48e383)
+landed at 12,347,761 after the safe head covered the deposit. It paid all
+four ticks. Deposit and claim each took the same gas as the earlier run.
+The worker paid 5,868,743,660,320 wei to earn 4,000,000,000,000 wei.
+Local test instrumentation used a separate signer and the public worker
+as in the first run. These times compare two observations. The total delay
+depends on block timing, not only on the change of policy.
+
+The worker releases the GPU after execution. Solana can use it while ETH
+settlement is pending. The operator defers new ETH admissions until the
+previous payment resolves. See [overlapping collections](eth-queue.md)
+for the offline follow-up and [early recovery](eth-operator.md#optional-early-computation)
+for displaced deposits.
