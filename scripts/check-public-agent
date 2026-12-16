@@ -29,3 +29,4 @@ export PUBLIC_AGENT_FIXTURES="$dest/evidence"
 "${runner[@]}" python3 -B -m unittest discover -s "$src" -v
 "${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 "$src/Agent.lean"
 "${runner[@]}" python3 -B "$src/experiment.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/run"
+"${runner[@]}" python3 -B "$src/late.py" "$PUBLIC_AGENT_FIXTURES" --cert "$PUBLIC_AGENT_CERT" --save "$dest/delayed"

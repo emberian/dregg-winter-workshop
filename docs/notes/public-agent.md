@@ -124,9 +124,9 @@ A direct reader pins each source bank and checks only the contiguous
 successors needed for a later release. It can read the expiry questions
 while credit evidence is unavailable. It proves the answer is derivable
 and due. Proof of actual publication is a different request and needs a
-pinned head and inclusion witness. The ordered agent itself pauses before
-a slot whose due answers cannot be verified. Retry with the missing
-evidence advances it without skipping that slot.
+pinned head and inclusion witness. The synchronous observer pauses before a slot whose due answers cannot
+be verified. The delayed observer below can keep following the clock
+and answering independent questions.
 
 | Requested IDs | Additional release headers | Public B | Omitted B |
 |---|---|---:|---:|
@@ -139,6 +139,78 @@ These direct packet totals include one registration and any needed
 gzip release suffix. The 3,758-byte receiver policy is separate. The
 sender does not choose the requested indices or select the trusted
 policy. All direct responses matched full replay.
+
+## What survives a missing bank packet?
+
+The [delayed observer](../../panzk/research/public_agent/watch.py) accepts
+a signed clock update independently of the evidence for its bank. At a
+source slot it records the exact slot, BlockId and bank hash. Anyone can
+later supply a matching certified observation. A later credit or an
+otherwise valid answer from another fork cannot clear the wait.
+
+Two outputs have different jobs. `available` contains newly answerable
+questions. `committed` is an ordered list of IDs whose history entries
+are now contiguous. A consumer should send replies from `available` only.
+An ID may appear in both outputs in one step. Each answer's `released`
+field is the scheduled eligibility slot. The response's `slot` field
+records how far the observer had advanced when the data became available.
+A delayed observation does not claim earlier publication.
+
+The [handoff](../../panzk/research/public_agent/late.py) withheld the slot-10
+credit packet. After verifying the slot-12 bank, it released IDs 4–9.
+The next signed header made IDs 11–14 available without further bank data.
+The history prefix still had zero entries because question zero was
+unanswered. A separate reader replayed through slot 13 using only expiry
+evidence and independently authenticated that waiting checkpoint.
+Another process with no old headers, expiry packet, reply archive or
+database then completed the work using only the waiting checkpoint, its
+separately trusted pin, the deployment and request policy, the two
+verifier executables and the late proof packet.
+
+| Measured object | Bytes |
+|---|---:|
+| Slot-13 waiting checkpoint | 1219 |
+| Separate binary digest | 32 |
+| Late proof and manifest | 353718 |
+| Alternative public credit packet | 8460 |
+| Deployment registration, common to either route | 3118 |
+| Reader anchor and orders | 3758 |
+| Completed ordered checkpoint | 1353 |
+| Fifteen archived reply bodies | 2854 |
+| SQLite database including replies | 20480 |
+
+Exactly five new replies appeared when the credit arrived. All fifteen
+entries joined the ordered prefix. The resulting bytes matched on-time
+replay under both packet formats. All ten legal total orders of the two
+bank resolutions and the eleven clock updates reached the same completed
+state. The checks also compared partial states at every equal clock and
+set of resolved banks. This is a finite subscription. The checkpoint
+retains projections beyond a gap and a bank commitment per unresolved
+source. Longer schedules need a bound on outstanding work or a separate
+authenticated archive. If the packet never arrives, those dependent
+answers and the completed ordered history remain unavailable.
+
+With `--db`, the checker stores public replies by request ID in the same
+transaction as the head. Exact retries return no new replies. An operator
+can recover missed notifications by reading the archive against the
+pinned head. Recovery reconstructs the ordered frontier and checks the
+remaining replies against the staged records. These 15 reply bodies are
+additional storage. The standalone path does not need them to advance.
+Neither path guarantees network delivery or payment exactly once.
+
+The delayed Lean model proves monotone readiness, partition of newly
+eligible answers across transitions, no second logical emission, commuting
+bank admissions and equality of an early answer with its eventual ordered
+entry. It assumes the same certified inputs and a stable observation
+policy. The proof does not derive ledger validity, packet availability
+or SQLite atomicity from Lean.
+
+Two reviewer leads were tested directly. A rival proposal returns conflict,
+while retry requires the identical predecessor and successor. No losing
+candidate was exported. A stale but genuine snapshot could previously
+be closed even when a newer database head had an unresolved bank. Store
+inspection and closure now require the exact head. A standalone historical
+projection is labeled with its own slot and makes no freshness claim.
 
 ## Reproduce
 
@@ -191,6 +263,30 @@ an interrupted write, lost acknowledgement, changed pending output,
 stale pin, stale opening and altered archive. GLM and Kimi review led to
 reopening every proposed state before publication, a poisoned witness
 renewal test, clean refusal of oversized inputs, explicit slot contiguity
-and archive opening issuance. Missing evidence still stalls ordered
-execution. No arrangement of hashes guarantees that somebody will
+and archive opening issuance. Missing evidence still stalls the ordered
+answer prefix. No arrangement of hashes guarantees that somebody will
 retain data or supply the next step.
+
+## Check a delayed handoff
+
+The same runner writes the delayed experiment in `delayed/`. From
+the repository root, with the same PA, E and receiver-owned cert as above,
+reconstruct the waiting state without any credit evidence.
+
+    D=/tmp/watch-run/delayed
+    python3 -B "$PA/watch.py" audit --slot 13 --resolved 12 --before "$D/new-reader/waiting" --evidence "$D/expiry-evidence" --trusted "$E/proof/trusted"
+
+The expected pin for this fixed run is
+`5c0b99db3c004e4a7b7bb347d149da7a68f3175b44ac3c8b65689ce24a4718ce`.
+The replacement can now finish from its own directory with only the
+late packet. Choose a fresh output path.
+
+    W="$D/new-reader"
+    PIN=5c0b99db3c004e4a7b7bb347d149da7a68f3175b44ac3c8b65689ce24a4718ce
+    python3 -B "$W/panzk/research/public_agent/watch.py" resolve --slot 10 --before "$W/waiting" --pin "$PIN" --trusted "$W/trusted" --cert "$W/cert" --policy omitted --evidence "$W/credit-evidence" --out "$W/independent"
+
+`ordered_pin` agrees with the earlier slot-13 synchronous checkpoint.
+The outer delivery pin is distinct because it also covers pending state
+and a separate protocol scope. The runner tests lost replies, retry,
+rival clock progress and corrupt archives. Supplying an invalid source
+never yields a partial batch. A single bank is the unit of admission.
