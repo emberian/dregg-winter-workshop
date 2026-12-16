@@ -332,10 +332,7 @@ impl<'a> Service<'a> {
         stream.write_all(&lease.nonce[..])?;
         let mut client = DpwPackedGpuClient::from_stream_pinned(stream, ed, cfg)?;
         client.load_dsketch(&sketch.dir.join("packed"), &sketch.key)?;
-        for (i, w) in model.trunk_only_weights().iter().enumerate() {
-            client.register_manifest_index(&w.name, i as u32);
-            client.register_cached_ptq1(w, i as u32, &sketch.dir)?;
-        }
+        client.register_cached_ptq1_batch(&model.trunk_only_weights(), 0, &sketch.dir, 16)?;
         if client.stats().dsketch_hits != PROJECTIONS {
             return Err("incomplete private registration".into());
         }

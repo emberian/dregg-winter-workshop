@@ -1804,6 +1804,16 @@ impl DpwPackedGpuClient {
         &mut self, name: &str, k: usize, n: usize, layer_id: u64, scale_mode: ScaleQuantMode,
         w_digest: Digest, local_scales_hash: [u8; 32],
     ) -> Result<RegisteredPackedGpuSummary, InferenceError> {
+        let mut summary = self.send_group(name, k, n, layer_id, scale_mode, w_digest, local_scales_hash)?;
+        self.receive_group(name, &mut summary)?;
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_group(
+        &mut self, name: &str, k: usize, n: usize, layer_id: u64, scale_mode: ScaleQuantMode,
+        w_digest: Digest, local_scales_hash: [u8; 32],
+    ) -> Result<RegisteredPackedGpuSummary, InferenceError> {
         let (sm, sb) = scale_mode_to_wire(scale_mode)?;
         let canonical_manifest_idx = u32::try_from(layer_id).map_err(|_| {
             client_err(format!(
@@ -1841,6 +1851,22 @@ impl DpwPackedGpuClient {
         payload.extend_from_slice(&w_digest);
 
         self.write_frame_checked(DPW_MSG_REGISTER_PACKED_GROUP, &payload)?;
+        Ok(RegisteredPackedGpuSummary {
+            gid,
+            layer_id,
+            scale_mode,
+            w_digest,
+            col_scales_sha256: local_scales_hash,
+            group_manifest_root,
+            remote_setup_ms: 0.0,
+        })
+    }
+
+    fn receive_group(
+        &mut self,
+        name: &str,
+        summary: &mut RegisteredPackedGpuSummary,
+    ) -> Result<(), InferenceError> {
         let (rtype, reply) = self.read_frame_checked(DPW_MAX_CTRL_FRAME_BYTES)?;
         if rtype == DPW_MSG_ERROR {
             return Err(client_err(format!(
@@ -1854,21 +1880,14 @@ impl DpwPackedGpuClient {
         let mut off = 0usize;
         let remote_setup_ms = read_f64_le(&reply, &mut off)?;
         let remote_scales_hash = read_arr::<32>(&reply, &mut off)?;
-        if remote_scales_hash != local_scales_hash {
+        if remote_scales_hash != summary.col_scales_sha256 {
             return Err(client_err(format!(
                 "DPW1 REGISTER_PACKED_GROUP {name}: per-column col_scales SHA-256 mismatch"
             )));
         }
 
-        Ok(RegisteredPackedGpuSummary {
-            gid,
-            layer_id,
-            scale_mode,
-            w_digest,
-            col_scales_sha256: local_scales_hash,
-            group_manifest_root,
-            remote_setup_ms,
-        })
+        summary.remote_setup_ms = remote_setup_ms;
+        Ok(())
     }
 
     /// Pre-stage ONE shared `KskUpload` across all hosted `PTQ1_0` matrices on the GPU worker via
