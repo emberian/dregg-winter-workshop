@@ -174,7 +174,7 @@ pub fn prove(
     prove_rows(gates, r, masks, round)
 }
 
-fn prove_rows(
+pub(crate) fn prove_rows(
     gates: &[[u64; 3]],
     r: &[F],
     masks: &[F],

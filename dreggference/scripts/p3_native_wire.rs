@@ -54,7 +54,7 @@ struct Stencil {
     hi: Vec<(usize, F)>,
 }
 
-struct Terms {
+pub(crate) struct Terms {
     constant: F,
     terms: Vec<Stencil>,
 }
@@ -153,15 +153,26 @@ fn shift(bits: &Low, tag: u8, n: u8) -> Low {
 }
 
 fn ordinary(plan: &Plan, public: &[u64], u: &[F], gamma: F) -> Terms {
+    affine(u, gamma, |emit| {
+        plan.forms(public, |word, j, b, items| {
+            if word >= 49152 {
+                emit(word, j, b, items);
+            }
+        })
+    })
+}
+
+pub(crate) fn affine(
+    u: &[F],
+    gamma: F,
+    visit: impl FnOnce(&mut dyn FnMut(usize, usize, u64, &[super::p3_native_trace::Term])),
+) -> Terms {
     let bits: Low = eq(&u[..6]).try_into().unwrap();
     let high = eq(&u[6..]);
     let scale = [I, gamma, gamma * gamma];
     let mut classes = [usize::MAX; 6 * 64];
     let mut out = Terms::new();
-    plan.forms(public, |word, j, b, items| {
-        if word < 49152 {
-            return;
-        }
+    visit(&mut |word, j, b, items| {
         let wt = high[word] * scale[j];
         out.constant += wt * select(&bits, b);
         for term in items {
@@ -178,14 +189,14 @@ fn ordinary(plan: &Plan, public: &[u64], u: &[F], gamma: F) -> Terms {
 // Each m_i is sent as c0,c2,…,cd. Its coefficient on X is the sum of
 // c2,…,cd. The product over coordinates *after* i follows the low-bit
 // first round order. The masks are plain Poly192 limbs, not powers of X.
-fn masks(u: &[F], gamma: F, eta: F) -> Terms {
-    let mut weights = [Z; 71];
+pub(crate) fn mask_terms(u: &[F], gamma: F, eta: F, mask_at: usize) -> Terms {
+    let mut weights = vec![Z; 5 + 3 * u.len()];
     let delta = u[0] * (I + u[0]);
     weights[0] = delta;
     weights[1] = delta * gamma;
     weights[2] = weights[1] * gamma;
     let mut suffix = eta;
-    for i in (0..22).rev() {
+    for i in (0..u.len()).rev() {
         let p = if i == 0 { 3 } else { 8 + 3 * (i - 1) };
         weights[p] = suffix;
         let mut x = u[i];
@@ -203,7 +214,7 @@ fn masks(u: &[F], gamma: F, eta: F) -> Terms {
             F::new(x)
         }));
         for (i, &w) in weights.iter().enumerate() {
-            out.terms[slot].hi.push((MASK_AT + 4 * i + j, w));
+            out.terms[slot].hi.push((mask_at + 4 * i + j, w));
         }
     }
     out
@@ -213,7 +224,7 @@ fn parts(plan: &Plan, public: &[u64], u: &[F], gamma: F, eta: F) -> [Terms; 3] {
     [
         keccak(plan, u, gamma),
         ordinary(plan, public, u, gamma),
-        masks(u, gamma, eta),
+        mask_terms(u, gamma, eta, MASK_AT),
     ]
 }
 
@@ -222,9 +233,13 @@ fn parts(plan: &Plan, public: &[u64], u: &[F], gamma: F, eta: F) -> [Terms; 3] {
 pub fn evaluate(plan: &Plan, public: &[u64], u: &[F], gamma: F, eta: F, v: &[F]) -> (F, F) {
     assert_eq!((u.len(), public.len()), (22, 44));
     assert!(matches!(v.len(), 22 | 23));
-    let hi = eq(&v[6..22]);
-    let lo = eq(&v[..6]);
-    parts(plan, public, u, gamma, eta)
+    terminal(&parts(plan, public, u, gamma, eta), &v[..22])
+}
+
+pub(crate) fn terminal(terms: &[Terms], point: &[F]) -> (F, F) {
+    let hi = eq(&point[6..]);
+    let lo = eq(&point[..6]);
+    terms
         .iter()
         .fold((Z, Z), |(a, b), t| (a + t.constant, b + t.eval(&hi, &lo)))
 }
@@ -265,21 +280,28 @@ pub fn prove(
     u: &[F],
     gamma: F,
     eta: F,
-    mut round: impl FnMut(&[F]) -> F,
+    round: impl FnMut(&[F]) -> F,
 ) -> Result<F, String> {
     if (trace.len(), public.len(), u.len()) != (2 * WORDS, 44, 22) {
         return Err("wire shape".into());
     }
-    let mut stencils: Vec<_> = parts(plan, public, u, gamma, eta)
-        .into_iter()
-        .flat_map(|t| t.terms)
-        .collect();
+    prove_terms(parts(plan, public, u, gamma, eta), trace, round)
+}
+
+pub(crate) fn prove_terms<const N: usize>(
+    terms: [Terms; N],
+    trace: &[u64],
+    mut round: impl FnMut(&[F]) -> F,
+) -> Result<F, String> {
+    let words = trace.len() / 2;
+    assert!(words.is_power_of_two() && words * 2 == trace.len());
+    let mut stencils: Vec<_> = terms.into_iter().flat_map(|t| t.terms).collect();
     let mut projected = vec![[[Z; 64]; 2]; stencils.len()];
     let mut c0 = Z;
     for (s, xy) in stencils.iter().zip(&mut projected) {
         for &(i, w) in &s.hi {
             add(&mut xy[0], trace[i], w);
-            add(&mut xy[1], trace[i + WORDS], w);
+            add(&mut xy[1], trace[i + words], w);
         }
         c0 += dot(&s.lo, &xy[0]);
     }
@@ -303,7 +325,7 @@ pub fn prove(
             fold(&mut y[..n], t);
         }
     }
-    let mut weights = vec![Z; WORDS];
+    let mut weights = vec![Z; words];
     for s in &stencils {
         for &(i, w) in &s.hi {
             weights[i] += s.lo[0] * w;
@@ -318,13 +340,13 @@ pub fn prove(
             .zip(&tab)
             .fold(Z, |v, (b, table)| v + table[b as usize])
     };
-    let mut w = vec![Z; WORDS];
-    for i in 0..WORDS {
+    let mut w = vec![Z; words];
+    for i in 0..words {
         let a = read(trace[i]);
-        w[i] = a + selector * (a + read(trace[i + WORDS]));
+        w[i] = a + selector * (a + read(trace[i + words]));
     }
-    for k in 0..16 {
-        let n = WORDS >> k;
+    for k in 0..words.ilog2() {
+        let n = words >> k;
         let mut msg = [Z; 2];
         message(&weights[..n], &w[..n], &mut msg);
         let t = round(&msg);
