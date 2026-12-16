@@ -27,6 +27,7 @@
 //! data words occupy contiguous offsets `16*p + w` (`w in 0..16`), every multi-block witness or
 //! constant absorb remains strictly contiguous in stream word offsets!
 
+use crate::weight_sink::WeightSink;
 use std::collections::BTreeMap;
 
 use dsig_binfield::poly::{eq_at_index, eq_table};
@@ -216,7 +217,7 @@ impl WitnessSpan {
     }
 
     /// Accumulate this span's `GF2_64` bit weights into `w_table` (`1 << layout.bit_vars()`).
-    pub fn accumulate_weights(&self, layout: &Layout, scale: BinExt, zeta: BinExt, w_table: &mut [BinExt]) {
+    pub fn accumulate_weights(&self, layout: &Layout, scale: BinExt, zeta: BinExt, w_table: &mut (impl WeightSink + ?Sized)) {
         if scale == BinExt::ZERO || self.count == 0 {
             return;
         }
@@ -231,7 +232,7 @@ impl WitnessSpan {
                     let mut zw = z_lane;
                     for w_off in 0..num_words {
                         let bit_base = (lane_w + w_off) << 6;
-                        expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw);
+                        w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
                         zw *= zeta;
                     }
                 }
@@ -240,7 +241,7 @@ impl WitnessSpan {
                     for e in 0..num_exts {
                         for limb in 0..5 {
                             let bit_base = (lane_w + e * 8 + limb) << 6;
-                            expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw);
+                            w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
                             zw *= zeta;
                         }
                     }
@@ -1001,7 +1002,7 @@ impl TranscriptCheckSpec {
         scale: BinExt,
         zeta: BinExt,
         eta: BinExt,
-        w_table: &mut [BinExt],
+        w_table: &mut (impl WeightSink + ?Sized),
     ) {
         if scale == BinExt::ZERO {
             return;
@@ -1018,11 +1019,11 @@ impl TranscriptCheckSpec {
             let mut zw = zp;
             for w in 0..BLOCK_WORDS {
                 let bit_base = (in_base + w) << 6;
-                expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw);
+                w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
                 zw *= zeta;
             }
             let in16_base = (in_base + BLOCK_WORDS) << 6;
-            expand_gf64_frob_weights(&mut w_table[in16_base..in16_base + 64], 0, zp * eta);
+            w_table.expand::<64>(in16_base, |dst| expand_gf64_frob_weights(dst, 0, zp * eta));
 
             if p + 1 < self.t_calls {
                 let out_base = k_start + half_words + p * 32;
@@ -1030,11 +1031,11 @@ impl TranscriptCheckSpec {
                 let mut zw_next = zp_next;
                 for w in 0..BLOCK_WORDS {
                     let bit_base = (out_base + w) << 6;
-                    expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw_next);
+                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw_next));
                     zw_next *= zeta;
                 }
                 let out16_base = (out_base + BLOCK_WORDS) << 6;
-                expand_gf64_frob_weights(&mut w_table[out16_base..out16_base + 64], 0, zp_next * eta);
+                w_table.expand::<64>(out16_base, |dst| expand_gf64_frob_weights(dst, 0, zp_next * eta));
             }
             zp *= z16;
         }
@@ -1060,7 +1061,7 @@ impl TranscriptCheckSpec {
                 let mut zw = scale * z_occ;
                 for w_off in 0..e.word_len {
                     let bit_base = (c_start + e.word_offset + w_off) << 6;
-                    expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw);
+                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
                     zw *= zeta;
                 }
             }
@@ -1472,7 +1473,7 @@ impl SqueezeCheckSpec {
         Ok(())
     }
 
-    pub fn accumulate_weights(&self, layout: &Layout, scale: BinExt, zeta_sqz: BinExt, w_table: &mut [BinExt]) {
+    pub fn accumulate_weights(&self, layout: &Layout, scale: BinExt, zeta_sqz: BinExt, w_table: &mut (impl WeightSink + ?Sized)) {
         if scale == BinExt::ZERO {
             return;
         }
@@ -1488,7 +1489,7 @@ impl SqueezeCheckSpec {
                 let out_base = k_start + half_words + p * 32;
                 for w in 0..r.used_words {
                     let bit_base = (out_base + w) << 6;
-                    expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, z_cur);
+                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, z_cur));
                     z_cur *= zeta_sqz;
                 }
             }
@@ -1507,7 +1508,7 @@ impl SqueezeCheckSpec {
                 let mut zw = z_lane;
                 for limb in 0..sp.elem_words {
                     let bit_base = (w_base + limb) << 6;
-                    expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, zw);
+                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, zw));
                     zw *= zeta_sqz;
                 }
                 z_lane *= z_step;

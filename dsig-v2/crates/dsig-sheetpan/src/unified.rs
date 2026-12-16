@@ -11,6 +11,7 @@
 //! 5. Optional prior coprocessor claims (`prior_claims`) folded directly into the same single
 //!    `bit_vars`-round degree-2 inner sumcheck on the whole committed table.
 
+use crate::weight_sink::WeightSink;
 use dsig_binfield::ext::{mul_add_slice, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -566,6 +567,7 @@ fn fold_prefix_in_place(w: &mut Vec<BinExt>, r: BinExt) {
 /// B=2^j original bits per entry. The difference M0+M1 selects the XOR
 /// mask of the two halves. Group W0 and W0+W1 by these masks before the
 /// field products. At most 256 buckets are needed through the byte round.
+#[cfg(test)]
 fn packed_quadratic_message<const B: usize>(w: &[BinExt], words: &[u64], point: &[BinExt]) -> [BinExt; 2] {
     debug_assert_eq!(B, 1 << point.len());
     let mask = (1u64 << B) - 1;
@@ -614,6 +616,7 @@ fn packed_quadratic_message<const B: usize>(w: &[BinExt], words: &[u64], point: 
 
 /// The first four inner rounds use packed entries of width 1, 2, 4 and 8 bits.
 /// Start dense field folds only once the message table has shrunk 16-fold.
+#[cfg(test)]
 pub(crate) fn prove_quad_bits_par(
     mut w: Vec<BinExt>,
     words: &[u64],
@@ -702,9 +705,17 @@ impl CoProver for UnifiedStepCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
-        let mut weights = vec![BinExt::ZERO; 1 << table.layout.bit_vars()];
-        let mut proof = self.prove_prefix(table, t, &mut weights)?;
-        let (inner, rho, table_val) = prove_quad_bits_par(weights, table.words, LABEL_UNI_INNER, t);
+        assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
+        let mut replay = t.clone();
+        let mut cross = crate::weight_sink::Cross::new(table.words);
+        let mut proof = self.prove_prefix_into(table, t, &mut cross)?;
+        let (rounds, point) = cross.rounds(LABEL_UNI_INNER, t);
+        let mut bound = crate::weight_sink::Bound::new(&point, table.words.len());
+        let replayed = self.prove_prefix_into(table, &mut replay, &mut bound)?;
+        assert_eq!(proof, replayed, "deterministic prefix replay");
+        let (inner, rho, table_val) = crate::weight_sink::finish(
+            bound.weights, table.words, LABEL_UNI_INNER, t, rounds, point,
+        );
         t.absorb_ext(LABEL_UNI_VAL, &[table_val]);
         proof.inner = inner;
         proof.table_val = table_val;
@@ -741,6 +752,11 @@ impl<'a> UnifiedStepCo<'a> {
     /// caller-owned slice. A joint reduction can concatenate these slices.
     pub(crate) fn prove_prefix(
         &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut [BinExt],
+    ) -> Result<UnifiedStepProof, UnifiedError> {
+        self.prove_prefix_into(table, t, w_table)
+    }
+    fn prove_prefix_into(
+        &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut (impl WeightSink + ?Sized),
     ) -> Result<UnifiedStepProof, UnifiedError> {
         let layout = table.layout;
         self.bind_header(layout, t)?;
@@ -836,7 +852,7 @@ impl<'a> UnifiedStepCo<'a> {
 
         // 3a. Prior claims folded directly into `w_table`.
         for (z, _) in self.prior_claims {
-            add_prior_claim(w_table, z, next_a());
+            w_table.add_eq(z, next_a());
         }
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
@@ -870,7 +886,7 @@ impl<'a> UnifiedStepCo<'a> {
                                     let base = seg_bit_start + ((((fl as usize) << reg.word_vars) | (term.word_idx as usize)) << BIT_VARS);
                                     for dst_bit in 0..64 {
                                         if let Some(src_bit) = term.op.src_bit(dst_bit) {
-                                            w_table[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+                                            w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
                                         }
                                     }
                                 }
@@ -881,7 +897,7 @@ impl<'a> UnifiedStepCo<'a> {
                                         let base = seg_bit_start + (((dst_l << reg.word_vars) | (term.word_idx as usize)) << BIT_VARS);
                                         for dst_bit in 0..64 {
                                             if let Some(src_bit) = term.op.src_bit(dst_bit) {
-                                                w_table[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+                                                w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
                                             }
                                         }
                                     }
@@ -898,7 +914,7 @@ impl<'a> UnifiedStepCo<'a> {
                             let base = bc_bit_start + (((bl << bc.word_vars) | (bc.word_idx as usize)) << BIT_VARS);
                             for dst_bit in 0..64 {
                                 if let Some(src_bit) = bc.op.src_bit(dst_bit) {
-                                    w_table[base | src_bit] ^= coeff * eq_r_j[dst_bit];
+                                    w_table.add(base | src_bit, coeff * eq_r_j[dst_bit]);
                                 }
                             }
                         }
@@ -978,7 +994,7 @@ impl<'a> UnifiedStepCo<'a> {
                 for (dst, &coeff) in slot_id.iter().enumerate() {
                     if coeff != BinExt::ZERO {
                         let off = seg_bit_start + (dst << SLOT_BIT_VARS);
-                        expand_binext_frob_weights(&mut w_table[off..off + BINEXT_BITS], 0, coeff);
+                        w_table.expand::<BINEXT_BITS>(off, |dst| expand_binext_frob_weights(dst, 0, coeff));
                     }
                 }
                 if !frob_acc.is_empty() {
@@ -993,7 +1009,7 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                         if coeff != BinExt::ZERO {
                             let off = seg_bit_start + (dst << SLOT_BIT_VARS);
-                            expand_binext_frob_weights(&mut w_table[off..off + BINEXT_BITS], f, coeff);
+                            w_table.expand::<BINEXT_BITS>(off, |dst| expand_binext_frob_weights(dst, f, coeff));
                         }
                     }
                 }
@@ -1013,7 +1029,7 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                         if coeff != BinExt::ZERO {
                             let off = seg_bit_start + (dst << SLOT_BIT_VARS) + ((w as usize) << BIT_VARS);
-                            expand_gf64_frob_weights(&mut w_table[off..off + 64], f, coeff);
+                            w_table.expand::<64>(off, |dst| expand_gf64_frob_weights(dst, f, coeff));
                         }
                     }
                 }
@@ -1033,7 +1049,7 @@ impl<'a> UnifiedStepCo<'a> {
                         }
                         let off = seg_bit_start + (((l << reg.slot_vars) | s) << SLOT_BIT_VARS);
                         for b in BINEXT_BITS..(1usize << SLOT_BIT_VARS) {
-                            w_table[off | b] ^= es * eq_tb[b];
+                            w_table.add(off | b, es * eq_tb[b]);
                         }
                     }
                 }
@@ -1099,7 +1115,7 @@ impl<'a> UnifiedStepCo<'a> {
             if ww != BinExt::ZERO {
                 let base = wi << BIT_VARS;
                 for b in 0..64 {
-                    w_table[base | b] ^= ww * eq_tb[b];
+                    w_table.add(base | b, ww * eq_tb[b]);
                 }
             }
         }
@@ -1108,7 +1124,7 @@ impl<'a> UnifiedStepCo<'a> {
             let coeff = sc_link * beta_f * eq_tr[fi];
             if coeff != BinExt::ZERO {
                 let base = wp << BIT_VARS;
-                expand_gf64_frob_weights(&mut w_table[base..base + 64], 0, coeff);
+                w_table.expand::<64>(base, |dst| expand_gf64_frob_weights(dst, 0, coeff));
             }
         }
 
@@ -1675,6 +1691,7 @@ mod tests {
         let vk_digest = [0x5Au8; 50];
 
         let run = |tbl: Vec<u64>, dyn_val: u64| -> Result<(), ()> {
+            let reference_words = tbl.clone();
             let mut xrng = XofRng::from_seed([77; 32]);
             let mut tp = BinTranscript::new(b"uni-test");
             let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Classical128, b"u", &mut tp).unwrap();
@@ -1682,6 +1699,18 @@ mod tests {
             let prior = sp.take_claims();
             assert_eq!(prior.len(), 2);
             let uni = UnifiedStepCo { spec: &spec, vk_digest, dynamic_values: &[dyn_val], prior_claims: &prior };
+            let bits = Bits { layout: &layout, words: &reference_words };
+            let mut old_t = tp.clone();
+            let mut new_t = tp.clone();
+            let (new, _) = uni.prove(&bits, &mut xrng, &mut new_t).unwrap();
+            let mut weights = vec![BinExt::ZERO; 1 << layout.bit_vars()];
+            let mut old = uni.prove_prefix(&bits, &mut old_t, &mut weights).unwrap();
+            let (rounds, _, value) = prove_quad_bits_par(weights, bits.words, LABEL_UNI_INNER, &mut old_t);
+            old_t.absorb_ext(LABEL_UNI_VAL, &[value]);
+            old.inner = rounds;
+            old.table_val = value;
+            assert_eq!(old,new);
+            assert_eq!(old_t.challenge_ext(),new_t.challenge_ext());
             let u_proof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
             assert_eq!(sp.claims(), 1, "unified coprocessor collapses prior + internal checks to 1 claim!");
             let op = sp.open(&mut tp).unwrap();
