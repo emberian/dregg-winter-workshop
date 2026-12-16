@@ -181,6 +181,9 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {prf, terms, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
+  if (native && rows.delivery) {
+    return (await import("./p3-delivery-wallet.mjs")).runDelivery({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
+  }
   if (native && rows.batch) {
     return (await import("./p3-batch-wallet.mjs")).runBatch({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
   }

@@ -183,6 +183,29 @@ def batch_record(output):
     return {"setup":setup,"phases":[s for s in records if "exit" in s],"result":result}
 
 
+def check_delivery(run, target):
+    check_setup(run["setup"])
+    row=run["receipt"]
+    if (not row["deliverySettled"] or row["invoiceRetained"] or not row["emptyReserves"]
+            or row["memoBytes"]!=6386 or len(row["exits"])!=2
+            or [e["amount"] for e in row["exits"]]!=[150,50]):
+        raise ValueError("incomplete encrypted delivery")
+    wires=[row["transfer"],*[e["wire"] for e in row["exits"]]]
+    for wire in wires:
+        if (not 0<=wire["zeros"]<=wire["bytes"] or
+                not 21000+40*wire["bytes"]-30*wire["zeros"]==wire["floor"]<=wire["gas"]<=2**24):
+            raise ValueError("invalid memo transaction accounting")
+    for e in row["exits"]:
+        if e["wire"]["bytes"]!=e["proofBytes"]+6948:
+            raise ValueError("delivery framing differs")
+    first=row["transfer"]["gas"]+row["publication"]
+    if (row["throughRecipientExit"]!=first+row["exits"][0]["wire"]["gas"]+row["exits"][0]["publication"]
+            or row["throughAllExits"]!=first+sum(e["wire"]["gas"]+e["publication"] for e in row["exits"])):
+        raise ValueError("invalid recovery total")
+    print(f'delivery {row["transfer"]["gas"]:,} gas, recipient exit {row["exits"][0]["wire"]["gas"]:,}, through recipient {row["throughRecipientExit"]:,}, with change {row["throughAllExits"]:,}')
+    return all(w["gas"]<=target for w in wires)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
@@ -213,7 +236,10 @@ def main():
     axis = cli.add_mutually_exclusive_group()
     axis.add_argument("--axis-prover",type=Path,help="warm p3_batch_axis binary")
     axis.add_argument("--axis-deps",type=Path,help="warm native Plonky3 release/deps for the batch prover")
+    cli.add_argument("--delivery",action="store_true",help="Encrypted discovery and withdrawal from public logs without a retained invoice")
     args = cli.parse_args()
+    if args.delivery and (args.rfq or args.batch or args.unfolded or args.export_public):
+        cli.error("--delivery is a standalone folded route")
     if args.batch and (args.unfolded or args.rfq or args.export_public):
         cli.error("--batch is a separate folded wallet exercise")
     if args.batch and not args.archive and not (args.axis_prover or args.axis_deps):
@@ -226,6 +252,9 @@ def main():
         cli.error("--rank-check applies only when building a new wallet")
     if not __debug__:
         cli.error("run with assertions enabled")
+    if args.archive and args.delivery:
+        records=json.loads((ROOT/"docs/notes/p3-delivery.json").read_text())["runs"]
+        return all([check_delivery(r,args.target) for r in records])
     if args.archive and args.batch:
         batch = json.loads((ROOT/"docs/notes/p3-joint.json").read_text())
         runs=batch["runs"]
@@ -305,6 +334,8 @@ def main():
                 exe = work/"prover"
                 compile_prover(args.axis_deps.resolve(), exe)
             flags += ["--batch","--width",str(args.width),"--axis-prover",exe.resolve(strict=True)]
+        if args.delivery:
+            flags.append("--delivery")
         if args.rfq:
             flags.append("--rfq")
         if args.export_public:
@@ -316,6 +347,11 @@ def main():
             if record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
                 raise ValueError("inconsistent batch profile")
             return check_batch(record, args.target)
+        if args.delivery:
+            entries=[json.loads(s) for s in output.splitlines() if s.startswith("{")]
+            (setup,)=(x for x in entries if "directSetup" in x)
+            (receipt,)=(x for x in entries if "deliverySettled" in x)
+            return check_delivery(dict(setup=setup,receipt=receipt),args.target)
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
         (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))
         check_setup(setup)

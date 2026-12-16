@@ -1,0 +1,164 @@
+{
+  "chain": "Local Osaka Anvil 31337",
+  "scope": "DirectP3Lab encrypted delivery and cold recovery",
+  "runs": [
+    {
+      "rate": 5,
+      "setup": {
+        "directSetup": [
+          3971026,
+          1273430,
+          594468,
+          3254074,
+          3228847,
+          286682,
+          4171642,
+          5239921,
+          2488358,
+          3648036,
+          678636
+        ],
+        "gas": 28835120,
+        "program": "0x878179ae7ad82f27e31873966e2e81fbea5d9b0ecd0ed0b00260b34de7c3f6e6",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 18206,
+          "transcript": 5707,
+          "merkle": 2532,
+          "fold": 14856,
+          "constraints": 14735,
+          "pcs": 1099,
+          "regular": 19103,
+          "book": 24002,
+          "ordinary": 11318,
+          "air": 16692,
+          "router": 2961
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "memoMs": 1.375,
+        "proofMs": 1236.7449999451637,
+        "transfer": {
+          "bytes": 76772,
+          "zeros": 610,
+          "floor": 3073580,
+          "gas": 13147234
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 77412,
+              "zeros": 560,
+              "floor": 3100680,
+              "gas": 13187915
+            },
+            "publication": 71717,
+            "proofBytes": 70464,
+            "proofMs": 1207.2599999904633,
+            "recoveryAndProofMs": 1273.250250000001,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 77156,
+              "zeros": 574,
+              "floor": 3090020,
+              "gas": 13156416
+            },
+            "publication": 78191,
+            "proofBytes": 70208,
+            "proofMs": 1217.1299999952316,
+            "recoveryAndProofMs": 1284.3666669999984,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 26478577,
+        "throughAllExits": 39713184,
+        "emptyReserves": true
+      }
+    },
+    {
+      "rate": 8,
+      "setup": {
+        "directSetup": [
+          3971026,
+          1122316,
+          594468,
+          3303535,
+          3228847,
+          286682,
+          4171642,
+          5239921,
+          2488358,
+          3648036,
+          678636
+        ],
+        "gas": 28733467,
+        "program": "0x468936a20e23f98ead6bfdf1c1bfbeb0ce98197599d4c491e99dffc9f25bc3a0",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 18206,
+          "transcript": 5007,
+          "merkle": 2532,
+          "fold": 15085,
+          "constraints": 14735,
+          "pcs": 1099,
+          "regular": 19103,
+          "book": 24002,
+          "ordinary": 11318,
+          "air": 16692,
+          "router": 2961
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "memoMs": 1.4599999785423279,
+        "proofMs": 6531.545000016689,
+        "transfer": {
+          "bytes": 66212,
+          "zeros": 562,
+          "floor": 2652620,
+          "gas": 11876389
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 66404,
+              "zeros": 525,
+              "floor": 2661410,
+              "gas": 11906561
+            },
+            "publication": 71717,
+            "proofBytes": 59456,
+            "proofMs": 6709.805000007153,
+            "recoveryAndProofMs": 6785.9545,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 66340,
+              "zeros": 504,
+              "floor": 2659480,
+              "gas": 11880009
+            },
+            "publication": 78191,
+            "proofBytes": 59392,
+            "proofMs": 6263.754999995232,
+            "recoveryAndProofMs": 6336.432916000002,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 23926378,
+        "throughAllExits": 35884578,
+        "emptyReserves": true
+      }
+    }
+  ]
+}

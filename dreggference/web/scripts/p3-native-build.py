@@ -147,6 +147,8 @@ def build(folder, release, p3_deps, prover, out, plan, rate, folded, rank_check=
         "pub mod chan;", f'#[path = "{WALLET / "chan.rs"}"] pub mod chan;'
     )
     src += f'\n#[allow(dead_code)] #[path = "{prover}"] mod p3_native;\n'
+    codec = WEB.parent / "crates/dreggference-sdk/src/uniform_memo.rs"
+    src += f'#[path = "{codec}"] pub mod uniform_memo;\n'
     generated.write_text(src)
     body = (WALLET / "pool5.rs").read_text()
     # The isolated EVM build has no registered PayWord funding entry.
@@ -165,6 +167,7 @@ def build(folder, release, p3_deps, prover, out, plan, rate, folded, rank_check=
         f'include_bytes!("{ROOT}/dreggference/',
     )
     body += f'\ninclude!("{HERE / "p3-native-custody.rs"}");\n'
+    body += f'\ninclude!("{HERE / "p3-native-delivery.rs"}");\n'
     (folder / "pool5.rs").write_text(body)
     rlib = folder / "libpanzk_direct_wallet.rlib"
     compile_module(
@@ -197,6 +200,7 @@ pub unsafe extern "C" fn dw_evm_prove_direct(ptr: *const u8, len: usize) -> i32 
 """
     )
     entry = folder / "direct.rs"
+    glue += f'\ninclude!("{HERE / "p3-native-delivery-abi.rs"}");\n'
     entry.write_text(glue)
     web["panzk_passkey_wasm"] = rlib
     wasm = folder / "direct.wasm"

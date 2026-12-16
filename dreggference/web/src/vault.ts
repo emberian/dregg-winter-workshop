@@ -639,6 +639,30 @@ export class VaultWasm {
     };
   }
 
+  async sealEvmMemo(scope: Uint8Array, asset: Uint8Array,
+    outputs: [EvmNote,EvmNote,EvmNote], recipients: [WalletDescriptor,WalletDescriptor,WalletDescriptor],
+    kind: 1 | 3 = 1): Promise<Uint8Array> {
+    const seeds=[randomBytes(32),randomBytes(32),randomBytes(32)];
+    try {
+      return expectLength(await this.call("dw_evm_seal",[scope,asset,Uint8Array.of(kind),
+        ...outputs.flatMap(evmNoteFields),...recipients.map(r=>r.raw),...seeds]),6386,"EVM delivery");
+    } finally { seeds.forEach(s=>s.fill(0)); }
+  }
+
+  async discoverEvmNotes(scope: Uint8Array, memo: Uint8Array) {
+    const raw=await this.call("dw_evm_discover",[scope,memo]);
+    if (raw.length % 137) throw new Error("Malformed EVM discovery result");
+    const result=[];
+    for(let at=0;at<raw.length;at+=137) {
+      const take=(a:number,n:number)=>raw.slice(at+a,at+a+n);
+      const amount=BigInt("0x"+bytesToHex(take(33,16)));
+      result.push({slot:raw[at]!,asset:take(1,32),amount,ownerRoot:take(49,32),
+        salt:take(81,24),commitment:take(105,32)});
+    }
+    raw.fill(0);
+    return result;
+  }
+
   async sealJoinSplitMemo(
     recipient: WalletDescriptor, scope: Uint8Array, outputs: [Uint8Array, Uint8Array], tree: LeafTree, slot: 0 | 1,
   ): Promise<Uint8Array> {
