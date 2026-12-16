@@ -58,15 +58,15 @@
   function validateServiceBill(bill, expected) {
     fields(bill, ["schema", "mode", "unit", "tier", "model", "purchase_id", "guarantee",
       "buyer", "seller", "workers", "verified_steps"]);
-    requireCondition(bill.schema === "dregg.service.bill.v1" && bill.mode === "local_fixture" &&
+    requireCondition(bill.schema === "dregg.service.bill.v2" && bill.mode === "local_fixture" &&
       bill.unit === "quote" && bill.guarantee === guarantee, "Expected a local Pool5 replay bill in quote units.");
     requireCondition(tiers.includes(bill.tier) && models.includes(bill.model), "Unknown model or proof tier.");
     requireCondition(typeof bill.purchase_id === "string" && purchase.test(bill.purchase_id),
       "Invalid purchase identifier.");
     const {buyer, workers, seller} = bill;
-    fields(buyer, ["recovered", "reserved", "change", "paid", "refunded", "remaining"]);
+    fields(buyer, ["recovered", "reserved", "change", "paid", "refunded", "remaining", "fees"]);
     fields(seller, ["proceeds"]);
-    requireCondition(Array.isArray(workers) && workers.length === 2, "Expected two funded leases.");
+    requireCondition(Array.isArray(workers) && workers.length <= 256, "Expected a bounded list of leases.");
     let totalPaid = 0n, totalReserved = 0n, totalRefunded = 0n, steps = 0n;
     for (let i = 0; i < workers.length; i++) {
       const worker = workers[i];
@@ -79,10 +79,7 @@
       const refunded = amount(worker.refunded);
       requireCondition(ticks * price === paid && paid + refunded === reserved,
         "A lease disagrees with its rate, ticks or refund.");
-      // v1 describes the completed two-provider fixture only. Reject even
-      // balanced rewrites that move earnings between its two workers.
-      requireCondition(ticks === 2n && price === 2n && reserved === 10n,
-        "Lease terms differ from the completed local exercise.");
+      requireCondition(price > 0n, "Lease unit price must be positive.");
       totalPaid += paid;
       totalReserved += reserved;
       totalRefunded += refunded;
@@ -90,18 +87,34 @@
     }
     requireCondition(amount(bill.verified_steps) === steps, "Verified steps differ from billed ticks.");
     requireCondition(amount(buyer.paid) === totalPaid && amount(buyer.reserved) === totalReserved &&
-      amount(buyer.refunded) === totalRefunded, "Buyer totals disagree with the two leases.");
-    requireCondition(amount(buyer.recovered) === 140n && amount(seller.proceeds) === 110n,
-      "The auction proceeds differ from the local exercise.");
+      amount(buyer.refunded) === totalRefunded, "Buyer totals disagree with the leases.");
+    amount(seller.proceeds);
+    const fees = amount(buyer.fees);
     const change = amount(buyer.change);
-    requireCondition(totalReserved + change === amount(buyer.recovered) &&
+    requireCondition(totalReserved + fees + change === amount(buyer.recovered) &&
       change + totalRefunded === amount(buyer.remaining), "The buyer's change or remaining balance does not reconcile.");
 
     if (expected !== undefined) {
-      fields(expected, ["budget", "tier", "model"], ["maxUnitPrice", "purchaseId"]);
-      requireCondition(amount(expected.budget) >= totalReserved, "Reservation exceeds your budget.");
+      fields(expected, ["budget", "tier", "model"], ["maxUnitPrice", "purchaseId", "workers", "fees"]);
+      requireCondition(amount(expected.budget) >= totalReserved + fees, "Reservation and fees exceed your budget.");
       requireCondition(expected.tier === bill.tier, "Proof tier differs from your request.");
       requireCondition(expected.model === bill.model, "Model differs from your request.");
+      if (Object.hasOwn(expected, "fees")) {
+        requireCondition(amount(expected.fees) === fees, "Fees differ from approved terms.");
+      }
+      if (Object.hasOwn(expected, "workers")) {
+        requireCondition(Array.isArray(expected.workers) && expected.workers.length === workers.length,
+          "Lease count differs from approved terms.");
+        for (let i=0; i<workers.length; i++) {
+          const approved = expected.workers[i];
+          fields(approved, ["lease", "unit_price", "reserved"], ["paid"]);
+          requireCondition(approved.lease === workers[i].lease &&
+            amount(approved.unit_price) === amount(workers[i].unit_price) &&
+            amount(approved.reserved) === amount(workers[i].reserved) &&
+            (!Object.hasOwn(approved,"paid") || amount(approved.paid) === amount(workers[i].paid)),
+            "Lease differs from independently supplied terms.");
+        }
+      }
       if (Object.hasOwn(expected, "maxUnitPrice")) {
         const ceiling = amount(expected.maxUnitPrice);
         requireCondition(workers.every(worker => amount(worker.unit_price) <= ceiling), "Unit price exceeds your limit.");

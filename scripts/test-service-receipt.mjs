@@ -1,15 +1,18 @@
 // Run with node --test scripts/test-service-receipt.mjs. All fixtures are local.
 import assert from "node:assert/strict";
+import {mkdtempSync,writeFileSync,rmSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import "../dreggference/web/src/service-receipt.js";
 const { parseReceipt, validateServiceBill } = globalThis.DreggServiceBill;
 const sample = {
-  schema: "dregg.service.bill.v1", mode: "local_fixture", purchase_id: "ab".repeat(32),
+  schema: "dregg.service.bill.v2", mode: "local_fixture", purchase_id: "ab".repeat(32),
   unit: "quote", tier: "Everyday80", model: "synthetic",
   guarantee: "Local model replay and Pool5 settlement checked. No live transfer or portable proof.",
-  buyer: { recovered: 140, reserved: 20, change: 120, paid: 8, refunded: 12, remaining: 132 },
+  buyer: { recovered: 140, reserved: 20, change: 120, paid: 8, refunded: 12, remaining: 132, fees: 0 },
   seller: { proceeds: 110 },
   workers: [1, 2].map(lease => ({ lease, ticks: 2, unit_price: 2, reserved: 10, paid: 4, refunded: 6 })),
   verified_steps: 4,
@@ -52,7 +55,7 @@ test("Fixture schema, every amount and individual lease allocation are checked",
       delete part(bad)[key];
       assert.throws(() => validateServiceBill(bad));
       part(bad)[key] = typeof value === "number" ? value + 1 : "private-untrusted-data";
-      assert.throws(() => validateServiceBill(bad), err => !err.message.includes("private-untrusted-data"));
+      if (!(path.length===1 && path[0]==="seller")) assert.throws(() => validateServiceBill(bad), err => !err.message.includes("private-untrusted-data"));
     }
     const extra = structuredClone(sample);
     part(extra).unrecognized = null;
@@ -64,7 +67,8 @@ test("Fixture schema, every amount and individual lease allocation are checked",
   const moved = structuredClone(sample);
   Object.assign(moved.workers[0], { ticks: 1, paid: 2, refunded: 8 });
   Object.assign(moved.workers[1], { ticks: 3, paid: 6, refunded: 4 });
-  assert.throws(() => validateServiceBill(moved), /Lease terms/);
+  assert.equal(validateServiceBill(moved), moved);
+  assert.throws(() => validateServiceBill(moved, {...expected, workers: sample.workers.map(({lease,unit_price,reserved,paid})=>({lease,unit_price,reserved,paid}))}));
   assert.throws(() => validateServiceBill({ ...sample, workers: sample.workers.toReversed() }));
 });
 
@@ -89,4 +93,37 @@ test("Terminal comparison emits machine-readable results without echoing the ref
     assert.equal(JSON.parse(bad.stderr).comparison, "refused");
     assert.doesNotMatch(bad.stderr, /private-untrusted-data/);
   }
+});
+
+
+test("Variable three-lease purchase includes fees and an idle worker", () => {
+ const bill=structuredClone(sample);
+ bill.buyer={recovered:93,reserved:37,fees:3,change:53,paid:16,refunded:21,remaining:74};
+ bill.seller.proceeds=17;
+ bill.workers=[
+ {lease:1,ticks:3,unit_price:3,reserved:15,paid:9,refunded:6},
+ {lease:2,ticks:0,unit_price:2,reserved:8,paid:0,refunded:8},
+ {lease:3,ticks:1,unit_price:7,reserved:14,paid:7,refunded:7}];
+ const order={budget:40,tier:bill.tier,model:bill.model,fees:3,
+ workers:bill.workers.map(({lease,unit_price,reserved,paid})=>({lease,unit_price,reserved,paid}))};
+ assert.equal(validateServiceBill(bill,order),bill);
+ assert.throws(()=>validateServiceBill(bill,{...order,budget:39}));
+ const changed=structuredClone(bill);changed.workers[0].unit_price=1;changed.workers[0].ticks=9;changed.verified_steps=10;
+ assert.equal(validateServiceBill(changed),changed);
+ assert.throws(()=>validateServiceBill(changed,order));
+});
+
+
+test("CLI compares an independently supplied allocation", () => {
+ const dir=mkdtempSync(join(tmpdir(),"bill-order-"));
+ try {
+  const order=join(dir,"order.json");
+  writeFileSync(order, JSON.stringify({...expected,fees:0,workers:sample.workers.map(({lease,unit_price,reserved,paid})=>({lease,unit_price,reserved,paid}))}));
+  const run=b=>spawnSync(process.execPath,[fileURLToPath(new URL("service-receipt.mjs",import.meta.url)),"-","--order",order],{input:JSON.stringify(b),encoding:"utf8"});
+  assert.equal(run(sample).status,0);
+  const changed=structuredClone(sample);
+  Object.assign(changed.workers[0],{ticks:1,paid:2,refunded:8});
+  Object.assign(changed.workers[1],{ticks:3,paid:6,refunded:4});
+  assert.equal(run(changed).status,1);
+ } finally {rmSync(dir,{recursive:true});}
 });
