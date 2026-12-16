@@ -133,7 +133,7 @@ def main (args : List String) : IO Unit := do
         }
 
 
-def bundle(profile, folded, pool, addresses, *, joint=False, width=8):
+def bundle(profile, folded, pool, addresses, *, joint=False, width=8, delivery=False):
     links = [int(a, 16) for a in [pool, *addresses]]
     if any(not 0 < a < 2**160 for a in links) or len(set(links)) != len(links):
         raise ValueError("invalid local deployment addresses")
@@ -194,6 +194,12 @@ def bundle(profile, folded, pool, addresses, *, joint=False, width=8):
             }
         )
         assert tuple(programs) == NAMES + JOINT
+    if delivery:
+        if joint:
+            raise ValueError("delivery route is standalone")
+        programs["router"] = (
+            f"NativePayment.configured ⟨{pool}, {air}, {pcs}, {vk}⟩ false true"
+        )
     programs = compile_programs(names, programs)
     return [
         {"name": name, "init": "0x" + code.hex(), "runtime": "0x" + runtime.hex()}

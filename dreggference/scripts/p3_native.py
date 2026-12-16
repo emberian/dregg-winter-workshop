@@ -45,7 +45,16 @@ if __name__ == "__main__":
     )
     ap.add_argument("--axis-prover", type=Path, help="Local p3_batch_axis executable")
     ap.add_argument("--width", type=int, choices=(8, 16), default=8)
+    ap.add_argument("--delivery", action="store_true")
     args = ap.parse_args()
+    if args.delivery and (
+        args.batch
+        or args.rfq
+        or args.solana_exit
+        or not args.folded
+        or (not args.link and not args.wasm)
+    ):
+        ap.error("delivery needs standalone folded WASM")
     if args.width != 8 and not args.batch:
         ap.error("--width is for --batch")
     names = NAMES + JOINT if args.batch else NAMES
@@ -86,6 +95,7 @@ if __name__ == "__main__":
                     args.link[1:],
                     joint=args.batch,
                     width=args.width,
+                    delivery=args.delivery,
                 )
             )
         )
@@ -98,6 +108,7 @@ if __name__ == "__main__":
                 "names": names,
                 "batch": args.batch,
                 "width": args.width,
+                "delivery": args.delivery,
             }
             if args.wasm is None:
                 print(json.dumps(data))
