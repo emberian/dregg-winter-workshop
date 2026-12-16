@@ -126,6 +126,7 @@ export function mountNetwork(root: HTMLElement): void {
     <div class="network-notes">
       <div><h2>How to read this</h2>
         <p>A file match only checks the model on disk. A client report describes one session. Neither guarantees a worker can take your request.</p>
+        <a href="#buy">Check the live Bonsai offer →</a>
       </div>
       <div><h2>Looking for payment evidence?</h2>
         <p>Service reports cannot establish who got paid. Inspect the saved vouchers and receipts from a recorded run.</p>

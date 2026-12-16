@@ -4,6 +4,8 @@ import http.server, mimetypes, os, urllib.error, urllib.request
 ROOT = "/opt/dreggfi-demo"
 UPSTREAM = "http://100.64.0.2:47920"
 LAB = "http://127.0.0.1:47923"
+OFFER = "http://100.64.0.1:47924/v1/inference/offer"
+SETTLEMENT = {"/v1/intent/swap", "/v1/relay/joinsplit"}
 LAB_ENDPOINTS = {"/v1/lab/catalog", "/v1/lab/market/run", "/v1/lab/projection/run", "/v1/lab/tab/run"}
 
 
@@ -23,14 +25,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _model(self):
+    def _model(self, offer=False):
         try:
-            with urllib.request.urlopen("http://100.64.0.1:47922/status", timeout=3) as resp:
+            url = OFFER if offer else "http://100.64.0.1:47922/status"
+            with urllib.request.urlopen(url, timeout=3) as resp:
                 data = resp.read(4097)
                 if resp.status != 200 or len(data) > 4096:
                     raise ValueError()
         except (OSError, ValueError, http.client.HTTPException):
-            data = b'{"phase":"unavailable","ready":false}'
+            data = (b'{"version":1,"available":false}' if offer
+                    else b'{"phase":"unavailable","ready":false}')
         self.send_response(200)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json")
@@ -65,7 +69,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers={"Content-Type": self.headers.get("Content-Type", "application/json"), "Accept": "application/json"},
         )
         try:
-            resp = urllib.request.urlopen(req, timeout=180)
+            slow = self.command == "POST" and self.path.partition("?")[0] in SETTLEMENT
+            resp = urllib.request.urlopen(req, timeout=900 if slow else 180)
         except urllib.error.HTTPError as error:
             resp = error
         except (OSError, ValueError, http.client.HTTPException):
@@ -141,6 +146,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
 
     def do_GET(self):
+        if self.path.partition("?")[0] == "/v1/inference/offer":
+            return self._model(offer=True)
         if self.path.partition("?")[0] == "/v1/inference/status":
             return self._model()
         if self.path.startswith("/v1/"):

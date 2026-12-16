@@ -23,7 +23,7 @@
   <select id="mobile" aria-label="Choose an experiment"></select>
   <nav id="menu" aria-label="Experiments"></nav>
   <div class="tools"><small>Tools</small><nav id="links" aria-label="Other tools"></nav></div>
-  <div class="sidebar-end"><strong>Test environments</strong><p>Historical records and local checks. No wallet required.</p></div>
+  <div class="sidebar-end"><strong>Test environments</strong><p>Explore records without a wallet. Live purchases use Devnet SOL.</p></div>
 </aside>
 <div class="page">
   <header>
@@ -37,8 +37,11 @@
   <main id="operation" tabindex="-1">
     <div id="desk" hidden></div>
     <div id="network" hidden></div>
+    <div id="service" hidden></div>
     <div id="experiment">
-    <div class="intro"><div id="scope"></div><h1 id="title"></h1><p id="intro"></p></div>
+    <div class="intro"><div id="scope"></div><h1 id="title"></h1><p id="intro"></p>
+      <a id="buy-cta" href="#buy" hidden>Buy a confidential token on Devnet →</a>
+    </div>
     <nav id="runs" aria-label="Choose a recorded run"></nav>
     <section class="record" aria-label="Recorded result">
       <div class="record-label">Recorded outcome</div>

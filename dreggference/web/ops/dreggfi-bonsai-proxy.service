@@ -1,0 +1,13 @@
+[Unit]
+Description=Forward encrypted inference to the registered worker
+After=tailscaled.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=16 --exit-idle-time=120s 100.64.0.1:47924
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=96M
+RestrictAddressFamilies=AF_INET AF_UNIX

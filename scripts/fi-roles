@@ -9,11 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ORIGIN = "https://fi-demo.dregg.pro"
+PINS = json.loads((Path(__file__).resolve().parents[1] / "dreggference/web/src/flows/service-pins.json").read_text())
 MODEL = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
 HOSTS = {
-    "dregg-workhorse": ("systemctl", "dreggfi-demo-gateway", "dreggfi-lab"),
-    "hbox": ("systemctl --user", "dreggfi-relay"),
-    "persvati": ("systemctl --user", "dreggfi-model"),
+    "dregg-workhorse": ("systemctl", "dreggfi-demo-gateway", "dreggfi-lab", "dreggfi-bonsai-proxy.socket"),
+    "hbox": ("systemctl --user", "dreggfi-relay", "dreggfi-sponsor"),
+    "persvati": ("systemctl --user", "dreggfi-model", "dreggfi-bonsai"),
 }
 
 
@@ -29,7 +30,21 @@ def wallet():
     if (s.get("network") != "solana-devnet" or s.get("slot_error")
             or not str(s.get("current_slot", "")).isdecimal() or int(s["current_slot"]) <= 0):
         return "no valid slot", False
-    return f"answered at slot {s['current_slot']} · relay policy {s['min_security_tier']}", True
+    if s.get("pool5_pda") != PINS["pool"]:
+        return "different pool than the purchase client", False
+    return f"slot {s['current_slot']} · {s['min_security_tier']} · {s['leaf_count']} leaves", True
+
+
+def offer():
+    s = get("/v1/inference/offer")
+    if s.get("available") is not True:
+        return "no open lease · check worker, sponsor and pending jobs", False
+    stamp = s.get("checked_unix_s")
+    if type(stamp) is not int or not 0 <= int(time.time()) - stamp < 60:
+        return "stale or missing quote time", False
+    if not all(type(s.get(k)) is type(v) and s[k] == v for k, v in PINS.items()):
+        return "offer differs from pinned deployment or price", False
+    return f"{s['model']} · {s['max_ticks']} ticks at {s['unit_price']} lamport", True
 
 
 def catalog():
@@ -81,10 +96,10 @@ def sample(fn):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hosts", action="store_true", help="check the four systemd units through SSH")
+    parser.add_argument("--hosts", action="store_true", help="check the systemd units through SSH")
     parser.add_argument("--devnet", action="store_true", help="also compare finalized pool pins and registrations")
     args = parser.parse_args()
-    jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model}
+    jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model, "confidential offer": offer}
     if args.hosts:
         jobs.update({h: (lambda host=h: services(host)) for h in HOSTS})
     if args.devnet:
@@ -93,7 +108,7 @@ def main():
         results = list(pool.map(sample, jobs.values()))
     for label, (description, ok) in zip(jobs, results):
         print(f"{'OK' if ok else 'GAP':3}  {label:18} {description}")
-    print("Only the listed checks were run. Unattended order completion, paid inference and cross-chain settlement are unverified.")
+    print("Read-only checks. No purchase, payout or cross-chain settlement was attempted.")
     return int(not all(ok for _, ok in results))
 
 
