@@ -4,6 +4,8 @@
 
 Two circuits may return the same token while disagreeing on every intermediate step. Conversely, two honest schedules of the same weights may return different tokens. Both happened in the [layer substitution](sparse-bonsai.md) and [Vulkan](epoch27-vulkan-varied.json) experiments. The research question is which arithmetic lets the computation and the evidence for its result share the same work.
 
+See [the subsequent decision and security round](decision-research.md) for the Catgrad model bridge, exact certificates, security theorems and negative results.
+
 ## A common construction
 
 Cut the computation at nonlinear operations. Call their unresolved outputs z. Everything between cuts is a linear program in the inputs and z, with a constant wire for affine terms. There are three uses for the same representation.

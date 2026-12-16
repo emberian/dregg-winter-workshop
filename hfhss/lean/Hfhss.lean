@@ -58,6 +58,11 @@ import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
 import Hfhss.BonsaiCapacity
 import Hfhss.BonsaiContinuation
+import Hfhss.BonsaiQuadratic
+import Hfhss.BonsaiReadout
+import Hfhss.BonsaiEvidence
+import Hfhss.EnergyGame
+import Hfhss.BonsaiComposition
 import Hfhss.BonsaiPolicy
 import Hfhss.BonsaiSyndrome
 import Hfhss.RadioLock
