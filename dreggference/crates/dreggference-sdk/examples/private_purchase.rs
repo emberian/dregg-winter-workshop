@@ -11,7 +11,7 @@ use dsig_solana_wire::pcs::SolanaSecurityTier;
 use std::{
     env, fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
 };
@@ -151,8 +151,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if arg == "resident" {
-        if env::var_os("DREGG_EXIT_PIN").is_some() {
-            return Err("resident runs need separate exit pins".into());
+        if env::var_os("DREGG_EXIT_PIN").is_some() || env::var_os("BUYER_RESULT_PIN").is_some() {
+            return Err("resident runs require distinct pins per lease; unset DREGG_EXIT_PIN and BUYER_RESULT_PIN".into());
         }
         use std::os::unix::fs::DirBuilderExt;
         let dir = env::current_dir()?.join(format!("operator-{}", std::process::id()));
@@ -187,6 +187,40 @@ fn purchase(
             | "resume"
             | "endwithhold"
     ));
+    if matches!(arg, "timeout" | "withhold") && env::var_os("DREGG_EXIT_PIN").is_some() {
+        return Err(
+            "no earned exit for a zero-voucher trial; unset DREGG_EXIT_PIN to test the refund"
+                .into(),
+        );
+    }
+    // Refuse stale or aliased output pins before any debit. Retrying an
+    // existing publication belongs to its original lease, not a new auction.
+    if let Some(path) = env::var_os("BUYER_RESULT_PIN") {
+        fn fresh(path: &Path) -> std::io::Result<PathBuf> {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()?;
+            let name = path
+                .file_name()
+                .ok_or_else(|| std::io::Error::other("invalid pin path"))?;
+            let target = parent.join(name);
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(target),
+                Err(e) => Err(e),
+                Ok(_) => Err(std::io::Error::other(
+                    "refusing an existing pin for a new purchase",
+                )),
+            }
+        }
+        let result = fresh(Path::new(&path))?;
+        if let Some(exit) = env::var_os("DREGG_EXIT_PIN") {
+            if fresh(Path::new(&exit))? == result {
+                return Err("buyer and exit pins require separate files".into());
+            }
+        }
+    }
     let dir = env::current_dir()?.join(format!("private-{arg}-{}-{run}", std::process::id()));
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
@@ -556,7 +590,11 @@ fn serve(
             mailbox(dir, terms, bank.scope, &retry, loss == 0)?;
         }
         input.write_all(&[i as u8])?;
-        eprintln!("ack tick={i} after two losses {:?}", t.elapsed());
+        // The buyer and worker also write to this pipe. Format the complete
+        // acknowledgement before writing so the summary parser sees one event.
+        std::io::stderr()
+            .lock()
+            .write_all(format!("ack tick={i} after two losses {:?}\n", t.elapsed()).as_bytes())?;
     }
     drop(input);
     let status = child.wait()?;
