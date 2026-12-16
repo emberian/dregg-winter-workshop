@@ -234,7 +234,8 @@ fn irregular_batch_weight(
         // inside each 2x2 block. Adjacent rows often have identical
         // wiring up to this bit. Keep larger sets intact for prefix reuse.
         for (c, words) in group_by_coefficient(vm, edges) {
-            if words.len() > 4 {
+            // A singleton index domain has no low bit to split out.
+            if words.len() > 4 || rows.is_empty() || cols.is_empty() {
                 groups.entry((0, c)).or_default().entry(words).or_default().push(vm.eq_at_index(rows, i));
                 continue;
             }
@@ -2395,6 +2396,11 @@ fn check_wiring(irregular: bool) {
     let mut vm = EvalVmBuilder::new(geom);
     let slots: Vec<SlotId> = (0..34).collect();
     let weight = if irregular { irregular_batch_weight } else { wide_batch_weight };
+    let singleton = irregular.then(|| {
+        let mut tiny = WordSystem::new(1);
+        tiny.push_lin(&WordLin::word(0), &WordLin::zero(), &WordLin::zero());
+        weight(&mut vm, &tiny, &[], &[], &slots[19..25], &slots[25..31], [31, 32, 33]) as usize
+    });
     let out = weight(
         &mut vm, &sys, &slots[..9], &slots[9..19], &slots[19..25], &slots[25..31], [31, 32, 33],
     ) as usize;
@@ -2408,6 +2414,10 @@ fn check_wiring(irregular: bool) {
         }
         program.execute(&layout, &mut table);
         let got = RowBinExtRegion::read_slot(&table[layout.word_range(seg)], 3, out >> 3, out & 7);
+        if let Some(k) = singleton {
+            let value = RowBinExtRegion::read_slot(&table[layout.word_range(seg)], 3, k >> 3, k & 7);
+            assert_eq!(value, point[31] * dsig_binfield::poly::eq_eval(&point[19..25], &point[25..31]));
+        }
         let rows = eq_table(&point[..9]);
         let cols = eq_table(&point[9..19]);
         let r = eq_table(&point[19..25]);
