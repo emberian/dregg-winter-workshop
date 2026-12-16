@@ -3,11 +3,27 @@
 //! separately embed the region, bind non-memory effects and interpret its
 //! returned pair. No host-supplied assignment determines circuit wiring.
 
-use crate::sem_vm::{ArenaPort, SemEffect, SemOutcome, SemRegion, SemVmProgram, StateRootMode};
+use crate::sem_vm::{ArenaPort, SemEffect, SemRegion, SemVmProgram, StateRootMode};
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::{Transition, TransitionPorts};
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "arena/projection.rs"]
+pub mod projection;
+
+#[derive(Clone, Copy)]
+enum Memory<'a> {
+    Decoded,
+    // Elide the heap if all initial addresses are statically disjoint.
+    Auto,
+    // Only the indices are supplied by the prover. The verifier supplies
+    // the actual pairs and the length of the image.
+    Projected {
+        image: &'a [u64],
+        reads: &'a [Option<u64>],
+    },
+}
 
 const TOO_LARGE: StepError = StepError::BadStatement("Arena exceeds transition capacity");
 const BAD_ALLOC: StepError = StepError::BadStatement("expected an Arena pair return");
@@ -32,6 +48,15 @@ impl<'a> ArenaRelation<'a> {
         program: &'a SemVmProgram,
         entry: usize,
         initial_cells: usize,
+    ) -> Result<Self, StepError> {
+        Self::lower(program, entry, initial_cells, Memory::Decoded)
+    }
+
+    fn lower(
+        program: &'a SemVmProgram,
+        entry: usize,
+        initial_cells: usize,
+        memory: Memory<'_>,
     ) -> Result<Self, StepError> {
         let bad =
             StepError::BadStatement("expected a flat ArenaHashPtr region with only memory effects");
@@ -58,7 +83,7 @@ impl<'a> ArenaRelation<'a> {
         let mut c = WordSystemComposer::empty();
         let map = c.alloc_vec(r.system.word_count);
         c.embed(&r.system, &map).map_err(|_| StepError::Codec)?;
-        let plan = ArenaPlan::pair(&mut c, r, 0, initial_cells, false)?;
+        let plan = ArenaPlan::pair(&mut c, r, 0, initial_cells, memory)?;
         let mut system = c.finish().map_err(|_| StepError::Codec)?;
         for (word, value) in [
             (r.en_word, u64::MAX),
@@ -111,14 +136,9 @@ impl<'a> ArenaRelation<'a> {
     /// Solve one invocation. Pad to `Transition::lane_words` for Sheetpan.
     pub fn witness(&self, arg0: u64, arg1: u64, arena: &[u64]) -> Result<Vec<u64>, StepError> {
         let r = &self.program.regions()[self.entry];
-        let exec = self
-            .program
-            .execute(r.region_id, arg0, arg1, r.cost, [0; 4], arena.to_vec())
+        let mut row = r
+            .arena_lane([arg0, arg1], arena)
             .map_err(|_| StepError::BadStatement("Arena execution failed"))?;
-        if exec.statement.outcome != SemOutcome::Ok {
-            return Err(StepError::BadStatement("unsuccessful Arena activation"));
-        }
-        let mut row = r.jit.eval_1_vec(&exec.region_lane_inputs[self.entry][0]);
         row.resize(self.system.word_count, 0);
         self.plan.fill(&mut row, arena)?;
         if !self.system.eval_check(&row) {
@@ -210,7 +230,7 @@ impl ArenaPlan {
         base: usize,
         initial_cells: usize,
     ) -> Result<Self, StepError> {
-        Self::pair(composer, r, base, initial_cells, true)
+        Self::pair(composer, r, base, initial_cells, Memory::Auto)
     }
 
     fn pair(
@@ -218,7 +238,7 @@ impl ArenaPlan {
         r: &SemRegion,
         base: usize,
         initial_cells: usize,
-        allow_disjoint: bool,
+        memory: Memory<'_>,
     ) -> Result<Self, StepError> {
         let Some(SemEffect::Alloc {
             en_word,
@@ -231,7 +251,7 @@ impl ArenaPlan {
         if cells.len() != 2 {
             return Err(BAD_ALLOC);
         }
-        let mut heap = Self::lower(composer, &[(base, r)], initial_cells, allow_disjoint)?;
+        let mut heap = Self::lower(composer, &[(base, r)], initial_cells, memory)?;
         // The result must be the final enabled, aligned pair allocation.
         heap.rows.push_lin(
             &L::zero(),
@@ -259,20 +279,29 @@ impl ArenaPlan {
         }) {
             return Err(StepError::BadStatement("allocation in read-only call tree"));
         }
-        Self::lower(composer, nodes, initial_cells, false)?.finish(composer)
+        Self::lower(composer, nodes, initial_cells, Memory::Decoded)?.finish(composer)
     }
 
     fn lower(
         composer: &mut WordSystemComposer,
         nodes: &[(usize, &SemRegion)],
         initial_cells: usize,
-        allow_disjoint: bool,
+        memory: Memory<'_>,
     ) -> Result<Heap, StepError> {
         // For a globally single-use initial cell the read oracle itself is
         // the existential pair. Omit the whole copy for such layouts.
         let mut seen = BTreeSet::new();
         let known: Vec<_> = nodes.iter().map(|(_, r)| constants(&r.system)).collect();
-        let disjoint = allow_disjoint
+        let mut routing = match memory {
+            Memory::Projected { image, reads } => {
+                if initial_cells.checked_mul(2) != Some(image.len()) {
+                    return Err(StepError::BadStatement("wrong image length"));
+                }
+                Some((image, reads.iter()))
+            }
+            _ => None,
+        };
+        let disjoint = matches!(memory, Memory::Auto)
             && nodes.iter().zip(&known).all(|((_, r), k)| {
                 r.effects.iter().all(|e| match e {
                     SemEffect::Read(p) => {
@@ -282,7 +311,11 @@ impl ArenaPlan {
                 })
             });
         let start = composer.word_count();
-        let count = if disjoint { 0 } else { initial_cells };
+        let count = if disjoint || routing.is_some() {
+            0
+        } else {
+            initial_cells
+        };
         let end = start.saturating_add(count.saturating_mul(2));
         if end > 4096 || initial_cells > usize::MAX / 2 {
             return Err(TOO_LARGE);
@@ -317,7 +350,14 @@ impl ArenaPlan {
             for effect in &r.effects {
                 match effect {
                     SemEffect::Read(p) => {
-                        heap.read(composer, base, p, known[p.addr_word], disjoint)
+                        if let Some((image, route)) = &mut routing {
+                            let index = route
+                                .next()
+                                .ok_or(StepError::BadStatement("missing read"))?;
+                            heap.project(base, p, image, *index)?;
+                        } else {
+                            heap.read(composer, base, p, known[p.addr_word], disjoint);
+                        }
                     }
                     SemEffect::Alloc {
                         en_word,
@@ -331,6 +371,9 @@ impl ArenaPlan {
                     return Err(TOO_LARGE);
                 }
             }
+        }
+        if routing.is_some_and(|(_, rest)| rest.len() != 0) {
+            return Err(StepError::BadStatement("extra reads"));
         }
         Ok(heap)
     }
@@ -399,6 +442,36 @@ impl Heap {
             self.rows.push_lin(&self.arm, &en, &en);
         }
         en
+    }
+
+    // A route is a restriction of the relation. Every enabled access
+    // must match the proposed cell, even when two cells have equal values.
+    fn project(
+        &mut self,
+        base: usize,
+        p: &ArenaPort,
+        image: &[u64],
+        index: Option<u64>,
+    ) -> Result<(), StepError> {
+        let en = self.enable(base + p.en_word);
+        let z = L::zero();
+        let pair = if let Some(i) = index {
+            let j = usize::try_from(i).map_err(|_| StepError::Codec)?;
+            if j >= image.len() / 2 {
+                return Err(StepError::BadStatement("read outside image"));
+            }
+            let addr = L::word(base + p.addr_word).xor_with(&L::from_const(i));
+            self.rows.push_lin(&en, &addr, &z);
+            [image[2 * j], image[2 * j + 1]]
+        } else {
+            self.rows.push_lin(&z, &z, &en);
+            [0; 2]
+        };
+        for (word, value) in [p.fst_word, p.snd_word].into_iter().zip(pair) {
+            self.rows
+                .push_lin(&en, &L::from_const(value), &L::word(base + word));
+        }
+        Ok(())
     }
 
     fn read(
@@ -541,9 +614,10 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sem_vm::SemOutcome;
 
     const ON: u64 = u64::MAX;
-    const HOL: &[u8] = include_bytes!("../../artifacts/zolean/zkhol_semvm.sembook");
+    pub(super) const HOL: &[u8] = include_bytes!("../../artifacts/zolean/zkhol_semvm.sembook");
     const PAYMENT: &[u8] = include_bytes!("../../tests/sem_payment/payment.sembook");
 
     fn compile(r: &SemRegion, cells: usize) -> (ArenaPlan, WordSystem) {
@@ -620,7 +694,7 @@ mod tests {
         assert!(ArenaPlan::read_only(&mut WordSystemComposer::empty(), &[(0, r)], 15).is_err());
     }
 
-    fn real_entry() -> Vec<u64> {
+    pub(super) fn real_entry() -> Vec<u64> {
         // One type variable in a three-entry sentinel-bracketed environment.
         // nodeCertArr[0] in cell 4 points to cells 6 and 7.
         let mut arena = vec![0; 30];

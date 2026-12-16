@@ -13,6 +13,11 @@ endpoint hash. The two payment entries fit together at four lanes with
 `[(0, 4), (1, 4)]` and TurboSHAKE12. The [call compiler](../../panzk/crates/panzk-zkvm/src/word_ivc/calls.rs)
 uses one read-only heap across every expanded frame.
 
+For receiver-held immutable inputs, [public read projections](judgment-plans.md)
+can replace the full decoder. The first eight records of a 31,489-cell
+OpenTheory input fit one 529,872-byte proof this way. The access schedule
+is disclosed.
+
 ## Running one HOL activation
 
 [The emitted HOL book](../../panzk/crates/panzk-zkvm/artifacts/zolean/zkhol_semvm.sembook)

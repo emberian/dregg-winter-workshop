@@ -24,6 +24,8 @@ MODULES = [
     (NOTES, "EndpointInduction"),
     (NOTES, "SheetpanDag"),
     (NOTES, "BinaryInner"),
+    (NOTES, "ReadProjection"),
+    (NOTES, "ObservationBatch"),
 ]
 
 
