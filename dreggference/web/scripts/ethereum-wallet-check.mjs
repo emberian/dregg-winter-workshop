@@ -148,10 +148,15 @@ async function device(origin, deployment, owner) {
   const page = await browser.newPage({viewport:{width:390,height:844}});
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {options:{
+  const {authenticatorId} = await cdp.send("WebAuthn.addVirtualAuthenticator", {options:{
     protocol:"ctap2", transport:"internal", hasResidentKey:true, hasUserVerification:true,
     isUserVerified:true, hasPrf:true,
   }});
+  // Count Chrome's device events, including after navigation. Never copy
+  // credential material to the next document or into the provider.
+  let creations = 0, assertions = 0;
+  cdp.on("WebAuthn.credentialAdded", ({authenticatorId:id}) => { if (id === authenticatorId) creations++; });
+  cdp.on("WebAuthn.credentialAsserted", ({authenticatorId:id}) => { if (id === authenticatorId) assertions++; });
   const wallet = {account:owner, authorized:false, sends:[], hashes:[]};
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => {
@@ -217,11 +222,18 @@ async function device(origin, deployment, owner) {
     assert.equal(await page.innerText("#eth-balance"), expected + " ETH");
   };
   let descriptor;
+  async function unlock() {
+    const before = assertions;
+    await page.click(descriptor ? "#eth-unlock" : "#eth-create");
+    await expect("#eth-descriptor");
+    assert.equal(creations, 1, "Expected a single resident passkey per device");
+    assert.equal(assertions, before+1, "Expected a fresh passkey assertion");
+  }
   async function open(expected) {
     await page.goto(origin + "/#sepolia");
     await expect("#eth-create:enabled");
     if (!wallet.authorized) await page.click("#eth-connect");
-    await page.click(descriptor ? "#eth-unlock" : "#eth-create");
+    await unlock();
     await checkBalance(expected);
     const address = await page.inputValue("#eth-descriptor");
     assert.match(address, /^dreggfi5:[A-Za-z0-9_-]{2304}$/);
@@ -255,7 +267,7 @@ async function device(origin, deployment, owner) {
       assert.equal(await rpc("eth_getTransactionReceipt", wallet.hashes[count]), null);
       await page.reload();
       await expect("#eth-unlock:enabled");
-      await page.click("#eth-unlock");
+      await unlock();
       await expect("#eth-deposit:disabled");
       await expect("#eth-refresh:enabled");
       assert.equal(await page.isDisabled("#eth-deposit"), true);
@@ -266,7 +278,7 @@ async function device(origin, deployment, owner) {
       await page.locator("#eth-error").filter({hasText:/No confirmed reply/i}).waitFor({timeout:180_000});
       await page.reload();
       await expect("#eth-unlock:enabled");
-      await page.click("#eth-unlock");
+      await unlock();
     }
     await expect("#eth-result:has-text('included')", 180_000);
     await ready();
@@ -283,9 +295,10 @@ async function device(origin, deployment, owner) {
   return {page, wallet, cold, open, review, confirm, checkBalance};
 }
 
-async function rejectChanges({contracts}, alice, bob) {
-  const {page, wallet, review} = alice;
+async function rejectChanges({contracts}, device, other, action, amount, before) {
+  const {page, wallet, review} = device;
   const owner = wallet.account;
+  const sends = wallet.sends.length;
   const {address} = contracts.find(c => c.name === "ring");
   const oldCode = await rpc("eth_getCode", address, "latest");
   const install = async code => {
@@ -295,21 +308,21 @@ async function rejectChanges({contracts}, alice, bob) {
   // Exercise the last check before requesting approval even when the
   // extension has not delivered an accountsChanged or chainChanged event.
   for (const [change, restore, expected] of [
-    [() => wallet.account = bob.wallet.account, () => wallet.account = owner, /account/i],
+    [() => wallet.account = other.wallet.account, () => wallet.account = owner, /account/i],
     [() => rpc("anvil_setChainId", 31338), () => rpc("anvil_setChainId", 31337), /chain/i],
     [() => install("0x5f5ffd"), () => install(oldCode), /code changed at ring/i],
   ]) {
-    await review("deposit", "0.001");
+    await review(action, amount);
     await change();
     await page.click("#eth-confirm");
     await page.waitForSelector("#eth-error:not(:empty):visible");
     assert.match(await page.innerText("#eth-error"), expected);
-    assert.equal(wallet.sends.length, 0);
+    assert.equal(wallet.sends.length, sends);
     await restore();
     await page.click("#eth-refresh");
-    await alice.checkBalance("0");
+    await device.checkBalance(before);
   }
-  console.log("Changed account, chain and linked verifier code each blocked before approval.");
+  console.log("Changed account, chain and linked verifier code each blocked before", action, "approval.");
 }
 
 async function switchNetworks({page, wallet, review, checkBalance}, other) {
@@ -358,7 +371,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   await bob.cold();
   assert.notEqual(await alice.open("0"), destination);
   await switchNetworks(alice, bob.wallet.account);
-  await rejectChanges(manifest, alice, bob);
+  await rejectChanges(manifest, alice, bob, "deposit", "0.001", "0");
   await alice.review("deposit", "0.001");
   await alice.confirm({pending:true});
   await reserves(10n);
@@ -402,6 +415,7 @@ async function checkWallet(origin, manifest, alice, bob) {
     await device.cold();
     await device.open(left);
   }
+  await rejectChanges(manifest, bob, alice, "withdraw", "0.0006", "0.0006");
   await withdraw(bob, 6, "0");
   await reserves(5n);
   await withdraw(alice, 4, "0.0001");
