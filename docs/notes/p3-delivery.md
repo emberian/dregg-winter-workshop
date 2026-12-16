@@ -37,35 +37,57 @@ address exchange or directory policy.
 An isolated delivery-only [Lean router](../../dreggference/lean/Dreggference/Evm/NativePayment.lean)
 requires the memo and proof in the same call. Its hash must equal the memo
 field of the statement. After verification and the vault effect, the router
-emits the complete ciphertext. A failed spend reverts the ciphertext log.
+emits the already-public statement and complete ciphertext. A failed spend reverts the ciphertext log.
 The deployment omits alternate spend methods that would authorize the
 same statement without delivering the memo. Existing direct and batch
 deployments use their previous routes. There is no public deployment.
 
 The event makes ciphertext available to log readers even when the call is
 nested. The [browser discovery reader](../../dreggference/web/src/evm-discovery.ts)
-validates event framing and digest, decapsulates locally, then reconstructs
+validates event framing, statement scope and digest, ciphertext digest, and the opened note’s exact output-slot commitment. It decapsulates locally, then reconstructs
 the commitment path from all public vault leaves. It does not ask the RPC
-to search for a particular note. The snapshot block must remain stable.
+to search for a particular note. All note candidates are checked against the scan’s original block. Normal head advancement is permitted. A changed original hash or chain is refused.
 No sender invoice or relayer-held opening is used by the recipient.
 
 ## Measured complete paths
 
 | Profile | Transfer | Recipient exit | Through recipient exit and publications | Including sender change exit and its publication |
 |---|---:|---:|---:|---:|
-| Rate 5 | 13,147,234 | 13,187,915 | 26,478,577 | 39,713,184 |
-| Rate 8 | 11,876,389 | 11,906,561 | 23,926,378 | 35,884,578 |
+| Rate 5 | 13,071,546 | 13,101,540 | 26,316,514 | 39,464,135 |
+| Rate 8 | 11,824,691 | 11,844,406 | 23,812,525 | 35,709,574 |
 
 The recipient column includes publication after both the transfer and
 withdrawal. Every proof transaction fits Osaka. Funding and one-time
 deployment are excluded. The [archive](p3-delivery.json) includes verifier
 deployment costs, exact calldata counts, floors, proving times, change
-exits and publication costs. Delivery-only router runtime is 2,961 bytes.
+exits and publication costs. Delivery-only router runtime is 2,970 bytes.
 
 Sealing the complete memo took about 1.4 ms. Rate-5 proof calls took about
-1.2 seconds. Rate-8 calls took 6.3–6.7 seconds. Recipient discovery and
-proving together took 1.27 and 6.79 seconds. These are local observations
+1.2 seconds. Rate-8 calls took 6.2–6.3 seconds. Recipient discovery and
+proving together took 1.30 and 6.32 seconds. These are local observations
 on a small synthetic tree, not predictions for a large pool or phone.
+
+## Review integration
+
+Three recovery issues were fixed following independent source review. A new
+head during discovery no longer forces candidates onto different snapshots.
+A decryptable but nonexistent note can no longer prevent scanning later valid
+deliveries. Each decrypted note now matches its slot in this exact statement,
+preventing attribution of an unrelated old note as the current payment. The
+new event data has 352 statement bytes followed by 6,386 memo bytes, in one
+canonical bytes field of 6,738 bytes (6,816 bytes including ABI framing).
+The atomic contract still binds the memo and statement through the proof.
+
+The real reader’s synthetic-RPC regressions cover head advancement,
+duplicate logs, unpublished and absent notes, malformed ciphertext,
+wrong slot, scope, digest and padding, a changing chain, reorgs, root
+corruption and missing history. Root and history failures remain hard
+errors. Funded tests then passed with this reader and both rates.
+
+The final records also integrate a compatible terminal-check optimization.
+Its component tests saved 81,898/59,256 gas at rates 5/8, at the cost of a
+larger 20,281-byte runtime and higher one-time deployment. These savings
+are included in the table and do not change ciphertext or proof encoding.
 
 ## Controls and limits
 

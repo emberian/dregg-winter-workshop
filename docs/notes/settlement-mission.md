@@ -43,6 +43,19 @@ fixtures. No public deployment or live payment is authorized in this wave.
 | P1 | Recursive receipt settlement | Port the real registered recursive verifier to an EVM decision, or prove a compatible adapter. Preserve the independently expected frontier and application policy. A hash or delivered receipt alone is insufficient. |
 | P1 | Cross-chain statement compatibility | Consume independently authenticated finalized state and the exact payout/absence evidence. Keep one authoritative spent domain for each asset movement. Coordinate proof, consensus, induction and Solana. |
 
+## Current parallel work
+
+* Delivery review closed changing-head recovery, absent-note isolation and
+  exact output-slot attribution. Focused regressions and funded tests passed.
+* [Privacy bridge work](p3-salted-bridge.md) proved API compatibility of
+  the stock salted MMCS with binary WHIR. The next step is an explicit
+  versioned profile and joint privacy analysis. The existing profile is unchanged.
+* Opening-cost work saved 81,898/59,256 gas in the terminal checker
+  at rates 5/8. Both funded delivery profiles passed after integration.
+  Full opening compression is still open.
+* Settlement integrates the changes, keeps complete bills and pending
+  obligations, and coordinates application authority with the other lanes.
+
 ## Broader direction
 
 A reusable settlement layer can accept application statements backed by

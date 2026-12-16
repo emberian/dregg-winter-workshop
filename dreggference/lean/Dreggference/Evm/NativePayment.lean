@@ -169,11 +169,12 @@ private def delivered (l : Links) := seqList [
   need (eEq (eKeccakMem (c data) (c 6386)) (cd 452)),
   need (eEq (eShr (cd 516) (c 192)) (c 0x445247554d454d31)),
   fresh l 132 [64,96],verify l (c 132) 6948,pay l 132 leftId,
-  put data (c 32),put (data+32) (c 6386),
-  calldataCopy (c (data+64)) (c 516) (c 6386),
-  put (data+64+6386) (c 0),
+  put data (c 32),put (data+32) (c (352+6386)),
+  calldataCopy (c (data+64)) (c 132) (c 352),
+  calldataCopy (c (data+64+352)) (c 516) (c 6386),
+  put (data+64+352+6386) (c 0),
   cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
-  c 6464,c data,.prim (.coreOp 0xa3),stopOk]
+  c 6816,c data,.prim (.coreOp 0xa3),stopOk]
 
 def configured (l : Links) (batch delivery : Bool) : EvmProg := {
   fns := #[]

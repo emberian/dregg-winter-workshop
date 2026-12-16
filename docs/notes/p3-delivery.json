@@ -10,15 +10,15 @@
           1273430,
           594468,
           3254074,
-          3228847,
+          4428095,
           286682,
           4171642,
           5239921,
           2488358,
           3648036,
-          678636
+          680582
         ],
-        "gas": 28835120,
+        "gas": 30036314,
         "program": "0x878179ae7ad82f27e31873966e2e81fbea5d9b0ecd0ed0b00260b34de7c3f6e6",
         "compiler": "EvmDsl",
         "runtimes": {
@@ -26,58 +26,58 @@
           "transcript": 5707,
           "merkle": 2532,
           "fold": 14856,
-          "constraints": 14735,
+          "constraints": 20281,
           "pcs": 1099,
           "regular": 19103,
           "book": 24002,
           "ordinary": 11318,
           "air": 16692,
-          "router": 2961
+          "router": 2970
         }
       },
       "receipt": {
         "deliverySettled": true,
         "invoiceRetained": false,
         "memoBytes": 6386,
-        "memoMs": 1.375,
-        "proofMs": 1236.7449999451637,
+        "memoMs": 1.4100000262260437,
+        "proofMs": 1245.0649999976158,
         "transfer": {
-          "bytes": 76772,
-          "zeros": 610,
-          "floor": 3073580,
-          "gas": 13147234
+          "bytes": 76868,
+          "zeros": 633,
+          "floor": 3076730,
+          "gas": 13071546
         },
         "publication": 71711,
         "exits": [
           {
             "wire": {
-              "bytes": 77412,
-              "zeros": 560,
-              "floor": 3100680,
-              "gas": 13187915
+              "bytes": 76996,
+              "zeros": 565,
+              "floor": 3083890,
+              "gas": 13101540
             },
             "publication": 71717,
-            "proofBytes": 70464,
-            "proofMs": 1207.2599999904633,
-            "recoveryAndProofMs": 1273.250250000001,
+            "proofBytes": 70048,
+            "proofMs": 1222.5699999928474,
+            "recoveryAndProofMs": 1301.0400420000005,
             "amount": 150
           },
           {
             "wire": {
-              "bytes": 77156,
+              "bytes": 76772,
               "zeros": 574,
-              "floor": 3090020,
-              "gas": 13156416
+              "floor": 3074660,
+              "gas": 13069430
             },
             "publication": 78191,
-            "proofBytes": 70208,
-            "proofMs": 1217.1299999952316,
-            "recoveryAndProofMs": 1284.3666669999984,
+            "proofBytes": 69824,
+            "proofMs": 1217.9800000190735,
+            "recoveryAndProofMs": 1293.5946669999994,
             "amount": 50
           }
         ],
-        "throughRecipientExit": 26478577,
-        "throughAllExits": 39713184,
+        "throughRecipientExit": 26316514,
+        "throughAllExits": 39464135,
         "emptyReserves": true
       }
     },
@@ -89,15 +89,15 @@
           1122316,
           594468,
           3303535,
-          3228847,
+          4428095,
           286682,
           4171642,
           5239921,
           2488358,
           3648036,
-          678636
+          680582
         ],
-        "gas": 28733467,
+        "gas": 29934661,
         "program": "0x468936a20e23f98ead6bfdf1c1bfbeb0ce98197599d4c491e99dffc9f25bc3a0",
         "compiler": "EvmDsl",
         "runtimes": {
@@ -105,58 +105,58 @@
           "transcript": 5007,
           "merkle": 2532,
           "fold": 15085,
-          "constraints": 14735,
+          "constraints": 20281,
           "pcs": 1099,
           "regular": 19103,
           "book": 24002,
           "ordinary": 11318,
           "air": 16692,
-          "router": 2961
+          "router": 2970
         }
       },
       "receipt": {
         "deliverySettled": true,
         "invoiceRetained": false,
         "memoBytes": 6386,
-        "memoMs": 1.4599999785423279,
-        "proofMs": 6531.545000016689,
+        "memoMs": 1.3199999928474426,
+        "proofMs": 6186.604999959469,
         "transfer": {
-          "bytes": 66212,
-          "zeros": 562,
-          "floor": 2652620,
-          "gas": 11876389
+          "bytes": 66340,
+          "zeros": 575,
+          "floor": 2657350,
+          "gas": 11824691
         },
         "publication": 71711,
         "exits": [
           {
             "wire": {
-              "bytes": 66404,
-              "zeros": 525,
-              "floor": 2661410,
-              "gas": 11906561
+              "bytes": 66244,
+              "zeros": 543,
+              "floor": 2654470,
+              "gas": 11844406
             },
             "publication": 71717,
-            "proofBytes": 59456,
-            "proofMs": 6709.805000007153,
-            "recoveryAndProofMs": 6785.9545,
+            "proofBytes": 59296,
+            "proofMs": 6241.3550000190735,
+            "recoveryAndProofMs": 6321.708583000001,
             "amount": 150
           },
           {
             "wire": {
-              "bytes": 66340,
-              "zeros": 504,
-              "floor": 2659480,
-              "gas": 11880009
+              "bytes": 66212,
+              "zeros": 549,
+              "floor": 2653010,
+              "gas": 11818858
             },
             "publication": 78191,
-            "proofBytes": 59392,
-            "proofMs": 6263.754999995232,
-            "recoveryAndProofMs": 6336.432916000002,
+            "proofBytes": 59264,
+            "proofMs": 6288.550000011921,
+            "recoveryAndProofMs": 6367.061750000001,
             "amount": 50
           }
         ],
-        "throughRecipientExit": 23926378,
-        "throughAllExits": 35884578,
+        "throughRecipientExit": 23812525,
+        "throughAllExits": 35709574,
         "emptyReserves": true
       }
     }
