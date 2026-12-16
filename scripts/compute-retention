@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Cold recovery matrix on a completed check-compact-order fixture.
+
+Use MARKET_NODE and a private workspace. Only the new directory is written.
+Keep raw proof and identity files private, even on a failed test. The report
+contains only byte counts and outcomes. No submission is needed at any cut.
+"""
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+HEAD = b"DREGGFI/LOCAL-MARKET/HEAD/v1"
+LEDGER = b"DREGGFI/SOLANA-D12/LEDGER/v1"
+THREADS = {"DSIG_THREADS": "2", "RAYON_NUM_THREADS": "2"}
+IDENTITY = ("master", "key")
+GRANT = ("reservation", "acceptance", "ticks", "channel", "earned", "credit")
+PROOFS = ("claim.bin", "claim.tag", "spend.bin")
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def b58(data):
+    n = int.from_bytes(data, "big")
+    digits = ""
+    while n:
+        n, i = divmod(n, 58)
+        digits = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[i] + digits
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + digits
+
+
+def read(path):
+    require(path.is_file() and not path.is_symlink(), f"invalid input {path.name[:12]}")
+    return path.read_bytes()
+
+
+def head_bytes(pins):
+    body = b"".join(pins)
+    return body + hashlib.sha256(HEAD + body).digest()
+
+
+def snapshot(pin):
+    return "market-ledger-" + b58(pin)
+
+
+def history(ledger):
+    raw = read(ledger / "market-head")
+    pins = [raw[i:i + 32] for i in range(0, 128, 32)]
+    require(len(raw) == 160 and len(set(pins)) == 4 and head_bytes(pins) == raw,
+            "expected two fundings and two withdrawals from check-compact-order")
+    for pin in pins:
+        require(hashlib.sha256(LEDGER + read(ledger / snapshot(pin))).digest() == pin,
+                "damaged market snapshot")
+    return pins
+
+
+def exactly_one(paths):
+    [path] = paths
+    return path
+
+
+@contextlib.contextmanager
+def host(node, root, source, pins, grants):
+    """Start a fresh pinned endpoint with the original snapshots in order."""
+    ledger = root / "ledger"
+    ledger.mkdir()
+    for item in [snapshot(pin) for pin in pins] + grants:
+        (ledger / item).write_bytes(read(source / item))
+    head = head_bytes(pins)
+    (ledger / "market-head").write_bytes(head)
+    state = root / "host"
+    log = root / "host.log"
+    with log.open("xb") as err:
+        proc = sp.Popen([node, "compact-payout-host", "127.0.0.1:0", state],
+                        cwd=ledger, env=dict(THREADS, DREGG_MARKET_ROOT=str(ledger)),
+                        stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=err)
+    try:
+        end = time.monotonic() + 15
+        while b"Payout peer ready" not in read(log):
+            require(time.monotonic() < end and proc.poll() is None, "payout host unavailable")
+            time.sleep(.02)
+        provider = root / "provider"
+        provider.write_bytes(read(state / "provider"))
+        yield ledger, provider
+        require(proc.poll() is None and read(ledger / "market-head") == head, "host changed")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except sp.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def matrix(node, src, tmp, worker, pins):
+    state = src / worker
+    require(not state.is_symlink() and not (src / (worker + ".attempt")).is_symlink(),
+            "symlink in operator source")
+    held = exactly_one(p for p in state.iterdir() if p.is_dir() and len(p.name) == 64)
+    leaf = bytes.fromhex(held.name)
+    require(len(leaf) == 32 and not held.is_symlink(), "invalid operator leaf")
+    earned = read(held / "earned")
+    ticks = int.from_bytes(earned[72:76], "little")
+    require(len(earned) == 108 and earned[:8] == b"DTIK0001" and ticks in (1, 3),
+            "unexpected earned voucher")
+    baseline = {name: read(state / name) for name in IDENTITY}
+    baseline.update({name: read(held / name) for name in GRANT})
+    proof = {name: read(src / (worker + ".attempt") / name) for name in PROOFS}
+    marker = exactly_one(held.glob("compact-intent-*"))
+    intent = read(marker)
+    require(len(intent) == 2420, "invalid intent")
+    grants = [f"r1-{kind}-{b58(leaf)}" for kind in ("grant", "final")]
+    original = src / "order/market"
+    source_head = read(original / "market-head")
+    checks = []
+
+    def invoke(label, want, *, omit=None, cache=False, saved=False, corrupt=False, substitute=None):
+        with tempfile.TemporaryDirectory(dir=tmp) as run:
+            op = Path(run)
+            job = op / held.name
+            job.mkdir()
+            for name, data in baseline.items():
+                if name != omit:
+                    ((op if name in IDENTITY else job) / name).write_bytes(data)
+            if saved:
+                (job / marker.name).write_bytes(
+                    intent[:-1] + bytes([intent[-1] ^ 1]) if corrupt else intent)
+            if substitute is not None:
+                (job / marker.name).write_bytes(substitute)
+            if cache:
+                attempt = job / ("compact-" + b58(pins[index - 1]) + "-" + str(ticks))
+                attempt.mkdir()
+                for name, data in proof.items():
+                    if name != omit:
+                        (attempt / name).write_bytes(data)
+
+            # Always stop at the intent if the host says the lease is active.
+            # A spent response is recovered before this cut in compact::collect.
+            result = sp.run([node, "encrypted-payout", op, held.name, str(ticks), provider],
+                            cwd=op, env=dict(THREADS, DREGG_LOCAL_WORKER=worker,
+                                            DREGG_CUT_PAYOUT_INTENT="1"),
+                            stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, timeout=120)
+            require(result.returncode == want and (want == 0 or not result.stdout),
+                    f"{worker} {label}: unexpected status {result.returncode} or leaked terminal")
+            require(read(ledger / "market-head") == head_bytes(checkpoints), f"{label}: new spend")
+            require(read(original / "market-head") == source_head, "source ledger moved")
+            if want == 0:
+                require(result.stdout in pins[2:], "wrong terminal")
+                if label != "cold":
+                    require(result.stdout == pins[index], "different terminal on replay")
+            checks.append(label)
+            if want == 76:
+                sig = exactly_one(job.glob("compact-intent-*"))
+                require(sig.stat().st_size == len(intent), "missing attempt signature")
+                return sig.name, read(sig)
+            return result.stdout
+
+    # Use the settled snapshot first, deriving the predecessor from the actual
+    # accepted terminal rather than assuming an order for operator withdrawals.
+    checkpoints = pins
+    with tempfile.TemporaryDirectory(dir=tmp) as work, host(
+            node, Path(work), original, checkpoints, grants) as (ledger, provider):
+        terminal = invoke("cold", 0, saved=True)
+        index = pins.index(terminal)
+        for name in baseline:
+            invoke("omit-" + name, 1, saved=True, omit=name)
+        invoke("proofs-without-intent", 1, cache=True)
+        invoke("one-bit-intent", 1, cache=True, saved=True, corrupt=True)
+        # Omit one host prerequisite at a time. Only this private test
+        # directory is changed. The source operator/host never run here.
+        for label, name in [("grant", grants[0]), ("final", grants[1]),
+                            ("predecessor", snapshot(pins[index - 1]))]:
+            missing = ledger / name
+            parked = ledger.parent / "parked"
+            missing.rename(parked)
+            try:
+                invoke("host-without-" + label, 1, saved=True)
+            finally:
+                parked.rename(missing)
+        invoke("cold-again", 0, saved=True)
+        provider_size = provider.stat().st_size
+
+    # Recreate only the ordered prefix immediately before this withdrawal.
+    # Cached proofs reproduce the original intent exactly. Fresh randomized
+    # proofs can authorize a different effect while the channel is still open.
+    checkpoints = pins[:index]
+    candidate = marker.name, intent
+    with tempfile.TemporaryDirectory(dir=tmp) as work, host(
+            node, Path(work), original, checkpoints, grants) as (ledger, provider):
+        # A real earned voucher is not a finality decision. Demonstrate this
+        # at the open head before allowing access to the active witness.
+        marker_path = ledger / grants[1]
+        parked = ledger.parent / "unsealed"
+        marker_path.rename(parked)
+        try:
+            invoke("unsealed-earned-tick", 1, cache=True)
+        finally:
+            parked.rename(marker_path)
+        require(invoke("same-candidate", 76, cache=True) == candidate, "cached intent changed")
+        invoke("claim-without-tag", 1, cache=True, omit="claim.tag")
+        partial = invoke("rebuilt-spend", 76, cache=True, omit="spend.bin")
+        regenerated = invoke("rebuilt-both", 76)
+        for name, signature in [partial, regenerated]:
+            require(name != marker.name and signature != intent, "new proof reused original intent")
+
+    # A valid fresh signature, even from the same worker over the same
+    # voucher and predecessor, cannot fill in for the committed candidate.
+    checkpoints = pins
+    with tempfile.TemporaryDirectory(dir=tmp) as work, host(
+            node, Path(work), original, checkpoints, grants) as (ledger, provider):
+        invoke("different-valid-intent", 1, cache=True, substitute=regenerated[1])
+        invoke("original-after-substitution", 0, saved=True)
+
+    return dict(worker=int(worker), ticks=ticks, terminal_position=index + 1,
+                credential_bytes=sum(map(len, baseline.values())), endpoint_bytes=provider_size,
+                intent_bytes=len(intent), attempt_bytes=sum(map(len, proof.values())), checks=checks)
+
+
+def main():
+    os.umask(0o077)
+    if len(sys.argv) != 3:
+        sys.exit("usage: compute-retention COMPLETED_COMPACT_ORDER NEW_PRIVATE_DIR")
+    src = Path(sys.argv[1]).resolve(strict=True)
+    out = Path(sys.argv[2]).absolute()
+    require(not out.resolve().is_relative_to(src), "output must be outside source")
+    node = Path(os.environ["MARKET_NODE"]).resolve(strict=True)
+    out.mkdir(mode=0o700)
+    require(not (src / "order").is_symlink() and not (src / "order/market").is_symlink(),
+            "symlink in compact order")
+    pins = history(src / "order/market")
+    with tempfile.TemporaryDirectory(dir=out) as tmp:
+        reports = [matrix(node, src, tmp, role, pins) for role in ("43", "45")]
+    require(history(src / "order/market") == pins, "original ledger changed")
+    report = json.dumps(reports, indent=2)
+    (out / "report.json").write_text(report + "\n")
+    print(report)
+
+
+if __name__ == "__main__":
+    main()
