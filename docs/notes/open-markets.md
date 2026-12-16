@@ -2,6 +2,8 @@
 
 [When does a fill have to exist?](market-arithmetic.md) examines partial fills, participation churn, delayed allocation, incremental constraint evaluation and two mechanisms designed around their certificates.
 
+[Which distinctions can change a decision?](decision-crossover.md) connects the market to Bonsai readout, with an experiment that certifies a private classifier and its downstream allocation in one proof.
+
 16 December 2026 · [Lean semantics](OpenMarket.lean) · [Private dispatch](epoch-mpc/hidden_elimination.py) · [Collaborative proof](../../dsig-v2/crates/dsig-dark-coord/src/bundle_proof.rs) · [Measurements](epoch-mpc/open-measurements.json)
 
 Three experiments answer different questions. A single-pair market handled one million standing tickets. A solver privately selected routes for a network of 4,096 participants. A smaller three-role computation produced a publicly checkable proof for 64 decisions over five participant schedules. The larger runs have no such proof.
