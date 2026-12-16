@@ -1,7 +1,7 @@
 """Compile a chain-pinned S03 deployment, rehearse it, and check public receipts.
 
 There is no signing path. All transaction submissions go to a new local Anvil.
-The remote reader only fetches blocks, code, public vault fields and receipts.
+The remote reader only fetches public data and requests unsigned gas estimates.
 """
 import argparse
 import hashlib
@@ -60,9 +60,10 @@ def create_plan(chain, deployer, nonce, rate):
     bootstrap = computed(deployer, nonce + len(NAMES))
     vault = computed(bootstrap, 1)
     profile = PROFILES[rate]
-    programs = bundle(profile, True, vault, addrs, salted=True, delivery=True,
-                      chain_id=chain, include_vault=True)
-    require([p["name"] for p in programs] == [*NAMES, "vault"] and NAMES[-1] == "router",
+    programs = bundle(profile, folded=True, pool=vault, addresses=addrs, joint=False,
+                      salted=True, delivery=True, chain_id=chain, include_vault=True)
+    require(len(NAMES) == 11 and NAMES[-1] == "router"
+            and [p["name"] for p in programs] == [*NAMES, "vault"],
             "unexpected compiler output order")
     vk = prefixed(key(profile, True, salted=True))
     pool = digest(b"DreggFi/S03/payment/v1" + binary(vk))
@@ -205,6 +206,7 @@ def rehearse(plan):
 def reader(url):
     def rpc(method, *params):
         require(method in {"eth_chainId", "eth_call", "eth_getBlockByNumber", "eth_getCode",
+                           "eth_getTransactionCount", "eth_estimateGas",
                            "eth_getTransactionReceipt", "eth_getTransactionByHash"}, "read-only RPC")
         body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
         result = json.loads(subprocess.check_output([
@@ -217,6 +219,26 @@ def reader(url):
     return rpc
 
 
+def estimate_next(rpc, plan):
+    """Estimate the exact next CREATE against live rules, without editing the plan."""
+    chain = int(rpc("eth_chainId"), 16)
+    require(chain in NETWORKS and chain == plan["chainId"], "wrong chain")
+    sender = plan["deployer"]
+    nonce = int(rpc("eth_getTransactionCount", sender, "pending"), 16)
+    index = nonce - plan["nonce"]
+    require(0 <= index < len(plan["txs"]), "pending nonce is outside this plan")
+    tx = plan["txs"][index]
+    require(tx["nonce"] == nonce and tx["address"] == computed(sender, nonce), "wrong CREATE")
+    request = {"from": sender, "nonce": hex(nonce), "data": tx["data"], "value": "0x0"}
+    # The local Osaka limit can be substantially below just the target
+    # network's code-storage charge. Do not pass it as an estimation cap.
+    gas = int(rpc("eth_estimateGas", request, "pending"), 16)
+    require(gas > 0 and int(rpc("eth_getTransactionCount", sender, "pending"), 16) == nonce,
+            "invalid estimate or pending nonce changed")
+    return dict(chainId=chain, deployer=sender, name=tx["name"], nonce=nonce,
+                address=tx["address"], estimatedGas=gas, localOsakaGas=tx["gasUsed"])
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="command", required=True)
@@ -226,11 +248,18 @@ def main():
     plan_cli.add_argument("--nonce", type=int, required=True)
     plan_cli.add_argument("--rate", type=int, default=RATE, choices=[RATE])
     plan_cli.add_argument("--output", type=Path, required=True)
+    estimate = sub.add_parser("estimate", help="estimate the next pending CREATE on the target RPC")
+    estimate.add_argument("directory", type=Path)
+    estimate.add_argument("--rpc", required=True)
     verify = sub.add_parser("verify", help="rebuild the plan and verify the final constructor receipt")
     verify.add_argument("directory", type=Path)
     verify.add_argument("--rpc", required=True)
     verify.add_argument("--tx-hash", required=True, help="transaction hash for the last CREATE")
     args = cli.parse_args()
+    if args.command == "estimate":
+        plan = json.loads((args.directory / "plan.json").read_text())
+        print(json.dumps(estimate_next(reader(args.rpc), plan)))
+        return
     if args.command == "plan":
         path = args.output / "plan.json"
         args.output.mkdir(parents=True, exist_ok=True)
@@ -238,6 +267,8 @@ def main():
         obj = rehearse(create_plan(args.chain_id, args.deployer, args.nonce, args.rate))
         print(f"Osaka rehearsal completed in {obj['totalGas']:,} gas "
               f"({obj['totalGasLimit']:,} with margins)")
+        if obj["chainId"] != 31337:
+            print("Local Osaka gas limits only. Estimate each CREATE on Sepolia before signing.")
     else:
         path = args.directory / "ethereum-deployment.json"
         require(re.fullmatch("0x[0-9a-fA-F]{64}", args.tx_hash), "bad bootstrap transaction hash")

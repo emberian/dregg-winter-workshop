@@ -11,6 +11,35 @@ uses an empty memo and needs no publication. This is experimental testnet
 software. The proof has no certified privacy tier. Deposits, withdrawals,
 gas payers and transfer timing are public.
 
+### Checking the Sepolia deployment
+
+The [vault](https://sepolia.etherscan.io/address/0x8461d91c0f17cfb7945646b4a911ad92f7bfef40)
+and [router](https://sepolia.etherscan.io/address/0xba7a2b51f7d4ab932fa1822690d0767524007d93)
+were linked for Sepolia chain 11155111. The
+[bootstrap transaction](https://sepolia.etherscan.io/tx/0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd)
+completed at block 12,347,498. The twelve successful creation transactions
+used 227,159,995 gas and cost 0.001634613045822253 test ETH. Four earlier
+attempts with local gas limits failed and cost another 0.000074935222204950
+test ETH. The fresh build begins at nonce 4 to account for those attempts.
+
+To reconstruct the deployment record, run the following commands from
+the repository root with the toolchain below and a Sepolia RPC that serves
+state at the deployment block. They send no public transactions.
+
+```sh
+work=$(mktemp -d)
+scripts/prepare-evm-payment plan --chain-id 11155111 --nonce 4 \
+  --deployer 0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500 --output "$work"
+scripts/prepare-evm-payment verify "$work" --rpc "$RPC_URL" \
+  --tx-hash 0x8658385f1a7202aef16640d0c0b84ebba4da17e72a0f7a210b8311ab2c9e7fdd
+```
+
+The SHA-256 digest of `ethereum-deployment.json` is
+`10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
+The contract sources and linker at commit `d07adc24c` reproduce this build.
+
+### Rehearsing a new deployment
+
 The payment vault uses the depth-16 vault handlers with a restricted
 selector table. Only the registered router can invoke the spend handler,
 which checks initialization, the ETH asset, the known root, both nullifiers,
@@ -40,8 +69,22 @@ deposit publication, and checks refusal of a changed router, direct spend
 and repeated initialization. Every transaction is a zero-value CREATE.
 Addresses depend on the sender and nonces. Submit in the listed order
 and verify the preceding receipt before advancing. If resuming, check
-each mined address and runtime against the plan first. The gas limits
-include margins. Set fee caps separately.
+each mined address and runtime against the plan first.
+
+**The plan's gas limits apply only to local Osaka.** Sepolia may charge
+substantially more for code storage. For example, the
+[24,002-byte lookup table](https://sepolia.etherscan.io/tx/0x0e11cafb8d9742ba221124834bea2cf827144e4299cfc3cbf4c7fe2c6b015cb8)
+cost 5,239,921 gas on Anvil and 37,321,687 on Sepolia.
+Estimate each creation against the target network just before signing,
+including the bootstrap after all its dependencies have landed.
+
+```sh
+scripts/prepare-evm-payment estimate "$work" --rpc "$RPC_URL"
+```
+
+This uses the deployer's pending nonce. Check it against the next expected
+transaction. Set gas limits with headroom and fee caps in the signer.
+Leave the original plan unchanged for reproducible verification.
 
 Eleven transactions install the linked verifier. The last installs a
 [bootstrap](script/PaymentBootstrap.sol) that checks all eleven code

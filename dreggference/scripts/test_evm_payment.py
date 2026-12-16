@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from evm_payment import (
-    check_receipt, create_plan, digest, DISABLED, reader, sig, words, prefixed,
+    check_receipt, computed, create_plan, digest, DISABLED, estimate_next, reader, sig, words, prefixed,
 )
 from p3_native_jaune import bundle
 
@@ -28,6 +28,29 @@ class PaymentPlanTest(unittest.TestCase):
             for flags in [{}, {"delivery": True}, {"joint": True, "delivery": True, "salted": True}]:
                 with self.assertRaises(ValueError):
                     bundle(None, True, "", [], chain_id=11155111, **flags)
+
+    def test_estimate_without_osaka_cap(self):
+        sender = "0x" + "12" * 20
+        tx = dict(name="book", data="0x1234", nonce=11, address=computed(sender, 11),
+                  gas=6312905, gasUsed=5239921)
+        plan = dict(chainId=11155111, deployer=sender, nonce=11, txs=[tx])
+
+        def rpc(method, *args):
+            if method == "eth_chainId":
+                return "0xaa36a7"
+            if method == "eth_getTransactionCount":
+                self.assertEqual(args, (sender, "pending"))
+                return "0xb"
+            self.assertEqual(method, "eth_estimateGas")
+            self.assertEqual(args, ({"from": sender, "nonce": "0xb", "data": "0x1234",
+                                     "value": "0x0"}, "pending"))
+            return hex(37619058)
+
+        quote = estimate_next(rpc, plan)
+        self.assertEqual(quote["estimatedGas"], 37619058)
+        self.assertEqual(tx["gas"], 6312905)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            estimate_next(rpc, dict(plan, nonce=12))
 
     def test_anchored_receipt(self):
         user, boot, router, vault = ["0x" + x * 20 for x in ("11", "22", "33", "44")]
