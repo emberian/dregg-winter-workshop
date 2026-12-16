@@ -66,6 +66,14 @@ def check(kernels, n):
     return int(agrees), int(certified)
 
 
+def make_fixtures():
+    rng = Random(5016)
+    def row():
+        points = [0, *sorted(rng.sample(range(1, 32), 3)), 32]
+        return [b-a for a, b in zip(points, points[1:])]
+    return [[[row() for _ in range(4)] for _ in range(8)] for _ in range(128)]
+
+
 def run():
     if not __debug__:
         raise RuntimeError("checks need assertions")
@@ -85,11 +93,7 @@ def run():
             assert u*b >= a*v
             cases += 1
     print("finite differing-winner pairs", cases)
-    rng = Random(5016)
-    def row():
-        points = [0, *sorted(rng.sample(range(1, 32), 3)), 32]
-        return [b-a for a, b in zip(points, points[1:])]
-    fixtures = [[ [row() for _ in range(4)] for _ in range(8)] for _ in range(128)]
+    fixtures = make_fixtures()
     print("units  same_winner  certified  total")
     for n in (16, 64, 256, 1024):
         same, cert = map(sum, zip(*(check(k, n) for k in fixtures)))
