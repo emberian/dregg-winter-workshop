@@ -1,5 +1,6 @@
 import { DreggFiApi, type JsonObject } from "./api";
 import pins from "./flows/service-pins.json";
+import type { EthPins } from "./buyer/eth-pins";
 
 export const serviceSite = "https://fi-demo.dregg.pro";
 export const tokenPrice = Number(pins.unit_price) * pins.ticks_per_token;
@@ -9,7 +10,12 @@ export const orderLimit = 64;
 const pendingMs = 15_000;
 const ttl = 60_000;
 
-type ReadyOffer = typeof pins & {
+export type ServicePins = typeof pins | EthPins;
+export function offerPath(service: ServicePins) {
+  return "chain_id" in service ? "/v1/eth/inference/offer" : "/v1/inference/offer";
+}
+
+type ReadyOffer = ServicePins & {
   available: true;
   status: "ready";
   observed_unix_s: number;
@@ -51,26 +57,28 @@ function fresh(stamp: unknown, now: number): stamp is number {
 
 // A negative report conveys public availability only. It never describes
 // someone's order, the number of tokens left or an estimated wait time.
-export function report(data: JsonObject): WorkerReport {
+export function report(data: JsonObject, service: ServicePins = pins): WorkerReport {
   const now = Date.now();
   const { status, available, observed_unix_s: observed, checked_unix_s: checked } = data;
-  if (data.version !== pins.version || typeof status !== "string") return unavailable;
+  if (data.version !== service.version || typeof status !== "string") return unavailable;
   if (!fresh(observed, now)) return stale;
   if (available === false && Object.hasOwn(pending, status)) {
     const state = status as keyof typeof pending;
     const [title, detail] = pending[state];
-    return { state, title, detail, observed: observed * 1000, expires: observed * 1000 + ttl };
+    return { state, title, observed: observed * 1000, expires: observed * 1000 + ttl,
+      detail: "chain_id" in service && state === "settlement_pending"
+        ? "New orders reopen after the previous Ethereum payment settles." : detail };
   }
   if (available !== true || status !== "ready") return unavailable;
   if (!fresh(checked, now) || checked > observed) return stale;
-  if (Object.entries(pins).some(([name, value]) => data[name] !== value))
+  if (Object.entries(service).some(([name, value]) => data[name] !== value))
     return { state: "mismatch", title: "Offer mismatch",
       detail: "The worker, model, network or terms differ from the installed buyer. Funding is disabled." };
   // Only release pins and checked timestamps may enter the downloaded file.
   return {
     state: "ready", title: "Worker available", detail: "The buyer confirms availability again before funding.",
     observed: observed * 1000, expires: checked * 1000 + ttl,
-    offer: { ...pins, available: true, status: "ready", observed_unix_s: observed, checked_unix_s: checked },
+    offer: { ...service, available: true, status: "ready", observed_unix_s: observed, checked_unix_s: checked },
   };
 }
 
@@ -84,12 +92,13 @@ export function watchWorker(
   root: HTMLElement,
   render: (value: WorkerReport) => void,
   button?: HTMLButtonElement,
+  service: ServicePins = pins,
 ) {
   let disposed = false;
   let inFlight = false;
   let timer: number | undefined;
   let next = 0;
-  const active = () => !disposed && root.isConnected && !root.hidden && !document.hidden;
+  const active = () => !disposed && root.isConnected && !root.closest("[hidden]") && !document.hidden;
 
   async function refresh() {
     if (disposed || inFlight) return;
@@ -99,7 +108,7 @@ export function watchWorker(
     render(checking);
     let result: WorkerReport;
     try {
-      result = report(await api.request("/v1/inference/offer", { timeoutMs: 6000 }));
+      result = report(await api.request(offerPath(service), { timeoutMs: 6000 }), service);
     } catch {
       result = unavailable;
     }

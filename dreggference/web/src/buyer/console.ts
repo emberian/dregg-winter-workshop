@@ -5,12 +5,14 @@ import { MAX_FEE, sessionWallet, walletReserve, wallets, type FundingWallet } fr
 import { payment, paymentStorage, type PaymentStorage } from "./payment";
 import { BuyerRuntime, compileBuyer } from "./runtime";
 import { buy, listOrders, type BuyerOrder } from "./session";
+import { ethAmount, ethNetwork, type EthPins } from "./eth-pins";
+import { connectEth, ethBalance, type EthPayer } from "./eth-payment";
 import { displayOrder } from "./order-view";
 import { checkFile, deleteModel, loadModel, ModelError, modelSize } from "./model-loader";
 
 const price = (value: number) => value.toLocaleString("en-US") + " lamports";
 
-function layout(weights: string) {
+function layout(weights: string, eth?: EthPins) {
   return `
     <div class="cp-model">
       <div class="cp-line">
@@ -60,10 +62,10 @@ function layout(weights: string) {
         </div>
         <button type="button" data-lock hidden>Lock buyer</button>
       </div>
-      <p data-identity>Use your DreggFi passkey to protect deposits and open encrypted orders saved in this browser.</p>
+      <p data-identity>Use your DreggFi passkey to protect orders and receipts saved in this browser.</p>
       <div data-account hidden>
         <div class="cp-line">
-          <h2><label for="cp-wallet">Devnet payer</label></h2>
+          <h2><label for="cp-wallet">${eth ? ethNetwork(eth) : "Devnet"} payer</label></h2>
           <div class="cp-row">
             <select id="cp-wallet" data-wallet></select>
             <button type="button" data-connect>Connect</button>
@@ -74,7 +76,8 @@ function layout(weights: string) {
           <code data-address></code>
           <div class="cp-line"><p data-balance role="status"></p>
             <div class="cp-row">
-              <a href="https://faucet.solana.com/" target="_blank" rel="noopener noreferrer">Devnet faucet ↗</a>
+              ${eth ? '<a href="#sepolia">Ethereum wallet</a>' :
+                '<a href="https://faucet.solana.com/" target="_blank" rel="noopener noreferrer">Devnet faucet ↗</a>'}
               <button type="button" data-refresh-balance>Check balance</button>
             </div>
           </div>
@@ -101,18 +104,20 @@ function layout(weights: string) {
     </section>`;
 }
 
-type Account = { vault: VaultWasm; storage: PaymentStorage };
-async function clearVault(vault: VaultWasm) {
+type Account = { vault?: VaultWasm; storage: PaymentStorage };
+async function clearVault(vault?: VaultWasm) {
+  if (!vault) return;
   try { await vault.clear(); }
   finally { vault.dispose(); }
 }
 
-async function openAccount(create: boolean, signal: AbortSignal): Promise<Account> {
+async function openAccount(create: boolean, signal: AbortSignal, ethereum: boolean): Promise<Account> {
   if (create && hasHardwarePasskey()) throw new Error("Use the existing passkey.");
   const secret = await (create ? createHardwarePasskey() : unlockHardwarePasskey());
   try {
     signal.throwIfAborted();
     const storage = await paymentStorage(secret.prf);
+    if (ethereum) return { storage };
     // Only open notes and derive leases here. The buyer doesn't need a
     // competing pool of proof workers alongside the Bonsai runtime.
     const vault = await VaultWasm.load({ threads: 1 });
@@ -130,8 +135,9 @@ async function openAccount(create: boolean, signal: AbortSignal): Promise<Accoun
   }
 }
 
-export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weights: string) {
-  panel.innerHTML = layout(weights);
+export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weights: string, eth?: EthPins) {
+  const html = layout(weights, eth);
+  panel.innerHTML = eth ? html.replace(/(id|for|aria-describedby)="cp-/g, '$1="eth-cp-') : html;
   const get = <T extends HTMLElement = HTMLElement>(name: string) => panel.querySelector<T>(`[data-${name}]`)!;
   const button = (name: string) => get<HTMLButtonElement>(name);
   const show = (name: string, text: string) => { get(name).textContent = text; };
@@ -157,14 +163,15 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   let runtime: BuyerRuntime | undefined;
   let prepared: string | undefined;
   let account: Account | undefined;
-  let payer: FundingWallet | undefined;
-  let funds: { balance: number; reserve: number } | undefined;
+  let payer: FundingWallet | EthPayer | undefined;
+  let funds: { balance: bigint; reserve: bigint } | undefined;
   let orders: BuyerOrder[] = [];
   let selected: BuyerOrder | undefined;
 
-  const providers = wallets();
+  const providers = eth ? [] : wallets();
   for (const [index, provider] of providers.entries()) choices.add(new Option(provider.name, String(index)));
-  choices.add(new Option("Temporary address", "temporary"));
+  if (eth) choices.add(new Option("Ethereum wallet", "ethereum"));
+  else choices.add(new Option("Temporary address", "temporary"));
 
   function draw() {
     if (signal.aborted) return;
@@ -173,8 +180,9 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     const ready = prepared === prompt.value && !!runtime;
     const fee = Math.ceil(count / leaseTokens) * MAX_FEE;
     const cap = count * tokenPrice;
-    const required = cap + fee + (funds?.reserve ?? 0);
-    const short = !!funds && funds.balance < required;
+    const required = eth ? BigInt(eth.unit_price) * BigInt(count * 4)
+      : BigInt(cap + fee) + (funds?.reserve ?? 0n);
+    const short = !!funds && (eth ? funds.balance <= required : funds.balance < required);
     prompt.disabled = gpu.disabled = busy || !!preparing;
     model.disabled = button("load-model").disabled = button("delete-model").disabled =
       busy || !!preparing || !!loading;
@@ -202,14 +210,18 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     button("stop").hidden = !operation && !preparing;
     button("stop").disabled = !!(operation ?? preparing)?.signal.aborted;
     button("stop").textContent = preparing ? "Stop preparation" : "Stop order";
-    button("fund").textContent = count ? "Fund and run · up to " + price(cap + fee) : "Fund and run";
+    button("fund").textContent = count ? "Fund and run · " +
+      (eth ? ethAmount(required) + " + gas" : "up to " + price(cap + fee)) : "Fund and run";
     show("length", bytes.toLocaleString("en-US") + " / 16,384 bytes");
     prompt.setAttribute("aria-invalid", String(bytes > 16384));
-    show("cost", count ? price(cap) + " in deposits + up to " + price(fee) + " in network fees. Keep Compute open during the run." : "");
-    show("need", short ? "Payer needs " + price(required) + " including its rent reserve." : "");
+    show("cost", count && eth ? ethAmount(required) + " in public deposits. Review gas in your wallet for each lease." :
+      count ? price(cap) + " in deposits + up to " + price(fee) + " in network fees. Keep Compute open during the run." : "");
+    show("need", short ? "Payer needs " + (eth ? ethAmount(required) + " plus gas." :
+      price(Number(required)) + " including its rent reserve.") : "");
     if (payer) {
       show("address", payer.address);
-      show("balance", funds ? price(funds.balance) + " balance · " + price(funds.reserve) + " reserve" : "Balance unknown");
+      show("balance", !funds ? "Balance unknown" : eth ? ethAmount(funds.balance) + " balance" :
+        price(Number(funds.balance)) + " balance · " + price(Number(funds.reserve)) + " reserve");
     }
     get("orders").hidden = !account;
     history.hidden = orders.length === 0;
@@ -397,9 +409,9 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   history.onchange = () => select(orders.find(order => order.orderId === history.value));
   for (const name of ["create", "unlock"]) {
     button(name).onclick = () => void task("Opening passkey…", "Could not open buyer. Check passkey PRF and browser storage.", async () => {
-      const opened = await openAccount(name === "create", signal);
+      const opened = await openAccount(name === "create", signal, !!eth);
       try {
-        const saved = await listOrders(opened.storage);
+        const saved = await listOrders(opened.storage, !!eth);
         signal.throwIfAborted();
         account = opened;
         orders = saved;
@@ -424,27 +436,42 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   async function balance() {
     funds = undefined;
     draw();
-    const [balance, reserve] = await Promise.all([payer!.balance(signal), walletReserve(signal)]);
+    if (!payer) return;
+    if ("provider" in payer) {
+      const balance = await ethBalance(payer);
+      signal.throwIfAborted();
+      funds = { balance, reserve: 0n };
+      return;
+    }
+    const [balance, reserve] = await Promise.all([payer.balance(signal), walletReserve(signal)]);
     signal.throwIfAborted();
-    funds = { balance, reserve };
+    funds = { balance: BigInt(balance), reserve: BigInt(reserve) };
   }
   choices.onchange = () => {
     payer = funds = undefined;
     draw();
   };
-  button("connect").onclick = () => void task("Connecting payer…", "Cannot connect or check this Devnet payer.", async () => {
-    payer = await (choices.value === "temporary" ? sessionWallet() : providers[Number(choices.value)]!.connect());
+  const walletError = eth ? "Select " + ethNetwork(eth) + " and the payer account in your browser wallet, then reconnect."
+    : "Cannot connect or check this Devnet payer.";
+  button("connect").onclick = () => void task("Connecting payer…", walletError, async () => {
+    payer = eth ? await connectEth() : await (choices.value === "temporary" ? sessionWallet() : providers[Number(choices.value)]!.connect());
     signal.throwIfAborted();
     await balance();
   });
-  button("refresh-balance").onclick = () => void task("Checking Devnet…", "Cannot read Devnet. Check the balance again.", balance);
+  button("refresh-balance").onclick = () => void task("Checking balance…", walletError, async () => {
+    try { await balance(); }
+    catch (error) { if (eth) payer = undefined; throw error; }
+  });
   button("fund").onclick = () => {
     if (!offer || !offerCurrent(offer) || button("fund").disabled || prepared !== prompt.value ||
         quantity.valueAsNumber !== count || !account || !payer || !runtime) return;
-    const request = {
-      tokens: count, prompt: prepared, maxLamports: count * tokenPrice, runtime,
-      storage: account.storage, fund: payment(account.vault, payer, account.storage),
-    };
+    const common = { tokens: count, prompt: prepared, runtime, storage: account.storage };
+    const request = eth && "provider" in payer
+      ? { ...common, maxWei: BigInt(count * 4) * BigInt(eth.unit_price), payer }
+      : !eth && account.vault && "deposit" in payer
+        ? { ...common, maxLamports: count * tokenPrice, fund: payment(account.vault, payer, account.storage) }
+        : undefined;
+    if (!request) return;
     void task("", "Order interrupted. Check saved deposits before funding another order.", async () => {
       operation = new AbortController();
       buying = true;
