@@ -55,6 +55,11 @@ pub fn run(
     if images.is_empty() || parent.len() != 2048 || child.len() != 2048 {
         return Err("invalid transition dimensions");
     }
+    // Two live sides may share most of their chunk tree (e.g. program
+    // capitalization changes). Bound input expansion and proved work separately.
+    let share = matches!(mode, "shared" | "wide" | "joined" | "single" | "packed");
+    let budget = 65_536;
+    let input_budget = if share { 2 * budget } else { budget };
     let mut count = 0;
     for (_, data) in images {
         if data.is_empty() {
@@ -66,17 +71,20 @@ pub fn run(
         } else {
             tree + 31
         };
-        if count > 65_536 {
+        if count > input_budget {
             return Err("workshop compression budget");
         }
     }
     let (calls, ends) = plan(images, parent, mode != "repeat");
     assert_eq!(count, calls.len(), "schedule cost");
-    let (calls, ends) = if matches!(mode, "shared" | "wide" | "joined" | "single" | "packed") {
+    let (calls, ends) = if share {
         intern(calls, ends)
     } else {
         (calls, ends)
     };
+    if calls.len() > budget {
+        return Err("workshop compression budget");
+    }
     validate_links(&calls)?;
     let circuit = circuit();
     // Memory policy belongs to the caller, never the receipt.

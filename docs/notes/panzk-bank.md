@@ -3,9 +3,9 @@
 15 December 2026 · [compiler and receiver](../../panzk/research/bank) · 866f1a536 and 200764952
 
 **Use native replay for public CPU readers.** For a consumer that must
-check PanZK evidence, use the packed schedule with 6 GiB of headroom,
-or the shared schedule under tighter memory. The packed two-slab archive was
-543,584 B. The same complete changes and footer compressed to 8,808 B.
+check PanZK evidence, the single schedule now fits the slot 5 fixture
+under a 512 MiB process budget. Choose packed for a faster verifier
+or shared under tighter memory. The single archive was 346,724 B. The same complete changes and footer compressed to 8,808 B.
 The proof still needs the changes. It becomes interesting for a recursive
 consumer only if we can replace replay inside that consumer and bind a
 smaller public interface. This experiment does not demonstrate that step.
@@ -42,7 +42,81 @@ the plan without evaluating a compression. Input parsing, canonical
 changes, SHA256 parent and child bank hashes, footer, policy, PDAs and
 record checks execute in the local verifier outside the arithmetic proof.
 
-## Measured costs
+## Streaming the first six rounds
+
+The shared prover change starts at `bde22d507`.
+
+Two different sumchecks independently materialized far too much state.
+A 4096-lane slab has 2^26 padded row bits per column. Expanding half
+of those positions into 40-byte field elements costs 1.25 GiB per
+column. Equality, its scaled copy and three operands thus account for
+6.25 GiB before temporary folds. On a 1024-lane slab Linux VmHWM
+rose from 84,224 KiB at commitment to 1,880,500 KiB doing rows.
+With only the row fix those peaks became 83,688 and 98,004 KiB, then
+wiring took the process to 1,408,596 KiB.
+
+* [SIMD XOR/AND](../../panzk/crates/panzk-xorand/src/simd.rs) now uses
+  the slab's mixed zerocheck on one packed region. It streams equality
+  weights, keeps 729 ternary sums for the six low variables, and expands
+  only after binding them. One field element then represents 64 bits.
+* [Wiring](../../dsig-v2/crates/dsig-slab/src/wiring.rs) streams weights
+  into a 160 KiB table T[i,j] = Σ_word W(word,i) m(word,j). For each
+  adjacent pair, c0 takes the top-left entry of the corresponding
+  diagonal 2×2 block. c2 takes all four entries. Sum over pairs and
+  send through the usual padded or transparent transcript. Fold both
+  axes at the same challenge. After six rounds, regenerate the public
+  weights directly at the six challenges and evaluate each witness word
+  there. Finish with the ordinary quadratic sumcheck. The optimization
+  selects the four largest eligible blocks (at least 2^16 bits each),
+  bounding rescans by four. Remaining blocks keep the dense representation. This is not constant-space.
+
+Release on hbox, two threads, fresh processes. Each complete archive
+matched the corresponding earlier file byte for byte and verified cold.
+
+| Slot 5 schedule | Before peak KiB | After peak KiB | After prove s | Archive B |
+|---|---:|---:|---:|---:|
+| shared | 500012 | 49276 | 1.35 | 2140320 |
+| wide | 1913380 | 126720 | 1.36 | 751876 |
+| joined | 3720704 | 167344 | 1.58 | 551816 |
+| packed | 3692116 | 140640 | 1.47 | 543584 |
+| single | 7403940 | 301380 | 1.70 | 346724 |
+
+The single archive SHA256 remained
+`7236119cc55312194731ee3cba4bff74b2943b2a4590cfdef6e8f68d1c545648`.
+Three repeat runs under a 512 MiB cap gave medians of 2.00 s and
+301,196 KiB single, 1.51 s and 140,032 KiB packed. Run7's two funded
+archives also matched. Run10's 5,089,464-byte encoded credit change set
+includes Program and ProgramData. It took 42,614 calls, 23.24 s and
+372,896 KiB to prove under a 1 GiB cap. The 6,183,484-byte packed archive
+verified in 1.97 s of Rust verification and produced the same certified
+record and published root as the paid local result. This comparison did
+not make the arithmetic proof a verifier of loader policy.
+
+Replay the sweep by decompressing fixtures/fill.json.gz into a private
+file and timing bank-xof prove with the corresponding mode. In the root
+workspace, run the two library test filters below. The narrow SIMD
+differential uses independent scalar columns and compares every message
+and final value across 1 to 128 lanes. Wiring compares against dense
+rounds with repeated positions, a nonzero offset and transcript pads.
+
+```sh
+DSIG_THREADS=2 swarm-build cargo test --offline --locked --release -j2 \
+  -p dsig-slab -p panzk-xorand --lib -- wiring:: simd::tests:: whole_uniform_proof_view --test-threads=1
+```
+
+The independent GLM review identified a selection cliff. A fractional
+threshold originally dropped four equally sized blocks from the streamed
+path when even one small segment was added. A regression now checks
+both that case and priority for a larger fifth eligible block. There is
+still a cost to layouts with many large balanced segments. The Kimi
+review led to scalar transcript comparisons for narrow packed rows,
+including the switch at 64 bits and corrupted lanes. The padded wiring
+test compares all rounds, points, terminal values and the next challenge
+against the dense prover. Neither optimization changes the verifier,
+the number of masks or the lifetime of the witness. As before, bit scans
+depend on witness contents. No constant-time property is claimed.
+
+## Original measured costs before streaming
 
 hbox, two threads, release, transparent BinTarget::Qrom128. This backend
 has no Everyday80 target. These are individual runs, with cold separate
@@ -143,7 +217,8 @@ labels cannot prove the absence of upgrades. Trust the genesis validator
 key, possession and stake locally. There is no validator-set transition,
 hidden account data, general light client or on-chain PanZK verifier.
 The CLI caps each file at 32 MiB and bounds the proof schedule at
-65,536 calls before structural interning. It returns errors for failed
+65,536 proved calls. Schedules that intern repeated subtrees admit up to
+131,072 calls before interning. It returns errors for failed
 frame decoding or proof checks. Invalid policy and malformed JSON can
 still trip assertions. Run it in a resource-limited process on bounded
 workshop files. It needs hardened parsing before serving untrusted traffic.
@@ -166,8 +241,8 @@ swarm-build python3 -B receive.py fixtures/fill.policy.json fixtures/fill.json.g
 
 Use a fresh output path. Joined archive SHA256
 `4fcf4f0e1b927d5909da780f8e16fc0c11bf7bf30c1ee7bd48dfd87256b2e8b0`.
-Change joined to prefix, shared, wide, packed or single for the sweep. Single
-used a 10 GiB cap. E's [agave fixtures](../../consensus/agave/) are a
+Change joined to prefix, shared, wide, packed or single for the sweep. The original single
+run used a 10 GiB cap. E's [agave fixtures](../../consensus/agave/) are a
 second, funded capture. From the bank project, build the separate
 certificate checker and reconstruct the published inputs from those files.
 Choose a new P. The cold second command reuses only the two archives

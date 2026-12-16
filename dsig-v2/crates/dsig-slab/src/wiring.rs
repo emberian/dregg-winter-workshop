@@ -1665,6 +1665,7 @@ impl Wiring {
     fn packed_sumcheck_in(
         &self, ch: &WiringChallenges, off: usize, words: &[u64], mut cross: Vec<BinExt>, tx: &mut Tx<'_>,
     ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+        assert!(off.is_multiple_of(64) && words.len().is_power_of_two());
         let n = words.len().trailing_zeros() as usize + 6;
         let mut rounds = Vec::with_capacity(n);
         let mut point = Vec::with_capacity(n);
@@ -1757,6 +1758,19 @@ fn block_table_point(point: &[BinExt], off: usize, vars: usize, n: usize) -> Vec
     point.iter().copied().chain((0..n - vars).map(|i| BinExt::from_bit((sel >> i) & 1 == 1))).collect()
 }
 
+// Specializing the public weights requires one replay per packed block.
+// Bound that cost even on fragmented layouts. Sorting by size rather than
+// fraction of total keeps a small extra segment from evicting all four.
+fn packed_blocks(cover: &[(usize, usize)], blocks: &[usize]) -> Vec<bool> {
+    let mut selected = vec![false; cover.len()];
+    let mut candidates: Vec<_> = blocks.iter().copied().filter(|&i| cover[i].1 >= 16).collect();
+    candidates.sort_by_key(|&i| core::cmp::Reverse(cover[i].1));
+    for i in candidates.into_iter().take(4) {
+        selected[i] = true;
+    }
+    selected
+}
+
 impl Coprocessor for Wiring {
     type Proof = WiringProof;
     type Error = WiringError;
@@ -1779,13 +1793,9 @@ impl Coprocessor for Wiring {
             slot[i] = j;
         }
 
-        // Replaying all weights once per block would be quadratic on
-        // fragmented layouts. Only stream large blocks spanning >= 1/4 of
-        // touched bits, hence at most four replays regardless of layout.
-        let total: usize = blocks.iter().map(|&i| 1usize << cover[i].1).sum();
-        let packed = |i: usize| cover[i].1 >= 16 && (1usize << cover[i].1) >= total.div_ceil(4);
+        let packed = packed_blocks(&cover, &blocks);
         let mut w: Vec<Vec<BinExt>> = blocks.iter().map(|&i| {
-            vec![BinExt::ZERO; if packed(i) { 64 * 64 } else { 1 << cover[i].1 }]
+            vec![BinExt::ZERO; if packed[i] { 64 * 64 } else { 1 << cover[i].1 }]
         }).collect();
         let (mut last, mut stray) = (0usize, false);
         self.for_each_weight(&ch, |pos, e| {
@@ -1795,7 +1805,7 @@ impl Coprocessor for Wiring {
             }
             match slot[last] {
                 usize::MAX => stray = true,
-                j if packed(last) => {
+                j if packed[last] => {
                     let row = &mut w[j][(pos % 64) * 64..][..64];
                     let mut bits = table.words[pos / 64];
                     while bits != 0 {
@@ -1820,8 +1830,8 @@ impl Coprocessor for Wiring {
             .zip(&w)
             .map(|(&i, wb)| {
                 let mut acc = BinExt::ZERO;
-                if packed(i) {
-                    return (0..64).fold(acc, |a, j| a ^ wb[65 * j]);
+                if packed[i] {
+                    return wb.chunks_exact(64).enumerate().fold(acc, |a, (j, row)| a ^ row[j]);
                 }
                 for (k, &word) in block_words(i).iter().enumerate() {
                     let mut bits = word;
@@ -1839,7 +1849,7 @@ impl Coprocessor for Wiring {
         let mut claims = Vec::with_capacity(blocks.len());
         for ((&i, wb), sent_sum) in blocks.iter().zip(w).zip(sent_sums) {
             let (off, vars) = cover[i];
-            let (rounds, point, value) = if packed(i) {
+            let (rounds, point, value) = if packed[i] {
                 self.packed_sumcheck_in(&ch, off, block_words(i), wb, tx)
             } else {
                 Self::block_sumcheck_in(block_words(i), wb, tx)
@@ -2556,6 +2566,15 @@ mod block_wiring_tests {
         let mut v = SlabVerifier::new(layout.clone(), &opening.commitment, TARGET, b"", &mut t).unwrap();
         v.run(w, proof, &mut t).map_err(|e| format!("{e:?}"))?;
         v.finish(&opening, &mut t).map_err(|e| format!("{e:?}"))
+    }
+
+    #[test]
+    fn small_extra_segment_does_not_disable_streaming() {
+        let mut blocks = vec![(0, 22); 4];
+        blocks.push((0, 6));
+        assert_eq!(packed_blocks(&blocks, &[0, 1, 2, 3, 4]), [true, true, true, true, false]);
+        blocks.push((0, 23));
+        assert_eq!(packed_blocks(&blocks, &[0, 1, 2, 3, 4, 5]), [true, true, true, false, false, true]);
     }
 
     #[test]
