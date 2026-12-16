@@ -12,99 +12,92 @@
     { id: "S3", buy: false, tick: 44, qty: 14 },
   ];
 
-  // Optimal uniform clearing: at price p* = 35, dual d* = 35:
-  // Buys with tick >= 35: B0 (18) + B1 (24) + B2 (15) = 57
-  // Sells with tick <= 35: S0 (20) + S1 (22) = 42
-  // Max volume V* = 42. Strictly in-the-money buys (tick > 35): B0(18), B1(24) => sum = 42, B2 gets 0.
-  // Sells with tick <= 35: S0(20), S1(22) => both full.
-  // Surplus = (18*42 + 24*38) - (20*30 + 22*35) = (756 + 912) - (600 + 770) = 1668 - 1370 = 298.
-  // Dual upper bound at d* = 35:
-  // sum_{buy} qty * max(0, tick - d*) + sum_{sell} qty * max(0, d* - tick)
-  // = (18*7 + 24*3 + 15*0) + (20*5 + 22*0) = (126 + 72) + 100 = 298! Strong duality holds.
+  const honest = { price: 35, dual: 35, fills: [18, 24, 0, 0, 20, 22, 0, 0] };
   const SCENARIOS = {
-    honest: {
-      price: 35,
-      dual: 35,
-      fills: [18, 24, 0, 0, 20, 22, 0, 0],
-      note: "Exact primal-dual equality (Surplus = 298 == Dual UB = 298). Every strictly in-the-money order fills 100%; Farkas dual refutes any strictly higher surplus.",
-    },
-    mev: {
-      price: 35,
-      dual: 35,
-      fills: [10, 24, 8, 0, 20, 22, 0, 0],
-      note: "A corrupt sequencer underfills B0 (tick 42 > d*=35) by 8 units to hand fills to B2 (tick 35). Balanced volume (42 == 42), but primal surplus drops to 242 < 298 and violates complementary slackness!",
-    },
-    unbalanced: {
-      price: 35,
-      dual: 35,
-      fills: [18, 24, 4, 0, 20, 22, 0, 0],
-      note: "Malicious fill vector mints 4 unbacked buy units (Buy sum 46 != Sell sum 42). Conservation constraint fails immediately.",
-    },
-    "bad-dual": {
-      price: 35,
-      dual: 38,
-      fills: [18, 24, 0, 0, 20, 22, 0, 0],
-      note: "Prover submits wrong Farkas dual d* = 38 instead of d* = 35. Dual upper bound rises to 316 != primal surplus 298, failing complementary slackness.",
-    },
+    honest,
+    "alternate-dual": { ...honest, dual: 38 },
+    "bad-dual": { ...honest, dual: 39 },
+    mev: { ...honest, fills: [10, 24, 8, 0, 20, 22, 0, 0] },
+    unbalanced: { ...honest, fills: [18, 24, 4, 0, 20, 22, 0, 0] },
   };
 
+  // Same tie breaks as dark_fba::scan_histogram. Bids at this tick count
+  // toward volume, but only strictly higher bids count toward crossing.
+  function scanBook() {
+    const bids = Array(64).fill(0);
+    const asks = Array(64).fill(0);
+    for (const o of BASE_ORDERS) (o.buy ? bids : asks)[o.tick] += o.qty;
+    let demand = bids.reduce((sum, qty) => sum + qty, 0);
+    let supply = 0, volume = 0, price = 64, dual = 64;
+    for (let tick = 0; tick < bids.length; tick++) {
+      supply += asks[tick];
+      const matched = Math.min(supply, demand);
+      if (matched > volume) {
+        volume = matched;
+        price = tick;
+      }
+      demand -= bids[tick];
+      if (dual === 64 && supply >= demand) dual = tick;
+    }
+    return { volume, price, dual };
+  }
+  const book = scanBook();
+
   function verifyScenario(sc) {
-    let buySum = 0;
-    let sellSum = 0;
-    let surplus = 0;
-    let dualUb = 0;
-    let boundsOk = true;
-    let irOk = true;
-    let csOk = true;
+    let buySum = 0, sellSum = 0, surplus = 0, dualUb = 0;
+    let boundsOk = true, irOk = true;
+    const conflicts = [];
 
     const rows = BASE_ORDERS.map((o, i) => {
       const f = sc.fills[i];
       if (f < 0 || f > o.qty) boundsOk = false;
-      if (o.buy) {
-        buySum += f;
-        surplus += f * o.tick;
-        if (f > 0 && o.tick < sc.price) irOk = false;
-        if (o.tick > sc.dual && f !== o.qty) csOk = false;
-        if (o.tick < sc.dual && f !== 0) csOk = false;
-        dualUb += o.qty * Math.max(0, o.tick - sc.dual);
-      } else {
-        sellSum += f;
-        surplus -= f * o.tick;
-        if (f > 0 && o.tick > sc.price) irOk = false;
-        if (o.tick < sc.dual && f !== o.qty) csOk = false;
-        if (o.tick > sc.dual && f !== 0) csOk = false;
-        dualUb += o.qty * Math.max(0, sc.dual - o.tick);
-      }
-      let status = "Resting";
-      let statusClass = "rest";
-      if (f > 0 && f === o.qty) { status = "Filled"; statusClass = "ok"; }
-      else if (f > 0) { status = "Partial"; statusClass = "ok"; }
-      if ((o.buy && o.tick > sc.dual && f !== o.qty) || (!o.buy && o.tick < sc.dual && f !== o.qty)) {
-        status = "MEV Underfill";
+      if (o.buy) buySum += f;
+      else sellSum += f;
+
+      const sign = o.buy ? 1 : -1;
+      surplus += sign * f * o.tick;
+      if (f > 0 && sign * (o.tick - sc.price) < 0) irOk = false;
+      const margin = sign * (o.tick - sc.dual);
+      dualUb += o.qty * Math.max(0, margin);
+
+      let status = f === 0 ? "Resting" : f === o.qty ? "Filled" : "Partial";
+      let statusClass = f === 0 ? "rest" : "ok";
+      if ((margin > 0 && f !== o.qty) || (margin < 0 && f !== 0)) {
+        status = margin > 0 ? "Must fill" : "Must rest";
         statusClass = "bad";
+        conflicts.push(o.id);
       }
       return { ...o, fill: f, status, statusClass };
     });
 
     const balanced = buySum === sellSum;
-    const strongDuality = surplus === dualUb;
-    const accepted = boundsOk && balanced && irOk && csOk && strongDuality;
+    const checks = [
+      { ok: boundsOk, text: "Each fill is within the order quantity" },
+      { ok: balanced, text: `Balance · ${buySum} bought, ${sellSum} sold` },
+      { ok: irOk, text: `Order limits at price ${sc.price}` },
+      { ok: conflicts.length === 0, text: `Complementary slackness at dual ${sc.dual}${conflicts.length ? " · check " + conflicts.join(", ") : ""}` },
+      { ok: surplus === dualUb, text: `Strong duality · ${surplus} ${surplus === dualUb ? "=" : "≠"} ${dualUb}` },
+      { ok: sc.price === book.price && balanced && buySum === book.volume,
+        text: `First maximum volume · ${book.volume} units at price ${book.price}` },
+      { ok: sc.dual === book.dual, text: `First crossing · required dual ${book.dual}, proposed ${sc.dual}` },
+    ];
+    return { rows, buySum, sellSum, surplus, dualUb, checks, accepted: checks.every(c => c.ok) };
+  }
 
-    return {
-      rows,
-      buySum,
-      sellSum,
-      surplus,
-      dualUb,
-      accepted,
-      checks: [
-        { ok: boundsOk, text: "0 <= fill_i <= qty_i for all N orders" },
-        { ok: balanced, text: `Market balance: sum(buy)=${buySum} == sum(sell)=${sellSum}` },
-        { ok: irOk, text: `Individual rationality at uniform price p*=${sc.price}` },
-        { ok: csOk, text: `Complementary slackness at Farkas dual d*=${sc.dual} (no ITM underfill)` },
-        { ok: strongDuality, text: `Strong LP duality: primal surplus (${surplus}) == dual UB (${dualUb})` },
-      ],
-    };
+  function explain(sc, res) {
+    if (res.buySum !== res.sellSum) {
+      return `Buyers receive ${res.buySum} units while sellers supply ${res.sellSum}. The surplus comparison only applies to balanced trades.`;
+    }
+    if (res.surplus < res.dualUb) {
+      const reason = sc.dual === book.dual
+        ? "Moving units from B0 to the lower bid B2 keeps volume unchanged but reduces surplus."
+        : `At dual ${sc.dual}, B1 must rest and S2 must fill. The proposed trades do the opposite.`;
+      return `${reason} The bound of ${res.dualUb} exceeds the surplus of ${res.surplus} by ${res.dualUb - res.surplus}.`;
+    }
+    if (sc.dual !== book.dual) {
+      return `Dual ${sc.dual} proves the same optimal surplus of ${res.surplus}. The certificate requires ${book.dual}, the first tick where supply covers all higher bids.`;
+    }
+    return `These trades reach the upper bound of ${res.dualUb}. No balanced allocation can earn more surplus. Try a different dual while keeping the fills fixed.`;
   }
 
   function renderFba(key) {
@@ -128,14 +121,14 @@
     const verdict = document.getElementById("fba-verdict");
     verdict.className = `verdict-box ${res.accepted ? "pass" : "fail"}`;
     verdict.innerHTML = `<span class="verdict-title">${
-      res.accepted ? "ACCEPTED · FARKAS OPTIMAL (FBA1)" : "REJECTED · INVALID CLEARING CERTIFICATE"
-    }</span>${sc.note}`;
+      res.accepted ? "CLEARING CERTIFICATE ACCEPTED" : "CLEARING CERTIFICATE REJECTED"
+    }</span>${explain(sc, res)}`;
 
     document.getElementById("fba-metrics").innerHTML = [
-      ["Uniform Price p*", sc.price],
-      ["Farkas Dual d*", sc.dual],
-      ["Cleared Volume", `${res.buySum} / ${res.sellSum}`],
-      ["Primal vs Dual UB", `${res.surplus} vs ${res.dualUb}`],
+      ["Trade price", sc.price],
+      ["Proposed dual", sc.dual],
+      ["Bought / sold", `${res.buySum} / ${res.sellSum}`],
+      ["Surplus vs bound", `${res.surplus} vs ${res.dualUb}`],
     ]
       .map(([k, v]) => `<div class="kv-item"><dt>${k}</dt><dd>${v}</dd></div>`)
       .join("");
@@ -147,8 +140,10 @@
 
   document.querySelectorAll(".chip[data-scenario]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".chip[data-scenario]").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
+      document.querySelectorAll(".chip[data-scenario]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
       renderFba(btn.dataset.scenario);
     });
   });

@@ -512,6 +512,7 @@ pre code { background: none; padding: 0; font-size: inherit; }
 @media (max-width: 900px) {
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .fba-grid, .two-col { grid-template-columns: minmax(0, 1fr); }
+  .fba-verdict-col { grid-row: 1; }
   .arch-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
@@ -519,5 +520,9 @@ pre code { background: none; padding: 0; font-size: inherit; }
   .topbar { padding: 0.75rem 1rem; }
   .nav { gap: 0.7rem; font-size: 0.82rem; }
   .stat-grid, .arch-flow, .kv-list { grid-template-columns: minmax(0, 1fr); }
+  .fba-shell { padding: 0.75rem; }
+  .fba-book :is(th, td) { padding: 0.5rem 0.15rem; }
+  .fba-book th { font-size: 0.7rem; letter-spacing: 0; }
+  .fba-book :is(.pill, code) { padding: 0.1rem 0.18rem; }
   .wrap { padding: 1.5rem 0.95rem 3rem; }
 }

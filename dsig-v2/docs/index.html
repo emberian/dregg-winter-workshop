@@ -78,34 +78,35 @@
   <section id="fba" class="section">
     <div class="section-head">
       <div>
-        <div class="eyebrow">Interactive Cryptographic Explainer</div>
-        <h2>Dark FBA Uniform Clearing &amp; Farkas Optimality Check</h2>
+        <div class="eyebrow">Dark FBA · Farkas optimality</div>
+        <h2>Can two dual prices prove the same surplus?</h2>
       </div>
       <p class="section-note">
-        Runs exact integer uniform-price clearing, complementary slackness, and adversarial MEV tamper rejection right in your browser—mirroring <code>DarkFbaClearingCert::verify()</code> and <code>DarkFbaSound.lean</code>.
+        The trade price sets what buyers pay. The dual gives an upper bound on surplus. Try three duals with the same trades, then change the fills. This browser example checks the arithmetic and tie rules on eight orders.
       </p>
     </div>
 
     <div class="fba-shell">
       <div class="fba-controls" role="group" aria-label="Dark FBA scenario presets">
-        <button class="chip active" data-scenario="honest" type="button">Honest Clearing (Max Volume)</button>
-        <button class="chip danger" data-scenario="mev" type="button">Tamper: MEV Underfill (In-the-Money)</button>
-        <button class="chip danger" data-scenario="unbalanced" type="button">Tamper: Unbalanced Buy/Sell Fill</button>
-        <button class="chip danger" data-scenario="bad-dual" type="button">Tamper: Forged Farkas Dual d*</button>
+        <button class="chip active" data-scenario="honest" type="button" aria-pressed="true">Dual 35 · first crossing</button>
+        <button class="chip" data-scenario="alternate-dual" type="button" aria-pressed="false">Dual 38 · same bound</button>
+        <button class="chip danger" data-scenario="bad-dual" type="button" aria-pressed="false">Dual 39 · loose bound</button>
+        <button class="chip danger" data-scenario="mev" type="button" aria-pressed="false">Underfill B0</button>
+        <button class="chip danger" data-scenario="unbalanced" type="button" aria-pressed="false">Unbalance fills</button>
       </div>
 
       <div class="fba-grid">
         <div class="fba-book">
-          <h3>Sealed Order Book (Revealed at Settlement)</h3>
+          <h3>Order book and proposed fills</h3>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Order</th>
                   <th>Side</th>
-                  <th>Limit Tick</th>
+                  <th>Limit</th>
                   <th>Qty</th>
-                  <th>Settled Fill</th>
+                  <th>Fill</th>
                   <th>Status</th>
                 </tr>
               </thead>
@@ -115,7 +116,7 @@
         </div>
 
         <div class="fba-verdict-col">
-          <div class="verdict-box" id="fba-verdict"></div>
+          <div class="verdict-box" id="fba-verdict" role="status"></div>
           <dl class="kv-list" id="fba-metrics"></dl>
           <ul class="check-list" id="fba-checks"></ul>
         </div>
