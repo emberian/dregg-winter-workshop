@@ -47,6 +47,7 @@ inductive PubSpec where
   deriving BEq, Hashable, Repr, Inhabited
 
 structure St where
+  compact : Bool := false
   L : Array (Array Nat) := #[]
   lmap : Std.HashMap Level Nat := {}
   E : Array (Array Nat) := #[]
@@ -234,6 +235,44 @@ partial def opRow (tag k : Nat) (v : Expr) (cut : Nat) (e : Expr) : M (Ref × Ex
 def absRow (x : Nat) (e : Expr) : M (Ref × Expr) := opRow 2 x (.bvar 0) 0 e
 def instRow (v e : Expr) : M (Ref × Expr) := opRow 0 0 v 0 e
 
+/-- Compose two adjacent application congruences under the same outer
+application. Keep the chain right-associated so the next step can join
+the same run. This only proposes a conversion for the checker below. -/
+private def composeConv : ConvCert → ConvCert → ConvCert
+  | .refl _, b => b
+  | a, .refl _ => a
+  | .trans a b, c => composeConv a (composeConv b c)
+  | .congApp f a, .congApp g b => .congApp (composeConv f g) (composeConv a b)
+  | .congApp f a, .trans (.congApp g b) c =>
+    .trans (.congApp (composeConv f g) (composeConv a b)) c
+  | a, b => .trans a b
+termination_by structural c _ => c
+
+private def fuseConv : ConvCert → ConvCert
+  | .trans a b => composeConv (fuseConv a) (fuseConv b)
+  | .symm a =>
+    match fuseConv a with
+    | .refl e => .refl e
+    | .symm b => b
+    | b => .symm b
+  | .congApp a b => .congApp (fuseConv a) (fuseConv b)
+  | .congLam x a b => .congLam x (fuseConv a) (fuseConv b)
+  | .congForall x a b => .congForall x (fuseConv a) (fuseConv b)
+  | .congProj s i a => .congProj s i (fuseConv a)
+  | a => a
+
+/-- Choose a congruence chain only at the exact original endpoints. -/
+def compactConv (T : TCtx) (Γ : LCtx) (c : ConvCert) (A B : Expr) : ConvCert :=
+  let fused := fuseConv c
+  if checkConv T Γ fused = some (A, B) then fused else c
+
+theorem compactConv_checked (T : TCtx) (Γ : LCtx) (c : ConvCert) (A B : Expr)
+    (h : checkConv T Γ c = some (A, B)) :
+    checkConv T Γ (compactConv T Γ c A B) = some (A, B) := by
+  unfold compactConv
+  dsimp only
+  split <;> assumption
+
 mutual
 partial def convRow (env : Env) (Γ : LCtx) (c : ConvCert) : M (Ref × Expr × Expr) := do
   let g ← ctxRow Γ
@@ -340,14 +379,26 @@ partial def convBinder (env : Env) (Γ : LCtx) (g : Ref) (t x : Nat) (c₁ c₂ 
   return (← push (kCongBinder t) (cells 0 g [r1, g', r3, o1, o2] (← exprRow lhs) (← exprRow rhs) 0 0 []),
     lhs, rhs)
 
+/-- Reuse a typing judgment directly for identity transports. Otherwise
+check the proposed chain at both original endpoints in this context. -/
+partial def converted (env : Env) (Γ : LCtx) (c : TyCert) (cc : ConvCert) :
+    M (Ref × Expr × Expr) := do
+  let (r, e, A) ← tyRow env Γ c
+  let T : TCtx := ⟨env, []⟩
+  let some (A', B) := checkConv T Γ cc | throw "invalid conversion certificate"
+  if A != A' then throw "conversion source differs from inferred type"
+  let compact := (← get).compact
+  if compact && A == B then return (r, e, A)
+  let chosen := if compact then compactConv T Γ cc A B else cc
+  let (rc, _, _) ← convRow env Γ chosen
+  let g ← ctxRow Γ
+  return (← push kTyConv (cells 1 g [r, rc] (← exprRow e) (← exprRow B) 0 0 []), e, B)
+
 /-- A typing row for `e : A` whose `A` is a sort (`TyCert` followed by its sort conversion). -/
 partial def sortRow (env : Env) (Γ : LCtx) (c : TyCert) (cs : ConvCert) : M (Ref × Expr × Level) := do
-  let (r, A, _) ← tyRow env Γ c
-  let (rc, _, S) ← convRow env Γ cs
+  let (r, A, S) ← converted env Γ c cs
   match S with
-  | .sort u =>
-    let g ← ctxRow Γ
-    return (← push kTyConv (cells 1 g [r, rc] (← exprRow A) (← exprRow S) 0 0 []), A, u)
+  | .sort u => return (r, A, u)
   | _ => throw "sort conversion does not end in a sort"
 
 partial def tyRow (env : Env) (Γ : LCtx) (c : TyCert) : M (Ref × Expr × Expr) := do
@@ -365,12 +416,8 @@ partial def tyRow (env : Env) (Γ : LCtx) (c : TyCert) : M (Ref × Expr × Expr)
     let ty := ci.type.instLevels ci.lparams us
     return (← push kTyAx (cells 1 g [p] (← exprRow (.const n us)) (← exprRow ty) 0 0 []), .const n us, ty)
   | .app cf cpi ca cdom => do
-    let (rf, f, _) ← tyRow env Γ cf
-    let (rpi, _, P) ← convRow env Γ cpi
-    let rfp ← push kTyConv (cells 1 g [rf, rpi] (← exprRow f) (← exprRow P) 0 0 [])
-    let (rx, x, _) ← tyRow env Γ ca
-    let (rdm, _, A) ← convRow env Γ cdom
-    let rxa ← push kTyConv (cells 1 g [rx, rdm] (← exprRow x) (← exprRow A) 0 0 [])
+    let (rfp, f, P) ← converted env Γ cf cpi
+    let (rxa, x, _) ← converted env Γ ca cdom
     match P with
     | .forallE _ B =>
       let (ro, res) ← instRow x B
@@ -396,9 +443,7 @@ partial def tyRow (env : Env) (Γ : LCtx) (c : TyCert) : M (Ref × Expr × Expr)
     return (← push kTyPi (cells 1 g [rA, g', rB, o1] (← exprRow a) (← exprRow b) 0 0 []), a, b)
   | .letE x cA cs cv cvA cb => do
     let (rA, A, _) ← sortRow env Γ cA cs
-    let (rv, v, _) ← tyRow env Γ cv
-    let (rva, _, _) ← convRow env Γ cvA
-    let rvA ← push kTyConv (cells 1 g [rv, rva] (← exprRow v) (← exprRow A) 0 0 [])
+    let (rvA, v, _) ← converted env Γ cv cvA
     let Γ' := LDecl.ldecl x A v :: Γ
     let g' ← ctxRow Γ'
     let (rb, bx, Bx) ← tyRow env Γ' cb
@@ -408,10 +453,7 @@ partial def tyRow (env : Env) (Γ : LCtx) (c : TyCert) : M (Ref × Expr × Expr)
     let a := Expr.letE A v b'
     return (← push kTyLet (cells 1 g [rA, rvA, g', rb, o1, o2, o3] (← exprRow a) (← exprRow res) 0 0 []),
       a, res)
-  | .conv c cc => do
-    let (r, e, _) ← tyRow env Γ c
-    let (rc, _, B) ← convRow env Γ cc
-    return (← push kTyConv (cells 1 g [r, rc] (← exprRow e) (← exprRow B) 0 0 []), e, B)
+  | .conv c cc => converted env Γ c cc
   | _ => throw "typing step without a flat kind (literals, projections)"
 end
 
@@ -431,6 +473,8 @@ structure Flat where
   precede the goal's own entries (`0, 0` otherwise). -/
   ifaceL : Nat := 0
   ifaceE : Nat := 0
+  /-- Public and private facts plus the goal, excluding only padding. -/
+  liveFacts : Nat
 
 def ceilLog2 (n : Nat) : Nat := Id.run do
   let mut b := 0
@@ -459,19 +503,24 @@ def resolve (npub : Nat) : Cell → Nat
 /-- Flatten `cert : pf : goal` (closed, in `env`). The public fact rows are the facts the
 certificate uses, in the order it first uses them; or, when `pubSpecs` is not empty, exactly
 `pubSpecs` in that order (a fixed interface: the public prefix then does not depend on the proof,
-and a certificate using a fact outside it is refused). -/
+and a certificate using a fact outside it is refused). Compact mode fuses congruences and
+reuses identity judgments. Default mode preserves the pinned example witness. -/
 def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
-    (pubSpecs : Array PubSpec := #[]) : Except String Flat := do
-  -- pass 1: which public facts the certificate uses
-  let run := fun (st : St) => (tyRow env [] cert).run st
-  let (_, st1) ← run {}
+    (pubSpecs : Array PubSpec := #[]) (compact : Bool := false) : Except String Flat := do
+  let some (original, target) := checkTy ⟨env, []⟩ [] cert | throw "invalid typing certificate"
+  if target != goal then throw "certificate does not conclude the goal"
+  -- Discovery is unnecessary when the caller already fixed all public rows.
+  let wanted ← if pubSpecs.isEmpty then do
+    let (_, st) ← (tyRow env [] cert).run { compact }
+    pure st.wanted
+  else pure pubSpecs
   -- pass 2: public prefixes first; a fixed interface's facts before the goal, so the prefix of
   -- every statement over one interface is the same
   let pre : M (Nat × Nat) := do
     let _ ← lvlRow .zero
     if pubSpecs.isEmpty then
       let _ ← exprRow goal
-      for spec in st1.wanted do let _ ← pubRow spec env
+      for spec in wanted do let _ ← pubRow spec env
       modify fun s => { s with sealed := true }
       return (0, 0)
     for spec in pubSpecs do let _ ← pubRow spec env
@@ -479,10 +528,10 @@ def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
     let _ ← exprRow goal
     modify fun s => { s with sealed := true }
     return (s.L.size, s.E.size)
-  let ((ifaceL, ifaceE), st2) ← pre.run {}
+  let ((ifaceL, ifaceE), st2) ← pre.run { compact }
   let pubL := st2.L.size; let pubE := st2.E.size; let pubF := st2.pubRows.size
   let ((top, pf, ty), st) ← (tyRow env [] cert).run st2
-  if ty != goal then throw "certificate does not conclude the goal"
+  if ty != goal || pf != original then throw "flattened judgment differs from certificate"
   let (nil, st) ← (ctxRow []).run st
   let nPriv := st.priv.size
   let nF := pubF + nPriv + 1
@@ -505,7 +554,7 @@ def flatten (env : Env) (goal : Expr) (cert : TyCert) (minBitsF : Nat := 0)
     Array.replicate (capF - nF) (some padIdx) ++ #[some 0]
   let goalH := (st.emap[goal]?).getD 0
   let pubIo := (L.extract 0 pubL).flatten ++ (E.extract 0 pubE).flatten ++ (F.extract 0 pubF).flatten ++ #[goalH]
-  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE⟩
+  return ⟨sh, L, E, F, L.map (lvlKind · L), E.map exprKind, kF, pubIo, ifaceL, ifaceE, nF⟩
 
 def Flat.pubWords (f : Flat) : List (BitVec 64) := f.pubIo.toList.map (BitVec.ofNat 64)
 

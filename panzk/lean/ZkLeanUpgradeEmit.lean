@@ -1,4 +1,5 @@
 import PanZk.ZkLean.LeanExport
+import PanZk.ZkLean.ProofCompiler
 import PanZk.ZkLean.UpgradeFloor
 
 /-! `ZkLeanUpgradeEmit OUTDIR`: export the bushel upgrade gate of `PanZk.ZkLean.UpgradeFloor`
@@ -75,14 +76,23 @@ def idOf (x : Exported) (n : Name) : IO Nat :=
   | some (_, i) => pure i
   | none => throw (IO.userError s!"{n} is not declared")
 
+/-- Accept compaction only if both concrete layout and live fact count fit the original budgets.
+Only a candidate with the identical public statement can replace the baseline. -/
+def flattenUpgrade (x : Exported) (cert : TyCert) : Except String PanZk.ZkLean.SlabEmit.Prover.Flat := do
+  let base ← flatten x.env x.goal cert 0 x.pubSpecs
+  let simple := ProofCompiler.elimScaffolding ⟨x.env, []⟩ [] cert
+  let .ok cand := flatten x.env x.goal simple 0 x.pubSpecs (compact := true) | return base
+  if cand.pubIo == base.pubIo && cand.shape.numWords ≤ base.shape.numWords &&
+      cand.liveFacts ≤ base.liveFacts then return cand
+  return base
+
 def emit (out stem : String) (x : Exported) : IO PanZk.ZkLean.SlabEmit.Prover.Flat := do
   let cert ← ok stem (certify x)
-  let f ← ok stem (flatten x.env x.goal cert 0 x.pubSpecs)
+  let f ← ok stem (flattenUpgrade x cert)
   let sh := f.shape
   unless statementOk sh x.env f.pubWords do throw (IO.userError s!"{stem}: statementOk refuses")
-  let padIdx := (PanZk.ZkLean.Flat.factKinds.idxOf? PanZk.ZkLean.Flat.kCtxNil).getD 0
-  let nPad := f.kF.toList.filter (· == some padIdx) |>.length
-  let nPriv := f.F.size - nPad - sh.pubF - 1
+  let nPad := f.F.size - f.liveFacts
+  let nPriv := f.liveFacts - sh.pubF - 1
   let kinds := f.kF.toList.filterMap id
   let count := fun (k : List PanZk.ZkLean.Slab.Atom) =>
     let i := (PanZk.ZkLean.Flat.factKinds.idxOf? k).getD 0
