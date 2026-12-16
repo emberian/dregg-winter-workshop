@@ -6,6 +6,9 @@
 //! - Watcher/challenger fault localization, Case A / Case B selection, and 2-round `(Coarse, Fine)`
 //!   proof generation (`StreamDisputeChallenger`).
 
+mod packed_replay;
+pub use packed_replay::{prepare_packed_bond_cell, replay_packed_capture};
+
 use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::stream_reinspire::{
     extract_h_prime_block_ntt, extract_packed_h_prime_rows_ntt, ksk_upload_dispute58_root,
@@ -5220,7 +5223,7 @@ mod tests {
         .is_err());
     }
 
-    fn make_real_ptq1_worker(k: usize, n: usize, seed_init: u64) -> Ptq1MatrixWorker {
+    pub(super) fn make_real_ptq1_worker(k: usize, n: usize, seed_init: u64) -> Ptq1MatrixWorker {
         let k_tiles = k / TILE;
         let n_tiles = n / TILE;
         let mut s = seed_init;
