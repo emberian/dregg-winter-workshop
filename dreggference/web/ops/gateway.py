@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-import http.server, mimetypes, os, urllib.error, urllib.request
+import http.server, mimetypes, os, time, urllib.error, urllib.request
 
 ROOT = "/opt/dreggfi-demo"
 UPSTREAM = "http://100.64.0.2:47920"
 LAB = "http://127.0.0.1:47923"
 OFFER = "http://100.64.0.1:47924/v1/inference/offer"
+ETH_OFFER = "http://100.64.0.1:47925/v1/eth/inference/offer"
+OFFERS = {"/v1/inference/offer": OFFER, "/v1/eth/inference/offer": ETH_OFFER}
+ETH_ACTIVITY = "/var/lib/dreggfi-eth-activity/feed.json"
 SETTLEMENT = {"/v1/intent/swap", "/v1/relay/joinsplit"}
 LAB_ENDPOINTS = {"/v1/lab/catalog", "/v1/lab/market/run", "/v1/lab/projection/run", "/v1/lab/tab/run"}
 MODEL_FILES = {
@@ -30,9 +33,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _model(self, offer=False):
+    def _model(self, offer=None):
         try:
-            url = OFFER if offer else "http://100.64.0.1:47922/status"
+            url = offer or "http://100.64.0.1:47922/status"
             with urllib.request.urlopen(url, timeout=3) as resp:
                 data = resp.read(4097)
                 if resp.status != 200 or len(data) > 4096:
@@ -158,8 +161,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
 
     def do_GET(self):
-        if self.path.partition("?")[0] == "/v1/inference/offer":
-            return self._model(offer=True)
+        if self.path.partition("?")[0] == "/v1/eth/activity":
+            try:
+                with open(ETH_ACTIVITY, "rb") as f:
+                    if not 0 <= time.time() - os.fstat(f.fileno()).st_mtime < 180:
+                        raise ValueError()
+                    data = f.read(256 * 1024)
+                    if not data or f.read(1):
+                        raise ValueError()
+            except (OSError, ValueError):
+                self.send_error(503, "Sepolia history is unavailable")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+            return
+        offer = OFFERS.get(self.path.partition("?")[0])
+        if offer:
+            return self._model(offer)
+        if self.path.startswith("/v1/eth/"):
+            self.send_error(404)
+            return
         if self.path.partition("?")[0] == "/v1/inference/status":
             return self._model()
         if self.path.startswith("/v1/"):
@@ -171,7 +197,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_POST(self):
-        if self.path.startswith(("/v1/payword/", "/v1/inference/")):
+        if self.path.startswith(("/v1/payword/", "/v1/inference/", "/v1/eth/")):
             self.close_connection = True
             self.send_error(410, "Use the native paid client")
             return

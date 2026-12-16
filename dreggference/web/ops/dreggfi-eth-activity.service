@@ -1,0 +1,18 @@
+[Unit]
+Description=Read recent DreggFi Sepolia operations from public receipts
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/dreggfi-demo/sepolia
+ExecStart=/usr/bin/python3 -I eth_activity.py ethereum-deployment.json inference-deployment.json /var/lib/dreggfi-eth-activity/feed.json
+TimeoutStartSec=180
+StateDirectory=dreggfi-eth-activity
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+MemoryMax=128M
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

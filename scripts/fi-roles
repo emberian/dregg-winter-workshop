@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Public, read-only Fi service observations. No wallet access or transaction submission."""
 import argparse
+import hashlib
 import json
 import subprocess
 import time
@@ -9,12 +10,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ORIGIN = "https://fi-demo.dregg.pro"
-PINS = json.loads((Path(__file__).resolve().parents[1] / "dreggference/web/src/flows/service-pins.json").read_text())
+WEB = Path(__file__).resolve().parents[1] / "dreggference/web"
+PINS = json.loads((WEB / "src/flows/service-pins.json").read_text())
+ETH = json.loads((WEB / "src/flows/eth-service-pins.json").read_text())["service"]
 MODEL = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
 HOSTS = {
-    "dregg-workhorse": ("systemctl", "dreggfi-demo-gateway", "dreggfi-lab", "dreggfi-bonsai-proxy.socket"),
+    "dregg-workhorse": ("systemctl", "dreggfi-demo-gateway", "dreggfi-lab", "dreggfi-bonsai-proxy.socket",
+                        "dreggfi-bonsai-eth-proxy.socket", "dreggfi-eth-activity.timer"),
     "hbox": ("systemctl --user", "dreggfi-relay", "dreggfi-sponsor"),
-    "persvati": ("systemctl --user", "dreggfi-model", "dreggfi-bonsai"),
+    "persvati": ("systemctl --user", "dreggfi-model", "dreggfi-bonsai", "dreggfi-bonsai-eth"),
 }
 
 
@@ -35,8 +39,25 @@ def wallet():
     return f"slot {s['current_slot']} · {s['min_security_tier']} · {s['leaf_count']} leaves", True
 
 
-def offer():
-    s = get("/v1/inference/offer")
+def sepolia():
+    s = get("/v1/eth/activity")
+    manifest = (WEB / "public/ethereum-deployment.json").read_bytes()
+    vault = json.loads(manifest)
+    with urllib.request.urlopen(ORIGIN + "/ethereum-deployment.json", timeout=8) as r:
+        if hashlib.sha256(r.read(65536)).digest() != hashlib.sha256(manifest).digest():
+            return "different public deployment manifest", False
+    if s["chain_id"] != 11155111 or s["contracts"] != {
+        "vault": vault["vault"], "verifier": vault["verifier"], "escrow": ETH["pool"]
+    }:
+        return "different contracts than the installed client", False
+    if not 0 <= int(time.time()) - s["observed"] < 180:
+        return "stale public activity", False
+    return f'block {s["head"]} · safe {s["safe"]} · {len(s["transactions"])} recent calls', True
+
+
+def offer(pins=PINS):
+    eth = "chain_id" in pins
+    s = get("/v1/eth/inference/offer" if eth else "/v1/inference/offer")
     reason = s.get("status")
     observed = s.get("observed_unix_s")
     if type(observed) is not int or not 0 <= int(time.time()) - observed < 60:
@@ -51,10 +72,11 @@ def offer():
     stamp = s.get("checked_unix_s")
     if type(stamp) is not int or not 0 <= int(time.time()) - stamp < 60:
         return "stale or missing quote time", False
-    if not all(type(s.get(k)) is type(v) and s[k] == v for k, v in PINS.items()):
+    if not all(type(s.get(k)) is type(v) and s[k] == v for k, v in pins.items()):
         return "offer differs from pinned deployment or price", False
     n = s["max_ticks"] // s["ticks_per_token"]
-    return f"{s['model']} · {n} tokens per lease · {s['ticks_per_token'] * int(s['unit_price'])} lamports each", True
+    unit = "wei" if eth else "lamports"
+    return f"{s['model']} · {n} tokens per lease · {s['ticks_per_token'] * int(s['unit_price'])} {unit} each", True
 
 
 def catalog():
@@ -109,7 +131,8 @@ def main():
     parser.add_argument("--hosts", action="store_true", help="check the systemd units through SSH")
     parser.add_argument("--devnet", action="store_true", help="also compare finalized pool pins and registrations")
     args = parser.parse_args()
-    jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model, "confidential offer": offer}
+    jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model,
+            "Solana offer": offer, "Sepolia history": sepolia, "Sepolia offer": lambda: offer(ETH)}
     if args.hosts:
         jobs.update({h: (lambda host=h: services(host)) for h in HOSTS})
     if args.devnet:
