@@ -891,8 +891,12 @@ dialog p:last-child {
   }
 }
 @media (max-width: 420px) {
+  /* The mobile selector already includes both workbench tools. */
+  #network-link {
+    display: none;
+  }
   .tools nav a {
-    width: 63px;
+    width: min(63px, 18vw);
     padding: 4px;
   }
   .tools {
@@ -1165,7 +1169,8 @@ dialog p:last-child {
     font-weight: 600;
     padding: 9px;
   }
-  #menu {
+  #menu,
+  #buy-link {
     display: none;
   }
 }
@@ -1221,5 +1226,95 @@ dialog p:last-child {
   #diagram .run-metric {
     position: static;
     padding: 6px 18px 0;
+  }
+}
+
+#buy-cta {
+  display: inline-block;
+  margin-top: 14px;
+  padding: 9px 15px;
+  border-radius: 7px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--deep);
+  background: var(--mint);
+}
+#buy-cta:hover {
+  background: #daffb1;
+}
+.service-work .service-panel,
+.service-work .service-steps > div {
+  padding: 22px 28px;
+  border-bottom: 1px solid var(--line);
+}
+.service-work .service-panel {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 0 0 14px 14px;
+}
+.service-work [data-terms] {
+  margin-bottom: 12px;
+}
+.service-work details {
+  margin-top: 12px;
+}
+.service-work summary {
+  font-size: 15px;
+  color: var(--green);
+  font-weight: 600;
+}
+.service-work summary + p {
+  margin-top: 10px;
+}
+.service-work a {
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.service-work a,
+.service-work code,
+.service-work dd,
+.service-work pre {
+  overflow-wrap: anywhere;
+}
+.service-work code {
+  display: inline;
+  color: var(--ink);
+}
+.service-work pre,
+.service-work dd {
+  font: 13px/1.55 var(--mono);
+  white-space: pre-wrap;
+  user-select: all;
+}
+.service-work pre {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px;
+  background: white;
+}
+.service-work dl {
+  margin-top: 10px;
+  border-radius: 6px;
+}
+.service-work dl > div {
+  padding: 12px;
+  font-size: 14px;
+}
+.service-work .service-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding-block: 24px;
+}
+.service-work [data-copied] {
+  color: var(--sub);
+  font-size: 14px;
+  margin-left: 10px;
+}
+@media (max-width: 700px) {
+  .service-work .service-panel,
+  .service-work .service-steps > div {
+    padding: 17px 18px;
   }
 }

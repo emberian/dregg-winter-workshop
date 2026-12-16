@@ -1,6 +1,7 @@
 import {mountHandoff} from "./relay-handoff";
 import {mountEvmRelay} from "./evm-relay";
 import {mountNetwork} from "./network";
+import { mountService } from "./service";
 import { mountInferenceReceipt } from "./inference-receipt";
 import { flows } from "./records";
 import { mountCheck } from "./checks";
@@ -80,6 +81,7 @@ const flowLinks: Record<string, readonly (readonly [string, string])[]> = {
 
 function buildMenu() {
   const mobile = el("mobile") as HTMLSelectElement;
+  mobile.add(new Option("Buy a token", "buy"));
   for (const flow of flows) mobile.add(new Option(captions[flow.id]![0], flow.id));
   mobile.add(new Option("Recovery desk", "recover"));
   mobile.add(new Option("Network status", "network"));
@@ -92,7 +94,10 @@ function buildMenu() {
       return '<a data-id="' + f.id + '" href="#' + f.id + '">' + svg(path) + name + "</a>";
     })
     .join("");
-  el("links").innerHTML = '<a id="network-link" href="#network">'+svg("M2 12h5l3-8 4 16 3-8h5")+"Network status</a>"+tools.map(([name, path, d]) => iconLink(name, path, d)).join("");
+  el("links").innerHTML =
+    '<a id="buy-link" href="#buy">' + svg("M2 12h2m3-5v10m5-14v18m5-14v10m3-5h2") + "Buy a token</a>" +
+    '<a id="network-link" href="#network">' + svg("M2 12h5l3-8 4 16 3-8h5") + "Network status</a>" +
+    tools.map(([name, path, d]) => iconLink(name, path, d)).join("");
   (el("wallet") as HTMLAnchorElement).href = href("/?task=wallet");
   el("wallet").setAttribute("target", "_blank");
   el("wallet").setAttribute("rel", "noopener");
@@ -197,35 +202,28 @@ function drawRecord(flow: Flow, run: Run) {
 function render() {
   const [id, mode] = location.hash.slice(1).split("/");
   const recovering = id === "recover";
-  el("desk").hidden = !recovering;
+  const buying = id === "buy";
   const network = id === "network";
-  el("network").hidden=!network;
-  el("network-link").toggleAttribute("aria-current",network);
-  el("experiment").hidden = el("sources").hidden = recovering || network;
-  if(network){
-    (el("mobile") as HTMLSelectElement).value="network";
-    window.scrollTo(0,0);
-    document.title="Network status · DreggFi";
-    el("menu").querySelector("[aria-current]")?.removeAttribute("aria-current");
-    el("crumb").textContent="Network status";
-    (el("wallet") as HTMLAnchorElement).href=href("/?task=wallet");
-    el("wallet").textContent="Devnet wallet ↗";
-    el("desk-link").textContent="Recovery desk";
-    el("desk-link").setAttribute("href","#recover");
-    if(!el("network").childElementCount)mountNetwork(el("network"));
-    return;
-  }
+  el("desk").hidden = !recovering;
+  el("service").hidden = !buying;
+  el("network").hidden = !network;
+  el("network-link").toggleAttribute("aria-current", network);
+  el("buy-link").toggleAttribute("aria-current", buying);
+  el("experiment").hidden = el("sources").hidden = recovering || network || buying;
   el("desk-link").textContent = recovering ? "Back to workbench" : "Recovery desk";
   el("desk-link").setAttribute("href", recovering ? "#inference" : "#recover");
-  if (recovering) {
-    (el("mobile") as HTMLSelectElement).value = "recover";
+  if (recovering || network || buying) {
+    const title = recovering ? "Recovery desk" : buying ? "Buy a token" : "Network status";
+    (el("mobile") as HTMLSelectElement).value = id;
     window.scrollTo(0, 0);
-    document.title = "Recovery desk · DreggFi";
+    document.title = title + " · DreggFi";
     (el("wallet") as HTMLAnchorElement).href = href("/?task=wallet");
     el("wallet").textContent = "Devnet wallet ↗";
-    el("crumb").textContent = "Recovery desk";
+    el("crumb").textContent = title;
     el("menu").querySelector("[aria-current]")?.removeAttribute("aria-current");
-    if (!el("desk").childElementCount) mountRecovery(el("desk"), href);
+    if (recovering && !el("desk").childElementCount) mountRecovery(el("desk"), href);
+    if (network && !el("network").childElementCount) mountNetwork(el("network"));
+    if (buying && !el("service").childElementCount) mountService(el("service"));
     return;
   }
   const flow = flows.find((f) => f.id === id) ?? flows.find((f) => f.id === "inference")!;
@@ -255,6 +253,7 @@ function render() {
   el("scope").textContent = flow.environment;
   el("title").textContent = flow.title;
   el("intro").textContent = flow.intro;
+  el("buy-cta").hidden = flow.id !== "inference";
   el("runs").hidden = flow.runs.length < 2;
   el("runs").innerHTML = flow.runs
     .map(

@@ -5,7 +5,7 @@ from unittest import TestCase, main
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from gateway import CHUNK, Handler, MAX_BODY, LAB, UPSTREAM, upstream
+from gateway import CHUNK, Handler, MAX_BODY, LAB, OFFER, UPSTREAM, upstream
 
 
 class Response(BytesIO):
@@ -37,9 +37,33 @@ class GatewayTest(TestCase):
         self.open = upstream.start()
         self.addCleanup(upstream.stop)
 
-    def proxy(self, headers=(), body=b"", method="POST"):
+    def test_worker_offer(self):
         h = object.__new__(Handler)
-        h.command, h.path = method, "/v1/lab/poa/step"
+        h.command, h.path = "GET", "/v1/inference/offer?ignored=1"
+        h.request_version, h.wfile = "HTTP/1.1", BytesIO()
+        h.requestline = "GET /v1/inference/offer HTTP/1.1"
+        reply = Response(b'{"version":1,"available":false}')
+        reply.status = 200
+        self.open.return_value = reply
+        h.do_GET()
+        self.open.assert_called_once_with(OFFER, timeout=3)
+        self.assertIn(b"Cache-Control: no-store", h.wfile.getvalue())
+        self.assertTrue(h.wfile.getvalue().endswith(b'{"version":1,"available":false}'))
+        h.wfile = BytesIO()
+        self.open.side_effect = OSError()
+        h.do_GET()
+        self.assertTrue(h.wfile.getvalue().endswith(b'{"version":1,"available":false}'))
+
+    def test_only_slow_posts_extend_timeout(self):
+        for route, timeout in (("/v1/relay/joinsplit", 900), ("/v1/intent/swap", 900),
+                               ("/v1/intent/swap-extra", 180)):
+            self.open.return_value = Response(b"{}")
+            self.proxy(path=route)
+            self.assertEqual(self.open.call_args.kwargs["timeout"], timeout)
+
+    def proxy(self, headers=(), body=b"", method="POST", path="/v1/lab/poa/step"):
+        h = object.__new__(Handler)
+        h.command, h.path = method, path
         h.close_connection, h.request_version = False, "HTTP/1.1"
         h.requestline, h.headers = method, Message()
         for name, value in headers:

@@ -19,11 +19,13 @@ to the unversioned vault and generates fresh proofs with the built files.
 
 ```sh
 node scripts/workbench-check.mjs - dist
+node scripts/service-check.mjs - dist
 node scripts/fresh-payment-check.mjs - dist
 ```
 
 | Entry | What runs in the browser |
 |---|---|
+| `#buy` | On fi-demo.dregg.pro, check the current offer and copy a spending limit and worker identity for the [native buyer](../../scripts/buy-confidential). Keep the prompt, Devnet payer key and recovery directory on the buyer’s computer. |
 | `#inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
 | `#swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
 | `#payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
@@ -51,6 +53,7 @@ node scripts/recipient-check.mjs "$out/DreggFi.html"
 node scripts/relay-handoff-check.mjs "$out/DreggFi.html"
 node scripts/evm-relay-check.mjs "$out/DreggFi.html"
 node scripts/network-check.mjs "$out/DreggFi.html"
+node scripts/service-check.mjs "$out/DreggFi.html"
 ```
 
 For service coverage see the [operations runbook](../../docs/notes/fi-operations.md).
@@ -105,11 +108,41 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - After clearing site data, choose **Unlock existing passkey** and select the original resident passkey. The wallet rediscovers its public ID and uses the same PRF to reopen. Creating another passkey produces a different wallet.
 - Only the public credential ID is stored in `localStorage`. PRF output, spend keys, and viewing keys are not persisted.
 - The PRF buffer is zeroed after opening the WASM vault. Locking clears the browser vault.
-- **Use a local test credential** is available only when `navigator.webdriver` is true. It creates a random test identity.
+- **Use a temporary test wallet** is available only when `navigator.webdriver` is true. It creates a random test identity.
 - Recipient descriptors are validated in WASM before notes are sealed to them.
 - The relay receives public statements, proofs, and encrypted memos—not bus salts or dummy-input indicators.
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
 - Balances sum locally discovered unspent standard notes in the daemon snapshot. Typed intent and channel notes are not counted as ordinary balances.
+
+### Try a Devnet transfer
+
+Open [the wallet](https://fi-demo.dregg.pro/?task=wallet), create a passkey
+and choose **Faucet & Shield**. The faucet deposits 25 test USDC by default.
+The deposit publishes your owner root and amount on Devnet. The wallet
+checks delivery from the encrypted feed before showing a successful result.
+
+Ask another participant to copy their public descriptor from **Vault**.
+In **Private send**, select USDC, paste that descriptor and choose the
+amount. **Direct L1** puts both notes in Pool5. The recipient can close
+the wallet before the send, then unlock with the same passkey and scan.
+The recipient can spend their note immediately after discovery. A
+**Layerless Spine** payment instead creates notes spendable on the Spine.
+The wallet will not switch settlement routes automatically.
+
+**Atomic swap** uses Pool5 notes and a fixed minimum return. The relay
+receives the order terms, fill secret and opening of the change note.
+An interrupted swap keeps its local reference pending review.
+
+With Chrome, Playwright and the built vaults, run
+`node scripts/pool5-wallet-check.mjs` to exercise two virtual passkeys,
+cold recovery, two sends and the swap against the local relay fixture.
+The test erases origin storage and destroys the wallet document between
+actions. Chrome keeps the virtual devices alive in their tabs.
+The fixture checks browser requests and builds note trees. It performs
+no Solana settlement. Adding `--devnet` requests one public deposit and
+two actual Devnet sends on fi-demo.dregg.pro. Adding `--devnet --swap`
+also submits a 10 test USDC order for at least 0.01 wSOL. The test identities
+disappear when Chrome exits.
 
 ### Local EVM to SOL recipient rehearsal
 
@@ -213,7 +246,7 @@ local proof. It does not submit a transaction.
 
 The UI never creates transaction signatures or verification verdicts. Explorer links are constructed only from syntactically valid signatures returned by the daemon. A PoI badge requires `poi_verified: true`. The inference panel shows the native client’s report.
 
-Proof duration is measured with `performance.now()` and displayed as observed. The `<75 ms` association-proof figure is a target, not a hard-coded measurement. Browser runtime and hardware determine whether it is met.
+Proof duration is measured with `performance.now()` and displayed as observed.
 
 All spending operations fail closed when assets, pool scope/root, note paths, association witnesses, or relay parameters are missing.
 
