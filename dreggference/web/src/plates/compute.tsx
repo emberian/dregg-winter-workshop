@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, onMount, Show } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { bytesToHex, hexToBytes } from "../encoding";
 import { modelSize } from "../buyer/model-loader";
 import { offerObject } from "../image";
@@ -53,7 +53,7 @@ function Tensor(p:{x:number;y:number;w:number;h:number;ink:string;cols:number;ro
 
 // The scan and packing branches depend on different inputs. The worker
 // joins matching columns before release. Only the geometry is public.
-function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) {
+function Query(p:{narrow:boolean;layer:number;matrix:number;progress:number;inspect:()=>void}) {
   const dims = createMemo(()=>shape(p.layer,p.matrix));
   const [pin,setPin] = createSignal<number>();
   const phase=()=>clip(p.progress/.34);
@@ -89,6 +89,22 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
       <path d={d} pathLength="100" stroke="#fff8d1" stroke-width="6" stroke-dasharray="4 96"
         opacity={phase()>from&&phase()<to?1:0} stroke-dashoffset={-96*clip((phase()-from)/(to-from))}/>
     </g>;
+  const weightBand=(w:number)=><>
+    <Tensor x={0} y={0} w={w} h={48} cols={16} rows={6} ink={gold} d={5}/>
+    <rect x={w*col()/16} y="0" width={w/16} height="48" fill={gold} opacity=".83"/>
+    <rect x="0" y="0" width={w} height="48" fill="transparent" role="slider" tabindex="0"
+      aria-label="Highlight an output band" aria-valuemin={1} aria-valuemax={16} aria-valuenow={col()+1}
+      aria-valuetext={`Columns ${start()} to ${end()-1}`} cursor="crosshair" onClick={pick} onKeyDown={keys}>
+      <title>Choose an output band · Escape to resume the sweep</title>
+    </rect>
+  </>;
+  const resultBand=(x:number,y:number,ink:string,label:string)=>
+    <g transform={`translate(${x} ${y})`}>
+      <Show when={p.narrow}><rect x="27" y="-23" width="67" height="17" fill="#0c263b"/></Show>
+      <text x="60" y="-11" text-anchor="middle" fill={ink}>{label}</text>
+      <Tensor x={0} y={0} w={121} h={14} cols={16} rows={1} ink={ink} d={3}/>
+      <rect x={121*col()/16} y="0" width={121/16} height="14" fill={ink}/>
+    </g>;
   return <>
     <div class="lr-flow-title">
       <div><small>Worker · Parallel paths</small><h3>One row, two independent jobs</h3></div>
@@ -96,6 +112,56 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
         target="_blank" rel="noopener">Worker loop ↗</a>
     </div>
     <div class="lr-route-scroll">
+      <Show when={!p.narrow} fallback={
+        <svg viewBox="0 0 294 552" width="100%" class="im-art lr-flow lr-portrait" role="group"
+          aria-label="Encrypted row and independent key packing meet at the worker, then two private probes check the signed answer">
+          <path d="M147 12V315M8 445H286" stroke="#8fadc0" stroke-opacity=".45" stroke-dasharray="3 5"/>
+          <g font-size="13" text-anchor="middle">
+            <text x="75" y="24" fill={sky}>PRIVATE ROW</text>
+            <text x="219" y="24" fill={lilac}>FRESH KEY</text>
+            <text x="75" y="47">{fmt(dims().k)} values</text>
+            <text x="219" y="47">Once per token</text>
+            <text x="75" y="66">H₅₁₂ · rotate</text>
+            <text x="219" y="66">Upload K</text>
+          </g>
+          {path("M75 73V90",sky,0,.13)}
+          {path("M75 135V193",sky,.13,.27)}
+          {path("M219 73V193",lilac,0,.24)}
+          {path("M75 241V302",gold,.49,.61)}
+          {path("M219 241V302",lilac,.44,.67)}
+          {path("M75 316V326Q75 347 96 347H130",gold,.61,.71)}
+          {path("M219 316V326Q219 347 198 347H164",lilac,.67,.71)}
+          {path("M147 364V382",lime,.72,.86)}
+          {path("M147 435V453",lime,.87,1)}
+          {chip(14,82,122,"Encrypt",()=>"10-bit row B",sky)}
+          <text x="65" y="171" text-anchor="end" fill={gold} font-size="13">CPU</text>
+          <text x="85" y="171" fill={gold} font-size="13">scan</text>
+          <text x="209" y="171" text-anchor="end" fill={lilac} font-size="13">Vulkan</text>
+          <text x="229" y="171" fill={lilac} font-size="13">pack</text>
+          <g transform="translate(14 193)">
+            {weightBand(122)}
+          </g>
+          {chip(158,190,122,"H′ × K",()=>Math.ceil(dims().n/2048)+" × 2,048",lilac)}
+          <g {...button("Inspect the selected projection",p.inspect)}>
+            <rect width="138" height="40" x="6" y="244" fill="transparent"/>
+            <rect x="9" y="250" width="132" height="24" fill="#0a253b" stroke={gold} rx="4"/>
+            <text x="75" y="266" fill={gold} font-size="12" text-anchor="middle">W {dims().k}×{dims().n} ↗</text>
+          </g>
+          {resultBand(15,302,gold,"B × W")}
+          {resultBand(159,302,lilac,"Mask M")}
+          <circle cx="147" cy="347" r="17" fill="#0b2337" stroke={lime} stroke-width="2"/>
+          <text x="147" y="353" text-anchor="middle" font-size="21" fill={lime}>+</text>
+          <text x="120" y="371" text-anchor="end" font-size="13" fill={lime}>b* mod q</text>
+          <text x="158" y="371" font-size="13">{start()}–{end()-1}</text>
+          {chip(22,382,250,"Check signatures",()=>"Ed448 + ML-DSA-44",lime)}
+          <g text-anchor="middle" font-size="13">
+            <text x="147" y="470" fill={lime}>BUYER · TWO PRIVATE PROBES</text>
+            <text x="147" y="493">⟨ρ,b*⟩ ≟ ⟨Wρ,B⟩ + ⟨c,K⟩ mod q</text>
+            <text x="147" y="514">c = (H′)ᵀρ</text>
+            <text x="147" y="537" fill={lime}>Both pass → decrypt and rescale</text>
+          </g>
+        </svg>
+      }>
       <svg viewBox="0 0 960 352" width="100%" class="im-art lr-flow" role="group"
         aria-label="Encrypted row and independent key packing meet at the worker, then two private probes check the signed answer">
         <g fill="none" stroke="#8fadc0" stroke-opacity=".37">
@@ -129,25 +195,13 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
         <text x="21" y="115" font-size="13">Rotate in blocks of 512, then quantize.</text>
         {chip(21,150,269,"Upload fresh key K",()=>"Once for this paid token",lilac)}
         <text x="352" y="87" text-anchor="middle" fill={sky} font-size="13">B</text>
-        <Tensor x={399} y={47} w={165} h={48} cols={16} rows={6} ink={gold} d={5}/>
-        <rect x={399+165*col()/16} y="47" width={165/16} height="48" fill={gold} opacity=".83"/>
-        <rect x="399" y="47" width="165" height="48" fill="transparent" role="slider" tabindex="0"
-          aria-label="Highlight an output band" aria-valuemin={1} aria-valuemax={16} aria-valuenow={col()+1}
-          aria-valuetext={`Columns ${start()} to ${end()-1}`} cursor="crosshair" onClick={pick} onKeyDown={keys}>
-          <title>Choose an output band · Escape to resume the sweep</title>
-        </rect>
+        <g transform="translate(399 47)">{weightBand(165)}</g>
         <g {...button("Inspect the selected projection",p.inspect)}>
           <text x="481" y="111" fill={gold} font-size="12" text-anchor="middle">W · {dims().k} × {dims().n} ↗</text>
         </g>
         {chip(399,150,165,"H′ × K",()=>Math.ceil(dims().n/2048)+" blocks × 2,048",lilac)}
-        <For each={["B × W","Mask M"]}>{(value,i)=>{
-          const y=()=>i()?177:69,ink=()=>i()?lilac:gold;
-          return <g>
-            <text x="682" y={y()-18} text-anchor="middle" fill={ink()}>{value}</text>
-            <Tensor x={622} y={y()-7} w={121} h={14} cols={16} rows={1} ink={ink()} d={3}/>
-            <rect x={622+121*col()/16} y={y()-7} width={121/16} height="14" fill={ink()}/>
-          </g>
-        }}</For>
+        {resultBand(622,62,gold,"B × W")}
+        {resultBand(622,170,lilac,"Mask M")}
         <circle cx="860" cy="123" r="21" fill="#0b2337" stroke={lime} stroke-width="2"/>
         <text x="860" y="130" text-anchor="middle" font-size="23" fill={lime}>+</text>
         <text x="861" y="88" text-anchor="middle" fill={lime} font-size="19">b*</text>
@@ -160,11 +214,25 @@ function Query(p:{layer:number;matrix:number;progress:number;inspect:()=>void}) 
         <text x="22" y="339" fill={lime}>Both checks pass → decrypt and rescale locally.</text>
         <CodeRef topic="encrypted" x={888} y={332}/>
       </svg>
+      </Show>
     </div>
-    <div class="lr-guide"><b>{dims().n/64} CPU tiles</b>
+    <Show when={p.narrow}>
+      <div class="lr-band-control">
+        <button aria-label="Previous output band" disabled={col()===0} onClick={()=>setPin(col()-1)}>←</button>
+        <span>Band {col()+1} / 16<br/>{start()}–{end()-1}</span>
+        <button aria-label="Next output band" disabled={col()===15} onClick={()=>setPin(col()+1)}>→</button>
+        <button onClick={()=>setPin(pin()===undefined?col():undefined)}>{pin()===undefined?"Pin":"Resume"}</button>
+      </div>
+    </Show>
+    <div class="lr-guide">
+      <Show when={p.narrow}>
+        <span>Signed reply · {fmt(dims().n)} residues</span>
+        <svg width="97" height="24" class="im-art"><CodeRef topic="encrypted" x={48} y={12}/></svg>
+      </Show>
+      <b>{dims().n/64} CPU tiles · 64 outputs each</b>
       <Show when={dims().n%2048!==0}><span>Last mask block · {fmt(dims().n%2048)} live outputs, {fmt(2048-dims().n%2048)} padding slots</span></Show>
       <span>Each tile reads {fmt(dims().k)} input values. Choose a band of W to follow the same columns in both branches.</span>
-      <Show when={pin()!==undefined}><button onClick={()=>setPin()}>Resume sweep</button></Show>
+      <Show when={!p.narrow && pin()!==undefined}><button onClick={()=>setPin()}>Resume sweep</button></Show>
       <small>The paths show dependencies in the CPU scan configuration. Their timing is illustrative.</small>
     </div>
   </>;
@@ -275,11 +343,20 @@ export function Compute(props:PlateProps) {
   }
   const panel = () => shape(layer(),matrix());
   let scope!:HTMLDivElement;
+  // The inspector may share the viewport. Measure the full-width mode
+  // strip so changing the diagram itself never changes the breakpoint.
+  const [panelWidth,setPanelWidth]=createSignal(window.innerWidth);
+  const narrow=()=>panelWidth()<790;
   onMount(()=>{
+    const measure=()=>setPanelWidth(scope.clientWidth);
+    const observer=new ResizeObserver(measure);
+    observer.observe(scope);
+    onCleanup(()=>observer.disconnect());
+    measure();
     if(initial==="simd"||initial==="gpu") requestAnimationFrame(()=>scope?.scrollIntoView({block:"start"}));
   });
   return <>
-    <LayerRack layer={layer()} matrix={matrix()} progress={props.progress} shapes={range(4).map(i=>shape(layer(),i))}
+    <LayerRack narrow={panelWidth()<560} layer={layer()} matrix={matrix()} progress={props.progress} shapes={range(4).map(i=>shape(layer(),i))}
       choose={choose} attention={attention} model={()=>{showLog();props.select(log()+"/model");}} inspect={inspect}/>
     <div class="lr-scope" ref={scope}>
       <strong>Inside one projection</strong>
@@ -291,12 +368,80 @@ export function Compute(props:PlateProps) {
       </div>
     </div>
     <Show when={detail()==="Row path"}>
-      <Query layer={layer()} matrix={matrix()} progress={props.progress} inspect={inspect}/>
+      <Query narrow={narrow()} layer={layer()} matrix={matrix()} progress={props.progress} inspect={inspect}/>
     </Show>
     <Show when={detail()==="CPU · SIMD"}><CpuTile/></Show>
     <Show when={detail()==="WebGPU checks"}>
       <WebGpuPlate layer={layer()} matrix={matrix()} shape={panel()}/>
     </Show>
+    <Show when={!narrow()} fallback={
+      <section class="lr-report" aria-label="PayWord voucher schedule and settlement fields">
+        <div class="lr-report-head">
+          <button onClick={()=>{showLog();props.select(log());}} aria-label="Open the buyer’s run report">Run report ↗</button>
+          <svg width="97" height="24" class="im-art"><CodeRef x={48} y={12} topic="payword"/></svg>
+        </div>
+        <h3>2 assisted tokens · 139.76 s</h3>
+        <a href={runReport} target="_blank" rel="noopener noreferrer">Deposit through replay, with prepared sketches ↗</a>
+        <div class="lr-counter">
+          <span><b>{count()} / 192</b> checked</span>
+          <span><b>{ticks()} / 8</b> ticks</span>
+        </div>
+        <strong>Reconstructed voucher schedule</strong>
+        <For each={[0,4]}>{base=>
+          <div class="lr-token">
+            <strong>Token {base?2:1}</strong> · {base?"Fresh key, same decoder":"24 layers × 4 projections"}
+            <div class="lr-keys">
+              <For each={range(4)}>{j=>{
+                const i=base+j, n=i+1, done=()=>ticks()>=n;
+                return <button onClick={()=>tick(n)} classList={{"lr-done":done()}}
+                  aria-label={`Jump to tick ${n}, ${24*n} projections checked`}
+                  aria-current={count()===24*n?"step":undefined}>
+                  <svg width="100%" viewBox="0 0 96 26" aria-hidden="true">
+                    <rect x="0" y="0" width={Math.max(0,Math.min(24,count()-24*i))*4} height="26" fill={green} opacity=".24"/>
+                    <path stroke-width="2.5" stroke={done()?green:muted} d={range(24).map(k=>`M${2+k*4} 24v-${k%4===3?22:16}`).join("")}/>
+                  </svg>
+                  Tick {n}
+                </button>;
+              }}</For>
+            </div>
+          </div>
+        }</For>
+        <p>Every 24 checks, the buyer issues a 108 B voucher for one more lamport. Before ticks 4 and 8, the buyer replays and saves the token locally.</p>
+        <p>The worker collects once with the last cumulative voucher.</p>
+        <div class="lr-report-head">
+          <a href={"#activity/"+deposit}>8 lamports reserved ↗</a><a href="#buy">Open buyer ↗</a>
+        </div>
+        <div class="lr-settlement">
+          <button onClick={()=>props.select(id().tx)} aria-label="Inspect the PayWord close">
+            Devnet · PayWord ↗<br/>Slot {fmt(props.bundle.data.transaction.slot)}
+          </button>
+          <button onClick={()=>props.select(id().stage)} aria-label="Inspect sponsor costs across the proof stage">
+            {rows()?`Sponsor · ${rows()!.length} transactions · ${fmt(price()!)} lamports in fees ↗`:"Inspect the proof stage ↗"}
+          </button>
+        </div>
+        <h3>26 public words</h3>
+        <p>Each key shows the first two bytes. Tick count, price and model execution stay outside the public inputs.</p>
+        <div class="lr-words">
+          <For each={statement()}>{(field,index)=>{
+            const words=(field.end-field.start)/8;
+            return <div style={{"--lr-ink":colors[index()]}} classList={{"lr-single":words===1}}>
+              <strong>{field.label}</strong>
+              <div class="lr-keys">
+                <For each={range(words)}>{j=>{
+                  const at=field.start+j*8;
+                  return <button onClick={()=>props.select(id().statement,at)}
+                    aria-label={`Inspect ${field.label}, word ${at/8}, bytes ${at}–${at+7}`}
+                    aria-pressed={selectedWord()===at/8}>
+                    {bytesToHex(props.proof.words.subarray(at,at+2))}
+                  </button>;
+                }}</For>
+              </div>
+            </div>;
+          }}</For>
+        </div>
+        <button onClick={()=>props.select(id().proof,46)} aria-label="Inspect the 26 indexed public words in the proof">SLAB [46, 306) ↗</button>
+      </section>
+    }>
     <div class="lr-route-scroll">
     <svg width="100%" viewBox="0 545 960 303" class="im-art im-compute" fill={fg} role="group" aria-label="PayWord voucher schedule and settlement fields">
     <g {...button("Open the buyer’s run report",()=>{showLog();props.select(log());})}>
@@ -363,5 +508,7 @@ export function Compute(props:PlateProps) {
     <g {...button("Inspect the 26 indexed public words in the proof",()=>props.select(id().proof,46))}>
       <text x="942" y="830" text-anchor="end" class="im-label" fill={green}>SLAB [46, 306) ↗</text>
     </g>
-  </svg></div></>;
+  </svg></div>
+    </Show>
+  </>;
 }
