@@ -2,6 +2,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, hexToBytes, textBytes } from "../encoding";
 import { decodeSolanaOrder, recoverSolanaOpening } from "../solana-opening";
 import { VaultWasm } from "../vault";
+import { inlineVault } from "../vault-urls";
 import osaka from "./osaka.json";
 
 // Pin the SDK's public solana-fill.bin order and recipient separately from
@@ -96,7 +97,7 @@ export function mountRecipient(root: HTMLElement): void {
       if (flip) packet[52] = packet[52]! ^ 1;
       const singleThreadUrl = window.DREGG_FILES
         ? new URL("data:application/wasm;base64," + window.DREGG_FILES["dreggfi_vault.wasm"])
-        : new URL("/dreggfi_vault.wasm", document.baseURI);
+        : new URL(inlineVault, document.baseURI);
       const vault = await VaultWasm.load({ threads: 1, singleThreadUrl });
       try {
         const recovered = await recoverSolanaOpening(vault, order, terms, hexToBytes(recipient, 32), packet);

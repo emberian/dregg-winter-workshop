@@ -1,3 +1,4 @@
+import { inlineVault, threadedVault } from "./vault-urls";
 import {
   bytesToBase64,
   bytesToHex,
@@ -426,7 +427,7 @@ async function startup<T>(label: string, timeoutMs: number, load: (signal: Abort
 class InlineBackend implements VaultBackend {
   private constructor(private readonly exports: VaultExports, readonly info: ProverInfo) {}
 
-  static async load(signal: AbortSignal, url = new URL("dreggfi_vault.wasm", document.baseURI)): Promise<InlineBackend> {
+  static async load(signal: AbortSignal, url = new URL(inlineVault, document.baseURI)): Promise<InlineBackend> {
     const response = await fetch(url, { credentials: "omit", cache: "no-cache", signal });
     if (!response.ok) throw new Error(`Could not load the browser vault (HTTP ${response.status}).`);
     let instance: WebAssembly.Instance;
@@ -490,7 +491,7 @@ class WorkerBackend implements VaultBackend {
         };
         worker.onerror = (event) => reject(new Error(event.message || "The threaded vault worker failed to load."));
         const init: VaultWorkerRequest = {
-          type: "init", wasmUrl: new URL("dreggfi_vault_mt.wasm", document.baseURI).href, threads, workers,
+          type: "init", wasmUrl: new URL(threadedVault, document.baseURI).href, threads, workers,
         };
         worker.postMessage(init);
       }));

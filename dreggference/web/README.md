@@ -11,6 +11,17 @@ The production build includes the matching PDF under a content-hashed
 filename. Keep the PDF in the checkout when building. The single-file
 offline copy links to the published book and makes no request on startup.
 
+The production wallet and workbench use content-hashed single-threaded
+and threaded vault modules. Keep the previous release's assets available
+during a rollout, including its original top-level WASM files for tabs
+that still use the old names. The production proof check blocks access
+to the unversioned vault and generates fresh proofs with the built files.
+
+```sh
+node scripts/workbench-check.mjs - dist
+node scripts/fresh-payment-check.mjs - dist
+```
+
 | Entry | What runs in the browser |
 |---|---|
 | `#inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
