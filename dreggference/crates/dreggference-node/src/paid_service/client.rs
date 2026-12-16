@@ -497,9 +497,11 @@ impl<'a> PaidClient<'a> {
         check_resume_era(lease, policy.portal.current_era())?;
         let model = &model.0;
         check_model(model)?;
-        Self::resume_inner(
+        let mut client = Self::resume_inner(
             model, prompt, temp, lease, outbox, custody, policy, frontier, false,
-        )
+        )?;
+        client.start_resumed(outbox, lease, policy.portal.current_era());
+        Ok(client)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -570,7 +572,7 @@ impl<'a> PaidClient<'a> {
                 }
             },
         };
-        let mut client = Self {
+        let client = Self {
             heartbeat: None,
             publication_floor: AtomicU64::new(0),
             meter,
@@ -589,11 +591,13 @@ impl<'a> PaidClient<'a> {
         if !matches!(gap, Some(0)) && !(gap == Some(1) && client.pending.is_none()) {
             return Err("inconsistent payment and acknowledgement frontiers".into());
         }
-        let slot = lease.observed_slot.max(policy.portal.current_era());
-        client.heartbeat =
-            Heartbeat::configured(outbox, client.status(slot), lease.terms.expiry_slot);
-        client.publish(Some(slot));
         Ok(client)
+    }
+
+    fn start_resumed(&mut self, outbox: &Path, lease: &LiveLease, era: u64) {
+        let slot = lease.observed_slot.max(era);
+        self.heartbeat = Heartbeat::configured(outbox, self.status(slot), lease.terms.expiry_slot);
+        self.publish(Some(slot));
     }
 
     pub fn status(&self, current_slot: u64) -> ServiceStatus {

@@ -894,6 +894,20 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
+    impl WorkerMeter {
+        // Journal boundary fixture for the operator payment recovery test.
+        // No inference or proof verification is claimed by this test.
+        pub(crate) fn persist_pending_for_test(&mut self, token: u32) -> [u8; 32] {
+            self.session = [3; 32];
+            let bytes = [STAPLED_REPLAY_MAGIC.as_slice(), &[17; 1024]].concat();
+            self.journal
+                .save(&[&self.response_prefix(token), &bytes], false)
+                .unwrap();
+            sha256(&[&bytes])
+        }
+    }
+
     #[test]
     fn payment_recording_follows_validation_and_precedes_snapshot() {
         use dreggference_wire::pool5_payword::ShieldedPayWordPayer;

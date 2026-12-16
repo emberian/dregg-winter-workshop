@@ -2,7 +2,7 @@
 //! directory under its exclusive process lock, separately from replaceable
 //! worker snapshots. Never reconstruct it from a journal or remote claims.
 use crate::{
-    bonsai_engine::meter::WorkerJournal,
+    bonsai_engine::meter::{WorkerJournal, WorkerMeter},
     paid_service::{LiveLease, PaidWorker},
 };
 use dreggference_wire::tab_voucher::TabTickFrame;
@@ -100,7 +100,7 @@ pub fn reopen<'a>(
         return Err("invalid operator job binding".into());
     }
     let present = file.try_exists().map_err(|e| e.to_string())?;
-    let mut state = match fs::symlink_metadata(path(file)) {
+    let state = match fs::symlink_metadata(path(file)) {
         Ok(_) => read(file)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !present => {
             let s = Frontier {
@@ -131,24 +131,92 @@ pub fn reopen<'a>(
         return Ok(WorkerJournal::ResumeAt(file, state.confirmed));
     }
     let mut recovered = PaidWorker::recover(lease, worker, rate, file)?;
-    let tick = recovered.voucher().tick;
-    if tick < state.confirmed || tick > state.intent.as_ref().map_or(state.confirmed, |i| i.tick) {
+    replay_worker(file, state, &mut recovered)?;
+    Ok(WorkerJournal::ResumeAt(file, recovered.voucher().tick))
+}
+
+// Both cold collection and service restart may encounter either side of
+// the journal rename. Never confirm from a frontier or tick number alone.
+fn replay(
+    file: &Path,
+    mut state: Frontier,
+    current: u32,
+    apply: impl FnOnce(&Intent) -> Result<Option<TabTickFrame>, String>,
+) -> Result<TabTickFrame, String> {
+    let intent = state
+        .intent
+        .as_ref()
+        .ok_or("worker holds no payment authorization")?;
+    if current < state.confirmed || current > intent.tick {
         return Err("worker snapshot rolled back or exceeds authorized frontier".into());
     }
-    if let Some(intent) = &state.intent {
-        recovered.reconcile_payment(&intent.frame, intent.tick, intent.digest)?;
-        if recovered.voucher().tick != intent.tick {
-            return Err("worker did not recover authorized payment".into());
-        }
-        if state.confirmed != intent.tick {
-            state.confirmed = intent.tick;
-            save(file, &state)?;
-        }
-    } else if tick != 0 {
-        return Err("unapproved worker payment".into());
+    let paid = apply(intent)?.ok_or("worker holds no paid frame")?;
+    if paid.to_wire_bytes().as_slice() != intent.frame.as_slice() {
+        return Err("worker did not recover authorized payment".into());
     }
-    drop(recovered);
-    Ok(WorkerJournal::ResumeAt(file, state.confirmed))
+    if state.confirmed != paid.tick {
+        state.confirmed = paid.tick;
+        save(file, &state)?;
+    }
+    Ok(paid)
+}
+
+fn replay_worker(
+    file: &Path,
+    state: Frontier,
+    worker: &mut PaidWorker<'_>,
+) -> Result<TabTickFrame, String> {
+    replay(file, state, worker.voucher().tick, |i| {
+        worker.reconcile_payment(&i.frame, i.tick, i.digest)?;
+        Ok(worker.paid_frame())
+    })
+}
+
+fn claim_frontier(
+    file: &Path,
+    worker: [u8; 32],
+    rate: u64,
+    expected: u32,
+) -> Result<Frontier, String> {
+    let state = read(file)?;
+    if state.worker != worker
+        || state.rate != rate
+        || state.intent.as_ref().map(|i| i.tick) != Some(expected)
+    {
+        return Err("operator or retained tick differs from payment authorization".into());
+    }
+    Ok(state)
+}
+
+/// Collect from a resident operator after disconnect. The caller keeps
+/// the recovered worker locked until the claim has been durably bound.
+pub fn recover_for_claim(
+    file: &Path,
+    recovered: &mut PaidWorker<'_>,
+    worker: [u8; 32],
+    rate: u64,
+    expected: u32,
+) -> Result<TabTickFrame, String> {
+    let state = claim_frontier(file, worker, rate, expected)?;
+    replay_worker(file, state, recovered)
+}
+
+/// Export without a live lease or model. The caller opens the locked
+/// recovery-only meter for this journal with the original funded opening.
+pub fn recover_for_export(
+    file: &Path,
+    meter: &mut WorkerMeter,
+    worker: [u8; 32],
+    rate: u64,
+    expected: u32,
+) -> Result<TabTickFrame, String> {
+    let state = claim_frontier(file, worker, rate, expected)?;
+    replay(file, state, meter.voucher().tick, |i| {
+        meter
+            .acknowledge_confirmed(&i.frame, i.tick, i.digest)
+            .map_err(|e| e.to_string())?;
+        Ok(meter.paid_frame())
+    })
 }
 
 /// Both RPC transports validate the payment, persist the authorization,
@@ -213,6 +281,75 @@ pub(super) fn after_payment(file: &Path, tick: u32) -> Result<(), String> {
 mod tests {
     use super::*;
     use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
+
+    #[test]
+    fn cold_export_recovers_validated_payment_once_and_rejects_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("worker");
+        let payee = [4; 32];
+        let mut payer =
+            ShieldedPayWordPayer::new([1; 32], [6; 32], 4, 2, 500, payee, [5; 32]).unwrap();
+        let terms = *payer.terms();
+        let leaf = terms
+            .channel_note([7; 32], 8, &[8; 32], [9; 24])
+            .commitment();
+        let open = |journal| {
+            WorkerMeter::open(
+                [6; 32], leaf, [7; 32], payee, 2, terms, &[8; 32], [9; 24], journal,
+            )
+            .unwrap()
+        };
+        save(
+            &file,
+            &Frontier {
+                version: 1,
+                job: [1; 32],
+                worker: payee,
+                rate: 2,
+                confirmed: 0,
+                intent: None,
+            },
+        )
+        .unwrap();
+        let mut fresh = open(WorkerJournal::Create(&file));
+        let digest = fresh.persist_pending_for_test(23);
+        drop(fresh);
+        let pending = fs::read(&file).unwrap();
+        let mut meter = open(WorkerJournal::Resume(&file));
+        let paid = payer.issue_tick(1).unwrap();
+        let wire = paid.to_wire_bytes();
+        // Interrupt after validation and fsync but before the worker ACK.
+        assert!(meter
+            .acknowledge_recorded(&wire, 1, digest, || {
+                before_payment(&file, &wire, 1, digest)?;
+                Err("interrupted".into())
+            })
+            .is_err());
+        drop(meter);
+        let mut meter = open(WorkerJournal::Resume(&file));
+        assert!(recover_for_export(&file, &mut meter, payee, 2, 2).is_err());
+        assert!(recover_for_export(&file, &mut meter, payee, 3, 1).is_err());
+        let mut state = read(&file).unwrap();
+        state.intent.as_mut().unwrap().digest[0] ^= 1;
+        save(&file, &state).unwrap();
+        assert!(recover_for_export(&file, &mut meter, payee, 2, 1).is_err());
+        assert_eq!(fs::read(&file).unwrap(), pending);
+        assert_eq!(read(&file).unwrap().confirmed, 0);
+        state.intent.as_mut().unwrap().digest = digest;
+        save(&file, &state).unwrap();
+        assert!(recover_for_export(&file, &mut meter, payee, 2, 1).unwrap() == paid);
+        assert_eq!(read(&file).unwrap().confirmed, 1);
+        drop(meter);
+        let mut meter = open(WorkerJournal::Resume(&file));
+        assert!(recover_for_export(&file, &mut meter, payee, 2, 1).unwrap() == paid);
+        assert_eq!(meter.accepted_tokens(), &[23]);
+        drop(meter);
+        fs::write(&file, &pending).unwrap();
+        let mut stale = open(WorkerJournal::Resume(&file));
+        assert!(recover_for_export(&file, &mut stale, payee, 2, 1).is_err());
+        assert_eq!(fs::read(&file).unwrap(), pending);
+    }
+
     #[test]
     fn durable_intent_survives_ack_loss_and_rejects_conflicting_retry() {
         let dir = std::env::temp_dir().join(format!(

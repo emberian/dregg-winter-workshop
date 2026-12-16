@@ -155,10 +155,12 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path) -> Result<()> {
     }
     let market =
         super::shared_market()?.ok_or("shared encrypted receipt requires DREGG_MARKET_ROOT")?;
-    if read(&dir.join("claim.pin"), 32)? != pin {
-        return Err("wrong encrypted claim pin".into());
-    }
-    let pool = market.snapshot(pin)?;
+    // Renewal moves only the proof root. The opening still belongs to
+    // the original funding pin and its exact leaf, nullifier and terms.
+    let original: Word = read(&dir.join("claim.pin"), 32)?
+        .try_into()
+        .map_err(|_| "wrong encrypted funding pin length")?;
+    let pool = market.snapshot(original)?;
     let (opening, terms) = codec::read_opening(dir, 5, 2, 500)?;
     let amount = terms
         .registered_amount()
@@ -182,6 +184,9 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path) -> Result<()> {
     {
         return Err("wrong encrypted order".into());
     }
+    if pin != original {
+        check_renewal(&market, dir, pin, idx, leaf, nf)?;
+    }
     let order = Order {
         dir,
         pool,
@@ -197,6 +202,24 @@ pub(super) fn encrypted_balance(dir: &Path, authority: &Path) -> Result<()> {
         terminal,
         true,
     )
+}
+
+fn check_renewal(
+    market: &LocalMarket,
+    dir: &Path,
+    pin: Word,
+    index: u64,
+    leaf: Word,
+    nf: Word,
+) -> Result<()> {
+    if read(&dir.join("renewed.pin"), 32)? != pin {
+        return Err("wrong encrypted renewal pin".into());
+    }
+    let renewed = market.snapshot(pin)?;
+    if renewed.leaf_commitment(index) != Some(leaf) || renewed.is_nullifier_spent(&nf) {
+        return Err("renewal does not contain the live funding commitment".into());
+    }
+    Ok(())
 }
 
 struct Order<'a> {
@@ -230,13 +253,13 @@ fn refresh(opening: &mut escrow::Opening, terms: Terms, pool: &Pool) -> Result<(
     Ok(())
 }
 
-fn worker_journal(dir: &Path, leaf: Word, payee: Word, shared: bool) -> Result<PathBuf> {
+fn worker_journal(dir: &Path, leaf: Word, payee: Word, shared: bool) -> Result<(PathBuf, bool)> {
     let pin = dir.join("operator.pin");
     let Some(state) = std::env::var_os("DREGG_OPERATOR_DIR") else {
         if pin.try_exists()? {
             return Err("supply the selected operator directory".into());
         }
-        return Ok(dir.join("worker"));
+        return Ok((dir.join("worker"), false));
     };
     let state = PathBuf::from(state);
     if shared || pin.try_exists()? {
@@ -260,10 +283,13 @@ fn worker_journal(dir: &Path, leaf: Word, payee: Word, shared: bool) -> Result<P
             return Err("operator identity or payout differs from funded award".into());
         }
     }
-    Ok(state
-        .join("jobs")
-        .join(bs58::encode(leaf).into_string())
-        .join("worker"))
+    Ok((
+        state
+            .join("jobs")
+            .join(bs58::encode(leaf).into_string())
+            .join("worker"),
+        true,
+    ))
 }
 
 // Locate the unique accepted transition after losing the local refund file
@@ -531,7 +557,7 @@ impl Order<'_> {
         let leaf = pool
             .leaf_commitment(index)
             .ok_or("missing lease commitment")?;
-        let recovered;
+        let mut recovered;
         let frame = if let Some(path) = std::env::var_os("DREGG_OPERATOR_PAYMENT") {
             if std::env::var_os("DREGG_OPERATOR_DIR").is_some() {
                 return Err("select a journal or a signed operator export".into());
@@ -551,14 +577,20 @@ impl Order<'_> {
                 word("reservation.pin")?,
             )?
         } else {
-            let worker_journal = worker_journal(dir, leaf, terms.payee_owner_root, shared)?;
-            recovered = PaidWorker::recover(
-                &lease,
-                terms.payee_owner_root,
-                terms.unit_price,
-                &worker_journal,
-            )?;
-            recovered.paid_frame().ok_or("worker holds no paid frame")?
+            let (path, resident) = worker_journal(dir, leaf, terms.payee_owner_root, shared)?;
+            recovered =
+                PaidWorker::recover(&lease, terms.payee_owner_root, terms.unit_price, &path)?;
+            if resident {
+                super::frontier::recover_for_claim(
+                    &path,
+                    &mut recovered,
+                    terms.payee_owner_root,
+                    terms.unit_price,
+                    tick,
+                )?
+            } else {
+                recovered.paid_frame().ok_or("worker holds no paid frame")?
+            }
         };
         if frame.tick != tick {
             return Err("worker journal differs from retained tick".into());
@@ -632,45 +664,53 @@ impl Order<'_> {
         } = self;
         let index = u64::from(opening.index);
         let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
-        let exit = if encrypted {
-            dir.to_owned()
+        let status = if tick == 0 {
+            "local_timeout_refunded"
         } else {
-            dir.join("exit")
+            "local_worker_withdrawn"
         };
-        let (path, status) = if tick == 0 {
-            (dir.join("refunded.bin"), "local_timeout_refunded")
-        } else {
-            (exit.join("withdrawn.bin"), "local_worker_withdrawn")
+        // Validate only the ordered transition that spent our channel. Test
+        // current spendability after any unrelated intervening appends.
+        let check = |before: &Pool, after: &Pool| -> Result<()> {
+            if after.chain() != pool.chain()
+                || before.is_nullifier_spent(&nf)
+                || !after.is_nullifier_spent(&nf)
+                || after.vault_balance(&QUOTE).checked_add(due)
+                    != Some(before.vault_balance(&QUOTE))
+            {
+                return Err("wrong withdrawal ledger".into());
+            }
+            Ok(())
         };
-        let closed = Pool::reopen_ledger(&read(&path, MAX_LEDGER_BYTES)?, terminal)?;
-        // Price only this ordered transition. Other buyers' funding or
-        // collection may have changed the vault since our original funding.
-        let prior = if let Some(m) = &market {
+        let closed = if let Some(m) = market {
+            // The host commits before publishing the per-order receipt.
+            // A lost reply or absent local file must not strand the buyer.
             let pin = m
                 .predecessor(terminal)?
                 .ok_or("missing accepted close predecessor")?;
-            Some(m.snapshot(pin)?)
+            let before = m.snapshot(pin)?;
+            let head = m.pool().ok_or("empty market")?;
+            if m.pin() == Some(terminal) {
+                check(&before, head)?;
+            } else {
+                check(&before, &m.snapshot(terminal)?)?;
+            }
+            // Drop the directory lock before decrypting or writing stdout.
+            head.clone()
         } else {
-            None
-        };
-        let before = prior.as_ref().unwrap_or(&pool);
-        if closed.chain() != pool.chain()
-            || before.is_nullifier_spent(&nf)
-            || !closed.is_nullifier_spent(&nf)
-            || closed.vault_balance(&QUOTE).checked_add(due) != Some(before.vault_balance(&QUOTE))
-        {
-            return Err("wrong withdrawal ledger".into());
-        }
-        // Validate current spendability even when the retained terminal
-        // receipt predates unrelated purchases.
-        let closed = match &market {
-            Some(m) => m.pool().ok_or("empty market")?,
-            None => &closed,
+            let path = if tick == 0 {
+                dir.join("refunded.bin")
+            } else {
+                dir.join("exit/withdrawn.bin")
+            };
+            let local = Pool::reopen_ledger(&read(&path, MAX_LEDGER_BYTES)?, terminal)?;
+            check(&pool, &local)?;
+            local
         };
         let buyer = DreggFiClientWallet::from_webauthn_prf(escrow::buyer_prf()?, None)
             .map_err(|e| format!("{e:?}"))?;
         let refund = match buyer
-            .payword_status(closed, &terms, &channel, index, &opening.secret)
+            .payword_status(&closed, &terms, &channel, index, &opening.secret)
             .map_err(|e| format!("{e:?}"))?
         {
             PayWordStatus::Refund {
@@ -684,7 +724,7 @@ impl Order<'_> {
         // Locate the funding change by its proven output position. Unrelated
         // later deliveries must neither replace nor obscure the buyer's change.
         let envelopes: Vec<_> = pool.published_memos().iter().map(Vec::as_slice).collect();
-        let change = buyer.scan_chain_memos_fmd(closed, &envelopes);
+        let change = buyer.scan_chain_memos_fmd(&closed, &envelopes);
         let note = change
             .discovered_notes
             .iter()
@@ -756,6 +796,7 @@ mod tests {
         let funding = market.commit(bank.into_funded_pool())?;
         let mut host = market.snapshot(funding)?;
         let original_root = opening.root;
+        let opening_index = u64::from(opening.index);
         // This deposit belongs to a different participant and changes
         // both the append location and vault total before timeout.
         let insert = |pool: &mut Pool, id: u8| {
@@ -822,6 +863,42 @@ mod tests {
             market.snapshot(prior)?.vault_balance(&QUOTE)
         );
         assert!(refund_receipt(&market, claim.stmt.nf, [0; 32]).is_err());
+        retain(order.path(), "renewed.pin", &prior)?;
+        check_renewal(
+            &market,
+            order.path(),
+            prior,
+            opening_index,
+            channel.commitment(),
+            nf,
+        )?;
+        assert!(check_renewal(
+            &market,
+            order.path(),
+            terminal,
+            opening_index,
+            channel.commitment(),
+            nf
+        )
+        .is_err());
+        assert!(check_renewal(&market, order.path(), prior, opening_index, [0; 32], nf).is_err());
+        drop(market);
+        assert!(!order.path().join("refunded.bin").exists());
+        let balance = |pin| -> Result<()> {
+            let host = LocalMarket::open(source.path())?;
+            let pool = host.snapshot(funding)?;
+            Order {
+                dir: order.path(),
+                pool,
+                opening: restore()?,
+                terms,
+                nf,
+            }
+            .balance(0, 0, 12, Some(host), pin, false)
+        };
+        assert!(balance(prior).is_err());
+        assert!(balance(current).is_err());
+        balance(terminal)?;
         Ok(())
     }
 

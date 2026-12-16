@@ -8,15 +8,18 @@ if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid ) ]]; then
 fi
 mode=$1
 model=$(realpath "$2")
-node=$(realpath "$(command -v "${MARKET_NODE:-market-node}")")
+node=$(command -v "${MARKET_NODE:-market-node}")
+node=$(realpath "$node")
 if [[ $mode == paid ]]; then
-    exit_host=$(realpath "$(command -v "${EARNED_EXIT:-earned_exit}")")
+    command -v jq >/dev/null || { echo "paid check requires jq" >&2; exit 1; }
+    exit_host=$(command -v "${EARNED_EXIT:-earned_exit}")
+    exit_host=$(realpath "$exit_host")
 fi
 mkdir -m700 "$3"
 root=$(realpath "$3")
 mkdir "$root/host" "$root/operator" "$root/keys"
 export RAYON_NUM_THREADS=2 DSIG_THREADS=2
-unset DREGG_FUNDING_PEER DREGG_LISTEN DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER
+unset DREGG_FUNDING_PEER DREGG_LISTEN DREGG_ADVERTISE DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER
 unset DREGG_DROP_FIRST_RESPONSE DREGG_STOP_AFTER_RESPONSE DREGG_DROP_FIRST_PAYMENT
 unset DREGG_OPERATOR_DIR DREGG_OPERATOR_PAYMENT DREGG_CUT_BUYER_ADMISSION
 export DREGG_MARKET_ROOT="$root/host/ledger" DREGG_BUYER_HEAD="$root/keys/head"
@@ -59,16 +62,57 @@ if [[ $mode == admission ]]; then
     "$node" prepare-buy "$model" order 760,314 1 3 6 12 directory >prepared 2>buyer.log
     pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
     test -n "$pin"
-    # A second wallet cannot take a durable reservation before expiry.
-    if DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/other" "$node" prepare-buy "$model" early 760 1 1 5 5 directory >early.out 2>early.log; then exit 1; fi
-    test ! -e early/funded.pin
+    # A refusal must reach market selection, leave both authorities intact,
+    # and create no funding or buyer checkpoint. A startup crash cannot pass.
+    refused() {
+        local name=$1
+        cp ledger/market-head "$name.head-before"
+        cp "$root/operator/state/capacity.v1" "$name.capacity-before"
+        if DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/$name" \
+            "$node" prepare-buy "$model" "$name" 760 1 1 5 5 directory >"$name.out" 2>"$name.log"; then
+            echo "unexpected reservation: $name" >&2
+            exit 1
+        fi
+        grep -Fq 'no pinned provider offered the complete lease' "$name.log"
+        test ! -s "$name.out"
+        test ! -e "$name/funded.pin"
+        test ! -e "$root/keys/$name"
+        cmp "$name.head-before" ledger/market-head
+        cmp "$name.capacity-before" "$root/operator/state/capacity.v1"
+    }
+    refused early
+    if "$node" timeout order 3 3 499 "$pin" >premature 2>premature.log; then exit 1; fi
+    grep -Fq 'lease has not expired' premature.log
+    test ! -s premature
+    cmp early.head-before ledger/market-head
     "$node" timeout order 3 3 500 "$pin" >refund
-    "$node" balance order 3 3 0 "$pin" <refund
-    # A fresh signed observation of that timeout makes the same slot available.
+    "$node" balance order 3 3 0 "$pin" <refund >first.bill
+    cat first.bill
+
+    # Keep the real observer route and substitute a different signer pin.
+    # Even a spent channel requires an authenticated release decision.
+    awk 'NR==FNR {key=$2; next} {print $1, key}' directory observer/provider >"$root/operator/observer"
+    if cmp -s observer/provider "$root/operator/observer"; then exit 1; fi
+    refused wrong-signer
+    cp observer/provider "$root/operator/observer"
     DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/next" "$node" prepare-buy "$model" next 760 1 1 5 5 directory >second.out 2>second.log
     next=$(awk '/Retain ledger pin/{print $NF}' second.log)
+    test -n "$next"
     DREGG_LOCAL_BUYER=44 "$node" timeout next 1 3 500 "$next" >other-refund
     DREGG_LOCAL_BUYER=44 "$node" balance next 1 3 0 "$next" <other-refund
+
+    # Retrying the first refund after another order closes is read-only.
+    cp ledger/market-head latest.head
+    "$node" timeout order 3 3 501 "$pin" >refund.retry
+    cmp refund refund.retry
+    "$node" balance order 3 3 0 "$pin" <refund.retry >first.retry
+    cmp first.bill first.retry
+    # The accepted pin still works after the per-order cache is lost.
+    mv order/refunded.bin refund.saved
+    "$node" balance order 3 3 0 "$pin" <refund >first.cold
+    cmp first.bill first.cold
+    mv refund.saved order/refunded.bin
+    cmp latest.head ledger/market-head
     exit 0
 fi
 if DREGG_CUT_BUYER_ADMISSION=1 "$node" buy "$model" order 760,314 1 3 6 12 directory >admission.out 2>buyer.log; then exit 1; else test "$?" = 76; fi
@@ -76,6 +120,9 @@ pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
 leaf=$(awk '/^Channel leaf /{print $NF}' buyer.log)
 test -n "$pin" && test -n "$leaf"
 cp order/funded.bin before-restart
+if "$node" recover-result "$model" order >incomplete.json 2>incomplete.log; then exit 1; fi
+test ! -s incomplete.json
+grep -Fq "purchase has no completely acknowledged result" incomplete.log
 "$node" resume-buy "$model" order >result.json 2>resume.log
 wait "$operator"
 operator=
@@ -90,6 +137,21 @@ test ! -e order/worker
 export DREGG_OPERATOR_PAYMENT="$root/operator/payment"
 "$node" collect order 3 3 1 "$pin" >authority
 "$exit_host" --withdraw order/exit <authority >terminal
-"$node" balance order 3 3 1 "$pin" <terminal
+"$node" balance order 3 3 1 "$pin" <terminal >paid.bill
+cat paid.bill
+mv order/exit/withdrawn.bin withdrawal.saved
+"$node" balance order 3 3 1 "$pin" <terminal >paid.cold
+cmp paid.bill paid.cold
+mv withdrawal.saved order/exit/withdrawn.bin
 "$node" recover-result "$model" order >recovered.json
+# Compare the actual answer against controller recovery and the accepted
+# withdrawal. A zero exit code from each command alone proves neither.
+jq -e -s '
+    length == 4 and .[0] == .[1] and .[0].buyer_resumed == true and
+    .[0].reconnects >= 1 and (.[0].tokens | length) == 1 and
+    .[2].source == "retained_controller" and .[2].verified_steps == 1 and
+    .[2].tokens == .[0].tokens and
+    .[3].settlement == "local_worker_withdrawn" and
+    .[3].accounting.workers[0].paid == 3 and .[3].accounting.buyer.refunded == 6
+' result.json order/result.json recovered.json paid.bill >/dev/null
 echo "Recovered after buyer restart and lost payment acknowledgment. Private answer in $root/host/recovered.json"

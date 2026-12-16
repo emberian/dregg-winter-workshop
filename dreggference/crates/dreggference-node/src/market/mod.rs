@@ -612,7 +612,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         // Use only the originally admitted checkpoint for historical replay.
         // Never return a service handle or reissue a frame from a closed lease.
         let (bytes, inner) = saved.ok_or("no recorded service")?;
-        let (client, _) = dreggference_node::paid_service::PaidClient::resume_recorded(
+        let tokens = dreggference_node::paid_service::PaidClient::recover_recorded_tokens(
             &verifier,
             &request.prompt,
             request.temperature_q16,
@@ -622,19 +622,14 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
             &mut policy,
             &bytes,
             inner,
+            request.steps,
         )?;
-        if client.awaiting_ack()
-            || client.acknowledged_ticks() != request.steps
-            || client.tokens().len() != request.steps as usize
-        {
-            return Err("purchase has no completely acknowledged result".into());
-        }
         if let Some(scope) = archive_context {
             return archive::backup(&args, scope, reservation.operator);
         }
         println!(
             "{}",
-            serde_json::json!({"tokens":client.tokens(),"verified_steps":request.steps,"source":"retained_controller"})
+            serde_json::json!({"tokens":tokens,"verified_steps":request.steps,"source":"retained_controller"})
         );
         return Ok(());
     }
@@ -802,6 +797,8 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
                 eprintln!("Reconnecting after interrupted step ({e})");
                 drop(remote.take());
                 let path = socket.as_ref().unwrap();
+                // open_remote authenticates the prompt exchange. Purchase
+                // challenges the peer again for each step, including retries.
                 let (peer, _) = open_remote(path, counter)?;
                 counter += 1;
                 remote = Some(peer);

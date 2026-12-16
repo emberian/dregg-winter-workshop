@@ -34,7 +34,9 @@ pub(super) struct Records {
     store: CheckpointStore,
     head: PathBuf,
     order: Word,
-    initial: bool,
+    // None is valid only before the protected head is published for the first time.
+    expected: Option<Word>,
+    uncertain: bool,
 }
 pub(super) enum Progress {
     Approved(dreggference_node::paid_service::FundingSummary),
@@ -74,34 +76,73 @@ impl Records {
             store,
             head: head(dir),
             order: sha256(&[&bytes]),
-            initial: true,
+            expected: None,
+            uncertain: false,
         };
         records.save(b"APPROVED".to_vec(), nonce)?;
         Ok(records)
     }
     pub fn save(&mut self, bytes: Vec<u8>, inner: Word) -> std::result::Result<(), String> {
+        self.save_with(bytes, inner, publish_head)
+    }
+
+    fn save_with(
+        &mut self,
+        bytes: Vec<u8>,
+        inner: Word,
+        publish: impl FnOnce(&Path, Option<Word>, Word) -> Result<()>,
+    ) -> std::result::Result<(), String> {
+        if self.uncertain {
+            return Err("reopen buyer after uncertain head publication".into());
+        }
+        check_head(&self.head, self.expected).map_err(|e| e.to_string())?;
         let pin = self
             .store
             .save(&self.order, &[inner.as_slice(), &bytes].concat())?;
-        let mut publish = || -> std::io::Result<()> {
-            let parent = self
-                .head
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-            tmp.write_all(&pin)?;
-            tmp.as_file().sync_all()?;
-            if self.initial {
-                tmp.persist_noclobber(&self.head)?;
-                self.initial = false;
-            } else {
-                tmp.persist(&self.head)?;
-            }
-            File::open(parent)?.sync_all()
-        };
-        publish().map_err(|e| e.to_string())
+        // Store::save has selected the new slot. A second save would now
+        // target the slot still named by the previous protected head.
+        self.uncertain = true;
+        publish(&self.head, self.expected, pin).map_err(|e| e.to_string())?;
+        self.expected = Some(pin);
+        self.uncertain = false;
+        Ok(())
     }
+}
+
+// One trusted writer per head. Check before slot mutation and immediately
+// before publication to detect an intervening replacement or disappearance.
+fn check_head(path: &Path, expected: Option<Word>) -> Result<()> {
+    match expected {
+        None => match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(_) => Err("buyer head already exists".into()),
+        },
+        Some(pin) => {
+            if !path.symlink_metadata()?.is_file() || read(path, 32)? != pin {
+                return Err("buyer head changed beneath writer".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn publish_head(path: &Path, expected: Option<Word>, pin: Word) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&pin)?;
+    tmp.as_file().sync_all()?;
+    if expected.is_none() {
+        tmp.persist_noclobber(path)?;
+    } else {
+        check_head(path, expected)?;
+        tmp.persist(path)?;
+    }
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
@@ -224,8 +265,47 @@ pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
             store,
             head: head(dir),
             order: digest,
-            initial: false,
+            expected: Some(pin),
+            uncertain: false,
         },
         progress,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_writer_and_failed_head_publish_preserve_last_recoverable_slot() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("checkpoints");
+        let head = dir.path().join("protected");
+        let mut writer = Records {
+            store: CheckpointStore::create(&path, [1; 32], [2; 32])?,
+            head: head.clone(),
+            order: [3; 32],
+            expected: None,
+            uncertain: false,
+        };
+        writer.save(vec![4; 128], [5; 32])?;
+        let pin: Word = read(&head, 32)?.try_into().unwrap();
+        std::fs::write(&head, [8; 32])?;
+        assert!(writer.save(vec![6; 128], [7; 32]).is_err());
+        assert_eq!(read(&head, 32)?, [8; 32]);
+        assert!(!dir.path().join("checkpoints.previous").exists());
+        std::fs::write(&head, pin)?;
+        let failure = writer.save_with(vec![6; 128], [7; 32], |_, _, _| {
+            Err("lost head storage".into())
+        });
+        assert_eq!(failure.unwrap_err(), "lost head storage");
+        assert!(writer.save(vec![9; 128], [10; 32]).is_err());
+        drop(writer);
+        let (_, restored) = CheckpointStore::resume(&path, [1; 32], [2; 32], pin)?;
+        assert_eq!(
+            restored.controller,
+            [[5; 32].as_slice(), &[4; 128]].concat()
+        );
+        Ok(())
+    }
 }

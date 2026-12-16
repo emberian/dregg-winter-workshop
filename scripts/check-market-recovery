@@ -23,6 +23,8 @@ for name in first second; do
     "${save[@]}"
     cmp "$work/$name.before" "$work/a/$name"
     test ! -e "$key.pending"
+    # A lost completion reply may leave all pieces and a published key.
+    "${save[@]}"
     "$market" --recover-result "$model" "$root/orders/$name" >"$work/$name.original"
     "$market" --recover-archive "$model" "$key" "$work/c/$name" "$work/a/$name" >"$work/$name.restored"
     cmp "$work/$name.original" "$work/$name.restored"
