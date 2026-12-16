@@ -1,0 +1,141 @@
+{
+  "model": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "graph_pin": "889511a69683a970f021da1c65555ad38e7be11c6eae2e93fbae151d87e7f05e",
+  "provider_record_bytes": 2132,
+  "challenger_opening_bytes": 184320,
+  "nonce": "5555555555555555555555555555555555555555555555555555555555555555",
+  "cases": [
+    {
+      "mixer_multiplier": 1.0,
+      "tokens": [
+        11751,
+        13,
+        248046,
+        198,
+        248045
+      ],
+      "self_consistent_graph_syntax": true,
+      "agrees_with_pinned_control": true,
+      "head_only_passes": true,
+      "portable_transcript": "71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691",
+      "trace_pin": "13d5c7df6550531ab94b622ac6c1d16e4ffbbca1fedeae659e1023dc2ae44af6",
+      "record_root": "e7e98aaf16d488fca7d482c08b7226e836958d1de6d5e9d2f5d1e182c033a3bf",
+      "full_replay_passes": true,
+      "first_bad_layer": null,
+      "replay_s_excluding_load_and_plan": 6.562396,
+      "edge_checks": {
+        "37": {
+          "matches": true,
+          "replay_s": 0.133733,
+          "differing_projection_ports": []
+        },
+        "38": {
+          "matches": true,
+          "replay_s": 0.19321,
+          "differing_projection_ports": []
+        }
+      },
+      "changed_residual_boundaries": 0,
+      "changed_logit_words": 0
+    },
+    {
+      "mixer_multiplier": 1.0001,
+      "tokens": [
+        11751,
+        13,
+        248046,
+        198,
+        248045
+      ],
+      "self_consistent_graph_syntax": true,
+      "agrees_with_pinned_control": false,
+      "head_only_passes": true,
+      "portable_transcript": "7dee3c7f42f8d04c1f78596752c7e9d3ad67e4aa0c3b6b15990a71ac75081920",
+      "trace_pin": "f57fc543db87b75f345a7e9c526469a0f268c7b0c61d5c128de28457549f53d2",
+      "record_root": "d94e77da603cbbb104f7fd79e8b8eccb1e83c42c9199f72884b689eda6d0a573",
+      "full_replay_passes": false,
+      "first_bad_layer": 37,
+      "replay_s_excluding_load_and_plan": 4.082544,
+      "edge_checks": {
+        "37": {
+          "matches": false,
+          "replay_s": 0.11609,
+          "differing_projection_ports": [
+            [
+              4,
+              149
+            ],
+            [
+              4,
+              150
+            ],
+            [
+              4,
+              151
+            ]
+          ]
+        },
+        "38": {
+          "matches": true,
+          "replay_s": 0.119215,
+          "differing_projection_ports": []
+        }
+      },
+      "changed_residual_boundaries": 27,
+      "changed_logit_words": 248318
+    },
+    {
+      "mixer_multiplier": -256.0,
+      "tokens": [
+        11751,
+        13,
+        248046,
+        198,
+        38350
+      ],
+      "self_consistent_graph_syntax": true,
+      "agrees_with_pinned_control": false,
+      "head_only_passes": true,
+      "portable_transcript": "000960d2d84f0b36d39724fc42965de88742cf3bd6ab3cf5a61dea6f84588ab3",
+      "trace_pin": "021501f979bbb8491308e398882625cc69d6e0c075f4524c8a27be8126cb6426",
+      "record_root": "019a8f50a371393b99e34a1ffd27fb3de5d5e199962cdad9f64c636e59ecec41",
+      "full_replay_passes": false,
+      "first_bad_layer": 37,
+      "replay_s_excluding_load_and_plan": 6.738684,
+      "edge_checks": {
+        "37": {
+          "matches": false,
+          "replay_s": 0.134115,
+          "differing_projection_ports": [
+            [
+              4,
+              149
+            ],
+            [
+              4,
+              150
+            ],
+            [
+              4,
+              151
+            ]
+          ]
+        },
+        "38": {
+          "matches": true,
+          "replay_s": 0.191263,
+          "differing_projection_ports": []
+        }
+      },
+      "changed_residual_boundaries": 27,
+      "changed_logit_words": 248320
+    }
+  ],
+  "controls": [
+    "nonce",
+    "wrong_root",
+    "mislabel",
+    "forged"
+  ],
+  "scope": "Full public 27B portable ColMaxNorm7 10-bit inference, five draws on nine input positions. Test-only issuer substitutes a rotated mixer output after GDN at position 8 layer 37. Full verifier starts from known prompt with authentic weights. Per-edge replay times exclude loading, hashing the model plan and reading the witness. No cryptographic proof of execution or private inference."
+}
