@@ -118,7 +118,7 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected full, cut, fault, lost, predelivery, withhold or timeout")?;
+        .ok_or("expected full, cut, fault, lost, predelivery, stranded, withhold or timeout")?;
     if arg == "prove" {
         return cold::prove(Path::new(&env::args().nth(2).ok_or("missing directory")?));
     }
@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(matches!(
         arg.as_str(),
-        "full" | "cut" | "fault" | "timeout" | "lost" | "withhold" | "predelivery"
+        "full" | "cut" | "fault" | "timeout" | "lost" | "withhold" | "predelivery" | "stranded"
     ));
     let dir = env::current_dir()?.join(format!("private-{}-{}", arg, std::process::id()));
     use std::os::unix::fs::DirBuilderExt;
@@ -229,7 +229,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .arg("decode")
         .env("BUYER_OUTBOX", &outbox)
         .env("POOL5_PORT", port.to_string())
-        .env("POOL5_PURCHASE", &arg)
+        .env(
+            "POOL5_PURCHASE",
+            if arg == "stranded" {
+                "predelivery"
+            } else {
+                &arg
+            },
+        )
         .env_remove("PREPARE_ONLY")
         .env_remove("SPLIT_SETUP")
         .env_remove("FAULT_FIRST")
@@ -260,13 +267,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for i in 1..=expected {
         assert_eq!(bank.live_leaf(terms)?, leaf);
         let mut wire = [0u8; 108];
-        if arg == "predelivery" && i == 2 {
+        if matches!(arg.as_str(), "predelivery" | "stranded") && i == 2 {
             assert_eq!(output.read(&mut wire)?, 0);
             assert_eq!(child.wait()?.code(), Some(77));
             assert_eq!(
                 verify(terms, bank.scope, &fs::read(dir.join("earned"))?)?,
                 1
             );
+            if arg == "stranded" {
+                // The buyer has exited and its outbox cannot be consulted.
+                eprintln!("buyer absent before delivery, worker holds tick 1");
+                break;
+            }
             wire = fs::read(outbox.join("authorized"))?
                 .try_into()
                 .map_err(|_| "bad buyer checkpoint")?;
@@ -311,7 +323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status = child.wait()?;
     if arg == "lost" {
         assert_eq!(status.code(), Some(76));
-    } else if arg == "predelivery" {
+    } else if matches!(arg.as_str(), "predelivery" | "stranded") {
         assert_eq!(status.code(), Some(77));
     } else {
         assert!(status.success());
@@ -323,7 +335,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("no voucher, expiry restored 140");
         return Ok(());
     }
-    assert!(receive(&dir, terms, bank.scope, &first.unwrap()).is_err());
+    let expected = if arg == "stranded" { 1 } else { expected };
+    if expected > 1 {
+        assert!(receive(&dir, terms, bank.scope, &first.unwrap()).is_err());
+    }
     drop(output);
     let last = fs::read(dir.join("earned"))?;
     let tick = verify(terms, bank.scope, &last)?;
