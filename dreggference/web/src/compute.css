@@ -140,6 +140,48 @@
   background: var(--panel);
   border-radius: 7px;
 }
+.compute .cp-plan {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  font-size: 13px;
+}
+.compute .cp-plan > div {
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  gap: 6px;
+  padding: 13px var(--cp-pad);
+}
+.compute .cp-plan > div + div {
+  border-left: 1px solid var(--rule);
+}
+.compute .cp-plan h2 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .055em;
+}
+.compute .cp-plan svg {
+  color: var(--blue);
+}
+.compute .cp-plan strong {
+  display: block;
+  padding: 5px 10px;
+  color: light-dark(#164f4e, #bcf5da);
+  background: linear-gradient(#142d3312, transparent 60%), light-dark(#e1ede3, #132f33);
+  border: 1px solid light-dark(#9eafa6, #49666c);
+  box-shadow: var(--well);
+  border-radius: 4px;
+  font: 550 clamp(12px, 1.3cqw, 16px)/1.35 var(--mono);
+}
+.compute .cp-plan [data-groups] {
+  white-space: nowrap;
+}
+.compute .cp-plan .cp-row {
+  column-gap: 18px;
+}
 .compute .cp-tabs {
   display: flex;
   gap: clamp(16px, 2.7cqw, 32px);
@@ -276,13 +318,13 @@
   border-color: var(--negative);
 }
 .compute #cp-error,
-.compute #cp-quantity-error {
+.compute [id$="-quantity-error"] {
   display: block;
   grid-column: 1 / -1;
   font-size: 13px;
   color: var(--negative);
 }
-.compute #cp-quantity-error:not(:empty) {
+.compute [id$="-quantity-error"]:not(:empty) {
   margin: 0 0 14px;
 }
 .compute [role="alert"]:empty,
@@ -347,8 +389,7 @@
   font-size: 13px;
   margin-block: 16px;
 }
-.compute .cp-terms dl > div,
-.compute .cp-data dl > div {
+.compute .cp-terms dl > div {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
@@ -405,17 +446,6 @@
   margin-top: 10px;
   font-size: 13px;
 }
-.compute .cp-data {
-  padding: 22px 2px;
-}
-.compute .cp-data dl {
-  margin-top: 8px;
-  font-size: 13px;
-}
-.compute .cp-data dl > div {
-  display: grid;
-  grid-template-columns: 30% 1fr;
-}
 .compute .cp-compact {
   display: none;
 }
@@ -429,17 +459,30 @@
     grid-template-columns: minmax(0, 1fr);
     gap: 16px;
   }
-  .compute .cp-sidebar {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
-    align-items: start;
-    gap: 18px;
+  .compute .cp-plan > div {
+    padding: 12px;
   }
-  .compute .cp-data {
-    padding-block: 4px 20px;
+  .compute .cp-plan strong {
+    padding-inline: 6px;
+    letter-spacing: -.025em;
   }
 }
 @container (max-width: 720px) {
+  .compute .cp-grid {
+    reading-flow: grid-rows;
+  }
+  .compute .cp-plan {
+    grid-template-columns: 1fr;
+    grid-row: 2;
+  }
+  .compute .cp-plan > div {
+    grid-template-rows: auto;
+    gap: 5px;
+  }
+  .compute .cp-plan > div + div {
+    border-left: 0;
+    border-top: 1px solid var(--rule);
+  }
   .compute .cp-market {
     width: 100%;
     column-gap: 6px;
@@ -517,6 +560,31 @@
 .compute [data-view="browser"] button:disabled {
   cursor: not-allowed;
 }
+.compute .cp-next {
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 15px;
+  padding-bottom: 11px;
+  font-weight: 550;
+}
+.compute [data-next] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.compute [data-next]::before {
+  content: "";
+  border: 5px solid transparent;
+  border-left: 7px solid var(--tangerine, var(--blue));
+  border-right: 0;
+}
+.compute [data-history-jump] {
+  background: var(--key-face, var(--soft));
+  padding: 5px 10px;
+  box-shadow: var(--rim);
+}
+.compute [data-history-jump]:active {
+  box-shadow: var(--well);
+}
 .compute .cp-model-buttons {
   margin-block: 12px 6px;
 }
@@ -530,7 +598,7 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
-.compute #cp-cache {
+.compute [id$="cp-cache"] {
   margin-bottom: 12px;
 }
 .compute [data-model-progress] {
@@ -648,6 +716,13 @@
 .compute .cp-deposit p:first-child {
   color: var(--ink);
   font-weight: 520;
+  width: 100%;
+}
+.compute .cp-unconfirmed {
+  color: var(--tangerine, var(--negative));
+}
+.compute .cp-recovery {
+  margin-block: 15px;
 }
 .compute .cp-public {
   margin-top: 16px;

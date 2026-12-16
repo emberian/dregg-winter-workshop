@@ -1,9 +1,10 @@
 import { DreggFiApi } from "../api";
+import type { OrderPlan } from "../flows/service";
 import { orderLimit, serviceSite, watchWorker, type WorkerReport } from "../inference-offer";
 import { allowsInclusion, ethAmount, ethDeployment, ethNetwork } from "./eth-pins";
 import type { mountBuyer } from "./console";
 
-export function mountEthService(root: HTMLElement, weights: string) {
+export function mountEthService(root: HTMLElement, weights: string, plan: OrderPlan) {
   root.classList.add("compute");
   const service = ethDeployment?.service;
   const network = service ? ethNetwork(service) : "Ethereum";
@@ -29,6 +30,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
   const capacity = service.max_ticks / service.ticks_per_token;
   root.insertAdjacentHTML("beforeend", `
     <div class="cp-grid">
+      ${plan.html}
       <section class="cp-panel cp-buyer" aria-label="Ethereum buyer">
         <div class="cp-body">
           <div class="cp-quantity">
@@ -46,44 +48,33 @@ export function mountEthService(root: HTMLElement, weights: string) {
           <div data-view="browser"><p role="status">Opening buyer…</p></div>
         </div>
       </section>
-      <div class="cp-sidebar">
-        <section class="cp-panel cp-terms" aria-label="Service terms">
-          <div class="cp-line"><h2>Ternary Bonsai 2B</h2><code>PTQ1_0</code></div>
-          <p>The first token is local. Each paid token requires 96 encrypted projections.
-            Your browser releases payment for each group of 24 after verification.</p>
-          <dl>
-            <div><dt>Network</dt><dd>${network} · ${service.chain_id}</dd></div>
-            <div><dt>Lease capacity</dt><dd>${capacity} paid tokens</dd></div>
-            <div><dt>Billing unit</dt><dd>${ethAmount(unit)} / 24 projections</dd></div>
-            <div><dt>Work ordered</dt><dd data-groups></dd></div>
-            <div class="cp-total"><dt>Deposit cap</dt><dd data-limit></dd></div>
-          </dl>
-          <p>Each lease requires a public test ETH deposit. The wallet shows gas separately.
-            Another order may take the slot before confirmation. ${service.chain_id === 11155111
-              ? "Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
-          <p data-safe hidden>Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block.</p>
-          <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
-            after collection or expiry, about two hours after opening. Refunds require gas and go to the
-            original payer. Use a wallet that can receive ETH directly from a contract.</p>
-          <details><summary>Worker, escrow and model pins</summary><dl>
-            <div><dt>Escrow</dt><dd>${service.pool}</dd></div>
-            <div><dt>Worker address</dt><dd>${service.worker}</dd></div>
-            <div><dt>Payment owner</dt><dd>${service.worker_owner}</dd></div>
-            <div><dt>Ed448 public key</dt><dd>${service.worker_ed448_pk}</dd></div>
-            <div><dt>ML-DSA-44 key hash</dt><dd>${service.worker_mldsa44_hash}</dd></div>
-            <div><dt>GGUF SHA-256</dt><dd>${service.model_sha256}</dd></div>
-            <div><dt>Service</dt><dd>${service.endpoint}</dd></div>
-          </dl></details>
-        </section>
-        <section class="cp-data" aria-label="Data visibility">
-          <h2>Data visibility</h2>
-          <dl>
-            <div><dt>Device</dt><dd>Prompt, output and verification data</dd></div>
-            <div><dt>Worker</dt><dd>Encrypted inputs, traffic size, timing and payment details</dd></div>
-            <div><dt>Public Ethereum escrow</dt><dd>Payer, worker, deposit, claim and refund. These payments are unshielded.</dd></div>
-          </dl>
-        </section>
-      </div>
+      <section class="cp-panel cp-terms" aria-label="Service terms">
+        <div class="cp-line"><h2>Ternary Bonsai 2B</h2><code>PTQ1_0</code></div>
+        <p>The first token is local. Each paid token requires 96 encrypted projections.
+          Your browser releases payment for each group of 24 after verification.</p>
+        <dl>
+          <div><dt>Network</dt><dd>${network} · ${service.chain_id}</dd></div>
+          <div><dt>Lease capacity</dt><dd>${capacity} paid tokens</dd></div>
+          <div><dt>Billing unit</dt><dd>${ethAmount(unit)} / 24 projections</dd></div>
+          <div class="cp-total"><dt>Deposit cap</dt><dd data-limit></dd></div>
+        </dl>
+        <p>Each lease requires a public test ETH deposit. The wallet shows gas separately.
+          Another order may take the slot before confirmation. ${service.chain_id === 11155111
+            ? "Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
+        <p data-safe hidden>Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block.</p>
+        <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
+          after collection or expiry, about two hours after opening. Refunds require gas and go to the
+          original payer. Use a wallet that can receive ETH directly from a contract.</p>
+        <details><summary>Worker, escrow and model pins</summary><dl>
+          <div><dt>Escrow</dt><dd>${service.pool}</dd></div>
+          <div><dt>Worker address</dt><dd>${service.worker}</dd></div>
+          <div><dt>Payment owner</dt><dd>${service.worker_owner}</dd></div>
+          <div><dt>Ed448 public key</dt><dd>${service.worker_ed448_pk}</dd></div>
+          <div><dt>ML-DSA-44 key hash</dt><dd>${service.worker_mldsa44_hash}</dd></div>
+          <div><dt>GGUF SHA-256</dt><dd>${service.model_sha256}</dd></div>
+          <div><dt>Service</dt><dd>${service.endpoint}</dd></div>
+        </dl></details>
+      </section>
     </div>`);
   const tokens = root.querySelector<HTMLInputElement>("[data-tokens]")!;
   const panel = root.querySelector<HTMLElement>('[data-view="browser"]')!;
@@ -101,7 +92,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
     tokens.setAttribute("aria-invalid", String(!valid));
     root.querySelector("#eth-quantity-error")!.textContent = valid ? "" : "Enter a whole number from 1 to " + orderLimit + ".";
     root.querySelector("[data-cap]")!.textContent = root.querySelector("[data-limit]")!.textContent = valid ? cost(count) : "—";
-    root.querySelector("[data-groups]")!.textContent = valid ? count * 4 + " groups" : "—";
+    plan.update(valid ? count : 0, count * service.ticks_per_token, leases);
     root.querySelector("[data-schedule]")!.textContent = valid ? leases + (leases === 1 ? " lease" : " leases") +
       " · One wallet approval per deposit." + (leases > 1
         ? " The buyer waits up to an hour for settlement and a fresh offer between leases." : "") : "";
@@ -119,7 +110,8 @@ export function mountEthService(root: HTMLElement, weights: string) {
     report = value;
     state.dataset.state = value.state;
     state.textContent = value.title;
-    root.querySelector("[data-time]")!.textContent = value.observed ? new Date(value.observed).toLocaleTimeString() : "";
+    root.querySelector("[data-time]")!.textContent = value.observed
+      ? "Checked " + new Date(value.observed).toISOString().slice(11, 19) + " UTC" : "";
     update();
   }, refresh, service);
   root.addEventListener("resume", watcher.resume);

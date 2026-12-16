@@ -97,8 +97,12 @@ function references(deposit: string, settlement: string) {
 }
 
 function depositAmount(summary: ReturnType<typeof publicReceipt>, count: number) {
-  const value = BigInt(summary.unit_price) * BigInt(summary.ticks_per_token * count);
-  return "chain_id" in summary ? ethAmount(value) : value + " lamports";
+  return groupAmount(summary, summary.ticks_per_token * count);
+}
+
+function groupAmount(summary: ReturnType<typeof publicReceipt>, groups: number) {
+  const value = BigInt(summary.unit_price) * BigInt(groups);
+  return "chain_id" in summary ? ethAmount(value) : value + (value === 1n ? " lamport" : " lamports");
 }
 
 // The image remains open after leaving Compute. Only deliberately selected
@@ -151,13 +155,18 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
       <b>${status}</b><span>${summary.verifiedTokens} / ${order.tokens} paid tokens verified</span>
     </div>
     <progress value="${verified}" max="${total}" aria-label="Verified groups"></progress>
-    <p>${maximum} projections · ${verified} / ${total} groups authorized</p>
+    <p>${maximum} projections · ${verified} / ${total} groups authorized · ${groupAmount(summary, verified)}</p>
     <div class="cp-answer" data-answer hidden>
       <b>Bonsai output · 1 local token + ${summary.verifiedTokens} paid</b>
       <pre translate="no" dir="auto"></pre>
       <code></code>
     </div>
     <div data-leases></div>`;
+  if (!live && order.leases.length) {
+    root.insertAdjacentHTML("beforeend", `<p class="cp-hold cp-recovery">The journal shows the vouchers you authorized.
+      Use <b>Check deposit</b> for settlement on the ledger. Check each lease before ordering again.
+      <a href="#protocol/inference/resume">See a recorded recovery →</a></p>`);
+  }
   const answer = root.querySelector<HTMLElement>("[data-answer]")!;
   if (order.result) {
     answer.hidden = false;
@@ -175,6 +184,13 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     details.textContent = "Lease " + (index + 1) + " · " + depositAmount(summary, lease.count) + " · " +
       lease.authorized + " authorized · " + lease.acknowledged + " acknowledged";
     item.append(details);
+    if (lease.authorized > lease.acknowledged) {
+      const note = document.createElement("p");
+      note.className = "cp-unconfirmed";
+      note.textContent = live ? "Waiting for the worker to acknowledge the voucher." :
+        "The last voucher has no saved acknowledgment. The worker may still collect it.";
+      item.append(note);
+    }
     if (lease.admittedOnInclusion) {
       const note = document.createElement("p");
       note.textContent = "Inference started on deposit inclusion, before safe confirmation. Check the receipt for settlement.";

@@ -14,6 +14,9 @@ const weights =
   gguf;
 const link = (url: string, title: string) =>
   `<a href="${url}" target="_blank" rel="noopener noreferrer">${title}</a>`;
+// The portable router only has Compute (Solana), Network and recorded runs.
+const online = (hash: string, title: string) => "DREGG_FILES" in window
+  ? link(site + "/" + hash, title + " ↗") : `<a href="${hash}">${title}</a>`;
 const utc = (ms: number) => new Date(ms).toISOString().slice(11, 19) + " UTC";
 
 const checkout = `git clone ${repository}.git && cd dregg-winter-workshop`;
@@ -82,6 +85,8 @@ function recovery() {
     ${snippet("refund", "Prepare a refund", `For an expired, unspent lease. This writes <code>settlement.json</code>.
       A ${link(repository + "/blob/main/docs/notes/solana-payword-rpc.md#driver", "fee sponsor")} must submit it.
       A worker claim may settle first.`)}
+    <p>Recorded examples · <a href="#protocol/inference/resume">Lost reply</a> ·
+      <a href="#protocol/inference/stranded">Buyer disconnect</a></p>
   </div>`;
 }
 
@@ -97,6 +102,46 @@ function setup() {
   </div>`;
 }
 
+// Both buyers supply their validated quantity and the selected network's
+// pinned group and lease sizes. These are estimates, independent of history.
+function orderPlan(root: HTMLElement, network: "solana" | "ethereum") {
+  const eth = network === "ethereum";
+  const html = `<section class="cp-panel cp-plan" aria-label="Order preview and data visibility">
+    <div>
+      <h2>${icon("M3 4h18v13H3z M7 21h10 M12 17v4 M8 10l3 3 5-6")}Your device</h2>
+      <strong data-output></strong>
+      <p>Your prompt, output and private checks stay on this device.</p>
+      <div class="cp-row">${online("#image/inference/simd", "CPU · SIMD")}${online("#image/inference/gpu", "WebGPU checks")}</div>
+    </div>
+    <div>
+      <h2>${icon("M5 5h14v14H5z M9 9h6v6H9z M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3")}Worker &amp; gateway</h2>
+      <strong><span data-projections></span> · <span data-groups></span></strong>
+      <p>They see encrypted inputs, traffic size, timing and payment details.</p>
+      <div class="cp-row">${online("#lab/roles/projection", "Try one projection")}</div>
+    </div>
+    <div>
+      <h2>${icon("M3 8l9-5 9 5H3z M5 11v6m5-6v6m4-6v6m5-6v6M3 20h18")}Public ledger</h2>
+      <strong><span data-deposits></span><span data-deposit-label></span></strong>
+      <p>${eth ? "Ethereum exposes the payer, worker, deposit, claim and refund. Payments are unshielded." :
+        "Devnet shows the payer address and deposit amount. The payer key stays local."}</p>
+      <div class="cp-row"><a href="#protocol/inference/full">Recorded purchase</a>
+        ${online(eth ? "#activity/ethereum" : "#activity", "Activity")}</div>
+    </div>
+  </section>`;
+  const show = (name: string, value: string) => { root.querySelector(`[data-${name}]`)!.textContent = value; };
+  return {
+    html,
+    update(count: number, groups: number, leases: number) {
+      show("output", count ? "Tokens · 1 local + " + count + " paid" : "—");
+      show("projections", count ? (groups * 24).toLocaleString("en-US") + " projections" : "—");
+      show("groups", count ? groups + " groups" : "—");
+      show("deposits", count ? String(leases) : "—");
+      show("deposit-label", leases === 1 ? " deposit planned" : " deposits planned");
+    },
+  };
+}
+export type OrderPlan = ReturnType<typeof orderPlan>;
+
 function terms() {
   return `<section class="cp-panel cp-terms" aria-label="Service terms">
     <div class="cp-line"><h2>Ternary Bonsai 2B</h2><code>PTQ1_0</code></div>
@@ -106,9 +151,6 @@ function terms() {
       <div><dt>Worker owner</dt><dd>${pins.worker_owner.slice(0, 10)}…${pins.worker_owner.slice(-8)}</dd></div>
       <div><dt>Lease capacity</dt><dd>${leaseTokens} paid tokens</dd></div>
       <div><dt>Billing unit</dt><dd>${pins.unit_price} lamport / 24 projections</dd></div>
-      <div><dt>Deposits</dt><dd data-deposits></dd></div>
-      <div><dt>Work ordered</dt><dd data-groups></dd></div>
-      <div><dt>Output</dt><dd data-output></dd></div>
       <div class="cp-total"><dt data-price>Deposit cap</dt><dd data-limit></dd></div>
     </dl>
     <p>The buyer authorizes each verified group separately. The worker can collect earned groups after a disconnect.
@@ -135,13 +177,14 @@ function terms() {
 }
 
 export function mountService(root: HTMLElement, network: "solana" | "ethereum" = "solana") {
-  if (network === "ethereum") return mountEthService(root, weights);
+  const plan = orderPlan(root, network);
+  if (network === "ethereum") return mountEthService(root, weights, plan);
   const live = !("DREGG_FILES" in window) && location.origin === site;
   root.classList.add("compute");
   root.innerHTML = `
     <div class="cp-head">
       <div><h1>Confidential inference</h1>
-        <p>Ternary Bonsai 2B · Solana Devnet · <a href="#buy/ethereum">Use Ethereum</a></p>
+        <p>Ternary Bonsai 2B · Solana Devnet · ${online("#buy/ethereum", "Use Ethereum")}</p>
       </div>
       <div class="cp-market">
         <div role="status"><strong data-state>Checking worker</strong><span data-time></span></div>
@@ -149,6 +192,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
       </div>
     </div>
     <div class="cp-grid">
+      ${plan.html}
       <section class="cp-panel cp-buyer" aria-label="Buyer">
         <div class="cp-tabs" role="group" aria-label="Buyer options">
           ${live ? '<button type="button" data-tab="browser" aria-pressed="true">Browser</button>' : ""}
@@ -192,17 +236,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
           ${live ? '<div data-view="browser"><p role="status">Opening buyer…</p></div>' : ""}
         </div>
       </section>
-      <div class="cp-sidebar">
-        ${terms()}
-        <section class="cp-data" aria-label="Data visibility">
-          <h2>Data visibility</h2>
-          <dl>
-            <div><dt>Device</dt><dd>Prompt, output, verification data and payer key</dd></div>
-            <div><dt>Gateway &amp; worker</dt><dd>Encrypted inputs, traffic size, timing and payment details</dd></div>
-            <div><dt>Public ledger</dt><dd>Payer address and deposit amount</dd></div>
-          </dl>
-        </section>
-      </div>
+      ${terms()}
     </div>`;
 
   const get = <T extends HTMLElement = HTMLElement>(selector: string) => root.querySelector<T>(selector)!;
@@ -235,7 +269,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     get("[data-schedule]").hidden = !validCount;
     get("[data-lease-count]").textContent = leases + (leases === 1 ? " lease" : " leases");
     get("[data-split]").textContent = splits.join(" + ") + " lamports";
-    get("[data-deposits]").textContent = validCount ? String(leases) : "—";
+    plan.update(validCount ? count : 0, count * pins.ticks_per_token, leases);
     get("[data-multiple]").hidden = leases <= 1;
     if (lease.dataset.count !== tokens.value) {
       const selected = Number(lease.value) || 1;
@@ -253,8 +287,6 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     get("#cp-quantity-error").textContent = validCount ? "" : "Enter a whole number from 1 to " + orderLimit + ".";
     get("[data-cap]").textContent = get("[data-limit]").textContent = cap;
     get("[data-public-cap]").textContent = validCount ? total + " Devnet lamports" : "";
-    get("[data-groups]").textContent = validCount ? count * pins.ticks_per_token + " groups" : "—";
-    get("[data-output]").textContent = validCount ? "1 local + " + count + " paid" : "—";
     buyer?.update(validCount ? count : 0, offer, get("[data-wait]").textContent ?? "");
     // Only a single, validated leaf under $JOB can enter the command.
     const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(dir.value) && !/^(venv|sketches)$/i.test(dir.value);

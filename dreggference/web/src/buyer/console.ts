@@ -14,6 +14,10 @@ const price = (value: number) => value.toLocaleString("en-US") + " lamports";
 
 function layout(weights: string, eth?: EthPins) {
   return `
+    <div class="cp-line cp-next">
+      <span data-next></span>
+      <button type="button" data-history-jump>Saved orders ↓</button>
+    </div>
     <div class="cp-model">
       <div class="cp-line">
         <h2>Local model</h2>
@@ -62,7 +66,8 @@ function layout(weights: string, eth?: EthPins) {
         </div>
         <button type="button" data-lock hidden>Lock buyer</button>
       </div>
-      <p data-identity>Use your DreggFi passkey to protect orders and receipts saved in this browser.</p>
+      <p data-identity>Unlock with your DreggFi passkey to reopen orders and check deposits in this browser.
+        You can check a saved order without loading the model.</p>
       <div data-account hidden>
         <div class="cp-line">
           <h2><label for="cp-wallet">${eth ? ethNetwork(eth) : "Devnet"} payer</label></h2>
@@ -173,6 +178,15 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
   if (eth) choices.add(new Option("Ethereum wallet", "ethereum"));
   else choices.add(new Option("Temporary address", "temporary"));
 
+  // Jump to the existing controls without invoking the authenticator, loading
+  // a model or making a network request. The same shortcut works after unlock.
+  button("history-jump").onclick = () => {
+    const target = !account ? button("unlock") : !buying && orders.length ? history : get("result");
+    target.scrollIntoView({ block: "center" });
+    target.focus({ preventScroll: true });
+  };
+  get("result").tabIndex = -1;
+
   function draw() {
     if (signal.aborted) return;
     const bytes = new TextEncoder().encode(prompt.value).byteLength;
@@ -207,6 +221,17 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     button("prepare").disabled = busy || !!preparing || !checked || !usable || ready;
     button("fund").disabled = busy || !!preparing || !ready || !count || !account || !payer || !funds ||
       short || !offer || !offerCurrent(offer);
+    show("next", buying ? "Order running · keep this tab open" :
+      !count ? "Choose a valid token count" :
+      loading ? "Checking model…" : !checked ? "Load the model or choose a local GGUF" :
+      !usable ? "Enter a prompt of up to 16,384 bytes" :
+      preparing ? "Preparing private checks…" : !ready ? "Prepare your prompt locally" :
+      !account ? "Open the buyer with a passkey" : !payer ? "Connect a payer" :
+      !funds ? "Check the payer balance" : short ? "Check the required balance below" :
+      busy ? "Buyer busy" : button("fund").disabled ? "Waiting for a fresh offer" :
+      "Ready · review the deposit and fees below");
+    button("history-jump").disabled = busy && !buying;
+    button("history-jump").textContent = buying ? "View order ↓" : "Saved orders ↓";
     button("stop").hidden = !operation && !preparing;
     button("stop").disabled = !!(operation ?? preparing)?.signal.aborted;
     button("stop").textContent = preparing ? "Stop preparation" : "Stop order";
