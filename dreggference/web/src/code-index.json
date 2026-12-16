@@ -1,4 +1,152 @@
 {
+  "sepolia": [
+    {
+      "path": "dreggference/web/scripts/p3-native-custody.rs",
+      "from": 4,
+      "to": 42,
+      "name": "WasmPool5Vault::prove_evm_direct",
+      "scope": "The wallet checks the public prefix of its witness and wraps one direct proof.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "let proof = crate::p3_native::prove(&trace, &public, entropy)"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 218,
+      "to": 247,
+      "name": "sepoliaDelivery",
+      "scope": "The Sepolia router accepts spendDelivered with one salted proof. Shared-book batching is disabled.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "def sepoliaDelivery (l : Links) := configuredFor l false true true 11155111"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 317,
+      "to": 323,
+      "name": "sepoliaDelivery_refines",
+      "scope": "For matching compiled code and an empty initial stack, EVM execution agrees with the program on exit. This concerns compilation, not proof privacy.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((sepoliaDelivery l).eval ctx frame) :="
+    }
+  ],
+  "ethVault": [
+    {
+      "path": "dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs",
+      "from": 558,
+      "to": 605,
+      "name": "Pool5JoinSplitEvmWitness::build_with_layout",
+      "scope": "The witness builder checks ownership and paths for real notes, then balances all three outputs plus the withdrawal.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "if in_sum != out_sum {"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/DreggFiVault.lean",
+      "from": 143,
+      "to": 182,
+      "name": "vFnCommitRoot",
+      "scope": "Permissionless publication folds the four-way tree frontier into a known root.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "cur := eQuadNodeHash c0 c1 c2 c3;"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 252,
+      "to": 271,
+      "name": "paymentVault",
+      "scope": "The vault gates private spending on the linked verifier and exposes deposit and commitRoot separately.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "check 196 0, vaultSpendPrivate])"
+    }
+  ],
+  "ethStatement": [
+    {
+      "path": "dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs",
+      "from": 201,
+      "to": 226,
+      "name": "Pool5JoinSplitEvmPublic::fields",
+      "scope": "Each of the eleven ABI fields supplies four little-endian 64-bit circuit words.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "u64::from_le_bytes(f[k][8 * i..8 * i + 8].try_into().unwrap())"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 170,
+      "to": 187,
+      "name": "delivered",
+      "scope": "The router checks the memo hash, two fresh nullifiers and a proof before applying the spend and emitting Delivery.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "need (eEq (eKeccakMem (c data) (c 6386)) (cd 452)),"
+    },
+    {
+      "path": "dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs",
+      "from": 250,
+      "to": 271,
+      "name": "Pool5JoinSplitEvmPublic::vault_spend_digest",
+      "scope": "Keccak binds scope and spend fields, packing withdrawal and recipient without ABI padding.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "put(&self.pub_out.to_be_bytes());"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 192,
+      "to": 212,
+      "name": "cashOut",
+      "scope": "A full exit proves three canonical empty notes. The vault call and event replace those commitments with zero slots.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "calldataCopy (c (data+64)) (c 132) (c 352), omitEmpty (data+64+128),"
+    }
+  ],
+  "ethProof": [
+    {
+      "path": "dreggference/scripts/p3_native.rs",
+      "from": 117,
+      "to": 179,
+      "name": "prove",
+      "scope": "Commit two shares, bind the program and statement to the root, then reduce gate and wiring claims to one evaluation.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "let init = [program().as_slice(), statement.as_slice(), root.as_slice()].concat();"
+    },
+    {
+      "path": "dreggference/lean/Dreggference/Evm/NativePayment.lean",
+      "from": 62,
+      "to": 74,
+      "name": "reduce",
+      "scope": "The AIR returns the root, point and value. A separate opening check binds them to the salted packet and public fields.",
+      "language": "Lean",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "need (eStaticCall eGas (c l.air) (c data) (c (if batch then 3384 else 3192)) (c data) (c 608)),"
+    },
+    {
+      "path": "dreggference/scripts/p3_native.rs",
+      "from": 181,
+      "to": 235,
+      "name": "prove",
+      "scope": "The opening carries folded ring advice, query rows, salts and shared authentication hashes. The local disclosure screen alone cannot establish hiding.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "proof.extend_from_slice(&tree.salts);"
+    },
+    {
+      "path": "dreggference/scripts/p3_native_pcs.rs",
+      "from": 190,
+      "to": 261,
+      "name": "transcribe",
+      "scope": "Log inverse rate 8 selects 27, 22 and 17 rows in the three trees.",
+      "language": "Rust",
+      "revision": "a55d1065055fdd82f9ed895d421dc98c1edcfb15",
+      "excerpt": "[27, 22, 17]"
+    }
+  ],
   "transfer": [
     {
       "path": "dreggference/crates/dreggference-wire/src/pool5_joinsplit.rs",
