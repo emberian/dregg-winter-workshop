@@ -1641,13 +1641,13 @@ fn compile_with_wiring(
 
         // (vii) `Radix4FftGkrSpec::eval_weight`.
         {
-            let d_final = fg_spec.d_final();
+            let (position, limb) = fg_spec.axes();
             let cw_sel = seg_selector_eq(&mut vm, layout, fg_spec.cw_seg, &uni_rho);
             let mut rho_cw_bit = Vec::with_capacity(9);
             rho_cw_bit.extend_from_slice(&uni_rho[..6]);
-            rho_cw_bit.extend_from_slice(&uni_rho[6 + d_final..6 + d_final + 3]);
+            rho_cw_bit.extend_from_slice(&uni_rho[limb]);
             let beta_cw = vm.tilde_beta_frob(0, &rho_cw_bit);
-            let eq_r0_pos = vm.eq_eval(&slots.r4fft_r0, &uni_rho[6..6 + d_final]);
+            let eq_r0_pos = vm.eq_eval(&slots.r4fft_r0, &uni_rho[position]);
             let w_cw_l = vm.mul(sc_fft_cw, cw_sel);
             let w_cw_r = vm.mul(eq_r0_pos, beta_cw);
             let w_cw = vm.mul(w_cw_l, w_cw_r);

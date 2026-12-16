@@ -443,6 +443,35 @@ impl<'a> EndpointIvc<'a> {
         Ok((cursor, self.frame(&proof)?))
     }
 
+    /// Chain two independently issued histories of this book at the
+    /// same frontier. Counts are local to each proof. The second issuer
+    /// starts from the first result, with no earlier frame or witness.
+    pub fn segment_join(
+        &self,
+        from: Frontier,
+        counts: [u64; 2],
+        profile: dsig_sheetpan::transition::join::prefix::FoldProfile,
+    ) -> Result<dsig_sheetpan::transition::join::Graph<'_>, StepError> {
+        use dsig_sheetpan::transition::join::{Graph, Node, Source};
+        let lanes = self.relation.ports().lanes as u64;
+        if counts.iter().any(|&n| n == 0 || n % lanes != 0) {
+            return Err(StepError::BadStatement("expected two complete segments"));
+        }
+        let nodes = [
+            Node::Seal {
+                from: Source::Literal(from.commitment()),
+                steps: counts[0],
+            },
+            Node::Seal {
+                from: Source::Node(0),
+                steps: counts[1],
+            },
+        ];
+        Ok(Graph::new(&self.relation, &nodes)?
+            .bridge()?
+            .with_fold_profile(profile))
+    }
+
     /// Pin both endpoints and the count from outside the proof.
     pub fn verify(
         &self,

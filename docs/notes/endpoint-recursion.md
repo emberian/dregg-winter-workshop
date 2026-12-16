@@ -1,5 +1,7 @@
 # A Lair accepting a single recursive proof of SemVM payments
 
+[16 December update on two-segment Lair admission and the next verifier](folded-successor.md)
+
 [EndpointIvc](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs) compiles
 the selected SemVM regions and their hash calls into Sheetpan's recursive
 step circuit. A fresh verifier of a known claim needs the registered key,

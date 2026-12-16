@@ -221,6 +221,13 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "opening-fixture" => {
+            let key = graph.register_folded().unwrap();
+            let fixture = key
+                .opening_fixture(expected, &fs::read(dest).unwrap())
+                .unwrap();
+            fs::write(&args[4], fixture).unwrap();
+        }
         "check-wiring" => {
             let bytes = fs::read(dest).unwrap();
             let trace = graph.check_fold_witness(expected, &bytes).unwrap();

@@ -1,6 +1,8 @@
 //! SDW1 freezes the two-stage PCS input to a future recursive verifier.
 //! The native verifier authenticates both canopies before returning the
-//! public query replay. No existing recursive circuit admits this format.
+//! public query replay. The folded circuit consumes SDW1 in full.
+#[path = "wrap/successor.rs"]
+pub mod successor;
 #[path = "wrap/transcript.rs"]
 pub mod transcript;
 

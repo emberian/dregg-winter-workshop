@@ -1,5 +1,7 @@
 # One Sheetpan proof of the two-key join verifier
 
+[16 December update on two-segment Lair admission and the next verifier](folded-successor.md)
+
 15 December 2026 · [Circuit](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix.rs) · [Cold replay](../../scripts/check-folded-join) · [Queue](proof-queue.md)
 
 A fresh issuer took the 617,688-byte SDW1 join of two payment
