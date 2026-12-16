@@ -15,6 +15,7 @@ import { coverage, researchEvidence, researchId } from "./research-evidence";
 
 const repo = "https://github.com/emberian/dregg-winter-workshop/blob/main/";
 const packed = "DREGG_FILES" in window;
+const hosted = !packed && !!document.getElementById("lab-view") && !!document.getElementById("protocol-view");
 const manual = packed ? repo + "docs/manual/dregg-manual.pdf"
   : new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url).href;
 function related(label: string, path: string) {
@@ -43,9 +44,29 @@ const chevron = '<svg width="15" height="15" viewBox="0 0 20 20" fill="none" str
 const metrics = (run: Run) => run.metrics.map(([label, value]) =>
   `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("");
 
+// File stamps keep related runs recognizable after a search or a sort.
+const stamps: Record<string, string> = {
+  swap: "M2 4h10l-2.5-2.5M12 10H2l2.5 2.5",
+  payments: "M1 3h12v8H1zM1 6h12M3 9h2",
+  market: "M2 12V9m5 3V6m5 6V2",
+  interchain: "M5 4H4a3 3 0 0 0 0 6h1m4-6h1a3 3 0 0 1 0 6H9M5 7h4",
+  inference: "M1 7h2l2-5 3 10 2-5h3",
+  authority: "M3 6h8v6H3zM5 6V4a2 2 0 0 1 4 0v2",
+  recursion: "M3 4a5 5 0 1 1-1 5m1-8v4h4",
+};
+function stamp(flow: Flow) {
+  return `<svg class="pr-file" width="22" height="26" viewBox="0 0 22 26" fill="none" aria-hidden="true">
+    <path d="M2.5 1.5h11l6 6v17h-17z" fill="#fdfbf1" stroke="#7a8991"/>
+    <path d="M13.5 2v6h6" stroke="#7a8991" fill="#c3d8e5"/>
+    <path d="M5 5.5h6m-6 3h4" stroke="#bbad8c"/>
+    <rect x="1" y="10" width="18" height="13" rx="2" fill="currentColor"/>
+    <path d="${stamps[flow.id] ?? ""}" transform="translate(3 9.5)" stroke="white" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.5"/>
+  </svg>`;
+}
+
 function recordRow({ flow, path, run }: RecordEntry) {
-  return `<tr>
-    <th scope="row"><a href="${path}">${flow.title}<span>${run.name}</span></a></th>
+  return `<tr data-operation="${flow.id}">
+    <th scope="row"><a href="${path}">${stamp(flow)}<span>${flow.title}<small>${run.name}</small></span></a></th>
     <td class="pr-env">${flow.platform}</td>
     <td><dl class="pr-metrics">${metrics(run)}</dl></td>
     <td>${chevron}</td>
@@ -54,7 +75,7 @@ function recordRow({ flow, path, run }: RecordEntry) {
 
 function recoveryRow({ flow, role, event, action, run, path }: typeof restore[number]) {
   return `<details>
-    <summary><span>${role}</span><b>${event}</b><span>${flow.title}</span>${chevron}</summary>
+    <summary>${chevron}<span>${role}</span><b>${event}</b><span>${flow.title}</span></summary>
     <div><p>${action}</p><p>${run.retained}</p>
     <p class="pr-muted">${run.limit}</p>
     <div class="pr-related"><a href="${path}">Open record →</a>${objectLink(flow, run, "recovery", "Inspect case")}</div></div>
@@ -64,6 +85,8 @@ function recoveryRow({ flow, role, event, action, run, path }: typeof restore[nu
 // Keep a filter while opening and closing records in this tab. Search values
 // stay in the input and never become markup, URLs or persistent storage.
 const filters = [{ query: "", group: "" }, { query: "", group: "" }];
+type Order = "title" | "platform";
+let sort: { by: Order; descending: boolean } | undefined;
 
 function archive(root: HTMLElement, recovering: boolean) {
   const filter = filters[recovering ? 1 : 0]!;
@@ -71,35 +94,40 @@ function archive(root: HTMLElement, recovering: boolean) {
     ? [...new Set(restore.map((r) => r.role))]
     : flows.map((flow) => flow.title);
   root.innerHTML = `
-    <div class="pr-head">
-      <h1>Research</h1>
-      ${recovering ? related("Recover a wallet payment", "recover")
-        : `<a href="${manual}" target="_blank" rel="noopener">DreggOS Manual ↗</a>`}
+    ${hosted ? "" : `<div class="pr-head">
+      <h1>Workshop</h1>
+      <a href="${manual}" target="_blank" rel="noopener">DreggOS Manual ↗</a>
     </div>
-    <div class="pr-filters">
-      <nav aria-label="Research">
-        <a href="#protocol" ${recovering ? "" : 'aria-current="page"'}>Records <span>${records.length}</span></a>
-        <a href="#protocol/recover" ${recovering ? 'aria-current="page"' : ""}>Recovery <span>${restore.length}</span></a>
-      </nav>
-      <label class="pr-search">
-        <svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5.5 5.5"/></svg>
-        <input type="search" placeholder="Search ${recovering ? "cases" : "records"}" aria-label="Search ${recovering ? "cases" : "records"}">
-      </label>
-      <select aria-label="${recovering ? "Participant" : "Operation"}">
-        <option value="">All ${recovering ? "participants" : "operations"}</option>
-        ${options.map((s) => `<option>${s}</option>`).join("")}
-      </select>
-    </div>
+    <nav class="pr-return" aria-label="Workshop">
+      <a href="#protocol" ${recovering ? "" : 'aria-current="page"'}>Recorded runs · ${records.length}</a>
+      <a href="#protocol/recover" ${recovering ? 'aria-current="page"' : ""}>Recovery cases · ${restore.length}</a>
+    </nav>`}
     <div class="pr-list">
+      <div class="pr-filters" role="search">
+        <label class="pr-search">
+          <svg width="16" height="16" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5.5 5.5"/></svg>
+          <input type="search" placeholder="Search ${recovering ? "cases" : "records"}" aria-label="Search ${recovering ? "cases" : "records"}">
+        </label>
+        <select aria-label="${recovering ? "Participant" : "Operation"}">
+          <option value="">All ${recovering ? "participants" : "operations"}</option>
+          ${options.map((s) => `<option>${s}</option>`).join("")}
+        </select>
+        <p class="pr-count" role="status"></p>
+        ${recovering ? related("Recover a wallet payment", "recover") : ""}
+      </div>
       ${recovering ? `<div class="pr-cases"><div class="pr-case-heading"><span>Participant</span><span>Interruption</span><span>Operation</span></div>
         ${restore.map(recoveryRow).join("")}</div>`
       : `<table aria-label="Recorded runs">
-        <thead><tr><th>Operation / Run</th><th>Environment</th><th>Recorded results</th><th></th></tr></thead>
+        <colgroup><col><col><col><col class="pr-open"></colgroup>
+        <thead><tr>
+          <th scope="col"><button type="button" data-sort="title">Operation / run</button></th>
+          <th scope="col"><button type="button" data-sort="platform">Environment</button></th>
+          <th scope="col" colspan="2">Recorded results</th>
+        </tr></thead>
         <tbody>${records.map(recordRow).join("")}</tbody>
       </table>`}
       <div class="pr-empty" hidden>No matches. <button type="button">Clear filters</button></div>
-    </div>
-    <p class="pr-count" role="status"></p>`;
+    </div>`;
 
   const query = root.querySelector("input")!;
   const group = root.querySelector("select")!;
@@ -113,8 +141,32 @@ function archive(root: HTMLElement, recovering: boolean) {
       item.textContent, entry.flow.id, ...methods(entry.flow, entry.run).map(([label]) => label), entry.flow.environment, entry.run.id,
       entry.run.outcome, entry.run.retained, ...entry.run.steps.map((step) => step.label),
     ].join(" ").toLowerCase();
-    return { item, scope, search };
+    return { item, scope, search, flow: entry.flow };
   });
+  if (!recovering) {
+    const headers = root.querySelectorAll<HTMLButtonElement>("button[data-sort]");
+    const reorder = () => {
+      const order = sort;
+      for (const button of headers) {
+        const th = button.closest("th")!;
+        if (order && button.dataset.sort === order.by)
+          th.setAttribute("aria-sort", order.descending ? "descending" : "ascending");
+        else th.removeAttribute("aria-sort");
+      }
+      // Preserve the recorded order of variants inside each operation.
+      const ordered = [...rows];
+      if (order) ordered.sort((a, b) =>
+        a.flow[order.by].localeCompare(b.flow[order.by]) * (order.descending ? -1 : 1));
+      root.querySelector("tbody")!.replaceChildren(...ordered.map(row => row.item));
+    };
+    for (const button of headers) button.onclick = () => {
+      const by = button.dataset.sort as Order;
+      sort = sort?.by !== by ? { by, descending: false }
+        : sort.descending ? undefined : { by, descending: true };
+      reorder();
+    };
+    if (sort) reorder();
+  }
   const update = () => {
     filter.query = query.value;
     filter.group = group.value;
@@ -125,7 +177,7 @@ function archive(root: HTMLElement, recovering: boolean) {
       if (!item.hidden) count++;
     }
     empty.hidden = count > 0;
-    counter.textContent = `${count} of ${rows.length} ${recovering ? "recovery cases" : "records"}`;
+    counter.textContent = `${count} of ${rows.length} ${recovering ? "cases" : "runs"}`;
   };
   query.value = filter.query;
   group.value = filter.group;
@@ -251,14 +303,21 @@ function tools(container: HTMLElement, flow: Flow, run: Run) {
 
 function detail(root: HTMLElement, record: RecordEntry) {
   const { flow, run } = record;
+  const links = [...flow.links];
+  if (flow.id === "swap") links.push(["Browser prover", "lab/prover"]);
+  if (flow.id === "payments" || flow.id === "interchain") links.push(["Ethereum vault", "lab/vault"]);
   root.dataset.protocolRun = run.id;
+  const navigation = `<nav class="pr-return" aria-label="Record navigation">
+    <a href="#protocol">← Back to runs</a>
+    <a href="#protocol/recover">Browse recovery cases →</a>
+  </nav>`;
   root.innerHTML = `
-    <div class="pr-return"><a href="#protocol">← Records</a><a href="#protocol/recover">Recovery cases</a></div>
+    ${hosted ? "" : navigation}
     <div class="pr-head">
-      <h1>${flow.title}</h1>
+      ${hosted ? `<h2>${flow.title}</h2>` : `<h1>${flow.title}</h1>`}
       ${flow.runs.length > 1 ? `<select aria-label="Recorded run">${flow.runs.map((r) =>
         `<option value="${r.id}" ${r === run ? "selected" : ""}>${r.name}</option>`).join("")}</select>` : `<span>${run.name}</span>`}
-      ${document.getElementById("image-view") ? '<button type="button" data-inspect-run>Inspect</button>' : ""}
+      ${document.getElementById("image-view") ? '<button type="button" data-inspect-run>Inspect in Image</button>' : ""}
       <button type="button" data-export>Export JSON ↓</button>
     </div>
     <p class="pr-muted">${flow.environment}</p>
@@ -273,9 +332,10 @@ function detail(root: HTMLElement, record: RecordEntry) {
         <div role="group" aria-label="Method"></div>
       </section>
       <div>${evidence(record)}
-        <nav class="pr-related" aria-label="Related tools">${flow.links.map(([label, path]) => related(label, path)).join("")}</nav>
+        <nav class="pr-related" aria-label="Related tools">${links.map(([label, path]) => related(label, path)).join("")}</nav>
       </div>
-    </div>`;
+    </div>
+    ${hosted ? navigation : ""}`;
   const variantsMenu = root.querySelector("select");
   if (variantsMenu) variantsMenu.onchange = () => location.hash = "protocol/" + flow.id + "/" + variantsMenu.value;
   recordControls(root, record);
