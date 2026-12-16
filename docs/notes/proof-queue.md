@@ -9,6 +9,13 @@ existing cost to beat. A future parent needs to establish the validity of
 each child under an approved relation. An issuer's report that it checked
 the child is never a premise.
 
+## Cross-workshop experiments
+
+[Technique transfers](technique-transfer.md) lists second consumers
+and the checks that decide whether each optimization carries over.
+The binary memory experiment serves 1c below. The frame calculation
+concerns transport only. Neither changes the acceptance criteria for 1d.
+
 ## Ready to pick up
 
 These are proof-lane tasks. A suggested partner indicates where the
