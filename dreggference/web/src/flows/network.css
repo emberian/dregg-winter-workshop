@@ -1,0 +1,134 @@
+.network-work .intro p {
+  max-width: 70ch;
+}
+.network-work .network-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 24px 28px;
+}
+.network-work .label {
+  background: transparent;
+  float: none;
+  margin: 0;
+  padding: 0;
+  font: 600 11px/1.5 var(--mono);
+}
+.network-work .network-target .label {
+  color: #aed4c5;
+}
+.network-work strong {
+  display: block;
+  font: 500 clamp(16px, 1.7vw, 22px) var(--mono);
+  letter-spacing: -0.04em;
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+.network-work .network-target p {
+  font-size: 14px;
+  color: #d4e9df;
+}
+.network-work button {
+  min-height: 44px;
+  background: var(--mint);
+  color: var(--deep);
+  padding: 10px 20px;
+  border-radius: 7px;
+}
+.network-work button:hover:enabled {
+  background: #e4ffc4;
+}
+.network-work dl {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 0 0 14px 14px;
+}
+.network-work dl > div,
+.network-work .network-notes {
+  display: grid;
+  grid-template-columns: minmax(210px, 38%) 1fr;
+  gap: 22px;
+  padding: 19px 28px;
+}
+.network-work dl > div + div {
+  border-top: 1px solid var(--line);
+}
+.network-work dt {
+  font-weight: 600;
+}
+.network-work code {
+  display: block;
+  color: var(--sub);
+  font: 12px var(--mono);
+  margin-top: 5px;
+}
+.network-work dd b {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--sub);
+  font-weight: 600;
+}
+.network-work dd b::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #b5c3bd;
+}
+.network-work dd[data-tone="ok"] b {
+  color: var(--green);
+}
+.network-work dd[data-tone="warn"] b {
+  color: #985019;
+}
+.network-work dd[data-tone]:not([data-tone="idle"]) b::before {
+  background: currentColor;
+}
+.network-work dd p {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.network-work .network-notes {
+  margin-top: 12px;
+  grid-template-columns: 1fr 1fr;
+  gap: 32px;
+  padding-inline: 0;
+}
+.network-work h2 {
+  font-size: 20px;
+  margin-bottom: 8px;
+}
+.network-work a {
+  display: inline-block;
+  color: var(--green);
+  font-size: 15px;
+  font-weight: 600;
+  padding: 8px 0;
+}
+.network-work .network-target a {
+  color: var(--mint);
+}
+.network-work a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 700px) {
+  .network-work .network-target,
+  .network-work dl > div {
+    padding: 17px 18px;
+  }
+  .network-work button {
+    width: 100%;
+  }
+  .network-work dl > div,
+  .network-work .network-notes {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .network-work .network-notes {
+    gap: 22px;
+  }
+}

@@ -1,0 +1,304 @@
+import { bytesToHex, hexToBytes } from "../encoding";
+import { capturedCosts, inspect, SAMPLE, type Capture } from "../coreceipt";
+import { replay } from "../replay-proof";
+import type { Archive } from "../stage";
+import { mountHistoryCheck } from "./history-check";
+import { batches, number } from "./records";
+import { mountComputeCheck } from "./compute-check";
+import { mountMarketCheck } from "./market-check";
+import { mountPermissionCheck } from "./permission-check";
+import osaka from "./osaka.json";
+
+declare global {
+  interface Window {
+    DREGG_FILES?: Record<string, string>;
+  }
+}
+const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function asset(key: string): Promise<Uint8Array<ArrayBuffer>> {
+  const packed = window.DREGG_FILES?.[key];
+  if (packed) return decode(packed);
+  const response = await fetch("/" + key);
+  if (!response.ok || response.headers.get("Content-Type")?.includes("text/html"))
+    throw Error("Missing " + key);
+  return new Uint8Array(await response.arrayBuffer());
+}
+function status(out: HTMLOutputElement, message: string, kind = "") {
+  out.textContent = message;
+  out.dataset.status = kind;
+}
+const problem = (e: unknown) => (e instanceof Error ? e.message : "Unexpected error");
+
+function swapCheck(root: HTMLElement) {
+  root.innerHTML = `<h3>Test the proof</h3>
+    <p>Check the original payment or change the amount by just one lamport.</p>
+    <div class="proof-controls">
+      <label>Received · wSOL<input type="text" id="amount" inputmode="decimal" value="0.094965947" autocomplete="off" maxlength="21"></label>
+      <button type="button" class="primary" id="check">Verify proof <span aria-hidden="true">↗</span></button>
+      <button type="button" id="change">Add 1 lamport</button>
+      <button type="button" class="plain" id="restore">Reset</button>
+    </div>
+    <output aria-live="polite">Ready to check the 224,106-byte proof in your browser.</output>
+    <details><summary>Inspect the 80-byte receipt</summary><code></code><p class="subtle">The middle 32 bytes after the tag and key identify the original payment statement. Editing the amount changes that statement.</p><a download="coreceipt-proof.bin">Download proof ↓</a></details>`;
+  const amount = root.querySelector("input")!;
+  const out = root.querySelector("output")!;
+  const btn = root.querySelector<HTMLButtonElement>("#check")!;
+  const link = root.querySelector("a")!;
+  const code = root.querySelector("code")!;
+  link.href = window.DREGG_FILES
+    ? "data:application/octet-stream;base64," + window.DREGG_FILES["coreceipt-proof.bin"]
+    : "/coreceipt-proof.bin";
+  function parse() {
+    const m = /^(\d{1,11})(?:\.(\d{1,9}))?$/.exec(amount.value.trim());
+    if (!m) return;
+    const v = BigInt(m[1]!) * 1000000000n + BigInt((m[2] || "").padEnd(9, "0"));
+    return v < 2n ** 64n ? v : undefined;
+  }
+  const validated = async () => {
+    const [a, b] = await Promise.all([asset("coreceipt-devnet.json"), asset("coreceipt-cost.json")]);
+    const json = (input: Uint8Array) => JSON.parse(new TextDecoder().decode(input));
+    const data = json(a) as Capture;
+    const cost = capturedCosts(data.history, json(b) as Archive, data.transaction.meta.fee);
+    const fill = inspect(data.transaction, data.pool, SAMPLE);
+    if (
+      !cost ||
+      fill.buy !== 94965947n ||
+      fill.minimum !== 80000000n ||
+      fill.sold !== 15000000n ||
+      data.history.length !== 372 ||
+      data.transaction.slot !== 532690412 ||
+      fill.proofBytes !== 224106
+    )
+      throw Error("Archive disagrees with the displayed swap");
+    code.textContent = fill.receipt;
+    return { fill, cost };
+  };
+  void validated().catch((e) => status(out, problem(e), "error"));
+  function edit() {
+    const v = parse();
+    btn.disabled = v === undefined;
+    status(
+      out,
+      v === undefined
+        ? "Enter a nonnegative wSOL amount with up to 9 decimal places."
+        : v === 94965947n
+          ? "Ready to check the 224,106-byte proof in your browser."
+          : v >= 80000000n
+            ? "This amount still meets the minimum. Verify it against the original proof."
+            : "This amount falls below the order’s minimum.",
+    );
+  }
+  amount.oninput = edit;
+  root.querySelector<HTMLButtonElement>("#restore")!.onclick = () => {
+    amount.value = "0.094965947";
+    edit();
+  };
+  root.querySelector<HTMLButtonElement>("#change")!.onclick = () => {
+    const v = (parse() ?? 94965947n) + 1n;
+    amount.value = v / 1000000000n + "." + (v % 1000000000n).toString().padStart(9, "0");
+    edit();
+  };
+  btn.onclick = async () => {
+    const v = parse();
+    if (v === undefined) return;
+    const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button");
+    controls.forEach((c) => (c.disabled = true));
+    status(out, "Checking the recorded transaction, key and proof…");
+    try {
+      const [{ fill, cost }, wasm, vk, proof] = await Promise.all([
+        validated(),
+        asset("dregg_explorer.wasm"),
+        asset("coreceipt-vk.bin"),
+        asset("coreceipt-proof.bin"),
+      ]);
+      if (bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", proof))) !== cost.sha256)
+        throw Error("Proof checksum mismatch");
+      const candidate = fill.rootFor(v);
+      const trial = hexToBytes(fill.receipt, 80);
+      trial.set(hexToBytes(candidate, 32), 40);
+      const receipt = bytesToHex(trial);
+      const result = await replay(wasm.buffer, receipt, vk, proof);
+      if (result < 0) throw Error("Verifier could not read the key or proof");
+      if (result === 0 && candidate === fill.expected)
+        status(out, "Verified · The proof matches the original receipt and amount.", "ok");
+      else if (result !== 0 && candidate !== fill.expected)
+        status(out, "Rejected · The changed amount no longer matches the proved payment.", "refused");
+      else status(out, "Inconsistent proof result. Check the recorded inputs.", "error");
+    } catch (e) {
+      status(out, "Check unavailable · " + problem(e), "error");
+    } finally {
+      controls.forEach((c) => (c.disabled = false));
+    }
+  };
+}
+
+function historyCheck(root: HTMLElement, run: string) {
+  const mask = run.endsWith("refund") ? 2 : 1;
+  root.innerHTML = `<h3>Check a historical ${mask === 2 ? "absence" : "payment"}</h3>
+    <p>This separate local capture starts at block 74. Trace ${mask === 2 ? "48 links to an empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
+    <div class="buttons"><button>Verify history</button><button>Change block 42 &amp; verify</button></div>
+    <output>Ready to check the archive against the supplied block hash.</output>
+    <small>Assumes the recorded checkpoint. This checks execution evidence only. It cannot choose the canonical chain, pay a solver or issue a refund.</small>`;
+  const out = root.querySelector("output")!;
+  const buttons = root.querySelectorAll("button");
+  buttons.forEach(
+    (button, index) =>
+      (button.onclick = async () => {
+        buttons.forEach((b) => (b.disabled = true));
+        status(out, "Checking headers and evidence…");
+        try {
+          let result = "",
+            bytes = 0,
+            changed = false;
+          const desk = {
+            read(key: number, ptr: number, max: number) {
+              const b64 = osaka[key];
+              if (!b64) return 0;
+              const b = decode(b64);
+              if (b.length > max) return 0;
+              if (index === 1 && key === 42) {
+                b[b.length - 1] = b[b.length - 1]! ^ 1;
+                changed = true;
+              }
+              new Uint8Array(api.memory.buffer, ptr, b.length).set(b);
+              if (key >= 3) bytes += b.length;
+              return b.length;
+            },
+            report(ptr: number, len: number) {
+              result = new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, len));
+            },
+          };
+          const module = await WebAssembly.instantiate((await asset("dregg_history.wasm")).buffer, { desk });
+          const api = module.instance.exports as unknown as {
+            memory: WebAssembly.Memory;
+            query: (mask: number, limit: number, execute: boolean) => number;
+          };
+          const ok = api.query(mask, 64, true);
+          if (index === 1 && (!changed || ok)) throw Error("Changed header check was inconclusive");
+          status(
+            out,
+            (ok ? "Verified · " : "Rejected · ") + result + " · " + number(bytes) + " B read",
+            ok ? "ok" : "refused",
+          );
+        } catch (e) {
+          status(out, "Check unavailable · " + problem(e), "error");
+        } finally {
+          buttons.forEach((b) => (b.disabled = false));
+        }
+      }),
+  );
+}
+
+function quoteCheck(root: HTMLElement) {
+  root.innerHTML = `<h3>Price a SOL delivery</h3><p>The recorded quote adds 2 million lamports for the exit and a flat service charge. Test a different recipient amount.</p>
+    <label>Net lamports<input type="text" inputmode="numeric" value="48000000" maxlength="20"></label>
+    <button class="plain">Reset</button><output></output>
+    <small>Recalculates the local quote of 20,000,000 wei per lamport with a 250,000,000,000,000 wei service charge. Funding gas is extra. No current exchange rate or live order.</small>`;
+  const field = root.querySelector("input")!,
+    out = root.querySelector("output")!;
+  const apply = () => {
+    if (
+      !/^[0-9]{1,20}$/.test(field.value) ||
+      BigInt(field.value) === 0n ||
+      BigInt(field.value) + 2000000n >= 2n ** 64n
+    )
+      return status(out, "Enter a positive amount that fits the vault with the exit fee.", "error");
+    const gross = BigInt(field.value) + 2000000n,
+      cost = gross * 20000000n + 250000000000000n;
+    status(
+      out,
+      gross.toLocaleString("en-US") + " lamports to fund · " + cost.toLocaleString("en-US") + " wei in escrow.",
+    );
+  };
+  field.oninput = apply;
+  root.querySelector("button")!.onclick = () => {
+    field.value = "48000000";
+    apply();
+  };
+  apply();
+}
+
+function batchCheck(root: HTMLElement, run: string) {
+  const batch = batches.find((b) => "group-" + b.result.width === run)!;
+  const r = batch.result;
+  root.innerHTML = `<h3>Who pays for verification?</h3>
+  <p>Compare actual gas from the same proofs on two local histories, including root publication and independent withdrawals.</p>
+  <label>Gas price · gwei<input type="number" value="1" min="0" step="any"></label>
+  <label>Share of the bill<select><option value="1">Entire group</option><option value="${r.width}">Mean per wallet</option></select></label>
+  <output></output>
+  <small>Excludes funding and verifier setup. Average costs do not establish individual fees.</small>
+  <details><summary>Inspect gas for every payment</summary><div class="rows"></div></details>`;
+  const field = root.querySelector("input")!,
+    choice = root.querySelector("select")!,
+    out = root.querySelector("output")!;
+  function compare() {
+    const price = field.valueAsNumber;
+    const format = (n: number) => n.toLocaleString("en-US", { maximumFractionDigits: 10 });
+    const eth = (gas: number) => format((gas * price) / 1e9 / Number(choice.value));
+    if (!Number.isFinite(price * r.controlThroughExit) || price < 0)
+      return status(out, "Enter a nonnegative price.", "error");
+    status(
+      out,
+      eth(r.throughExit) +
+        " ETH shared · " +
+        eth(r.controlThroughExit) +
+        " ETH solo · " +
+        eth(r.controlThroughExit - r.throughExit) +
+        " ETH saved",
+    );
+  }
+  field.oninput = choice.onchange = compare;
+  compare();
+  root.querySelector(".rows")!.innerHTML = batch.phases
+    .map(
+      (p) =>
+        `<p>${p.exit ? "Exit" : "Transfer"} · ${number(p.total)} gas</p><ol>${p.spends.map((s) => "<li>" + number(s.gas) + " gas</li>").join("")}</ol>`,
+    )
+    .join("");
+}
+
+// The reverse rehearsal retained distinct approval and collection stages.
+function refundCheck(root: HTMLElement) {
+  root.innerHTML = `<h3>When can the payer spend the refund?</h3>
+    <p>The payer put 0.00125 ETH in escrow. Inspect the recorded balance at each stage.</p>
+    <label>Last completed action<select><option value="request">Request refund</option><option value="finalize" selected>Finalize refund</option><option value="collect">Collect ETH</option></select></label>
+    <output></output><small>This replays stages of the local test. Checking an actual order or collecting it requires the funded wallet and contract.</small>`;
+  const select = root.querySelector("select")!,
+    out = root.querySelector("output")!;
+  function update() {
+    status(
+      out,
+      select.value === "collect"
+        ? "0.00125 ETH returned to the wallet · No further collection due."
+        : select.value === "finalize"
+          ? "0 ETH received · The contract owes the payer 0.00125 ETH. Collection is still required."
+          : "0 ETH received · The waiting period must finish before finalization.",
+    );
+  }
+  select.onchange = update;
+  update();
+}
+
+export function mountCheck(container: HTMLElement, id: string, run: string) {
+  container.replaceChildren();
+  switch (id) {
+    case "swap":
+      return swapCheck(container);
+    case "payments":
+      return batchCheck(container, run);
+    case "interchain":
+      return run.startsWith("sol-")
+        ? historyCheck(container, run)
+        : run === "eth-sol-refund"
+          ? refundCheck(container)
+          : quoteCheck(container);
+    case "inference":
+      return mountComputeCheck(container, run);
+    case "market":
+      return mountMarketCheck(container, run);
+    case "authority":
+      return mountPermissionCheck(container, run);
+    case "recursion":
+      return mountHistoryCheck(container);
+  }
+}

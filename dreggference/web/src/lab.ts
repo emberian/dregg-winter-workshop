@@ -305,7 +305,8 @@ class ProtocolLab {
       tab.addEventListener("click", () => {
         this.activate(key);
         if (key === "roles") history.replaceState(null, "", `#lab/roles/${this.activeRole}`);
-        else if (window.location.hash.startsWith("#lab/roles")) history.replaceState(null, "", "#lab");
+        else if (key === "prover") history.replaceState(null, "", "#lab/prover");
+        else if (window.location.hash.startsWith("#lab/")) history.replaceState(null, "", "#lab");
       });
       nav.append(tab);
       this.tabs.set(key, tab);
@@ -333,7 +334,10 @@ class ProtocolLab {
   }
 
   open(): void {
-    if (window.location.hash.startsWith("#lab/roles")) {
+    if (window.location.hash === "#lab/prover") {
+      this.activate("prover");
+      this.root.scrollTop = 0;
+    } else if (window.location.hash.startsWith("#lab/roles")) {
       this.activate("roles");
       this.selectRole(window.location.hash.split("/")[2] ?? "market");
       this.root.scrollTop = 0;
@@ -345,7 +349,7 @@ class ProtocolLab {
   close(): void {
     this.root.hidden = true;
     document.body.classList.remove("lab-open");
-    if (window.location.hash === "#lab" || window.location.hash.startsWith("#lab/roles")) history.replaceState(null, "", window.location.pathname + window.location.search);
+    if (window.location.hash === "#lab" || window.location.hash.startsWith("#lab/")) history.replaceState(null, "", window.location.pathname + window.location.search);
   }
 
   toggle(): void {

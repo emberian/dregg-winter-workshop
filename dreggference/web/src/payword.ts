@@ -1,7 +1,7 @@
 import type { DreggFiApi, JsonObject } from "./api";
 
 const root = "24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e";
-const phases = new Set(["loading", "approval", "funding", "ready", "proving", "exhausted", "expired", "error", "offline"]);
+const phases = new Set(["loading", "approval", "funding", "ready", "awaiting_ack", "proving", "exhausted", "expired", "error", "offline"]);
 export function describe(s: JsonObject, now = Math.floor(Date.now() / 1000)): [string, string] {
   const { phase, ready, verified_ticks: ticks, max_ticks: cap, updated_unix_s: updated } = s;
   if (s.model !== "Ternary-Bonsai-2-2B" || s.model_commitment !== root ||
@@ -11,7 +11,7 @@ export function describe(s: JsonObject, now = Math.floor(Date.now() / 1000)): [s
       typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < ticks || cap > 16) {
     return ["No current client report", "Check the native client and daemon connection."];
   }
-  return [phase.charAt(0).toUpperCase() + phase.slice(1),
+  return [phase === "awaiting_ack" ? "Awaiting acknowledgment" : phase.charAt(0).toUpperCase() + phase.slice(1),
     cap ? `${ticks} of ${cap} ticks verified by client` : "No active lease"];
 }
 
