@@ -1,6 +1,6 @@
 //! The worker holds only the funded opening and its own generation state.
 //! Recovery can redeliver already earned work without loading the model.
-use super::{config, LiveLease, PaidModel, REGISTERED};
+use super::{LiveLease, PaidModel, REGISTERED};
 use crate::bonsai_engine::{
     meter::GenerationHandoff,
     meter::{VrfServerCommitment, WorkerGeneration, WorkerJournal, WorkerMeter},
@@ -85,7 +85,7 @@ impl<'a> PaidWorker<'a> {
         if prompt.is_empty()
             || prompt
                 .iter()
-                .any(|&t| t as usize >= model.weights.config.vocab_size)
+                .any(|&t| t as usize >= model.weights.model().config.vocab_size)
         {
             return Err("invalid inference prompt".into());
         }
@@ -116,16 +116,12 @@ impl<'a> PaidWorker<'a> {
         if job.generation.is_none() {
             let model: &'a PaidModel = job.model;
             job.generation = Some(
-                self.meter
-                    .registered_generation(
-                        &model.weights,
-                        &config(),
-                        &job.prompt,
-                        job.temp,
-                        REGISTERED,
-                        &job.cache,
-                    )
-                    .map_err(|_| "worker cannot start or restore this generation")?,
+                model
+                    .weights
+                    .generation(&mut self.meter, &job.prompt, job.temp, &job.cache)
+                    .map_err(|_| {
+                        "worker cannot restore generation. Check cache access and reattach any original handoff"
+                    })?,
             );
         }
         Ok(())
@@ -141,17 +137,13 @@ impl<'a> PaidWorker<'a> {
             if job.generation.is_some() {
                 return Ok(commitment);
             }
-            return self
-                .meter
-                .registered_offer(
-                    &job.model.weights,
-                    &config(),
-                    &job.prompt,
-                    job.temp,
-                    REGISTERED,
-                    slot,
-                )
-                .map_err(|_| "offer differs from registered generation".into());
+            return job
+                .model
+                .weights
+                .offer(&self.meter, &job.prompt, job.temp, slot)
+                .map_err(|_| {
+                    "offer differs from registered generation. For migrated work reattach the original handoff".into()
+                });
         }
         self.prepare(slot)?;
         self.meter

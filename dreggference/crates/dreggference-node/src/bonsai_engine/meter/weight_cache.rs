@@ -5,7 +5,7 @@ use super::super::{
 };
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -55,34 +55,68 @@ fn save(
     Ok(())
 }
 
-/// A corrupt cache may cost a cold recomputation. Never trust a model
-/// commitment read from disk, or publish a partially restored map.
-pub(super) fn prepare(
+/// Distinguish a complete but invalid snapshot from failed storage.
+/// A transient read error must never trigger a cold rebuild or replace
+/// a possibly valid file. Read::read_to_end retries Interrupted internally.
+pub(super) fn load_or_build(
     weights: &[&BonsaiPtq1Weight],
     expected: [u8; 32],
-    path: &Path,
-) -> Result<SharedStapledWeightCache, InferenceError> {
-    if let Ok(file) = File::open(path) {
-        let mut bytes = Vec::new();
-        if file.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_ok()
-            && bytes.len() as u64 <= MAX_BYTES
-        {
-            if let Ok(candidate) = restore(weights, &bytes, expected) {
-                eprintln!(
-                    "Restored and checked {} B of worker preprocessing",
-                    bytes.len()
-                );
-                return Ok(candidate);
+    opened: io::Result<impl Read>,
+) -> Result<(SharedStapledWeightCache, bool), InferenceError> {
+    let failed = |e: io::Error| {
+        let message = format!(
+            "worker row cache read failed ({:?}), retry without replacing cache",
+            e.kind()
+        );
+        eprintln!("{message}");
+        engine_err(message)
+    };
+    match opened {
+        Ok(reader) => {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(failed)?;
+            if bytes.len() as u64 <= MAX_BYTES {
+                if let Ok(candidate) = restore(weights, &bytes, expected) {
+                    eprintln!(
+                        "Restored and checked {} B of worker preprocessing",
+                        bytes.len()
+                    );
+                    return Ok((candidate, false));
+                }
             }
+            eprintln!("Worker row cache mismatched. Rebuilding from local weights.");
         }
-        eprintln!("Worker row cache unavailable or mismatched. Rebuilding from local weights.");
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed(e)),
     }
     let (cache, root, n) = build_weight_cache(weights, None)?;
     if root != expected || n != cache.len() {
         return Err(engine_err("worker weights do not match registration"));
     }
-    if let Err(e) = save(weights, &cache, path) {
+    Ok((cache, true))
+}
+
+pub(super) fn checkpoint(
+    weights: &[&BonsaiPtq1Weight],
+    cache: &SharedStapledWeightCache,
+    path: &Path,
+) {
+    if let Err(e) = save(weights, cache, path) {
         eprintln!("Worker checkpoint skipped: {e}");
+    }
+}
+
+pub(super) fn prepare(
+    weights: &[&BonsaiPtq1Weight],
+    expected: [u8; 32],
+    path: &Path,
+) -> Result<SharedStapledWeightCache, InferenceError> {
+    let (cache, rebuilt) = load_or_build(weights, expected, File::open(path))?;
+    if rebuilt {
+        checkpoint(weights, &cache, path);
     }
     Ok(cache)
 }
@@ -91,6 +125,56 @@ pub(super) fn prepare(
 mod tests {
     use super::*;
     use crate::bonsai_engine::fixtures::synth_bonsai_model;
+
+    #[test]
+    fn row_cache_io_failure_never_rebuilds_or_replaces() {
+        struct Fault {
+            file: File,
+            step: usize,
+            fail: bool,
+        }
+        impl Read for Fault {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        let n = 8.min(out.len());
+                        self.file.read(&mut out[..n])
+                    }
+                    3 if self.fail => Err(io::ErrorKind::TimedOut.into()),
+                    _ => self.file.read(out),
+                }
+            }
+        }
+        let model = synth_bonsai_model(false, &mut 0x5789);
+        let weights = model.worker_weights(false, true);
+        let (cache, root, _) = build_weight_cache(&weights, None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights");
+        save(&weights, &cache, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let read = |fail| {
+            load_or_build(
+                &weights,
+                root,
+                Ok(Fault {
+                    file: File::open(&path).unwrap(),
+                    step: 0,
+                    fail,
+                }),
+            )
+        };
+        assert!(read(true).is_err());
+        assert!(!read(false).unwrap().1);
+        assert!(load_or_build(
+            &weights,
+            root,
+            Err::<File, _>(io::ErrorKind::PermissionDenied.into())
+        )
+        .is_err());
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
 
     #[test]
     fn only_registered_rows_are_reusable() {
