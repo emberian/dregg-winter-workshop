@@ -45,6 +45,10 @@ note path at insertion cannot establish current spendability.
   checks an owner mandate issued before funding, an exact object grant
   with zero budget, the current slot lineage, the trusted grant clock and
   head, and a fresh holder process's signature over the selected draft.
+  The holder starts in a separate directory with a cleared environment.
+  It reads a versioned public enrollment and receives a 40-byte challenge
+  on stdin. The holder needs its own test signing key, no archive path or
+  controller credential. This process separation is not an OS sandbox.
   The executor stays in the controller. Only that draft can be resumed.
   The result has already been decided at the bank. The capability cannot
   change the payout, replace evidence or originate another order.
@@ -71,23 +75,23 @@ note path at insertion cannot establish current spendability.
 
 ## Evidence
 
-One unoptimized integrated run took 8.57 s after compilation. The
+One unoptimized integrated run took 8.43 s after compilation. The
 5,000,000 test lamports went to a previously unknown solver with a zero
 balance and were transferred onward once. A separate funded order returned
 its principal to the maker. The Osaka note was 100 wei at position 5.
 The service used a private ChainShieldedPool, separate from LiteSVM. The
-payer deposited ten units. The service proof used 265,330 bytes.
+payer deposited ten units. The service proof used 261,002 bytes.
 
 | Cut in paid run | Private bytes restored | Each of two surviving shards |
 |---|---:|---:|
 | Selected message, lost signature | 40,904 | 20,609 |
 | Payment terminal, service pending | 45,776 | 23,047 |
-| Service paid before acknowledgement | 335,328 | 167,833 |
+| Service paid before acknowledgement | 331,000 | 165,669 |
 
 Sizes exclude trusted publications, pins, signer and key custody, bank
 state and offline controls. Recovery bundles are limited to 1 MiB. Both
-reader invocations preserved all 263 file names and SHA-256 digests. The
-completed read took 0.26 s and the pending read 0.06 s, excluding Cargo.
+reader invocations preserved all 265 file names and SHA-256 digests. The
+completed read took 0.26 s and the pending read 0.05 s, excluding Cargo.
 The ledger and proof are rechecked on every read. No cache is presumed.
 
 ## What the evidence does not buy
@@ -109,7 +113,9 @@ restoration of the service files as well as the payment, and explicit
 proof and input-nullifier checks. A conflicting publication cannot return
 the losing candidate as a winner. The parent test exercises interrupted
 signing, catch-up, unauthorized completion, conflicting results and
-tampered history. All grant writers must share the authority lock.
+tampered history. All grant writers must share the authority lock. A busy lock fails
+the update explicitly. The caller must retry. No remote signer timeout
+or guarantee of writer fairness has been established.
 A distributed service would need the same serialization guarantee.
 The service fixture assumes a single writer and a test MAC grant host.
 Neither its outputs nor the local Anvil and LiteSVM checkpoints are public
