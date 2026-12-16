@@ -18,6 +18,12 @@ const reserve: Step = {
   ],
 };
 
+// Test quote for the ETH-funded SOL invoice. Does not include funding gas.
+export function deliveryQuote(net: bigint) {
+  const gross = net + 2_000_000n;
+  return { gross, cost: gross * 20_000_000n + 250_000_000_000_000n };
+}
+
 export const interchain: Flow = {
   id: "interchain",
   title: "Cross-chain payment",

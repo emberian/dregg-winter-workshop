@@ -1,13 +1,8 @@
 .compute {
-  --cp-ink: #191e24;
-  --cp-sub: #59646e;
-  --cp-rule: #d9dedf;
-  --cp-blue: #214ada;
-  --cp-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --cp-pad: clamp(16px, 2vw, 26px);
   container-type: inline-size;
-  font: 14px/1.5 -apple-system, BlinkMacSystemFont, Arial, sans-serif;
-  color: var(--cp-ink);
+  font: 14px/1.5 var(--sans);
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 .compute *,
@@ -33,18 +28,18 @@
   letter-spacing: -0.018em;
 }
 .compute p {
-  color: var(--cp-sub);
+  color: var(--muted);
   font: inherit;
 }
 .compute b,
 .compute code {
-  color: var(--cp-ink);
+  color: var(--ink);
 }
 .compute code {
-  font: 0.92em var(--cp-mono);
+  font: 0.92em var(--mono);
 }
 .compute a {
-  color: var(--cp-blue);
+  color: var(--blue);
   text-decoration: none;
   font-weight: 500;
 }
@@ -53,7 +48,7 @@
   text-underline-offset: 3px;
 }
 .compute :focus-visible {
-  outline: 2px solid var(--cp-blue);
+  outline: 2px solid var(--blue);
   outline-offset: 3px;
 }
 .compute button,
@@ -61,10 +56,10 @@
 .compute select,
 .compute .cp-path {
   min-width: 0;
-  border: 1px solid #cdd2d5;
+  border: 1px solid var(--control-border);
   border-radius: 5px;
   color: inherit;
-  background: white;
+  background: var(--panel);
   font: inherit;
 }
 .compute button {
@@ -78,9 +73,9 @@
   line-height: 1.35;
   font-weight: 560;
 }
-.compute button:hover {
-  background: #f6f7fa;
-  border-color: #a5b0b8;
+.compute button:where(:enabled):hover {
+  background: var(--soft);
+  border-color: var(--muted);
 }
 .compute button:disabled {
   opacity: 0.55;
@@ -118,21 +113,21 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #87919a;
+  background: var(--muted);
 }
 .compute [data-state="ready"]::before {
-  background: #158456;
+  background: var(--positive);
 }
 .compute :is([data-state="busy"], [data-state="settlement_pending"], [data-state="sponsor_waiting"])::before {
-  background: #b27013;
+  background: light-dark(#b27013, #f1bd63);
 }
 .compute :is([data-state="mismatch"], [data-state="offline"], [data-state="stale"])::before {
-  background: #ac402b;
+  background: var(--negative);
 }
 .compute [data-time],
 .compute [data-until] {
-  color: var(--cp-sub);
-  font: 12px/1.5 var(--cp-mono);
+  color: var(--muted);
+  font: 12px/1.5 var(--mono);
 }
 .compute .cp-grid {
   display: grid;
@@ -141,14 +136,14 @@
   align-items: start;
 }
 .compute .cp-panel {
-  border: 1px solid var(--cp-rule);
-  background: white;
+  border: 1px solid var(--rule);
+  background: var(--panel);
   border-radius: 7px;
 }
 .compute .cp-tabs {
   display: flex;
   gap: clamp(16px, 2.7cqw, 32px);
-  border-bottom: 1px solid var(--cp-rule);
+  border-bottom: 1px solid var(--rule);
   padding-inline: var(--cp-pad);
 }
 .compute .cp-tabs button {
@@ -157,13 +152,13 @@
   border-bottom: 2px solid transparent;
   border-radius: 0;
   margin-bottom: -1px;
-  color: var(--cp-sub);
+  color: var(--muted);
   background: transparent;
   font-size: 14px;
 }
 .compute .cp-tabs button:hover,
 .compute .cp-tabs [aria-pressed="true"] {
-  color: var(--cp-blue);
+  color: var(--blue);
   border-color: currentColor;
 }
 .compute .cp-body,
@@ -175,7 +170,7 @@
   grid-template-columns: 1fr 1fr 1.25fr;
   gap: 14px;
   margin-bottom: 9px;
-  color: var(--cp-sub);
+  color: var(--muted);
   font-size: 13px;
   font-weight: 520;
 }
@@ -189,27 +184,27 @@
 .compute .cp-quantity strong {
   width: 100%;
   height: 38px;
-  color: var(--cp-ink);
-  font: 550 16px/38px var(--cp-mono);
+  color: var(--ink);
+  font: 550 16px/38px var(--mono);
 }
 .compute .cp-quantity input {
   padding-inline: 9px;
 }
 .compute .cp-quantity input[aria-invalid="true"] {
-  border-color: #a53921;
+  border-color: var(--negative);
 }
 .compute .cp-quantity [data-cap] {
-  color: var(--cp-blue);
+  color: var(--blue);
 }
 .compute .cp-range {
-  color: var(--cp-sub);
+  color: var(--muted);
   font-weight: 400;
   white-space: nowrap;
 }
 .compute .cp-schedule {
   margin-bottom: 16px;
   padding-bottom: 14px;
-  border-bottom: 1px solid var(--cp-rule);
+  border-bottom: 1px solid var(--rule);
   font-size: 13px;
 }
 .compute .cp-schedule [data-multiple] {
@@ -239,7 +234,7 @@
 .compute .cp-controls label {
   display: grid;
   gap: 6px;
-  color: var(--cp-sub);
+  color: var(--muted);
   font-size: 13px;
   font-weight: 520;
   min-width: 0;
@@ -250,7 +245,7 @@
   height: 38px;
   padding-inline: 9px;
   width: 100%;
-  color: var(--cp-ink);
+  color: var(--ink);
   font-weight: 400;
 }
 .compute .cp-controls select {
@@ -259,9 +254,9 @@
 .compute .cp-path {
   display: flex;
   align-items: center;
-  font: 13px var(--cp-mono);
-  color: var(--cp-sub);
-  background: #f6f7f8;
+  font: 13px var(--mono);
+  color: var(--muted);
+  background: var(--soft);
   padding-right: 0;
 }
 .compute .cp-path > span {
@@ -271,21 +266,21 @@
   width: 100%;
   height: 100%;
   border: none;
-  border-left: 1px solid var(--cp-rule);
+  border-left: 1px solid var(--rule);
   border-radius: 0 5px 5px 0;
   padding: 0 8px;
   margin-left: 9px;
-  color: var(--cp-ink);
+  color: var(--ink);
 }
 .compute .cp-path:has([aria-invalid="true"]) {
-  border-color: #a53921;
+  border-color: var(--negative);
 }
 .compute #cp-error,
 .compute #cp-quantity-error {
   display: block;
   grid-column: 1 / -1;
   font-size: 13px;
-  color: #a53921;
+  color: var(--negative);
 }
 .compute #cp-quantity-error:not(:empty) {
   margin: 0 0 14px;
@@ -302,11 +297,11 @@
   margin-top: 7px;
 }
 .compute .cp-snippet pre {
-  background: #f5f6f7;
+  background: var(--soft);
   border-radius: 5px;
   margin-top: 12px;
   padding: 13px 15px;
-  font: 13px/1.65 var(--cp-mono);
+  font: 13px/1.65 var(--mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -314,27 +309,27 @@
   display: block;
   margin-top: 6px;
   font-size: 13px;
-  color: var(--cp-sub);
+  color: var(--muted);
 }
-.compute [data-copy="buy"] {
-  background: var(--cp-blue);
-  border-color: var(--cp-blue);
+.compute :is([data-copy="buy"], [data-fund], [data-prepare]:enabled, [data-load-model]:enabled) {
+  background: var(--action);
+  border-color: var(--action);
   color: white;
 }
-.compute [data-copy="buy"]:hover {
-  background: #1938af;
-  border-color: #1938af;
+.compute :is([data-copy="buy"], [data-fund], [data-prepare], [data-load-model]):enabled:hover {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
 }
 .compute pre[data-command] {
-  background: #222934;
+  background: light-dark(#222934, var(--paper));
   color: #f7f9ff;
 }
 .compute .cp-hold {
-  border-left: 3px solid var(--cp-rule);
+  border-left: 3px solid var(--rule);
   padding-left: 12px;
 }
 .compute .cp-links {
-  border-top: 1px solid var(--cp-rule);
+  border-top: 1px solid var(--rule);
   padding-top: 16px;
   margin-top: 20px;
   display: flex;
@@ -346,7 +341,7 @@
   font-size: 19px;
 }
 .compute .cp-terms code {
-  color: var(--cp-sub);
+  color: var(--muted);
 }
 .compute .cp-terms dl {
   font-size: 13px;
@@ -361,14 +356,14 @@
   padding-block: 5px;
 }
 .compute dt {
-  color: var(--cp-sub);
+  color: var(--muted);
 }
 .compute .cp-terms dd {
   text-align: right;
-  font: 13px/1.5 var(--cp-mono);
+  font: 13px/1.5 var(--mono);
 }
 .compute .cp-terms .cp-total {
-  border-top: 1px solid var(--cp-rule);
+  border-top: 1px solid var(--rule);
   padding-top: 16px;
   margin-top: 12px;
   font-size: 15px;
@@ -384,7 +379,7 @@
 }
 .compute .cp-terms details {
   margin-top: 16px;
-  border-top: 1px solid var(--cp-rule);
+  border-top: 1px solid var(--rule);
   padding-top: 15px;
 }
 .compute .cp-terms summary {
@@ -393,7 +388,7 @@
   cursor: pointer;
 }
 .compute .cp-terms summary:hover {
-  color: var(--cp-blue);
+  color: var(--blue);
 }
 .compute .cp-terms details dl > div {
   display: block;
@@ -496,5 +491,187 @@
   }
   .compute .cp-terms .cp-total dd {
     font-size: 17px;
+  }
+}
+
+/* The browser and terminal share the price controls and worker report. */
+.compute .cp-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 12px;
+}
+.compute [data-view="browser"] {
+  font-size: 13px;
+}
+.compute [data-view="browser"] .cp-line {
+  column-gap: 16px;
+}
+.compute [data-view="browser"] :is(.cp-row, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.compute [data-view="browser"] select {
+  padding: 7px;
+}
+.compute [data-view="browser"] button:disabled {
+  cursor: not-allowed;
+}
+.compute .cp-model-buttons {
+  margin-block: 12px 6px;
+}
+.compute button[data-delete-model] {
+  background: transparent;
+  border-color: transparent;
+  padding-inline: 0;
+  color: var(--muted);
+}
+.compute button[data-delete-model]:enabled:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.compute #cp-cache {
+  margin-bottom: 12px;
+}
+.compute [data-model-progress] {
+  width: 100%;
+  accent-color: var(--blue);
+}
+.compute [data-hash]:not(:empty) {
+  margin-block: 6px;
+}
+.compute [data-model] {
+  display: block;
+  padding: 3px;
+  margin-block: 9px 5px;
+  width: 100%;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.compute [data-model]::file-selector-button {
+  border: 0;
+  padding: 6px 13px;
+  margin-right: 12px;
+  border-radius: 3px;
+  background: var(--soft);
+  color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+  font-weight: 540;
+}
+.compute .cp-prompt {
+  margin-top: 18px;
+}
+.compute [data-length] {
+  color: var(--muted);
+  font: 12px var(--mono);
+}
+.compute [data-local-prompt] {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  line-height: 1.5;
+  min-height: 78px;
+  background: var(--panel);
+  margin-block: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--control-border);
+  border-radius: 5px;
+  font-size: 15px;
+}
+.compute [data-local-prompt][aria-invalid=true] {
+  border-color: var(--negative);
+}
+.compute :is(.cp-account, .cp-pay, .cp-orders) {
+  padding-top: 17px;
+  margin-top: 18px;
+  border-top: 1px solid var(--rule);
+}
+.compute :is([data-identity], [data-temporary], [data-availability], [data-need], [data-failure]):not(:empty) {
+  margin-top: 7px;
+}
+.compute :is([data-need], [data-failure], [data-temporary]) {
+  color: var(--negative);
+}
+.compute [data-account] {
+  margin-top: 15px;
+}
+.compute [data-address] {
+  display: block;
+  padding: 8px;
+  margin-block: 8px;
+  background: var(--soft);
+  user-select: all;
+  font-size: 13px;
+}
+.compute .cp-pay .cp-line {
+  margin-top: 11px;
+  justify-content: start;
+}
+.compute [data-fund] {
+  padding: 10px 17px;
+  font-size: 14px;
+}
+.compute [data-result] {
+  margin-top: 14px;
+}
+.compute [data-result] progress {
+  display: block;
+  width: 100%;
+  margin-block: 6px;
+  accent-color: var(--positive);
+}
+.compute .cp-answer {
+  background: var(--selected);
+  border-radius: 6px;
+  margin-top: 16px;
+  padding: 12px 15px;
+}
+.compute .cp-answer pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 16px/1.65 var(--mono);
+  margin-block: 6px;
+}
+.compute .cp-answer code {
+  color: var(--muted);
+}
+.compute .cp-deposit {
+  display: flex;
+  align-items: center;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+}
+.compute .cp-deposit p:first-child {
+  color: var(--ink);
+  font-weight: 520;
+}
+.compute .cp-public {
+  margin-top: 16px;
+}
+.compute .cp-public p {
+  margin-bottom: 8px;
+}
+.compute .cp-public input {
+  width: 75px;
+  padding: 6px;
+}
+
+@container (max-width: 480px) {
+  .compute .cp-tabs {
+    flex-wrap: wrap;
+    justify-content: start;
+    column-gap: 14px;
+    padding-inline: 10px;
+  }
+  .compute .cp-tabs button {
+    font-size: clamp(11.5px, 3.5cqw, 14px);
+    padding: 13px 0;
+  }
+  .compute [data-fund] {
+    width: 100%;
   }
 }

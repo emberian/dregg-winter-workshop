@@ -1,8 +1,39 @@
 # DreggFi
 
+## Image
+
+[Encrypted inference](https://fi-demo.dregg.pro/#image/inference) follows
+a two-token purchase on Devnet. Choose [the browser settlement](https://fi-demo.dregg.pro/#image/browser),
+[a direct transfer](https://fi-demo.dregg.pro/#image/transfer),
+[the funded swap](https://fi-demo.dregg.pro/#image/swap) or
+[32 payment calls](https://fi-demo.dregg.pro/#image/history) to change
+the objects underneath the diagram. Animation time explains the order of
+operations. The transaction history has the recorded slots and resource costs.
+
+Select a layer, word or Merkle opening to inspect the corresponding object.
+The URL records the object identity and byte offset. Select **Code** for
+the relevant Git revisions, source ranges and assumptions. Recompute a
+statement or run the local proof verifier to add its decision to the session.
+The object browser preserves incoming links, outgoing references, selected
+pins and a local history of evaluations. Live Pool5 facts come from the
+configured relay. Turn off refresh to keep the last reading.
+
+The diagram uses Solid, Kobalte tabs and the same color tokens as the
+wallet. Components consume public typed objects from `src/image.ts`.
+Keep credentials, prompts and spend authority in the owning session. A
+new object should expose the original value, its source, related objects
+and the operations permitted on that value. A received image is data only.
+Actions run exclusively in the installed app. The signed Solana evidence
+decoder checks transaction bindings and replays proofs before importing.
+See `scripts/build-code-index.mjs --check` and `scripts/evidence-check.mjs`.
+
+## Application routes
+
 The app opens the Devnet wallet. Use `#receive`, `#send`, `#swap`, `#faucet`
 or `#recover` for a wallet action. Opening a link does not authorize it.
-`#activity` and `#network` show public data. The Solana and Ethereum
+`#activity` and `#network` show public data. `#activity/<signature>`
+selects a transaction from the latest 1,000 finalized signatures for the
+active pool. The Solana and Ethereum
 [explorers](#protocol-explorer) use `#explorer` and `#ethereum`.
 The protocol lab opens at `#lab`, with role traces under `#lab/roles/…`
 and browser proving at `#lab/prover`.
@@ -16,6 +47,16 @@ leave the recorded run intact and cannot broadcast transactions.
 by participant. For example, `#protocol/interchain/sol-eth-paid` opens
 the paid SOL → ETH record with history verification, relay recovery
 and recipient deposit recovery. Older `/flows/` links redirect here.
+
+**Inspect** opens the run’s objects in the live image. **Export JSON**
+saves the public bytes with their lengths and SHA-256 hashes. Open the
+Devnet swap file in the Solana explorer and the other records in Image.
+The recursive history includes the full SSP1 frame, payment book and
+replayed frontier. The SOL → ETH tools include a separate Osaka capture
+with its headers, orders, checkpoint and selected witness. The payment
+batches retain proof lengths and gas measurements. Use **New proof** to
+save a fresh local JSPE proof and statement together. Run
+`node scripts/research-evidence-check.mjs` for all 20 exports and local checks.
 
 Each record links to its section of the [DreggOS Manual](../../docs/manual/dregg-manual.pdf).
 The production build includes the matching PDF under a content-hashed
@@ -35,9 +76,9 @@ node scripts/fresh-payment-check.mjs - dist
 
 | Entry | What runs in the browser |
 |---|---|
-| `#buy` | Select 1–64 paid tokens and review the exact service cap, lease sizes and registered worker. The [native buyer](../../docs/notes/buy-confidential.md) keeps the prompt, private verification state and Devnet key local. |
-| `#protocol/inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
-| `#protocol/swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
+| `#buy` | [Buy confidential inference](../../docs/notes/buy-confidential.md) in the browser or terminal. Select the pinned GGUF, prepare locally and review fees for 1–64 paid tokens. Check signed projections and recover saved orders with your passkey. |
+| `#protocol/inference` | Generate fresh PayWord vouchers, drop a reply and retry without paying twice. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
+| `#protocol/swap` | Verify the captured delivery against the signed transaction and proof. Export the complete evidence for offline replay. |
 | `#protocol/payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
 | `#protocol/market` | Change the payout, refund time or compensation under the recorded terms. Only the arithmetic runs here. |
 | `#protocol/interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
@@ -54,6 +95,7 @@ After building WASM, pack the file and check it with Chrome and Playwright.
 out=$(mktemp -d)
 node scripts/pack-workbench.mjs "$out/DreggFi.html"
 node scripts/workbench-check.mjs "$out/DreggFi.html"
+node scripts/research-evidence-check.mjs "$out/DreggFi.html"
 node scripts/fresh-payment-check.mjs "$out/DreggFi.html"
 node scripts/recipient-check.mjs "$out/DreggFi.html"
 node scripts/relay-handoff-check.mjs "$out/DreggFi.html"
@@ -66,12 +108,43 @@ For service coverage see the [operations runbook](../../docs/notes/fi-operations
 The [interface inventory](../../docs/notes/fi-surface-inventory.md) describes
 the starting point before the redesign.
 
-A self-contained Vite + strict TypeScript frontend for hardware-passkey custody, DRGPOOL5 note discovery, CoReceipt atomic swaps, gasless 2×2 JoinSplit sends with linked association proofs, and native inference monitoring.
+## Browser buyer
+
+The [live Compute tab](https://fi-demo.dregg.pro/#buy) runs the Rust buyer in
+a dedicated Web Worker. Only the pinned origin enables payments. **Load model**
+checks the origin-private file system for the pinned GGUF and downloads it
+only when missing. Neither the cache nor the weight endpoint is touched on
+page load. The local file picker bypasses both. The browser checks the
+length and SHA-256 of each selected or downloaded file before preparing
+private sketches. A DreggFi WebAuthn PRF passkey protects order
+records in IndexedDB. A separate Devnet payer authorizes each lease.
+Use **Terminal** for the native commands, also available in the offline edition.
+
+Serve the exact [Prism ML Bonsai model](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)
+separately at `/models/ternary-bonsai-2-2b.gguf`, with its
+`/models/LICENSE` and `/models/NOTICE.txt`. The model is 429,183,456 bytes.
+The [release pins](src/flows/service-pins.json) include its SHA-256.
+
+Check the buyer with Chrome, OpenSSL and Playwright. The console test uses a
+loopback HTTPS server, intercepts Devnet requests and stops before signing a deposit. Set
+`DREGG_BONSAI_2B_GGUF` to the pinned GGUF path to include model preparation
+and check the final funding gate. A cold preparation can take minutes.
+The model test uses that same file at a loopback endpoint to exercise
+corrupt responses, cancellation, cache reuse and deletion.
+Add `BUYER_WEBGPU=1` to require GPU preparation in either browser test.
+
+```sh
+npm run test:buyer-wasm
+node scripts/buyer-runtime-check.mjs
+node scripts/buyer-projection-check.mjs
+node scripts/buyer-console-check.mjs dist
+node scripts/buyer-model-check.mjs dist
+```
 
 ## Run
 
 ```sh
-rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
+rustup target add wasm32-unknown-unknown wasm32-wasip1-threads wasm32-wasip1
 npm ci
 npm run dev
 ```
@@ -92,9 +165,9 @@ npm run build
 npm run preview
 ```
 
-`npm run build` builds both Rust vaults and runs `tsc --noEmit` before Vite. Deploy `dist/` with a MIME type of `application/wasm` for `.wasm` files and preserve the Content Security Policy in `index.html`.
+`npm run build` builds both Rust vaults and the confidential buyer, then runs `tsc --noEmit` before Vite. Deploy `dist/` with a MIME type of `application/wasm` for `.wasm` files and preserve the Content Security Policy in `index.html`. Keep `confidential-buyer.json` and `confidential-buyer.wasm` together.
 
-Serve every response with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (the Vite dev and preview servers already do). Those two headers make the page cross-origin isolated, which is what lets the wallet prove on several threads; without them it proves on one.
+Serve every response with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (the Vite dev and preview servers already do). The browser buyer requires cross-origin isolation for shared memory. The wallet can also prove on several threads when isolated.
 
 ## Browser vault
 
@@ -378,27 +451,48 @@ Check `/v1/status` for the Solana pool and current slot and `/v1/inference/statu
 
 ### Solana transaction inspector
 
-Open `/#explorer` without unlocking the wallet. The inspector starts with a
-captured Devnet JoinSplit transfer. The archive also contains an unlinked
-SPL CoReceipt swap. Paste a signature or open `/#explorer/<signature>` to
-inspect another transaction of either type. Existing `/explorer/#<signature>`
-links redirect to the same view.
+Open `/#explorer` without unlocking the wallet. Choose **Private send**,
+**Swap**, **Funded swap** or **PayWord**. Paste a Devnet signature or open
+`/#explorer/<signature>` to inspect another settlement. Existing
+`/explorer/#<signature>` links redirect to the same view.
 
-The 80-byte verifier receipt identifies the registered key and binds the
-public statement. The browser recomputes the statement from 42 words for
-a transfer or 50 words for a swap, checks the verifier close and checks
-available output paths. For swaps it also checks the vault token deltas.
+| Operation | Public words | What to inspect |
+|---|---:|---|
+| JoinSplit | 42 | Both nullifiers, commitments and output paths |
+| CoReceipt | 50 | Minimum delivery, actual delivery and vault token deltas |
+| Funded CoReceipt | 37 + 50 | Separate funding and fill receipts in one settlement |
+| PayWord | 26 | Channel nullifier, settlement mode, expiry and output commitments |
+
+Each 80-byte receipt identifies a registered key and binds one public
+statement. Select a stage in the funded swap to check each proof separately.
+The two histories share their last transaction. PayWord can continue
+uploading bytes after freezing the first 8,192 bytes. Under **Proof staging**,
+select a transaction that wrote proof data to jump to its first byte.
+
+**Verify proof** runs the Rust slab checker locally in WebAssembly.
+Expand **Inspect public inputs** and choose a field such as **Delivered**
+to read its value and jump to the upload that carried it.
+
+**Proof JSON** saves the signed settlement, public inputs, receipts, keys,
+proofs, stage history and available Merkle paths. **Open proof JSON**
+accepts this file or a Research swap export. It checks the settlement
+signature, statements and available paths, then reruns every proof with
+the app's own verifier. A funded swap includes both proofs in verifier log
+order. Each entry of `proofs` carries `proof.base64`, `key.base64`,
+`receiptHex`, and `statement.wordsLE64Hex`. A Research export puts the
+same document under `evidence`.
+
 **Refresh RPC** reads finalized Devnet records and queries the daemon for
-pool data. A recent sync page can omit older outputs. Stage history covers
-up to 1,000 signatures. Execution and finality rely on RPC or the captured
-record. Membership at a recorded root does not establish ownership or
-spendability.
-
-For both captures, **Verify proof** runs the Rust slab checker locally in
-WebAssembly. **Verify one-bit edit** uses a temporary copy. Under **Proof
-staging**, selecting a transaction that wrote proof data aligns the byte
-viewer with the first byte of that write. The viewer checks the proof's
-length and SHA-256 digest before displaying it.
+output paths. A recent sync page can omit older outputs. For an uncaptured
+Everyday80 settlement, **Recover proof bytes** reads up to 1,000 signatures
+per stage and fetches successful transactions in order. It can take several
+minutes. Missing transactions, rate limits or an unsupported key can
+prevent recovery or replay. During recovery, the browser checks transaction
+signatures, the stage address, write offsets and close. Execution, finality,
+resolved lookup addresses, costs, imported stage history and historical
+pool state rely on RPC or the supplied record. An output path establishes
+membership at a recorded root. Wallet data is needed to establish ownership
+and spendability.
 
 Build the verifier with `bash scripts/build-explorer.sh` or the wallet build.
 Run `node scripts/explorer-check.mjs` for the CoReceipt checks. With Playwright
@@ -406,9 +500,25 @@ available, `node scripts/transfer-explorer-check.mjs` exercises the integrated
 inspector on both captures. For a standalone transfer archive, run
 `node scripts/pack-transfer.mjs /path/to/new.html`. Pass that file to
 `node scripts/transfer-explorer-check.mjs /path/to/new.html` for an offline check.
+The standalone page can also open proof JSON for any supported settlement.
+Run `node scripts/evidence-check.mjs` with Playwright and Chrome for the
+browser checks.
 
-Both reconstruction scripts run from this directory.
+Run these commands from this directory. Keep the public RPC cache outside
+the web root.
 
+* `node scripts/proof-history-check.mjs` checks the two additional sends, the
+  funded swap and three PayWord settlements, including the
+  [browser purchase](https://fi-demo.dregg.pro/#explorer/6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h).
+  `node scripts/proof-layout-check.mjs` checks the statement and proof byte
+  layouts.
+* `node scripts/rebuild-proof-history.mjs /path/to/cache --fetch` rebuilds
+  those seven proofs from finalized transaction records and the D12 circuits.
+  The public endpoint throttles reads. Rerun to resume. The builder checks
+  each signature, output path and proof before replacing `public/proofs/`
+  files and `src/proof-captures.json`. Omit `--fetch` for an offline rebuild.
+  Pass the same cache directory to `node scripts/proof-history-check.mjs`
+  to check every upload and exercise rejection of missing or altered writes.
 * `node scripts/rebuild-transfer.mjs /path/to/cache` reads the saved transaction
   results named by signature, `events.json`, `pool.json`, `status.json` and
   `paths.json`. It rebuilds the frozen key from the JoinSplit circuit.

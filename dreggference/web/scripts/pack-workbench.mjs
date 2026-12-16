@@ -56,15 +56,19 @@ const { outputFiles } = await build({
 });
 const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
 const styles = ["desk", "protocol", "compute", "flows/network"].map(name => read("src/" + name + ".css")).join("\n");
+const appearance = read("index.html").match(/<label class="df-theme"[^>]*>[\s\S]*?<\/label>/)?.[0];
+if (!appearance?.includes('id="appearance"')) throw Error("Missing appearance selector");
 const content = `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f6f6f2">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
   <title>Research · DreggFi</title>
   <link rel="icon" href="${icon}">
+  <script>${read("public/appearance.js")}</script>
   <style>${styles}</style>
 </head>
 <body>
@@ -75,7 +79,7 @@ const content = `<!doctype html>
       <a href="#buy">Compute</a>
       <a href="#network">Network</a>
     </nav>
-    <div class="df-end">Offline edition</div>
+    <div class="df-end">${appearance}Offline edition</div>
   </div></header>
   <main id="desk-page">
     <noscript>Enable JavaScript for local verification.</noscript>

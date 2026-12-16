@@ -58,6 +58,20 @@ try {
     assert.equal(await form.locator("a").count(), 0);
   }
   assert.equal(loads, 0, "vault loaded before a proof request");
+  if (!file && !dir) await page.evaluate(async () => {
+    const { VaultWasm } = await import("/src/vault.ts");
+    const preview = VaultWasm.prototype.previewEvm;
+    VaultWasm.prototype.previewEvm = async function (input) {
+      const original = await preview.call(this, input);
+      try {
+        await preview.call(this, { ...input, withdrawal: input.withdrawal + 1n });
+      } catch (error) {
+        if (error.message.includes("ConservationViolation")) return original;
+        throw error;
+      }
+      throw Error("Preview accepted an extra unit");
+    };
+  });
   async function download(name) {
     const pending = page.waitForEvent("download");
     await form.getByRole("link", { name: "Download " + name }).click();
@@ -77,9 +91,20 @@ try {
       assert.equal(await form.locator("a").count(), 0);
       return;
     }
-    assert.match(await output.innerText(), /preview rejected an extra unit/);
+    assert.match(await output.innerText(), /Proof verified locally/);
     const proof = await download("proof");
     const statement = await download("statement");
+    const [packetFile] = await Promise.all([
+      page.waitForEvent("download"), form.getByRole("link", { name: "Save JSON" }).click(),
+    ]);
+    assert.equal(packetFile.suggestedFilename(), "local-jspe.json");
+    const packet = JSON.parse(await readFile(await packetFile.path(), "utf8"));
+    assert.equal(packet.format, "dregg.image/1");
+    assert.deepEqual(packet.objects.map(o => o.kind), ["JoinSplitProof", "JoinSplitStatement"]);
+    assert.equal(packet.objects[0].refs.statement, packet.objects[1].id);
+    assert.deepEqual(Buffer.from(packet.objects[0].bytes.base64, "base64"), proof);
+    assert.deepEqual(Buffer.from(packet.objects[1].bytes.base64, "base64"), statement);
+    assert.equal(packet.objects[0].fields.keccak256, hash(proof));
     assert.equal(proof.subarray(0, 8).toString(), "JSPE\0\0\0\0");
     assert(proof.length > 8 && proof.length <= 96200);
     assert.equal(statement.length, 352);

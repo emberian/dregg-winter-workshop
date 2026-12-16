@@ -64,6 +64,15 @@ export interface BenchReport {
   speedup?: number;
 }
 
+/** Public output of a synthetic benchmark. Never retain a vault, notes or prover inputs. */
+export interface BenchProof {
+  proofBytes: Uint8Array;
+  statement: Record<string, string> | Uint8Array;
+  digest?: Uint8Array;
+  vkDigest?: Uint8Array;
+  statementsRoot?: Uint8Array;
+}
+
 export interface BenchOptions {
   workload: BenchWorkload;
   /** Proofs per mode (at least 1). */
@@ -72,6 +81,8 @@ export interface BenchOptions {
   threads?: number;
   measurePageMemory?: boolean;
   onProgress?: (message: string) => void;
+  /** Last sample in each mode, matching proofBytes. PoI has two separate proofs. */
+  onSample?: (mode: ProverInfo["mode"], proofs: BenchProof[]) => void;
 }
 
 const MIB = 1024 * 1024;
@@ -129,23 +140,23 @@ async function evmInput(vault: VaultWasm, owner: WalletDescriptor,
   };
 }
 
-async function proveOnce(vault: VaultWasm, owner: WalletDescriptor, workload: BenchWorkload): Promise<{ ms: number; bytes: number }> {
+async function proveOnce(vault: VaultWasm, owner: WalletDescriptor, workload: BenchWorkload): Promise<{ ms: number; proofs: BenchProof[] }> {
   if (workload.kind === "evm") {
     const input = await evmInput(vault, owner, workload.action);
     const started = performance.now();
     const proof = await vault.proveEvm(input, workload.schedule);
-    return { ms: performance.now() - started, bytes: proof.proofBytes.length };
+    return { ms: performance.now() - started, proofs: [proof] };
   }
   if (workload.kind === "poi") {
     const input = await poiInput(vault, owner, workload.depth);
     const started = performance.now();
     const proofs = await vault.provePoi(input);
-    return { ms: performance.now() - started, bytes: proofs[0].proofBytes.length + proofs[1].proofBytes.length };
+    return { ms: performance.now() - started, proofs };
   }
   const input = joinSplitInput(owner, workload.depth, workload.tier);
   const started = performance.now();
   const proof = await vault.proveJoinSplit(input);
-  return { ms: performance.now() - started, bytes: proof.proofBytes.length };
+  return { ms: performance.now() - started, proofs: [proof] };
 }
 
 function median(values: number[]): number {
@@ -193,7 +204,9 @@ async function benchMode(threads: number, options: BenchOptions): Promise<BenchR
     for (let rep = 0; rep < Math.max(1, options.repetitions); rep += 1) {
       progress(`${label}: proof ${rep + 1} of ${options.repetitions}…`);
       await yieldToPage();
-      const { ms, bytes } = await proveOnce(vault, owner, options.workload);
+      const { ms, proofs } = await proveOnce(vault, owner, options.workload);
+      const bytes = proofs.reduce((sum, proof) => sum + proof.proofBytes.length, 0);
+      if (rep + 1 === Math.max(1, options.repetitions)) options.onSample?.(info.mode, proofs);
       proofMs.push(ms);
       proofBytes = bytes;
       proofSizes.push(bytes);

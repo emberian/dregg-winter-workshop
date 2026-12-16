@@ -28,6 +28,7 @@ use dsig_dark_coord::cuckoo_module_ble::{
 use dsig_realcrypto::aes128_gcm::Aes128Gcm;
 use rand_core::{OsRng, RngCore};
 use rayon::prelude::*;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::{json, Value};
 
 use super::{bad_request, bool_field, hex, ms_since, str_field};
@@ -166,13 +167,13 @@ pub fn handle_demo(body: &Value) -> (u16, Value) {
         },
     };
     let corrupt = bool_field(body, "corrupt_roommate");
-    match run_demo(tier, &message, corrupt) {
+    match run_demo(tier, &message, corrupt, bool_field(body, "include_artifacts")) {
         Ok(v) => (200, v),
         Err(e) => (500, json!({"error": e})),
     }
 }
 
-fn run_demo(tier: Tier, message: &str, corrupt: bool) -> Result<Value, String> {
+fn run_demo(tier: Tier, message: &str, corrupt: bool, artifacts: bool) -> Result<Value, String> {
     let (ctx, context_ms, context_cached) = context_for(tier)?;
     let p = *ctx.params();
     let depth = p.depth;
@@ -340,7 +341,7 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool) -> Result<Value, String> {
         )
     };
 
-    Ok(json!({
+    let mut report = json!({
         "construction": "DRGBLE1 3-choice ternary Cuckoo Module-BLE over Ring71",
         "tier": tier.label(),
         "params": {
@@ -422,7 +423,12 @@ fn run_demo(tier: Tier, message: &str, corrupt: bool) -> Result<Value, String> {
         "notes": "DRGBLE1 carries a 32-byte k_note; the message is sealed under AES-128-GCM keyed from \
                   k_note (lab wrapper, not part of the module). encrypt_ms times encrypt_airgapped alone; \
                   prove_ms includes the escrow prover's own deterministic re-encryption.",
-    }))
+    });
+    if artifacts {
+        report["proof_b64"] = Value::String(BASE64.encode(receipt.to_bytes()));
+        report["ciphertext_b64"] = Value::String(BASE64.encode(ct_bytes));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -431,9 +437,13 @@ mod tests {
 
     #[test]
     fn demo_round_trip_and_isolation() {
-        let (status, v) = handle_demo(&json!({"message": "lab test message"}));
+        let (status, v) = handle_demo(&json!({"message": "lab test message", "include_artifacts": true}));
         assert_eq!(status, 200, "{v}");
-        eprintln!("ble demo: {v}");
+        let proof = BASE64.decode(v["proof_b64"].as_str().unwrap()).unwrap();
+        let ciphertext = BASE64.decode(v["ciphertext_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(proof.len(), v["proof_bytes"].as_u64().unwrap() as usize);
+        assert_eq!(ciphertext.len(), v["ciphertext_bytes"].as_u64().unwrap() as usize);
+        assert!(dsig_dark_coord::cuckoo_module_ble::DaEscrowReceipt::from_bytes(&proof).is_ok());
         assert_eq!(v["anchor_bytes"], 96);
         assert_eq!(v["decrypted_ok"], true);
         assert_eq!(v["proof_verified"], true);

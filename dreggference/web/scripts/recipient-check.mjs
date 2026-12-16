@@ -69,8 +69,19 @@ try {
   await verify("Check deposit", "ok", /100 wei at leaf #5/);
   assert.deepEqual(await panel.locator("code").allTextContents(),
     [hash(order), sdk.subarray(412, 444), pin, sdk.subarray(788, 820)].map(b => b.toString("hex")));
-  await verify("Check 101 wei", "refused", /101 wei.*different vault root/);
-  await verify("Change neighbor", "refused", /altered path.*different vault root/);
+  await panel.locator("input").fill("101");
+  await verify("Check deposit", "refused", /101 wei.*different vault root/);
+  if (!file) {
+    const rejection = await page.evaluate(async () => {
+      const { publicDeposit } = await import("/src/flows/recipient.ts");
+      const { osakaCapture } = await import("/src/flows/osaka-history.ts");
+      const { paidOrder, proof } = osakaCapture(true);
+      const deposit = publicDeposit(paidOrder, proof);
+      deposit.packet[52] ^= 1;
+      return deposit.verify().then(() => "", error => error.message);
+    });
+    assert.match(rejection, /does not open under the recovered root/);
+  }
   await panel.locator("input").fill("89");
   await verify("Check deposit", "refused", /minimum of 90 wei/);
   await panel.locator("input").fill(String(1n << 128n));

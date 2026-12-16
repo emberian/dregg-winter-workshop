@@ -1,9 +1,6 @@
 /* The shell supplies shared type, palette, page inset and navigation. */
 #account-view {
   --inset: 20px;
-  --soft: #f7f8f8;
-  --positive: #10674f;
-  --negative: #a93225;
   line-height: 1.45;
   font-size: 14px;
   overflow-wrap: anywhere;
@@ -19,7 +16,7 @@
   a:not([href]) { color: inherit; }
   a[href]:hover { text-decoration: underline; }
   #tab-wallet { color: inherit; font-weight: inherit; }
-  #wallet-route:not(:empty)::before { content: "/"; margin-inline: 10px; color: #a1a9b2; font-weight: 400; }
+  #wallet-route:not(:empty)::before { content: "/"; margin-inline: 10px; color: var(--muted); font-weight: 400; }
   #passkey-help { margin-top: 5px; }
   .symbols { position: absolute; width: 0; height: 0; }
   .icon {
@@ -53,9 +50,9 @@
     min-height: 35px;
     padding: 7px 13px;
     gap: 7px;
-    border: 1px solid #cfd5d8;
+    border: 1px solid var(--control-border);
     color: var(--ink);
-    background: white;
+    background: var(--panel);
     border-radius: 5px;
     font-size: 13px;
     font-weight: 550;
@@ -64,9 +61,9 @@
     text-decoration: none;
     letter-spacing: -.01em;
   }
-  :is(button:not(:disabled),.transfers a):hover { border-color: #a1aab0; background: #f1f3f5; text-decoration: none; }
-  :is(.transfers a[aria-current],button.primary) { background: var(--blue); color: white; border-color: var(--blue); }
-  :is(.transfers a[aria-current],button.primary:not(:disabled)):hover { background: #153bbd; border-color: #153bbd; }
+  :is(button:not(:disabled),.transfers a):hover { border-color: var(--muted); background: var(--soft); text-decoration: none; }
+  :is(.transfers a[aria-current],button.primary) { background: var(--action); color: white; border-color: var(--action); }
+  :is(.transfers a[aria-current],button.primary:not(:disabled)):hover { background: var(--action-hover); border-color: var(--action-hover); }
   :is(#locked-actions,#unlocked-identity) button { min-height: 39px; padding-inline: 16px; font-size: 14px; }
   #demo-passkey { color: var(--muted); border: none; font-size: 12px; background: transparent; padding: 4px; margin-top: 12px; }
   #ai-phase.available { color: var(--positive); }
@@ -103,7 +100,7 @@
   }
   .column { min-width: 0; display: grid; gap: 20px; grid-template-columns: minmax(0,1fr); }
   .panel {
-    background: white;
+    background: var(--panel);
     border: 1px solid var(--rule);
     border-radius: 7px;
     min-width: 0;
@@ -128,9 +125,9 @@
     font-size: 12px;
     font-weight: 500;
   }
-  tbody tr + tr { border-top: 1px solid #e9eced; }
+  tbody tr + tr { border-top: 1px solid var(--rule); }
   tbody th { font-weight: 600; }
-  tbody tr:hover { background: #fbfcfd; }
+  tbody tr:hover { background: var(--soft); }
   .holdings :is(td,th):nth-child(3) { text-align: right; }
   .holdings td { font: 13px var(--mono); }
   .holdings td:last-child { font-weight: 600; font-size: 16px; letter-spacing: -.03em; }
@@ -151,9 +148,9 @@
     margin-right: 8px;
     margin-bottom: 2px;
     border-radius: 50%;
-    background: #87949f;
+    background: var(--muted);
   }
-  .status-dot.online { background: #168460; }
+  .status-dot.online { background: var(--positive); }
   .status-dot.offline { background: var(--negative); }
   .network .panel-heading { padding-block: 13px; }
   .metrics {
@@ -219,10 +216,10 @@
   label, legend { display: grid; min-width: 0; gap: 6px; font-weight: 550; font-size: 13px; }
   fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }
   :is(input:not([type=checkbox],[type=radio]),select,textarea) {
-    border: 1px solid #cbd2d6;
+    border: 1px solid var(--control-border);
     border-radius: 5px;
     color: var(--ink);
-    background: white;
+    background: var(--panel);
     padding: 9px 10px;
     font: 14px/1.3 var(--sans);
     width: 100%;
@@ -245,7 +242,7 @@
   .settlement-options label + label { margin-top: 6px; }
   .settlement-options input { margin-top: 2px; }
   .settlement-options small { display: block; margin-top: 2px; font-size: 12px; }
-  .settlement-options label:has(:enabled:checked) { border-color: var(--blue); background: #f6f8ff; }
+  .settlement-options label:has(:enabled:checked) { border-color: var(--blue); background: var(--selected); }
   .settlement-options label:has(:disabled) { color: var(--muted); cursor: not-allowed; }
   .swap-box { display: grid; gap: 7px; }
   .swap-direction { justify-self: center; }
@@ -267,31 +264,31 @@
   .credentials dd + dt { margin-top: 15px; }
 
   /* Receipts, warnings and selective disclosure */
-  .badge { padding: 3px 6px; border-radius: 4px; background: #eef0f2; color: var(--muted); font-size: 11px; font-weight: 550; }
+  .badge { padding: 3px 6px; border-radius: 4px; background: var(--soft); color: var(--muted); font-size: 11px; font-weight: 550; }
   .operation-result { font-size: 13px; background: var(--soft); padding: 12px; border-radius: 5px; }
   .result-title { font-weight: 550; }
   .result-kv { font-size: 12px; margin-top: 10px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0,1.6fr); gap: 6px; }
   .result-kv dd { text-align: right; font-family: var(--mono); }
   .operation-result pre { white-space: pre-wrap; font-size: 12px; }
   :is(.operation-result pre,.explorer-link) { display: block; margin-top: 9px; }
-  :is(.operation-result,.badge).success { background: #eff8f4; color: var(--positive); }
-  .operation-result.error, .badge.failure { background: #fff4f1; color: var(--negative); }
+  :is(.operation-result,.badge).success { background: light-dark(#eff8f4, #15362d); color: var(--positive); }
+  .operation-result.error, .badge.failure { background: light-dark(#fff4f1, #412627); color: var(--negative); }
   #saved-swap-warning, #contact-error, #recovery-unavailable { color: var(--negative); }
   .toast {
     position: fixed;
     z-index: 40;
     inset: auto 18px 18px auto;
     padding: 12px 16px;
-    color: white;
+    color: var(--panel);
     background: var(--ink);
     border-radius: 5px;
     max-width: min(430px, 100% - 36px);
     pointer-events: none;
     font-size: 13px;
   }
-  .toast.error { background: #8e3024; }
-  #audit-dialog { width: min(460px,100% - 32px); border: 1px solid var(--rule); border-radius: 7px; padding: 24px; color: var(--ink); }
-  #audit-dialog::backdrop { background: #191e2466; }
+  .toast.error { background: var(--negative); }
+  #audit-dialog { width: min(460px,100% - 32px); border: 1px solid var(--rule); border-radius: 7px; padding: 24px; color: var(--ink); background: var(--panel); }
+  #audit-dialog::backdrop { background: light-dark(#191e2466, #0009); }
   #close-audit { font-size: 18px; min-height: 31px; padding: 3px 9px; }
 
   @container (max-width: 590px) {

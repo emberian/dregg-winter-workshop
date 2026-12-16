@@ -30,6 +30,7 @@ use panzk_zkvm::zolean::{
 use panzk_zkvm::zolean_export::{
     compile_custom_inductive_and_theorem, HolographicExportEnv, LeanExportFile,
 };
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::{json, Map, Value};
 
 use super::{bad_request, hex, ms_since, str_field};
@@ -95,10 +96,11 @@ pub fn handle_prove(body: &Value) -> (u16, Value) {
             ))
         }
     };
+    let artifacts = super::bool_field(body, "include_artifacts");
     let mut resp = if tactic == "swar_custom_inductive" {
-        run_custom_inductive(trap, profile)
+        run_custom_inductive(trap, profile, artifacts)
     } else {
-        run_reflective(reflective_instance(tactic, trap), trap, profile)
+        run_reflective(reflective_instance(tactic, trap), trap, profile, artifacts)
     };
     resp.insert("tactic".into(), json!(tactic));
     resp.insert("trap".into(), json!(trap));
@@ -383,6 +385,7 @@ fn run_reflective(
     inst: ReflectiveInstance,
     trap: Option<&str>,
     profile: BinZkProfile,
+    artifacts: bool,
 ) -> Map<String, Value> {
     let prog = reflective_tactics_program();
     let mut out = Map::new();
@@ -456,6 +459,19 @@ fn run_reflective(
         verify(&exec_p.statement, &pf).map_err(|e| (e, "verify"))
     };
     out.insert("verify_ms".into(), json!(ms_since(t_verify)));
+    if artifacts {
+        // Export the exact candidate, including the bit flip on a tamper run.
+        out.insert("proof_b64".into(), Value::String(BASE64.encode(bytes)));
+        let stmt = &exec_p.statement;
+        out.insert("public_statement".into(), json!({
+            "entry_region": stmt.entry_region.to_string(),
+            "arg0": stmt.arg0.to_string(), "arg1": stmt.arg1.to_string(),
+            "fuel_limit": stmt.fuel_limit.to_string(), "fuel_out": stmt.fuel_out.to_string(),
+            "pre_root_hex": words_hex(&stmt.pre_root),
+            "ret0": stmt.ret0.to_string(), "outcome": outcome_str(stmt.outcome),
+            "settled_root_hex": words_hex(&stmt.settled_root),
+        }));
+    }
     match verdict {
         Ok(()) => set_verdict(&mut out, true, None, None),
         Err((msg, stage)) => set_verdict(&mut out, false, Some(msg), Some(stage)),
@@ -669,7 +685,7 @@ fn nonpositive_bad_export() -> String {
     r.buf
 }
 
-fn run_custom_inductive(trap: Option<&str>, profile: BinZkProfile) -> Map<String, Value> {
+fn run_custom_inductive(trap: Option<&str>, profile: BinZkProfile, artifacts: bool) -> Map<String, Value> {
     let prog = zklean_semvm_program();
     let mut out = Map::new();
     out.insert("rule".into(), json!("R_17..R_23 (custom_ind_root) + R_0 (theorem)"));
@@ -804,6 +820,12 @@ fn run_custom_inductive(trap: Option<&str>, profile: BinZkProfile) -> Map<String
             .map_err(|e| (format!("{e:?}"), "verify"))
     };
     out.insert("verify_ms".into(), json!(ms_since(t_verify)));
+    if artifacts {
+        // ZoleanCert::to_bytes appends the encoded proof as the final length-prefixed field.
+        // Include it once, with its offset so readers can extract the exact candidate.
+        out.insert("proof_offset".into(), json!(cert_bytes.len() - proof_len));
+        out.insert("cert_b64".into(), Value::String(BASE64.encode(cert_bytes)));
+    }
     match verdict {
         Ok(()) => set_verdict(&mut out, true, None, None),
         Err((msg, stage)) => set_verdict(&mut out, false, Some(msg), Some(stage)),
@@ -818,7 +840,9 @@ mod tests {
     fn prove(body: Value) -> Value {
         let (status, v) = handle_prove(&body);
         assert_eq!(status, 200, "{v}");
-        eprintln!("{}", serde_json::to_string(&v).unwrap());
+        if !super::super::bool_field(&body, "include_artifacts") || v["proof_bytes"].is_null() {
+            assert!(v.get("proof_b64").is_none() && v.get("cert_b64").is_none());
+        }
         for key in [
             "tactic", "trap", "accepted", "refusal", "semvm_activations", "region_histogram",
             "proof_bytes", "prove_ms", "verify_ms", "statement", "rule",
@@ -857,12 +881,21 @@ mod tests {
 
     #[test]
     fn farkas_proves_and_traps_refuse() {
-        assert_accepted(&prove(json!({"tactic": "farkas_lia"})));
+        let v = prove(json!({"tactic": "farkas_lia", "include_artifacts": true}));
+        assert_accepted(&v);
+        let wire = BASE64.decode(v["proof_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(wire.len(), v["proof_bytes"].as_u64().unwrap() as usize);
+        let proof = SemVmZkProof::from_bytes(&wire).unwrap();
+        let inst = reflective_instance("farkas_lia", None);
+        let statement = inst.run.execute(inst.fuel).unwrap().statement;
+        verify_reflective_zk(&statement, BinZkProfile::Standard128, &proof).unwrap();
         for trap in ["sat", "nonpositive"] {
-            let v = prove(json!({"tactic": "farkas_lia", "trap": trap}));
+            let v = prove(json!({"tactic": "farkas_lia", "trap": trap, "include_artifacts": true}));
             assert_refused(&v, "prove");
         }
-        let v = prove(json!({"tactic": "farkas_lia", "trap": "tamper_proof"}));
+        let v = prove(json!({"tactic": "farkas_lia", "trap": "tamper_proof", "include_artifacts": true}));
+        let wire = BASE64.decode(v["proof_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(wire[v["tamper"]["offset"].as_u64().unwrap() as usize], v["tamper"]["byte_after"].as_u64().unwrap() as u8);
         assert_eq!(v["accepted"], json!(false), "{v}");
     }
 
@@ -889,7 +922,11 @@ mod tests {
 
     #[test]
     fn custom_inductive_proves_and_traps_refuse() {
-        let v = prove(json!({"tactic": "swar_custom_inductive"}));
+        let v = prove(json!({"tactic": "swar_custom_inductive", "include_artifacts": true}));
+        let cert = BASE64.decode(v["cert_b64"].as_str().unwrap()).unwrap();
+        let parsed = ZoleanCert::from_bytes(&cert).unwrap();
+        let ZoleanProof::Zk(proof) = parsed.proof else { panic!("expected a ZK proof") };
+        assert_eq!(&cert[v["proof_offset"].as_u64().unwrap() as usize..], proof.to_bytes());
         assert_accepted(&v);
         assert!(v["region_histogram"].as_object().unwrap().len() >= 2);
         assert_refused(&prove(json!({"tactic": "swar_custom_inductive", "trap": "nonpositive"})), "compile");

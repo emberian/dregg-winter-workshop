@@ -7,6 +7,11 @@ import { mountFreshPayment } from "./flows/fresh-payment";
 import { mountRecipient } from "./flows/recipient";
 import { mountInferenceReceipt } from "./flows/inference-receipt";
 import type { Flow, Run } from "./flows/model";
+import { SAMPLE } from "./coreceipt";
+import { encodeEvidence, loadEvidence } from "./evidence";
+import { encodeObjects, inspectObject, offerObject } from "./image";
+import { openEvidence } from "./image-evidence";
+import { coverage, researchEvidence, researchId } from "./research-evidence";
 
 const repo = "https://github.com/emberian/dregg-winter-workshop/blob/main/";
 const packed = "DREGG_FILES" in window;
@@ -29,6 +34,11 @@ const restore = cases.map(([role, id, mode, event, action]) => {
   return { ...record, role, event, action };
 });
 
+function objectLink(flow: Flow, run: Run, part: string, label: string) {
+  if (packed || flow.id === "swap") return "";
+  return `<a href="#image/${encodeURIComponent(researchId(flow, run) + "/" + part)}">${label} →</a>`;
+}
+
 const chevron = '<svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m7 4 6 6-6 6"/></svg>';
 const metrics = (run: Run) => run.metrics.map(([label, value]) =>
   `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("");
@@ -46,7 +56,8 @@ function recoveryRow({ flow, role, event, action, run, path }: typeof restore[nu
   return `<details>
     <summary><span>${role}</span><b>${event}</b><span>${flow.title}</span>${chevron}</summary>
     <div><p>${action}</p><p>${run.retained}</p>
-    <p class="pr-muted">${run.limit}</p><a href="${path}">Open record →</a></div>
+    <p class="pr-muted">${run.limit}</p>
+    <div class="pr-related"><a href="${path}">Open record →</a>${objectLink(flow, run, "recovery", "Inspect case")}</div></div>
   </details>`;
 }
 
@@ -129,13 +140,16 @@ function archive(root: HTMLElement, recovering: boolean) {
 
 function evidence({ flow, run }: RecordEntry) {
   const [chapter, anchor] = flow.chapter;
+  const recovery = restore.find(entry => entry.run === run);
   return `<section class="pr-evidence">
     <div><h2>Recorded events</h2><button type="button">Expand all</button></div>
-    ${run.steps.map(({ from, to, label, body, facts }) => `<details>
+    ${run.steps.map(({ from, to, label, body, facts }, i) => `<details>
       <summary>${chevron}<b>${label}</b><span>${flow.actors[from]}${from === to ? "" : " → " + flow.actors[to]}</span></summary>
-      <div><p>${body}</p><dl>${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl></div>
+      <div><p>${body}</p><dl>${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>
+        ${objectLink(flow, run, "event/" + (i + 1), "Inspect event")}</div>
     </details>`).join("")}
-    <details><summary>${chevron}<b>Recovery requirements</b></summary><div>${run.retained}</div></details>
+    <details><summary>${chevron}<b>Recovery requirements</b></summary><div>${run.retained}
+      ${recovery ? `<p>${recovery.action}</p>${objectLink(flow, run, "recovery", recovery.event)}` : ""}</div></details>
     <details><summary>${chevron}<b>Sources</b><span>Manual §${chapter}</span></summary>
       <div class="pr-sources">
         <a href="${manual}${packed ? "" : "#nameddest=" + anchor}" target="_blank" rel="noopener">DreggOS Manual · §${chapter} ↗</a>
@@ -146,13 +160,45 @@ function evidence({ flow, run }: RecordEntry) {
   </section>`;
 }
 
-function exportRecord({ flow, run }: RecordEntry) {
-  const data = { kind: "DreggFi recorded run", environment: flow.environment, actors: flow.actors, run, sources: flow.sources };
+function exportRecord({ flow, run }: RecordEntry, payload: object) {
+  const data = { kind: "DreggFi recorded run", environment: flow.environment, actors: flow.actors,
+    run, sources: flow.sources, coverage: coverage(flow, run), ...payload };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
   a.download = `dregg-${flow.id}-${run.id}.json`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function recordControls(root: HTMLElement, record: RecordEntry) {
+  const { flow, run } = record;
+  const note = root.querySelector<HTMLElement>("[data-coverage]")!;
+  const buttons = root.querySelectorAll<HTMLButtonElement>("[data-inspect-run], [data-export]");
+  for (const button of buttons) button.onclick = async () => {
+    const inspect = button.hasAttribute("data-inspect-run");
+    buttons.forEach(b => b.disabled = true);
+    note.textContent = "Reading public evidence…";
+    try {
+      if (flow.id === "swap") {
+        const bundle = await loadEvidence(SAMPLE);
+        if (!root.isConnected) return;
+        if (inspect) await openEvidence(bundle);
+        else exportRecord(record, { evidence: JSON.parse(encodeEvidence(bundle)) });
+      } else {
+        const items = await researchEvidence(flow, run);
+        if (!root.isConnected) return;
+        if (inspect) {
+          items.slice(1).forEach(offerObject);
+          inspectObject(items[0]!);
+        } else exportRecord(record, JSON.parse(encodeObjects(items)));
+      }
+      note.textContent = coverage(flow, run);
+    } catch (error) {
+      note.textContent = "Evidence unavailable · " + (error instanceof Error ? error.message : "Try again.");
+    } finally {
+      buttons.forEach(b => b.disabled = false);
+    }
+  };
 }
 
 type Method = [string, (host: HTMLElement) => void];
@@ -212,9 +258,11 @@ function detail(root: HTMLElement, record: RecordEntry) {
       <h1>${flow.title}</h1>
       ${flow.runs.length > 1 ? `<select aria-label="Recorded run">${flow.runs.map((r) =>
         `<option value="${r.id}" ${r === run ? "selected" : ""}>${r.name}</option>`).join("")}</select>` : `<span>${run.name}</span>`}
+      ${document.getElementById("image-view") ? '<button type="button" data-inspect-run>Inspect</button>' : ""}
       <button type="button" data-export>Export JSON ↓</button>
     </div>
     <p class="pr-muted">${flow.environment}</p>
+    <p class="pr-muted" data-coverage aria-live="polite">${coverage(flow, run)}</p>
     <div class="pr-summary">
       <dl class="pr-metrics">${metrics(run)}</dl>
       <p>${run.outcome}</p>
@@ -230,7 +278,7 @@ function detail(root: HTMLElement, record: RecordEntry) {
     </div>`;
   const variantsMenu = root.querySelector("select");
   if (variantsMenu) variantsMenu.onchange = () => location.hash = "protocol/" + flow.id + "/" + variantsMenu.value;
-  root.querySelector<HTMLButtonElement>("[data-export]")!.onclick = () => exportRecord(record);
+  recordControls(root, record);
   const events = [...root.querySelectorAll<HTMLDetailsElement>(".pr-evidence details")];
   const expand = root.querySelector<HTMLButtonElement>(".pr-evidence button")!;
   const allOpen = () => events.every((event) => event.open);

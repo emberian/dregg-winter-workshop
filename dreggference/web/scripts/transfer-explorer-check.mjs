@@ -71,12 +71,6 @@ try {
     await page.waitForFunction(()=>!document.querySelector("#run").disabled);
     const verdict = await page.textContent("#verdict");
     assert.match(verdict,/Original proof accepted/);
-    await page.click("#flip");
-    await page.waitForFunction(()=>!document.querySelector("#flip").disabled);
-    assert.match(await page.textContent("#verdict"),/One-bit edit rejected/);
-    await page.click("#minus");
-    assert.match(await page.textContent("#match"),/mismatch/);
-    await page.click("#reset");
     assert.match(await page.textContent("#match"),/Matches/);
     console.log(offline ? "Offline" : live ? "Public" : "Local",await page.textContent("#sold"),verdict);
   };

@@ -1,7 +1,5 @@
-import { bytesToHex, hexToBytes } from "../encoding";
-import { capturedCosts, inspect, SAMPLE, type Capture } from "../coreceipt";
-import { replay } from "../replay-proof";
-import type { Archive } from "../stage";
+import { inspect, SAMPLE } from "../coreceipt";
+import { loadEvidence, verifyProof } from "../evidence";
 import { mountHistoryCheck } from "./history-check";
 import { paymentBatch, number } from "./records";
 import { mountComputeCheck } from "./compute-check";
@@ -11,21 +9,13 @@ import cashOuts from "../../../../docs/notes/p3-batch-cash-out.json";
 import pairedExits from "../../../../docs/notes/p3-paired-exits.json";
 import changeDelivery from "../../../../docs/notes/p3-change-joint.json";
 import splitDelivery from "../../../../docs/notes/p3-split-delivery.json";
-import osaka from "./osaka.json";
+import { osakaCapture, queryOsaka } from "./osaka-history";
+import { deliveryQuote } from "./interchain";
 
 declare global {
   interface Window {
     DREGG_FILES?: Record<string, string>;
   }
-}
-const decode = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-async function asset(key: string): Promise<Uint8Array<ArrayBuffer>> {
-  const packed = window.DREGG_FILES?.[key];
-  if (packed) return decode(packed);
-  const response = await fetch("/" + key);
-  if (!response.ok || response.headers.get("Content-Type")?.includes("text/html"))
-    throw Error("Missing " + key);
-  return new Uint8Array(await response.arrayBuffer());
 }
 function status(out: HTMLOutputElement, message: string, kind = "") {
   out.textContent = message;
@@ -35,16 +25,15 @@ const problem = (e: unknown) => (e instanceof Error ? e.message : "Unexpected er
 
 function swapCheck(root: HTMLElement) {
   root.innerHTML = `<h3>Swap proof</h3>
-    <p>The proof binds the exact return to the order. The minimum was 0.08 wSOL.</p>
+    <p>The order required at least 0.08 wSOL. The pool received 0.094965947 wSOL for 15 USDC.</p>
     <div class="proof-controls">
-      <label>Received · wSOL<input type="text" id="pr-amount" inputmode="decimal" value="0.094965947" autocomplete="off" maxlength="21"></label>
       <button type="button" class="primary" id="pr-check">Verify proof</button>
-      <button type="button" id="pr-change">Add 1 lamport</button>
-      <button type="button" class="plain" id="pr-restore">Reset</button>
+      <a download="coreceipt-proof.bin">Download proof ↓</a>
     </div>
     <output aria-live="polite">224,106-byte proof available for local verification.</output>
-    <details><summary>Inspect the 80-byte receipt</summary><code></code><p class="subtle">The middle 32 bytes after the tag and key identify the original payment statement. Editing the amount changes that statement.</p><a download="coreceipt-proof.bin">Download proof ↓</a></details>`;
-  const amount = root.querySelector("input")!;
+    <details><summary>Inspect the 80-byte receipt</summary><code></code>
+      <p class="subtle">Bytes 40–71 commit to all 50 public words, including the minimum and the amount delivered.</p>
+    </details>`;
   const out = root.querySelector("output")!;
   const btn = root.querySelector<HTMLButtonElement>("#pr-check")!;
   const link = root.querySelector("a")!;
@@ -52,86 +41,32 @@ function swapCheck(root: HTMLElement) {
   link.href = window.DREGG_FILES
     ? "data:application/octet-stream;base64," + window.DREGG_FILES["coreceipt-proof.bin"]
     : "/coreceipt-proof.bin";
-  function parse() {
-    const m = /^(\d{1,11})(?:\.(\d{1,9}))?$/.exec(amount.value.trim());
-    if (!m) return;
-    const v = BigInt(m[1]!) * 1000000000n + BigInt((m[2] || "").padEnd(9, "0"));
-    return v < 2n ** 64n ? v : undefined;
-  }
-  const validated = async () => {
-    const [a, b] = await Promise.all([asset("coreceipt-devnet.json"), asset("coreceipt-cost.json")]);
-    const json = (input: Uint8Array) => JSON.parse(new TextDecoder().decode(input));
-    const data = json(a) as Capture;
-    const cost = capturedCosts(data.history, json(b) as Archive, data.transaction.meta.fee);
+  const validated = loadEvidence(SAMPLE).then(({ data, proofs }) => {
     const fill = inspect(data.transaction, data.pool, SAMPLE);
     if (
-      !cost ||
       fill.buy !== 94965947n ||
       fill.minimum !== 80000000n ||
       fill.sold !== 15000000n ||
-      data.history.length !== 372 ||
+      data.history?.length !== 372 ||
       data.transaction.slot !== 532690412 ||
       fill.proofBytes !== 224106
     )
       throw Error("Archive disagrees with the displayed swap");
     code.textContent = fill.receipt;
-    return { fill, cost };
-  };
-  void validated().catch((e) => status(out, problem(e), "error"));
-  function edit() {
-    const v = parse();
-    btn.disabled = v === undefined;
-    status(
-      out,
-      v === undefined
-        ? "Enter a nonnegative wSOL amount with up to 9 decimal places."
-        : v === 94965947n
-          ? "224,106-byte proof available for local verification."
-          : v >= 80000000n
-            ? "Above or at the minimum. The proof binds a different return."
-            : "This amount falls below the order’s minimum.",
-    );
-  }
-  amount.oninput = edit;
-  root.querySelector<HTMLButtonElement>("#pr-restore")!.onclick = () => {
-    amount.value = "0.094965947";
-    edit();
-  };
-  root.querySelector<HTMLButtonElement>("#pr-change")!.onclick = () => {
-    const v = (parse() ?? 94965947n) + 1n;
-    amount.value = v / 1000000000n + "." + (v % 1000000000n).toString().padStart(9, "0");
-    edit();
-  };
+    return proofs[0]!;
+  });
+  void validated.catch((e) => status(out, problem(e), "error"));
   btn.onclick = async () => {
-    const v = parse();
-    if (v === undefined) return;
-    const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button");
-    controls.forEach((c) => (c.disabled = true));
+    btn.disabled = true;
     status(out, "Checking the recorded transaction, key and proof…");
     try {
-      const [{ fill, cost }, wasm, vk, proof] = await Promise.all([
-        validated(),
-        asset("dregg_explorer.wasm"),
-        asset("coreceipt-vk.bin"),
-        asset("coreceipt-proof.bin"),
-      ]);
-      if (bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", proof))) !== cost.sha256)
-        throw Error("Proof checksum mismatch");
-      const candidate = fill.rootFor(v);
-      const trial = hexToBytes(fill.receipt, 80);
-      trial.set(hexToBytes(candidate, 32), 40);
-      const receipt = bytesToHex(trial);
-      const result = await replay(wasm.buffer, receipt, vk, proof);
-      if (result < 0) throw Error("Verifier could not read the key or proof");
-      if (result === 0 && candidate === fill.expected)
-        status(out, "Verified · The proof matches the original receipt and amount.", "ok");
-      else if (result !== 0 && candidate !== fill.expected)
-        status(out, "Rejected · The changed amount no longer matches the proved payment.", "refused");
-      else status(out, "Inconsistent proof result. Check the recorded inputs.", "error");
+      const result = await verifyProof(await validated);
+      if (result !== 0) throw Error("Proof verification failed (code " + result + ")");
+      status(out, "Verified · The proof matches the receipt and the 0.094965947 wSOL delivery.", "ok");
     } catch (e) {
       status(out, "Check unavailable · " + problem(e), "error");
     } finally {
-      controls.forEach((c) => (c.disabled = false));
+      btn.disabled = false;
     }
   };
 }
@@ -140,57 +75,24 @@ function historyCheck(root: HTMLElement, run: string) {
   const mask = run.endsWith("refund") ? 2 : 1;
   root.innerHTML = `<h3>Historical ${mask === 2 ? "absence" : "payment"}</h3>
     <p>Separate Osaka capture · Block 74 through ${mask === 2 ? "48 links to the empty order slot at block 26" : "64 links to the note published at block 10"}.</p>
-    <div class="buttons"><button>Verify history</button><button>Change block 42 &amp; verify</button></div>
+    <div class="buttons"><button>Verify history</button></div>
     <output>Pending verification against the supplied block hash.</output>
     <small>Assumes the recorded checkpoint. This checks execution evidence only. It cannot choose the canonical chain, pay a solver or issue a refund.</small>`;
   const out = root.querySelector("output")!;
-  const buttons = root.querySelectorAll("button");
-  buttons.forEach(
-    (button, index) =>
-      (button.onclick = async () => {
-        buttons.forEach((b) => (b.disabled = true));
-        status(out, "Checking headers and evidence…");
-        try {
-          let result = "",
-            bytes = 0,
-            changed = false;
-          const desk = {
-            read(key: number, ptr: number, max: number) {
-              const b64 = osaka[key];
-              if (!b64) return 0;
-              const b = decode(b64);
-              if (b.length > max) return 0;
-              if (index === 1 && key === 42) {
-                b[b.length - 1] = b[b.length - 1]! ^ 1;
-                changed = true;
-              }
-              new Uint8Array(api.memory.buffer, ptr, b.length).set(b);
-              if (key >= 3) bytes += b.length;
-              return b.length;
-            },
-            report(ptr: number, len: number) {
-              result = new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, len));
-            },
-          };
-          const module = await WebAssembly.instantiate((await asset("dregg_history.wasm")).buffer, { desk });
-          const api = module.instance.exports as unknown as {
-            memory: WebAssembly.Memory;
-            query: (mask: number, limit: number, execute: boolean) => number;
-          };
-          const ok = api.query(mask, 64, true);
-          if (index === 1 && (!changed || ok)) throw Error("Changed header check was inconclusive");
-          status(
-            out,
-            (ok ? "Verified · " : "Rejected · ") + result + " · " + number(bytes) + " B read",
-            ok ? "ok" : "refused",
-          );
-        } catch (e) {
-          status(out, "Check unavailable · " + problem(e), "error");
-        } finally {
-          buttons.forEach((b) => (b.disabled = false));
-        }
-      }),
-  );
+  const button = root.querySelector("button")!;
+  button.onclick = async () => {
+    button.disabled = true;
+    status(out, "Checking headers and evidence…");
+    try {
+      const { ok, result, bytes } = await queryOsaka(osakaCapture(mask === 1));
+      status(out, (ok ? "Verified · " : "Rejected · ") + result + " · " + number(bytes) + " B read",
+        ok ? "ok" : "refused");
+    } catch (e) {
+      status(out, "Check unavailable · " + problem(e), "error");
+    } finally {
+      button.disabled = false;
+    }
+  };
 }
 
 function quoteCheck(root: HTMLElement) {
@@ -207,8 +109,7 @@ function quoteCheck(root: HTMLElement) {
       BigInt(field.value) + 2000000n >= 2n ** 64n
     )
       return status(out, "Enter a positive amount that fits the vault with the exit fee.", "error");
-    const gross = BigInt(field.value) + 2000000n,
-      cost = gross * 20000000n + 250000000000000n;
+    const { gross, cost } = deliveryQuote(BigInt(field.value));
     status(
       out,
       gross.toLocaleString("en-US") + " lamports to fund · " + cost.toLocaleString("en-US") + " wei in escrow.",

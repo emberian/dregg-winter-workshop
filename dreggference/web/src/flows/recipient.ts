@@ -37,13 +37,41 @@ function opening(amount: bigint, frontier: Uint8Array) {
   return packet;
 }
 
+// This is a fixture of public Merkle siblings and index. It contains no
+// note opening, signer key, wallet data or material from the user's tab.
+export function publicDeposit(raw: Uint8Array, witness: Uint8Array) {
+  if (bytesToHex(keccak_256(raw)) !== orderHash || witness.length !== 4356)
+    throw Error("The archive differs from the test order.");
+  const { order, terms } = decodeSolanaOrder(raw);
+  const minimum = BigInt("0x" + bytesToHex(terms.subarray(176, 192)));
+  const frontier = witness.slice(-64);
+  const packet = opening(100n, frontier);
+  async function verify(amount = 100n) {
+    const singleThreadUrl = window.DREGG_FILES
+      ? new URL("data:application/wasm;base64," + window.DREGG_FILES["dreggfi_vault.wasm"])
+      : new URL(inlineVault, document.baseURI);
+    const vault = await VaultWasm.load({ threads: 1, singleThreadUrl });
+    try {
+      const path = amount === 100n ? packet : opening(amount, frontier);
+      const recovered = await recoverSolanaOpening(vault, order, terms, hexToBytes(recipient, 32), path);
+      if (bytesToHex(recovered.root) !== rootPin || recovered.asset.some(Boolean))
+        throw Error("Unexpected vault root or asset.");
+      return {
+        commitment: bytesToHex(await vault.evmCommitment(recovered.asset, recovered.input.note)),
+        amountWei: recovered.input.note.amount, index: recovered.input.index, root: rootPin,
+      };
+    } finally {
+      vault.dispose();
+    }
+  }
+  return { recipient, rootPin, index, minimum, packet, verify };
+}
+
 export function mountRecipient(root: HTMLElement): void {
   root.innerHTML = `<h3>ETH deposit recovery</h3>
     <p>Separate Osaka order · Minimum <b></b> wei. The recovered commitment must match the published vault root.</p>
     <label>Delivered · wei<input type="text" inputmode="numeric" autocomplete="off" maxlength="39" value="100"></label>
     <button type="button">Check deposit</button>
-    <button type="button">Check 101 wei</button>
-    <button type="button">Change neighbor</button>
     <button type="button" class="plain">Reset</button>
     <output aria-live="polite"></output>
     <small>This separate Osaka test assumes the recorded recipient and published vault root. Membership alone cannot show ownership, finality or whether the deposit is still unspent.</small>
@@ -58,24 +86,25 @@ export function mountRecipient(root: HTMLElement): void {
   const out = root.querySelector("output")!;
   const input = root.querySelector("input")!;
   const commitment = root.querySelectorAll("code")[3]!;
-  const [check, change, neighbor, reset] = root.querySelectorAll("button");
+  const [check, reset] = root.querySelectorAll("button");
   const controls = root.querySelectorAll<HTMLInputElement | HTMLButtonElement>("input,button");
   const report = (message: string, status = "") => {
     out.textContent = message;
     out.dataset.status = status;
   };
   const raw = base64ToBytes(osaka[1]!);
-  const frontier = base64ToBytes(osaka[3]!).slice(-64);
-  if (bytesToHex(keccak_256(raw)) !== orderHash || frontier.length !== 64) {
+  let deposit: ReturnType<typeof publicDeposit>;
+  try {
+    deposit = publicDeposit(raw, base64ToBytes(osaka[3]!));
+  } catch {
     controls.forEach((c) => (c.disabled = true));
     report("Check unavailable · The archive differs from the test order.", "error");
     return;
   }
-  const { order, terms } = decodeSolanaOrder(raw);
-  const minimum = BigInt("0x" + bytesToHex(terms.subarray(176, 192)));
+  const { minimum, packet, verify } = deposit;
   root.querySelector("b")!.textContent = String(minimum);
   root.querySelectorAll("a").forEach((a, i) => {
-    a.href = "data:application/octet-stream;base64," + bytesToBase64(i ? opening(100n, frontier) : raw);
+    a.href = "data:application/octet-stream;base64," + bytesToBase64(i ? packet : raw);
   });
   function edit() {
     commitment.textContent = "Check the deposit first.";
@@ -87,59 +116,30 @@ export function mountRecipient(root: HTMLElement): void {
     report("Ready to rebuild the deposit from the original order and 64 bytes of neighboring hashes.");
     return amount;
   }
-  async function run(flip: boolean) {
+  async function run() {
     const amount = edit();
     if (amount === undefined) return;
     controls.forEach((c) => (c.disabled = true));
     report("Rebuilding the recipient’s deposit and checking 16 tree levels…");
     try {
-      const packet = opening(amount, frontier);
-      if (flip) packet[52] = packet[52]! ^ 1;
-      const singleThreadUrl = window.DREGG_FILES
-        ? new URL("data:application/wasm;base64," + window.DREGG_FILES["dreggfi_vault.wasm"])
-        : new URL(inlineVault, document.baseURI);
-      const vault = await VaultWasm.load({ threads: 1, singleThreadUrl });
-      try {
-        const recovered = await recoverSolanaOpening(vault, order, terms, hexToBytes(recipient, 32), packet);
-        if (bytesToHex(recovered.root) !== rootPin || recovered.asset.some(Boolean))
-          throw Error("Unexpected vault root or asset.");
-        commitment.textContent = bytesToHex(await vault.evmCommitment(recovered.asset, recovered.input.note));
-        report(
-          "Verified · " +
-            recovered.input.note.amount +
-            " wei at leaf #" +
-            recovered.input.index +
-            ". The recipient and all 16 levels match the pinned vault root.",
-          "ok",
-        );
-      } finally {
-        vault.dispose();
-      }
+      const recovered = await verify(amount);
+      commitment.textContent = recovered.commitment;
+      report(
+        `Verified · ${recovered.amountWei} wei at leaf #${recovered.index}. The recipient and all 16 levels match the pinned vault root.`,
+        "ok",
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Could not open the deposit.";
       if (reason === "Note does not open under the recovered root.") {
         commitment.textContent = "No matching opening.";
-        report(
-          "Rejected · " +
-            (flip ? "The altered path" : "The deposit for " + amount + " wei") +
-            " leads to a different vault root.",
-          "refused",
-        );
+        report("The deposit for " + amount + " wei leads to a different vault root.", "refused");
       } else report("Check unavailable · " + reason, "error");
     } finally {
       controls.forEach((c) => (c.disabled = false));
     }
   }
   input.oninput = edit;
-  check!.onclick = () => run(false);
-  change!.onclick = () => {
-    input.value = "101";
-    return run(false);
-  };
-  neighbor!.onclick = () => {
-    input.value = "100";
-    return run(true);
-  };
+  check!.onclick = run;
   reset!.onclick = () => {
     input.value = "100";
     edit();

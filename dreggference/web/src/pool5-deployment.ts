@@ -14,16 +14,17 @@ export function poolScope(id: Uint8Array) {
   return keccak_256(concatBytes(textBytes("DRGPOOL5/SCOPE/v1"), program, base58ToBytes(DEVNET_GENESIS), id));
 }
 
-// dreggference-sdk::pool5_pda, with the canonical off-curve bump.
-function poolAddress(id: Uint8Array): Uint8Array {
+// Solana's canonical off-curve bump for the pool, markers and verifier stages.
+export function programAddress(owner: string, ...seeds: Uint8Array[]): Uint8Array {
+  const programId = base58ToBytes(owner);
   for (let bump = 255; bump >= 0; --bump) {
     const digest = sha256(concatBytes(
-      textBytes("drgpool5"), id, Uint8Array.of(bump), program, textBytes("ProgramDerivedAddress"),
+      ...seeds, Uint8Array.of(bump), programId, textBytes("ProgramDerivedAddress"),
     ));
     try { ed25519.Point.fromBytes(digest, true); }
     catch { return digest; }
   }
-  throw new Error("Unable to derive the Pool5 address.");
+  throw new Error("Unable to derive the program address.");
 }
 
 export function deployment(status: JsonObject) {
@@ -35,7 +36,8 @@ export function deployment(status: JsonObject) {
   }
   const id = parseBytes32(status.pool_id, "Pool ID");
   const scope = bytesToHex(poolScope(id));
-  if (scope !== status.pool_scope || bytesToHex(poolAddress(id)) !== bytesToHex(base58ToBytes(status.pool5_pda))) {
+  const address = programAddress(PROGRAM, textBytes("drgpool5"), id);
+  if (scope !== status.pool_scope || bytesToHex(address) !== bytesToHex(base58ToBytes(status.pool5_pda))) {
     throw new Error("The Pool5 address or scope differs from its Devnet deployment.");
   }
   return { id, scope, address: status.pool5_pda };

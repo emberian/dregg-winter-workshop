@@ -35,7 +35,7 @@ use dreggference_sdk::oblivious_naming::{
     validate_canonical_name, validate_web_domain, verify_non_existence_proof,
     verify_zero_reveal_action, DirectoryRoot, EpochPirClient, EpochPirMirror, NamingError,
     NamingRecord, NamingScopeMode, ObliviousDirectory, ObliviousLookupResult, ResolvedNameRecord,
-    SealedNamingRecord, VerifiedWebAttestation, ZeroRevealProofBackend, ZeroRevealTx,
+    SealedNamingRecord, VerifiedWebAttestation, ZeroRevealProof, ZeroRevealProofBackend, ZeroRevealTx,
     ZeroRevealWitnessInput, ACTION_REGISTER,
 };
 use dsig_field::keccak::DIGEST_BYTES;
@@ -51,6 +51,7 @@ use panzk_zktls::pqtlsn_bridge::{
 use panzk_zktls::{ExchangeWire, PqGroupPolicy, PqNamedGroup, WireRecord};
 use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
 use rand_core::{OsRng, RngCore};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -326,13 +327,13 @@ pub fn handle_register(body: &Value) -> (u16, Value) {
         Err(resp) => return resp,
     };
     let lab_notary = bool_field(body, "lab_notary");
-    match with_lab(|lab| register_in(lab, &req, lab_notary)) {
+    match with_lab(|lab| register_in(lab, &req, lab_notary, bool_field(body, "include_artifacts"))) {
         Ok(resp) => resp,
         Err(e) => (500, json!({"error": e})),
     }
 }
 
-fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool) -> (u16, Value) {
+fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool, artifacts: bool) -> (u16, Value) {
     if lab.dir.registered_count() >= MAX_LAB_REGISTRATIONS {
         let mut v = lab.summary();
         v["error"] = json!(format!(
@@ -392,6 +393,16 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, lab_notary: bool) -> (u16
             extra.insert("action_digest_hex".into(), json!(hex(&statement.action_digest)));
             extra.insert("public_io_words".into(), json!(statement.to_pub_io().len()));
             extra.insert("sealed_record_bytes".into(), json!(sealed.to_bytes().len()));
+            if artifacts {
+                // Only the proof and public I/O. The witness includes the lab owner's spend key.
+                let wire = match &proof {
+                    ZeroRevealProof::MicroVoleith { proof, .. } => proof.to_bytes(),
+                    ZeroRevealProof::UniformPlan { proof, .. } => proof.to_bytes(),
+                };
+                let io: Vec<u8> = statement.to_pub_io().iter().flat_map(|w| w.to_le_bytes()).collect();
+                extra.insert("proof_b64".into(), Value::String(BASE64.encode(wire)));
+                extra.insert("public_io_le_b64".into(), Value::String(BASE64.encode(io)));
+            }
             let tx = ZeroRevealTx { statement, sealed_record: sealed, proof, expected_record_seq: 0 };
             extra.insert("tx_digest_hex".into(), json!(hex(&tx.tx_digest())));
             let t = Instant::now();
@@ -672,6 +683,8 @@ fn record_summary(r: &ResolvedNameRecord) -> Value {
         "lease_era": r.record.lease_era,
         "record_seq": r.record.record_seq,
         "gap_merkle_path_len": r.gap_merkle_path.len(),
+        "gap_merkle_path_hex": r.gap_merkle_path.iter().map(|s| hex(s)).collect::<Vec<_>>(),
+        "record_merkle_path_hex": r.record_merkle_path.iter().map(|s| hex(s)).collect::<Vec<_>>(),
         "record_merkle_path_len": r.record_merkle_path.len(),
     })
 }
@@ -726,6 +739,10 @@ fn pir_query_in(lab: &mut NamingLab, req: &ModeRequest, tamper: bool) -> (u16, V
         "name": req.name,
         "name_key_hex": hex(&name_key),
         "directory_root_hex": hex(&trusted_root.root_digest),
+        "gap_root_hex": hex(&trusted_root.gap_root),
+        "record_root_hex": hex(&trusted_root.record_root),
+        "depth": trusted_root.depth,
+        "next_free_idx": trusted_root.next_free_idx,
         "epoch": trusted_root.epoch,
         "registered_count": lab.dir.registered_count(),
         "compile_ms": compile_ms,
@@ -803,6 +820,7 @@ fn pir_query_in(lab: &mut NamingLab, req: &ModeRequest, tamper: bool) -> (u16, V
                 "gap_lo_hex": hex(&proof.gap_leaf.lo),
                 "gap_hi_hex": hex(&proof.gap_leaf.hi),
                 "gap_slot_idx": proof.slot_idx,
+                "gap_merkle_path_hex": proof.gap_merkle_path.iter().map(|s| hex(s)).collect::<Vec<_>>(),
                 "pir_ms": pir_ms,
                 "non_existence_verified": verdict.is_ok(),
                 "non_existence_error": verdict.err().map(|e| format!("{e:?}")),
@@ -843,9 +861,13 @@ mod tests {
         assert_eq!(v["registered_count"], 0);
 
         // GlobalHandle: prove + verify + apply.
-        let (s, v) = handle_register(&json!({"mode": "global_handle", "name": "alice"}));
+        let (s, v) = handle_register(&json!({"mode": "global_handle", "name": "alice", "include_artifacts": true}));
         assert_eq!(s, 200, "{v}");
-        eprintln!("register global_handle: {v}");
+        let wire = BASE64.decode(v["proof_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(wire.len(), v["proof_bytes"].as_u64().unwrap() as usize);
+        assert!(dsig_slab::micro_voleith::MicroVoleithProof::from_bytes(&wire).is_some());
+        let io = BASE64.decode(v["public_io_le_b64"].as_str().unwrap()).unwrap();
+        assert_eq!(io.len(), 8 * v["public_io_words"].as_u64().unwrap() as usize);
         assert!(v["proof_bytes"].as_u64().unwrap() > 0);
         assert_eq!(v["offline_dictionary_resistance"], false);
         assert_eq!(v["registered_count"], 1);
@@ -860,6 +882,7 @@ mod tests {
         assert_eq!(s, 200, "{v}");
         assert_eq!(v["offline_dictionary_resistance"], true);
         assert_eq!(v["proof_bytes"], 0);
+        assert!(v.get("proof_b64").is_none());
         let salt = v["scope_secret_hex"].as_str().unwrap().to_string();
 
         // ScopedPublic.
@@ -894,6 +917,7 @@ mod tests {
         assert_eq!(v["result"], "gap_miss");
         assert_eq!(v["non_existence_verified"], true);
         assert!(v["gap_lo_hex"].is_string());
+        assert_eq!(v["gap_merkle_path_hex"].as_array().unwrap().len(), LAB_DIR_DEPTH);
         assert_eq!(v["compile_cached"], true);
         assert_eq!(v["compile_ms"], 0.0);
 

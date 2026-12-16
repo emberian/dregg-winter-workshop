@@ -25,7 +25,7 @@ try {
   for(const width of [1366,375]){
     const page=await browser.newPage({viewport:{width,height:910},offline:!!file});
     page.setDefaultTimeout(6500);
-    const errors=[], calls=[];
+    const errors=[], calls=[], transactions=[];
     page.on("pageerror",e=>errors.push(e.message));
     let pinOK=true,net=true,worker=true;
     await page.route("**/*",r=>{
@@ -39,8 +39,13 @@ try {
       if(u.origin==="https://api.devnet.solana.com" && req.method()==="POST"){
         const {method,params}=req.postDataJSON();
         if(!net)return r.abort();
-        if(method==="getSignaturesForAddress" && params[0]===pins.pool)
-          return ok({id:1,result:[{signature,slot:captured.transaction.slot,blockTime:captured.transaction.blockTime,err:null}]});
+        if(method==="getSignaturesForAddress" && params[0]===pins.pool) {
+          const row={signature,slot:captured.transaction.slot,blockTime:captured.transaction.blockTime,err:null};
+          const other={...row,signature:"9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY",
+            slot:row.slot+1};
+          return ok({id:1,result:params[1].limit===1000 ? [other,row] : [row]});
+        }
+        if(method==="getTransaction")transactions.push(params[0]);
         if(method==="getTransaction"&&params[0]===signature)return ok({id:1,result:captured.transaction});
       }
       if(req.method()==="GET"&&u.pathname==="/v1/status")return ok({...captured.status,
@@ -71,6 +76,15 @@ try {
       await root.getByText("No matching transactions.").waitFor();
       await root.getByRole("searchbox").fill(signature.slice(0,10));
       await root.getByText("Inspect proof").waitFor();
+      // An unknown base58 value must never enter a direct RPC query.
+      const seen=transactions.length;
+      await page.evaluate(()=>{location.hash="activity/"+"x".repeat(88)});
+      await root.getByText(/Requested transaction missing/).waitFor();
+      assert.equal(transactions.length,seen);
+      await page.evaluate(sig=>{location.hash="activity/"+sig},signature);
+      await root.getByText("Inspect proof").waitFor();
+      assert.equal(transactions.length,seen+1);
+      assert.equal(await root.locator("[data-sig][aria-pressed=true]").getAttribute("data-sig"),signature);
       net=false;
       await root.getByText("Refresh",{exact:true}).click();
       await root.getByText(/Devnet history unavailable/).waitFor();

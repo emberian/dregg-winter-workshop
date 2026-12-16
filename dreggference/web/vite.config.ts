@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import solid from "vite-plugin-solid";
 
 // Cross-origin isolation: `SharedArrayBuffer`, and with it the threaded prover, exists only in a
 // page served with both headers. Production sets the same pair at the edge.
@@ -8,7 +9,7 @@ const crossOriginIsolation = {
 };
 
 export default defineConfig({
-  plugins: [{
+  plugins: [solid({ hot: false }), {
     name: "pin-vault-modules",
     apply: "build",
     async load(id) {

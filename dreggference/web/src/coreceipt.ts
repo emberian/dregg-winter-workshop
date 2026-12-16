@@ -101,6 +101,7 @@ export function poolInfo(p: Account, active?: Deployment) {
     address: active?.address ?? POOL,
     verifier: active ? CURRENT_VERIFIER : VERIFIER,
     fundingKey: hex(b.slice(104, 136)),
+    paywordKey: hex(b.slice(168, 200)),
     transferKey: hex(b.slice(200, 232)),
     id: b.slice(8, 40),
     scope: keccak_256(cat(text("DRGPOOL5/SCOPE/v1"), base58(PROGRAM), b.slice(40, 72), b.slice(8, 40))),
@@ -111,7 +112,8 @@ export function poolInfo(p: Account, active?: Deployment) {
     slot: p.context.slot,
   };
 }
-export function pathRoot(cm: string, index: number, path: Step[]) {
+export function pathTrace(cm: string, index: number, path: Step[]) {
+  const trace: string[] = [];
   check(
     path.length === 12 && Number.isInteger(index) && index >= 0 && index < 4 ** 12,
     "Wrong Pool5 path size",
@@ -125,25 +127,33 @@ export function pathRoot(cm: string, index: number, path: Step[]) {
       "Invalid commitment",
     );
     cm = hex(turboshake256(cat(text("DRGPQN1"), ...group.map((s) => hexToBytes(s))), { D: 31, dkLen: 32 }));
+    trace.push(cm);
     index = Math.floor(index / 4);
   }
-  return cm;
+  return trace;
+}
+export function pathRoot(cm: string, index: number, path: Step[]) {
+  return pathTrace(cm,index,path).at(-1)!;
 }
 
 // Mirrors coreceipt_flash.rs::CoReceiptFillPublic::public_io, including wire indices.
-function statement(words: Uint8Array) {
+export function indexedStatement(words: Uint8Array) {
   const count = words.length / 8;
-  check(count === 50 || count === 37 || count === 42, "Expected a Pool5 statement");
+  check(count === 50 || count === 37 || count === 42 || count === 26, "Expected a Pool5 statement");
   const io = new Uint8Array(2 + 10 * count);
   io[0] = count;
   for (let i = 0; i < count; i++) {
     io[2 + 10 * i] = i;
     io.set(words.slice(8 * i, 8 * i + 8), 4 + 10 * i);
   }
-  return hex(keccak_256(cat(Uint8Array.of(1, 0), keccak_256(io))));
+  return io;
 }
 
-function checkedReceipt(log: string, vk: string, pool: ReturnType<typeof poolInfo>) {
+export function statement(words: Uint8Array) {
+  return hex(keccak_256(cat(Uint8Array.of(1, 0), keccak_256(indexedStatement(words)))));
+}
+
+export function checkedReceipt(log: string, vk: string, pool: ReturnType<typeof poolInfo>) {
     const prefix = "Program return: " + pool.verifier + " ";
     const receipt = base64(log.slice(prefix.length));
     const tier = receipt[74];
@@ -210,6 +220,7 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
   const receipt = checkedReceipt(logs.at(-1)!, pool.vk, pool);
   const tier = receipt[74]!;
   let fundingRoot: string | undefined;
+  let fundingStatement: { stage: string; words: Uint8Array; receipt: string } | undefined;
   if (funding) {
     const bytes = base58(funding.data);
     const fundingClose = meta.innerInstructions.find(x => x.index === at - 1)
@@ -221,9 +232,10 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
       hex(base58(fundingClose.data)) === "07" && meta.postBalances[funding.accounts[1]!] === 0,
       "Expected a shielded spend with its own verifier close");
     const fundingReceipt = checkedReceipt(logs[0]!, pool.fundingKey, pool);
-    fundingRoot = statement(cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233),
-      fundingBinding(active, base58(solver))));
+    const words = cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233), fundingBinding(active, base58(solver)));
+    fundingRoot = statement(words);
     check(hex(fundingReceipt.slice(40, 72)) === fundingRoot, "Incorrect funding statement");
+    fundingStatement = { stage: account(funding, 1), words, receipt: hex(fundingReceipt) };
   }
   const b = base58(begin.data),
     settle = base58(end.data);
@@ -279,27 +291,26 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
       base58(solver),
     ),
   );
-  const rootFor = (amount: bigint) =>
-    statement(
-      cat(
-        b.slice(1, 33),
-        pool.scope,
-        b.slice(33, 65),
-        app,
-        b.slice(65, 97),
-        word(0n),
-        b.slice(345, 361),
-        b.slice(401, 433),
-        word(0n),
-        b.slice(97, 129),
-        word(minimum),
-        word(amount),
-        b.slice(185, 217),
-        b.slice(369, 401),
-        b.slice(433, 465),
-        binding,
-      ),
+  const wordsFor = (amount: bigint) =>
+    cat(
+      b.slice(1, 33),
+      pool.scope,
+      b.slice(33, 65),
+      app,
+      b.slice(65, 97),
+      word(0n),
+      b.slice(345, 361),
+      b.slice(401, 433),
+      word(0n),
+      b.slice(97, 129),
+      word(minimum),
+      word(amount),
+      b.slice(185, 217),
+      b.slice(369, 401),
+      b.slice(433, 465),
+      binding,
     );
+  const rootFor = (amount: bigint) => statement(wordsFor(amount));
   const expected = hex(receipt.slice(40, 72));
   check(sold >= u(177) || sold === u(345), "Partial fill below minimum lot");
   check(rootFor(buy) === expected, "Public statement differs from verifier receipt");
@@ -357,7 +368,20 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
   const marker = account(begin, 4);
   const markerIndex = begin.accounts[4]!;
   const released = balance(begin.accounts[1]!, false);
-  const retained = balance(markerIndex, true) - balance(markerIndex, false);
+  // OP98 creates two markers before OP99 consumes the order.
+  const fundingMarkers = funding && fundingStatement ? [0, 1].map(i => {
+    const index = funding.accounts[4 + i]!;
+    return {
+      nf: hex(fundingStatement.words.slice(64 + 32*i, 96 + 32*i)),
+      marker: keys[index]!,
+      retained: balance(index, true) - balance(index, false),
+    };
+  }) : [];
+  const orderRetained = balance(markerIndex, true) - balance(markerIndex, false);
+  check(orderRetained >= 0 && fundingMarkers.every(m => m.marker && m.retained >= 0) &&
+    new Set([marker, ...fundingMarkers.map(m => m.marker)]).size === 1 + fundingMarkers.length,
+    "Invalid nullifier balances");
+  const retained = fundingMarkers.reduce((total, m) => total + m.retained, orderRetained);
   check(marker && new Set([solver, stage, marker, account(begin, 5)]).size === 4 &&
     released > 0 && retained >= 0 && Number.isSafeInteger(meta.fee) && meta.fee >= 0,
     "Inconsistent settlement balances");
@@ -370,6 +394,10 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
     sold,
     expected,
     fundingRoot,
+    funding: fundingStatement,
+    fundingMarkers,
+    fundingReleased: funding ? balance(funding.accounts[1]!, false) : 0,
+    words: wordsFor(buy),
     rootFor,
     proceeds: hex(b.slice(369, 401)),
     nf: hex(b.slice(33, 65)),
@@ -418,10 +446,11 @@ export function inspectTransfer(tx: Tx, p: Account, sig: string, active: Deploym
   const shake = (...parts: Uint8Array[]) => turboshake256(cat(...parts), { D: 31, dkLen: 32 });
   const route = shake(text("DRGJS5/ROUTE/v1"), base58(key(6)), base58(key(0)), pool.scope);
   const binding = shake(text("DRGJS5/BIND/v1"), route, b.slice(201,209), b.slice(193,201), b.slice(273,305));
+  const words = cat(b.slice(1,33),pool.scope,b.slice(33,209),binding,b.slice(209,273));
   const rootForEdit = (changed: boolean) => {
-    const words = cat(b.slice(1,33),pool.scope,b.slice(33,209),binding,b.slice(209,273));
-    if (changed) words[128] = words[128]! ^ 1;
-    return statement(words);
+    const trial = words.slice();
+    if (changed) trial[128] = trial[128]! ^ 1;
+    return statement(trial);
   };
   const expected = hex(receipt.slice(40,72));
   check(rootForEdit(false) === expected, "Transfer statement differs from the verifier receipt");
@@ -443,7 +472,7 @@ export function inspectTransfer(tx: Tx, p: Account, sig: string, active: Deploym
   const retained = amount(4,true) - amount(4) + amount(5,true) - amount(5);
   check(amount(1) > 0 && retained >= 0, "Unexpected transfer stage or marker balance");
   return {
-    pool, stage, expected, rootForEdit, first,
+    pool, stage, expected, rootForEdit, first, words,
     nf: hex(b.slice(33,65)), nf1: hex(b.slice(65,97)),
     outputs: [hex(b.slice(97,129)),hex(b.slice(129,161))] as const,
     withdrawal: new DataView(b.buffer).getBigUint64(193,true),

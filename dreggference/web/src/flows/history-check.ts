@@ -17,6 +17,7 @@ const hash = (...parts: Uint8Array[]) => turboshake256(concatBytes(...parts), { 
 // dsig-binfield::merkle::bin_canopy_root. The registered PCS trees have
 // heights 19 and 15. Each canopy supplies 256 digests eight levels down.
 function canopyRoot(tree: number, height: number, nodes: Uint8Array) {
+  const levels = [nodes];
   for (let level = height - 7; level <= height; level++) {
     const parents = new Uint8Array(nodes.length / 2);
     for (let pos = 0; pos < nodes.length; pos += 96) {
@@ -24,11 +25,12 @@ function canopyRoot(tree: number, height: number, nodes: Uint8Array) {
       parents.set(turboshake256(input, { D: 0x1b, dkLen: 48 }), pos / 2);
     }
     nodes = parents;
+    levels.push(nodes);
   }
-  return bytesToHex(nodes);
+  return { root: bytesToHex(nodes), levels };
 }
 
-function inspect(frame: Uint8Array) {
+function inspectFrame(frame: Uint8Array) {
   // EndpointIvc::unframe and the SSP1 StepStmt wire layout.
   const view = new DataView(frame.buffer, frame.byteOffset, frame.length);
   const count = (at: number) => Number(view.getBigUint64(at, true));
@@ -52,20 +54,45 @@ function inspect(frame: Uint8Array) {
   }
   if (count(cursor) !== 1) throw Error("Missing second tree root");
   const roots = [hex(168, 48), hex(cursor + 8, 48)];
+  const layout = [
+    { start: 0, end: 8, label: "Proof length", detail: count(0) + " bytes · little endian" },
+    { start: 8, end: 16, label: "Format", detail: "SSP1" },
+    { start: 16, end: 66, label: "Key digest", detail: key },
+    { start: 66, end: 98, label: "Genesis", detail: hex(66, 32) },
+    { start: 98, end: 130, label: "Final commitment", detail: hex(98, 32) },
+    { start: 130, end: 152, label: "Block and slots", detail: "Block index 7 · 512 physical slots · six padding bytes" },
+  ];
+  // dsig-sheetpan/src/step.rs · SheetpanStepProof::to_bytes
   cursor = 152;
-  for (let part = 0; part < 5; part++) cursor += 8 + count(cursor);
+  for (const label of ["Slab opening", "SIMD batch", "Keccak GKR", "Canopy proof", "Unified proof"]) {
+    const length = count(cursor);
+    const end = cursor + 8 + length;
+    layout.push({ start: cursor, end, label, detail: "Eight-byte length and " + length + " payload bytes" });
+    cursor = end;
+  }
+  const canopies = [];
   for (const [tree, height] of [19, 15].entries()) {
     if (count(cursor) !== 256) throw Error("Missing Merkle canopy");
     const nodes = frame.subarray(cursor + 8, cursor + 8 + 256 * 48);
-    if (canopyRoot(tree, height, nodes) !== roots[tree]) throw Error("Merkle canopy mismatch");
+    const canopy = canopyRoot(tree, height, nodes);
+    if (canopy.root !== roots[tree]) throw Error("Merkle canopy mismatch");
+    canopies.push({ ...canopy, height, offset: cursor + 8 });
+    layout.push({ start: cursor, end: cursor + 8 + nodes.length, label: "Merkle canopy " + tree,
+      detail: "256 digests · root " + roots[tree] });
     cursor += 8 + nodes.length;
   }
   if (cursor !== count(0) + 8 || bytesToHex(sha256(frame)) !== frameHash)
     throw Error("This frame differs from the archived run");
-  return { genesis: hex(66, 32), tip: hex(98, 32), size: count(0) };
+  layout.push({ start: cursor, end: frame.length, label: "Padding", detail: "Zero bytes up to frame capacity" });
+  return { genesis: hex(66, 32), tip: hex(98, 32), size: count(0), frameHash, key, roots, layout, canopies };
 }
 
-type Change = "original" | "swap" | "add";
+type Change = "original" | "swap";
+export type PaymentStep = {
+  a: number; b: number; payer: number; received: number; fees: number;
+  input: string; command: Uint8Array; account: Uint8Array; history: Uint8Array; output: string;
+};
+
 function replay(book: Uint8Array, change: Change) {
   // Public fixture in journal.rs::induction::block. These amounts are
   // bounded by 28, so every debit fits in the pinned initial balance.
@@ -74,7 +101,6 @@ function replay(book: Uint8Array, change: Change) {
     b: i % 3 === 1 ? 23 : 0,
   }));
   if (change === "swap") [calls[0], calls[1]] = [calls[1]!, calls[0]!];
-  if (change === "add") calls[0]!.a++;
   let payer = 1_000_000,
     received = 0,
     fees = 0;
@@ -93,23 +119,31 @@ function replay(book: Uint8Array, change: Change) {
     Uint8Array.of(31),
     u64le(12),
   );
-  let history = turboshake256(registration, { D: 0x2e, dkLen: 32 });
-  let endpoint = hash(account(), history);
+  const initialHistory = turboshake256(registration, { D: 0x2e, dkLen: 32 });
+  const initialAccount = account();
+  let history = initialHistory;
+  let endpoint = hash(initialAccount, history);
   const genesis = bytesToHex(endpoint);
   const blocks = [];
+  const steps: PaymentStep[] = [];
   for (const [i, { a, b }] of calls.entries()) {
     // EndpointIvc::extend binds entry, arguments and fuel to the prior
     // frontier. PaymentBook.lean charges one unit per actual transfer.
-    history = hash(endpoint, words(b ? 1 : 0, a, b, 2));
+    const input = bytesToHex(endpoint);
+    const command = words(b ? 1 : 0, a, b, 2);
+    history = hash(endpoint, command);
     for (const amount of b ? [a, b] : [a]) {
       payer -= amount + 1;
       received += amount;
       fees++;
     }
-    endpoint = hash(account(), history);
+    const root = account();
+    endpoint = hash(root, history);
+    steps.push({ a, b, payer, received, fees, input, command, account: root, history, output: bytesToHex(endpoint) });
     if (i % 4 === 3) blocks.push({ payer, received, fees });
   }
-  return { genesis, tip: bytesToHex(endpoint), blocks, payer, received, fees, calls };
+  return { genesis, tip: bytesToHex(endpoint), frontier: concatBytes(steps.at(-1)!.account, history), blocks, payer, received, fees, calls,
+    registration, initialAccount, initialHistory, steps };
 }
 
 async function load(url: string) {
@@ -118,10 +152,23 @@ async function load(url: string) {
   return new Uint8Array(await response.arrayBuffer());
 }
 
+export async function paymentHistory() {
+  const [book, frame] = await Promise.all([load(bookUrl), load(frameUrl)]);
+  const statement = inspectFrame(frame);
+  const check = (change: Change) => {
+    const result = replay(book, change);
+    const match = result.tip === statement.tip;
+    if (result.genesis !== statement.genesis || (change === "original" && !match))
+      throw Error("The payment book or replay disagrees with the archived statement");
+    return { ...result, match };
+  };
+  return { book, frame, statement, check };
+}
+
 export function mountHistoryCheck(root: HTMLElement): void {
   root.innerHTML = `<h3>Payment history</h3>
     <p>The first call pays 17 units. The second pays 20 and 23. Their order contributes to the final commitment.</p>
-    <div><button disabled>Replay 32 calls</button><button disabled>Swap calls 1 and 2</button><button disabled>Add 1 to call 1</button></div>
+    <div><button disabled>Replay 32 calls</button><button disabled>Swap calls 1 and 2</button></div>
     <output aria-live="polite">Reading the payment book and final frame…</output>
     <small>This browser checks the public statement, frame fingerprint and two Merkle roots. It does not verify the recursive proof.</small>
     <details hidden><summary>Inspect the eight handoffs</summary>
@@ -136,22 +183,17 @@ export function mountHistoryCheck(root: HTMLElement): void {
   const rows = details.querySelectorAll("p");
   const codes = details.querySelectorAll("code");
   details.querySelector("a")!.href = frameUrl;
-  void Promise.all([load(bookUrl), load(frameUrl)])
-    .then(([book, frame]) => {
-      const statement = inspect(frame);
+  void paymentHistory()
+    .then(({ statement, check }) => {
       function run(change: Change) {
-        const result = replay(book, change);
-        const match = result.tip === statement.tip;
-        if (result.genesis !== statement.genesis || (change === "original" && !match))
-          throw Error("The payment book or replay disagrees with the archived statement");
+        const result = check(change);
+        const { match } = result;
         const totals = `Payer ${number(result.payer)} · Recipient ${result.received} · Fees ${result.fees}`;
-        output.dataset.status = match ? "ok" : "refused";
+        output.dataset.status = match ? "ok" : "comparison";
         output.textContent =
           (match
             ? `Both endpoints match the ${number(statement.size)}-byte proof’s statement. `
-            : change === "swap"
-              ? "Same balances, different history. The final commitment changed. "
-              : "The recipient gained one extra unit. The final commitment changed. ") + totals;
+            : "Same balances, different history. The final commitment changed. ") + totals;
         function handoff() {
           const i = slider.valueAsNumber;
           const step = result.blocks[i - 1]!;
@@ -168,7 +210,7 @@ export function mountHistoryCheck(root: HTMLElement): void {
         details.hidden = false;
       }
       run("original");
-      const choices = ["original", "swap", "add"] as const;
+      const choices = ["original", "swap"] as const;
       root.querySelectorAll("button").forEach((button, index) => {
         button.disabled = false;
         button.onclick = () => run(choices[index]!);

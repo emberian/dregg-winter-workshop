@@ -1,6 +1,10 @@
 <div class="split heading">
   <h1>Transaction inspector</h1>
-  <div id="notice" role="status">Reading transaction…</div>
+  <div class="controls">
+    <div id="notice" role="status">Reading transaction…</div>
+    <button id="open-json" type="button">Open proof JSON</button>
+    <input id="evidence-file" type="file" accept=".json,application/json" hidden />
+  </div>
 </div>
 <form aria-label="Inspect a Solana transaction">
   <label class="lookup">
@@ -13,6 +17,8 @@
     <span>Archive</span>
     <button type="button" id="transfer-example">Private send</button>
     <button type="button" id="swap-example">Swap</button>
+    <button type="button" id="funded-example">Funded swap</button>
+    <button type="button" id="payword-example">PayWord</button>
   </div>
 </form>
 <article hidden>
@@ -22,10 +28,13 @@
       <div class="controls">
         <a id="tx" target="_blank" rel="noreferrer"></a>
         <button id="rpc" class="link">Refresh RPC</button>
-        <a id="download" download>Evidence ↓</a>
+        <span id="open-image" hidden></span>
+        <button id="recover" hidden>Recover proof bytes</button>
+        <a id="download" download>Proof JSON ↓</a>
       </div>
     </div>
     <p id="terms"></p>
+    <p id="availability" role="status"></p>
 
     <div class="flow" aria-label="Public inputs and outputs">
       <div id="nf" class="ends"></div>
@@ -50,14 +59,15 @@
     </div>
     <div class="checks">
       <span id="exchange"></span>
-      <span><span id="leaf"></span> · <span id="path"></span></span>
+      <span><span id="leaf"></span> · <span id="path"></span><span id="path-links"></span></span>
     </div>
   </section>
 
+  <div id="proofs" role="group" aria-label="Verifier stage" hidden></div>
   <section class="analysis">
     <div class="receipt">
       <div class="split">
-        <h2>Verifier receipt</h2>
+        <h2 id="receipt-title">Verifier receipt</h2>
         <code>80 B · PQVERF02</code>
       </div>
       <div id="bytes" role="group" aria-label="Receipt fields and hexadecimal values"></div>
@@ -66,15 +76,19 @@
     <div class="verification">
       <div class="statement">
         <div class="split">
-          <h2>Public statement</h2>
+          <h2 id="statement-title">Public statement</h2>
           <code id="words"></code>
         </div>
         <p id="match" aria-live="polite"></p>
         <small>Computed root</small>
         <code id="digest"></code>
-        <div id="tweak" class="controls">
-          <button id="minus"></button><button id="reset">Restore</button><output id="amount"></output>
-        </div>
+        <details id="word-editor">
+          <summary>Inspect public inputs</summary>
+          <label>Field and word index<select id="word-index"></select></label>
+          <p id="word-meaning"></p>
+          <code id="word-bytes"></code>
+          <button id="word-location" hidden></button>
+        </details>
       </div>
       <div id="verify" hidden>
         <div class="split">
@@ -87,7 +101,8 @@
         <p id="verdict" role="status"></p>
         <div class="controls">
           <button class="primary" id="run">Verify proof</button>
-          <button id="flip" title="Run the verifier on a copy with one bit changed">Verify one-bit edit</button>
+          <span id="proof-object" hidden></span>
+          <span id="key-object" hidden></span>
         </div>
       </div>
     </div>
@@ -95,7 +110,7 @@
 
   <section id="journey">
     <div class="split">
-      <h2>Proof staging</h2>
+      <h2 id="stage-title">Proof staging</h2>
       <code id="span"></code>
     </div>
     <p id="resources"></p>
@@ -130,8 +145,9 @@
         <small id="capital-unit"></small><strong id="retained"></strong>
         <a id="marker" target="_blank" rel="noreferrer"></a>
         <a id="marker2" target="_blank" rel="noreferrer" hidden>Second marker ↗</a>
+        <a id="marker3" target="_blank" rel="noreferrer" hidden>Third marker ↗</a>
       </div>
-      <div><small>Released at close</small><strong id="released"></strong>Proof staging account</div>
+      <div><small>Released at close</small><strong id="released"></strong><span id="released-scope"></span></div>
       <div><small>Network fees</small><strong id="fees"></strong><span id="feeScope"></span></div>
     </div>
     <p id="marker-description"></p>

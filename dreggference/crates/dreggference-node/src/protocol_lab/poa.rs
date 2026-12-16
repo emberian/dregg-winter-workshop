@@ -225,6 +225,8 @@ struct Turn {
     keeper_beacon: [u8; 32],
     derived_seed: Digest50,
     receipt_digest: [u8; 32],
+    receipt_body: WorkerStreamReceiptBody,
+    receipt_attestation: PqAttestation,
     build_ms: f64,
     step_ms: f64,
 }
@@ -409,6 +411,8 @@ impl Lab {
             keeper_beacon,
             derived_seed,
             receipt_digest,
+            receipt_body: body,
+            receipt_attestation: attestation,
             build_ms,
             step_ms,
         })
@@ -832,6 +836,11 @@ fn seal_and_step(
     out.put("beacon_slot", json!(turn.beacon_slot));
     out.put("derived_seed_hex", json!(hex(&turn.derived_seed)));
     out.put("receipt_digest_hex", json!(hex(&turn.receipt_digest)));
+    out.put("worker_receipt", json!({
+        "body_hex": hex(&turn.receipt_body.encode()),
+        "mldsa44_pk_hex": hex(&turn.receipt_attestation.pk),
+        "mldsa44_signature_hex": hex(&turn.receipt_attestation.signature),
+    }));
     out.put("floor_holds", json!(floor_holds));
     out.put("build_ms", json!(turn.build_ms));
     out.put("step_ms", json!(turn.step_ms));

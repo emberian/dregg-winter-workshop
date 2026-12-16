@@ -15,9 +15,9 @@
   max-width: 100%;
   min-height: 36px;
   padding: 7px 11px;
-  border: 1px solid #ccd3d6;
+  border: 1px solid var(--control-border);
   border-radius: 5px;
-  background: white;
+  background: var(--panel);
   font: 14px/1.4 var(--sans);
 }
 .df-protocol select { padding-right: 24px; text-overflow: ellipsis }
@@ -57,7 +57,7 @@
 .pr-list, .pr-tools, .pr-evidence {
   border: 1px solid var(--rule);
   border-radius: 7px;
-  background: #fff;
+  background: var(--panel);
 }
 .pr-list table { width: 100%; border-spacing: 0; table-layout: fixed }
 .pr-list :is(th, td) { padding: 11px 0 11px var(--pr-pad); text-align: left }
@@ -65,7 +65,7 @@
   font-size: 12px;
   color: var(--muted);
   font-weight: 550;
-  background: #fbfbfa;
+  background: light-dark(#fbfbfa, var(--soft));
 }
 .pr-list thead th:first-child { width: 23%; border-top-left-radius: 7px }
 .pr-list thead th:nth-child(2) { width: 21% }
@@ -77,7 +77,7 @@
 .pr-list th span { display: block; font-size: 13px; color: var(--muted); font-weight: 400 }
 .pr-list td:last-child { color: var(--muted); padding: 0; text-align: center }
 .pr-list td:last-child svg { vertical-align: middle }
-.pr-list :is(tr:hover, tr:focus-within, summary:hover) { background: #f5f7ff }
+.pr-list :is(tr:hover, tr:focus-within, summary:hover) { background: var(--selected) }
 .pr-list tr:is(:hover, :focus-within) :is(a, svg) { color: var(--blue) }
 .pr-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px }
 .pr-metrics dt { font-size: 12px }
@@ -151,7 +151,7 @@
 .pr-split .groups, .pr-split .groups div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
 .pr-split .groups { grid-column: 1/-1; font-size: 13px }
 .pr-split .groups div { flex: 1; gap: 2px }
-.pr-split .groups i { display: inline-block; height: 7px; width: 7px; background: #aab4bd; flex: 1 }
+.pr-split .groups i { display: inline-block; height: 7px; width: 7px; background: light-dark(#aab4bd, #697786); flex: 1 }
 .pr-split .groups .earn { background: var(--blue) }
 
 /* Local verification, accounting and recovery share controls and status styles. */
@@ -189,23 +189,23 @@
 .pr-check [data-evm-relay] input { width: 26ch }
 .pr-check button { margin: 6px 5px 6px 0; vertical-align: bottom }
 .pr-check button:is(.primary, [data-next], [data-record]), .pr-check > div > button:first-child, .pr-check > button:first-of-type {
-  background: var(--blue);
+  background: var(--action);
   color: white;
-  border-color: var(--blue);
+  border-color: var(--action);
 }
 .pr-check button:is(.primary, [data-next], [data-record]):not(:disabled):hover,
 .pr-check > div > button:first-child:not(:disabled):hover,
-.pr-check > button:first-of-type:not(:disabled):hover { background: #1838a4; color: white; border-color: #1838a4 }
+.pr-check > button:first-of-type:not(:disabled):hover { background: var(--action-hover); color: white; border-color: var(--action-hover) }
 .pr-check output, .pr-check [data-result] {
   display: block;
   border-left: 2px solid var(--blue);
-  background: #f2f5ff;
+  background: var(--selected);
   padding: 12px 14px;
   margin-block: 12px;
   font-variant-numeric: tabular-nums;
 }
-.pr-check :is([data-status=ok], [data-match=true]) { color: #125e48; background: #edf7f2; border-color: #258462 }
-.pr-check :is([data-status=error], [data-match=false], [data-status=refused]) { color: #893824; background: #fcf3ed; border-color: #b8522b }
+.pr-check :is([data-status=ok], [data-match=true]) { color: var(--positive); background: light-dark(#edf7f2, #19332d); border-color: light-dark(#258462, var(--positive)) }
+.pr-check :is([data-status=error], [data-match=false], [data-status=refused]) { color: var(--negative); background: light-dark(#fcf3ed, #392523); border-color: light-dark(#b8522b, var(--negative)) }
 .pr-check small { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 }
 .pr-check small:last-child { margin-bottom: 0 }
 .pr-check details { border-top: 1px solid var(--rule) }
@@ -215,7 +215,7 @@
 .pr-check details[open] > summary::before { content: "−" }
 .pr-check details:last-child:not([open]) summary { padding-bottom: 0 }
 .pr-check a { display: block; width: fit-content; margin-block: 8px; font-size: 13px }
-.pr-check :is(pre, code) { display: block; background: #f4f5f6; font: 12px/1.5 var(--mono); padding: 10px; white-space: pre-wrap; margin: 6px 0 12px }
+.pr-check :is(pre, code) { display: block; background: var(--soft); font: 12px/1.5 var(--mono); padding: 10px; white-space: pre-wrap; margin: 6px 0 12px }
 .pr-check .rows ol { columns: 2; font: 12px/1.8 var(--mono); padding-left: 26px }
 .pr-check [data-journey] p { font-size: 13px; font-variant-numeric: tabular-nums }
 .pr-check [data-journey] p:last-of-type { border-block: 1px solid var(--rule); padding-block: 10px; color: var(--ink) }

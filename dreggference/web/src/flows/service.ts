@@ -3,6 +3,7 @@ import {
   leaseTokens, offerCurrent, orderLimit, serviceSite as site, tokenPrice, watchWorker, type WorkerReport,
 } from "../inference-offer";
 import pins from "./service-pins.json";
+import type { mountBuyer } from "../buyer/console";
 
 const repository = "https://github.com/emberian/dregg-winter-workshop";
 const guide = repository + "/blob/main/docs/notes/buy-confidential.md";
@@ -133,6 +134,7 @@ function terms() {
 }
 
 export function mountService(root: HTMLElement) {
+  const live = !("DREGG_FILES" in window) && location.origin === site;
   root.classList.add("compute");
   root.innerHTML = `
     <div class="cp-head">
@@ -145,11 +147,12 @@ export function mountService(root: HTMLElement) {
       </div>
     </div>
     <div class="cp-grid">
-      <section class="cp-panel cp-buyer" aria-label="Native buyer">
-        <div class="cp-tabs" role="group" aria-label="Buyer commands">
-          <button type="button" data-tab="purchase" aria-pressed="true">New purchase</button>
-          <button type="button" data-tab="setup" aria-pressed="false">Build buyer</button>
-          <button type="button" data-tab="recovery" aria-pressed="false">Recovery</button>
+      <section class="cp-panel cp-buyer" aria-label="Buyer">
+        <div class="cp-tabs" role="group" aria-label="Buyer options">
+          ${live ? '<button type="button" data-tab="browser" aria-pressed="true">Browser</button>' : ""}
+          <button type="button" data-tab="purchase" aria-pressed="${!live}">Terminal</button>
+          <button type="button" data-tab="setup" aria-pressed="false">Install CLI</button>
+          <button type="button" data-tab="recovery" aria-pressed="false">CLI recovery</button>
         </div>
         <div class="cp-body">
           <div class="cp-config">
@@ -184,6 +187,7 @@ export function mountService(root: HTMLElement) {
           ${recovery()}
           ${setup()}
           <div class="cp-links">${link(guide, "Native buyer guide")}${link(repository + "/blob/main/scripts/buy-confidential", "Launcher source")}</div>
+          ${live ? '<div data-view="browser"><p role="status">Opening buyer…</p></div>' : ""}
         </div>
       </section>
       <div class="cp-sidebar">
@@ -212,6 +216,7 @@ export function mountService(root: HTMLElement) {
   let watcher: ReturnType<typeof watchWorker> | undefined;
   let feedback: number | undefined;
   let disposed = false;
+  let buyer: ReturnType<typeof mountBuyer> | undefined;
 
   function update() {
     const count = tokens.valueAsNumber;
@@ -248,6 +253,7 @@ export function mountService(root: HTMLElement) {
     get("[data-public-cap]").textContent = validCount ? total + " Devnet lamports" : "";
     get("[data-groups]").textContent = validCount ? count * pins.ticks_per_token + " groups" : "—";
     get("[data-output]").textContent = validCount ? "1 local + " + count + " paid" : "—";
+    buyer?.update(validCount ? count : 0, offer, get("[data-wait]").textContent ?? "");
     // Only a single, validated leaf under $JOB can enter the command.
     const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(dir.value) && !/^(venv|sketches)$/i.test(dir.value);
     dir.setAttribute("aria-invalid", String(!valid));
@@ -323,6 +329,7 @@ export function mountService(root: HTMLElement) {
       for (const view of root.querySelectorAll<HTMLElement>("[data-view]"))
         view.hidden = tab.dataset.tab !== view.dataset.view;
       get(".cp-config").hidden = tab.dataset.tab === "setup";
+      get(".cp-controls").hidden = get(".cp-links").hidden = tab.dataset.tab === "browser";
       if (offer) current();
     };
   }
@@ -355,15 +362,31 @@ export function mountService(root: HTMLElement) {
     get("[data-export-note]").hidden = false;
     window.setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   };
-  if ("DREGG_FILES" in window || location.origin !== site) {
+  if (!live) {
     render({ state: "reference", title: "Reference terms",
       detail: "Live worker checks and new reservations are available on fi-demo.dregg.pro." });
     refresh.outerHTML = link(site + "/#buy", "Open live service");
   } else {
+    get<HTMLButtonElement>('[data-tab="browser"]').click();
     watcher = watchWorker(new DreggFiApi(site), root, render, refresh);
+    root.addEventListener("resume", watcher.resume);
+    const panel = get('[data-view="browser"]');
+    if (!isSecureContext || !crossOriginIsolated || typeof WebAssembly.Memory === "undefined") {
+      panel.textContent = "The browser buyer requires HTTPS and cross-origin isolation. Open the live site directly or use the Terminal tab.";
+    } else {
+      void import("../buyer/console").then(({ mountBuyer }) => {
+        if (disposed) return;
+        buyer = mountBuyer(panel, tokens, weights);
+        update();
+      }).catch(() => {
+        if (!disposed) panel.textContent = "Browser buyer unavailable. Reload to retry or use the Terminal tab.";
+      });
+    }
   }
   return () => {
     disposed = true;
+    if(watcher) root.removeEventListener("resume", watcher.resume);
+    buyer?.dispose();
     watcher?.dispose();
     window.clearTimeout(feedback);
     root.replaceChildren();

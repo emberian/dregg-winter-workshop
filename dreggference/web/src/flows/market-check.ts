@@ -25,7 +25,7 @@ const untouched = change - 2n * cap;
 const earnedA = 2n * unit;
 const earnedB = 4n * unit;
 
-const checks: Record<string, Check> = {
+export const marketChecks: Record<string, Check> = {
   fill: {
     question: "Clearing price",
     terms: `The buyer reserved 2 × 125 = ${reserve} quote. One lot of 10 goods sold for ${sale}.`,
@@ -101,8 +101,8 @@ function amount(input: HTMLInputElement): bigint | undefined {
 
 export function mountMarketCheck(container: HTMLElement, run: string): void {
   container.replaceChildren();
-  if (!Object.hasOwn(checks, run)) return;
-  const check = checks[run]!;
+  if (!Object.hasOwn(marketChecks, run)) return;
+  const check = marketChecks[run]!;
   const form = document.createElement("form");
   form.addEventListener("submit", (event) => event.preventDefault());
   const title = document.createElement("h3");
