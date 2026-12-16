@@ -7,6 +7,8 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const recording = require("../../../docs/notes/fi-private-exchange.json");
 const { settlement, controls } = recording;
+const signed = require("../../../docs/notes/fi-private-exchange-signed.json");
+assert.notEqual(signed.afterRoot, settlement.afterRoot);
 const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
 let browser;
 try {
@@ -59,11 +61,22 @@ try {
       assert.equal(detail.split(settlement.afterRoot).length, 3);
       assert.equal(await bench.locator(".ex-check .ex-trace details").count(), 12);
     }
+    const local = bench.locator(".ex-signed");
+    await local.getByRole("button", { name: "Check signatures" }).click();
+    assert.match(await text(".ex-signed-check"), /both writer signatures fail/);
+    assert.deepEqual(await local.locator("tbody tr").allInnerTexts(), [
+      "Alice only\tValid\t0/1 valid\tRefused", "Bob only\tValid\t0/1 valid\tRefused",
+      "Wrong payment\tValid\t2/2 valid\tRolled back", "Both payments\tValid\t2/2 valid\tAccepted",
+    ]);
+    assert((await local.innerText()).includes(signed.rollback.error));
+    await local.locator("summary").click();
+    assert.deepEqual(await local.locator("dd").allInnerTexts(), ["25 A + 250 B", "100 A + 50 B", "125 A + 300 B"]);
+    assert((await local.innerText()).includes(signed.afterRoot));
     await layout();
     assert.deepEqual(errors, []);
     await page.close();
   }
-  console.log("Paired exchange · six recorded outcomes, four views and four output paths at desktop and phone widths");
+  console.log("Paired exchange · six recorded outcomes, four views and four output paths plus signed payment checks at desktop and phone widths");
 } finally {
   await browser?.close();
   await server.close();

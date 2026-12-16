@@ -1,8 +1,10 @@
-// An unsigned, local LiteSVM run. No wallet, network or transaction submission.
+// Two separate local LiteSVM captures. No wallet, network or transaction submission.
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { pathTrace, statement } from "./coreceipt";
-import { bytesToHex, concatBytes, hexToBytes, textBytes } from "./encoding";
+import { base58ToBytes, bytesToHex, concatBytes, hexToBytes, textBytes } from "./encoding";
 import styles from "./private-exchange.css?url";
+import signed from "../../../docs/notes/fi-private-exchange-signed.json";
 import report from "../../../docs/notes/fi-private-exchange.json";
 
 const { chain, legs, fixture, settlement: pair, controls } = report;
@@ -104,6 +106,104 @@ function meter(label: string, value: string) {
   return div("", el("dt", "", label), el("dd", "", value));
 }
 
+function saveRun(title: string, filename: string, data: object) {
+  const download = el("a", "ex-file", title + " ↓");
+  download.download = filename;
+  download.href = "data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify(data, null, 2));
+  return download;
+}
+
+// Check the captured Solana v1 layout only. Its mask 12 selects two 4-byte
+// budget fields after the public keys. The instruction headers precede data.
+function checkSigners(tx: typeof signed.authorization.pair, stages: number[], changed = false) {
+  const { messageHex, signers } = tx;
+  const bytes = hexToBytes(messageHex), count = stages.length;
+  const key = (index: number) => bytesToHex(bytes.slice(42 + index * 32, 74 + index * 32));
+  const headers = 42 + 32 * bytes[41]! + 8, start = headers + 4 * count;
+  const original = signed.authorization.pair.signers;
+  const expected = [original[0]!.key, ...stages.map(i => signed.legs[i]!.writer)];
+  if (bytes[0] !== 0x81 || bytes[1] !== count + 1 || bytes[40] !== count ||
+      new DataView(bytes.buffer).getUint32(4, true) !== 12 || bytes.length !== start + 315 * count ||
+      signers.length !== count + 1 || key(0) !== expected[0] || new Set(expected).size !== count + 1 ||
+      signers.some(({ key: k }, i) => key(i) !== k || !expected.includes(k)))
+    throw Error("Unexpected v1 message or writer set.");
+  stages.forEach((leg, i) => {
+    const h = headers + 4 * i, ix = start + 315 * i;
+    const { writer, wordsHex, memoHash } = signed.legs[leg]!;
+    const words = hexToBytes(wordsHex, 336);
+    const body = concatBytes(Uint8Array.of(103), words.slice(0, 32), words.slice(64, 240),
+      words.slice(272), hexToBytes(memoHash, 32), Uint8Array.of(0));
+    const data = bytes.slice(ix + 9, ix + 315);
+    const badPayment = changed && i === 1;
+    if (key(bytes[h]!) !== bytesToHex(base58ToBytes(chain.program)) || bytes[h + 1] !== 9 ||
+        bytes[h + 2] !== 50 || bytes[h + 3] !== 1 || key(bytes[ix]!) !== writer ||
+        data.some((b, j) => b !== body[j] && !(badPayment && j >= 97 && j < 129)) ||
+        (badPayment && bytesToHex(data) === bytesToHex(body)))
+      throw Error("The recorded JoinSplit does not match its payment.");
+    if (count === 1 && signers[1]!.signature !== original.find(s => s.key === writer)?.signature)
+      throw Error("The isolated payment used a different signature.");
+  });
+  return signers.map(s => ed25519.verify(hexToBytes(s.signature, 64), bytes, hexToBytes(s.key, 32), { zip215: false }));
+}
+
+function signedRun() {
+  const { authorization, rollback, recoveredBalances: balances, fixture } = signed;
+  if (signed.mode !== "signed-local" || signed.network || signed.coreSha256 !== chain.coreSha256 ||
+      signed.verifierSha256 !== chain.verifierSha256 || !rollback.poolUnchanged || !rollback.stagesUnchanged ||
+      !rollback.markersAbsent || !rollback.writersUnchanged || !fixture.recovered)
+    return muted("Signed recording inconsistent with the local rollback and recovery exercise.");
+  const table = el("table", "ex-signatures",
+    el("thead", "", el("tr", "", ...["Message", "Sponsor", "Writers", "LiteSVM"].map(label => el("th", "", label)))));
+  const rows = el("tbody");
+  table.append(rows);
+  const status = div("ex-signed-check");
+  status.setAttribute("role", "status");
+  const check = el("button", "", "Check signatures");
+  function verify() {
+    rows.replaceChildren();
+    try {
+      const cases = [
+        ["Alice only", checkSigners(authorization.split[0]!, [0]), "Refused"],
+        ["Bob only", checkSigners(authorization.split[1]!, [1]), "Refused"],
+        ["Wrong payment", checkSigners(authorization.changedPayment, [0, 1], true), "Rolled back"],
+        ["Both payments", checkSigners(authorization.pair, [0, 1]), "Accepted"],
+      ] as const;
+      for (const [label, [payer, ...writers], outcome] of cases) {
+        const valid = writers.filter(Boolean).length;
+        const cell = el("td", "", valid + "/" + writers.length + " valid");
+        cell.dataset.good = String(valid === writers.length);
+        rows.append(el("tr", "", el("td", "", label), el("td", "", payer ? "Valid" : "Invalid"), cell, el("td", "", outcome)));
+      }
+      const matches = cases.every(([, [payer, ...writers]], i) => payer && writers.every(ok => ok === (i >= 2)));
+      status.dataset.good = String(matches);
+      status.textContent = matches ? "Ed25519 · both writer signatures fail when reused alone." : "Signature checks disagree with the recording.";
+    } catch (error) {
+      status.dataset.good = "false";
+      status.textContent = error instanceof Error ? error.message : "Invalid signed recording";
+    }
+  }
+  check.onclick = verify;
+  verify();
+  const balancesText = (row: number[]) => row.map((v, i) => n(v) + " " + fixture.entries[i]!.asset).join(" + ");
+  const total = fixture.entries.map((_, j) => balances.reduce((sum, row) => sum + row[j]!, 0));
+  return div("ex-signed",
+    div("ex-row", el("h3", "", "Can the sponsor split a signed pair?"),
+      saveRun("Signed record", "fi-private-exchange-signed.json", signed)),
+    muted("Separate LiteSVM run · fresh test wallets and synthetic pool · signatures enabled · offline"),
+    el("p", "", "The sponsor signed each shorter message and reused the remaining writer’s signature from the pair. This browser checks the signatures. The last column shows what the local bank recorded."),
+    table, div("ex-row", status, check),
+    el("p", "", "All three signers also signed a pair with the wrong payment. Instruction " +
+      (rollback.failedInstruction + 1) + " failed (" + rollback.error + "). The bank rolled back the first payment, left both proof stages intact and charged the sponsor " +
+      n(signed.failedFeeLamports) + " lamports."),
+    el("details", "", el("summary", "", "What did the wallets recover?"),
+      div("ex-trace",
+        muted("The original pair then settled in that bank for " + n(signed.successFeeLamports) + " lamports. It closed " +
+          signed.closedStages + " proof stages and created " + signed.markers + " spent markers."),
+        el("dl", "ex-metrics", ...balances.map((row, i) => meter(labels[i]!, balancesText(row))), meter("Total", balancesText(total))),
+        muted("The reopened wallets scanned encrypted memos against the projected root. The bank reached that same root. An unrelated test wallet opened " + signed.unrelatedWalletOpenings + " notes."),
+        code(signed.afterRoot))));
+}
+
 export function buildExchange(): HTMLElement {
   const sheet = el("link");
   sheet.rel = "stylesheet";
@@ -154,7 +254,7 @@ export function buildExchange(): HTMLElement {
     }
   }
   role.onchange = perspective;
-  const cases = ["Atomic pair", "Alice only", "Bob only", "Wrong payment", "Wrong writer", "Replay"];
+  const cases = ["Both payments", "Alice only", "Bob only", "Wrong payment", "Wrong writer", "Replay"];
   const buttons = cases.map(name => el("button", "", name));
   const options = div("ex-options", ...buttons);
   options.setAttribute("aria-label", "Recorded transaction");
@@ -186,17 +286,15 @@ export function buildExchange(): HTMLElement {
     const title = el("b", "", single ? labels[index - 1] + "’s payment accepted alone" : "Both payments accepted together");
     title.dataset.good = "true";
     result.replaceChildren(title, el("p", "", single ?
-      "A writer can authorize their own payment separately. This trial used the original pool and required no payment in return." :
-      "Two JoinSplit instructions share one transaction. Both wallets must authorize the same pair with their own writer keys. A third signer pays the fee. Neither proof requires a return payment or sets a deadline."),
+      "The program accepts either payment on its own with separate authorization. A signature on the pair cannot authorize a single payment." :
+      "Both payments succeed or fail together in one transaction. Each wallet must control its writer key and authorize only the pair. The program also accepts separately authorized payments. Neither proof sets a deadline."),
       el("dl", "ex-metrics", meter("Settlement", n(tx.bytes) + " B"), meter("Compute units", n(tx.cu)),
         meter("Signers required", String(tx.signatures)), meter("Fee · lamports", n(tx.feeLamports))));
   }
   buttons.forEach((button, i) => { button.onclick = () => choose(i); });
   choose(0);
 
-  const download = el("a", "ex-file", "Save recording ↓");
-  download.download = "fi-private-exchange.json";
-  download.href = "data:application/json;charset=utf-8," + encodeURIComponent(JSON.stringify(report, null, 2));
+  const download = saveRun("Unsigned record", "fi-private-exchange.json", report);
   const separate = legs.map(l => l.standalone);
   const totals = pair.totals;
   const costs = el("details", "", el("summary", "", "Compare settlement and proof costs"),
@@ -218,5 +316,5 @@ export function buildExchange(): HTMLElement {
     div("ex-row", el("h2", "", "Paired exchange"), download),
     muted("Can Alice pay without getting Bob’s payment? Compare the pair with either payment alone, then switch views to see what each party learns."),
     muted("Unsigned LiteSVM recording · synthetic pool · signature checks disabled · no submission"),
-    face, options, result, costs, verifier());
+    face, options, result, costs, verifier(), signedRun());
 }

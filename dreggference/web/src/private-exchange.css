@@ -110,3 +110,14 @@
   .exchange .ex-options button {flex-basis:30%}
   .exchange .ex-metrics {display:grid;grid-template-columns:1fr 1fr}
 }
+.exchange .ex-signed {
+  display:grid;grid-template-columns:minmax(0,1fr);gap:9px;
+  padding-top:14px;border-top:3px double var(--control-border)
+}
+.exchange .ex-signatures {width:100%;border-collapse:collapse;text-align:left}
+.exchange .ex-signatures :is(th, td) {padding:7px;border-bottom:1px solid var(--rule)}
+.exchange .ex-signatures th {color:var(--muted);background:var(--soft)}
+.exchange .ex-signed-check {font:600 12px/1.5 var(--mono)}
+@container (max-width:440px) {
+  .exchange .ex-signatures :is(th, td) {padding:6px 3px;font-size:12px}
+}
