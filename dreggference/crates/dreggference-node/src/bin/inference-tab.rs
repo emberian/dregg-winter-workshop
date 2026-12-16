@@ -5,6 +5,8 @@
 mod deposit;
 #[path = "devnet/helius.rs"]
 mod helius;
+#[path = "inference-tab/inspect.rs"]
+mod inspect;
 #[path = "inference-tab/recovery.rs"]
 mod recovery;
 #[path = "paid-inference/wallet.rs"]
@@ -46,8 +48,9 @@ const USAGE: &str =
     "inference-tab wallet DIR                         Create owner.prf and print public owner
 inference-tab config DIR WORKER_OWNER_HEX         Pin the workshop offer
 inference-tab check DIR                           Check worker and Devnet deployment
-inference-tab fund DIR --devnet-payer KEYPAIR --max-lamports N
-  Deposit one four-lamport native SOL channel on Devnet only. The cap excludes
+inference-tab fund DIR --devnet-payer KEYPAIR --max-lamports LIMIT [--tokens COUNT]
+  Reserve 1 to 4 paid tokens (default 1) in a single Devnet SOL channel.
+  Each token costs four one-lamport ticks, one per 24 projections. The cap excludes
   transaction fees and vault rent. Requires new buyer state. Never retry a
   deposit after an interruption. Use grant to check its original opening.
 inference-tab grant DIR                           Print private grant to pipe
@@ -56,6 +59,7 @@ inference-tab admit DIR                           Verify grant from pipe, ACK ti
 inference-tab deliver DIR                         Verify 108-byte frame, ACK its tick
 inference-tab collect DIR                         Prove worker's last earned tick
 inference-tab refund DIR                          Prove buyer's timeout at expiry
+inference-tab inspect DIR                         Report confirmed lease status as JSON
 inference-tab refresh DIR                         Refresh a stale funding opening
 inference-tab proceeds DIR [START_INDEX]          Locate a positive private output
 Append --helius to use a private ~/.helius-key for Devnet RPC.
@@ -67,9 +71,28 @@ const PROGRAM: &str = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
 const VERIFIER: &str = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS";
 const VK: &str = "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9";
 const POOL_ID: &str = "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a";
-const TICKS: u64 = 4;
+const TICKS_PER_TOKEN: u64 = 4;
+const MAX_TICKS: u64 = 16;
+const _: () =
+    assert!(MAX_TICKS <= dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64);
 const PRICE: u64 = 1;
 const LEASE_SLOTS: u64 = 12_000;
+
+fn valid_ticks(ticks: u64) -> bool {
+    (TICKS_PER_TOKEN..=MAX_TICKS).contains(&ticks) && ticks.is_multiple_of(TICKS_PER_TOKEN)
+}
+
+fn purchased_ticks(tokens: u64, ceiling: u64, available_ticks: u64) -> Result<u64> {
+    let ticks = tokens
+        .checked_mul(TICKS_PER_TOKEN)
+        .filter(|&t| valid_ticks(t) && t <= available_ticks)
+        .ok_or("expected 1 to 4 paid tokens within the service limit")?;
+    if ticks * PRICE > ceiling {
+        return Err("lease exceeds local lamport cap".into());
+    }
+    Ok(ticks)
+}
+
 // The supervisor independently closes its monotonic timer at 600 s. With
 // 8,000 slots at admission even 100 ms slots would leave 2,000 slots for
 // settlement. This is a risk policy, not a bound on chain progress.
@@ -113,7 +136,7 @@ impl Config {
             vk: VK.into(),
             worker_owner,
             unit_price: PRICE,
-            max_ticks: TICKS,
+            max_ticks: MAX_TICKS,
         }
     }
 
@@ -124,7 +147,7 @@ impl Config {
             || self.pool_id != POOL_ID
             || self.worker_owner.0 == [0; 32]
             || self.unit_price != PRICE
-            || self.max_ticks != TICKS
+            || !valid_ticks(self.max_ticks)
             || self.rpc_url != RPC
         {
             return Err("unexpected Devnet deployment or worker terms".into());
@@ -200,6 +223,7 @@ impl Grant {
         &self,
         pool: &FundingPool,
         worker: [u8; 32],
+        max_ticks: u64,
     ) -> Result<(Terms, WalletPublicDescriptor)> {
         let r = &self.request;
         let o = &self.opening;
@@ -212,7 +236,8 @@ impl Grant {
             || r.scope.0 != pool.scope
             || r.asset.0 != pool.asset
             || terms.payee_owner_root != worker
-            || terms.max_ticks != TICKS
+            || !valid_ticks(terms.max_ticks)
+            || terms.max_ticks > max_ticks
             || terms.unit_price != PRICE
             || terms.payer_refund_owner_root == worker
         {
@@ -259,6 +284,44 @@ impl Grant {
             .1)
     }
 
+    // The service maximum and the amount authorized for this specific
+    // purchase can differ. The prefix always comes from the committed terms.
+    fn buyer_prefix(
+        &self,
+        seed: &[u8; 32],
+        pool: &FundingPool,
+        terms: Terms,
+        slot: u64,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let opened = Terms::open_registered(
+            seed,
+            terms.max_ticks,
+            terms.unit_price,
+            terms.expiry_slot,
+            terms.payee_owner_root,
+            terms.payer_refund_owner_root,
+        )
+        .map_err(|_| "invalid payer seed")?;
+        if opened != terms || terms != self.request.terms(self.opening.commitment)? {
+            return Err("payer seed or funded terms mismatch".into());
+        }
+        for w in [
+            seed,
+            &pool.scope,
+            &self.opening.commitment.0,
+            &terms.payee_owner_root,
+            &terms.payer_refund_owner_root,
+            &terms.pay_root,
+        ] {
+            out.write_all(w)?;
+        }
+        for n in [terms.max_ticks, terms.unit_price, terms.expiry_slot, slot] {
+            out.write_all(&n.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     fn credit(&self, dir: &Path, tick: u8) -> Result<()> {
         let mut credit = self.opening.commitment.0.to_vec();
         credit.push(tick);
@@ -267,8 +330,8 @@ impl Grant {
 }
 
 fn tick(terms: Terms, scope: [u8; 32], frame: &[u8]) -> Result<u8> {
-    let mut check =
-        ShieldedPayWordVerifier::new(terms, scope, TICKS as u32).map_err(|_| "bad lease")?;
+    let mut check = ShieldedPayWordVerifier::new(terms, scope, terms.max_ticks.try_into()?)
+        .map_err(|_| "bad lease")?;
     check
         .verify_wire_tick(frame)
         .map_err(|_| "invalid voucher")?;
@@ -312,6 +375,9 @@ fn settle(
     first: u64,
     floor: u64,
 ) -> Result<()> {
+    if dir.join("settlement.json").try_exists()? {
+        return Err("settlement already prepared. Reuse the original package".into());
+    }
     let (key, me) = owner(dir)?;
     let (r, o) = (&grant.request, &grant.opening);
     let path = grant.path();
@@ -407,11 +473,13 @@ fn run(args: &[String]) -> Result<()> {
             cfg.pool()?;
             return save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false);
         }
-        ("fund", [payer, _, limit, _])
-            if payer == "--devnet-payer" && limit == "--max-lamports" => {}
+        ("fund", [payer, _, limit, _, tail @ ..])
+            if payer == "--devnet-payer"
+                && limit == "--max-lamports"
+                && (tail.is_empty() || matches!(tail, [flag, _] if flag=="--tokens")) => {}
         (
             "grant" | "buyer" | "admit" | "deliver" | "collect" | "refund" | "check" | "refresh"
-            | "proceeds",
+            | "proceeds" | "inspect",
             [],
         ) => {}
         ("proceeds", [_]) => {}
@@ -428,7 +496,7 @@ fn run(args: &[String]) -> Result<()> {
     let worker = cfg.worker_owner.0;
     let me = owner(dir)?.1;
     let is_worker = matches!(cmd.as_str(), "admit" | "deliver" | "collect" | "check")
-        || (matches!(cmd.as_str(), "refresh" | "proceeds") && me.owner_root == worker);
+        || (matches!(cmd.as_str(), "refresh" | "proceeds" | "inspect") && me.owner_root == worker);
     if is_worker != (me.owner_root == worker) {
         return Err("wrong wallet for this role".into());
     }
@@ -443,7 +511,11 @@ fn run(args: &[String]) -> Result<()> {
             worker,
             &me,
             Path::new(&rest[1]),
-            rest[3].parse()?,
+            purchased_ticks(
+                rest.get(5).map(|s| s.parse()).transpose()?.unwrap_or(1),
+                rest[3].parse()?,
+                cfg.max_ticks,
+            )?,
         );
     }
     let bytes = if cmd == "admit" {
@@ -455,7 +527,7 @@ fn run(args: &[String]) -> Result<()> {
         return Err("oversized grant".into());
     }
     let mut grant: Grant = serde_json::from_slice(&bytes).map_err(|_| "bad grant")?;
-    let (terms, buyer) = grant.check(&pool, worker)?;
+    let (terms, buyer) = grant.check(&pool, worker, cfg.max_ticks)?;
     if !is_worker && me != buyer {
         return Err("different buyer wallet".into());
     }
@@ -483,6 +555,11 @@ fn run(args: &[String]) -> Result<()> {
     } else {
         0
     };
+    if cmd == "inspect" {
+        let status = inspect::status(&pool, &mut rpc, &grant, terms, floor)?;
+        println!("{}", serde_json::to_string(&status)?);
+        return Ok(());
+    }
     if matches!(cmd.as_str(), "collect" | "refund") {
         let first = deposit::state(&pool, &mut rpc)?.next_leaf_index().into();
         return settle(
@@ -522,32 +599,7 @@ fn run(args: &[String]) -> Result<()> {
         "grant" => out.write_all(&bytes)?,
         "buyer" => {
             let seed = read32(dir, "seed")?;
-            if Terms::open_registered(
-                &seed,
-                TICKS,
-                PRICE,
-                terms.expiry_slot,
-                worker,
-                me.owner_root,
-            )
-            .map_err(|_| "invalid seed")?
-                != terms
-            {
-                return Err("wrong payer seed".into());
-            }
-            for w in [
-                &*seed,
-                &pool.scope,
-                &grant.opening.commitment.0,
-                &worker,
-                &me.owner_root,
-                &terms.pay_root,
-            ] {
-                out.write_all(w)?;
-            }
-            for n in [TICKS, PRICE, terms.expiry_slot, slot] {
-                out.write_all(&n.to_le_bytes())?;
-            }
+            grant.buyer_prefix(&seed, &pool, terms, slot, &mut out)?;
         }
         "admit" => {
             let start = now()?;

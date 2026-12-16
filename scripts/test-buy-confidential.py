@@ -13,13 +13,13 @@ import runpy
 import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock, AsyncMock
 
 import websockets
 
 client = runpy.run_path(str(Path(__file__).with_name("buy-confidential")))
 pins = json.loads(client["PINS"].read_text())
-offer = dict(pins, available=True, checked_unix_s=500)
+offer = dict(pins, available=True, checked_unix_s=500, observed_unix_s=500, status="ready")
 check = client["check_offer"]
 PurchaseError = client["PurchaseError"]
 
@@ -29,7 +29,7 @@ class Controller(unittest.TestCase):
         raw = json.dumps(offer).encode()
         self.assertEqual(check(raw, offer["worker_owner"], 559), offer)
         for field, value in offer.items():
-            alt = {"version": True, "available": 1, "checked_unix_s": 440}.get(field)
+            alt = {"version": True, "available": 1, "checked_unix_s": 440, "observed_unix_s": 501}.get(field)
             if alt is None:
                 alt = value + 1 if type(value) is int else ("0" if value[0] != "0" else "1") + value[1:]
             with self.subTest(field=field):
@@ -68,7 +68,75 @@ class Controller(unittest.TestCase):
                 invoke.assert_not_called()
 
 
+    def test_whole_order_cap_precedes_any_deposit(self):
+        run = client["run"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PRIVATE_SKETCH_DIR=tmp):
+            order = Path(tmp) / "order"
+            args = client["parser"]().parse_args([
+                "buy", "prompt", str(order), "--devnet-payer", "unused",
+                "--tokens", "5", "--max-lamports", "19"])
+            with patch("subprocess.run") as invoke:
+                for count, cap in [(5, 19), (0, 4), (65, 260), (4, -1)]:
+                    args.tokens, args.max_lamports = count, cap
+                    with self.assertRaises(PurchaseError):
+                        run(args)
+                    invoke.assert_not_called()
+                args.action = "use-funded"
+                args.tokens = 5
+                order.mkdir(mode=0o700)
+                with self.assertRaises(PurchaseError):
+                    run(args)
+                invoke.assert_not_called()
+
+    def test_each_deposit_is_exactly_one_lease(self):
+        run = client["run"]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PRIVATE_SKETCH_DIR=tmp):
+            order = Path(tmp) / "order"
+            args = client["parser"]().parse_args([
+                "buy", "prompt", str(order), "--devnet-payer", "unused",
+                "--tokens", "9", "--max-lamports", "36", "--helius"])
+            async def completed(*_, tokens, next_order):
+                self.assertEqual(tokens, 9)
+                for offset in (4, 8):
+                    await next_order(offset, min(4, tokens - offset))
+            wallet = Mock()
+            with patch("subprocess.run"), patch.dict(
+                    run.__globals__, tab=wallet, fetch_offer=lambda *_: offer, purchase=completed):
+                run(args)
+                funds = [c for c in wallet.call_args_list if c.args[0] == "fund"]
+                self.assertEqual([c.args[1] for c in funds], [order, order / "lease-2", order / "lease-3"])
+                self.assertEqual([c.args[-3:] for c in funds],
+                                 [("16", "--tokens", "4"), ("16", "--tokens", "4"), ("4", "--tokens", "1")])
+                self.assertTrue(all(c.kwargs["helius"] for c in funds))
+
+
 class Transport(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_leaf_never_releases_final_group_or_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            step = d / "step-1"
+            step.mkdir()
+            result = dict(leaf=[0] * 32, tokens=[1, 2], text="wrong")
+            (step / "result.json").write_text(json.dumps(result))
+            child = Mock()
+            child.stdout.readexactly = AsyncMock(return_value=b"DTIK0001" + bytes(100))
+            child.stdin.drain = AsyncMock()
+            control = AsyncMock()
+            control.recv.side_effect = [bytes([n]) for n in (1, 2, 3)]
+            with self.assertRaises(PurchaseError):
+                await client["vouchers"](child, control, d, bytes([1]) * 32, 0, 1)
+            self.assertEqual(control.send.await_count, 3)
+
+    async def test_changed_worker_prevents_follow_on_funding(self):
+        nxt = client["next_lease"]
+        wallet = Mock()
+        with patch.dict(nxt.__globals__, tab=wallet,
+                        fetch_offer=lambda *_: dict(offer, worker_owner="99" * 32)):
+            with self.assertRaises(PurchaseError):
+                await nxt(Mock(), Path("unused"), offer, 4, 1)
+        wallet.assert_not_called()
+
+
     async def test_keepalive_and_exact_ack(self):
         async def worker(ws):
             self.assertIsNone(ws.request.headers.get("Origin"))

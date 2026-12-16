@@ -110,7 +110,8 @@ def address(text):
 def validate(data, owner):
     """Constrain the sole eligible signed operation before opening any key."""
     require(0 < len(data) <= 4 << 20, "bad package length")
-    job = json.loads(data)["job"]
+    package = json.loads(data)
+    job = package["job"]
     route = job["route"]
     args = bytes(job["args"])
     require(job["scope"] == list(bytes.fromhex(SCOPE)) and job["tier"] == 1
@@ -120,6 +121,16 @@ def validate(data, owner):
             and route["recipient_token"] is None, "unexpected deployment, tier or recipient")
     require(len(args) == 177 and args[0] == 102 and any(args[65:97])
             and args[137:145] == bytes(8), "expected worker collection, never timeout")
+    # A partial close pays a worker and returns unearned ticks to the buyer.
+    # Both deliveries are bound into one proof, with one sponsor obligation.
+    envelopes = package["envelopes"]
+    if any(args[97:129]):
+        require(len(envelopes) == 2 and all(
+            bytes(frame[:10]) == b"DRGJSM03" + bytes([0, slot]) and len(frame) == 2136
+            for slot, frame in enumerate(envelopes)), "expected ordered worker and refund deliveries")
+    else:
+        require(len(envelopes) == 1 and bytes(envelopes[0][:8]) == b"DRGDISC2"
+                and len(envelopes[0]) == 2126, "expected a single full worker payout")
     # payword-settlement separately checks memo binding, proof, deployment,
     # genesis, live root and nullifier before authorizing the first packet.
 
@@ -162,7 +173,10 @@ def step(a):
     jobs = inventory(a.state)
     pending = [k for k, done in jobs.items() if not done]
     require(len(pending) <= 1, "more than one unresolved sponsor job")
-    queue = json.loads(remote(a, "list"))
+    # A staged claim is self-contained. Once it is durable, SSH downtime
+    # must not consume the worker's remaining settlement window. A lost ACK
+    # is replayed separately when the operator returns.
+    queue = [] if pending and not a.check else json.loads(remote(a, "list"))
     require(type(queue) is list and all(HEX.fullmatch(x) for x in queue), "bad worker queue")
     if a.check:
         print(f"{len(jobs)} retained claims, {len(pending)} unresolved, "

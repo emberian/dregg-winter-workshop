@@ -4,7 +4,7 @@
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
-//                          [--pool5-window operator-credit-file [--pool5-resident]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--private-socket] [--once] [--verbose] [--dead-drop]
 //
@@ -1611,6 +1611,10 @@ struct packed_worker_state {
             open_engines_locked();
             for (const auto & ex : sessions) {
                 if (ex->sid == sid) return "duplicate packed session id";
+                // Paid R1 leases reuse the matrix registrations only. A new
+                // session id does not make a repeated mask safe.
+                if (last_allowed_gid != UINT64_MAX && ex->ksk_root == ksk_root)
+                    return "duplicate Pool5 key upload";
             }
             // The KSK is held against the mask budgets. Masks no query has touched give way to it; a connection
             // whose budget is all in use stages nothing more.
@@ -2236,13 +2240,17 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
     return {};
 }
 
-// Optional, single-use local operator policy for the private_purchase example.
+// The supervisor binds --pool5-ticks to the grant checked by inference-tab.
 // Only the operator may publish this file, after checking the live Pool5 leaf
 // and durably verifying the cumulative voucher. It is not a bank witness.
-// A single KSK serves all groups. Bound both the packer and online answers.
+// Each token needs a fresh KSK for the same 96 registrations. Only the
+// matrix index wraps. Query authorizations and paid credit span the lease.
 struct pool5_decode_window {
+    static constexpr uint64_t group_size = 24;
+    static constexpr uint64_t token_size = 4 * group_size;
     std::string path;
     digest leaf{};
+    uint64_t max_ticks = 4;
     uint64_t registered = 0, answered = 0, prefix = 0;
     bool staged = false;
 
@@ -2250,38 +2258,48 @@ struct pool5_decode_window {
         FILE * f = std::fopen(path.c_str(), "rb");
         if (!f) return false;
         const bool ok = std::fread(channel.data(), 1, channel.size(), f) == channel.size()
-            && std::fread(&paid, 1, 1, f) == 1 && paid <= 4 && std::fgetc(f) == EOF && !std::ferror(f);
+            && std::fread(&paid, 1, 1, f) == 1 && paid <= max_ticks && std::fgetc(f) == EOF && !std::ferror(f);
         std::fclose(f);
         return ok;
+    }
+
+    uint64_t group_offset() const { return (answered - prefix) % token_size; }
+    uint64_t session() const { return answered / token_size + 1; }
+
+    bool current_credit() const {
+        digest channel{};
+        uint8_t paid = 0;
+        return read_credit(channel, paid) && channel == leaf && paid == answered / group_size;
     }
 
     bool admit(uint32_t type, const bytes & p) const {
         if (type == MSG_HELLO) return !registered;
         if (type == MSG_REGISTER_PACKED_GROUP)
-            return prefix + registered < 96 && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
+            return prefix + registered < token_size && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
                 && read_u64_le(p.data() + 8) == prefix + registered;
+        if (answered >= max_ticks * group_size) return false;
         if (type == MSG_STAGE_PACKED_KSK)
-            return prefix + registered == 96 && !staged && p.size() >= 61 && read_u32_le(p.data() + 53) == 1;
+            return prefix + registered == token_size && !staged && group_offset() == 0 &&
+                p.size() >= 61 && read_u64_le(p.data()) == session() && read_u32_le(p.data() + 53) == 1 &&
+                current_credit();
         // Exactly one inline-authorized query per barrier, with no DRGTAB01
         // fee or ticks. serve_packed_multi verifies the signature and roots.
         constexpr size_t sub = DPW_MULTI_HEADER_BYTES_CONST + 4;
-        if (!staged || answered >= 96 || type != MSG_QUERY_PACKED_MULTI ||
+        if (!staged || type != MSG_QUERY_PACKED_MULTI ||
             p.size() < sub + 20 + QAUTH_WIRE_BYTES || p[0] != 0 || p[1] != 1 ||
             read_u64_le(p.data() + 4) != 0) return false;
         const uint8_t * q = p.data() + sub;
         const uint8_t * auth = q + 20;
-        digest channel{};
-        uint8_t paid = 0;
-        return (q[19] & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) && read_u64_le(q + 8) == answered - prefix + 1
+        return (q[19] & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) && read_u64_le(q) == session()
+            && read_u64_le(q + 8) == group_offset() + 1
             && read_u64_le(auth + 32) == answered + 1 && read_u64_le(auth + 112) == 0
-            && std::equal(leaf.begin(), leaf.end(), auth) && read_credit(channel, paid)
-            && channel == leaf && paid == answered / 24;
+            && std::equal(leaf.begin(), leaf.end(), auth) && current_credit();
     }
 
     void accepted(uint32_t type) {
         if (type == MSG_REGISTER_PACKED_GROUP) ++registered;
         if (type == MSG_STAGE_PACKED_KSK) staged = true;
-        if (type == MSG_QUERY_PACKED_MULTI) ++answered;
+        if (type == MSG_QUERY_PACKED_MULTI && ++answered % token_size == 0) staged = false;
     }
 };
 
@@ -2593,7 +2611,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
-                    "       [--pool5-window operator-credit-file [--pool5-resident]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--pool5-window operator-credit-file [--pool5-resident | --pool5-ticks 4|8|12|16]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
                     "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
@@ -2630,6 +2648,10 @@ int main(int argc, char ** argv) {
         if (a == "--model") model = value();
         else if (a == "--pool5-window") window.path = value();
         else if (a == "--pool5-resident") resident = true;
+        else if (a == "--pool5-ticks") {
+            if (!parse_u64_strict(value(), window.max_ticks) || window.max_ticks == 0 ||
+                window.max_ticks > 16 || window.max_ticks % 4 != 0) usage();
+        }
         else if (a == "--host") host = value();
         else if (a == "--port") port = value();
         else if (a == "--port-file") port_file = value();
@@ -2702,6 +2724,9 @@ int main(int argc, char ** argv) {
     }
     if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
 
+    // Only a fresh, privately supervised lease supports multiple steps.
+    // The legacy single-step example can resume at a paid group boundary.
+    if (window.max_ticks != 4 && (!private_socket || window.path.empty())) usage();
     if (private_socket) {
         sockaddr_storage peer{};
         socklen_t n = sizeof(peer);
@@ -2719,10 +2744,11 @@ int main(int argc, char ** argv) {
     if (!window.path.empty()) {
         uint8_t paid = 0;
         if (host != "127.0.0.1" || opt.mode != "stream" || (!resident &&
-            (!window.read_credit(window.leaf, paid) || paid >= 4 || window.leaf == digest{}))) usage();
+            (!window.read_credit(window.leaf, paid) || paid >= window.max_ticks ||
+             (private_socket && paid != 0) || window.leaf == digest{}))) usage();
         // Only the operator can restart, at a durable paid boundary with
         // the previous connection gone. GIDs restart, QAUTH sequences do not.
-        window.prefix = window.answered = 24 * paid;
+        window.prefix = window.answered = window.group_size * paid;
         max_clients = 1;
         once = !resident;
     }
@@ -2952,8 +2978,8 @@ int main(int argc, char ** argv) {
                     bytes reply;
                     const bool refused = !window.path.empty() && !window.admit(type, payload);
                     if (!refused && !window.path.empty() && c.packed_state &&
-                        (type == MSG_STAGE_PACKED_KSK || (type == MSG_QUERY_PACKED_MULTI && window.answered % 24 == 0))) {
-                        c.packed_state->limit_prestage(window.answered - window.prefix + 24);
+                        (type == MSG_STAGE_PACKED_KSK || (type == MSG_QUERY_PACKED_MULTI && window.answered % window.group_size == 0))) {
+                        c.packed_state->limit_prestage(window.group_offset() + window.group_size);
                     }
                     if (refused) write_error_reply("Pool5 window refused: check voucher and projection order", rt, reply);
                     if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {

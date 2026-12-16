@@ -1,7 +1,8 @@
 # Funding and collecting a confidential Bonsai tab
 
-The [native buyer](buy-confidential.md) makes **one public four-lamport deposit**
-on Solana Devnet. Transaction fees and any initial vault rent are extra. The
+The [native buyer](buy-confidential.md) makes **one public deposit per lease**
+on Solana Devnet. A lease reserves one to four paid tokens at four lamports
+each. Transaction fees and any initial vault rent are extra. The
 [worker](confidential-operator.md) holds its own Pool5 spending credential.
 A separate sponsor pays the network costs of consuming the verified voucher.
 The buyer and worker each need their own wallet files to use the resulting
@@ -25,8 +26,25 @@ payer seed or private wallet key. The sponsor receives a proof with encrypted
 deliveries and an explicit public binding to the advertised payee. This
 binding makes the operator linkable across claims.
 
-Each verified group of 24 encrypted projections authorizes one cumulative
-tick. The [mailbox](../../dreggference/crates/dreggference-node/src/bin/inference-tab.rs)
+A token has 96 encrypted projections. Each verified group of 24 earns one
+cumulative tick worth one lamport. A new operator's `deployment.json` permits
+up to 16 ticks. The wallet commits the actual length of **this** lease in the
+hash chain and funded note, even when the operator could serve more.
+`inference-tab fund DIR --devnet-payer KEYPAIR --max-lamports 12 --tokens 3`
+reserves 12 ticks. Omitting `--tokens` retains the previous one-token
+behavior. Older four-tick lease files remain readable.
+
+| Reserved tokens | Funded lamports | Last accepted tick | Worker earns | Buyer recovers |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 4 | 4 | 0 |
+| 2 | 8 | 0 | 0 | 8 at timeout |
+| 3 | 12 | 8 | 8 | 4 |
+| 4 | 16 | 5 | 5 | 11 |
+
+A connection can end partway through a token. The last durable voucher
+covers every accepted group so far, including work on an unfinished token.
+A single close proof pays the worker and returns any unused balance.
+The [mailbox](../../dreggference/crates/dreggference-node/src/bin/inference-tab.rs)
 checks the live funding at admission, retains the latest verified 108-byte
 voucher before acknowledging it, and rechecks the bank before preparing
 a claim. Losing RPC access during a session does not interrupt voucher
@@ -84,7 +102,10 @@ The sponsor advertises readiness while idle with room for another claim
 and at least 800,000 uncharged signature lamports. A single job can use
 more than that threshold, subject to the shared budget. It saves each
 package under the commitment and resumes the same package after interruption.
-It accepts only native workshop worker claims. The Rust driver verifies
+Once the sponsor has saved the claim locally it can finish even if the
+worker goes offline. The next connection can replay the acknowledgment.
+One lease consumes one job slot regardless of how many tokens it covered.
+The sponsor accepts only native workshop worker claims. The Rust driver verifies
 the proof and memo binding, checks the actual pool and key, reconciles
 previous tickets and stages, then submits a verifier crank sequence and
 opcode 102. It checks the confirmed consumer signature and spend marker
@@ -102,6 +123,15 @@ permits another sale. A confirmed bank can roll back.
   signature and run `scripts/buy-confidential status DIR` before deciding
   whether another order is appropriate. The wallet refuses to authorize a
   replacement deposit with a new blockhash on an ambiguous retry.
+* Run `inference-tab inspect DIR` for one lease. A `live` or `expired`
+  result comes from a confirmed, unspent, backed opening. A matching
+  program-owned marker and successful opcode 102 in that slot establish
+  `paid`, `partial` or `refunded`. The wallet reconstructs the buyer's
+  exact refund commitment to count ticks. A marker without usable transaction
+  history returns `spent_unknown`. The RPC can prune history, and inspection
+  considers at most 16 signatures for that marker. On longer orders inspect
+  each lease independently. These amounts describe settlement, not whether
+  the recipient has since spent the resulting note.
 * Preserve the full local state, including the buyer's `owner.prf` and
   `grant.json`, and the operator's per-lease `earned`, `payout.salt`
   and `settlement.json`. Retain the fee payer's local book and every
@@ -114,7 +144,11 @@ permits another sale. A confirmed bank can roll back.
   paying again.
 * Once a claim or timeout lands, run `inference-tab proceeds DIR` with
   the relevant wallet. This checks the input marker and looks for an
-  unspent private output. The worker reconstructs its earned note.
+  unspent private output. If the worker has no `payout.salt`, the same
+  command verifies the original `settlement.json` and opens the encrypted
+  worker delivery under local custody. It checks the recovered note against
+  the proved output commitment and the retained earned tick before saving
+  the missing salt. This works for a full settlement or a partial claim.
   The buyer can recover a positive remainder using the original salt
   without the worker's assistance. A fully used lease has no buyer output.
   The wallet stores the note preimage and authenticated opening in
@@ -135,9 +169,10 @@ permits another sale. A confirmed bank can roll back.
   alone returns no buyer funds.
 
 The [offline sponsor controls](../../scripts/test-sponsor-inference.py)
-check deployment, recipient and mode substitutions, one-job limits and
-lost acknowledgments. The Rust tests include a loopback confirmed bank
-with competing D12 claim and timeout proofs. They do not submit transactions.
+check deployment, recipient and mode substitutions, full and partial
+deliveries, one-job limits, offline workers and lost acknowledgments.
+The Rust tests cover every lease length and use a loopback confirmed bank
+for full, partial and timeout D12 proofs on four- and sixteen-tick grants. They do not submit transactions.
 
 ```sh
 python3 -B scripts/test-sponsor-inference.py

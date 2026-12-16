@@ -135,10 +135,10 @@ pub(super) fn fund(
     worker: [u8; 32],
     buyer: &WalletPublicDescriptor,
     payer_path: &Path,
-    cap: u64,
+    ticks: u64,
 ) -> Result<()> {
-    if TICKS * PRICE > cap {
-        return Err("lease exceeds local lamport cap".into());
+    if !valid_ticks(ticks) {
+        return Err("unsupported lease size".into());
     }
     if dir.join("seed").try_exists()? || dir.join("grant.json").try_exists()? {
         return Err("reservation already exists, refusing another deposit".into());
@@ -151,7 +151,7 @@ pub(super) fn fund(
     let slot = rpc.get_slot()?;
     let terms = Terms::open_registered(
         &seed,
-        TICKS,
+        ticks,
         PRICE,
         slot.checked_add(LEASE_SLOTS).ok_or("slot overflow")?,
         worker,
@@ -176,7 +176,10 @@ pub(super) fn fund(
             ek_1024: Hex(buyer.ek_1024),
         },
     };
-    grant.check(pool, worker)?;
+    let (checked, _) = grant.check(pool, worker, ticks)?;
+    if checked != terms || checked.max_ticks != ticks || amount != PRICE * ticks {
+        return Err("reservation did not commit the requested number of ticks".into());
+    }
     let ix = ix_deposit_pool5_note(
         &pool.program,
         &payer.pubkey(),

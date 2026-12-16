@@ -28,7 +28,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service = s = bw.Operator(root, base / "model")
         (root / "sponsor.ready").write_text(f"{int(time.time())}\n")
         (root / "sponsor.ready").chmod(0o600)
-        self.config = dict(worker_owner="12" * 32, pool_id=bw.POOL_ID, unit_price=1, max_ticks=4)
+        self.config = dict(worker_owner="12" * 32, pool_id=bw.POOL_ID, unit_price=1, max_ticks=16)
         (root / "deployment.json").write_text(json.dumps(self.config))
         (root / "owner.prf").write_bytes(bytes(range(32)))
         (root / "owner.prf").chmod(0o600)
@@ -39,7 +39,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.pins = dict(worker_ed448_pk="ab" * 57, worker_mldsa44_hash="cd" * 32)
         self.nonce = os.urandom(32)
         self.commitment = "13" * 32
-        self.grant = json.dumps(dict(request=dict(commitment=self.commitment))).encode()
+        self.grant = json.dumps(dict(request=dict(commitment=self.commitment, max_ticks="4"))).encode()
         self.dest = s.leases / self.commitment
         with patch.object(s, "identify", return_value=self.pins):
             await s.prepare()
@@ -51,32 +51,44 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("owner.prf", str(s.offer()))
         self.assertNotIn("deployment.json", str(s.offer()))
         self.assertNotIn("pool_id", s.offer())
-        closed = dict(version=1, available=False)
+        ready = s.offer()
+        self.assertEqual(ready["status"], "ready")
+        self.assertEqual(ready["max_ticks"], 16)
+        self.assertEqual(ready["checked_unix_s"], s.ready_at)
+
+        def closed(status):
+            now = int(time.time())
+            with patch.object(bw.time, "time", return_value=now):
+                self.assertEqual(s.offer(), dict(version=1, available=False, status=status,
+                                                 observed_unix_s=now))
+
         async with s.job:
-            self.assertEqual(s.offer(), closed)
+            closed("busy")
         s.ready_at -= 60
-        self.assertEqual(s.offer(), closed)
+        closed("offline")
         s.ready_at += 60
         s.pending_claim = True
-        self.assertEqual(s.offer(), closed)
+        closed("settlement_pending")
         s.pending_claim = False
+        (s.root / "sponsor.ready").unlink()
+        closed("sponsor_waiting")
         s.model.write_bytes(b"changed")
-        self.assertEqual(s.offer(), closed)
+        closed("offline")
         s.key.unlink()
-        self.assertEqual(s.offer(), closed)
+        closed("offline")
 
     async def test_sponsor_must_be_live_and_previous_claim_observed(self):
         s = self.service
         self.dest.mkdir(mode=0o700)
         (self.dest / "settlement.json").write_bytes(b"proof")
         await s.collect(self.dest)
-        self.assertFalse(s.ready())
+        self.assertEqual(s.status(), "settlement_pending")
         receipt = self.dest / "settled.signature"
         receipt.write_text("0" * 88 + "\n")
         receipt.chmod(0o600)
         self.assertFalse(s.ready())
         receipt.write_text("a" * 88 + "\n")
-        self.assertFalse(s.ready(), "the previous heartbeat cannot fund another lease")
+        self.assertEqual(s.status(), "sponsor_waiting", "previous capacity is exhausted")
         heartbeat = s.root / "sponsor.ready"
         stamp = receipt.stat().st_mtime_ns + 1_000_000
         os.utime(heartbeat, ns=(stamp, stamp))
@@ -106,11 +118,65 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                 await self.service.admit(self.grant)
             self.assertFalse(self.dest.exists())
         with patch.object(bw, "tab", side_effect=admit) as check:
-            self.assertEqual(await self.service.admit(self.grant), self.dest)
+            self.assertEqual(await self.service.admit(self.grant), (self.dest, 4))
             self.assertTrue(self.service.ready())
             with self.assertRaises(bw.Refused):
                 await self.service.admit(self.grant)
             self.assertEqual(check.call_count, 1)
+
+    async def test_refuse_invalid_or_unconfigured_limits_before_admission(self):
+        s = self.service
+        with patch.object(bw, "tab") as invoked:
+            for cap in [0, 4, "00", "8.0", "04", "1", "3", "5", "6", "15", "17", "20", None]:
+                grant = dict(request=dict(commitment=self.commitment, max_ticks=cap))
+                with self.subTest(cap=cap), self.assertRaises(bw.Refused):
+                    await s.admit(json.dumps(grant).encode())
+            s.config["max_ticks"] = 4
+            with self.assertRaises(bw.Refused):
+                await s.admit(self.grant.replace(b'"4"', b'"8"'))
+            invoked.assert_not_called()
+
+    async def test_each_funded_cap_reaches_child_and_ack_loop(self):
+        s = self.service
+        for n in (4, 8, 12, 16):
+            commitment = os.urandom(32)
+            grant = dict(request=dict(commitment=commitment.hex(), max_ticks=str(n)))
+            wires = [bytes([i]) * 108 for i in range(1, n + 1)]
+            frames = [json.dumps(grant).encode() + self.nonce, *wires]
+            delivered = []
+
+            async def mailbox(_, op, directory, payload):
+                if op == "admit":
+                    self.assertEqual(json.loads(payload), grant)
+                    ack = bytes([0])
+                else:
+                    self.assertEqual(op, "deliver")
+                    delivered.append(payload)
+                    ack = bytes([len(delivered)])
+                (directory / "credit").write_bytes(commitment + ack)
+                return ack
+
+            @asynccontextmanager
+            async def process(binary, model, key, credit, ticks):
+                self.assertEqual(ticks, n)
+                self.assertEqual(credit.read_bytes(), commitment + bytes([0]))
+                yield None, None
+
+            async def recv():
+                if delivered == [] and len(frames) == n:
+                    self.assertEqual(s.pending[2], n // 4)
+                    s.pending = None  # take the sole compute attachment
+                return frames.pop(0)
+
+            ws = AsyncMock()
+            ws.recv.side_effect = recv
+            with (patch.object(bw, "worker", process), patch.object(bw, "tab", side_effect=mailbox),
+                  patch.object(bw, "hello", return_value=self.pins)):
+                await s.control(ws)
+            self.assertEqual(delivered, wires)
+            self.assertEqual([call.args[0] for call in ws.send.await_args_list],
+                             [bytes([i]) for i in range(n + 1)])
+            self.assertTrue(s.ready())
 
     async def test_worker_public_pin_requires_hello_key_digest(self):
         pq = bytes(1312)
@@ -202,7 +268,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(ConnectionClosed):
                         await ws.recv()
                 self.assertFalse(started.is_set())
-            with (patch.object(s, "admit", return_value=self.dest), patch.object(bw, "worker", streams),
+            with (patch.object(s, "admit", return_value=(self.dest, 4)), patch.object(bw, "worker", streams),
                   patch.object(bw, "hello", return_value=self.pins), patch.object(bw, "bridge", relay)):
                 async with open_ws(bw.CONTROL) as ws:
                     await ws.send(self.grant + self.nonce)

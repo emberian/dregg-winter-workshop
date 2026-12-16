@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["websockets>=15"]
 # ///
-"""Buy one encrypted Bonsai decode on Solana Devnet. Run locally on the buyer's machine."""
+"""Buy encrypted Bonsai tokens on Solana Devnet. Run locally on the buyer's machine."""
 
 import argparse
 import asyncio
@@ -37,6 +37,10 @@ class PurchaseError(Exception):
     pass
 
 
+class WorkerUnavailable(PurchaseError):
+    pass
+
+
 def require(ok, message):
     if not ok:
         raise PurchaseError(message)
@@ -58,18 +62,23 @@ def check_offer(raw, owner, now):
 
     require(len(raw) <= 16384, "Oversized worker offer")
     offer = json.loads(raw, object_pairs_hook=unique)
-    require(type(offer) is dict and offer.get("available") is True, "Worker unavailable")
+    require(type(offer) is dict, "Invalid worker offer")
+    if offer.get("available") is not True:
+        raise WorkerUnavailable("Worker unavailable")
+    require(offer.get("status") == "ready", "Worker not ready")
     terms = json.loads(PINS.read_text(), object_pairs_hook=unique)
     require(set(terms) >= {"version", "network", "pool", "endpoint", "asset", "model", "model_sha256",
                            "worker_owner", "worker_ed448_pk", "worker_mldsa44_hash", "unit_price",
                            "max_ticks", "ticks_per_token"}, "Incomplete buyer service pins")
     require(terms.get("endpoint") == f"wss://{HOST}/bonsai" and terms.get("unit_price") == "1"
-            and terms.get("max_ticks") == 4, "Unexpected buyer service pins")
+            and terms.get("max_ticks") == 16 and terms.get("ticks_per_token") == 4, "Unexpected buyer service pins")
     for field, value in terms.items():
         got = offer.get(field)
         require(type(got) is type(value) and got == value, f"Unexpected offer field {field}")
     stamp = offer.get("checked_unix_s")
-    require(type(stamp) is int and 0 <= now - stamp < 60, "Offer is stale or clock is incorrect")
+    observed = offer.get("observed_unix_s")
+    require(type(stamp) is int and type(observed) is int and stamp <= observed <= now
+            and now - stamp < 60, "Offer is stale or clock is incorrect")
     for field, size in [("worker_owner", 64), ("worker_ed448_pk", 114), ("worker_mldsa44_hash", 64)]:
         s = offer.get(field)
         require(type(s) is str and len(s) == size and re.fullmatch("[0-9a-f]+", s)
@@ -117,7 +126,6 @@ async def tunnel(listener, nonce, endpoint):
     # Test the local peer's single-use secret before allowing any data onto
     # the compute service. A TCP read boundary has no protocol significance.
     peer, _ = await asyncio.get_running_loop().sock_accept(listener)
-    listener.close()
     reader, writer = await asyncio.open_connection(sock=peer)
     try:
         require(hmac.compare_digest(await reader.readexactly(32), nonce), "Local buyer mismatch")
@@ -157,57 +165,80 @@ async def acknowledge(control, tick):
     require(reply == bytes([tick]), f"Worker refused tick {tick}")
 
 
-async def vouchers(child, control):
-    for tick in range(1, 5):
+async def vouchers(child, control, outbox, leaf, offset, count):
+    ticks = count * 4
+    for tick in range(1, ticks + 1):
         frame = await child.stdout.readexactly(108)
         require(frame[:8] == b"DTIK0001", "Unexpected buyer output")
+        if tick % 4 == 0:
+            # The buyer independently reproduced and saved this prefix before
+            # releasing the fourth group. Display it even if that ACK is lost.
+            paid = offset + tick // 4
+            result = json.loads((outbox / f"step-{paid}/result.json").read_bytes())
+            require(bytes(result["leaf"]) == leaf and len(result["tokens"]) == paid + 1,
+                    "Result came from a different lease or step")
+            print(json.dumps(dict(verified=paid, tokens=result["tokens"], text=result["text"])),
+                  flush=True)
         await control.send(frame)
         await acknowledge(control, tick)
         child.stdin.write(bytes([tick]))
         await child.stdin.drain()
-        print(f"Worker acknowledged group {tick}/4", file=sys.stderr)
-    require(not await child.stdout.read(1), "Unexpected extra buyer output")
-    require(await child.wait() == 0, "Buyer did not finish cleanly")
+        print(f"Worker acknowledged group {tick}/{ticks}", file=sys.stderr)
+    require(await child.stdout.readexactly(8) == b"LEASEOK1", "Buyer did not finish this lease")
 
 
-async def purchase(offer, directory, prompt, options, helius=False):
-    grant = await asyncio.to_thread(tab, "grant", directory, helius=helius)
-    require(0 < len(grant) <= 16384, "Invalid private grant")
-    nonce = secrets.token_bytes(32)
-    endpoint = offer["endpoint"]
-    # Leave room for WebSocket ping and close frames up to 125 bytes.
-    # acknowledge() still accepts only the expected single-byte binary reply.
-    async with channel(endpoint + "/control", CONTROL_LIMIT) as control:
-        await control.send(grant + nonce)
-        await acknowledge(control, 0)
-        prefix = await asyncio.to_thread(tab, "buyer", directory, helius=helius)
-        require(len(prefix) == 224 and prefix[96:128].hex() == offer["worker_owner"],
-                "Buyer lease disagrees with selected worker")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind(("127.0.0.1", 0))
-            listener.listen(1)
-            listener.setblocking(False)
-            env = dict(os.environ, POOL5_PORT=str(listener.getsockname()[1]),
-                       DPW_WORKER_ED448_PK=offer["worker_ed448_pk"],
-                       DPW_WORKER_MLDSA44_HASH=offer["worker_mldsa44_hash"])
-            child = await asyncio.create_subprocess_exec(
-                BUYER, "buy", prompt, directory / "outbox", *options,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
-            try:
-                child.stdin.write(prefix + nonce)
-                await child.stdin.drain()
-                # The server may close the compute stream as soon as the last
-                # projection is delivered. The final ACK is on a separate socket.
-                async with asyncio.TaskGroup() as group:
-                    group.create_task(tunnel(listener, nonce, endpoint))
-                    group.create_task(vouchers(child, control))
-            finally:
+async def purchase(offer, directory, prompt, options, helius=False, *, tokens=1, next_order=None):
+    # One native process retains the same private recurrent state. Only
+    # wallet, DPW session and network connections change between leases.
+    outbox = directory / "outbox"
+    child = None
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        try:
+            for offset in range(0, tokens, 4):
+                count = min(4, tokens - offset)
+                if offset:
+                    require(child.returncode is None and next_order is not None,
+                            "Cannot continue on a fresh reservation")
+                    directory, offer = await next_order(offset, count)
+                grant = await asyncio.to_thread(tab, "grant", directory, helius=helius)
+                require(0 < len(grant) <= 16384, "Invalid private grant")
+                require(json.loads(grant)["request"]["max_ticks"] == str(4 * count),
+                        "Funded token count differs from the request")
+                nonce = secrets.token_bytes(32)
+                endpoint = offer["endpoint"]
+                # Leave room for WebSocket ping and close frames up to 125 bytes.
+                # acknowledge() accepts only the exact single-byte binary reply.
+                async with asyncio.timeout(660), channel(endpoint + "/control", CONTROL_LIMIT) as control:
+                    await control.send(grant + nonce)
+                    await acknowledge(control, 0)
+                    prefix = await asyncio.to_thread(tab, "buyer", directory, helius=helius)
+                    require(len(prefix) == 224 and prefix[96:128].hex() == offer["worker_owner"]
+                            and int.from_bytes(prefix[192:200], "little") == count * 4
+                            and int.from_bytes(prefix[200:208], "little") == 1,
+                            "Buyer lease disagrees with selected worker, count or price")
+                    if child is None:
+                        env = dict(os.environ, POOL5_PORT=str(listener.getsockname()[1]),
+                                   DPW_WORKER_ED448_PK=offer["worker_ed448_pk"],
+                                   DPW_WORKER_MLDSA44_HASH=offer["worker_mldsa44_hash"])
+                        child = await asyncio.create_subprocess_exec(
+                            BUYER, "buy", prompt, outbox, "--tokens", str(tokens), *options,
+                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+                    child.stdin.write(prefix + nonce)
+                    await child.stdin.drain()
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(tunnel(listener, nonce, endpoint))
+                        group.create_task(vouchers(child, control, outbox, prefix[64:96], offset, count))
+            require(not await child.stdout.read(1), "Unexpected extra buyer output")
+            require(await child.wait() == 0, "Buyer did not finish cleanly")
+        finally:
+            if child is not None:
                 child.stdin.close()
                 if child.returncode is None:
                     child.kill()
                 await child.wait()
-        result = (directory / "outbox/result.bin").read_bytes()
-        require(result[8:40] == prefix[64:96], "Result came from a different lease")
 
 
 def parser():
@@ -215,7 +246,7 @@ def parser():
     actions = cli.add_subparsers(dest="action", required=True)
     for name, help_text in [
         ("prepare", "Validate the model and prompt and prepare private sketches offline"),
-        ("buy", "Deposit four Devnet lamports plus network fees and buy one encrypted decode"),
+        ("buy", "Buy encrypted tokens at four Devnet lamports each plus fees and any rent"),
         ("use-funded", "Use the same live reservation if no buyer session started"),
         ("verify", "Independently replay the saved continuation locally"),
         ("status", "Check whether the original reservation is still live"),
@@ -231,9 +262,10 @@ def parser():
             cmd.add_argument("--helius", action="store_true", help="Use the wallet’s configured Helius Devnet RPC")
         if name == "buy":
             cmd.add_argument("--devnet-payer", required=True, type=Path, help="Private Devnet keypair file")
-            cmd.add_argument("--max-lamports", required=True, choices=["4"],
-                             help="Lease only. Excludes transaction fees and vault rent")
+            cmd.add_argument("--max-lamports", required=True, type=int,
+                             help="Whole order. Excludes transaction fees and vault rent")
         if name in ("buy", "use-funded"):
+            cmd.add_argument("--tokens", type=int, default=1, help="Paid tokens, 1–64 for buy or 1–4 for use-funded")
             cmd.add_argument("--worker-owner", help="Require this worker owner root as well as the service pins")
             cmd.add_argument("--offer", type=Path, help="Require this saved JSON offer to match the live offer")
     return cli
@@ -245,13 +277,42 @@ def private_directory(directory):
             and md.st_mode & 0o077 == 0, "Expected a private buyer-owned directory (0700)")
 
 
+def fund(args, directory, offer, offset, count):
+    # Authorize only the current slice. A later deposit requires a new
+    # offer and a completed, acknowledged prior slice from the live child.
+    require(1 <= count <= 4 and offset + count <= args.tokens
+            and 4 * (offset + count) <= args.max_lamports, "Order exceeds the service cap")
+    directory.mkdir(mode=0o700)
+    tab("wallet", directory, helius=args.helius)
+    tab("config", directory, offer["worker_owner"], helius=args.helius)
+    print(f"Funding lease {offset // 4 + 1} for {count * 4} Devnet lamports. "
+          "Fees and any rent are additional.", file=sys.stderr)
+    tab("fund", directory, "--devnet-payer", args.devnet_payer.absolute(),
+        "--max-lamports", str(count * 4), "--tokens", str(count), helius=args.helius)
+
+
+async def next_lease(args, directory, first, offset, count):
+    print("Waiting for the worker and sponsor before funding the next lease.", file=sys.stderr)
+    async with asyncio.timeout(600):
+        while True:
+            try:
+                offer = await asyncio.to_thread(fetch_offer, None, first["worker_owner"])
+                break
+            except WorkerUnavailable:
+                await asyncio.sleep(5)
+    for field in ("endpoint", "worker_owner", "worker_ed448_pk", "worker_mldsa44_hash"):
+        require(offer[field] == first[field], "Worker changed between leases")
+    path = directory / f"lease-{offset // 4 + 1}"
+    fund(args, path, offer, offset, count)
+    return path, offer
+
+
 def run(args):
     directory = args.directory.absolute() if args.action != "prepare" else None
     if args.action not in ("prepare", "buy"):
         private_directory(directory)
     if args.action == "status":
-        tab("grant", directory, helius=args.helius)
-        print("The original reservation is funded, unexpired and unspent at the observed bank.")
+        print(json.dumps(json.loads(tab("inspect", directory, helius=args.helius))))
         return
     if args.action == "refund":
         tab("refund", directory, helius=args.helius)
@@ -264,8 +325,11 @@ def run(args):
         sketches.mkdir(mode=0o700, parents=True, exist_ok=True)
         private_directory(sketches)
         if args.action == "buy":
+            require(1 <= args.tokens <= 64 and 4 * args.tokens <= args.max_lamports,
+                    "Use 1–64 paid tokens and a service cap of at least four lamports per token")
             require(not os.path.lexists(directory), "Keep the original purchase. Check status before another deposit")
         if args.action == "use-funded":
+            require(1 <= args.tokens <= 4, "An existing lease covers 1–4 paid tokens")
             require(not os.path.lexists(directory / "outbox"), "Buyer session already started. Use verify or status")
         subprocess.run([BUYER, "prepare", args.prompt, *options], check=True, stdin=subprocess.DEVNULL)
         if args.action == "prepare":
@@ -275,14 +339,13 @@ def run(args):
             fetch_offer(args.offer, args.worker_owner)
         offer = fetch_offer(None, args.worker_owner)
         if args.action == "buy":
-            directory.mkdir(mode=0o700)
-            tab("wallet", directory, helius=args.helius)
-            tab("config", directory, offer["worker_owner"], helius=args.helius)
-            print("Funding a four-lamport Devnet reservation. Fees and any rent are additional.",
-                  file=sys.stderr)
-            tab("fund", directory, "--devnet-payer", args.devnet_payer.absolute(),
-                "--max-lamports", args.max_lamports, helius=args.helius)
-        asyncio.run(asyncio.wait_for(purchase(offer, directory, args.prompt, options, args.helius), timeout=900))
+            fund(args, directory, offer, 0, min(4, args.tokens))
+
+        async def continue_order(offset, count):
+            return await next_lease(args, directory, offer, offset, count)
+
+        asyncio.run(purchase(offer, directory, args.prompt, options, args.helius,
+                             tokens=args.tokens, next_order=continue_order))
 
     subprocess.run([BUYER, "verify", args.prompt, directory / "outbox", *options],
                    check=True, stdin=subprocess.DEVNULL)

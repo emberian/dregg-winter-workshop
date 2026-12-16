@@ -10,6 +10,6 @@
   "worker_ed448_pk": "2f3fd8885a11d034794ab6bf968a9ecc848f2e6c6f2aca2e2b6b87fc618891bdf0c54dae9d60d85fa3cefca268373ac314d9d87f31bbbb8600",
   "worker_mldsa44_hash": "a905e6de0554fa75a2946b2398af794ff8ad26c879c30ac0afff9c9471786f06",
   "unit_price": "1",
-  "max_ticks": 4,
+  "max_ticks": 16,
   "ticks_per_token": 4
 }

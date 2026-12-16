@@ -882,3 +882,32 @@ fn unrelated_preflight_errors_never_count_as_already_processed() {
     ));
     server.join().unwrap();
 }
+
+#[test]
+fn marker_history_only_returns_matched_success_at_spend_slot() {
+    let marker = Address::from([12; 32]);
+    let signatures =
+        [1u8, 2, 3, 4, 5].map(|v| solana_signature::Signature::from([v; 64]).to_string());
+    let listed:Vec<_>=signatures.iter().enumerate().map(|(i,s)|
+        json!({"slot":if i==0 {69} else {70},"err":if i==1 {json!("failure")} else {Value::Null},"signature":s})
+    ).collect();
+    let result = |slot: u64, sig: &str| {
+        (
+            "getTransaction",
+            json!({"slot":slot,"meta":{"err":null},"transaction":{"signatures":[sig]}}),
+        )
+    };
+    let (rpc, server) = mock(vec![
+        ("getSignaturesForAddress", json!(listed)),
+        result(71, &signatures[2]),
+        result(70, &signatures[1]),
+        result(70, &signatures[4]),
+    ]);
+    let history = marker_history(&rpc, marker, 70).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].0, signatures[4]);
+    let calls = server.join().unwrap();
+    assert_eq!(calls[0][0], marker.to_string());
+    assert_eq!(calls[0][1]["minContextSlot"], 70);
+    assert_eq!(calls[1][1]["maxSupportedTransactionVersion"], 1);
+}

@@ -1,13 +1,15 @@
 # Operating the confidential Bonsai worker
 
-15 December 2026 · One registered Ternary-Bonsai-2-2B R1 continuation per lease
+15 December 2026 · One to four paid Ternary-Bonsai-2-2B R1 tokens per lease
 
 The [native buyer](../../dreggference/crates/dreggference-node/examples/confidential_buyer.rs)
 keeps the prompt, generated text, private verification probes, payer seed and
 the unencrypted activations. It runs prefill and selects the first token locally.
-The worker performs the 96 encrypted trunk projections for the *next* token.
-The buyer checks each signed response, runs the remaining layer operations and
-head, and independently replays the generation before authorizing the last tick.
+The worker performs 96 encrypted trunk projections per paid token. The buyer
+checks each signed response, runs the remaining layer operations and head,
+then independently replays and saves each new prefix before authorizing that
+token’s fourth tick. Across leases the buyer retains the decoder state and
+selects the next input locally.
 
 The public model is 429,183,456 bytes. Both ends check the
 [model digest](../../dreggference/web/src/flows/service-pins.json).
@@ -24,12 +26,12 @@ Use the same private filesystem for the operator's directory and leases.
 The user unit expects the following layout under
 `~/.local/lib/dreggfi-bonsai`. For a staged release set `WorkingDirectory`
 in the unit to the actual private installation. Keep the operator directory
-across upgrades. Match the [sponsor](../../scripts/sponsor-inference) to the
-same lease directory and public owner.
+across upgrades. Follow the [sponsor and recovery guide](inference-sponsor.md)
+to match the sponsor to the same lease directory and public owner.
 
 * `bin/bonsai_worker.py` runs with system Python 3.11+ and websockets 15.
 * `bin/llama-dark-pouw-worker` is the [Vulkan worker](../../dark-pouw/dark-pouw-worker.cpp)
-  built with `--private-socket` support. Resolve the GGML runtime beside it
+  built with `--private-socket` and `--pool5-ticks` support. Resolve GGML beside it
   or in the host's library path. The unit selects the Radeon ICD.
 * Build `bin/inference-tab` with
   `cargo build --locked -p dreggference-node --bin inference-tab`.
@@ -61,26 +63,53 @@ vouchers, encrypted projection traffic and timing. Never log frames. The
 buyer also makes a public Devnet deposit. Metadata and payment amounts are
 observable.
 
+For a four-token upgrade, install the compatible C++ worker, Python
+supervisor and wallet together. Raise `max_ticks` in the root
+`operator/deployment.json` from 4 to 16 before restarting. Keep the old
+per-lease configurations, owner, payout salts, encrypted deliveries and
+evidence intact. The mailbox checks each lease against its own terms.
+
+## Reading the offer
+
+The uncached `GET /v1/inference/offer` returns a fresh `observed_unix_s`
+on every request. Only a ready offer carries the payment terms, pins,
+endpoint and `checked_unix_s`. The bank check and sponsor heartbeat must
+each be less than 60 seconds old. The supervisor publishes no per-buyer
+progress, remaining credit or estimated completion time.
+
+| Status | Meaning |
+| --- | --- |
+| `ready` | One lease can begin. Availability is checked again at admission. |
+| `busy` | The operator has an active request. |
+| `settlement_pending` | A claim is being prepared, recovered or awaiting confirmation. |
+| `sponsor_waiting` | A fresh capacity decision is required from the fee sponsor. |
+| `offline` | A local pin changed, or the bank check is missing or stale. |
+
 ## A lease
 
-1. The uncached `GET /v1/inference/offer` returns `available: false` while
-   busy, after a changed model or binary, without a fresh deployment check,
-   or without capacity from the fee sponsor. Each check is valid for less
-   than 60 seconds. An offer does not reserve a slot. The buyer can attempt
-   `use-funded` if its channel is still live and admission never happened.
+1. Each payment tick costs one Devnet lamport. A buyer reserves exactly
+   4, 8, 12 or 16 ticks for 1, 2, 3 or 4 paid tokens. The offer’s
+   `max_ticks` limits the reservation. The funded note fixes the actual
+   amount. A fresh offer is needed before another lease. An offer alone
+   does not reserve a slot.
 2. The native launcher opens `/bonsai/control` over WSS. The first binary
    message is the private grant JSON (at most 16 KiB) followed by 32 fresh
    random bytes. The worker authenticates the live Pool5 opening and terms.
    Admission requires at least 8,000 of the channel's original 12,000 slots
    remaining. That margin allows for service and later collection, subject
-   to actual chain progress. The worker atomically publishes the one-use lease directory under the commitment,
-   and checks a fresh C++ worker over a connected Unix socket. Only then
-   does it acknowledge with byte 0.
+   to actual chain progress. The worker atomically publishes the one-use
+   lease directory under the commitment. It passes the verified grant’s
+   tick count to a fresh C++ worker over a connected Unix socket and
+   checks its pins before acknowledging with byte 0.
 3. The buyer opens `/bonsai/compute` with a binary message containing
    exactly that nonce. The remaining binary messages carry the ordinary
    DPW1 byte stream in chunks of at most 65,536 bytes. Compression and
    browser origins are disabled. The C++ child has no network listener.
-   It exits after this lease, discarding session state.
+   It exits after this lease, discarding session state. The 96 matrices
+   register once. Every paid token needs a new single-row key upload with
+   a distinct root and the next session ID. The matrix index starts over
+   while query authorizations continue from 1 through at most 384.
+   The worker checks credit before packing any part of a new token.
 4. The control socket receives one 108-byte DTIK frame after each 24
    verified projections. The Rust mailbox checks the recorded grant, admission
    timestamp and cumulative voucher locally, then saves the voucher and
@@ -93,7 +122,7 @@ observable.
    claim from the last earned frame. On restart it retries missing claims
    without reopening issued leases. With zero frames there is no worker
    claim. A dropped acknowledgment can still correspond to a durable tick.
-   A funded and already admitted commitment cannot start a second decode.
+   An already admitted commitment cannot start a second session.
    Preserve its original evidence and use the buyer's expiry path if unspent.
 6. The fee sponsor separately observes settlement. The operator waits for
    `settled.signature` and a later `sponsor.ready` before accepting another
@@ -108,16 +137,25 @@ Run `python3 -m unittest -v test_bonsai_worker` in
 or repeated grants, key-digest mismatch, crossed sessions, closed offers,
 sponsor freshness and interrupted collection.
 
-In a separate two-host transport run, hbox bought through private WebSockets
-to persvati's Vulkan worker. The local harness used fresh identities and
-the Rust PayWord verifier with synthetic funding. One- and five-token prompts
-completed successive leases in 18.85 and 18.35 seconds. Each had 96 verified
-projections, four voucher acknowledgments and matching independent replay.
-The C++ side counted 195 frames, 2,306,083 input and 4,463,082 output bytes
-including its local supervisor HELLO, excluding transport headers. These
-measurements cover compute and voucher transport only. They provide no
-evidence of live pool funding, sponsorship or settlement.
+One hbox buyer used successive 16- and 4-tick leases to check 480 encrypted
+projections on persvati and independently replay five paid tokens in 76.4
+seconds. A separate two-token run took 29.63 seconds. Disconnecting after
+the fifth voucher left a replayable one-token prefix with the buyer and
+five earned ticks with the worker. These private WebSocket runs used real
+Vulkan projections and Rust PayWord verification with synthetic funding.
+They excluded public routing, live deposits and sponsorship.
 
+| Paid tokens | DPW frames | Input bytes | Output bytes |
+| ---: | ---: | ---: | ---: |
+| 1 | 195 | 2,306,083 | 4,463,082 |
+| 2 | 292 | 4,597,888 | 8,919,158 |
+| 4 | 486 | 9,181,498 | 17,831,310 |
+
+C++ counts include the supervisor HELLO and exclude frame headers. Each
+additional token takes one key upload and 96 projection requests. Direct
+C++ window checks covered all four limits, refused stale sessions and
+sequence numbers, and denied further staging before payment or beyond the
+grant. Single-token restart controls covered 1, 2 and 3 paid groups.
 
 An interrupted run left the operator a third-tick voucher. With the isolated
 transport harness, a restarted supervisor retained all 108 bytes, withheld
