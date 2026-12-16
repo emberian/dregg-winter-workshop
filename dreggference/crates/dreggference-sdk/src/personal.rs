@@ -2,4 +2,5 @@
 pub mod coverage;
 pub mod finish;
 pub mod recovery;
+pub mod repair;
 pub mod view;

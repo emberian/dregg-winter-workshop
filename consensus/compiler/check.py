@@ -101,3 +101,31 @@ for request,current,accepted in [(scope,head,True),("c"*64,head,False),(scope,"d
     r=subprocess.run([binary,"personal",scope,head,request,current],check=False,text=True,capture_output=True)
     assert r.returncode==int(not accepted),(r.stdout,r.stderr)
 print("personal identity handoff passed; this command does not evaluate real recovery resources")
+
+# Exercise the compiled parser and all observations, not just Lean reduction.
+binding = [c * 64 for c in "abcd"]
+for grant, evidence, available, valid in itertools.product("01", repeat=4):
+    args = binding * 2 + [grant, evidence, available] + binding + [valid]
+    r = subprocess.run([binary, "finish", *args], text=True, capture_output=True)
+    permitted = grant == evidence == "1" and (available == "0" or valid == "1")
+    assert r.returncode == int(not permitted), (args, r)
+    if permitted:
+        expected = "request-reply" if available == "0" else "propose-finish"
+        assert r.stdout.startswith(expected), r
+canonical = binding * 2 + ["1", "1", "1"] + binding + ["1"]
+for index in range(4, 8):
+    args = canonical.copy()
+    args[index] = "e" * 64
+    r = subprocess.run([binary, "finish", *args], text=True, capture_output=True)
+    assert r.returncode == 1, (index, r)
+for index in range(11, 15):
+    args = canonical.copy()
+    args[index] = "e" * 64
+    r = subprocess.run([binary, "finish", *args], text=True, capture_output=True)
+    assert r.returncode == 1 and "replyBinding" in r.stdout, (index, r)
+for index, replacement in [(0, "a"*63), (0, "A"*64), (8, "true"), (15, "2")]:
+    args = canonical.copy()
+    args[index] = replacement
+    r = subprocess.run([binary, "finish", *args], text=True, capture_output=True)
+    assert r.returncode == 2, (index, replacement, r)
+print("finish executable: 16 flag combinations, 8 binding substitutions, 4 malformed inputs passed")
