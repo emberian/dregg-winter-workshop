@@ -7,6 +7,7 @@ import { paymentBatch, number } from "./records";
 import { mountComputeCheck } from "./compute-check";
 import { mountMarketCheck } from "./market-check";
 import { mountPermissionCheck } from "./permission-check";
+import changeDelivery from "../../../../docs/notes/p3-change-joint.json";
 import splitDelivery from "../../../../docs/notes/p3-split-delivery.json";
 import osaka from "./osaka.json";
 
@@ -222,6 +223,9 @@ function quoteCheck(root: HTMLElement) {
 function batchCheck(root: HTMLElement, run: string) {
   const batch = paymentBatch(run);
   const r = batch.result;
+  const change = "rankCheck" in batch
+    ? changeDelivery.runs.find((entry) => entry.result.rate === r.rate && entry.result.width === r.width)
+    : undefined;
   const split = "rankCheck" in batch
     ? splitDelivery.runs.find((entry) => entry.rate === r.rate)?.receipt
     : undefined;
@@ -234,6 +238,17 @@ function batchCheck(root: HTMLElement, run: string) {
   <label>Follow a recipient<select data-recipient>${Array.from({length:r.width}, (_, i) =>
     `<option value="${i}">Recipient ${i+1}</option>`).join("")}</select></label>
   <div data-journey aria-live="polite"></div>
+  ${change ? `<details data-change><summary>Pay two people and keep change</summary>
+    <p>Each of the ${r.width} senders paid 80 and 70 test wei to two people and returned 50 to a separate wallet. Keep the change credential to recover that balance.</p>
+    <p data-change-bill></p>
+    <label>Include withdrawals<select data-exits>
+      <option value="0">Send only</option>
+      <option value="2">Both recipients withdraw</option>
+      <option value="3">Recipients and sender withdraw</option>
+    </select></label>
+    <p data-change-total aria-live="polite"></p>
+    <small>The calculation divides the group bill by ${2*r.width} external payments. Change adds a withdrawal cost and never counts as another payment.</small>
+  </details>` : ""}
   ${split ? `<details data-split><summary>One sender paying three people</summary>
     <p>The sender used both inputs in full. The three notes paid 80, 70 and 50 test wei. Sending change back would take one of those slots.</p>
     <p data-split-bill></p>
@@ -283,6 +298,21 @@ function batchCheck(root: HTMLElement, run: string) {
       `<p><strong>Reopen</strong> · Recipient ${i + 1} found 200 test wei using the wallet credential and public history.</p>` +
       exit.text + `<p>Through withdrawal · ${number(send.shared + exit.shared)} gas shared · ${number(send.direct + exit.direct)} gas solo</p>
       <small>Certificate and publication costs are split equally. The last scan found no spendable balance.</small>`;
+  }
+  if (change) {
+    const external = change.result.width * 2;
+    const exits = root.querySelector<HTMLSelectElement>("[data-exits]")!;
+    const send = change.phases[0]!;
+    root.querySelector("[data-change-bill]")!.textContent =
+      `Sending cost ${number(send.total / external)} gas per recipient shared, or ${number(send.controlTotal / external)} gas solo.`;
+    const showTotal = () => {
+      const phases = change.phases.slice(0, 1 + Number(exits.value));
+      const gas = phases.reduce((sum, phase) => sum + phase.total, 0);
+      root.querySelector("[data-change-total]")!.textContent =
+        `${number(gas)} gas for the group · ${number(gas / external)} per external payment`;
+    };
+    exits.onchange = showTotal;
+    showTotal();
   }
   if (split) {
     const published = split.transfer.gas + split.publication;

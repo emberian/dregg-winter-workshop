@@ -49,6 +49,31 @@ A new joint opening would have to authenticate the inputs to all these
 calculations while keeping a direct exit. The standalone opening bill
 already includes calldata, so it cannot be added to the spend bill.
 
+## Two recipients and a separate change wallet
+
+[Eight local rate-5 senders](p3-change-joint.json) each spent two 100-wei
+inputs on two recipients (80 and 70 wei) plus 50 wei of change. The
+third slot used a separate test credential controlled by the sender.
+The harness retains this credential explicitly. It does not derive a
+chain of new change keys from one passkey. Fresh encryption randomness
+and a new wallet credential serve different purposes.
+
+| Paid work | Group gas | Cumulative gas per external payment |
+|---|---:|---:|
+| Eight sends to 16 people | 74,904,826 | 4,681,552 |
+| First eight recipients withdraw | 75,223,987 | 9,383,051 |
+| Other eight recipients withdraw | 75,227,676 | 14,084,781 |
+| All eight senders withdraw change | 75,206,721 | 18,785,201 |
+
+The group pays a certificate and publication in each phase. The same
+send proofs cost 100,397,334 gas directly, or 6,274,833 per external
+payment. Change never counts as a payment. The 5M target is met on
+average at send time for this shape. Exits are separate full proofs.
+Each of the 24 wallets independently scanned one owned note and later
+found it spent. The vault ended empty. The rate-5 fixture omits the
+optional rank check. To inspect the recorded choices, open
+`/flows/#payments/salted-8` and select “Pay two people and keep change”.
+
 ## Three recipients and a prepared exit
 
 A sender who needs no change can use the three output slots for
@@ -143,6 +168,8 @@ both archived bills offline. The other checks use local fixtures only.
 
 ```sh
 scripts/check-direct-p3-payment --batch --delivery --salted --archive
+scripts/check-direct-p3-payment --batch --delivery --salted --split --archive
+scripts/check-direct-p3-payment --batch --delivery --salted --split --rate 5 --width 8 --stream-salts --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
 scripts/check-direct-p3-payment --delivery --salted --split --archive
 scripts/check-direct-p3-payment --delivery --salted --split --rate 8 --stream-salts --rank-check --p3-target "$COSET_WORK/target"
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)

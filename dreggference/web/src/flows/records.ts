@@ -201,6 +201,7 @@ const paymentsFlow: Flow = {
   runs: batches.map(paymentRun),
   sources: [
     ["Salted payment measurements", "docs/notes/p3-salted-joint.md"],
+    ["Payments with change", "docs/notes/p3-change-joint.json"],
     ["Three-recipient receipts", "docs/notes/p3-split-delivery.json"],
     ["Salted receipts", "docs/notes/p3-salted-joint.json"],
     ["Encrypted delivery", "docs/notes/p3-joint-delivery.md"],
