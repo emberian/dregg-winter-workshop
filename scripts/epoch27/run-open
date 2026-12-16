@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Fixed full-model public fixture, with independent local replay.
+set -euo pipefail
+umask 077
+ulimit -c 0
+unset AUDIT
+bin=$(realpath "${1:?binary directory}")
+model=$(realpath "${2:?27B MTP GGUF}")
+dir=${3:?new private output directory}
+mkdir -m 700 "$dir"
+cd "$dir"
+pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
+[[ $(sha256sum "$model" | cut -d' ' -f1) == "$pin" ]]
+"$bin/driver" "$model" index >index
+[[ $(wc -l <index) == 256 ]]
+/usr/bin/time -v "$bin/driver" "$model" france 5 >ref.log 2>&1
+for mode in record verify; do
+    /usr/bin/time -v "$bin/driver" "$model" france 5 "$bin/open" "$mode" trace >"$mode.log" 2>&1
+    grep -q '^completed calls=1280 rows=9$' "$mode.log"
+    [[ $(grep -c '^transcript ' "$mode.log") == 1 ]]
+    cmp <(grep '^transcript ' ref.log) <(grep '^transcript ' "$mode.log")
+done
+grep -q 'tape_bytes=140378112 checked_rows=2304' verify.log
+grep -E '^(verify |generation=|transcript )' verify.log

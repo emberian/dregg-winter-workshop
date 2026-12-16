@@ -23,7 +23,7 @@
 
 use crate::c127_bootstrap::{validate_rns_ciphertext_well_formed, BigSigned8, IndCpaDBoundary};
 use crate::c127_coeff_gemm::{max_col_l1, CkksChannelCt, CkksEngine, CkksServerKeys, ClientChannelBudget};
-use crate::c127_ctct_lora::{C127Ring, Chain, KsLayout, RVecCt, SecretKey, Shape, DEG_W};
+use crate::c127_ctct_lora::{C127Ring, Chain, RVecCt, SecretKey, DEG_W};
 use crate::par::par_map;
 use crate::xof::{ds, Digest, SeedSource, Ts};
 use std::time::Instant;
@@ -1278,11 +1278,11 @@ impl<'r> SingleServerEvaluator<'r> {
         // 1. Exact 30-bit int8 coefficient GEMMs for W_1 and W_2 (`0` limbs consumed, `0` key switches!).
         let mut u = self.eng.matmul_plain_grafted(x, &w.w1_i8, w.d_ff, w.w_quant, None);
         if let Some(b1) = &w.b1 {
-            u = self.eng.add_bias_plain(&u, b1);
+            u = self.eng.add_bias_owned(u, b1);
         }
         let mut v = self.eng.matmul_plain_grafted(x, &w.w2_i8, w.d_ff, w.w_quant, None);
         if let Some(b2) = &w.b2 {
-            v = self.eng.add_bias_plain(&v, b2);
+            v = self.eng.add_bias_owned(v, b2);
         }
         // 2. Token-wise Hadamard bilinear gate + relinearization + `k_drop`-limb ModDown (`lvl_in -> lvl_in - k_drop`).
         let g = self.eng.bilinear_gate_limbs(&u, &v, self.keys, self.k_drop);
@@ -1295,11 +1295,11 @@ impl<'r> SingleServerEvaluator<'r> {
             Some((self.k_drop, target_scale)),
         );
         if let Some(bo) = &w.b_out {
-            p = self.eng.add_bias_plain(&p, bo);
+            p = self.eng.add_bias_owned(p, bo);
         }
         // 4. Align residual `X` to `lvl_in - 2 * k_drop` and add (`0` client round-trips!).
-        let x_aligned = self.eng.drop_level_to(x, p.level());
-        self.eng.try_add_channels(&p, &x_aligned)
+        self.eng.drop_meta(&x.meta(), p.level())?;
+        self.eng.try_add_channels(&p, x)
     }
 
     /// Evaluates one MOAI-style (`ePrint 2025/991`) Rotation-Free Causal Sliding-Window Attention block + residual:
@@ -1322,17 +1322,24 @@ impl<'r> SingleServerEvaluator<'r> {
 
         // 1. Rotation-free attention scores `S^{(tau)}` across causal window `0..w.window`.
         let mut scores = Vec::with_capacity(w.window);
-        for tau in 0..w.window {
-            let k_tau = self.eng.shift_causal_zero_level(&k, tau, self.keys);
-            scores.push(self.eng.inner_product_hoisted_limbs(&q, &k_tau, self.keys, self.k_drop));
+        const ROTATIONS: usize = 3;
+        scores.push(self.eng.inner_product_hoisted_limbs(&q, &k, self.keys, self.k_drop));
+        for start in (1..w.window).step_by(ROTATIONS) {
+            let range = start..(start+ROTATIONS).min(w.window);
+            for k_tau in self.eng.shift_nonzero(&k, range, self.keys) {
+                scores.push(self.eng.inner_product_hoisted_limbs(&q, &k_tau, self.keys, self.k_drop));
+            }
         }
+        drop((q, k));
 
-        // 2. Drop `V` to `scores[0].level()` BEFORE shifting so Galois shifts run on fewer RNS limbs!
-        let lvl_s = scores[0].level();
-        let v_dropped = self.eng.drop_level_to(&v, lvl_s);
-        let v_shifted: Vec<CkksChannelCt> = (0..w.window)
-            .map(|tau| self.eng.shift_causal_zero_level(&v_dropped, tau, self.keys))
-            .collect();
+        // 2. Drop V before switching and use the unshifted value directly.
+        let mut v_shifted = vec![self.eng.drop_level_to(&v, scores[0].level())];
+        drop(v);
+        for start in (1..w.window).step_by(ROTATIONS) {
+            let range = start..(start+ROTATIONS).min(w.window);
+            let shifted = self.eng.shift_nonzero(&v_shifted[0], range, self.keys);
+            v_shifted.extend(shifted);
+        }
 
         // 3. Hoisted value aggregation `Ctx_c = sum_{tau} S^{(tau)} ⊙ V^{(tau)}_c` (`d_head` relinearizations total).
         let ctx = self.hoisted_score_value_sum(&scores, &v_shifted, w.d_head)?;
@@ -1346,8 +1353,8 @@ impl<'r> SingleServerEvaluator<'r> {
             w_o_eff_quant,
             Some((self.k_drop, target_scale)),
         );
-        let x_aligned = self.eng.drop_level_to(x, attn_out.level());
-        self.eng.try_add_channels(&attn_out, &x_aligned)
+        self.eng.drop_meta(&x.meta(), attn_out.level())?;
+        self.eng.try_add_channels(&attn_out, x)
     }
 
     fn hoisted_score_value_sum(
@@ -1360,7 +1367,6 @@ impl<'r> SingleServerEvaluator<'r> {
         assert!(win >= 1 && v_shifted.len() == win);
         let lvl = scores[0].level();
         let rl = self.eng.ring.rlen();
-        let sh = Shape::RVec(d_head);
         let triples: Vec<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl * d_head, |jc| {
             let (j, c) = (jc / d_head, jc % d_head);
             let pr = &self.eng.ring.pr[j];
@@ -1392,13 +1398,10 @@ impl<'r> SingleServerEvaluator<'r> {
             d1[j][dst.clone()].copy_from_slice(&r1);
             d2[j][dst].copy_from_slice(&r2);
         }
-        let lay: &KsLayout = &self.keys.layout;
-        let digits = self.eng.ring.mod_up(&d2, sh, lay);
-        let mut acc = self.eng.ring.zero_qp(sh, lvl, lay.specials.len());
-        self.eng.ring.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(&self.keys.relin), &mut acc);
-        let [u0, u1] = acc;
-        let ks0 = self.eng.ring.mod_down(u0, sh, 1, &lay.specials);
-        let ks1 = self.eng.ring.mod_down(u1, sh, 1, &lay.specials);
+        let [ks0, ks1] = self.eng.ring.switch_rvec(
+            &d2, d_head, &self.keys.layout, &[(1, &self.keys.relin)]
+        ).pop().unwrap();
+        drop(d2);
         for j in 0..lvl {
             let pr = &self.eng.ring.pr[j];
             for i in 0..d_head * rl {
@@ -1436,7 +1439,7 @@ impl<'r> SingleServerEvaluator<'r> {
             s_can_bound: s_can,
         };
         self.eng.check_modulus_budget(&raw)?;
-        Ok(self.eng.rescale_limbs(&raw, self.k_drop))
+        Ok(self.eng.rescale_limbs_owned(raw, self.k_drop))
     }
 
     /// Evaluates a multi-layer stack `layers[0..L]` sequentially on the single untrusted server with

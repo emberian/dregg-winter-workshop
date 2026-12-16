@@ -1255,14 +1255,19 @@ impl<'r> CkksEngine<'r> {
     /// (`k_drop = 1` for ~30-bit rescaling, `k_drop = 2` for ~60-bit double-limb rescaling) via RNS `ModDown`
     /// (`0` client round-trips, `0` key switches).
     pub fn rescale_limbs(&self, x: &CkksChannelCt, k_drop: usize) -> CkksChannelCt {
-        self.check_modulus_budget(x).expect("rescale_limbs input overflowed Q_lvl / 2");
+        self.rescale_limbs_owned(x.clone(), k_drop)
+    }
+
+    pub(crate) fn rescale_limbs_owned(&self, x: CkksChannelCt, k_drop: usize) -> CkksChannelCt {
+        self.check_modulus_budget(&x).expect("rescale_limbs input overflowed Q_lvl / 2");
         let lvl = x.level();
         assert!(k_drop >= 1 && lvl > k_drop, "cannot drop {k_drop} limbs from level {lvl}");
         let drop_idx: Vec<usize> = (lvl - k_drop..lvl).collect();
         let sh = Shape::RVec(x.ct.k);
-        let b = self.ring.mod_down(x.ct.b.clone(), sh, 1, &drop_idx);
-        let a = self.ring.mod_down(x.ct.a.clone(), sh, 1, &drop_idx);
-        let out = CkksChannelCt::with_meta(RVecCt { k: x.ct.k, b, a, seed_a: None }, self.rescale_meta(&x.meta(), k_drop));
+        let meta = self.rescale_meta(&x.meta(), k_drop);
+        let b = self.ring.mod_down(x.ct.b, sh, 1, &drop_idx);
+        let a = self.ring.mod_down(x.ct.a, sh, 1, &drop_idx);
+        let out = CkksChannelCt::with_meta(RVecCt { k: x.ct.k, b, a, seed_a: None }, meta);
         self.check_modulus_budget(&out).expect("rescale_limbs output overflowed Q / 2");
         out
     }
@@ -1356,7 +1361,7 @@ impl<'r> CkksEngine<'r> {
                 }
             }
             let raw = CkksChannelCt::with_meta(RVecCt { k: n_out, b, a, seed_a: None }, raw_meta);
-            self.rescale_limbs(&raw, k_drop)
+            self.rescale_limbs_owned(raw, k_drop)
         } else {
             let out = CkksChannelCt::with_meta(RVecCt { k: n_out, b, a, seed_a: None }, raw_meta);
             self.check_modulus_budget(&out).expect("unrescaled matmul_plain overflowed Q_lvl / 2");
@@ -1430,24 +1435,27 @@ impl<'r> CkksEngine<'r> {
     /// Adds a public per-channel scalar bias `bias[c]` across all `9 n` token slots of channel `c`
     /// (`0` key switches, `0` limb consumption, `< 0.5` coefficient rounding error).
     pub fn add_bias_plain(&self, x: &CkksChannelCt, bias: &[f64]) -> CkksChannelCt {
+        self.add_bias_owned(x.clone(), bias)
+    }
+
+    pub(crate) fn add_bias_owned(&self, x: CkksChannelCt, bias: &[f64]) -> CkksChannelCt {
+        let meta = self.bias_meta(&x.meta(), bias);
         assert_eq!(bias.len(), x.ct.k);
-        let (k, rl, lvl, sc) = (x.ct.k, self.ring.rlen(), x.level(), self.enc.slot_count());
-        let pt_eval: Vec<Vec<Vec<u64>>> = par_map(k, |c| {
-            let slots = vec![bias[c]; sc];
-            let coef = self.enc.encode(&slots, x.scale);
-            self.eval_plain(&coef, &(0..lvl).collect::<Vec<_>>())
-        });
-        let mut b = x.ct.b.clone();
+        let (rl, lvl) = (self.ring.rlen(), x.level());
+        let pt = par_map(bias.len(), |c| self.bias_planes(bias[c], x.scale, lvl));
+        let mut b = x.ct.b;
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
             par_chunks_mut(&mut b[j], rl, |c, row| {
-                for (dst, &pv) in row.iter_mut().zip(&pt_eval[c][j]) {
-                    let s = *dst + pv;
-                    *dst = if s >= pr.p { s - pr.p } else { s };
+                for (plane, &v) in row.chunks_exact_mut(self.ring.n).zip(&pt[c][j]) {
+                    for dst in plane {
+                        let s = *dst + v;
+                        *dst = if s >= pr.p { s - pr.p } else { s };
+                    }
                 }
             });
         }
-        let out = CkksChannelCt::with_meta(RVecCt { k, b, a: x.ct.a.clone(), seed_a: x.ct.seed_a }, self.bias_meta(&x.meta(), bias));
+        let out = CkksChannelCt::with_meta(RVecCt { k: x.ct.k, b, a: x.ct.a, seed_a: x.ct.seed_a }, meta);
         self.check_modulus_budget(&out).expect("add_bias_plain overflowed Q_lvl / 2");
         out
     }
@@ -1462,6 +1470,23 @@ impl<'r> CkksEngine<'r> {
             err_bound: x.err_bound + 0.5,
             ..*x
         }
+    }
+
+    /// An FFT of equal real slots has only a zero-frequency term.
+    /// Reproduce the original power-of-two scaling and W inverse in the
+    /// original order, including independent rounding at 60-bit scales.
+    pub(crate) fn bias_planes(&self, value: f64, scale: f64, lvl: usize) -> Vec<[u64; DEG_W]> {
+        let n = self.enc.n;
+        assert!(value.is_finite() && value.abs() <= f64::MAX / n as f64);
+        let dc = C64((value * n as f64) / n as f64, 0.0);
+        let coeff = std::array::from_fn(|w| {
+            let mut acc = C64::default();
+            for l in 0..DEG_W {
+                acc = acc.add(self.enc.phi_inv[w][l].mul(dc));
+            }
+            (acc.0 * scale).round() as i128
+        });
+        self.ring.pr[..lvl].iter().map(|pr| pr.eval_constant_x(&coeff)).collect()
     }
 
     /// The evaluation-domain plaintext [`Self::add_bias_plain`] adds to one channel with bias `value` at `scale`,
@@ -1479,16 +1504,28 @@ impl<'r> CkksEngine<'r> {
         if tau == 0 {
             return x.clone();
         }
+        self.shift_nonzero(x, std::iter::once(tau), keys).pop().unwrap()
+    }
+
+    /// Several nonzero offsets share the same ModUp. The caller bounds the
+    /// rotation batch to avoid retaining a whole window of QP accumulators.
+    pub(crate) fn shift_nonzero(
+        &self, x: &CkksChannelCt, offsets: impl IntoIterator<Item=usize>, keys: &CkksServerKeys,
+    ) -> Vec<CkksChannelCt> {
+        let requests: Vec<_> = offsets.into_iter().map(|tau| {
+            let h = self.enc.causal_shift_galois(tau);
+            let key = keys.shift_keys.get(&h).expect("missing Galois shift key for tau");
+            (h, key)
+        }).collect();
+        self.ring.switch_rvec(&x.ct.a, x.ct.k, &keys.layout, &requests)
+            .into_iter().zip(requests).map(|([b,a],(h,key))| {
+                self.finish_shift(x, h, key, b, a)
+            }).collect()
+    }
+
+    fn finish_shift(&self, x:&CkksChannelCt, h:usize, gkey:&crate::c127_ctct_lora::KsKey,
+                    mut b: Vec<Vec<u64>>, a: Vec<Vec<u64>>) -> CkksChannelCt {
         let (k, rl, lvl) = (x.ct.k, self.ring.rlen(), x.level());
-        let h = self.enc.causal_shift_galois(tau);
-        let gkey = keys.shift_keys.get(&h).expect("missing Galois shift key for tau");
-        let sh = Shape::RVec(k);
-        let digits = self.ring.mod_up(&x.ct.a, sh, &keys.layout);
-        let mut u = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
-        self.ring.ks_acc_rkey(&digits, sh, (h, 0), |_| Some(gkey), &mut u);
-        let [u0, u1] = u;
-        let mut b = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
-        let a = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
             par_chunks_mut(&mut b[j], rl, |c, dst| {
@@ -1642,7 +1679,7 @@ impl<'r> CkksEngine<'r> {
             err_bound: self.phi_inv_inf * raw_slot_err + ks_err,
             s_can_bound: x.s_can_bound,
         };
-        self.rescale_limbs(&raw, k_drop)
+        self.rescale_limbs_owned(raw, k_drop)
     }
 
     /// Elementwise token-wise bilinear gate `u (x) v` (`(X W_1) ⊙ (X W_2)`) across all `k` channels and
@@ -1659,7 +1696,6 @@ impl<'r> CkksEngine<'r> {
         let lvl = u.level().min(v.level());
         assert!(u.ct.k == v.ct.k && k_drop >= 1 && lvl > k_drop);
         let (k, rl) = (u.ct.k, self.ring.rlen());
-        let sh = Shape::RVec(k);
         let triples: Vec<(Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
             let pr = &self.ring.pr[j];
             let mut dj0 = vec![0u64; k * rl];
@@ -1680,12 +1716,9 @@ impl<'r> CkksEngine<'r> {
             d1.push(x1);
             d2.push(x2);
         }
-        let digits = self.ring.mod_up(&d2, sh, &keys.layout);
-        let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
-        self.ring.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(&keys.relin), &mut acc);
-        let [u0, u1] = acc;
-        let ks0 = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
-        let ks1 = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
+        let [ks0, ks1] = self.ring.switch_rvec(&d2, k, &keys.layout, &[(1, &keys.relin)])
+            .pop().unwrap();
+        drop(d2);
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
             par_chunks_mut(&mut d0[j], 1 << 14, |cidx, ch| {
@@ -1704,7 +1737,7 @@ impl<'r> CkksEngine<'r> {
             });
         }
         let raw = CkksChannelCt::with_meta(RVecCt { k, b: d0, a: d1, seed_a: None }, self.bilinear_raw_meta(&u.meta(), &v.meta(), keys));
-        self.rescale_limbs(&raw, k_drop)
+        self.rescale_limbs_owned(raw, k_drop)
     }
 
     /// Bookkeeping of the relinearized tensor of [`Self::bilinear_gate_limbs`] before its rescale.
@@ -1757,7 +1790,6 @@ impl<'r> CkksEngine<'r> {
         let k = u.ct.k;
         assert!(k >= 1 && v.ct.k == k && k_drop >= 1 && lvl > k_drop);
         let rl = self.ring.rlen();
-        let sh = Shape::RVec(1);
         let triples: Vec<(Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl, |j| {
             let pr = &self.ring.pr[j];
             let mut dj0 = vec![0u64; rl];
@@ -1785,12 +1817,9 @@ impl<'r> CkksEngine<'r> {
             d1.push(x1);
             d2.push(x2);
         }
-        let digits = self.ring.mod_up(&d2, sh, &keys.layout);
-        let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
-        self.ring.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(&keys.relin), &mut acc);
-        let [u0, u1] = acc;
-        let ks0 = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
-        let ks1 = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
+        let [ks0, ks1] = self.ring.switch_rvec(&d2, 1, &keys.layout, &[(1, &keys.relin)])
+            .pop().unwrap();
+        drop(d2);
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
             for i in 0..rl {
@@ -1801,7 +1830,7 @@ impl<'r> CkksEngine<'r> {
             }
         }
         let raw = CkksChannelCt::with_meta(RVecCt { k: 1, b: d0, a: d1, seed_a: None }, self.inner_product_raw_meta(&u.meta(), &v.meta(), keys));
-        self.rescale_limbs(&raw, k_drop)
+        self.rescale_limbs_owned(raw, k_drop)
     }
 
     /// Bookkeeping of the relinearized `1`-channel sum of [`Self::inner_product_hoisted_limbs`] before its rescale.
@@ -1844,7 +1873,6 @@ impl<'r> CkksEngine<'r> {
         let lvl = x.level().min(w_enc.level());
         assert!(w_enc.ct.k == k * n_out && lvl >= 2);
         let rl = self.ring.rlen();
-        let sh = Shape::RVec(n_out);
         let triples: Vec<(usize, usize, Vec<u64>, Vec<u64>, Vec<u64>)> = par_map(lvl * n_out, |jo| {
             let (j, o) = (jo / n_out, jo % n_out);
             let pr = &self.ring.pr[j];
@@ -1877,12 +1905,9 @@ impl<'r> CkksEngine<'r> {
             d1[j][dst.clone()].copy_from_slice(&r1);
             d2[j][dst].copy_from_slice(&r2);
         }
-        let digits = self.ring.mod_up(&d2, sh, &keys.layout);
-        let mut acc = self.ring.zero_qp(sh, lvl, keys.layout.specials.len());
-        self.ring.ks_acc_rkey(&digits, sh, (1, 0), |_| Some(&keys.relin), &mut acc);
-        let [u0, u1] = acc;
-        let ks0 = self.ring.mod_down(u0, sh, 1, &keys.layout.specials);
-        let ks1 = self.ring.mod_down(u1, sh, 1, &keys.layout.specials);
+        let [ks0, ks1] = self.ring.switch_rvec(&d2, n_out, &keys.layout, &[(1, &keys.relin)])
+            .pop().unwrap();
+        drop(d2);
         for j in 0..lvl {
             let pr = &self.ring.pr[j];
             for i in 0..n_out * rl {
@@ -2445,5 +2470,29 @@ mod tests {
         let raw_zz = eng.try_decrypt_raw_channel_coeffs(&sk, &ct_zz).unwrap();
         let max_zz = raw_zz[0].iter().map(|v| v.abs()).fold(0.0f64, f64::max);
         assert!(max_zz <= ct_zz.err_bound, "zero-message error {max_zz:.1} exceeded bound {:.1}", ct_zz.err_bound);
+    }
+}
+
+#[cfg(test)]
+mod constant_bias_tests {
+    use super::*;
+
+    #[test]
+    fn compact_bias_planes_match_full_inverse_embedding() {
+        for n in [16, 64, 1024, 2048] {
+            let ring = C127Ring::with_chain(n, &crate::c127_ctct_lora::Chain::rns30(n, 4, 2));
+            let eng = CkksEngine::new(&ring);
+            for scale in [2f64.powi(30), 2f64.powi(60), 1.004e18] {
+                for v in [0., -0., 0.5 / scale, -1.5 / scale, 0.01, -0.03125, 0.37123456789] {
+                    let old = eng.bias_plain_eval(v, scale, 4);
+                    let compact = eng.bias_planes(v, scale, 4);
+                    for (limb, planes) in old.iter().zip(compact) {
+                        for (run, expected) in limb.chunks_exact(n).zip(planes) {
+                            assert!(run.iter().all(|&x| x == expected), "n={n}, scale={scale}, value={v}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

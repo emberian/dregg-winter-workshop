@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The gap-rich `1`-limb uplift ([`crate::partial_uplift`]) and the `1`-scalar `RMSNorm` refresh on the 30-bit Vulkan
+//! The ordinary dense-key [`GpuCkks`] evaluator, the gap-rich `1`-limb uplift ([`crate::partial_uplift`]) and the `1`-scalar `RMSNorm` refresh on the 30-bit Vulkan
 //! pipeline ([`crate::c127_gpu`]: `ntt32`, `slot32`, `pw32`, `auto32`, `ks_r32`, `xof_a32`).
 //!
 //! Every stage runs on device-resident residues ([`DevCt`]). The ingress ciphertext is uploaded once (one limb, or the
@@ -12,7 +12,7 @@
 //! centred lift, so each device stage equals its CPU counterpart bit for bit, residues and bookkeeping
 //! (`tests::gpu_uplift_and_1scalar_rmsnorm_match_cpu_bit_exact`).
 
-use crate::c127_coeff_gemm::{CkksChannelCt, CtMeta};
+use crate::c127_coeff_gemm::{CkksChannelCt, CkksEngine, CkksServerKeys, CtMeta};
 use crate::c127_ctct_lora::{KsKey, RVecCt, DEG_W};
 use crate::c127_gpu::{dev32_to_mont64, mont32_of, mont64_to_dev32, pw32, DVec32, DevRKey32, DevWeights, GpuFhe};
 use crate::partial_uplift::{
@@ -56,50 +56,62 @@ fn int_mont32(v: i128, p: u64) -> u32 {
     mont32_of(v.rem_euclid(p as i128) as u64, p)
 }
 
-/// The uplift server's evaluation keys on the device, plus the CPU server whose bookkeeping and public plaintexts the
-/// device path shares.
-pub struct GpuUplift<'s, 'r> {
-    pub srv: &'s PartialUpliftServer<'r>,
-    encap: DevRKey32,
+/// Dense 30-bit CKKS evaluator. Only the ordinary relinearization key
+/// is needed for a sequence of bilinear FFNs. No uplift or rotation keys.
+pub struct GpuCkks<'s, 'r> {
+    eng: &'s CkksEngine<'r>,
+    keys: &'s CkksServerKeys,
     relin: DevRKey32,
-    trace_x: BTreeMap<usize, DevRKey32>,
-    w_rot: BTreeMap<usize, DevRKey32>,
+    // Only public plaintexts. The level and exact scale are part of the
+    // key because residual alignment can change a layer's input scale.
+    biases: std::cell::RefCell<BiasCache>,
 }
 
-impl<'s, 'r> GpuUplift<'s, 'r> {
-    /// Uploads `srv.keys` (encapsulation, relinearization, `Trace_X`, and `W`-rotation keys).
-    pub fn new(g: &mut GpuFhe<'_>, srv: &'s PartialUpliftServer<'r>) -> Result<Self, String> {
-        if !g.ring.is_rns30() || g.ring.n != srv.eng.ring.n || g.ring.pr.len() != srv.eng.ring.pr.len() {
-            return Err("GpuUplift needs the server's 30-bit ring on the device".into());
+#[derive(Default)]
+struct BiasCache {
+    limit: usize,
+    bytes: usize,
+    entries: BTreeMap<(usize, u64, Vec<u64>), Vec<DVec32>>,
+}
+
+impl<'s, 'r> GpuCkks<'s, 'r> {
+    pub fn new(g: &mut GpuFhe<'_>, eng: &'s CkksEngine<'r>, keys: &'s CkksServerKeys) -> Result<Self, String> {
+        if !g.ring.is_rns30() || g.ring.n != eng.ring.n || g.ring.l != eng.ring.l
+            || !g.ring.pr.iter().map(|p| p.p).eq(eng.ring.pr.iter().map(|p| p.p))
+        {
+            return Err("GpuCkks needs the evaluator's 30-bit ring on the device".into());
         }
-        let keys = srv.keys;
-        let encap = g.upload_rkey32(&keys.encap_ks)?;
-        let relin = g.upload_rkey32(&keys.ckks.relin)?;
-        let mut trace_x = BTreeMap::new();
-        for (&h, key) in &keys.trace_x_keys {
-            trace_x.insert(h, g.upload_rkey32(key)?);
+        Ok(Self { eng, keys, relin: g.upload_rkey32(&keys.relin)?, biases: Default::default() })
+    }
+
+    /// Keep up to `bytes` of compact public bias planes in VRAM for
+    /// repeated evaluations. Disabled by default; uncached layers stream.
+    pub fn set_bias_cache_limit(&mut self, bytes: usize) -> Result<(), String> {
+        let cache = self.biases.get_mut();
+        if bytes < cache.bytes {
+            return Err("bias cache limit is below current occupancy".into());
         }
-        let mut w_rot = BTreeMap::new();
-        for (&rot, key) in &keys.w_rot_keys {
-            w_rot.insert(rot, g.upload_rkey32(key)?);
-        }
-        Ok(Self { srv, encap, relin, trace_x, w_rot })
+        cache.limit = bytes;
+        Ok(())
+    }
+
+    pub fn bias_cache_bytes(&self) -> usize {
+        self.biases.borrow().bytes
     }
 
     pub fn free(self, g: &mut GpuFhe<'_>) {
-        g.free_rkey32(self.encap);
         g.free_rkey32(self.relin);
-        for key in self.trace_x.into_values().chain(self.w_rot.into_values()) {
-            g.free_rkey32(key);
+        for d in self.biases.into_inner().entries.into_values().flatten() {
+            g.free32(d);
         }
     }
 
     fn rl(&self) -> usize {
-        self.srv.eng.ring.rlen()
+        self.eng.ring.rlen()
     }
 
     fn p(&self, j: usize) -> u64 {
-        self.srv.eng.ring.pr[j].p
+        self.eng.ring.pr[j].p
     }
 
     // ------------------------------------------------------------------------
@@ -142,7 +154,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::try_add_channels`.
     pub fn add(&self, g: &mut GpuFhe<'_>, x: &DevCt, y: &DevCt) -> Result<DevCt, String> {
-        let m = self.srv.eng.add_meta(&x.meta, &y.meta)?;
+        let m = self.eng.add_meta(&x.meta, &y.meta)?;
         let mut b = Vec::with_capacity(m.level);
         let mut a = Vec::with_capacity(m.level);
         for j in 0..m.level {
@@ -170,7 +182,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::drop_level_to`.
     pub fn drop_to(&self, g: &mut GpuFhe<'_>, x: &DevCt, lvl: usize) -> Result<DevCt, String> {
-        let meta = self.srv.eng.drop_meta(&x.meta, lvl)?;
+        let meta = self.eng.drop_meta(&x.meta, lvl)?;
         Ok(DevCt { b: self.copy_limbs(g, &x.b, lvl)?, a: self.copy_limbs(g, &x.a, lvl)?, meta })
     }
 
@@ -181,7 +193,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::rescale_limbs` of an owned ciphertext: one `ModDown` dividing out the top `k_drop` primes.
     pub fn rescale_limbs_owned(&self, g: &mut GpuFhe<'_>, x: DevCt, k_drop: usize) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
+        let eng = self.eng;
         eng.check_meta_budget(&x.meta).map_err(|e| format!("rescale_limbs input overflowed Q_lvl / 2: {e}"))?;
         let lvl = x.level();
         if k_drop == 0 || lvl <= k_drop {
@@ -220,30 +232,52 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
     /// `CkksEngine::add_bias_plain`: the public bias `bias[c]` on channel `c`. The encodings are public plaintexts
     /// computed on the host (one per distinct value) and uploaded; the ciphertext stays on the device.
     pub fn add_bias_channels(&self, g: &mut GpuFhe<'_>, x: DevCt, bias: &[f64]) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
+        let eng = self.eng;
         let (k, lvl) = (x.meta.k, x.level());
         if bias.len() != k {
             return Err(format!("add_bias_plain: {} biases for {k} channels", bias.len()));
         }
-        let mut enc: BTreeMap<u64, Vec<Vec<u64>>> = BTreeMap::new();
-        for &v in bias {
-            enc.entry(v.to_bits()).or_insert_with(|| eng.bias_plain_eval(v, x.meta.scale, lvl));
-        }
-        for j in 0..lvl {
-            let per: BTreeMap<u64, Vec<u32>> = enc.iter().map(|(&bits, pt)| (bits, mont64_to_dev32(&pt[j], self.p(j)))).collect();
-            let rep: Vec<u32> = bias.iter().flat_map(|v| per[&v.to_bits()].iter().copied()).collect();
-            let d = g.upload32(&rep)?;
-            g.pw32("bias32", pw32::ADD, &x.b[j], Some(&d), None, j, j, 0, 0, 0)?;
-            g.free32(d);
-        }
         let meta = eng.bias_meta(&x.meta, bias);
         eng.check_meta_budget(&meta).map_err(|e| format!("add_bias_plain overflowed Q_lvl / 2: {e}"))?;
+        let mut cache = self.biases.borrow_mut();
+        let key = (cache.limit > 0).then(|| (lvl, x.meta.scale.to_bits(), bias.iter().map(|v| v.to_bits()).collect()));
+        let add = |g: &mut GpuFhe<'_>, j: usize, d: &DVec32| {
+            g.add_planes32(j, &x.b[j], d)
+        };
+        if let Some(hit) = key.as_ref().and_then(|k| cache.entries.get(k)) {
+            for (j, d) in hit.iter().enumerate() {
+                add(g, j, d)?;
+            }
+        } else {
+            let mut enc = BTreeMap::new();
+            for &v in bias {
+                enc.entry(v.to_bits()).or_insert_with(|| eng.bias_planes(v, x.meta.scale, lvl));
+            }
+            let bytes = k * lvl * DEG_W * 4;
+            let retain = key.filter(|_| bytes <= cache.limit - cache.bytes);
+            let mut expanded = Vec::new();
+            for j in 0..lvl {
+                let per: BTreeMap<u64, Vec<u32>> = enc.iter().map(|(&bits, pt)| (bits, mont64_to_dev32(&pt[j], self.p(j)))).collect();
+                let rep: Vec<u32> = bias.iter().flat_map(|v| per[&v.to_bits()].iter().copied()).collect();
+                let d = g.upload32(&rep)?;
+                add(g, j, &d)?;
+                if retain.is_some() {
+                    expanded.push(d);
+                } else {
+                    g.free32(d);
+                }
+            }
+            if let Some(key) = retain {
+                cache.entries.insert(key, expanded);
+                cache.bytes += bytes;
+            }
+        }
         Ok(DevCt { meta, ..x })
     }
 
     /// Relinearization of `(d0, d1, d2)` over primes `0..lvl` into `(d0, d1)` with the `s^2` key (in place).
     fn relin_into(&self, g: &mut GpuFhe<'_>, d0: &[DVec32], d1: &[DVec32], d2: Vec<DVec32>) -> Result<(), String> {
-        let lay = &self.srv.keys.ckks.layout;
+        let lay = &self.keys.layout;
         let lvl = d2.len();
         let len = d2[0].len;
         let digits = g.mod_up32(&d2, lay)?;
@@ -273,7 +307,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
 
     /// `CkksEngine::bilinear_gate_limbs`: Hadamard tensor, relinearization, `k_drop`-limb rescale.
     pub fn bilinear_limbs(&self, g: &mut GpuFhe<'_>, u: &DevCt, v: &DevCt, k_drop: usize) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
+        let eng = self.eng;
         eng.check_meta_budget(&u.meta).map_err(|e| format!("bilinear_gate left operand overflowed Q / 2: {e}"))?;
         eng.check_meta_budget(&v.meta).map_err(|e| format!("bilinear_gate right operand overflowed Q / 2: {e}"))?;
         let lvl = u.level().min(v.level());
@@ -295,13 +329,13 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
             d2.push(x2);
         }
         self.relin_into(g, &d0, &d1, d2)?;
-        let raw = DevCt { b: d0, a: d1, meta: eng.bilinear_raw_meta(&u.meta, &v.meta, &self.srv.keys.ckks) };
+        let raw = DevCt { b: d0, a: d1, meta: eng.bilinear_raw_meta(&u.meta, &v.meta, self.keys) };
         self.rescale_limbs_owned(g, raw, k_drop)
     }
 
     /// `CkksEngine::inner_product_hoisted_limbs` with `k_drop = 1` (`sum_c u_c v_c`, one channel).
     pub fn inner_product(&self, g: &mut GpuFhe<'_>, u: &DevCt, v: &DevCt) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
+        let eng = self.eng;
         eng.check_meta_budget(&u.meta).map_err(|e| format!("inner_product_hoisted left operand overflowed Q / 2: {e}"))?;
         eng.check_meta_budget(&v.meta).map_err(|e| format!("inner_product_hoisted right operand overflowed Q / 2: {e}"))?;
         let (k, lvl, rl) = (u.meta.k, u.level().min(v.level()), self.rl());
@@ -322,38 +356,8 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
             d2.push(x2);
         }
         self.relin_into(g, &d0, &d1, d2)?;
-        let raw = DevCt { b: d0, a: d1, meta: eng.inner_product_raw_meta(&u.meta, &v.meta, &self.srv.keys.ckks) };
+        let raw = DevCt { b: d0, a: d1, meta: eng.inner_product_raw_meta(&u.meta, &v.meta, self.keys) };
         self.rescale_owned(g, raw)
-    }
-
-    /// `PartialUpliftServer::apply_automorphism`: one key-switched `(h, rot)` automorphism.
-    fn automorphism_ks(&self, g: &mut GpuFhe<'_>, x: &DevCt, (h, rot): (usize, usize), key: &DevRKey32, cpu_key: &KsKey) -> Result<DevCt, String> {
-        let lay = &self.srv.keys.ckks.layout;
-        let lvl = x.level();
-        let digits = g.mod_up32(&x.a, lay)?;
-        let acc = g.zero_qp32(x.a[0].len, lvl, lay.specials.len())?;
-        g.ks_acc_rkey32(&digits, lvl, (h, rot), key, &acc)?;
-        g.free_digits32(digits);
-        let [u0, u1] = acc;
-        let b = g.mod_down32(u0, &lay.specials, 1)?;
-        let a = g.mod_down32(u1, &lay.specials, 1)?;
-        for j in 0..lvl {
-            g.auto32(j, &b[j], &x.b[j], (h, rot), true)?;
-        }
-        Ok(DevCt { b, a, meta: self.srv.automorphism_meta(&x.meta, cpu_key) })
-    }
-
-    /// `PartialUpliftServer::mul_const_rescale_to_scale`.
-    pub fn mul_const_rescale_to_scale(&self, g: &mut GpuFhe<'_>, x: &DevCt, alpha: f64, beta: f64, target_scale: f64) -> Result<DevCt, String> {
-        let (alpha_int, raw_meta) = self.srv.const_graft_meta(&x.meta, alpha, target_scale);
-        let lvl = x.level();
-        let raw = DevCt { b: self.copy_limbs(g, &x.b, lvl)?, a: self.copy_limbs(g, &x.a, lvl)?, meta: raw_meta };
-        self.scale_int_in_place(g, &raw, alpha_int)?;
-        let res = self.rescale_owned(g, raw)?;
-        if beta != 0.0 {
-            return self.add_bias(g, res, beta);
-        }
-        Ok(res)
     }
 
     // ------------------------------------------------------------------------
@@ -392,7 +396,7 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         w_quant: f64,
         rescale_spec: Option<(usize, f64)>,
     ) -> Result<DevCt, String> {
-        let eng = self.srv.eng;
+        let eng = self.eng;
         eng.check_meta_budget(&x.meta).map_err(|e| format!("matmul_plain input overflowed Q_lvl / 2: {e}"))?;
         if x.meta.k != w.k {
             return Err(format!("matmul_plain: {} channels into a {} x {} weight", x.meta.k, w.k, w.n_out));
@@ -454,11 +458,89 @@ impl<'s, 'r> GpuUplift<'s, 'r> {
         if let Some(bo) = &w.b_out {
             p = self.add_bias_channels(g, p, bo)?;
         }
-        let x_aligned = self.drop_to(g, x, p.level())?;
-        let out = self.add(g, &p, &x_aligned)?;
-        self.free_ct(g, p);
-        self.free_ct(g, x_aligned);
-        Ok(out)
+        // Dropping levels keeps the low limbs of x. Add that borrowed
+        // prefix to the owned projection without copying either operand.
+        let aligned = self.eng.drop_meta(&x.meta, p.level())?;
+        p.meta = self.eng.add_meta(&p.meta, &aligned)?;
+        for j in 0..p.level() {
+            g.pw32("residual32", pw32::ADD, &p.b[j], Some(&x.b[j]), None, j, j, 0, 0, 0)?;
+            g.pw32("residual32", pw32::ADD, &p.a[j], Some(&x.a[j]), None, j, j, 0, 0, 0)?;
+        }
+        Ok(p)
+    }
+}
+
+/// The uplift server's evaluation keys on the device, plus the CPU server whose bookkeeping and public plaintexts the
+/// device path shares.
+pub struct GpuUplift<'s, 'r> {
+    pub srv: &'s PartialUpliftServer<'r>,
+    encap: DevRKey32,
+    dense: GpuCkks<'s, 'r>,
+    trace_x: BTreeMap<usize, DevRKey32>,
+    w_rot: BTreeMap<usize, DevRKey32>,
+}
+
+impl<'s, 'r> std::ops::Deref for GpuUplift<'s, 'r> {
+    type Target = GpuCkks<'s, 'r>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.dense
+    }
+}
+
+impl<'s, 'r> GpuUplift<'s, 'r> {
+    /// Uploads `srv.keys` (encapsulation, relinearization, `Trace_X`, and `W`-rotation keys).
+    pub fn new(g: &mut GpuFhe<'_>, srv: &'s PartialUpliftServer<'r>) -> Result<Self, String> {
+        let keys = srv.keys;
+        let dense = GpuCkks::new(g, srv.eng, &keys.ckks)?;
+        let encap = g.upload_rkey32(&keys.encap_ks)?;
+        let mut trace_x = BTreeMap::new();
+        for (&h, key) in &keys.trace_x_keys {
+            trace_x.insert(h, g.upload_rkey32(key)?);
+        }
+        let mut w_rot = BTreeMap::new();
+        for (&rot, key) in &keys.w_rot_keys {
+            w_rot.insert(rot, g.upload_rkey32(key)?);
+        }
+        Ok(Self { srv, encap, dense, trace_x, w_rot })
+    }
+
+    pub fn free(self, g: &mut GpuFhe<'_>) {
+        g.free_rkey32(self.encap);
+        self.dense.free(g);
+        for key in self.trace_x.into_values().chain(self.w_rot.into_values()) {
+            g.free_rkey32(key);
+        }
+    }
+
+    /// `PartialUpliftServer::apply_automorphism`: one key-switched `(h, rot)` automorphism.
+    fn automorphism_ks(&self, g: &mut GpuFhe<'_>, x: &DevCt, (h, rot): (usize, usize), key: &DevRKey32, cpu_key: &KsKey) -> Result<DevCt, String> {
+        let lay = &self.srv.keys.ckks.layout;
+        let lvl = x.level();
+        let digits = g.mod_up32(&x.a, lay)?;
+        let acc = g.zero_qp32(x.a[0].len, lvl, lay.specials.len())?;
+        g.ks_acc_rkey32(&digits, lvl, (h, rot), key, &acc)?;
+        g.free_digits32(digits);
+        let [u0, u1] = acc;
+        let b = g.mod_down32(u0, &lay.specials, 1)?;
+        let a = g.mod_down32(u1, &lay.specials, 1)?;
+        for j in 0..lvl {
+            g.auto32(j, &b[j], &x.b[j], (h, rot), true)?;
+        }
+        Ok(DevCt { b, a, meta: self.srv.automorphism_meta(&x.meta, cpu_key) })
+    }
+
+    /// `PartialUpliftServer::mul_const_rescale_to_scale`.
+    pub fn mul_const_rescale_to_scale(&self, g: &mut GpuFhe<'_>, x: &DevCt, alpha: f64, beta: f64, target_scale: f64) -> Result<DevCt, String> {
+        let (alpha_int, raw_meta) = self.srv.const_graft_meta(&x.meta, alpha, target_scale);
+        let lvl = x.level();
+        let raw = DevCt { b: self.copy_limbs(g, &x.b, lvl)?, a: self.copy_limbs(g, &x.a, lvl)?, meta: raw_meta };
+        self.scale_int_in_place(g, &raw, alpha_int)?;
+        let res = self.rescale_owned(g, raw)?;
+        if beta != 0.0 {
+            return self.add_bias(g, res, beta);
+        }
+        Ok(res)
     }
 
     // ------------------------------------------------------------------------

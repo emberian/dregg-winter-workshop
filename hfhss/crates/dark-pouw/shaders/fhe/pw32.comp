@@ -11,6 +11,7 @@
 //   11 MULADD_VC d = d + s v c_d
 //   12 DOT_CH    d (+)= sum_{c < flags} s[c count + g] v[c count + g]   (c_s != 0: accumulate)
 //   13 BCAST     d = s[g mod vlen] v[g / vlen]   (one `R` element times a per-channel constant)
+//   14 ADD_PLANES d += s[g / vlen]              (one scalar per W plane)
 // Constants `c_s`, `c_d` are 32-bit Montgomery forms; every product is a Montgomery product.
 #version 450
 #extension GL_GOOGLE_include_directive : require
@@ -84,5 +85,7 @@ void main() {
         d[g] = acc;
     } else if (m == 13u) {
         d[g] = montmul32(s[g % pc.vlen], v[g / pc.vlen], p, mu);
+    } else if (m == 14u) {
+        d[g] = addmod32(d[g], s[g / pc.vlen], p);
     }
 }
