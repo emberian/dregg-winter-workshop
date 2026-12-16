@@ -9,6 +9,7 @@ use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 
 use super::{demo_seed, hex, refused};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use crate::inference::{
     stream_query_from_bytes, InferenceError, Ptq1MatrixWorker, StreamReinsPireClient,
     StreamReinsPireServer, PTQ1_GROUP as WIDTH, PTQ1_TILE_BYTES,
@@ -68,7 +69,7 @@ struct Trial {
     upload_bytes: usize,
     query_bytes: usize,
     answer_bytes: usize,
-    receipt_bytes: usize,
+    receipt_bytes: Vec<u8>,
     query_root: [u8; 32],
 }
 
@@ -160,7 +161,7 @@ fn run(seed: u16) -> TrialResult<Value> {
             upload_bytes: client.upload_bytes(),
             query_bytes: wire.len(),
             answer_bytes: reply.wire_bytes(),
-            receipt_bytes: signed.to_bytes().len(),
+            receipt_bytes: signed.to_bytes().to_vec(),
             query_root: auth.query_root,
         })
     };
@@ -189,12 +190,20 @@ fn run(seed: u16) -> TrialResult<Value> {
         .ok_or("empty output")?;
     Ok(json!({
         "title": "Find a pattern in an encrypted signal",
+        "receipt_digest_hex": hex(&bound.receipt_digest()),
+        "output_digest_hex": hex(&bound.output_digest()),
+        "projections": [
+            {"altered": true, "query_root_hex": hex(&bad.query_root), "key_reads": bad.key_reads,
+             "receipt_b64": BASE64.encode(&bad.receipt_bytes), "receipt_bytes": bad.receipt_bytes.len()},
+            {"altered": false, "query_root_hex": hex(&good.query_root), "key_reads": good.key_reads,
+             "receipt_b64": BASE64.encode(&good.receipt_bytes), "receipt_bytes": good.receipt_bytes.len()}
+        ],
         "profile": format!("StreamReinsPIRe · PTQ1 · test ring n = {}", params.n),
         "steps": [
             {"role": "Client", "action": "Encrypt a noisy pattern",
              "detail": format!("Seed {seed} hides pattern {target} in {WIDTH} samples. The client signs the encrypted query and key upload. Query root {}…", hex(&good.query_root[..8]))},
             {"role": "Worker", "action": "Score every pattern",
-             "detail": format!("The worker projects one encrypted row onto {WIDTH} Walsh patterns and signs a {} B receipt with Ed25519 and ML-DSA-44.", good.receipt_bytes)},
+             "detail": format!("The worker projects one encrypted row onto {WIDTH} Walsh patterns and signs a {} B receipt with Ed25519 and ML-DSA-44.", good.receipt_bytes.len())},
             {"role": "Verifier", "action": "Reject a signed wrong answer",
              "detail": format!("In a separate session the worker changed one coefficient before signing. The receipt verified, but the sketch failed with {} decryption key reads.", bad.key_reads)},
             {"role": "Client", "action": "Check the receipt and the arithmetic",
@@ -221,6 +230,13 @@ mod tests {
         let (status, report) = route_waiting("POST", "/v1/lab/projection/run", br#"{"seed":7}"#);
         assert_eq!(status, 200, "{report}");
         assert_eq!(report["metrics"][3]["value"], "0 / 1");
+        use base64::Engine;
+        for trial in report["projections"].as_array().unwrap() {
+            let wire = super::BASE64.decode(trial["receipt_b64"].as_str().unwrap()).unwrap();
+            let signed = crate::stream_dispute::SignedStreamReceipt::from_bytes(&wire).unwrap();
+            assert!(signed.verify_worker_sig());
+            assert_eq!(super::hex(&signed.receipt.query_root), trial["query_root_hex"]);
+        }
         assert!(report["steps"][4]["detail"]
             .as_str()
             .unwrap()

@@ -464,9 +464,45 @@ return `title`, `profile`, ordered `steps` with `role`, `action` and
 | `POST /v1/lab/market/run` | `{seed}` | Verify signed offers against a local model manifest and simulated bonds. Redraw after the selected operator starts unbonding. |
 | `POST /v1/lab/projection/run` | `{seed}` | Run an encrypted pattern match on a small insecure test ring, including a signed incorrect answer that fails the arithmetic check. |
 | `POST /v1/lab/tab/run` | `{seed,ticks}` | Release 1–8 ticks, collect a cumulative voucher in the grace period and refund the unused balance in memory. |
-| `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, lab_notary?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless `lab_notary: true`, which signs a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee (not a WebPKI attestation). |
+| `POST /v1/lab/naming/register` | `{mode: "scoped_secret" \| "scoped_public" \| "web_attested" \| "global_handle", name, domain?, scope_secret_hex?, owner_root_hex?, lab_notary?, include_artifacts?}` or `{reset: true}` | Registration into a lab-owned `ObliviousDirectory` (depth 8, 32 registrations, then `409`). `global_handle` runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof (`proof_bytes: 0`). `web_attested` is `422` unless `lab_notary: true`, which signs a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee (not a WebPKI attestation). |
 | `POST /v1/lab/naming/pir-query` | `{mode, name, domain?, scope_secret_hex?, owner_root_hex?, tamper?}` | `EpochPirMirror` snapshot of the lab directory (cached per root) and an `EpochPirClient` lookup: `result` `hit` \| `gap_miss` \| `rejected`, `gap_lo_hex`, `gap_hi_hex`, `non_existence_verified`, `record`, `sk_reads`, `pir_ms`, `compile_ms`. |
-| `POST /v1/lab/ble/demo` | `{message? (≤256 B), corrupt_roommate?, tier?: "everyday80" \| "standard128"}` | `DRGBLE1` depth-12, 3-choice Cuckoo: register alice and a roommate, encrypt, `Phi71LnpLiteZk` decryptability proof, verify, decrypt, roommate isolation. The message itself is sealed under the 32-byte `k_note` with AES-128-GCM by the route. |
+| `POST /v1/lab/ble/demo` | `{message? (≤256 B), corrupt_roommate?, include_artifacts?, tier?: "everyday80" \| "standard128"}` | `DRGBLE1` depth-12, 3-choice Cuckoo: register alice and a roommate, encrypt, `Phi71LnpLiteZk` decryptability proof, verify, decrypt, roommate isolation. The message itself is sealed under the 32-byte `k_note` with AES-128-GCM by the route. |
 | `POST /v1/lab/lair/step` | `{action: "umem_turn" \| "soonvar_pipeline" \| "lvar_narrow" \| "reactive_stream" \| "ratchet" \| "reset", ...}` | `PrefixRadixUmem` turns with blind frames (50 B per blind sibling) and `diff_since`; `Soonvar` `call_on_soon` chains; LVar interval narrowing ending in `Unsatisfiable` (`disjoint: true`); a standing `ReactiveTrigger` with replay refusal; `MetaOp::RatchetOptimize` trials (`trial: "valid_optimization" \| "goodhart_lobotomy" \| "zero_drop_spam"`). |
 | `POST /v1/lab/poa/step` | `{action: "reset" \| "status" \| "post_mail" \| "spam_1000_mails" \| "seal_and_step_beacon" \| "self_scheduled_wakeup" \| "roll_epoch", amount?, attack?: "floor_breach" \| "epoch_overspend" \| "reroll_beacon" \| "mail_pump"}` | A Public Operatorless Agent (`CommonsMindState`): every step goes through `apply_keeper_step`; `state` reports `vault_free`, `floor_reserve`, `mail_gas_escrow`, `epoch`, `epoch_spent`, `max_epoch_spend`, `episode_seq`, `tree_root_hex`. |
-| `POST /v1/lab/zolean/prove` | `{tactic: "u64_lrat_forall" \| "farkas_lia" \| "pac_grobner_z" \| "union_find_cc" \| "swar_custom_inductive", trap?, profile?: "standard128" \| "everyday80"}` | Builds the certificate, proves on the SemVm, verifies: `accepted`, `refusal`, `refusal_stage`, `semvm_activations`, `region_histogram`, `proof_bytes`, `prove_ms`, `verify_ms`. Traps per tactic are listed in `traps_available`. |
+| `POST /v1/lab/zolean/prove` | `{tactic: "u64_lrat_forall" \| "farkas_lia" \| "pac_grobner_z" \| "union_find_cc" \| "swar_custom_inductive", trap?, include_artifacts?, profile?: "standard128" \| "everyday80"}` | Builds the certificate, proves on the SemVm, verifies: `accepted`, `refusal`, `refusal_stage`, `semvm_activations`, `region_histogram`, `proof_bytes`, `prove_ms`, `verify_ms`. Traps per tactic are listed in `traps_available`. |
+
+### Inspecting a Lab result
+
+The browser requests `include_artifacts: true` for the three proof-producing
+operations below. In these Lab responses `proof_bytes` is a numeric count.
+Decode each `_b64` field with standard Base64. **Download object JSON**
+exports a `dregg.image/1` file with linked public values, Base64 bytes and
+SHA-256 digests. The browser benchmark exports the final sample in each
+mode this way. Its **Measurement JSON** contains just the run statistics.
+A zero or null proof size
+means the operation produced no proof. Older servers may report only a size.
+
+| Operation | Public bytes in the response |
+| --- | --- |
+| Global handle registration | `proof_b64` contains the MVH1 proof. `public_io_le_b64` contains the 33 public little-endian 64-bit words. |
+| DRGBLE1 | `proof_b64` is the complete escrow receipt for three paths. `ciphertext_b64` and `anchor_hex` carry the ciphertext and its 96-byte anchor. |
+| Reflective kernel | `proof_b64` is the SemVM candidate for `public_statement`. For a custom inductive, decode `cert_b64` and take the `proof_bytes` bytes at `proof_offset` inside that certificate. Check `accepted` before relying on a daemon verdict. |
+
+Each role trace also returns its synthetic public objects. Follow
+`adverts` to the signed offers, `projections[].receipt_b64` to each signed
+answer and `tab.claim_instruction_hex` to the cumulative claim. The browser
+can check the Ed25519 signatures on both projection receipts, including
+the one whose arithmetic failed, and reconcile the claim with the payouts
+and refund. EpochPIR misses include the eight `gap_merkle_path_hex` siblings
+needed to recompute the supplied gap root.
+
+Only use test data. The Lab daemon sees the submitted names, scope secrets
+and messages. The page omits scope secrets, recovered note keys and decrypted
+messages from copied reports and the shared object browser. API clients should
+treat the full wire response as private.
+
+Run `node scripts/lab-image-check.mjs http://127.0.0.1:47921` in `web/` with
+a disposable instance of `protocol_lab_serve`, Playwright, Chrome and built
+vault modules. This starts Vite, registers two test names, writes a Lair
+prefix, posts one lab message and advances the lab agent. It also exercises
+the browser checks, image export and local PoI prover.

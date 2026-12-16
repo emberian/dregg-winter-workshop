@@ -1,5 +1,5 @@
-import { base64ToBytes, bytesToHex, concatBytes, textBytes, u32le } from "../encoding";
-import osaka from "./osaka.json";
+import { bytesToHex, concatBytes, textBytes, u32le } from "../encoding";
+import { osakaCapture, queryOsaka } from "./osaka-history";
 
 const tip = 74;
 const upload = 3200;
@@ -8,39 +8,16 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 // The Rust query verifies the exact archive bytes used below, including the
 // final edge into the evidence and the order. The bank reads are a drill.
 async function preflight(paid: boolean) {
-  const packed = (window as Window & { DREGG_FILES?: Record<string, string> }).DREGG_FILES?.["dregg_history.wasm"];
-  const wasm = packed
-    ? base64ToBytes(packed).slice().buffer
-    : await (await fetch("/dregg_history.wasm")).arrayBuffer();
-  const data = osaka.map((s) => (s ? base64ToBytes(s) : undefined));
-  const headers: Uint8Array[] = [];
-  let report = "";
-  const { instance } = await WebAssembly.instantiate(wasm, {
-    desk: {
-      read(key: number, ptr: number, capacity: number) {
-        const b = data[key];
-        if (!b || b.length > capacity) return 0;
-        new Uint8Array(api.memory.buffer, ptr, b.length).set(b);
-        if (key > 4) headers.push(b);
-        return b.length;
-      },
-      report(ptr: number, n: number) {
-        report = new TextDecoder().decode(new Uint8Array(api.memory.buffer, ptr, n));
-      },
-    },
-  });
-  const api = instance.exports as unknown as {
-    memory: WebAssembly.Memory;
-    query: (mask: number, limit: number, execute: boolean) => number;
-  };
-  if (!api.query(paid ? 1 : 2, 64, true)) throw Error(report || "Archive verification failed");
-  const proof = data[paid ? 3 : 4]!;
+  const capture = osakaCapture(paid);
+  const { ok, result } = await queryOsaka(capture);
+  if (!ok) throw Error(result || "Archive verification failed");
+  const { headers, proof, pin, paidOrder } = capture;
   if (
     headers.length !== (paid ? 64 : 48) ||
     (paid ? proof.length <= upload || proof.length > 2 * upload : proof.length > 3500)
   )
     throw Error("Unexpected archive or witness size");
-  return { headers, proof, pin: data[0]!, scope: data[1]!.slice(156, 188) };
+  return { headers, proof, pin, scope: paidOrder.slice(156, 188) };
 }
 
 // SDK origin/adapter/history.rs::delta. Each patch costs four bytes plus
@@ -92,6 +69,14 @@ function plan({ headers, pin, scope }: Capture) {
   return pages;
 }
 
+// Compare a bank read to one journal entry. In the staged claim only the
+// 12-byte prefix and the bytes already written have defined contents.
+export function matchesJournal(observed?: Uint8Array, expected?: Uint8Array, required = expected?.length) {
+  if (!observed || !expected) return observed === expected;
+  return observed.length === expected.length &&
+    expected.subarray(0, required).every((value, i) => observed[i] === value);
+}
+
 export function mountHandoff(root: HTMLElement, run: string): void {
   const paid = run === "sol-eth-paid";
   if (!paid && run !== "sol-eth-refund") throw Error("Expected a SOL → ETH order");
@@ -103,7 +88,6 @@ export function mountHandoff(root: HTMLElement, run: string): void {
       <label>Fresh bank read<select data-bank>
         <option value="landed">Page committed</option>
         <option value="prior">Page still pending</option>
-        <option value="changed">One byte differs</option>
         <option value="settled">Already settled</option>
       </select></label>
       <label>Recovery material<select data-access>
@@ -178,17 +162,9 @@ export function mountHandoff(root: HTMLElement, run: string): void {
         // no separate witness account yet.
         const prior = predicted === stage ? undefined : records[i - 1];
         const observed = (bank.value === "prior" ? prior : predicted)?.slice();
-        if (observed && bank.value === "changed") observed[40] = observed[40]! ^ 1;
-        // Match either journal entry, without trusting the sender's page count.
-        // A witness stage has a 12-byte prefix and only the written bytes count.
-        const matches = (expected?: Uint8Array) => {
-          if (!observed || !expected) return observed === expected;
-          const size = expected === stage ? upload + 12 : expected.length;
-          return (
-            observed.length === expected.length && expected.subarray(0, size).every((v, k) => observed[k] === v)
-          );
-        };
-        const committed = matches(predicted) ? i + 1 : matches(prior) ? i : -1;
+        const required = predicted === stage ? upload + 12 : predicted.length;
+        const committed = matchesJournal(observed, predicted, required) ? i + 1
+          : matchesJournal(observed, prior) ? i : -1;
         if (committed < 0)
           return show(
             "Stop · The account differs from the journal. Recheck the bank and order before sending anything.",

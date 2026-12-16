@@ -1,0 +1,26 @@
+{
+  "2hEhHB9AMTKwcxvtGnuzYRqoQ3MKpkU9Wx6CGqkXB1nfwRCAExTxfscmNMgLKLV7WgvEj4DoLvJ47tXu1LXFESPZ": {
+    "name": "send",
+    "sha256": "5e42aad67637e3aa758594408a5800b35427a69e951437aae925c02aad3f5f1e"
+  },
+  "4t2ubxjTxF1d6XEYHQqfUzgp236GnLDfVX3q6hSFFQNFwMsFLbpSpXL2pWHkrwXbsd4c9tnHNxgEzxPtSprXa2E7": {
+    "name": "return",
+    "sha256": "823f127a5d414c92b48310ba7289375c377a35a8ce5c10f0ad2b304ddac6eb05"
+  },
+  "4HZq8bYi6fxFcufVRE9G7CHCnmGaBE1Jdt7PgeGgmpzNdS1ahR7Fn4MjkpgiyHhTxu9zxAT9PBcgAuXoxgp6Aw5i": {
+    "name": "swap",
+    "sha256": "a4a649feaa605239c2de57ccb3cea3e66c32e80f739fd43d121171d740bae613"
+  },
+  "3yYZwUmLtzaBH766v7CWXPr2P9tVtyL1pfC3W8ekdThrBoSrqoU8pCDnEWJFwHNU4LhH1jJDNSUWATeM3BFuY5qy": {
+    "name": "payword-1",
+    "sha256": "fdebefc0d62de9e8b27f032d3972775874290856bde0fe84c9d5634668e25671"
+  },
+  "3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK": {
+    "name": "payword-2",
+    "sha256": "ca5b8f72a025695ccc56cffc90bfb52f7ee76599594e8022ec0153f63ae09c6b"
+  },
+  "6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h": {
+    "name": "payword-browser",
+    "sha256": "7c99d5fb32746305830aa1ab34800bb769e462578d2e28aa1668d853224803f3"
+  }
+}

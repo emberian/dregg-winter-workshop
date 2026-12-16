@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::inference::{Ptq1MatrixWorker, PTQ1_GROUP, PTQ1_TILE_BYTES};
 use crate::operator_keys::{derive_operator_keys, OperatorKeys};
 use crate::worker_discovery::{
-    DiscoveryError, HostedLayers, OperatorChainState, SignedWorkerAdvert, WorkerAdvertPayload,
+    DiscoveryError, HostedLayers, OperatorChainState, SignedWorkerAdvert, SignedWorkerAdvertJson, WorkerAdvertPayload,
     WorkerClusterDirectory,
 };
 
@@ -121,6 +121,7 @@ fn run(seed: u16) -> Result<Value, DiscoveryError> {
         100,
     );
     let mut records = Vec::new();
+    let mut adverts = Vec::new();
     for (name, bond, offers) in [
         (
             "cedar",
@@ -148,6 +149,7 @@ fn run(seed: u16) -> Result<Value, DiscoveryError> {
             };
             let advert = SignedWorkerAdvert::sign(payload, &keys.ed448, &keys.mldsa44)?;
             directory.ingest_verified(&advert, &state, SLOT)?;
+            adverts.push(SignedWorkerAdvertJson::from(&advert));
         }
         records.push(state);
     }
@@ -198,6 +200,9 @@ fn run(seed: u16) -> Result<Value, DiscoveryError> {
 
     Ok(json!({
         "title": "Find a worker for both layers",
+        "manifest_root_hex": super::hex(&model.ptq1_merkle_root),
+        "adverts": adverts,
+        "primary": endpoint, "alternate": alternate.endpoint,
         "profile": "Local discovery · DRGWADV1 · Ed448 + ML-DSA-44",
         "steps": [
             {"role": "Model publisher", "action": "Commit the model", "detail": format!(
@@ -233,6 +238,8 @@ mod tests {
             super::super::route_waiting("POST", "/v1/lab/market/run", br#"{"seed":7}"#);
         assert_eq!(status, 200, "{report}");
         let metrics = &report["metrics"];
+        assert_eq!(report["adverts"].as_array().unwrap().len(), 3);
+        assert_eq!(report["adverts"][0]["manifest_root_hex"], report["manifest_root_hex"]);
         assert_eq!(metrics[0]["value"], "2 of 3");
         let mut pair = [
             metrics[1]["value"].as_str().unwrap(),

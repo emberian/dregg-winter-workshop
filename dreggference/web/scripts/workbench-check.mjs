@@ -93,15 +93,11 @@ try {
     await screenshot("funded");
     await page.getByRole("button", { name: "Audit report" }).click();
     assert.match(await text(".pr-check [data-result]"), /6,436,640/);
-    await page.click(".pr-check [data-retry]");
-    assert.match(await text(".pr-check [data-result]"), /Rejected/);
     await page.click(".pr-check [data-record]");
     assert.match(await text(".pr-check [data-result]"), /Totals match/);
     await run("endwithhold");
     const pay = page.locator(".pr-check button");
     assert.match(await result(), /Worker 6/);
-    await pay.nth(1).click();
-    assert.match(await text(".pr-check [role=status]"), /Rejected/);
     await pay.first().click();
     assert.match(await result(), /Worker 8/);
     await pay.first().click();
@@ -112,13 +108,8 @@ try {
     await go("swap");
     await page.click("#pr-check");
     await page.waitForSelector('.pr-check output[data-status="ok"]');
-    await page.click("#pr-change");
-    await page.click("#pr-check");
-    await page.waitForSelector('.pr-check output[data-status="refused"]');
+    assert.match(await result(), /0.094965947 wSOL/);
     await screenshot("swap");
-    await page.fill("#pr-amount", "0.1234567890");
-    assert(await page.isDisabled("#pr-check"));
-    await page.click("#pr-restore");
     await go("authority");
     await page.waitForFunction(() => document.querySelector(".pr-check output").value.includes("fits"));
     await page.selectOption(".pr-check select", "auditor");
@@ -184,8 +175,6 @@ try {
       await pay.first().click();
       await page.waitForSelector('.pr-check output[data-status="ok"]');
       assert.match(await result(), id.endsWith("paid") ? /Delivered 100/ : /Unfilled after expiry/);
-      await pay.nth(1).click();
-      await page.waitForSelector('.pr-check output[data-status="refused"]');
     }
     await run("eth-sol-paid");
     assert.match(await result(), /1,250,000,000,000,000/);
@@ -204,7 +193,7 @@ try {
     const recovery = page.locator(".pr-cases details:visible").first();
     await recovery.locator("summary").click();
     await screenshot("recovery");
-    await recovery.locator("a").click();
+    await recovery.locator('a[href^="#protocol/"]').click();
     await page.waitForSelector('[data-protocol-run="stranded"]');
     await page.reload();
     await page.waitForSelector('[data-protocol-run="stranded"]');

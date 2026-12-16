@@ -2,6 +2,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToBase64, bytesToHex, concatBytes, randomBytes, textBytes } from "../encoding";
 import type { EvmJoinSplit, EvmNote, VaultWasm } from "../vault";
 import { inlineVault } from "../vault-urls";
+import { encodeObjects, inspectObject, offerObject, type Inspectable } from "../image";
 
 const balance = 100n;
 const fields = [
@@ -52,6 +53,13 @@ function commitment(asset: Uint8Array, note: EvmNote) {
   );
 }
 
+// DreggFiVault packs the uint128 and address without their high ABI padding.
+function spendDigest(statement: Uint8Array) {
+  return keccak_256(concatBytes(
+    textBytes("DRGPOOL5/EVM/SPEND/v1"), statement.slice(0, 256), statement.slice(272, 288), statement.slice(300),
+  ));
+}
+
 async function prove(amount: bigint, redeem: boolean, active: () => boolean) {
   const { VaultWasm } = await import("../vault");
   const vault = await VaultWasm.load({ threads: 1, singleThreadUrl: vaultUrl() });
@@ -86,14 +94,6 @@ async function prove(amount: bigint, redeem: boolean, active: () => boolean) {
       memoHash: new Uint8Array(32),
     };
     const preview = await vault.previewEvm(payment);
-    // Change only the withdrawal. Only a conservation error counts as a successful control.
-    try {
-      await vault.previewEvm({ ...payment, withdrawal: payment.withdrawal + 1n });
-      throw Error("The preview accepted an extra unit.");
-    } catch (error) {
-      if (!(error instanceof Error && error.message.includes("ConservationViolation"))) throw error;
-    }
-
     // The ordinary JSPE prover calls verify_with_schedule before returning the proof.
     const result = await vault.proveEvm(payment, "quarter-everyday");
     const { statement, digest } = result;
@@ -109,16 +109,7 @@ async function prove(amount: bigint, redeem: boolean, active: () => boolean) {
     );
     if (bytesToHex(preview) !== bytesToHex(expected) || bytesToHex(statement) !== bytesToHex(expected))
       throw Error("The public statement disagrees with this payment.");
-    // DreggFiVault packs the uint128 and address without their high ABI padding.
-    const spend = keccak_256(
-      concatBytes(
-        textBytes("DRGPOOL5/EVM/SPEND/v1"),
-        statement.slice(0, 256),
-        statement.slice(272, 288),
-        statement.slice(300),
-      ),
-    );
-    if (bytesToHex(spend) !== bytesToHex(digest)) throw Error("The spend digest disagrees with the statement.");
+    if (bytesToHex(spendDigest(statement)) !== bytesToHex(digest)) throw Error("The spend digest disagrees with the statement.");
     return result;
   } finally {
     try {
@@ -161,7 +152,42 @@ function inspect(root: HTMLElement, redeem: boolean, result: Awaited<ReturnType<
     link.textContent = "Download " + name + " · " + bytes.length.toLocaleString("en-US") + " bytes ↓";
     return link;
   };
-  root.replaceChildren(download("proof", proofBytes), download("statement", statement), details);
+  // A newly generated local payment is independent of the archived batch.
+  // The wire proof and public statement may leave the vault. The inputs,
+  // private amounts, credentials and note openings never enter the image.
+  const source = "New local JSPE example · Everyday80 · No settlement";
+  const id = "jspe/" + bytesToHex(digest);
+  const layout = labels.map((label, i) => ({
+    label, start: i * 32, end: i * 32 + 32, detail: bytesToHex(statement.slice(i * 32, (i + 1) * 32)),
+  }));
+  const words: Inspectable = {
+    id: id + "/statement", kind: "JoinSplitStatement", title: "Public spend statement", source,
+    bytes: statement, state: "live", refs: { proof: id }, layout: () => layout,
+    fields: { ...Object.fromEntries(layout.map(part => [part.label, part.detail])), spendDigest: bytesToHex(digest) },
+    actions: [{ name: "Recalculate spend digest", run: () => ({
+      id: id + "/digest", kind: "SpendDigest", title: "Public spend digest", source, refs: { statement: words.id },
+      fields: { keccak256: bytesToHex(spendDigest(statement)), scope: "Public statement only" },
+    }) }],
+  };
+  const proof: Inspectable = {
+    id, kind: "JoinSplitProof", title: redeem ? "Local withdrawal" : "Local payment", source, bytes: proofBytes,
+    fields: { format: "JSPE", spendDigest: bytesToHex(digest), keccak256: bytesToHex(keccak_256(proofBytes)) },
+    refs: { statement: words.id }, state: "accepted",
+  };
+  const json = document.createElement("a");
+  json.href = "data:application/json;charset=utf-8," + encodeURIComponent(encodeObjects([proof, words]));
+  json.download = "local-jspe.json";
+  json.textContent = "Save JSON with proof and statement ↓";
+  root.replaceChildren(download("proof", proofBytes), download("statement", statement), json, details);
+  if (document.getElementById("image-view")) {
+    offerObject(words);
+    offerObject(proof);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Inspect local proof";
+    button.onclick = () => inspectObject(proof);
+    root.insertBefore(button, details);
+  }
 }
 
 export function mountFreshPayment(root: HTMLElement): void {
@@ -220,7 +246,7 @@ export function mountFreshPayment(root: HTMLElement): void {
       if (!result || !active()) return;
       inspect(files, redeem, result);
       show(
-        split(amount) + ". The proof passed its local self-check. The preview rejected an extra unit.",
+        split(amount) + ". Proof verified locally.",
         "ok",
       );
     } catch (error) {

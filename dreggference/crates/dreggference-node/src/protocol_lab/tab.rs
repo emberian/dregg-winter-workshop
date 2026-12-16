@@ -154,6 +154,13 @@ fn run(seed: u16, ticks: u32) -> Result<Value, String> {
         |label: &str, amount: u64| json!({"label":label, "value":format!("{amount} lamports")});
     Ok(json!({
         "title":"Collect after the payer goes offline",
+        "tab": {
+            "payword_id_hex": hex(&escrow.payword_id), "chain_id_hex": hex(&escrow.chain_id),
+            "pay_root_hex": hex(&escrow.pay_root),
+            "claim_instruction_hex": hex(&claim.data), "ticks": ticks, "max_ticks": MAX_TICKS,
+            "unit_price": PRICE, "deposit": deposit, "gross": gross, "refund": refund,
+            "worker": split.worker_payout, "royalty": split.creator_royalty, "treasury": split.treasury_payout,
+        },
         "profile":"PayWord · DRGTAB01 · native SOL",
         "steps":steps,
         "metrics":[
@@ -176,6 +183,7 @@ mod tests {
             super::super::route_waiting("POST", "/v1/lab/tab/run", br#"{"seed":7,"ticks":3}"#);
         assert_eq!(status, 200, "{report}");
         assert_eq!(report["steps"].as_array().unwrap().len(), 7);
+        assert_eq!(report["tab"]["claim_instruction_hex"].as_str().unwrap().len(), 2 * (ClaimPqTabArgs::LEN + 1));
         for (i, value) in [2295, 300, 405, 5000].iter().enumerate() {
             assert_eq!(report["metrics"][i]["value"], format!("{value} lamports"));
         }

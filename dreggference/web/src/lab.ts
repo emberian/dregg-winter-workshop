@@ -2,9 +2,11 @@
 // Server strings go through textContent or h(), never through an HTML parser.
 
 import { LabActions } from "./lab-actions";
+import { encodeObjects, inspectObject, offerObject, reachable, type Inspectable } from "./image";
+import { benchmarkGraph, labGraph, type LabGraph } from "./lab-objects";
 import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
-import { type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
+import { type BenchProof, type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
 import { readEvmSnapshot, type Provider } from "./evm-snapshot";
 import { defaultProverThreads, multiThreadAvailable, VaultWasm, WALLET_PROOF_TIER } from "./vault";
 
@@ -56,7 +58,31 @@ function humanKey(key: string, suffix: string): string {
 // ---------------------------------------------------------------------------------------------
 // Shared response view. Transport success and protocol acceptance are separate verdicts.
 
+function inspectRun({ root, children }: LabGraph): HTMLElement {
+  for (const child of children) offerObject(child);
+  offerObject(root);
+  const link = (obj: Inspectable) => {
+    const btn = h("button", { type: "button" }, obj.title,
+      obj.bytes && h("span", {}, " · " + fmtBytes(obj.bytes.length)));
+    btn.addEventListener("click", () => inspectObject(obj));
+    return btn;
+  };
+  const artifacts = children.filter(c => c.bytes && c.kind !== "Signature" && c.kind !== "Digest50");
+  const save = h("button", { type: "button" }, "Download object JSON");
+  save.addEventListener("click", () => {
+    const text = encodeObjects(reachable(root.id));
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    h("a", { href: url, download: root.kind + ".image.json" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  const status = str(root.fields.evidence);
+  return h("div", { class: "lab-objects" },
+    h("span", { class: "lab-label" }, "Inspect"), link(root), ...artifacts.map(link),
+    children.some(child => child.bytes) && save, status && h("small", {}, status));
+}
+
 interface LabResponse {
+  path?: string;
   status: number;
   data: unknown;
   clientMs: number;
@@ -67,12 +93,15 @@ class ResultView {
   private readonly chips: HTMLDivElement;
   private readonly visual: HTMLDivElement;
   private readonly notes: HTMLDivElement;
+  private readonly objects = h("div", { class: "lab-object-host" });
   private readonly drawer: HTMLDetailsElement;
   private readonly pre: HTMLPreElement;
   private readonly summaryLabel: HTMLSpanElement;
   private readonly copy: HTMLButtonElement;
+  private displayed = "";
+  private latest: LabGraph["root"] | undefined;
 
-  constructor() {
+  constructor(private readonly registration?: ResultView) {
     this.chips = h("div", { class: "lab-chips", role: "status" });
     this.visual = h("div", { class: "lab-visual" });
     this.notes = h("div", { class: "lab-notes" });
@@ -81,7 +110,7 @@ class ResultView {
     this.copy = h("button", { class: "lab-copy", type: "button" }, "Copy JSON");
     this.copy.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(this.pre.textContent ?? "");
+        await navigator.clipboard.writeText(this.displayed);
         this.copy.textContent = "Copied";
       } catch {
         this.copy.textContent = "Copy unavailable";
@@ -89,8 +118,14 @@ class ResultView {
       }
     });
     this.drawer = h("details", { class: "lab-drawer" }, h("summary", {}, this.summaryLabel), this.pre);
-    this.el = h("div", { class: "lab-result", hidden: true }, this.chips, this.visual, this.notes,
+    this.drawer.addEventListener("toggle", () => this.renderJson());
+    this.el = h("div", { class: "lab-result", hidden: true }, this.chips, this.objects, this.visual, this.notes,
       h("div", { class: "lab-raw" }, this.drawer, this.copy));
+  }
+
+  private renderJson() {
+    // Avoid an invisible multi-megabyte text node for each large proof.
+    this.pre.textContent = this.drawer.open || this.displayed.length < 65536 ? this.displayed : "";
   }
 
   pending(label: string): void {
@@ -102,11 +137,33 @@ class ResultView {
   show(res: LabResponse, visual?: (data: JsonObject) => Node | null): void {
     this.el.hidden = false;
     this.el.classList.remove("is-pending");
-    const data = res.data;
+    // A generated scope is handed only to the private input by the caller.
+    // Keep plaintext and key material out of nested views, clipboard and exports.
+    const lab = res.path?.startsWith("/v1/lab/");
+    const hidden = new Set(["scope_secret_hex", "decrypted_message", "recovered_k_note_hex"]);
+    let privateFields = false;
+    const display = JSON.stringify(res.data, (k, value) => {
+      if (lab && hidden.has(k)) { privateFields = true; return "[private]"; }
+      return value;
+    }, 2) ?? "null";
+    const data: unknown = privateFields ? JSON.parse(display) : res.data;
+    this.latest = undefined;
+    this.objects.replaceChildren();
     this.chips.replaceChildren(...chipsFor(res));
     this.notes.replaceChildren();
     this.visual.replaceChildren();
     if (isObject(data)) {
+      if (res.path && res.status === 200) {
+        try {
+          const graph = labGraph(res.path, data, this.registration?.latest);
+          if (graph) {
+            this.latest = graph.root;
+            this.objects.append(inspectRun(graph));
+          }
+        } catch (e) {
+          this.objects.append(chip("Cannot decode lab evidence. " + (e instanceof Error ? e.message : ""), "warn"));
+        }
+      }
       const notes = data.notes;
       const lines = Array.isArray(notes) ? notes.filter((n): n is string => typeof n === "string") : typeof notes === "string" ? [notes] : [];
       for (const line of lines) this.notes.append(h("p", {}, line));
@@ -115,9 +172,11 @@ class ResultView {
         if (node) this.visual.append(node);
       }
     }
-    this.pre.textContent = JSON.stringify(data, null, 2);
+    this.displayed = display;
+    this.renderJson();
     this.copy.textContent = "Copy JSON";
-    this.summaryLabel.textContent = `JSON · ${this.pre.textContent.length.toLocaleString("en-US")} characters`;
+    this.summaryLabel.textContent = `JSON · ${display.length.toLocaleString("en-US")} characters` +
+      (privateFields ? " · private values omitted" : "");
   }
 }
 
@@ -353,20 +412,20 @@ class ProtocolLab {
     const started = performance.now();
     try {
       const data = await this.api.request(path, body ? { method, body, timeoutMs: 120_000 } : { method, timeoutMs: 120_000 });
-      return { status: 200, data, clientMs: performance.now() - started };
+      return { path, status: 200, data, clientMs: performance.now() - started };
     } catch (error) {
       const clientMs = performance.now() - started;
       if (error instanceof ApiError) {
         const data = isObject(error.details) && str(error.details.error)
           ? error.details : { error: error.message, details: error.details };
-        return { status: error.status ?? 0, data, clientMs };
+        return { path, status: error.status ?? 0, data, clientMs };
       }
       return { status: 0, data: { error: error instanceof Error ? error.message : String(error) }, clientMs };
     }
   }
 
   /** A button that runs one request and renders it into `view`. */
-  private runner(label: string, kind: string, view: ResultView, path: string, body: () => JsonObject | null, visual?: (d: JsonObject) => Node | null, after?: (res: LabResponse) => void): HTMLButtonElement {
+  private runner(label: string, kind: string, view: ResultView, path: string, body: () => JsonObject | null, visual?: (d: JsonObject) => Node | null, after?: (res: LabResponse, submitted: JsonObject) => void): HTMLButtonElement {
     const btn = h("button", { class: `lab-button ${kind}`, type: "button" }, label);
     this.actions.bind(path, btn, async () => {
       const payload = body();
@@ -374,7 +433,7 @@ class ProtocolLab {
       view.pending(label);
       const res = await this.call("POST", path, payload);
       view.show(res, visual);
-      after?.(res);
+      after?.(res, payload);
     });
     return btn;
   }
@@ -418,9 +477,8 @@ class ProtocolLab {
     const mode = selectOf(modes);
     const name = h("input", { value: "alice-lab", spellcheck: "false", autocomplete: "off" });
     const domain = h("input", { value: "example.org", spellcheck: "false", autocomplete: "off" });
-    const scope = h("input", { placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
+    const scope = h("input", { type: "password", placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
     const owner = h("input", { placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
-    const tamper = toggle("Tamper PIR answer", "Corrupt the answer before the client checks it.");
     const notary = toggle("Lab notary (WebAttested)", "A 2-of-3 ML-DSA-87 committee signs a test transcript. Domain ownership remains unverified.");
     const nameBody = (): JsonObject => {
       const b: JsonObject = { mode: mode.value, name: name.value.trim() };
@@ -430,14 +488,14 @@ class ProtocolLab {
       return b;
     };
     const regView = new ResultView();
-    const pirView = new ResultView();
+    const pirView = new ResultView(regView);
     const namingVisual = (d: JsonObject) => stack(
-      kvGrid(d, ["mode", "display_label", "name_key_hex", "slot_idx", "epoch", "registered_count", "capacity", "offline_dictionary_resistance", "proof_backend", "directory_root_hex", "gap_root_hex", "record_root_hex", "tx_digest_hex", "fee_nullifier_hex", "scope_secret_hex", "owner_auth_root_hex"]),
+      kvGrid(d, ["mode", "display_label", "name_key_hex", "slot_idx", "epoch", "registered_count", "capacity", "offline_dictionary_resistance", "proof_backend", "directory_root_hex", "gap_root_hex", "record_root_hex", "tx_digest_hex", "fee_nullifier_hex", "scope_secret_generated", "owner_auth_root_hex"]),
       isObject(d.attestation) ? kvGrid(d.attestation, Object.keys(d.attestation)) : null);
     const pirVisual = (d: JsonObject) => stack(
       kvGrid(d, ["result", "gap_lo_hex", "gap_hi_hex", "gap_slot_idx", "non_existence_verified", "non_existence_error", "sk_reads", "compile_cached", "bucket_bits", "directory_root_hex"]),
-      isObject(d.tamper) ? kvGrid(d.tamper, Object.keys(d.tamper)) : null,
-      isObject(d.record) ? kvGrid(d.record, Object.keys(d.record)) : null);
+      isObject(d.record) ? kvGrid(d.record, ["slot_idx", "record_seq", "lease_era", "dir_id_hex", "owner_auth_root_hex",
+        "ek_mlkem1024_sha256_hex", "gap_merkle_path_len", "record_merkle_path_len"]) : null);
 
     const scopeField = field("Scope secret", scope, "Generated at registration if empty");
     const ownerField = field("Owner root", owner);
@@ -446,40 +504,54 @@ class ProtocolLab {
       scopeField.hidden = mode.value !== "scoped_secret";
       ownerField.hidden = mode.value !== "scoped_public";
       domainField.hidden = notary.el.hidden = mode.value !== "web_attested";
-      tamper.el.hidden = mode.value !== "global_handle";
     };
     mode.addEventListener("change", selectMode);
     selectMode();
 
     const register = this.runner("Register", "primary", regView, "/v1/lab/naming/register",
-      () => ({ ...nameBody(), lab_notary: mode.value === "web_attested" && notary.input.checked }),
-      namingVisual, res => {
+      () => ({ ...nameBody(), ...(mode.value === "global_handle" && {include_artifacts: true}), lab_notary: mode.value === "web_attested" && notary.input.checked }),
+      namingVisual, (res, submitted) => {
+        // A mode switch while the request is in flight must not discard the
+        // generated scope or send it with a public-mode query.
         const secret = isObject(res.data) ? str(res.data.scope_secret_hex) : undefined;
-        if (mode.value === "scoped_secret" && secret && !scope.value.trim()) scope.value = secret;
+        if (res.status === 200 && submitted.mode === "scoped_secret" && !submitted.scope_secret_hex
+            && secret && /^[0-9a-f]{64}$/i.test(secret) && !scope.value.trim()) scope.value = secret;
       });
     const query = this.runner("Run EpochPIR query", "secondary", pirView, "/v1/lab/naming/pir-query",
-      () => ({ ...nameBody(), tamper: mode.value === "global_handle" && tamper.input.checked }), pirVisual);
+      nameBody, pirVisual);
     const reset = this.runner("Reset lab directory", "danger", regView, "/v1/lab/naming/register",
       () => ({ reset: true }), namingVisual);
 
     return tool("ObliviousDirectory · 32 slots", "Name registration and lookup",
       "Registration and EpochPIR queries use the daemon’s shared lab directory. Use test data only. The daemon receives names, queries and scope secrets in plain text.",
       h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), domainField, scopeField, ownerField),
-      notary.el, tamper.el, h("div", { class: "lab-actions" }, register, query, reset),
+      notary.el, h("div", { class: "lab-actions" }, register, query, reset),
       regView.el, pirView.el);
   }
 
   private blePanel(): HTMLElement {
     const bleMsg = h("input", { value: "meet at the lighthouse", maxlength: "256" });
-    const corrupt = toggle("Corrupt Bob’s slot", "Test whether a damaged slot affects Alice.");
+    const roommate = toggle("Try Bob’s key on the shared slot", "Compare what each recipient can decrypt with their own key.");
     const tier = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
     const bleView = new ResultView();
+    const recipients = (data: JsonObject) => {
+      const people = data.cuckoo, outcome = data.roommate;
+      if (!isObject(people) || !isObject(outcome)) return kvGrid(data, ["decrypted_ok", "proof_verified"]);
+      const list = [people.alice, people.bob].filter(isObject).map((person, i) => ({
+        recipient: i ? "Bob" : "Alice", slot: person.slot,
+        candidates: Array.isArray(person.candidate_slots) ? person.candidate_slots.join(", ") : undefined,
+        outcome: i ? outcome.bob_decrypt_alice : data.decrypted_ok === true ? "decrypted" : "failed",
+      }));
+      return stack(table(list, [["recipient", "Recipient"], ["slot", "Occupied slot"], ["candidates", "Candidate slots"], ["outcome", "Message"]]),
+        kvGrid(outcome, ["is_cuckoo_roommate", "alice_isolated", "alice_decrypts_after"]),
+        kvGrid(data, ["proof_verified", "directory_root_digest_hex", "anchor_hex"]));
+    };
     return tool("DRGBLE1 · depth 12", "Cuckoo encryption",
       "The daemon receives the test message in plain text. It registers Alice and Bob, encrypts for Alice, verifies a decryptability proof and checks that Bob cannot read the ciphertext.",
       h("div", { class: "lab-form" }, field("Message", bleMsg, "≤ 256 B, sealed under the note key"), field("Tier", tier)),
-      h("div", { class: "lab-actions" }, corrupt.el,
-        this.runner("Run DRGBLE1 round", "primary", bleView, "/v1/lab/ble/demo", () => ({ message: bleMsg.value, corrupt_roommate: corrupt.input.checked, tier: tier.value }),
-          (d) => stack(kvGrid(d, ["decrypted_ok", "proof_verified"]), isObject(d.cuckoo) ? kvGrid(d.cuckoo, Object.keys(d.cuckoo)) : null, isObject(d.roommate) ? kvGrid(d.roommate, Object.keys(d.roommate)) : null))),
+      h("div", { class: "lab-actions" }, roommate.el,
+        this.runner("Run DRGBLE1 round", "primary", bleView, "/v1/lab/ble/demo", () => ({ include_artifacts: true, message: bleMsg.value, corrupt_roommate: roommate.input.checked, tier: tier.value }),
+          recipients)),
       bleView.el);
   }
 
@@ -500,7 +572,7 @@ class ProtocolLab {
     const depth = integer(4, 1, 12);
     const prefix = h("input", { placeholder: "Next leaf", spellcheck: "false", autocomplete: "off" });
     const umem = tool("PrefixRadixUmem", "Blind frame",
-      "Each write emits a 50-byte blind sibling per prefix bit. The daemon verifies the frame and a tampered copy. Changing the depth rebuilds the tree.",
+      "A frame commits to the changed prefix and one 50-byte sibling per level. Compare the roots across writes. Changing the depth rebuilds the tree.",
       h("div", { class: "lab-form" }, field("Depth", depth, "1–12"), field("Active prefix", prefix, "0/1 string of length depth")),
       h("div", { class: "lab-actions" },
         this.runner("Write prefix", "primary", umemView, path, () => {
@@ -509,7 +581,7 @@ class ProtocolLab {
           if (prefix.value.trim()) b.prefix_bits = prefix.value.trim();
           return b;
         }, (d) => stack(
-          kvGrid(d, ["turn_index", "active_prefix", "blind_sibling_bytes", "diff_since_steps", "frame_verified", "frame_refusal", "tamper_refusal", "diff_since_genesis", "diff_since_disjoint_frustum", "root_before_hex", "root_after_hex", "frame_hex", "tree_reset"]),
+          kvGrid(d, ["turn_index", "active_prefix", "blind_sibling_bytes", "diff_since_steps", "frame_verified", "frame_refusal", "diff_since_genesis", "diff_since_disjoint_frustum", "root_before_hex", "root_after_hex", "frame_statement_digest_hex", "tree_reset"]),
           table(d.blind_siblings, [["prefix", "sibling prefix"], ["root_hex", "blind root (50 B)"]]))),
         this.runner("Reset all Lair state", "danger", umemView, path, () => ({ action: "reset" }))),
       umemView.el);
@@ -639,25 +711,24 @@ class ProtocolLab {
       forged_iota: "forged iota reduction in the witness",
       smuggled_axiom: "axiom smuggled into the witness",
       shadow_const_id: "constant id shadowing a base declaration",
-      tamper_proof: "flip one proof byte",
     };
     const tactic = selectOf(tactics.map(([v, l]) => [v, l]));
     const trap = h("select");
     const refreshTraps = () => {
       const entry = tactics.find(([v]) => v === tactic.value);
-      const traps = [...(entry?.[2] ?? []), "tamper_proof"];
-      trap.replaceChildren(h("option", { value: "" }, "none (honest run)"), ...traps.map((t) => h("option", { value: t }, trapLabels[t] ?? t)));
+      const traps = entry?.[2] ?? [];
+      trap.replaceChildren(h("option", { value: "" }, "Reference statement"), ...traps.map((t) => h("option", { value: t }, trapLabels[t] ?? t)));
     };
     tactic.addEventListener("change", refreshTraps);
     refreshTraps();
     const view = new ResultView();
     const profile = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
     return tool(".zolean · SemVm", "Reflective kernel",
-      "The daemon builds a certificate, proves it and verifies it. A negative test supplies an invalid witness, instance or proof.",
-      h("div", { class: "lab-form" }, field("Tactic", tactic), field("Negative test", trap), field("Profile", profile)),
+      "Choose a statement and examine which rules the kernel uses. A satisfiable instance, for example, cannot produce a refutation.",
+      h("div", { class: "lab-form" }, field("Tactic", tactic), field("Case", trap), field("Profile", profile)),
       h("div", { class: "lab-actions" },
-        this.runner("Prove & verify", "primary", view, "/v1/lab/zolean/prove", () => ({ tactic: tactic.value, trap: trap.value || null, profile: profile.value }),
-          (d) => stack(kvGrid(d, ["statement", "rule", "sembook", "profile", "outcome", "refusal_stage", "semvm_activations", "active_regions", "regions_total", "hash_ops", "fuel_used", "fuel_limit", "stmt_digest", "goal_expr_hash", "tamper", "plain_verify_accepted"]), histogram(d.region_histogram)))),
+        this.runner("Prove & verify", "primary", view, "/v1/lab/zolean/prove", () => ({ include_artifacts: true, tactic: tactic.value, trap: trap.value || null, profile: profile.value }),
+          (d) => stack(kvGrid(d, ["statement", "rule", "sembook", "profile", "outcome", "refusal_stage", "semvm_activations", "active_regions", "regions_total", "hash_ops", "fuel_used", "fuel_limit", "stmt_digest", "goal_expr_hash", "plain_verify_accepted"]), histogram(d.region_histogram)))),
       view.el);
   }
 
@@ -719,7 +790,7 @@ class ProtocolLab {
       threaded ? "Single-threaded first, then multithreaded." : "Only single-threaded proving is available in this browser.");
     const results = h("div", { class: "lab-stack", id: "prover-bench-results" });
     const json = h("pre", { class: "lab-json", id: "prover-bench-json" });
-    const details = h("details", { class: "lab-drawer", hidden: true }, h("summary", {}, "Report JSON"), json);
+    const details = h("details", { class: "lab-drawer", hidden: true }, h("summary", {}, "Measurement JSON"), json);
     const run = h("button", { class: "lab-button primary", type: "button", id: "prover-bench-run" }, "Run benchmark");
     run.addEventListener("click", async () => {
       const selected = workloads.find(([key]) => key === workload.value)?.[1];
@@ -731,7 +802,9 @@ class ProtocolLab {
       results.replaceChildren();
       json.textContent = "";
       try {
+        const samples = new Map<string, BenchProof[]>();
         const report = await runProverBench({
+          onSample: (mode, proofs) => samples.set(mode, proofs),
           workload: selected,
           repetitions: repetitions.valueAsNumber,
           threads: threaded ? threads.valueAsNumber : 1,
@@ -742,7 +815,8 @@ class ProtocolLab {
         status.textContent = report.speedup !== undefined
           ? `${report.workload} · ${sample} ST / MT time ratio ${report.speedup.toFixed(2)}×`
           : `${report.workload} · single-threaded`;
-        results.replaceChildren(benchTable(report));
+        results.replaceChildren(benchTable(report), inspectRun(benchmarkGraph(report, samples)),
+          h("small", {}, "Proofs and statements are from the final repetition in each mode."));
         json.textContent = JSON.stringify(report, null, 2);
         details.hidden = false;
       } catch (error) {

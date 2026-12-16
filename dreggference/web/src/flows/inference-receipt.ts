@@ -101,7 +101,6 @@ export function mountInferenceReceipt(root: HTMLElement): void {
   root.innerHTML = `<h3>Bonsai receipt accounting</h3>
     <p>The model dimensions determine the payload for 96 matrices. The worker acknowledged 4 vouchers across 12 sends.</p>
     <button type="button" data-record>Check recorded totals</button>
-    <button type="button" data-retry>Count retries as payments</button>
     <button type="button" data-import>Open a summary</button>
     <input type="file" hidden accept=".json,application/json">
     <p aria-live="polite" data-result></p>
@@ -133,8 +132,6 @@ export function mountInferenceReceipt(root: HTMLElement): void {
   }
   root.querySelector<HTMLButtonElement>("[data-record]")!.onclick = () =>
     show(publishedInference, "Recorded run");
-  root.querySelector<HTMLButtonElement>("[data-retry]")!.onclick = () =>
-    show({ ...publishedInference, worker: 24, buyer: 116 }, "12 × 2 units");
   root.querySelector<HTMLButtonElement>("[data-import]")!.onclick = () => input.click();
   input.onchange = async () => {
     const file = input.files?.[0];

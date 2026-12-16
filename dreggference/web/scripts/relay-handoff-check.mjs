@@ -62,8 +62,6 @@ try {
     await check(paid ? /Restart.*64 headers.*3 history/ : /Restart.*48 headers.*2 history/);
     await choose("access", "gap");
     await check(/Fetch block 47/, "refused");
-    await choose("bank", "changed");
-    await check(/differs from the journal/, "refused");
     await choose("bank", "settled");
     await check(/No more payment calls/);
     await choose("access", "suffix");
@@ -92,12 +90,22 @@ try {
       assert.match(await panel.locator("[data-calls]").innerText(), /1 packet.*0 upload/);
       await choose("access", "suffix");
       await check(/3,200 B match.*1,156 B/);
-      await choose("bank", "changed");
-      await check(/differs from the journal/, "refused");
     }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   if (!file) {
+    await page.evaluate(async () => {
+      const { matchesJournal } = await import("/src/flows/relay-handoff.ts");
+      for (const [size, required] of [[149, 149], [4368, 3212]]) {
+        const expected = new Uint8Array(size);
+        const observed = expected.slice();
+        observed[40] = 1;
+        if (matchesJournal(observed, expected, required)) throw Error("Accepted inconsistent journal");
+        observed[40] = 0;
+        if (required < size) observed[required] = 1;
+        if (!matchesJournal(observed, expected, required)) throw Error("Read beyond the committed prefix");
+      }
+    });
     corrupt = true;
     await page.reload();
     await page.getByRole("button", { name: "Relay recovery" }).click();

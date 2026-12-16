@@ -1,5 +1,5 @@
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex, base64ToBytes } from "./encoding";
+import { bytesToHex } from "./encoding";
+import { verifyProof, type ProofEvidence } from "./evidence";
 import type { Event as StageEvent } from "./coreceipt";
 
 declare global {
@@ -11,24 +11,22 @@ declare global {
 type Cost = { stage?: number; phase: string; cu: number; fee: number; end: number };
 export type Archive = { rows: Cost[]; sha256: string };
 const num = (n: number) => n.toLocaleString("en-US");
-// The stage archive records exclusive upload end offsets. Bind the proof
-// viewer to the same bytes as the worker, without loading it on every visit.
-function proofBuffer(el: (id: string) => HTMLElement, archive: Archive | undefined, transfer: boolean) {
+// The viewer, binary downloads, replay and JSON use the same checked bytes.
+function proofBuffer(el: (id: string) => HTMLElement, p: ProofEvidence) {
+  const {archive, proof} = p;
   const details = el("buffer") as HTMLDetailsElement;
-  details.hidden = !archive;
+  details.hidden = !archive || !proof;
   details.open = false;
   details.ontoggle = null;
-  if (!archive) return;
+  if (!archive || !proof) return;
   const dump = el("dump"), range = el("byte-range");
   const offset = el("offset") as HTMLInputElement;
   const previous = el("previous") as HTMLButtonElement, next = el("next") as HTMLButtonElement;
-  const path = transfer ? "transfer-proof.bin" : "coreceipt-proof.bin";
   const page = 128;
-  let proof: Uint8Array | undefined;
   let start = 0;
   el("proof-hash").textContent = archive.sha256;
   dump.replaceChildren();
-  previous.disabled = next.disabled = offset.disabled = true;
+  offset.max = String(proof.length - 1);
   function display(at: number) {
     start = Math.max(0, Math.floor(at));
     offset.value = String(start);
@@ -49,46 +47,24 @@ function proofBuffer(el: (id: string) => HTMLElement, archive: Archive | undefin
   offset.onkeydown = event => { if (event.key === "Enter") offset.blur(); };
   previous.onclick = () => display(start - page);
   next.onclick = () => display(start + page);
-  let loading = false;
-  const load = async () => {
-    if (!details.open || proof || loading) return;
-    loading = true;
-    range.textContent = "Reading proof…";
-    try {
-      const file = window.transferPack
-        ? base64ToBytes(window.transferPack.files[path]!)
-        : new Uint8Array(await (await fetch("/" + path)).arrayBuffer());
-      if (!details.isConnected || details.ontoggle !== load) return;
-      if (bytesToHex(sha256(file)) !== archive.sha256 || file.length !== archive.rows.at(-1)?.end) {
-        throw Error("Proof length or checksum mismatch");
-      }
-      proof = file;
-      offset.disabled = false;
-      offset.max = String(file.length - 1);
-      display(start);
-    } catch (error) {
-      if (details.ontoggle === load) range.textContent = String(error);
-    } finally {
-      loading = false;
-    }
-  };
-  details.ontoggle = load;
+  display(0);
   return display;
 }
 
 export function stage(
   el: (id: string) => HTMLElement,
   events: StageEvent[],
-  archive: Archive | undefined,
+  p: ProofEvidence,
   fee: number,
   cu: number,
-  transfer = false,
 ) {
+  const {archive} = p;
   const rail = el("rail"),
     cursor = el("cursor") as HTMLInputElement,
     cost = el("cost");
   const rows = archive?.rows ?? [];
-  const showBytes = proofBuffer(el, archive, transfer);
+  const showBytes = proofBuffer(el, p);
+  const overlap = rows.some((r,i) => r.phase === "verify" && r.end > (rows[i-1]?.end ?? 0));
   cost.replaceChildren();
   rail.replaceChildren();
   const first = events[0]!,
@@ -96,7 +72,7 @@ export function stage(
   el("span").textContent =
     num(events.length) + " transactions · " + num(last.blockTime - first.blockTime) + " seconds";
   el("caption").textContent = archive
-    ? "Compute units per transaction · Log scale" + (transfer ? " · Verification includes the freeze step" : "")
+    ? "Compute units per transaction · Log scale" + (overlap ? " · Verification and uploads share transactions" : "")
     : "Seconds since the previous successful transaction on this stage";
   const sum = (group: Cost[], key: "cu" | "fee") => group.reduce((s, r) => s + r[key], 0);
   const select = (i: number) => {
@@ -165,66 +141,53 @@ export function stage(
   select(events.length - 1);
   el("resources").textContent =
     (archive
-      ? "Whole operation · " + num(sum(rows, "cu")) + " CU and " + num(sum(rows, "fee"))
+      ? "Selected stage · " + num(sum(rows, "cu")) + " CU and " + num(sum(rows, "fee"))
       : "Final transaction · " + num(cu) + " CU and " + num(fee)) +
     " lamports in fees.";
 }
 
-export function attachReplay(el: (id: string) => HTMLElement, receipt: string, archive?: Archive, transfer = false) {
-  let worker: Worker | undefined;
-  el("verify")!.hidden = !archive;
-  if (!archive) return;
-  const name = transfer ? "transfer" : "coreceipt";
-  for (const [id, suffix] of [["proof-link", "-proof.bin"], ["key-link", "-vk.bin"]] as const) {
+export function attachReplay(el: (id: string) => HTMLElement, p: ProofEvidence, imported = false) {
+  el("verify").hidden = !p.proof || !p.vk;
+  if (!p.proof || !p.vk) return;
+  const controller = new AbortController();
+  const name = p.kind === "fill" ? "coreceipt" : p.kind;
+  const urls: string[] = [];
+  for (const [id, suffix, bytes] of [["proof-link", "-proof.bin", p.proof],
+      ["key-link", "-vk.bin", p.vk]] as const) {
     const link = el(id) as HTMLAnchorElement;
-    const path = name + suffix;
-    link.download = path;
-    link.href = window.transferPack ? "data:application/octet-stream;base64," + window.transferPack.files[path] : "/" + path;
+    link.download = name + suffix;
+    link.href = URL.createObjectURL(new Blob([bytes.slice()], {type:"application/octet-stream"}));
+    urls.push(link.href);
   }
-  const result = el("verdict")!;
+  const result = el("verdict");
   const run = el("run") as HTMLButtonElement;
-  const flip = el("flip") as HTMLButtonElement;
-  result.classList.remove("bad", "ok");
-  result.textContent = "Archived proof · WebAssembly verifier idle";
-  run.disabled = flip.disabled = false;
-  function start(changed: boolean) {
-    worker?.terminate();
+  result.classList.remove("bad");
+  result.classList.toggle("ok", imported);
+  result.textContent = imported ? "Original proof accepted on import" : "Ready for local verification";
+  run.disabled = false;
+  run.onclick = async () => {
     const start = performance.now();
-    run.disabled = flip.disabled = true;
+    run.disabled = true;
     result.classList.remove("bad", "ok");
-    result.textContent = "Loading proof, key and verifier…";
+    result.textContent = "Checking the proof and key…";
     function done(text: string, error: boolean) {
+      if (controller.signal.aborted) return;
       result.textContent = text;
       result.classList.toggle("bad", error);
       result.classList.toggle("ok", !error);
-      run.disabled = flip.disabled = false;
-      worker?.terminate();
+      run.disabled = false;
     }
-    if (window.transferPack) {
-      const url = URL.createObjectURL(new Blob([window.transferPack.worker], { type: "text/javascript" }));
-      worker = new Worker(url);
-      URL.revokeObjectURL(url);
-    } else {
-      worker = new Worker(new URL("./explorer-worker.ts", import.meta.url), { type: "module" });
+    try {
+      const code = await verifyProof(p, controller.signal);
+      if (code < 0) return done("Invalid verifier input (code " + code + ")", true);
+      done("Original proof " + (code === 0 ? "accepted" : "rejected (code " + code + ")") +
+        " · " + Math.round(performance.now() - start) + " ms", code !== 0);
+    } catch (e) {
+      done(String(e), true);
     }
-    worker.onerror = () => done("Could not run the verifier.", true);
-    worker.onmessage = ({ data }) => {
-      if (data.error) return done(data.error, true);
-      // Negative codes are input errors, not rejections by the proof verifier.
-      if (data.code < 0) return done("Invalid verifier input (code " + data.code + ")", true);
-      const label = changed ? "One-bit edit" : "Original proof";
-      done(
-        label +
-          (data.code === 0 ? " accepted" : " rejected (code " + data.code + ")") +
-          " · " +
-          Math.round(performance.now() - start) +
-          " ms including load",
-        changed ? data.code === 0 : data.code !== 0,
-      );
-    };
-    worker.postMessage({ receipt, flip: changed, sha256: archive!.sha256, transfer, files: window.transferPack?.files });
-  }
-  run.onclick = () => start(false);
-  flip.onclick = () => start(true);
-  return () => worker?.terminate();
+  };
+  return () => {
+    controller.abort();
+    for (const url of urls) URL.revokeObjectURL(url);
+  };
 }

@@ -1,5 +1,5 @@
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
-import { bytesToHex, concatBytes, randomBytes, textBytes, u32le, u64le } from "../encoding";
+import { concatBytes, randomBytes, textBytes, u32le, u64le } from "../encoding";
 
 // docs/notes/compute-log.md, funded continuation. Resume stops here at
 // the interruption, before the second session earns two more vouchers.
@@ -26,7 +26,7 @@ function same(a: Uint8Array, b: Uint8Array) {
 // dreggference-wire/src/pool5_payword.rs, ShieldedPayWordPayer and
 // ShieldedPayWordVerifier. The local channel has fresh participant IDs,
 // scope and seed. No private files or recorded vouchers enter the page.
-function openChannel() {
+export function openChannel() {
   const domain = hash(
     "DRGPWDOM/1",
     u64le(capacity),
@@ -91,8 +91,7 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
     controls.append(button);
     return button;
   }
-  const send = button("", () => deliver(false));
-  button("Send modified voucher", () => deliver(true));
+  const send = button("", deliver);
   button("Reset", () => {
     channel = openChannel();
     prepare();
@@ -116,19 +115,10 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
     pending = channel.issue(tick);
     show("The worker has voucher " + channel.earned() + ". Another 24 answers await payment.");
   }
-  function deliver(flip: boolean) {
-    const wire = pending.slice();
-    if (flip) wire[107] = wire[107]! ^ 1;
-    const { status, reached } = channel.receive(wire);
-    const prefix = (hash: Uint8Array) => bytesToHex(hash.subarray(0, 6)) + "…";
+  function deliver() {
+    const { status } = channel.receive(pending);
     if (status === "damaged") {
-      show(
-        "Rejected. The changed voucher hashes to " +
-          prefix(reached) +
-          " instead of " +
-          prefix(channel.root) +
-          ". The last valid voucher still counts.",
-      );
+      show("Could not verify the voucher. The last saved voucher still counts.");
     } else if (status === "duplicate") {
       show("Already saved. The worker confirms the same 108 bytes without charging another 2 units.");
     } else {

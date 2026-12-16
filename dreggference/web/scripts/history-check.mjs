@@ -58,9 +58,7 @@ try {
   assert.match(await page.locator(".pr-check details").innerText(), /999,886.*109.*5\s+Original run · 527,256/);
   await page.getByText("Swap calls 1 and 2").click();
   assert.match(await output.innerText(), /different history.*999,003.*954.*43/);
-  assert.equal(await output.getAttribute("data-status"), "refused");
-  await page.getByText("Add 1 to call 1").click();
-  assert.match(await output.innerText(), /999,002.*955.*43/);
+  assert.equal(await output.getAttribute("data-status"), "comparison");
   await page.getByText("Replay 32 calls").click();
   assert.equal(await output.getAttribute("data-status"), "ok");
   assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));

@@ -77,13 +77,18 @@ export const cases: Case[] = [
 
 // A breakdown of a single observed run. The interactive PayWord below
 // this diagram is a fresh channel and can diverge from this record.
-export function funding(run: Run) {
+export function reserveSplit(run: Run) {
   const worker = Number.parseInt(run.metrics[0][1], 10);
   const buyer = Number.parseInt(run.metrics[1][1], 10);
   if (worker + buyer !== 140 || worker % 2 || worker > 8 || worker < 0) throw Error("Recorded payout mismatch");
+  return { worker, buyer, vouchers: worker / 2, unused: 10 - worker };
+}
+
+export function funding(run: Run) {
+  const { worker, buyer, vouchers, unused } = reserveSplit(run);
   const bars = Array.from(
     { length: 5 },
-    (_, i) => '<i class="' + (i < worker / 2 ? "earn" : "unused") + '"></i>',
+    (_, i) => '<i class="' + (i < vouchers ? "earn" : "unused") + '"></i>',
   ).join("");
   return `<div class="funding" aria-label="Recorded split of auction change">
     <div class="fund-label">Auction change <b>140</b></div>
@@ -96,6 +101,6 @@ export function funding(run: Run) {
     </svg></div>
     <div class="fund-parts"><div>Buyer <b>${buyer}</b></div><div>Worker <b>${worker}</b></div></div>
     <div class="groups"><span>10 reserved</span><div>${bars}</div>
-    <span><i class="earn"></i> ${worker} earned</span><span><i class="unused"></i> ${10 - worker} returned</span></div>
+    <span><i class="earn"></i> ${worker} earned</span><span><i class="unused"></i> ${unused} returned</span></div>
   </div>`;
 }

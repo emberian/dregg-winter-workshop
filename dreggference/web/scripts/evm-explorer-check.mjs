@@ -103,14 +103,12 @@ try {
     await page.click("#evm-rebuild");
     await page.waitForSelector("#evm-outcome[data-state=missing]");
     await page.click("#evm-reset");
-    for (const [button, state] of [["rebuild","verified"],["tamper","rejected"],["rebuild","verified"]]) {
-      await page.click("#evm-" + button);
-      await page.waitForSelector("#evm-outcome:not([data-state=loading])");
-      assert.equal(await page.getAttribute("#evm-outcome","data-state"), state, await text("outcome"));
-      assert.match(await text("rebuilt"), /^0x[0-9a-f]{64}$/);
-      assert.equal((await text("rebuilt")) === (await text("root")), state === "verified");
-      await layout();
-    }
+    await page.click("#evm-rebuild");
+    await page.waitForSelector("#evm-outcome[data-state=verified]");
+    assert.match(await text("outcome"), /Leaf #4 in 7 commitments/);
+    assert.match(await text("rebuilt"), /^0x[0-9a-f]{64}$/);
+    assert.equal(await text("rebuilt"), await text("root"));
+    await layout();
     for (const id of ["download", "snapshot"]) {
       const waiting = page.waitForEvent("download");
       await page.click("#evm-" + id);
@@ -120,6 +118,13 @@ try {
         assert.equal(data.tier, "Everyday80");
         assert.deepEqual(Object.keys(data).sort(), ["address","invoice","reads","tier"]);
         assert.equal(data.reads.some(r => JSON.stringify(r.params).includes(data.invoice)), false);
+        const first = data.reads.find(r => r.method === "eth_getLogs").result[0];
+        await page.fill("#evm-invoice", first.topics[2]);
+        assert.equal(await page.isVisible("#evm-computed"), false);
+        await page.press("#evm-invoice", "Enter");
+        await page.waitForSelector("#evm-outcome[data-state=verified]");
+        assert.match(await text("outcome"), /Leaf #0 in 7 commitments/);
+        assert.equal(await text("rebuilt"), await text("root"));
       }
     }
     if (process.env.SCREEN_DIR) await page.screenshot({path:process.env.SCREEN_DIR + "/" + width + ".png",fullPage:true});

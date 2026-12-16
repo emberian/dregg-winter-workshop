@@ -7,30 +7,21 @@ const reads: Read[] = snapshot.reads;
 
 // Use the wallet's normal snapshot reader. Answer only recorded requests,
 // including both block checks. The invoice never appears in a query.
-function replay(changeLeaf: boolean, invoice: string): Provider {
+function replay(): Provider {
   const pending = reads.slice();
   return {
     async request({method, params}) {
       const index = pending.findIndex(r => r.method === method &&
         JSON.stringify(r.params) === JSON.stringify(params));
       if (index < 0) throw new Error("Missing recorded read for " + method);
-      const {result} = pending.splice(index, 1)[0]!;
-      if (!changeLeaf || method !== "eth_getLogs") return result;
-      const logs = structuredClone(result) as {topics: string[]}[];
-      const other = logs.find(log => log.topics[2] !== "0x" + invoice);
-      if (!other) throw new Error("No second commitment in this snapshot.");
-      const bytes = hexToBytes(other.topics[2]!, 32);
-      bytes[0] = bytes[0]! ^ 1;
-      other.topics[2] = "0x" + bytesToHex(bytes);
-      return logs;
+      return pending.splice(index, 1)[0]!.result;
     },
   };
 }
 
 export function mountRecovery(view: HTMLElement) {
   const el = <T extends HTMLElement = HTMLElement>(id: string) => view.querySelector<T>("#evm-" + id)!;
-  const good = el<HTMLButtonElement>("rebuild");
-  const changed = el<HTMLButtonElement>("tamper");
+  const rebuild = el<HTMLButtonElement>("rebuild");
   const reset = el<HTMLButtonElement>("reset");
   const invoice = el<HTMLInputElement>("invoice");
   const output = el("outcome");
@@ -58,7 +49,7 @@ export function mountRecovery(view: HTMLElement) {
   invoice.oninput = clear;
   restore();
 
-  async function check(changeLeaf: boolean) {
+  async function check() {
     clear();
     const commitment = invoice.value.trim().toLowerCase().replace(/^0x/, "");
     if (!/^[0-9a-f]{64}$/.test(commitment)) {
@@ -67,14 +58,14 @@ export function mountRecovery(view: HTMLElement) {
       output.textContent = "Enter a 32-byte commitment as 64 hex digits.";
       return;
     }
-    good.disabled = changed.disabled = reset.disabled = invoice.readOnly = true;
+    rebuild.disabled = reset.disabled = invoice.readOnly = true;
     output.dataset.state = "loading";
     output.textContent = "Rebuilding the published tree…";
     try {
       const { VaultWasm } = await import("./vault");
       const vault = await VaultWasm.load({ threads: 1 });
       try {
-        const state = await readEvmSnapshot(replay(changeLeaf, commitment), vault, snapshot.address, 0n,
+        const state = await readEvmSnapshot(replay(), vault, snapshot.address, 0n,
           { invoice: hexToBytes(commitment, 32) });
         if (state.state !== "verified" || state.current !== root) throw new Error("No matching published root.");
         rebuilt.textContent = "0x" + bytesToHex(state.root);
@@ -89,7 +80,7 @@ export function mountRecovery(view: HTMLElement) {
         rebuilt.textContent = error.rebuilt;
         computed.hidden = false;
         output.dataset.state = "rejected";
-        output.textContent = "Root mismatch. The modified tree fails verification.";
+        output.textContent = "The rebuilt root differs from the published root.";
       } else if (error instanceof EvmInvoiceMissing) {
         output.dataset.state = "missing";
         output.textContent = "Root matches. This commitment is absent from the snapshot.";
@@ -98,10 +89,9 @@ export function mountRecovery(view: HTMLElement) {
         output.textContent = "Check unavailable. " + (error instanceof Error ? error.message : String(error));
       }
     } finally {
-      good.disabled = changed.disabled = reset.disabled = invoice.readOnly = false;
+      rebuild.disabled = reset.disabled = invoice.readOnly = false;
     }
   }
-  good.onclick = () => check(false);
-  invoice.onkeydown = e => { if (e.key === "Enter" && !good.disabled) void check(false); };
-  changed.onclick = () => check(true);
+  rebuild.onclick = check;
+  invoice.onkeydown = e => { if (e.key === "Enter" && !rebuild.disabled) void check(); };
 }

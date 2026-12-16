@@ -22,6 +22,8 @@ const operations = new Map<number,string>([[96,"Pool registration"],[97,"Deposit
 // The relationship comes from our release record. Never infer a link simply
 // because the amounts or ordering of other private transfers happen to fit.
 const installation = new Map([
+  ["4PK9JrLAxj9GZBsH2QPDgG7Wh6AFLyEnhEKXfsT9vQ67zNDk4DXq24wCbT2btJqj3i8u81npBJPvSmUtaG4pFgdj","Browser · reservation"],
+  ["6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h","Browser · collection"],
   ["9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY","Bonsai · reservation"],
   ["3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK","Bonsai · collection"],
   ["3eDr2QTif2qmMzXAxeQ9kcmjp7sVosvUvginvxJnMNXgbYKL3Hihcyg7t2SZLtkKGq8xTfgrZaJKRaZhQiPCoUNU","Bonsai · reservation"],
@@ -64,7 +66,11 @@ function addressLine(container:HTMLElement, title:string, value:string, chain=tr
   container.append(row);
 }
 
-export function mountActivity(root:HTMLElement, network:boolean) {
+export function mountActivity(root:HTMLElement, network:boolean, target?:string) {
+  // A base58 string supplied by the URL could equally be a private key.
+  // Match it locally against this pool's public history. Never use the URL
+  // as an RPC parameter, cursor, share link or transaction label.
+  const requested=!network && target && signature.test(target) ? target : undefined;
   const base=configuredApiBase();
   const api=new DreggFiApi(base);
   const controller=new AbortController();
@@ -163,14 +169,19 @@ export function mountActivity(root:HTMLElement, network:boolean) {
         }
         if(key!==seq || !current())return;
         const msg=tx.transaction.message;
-        const codes=msg.instructions.filter(i=>msg.accountKeys[i.programIdIndex]===PROGRAM && i.data.length<=6000)
+        const loaded=tx.meta.loadedAddresses;
+        const keys=loaded ? [...msg.accountKeys, ...loaded.writable, ...loaded.readonly] : msg.accountKeys;
+        const codes=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
+          i.accounts.some(index=>keys[index]===pins.pool))
           .map(i=>base58ToBytes(i.data)[0]!).filter(i=>operations.has(i));
+        if(row.sig===requested && !codes.length)throw Error("No matching pool instruction");
         note.remove();
         values(summary,[["Network fee",amount(tx.meta.fee)+" lamports"],["Compute",amount(tx.meta.computeUnitsConsumed)+" CU"],
           ["Instructions",String(msg.instructions.length)],["Pool opcodes",codes.join(" · ")||"—"]]);
         summary.append(element("p","Values cover the selected transaction. Proof staging is charged separately."));
-        if(!tx.meta.err && (codes.includes(103)||codes.includes(100))){
+        if(!tx.meta.err && (codes.includes(103)||codes.includes(100)||codes.includes(102))){
           const proof=link("Inspect proof","#explorer/"+row.sig);proof.className="ac-primary";foot.prepend(proof);
+          foot.append(link("Computation","#image/"+encodeURIComponent("tx/"+row.sig)));
         }
         if(installation.has(row.sig)&&codes.includes(102))foot.prepend(link("Service terms","#buy"));
         if(codes.length && row.label==="Pool instruction"){
@@ -179,7 +190,7 @@ export function mountActivity(root:HTMLElement, network:boolean) {
         }
       }catch{note.textContent="Transaction details unavailable from the Devnet RPC.";}
     };
-    function render(){
+    function render(initial=false){
       const q=search.value.trim().toLowerCase();
       const rows=Array.from(records.values()).sort((a,b)=>(b.slot??0)-(a.slot??0)).filter(r=>
         [r.sig,r.label,String(r.slot??"")].some(field=>field.toLowerCase().includes(q)));
@@ -197,18 +208,25 @@ export function mountActivity(root:HTMLElement, network:boolean) {
         };
         list.append(b);
       }
-      if(!rows.length){
+      if(initial && requested && !records.get(requested)?.slot) {
+        detail.replaceChildren(element("p","Requested transaction missing from the latest 1,000 finalized pool signatures. Refresh after finalization or select a row."));
+      } else if(!rows.length){
         ++seq;selected="";
         list.append(element("p",q?"No matching transactions.":"No transactions reported."));
         detail.replaceChildren(element("p","No transaction selected."));
-      } else if(!rows.some(v=>v.sig===selected)) void pick(rows[0]!);
+      } else if(!rows.some(v=>v.sig===selected)) {
+        const row=initial && requested ? records.get(requested)! : rows[0]!;
+        void pick(row);
+        if(initial && requested && matchMedia("(max-width:1000px)").matches)detail.scrollIntoView({block:"start"});
+      }
     }
-    search.oninput=render;
+    search.oninput=()=>render();
     try{
-      const response=await rpc<ChainRecord[]>("getSignaturesForAddress",[pins.pool,{commitment:"finalized",limit:40}]);
+      const response=await rpc<ChainRecord[]>("getSignaturesForAddress",[pins.pool,{commitment:"finalized",limit:requested?1000:40}]);
       if(!current())return;
       if(!Array.isArray(response))throw Error("No history");
-      for(const row of response){
+      for(const [index,row] of response.entries()){
+        if(index>=40 && row.signature!==requested)continue;
         if(!signature.test(row.signature)||!Number.isSafeInteger(row.slot))continue;
         records.set(row.signature,{sig:row.signature,
           label:records.get(row.signature)?.label??installation.get(row.signature)??"Pool instruction",
@@ -216,7 +234,7 @@ export function mountActivity(root:HTMLElement, network:boolean) {
       }
       source="Latest pool signatures from Devnet and recent relay records";
     } catch{source="Devnet history unavailable · Showing recent relay records";}
-    if(current()){render();status.textContent=source+" · "+new Date().toLocaleTimeString();}
+    if(current()){render(true);status.textContent=source+" · "+new Date().toLocaleTimeString();}
   }
   async function read(){
     workerWatch?.dispose();

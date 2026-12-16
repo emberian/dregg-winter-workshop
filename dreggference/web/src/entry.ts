@@ -6,6 +6,7 @@ import receiptStyle from "./explorer.css?url";
 import ethStyle from "./settlement.css?url";
 import labStyle from "./lab.css?url";
 import researchStyle from "./protocol.css?url";
+import imageStyle from "./image.css?url";
 
 const manuals = new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url);
 const el = (id: string) => document.getElementById(id)!;
@@ -31,6 +32,7 @@ const groups = {
   compute: ["Compute", computeStyle],
   pool: ["Activity", poolStyle],
   explorer: ["Solana explorer", receiptStyle],
+  image: ["Image", imageStyle],
   ethereum: ["Ethereum", ethStyle],
   lab: ["Lab", labStyle],
   protocol: ["Research", researchStyle],
@@ -40,7 +42,7 @@ function page(tab: string): View {
   switch (tab) {
     case "buy": case "ai": return "compute";
     case "network": case "activity": return "pool";
-    case "explorer": case "ethereum": case "lab": case "protocol": return tab;
+    case "explorer": case "image": case "ethereum": case "lab": case "protocol": return tab;
     default: return "account";
   }
 }
@@ -51,7 +53,7 @@ function current() {
   const id = hash.split("/")[0]!;
   if (["payments", "market", "inference", "authority", "interchain", "recursion"].includes(id)
       || (id === "swap" && hash.includes("/"))) return "protocol/" + hash;
-  if (/^(wallet|receive|send|swap|recover|faucet|ai|buy|network|activity|explorer|ethereum|lab|protocol)(\/|$)/.test(hash))
+  if (/^(wallet|receive|send|swap|recover|faucet|ai|buy|network|activity|explorer|image|ethereum|lab|protocol)(\/|$)/.test(hash))
     return hash;
   return query.get("lab") === "1" ? "lab" : (query.get("task") || "wallet");
 }
@@ -114,13 +116,15 @@ async function route() {
         break;
       }
       case "compute": {
-        const { mountService } = await import("./flows/service");
-        if (token === generation) release = mountService(root);
+        // Wallet, browser buyer and outbox are session owners. A route
+        // change must never abort a funded lease or discard private setup.
+        await setup(view, async () => (await import("./flows/service")).mountService(root));
+        if (token === generation) root.dispatchEvent(new Event("resume"));
         break;
       }
       case "pool": {
         const { mountActivity } = await import("./activity");
-        if (token === generation) release = mountActivity(root, tab === "network");
+        if (token === generation) release = mountActivity(root, tab === "network", id);
         break;
       }
       case "lab": {
@@ -139,6 +143,11 @@ async function route() {
         const inspector = mountExplorer(root, id && /^[1-9A-HJ-NP-Za-km-z]{86,88}$/.test(id) ? id : undefined);
         release = () => { inspector.dispose(); root.replaceChildren(); };
         await inspector.ready;
+        break;
+      }
+      case "image": {
+        const { mountImage } = await import("./live-image");
+        if (token === generation) release = mountImage(root, id);
         break;
       }
       case "ethereum": {

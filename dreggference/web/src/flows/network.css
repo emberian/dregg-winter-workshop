@@ -1,6 +1,6 @@
 .df-protocol .pr-network {
   margin-block: 20px;
-  background: white;
+  background: var(--panel);
   border: 1px solid var(--rule);
   border-radius: 7px;
 }

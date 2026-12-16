@@ -91,7 +91,7 @@ const choices = {
   ],
 } as const;
 
-function check(code: DataView, run: string, choice: string, total: number): string {
+export function checkTab(code: DataView, run: string, choice: string, total: number): string {
   const roll = choice === "delegate" || choice === "owner";
   const caller = choice === "auditor" ? 3n : choice === "owner" ? 1n : 2n;
   const actsFor = roll || caller === 3n ? caller : 1n;
@@ -141,6 +141,13 @@ function check(code: DataView, run: string, choice: string, total: number): stri
   return rule;
 }
 
+export function tabProgram() {
+  return program ??= loadProgram().catch((error) => {
+    program = undefined;
+    throw error;
+  });
+}
+
 export function mountPermissionCheck(container: HTMLElement, run: string): void {
   const controls = document.createElement("fieldset");
   const legend = document.createElement("legend");
@@ -174,11 +181,7 @@ export function mountPermissionCheck(container: HTMLElement, run: string): void 
     controls.disabled = true;
     result.textContent = "The tab program could not be checked. No decision is available.";
   };
-  program ??= loadProgram().catch((error) => {
-    program = undefined;
-    throw error;
-  });
-  void program.then((code) => {
+  void tabProgram().then((code) => {
     const update = () => {
       const choice = select.value;
       const total =
@@ -188,7 +191,7 @@ export function mountPermissionCheck(container: HTMLElement, run: string): void 
         return;
       }
       try {
-        result.textContent = check(code, run, choice, total);
+        result.textContent = checkTab(code, run, choice, total);
       } catch {
         failed();
       }

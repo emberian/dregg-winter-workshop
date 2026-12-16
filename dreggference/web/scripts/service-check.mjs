@@ -164,7 +164,7 @@ try {
       await page.click('.df-nav a[href="#buy"]');
     }
     await title.waitFor();
-    assert.equal(await panel.locator("textarea, input:not([data-dir],[data-tokens]), form").count(), 0);
+    assert.equal(await panel.locator("textarea:not([data-local-prompt]), input:not([data-dir],[data-tokens],[data-model],[data-gpu]), form").count(), 0);
     assert.equal(await panel.locator("[data-copy=buy]:visible, [data-download]:visible").count(), 0);
     assert.equal(await command.textContent(), "");
     const tokens = panel.locator("[data-tokens]");
@@ -172,6 +172,29 @@ try {
     assert.equal(limit, 64);
     assert.equal(await tokens.inputValue(), "4");
     assert.equal(await panel.locator("[data-cap]").innerText(), "16 lamports");
+    if (offline) {
+      assert.equal(await panel.locator("[data-tab=browser], textarea, [data-model]").count(), 0);
+    } else {
+      const prompt = panel.locator("[data-local-prompt]");
+      await prompt.waitFor();
+      assert.equal(await prompt.getAttribute("spellcheck"), "false");
+      assert.equal(await prompt.getAttribute("autocomplete"), "off");
+      assert.equal(await panel.locator("[data-gpu]").isChecked(), false);
+      assert.equal(await panel.locator("[data-tab=browser]").getAttribute("aria-pressed"), "true");
+      assert.equal(await panel.locator("[data-fund]").isDisabled(), true);
+      await prompt.fill("private test prompt");
+      const file = panel.locator("[data-model]");
+      await file.setInputFiles({ name: "test.gguf", mimeType: "application/octet-stream", buffer: Buffer.from("GGUF") });
+      await panel.getByText(/Wrong model/).waitFor();
+      assert.equal(await panel.locator("[data-prepare]").isDisabled(), true);
+      assert.equal(await panel.locator("[data-fund]").isDisabled(), true);
+      await tokens.fill("5");
+      assert.match(await panel.locator("[data-fund]").textContent(), /10,020 lamports/);
+      await layout();
+      await tokens.fill("4");
+      await tab("purchase");
+      assert.doesNotMatch(await panel.innerText(), /private test prompt/);
+    }
     await copy("prepare");
     await tab("setup");
     await copy("checkout");
@@ -390,6 +413,10 @@ try {
       await panel.getByText("Worker offline").waitFor();
       assert.equal(calls, requests + 1);
     }
+    // Wallet startup may still be reading the prover when we leave Compute.
+    // Drain local asset requests before closing their request context.
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
     assert.deepEqual(errors, []);
     console.log(width, offline ? "offline" : "served", "confidential purchase and recovery checks passed");
     await page.close();
