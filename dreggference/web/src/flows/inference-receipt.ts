@@ -256,7 +256,7 @@ function mountMarketQuotes(panel: HTMLElement) {
     <button type="button" data-quote-clear hidden>Clear quotes</button>
     <p role="status" data-quote-status></p>
     <code hidden data-quote-digest></code>
-    <pre hidden data-quote-output style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    <pre hidden data-quote-output></pre>
     <small>Files stay in this browser. Signatures cover the recorded offers. No operator is contacted, capacity reserved or payment made.</small>`;
   const pin = panel.querySelector<HTMLInputElement>("[data-quote-pin]")!;
   const input = panel.querySelector<HTMLInputElement>("[data-quote-file]")!;

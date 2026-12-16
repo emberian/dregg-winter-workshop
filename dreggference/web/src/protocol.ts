@@ -88,7 +88,7 @@ const filters = [{ query: "", group: "" }, { query: "", group: "" }];
 type Order = "title" | "platform";
 let sort: { by: Order; descending: boolean } | undefined;
 
-function archive(root: HTMLElement, recovering: boolean) {
+function archive(root: HTMLElement, recovering: boolean, selected?:string) {
   const filter = filters[recovering ? 1 : 0]!;
   const options = recovering
     ? [...new Set(restore.map((r) => r.role))]
@@ -188,6 +188,15 @@ function archive(root: HTMLElement, recovering: boolean) {
     query.focus();
   };
   update();
+  if (recovering && selected) {
+    const i=restore.findIndex(({flow,run})=>flow.id+"/"+run.id===selected);
+    const row=rows[i]?.item;
+    if(row instanceof HTMLDetailsElement){
+      if(row.hidden){query.value=group.value="";update()}
+      row.open=true;
+      requestAnimationFrame(()=>{if(row.isConnected)row.querySelector("summary")?.focus()});
+    }
+  }
 }
 
 function evidence({ flow, run }: RecordEntry) {
@@ -357,6 +366,6 @@ export function mountProtocol(root: HTMLElement, route: string): () => void {
   const [, flow, run] = route.split("/");
   const record = records.find((entry) => entry.flow.id === flow && (!run || entry.run.id === run));
   if (record) detail(view, record);
-  else archive(view, flow === "recover");
+  else archive(view, flow === "recover", route.split("/").slice(2).join("/"));
   return () => view.remove();
 }

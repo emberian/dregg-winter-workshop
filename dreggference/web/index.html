@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/src/desk.css">
   <link rel="stylesheet" href="/src/enamel.css">
   <link rel="stylesheet" href="/src/instrument-faces.css">
+  <link rel="stylesheet" href="/src/workbench.css">
 </head>
 <body>
   <a class="df-skip" href="#desk-page">Skip to content</a>
@@ -20,15 +21,17 @@
     <div class="df-top-inner">
       <a class="df-brand" aria-label="DreggFi" href="#wallet"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
       <nav class="df-nav" aria-label="Main">
-        <a data-view-link="wallet" href="#wallet">Wallet</a>
-        <a data-view-link="buy" href="#buy">Compute</a>
-        <a data-view-link="activity" href="#activity">Activity</a>
-        <a data-view-link="explorer" href="#explorer">Explorer</a>
-        <a data-view-link="image" href="#image">Image</a>
-        <a href="#lab">Lab</a>
-        <a href="#protocol">Research</a>
+        <a data-view-link="wallet" href="#wallet"><svg aria-hidden="true"><use href="#wi-wallet"/></svg>Wallet</a>
+        <a data-view-link="buy" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Compute</a>
+        <a data-view-link="activity" href="#activity"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Activity</a>
+        <a data-view-link="explorer" href="#explorer"><svg aria-hidden="true"><use href="#wi-explorer"/></svg>Explorer</a>
+        <a data-view-link="image" href="#image"><svg aria-hidden="true"><use href="#wi-image"/></svg>Image</a>
+        <a data-view-link="workshop" href="#lab" title="Tools, recorded runs and recovery cases"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</a>
       </nav>
       <div class="df-end">
+        <button type="button" id="find-page" aria-label="Find a page, tool or run" aria-keyshortcuts="/ Control+k Meta+k" title="Find a page, tool or run (/)">
+          <svg aria-hidden="true"><use href="#wi-explorer"/></svg><span>Find</span><kbd>/</kbd>
+        </button>
         <label class="df-theme" title="Appearance">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18Z"/></svg>
           <select id="appearance" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select>
@@ -51,10 +54,21 @@
     <a href="#buy" data-buyer="solana" hidden>Solana Devnet</a>
     <a href="#buy/ethereum" data-buyer="ethereum" hidden>Ethereum Sepolia</a>
   </aside>
-  <div id="desk-page" tabindex="-1">
+  <main id="desk-page" tabindex="-1">
     <nav aria-label="Explorer" class="df-subnav" hidden>
       <a href="#explorer">Solana</a><a href="#ethereum">Ethereum</a>
     </nav>
+    <section id="workshop" aria-label="Workshop" hidden>
+      <div class="ws-banner">
+        <h1><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</h1>
+        <a id="ws-manual" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual ↗</a>
+      </div>
+      <nav class="ws-tabs" aria-label="Workshop sections">
+        <a href="#lab"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Tools<span aria-hidden="true" data-w-count></span></a>
+        <a href="#protocol"><svg aria-hidden="true"><use href="#wi-runs"/></svg>Recorded runs<span aria-hidden="true" data-w-count></span></a>
+        <a href="#protocol/recover"><svg aria-hidden="true"><use href="#wi-recover"/></svg>Recovery cases<span aria-hidden="true" data-w-count></span></a>
+      </nav>
+    </section>
     <noscript>Enable JavaScript to use DreggFi.</noscript>
     <div id="desk-message" role="status" hidden></div>
     <div id="account-view" hidden></div>
@@ -66,10 +80,21 @@
     <div id="ethereum-view" hidden></div>
     <div id="lab-view" hidden></div>
     <div id="protocol-view" hidden></div>
-  </div>
+  </main>
+  <dialog id="df-jump" aria-labelledby="df-jump-caption">
+    <section>
+      <header>
+        <div><label id="df-jump-caption" for="df-finder">Find a page, tool or run</label><button type="button" aria-label="Close finder">×</button></div>
+        <input id="df-finder" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="jump-results"
+          placeholder="Try “swap”, “proof” or “WebGPU”" autocomplete="off" spellcheck="false" autofocus>
+      </header>
+      <div id="jump-results" role="listbox" aria-label="Destinations"></div>
+      <footer><span role="status"></span><span>↑ ↓ Select &nbsp; ↵ Open &nbsp; Esc Close</span></footer>
+    </section>
+  </dialog>
   <footer class="df-footer"><span>DreggFi · Test assets only</span><nav>
-    <a href="#network" id="network-link">Network</a><a id="book" target="_blank" rel="noopener">Manual</a>
-    <a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source</a>
+    <a href="#network" id="network-link" class="df-badge"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Network</a><a id="book" class="df-badge" target="_blank" rel="noopener"><svg aria-hidden="true"><use href="#wi-manual"/></svg>Manual</a>
+    <a href="https://github.com/emberian/dregg-winter-workshop" class="df-badge df-source" target="_blank" rel="noopener"><span aria-hidden="true">&gt;_</span> Source</a>
   </nav></footer>
   <script type="module" src="/src/entry.ts"></script>
 </body>

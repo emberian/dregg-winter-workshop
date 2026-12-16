@@ -1,3 +1,5 @@
+import instruments from "./instruments.svg?raw";
+import {warmWorkshop} from "./finder";
 import { DreggFiApi, configuredApiBase } from "./api";
 import walletStyle from "./styles.css?url";
 import computeStyle from "./compute.css?url";
@@ -10,9 +12,11 @@ import researchStyle from "./protocol.css?url";
 import imageStyle from "./image.css?url";
 import ethereumWalletStyle from "./ethereum-wallet.css?url";
 
+document.body.insertAdjacentHTML("afterbegin",instruments);
 const manuals = new URL("../../../docs/manual/dregg-manual.pdf", import.meta.url);
 const el = (id: string) => document.getElementById(id)!;
 (el("book") as HTMLAnchorElement).href = manuals.href;
+(el("ws-manual") as HTMLAnchorElement).href = manuals.href;
 
 const styles = new Map<string, Promise<void>>();
 function sheet(href: string) {
@@ -41,8 +45,8 @@ const groups = {
   explorer: ["Solana explorer", receiptStyle],
   image: ["Image", imageStyle],
   ethereum: ["Ethereum", ethStyle],
-  lab: ["Lab", labStyle],
-  protocol: ["Research", researchStyle],
+  lab: ["Workshop · Tools", labStyle],
+  protocol: ["Workshop · Recorded runs", researchStyle],
 } as const;
 type View = keyof typeof groups;
 function page(tab: string): View {
@@ -86,9 +90,14 @@ function chooseNetwork(eth: boolean) {
   nav("[data-view-link=image]").href = eth ? "#image/sepolia" : "#image";
   nav("#network-link").href = eth ? activity : "#network";
 }
+document.addEventListener("dregg-image-network", e => {
+  if (selected !== "image") return;
+  chooseNetwork((e as CustomEvent<{network: string}>).detail.network === "ethereum");
+});
 selector.onchange = () => {
   const eth = selector.value === "ethereum";
-  if (selected === "compute") location.hash = eth ? "buy/ethereum" : "buy";
+  if (selected === "lab" || selected === "protocol") chooseNetwork(eth);
+  else if (selected === "compute") location.hash = eth ? "buy/ethereum" : "buy";
   else if (selected === "pool") location.hash = eth ? "activity/ethereum" : "activity";
   else if (selected === "explorer" || selected === "ethereum") location.hash = eth ? "ethereum" : "explorer";
   else if (selected === "image") location.hash = eth ? "image/sepolia" : "image/transfer";
@@ -133,7 +142,19 @@ async function route() {
   chooseNetwork(eth);
   const root = el(view + "-view");
   const [title, css] = groups[view];
-  document.title = title + " · DreggFi";
+  const workshop = view === "lab" || view === "protocol";
+  const recovery = view === "protocol" && id === "recover";
+  el("workshop").hidden = !workshop;
+  if (workshop) {
+    warmWorkshop();
+    const section = view === "lab" ? "#lab" : recovery ? "#protocol/recover" : "#protocol";
+    for (const tab of document.querySelectorAll<HTMLAnchorElement>(".ws-tabs a")) {
+      if(tab.hash===section) tab.setAttribute("aria-current","page");
+      else tab.removeAttribute("aria-current");
+    }
+  }
+  document.title = (recovery?"Workshop · Recovery cases":title) + " · DreggFi";
+  el("desk-page").setAttribute("aria-label",document.title.split(" · DreggFi")[0]!);
   const same = selected === view;
   if (!same) {
     for (const dialog of document.querySelectorAll<HTMLDialogElement>("#desk-page dialog[open]")) dialog.close();
@@ -148,7 +169,7 @@ async function route() {
   document.querySelector<HTMLElement>(".df-subnav")!.hidden = !["explorer", "ethereum"].includes(view);
   for (const a of document.querySelectorAll<HTMLAnchorElement>(".df-nav a,.df-subnav a")) {
     const target = page(a.hash.slice(1).split("/")[0]!);
-    if (target === view || (view === "ethereum" && target === "explorer" && a.closest(".df-nav"))) {
+    if (target === view || (workshop && a.dataset.viewLink === "workshop")) {
       a.setAttribute("aria-current", "page");
       if (!same && a.closest(".df-nav")) a.scrollIntoView({ block: "nearest", inline: "nearest" });
     } else a.removeAttribute("aria-current");
