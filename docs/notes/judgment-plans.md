@@ -151,6 +151,10 @@ consumption belong to a new Lair decision with its own live predecessor
 and pending call. A plan can change how the answer arrives, never who
 may use it.
 
+The [observation planner and cold replay](observation-replay.md) now
+support larger requests and repeated indices. The CLI delegates group
+selection to the producer. Refusal checks run in the replay script.
+
 ## Reproduce locally
 
 Use the [article checkout](math-hol.md) with a warm build. The local

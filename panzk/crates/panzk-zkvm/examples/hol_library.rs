@@ -6,7 +6,12 @@
 //! root and the symbol projection below. --derivation trans or eq_mp
 //! searches the permitted sizes for just that derivation. --compare prices separate receipts. Only use diagnostic counters
 //! and search timings on public fixtures.
+//! For public environment observations use --plan-env EXPORT INDICES,
+//! --pack-env EXPORT INDICES OUT or --check-env EXPORT INDICES FILE,
+//! followed by the article. INDICES is a comma list or "all".
 mod math_support;
+#[path = "math_support/observations.rs"]
+mod observations;
 #[path = "math_support/prime.rs"]
 mod prime;
 use dsig_binfield::BinZkProfile;
@@ -77,12 +82,9 @@ fn main() {
                     .unwrap(),
             ),
             "--prove" => prove = true,
-            "--prove-env" | "--verify-env" => {
-                let export = args.next().expect("export index").parse::<usize>().unwrap();
-                let entry = args.next().expect("environment index").parse::<usize>().unwrap();
-                let count = args.next().expect("entry count").parse::<usize>().unwrap();
-                let path = args.next().expect("receipt path");
-                environment = Some((arg == "--prove-env", export, entry, count, path));
+            "--prove-env" | "--verify-env" | "--plan-env" | "--pack-env" | "--check-env" => {
+                assert!(environment.is_none(), "supply one observation request");
+                environment = Some(observations::Request::parse(&arg, &mut args));
             }
             "--guest" => guest = Some(args.next().expect("supply fresh guest certificate path")),
             "--compare" => {
@@ -434,39 +436,11 @@ fn main() {
         assert!(check_dag(&bad).is_err());
         return;
     }
-    if let Some((produce, export, entry, count, path)) = environment {
-        use panzk_zkvm::word_ivc::arena::projection::{ArenaQuery, ReadPlan};
-        use panzk_zkvm::zolean::hol_input_image;
-        use std::io::Write;
-        let dag = slice(&b.finish(), exports[export]);
-        let theory = HolTheory::from_dag(&dag);
-        let image = hol_input_image(&dag, &theory, dag.steps.len() - 1, &[]).unwrap();
-        assert!(count > 0 && count <= image.environment_len().saturating_sub(entry));
-        let mut goals: Vec<_> = (entry..entry + count).map(|i| image.environment(i).unwrap()).collect();
-        let query = goals[0];
-        println!("export={export} env={entry}+{count}/{} cells={} first={:?}",
-            image.environment_len(), query.image.len() / 2, query.expected);
-        if produce {
-            let plans: Vec<_> = goals.iter().map(|q| q.project().unwrap()).collect();
-            let (mut rows, mut words) = (if count > 1 { 8 * count } else { 0 }, 0);
-            for (q, plan) in goals.iter().zip(&plans) {
-                let r = q.compile(plan).unwrap();
-                rows += r.system().num_rows();
-                words = words.max(r.system().word_count);
-            }
-            words *= count;
-            println!("{rows} rows, {words} words, full decoder fits first={}", query.compile(&ReadPlan::Full).is_ok());
-            let packet = ArenaQuery::prove_all(&goals, &plans, [69; 32]).unwrap();
-            std::fs::File::create_new(path).unwrap().write_all(&packet).unwrap();
-            println!("{} bytes for {count} environment entries", packet.len());
-        } else {
-            let packet = std::fs::read(path).unwrap();
-            ArenaQuery::verify_all(&goals, &packet).unwrap();
-            if image.environment_len() > 1 {
-                goals[count - 1] = image.environment((entry + count) % image.environment_len()).unwrap();
-                assert!(ArenaQuery::verify_all(&goals, &packet).is_err());
-            }
-            println!("checked the requested environment entries");
+    if let Some(request) = environment {
+        let dag = slice(&b.finish(), exports[request.export]);
+        if let Err(e) = request.run(&dag) {
+            eprintln!("environment request refused: {e:?}");
+            std::process::exit(1);
         }
         return;
     }

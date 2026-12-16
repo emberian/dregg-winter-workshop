@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Exercise public observations of the first natural-prime export on a cold receiver."""
+import argparse
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("--binary", type=Path, default=root / "target/debug/examples/hol_library")
+cli.add_argument("--article", type=Path, default=Path.home() / "dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art")
+cli.add_argument("--all", action="store_true", help="cover the full 136-entry fixture instead of its first ten entries")
+source = cli.add_mutually_exclusive_group()
+source.add_argument("--packet", type=Path, help="reuse an issued packet")
+source.add_argument("--save", type=Path, help="write the verified packet to a fresh file")
+args = cli.parse_args()
+tool = args.binary.resolve(strict=True)
+article = args.article.resolve(strict=True)
+env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+ids = list(range(136 if args.all else 10))
+requested = [ids[-1], *ids, ids[0]]
+order = [ids[1], *reversed(ids), ids[1]]
+
+
+def run(cwd, action, indices, path=None, refuse=False):
+    cmd = [tool, action, "0", ",".join(map(str, indices))]
+    if path is not None:
+        cmd.append(path)
+    result = subprocess.run([*cmd, article], cwd=cwd, env=env, text=True, capture_output=True)
+    if refuse:
+        if (result.returncode != 1 or "environment request refused" not in result.stderr
+                or "environment[" in result.stdout or "verified " in result.stdout):
+            raise RuntimeError(f"expected clean refusal, got {result.returncode}: {result.stderr}")
+        return
+    result.check_returncode()
+    return result.stdout
+
+
+def read_answers(text, expected):
+    pairs = [(int(i), ast.literal_eval(state)) for i, state in re.findall(
+        r"^environment\[(\d+)\] = (\[.*\])$", text, re.M)]
+    if [i for i, _ in pairs] != expected or any(len(v) != 4 for _, v in pairs):
+        raise RuntimeError("missing or reordered results")
+    facts = dict(pairs)
+    if any(facts[i] != v for i, v in pairs):
+        raise RuntimeError("inconsistent repeat")
+    return facts
+
+
+def split(packet):
+    # Independent framing check. Only the Rust verifier admits results.
+    if not packet.startswith(b"AOB1"):
+        return [(len(ids), packet)]
+    pos = 4
+    groups = []
+    while pos < len(packet):
+        count, size = struct.unpack_from("<II", packet, pos)
+        pos += 8
+        if not count or not size or pos + size > len(packet):
+            raise RuntimeError("invalid group")
+        groups.append((count, packet[pos:pos+size]))
+        pos += size
+    if len(groups) < 2 or sum(n for n, _ in groups) != len(ids):
+        raise RuntimeError("coverage mismatch")
+    return groups
+
+
+def accounting(groups, total):
+    # Diagnostic only after admission. Match the public HOL entry's 13
+    # read ports and SheetpanStepProof::to_bytes. Fail on a changed format.
+    parts = dict(framing=total - sum(len(p) for _, p in groups), routes=0,
+                 statement_and_tags=0, opening=0, batch=0, keccak=0,
+                 lookup=0, unified=0, canopies=0)
+    for n, p in groups:
+        at = 0
+        for _ in range(n):
+            if p[at] not in (0, 1):
+                raise RuntimeError("unknown routing strategy")
+            at += 1 + p[at] * 13 * 8
+        parts["routes"] += at
+        if p[at:at+8] != b"SSP1" + bytes(4):
+            raise RuntimeError("unexpected receipt format")
+        at += 8 + 136
+        parts["statement_and_tags"] += 8 + 136 + 7 * 8
+        for name in ("opening", "batch", "keccak", "lookup", "unified"):
+            size, = struct.unpack_from("<Q", p, at)
+            parts[name] += size
+            at += 8 + size
+        for _ in range(2):
+            nodes, = struct.unpack_from("<Q", p, at)
+            parts["canopies"] += nodes * 48
+            at += 8 + nodes * 48
+        if at != len(p):
+            raise RuntimeError("receipt accounting drift")
+    if sum(parts.values()) != total:
+        raise RuntimeError("packet length mismatch")
+    return parts
+
+
+def pack(groups):
+    return b"AOB1" + b"".join(struct.pack("<II", count, len(data)) + data for count, data in groups)
+
+
+with tempfile.TemporaryDirectory(prefix="observation-receiver-") as tmp:
+    receiver = Path(tmp)
+    if args.packet:
+        data = args.packet.read_bytes()
+    else:
+        with tempfile.TemporaryDirectory(prefix="observation-producer-") as issuer:
+            output = Path(issuer) / "issued"
+            run(issuer, "--pack-env", requested, output)
+            data = output.read_bytes()
+    packet = receiver / "receipt"
+    packet.write_bytes(data)
+    facts = read_answers(run(receiver, "--check-env", order, packet), order)
+    groups = split(data)
+    refusals = []
+
+    def negative(label, goals, malformed):
+        packet.write_bytes(malformed)
+        run(receiver, "--check-env", goals, packet, refuse=True)
+        refusals.append(label)
+
+    negative("truncated", ids, data[:-1])
+    negative("trailing", ids, data + b"\0")
+    negative("missing request", ids[:-1], data)
+    damaged = bytearray(data)
+    damaged[-1] ^= 1
+    negative("damaged last proof", ids, damaged)
+    # A group can be carried separately. Reverify it against an independently
+    # selected set, then change just its last request without changing arity.
+    count, first = groups[0]
+    packet.write_bytes(first)
+    part = read_answers(run(receiver, "--check-env", ids[:count], packet), ids[:count])
+    if part != {i: facts[i] for i in ids[:count]}:
+        raise RuntimeError("detached group changed its answers")
+    if count < 136:
+        negative("substituted request", [*ids[:count-1], count], first)
+    if len(groups) > 1:
+        negative("omitted group", ids, pack(groups[:-1]))
+        negative("reordered groups", ids, pack(list(reversed(groups))))
+        negative("repeated group", ids, pack([*groups[:-1], groups[0]]))
+    if args.save:
+        with args.save.open("xb") as dest:
+            dest.write(data)
+    print(json.dumps(dict(
+        scope="public HOL environment observations", export=0, requested=len(order),
+        distinct=len(facts), groups=[n for n, _ in groups], packet_bytes=len(data),
+        component_bytes=accounting(groups, len(data)), detached_bytes=len(first), sha256=hashlib.sha256(data).hexdigest(), refused=refusals,
+    )))
