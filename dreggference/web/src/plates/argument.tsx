@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, u32le } from "../encoding";
 import { proofLayout, type ProofPart } from "../proof-layout";
@@ -193,21 +193,29 @@ function Diagram(props: PlateProps & {model: Model}) {
   const rim = createUniqueId();
   const digest = (p:ProofPart) => bytesToHex(m.proof.subarray(p.start,p.end));
   const queries = m.trees[0]!.p.queries!;
-  const [query, setQuery] = createSignal(queries[Math.floor(queries.length / 3)]!);
+  let panel!:HTMLElement;
+  const [compact,setCompact] = createSignal(false);
+  onMount(()=>{
+    setCompact(panel.clientWidth<830);
+    const observer = new ResizeObserver(([entry])=>setCompact(entry!.contentRect.width<830));
+    observer.observe(panel);
+    onCleanup(()=>observer.disconnect());
+  });
+  const [focusedQuery, setQuery] = createSignal(queries[Math.floor(queries.length / 3)]!);
   const progress = () => props.progress;
   const selected = createMemo(() => !props.playing && props.selected === id.proof &&
     props.offset >= 0 && props.offset < m.proof.length ? props.offset : -1);
   // Reverse lookup from a byte selection. A shared sibling can authenticate
   // many draws, so keep the current draw when its path includes that node.
-  const focusedQuery = createMemo(() => {
+  createEffect(() => {
     const at = selected(), i = m.trees.findIndex(t => hit(t.p,at));
-    if (i < 0) return query();
+    if (i < 0) return;
     const layer = m.trees[i]!.p.children!.find(p => hit(p,at))!;
     const index = layer.children!.find(p => hit(p,at))!.index!;
     const shift = 2*i + (layer.index ?? 0);
     const node = layer.index === undefined ? index : index ^ 1;
     const matches = (q: number) => (q >>> shift) === node;
-    return matches(query()) ? query() : queries.find(matches) ?? query();
+    setQuery(previous => matches(previous) ? previous : queries.find(matches) ?? previous);
   });
   const selectedTerm = createMemo(() => !props.playing && props.selected === id.key ? m.program?.termAt(props.offset) : undefined);
   const selectTerm = (at: number) => {props.seek(.03); props.select(id.key, Math.max(4,at));};
@@ -288,12 +296,21 @@ function Diagram(props: PlateProps & {model: Model}) {
   }
 
 
+  function nearest(x:number,i:number,height:number) {
+    const distance = (q:number)=>Math.abs(treeX(q >>> (2*i),height)-x);
+    return queries.reduce((best,q)=>distance(q)<distance(best)?q:best);
+  }
+
+  function tracePath(pos:number,height:number) {
+    return range(height).map(level =>
+      arc(treeX(pos >>> level,height-level),treeY(level,height),
+        treeX(pos >>> (level+1),height-level-1),treeY(level+1,height))).join("");
+  }
+
   function tree(t: Model["trees"][number], i: number) {
     const when = treeTime(i);
     const pos = createMemo(() => focusedQuery() >>> (2*i));
-    const trace = createMemo(() => range(t.height).map(level =>
-      arc(treeX(pos() >>> level,t.height-level),treeY(level,t.height),
-        treeX(pos() >>> (level+1),t.height-level-1),treeY(level+1,t.height))).join(""));
+    const trace = createMemo(()=>tracePath(pos(),t.height));
     const transit = createMemo(() => selected() < 0 ? time(progress(),when-.27/14,when+.27/14) : 0);
     const active = createMemo(() => hit(t.p,current()) || hit(t.root,current()));
     const open = (q: number) => {
@@ -306,9 +323,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       const tr = e.currentTarget.getScreenCTM();
       if (!tr) return;
       const { x } = new DOMPoint(e.clientX,e.clientY).matrixTransform(tr.inverse());
-      const closest = queries.reduce((best,q) =>
-        Math.abs(treeX(q >>> (2*i),t.height) - x) < Math.abs(treeX(best >>> (2*i),t.height)-x) ? q : best);
-      open(closest);
+      open(nearest(x,i,t.height));
     };
     const unit = 116 / size(m.trees[0]!.p);
     return <g transform={`translate(${19 + 132 * i} 187)`}>
@@ -375,16 +390,175 @@ function Diagram(props: PlateProps & {model: Model}) {
       left:bytesToHex(row.get(parent*2)!), right:bytesToHex(row.get(parent*2+1)!)};
   });
   const leaf = () => m.trees[0]!.leaves!.children!.find(p=>p.index===focusedQuery())!;
-  const turn = (delta:number) => {
-    const next = queries[(queries.indexOf(focusedQuery()) + queries.length + delta)%queries.length]!;
-    setQuery(next);
-    // The previous tree selection would otherwise pin the probe to its byte.
-    if (m.trees.some(t=>hit(t.p,selected()))) pick(m.trees[0]!.leaves!.children!.find(p=>p.index===next)!,treeTime(0));
-  };
+  const turn = (delta:number) => setQuery(q=>queries[(queries.indexOf(q)+queries.length+delta)%queries.length]!);
   const foldX = (i:number) => 80 + 62*i;
   const socket = (p:ProofPart,when:number,label:string) =>
     <button type="button" title={span(p)} onClick={()=>pick(p,when)}>{label} ↗</button>;
-  return <section class="arg-plate" aria-label="Inside the SLAB proof">
+
+  // On narrow screens only explicit byte links leave the branch probe.
+  function dial(name:string,total:number,index:()=>number,set:(i:number)=>void,label:(i:number)=>string) {
+    return <div class="ar-dial">
+      <button type="button" aria-label={"Previous "+name} onClick={()=>set((index()+total-1)%total)}>−</button>
+      <select aria-label={name} value={index()} onChange={e=>set(Number(e.currentTarget.value))}>
+        <For each={range(total)}>{i=><option value={i}>{label(i)}</option>}</For>
+      </select>
+      <button type="button" aria-label={"Next "+name} onClick={()=>set((index()+1)%total)}>+</button>
+    </div>;
+  }
+
+  function compactSums() {
+    const [step,setStep] = createSignal(0);
+    createEffect(()=>{
+      const i=rounds.findIndex(p=>hit(p,current()));
+      if (i>=0 && i<2*n) setStep(i%n);
+    });
+    return <div>
+      {dial("Sumcheck round",n,step,setStep,i=>`Round ${i+1} of ${n}`)}
+      <For each={[outer,inner]}>{(row,j)=>{
+        const message = () => row[step()]!;
+        const when = () => (j() ? .29 : .12)+.17*(step()+.5)/n;
+        const name = j() ? "Inner · quadratic" : "Outer · cubic";
+        const contact = (p:ProofPart,t:number,label:string) =>
+          <button type="button" aria-pressed={hit(p,current())}
+            aria-label={`${name} · ${p.label} · ${span(p)}`} onClick={()=>pick(p,t)}>
+            {label}<strong>{hex(m.proof[p.start]!)} ↗</strong>
+          </button>;
+        return <div class="ar-message ar-glass">
+          <strong>{name}</strong> · {message().label}
+          <div><For each={message().children}>{p=>contact(p,when(),p.label)}</For></div>
+          <span>Challenge rₖ</span><code>{message().detail.split(" · ").at(-1)}</code>
+          <span>{j()?"Mask sum, segment and mask value":"Final gate values"}</span>
+          <div><For each={j()?m.mask:m.triple}>{(p,i)=>
+            contact(p,j()?(i()===0 ? .29 : .459):.289,j()?["ΣM","z","M(ρ)"][i()]!:p.label)
+          }</For></div>
+        </div>;
+      }}</For>
+    </div>;
+  }
+
+  function compactRing() {
+    const [slot,setSlot] = createSignal(0);
+    createEffect(()=>{
+      const i=m.ring.children!.findIndex(p=>hit(p,current()));
+      if(i>=0) setSlot(i);
+    });
+    const start = createMemo(()=>slot()&~7);
+    const value = () => m.ring.children![slot()]!;
+    return <>
+      {dial("Ring switch bit",64,slot,setSlot,i=>`Bit ${i} / 63`)}
+      <div class="ar-glass ar-octet">
+        <div class="ar-pads">
+          <For each={range(8)}>{i=>
+            <button type="button" aria-label={`Probe bit ${start()+i}`} aria-pressed={slot()===start()+i}
+              onClick={()=>setSlot(start()+i)}>
+              <svg viewBox="0 0 56 34" aria-hidden="true">
+                <path d="M0 17H56" stroke={gold} stroke-width="2"/>
+                {jack(28,17,13,cyan,()=>slot()===start()+i)}
+              </svg>
+              {start()+i}
+            </button>
+          }</For>
+        </div>
+        <span>Bit {slot()} · 24 bytes → packed claim</span>
+        <code>{digest(value())}</code>
+      </div>
+      <button type="button" onClick={()=>pick(value(),.46+(slot()+.5)*.11/64)}>Inspect bit {slot()} @ {fmt(value().start)} ↗</button>
+    </>;
+  }
+
+  function compactTrees() {
+    const [stage,setStage] = createSignal(0);
+    createEffect(()=>{
+      const i=m.trees.findIndex(t=>hit(t.p,current()) || hit(t.root,current()));
+      const f=m.folds.findIndex(p=>hit(p,current()));
+      if(i>=0) setStage(i);
+      else if(f>=0) setStage((f+1)>>1);
+    });
+    const selectedTree = () => m.trees[stage()]!;
+    const pos = (i:number) => focusedQuery() >>> (2*i);
+    const opened = () => selectedTree().leaves?.children?.find(p=>p.index===pos(stage()));
+    function fan(t:Model["trees"][number],i:number,mini:boolean) {
+      const q = () => pos(i);
+      return <svg viewBox="0 0 122 112" aria-hidden="true">
+        <path d={t.edges} stroke={green} stroke-width={mini?1.5:.82} opacity=".66" fill="none"/>
+        <path d={t.siblingEdges} stroke={violet} stroke-width={mini?1.4:.72} opacity=".65" fill="none"/>
+        <path d={tracePath(q(),t.height)} stroke={gold} stroke-width={mini?4:2} fill="none"/>
+        <circle cx={treeX(q(),t.height)} cy="105" r={mini?6:3.5} fill={gold}/>
+        {jack(61,8,7,green,()=>stage()===i)}
+      </svg>;
+    }
+    return <>
+      <p>Choose a tree to trace the gold path. Later trees group four positions per leaf. Divide the index q by four and round down to find the next leaf.</p>
+      <div class="ar-chain ar-glass">
+        <For each={m.trees}>{(t,i)=>
+          <button type="button" aria-pressed={stage()===i()} onClick={()=>setStage(i())}>
+            <svg viewBox="0 0 24 60" preserveAspectRatio="none" aria-hidden="true">
+              <path d={`M12 ${i()?0:30}V${i()===6?30:60} M12 30Q12 17 24 17`} stroke={gold} fill="none" stroke-width="2"/>
+              {jack(12,30,8,cyan,()=>stage()===i())}
+            </svg>
+            <span>Tree {i()}<small>{i()?"Fold "+(2*i()-1):"Initial"}</small></span>
+            {fan(t,i(),true)}
+            <span>q = {pos(i())}<small>{fmt(size(t.p))} B</small></span>
+          </button>
+        }</For>
+      </div>
+      <div class="ar-lens ar-glass">
+        <strong>Tree {stage()} · {selectedTree().p.queries!.length} distinct leaves</strong>
+        <Show when={selectedTree()} keyed>{t=>{
+          const i=stage();
+          return <button type="button" class="ar-branch" aria-label={`Tree ${i} · choose a branch`}
+            onClick={e=>{
+              if(!e.detail) {turn(1);return;}
+              const box=e.currentTarget.querySelector("svg")!.getBoundingClientRect();
+              const x=122*(e.clientX-box.left)/box.width;
+              setQuery(nearest(x,i,t.height));
+            }}>
+            {fan(t,i,false)}
+          </button>;
+        }}</Show>
+        <span>Tap a branch or change q₀ below.</span>
+        {dial("Starting index",queries.length,()=>queries.indexOf(focusedQuery()),i=>setQuery(queries[i]!),i=>`q₀ = ${queries[i]}`)}
+        <span>Leaf {pos(stage())} · {stage()===0?"data, mask and salt":
+          `${4-(opened()?.children?.length??0)} of 4 slots reused`}</span>
+        <div class="ar-bar">
+          <button type="button" onClick={()=>pick(selectedTree().root,treeTime(stage()))}>Root @ {fmt(selectedTree().root.start)} ↗</button>
+          <Show when={opened()}>{p=><button type="button" onClick={()=>pick(p(),treeTime(stage()))}>Leaf @ {fmt(p().start)} ↗</button>}</Show>
+        </div>
+        <span>{fmt(selectedTree().data)} B of leaf values · {fmt(selectedTree().siblings/32)} sibling hashes</span>
+        <div class="ar-bar">
+          <button type="button" onClick={()=>pick(selectedTree().p,treeTime(stage()))}>Openings ↗</button>
+        </div>
+        <span>{stage()===6?"To final coefficients":"To tree "+(stage()+1)}</span>
+        <div class="ar-bar">
+          <For each={stage() ? [2*stage(),2*stage()+1] : [1]}>{f=>
+            socket(m.folds[f-1]!,.57+(f-.5)*.145/13,"Fold "+f)
+          }</For>
+        </div>
+      </div>
+      <div class="ar-bar">{socket(m.final,.72,"Final coefficients")}</div>
+    </>;
+  }
+
+  function bytePicker() {
+    const [index,setIndex] = createSignal(0);
+    createEffect(()=>{
+      const i=ruler.findIndex(s=>hit(s.p,current()));
+      if(i>=0) setIndex(i);
+    });
+    const part = () => ruler[index()]!;
+    return <>
+      <p>Browse the serialized proof by byte range.</p>
+      <select aria-label="Proof byte range" value={index()} onChange={e=>setIndex(Number(e.currentTarget.value))}>
+        <For each={ruler}>{(s,i)=>{
+          const tree=m.trees.findIndex(t=>hit(t.p,s.p.start));
+          return <option value={i()}>{tree<0?"":"Tree "+tree+" · "}{s.p.label}</option>;
+        }}</For>
+      </select>
+      <button type="button" onClick={()=>pick(part().p,part().time)}>Inspect {span(part().p)} ↗</button>
+    </>;
+  }
+
+  return <section ref={panel} class="arg-plate" aria-label="Inside the SLAB proof">
     <svg width="0" height="0" class="ar-defs" aria-hidden="true">
       <defs><linearGradient id={rim} x1="0" y1=".1" x2=".64" y2="1">
         <stop stop-color="#fff8c8"/><stop offset=".32" stop-color="#b69357"/>
@@ -400,7 +574,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       <div>
         {cap("01","Registered circuit","wprg")}
         <Show when={m.program} fallback={<p>WPRG key unavailable</p>}>{program=><>
-        <p>{fmt(program().rows)} AND rows × {fmt(program().words)} words. Touch a cluster to locate one of {fmt(program().terms)} public terms in the key.</p>
+        <p>Can the hidden words satisfy all {fmt(program().rows)} gate equations? Each grid maps rows to {fmt(program().words)} word positions. Tap a cluster to inspect the wiring.</p>
         <svg viewBox="0 0 372 188" class="ar-glass" role="group" aria-label="Public wiring for A AND B equals C">
           <For each={program().sides}>{(s,i) => <g transform={`translate(${20+118*i()} 43)`}
             {...target(`Inspect ${s.label} wiring`, () => selectTerm(s.at))}
@@ -418,7 +592,7 @@ function Diagram(props: PlateProps & {model: Model}) {
             <title>{s.label} · {fmt(s.count)} references · select the nearest occupied cell</title>
             <rect width="96" height="96" fill="#041b30" stroke={s.color} rx="3"/>
             <For each={s.paths}>{(path,k)=><path d={path} fill={s.color} opacity={.34+.22*k()}/>}</For>
-            <text x="48" y="-15" text-anchor="middle" fill={s.color}>{s.label} · {fmt(s.count)}</text>
+            <text x="48" y="-15" class="ar-side" text-anchor="middle" fill={s.color}>{s.label}<Show when={!compact()}> · {fmt(s.count)}</Show></text>
             <path d="M48 0V-7M48 96V115" stroke={gold}/>
             {jack(48,116,7,s.color,()=>selectedTerm()?.side===i())}
           </g>}</For>
@@ -431,14 +605,14 @@ function Diagram(props: PlateProps & {model: Model}) {
             <path transform={`translate(0 ${43+96*time(progress(),0,.12)})`} d="M20 0h96 M138 0h96 M256 0h96" stroke={gold} stroke-width="2" pointer-events="none"/>
           </Show>
         </svg>
-        <p><b>A ∧ B = C</b> · <Show when={selectedTerm()} fallback="Each side combines terms with XOR. The key shows public wiring only.">{t=>
+        <p><b>A ∧ B = C</b> · {fmt(program().terms)} terms<br/><Show when={selectedTerm()} fallback="The key lists the terms to combine with XOR. The prover keeps the witness private.">{t=>
           <>Row {fmt(t().row)} · {"ABC"[t().side]} · word {fmt(t().word)} · {t().op}</>}</Show></p>
         </>}</Show>
       </div>
       <div>
         {cap("02","Two sumchecks","sumcheck")}
         <p>The outer check reduces A × B + C to one point. The inner check links those evaluations and public inputs to circuit words.</p>
-        <svg viewBox="0 0 372 188" class="ar-glass" role="group" aria-label="Pairing the last four sumcheck variables">
+        <svg viewBox={compact()?"0 0 202 178":"0 0 372 188"} class="ar-glass ar-reduce" role="group" aria-label="Pairing the last four sumcheck variables">
           <text x="16" y="19" fill={cyan}>Last four variables</text>
           <For each={range(5)}>{k => {
             const x = 17+k*42;
@@ -457,19 +631,23 @@ function Diagram(props: PlateProps & {model: Model}) {
               <text x={x} y="164" text-anchor="middle" fill={ink}>{depth(k)}</text>
             </g>;
           }}</For>
-          <text x="211" y="51" fill={green}>Ext3 · GF(2¹⁹²)</text>
+          <Show when={!compact()}><text x="211" y="51" fill={green}>Ext3 · GF(2¹⁹²)</text>
           <g fill={ink} font-family="Georgia,serif" font-size="19" font-style="italic">
             <text x="211" y="87">gₖ(0) + gₖ(1) = Sₖ</text>
             <text x="211" y="116">Sₖ₊₁ = gₖ(rₖ)</text>
           </g>
-          <text x="211" y="151" fill={green}>Addition = XOR</text>
+          <text x="211" y="151" fill={green}>Addition = XOR</text></Show>
         </svg>
+        <Show when={compact()}>
+          <div class="ar-formula">gₖ(0) + gₖ(1) = Sₖ<br/>Sₖ₊₁ = gₖ(rₖ)</div>
+          <p>Ext3 · GF(2¹⁹²) · Addition is XOR.</p>
+        </Show>
         <p>Keccak absorbs the round message and derives rₖ. Each challenge fixes one variable.</p>
       </div>
     </div>
     <div class="ar-scope">
-      <p>Choose a first byte to inspect its 24-byte value. Six bit coordinates come first, then {n-7} address bits and the blinding selector <i>s</i>.</p>
-      <div class="ar-scroll">
+      <p>Choose the first byte of a field value to inspect all 24 bytes. Six bit coordinates come first, then {n-7} address bits and the blinding selector <i>s</i>.</p>
+      <Show when={!compact()} fallback={compactSums()}>
         <svg viewBox="0 0 960 215" class="ar-glass ar-wide" role="group" aria-label="Sumcheck messages, arrow keys move between sockets">
           <path d={`M159 27h${6*step-5} M${159+6*step} 27H${774-step} M${779-step} 27H779`} stroke={gold}/>
           <g fill={gold} text-anchor="middle">
@@ -493,13 +671,14 @@ function Diagram(props: PlateProps & {model: Model}) {
             </>;
           }}</For>}</For>
         </svg>
-      </div>
-      <div class="ar-meter"><span>{pass()} · {round().label} → rₖ</span><code>{challenge()}</code></div>
+        <div class="ar-meter"><span>{pass()} · {round().label} → rₖ</span><code>{challenge()}</code></div>
+      </Show>
     </div>
     <div class="ar-pair">
       <div>
         {cap("03","Ring switch","ring")}
-        <p>64 bit positions contribute to one packed claim. Choose a jack to see its pair in the bit lanes below.</p>
+        <p>The verifier combines 64 bit positions into one packed claim. Inspect a bit to follow its pair in the bit lanes below.</p>
+        <Show when={!compact()} fallback={compactRing()}>
         <svg class="ar-glass" viewBox="0 0 372 129" role="group" aria-label="64 ring switch values">
           <For each={range(4)}>{i=><path d={`M18 ${21+i*28} H261 C305 ${21+i*28} 285 63 321 63`} fill="none" stroke={gold} stroke-width="1.5"/>}</For>
           <For each={m.ring.children}>{(p,i) => {
@@ -518,6 +697,7 @@ function Diagram(props: PlateProps & {model: Model}) {
           <text x="296" y="111" fill={cyan}>Packed</text>
         </svg>
         <p>Each blue bar measures the first byte.</p>
+      </Show>
       </div>
       <div>
         {cap("04","BaseFold","folding")}
@@ -532,6 +712,7 @@ function Diagram(props: PlateProps & {model: Model}) {
     </div>
     <div class="ar-scope">
       {cap("05","Seven Merkle trees","slabQueries")}
+      <p><b>Do the sampled values match what the prover committed to?</b> The prover sends leaf values and sibling hashes. The verifier rebuilds each root and checks that folding the sampled values gives the next layer.</p>
       <div class="ar-bar">
         {socket(m.work,.726,"16-bit work")}
         <svg class="im-art" width="97" height="28" viewBox="0 0 97 28"><CodeRef topic="work" x={48} y={14}/></svg>
@@ -540,8 +721,8 @@ function Diagram(props: PlateProps & {model: Model}) {
         <output>q = {focusedQuery()}</output>
         <button type="button" aria-label="Next query" onClick={()=>turn(1)}>+</button></div>
       </div>
-      <p>Select a branch to follow its gold path. Each step drops the two low bits of the index. Select a fold for its challenge or a root to read the commitment.</p>
-      <div class="ar-scroll">
+      <Show when={!compact()} fallback={compactTrees()}>
+        <p>Select a branch to follow its gold path. Each step drops the two low bits of the index. Select a fold for its challenge or a root to read the commitment.</p>
         <svg viewBox="0 0 960 360" class="ar-glass ar-wide" role="group" aria-label="BaseFold commitments and shared Merkle paths">
           <For each={m.trees}>{(t,i)=>{
             const x=80+132*i(), from=i()?foldX(2*i()-1):x;
@@ -582,7 +763,7 @@ function Diagram(props: PlateProps & {model: Model}) {
           </g>
           <For each={m.trees}>{(t,i)=>tree(t,i())}</For>
         </svg>
-      </div>
+      </Show>
       <Show when={pass()==="BaseFold"}>
         <div class="ar-meter"><span>{round().label} → r</span><code>{challenge()}</code></div>
       </Show>
@@ -605,7 +786,26 @@ function Diagram(props: PlateProps & {model: Model}) {
           <button type="button" onClick={()=>pick(sib(),treeTime(0))}>Sibling @ {fmt(sib().start)} ↗</button>}</Show>
       </div>
       <div class="ar-pair ar-glass">
-        <svg viewBox="0 0 372 138" role="img" aria-label="Keccak input and output digest prefixes">
+        <Show when={!compact()} fallback={
+          <svg class="ar-keccak" viewBox="0 0 260 172" role="img" aria-label="Keccak input and output digest prefixes">
+            <For each={[0,1]}>{i=>{
+              const on = () => (probe().index&1)===i;
+              const x = i?194:66;
+              return <g text-anchor="middle">
+                <path d={arc(x,54,130,92)} fill="none" stroke={on()?gold:violet} stroke-width="2.5"/>
+                {jack(x,54,7,violet,on)}
+                <text x={x} y="22" fill={on()?gold:violet}>{i?"Right":"Left"} · {probe().parent*2+i}</text>
+                <text x={x} y="40" fill={ink}>{(i?probe().right:probe().left).slice(0,10)}…</text>
+              </g>;
+            }}</For>
+            <path d="M130 92V124" stroke={gold} stroke-width="2"/>
+            <rect x="91" y="78" width="78" height="28" rx="14" fill={background} stroke={gold}/>
+            {jack(130,124,7,gold,()=>true)}
+            <text x="130" y="97" text-anchor="middle" fill={gold}>Keccak</text>
+            <text x="130" y="153" text-anchor="middle" fill={ink}>#{probe().parent} · {probe().out.slice(0,10)}…</text>
+          </svg>
+        }>
+        <svg viewBox="0 0 372 138" class="ar-keccak" role="img" aria-label="Keccak input and output digest prefixes">
           <For each={[0,1]}>{i=>{
             const y = 38 + 64*i;
             const on = () => (probe().index&1)===i;
@@ -623,6 +823,7 @@ function Diagram(props: PlateProps & {model: Model}) {
           <text x="268" y="63" fill={gold}>#{probe().parent}</text>
           <text x="268" y="85" fill={ink}>{probe().out.slice(0,10)}…</text>
         </svg>
+        </Show>
         <div class="ar-digests">
           <span>Computed · {replay.matches?"root matches":"root mismatch"}</span>
           <code>{replay.root}</code>
@@ -631,6 +832,7 @@ function Diagram(props: PlateProps & {model: Model}) {
         </div>
       </div>
       <p>This checks Tree 0 against the header. Checking the remaining commitments and the proof requires replay with the registered key.</p>
+      <Show when={!compact()} fallback={bytePicker()}>
       <svg viewBox="0 0 960 44" class="ar-glass" role="group" aria-label="Proof byte ranges">
         <For each={ruler}>{(s,i) => <g {...choose(s.p,s.time,s.p.label,{name:"bytes",first:!i(),across:1,down:1})}>
           <title>{s.p.label} · {span(s.p)}</title>
@@ -639,6 +841,7 @@ function Diagram(props: PlateProps & {model: Model}) {
         <For each={m.trees}>{tree=><path d={`M${xByte(tree.p.start)} 9v26`} stroke={background} stroke-width="1.6" pointer-events="none"/>}</For>
         <path d="M0 4V40" stroke={orange} stroke-width="4" transform={`translate(${xByte(current())} 0)`} pointer-events="none"/>
       </svg>
+      </Show>
       <div class="ar-read">
         <Show when={selectedTerm()} fallback={<>
           <b>@ {fmt(detail().offset)}</b><span>{detail().path}</span>
