@@ -139,7 +139,7 @@ async def message(ws, timeout=15):
         return body
 
 
-async def bridge(ws, reader, writer, tokens):
+async def bridge(ws, reader, writer, tokens, progress=None):
     # The Rust and C++ ends enforce DPW1 framing. Cap aggregate traffic as
     # well as message sizes; a complete R1 pass uses <3 MiB up, <5 MiB down.
     async def upstream():
@@ -147,6 +147,8 @@ async def bridge(ws, reader, writer, tokens):
         async for data in ws:
             require(isinstance(data, bytes) and 0 < len(data) <= remaining)
             remaining -= len(data)
+            if progress:
+                progress.request(data)
             writer.write(data)
             await writer.drain()
 
@@ -155,6 +157,8 @@ async def bridge(ws, reader, writer, tokens):
         while data := await reader.read(65536):
             remaining -= len(data)
             require(remaining >= 0)
+            if progress:
+                progress.reply(data)
             await ws.send(data)
 
     tasks = [asyncio.create_task(pump()) for pump in (upstream, downstream)]
@@ -174,6 +178,11 @@ def fingerprint(path):
 
 
 class Operator:
+    control_path = CONTROL
+    compute_path = COMPUTE
+    offer_paths = ("/offer", "/v1/inference/offer")
+    progress = None
+
     def __init__(self, root, model, bind=None, peer=None):
         self.root = root
         self.leases = root / "leases"
@@ -230,12 +239,24 @@ class Operator:
             return "offline"
         if self.pending_claim:
             return "settlement_pending"
-        if self.job.locked():
+        if self.occupied():
             return "busy"
         sponsor = self.sponsor_status()
         if sponsor != "ready":
             return sponsor
         return "ready" if 0 <= time.time() - self.ready_at < 60 else "offline"
+
+    def occupied(self):
+        # Isolated payment supervisors sharing the same GPU identity use
+        # hard links to worker.key. A probe never waits on another lease.
+        if self.job.locked():
+            return True
+        try:
+            with self.key.open("rb") as gpu:
+                fcntl.flock(gpu, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        return False
 
     def sponsor_status(self):
         # The next delivery index may move after settlement. Observe the
@@ -278,7 +299,7 @@ class Operator:
                     ticks_per_token=TICKS_PER_TOKEN, asset="0" * 64, network="solana-devnet",
                     pool=POOL, endpoint="wss://fi-demo.dregg.pro/bonsai")
 
-    async def admit(self, grant):
+    async def stage(self, grant, staging):
         # Commitment is only a directory key here. The Rust admission check
         # independently recomputes it and authenticates the live bank leaf.
         request = json.loads(grant)["request"]
@@ -289,15 +310,25 @@ class Operator:
         require(request["max_ticks"] in tuple(map(str, TICK_CAPS)))
         ticks = int(request["max_ticks"])
         require(ticks <= self.config["max_ticks"])
-        dest = self.leases / commitment
-        require(not dest.exists())
+        require(not (self.leases / commitment).exists())
+        directory = staging / commitment
+        directory.mkdir(mode=0o700)
+        (directory / "deployment.json").write_bytes((self.root / "deployment.json").read_bytes())
+        os.link(self.root / "owner.prf", directory / "owner.prf")
+        require(await tab(self.tab, "admit", directory, grant) == bytes([0]))
+        return directory, ticks
+
+    async def admit(self, grant, gpu=None):
+        # Do the bank check before holding the other chain's GPU slot. The
+        # first authenticated request reserves the GPU and publishes its
+        # one-use commitment. Losing the race leaves the grant retryable.
         with tempfile.TemporaryDirectory(dir=self.root) as staging:
-            directory = Path(staging) / commitment
-            directory.mkdir(mode=0o700)
-            (directory / "deployment.json").write_bytes((self.root / "deployment.json").read_bytes())
-            os.link(self.root / "owner.prf", directory / "owner.prf")
-            require(await tab(self.tab, "admit", directory, grant) == bytes([0]))
-            require((directory / "credit").read_bytes() == bytes.fromhex(commitment) + bytes([0]))
+            directory, ticks = await self.stage(grant, Path(staging))
+            dest = self.leases / directory.name
+            require(not dest.exists())
+            require((directory / "credit").read_bytes() == bytes.fromhex(directory.name) + bytes([0]))
+            if gpu is not None:
+                fcntl.flock(gpu, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sync_dir(directory)
             directory.rename(dest)
             sync_dir(self.leases)
@@ -335,40 +366,49 @@ class Operator:
                 LOG.warning("Settlement or readiness check pending")
             await asyncio.sleep(45)
 
+    async def deliver(self, directory, voucher, tick):
+        return await tab(self.tab, "deliver", directory, voucher)
+
     async def control(self, ws):
         request = await message(ws)
         require(32 < len(request) <= 16384 + 32 and self.ready())
         grant, nonce = request[:-32], request[-32:]
         require(nonce != bytes(32))
         async with self.job:
-            directory, ticks = await self.admit(grant)
-            credit = directory / "credit"
+            directory = None
             try:
-                async with worker(self.worker, self.model, self.key, credit, ticks) as stream:
-                    async with asyncio.timeout(30):
-                        require(await hello(*stream) == self.pins)
-                    self.pending = nonce, stream, ticks // TICKS_PER_TOKEN
-                    try:
-                        await ws.send(bytes([0]))
-                        for tick in range(1, ticks + 1):
-                            voucher = await message(ws, timeout=300)
-                            require(len(voucher) == 108 and self.pending is None)
-                            ack = await tab(self.tab, "deliver", directory, voucher)
-                            require(ack == bytes([tick]))
-                            require(credit.read_bytes() == bytes.fromhex(directory.name) + ack)
-                            await ws.send(ack)
-                    finally:
-                        self.pending = None
-                        if self.compute_ws is not None:
-                            await self.compute_ws.close()
+                with self.key.open("rb") as gpu:
+                    directory, ticks = await self.admit(grant, gpu)
+                    await self.stream(ws, directory, ticks, nonce)
             finally:
-                # A timeout during collect also leaves the retry gate closed.
-                self.pending_claim = True
-                try:
-                    await self.collect(directory)
-                    self.pending_claim = False
-                except (OSError, Refused, TimeoutError):
-                    LOG.warning("Collection pending, admissions suspended")
+                if directory is not None:
+                    # A timeout during collect also leaves the retry gate closed.
+                    self.pending_claim = True
+                    try:
+                        await self.collect(directory)
+                        self.pending_claim = False
+                    except (OSError, Refused, TimeoutError):
+                        LOG.warning("Collection pending, admissions suspended")
+
+    async def stream(self, ws, directory, ticks, nonce):
+        credit = directory / "credit"
+        async with worker(self.worker, self.model, self.key, credit, ticks) as stream:
+            async with asyncio.timeout(30):
+                require(await hello(*stream) == self.pins)
+            self.pending = nonce, stream, ticks // TICKS_PER_TOKEN
+            try:
+                await ws.send(bytes([0]))
+                for tick in range(1, ticks + 1):
+                    voucher = await message(ws, timeout=300)
+                    require(len(voucher) == 108 and self.pending is None)
+                    ack = await self.deliver(directory, voucher, tick)
+                    require(ack == bytes([tick]))
+                    require(credit.read_bytes() == bytes.fromhex(directory.name) + ack)
+                    await ws.send(ack)
+            finally:
+                self.pending = None
+                if self.compute_ws is not None:
+                    await self.compute_ws.close()
 
     async def compute(self, ws):
         supplied = await message(ws)
@@ -377,7 +417,7 @@ class Operator:
         self.pending = None
         self.compute_ws = ws
         try:
-            await bridge(ws, reader, writer, tokens)
+            await bridge(ws, reader, writer, tokens, self.progress)
         finally:
             writer.close()
             if self.compute_ws is ws:
@@ -389,22 +429,22 @@ class Operator:
         private_link = ws.local_address[0] == self.bind and ws.remote_address[0] == self.peer
         if not (local or private_link):
             return ws.respond(HTTPStatus.FORBIDDEN, "Forbidden")
-        if request.path in ("/offer", "/v1/inference/offer"):
+        if request.path in self.offer_paths:
             response = ws.respond(HTTPStatus.OK, json.dumps(self.offer()))
             response.headers["Cache-Control"] = "no-store"
             del response.headers["Content-Type"]  # websockets appends on assignment
             response.headers["Content-Type"] = "application/json"
             return response
-        if request.path not in (CONTROL, COMPUTE):
+        if request.path not in (self.control_path, self.compute_path):
             return ws.respond(HTTPStatus.NOT_FOUND, "Not found")
-        if ((request.path == CONTROL and not self.ready())
-                or (request.path == COMPUTE and self.pending is None)):
+        if ((request.path == self.control_path and not self.ready())
+                or (request.path == self.compute_path and self.pending is None)):
             return ws.respond(HTTPStatus.SERVICE_UNAVAILABLE, "Unavailable")
 
     async def handle(self, ws):
         try:
             async with asyncio.timeout(600):
-                if ws.request.path == CONTROL:
+                if ws.request.path == self.control_path:
                     await self.control(ws)
                 else:
                     await self.compute(ws)

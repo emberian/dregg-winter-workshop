@@ -1,0 +1,13 @@
+[Unit]
+Description=DreggFi private ETH Bonsai gateway socket
+After=network-online.target
+
+[Socket]
+ListenStream=10.10.1.10:47925
+FreeBind=yes
+Backlog=16
+IPAddressDeny=any
+IPAddressAllow=10.10.1.5/32
+
+[Install]
+WantedBy=sockets.target

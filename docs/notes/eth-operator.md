@@ -1,0 +1,60 @@
+# ETH settlement for encrypted Bonsai
+
+The [operator](../../dreggference/web/ops/bonsai_eth.py) accepts Sepolia test ETH or a private Anvil chain. The [same GPU process](confidential-operator.md) enforces the encrypted projection window on both payment networks. The [ETH escrow](../../dreggference/evm/script/InferenceLease.sol) publishes the payer, worker, deposit, cumulative payment and refund. Payment privacy differs from the shielded Solana path. The buyer retains its prompt, decryption keys and local checks. The gateway sees the bearer grant, encrypted traffic, payment frames, sizes and timing.
+
+## Installation
+
+Use Python 3.11+ in a private virtual environment with [these direct dependencies](../../dreggference/web/ops/bonsai-eth-requirements.txt). Install the [service](../../dreggference/web/ops/dreggfi-bonsai-eth.service) on the Vulkan host. Its working directory contains the following files.
+
+| Path | Contents |
+| --- | --- |
+| `bin/bonsai_eth.py`, `bin/bonsai_worker.py` | ETH adapter and shared WebSocket supervisor |
+| `bin/llama-dark-pouw-worker` and its libraries | The same Vulkan binary used by the Solana worker |
+| `venv/bin/python` | Interpreter with the pinned dependencies |
+| `operator/worker.key` | Hard link to the same private 57-byte GPU identity on both supervisors |
+| `operator/signer.key` | Raw 32-byte secret of a dedicated ETH collection account |
+| `operator/deployment.json` | Private operator RPC and public pins |
+| `operator/leases/` | Durable one-use lease records and fee reservations |
+
+Set mode 0700 for private directories and 0600 for the two keys. Use the same shared supervisor revision for both chains. Create the hard link while the original service is stopped. Changing the link count changes the file fingerprint, so restart that service before checking its offer. An exclusive file lock on this inode prevents simultaneous GPU leases. Admission stages the bank check before taking that lock. Only the winner publishes a one-use lease. Checking an offer never reserves capacity.
+
+Derive the public pins from the [verified deployment](../../dreggference/scripts/evm_lease.py). Use a single persistent operator directory and a separate collection account per deployment.
+
+| Configuration entry | Expected value |
+| --- | --- |
+| `chain_id` | Integer 11155111 for Sepolia or 31337 for Anvil |
+| `rpc` | Trusted HTTPS endpoint or a loopback HTTP proxy on 127.0.0.1. Anvil requires loopback. |
+| `worker` | ETH address of the dedicated collection account |
+| `worker_owner` | 32-byte public receipt owner as lowercase hex without the 0x prefix |
+| `p12`, `escrow` | Both deployed addresses, 0x-prefixed |
+| `code_hash` | 0x-prefixed Keccak-256 of the escrow runtime including the immutable terms |
+| `unit_price` | Decimal string with the contract's wei per tick |
+
+Run a read-only readiness check with the service's Vulkan environment and resource limits. It checks the model, keys, chain, contracts, terms, price and sponsor capacity. Both contract runtimes must be visible at the Sepolia safe head. The operator trusts its configured RPC's canonical view. The service uses no buyer-supplied provider.
+
+```sh
+venv/bin/python -I bin/bonsai_eth.py check --root operator \
+    --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
+```
+
+The [private socket](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.socket) and [proxy](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.service) on the gateway use port 47925. Forward only the `/eth/bonsai/control` and `/eth/bonsai/compute` upgrade paths. Query `GET /v1/eth/inference/offer` for an uncached offer. The Anvil adapter only binds loopback. The exact demo browser Origin and originless native clients are accepted.
+
+## Admission and settlement
+
+1. A buyer reserves 4, 8, 12 or 16 ticks with the exact ETH value. The public nonce is SHA-256 of a fresh secret. The binary control message contains UTF-8 JSON with `version`, `network`, `escrow`, `channel` and `admissionSecret`, followed by a separate 32-byte compute nonce. Both secrets stay out of the operator journal.
+2. The worker reconstructs the lease scope from the secret and pinned terms and checks the channel against the funded escrow. Sepolia requires matching safe and latest state, at least 3,600 seconds remaining and a fresh head. Anvil tests use latest state. A one-use channel directory and zero credit precede the admission acknowledgment.
+3. The buyer verifies each set of 24 projections and releases one 108-byte DTIK0001 voucher. The operator counts the corresponding successful DPW1 replies and verifies the voucher locally using TurboSHAKE256. The inference itself is checked by the buyer. The contract only verifies payment authorization. The operator saves the cumulative voucher before the credit update and one-byte acknowledgment. A lost acknowledgment can still be payable.
+4. On completion or interruption, the latest durable voucher fixes the worker payment. The worker submits only `collect(channel, voucher)` with zero ETH value. For a partial collection, call `refund(channel)` separately to return the remainder to the original payer. A zero-voucher session has no worker claim. After expiry an uncollected deposit can be refunded in full. The worker is exposed to one unpaid group if the buyer disconnects before releasing the next voucher.
+5. Before submitting, the worker saves the transaction hash, gas limit and nonce. A restart reconstructs the identical signed bytes and checks the saved hash before retrying. It confirms both the transaction receipt and the paid tick in the safe escrow state. A missing receipt, failed collection, expired claim or conflicting observation keeps new ETH sales suspended. Check the chain, signer balance and journal before intervening. Preserve the original lease directories, including zero-tick and failed attempts.
+
+Collection gas uses the node estimate plus 25%, capped at 2,000,000 gas. The maximum fee is 1 gwei per gas, including the priority fee. The worker reserves the entire signed ceiling against a 0.02 test ETH lifetime budget, even after successful payment. A new sale needs room for the worst case of 0.002 test ETH. A small payment can cost more to collect than it earns.
+
+## Local checks
+
+From `dreggference/web/ops`, install the pinned dependencies and use Foundry with solc 0.8.30 cached locally. The ETH tests deploy the actual contract into ephemeral loopback Anvil and generate disposable worker keys. The GPU boundary in these tests uses simulated replies.
+
+```sh
+python -m unittest -v test_bonsai_eth test_bonsai_worker
+```
+
+The recovery test interrupts a claim twice, before submission and after inclusion. It checks identical retries, one worker nonce, five paid ticks and a separate refund for the remaining three. The full-cap test checks the actual signed transaction on Anvil. The suite also checks invalid bearer grants, mismatched pins, safe-head lag, premature, corrupted and duplicate vouchers, and cross-chain GPU exclusion.
