@@ -11,6 +11,7 @@ use dsig_binfield::{
     pcs::{BinPcsError, Subspaces, TreeOpening},
 };
 
+pub mod auth;
 mod selector;
 pub use selector::WrapSelector;
 
