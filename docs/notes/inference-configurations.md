@@ -4,11 +4,13 @@ These services have separate privacy and verification contracts. Open weights wi
 
 | Configuration | Existing evidence | Remaining work |
 |---|---|---|
-| Open weights, provider-visible inputs | Complete Bonsai 2.5 27B replay with private randomized projection checks | Smaller records, reusable preprocessing, authenticated service integration, transferable proofs |
+| Open weights, provider-visible inputs | [Sparse layer checks, disputes](sparse-bonsai.md) and complete 27B replay | Authenticated service integration, transferable proofs |
 | Closed weights, provider-visible inputs | Executable disclosure test against current WHIR transcript | Hiding release commitment linked to a complete zero-knowledge execution proof |
 | Confidential inputs, single server | CPU and Vulkan encrypted polynomial stacks | Stock-model nonlinearities, full depth, bandwidth, malicious execution verification |
 
 ## Open weights
+
+For an auditor with pinned weights, start with [sparse replay and disputes](sparse-bonsai.md). A five-token answer and 32-byte commitment suffice to bind a complete fixture trace. The previous experiment below measures the alternative of sending every projection and reducing local matrix work.
 
 Run `scripts/epoch27/build BIN` on the designated Linux build host, then `scripts/epoch27/run-open BIN MODEL NEW_DIRECTORY` under its resource wrapper. The runner pins the GGUF and compares independent reference, provider record and buyer replay transcripts.
 
@@ -42,6 +44,4 @@ The flooded benchmark produced unusable numerical output in both original and up
 
 The scoped release suite passed 31 tests, including independent SIMD and key-switch comparisons, compact-bias equivalence, multi-layer encrypted execution and request-ceremony arithmetic. The wide-residue request-ceremony dot products also received overflow-safe chunk sizes.
 
-Next acceptance work should reduce open replay bandwidth against local inference, implement a hiding release-to-output relation, and extend FHE support through actual model nonlinearities and full depth. Each needs its own end-to-end acceptance measurement.
-
-Bandwidth reduction should start with measured value ranges and lossless packing of the open replay tape. Eliminating intermediate outputs requires checking the nonlinear transitions through another mechanism. Probe preprocessing can potentially be reused only with an explicit argument about adaptive requests and verifier feedback. Compact FHE biases already demonstrate a 1024-fold reduction from removing repeated coefficients.
+Open service integration needs an authenticated per-request pin and unpredictable selection. Closed inference needs a hiding release-to-output relation. Confidential inference needs support for actual model nonlinearities and full depth. Each needs its own end-to-end acceptance measurement.

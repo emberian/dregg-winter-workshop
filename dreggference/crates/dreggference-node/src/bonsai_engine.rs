@@ -2475,6 +2475,68 @@ enum BonsaiLayerState {
     FullAttn(BonsaiAttnLayerState),
 }
 
+/// Isolated replay of one layer, starting at position zero. Feed the complete
+/// prefix in the original pass order. The caller authenticates both boundaries.
+/// Use a local backend. Drop the replay if an operation fails.
+pub struct BonsaiLayerReplay<'a> {
+    model: &'a BonsaiGgufModel,
+    layer: &'a BonsaiLayerWeights,
+    state: BonsaiLayerState,
+    pos: usize,
+}
+
+impl BonsaiLayerState {
+    fn fresh(cfg: &BonsaiConfig, lw: &BonsaiLayerWeights, ccfg: ChunkBufConfig) -> Self {
+        match (&lw.mixer, lw.mixer_mode) {
+            (BonsaiMixerWeights::FullAttn(_), _) => Self::FullAttn(BonsaiAttnLayerState::default()),
+            (BonsaiMixerWeights::Gdn(_), MixerMode::ChunkedPowerRetentionP2 { chunk_size }) => {
+                Self::Gdn(BonsaiGdnLayerState::new_power_retention(cfg, chunk_size))
+            }
+            (BonsaiMixerWeights::Gdn(_), _) => Self::Gdn(BonsaiGdnLayerState::new_chunkbuf(cfg, ccfg)),
+        }
+    }
+}
+
+impl<'a> BonsaiLayerReplay<'a> {
+    pub fn new(model: &'a BonsaiGgufModel, index: usize, cfg: ChunkBufConfig) -> Result<Self, InferenceError> {
+        let layer = model.layers.get(index).ok_or_else(|| engine_err("invalid replay layer"))?;
+        Ok(Self {
+            model,
+            layer,
+            state: BonsaiLayerState::fresh(&model.config, layer, cfg),
+            pos: 0,
+        })
+    }
+
+    pub fn advance<B: BonsaiProjectionBackend>(
+        &mut self,
+        backend: &mut B,
+        x: &[f32],
+    ) -> Result<Vec<f32>, InferenceError> {
+        let width = self.model.config.hidden_size;
+        if width == 0 || x.is_empty() || x.len() % width != 0 || x.iter().any(|v| !v.is_finite()) {
+            return Err(engine_err("invalid replay boundary"));
+        }
+        let rows = x.len() / width;
+        let end = self.pos.checked_add(rows).ok_or_else(|| engine_err("position overflow"))?;
+        backend.begin_step(rows)?;
+        let y = run_layer_mode(
+            self.model, backend, self.layer, &mut self.state, x, rows, self.pos,
+            TokenMathMode::Portable, None,
+        )?;
+        if let BonsaiLayerState::Gdn(g) = &self.state {
+            if matches!(&g.mode, GdnStateMode::ChunkBuf(cb) if cb.wraps != 0) {
+                return Err(engine_err("ChunkBuf wrap during replay"));
+            }
+        }
+        if y.len() != x.len() || y.iter().any(|v| !v.is_finite()) {
+            return Err(engine_err("invalid replay output"));
+        }
+        self.pos = end;
+        Ok(y)
+    }
+}
+
 /// Multi-token decode state across all trunk layers (+ optional `blk.64` MTP KV cache).
 #[derive(Clone, Debug)]
 pub struct BonsaiModelState {
@@ -2514,17 +2576,7 @@ impl BonsaiModelState {
         let layers = model
             .layers
             .iter()
-            .map(|lw| match (&lw.mixer, lw.mixer_mode) {
-                (BonsaiMixerWeights::FullAttn(_), _) => {
-                    BonsaiLayerState::FullAttn(BonsaiAttnLayerState::default())
-                }
-                (BonsaiMixerWeights::Gdn(_), MixerMode::ChunkedPowerRetentionP2 { chunk_size }) => {
-                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_power_retention(cfg, chunk_size))
-                }
-                (BonsaiMixerWeights::Gdn(_), _) => {
-                    BonsaiLayerState::Gdn(BonsaiGdnLayerState::new_chunkbuf(cfg, ccfg))
-                }
-            })
+            .map(|lw| BonsaiLayerState::fresh(cfg, lw, ccfg))
             .collect();
         let mtp_kv = cfg.mtp.as_ref().map(|_| BonsaiAttnLayerState::default());
         Self {
