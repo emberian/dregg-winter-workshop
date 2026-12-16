@@ -23,6 +23,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod encrypted;
+pub(super) use encrypted::{encrypted_job, recover_encrypted};
+
 type Word = [u8; 32];
 // The ordered workshop host settles positive claims at slot 450 before
 // the registered expiry at 500. Neither is a remote clock observation.
@@ -116,6 +119,21 @@ pub(super) fn export(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Keep the source of the verified payment locked through publication.
+// A registered worker has a meter journal. An R1 signer has a per-lease
+// voucher mailbox under its exclusive signer-directory lock.
+enum Source {
+    Registered {
+        _meter: Box<WorkerMeter>,
+    },
+    Encrypted {
+        _signer: std::fs::File,
+        job: std::path::PathBuf,
+        funding: Word,
+        index: u32,
+    },
+}
+
 pub(super) struct Payment {
     request: ReservationRequest,
     reservation: Word,
@@ -124,8 +142,7 @@ pub(super) struct Payment {
     cache_key: Zeroizing<Word>,
     secret: Zeroizing<Word>,
     salt: Zeroizing<[u8; 24]>,
-    // Keep the per-job journal locked through claim publication.
-    _meter: WorkerMeter,
+    source: Source,
 }
 
 pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment> {
@@ -190,7 +207,9 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
         )),
         secret: Zeroizing::new(*secret),
         salt: Zeroizing::new(salt),
-        _meter: meter,
+        source: Source::Registered {
+            _meter: Box::new(meter),
+        },
     })
 }
 
@@ -198,6 +217,16 @@ impl Payment {
     fn settlement(&self, index: u32) -> Result<(Word, u64)> {
         let r = &self.request;
         let t = r.terms;
+        if let Source::Encrypted {
+            index: retained, ..
+        } = &self.source
+        {
+            if *retained != index
+                || super::tier() != dsig_solana_wire::pcs::SolanaSecurityTier::Everyday80
+            {
+                return Err("wrong encrypted funding index or tier".into());
+            }
+        }
         if index >= LEAF_LIMIT
             || r.plan.request.asset != QUOTE
             || t.expiry_slot != CLAIM_EXPIRY
@@ -231,11 +260,22 @@ impl Payment {
     pub(super) fn wire(&self) -> [u8; TAB_TICK_WIRE_BYTES] {
         self.frame.to_wire_bytes()
     }
+    pub(super) fn check_funding(&self, pin: Word) -> Result<()> {
+        if let Source::Encrypted { funding, .. } = &self.source {
+            if *funding != pin {
+                return Err("operator and host disagree on encrypted funding pin".into());
+            }
+        }
+        Ok(())
+    }
     pub(super) fn check_host(&self, index: u32, nf: Word, reservation: Word) -> Result<u64> {
         let (expected, due) = self.settlement(index)?;
         if expected != nf
             || self.reservation != reservation
-            || self.request.plan.request.policy != super::policy_digest()
+            // The encrypted policy and capacity were verified together
+            // against the signed R1 reservation at mailbox recovery.
+            || (matches!(&self.source, Source::Registered { .. })
+                && self.request.plan.request.policy != super::policy_digest())
         {
             return Err("host differs from retained operator job".into());
         }
@@ -354,6 +394,11 @@ pub(super) fn prove_compact(
     path: Vec<QuadStep>,
     buyer: WalletPublicDescriptor,
 ) -> Result<([u8; 72], Vec<u8>)> {
+    if let Source::Encrypted { job, .. } = &paid.source {
+        if attempt.parent() != Some(job.as_path()) {
+            return Err("worker claim must stay in its encrypted grant directory".into());
+        }
+    }
     let (nf, due) = paid.settlement(index)?;
     let terms = paid.request.terms;
     let scope = paid.request.plan.request.scope;

@@ -6,6 +6,7 @@ use super::{
     close, funding_peer::Observation, operator_claim, payout_apply, payout_rpc, policy_digest,
     LocalMarket, ReceiptPqKey, ReservationRequest, Result, QUOTE,
 };
+use dreggference_node::paid_service::r1;
 use dreggference_sdk::dreggfi_router::{
     ledger::MAX_LEDGER_BYTES, ChainShieldedPool as Pool, WalletPublicDescriptor,
 };
@@ -85,6 +86,7 @@ enum Reply<'a> {
     Moved,
     Accepted(Word),
     Compact {
+        funding: Word,
         index: u32,
         nf: Word,
         reservation: Word,
@@ -95,6 +97,7 @@ enum Reply<'a> {
         witness: &'a [u8],
     },
     CompactSpent {
+        funding: Word,
         index: u32,
         nf: Word,
         reservation: Word,
@@ -192,16 +195,6 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
     {
         return Err("payout disclosure mode differs from host".into());
     }
-    let raw = close::read(&root.join(name(leaf)), 4096 + ReservationRequest::MAX_LEN)?;
-    let g: Grant = decode(&raw)?;
-    let r = ReservationRequest::from_bytes(g.reservation)?;
-    if g.leaf != leaf
-        || r.leaf != leaf
-        || r.operator != key
-        || r.plan.request.policy != policy_digest()
-    {
-        return Err("operator, leaf or tier differs from award".into());
-    }
     // A funded operator alone has no read access. Require the buyer's
     // cumulative PayWord before disclosing even one private snapshot.
     let payment = match &request {
@@ -209,6 +202,58 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
         | Request::Submit { payment, .. }
         | Request::CompactFetch { payment }
         | Request::CompactSubmit { payment, .. } => *payment,
+    };
+    // Never reinterpret a registered token as an encrypted group. An R1
+    // award names a composite identity, and its buyer separately commits
+    // the final cumulative frame before any grant may be exercised.
+    let encrypted = r1::grant_path(root, leaf).try_exists()?;
+    let raw;
+    let encoded;
+    let descriptor;
+    let (g, r) = if encrypted {
+        if !compact
+            || root.join(name(leaf)).try_exists()?
+            || super::tier() != dsig_solana_wire::pcs::SolanaSecurityTier::Everyday80
+        {
+            return Err("ambiguous or unsupported encrypted payout".into());
+        }
+        let issued = r1::load(root, leaf, payment)?;
+        if issued.public[57..] != key {
+            return Err("wrong encrypted payout signer".into());
+        }
+        encoded = issued.reservation.to_bytes()?;
+        let buyer = issued.buyer;
+        descriptor = [
+            buyer.pk_prf.as_slice(),
+            &buyer.guardian_policy_root,
+            &buyer.owner_root,
+            &buyer.dir_id,
+            &buyer.ek_1024,
+        ]
+        .concat();
+        (
+            Grant {
+                funding: issued.funding,
+                leaf,
+                index: issued.index,
+                nf: issued.nf,
+                reservation: &encoded,
+                buyer: &descriptor,
+            },
+            issued.reservation,
+        )
+    } else {
+        raw = close::read(&root.join(name(leaf)), 4096 + ReservationRequest::MAX_LEN)?;
+        let g: Grant = decode(&raw)?;
+        let r = ReservationRequest::from_bytes(g.reservation)?;
+        if g.leaf != leaf
+            || r.leaf != leaf
+            || r.operator != key
+            || r.plan.request.policy != policy_digest()
+        {
+            return Err("operator, leaf or tier differs from award".into());
+        }
+        (g, r)
     };
     let mut verifier = ShieldedPayWordVerifier::new(
         r.terms,
@@ -229,6 +274,15 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
     let pool = host.pool().ok_or("empty payout host")?;
     if !host.contains(g.funding)? || pool.leaf_commitment(g.index.into()) != Some(leaf) {
         return Err("payout outside ordered history".into());
+    }
+    if encrypted {
+        let funded = host.snapshot(g.funding)?;
+        if funded.pool_scope() != r.plan.request.scope
+            || funded.leaf_commitment(g.index.into()) != Some(leaf)
+            || funded.is_nullifier_spent(&g.nf)
+        {
+            return Err("encrypted grant was not live at issuance".into());
+        }
     }
     let head = host.pin().ok_or("missing checkpoint")?;
     if !pool.is_nullifier_spent(&g.nf) {
@@ -271,6 +325,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
             if let Some(terminal) = host.first_spend(g.nf)? {
                 let receipt = compact::recover(&host, terminal, g.nf, earned)?;
                 return reply(Reply::CompactSpent {
+                    funding: g.funding,
                     index: g.index,
                     nf: g.nf,
                     reservation,
@@ -279,6 +334,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -
             }
             let witness = super::compact_tree::witness_for_pool(pool, g.index)?;
             reply(Reply::Compact {
+                funding: g.funding,
                 index: g.index,
                 nf: g.nf,
                 reservation,
@@ -420,27 +476,47 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "expected payout-host LISTEN STATE or payout OPERATOR LEAF TICK PROVIDER".into(),
         );
     };
-    if cmd != "--payout" && cmd != "--compact-payout" {
-        return Err("invalid payout command".into());
-    }
     let root = Path::new(state);
-    let leaf: Word = bs58::decode(id)
-        .into_vec()?
-        .try_into()
-        .map_err(|_| "invalid leaf")?;
     let expected: u32 = tick.parse()?;
-    // Serialize cold settlement with service startup and new payments.
-    let _owner = close::lock(root)?;
-    let paid = operator_claim::recover(root, leaf, expected)?;
+    let encrypted = cmd == "--encrypted-payout";
+    let _owner = if encrypted {
+        None
+    } else {
+        Some(close::lock(root)?)
+    };
+    let (leaf, job, paid) = if encrypted {
+        if id.len() != 64 || !id.is_ascii() {
+            return Err("expected 64 hex digits".into());
+        }
+        let mut leaf = [0; 32];
+        for (i, b) in leaf.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&id[2 * i..2 * i + 2], 16)?;
+        }
+        let job = operator_claim::encrypted_job(root, leaf);
+        (
+            leaf,
+            job,
+            operator_claim::recover_encrypted(root, leaf, expected)?,
+        )
+    } else {
+        if cmd != "--payout" && cmd != "--compact-payout" {
+            return Err("invalid payout command".into());
+        }
+        let leaf: Word = bs58::decode(id)
+            .into_vec()?
+            .try_into()
+            .map_err(|_| "invalid leaf")?;
+        let job = root.join("jobs").join(bs58::encode(leaf).into_string());
+        (leaf, job, operator_claim::recover(root, leaf, expected)?)
+    };
     let key = paid.key();
     let payment = &paid.wire();
-    let job = root.join("jobs").join(bs58::encode(leaf).into_string());
     let call = |body: Request<'_>| {
         payout_rpc::call(Path::new(provider), |binding| {
             signed(key, binding, leaf, &bincode::serialize(&body)?)
         })
     };
-    if cmd == "--compact-payout" {
+    if encrypted || cmd == "--compact-payout" {
         let terminal = compact::collect(&job, &paid, leaf, expected, call)?;
         return Ok(std::io::stdout().lock().write_all(&terminal)?);
     }

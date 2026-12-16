@@ -102,6 +102,7 @@ pub(super) fn collect(
         }
         let (index, nf, reservation, head, buyer, first, root, witness) = match decode(&reply)? {
             Reply::Compact {
+                funding,
                 index,
                 nf,
                 reservation,
@@ -110,13 +111,18 @@ pub(super) fn collect(
                 first,
                 root,
                 witness,
-            } => (index, nf, reservation, head, buyer, first, root, witness),
+            } => {
+                paid.check_funding(funding)?;
+                (index, nf, reservation, head, buyer, first, root, witness)
+            }
             Reply::CompactSpent {
+                funding,
                 index,
                 nf,
                 reservation,
                 receipt,
             } => {
+                paid.check_funding(funding)?;
                 let due = paid.check_host(index, nf, reservation)?;
                 intent.check(nf, reservation, due, receipt.base, receipt.effect, false)?;
                 return Ok(receipt.terminal);

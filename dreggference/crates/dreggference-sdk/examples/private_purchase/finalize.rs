@@ -5,6 +5,25 @@ use dreggference_wire::{pool5::pool5_nullifier, receipt::sha256};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn publish_state(winner: u8, tick: u32, leaf: [u8; 32]) -> Result<()> {
+    if env::var("DREGG_COMPACT_ORDER").as_deref() == Ok("1") {
+        // Only after the signer has persisted the exact cumulative DTIK.
+        // A missing or lower delivery cannot close the funded channel.
+        let wire = fs::read("buyer/authorized")?;
+        if wire != fs::read("worker/earned")?
+            || wire.len() != 108
+            || u32::from_le_bytes(wire[72..76].try_into()?) != tick
+        {
+            return Err("unresolved final authorization".into());
+        }
+        let root = env::var_os("DREGG_MARKET_ROOT").ok_or("missing ordered ledger")?;
+        let ack = fs::read(format!("worker/ack-{tick}"))?;
+        dreggference_node::paid_service::r1::finalize(
+            Path::new(&root),
+            leaf,
+            &wire,
+            ack.as_slice().try_into()?,
+        )?;
+    }
     let mut state = fs::File::create("state.tmp")?;
     state.write_all(&[winner, tick as u8])?;
     state.write_all(&leaf)?;
@@ -88,16 +107,42 @@ pub(super) fn recover() -> Result<()> {
     }
     drop(market);
     let mut authority = fs::OpenOptions::new().append(true).open("pin")?;
-    // In split mode the local mailbox is written only after the external
-    // operator durably accepted this exact frame. A missing buyer ACK must
-    // not require the operator to be online a second time.
-    let mirrored = match fs::read(dir.join("earned")) {
-        Ok(frame) => frame == authorized,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e.into()),
+    // A compact delivery has a separate operator receipt. A mirrored
+    // voucher is insufficient, and a valid receipt can outlive the signer.
+    let acknowledged = if env::var("DREGG_COMPACT_ORDER").as_deref() == Ok("1") {
+        let ack = dir.join(format!("ack-{tick}"));
+        if ack.try_exists()? {
+            let grant = dreggference_sdk::provider_market::ReservationRequest::from_bytes(
+                &fs::read(dir.join("reservation"))?,
+            )?;
+            if grant.leaf != leaf
+                || grant.terms != terms
+                || Some(grant.operator)
+                    != tender::pin(winner)?
+                        .as_ref()
+                        .map(dreggference_node::paid_service::r1::identity)
+            {
+                return Err("delivery belongs to another operator or grant".into());
+            }
+            dreggference_node::paid_service::r1::check_delivery(
+                &grant,
+                pin[..32].try_into()?,
+                &authorized,
+                fs::read(ack)?.as_slice().try_into()?,
+            )?;
+            true
+        } else {
+            false
+        }
+    } else {
+        match fs::read(dir.join("earned")) {
+            Ok(frame) => frame == authorized,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        }
     };
-    if !mirrored {
-        tender::credit(terms, leaf, &authorized, tick as u32)?;
+    if !acknowledged {
+        tender::credit(dir, terms, leaf, &authorized, tick as u32)?;
     }
     let earned = receive(dir, terms, o.scope, &authorized)?;
     publish(dir, leaf, earned as u8)?;

@@ -84,7 +84,7 @@ The shared [wallet API](../../dreggference/crates/dreggference-node/src/paid_ser
 
 The fresh compact run delivered a 20,138,843-byte registered proof, recovered the same token after one reconnect, paid 3 and returned 6 unused units. The worker used no external wallet program. Its compact attempt directory contained `claim.bin`, a 32-byte keyed `claim.tag`, and `spend.bin`. The served and standalone browser workbenches both checked that claim. A separate regression opened a single-output exhausted channel from the two-operator purchase and matched the final ordered root. Use the second operator's `DREGG_LOCAL_WORKER` and the run from `scripts/check-market-network` for `exhausted_channel_uses_the_actual_ordered_position`.
 
-After 209 unrelated deposits in an isolated paid run, full replies grew from 13,130 to 19,858 bytes. Compact replies grew from 1,956 to 2,404 bytes. These counts exclude transport framing. Cold recovery succeeded twice after the worker stopped before submission, then the host died immediately after commit and a later deposit moved the ledger. The 2,420-byte operator signature was sufficient above the common job files after commit. On the fresh compact run, the baseline was 5,400 bytes. The 535,177 bytes of attempt files alone failed to recover the receipt. Baseline size depends on the provider descriptor and attempt size depends on randomized proofs. A same-size damaged signature also failed. Keep the entire attempt while settlement is unresolved. See the [retention study](receipt-retention.md#a-second-consumer-cares-about-intent).
+After 209 unrelated deposits in an isolated paid run, full replies grew from 13,130 to 19,858 bytes. Compact replies including the original funding pin grew from 1,988 to 2,436 bytes. These counts exclude transport framing. Cold recovery succeeded twice after the worker stopped before submission, then the host died immediately after commit and a later deposit moved the ledger. The 2,420-byte operator signature was sufficient above the common job files after commit. On the fresh compact run, the baseline was 5,400 bytes. The 535,177 bytes of attempt files alone failed to recover the receipt. Baseline size depends on the provider descriptor and attempt size depends on randomized proofs. A same-size damaged signature also failed. Keep the entire attempt while settlement is unresolved. See the [retention study](receipt-retention.md#a-second-consumer-cares-about-intent).
 
 Run the compact interruption check against a previous three-tick, one-token run. It works in an isolated fork. The deliberate interruption settings are for tests only.
 
@@ -145,6 +145,56 @@ DREGG_NETWORK_RUN="$PAID_RUN" VERIFIED_PURCHASE="$MARKET_NODE" EARNED_EXIT="$EAR
   cargo test --profile dev --locked -j2 -p dreggference-node --bin market-node \
   independent_worker_after_departure_and_lost_payout_reply -- --ignored --test-threads=1
 ```
+
+## Encrypted workers collecting independently
+
+The opt-in R1 workflow uses the same compact D12 wallet as the registered node, with a different paid-work contract. A group of 24 verified projections earns one two-unit voucher. The first provider reserves five ticks but can earn at most four. After a verified cut, the successor receives a new lease for exactly the remaining groups. An incomplete group never earns another tick.
+
+### Rehearse both outcomes
+
+Follow the [local compute setup](compute-hbox.md) for the binary paths and the pinned model. Use the worker with [durable admission](compute-resident.md), the current `private_purchase` controller, `market-node` and the local buyer. Prepare private sketches in a directory dedicated to this buyer. First use may take several minutes. The harness starts two external signers and a private payout host. Use short absolute directory names for Unix sockets. Everything stays on the local machine.
+
+```sh
+umask 077
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+export DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240
+base=$(mktemp -d)
+scripts/check-compact-order "$base/finish" finish
+scripts/check-compact-order "$base/twice" twice
+```
+
+| Verified work before each stop | Withdrawals in order | Buyer recovery | Delivery |
+| --- | --- | ---: | --- |
+| 29 projections, then 72 | 43 takes 2, 45 takes 6 | 132 | Tokens 11751 and 13 in the workshop example |
+| 29 projections, then 25 | 45 takes 2, 43 takes 2 | 136 | No completed token, no third lease |
+
+In both runs the buyer retried while waiting, then went offline before either provider created its claim. The harness moved both buyer directories and both local worker mirrors away, stopped the signers, and retained each operator's private state. Removing the operator opening, naming another operator, or supplying the wrong count failed. Both workers stopped after signing their intent. The host died after the first debit and before acknowledgement. On restart, proofs without the corresponding signed intent could not recover a receipt. Both operators recovered the same terminal pins after moving their attempt files away. The buyer returned with both local summaries missing. Removing the final authorization prevented completion. With the authoritative records restored the buyer reconstructed both summaries and reconciled the order twice. For the complete order, a separate check removed the final local acknowledgement while preserving the voucher. The signer returned the same receipt on redelivery. Once retained, the acknowledgement also supported recovery after signer shutdown. The previous local-wallet route passed the successful split test.
+
+### Participant commands
+
+Start the two [independently pinned signers](compute-signers.md) and route the two operator launchers as in [the split test](../../scripts/check-split-order). The controller must have access to the trusted roster at `DREGG_TENDER_DIR`. Keep operator master files, Ed448 seeds, and delivery records private. For this mode the R1 contract requires Everyday80. Choose mode before creating an order. A mode change or a missing marker on an issued order fails closed.
+
+```sh
+export DREGG_COMPACT_ORDER=1
+market-node buy-encrypted "$ORDER"
+```
+
+Exit 75 with empty stdout means the buyer has finished authorizing work and is awaiting payout. Keep the same order and pins. The host needs only the order's market directory. Stop the signing services before opening their state for collection. Provision the host's `provider` file to each operator over a trusted route.
+
+```sh
+DREGG_MARKET_ROOT="$ORDER/market" market-node compact-payout-host 127.0.0.1:0 "$HOST_STATE"
+
+# In the first operator's process, for the example with one confirmed group
+DREGG_LOCAL_WORKER=43 market-node encrypted-payout "$STATE43" "$HEX_LEAF43" 1 "$PROVIDER" > paid43.bin
+# In the replacement's process, using three confirmed groups for the finish case
+DREGG_LOCAL_WORKER=45 market-node encrypted-payout "$STATE45" "$HEX_LEAF45" 3 "$PROVIDER" > paid45.bin
+```
+
+Each `HEX_LEAF` is the 64-digit directory name at that signer. The count is **local to its channel**. The interrupted replacement above uses 1 instead of 3. A successful collection returns a 32-byte terminal pin. Replay the same command after a lost reply. To finish, rerun `market-node buy-encrypted "$ORDER"` on the buyer with its trusted roster. No live signer, inference worker or external withdrawal binary is required for this replay. An incomplete second lease exits with an error after reporting the reconciled balance, without publishing a result.
+
+The signer verifies the exact channel opening and persists the reservation and acceptance. Before disclosing the opening over the private Unix channel the buyer verifies a fresh ML-DSA response against the pinned signer. The signer persists credit and signs each voucher against the signed reservation and original funding pin. The trusted buyer separately seals the final voucher. The host checks both decisions, the composite Ed448 and ML-DSA identity, funding inclusion, exact leaf and ordered spend. A signed intermediate voucher alone cannot establish that no higher authorization exists.
+
+The test relies on trusted local Unix transport, a private ordered writer and workshop payout identities. It does not test a multi-machine rollout. The distributed payout begins after the controller confirms the agreed cut. A failure before any final decision can still require delivery recovery. Keep the buyer evidence, operator grant, paid frame and attempt until that outcome is known. Never infer completion from an operator counter.
 
 ## Compare native claims in the workbench
 
@@ -243,6 +293,12 @@ DREGG_BONSAI_2B_GGUF="$MODEL" DREGG_OPEN_CACHE="$PAID_RUN/operator/state/rows" \
   DSIG_THREADS=2 RAYON_NUM_THREADS=2 cargo test --profile dev --locked -j2 \
   -p dreggference-node --lib registered_shared_auditor_cohort -- --ignored --nocapture --test-threads=1
 ```
+
+### Framed proof transfer
+
+The [OWP1 codec](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight_wire.rs) carries complete OpenWeight projection proofs, including the weight binding, canonical extension-field elements, rounds and opened rows. It reuses the meter’s lossless signed block packing. The receiving auditor supplies dimensions independently and checks the activation domain and framing. Changing the order or shape changes the verification context. Each frame is bounded before allocating its activation vectors.
+
+On a subsequent four-request stacked run, 63,456,008 bytes of raw opened rows (including vector lengths) occupied 22,055,344 packed bytes. The **97 complete frames measured 22,206,992 bytes**, plus 388 bytes of length prefixes. Encoding took 68.7 ms, decoding took 70.2 ms, and verification after decoding took 1.257 s. The same cohort test starts a fresh process with only the pinned model path, fixed public prompt schedule and the private stream on stdin. That process independently prepared its weight checkpoints, verified all 97 frames and required EOF in 5.41 s including model load. On a second run, 97 frames again totaled 22,206,992 bytes, decode took 62.6 ms and warm verification took 1.157 s. The cold process finished in 5.35 s. A separate fresh process rejected a canonical frame with an altered weight binding. The activation packing does not hide the input or intermediate values. The reader checks matrix products under that context. It does not independently establish whole-model sequencing, sampling or payment authority. The paid model profile remains unchanged.
 
 ## Cross-protocol follow-ups
 

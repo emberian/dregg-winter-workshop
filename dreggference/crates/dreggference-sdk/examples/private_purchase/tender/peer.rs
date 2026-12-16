@@ -1,7 +1,22 @@
 //! Private workshop sockets. An endpoint only signs typed SDK messages.
 //! Provision pins independently before connecting. Audits are offline.
 use super::*;
-use dreggference_node::derive_operator_keys;
+use dreggference_node::{
+    derive_operator_keys,
+    paid_service::r1::{self, identity},
+};
+#[path = "grant.rs"]
+mod channel;
+pub(crate) use channel::provision;
+pub(super) use channel::record;
+
+pub(super) fn compact() -> Result<bool> {
+    match env::var("DREGG_COMPACT_ORDER").as_deref() {
+        Ok("1") => Ok(true),
+        Err(env::VarError::NotPresent) | Ok("0") => Ok(false),
+        _ => Err("expected DREGG_COMPACT_ORDER=1 or 0".into()),
+    }
+}
 use dreggference_sdk::{
     dreggfi_router::ChainDomain,
     provider_market::{Acceptance, ReservationRequest},
@@ -23,9 +38,6 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn worker(i: usize) -> u8 {
     43 + 2 * i as u8
-}
-fn identity(pin: &Public) -> Word {
-    sha256(&[b"private-suffix-operator/v1", pin])
 }
 
 fn exact<const N: usize>(file: &Path, private: bool) -> Result<[u8; N]> {
@@ -58,8 +70,8 @@ pub(crate) fn pin(id: u8) -> Result<Option<Public>> {
 // Credit advances only on a verifier-accepted cumulative voucher for
 // this held leaf. Never infer it from a remote projection counter.
 const CREDIT: &[u8; 8] = b"DRGPAY01";
-pub(crate) fn credit(terms: Terms, leaf: Word, frame: &[u8], tick: u32) -> Result<()> {
-    if terms.max_ticks == 5 {
+pub(crate) fn credit(dir: &Path, terms: Terms, leaf: Word, frame: &[u8], tick: u32) -> Result<()> {
+    if terms.max_ticks == 5 && !compact()? {
         return Ok(());
     }
     let Some(peers) = Peers::load()? else {
@@ -72,7 +84,25 @@ pub(crate) fn credit(terms: Terms, leaf: Word, frame: &[u8], tick: u32) -> Resul
     } else {
         return Err("unknown payout".into());
     };
-    let packet = [CREDIT.as_slice(), &leaf, frame].concat();
+    let tag = if compact()? { channel::PAY } else { CREDIT };
+    let packet = [tag.as_slice(), &leaf, frame].concat();
+    if compact()? {
+        let r = ReservationRequest::from_bytes(&fs::read(dir.join("reservation"))?)?;
+        r1::check(
+            &r,
+            &peers.pins[index],
+            &exact(&dir.join("acceptance"), true)?,
+        )?;
+        if r.leaf != leaf || r.terms != terms || verify(terms, r.plan.request.scope, frame)? != tick
+        {
+            return Err("credit differs from held lease".into());
+        }
+        let funding = exact(&dir.join("claim.pin"), true)?;
+        let ack: Acceptance = peers.exchange(index, &packet)?;
+        r1::check_delivery(&r, funding, frame, &ack)?;
+        channel::retain(dir, &format!("ack-{tick}"), &ack)?;
+        return Ok(());
+    }
     if peers.exchange::<1>(index, &packet)? != [tick as u8] {
         return Err("wrong remote mailbox tick".into());
     }
@@ -85,6 +115,9 @@ fn grant(dir: &Path, leaf: &Word) -> PathBuf {
 impl Peers {
     pub(super) fn load() -> Result<Option<Self>> {
         let Some(dir) = env::var_os("DREGG_TENDER_DIR").map(PathBuf::from) else {
+            if compact()? {
+                return Err("compact order requires independently pinned signers".into());
+            }
             return Ok(None);
         };
         if !dir.is_absolute()
@@ -137,13 +170,16 @@ impl Peers {
         hold: Reservation<'_>,
     ) -> Result<Acceptance> {
         let packet = ReservationRequest::new(plan, 0, hold)?.to_bytes()?;
+        if hold.terms.max_ticks == 5 || compact()? {
+            return self.exchange(i, &[channel::HOLD.as_slice(), &packet].concat());
+        }
         self.exchange(i, &packet)
     }
 }
 
 // Called under the signer directory lock. A torn scratch file is not
 // an identity or a reservation. Only a synced rename publishes either.
-fn store(path: &Path, data: &[u8]) -> Result<()> {
+pub(super) fn store(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or("missing signer directory")?;
     let temp = parent.join(".signer-pending");
     let mut f = File::options()
@@ -227,8 +263,9 @@ impl Signer {
             cluster_genesis: [2; 32],
             pool_id: [3; 32],
         };
-        let capacity = (1..=3)
-            .find(|&n| policy_digest(n) == request.policy)
+        let capacity = [1, 2, 3, 5]
+            .into_iter()
+            .find(|&n| (n != 5 || self.id == 43) && policy_digest(n) == request.policy)
             .ok_or("unexpected successor policy")?;
         if request.scope != domain.pool_scope()
             || request.model_plan != REGISTERED
@@ -249,15 +286,33 @@ impl Signer {
     }
 
     fn respond(&self, packet: &[u8]) -> Result<Vec<u8>> {
-        if packet.len() == 148 && packet.starts_with(CREDIT) {
+        if packet.len() == 148 && (packet.starts_with(CREDIT) || packet.starts_with(channel::PAY)) {
             let leaf = packet[8..40].try_into()?;
             let dir = grant(&self.dir, &leaf);
             let hold = ReservationRequest::from_bytes(&fs::read(dir.join("reservation"))?)?;
             if hold.operator != identity(&self.public) || hold.leaf != leaf {
                 return Err("not this holder".into());
             }
+            if packet.starts_with(channel::PAY)
+                || hold.terms.max_ticks == 5
+                || dir.join("acceptance").try_exists()?
+            {
+                if !packet.starts_with(channel::PAY) {
+                    return Err("expected compact credit".into());
+                }
+                channel::check_saved(&dir, &hold, &self.public)?;
+            }
             let tick = receive(&dir, hold.terms, hold.plan.request.scope, &packet[40..])?;
             publish(&dir, leaf, tick as u8)?;
+            if packet.starts_with(channel::PAY) {
+                let grant = Zeroizing::new(exact::<92>(&dir.join("channel"), true)?);
+                let digest = r1::delivery_digest(&hold, grant[56..88].try_into()?, &packet[40..])?;
+                return Ok(self
+                    .key
+                    .sign_message(&digest, r1::ACK_DOMAIN)
+                    .ok_or("delivery signing failed")?
+                    .to_vec());
+            }
             return Ok(vec![tick as u8]);
         }
         if packet.len() == Request::LEN {
@@ -265,7 +320,14 @@ impl Signer {
             let signed = offer.sign(*self.key.pk(), |m, c| self.key.sign_message(m, c))?;
             return Ok(signed.to_bytes().to_vec());
         }
+        let compact = packet.starts_with(channel::HOLD);
+        let packet = packet.strip_prefix(channel::HOLD).unwrap_or(packet);
         let hold = ReservationRequest::from_bytes(packet)?;
+        if hold.terms.max_ticks == 5
+            && (!compact || hold.plan.request.id != channel::primary_id(&hold.leaf))
+        {
+            return Err("expected direct primary invitation".into());
+        }
         let ask = self.offer(hold.plan.request)?;
         if hold.plan.leases.len() != 1
             || hold.index != 0
@@ -317,17 +379,28 @@ impl Signer {
             publish(&dir, hold.leaf, 0)?;
         }
         self.lock.sync_all()?;
-        Ok(self
+        let sig = self
             .key
             .sign_message(&digest, RESERVATION_DOMAIN)
-            .ok_or("cannot accept hold")?
-            .to_vec())
+            .ok_or("cannot accept hold")?;
+        if compact {
+            r1::check(&hold, &self.public, &sig)?;
+            record(&dir, &hold, &sig)?;
+        }
+        Ok(sig.to_vec())
     }
 }
 
 fn serve(signer: &Signer, mut socket: UnixStream) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
-    let mut packet = Vec::new();
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let mut tag = [0; 8];
+    socket.read_exact(&mut tag)?;
+    if &tag == channel::HELLO {
+        return channel::accept(signer, socket);
+    }
+    let mut packet = tag.to_vec();
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
@@ -338,7 +411,7 @@ fn serve(signer: &Signer, mut socket: UnixStream) -> Result<()> {
         if n == 0 {
             break;
         }
-        if packet.len() + n > ReservationRequest::MAX_LEN {
+        if packet.len() + n > ReservationRequest::MAX_LEN + 8 {
             return Err("oversize operator request".into());
         }
         packet.extend_from_slice(&buf[..n]);

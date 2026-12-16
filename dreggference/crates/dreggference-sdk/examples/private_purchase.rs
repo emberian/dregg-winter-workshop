@@ -21,6 +21,7 @@ use dreggference_wire::pool5_payword::{
     Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier,
 };
 use dsig_solana_wire::pcs::SolanaSecurityTier;
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     env, fs,
     io::{Read, Write},
@@ -74,7 +75,12 @@ fn receive(dir: &Path, terms: Terms, scope: [u8; 32], wire: &[u8]) -> Result<u32
         return Err("out of order".into());
     }
     let publish = || -> std::io::Result<()> {
-        let mut f = fs::File::create(dir.join("pending"))?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("pending"))?;
         f.write_all(wire)?;
         f.sync_all()?;
         fs::rename(dir.join("pending"), dir.join("earned"))?;
@@ -131,7 +137,12 @@ impl Drop for Worker {
     }
 }
 fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
-    let mut f = fs::File::create(dir.join("next"))?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("next"))?;
     f.write_all(&leaf)?;
     f.write_all(&[tick])?;
     f.sync_all()?;
@@ -142,6 +153,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
         .ok_or("expected renew DIR, resident, full, cut, kill, suffix, audit DIR, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if arg == "restore-summary" {
+        return handoff::restore_summary();
+    }
+    if arg == "confirm" {
+        return handoff::confirm(Path::new(
+            &env::args_os().nth(2).ok_or("missing buyer job")?,
+        ));
+    }
     if arg == "signer" {
         return tender::signer();
     }
@@ -316,6 +335,20 @@ fn purchase(
     }
     let managed =
         arg == "managed" || (arg == "suffix" && env::var_os("DREGG_MANAGED_ORDER").is_some());
+    let compact = match env::var("DREGG_COMPACT_ORDER").as_deref() {
+        Ok("1") => true,
+        Ok("0") | Err(std::env::VarError::NotPresent) => false,
+        _ => return Err("invalid compact order mode".into()),
+    };
+    if compact
+        && (!managed
+            || env::var("DREGG_COMPACT_ORDER").as_deref() != Ok("1")
+            || ["DREGG_TENDER_DIR", "DREGG_MARKET_ROOT", "DREGG_EXIT_PIN"]
+                .iter()
+                .any(|k| env::var_os(k).is_none()))
+    {
+        return Err("compact payouts require managed operation, operator roster, exit authority and ordered host".into());
+    }
     let dir = if managed {
         env::current_dir()?.join("worker")
     } else {
@@ -371,17 +404,46 @@ fn purchase(
             opening.index.into(),
             &opening.scope,
         );
-        let mut ledger = fs::File::create_new(dir.join("ledger.bin"))?;
-        ledger.write_all(&bytes)?;
-        ledger.sync_all()?;
+        if !compact {
+            let mut ledger = fs::File::create_new(dir.join("ledger.bin"))?;
+            ledger.write_all(&bytes)?;
+            ledger.sync_all()?;
+        }
         receiver.write_all(&pin)?;
         receiver.write_all(&nf)?;
         receiver.sync_all()?;
         if let Some(shared) = market.as_mut() {
             // Give the worker its opening and pin before publishing the debit.
             // The exit reader must refuse a standalone replay of this package.
+            if compact {
+                let public = operator.ok_or("missing external operator")?;
+                let (reservation, acceptance) = tender::provision(
+                    &dir,
+                    terms,
+                    leaf,
+                    pin,
+                    opening.index,
+                    opening.secret,
+                    opening.salt,
+                )?;
+                let ledger = env::var_os("DREGG_MARKET_ROOT").ok_or("missing market")?;
+                dreggference_node::paid_service::r1::register(
+                    Path::new(&ledger),
+                    pin,
+                    opening.index,
+                    nf,
+                    &reservation,
+                    &public,
+                    &acceptance,
+                    &opening.buyer,
+                )?;
+            }
             cold::provision(&dir, opening, terms)?;
-            let mut shared_pin = fs::File::create_new(dir.join("claim.pin"))?;
+            let mut shared_pin = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dir.join("claim.pin"))?;
             shared_pin.write_all(&pin)?;
             shared_pin.sync_all()?;
             fs::File::open(&dir)?.sync_all()?;
@@ -844,8 +906,14 @@ fn serve(
                 return Err("unexpected voucher sequence".into());
             }
             check_live(dir, bank, terms)?;
-            tender::credit(terms, leaf, &wire, i)?;
-            mailbox(dir, terms, bank.scope, &wire, false)?;
+            tender::credit(dir, terms, leaf, &wire, i)?;
+            if env::var("DREGG_COMPACT_ORDER").as_deref() == Ok("1") {
+                // Once the external signer has acknowledged the exact frame,
+                // the controller needs only a durable local replay copy.
+                receive(dir, terms, bank.scope, &wire)?;
+            } else {
+                mailbox(dir, terms, bank.scope, &wire, false)?;
+            }
             publish(dir, leaf, i as u8)?;
             input.write_all(&[i as u8])?;
             continue;
