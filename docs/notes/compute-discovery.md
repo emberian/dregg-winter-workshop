@@ -65,7 +65,7 @@ PYTHONPATH=scripts python3 -m unittest compute_service.test_directory -v
 | Same expired wire, retained for an already funded order | Verify its historical contents only |
 | Alternate authority with a higher signed epoch | Refuse before moving the buyer's floor |
 | Several concurrent writers and readers | Every read sees a complete version and the accepted epoch cannot regress |
-| Missing first wallet pin and conflicting second wallet | Refuse without adding the first pin |
+| Missing first operator pin and conflicting second operator pin | Refuse without adding the first pin |
 
 Eleven tests passed. They include a deliberately conflicting but correctly
 signed roster. A test using only a corrupt signature could miss a verifier
