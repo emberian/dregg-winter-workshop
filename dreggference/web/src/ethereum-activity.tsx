@@ -56,7 +56,8 @@ function validate(d: Snapshot) {
     if (!word(t.hash) || seen.has(t.hash) || !integer(t.block) || t.block > previous || t.block < d.first ||
         typeof t.from !== "string" || !/^0x[0-9a-f]{40}$/.test(t.from) || !Object.values(contracts).includes(t.to) ||
         typeof t.name !== "string" || typeof t.selector !== "string" || !/^0x[0-9a-f]{8}$/.test(t.selector) ||
-        !integer(t.gas) || !timestamp(t.time) || !integer(t.data_bytes) || !wei(t.value) || !wei(t.fee) ||
+        !integer(t.gas) || !t.gas || !timestamp(t.time) || !integer(t.data_bytes) || !wei(t.value) || !wei(t.fee) ||
+        BigInt(t.fee) % BigInt(t.gas) !== 0n ||
         (t.paid_wei !== undefined && !wei(t.paid_wei)) || (t.ticks !== undefined && !integer(t.ticks)) ||
         (t.to === contracts.escrow ? !t.channel || !word(t.channel) : t.channel !== undefined))
       throw Error("Inconsistent Sepolia receipt");
@@ -64,6 +65,16 @@ function validate(d: Snapshot) {
     seen.add(t.hash);
   }
   return d;
+}
+
+export type SepoliaActivity = Snapshot;
+export async function readSepoliaActivity(signal: AbortSignal): Promise<Snapshot> {
+  const response = await fetch(endpoint, {
+    cache: "no-store", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+  });
+  if (!response.ok) throw Error("Sepolia history unavailable");
+  return validate(await response.json());
 }
 
 function Block(props: { n: number | null }) {
@@ -101,30 +112,45 @@ function Activity(props: { id: string }) {
   const [busy, setBusy] = createSignal(true);
   const [error, setError] = createSignal(false);
   const [query, setQuery] = createSignal("");
+  const [operation, setOperation] = createSignal("");
+  const [scope, setScope] = createSignal("All");
+  const safe = (t: Tx) => t.block <= (feed()?.safe ?? -1);
+  const status = (t: Tx) => safe(t) ? "Safe" : "Included";
+  const operations = createMemo(() => [...new Set(feed()?.transactions.map(t => t.name))].sort());
   // Neither a fragment nor a pasted search term is ever sent to the server.
   const [target, setTarget] = createSignal(props.id.toLowerCase());
-  const rows = createMemo(() => {
+  const matches = createMemo(() => {
     const q = query().trim().toLowerCase();
-    return feed()?.transactions.filter(t => [t.hash, t.from, t.to, t.name, contract(t),
+    return feed()?.transactions.filter(t => (!operation() || operation() === t.name) && [t.hash, t.from, t.to, t.name, contract(t),
       t.channel ?? "", String(t.block), count(t.block), t.selector].some(s => s.toLowerCase().includes(q))) ?? [];
   });
+  const rows = createMemo(() => matches().filter(t => scope() === "All" || status(t) === scope()));
+  const totalFees = createMemo(() => rows().reduce((sum, t) => sum + BigInt(t.fee), 0n));
   const selected = createMemo(() => target() ? rows().find(t => t.hash === target()) : rows()[0]);
-  const safe = (t: Tx) => t.block <= (feed()?.safe ?? -1);
   const controller = new AbortController();
   let detail!: HTMLElement, records!: HTMLElement;
   function focus() {
+    const list = records.querySelector(".ea-rows");
+    const active = list?.querySelector("[aria-current]");
+    if (list && active) {
+      const bounds = list.getBoundingClientRect(), row = active.getBoundingClientRect();
+      if (row.top < bounds.top || row.bottom > bounds.bottom) list.scrollTop += row.top - bounds.top;
+    }
     if (matchMedia("(max-width:1000px)").matches) detail.scrollIntoView({block: "start"});
   }
   function choose(e: MouseEvent, t: Tx) {
     if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.button !== 0) return;
     e.preventDefault();
     if (location.hash !== route(t)) history.pushState(null, "", route(t));
-    if (!rows().includes(t)) setQuery("");
+    if (!rows().includes(t)) {
+      setQuery("");
+      setScope("All");
+      setOperation("");
+    }
     setTarget(t.hash);
     focus();
   }
-  function filter(q: string) {
-    setQuery(q);
+  function filter() {
     if (target() && !selected()) {
       history.replaceState(null, "", "#activity/ethereum");
       setTarget("");
@@ -134,15 +160,12 @@ function Activity(props: { id: string }) {
     setBusy(true);
     setError(false);
     try {
-      const response = await fetch(endpoint, {
-        cache: "no-store", redirect: "error", credentials: "omit", referrerPolicy: "no-referrer",
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-      });
-      if (!response.ok) throw Error("Sepolia history unavailable");
-      const data = validate(await response.json());
+      const data = await readSepoliaActivity(controller.signal);
       if (controller.signal.aborted) return;
       const follow = !feed() && target();
       setFeed(data);
+      if (!operations().includes(operation())) setOperation("");
+      if (target() && data.transactions.some(t => t.hash === target())) filter();
       if (follow) focus();
     } catch {
       if (!controller.signal.aborted) setError(true);
@@ -180,28 +203,44 @@ function Activity(props: { id: string }) {
         <section class="ac-sheet ac-records" ref={records} aria-label="Recent transactions">
           <div class="ac-tools">
             <input type="search" aria-label="Filter transactions" placeholder="Hash, address, block or channel"
-              spellcheck={false} autocomplete="off" value={query()} onInput={e => filter(e.currentTarget.value)}/>
-            <span>{rows().length} of {d().transactions.length}</span>
+              spellcheck={false} autocomplete="off" value={query()} onInput={e => {setQuery(e.currentTarget.value); filter();}}/>
+            <select aria-label="Operation" onChange={e => {setOperation(e.currentTarget.value); filter();}}>
+              <option value="" selected={!operation()}>All operations</option>
+              <For each={operations()}>{name => <option selected={name === operation()}>{name}</option>}</For>
+            </select>
+          </div>
+          <div class="ac-filters">
+            <div class="ac-keys" role="group" aria-label="Block status">
+              <For each={["All","Safe","Included"]}>{name =>
+                <button aria-pressed={scope() === name} onClick={() => {setScope(name); filter();}}>
+                  {name} <b>{name === "All" ? matches().length : matches().filter(t => status(t) === name).length}</b>
+                </button>}</For>
+            </div>
+            <span role="status">{rows().length} of {d().transactions.length}</span>
           </div>
           <div class="ac-row ac-caption"><span>Operation</span><span>Transaction</span><span>Block</span><span>Status</span></div>
-          <div class="ea-rows">
-            <For each={rows()} fallback={<p>{query() ? "No match in these blocks." : "No calls in these blocks."}</p>}>
+          <div class="ac-rows ea-rows">
+            <For each={rows()} fallback={<p>{query() || scope() !== "All" || operation() ? "No match in these blocks." : "No calls in these blocks."}</p>}>
               {t => <a class="ac-row" href={route(t)} onClick={e => choose(e, t)}
                 aria-current={selected() === t ? "true" : undefined}>
                 <strong>{t.name}<Show when={publicValue(t)}>{value =>
-                  <small> · {amount(value())}</small>}</Show></strong>
+                  <small>{amount(value())}</small>}</Show></strong>
                 <code title={t.hash}>{compact(t.hash)}</code>
                 <span>{count(t.block)}</span>
-                <span classList={{"ac-green": safe(t)}}>{safe(t) ? "Safe" : "Included"}</span>
+                <span class="ac-state" classList={{"ac-green": safe(t)}}>{status(t)}</span>
               </a>}
             </For>
+          </div>
+          <div class="ac-totals">
+            <span>Gas used <strong>{rows().reduce((sum,t) => sum + BigInt(t.gas), 0n).toLocaleString("en-US")}</strong></span>
+            <span>Fees for {rows().length} {rows().length === 1 ? "call" : "calls"} <strong>{amount(String(totalFees()))}</strong></span>
           </div>
         </section>
         <section class="ac-sheet ac-detail" ref={detail} aria-label="Selected transaction">
           <Show when={selected()} keyed fallback={<p>{target() ?
             "The requested transaction is outside this snapshot. Refresh or select a transaction." :
             "No transaction selected."}</p>}>{t => <>
-            <h2>{t.name}</h2>
+            <h2>{t.name}<small>{contract(t)}</small></h2>
             <div class="ac-actions">
               <a href={scan + "tx/" + t.hash} target="_blank" rel="noreferrer">Etherscan ↗</a>
               <Show when={image.includes(t.hash)}>
@@ -210,7 +249,10 @@ function Activity(props: { id: string }) {
               </Show>
             </div>
             <dl>
-              <div><dt>Block</dt><dd><Block n={t.block}/> · {safe(t) ? "Safe" : "Included"}</dd></div>
+              <div><dt>Block</dt><dd><Block n={t.block}/> · {status(t)}</dd></div>
+              <div><dt>Confirmations</dt><dd>{count(d().head - t.block + 1)} at snapshot</dd></div>
+              <Show when={!safe(t)}><div><dt>Safety</dt><dd>{d().safe === null ? "Safe block unavailable" :
+                count(t.block - d().safe!) + " blocks beyond safe"}</dd></div></Show>
               <div><dt>Time</dt><dd>{utc(t.time)}</dd></div>
               <div><dt>Call value</dt><dd>{amount(t.value)}</dd></div>
               <Show when={t.ticks !== undefined}><div>
@@ -220,13 +262,20 @@ function Activity(props: { id: string }) {
                 <dt>{t.name === "Refund" ? "Refunded" : t.name === "Withdraw" ? "Withdrawn" : "Worker payout"}</dt>
                 <dd>{amount(paid())}</dd>
               </div>}</Show>
-              <div><dt>Network fee</dt><dd>{amount(t.fee)}</dd></div>
-              <div><dt>Gas used</dt><dd>{count(t.gas)}</dd></div>
               <div><dt>Calldata</dt><dd>{count(t.data_bytes)} bytes · <code>{t.selector}</code></dd></div>
             </dl>
+            <div class="ac-gauge">
+              <strong>Network fee <span>{amount(t.fee)}</span></strong>
+              <div>{count(t.gas)} gas × {(BigInt(t.fee) / BigInt(t.gas)).toLocaleString("en-US")} wei per gas</div>
+              <Show when={totalFees() > 0n}>
+                <progress aria-label="Share of filtered network fees" max={Number(totalFees())} value={Number(t.fee)}/>
+                <div>{(100 * Number(t.fee) / Number(totalFees())).toFixed(1)}% of fees for the filtered calls</div>
+              </Show>
+            </div>
             <Show when={t.channel}>{channel => <>
               <Identifier label="Lease channel" value={channel()}/>
               <div class="ea-lease">
+                <span>Calls on this channel in the snapshot</span>
                 <For each={d().transactions.filter(r => r.channel === channel()).reverse()}>{r =>
                   <a href={route(r)} onClick={e => choose(e, r)} aria-current={r === t ? "true" : undefined}>
                     <span>{r.name}</span><code>{compact(r.hash)}</code>
@@ -237,7 +286,10 @@ function Activity(props: { id: string }) {
             <Identifier label="Transaction" path="tx/" value={t.hash}/>
             <Identifier label="From" path="address/" value={t.from}/>
             <Identifier label={"To · " + contract(t)} path="address/" value={t.to}/>
-            <button class="ea-back" onClick={() => records.scrollIntoView({block: "start"})}>↑ Transactions</button>
+            <button class="ac-back" onClick={() => {
+              records.scrollIntoView({block: "start"});
+              records.querySelector<HTMLAnchorElement>(".ea-rows [aria-current]")?.focus({preventScroll: true});
+            }}>↑ Transactions</button>
           </>}</Show>
         </section>
       </div>
