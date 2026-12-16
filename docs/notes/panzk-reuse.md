@@ -111,11 +111,10 @@ this bounded local experiment.
 The remaining privacy and finality boundaries in panzk-fragments.md
 continue to apply. This transparent certificate is not a hiding proof.
 The compiler currently batches the ports requested by the first bank.
-A later bank needing different ports currently requires a new batch
-covering its entire import set. Combining independently checked batches
-is not implemented.
-Choosing batch boundaries for a long workload, cold byte cost, and
-recursive verification of these certificates remain open.
+Independent batches can now be combined as described below.
+Choosing batch boundaries for a long workload, cold byte cost, remain planning work. The new
+[recursive chunk format](panzk-recursive-fragment.md) can supply an
+imported port alongside native certificates.
 
 Independent GLM review led to explicit checked call budgeting and altered
 port-set controls. Its suggestion to cover the full encoded image was
@@ -126,4 +125,45 @@ fragment certificates preserves that obligation.
 Kimi review led to crash-safe cache publication and an interrupted-write
 retry test. Fragment sizes now cap at the same bound during scheduling
 and verification. The demo compares both roots and records across cold
-and continuing modes. Batch union is explicitly left unimplemented.
+and continuing modes. The independent batch-union implementation below subsequently closed
+that gap.
+
+## Independent batch union
+
+The consumer now accepts a bundle of independently issued batches.
+Each filename is derived from a hash of its descriptor and proof. The
+index accepts only lowercase hexadecimal identifiers and no paths.
+Every indexed batch must verify before a combined checked state is
+published. The total input is bounded to 32 MiB while reading, with
+at most 32 batches. Single legacy batches retain their existing format.
+
+Run10's ten ports were split into two disjoint sets of five. Separate
+prover processes issued 175988 and 344772 byte certificates. The port
+lists were 512 and 517 B, and the bundle index 135 B. The extra opening
+makes this split more expensive than the original single batch. It
+demonstrates independent production and incremental admission, not a
+compression improvement.
+
+Cold admission of both and warm extension from either first batch
+produced byte-identical 1241-byte checked state. Both bank receipts
+verified against that state and against the cold bundle, reproducing
+all three funded records. A first-batch-only state failed to cover each
+bank. A valid first batch followed by a corrupt second batch produced
+no combined state and left the first one intact. Retrying the valid
+extension at its already-published destination succeeded unchanged.
+
+    swarm-build python3 -B union_demo.py /tmp/reuse-example
+
+The output directory must be fresh for the demo. The CLI commands are
+bundle-subtrees OUTPUT INPUT_DIR..., admit-bundle BUNDLE OUTPUT_STATE,
+and extend-subtrees TRUSTED_STATE NEW_BUNDLE OUTPUT_STATE. The original
+state remains usable. The output is a new immutable value. Selecting
+which locally checked value a reader retains remains its own policy.
+A stale checked set can lack needed ports but cannot make a formerly
+valid mathematical port false.
+
+The relation currently pins Qrom128 for native Slab certificates.
+The optional recursive backend has a separate Classical128 acceptance
+path. The default reader refuses that format. Mixed checked state is
+explicitly labeled Classical128, and the default cached reader refuses
+to restore it. See the recursive experiment log for its measurements.

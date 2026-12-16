@@ -57,6 +57,24 @@ def receive(d):
         check(result.returncode!=0,"wrong recursive public statement")
     print("cold complete chunk and three statement refusals passed")
 
+def ancestry(d):
+    scratch=d/"producer"
+    raw=bytearray((scratch/"0.ssp").read_bytes())
+    raw[-1]^=1
+    with tempfile.TemporaryDirectory() as temporary:
+        temp=Path(temporary)
+        parent=temp/"false-parent.ssp"
+        parent.write_bytes(raw)
+        before=load(scratch/"0.json")["cv"]
+        after=load(scratch/"1.json")["cv"]
+        child=temp/"false-child.ssp"
+        # Issuance must complete. Native rejection before proving would not
+        # test whether the recursive relation authenticates ancestry.
+        subprocess.run([R,"step",scratch/"1.block","1024","1",before,parent,child],check=True)
+        result=subprocess.run([R,"verify-prefix",child,"1024","2",after],capture_output=True)
+        check(result.returncode!=0,"accepted false ancestry")
+    print("complete false-parent child refused")
+
 def mixed(d,bank,cert):
     claim=load(d/"claim.json")
     ports=load(bank/"certificate/ports.json")
@@ -104,11 +122,12 @@ def mixed(d,bank,cert):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=["produce","receive","mixed"])
+    p.add_argument("action",choices=["produce","receive","mixed","ancestry"])
     p.add_argument("directory",type=Path)
     p.add_argument("--banks",type=Path)
     p.add_argument("--cert",type=Path,default=E/"target/debug/frozen-cert")
     a=p.parse_args()
     if a.action=="produce":produce(a.directory)
     elif a.action=="receive":receive(a.directory)
+    elif a.action=="ancestry":ancestry(a.directory)
     else:mixed(a.directory,a.banks,a.cert)
