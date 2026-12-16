@@ -5,6 +5,8 @@
 
 use std::sync::Mutex;
 
+mod payment;
+
 use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_NOTE_PREIMAGE_LEN};
 use dreggference_wire::pool5_joinsplit::{

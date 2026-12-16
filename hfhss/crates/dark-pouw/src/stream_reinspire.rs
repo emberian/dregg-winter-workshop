@@ -5655,9 +5655,9 @@ struct PackedEngine<'a> {
     a_hat: Vec<ntt_q_simd::ShoupPoly>,
 }
 
-/// Transient `w_plus + w_minus` chunk buffer cap (`8 MiB`) for streaming packed block chains.
+/// Default transient `w_plus + w_minus` chunk buffer cap for streaming packed block chains.
 const STREAM_W_CHUNK_BYTES: usize = 8 << 20;
-/// Column-spectrum tile buffer cap (`4 MiB` = `256` columns at `n = 2048`) for block-tiled `col_mask_spectra`.
+/// Default column-spectrum tile cap (`4 MiB` = `256` columns at `n = 2048`).
 const STREAM_COL_TILE_BYTES: usize = 4 << 20;
 /// Columns per worker task in bounded-RAM `col_mask_spectra_into` (`4 * 16 KiB = 64 KiB` L2-resident scratch).
 const STREAM_MASK_GROUP: usize = 4;
@@ -5742,7 +5742,7 @@ impl<'a> PackedEngine<'a> {
     }
 
     /// Fill `w_plus` and `w_minus` for Horner steps `k in k_lo..k_hi` of output block `jb` by streaming
-    /// `col_mask_spectra_into` in bounded `<= STREAM_COL_TILE_BYTES` column tiles (`<= 256` cols at `n = 2048`),
+    /// `col_mask_spectra_into` in bounded column tiles,
     /// running strictly on the persistent `par` worker pool with zero per-tile OS thread spawns.
     #[allow(clippy::too_many_arguments)]
     fn fill_block_chain_inputs_chunk(
@@ -5918,7 +5918,7 @@ impl<'a> PackedEngine<'a> {
         }
     }
 
-    /// Bounded-RAM (`< 32 MiB`) streaming pass over all `out_blocks` computing public `(A_1, A_2)` and,
+    /// Bounded-RAM streaming pass over all `out_blocks` computing public `(A_1, A_2)` and,
     /// when `rho` is `Some`, fusing the slot-domain packing adjoint directly into each Horner step with
     /// zero `bc.d` allocation and in-place `fwd_transpose` finalization.
     fn stream_packed_blocks_and_adjoint(
@@ -5935,8 +5935,16 @@ impl<'a> PackedEngine<'a> {
             let e = (5 * i) & (2 * n - 1);
             tau5_src[e & (n - 1)] = (i as u32) | (((e >= n) as u32) << 31);
         }
-        let k_chunk = (STREAM_W_CHUNK_BYTES / (2 * n * 8)).clamp(1, m);
-        let i_tile = (STREAM_COL_TILE_BYTES / (n * 8)).clamp(16, 256).min(n);
+        // The single-threaded browser buyer can reuse the GGUF input buffer's
+        // released space. One complete 2048-point block takes 32 MiB for the
+        // two chains and 32 MiB for spectra. This avoids recomputing spectra
+        // four times and the row transforms for each of eight column tiles.
+        let (k_chunk, i_tile) = if cfg!(target_arch = "wasm32") && n == 2048 {
+            (m, n)
+        } else {
+            ((STREAM_W_CHUNK_BYTES / (2 * n * 8)).clamp(1, m),
+             (STREAM_COL_TILE_BYTES / (n * 8)).clamp(16, 256).min(n))
+        };
         let mut tile_buf = vec![0u64; i_tile * n];
         let mut w_plus_chunk = vec![0u64; k_chunk * n];
         let mut w_minus_chunk = vec![0u64; k_chunk * n];
@@ -6034,7 +6042,7 @@ impl<'a> PackedEngine<'a> {
                 let chain_eng = &self.chain_eng;
 
                 std::thread::scope(|scope| {
-                    scope.spawn(|| {
+                    let mut minus = || {
                         chain_eng.chain_adjoint_streaming(
                             1,
                             wm_slice,
@@ -6052,7 +6060,15 @@ impl<'a> PackedEngine<'a> {
                             &mut fold_minus,
                             team,
                         );
-                    });
+                    };
+                    // Honour the caller's one-thread budget, including WASI
+                    // hosts without native threads. Both chains use disjoint
+                    // state, and the same arithmetic runs in either order.
+                    if crate::par::num_threads() <= 1 {
+                        minus();
+                    } else {
+                        scope.spawn(minus);
+                    }
                     chain_eng.chain_adjoint_streaming(
                         0,
                         wp_slice,
@@ -6404,11 +6420,16 @@ impl PackedStreamServerLayer {
             let mut output = Zeroizing::new(vec![0u64; 2 * blocks * n * (1 + 2 * ell)]);
             // Hash the immutable weight and scan the probes while the
             // trusted device computes the contraction. Join before publication.
-            let binding = std::thread::scope(|scope| {
-                let cpu_work = scope.spawn(bind);
+            let binding = if crate::par::num_threads() <= 1 {
                 accel.contract(params, seed, layer, w, &probes, &mut output)?;
-                cpu_work.join().map_err(|_| StreamError::Weight)
-            })?;
+                bind()
+            } else {
+                std::thread::scope(|scope| {
+                    let cpu_work = scope.spawn(bind);
+                    accel.contract(params, seed, layer, w, &probes, &mut output)?;
+                    cpu_work.join().map_err(|_| StreamError::Weight)
+                })?
+            };
             if output.iter().any(|&v| v >= Q_STREAM) {
                 return Err(StreamError::Shape);
             }

@@ -37,6 +37,10 @@ export function demoPasskeyAvailable(): boolean {
   return navigator.webdriver === true;
 }
 
+export function hasHardwarePasskey(): boolean {
+  return localStorage.getItem(CREDENTIAL_STORAGE_KEY) !== null;
+}
+
 function relyingPartyId(): string {
   const hostname = window.location.hostname;
   if (!hostname) throw new Error("A passkey requires a valid relying-party hostname.");

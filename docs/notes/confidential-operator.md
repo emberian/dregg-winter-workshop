@@ -103,8 +103,10 @@ progress, remaining credit or estimated completion time.
    checks its pins before acknowledging with byte 0.
 3. The buyer opens `/bonsai/compute` with a binary message containing
    exactly that nonce. The remaining binary messages carry the ordinary
-   DPW1 byte stream in chunks of at most 65,536 bytes. Compression and
-   browser origins are disabled. The C++ child has no network listener.
+   DPW1 byte stream in chunks of at most 65,536 bytes. Compression is
+   disabled. The worker accepts the exact browser origin
+   `https://fi-demo.dregg.pro` or an originless native client. Both
+   still require the grant and session binding. The C++ child has no network listener.
    It exits after this lease, discarding session state. The 96 matrices
    register once. Every paid token needs a new single-row key upload with
    a distinct root and the next session ID. The matrix index starts over

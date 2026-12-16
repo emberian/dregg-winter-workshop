@@ -11,8 +11,12 @@ use dark_nonlin::aes_ggm::Aes128;
 use dark_nonlin::field61::fp61_reduce128;
 use dark_nonlin::turboshake::turboshake256;
 use std::collections::BTreeMap;
-use std::io::{IoSlice, Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::{IoSlice, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Mutex, OnceLock};
@@ -25,6 +29,7 @@ pub mod tcp;
 
 /// Write an 8-byte little-endian length prefix followed by `payload` using `write_vectored` (1 syscall in the common
 /// case, handling partial writes and `EINTR`).
+#[cfg(unix)]
 fn write_framed<W: Write>(w: &mut W, payload: &[u8]) -> std::io::Result<()> {
     if payload.len() > MAX_FRAME { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "oversized frame")); }
     let hdr = (payload.len() as u64).to_le_bytes();
@@ -75,6 +80,7 @@ pub trait FrameWrite: Send + Sync {
     fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()>;
 }
 
+#[cfg(unix)]
 impl FrameRead for UnixStream {
     fn read_frame(&mut self) -> std::io::Result<Vec<u8>> {
         let mut l = [0u8; 8];
@@ -87,6 +93,7 @@ impl FrameRead for UnixStream {
     }
 }
 
+#[cfg(unix)]
 impl FrameWrite for UnixStream {
     fn write_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
         write_framed(self, payload)
@@ -104,6 +111,7 @@ pub struct Link {
 }
 
 impl Link {
+    #[cfg(unix)]
     pub fn new(s: UnixStream) -> std::io::Result<Self> {
         Ok(Self::from_halves(Box::new(s.try_clone()?), Box::new(s), false))
     }
@@ -171,6 +179,7 @@ impl Drop for PeerWriter {
     }
 }
 
+#[cfg(unix)]
 fn connect_retry(path: &Path) -> std::io::Result<UnixStream> {
     let t = Instant::now();
     loop {
@@ -296,6 +305,7 @@ pub struct Mesh {
 
 impl Mesh {
     /// Three role-local meshes connected by Unix socket pairs for the in-process protocol.
+    #[cfg(unix)]
     pub fn local_three() -> std::io::Result<(Vec<Mesh>, Vec<Link>)> {
         let mut roles = Vec::new();
         let mut clients = Vec::new();
@@ -321,6 +331,7 @@ impl Mesh {
 
     /// Bind `peer{id}.sock`, connect to lower ids, accept higher ids, then connect to the client and, if
     /// `miner` is set, to the miner.
+    #[cfg(unix)]
     pub fn start(id: usize, dir: &Path, miner: bool) -> std::io::Result<Self> {
         let peer_l = UnixListener::bind(dir.join(format!("peer{id}.sock")))?;
         let mut peers: [Option<Link>; 3] = [None, None, None];

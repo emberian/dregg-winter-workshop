@@ -51,7 +51,7 @@ function fresh(stamp: unknown, now: number): stamp is number {
 
 // A negative report conveys public availability only. It never describes
 // someone's order, the number of tokens left or an estimated wait time.
-function report(data: JsonObject): WorkerReport {
+export function report(data: JsonObject): WorkerReport {
   const now = Date.now();
   const { status, available, observed_unix_s: observed, checked_unix_s: checked } = data;
   if (data.version !== pins.version || typeof status !== "string") return unavailable;

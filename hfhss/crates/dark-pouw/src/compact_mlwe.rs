@@ -293,7 +293,7 @@ impl CompactWeightHint {
 }
 
 /// Largest `K` for which the decrypt limb sums `D_LWE * 2^A_LIMB * K * 128` stay below `2^63`.
-pub const MAX_K: usize = (1usize << (63 - A_LIMB - 7)) / D_LWE;
+pub const MAX_K: usize = ((1u64 << (63 - A_LIMB - 7)) / D_LWE as u64) as usize;
 
 /// Public `A in Z_{Q_PT6}^{t_tok x d_lwe}` of batch `batch`, rejecting any `(d_lwe, num_planes)`
 /// pair below the `>= 128`-bit one-corrupt lattice security floor.

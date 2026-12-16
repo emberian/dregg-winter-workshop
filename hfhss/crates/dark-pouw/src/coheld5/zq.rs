@@ -99,7 +99,7 @@ pub fn digest_u64(label: &[u8], ctx: &[u64], data: &[u64]) -> Digest {
 pub fn matmul(a: &[u64], rows: usize, inner: usize, b: &[u64], cols: usize) -> Vec<u64> {
     assert_eq!(a.len(), rows * inner);
     assert_eq!(b.len(), inner * cols);
-    assert!(inner < (1 << 40));
+    assert!((inner as u64) < (1u64 << 40));
     let mut out = vec![0u64; rows * cols];
     par_chunks_mut(&mut out, cols.max(1), |i, row| {
         let mut acc = vec![0u128; cols];

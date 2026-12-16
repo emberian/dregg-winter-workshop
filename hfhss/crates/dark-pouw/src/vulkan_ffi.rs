@@ -21,10 +21,12 @@ use core::ffi::{c_char, c_void};
 use core::mem::size_of;
 use core::ptr::{null, null_mut};
 
+#[cfg(not(target_family = "wasm"))]
 const RTLD_NOW: i32 = 2;
 
 #[cfg_attr(target_os = "linux", link(name = "dl"))]
 unsafe extern "C" {
+    #[cfg(not(target_family = "wasm"))]
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
@@ -158,6 +160,7 @@ struct PhysicalDeviceFeatures2 {
     p_next: *mut c_void,
     features: PhysicalDeviceFeatures,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<PhysicalDeviceFeatures2>() == 240);
 
 #[repr(C)]
@@ -217,6 +220,7 @@ struct DeviceCreateInfo {
     pp_enabled_extension_names: *const *const c_char,
     p_enabled_features: *const PhysicalDeviceFeatures,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<DeviceCreateInfo>() == 72);
 
 #[repr(C)]
@@ -237,6 +241,7 @@ struct BufferCreateInfo {
     queue_family_index_count: u32,
     p_queue_family_indices: *const u32,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<BufferCreateInfo>() == 56);
 
 #[repr(C)]
@@ -323,6 +328,7 @@ struct ComputePipelineCreateInfo {
     base_pipeline_handle: U64Handle,
     base_pipeline_index: i32,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<ComputePipelineCreateInfo>() == 96);
 
 #[repr(C)]
@@ -371,6 +377,7 @@ struct WriteDescriptorSet {
     p_buffer_info: *const DescriptorBufferInfo,
     p_texel_buffer_view: *const c_void,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<WriteDescriptorSet>() == 64);
 
 #[repr(C)]
@@ -432,6 +439,7 @@ struct SubmitInfo {
     signal_semaphore_count: u32,
     p_signal_semaphores: *const u64,
 }
+#[cfg(not(target_family = "wasm"))]
 const _: () = assert!(size_of::<SubmitInfo>() == 72);
 
 type FnGetInstanceProcAddr = unsafe extern "C" fn(Handle, *const c_char) -> *mut c_void;
@@ -718,6 +726,23 @@ pub struct VkCompute {
     pub device_id: u32,
 }
 
+// CPU miners share types with the native GPU implementation. WASM has no
+// Vulkan loader or native pointer ABI, so fail before any FFI call.
+#[cfg(target_family = "wasm")]
+fn load_library() -> Result<Handle, String> {
+    Err("Vulkan unavailable on WebAssembly".into())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn load_library() -> Result<Handle, String> {
+    library_candidates()
+        .into_iter()
+        .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
+        .find(|h| !h.is_null())
+        .ok_or_else(|| "no Vulkan loader found (libvulkan.so.1)".to_string())
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn library_candidates() -> Vec<&'static [u8]> {
     if cfg!(target_os = "macos") {
         vec![b"/opt/homebrew/lib/libvulkan.1.dylib\0", b"/opt/homebrew/lib/libMoltenVK.dylib\0", b"libvulkan.1.dylib\0"]
@@ -943,11 +968,7 @@ fn enumerate_device_infos(gipa: FnGetInstanceProcAddr, instance: Handle) -> Resu
 /// Safely load the Vulkan loader, enumerate all physical devices with their features, VRAM, and
 /// compute queue availability, destroy the temporary instance, and close the loader.
 pub fn list_devices() -> Result<Vec<VkDeviceInfo>, String> {
-    let lib = library_candidates()
-        .into_iter()
-        .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
-        .find(|h| !h.is_null())
-        .ok_or_else(|| "no Vulkan loader found (libvulkan.so.1)".to_string())?;
+    let lib = load_library()?;
     let res = (|| -> Result<Vec<VkDeviceInfo>, String> {
         let gipa: FnGetInstanceProcAddr = unsafe { sym(lib, b"vkGetInstanceProcAddr\0")? };
         let create_instance: FnCreateInstance = unsafe { inst_fn(gipa, null_mut(), b"vkCreateInstance\0")? };
@@ -997,11 +1018,7 @@ impl VkCompute {
 
     /// Load the loader and pick a device, with no pipeline yet ([`Self::add_pipeline`]).
     pub fn open(int_dot: bool) -> Result<Self, String> {
-        let lib = library_candidates()
-            .into_iter()
-            .map(|n| unsafe { dlopen(n.as_ptr() as *const c_char, RTLD_NOW) })
-            .find(|h| !h.is_null())
-            .ok_or_else(|| "no Vulkan loader found (libvulkan.so.1)".to_string())?;
+        let lib = load_library()?;
         let gipa: FnGetInstanceProcAddr = unsafe { sym(lib, b"vkGetInstanceProcAddr\0")? };
         let create_instance: FnCreateInstance = unsafe { inst_fn(gipa, null_mut(), b"vkCreateInstance\0")? };
         let app = ApplicationInfo {

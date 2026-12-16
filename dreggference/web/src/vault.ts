@@ -316,10 +316,13 @@ export function parseNote(preimage: Uint8Array): ParsedNote {
   };
 }
 
-export function makeStandardNote(assetId: Uint8Array, amount: bigint, ownerRoot: Uint8Array): Uint8Array {
+export function makeStandardNote(
+  assetId: Uint8Array, amount: bigint, ownerRoot: Uint8Array, salt = randomBytes(24),
+): Uint8Array {
   expectLength(assetId, 32, "Asset ID");
   expectLength(ownerRoot, 32, "Output owner root");
-  return concatBytes(NOTE_MAGIC, assetId, u64le(amount), ownerRoot, new Uint8Array(32), randomBytes(24));
+  return concatBytes(NOTE_MAGIC, assetId, u64le(amount), ownerRoot, new Uint8Array(32),
+    expectLength(salt, 24, "Note salt"));
 }
 
 export function encodeCoReceiptTerms(input: CoReceiptTermsInput): Uint8Array {
@@ -629,6 +632,28 @@ export class VaultWasm {
     return expectLength(await this.call("dw_note_commitment", [note]), 32, "Note commitment");
   }
 
+  /** Construct an inference-tab note or authenticate its candidate path after funding. */
+  async paywordLease(pool: Uint8Array, lease: {
+    program: Uint8Array; worker: Uint8Array; buyer: Uint8Array; ticks: number; expiry: number;
+    seed: Uint8Array; secret: Uint8Array; salt: Uint8Array;
+  }, prior?: Uint8Array) {
+    const [note, commitment, payRoot, scope, index, path, nullifier] = fieldsExactly(
+      await this.call("dw_payword_lease", [
+        pool, lease.program, lease.worker, lease.buyer, u64le(lease.ticks), u64le(lease.expiry),
+        lease.seed, lease.secret, lease.salt, prior === undefined
+          ? new Uint8Array() : expectLength(prior, 12 * 97, "Retained PayWord path"),
+      ]), 7, "D12 PayWord lease");
+    return {
+      note: expectLength(note!, 135, "Channel note"),
+      commitment: expectLength(commitment!, 32, "Channel commitment"),
+      payRoot: expectLength(payRoot!, 32, "PayWord root"),
+      scope: expectLength(scope!, 32, "Pool scope"),
+      index: new DataView(expectLength(index!, 4, "Channel index").buffer, index!.byteOffset).getUint32(0, true),
+      path: expectLength(path!, 12 * 97, "Channel opening"),
+      nullifier: expectLength(nullifier!, 32, "Channel nullifier"),
+    };
+  }
+
   async pool5Keys(depth: number) {
     if (depth !== 2 && depth !== 12) throw new Error("Unsupported Pool5 depth.");
     const [funding, spine, direct] = fieldsExactly(await this.call("dw_pool5_keys", [Uint8Array.of(depth)]), 3, "Pool5 keys");
@@ -799,6 +824,34 @@ export class VaultWasm {
    * the eventual proof matches the preview except for its agreed memo hash. */
   async previewEvm(input: EvmJoinSplit): Promise<Uint8Array> {
     return expectLength(await this.call("dw_evm_preview", evmJoinSplitFields(input)), 352, "EVM preview");
+  }
+
+  /** Read the key derived by this vault from its compiled circuit and profile. */
+  async evmProgramKey(): Promise<Uint8Array> {
+    const key = expectLength(await this.call("dw_evm_program_key", []), 32, "Direct P3 program key");
+    if ("0x" + bytesToHex(key) !== DIRECT_P3_PROGRAM) {
+      throw new Error("This vault does not contain the expected S03 rate-8 prover.");
+    }
+    return key;
+  }
+
+  /** The S03 prover runs inside the open vault. Never retry with a different proof profile. */
+  async proveEvmDirect(input: EvmJoinSplit) {
+    await this.evmProgramKey();
+    const entropy = randomBytes(32);
+    try {
+      const fields = fieldsExactly(await this.call("dw_evm_prove_direct", [
+        ...evmJoinSplitFields(input), entropy,
+      ]), 3, "Direct P3 proof");
+      const proofBytes = fields[2]!;
+      if (proofBytes.length <= 8 || !equalBytes(proofBytes.subarray(0, 8), textBytes("DWWP3S03"))) {
+        throw new Error("Unexpected direct payment proof format.");
+      }
+      return { statement: expectLength(fields[0]!, 352, "Statement"),
+        digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes };
+    } finally {
+      entropy.fill(0);
+    }
   }
 
   /** Set rowLab for the staged local Osaka verifier. */

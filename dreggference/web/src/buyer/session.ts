@@ -1,0 +1,265 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { turboshake256 } from "@noble/hashes/sha3-addons.js";
+import { base58ToBytes, bytesToHex as hex, concatBytes, readU64le, textBytes, utf8 } from "../encoding";
+import pins from "../flows/service-pins.json";
+import { leaseTokens, offerCurrent, orderLimit, serviceSite, tokenPrice } from "../inference-offer";
+import type { PaymentStorage } from "./payment-storage";
+import type { BuyerHandlers, BuyerResult, BuyerRuntime } from "./runtime";
+import { saveGroup } from "./session-receipts";
+import { LeaseLink, waitForOffer } from "./session-transport";
+export { inspectProjection, projection, publicReceipt, signedReceipt } from "./session-receipts";
+
+type Lease = {
+  offset: number;
+  count: number;
+  signature: string;
+  channel: string;
+  authorized: number;
+  acknowledged: number;
+  dpwBytesIn: number;
+  dpwBytesOut: number;
+};
+
+export type BuyerOrder = {
+  orderId: string;
+  created: number;
+  service: typeof pins;
+  tokens: number;
+  maxLamports: number;
+  phase: "waiting" | "funding" | "admitting" | "computing" | "complete" | "stopped";
+  leases: Lease[];
+  result?: Pick<BuyerResult, "tokens" | "text">;
+};
+
+type Funded = { grant: Uint8Array; prefix: Uint8Array; signature: string };
+export type FundLease = (
+  lease: { orderId: string; offset: number; count: number; signal: AbortSignal },
+) => Promise<Funded>;
+
+type Request = {
+  runtime: Pick<BuyerRuntime, "buy" | "dispose">;
+  prompt: string;
+  tokens: number;
+  maxLamports: number;
+  fund: FundLease;
+  storage: PaymentStorage;
+  signal: AbortSignal;
+  onProgress: (order: BuyerOrder) => void;
+};
+
+const orderPrefix = "session.order.";
+
+export async function listOrders(storage: PaymentStorage) {
+  const orders: BuyerOrder[] = [];
+  for (const key of await storage.keys(orderPrefix)) {
+    const data = await storage.read(key);
+    if (!data) throw new Error("Saved order unavailable.");
+    const order: BuyerOrder = JSON.parse(utf8(data));
+    if (key !== orderPrefix + order.orderId) throw new Error("Mismatched order.");
+    orders.push(order);
+  }
+  return orders.sort((a, b) => b.created - a.created);
+}
+
+function hash(tag: string, ...parts: Uint8Array[]) {
+  return turboshake256(concatBytes(textBytes(tag), ...parts), { D: 0x1f, dkLen: 32 });
+}
+
+// Payment checks the live opening. Bind the two handoffs here, before any
+// grant leaves this browser, and check each voucher against those terms.
+function checkLease({ grant, prefix, signature }: Funded, count: number) {
+  if (grant.length > 16384 || prefix.length !== 224 || signature.length > 88 ||
+      base58ToBytes(signature).length !== 64) throw new Error("Incomplete funding receipt.");
+  const ticks = count * 4;
+  const word = (offset: number) => hex(prefix.subarray(offset, offset + 32));
+  const n = (offset: number) => readU64le(prefix.subarray(offset, offset + 8));
+  const channel = word(64);
+  const scope = word(32);
+  const root = word(160);
+  const expiry = n(208);
+  let data;
+  try {
+    data = JSON.parse(utf8(grant));
+  } catch {
+    throw new Error("Cannot read the private worker grant.");
+  }
+  const r = data?.request;
+  if (r?.version !== 1 || r.asset !== pins.asset ||
+      r.scope !== scope || r.commitment !== channel || data.opening?.commitment !== channel ||
+      r.payee_owner_root !== pins.worker_owner || word(96) !== pins.worker_owner ||
+      r.payer_refund_owner_root !== word(128) || word(128) === pins.worker_owner || r.pay_root !== root ||
+      n(192) !== BigInt(ticks) || n(200) !== 1n || r.max_ticks !== String(ticks) ||
+      r.amount !== String(ticks) || r.unit_price !== "1" || r.expiry_slot !== String(expiry) ||
+      expiry - n(216) < 8000n || [0, 32, 64, 128, 160].some(i => word(i) === "0".repeat(64)))
+    throw new Error("The deposit and worker lease disagree.");
+  const domain = hash("DRGPWDOM/1", prefix.subarray(192, 216), prefix.subarray(96, 160));
+  let check = prefix.subarray(0, 32);
+  for (let i = 0; i < ticks; i++) check = hash("DRGPW12\x01", domain, check);
+  if (hex(check) !== root) throw new Error("The private opening does not match the deposit.");
+  const tag = hex(hash("DRGPAYW/v1", prefix.subarray(160, 192), domain));
+  let previous = root;
+  return {
+    channel, signature,
+    checkVoucher(frame: Uint8Array, tick: number) {
+      if (frame.length !== 108 || tick > ticks || utf8(frame.subarray(0, 8)) !== "DTIK0001" ||
+          hex(frame.subarray(8, 40)) !== tag || hex(frame.subarray(40, 72)) !== scope ||
+          new DataView(frame.buffer, frame.byteOffset).getUint32(72, true) !== tick ||
+          hex(hash("DRGPW12\x01", domain, frame.subarray(76))) !== previous)
+        throw new Error("The voucher does not advance the funded lease.");
+      previous = hex(frame.subarray(76));
+    },
+  };
+}
+
+function checkResult(result: BuyerResult, order: BuyerOrder, channel: string, paid: number, previous: string) {
+  const { record, pin, text, tokens } = result;
+  if (!record || !pin || record.length > 65536 || hex(sha256(record)) !== hex(pin))
+    throw new Error("Unverified continuation record.");
+  const saved = JSON.parse(utf8(record));
+  if (!Array.isArray(tokens) || tokens.length !== paid + 1 || typeof text !== "string" ||
+      order.result?.tokens.some((id, i) => tokens[i] !== id) ||
+      saved.target !== order.tokens || hex(saved.leaf) !== channel || hex(saved.previous) !== previous ||
+      saved.text !== text || JSON.stringify(saved.tokens) !== JSON.stringify(tokens))
+    throw new Error("Continuation came from another lease or step.");
+  return hex(pin);
+}
+
+export async function buy(request: Request) {
+  const { tokens, maxLamports, prompt, signal } = request;
+  signal.throwIfAborted();
+  if (location.origin !== serviceSite || pins.endpoint !== "wss://fi-demo.dregg.pro/bonsai" ||
+      tokenPrice !== 4 || pins.ticks_per_token !== 4 || leaseTokens !== 4 || pins.unit_price !== "1")
+    throw new Error("Use the installed buyer on the pinned service site.");
+  if (!Number.isInteger(tokens) || tokens < 1 || tokens > orderLimit ||
+      !Number.isSafeInteger(maxLamports) || tokens * tokenPrice > maxLamports)
+    throw new Error("This order exceeds the token or service limit.");
+  if (!prompt || textBytes(prompt).length > 16384) throw new Error("Expected 1–16384 prompt bytes.");
+  return navigator.locks.request("DreggFi/Bonsai/Devnet", { ifAvailable: true }, async lock => {
+    if (!lock) throw new Error("A purchase is already in progress in another tab.");
+    return run(request);
+  });
+}
+
+async function run({ tokens, maxLamports, runtime, prompt, storage, signal: cancel, fund, onProgress }: Request) {
+  // A Worker can exit while a funding callback is awaiting the wallet.
+  // An eventual resolution must not open sockets or release another tick.
+  const lifetime = new AbortController();
+  const signal = AbortSignal.any([cancel, lifetime.signal]);
+  const orderId = crypto.randomUUID();
+  const order: BuyerOrder = {
+    orderId, created: Date.now(), service: { ...pins }, tokens, maxLamports, phase: "waiting", leases: [],
+  };
+  let offset = 0;
+  let previous = "0".repeat(64);
+  let active: { link: LeaseLink; lease: Lease; terms: ReturnType<typeof checkLease> } | undefined;
+  function current() {
+    signal.throwIfAborted();
+    if (!active || order.phase !== "computing") throw new Error("Missing active lease.");
+    return active;
+  }
+
+  // A Stop can terminate the runtime during an in-flight IndexedDB write.
+  // Serialize status updates so the interrupted record always lands last.
+  let saving = Promise.resolve();
+  async function save(phase: BuyerOrder["phase"], initial = false) {
+    order.phase = phase;
+    const snapshot = structuredClone(order);
+    saving = saving.catch(() => {}).then(() =>
+      storage.write(orderPrefix + orderId, textBytes(JSON.stringify(snapshot)), initial));
+    await saving;
+    if (phase !== "stopped") signal.throwIfAborted();
+    onProgress(snapshot);
+    if (phase !== "stopped") signal.throwIfAborted();
+  }
+
+  const handlers: BuyerHandlers = {
+    async lease() {
+      if (active || offset >= tokens || order.phase !== "waiting")
+        throw new Error("Unexpected lease request.");
+      const count = Math.min(leaseTokens, tokens - offset);
+      const offer = await waitForOffer(offset > 0, signal);
+      signal.throwIfAborted();
+      const lease: Lease = {
+        offset, count, signature: "", channel: "", authorized: 0, acknowledged: 0, dpwBytesIn: 0, dpwBytesOut: 0,
+      };
+      order.leases.push(lease);
+      await save("funding");
+      if (!offerCurrent(offer)) throw new Error("The offer expired before funding.");
+      const funded = await fund({ orderId, offset, count, signal });
+      try {
+        signal.throwIfAborted();
+        const terms = checkLease(funded, count);
+        if (order.leases.some(l => l.channel === terms.channel)) throw new Error("Repeated reservation.");
+        lease.signature = terms.signature;
+        lease.channel = terms.channel;
+        await save("admitting");
+        const link = new LeaseLink(count, signal);
+        active = { link, lease, terms };
+        await link.admit(funded.grant);
+        await save("computing");
+        return concatBytes(funded.prefix, link.nonce);
+      } finally {
+        funded.grant.fill(0);
+        funded.prefix.fill(0);
+      }
+    },
+    open: () => current().link.open(),
+    write: (data, ms) => current().link.write(data, ms),
+    read: (max, ms) => current().link.read(max, ms),
+    async close() { current().link.closeCompute(); },
+    async tick(voucher, result, receipts) {
+      try {
+        const { link, lease, terms } = current();
+        const tick = lease.acknowledged + 1;
+        if (lease.authorized !== tick - 1 || (tick % 4 === 0) !== !!result)
+          throw new Error("Unexpected voucher or incomplete response.");
+        terms.checkVoucher(voucher, tick);
+        if (result) {
+          previous = checkResult(result, order, lease.channel, offset + tick / 4, previous);
+          order.result = { tokens: result.tokens, text: result.text };
+        }
+        await saveGroup(storage, orderId, offset, tick, lease.channel, receipts, voucher, result?.record, result?.pin);
+        signal.throwIfAborted();
+        lease.dpwBytesIn = link.bytesIn;
+        lease.dpwBytesOut = link.bytesOut;
+        lease.authorized = tick;
+        await save("computing");
+        await link.authorize(voucher, tick);
+        lease.acknowledged = tick;
+        await save("computing");
+        return tick;
+      } finally {
+        voucher.fill(0);
+      }
+    },
+    async done() {
+      const { lease, link } = current();
+      if (lease.acknowledged !== lease.count * 4) throw new Error("Incomplete lease.");
+      link.close();
+      active = undefined;
+      offset += lease.count;
+      if (offset < tokens) await save("waiting");
+    },
+  };
+
+  const stop = () => runtime.dispose();
+  await save("waiting", true);
+  cancel.addEventListener("abort", stop, { once: true });
+  try {
+    const result = await runtime.buy(prompt, tokens, {
+      ed448: pins.worker_ed448_pk, mldsa44: pins.worker_mldsa44_hash,
+    }, handlers);
+    if (offset !== tokens || !order.result || result.text !== order.result.text ||
+        JSON.stringify(result.tokens) !== JSON.stringify(order.result.tokens))
+      throw new Error("Incomplete verified order.");
+    await save("complete");
+    return order;
+  } catch (error) {
+    lifetime.abort();
+    await save("stopped");
+    throw error;
+  } finally {
+    cancel.removeEventListener("abort", stop);
+    active?.link.close();
+  }
+}

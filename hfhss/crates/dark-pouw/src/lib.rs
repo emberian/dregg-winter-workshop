@@ -23,7 +23,9 @@ pub mod c127_coeff_gemm;
 pub mod c127_ctct_lora;
 pub mod c127_cyclic_algebra;
 pub mod c127_glu_leapfrog;
+#[cfg(unix)]
 pub mod c127_gpu;
+#[cfg(unix)]
 pub mod c127_gpu_uplift;
 pub mod cbor;
 pub mod celeritas_ntt;
@@ -48,7 +50,9 @@ pub mod lpn_pouw;
 pub use dark_3pc_core::par;
 pub mod partial_uplift;
 pub mod pouw;
+#[cfg(unix)]
 pub mod pouw_receipt;
+#[cfg(unix)]
 pub mod private_finetune;
 pub mod proof_freivalds;
 pub mod qwen35_clear;
@@ -58,9 +62,11 @@ pub mod rns_bconv;
 pub mod sandwich_pack;
 pub mod single_server_fhe;
 pub mod stream_reinspire;
+#[cfg(unix)]
 pub mod stream_reinspire_gpu;
 pub mod subring_ct_pt;
 pub mod threshold_decrypt;
+#[cfg(unix)]
 pub mod threshold_service;
 pub mod vulkan_ffi;
 pub mod vulkan_miner;
