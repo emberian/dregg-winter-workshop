@@ -7,6 +7,23 @@ the same receiver. A changed layout can require a new key. A new way to
 recover a response can change which evidence is worth producing in the
 first place. Decide which case applies before comparing numbers.
 
+## Results of the first wave
+
+* [Binary memory](inner-stream.md) now uses the six-round implementation.
+  The same valid join and both invalid joins reproduced byte for byte.
+  [Compact joins](compact-join.md) additionally prove the opening.
+* [Merged frames](merged-frame.md) are opt-in through
+  `EndpointIvc::with_tight_frame`. One current 526,584-byte payment
+  proof passed both envelope sizes under the same key. A legacy browser
+  capture still needs its own historical key.
+* [Bank planning](bank-planning.md) compared six accepted cold routes
+  against the same three ordered records. The ranking changed when
+  credit and subtree admissions survived at the reader.
+* [Relay recovery](relay-recovery.md) exercised lost acknowledgments,
+  exact retries, distinct hop identities and process restart.
+
+The rest of this note records the original hypotheses and design checks.
+
 ## First wave
 
 The proof lane proposes the following collaborations. Keep

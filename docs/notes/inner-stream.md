@@ -2,7 +2,40 @@
 
 15 December 2026 · [Binary join and transcript](wrap-shapes.md) · [Prover](../../dsig-v2/crates/dsig-sheetpan/src/transition/inner_stream.rs)
 
-The binary prover can eliminate four coordinates while holding one
+## Current six-round implementation
+
+The [binary prover](../../dsig-v2/crates/dsig-sheetpan/src/transition/inner_stream.rs)
+now calls the [single-claim projector](../../dsig-v2/crates/dsig-sheetpan/src/weight_sink.rs)
+for each prefix. Both cross matrices use the same orientation. The view
+selector remains the last coordinate. The prover absorbs both prefixes
+and the four ordered boundaries before mixing. It projects the first
+six challenges, then replays both prefixes directly into two halves of
+a single weight vector. This adds one right prefix replay relative to
+the earlier method. It checks equality with both original prefix proofs.
+
+At 29 joint variables, 2²³ field elements occupy **320 MiB**. This is
+the weight vector only. Two threads on the local optimized test build
+reproduced all three retained packets byte for byte under the same
+seeds and inputs.
+
+| Input | SDW1 bytes | Join time | Process peak RSS in bytes | Receiver |
+|---|---:|---:|---:|---|
+| Two payment keys | 617,688 | 34.34 s | 2,787,524,608 | Accepted |
+| Changed child canopy | 619,896 | 33.72 s | 2,961,752,064 | KFinal refusal |
+| Detached origin | 617,976 | 35.03 s | 2,963,423,232 | Product refusal |
+
+These are three different inputs on one implementation. The [older
+15.45 GB observation](proof-swarm.md) included issuance and a different
+pair. It is not a matched RSS control. The new dense differential runs
+at 14, 15, 16 and 18 joint variables. It checks actual word-system
+prefixes, overlapping pins, prior claims, all messages, point, value
+and subsequent squeeze. The [compact replay](compact-join.md) separately
+alters the first final value and reaches the joint inner equation.
+The original two bad joins fail earlier.
+
+## Earlier four-coordinate design
+
+The previous binary prover could eliminate four coordinates while holding one
 child's dense weights at a time. At 29 joint variables that cuts the
 largest simultaneous weight buffers from **20 GiB to 10.625 GiB**.
 The cost is generating the left prefix twice. The verifier, proof format

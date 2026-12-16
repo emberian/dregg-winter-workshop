@@ -96,6 +96,31 @@ fn main() {
         .unwrap()
         .with_hash_kind(H);
     let both = EndpointIvc::register(&program, &[0, 1], LANES).unwrap();
+    if action == "reframe" {
+        // Same-key check with independent receiver choice of the envelope.
+        let a = request(0, &both, [70, 9, 3, 1]);
+        let raw = fs::read(&args[2]).unwrap();
+        let legacy = both.frame(&raw).unwrap();
+        let tight = EndpointIvc::register(&program, &[0, 1], LANES)
+            .unwrap()
+            .with_tight_frame()
+            .unwrap();
+        let frame = tight.frame(both.unframe(&legacy).unwrap()).unwrap();
+        for (key, bytes) in [(&both, &legacy), (&tight, &frame)] {
+            key.verify(a.initial, LANES as u64, a.final_value, bytes)
+                .unwrap();
+        }
+        assert!(both.unframe(&frame).is_err());
+        assert!(tight.unframe(&legacy).is_err());
+        assert_eq!(tight.unframe(&frame).unwrap(), raw);
+        println!(
+            "payment proof={} original={} tight={}",
+            raw.len(),
+            legacy.len(),
+            frame.len()
+        );
+        return;
+    }
     let single = EndpointIvc::register(&program, &[0], LANES).unwrap();
     let keys = [&both, &single, &both, &single];
     if matches!(action, "pin" | "issue" | "detach") {
@@ -184,6 +209,50 @@ fn main() {
     let graph = plan(packed, bridge, relations, nodes).unwrap();
     let dest = Path::new(&args[3]);
     match action {
+        "compact" => {
+            let proof = fs::read(&args[4]).unwrap();
+            let t = Instant::now();
+            let reduced = graph.compact(expected, &proof, [23; 32]).unwrap();
+            println!(
+                "SDC1 bytes={} original={} proving={:?}",
+                reduced.len(),
+                proof.len(),
+                t.elapsed()
+            );
+            fs::write(dest, reduced).unwrap();
+        }
+        "check-compact" | "reject-compact" => {
+            let proof = fs::read(dest).unwrap();
+            let t = Instant::now();
+            let key = dsig_sheetpan::transition::join::wrap::opening::Key::register().unwrap();
+            let setup = t.elapsed();
+            let verify = Instant::now();
+            let decision = graph.verify_compact(expected, &proof, &key);
+            if action == "reject-compact" {
+                println!("rejected SDC1 {:?}", decision.unwrap_err());
+                return;
+            }
+            decision.unwrap();
+            println!(
+                "SDC1 cold bytes={} setup={setup:?} verify={:?}",
+                proof.len(),
+                verify.elapsed()
+            );
+            let mut other = expected;
+            other[0] ^= 1;
+            assert!(graph.verify_compact(other, &proof, &key).is_err());
+            assert!(graph.verify(expected, &proof).is_err());
+            for size in [0, proof.len() - 1] {
+                assert!(
+                    graph
+                        .verify_compact(expected, &proof[..size], &key)
+                        .is_err()
+                );
+            }
+            let mut bad = proof.clone();
+            bad.push(0);
+            assert!(graph.verify_compact(expected, &bad, &key).is_err());
+        }
         "join" => {
             let parts: Vec<_> = args[4..].iter().map(|s| fs::read(s).unwrap()).collect();
             let refs: Vec<_> = parts.iter().map(Vec::as_slice).collect();
@@ -224,6 +293,29 @@ fn main() {
                         .verify(expected, &proof)
                         .is_err()
                 );
+                // Diagnostic inputs only. Admission consumes the original
+                // receipt and the receiver's pinned graph, never these files.
+                let mut roots = replay.opening.commitment.root.to_vec();
+                roots.extend(replay.opening.pcs.inner_roots[0]);
+                for tree in &replay.canopies {
+                    for digest in tree {
+                        roots.extend(digest);
+                    }
+                }
+                fs::write(dest.with_extension("roots"), roots).unwrap();
+                let state: Vec<_> = replay
+                    .aligned_state
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect();
+                fs::write(dest.with_extension("state"), state).unwrap();
+                let mut claim = Vec::new();
+                for x in replay.claim.0.iter().chain([&replay.claim.1]) {
+                    for word in x.0 {
+                        claim.extend(word.0.to_le_bytes());
+                    }
+                }
+                fs::write(dest.with_extension("claim"), claim).unwrap();
                 let mut trace = vec![];
                 for (a, b) in replay.folds {
                     for e in [a, b] {

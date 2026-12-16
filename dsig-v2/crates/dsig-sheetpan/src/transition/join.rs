@@ -185,6 +185,20 @@ pub struct Graph<'a> {
     shared: Option<axis::Shared<'a>>,
     bridge: bool,
 }
+// Keep the historical SDW1 transcript for the common prefix. Only the
+// terminal evidence and framing differ. The receiver selects its route.
+const COMPACT: &[u8; 4] = b"SDC1";
+
+enum Tail<'a> {
+    Native,
+    Trace,
+    Reduce {
+        seed: [u8; 32],
+        output: &'a mut Vec<u8>,
+    },
+    Check(&'a wrap::opening::Key),
+}
+
 impl<'a> Graph<'a> {
     pub fn new(relation: &'a Transition, nodes: &[Node]) -> Result<Self, StepError> {
         let n = nodes
@@ -503,7 +517,7 @@ impl<'a> Graph<'a> {
     }
 
     pub fn verify(&self, expected: State, bytes: &[u8]) -> Result<(), StepError> {
-        self.inspect(expected, bytes, false).map(drop)
+        self.inspect(expected, bytes, Tail::Native).map(drop)
     }
 
     /// Verify SDW1 before exposing its public PCS replay for differential
@@ -512,17 +526,57 @@ impl<'a> Graph<'a> {
         if !self.bridge {
             return Err(StepError::Codec);
         }
-        self.inspect(expected, bytes, true)?.ok_or(StepError::Codec)
+        self.inspect(expected, bytes, Tail::Trace)?
+            .ok_or(StepError::Codec)
+    }
+
+    /// Replace the large SDW1 opening by one SDO1 proof. This needs only
+    /// the join receipt. There is no native opening-acceptance premise.
+    /// As with `prove`, successful issuance does not imply acceptance.
+    pub fn compact(
+        &self,
+        expected: State,
+        bytes: &[u8],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        let mut output = Vec::new();
+        self.inspect(
+            expected,
+            bytes,
+            Tail::Reduce {
+                seed,
+                output: &mut output,
+            },
+        )?;
+        Ok(output)
+    }
+
+    /// Verify the original outer reductions, then bind the resulting
+    /// transcript, roots and claim directly to the sampled opening proof.
+    /// This remains a terminal join: the prefix is still verified here.
+    pub fn verify_compact(
+        &self,
+        expected: State,
+        bytes: &[u8],
+        key: &wrap::opening::Key,
+    ) -> Result<(), StepError> {
+        self.inspect(expected, bytes, Tail::Check(key)).map(drop)
     }
 
     fn inspect(
         &self,
         expected: State,
         bytes: &[u8],
-        trace: bool,
+        tail: Tail<'_>,
     ) -> Result<Option<wrap::Replay>, StepError> {
+        let trace = matches!(tail, Tail::Trace);
+        let compact = matches!(tail, Tail::Check(_));
+        if !self.bridge && !matches!(tail, Tail::Native) {
+            return Err(StepError::BadStatement("expected a two-seal bridge"));
+        }
         let mut r = Reader::new(bytes);
-        r.tag(self.protocol().1).ok_or(StepError::Codec)?;
+        r.tag(if compact { COMPACT } else { self.protocol().1 })
+            .ok_or(StepError::Codec)?;
         let mut outputs = Vec::with_capacity(self.nodes.len());
         for _ in 1..self.nodes.len() {
             outputs.push([
@@ -536,6 +590,7 @@ impl<'a> Graph<'a> {
         let (statement, views, _) = self.prepare(&outputs)?;
         let mut rows = Vec::new();
         let mut unified = Vec::new();
+        let mut final_claim = None;
         let mut combined = None;
         if self.shared.is_some() {
             combined = Some((
@@ -554,17 +609,29 @@ impl<'a> Graph<'a> {
                 });
             }
         }
-        let opening = SlabOpening::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?;
-        let canopies = if self.bridge {
-            Some(wrap::read(&mut r, &opening)?)
+        let prefix_len = bytes.len() - r.remaining();
+        let (commitment, original, suffix) = if compact {
+            let root = r.digest().ok_or(StepError::Codec)?;
+            let inner = r.digest().ok_or(StepError::Codec)?;
+            (
+                dsig_binfield::BinCommitment { root },
+                None,
+                Some((inner, r.rest())),
+            )
         } else {
-            None
+            let opening = SlabOpening::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?;
+            let canopies = if self.bridge {
+                Some(wrap::read(&mut r, &opening)?)
+            } else {
+                None
+            };
+            (opening.commitment.clone(), Some((opening, canopies)), None)
         };
         r.finish().ok_or(StepError::Codec)?;
         let mut tx = BinTranscript::new(self.protocol().0);
         let mut v = SlabVerifier::new_with_params(
             self.layout.clone(),
-            &opening.commitment,
+            &commitment,
             self.params()?,
             &statement,
             &mut tx,
@@ -575,7 +642,7 @@ impl<'a> Graph<'a> {
             rec.absorb_const_words(&self.params()?.descriptor_words());
             rec.absorb_const_words(&self.layout.descriptor_words());
             rec.absorb_const_header(&statement);
-            rec.absorb_const_digest(&opening.commitment.root);
+            rec.absorb_const_digest(&commitment.root);
             rec.absorb_const_word(0);
             let mut native = tx.clone();
             native.absorb_word(b"run", 0);
@@ -591,8 +658,17 @@ impl<'a> Graph<'a> {
                     views: &views,
                     boundary: v.take_claims(),
                 };
-                v.run(&fold, &unified, &mut tx)
-                    .map_err(|e| StepError::Verifier(reason(e)))?;
+                v.run_custom(&mut tx, |layout, t| {
+                    let claims = fold.verify(layout, &unified, t)?;
+                    if trace {
+                        let [claim] = claims.as_slice() else {
+                            return Err("wrong number of joint claims".to_owned());
+                        };
+                        final_claim = Some(claim.clone());
+                    }
+                    Ok::<_, String>(claims)
+                })
+                .map_err(|e| StepError::Verifier(reason(e)))?;
             } else {
                 for (view, p) in views.iter().zip(&unified) {
                     v.run(&axis::Local(view), p, &mut tx)
@@ -605,11 +681,49 @@ impl<'a> Graph<'a> {
                     .map_err(|e| StepError::Verifier(reason(e)))?;
             }
         }
+        // SDW1 has exactly one dense-table claim. There is no tiling or
+        // claim-batch transcript step between this point and PCS alignment.
+        if let Tail::Check(key) = tail {
+            let claims = v.take_claims();
+            let [claim] = claims.as_slice() else {
+                return Err(StepError::Codec);
+            };
+            let (inner, proof) = suffix.ok_or(StepError::Codec)?;
+            tx.align();
+            key.verify(tx.state(), &[commitment.root, inner], claim, proof)
+                .map_err(StepError::Verifier)?;
+            return Ok(None);
+        }
+        let (opening, canopies) = original.ok_or(StepError::Codec)?;
+        if let Tail::Reduce { seed, output } = tail {
+            let claims = v.take_claims();
+            let [claim] = claims.as_slice() else {
+                return Err(StepError::Codec);
+            };
+            tx.align();
+            let state = *tx.state();
+            let roots = [commitment.root, opening.pcs.inner_roots[0]];
+            let (key, words) =
+                wrap::opening::compile(state, claim, &opening, &canopies.ok_or(StepError::Codec)?)
+                    .map_err(StepError::Prover)?;
+            let proof = key
+                .prove(&state, &roots, claim, words, seed)
+                .map_err(StepError::Prover)?;
+            output.extend_from_slice(&bytes[..prefix_len]);
+            output[..4].copy_from_slice(COMPACT);
+            for root in roots {
+                output.extend(root);
+            }
+            output.extend(proof);
+            return Ok(None);
+        }
         let before = trace.then(|| tx.clone());
         v.finish(&opening, &mut tx)
             .map_err(|e| StepError::Verifier(reason(e)))?;
         match (before, canopies) {
-            (Some(prefix), Some(c)) => wrap::replay(prefix, tx, opening, c).map(Some),
+            (Some(prefix), Some(c)) => {
+                wrap::replay(prefix, tx, opening, c, final_claim.ok_or(StepError::Codec)?).map(Some)
+            }
             _ => Ok(None),
         }
     }

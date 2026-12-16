@@ -26,6 +26,7 @@ MODULES = [
     (NOTES, "BinaryInner"),
     (NOTES, "ReadProjection"),
     (NOTES, "ObservationBatch"),
+    (NOTES, "MergedFrame"),
 ]
 
 
