@@ -46,6 +46,14 @@ def authenticate(a, w):
         slot, a["version"], bytes.fromhex(w["block"]), w["footer"]
     )
     check(bank.hex() == w["bank"] and last.hex() == w["last"], "footer output")
+    nanos = int.from_bytes(bytes.fromhex(w["footer"]["shreds"][1][1])[46:54], "little")
+    return _open_bank(w, bank, last, nanos)
+
+
+def _open_bank(w, bank, last, nanos):
+    """Caller supplies a bank from a certificate or authenticated index."""
+    slot = w["slot"]
+    check(len(last) == 32, "tick length")
     check(len(w["parent_raw"]) == 4096, "parent vector length")
     rows = [
         Change(bytes.fromhex(x["key"]), image(x["old"]), image(x["new"]))
@@ -79,8 +87,10 @@ def authenticate(a, w):
     # Transactions see the parent timestamp. The footer updates Clock at freeze.
     now = int.from_bytes(old.data[32:], "little", signed=True)
     frozen = int.from_bytes(clock.data[32:], "little", signed=True)
-    nanos = int.from_bytes(bytes.fromhex(w["footer"]["shreds"][1][1])[46:54], "little")
-    check(0 < now <= frozen == nanos // 10**9, "footer clock")
+    check(
+        0 < now <= frozen and (nanos is None or frozen == nanos // 10**9),
+        "footer clock",
+    )
     return rows, changed, now
 
 
@@ -164,6 +174,10 @@ def observe_credits(anchor, requests, witness):
     """
     check(0 < len(requests) <= 64, "read budget")
     verified = authenticate(anchor, witness)
+    return _credits(anchor, requests, witness, verified)
+
+
+def _credits(anchor, requests, witness, verified):
     deployment(anchor, verified[1])
     records = []
     for request in requests:
