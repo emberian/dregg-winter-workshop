@@ -24,15 +24,20 @@ read, seal, unseal = link["read"], link["seal"], link["unseal"]
 
 class Binding(unittest.TestCase):
     def setUp(self):
-        root = tempfile.TemporaryDirectory()
+        root = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(root.cleanup)
         self.buyer, self.state = (Path(root.name) / s for s in ("buyer", "operator"))
         self.leaf = bytes(range(32))
         self.held = self.state / self.leaf.hex()
         self.buyer.mkdir()
         self.held.mkdir(parents=True)
-        self.ticks = 3
-        self.job = b"\0" * 31 + b"\1"
+        self.grant(3)
+
+    def grant(self, ticks):
+        self.ticks = ticks
+        capacity = 5 if ticks == 4 else ticks
+        self.job = (link["digest"](b"bonsai/private-primary/v1" + self.leaf)
+                    if ticks == 4 else b"\0" * 31 + b"\1")
         self.pin = bytes(range(89))
         self.reservation = bytearray(4199)
         self.reservation[:11] = b"DRGHLD01\1\0\0"
@@ -41,7 +46,8 @@ class Binding(unittest.TestCase):
         self.reservation[115:123] = b"DRGASK01"
         self.reservation[123:155] = self.job
         self.reservation[-84:-52] = self.pin[57:]
-        self.reservation[-20:-16] = self.ticks.to_bytes(4, "little")
+        self.reservation[363:367] = capacity.to_bytes(4, "little")
+        self.reservation[-20:-16] = capacity.to_bytes(4, "little")
         for directory in (self.buyer, self.held):
             (directory / "activation.key").write_bytes(b"K" * 32)
             (directory / "reservation").write_bytes(self.reservation)
@@ -49,7 +55,7 @@ class Binding(unittest.TestCase):
         for path in (self.buyer / "claim.pin", self.held / "activation.pin"):
             path.write_bytes(b"F" * 32)
         (self.buyer / "operator.pin").write_bytes(self.pin)
-        self.hold = self.state / ("held-" + "1" * 31 + "2")
+        self.hold = self.state / ("held-" + link["base58"](self.job))
         self.hold.write_bytes(b"H" * 32)
         self.seat = self.state / "seat"
         self.seat.write_bytes(b"DRGSEAT1" + self.leaf + b"H" * 32 + b"\1")
@@ -93,6 +99,72 @@ class Binding(unittest.TestCase):
         a, b = self.exchange(), self.exchange()
         self.assertNotEqual(a, b)
         self.assertNotEqual(a[0], a[1])
+
+    def test_primary_and_suffix_budgets_are_distinct(self):
+        for ticks in (1, 2, 3, 4):
+            self.grant(ticks)
+            self.exchange()
+            for other in range(6):
+                if other != ticks:
+                    with self.subTest(ticks=ticks, other=other), self.assertRaises(ValueError):
+                        link["context"](self.buyer, self.leaf, other)
+
+    def test_primary_invitation_and_collateral_are_required(self):
+        self.grant(4)
+        for offset in (123, 363, -20):
+            # Mutate both sides identically. Equality across the two
+            # holders alone cannot establish the primary's contract.
+            wire = self.reservation.copy()
+            wire[offset] ^= 1
+            for directory in (self.buyer, self.held):
+                (directory / "reservation").write_bytes(wire)
+            with self.subTest(offset=offset):
+                self.exchange(False)
+
+    def test_buyer_launcher_preserves_primary_and_suffix_positions(self):
+        # Mirror the private_purchase argv. A primary omits both flags.
+        # A suffix has a new leaf and explicitly names the unpaid groups.
+        for ticks in (4, 3, 2, 1):
+            self.grant(ticks)
+            window = self.buyer / "credit"
+            window.write_bytes(self.leaf + b"\0")
+            port = self.buyer / f"port-{ticks}"
+            endpoint = self.state / f"remote-{ticks}"
+            args = [sys.executable, Path(__file__).with_name("compute-private-link"),
+                    "--host", "127.0.0.1", "--port", "0", "--port-file", port,
+                    "--pool5-window", window]
+            if ticks != 4:
+                args += ["--pool5-base", str(96 - 24 * ticks), "--pool5-ticks", str(ticks)]
+            env = dict(PATH=os.environ["PATH"], DREGG_COMPACT_ORDER="1",
+                       DREGG_TENDER_DIR_REMOTE=str(endpoint))
+            with self.subTest(ticks=ticks), socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(endpoint))
+                listener.listen(1)
+                listener.settimeout(3)
+                with subprocess.Popen(args, env=env) as proc:
+                    try:
+                        deadline = time.monotonic() + 3
+                        while not port.is_file():
+                            self.assertIsNone(proc.poll())
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(.01)
+                        with socket.create_connection(("127.0.0.1", int(port.read_text())),
+                                                      timeout=3) as buyer:
+                            remote, _ = listener.accept()
+                            with remote:
+                                _, _, observed, (request, reply) = accept(remote, self.state)
+                                self.assertEqual(observed, ticks)
+                                buyer.sendall(b"Q")
+                                buyer.shutdown(socket.SHUT_WR)
+                                self.assertEqual(unseal(remote, request, 0), b"Q")
+                                self.assertEqual(unseal(remote, request, 1), b"")
+                                remote.sendall(seal(reply, 0, b"A") + seal(reply, 1, b""))
+                                self.assertEqual(buyer.recv(1), b"A")
+                                self.assertEqual(buyer.recv(1), b"")
+                        self.assertEqual(proc.wait(timeout=3), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
 
     def test_mismatched_evidence(self):
         for path in (self.seat, self.hold, self.buyer / "operator.pin",
@@ -211,14 +283,18 @@ class Binding(unittest.TestCase):
             f"#!{sys.executable}\n"
             "import os, socket, sys\n"
             "with open(os.environ['STARTED'], 'ab') as f: f.write(b'*')\n"
-            "assert sys.argv[sys.argv.index('--pool5-base') + 1] == '24'\n"
+            "ticks = int(sys.argv[sys.argv.index('--pool5-ticks') + 1])\n"
+            "assert ticks == int(os.environ['EXPECTED_TICKS'])\n"
+            "if ticks == 4: assert '--pool5-base' not in sys.argv\n"
+            "else: assert sys.argv[sys.argv.index('--pool5-base') + 1] == '24'\n"
             "s = socket.socket(fileno=0)\n"
             "assert s.recv(1) == b'Q'\n"
             "s.sendall(b'A')\n"
             "assert s.recv(1) == b'K'\n")
         operator.chmod(0o700)
-        (self.held / "ticks").write_bytes(bytes([self.ticks]))
-        for mode in ("wrong-key", "stale-credit", "used", "fresh"):
+        for mode in ("wrong-key", "stale-credit", "used", "fresh", "primary"):
+            self.grant(4 if mode == "primary" else 3)
+            (self.held / "ticks").write_bytes(bytes([5 if mode == "primary" else 3]))
             used = journal / ("dpw1-" + self.leaf.hex())
             if mode == "used":
                 used.mkdir()
@@ -234,6 +310,7 @@ class Binding(unittest.TestCase):
             args = [sys.executable, Path(__file__).with_name("compute-private-link"),
                     "serve", endpoint, self.state, journal]
             env = dict(PATH=os.environ["PATH"], DPW_REAL_WORKER=str(operator),
+                       EXPECTED_TICKS=str(self.ticks),
                        STARTED=str(marker), DREGG_BONSAI_2B_GGUF="unused")
             with self.subTest(mode=mode), subprocess.Popen(
                     args, env=env, stderr=subprocess.PIPE) as proc:
@@ -250,7 +327,7 @@ class Binding(unittest.TestCase):
                                 connect(remote, self.buyer, self.leaf, self.ticks)
                         else:
                             tx, rx = connect(remote, self.buyer, self.leaf, self.ticks)
-                            if mode == "fresh":
+                            if mode in ("fresh", "primary"):
                                 remote.sendall(seal(tx, 0, b"Q"))
                                 remote.settimeout(5)
                                 self.assertEqual(unseal(remote, rx, 0), b"A")
@@ -259,8 +336,8 @@ class Binding(unittest.TestCase):
                                 self.assertEqual(unseal(remote, rx, 1), b"")
                                 self.assertEqual(proc.wait(timeout=5), 0)
                     stderr = proc.communicate(timeout=5)[1]
-                    if mode == "fresh":
-                        self.assertEqual(marker.read_bytes(), b"*")
+                    if mode in ("fresh", "primary"):
+                        self.assertEqual(marker.read_bytes(), b"**" if mode == "primary" else b"*")
                     else:
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertFalse(marker.exists())
