@@ -23,6 +23,10 @@ use panzk_passkey_wasm::pool5::{
 #[path = "../../tests/support/auction.rs"]
 mod fixture;
 
+#[allow(dead_code)]
+#[path = "operator_wallet.rs"]
+pub(crate) mod operator_wallet;
+
 // Shared examples remain buyer 42 unless their entry point explicitly opts in.
 static LOCAL_BUYER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
 
@@ -65,7 +69,10 @@ pub(crate) fn worker_prf() -> Result<[u8; 32], String> {
 
 pub(super) fn worker_descriptor(owner: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
     for id in [43, 45] {
-        let d = descriptor([id; 32])?;
+        let d = match operator_wallet::payee(id) {
+            Some(known) => known.clone(),
+            None => descriptor([id; 32])?,
+        };
         if d.owner_root == owner {
             return Ok(d);
         }
@@ -97,7 +104,7 @@ fn err(e: impl std::fmt::Debug) -> String {
     format!("local Pool5: {e:?}")
 }
 
-fn descriptor(id: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
+pub(super) fn descriptor(id: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
     Ok(DreggFiClientWallet::from_webauthn_prf(id, None)
         .map_err(err)?
         .descriptor())
@@ -156,7 +163,8 @@ fn buyer_quote(
         return Err("missing auction proceeds".into());
     };
     if (goods.note.asset_id, goods.note.amount) != (fixture::GOODS, 10)
-        || recovered(host, std::slice::from_ref(quote))? != dreggference_sdk::provider_market::workshop::EXPECTED_PROCEEDS
+        || recovered(host, std::slice::from_ref(quote))?
+            != dreggference_sdk::provider_market::workshop::EXPECTED_PROCEEDS
     {
         return Err("unexpected partial fill".into());
     }
@@ -203,7 +211,10 @@ pub(super) fn fund_change(
     terms: Pool5PayWordChannelTerms,
 ) -> Result<Escrow, String> {
     let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
-    let memo = funded.published_memos().last().ok_or("missing change memo")?;
+    let memo = funded
+        .published_memos()
+        .last()
+        .ok_or("missing change memo")?;
     let mut notes = wallet.scan_pool5_discovery_memos(&host.pool_scope(), &[memo]);
     if host.pool_scope() != funded.pool_scope()
         || recovered(&host, &notes)? != 130
@@ -488,6 +499,16 @@ impl Opening {
         k: u64,
         preimage: [u8; 32],
     ) -> Result<Claim, String> {
+        self.prove_with_wallet(terms, k, preimage, None)
+    }
+
+    pub(super) fn prove_with_wallet(
+        self,
+        terms: Pool5PayWordChannelTerms,
+        k: u64,
+        preimage: [u8; 32],
+        wallet: Option<&[u8; 32]>,
+    ) -> Result<Claim, String> {
         let reserved = reserve(&terms)?;
         if k > terms.max_ticks
             || self.worker.owner_root != terms.payee_owner_root
@@ -531,7 +552,10 @@ impl Opening {
         let (signer, mode) = if k == 0 {
             (buyer_prf()?, PAYWORD_SETTLE_MODE_REFUND)
         } else {
-            let worker = worker_prf()?;
+            let worker = match wallet {
+                Some(key) => *key,
+                None => worker_prf()?,
+            };
             if descriptor(worker)?.owner_root != self.worker.owner_root {
                 return Err("wrong local worker for this claim".into());
             }
