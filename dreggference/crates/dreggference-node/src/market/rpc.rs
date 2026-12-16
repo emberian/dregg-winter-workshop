@@ -55,8 +55,11 @@ fn next(rt: &Runtime, conn: &Connection, seconds: u64) -> super::Result<Call> {
     })
 }
 macro_rules! respond {
-    ($rt:expr,$tx:expr,$result:expr) => {{
-        let reply: Result<_, String> = $result;
+    ($rt:expr,$tx:expr,$result:expr) => {
+        respond!($rt, $tx, $result, String)
+    };
+    ($rt:expr,$tx:expr,$result:expr,$error:ty) => {{
+        let reply: Result<_, $error> = $result;
         let refused = reply.is_err();
         $rt.block_on(async {
             tokio::time::timeout(Duration::from_secs(10), $tx.send(reply)).await
@@ -99,7 +102,7 @@ async fn accept(endpoint: Endpoint, queue: std::sync::mpsc::SyncSender<(Connecti
                     std::sync::mpsc::TrySendError::Full(pair)
                     | std::sync::mpsc::TrySendError::Disconnected(pair) => pair,
                 };
-                let busy = Err("operator busy".to_string());
+                let busy = Err(wire::AdmissionError::Busy);
                 match request {
                     Call::Quote(m) => {
                         let _ = m.tx.send(busy).await;
@@ -162,7 +165,12 @@ fn dispatch(p: &mut Provider, rt: &Runtime, conn: &Connection, first: Call) -> s
                         .to_vec(),
                 )
             })();
-            respond!(rt, m.tx, reply.map_err(|_| "offer unavailable".into()));
+            respond!(
+                rt,
+                m.tx,
+                reply.map_err(|_| wire::AdmissionError::Declined),
+                wire::AdmissionError
+            );
             return Ok(false);
         }
         Call::Reserve(m) => {
@@ -173,7 +181,12 @@ fn dispatch(p: &mut Provider, rt: &Runtime, conn: &Connection, first: Call) -> s
                 }
                 Ok(directory::hold_reply(&r, &p.key, p.price, p.capacity, &mut p.holds)?.to_vec())
             })();
-            respond!(rt, m.tx, reply.map_err(|_| "reservation rejected".into()));
+            respond!(
+                rt,
+                m.tx,
+                reply.map_err(|_| wire::AdmissionError::Declined),
+                wire::AdmissionError
+            );
             return Ok(false);
         }
         Call::Identify(m) => m,
@@ -331,10 +344,22 @@ fn paid(
                 } else {
                     Err("wrong slot".into())
                 };
-                let bytes = match result {
+                let bytes = match result.and_then(|data| {
+                    if (1..=super::rpc_client::MAX_PROOF).contains(&data.len()) {
+                        Ok(data)
+                    } else {
+                        Err("proof outside transfer bounds".to_string())
+                    }
+                }) {
                     Ok(data) => data,
                     Err(e) => {
-                        let _ = rt.block_on(tx.send(Err("worker refused response".into())));
+                        let _ = rt.block_on(async {
+                            tokio::time::timeout(
+                                Duration::from_secs(10),
+                                tx.send(Err("worker refused response".into())),
+                            )
+                            .await
+                        });
                         return Err(e.into());
                     }
                 };
@@ -396,14 +421,59 @@ fn paid(
                 respond!(rt, m.tx, accepted);
             }
             Call::Finish(m) => {
-                if worker.voucher().tick == 0 {
-                    return Err("no service acknowledged".into());
-                }
-                holds.finish(r)?;
-                let _ = rt.block_on(m.tx.send(Ok(())));
+                let closed = if worker.voucher().tick == 0 {
+                    Err("no service acknowledged".to_string())
+                } else {
+                    holds.finish(r)
+                };
+                // A durable close counts even if the buyer misses its ACK.
+                // A refusal is a reply, never a silently dropped sender.
+                let reply = closed
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|_| "finish refused".to_string());
+                let _ = rt.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), m.tx.send(reply)).await
+                });
+                closed?;
                 return Ok(true);
             }
             _ => return Err("request outside active service".into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use irpc::Client;
+
+    #[test]
+    fn busy_operator_refuses_bids_without_queuing_work() {
+        peer::runtime().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let addr = "127.0.0.1:0".parse().unwrap();
+                let server = peer::bind(addr, None, ALPN).await.unwrap();
+                let route = peer::descriptor(&server).unwrap();
+                let client = peer::bind(addr, None, ALPN).await.unwrap();
+                // Keep the receiver alive but occupied, as during proving.
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let listener = tokio::spawn(accept(server.clone(), tx));
+                let conn = peer::connect(&client, &route, ALPN).await.unwrap();
+                let rpc = Client::<MarketProtocol>::boxed(conn.clone());
+                let refusal = rpc.rpc(wire::Quote { request: vec![] }).await.unwrap();
+                assert_eq!(refusal.unwrap_err(), wire::AdmissionError::Busy);
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                conn.close(0u32.into(), b"done");
+                listener.abort();
+                client.close().await;
+                server.close().await;
+            })
+            .await
+            .expect("a busy operator must answer independent discovery promptly");
+        });
     }
 }

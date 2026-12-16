@@ -185,6 +185,37 @@ impl<'a> PaidClient<'a> {
         )
     }
 
+    /// Verify a completed result without repairing admission, publishing
+    /// a live heartbeat or handing out a payment-capable client.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_recorded_tokens<A: CallAuthenticator, F: FloorChecker>(
+        model: &'a super::super::PaidVerifier<'a>,
+        prompt: &[u32],
+        temp: u32,
+        lease: &LiveLease,
+        outbox: &Path,
+        custody: &Word,
+        policy: &mut InferencePolicy<'_, A, F>,
+        bytes: &[u8],
+        pin: Word,
+        steps: u32,
+    ) -> Result<Vec<u32>, String> {
+        check_model(&model.0)?;
+        let (client, _) = Self::replay_recorded_inner(
+            &model.0,
+            prompt,
+            temp,
+            lease,
+            outbox,
+            custody,
+            policy,
+            bytes,
+            pin,
+            Some(steps),
+        )?;
+        Ok(client.tokens().to_vec())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resume_recorded_inner<A: CallAuthenticator, F: FloorChecker>(
         model: &'a StapledReplayModel<'a>,
@@ -196,6 +227,26 @@ impl<'a> PaidClient<'a> {
         policy: &mut InferencePolicy<'_, A, F>,
         bytes: &[u8],
         pin: Word,
+    ) -> Result<(Self, ControllerHistory), String> {
+        let (mut client, history) = Self::replay_recorded_inner(
+            model, prompt, temp, lease, outbox, custody, policy, bytes, pin, None,
+        )?;
+        client.start_resumed(outbox, lease, policy.portal.current_era());
+        Ok((client, history))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn replay_recorded_inner<A: CallAuthenticator, F: FloorChecker>(
+        model: &'a StapledReplayModel<'a>,
+        prompt: &[u32],
+        temp: u32,
+        lease: &LiveLease,
+        outbox: &Path,
+        custody: &Word,
+        policy: &mut InferencePolicy<'_, A, F>,
+        bytes: &[u8],
+        pin: Word,
+        completed_steps: Option<u32>,
     ) -> Result<(Self, ControllerHistory), String> {
         let (frontier, controller) = unpack(custody, bytes, pin)?;
         // A valid controller envelope may still have the wrong local payer
@@ -231,6 +282,11 @@ impl<'a> PaidClient<'a> {
             let frontier =
                 ClientFrontier::restore(frontier, sha256(&[frontier]), custody, lease, policy)?;
             frontier.matches_history(&history)?;
+            if completed_steps.is_some_and(|steps| {
+                steps == 0 || frontier.pending.is_some() || frontier.acknowledged != steps
+            }) {
+                return Err("purchase has no completely acknowledged result".into());
+            }
             let mut client = Self::resume_inner(
                 model, prompt, temp, lease, outbox, custody, policy, frontier, true,
             )?;
@@ -248,7 +304,11 @@ impl<'a> PaidClient<'a> {
                 .map_err(|e| e.to_string())?;
             // Only after every independent check succeeds may the pinned
             // transition replace the previous buyer checkpoint.
-            if let Some(pending) = &client.pending {
+            if let Some(steps) = completed_steps {
+                if client.awaiting_ack() || client.tokens().len() != steps as usize {
+                    return Err("purchase has no completely acknowledged result".into());
+                }
+            } else if let Some(pending) = &client.pending {
                 client
                     .meter
                     .restore_admission(pending.offer, pending.call.nonce())
@@ -256,7 +316,7 @@ impl<'a> PaidClient<'a> {
             }
             Ok((client, history))
         })();
-        if result.is_err() {
+        if result.is_err() || completed_steps.is_some() {
             *policy.portal = portal;
             policy.lair.soons = soons;
         }

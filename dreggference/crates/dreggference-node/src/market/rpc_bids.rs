@@ -2,7 +2,7 @@
 //! over one ephemeral endpoint per local route. Directory order is retained
 //! across refusals, timeouts and differing response times.
 use dreggference_node::paid_service::{
-    market_rpc::{MarketProtocol, Quote, Reserve, ALPN},
+    market_rpc::{AdmissionError, MarketProtocol, Quote, Reserve, ALPN},
     peer,
 };
 use dreggference_sdk::provider_market::{
@@ -23,6 +23,9 @@ use tokio::{
 
 const BID_WINDOW: Duration = Duration::from_secs(5);
 const RESERVATION_WINDOW: Duration = Duration::from_secs(5);
+// A zero-capacity handoff can miss the instant the service thread returns
+// to recv(). Allow two short retries without queueing behind generation.
+const BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(40)];
 
 fn route(path: &Path) -> Result<(&str, SocketAddr), String> {
     let address = path.to_str().ok_or("invalid provider address")?;
@@ -36,16 +39,24 @@ fn route(path: &Path) -> Result<(&str, SocketAddr), String> {
 }
 
 async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<SignedOffer> {
-    let conn = peer::connect(&endpoint, &remote, ALPN).await.ok()?;
-    let client = Client::<MarketProtocol>::boxed(conn.clone());
-    let reply = client
-        .rpc(Quote {
-            request: request.to_bytes().to_vec(),
-        })
-        .await;
-    conn.close(0u32.into(), b"quote");
-    // The shared ranking pass checks signature, tender, payout and budget.
-    SignedOffer::from_bytes(&reply.ok()?.ok()?).ok()
+    let bytes = request.to_bytes();
+    for pause in BACKOFF.into_iter().map(Some).chain([None]) {
+        let conn = peer::connect(&endpoint, &remote, ALPN).await.ok()?;
+        let client = Client::<MarketProtocol>::boxed(conn.clone());
+        let reply = client
+            .rpc(Quote {
+                request: bytes.to_vec(),
+            })
+            .await;
+        conn.close(0u32.into(), b"quote");
+        match reply.ok()? {
+            // The shared ranking pass checks signature, tender, payout and budget.
+            Ok(raw) => return SignedOffer::from_bytes(&raw).ok(),
+            Err(AdmissionError::Declined) => return None,
+            Err(AdmissionError::Busy) => tokio::time::sleep(pause?).await,
+        }
+    }
+    None
 }
 
 pub(super) fn bids(
@@ -103,8 +114,10 @@ enum Attempt {
 }
 
 async fn reserve_once(endpoint: &Endpoint, remote: &str, bytes: &[u8]) -> Attempt {
-    let Ok(conn) = peer::connect(endpoint, remote, ALPN).await else {
-        return Attempt::Interrupted;
+    let conn = match peer::connect(endpoint, remote, ALPN).await {
+        Ok(conn) => conn,
+        Err(e) if e == peer::INTERRUPTED => return Attempt::Interrupted,
+        Err(e) => return Attempt::Complete(Err(e)),
     };
     let client = Client::<MarketProtocol>::boxed(conn.clone());
     let response = client
@@ -118,7 +131,10 @@ async fn reserve_once(endpoint: &Endpoint, remote: &str, bytes: &[u8]) -> Attemp
             data.try_into()
                 .map_err(|_| "wrong acceptance length".into()),
         ),
-        Ok(Err(_)) => Attempt::Complete(Err("operator declined reservation".into())),
+        Ok(Err(AdmissionError::Busy)) => Attempt::Interrupted,
+        Ok(Err(AdmissionError::Declined)) => {
+            Attempt::Complete(Err("operator declined reservation".into()))
+        }
         Err(error) => {
             use irpc::rpc::ErrorCode;
             let interrupted = matches!(
@@ -148,12 +164,15 @@ pub(super) fn reserve(socket: &Path, r: &ReservationRequest) -> Result<Acceptanc
         let mut reply = Err("operator reservation interrupted".into());
         // The exact same authenticated reservation may recover a lost reply.
         // Never reissue after a refusal, malformed response or bad signature.
-        for _ in 0..3 {
+        for pause in BACKOFF.into_iter().map(Some).chain([None]) {
             if let Ok(Attempt::Complete(outcome)) =
                 timeout(RESERVATION_WINDOW, reserve_once(&endpoint, remote, &bytes)).await
             {
                 reply = outcome;
                 break;
+            }
+            if let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
             }
         }
         endpoint.close().await;
@@ -186,7 +205,9 @@ mod tests {
                     let ep = peer::bind(local, None, ALPN).await.unwrap();
                     send.send(peer::descriptor(&ep).unwrap()).unwrap();
                     let mut original = None;
-                    for index in 0..3 {
+                    let mut offer_request = None;
+                    let mut hold_request = None;
+                    for index in 0..6 {
                         let conn = ep.accept().await.unwrap().await.unwrap();
                         let request = irpc::rpc::read_request::<MarketProtocol>(&conn)
                             .await
@@ -194,23 +215,42 @@ mod tests {
                             .unwrap();
                         match request {
                             MarketMessage::Quote(msg) => {
-                                assert_eq!(index, 0);
+                                if index == 0 {
+                                    offer_request = Some(msg.inner.request.clone());
+                                    msg.tx.send(Err(AdmissionError::Busy)).await.unwrap();
+                                    conn.closed().await;
+                                    continue;
+                                }
+                                assert_eq!(index, 1);
+                                assert_eq!(offer_request.take().unwrap(), msg.inner.request);
                                 let tender = Request::from_bytes(&msg.inner.request).unwrap();
                                 let reply =
                                     directory::bid_reply(tender, &key, 2, 4, &holds).unwrap();
                                 msg.tx.send(Ok(reply.to_bytes().to_vec())).await.unwrap();
                             }
                             MarketMessage::Reserve(msg) => {
+                                if index == 2 {
+                                    hold_request = Some(msg.inner.reservation.clone());
+                                    msg.tx.send(Err(AdmissionError::Busy)).await.unwrap();
+                                    conn.closed().await;
+                                    continue;
+                                }
+                                assert_eq!(hold_request.as_ref().unwrap(), &msg.inner.reservation);
+                                if index == 5 {
+                                    msg.tx.send(Err(AdmissionError::Declined)).await.unwrap();
+                                    conn.closed().await;
+                                    break;
+                                }
                                 let r =
                                     ReservationRequest::from_bytes(&msg.inner.reservation).unwrap();
                                 let sig =
                                     directory::hold_reply(&r, &key, 2, 4, &mut holds).unwrap();
-                                if index == 1 {
+                                if index == 3 {
                                     original = Some((msg.inner.reservation, sig));
                                     conn.close(0u32.into(), b"response lost");
                                     continue;
                                 }
-                                assert_eq!(index, 2);
+                                assert_eq!(index, 4);
                                 assert_eq!(original.take().unwrap(), (msg.inner.reservation, sig));
                                 msg.tx.send(Ok(sig.to_vec())).await.unwrap();
                             }
@@ -272,6 +312,10 @@ mod tests {
         )?;
         let sig = directory::reserve(&path, &r)?;
         plan.verify_reservations(&[r.reservation()], &[sig], 20)?;
+        assert_eq!(
+            directory::reserve(&path, &r).unwrap_err(),
+            "operator declined reservation"
+        );
         listener.join().unwrap();
         Ok(())
     }

@@ -6,7 +6,7 @@ use irpc::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const ALPN: &[u8] = b"/dreggference/market/1";
+pub const ALPN: &[u8] = b"/dreggference/market/2";
 pub const PROOF_CHUNK_BYTES: usize = 128 * 1024;
 
 /// Send nonempty chunks, then exactly one End with the full proof length and
@@ -27,6 +27,14 @@ pub fn check_chunk(chunk: &[u8]) -> Result<(), String> {
         return Err("invalid proof chunk length".into());
     }
     Ok(())
+}
+
+/// Busy means the dispatcher never took the request. A signed decision,
+/// a malformed request and an unavailable funded slot are not transport races.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdmissionError {
+    Busy,
+    Declined,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -138,9 +146,9 @@ private_debug!(
 #[rpc_requests(message = MarketMessage)]
 #[derive(Serialize, Deserialize, Debug)]
 pub enum MarketProtocol {
-    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, AdmissionError>>)]
     Quote(Quote),
-    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, AdmissionError>>)]
     Reserve(Reserve),
     #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
     Identify(Identify),

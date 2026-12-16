@@ -362,6 +362,26 @@ mod tests {
         // Authenticate and replay a real pending call, then fail at the
         // payer journal. Retry without constructing another policy instance.
         let bank = admit(22);
+        // Inspecting a result at the exact admission crash boundary must
+        // not install the pending nonce in the payer journal.
+        let err = PaidClient::replay_recorded_inner(
+            &model,
+            &prompt,
+            65536,
+            &bank,
+            &journal,
+            &custody,
+            &mut policy,
+            &pending,
+            pin,
+            Some(1),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(err, "purchase has no completely acknowledged result");
+        assert_eq!(policy.portal.current_era(), 20);
+        assert!(policy.portal.async_powercall(1).is_none());
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
         assert!(PaidClient::resume_recorded_inner(
             &model,
             &[4, 3],

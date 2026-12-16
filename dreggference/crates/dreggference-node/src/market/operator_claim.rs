@@ -120,7 +120,8 @@ pub(super) fn export(args: &[String]) -> Result<()> {
         return Err("wrong operator, leaf or payment tick".into());
     }
     let request = r.plan.request;
-    let meter = WorkerMeter::open(
+    let journal = job.join("worker");
+    let mut meter = WorkerMeter::open(
         request.scope,
         leaf,
         request.asset,
@@ -129,13 +130,17 @@ pub(super) fn export(args: &[String]) -> Result<()> {
         t,
         secret,
         salt,
-        WorkerJournal::Resume(&job.join("worker")),
+        WorkerJournal::Resume(&journal),
     )
     .map_err(|e| e.to_string())?;
-    let frame = meter.paid_frame().ok_or("worker holds no payment")?;
-    if frame.tick != expected {
-        return Err("retained tick differs from worker journal".into());
-    }
+    let frame = super::frontier::recover_for_export(
+        &journal,
+        &mut meter,
+        t.payee_owner_root,
+        t.unit_price,
+        expected,
+    )?;
+    drop(meter);
     let envelope = Zeroizing::new(encode(&key, leaf, sha256(&[body]), &frame)?);
     std::io::stdout().lock().write_all(&envelope)?;
     Ok(())

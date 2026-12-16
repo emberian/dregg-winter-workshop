@@ -25,7 +25,10 @@ use tokio::runtime::Runtime;
 
 const CONTROL: Duration = Duration::from_secs(30);
 const GENERATE: Duration = Duration::from_secs(30 * 60);
-const MAX_PROOF: usize = 64 << 20;
+pub(super) const MAX_PROOF: usize = 64 << 20;
+// Limit per-message work as well as bytes. Allow variable chunk sizes
+// and modest fragmentation beyond the canonical server's 512 chunks.
+const MAX_PARTS: usize = 2 * MAX_PROOF.div_ceil(rpc::PROOF_CHUNK_BYTES);
 
 /// A remote refusal is terminal even if the peer immediately disconnects.
 /// Never treat an untrusted message string as a reconnect instruction.
@@ -207,14 +210,20 @@ async fn receive_proof(
     mut rx: mpsc::Receiver<Result<ProofPart, String>>,
 ) -> Result<Vec<u8>, Failure> {
     let mut bytes = Vec::new();
+    let mut parts = 0;
     while let Some(part) = rx.recv().await.map_err(irpc::Error::from)? {
         match part.map_err(|_| Failure::Refused)? {
             ProofPart::Chunk(chunk) => {
                 rpc::check_chunk(&chunk).map_err(|_| Failure::Invalid)?;
-                if chunk.len() > MAX_PROOF - bytes.len() {
+                parts += 1;
+                if parts > MAX_PARTS || chunk.len() > MAX_PROOF - bytes.len() {
                     return Err(Failure::Invalid);
                 }
-                bytes.extend_from_slice(&chunk);
+                if bytes.is_empty() {
+                    bytes = chunk;
+                } else {
+                    bytes.extend_from_slice(&chunk);
+                }
             }
             ProofPart::End { len, digest } => {
                 if bytes.is_empty()
@@ -244,6 +253,28 @@ mod tests {
         }
         drop(tx);
         receive_proof(rx).await
+    }
+
+    #[test]
+    fn excess_fragments_stop_without_waiting_for_eof() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (tx, rx) = mpsc::channel(2);
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(receive_proof(rx), async {
+                        for _ in 0..=MAX_PARTS {
+                            tx.send(Ok(ProofPart::Chunk(vec![1]))).await.unwrap();
+                        }
+                    })
+                })
+                .await
+                .expect("a peer keeping the stream open cannot extend a rejected response");
+                assert_eq!(result, Err(Failure::Invalid));
+                drop(tx);
+            });
     }
 
     #[test]

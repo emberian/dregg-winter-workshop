@@ -91,10 +91,21 @@ pub(super) fn backup(args: &[String], scope: [u8; 32], operator: [u8; 32]) -> Re
         plain.extend_from_slice(&u32::try_from(body.len())?.to_le_bytes());
         plain.extend_from_slice(&body);
     }
+    // Publication may have completed just before the caller lost its
+    // acknowledgement. Reconfirm all three durable stores without rewriting
+    // them, and refuse a different generation or even a misrouted piece.
+    if !pending.try_exists()? && paths[0].try_exists()? {
+        confirm_published(&paths, &scope, &plain)?;
+        if context()? != scope {
+            return Err("buyer head changed during reconfirmation".into());
+        }
+        return Ok(());
+    }
     // Retain the randomized generation privately before touching any store.
-    // A retry must publish exactly the same authenticated pieces, including
-    // when only the first store was reachable on the original attempt.
-    let stage = if pending.try_exists()? {
+    // Only reopened bytes need decryption. A fresh seal was constructed
+    // directly from the exact controller snapshot above.
+    let retry = pending.try_exists()?;
+    let stage = if retry {
         private_file(&pending)?;
         read(&pending, 64 + 3 * MAX_SHARD)?
     } else {
@@ -105,7 +116,7 @@ pub(super) fn backup(args: &[String], scope: [u8; 32], operator: [u8; 32]) -> Re
         }
         let key = Zeroizing::new(draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?);
         let (digest, pieces) = seal(&key, &scope, &plain)?;
-        let mut stage = Zeroizing::new(Vec::new());
+        let mut stage = Zeroizing::new(Vec::with_capacity(64 + 3 * pieces[0].len()));
         stage.extend_from_slice(&key[..]);
         stage.extend_from_slice(&digest);
         for piece in pieces {
@@ -121,17 +132,9 @@ pub(super) fn backup(args: &[String], scope: [u8; 32], operator: [u8; 32]) -> Re
         return Err("invalid pending archive".into());
     }
     let piece_size = parts.len() / 3;
-    let pieces = parts.chunks_exact(piece_size).collect::<Vec<_>>();
-    for (i, j) in [(0, 1), (1, 2)] {
-        let recovered = open(
-            rescue[..32].try_into()?,
-            &scope,
-            rescue[32..].try_into()?,
-            &[pieces[i], pieces[j]],
-        )?;
-        if recovered.as_slice() != plain.as_slice() {
-            return Err("pending archive is for another snapshot".into());
-        }
+    let pieces: [&[u8]; 3] = std::array::from_fn(|i| &parts[i * piece_size..(i + 1) * piece_size]);
+    if retry {
+        verify_generation(rescue, &scope, &plain, pieces)?;
     }
     for (part, dest) in pieces.iter().zip(&paths[1..]) {
         if dest.try_exists()? {
@@ -171,6 +174,47 @@ pub(super) fn backup(args: &[String], scope: [u8; 32], operator: [u8; 32]) -> Re
     );
     Ok(())
 }
+fn confirm_published(paths: &[PathBuf; 4], scope: &[u8; 32], plain: &[u8]) -> Result<()> {
+    private_file(&paths[0])?;
+    let rescue = read(&paths[0], 64)?;
+    let [a, b, c] = [
+        read(&paths[1], MAX_SHARD)?,
+        read(&paths[2], MAX_SHARD)?,
+        read(&paths[3], MAX_SHARD)?,
+    ];
+    verify_generation(&rescue, scope, plain, [&a, &b, &c])
+}
+
+fn verify_generation(
+    rescue: &[u8],
+    scope: &[u8; 32],
+    plain: &[u8],
+    pieces: [&[u8]; 3],
+) -> Result<()> {
+    if rescue.len() != 64
+        || pieces
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.first() != Some(&(i as u8)))
+    {
+        return Err("invalid archive generation".into());
+    }
+    // A restore needs any two pieces. Confirming the backup promises
+    // three usable stores, so authenticate both overlapping pairs.
+    for pair in pieces.windows(2) {
+        let recovered = open(
+            rescue[..32].try_into()?,
+            scope,
+            rescue[32..].try_into()?,
+            pair,
+        )?;
+        if recovered.as_slice() != plain {
+            return Err("archive is for another snapshot".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn restore(args: &[String]) -> Result<tempfile::TempDir> {
     let [_, _, key, a, b] = args else {
         return Err("usage: --recover-archive MODEL RESCUE_KEY SHARD_A SHARD_B".into());
@@ -219,4 +263,33 @@ fn private_file(path: &Path) -> Result<()> {
         return Err("expected a private rescue key file".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_backup_retry_requires_every_original_piece() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let files = ["rescue", "a", "b", "c"].map(|name| d.path().join(name));
+        let key = [5; 32];
+        let scope = [2; 32];
+        let plain = b"completed controller checkpoint";
+        let (digest, pieces) = seal(&key, &scope, plain)?;
+        publish(&files[0], &[key, digest].concat())?;
+        for (p, bytes) in files[1..].iter().zip(&pieces) {
+            publish(p, bytes)?;
+        }
+        confirm_published(&files, &scope, plain)?;
+        assert!(confirm_published(&files, &scope, b"different snapshot").is_err());
+        assert!(confirm_published(&files, &[7; 32], plain).is_err());
+        std::fs::write(&files[3], &pieces[0])?;
+        assert!(confirm_published(&files, &scope, plain).is_err());
+        let (_, other) = seal(&key, &scope, plain)?;
+        std::fs::write(&files[3], &other[2])?;
+        assert!(confirm_published(&files, &scope, plain).is_err());
+        assert_eq!(std::fs::read(&files[3])?, other[2]);
+        Ok(())
+    }
 }
