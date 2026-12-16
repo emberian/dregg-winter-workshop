@@ -8,11 +8,11 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1] / "panzk/lean"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--compiler", action="store_true", help="also check the full proof compiler and closed cuts")
+parser.add_argument("--compiler", action="store_true", help="also check closed cuts and compile the upgrade exports")
 args = parser.parse_args()
 MODULES = ["SpineCert", "SlabDsl", "Flat", "SlabEmit", "SlabWitness"]
 if args.compiler:
-    MODULES += ["ProofCompiler", "SpineCut", "SharedCert"]
+    MODULES += ["ProofCompiler", "SpineCut", "SharedCert", "LeanExport"]
 with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
     # Lean resolves an entire namespace at once. Only shadow the local modules.
     cache = ROOT / ".lake/build/lib/lean/PanZk"
@@ -39,3 +39,5 @@ with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
     if args.compiler:
         lean("tests/SpineCut.lean")
         lean("tests/SharedCert.lean")
+        lean("-o", Path(tmp) / "ZkLeanUpgradeEmit.olean", "ZkLeanUpgradeEmit.lean")
+        lean("tests/SpineReuse.lean")
