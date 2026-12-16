@@ -12,7 +12,16 @@ pub(super) fn cursor(mode: &str, tick: u8, terms: Terms) -> u8 {
     }
 }
 
+pub(super) fn request_tag() -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match env::var("DREGG_BUYER_TAG") {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Ok(tag) if tag.len() == 64 && tag.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(Some(tag)),
+        _ => Err("invalid private request commitment".into()),
+    }
+}
+
 pub(super) struct Prefix {
+    pub tag: Option<String>,
     pub scope: [u8; 32],
     pub leaf: [u8; 32],
     pub authority: [u8; 72],
@@ -70,6 +79,7 @@ fn prefix(market: &LocalMarket) -> Result<Prefix, Box<dyn std::error::Error>> {
         }
     }
     Ok(Prefix {
+        tag: request_tag()?,
         scope: o.scope,
         leaf,
         authority,

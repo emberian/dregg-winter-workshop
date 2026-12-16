@@ -41,8 +41,10 @@ Discovery from a trusted directory
   for the browser. Set DREGG_OPERATOR_PIN to one quoted operator key hash
   to restrict subsequent discovery or purchase to that operator.
 
-Encrypted local buyer (private workshop, fixed Bonsai continuation)
-  buy-encrypted ORDER
+Encrypted local buyer (private workshop, one Bonsai continuation)
+  buy-encrypted ORDER [--prompt FILE | --ids FILE]
+  Supply local UTF-8 text or exact JSON token IDs. Omit on replay.
+  Without input a new order uses the workshop sample.
   A private order directory identifies one purchase. Repeat the same command
   to finish settlement or replay the result. The node owns the local ledger
   inside ORDER. Set DREGG_BONSAI_2B_GGUF, PRIVATE_SKETCH_DIR,

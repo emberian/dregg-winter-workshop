@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Exercise the normal customer CLI. Linux PID descriptors for one injected loss.
+set -euo pipefail
+umask 077
+[[ $# == 2 && $2 =~ ^(one|text|unicode)$ ]] || { echo 'usage: check-prompt-order NEW_DIR one|text|unicode' >&2; exit 2; }
+mkdir -m700 "$1"
+d=$(cd "$1" && pwd -P)
+order=$d/order
+flag=--prompt
+case "$2" in
+  one) flag=--ids; printf '[760]' >"$d/input";;
+  text) printf 'What is the capital of Italy?' >"$d/input";;
+  unicode) printf 'Café ☕\n東京' >"$d/input";;
+esac
+client=(python3 scripts/buy-confidential)
+reject(){
+    local rc=0
+    "$@" >"$d/refused" 2>>"$d/negative.log" || rc=$?
+    [[ $rc == 1 && ! -s $d/refused ]]
+}
+if [[ $2 != unicode ]]; then
+    export DPW_REAL_WORKER=$DPW_LIVE_WORKER_BIN DPW_LIVE_WORKER_BIN="$PWD/scripts/compute-break-worker"
+    export DPW_BREAK_AFTER=53 DPW_BREAK_MARKER=$d/lost
+fi
+"${client[@]}" buy-local "$order" "$flag" "$d/input" >"$d/receipt" 2>"$d/log"
+cp "$order/market/market-head" "$d/head"
+if [[ $2 != unicode ]]; then
+    grep -q 'worker disconnected after 53 verified projections' "$d/log"
+    grep -q 'verified_receipts: 48,' "$d/log"
+else
+    grep -q 'verified_receipts: 96,' "$d/log"
+fi
+pin=$(python3 - "$d" "$2" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+d=Path(sys.argv[1])
+r=json.loads((d/'receipt').read_bytes())
+assert r['worker_quote']==([[43,8]] if sys.argv[2]=='unicode' else [[43,4],[45,4]])
+data=Path(r['result']).read_bytes()
+assert len(data)==144 and hashlib.sha256(data).hexdigest()==r['result_sha256']
+if sys.argv[2]=='one':
+    assert r['tokens']==[11,279] and len((d/'order/request.bin').read_bytes())==44
+(d/'answer').write_bytes(data)
+(d/'damaged').write_bytes(data[:-1]+bytes([data[-1]^1]))
+print(r['result_sha256'])
+PY
+)
+mv "$d/input" "$d/retained"
+"${client[@]}" buy-local "$order" >"$d/again" 2>"$d/replay.log"
+cmp "$d/receipt" "$d/again"
+if grep -q 'worker ready' "$d/replay.log"; then exit 1; fi
+printf '[761]' >"$d/different"
+reject "${client[@]}" buy-local "$order" --ids "$d/different"
+# Test a changed salt against the durable state on a private copy.
+# Reject it before any attempt to settle the existing lease.
+mkdir -m700 "$d/swap"
+cp -R "$order/initial" "$d/swap/"
+python3 - "$order/request.bin" "$d/swap/request.bin" <<'PY'
+import pathlib,sys
+b=bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+b[8] ^= 1
+pathlib.Path(sys.argv[2]).write_bytes(b)
+PY
+reject "${client[@]}" buy-local "$d/swap"
+grep -q 'lease belongs to another private request' "$d/negative.log"
+[[ ! -e $d/swap/market ]]
+cmp "$d/head" "$order/market/market-head"
+# No ledger, worker, controller or wallet paths in the verifier environment.
+offline=(env -i PATH="$PATH" CONFIDENTIAL_BUYER="$CONFIDENTIAL_BUYER"
+         DREGG_BONSAI_2B_GGUF="$DREGG_BONSAI_2B_GGUF" RAYON_NUM_THREADS=2
+         "${client[@]}" verify-local)
+"${offline[@]}" "$d/answer" --pin "$pin" "$flag" "$d/retained" >"$d/verified"
+python3 - "$d" <<'PY'
+import json,sys
+from pathlib import Path
+d=Path(sys.argv[1])
+r,v=[json.loads((d/n).read_bytes()) for n in ('receipt','verified')]
+assert v=={key:r[key] for key in ('tokens','bytes','text')}
+PY
+reject "${offline[@]}" "$d/answer" --pin "$pin" --ids "$d/different"
+reject "${offline[@]}" "$d/damaged" --pin "$pin" "$flag" "$d/retained"
+reject "${offline[@]}" "$d/answer" --pin "$(printf '%064d' 1)" "$flag" "$d/retained"
+cat "$d/verified"

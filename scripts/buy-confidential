@@ -245,8 +245,18 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     actions = cli.add_subparsers(dest="action", required=True)
     local = actions.add_parser("buy-local", allow_abbrev=False,
-        help="One fixed encrypted Bonsai continuation with local fixture settlement and worker recovery")
+        help="One encrypted Bonsai continuation with local fixture settlement and worker recovery")
     local.add_argument("directory", type=Path, help="Private order path. Reuse it for recovery.")
+    source = local.add_mutually_exclusive_group()
+    source.add_argument("--prompt", type=Path, help="Local UTF-8 text, 1-256 tokens. Omit to replay.")
+    source.add_argument("--ids", type=Path, help="Local JSON array of 1-256 exact token IDs")
+    offline = actions.add_parser("verify-local", allow_abbrev=False,
+        help="Replay one local result with the original input and a separately retained SHA-256")
+    offline.add_argument("result", type=Path)
+    offline.add_argument("--pin", required=True, help="result_sha256 from the original purchase")
+    source = offline.add_mutually_exclusive_group(required=True)
+    source.add_argument("--prompt", type=Path)
+    source.add_argument("--ids", type=Path)
     for name, help_text in [
         ("prepare", "Validate the model and prompt and prepare private sketches offline"),
         ("buy", "Buy encrypted tokens at four Devnet lamports each plus fees and any rent"),
@@ -311,9 +321,20 @@ async def next_lease(args, directory, first, offset, count):
 
 
 def run(args):
+    if args.action == "verify-local":
+        cmd = [BUYER, "verify-result", (args.prompt or args.ids).absolute(),
+               args.result.absolute(), args.pin]
+        if args.ids is not None:
+            cmd.append("--ids")
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
+        return
     if args.action == "buy-local":
-        subprocess.run([os.environ.get("MARKET_NODE", "market-node"), "buy-encrypted",
-                        args.directory.absolute()], check=True, stdin=subprocess.DEVNULL)
+        cmd = [os.environ.get("MARKET_NODE", "market-node"), "buy-encrypted", args.directory.absolute()]
+        if args.prompt is not None:
+            cmd += ["--prompt", args.prompt.absolute()]
+        if args.ids is not None:
+            cmd += ["--ids", args.ids.absolute()]
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
         return
     directory = args.directory.absolute() if args.action != "prepare" else None
     if args.action not in ("prepare", "buy"):

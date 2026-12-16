@@ -70,7 +70,11 @@ impl Tender {
                 &prefix.leaf,
                 &prefix.authority,
                 &sha256(&[&prefix.authorized]),
-                b"760,6511,314,9338,369/11751",
+                prefix
+                    .tag
+                    .as_deref()
+                    .unwrap_or("760,6511,314,9338,369/11751")
+                    .as_bytes(),
             ]),
             model_plan: REGISTERED,
             policy: sha256(&[policy.as_bytes()]),

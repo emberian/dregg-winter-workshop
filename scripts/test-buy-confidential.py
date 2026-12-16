@@ -35,6 +35,18 @@ class Controller(unittest.TestCase):
                 check=True, stdin=client["subprocess"].DEVNULL)
             network.assert_not_called()
 
+    def test_offline_result_uses_original_prompt_and_external_pin(self):
+        pin = "33" * 32
+        args = client["parser"]().parse_args(
+            ["verify-local", "result", "--pin", pin, "--ids", "tokens"])
+        with patch("subprocess.run") as run, patch("socket.create_connection") as network:
+            client["run"](args)
+            run.assert_called_once_with(
+                [client["BUYER"], "verify-result", Path("tokens").absolute(),
+                 Path("result").absolute(), pin, "--ids"],
+                check=True, stdin=client["subprocess"].DEVNULL)
+            network.assert_not_called()
+
     def test_untrusted_offer_cannot_change_pins_or_terms(self):
         raw = json.dumps(offer).encode()
         self.assertEqual(check(raw, offer["worker_owner"], 559), offer)

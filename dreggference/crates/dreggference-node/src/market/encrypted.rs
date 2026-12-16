@@ -1,12 +1,14 @@
 //! Durable one-token local purchase. The order directory is the idempotency
 //! key. Helpers may fail after publishing a checkpoint, so recover from the
 //! checkpoint and ordered ledger, never from stderr or a process ID.
-use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
+#[path = "private_prompt.rs"]
+mod prompt;
+use dreggference_sdk::dreggfi_router::{draw_os_bytes, local_market::LocalMarket};
 use std::{
     env,
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -23,7 +25,8 @@ fn exact<const N: usize>(path: &Path) -> Result<[u8; N]> {
 }
 fn private(path: &Path) -> Result<()> {
     let m = path.symlink_metadata()?;
-    if !m.is_dir() || m.permissions().mode() & 0o077 != 0 {
+    // SAFETY: geteuid takes no arguments.
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.permissions().mode() & 0o077 != 0 {
         return Err("order must be a private directory".into());
     }
     Ok(())
@@ -92,6 +95,7 @@ struct Order {
     worker: PathBuf,
     model: PathBuf,
     sketches: PathBuf,
+    tag: Option<String>,
 }
 struct Lease {
     dir: PathBuf,
@@ -109,8 +113,16 @@ impl Order {
             "DREGG_PREFIX_JOB",
             "BUYER_RESULT_PIN",
             "POOL5_PURCHASE",
+            "DREGG_BUYER_REQUEST",
+            "DREGG_BUYER_TAG",
         ] {
             cmd.env_remove(key);
+        }
+        if let Some(tag) = &self.tag {
+            if bin != self.wallet {
+                cmd.env("DREGG_BUYER_TAG", tag)
+                    .env("DREGG_BUYER_REQUEST", self.root.join("request.bin"));
+            }
         }
         cmd.current_dir(&self.root)
             .env("DREGG_MANAGED_ORDER", "1")
@@ -161,7 +173,19 @@ impl Order {
             )
             .into());
         }
-        let state = exact::<34>(&dir.join("state"))?;
+        let mut record = File::open(dir.join("state"))?;
+        let mut state = [0; 34];
+        record.read_exact(&mut state)?;
+        if let Some(expected) = &self.tag {
+            let mut tag = [0; 64];
+            record.read_exact(&mut tag)?;
+            if tag != expected.as_bytes() {
+                return Err("lease belongs to another private request".into());
+            }
+        }
+        if record.read(&mut [0])? != 0 {
+            return Err("unexpected lease state length".into());
+        }
         let (worker, ticks) = (state[0], state[1]);
         let leaf = state[2..].try_into()?;
         let pin = exact::<72>(&dir.join("pin"))?;
@@ -281,25 +305,33 @@ impl Order {
         let last = second.as_ref().unwrap_or(&first);
         let data = last.dir.join("buyer/result.bin");
         let record = exact::<144>(&data)?;
-        if record[8..40] != last.leaf
-            || !self
-                .command(&self.buyer)
-                .arg("verify")
-                .arg(&data)
-                .arg(last.dir.join("buyer/result.pin"))
-                .bounded(4096)?
-                .status
-                .success()
-        {
+        let verified = self
+            .command(&self.buyer)
+            .arg("verify")
+            .arg(&data)
+            .arg(last.dir.join("buyer/result.pin"))
+            .bounded(4096)?;
+        if record[8..40] != last.leaf || !verified.status.success() {
             return Err("continuation replay or funded leaf check failed".into());
         }
         let tokens = [
             u32::from_le_bytes(record[136..140].try_into()?),
             u32::from_le_bytes(record[140..].try_into()?),
         ];
-        let result = serde_json::to_vec(
-            &serde_json::json!({"tokens":tokens,"worker_quote":payments,"result":data}),
-        )?;
+        let mut result = serde_json::json!({"tokens":tokens,"worker_quote":payments,"result":data});
+        if self.tag.is_some() {
+            // A token can end in a partial UTF-8 sequence. Keep exact bytes.
+            let bytes: Vec<u8> = serde_json::from_slice(&verified.stdout)?;
+            let pin = dreggference_wire::receipt::sha256(&[&record]);
+            result["result_sha256"] = pin
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                .into();
+            result["text"] = serde_json::json!(std::str::from_utf8(&bytes).ok());
+            result["bytes"] = serde_json::json!(bytes);
+        }
+        let result = serde_json::to_vec(&result)?;
         let path = self.root.join("complete.json");
         if path.try_exists()? {
             if fs::read(&path)? != result {
@@ -318,11 +350,16 @@ impl Order {
 }
 
 pub(super) fn run(args: &[String]) -> Result<()> {
-    let [name] = args else {
-        return Err("expected buy-encrypted ORDER".into());
+    let (name, input) = match args {
+        [name] => (name, None),
+        [name, flag, file] if matches!(flag.as_str(), "--prompt" | "--ids") => {
+            (name, Some((Path::new(file), flag == "--ids")))
+        }
+        _ => return Err("expected buy-encrypted ORDER [--prompt FILE | --ids FILE]".into()),
     };
     let root = std::path::absolute(name)?;
     let mut order = Order {
+        tag: None,
         controller: program("PRIVATE_PURCHASE")?,
         buyer: program("PRIVATE_BUYER")?,
         wallet: program("EARNED_EXIT")?,
@@ -346,13 +383,39 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let lock = File::open(&order.root)?;
     lock.try_lock()
         .map_err(|_| "another process owns this order")?;
-    if !order.root.join("initial").try_exists()? {
-        if fs::read_dir(&order.root)?.next().is_some() {
-            return Err("refusing an unrelated or incomplete order directory".into());
+    let request = order.root.join("request.bin");
+    let fresh = !order.root.join("initial").try_exists()?;
+    if fresh {
+        for entry in fs::read_dir(&order.root)? {
+            if entry?.path() != request {
+                return Err("refusing an unrelated or incomplete order directory".into());
+            }
         }
-        // Validate the registered model before the first debit, even when
-        // the filename looks correct. The actual buyer independently reloads.
-        dreggference_node::paid_service::PaidModel::load(&order.model)?;
+    }
+    if fresh || input.is_some() || request.try_exists()? {
+        // Validate the exact model and input before starting either lease.
+        let model = dreggference_node::paid_service::PaidModel::load(&order.model)?.into_weights();
+        let supplied = input
+            .map(|(path, ids)| prompt::prompt(&model, path, ids))
+            .transpose()?;
+        if request.try_exists()? {
+            let (saved, tag) = prompt::reopen(&model, &request)?;
+            if supplied.is_some_and(|tokens| tokens != saved) {
+                return Err("prompt differs from the original order".into());
+            }
+            order.tag = Some(tag);
+        } else if let Some(tokens) = supplied {
+            if !fresh {
+                return Err("cannot replace an existing order's prompt".into());
+            }
+            let wire = prompt::encode(&tokens, draw_os_bytes().map_err(|_| "request entropy")?);
+            let mut tmp = tempfile::NamedTempFile::new_in(&order.root)?;
+            tmp.write_all(&wire)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist_noclobber(&request)?;
+            File::open(&order.root)?.sync_all()?;
+            order.tag = Some(prompt::tag(&wire));
+        }
     }
     order.complete()
 }

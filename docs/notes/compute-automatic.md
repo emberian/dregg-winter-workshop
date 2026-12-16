@@ -16,8 +16,9 @@ the result. The private directory identifies the order. To retry after
 an interruption, use the **same directory**. A new directory starts
 a new purchase with its own local fixture ledger.
 
-This command uses a fixed five-token input, local prefill and one
-paid greedy continuation. The normal result on stdout includes
+Supply [private UTF-8 text or exact token IDs](compute-prompts.md) to buy
+one greedy continuation after local prefill. With no input on a **new**
+order the sample uses five fixed tokens. Its result on stdout includes
 `"tokens":[11751,13]` (“ Paris.”), the pairs of worker IDs and quote
 amounts, and the private result path. All other output is diagnostic.
 The buyer keeps 132 of 140 quote. Neither remote buyer mode nor the
@@ -34,10 +35,11 @@ Use compatible versions of the helpers as a set.
 ```sh
 umask 077
 export RAYON_NUM_THREADS=2 SWARM_MEM_MAX=10G
-swarm-build cargo build --locked -j2 -p dreggference-node --bin market-node --example private_step
+swarm-build cargo build --locked -j2 -p dreggference-node --bin market-node --example private_step --example confidential_buyer
 swarm-build cargo build --locked -j2 -p dreggference-sdk --example private_purchase --example earned_exit
 debug=$(cd "${CARGO_TARGET_DIR:-target}/debug" && pwd -P)
 export MARKET_NODE="$debug/market-node"
+export CONFIDENTIAL_BUYER="$debug/examples/confidential_buyer"
 export PRIVATE_BUYER="$debug/examples/private_step"
 export PRIVATE_PURCHASE="$debug/examples/private_purchase"
 export EARNED_EXIT="$debug/examples/earned_exit"

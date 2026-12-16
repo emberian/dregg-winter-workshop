@@ -118,7 +118,23 @@ pub(super) fn verify(
     if authority.read(&mut [0])? != 0 {
         return Err("invalid result pin length".into());
     }
-    let mut f = fs::File::open(path)?;
+    verify_pinned(path, expected_pin, reference)
+}
+
+/// Verify an isolated record against a digest the buyer kept separately.
+pub(super) fn verify_pinned(
+    path: &Path,
+    expected_pin: [u8; 32],
+    reference: &VerifiableGenerationResult,
+) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err("expected a regular result file".into());
+    }
     let mut record = [0; LEN];
     f.read_exact(&mut record)?;
     if f.read(&mut [0])? != 0 || sha256(&[&record]) != expected_pin {
