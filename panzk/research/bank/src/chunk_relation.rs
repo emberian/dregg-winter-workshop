@@ -230,6 +230,17 @@ pub fn verify_chunk(
 mod tests {
     use super::*;
     #[test]
+    fn registration_is_independent_of_block_cv_and_counter() {
+        let (a, ai, ao, _) = build(IV, 0, 1, [0; 16]);
+        let (b, bi, bo, _) = build([0xabcdef01; 8], u64::MAX, 1 << 15, [u32::MAX; 16]);
+        assert_eq!(ai, bi);
+        assert_eq!(ao, bo);
+        assert_eq!(a.rows, b.rows);
+        assert_eq!(a.hashes, b.hashes);
+        assert_eq!(a.words.len(), b.words.len());
+    }
+
+    #[test]
     fn phase_boundary_and_carry_equations_are_constraints() {
         for (phase, valid) in [(1, true), (1 << 15, true), (1 << 16, false)] {
             let (b, _, _, _) = build(IV, 3, phase, [u32::MAX; 16]);
