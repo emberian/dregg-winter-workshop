@@ -1,4 +1,45 @@
-# DreggFi Devnet web wallet
+# DreggFi workbench and Devnet wallet
+
+The default page opens the workbench without initializing a wallet or
+contacting a daemon. `/flows/` opens the same workbench. Use the experiment
+menu, the [recovery desk](src/flows/recovery.ts) or the optional
+`#network` check. Recorded money and live funds are separate. Local checks
+cannot broadcast transactions.
+
+| Entry | What runs in the browser |
+|---|---|
+| `#inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
+| `#swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
+| `#payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
+| `#market` | Change the payout, refund time or compensation under the recorded terms. Only the arithmetic runs here. |
+| `#interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
+| `#authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
+| `#recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
+
+Use `/?task=wallet`, `/?task=send`, `/?task=swap`, `/?task=recover` or
+`/?task=ai` for the wallet. A link can select a pane after unlocking.
+It cannot authorize an action. Existing `?api=`, `#lab` and `#lab/roles/…`
+entries continue to open the wallet application. Use `#lab/prover` for
+the browser prover.
+
+After building WASM, pack a single offline copy and check it with Chrome
+and Playwright. The pack contains public fixtures, not a wallet or a
+running node. Navigation to the published tools requires connectivity.
+
+```sh
+out=$(mktemp -d)
+node scripts/pack-workbench.mjs "$out/DreggFi.html"
+node scripts/workbench-check.mjs "$out/DreggFi.html"
+node scripts/fresh-payment-check.mjs "$out/DreggFi.html"
+node scripts/recipient-check.mjs "$out/DreggFi.html"
+node scripts/relay-handoff-check.mjs "$out/DreggFi.html"
+node scripts/evm-relay-check.mjs "$out/DreggFi.html"
+node scripts/network-check.mjs "$out/DreggFi.html"
+```
+
+For service coverage see the [operations runbook](../../docs/notes/fi-operations.md).
+The [interface inventory](../../docs/notes/fi-surface-inventory.md) describes
+the starting point before the workbench changes.
 
 A self-contained Vite + strict TypeScript frontend for hardware-passkey custody, DRGPOOL5 note discovery, CoReceipt atomic swaps, gasless 2×2 JoinSplit sends with linked association proofs, and native inference monitoring.
 
@@ -10,7 +51,7 @@ npm ci
 npm run dev
 ```
 
-For passkeys, open `http://localhost:5173` and return using the same hostname.
+For passkeys, open `http://localhost:5173/?task=wallet` and return using the same hostname.
 WebAuthn needs a relying-party domain. The daemon defaults to `http://127.0.0.1:47920`; override it without rebuilding:
 
 ```text
@@ -48,7 +89,7 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - After clearing site data, choose **Unlock existing passkey** and select the original resident passkey. The wallet rediscovers its public ID and uses the same PRF to reopen. Creating another passkey produces a different wallet.
 - Only the public credential ID is stored in `localStorage`. PRF output, spend keys, and viewing keys are not persisted.
 - The PRF buffer is zeroed after opening the WASM vault. Locking clears the browser vault.
-- The explicitly labeled **Devnet Demo Passkey Fallback** is available only when `navigator.webdriver` is true. It is a random test identity, not hardware custody.
+- **Use a local test credential** is available only when `navigator.webdriver` is true. It creates a random test identity.
 - Recipient descriptors are validated in WASM before notes are sealed to them.
 - The relay receives public statements, proofs, and encrypted memos—not bus salts or dummy-input indicators.
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
@@ -100,9 +141,14 @@ No send reaches a relay.
 Before relay submission the **Private send** panel displays a send reference
 (the proof-bound memo hash). Keep a private copy if you may need to check
 after a restart. Anyone who learns it could identify the transfer in the
-public memo feed. Locking clears the field. The wallet stores no send log.
+public memo feed. Locking clears the visible field. The current tab keeps
+at most one unresolved send reference and one swap reference per wallet
+and pool in session storage. A matching pair clears the send reference.
+The user can forget a reviewed reference without changing ledger state.
+The daemon lacks an individual swap status query, so a missing result
+cannot resolve an unknown swap. Avoid duplicate submission.
 
-Reopen the original wallet, select **Check an interrupted send** and
+Reopen the original wallet, select **Recover a send or swap** and
 choose **Scan and check sends**. If the reference is lost, leave it blank
 and select a paired delivery by tree, leaf position and returned change.
 The amount in the picker is your change. It does not disclose the amount

@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Public, read-only Fi service observations. No wallet access or transaction submission."""
+import argparse
+import json
+import subprocess
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ORIGIN = "https://fi-demo.dregg.pro"
+MODEL = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
+HOSTS = {
+    "dregg-workhorse": ("systemctl", "dreggfi-demo-gateway", "dreggfi-lab"),
+    "hbox": ("systemctl --user", "dreggfi-relay"),
+    "persvati": ("systemctl --user", "dreggfi-model"),
+}
+
+
+def get(path):
+    with urllib.request.urlopen(ORIGIN + path, timeout=8) as r:
+        if r.status != 200 or r.headers.get_content_type() != "application/json":
+            raise ValueError("invalid response")
+        return json.loads(r.read(1048576))
+
+
+def wallet():
+    s = get("/v1/status")
+    if (s.get("network") != "solana-devnet" or s.get("slot_error")
+            or not str(s.get("current_slot", "")).isdecimal() or int(s["current_slot"]) <= 0):
+        return "no valid slot", False
+    return f"answered at slot {s['current_slot']} · relay policy {s['min_security_tier']}", True
+
+
+def catalog():
+    entries = {(r["method"], r["path"]) for r in get("/v1/lab/catalog")["routes"]}
+    wanted = [r for r in ("market", "tab", "projection") if ("POST", f"/v1/lab/{r}/run") not in entries]
+    if wanted:
+        return "missing " + ", ".join(wanted), False
+    return f"{len(entries)} routes advertised · market, tab and projection listed", True
+
+
+def model():
+    s = get("/v1/inference/status")
+    age = time.time() - s["checked_unix_s"]
+    if not (-1 <= age <= 60 and s.get("gguf_sha256") == MODEL):
+        return "model pin absent or stale", False
+    when = s.get("updated_unix_s")
+    active = type(when) is int and -1 <= time.time() - when <= 60
+    return "pinned GGUF · " + ("recent client report" if active else "no recent client report"), True
+
+
+def services(host):
+    ctl, *units = HOSTS[host]
+    result = subprocess.run(["ssh", "-oBatchMode=yes", "-oConnectTimeout=5", host,
+                             f"{ctl} is-active " + " ".join(units)],
+                            text=True, capture_output=True, timeout=9)
+    states = result.stdout.splitlines()
+    if len(states) != len(units) or any(s not in ("active", "failed", "activating", "inactive",
+                                                  "deactivating", "reloading") for s in states):
+        return "unknown service state", False
+    return ", ".join(f"{u} {s}" for u, s in zip(units, states)), all(s == "active" for s in states)
+
+
+def keys():
+    p = subprocess.run(["node", str(Path(__file__).with_name("fi-pool-preflight.mjs")), "--devnet", "--json"],
+                       text=True, capture_output=True, timeout=40)
+    if p.returncode not in (0, 1):
+        return "key lookup unavailable", False
+    report = json.loads(p.stdout)
+    detail = ", ".join(k + " " + v["verdict"] for k, v in report["routes"].items())
+    return f"slot {report['observed']['slot']} · {detail}", p.returncode == 0
+
+
+def sample(fn):
+    try:
+        return fn()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        return "unavailable · " + type(error).__name__, False
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hosts", action="store_true", help="check the four systemd units through SSH")
+    parser.add_argument("--devnet", action="store_true", help="also compare finalized pool pins and registrations")
+    args = parser.parse_args()
+    jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model}
+    if args.hosts:
+        jobs.update({h: (lambda host=h: services(host)) for h in HOSTS})
+    if args.devnet:
+        jobs["pool keys"] = keys
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        results = list(pool.map(sample, jobs.values()))
+    for label, (description, ok) in zip(jobs, results):
+        print(f"{'OK' if ok else 'GAP':3}  {label:18} {description}")
+    print("Only the listed checks were run. Unattended order completion, paid inference and cross-chain settlement are unverified.")
+    return int(not all(ok for _, ok in results))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

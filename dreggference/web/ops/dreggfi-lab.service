@@ -1,7 +1,7 @@
 [Unit]
 Description=DreggFi protocol lab on loopback (noncustodial exercises)
 After=network.target
-StartLimitIntervalSec=90
+StartLimitIntervalSec=50
 StartLimitBurst=4
 
 [Service]
@@ -9,8 +9,8 @@ Type=simple
 DynamicUser=yes
 Environment=DSIG_THREADS=2 RAYON_NUM_THREADS=2
 ExecStart=/opt/dreggfi-ops/protocol_lab_serve 127.0.0.1:47923
-Restart=on-failure
-RestartSec=4
+Restart=always
+RestartSec=20
 MemoryMax=1536M
 CPUQuota=175%
 TasksMax=80

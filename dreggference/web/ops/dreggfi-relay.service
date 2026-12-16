@@ -1,6 +1,6 @@
 [Unit]
 Description=DreggFi Devnet relay (stand by for existing owner)
-StartLimitIntervalSec=600
+StartLimitIntervalSec=120
 StartLimitBurst=4
 
 [Service]
@@ -9,7 +9,8 @@ WorkingDirectory=%h
 EnvironmentFile=%h/.config/dreggfi-ops/relay.env
 ExecStart=/usr/bin/python3 -u %h/.local/lib/dreggfi-ops/relay_guard.py ${RELAY_SHA256}
 Restart=always
-RestartSec=15
+RestartSec=60
+RestartPreventExitStatus=78
 UMask=0077
 StandardOutput=append:/tank/dreggfi/devnet/dreggfi-devnetd.log
 StandardError=inherit

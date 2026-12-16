@@ -62,7 +62,7 @@ class GuardTests(unittest.TestCase):
             wait = s.enter_context(patch.object(guard,"wait_for_exit"))
             s.enter_context(patch.object(guard.time,"sleep"))
             s.enter_context(patch.object(guard.socket,"socket"))
-            execute = s.enter_context(patch.object(os,"execv",side_effect=Replacement))
+            execute = s.enter_context(patch.object(os,"execve",side_effect=Replacement))
             lock = s.enter_context(patch.object(os,"set_inheritable"))
             with self.assertRaises(Replacement):
                 guard.main()
