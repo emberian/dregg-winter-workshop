@@ -88,7 +88,17 @@ pub(super) fn recover() -> Result<()> {
     }
     drop(market);
     let mut authority = fs::OpenOptions::new().append(true).open("pin")?;
-    tender::credit(terms, leaf, &authorized, tick as u32)?;
+    // In split mode the local mailbox is written only after the external
+    // operator durably accepted this exact frame. A missing buyer ACK must
+    // not require the operator to be online a second time.
+    let mirrored = match fs::read(dir.join("earned")) {
+        Ok(frame) => frame == authorized,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !mirrored {
+        tender::credit(terms, leaf, &authorized, tick as u32)?;
+    }
     let earned = receive(dir, terms, o.scope, &authorized)?;
     publish(dir, leaf, earned as u8)?;
     authority.write_all(&due[pin.len() - 64..])?;

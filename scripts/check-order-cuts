@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""One real local order, one cut. Use the environment from check-automatic-order.
+
+before   Buyer saved the result and authorized tick 4. Worker has tick 3.
+after    Worker saved tick 4. Its ACK never reached the buyer.
+damaged  Same as before, except the private result pin no longer matches.
+forged   Same cut with a changed token and a matching recomputed hash.
+oversize The wallet committed, then a trailing byte spoiled the reply.
+
+Both sides of the delivery cut must converge without closing at tick 3.
+Damaged evidence must hold. A malformed ACK does not undo a real spend.
+No fault mode issues a voucher, calls a recovery command or changes the ledger.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess as sp
+import sys
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).digest()
+
+
+def tick(frame):
+    require(len(frame) == 108 and frame[:8] == b"DTIK0001", "invalid tick frame")
+    return int.from_bytes(frame[72:76], "little")
+
+
+def snapshot_pin(path):
+    return digest(b"DREGGFI/SOLANA-D12/LEDGER/v1" + path.read_bytes())
+
+
+def history(order):
+    # LocalMarket v1 appends one 32-byte pin per commit and a trailing checksum.
+    raw = (order / "market/market-head").read_bytes()
+    body = raw[:-32]
+    require(len(body) % 32 == 0 and digest(b"DREGGFI/LOCAL-MARKET/HEAD/v1" + body) == raw[-32:],
+            "invalid market head")
+    return body
+
+
+def send(stream, data):
+    stream.write(data)
+    stream.flush()
+
+
+def buyer_proxy(d, mode):
+    """Relay the actual private buyer protocol. Never record seed or preimage."""
+    buyer = os.environ["CUT_REAL_BUYER"]
+    remote = mode == "remote"
+    if sys.argv[1:] != ["decode"] or (remote and os.environ.get("POOL5_PURCHASE") != "suffix"):
+        os.execv(buyer, [buyer, *sys.argv[1:]])
+    require(remote or os.environ["POOL5_PURCHASE"] == "managed", "unexpected replacement")
+    (d / "one-decode").touch(exist_ok=False)
+    if mode == "oversize":
+        os.execv(buyer, [buyer, "decode"])
+
+    outbox = Path(os.environ["BUYER_OUTBOX"])
+    worker = outbox.parent / "worker"
+    upstream = sys.stdin.buffer
+    with sp.Popen([buyer, "decode"], stdin=sp.PIPE, stdout=sp.PIPE) as real:
+        size = 194 if remote else 192
+        header = upstream.read(size)
+        require(len(header) == size, "short lease header")
+        send(real.stdin, header)
+        last = 3 if remote else 4
+        if remote:
+            require(header[-2:] == bytes([47, last]), "wrong remote lease")
+        for i in range(1, last + 1):
+            frame = real.stdout.read(108)
+            require(tick(frame) == i, "unexpected voucher sequence")
+            require(frame == (outbox / "authorized").read_bytes(), "missing buyer checkpoint")
+            if i < last or mode == "after" or remote:
+                send(sys.stdout.buffer, frame)
+                ack = upstream.read(1)
+                require(ack == bytes([i]), "wrong controller ACK")
+                if i < last:
+                    send(real.stdin, ack)
+                    continue
+
+            # The buyer is waiting for ACK 4 here. The controller cannot
+            # reconcile until the wrapper closes its end of the stream.
+            earned = (worker / "earned").read_bytes()
+            k = last if mode == "after" or remote else last - 1
+            require(tick(earned) == k and (earned == frame) == (k == last), "wrong side of cut")
+            require((worker / "credit").read_bytes() == header[64:96] + bytes([k]),
+                    "credit did not reach the observed voucher")
+            result = (outbox / "result.bin").read_bytes()
+            pin = outbox / "result.pin"
+            require(len(result) == 144 and digest(result) == pin.read_bytes(),
+                    "buyer authorized before durable result")
+            if mode == "damaged":
+                with pin.open("r+b") as f:
+                    f.write(bytes([result_byte ^ 1 for result_byte in digest(result)[:1]]))
+                    f.flush()
+                    os.fsync(f.fileno())
+            if mode == "forged":
+                result = result[:-1] + bytes([result[-1] ^ 1])
+                (outbox / "result.bin").write_bytes(result)
+                pin.write_bytes(digest(result))
+            if remote:
+                # Remove both private routes after operator acceptance,
+                # before delivering the last ACK to the buyer.
+                for path in ("45.sock", "dpw"):
+                    (d / path).rename(d / (path + ".offline"))
+            real.stdin.close()
+            require(real.wait(timeout=30) == 1, "buyer did not reject missing ACK")
+            # Fingerprints let the outer test demand byte-identical recovery.
+            (d / "cut").write_bytes(digest(frame) + digest(earned) + digest(result))
+    return 1  # Preserve the real buyer's failure at its controller boundary.
+
+
+def wallet_proxy(d):
+    wallet = os.environ["CUT_REAL_WALLET"]
+    if (d / "terminal").exists():
+        os.execv(wallet, [wallet, *sys.argv[1:]])
+    # Real wallet reads the controller's authority on inherited stdin.
+    receipt = sp.run([wallet, *sys.argv[1:]], stdout=sp.PIPE, check=True).stdout
+    require(len(receipt) == 32, "bad real wallet reply")
+    require(history(d / "order")[-32:] == receipt, "wallet did not commit before cut")
+    (d / "terminal").write_bytes(receipt)
+    send(sys.stdout.buffer, receipt + b"!")
+    return 0
+
+
+def check(d, mode):
+    d.mkdir(mode=0o700)
+    order = d / "order"
+    initial = order / "initial"
+    worker = initial / "worker"
+    proxy = str(Path(__file__).resolve())
+    env = dict(os.environ, CUT_MODE=mode, CUT_DIR=str(d),
+               CUT_REAL_BUYER=str(Path(os.environ["PRIVATE_BUYER"]).resolve(strict=True)),
+               PRIVATE_BUYER=proxy)
+    if mode == "oversize":
+        env.update(CUT_REAL_WALLET=str(Path(os.environ["EARNED_EXIT"]).resolve(strict=True)),
+                   EARNED_EXIT=proxy)
+
+    def buy(name):
+        with (d / name).open("xb") as log:
+            proc = sp.run([sys.executable, str(Path(__file__).with_name("buy-confidential")),
+                           "buy-local", str(order)], env=env, stdin=sp.DEVNULL,
+                          stdout=sp.PIPE, stderr=log)
+        require(proc.returncode == (1 if mode in ("damaged","forged") else 0),
+                f"unexpected order exit {proc.returncode}; inspect {d / name}")
+        require(not (order / "replacement").exists(), "terminal cut funded another lease")
+        return proc.stdout
+
+    answer = buy("first.log")
+    require((d / "one-decode").exists(), "no encrypted buyer ran")
+    head = history(order)
+    funding = snapshot_pin(worker / "ledger.bin")
+    earned = (worker / "earned").read_bytes()
+    authorized = (initial / "buyer/authorized").read_bytes()
+    if mode != "oversize":
+        witness = (d / "cut").read_bytes()
+        require(witness[:32] == digest(authorized)
+                and witness[64:] == digest((initial / "buyer/result.bin").read_bytes()),
+                "cut was not reached or the buyer's original records changed")
+    if mode in ("damaged","forged"):
+        require(not answer and head == funding, "damaged delivery advanced the ledger")
+        require(tick(earned) == 3 and digest(earned) == witness[32:64],
+                "damaged delivery changed worker earnings")
+    else:
+        event = "recovering committed withdrawal" if mode == "oversize" else "reconciled final voucher"
+        require(event in (d / "first.log").read_text(), "missing recovery in first invocation")
+        out = json.loads(answer)
+        require(out["tokens"] == [11751, 13] and out["worker_quote"] == [[43, 8]],
+                "unexpected continuation or price")
+        require(tick(earned) == 4 and earned == authorized, "terminal tick was not recovered exactly")
+        terminal = snapshot_pin(worker / "withdrawn.bin")
+        require(head == funding + terminal, "expected exactly one debit and one withdrawal")
+        if mode == "oversize":
+            require(terminal == (d / "terminal").read_bytes(), "accepted a different terminal")
+    require(buy("retry.log") == answer and history(order) == head, "retry changed result or ledger")
+    require((worker / "earned").read_bytes() == earned, "retry changed durable earnings")
+    # Emit only authenticated observations, not any authorization material.
+    # The controller validated the final pass before issuing the frame.
+    log=(d / "first.log").read_text()
+    require("verified_receipts: 96," in log, "no measured terminal projection")
+    saved=digest((initial / "buyer/result.bin").read_bytes())==(initial / "buyer/result.pin").read_bytes()
+    if mode=="forged":
+        require(saved and "private result disagrees with pinned model replay" in log,
+                "must reject a self-consistent record via independent replay")
+        saved=False
+    facts=dict(case=mode,base=0,answered=96,verified=96,authorized=tick(authorized),saved=saved)
+    rows=[]
+    if mode=="before":
+        require(witness[32:64]!=digest(earned),"missing distinct prefix")
+        rows.append(dict(facts,earned=3,checkpoint=False,decision="redeliver",quote=0))
+    if mode in ("damaged","forged"):
+        rows.append(dict(facts,earned=tick(earned),checkpoint=False,decision="hold",quote=0))
+    else:
+        rows.append(dict(facts,earned=tick(earned),decision="settle",quote=8))
+        rows.append(dict(facts,earned=tick(earned),decision="recover",spent=tick(earned),quote=0))
+    with (d/"trace.jsonl").open("x") as trace:
+        for row in rows:
+            print(json.dumps(row), file=trace)
+    print(f"{mode} passed, worker tick {tick(earned)}, ordered commits {len(head)//32}")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if "CUT_DIR" in os.environ:
+        root = Path(os.environ["CUT_DIR"])
+        if sys.argv[1:2] == ["--withdraw"]:
+            sys.exit(wallet_proxy(root))
+        sys.exit(buyer_proxy(root, os.environ["CUT_MODE"]))
+    if len(sys.argv) != 3 or sys.argv[2] not in ("before", "after", "damaged", "forged", "oversize"):
+        sys.exit("usage: check-order-cuts NEW_DIR before|after|damaged|forged|oversize")
+    check(Path(sys.argv[1]).resolve(), sys.argv[2])

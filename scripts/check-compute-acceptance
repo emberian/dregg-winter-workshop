@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run under swarm-build on a private Linux host. Keep outputs private.
+set -euo pipefail
+umask 077
+[[ $# == 1 ]] || { echo 'usage: check-compute-acceptance NEW_DIRECTORY' >&2; exit 2; }
+mkdir -m700 "$1"
+d=$(cd "$1" && pwd -P)
+unset DREGG_TENDER_DIR DREGG_OPERATOR_ID DREGG_SUFFIX_SLOTS DPW_ORDER_PIN
+scripts/compute-recovery-model
+# Rejected input does not authorize a later, different sample purchase.
+printf '[248320]' >"$d/bad"
+for path in "$d/bad" ""; do
+    args=(buy-local "$d/refused")
+    if [[ -n $path ]]; then args+=(--ids "$path"); fi
+    rc=0
+    scripts/buy-confidential "${args[@]}" >"$d/output" 2>>"$d/refused.log" || rc=$?
+    [[ $rc == 1 && ! -s $d/output && ! -e $d/refused/market && ! -e $d/refused/initial ]]
+done
+grep -q 'pinned vocabulary' "$d/refused.log"
+grep -q 'no saved request' "$d/refused.log"
+for cut in before after damaged forged oversize; do
+    scripts/check-order-cuts "$d/$cut" "$cut"
+    cat "$d/$cut/trace.jsonl" >>"$d/orders.jsonl"
+done
+for cut in finish twice; do
+    scripts/check-split-order "$d/$cut" "$cut" >>"$d/orders.jsonl"
+done
+[[ $(wc -l <"$d/orders.jsonl") == 13 ]]
+scripts/compute-recovery-model --policy proposed --trace "$d/orders.jsonl"

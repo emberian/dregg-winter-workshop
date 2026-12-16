@@ -116,11 +116,13 @@ StreamRejected and no replacement.
 
 ## Remaining failure boundary
 
-An interrupted start with no agreed state, no first voucher, a second
-provider failure, invalid computation, or contradictory records require
+[The follow-up suite](compute-acceptance.md) adds a second-loss payout,
+reconciliation of a saved final voucher and replay with both providers offline.
+An interrupted start with no agreed state, no first voucher,
+invalid computation or contradictory records still require
 separate reconciliation. Keep the whole directory. No automatic refund,
 new purchase, adjudication or guarantee of payment beyond the highest
 delivered voucher is implied. A crash between publishing the answer
-and delivering its voucher remains a fair-exchange gap. The local
-controller signs fixture bids itself. Independent provider discovery,
+and delivering its voucher remains a fair-exchange gap. The default local
+controller signs fixture bids itself. External signing is opt-in. Independent provider discovery,
 remote capacity enforcement and public settlement are separate work.

@@ -1,0 +1,13 @@
+{"case": "before", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 3, "checkpoint": false, "decision": "redeliver", "quote": 0}
+{"case": "before", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "settle", "quote": 8}
+{"case": "before", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "recover", "spent": 4, "quote": 0}
+{"case": "after", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "settle", "quote": 8}
+{"case": "after", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "recover", "spent": 4, "quote": 0}
+{"case": "damaged", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": false, "earned": 3, "checkpoint": false, "decision": "hold", "quote": 0}
+{"case": "forged", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": false, "earned": 3, "checkpoint": false, "decision": "hold", "quote": 0}
+{"case": "oversize", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "settle", "quote": 8}
+{"case": "oversize", "base": 0, "answered": 96, "verified": 96, "authorized": 4, "saved": true, "earned": 4, "decision": "recover", "spent": 4, "quote": 0}
+{"case": "finish", "base": 0, "answered": 29, "verified": 29, "disconnected": true, "authorized": 1, "earned": 1, "saved": false, "decision": "settle", "quote": 2}
+{"case": "finish", "base": 1, "answered": 72, "verified": 72, "disconnected": false, "authorized": 3, "earned": 3, "saved": true, "decision": "settle", "quote": 6}
+{"case": "twice", "base": 0, "answered": 29, "verified": 29, "disconnected": true, "authorized": 1, "earned": 1, "saved": false, "decision": "settle", "quote": 2}
+{"case": "twice", "base": 1, "answered": 25, "verified": 25, "disconnected": true, "authorized": 1, "earned": 1, "saved": false, "decision": "settle", "quote": 2}

@@ -55,10 +55,11 @@ def decide(v, policy):
     elif v.saved or v.authorized != v.earned:
         # A lower valid claim could extinguish a right still in transit.
         return HOLD
-    elif not (v.checkpoint and v.earned and v.base == 0 and v.disconnected is not False
+    elif not (v.checkpoint and v.earned and v.disconnected is not False
+              and (v.base == 0 or (policy == "proposed" and v.disconnected is True))
               and v.verified // GROUP == v.earned):
         # An ordinary paid-prefix checkpoint requires a clean disconnect.
-        # An interrupted replacement cannot start a third lease.
+        # A partial successor needs explicit loss evidence. Collection does not grant another lease.
         return HOLD
     return ("settle", PRICE * v.earned)
 
@@ -143,13 +144,16 @@ def cuts(base):
             yield "receive", v, HOLD, next_if_restored
             v = replace(v, ack=tick)
             yield "ack", v, HOLD, next_if_restored
-        # An alternate history loses the next transport call. Only the initial
-        # lease can produce a checkpoint for an incomplete paid prefix.
+        # A disconnect with a complete paid prefix can leave money
+        # collectible on either lease, even when no more work is allowed.
         prefix = i // GROUP
         if i < total:
             loss = replace(v, disconnected=True)
             yield "loss", loss, HOLD, HOLD
-            if base or not prefix:
+            if not prefix:
+                continue
+            if base:
+                yield "last-provider-loss", replace(loss, checkpoint=True), HOLD, ("settle", PRICE * prefix)
                 continue
             ready = replace(loss, checkpoint=True)
         else:
@@ -176,6 +180,8 @@ def mutations(v, safe):
         yield "repeat wallet debit", ("settle", PRICE * v.spent)
     if safe[0] == "settle" and v.base:
         yield "charge paid prefix again", ("settle", PRICE * (v.base + v.earned))
+    if v.base and v.disconnected and v.checkpoint and v.earned < v.cap:
+        yield "deny earnings when rotation stops", HOLD
     if v.expired and v.earned and not v.spent:
         yield "expire earned rights", ("refund", 0)
     if v.disconnected and not v.checkpoint and not v.earned:
@@ -207,7 +213,7 @@ def selftest():
                     require(other.authorized + 1 == v.authorized, "pair did not differ")
                     pairs += 1
                 views[key] = v
-    require(len(witnesses) == 8, "undetected mutation")
+    require(len(witnesses) == 9, "undetected mutation")
     require(pairs == 10, "missing indistinguishable pair")
     # Across the two leases only the orphaned partial group repeats.
     for count in range(GROUP, GROUP * GROUPS):
@@ -218,6 +224,15 @@ def selftest():
         payments = [decide(v, "node")[1] for v in (first, suffix)]
         require(sum(payments) == GROUPS * PRICE, "lost or duplicated payment")
         require(first.answered + suffix.answered == GROUP * GROUPS + extra, "wrong work")
+    # Real two-loss counterexample. After 29 then 25 verified queries
+    # there is no result and no third attempt, but two independent claims.
+    first=View(0,29,29,1,1,False,disconnected=True)
+    second=View(1,25,25,1,1,False,disconnected=True)
+    require([decide(v,"proposed") for v in (first,second)] ==
+            [("settle",2),("settle",2)], "lost partial successor earnings")
+    for edit in (dict(disconnected=None), dict(disconnected=False),
+                 dict(checkpoint=False), dict(earned=0)):
+        require(decide(replace(second,**edit),"proposed")==HOLD, "unsafe partial successor")
     # The final terminal cannot be minted from the buyer's tick alone.
     bad = View(0, 96, 96, 4, 3, False, checkpoint=False)
     require(decide(bad, "proposed") == HOLD, "missing saved result")

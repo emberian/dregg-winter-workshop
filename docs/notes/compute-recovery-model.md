@@ -51,6 +51,15 @@ policies hold on a missing result before the final voucher is recovered.
 A hold preserves the possibility of collection. It grants no right to
 discard evidence or settle for less.
 
+The first version of the model disagreed with the live two-loss run.
+At base 1, after 25 more verified answers, there is no third lease or
+complete answer. But one group on the second lease was independently
+authorized and delivered. Collection and permission to rotate are
+different decisions. The revised policy requires an explicit disconnect,
+matching records and a durable checkpoint for this partial payment.
+The earlier policy remains selectable to reproduce the difference.
+See [the observed cases](compute-acceptance.md).
+
 Each JSONL row describes one observed decision with the evidence available
 **before** its effect. Give one purchase a stable `case` string and emit
 its rows chronologically. Rows for different purchases can interleave.
@@ -62,7 +71,7 @@ its rows chronologically. Rows for different purchases can interleave.
 | authorized, earned | Highest verified cumulative tick on buyer disk and worker disk respectively, both **relative** |
 | saved | Boolean for the verified durable result at this lease, including matching order and pin |
 | checkpoint | Boolean for the controller's durable agreed progress, defaults to true. Set false for earlier cuts |
-| disconnected | Optional confirmed transport loss. False bars partial settlement. If omitted a valid partial checkpoint implies transport loss |
+| disconnected | Optional confirmed transport loss. False bars partial settlement. An incomplete successor requires explicit true |
 | ack | Optional highest voucher acknowledgement observed by the buyer |
 | spent | Worker ticks already irreversibly committed, zero by default. A conflicting prior amount is rejected |
 | expired | Optional boolean, defaults to false. Expiry allows a competing refund but cannot by itself erase an earned right |
@@ -76,15 +85,16 @@ different boundary.
 
 ## What would falsify it?
 
-The self-test compares 4,232 policy outcomes across every answer and
+The self-test compares 4,520 policy outcomes across every answer and
 verification cut, each group barrier, all four lease lengths and two
 clock conditions. It finds ten indistinguishable worker-view pairs,
 including shorter leases. It composes 72 paid-prefix losses with
-complete successors. Eight deliberately wrong rules must each have a
+complete successors. Nine deliberately wrong rules must each have a
 counterexample. They pay incomplete work, pay by answered count,
 erase earnings at expiry, repay a committed terminal, close below a
 higher authorization, pay from publication alone, require a voucher
-ACK despite receipt, or charge the paid prefix twice.
+ACK despite receipt, charge the paid prefix twice or withhold a
+successor’s earned payment just because no further lease is allowed.
 
 The checker assumes a trusted extractor that separately authenticates
 the order, signatures, positions, chain, exact voucher bytes and saved

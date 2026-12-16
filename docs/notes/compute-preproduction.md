@@ -7,6 +7,11 @@ The first release candidate is one unattended encrypted purchase across
 independent processes, using test assets. A public release decision is separate.
 All new commands, interfaces and acceptance criteria below are proposals.
 
+[First private acceptance results](compute-acceptance.md) include an
+actual two-host handoff, operator mailbox and crash tests. Independent
+payout custody and public admission are still open. The plan below
+retains the original baseline and proposed gates.
+
 ## The acceptance run
 
 A buyer supplies a private prompt and a price ceiling once. Two providers

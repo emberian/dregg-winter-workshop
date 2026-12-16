@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Private workshop only: hbox initial worker, persvati signed successor.
+
+Pass the paths of two existing *remote* environment files, each setting
+WORKSHOP_ROOT and absolute binary/model paths. No private signing key or
+model crosses the coordinator. All connections terminate at private sockets.
+"""
+from pathlib import Path
+import shlex
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+def remote(host, command, data=None):
+    return sp.run(["ssh", "-T", host, command], input=data, stdout=sp.PIPE, timeout=60, check=True).stdout
+
+
+def trial(host):
+    return remote(host, "mktemp -d /tmp/dregg-order.XXXXXXXX").decode().strip()
+
+
+def links(direction, source, destination):
+    args = ["-o", "ExitOnForwardFailure=yes"]
+    for name in ("45.sock", "dpw"):
+        args.extend([direction, f"{source}/{name}:{destination}/{name}"])
+    return args
+
+
+def setup(path, directory):
+    return f"set -eu; umask 077; . {shlex.quote(path)}; cd \"$WORKSHOP_ROOT\"; base={shlex.quote(directory)}; "
+
+
+OPERATOR = r"""
+mkdir "$base/used"
+"$PRIVATE_PURCHASE" signer 45 "$base/private" "$base/45.sock" 1 >"$base/45.pin" 2>"$base/signer.log" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+export DPW_REAL_WORKER="$DPW_LIVE_WORKER_BIN"
+swarm-build taskset -c 4,5 scripts/compute-private-link serve "$base/dpw" "$base/private" "$base/used" >"$base/operator.log" 2>&1
+# The last encrypted reply precedes the final voucher. Do not shut down
+# the operator's mailbox just because the compute socket has closed.
+for n in $(seq 1 120); do
+  for file in "$base"/private/*/earned; do
+    if [ -f "$file" ] && [ "$(od -An -tu4 -j72 -N4 "$file" | tr -d ' ')" = 3 ]; then
+      test -d "$base/used/dpw1-$(basename "$(dirname "$file")")"
+      sha256sum "$file" | cut -d' ' -f1
+      exit 0
+    fi
+  done
+  sleep .25
+done
+exit 1
+"""
+
+BUYER = r"""
+mkdir "$base/used"
+export DREGG_TENDER_DIR="$base" DREGG_TENDER_DIR_REMOTE="$base/dpw"
+export DPW_REAL_WORKER="$DPW_LIVE_WORKER_BIN" DPW_LIVE_WORKER_BIN="$base/launch"
+export DPW_BREAK_AFTER=29 DPW_BREAK_MARKER="$base/down"
+cat >"$base/launch" <<'LAUNCH'
+#!/bin/sh
+set -eu
+case "$DREGG_OPERATOR_ID" in
+    43) exec "$WORKSHOP_ROOT/scripts/compute-break-worker" "$@" --key-file "$ORIGIN/private/key" --pool5-admissions "$ORIGIN/used";;
+    45) exec "$WORKSHOP_ROOT/scripts/compute-private-link" "$@";;
+    *) exit 2;;
+esac
+LAUNCH
+export WORKSHOP_ROOT ORIGIN="$base"
+chmod 700 "$base/launch"
+"$PRIVATE_PURCHASE" signer 43 "$base/private" "$base/43.sock" 3 >"$base/43.pin" 2>"$base/signer.log" &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+for n in $(seq 1 100); do
+  if [ -s "$base/43.pin" ]; then break; fi
+  sleep .05
+done
+test "$(wc -c <"$base/43.pin")" = 89
+if [ "$HOST_TRIAL" = cut ]; then
+    export CUT_REAL_BUYER="$PRIVATE_BUYER" CUT_DIR="$base" CUT_MODE=remote
+    export PRIVATE_BUYER="$WORKSHOP_ROOT/scripts/check-order-cuts"
+fi
+swarm-build taskset -c 4,5 /usr/bin/time -f 'elapsed=%e rss=%M' scripts/buy-confidential buy-local "$base/order" >"$base/answer" 2>"$base/log"
+grep -q 'worker disconnected after 29 verified projections' "$base/log"
+grep -q 'verified_receipts: 72,' "$base/log"
+grep -q 'buyer 132' "$base/log"
+test ! -e "$base/order/replacement/worker/key"
+if [ "$HOST_TRIAL" = cut ]; then
+    test -f "$base/cut"
+    test ! -S "$base/45.sock"
+    test ! -S "$base/dpw"
+    grep -q 'reconciled final voucher tick=3' "$base/log"
+fi
+cat "$base/answer" >&2
+tail -1 "$base/log" >&2
+sha256sum "$base/order/replacement/worker/earned" | cut -d' ' -f1
+"""
+
+
+def main(buyer_config, operator_config, mode="normal"):
+    # Fresh private directories. Keep the remote records for local inspection.
+    if mode not in ("normal", "cut"):
+        raise ValueError("expected normal or cut")
+    b, p = trial("hbox"), trial("persvati")
+    print("buyer", b, "operator", p, flush=True)
+    with tempfile.TemporaryDirectory(prefix="dw-", dir="/tmp") as local:
+        operator = sp.Popen(["ssh", "-T", *links("-L", local, p), "persvati",
+                             setup(operator_config, p) + OPERATOR], stdout=sp.PIPE)
+        try:
+            deadline = time.monotonic() + 45
+            while operator.poll() is None and time.monotonic() < deadline:
+                if (Path(local) / "dpw").is_socket():
+                    pin = remote("persvati", f"if test -S {p}/dpw && test -s {p}/45.pin; then cat {p}/45.pin; fi")
+                    if len(pin) == 89:
+                        break
+                time.sleep(.25)
+            else:
+                raise RuntimeError("operator failed to publish its identity")
+            remote("hbox", f"umask 077; cat >{b}/45.pin", pin)
+            answer = sp.run(["ssh", "-T", *links("-R", b, local), "hbox",
+                             setup(buyer_config, b) + f"export HOST_TRIAL={mode}; " + BUYER], stdout=sp.PIPE, timeout=480, check=True)
+            earned, _ = operator.communicate(timeout=60)
+            if operator.returncode or len(earned.strip()) != 64 or earned != answer.stdout:
+                raise RuntimeError("operator and buyer retained different terminal vouchers")
+            print("Remote durable admission and independently retained voucher matched.")
+        finally:
+            if operator.poll() is None:
+                operator.terminate()
+                operator.wait(timeout=15)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) not in (3, 4):
+        sys.exit("usage: check-host-order HBOX_CONFIG PERSVATI_CONFIG [cut]")
+    main(*sys.argv[1:])
