@@ -1,0 +1,7 @@
+5
+done
+refuse
+ReceiptActivity.Op.retain 0 1
+ReceiptActivity.Op.awaitRepair 2 1
+ReceiptActivity.Op.graft 2 3
+ReceiptActivity.Op.accepted 4 1

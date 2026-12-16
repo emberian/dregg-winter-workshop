@@ -14,11 +14,12 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import agent, chain, observations, publication
+    from . import agent, chain, history, observations, publication
     from .ledger import BOUND, CAPACITY, SCOPE, Evidence, Ledger, Request
 else:
     import agent
     import chain
+    import history
     import observations
     import publication
     from ledger import BOUND, CAPACITY, SCOPE, Evidence, Ledger, Request
@@ -65,6 +66,28 @@ def current(db):
     }
 
 
+def answer_leaf(reply):
+    """Take only the membership fields of a completed public reply."""
+    text = reply["audience"]
+    agent.require(type(text) is str and len(text) == 64, "invalid audience")
+    request = Request(reply["question"], bytes.fromhex(text))
+    return request.leaf(reply["answer"])
+
+
+def renew_from_reply(old_root, old_count, receipt, root, count, donor):
+    """Reopen the same answer using the retry slot or any forwarded opening.
+
+    Use independent heads and a locally retained receipt. The donor conveys
+    no authority over the service, the chosen question or the new root.
+    Ignore all publication metadata. Return only a proof, or None if these
+    valid openings do not suffice. Missing or malformed inputs interrupt.
+    """
+    return history.graft(
+        old_root, old_count, receipt["index"], answer_leaf(receipt), receipt["proof"],
+        root, count, donor["index"], answer_leaf(donor), donor["proof"],
+    )
+
+
 def admit(version, waiting, op):
     # A pending request reserves one future publication for its own fill.
     # Even at the u64 boundary, newer work cannot consume reserved turns.
@@ -74,7 +97,11 @@ def admit(version, waiting, op):
 
 
 def submit(db, pin, op, index, request=None, *, reader=None, policy="public"):
-    """Return the same response on exact immediate retry, independent of transport."""
+    """Return the same response on exact immediate retry, independent of transport.
+
+    A completed reply's proof opens its answer at root. For a fill the
+    path also opens the pending request at before. Only its leaf changed.
+    """
     agent.require(type(index) is int and 0 <= index < 2**64, "bad ordinal")
     agent.require(op in ("reserve", "answer", "fill"), "bad operation")
     agent.require((request is None) == (op == "fill"), "wrong request shape")

@@ -176,6 +176,65 @@ def verify(root_hex, count, index, record, proof):
     return True
 
 
+def project_path(root_hex, count, index, donor, donor_record, donor_proof):
+    """Project one current opening to the upper siblings for another index.
+
+    The wire contains the shared path from the fork up, then all other
+    peaks. Its length determines the fork. No donor payload is required
+    at the receiver. For a fixed head and target, shorter projections
+    are suffixes of longer ones.
+    """
+    peaks, fresh = _open(root_hex, count, donor, donor_record, donor_proof)
+    rank, _ = _locate(count, index)
+    if index == donor:
+        suffix = fresh
+    elif _locate(count, donor)[0] == rank:
+        fork = (donor ^ index).bit_length() - 1
+        sibling = list(_branch(donor, donor_record, fresh[:fork]))[-1]
+        suffix = [sibling] + fresh[fork + 1:]
+    else:
+        suffix = []
+    return b"".join(suffix + peaks[:rank] + peaks[rank + 1:])
+
+
+def try_graft(old_root, old_count, index, record, proof, root_hex, count, wire):
+    """Attempt a renewal with untrusted advice and independent old and new heads.
+
+    Only a verified opening is a positive result. None could mean stale
+    siblings, insufficient information or dishonest advice. It cannot
+    establish that a receipt is absent or that an archive is unavailable.
+    """
+    old_peaks, path = _open(old_root, old_count, index, record, proof)
+    _digest(root_hex)
+    _, height = _locate(count, index)
+    if count < old_count:
+        raise ValueError("receipt count rollback")
+    other = count.bit_count() - 1
+    if (type(wire) is not bytes or len(wire) % 32 or
+            not other <= len(wire) // 32 <= other + height):
+        raise ValueError("invalid projected path length")
+    fork = height + other - len(wire) // 32
+    # Below the fork we only have the old opening. While a former
+    # right peak grows leftward its old frontier supplies those siblings.
+    old_rank, _ = _locate(old_count, index)
+    while len(path) < fork:
+        if (index >> len(path)) & 1 == 0:
+            return None
+        old_rank -= 1
+        path.append(old_peaks[old_rank])
+    hashes = [item.hex() for item in path[:fork]]
+    hashes.extend(wire[i:i+32].hex() for i in range(0, len(wire), 32))
+    candidate = {"path": hashes[:height], "peaks": hashes[height:]}
+    return candidate if verify(root_hex, count, index, record, candidate) else None
+
+
+def graft(old_root, old_count, index, record, proof,
+          root_hex, count, donor, donor_record, donor_proof):
+    """Use two checked receipts. This establishes membership, never continuity."""
+    wire = project_path(root_hex, count, index, donor, donor_record, donor_proof)
+    return try_graft(old_root, old_count, index, record, proof, root_hex, count, wire)
+
+
 def advance(root_hex, count, index, record, proof, suffix):
     """Authenticate an old witness and roll it forward using only appended records.
 

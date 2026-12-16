@@ -7,12 +7,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import history
 import query
 from agent import encode, require
 from chain import CERT
 from experiment import isolate
 from ledger import Ledger, apply_updates, extend_receipt
 from long_run import DEFAULT, LATE, READY, check_subscriber, demand, reader, save
+from service import answer_leaf
 
 HERE = Path(__file__).resolve().parent
 
@@ -95,8 +97,17 @@ def exercise(work, source, cert, count):
         extended = extend_receipt(
             long_absent["root"], sent["root"], 8, count, 7, old_leaf, long_absent["proof"], bridge
         )
-        apply_updates(sent["root"], closed.root, count, 7, old_leaf, extended, update)
-        early_cost = {"appends": count - 8, "bridge_bytes": len(bridge), "change_bytes": len(update)}
+        via_bridge = apply_updates(sent["root"], closed.root, count, 7, old_leaf, extended, update)
+        # Independent alternative. Neither the issuer's checkpoint nor a
+        # before-fill bridge is an input to this renewal.
+        donor = {k: changes[-1][k] for k in ("index", "question", "audience", "answer", "proof")}
+        suffix = history.project_path(closed.root, count, 7, donor["index"],
+                                      answer_leaf(donor), donor["proof"])
+        via_last = history.try_graft(long_absent["root"], 8, 7, old_leaf, long_absent["proof"],
+                                     closed.root, count, suffix)
+        require(via_last == via_bridge, "last reply and two-stage renewal differ")
+        early_cost = {"appends": count - 8, "bridge_bytes": len(bridge), "change_bytes": len(update),
+                      "last_opening_json_bytes": len(encode(donor)), "projected_bytes": len(suffix)}
     report = {
         "early": early_cost,
         "renewal_bytes": len(compact),

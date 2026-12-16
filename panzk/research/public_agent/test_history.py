@@ -32,6 +32,74 @@ def reference(records):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_graft_against_full_trees(self):
+        # In an append-only extension the old frontier supplies every
+        # needed left sibling. Right siblings below the fork must already
+        # be inside the subscriber's old peak.
+        records = [bytes([i]) for i in range(17)]
+        for count in range(1, len(records) + 1):
+            current = records[:count]
+            root = reference(current)
+            openings = [history.prove(current, i) for i in range(count)]
+            for old_count in range(1, count + 1):
+                old = records[:old_count]
+                origin = reference(old)
+                for i, record in enumerate(old):
+                    proof = history.prove(old, i)
+                    for donor, other in enumerate(current):
+                        renewed = history.graft(origin, old_count, i, record, proof,
+                                                root, count, donor, other, openings[donor])
+                        # Size of the subtree containing i whose internal
+                        # opening is not supplied by the new proof.
+                        depth = min(len(openings[i]["path"]),
+                                    max(0, (i ^ donor).bit_length() - 1))
+                        end = ((i >> depth) + 1) << depth
+                        self.assertEqual(renewed, openings[i] if end <= old_count else None)
+
+    def test_graft_with_mutations_and_unrelated_valid_proofs(self):
+        old = [bytes([i]) for i in range(8)]
+        current = old + [bytes([i]) for i in range(8, 16)]
+        current[1], current[15] = b"late A", b"late B"
+        root = reference(current)
+        start = (reference(old), 8, 7, old[7], history.prove(old, 7))
+        for donor in range(16):
+            proof = history.prove(current, donor)
+            renewed = history.graft(*start, root, 16, donor, current[donor], proof)
+            expected = history.prove(current, 7) if donor < 8 else None
+            self.assertEqual(renewed, expected)
+            with self.assertRaises(ValueError):
+                history.graft(*start, root, 16, donor, b"wrong", proof)
+        with self.assertRaises(ValueError):
+            history.graft(*start, root, 16, 1, current[1], history.prove(old, 1))
+        with self.assertRaises(ValueError):
+            history.graft(*start, reference(old[:4]), 4, 0, old[0], history.prove(old[:4], 0))
+        changed = [*old[:7], b"changed"]
+        self.assertIsNone(history.graft(*start, reference(changed), 8, 7, changed[7],
+                                        history.prove(changed, 7)))
+
+    def test_untrusted_upper_path(self):
+        prior = [bytes([i]) for i in range(8)]
+        current = [b"changed", *prior[1:], *[bytes([i]) for i in range(8, 19)]]
+        head = reference(current)
+        args = (reference(prior), 8, 7, prior[7], history.prove(prior, 7), head, 19)
+        upper = history.project_path(head, 19, 7, 0, current[0], history.prove(current, 0))
+        self.assertEqual(history.try_graft(*args, upper), history.prove(current, 7))
+        for malformed in (None, "", b"", upper[1:], bytes(7 * 32)):
+            with self.assertRaises(ValueError):
+                history.try_graft(*args, malformed)
+        for offset in range(0, len(upper), 32):
+            changed = bytearray(upper)
+            changed[offset] ^= 1
+            self.assertIsNone(history.try_graft(*args, bytes(changed)))
+
+    def test_insufficient_donor_still_allows_archive_recovery(self):
+        records = [b"a", b"b", b"c"]
+        old = (reference(records[:1]), 1, 0, records[0], history.prove(records[:1], 0))
+        root = reference(records)
+        self.assertIsNone(history.graft(*old, root, 3, 2, records[2], history.prove(records, 2)))
+        renewed = history.advance(*old, suffix=records[1:])
+        self.assertTrue(history.verify(root, 3, 0, records[0], renewed))
+
     def test_restart_and_all_mountain_shapes(self):
         records = [i.to_bytes(2, "big") for i in range(70)]
         state = history.initial()

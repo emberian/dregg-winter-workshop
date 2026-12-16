@@ -14,6 +14,7 @@ if __package__:
         observations,
         publication,
         query,
+        receipt_activity,
         service,
     )
 else:
@@ -23,10 +24,23 @@ else:
     import observations
     import publication
     import query
+    import receipt_activity
     import service
 
 
 class PublicServiceTests(unittest.TestCase):
+    def test_compiled_receipt_recovery(self):
+        if "PUBLIC_AGENT_FIXTURES" not in os.environ:
+            self.skipTest("requires checked bank fixtures")
+        with tempfile.TemporaryDirectory() as tmp:
+            result = receipt_activity.exercise(
+                receipt_activity.TABLE.read_text(), Path(os.environ["PUBLIC_AGENT_FIXTURES"]),
+                Path(os.environ["PUBLIC_AGENT_CERT"]), Path(tmp)
+            )
+            self.assertEqual(result["last_1"], ("done", ["+accepted", "+graft", "+retain"]))
+            self.assertEqual(result["last_15"], ("waiting", ["+accepted", "-graft", "?awaitRepair"]))
+            self.assertEqual(result["fragment"], ("done", ["+accepted", "-graft", "+awaitRepair", "+retain"]))
+
     def test_reserved_tail(self):
         for waiting in range(1, ledger.CAPACITY + 1):
             version = ledger.MAX - waiting

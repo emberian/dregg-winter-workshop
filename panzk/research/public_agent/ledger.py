@@ -275,16 +275,15 @@ def renew(old_root, new_root, count, changed, request, answer, change_proof, ind
 def extend_receipt(old_root, new_root, old_count, count, index, leaf, proof, wire):
     """Check a taller opening. The receipt's original peak must still be intact."""
     require(old_count <= count, "count rollback")
-    _, path = history._open(old_root, old_count, index, leaf, proof)
+    _, old_height = history._locate(old_count, index)
     _, height = history._locate(count, index)
-    suffix = height - len(path)
+    suffix = height - old_height
     require(
         type(wire) is bytes and len(wire) == 32 * (suffix + count.bit_count() - 1),
         "wrong bridge length",
     )
-    hashes = [wire[i : i + 32].hex() for i in range(0, len(wire), 32)]
-    new = {"path": proof["path"] + hashes[:suffix], "peaks": hashes[suffix:]}
-    require(history.verify(new_root, count, index, leaf, new), "invalid bridge or changed old peak")
+    new = history.try_graft(old_root, old_count, index, leaf, proof, new_root, count, wire)
+    require(new is not None, "invalid bridge or changed old peak")
     return new
 
 
