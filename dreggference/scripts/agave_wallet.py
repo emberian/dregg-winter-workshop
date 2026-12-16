@@ -10,6 +10,7 @@ import os
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from reverse_order import child, message, send
@@ -86,7 +87,29 @@ def run(bank, origin, mint):
             recovery.stop()
 
 
-def _exercise(bank, origin, mint, recovery):
+def post_signed(data, stats):
+    wire = bytes.fromhex(data)
+
+    sig = rpc(
+        "sendTransaction",
+        base64.b64encode(wire).decode(),
+        {"encoding": "base64", "preflightCommitment": "confirmed"},
+    )
+    assert sig == enc(wire[1:65])
+    for _ in range(300):
+        status = rpc("getSignatureStatuses", [sig])["value"][0]
+        if status and status["confirmationStatus"] in ("confirmed", "finalized"):
+            assert not status["err"], status
+            meta = rpc("getTransaction", sig, {"commitment": "confirmed"})["meta"]
+            stats.append((len(wire), meta["computeUnitsConsumed"], meta["fee"]))
+            if len(stats) % 25 == 0:
+                print("confirmed", len(stats), flush=True)
+            return "ok"
+        time.sleep(0.05)
+    raise TimeoutError("transaction not confirmed")
+
+
+def _exercise(bank, origin, mint, recovery, *, retain=None, offer=None):
     genesis = dec(rpc("getGenesisHash"))
     rent = rpc("getMinimumBalanceForRentExemption", 8)
     send(bank, PROGRAM, genesis, rent)
@@ -96,25 +119,9 @@ def _exercise(bank, origin, mint, recovery):
     stage = {}
 
     def post(data):
-        wire = bytes.fromhex(data)
+        return post_signed(data, stats)
 
-        sig = rpc(
-            "sendTransaction",
-            base64.b64encode(wire).decode(),
-            {"encoding": "base64", "preflightCommitment": "confirmed"},
-        )
-        assert sig == enc(wire[1:65])
-        for _ in range(300):
-            status = rpc("getSignatureStatuses", [sig])["value"][0]
-            if status and status["confirmationStatus"] in ("confirmed", "finalized"):
-                assert not status["err"], status
-                meta = rpc("getTransaction", sig, {"commitment": "confirmed"})["meta"]
-                stats.append((len(wire), meta["computeUnitsConsumed"], meta["fee"]))
-                if len(stats) % 25 == 0:
-                    print("confirmed", len(stats), flush=True)
-                return "ok"
-            time.sleep(0.05)
-        raise TimeoutError("transaction not confirmed")
+    job = {}
 
     def handle(bank, tag):
         for line in bank.stdout:
@@ -161,13 +168,33 @@ def _exercise(bank, origin, mint, recovery):
                 net.extend(arg.split())
                 assert balance(net[0]) == NET and balance(net[1]) == 0
             elif recovery:
+                if op == "upload" and retain is not None:
+                    # These fields are fixed before releasing the first upload.
+                    job.update(
+                        genesis=rpc("getGenesisHash"),
+                        intent=origin.id.hex(),
+                        marker=key,
+                        pool=pool,
+                        terms=terms.hex(),
+                        line=stage["line"],
+                        stage=recovery.addr,
+                        writer=recovery.writer,
+                        sponsor=mint,
+                        deadline=recovery.deadline,
+                        reserve=recovery.reserve,
+                        program=enc(PROGRAM),
+                    )
+                    offer(job)
                 recovery.dispatch(bank, op, arg, stage, handle, post)
             else:
                 raise RuntimeError(op)
         raise RuntimeError("bank stopped before " + tag)
 
     scope = handle(bank, "scope")
-    with Recipient(scope, PROGRAM.hex(), AMOUNT, legacy_agave=True) as wallet:
+    session = Recipient(scope, PROGRAM.hex(), AMOUNT, legacy_agave=True)
+    with (
+        session if retain is None else nullcontext(retain.enter_context(session))
+    ) as wallet:
         wallet.issue(bank)
         invoice = bytes.fromhex(message(bank, "invoice"))
         assert len(invoice) == 169 and invoice[9:41] == bytes.fromhex(scope)
@@ -208,6 +235,15 @@ def _exercise(bank, origin, mint, recovery):
         pre_service = balance(mint)
         send(bank, "paid")
         partial = recovery is not None and recovery.partial
+        if retain is not None:
+            recipient, onward = wallet.prepare(bank, send, handle)
+            job.update(
+                recipient=enc(bytes.fromhex(recipient)),
+                onward=enc(bytes.fromhex(onward)),
+            )
+            assert handle(bank, "detached").split() == [job["recipient"], job["onward"]]
+            assert bank.wait(timeout=8) == 0 and recovery.actor is None
+            return wallet, job
         wallet.withdraw(bank, send, handle, interrupted=partial)
         if recovery:
             assert not balance(recovery.reserve) and not balance(recovery.addr)
@@ -288,59 +324,66 @@ def main():
         reverse_origin() as origin,
     ):
         mint = message(bank, "mint")
-        lib = Path(work) / "loopback.so"
-        src = Path(__file__).resolve().parents[2] / "consensus/agave/loopback.c"
-        subprocess.run(["gcc", "-shared", "-fPIC", src, "-ldl", "-o", lib], check=True)
-        with (Path(work) / "run.log").open("w+") as log:
-            validator = subprocess.Popen(
-                [
-                    "solana-test-validator",
-                    "--alpenglow",
-                    "--quiet",
-                    "--ledger",
-                    work + "/ledger",
-                    "--bind-address",
-                    "127.0.0.1",
-                    "--rpc-port",
-                    "18892",
-                    "--faucet-port",
-                    "19892",
-                    "--gossip-port",
-                    "21492",
-                    "--dynamic-port-range",
-                    "21000-21100",
-                    "--mint",
-                    mint,
-                    "--bpf-program",
-                    enc(PROGRAM),
-                    os.environ["DSIG_SOLANA_SBF_SO"],
-                ],
-                stdout=log,
-                stderr=log,
-                env=dict(os.environ, LD_PRELOAD=str(lib)),
-            )
-            try:
-                for _ in range(180):
-                    if validator.poll() is not None:
-                        log.seek(0)
-                        raise RuntimeError(
-                            log.read()[-1000:]
-                            + "".join(
-                                p.read_text()[-1800:]
-                                for p in (Path(work) / "ledger").glob("validator*.log")
-                            )
+        with validator(work, mint):
+            run(bank, origin, mint)
+
+
+@contextmanager
+def validator(work, mint, extra=()):
+    lib = Path(work) / "loopback.so"
+    src = Path(__file__).resolve().parents[2] / "consensus/agave/loopback.c"
+    subprocess.run(["gcc", "-shared", "-fPIC", src, "-ldl", "-o", lib], check=True)
+    with (Path(work) / "run.log").open("w+") as log:
+        validator = subprocess.Popen(
+            [
+                "solana-test-validator",
+                "--alpenglow",
+                "--quiet",
+                "--ledger",
+                work + "/ledger",
+                "--bind-address",
+                "127.0.0.1",
+                "--rpc-port",
+                "18892",
+                "--faucet-port",
+                "19892",
+                "--gossip-port",
+                "21492",
+                "--dynamic-port-range",
+                "21000-21100",
+                "--mint",
+                mint,
+                "--bpf-program",
+                enc(PROGRAM),
+                os.environ["DSIG_SOLANA_SBF_SO"],
+                *extra,
+            ],
+            stdout=log,
+            stderr=log,
+            env=dict(os.environ, LD_PRELOAD=str(lib)),
+        )
+        try:
+            for _ in range(180):
+                if validator.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(
+                        log.read()[-1000:]
+                        + "".join(
+                            p.read_text()[-1800:]
+                            for p in (Path(work) / "ledger").glob("validator*.log")
                         )
-                    try:
-                        if rpc("getSlot", {"commitment": "confirmed"}) > 1:
-                            break
-                    except OSError:
-                        pass
-                    time.sleep(0.2)
-                assert balance(mint) > 0
-                run(bank, origin, mint)
-            finally:
-                validator.terminate()
-                validator.wait(timeout=25)
+                    )
+                try:
+                    if rpc("getSlot", {"commitment": "confirmed"}) > 1:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.2)
+            assert balance(mint) > 0
+            yield
+        finally:
+            validator.terminate()
+            validator.wait(timeout=25)
 
 
 if __name__ == "__main__":
