@@ -12,3 +12,4 @@ for file in "$DREGG_PROGRAM_SO" "$DREGG_FILL_ADAPTER_SO" dreggference/evm/artifa
 done
 cargo test --offline --locked -j2 -p dreggference-sdk --test personal_continuation -- --ignored --exact cold_continuation --test-threads=1 --nocapture
 test -s "$DWW_PERSONAL_RUN/recovered"
+test -s "$DWW_PERSONAL_RUN/refund/recovered"
