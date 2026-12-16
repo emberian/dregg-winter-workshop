@@ -54,9 +54,12 @@ desktop Chrome and a platform passkey are a good starting point.
      in fees plus a rent reserve.
    * **Ethereum** uses an injected browser wallet on Sepolia. The escrow
      charges the public account directly. No vault deposit is needed.
-     Use an RPC with safe or finalized block support. Each deposit can
-     take 6–16 minutes or longer to clear, even after a wallet reports
-     successful inclusion. Activity reports the current safe block.
+     Use an RPC with safe or finalized block support. For **one paid
+     token**, the current worker can start once it independently verifies
+     the exact opening in a canonical block. Payment is provisional and the
+     operator bears the risk of a reorganization. For **two or more paid
+     tokens**, each deposit waits for safe or finalized confirmation.
+     This can take 6–16 minutes or longer. The order shows both heights.
 4. Review the cap, select **Fund and run** and keep the tab open.
    An offer does not reserve the worker. After a long wait, the buyer
    checks availability again before sharing the admission secret.

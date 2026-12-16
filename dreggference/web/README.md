@@ -2,6 +2,39 @@
 
 ## Image
 
+Use **Play** or scrub the strip. The blue dial changes the playback rate.
+Arrow keys on the strip move one second. Shift and an arrow move one tenth
+of a second. Select **Relations** for [cables](https://fi-demo.dregg.pro/#image/inference/patch)
+or [copper](https://fi-demo.dregg.pro/#image/inference/copper) and follow a
+physical lead to its linked object.
+
+* Select a layer, then a chip, to follow the encrypted row and the two
+  branches that compute the response. **Follow playback** releases the selection.
+* [CPU · SIMD](https://fi-demo.dregg.pro/#image/inference/simd) fixes the first
+  projection and broadcasts eight editable inputs across 64 columns. The
+  public weights are extracted from the actual pinned model. The test row
+  is independent of the buyer. Run
+  `python3 scripts/bonsai-slice.py MODEL.gguf --check` to verify that sample.
+* [WebGPU checks](https://fi-demo.dregg.pro/#image/inference/gpu) shows
+  256 local threads and their slots for the selected shape. It illustrates
+  the optional browser backend. The recorded two-token purchase used CPU setup.
+* Under **Proof**, select a ring word and trace one of 32 bit pairs to
+  its exact proof bytes. The SLAB panel can also reconstruct the first
+  Merkle root independently of full proof verification.
+
+### Local rebuilding preview
+
+From this directory run `npm run preview:watch` with built WASM files
+already in `public`. Open [local Image](http://127.0.0.1:4186/#image).
+The loopback server publishes complete Vite builds, keeps the last
+working version on build errors and reloads open tabs at the same URL.
+It reads public activity and status from fi-demo. It never forwards POSTs
+or buyer credentials. Model purchases use the deployed origin.
+The watch process does not recompile Rust. Repeat the WASM build for
+Rust changes. Use `PREVIEW_PORT` to choose a different loopback port.
+
+### Recorded examples
+
 [Encrypted inference](https://fi-demo.dregg.pro/#image/inference) follows
 a two-token purchase on Devnet. Choose [the browser settlement](https://fi-demo.dregg.pro/#image/browser),
 [a Solana transfer](https://fi-demo.dregg.pro/#image/transfer),
