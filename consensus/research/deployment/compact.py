@@ -68,6 +68,18 @@ def pack(archive):
 
 def receive(packet, pins, approved=None):
     """approved=None explicitly selects full transport. No policy from packet."""
+    doc = restore(packet, pins, approved)
+    records = {}
+    for name, labels in GROUPS.items():
+        requests = [pins["policy"][label] for label in labels]
+        answers = observe_credits(pins["anchor"], requests, doc[name])
+        for label, record in zip(labels, answers, strict=True):
+            records[label] = record.hex()
+    return records
+
+
+def restore(packet, pins, approved):
+    """Decode and reconstruct account images. No bank has been accepted yet."""
     doc = decode(packet)
     check(set(doc) == {*GROUPS, "blobs"}, "envelope")
     a = pins["anchor"]
@@ -79,7 +91,6 @@ def receive(packet, pins, approved=None):
     for ref, hexdata in doc["blobs"].items():
         check(h(bytes.fromhex(hexdata)).hex() == ref, "blob digest")
     total = 0
-    records = {}
     for name in GROUPS:
         w = doc[name]
         for row in w["changes"]:
@@ -88,11 +99,7 @@ def receive(packet, pins, approved=None):
                     image["data"] = doc["blobs"][image.pop("data_ref")]
                     total += len(image["data"])
                     check(total <= 32 << 20, "expanded size")
-        requests = [pins["policy"][label] for label in GROUPS[name]]
-        answers = observe_credits(a, requests, w)
-        for label, record in zip(GROUPS[name], answers, strict=True):
-            records[label] = record.hex()
-    return records
+    return doc
 
 
 def test(approved):
