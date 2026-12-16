@@ -223,7 +223,77 @@ mod bench {
         assert_eq!(seen, 2304);
         eprintln!("masked rows={seen} tag_bytes={} scan_s={scan:.6} tag_s={tags:.6} seed_only_s={streaming:.6} cached_s={caching:.6} controls_s={:.6} trits=reject stale=reject wrong_matrix=reject wrong_key=reject reused_mask_forgery=accept fresh_mask_forgery=reject",4*seen,control.unwrap());
     }
+    include!("matched.rs");
+
+    // This local control alternates checking inside the same process so
+    // allocation, weight layout, prompt and IPC stay fixed across both arms.
+    pub fn paired() {
+        let mut f = File::open(std::env::args().nth(1).unwrap()).unwrap();
+        let index = std::fs::read_to_string("index").unwrap();
+        let mut tables = vec![];
+        let key = from_os_rng();
+        let b = pilot(&key);
+        let mut prep = 0.;
+        let t0 = Instant::now();
+        for (i, line) in index.lines().enumerate() {
+            let c = columns(&mut f, line);
+            let (tags, d) = timed(|| masked(&c, &key, i, &b));
+            prep += d;
+            let w = Matrix::new(c);
+            assert!(w.col_l1() * 511 <= P / 2);
+            tables.push((w, tags));
+        }
+        assert_eq!(tables.len(), 256);
+        eprintln!(
+            "ready_s={:.6} helper_setup_s={prep:.6}",
+            t0.elapsed().as_secs_f64()
+        );
+        let mut counts = [0; 7];
+        let mut times = [[0.; 2]; 7];
+        serve(|i, t, k, n, x| {
+            let (w, public) = &tables[i];
+            let trial = t / 9;
+            project(w, k, n, x, |a, rows| {
+                assert_eq!(rows, if t % 9 == 0 { 5 } else { 1 });
+                assert!(a.iter().all(|z| (-511..=511).contains(z)));
+                let v: Vec<_> = a.iter().map(|&u| residue(u as i64) as u64).collect();
+                let (y, dt) = timed(|| w.scan_rows::<4>(&v, P));
+                times[trial][0] += dt;
+                if MATCHED[trial] {
+                    let now = Instant::now();
+                    for (row, ans) in a.chunks_exact(k).zip(y.chunks_exact(n)) {
+                        let tau = tag(public, row);
+                        assert!(verify(&key, i, row, ans, tau, b[..n].iter().copied()));
+                        counts[trial] += 1;
+                    }
+                    times[trial][1] += now.elapsed().as_secs_f64();
+                }
+                y.into_iter()
+                    .map(|v| {
+                        if v > P / 2 {
+                            v as i64 - P as i64
+                        } else {
+                            v as i64
+                        }
+                    })
+                    .collect()
+            })
+        });
+        for (i, checking) in MATCHED.into_iter().enumerate() {
+            assert_eq!(counts[i], if checking { 2304 } else { 0 });
+            eprintln!(
+                "trial={i} checked_rows={} scan_ms={:.3} tag_verify_ms={:.3}",
+                counts[i],
+                times[i][0] * 1000.,
+                times[i][1] * 1000.
+            );
+        }
+    }
 }
 fn main() {
-    bench::run();
+    if std::env::args().nth(2).as_deref() == Some("paired") {
+        bench::paired()
+    } else {
+        bench::run();
+    }
 }

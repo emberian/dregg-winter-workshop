@@ -1,5 +1,7 @@
 # What can survive an encrypted step?
 
+The [whole-model follow-up](whole-bonsai.md) measures a practical use for reversible updates in speculative generation and compares it with delaying the last flush.
+
 These experiments extend the [stack checker](vfhe-ffn.md) and the [TPU work](tpu-bonsai.md). The first one ran against the 27B model. The others use extracted encrypted operands or algebraic controls.
 
 ## A small record of what the recurrent state forgot

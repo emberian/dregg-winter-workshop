@@ -1,0 +1,244 @@
+{
+  "date": "2026-12-16",
+  "device": "AMD Radeon 890M (RADV STRIX1), Ryzen AI 9 HX PRO 370",
+  "scope": "C127 Fast30 1024, ten data primes and one special. Three biased gated FFNs, 64 input and output channels, 128 hidden channels, 9216 positions. One encrypted input per run. Warm synchronized wall times from resident input through readback and any CPU checks. Excludes setup, host-to-device input upload, network, independent controls and decryption.",
+  "comparison": "Same activations, biases, coefficients and residuals in tiled Vulkan FP32. Twenty measured clears after three warmups. Checked against the FP64 reference. Encrypted variants rotate order among three repetitions. Concurrent fence is the overlap of CPU check and host fence wait intervals. clear_fp32_gpu_ms is host wall through the synchronized compute fence. median_bare_wall_ms is the Bare median wall time, including final readback. Per-repetition gpu_ms uses the device timestamp interval.",
+  "runs": [
+    {
+      "assignment": "12 verifier threads, main pinned to CPU 0 and eleven CPU workers pinned separately to CPUs 1-11. New verifier caller inherits CPU 0.",
+      "keygen_encrypt_ms": 132.174,
+      "clear_fp32_gpu_ms": 1.1311,
+      "clear_fp32_readback_wall_ms": 1.2949,
+      "clear_max_abs_err": 1.65e-07,
+      "ciphertext_bytes": [
+        70778880,
+        54263808,
+        35389440
+      ],
+      "trials": [
+        {
+          "rep": 0,
+          "mode": "Bare",
+          "wall_ms": 718.717,
+          "gpu_ms": 683.133,
+          "readback_ms": 33.026,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 555.1
+        },
+        {
+          "rep": 0,
+          "mode": "Serial",
+          "wall_ms": 2793.943,
+          "gpu_ms": 654.595,
+          "readback_ms": 168.732,
+          "check_ms": 1963.712,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2157.7
+        },
+        {
+          "rep": 0,
+          "mode": "Overlap",
+          "wall_ms": 2575.335,
+          "gpu_ms": 819.786,
+          "readback_ms": 203.785,
+          "check_ms": 2188.782,
+          "concurrent_fence_ms": 361.005,
+          "vs_clear": 1988.9
+        },
+        {
+          "rep": 1,
+          "mode": "Serial",
+          "wall_ms": 3008.77,
+          "gpu_ms": 691.209,
+          "readback_ms": 130.772,
+          "check_ms": 2174.616,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2323.6
+        },
+        {
+          "rep": 1,
+          "mode": "Overlap",
+          "wall_ms": 2586.574,
+          "gpu_ms": 867.601,
+          "readback_ms": 238.052,
+          "check_ms": 2167.091,
+          "concurrent_fence_ms": 525.004,
+          "vs_clear": 1997.6
+        },
+        {
+          "rep": 1,
+          "mode": "Bare",
+          "wall_ms": 719.808,
+          "gpu_ms": 687.072,
+          "readback_ms": 29.646,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 555.9
+        },
+        {
+          "rep": 2,
+          "mode": "Overlap",
+          "wall_ms": 2667.378,
+          "gpu_ms": 844.176,
+          "readback_ms": 209.687,
+          "check_ms": 2277.938,
+          "concurrent_fence_ms": 522.487,
+          "vs_clear": 2060.0
+        },
+        {
+          "rep": 2,
+          "mode": "Bare",
+          "wall_ms": 749.144,
+          "gpu_ms": 704.602,
+          "readback_ms": 41.896,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 578.6
+        },
+        {
+          "rep": 2,
+          "mode": "Serial",
+          "wall_ms": 3350.283,
+          "gpu_ms": 706.048,
+          "readback_ms": 181.852,
+          "check_ms": 2451.164,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2587.4
+        }
+      ],
+      "medians": {
+        "median_bare_wall_ms": 719.808,
+        "median_serial_ms": 3008.77,
+        "median_overlap_ms": 2586.574,
+        "speedup": 1.1632,
+        "vs_bare": 3.5934,
+        "bare_vs_clear": 555.9,
+        "checked_vs_clear": 1997.6
+      },
+      "checks": {
+        "changed_middle_word": "rejected",
+        "decrypt_ms": 32.445,
+        "max_abs_err": 0.0003145775
+      }
+    },
+    {
+      "assignment": "11 verifier threads, main and new verifier caller share CPUs 0 and 1. Ten CPU workers pinned separately to CPUs 2-11.",
+      "keygen_encrypt_ms": 120.64,
+      "clear_fp32_gpu_ms": 1.0791,
+      "clear_fp32_readback_wall_ms": 1.2531,
+      "clear_max_abs_err": 1.65e-07,
+      "ciphertext_bytes": [
+        70778880,
+        54263808,
+        35389440
+      ],
+      "trials": [
+        {
+          "rep": 0,
+          "mode": "Bare",
+          "wall_ms": 765.294,
+          "gpu_ms": 721.231,
+          "readback_ms": 41.44,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 610.7
+        },
+        {
+          "rep": 0,
+          "mode": "Serial",
+          "wall_ms": 3299.016,
+          "gpu_ms": 689.625,
+          "readback_ms": 149.889,
+          "check_ms": 2457.812,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2632.7
+        },
+        {
+          "rep": 0,
+          "mode": "Overlap",
+          "wall_ms": 2960.938,
+          "gpu_ms": 861.672,
+          "readback_ms": 228.738,
+          "check_ms": 2515.221,
+          "concurrent_fence_ms": 369.521,
+          "vs_clear": 2362.9
+        },
+        {
+          "rep": 1,
+          "mode": "Serial",
+          "wall_ms": 3469.802,
+          "gpu_ms": 719.524,
+          "readback_ms": 178.828,
+          "check_ms": 2559.322,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2769.0
+        },
+        {
+          "rep": 1,
+          "mode": "Overlap",
+          "wall_ms": 3167.254,
+          "gpu_ms": 866.059,
+          "readback_ms": 241.914,
+          "check_ms": 2707.754,
+          "concurrent_fence_ms": 511.203,
+          "vs_clear": 2527.6
+        },
+        {
+          "rep": 1,
+          "mode": "Bare",
+          "wall_ms": 772.863,
+          "gpu_ms": 716.303,
+          "readback_ms": 53.505,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 616.8
+        },
+        {
+          "rep": 2,
+          "mode": "Overlap",
+          "wall_ms": 2932.198,
+          "gpu_ms": 811.81,
+          "readback_ms": 253.258,
+          "check_ms": 2524.508,
+          "concurrent_fence_ms": 501.554,
+          "vs_clear": 2340.0
+        },
+        {
+          "rep": 2,
+          "mode": "Bare",
+          "wall_ms": 777.242,
+          "gpu_ms": 728.277,
+          "readback_ms": 45.873,
+          "check_ms": -0.0,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 620.3
+        },
+        {
+          "rep": 2,
+          "mode": "Serial",
+          "wall_ms": 3243.102,
+          "gpu_ms": 689.911,
+          "readback_ms": 172.355,
+          "check_ms": 2370.067,
+          "concurrent_fence_ms": 0.0,
+          "vs_clear": 2588.1
+        }
+      ],
+      "medians": {
+        "median_bare_wall_ms": 772.863,
+        "median_serial_ms": 3299.016,
+        "median_overlap_ms": 2960.938,
+        "speedup": 1.1142,
+        "vs_bare": 3.8311,
+        "bare_vs_clear": 616.8,
+        "checked_vs_clear": 2362.9
+      },
+      "checks": {
+        "changed_middle_word": "rejected",
+        "decrypt_ms": 31.083,
+        "max_abs_err": 0.0003537945
+      }
+    }
+  ]
+}

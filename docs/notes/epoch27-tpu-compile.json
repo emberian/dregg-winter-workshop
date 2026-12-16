@@ -1,0 +1,32 @@
+{
+  "target": "v5e:1x1",
+  "jax": "0.12.0.1",
+  "upstream": "8345ca30e4d4664c35d2f27805b7932b04dd1cac",
+  "scope": "Compiler estimates in bytes. 64 layers, 4096-token state, scalar decode and 32-row batches. No execution.",
+  "programs": {
+    "clear": {
+      "argument": 7629943808,
+      "output": 427296768,
+      "alias": 427295232,
+      "temp": 138649088
+    },
+    "record": {
+      "argument": 7629943808,
+      "output": 429602816,
+      "alias": 427295232,
+      "temp": 141859328
+    },
+    "prefill": {
+      "argument": 7629944320,
+      "output": 427296768,
+      "alias": 427295232,
+      "temp": 264840704
+    },
+    "replay": {
+      "argument": 7629944320,
+      "output": 427297280,
+      "alias": 427295232,
+      "temp": 263937536
+    }
+  }
+}

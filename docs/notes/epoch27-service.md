@@ -1,5 +1,7 @@
 # What should a 27B buyer purchase?
 
+The [matched follow-up](whole-bonsai.md) pairs the isolated buyer with its clear scan and measures native GPU generation, receipt capture and batched verification.
+
 The most useful boundary is **verified preparation followed by interchangeable scans**. A buyer can test the key-specific correction without sending an activation or reading the decryption key. The current service doesn't sell that artifact. A signed offer, a delivery check and a recovery policy must agree on what changed hands.
 
 The [whole-model comparison](epoch27.md) measured the arithmetic. This follow-up checks how the buyer, worker, meter and network fit together. It uses the same pinned 27B GGUF. No live service, chain or balance changed.

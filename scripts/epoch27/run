@@ -8,7 +8,7 @@ bin=$(realpath "${1:?binary directory}")
 model=$(realpath "${2:?path to the 27B MTP GGUF}")
 dir=${3:?new private output directory}
 arm=${4:-epoch}
-case $arm in epoch|r1|stock|buyer|mixer) ;; *) exit 2 ;; esac
+case $arm in epoch|r1|stock|buyer|mixer|matched) ;; *) exit 2 ;; esac
 mkdir -m 700 "$dir"
 cd "$dir"
 pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
@@ -16,6 +16,16 @@ pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
 "$bin/driver" "$model" index >index
 [[ $(wc -l <index) == 256 ]]
 python3 -B "$here/plan.py" --check --positions 9 --index index >plan.json
+if [[ $arm == matched ]]; then
+    # Same prompt and process layout for both arms within each pair.
+    # Extra local replay (AUDIT) would charge the verifier a second forward.
+    unset AUDIT
+    /usr/bin/time -v "$bin/driver" "$model" france paired "$bin/masked_pilot" paired >matched.log 2>&1
+    /usr/bin/time -v "$bin/driver" "$model" france paired "$bin/buyer" paired >buyer.log 2>&1
+    /usr/bin/time -v "$bin/driver" "$model" france paired "$bin/trit_tags" paired >tags.log 2>&1
+    python3 -B "$here/matched.py" . >result.json
+    exit
+fi
 if [[ $arm == epoch ]]; then
     if [[ ${GPU_REBUILD:-0} == 1 ]]; then test -x "$bin/rebuild"; fi
     "$bin/epoch" "$model" test-namespace

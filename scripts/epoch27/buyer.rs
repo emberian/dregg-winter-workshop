@@ -37,7 +37,14 @@ mod client {
             tx.flush().unwrap();
         }
     }
-    pub fn run(model: &str, mixer: bool) {
+    include!("matched.rs");
+    pub fn run(model: &str, mixer: bool, paired: bool) {
+        let requests = if paired {
+            MATCHED.iter().filter(|&&v| v).count()
+        } else {
+            1
+        };
+        let slots = requests * 9;
         let mut child = super::sandbox::isolated_worker(model, "worker");
         let mut tx = BufWriter::new(child.stdin.take().unwrap());
         let mut rx = BufReader::new(child.stdout.take().unwrap());
@@ -57,14 +64,14 @@ mod client {
             let (w, pack) = timed(|| Matrix::new(c));
             assert!(w.col_l1() * 511 <= P / 2);
             let (q, fill) = timed(|| {
-                (0..if local { 0 } else { 9 })
+                (0..if local { 0 } else { slots })
                     .map(|t| supply(&w, i, t, 0))
                     .collect::<VecDeque<_>>()
             });
             stock.push(q);
             checks.push(check);
             scales.push(w.scales.clone());
-            tables.push(local.then_some(w));
+            tables.push((local || paired).then_some(w));
             setup[0] += load + pack;
             setup[1] += prep;
             setup[2] += fill;
@@ -88,19 +95,33 @@ mod client {
                         z as i64
                     }
                 };
-                if let Some(w) = &tables[i] {
+                assert!(a.iter().all(|&v| (-511..=511).contains(&v)));
+                // An unmasked row stays inside the buyer. The worker never
+                // receives the reference inputs, not even during the paired run.
+                let clear = if paired {
+                    !MATCHED[t / 9]
+                } else {
+                    mixer && i % 4 == 1
+                };
+                if clear {
+                    let w = tables[i].as_ref().unwrap();
                     let v: Vec<_> = a
                         .iter()
                         .map(|&x| (x as i64).rem_euclid(P as i64) as u64)
                         .collect();
                     return w.scan_rows::<4>(&v, P).into_iter().map(center).collect();
                 }
-                assert_eq!(stock[i].len() + t, 9);
+                let slot = if paired {
+                    9 * MATCHED[..t / 9].iter().filter(|&&v| v).count() + t % 9
+                } else {
+                    t
+                };
+                assert_eq!(stock[i].len() + slot, slots);
                 let mut masked = Vec::with_capacity(k * rows);
                 let mut corrections = Vec::with_capacity(rows);
                 for (dr, row) in a.chunks_exact(k).enumerate() {
                     let packet = stock[i].pop_front().expect("mask exhausted");
-                    let r = expand(&packet.seed, i, t + dr, 0, k);
+                    let r = expand(&packet.seed, i, slot + dr, 0, k);
                     masked.extend(
                         row.iter()
                             .zip(r)
@@ -136,7 +157,7 @@ mod client {
         drop(tx);
         assert!(child.wait().unwrap().success());
         assert!(stock.iter().all(|q| q.is_empty()));
-        assert_eq!(calls, if mixer { 960 } else { 1280 });
+        assert_eq!(calls, if mixer { 960 } else { 1280 * requests });
         eprintln!(
             "verified scan calls={calls} sent={sent} received={received} mixer_local={mixer}"
         );
@@ -152,7 +173,8 @@ fn main() {
             assert_eq!(args.len(), 3);
             client::scan(&args[1]);
         }
-        Some("mixer") | None => client::run(&args[1], args.len() > 2),
-        _ => panic!("expected [mixer]"),
+        Some("paired") => client::run(&args[1], false, true),
+        Some("mixer") | None => client::run(&args[1], args.len() > 2, false),
+        _ => panic!("expected [mixer|paired]"),
     }
 }
