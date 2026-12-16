@@ -1137,6 +1137,186 @@ pub(crate) fn genesis_dummy_for_batch(step_vk_digest: Digest, lane_vars: usize) 
     }
 }
 
+/// Challenges at the common boundary before either a single-table or
+/// a joint inner sumcheck. The reference SSP1 recorder and SDW1 views
+/// must place every message and challenge in the same algebraic slots.
+pub(crate) struct UnifiedPrefixChallenges {
+    pub uni_r_outer: Vec<BinExt>,
+    pub bs_r_k: Vec<BinExt>,
+    pub bs_r_i: Vec<BinExt>,
+    pub bs_zp: Vec<BinExt>,
+    pub rf_r0: Vec<BinExt>,
+    pub rf_layer_r: Vec<Vec<BinExt>>,
+    pub r4fft_r0: Vec<BinExt>,
+    pub r4fft_layer_rho_j: Vec<Vec<BinExt>>,
+    pub r4fft_betas: Vec<[BinExt; 2]>,
+    pub uni_tr_zeta: BinExt,
+    pub uni_tr_eta: BinExt,
+}
+
+/// Record the fixed verifier regions following the caller-specific header
+/// and prior claims. SDW1 uses the spare base-fold lanes in its main arena
+/// for the high-degree product. SSP1 uses its existing auxiliary segment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_unified_prefix(
+    rec: &mut TranscriptRecorder,
+    proof: &UnifiedStepProof,
+    slots: &ParentSlots,
+    main: SegId,
+    aux: SegId,
+    prod_base: usize,
+    squeeze_to_slot: impl Fn(&mut TranscriptRecorder, SegId, SlotId) -> BinExt,
+    mut write: impl FnMut(SegId, usize, &[BinExt]),
+) -> Result<UnifiedPrefixChallenges, &'static str> {
+    let rounds = |rows: &[Vec<BinExt>], n, width| {
+        rows.len() == n && rows.iter().all(|row| row.len() == width)
+    };
+    let bs = proof.bshout.as_ref().ok_or("missing bshout proof")?;
+    let rf = proof.ring_frob.as_ref().ok_or("missing ring_frob proof")?;
+    let fg = proof.fft_gkr.as_ref().ok_or("missing fft_gkr proof")?;
+    if !rounds(&proof.outer, STEP_OUTER_VARS, 3)
+        || proof.word_finals.len() != STEP_NUM_WORD_REGIONS
+        || proof.be_finals.len() != STEP_NUM_BINEXT_REGIONS
+        || bs.k_rounds.len() != STEP_BSHOUT_LOG_K
+        || !rounds(&bs.prod_rounds, STEP_BSHOUT_LOG_N, STEP_BSHOUT_D + 1)
+        || bs.prod_finals.len() != STEP_BSHOUT_D
+        || !rounds(&bs.oh_rounds, STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, 3)
+        || rf.sc0_rounds.len() != RF_I_VARS
+        || rf.layers.len() != 5
+        || rf.layers.iter().enumerate().any(|(d, l)| {
+            !rounds(&l.rounds, RF_I_VARS, 3) || l.finals.len() != RF_LAYER_WIRES[d + 1]
+        })
+        || fg.layers.len() != STEP_R4FFT_LAYERS
+        || fg.layers.iter().enumerate().any(|(l, layer)| layer.rounds.len() != STEP_D_FINAL - 2 * l - 2)
+    {
+        return Err("bad unified prefix shape");
+    }
+    let slot_word = |slot: SlotId| slot as usize * 8;
+    let loc_word = |lane, slot| slot_word(SumcheckMap::slot_of(lane, slot));
+    let mut absorb = |rec: &mut TranscriptRecorder, seg, at, msg: &[BinExt]| {
+        write(seg, at, msg);
+        rec.absorb_witness_exts(seg, at, msg);
+    };
+    let squeeze_to_loc = |rec: &mut TranscriptRecorder, seg, lane, slot| {
+        squeeze_to_slot(rec, seg, SumcheckMap::slot_of(lane, slot))
+    };
+    let squeeze_vec = |rec: &mut TranscriptRecorder, seg, dst: &[SlotId]| -> Vec<_> {
+        dst.iter().map(|&s| squeeze_to_slot(rec, seg, s)).collect()
+    };
+
+    // 4a. Merged ragged outer sumcheck.
+    let _ = squeeze_vec(rec, main, &slots.uni_tau_outer);
+    let _ = squeeze_to_slot(rec, main, slots.uni_alpha_outer);
+    let mut uni_r_outer = Vec::with_capacity(STEP_OUTER_VARS);
+    for (k, msg) in proof.outer.iter().enumerate() {
+        absorb(rec, main, loc_word(slots.sc.uni_outer + k, 1), msg);
+        uni_r_outer.push(squeeze_to_loc(rec, main, slots.sc.uni_outer + k, 4));
+    }
+    for (m, fin) in proof.word_finals.iter().enumerate() {
+        absorb(rec, main, slot_word(slots.uni_word_finals[m][0]), fin);
+    }
+    for (m, fin) in proof.be_finals.iter().enumerate() {
+        absorb(rec, main, slot_word(slots.uni_be_finals[m][0]), fin);
+    }
+
+    // 4b. BinExtShout.
+    let _ = squeeze_vec(rec, main, &slots.bs_tau_i);
+    absorb(rec, main, slot_word(slots.bs_read), &[bs.read]);
+    let mut bs_r_k = Vec::with_capacity(STEP_BSHOUT_LOG_K);
+    for (k, msg) in bs.k_rounds.iter().enumerate() {
+        absorb(rec, main, loc_word(slots.sc.bshout_k + k, 1), msg);
+        bs_r_k.push(squeeze_to_loc(rec, main, slots.sc.bshout_k + k, 3));
+    }
+    absorb(rec, main, slot_word(slots.bs_t_val), &[bs.t_val, bs.e_val]);
+    let mut bs_r_i = Vec::with_capacity(STEP_BSHOUT_LOG_N);
+    for (k, msg) in bs.prod_rounds.iter().enumerate() {
+        absorb(rec, aux, loc_word(prod_base + k, 2), &msg[..6]);
+        absorb(rec, aux, loc_word(prod_base + SumcheckHighDegLayout::STRIDE + k, 0), &msg[6..]);
+        bs_r_i.push(squeeze_to_loc(rec, aux, prod_base + k, 1));
+    }
+    absorb(rec, main, slot_word(slots.bs_prod_finals[0]), &bs.prod_finals);
+    let _ = squeeze_vec(rec, main, &slots.bs_tau_m);
+    let _ = squeeze_vec(rec, main, &slots.bs_tau_i2);
+    let _ = squeeze_to_slot(rec, main, slots.bs_beta);
+    let mut bs_zp = Vec::with_capacity(3 + STEP_BSHOUT_LOG_N);
+    for (k, msg) in bs.oh_rounds.iter().enumerate() {
+        absorb(rec, main, loc_word(slots.sc.bshout_oh + k, 1), msg);
+        bs_zp.push(squeeze_to_loc(rec, main, slots.sc.bshout_oh + k, 4));
+    }
+    absorb(rec, main, slot_word(slots.bs_oh_finals[0]), &bs.oh_finals);
+    let _ = squeeze_to_slot(rec, main, slots.bs_gamma_ind);
+
+    // 4c. RingFrobGkr.
+    absorb(rec, main, slot_word(slots.rf_w_eval), &[rf.w_eval]);
+    let mut rf_r0 = Vec::with_capacity(RF_I_VARS);
+    for (k, msg) in rf.sc0_rounds.iter().enumerate() {
+        absorb(rec, main, loc_word(slots.sc.rf_sc0 + k, 1), msg);
+        rf_r0.push(squeeze_to_loc(rec, main, slots.sc.rf_sc0 + k, 3));
+    }
+    let mut sc0_fin_vals = Vec::with_capacity(12);
+    sc0_fin_vals.push(rf.c_val);
+    sc0_fin_vals.push(rf.p_val);
+    sc0_fin_vals.extend_from_slice(&rf.t_tab);
+    sc0_fin_vals.extend_from_slice(&rf.s_res);
+    absorb(rec, main, slot_word(slots.rf_c_val), &sc0_fin_vals);
+
+    let mut rf_layer_r = Vec::with_capacity(5);
+    for (d, lp) in rf.layers.iter().enumerate() {
+        if d > 0 {
+            let _ = squeeze_to_slot(rec, main, slots.rf_layer_gammas[d - 1]);
+        }
+        let mut lr = Vec::with_capacity(RF_I_VARS);
+        for (k, msg) in lp.rounds.iter().enumerate() {
+            absorb(rec, main, loc_word(slots.sc.rf_layers[d] + k, 1), msg);
+            lr.push(squeeze_to_loc(rec, main, slots.sc.rf_layers[d] + k, 4));
+        }
+        absorb(rec, main, slot_word(slots.rf_layer_finals[d][0]), &lp.finals);
+        rf_layer_r.push(lr);
+    }
+    let _ = squeeze_to_slot(rec, main, slots.rf_beta_f);
+    let _ = squeeze_to_slot(rec, main, slots.rf_beta_rf);
+
+    // 4d. Radix4FftGkr.
+    let r4fft_r0 = squeeze_vec(rec, main, &slots.r4fft_r0);
+    absorb(rec, main, slot_word(slots.r4fft_cw_val), &[fg.cw_val]);
+    let mut r4fft_layer_rho_j = Vec::with_capacity(STEP_R4FFT_LAYERS);
+    let mut r4fft_betas = Vec::with_capacity(STEP_R4FFT_LAYERS);
+    for (l, lp) in fg.layers.iter().enumerate() {
+        let mut rj = Vec::with_capacity(lp.rounds.len());
+        for (k, msg) in lp.rounds.iter().enumerate() {
+            absorb(rec, main, loc_word(slots.sc.r4fft_layers[l] + k, 1), msg);
+            rj.push(squeeze_to_loc(rec, main, slots.sc.r4fft_layers[l] + k, 5));
+        }
+        absorb(rec, main, slot_word(slots.r4fft_layer_finals[l][0]), &lp.finals);
+        let b0 = squeeze_to_slot(rec, main, slots.r4fft_betas[l][0]);
+        let b1 = squeeze_to_slot(rec, main, slots.r4fft_betas[l][1]);
+        r4fft_layer_rho_j.push(rj);
+        r4fft_betas.push([b0, b1]);
+    }
+
+    // 4f. Inner sumcheck challenges (exact order of `UnifiedStepCo::verify`!).
+    let _ = squeeze_to_slot(rec, main, slots.uni_alpha_in);
+    let _ = squeeze_to_slot(rec, main, slots.uni_gamma_w);
+    let _ = squeeze_to_slot(rec, main, slots.uni_gamma_be);
+    let _ = squeeze_vec(rec, main, &slots.uni_tail_bit);
+    let _ = squeeze_vec(rec, main, &slots.uni_tail_slot);
+    let _ = squeeze_vec(rec, main, &slots.uni_tail_lane);
+    let _ = squeeze_vec(rec, main, &slots.uni_tau_b);
+    let _ = squeeze_vec(rec, main, &slots.uni_tau_r);
+    let _ = squeeze_vec(rec, main, &slots.uni_tau_l);
+    let _ = squeeze_vec(rec, main, &slots.uni_tau_p);
+    let _ = squeeze_to_slot(rec, main, slots.uni_beta_t);
+    let _ = squeeze_to_slot(rec, main, slots.uni_beta_f);
+    let uni_tr_zeta = squeeze_to_slot(rec, main, slots.uni_tr_zeta);
+    let uni_tr_eta = squeeze_to_slot(rec, main, slots.uni_tr_eta);
+    let _ = squeeze_to_slot(rec, main, slots.uni_sqz_zeta);
+
+    Ok(UnifiedPrefixChallenges {
+        uni_r_outer, bs_r_k, bs_r_i, bs_zp, rf_r0, rf_layer_r,
+        r4fft_r0, r4fft_layer_rho_j, r4fft_betas, uni_tr_zeta, uni_tr_eta,
+    })
+}
+
 /// Replay the EXACT parent verifier `BinTranscript` byte-for-byte via [`TranscriptRecorder`],
 /// recording every `WitnessSpan`, `const_runs`, `refills`, and squeezed challenge word link!
 #[allow(clippy::too_many_arguments)]
@@ -1154,10 +1334,6 @@ pub fn record_parent_transcript(
     let rounds = |rows: &[Vec<BinExt>], n, width| {
         rows.len() == n && rows.iter().all(|row| row.len() == width)
     };
-    let u = &parent.unified;
-    let bs = u.bshout.as_ref().ok_or("missing bshout proof")?;
-    let rf = u.ring_frob.as_ref().ok_or("missing ring_frob proof")?;
-    let fg = u.fft_gkr.as_ref().ok_or("missing fft_gkr proof")?;
     let c = &parent.canopy;
     let (oh, _) = c.one_hot.as_ref().ok_or("missing Base4 one_hot")?;
     if !rounds(&c.k_rounds, STEP_CANOPY_LOG_K, 2)
@@ -1165,21 +1341,7 @@ pub fn record_parent_transcript(
         || c.prod_finals.len() != STEP_CANOPY_D
         || !rounds(oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N, 3)
         || !rounds(&c.lin_rounds, 7 + STEP_CANOPY_LOG_N, 2)
-        || !rounds(&u.outer, STEP_OUTER_VARS, 3)
-        || u.word_finals.len() != STEP_NUM_WORD_REGIONS
-        || u.be_finals.len() != STEP_NUM_BINEXT_REGIONS
-        || u.inner.len() != STEP_BIT_VARS
-        || bs.k_rounds.len() != STEP_BSHOUT_LOG_K
-        || !rounds(&bs.prod_rounds, STEP_BSHOUT_LOG_N, STEP_BSHOUT_D + 1)
-        || bs.prod_finals.len() != STEP_BSHOUT_D
-        || !rounds(&bs.oh_rounds, STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, 3)
-        || rf.sc0_rounds.len() != RF_I_VARS
-        || rf.layers.len() != 5
-        || rf.layers.iter().enumerate().any(|(d, l)| {
-            !rounds(&l.rounds, RF_I_VARS, 3) || l.finals.len() != RF_LAYER_WIRES[d + 1]
-        })
-        || fg.layers.len() != STEP_R4FFT_LAYERS
-        || fg.layers.iter().enumerate().any(|(l, layer)| layer.rounds.len() != STEP_D_FINAL - 2 * l - 2)
+        || parent.unified.inner.len() != STEP_BIT_VARS
     {
         return Err("bad recursive region shape");
     }
@@ -1483,115 +1645,13 @@ pub fn record_parent_transcript(
         rec.absorb_witness_exts(segs.alg_main, slot_word(slots.ss_value), &[parent.canopy.value]);
     }
 
-    // 4a. Merged ragged outer sumcheck.
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tau_outer);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_alpha_outer);
-    let mut uni_r_outer = Vec::with_capacity(STEP_OUTER_VARS);
-    for (k, msg) in parent.unified.outer.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.uni_outer + k, 1), msg);
-        uni_r_outer.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.uni_outer + k, 4));
-    }
-    for (m, fin) in parent.unified.word_finals.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.uni_word_finals[m][0]), fin);
-    }
-    for (m, fin) in parent.unified.be_finals.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.uni_be_finals[m][0]), fin);
-    }
-
-    // 4b. BinExtShout.
-    let bs_p = parent.unified.bshout.as_ref().ok_or("missing bshout proof")?;
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_i);
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_read), &[bs_p.read]);
-    let mut bs_r_k = Vec::with_capacity(STEP_BSHOUT_LOG_K);
-    for (k, msg) in bs_p.k_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.bshout_k + k, 1), msg);
-        bs_r_k.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.bshout_k + k, 3));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_t_val), &[bs_p.t_val, bs_p.e_val]);
-    let mut bs_r_i = Vec::with_capacity(STEP_BSHOUT_LOG_N);
-    for (k, msg) in bs_p.prod_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_BSHOUT_PROD_BASE + k, 2), &msg[..6]);
-        rec.absorb_witness_exts(segs.alg_aux, loc_word(AUX_BSHOUT_PROD_BASE + SumcheckHighDegLayout::STRIDE + k, 0), &msg[6..]);
-        bs_r_i.push(squeeze_to_loc(&mut rec, segs.alg_aux, AUX_BSHOUT_PROD_BASE + k, 1));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_prod_finals[0]), &bs_p.prod_finals);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_m);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.bs_tau_i2);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.bs_beta);
-    let mut bs_zp = Vec::with_capacity(3 + STEP_BSHOUT_LOG_N);
-    for (k, msg) in bs_p.oh_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.bshout_oh + k, 1), msg);
-        bs_zp.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.bshout_oh + k, 4));
-    }
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.bs_oh_finals[0]), &bs_p.oh_finals);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.bs_gamma_ind);
-
-    // 4c. RingFrobGkr.
-    let rf_p = parent.unified.ring_frob.as_ref().ok_or("missing ring_frob proof")?;
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_w_eval), &[rf_p.w_eval]);
-    let mut rf_r0 = Vec::with_capacity(RF_I_VARS);
-    for (k, msg) in rf_p.sc0_rounds.iter().enumerate() {
-        rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.rf_sc0 + k, 1), msg);
-        rf_r0.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.rf_sc0 + k, 3));
-    }
-    let mut sc0_fin_vals = Vec::with_capacity(12);
-    sc0_fin_vals.push(rf_p.c_val);
-    sc0_fin_vals.push(rf_p.p_val);
-    sc0_fin_vals.extend_from_slice(&rf_p.t_tab);
-    sc0_fin_vals.extend_from_slice(&rf_p.s_res);
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_c_val), &sc0_fin_vals);
-
-    let mut rf_layer_r = Vec::with_capacity(5);
-    for (d, lp) in rf_p.layers.iter().enumerate() {
-        if d > 0 {
-            let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.rf_layer_gammas[d - 1]);
-        }
-        let mut lr = Vec::with_capacity(RF_I_VARS);
-        for (k, msg) in lp.rounds.iter().enumerate() {
-            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.rf_layers[d] + k, 1), msg);
-            lr.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.rf_layers[d] + k, 4));
-        }
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.rf_layer_finals[d][0]), &lp.finals);
-        rf_layer_r.push(lr);
-    }
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.rf_beta_f);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.rf_beta_rf);
-
-    // 4d. Radix4FftGkr.
-    let fg_p = parent.unified.fft_gkr.as_ref().ok_or("missing fft_gkr proof")?;
-    let r4fft_r0 = squeeze_vec(&mut rec, segs.alg_main, &slots.r4fft_r0);
-    rec.absorb_witness_exts(segs.alg_main, slot_word(slots.r4fft_cw_val), &[fg_p.cw_val]);
-    let mut r4fft_layer_rho_j = Vec::with_capacity(STEP_R4FFT_LAYERS);
-    let mut r4fft_betas = Vec::with_capacity(STEP_R4FFT_LAYERS);
-    for (l, lp) in fg_p.layers.iter().enumerate() {
-        let mut rj = Vec::with_capacity(lp.rounds.len());
-        for (k, msg) in lp.rounds.iter().enumerate() {
-            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.r4fft_layers[l] + k, 1), msg);
-            rj.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.r4fft_layers[l] + k, 5));
-        }
-        rec.absorb_witness_exts(segs.alg_main, slot_word(slots.r4fft_layer_finals[l][0]), &lp.finals);
-        let b0 = squeeze_to_slot(&mut rec, segs.alg_main, slots.r4fft_betas[l][0]);
-        let b1 = squeeze_to_slot(&mut rec, segs.alg_main, slots.r4fft_betas[l][1]);
-        r4fft_layer_rho_j.push(rj);
-        r4fft_betas.push([b0, b1]);
-    }
-
-    // 4f. Inner sumcheck challenges (exact order of `UnifiedStepCo::verify`!).
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_alpha_in);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_gamma_w);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_gamma_be);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tail_bit);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tail_slot);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tail_lane);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tau_b);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tau_r);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tau_l);
-    let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.uni_tau_p);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_beta_t);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_beta_f);
-    let uni_tr_zeta = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_tr_zeta);
-    let uni_tr_eta = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_tr_eta);
-    let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.uni_sqz_zeta);
+    let UnifiedPrefixChallenges {
+        uni_r_outer, bs_r_k, bs_r_i, bs_zp, rf_r0, rf_layer_r,
+        r4fft_r0, r4fft_layer_rho_j, r4fft_betas, uni_tr_zeta, uni_tr_eta,
+    } = record_unified_prefix(
+        &mut rec, &parent.unified, slots, segs.alg_main, segs.alg_aux, AUX_BSHOUT_PROD_BASE,
+        squeeze_to_slot, |_, _, _| {},
+    )?;
 
     let mut uni_rho = Vec::with_capacity(STEP_BIT_VARS);
     for (k, msg) in parent.unified.inner.iter().enumerate() {
