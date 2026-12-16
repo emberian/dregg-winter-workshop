@@ -3430,8 +3430,10 @@ fn project_order(
 }
 
 fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    if body.get("change_note").is_some() {
-        return (400, json!({"error": "plaintext change_note is not accepted"}));
+    for key in ["change_note", "changeNote", "fee_note", "feeNote"] {
+        if body.get(key).is_some() {
+            return (400, json!({"error": format!("plaintext {key} is not accepted")}));
+        }
     }
     let sell_key = match body.get("sell_asset").and_then(Value::as_str) {
         Some(v) => v,
@@ -3709,11 +3711,20 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         },
     };
 
+    // Only a new L1 funding spend can anchor and deliver the pair. Do not
+    // accept discovery fields on a path that might silently drop them.
+    let dark = allow_dark_cow || settlement_mode == "dark_cow_queue" || settlement_mode == "dark_cow_netting";
+    if (dark || opt_order_leaf_idx.is_some())
+        && (body.get("drgdisc3_memos").is_some() || body.get("memo_hash").is_some())
+    {
+        return (400, json!({"error": "only new atomic orders can attach funding discovery"}));
+    }
+
     // LIVE DARK-COW NETTING ROUTE:
     // When `allow_dark_cow_netting: true` (or `settlement_mode` requests dark CoW), attempt
     // internal 3-custodian `DarkFbaSettlement` uniform-price netting against resting opposing
     // orders BEFORE touching any public AMM!
-    if allow_dark_cow || settlement_mode == "dark_cow_queue" || settlement_mode == "dark_cow_netting" {
+    if dark {
         // Immediate Dark CoW has no L1 spend instruction and uses the zero binding.
         // Never divert an authorized L1 funding proof by stripping its discovery pair.
         if opt_order_leaf_idx.is_none() && sp.binding != [0; 32] {
@@ -3954,9 +3965,6 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             Err(e) => return (400, json!({"error": e})),
         }
     } else {
-        if body.get("drgdisc3_memos").is_some() {
-            return (400, json!({"error": "pre-funded orders cannot attach a funding pair"}));
-        }
         None
     };
     let (order_leaf_idx, order_path, pool_root, before_root) = {
@@ -10027,23 +10035,35 @@ mod tests {
             SolanaSecurityTier::Standard128,
             [0xC2u8; 32],
         );
-        let q_resp = http_json(
-            &agent,
-            "POST",
-            &format!("{base}/v1/intent/swap"),
-            Some(json!({
-                "receive_descriptor": BASE64.encode(alice_desc.encode()),
-                "sell_asset": "usdc",
-                "buy_asset": "wsol",
-                "terms_bytes": BASE64.encode(alice_terms.encode()),
-                "fill_secret": hex_encode(&alice_fs),
-                "order_salt": hex_encode(&alice_os),
-                "allow_dark_cow_netting": true,
-                "settlement_mode": "dark_cow_netting",
-                "coreceipt_proof": alice_std,
-            })),
-        )
-        .unwrap();
+        let queue = json!({
+            "receive_descriptor": BASE64.encode(alice_desc.encode()),
+            "sell_asset": "usdc",
+            "buy_asset": "wsol",
+            "terms_bytes": BASE64.encode(alice_terms.encode()),
+            "fill_secret": hex_encode(&alice_fs),
+            "order_salt": hex_encode(&alice_os),
+            "allow_dark_cow_netting": true,
+            "settlement_mode": "dark_cow_netting",
+            "coreceipt_proof": alice_std,
+        });
+        let pair = fixture_pair(LeafTree::Pool5L1);
+        for pre_funded in [false, true] {
+            let mut mixed = queue.clone();
+            if pre_funded {
+                mixed["allow_dark_cow_netting"] = json!(false);
+                mixed["settlement_mode"] = json!("atomic_flash_swap");
+                mixed["order_leaf_idx"] = json!(a_idx);
+                mixed["memo_hash"] = json!(pair.memo_hash);
+            } else {
+                mixed["drgdisc3_memos"] = json!(pair.memos);
+            }
+            let (status, refused) = handle_intent_swap(&state, &mixed);
+            assert_eq!(status, 400);
+            assert_eq!(refused["error"], "only new atomic orders can attach funding discovery");
+            assert!(state.lock().unwrap().dark_cow_book.is_empty());
+        }
+        let q_resp = http_json(&agent, "POST", &format!("{base}/v1/intent/swap"), Some(queue))
+            .unwrap();
         assert_eq!(q_resp["settlement_route"], json!("dark_cow_queued"));
         assert_eq!(q_resp["order_source"], "immediate_spend_output");
         {
