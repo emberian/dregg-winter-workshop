@@ -70,11 +70,14 @@ async function readDeliveries(provider: Provider, router: string, deployment: bi
         log.topics?.length!==3 || rpcHex(log.topics[0],32)!==topic)
       throw new Error("Unexpected delivery log");
     const statementHash=rpcHex(log.topics[1],32);
-    const raw=hexToBytes(log.data,6816);
+    const cash = typeof log.data === "string" && log.data.length === 2 + 416 * 2;
+    const raw=hexToBytes(log.data,cash ? 416 : 6816);
     const word=(at:number)=>BigInt("0x"+bytesToHex(raw.subarray(at,at+32)));
-    if(word(0)!==32n || word(32)!==6738n || raw.subarray(6802).some(x=>x!==0))
+    if(word(0)!==32n || word(32)!==(cash ? 352n : 6738n) || raw.subarray(6802).some(x=>x!==0))
       throw new Error("Invalid delivery framing");
     const statement=raw.subarray(64,416);
+    if(cash && (statement.subarray(128,224).some(x=>x!==0) || !word(320) || !word(352)))
+      throw new Error("Invalid cash-out statement");
     // Spend statements pack uint128 amount and address recipient without ABI
     // padding. Reject noncanonical padding before reproducing that digest.
     if(statement.subarray(256,272).some(x=>x!==0) || statement.subarray(288,300).some(x=>x!==0) ||
@@ -96,6 +99,7 @@ async function openDeliveries(wallet: VaultWasm, scope: Uint8Array, deliveries: 
   const owned=[];
   for (const delivery of deliveries) {
     const {statement,memo}=delivery;
+    if(!memo.length) continue;
     let opened;
     try { opened=await wallet.discoverEvmNotes(scope,memo); }
     catch (error) {

@@ -7,6 +7,7 @@ import { createServer, preview } from "vite";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
+const cash = require("../../../docs/notes/p3-batch-cash-out.json");
 const pairs = require("../../../docs/notes/p3-paired-exits.json");
 const change = require("../../../docs/notes/p3-change-joint.json").runs[0];
 const split = require("../../../docs/notes/p3-split-delivery.json");
@@ -122,6 +123,12 @@ try {
       assert.ok((await result()).includes(String(throughExit / 1e9)));
       await page.selectOption("[data-recipient]", String(width - 1));
       const journey = await text("[data-journey]");
+      const fullExit = cash.runs.find((entry) => entry.rate === batch.result.rate).phases.find(p => p.exit);
+      await page.click("[data-cash] summary");
+      for (const [route, total] of [["solo", fullExit.controlTotal], ["shared", fullExit.total]]) {
+        await page.selectOption("[data-cash-route]", route);
+        assert.ok((await text("[data-cash-bill]")).includes((total / width).toLocaleString("en-US")));
+      }
       const paired = pairs.runs.find((entry) => entry.result.rate === batch.result.rate);
       await page.click("[data-pair] summary");
       for (const exit of paired.phases.filter((phase) => phase.exit)) {

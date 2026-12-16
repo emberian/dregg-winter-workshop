@@ -7,6 +7,7 @@ import { paymentBatch, number } from "./records";
 import { mountComputeCheck } from "./compute-check";
 import { mountMarketCheck } from "./market-check";
 import { mountPermissionCheck } from "./permission-check";
+import cashOuts from "../../../../docs/notes/p3-batch-cash-out.json";
 import pairedExits from "../../../../docs/notes/p3-paired-exits.json";
 import changeDelivery from "../../../../docs/notes/p3-change-joint.json";
 import splitDelivery from "../../../../docs/notes/p3-split-delivery.json";
@@ -224,6 +225,9 @@ function quoteCheck(root: HTMLElement) {
 function batchCheck(root: HTMLElement, run: string) {
   const batch = paymentBatch(run);
   const r = batch.result;
+  const cash = "rankCheck" in batch
+    ? cashOuts.runs.find((entry) => entry.rate === r.rate && entry.result.width === r.width)
+    : undefined;
   const paired = "rankCheck" in batch
     ? pairedExits.runs.find((entry) => entry.result.rate === r.rate)
     : undefined;
@@ -242,6 +246,13 @@ function batchCheck(root: HTMLElement, run: string) {
   <label>Follow a recipient<select data-recipient>${Array.from({length:r.width}, (_, i) =>
     `<option value="${i}">Recipient ${i+1}</option>`).join("")}</select></label>
   <div data-journey aria-live="polite"></div>
+  ${cash ? `<details data-cash><summary>Withdraw one note in full</summary>
+    <p>Each recipient withdraws the whole note to one public address. With no private change, there is no new note to deliver and no new root to publish.</p>
+    <label>Submission<select data-cash-route><option value="solo">Submit directly</option>
+      <option value="shared">Use a shared certificate</option></select></label>
+    <p data-cash-bill aria-live="polite"></p>
+    <small>Mean gas per recipient on the same full withdrawal proofs. A shared certificate can arrive first. Direct submission works without waiting for it.</small>
+  </details>` : ""}
   ${paired ? `<details data-pair><summary>Withdraw two payments together</summary>
     <p>Two different senders paid each recipient. Each wallet reopened, found its two notes and spent both in one proof to a single public address.</p>
     <label>Notes received<select data-note-pair>${paired.result.amounts.map((amount, i) =>
@@ -310,6 +321,19 @@ function batchCheck(root: HTMLElement, run: string) {
       `<p><strong>Reopen</strong> · Recipient ${i + 1} found 200 test wei using the wallet credential and public history.</p>` +
       exit.text + `<p>Through withdrawal · ${number(send.shared + exit.shared)} gas shared · ${number(send.direct + exit.direct)} gas solo</p>
       <small>Certificate and publication costs are split equally. The last scan found no spendable balance.</small>`;
+  }
+  if (cash) {
+    const route = root.querySelector<HTMLSelectElement>("[data-cash-route]")!;
+    const exit = cash.phases.find((phase) => phase.exit)!;
+    const showCash = () => {
+      const shared = route.value === "shared";
+      const gas = (shared ? exit.total : exit.controlTotal) / r.width;
+      const overhead = shared ? ` Includes ${number(exit.batch.gas / r.width)} gas for a share of the certificate.` : "";
+      root.querySelector("[data-cash-bill]")!.textContent =
+        `One payout transaction · ${number(gas)} gas per withdrawal.${overhead}`;
+    };
+    route.onchange = showCash;
+    showCash();
   }
   if (paired) {
     const pick = root.querySelector<HTMLSelectElement>("[data-note-pair]")!;

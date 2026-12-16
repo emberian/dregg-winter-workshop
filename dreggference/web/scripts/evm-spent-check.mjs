@@ -78,13 +78,14 @@ try {
     } };
     const wallet = {
       async discoverEvmNotes(_, bytes) {
+        assert.equal(bytes.length,6386);
         if (bytes[8] === 12) throw new Error("Invalid EVM memo");
         return options.stranger ? [] : [0, 1, 2].map(slot => ({ slot, commitment: hexToBytes(cm) }));
       },
       async evmNoteSpent(pool, commitment, index, nfs) {
         assert.equal(hex(pool), scope);
         assert.equal(hex(commitment), cm);
-        assert.equal(hex(nfs), hex(concatBytes(...[20, 21, 101, 102, 22, 23, 103, 104].map(n => hexToBytes(word(n))))));
+        assert.equal(hex(nfs), hex(concatBytes(...[20, 21, 101, 102, 22, 23, 103, 104, ...(options.cash ? [105,106] : [])].map(n => hexToBytes(word(n))))));
         checks.push(index);
         if (options.walletFailure) throw new Error("Custody stopped");
         return hex(nfs).slice(2).match(/.{64}/g).includes(word(100 + index).slice(2));
@@ -96,6 +97,33 @@ try {
     };
     return { requests, checks, run: () => discoverUnspentEvmPayments(provider, wallet, vault, router, 1n) };
   }
+  const { encodeDeliveredSpend } = await server.ssrLoadModule("/src/evm-delivered-exit.ts");
+  const empty = evmMemoHash(concatBytes(textBytes("DRGPN5K"), new Uint8Array(136)));
+  const withdrawal = concatBytes(hexToBytes(scope),hexToBytes(root),hexToBytes(word(105)),hexToBytes(word(106)),
+    empty, empty, empty, hexToBytes(word(0)), hexToBytes(word(150)), hexToBytes(word(9)), evmMemoHash(new Uint8Array()));
+  const proof = textBytes("DWWP3S03");
+  assert.ok(encodeDeliveredSpend(withdrawal, new Uint8Array(), proof));
+  for (const offset of [128,160,192,224,256,287,288,319,320]) {
+    const changed=withdrawal.slice();
+    changed[offset] ^= offset===287 ? 150 : offset===319 ? 9 : 1;
+    assert.throws(()=>encodeDeliveredSpend(changed,new Uint8Array(),proof));
+  }
+  const cashHistory = (logs, deliveries) => {
+    const statement = withdrawal.slice();
+    statement.fill(0,128,224);
+    const digest = evmMemoHash(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
+      statement.subarray(0,256),statement.subarray(272,288),statement.subarray(300)));
+    const event = {transactionHash:word(15),blockNumber:"0x7d1"};
+    deliveries.push({...event,address:router,topics:[topic("Delivery(bytes32,bytes32,bytes)"),hex(digest),hex(statement.slice(320))],
+      data:hex(concatBytes(hexToBytes(word(32)),hexToBytes(word(352)),statement))});
+    logs.push({...event,address:vault,topics:[spend,word(105),word(106),word(0)],data:hex(statement.slice(256,320))},
+      {...event,address:vault,topics:[memo,word(105)],data:hex(statement.slice(320))});
+  };
+  assert.deepEqual(await fixture({cash:true, edit:cashHistory}).run(), []);
+  await assert.rejects(fixture({cash:true,edit(logs, deliveries) {
+    cashHistory(logs,deliveries);
+    logs.at(-2).data=hex(new Uint8Array(64));
+  }}).run,/Spend differs/);
   const owner = fixture(), stranger = fixture({ stranger: true });
   const found = await owner.run();
   assert.deepEqual(owner.checks, [1, 2, 3, 4, 5]);

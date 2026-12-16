@@ -10,7 +10,7 @@ const gas = r => Number(BigInt(r.gasUsed));
 const sum = values => values.reduce((a,b)=>a+b,0);
 
 // Browser code. Only the public statement and proof leave each context.
-async function prove({address,router,invoice,i,schedule,exit,delivery,salted,amounts,slot,width,paired,cohort}) {
+async function prove({address,router,invoice,i,schedule,exit,delivery,salted,amounts,slot,width,paired,cohort,cash}) {
   const { VaultWasm } = await import("/src/vault.ts");
   const { readEvmSnapshot } = await import("/src/evm-snapshot.ts");
   const { randomBytes, bytesToHex, hexToBytes } = await import("/src/encoding.ts");
@@ -69,7 +69,13 @@ async function prove({address,router,invoice,i,schedule,exit,delivery,salted,amo
         outputs[j]={...note(BigInt(amounts[j])),ownerRoot:receivers[j].ownerRoot};
       }
     }
-    memo=await vault.sealEvmMemo(s.poolScope,asset,outputs,receivers,exit?3:1);
+    if (cash) {
+      for (const out of outputs) {
+        out.ownerRoot=new Uint8Array(32);
+        out.salt=new Uint8Array(24);
+      }
+      memo=new Uint8Array();
+    } else memo=await vault.sealEvmMemo(s.poolScope,asset,outputs,receivers,exit?3:1);
     memoHash=evmMemoHash(memo);
   } else memoHash=randomBytes(32);
   const spend={
@@ -126,6 +132,7 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
   const {rate,book,encode,wireCost,width,envelope}=rows.batch;
   const salted=!!rows.salted;
   const indices=Array.from({length:width},(_,i)=>i);
+  const cashOut=process.env.P3_CASH_OUT==="1";
   const paired=process.env.P3_PAIR_NOTES==="1";
   const cohorts=paired?2:1;
   const totalValue=200n*BigInt(width*cohorts);
@@ -201,14 +208,22 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
   const script=fileURLToPath(new URL("../../scripts/p3_joint.py",import.meta.url));
   let remaining=totalValue;
   for(let slot=-cohorts;slot<amounts.length;slot++) {
-    const cohort=exit ? 0 : slot+cohorts;
     const exit=slot>=0;
+    const cohort=exit ? 0 : slot+cohorts;
     if(exit) remaining-=BigInt(amounts[slot]*width*cohorts);
-    const expectedCount=deposits+width*3*(reports.length+1);
+    const cash=cashOut && exit;
+    const priorCount=deposits+width*3*reports.length;
+    const expectedCount=priorCount+(cash?0:width*3);
+    const publishPhase=async()=>{
+      if(!cash) return publish();
+      const next=await rpc("eth_call",{to:vault,data:sig("nextLeafIndex()")},"latest");
+      assert.equal(Number(BigInt(next)),priorCount);
+      return 0;
+    };
     const packets=[];
     for(const i of indices) {
       const wallet=await reopen(exit?credential(i,slot):30+i+cohort*width);
-      const packet=await wallet.page.evaluate(prove,{address:vault,router,invoice:exit&&delivery?undefined:invoices[i],i,schedule,exit,delivery,salted,amounts,slot,width,paired,cohort});
+      const packet=await wallet.page.evaluate(prove,{address:vault,router,invoice:exit&&delivery?undefined:invoices[i],i,schedule,exit,delivery,salted,amounts,slot,width,paired,cohort,cash});
       await wallet.page.context().close();
       if(exit) {
         const index=deposits+3*i+slot;
@@ -224,12 +239,12 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     if(delivery) {
       const p=packets[0];
       await refuse(router,encode("spend(bytes,bytes)",p.statement,p.proof));
-      await refuse(router,encode("spendDelivered(bytes,bytes,bytes)",p.statement,packets[1].memo,p.proof));
+      await refuse(router,encode("spendDelivered(bytes,bytes,bytes)",p.statement,cash?"00":packets[1].memo,p.proof));
     }
     const before=await rpc("evm_snapshot");
     const control=[];
     for (const data of solo) control.push(gas(await attempt(data,"0x0",router,successor)));
-    const ordinaryPublication=await publish();
+    const ordinaryPublication=await publishPhase();
     assert.equal(await balance(vault),remaining);
     assert.equal(await rpc("evm_revert",before),true);
     const relayStart=performance.now();
@@ -245,14 +260,14 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     const {paths,roots}=await recover(rpc,word,receipt.transactionHash,book,indices);
     assert.deepEqual(receipt.logs.map(l=>l.topics[1]),roots);
     assert.equal(await balance(vault),remaining+(exit?BigInt(amounts[slot]*width*cohorts):0n));
-    assert.equal(await count(),expectedCount-3*width);
+    assert.equal(await count(),priorCount);
     const via=(i,path,proof=packets[i].proof,memo=packets[i].memo)=>{
       const body=proof.slice(0,5696)+path+proof.slice(5696);
       return delivery ? encode("spendDeliveredViaBook(bytes,bytes,bytes)",packets[i].statement,memo,body)
         :encode("spendViaBook(bytes,bytes)",packets[i].statement,body);
     };
     if(delivery) {
-      await refuse(router,via(0,paths[0],packets[0].proof,packets[1].memo));
+      await refuse(router,via(0,paths[0],packets[0].proof,cash?"00":packets[1].memo));
       const p=packets[0];
       await refuse(router,encode("spendViaBook(bytes,bytes)",p.statement,p.proof.slice(0,5696)+paths[0]+p.proof.slice(5696)));
     }
@@ -279,7 +294,7 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     const stale=await attempt(calls[0],"0x0",router,successor,"0x0");
     assert.equal(stale.logs.length,0);
     for (const call of calls.slice(1)) await attempt(call,"0x0",router,successor);
-    await publish();
+    await publishPhase();
     assert.equal(await count(),expectedCount);
     assert.equal(await balance(vault),remaining);
     assert.equal(await rpc("evm_revert",race),true);
@@ -291,11 +306,11 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     assert.equal(gas(stale),spends[0].floor);
     await refuse(router,calls[0]);
     await refuse(router,solo[0]);
-    const publication=await publish();
+    const publication=await publishPhase();
     assert.equal(await count(),expectedCount);
     assert.equal(await balance(vault),remaining);
     const total=gas(receipt)+sum(spends.map(w=>w.gas))+publication;
-    const report={exit,slot,rate,salted,relayMs,scope:"DirectP3Lab",roots,batch:wireCost(candidate,gas(receipt)),
+    const report={exit,cash,slot,rate,salted,relayMs,scope:"DirectP3Lab",roots,batch:wireCost(candidate,gas(receipt)),
       attempts:packets.map(p=>p.attempts),walletMemoryBytes:packets.map(p=>p.walletMemoryBytes),
       threads:packets.map(p=>p.threads),workerHighWater:packets.map(p=>p.workerHighWater),
       spends,publication,total,perPayment:total/width,control,ordinaryPublication,
@@ -320,7 +335,7 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     }
   }
   const throughExit=sum(reports.map(r=>r.total));
-  console.log(JSON.stringify({batchSettled:true,rate,width,salted,split,paired,amounts,funding,depositRoot,throughExit,
+  console.log(JSON.stringify({batchSettled:true,rate,width,salted,cashOut,split,paired,amounts,funding,depositRoot,throughExit,
     ...(delivery?{encryptedDelivery:true,caps,invoiceRetained:false,coldScans:destinations.length,spentRescans:destinations.length,memoBytes:6386}:{}),
     ...(paired ? {incomingNotes:destinations.length*cohorts,withdrawals:destinations.length}
                : {perPaymentThroughExit:throughExit/width}),
