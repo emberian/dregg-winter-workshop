@@ -18,14 +18,15 @@
 
   function compare() {
     const budget = el("budget").value.trim();
+    const fees = el("expected-fees").value.trim();
     const limit = el("limit").value.trim();
     const purchaseId = el("expected-id").value.trim();
     if (!budget) {
-      report("comparison", purchaseId || limit ? "Enter a budget to compare this purchase." : "");
+      report("comparison", purchaseId || limit || fees ? "Enter a budget to compare this purchase." : "");
       return;
     }
     const isAmount = raw => /^(0|[1-9][0-9]*)$/.test(raw) && Number.isSafeInteger(Number(raw));
-    if (!isAmount(budget) || (limit && !isAmount(limit))) {
+    if (!isAmount(budget) || (limit && !isAmount(limit)) || (fees && !isAmount(fees))) {
       report("comparison", "Use whole quote units from 0 to 9,007,199,254,740,991.", "error");
       return;
     }
@@ -40,14 +41,16 @@
     try {
       api.validateServiceBill(bill, {
         budget: Number(budget), tier: el("expected-tier").value, model: el("expected-model").value,
+        ...(fees && { fees: Number(fees) }),
         ...(limit && { maxUnitPrice: Number(limit) }),
         ...(purchaseId && { purchaseId }),
       });
-      const headroom = Number(budget) - bill.buyer.reserved;
-      const margin = headroom === 0 ? "Reservation equals budget." :
+      const headroom = Number(budget) - bill.buyer.reserved - bill.buyer.fees;
+      const margin = headroom === 0 ? "Reservations plus fees equal budget." :
         headroom.toLocaleString("en-US") + " quote units under budget.";
       report("comparison", margin + " Tier and model match. " +
-        (limit ? "Rate within limit. " : "") +
+        (fees ? "Fees match. " : "") +
+        (limit && bill.workers.length ? "Rates within limit. " : "") +
         (purchaseId ? "Purchase ID matches." : "Purchase ID unchecked."), "ok");
     } catch (error) {
       report("comparison", error.message, "error");
@@ -70,17 +73,20 @@
     const {buyer, seller, workers, verified_steps: steps} = receipt;
     text("recovered", buyer.recovered);
     text("remaining", buyer.remaining);
+    const percent = amount => buyer.recovered ? amount * 100 / buyer.recovered : 0;
     let offset = 0;
-    for (const [key, amount] of [["change", buyer.change], ["refund", buyer.refunded], ["paid", buyer.paid]]) {
+    for (const [key, amount] of [["change", buyer.change], ["refund", buyer.refunded], ["paid", buyer.paid], ["fees", buyer.fees]]) {
       text(key, amount);
       const segment = el(key + "-bar");
-      segment.setAttribute("x", String(offset * 100 / buyer.recovered));
-      segment.setAttribute("width", String(amount * 100 / buyer.recovered));
+      segment.setAttribute("x", String(percent(offset)));
+      segment.setAttribute("width", String(percent(amount)));
       offset += amount;
     }
     text("seller", "The auction seller separately received " + seller.proceeds +
       " quote units. These proceeds are outside the buyer’s balance.");
-    text("steps", steps + " steps reported");
+    text("steps", steps + (steps === 1 ? " step reported" : " steps reported"));
+    el("no-leases").hidden = workers.length !== 0;
+    el("lease-table").hidden = workers.length === 0;
     for (const w of workers) {
       row("workers", [w.lease, w.ticks, w.unit_price, w.reserved, w.paid, w.refunded]);
     }
@@ -101,10 +107,10 @@
   function forget() {
     bill = undefined;
     for (const id of ["purchase", "tier", "model", "guarantee", "steps", "seller",
-      "recovered", "remaining", "change", "refund", "paid", "workers", "totals"]) {
+      "recovered", "remaining", "change", "refund", "paid", "fees", "workers", "totals"]) {
       el(id).replaceChildren();
     }
-    for (const name of ["change", "refund", "paid"]) {
+    for (const name of ["change", "refund", "paid", "fees"]) {
       el(name + "-bar").setAttribute("width", "0");
       el(name + "-bar").setAttribute("x", "0");
     }
@@ -121,6 +127,7 @@
     forget();
     el("budget").value = "";
     el("limit").value = "";
+    el("expected-fees").value = "";
     el("expected-id").value = "";
     el("expected-tier").selectedIndex = 0;
     el("expected-model").selectedIndex = 0;
@@ -160,7 +167,7 @@
     if (el("file").files.length) void openFiles(el("file").files);
   });
   el("clear").addEventListener("click", () => { clear(); el("open").focus(); });
-  for (const id of ["budget", "limit", "expected-tier", "expected-model", "expected-id"]) {
+  for (const id of ["budget", "limit", "expected-fees", "expected-tier", "expected-model", "expected-id"]) {
     el(id).addEventListener("input", () => {
       el("clear").hidden = false;
       compare();

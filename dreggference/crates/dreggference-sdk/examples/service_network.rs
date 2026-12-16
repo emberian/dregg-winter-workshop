@@ -1502,7 +1502,10 @@ fn export_synthetic(source: &Path, destination: &Path) -> Result<()> {
         return Err("invalid synthetic archive".into());
     }
     bill::save_new(destination, &bytes)?;
-    let digest = sha256(&[&bytes]).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let digest = sha256(&[&bytes])
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     println!("DREGG_SYNTHETIC_SHA256 {digest}");
     Ok(())
 }
@@ -1513,6 +1516,16 @@ fn export_synthetic(_source: &Path, _destination: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
+        Some("--describe") => {
+            let tier = match env::var("DREGG_AUCTION_TIER").as_deref() {
+                Ok("Standard128") => "Standard128",
+                Ok("Everyday80") | Err(env::VarError::NotPresent) => "Everyday80",
+                _ => return Err("unknown tier".into()),
+            };
+            let model = if model::real() { "registered" } else { "synthetic" };
+            println!(r#"{{"schema":"dregg.service.order.v1","mode":"local_fixture","unit":"quote","tier":"{tier}","model":"{model}","fees":0,"recovered":140,"seller":110,"workers":[{{"lease":1,"unit_price":2,"reserved":10,"max_ticks":5}},{{"lease":2,"unit_price":2,"reserved":10,"max_ticks":5}}],"requested_steps":4}}"#);
+            Ok(())
+        }
         Some("--operator") => operator::serve(),
         Some("--continue") => continue_purchase(),
         Some("--worker") => Ok(worker::serve()?),

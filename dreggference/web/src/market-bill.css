@@ -56,11 +56,13 @@ strong { display: block; font-size: 1.85rem; font-weight: 530; color: var(--ink)
 .change { --tone: #9ceabe; }
 .refund { --tone: #c4b3ff; }
 .paid { --tone: #ffb488; }
+.fees { --tone: #85d7fd; }
 rect { fill: var(--tone); }
 i { display: inline-block; width: .68rem; height: .68rem; border-radius: .15rem; margin-right: .45rem; background: var(--tone); }
-.parts, .fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.parts, .fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
 dt, label { font-size: .88rem; }
 .parts dd { font-size: 1.55rem; }
+.parts dd, .headline, td { overflow-wrap: anywhere; }
 .scroll { overflow: auto; }
 table { border-collapse: collapse; width: 100%; white-space: nowrap; }
 td, th { padding: .95rem .6rem; border-bottom: 1px solid var(--rule); text-align: right; font: .95rem var(--mono); }
@@ -91,7 +93,7 @@ footer { padding-bottom: 3rem; }
   .heading { gap: .5rem; }
   thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
   table, tbody, tfoot { display: block; }
-  tr { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--rule); padding: .5rem 0; }
+  tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); white-space: normal; border-top: 1px solid var(--rule); padding: .5rem 0; }
   th, td { text-align: left; border: 0; padding: .45rem; }
   tbody th::before { content: "Lease "; }
   th:first-child { display: flex; align-items: center; white-space: pre; }

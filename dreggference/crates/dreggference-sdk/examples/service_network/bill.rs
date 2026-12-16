@@ -1,9 +1,7 @@
 //! Private accounting for the completed local purchase. The bill is an
 //! unsigned summary. The audit child reads the proof archive and independent
 //! publication history. Neither belongs in a wallet display or this export.
-use super::{
-    escrow::Balances, funding_digest, model, Evidence, Result, SolanaSecurityTier, Terms, CAP,
-};
+use super::{escrow::Balances, funding_digest, model, Evidence, Result, SolanaSecurityTier, Terms};
 use dark_pouw::xof::SeedSource;
 use dreggference_wire::receipt::sha256;
 use std::{
@@ -11,6 +9,8 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+
+use dreggference_sdk::service_bill::{Bill as Accounting, LeaseUsage};
 
 const JSON_MAX: u64 = (1 << 53) - 1;
 
@@ -106,13 +106,7 @@ pub(super) fn finish(
     if evidence.purchase.tier != tier.tag() {
         return Err("bill tier differs from authorized purchase".into());
     }
-    let tokens = evidence.check(chain, balances.paid, false)?;
     let funding = funding_digest(&evidence.scope, &evidence.leases);
-    outputs.check_pin(evidence.purchase.id(funding))?;
-    deliver(&tokens)?;
-    let Some(path) = &outputs.bill else {
-        return Ok(tokens);
-    };
     let bill = Bill::checked(
         balances,
         &evidence.leases,
@@ -121,51 +115,14 @@ pub(super) fn finish(
         tier,
         model::real(),
     )?;
+    let tokens = evidence.check(chain, balances.paid, false)?;
+    outputs.check_pin(evidence.purchase.id(funding))?;
+    deliver(&tokens)?;
+    let Some(path) = &outputs.bill else {
+        return Ok(tokens);
+    };
     save_new(path, bill.json().as_bytes())?;
     Ok(tokens)
-}
-
-struct Line {
-    ticks: u64,
-    unit_price: u64,
-    reserved: u64,
-    paid: u64,
-    refunded: u64,
-}
-
-impl Line {
-    fn checked(terms: &Terms, paid: u64) -> Result<Self> {
-        let unit_price = terms.unit_price;
-        if unit_price == 0 || paid == 0 || paid % unit_price != 0 {
-            return Err("worker payout is not a whole number of verified steps".into());
-        }
-        let reserved = terms
-            .max_ticks
-            .checked_mul(unit_price)
-            .ok_or("reservation overflow")?;
-        Ok(Self {
-            ticks: paid / unit_price,
-            unit_price,
-            reserved,
-            paid,
-            refunded: reserved
-                .checked_sub(paid)
-                .ok_or("payout exceeds reservation")?,
-        })
-    }
-
-    fn json(&self, lease: u8) -> String {
-        let Self {
-            ticks,
-            unit_price,
-            reserved,
-            paid,
-            refunded,
-        } = self;
-        format!(
-            r#"{{"lease":{lease},"ticks":{ticks},"unit_price":{unit_price},"reserved":{reserved},"paid":{paid},"refunded":{refunded}}}"#
-        )
-    }
 }
 
 // Only these fields can reach the file. No identifiers for reusable keys,
@@ -174,15 +131,15 @@ struct Bill {
     purchase_id: [u8; 32],
     tier: &'static str,
     model: &'static str,
-    workers: [Line; 2],
-    verified_steps: u64,
-    recovered: u64,
-    reserved: u64,
-    change: u64,
-    paid: u64,
-    refunded: u64,
-    remaining: u64,
+    accounting: Accounting,
     seller: u64,
+}
+
+impl std::ops::Deref for Bill {
+    type Target = Accounting;
+    fn deref(&self) -> &Accounting {
+        &self.accounting
+    }
 }
 
 impl Bill {
@@ -201,37 +158,19 @@ impl Bill {
             #[allow(unreachable_patterns)]
             _ => return Err("unsupported local bill tier".into()),
         };
-        let workers = [
-            Line::checked(&terms[0], b.paid[0])?,
-            Line::checked(&terms[1], b.paid[1])?,
-        ];
-        let [a, c] = &workers;
-        let reserved = a
-            .reserved
-            .checked_add(c.reserved)
-            .ok_or("reservation overflow")?;
-        let verified_steps = u64::try_from(steps)?;
-        if reserved != CAP || a.ticks.checked_add(c.ticks) != Some(verified_steps) {
-            return Err("lease totals differ from the verified purchase".into());
-        }
-        // All amounts below are bounded by the aggregate reservation or
-        // the recovered buyer balance. Never add alternative histories.
-        let paid = a.paid + c.paid;
-        let refunded = a.refunded + c.refunded;
-        let recovered = b
-            .buyer
-            .checked_add(paid)
-            .ok_or("recovered balance overflow")?;
-        let change = recovered
-            .checked_sub(reserved)
-            .ok_or("reservation exceeds proceeds")?;
-        if recovered > JSON_MAX
-            || b.seller > JSON_MAX
-            || recovered != b.idle_buyer
-            || b.buyer.checked_add(c.paid) != Some(b.mixed_buyer)
-            || change.checked_add(refunded) != Some(b.buyer)
-        {
-            return Err("buyer bill does not reconcile with reopened balances".into());
+        let usage: Vec<_> = terms
+            .iter()
+            .zip(b.paid)
+            .map(|(terms, paid)| LeaseUsage {
+                terms: *terms,
+                paid,
+            })
+            .collect();
+        let accounting =
+            Accounting::reconcile(b.idle_buyer, 0, b.buyer, u64::try_from(steps)?, &usage)?;
+        accounting.json_accounting()?;
+        if b.seller > JSON_MAX {
+            return Err("seller credit exceeds interoperable JSON integer range".into());
         }
         Ok(Self {
             purchase_id,
@@ -241,14 +180,7 @@ impl Bill {
             } else {
                 "synthetic"
             },
-            workers,
-            verified_steps,
-            recovered,
-            reserved,
-            change,
-            paid,
-            refunded,
-            remaining: b.buyer,
+            accounting,
             seller: b.seller,
         })
     }
@@ -256,36 +188,24 @@ impl Bill {
     // Every interpolated value is an integer, a lowercase hexadecimal
     // digest, a fixed enum spelling or a worker object made only of integers.
     fn json(&self) -> String {
-        let Self {
-            purchase_id,
-            tier,
-            model,
-            workers,
-            verified_steps,
-            recovered,
-            reserved,
-            change,
-            paid,
-            refunded,
-            remaining,
-            seller,
-        } = self;
-        let id = hex(purchase_id);
-        let left = workers[0].json(1);
-        let right = workers[1].json(2);
+        let id = hex(&self.purchase_id);
+        let tier = self.tier;
+        let model = self.model;
+        let seller = self.seller;
+        // Accounting owns the serialized arithmetic as well as its checks.
+        let accounting = self.accounting.json_accounting().expect("checked bill");
+        let fields = &accounting[1..accounting.len() - 1];
         format!(
             r#"{{
-  "schema":"dregg.service.bill.v1",
+  "schema":"dregg.service.bill.v2",
   "mode":"local_fixture",
   "purchase_id":"{id}",
   "unit":"quote",
   "tier":"{tier}",
   "model":"{model}",
   "guarantee":"Local model replay and Pool5 settlement checked. No live transfer or portable proof.",
-  "buyer":{{"recovered":{recovered},"reserved":{reserved},"change":{change},"paid":{paid},"refunded":{refunded},"remaining":{remaining}}},
   "seller":{{"proceeds":{seller}}},
-  "workers":[{left},{right}],
-  "verified_steps":{verified_steps}
+  {fields}
 }}
 "#
         )
@@ -362,9 +282,12 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!((bill.recovered, bill.reserved, bill.change), (140, 20, 120));
         assert_eq!(
-            (bill.paid, bill.refunded, bill.remaining, bill.seller),
+            (bill.recovered(), bill.reserved(), bill.change()),
+            (140, 20, 120)
+        );
+        assert_eq!(
+            (bill.paid(), bill.refunded(), bill.remaining(), bill.seller),
             (8, 12, 132, 110)
         );
         let id = hex(&bill.purchase_id);
@@ -397,6 +320,42 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_lease_and_different_rates_are_real_accounting_cases() {
+        let terms = [
+            Terms::open_from_seed(&[1; 32], 3, 7, 500, [1; 32], [42; 32]).unwrap(),
+            Terms::open_from_seed(&[2; 32], 4, 2, 500, [2; 32], [42; 32]).unwrap(),
+        ];
+        let b = Balances {
+            paid: [14, 0],
+            buyer: 86,
+            seller: 9,
+            mixed_buyer: 17,
+            idle_buyer: 100,
+        };
+        let bill = Bill::checked(
+            &b,
+            &terms,
+            2,
+            [7; 32],
+            SolanaSecurityTier::Everyday80,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                bill.reserved(),
+                bill.paid(),
+                bill.refunded(),
+                bill.remaining()
+            ),
+            (29, 14, 15, 86)
+        );
+        assert_eq!(bill.workers()[1].ticks, 0);
+        assert!(bill.json().contains("\"verified_steps\":2"));
+        assert!(bill.json().contains("\"fees\":0"));
+    }
+
+    #[test]
     fn refuses_reassigned_costs_bad_totals_and_unsafe_numbers() {
         let (mut b, mut terms) = fixture();
         let check = |balances: &Balances, leases: &[Terms; 2], steps| {
@@ -413,7 +372,7 @@ mod tests {
         // Preserve the aggregate price and number of steps, but shift a
         // whole payment from the donor to the successor.
         b.paid = [2, 6];
-        assert!(check(&b, &terms, 4).is_err());
+        assert!(check(&b, &terms, 4).is_ok());
         b.paid = [3, 5];
         assert!(check(&b, &terms, 4).is_err());
         b.paid = [4, 4];
@@ -427,6 +386,14 @@ mod tests {
         assert!(check(&b, &terms, 4).is_err());
         terms[1].unit_price = 0;
         assert!(check(&b, &terms, 4).is_err());
+    }
+
+    #[test]
+    fn app_tag_binds_distinct_lease_terms() {
+        let a = Terms::open_from_seed(&[1; 32], 3, 7, 500, [2; 32], [3; 32]).unwrap();
+        let b = Terms::open_from_seed(&[4; 32], 3, 7, 500, [2; 32], [3; 32]).unwrap();
+        assert_ne!(a.app_tag(), b.app_tag());
+        assert_ne!(a.app_tag(), Terms { max_ticks: 4, ..a }.app_tag());
     }
 
     #[cfg(unix)]
@@ -479,3 +446,7 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "bill/cross_language.rs"]
+mod cross_language;

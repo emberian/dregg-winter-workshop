@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review or run the offline service_network purchase and keep a private aggregate bill."""
+"""Review and run the local service_network demo, preserving its result and bill."""
 import argparse
 import hashlib
 import json
@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug/examples/service_network"
-RESERVE, PROCEEDS = 20, 140
+MAX_AMOUNT = (1 << 53) - 1
 GUARANTEE = "Local model replay and Pool5 settlement checked. No live transfer or portable proof."
 
 
@@ -22,22 +22,22 @@ class Refused(Exception):
 
 
 def quote(text):
-    if not re.fullmatch(r"[0-9]{1,3}", text) or not 1 <= int(text) <= PROCEEDS:
-        raise argparse.ArgumentTypeError("choose a whole quote budget from 1 through 140")
+    if not re.fullmatch(r"[0-9]{1,16}", text) or not 1 <= int(text) <= MAX_AMOUNT:
+        raise argparse.ArgumentTypeError("choose a positive, exactly representable quote budget")
     return int(text)
 
 
 def parse():
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        description="Buy four verified Bonsai steps on a local Pool5 fixture. Review only unless --approve is present.",
+        description="Run the local Bonsai service demo on a Pool5 fixture. Review only unless --approve is present.",
         epilog="No wallet or RPC. Workers see the fixed test prompt. Keep the private bill outside the checkout.",
     )
     modes = parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--synthetic", action="store_true", help="four-layer test model")
     modes.add_argument("--registered-local", type=Path, metavar="GGUF", help="pinned Bonsai 2B on this machine")
     parser.add_argument("--budget", required=True, type=quote, metavar="QUOTE",
-                        help="maximum reservation, including unspent balance. This job needs 20.")
+                        help="maximum approved reservation plus fees")
     parser.add_argument("--tier", choices=("Everyday80", "Standard128"), default="Everyday80",
                         help="Pool5 proof tier (default Everyday80)")
     parser.add_argument("--bill", "--receipt", type=Path, metavar="FILE", help="new private JSON file, required on approval")
@@ -48,21 +48,63 @@ def parse():
     return parser.parse_args()
 
 
+def run_environment(args):
+    env = dict(DSIG_THREADS="2", RAYON_NUM_THREADS="2", DREGG_AUCTION_TIER=args.tier,
+               DREGG_SERVICE_BUDGET=str(args.budget))
+    if args.registered_local:
+        if not args.registered_local.is_file():
+            raise Refused("Missing registered model file. Nothing started.")
+        env["DREGG_BONSAI_2B_GGUF"] = str(args.registered_local.resolve())
+    return env
+
+
+def describe(args):
+    exe = args.executable.resolve()
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        raise Refused("Missing service_network binary. Build the SDK example or specify --executable.")
+    proc = subprocess.run([str(exe), "--describe"], env=run_environment(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
+    if proc.returncode or len(proc.stdout) > 8192:
+        raise Refused("Cannot obtain the selected demo order. Nothing started.")
+    order = document(proc.stdout)
+    model = "synthetic" if args.synthetic else "registered"
+    required = {"schema","mode","unit","fees","recovered","seller","workers","requested_steps","tier","model"}
+    if (not isinstance(order,dict) or set(order) != required
+            or order["schema"] != "dregg.service.order.v1" or order["mode"] != "local_fixture"
+            or order["unit"] != "quote" or order["tier"] != args.tier or order["model"] != model):
+        raise Refused("Unexpected demo order. Nothing started.")
+    def amount(value):
+        return type(value) is int and 0 <= value <= MAX_AMOUNT
+    if (not all(amount(order[k]) for k in ["fees","recovered","seller","requested_steps"])
+            or not isinstance(order["workers"],list) or not 0 <= len(order["workers"]) <= 256):
+        raise Refused("Invalid demo order quantities. Nothing started.")
+    for i,w in enumerate(order["workers"],1):
+        if (not isinstance(w,dict) or set(w) != {"lease","unit_price","reserved","max_ticks"}
+                or not all(amount(v) for v in w.values()) or w["lease"] != i
+                or w["unit_price"] == 0 or w["reserved"] != w["unit_price"] * w["max_ticks"]):
+            raise Refused("Invalid approved lease. Nothing started.")
+    total = sum(w["reserved"] for w in order["workers"]) + order["fees"]
+    if total > MAX_AMOUNT or total > order["recovered"] or order["requested_steps"] > sum(w["max_ticks"] for w in order["workers"]):
+        raise Refused("Demo order exceeds its available resources.")
+    return order
+
+
 def review(args):
-    model = "synthetic four-layer Bonsai" if args.synthetic else "registered Bonsai 2B (potentially hours of local proving)"
-    print(f"Offline purchase · {model} · Pool5 {args.tier}")
-    print("Local test wallets and ledger. Workers see the fixed prompt. No live transfer.")
-    print("Verified token IDs are saved separately and privately (default BILL.result.json).")
-    print("The final bill is an unsigned summary. It excludes real network and operator costs.")
-    print(f"Auction proceeds {PROCEEDS} quote · your limit {args.budget} · reserve {RESERVE} across two leases")
-    print("Each lease reserves 5 steps at 2 quote each. Request 2 verified steps from each worker.")
-    print("Expected bill 8 quote · unused reserve 12 · change 120 · expected buyer balance 132", flush=True)
-    if args.budget < RESERVE:
-        raise Refused("Budget below the required 20 quote reservation. Nothing started.")
     if args.approve and (os.name != "posix" or not all(hasattr(os, k) for k in ("fchmod", "O_DIRECTORY", "killpg", "link"))):
         raise Refused("Approval requires Unix private file publication and process groups. Nothing started.")
     if args.approve and args.bill is None:
         raise Refused("Approval requires --bill FILE. Nothing started.")
+    order = describe(args)
+    args.order = order
+    reserved = sum(w["reserved"] for w in order["workers"])
+    print(f"Local demo · {order['model']} Bonsai · Pool5 {args.tier}")
+    print("Local fixture wallets and fixed prompt. No live transfer or portable proof.")
+    print(f"Recovered {order['recovered']} quote · your limit {args.budget} · reserve {reserved} across {len(order['workers'])} leases · fees {order['fees']}")
+    for w in order["workers"]:
+        print(f"Lease {w['lease']} · up to {w['max_ticks']} steps · {w['unit_price']} quote per verified step")
+    print(f"Requested {order['requested_steps']} verified steps. The final bill reports actual work and refunds.", flush=True)
+    if args.budget < reserved + order["fees"]:
+        raise Refused("Budget below the approved reservation and fees. Nothing started.")
 
 
 def document(data):
@@ -96,23 +138,24 @@ def checked_result(data, bill):
     return expected
 
 
-def reconcile(data, tier, model, pin):
+def reconcile(data, tier, model, pin, budget, approved):
     bill = document(data)
     if not isinstance(bill, dict) or bill.get("purchase_id") != pin:
         raise Refused("Bill does not match the controller order. No file published.")
-    expected = {
-        "schema": "dregg.service.bill.v1", "mode": "local_fixture", "unit": "quote",
-        "tier": tier, "model": model, "purchase_id": pin, "guarantee": GUARANTEE,
-        "buyer": {"recovered": PROCEEDS, "reserved": RESERVE, "change": 120, "paid": 8,
-                  "refunded": 12, "remaining": 132},
-        "seller": {"proceeds": 110},
-        "workers": [{"lease": i, "ticks": 2, "unit_price": 2, "reserved": 10, "paid": 4, "refunded": 6}
-                    for i in (1, 2)],
-        "verified_steps": 4,
-    }
-    if json.dumps(expected, sort_keys=True) != json.dumps(bill, sort_keys=True):
-        raise Refused("Bill differs from the reviewed terms or expected settlement. No file published.")
-    return expected
+    # Share the presentation checks with browser and terminal consumers.
+    command = ["node", str(ROOT / "scripts/service-receipt.mjs"), "-",
+               "--budget", str(budget), "--tier", tier, "--model", model,
+               "--purchase-id", pin]
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf8") as order_file:
+        json.dump(dict(fees=approved["fees"], workers=[
+            {k:w[k] for k in ("lease","unit_price","reserved")} for w in approved["workers"]
+        ]), order_file)
+        order_file.flush()
+        result = subprocess.run(command + ["--order", order_file.name], input=data,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    if result.returncode:
+        raise Refused("Bill differs from approved budget or accounting. No file published.")
+    return bill
 
 
 def break_even(sent):
@@ -187,12 +230,7 @@ def execute(args):
     model = "synthetic" if args.synthetic else "registered"
     option = "--synthetic" if args.synthetic else "--registered-local"
     # Restrict the runner and all children to the selected local configuration.
-    env = dict(DSIG_THREADS="2", RAYON_NUM_THREADS="2", DREGG_AUCTION_TIER=args.tier,
-               DREGG_SERVICE_BUDGET=str(args.budget))
-    if args.registered_local:
-        if not args.registered_local.is_file():
-            raise Refused("Missing registered model file. Nothing started.")
-        env["DREGG_BONSAI_2B_GGUF"] = str(args.registered_local.resolve())
+    env = run_environment(args)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".service-") as folder:
         raw = Path(folder) / "audit.json"
         sidecar = Path(folder) / "controller.pin"
@@ -221,7 +259,7 @@ def execute(args):
         pin_bytes = sidecar.read_bytes()
         if not re.fullmatch(rb"[0-9a-f]{64}\n", pin_bytes):
             raise Refused("Malformed controller order pin. No file published.")
-        bill = reconcile(raw.read_bytes(), args.tier, model, pin_bytes[:64].decode("ascii"))
+        bill = reconcile(raw.read_bytes(), args.tier, model, pin_bytes[:64].decode("ascii"), args.budget, args.order)
         if delivery.is_symlink() or not delivery.is_file() or delivery.stat().st_size > 4096:
             raise Refused("Missing or oversized token result. No file published.")
         verified = checked_result(delivery.read_bytes(), bill)
@@ -245,6 +283,9 @@ def main():
     except Refused as exc:
         print(exc, file=sys.stderr)
         return 2
+    except subprocess.TimeoutExpired:
+        print("Local order description or bill validation timed out. No bill published.", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("Interrupted. Check the output destinations before running again.", file=sys.stderr)
         return 130
@@ -252,8 +293,9 @@ def main():
         print("Local file or process error. Check the output destinations before running again.", file=sys.stderr)
         return 1
     buyer = bill["buyer"]
-    print(f'{bill["verified_steps"]} verified steps · paid {buyer["paid"]} quote (4 each) · '
+    print(f'{bill["verified_steps"]} verified steps · paid {buyer["paid"]} quote · '
           f'refund {buyer["refunded"]} · buyer balance {buyer["remaining"]}')
+    print("Worker payments · " + " · ".join(f"lease {w['lease']}: {w['paid']} quote" for w in bill["workers"]))
     print("Private tokens and summary saved. Controller reference matched. " + GUARANTEE)
     if costs:
         a, b, sent_a, sent_b, x, y = costs
