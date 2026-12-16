@@ -1,6 +1,9 @@
 //! Two distinct consumers of the same unmodified Dragon's Breath transport.
 //! Test identities and a local ledger mirror. Neither the directory nor its
 //! receipt attests to settlement. Only the encrypted objects travel over TCP.
+#[allow(dead_code)]
+#[path = "../examples/market_courier.rs"]
+mod courier;
 #[path = "support/observer.rs"]
 mod observer;
 #[path = "support/watch_authority.rs"]
@@ -263,8 +266,8 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         (1 << OBSERVE) | (1 << REQUEST_COLLECTION),
         499,
     );
-    use std::io::Write;
-    let retained = std::env::temp_dir().join(format!("encrypted-pair-{}", std::process::id()));
+    let backup = courier::PrivateDir::new(&std::env::temp_dir()).unwrap();
+    let retained = backup.0.join("result");
     let publish_pair = |context, memo, pair: &[u8]| {
         let p = submit(replicas, &padded(pair)).unwrap();
         let epoch = p.receipt.epoch;
@@ -281,7 +284,7 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         }
         epoch
     };
-    let (terms, lease, watch_ticket, stale_pin, pin, cms, memo, mut controller, cap) = {
+    let (terms, lease, watch_ticket, stale_pin, pin, cms, memo, mut controller, cap, delivery) = {
         let owners = [wallet(11).descriptor(), wallet(12).descriptor()];
         let mut payer = ShieldedPayWordPayer::new(
             [4; 32],
@@ -324,13 +327,20 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         let pair = frames.concat();
         // Archive the original application ciphertext independently of
         // the courier's temporary ticket and both recipients' caches.
-        let mut archive = std::fs::File::create_new(&retained).unwrap();
-        archive.write_all(&pair).unwrap();
-        archive.sync_all().unwrap();
-        drop(archive);
+        courier::write_private(&retained, &pair).unwrap();
         let context =
             dreggference_wire::receipt::sha256(&[b"market/outputs/v1", &scope, &note.commitment()]);
         assert_eq!(publish_pair(context, memo, &pair), 7);
+        // An independent sealed ticket to the worker for the same pair.
+        // Only the worker should receive its capability. Its expected digest
+        // must arrive independently of either replica or ticket.
+        assert_eq!(pair.len(), courier::MAX_RECORD);
+        assert!(courier::publish(replicas, &owners[0], &[]).is_err());
+        assert!(courier::publish(replicas, &owners[0], &vec![0; courier::MAX_RECORD + 1]).is_err());
+        let delivery = (
+            courier::publish(replicas, &owners[0], &pair).unwrap(),
+            dreggference_wire::receipt::sha256(&[&pair]),
+        );
         (
             terms,
             note.commitment(),
@@ -341,6 +351,7 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
             memo,
             controller,
             cap,
+            delivery,
         )
     };
     let envelope = NoteDiscoveryEnvelope::decode(&watch_ticket).unwrap();
@@ -461,10 +472,26 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         roll();
     }
     assert_eq!(get(&ticket).unwrap(), sealed);
+    let (notice, expected) = delivery;
+    let receive = |seed, pin, wire: &[u8]| {
+        let recipient = FaceIdPrfCustody::from_prf_secret([seed; 32]).unwrap();
+        courier::receive(replicas, &recipient, pin, wire)
+    };
+    assert!(receive(55, expected, &notice).is_err());
+    assert!(receive(11, [1; 32], &notice).is_err());
+    let mut altered = notice.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(receive(11, expected, &altered).is_err());
+    let archived = receive(11, expected, &notice).unwrap();
+    assert!(archived.as_slice() == pair);
+    assert_eq!(scan(&archived, 11, 2, &memo).unwrap()[0].note.amount, 6);
     roll();
     assert!(get(&ticket).is_err());
+    assert!(receive(11, expected, &notice).is_err());
+    assert_eq!(scan(&archived, 11, 2, &memo).unwrap()[0].note.amount, 6);
     let epoch = publish_pair(context, memo, &std::fs::read(&retained).unwrap());
-    std::fs::remove_file(retained).unwrap();
+    drop(backup);
+    assert!(!retained.exists());
     assert!(epoch > 7);
     roll();
     let notice = discover(12, epoch).unwrap();
