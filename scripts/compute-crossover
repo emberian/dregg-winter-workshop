@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Offline encrypted Bonsai buyer comparison. See docs/notes/compute-crossover.md."""
+import argparse
+import math
+
+# C++ supervisor counters from confidential-operator.md. Includes HELLO.
+# Tokens -> (request count, input bytes, output bytes), excluding framing.
+COUNTERS = {
+    1: (195, 2306083, 4463082),
+    2: (292, 4597888, 8919158),
+    4: (486, 9181498, 17831310),
+}
+SETUP = {"warm": 0, "hbox": 13.97, "persvati": 19.07}
+# Private WebSocket purchase + replay, synthetic funding. No added guesses
+# about link time, cache state, payment or setup in these observations.
+WALL = {2: 29.63, 5: 76.4}
+
+
+def increment():
+    first, second = COUNTERS[1], COUNTERS[2]
+    step = tuple(b - a for a, b in zip(first, second))
+    if tuple(a + 3 * b for a, b in zip(first, step)) != COUNTERS[4]:
+        raise ValueError("lease counters disagree with affine traffic model")
+    return step
+
+
+def compare(tokens, local_ms, rtt_ms, up, down, setup_s, fee, rent):
+    leases = (tokens + 3) // 4
+    rounds, sent, received = increment()
+    # Optimistically omit every lease's constant overhead. With serial calls
+    # each reply follows the complete request, before the next request starts.
+    transfer_ms = (sent / up + received / down) * 8 / 1000
+    network_ms = transfer_ms + rounds * rtt_ms
+    floor_ms = network_ms + setup_s * 1000 / tokens
+    slack_ms = local_ms - floor_ms
+    return {
+        "leases": leases,
+        "service_lamports": 4 * tokens,
+        "outlay_lamports": 4 * tokens + leases * fee + rent,
+        "incremental_bytes": (sent + received) * tokens,
+        "network_ms_per_token": network_ms,
+        "floor_ms_per_token": floor_ms,
+        "remaining_ms_per_token": slack_ms,
+        "max_rtt_ms": max(0, rtt_ms + slack_ms / rounds),
+        "max_setup_s": max(0, (local_ms - network_ms) * tokens / 1000),
+    }
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--tokens", type=int, default=5, help="paid continuation tokens, 1–64")
+    p.add_argument("--local-ms", type=float, default=206, help="local decode ms per token")
+    p.add_argument("--rtt-ms", type=float, default=1, help="unloaded round trip")
+    p.add_argument("--up", type=float, default=1000, help="buyer payload Mbps")
+    p.add_argument("--down", type=float, default=1000, help="buyer payload Mbps")
+    setup = p.add_mutually_exclusive_group()
+    setup.add_argument("--setup-s", type=float, help="custom one-time preparation in seconds")
+    setup.add_argument("--cache", choices=SETUP, default="warm", help="charge one setup per run")
+    p.add_argument("--deposit-fee", type=int, default=0, help="assumed lamports per lease")
+    p.add_argument("--vault-rent", type=int, default=0, help="assumed once-only lamports")
+    a = p.parse_args()
+    if not 1 <= a.tokens <= 64 or a.deposit_fee < 0 or a.vault_rent < 0:
+        p.error("expected 1–64 paid tokens and nonnegative fee/rent")
+    seconds = SETUP[a.cache] if a.setup_s is None else a.setup_s
+    for x in [a.local_ms, a.up, a.down, a.rtt_ms, seconds]:
+        if not math.isfinite(x) or x < 0:
+            p.error("expected finite nonnegative timing and bandwidth")
+    if min(a.up, a.down, a.local_ms) <= 0:
+        p.error("bandwidth and local decode must be positive")
+    result = compare(a.tokens, a.local_ms, a.rtt_ms, a.up, a.down, seconds,
+                     a.deposit_fee, a.vault_rent)
+    print(f"Paid tokens {a.tokens}, local reference {a.local_ms:g} ms/token")
+    print(f"Scenario {a.up:g}/{a.down:g} Mbps up/down, {a.rtt_ms:g} ms RTT, "
+          f"{seconds:g} s setup, {a.deposit_fee} fee/lease, {a.vault_rent} rent")
+    for name, value in result.items():
+        print(name, round(value, 4))
+    if result["remaining_ms_per_token"] <= 0:
+        print("Local wins on latency even with free encrypted compute.")
+    else:
+        print("Latency crossover requires ALL omitted costs to fit the remaining time.")
+    print("Separate private WebSocket observations incl. replay, synthetic funding:")
+    for n, seconds in WALL.items():
+        print(f"{n} paid tokens in {seconds:g} s, {seconds/n:.3f} s/token, "
+              f"{seconds*1000/n/a.local_ms:.2f}x local reference time")
+
+
+if __name__ == "__main__":
+    main()
