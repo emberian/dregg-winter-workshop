@@ -1,0 +1,388 @@
+//! Private loopback buyer and provider mailbox, funded by the local D12 auction.
+#[path = "private_purchase/cold.rs"]
+mod cold;
+#[path = "funded_inference/escrow.rs"]
+mod escrow;
+use dreggference_sdk::dreggfi_router::{draw_os_bytes, DreggFiClientWallet};
+use dreggference_wire::pool5_payword::{
+    Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier,
+};
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+    time::Instant,
+};
+
+const QUOTE: [u8; 32] = [9; 32];
+fn tier() -> SolanaSecurityTier {
+    SolanaSecurityTier::Everyday80
+}
+fn root(n: u8) -> [u8; 32] {
+    DreggFiClientWallet::from_webauthn_prf([n; 32], None)
+        .unwrap()
+        .descriptor()
+        .owner_root
+}
+fn verify(terms: Terms, scope: [u8; 32], wire: &[u8]) -> Result<u32, String> {
+    let mut v = ShieldedPayWordVerifier::new(terms, scope, 5).map_err(|e| format!("{e:?}"))?;
+    v.verify_wire_tick(wire).map_err(|e| format!("{e:?}"))?;
+    Ok(v.current_voucher().tick)
+}
+
+// Every invocation reopens the last durable worker frame. A duplicate may
+// obtain another acknowledgement but cannot replace a newer frame.
+fn receive(dir: &Path, terms: Terms, scope: [u8; 32], wire: &[u8]) -> Result<u32, String> {
+    let tick = verify(terms, scope, wire)?;
+    let lock = fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let old = fs::read(dir.join("earned"));
+    let prior = match old {
+        Ok(b) if b == wire => return Ok(tick),
+        Ok(b) => verify(terms, scope, &b)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.to_string()),
+    };
+    if tick != prior + 1 || tick > 4 {
+        return Err("out of order".into());
+    }
+    let publish = || -> std::io::Result<()> {
+        let mut f = fs::File::create(dir.join("pending"))?;
+        f.write_all(wire)?;
+        f.sync_all()?;
+        fs::rename(dir.join("pending"), dir.join("earned"))?;
+        fs::File::open(dir)?.sync_all()
+    };
+    publish().map_err(|e| e.to_string())?;
+    Ok(tick)
+}
+
+// A fresh mailbox process gets only public terms and the signed-channel
+// payment frame. It never sees a payer seed or the inference prompt.
+fn mailbox(
+    dir: &Path,
+    terms: Terms,
+    scope: [u8; 32],
+    wire: &[u8; 108],
+    lose: bool,
+) -> std::io::Result<()> {
+    let mut r = Command::new(env::current_exe()?)
+        .arg(if lose { "deliver-drop" } else { "deliver" })
+        .arg(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = r.stdin.take().unwrap();
+    for b in [
+        &terms.pay_root,
+        &terms.payee_owner_root,
+        &terms.payer_refund_owner_root,
+        &scope,
+    ] {
+        pipe.write_all(b)?;
+    }
+    pipe.write_all(wire)?;
+    drop(pipe);
+    let response = r.wait_with_output()?;
+    if lose {
+        assert_eq!(response.status.code(), Some(75));
+        assert!(response.stdout.is_empty());
+    } else {
+        assert!(response.status.success());
+        assert_eq!(response.stdout, [verify(terms, scope, wire).unwrap() as u8]);
+    }
+    Ok(())
+}
+struct Worker(std::process::Child);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
+    let mut f = fs::File::create(dir.join("next"))?;
+    f.write_all(&leaf)?;
+    f.write_all(&[tick])?;
+    f.sync_all()?;
+    fs::rename(dir.join("next"), dir.join("credit"))?;
+    fs::File::open(dir)?.sync_all()
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let arg = env::args()
+        .nth(1)
+        .ok_or("expected full, cut, fault, lost, predelivery, withhold or timeout")?;
+    if arg == "prove" {
+        return cold::prove(Path::new(&env::args().nth(2).ok_or("missing directory")?));
+    }
+    if matches!(arg.as_str(), "deliver-drop" | "deliver") {
+        let mut public = [[0; 32]; 4];
+        for b in &mut public {
+            std::io::stdin().read_exact(b)?;
+        }
+        let [pay_root, payee_owner_root, payer_refund_owner_root, scope] = public;
+        let terms = Terms {
+            pay_root,
+            payee_owner_root,
+            payer_refund_owner_root,
+            max_ticks: 5,
+            unit_price: 2,
+            expiry_slot: 500,
+        };
+        let mut frame = [0; 108];
+        std::io::stdin().read_exact(&mut frame)?;
+        let tick = receive(
+            Path::new(&env::args().nth(2).ok_or("missing mailbox")?),
+            terms,
+            scope,
+            &frame,
+        )?;
+        if arg == "deliver-drop" {
+            std::process::exit(75);
+        }
+        std::io::stdout().write_all(&[tick as u8])?;
+        return Ok(());
+    }
+    assert!(matches!(
+        arg.as_str(),
+        "full" | "cut" | "fault" | "timeout" | "lost" | "withhold" | "predelivery"
+    ));
+    let dir = env::current_dir()?.join(format!("private-{}-{}", arg, std::process::id()));
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let start = Instant::now();
+    let (host, delivery) = escrow::auction()?;
+    eprintln!("auction {:?}", start.elapsed());
+    let mut seed: [u8; 32] = draw_os_bytes().unwrap();
+
+    let terms = Terms::open_registered(&seed, 5, 2, 500, root(43), root(42)).unwrap();
+    assert!(
+        terms.max_ticks <= dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
+    );
+    let t = Instant::now();
+    let mut bank = escrow::fund(host, delivery, terms)?;
+    let leaf = bank.live_leaf(terms)?;
+    eprintln!(
+        "fund D12 Everyday80 {:?} reserve={}",
+        t.elapsed(),
+        terms.registered_amount().unwrap()
+    );
+    if arg == "timeout" {
+        assert_eq!(bank.refund(terms)?, 140);
+        assert!(bank.refund(terms).is_err());
+        eprintln!("expiry refund=140 replay rejected");
+        return Ok(());
+    }
+    let t = Instant::now();
+    cold::provision(&dir, bank.opening()?, terms)?;
+    publish(&dir, leaf, 0)?;
+    fs::write(dir.join("key"), [46u8; 57])?;
+    let mut cmd = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing C++ worker")?);
+    if arg == "fault" {
+        cmd.args(["--inject-fault-call", "54"]);
+    }
+    let mut worker = Worker(
+        cmd.arg("--model")
+            .arg(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("no model")?)
+            .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
+            .arg(dir.join("port"))
+            .arg("--key-file")
+            .arg(dir.join("key"))
+            .arg("--pool5-window")
+            .arg(dir.join("credit"))
+            .args([
+                "--mode",
+                "stream",
+                "--model-id",
+                "1",
+                "--threads",
+                "2",
+                "--verbose",
+            ])
+            .env_remove("PRIVATE_SKETCH_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let port = loop {
+        if let Ok(s) = fs::read_to_string(dir.join("port")) {
+            if let Ok(n) = s.trim().parse::<u16>() {
+                break n;
+            }
+        }
+        if worker.0.try_wait()?.is_some() || t.elapsed().as_secs() > 30 {
+            return Err("worker failed".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    eprintln!("worker ready {:?}", t.elapsed());
+    let outbox = dir.with_file_name(format!("buyer-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&outbox)?;
+    let mut child = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?)
+        .arg("decode")
+        .env("BUYER_OUTBOX", &outbox)
+        .env("POOL5_PORT", port.to_string())
+        .env("POOL5_PURCHASE", &arg)
+        .env_remove("PREPARE_ONLY")
+        .env_remove("SPLIT_SETUP")
+        .env_remove("FAULT_FIRST")
+        .env_remove("REPEAT")
+        .env("PACKED_ROWS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    for b in [
+        &seed,
+        &bank.scope,
+        &leaf,
+        &terms.payee_owner_root,
+        &terms.payer_refund_owner_root,
+        &terms.pay_root,
+    ] {
+        input.write_all(b)?;
+    }
+    zeroize::Zeroize::zeroize(&mut seed);
+    let expected = match arg.as_str() {
+        "full" => 4,
+        "withhold" => 0,
+        _ => 2,
+    };
+    let mut first = None;
+    for i in 1..=expected {
+        assert_eq!(bank.live_leaf(terms)?, leaf);
+        let mut wire = [0u8; 108];
+        if arg == "predelivery" && i == 2 {
+            assert_eq!(output.read(&mut wire)?, 0);
+            assert_eq!(child.wait()?.code(), Some(77));
+            assert_eq!(
+                verify(terms, bank.scope, &fs::read(dir.join("earned"))?)?,
+                1
+            );
+            wire = fs::read(outbox.join("authorized"))?
+                .try_into()
+                .map_err(|_| "bad buyer checkpoint")?;
+            assert_eq!(verify(terms, bank.scope, &wire)?, 2);
+            mailbox(&dir, terms, bank.scope, &wire, false)?;
+            eprintln!("recovered undelivered buyer tick 2, worker held tick 1");
+            break;
+        }
+        output.read_exact(&mut wire)?;
+        let mut bad = wire;
+        bad[107] ^= 1;
+        assert!(receive(&dir, terms, bank.scope, &bad).is_err());
+        assert!(verify(terms, [0; 32], &wire).is_err());
+        let mut foreign = terms;
+        foreign.pay_root[0] ^= 1;
+        assert!(verify(foreign, bank.scope, &wire).is_err());
+        assert_eq!(verify(terms, bank.scope, &wire)?, i);
+        mailbox(&dir, terms, bank.scope, &wire, true)?;
+        let recorded = fs::read(dir.join("earned"))?;
+        assert_eq!(verify(terms, bank.scope, &recorded)?, i);
+        publish(&dir, leaf, i as u8)?;
+        if i == 1 {
+            first = Some(wire);
+        }
+        if arg == "lost" && i == 2 {
+            // Simulate transport loss after the worker durably accepted the
+            // voucher but before any acknowledgement reached the buyer.
+            break;
+        }
+        // Discard the acknowledgement twice. Demand the exact same delivery.
+        for loss in 0..2 {
+            input.write_all(&[0])?;
+            let mut retry = [0u8; 108];
+            output.read_exact(&mut retry)?;
+            assert!(retry == wire);
+            mailbox(&dir, terms, bank.scope, &retry, loss == 0)?;
+        }
+        input.write_all(&[i as u8])?;
+        eprintln!("ack tick={i} after two losses {:?}", t.elapsed());
+    }
+    drop(input);
+    let status = child.wait()?;
+    if arg == "lost" {
+        assert_eq!(status.code(), Some(76));
+    } else if arg == "predelivery" {
+        assert_eq!(status.code(), Some(77));
+    } else {
+        assert!(status.success());
+    }
+    drop(worker);
+    if expected == 0 {
+        assert!(!dir.join("earned").exists());
+        assert_eq!(bank.refund(terms)?, 140);
+        eprintln!("no voucher, expiry restored 140");
+        return Ok(());
+    }
+    assert!(receive(&dir, terms, bank.scope, &first.unwrap()).is_err());
+    drop(output);
+    let last = fs::read(dir.join("earned"))?;
+    let tick = verify(terms, bank.scope, &last)?;
+    assert_eq!(tick, expected);
+    let mut forged = last.clone();
+    forged[107] ^= 1;
+    assert!(bank.collect(terms, &forged).is_err());
+    assert_eq!(bank.live_leaf(terms)?, leaf);
+    eprintln!(
+        "buyer gone elapsed={:?} worker voucher={} bytes tick={tick}",
+        t.elapsed(),
+        last.len()
+    );
+    let t = Instant::now();
+    let paid = u64::from(tick) * 2;
+    let result = Command::new(env::current_exe()?)
+        .arg("prove")
+        .arg(&dir)
+        .env_clear()
+        .env("RAYON_NUM_THREADS", "2")
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !result.status.success() {
+        return Err("cold proof failed".into());
+    }
+    let bytes = &result.stdout;
+    let claim = cold::parse(bytes)?;
+    let mut package = fs::File::create_new(dir.join("claim.bin"))?;
+    package.write_all(bytes)?;
+    package.sync_all()?;
+    fs::File::open(&dir)?.sync_all()?;
+    eprintln!("provider package {}", dir.display());
+    eprintln!(
+        "cold prove {:?} proof={} B delivery={} B",
+        t.elapsed(),
+        claim.proof.proof_bytes.len(),
+        bytes.len()
+    );
+    assert!(cold::parse(&bytes[..bytes.len() - 1]).is_err());
+    let mut bad = cold::parse(bytes)?;
+    bad.proof.proof_bytes[0] ^= 1;
+    assert!(bank.apply_claim(terms, tick.into(), bad).is_err());
+    assert_eq!(bank.live_leaf(terms)?, leaf);
+    let t = Instant::now();
+    assert_eq!(
+        bank.apply_claim(terms, tick.into(), claim)?,
+        (paid, 140 - paid)
+    );
+    assert!(bank
+        .apply_claim(terms, tick.into(), cold::parse(bytes)?)
+        .is_err());
+    assert!(bank.live_leaf(terms).is_err());
+    assert!(bank.collect(terms, &last).is_err());
+    assert!(bank.refund(terms).is_err());
+    eprintln!(
+        "collection {:?} worker={paid} buyer={} duplicate and timeout refused",
+        t.elapsed(),
+        140 - paid
+    );
+    Ok(())
+}

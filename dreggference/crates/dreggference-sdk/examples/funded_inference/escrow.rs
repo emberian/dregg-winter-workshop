@@ -219,84 +219,51 @@ impl Escrow {
         k: u64,
         preimage: [u8; 32],
     ) -> Result<(u64, u64), String> {
-        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
         self.live_leaf(terms)?;
-        let due = k * terms.unit_price;
-        let payee_salt = draw_os_bytes().map_err(err)?;
-        let outputs = [
-            terms.payee_proceeds_note(QUOTE, due, payee_salt),
-            terms.payer_refund_note(QUOTE, RESERVE - due, self.salt),
-        ];
-        // Retain public descriptors at funding. Even an offline buyer can
-        // receive a refund, and timeout requires no worker credentials.
-        let first = self.host.tree().len();
-        // The circuit suppresses zero-value leaves. Only two positive
-        // outputs use the V3 pair transport.
-        let envelopes = match due {
-            0 => vec![seal_single(
-                &self.buyer,
-                &self.scope,
-                &outputs[1],
-                first.into(),
-            )?],
-            RESERVE => vec![seal_single(
-                &self.worker,
-                &self.scope,
-                &outputs[0],
-                first.into(),
-            )?],
-            _ => vec![
-                seal_dreggfi_joinsplit_memo(&self.worker, &self.scope, &outputs, TREE_POOL5_L1, 0)
-                    .map_err(err)?,
-                seal_dreggfi_joinsplit_memo(&self.buyer, &self.scope, &outputs, TREE_POOL5_L1, 1)
-                    .map_err(err)?,
-            ],
-        };
-        let hash =
-            pool5_joinsplit_memo_hash(&envelopes.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        let (signer, mode, slot) = if k == 0 {
-            (BUYER, PAYWORD_SETTLE_MODE_REFUND, terms.expiry_slot)
-        } else {
-            (WORKER, PAYWORD_SETTLE_MODE_TICKS, 450)
-        };
-        let custody = FaceIdPrfCustody::from_prf_secret(signer).map_err(err)?;
-        let recipient = [79; 32];
-        let account = [80; 32];
-        let wit = Pool5PayWordSettleWitness {
-            depth: 12,
-            max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
-            pool_root: self.host.current_root(),
-            pool_scope: self.scope,
-            asset_id: QUOTE,
-            deposit_amt: RESERVE,
-            salt_in: self.salt,
-            leaf_idx: self.index.into(),
-            chan_secret: self.secret,
-            terms,
+        let claim = self.opening()?.prove(terms, k, preimage)?;
+        self.apply_claim(terms, k, claim)
+    }
+
+    pub(super) fn opening(&self) -> Result<Opening, String> {
+        Ok(Opening {
+            secret: self.secret,
+            salt: self.salt,
+            scope: self.scope,
+            index: self.index,
+            root: self.host.current_root(),
+            first: self.host.tree().len(),
             path: self
                 .host
                 .tree()
                 .opening(self.index)
                 .ok_or("missing channel opening")?
                 .0,
-            k,
-            tick_preimage: preimage,
-            payee_salt,
-            auth_sk: *custody.sk_spend(),
-            auth_guardian_policy_root: [0; 32],
-            binding: pool5_payword_binding(
-                &[1; 32],
-                &[3; 32],
-                &self.scope,
-                terms.expiry_slot,
-                mode,
-                &recipient,
-                &account,
-                &hash,
-            ),
-        };
-        let security = tier();
-        let (stmt, proof) = prove_pool5_payword_settle_os(&wit, security).map_err(err)?;
+            buyer: self.buyer.clone(),
+            worker: self.worker.clone(),
+        })
+    }
+
+    pub(super) fn apply_claim(
+        &mut self,
+        terms: Pool5PayWordChannelTerms,
+        k: u64,
+        claim: Claim,
+    ) -> Result<(u64, u64), String> {
+        self.live_leaf(terms)?;
+        if k > terms.max_ticks {
+            return Err("tick beyond lease".into());
+        }
+        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
+        let due = k * terms.unit_price;
+        let Claim {
+            stmt,
+            proof,
+            envelopes,
+        } = claim;
+        let hash =
+            pool5_joinsplit_memo_hash(&envelopes.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let slot = if k == 0 { terms.expiry_slot } else { 450 };
+        let (recipient, account, security) = ([79; 32], [80; 32], tier());
         let mut pool = self.host.clone();
         let first_memo = pool.published_memos().len();
         let (first_leaf, count) = pool
@@ -343,5 +310,117 @@ impl Escrow {
         }
         self.host = pool;
         Ok((paid, total))
+    }
+}
+
+pub(super) struct Claim {
+    pub stmt: dreggference_wire::pool5_payword::Pool5PayWordSettlePublic,
+    pub proof: dsig_solana_wire::prover::ProvedSlab,
+    pub envelopes: Vec<Vec<u8>>,
+}
+
+/// Provisioned to the payee before service. Includes the channel opening,
+/// public wallet descriptors and Merkle path, never the payer's spending key.
+pub(super) struct Opening {
+    pub secret: [u8; 32],
+    pub salt: [u8; 24],
+    pub scope: [u8; 32],
+    pub index: u32,
+    pub first: u32,
+    pub root: [u8; 32],
+    pub path: Vec<dreggference_wire::pool_spend::QuadStep>,
+    pub buyer: WalletPublicDescriptor,
+    pub worker: WalletPublicDescriptor,
+}
+impl Opening {
+    pub(super) fn prove(
+        self,
+        terms: Pool5PayWordChannelTerms,
+        k: u64,
+        preimage: [u8; 32],
+    ) -> Result<Claim, String> {
+        if (terms.max_ticks, terms.unit_price, terms.expiry_slot) != (5, 2, 500)
+            || k > terms.max_ticks
+            || self.worker.owner_root != terms.payee_owner_root
+            || self.buyer.owner_root != terms.payer_refund_owner_root
+        {
+            return Err("opening disagrees with channel".into());
+        }
+        let due = k * terms.unit_price;
+        let payee_salt = draw_os_bytes().map_err(err)?;
+        let outputs = [
+            terms.payee_proceeds_note(QUOTE, due, payee_salt),
+            terms.payer_refund_note(QUOTE, RESERVE - due, self.salt),
+        ];
+        // Retain public descriptors at funding. Even an offline buyer can
+        // receive a refund, and timeout requires no worker credentials.
+        let first = self.first;
+        // The circuit suppresses zero-value leaves. Only two positive
+        // outputs use the V3 pair transport.
+        let envelopes = match due {
+            0 => vec![seal_single(
+                &self.buyer,
+                &self.scope,
+                &outputs[1],
+                first.into(),
+            )?],
+            RESERVE => vec![seal_single(
+                &self.worker,
+                &self.scope,
+                &outputs[0],
+                first.into(),
+            )?],
+            _ => vec![
+                seal_dreggfi_joinsplit_memo(&self.worker, &self.scope, &outputs, TREE_POOL5_L1, 0)
+                    .map_err(err)?,
+                seal_dreggfi_joinsplit_memo(&self.buyer, &self.scope, &outputs, TREE_POOL5_L1, 1)
+                    .map_err(err)?,
+            ],
+        };
+        let hash =
+            pool5_joinsplit_memo_hash(&envelopes.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let (signer, mode) = if k == 0 {
+            (BUYER, PAYWORD_SETTLE_MODE_REFUND)
+        } else {
+            (WORKER, PAYWORD_SETTLE_MODE_TICKS)
+        };
+        let custody = FaceIdPrfCustody::from_prf_secret(signer).map_err(err)?;
+        let recipient = [79; 32];
+        let account = [80; 32];
+        let wit = Pool5PayWordSettleWitness {
+            depth: 12,
+            max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+            pool_root: self.root,
+            pool_scope: self.scope,
+            asset_id: QUOTE,
+            deposit_amt: RESERVE,
+            salt_in: self.salt,
+            leaf_idx: self.index.into(),
+            chan_secret: self.secret,
+            terms,
+            path: self.path,
+            k,
+            tick_preimage: preimage,
+            payee_salt,
+            auth_sk: *custody.sk_spend(),
+            auth_guardian_policy_root: [0; 32],
+            binding: pool5_payword_binding(
+                &[1; 32],
+                &[3; 32],
+                &self.scope,
+                terms.expiry_slot,
+                mode,
+                &recipient,
+                &account,
+                &hash,
+            ),
+        };
+        let security = tier();
+        let (stmt, proof) = prove_pool5_payword_settle_os(&wit, security).map_err(err)?;
+        Ok(Claim {
+            stmt,
+            proof,
+            envelopes,
+        })
     }
 }

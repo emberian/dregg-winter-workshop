@@ -46,7 +46,72 @@ impl Scope {
         self != Self::Decode || rows == 1
     }
 }
+// The SDK controller passes a live leaf and buyer opening over private stdin.
+// No PayWord preimage is sent to the compute process.
+struct Purchase {
+    payer: dreggference_wire::pool5_payword::ShieldedPayWordPayer,
+    leaf: [u8; 32],
+    mode: String,
+}
+impl Purchase {
+    fn open(mode: String) -> std::io::Result<Self> {
+        use std::io::Read;
+        let mut info = [[0u8; 32]; 6];
+        for bytes in &mut info {
+            std::io::stdin().read_exact(bytes)?;
+        }
+        let [seed, scope, leaf, worker, buyer, root] = info;
+        let payer = dreggference_wire::pool5_payword::ShieldedPayWordPayer::new(
+            seed, scope, 5, 2, 500, worker, buyer,
+        )
+        .unwrap();
+        assert_eq!(payer.terms().pay_root, root);
+        assert_ne!(leaf, [0; 32]);
+        Ok(Self { payer, leaf, mode })
+    }
+    fn release(&mut self, completed: usize) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        if self.mode == "withhold" || completed % 24 != 0 {
+            return Ok(());
+        }
+        let tick = (completed / 24) as u32;
+        assert!((1..=4).contains(&tick));
+        let wire = self.payer.issue_tick(tick).unwrap().to_wire_bytes();
+        let dir = PathBuf::from(
+            env::var_os("BUYER_OUTBOX")
+                .ok_or_else(|| std::io::Error::other("missing buyer outbox"))?,
+        );
+        let mut f = fs::File::create_new(dir.join("next"))?;
+        f.write_all(&wire)?;
+        f.sync_all()?;
+        fs::rename(dir.join("next"), dir.join("authorized"))?;
+        fs::File::open(&dir)?.sync_all()?;
+        if self.mode == "predelivery" && tick == 2 {
+            std::process::exit(77);
+        }
+        for _ in 0..3 {
+            std::io::stdout().write_all(&wire)?;
+            std::io::stdout().flush()?;
+            let mut ack = [0];
+            if let Err(e) = std::io::stdin().read_exact(&mut ack) {
+                if self.mode == "lost" && tick == 2 && e.kind() == std::io::ErrorKind::UnexpectedEof
+                {
+                    return Err(std::io::Error::other("lost second acknowledgement"));
+                }
+                return Err(e);
+            }
+            if ack[0] == tick as u8 {
+                return Ok(());
+            }
+            if ack[0] != 0 {
+                break;
+            }
+        }
+        Err(std::io::Error::other("missing voucher acknowledgement"))
+    }
+}
 struct Run {
+    purchase: Option<Purchase>,
     client: Option<DpwPackedGpuClient>,
     scope: Scope,
     remote_calls: usize,
@@ -80,8 +145,22 @@ impl BonsaiProjectionBackend for Run {
         let t = Instant::now();
         if let Some(c) = &mut self.client {
             if self.scope.includes(w) && self.scope.remote(rows) {
+                if self.purchase.as_ref().is_some_and(|p| p.mode == "cut")
+                    && self.remote_calls == 53
+                {
+                    return Err(InferenceError::Gguf("cut after 53 projections".into()));
+                }
                 let y = c.project_rotated(w, x, rows)?;
                 self.remote_calls += 1;
+                if let Some(p) = &mut self.purchase {
+                    let n = self.remote_calls as u64;
+                    assert_eq!(c.stats().verified_receipts, n);
+                    assert_eq!(c.stats().compact_stream_receipts, n);
+                    assert_eq!(c.stats().sk_reads, n);
+                    assert_eq!(c.stats().rejected_queries, 0);
+                    p.release(self.remote_calls)
+                        .map_err(|e| InferenceError::Gguf(e.to_string()))?;
+                }
                 eprintln!(
                     "remote {} rows={rows} {:?} cumulative={:?}",
                     w.name,
@@ -147,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let reference = generate(&mut Run {
         client: None,
+        purchase: None,
         scope,
         remote_calls: 0,
     })?;
@@ -166,39 +246,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::write(&key, [46u8; 57])?;
     let sk = Ed448SigningKey::from_seed([46; 57]);
     let addr32 = |x| Address::new_from_array([x; 32]);
-    let session = PqTabPayer::new(
-        addr32(3),
-        &addr32(4),
-        addr32(5),
-        PqTabTerms {
-            nonce: [9; 32],
-            allowance_id: [2; 32],
-            max_ticks: 4096,
-            unit_price: 100,
-            expiry_slot: 10000,
-            claim_grace_slots: 300,
-            payer_pq_root: [6; 32],
-            worker_ed448_id: [7; 32],
-            model_id: 1,
-            payment_decimals: 9,
-        },
-        None,
-        [8; 32],
-    )
-    .unwrap()
-    .persist_to(&dir.path().join("tab"))
-    .unwrap();
+    let purchase = env::var("POOL5_PURCHASE")
+        .ok()
+        .map(Purchase::open)
+        .transpose()?;
+    let funded = purchase.is_some();
+    if funded {
+        assert!(matches!(
+            purchase.as_ref().unwrap().mode.as_str(),
+            "full" | "fault" | "cut" | "lost" | "withhold" | "predelivery"
+        ));
+        assert_eq!(scope, Scope::Decode);
+        assert_eq!(packed_rows, 1);
+        assert!(env::var_os("REPEAT").is_none() && env::var_os("PREPARE_ONLY").is_none());
+    }
+    let session = (!funded).then(|| {
+        PqTabPayer::new(
+            addr32(3),
+            &addr32(4),
+            addr32(5),
+            PqTabTerms {
+                nonce: [9; 32],
+                allowance_id: [2; 32],
+                max_ticks: 4096,
+                unit_price: 100,
+                expiry_slot: 10000,
+                claim_grace_slots: 300,
+                payer_pq_root: [6; 32],
+                worker_ed448_id: [7; 32],
+                model_id: 1,
+                payment_decimals: 9,
+            },
+            None,
+            [8; 32],
+        )
+        .unwrap()
+        .persist_to(&dir.path().join("tab"))
+        .unwrap()
+    });
     let cfg = DpwPackedGpuConfig {
         packed_rows,
         params: cfg_run.stream_params(),
         crs_seed: cfg_run.crs_seed,
         expected_mldsa44_pk_hash: Some(ReceiptPqKey::from_ed448(&sk).pk_hash()),
         qauth: Some(DpwPackedQAuthConfig {
-            channel: session.tab().to_bytes(),
+            channel: purchase
+                .as_ref()
+                .map(|p| p.leaf)
+                .unwrap_or_else(|| session.as_ref().unwrap().tab().to_bytes()),
             model_id: 1,
-            fee_per_query: 100,
+            fee_per_query: if funded { 0 } else { 100 },
             client_ed448_sk: Ed448SigningKey::from_seed([113; 57]),
-            current_slot: 5000,
+            current_slot: if funded { 20 } else { 5000 },
             max_slot_skew: 64,
         }),
         ..Default::default()
@@ -219,71 +318,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec.tensors.len(),
         if scope == Scope::Gate { 1 } else { 96 }
     );
+    let cache_dir = env::var_os("PRIVATE_SKETCH_DIR").map(PathBuf::from);
     let prepared = if env::var_os("SPLIT_SETUP").is_none() {
         use dreggference_node::dsketch::{build_dsketch_from_gguf, SketchMacKey};
-        let mac = SketchMacKey::create(&dir.path().join("mac"))?;
-        let cache = dir.path().join("packed");
-        let t = Instant::now();
-        let report = build_dsketch_from_gguf(
-            &path,
-            &cache,
-            &mac,
-            &spec,
-            &dark_pouw::xof::SeedSource::OsEntropy,
-        )?;
-        eprintln!("build {:?} bytes={}", t.elapsed(), report.file_bytes);
-        Some((cache, mac))
+        let base = cache_dir.as_deref().unwrap_or(dir.path());
+        let cache = base.join("packed");
+        if cache.exists() {
+            Some((cache, SketchMacKey::load(&base.join("mac"))?))
+        } else {
+            let mac = SketchMacKey::create(&base.join("mac"))?;
+            let t = Instant::now();
+            let report = build_dsketch_from_gguf(
+                &path,
+                &cache,
+                &mac,
+                &spec,
+                &dark_pouw::xof::SeedSource::OsEntropy,
+            )?;
+            eprintln!("build {:?} bytes={}", t.elapsed(), report.file_bytes);
+            Some((cache, mac))
+        }
     } else {
         None
     };
     let t = Instant::now();
+    if env::var_os("PREPARE_ONLY").is_some() {
+        assert!(cache_dir.is_some() && prepared.is_some());
+        return Ok(());
+    }
     let fault = env::var_os("FAULT_FIRST").is_some();
-    let mut command = Command::new(worker_bin);
-    if env::var_os("CPU_WORKER").is_some() {
-        command.arg("--no-gpu");
-    }
-    if fault {
-        command.args(["--inject-fault-call", "1"]);
-    }
-    let mut worker = Worker(
-        command
-            .arg("--model")
-            .arg(&path)
-            .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
-            .arg(&port)
-            .arg("--key-file")
-            .arg(key)
-            .args([
-                "--mode",
-                "stream",
-                "--model-id",
-                "1",
-                "--threads",
-                "2",
-                "--io-timeout-ms",
-                "600000",
-                "--verbose",
-            ])
-            .spawn()?,
-    );
-    let addr = loop {
-        if let Ok(p) = fs::read_to_string(&port) {
-            if let Ok(n) = p.trim().parse::<u16>() {
-                break format!("127.0.0.1:{n}");
+    let (worker, addr) = if funded {
+        let n = env::var("POOL5_PORT")?.parse::<u16>()?;
+        (None, format!("127.0.0.1:{n}"))
+    } else {
+        let mut command = Command::new(worker_bin);
+        if env::var_os("CPU_WORKER").is_some() {
+            command.arg("--no-gpu");
+        }
+        if fault {
+            command.args(["--inject-fault-call", "1"]);
+        }
+        let mut worker = Worker(
+            command
+                .arg("--model")
+                .arg(&path)
+                .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
+                .arg(&port)
+                .arg("--key-file")
+                .arg(key)
+                .args([
+                    "--mode",
+                    "stream",
+                    "--model-id",
+                    "1",
+                    "--threads",
+                    "2",
+                    "--io-timeout-ms",
+                    "600000",
+                    "--verbose",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()?,
+        );
+        let addr = loop {
+            if let Ok(p) = fs::read_to_string(&port) {
+                if let Ok(n) = p.trim().parse::<u16>() {
+                    break format!("127.0.0.1:{n}");
+                }
             }
-        }
-        if worker.0.try_wait()?.is_some() || t.elapsed() > Duration::from_secs(60) {
-            return Err("worker startup failed".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
+            if worker.0.try_wait()?.is_some() || t.elapsed() > Duration::from_secs(60) {
+                return Err("worker startup failed".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        (Some(worker), addr)
     };
     let mut c = DpwPackedGpuClient::connect_pinned(&addr, sk.verifying_key().0, cfg)?;
-    let ack = c.attach_tab_payer(
-        DpwPackedTabPayer::new(session, 100)?,
-        DEFAULT_MAX_STEP_TICKS,
-    )?;
-    eprintln!("startup {:?} attach={ack:?}", t.elapsed());
-    assert_eq!(ack.claim_ticks, 0);
+    if let Some(session) = session {
+        let ack = c.attach_tab_payer(
+            DpwPackedTabPayer::new(session, 100)?,
+            DEFAULT_MAX_STEP_TICKS,
+        )?;
+        eprintln!("startup {:?} attach={ack:?}", t.elapsed());
+        assert_eq!(ack.claim_ticks, 0);
+    } else {
+        eprintln!("Pool5 startup {:?}", t.elapsed());
+    }
     let cached = prepared.is_some();
     if let Some((cache, mac)) = prepared {
         c.load_dsketch(&cache, &mac)?;
@@ -291,6 +412,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let mut run = Run {
         client: Some(c),
+        purchase,
         scope,
         remote_calls: 0,
     };
@@ -318,6 +440,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for iteration in 1..=repeats {
         let result = generate(&mut run);
         let c = run.client.as_mut().unwrap();
+        if let Some(p) = &run.purchase {
+            assert!(c.tab_payer().is_none());
+            if p.mode == "withhold" {
+                let err = result.err().ok_or("worker served an unpaid group")?;
+                assert!(err.to_string().contains("Pool5 window refused"), "{err}");
+                assert_eq!(run.remote_calls, 24);
+                eprintln!("unpaid 25th refused {err}");
+                return Ok(());
+            }
+            if p.mode == "lost" {
+                let err = result.err().ok_or("expected ack loss")?;
+                assert!(err.to_string().contains("lost second acknowledgement"));
+                assert_eq!(run.remote_calls, 48);
+                eprintln!("buyer disconnected {:?} {err}", c.stats());
+                drop(worker);
+                drop(dir);
+                std::process::exit(76);
+            }
+            if p.mode == "fault" || p.mode == "cut" {
+                let err = result.err().ok_or("expected interruption")?;
+                assert_eq!(run.remote_calls, 53);
+                if p.mode == "fault" {
+                    assert_eq!(c.pending_slash_evidence().len(), 1);
+                    assert_eq!(c.stats().rejected_queries, 1);
+                    assert_eq!(c.stats().rejected_sk_reads, 0);
+                } else {
+                    assert!(err.to_string().contains("cut after 53"));
+                }
+                eprintln!("interrupted {err} {:?}", c.stats());
+                return Ok(());
+            }
+        }
         if fault {
             let err = result.err().ok_or("accepted corrupted answer")?;
             eprintln!("rejected {err} stats={:?}", c.stats());
@@ -344,10 +498,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 8 / packed_rows + 1
             });
         assert!(c.stats().packed_queries >= count as u64);
-        assert_eq!(
-            c.tab_payer().unwrap().confirmed_ticks() as u64,
-            c.stats().packed_queries
-        );
+        if let Some(tab) = c.tab_payer() {
+            assert_eq!(tab.confirmed_ticks() as u64, c.stats().packed_queries);
+        }
         assert_eq!(c.stats().verified_receipts, c.stats().packed_queries);
         assert_eq!(got.transcript.verify()?, reference.transcript.verify()?);
         assert_eq!(got.transcript, reference.transcript);
@@ -356,14 +509,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             reference.generation.generated_tokens
         );
         eprintln!(
-            "iteration {iteration} matched {:?} ms={:?} confirmed={} {:?}",
+            "iteration {iteration} matched {:?} ms={:?} tab_confirmed={:?} {:?}",
             got.generation.generated_tokens,
             got.generation
                 .steps
                 .iter()
                 .map(|s| s.wall_ms)
                 .collect::<Vec<_>>(),
-            c.tab_payer().unwrap().confirmed_ticks(),
+            c.tab_payer().map(|tab| tab.confirmed_ticks()),
             c.stats()
         );
     }
