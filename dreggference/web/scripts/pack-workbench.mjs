@@ -45,19 +45,43 @@ const { outputFiles } = await build({
     },
   ],
 });
-const content = read("flows/index.html")
-  .replace("script-src 'self'", "script-src 'unsafe-inline'")
-  .replace("style-src 'self'", "style-src 'unsafe-inline'")
-  .replace("connect-src 'self' data: http://127.0.0.1:47920", "connect-src data:")
-  .replace(
-    '<link rel="stylesheet" href="/src/flows/style.css">',
-    () => "<style>" + read("src/flows/style.css").replace('@import "./network.css";',read("src/flows/network.css")) + "</style>",
-  )
-  .replace(
-    '<script type="module" src="/src/flows/app.ts"></script>',
-    () => "<script>window.DREGG_FILES=" + JSON.stringify(archive) + ";" + outputFiles[0].text + "</script>",
-  );
-if (content.includes('src="/src/') || content.includes('href="/src/') || !content.includes("DREGG_FILES="))
-  throw Error("Could not inline the workbench");
+const icon = "data:image/svg+xml;base64," + encode("public/dreggfi.svg");
+const styles = ["desk", "protocol", "compute", "flows/network"].map(name => read("src/" + name + ".css")).join("\n");
+const content = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; base-uri 'none'; form-action 'none'">
+  <title>Research · DreggFi</title>
+  <link rel="icon" href="${icon}">
+  <style>${styles}</style>
+</head>
+<body>
+  <header class="df-top"><div class="df-top-inner">
+    <a class="df-brand" href="#protocol"><img src="${icon}" width="30" height="30" alt="">DreggFi</a>
+    <nav class="df-nav" aria-label="Main">
+      <a href="#protocol">Research</a>
+      <a href="#buy">Compute</a>
+      <a href="#network">Network</a>
+    </nav>
+    <div class="df-end">Offline edition</div>
+  </div></header>
+  <main id="desk-page">
+    <noscript>Enable JavaScript for local verification.</noscript>
+    <div id="protocol-view" hidden></div>
+    <div id="compute-view" hidden></div>
+    <div id="pool-view" hidden></div>
+  </main>
+  <footer class="df-footer">
+    <span>DreggFi · Recorded runs and local tools</span>
+    <nav><a href="https://fi-demo.dregg.pro/#wallet" target="_blank" rel="noopener">Devnet wallet ↗</a>
+    <a href="https://fi-demo.dregg.pro/#explorer" target="_blank" rel="noopener">Explorer ↗</a>
+    <a href="https://fi-demo.dregg.pro/#lab" target="_blank" rel="noopener">Lab ↗</a></nav>
+  </footer>
+  <script>window.DREGG_FILES=${JSON.stringify(archive)};${outputFiles[0].text}</script>
+</body>
+</html>`;
 writeFileSync(file, content, { flag: "wx" });
 console.log("Wrote", file, content.length, "characters");

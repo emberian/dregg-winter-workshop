@@ -7,16 +7,18 @@ const payer = 0,
 
 export const authority: Flow = {
   id: "authority",
-  title: "Limit what a payee can do",
-  intro:
-    "A payer opens a 1,000-unit tab and lets the payee settle up to 500. Three separate tests show how Bushel checks that limit, what stays private and how to find a receipt after the payer disconnects.",
+  title: "Delegated access",
+  platform: "Bushel · Local fixture",
+  method: "Tab program",
+  chapter: [3, "ch-bushels"],
+  links: [["Worker tab", "lab/roles/tab"]],
   environment:
-    "15 Dec 2026 · Local test keys · Standard128 grant delivery · Everyday80 quote and restart on localhost",
+    "15 Dec 2026 · Bushel · Local fixture · Standard128 grant delivery · Everyday80 quote and restart",
   actors: ["Payer", "Payee", "Bushel", "Auditor"],
   runs: [
     {
       id: "grant",
-      name: "Share a grant",
+      name: "Grant delivery",
       outcome: "The auditor could read the grant. Only the named payee could settle 350.",
       metrics: [
         ["Readers", "2"],
@@ -27,7 +29,7 @@ export const authority: Flow = {
         {
           from: payer,
           to: auditor,
-          label: "Share the terms",
+          label: "Grant delivery",
           body: "The payer signs permission for the payee to settle one tab. The auditor opens the encrypted copy and reads the proposed total of 350.",
           facts: [
             ["Tab", "42"],
@@ -38,7 +40,7 @@ export const authority: Flow = {
         {
           from: auditor,
           to: bushel,
-          label: "Try the auditor’s signature",
+          label: "Auditor signature rejected",
           body: "Bushel keeps the tab and checks who signed. It refuses the auditor’s request because the payer named the payee.",
           facts: [
             ["Can read", "Yes"],
@@ -48,7 +50,7 @@ export const authority: Flow = {
         {
           from: payer,
           to: payee,
-          label: "Open the payee’s copy",
+          label: "Threshold decryption",
           body: "The payee needs help from two of three key holders to open the same draft. One share alone fails, and the opened draft still needs the payee’s signature.",
           facts: [
             ["Key shares", "2 of 3"],
@@ -58,7 +60,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Check the spending limit",
+          label: "Spending limit",
           body: "The payee signs for 501. Bushel refuses even though the tab has room, then accepts the signed request for 350.",
           facts: [
             ["Tab budget", "1,000"],
@@ -69,7 +71,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Try again after expiry",
+          label: "Grant expiry",
           body: "The payee can still read the terms after the grant expires. Bushel refuses a new total of 400 even though it falls below 500.",
           facts: [
             ["Current era", "51"],
@@ -85,7 +87,7 @@ export const authority: Flow = {
     },
     {
       id: "quote",
-      name: "Hide the trade direction",
+      name: "Private quote",
       outcome:
         "Bushel accepted 350 once. The proof hid the trade direction and the person who passed on the grant.",
       metrics: [
@@ -97,7 +99,7 @@ export const authority: Flow = {
         {
           from: payer,
           to: payee,
-          label: "Narrow the permission",
+          label: "Delegated limit",
           body: "An intermediary passes on part of the payer’s permission. The payee can prove the right to settle up to 500 without naming the intermediary to Bushel.",
           facts: [
             ["Tab", "1"],
@@ -108,7 +110,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Try without a quote",
+          label: "Missing quote",
           body: "The payee proves they have a valid credential and permission to settle 350. Bushel refuses the request because it also requires proof of a specific price quote for SOL.",
           facts: [
             ["Grant proof", "Valid"],
@@ -119,7 +121,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Check the private request",
+          label: "Private quote verification",
           body: "Two local notaries confirm the exchange. The proof lets Bushel check the asset and the quoted price while keeping the three letters indicating the trade direction hidden.",
           facts: [
             ["Asset", "SOL"],
@@ -130,7 +132,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Change the total by one",
+          label: "Approval mismatch",
           body: "Bushel refuses an approval that leaves the action unspecified. It also refuses a request for 351 with approval for 350.",
           facts: [
             ["Tab total", "0"],
@@ -140,7 +142,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Use the approval once",
+          label: "Single-use approval",
           body: "The payee signs the approved request for 350. Bushel records the amount and refuses a fresh request for 351 that reuses the same approval number.",
           facts: [
             ["350", "Accepted"],
@@ -156,7 +158,7 @@ export const authority: Flow = {
     },
     {
       id: "restart",
-      name: "Recover a receipt",
+      name: "Receipt recovery",
       outcome:
         "Two retries failed. The auditor recovered the original receipt for 350, with zero in the payee’s vault.",
       metrics: [
@@ -168,7 +170,7 @@ export const authority: Flow = {
         {
           from: payer,
           to: bushel,
-          label: "Hand off the open tab",
+          label: "Open tab handoff",
           body: "The payer leaves a verified copy of the open tab. The payee already has a signed request with proof of the grant, a price quote and a one-use approval.",
           facts: [
             ["Tab", "1"],
@@ -179,7 +181,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Submit after disconnect",
+          label: "Signed submission",
           body: "The payer, issuer, intermediary and approval service are offline. Bushel verifies the prepared request, records 350 and marks approval 73 as used.",
           facts: [
             ["Signed request", "593,744 B"],
@@ -190,7 +192,7 @@ export const authority: Flow = {
         {
           from: payee,
           to: bushel,
-          label: "Retry after restart",
+          label: "Replay rejection",
           body: "The original request carries an old sequence number. A second request for 351 has the right sequence, but Bushel remembers that approval 73 was already used.",
           facts: [
             ["Original request", "Out of sequence"],
@@ -201,7 +203,7 @@ export const authority: Flow = {
         {
           from: auditor,
           to: bushel,
-          label: "Look up the first answer",
+          label: "Receipt lookup",
           body: "With access to a private copy of the log, the auditor finds the original receipt by request ID. The ID alone grants no access.",
           facts: [
             ["Request ID", "50 B"],
@@ -212,7 +214,7 @@ export const authority: Flow = {
         {
           from: bushel,
           to: auditor,
-          label: "Compare tab and vault",
+          label: "Tab and vault balances",
           body: "The receipt records 350 against the tab. That leaves 650 in the budget and 150 below the payee’s limit, while the payee’s spendable balance is still zero.",
           facts: [
             ["Tab total", "350"],
@@ -223,7 +225,7 @@ export const authority: Flow = {
         {
           from: payer,
           to: bushel,
-          label: "Extend the tab",
+          label: "Deadline extension",
           body: "The payee’s signature cannot extend the tab. When the payer returns and signs, Bushel extends the deadline without changing the total.",
           facts: [
             ["Expiry", "100 → 200"],

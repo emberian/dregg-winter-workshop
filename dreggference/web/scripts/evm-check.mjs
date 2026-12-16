@@ -163,8 +163,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
     });
-    await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/#lab`);
-    await page.getByRole("tab", {name:/Browser Prover/}).click();
+    await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/#lab/prover`);
     const workloads = page.locator("#prover-bench-workload");
     assert.equal(await workloads.inputValue(), "js-1-12");
     if (!native) {

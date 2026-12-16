@@ -1,17 +1,28 @@
-# DreggFi workbench and Devnet wallet
+# DreggFi
 
-The default page opens the workbench without initializing a wallet or
-contacting a daemon. `/flows/` opens the same workbench. Use the experiment
-menu, the [recovery desk](src/flows/recovery.ts) or the optional
-`#network` check. Recorded money and live funds are separate. Local checks
-cannot broadcast transactions.
+The app opens the Devnet wallet. Use `#receive`, `#send`, `#swap`, `#faucet`
+or `#recover` for a wallet action. Opening a link does not authorize it.
+`#activity` and `#network` show public data. The Solana and Ethereum
+[explorers](#protocol-explorer) use `#explorer` and `#ethereum`.
+The protocol lab opens at `#lab`, with role traces under `#lab/roles/…`
+and browser proving at `#lab/prover`.
 
-Each experiment links to its section of the [DreggOS Manual](../../docs/manual/dregg-manual.pdf).
+[Research](src/protocol.ts) at `#protocol` opens independently of the
+wallet and daemon. Filter 20 recorded runs by operation or search the
+archive. Each run contains the original figures, event evidence, links to
+its sources and a JSON download. Local calculations and proof checks
+leave the recorded run intact and cannot broadcast transactions.
+`#protocol/recover` indexes ten [recovery cases](src/flows/recovery.ts)
+by participant. For example, `#protocol/interchain/sol-eth-paid` opens
+the paid SOL → ETH record with history verification, relay recovery
+and recipient deposit recovery. Older `/flows/` links redirect here.
+
+Each record links to its section of the [DreggOS Manual](../../docs/manual/dregg-manual.pdf).
 The production build includes the matching PDF under a content-hashed
 filename. Keep the PDF in the checkout when building. The single-file
 offline copy links to the published book and makes no request on startup.
 
-The production wallet and workbench use content-hashed single-threaded
+The production wallet and research tools use content-hashed single-threaded
 and threaded vault modules. Keep the previous release's assets available
 during a rollout, including its original top-level WASM files for tabs
 that still use the old names. The production proof check blocks access
@@ -26,23 +37,19 @@ node scripts/fresh-payment-check.mjs - dist
 | Entry | What runs in the browser |
 |---|---|
 | `#buy` | On fi-demo.dregg.pro, check the current offer and copy a spending limit and worker identity for the [native buyer](../../scripts/buy-confidential). Keep the prompt, Devnet payer key and recovery directory on the buyer’s computer. |
-| `#inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
-| `#swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
-| `#payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
-| `#market` | Change the payout, refund time or compensation under the recorded terms. Only the arithmetic runs here. |
-| `#interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
-| `#authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
-| `#recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
+| `#protocol/inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
+| `#protocol/swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
+| `#protocol/payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
+| `#protocol/market` | Change the payout, refund time or compensation under the recorded terms. Only the arithmetic runs here. |
+| `#protocol/interchain` | Verify archived headers, payment and absence evidence against a supplied execution tip. Reconstruct a separate payee opening. Test a handoff or check reverse-order costs. |
+| `#protocol/authority` | Run the SHA-256-pinned tab program emitted from Lean under different role assumptions. The host's signatures and authorization checks remain separate. |
+| `#protocol/recursion` | Recompute the ordered public history and check the pinned frame and canopy roots. The full Sheetpan decision requires the native verifier. |
 
-Use `/?task=wallet`, `/?task=send`, `/?task=swap`, `/?task=recover` or
-`/?task=ai` for the wallet. A link can select a pane after unlocking.
-It cannot authorize an action. Existing `?api=`, `#lab` and `#lab/roles/…`
-entries continue to open the wallet application. Use `#lab/prover` for
-the browser prover.
+The single-file edition includes Research, the Compute reference
+commands and the public fixtures. It contains no wallet or node.
+All checks run offline. Links marked ↗ open external resources.
 
-After building WASM, pack a single offline copy and check it with Chrome
-and Playwright. The pack contains public fixtures, not a wallet or a
-running node. Navigation to the published tools requires connectivity.
+After building WASM, pack the file and check it with Chrome and Playwright.
 
 ```sh
 out=$(mktemp -d)
@@ -58,7 +65,7 @@ node scripts/service-check.mjs "$out/DreggFi.html"
 
 For service coverage see the [operations runbook](../../docs/notes/fi-operations.md).
 The [interface inventory](../../docs/notes/fi-surface-inventory.md) describes
-the starting point before the workbench changes.
+the starting point before the redesign.
 
 A self-contained Vite + strict TypeScript frontend for hardware-passkey custody, DRGPOOL5 note discovery, CoReceipt atomic swaps, gasless 2×2 JoinSplit sends with linked association proofs, and native inference monitoring.
 
@@ -70,7 +77,7 @@ npm ci
 npm run dev
 ```
 
-For passkeys, open `http://localhost:5173/?task=wallet` and return using the same hostname.
+For passkeys, open `http://localhost:5173/#wallet` and return using the same hostname.
 WebAuthn needs a relying-party domain. The daemon defaults to `http://127.0.0.1:47920`; override it without rebuilding:
 
 ```text
@@ -370,26 +377,82 @@ Check `/v1/status` for the Solana pool and current slot and `/v1/inference/statu
 
 ## Protocol explorer
 
-Open `/explorer/` without unlocking the wallet. The featured Devnet CoReceipt swap ships with a public RPC snapshot, one proceeds path, the frozen key payload and a reconstruction of the proof from stage writes. No encrypted feed, prompt or local wallet data is included. The snapshot is historical. Refresh uses the public Solana Devnet RPC and the wallet daemon. A different unlinked SPL CoReceipt fill can be inspected by pasting its signature. The recent sync page need not contain an older output. The stage history request covers up to 1,000 signatures.
+### Solana transaction inspector
 
-The browser separately checks the 50-word statement, the verifier's returned key digest, the vault token deltas, and the proceeds path where available. The optional local verifier runs the shared Rust slab checker on the featured proof and a visitor can try a modified copy. These checks do not verify Solana consensus. An RPC response or captured JSON record remains the source of account state, transaction execution and inclusion. An output path establishes membership at the recorded root, without demonstrating spendability or the recipient’s identity.
+Open `/#explorer` without unlocking the wallet. The inspector starts with a
+captured Devnet JoinSplit transfer. The archive also contains an unlinked
+SPL CoReceipt swap. Paste a signature or open `/#explorer/<signature>` to
+inspect another transaction of either type. Existing `/explorer/#<signature>`
+links redirect to the same view.
 
-To reproduce the proof and cost table, run `python3 scripts/rebuild-coreceipt.py /path/to/cache` from this directory. Use an empty directory or your own saved finalized getTransaction results named by signature with a .json suffix. Rerun after provider throttling. The key is the payload after the 84-byte header of Devnet account `8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X`. The verifier checks its Keccak digest against the receipt. Run `bash scripts/build-explorer.sh`, then `node scripts/explorer-check.mjs`. The verifier is also built by the wallet build.
+The 80-byte verifier receipt identifies the registered key and binds the
+public statement. The browser recomputes the statement from 42 words for
+a transfer or 50 words for a swap, checks the verifier close and checks
+available output paths. For swaps it also checks the vault token deltas.
+**Refresh RPC** reads finalized Devnet records and queries the daemon for
+pool data. A recent sync page can omit older outputs. Stage history covers
+up to 1,000 signatures. Execution and finality rely on RPC or the captured
+record. Membership at a recorded root does not establish ownership or
+spendability.
+
+For both captures, **Verify proof** runs the Rust slab checker locally in
+WebAssembly. **Verify one-bit edit** uses a temporary copy. Under **Proof
+staging**, selecting a transaction that wrote proof data aligns the byte
+viewer with the first byte of that write. The viewer checks the proof's
+length and SHA-256 digest before displaying it.
+
+Build the verifier with `bash scripts/build-explorer.sh` or the wallet build.
+Run `node scripts/explorer-check.mjs` for the CoReceipt checks. With Playwright
+available, `node scripts/transfer-explorer-check.mjs` exercises the integrated
+inspector on both captures. For a standalone transfer archive, run
+`node scripts/pack-transfer.mjs /path/to/new.html`. Pass that file to
+`node scripts/transfer-explorer-check.mjs /path/to/new.html` for an offline check.
+
+Both reconstruction scripts run from this directory.
+
+* `node scripts/rebuild-transfer.mjs /path/to/cache` reads the saved transaction
+  results named by signature, `events.json`, `pool.json`, `status.json` and
+  `paths.json`. It rebuilds the frozen key from the JoinSplit circuit.
+* `python3 scripts/rebuild-coreceipt.py /path/to/cache` accepts an empty cache
+  or finalized getTransaction results named by signature with a `.json`
+  suffix. Rerun after provider throttling. The key payload starts after the
+  84-byte header of Devnet account
+  `8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X`. The verifier checks its
+  Keccak digest against the receipt.
 
 ### Ethereum settlement explorer
 
-The Ethereum tab at `/explorer/evm/` compares four local Osaka payments through
-independent withdrawal. Use `#browser`, `#higher-redundancy`, `#unfolded` or
-`#staged` to open a particular run. The three [direct experiments](../../docs/notes/direct-p3-payment.md)
-use the reviewed [capture](../../docs/notes/direct-p3-payment.json). These
-Plonky3 measurements carry no Everyday80 designation. The table reports
-archived measurements. It does not reverify the spends.
+Open `/#ethereum` to inspect local Osaka Anvil receipts. The three comparisons
+cover separate experiments with synthetic funds. Selecting a run updates
+the URL, for example `/#ethereum/rate8` or `/#ethereum/exit2-2`. Existing links
+such as `/explorer/evm/#staged` redirect to the matching run.
 
-The recipient panel replays a separate Everyday80 run using the wallet's
+* **Payment + exit** compares four [Jaune builds](../../docs/notes/direct-p3-jaune.md)
+  from the [payment receipts](../../docs/notes/direct-p3-jaune.json). Each
+  total includes a 150 wei transfer, root publication and the recipient’s
+  independent withdrawal. Proving time combines both browser calls.
+* **Single exit** compares two runs each of [Exit1 and Exit2](../../docs/notes/p3-exit.md).
+  Each [receipt](../../docs/notes/p3-exit.json) covers a full 739 wei
+  withdrawal from a separate test vault. Browser time measures the Wasm
+  withdrawal call. The gas breakdown counts each top-level verification
+  call once, including its children. Failed calls are shown separately.
+* **Archive** keeps the three earlier [direct experiments](../../docs/notes/direct-p3-payment.md)
+  from their [original capture](../../docs/notes/direct-p3-payment.json)
+  alongside the staged Everyday80 run. The staged trace also reports
+  storage changes in the vault and verifier.
+
+Select a transaction to inspect gas, calldata and any recorded hash.
+The fee estimate uses the entered gwei price and excludes funding and
+deployment. Download receipts exports the source JSON for the selected run.
+The explorer displays recorded execution and does not reverify the spends.
+The experimental Plonky3 builds carry no Everyday80 designation.
+
+Invoice membership replays a separate Everyday80 run using the wallet's
 `readEvmSnapshot` and single-threaded WASM path builder. The archive contains
 the test invoice commitment and public read results, including the two
-block-hash reads. The reader finds the leaf locally. Changing an unrelated
-commitment preserves that match and changes the root. This establishes
+block-hash reads. The reader searches the public commitments locally.
+Use the supplied invoice or enter a 32-byte hex commitment. Changing an
+unrelated leaf preserves the original match and changes the root. This establishes
 membership relative to the recorded root. Chain finality, ownership, and
 whether the note has already been spent require separate evidence.
 

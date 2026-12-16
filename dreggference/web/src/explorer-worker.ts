@@ -2,9 +2,11 @@ import { replay } from "./replay-proof";
 import { bytesToHex } from "@noble/hashes/utils.js";
 self.onmessage = async ({ data }) => {
   try {
+    const name = data.transfer ? "transfer" : "coreceipt";
     const [wasm, vk, proof] = await Promise.all(
-      ["dregg_explorer.wasm", "coreceipt-vk.bin", "coreceipt-proof.bin"].map(async (path) => {
-        const response = await fetch("/" + path);
+      ["dregg_explorer.wasm", name + "-vk.bin", name + "-proof.bin"].map(async (path) => {
+        if (data.files) return Uint8Array.from(atob(data.files[path]), c => c.charCodeAt(0));
+        const response = await fetch("/" + path + (path.endsWith(".wasm") ? "?sbf=1" : ""));
         if (!response.ok) throw Error(path + " unavailable");
         return new Uint8Array(await response.arrayBuffer());
       }),

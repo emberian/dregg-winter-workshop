@@ -27,11 +27,11 @@ const earnedB = 4n * unit;
 
 const checks: Record<string, Check> = {
   fill: {
-    question: "Does the split pay the right price?",
+    question: "Clearing price",
     terms: `The buyer reserved 2 × 125 = ${reserve} quote. One lot of 10 goods sold for ${sale}.`,
     fields: ["Seller payout", "Buyer change"],
     recorded: [sale, change],
-    example: ["Try 125 each", 125n, 125n],
+    example: ["Split equally", 125n, 125n],
     compare(seller, buyer) {
       const total = seller + buyer;
       const sum = `${seller} + ${buyer} = ${total} quote`;
@@ -46,11 +46,11 @@ const checks: Record<string, Check> = {
     },
   },
   expiry: {
-    question: "Can the buyer reclaim the bid?",
+    question: "Expiry and refunds",
     terms: `Both deposits locked at slot 6 and expire at slot ${expiry}. Assume there has been no sale or prior refund.`,
     fields: ["Request slot", "Refund in quote"],
     recorded: [expiry, reserve],
-    example: ["Try slot 7", 7n, reserve],
+    example: ["Set slot 7", 7n, reserve],
     compare(slot, refund) {
       if (slot < 6n) return [false, "Before the auction", "The pool first locked the deposits at slot 6."];
       if (slot < expiry)
@@ -68,11 +68,11 @@ const checks: Record<string, Check> = {
     },
   },
   workers: {
-    question: "Does each worker get what they earned?",
+    question: "Worker payouts",
     terms: `At 2 quote per token, A earned 2 × 2 = ${earnedA} and B earned 4 × 2 = ${earnedB}. Each has a separate ${cap}-quote budget.`,
     fields: ["A payout", "B payout"],
     recorded: [earnedA, earnedB],
-    example: ["Try 6 each", 6n, 6n],
+    example: ["Split equally", 6n, 6n],
     compare(a, b) {
       if (a > cap || b > cap)
         return [

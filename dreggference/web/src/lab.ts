@@ -1,11 +1,7 @@
-// DreggOS Protocol Lab: a developer workbench over the daemon's `/v1/lab/*` routes.
-//
-// Loaded on demand (`#lab`, `?lab=1`, Ctrl+Shift+L, or the footer trigger) so the public wallet
-// bundle never carries it. The Prover tab runs locally and can read a vault snapshot
-// through the user's Ethereum provider. Server strings are written with textContent only.
+// The shell owns hash changes, stylesheet loading and the page lifecycle.
+// Server strings go through textContent or h(), never through an HTML parser.
 
 import { LabActions } from "./lab-actions";
-import labCssUrl from "./lab.css?url";
 import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
 import { type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
@@ -58,7 +54,7 @@ function humanKey(key: string, suffix: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Result view: verdict chips, timing/size badges, notes, a custom visual slot and a JSON drawer.
+// Shared response view. Transport success and protocol acceptance are separate verdicts.
 
 interface LabResponse {
   status: number;
@@ -74,26 +70,33 @@ class ResultView {
   private readonly drawer: HTMLDetailsElement;
   private readonly pre: HTMLPreElement;
   private readonly summaryLabel: HTMLSpanElement;
+  private readonly copy: HTMLButtonElement;
 
   constructor() {
-    this.chips = h("div", { class: "lab-chips" });
+    this.chips = h("div", { class: "lab-chips", role: "status" });
     this.visual = h("div", { class: "lab-visual" });
     this.notes = h("div", { class: "lab-notes" });
     this.pre = h("pre", { class: "lab-json" });
-    this.summaryLabel = h("span", {}, "JSON inspector");
-    const copy = h("button", { class: "lab-copy", type: "button" }, "copy");
-    copy.addEventListener("click", (event) => {
-      event.preventDefault();
-      void navigator.clipboard?.writeText(this.pre.textContent ?? "");
+    this.summaryLabel = h("span");
+    this.copy = h("button", { class: "lab-copy", type: "button" }, "Copy JSON");
+    this.copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(this.pre.textContent ?? "");
+        this.copy.textContent = "Copied";
+      } catch {
+        this.copy.textContent = "Copy unavailable";
+        this.drawer.open = true;
+      }
     });
-    this.drawer = h("details", { class: "lab-drawer" }, h("summary", {}, this.summaryLabel, copy), this.pre);
-    this.el = h("div", { class: "lab-result", hidden: true }, this.chips, this.notes, this.visual, this.drawer);
+    this.drawer = h("details", { class: "lab-drawer" }, h("summary", {}, this.summaryLabel), this.pre);
+    this.el = h("div", { class: "lab-result", hidden: true }, this.chips, this.visual, this.notes,
+      h("div", { class: "lab-raw" }, this.drawer, this.copy));
   }
 
   pending(label: string): void {
     this.el.hidden = false;
     this.el.classList.add("is-pending");
-    this.chips.replaceChildren(chip(`running ${label}…`, "pending"));
+    this.chips.replaceChildren(chip(`${label}…`, "pending"));
   }
 
   show(res: LabResponse, visual?: (data: JsonObject) => Node | null): void {
@@ -113,7 +116,8 @@ class ResultView {
       }
     }
     this.pre.textContent = JSON.stringify(data, null, 2);
-    this.summaryLabel.textContent = `JSON inspector · HTTP ${res.status} · ${this.pre.textContent.length.toLocaleString("en-US")} chars`;
+    this.copy.textContent = "Copy JSON";
+    this.summaryLabel.textContent = `JSON · ${this.pre.textContent.length.toLocaleString("en-US")} characters`;
   }
 }
 
@@ -124,8 +128,9 @@ function chip(text: string, kind = ""): HTMLSpanElement {
 function chipsFor(res: LabResponse): HTMLSpanElement[] {
   const out: HTMLSpanElement[] = [];
   const data = res.data;
-  out.push(chip(`HTTP ${res.status}`, res.status < 300 ? "ok" : res.status === 429 ? "warn" : "bad"));
+  if (res.status) out.push(chip(`HTTP ${res.status}`, res.status < 300 ? "" : res.status === 429 ? "warn" : "bad"));
   if (!isObject(data)) return out;
+  if (str(data.route)) out.push(chip(String(data.route)));
   if (typeof data.accepted === "boolean") out.push(chip(data.accepted ? "ACCEPTED" : "REFUSED", data.accepted ? "ok" : "bad"));
   const result = str(data.result);
   if (result) out.push(chip(result.toUpperCase().replace(/_/g, "-"), result === "hit" ? "ok" : "info"));
@@ -141,7 +146,7 @@ function chipsFor(res: LabResponse): HTMLSpanElement[] {
   }
   const total = num(data.total_ms);
   if (total !== undefined) out.push(chip(`server ${fmtMs(total)}`, "time"));
-  out.push(chip(`round trip ${fmtMs(res.clientMs)}`, "time dim"));
+  if (res.clientMs > 0) out.push(chip(`round trip ${fmtMs(res.clientMs)}`, "time"));
   return out;
 }
 
@@ -177,7 +182,7 @@ function histogram(hist: unknown): HTMLElement | null {
   if (!entries.length) return null;
   entries.sort((a, b) => b[1] - a[1]);
   const max = entries[0]![1];
-  return h("div", { class: "lab-hist" }, h("span", { class: "micro-label" }, "ACTIVE REGION HISTOGRAM"), ...entries.map(([k, v]) => bar(k, v, max, "violet")));
+  return h("div", { class: "lab-hist" }, h("span", { class: "lab-label" }, "Active regions"), ...entries.map(([k, v]) => bar(k, v, max, "blue")));
 }
 
 function table(rows: unknown, columns: [string, string][]): HTMLElement | null {
@@ -191,7 +196,7 @@ function table(rows: unknown, columns: [string, string][]): HTMLElement | null {
     if ((key === "error" || key === "refusal") && v) cell.classList.add("bad");
     return cell;
   })));
-  return h("table", { class: "lab-table" }, h("thead", {}, head), h("tbody", {}, ...body));
+  return h("div", { class: "lab-scroll" }, h("table", { class: "lab-table" }, h("thead", {}, head), h("tbody", {}, ...body)));
 }
 
 function stack(...nodes: (Node | null)[]): HTMLElement | null {
@@ -206,6 +211,10 @@ function field(label: string, control: HTMLElement, hint?: string): HTMLLabelEle
   return h("label", { class: "lab-field" }, h("span", {}, label), control, hint ? h("small", {}, hint) : null);
 }
 
+function integer(value: number, min: number, max: number, id?: string): HTMLInputElement {
+  return h("input", { type: "number", required: true, value: String(value), min: String(min), max: String(max), id });
+}
+
 function selectOf(options: [string, string][], value?: string): HTMLSelectElement {
   const sel = h("select", {}, ...options.map(([v, label]) => h("option", { value: v }, label)));
   if (value) sel.value = value;
@@ -217,31 +226,24 @@ function toggle(label: string, hint: string): { el: HTMLLabelElement; input: HTM
   return { el: h("label", { class: "lab-toggle" }, input, h("span", {}, h("strong", {}, label), h("small", {}, hint))), input };
 }
 
-function card(eyebrow: string, title: string, blurb: string, ...body: Child[]): HTMLElement {
-  return h("article", { class: "lab-card" },
-    h("header", {}, h("span", { class: "micro-label" }, eyebrow), h("h3", {}, title)),
-    blurb ? h("p", { class: "lab-blurb" }, blurb) : null,
-    ...body);
+function tool(context: string, title: string, summary: string, ...content: Child[]): HTMLElement {
+  return h("section", { class: "lab-tool" },
+    h("div", { class: "lab-tool-heading" }, h("h2", {}, title), h("code", {}, context)),
+    summary && h("p", { class: "lab-blurb" }, summary), ...content);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Each role demo is a separate, repeatable request to the selected daemon.
-
-const roleDemos = [
+const roleRuns = [
   {
-    id: "market", name: "Choose an operator", roles: "Publisher · Operator · Client",
-    question: "How does a client choose who serves a model?",
-    hint: "Why might the cheapest offer lose? Check which workers can serve both layers, then change the seed to try a new draw.",
+    id: "market", name: "Operator selection",
+    summary: "Verify signed offers for a two-layer model. The seed controls a bond-weighted draw and a second selection after the first operator starts unbonding. The daemon uses public keys and simulated chain records.",
   },
   {
-    id: "projection", name: "Compute privately", roles: "Client · Worker · Verifier",
-    question: "Can a client catch a signed wrong answer?",
-    hint: "Ask a worker to find a pattern in an encrypted signal. See which check catches a bad projection before decryption.",
+    id: "projection", name: "Encrypted projection",
+    summary: "Compare a valid pattern match with a signed incorrect result. The verifier checks the arithmetic before decryption. This run uses synthetic data and an insecure test ring.",
   },
   {
-    id: "tab", name: "Settle a PayWord tab", roles: "Payer · Worker · Escrow",
-    question: "Can a worker collect after the payer leaves?",
-    hint: "Release one payment at a time, then settle with a single voucher. Try one tick, then eight, and compare the payouts.",
+    id: "tab", name: "PayWord settlement",
+    summary: "Settle the last cumulative voucher after the payer disconnects and refund the unused balance. Both parties and the escrow run in memory. No funds move.",
   },
 ] as const;
 
@@ -259,9 +261,8 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
     return chip("Incomplete role trace. Inspect the daemon response below.", "warn");
   }
 
-  const roles = [...new Set(steps.map(s => s.role))];
   const timeline = h("ol", { class: "lab-handoffs", "aria-label": "Role handoffs" },
-    ...steps.map((step, index) => h("li", { class: `actor-${roles.indexOf(step.role) % 4}` },
+    ...steps.map((step, index) => h("li", {},
       h("span", { class: "lab-step", "aria-hidden": "true" }, String(index + 1).padStart(2, "0")),
       h("strong", {}, step.role),
       h("div", {}, h("b", {}, step.action), h("p", {}, step.detail)))));
@@ -269,100 +270,83 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
     ...metrics.map(({ label, value }) => {
       const old = previous.metrics.get(label);
       return h("div", {}, h("dt", {}, label), h("dd", {}, value),
-        old !== undefined && old !== value && h("small", {}, `${previous.inputs} → ${old}`));
+        old !== undefined && old !== value && h("small", {}, `Previous (${previous.inputs}) · ${old}`));
     }));
   previous.inputs = inputs;
   previous.metrics = new Map(metrics.map(m => [m.label, m.value]));
   return h("section", { class: "lab-trace" },
-    h("div", { class: "lab-trace-head" }, h("h4", {}, title), chip(inputs, "info")),
+    h("div", { class: "lab-trace-head" }, h("h3", {}, title), chip(inputs, "info")),
     h("p", { class: "lab-blurb" }, h("b", {}, profile), " · ", scope),
     outcomes, timeline);
 }
 
 // ---------------------------------------------------------------------------------------------
-// The workbench.
+// Group all tools by scope in a single index. Only the active tool is mounted.
+// A route change preserves prior results, including in-flight runs and comparisons.
+
+type LabTool = [path: string, label: string, build: () => HTMLElement];
 
 class ProtocolLab {
   private readonly actions = new LabActions();
-  private readonly root: HTMLElement;
-  private readonly panels = new Map<string, HTMLElement>();
-  private readonly tabs = new Map<string, HTMLButtonElement>();
+  private readonly page: HTMLElement;
+  private readonly endpoint: HTMLElement;
+  private readonly workspace = h("div", { class: "lab-workspace" });
+  private readonly picker = h("select", { class: "lab-picker", "aria-label": "Lab tool" });
+  private readonly tools = new Map<string, { link: HTMLAnchorElement; build: () => HTMLElement; panel?: HTMLElement }>();
 
-  constructor(private readonly api: DreggFiApi) {
-    const nav = h("nav", { class: "lab-tabs", role: "tablist", "aria-label": "Protocol lab sections" });
-    const panelsHost = h("div", { class: "lab-panels" });
-    const sections: [string, string, () => HTMLElement][] = [
-      ["roles", "Protocol roles", () => this.rolesPanel()],
-      ["naming", "Authmesh & Private Naming", () => this.namingPanel()],
-      ["lair", "Lair, Soonvar & MeasureRatchet", () => this.lairPanel()],
-      ["poa", "Public Operatorless Agent", () => this.poaPanel()],
-      ["zolean", ".zolean & Reflective Kernel", () => this.zoleanPanel()],
-      ["zkml", "zkML & Causal Physics", () => this.zkmlPanel()],
-      ["prover", "Browser Prover", () => this.proverPanel()],
+  constructor(readonly api: DreggFiApi) {
+    const groups: [string, LabTool[]][] = [
+      ["Daemon lab", [
+        ["naming", "Authmesh & EpochPIR", () => this.namingPanel()],
+        ["ble", "Cuckoo encryption", () => this.blePanel()],
+        ["lair", "Lair", () => this.lairPanel()],
+        ["poa", "Operatorless agent", () => this.poaPanel()],
+        ["zolean", "Reflective kernel", () => this.zoleanPanel()],
+      ]],
+      ["Role traces", roleRuns.map(run => [`roles/${run.id}`, run.name, () => this.rolePanel(run)])],
+      ["Inspection", [
+        ["prover", "Browser prover", () => this.proverPanel()],
+        ["vault", "Ethereum vault", () => this.snapshotPanel()],
+        ["zkml", "Inference status", () => this.inferencePanel()],
+      ]],
+      ["Live requests", [
+        ["requests", "Escrow & messaging", () => this.requestsPanel()],
+        ["bounty", "Bounty proof", () => this.bountyPanel()],
+      ]],
     ];
-    sections.forEach(([key, label, build], i) => {
-      const tab = h("button", { class: "lab-tab", type: "button", role: "tab", "aria-selected": "false" }, h("span", {}, String(i).padStart(2, "0")), label);
-      tab.addEventListener("click", () => {
-        this.activate(key);
-        if (key === "roles") history.replaceState(null, "", `#lab/roles/${this.activeRole}`);
-        else if (key === "prover") history.replaceState(null, "", "#lab/prover");
-        else if (window.location.hash.startsWith("#lab/")) history.replaceState(null, "", "#lab");
-      });
-      nav.append(tab);
-      this.tabs.set(key, tab);
-      const panel = build();
-      panel.classList.add("lab-panel");
-      panel.setAttribute("role", "tabpanel");
-      panel.hidden = true;
-      panelsHost.append(panel);
-      this.panels.set(key, panel);
-    });
-
-    const close = h("button", { class: "lab-close", type: "button", "aria-label": "Close protocol lab" }, "×");
-    close.addEventListener("click", () => this.close());
-    const endpoint = h("code", { class: "lab-endpoint" }, this.api.baseUrl);
-    this.root = h("section", { class: "lab-root", id: "protocol-lab", "aria-label": "DreggOS Protocol Lab", hidden: true },
-      h("header", { class: "lab-head" },
-        h("div", {}, h("span", { class: "micro-label" }, "DEVELOPER WORKBENCH · ESC TO CLOSE"), h("h2", {}, "DreggOS Protocol Lab")),
-        h("div", { class: "lab-head-right" }, h("span", { class: "micro-label" }, "DAEMON"), endpoint, close)),
-      nav, panelsHost);
-    document.body.append(this.root);
-    document.addEventListener("keydown", (event) => {
-      if (event.key === "Escape" && !this.root.hidden) this.close();
-    });
-    this.activate("naming");
-  }
-
-  open(): void {
-    if (window.location.hash === "#lab/prover") {
-      this.activate("prover");
-      this.root.scrollTop = 0;
-    } else if (window.location.hash.startsWith("#lab/roles")) {
-      this.activate("roles");
-      this.selectRole(window.location.hash.split("/")[2] ?? "market");
-      this.root.scrollTop = 0;
+    const nav = h("nav", { class: "lab-index", "aria-label": "Lab tools" });
+    for (const [label, entries] of groups) {
+      const group = h("div", {}, h("h2", { class: "lab-label" }, label));
+      const options = h("optgroup", { label });
+      for (const [path, name, build] of entries) {
+        const link = h("a", { href: `#lab/${path}` }, name);
+        this.tools.set(path, { link, build });
+        group.append(link);
+        options.append(h("option", { value: path }, name));
+      }
+      this.picker.append(options);
+      nav.append(group);
     }
-    this.root.hidden = false;
-    document.body.classList.add("lab-open");
+    this.picker.addEventListener("change", () => { location.hash = `lab/${this.picker.value}`; });
+    this.endpoint = h("div", { class: "lab-endpoint" }, "Daemon", h("code", {}, this.api.baseUrl));
+    this.page = h("div", {},
+      h("div", { class: "lab-head" }, h("h1", {}, "Protocol lab"), this.endpoint),
+      h("div", { class: "lab-layout" }, nav, this.picker, this.workspace));
   }
 
-  close(): void {
-    this.root.hidden = true;
-    document.body.classList.remove("lab-open");
-    if (window.location.hash === "#lab" || window.location.hash.startsWith("#lab/")) history.replaceState(null, "", window.location.pathname + window.location.search);
-  }
-
-  toggle(): void {
-    if (this.root.hidden) this.open();
-    else this.close();
-  }
-
-  private activate(key: string): void {
-    for (const [k, panel] of this.panels) panel.hidden = k !== key;
-    for (const [k, tab] of this.tabs) {
-      tab.classList.toggle("active", k === key);
-      tab.setAttribute("aria-selected", String(k === key));
+  mount(root: HTMLElement, route: string): void {
+    const path = route.replace(/^lab\/?/, "").replace(/\/$/, "");
+    const key = path === "roles" ? "roles/market" : this.tools.has(path) ? path : "naming";
+    const selected = this.tools.get(key)!;
+    for (const [id, { link }] of this.tools) {
+      if (key === id) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
     }
+    this.picker.value = key;
+    this.endpoint.hidden = key === "prover" || key === "vault";
+    selected.panel ??= selected.build();
+    if (selected.panel.parentElement !== this.workspace) this.workspace.replaceChildren(selected.panel);
+    if (this.page.parentElement !== root) root.replaceChildren(this.page);
   }
 
   private async call(method: "GET" | "POST", path: string, body?: JsonObject): Promise<LabResponse> {
@@ -373,7 +357,9 @@ class ProtocolLab {
     } catch (error) {
       const clientMs = performance.now() - started;
       if (error instanceof ApiError) {
-        return { status: error.status ?? 0, data: error.details ?? { error: error.message }, clientMs };
+        const data = isObject(error.details) && str(error.details.error)
+          ? error.details : { error: error.message, details: error.details };
+        return { status: error.status ?? 0, data, clientMs };
       }
       return { status: 0, data: { error: error instanceof Error ? error.message : String(error) }, clientMs };
     }
@@ -381,7 +367,7 @@ class ProtocolLab {
 
   /** A button that runs one request and renders it into `view`. */
   private runner(label: string, kind: string, view: ResultView, path: string, body: () => JsonObject | null, visual?: (d: JsonObject) => Node | null, after?: (res: LabResponse) => void): HTMLButtonElement {
-    const btn = h("button", { class: `button ${kind}`, type: "button" }, label);
+    const btn = h("button", { class: `lab-button ${kind}`, type: "button" }, label);
     this.actions.bind(path, btn, async () => {
       const payload = body();
       if (!payload) return;
@@ -393,65 +379,34 @@ class ProtocolLab {
     return btn;
   }
 
-  private activeRole = "market";
-  private readonly roleChoices = new Map<string, { link: HTMLAnchorElement; demo: HTMLElement }>();
-
-  private selectRole(id: string): void {
-    this.activeRole = this.roleChoices.has(id) ? id : "market";
-    for (const [key, choice] of this.roleChoices) {
-      choice.demo.hidden = key !== this.activeRole;
-      choice.link.setAttribute("aria-current", key === this.activeRole ? "page" : "false");
-    }
+  private rolePanel({ id, name, summary }: typeof roleRuns[number]): HTMLElement {
+    const path = `/v1/lab/${id}/run`;
+    const seed = integer(7, 0, 65535);
+    const ticks = id === "tab" ? integer(3, 1, 8) : null;
+    const run = h("button", { type: "submit", class: "lab-button primary" }, "Run trace");
+    const controls = h("form", { class: "lab-role-controls" },
+      field("Seed (0–65535)", seed), ticks && field("Ticks (1–8)", ticks), run);
+    const view = new ResultView();
+    const previous: LastRun = { inputs: "", metrics: new Map() };
+    controls.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (run.disabled) return;
+      const body = { seed: seed.valueAsNumber, ...(ticks && { ticks: ticks.valueAsNumber }) };
+      const inputs = `Seed ${body.seed}` + (ticks ? ` · Ticks ${body.ticks}` : "");
+      run.disabled = true;
+      view.pending(name);
+      try {
+        const res = await this.call("POST", path, body);
+        view.show(res, data => {
+          if (!res.status || res.status === 404) return chip("Check the daemon address and support for this route.", "warn");
+          return res.status === 200 && data.accepted !== false ? roleTrace(data, inputs, previous) : null;
+        });
+      } finally {
+        run.disabled = false;
+      }
+    });
+    return tool(`POST ${path}`, name, summary, controls, view.el);
   }
-
-  private rolesPanel(): HTMLElement {
-    const choices = h("nav", { class: "lab-role-choices", "aria-label": "Role demos" });
-    const workspace = h("div", { class: "lab-role-workspace" });
-    for (const { id, name, roles, question, hint } of roleDemos) {
-      const link = h("a", { href: `#lab/roles/${id}` }, h("strong", {}, name), h("span", {}, roles));
-      choices.append(link);
-      const seed = h("input", { type: "number", min: "0", max: "65535", required: true, value: "7" });
-      const ticks = id === "tab" ? h("input", { type: "number", min: "1", max: "8", required: true, value: "3" }) : null;
-      const run = h("button", { type: "submit", class: "button primary" }, "Run demo");
-      const controls = h("form", { class: "lab-role-controls" },
-        field("Seed (0–65535)", seed), ticks && field("Ticks (1–8)", ticks), run);
-      const view = new ResultView();
-      const previous: LastRun = { inputs: "", metrics: new Map() };
-      view.el.setAttribute("aria-live", "polite");
-      controls.addEventListener("submit", async event => {
-        event.preventDefault();
-        if (run.disabled) return;
-        const body = { seed: seed.valueAsNumber, ...(ticks && { ticks: ticks.valueAsNumber }) };
-        const inputs = `Seed ${body.seed}` + (ticks ? ` · Ticks ${body.ticks}` : "");
-        run.disabled = true;
-        run.classList.add("is-busy");
-        view.pending(name);
-        try {
-          const res = await this.call("POST", `/v1/lab/${id}/run`, body);
-          view.show(res, data => {
-            if (!res.status || res.status === 404) {
-              return chip("Check the daemon address above and make sure it supports the role demos.", "warn");
-            }
-            return res.status === 200 ? roleTrace(data, inputs, previous) : null;
-          });
-          run.textContent = "Run again";
-        } finally {
-          run.disabled = false;
-          run.classList.remove("is-busy");
-        }
-      });
-      const demo = card("LOCAL DEMO", question, hint, controls, view.el);
-      this.roleChoices.set(id, { link, demo });
-      workspace.append(demo);
-    }
-    this.selectRole(this.activeRole);
-    return h("div", { class: "lab-roles" },
-      h("div", {}, h("h3", {}, "Protocol roles"),
-        h("p", { class: "lab-blurb" }, "Each demo runs independently on the selected daemon with sample data. No wallet or funds needed."),
-        choices), workspace);
-  }
-
-  // -- 1. Authmesh & Private Naming ------------------------------------------------------------
 
   private namingPanel(): HTMLElement {
     const modes: [string, string][] = [
@@ -465,8 +420,8 @@ class ProtocolLab {
     const domain = h("input", { value: "example.org", spellcheck: "false", autocomplete: "off" });
     const scope = h("input", { placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
     const owner = h("input", { placeholder: "optional 32-byte hex", spellcheck: "false", autocomplete: "off" });
-    const tamper = toggle("Tamper PIR answer", "GlobalHandle only: corrupt the server answer; the client must reject it.");
-    const notary = toggle("Lab notary (WebAttested)", "Sign a fixture transcript with a lab-local 2-of-3 ML-DSA-87 committee. Attests the committee's signatures, not WebPKI ownership.");
+    const tamper = toggle("Tamper PIR answer", "Corrupt the answer before the client checks it.");
+    const notary = toggle("Lab notary (WebAttested)", "A 2-of-3 ML-DSA-87 committee signs a test transcript. Domain ownership remains unverified.");
     const nameBody = (): JsonObject => {
       const b: JsonObject = { mode: mode.value, name: name.value.trim() };
       if (mode.value === "web_attested") b.domain = domain.value.trim();
@@ -484,91 +439,94 @@ class ProtocolLab {
       isObject(d.tamper) ? kvGrid(d.tamper, Object.keys(d.tamper)) : null,
       isObject(d.record) ? kvGrid(d.record, Object.keys(d.record)) : null);
 
+    const scopeField = field("Scope secret", scope, "Generated at registration if empty");
+    const ownerField = field("Owner root", owner);
+    const domainField = field("Domain", domain);
     const selectMode = () => {
-      scope.disabled = mode.value !== "scoped_secret";
-      owner.disabled = mode.value !== "scoped_public";
-      domain.disabled = notary.input.disabled = mode.value !== "web_attested";
-      tamper.input.disabled = mode.value !== "global_handle";
+      scopeField.hidden = mode.value !== "scoped_secret";
+      ownerField.hidden = mode.value !== "scoped_public";
+      domainField.hidden = notary.el.hidden = mode.value !== "web_attested";
+      tamper.el.hidden = mode.value !== "global_handle";
     };
     mode.addEventListener("change", selectMode);
     selectMode();
 
-    const naming = card("OBLIVIOUSNAMING · LAB DIRECTORY", "Register a test name",
-      "Use test data only. The daemon sees the name and any scope secret you send. Registration uses a separate 32-slot lab directory. GlobalHandle proves registration without revealing the name in the proof. Scoped modes use authenticated insertion.",
-      h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), field("Domain", domain, "WebAttested only"), field("Scope secret", scope, "ScopedSecret · generated on registration if empty"), field("Owner root", owner, "ScopedPublic · optional")),
-      h("div", { class: "lab-actions" },
-        notary.el,
-        this.runner("Register", "primary", regView, "/v1/lab/naming/register", () => ({ ...nameBody(), lab_notary: mode.value === "web_attested" && notary.input.checked }), namingVisual, (res) => {
-          const secret = isObject(res.data) ? str(res.data.scope_secret_hex) : undefined;
-          if (mode.value === "scoped_secret" && secret && !scope.value.trim()) scope.value = secret;
-        }),
-        this.runner("Reset lab directory", "ghost", regView, "/v1/lab/naming/register", () => ({ reset: true }), namingVisual)),
-      regView.el);
+    const register = this.runner("Register", "primary", regView, "/v1/lab/naming/register",
+      () => ({ ...nameBody(), lab_notary: mode.value === "web_attested" && notary.input.checked }),
+      namingVisual, res => {
+        const secret = isObject(res.data) ? str(res.data.scope_secret_hex) : undefined;
+        if (mode.value === "scoped_secret" && secret && !scope.value.trim()) scope.value = secret;
+      });
+    const query = this.runner("Run EpochPIR query", "secondary", pirView, "/v1/lab/naming/pir-query",
+      () => ({ ...nameBody(), tamper: mode.value === "global_handle" && tamper.input.checked }), pirVisual);
+    const reset = this.runner("Reset lab directory", "danger", regView, "/v1/lab/naming/register",
+      () => ({ reset: true }), namingVisual);
 
-    const pir = card("BSGSSUBRINGENGINE · EPOCHPIR", "Check a name with EpochPIR",
-      "The daemon runs both sides of this private information retrieval experiment. It receives your query in plain text. A missing name returns a checked gap in the directory.",
-      h("div", { class: "lab-actions" }, tamper.el,
-        this.runner("Run EpochPIR query", "primary", pirView, "/v1/lab/naming/pir-query", () => ({ ...nameBody(), tamper: mode.value === "global_handle" && tamper.input.checked }), pirVisual)),
-      pirView.el);
+    return tool("ObliviousDirectory · 32 slots", "Name registration and lookup",
+      "Registration and EpochPIR queries use the daemon’s shared lab directory. Use test data only. The daemon receives names, queries and scope secrets in plain text.",
+      h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), domainField, scopeField, ownerField),
+      notary.el, tamper.el, h("div", { class: "lab-actions" }, register, query, reset),
+      regView.el, pirView.el);
+  }
 
+  private blePanel(): HTMLElement {
     const bleMsg = h("input", { value: "meet at the lighthouse", maxlength: "256" });
-    const corrupt = toggle("Corrupt roommate “bob”", "Damage bob's Cuckoo slot material; alice must stay isolated.");
+    const corrupt = toggle("Corrupt Bob’s slot", "Test whether a damaged slot affects Alice.");
     const tier = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
     const bleView = new ResultView();
-    const ble = card("DRGBLE1 · CUCKOO MODULE-BLE", "Registration-based encryption, depth-12 ternary Cuckoo",
-      "Registers alice and her Cuckoo roommate bob, encrypts to alice, proves decryptability (Phi71LnpLiteZk), decrypts, then checks that bob cannot read alice's ciphertext.",
+    return tool("DRGBLE1 · depth 12", "Cuckoo encryption",
+      "The daemon receives the test message in plain text. It registers Alice and Bob, encrypts for Alice, verifies a decryptability proof and checks that Bob cannot read the ciphertext.",
       h("div", { class: "lab-form" }, field("Message", bleMsg, "≤ 256 B, sealed under the note key"), field("Tier", tier)),
       h("div", { class: "lab-actions" }, corrupt.el,
         this.runner("Run DRGBLE1 round", "primary", bleView, "/v1/lab/ble/demo", () => ({ message: bleMsg.value, corrupt_roommate: corrupt.input.checked, tier: tier.value }),
           (d) => stack(kvGrid(d, ["decrypted_ok", "proof_verified"]), isObject(d.cuckoo) ? kvGrid(d.cuckoo, Object.keys(d.cuckoo)) : null, isObject(d.roommate) ? kvGrid(d.roommate, Object.keys(d.roommate)) : null))),
       bleView.el);
+  }
 
-    const consoleCard = this.daemonConsole("LIVE DAEMON ROUTES", "WIBE escrow, onion SURB claims and RABE memos",
-      "These routes take wallet-built artifacts (gate conditions, JoinSplits, DRGRABE1 envelopes). Paste a body produced by the wallet or a test vector; the response is the daemon's verdict, including its refusals. The first successful sweep_and_graduate claim graduates the recipient into the daemon's directory.",
+  private requestsPanel(): HTMLElement {
+    return this.daemonConsole("Live daemon", "Escrow and messaging",
+      "These routes accept wallet-built requests and can change daemon state. A successful sweep_and_graduate claim adds the recipient to the daemon’s directory. The standalone lab server does not accept live requests.",
       [
         ["/v1/wibe/deposit", { asset: "usdc", amount: "1", condition: {}, rabe1_memo_b64: "", auth_grant_b64: "", force_wibe: false }],
         ["/v1/wibe/claim", { action: "extract_blinded_shares", escrow_id: "", condition: {}, witness: {}, seat_requests: [], drgdisc2_memos: [] }],
         ["/v1/rabe/memo", { rabe1_memo_b64: "" }],
         ["/v1/onion/submit", { mode: "", cohort_id: "", tick_id: 0, envelope_b64: "", packet_wire_b64: "" }],
       ]);
-
-    return h("div", {}, h("div", { class: "lab-grid" }, naming, pir, ble), consoleCard);
   }
-
-  // -- 2. Lair, Soonvar & MeasureRatchet ---------------------------------------------------------
 
   private lairPanel(): HTMLElement {
     const path = "/v1/lab/lair/step";
     const umemView = new ResultView();
-    const depth = h("input", { type: "number", min: "1", max: "12", value: "4" });
-    const prefix = h("input", { placeholder: "e.g. 1011 (default: next leaf)", spellcheck: "false", autocomplete: "off" });
-    const umem = card("PREFIXRADIXUMEM", "Blind-frame turn on an active prefix",
-      "Each turn writes under the active prefix and emits the blind sibling frame a verifier needs: one 50 B blind sibling per prefix bit. The lab re-verifies the frame and shows a tampered frame refused. Successive turns advance diff_since.",
-      h("div", { class: "lab-form" }, field("Depth", depth, "1–12; changing it rebuilds the tree"), field("Active prefix", prefix, "0/1 string of length depth")),
+    const depth = integer(4, 1, 12);
+    const prefix = h("input", { placeholder: "Next leaf", spellcheck: "false", autocomplete: "off" });
+    const umem = tool("PrefixRadixUmem", "Blind frame",
+      "Each write emits a 50-byte blind sibling per prefix bit. The daemon verifies the frame and a tampered copy. Changing the depth rebuilds the tree.",
+      h("div", { class: "lab-form" }, field("Depth", depth, "1–12"), field("Active prefix", prefix, "0/1 string of length depth")),
       h("div", { class: "lab-actions" },
-        this.runner("Take a turn", "primary", umemView, path, () => {
-          const b: JsonObject = { action: "umem_turn", depth: Number(depth.value) || 4 };
+        this.runner("Write prefix", "primary", umemView, path, () => {
+          if (!depth.reportValidity()) return null;
+          const b: JsonObject = { action: "umem_turn", depth: depth.valueAsNumber };
           if (prefix.value.trim()) b.prefix_bits = prefix.value.trim();
           return b;
         }, (d) => stack(
           kvGrid(d, ["turn_index", "active_prefix", "blind_sibling_bytes", "diff_since_steps", "frame_verified", "frame_refusal", "tamper_refusal", "diff_since_genesis", "diff_since_disjoint_frustum", "root_before_hex", "root_after_hex", "frame_hex", "tree_reset"]),
           table(d.blind_siblings, [["prefix", "sibling prefix"], ["root_hex", "blind root (50 B)"]]))),
-        this.runner("Reset lair state", "ghost", umemView, path, () => ({ action: "reset" }))),
+        this.runner("Reset all Lair state", "danger", umemView, path, () => ({ action: "reset" }))),
       umemView.el);
 
     const soonView = new ResultView();
-    const soon = card("SOONVAR<T>", "call_on_soon pipelining",
-      "Sends calls to a target and argument that are both still promises; the chain resolves once they settle.",
+    const soon = tool("Soonvar<T>", "Pipelined calls",
+      "The call_on_soon chain waits for both the target and the argument to resolve.",
       h("div", { class: "lab-actions" },
         this.runner("Pipeline calls", "primary", soonView, path, () => ({ action: "soonvar_pipeline" }),
           (d) => stack(kvGrid(d, ["resolved", "early_guard_fired_on_narrow", "replay_refusal", "callee_cap"]), table(d.calls, [["target", "target"], ["arg", "arg"], ["resolved_value", "resolved"], ["state", "state"], ["resolved_port_opens", "port opens"]]), table(d.refusals, [["value", "write"], ["refusal", "refusal"]])))),
       soonView.el);
 
     const intervals = h("input", { value: "[[0,1000],[100,900],[250,600],[400,500]]", spellcheck: "false" });
-    const disjoint = toggle("End on a disjoint write", "Append an interval outside the current one; the LVar must report Unsatisfiable.");
+    const disjoint = toggle("End on a disjoint write", "Append an interval outside the current bounds.");
     const lvarView = new ResultView();
-    const lvar = card("@CONFLUENT LVAR", "Interval narrowing [lo, hi]",
-      "Writes only ever narrow the interval; a write disjoint from the current interval breaks with Unsatisfiable.",
+    const lvar = tool("LVar", "Interval narrowing",
+      "Each write narrows the interval. A disjoint write yields Unsatisfiable.",
       h("div", { class: "lab-form" }, field("Interval writes (JSON)", intervals)),
       h("div", { class: "lab-actions" }, disjoint.el,
         this.runner("Apply writes", "primary", lvarView, path, () => {
@@ -578,13 +536,13 @@ class ProtocolLab {
         }, (d) => stack(kvGrid(d, ["final", "unsatisfiable", "dependent"]), table(d.steps, [["write", "write"], ["state", "state"], ["early_guard_fired", "guard"], ["error", "error"]])))),
       lvarView.el);
 
-    const fires = h("input", { type: "number", min: "1", max: "64", value: "6" });
+    const fires = integer(6, 1, 64);
     const streamView = new ResultView();
-    const stream = card("REACTIVETRIGGER · EVENTSTREAM", "Standing multi-fire trigger",
-      "A standing trigger fires once per fresh event; the SlidingReactionBitmap512 window refuses a replayed sequence number.",
+    const stream = tool("ReactiveTrigger", "Event replay",
+      "The standing trigger fires once per fresh event. SlidingReactionBitmap512 checks for repeated sequence numbers.",
       h("div", { class: "lab-form" }, field("Fires", fires, "1–64")),
       h("div", { class: "lab-actions" },
-        this.runner("Fire stream (+ replay)", "primary", streamView, path, () => ({ action: "reactive_stream", fires: Number(fires.value) || 6 }),
+        this.runner("Fire events and replay", "primary", streamView, path, () => fires.reportValidity() ? { action: "reactive_stream", fires: fires.valueAsNumber } : null,
           (d) => stack(kvGrid(d, ["bitmap_window", "replay_refused", "fire_count", "cursor_seq", "bitmap_base_seq", "stream_head_hex"]), firesStrip(d.fires), table(d.fires, [["seq", "seq"], ["fired", "fired"], ["replay", "replay"], ["refusal", "refusal"]])))),
       streamView.el);
 
@@ -597,30 +555,35 @@ class ProtocolLab {
       const max = Math.max(before, proposed ?? 0, current ?? 0);
       return stack(
         bar("measure before", before, max, "dim"),
-        proposed !== undefined ? bar("proposed", proposed, max, d.accepted ? "mint" : "danger") : null,
-        current !== undefined ? bar("current measure", current, max, "mint") : null,
+        proposed !== undefined ? bar("proposed", proposed, max, d.accepted ? "positive" : "danger") : null,
+        current !== undefined ? bar("current measure", current, max, "positive") : null,
         kvGrid(d, ["trial", "refusal_code", "features_before", "features_proposed", "features_after", "journal_index", "journal_verifies", "class_seq", "trials_used"]));
     };
     const trialBtn = (trial: string, label: string, kind: string) =>
       this.runner(label, kind, ratchetView, path, () => ({ action: "ratchet", trial }), ratchetVisual);
-    const ratchet = card("METAOP::RATCHETOPTIMIZE", "MeasureRatchet vs Goodhart",
-      "The host accepts an optimisation only if the measure strictly drops and every behaviour survives. Try a genuine optimisation, a lobotomy that buys its drop by deleting a feature, and a no-drop resubmission.",
-      h("div", { class: "lab-actions wrap" },
-        this.runner("Reset ratchet", "ghost", ratchetView, path, () => ({ action: "reset" })),
-        trialBtn("valid_optimization", "Valid optimisation", "primary"),
-        trialBtn("goodhart_lobotomy", "Goodhart lobotomy ⚠", "secondary danger"),
-        trialBtn("zero_drop_spam", "Zero-drop spam ⚠", "secondary danger")),
+    const ratchet = tool("MetaOp::RatchetOptimize", "MeasureRatchet",
+      "A change must lower the measure and preserve every feature. The other trials delete a feature or repeat the current measure.",
+      h("div", { class: "lab-actions" },
+        trialBtn("valid_optimization", "Optimize", "primary"),
+        trialBtn("goodhart_lobotomy", "Remove feature", "secondary"),
+        trialBtn("zero_drop_spam", "Repeat measure", "secondary"),
+        this.runner("Reset all Lair state", "danger", ratchetView, path, () => ({ action: "reset" }))),
       ratchetView.el);
 
-    return h("div", { class: "lab-grid" }, umem, soon, lvar, stream, ratchet);
+    const operations = new Map([
+      ["PrefixRadixUmem", umem], ["Soonvar", soon], ["LVar", lvar],
+      ["EventStream", stream], ["MeasureRatchet", ratchet],
+    ]);
+    const select = selectOf(Array.from(operations.keys(), name => [name, name]));
+    const host = h("div", {}, umem);
+    select.addEventListener("change", () => host.replaceChildren(operations.get(select.value)!));
+    return h("div", {}, field("Lair operation", select), host);
   }
-
-  // -- 3. Public Operatorless Agent ---------------------------------------------------------------
 
   private poaPanel(): HTMLElement {
     const path = "/v1/lab/poa/step";
     const view = new ResultView();
-    const treasury = h("div", { class: "lab-treasury" }, h("p", { class: "lab-blurb" }, "Reset or step the agent to read its treasury."));
+    const treasury = h("div", { class: "lab-treasury" }, h("p", { class: "lab-blurb" }, "No treasury snapshot yet."));
     const events = h("ol", { class: "lab-events" });
     const render = (res: LabResponse) => {
       const d = res.data;
@@ -628,35 +591,35 @@ class ProtocolLab {
       if (isObject(d.state)) treasury.replaceChildren(treasuryView(d.state));
       if (Array.isArray(d.events)) {
         const stamp = new Date().toLocaleTimeString();
-        for (const e of [...d.events].reverse()) events.prepend(h("li", {}, h("span", { class: "micro-label" }, `${stamp} · ${str(d.action) ?? ""}`), typeof e === "string" ? e : JSON.stringify(e)));
+        for (const e of [...d.events].reverse()) events.prepend(h("li", {}, h("span", { class: "lab-label" }, `${stamp} · ${str(d.action) ?? ""}`), typeof e === "string" ? e : JSON.stringify(e)));
         while (events.children.length > 60) events.lastElementChild?.remove();
       }
     };
     const extras = (d: JsonObject) => stack(
       kvGrid(d, ["mails_accepted", "mails_refused", "vault_free_drained", "sealed_inbox_hex", "beacon_hex", "keeper_beacon_hex", "seal_slot", "beacon_slot", "derived_seed_hex", "receipt_digest_hex", "floor_holds", "wakeups_scheduled", "spend_per_wakeup", "clamped_by"]),
       isObject(d.refusals_by_reason) ? kvGrid(d.refusals_by_reason, Object.keys(d.refusals_by_reason)) : null);
-    const step = (label: string, kind: string, body: () => JsonObject) => this.runner(label, kind, view, path, body, extras, render);
-    const attack = selectOf([["", "honest step"], ["floor_breach", "attack: spend below floor"], ["epoch_overspend", "attack: exceed epoch cap"], ["reroll_beacon", "attack: re-roll beacon after seal"], ["mail_pump", "attack: mail drawing on the vault"]]);
-    const amount = h("input", { type: "number", min: "1", value: "50" });
-
-    const controls = card("COMMONSMIND · S_FLOOR ⋆ S_EXT", "Public Operatorless Agent",
-      "An agent with no operator: a keyless vault on the floor substrate, a mail-gas escrow on the extension substrate, and a two-phase sealInboxFrontier → revealBeacon step so no keeper can grind the beacon. External mail pays its own gas; the floor reserve is untouchable.",
-      h("div", { class: "lab-form" }, field("Amount", amount, "mail gas / spend per wakeup"), field("Beacon step", attack, "floor breach: wakeups → roll epoch first")),
-      h("div", { class: "lab-actions wrap" },
-        step("Reset agent", "ghost", () => ({ action: "reset" })),
-        step("Post mail", "secondary", () => ({ action: "post_mail", amount: Number(amount.value) || 1 })),
-        step("Spam 1,000 mails ⚠", "secondary danger", () => ({ action: "spam_1000_mails" })),
-        step("Seal inbox → reveal beacon", "primary", () => (attack.value ? { action: "seal_and_step_beacon", attack: attack.value } : { action: "seal_and_step_beacon" })),
-        step("Self-scheduled wakeups", "secondary", () => ({ action: "self_scheduled_wakeup" })),
-        step("Roll epoch", "ghost", () => ({ action: "roll_epoch" })),
-        step("Status", "ghost", () => ({ action: "status" }))),
-      view.el);
-
-    const stateCard = card("TREASURY", "Live agent state", "", treasury, h("span", { class: "micro-label" }, "EVENT LOG"), events);
-    return h("div", { class: "lab-grid two" }, controls, stateCard);
+    const step = (label: string, kind: string, body: () => JsonObject | null) => this.runner(label, kind, view, path, body, extras, render);
+    const attack = selectOf([
+      ["", "Normal step"], ["floor_breach", "Spend below floor"], ["epoch_overspend", "Exceed epoch cap"],
+      ["reroll_beacon", "Reroll after seal"], ["mail_pump", "Charge mail to vault"],
+    ]);
+    const amount = integer(10, 1, Number.MAX_SAFE_INTEGER);
+    const withAmount = (action: string, extra: JsonObject = {}) =>
+      amount.reportValidity() ? { action, amount: amount.valueAsNumber, ...extra } : null;
+    return tool("CommonsMind", "Public operatorless agent",
+      "The daemon maintains one shared lab agent and a keyless treasury. External mail pays its own gas. The worker signs a receipt over the seed digest without running a model.",
+      h("div", { class: "lab-form" }, field("Amount", amount, "Mail gas or spend per wakeup"), field("Beacon step", attack, "For a floor breach, schedule wakeups and roll the epoch first.")),
+      h("div", { class: "lab-actions" },
+        step("Seal inbox and reveal beacon", "primary", () => withAmount("seal_and_step_beacon", attack.value ? { attack: attack.value } : {})),
+        step("Post mail", "secondary", () => withAmount("post_mail")),
+        step("Schedule wakeups", "secondary", () => withAmount("self_scheduled_wakeup")),
+        step("Roll epoch", "secondary", () => ({ action: "roll_epoch" })),
+        step("Test 1,000 messages", "secondary", () => ({ action: "spam_1000_mails" })),
+        step("Reset agent", "danger", () => ({ action: "reset" }))),
+      h("div", { class: "lab-state-heading" }, h("h3", {}, "Treasury"),
+        step("Refresh status", "secondary", () => ({ action: "status" }))),
+      treasury, events, view.el);
   }
-
-  // -- 4. .zolean & Reflective Kernel -------------------------------------------------------------
 
   private zoleanPanel(): HTMLElement {
     const tactics: [string, string, string[]][] = [
@@ -683,51 +646,44 @@ class ProtocolLab {
     const refreshTraps = () => {
       const entry = tactics.find(([v]) => v === tactic.value);
       const traps = [...(entry?.[2] ?? []), "tamper_proof"];
-      trap.replaceChildren(h("option", { value: "" }, "none (honest run)"), ...traps.map((t) => h("option", { value: t }, `trap: ${trapLabels[t] ?? t}`)));
+      trap.replaceChildren(h("option", { value: "" }, "none (honest run)"), ...traps.map((t) => h("option", { value: t }, trapLabels[t] ?? t)));
     };
     tactic.addEventListener("change", refreshTraps);
     refreshTraps();
     const view = new ResultView();
     const profile = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
-    const runCard = card("SEMVM · REFLECTIVE TACTICS", "Prove a theorem on the reflective kernel",
-      "Builds the tactic's certificate, runs it through the SemVm prover, then the verifier. Traps feed the kernel inputs it must reject.",
-      h("div", { class: "lab-form" }, field("Tactic", tactic), field("Negative trap", trap), field("Profile", profile)),
+    return tool(".zolean · SemVm", "Reflective kernel",
+      "The daemon builds a certificate, proves it and verifies it. A negative test supplies an invalid witness, instance or proof.",
+      h("div", { class: "lab-form" }, field("Tactic", tactic), field("Negative test", trap), field("Profile", profile)),
       h("div", { class: "lab-actions" },
         this.runner("Prove & verify", "primary", view, "/v1/lab/zolean/prove", () => ({ tactic: tactic.value, trap: trap.value || null, profile: profile.value }),
           (d) => stack(kvGrid(d, ["statement", "rule", "sembook", "profile", "outcome", "refusal_stage", "semvm_activations", "active_regions", "regions_total", "hash_ops", "fuel_used", "fuel_limit", "stmt_digest", "goal_expr_hash", "tamper", "plain_verify_accepted"]), histogram(d.region_histogram)))),
       view.el);
-    return h("div", { class: "lab-grid one" }, runCard);
   }
 
-  // -- 5. zkML & Causal Physics -------------------------------------------------------------------
-
-  private zkmlPanel(): HTMLElement {
-    const statusView = new ResultView();
-    const statusBtn = h("button", { class: "button secondary", type: "button" }, "Read /v1/inference/status");
-    statusBtn.addEventListener("click", async () => {
-      statusBtn.disabled = true;
-      statusView.pending("status");
-      const res = await this.call("GET", "/v1/inference/status");
-      statusView.show(res, (d) => {
-        const keys = ["model", "model_commitment", "phase", "ready", "verified_ticks", "max_ticks", "updated_unix_s"];
-        return keys.length ? kvGrid(d, keys) : null;
-      });
-      statusBtn.disabled = false;
+  private inferencePanel(): HTMLElement {
+    const view = new ResultView();
+    const status = h("button", { class: "lab-button primary", type: "button" }, "Read status");
+    status.addEventListener("click", async () => {
+      status.disabled = true;
+      view.pending("Reading status");
+      try {
+        const res = await this.call("GET", "/v1/inference/status");
+        view.show(res, d => kvGrid(d, ["model", "model_commitment", "phase", "ready", "verified_ticks", "max_ticks", "updated_unix_s", "checked_unix_s", "gguf_sha256"]));
+      } finally {
+        status.disabled = false;
+      }
     });
-    const flappyHref = new URL("/flappy/", window.location.origin).toString();
-    const statusCard = card("TERNARY BONSAI", "Native client status",
-      "Read the latest inference report. Payment approval stays in the native client.",
-      h("div", { class: "lab-actions" }, statusBtn, h("a", { class: "button ghost", href: flappyHref, target: "_blank", rel: "noopener noreferrer" }, "Open /flappy/ ↗")),
-      statusView.el);
-    const consoleCard = this.daemonConsole("FLAPPY BOUNTY", "Bounty verifier",
-      "Submit a game-built FDRP0002 run proof against its dungeon root.",
-      [
-        ["/v1/flappy/bounty", { escrow_id_hex: "", dungeon_root_hex: "", proof_hex: "", bounty_amount: 0 }],
-      ]);
-    return h("div", { class: "lab-grid two" }, statusCard, consoleCard);
+    return tool("GET /v1/inference/status", "Native inference status",
+      "Read the latest report from the selected endpoint. This requires an inference reporter. Payment approval stays in the native client.",
+      h("div", { class: "lab-actions" }, status), view.el);
   }
 
-  // -- 6. Browser Prover ----------------------------------------------------------------------------
+  private bountyPanel(): HTMLElement {
+    return this.daemonConsole("Live daemon", "Bounty proof",
+      "The daemon checks a Flappy FDRP0002 proof against a registered dungeon root. An accepted claim records a local acknowledgement and nullifier. Payment requires a separate sponsor.",
+      [["/v1/flappy/bounty", { action: "claim", escrow_id_hex: "", proof_hex: "" }]]);
+  }
 
   private proverPanel(): HTMLElement {
     const workloads: [string, BenchWorkload][] = [
@@ -744,37 +700,51 @@ class ProtocolLab {
     ];
     const workload = selectOf(workloads.map(([key, w]) => [key, workloadLabel(w)]), `js-${WALLET_PROOF_TIER}-12`);
     workload.id = "prover-bench-workload";
-    const repetitions = h("input", { type: "number", min: "1", max: "9", value: "3", id: "prover-bench-reps" });
-    const threads = h("input", { type: "number", min: "2", max: "16", value: String(defaultProverThreads()), id: "prover-bench-threads" });
-    const pageMemory = toggle("Measure page memory", "performance.measureUserAgentSpecificMemory after each mode; can take up to 30 s per mode.");
+    const workloadField = field("Workload", workload);
+    // Narrow native selects truncate the schedule and depth at the end of each label.
+    const currentWorkload = h("small", { class: "lab-workload-name", "aria-hidden": "true" });
+    const showWorkload = () => { currentWorkload.textContent = workload.selectedOptions[0]?.text ?? ""; };
+    workload.addEventListener("change", showWorkload);
+    workloadField.append(currentWorkload);
+    showWorkload();
+    const repetitions = integer(3, 1, 9, "prover-bench-reps");
+    const threaded = multiThreadAvailable();
+    const threads = integer(Math.max(2, defaultProverThreads()), 2, 16, "prover-bench-threads");
+    threads.disabled = !threaded;
+    const memoryAvailable = window.crossOriginIsolated && "measureUserAgentSpecificMemory" in performance;
+    const pageMemory = toggle("Measure page memory", memoryAvailable ? "Adds up to 30 s per mode." : "Unavailable in this browser.");
     pageMemory.input.id = "prover-bench-page-memory";
-    const status = h("p", { class: "lab-blurb", id: "prover-bench-status" },
-      multiThreadAvailable()
-        ? `Cross-origin isolated: runs single-threaded, then ${defaultProverThreads()} threads.`
-        : "Not cross-origin isolated: only the single-threaded vault can run here.");
+    pageMemory.input.disabled = !memoryAvailable;
+    const status = h("p", { class: "lab-blurb", id: "prover-bench-status", role: "status" },
+      threaded ? "Single-threaded first, then multithreaded." : "Only single-threaded proving is available in this browser.");
     const results = h("div", { class: "lab-stack", id: "prover-bench-results" });
     const json = h("pre", { class: "lab-json", id: "prover-bench-json" });
-    const run = h("button", { class: "button primary", type: "button", id: "prover-bench-run" }, "Run ST vs MT");
+    const details = h("details", { class: "lab-drawer", hidden: true }, h("summary", {}, "Report JSON"), json);
+    const run = h("button", { class: "lab-button primary", type: "button", id: "prover-bench-run" }, "Run benchmark");
     run.addEventListener("click", async () => {
       const selected = workloads.find(([key]) => key === workload.value)?.[1];
-      if (!selected) return;
+      if (!selected || !repetitions.reportValidity() || !threads.reportValidity()) return;
       run.disabled = true;
+      details.hidden = true;
+      status.textContent = "Loading the vault…";
       run.classList.add("is-busy");
       results.replaceChildren();
       json.textContent = "";
       try {
         const report = await runProverBench({
           workload: selected,
-          repetitions: Math.min(9, Math.max(1, Number(repetitions.value) || 1)),
-          threads: Math.min(16, Math.max(2, Number(threads.value) || defaultProverThreads())),
+          repetitions: repetitions.valueAsNumber,
+          threads: threaded ? threads.valueAsNumber : 1,
           measurePageMemory: pageMemory.input.checked,
           onProgress: (message) => { status.textContent = message; },
         });
+        const sample = report.runs[0]!.proofMs.length > 1 ? "Warm" : "Cold";
         status.textContent = report.speedup !== undefined
-          ? `${report.workload}: ${report.speedup.toFixed(2)}× faster with ${report.runs[1]?.threads} threads (warm).`
-          : `${report.workload}: single-threaded only.`;
+          ? `${report.workload} · ${sample} ST / MT time ratio ${report.speedup.toFixed(2)}×`
+          : `${report.workload} · single-threaded`;
         results.replaceChildren(benchTable(report));
         json.textContent = JSON.stringify(report, null, 2);
+        details.hidden = false;
       } catch (error) {
         status.textContent = `Benchmark failed: ${error instanceof Error ? error.message : String(error)}`;
       } finally {
@@ -782,12 +752,14 @@ class ProtocolLab {
         run.classList.remove("is-busy");
       }
     });
-    const benchCard = card("CIPHERCLERK VAULT · WASM", "Single- vs multi-threaded proving in this browser",
-      "Ethereum runs spend synthetic notes and include local proof verification. Other runs use dummy inputs. Compare single-threaded and threaded WebAssembly here. No transactions are sent.",
-      h("div", { class: "lab-form" }, field("Workload", workload), field("Proofs per mode", repetitions, "first is cold; warm is the median of the rest"),
-        field("Threads", threads, "threaded run only"), pageMemory.el),
-      h("div", { class: "lab-actions" }, run), status, results,
-      h("details", { class: "lab-drawer" }, h("summary", {}, "Report JSON"), json));
+    return tool("WebAssembly · local", "Browser prover",
+      "Benchmark the vault with synthetic Ethereum notes or dummy inputs. Ethereum runs include local verification. No transaction or daemon request is sent.",
+      h("div", { class: "lab-form" }, workloadField, field("Proofs per mode", repetitions, "First proof is cold. Warm time is the median of the rest."),
+        field("Threads", threads, "Multithreaded run only"), pageMemory.el),
+      h("div", { class: "lab-actions" }, run), status, results, details);
+  }
+
+  private snapshotPanel(): HTMLElement {
     const network = selectOf([["inspect", "Selected wallet network · inspect only"], ["sepolia", "Sepolia · check deployment record"]]);
     const scope = h("input", { placeholder: "0x…", autocomplete: "off" });
     const spendKey = h("input", { placeholder: "0x…", autocomplete: "off" });
@@ -799,7 +771,7 @@ class ProtocolLab {
     const address = h("input", { placeholder: "0x…", autocomplete: "off", id: "evm-vault" });
     const deployment = h("input", { type: "number", min: "0", placeholder: "Vault deployment block" });
     const index = h("input", { type: "number", min: "0", value: "0" });
-    const check = h("button", { type: "button", class: "button ghost" }, "Check note inclusion");
+    const check = h("button", { type: "button", class: "lab-button primary" }, "Check note inclusion");
     const result = h("p", { class: "lab-blurb", role: "status" });
     const details = h("pre", { class: "lab-json" });
     const inputs = [network, scope, spendKey, verifier, address, deployment, index];
@@ -845,36 +817,39 @@ class ProtocolLab {
         check.disabled = false;
       }
     });
-    const recovery = card("ETHEREUM · READ ONLY", "Check a vault snapshot",
+    return tool("Ethereum · read only", "Vault snapshot",
       "Use the network selected in your Ethereum wallet. Your provider sees the vault and block range. The leaf index stays in this browser.",
       field("Network check", network), pins,
       h("div", { class: "lab-form" }, field("Vault address", address), field("First block", deployment), field("Leaf index", index)),
       h("div", { class: "lab-actions" }, check), result, details);
-    return h("div", { class: "lab-grid one" }, benchCard, recovery);
   }
 
   /** Raw request console for live daemon routes that need wallet-built inputs. */
   private daemonConsole(eyebrow: string, title: string, blurb: string, routes: [string, JsonObject][]): HTMLElement {
     const route = selectOf(routes.map(([p]) => [p, `POST ${p}`]));
-    const body = h("textarea", { rows: "9", spellcheck: "false", class: "lab-code" });
-    const fill = () => {
-      const entry = routes.find(([p]) => p === route.value);
-      body.value = JSON.stringify(entry?.[1] ?? {}, null, 2);
-    };
-    route.addEventListener("change", fill);
-    fill();
+    const body = h("textarea", { rows: "10", spellcheck: "false", autocomplete: "off" });
+    const drafts = new Map(routes.map(([path, example]) => [path, JSON.stringify(example, null, 2)]));
     const view = new ResultView();
-    const send = h("button", { class: "button primary", type: "button" }, "Send to daemon");
+    body.value = drafts.get(route.value)!;
+    body.addEventListener("input", () => drafts.set(route.value, body.value));
+    route.addEventListener("change", () => {
+      body.value = drafts.get(route.value)!;
+      view.el.hidden = true;
+    });
+    const send = h("button", { class: "lab-button primary", type: "button" }, "Send to daemon");
     send.addEventListener("click", async () => {
       let parsed: unknown;
-      try { parsed = JSON.parse(body.value); } catch (e) { view.show({ status: 0, data: { error: `body is not JSON: ${e instanceof Error ? e.message : e}` }, clientMs: 0 }); return; }
-      if (!isObject(parsed)) { view.show({ status: 0, data: { error: "body must be a JSON object" }, clientMs: 0 }); return; }
-      send.disabled = true;
+      try { parsed = JSON.parse(body.value); } catch (e) { view.show({ status: 0, data: { error: `Invalid JSON · ${e instanceof Error ? e.message : e}` }, clientMs: 0 }); return; }
+      if (!isObject(parsed)) { view.show({ status: 0, data: { error: "The body must be a JSON object." }, clientMs: 0 }); return; }
+      route.disabled = send.disabled = body.readOnly = true;
       view.pending(route.value);
-      view.show(await this.call("POST", route.value, parsed));
-      send.disabled = false;
+      try {
+        view.show(await this.call("POST", route.value, parsed));
+      } finally {
+        route.disabled = send.disabled = body.readOnly = false;
+      }
     });
-    return card(eyebrow, title, blurb, h("div", { class: "lab-form" }, field("Route", route), field("Body", body)), h("div", { class: "lab-actions" }, send), view.el);
+    return tool(eyebrow, title, blurb, h("div", { class: "lab-form" }, field("Route", route), field("Body", body)), h("div", { class: "lab-actions" }, send), view.el);
   }
 }
 
@@ -883,7 +858,7 @@ function benchTable(report: BenchReport): HTMLElement {
     mode: r.mode === "mt" ? `MT · ${r.threads} threads` : `ST${r.simd128 ? " · SIMD128" : ""}`,
     load: fmtMs(r.loadMs),
     cold: fmtMs(r.coldMs),
-    warm: fmtMs(r.warmMs),
+    warm: r.proofMs.length > 1 ? fmtMs(r.warmMs) : "—",
     proof: fmtBytes(r.proofBytes),
     wasm: `${r.wasmPeakMiB.toFixed(1)} MiB`,
     page: r.pageMemoryMiB === undefined ? "—" : `${r.pageMemoryMiB.toFixed(1)} MiB`,
@@ -910,31 +885,20 @@ function treasuryView(s: JsonObject): HTMLElement {
   const cap = num(s.max_epoch_spend) ?? 0;
   const vmax = Math.max(vault, floor, 1);
   return h("div", { class: "lab-stack" },
-    bar("S_floor · vault_free", vault, vmax, vault >= floor ? "mint" : "danger", { at: floor, label: `floor_reserve ${floor}` }),
+    bar("S_floor · vault_free", vault, vmax, vault >= floor ? "positive" : "danger", { at: floor, label: `floor_reserve ${floor}` }),
     bar("floor_reserve", floor, vmax, "dim"),
-    bar("S_ext · mail_gas_escrow", escrow, Math.max(vmax, escrow), "violet"),
-    bar("epoch_spent / max_epoch_spend", spent, Math.max(cap, 1), spent <= cap ? "mint" : "danger"),
+    bar("S_ext · mail_gas_escrow", escrow, Math.max(vmax, escrow), "blue"),
+    bar("epoch_spent / max_epoch_spend", spent, Math.max(cap, 1), spent <= cap ? "positive" : "danger"),
     kvGrid(s, ["epoch", "episode_seq", "slot", "pending_mails", "self_wakeup_pending", "lifecycle", "substrate", "agent_treasury", "tree_root_hex", "floor_leaf_hex", "extension_root_hex"]) ?? h("span"));
 }
 
-let lab: ProtocolLab | undefined;
+const labs = new WeakMap<HTMLElement, ProtocolLab>();
 
-/** The page CSP allows only `'self'` stylesheets, so the lab's CSS arrives as a <link>. */
-function ensureLabStylesheet(): void {
-  if (document.getElementById("lab-stylesheet")) return;
-  document.head.append(h("link", { id: "lab-stylesheet", rel: "stylesheet", href: labCssUrl }));
-}
-
-/** Builds the workbench on first use and opens it. */
-export function openProtocolLab(api: DreggFiApi): void {
-  ensureLabStylesheet();
-  lab ??= new ProtocolLab(api);
-  lab.open();
-}
-
-/** Opens or closes the workbench. */
-export function toggleProtocolLab(api: DreggFiApi): void {
-  ensureLabStylesheet();
-  lab ??= new ProtocolLab(api);
-  lab.toggle();
+export function mountLab(root: HTMLElement, api: DreggFiApi, route: string): void {
+  let lab = labs.get(root);
+  if (!lab || lab.api.baseUrl !== api.baseUrl) {
+    lab = new ProtocolLab(api);
+    labs.set(root, lab);
+  }
+  lab.mount(root, route);
 }

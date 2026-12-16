@@ -1,71 +1,206 @@
-#recovery {
+.evm-desk {
+  --pad: 20px;
+  --active: #edf2ff;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 36px;
-  background: #0e1b1e;
-  padding: clamp(14px, 2vw, 26px);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  margin: 22px 0 12px;
-}
-#recovery > div { min-width: 0; }
-#recovery h2 { font-size: 24px; }
-#recovery .digest { padding: 0 0 6px; }
-#recovery .controls { gap: 8px; }
-#rebuild { color: #081210; background: var(--mint); font-weight: bold; }
-#outcome { margin: 6px 0; }
-#outcome[data-state="verified"] { color: var(--mint); }
-#outcome[data-state="rejected"], #outcome[data-state="error"] { color: #ffca88; }
-#comparison { display: grid; gap: 6px; margin: 18px 0 12px; }
-#comparison button {
-  display: grid;
-  grid-template-columns: 180px 1fr 145px 70px 155px;
-  align-items: center;
-  text-align: right;
-  gap: 14px;
-  background: #0c1619;
-  font-size: 14px;
-  padding: 16px;
+  gap: 18px;
+  font: 14px/1.45 var(--sans);
   font-variant-numeric: tabular-nums;
 }
-#comparison b { text-align: left; }
-#comparison button[aria-pressed="true"] {
-  background: #15312e;
-  color: var(--mint);
-  border-color: var(--mint);
+.evm-desk :is(h1,h2,h3,p,dl,dd) { margin: 0; }
+.evm-desk :is(h1,h2,h3) { font-weight: 630; line-height: 1.25; }
+.evm-desk h1 { font-size: 30px; letter-spacing: -1px; }
+.evm-desk h2 { font-size: 16px; letter-spacing: -.3px; }
+.evm-desk h3 { font-size: 14px; letter-spacing: -.2px; }
+.evm-desk p, .evm-head > span, .evm-desk dt { color: var(--muted); font-size: 13px; }
+.evm-desk button {
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  text-align: left;
 }
-.track { background: #213433; border-radius: 2px; overflow: hidden; }
-.track::before {
-  display: block;
+.evm-desk button:disabled { opacity: .55; }
+.evm-desk button:focus-visible { outline-offset: -2px; }
+.evm-desk button[aria-pressed]:hover { background: #f3f6fb; color: var(--blue); }
+.evm-desk button[aria-pressed="true"] { background: var(--active); color: var(--blue); }
+.evm-title, .evm-head, .evm-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.evm-title p { font-size: 14px; margin-top: 4px; }
+.evm-desk .evm-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 8px 14px;
+  background: white;
+  border: 1px solid #c9cfd3;
+  border-radius: 5px;
+  color: var(--ink);
+  font-size: 13px;
+  text-decoration: none;
+  font-weight: 550;
+}
+.evm-desk .evm-button svg { width: 15px; fill: none; stroke: currentColor; stroke-width: 1.45; stroke-linejoin: round; }
+.evm-desk .evm-button:hover { border-color: var(--blue); color: var(--blue); }
+.evm-layout { display: grid; grid-template-columns: minmax(0, 2.05fr) minmax(300px, 1fr); gap: 18px; }
+.evm-layout > *, .evm-desk > * { min-width: 0; }
+.evm-panel { border-radius: 6px; border: 1px solid var(--rule); background: white; overflow: hidden; }
+.evm-panel .evm-layout { gap: 0; }
+.evm-head { min-height: 56px; border-bottom: 1px solid var(--rule); padding: 11px var(--pad); }
+.evm-content { padding: 16px var(--pad); min-width: 0; }
+#evm-collections { display: flex; gap: 2px; background: #f1f3f5; padding: 3px; border-radius: 5px; }
+#evm-collections button {
+  border-radius: 4px;
+  padding: 4px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--muted);
+}
+#evm-collections button[aria-pressed="true"] { color: var(--ink); background: #fff; box-shadow: 0 1px 3px #10172026; }
+#evm-collections button:hover { color: var(--blue); }
+.evm-desk :is(.evm-run-row,.evm-call-row) {
+  display: grid;
+  grid-template-columns: 158px 1fr 102px 32px 76px 95px;
+  align-items: center;
+  text-align: right;
+  gap: 12px;
+  width: 100%;
+  padding: 12px var(--pad);
+  border-bottom: 1px solid #e6e9eb;
+  font: 13px/1.35 var(--mono);
+}
+.evm-desk :is(.evm-call-row,.evm-run-row) b { font: 550 13px/1.35 var(--sans); text-align: left; }
+.evm-desk :is(.evm-call-row,.evm-run-row)[aria-pressed="true"] { box-shadow: inset 3px 0 var(--blue); }
+.evm-bar { display: flex; align-items: center; position: relative; gap: 8px; }
+.evm-bar::before, .evm-bar::after {
   content: "";
-  height: 10px;
-  width: var(--share);
-  background: #719f95;
+  height: 8px;
+  display: block;
+  flex: 1;
+  border-radius: 2px;
+  background: #e9edef;
 }
-[aria-pressed="true"] .track::before { background: var(--mint); }
-.key, .assurance, #setup { font-size: 13px; max-width: 100ch; }
-.assurance { border-left: 2px solid #ffca88; padding-left: 12px; margin-bottom: 0; }
-#tradeoff { color: var(--ink); }
-#cost { margin-top: 20px; }
-#cost button { font-size: 14px; padding: 16px; }
-#cost span { display: block; color: var(--muted); font-size: 12px; margin-top: 6px; }
-#changes[hidden] { display: none; }
-#gasRail { margin: 16px 0 22px; }
-#gasRail button { min-width: 0; }
-@media (max-width: 850px) {
-  #comparison button {
-    grid-template-columns: 1fr auto;
-    gap: 8px;
-    font-size: 13px;
-    padding: 14px;
-  }
-  #comparison span:nth-child(4) { text-align: left; }
-  .track { grid-area: 3 / 1 / 4 / 3; }
-  #recovery { grid-template-columns: 1fr; gap: 16px; }
-  #cost button { flex-basis: 100%; }
+.evm-bar::after { background: #8998b3; position: absolute; width: calc(100% * var(--evm-share)); min-width: 1px; }
+[aria-pressed="true"] .evm-bar::after { background: var(--blue); }
+.evm-desk .evm-call-row { grid-template-columns: 24px 110px 106px minmax(115px, 1fr) 96px; }
+.evm-call-row .evm-bar::after { width: calc((100% - 60px) * var(--evm-share)); }
+.evm-call-row .evm-bar > span { width: 52px; }
+.evm-desk .evm-columns { background: #f8f9fa; color: var(--muted); font: 500 12px var(--sans); padding-block: 9px; }
+.evm-columns > :first-child, .evm-call-row > :nth-child(2), .evm-call-row > :first-child { text-align: left; }
+#evm-tradeoff, #evm-running, #evm-scope-note, .evm-boundary { padding: 12px var(--pad); }
+#evm-tradeoff { color: #394550; }
+.evm-head > span { font-size: 12px; }
+.evm-desk label { font-size: 13px; font-weight: 550; }
+.evm-entry { position: relative; margin: 6px 0 14px; }
+.evm-entry span { position: absolute; top: 9px; right: 12px; font-size: 13px; color: var(--muted); }
+.evm-desk input {
+  width: 100%;
+  background: #fff;
+  padding: 9px 10px;
+  line-height: 19px;
+  font-family: var(--mono);
+  border: 1px solid #bdc6cc;
+  border-radius: 4px;
 }
-@media (max-width: 420px) {
-  #comparison button { font-size: 12px; padding: 10px; gap: 6px; }
-  #recovery button { font-size: 12px; }
-  nav small { margin: 0; }
+#evm-price { padding-right: 58px; }
+#evm-eth { font: 550 clamp(19px, 1.65vw, 24px)/1.25 var(--mono); color: var(--blue); overflow-wrap: anywhere; letter-spacing: -.6px; }
+.evm-fees:has([aria-invalid="true"]) #evm-eth { font: 14px var(--sans); color: #a43d24; letter-spacing: normal; }
+#evm-formula { margin-top: 3px; }
+#evm-setup { margin-top: 14px; border-top: 1px solid var(--rule); padding-top: 12px; font-size: 12px; }
+#evm-cost { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); border-bottom: 1px solid var(--rule); }
+#evm-cost button { padding: 13px var(--pad); display: grid; gap: 2px; font-size: 13px; }
+#evm-cost button[aria-pressed="true"] { box-shadow: inset 0 -2px var(--blue); }
+#evm-cost button + button { border-left: 1px solid var(--rule); }
+#evm-cost button span { font: 15px/1.5 var(--mono); }
+#evm-cost button span:last-child { font-size: 12px; color: var(--muted); }
+#evm-gas-rail { overflow-y: auto; position: relative; max-height: 300px; }
+#evm-components { padding: 14px var(--pad) 0; display: grid; gap: 9px; }
+#evm-components > div { display: grid; gap: 12px; grid-template-columns: 108px 1fr 110px; font-size: 13px; }
+#evm-components > div > :last-child { font: 13px var(--mono); text-align: right; }
+#evm-running { font-variant-numeric: tabular-nums; }
+.evm-detail, .evm-check { border-left: 1px solid var(--rule); }
+.evm-detail dl { margin-top: 12px; display: grid; gap: 5px; }
+.evm-detail dl > div { display: flex; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.evm-detail dd, .evm-recovery code { font: 13px/1.4 var(--mono); overflow-wrap: anywhere; user-select: all; }
+.evm-detail .evm-digest { margin-top: 4px; }
+.evm-detail .evm-digest dd { font-size: 12px; }
+#evm-changes {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rule);
+  display: grid;
+  grid-template-columns: repeat(4,1fr);
+  gap: 6px;
+  font: 12px var(--mono);
+  text-align: right;
+}
+#evm-changes :nth-child(4n + 1) { text-align: left; }
+#evm-changes :nth-child(-n + 4), #evm-changes :nth-child(4n + 1) { font-family: var(--sans); color: var(--muted); }
+#evm-persistent { padding: 16px var(--pad); border-top: 1px solid var(--rule); }
+#evm-retained { margin: 6px 0; color: var(--ink); }
+#evm-scope-note, .evm-boundary { border-top: 1px solid var(--rule); font-size: 12px; background: #fafbfb; }
+#evm-snapshot, #evm-reset { color: var(--blue); font-size: 13px; text-decoration: none; }
+#evm-snapshot:hover, #evm-reset:hover { text-decoration: underline; }
+#evm-invoice { margin-top: 6px; font-size: 13px; }
+.evm-recovery dt { margin: 10px 0 1px; }
+.evm-check p { margin-top: 7px; }
+.evm-check .evm-row { margin-top: 14px; justify-content: start; }
+#evm-rebuild { color: white; background: var(--blue); border-color: var(--blue); }
+#evm-rebuild:hover { background: #193dbd; }
+#evm-outcome[data-state="verified"] { color: #116446; }
+#evm-outcome:is([data-state="rejected"],[data-state="error"],[data-state="missing"]) { color: #a43d24; }
+@media(max-width: 1100px) {
+  .evm-desk { --pad: 15px; }
+  .evm-desk .evm-run-row { grid-template-columns: 144px 1fr 92px 24px 70px 84px; gap: 8px; }
+  .evm-desk .evm-call-row { grid-template-columns: 22px 92px 92px 1fr 90px; gap: 8px; }
+}
+@media(max-width: 955px) {
+  .evm-layout { grid-template-columns: 1fr; }
+  .evm-fees .evm-content { display: grid; grid-template-columns: minmax(125px, .8fr) minmax(190px, 1fr) minmax(145px, .85fr); column-gap: 20px; }
+  .evm-entry { grid-area: 2/1; margin-bottom: 0; }
+  #evm-setup { grid-area: 1/3/3; border: 0; padding: 0; margin: 0; align-self: center; }
+  #evm-formula { grid-area: 2/2; }
+  .evm-detail, .evm-check { border-left: 0; border-top: 1px solid var(--rule); }
+  .evm-detail dl { grid-template-columns: repeat(2,1fr); gap: 8px 32px; }
+  .evm-digest { grid-column: 1/-1; }
+}
+@media(max-width: 655px) {
+  .evm-desk { --pad: 13px; gap: 14px; }
+  .evm-desk h1 { font-size: 26px; }
+  .evm-head { min-height: 46px; gap: 7px; }
+  #evm-collections { width: 100%; }
+  #evm-collections button { flex: auto; text-align: center; padding-inline: 4px; font-size: 12px; }
+  .evm-desk .evm-run-row { grid-template-columns: 1fr 90px 22px 62px; font-size: 12px; gap: 4px; }
+  .evm-run-row > :last-child { display: none; }
+  .evm-run-row .evm-bar { grid-area: 2/1/3/-1; margin-top: 5px; }
+  .evm-run-row.evm-columns > :nth-child(2) { display: none; }
+  .evm-desk .evm-call-row { grid-template-columns: 21px 1fr 90px 55px; font-size: 12px; }
+  .evm-desk :is(.evm-run-row,.evm-call-row) b { font-size: 12px; }
+  .evm-call-row > :last-child, .evm-call-row .evm-bar::before, .evm-call-row .evm-bar::after { display: none; }
+  .evm-fees .evm-content { grid-template-columns: 110px 1fr; gap: 4px 10px; }
+  #evm-setup { grid-area: 3/1/4/-1; padding-top: 5px; }
+  #evm-eth { font-size: 15px; }
+  #evm-formula { font-size: 12px; }
+  #evm-cost { grid-template-columns: 1fr; }
+  #evm-cost button { grid-template-columns: 1fr auto; gap: 3px; padding: 10px var(--pad); }
+  #evm-cost button + button { border-left: none; border-top: 1px solid var(--rule); }
+  #evm-cost button[aria-pressed="true"] { box-shadow: inset 3px 0 var(--blue); }
+  #evm-cost button span { font-size: 13px; }
+  #evm-cost button span:last-child { grid-column: 1/-1; }
+  .evm-detail dl { grid-template-columns: 1fr; }
+  .evm-detail .evm-digest dd, .evm-recovery code { font-size: 11px; }
+  #evm-collections button { min-height: 32px; }
+  #evm-components > div { grid-template-columns: 95px 1fr 102px; gap: 8px; }
+  #evm-components > div, #evm-components > div > :last-child { font-size: 12px; }
+}
+@media(max-width: 420px) {
+  .evm-desk .evm-run-row { grid-template-columns: 1fr 81px 58px; }
+  .evm-run-row > :nth-child(4) { display: none; }
+  .evm-desk .evm-call-row { grid-template-columns: 16px 1fr 77px 47px; gap: 4px; }
+  .evm-desk .evm-button { padding-inline: 10px; }
 }

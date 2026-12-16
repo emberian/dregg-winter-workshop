@@ -28,11 +28,11 @@ const file = process.argv[2];
 let browser, server;
 try {
   if (!file) {
-    server = await createServer({ server: { host: "127.0.0.1", port: 0, hmr: false } });
+    server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false } });
     await server.listen();
   }
-  const url = file ? pathToFileURL(file) : new URL("/flows/", server.resolvedUrls.local[0]);
-  url.hash = "interchain/sol-eth-paid";
+  const url = file ? pathToFileURL(file) : new URL("/", server.resolvedUrls.local[0]);
+  url.hash = "protocol/interchain/sol-eth-paid";
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   const page = await browser.newPage({ offline: !!file, viewport: { width: 375, height: 900 } });
   const errors = [];
@@ -45,7 +45,8 @@ try {
     return route.abort();
   });
   await page.goto(url.href);
-  const panel = page.locator("#additional");
+  await page.getByRole("button", { name: "Deposit recovery" }).click();
+  const panel = page.locator(".pr-check:visible");
   const button = name => panel.getByRole("button", { name, exact: true });
   const download = async name => {
     const href = await panel.locator('a[download="' + name + '"]').getAttribute("href");
@@ -68,7 +69,7 @@ try {
   await verify("Check deposit", "ok", /100 wei at leaf #5/);
   assert.deepEqual(await panel.locator("code").allTextContents(),
     [hash(order), sdk.subarray(412, 444), pin, sdk.subarray(788, 820)].map(b => b.toString("hex")));
-  await verify("Try 101 wei", "refused", /101 wei.*different vault root/);
+  await verify("Check 101 wei", "refused", /101 wei.*different vault root/);
   await verify("Change neighbor", "refused", /altered path.*different vault root/);
   await panel.locator("input").fill("89");
   await verify("Check deposit", "refused", /minimum of 90 wei/);

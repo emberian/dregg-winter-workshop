@@ -98,8 +98,8 @@ export function checkInferenceReport(value: unknown) {
 }
 
 export function mountInferenceReceipt(root: HTMLElement): void {
-  root.innerHTML = `<h3>Check the full run’s numbers</h3>
-    <p>Do the encrypted messages fit all 96 matrices? Compare the recorded sizes with the model’s dimensions and check how 12 sends became four payments.</p>
+  root.innerHTML = `<h3>Bonsai receipt accounting</h3>
+    <p>The model dimensions determine the payload for 96 matrices. The worker acknowledged 4 vouchers across 12 sends.</p>
     <button type="button" data-record>Check recorded totals</button>
     <button type="button" data-retry>Count retries as payments</button>
     <button type="button" data-import>Open a summary</button>

@@ -45,17 +45,17 @@ try {
       errors.push("Unexpected request " + r.origin);
       return route.abort();
     });
-    await page.goto(url.href);
+    await page.goto(url.href + "#protocol");
     const go = async (id) => {
-      if (width < 941) await page.selectOption("#mobile", id);
-      else await page.click('[data-id="' + id + '"]');
-      await page.waitForFunction((i) => document.querySelector("#menu [aria-current]")?.dataset.id === i, id);
+      await page.click('.df-nav a[href="#protocol"]');
+      await page.locator(`.pr-list a[href^="#protocol/${id}/"]`).first().click();
+      await page.waitForSelector(".pr-check:visible");
     };
     const text = (sel) => page.locator(sel).innerText();
-    const result = () => text("#check-body output");
+    const result = () => text(".pr-check:visible output");
     const run = async (id) => {
-      await page.click('#runs a[href$="/' + id + '"]');
-      await page.waitForSelector('#runs a[href$="/' + id + '"][aria-current]');
+      await page.selectOption(".pr-head select", id);
+      await page.waitForSelector(`[data-protocol-run="${id}"]`);
     };
     const layout = async () =>
       assert(
@@ -69,53 +69,69 @@ try {
           fullPage: true,
         });
     };
-    await page.waitForSelector("#check-body button");
-    if (width > 940)
-      assert(
-        await page.evaluate(() => parseInt(getComputedStyle(document.querySelector("#menu svg")).width) < 50),
-      );
-    assert.match(await text("h1"), /one token/);
+    await page.waitForSelector(".pr-list tbody tr");
+    await layout();
+    await screenshot("research");
+    const records = await page.locator(".pr-list tbody a").evaluateAll((els) => els.map((link) => link.hash));
+    const links = [...new Set(records.map((path) => path.split("/")[1]))];
+    assert.equal(records.length, 20);
+    assert.equal(new Set(records).size, records.length);
+    await page.selectOption(".pr-filters select", "Private payment");
+    assert.equal(await page.locator(".pr-list tbody tr:visible").count(), 4);
+    await page.fill(".pr-search input", "salted 16");
+    assert.equal(await page.locator(".pr-list tbody tr:visible").count(), 1);
+    await page.locator(".pr-list tbody tr:visible a").click();
+    await page.waitForSelector('[data-protocol-run="salted-16"]');
+    await page.click('.pr-return a[href="#protocol"]');
+    assert.equal(await page.inputValue(".pr-search input"), "salted 16");
+    await page.fill(".pr-search input", "unknown");
+    await page.click(".pr-empty button");
+    assert.equal(await page.locator(".pr-list tbody tr:visible").count(), 20);
+    await go("inference");
+    await page.click(".pr-split summary");
+    assert.match(await text(".funding"), /132/);
     await screenshot("funded");
-    assert.match(await text("#additional [data-result]"), /6,436,640/);
-    await page.click("#additional [data-retry]");
-    assert.match(await text("#additional [data-result]"), /Rejected/);
-    await page.click("#additional [data-record]");
-    assert.match(await text("#additional [data-result]"), /Totals match/);
+    await page.getByRole("button", { name: "Audit report" }).click();
+    assert.match(await text(".pr-check [data-result]"), /6,436,640/);
+    await page.click(".pr-check [data-retry]");
+    assert.match(await text(".pr-check [data-result]"), /Rejected/);
+    await page.click(".pr-check [data-record]");
+    assert.match(await text(".pr-check [data-result]"), /Totals match/);
     await run("endwithhold");
-    const pay = page.locator("#check-body button");
+    const pay = page.locator(".pr-check button");
     assert.match(await result(), /Worker 6/);
     await pay.nth(1).click();
-    assert.match(await text("#check-body [role=status]"), /Rejected/);
+    assert.match(await text(".pr-check [role=status]"), /Rejected/);
     await pay.first().click();
     assert.match(await result(), /Worker 8/);
     await pay.first().click();
     assert.match(await result(), /Worker 8/);
-    assert.match(await text("#check-body [role=status]"), /Already saved/);
+    assert.match(await text(".pr-check [role=status]"), /Already saved/);
     await run("stranded");
     assert.match(await result(), /Worker 2/);
     await go("swap");
-    await page.click("#check");
-    await page.waitForSelector('#check-body output[data-status="ok"]');
-    await page.click("#change");
-    await page.click("#check");
-    await page.waitForSelector('#check-body output[data-status="refused"]');
+    await page.click("#pr-check");
+    await page.waitForSelector('.pr-check output[data-status="ok"]');
+    await page.click("#pr-change");
+    await page.click("#pr-check");
+    await page.waitForSelector('.pr-check output[data-status="refused"]');
     await screenshot("swap");
-    await page.fill("#amount", "0.1234567890");
-    assert(await page.isDisabled("#check"));
-    await page.click("#restore");
+    await page.fill("#pr-amount", "0.1234567890");
+    assert(await page.isDisabled("#pr-check"));
+    await page.click("#pr-restore");
     await go("authority");
-    await page.waitForFunction(() => document.querySelector("#check-body output").value.includes("fits"));
-    await page.selectOption("#check-body select", "auditor");
+    await page.waitForFunction(() => document.querySelector(".pr-check output").value.includes("fits"));
+    await page.selectOption(".pr-check select", "auditor");
     assert.match(await result(), /auditor/);
     await run("restart");
     await page.waitForFunction(() =>
-      document.querySelector("#check-body output").value.includes("already used"),
+      document.querySelector(".pr-check output").value.includes("already used"),
     );
     await go("market");
     await pay.first().click();
-    assert.equal(await page.locator("#check-body output").getAttribute("data-match"), "false");
+    assert.equal(await page.locator(".pr-check output").getAttribute("data-match"), "false");
     await pay.last().click();
-    assert.equal(await page.locator("#check-body output").getAttribute("data-match"), "true");
+    assert.equal(await page.locator(".pr-check output").getAttribute("data-match"), "true");
     await go("payments");
     for (const batch of salted.runs) {
       const {width, throughExit} = batch.result;
@@ -166,45 +182,46 @@ try {
     for (const id of ["sol-eth-paid", "sol-eth-refund"]) {
       await run(id);
       await pay.first().click();
-      await page.waitForSelector('#check-body output[data-status="ok"]');
+      await page.waitForSelector('.pr-check output[data-status="ok"]');
       assert.match(await result(), id.endsWith("paid") ? /Delivered 100/ : /Unfilled after expiry/);
       await pay.nth(1).click();
-      await page.waitForSelector('#check-body output[data-status="refused"]');
+      await page.waitForSelector('.pr-check output[data-status="refused"]');
     }
     await run("eth-sol-paid");
     assert.match(await result(), /1,250,000,000,000,000/);
-    await page.fill("#check-body input", "-1");
+    await page.fill(".pr-check input", "-1");
     assert.match(await result(), /positive/);
     await run("eth-sol-refund");
     assert.match(await result(), /still required/);
-    await page.selectOption("#check-body select", "collect");
+    await page.selectOption(".pr-check select", "collect");
     assert.match(await result(), /0.00125 ETH returned/);
-    await page.click("#desk-link");
-    await page.waitForSelector(".recoveries article");
+    await page.click('.pr-return a[href="#protocol/recover"]');
+    await page.waitForSelector(".pr-cases details");
     await layout();
-    assert.equal(await page.locator(".recoveries article").count(), 10);
-    await page.getByRole("button", { name: "Worker", exact: true }).click();
-    assert.equal(await page.locator(".recoveries article").count(), 2);
+    assert.equal(await page.locator(".pr-cases details").count(), 10);
+    await page.selectOption(".pr-filters select", "Worker");
+    assert.equal(await page.locator(".pr-cases details:visible").count(), 2);
+    const recovery = page.locator(".pr-cases details:visible").first();
+    await recovery.locator("summary").click();
     await screenshot("recovery");
-    await page.locator(".recoveries article a").first().click();
-    await page.waitForSelector('#runs a[href="#inference/stranded"][aria-current]');
+    await recovery.locator("a").click();
+    await page.waitForSelector('[data-protocol-run="stranded"]');
     await page.reload();
-    await page.waitForSelector('#runs a[href="#inference/stranded"][aria-current]');
+    await page.waitForSelector('[data-protocol-run="stranded"]');
     await go("recursion");
-    await page.waitForSelector('#check-body output[data-status="ok"]');
+    await page.waitForSelector('.pr-check output[data-status="ok"]');
     assert.match(await result(), /525,240/);
-    await page.click("#check-body summary");
-    await page.locator("#check-body input").press("Home");
-    assert.match(await text("#check-body details"), /527,256/);
+    await page.click(".pr-check summary");
+    await page.locator(".pr-check input").press("Home");
+    assert.match(await text(".pr-check details"), /527,256/);
     await page.getByRole("button", { name: "Swap calls 1 and 2" }).click();
     assert.match(await result(), /Same balances, different history/);
-    const links = await page.locator("#menu a").evaluateAll((a) => a.map((i) => i.dataset.id));
     let count = 0;
     const destinations = new Set();
     let manual;
     for (const id of links) {
       await go(id);
-      const reading = page.locator("#more a").filter({ hasText: "DreggOS Manual" });
+      const reading = page.locator(".pr-sources a").filter({ hasText: "DreggOS Manual" });
       const pdf = new URL(await reading.getAttribute("href"));
       if (offline) {
         assert.equal(pdf.href, "https://github.com/emberian/dregg-winter-workshop/blob/main/docs/manual/dregg-manual.pdf");
@@ -220,28 +237,28 @@ try {
         }
         assert.equal(pdf.pathname, manual);
       }
-      const runs = await page.locator("#runs a").evaluateAll((a) => a.map((i) => i.hash.split("/")[1]));
+      const runs = records.filter((hash) => hash.startsWith("#protocol/" + id + "/")).map((path) => path.split("/")[2]);
       for (const name of runs) {
         if (runs.length > 1) await run(name);
-        await page.locator("#steps summary").first().click();
+        await page.click(".pr-evidence button");
+        await page.waitForSelector(".pr-evidence details[open]");
         await layout();
-        const steps = await text("#steps");
-        assert(!steps.includes("undefined"));
-        assert((await page.locator("#steps details").count()) >= 4);
+        assert(!(await text(".pr-evidence")).includes("undefined"));
+        assert((await page.locator(".pr-evidence details[open]").count()) >= 6);
+        assert.equal(await page.locator(".pr-summary dd").count(), 3);
+        assert.equal(await page.locator(".pr-check:visible output").count(), 1);
         count++;
       }
-      await page.click("#sources");
-      const docs = await page.locator("dialog a").evaluateAll((els) => els.map((e) => e.href));
+      const docs = await page.locator(".pr-sources a").evaluateAll((els) => els.map((e) => e.href));
       assert(docs.length);
       for (const link of docs)
         if (link.includes("/blob/main/")) {
           const path = link.split("/blob/main/")[1].split("#")[0];
           await stat(resolve("../../", path));
         }
-      await page.keyboard.press("Escape");
     }
     const waiting = page.waitForEvent("download");
-    await page.click("#export");
+    await page.click("[data-export]");
     const saved = JSON.parse(await readFile(await (await waiting).path(), "utf8"));
     assert.equal(saved.run.id, "chain");
     assert.equal(links.length, 7);

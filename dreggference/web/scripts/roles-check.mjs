@@ -17,8 +17,8 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.goto(url + "#lab");
-  await page.getByRole("tab", { name: /Protocol roles/ }).click();
-  const panel = page.locator(".lab-role-workspace .lab-card:visible");
+  await page.getByRole("link", { name: "Operator selection" }).click();
+  const panel = page.locator("#lab-view .lab-tool");
   const seed = panel.getByLabel(/Seed/);
   const ticks = panel.getByLabel(/Ticks/);
   const run = panel.getByRole("button", { name: /Run/ });
@@ -35,13 +35,13 @@ try {
     assert.deepEqual(await panel.locator(".lab-outcomes dd").allTextContents(), report.metrics.map(m => m.value));
     assert.deepEqual(JSON.parse(await panel.locator(".lab-json").textContent()), report);
     assert.ok(await panel.locator(".lab-trace").getByText(report.scope).isVisible());
-    assert.ok(await page.locator("#protocol-lab").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await page.locator("#lab-view").evaluate(el => el.scrollWidth <= el.clientWidth));
     console.log(id, inputs, report.steps.length, "steps");
   };
 
   await execute("market", { seed: 7 });
-  await page.getByRole("link", { name: /Compute privately/ }).click();
-  await panel.getByText(/signed wrong answer/).waitFor();
+  await page.getByRole("link", { name: "Encrypted projection" }).click();
+  await panel.getByRole("heading", { name: "Encrypted projection" }).waitFor();
   await seed.fill("65535");
   await execute("projection", { seed: 65535 });
   await page.setViewportSize({ width: 375, height: 800 });
@@ -54,10 +54,15 @@ try {
   await ticks.fill("8");
   await execute("tab", { seed: 0, ticks: 8 });
   assert.ok(await panel.locator(".lab-outcomes small").first().isVisible());
-  await page.getByRole("link", { name: /Choose an operator/ }).click();
-  await panel.getByText("Seed 7", { exact: true }).waitFor();
-  await page.keyboard.press("Escape");
-  assert.equal(new URL(page.url()).hash, "");
+  const picker = page.getByRole("combobox", { name: "Lab tool" });
+  await picker.selectOption("roles/market");
+  await panel.getByRole("heading", { name: "Operator selection" }).waitFor();
+  assert.equal(await seed.inputValue(), "7");
+  assert.equal(new URL(page.url()).hash, "#lab/roles/market");
+  await page.goBack();
+  await panel.getByText("Seed 0 · Ticks 8", { exact: true }).waitFor();
+  assert.equal(await ticks.inputValue(), "8");
+  assert.equal(await picker.inputValue(), "roles/tab");
   assert.deepEqual(errors, []);
 } finally {
   await browser.close();

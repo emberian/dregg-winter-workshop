@@ -21,10 +21,10 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
   const cap = caps ?? proposed;
   const wei = (gas: number) => BigInt(gas) * BigInt(cap.feeWei);
   container.innerHTML = `<section data-evm-relay>
-    <h2>Take over a payment batch</h2>
+    <h2>Batch relay</h2>
     <p>Replay local EVM receipts and model a sponsor covering one phase. Each wallet settles separately.</p>
     <label>Phase<select name="phase"><option value="transfer">Transfer</option><option value="exit">Withdrawal</option></select></label>
-    <label>What happens?<select name="event">
+    <label>Condition<select name="event">
       <option value="stale">Row 1 settles directly</option>
       <option value="departure">Relay leaves</option>
       <option value="direct">No certificate</option>
@@ -34,11 +34,11 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
     <button type="button" data-finish>Finish phase</button>
     <button type="button" data-loss>Lose next reply</button>
     <button type="button" data-withdraw hidden>Continue to withdrawal</button>
-    <button type="button" class="plain" data-reset>Start over</button>
+    <button type="button" class="plain" data-reset>Reset</button>
     <output aria-live="polite" data-progress></output>
     <p data-gas></p>
     <details>
-      <summary>Can the sponsor afford one attempt?</summary>
+      <summary>Sponsor budget per attempt</summary>
       <p data-limits></p>
       <label>Available up front · wei<input type="text" inputmode="numeric" maxlength="32" autocomplete="off"></label>
       <button type="button" data-full>Cover all limits</button>

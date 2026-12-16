@@ -119,8 +119,8 @@ async function load(url: string) {
 }
 
 export function mountHistoryCheck(root: HTMLElement): void {
-  root.innerHTML = `<h3>Does the order matter?</h3>
-    <p>The first call pays 17. The second pays 20 and 23. Swap them and see what the receiver can still detect.</p>
+  root.innerHTML = `<h3>Payment history</h3>
+    <p>The first call pays 17 units. The second pays 20 and 23. Their order contributes to the final commitment.</p>
     <div><button disabled>Replay 32 calls</button><button disabled>Swap calls 1 and 2</button><button disabled>Add 1 to call 1</button></div>
     <output aria-live="polite">Reading the payment book and final frame…</output>
     <small>This browser checks the public statement, frame fingerprint and two Merkle roots. It does not verify the recursive proof.</small>

@@ -10,7 +10,7 @@ const orders: Step[] = [
   {
     from: seller,
     to: pool,
-    label: "Offer one lot",
+    label: "One-lot offer",
     body: "The seller deposits 10 goods and agrees to sell the whole lot for at least 110 quote.",
     facts: [
       ["For sale", "10 goods"],
@@ -21,7 +21,7 @@ const orders: Step[] = [
   {
     from: buyer,
     to: pool,
-    label: "Bid for two lots",
+    label: "Two-lot bid",
     body: "The buyer puts up 125 quote per lot. At slot 6 the pool locks both deposits together and creates a private refund record for each owner.",
     facts: [
       ["Bid", "2 × 125 quote"],
@@ -33,10 +33,12 @@ const orders: Step[] = [
 
 export const market: Flow = {
   id: "market",
-  title: "Trade in a sealed auction",
-  intro:
-    "A buyer bids for two lots of goods, but only one is for sale. Who can still get paid if the auction closes? Prices are in test units called quote.",
-  environment: "Local Pool5 tests · in-memory ledger · simulated passkeys",
+  title: "Sealed auction",
+  platform: "Pool5 · Local fixture",
+  method: "Settlement rules",
+  chapter: [8.5, "sec-batch-auction"],
+  links: [["Operator offers", "lab/roles/market"], ["Funded inference", "protocol/inference/full"]],
+  environment: "Pool5 · Local fixture · In-memory ledger · simulated passkeys",
   actors: ["Seller", "Pool5", "Buyer", "Workers"],
   runs: [
     {
@@ -53,7 +55,7 @@ export const market: Flow = {
         {
           from: pool,
           to: pool,
-          label: "Clear one lot",
+          label: "Clearing price",
           body: "The auction committee certifies one sale at 110 quote. The host publishes two encrypted messages per wallet, one for each asset.",
           facts: [
             ["Cleared", "Slot 7"],
@@ -64,7 +66,7 @@ export const market: Flow = {
         {
           from: pool,
           to: buyer,
-          label: "Withdraw the goods",
+          label: "Goods withdrawal",
           body: "With the committee offline, the buyer reopens the wallet, finds both notes and spends the one for 10 goods. The seller’s wallet cannot read the buyer’s messages.",
           facts: [
             ["Buyer finds", "2 notes"],
@@ -75,7 +77,7 @@ export const market: Flow = {
         {
           from: pool,
           to: buyer,
-          label: "Return for the change",
+          label: "Change withdrawal",
           body: "The buyer opens the wallet again and still sees both messages. The pool’s public record marks the goods as spent, so the buyer withdraws only the change.",
           facts: [
             ["Change", "140 quote"],
@@ -85,7 +87,7 @@ export const market: Flow = {
         {
           from: pool,
           to: seller,
-          label: "Collect after the buyer leaves",
+          label: "Seller collection",
           body: "The seller reopens the wallet alone and withdraws the sale proceeds. A second attempt to spend the same note fails.",
           facts: [
             ["Proceeds", "110 quote"],
@@ -101,7 +103,7 @@ export const market: Flow = {
     },
     {
       id: "expiry",
-      name: "Auction expires",
+      name: "Expired auction",
       outcome:
         "After the order book disappears, each trader recovers the full deposit without the other wallet.",
       metrics: [
@@ -114,7 +116,7 @@ export const market: Flow = {
         {
           from: buyer,
           to: pool,
-          label: "Ask one slot too soon",
+          label: "Early refund rejected",
           body: "The buyer requests a refund while the auction can still clear. The pool rejects it and leaves both deposits locked.",
           facts: [
             ["Request", "Slot 7"],
@@ -125,7 +127,7 @@ export const market: Flow = {
         {
           from: pool,
           to: pool,
-          label: "Let the orders expire",
+          label: "Expired orders",
           body: "At slot 8 the pool rejects the late sale. The test discards the order book and auction certificate while the host keeps the outstanding reservations.",
           facts: [
             ["Late sale", "Rejected"],
@@ -135,7 +137,7 @@ export const market: Flow = {
         {
           from: pool,
           to: buyer,
-          label: "Recover the bid",
+          label: "Bid refund",
           body: "The buyer uses the private refund record to reclaim the full 250 quote. The same record cannot claim a second refund.",
           facts: [
             ["Returned", "250 quote"],
@@ -145,7 +147,7 @@ export const market: Flow = {
         {
           from: pool,
           to: seller,
-          label: "Recover the goods",
+          label: "Goods returned",
           body: "The seller can still claim the goods after the buyer has left. The seller withdraws all 10 using a separate refund record.",
           facts: [
             ["Returned", "10 goods"],
@@ -161,7 +163,7 @@ export const market: Flow = {
     },
     {
       id: "workers",
-      name: "Spend change on inference",
+      name: "Two worker leases",
       outcome:
         "In a separate test, six verified tokens cost 12 quote. The buyer keeps 128 of the original 140.",
       metrics: [
@@ -173,7 +175,7 @@ export const market: Flow = {
         {
           from: pool,
           to: buyer,
-          label: "Start a separate auction",
+          label: "Auction proceeds",
           body: "This test trusts external reserves for the same orders. The buyer finds 10 goods and 140 quote in a fresh pool.",
           facts: [
             ["Sale", "110 quote"],
@@ -183,7 +185,7 @@ export const market: Flow = {
         {
           from: buyer,
           to: pool,
-          label: "Cap each worker’s budget",
+          label: "Worker budgets",
           body: "The buyer splits the change into two independent payment channels and keeps 120 quote aside. Each worker can earn up to 10 quote.",
           facts: [
             ["Reserved", "2 × 10 quote"],
@@ -194,7 +196,7 @@ export const market: Flow = {
         {
           from: workers,
           to: buyer,
-          label: "Verify six tokens",
+          label: "Six verified tokens",
           body: "Two workers answer different prompts using a small synthetic model. The buyer checks each full model step before authorizing payment.",
           facts: [
             ["Worker A", "2 tokens"],
@@ -205,7 +207,7 @@ export const market: Flow = {
         {
           from: workers,
           to: pool,
-          label: "Collect after disconnect",
+          label: "Worker collection",
           body: "Each worker reopens its payment record after the buyer disconnects. The workers collect and withdraw what they earned.",
           facts: [
             ["A earns", "2 × 2 = 4 quote"],
@@ -215,7 +217,7 @@ export const market: Flow = {
         {
           from: pool,
           to: buyer,
-          label: "Recover an unreadable refund",
+          label: "Refund recovery",
           body: "Worker B’s refund message is unreadable. The buyer uses the original channel details and the pool’s settlement history to recover both refunds and withdraw the untouched change.",
           facts: [
             ["A returns", "6 quote"],
@@ -226,7 +228,7 @@ export const market: Flow = {
         {
           from: pool,
           to: seller,
-          label: "Finish the sale",
+          label: "Final withdrawals",
           body: "The buyer withdraws the goods and closes the wallet. The seller returns independently to withdraw 110 quote.",
           facts: [
             ["Buyer", "10 goods"],

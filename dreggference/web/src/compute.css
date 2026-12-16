@@ -1,0 +1,500 @@
+.compute {
+  --cp-ink: #191e24;
+  --cp-sub: #59646e;
+  --cp-rule: #d9dedf;
+  --cp-blue: #214ada;
+  --cp-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --cp-pad: clamp(16px, 2vw, 26px);
+  container-type: inline-size;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+  color: var(--cp-ink);
+  overflow-wrap: anywhere;
+}
+.compute *,
+.compute *::before {
+  box-sizing: border-box;
+}
+.compute [hidden] {
+  display: none !important;
+}
+.compute :is(h1, h2, p, dl, dd, pre) {
+  margin: 0;
+}
+.compute h1 {
+  font-size: clamp(25px, 3.2cqw, 32px);
+  font-weight: 630;
+  letter-spacing: -0.035em;
+  line-height: 1.2;
+}
+.compute h2 {
+  font-size: 16px;
+  line-height: 1.3;
+  font-weight: 620;
+  letter-spacing: -0.018em;
+}
+.compute p {
+  color: var(--cp-sub);
+  font: inherit;
+}
+.compute b,
+.compute code {
+  color: var(--cp-ink);
+}
+.compute code {
+  font: 0.92em var(--cp-mono);
+}
+.compute a {
+  color: var(--cp-blue);
+  text-decoration: none;
+  font-weight: 500;
+}
+.compute a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.compute :focus-visible {
+  outline: 2px solid var(--cp-blue);
+  outline-offset: 3px;
+}
+.compute button,
+.compute input,
+.compute select,
+.compute .cp-path {
+  min-width: 0;
+  border: 1px solid #cdd2d5;
+  border-radius: 5px;
+  color: inherit;
+  background: white;
+  font: inherit;
+}
+.compute button {
+  cursor: pointer;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  font-size: 13px;
+  line-height: 1.35;
+  font-weight: 560;
+}
+.compute button:hover {
+  background: #f6f7fa;
+  border-color: #a5b0b8;
+}
+.compute button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.compute .cp-head,
+.compute .cp-market,
+.compute .cp-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.compute .cp-head {
+  margin-bottom: 20px;
+}
+.compute .cp-market {
+  column-gap: 17px;
+}
+.compute .cp-market [role="status"] {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+}
+.compute [data-state] {
+  font-weight: 550;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.compute [data-state]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #87919a;
+}
+.compute [data-state="ready"]::before {
+  background: #158456;
+}
+.compute :is([data-state="busy"], [data-state="settlement_pending"], [data-state="sponsor_waiting"])::before {
+  background: #b27013;
+}
+.compute :is([data-state="mismatch"], [data-state="offline"], [data-state="stale"])::before {
+  background: #ac402b;
+}
+.compute [data-time],
+.compute [data-until] {
+  color: var(--cp-sub);
+  font: 12px/1.5 var(--cp-mono);
+}
+.compute .cp-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(350px, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+.compute .cp-panel {
+  border: 1px solid var(--cp-rule);
+  background: white;
+  border-radius: 7px;
+}
+.compute .cp-tabs {
+  display: flex;
+  gap: clamp(16px, 2.7cqw, 32px);
+  border-bottom: 1px solid var(--cp-rule);
+  padding-inline: var(--cp-pad);
+}
+.compute .cp-tabs button {
+  padding: 17px 0 15px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  margin-bottom: -1px;
+  color: var(--cp-sub);
+  background: transparent;
+  font-size: 14px;
+}
+.compute .cp-tabs button:hover,
+.compute .cp-tabs [aria-pressed="true"] {
+  color: var(--cp-blue);
+  border-color: currentColor;
+}
+.compute .cp-body,
+.compute .cp-terms {
+  padding: var(--cp-pad);
+}
+.compute .cp-quantity {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.25fr;
+  gap: 14px;
+  margin-bottom: 9px;
+  color: var(--cp-sub);
+  font-size: 13px;
+  font-weight: 520;
+}
+.compute .cp-quantity > * {
+  min-width: 0;
+  display: grid;
+  align-content: end;
+  gap: 6px;
+}
+.compute .cp-quantity input,
+.compute .cp-quantity strong {
+  width: 100%;
+  height: 38px;
+  color: var(--cp-ink);
+  font: 550 16px/38px var(--cp-mono);
+}
+.compute .cp-quantity input {
+  padding-inline: 9px;
+}
+.compute .cp-quantity input[aria-invalid="true"] {
+  border-color: #a53921;
+}
+.compute .cp-quantity [data-cap] {
+  color: var(--cp-blue);
+}
+.compute .cp-range {
+  color: var(--cp-sub);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.compute .cp-schedule {
+  margin-bottom: 16px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--cp-rule);
+  font-size: 13px;
+}
+.compute .cp-schedule [data-multiple] {
+  display: block;
+  margin-top: 5px;
+}
+.compute .cp-lease {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-top: 18px;
+  font-size: 13px;
+  font-weight: 550;
+}
+.compute .cp-lease select {
+  padding: 7px;
+  font-weight: 400;
+  cursor: pointer;
+}
+.compute .cp-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.25fr;
+  gap: 8px 14px;
+  margin-bottom: 20px;
+}
+.compute .cp-controls label {
+  display: grid;
+  gap: 6px;
+  color: var(--cp-sub);
+  font-size: 13px;
+  font-weight: 520;
+  min-width: 0;
+}
+.compute .cp-controls select,
+.compute .cp-path {
+  font-size: 14px;
+  height: 38px;
+  padding-inline: 9px;
+  width: 100%;
+  color: var(--cp-ink);
+  font-weight: 400;
+}
+.compute .cp-controls select {
+  cursor: pointer;
+}
+.compute .cp-path {
+  display: flex;
+  align-items: center;
+  font: 13px var(--cp-mono);
+  color: var(--cp-sub);
+  background: #f6f7f8;
+  padding-right: 0;
+}
+.compute .cp-path > span {
+  white-space: nowrap;
+}
+.compute .cp-path input {
+  width: 100%;
+  height: 100%;
+  border: none;
+  border-left: 1px solid var(--cp-rule);
+  border-radius: 0 5px 5px 0;
+  padding: 0 8px;
+  margin-left: 9px;
+  color: var(--cp-ink);
+}
+.compute .cp-path:has([aria-invalid="true"]) {
+  border-color: #a53921;
+}
+.compute #cp-error,
+.compute #cp-quantity-error {
+  display: block;
+  grid-column: 1 / -1;
+  font-size: 13px;
+  color: #a53921;
+}
+.compute #cp-quantity-error:not(:empty) {
+  margin: 0 0 14px;
+}
+.compute [role="alert"]:empty,
+.compute [role="status"]:empty {
+  display: none;
+}
+.compute .cp-snippet {
+  margin-block: 18px;
+}
+.compute .cp-snippet p,
+.compute .cp-terms > p {
+  margin-top: 7px;
+}
+.compute .cp-snippet pre {
+  background: #f5f6f7;
+  border-radius: 5px;
+  margin-top: 12px;
+  padding: 13px 15px;
+  font: 13px/1.65 var(--cp-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.compute .cp-snippet [role="status"] {
+  display: block;
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--cp-sub);
+}
+.compute [data-copy="buy"] {
+  background: var(--cp-blue);
+  border-color: var(--cp-blue);
+  color: white;
+}
+.compute [data-copy="buy"]:hover {
+  background: #1938af;
+  border-color: #1938af;
+}
+.compute pre[data-command] {
+  background: #222934;
+  color: #f7f9ff;
+}
+.compute .cp-hold {
+  border-left: 3px solid var(--cp-rule);
+  padding-left: 12px;
+}
+.compute .cp-links {
+  border-top: 1px solid var(--cp-rule);
+  padding-top: 16px;
+  margin-top: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  font-size: 13px;
+}
+.compute .cp-terms h2 {
+  font-size: 19px;
+}
+.compute .cp-terms code {
+  color: var(--cp-sub);
+}
+.compute .cp-terms dl {
+  font-size: 13px;
+  margin-block: 16px;
+}
+.compute .cp-terms dl > div,
+.compute .cp-data dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding-block: 5px;
+}
+.compute dt {
+  color: var(--cp-sub);
+}
+.compute .cp-terms dd {
+  text-align: right;
+  font: 13px/1.5 var(--cp-mono);
+}
+.compute .cp-terms .cp-total {
+  border-top: 1px solid var(--cp-rule);
+  padding-top: 16px;
+  margin-top: 12px;
+  font-size: 15px;
+}
+.compute .cp-total dt {
+  color: inherit;
+  font-weight: 560;
+}
+.compute .cp-total dd {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+.compute .cp-terms details {
+  margin-top: 16px;
+  border-top: 1px solid var(--cp-rule);
+  padding-top: 15px;
+}
+.compute .cp-terms summary {
+  font-size: 13px;
+  font-weight: 560;
+  cursor: pointer;
+}
+.compute .cp-terms summary:hover {
+  color: var(--cp-blue);
+}
+.compute .cp-terms details dl > div {
+  display: block;
+}
+.compute .cp-terms details dd {
+  text-align: left;
+  user-select: all;
+  font-size: 12px;
+}
+.compute [data-export] {
+  margin-top: 18px;
+}
+.compute [data-export-note] {
+  margin-top: 10px;
+  font-size: 13px;
+}
+.compute .cp-data {
+  padding: 22px 2px;
+}
+.compute .cp-data dl {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.compute .cp-data dl > div {
+  display: grid;
+  grid-template-columns: 30% 1fr;
+}
+.compute .cp-compact {
+  display: none;
+}
+@container (max-width: 920px) {
+  .compute .cp-compact {
+    display: block;
+    margin-top: 6px;
+    font-size: 13px;
+  }
+  .compute .cp-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .compute .cp-sidebar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr));
+    align-items: start;
+    gap: 18px;
+  }
+  .compute .cp-data {
+    padding-block: 4px 20px;
+  }
+}
+@container (max-width: 720px) {
+  .compute .cp-market {
+    width: 100%;
+    column-gap: 6px;
+  }
+  .compute .cp-market [role="status"] {
+    align-items: start;
+    flex-direction: column;
+  }
+  .compute .cp-head {
+    gap: 16px;
+  }
+  .compute .cp-controls {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    row-gap: 14px;
+  }
+  .compute .cp-controls label:last-of-type {
+    grid-column: 1 / -1;
+  }
+  .compute .cp-snippet pre {
+    font-size: 12px;
+  }
+}
+@container (max-width: 415px) {
+  .compute .cp-quantity {
+    grid-template-columns: .85fr 1fr 1.1fr;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .compute .cp-quantity strong {
+    font-size: clamp(11px, 3.7cqw, 14px);
+  }
+  .compute .cp-tabs button,
+  .compute .cp-controls select {
+    font-size: 13px;
+  }
+  .compute .cp-tabs {
+    justify-content: space-between;
+    gap: 7px;
+  }
+  .compute button {
+    padding: 8px;
+    gap: 4px;
+  }
+  .compute .cp-controls {
+    column-gap: 9px;
+  }
+  .compute .cp-terms dd {
+    font-size: 12px;
+  }
+  .compute .cp-terms .cp-total dd {
+    font-size: 17px;
+  }
+}

@@ -6,8 +6,8 @@ import { bytesToHex, concatBytes, randomBytes, textBytes, u32le, u64le } from ".
 const boundaries = new Map<string, [number, string]>([
   ["full", [4, "The worker saved each voucher despite two lost replies per voucher."]],
   ["resume", [2, "The worker saved voucher 2 before the disconnect. Work resumed from there."]],
-  ["endwithhold", [4, "The buyer withheld voucher 4. Try sending it and compare the payout."]],
-  ["stranded", [2, "Voucher 2 stayed in the buyer’s outbox. Try delivering that saved copy."]],
+  ["endwithhold", [4, "The buyer withheld voucher 4."]],
+  ["stranded", [2, "Voucher 2 stayed in the buyer’s outbox."]],
 ]);
 
 const capacity = 5,
@@ -76,9 +76,9 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
   let channel = openChannel();
   let pending: Uint8Array;
   const heading = document.createElement("h3");
-  heading.textContent = "Try the payment yourself";
+  heading.textContent = "PayWord authorization";
   const intro = document.createElement("p");
-  intro.textContent = observation + " Start just before delivery, after " + tick * 24 + " checked answers.";
+  intro.textContent = observation + " Local channel state before delivery · " + tick * 24 + " checked answers.";
   const total = document.createElement("output");
   const feedback = document.createElement("p");
   feedback.setAttribute("role", "status");
@@ -92,21 +92,21 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
     return button;
   }
   const send = button("", () => deliver(false));
-  button("Send with one bit flipped", () => deliver(true));
+  button("Send modified voucher", () => deliver(true));
   button("Reset", () => {
     channel = openChannel();
     prepare();
   });
   const limit = document.createElement("small");
   limit.textContent =
-    "Your browser checks fresh 108-byte PayWord vouchers at 2 units per group. This checks payment authorization only. No model runs or funds move.";
+    "The local channel uses fresh 108-byte PayWord vouchers at 2 units per group. This checks authorization only. No inference or settlement.";
 
   function show(message: string) {
     const paid = price * channel.earned();
-    total.value = "Your test   ·   Worker " + paid + " units   ·   Buyer " + (140 - paid) + " units";
+    total.value = "Worker " + paid + " units   ·   Buyer " + (140 - paid) + " units";
     feedback.textContent = message;
     send.textContent =
-      channel.earned() === tick ? "Retry the same voucher" : "Send voucher " + tick + " and lose the reply";
+      channel.earned() === tick ? "Resend voucher" : "Send voucher " + tick + " · Drop reply";
   }
   function prepare() {
     for (let i = 1; i < tick; i++) {
@@ -135,7 +135,7 @@ export function mountComputeCheck(container: HTMLElement, run: string): void {
       show(
         "Voucher " +
           tick +
-          " verified and saved. The buyer missed the reply, but the worker can still claim payment. Try sending it again.",
+          " verified and saved. The buyer missed the reply, but the worker can still claim payment.",
       );
     }
     feedback.scrollIntoView({ block: "nearest" });

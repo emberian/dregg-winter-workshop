@@ -1,6 +1,6 @@
 //! One isolated, single-threaded Wasm instance per visitor check. No wallet imports.
 use dsig_solana_wire::{
-    keccak::host_keccak256,
+    keccak::{HostKeccak256, sbf_vk_digest},
     prover::{ProvedSlab, verify_solana_slab_host},
 };
 use std::cell::RefCell;
@@ -32,7 +32,9 @@ pub extern "C" fn verify() -> i32 {
             return -2;
         }
         let (vk, proof) = b[80..].split_at(b.len() - 80 - len);
-        let vk_digest = host_keccak256(vk);
+        // Match OP_FREEZE_VK. The transfer key is too large for a
+        // single Solana hash syscall. Smaller keys still hash directly.
+        let vk_digest = sbf_vk_digest(&HostKeccak256, vk);
         if vk_digest != b[8..40] {
             return -3;
         }

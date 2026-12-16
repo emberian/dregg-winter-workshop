@@ -2,16 +2,57 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' http: https:; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self'; connect-src 'self' http: https:; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#070b0d">
-  <meta name="description" content="Check a shielded swap, try private computation payments and explore what happens after a participant disconnects.">
-  <title>DreggFi · Workbench</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23070b0d'/%3E%3Cpath d='M17 14h15c13 0 20 7 20 18S45 50 32 50H17V14zm11 10v16h5c6 0 9-3 9-8s-3-8-9-8h-5z' fill='%239df5c8'/%3E%3C/svg%3E">
+  <meta name="theme-color" content="#f6f6f2">
+  <meta name="description" content="DreggFi on Solana Devnet. Manage private notes, swap assets, purchase encrypted inference and verify transaction proofs.">
+  <title>DreggFi</title>
+  <link rel="icon" href="/dreggfi.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/src/desk.css">
 </head>
 <body>
-  <noscript>Enable JavaScript to use the wallet and local verification tools.</noscript>
+  <a class="df-skip" href="#desk-page">Skip to content</a>
+  <header class="df-top">
+    <div class="df-top-inner">
+      <a class="df-brand" aria-label="DreggFi" href="#wallet"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
+      <nav class="df-nav" aria-label="Main">
+        <a href="#wallet">Wallet</a>
+        <a href="#buy">Compute</a>
+        <a href="#activity">Activity</a>
+        <a href="#explorer">Explorer</a>
+        <a href="#lab">Lab</a>
+        <a href="#protocol">Research</a>
+      </nav>
+      <div class="df-end">
+        <a class="df-chain" href="#network" title="Deployment and services">
+          <svg viewBox="0 0 20 18" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.5 1h16L16 5H0zm0 10h16L16 15H0zM0 6h16l3.5 4h-16z"/></svg>Devnet
+        </a>
+        <a href="#wallet" id="account-state" aria-label="Wallet locked">
+          <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.65" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>
+          <span>Locked</span>
+        </a>
+      </div>
+    </div>
+  </header>
+  <div id="desk-page" tabindex="-1">
+    <nav aria-label="Explorer" class="df-subnav" hidden>
+      <a href="#explorer">Solana</a><a href="#ethereum">Ethereum</a>
+    </nav>
+    <noscript>Enable JavaScript to use DreggFi.</noscript>
+    <div id="desk-message" role="status" hidden></div>
+    <div id="account-view" hidden></div>
+    <div id="compute-view" hidden></div>
+    <div id="pool-view" hidden></div>
+    <div id="explorer-view" hidden></div>
+    <div id="ethereum-view" hidden></div>
+    <div id="lab-view" hidden></div>
+    <div id="protocol-view" hidden></div>
+  </div>
+  <footer class="df-footer"><span>DreggFi · Test assets only</span><nav>
+    <a href="#network">Network</a><a id="book" target="_blank" rel="noopener">Manual</a>
+    <a href="https://github.com/emberian/dregg-winter-workshop" target="_blank" rel="noopener">Source</a>
+  </nav></footer>
   <script type="module" src="/src/entry.ts"></script>
 </body>
 </html>

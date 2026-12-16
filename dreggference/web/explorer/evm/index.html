@@ -2,101 +2,114 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <base href="/" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Ethereum settlement · Dregg protocol explorer</title>
-    <link href="/src/explorer.css" rel="stylesheet" />
-    <link href="/src/settlement.css" rel="stylesheet" />
+    <title>Ethereum execution · DreggFi</title>
+    <script type="module">
+      const run = location.hash.slice(1).replace(/^ethereum\/?/, "");
+      location.replace("/#ethereum" + (/^[a-z0-9-]+$/.test(run) ? "/" + run : ""));
+    </script>
   </head>
   <body>
-    <header>
-      <nav>
-        <a href="/">◈ &nbsp; DreggFi</a><a class="switch" href="/flows/">/ &nbsp; Workbench</a>
-        <small>Ethereum · Local Osaka Anvil</small><a class="switch" href="/explorer/">Solana ↗</a>
-      </nav>
-    </header>
-    <main>
-      <section>
-        <small>Browser wallet &nbsp; / &nbsp; Recorded runs</small>
-        <h1>150 wei <i>→</i> independent exit</h1>
-        <p>A sender pays an invoice and closes the browser. After root publication, the
-          recipient reopens the wallet and withdraws 150 wei. These local runs used test
-          identities and a simulated cross-chain fill. No wallet connection is needed here.</p>
-        <div id="recovery">
-          <div>
-            <small>Recipient replay &nbsp; / &nbsp; Separate Everyday80 run</small>
-            <h2>Find the payment again</h2>
-            <p>The recipient kept the invoice and restored the same identity. Try the wallet’s
-              search with the resulting public commitment. Rebuild the tree from the recorded
-              vault events, then change another leaf to see why the root matters.</p>
-            <div class="controls">
-              <button id="rebuild">Rebuild path</button>
-              <button id="tamper">Flip one bit &amp; retry</button>
+    <div class="evm-desk">
+      <div class="evm-title">
+        <div>
+          <h1>Ethereum execution</h1>
+          <p>Recorded transactions on Osaka Anvil · Local chain 31337 · Synthetic funds</p>
+        </div>
+        <a id="evm-download" class="evm-button" download>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>
+          Download receipts
+        </a>
+      </div>
+
+      <div class="evm-layout">
+        <section class="evm-panel evm-compare" aria-label="Execution comparison">
+          <div class="evm-head">
+            <div id="evm-collections" role="group" aria-label="Experiment"></div>
+            <span id="evm-scope"></span>
+          </div>
+          <div class="evm-run-row evm-columns" aria-hidden="true">
+            <span>Run</span><span></span><span>Total gas</span><span>Tx</span><span id="evm-time-title">Proving</span><span>Calldata</span>
+          </div>
+          <div id="evm-comparison" role="group" aria-label="Recorded runs"></div>
+          <p id="evm-tradeoff"></p>
+        </section>
+
+        <section class="evm-panel evm-fees" aria-label="Fee estimate">
+          <div class="evm-head"><h2>Fee estimate</h2><span id="evm-fee-label"></span></div>
+          <div class="evm-content">
+            <label for="evm-price">Gas price</label>
+            <div class="evm-entry">
+              <input id="evm-price" type="number" min="0" step="any" value="1" inputmode="decimal" aria-label="Effective gas price in gwei" />
+              <span>gwei</span>
             </div>
+            <output id="evm-eth" for="evm-price"></output>
+            <p id="evm-formula"></p>
+            <p id="evm-setup"></p>
           </div>
-          <div>
-            <div class="digest"><small>Invoice commitment</small><code id="invoice"></code></div>
-            <div class="digest"><small>Published root</small><code id="root"></code></div>
-            <div class="digest" id="computed" hidden><small>Rebuilt root</small><code id="rebuilt"></code></div>
-            <p id="outcome" role="status">Ready to check the public snapshot.</p>
-            <a id="snapshot" download="evm-recovery.json">Download public reads ↓</a>
+        </section>
+      </div>
+
+      <section class="evm-panel evm-trace" aria-label="Transaction breakdown">
+        <div class="evm-head">
+          <h2 id="evm-selected"></h2>
+          <span id="evm-transport"></span>
+        </div>
+        <div id="evm-cost" role="group" aria-label="Inspect the final transaction of a phase"></div>
+        <div class="evm-layout">
+          <div class="evm-calls">
+            <div class="evm-call-row evm-columns" aria-hidden="true">
+              <span>#</span><span>Phase</span><span>Gas</span><span>Tx limit</span><span>Calldata</span>
+            </div>
+            <div id="evm-gas-rail" role="group" aria-label="Inspect a transaction"></div>
+            <div id="evm-components" hidden></div>
+            <p id="evm-running"></p>
+          </div>
+          <div class="evm-content evm-detail" aria-live="polite">
+            <h3 id="evm-step"></h3>
+            <dl id="evm-detail"></dl>
+            <div id="evm-changes" hidden></div>
           </div>
         </div>
-        <p class="key">This checks membership against a recorded root. It assumes that root is
-          authentic. Spending also requires the owner’s secrets and an unspent note.</p>
-      </section>
-      <section>
-        <small>Payment &nbsp; / &nbsp; Root publication &nbsp; / &nbsp; Withdrawal</small>
-        <h2>Compare four settlement runs</h2>
-        <div id="comparison" role="group" aria-label="Select a recorded run"></div>
-        <p class="key">Bars compare total gas. Proving time combines both browsers and excludes confirmation.
-          The staged capture has no timing data. Setup and funding are excluded.</p>
-        <p id="tradeoff"></p>
-        <p class="assurance">The folded and unfolded runs use experimental Plonky3 proofs.
-          Their privacy and soundness remain under study. Only the staged run uses Everyday80.
-          The figures below come from archived measurements.</p>
-      </section>
-      <section>
-        <small id="selected"></small>
-        <h2>Where does the work land?</h2>
-        <div id="cost"></div>
-        <p id="transport"></p>
-        <div class="controls">
-          <label for="price">Effective gas price · gwei</label>
-          <input id="price" type="number" min="0" step="any" value="1" />
-          <output id="eth" for="price"></output>
+        <div id="evm-persistent" hidden>
+          <h3>Storage after withdrawal</h3>
+          <p id="evm-retained"></p>
+          <p id="evm-frontier"></p>
         </div>
-        <p id="setup"></p>
-        <p>Each bar shows one transaction against the 16,777,216 gas limit.
-          Select a bar to inspect that call or a phase to jump to its final call.</p>
-        <div id="gasRail" role="group" aria-label="Transaction gas"></div>
-        <div aria-live="polite">
-          <h3 id="step"></h3>
-          <p id="detail"></p>
-          <div id="changes"></div>
-          <p id="running"></p>
-        </div>
-        <a id="download" download>Download measured data ↓</a>
+        <p id="evm-scope-note"></p>
       </section>
-      <section id="persistent" hidden>
-        <small>Staged run &nbsp; / &nbsp; Persistent state</small>
-        <h2>What survives the withdrawal?</h2>
-        <div id="capital">
-          <div><small>Execution + calldata</small><strong id="gas"></strong>Gas across the full run</div>
-          <div><small>Vault growth</small><strong id="retained"></strong>Net new nonzero slots</div>
-          <div><small>Verifier growth</small><strong id="checkpoints"></strong>Net new nonzero slots</div>
+
+      <section class="evm-panel evm-recovery" aria-label="Invoice membership">
+        <div class="evm-head">
+          <h2>Invoice membership</h2>
+          <a id="evm-snapshot" download="evm-recovery.json">Download public reads ↓</a>
         </div>
-        <p id="survives"></p>
-        <p id="frontier"></p>
-        <p>The staged verifier passes a checkpoint from one transaction to the next. The final call
-          consumes it. Interrupted runs can leave a checkpoint behind. The vault keeps spent-input
-          markers and published roots, and updates its tree frontier in place.</p>
-        <p>Counts compare nonzero 32-byte storage slots before and after each transaction in the
-          vault and staged verifier. They exclude transient writes, logs, contract code and trie overhead.
-          A cleared slot is not an ETH payout. Gas figures already include applicable refunds.</p>
+        <div class="evm-layout">
+          <div class="evm-content">
+            <div class="evm-row">
+              <label for="evm-invoice">Commitment</label>
+              <button id="evm-reset" type="button">Restore invoice</button>
+            </div>
+            <input id="evm-invoice" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"/>
+            <dl>
+              <dt>Published root</dt><dd><code id="evm-root"></code></dd>
+              <div id="evm-computed" hidden>
+                <dt>Rebuilt root</dt><dd><code id="evm-rebuilt"></code></dd>
+              </div>
+            </dl>
+          </div>
+          <div class="evm-content evm-check">
+            <h3 id="evm-block"></h3>
+            <p>Separate Everyday80 snapshot. Verify an invoice locally or flip one bit in a different leaf and check again.</p>
+            <div class="evm-row">
+              <button type="button" id="evm-rebuild" class="evm-button">Verify path</button>
+              <button type="button" id="evm-tamper" class="evm-button">Flip one bit</button>
+            </div>
+            <p id="evm-outcome" role="status"></p>
+          </div>
+        </div>
+        <p class="evm-boundary">A match establishes membership at the recorded root. Finality, ownership and unspent status require separate evidence.</p>
       </section>
-    </main>
-    <footer><a href="/explorer/">← Solana settlement</a><span>DreggFi · Ethereum</span></footer>
-    <script type="module" src="/src/evm-capital.ts"></script>
+    </div>
   </body>
 </html>

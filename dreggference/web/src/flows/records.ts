@@ -10,9 +10,11 @@ import { SAMPLE } from "../coreceipt";
 export const number = (n: number) => n.toLocaleString("en-US");
 export const swap: Flow = {
   id: "swap",
-  title: "Verify a shielded swap",
-  intro:
-    "The order asked for at least 0.08 wSOL. Can a different amount still satisfy the order and pass the original proof?",
+  title: "Shielded swap",
+  platform: "Solana Devnet",
+  method: "Proof replay",
+  chapter: [8.4, "sec-exchange"],
+  links: [["Swap", "swap"], ["Transaction history", "explorer/" + SAMPLE]],
   environment: "Solana Devnet · 13 Dec 2026 · Slot 532,690,412 · Everyday80",
   actors: ["Trader", "Relayer", "Verifier", "Pool"],
   runs: [
@@ -30,7 +32,7 @@ export const swap: Flow = {
         {
           from: 0,
           to: 1,
-          label: "Set the minimum return",
+          label: "Minimum return",
           body: "The trader authorizes the order with a shielded note. The minimum is public. The proof hides which input note was used.",
           facts: [
             ["Sell", "15 USDC"],
@@ -40,7 +42,7 @@ export const swap: Flow = {
         {
           from: 1,
           to: 2,
-          label: "Upload the proof",
+          label: "Proof upload",
           body: "The relayer sends the proof in chunks. Its verification key is registered for this pool.",
           facts: [
             ["Proof size", "224,106 B"],
@@ -50,7 +52,7 @@ export const swap: Flow = {
         {
           from: 2,
           to: 2,
-          label: "Check the order",
+          label: "Order verification",
           body: "The verifier advances over several transactions. It returns a receipt containing a digest of the statement and the key it used.",
           facts: [
             ["Verification calls", "124"],
@@ -60,7 +62,7 @@ export const swap: Flow = {
         {
           from: 1,
           to: 3,
-          label: "Exchange and settle",
+          label: "Atomic settlement",
           body: "A single settlement transaction moves both token balances. The pool records the spent order and inserts the proceeds commitment.",
           facts: [
             ["Received", "0.094965947 wSOL"],
@@ -70,7 +72,7 @@ export const swap: Flow = {
         {
           from: 3,
           to: 1,
-          label: "Release staging funds",
+          label: "Staging account closure",
           body: "The proof account closes at settlement. Its temporary balance returns to the relayer. The marker that prevents another fill stays on chain.",
           facts: [
             ["Returned", "1.76538395 SOL"],
@@ -124,7 +126,7 @@ function paymentRun(batch: PaymentBatch): Run {
     throw Error("Incomplete recorded batch");
   return {
     id: batchId(batch),
-    name: r.width + (salted ? " · Salted" : " · Original"),
+    name: (salted ? "Salted" : "Original") + " · " + r.width + " wallets",
     metrics: [
       ["Recipients", String(r.width)],
       ["Total withdrawn", number(r.allPaidWei) + " wei"],
@@ -136,7 +138,7 @@ function paymentRun(batch: PaymentBatch): Run {
       {
         from: 0,
         to: 1,
-        label: "Share a receiving address",
+        label: "Receiving addresses",
         body: "Each recipient gives the sender a public wallet descriptor and closes the browser. The sender chooses each note’s salt.",
         facts: [
           ["Wallets", String(r.width)],
@@ -146,7 +148,7 @@ function paymentRun(batch: PaymentBatch): Run {
       {
         from: 1,
         to: 2,
-        label: "Prove independent spends",
+        label: "Independent proofs",
         body: "Each sender makes a payment proof. A relay combines a computation common to those proofs into one public certificate.",
         facts: [
           ["Proofs", String(pay.proofBytes.length)],
@@ -156,7 +158,7 @@ function paymentRun(batch: PaymentBatch): Run {
       {
         from: 2,
         to: 3,
-        label: "Publish payment data",
+        label: "Payment publication",
         body: "Another submitter can recover the shared calculation from the public record. Each payment includes encrypted delivery data for its recipient.",
         facts: [
           ["Memo", number(r.memoBytes) + " B"],
@@ -166,7 +168,7 @@ function paymentRun(batch: PaymentBatch): Run {
       {
         from: 3,
         to: 0,
-        label: "Recover after restart",
+        label: "Wallet recovery",
         body: "Fresh browser contexts scan the history with their own credentials. Each wallet reconstructs one spendable note without the sender.",
         facts: [
           ["Successful scans", String(r.coldScans)],
@@ -177,7 +179,7 @@ function paymentRun(batch: PaymentBatch): Run {
       {
         from: 0,
         to: 3,
-        label: "Withdraw and rescan",
+        label: "Withdrawal and rescan",
         body: "Each recipient creates an exit proof. The vault pays out the notes and a second scan finds no unspent balance.",
         facts: [
           ["Total paid", number(r.allPaidWei) + " wei"],
@@ -193,10 +195,12 @@ function paymentRun(batch: PaymentBatch): Run {
 }
 const paymentsFlow: Flow = {
   id: "payments",
-  title: "Receive a private payment",
-  intro:
-    "Recipients close their browsers before payment. Compare the cost of shared and individual verification, or make a fresh proof in your browser.",
-  environment: "Local Osaka Anvil · Chrome · experimental DirectP3Lab",
+  title: "Private payment",
+  platform: "Osaka · Local fixture",
+  method: "Gas comparison",
+  chapter: [19, "ch-browser"],
+  links: [["Send", "send"], ["Ethereum receipts", "ethereum"]],
+  environment: "Osaka Anvil · Local fixture · Chrome · Experimental DirectP3Lab",
   actors: ["Recipient", "Sender", "Relayer", "Vault"],
   runs: batches.map(paymentRun),
   sources: [
@@ -217,10 +221,12 @@ const paymentsFlow: Flow = {
 export const frames = [527256, 526392, 527064, 526872, 526776, 525608, 524376, 525240];
 const recursion: Flow = {
   id: "recursion",
-  title: "Carry a payment history",
-  intro:
-    "Eight issuers take turns updating one account. Each passes the next issuer a proof covering everything so far.",
-  environment: "Local SemVM payment book · Sheetpan · transparent recursion",
+  title: "Recursive history",
+  platform: "SemVM · Local fixture",
+  method: "Statement replay",
+  chapter: [18, "ch-recursion"],
+  links: [["Browser prover", "lab/prover"]],
+  environment: "SemVM payment book · Local fixture · Sheetpan recursion",
   actors: ["Payer", "Issuer", "Successor", "Receiver"],
   runs: [
     {
@@ -237,7 +243,7 @@ const recursion: Flow = {
         {
           from: 0,
           to: 1,
-          label: "Pin the starting account",
+          label: "Account registration",
           body: "The receiver fixes the payment program and the initial state. The payer starts with one million units.",
           facts: [
             ["Starting balance", "1,000,000"],
@@ -247,7 +253,7 @@ const recursion: Flow = {
         {
           from: 1,
           to: 2,
-          label: "Pass on the first proof",
+          label: "First proof",
           body: "An issuer certifies four calls and hands off the result. A single call may cover one or two transfers.",
           facts: [
             ["Calls", "4"],
@@ -257,7 +263,7 @@ const recursion: Flow = {
         {
           from: 2,
           to: 2,
-          label: "Extend the history",
+          label: "Proof extension",
           body: "Each issuer checks the previous proof inside the next computation. The frame keeps the same capacity while the number of confirmed calls grows.",
           facts: [
             ["Issuers", "8"],
@@ -267,7 +273,7 @@ const recursion: Flow = {
         {
           from: 2,
           to: 3,
-          label: "Check the final balance",
+          label: "Final balances",
           body: "The payer has 999,003 units left. The recipient has 954, and 43 went to fees. All one million units are accounted for.",
           facts: [
             ["Received", "954"],
