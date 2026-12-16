@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Offline regression gate for bank packets and funded local SBF journeys.
+
+Run from a checkout with warm artifacts. See docs/notes/solana/TESTS.md.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BANK = ROOT / "panzk/research/bank"
+BASELINE = ROOT / "docs/notes/solana-bank-keccak.json"
+SDK = {
+    "solana_origin": (
+        "SOLANA_ORIGIN_TEST_BINARY",
+        (
+            "open_solver_or_timeout",
+            "competing_at_deadline",
+            "origin_adapter::signed_checkpoint_settlement",
+        ),
+    ),
+    "row_stage": (
+        "ROW_STAGE_TEST_BINARY",
+        (
+            "row_reverse_order::intent_fixture::one_approval_under_competing_solvers",
+            "sponsor_exit_turns",
+        ),
+    ),
+    "pool5_payword102_and_relayer_litesvm": (
+        "POOL5_TEST_BINARY",
+        (
+            "short_close_d12",
+            "payword_d12_sbf_collection_and_timeout",
+            "independent_rfq_d12",
+        ),
+    ),
+}
+
+
+def require(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def run(cmd, cwd=ROOT, *, env, capture=False, timeout=900):
+    # Bound each step, including any Anvil instances or test child processes.
+    with sp.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        text=True,
+        start_new_session=True,
+        stdout=sp.PIPE if capture else None,
+        stderr=sp.STDOUT if capture else None,
+    ) as proc:
+        try:
+            log, _ = proc.communicate(timeout=timeout)
+        except (sp.TimeoutExpired, KeyboardInterrupt):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise
+        if proc.returncode:
+            if capture:
+                print(log, file=sys.stderr)
+            raise sp.CalledProcessError(proc.returncode, cmd)
+        return log
+
+
+def verify_tests(text, names):
+    # libtest exits successfully even when a selector matches nothing.
+    status = text.split("\nsuccesses:", 1)[0]
+    passed = re.findall(r"^test (\S+) \.\.\. ok$", status, re.MULTILINE)
+    counts = re.findall(
+        r"^test result: ok\. (\d+) passed; 0 failed;", text, re.MULTILINE
+    )
+    require(counts == [str(len(passed))] and passed, "empty or ambiguous Rust suite")
+    require(
+        all(passed.count(name) == 1 for name in names),
+        f"missing or repeated Rust test in {names}",
+    )
+
+
+def costs(text, prefix, count):
+    # Reports compare signed packets. Include the terminal send and keep
+    # the timeout fork separate from the two successful split withdrawals.
+    rows = []
+    for line in text.splitlines():
+        if not line.startswith(prefix):
+            continue
+        for fields in re.findall(r"Cost \{ ([^}]+) \}", line):
+            row = {k: int(v) for k, v in re.findall(r"(\w+): (\d+)", fields)}
+            require(
+                0 < row["max_bytes"] <= 4096 and 0 < row["peak"] <= 1_400_000,
+                "packet limits",
+            )
+            require(
+                row["max_bytes"] <= row["bytes"] <= row["packets"] * row["max_bytes"],
+                "signed byte accounting",
+            )
+            require(
+                row["peak"] <= row["cu"] <= row["peak"] * row["packets"],
+                "compute accounting",
+            )
+            require(row["fees"] > 0, "missing fee")
+            rows.append(row)
+    require(len(rows) == count, f"missing or duplicate cost for {prefix}")
+    return rows
+
+
+def short_costs(text):
+    collect, timeout = costs(text, "public D12 collection ", 2)
+    require(
+        collect["packets"] == timeout["packets"] == 1, "public close no longer atomic"
+    )
+    exits = {
+        amount: costs(text, f"cold public lease exit {amount} tick={tick} ", 1)[0]
+        for amount, tick in [(12000, 0), (5000, 5), (7000, 5)]
+    }
+
+    def total(*items):
+        return {
+            key: (max if key in ("max_bytes", "peak") else sum)(
+                row[key] for row in items
+            )
+            for key in items[0]
+        }
+
+    return {
+        "split": total(collect, exits[5000], exits[7000]),
+        "refund": total(timeout, exits[12000]),
+    }
+
+
+def sponsor_costs(text):
+    rows = [
+        {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+        for line in text.splitlines()
+        if line.startswith("two-stage exit rival_mask=")
+    ]
+    require(
+        sorted(r["rival_mask"] for r in rows) == [0, 1, 2, 3], "missing sponsor race"
+    )
+    require(
+        all(r["fee_cap"] <= 15000 and r["returned"] > 0 for r in rows),
+        "sponsor recovery budget",
+    )
+    return rows
+
+
+def verify_report(actual, baseline):
+    # Fixed fixtures, schedules and packets are reproducible. Let the body
+    # and deployment get cheaper without rewriting the baseline.
+    for field in ("native", "keccak", "replay_bytes"):
+        require(
+            actual[field] == baseline[field],
+            f"{field} differs from the checked fixture",
+        )
+    orders = {"joint-zero", "joint-reversed"}
+    require(
+        set(actual["osaka"]) == set(baseline["osaka"]) == orders, "missing Osaka order"
+    )
+    for name in sorted(orders):
+        row = actual["osaka"][name]
+        ref = baseline["osaka"][name]
+        for key in (
+            "key",
+            "frame",
+            "packet_sha256",
+            "calldata",
+            "advice",
+            "leaves",
+            "floor",
+        ):
+            require(row[key] == ref[key], f"{name} changed {key}")
+        require(
+            row["packet_sha256"] == actual["keccak"][name]["sha256"], "wrong packet"
+        )
+        require(row["gas"] == row["floor"], f"{name} exceeds the data floor")
+        for key in ("body_gas", "deployment"):
+            require(
+                0 < row[key] <= ref[key],
+                f"{name} {key} regression: {row[key]} > {ref[key]}",
+            )
+        require(
+            sorted(ref["refused"]) == sorted(row["refused"]),
+            f"{name} changed refusal coverage",
+        )
+
+
+def bank(work, env):
+    env = env.copy()
+    env.pop("CARGO_TARGET_DIR", None)
+    env["LEAN_PATH"] = str(work)
+    lean = [
+        "lean",
+        "+" + (ROOT / "dsig-v2/lean/lean-toolchain").read_text().strip(),
+        "-j2",
+    ]
+    for source in [
+        ROOT / "dsig-v2/lean/Dsig/Tactics/StdAxioms.lean",
+        BANK / "Sampling.lean",
+        BANK / "Joint.lean",
+    ]:
+        run(
+            [*lean, "-R", source.parent, "-o", work / (source.stem + ".olean"), source],
+            env=env,
+        )
+    audit = work / "Audit.lean"
+    audit.write_text("""import StdAxioms
+import Joint
+import Sampling
+#assert_std_axioms Joint.both Joint.project Joint.sameValue
+#assert_std_axioms BankSampling.mark_count BankSampling.marks BankSampling.Checked.exactly
+#assert_std_axioms BankSampling.fold_coverage BankSampling.bitmap_bounds BankSampling.grind_mask
+""")
+    run([*lean, audit], env=env)
+    flags = [
+        "--release",
+        "--locked",
+        "--offline",
+        "-j2",
+        "--features",
+        "evm-trace",
+        "--bin",
+        "bank-xof",
+    ]
+    run(["cargo", "build", *flags], BANK, env=env)
+    tests = run(
+        ["cargo", "test", *flags, "--", "--test-threads=2"], BANK, env=env, capture=True
+    )
+    verify_tests(
+        tests,
+        [
+            "proof::tests::generated_key_never_replaces_counter_and_copy_constraints",
+            "proof::tests::forged_accumulator_cut_fails_even_with_consistent_consumer",
+            "joint::tests::bank_local_free_origins_never_alias",
+        ],
+    )
+    out = work / "fresh"
+    run([sys.executable, "-B", "keccak_demo.py", out], BANK, env=env, capture=True)
+    result = json.loads((out / "results.json").read_text())
+    verify_report(result, json.loads(BASELINE.read_text()))
+    for name, row in result["osaka"].items():
+        print(
+            f"{name} {row['gas']:,} gas, {row['body_gas']:,} body, {len(row['refused'])} refusals",
+            flush=True,
+        )
+    return result
+
+
+def sdk_binaries(env):
+    bins = {name: env[key] for name, (key, _) in SDK.items() if env.get(key)}
+    missing = SDK.keys() - bins.keys()
+    if missing:
+        flags = [s for name in sorted(missing) for s in ("--test", name)]
+        result = sp.check_output(
+            [
+                "cargo",
+                "test",
+                "--offline",
+                "--locked",
+                "-j2",
+                "-p",
+                "dreggference-sdk",
+                *flags,
+                "--no-run",
+                "--message-format=json-render-diagnostics",
+            ],
+            cwd=ROOT,
+            text=True,
+            env=env,
+            timeout=1800,
+        )
+        for line in result.splitlines():
+            obj = json.loads(line)
+            if obj.get("executable") and obj["target"]["name"] in missing:
+                bins[obj["target"]["name"]] = obj["executable"]
+    require(bins.keys() == SDK.keys(), "SDK test binary missing")
+    return bins
+
+
+def fingerprint(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def check_artifacts(actual, previous):
+    for name, digest in actual.items():
+        require(previous.get(name) == digest, f"unexpected artifact {name}")
+
+
+def lite(env, expected=None):
+    env = env.copy()
+    # A previous interactive run must not turn a test into an IPC child,
+    # substitute an archive, or write a wallet opening outside the runner.
+    for key in (
+        "SOLANA_ORIGIN_RESTART",
+        "SOLANA_FILL_PIN",
+        "SOLANA_FILL_BIN",
+        "SOLANA_FILL_EVIDENCE",
+        "SOLANA_EVIDENCE_DIR",
+        "SOLANA_OPENING_BIN",
+    ):
+        env.pop(key, None)
+    artifacts = {}
+    for key in ("DREGG_PROGRAM_SO", "DREGG_FILL_ADAPTER_SO", "DSIG_SOLANA_SBF_SO"):
+        require(Path(env.get(key, "")).is_file(), f"set {key} to a built SBF v3 image")
+        env[key] = str(Path(env[key]).resolve())
+        artifacts[key] = fingerprint(env[key])
+    bins = sdk_binaries(env)
+    artifacts.update({target: fingerprint(binary) for target, binary in bins.items()})
+    if expected is not None:
+        check_artifacts(artifacts, expected)
+    metrics = {}
+    passed = []
+    for target, (_, names) in SDK.items():
+        for name in names:
+            print("LiteSVM / SDK", name, flush=True)
+            text = run(
+                [
+                    Path(bins[target]).resolve(),
+                    "--include-ignored",
+                    "--exact",
+                    name,
+                    "--test-threads=1",
+                    "--show-output",
+                ],
+                env=env,
+                capture=True,
+            )
+            verify_tests(text, [name])
+            passed.append(name)
+            if name == "short_close_d12":
+                metrics[name] = short_costs(text)
+            elif name == "sponsor_exit_turns":
+                metrics[name] = sponsor_costs(text)
+            elif name == "independent_rfq_d12":
+                metrics[name] = costs(text, "RFQ first=", 2)
+            if name in metrics:
+                print(json.dumps(metrics[name]), flush=True)
+    return {
+        "tests": passed,
+        "metrics": metrics,
+        "artifacts": artifacts,
+        "prebuilt": [name for name, (key, _) in SDK.items() if env.get(key)],
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "suite", nargs="?", choices=["all", "bank", "lite"], default="all"
+    )
+    parser.add_argument(
+        "--report", type=Path, help="new JSON file, written only on success"
+    )
+    parser.add_argument(
+        "--same-artifacts",
+        type=Path,
+        help="require the six LiteSVM artifact hashes in a previous local report",
+    )
+    args = parser.parse_args()
+    if args.same_artifacts and args.suite == "bank":
+        parser.error("--same-artifacts needs the lite suite")
+    require(__debug__, "enable Python assertions")
+    env = dict(
+        os.environ,
+        DSIG_THREADS="2",
+        CARGO_BUILD_JOBS="2",
+        RAYON_NUM_THREADS="2",
+        LEAN_NUM_THREADS="2",
+    )
+    if args.report:
+        require(not args.report.exists(), f"report exists: {args.report}")
+    run([sys.executable, "-B", ROOT / "scripts/test_solana_regressions.py"], env=env)
+    result = {}
+    if args.suite in ("lite", "all"):
+        expected = (
+            json.loads(args.same_artifacts.read_text())["lite"]["artifacts"]
+            if args.same_artifacts
+            else None
+        )
+        result["lite"] = lite(env, expected)
+    if args.suite in ("bank", "all"):
+        with tempfile.TemporaryDirectory(prefix="solana-regression-") as folder:
+            result["bank"] = bank(Path(folder).resolve(), env)
+    if args.report:
+        with args.report.open("x") as f:
+            json.dump(result, f, indent=2)
+            f.write("\n")
+    print("Passed", ", ".join(result))
+
+
+if __name__ == "__main__":
+    main()

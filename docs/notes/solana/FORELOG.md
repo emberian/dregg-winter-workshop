@@ -1,6 +1,6 @@
 # Forelog · Solana and interchain · 15 December 2026
 
-[Horizonlog](HORIZONLOG.md) · [Aftlog](AFTLOG.md) · [Backlog](BACKLOG.md)
+[Regression tests](TESTS.md) · [Horizonlog](HORIZONLOG.md) · [Aftlog](AFTLOG.md) · [Backlog](BACKLOG.md)
 
 [Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
 

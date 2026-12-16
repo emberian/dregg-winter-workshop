@@ -72,6 +72,21 @@ same bytes as a little-endian draw and asks for twenty low zero bits. -/
 theorem grind_mask (a b c : BitVec 8) :
     ((a ++ b ++ c) &&& (0xffff0f : BitVec 24) = 0) ↔
     ((c ++ b ++ a) &&& (0x0fffff : BitVec 24) = 0) := by
-  bv_decide
+  have splitZero {m n : Nat} (x : BitVec m) (y : BitVec n) :
+      x ++ y = 0 ↔ x = 0 ∧ y = 0 := by
+    constructor
+    · intro h
+      have low := congrArg (fun z : BitVec (m+n) => z.setWidth n) h
+      have hy : y = 0 := by
+        rw [BitVec.setWidth_append_eq_right] at low
+        simpa using low
+      subst y
+      exact ⟨(BitVec.append_left_inj (0 : BitVec n)).mp (by simpa using h), rfl⟩
+    · rintro ⟨rfl, rfl⟩
+      exact BitVec.zero_append_zero
+  change ((a ++ b ++ c) &&& (255#8 ++ 255#8 ++ 15#8) = (0 : BitVec 24)) ↔
+         ((c ++ b ++ a) &&& (15#8 ++ 255#8 ++ 255#8) = (0 : BitVec 24))
+  simp only [BitVec.and_append, splitZero]
+  grind
 
 end BankSampling
