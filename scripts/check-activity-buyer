@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Private ETH activity test. Requires the native confidential_buyer, Vulkan
+worker plus its linked GGML library, pinned GGUF, Python operator requirements,
+Foundry, cached solc 0.8.30, Zku1SemVmVerifier.init.bin and the built Lean
+activities/build/activity (override with ACTIVITY_COMPILER). All identities and
+contracts are local fixtures. No existing buyer or operator state is used.
+"""
+import argparse
+import asyncio
+import contextlib
+import hashlib
+import inspect
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+COMPILER = Path(os.environ.get("ACTIVITY_COMPILER", ROOT / "activities/build/activity")).resolve()
+os.environ["NO_PROXY"] = os.environ["no_proxy"] = "127.0.0.1,localhost"
+D = ROOT / "dreggference"
+sys.path[:0] = [str(D / "web/ops"), str(D / "scripts")]
+import bonsai_eth as eth
+from bonsai_eth import bw, digest, encode, word, turbo
+from row_effects import local_osaka, compile_control, transaction_sender
+
+
+def check(test, error):
+    if not test:
+        raise RuntimeError(error)
+
+
+def inspect_trace(role, trace, interrupted=None):
+    """Check actual replies against the Lean source tree, independent of table dispatch."""
+    if interrupted:
+        check(trace[-1] == (interrupted, None), "wrong interruption point")
+        trace = trace[:-1]
+    check(all(type(answer) is bool for _, answer in trace), "missing reply")
+    args = [("+" if answer else "-") + op for op, answer in trace]
+    result = subprocess.check_output([COMPILER, "inspect", role, *args], text=True)
+    expected = f"waiting for {interrupted}" if interrupted else "done"
+    check(result.strip() == expected, f"unexpected {role} trace")
+
+
+def deploy(rpc, port, operator):
+    check(rpc("eth_chainId") == "0x7a69" and "anvil" in rpc("web3_clientVersion").lower(),
+          "expected loopback Anvil")
+    source = (D / "evm/script/InferenceLease.sol").read_text()
+    code = compile_control(source, "InferenceLease")
+    send = transaction_sender(rpc)
+    kernel = send((D / "evm/artifacts/Zku1SemVmVerifier.init.bin").read_bytes())["contractAddress"]
+    signer = eth.Account.create()
+    rpc("anvil_setBalance", signer.address, hex(10**18))
+    owner = os.urandom(32)
+    price = 10**12
+    args = (word(int(kernel, 16)) + word(int(signer.address, 16)) + owner
+            + bytes.fromhex(bw.MODEL_SHA) + word(price))
+    lease = send(code + args)["contractAddress"]
+    runtime = eth.unhex(rpc("eth_getCode", lease, "latest"))
+    config = dict(chain_id=31337, rpc=f"http://127.0.0.1:{port}", worker=signer.address,
+                  worker_owner=owner.hex(), p12=kernel, escrow=lease,
+                  code_hash=encode(digest(runtime)), unit_price=str(price))
+    eth.record(operator / "deployment.json", **config)
+    eth.persist(operator / "worker.key", os.urandom(57))
+    eth.persist(operator / "signer.key", signer.key)
+    return config
+
+
+def fund(rpc, bank, session):
+    secret, seed = os.urandom(32), os.urandom(32)
+    payer = eth.Account.create()
+    rpc("anvil_setBalance", payer.address, hex(10**18))
+    expiry = int(time.time()) + 7200
+    nonce = hashlib.sha256(secret).digest()
+    scope = digest(b"DRGFI/ETH/DTIK/v1".ljust(32, b"\0") + word(bank.chain)
+                   + bank.contract + word(int(payer.address, 16)) + bank.worker + bank.owner
+                   + bank.model + nonce + word(bank.price))
+    # Both clients use the DTIK0001 frame. The Ethereum terms put the
+    # lease scope in both allowance_id and payer_refund_owner_root.
+    params = struct.pack("<QQQ", 4, 1, expiry)
+    domain = turbo(b"DRGPWDOM/1" + params + bank.owner + scope)
+    pay_root = seed
+    for _ in range(4):
+        pay_root = turbo(b"DRGPW12\x01" + domain + pay_root)
+    channel = digest(scope + pay_root)
+    data = digest(b"open(bytes32,bytes32,uint64,uint64)")[:4] + nonce + pay_root + word(4) + word(expiry)
+    funding = payer.sign_transaction(dict(
+        chainId=bank.chain, type=2, nonce=0, to=bank.contract[12:], data=data,
+        value=4 * bank.price, gas=500000, maxFeePerGas=10**10, maxPriorityFeePerGas=10**7))
+    tx = rpc("eth_sendRawTransaction", encode(funding.raw_transaction))
+    deadline = time.monotonic() + 5
+    while (receipt := rpc("eth_getTransactionReceipt", tx)) is None:
+        check(time.monotonic() < deadline, "funding receipt timed out")
+        time.sleep(0.01)
+    check(receipt["status"] == "0x1" and receipt["from"] == payer.address.lower()
+          and receipt["logs"][0]["topics"][1] == encode(channel), "funding mismatch")
+    grant = json.dumps(dict(version=1, network=bank.network, escrow=bank.address,
+                            channel=encode(channel), admissionSecret=encode(secret))).encode()
+    private = (seed + scope + channel + bank.owner + scope + pay_root + params
+               + struct.pack("<Q", int(time.time())) + session)
+    return channel, grant, private
+
+
+async def buy(endpoint, offer, channel, grant, private, session, buyer, prompt, box):
+    client = runpy.run_path(str(ROOT / "scripts/buy-confidential"))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        async with client["channel"](endpoint + "/control", 125) as control:
+            await control.send(grant + session)
+            await client["acknowledge"](control, 0)
+            env = dict(os.environ, POOL5_PORT=str(listener.getsockname()[1]),
+                       DPW_WORKER_ED448_PK=offer["worker_ed448_pk"],
+                       DPW_WORKER_MLDSA44_HASH=offer["worker_mldsa44_hash"])
+            proc = await asyncio.create_subprocess_exec(
+                buyer, "buy", prompt, box, "--tokens", "1",
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+            try:
+                proc.stdin.write(private)
+                await proc.stdin.drain()
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(client["tunnel"](listener, session, endpoint))
+                    group.create_task(client["vouchers"](proc, control, box, channel, 0, 1))
+                check(await proc.wait() == 0, "native buyer failed")
+            finally:
+                proc.stdin.close()
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+
+async def server(root, gguf, destination):
+    acknowledgements, collection = [], []
+
+    class Traced(eth.Operator):
+        async def deliver(self, directory, voucher, tick):
+            trace = []
+            ack = await super().deliver(directory, voucher, tick, trace=trace)
+            inspect_trace("deliver", trace)
+            acknowledgements.append((self.progress.answered, ack))
+            return ack
+
+        async def collect(self, directory):
+            return await super().collect(directory, trace=collection)
+
+    operator = Traced(root, gguf)
+    await operator.prepare()
+    bank = operator.bank
+    check(bank.chain == 31337 and bank.rpc.local, "loopback only")
+    _, base = await bank.pin(getters=True)
+    await operator.capacity(base)
+    operator.ready_at = int(time.time())
+    normal = bank.rpc
+
+    async def cut(method, *args):
+        if method == "eth_sendRawTransaction":
+            directory, = operator.leases.iterdir()
+            check(acknowledgements == [(24*i, bytes([i])) for i in range(1, 5)],
+                  "misplaced acknowledgement")
+            inspect_trace("worker", collection, interrupted="broadcast")
+            selected = json.loads((directory / "claim.json").read_bytes())
+            check(args == (selected["wire"],), "uncommitted send")
+            pin = eth.export_claim(directory, destination / directory.name)
+            print(json.dumps({"selected": pin}), flush=True)
+            os._exit(71)
+        return await normal(method, *args)
+
+    bank.rpc = cut
+    async with bw.serve(operator.handle, "127.0.0.1", 0, process_request=operator.request,
+                        origins=bw.WS_ORIGINS, compression=None, max_size=65536,
+                        max_queue=8, open_timeout=5, close_timeout=3, server_header=None) as ws:
+        print(json.dumps({"port": ws.sockets[0].getsockname()[1], "offer": operator.offer()}), flush=True)
+        await asyncio.Future()
+
+
+async def local_purchase(root, model, buyer, rpc, config, relay_dir):
+    bank = eth.Escrow(config)
+    worker = await asyncio.create_subprocess_exec(
+        sys.executable, "-I", Path(__file__).resolve(), "_worker", root / "operator",
+        model, relay_dir, stdout=asyncio.subprocess.PIPE)
+    try:
+        setup = json.loads(await worker.stdout.readline())
+        endpoint = f'ws://127.0.0.1:{setup["port"]}/eth/bonsai'
+        offer = setup["offer"]
+        check(offer["available"] and offer["model_sha256"] == bw.MODEL_SHA, "worker unavailable")
+        session = os.urandom(32)
+        channel, grant, private = fund(rpc, bank, session)
+        prompt, box = root / "prompt", root / "outbox"
+        await buy(endpoint, offer, channel, grant, private, session, buyer, prompt, box)
+        check(await worker.wait() == 71, "worker did not stop before broadcast")
+        pin = json.loads(await worker.stdout.readline())["selected"]
+    finally:
+        if worker.returncode is None:
+            worker.kill()
+            await worker.wait()
+    check((await bank.lease(channel, "latest")).paid == 0, "unexpected pre-relay settlement")
+    check((box / "lease-1/authorized").read_bytes() == (relay_dir / channel.hex() / "earned").read_bytes(),
+          "worker did not select the exact buyer voucher")
+    result = subprocess.check_output([buyer, "verify", prompt, box],
+                                     env={"DREGG_BONSAI_2B_GGUF": str(model), "RAYON_NUM_THREADS": "2"})
+    delivered = json.loads(result)
+    check(delivered["complete"] and delivered["paid_tokens"] == 1, "cold replay failed")
+    check(delivered["tokens"] == [11751, 13] and delivered["text"] == " Paris.", "wrong completion")
+    print("Cold buyer verified ' Paris.' (1 paid token), 96 projections, 4 acknowledged ticks", flush=True)
+    return channel, pin
+
+
+async def collect(rpc, config, relay_dir, channel, pin):
+    bank = eth.Escrow(config)
+    package = relay_dir / channel.hex()
+    check(list(relay_dir.iterdir()) == [package]
+          and {p.name for p in package.iterdir()} == {"earned", "claim.json"}, "unexpected relay files")
+
+    def handoff(expected_hash, base=relay_dir):
+        return subprocess.check_output(
+            [sys.executable, "-I", Path(__file__).resolve(), "_relay", channel.hex()],
+            cwd=base, env={"ACTIVITY_COMPILER": str(COMPILER)},
+            input=json.dumps([config, expected_hash]).encode()).strip()
+
+    before = eth.qty(rpc("eth_getBalance", bank.signer, "latest"))
+    wrong_pin = encode(word(int(pin, 16) ^ 1))
+    check(handoff(wrong_pin) == b"refused", "wrong selection accepted")
+    # An earlier PayWord is still a valid voucher. It would close the
+    # channel at three even though the worker selected four.
+    lease = await bank.lease(channel, "latest")
+    earned = (package / "earned").read_bytes()
+    domain = turbo(b"DRGPWDOM/1" + struct.pack("<QQQ", lease.ticks, 1, lease.expiry)
+                   + bank.owner + lease.scope)
+    prior = earned[:72] + struct.pack("<I", 3) + turbo(b"DRGPW12\x01" + domain + earned[76:])
+    calldata = channel + word(64) + word(len(prior)) + prior.ljust(128, b"\0")
+    check(await bank.call("checkVoucher(bytes32,bytes)", calldata, "latest", 32) == word(3),
+          "earlier voucher rejected by contract")
+    with tempfile.TemporaryDirectory() as other:
+        alternate = Path(other) / channel.hex()
+        alternate.mkdir(mode=0o700)
+        shutil.copy2(package / "claim.json", alternate / "claim.json")
+        eth.persist(alternate / "earned", prior)
+        check(handoff(pin, other) == b"refused", "accepted valid but unselected voucher")
+    check(eth.qty(rpc("eth_getTransactionCount", bank.signer, "pending")) == 0, "unexpected send")
+    check(handoff(pin) == b"1", "expected one relay broadcast")
+    check(handoff(pin) == b"0", "retry submitted again")
+    observed = await bank.lease(channel, "latest")
+    check(observed.closed and observed.paid == 4, "relay paid wrong prefix")
+    check(eth.qty(rpc("eth_getTransactionCount", bank.signer, "latest")) == 1, "nonce mismatch")
+    check(eth.qty(rpc("eth_getBalance", bank.address, "latest")) == 0, "escrow not drained")
+    receipt = rpc("eth_getTransactionReceipt", pin)
+    fee = eth.qty(receipt["gasUsed"]) * eth.qty(receipt["effectiveGasPrice"])
+    after = eth.qty(rpc("eth_getBalance", bank.signer, "latest"))
+    check(after + fee == before + bank.price * observed.paid, "wrong worker proceeds")
+    print("Lean checked 4 deliveries, worker interruption before broadcast and 2 relay traces")
+    print("Wrong pin and contract-valid tick three refused before any send")
+    print(f"Keyless relay and retry: {observed.paid} ticks, {bank.price * observed.paid} wei, one nonce")
+
+
+async def relay(path):
+    config, pin = json.load(sys.stdin)
+    bank = eth.Escrow(config)
+    check(bank.chain == 31337 and bank.rpc.local, "loopback only")
+    trace = []
+    try:
+        await eth.relay_claim(bank, Path(path), pin, trace=trace)
+    except eth.Refused:
+        check(trace[-1] == ("readClaim", None), "refused before selection check")
+        print("refused")
+        return
+    inspect_trace("relay", trace)
+    print(trace.count(("broadcast", True)))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("buyer", type=Path)
+    parser.add_argument("worker", type=Path)
+    parser.add_argument("gguf", type=Path)
+    args = parser.parse_args()
+    check(COMPILER.is_file(), "build the Lean activity compiler first")
+    os.umask(0o077)
+    buyer, worker, model = (path.resolve(strict=True) for path in (args.buyer, args.worker, args.gguf))
+    os.environ["DREGG_BONSAI_2B_GGUF"] = str(model)
+    os.environ["RAYON_NUM_THREADS"] = "2"
+    os.environ["OMP_NUM_THREADS"] = "2"
+    os.environ["DSIG_THREADS"] = "2"
+    with tempfile.TemporaryDirectory() as relay_tmp, contextlib.ExitStack() as chain:
+        relay_dir = Path(relay_tmp)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "operator").mkdir()
+            (root / "bin").mkdir()
+            shutil.copy2(worker, root / "bin/llama-dark-pouw-worker")
+            shutil.copy2(worker.with_name("libggml-base.so.0"), root / "bin/libggml-base.so.0")
+            (root / "prompt").write_text("The capital of France is")
+            if "PRIVATE_SKETCH_DIR" not in os.environ:
+                (root / "sketch").mkdir()
+                os.environ["PRIVATE_SKETCH_DIR"] = str(root / "sketch")
+            subprocess.run([buyer, "prepare", root / "prompt"], check=True, timeout=1200)
+            rpc = chain.enter_context(local_osaka())
+            port = inspect.getclosurevars(rpc).nonlocals["port"]
+            config = deploy(rpc, port, root / "operator")
+            channel, pin = asyncio.run(asyncio.wait_for(
+                local_purchase(root, model, buyer, rpc, config, relay_dir), timeout=270))
+        # No worker state, signing key, buyer or outbox remains for the fresh relay.
+        check(not root.exists(), "private state still present")
+        asyncio.run(collect(rpc, config, relay_dir, channel, pin))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "_worker":
+        asyncio.run(server(*map(Path, sys.argv[2:])))
+    elif len(sys.argv) == 3 and sys.argv[1] == "_relay":
+        asyncio.run(relay(sys.argv[2]))
+    else:
+        main()
