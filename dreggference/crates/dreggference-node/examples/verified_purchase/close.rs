@@ -200,11 +200,26 @@ impl Order<'_> {
             opening.salt,
             450,
         )?;
+        let worker_journal = match std::env::var_os("DREGG_OPERATOR_DIR") {
+            Some(operator_dir) => {
+                let channel = terms.channel_note(
+                    QUOTE,
+                    terms.registered_amount().map_err(|e| format!("{e:?}"))?,
+                    &opening.secret,
+                    opening.salt,
+                );
+                std::path::PathBuf::from(operator_dir)
+                    .join("jobs")
+                    .join(bs58::encode(channel.commitment()).into_string())
+                    .join("worker")
+            }
+            None => dir.join("worker"),
+        };
         let worker = PaidWorker::recover(
             &lease,
             terms.payee_owner_root,
             terms.unit_price,
-            &dir.join("worker"),
+            &worker_journal,
         )?;
         let frame = worker.paid_frame().ok_or("worker holds no paid frame")?;
         if frame.tick != tick {
@@ -271,8 +286,8 @@ impl Order<'_> {
         {
             return Err("wrong withdrawal ledger".into());
         }
-        let buyer =
-            DreggFiClientWallet::from_webauthn_prf([42; 32], None).map_err(|e| format!("{e:?}"))?;
+        let buyer = DreggFiClientWallet::from_webauthn_prf(escrow::buyer_prf()?, None)
+            .map_err(|e| format!("{e:?}"))?;
         let refund = match buyer
             .payword_status(&closed, &terms, &channel, index, &opening.secret)
             .map_err(|e| format!("{e:?}"))?

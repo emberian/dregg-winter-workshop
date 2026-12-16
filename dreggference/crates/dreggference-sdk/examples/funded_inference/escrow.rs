@@ -23,7 +23,36 @@ use panzk_passkey_wasm::pool5::{
 #[path = "../../tests/support/auction.rs"]
 mod fixture;
 
-const BUYER: [u8; 32] = [42; 32];
+// Shared examples remain buyer 42 unless their entry point explicitly opts in.
+static LOCAL_BUYER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+/// Native fixture entry points call this before any mode dispatch. Separate
+/// processes can select independent buyers without changing other examples.
+#[allow(dead_code)]
+pub(super) fn configure_buyer_from_env() -> Result<(), String> {
+    let id = match std::env::var("DREGG_LOCAL_BUYER") {
+        Err(std::env::VarError::NotPresent) => 42,
+        Ok(value) => parse_buyer(&value)?,
+        Err(_) => return Err("DREGG_LOCAL_BUYER must be 42 or 44".into()),
+    };
+    if *LOCAL_BUYER.get_or_init(|| id) != id {
+        return Err("local buyer identity already configured".into());
+    }
+    Ok(())
+}
+
+/// Buyer-owned operations only. Positive-tick collection uses its own key.
+pub(super) fn buyer_prf() -> Result<[u8; 32], String> {
+    Ok([*LOCAL_BUYER.get_or_init(|| 42); 32])
+}
+
+fn parse_buyer(value: &str) -> Result<u8, String> {
+    match value {
+        "42" => Ok(42),
+        "44" => Ok(44),
+        _ => Err("DREGG_LOCAL_BUYER must be 42 or 44".into()),
+    }
+}
 const WORKER: [u8; 32] = [43; 32];
 fn reserve(terms: &Pool5PayWordChannelTerms) -> Result<u64, String> {
     if terms.expiry_slot <= 450 {
@@ -62,7 +91,7 @@ pub(super) fn worker_root() -> Result<[u8; 32], String> {
 }
 #[allow(dead_code)]
 pub(super) fn buyer_root() -> Result<[u8; 32], String> {
-    Ok(descriptor(BUYER)?.owner_root)
+    Ok(descriptor(buyer_prf()?)?.owner_root)
 }
 fn seal_single(
     who: &WalletPublicDescriptor,
@@ -87,9 +116,9 @@ fn recovered(host: &ChainShieldedPool, notes: &[DiscoveredPool5Note]) -> Result<
 }
 
 pub fn auction() -> Result<(ChainShieldedPool, AuctionDelivery), String> {
-    let (host, [_, delivery]) = fixture::auction()?;
+    let (host, [_, delivery]) = fixture::auction_for_buyer(buyer_prf()?[0])?;
     // The ready screen reports decrypted, spendable auction outputs.
-    buyer_quote(&host, delivery, &WasmPool5Vault::open(BUYER, None)?)?;
+    buyer_quote(&host, delivery, &WasmPool5Vault::open(buyer_prf()?, None)?)?;
     Ok((host, delivery))
 }
 
@@ -135,7 +164,7 @@ pub fn fund_with_opening(
     secret: [u8; 32],
     salt: [u8; 24],
 ) -> Result<Escrow, String> {
-    let buyer = descriptor(BUYER)?;
+    let buyer = descriptor(buyer_prf()?)?;
     let worker = descriptor(WORKER)?;
     let reserved = reserve(&terms)?;
     if secret == [0; 32]
@@ -145,7 +174,7 @@ pub fn fund_with_opening(
         return Err("unexpected channel terms".into());
     }
     let scope = host.pool_scope();
-    let wallet = WasmPool5Vault::open(BUYER, None)?;
+    let wallet = WasmPool5Vault::open(buyer_prf()?, None)?;
     let quote = buyer_quote(&host, delivery, &wallet)?;
     let change = DrgPool5Note::standard(
         QUOTE,
@@ -340,7 +369,7 @@ impl Escrow {
             };
             recovered(&pool, &notes)?
         };
-        let reopened = DreggFiClientWallet::from_webauthn_prf(BUYER, None).map_err(err)?;
+        let reopened = DreggFiClientWallet::from_webauthn_prf(buyer_prf()?, None).map_err(err)?;
         let refund = match reopened
             .payword_status(&pool, &terms, &channel, self.index.into(), &self.secret)
             .map_err(err)?
@@ -353,7 +382,7 @@ impl Escrow {
             PayWordStatus::Exhausted if due == reserve(&terms)? => 0,
             _ => return Err("unexpected buyer refund status".into()),
         };
-        let change = WasmPool5Vault::open(BUYER, None)?
+        let change = WasmPool5Vault::open(buyer_prf()?, None)?
             .scan_pool5_discovery_memos(&self.scope, &[&pool.published_memos()[self.change_memo]]);
         let total = recovered(&pool, &change)?
             .checked_add(refund)
@@ -436,7 +465,7 @@ impl Opening {
         let hash =
             pool5_joinsplit_memo_hash(&envelopes.iter().map(Vec::as_slice).collect::<Vec<_>>());
         let (signer, mode) = if k == 0 {
-            (BUYER, PAYWORD_SETTLE_MODE_REFUND)
+            (buyer_prf()?, PAYWORD_SETTLE_MODE_REFUND)
         } else {
             (WORKER, PAYWORD_SETTLE_MODE_TICKS)
         };
@@ -478,5 +507,34 @@ impl Opening {
             proof,
             envelopes,
         })
+    }
+}
+
+#[cfg(test)]
+mod buyer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_fixture_buyers_are_distinct_and_invalid_ids_refused() {
+        assert_eq!(parse_buyer("42").unwrap(), 42);
+        assert_eq!(parse_buyer("44").unwrap(), 44);
+        for invalid in ["", "43", "044", " 44", "44 "] {
+            assert!(parse_buyer(invalid).is_err());
+        }
+        let first = fixture::book_for_buyer(42).unwrap();
+        let second = fixture::book_for_buyer(44).unwrap();
+        assert_ne!(
+            first.recipients[1].owner_root,
+            second.recipients[1].owner_root
+        );
+        assert_eq!(
+            first.recipients[0].owner_root,
+            second.recipients[0].owner_root
+        );
+        assert_eq!(
+            fixture::book().unwrap().recipients[1].owner_root,
+            first.recipients[1].owner_root
+        );
+        assert!(fixture::book_for_buyer(43).is_err());
     }
 }
