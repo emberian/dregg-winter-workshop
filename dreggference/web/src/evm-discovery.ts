@@ -1,10 +1,19 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, hexToBytes, textBytes } from "./encoding";
-import { EvmInvoiceMissing, readEvmSnapshot, readEvmHeader, verifyEvmPaths, type Provider } from "./evm-snapshot";
-import { readEvmSpendHistory } from "./evm-spent";
-import type { VaultWasm } from "./vault";
+import { readEvmHeader, verifyEvmPaths, type Provider } from "./evm-snapshot";
+import { evmLogPages, readEvmSpendHistory, type EthDeposit } from "./evm-spent";
+import type { EvmNote, VaultWasm } from "./vault";
 
 export const evmMemoHash = (bytes: Uint8Array) => keccak_256(bytes);
+
+/** Spend statements pack uint128 amount and address recipient without ABI
+ * padding. Reject noncanonical padding before reproducing that digest. */
+export function evmSpendDigest(statement: Uint8Array): Uint8Array {
+  if (statement.length !== 352 || statement.subarray(256,272).some(Boolean) ||
+      statement.subarray(288,300).some(Boolean)) throw new Error("Invalid delivery statement");
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
+    statement.subarray(0,256),statement.subarray(272,288),statement.subarray(300,352)));
+}
 
 function rpcHex(value: unknown, bytes?: number): string {
   if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value) ||
@@ -13,61 +22,11 @@ function rpcHex(value: unknown, bytes?: number): string {
   return value.toLowerCase();
 }
 
-/** Discover authenticated delivery at a caller-pinned vault and router.
- * The RPC still supplies chain truth. This reader does not prove finality. */
-export async function discoverEvmPayments(provider: Provider, wallet: VaultWasm,
-  vault: string, router: string, deployment = 0n) {
-  vault=rpcHex(vault.trim(),20);
-  router=rpcHex(router.trim(),20);
-  const rpc=(method:string,...params:unknown[])=>provider.request({method,params});
-  const chain=rpcHex(await rpc("eth_chainId"));
-  const block=rpcHex(await rpc("eth_blockNumber"));
-  if(deployment<0n || deployment>BigInt(block)) throw new Error("Check the deployment block");
-  const blockHash=async()=>rpcHex((await rpc("eth_getBlockByNumber",block,false) as
-    {hash?:unknown}|null)?.hash,32);
-  const before=await blockHash();
-  // readEvmSnapshot normally chooses the current head. All candidates must
-  // instead use the same historical block as this delivery scan, even while
-  // the chain advances. Its own chain/header checks still reach the provider.
-  const pinned: Provider={request:args=>args.method==="eth_blockNumber"
-    ? Promise.resolve(block) : provider.request(args)};
-  const scopeRaw=await rpc("eth_call",{to:vault,data:"0xccd666bf"},block) as string;
-  const scope=hexToBytes(scopeRaw,32);
-  const deliveries=await readDeliveries(provider,router,deployment,block,scope);
-  const found=[];
-  const seen=new Set<string>();
-  for (const {note,id} of await openDeliveries(wallet,scope,deliveries)) {
-    if(seen.has(id)) continue;
-    let s;
-    try { s=await readEvmSnapshot(pinned,wallet,vault,deployment,{invoice:note.commitment}); }
-    catch(error) {
-      // Ciphertext authentication is not proof that its plaintext is an
-      // output. Ignore invented/unpublished candidates, not RPC failures.
-      if(error instanceof EvmInvoiceMissing) continue;
-      throw error;
-    }
-    if(s.hash!==before || s.chainId!==chain || s.scope!==scopeRaw.toLowerCase())
-      throw new Error("Delivery snapshot changed");
-    if(s.state!=="verified") continue;
-    if(bytesToHex(s.commitments[0]!)!==id) throw new Error("Wrong delivered commitment");
-    seen.add(id);
-    found.push({note,snapshot:s});
-  }
-  if(await blockHash()!==before || rpcHex(await rpc("eth_chainId"))!==chain)
-    throw new Error("Delivery snapshot changed");
-  return found;
-}
-
 async function readDeliveries(provider: Provider, router: string, deployment: bigint, block: string, scope: Uint8Array) {
-  const rpc=(method:string,...params:unknown[])=>provider.request({method,params});
   const topic="0x"+bytesToHex(keccak_256(textBytes("Delivery(bytes32,bytes32,bytes)")));
-  const logs=await rpc("eth_getLogs",{address:router,topics:[topic],
-    fromBlock:"0x"+deployment.toString(16),toBlock:block});
-  if (!Array.isArray(logs)) throw new Error("Missing delivery history");
   const deliveries=[];
-  for (const log of logs) {
-    if (!log || log.removed || rpcHex(log.address,20)!==router ||
-        log.topics?.length!==3 || rpcHex(log.topics[0],32)!==topic)
+  for await (const logs of evmLogPages(provider,router,[topic],deployment,block)) for (const log of logs) {
+    if (log.topics.length!==3 || rpcHex(log.topics[0],32)!==topic)
       throw new Error("Unexpected delivery log");
     const statementHash=rpcHex(log.topics[1],32);
     const cash = typeof log.data === "string" && log.data.length === 2 + 416 * 2;
@@ -78,19 +37,16 @@ async function readDeliveries(provider: Provider, router: string, deployment: bi
     const statement=raw.subarray(64,416);
     if(cash && (statement.subarray(128,224).some(x=>x!==0) || !word(320) || !word(352)))
       throw new Error("Invalid cash-out statement");
-    // Spend statements pack uint128 amount and address recipient without ABI
-    // padding. Reject noncanonical padding before reproducing that digest.
-    if(statement.subarray(256,272).some(x=>x!==0) || statement.subarray(288,300).some(x=>x!==0) ||
-        bytesToHex(statement.subarray(0,32))!==bytesToHex(scope))
+    if(bytesToHex(statement.subarray(0,32))!==bytesToHex(scope))
       throw new Error("Invalid delivery statement");
-    const digest=keccak_256(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
-      statement.subarray(0,256),statement.subarray(272,288),statement.subarray(300,352)));
+    const digest=evmSpendDigest(statement);
     if("0x"+bytesToHex(digest)!==statementHash) throw new Error("Delivery statement digest mismatch");
     const memo=raw.slice(416,6802);
     const memoHash=bytesToHex(keccak_256(memo));
     if("0x"+memoHash!==rpcHex(log.topics[2],32) || memoHash!==bytesToHex(statement.subarray(320,352)))
       throw new Error("Delivery digest mismatch");
-    deliveries.push({statement,memo,transactionHash:log.transactionHash as unknown});
+    deliveries.push({statement,memo,transactionHash:rpcHex(log.transactionHash,32),
+      blockNumber:BigInt(log.blockNumber),blockHash:rpcHex(log.blockHash,32)});
   }
   return deliveries;
 }
@@ -114,29 +70,89 @@ async function openDeliveries(wallet: VaultWasm, scope: Uint8Array, deliveries: 
       // Only its exact output slot in this verified spend is a delivery.
       if(!Number.isInteger(note.slot) || note.slot<0 || note.slot>2 ||
           id!==bytesToHex(statement.subarray(128+32*note.slot,160+32*note.slot))) continue;
-      owned.push({note,id,delivery});
+      owned.push({note,delivery});
     }
   }
   return owned;
 }
 
-/** Published, owned and unspent at one block on the delivery-only deployment.
- * The public RPC transcript is independent of which notes this wallet opens. */
+type WalletNote = EvmNote & { slot: number; asset: Uint8Array; commitment: Uint8Array };
+const ethSelectors = ["depositEth", "depositEthAndCommit"].map(name =>
+  "0x" + bytesToHex(keccak_256(textBytes(name + "(bytes32,bytes32,bytes24)")).slice(0,4)));
+
+/** Fetch every ETH deposit transaction before filtering for this wallet.
+ * Internal calls (e.g. from a factory) don't expose the vault calldata here. */
+async function readEthDeposits(provider: Provider, wallet: VaultWasm, vault: string, deposits: EthDeposit[]) {
+  const direct = [];
+  for (const { tx, blockHash, blockNumber, amount, commitment, index } of deposits) {
+    const transaction = await provider.request({method:"eth_getTransactionByHash", params:[tx]}) as
+      {hash:unknown; blockHash:unknown; blockNumber:unknown; to:unknown; value:unknown; input:unknown} | null;
+    if (!transaction || rpcHex(transaction.hash,32)!==tx || rpcHex(transaction.blockHash,32)!==blockHash ||
+        BigInt(rpcHex(transaction.blockNumber))!==blockNumber)
+      throw new Error("Missing or inconsistent ETH deposit transaction");
+    if (transaction.to===null || rpcHex(transaction.to,20)!==vault) continue;
+    // The vault accepts extra calldata beyond its three fixed ABI arguments.
+    const input = rpcHex(transaction.input);
+    if (!ethSelectors.includes(input.slice(0,10)) || input.length < 202 || input.length%2 ||
+        BigInt(rpcHex(transaction.value))!==amount)
+      throw new Error("Invalid ETH deposit calldata or value");
+    const data = hexToBytes(input.slice(0,202),100);
+    if (data.subarray(92).some(Boolean)) throw new Error("Invalid ETH deposit salt padding");
+    const note = {slot:-1, asset:new Uint8Array(32), amount, ownerRoot:data.slice(4,36),
+      appTag:data.slice(36,68), salt:data.slice(68,92), commitment:hexToBytes(commitment)};
+    if ("0x"+bytesToHex(await wallet.evmCommitment(note.asset,note))!==commitment)
+      throw new Error("ETH deposit commitment mismatch");
+    // The ordinary JoinSplit circuit accepts only standard inputs.
+    if (!note.appTag.some(Boolean)) direct.push({index,note});
+  }
+  return direct;
+}
+
+/** Published delivery history, including already spent notes. Every output
+ * must have its own vault insertion, even when its root is still pending. */
+export async function discoverEvmPayments(provider: Provider, wallet: VaultWasm,
+  vault: string, router: string, deployment = 0n) {
+  return scanPayments(provider,wallet,vault,router,deployment,"history");
+}
+
+/** Published, owned and unspent encrypted deliveries only. */
 export async function discoverUnspentEvmPayments(provider: Provider, wallet: VaultWasm,
   vault: string, router: string, deployment = 0n) {
+  return scanPayments(provider,wallet,vault,router,deployment,"unspent");
+}
+
+/** Also recover direct, standard ETH deposits (slot -1) after a cold start.
+ * The public RPC transcript is independent of which notes this wallet opens. */
+export async function discoverWalletEvmPayments(provider: Provider, wallet: VaultWasm,
+  vault: string, router: string, deployment = 0n) {
+  return scanPayments(provider,wallet,vault,router,deployment,"wallet");
+}
+
+async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string, router: string,
+  deployment: bigint, mode: "history" | "unspent" | "wallet") {
+  const includeDeposits=mode==="wallet";
   const {status,checkRoot,stable}=await readEvmHeader(provider,vault,deployment);
   const scope=hexToBytes(status.scope,32);
   if (status.count) await checkRoot();
   const deliveries=await readDeliveries(provider,rpcHex(router.trim(),20),deployment,status.block,scope);
-  const {positions,leaves,nullifiers}=await readEvmSpendHistory(provider,status,deployment,deliveries);
-  const found=[];
-  const seen=new Set<number>();
+  const {positions,leaves,nullifiers,deposits}=await readEvmSpendHistory(provider,status,deployment,deliveries,includeDeposits);
+  const owned=new Map<number,WalletNote>();
+  if (includeDeposits) {
+    const direct=await readEthDeposits(provider,wallet,status.to,deposits);
+    const owner=bytesToHex((await wallet.descriptor()).ownerRoot);
+    for (const {index,note} of direct) if (bytesToHex(note.ownerRoot)===owner) owned.set(index,note);
+  }
   for (const {note,delivery} of await openDeliveries(wallet,scope,deliveries)) {
     const index=positions.get(delivery)?.[note.slot];
     if (index===undefined || index<0) throw new Error("Missing delivery position");
-    if (index>=status.count || seen.has(index)) continue;
-    seen.add(index);
-    if (await wallet.evmNoteSpent(scope,note.commitment,index,nullifiers)) continue;
+    owned.set(index,note);
+  }
+  const found=[];
+  for (const [index,note] of owned) {
+    // spendPrivate inserts immediately. A later commitRoot can publish
+    // the verified placement, so pending leaves are not yet spendable.
+    if (index>=status.count) continue;
+    if (mode!=="history" && await wallet.evmNoteSpent(scope,note.commitment,index,nullifiers)) continue;
     const snapshot=await verifyEvmPaths(wallet,status,leaves,[index,0]);
     found.push({note,snapshot});
   }
