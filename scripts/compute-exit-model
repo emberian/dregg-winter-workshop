@@ -25,7 +25,12 @@ def natural(n):
 
 
 def summary(row):
-    require(set(row) == {"case", "paid", "withdrawal_order", "buyer", "completed"},
+    fields = {"case", "paid", "withdrawal_order", "buyer", "completed"}
+    # Custody is a separate property, not inferable from a balance summary.
+    if "independent_wallets" in row:
+        require(type(row["independent_wallets"]) is bool, "wallet flag")
+        fields.add("independent_wallets")
+    require(set(row) == fields,
             "expected check-compact-order aggregate")
     require(row["case"] in ("finish", "twice"), "unknown case")
     complete = row["case"] == "finish"
@@ -193,7 +198,7 @@ def snapshot(ledger, pin):
     return leaves, set(spent), quote[0], {b[:32]: b[32:] for b in refunds}
 
 
-def order_summary(base):
+def order_summary(base, host=False):
     """Read only an authorized, quiescent check-compact-order tree; print no private bytes."""
     order = base / "order"
     ledger = order / "market"
@@ -212,15 +217,18 @@ def order_summary(base):
         worker, tick = state[:2]
         require(worker == w and tick in ((1,) if not i else (1, 3)), "unexpected lease or tick")
         leaf = state[2:]
-        job = base / str(w) / leaf.hex()
+        job = base / (role + "-worker") if host else base / str(w) / leaf.hex()
         require(job.is_dir() and not job.is_symlink(), "missing operator state")
         authority = read(lease / "pin", 72)
         nf = authority[32:64]
         require(authority[:32] == pins[i] == read(lease / "buyer/claim.pin", 32)
                 and int.from_bytes(authority[64:], "little") == 2 * tick, "wrong authority")
         earned = read(job / "earned", 108)
+        if host:
+            require(digest(earned) == read(base / (str(w) + ".earned-hash"), 32),
+                    "worker and local mirror differ")
         require(earned.startswith(b"DTIK0001") and int.from_bytes(earned[72:76], "little") == tick
-                and read(job / "ticks", 1) == bytes([capacity])
+                and (host or read(job / "ticks", 1) == bytes([capacity]))
                 and earned == read(lease / "buyer/authorized", 108)
                 and read(job / "credit", 33) == leaf + bytes([tick]), "inconsistent entitlement")
         grant = read(ledger / ("r1-grant-" + address(leaf)), 16384, maximum=True)
@@ -339,10 +347,11 @@ def main():
     args.add_argument("--trace", help="JSONL events, '-' reads stdin")
     args.add_argument("--summary", help="check-compact-order summary JSONL, '-' reads stdin")
     args.add_argument("--order", type=Path, help="check the final private compact tree")
+    args.add_argument("--host-order", type=Path, help="read two-host order and separate operator voucher hashes")
     opts = parser.parse_args()
-    if opts.order:
+    if opts.order or opts.host_order:
         try:
-            print(json.dumps(order_summary(opts.order)))
+            print(json.dumps(order_summary(opts.order or opts.host_order, host=bool(opts.host_order))))
         except (ValueError, OSError, TypeError, KeyError) as exc:
             sys.exit("order evidence failed: " + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
         return

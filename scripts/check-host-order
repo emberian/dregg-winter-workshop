@@ -82,10 +82,18 @@ if [ "$HOST_TRIAL" = cut ]; then
     export CUT_REAL_BUYER="$PRIVATE_BUYER" CUT_DIR="$base" CUT_MODE=remote
     export PRIVATE_BUYER="$WORKSHOP_ROOT/scripts/check-order-cuts"
 fi
-swarm-build taskset -c 4,5 /usr/bin/time -f 'elapsed=%e rss=%M' scripts/buy-confidential buy-local "$base/order" >"$base/answer" 2>"$base/log"
+if [ "$HOST_TRIAL" = compact ]; then
+    rc=0
+    swarm-build taskset -c 4,5 "$MARKET_NODE" buy-encrypted "$base/order" >"$base/answer" 2>"$base/log" || rc=$?
+    test "$rc" = 75
+    test ! -s "$base/answer"
+    grep -q "awaiting operator payout" "$base/log"
+else
+    swarm-build taskset -c 4,5 /usr/bin/time -f 'elapsed=%e rss=%M' scripts/buy-confidential buy-local "$base/order" >"$base/answer" 2>"$base/log"
+fi
 grep -q 'worker disconnected after 29 verified projections' "$base/log"
 grep -q 'verified_receipts: 72,' "$base/log"
-grep -q 'buyer 132' "$base/log"
+if [ "$HOST_TRIAL" != compact ]; then grep -q 'buyer 132' "$base/log"; fi
 test ! -e "$base/order/replacement/worker/key"
 if [ "$HOST_TRIAL" = cut ]; then
     test -f "$base/cut"
@@ -103,11 +111,16 @@ def main(buyer_config, operator_config, mode="normal"):
     # Fresh private directories. Keep the remote records for local inspection.
     if mode not in ("normal", "cut"):
         raise ValueError("expected normal or cut")
-    b, p = trial("hbox"), trial("persvati")
+    exercise(buyer_config,operator_config,mode,trial("hbox"),trial("persvati"),
+             "export DREGG_LINK_LEGACY=1; ")
+
+
+def exercise(buyer_config, operator_config, mode, b, p, settings):
+    """Run a real handoff. Compact settlement continues after both roles exit."""
     print("buyer", b, "operator", p, flush=True)
     with tempfile.TemporaryDirectory(prefix="dw-", dir="/tmp") as local:
         operator = sp.Popen(["ssh", "-T", *links("-L", local, p), "persvati",
-                             setup(operator_config, p) + OPERATOR], stdout=sp.PIPE)
+                             setup(operator_config, p) + settings + OPERATOR], stdout=sp.PIPE)
         try:
             deadline = time.monotonic() + 45
             while operator.poll() is None and time.monotonic() < deadline:
@@ -120,7 +133,7 @@ def main(buyer_config, operator_config, mode="normal"):
                 raise RuntimeError("operator failed to publish its identity")
             remote("hbox", f"umask 077; cat >{b}/45.pin", pin)
             answer = sp.run(["ssh", "-T", *links("-R", b, local), "hbox",
-                             setup(buyer_config, b) + f"export HOST_TRIAL={mode}; " + BUYER], stdout=sp.PIPE, timeout=480, check=True)
+                             setup(buyer_config, b) + settings + f"export HOST_TRIAL={mode}; " + BUYER], stdout=sp.PIPE, timeout=480, check=True)
             earned, _ = operator.communicate(timeout=60)
             if operator.returncode or len(earned.strip()) != 64 or earned != answer.stdout:
                 raise RuntimeError("operator and buyer retained different terminal vouchers")

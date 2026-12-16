@@ -2,6 +2,8 @@
 
 Planning proposal · 16 December 2026 · baseline a57c9cba6
 
+[Wave results and remaining gates](compute-host-compact.md) · [Recorded observations](compute-wave6.jsonl)
+
 **The next claim to earn is that a provider can leave with its money.**
 In the [cross-host run](compute-acceptance.md), persvati had a signed
 reservation and the final voucher. Hbox still made both wallet exits.
