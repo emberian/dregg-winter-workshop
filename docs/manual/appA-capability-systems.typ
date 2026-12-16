@@ -20,7 +20,7 @@ Ambient authority produces a classic security failure identified by Norm Hardy i
 
 Suppose an unprivileged user passes `stats_path = "/sys/BILL"`. The user has no permission to touch `/sys/BILL`, yet the compiler—acting as the user's *deputy*—does. When `write_file(stats_path, ...)` runs, the kernel checks the compiler's identity against `/sys/BILL`'s ACL, approves the write, and overwrites the billing file with garbage. Notice that no memory bug or privilege-escalation exploit occurred: the failure happened because ACLs separate *designation* (the string `"/sys/BILL"`) from *authority* (the compiler's ambient identity), leaving the deputy unable to distinguish its own authority from the caller's.
 
-Object-capability systems eliminate the confused deputy by fusing designation and authority into one unforgeable token called a *capability*. There is no ambient `open(string)` syscall. Instead, the compiler receives two distinct capability handles: a private `billing_cap` granted at startup by the system administrator, and a `stats_cap` passed as an explicit argument by the calling user:
+Object-capability systems let the compiler avoid this confusion by fusing designation and authority into an unforgeable token called a *capability*. In this design the compiler receives a private `billing_cap` at startup and a separate `stats_cap` from the user. It needs no ambient `open(string)` operation.
 ```text
 fn compile(source_cap, stats_cap, billing_cap):
     let obj = run_compiler(source_cap)
@@ -71,7 +71,7 @@ DreggOS inherits this exact structure twice: `rv64im_gpt_mmap.sembook` (Chapter 
     line((2.30, 1.45), (2.75, 1.45), stroke: 0.8pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
     line((4.95, 2.05), (5.40, 2.12), stroke: 0.75pt + rgb("#1f4e78"), mark: (end: ">", fill: rgb("#1f4e78")))
     line((4.95, 1.35), (5.40, 1.27), stroke: 0.8pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
-    content((3.75, 0.55), text(size: 6.7pt, fill: rgb("#1e4d28"))[Capability bundles target + rights $->$ zero confusion])
+    content((3.75, 0.55), text(size: 6.7pt, fill: rgb("#1e4d28"))[The caller supplies the output capability])
 
     // Right panel: Coyotos / seL4 Guarded Page Table lookup
     rect((8.0, 0.2), (15.8, 5.45), radius: 0.14, fill: rgb("#f5f8fc"), stroke: 0.75pt + rgb("#1f4e78"))
@@ -107,7 +107,7 @@ DreggOS inherits this exact structure twice: `rv64im_gpt_mmap.sembook` (Chapter 
     line((13.50, 2.38), (12.40, 1.80), stroke: 0.85pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
     line((14.325, 3.85), (14.325, 1.80), stroke: (paint: rgb("#2f6b3c"), thickness: 0.7pt, dash: "dashed"), mark: (end: ">", fill: rgb("#2f6b3c")))
   }),
-  caption: [(a) Why ACL ambient authority creates the confused deputy and how capabilities eliminate it. (b) Guarded radix lookup (`CNode`/`GPT`): a single guard match skips unallocated prefix levels before indexing the slot table and checking rights.],
+  caption: [(a) The compiler avoids the confused deputy problem by accepting a capability for the user-selected output. (b) A guard match skips unallocated prefix levels before the kernel indexes the slot table and checks rights.],
 ) <fig-appA-cap-gpt>
 
 == Orthogonal persistence, single-level stores, and transitive Sensory capabilities <appA-keykos>
@@ -125,9 +125,9 @@ KeyKOS solved transitive read-only confinement with *Sensory* capabilities. Ever
 #example-box("Guarded radix lookup and transitive Sensory downgrade")[
   Suppose a `GPT` root holds guard `0b10` (`guard_bits = 2`) and a 16-slot child array (`radix = 4`), reached via a *Sensory* capability (`S = 1, W = 0`). Slot `6` inside the root stores a read-write capability `(S = 0, W = 1)` pointing to a 4-byte leaf frame holding `[0x10, 0x20, 0x30, 0x40]`.
   1. The caller accesses address `0b10_0110_11`: the kernel verifies top 2 bits `10 == guard`, extracts the next 4 bits `0110 = 6`, and fetches slot `6`.
-  2. Because the parent edge carried `S = 1`, the kernel intersects the rights bitwise: effective rights become `(S = 1, W = 0)`, stripping the stored `W = 1` bit transitively.
+  2. The parent imposes `S = 1` on the returned capability and clears `W`. Effective rights become `(S = 1, W = 0)`. A bitwise intersection of the two pairs would incorrectly lose the transitive restriction.
   3. Reading offset `0b11 = 3` succeeds and returns `0x40`; attempting to write `0x99` to offset `3` traps with a read-only fault, even though slot `6` itself was stored read-write for the owner.
-  In DreggOS, `!roShoutPage` leaves and `MembraneRegistry` stacks carry this exact transitive attenuation across zero-knowledge trust cuts.
+  In DreggOS a `!roShoutPage` represents read-only data. A membrane stack carries a different restriction through delegation. Each use must still pass every inherited membrane check.
 ]
 
 == Distributed objects in E and CapTP <appA-captp>
@@ -136,7 +136,7 @@ Extending capabilities across machines raises two immediate systems problems: co
 
 === Vats and turn-based concurrency
 
-In E, objects live inside isolated single-threaded event loops called *vats* (the ancestor of DreggOS's `Lair`). Objects inside the same vat can call one another synchronously, yet calls *between* vats are always asynchronous message sends (`obj <- method(args)`). Each incoming message runs to completion as one atomic *turn* with no mid-turn thread preemption. Because a vat never blocks waiting on a remote reply, distributed deadlocks across mutually distrusting machines cannot occur, and an object's internal invariants are never observed half-updated by a re-entrant callback.
+In E, objects live in isolated single-threaded event loops called *vats*, an ancestor of the `Lair`. Calls inside a vat may be synchronous. Calls between vats use asynchronous sends (`obj <- method(args)`). One incoming message runs to completion as a *turn*. A remote callback must wait for its turn, so the caller can restore its invariants before yielding. Synchronous local re-entry still needs care. Two remote promises can also depend on one another forever while both vats keep processing other messages.
 
 === Promise pipelining
 
@@ -173,13 +173,13 @@ Asynchronous messaging alone would still suffer from wide-area round-trip latenc
 
 === Caretaker membranes, Horton attribution, and Agoric Zoe offer safety
 
-Three further CapTP patterns carry directly into DreggOS:
+Three patterns from distributed capability systems help answer different questions about a promise. Who can revoke access? Which delegation did a caller use? What must a participant receive on settlement?
 
-A *Caretaker* is a revocable proxy wrapping a capability `target`: callers hold only the proxy, and flipping a boolean flag inside the caretaker severs access instantaneously. When the wrapped object returns *other* capabilities, a single proxy is not enough—so a *membrane* wraps every capability crossing its boundary in both directions, ensuring that revoking one `MembraneId` severs the entire transitive object graph exported across it (DreggOS's `MembraneRegistry`, Chapter 2).
+A *Caretaker* is a revocable proxy. If it returns an unwrapped capability, the recipient can keep using that reference after revocation. A *membrane* wraps capabilities crossing in either direction. In Chapter 2, `MembraneRegistry.check_stack_live` consults every inherited membrane. A single revocation blocks further calls through those paths wherever the current registry is enforced. An independent grant, data already read and completed effects survive.
 
 *Horton* ("Who Done It?") addresses responsibility tracking when a capability passes through multiple hands (`Alice -> Bob -> Carol`). By wrapping each delegation in a lightweight stub tagged with the immediate recipient, if `Carol` misbehaves, `Alice` can attribute the violation cleanly to `Bob`'s delegation without needing global identities—mirroring DreggOS's `BeltLatch` and `SwissCap` export tables.
 
-Finally, *Agoric Zoe offer safety* protects participants interacting with untrusted financial contracts. Instead of sending assets directly into an arbitrary contract whose code might steal or trap them, a user escrows assets inside a neutral kernel-level escrow alongside an explicit minimum payout demand (`give: 500 AssetA, want: >= 480 AssetB`). Zoe enforces an invariant independent of the contract's bugs: upon settlement or timeout, the user either receives at least `480 AssetB` or gets `100%` of the `500 AssetA` back—never both and never neither. DreggOS's `powercallSendAsync` / `fulfillPowercall` / `refundExpiredPowercall` membrane (Chapter 5) implements Zoe offer safety directly on Solana and Ethereum portals.
+*Agoric Zoe offer safety* lets a participant specify what to give and the minimum acceptable return. A valid allocation must satisfy the offer or preserve the refund. Reaching a terminal allocation also needs a way to exit and a party to exercise it. The Solana `Powercall` example below makes those duties explicit.
 
 #figure(
   diagram(
@@ -212,20 +212,35 @@ Finally, *Agoric Zoe offer safety* protects participants interacting with untrus
     node((1, 1), fill: rgb("#fcf6f6"), inset: 5.5pt, corner-radius: 4pt, width: 114pt)[
       #set par(justify: false, leading: 0.42em)
       *One-Flip Revocation*\
-      #text(size: 7.0pt, fill: rgb("#8a2424"))[Alice revokes `m_1`:\ *both* `cap_1` and `cap_2`\ fail immediately!]
+      #text(size: 7.0pt, fill: rgb("#8a2424"))[Alice revokes `m_1`\ Both paths fail their next\ live registry check]
     ],
     edge((1, 0), (1, 1), "->", stroke: 0.8pt + rgb("#8a2424"), label: text(size: 6.9pt, fill: rgb("#8a2424"))[revoke]),
     edge((1, 1), (2, 1), "->", stroke: (paint: rgb("#8a2424"), thickness: 0.75pt, dash: "dashed"), label: text(size: 6.8pt, fill: rgb("#8a2424"))[severs]),
   ),
-  caption: [Transitive revocable membrane across three principals. Because every sub-capability crossing membrane `m_1` inherits `m_1` in its stack, flipping `m_1` revokes both Bob's direct handle and Carol's re-delegated handle atomically.],
+  caption: [Both Bob and Carol depend on `m_1`. A host checking the current registry refuses either path once Alice revokes it.],
 ) <fig-appA-membrane>
 
-#example-box("Zoe offer safety across fulfillment and timeout")[
-  Suppose an Ethereum vault calls `powercallSendAsync` attaching `500` units of `ETH` with demand `minReturnFloor = 480` units of `AssetId = 7` and deadline `expiryEra = 10,000`:
-  - *Outcome A (valid fill at era `9,990`):* A relayer supplies a proof delivering `505` units of `AssetId = 7`. Because `505 >= 480` and `9,990 <= 10,000`, `fulfillPowercall` credits all `505` units to the caller (preserving `25` units of price improvement) and releases `500 ETH` to the relayer.
-  - *Outcome B (under-delivery attempt at era `9,995`):* A buggy or hostile contract tries to settle with `470 < 480` units. The portal reverts immediately without releasing the escrowed `500 ETH`.
-  - *Outcome C (expiry past era `10,000`):* At era `10,001`, anyone invokes `refundExpiredPowercall`; the portal preempts late fulfillment and returns all `500 ETH` to the caller.
+=== What can a delegate do after the owner leaves? <appA-delegate>
+
+Alice authorizes a two-hop delegation on a tab. The embedded host in `spined/delegation.rs` learns the payer, payee, object and effective grant. It can check the folded proof without enrolling the intermediate holder. The host also requires a quote approval for delegated settlements. Registering the oracle tells the host how to verify it. Installing a requirement for this owner and object makes the check mandatory.
+
+#example-box("A 1,000-unit tab and a 500-unit grant")[
+  In the loopback exercise the owner and approval service disconnect after preparing the call. The delegate settles 350. Replaying the packet after restart fails the sequence check. A new call for 351 with the next sequence still fails because the first call consumed the approval.
+
+  There are 650 units left on the tab and 150 between the settled amount and the grant ceiling. Neither number authorizes a second settlement. The receipt records an asset delta and the payee's local vault still reads zero. To extend the tab's expiry from 100 to 200, the payer signs an owner operation. A signature from the delegate fails that check.
 ]
+
+What should the delegate keep if the response is lost? The 50-byte `request_id` names the exact signed packet. A reader with the private checkpoint, journal and trusted deployment can use `Deployment::audit` to recover the original acceptance without resubmitting. The locator alone conveys no access. The acceptance describes authority at execution. To know the current position, compare the replayed head with an independently retained head. The fixture uses test principals and a fixed clock. #link(<ch-poa-private>)[Chapter 15] applies the same reasoning to an agent with calls still in flight.
+
+#example-box("Who receives a Powercall refund?")[
+  Suppose Alice attaches 500 lamports and names Bob as callback recipient, with minimum return 480 and expiry slot 10,000. In the Solana program's `spine_vault.rs`, instruction 105 records the caller and recipient separately in the escrow.
+
+  - At slot 9,990 a fulfiller supplying an admitted proof and 505 lamports can use instruction 106. Bob receives 505. The program closes the escrow to the fulfiller.
+  - An attempted return of 470 at slot 9,995 on a still-open escrow fails the floor check.
+  - At slot 10,000 fulfillment is already closed. Anyone can submit instruction 107 for a pending escrow. The program checks the stored caller and closes the account back to Alice. The party submitting the refund cannot redirect it to Bob.
+]
+
+Here the program owns the escrow account, Alice supplies the funds, and Bob is eligible for the callback. One address cannot substitute for all three roles. #link(<ch-browser>)[Chapter 19] follows the related question of which wallet can actually spend an output.
 
 == Monotonicity, LVars, the CALM theorem, and hierarchical timing wheels <appA-lvars-calm-wheels>
 
@@ -269,18 +284,18 @@ Varghese and Lauck (`[Var87]`) solved both problems with the *Hierarchical Timin
 - `L2` advances 1 slot every $4,096$ eras (stride $64^2 = 4,096$),
 - `L3` advances 1 slot every $262,144$ eras (stride $64^3 = 262,144$).
 
-To insert an item expiring at $t_"exp" > t_"now"$, find the highest base-64 digit where $t_"now"$ and $t_"exp"$ differ—computed in constant time by taking the most significant set bit of `t_now XOR t_exp` divided by `6`! Place the item in that level `L` at slot `(t_exp >> (6 * L)) & 63`. As time ticks forward, whenever `t` crosses a multiple of $64^L$, the items in the newly reached slot of level `L` cascade down one or more levels into finer slots closer to `L0`. Every item moves downward at most `3` times across its entire lifetime (`L3 -> L2 -> L1 -> L0`), so insertion, cancellation, per-tick advancement, and bucket eviction past `L0` all run in $O(1)$ amortized time.
+The wheel accepts deadlines strictly ahead by less than $64^4$ ticks. Find the most significant set bit of `t_now XOR t_exp`, divide its index by six with integer rounding down, and cap the result at level 3 for a wrap across a 24-bit boundary. The slot is `(t_exp >> (6 * L)) & 63`. As the cursor advances, higher buckets cascade into finer slots. Each item descends at most three levels. Selecting the slot takes constant time. Recomputing a populated bucket's digest and processing many simultaneous expirations still cost work proportional to the contents or more.
 
 #example-box("Exact 4 × 64 timing-wheel routing and cascade calculation")[
-  Suppose the current anchor era is $t_"now" = 5,800$ and a `Mortal` `Soonvar` expires at $t_"exp" = 10,000$. Let us write both eras in base 64 (`[L0, L1, L2, L3]` from least- to most-significant 6-bit digit):
+  Suppose the current anchor era is $t_"now" = 5,800$ and a pending `Powercall` has a deadline at $t_"exp" = 10,000$. Let us write both eras in base 64 (`[L0, L1, L2, L3]` from least- to most-significant 6-bit digit):
   - $5,800 = 1 dot 4,096 + 26 dot 64 + 40 = [40, 26, 1, 0]_(64)$
   - $10,000 = 2 dot 4,096 + 28 dot 64 + 16 = [16, 28, 2, 0]_(64)$
 
   Now trace the wheel operations step by step:
-  1. *XOR-MSB level routing:* $"t_now" xor "t_exp" = 5,800 xor 10,000 = 12,728 = "0b11000110111000"$. The highest set bit is bit `13`, so the target level is $L = floor(13 slash 6) = 2$ (confirming `L2` is the highest base-64 digit where `1 != 2`). The item inserts in $O(1)$ into *`L2`, slot `2`*.
+  1. *XOR-MSB level routing:* $"t_now" xor "t_exp" = 5,800 xor 10,000 = 12,728 = "0b11000110111000"$. The highest set bit is bit `13`, so the target level is $L = floor(13 slash 6) = 2$ (confirming `L2` is the highest base-64 digit where `1 != 2`). This routes the item to *`L2`, slot `2`*.
   2. *First cascade (`L2 -> L1`):* When the clock hits $t = 2 dot 4,096 = 8,192$, `L2` reaches slot `2`. Its contents cascade down; now `8,192` and `10,000` agree on `L2 = 2` and first differ on `L1`, placing the item in *`L1`, slot `28`*.
   3. *Second cascade (`L1 -> L0`):* When the clock hits $t = 8,192 + 28 dot 64 = 9,984$, `L1` reaches slot `28` and cascades the item into *`L0`, slot `16`*.
-  4. *Expiry and eviction:* At $t = 9,984 + 16 = 10,000$, `L0` processes slot `16`, triggering `evictExpiredAndCascade` (Chapter 4) and freeing the entire bucket to `0 B` in $O(1)$ time on the next tick.
+  4. At $t = 9,984 + 16 = 10,000$, `L0` processes slot `16`. The local portal refunds an outstanding `Powercall` when `advance_era` reaches its deadline. A separate `Soonvar` expiry check in `soonvar.rs` uses `expiry_era < now_era`. To give the reply exactly the same last eligible era, set its expiry to 9,999.
 ]
 
 === Mapping classical primitives onto DreggOS
@@ -293,8 +308,8 @@ The table below collects the direct lineage between each foundational mechanism 
   [seL4 `CNode` / Coyotos `GPT`], [`PrefixRadixUmem`, `GptCNode`], [Binary radix tree with `50 B` blind spatial frames and zero ambient guest RAM (Chapters 2 & 6).],
   [KeyKOS single-level store & `Sensory`], [`UmemTree` & `!roShoutPage`], [Persistent typed radix store with transitive read-only `Shout` ROM leaves (Chapter 2).],
   [E vats & CapTP pipelining], [`Lair` & `Soonvar<T>` (`call_on_soon`)], [Proof-carrying private execution homes with one-flight target/argument pipelining (Chapters 2 & 4).],
-  [Caretaker membranes & Horton], [`MembraneRegistry` & `BeltLatch`], [256-bit `fullMembraneRoot` transitive revocation and `ML-DSA-44` outbound non-equivocation (Chapters 2 & 4).],
-  [Agoric Zoe offer safety], [`Powercall` (`PWRCALL1`, ix `105..107`)], [Cross-chain escrow guaranteeing `delivered >= minReturnFloor` or 100% timeout refund (Chapter 5).],
+  [Caretaker membranes & Horton], [`MembraneRegistry` & `BeltLatch`], [Inherited revocation checks and signed outbound records that reveal conflicts when compared (Chapters 2 & 4).],
+  [Agoric Zoe offer safety], [`Powercall` (Solana ix `105..107`)], [Minimum callback return before expiry and caller refund available from expiry (Chapter 5).],
   [Kuper `LVars` & Hellerstein CALM], [`IntervalBound` & `@confluent` Tier 0], [Order-free interval narrowing with sound early threshold guards vs. Tier-2 `NecessityState` cuts (Chapters 4 & 5).],
-  [Varghese timing wheels], [`4 × 64` `HierarchicalClockWheel`], [Constant-time mortal nullifier, `Soonvar`, and `Powercall` eviction across $64^4$ eras (Chapters 4 & 5).],
+  [Varghese timing wheels], [`4 × 64` `HierarchicalClockWheel`], [Bounded routing for mortal nullifiers and local `Powercall` deadlines (Chapters 4 & 5).],
 )

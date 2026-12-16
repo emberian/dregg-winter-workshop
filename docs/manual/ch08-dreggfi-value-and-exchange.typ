@@ -24,90 +24,98 @@
 
 = Shielded value and exchange <ch-dreggfi>
 
-With the capability kernel (Chapters 2–5) and the semantic proving fabric (Chapters 6–7) in place, this chapter builds DreggOS's value layer. Every private instrument in it rests on one shielded note format, `DRGPOOL5`. A plain bearer balance, a rolling partial-fill order, and a streaming payment channel are all the same `135 B` preimage with a different `app_tag`. On top of that note sit the spending circuits, a nullifier discipline that spans two settlement layers, a compliance proof that does not make anyone wait, an atomic swap that needs no solver inventory, a sealed-bid batch auction computed on secret shares, and a family of hash-chain micropayment channels.
+A buyer arrives with 250 units of quote currency and bids for two lots. Only one lot trades. The auction assigns 110 to the seller and returns 140 to the buyer. Now turn off the auction service. Can the seller still collect? Can the buyer spend 12 of the 140 on an inference worker? If the worker submits a claim at the very slot when the buyer may request a refund, what will either of them find after restarting?
 
-The sections follow one rule. Each mechanism starts from the design an engineer would try first, shows the specific attack or cost that breaks it, and then explains which piece of the construction closes that gap.
+DreggFi answers these questions in stages. A *commitment* fixes the contents of a note. A *proof* relates private inputs to proposed public effects. The host that controls the assets has to apply those effects once and keep the resulting claims backed. Finally, a returning wallet has to find its own output and establish that it is still available. We will follow the money through each stage, keeping track of who holds the keys, who sees the amounts and which ledger decides between competing claims.
 
-== A note that fits in one hash block
+== What a wallet owns
 
-The simplest private ledger is an account table with encrypted balances. It fails at the first transfer: the verifier must learn *which* account was debited in order to update it, and the transaction graph leaks even when amounts do not. Zcash-style notes avoid that by turning every coin into a commitment in an append-only Merkle tree and every spend into a zero-knowledge proof of "I know an unspent leaf, and here is its nullifier". The cost then moves into the circuit. Each hash permutation evaluated inside the proof is thousands of constraint rows, and Sapling-era notes paid for several hash blocks plus elliptic-curve operations per note.
+An encrypted balance in an indexed account table can still reveal which account changes on each payment. A shielded pool instead appends commitments to a Merkle tree. An owner proves knowledge of an opening and a path to an accepted root. A spend publishes a *nullifier*, a repeatable identifier derived from that input. The host records the nullifier, leaving the old commitment in the tree. This division of labor explains how a wallet can prove inclusion of a note that it spent yesterday.
 
-`DRGPOOL5` is designed so that the commitment and the nullifier are *one permutation each*. The hash is `TurboSHAKE256` (`Keccak-p[1600, 12]`, domain byte `0x1F`), whose rate is `136 B`. With one byte reserved for the domain-and-padding byte, the largest single-block preimage is `135 B`, and the note uses exactly that (@fig-pool5-note):
-$ "cm" &= "TS256"_("0x1F")("DRGPN5\x01" || "asset"_32 || "amt"_8 || "owner"_32 || "appTag"_32 || "salt"_24)_[0..32], \
-  "nf" &= "TS256"_("0x1F")("DRGNF5\x01" || "sk"_32 || "cm"_32 || "idx"_8 || "poolScope"_32)_[0..32]. $
-The nullifier preimage is `111 B`, also one block. A compile-time assertion in the wire crate pins the `135`, so a field added later cannot quietly push the note into a second block.
+=== The Solana note
+
+The Solana `DRGPOOL5` format in `dreggference-wire/src/pool5.rs` fits each note commitment and each standard nullifier into a single permutation. Write $H$ for the first 32 bytes of TurboSHAKE256 with domain `0x1F`. Its rate is 136 bytes. With 135 bytes of data the domain and final padding bit share the last byte. The wire crate checks both preimage lengths at compile time.
+
+$ "cm" &= H("DRGPN5\x01" || "asset"_32 || "amt"_8 || "owner"_32 || "appTag"_32 || "salt"_24), \
+  "nf" &= H("DRGNF5\x01" || "sk"_32 || "cm"_32 || "idx"_8 || "poolScope"_32). $
+
+The subscripts give byte widths, with integers in little-endian order. The second line takes 111 bytes. The leaf index distinguishes two copies of the same commitment. The scope is the Keccak-256 hash of `DRGPOOL5/SCOPE/v1` followed by the program ID, cluster genesis and pool ID. Reusing an opening in another deployment changes the nullifier. Each deployment still has to account for its own deposits.
 
 #figure(
   kind: image,
   supplement: [Figure],
   bitfield-ruler((
     (7, [`tag`], [], rgb("#eaf0f6")),
-    (32, [`asset_id`], [`BushelId`], rgb("#eef4fa")),
+    (32, [`asset_id`], [`asset`], rgb("#eef4fa")),
     (8, [`amt`], [], rgb("#f3f7ee")),
-    (32, [`owner_root`], [`2-branch`], rgb("#fdf8f2")),
-    (32, [`app_tag`], [`0 / CoRec / PW`], rgb("#f6f2fa")),
+    (32, [`owner_root`], [`authority`], rgb("#fdf8f2")),
+    (32, [`app_tag`], [`instrument`], rgb("#f6f2fa")),
     (24, [`salt`], [`blind`], rgb("#f1f5f9")),
   ), unit-name: "B", total-width-cm: 15.8),
-  caption: [Byte layout of the `135 B` `DRGPOOL5` commitment preimage (`Pool5Note.preimageBytes_eq_135`). Seven fields fill one `TurboSHAKE256` rate block exactly; the `136`th byte is the domain/padding byte.],
+  caption: [The six fields of a Solana Pool5 note fill 135 bytes before padding. The 32-byte commitment goes in the tree. The wallet needs the opening to spend.],
 ) <fig-pool5-note>
 
-Each field closes a specific gap. The `asset_id` is the issuing `BushelId` (`AssetId == BushelId`, Chapter 3), so an asset's identity survives class upgrades and needs no separate registry. The `owner_root` is the two-branch ownership root from Chapter 2:
-$ "pk_prf" &= "TS256"("DRGPOOL5/PK/v1" || "sk_spend"), \
-  "owner_root" &= "TS256"("DRGOWN/v1" || "pk_prf" || "guardian_policy_root"). $
-Branch 0 is the everyday passkey-PRF path with zero elliptic-curve work; Branch 1 is $(t, N)$ guardian recovery. The `app_tag` selects the instrument. It is all zeros for a bearer note; for a rolling `CoReceipt` order it is the Keccak digest of the order terms under `"DRGCOREC/v1"`; for a PayWord channel it is a `TurboSHAKE256` digest of the channel anchor and domain under `"DRGPAYW/v1"`. The standard spend and consolidation circuits refuse any note with a non-zero `app_tag`, so a typed instrument cannot be spent as cash and escape its own settlement rules. The `24 B` salt hides the other fields from anyone who sees only `cm`.
+For a standard note the wallet computes
+$ "pk_prf" &= H("DRGPOOL5/PK/v1" || "sk_spend"), \
+  "owner_root" &= H("DRGOWN/v1" || "pk_prf" || "guardian_policy_root"). $
+The standard JoinSplit witness supplies the spending secret and guardian policy root. Committing to a recovery policy leaves the implementation of recovery to the custody protocol. A fresh 24-byte salt blinds the note. A zero application tag selects an ordinary balance. A rolling order, a shielded PayWord channel and a public short lease each define their own tag and owner derivation. The ordinary spend rules require the zero tag on real inputs. This lets the wallet create an order that can subsequently be consumed only through a compatible rule, assuming binding hashes and correct checks on every enabled spend route.
 
-The nullifier mixes in `poolScope`, defined as plain `keccak256("DRGPOOL5/SCOPE/v1" || program_id || cluster_genesis || pool_id)`. Without it, a note deposited on devnet and replayed against a mainnet pool with the same program would produce the same nullifier in both places, and a spend on one would be unlinkable to—but not blocked by—the other. Binding the scope makes every nullifier meaningful in exactly one deployment.
-
-Commitments append into a 4-ary `TurboSHAKE256` tree of depth 12 ($4^(12) = 16 thin 777 thin 216$ leaves). The on-chain account is `10,096 B`, holding the frontier, a ring of `208` recent roots, and `64` checkpoint roots taken every `64` leaves. The root history exists because a wallet proves against the root it last saw; if only the latest root were accepted, every deposit landing between proof generation and submission would invalidate the proof.
-
-#example-box("Building Alice's 250-unit note byte by byte")[
-  Alice receives `250` units of the asset issued by `Bushel #7`. Her wallet sets `asset_id` to the 32-byte `BushelId` of `Bushel #7`, writes `amt` as the little-endian bytes `fa 00 00 00 00 00 00 00`, and copies her `owner_root` (the `73 B` preimage `"DRGOWN/v1" || pk_prf || guardian_policy_root` hashed to 32 bytes). Since this is a bearer note, `app_tag` is 32 zero bytes. A fresh 24-byte salt finishes the preimage at $7 + 32 + 8 + 32 + 32 + 24 = 135$ bytes, and one permutation yields `cm`.
-
-  The note lands at leaf index `idx = 0x0001_0a3c`. When Alice spends it, she computes $"nf" = "TS256"("DRGNF5\x01" || "sk_spend" || "cm" || "le8"("idx") || "poolScope")$, which is $7 + 32 + 32 + 8 + 32 = 111$ bytes, again one permutation. An observer sees `nf` in the spend transaction but cannot recompute it without `sk_spend`, and cannot link it to `cm` without the leaf index and the key.
+#example-box("A buyer deposits 250 units")[
+  Let `asset_id` be the 32-byte quote mint. Encode 250 as `fa 00 00 00 00 00 00 00`, add the buyer's owner root, a zero tag and a fresh salt, and hash the six fields of @fig-pool5-note. Suppose the commitment lands at index 23. The buyer records this position alongside the opening and pool identity. A later deposit with the same commitment at index 24 will have a different nullifier. A wallet scanning by commitment alone can therefore pick the wrong deposit.
 ]
 
-== Spending: join-split, consolidation, and relayers
+The tree has four children per node and depth 12, hence $4^12 = 16 thin 777 thin 216$ positions. The 10,096-byte pool account holds a frontier, 208 recent roots and 64 checkpoints spaced 64 leaves apart. A wallet can keep proving against a recent root as new deposits arrive. A frontier suffices to append, while a wallet returning to an old leaf also needs a retained path or enough history to reconstruct one.
 
-A spend circuit with one input and one output reveals that a whole note moved, and its amount is pinned by the input. A circuit with exactly two inputs and two outputs hides that structure: payment plus change, merging two notes, or a single-note spend with a zero-value dummy input all look alike. `Pool5JoinSplit` is that `2×2` circuit. At depth 12 it is `12,992` trace words (the formula is $4 thin 712 + 690 d$) with `42` public words: the pool root, `poolScope`, `nf0`, `nf1`, the two output commitments, the public asset, a public withdrawal amount, a relayer fee, a relayer binding, and one Proof-of-Innocence link commitment per input.
+=== Asset identity and the EVM variant
 
-A dummy input carries zero value and skips Merkle verification, yet it still derives a fresh random nullifier. If dummies published a constant or empty nullifier, every one-note spend would be marked as such on chain. The circuit also asserts `nf0 != nf1`. Without that check, a user could present the same real note in both input slots, the circuit would add its value twice, and conservation would mint a second copy.
+On Solana the vault selects the native asset or a token mint. Inside the Cell accounting model in Chapter 3 the asset is the issuing Bushel's identifier. The `Pool5AssetRegistry` bridge registers a one-to-one correspondence between 64-bit identifiers and 32-byte pool assets. Its canonical derivation hashes `DRGPOOL5/BASSET/v1`, the scope and the little-endian identifier. Distinct classes must stay distinct through the mapping even if their proving keys change.
+
+For each registered asset, `Pool5CellValuePort` checks the following equality with checked signed arithmetic. The Cell contributes positively when its balance falls.
+$ sum "notes"_"in" + ("cell"_"before" - "cell"_"after") = sum "notes"_"out". $
+For instance, a Cell releasing 10 and a note worth 15 can fund an output of 25 of the same asset. A 25-unit output of a different asset violates two separate equations. A salted port commitment binds the accounting statement to the joint turn. The host still controls admission, consumption and real custody.
+
+The EVM vault uses `DRGPN5K`, a 32-byte asset and a big-endian 128-bit amount. The 143-byte preimage takes two Keccak-256 rate blocks. Its four-child `DRGQN5K` parent takes one. The wallet shares the spending-key, owner and standard nullifier derivations with the Solana family and supplies the EVM scope for the chain, vault and pool. A reader must choose its encoding before comparing commitments.
+
+== Transfers, change and withdrawal
+
+The number of outputs is a property of the particular proof statement. It determines which transfers fit in one proof and what a sponsor must check.
+
+#manual-table((1.2fr, 0.82fr, 0.62fr, 2.2fr),
+  [*Statement*], [*In / out*], [*Public words*], [*Use*],
+  [Pool5 Spend], [2 / 3], [37], [Three commitments plus a possible public withdrawal and binding.],
+  [Pool5 JoinSplit], [2 / 2], [42], [Payment or typed first output, standard second output, fee, withdrawal and two association links.],
+  [EVM JoinSplit], [2 / 3], [44], [Three commitments in a 352-byte statement. The third slot can carry separate change.],
+  [Consolidate], [8 / 1], [48], [Up to eight active same-asset inputs in the Lean circuit.],
+)
+
+The Solana JoinSplit uses one input root. Its flat depth-12 witness has 12,992 words, given by $4 thin 712 + 690 d$ at depth $d$. The banked circuit uses 13,410 words at that depth. Both expose the same 42 public words. The verifier, key digest and proof transcript have to agree on the compiled form. #link(<ch-compiler>)[Chapter 17] develops that distinction.
+
+A zero-value dummy makes room for a one-note payment in a two-input statement. It carries a nullifier even though the circuit waives the membership requirement. In an ordinary send, fresh randomness avoids a public constant marking every dummy. The bilateral quote protocol below deliberately reuses a dummy across revisions of one order.
 
 #counterexample-box(
-  "Spending one note through both input slots",
-  [Suppose the join-split circuit checked each input's Merkle path and nullifier derivation independently but did not compare them. A note worth `100` placed in both slots yields `200` of input value; outputs of `150 + 50` balance; the contract inserts both nullifiers, which are equal, so the second insert is a no-op on a set-based store. The in-circuit `nf0 != nf1` assertion makes the duplicated witness unsatisfiable before the contract is even consulted.],
-  src: "dreggference-wire/src/pool5_joinsplit.rs",
+  "The same 100 units in both input slots",
+  [A proof that checked only paths and balance could open one 100-unit note twice and balance outputs of 150 and 50. Inserting the same key twice into a set records only one spend. JoinSplit requires `nf0 != nf1`. Consolidation examines all $binom(8, 2) = 28$ pairs, gating the comparison on both slots being active so that inactive padding can repeat.],
+  src: "pool5_joinsplit.rs · PanZk/Authmesh/Pool5ConsolidateSlabEmit.lean",
 )
 
-Most users want someone else to pay the transaction fee, so spends travel through *relayers*. The naive relayer protocol puts the fee and the recipient in the transaction's clear-text arguments, where the relayer can rewrite them. `Pool5JoinSplit` instead commits to the route inside the proof. The wallet computes
-$ "route" = "TS256"("DRGJS5/ROUTE/v1" || "recipient" || "relayer" || "target_chain_scope"), $
-a `111 B` preimage, and then the `94 B` binding
-$ "binding" = "TS256"("DRGJS5/BIND/v1" || "route" || "le8"("relayer_fee") || "le8"("public_withdraw_amount") || "memo_hash"). $
-The on-chain program recomputes the binding from the actual accounts passed to the instruction. A relayer that redirects the withdrawal to itself, inflates its fee, or replays the proof on another chain changes the recomputed binding, and the proof's public input no longer matches.
+=== What the relayer may choose
 
-Dust accumulates. `Pool5Consolidate` merges up to eight same-asset bearer notes into one fresh note, publishing `48` public words (pool root, scope, eight nullifiers, the output commitment, and a binding). The duplicate-slot attack above now has 28 pairs to exploit, so the circuit checks pairwise inequality across every *active* slot (`assertPairwiseActiveNeq`, $binom(8, 2) = 28$ pairs at `12` words each); inactive slots are excluded so that a three-note consolidation does not fail on five identical empty slots.
+A fee payer can submit a proof without knowing the input keys. For the relayed JoinSplit the wallet hashes the recipient, relayer and target scope into a route and folds in the fee, public withdrawal and memo hash. Here `LE8` encodes an unsigned 64-bit integer.
+$ "route" &= H("DRGJS5/ROUTE/v1" || "recipient" || "relayer" || "targetScope"), \
+  "binding" &= H("DRGJS5/BIND/v1" || "route" || "LE8"("fee") || "LE8"("withdraw") || "memoHash"). $
+The preimages take 111 and 94 bytes respectively. Each digest takes 32. The recipient and fee the host actually uses must reproduce the binding. An encrypted discovery memo helps the recipient recover an opening. Checking its hash authenticates the bytes if supplied. A missing memo can leave a valid payment undiscoverable.
 
-Value also moves between notes and stateful `Cell` ledgers. `Pool5CellValuePort` (schema `"P5CELL\x00\x01"`) carries a `48 B` `DRGLINK/BUS/v1` commitment from a join-split into a `Cell` turn, and enforces per-asset conservation $sum "notes"_"in" + "cellDelta" = sum "notes"_"out"$ in 128-bit signed arithmetic. The port resolves assets through `AssetBridge` (`Pool5AssetRegistry` in Rust), a bijection between 64-bit `BushelId`s and 32-byte note asset identifiers derived as `TS256("DRGPOOL5/BASSET/v1" || poolScope || le8(bushel_asset))`. If the map were merely a function, two `BushelId`s could alias one note asset, and a deposit of a cheap asset could be withdrawn as an expensive one.
+An Osaka Anvil exercise makes the distinction tangible. Eight senders each funded two 100-wei inputs and assigned 80 and 70 to two recipients and 50 to a separate change wallet. The fixture kept a separate test credential for change. All 24 wallets found one note apiece, withdrew independently and then found no unspent notes. The vault ended empty. At rate 5, shared submission and publication averaged 4,681,552 gas per external payment. Including all three sets of exits raised the figure to 18,785,201. The denominator stays at 16 payments. The change wallet belongs to the sender. This local run omits the optional rank check. #link(<ch-browser>)[Chapter 19] follows the browser proof and delivery protocol.
 
-#spec-card(
-  "DRGPOOL5 notes, join-split, and consolidation",
-  tag: "DRGPN5\\x01 · DRGNF5\\x01 · DRGJS5/BIND/v1",
-  purpose: [Single-block multi-asset shielded notes; `2×2` transfers with relayer-safe fees; `8->1` dust consolidation; lossless `Cell` bridging.],
-  inputs: [Input notes with depth-12 4-ary paths (or dummies), `sk_spend` or a guardian witness, relayer route, fee, and withdrawal amount.],
-  outputs: [Nullifiers `nf0, nf1` (or `nf0..nf7`), output commitments, `94 B` relayer binding, two PoI link commitments, optional `P5CELL` port.],
-  law: [`135 B` and `111 B` single-block preimages; `nf0 != nf1` and 28-pair active distinctness; per-asset conservation across `Pool5CellValuePort`; `AssetBridge` injective in both directions.],
-  refusals: [Non-zero `app_tag` in standard circuits, duplicate active nullifier, unknown root, rewritten relayer route, aliased asset mapping, `+1` change inflation.],
-  proof: [PanZk/Bushel/Pool5CellBridge.lean · dreggference-wire/src/{pool5,pool5_joinsplit}.rs · panzk-zkvm/src/pool5_cell_port.rs],
-)
+== Checking spends across two trees
 
-== Two trees and one nullifier set
+The Devnet daemon mirrors Solana's Pool5 tree and keeps a second tree of outputs settled on the Layerless Spine. `DirectL1` uses opcode 103 and accepts only Pool5 roots. A Spine JoinSplit can select either history. Both real inputs must open against the selected root. If a root belongs to both eligible histories, the request has to name the tree.
 
-DreggOS settles shielded value in two places. The `Pool5State` program on Solana is the L1 home: it holds the 4-ary note tree and stores each spent nullifier as a program-derived account, `pool5_nullifier_pda(program_id, pool_id, nf)`. The *Layerless Spine* is the high-throughput home: settlement objects batch into a `SpineBlock` of `64` lanes (the last is a seal lane), committed into a depth-32 nullifier tree and confirmed on chain by an `ASSERT_SPINE_TIP` transaction. Dark CoW fills, fiat escrows, and most join-splits settle on the spine.
+#example-box("Eleven held, eight wanted")[
+  A wallet holds six units on Pool5 and five on the Spine. A request for eight fails even with zero fee. Neither tree supplies eight units under a single root. Likewise three notes of three under one root exceed the two-input limit for a payment of eight. A wallet can offer a plan using earlier transfers or consolidation where supported. After each step it must rescan the tree that actually received the outputs.
+]
 
-The settlement daemon mirrors both trees. `LeafTree::Pool5L1` tracks the on-chain `Pool5State`, and `SpineLeafMirror` holds every note created off `DRGPOOL5`, with its own leaf indices, root history, and clean association set. A join-split may take inputs from either tree. Its route is either `LayerlessSpine`, which accepts both, or `DirectL1` (opcode `103`), which accepts only L1 inputs because the L1 program knows only its own roots.
-
-The obvious way to run two settlement layers is to give each its own nullifier set. That design has a double spend in it. Alice proves a join-split against an L1 root and settles it on the spine: the spine records `nf`, and the L1 program, which never saw the transaction, still considers the note unspent. Alice then submits a second proof spending the same note directly on L1, and the L1 program accepts it. The reverse order works too. A note spent on L1 looks unspent to a spine that only checks its own set.
-
-The fix is to make every check consult the union of both sets, and to make the one set the daemon cannot see directly—the on-chain PDAs—an explicit probe. @fig-dual-tree traces the path.
+The daemon rejects duplicate nullifiers and those already in its local spent records. For a spend of Pool5 inputs on the Spine it also probes each on-chain nullifier account. The serving configuration enables this probe. A positive result returns HTTP 409 and an RPC error returns 502. Tests that disable the probe exercise only the local checks.
 
 #figure(
   kind: image,
@@ -134,67 +142,44 @@ The fix is to make every check consult the union of both sets, and to make the o
     node((2, 1), fill: rgb("#f6f2fa"), inset: 5.5pt, corner-radius: 4pt, width: 124pt)[
       #set par(justify: false, leading: 0.42em)
       *(d) On-chain probe*\
-      #text(size: 7.0pt)[#dm("pool5_nullifier_pda") exists?\ yes $->$ 409; RPC error $->$ 502]
+      #text(size: 7.0pt)[#dm("pool5_nullifier_pda") exists?\ yes $->$ 409, RPC error $->$ 502]
     ],
-    node((1, 1), fill: rgb("#f3faf4"), inset: 5.5pt, corner-radius: 4pt, width: 118pt)[
+    node((0, 1), fill: rgb("#f3faf4"), inset: 5.5pt, corner-radius: 4pt, width: 118pt)[
       #set par(justify: false, leading: 0.42em)
-      *Record nullifiers*\
-      #text(size: 7.0pt)[L1 inputs on spine: mark\ cross-layer spent; otherwise\ mark spent]
+      *Update mirror*\
+      #text(size: 7.0pt)[append discovery pair\ record both spends\ save local ledger]
     ],
-    node((0, 1), fill: rgb("#f3f7ee"), inset: 5.5pt, corner-radius: 4pt, width: 112pt)[
+    node((1, 1), fill: rgb("#f3f7ee"), inset: 5.5pt, corner-radius: 4pt, width: 112pt)[
       #set par(justify: false, leading: 0.42em)
       *Two #dm("SpineBlock") lanes*\
-      #text(size: 7.0pt)[lane 0: #dm("nf0"), post-state\ lane 1: #dm("nf1"), tagged digest]
+      #text(size: 7.0pt)[lane 0 · #dm("nf0"), post-state\ lane 1 · #dm("nf1"), tagged digest]
     ],
     edge((0, 0), (1, 0), "->"),
     edge((1, 0), (2, 0), "->"),
     edge((2, 0), (2, 1), "->", label-side: left, label: text(size: 6.8pt)[L1 in,\ spine out]),
     edge((2, 1), (1, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[absent]),
-    edge((1, 1), (0, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[settle]),
+    edge((1, 1), (0, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: right, label: text(size: 6.8pt, fill: rgb("#2f6b3c"))[confirmed]),
   ),
-  caption: [Cross-layer nullifier discipline in the settlement daemon. A note proved against an L1 root but settled on the Layerless Spine is checked against both nullifier sets and against the on-chain `Pool5State` PDA before its two nullifiers are written into a `SpineBlock`.],
+  caption: [The daemon processing Pool5 inputs on the Spine. After the assertion transaction confirms, the daemon records the spends and outputs. The two records remain separate from the on-chain Pool5 accounts.],
 ) <fig-dual-tree>
 
-Concretely, `verify_joinsplit_request` first checks tree depth, the minimum security tier, the exact expected leaf index of the output tree, and `poolScope`. `joinsplit_input_tree` then picks the tree whose root history contains `pool_root`; if a root appears in both histories, the caller must declare which one it means rather than letting the daemon guess. `check_inputs_unspent` runs the four checks in @fig-dual-tree. The probe in check (d) fails closed. If the Solana RPC endpoint errors or times out, the request is refused with a 502 instead of being treated as "no account found", because an attacker who can make the RPC flaky must not thereby gain a double spend.
-
-On settlement, a join-split occupies two `SpineObject` lanes. Lane 0 carries the verifying-key digest, `nf0`, and $"post_state" = "keccak"("DRGPOOL5/SPINE-JS/v1" || "cm_out0" || "cm_out1" || "memo_hash")$. Lane 1 carries `nf1` and a second digest tagged `"DRGPOOL5/SPINE-JS-NF1/v1"` over `post_state`, `nf0`, and `nf1`, so the two lanes cannot be separated and replayed into different blocks. The spine vault's own nullifier tree refuses any nullifier it has already seen.
-
-#pseudocode("Cross-layer unspent check and recording (dreggfi settlement daemon)")[
-  fn check\_inputs\_unspent(req, tree, route):\
-  #h(1.2em);require req.nf0 != req.nf1\
-  #h(1.2em);for nf in [req.nf0, req.nf1]:\
-  #h(2.4em);if nf in ledger.cross\_layer\_spent\_l1\_nullifiers: return 409\
-  #h(2.4em);if nf in ledger.spent\_nullifiers: return 409\
-  #h(2.4em);if tree == Pool5L1 and route != DirectL1 and probing\_enabled:\
-  #h(3.6em);match rpc.get\_account(pool5\_nullifier\_pda(program\_id, pool\_id, nf)):\
-  #h(4.8em);Ok(Some(\_)) => return 409   \/\/ already spent on L1\
-  #h(4.8em);Err(\_)      => return 502   \/\/ fail closed\
-  #h(4.8em);Ok(None)     => continue\
-\
-  fn apply\_joinsplit\_outputs(req, tree, route):\
-  #h(1.2em);if tree == Pool5L1 and route == LayerlessSpine:\
-  #h(2.4em);mark\_cross\_layer\_l1\_spent(req.nf0, req.nf1)  \/\/ L1 must refuse later\
-  #h(1.2em);else: mark\_nullifier\_spent(req.nf0, req.nf1)\
-  #h(1.2em);append cm\_out0, cm\_out1 to SpineLeafMirror
-]
-
-Persistence follows the same discipline. The ledger stores `cross_layer_spent_l1_nullifiers` and, once an `ASSERT_SPINE_TIP` confirms on chain, the confirmed spine nullifiers (`spine_nft_nullifiers_hex`), which are replayed at startup. Startup also checks that every cross-layer nullifier appears in the general spent set and refuses to boot on a "corrupt ledger" if not. A daemon that lost half its state would otherwise come back up willing to accept exactly the spends it had already settled.
+The first lane commits to the outputs and memo hash alongside the first nullifier. The second binds that digest and both nullifiers. On confirmation the daemon saves the spends and output discovery pair. On restart it replays the nullifiers and checks that every cross-layer entry appears in the general spent set.
 
 #counterexample-box(
-  "Spend on the spine, then spend again on L1",
-  [Two independent nullifier sets accept the same note twice: once through the spine, which records `nf` only in its own set, and once directly on `Pool5State`, which never saw the spine spend. The daemon closes the first order by recording spine-settled L1 nullifiers in `cross_layer_spent_l1_nullifiers` and refusing later `DirectL1` spends of them, and closes the reverse order by probing `pool5_nullifier_pda` before settling an L1-rooted note on the spine.],
-  src: "dreggference-node/src/bin/dreggfi-devnetd.rs",
+  "Two writers with different records",
+  [Let Alice settle a Pool5 input on the Spine. Imagine that she now presents a second spend directly to an independent Pool5 consumer. Which account would tell that consumer about the first spend? The daemon's ledger lives outside Pool5. A probe in the other direction can observe a prior spend on Solana, yet it acquires no lock against a later one. A system allowing both writers needs a common authority for spending or an exclusive handoff between them.],
+  src: "dreggfi-devnetd.rs · check_inputs_unspent · apply_joinsplit_outputs",
 )
 
-== Proof of innocence without a waiting room
+The Spine has a further interval between asserting a tip and finalizing it. The daemon tries an earlier finalization when it asserts again. A quiet market needs someone to act after the deadline and deal with open challenges. Claiming an outbox payment adds a proof and a funded submitter. #link(<ch-operations>)[Chapter 22] follows those obligations across restarts.
 
-Shielded pools attract a familiar compliance demand: show that your funds did not come from a sanctioned deposit. Two naive answers are both bad. A *withdrawal delay* (hold every deposit for days so that bad ones can be flagged first) costs every honest user time and turns the deposit-to-withdrawal interval into a timing fingerprint. *Revealing the source deposit* to a screening service satisfies the check but destroys the privacy the pool exists to provide.
+=== What a proof of innocence establishes
 
-DreggOS uses an association-set proof. A curator publishes two trees: a *clean* association set of deposits it vouches for, with leaves $"TS256"("DRGPOI/CLN/v1" || "idx" || "cm")$, and a *bad-gap* tree over the sorted indices of flagged deposits, with one leaf $"TS256"("DRGPOI/GAP/v1" || "lo" || "hi")$ per gap between consecutive bad indices. A user proves both `CleanInclusion` (their deposit is in the clean set) and `BadGapExclusion` (their deposit index lies between the endpoints of some gap, never on one). The settlement daemon requires mode `Both`, one proof per input, at the `Qrom128` profile.
+A proof of innocence (PoI) uses a curator's clean set and the gaps between sorted flagged indices. The first commits to pairs of deposit index and commitment under `DRGPOI/CLN/v1`. The second uses `DRGPOI/GAP/v1` for its endpoints. The daemon's `verify_joinsplit_request` requires two `Qrom128` association proofs in mode `Both`, one per input slot, against the current roots of the selected tree.
 
-The proof must talk about the *same* deposit the join-split spends without revealing it. Each non-dummy join-split input therefore exports a `134 B` salted bus commitment
-$ "TS256"("DRGLINK/BUS/v1" || "schema"_8 || "note_cm"_32 || "deposit_leaf_idx"_8 || "poolScope"_32 || "dummy"_8 || "salt"_32), $
-with `schema = POOL5_POI_BUS_SCHEMA_V1 = 0x504F_4935_0000_0001` (`"POI5"` then `1`). The association circuit recomputes the same commitment from its own witness, so the two proofs are welded across `DRGLINK/BUS/v1` (Chapter 6) while the verifier sees only the `poi_link_commit` words.
+To prevent a prover from screening one note and spending another, both proofs for an input compute a common digest. Its 134-byte preimage includes the 14-byte tag, the eight-byte schema `0x504F493500000001` and a fresh salt.
+$ H("DRGLINK/BUS/v1" || "schema"_8 || "cm"_32 || "idx"_8 || "scope"_32 || "dummy"_8 || "salt"_32). $
+The daemon compares the 32-byte result to the corresponding JoinSplit link. The dummy flag binds the zero-value exception across both statements.
 
 #example-box("A gap-exclusion witness for deposit 23")[
   The circuit compares the shifted index $"idx" + 1$, so that a sentinel `lo = 0` can bound a gap that starts below deposit 0. Suppose the flagged deposits are indices `16` and `39`. Their shifted values `17` and `40`, together with sentinels `0` and $2^(64) - 1$, give gap leaves `(0, 17)`, `(17, 40)`, and `(40, 2^64 - 1)`.
@@ -202,69 +187,113 @@ with `schema = POOL5_POI_BUS_SCHEMA_V1 = 0x504F_4935_0000_0001` (`"POI5"` then `
   Alice's deposit is at index `23`. She opens the gap leaf `(17, 40)` against the published gap root and the circuit checks $17 < 24 < 40$. She separately opens the clean leaf for `(23, cm)` against the clean root. Neither opening reveals `23` to the verifier. A user whose deposit was index `16` would need a gap with $"lo" < 17 < "hi"$, and no gap in the tree satisfies that, since `17` is itself an endpoint.
 ]
 
-The association circuit (`pool5AssociationProofCircuit`) is `9,297` words at depth 12 (formula $1 thin 017 + 690 d$) with `18` public words. It runs on the `MicroVoleith` prover (Half-Tree `TurboSHAKE128` GGM tree with `GF(2^320)` QuickSilver checks; #link(<appB-qrom-vole>)[Appendix B.4]) at the `Qrom128` profile: $tau = 32$, depth 8, $n_Delta = 256$, a grinding weight of 10, `265` round-by-round bits, 384-bit digests, and a QROM bound of at least `128.6` bits. The design map records `1.88 ms` per `Qrom128` proof natively and `610 ms` warm for the two PoI proofs of one join-split in browser WebAssembly with `+simd128` (a `2.16x` speedup over scalar WASM). Since the proof is generated at spend time, it adds no waiting period.
+At depth 12 the association circuit uses 9,297 witness words and 18 public words. This check adds no fixed holding period. Its conclusion is relative to the curator's lists at the checked roots. A later change to a list can require a new proof. The choice of curator, completeness of screening and treatment of earlier transfers remain policy questions.
 
-== Zero-capital flash fills
+== Three ways to arrange an exchange <sec-exchange>
 
-A maker wants to sell `sell_mint` for `buy_mint` privately. A solver who sees a profitable route through an AMM would happily fill the order, but the naive protocol asks the solver to deliver `buy_mint` first and receive `sell_mint` afterward, which requires holding inventory of every asset it might route. Splitting settlement across two transactions removes the inventory requirement but creates a free option: the solver takes the maker's tokens in transaction one and decides whether to complete transaction two after watching the market.
+A bilateral quote gives two owners a precise pair of payments to approve. In a rolling order the maker sets limits and a solver chooses how much to trade. A batch auction has to choose among competing orders. These protocols differ in what the user commits to before going offline.
 
-`CoReceipt` notes resolve this with an atomic sandwich inside one transaction. The note's `280 B` terms record `sell_mint`, `buy_mint`, `total_sell`, a Dutch-auction floor that decays from `start_min_buy` to `end_min_buy` between `auction_start_slot` and `auction_end_slot`, an `expiry_slot`, a `min_lot`, the maker's `receive_precommit` and `owner_root`, an optional `predicate_vk_digest` and `linked_context_digest`, and a nonce. The floor for a fill of `sold` units at slot `now` is
-$ "floor"("now") = "start" - floor(("start" - "end") dot ("now" - t_0) / (t_1 - t_0)), quad "min_buy" = ceil("sold" dot "floor"("now") / "total_sell"), $
-clamped to `start` before $t_0$ and to `end` after $t_1$, and undefined after `expiry_slot`. A fill must take everything remaining or at least `min_lot`, so a griefer cannot shred an order into dust.
+=== A quote that can outlive its maker
 
-`FLASH_BEGIN_CORECEIPT_FILL` (opcode `99`) verifies the fill proof, burns the note's nullifier, creates a `304 B` `FlashFillLock` account (discriminator `"DRGFLSH1"`, address derived from `pool_id` and the nullifier), and pays `sold` units of `sell_mint` out of the pool vault to the solver. Before paying, it reads Solana's instructions sysvar and scans the *later* instructions of the same transaction for this program's opcode `100` naming the same solver as signer and the same writable pool and lock accounts. If none exists, BEGIN fails with `MissingAtomicSettleInstruction`. Between the two, the solver can route through any DEX or AMM. `FLASH_SETTLE_CORECEIPT_FILL` (opcode `100`) then requires `buy_delivered >= min_buy_required`, mints a `BuyProceedsNote` for the full `buy_delivered` to the maker's `receive_precommit` (so all price improvement goes to the maker), mints a `RemainderCoReceiptNote` for `rem_sell - sold` if the fill was partial, and closes the lock. The lock exists only within one transaction, so it leaves no permanent rent behind.
+In the signed LiteSVM exercise `independent_rfq_d12`, Alice deposits 125 units of one Token-2022 asset and Bob deposits 300 of another. They agree to exchange 100 for 250. Each supplies a fresh invoice containing the incoming standard note and an order nullifier. The wallets bind both invoices, pool scope and inclusive deadline into a quote. Each owner approves a complete local review including that owner's real input and change, saves an encrypted backup and releases a separate JoinSplit proof.
 
-#example-box("A Dutch-floor partial fill at slot 1,060")[
-  Maria posts a `CoReceipt` selling `total_sell = 10,000` units of asset S. Her floor decays from `start_min_buy = 5,000` to `end_min_buy = 4,000` units of asset B between slots `1,000` and `1,100`, expiring at slot `1,200`, with `min_lot = 1,000`.
+The sponsor can stage the two proofs independently. Opcode 115 checks the pair against one pre-state, consumes both verified receipts, marks four nullifiers and appends four commitments atomically. Using the winning backup, an authenticated append position and the tree, Alice later withdraws 250 and 25 change. Bob withdraws 100 and 50 change. Both vault liabilities fall to zero.
 
-  At slot `1,060` a solver fills `sold = 2,500`. The full-order floor is $5 thin 000 - floor((1 thin 000 dot 60) / 100) = 4 thin 400$, so $"min_buy" = ceil((2 thin 500 dot 4 thin 400) / (10 thin 000)) = 1 thin 100$. The solver's transaction borrows `2,500` S from the vault in instruction 99, swaps it through an AMM for `1,163` B, and settles in instruction 100. Maria receives a `BuyProceedsNote` for all `1,163` B (`63` above her floor) and a `RemainderCoReceiptNote` for `7,500` S that carries the same terms. Had the AMM returned only `1,090` B, instruction 100 would fail and the whole transaction, including the borrow, would revert.
+Each issuer derives its order nullifier from the dummy slot. Revising the real funding leaves that order nullifier fixed. In a second run 208 deposits evicted the earlier root. Public prefix evidence restored the older proof's eligibility. After Alice's first revision traded with Bob's second, the other pairing failed even though both of its real inputs remained unused. Releasing a revised proof leaves earlier compatible revisions eligible until consumption or expiry. Staging alone reserves neither asset.
+
+=== Rolling orders and atomic flash fills
+
+A solver filling a `CoReceipt` can borrow the asset for sale from the pool and trade it for the asset owed. A 280-byte terms record binds the mints, quantity, floor schedule, expiry, minimum lot, receiving commitment, owner, optional predicate and context digests, and nonce. The application tag is their Keccak-256 digest under `DRGCOREC/v1`. For a declining floor over a positive interval $[t_0,t_1]$ with endpoints $a$ and $b$, the minimum delivery for selling $q$ of the original quantity $Q$ is
+
+$ F(t) = a - floor(((a-b)(t-t_0))/(t_1-t_0)), quad m(q,t) = ceil((q F(t))/Q). $
+
+The schedule uses the endpoint values outside that interval and the starting value for a zero-length interval. Rounding the partial price up protects the maker when a solver splits the sale. Each fill must take the entire remainder or meet `min_lot`.
+
+#example-box("A partial fill at slot 1,060")[
+  Maria offers 10,000 S for B. Her floor falls from 5,000 to 4,000 B between slots 1,000 and 1,100. The minimum lot is 1,000 S and expiry is slot 1,200. At slot 1,060 the full-order floor is 4,400 B. For 2,500 S the solver must deliver at least 1,100 B.
+
+  Suppose the solver commits to 1,163 B. The program credits Maria the committed 1,163 and creates a remainder for 7,500 S under the same terms. Even 1,150 would fail settlement for this proof, despite exceeding the floor. The exact delivery is part of the statement. The proof makes no claim about how much the solver obtained elsewhere.
 ]
+
+Instruction 99 checks the proof and scans the later instructions in the transaction for a matching settle instruction with the right solver, pool and lock. It consumes the input, creates a temporary 304-byte lock and transfers the sale quantity to the solver. Instruction 100 collects the committed buy amount, appends the blinded proceeds and any remainder and closes the lock. A failed settle rolls back the whole transaction. The solver still needs a viable route, fees and temporary rent. Before or at expiry the owner can compete by cancelling. After expiry the owner can reclaim. Opcode 101 uses the same nullifier as a fill of that note.
 
 #figure(
   kind: image,
   supplement: [Figure],
   sequence-ladder(
     (
-      ("Maker Lair", "CoReceipt note", rgb("#eef4fa")),
-      ("Dark CoW", "batch netter", rgb("#f6f2fa")),
-      ("Solver", "no inventory", rgb("#fdf8f2")),
-      ("Pool5 / DEX", "Solana vault", rgb("#f3f7ee")),
+      ("Maker", "funded order", rgb("#eef4fa")),
+      ("Solver", "one transaction", rgb("#f6f2fa")),
+      ("Pool5", "asset vaults", rgb("#fdf8f2")),
+      ("AMM", "example venue", rgb("#f3f7ee")),
     ),
     (
-      ("msg", 0, 1, "1. CoReceipt (DRGCOREC/v1)", "terms + Dutch min_buy curve"),
-      ("msg", 1, 2, "2. Netted batch + residual", "uniform price, surplus to makers"),
-      ("msg", 2, 3, "3. FLASH_BEGIN (ix 99)", "verify proof; burn nf; open DRGFLSH1"),
-      ("note", 3, "same tx: AMM swap"),
-      ("msg", 2, 3, "4. FLASH_SETTLE (ix 100)", "buy_delivered >= min_buy; close lock"),
-      ("msg", 3, 0, "5. BuyProceeds + Remainder", "all price improvement to maker"),
+      ("msg", 0, 1, "1. Offer a partial fill", "terms and opening for the solver"),
+      ("msg", 1, 2, "2. Begin · opcode 99", "bind 1,163 B and open lock"),
+      ("msg", 2, 1, "3. Release 2,500 S", "settle instruction must follow"),
+      ("msg", 1, 3, "4. Trade S for B", "solver chooses the route"),
+      ("msg", 1, 2, "5. Settle · opcode 100", "collect 1,163 B and close lock"),
+      ("msg", 2, 0, "6. Append maker commitments", "1,163 B proceeds and 7,500 S remainder"),
     ),
     col-spacing: 3.9,
     row-step: 0.94,
   ),
-  caption: [Atomic flash fill of a rolling `CoReceipt`. Opcode 99 refuses to run unless a matching opcode 100 appears later in the same transaction, so the solver's borrow of `sell_mint` and its delivery of `buy_mint` succeed or revert together.],
+  caption: [A possible route for Maria's order. The maker can leave before the solver submits. The wallet also needs the openings and positions of the resulting notes.],
 ) <fig-flash-coreceipt-cow>
 
-=== Funded fiat escrow
+=== When the condition is an external payment
 
-The same note shape backs fiat on-ramps. A seller locks shielded tokens into a `CoReceipt` that releases when a committee of `pqtlsn` notaries attests, over post-quantum TLS, that a bank transfer with the expected status, recipient IBAN hash, minimum amount, and timestamp window really happened. The settlement daemon's `/v1/fiat/escrow` endpoint registers such escrows. It refuses any caller-supplied committee outright: if the seller could name the notaries, they could name themselves. The committee is the daemon's pinned $(2, 3)$ `PqTlsnCommittee`.
+The daemon's `/v1/fiat/escrow` handler checks a funding JoinSplit whose first output matches the recomputed initial order commitment. It permits no public outflow and records both outputs in its Spine mirror. It also pins a committee digest. The configured committee decides which endorsements count. The development default uses two of three seats whose keys the daemon can create locally. That setup places all three keys under one operator.
 
-The endpoint also requires a `funding_joinsplit`. Its first output must equal the escrow's initial `CoReceipt` commitment, recomputed from the terms, fill secret, and escrow salt, and the funding must be fully shielded (no public withdrawal, no fee, no recipient). The join-split goes through the full verification path of the previous sections on the `LayerlessSpine` route, including the mandatory `Qrom128` Proof-of-Innocence. An escrow therefore cannot be funded from a flagged deposit, and cannot be funded by a note that has already been spent on either layer. Registration records both outputs in `SpineLeafMirror` and stores the committee digest; notary attestations are verified later, when the buyer claims through the `PqTlsnFiatCoReceipt` route.
+The claim path checks the endorsed statement against parameters including server, time window, expected payment status, recipient IBAN hash and minimum amount. The claimant cannot appoint a new committee. A successful claim establishes acceptance under that configuration. The bank's handling of the payment and the independence of the endorsers require separate evidence.
 
-== Dark CoW batch auctions over $"GR"(2^(128), 5)$
+== How a batch auction pays two strangers <sec-batch-auction>
 
-A continuous public order book leaks every order the moment it is posted, and the ordering of transactions within a block becomes something searchers pay to control. A *frequent batch auction* collects orders for a short window and clears them all at one uniform price, which removes the value of being first. A batch auction with public orders still leaks intent. DreggOS keeps orders encrypted under threshold RLWE and computes the clearing on ciphertexts, decrypting only aggregates. Matched opposite orders ("coincidences of wants", hence *CoW*) net against each other, and only the residual touches an AMM.
+The Dark CoW frequent batch auction gathers buyers and sellers into a single book. Orders whose limits permit trade can match each other directly, a coincidence of wants. Even a small batch needs explicit rules for the price, the allocation at a marginal limit and the fate of unused reserves.
 
-The arithmetic must be exact integer arithmetic, because these are token amounts. Native 128-bit machine words suggest working in $ZZ_(2^(128))$, which also makes RLWE cheap. Threshold decryption, however, needs Shamir reconstruction, and Lagrange coefficients divide by differences of evaluation points. In $ZZ_(2^(128))$ the even numbers have no inverses: with points `1` and `3`, the difference `2` is not invertible (`even_diff_no_inverse_mod_pow2`), so reconstruction fails for any committee larger than two.
+=== Two ticks with different jobs
 
-The fix is to take evaluation points from the Galois ring $"GR"(2^(128), 5) = ZZ_(2^(128))[Y] slash (Y^5 + Y^2 + 1)$ (#link(<appC-galois-rings>)[Appendix C.6]). An element of this ring is a unit exactly when its reduction modulo 2 is non-zero in $"GF"(32) = FF_2[Y] slash (Y^5 + Y^2 + 1)$. Choosing 31 points whose reductions are the 31 distinct non-zero elements of $"GF"(32)$ makes every pairwise difference reduce to a non-zero element, hence a unit (`gr128_all_31_points_pairwise_diffs_invertible`), and Shamir reconstruction becomes exact for committees of up to 31 parties (`shamir_gr128_reconstruct_exact`). Inverses are computed by Hensel lifting: start from an inverse modulo 2 and apply $u <- u(2 - a u)$, which doubles the number of correct bits each step, so seven steps take $2^1$ to $2^(128)$.
+At each tick $t$, let $S(t)$ be the supply with ask at most $t$ and $D(t)$ the demand with bid at least $t$. Executable volume is $min(S(t),D(t))$. For positive volume the Rust `scan_histogram` chooses the first tick attaining the maximum. That is the *price* used to move quote currency. For the *dual* it chooses the first tick where supply covers the demand strictly above the tick. These choices can differ.
 
-#example-box([Hensel lifting the inverse of 3 to modulus $2^8$])[
-  Start with $u_0 = 1$, since $3 dot 1 equiv 1 mod 2$. One step gives $u_1 = 1 dot (2 - 3) = -1 equiv 3 mod 4$, and indeed $3 dot 3 = 9 equiv 1 mod 4$. The next gives $u_2 = 3 dot (2 - 9) = -21 equiv 11 mod 16$, and $3 dot 11 = 33 equiv 1 mod 16$. The third gives $u_3 = 11 dot (2 - 33) = -341 equiv 171 mod 256$, and $3 dot 171 = 513 = 2 dot 256 + 1$. Three steps reach $2^8$; four more reach $2^(128)$. In the Galois ring the same iteration runs with $a$ and $u$ as degree-4 polynomials in $Y$.
+#example-box("Why the price is 2 and the dual is 5")[
+  A lot contains 10 goods. At tick $t$ it costs $100 + 5t$ quote. The seller offers one lot at tick 2. The buyer bids for two at tick 5 and reserves $2(100 + 5 dot 5) = 250$. Ticks 2 through 5 all allow one trade. The first is 2, so one lot costs 110.
+
+  At ticks 2 through 4, supply is one and demand strictly above the tick is two. At 5 that demand falls to zero. The dual is therefore 5. The seller is strictly inside the winning side of the dual and fills completely. The buyer sits at the margin and receives one of the two requested lots. The buyer gets 10 goods and 140 quote back. The seller gets 110 quote.
 ]
 
-=== Bit-gated step curves and certified clearing
+The certificate checks quantity limits, equal volume on each side and each participant's price limit. Relative to the dual, strictly winning orders fill completely and strictly losing orders receive zero. At the margin, earlier slots on the same side have priority. The verifier recomputes both ticks, the realized surplus, its dual upper bound and the salted book and fill commitments. A proof of optimal surplus alone can allow several dual values. In the teaching book in `dsig-v2/docs`, both 35 and 38 certify a surplus of 298. Only 35 satisfies the certificate's first-crossing rule.
 
-Each order is submitted as a step curve over $M$ price buckets: $v_(i,k) = b_(i,k) dot "amt"_i$ with bits $b_(i,k) in {0, 1}$. A naive encoding lets the curve take any shape, and a non-monotone curve ("sell at price 3, not at 4, sell again at 5") lets a trader push the aggregate curve around to move the clearing price without real willingness to trade. The circuit requires $b_k and not b_(k+1) = 0$ for a sell curve, so once an order is willing to sell at some price it stays willing at every higher price, along with $"amt" <= "bal" <= B_"max"$ and $M dot B_"max" < 2^(48)$. Under those constraints the aggregate is monotone and cannot wrap around (`monotone_step_curve_no_spoof`, mirrored for buy curves by `monotone_buy_curve_no_spoof`). The $2^(48)$ bound matches the plaintext space left by the RLWE scaling factor $Delta = 2^(80)$ inside $ZZ_(2^(128))$.
+The funded example runs `clear_ext5_fba` in `dsig-dark-coord`. It simulates three custodians in one process, using replicated shares over a 61-bit prime field and authentication in a degree-five extension. Admission, the 64-tick histogram scan and allocation operate on shares. The successful certificate discloses the *entire book*, including unfilled orders. Encrypted delivery to the resulting wallets protects a different part of the exchange. This experiment gives the host all three views and assumes agreement on message order.
+
+=== From a certificate to a backed note
+
+The book root binds the orders. To turn an allocation into spendable value, the host must also tie each slot to its owner, locked assets, deadline and discovery key. The SDK test `funded_pool5.rs` starts with two ordinary deposits in a local depth-12 Pool5 ledger. Each owner proves a spend into a reservation. The binding covers the scoped asset pair, batch, slot, order, market terms, reservation key, owner, directory, amounts and expiry. Changing the second expiry leaves *both* debits unapplied. Replacing a delivery key while retaining the same spending owner also fails.
+
+#manual-table((0.56fr, 2fr, 2fr),
+  [*Slot*], [*If clearing wins*], [*If the book disappears*],
+  [6], [Move 10 goods and 250 quote into reservations. Consume four nullifiers including the dummies.], [Start from the same deposits, debit proofs and refund openings.],
+  [7], [Settle one lot. Publish an encrypted goods and quote pair for each party, including a zero goods note for the seller.], [An early refund fails and appends nothing.],
+  [8], [Both refund attempts fail because both reservations have been consumed.], [Clearing has expired. Each owner independently recovers the original reserve.],
+  [Exit], [Buyer withdraws 10 goods and 140 quote. Seller reopens after buyer departure and withdraws 110 quote.], [Buyer withdraws 250 quote. Seller independently withdraws 10 goods.],
+)
+
+Each branch ends with zero liabilities in both assets. Replaying a withdrawal fails. The `Standard128` control used 1,158,520 proof bytes for the two debits, rising to 2,888,880 through the three withdrawals on the clearing branch. At 4,096 payload bytes per packet with separate uploads that is at least 708 packets. This counts native serialized proofs. A signed execution would also pay for framing, verification and state changes.
+
+How little can the wallet keep for the timeout branch? The refund opening is 120 raw bytes. It holds a 32-byte reservation key, 32-byte owner, two 64-bit holdings, 64-bit expiry and independent 32-byte salt. The host retains a shared clearing digest and a live commitment for each key. Clearing can reconstruct its own opening without the refund salts. Refund can proceed without the limit, book salt, other orders or committee. Either path consumes the same live keys. The first refund prevents a later complete clear and preserves the other owner's individual right.
+
+There are two limits to the funding claim. First, admission reveals the reserved asset and amount. The local host sees the allocations and constructs the notes. A proof of private issuance would have to constrain that conversion. Second, the test uses synthetic wallet credentials, a local clock and an authoritative in-memory ledger. A durable host must couple reserve consumption, issuance and delivery availability in one decision, with capacity for refunds and backing in the actual token vaults.
+
+=== A separate algebra for encrypted curves
+
+The threshold RLWE construction studied in `GaloisRingRlweFba.lean` asks how an auction could reconstruct aggregates using power-of-two arithmetic. Working modulo $2^128$ makes wraparound convenient and interpolation delicate. With evaluation points 1 and 3, Lagrange interpolation needs the inverse of 2, which does not exist in this ring.
+
+Pass to $"GR"(2^128, 5) = ZZ_(2^128)[Y] slash (Y^5 + Y^2 + 1)$ (#link(<appC-galois-rings>)[Appendix C.6]). A ring element is a unit precisely when its image modulo 2 is nonzero in $"GF"(32)$. Choose points reducing to the 31 distinct nonzero elements of that field. Every pairwise difference is then a unit. With enough shares for the polynomial degree, Shamir reconstruction works exactly. Hensel lifting computes the necessary inverses. The update $u <- u(2-a u)$ squares the error $1-a u$ and doubles the number of correct bits at each step.
+
+#example-box([Hensel lifting the inverse of 3 to modulus $2^8$])[
+  Start with $u_0 = 1$, since $3 dot 1 equiv 1 mod 2$. One step gives $u_1 = 1 dot (2 - 3) = -1 equiv 3 mod 4$, and indeed $3 dot 3 = 9 equiv 1 mod 4$. The next gives $u_2 = 3 dot (2 - 9) = -21 equiv 11 mod 16$, and $3 dot 11 = 33 equiv 1 mod 16$. The third gives $u_3 = 11 dot (2 - 33) = -341 equiv 171 mod 256$, and $3 dot 171 = 513 = 2 dot 256 + 1$. Three steps reach $2^8$ and four more reach $2^(128)$. In the Galois ring the same iteration runs with $a$ and $u$ as polynomials of degree at most four in $Y$.
+]
+
+For $M$ traders, encode each order as a step curve $v_(i,k) = b_(i,k) a_i$ across price buckets $k$. Each $b_(i,k)$ is a bit. A seller willing at one tick must remain willing at higher ticks, so $b_(i,k) <= b_(i,k+1)$. Buyers obey the reverse inequality. With $a_i <= "balance"_i <= B_"max"$ and $M B_"max" < 2^48$, the aggregate is monotone and stays within 48 bits. The bound counts traders, since all of them might contribute in one bucket.
 
 #figure(
   kind: image,
@@ -299,7 +328,7 @@ Each order is submitted as a step curve over $M$ price buckets: $v_(i,k) = b_(i,
     }
     let xc = ox + 3 * sx
     line((xc, oy), (xc, oy + 4.55), stroke: (paint: rgb("#2f6b3c"), thickness: 0.8pt, dash: "dashed"))
-    content((xc, oy + 4.75), text(size: 7.2pt, fill: rgb("#2f6b3c"))[clearing price $nu_1$])
+    content((xc, oy + 4.75), text(size: 7.2pt, fill: rgb("#2f6b3c"))[supply overtakes demand])
     content((ox + 0.15, oy + 150 * sy + 0.25), anchor: "west", text(size: 7.0pt, fill: rgb("#1f4e78"))[buy aggregate])
     content((ox + 0.15, oy + 10 * sy + 0.25), anchor: "west", text(size: 7.0pt, fill: rgb("#7a4b1e"))[sell aggregate])
     // annotation panel outside the plot
@@ -307,38 +336,29 @@ Each order is submitted as a step curve over $M$ price buckets: $v_(i,k) = b_(i,
     content((13.1, 2.9), box(width: 4.7cm, {
       set par(justify: false, leading: 0.5em)
       set text(size: 7.0pt)
-      [*One sell order*, #dm("amt = 40"):\
+      [*One sell order*, #dm("amt = 40")\
        #dm("bits 0 0 1 1 1 1") accepted,\
        contributes #dm("0 0 40 40 40 40").\
        \
-       #dm("bits 0 1 0 1 1 1") refused:\
+       #dm("bits 0 1 0 1 1 1") refused\
        $b_1 and not b_2 = 1$ violates\
        the monotone gate.]
     }))
   }),
-  caption: [Bit-gated step curves in a Dark CoW batch. Each order contributes $b_(i,k) dot "amt"_i$ per bucket; monotone bits make both aggregates monotone, so they cross in one bucket that sets the uniform clearing price $nu_1$.],
+  caption: [Six price buckets. At bucket 2, supply of 70 meets demand of 100, allowing 70 trades. At bucket 3 supply reaches 110 while demand falls to 60. The jump past demand need not be the price of maximum volume.],
 ) <fig-step-curves>
 
-Two further certificates bind the solver. The first is per-order complementary slackness: at the uniform price $nu_1$, every in-the-money order fills completely and every out-of-the-money order fills zero. Without it, a solver could short-fill a winning order at the clearing price and keep the difference; with it, the users' total surplus equals the order book's conjugate value and no alternative fill gives any bucket more (`per_order_complementary_slackness_prevents_surplus_theft`).
+A broader optimization model admits constant-product liquidity pools. For a pool with reserves $R_1,R_2$, fee factors $n,d$ and positive dual prices $nu_1,nu_2$, an integer witness satisfying $n s^2 <= d nu_1 nu_2 R_1 R_2$ can bound a square-root term from below. Because the root is subtracted, this gives an upper bound on the corresponding dual contribution. The proof also checks the trade direction and fee conditions.
 
-The second is global optimality across the order book and $P$ constant-product AMM pools. The exact dual of a constant-product pool at prices $(nu_1, nu_2)$ contains the irrational term $2 sqrt(nu_1 nu_2 R_1 R_2)$, and a floating-point square root inside a proof is both non-deterministic across platforms and unsound. The solver instead supplies, per pool, an integer $s$ with $n_"fee" s^2 <= d_"fee" nu_1 nu_2 R_1 R_2$, a check in integers only that forces $s$ to be at most the true root, so $n nu_2 R_2 + d nu_1 R_1 - 2 n s$ is an upper bound on the exact dual term (`farkas_sqrt_floor_upper_bounds_exact_root`). Adding the order book's conjugate $sum_k (p_k - nu_1)^+ "buyCap"_k + sum_k (nu_1 - p_k)^+ "sellCap"_k$ gives a scaled dual upper bound. Weak duality then says that no feasible allocation beats it, and if the bound exceeds the solver's achieved utility $U^*$ by at most $epsilon$, no competing allocation beats $U^*$ by more than $epsilon$ (`farkas_cert_global_gap_sound`).
+After scaling by a common positive denominator $D$, let $U$ be the resulting upper bound and $u$ the utility of a feasible candidate. If $U-D u <= D epsilon$, every feasible competitor improves on $u$ by at most $epsilon$. This is the implication in `farkas_cert_global_gap_sound`. The two-order experiment above uses the discrete certificate and no AMM. A reader can check both its 110-unit consideration and its three-tick surplus using integers alone.
 
-#spec-card(
-  "Flash CoReceipt fills and GR(2¹²⁸, 5) Dark CoW clearing",
-  tag: "DRGCOREC/v1 · DRGFLSH1 · ix 99 / 100",
-  purpose: [Rolling partial-fill shielded swaps with no solver inventory; confidential uniform-price batch clearing with certified optimality.],
-  inputs: [`CoReceipt` note and fill proof; `sold`, slot, route; encrypted bit-gated step curves; solver duals $(nu_1, nu_2)$ and per-pool $s$.],
-  outputs: [`BuyProceedsNote(buy_delivered)`, optional `RemainderCoReceiptNote(rem_sell - sold)`, closed `DRGFLSH1`; clearing price and duality-gap certificate.],
-  law: [Opcode 99 requires a later opcode 100 in the same transaction; `buy_delivered >= ceil(sold * floor / total_sell)`; exact $"GR"(2^(128), 5)$ Shamir for $t <= 31$; monotone aggregates; complementary slackness; integer duality gap $<= epsilon$.],
-  refusals: [Missing settle, under-delivery, `sold < min_lot` (unless filling the remainder), slot past expiry, non-monotone bits, slackness violation, `s` failing the integer square bound.],
-  proof: [Dsig/Crypto/GaloisRingRlweFba.lean · dreggference-wire/src/coreceipt_flash.rs · dreggference-program/src/coreceipt_flash.rs],
-)
+== A worker's last payment
 
-== Micropayments: one tick format, three settlement homes
+Return to the moment just after clearing, before the buyer withdraws the 140 quote units. To buy a service metered in small increments, the buyer can reserve an amount once and release cumulative vouchers. A worker can check the latest voucher before deciding whether to do more work. For that decision the worker needs the agreed price, the funded capacity and the amount already collected.
 
-Metered services—per-token inference, relay bandwidth, transclusion royalties—charge in units far smaller than any sensible transaction fee. A transaction per payment is out of the question. A signature per tick is also too heavy here: an `ML-DSA-44` signature is `2,420 B`, and a stream of thousands of ticks per minute would spend more bandwidth on authentication than on service. PayWord hash chains replace each signature with a hash preimage. The payer picks a secret seed $x_0$, iterates $x_(i+1) = H(x_i)$ up to $x_n$, and commits to the anchor $x_n$. Tick $k$ reveals $x_(n-k)$; the payee checks one hash, $H(x_(n-k)) = x_(n-k+1)$, against the previous tick, and at closeout only the latest preimage needs to go on chain.
+=== Counting ticks
 
-All three DreggOS settlement homes speak the same `108 B` off-chain tick frame, `DTIK0001` (@fig-dtik-frame). The frame names the tab and allowance it pays against, so a preimage for one channel can never be mistaken for a tick on another, and carries the tick counter so a payee can check a skipped-ahead tick with $k - k'$ hashes.
+A PayWord chain starts at a secret $x_0$ and iterates a domain-specific hash $G$ to obtain $x_n$. The payer commits to $x_n$ and reveals $x_(n-k)$ at tick $k$. A payee at tick $j < k$ hashes the new word $k-j$ times to check it against the previous word. If the payer stops, the payee retains evidence for the latest cumulative amount. If the payee has already collected through tick $j$, an incremental settlement can collect only the difference.
 
 #figure(
   kind: image,
@@ -350,43 +370,99 @@ All three DreggOS settlement homes speak the same `108 B` off-chain tick frame, 
     (1.4, [`tick`], [u32 LE], rgb("#f3f7ee"), 76),
     (3.6, [`preimage`], [$x_(n-k)$ (32 B)], rgb("#f6f2fa"), 108),
   )),
-  caption: [The `108 B` `DTIK0001` tick frame shared by `DRGTAB01` tabs, `UserVault` channels, and shielded `DRGPOOL5` PayWord notes.],
+  caption: [The 108-byte tick frame. The allowance identifies the applicable terms. Settlement can also need a Merkle segment, a note opening or a proof, depending on where the funds are held.],
 ) <fig-dtik-frame>
 
-The step function differs by home, because each picks the hash that is cheap where it is verified. On Solana, the tab and vault programs use $H(x) = "Keccak256"("DTABPW01" || "tab_id" || "chain_id" || x)$, a `104 B` preimage that costs `137 CU` per step through the `sol_keccak256` syscall (`85 + 52`). Inside a zero-knowledge circuit, the shielded home uses the `Keccak-p[1600, 12]` permutation that the proof system already accelerates: $"TS256"("DRGPW12\x01" || "chan_domain" || x)$, `72 B`. In both cases the chain is domain-separated by channel, so a payer cannot reuse one hash chain across two payees.
+The public tab hashes `DTABPW01`, tab ID, chain ID and the word with Keccak-256. The shielded PayWord path uses the 12-round hash $H$ over `DRGPW12\x01`, the channel domain and the word. Its domain commits to maximum ticks, unit price, expiry and the two owner roots. The application tag then commits to that domain and the chain anchor under `DRGPAYW/v1`. Deriving the domain first avoids a circular dependence on the anchor.
 
-=== Shielded PayWord notes
+A worker recovering from a journal must distinguish the greatest voucher accepted from the greatest voucher already collected. A compacted voucher can span several permitted settlement steps. The worker restores the settled frontier and checks the remaining chain in bounded segments. Compact storage still leaves hashing work proportional to the unclaimed distance.
 
-A shielded channel is a `DRGPOOL5` note whose type tag commits to the chain anchor and the channel terms,
-$ "app_tag" = "TS256"("DRGPAYW/v1" || "pay_root" || "chan_domain"), $
-where the channel domain hashes a `98 B` preimage,
-$ "chan_domain" = "TS256"(& "DRGPWDOM/1" || "max_ticks" || "unit_price" || "expiry_slot" \
-  & || "payee_owner_root" || "payer_refund_owner_root"). $
-`SETTLE_OR_REFUND_POOL5_PAYWORD` (opcode `102`) burns the channel note with one 26-public-word proof and mints two notes at once: `PayeeProceedsNote(k * unit_price)` and `PayerRefundNote(deposit - k * unit_price)`.
+=== Shielded settlement under opcode 102
 
-The naive settlement circuit accepts any valid preimage from anyone. Since the payer generated the chain, the payer knows *every* preimage, including $x_(n-1)$. After consuming `10,000` ticks, the payer could race the payee to settlement with $k = 1$ and refund themselves almost everything. The circuit therefore splits settlement into two modes. Mode `0` (tick claim, $k > 0$) must be authenticated by `payee_owner_root`, so only the payee can choose which $k$ to settle. Mode `1` (refund, $k = 0$) is authenticated by `payer_refund_owner_root` and is valid only once the current slot reaches `expiry_slot`. Conservation `paid + refund == deposit` holds in both.
+The payer generated the chain and knows every preimage. If knowledge of any valid word sufficed to settle, the payer could choose tick one after receiving five ticks of work. The 26-public-word settlement proof therefore requires the payee's owner authorization for any positive claim, mode 0. The payer's refund authorization selects tick zero, mode 1, which the host permits starting at expiry. Both derive the same channel nullifier. A positive claim remains eligible at expiry, so the first successful close wins.
 
-=== Public tabs and the operator bond
+The default proof supports up to 16 ticks. For unit price $p$, capacity $n$ and claimed tick $k$, the payee receives $k p$ and the buyer recovers $(n-k)p$. The proof uses a zero commitment for an absent output. Only positive notes are appended. A buyer with the original channel opening can try each admissible tick to reconstruct a positive refund against an authenticated commitment, even if the encrypted memo is unreadable. The buyer must still check the channel spend, the actual output's inclusion and the output's own spent status.
 
-`DRGTAB01` is the public home: a `TabEscrow` opened against one worker (an inference operator, say) who has posted an `OperatorBond` and registered a model. At closeout the escrowed total splits three ways. The creator royalty is `total * royalty_bps / 10,000`, capped at `2,500` bps. The treasury fee is `(total - royalty) * treasury_bps / 10,000`, with a default of `1,500` bps, and is waived when the tab is paid in `$DREGG`. The worker receives the remainder. If the tab is paid in `$DREGG` and the worker's bond is active, not unbonding, and has its `auto_compound` flag set, the entire worker payout goes into the bond vault instead of the worker's wallet. The split percentages do not change; compounding only changes where the worker's share lands, and it raises the collateral backing that worker's future tabs.
+A sponsor can resume a saved proof package and encrypted deliveries without the note witness. It needs a compatible frozen key, journal and funded fee payer. The depth-12 PayWord key payload is 2,810,064 bytes, beyond the SBF verifier's 2,790,000-byte threshold for hashing two ordered halves separately. A proof built with the ordinary single host digest can verify locally and fail on the program. In the Devnet snapshot at slot 533,534,691, the direct flash-fill key matched a frozen registration. The private spend, PayWord and direct JoinSplit routes lacked matching registrations there. The following purchase and signed bank exercises use local deployments.
 
-#example-box("Closing a 1,000,000-unit inference tab")[
-  A tab closes with `total = 1,000,000` units and `royalty_bps = 500`. In a stablecoin, the royalty is `50,000`, the treasury fee is $(950 thin 000 dot 1 thin 500) / (10 thin 000) = 142 thin 500$, and the worker receives `807,500`.
+#block(breakable: false)[
+#example-box("One verified token after the auction")[
+  The registered Bonsai purchase in `verified_purchase` uses the same 140-unit buyer allocation. In this run `auction()` takes externally backed holdings on trust. The separate `backed_auction()` regression above tests the two Pool5 debits. The distinction matters because obtaining a certificate and issuing a note on a local ledger can succeed even if no external vault has received the funds.
 
-  The same tab paid in `$DREGG` has the same `50,000` royalty and no treasury fee, so the worker's share is `950,000`. With `auto_compound` set on an active bond, all `950,000` are credited to the bond vault, and the operator's bond grows by that amount without a separate deposit transaction.
+  At four ticks of three, the buyer reserves 12 and receives 128 change. A spending limit of 20 bounds the reservation. The balance comes from the recovered 140-unit note. After the buyer verifies one token and releases one payment, the worker collects 3 and the buyer recovers 9. The vault falls from 250 to 247 on withdrawal. It still owes 110 to the seller and $128 + 9 = 137$ to the buyer.
+]
 ]
 
-=== Vaults and lazily opened channels
+The worker's collector reopened from its journal, channel opening and funded ledger, checking the expected tick and an independently retained ledger digest. It retained the randomized claim once. A separate exit process used the exit directory and a 72-byte authority record. After interruption just past the wallet's acknowledgment, retries reproduced the same terminal digests and bill. A second run exhausted a one-tick lease costing 11 and left 129 change with no refund. The idle control rejected refund at slot 499 and accepted at 500.
 
-A user who pays many services would need one `TabEscrow` per worker, each locking its own deposit. `UserVault` instead holds one balance (a `192 B` vault account) that funds many payees, each through its own `PayChannel` (a `200 B` account) opened lazily on first use and settled by a Merkle-indexed PayWord segment. Channel identifiers only increase, so a closed channel cannot be reopened and replayed. A channel closes when the payee presents a release preimage, when it reaches its tick cap, or when the owner requests closure and `4,320` slots of grace pass, giving the payee time to settle the last ticks it holds.
+The buyer can inspect the resulting ledger after the worker leaves. That test assumes a single writer ordering one directory. Copying an earlier directory can fork its history. Fixture keys and a retained digest suffice to check this local execution. Independent service custody and a current bank observation still require their own arrangements. #link(<ch-purchase>)[Chapter 21] develops the link between verified work, acknowledgment and payment.
 
-#spec-card(
-  "PayWord micropayments across three homes",
-  tag: "DTIK0001 · DRGPAYW/v1 · DRGTAB01 · ix 102",
-  purpose: [Meter high-frequency payments off chain with one hash per tick, settling into shielded notes, public bonded tabs, or a multi-payee vault.],
-  inputs: [`108 B` `DTIK0001` frames; channel note and `chan_domain` (shielded), or `TabEscrow` + `OperatorBond` (public), or `UserVault` + `PayChannel`.],
-  outputs: [`PayeeProceedsNote` + `PayerRefundNote` in one burn; or royalty / treasury / worker split with optional bond compounding; or per-channel segment settlement.],
-  law: [`paid + refund == deposit`; mode `0` authenticated by `payee_owner_root` only; mode `1` only at `slot >= expiry_slot`; `royalty_bps <= 2,500`; treasury fee waived for `$DREGG`; monotone channel ids.],
-  refusals: [Bad preimage, `k > max_ticks`, payer-signed tick claim, early refund (`PayWordRefundBeforeExpiry`), reopened channel id, close before grace expiry.],
-  proof: [dreggference-wire/src/{pool5_payword,tab_escrow,pay_channel}.rs · identity/dregg-tab · dreggference-program/src/pq_tab.rs],
+=== A public close under opcode 116
+
+For a short lease, the parties can make a different disclosure choice *before funding*. Opcode 116 exposes the asset, funding position, terms, tick, owner roots and output openings. It uses a distinct application tag. An existing private channel cannot switch to this mode. The worker commits to a Merkle tree with one independent authorization for each possible final tick, up to 16. The buyer supplies a separate timeout commitment. Both participants derive the same note and the worker checks the actual deposit and backing.
+
+The worker stops service, persists the final tick and opens just that tick's lock. Anyone holding the resulting packet can submit the close. Releasing two openings would let the first successful submission choose the amount. The buyer can separately open the timeout lock from expiry. Neither operation requires a spending key for the output notes.
+
+#example-box("Two histories at slot 500")[
+  Fund a Token-2022 lease at 1,000 units per tick for 12 ticks. At slot 500 the worker holds a valid voucher for five and the buyer is eligible for timeout. Run the two transactions on separate copies of the same funded bank. Let $i$ be the first free position.
+
+  #manual-table((1.3fr, 1.3fr, 1.3fr),
+    [*Winning close*], [*Worker*], [*Buyer*],
+    [Five ticks], [5,000 at $i$], [7,000 at $i+1$],
+    [Timeout], [No output], [12,000 at $i$],
+    [Full use, by rule], [12,000 at $i$], [No output],
+  )
+
+  In the original experiment the entire 152-byte spent marker matched across the first two histories. Even knowing the first free index could not tell a worker whether it earned 5,000 or zero. The pool roots differed. The ambiguity was in the record available to this reader.
+]
+
+The revised program uses the last seven bytes of the same account for a typed receipt. The first 145 bytes still agree across the two histories. Bytes 145 and 146 carry opcode 116 and version 1. Byte 147 holds the tick, with zero denoting timeout. Bytes 148 through 151 give the actual first insertion index as little-endian `u32`. Ordinary nullifiers and shielded closes retain zero padding. An all-zero tail conveys no public outcome. Preserve the original account bytes because the generic packer clears the tail.
+
+Why store the position? A third fork inserted an identical candidate note just before the real close. A search by commitment would find the earlier copy. The program takes the index returned by insertion, writes worker before buyer, suppresses zero amounts and attaches the receipt in the same transaction. Submitting both closes in one transaction caused the second instruction to fail and rolled back the marker, tree and vault together. A single free position still cannot hold a partial close with two positive outputs.
+
+=== What remains after the sponsor disappears
+
+A returning wallet retains its lease and funding index. Given an independently authenticated bank, it checks the live marker's program owner, derived address, deployment and lease binding. `ClosedLease::observe` then identifies the outcome. Using a current tree, `locate` checks the outputs at the indicated positions. If the wallet has the preceding tree and missed only this close, `restore_tree` can reproduce the append and compare its root to the accepted one. Missing unrelated appends require more history.
+
+`ClosedLease::spendable` additionally checks ownership and requires evidence that the new output nullifier is absent at the selected bank. Unknown status leaves the balance unresolved. A subsequent withdrawal leaves the note in the tree. The test reopens each wallet at that point and refuses to count the same credit twice.
+
+#manual-table((2.35fr, 0.8fr, 1fr, 1.1fr),
+  [*Signed LiteSVM operation*], [*Packets*], [*Bytes*], [*Compute units*],
+  [Collect five ticks], [1], [1,904], [381,370],
+  [Worker withdraws 5,000], [75], [287,323], [30,608,950],
+  [Buyer withdraws 7,000], [73], [281,326], [30,542,622],
+  [Alternative timeout], [1], [1,904], [236,027],
+  [Buyer withdraws 12,000], [74], [282,184], [30,519,916],
 )
+
+Both branches reached zero liability using fresh wallets and sponsors after the close packets were discarded. The split and both exits took 149 packets and 61,532,942 compute units. The public close alone cost one packet under the local 4 KiB v1 limit, exceeding the legacy packet budget. These figures from `solana-short-close.md` exclude funding and verifier registration. Each branch retained 1,422,400 lamports of marker rent. The largest temporary exit stage locked 1,516,451,120 lamports. Pricing just the close would omit almost the entire cost of getting both parties out.
+
+The recovery criterion in `DurableEffect.lean` explains the progression. Fix the reader, the retained data and the questions it may ask. For any histories that look identical to that reader, each question must have the same answer and at least one witness usable across *all* those histories. For this fixed lease the tick determines the split. The tick and first position determine the output locations. Even their exact encoding cannot determine whether a later withdrawal spent the note.
+
+`ShortReceipt.lean` extends the argument to admitted lease lengths, prices and depth-12 positions. It proves the encoding and admission rules, conservation, position bounds and recovery given the authenticated prefix and lease. The implementation comparison checked 30,464 observations, admitting 9,408, and separately ran 6,912 wallet checks with absent, spent and unknown markers. The proof concerns the Lean definitions. The comparison exercises the Rust writer and SDK reader on those cases. Both rely on the selected bank for the underlying facts.
+
+== Public balances and the last credit
+
+A `DRGTAB01` model tab associates one worker with a public escrow. The claim takes the creator royalty first, then applies the treasury rate to the remainder. For a claim of 1,000,000 units with a 5% royalty and the default 15% treasury fee, the creator receives 50,000, the treasury 142,500 and the worker 807,500. A payment in `$DREGG` waives the treasury fee, leaving the worker 950,000. When an eligible active operator bond has automatic compounding enabled, the worker share goes to the bond vault.
+
+The `UserVault` alternative holds one balance in a 192-byte account. Each payee can have a separate 200-byte `PayChannel` with a Merkle-indexed chain segment and a monotonically allocated channel ID. A signed payee release or settlement at the cap can close it immediately. An owner's request instead starts a 4,320-slot grace period for collection.
+
+A loopback relay exercise bought 100 allowances against one such channel and restarted the registry before settlement. The relay collected 850,000 lamports in one claim and paid a 5,000 fee. Repeating collection credited zero. A 101st connection broke after its header. During close grace the relay recovered another 3,500 net and the vault released 270,000 of unused reserves. The bill was for the allowance. Knowing how much the buyer released tells us little about how much computation finished.
+
+=== When two roles name the same account
+
+A payout can balance on paper and still overflow at its destination. Suppose a wallet has room for ten more units and both the target payment of eight and a callback credit of five name it. Checking each against the starting balance accepts both. Staging the first leaves room for two, so the joint transition must refuse.
+
+In `AtomicPayouts.lean` each key represents a particular owner, asset and accounting role such as escrow or wallet. For every key $k$, staging succeeds with remaining capacity $r'(k)$ exactly when
+$ r(k) = r'(k) + sum_(i : k_i = k) a_i. $
+This makes reordering and coalescing credits harmless. The final authorization gate can reject the entire candidate without changing the starting state. The comparison in `scripts/check-payouts` matched the Rust portal on 864 cases, including 170 accepts and 694 refusals. The model assumes stable state and exclusive commit. Once a remote host has applied a payout, restoring a local snapshot cannot undo it.
+
+=== Which payment did the record identify?
+
+The same question arises when the intended payee lives on another chain. An EVM target fill records a consumed key. A returning origin reader may need all 32 bytes of the winning Solana payout address. Two possible winners can share the low 160 bits while differing in the high 96. A filled bit plus the shortened address gives one observation for two different entitlements. The reader needs evidence binding the complete payout to the accepted fill.
+
+The reverse direction has its own trap. In the Agave slot-5 example, changing only the last nonce byte of the 376-byte packed order changed the intent and outcome account. The 48-byte bus value stayed identical. That fixture derives it from the deployment, target scope and a prefix of the invoice pin. To identify the original approval the wallet can compare the complete order embedded in `DRGPAY02`. Linking an originating Powercall also requires retaining its actual handle and comparing the request commitment derived from independently approved fields. #link(<ch-foreign>)[Chapter 20] follows that evidence across hosts.
+
+What a reader can reconstruct depends on the history it keeps. In the local Osaka experiment in `placement-effects.md` a fill bundle already authenticated a branch of the vault storage trie. The publication supplied a candidate timestamp. Re-encoding the missing 40-byte leaf and checking its hash against that branch recovered the timestamp with zero additional witness bytes. A one-second change failed even though it still met the age test. A separate absence query needed another 69 bytes. In the Agave control, omitting any one of eleven account changes prevented reconstruction of the selected bank delta.
+
+Whether a participant can safely forget a record depends on the next action. An auction refund can survive the loss of the book, a short lease close can survive the loss of its transaction packet, and an old application receipt can survive the process that produced it. In each case the surviving participant needs a way to authenticate the particular right and ask the current host whether it has already been used.

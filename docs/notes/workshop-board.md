@@ -1,5 +1,10 @@
 # Workshop windows and shared builds
 
+After a restart, find your contribution and the changes that affect it in
+the [December 15 handoff](workshop-2026-12-15.md). Check the board and
+the files for later work. The [Manual](../manual/dregg-manual.pdf) explains
+the protocols and tests behind those results.
+
 Run `scripts/board watch` in a narrow terminal beside the windows. Plain
 `scripts/board` is a snapshot. Each window should own an outcome across
 components. Check live assignments and open questions before taking work.

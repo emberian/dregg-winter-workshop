@@ -23,37 +23,37 @@
 
 = Private naming and key distribution <ch-naming>
 
-A shielded payment (Chapter 8) is only as private as the step that comes before it: finding the recipient's key. If Alice must ask a public registry for `bob`'s address, the registry learns that Alice is about to pay Bob, and if Bob registered `bob` in public, everyone learned when he did. Classical identity-based encryption would let Alice encrypt to the string `bob` directly, but only by trusting a key generator that can decrypt everything.
+Alice wants to pay Bob before he has a wallet. All she has is `github:bob`. Later, Bob will ask an auditor to read the terms of a grant and a worker to exercise it. Follow three questions through these exchanges. How does Alice find the right key? Who can open the envelope? Whose signature will the object accept?
 
-This chapter builds the directory and key-distribution layer that removes both problems. Names are registered in one step without revealing them (`ObliviousNaming`), looked up without telling the mirror which name or whether it existed (`EpochPIR`), and resolved into one of four post-quantum encryption regimes, none of which holds a persistent master key. A running example follows Alice paying `github:bob` before Bob has ever installed a wallet, Bob claiming the payment, and Bob's identity graduating so that Alice's next payment needs no committee at all.
+Authmesh connects these decisions through a name, a scope and an authenticated principal. The directory lets the sender check a binding at a particular epoch. The delivery scheme decides who can recover the plaintext. A Bushel checks a grant afresh when someone tries to use it. Each decision can outlive the people who made the previous one.
 
 == What public naming leaks
 
-The Ethereum Name Service registers names in two transactions. The user first commits to a hash of the name, then reveals the name after a delay. The commit step stops a watcher from front-running a desirable name, but the reveal is unavoidable, because the contract must read the plaintext to check its characters and length. Every registered name and its registration time are published forever. Lookups leak too: resolving a name through a public RPC endpoint tells the endpoint operator who is about to transact with whom. Naming schemes run by a rollup coordinator move the reveal off chain but add a party who sees every registration and can delay or reorder them.
+Consider a commit-and-reveal directory. The registration commitment hides a bid for `bob` until the reveal publishes the name and the time. A later lookup through a public endpoint gives its operator the queried name and the client's address. A shielded transfer can hide the input note while leaving both observations intact.
 
-Three requirements follow. The validity rules for a name—allowed characters, length, hyphen placement—must be checked without seeing the name. The directory must enforce uniqueness without a privileged coordinator, and must be impossible to stall. Lookups must hide the queried name and also whether the name existed.
+A private directory can check syntax on a hidden name and enforce uniqueness on a derived key. A two-stage private lookup can hide both the query and which table the client needs next. The distinction between a secret and a guessable handle survives all three changes. Anyone who guesses `bob` can try the public key derivation.
 
 == One-step registration without a reveal
 
-`ObliviousNaming` registers a name with one zero-knowledge proof. The circuit, `oblivious_name_v1.slbc`, is compiled from a single Lean source and pinned by its SHA-256 digest. It has `1,976` witness words and `33` public words, and the Rust documentation counts `1,993` AND rows. Lean proves the shape facts that matter for soundness: `33` public words, no multiplication rows, and no lookup tables (`obliviousNameCircuit_shape`). The private input is the name, zero-padded to 64 bytes and packed into eight little-endian 64-bit words.
+`ObliviousNaming` registers a name with one zero-knowledge proof. The circuit, `oblivious_name_v1.slbc`, is compiled from a single Lean source and pinned by its SHA-256 digest. It has `1,976` witness words and `33` public words, and the Rust documentation counts `1,993` AND rows. The Lean theorem `obliviousNameCircuit_shape` counts `33` public words, zero multiplication rows and zero lookup tables. The following character test explains the work those rows perform. The private input is the name, zero-padded to 64 bytes and packed into eight little-endian 64-bit words.
 
 === Checking characters in bit planes
 
-A name may contain only `[a-z0-9-]`. Checking each byte with a comparison would cost a range check per byte. The circuit instead treats each 64-bit word as eight byte lanes and slices it into eight *bit planes*: $q_k = (x >> k) \& "0x0101010101010101"$ holds bit $k$ of every byte in that byte's lowest bit, and $not q = q xor "0x0101...01"$. A character class is then a Boolean formula over the planes, evaluated on all eight lanes at once with AND and XOR:
+A name may contain only `[a-z0-9-]`. Checking each byte with a comparison would cost a range check per byte. The circuit instead treats each 64-bit word as eight byte lanes and slices it into eight *bit planes*. The expression $q_k = (x >> k) \& "0x0101010101010101"$ holds bit $k$ of every byte in that byte's lowest bit, and $not q = q xor "0x0101...01"$. A character class is then a Boolean formula over the planes, evaluated on all eight lanes at once. Using AND and XOR gives
 $ "digit" &= not q_7 and not q_6 and q_5 and q_4 and not (q_3 and not(not q_2 and not q_1)), \
   "lower" &= not q_7 and q_6 and q_5 and not("bad60" xor "bad7x"), \
   "hyphen" &= not q_7 and not q_6 and q_5 and not q_4 and q_3 and q_2 and not q_1 and q_0, $
-where `bad60` rejects the backtick `0x60` (bit 4 clear and low nibble zero) and `bad7x` rejects `0x7B` to `0x7F` (bits 4 and 3 set and the low three bits above `010`). A byte is valid when `digit xor lower xor hyphen` is set; at most one class can hold, so XOR acts as OR. The byte-level formula is proved equivalent to the character set on all 256 byte values (`swarByte_equiv_all256`).
+where `bad60` rejects the backtick `0x60` (bit 4 clear and low nibble zero) and `bad7x` rejects `0x7B` to `0x7F` (bits 4 and 3 set and the low three bits above `010`). A byte is valid when `digit xor lower xor hyphen` is set. At most one class can hold, so XOR acts as OR. The byte-level formula is proved equivalent to the character set on all 256 byte values (`swarByte_equiv_all256`).
 
 #example-box([Checking the bytes of `bob-9`, and two near misses])[
-  The byte `b` is `0x62` = `0110 0010`. Bits 7, 6, 5 are `0, 1, 1`, the lowercase prefix. Bit 4 is `0` but the low nibble is `2`, so `bad60 = 0`; `bad7x` needs bit 4 set, so it is `0`. The lane is lowercase. The byte `o` (`0x6F`) passes the same way.
+  The byte `b` is `0x62` = `0110 0010`. Bits 7, 6, 5 are `0, 1, 1`, the lowercase prefix. Bit 4 is `0` but the low nibble is `2`, so `bad60 = 0`. Since `bad7x` needs bit 4 set, it also gives `0`. The lane is lowercase. The byte `o` (`0x6F`) passes the same way.
 
-  The hyphen `-` is `0x2D` = `0010 1101` and matches the hyphen pattern bit for bit. The digit `9` is `0x39` = `0011 1001`: bits 7 to 4 are `0, 0, 1, 1`; bit 3 is set, and since bits 2 and 1 are both clear the inner term $not q_2 and not q_1$ is `1`, so $q_3 and not(1) = 0$ and the digit test passes. The colon `:` (`0x3A`) differs only in bit 1, which makes the inner term `0` and the digit test fail, so `9` is the last digit admitted.
+  The hyphen `-` is `0x2D` = `0010 1101` and matches the hyphen pattern bit for bit. The digit `9` is `0x39` = `0011 1001`. Its bits 7 to 4 are `0, 0, 1, 1`. Bit 3 is set, and since bits 2 and 1 are both clear the inner term $not q_2 and not q_1$ is `1`, so $q_3 and not(1) = 0$ and the digit test passes. The colon `:` (`0x3A`) differs only in bit 1, which makes the inner term `0` and the digit test fail, so `9` is the last digit admitted.
 
-  The backtick (`0x60`) has the lowercase prefix with bit 4 clear and a zero low nibble, so `bad60 = 1` and it is refused. The brace `{` (`0x7B` = `0111 1011`) has bits 4 and 3 set and low bits `011`; $not(not q_2 and not(q_1 and q_0)) = not(1 and 0) = 1$, so `bad7x = 1` and it is refused, while `z` (`0x7A`, low bits `010`) gives `0` and passes. All eight lanes of a word go through these formulas together, so the five bytes of `bob-9` and the three zero bytes after them are checked in one pass over the first word.
+  The backtick (`0x60`) has the lowercase prefix with bit 4 clear and a zero low nibble, so `bad60 = 1` and it is refused. The brace `{` (`0x7B` = `0111 1011`) has bits 4 and 3 set and low bits `011`, giving $not(not q_2 and not(q_1 and q_0)) = not(1 and 0) = 1$, so `bad7x = 1` and it is refused, while `z` (`0x7A`, low bits `010`) gives `0` and passes. All eight lanes of a word go through these formulas together, so the five bytes of `bob-9` and the three zero bytes after them are checked in one pass over the first word.
 ]
 
-Length and padding use the same lanes. The prover supplies per-word *active masks*, one bit per byte, constrained to be monotone (active bytes form a prefix). The first word's mask must contain `0x010101`, so bytes 0 to 2 are active and $L >= 3$; bit 56 of the last word's mask must be clear, so byte 63 is inactive and $L <= 63$. Every active lane must pass the class test, and every inactive byte must be `0x00`, which stops a prover from hiding a second name in the padding. The last active lane is located from the unique "last" bit of the masks, and it may not be a hyphen; a separate row forbids a hyphen in byte 0.
+Length and padding use the same lanes. The prover supplies per-word *active masks*, one bit per byte, constrained to be monotone (active bytes form a prefix). The first word's mask must contain `0x010101`, so bytes 0 to 2 are active and $L >= 3$. Bit 56 of the last word's mask must be clear, so byte 63 is inactive and $L <= 63$. Every active lane must pass the class test, and every inactive byte must be `0x00`, which stops a prover from hiding a second name in the padding. The last active lane is located from the unique "last" bit of the masks, and it may not be a hyphen. A separate row forbids a hyphen in byte 0.
 
 The remaining rows evaluate five `Keccak-p[1600, 12]` permutations, one for each derived value. The directory key is the 400-bit
 $ "name_key" = "TS256"("DRGNAME/KEY/v1" || "le8"(L) || "pad64"("name"))_[0..50], $
@@ -61,57 +61,65 @@ which never appears with the name itself. The circuit also derives the owner's `
 
 === Records, namespaces, and uniqueness
 
-Every record is encrypted under a key derived from the name, $K_"enc" = "TS256"("DRGNAME/AEAD/v1" || "le8"(L) || "pad64"("name"))$, with a 24-byte nonce and a 32-byte tag, and every plaintext is padded to exactly `2,048 B`. The largest record holds an 8-byte header, a `1,568 B` `ML-KEM-1024` encapsulation key, two 32-byte roots, two 8-byte counters (the lease era and a record sequence number), a flag, a length, and a `276 B` two-MAC reply envelope, `1,935 B` in total; a compile-time assertion keeps it below `2,048`. Since every record has the same length, a mirror cannot tell a record with a one-MAC envelope (`180 B`) from one with a two-MAC envelope.
+A global handle uses an encryption key derived from the name, $K_"enc" = "TS256"("DRGNAME/AEAD/v1" || "le8"(L) || "pad64"("name"))$, with a 24-byte nonce and a 32-byte tag, and every plaintext is padded to exactly `2,048 B`. The largest record holds an 8-byte header, a `1,568 B` `ML-KEM-1024` encapsulation key, two 32-byte roots, two 8-byte counters (the lease era and a record sequence number), a flag, a length, and a `276 B` two-MAC reply envelope, `1,935 B` in total. A compile-time assertion keeps it below `2,048`. Since every record has the same length, a mirror cannot tell a record with a one-MAC envelope (`180 B`) from one with a two-MAC envelope.
 
 Four namespaces share the directory, each with its own key derivation. A `GlobalHandle` uses the plain `name_key`. A `WebAttested` name is a domain (4 to 253 bytes, labels of 1 to 63 bytes) proved through a `pqtlsn` attestation, keyed under `"DRGNAME/WEB-ATTESTED-KEY/v1"`. A `ScopedPublic` name is keyed under the owner's root and sealed to a reader's `ML-KEM-1024` key. A `ScopedSecret` name mixes a non-zero 32-byte secret salt into its key. The difference matters for enumeration. A global key is a hash of the name alone, so anyone can hash a dictionary of likely names and test which keys exist. Only `ScopedSecret` keys resist that offline dictionary attack, and the non-enumerability theorem below is stated for that namespace only.
 
-Uniqueness is enforced by a `SortedGapTree`: the directory is a sorted list of keys whose Merkle leaves are the gaps between consecutive keys. A registration proves that its key lies between the two endpoints of an existing gap, $"lo" < "name_key" < "hi"$, and splits it in two. A duplicate key has no gap to fall into (`zero_reveal_name_syntax_and_gap_uniqueness_sound`). No coordinator decides which registration wins, since a second registration of the same key simply has no valid witness. Censorship is handled by an L1 *forced box* of at most `4,096` pending items. Anyone may enqueue a registration there, `finalizeEpoch` refuses to advance past an epoch while any queued item is older than `forceWindow` slots, and anyone may drain the box one item at a time, so a directory operator who ignores a registration stalls the whole directory instead of quietly dropping it.
+The `SortedGapTree` represents the directory as a sorted list of keys whose Merkle leaves are the gaps between consecutive keys. A registration proves that its key lies between the two endpoints of an existing gap, $"lo" < "name_key" < "hi"$, and splits it in two. A duplicate key has no gap to fall into (`zero_reveal_name_syntax_and_gap_uniqueness_sound`). Two registrations can both start from the same gap. Ordering determines which runs first. Once the first split is accepted, the old witness is stale. The directory model also includes a *forced box* of at most `4,096` pending items. Anyone may enqueue a registration there, `finalizeEpoch` refuses to advance past an epoch while any queued item is older than `forceWindow` slots, and anyone may drain the box one item at a time, so a directory operator who ignores a registration stalls the whole directory instead of quietly dropping it.
 
-On the user's device, `PetnameBook` maps human-chosen petnames to `(owner_root, name_key)` pairs. Before pinning a petname it computes a confusable skeleton: it rejects control, bidirectional-override, and zero-width characters, folds fullwidth forms, Cyrillic and Greek lookalikes, and digit lookalikes (`0` to `o`, `1` and `l` to `i`, `5` to `s`), and collapses `rn` to `m` and `vv` to `w`. A new petname whose skeleton, owner, or key collides with an existing one is refused, so `paypa1` cannot sit next to `paypal` in Alice's contacts.
+On the user's device, `PetnameBook` maps human-chosen petnames to `(owner_root, name_key)` pairs. Before pinning a petname it computes a confusable skeleton. The normalization rejects control, bidirectional-override, and zero-width characters, folds fullwidth forms, Cyrillic and Greek lookalikes, and digit lookalikes (`0` to `o`, `1` and `l` to `i`, `5` to `s`), and collapses `rn` to `m` and `vv` to `w`. A new petname whose skeleton, owner, or key collides with an existing one is refused, so `paypa1` cannot sit next to `paypal` in Alice's contacts.
 
 #spec-card(
   "One-step zero-reveal ObliviousNaming",
   tag: "oblivious_name_v1.slbc · DRGNAME/*",
-  purpose: [Register or update a name in one proof, without publishing the name, its length, or its owner, under four namespaces with coordinator-free uniqueness.],
-  inputs: [Private 64-byte padded name; `sk_spend`; fee nonce; `2,048 B` encrypted record; gap witness (register) or inclusion witness (update); lease era.],
-  outputs: [`50 B` `name_key`, fee nullifier, action digest, updated `DirectoryRoot`.],
-  law: [`swarByte_equiv_all256`; `obliviousNameCircuit_shape`; `zero_reveal_name_syntax_and_gap_uniqueness_sound` (duplicate refused, overdue forced item blocks finalization, permissionless drain progresses); `addPetname_preserves_all_three_unique`.],
+  purpose: [Check a canonical handle and authenticate its registration or update while keeping the padded name and spending secret private.],
+  inputs: [Private 64-byte padded name, `sk_spend`, fee nonce, `2,048 B` encrypted record, gap witness (register) or inclusion witness (update), lease era.],
+  outputs: [Public `name_key` (`50 B`), current and proposed owner roots, directory scope, fee nullifier, record digest, lease era, action kind and action digest. The directory verifies the action and updates its root.],
+  law: [`swarByte_equiv_all256`, `obliviousNameCircuit_shape`, `zero_reveal_name_syntax_and_gap_uniqueness_sound` (duplicate refused, overdue forced item blocks finalization, permissionless drain progresses), `addPetname_preserves_all_three_unique`.],
   refusals: [Character outside `[a-z0-9-]`, leading or trailing hyphen, $L < 3$ or $L > 63$, non-zero padding, duplicate key, replayed fee nullifier, registration into another owner's root, confusable petname.],
   proof: [Dreggference/ObliviousNaming.lean · dreggference-sdk/src/oblivious_naming.rs],
 )
 
 == Looking a name up without saying which
 
-A client resolving `name_key` from a directory mirror has three obvious options, and all three leak. Asking for the key tells the mirror the key. Downloading the entire directory hides the query but costs bandwidth proportional to the directory. A single private-information-retrieval (PIR) query for the right bucket hides the key, but the client's *next* action reveals the answer: a client that found a record goes on to fetch it, and a client that found nothing stops.
+Compare three ways to fetch a record from a mirror. Asking for the key tells the mirror the key. Downloading the entire directory hides the query but costs bandwidth proportional to the directory. A single private-information-retrieval (PIR) query for the right bucket hides the key, but the client's *next* action can reveal the answer. A client that found a record goes on to fetch it, and a client that found nothing stops.
 
-`ObliviousDirectory` splits the 400-bit key space into $2^b$ prefix buckets and looks up in two phases. In phase 1 the client checks a three-probe `BsgsSubringSketch` against the mirror's committed epoch before using any secret key, fetches the bucket selected by the top $b$ bits of `name_key` through `EpochPIR`, and verifies the bucket's `SortedGapTree` opening against `DirectoryRoot`. The opening is either an inclusion proof (`lo = name_key`, at some `slot_idx`) or a non-existence proof (`lo < name_key < hi`). In phase 2 the client *always* makes a second PIR query against the record table: `slot_idx` on a hit, slot `0`, the sentinel gap row, on a miss. The mirror sees two PIR queries of the same shape in every lookup.
+`ObliviousDirectory` splits the 400-bit key space into $2^b$ prefix buckets and looks up in two phases. In phase 1 the client checks a three-probe `BsgsSubringSketch` against the mirror's committed epoch before using any secret key, fetches the bucket selected by the top $b$ bits of `name_key` through `EpochPIR`, and verifies the bucket's `SortedGapTree` opening against `DirectoryRoot`. The opening is either an inclusion proof (`lo = name_key`, at some `slot_idx`) or a non-existence proof (`lo < name_key < hi`). In phase 2 the client *always* makes a second PIR query against the record table, using `slot_idx` on a hit, slot `0`, the sentinel gap row, on a miss. The mirror sees two PIR queries of the same shape in every lookup.
 
-Three theorems state what this buys. `pir_lookup_gap_verifies_existence_and_nonexistence` says the client's conclusion, found or not found, is correct against `DirectoryRoot`. `pir_query_zero_leak_pRHL` shows by a modular-shift bijection that the mirror's view of a query is identically distributed for any two keys, so its advantage is zero. `directory_zone_non_enumerable_pRHL` says a mirror cannot list the `ScopedSecret` names it serves.
+The Lean result `pir_lookup_gap_verifies_existence_and_nonexistence` establishes the answer relative to the supplied root. Authenticate that root separately. In the ideal query model `pir_query_zero_leak_pRHL` uses a modular-shift bijection to equate the distributions seen by the mirror. The scoped-secret result `directory_zone_non_enumerable_pRHL` depends on the hidden salt. These theorems concern the model's observations. A browser that passes the name to a remote PIR client has already shown that client the name.
+
+=== Following a name to a wallet
+
+The browser Lab sends the name and mode to the daemon. The daemon constructs both the PIR client and a mirror. Use example names there. In Send, paste a receiving descriptor, choose *Review and pin*, then compare the owner fingerprint and directory ID over an independent channel. A changed descriptor blocks a pinned send. Local aliases last until lock or reload. #link(<ch-browser>)[Chapter 19] follows the wallet.
+
+The SDK's `UnifiedAddressResolver` checks a verified hit against any existing pin before sealing a direct envelope. An eligible web domain can select DNS-origin witness encryption after a verified gap and with a supplied fallback policy. A timeout supplies no gap proof. The GitHub example below supplies a gate explicitly. Offline operation needs its own accumulator and delivery context.
+
+For a known contact, use the stricter `named_recipient` path. Supply the exact petname, authenticated directory scope, discovery key ID, guardian root and trusted era. A missing entry, expired lease or unconfirmed owner change stops delivery. Store the updated `PetnameBook` privately after advancing the minimum sequence and epoch. Keep its latest digest and the delivery key pins independently. Restoring an old book together with its old digest loses the evidence of a newer binding.
 
 == Calibrating post-quantum security
 
-Every lattice parameter set in this chapter is checked by the same estimator, `lwe_estimator.rs`, before it ships. It models the primal attack in the ADPS16 "core-SVP" style. An LWE instance is embedded into a lattice that contains an unusually short vector, the secret and error, and the attack succeeds once BKZ with block size $beta$ is strong enough to expose that vector. The cost of one call to a $beta$-dimensional SVP oracle is taken as $2^(0.265 beta)$ for a quantum adversary. A parameter set meets the `Standard128` tier if the smallest $beta$ at which the attack succeeds satisfies $0.265 beta >= 128$, that is $beta >= 484$; the `Everyday80` tier needs $beta >= 302$. Callers add margin, requiring $beta >= 490$ for `Standard128`. The estimator is calibrated against published sets: Kyber-512 comes out at $beta$ between 395 and 415 (enough for `Everyday80`, not `Standard128`), and Kyber-768 between 620 and 680.
+The workshop uses `lwe_estimator.rs` to estimate the cost of a particular lattice attack. It models the primal attack in the ADPS16 "core-SVP" style. An LWE instance is embedded into a lattice that contains an unusually short vector, the secret and error, and the attack succeeds once BKZ with block size $beta$ is strong enough to expose that vector. The cost of one call to a $beta$-dimensional SVP oracle is taken as $2^(0.265 beta)$ for a quantum adversary. A parameter set meets the `Standard128` tier if the smallest $beta$ at which the attack succeeds satisfies $0.265 beta >= 128$, that is $beta >= 484$. The `Everyday80` tier needs $beta >= 302$. Callers add margin, requiring $beta >= 490$ for `Standard128`. The estimator is calibrated against published sets. It places Kyber-512 at $beta$ between 395 and 415 (within `Everyday80`), and Kyber-768 between 620 and 680.
 
 #counterexample-box(
   "A 61-bit modulus with dimension 560 and small noise",
-  [The estimator's test suite includes a tempting parameter set: dimension 560, the NTT-friendly prime $p_(61) = 2^(61) - 2^(54) + 1$, and secrets and errors drawn with $eta = 2$ (standard deviation about $sqrt(2)$). It looks generous—a 61-bit modulus—and it fails both tiers, with the attack succeeding at $beta < 30$. The reason is the ratio of modulus to noise. The primal attack wins when the hidden vector, of length about $sigma sqrt(d)$, is shorter than what BKZ-$beta$ finds in a lattice whose volume grows like $q^(m slash d)$. With $q approx 2^(61)$ and $sigma approx 1.4$, the hidden vector is extraordinarily short relative to that volume, and even a weak reduction exposes it. A large modulus calls for a large dimension. The shipped `DRGWIBE1` profile uses $k = 43$ columns of the 70-coefficient ring $"Ring"_(71)$, 3,010 dimensions, with $eta = 4$, and needs $beta = 500$, which gives $0.265 dot 500 = 132.5$ bits.],
+  [The estimator's test suite includes a parameter set with dimension 560, the NTT-friendly prime $p_(61) = 2^(61) - 2^(54) + 1$, and secrets and errors drawn with $eta = 2$ (standard deviation about $sqrt(2)$). It looks generous—a 61-bit modulus—and it fails both tiers, with the attack succeeding at $beta < 30$. The reason is the ratio of modulus to noise. The primal attack wins when the hidden vector, of length about $sigma sqrt(d)$, is shorter than what BKZ-$beta$ finds in a lattice whose volume grows like $q^(m slash d)$. With $q approx 2^(61)$ and $sigma approx 1.4$, the hidden vector is extraordinarily short relative to that volume, and even a weak reduction exposes it. A large modulus calls for a large dimension. The shipped `DRGWIBE1` profile uses $k = 43$ columns of the 70-coefficient ring $"Ring"_(71)$, 3,010 dimensions, with $eta = 4$, and needs $beta = 500$, which gives $0.265 dot 500 = 132.5$ bits.],
   src: "dsig-dark-coord/src/lwe_estimator.rs · dsig-dark-coord/src/sec_gated_release.rs",
 )
 
 The two ML-KEM-based regimes inherit FIPS 203 `ML-KEM-1024` (NIST category 5). The two ring-based regimes run over $"Ring"_(71) = FF_(p_(61))[X] slash (Phi_(71)(X))$. Since $p_(61)$ has multiplicative order 70 modulo 71, the cyclotomic polynomial $Phi_(71)$ stays irreducible and the ring is the field $FF_(p_(61)^(70))$ (#link(<appC-cyclotomics>)[Appendix C.1]), a fact the Cuckoo construction below relies on.
 
-== Four escrow-free regimes
+== Four ways to deliver a secret
 
-No single scheme fits every situation a sender can be in. The recipient may be registered and reachable through PIR, or may be one of several roles that a single owner controls, or may not exist yet as a key at all, only as a handle such as `github:bob`. The sender may be online, or may be air-gapped and holding nothing but a succinct directory root. DreggOS uses four regimes (@fig-authmesh-4regimes), none of which keeps a persistent master key that could decrypt traffic later.
+Choose the envelope separately from the namespace (@fig-authmesh-4regimes). A verified public key suffices for direct delivery. Several roles may need a copy. A sender with no recipient key may rely on a committee to release a secret under a condition. An offline sender can use an authenticated accumulator. The committee route adds two practical questions. Who generated the escrow secret, and who actually operates the seats?
 
-#manual-table(
+#block(breakable: false, manual-table(
   (66pt, 104pt, 92pt, 74pt, 1fr),
   [*Regime*], [*Recipient*], [*Setup*], [*Size*], [*Mechanism*],
   [`DRGDISC2`], [Registered, sender online], [None beyond the directory], [`2,126 B`], [`ML-KEM-1024` envelope with a 2-byte ephemeral discovery hint and a `512 B` padded body.],
-  [`DRGRABE1`], [1 to 12 roles of one owner], [None; zero rounds], [`2,158` to `3,940 B`], [One shared `ML-KEM-1024` matrix and `1,408 B` vector $U$; `162 B` per role; `32 B` key-committing SIV tag.],
-  [`DRGWIBE1`], [Unregistered handle, or a policy], [Dealer-free $(t, N)$ committee], [`18,212 B` header; `64 B` on L1], [One-column $"Ring"_(71)$ threshold witness encryption, smudged partial decryptions, blinded shares, deterministic fault proofs.],
+  [`DRGRABE1`], [1 to 12 roles of one owner], [None, zero rounds], [`2,158` to `3,940 B`], [One shared `ML-KEM-1024` matrix and `1,408 B` vector $U$, `162 B` per role, `32 B` key-committing SIV tag.],
+  [`DRGWIBE1`], [Unregistered handle, or a policy], [Dealer-free $(t, N)$ committee], [`18,212 B` header, `64 B` on L1], [One-column $"Ring"_(71)$ threshold witness encryption, smudged partial decryptions, blinded shares, deterministic fault proofs.],
   [`DRGBLE1`], [Registered, sender air-gapped], [Transparent Cuckoo registry], [`96 B` on L1], [Depth-12 ternary 3-choice Cuckoo Module-BLE over $"Ring"_(71)$ with erasure-coded availability.],
-)
+))
 
 #figure(
   kind: image,
@@ -128,7 +136,7 @@ No single scheme fits every situation a sender can be in. The recipient may be r
     node((0, 1), fill: rgb("#fcf6f6"), inset: 6pt, corner-radius: 4pt, width: 136pt)[
       #set par(justify: false, leading: 0.42em)
       *`DRGWIBE1`*\
-      #text(size: 7.1pt)[unregistered handle or policy;\ $(t, N)$ blinded shares,\ 64 B L1 anchor]
+      #text(size: 7.1pt)[unregistered handle or policy\ $(t, N)$ blinded shares,\ 64 B L1 anchor]
     ],
     node((2, 1), fill: rgb("#f5f8fc"), inset: 6pt, corner-radius: 4pt, width: 146pt)[
       #set par(justify: false, leading: 0.42em)
@@ -150,17 +158,17 @@ No single scheme fits every situation a sender can be in. The recipient may be r
     node((2.3, 2), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 130pt)[
       #set par(justify: false, leading: 0.42em)
       *`DRGBLE1`*\
-      #text(size: 7.1pt)[air-gapped, no PIR:\ ternary Cuckoo tree,\ 96 B L1 anchor]
+      #text(size: 7.1pt)[air-gapped, no PIR\ ternary Cuckoo tree,\ 96 B L1 anchor]
     ],
     edge((0, 1), (0, 2), "->", stroke: 0.85pt + rgb("#2f6b3c"), label-side: left, label: text(size: 6.9pt, fill: rgb("#2f6b3c"))[first claim\ graduates]),
     edge((2, 1), (0, 2), "->", label-side: right, label-pos: 0.30, label: text(size: 6.8pt)[online]),
     edge((2, 1), (1.15, 2), "->", label-side: left, label-pos: 0.55, label: text(size: 6.8pt)[roles]),
     edge((2, 1), (2.3, 2), "->", label-side: right, label: text(size: 6.8pt)[air-gapped]),
   ),
-  caption: [Choosing a key-distribution regime. A recipient first reached through `DRGWIBE1` registers on their first claim, so every later payload to them uses `DRGDISC2`.],
+  caption: [Choosing a key-distribution regime. The daemon can register a gate during a successful sweep and then use `DRGDISC2` for a later payment to that gate.],
 ) <fig-authmesh-4regimes>
 
-=== Registered recipients: DRGDISC2
+=== Direct delivery with DRGDISC2
 
 The simplest case is a registered recipient and an online sender. The sender resolves the recipient's `ML-KEM-1024` key with the two-phase lookup and seals the note into a `DRGDISC2` envelope (@fig-disc2). The body is always padded to a `512 B` bucket, which covers a standard `151 B` note memo, a `247 B` PayWord memo, and `CoReceipt` memos, so an observer cannot tell which kind of note was sent.
 
@@ -178,38 +186,38 @@ The simplest case is a registered recipient and an online sender. The sender res
   caption: [The `2,126 B` `DRGDISC2` envelope (display widths not to scale). The 2-byte hint is recomputed per envelope from the recipient's directory identifier and the fresh KEM ciphertext.],
 ) <fig-disc2>
 
-A recipient must find their envelopes among everyone's. Trial-decapsulating every envelope costs an `ML-KEM-1024` decapsulation each. A static recipient tag in the clear would make scanning cheap and also link every envelope to its recipient. The hint is a compromise:
+A recipient must find their envelopes among everyone's. Trial-decapsulating every envelope costs an `ML-KEM-1024` decapsulation each. A static recipient tag in the clear would make scanning cheap and also link every envelope to its recipient. The sender derives a fresh hint for each ciphertext using
 $ "hint" = "TS256"("DRGPOOL5/DISCOVER-HINT/v2" || "dir_id" || "kem_ct")_[0..2]. $
-Because `kem_ct` is fresh for every envelope, two hints to the same recipient are unrelated, and the recipient decapsulates only envelopes whose hint matches, skipping $1 - 2^(-16) approx 99.9985%$ of the rest. The hint is not free of leakage. An observer who already suspects a particular recipient and knows their public `dir_id` can test envelopes against that candidate, with false positives at the $2^(-16)$ rate; the code recommends decoy traffic when hiding *who might be a recipient* matters.
+Because `kem_ct` is fresh for every envelope, two hints to the same recipient are unrelated, and the recipient decapsulates only envelopes whose hint matches, skipping $1 - 2^(-16) approx 99.9985%$ of the rest. The hint is not free of leakage. An observer who already suspects a particular recipient and knows their public `dir_id` can test envelopes against that candidate, with false positives at the $2^(-16)$ rate. The code recommends decoy traffic when hiding *who might be a recipient* matters.
 
-=== Several roles at once: DRGRABE1
+=== Several readers with DRGRABE1
 
-An owner who controls several roles—a treasury, an auditor, and a signer, say, or several keys of one `PrefixRadixUmem` subtree—should not need separate envelopes per role. `DRGRABE1` encrypts to up to twelve role keys at once with no online round. All slots share one deterministic `ML-KEM-1024` matrix $A$ and one `1,408 B` ciphertext vector $U$; each role adds only its `160 B` compressed value $v$ and a 2-byte hint. Together with a `44 B` fixed header and a 32-byte key-committing SIV tag (domain `"DRG/RABE/SIV/v1"`), the base is `1,484 B` and each slot adds `162 B`. With the `512 B` payload, Lean computes the wire size exactly: `2,158`, `2,644`, `3,292`, and `3,940 B` for 1, 4, 8, and 12 roles (`rabe1_wire_bytes_exact_and_le_4096`). A thirteenth slot would exceed the `4,096 B` packet ceiling and is refused. The SIV tag commits to the key, so a malicious sender cannot craft one ciphertext that decrypts to different plaintexts for different roles.
+An owner who controls several roles—a treasury, an auditor, and a signer, say, or several keys of one `PrefixRadixUmem` subtree—should not need separate envelopes per role. `DRGRABE1` encrypts to up to twelve role keys at once with no online round. All slots share one deterministic `ML-KEM-1024` matrix $A$ and one `1,408 B` ciphertext vector $U$. Each role adds only its `160 B` compressed value $v$ and a 2-byte hint. Together with a `44 B` fixed header and a 32-byte key-committing SIV tag (domain `"DRG/RABE/SIV/v1"`), the base is `1,484 B` and each slot adds `162 B`. With the `512 B` payload, Lean gives exact wire sizes of `2,158`, `2,644`, `3,292`, and `3,940 B` for 1, 4, 8, and 12 roles (`rabe1_wire_bytes_exact_and_le_4096`). A thirteenth slot would exceed the `4,096 B` packet ceiling and is refused. The SIV tag commits to the key, so a malicious sender cannot craft one ciphertext that decrypts to different plaintexts for different roles.
 
-=== Unregistered handles: DRGWIBE1
+=== Conditional release with DRGWIBE1
 
-Alice wants to pay `github:bob`. Bob has no wallet and no key, so there is nothing to look up. Identity-based encryption is the natural tool: encrypt to the string, and let whoever proves ownership of the string obtain a decryption key. Classical IBE needs a key generator holding a master secret, which would be a permanent decryption authority. `DRGWIBE1` replaces it with a dealer-free $(t, N)$ committee holding shares of one master-key column over $"Ring"_(71)$ ($k = 43$, $eta = 4$, $beta = 500$; `22,984 B` master public key, `18,212 B` ciphertext header with `Compress(48, 10)`). The release condition is not limited to handles: a `GateCondition` can name a `pqtlsn`-attested GitHub handle, a DNS or PDS identity, or an `AuthmeshPolicy` checked by a PanZk authorization proof.
+A conventional identity-based scheme lets Alice encrypt to a string and trusts a master key generator to release the decryption key. `DRGWIBE1` distributes one master-key column over $"Ring"_(71)$ across a $(t, N)$ committee. The Standard128 parameters use $k = 43$, $eta = 4$ and estimated $beta = 500$. The master public key takes `22,984 B` and the compressed ciphertext header `18,212 B`. A `GateCondition` can refer to a GitHub handle, DNS or PDS identity, or an Authmesh policy. The custodian checks the supplied witness against a pinned anchor. The application must decide which evidence that anchor authenticates.
 
 Four attacks shape the construction (#link(<appC-threshold-lwe>)[Appendix C.3]).
 
-The first is Sybil key extraction. If committee members answered each claim with a noise-free projection of their secret onto the claimant's identity, $S dot phi("id")$, then a claimant who registered enough fake identities could solve the resulting linear system. With an invertible selection of $m_s = 256$ queries, the answers reveal $Delta dot S$, the whole master secret; `WitnessKemAndPolicyRabe.lean` proves this recovery as a counterexample theorem. An earlier design limited the damage by capping claims at 25. `DRGWIBE1` instead answers every claim with a partial decryption of that specific ciphertext's fresh syndrome, $d_i = chevron.l s_i, hat(U) chevron.r + p_"dec,i"$, plus smudging noise at a certified ratio of 64 to the decryption noise. A partial decryption reveals nothing reusable about $s_i$, so the number of claims is unbounded; this is what "$Q = infinity$" means. The noise budget is proved to stay below $p_(61) slash 32$ for committees $(2, 2)$, $(2, 3)$, $(3, 5)$, and $(5, 8)$ (`shipped_wibe1_ring71_noise_lt_p61_div_32`).
+The first is Sybil key extraction. If committee members answered each claim with a noise-free projection of their secret onto the claimant's identity, $S dot phi("id")$, then a claimant who registered enough fake identities could solve the resulting linear system. With an invertible selection of $m_s = 256$ queries, the answers reveal $Delta dot S$, the whole master secret. `WitnessKemAndPolicyRabe.lean` proves this recovery as a counterexample theorem. An earlier design limited the damage by capping claims at 25. `DRGWIBE1` instead answers every claim with a partial decryption of that specific ciphertext's fresh syndrome, $d_i = chevron.l s_i, hat(U) chevron.r + p_"dec,i"$, plus smudging noise at a certified ratio of 64 to the decryption noise. The per-ciphertext construction drops the earlier fixed query cap. Its privacy argument depends on the distribution of the syndromes and the smudging assumption. The noise budget is proved to stay below $p_(61) slash 32$ for committees $(2, 2)$, $(2, 3)$, $(3, 5)$, and $(5, 8)$ (`shipped_wibe1_ring71_noise_lt_p61_div_32`).
 
 The second is a chosen-ciphertext oracle. If a sender could submit an arbitrary $hat(U)$, the committee's partial decryptions would become an oracle on chosen inputs. Every ciphertext therefore carries a `Phi71LnpLiteZk` well-formedness proof $Pi_"wf"$ that $hat(U) = A^T r_c + e_"eff"$ for short $r_c$ and $e_"eff"$.
 
-The third is a share thief. Partial decryptions travel through relays and the settlement daemon. If they travelled in the clear, any relay could combine them and take the payment. Each seat instead encrypts its `2,170 B` share to a one-time `ML-KEM-1024` key that the claimant derived for that seat from their passkey: a per-seat 64-byte seed under `"DRG/WIBE/EPH/v1"`, committed together as `eph_root`.
+The third is a share thief. Partial decryptions travel through relays and the settlement daemon. If they travelled in the clear, any relay could combine them and take the payment. Each seat instead encrypts its `2,170 B` share to a one-time `ML-KEM-1024` key that the claimant derived for that seat from their passkey using a per-seat 64-byte seed under `"DRG/WIBE/EPH/v1"`, committed together as `eph_root`.
 
 The fourth is a lying seat. A seat that returns garbage would block the claim, and a claimant who could accuse seats freely could frame honest ones. When a share fails to decrypt or verify, the claimant publishes that seat's 64-byte KEM seed, `seed_i`. Anyone can then re-derive the seat's key, decapsulate its ciphertext, and check its share against the seat's commitment, with no zero-knowledge proof involved. The check convicts a bad share or a bad encapsulation with certainty (`bad_share_deterministically_convicted`, `bad_kem_deterministically_convicted`), never convicts an honest seat (`honest_seat_never_slashed`), and reveals nothing about the other seats' keys (`fault_seed_isolation`). A seat that withholds its opening is not exonerated by silence (`missing_opening_never_exonerates`).
 
-#example-box([Alice pays `github:bob`; Bob claims and graduates])[
-  *Deposit.* Alice posts to `/v1/wibe/deposit` with the condition "a `pqtlsn` notary quorum attests that the GitHub handle `bob` is controlled by the claimant". The daemon first checks whether that gate has already graduated to a directory entry; it has not. It draws a random `claim_seed`, derives an escrow key $"sk_escrow" = "TS"("DRG/WIBE/ESCROW-SK/v1|" || "claim_seed" || "gate_id")$, mints a `DRGPOOL5` note to the escrow owner root, and encrypts the claim material (seed, escrow key, leaf, amount, note preimage) under `DRGWIBE1` to the gate. On L1 the deposit leaves only `64 B`: the note commitment and the memo hash. The `18,212 B` header travels off chain.
+#example-box([Alice pays `github:bob` before Bob enrolls])[
+  *Deposit.* Alice submits a GitHub condition to `/v1/wibe/deposit`. For a new gate the daemon draws `claim_seed`, derives the escrow spending key, creates a Pool5 escrow note and encrypts the recovery data under `DRGWIBE1`. The reported `64 B` footprint counts the note commitment and memo hash. The ciphertext and its proof need separate storage.
 
-  *Onboarding.* Days later Bob installs a wallet. His passkey's PRF output yields his spending key, his owner root, and, for this claim, a one-time tree of three per-seat `ML-KEM-1024` keys committed as `eph_root`. He obtains a `PqtlsnGithubReceipt` binding the handle `bob`, the TLS transcript, his `eph_root`, and the notaries' attestation.
+  *Release.* Bob derives three one-time seat keys from his passkey and supplies their root with the attested handle. At `/v1/wibe/claim` the action `extract_blinded_shares` requests two shares. The daemon test signs a sample transcript with a fixture key. It runs all three Standard128 seats locally and creates the escrow secret itself. Independent custody and live account verification require separate evidence.
 
-  *Claim.* Bob sends the claim through a blind onion route whose reply comes back over a `180 B` one-MAC SURB limited to `2,048 B`, so neither the daemon nor the relays learn his network location. The daemon asks seats 0 and 2 for blinded partial decryptions; each returns a `2,170 B` share encrypted to Bob's per-seat key. The cohort handles the request in one round and learns none of the payload. If seat 2's share had failed to verify, Bob would publish seat 2's 64-byte seed and seat 2 would be convicted.
+  *Pickup.* The compact reply cell holds at most `2,048 B`. Even one `2,170 B` share exceeds it. The daemon returns a pickup token for the larger response in its memory cache. Bob needs to retrieve the ciphertext, signed shares and escrow opening while they are available. A direct pickup also reveals the connection to the daemon.
 
-  *Sweep and graduation.* Bob unblinds both shares, combines them, and recovers `claim_seed`. He submits a `Pool5JoinSplit` at `Standard128` that spends the escrow note to his own root. The daemon binds the sweep to the exact escrow nullifier, asset, and amount, builds a one-MAC introduction SURB and a `NamingRecord` with `record_seq = 0`, and calls `register_wibe_graduated`, which keys the record under `"DRGNAME/WIBE-GATE-KEY/v1" || gate_id` and consumes the escrow nullifier so the graduation cannot be repeated. A hijacker who tries to graduate the gate to a different root, or a downgrade to `Everyday80`, is refused.
+  *Sweep.* Bob verifies the share signatures, unblinds the shares and recovers the note. He submits `sweep_and_graduate` with a Standard128 JoinSplit. The fixture checks the escrow nullifier, asset and amount, refuses an unrelated spend and a lower profile, and registers the gate. The output goes to the Layerless Spine tree. The test checks its opening with chain submission disabled.
 
-  *Next payment.* When Alice pays `github:bob` again, the deposit handler finds the graduated entry and seals a `2,126 B` `DRGDISC2` envelope directly to Bob's key. No committee is involved.
+  *Next payment.* After a directory reload, a sender can use the same gate to obtain a direct `DRGDISC2` envelope. Bob still needs the right tree, a current opening and a supported spend path for the earlier note.
 ]
 
 #figure(
@@ -223,29 +231,48 @@ The fourth is a lying seat. A seat that returns garbage would block the claim, a
       ("Bob", "new passkey", rgb("#f3f7ee")),
     ),
     (
-      ("msg", 0, 1, "1. deposit to github:bob", "64 B on L1; 18,212 B header"),
-      ("note", 3, "PRF -> keys, eph_root;\npqtlsn GitHub receipt"),
+      ("msg", 0, 1, "1. deposit to github:bob", "64 B anchor, 18,212 B header"),
+      ("note", 3, "PRF -> keys, eph_root\nsigned fixture receipt"),
       ("msg", 3, 1, "2. claim over blind SURB", "receipt + eph_root"),
       ("msg", 1, 2, "3. extract blinded shares", "seats 0 and 2"),
-      ("msg", 2, 3, "4. 2,170 B shares", "each sealed to Bob's seat key"),
-      ("msg", 3, 1, "5. sweep_and_graduate", "join-split + register_wibe_graduated"),
-      ("msg", 0, 3, "6. next payment: DRGDISC2", "2,126 B, no committee"),
+      ("msg", 2, 1, "4. two sealed shares", "2,170 B each"),
+      ("msg", 1, 3, "5. pickup token", "retrieve cached response"),
+      ("msg", 3, 1, "6. sweep_and_graduate", "join-split + register_wibe_graduated"),
+      ("msg", 0, 3, "7. direct DRGDISC2", "2,126 B, no committee"),
     ),
     col-spacing: 3.9,
     row-step: 0.92,
   ),
-  caption: [The `github:bob` claim. The committee answers once, with shares only Bob can open; graduation registers Bob in the directory so that later payments skip the committee.],
+  caption: [The daemon's local GitHub fixture with Bob as claimant. The seat column identifies a protocol role. All three seats run in the daemon. The compact return path carries a locator for the full response.],
 ) <fig-wibe-claim>
 
-=== Air-gapped senders: DRGBLE1
+=== Reading an encrypted grant and exercising it <sec-mesh-release>
 
-The last case is a registered recipient and a sender who cannot run PIR: an offline signer, a hardware device, or a sender who must not touch the network. Registration-based encryption (#link(<appC-rbe-ble>)[Appendix C.4]) fits. Users register ordinary Module-LWE public keys $"pk"_"id" = B s_"id" + e_"pk" mod p_(61)$ with a transparent curator, who folds them into an accumulator. The sender holds only the accumulator root and a public seed, `(crs_seed, root_y)`, and can encrypt to any registered identity.
+Suppose the payload is a grant to settle up to 500 units on tab `(71, 42)` through era 50. Alice wants an auditor to read it. She wants only the payee to settle. The SDK test `mesh_release.rs` builds a call for tick 350 with a payer-authenticated delegation link. The caller's signature is still missing.
 
-`DRGBLE1` organizes the registry as a depth-12 ternary tree ($3^(12) = 531 thin 441$ slots) filled by 3-choice Cuckoo hashing: each identity has three candidate slots $h_0, h_1, h_2$, an insertion that finds all three full evicts an occupant to one of its other candidates, up to `512` kicks, and a failed insertion rolls back completely. The documented load factor exceeds 90%, and the test suite exercises 88.5% on a $3^5$-slot tree. Arity 3 minimizes the cost of a path: `486` column blocks, against `512` for a binary tree and `8,192` for a 256-ary Verkle-style tree (`ble_arity_cost_minimized_at_ternary`). Internal levels compress through an approximate gadget that drops 36 low bits, $G_"int" = 2^(36) I_kappa$, and every leaf binds both a 384-bit identity tag and the public key (@fig-ble1-cuckoo-tree):
+The auditor opens a `DRGRABE1` role slot. The payee obtains the fallback secret through seats 0 and 2 of a three-seat `DRGWIBE1` committee. Both recover exactly the same bytes. The role policy ID binds the root, canonical region, operation mask and expiry. The WIBE fixture pins a digest that also binds the envelope hash and the claimant's ephemeral key root. This exact-anchor check accepts a fixed witness. It never asks a running Bushel whether a discharge is still fresh.
+
+#block(breakable: false, manual-table(
+  (130pt, 114pt, 1fr),
+  [*Submission*], [*Host verdict*], [*Reason*],
+  [Auditor signs as caller], [`BadLinkTag`], [The payer authorized the named payee.],
+  [Payee sends the draft], [`BadCallTag`], [The holder must authenticate this call.],
+  [Payee signs tick 501], [`BudgetExceeded`], [The grant caps settlement at 500.],
+  [Payee signs tick 350], [Accepted once], [A retry has the old sequence.],
+  [Payee signs tick 400 at era 51], [`GrantExpired`], [The release witness still verifies. The grant ended at era 50.],
+))
+
+This test uses a local keyring, a test floor and an explicit link. The daemon's `auth_grant_b64` test transports example bytes. #link(<ch-qsag>)[Chapter 12] follows a separate call whose intermediate delegator stays hidden. In all three cases the recipient can keep a copy after the owner rotates keys. A rotated key changes future delivery. The object decides which future actions are valid.
+
+=== Offline senders with DRGBLE1
+
+The last case is a registered recipient and an offline signer who cannot run PIR. Registration-based encryption (#link(<appC-rbe-ble>)[Appendix C.4]) fits. Users register ordinary Module-LWE public keys $"pk"_"id" = B s_"id" + e_"pk" mod p_(61)$ with a transparent curator, who folds them into an accumulator. The sender holds only the accumulator root and a public seed, `(crs_seed, root_y)`, and can encrypt to any registered identity.
+
+`DRGBLE1` organizes the registry as a depth-12 ternary tree ($3^(12) = 531 thin 441$ slots) filled by 3-choice Cuckoo hashing. Each identity has three candidate slots $h_0, h_1, h_2$. An insertion that finds all three full evicts an occupant to one of its other candidates, up to `512` kicks, and a failed insertion rolls back completely. The documented load factor exceeds 90%, and the test suite exercises 88.5% on a $3^5$-slot tree. Arity 3 minimizes the cost of a path at `486` column blocks, against `512` for a binary tree and `8,192` for a 256-ary Verkle-style tree (`ble_arity_cost_minimized_at_ternary`). Internal levels compress through an approximate gadget that drops 36 low bits, $G_"int" = 2^(36) I_kappa$, and every leaf binds both a 384-bit identity tag and the public key as in @fig-ble1-cuckoo-tree with
 $ y_"leaf" = A_"tag" G_"tag"^(-1)("tag") + A_"pk" G_"leaf"^(-1)("pk") mod p_(61). $
 Since the sender does not know which of the three candidate slots holds the recipient, it encrypts along all three paths.
 
-The tag term closes a roommate attack. Without it, a leaf commits only to a public key, and a corrupted user `carol` who occupies one of Bob's candidate slots holds a valid secret key for that path; she decrypts the copy of Bob's ciphertext sent along her slot with advantage 1. With the tag term, the leaf value differs by $A_"tag" G_"tag"^(-1)("tag"_"carol") - A_"tag" G_"tag"^(-1)("tag"_"bob")$, which is non-zero whenever the tags differ (`gadget_diff_nonzero_of_tag_ne`). The Lean proof of the roommate hop (`ble_leaf_corrupted_roommate_hop`) argues over a scalar prime modulus. The deployed ring is the field $FF_(p_(61)^(70))$, where every non-zero difference is invertible, and the implementation forces the tag's low bit to `1` so that no tag is zero.
+The tag term closes a roommate attack. Without it, a leaf commits only to a public key, and a corrupted user `carol` who occupies one of Bob's candidate slots holds a valid secret key for that path. She decrypts the copy of Bob's ciphertext sent along her slot with advantage 1. With the tag term, the leaf value differs by $A_"tag" G_"tag"^(-1)("tag"_"carol") - A_"tag" G_"tag"^(-1)("tag"_"bob")$, which is non-zero whenever the tags differ (`gadget_diff_nonzero_of_tag_ne`). The Lean proof of the roommate hop (`ble_leaf_corrupted_roommate_hop`) argues over a scalar prime modulus. The deployed ring is the field $FF_(p_(61)^(70))$, where every non-zero difference is invertible, and the implementation forces the tag's low bit to `1` so that no tag is zero.
 
 #figure(
   kind: image,
@@ -290,34 +317,28 @@ The tag term closes a roommate attack. Without it, a leaf commits only to a publ
       Bob decrypts this copy.
     ], rgb("#f3faf4"), rgb("#2f6b3c"))
     leaf(10.70, 15.70, [Slot $h_2$: other occupant], [
-      Empty or unrelated slot;\
+      Empty or unrelated slot\
       the sender encrypts on all 3 paths\
       and anchors 96 B on L1.
     ], rgb("#f5f8fc"), rgb("#1f4e78"))
     content((7.9, 0.25), text(size: 7.3pt, style: "italic", fill: luma(65))[
-      3-choice Cuckoo, 512 kicks with rollback; erasure-coded availability; hiding decryptability proof
+      3-choice Cuckoo, 512 kicks with rollback · erasure-coded availability · hiding decryptability proof
     ])
   }),
-  caption: [`DRGBLE1` depth-12 ternary 3-choice Cuckoo tree. The sender encrypts along all three of Bob's candidate paths; the tag term in each leaf keeps a corrupted roommate from opening the copy sent along its slot.],
+  caption: [`DRGBLE1` depth-12 ternary 3-choice Cuckoo tree. The sender encrypts along all three of Bob's candidate paths. The tag term in each leaf keeps a corrupted roommate from opening the copy sent along its slot.],
 ) <fig-ble1-cuckoo-tree>
 
-The security proof is a chain of $3 L + 5$ hybrids that telescopes from the root down. Each of the $3 L$ internal-level hops (three paths, $L$ levels) replaces one level's encryption by uniform, at the cost of one Module-LWE advantage and one smudging term (`ble_level_hop_reduces_to_mlwe_and_smudge`, summed by `ble_internal_telescoping_sum`). One further hop handles the public-key Module-LWE assumption, and three leaf hops handle the three kinds of slot: empty, occupied by a corrupted roommate, and occupied by the uncorrupted target. The final game is ideal and uniform, and the bound is doubled for the two challenge messages (`cuckoo_ble_ind_cpa_security_bound`). The decryption noise is proved below $p_(61) slash 32$ for depths 6, 8, 10, and 12 (`shipped_ring71_cuckoo_ble_noise_lt_p61_div_32`).
+The security proof is a chain of $3 L + 5$ hybrids that telescopes from the root down. Each of the $3 L$ internal-level hops (three paths, $L$ levels) replaces one level's encryption by uniform, at the cost of one Module-LWE advantage and one smudging term (`ble_level_hop_reduces_to_mlwe_and_smudge`, summed by `ble_internal_telescoping_sum`). One further hop handles the public-key Module-LWE assumption, and three leaf hops handle the empty slots, corrupted roommates and the uncorrupted target. The final game is ideal and uniform, and the bound is doubled for the two challenge messages (`cuckoo_ble_ind_cpa_security_bound`). The decryption noise is proved below $p_(61) slash 32$ for depths 6, 8, 10, and 12 (`shipped_ring71_cuckoo_ble_noise_lt_p61_div_32`).
 
 An air-gapped ciphertext along three depth-12 paths is large, and a sender could grief a recipient by posting one that does not decrypt. `DRGBLE1` therefore puts only a `96 B` `OnChainBleAnchor` on chain, a 48-byte note commitment and a 48-byte data-availability root, keeps the ciphertext in `TensorZoda` erasure-coded storage, and attaches a hiding `Phi71LnpLiteZk` proof that the stored ciphertext decrypts correctly for the registered recipient.
 
 #spec-card(
   "Threshold witness encryption (DRGWIBE1) and air-gapped Module-BLE (DRGBLE1)",
   tag: "DRGWIBE1 · 64 B L1 / DRGBLE1 · 96 B L1",
-  purpose: [Encrypt to unregistered handles, policies, or registered users reached by an air-gapped sender, with no persistent master-key holder.],
-  inputs: [`DRGWIBE1`: gate condition, $Pi_"wf"$, claimant receipt with `eph_root`. `DRGBLE1`: `(crs_seed, root_y)`, recipient identity, availability root.],
-  outputs: [`DRGWIBE1`: blinded `2,170 B` shares, combined claim, directory graduation. `DRGBLE1`: three-path ciphertext with `96 B` anchor.],
-  law: [`shipped_wibe1_ring71_noise_lt_p61_div_32`; `honest_seat_never_slashed`; `bad_share_deterministically_convicted`; `fault_seed_isolation`; `cuckoo_ble_ind_cpa_security_bound`; `ble_arity_cost_minimized_at_ternary`.],
-  refusals: [Missing or invalid $Pi_"wf"$; corrupted share (convicted via `seed_i`); graduation to a different root; repeated graduation of one gate; Cuckoo insertion beyond 512 kicks (rolled back); invalid availability proof.],
+  purpose: [Encrypt to unregistered handles, policies, or registered users reached by an air-gapped sender, under a threshold or accumulator policy.],
+  inputs: [`DRGWIBE1` takes a gate condition, $Pi_"wf"$, claimant receipt with `eph_root`. `DRGBLE1` takes `(crs_seed, root_y)`, recipient identity, availability root.],
+  outputs: [`DRGWIBE1` yields blinded `2,170 B` shares, combined claim, directory graduation. `DRGBLE1` yields a three-path ciphertext with `96 B` anchor.],
+  law: [`shipped_wibe1_ring71_noise_lt_p61_div_32`, `honest_seat_never_slashed`, `bad_share_deterministically_convicted`, `fault_seed_isolation`, `cuckoo_ble_ind_cpa_security_bound`, `ble_arity_cost_minimized_at_ternary`.],
+  refusals: [Missing or invalid $Pi_"wf"$, corrupted share (convicted via `seed_i`), graduation to a different root, repeated graduation of one gate, Cuckoo insertion beyond 512 kicks (rolled back), invalid availability proof.],
   proof: [Dsig/Crypto/{SecGatedRelease,WitnessKemAndPolicyRabe,CuckooModuleBleRbe}.lean · dsig-dark-coord/src/{sec_gated_release,cuckoo_module_ble}.rs],
-)
-
-#counterexample-box(
-  "Key-distribution designs that fail",
-  [Noise-free projection extraction in `DRGWIBE1` gives up the master secret to $m_s = 256$ Sybil claims; smudged per-ciphertext partial decryptions remove the bound on claims. A Cuckoo leaf without the identity-tag term lets a corrupted roommate decrypt the copy sent along its slot with advantage 1; the tag term makes the two leaves differ. A 256-ary registry tree costs `8,192` column blocks per path, against `486` at arity 3. A thirteenth `DRGRABE1` slot pushes the packet past `4,096 B`.],
-  src: "Dsig/Crypto/{WitnessKemAndPolicyRabe,CuckooModuleBleRbe}.lean",
 )

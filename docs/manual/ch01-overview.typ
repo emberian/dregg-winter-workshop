@@ -1,156 +1,199 @@
 #import "_style.typ": *
-#import "_diagrams.typ": *
 
 = Overview <ch-overview>
 
-== Validity and ordering
+== Can Bob collect the stipend?
 
-Whenever one machine asks another to accept a state transition—moving a bearer asset, invoking a remote capability, or publishing the outcome of a computation—two independent questions arise. First is *validity*: did the computation obey the rules of its program and the authority of the capabilities it consumed? Second is *ordering*: if two mutually distrusting strangers might try to consume the same scarce capability in incompatible ways, which transition wins?
+Alice runs a project treasury. She gives Bob the right to draw one stipend.
+Bob submits a request, receives an acknowledgment and closes his laptop.
+That evening the treasury moves to a different host. When Bob returns,
+the old host is gone. His wallet shows nothing.
 
-Most distributed ledger designs start from a tempting shortcut: put every program, every byte of user memory, and every message on one globally replicated state machine. That shortcut answers both questions at once, because every validator re-executes every step in one global sequence. The cost of collapsing them, however, is severe. A bilateral payment between peers, a local state update over gigabytes of private records, or a pure mathematical derivation must still pay global gas fees, wait for consensus finality, and disclose its inputs or metadata to the world, even when no stranger double-spend hazard exists.
+Should Bob retry? Consider two histories. In the first, the request reached
+a queue and stopped there. In the second, the treasury paid, but Bob lost
+the reply before he learned where to look. His observations are identical.
+A client that simply repeats the payment can spend twice. A client that
+assumes success can strand the first request. The design of a distributed
+computer has to tell Bob how to distinguish these cases.
 
-If we instead try the opposite extreme—classical distributed object systems such as E and Agoric CapTP (#link(<appA-captp>)[Appendix A.3])—local execution is fast and private, and ordinary message passing touches no global ledger. Yet that model breaks down as soon as two machines do not trust one another's host runtime. Hardware page tables and capability spaces stop at the chassis wall: a malicious remote host can silently alter its bytecode, ignore a read-only marker, or fork its memory and tell two conflicting stories to two peers.
-
-DreggOS separates validity from ordering and closes the cross-host trust gap with cryptography. Validity is a mathematical property of a transition and its private witness: with a succinct post-quantum zero-knowledge proof (#link(<app-iops-proximity>)[Appendix B]), any recipient can check validity locally in milliseconds without re-running the computation, reading the sender's private memory, or contacting a global network. Ordering is needed only at the boundary where a linear, non-copyable capability crosses a *stranger trust cut* where equivocation is possible. Monotonic deductions (proving a Lean 4 theorem, notarizing an HTTPS response, or attesting an inference pass), commutative lattice updates (such as interval narrowing in an `LVar`), and turns inside a known peer cohort require zero global consensus.
-
-#rationale("Extending a capability microkernel across the network")[
-  On a single processor, a capability kernel such as seL4 or KeyKOS (#link(<appA-confused-deputy>)[Appendix A.1]) enforces isolation without placing application policy inside the kernel. The kernel provides unforgeable capability slots, guarded memory pages, and message endpoints; filesystems, network stacks, and user servers live in confined userland domains.
-
-  DreggOS applies that same discipline across mutually distrusting machines. Within a single trust domain, objects run at native speed. Across a trust cut, every message carries a `sem_vm` proof certifying that the sender's private execution locus ran its pinned class code, respected every capability caveat, and left untouched memory frames intact. An external ordering anchor is consulted only when burning a scarce nullifier that strangers could otherwise double-spend.
-]
-
-#figure(
-  diagram(
-    spacing: (8pt, 16pt),
-    node-stroke: 0.7pt + luma(60),
-    edge-stroke: 0.8pt + rgb("#1f4e78"),
-    node((0, 0), fill: rgb("#eef4fa"), inset: 7pt, corner-radius: 4pt, width: 128pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Alice's `Lair #42`* _(Private Locus)_\
-      #text(size: 7.9pt)[
-        • `PrefixRadixUmem` (`50 B` frames)\
-        • `Cell (7, 1)` & `SoonTable`\
-        • `BeltLatch` sequence chain
-      ]
-    ],
-    node((2, 0), fill: rgb("#eef4fa"), inset: 7pt, corner-radius: 4pt, width: 128pt)[
-      #set par(justify: false, leading: 0.42em)
-      *Bob's `Lair #99`* _(Peer / Cohort)_\
-      #text(size: 7.9pt)[
-        • Browser `Cipherclerk` / daemon\
-        • Local `sem_vm` verify (`3–25 ms`)\
-        • Standing `ReactiveTrigger`s
-      ]
-    ],
-    edge((0, 0), (2, 0), "<->", label: text(size: 8pt)[
-      *Tier 0/1 P2P CapTP + `sem_vm` Proof*\
-      _(`0` chain touches for `@confluent` & peer turns)_
-    ]),
-    node((1, 1), fill: rgb("#f3f7ee"), inset: 8pt, corner-radius: 4pt, width: 224pt)[
-      *`sem_vm` + `48 B` `DRGLINK/BUS/v1` Cospan Bus*\
-      #text(size: 8.2pt)[
-        Folds `Bushel` turns, `.zolean` floor certificates, `pqtlsn` web facts,\
-        `MicroVoleith` PoI, and `Soonvar<T>` cuts into one hiding receipt
-      ]
-    ],
-    edge((0, 0), (1, 1), "->"),
-    edge((2, 0), (1, 1), "->"),
-    node((1, 2), fill: rgb("#fbf5ec"), inset: 8pt, corner-radius: 4pt, width: 280pt)[
-      *Tier 2 External Ordering Anchor* _(Hired Only on Stranger Linear Cuts)_\
-      #text(size: 8.2pt)[
-        `NecessityState` (`StatelessGapAccumulator` + `ClockWheel`)\
-        Settled on Layerless Spine · Solana `SBPFv3` · Cancun EVM (`Jaune`)
-      ]
-    ],
-    edge((1, 1), (1, 2), "->", bend: -14deg, label-side: right, label: text(size: 7.8pt)[
-      *`Anchorcall`* _(downcall: roots, nullifiers, commits)_
-    ]),
-    edge((1, 2), (1, 1), "->", bend: -14deg, label-side: right, label: text(size: 7.8pt)[
-      *`Powercall`* _(upcall: `consumePort` / `sendAsync -> Soonvar`)_
-    ]),
-  ),
-  caption: [Separation of private execution (`Lair`s and `sem_vm`) from global ordering (`NecessityState` anchors). Peers exchange proof-carrying capability messages directly; an ordering anchor is invoked only to prevent stranger double-spends.],
-) <fig-overview-arch>
-
-== Core kernel abstractions
-
-Every protocol in DreggOS is composed from six kernel abstractions. Separating their responsibilities prevents two common architectural mistakes in decentralized systems: treating a public blockchain as if it had private RAM ("chain-as-vat"), and tying an application's asset identity to one frozen circuit hash or one inescapable chain.
+DreggOS separates three questions.
 
 #manual-table(
-  (88pt, 1fr, 130pt),
-  [*Abstraction*], [*Role in DreggOS*], [*What it is not*],
-  [*1. `Lair`*],
-  [Private execution and confinement home (a browser `Cipherclerk` vault, a local workstation daemon, an attested hardware enclave, or a bonded virtual cohort) holding private radix memory, capability export tables, and an outbound `BeltLatch` anti-equivocation chain.],
-  [*Not* a blockchain. Chains hold zero private state.],
-  [*2. `Cell`*],
-  [A mobile, membrane-bounded durable object instance (`CellId = (BushelId, InstanceId)`) living inside a `Lair` over `PrefixRadixUmem`. Each `Cell` carries its own independent `OrderingDomain` and can migrate across anchors in two phases without freezing sibling `Cell`s.],
-  [*Not* a raw memory slice, and *not* pinned forever to one chain.],
-  [*3. `Bushel` & `MetaBushel`*],
-  [An anchor-free protocol class defining state transitions, asset conservation laws (`AssetId == BushelId`), optional transfer hooks, and an immutable `.zolean` safety-and-liveness floor (`FloorTheory`). Every `Bushel` is itself an instance of `MetaBushel`.],
-  [*Not* a single immutable circuit VK that forks asset IDs on upgrade.],
-  [*4. `Soonvar<T>`*],
-  [A single-assignment, cryptographically constrained dataflow variable unifying asynchronous CapTP promises with pending proof holes. Supports calling methods *on* an unresolved target (`call_on_soon`), monotonic `@confluent` interval narrowing (`LVar`), deadline cascades, and standing multi-fire reactive streams.],
-  [*Not* a blocking RPC that freezes the caller's `Lair`.],
-  [*5. `NecessityState` Anchor*],
-  [Minimal public finality and non-equivocation substrate maintaining only what strangers need to prevent double-spends: an eternal sorted-gap nullifier tree (`lo < nf < hi`), a mortal hierarchical `ClockWheel`, and append-only state and commitment roots.],
-  [*Not* a general-purpose VM executing user application logic.],
-  [*6. `Anchorcall` & `Powercall`*],
-  [The narrow bidirectional syscall membrane between `Lair`s and external chains: `Anchorcall`s are 4-verb downcalls (`Lair -> Anchor`, plus chained `RotateStmt` root transitions); `Powercall`s are synchronous or offer-safe asynchronous upcalls (`Host Contract -> DreggOS`).],
-  [*Not* ad-hoc per-application bridge contracts.],
+  (74pt, 1fr, 1fr),
+  [*Question*], [*What the receiver checks*], [*How it can still fail*],
+  [*Validity*], [The authorized method consumed the right input, obeyed its rules and produced the claimed effect.],
+  [A valid calculation can start from a balance that the treasury never held.],
+  [*Ordering*], [The receiver recognizes one successor of the treasury's current state. The stipend right cannot be used twice.],
+  [Two individually valid successors can compete for the same funds.],
+  [*Recovery*], [The wallet can find the winning output, open it and exercise its rights under the current policy.],
+  [A digest can identify exactly the data Bob needs while leaving him unable to obtain it.],
 )
 
-== Following one turn end to end
+A fourth question runs through all three. *Who learns what?* A program
+may keep its input hidden from a public verifier while revealing it to a
+worker. A payer can send an encrypted note while a public observer sees
+the fee, time and size of the transaction. Every privacy claim in this
+book has a particular observer.
 
-To keep the formal definitions concrete across Chapters 2 through 6, we will follow a single running scenario: Alice operates a browser `Cipherclerk` vault, *`Lair #42`*, hosting a project treasury instance *`Cell (7, 1)`* (an instance of *`Bushel #7`*, which issues `AssetId = 7`) alongside a sibling grant pool *`Cell (7, 2)`*. Inside `Cell (7, 1)`'s prefix-radix memory, bit prefix `[0, 0]` holds an immutable read-only fee schedule, prefix `[0, 1]` holds the active balance ledger, and prefix `[1]` holds `4 GiB` of historical audit memos collapsed during ordinary turns into a single 50-byte digest `0x9a3f...71c2`.
-
-When Alice invokes a payout or sends a shielded `DRGPOOL5` note from `Cell (7, 1)` to Bob's `Lair #99`, her `Lair` executes four stages:
-
-#pseudocode("Lifecycle of a proof-carrying Lair turn (Alice's Lair #42)")[
-  1. Frame private memory:
-     Open only the active prefix `p_active = [0, 1]` (and read-only `[0, 0]`) in
-     `PrefixRadixUmem`; replace the untouched 4 GiB sibling `[1]` with its
-     50-byte `blindSibling` digest `0x9a3f...71c2`.
-
-  2. Check capability caveats & step state:
-     Verify `SwissCap` membership in `lair.exports`, live `MembraneRegistry` stack,
-     and single-use third-party caveat `DischargeToken`s; compute `post_umem_root`
-     and linear port commitments (48 B salted `DRGLINK/BUS/v1` digests).
-
-  3. Weld sub-proofs inside `sem_vm`:
-     Compose the `Bushel #7` method book with any required side-proofs (e.g., `Qrom128`
-     Proof-of-Innocence, `.zolean` floor/policy theorem, or `pqtlsn` web attestation)
-     by matching their shared 48 B `DRGLINK/BUS/v1` port digests in zero knowledge.
-
-  4. Settle according to `OrderingDomain`:
-     - If `@confluent` (Tier 0) or bilateral/cohort peer turn (Tier 1):
-       Sign the next `BeltLatch` sequence link and transmit directly over P2P / onion SURB.
-     - If stranger linear spend (Tier 2):
-       Submit `Anchorcall` (or fold into a `DagPcd` Spine `RotateStmt`) burning the
-       global `NullifierClass`-tagged nullifier in `StatelessGapAccumulator` / `ClockWheel`.
+#rationale("Why separate execution from ordering?")[
+  Alice can compute the proposed payment privately. Bob can check a receipt
+  without possessing the rest of her ledger. Carol, another payee, needs a
+  way to tell whether the balance Alice offered her has already been spent.
+  They can agree on the winning debit without giving Carol access to the
+  treasury's payroll. The scarce right determines where agreement is needed.
 ]
 
-Throughout the next five chapters, we will watch this same treasury `Cell (7, 1)` guard its capabilities with membranes (Chapter 2), accept a permissionless circuit optimization dropping its proving cost from `1,000` rows to `600` rows while rejecting a `200`-row feature-dropping lobotomy (Chapter 3), pipeline an escrow deposit `s_2 = call_on_soon(s_1, deposit(...))` in a single network flight (Chapter 4), migrate from `LocalPeer` to Solana without interrupting sibling `Cell (7, 2)` (Chapter 5), and weld its hiding `ZKU1` receipt across a 48-byte cospan port to a `MicroVoleith` Proof-of-Innocence (Chapter 6).
+== The machine and its interfaces
 
-#example-box("Running trace state map (Alice's Lair #42 across Chapters 1–6)")[
-  For quick reference while reading the kernel chapters, the table below anchors the concrete identifiers carried through our running example:
+A participant has a private execution environment called a *Lair*.
+It stores objects and controls which operations can cross its boundary.
+A capability names authority to perform a particular action. Bob can
+hold a capability to withdraw the stipend while having no authority to
+change the treasury's fee schedule. A service can receive a narrower
+right to deliver an already authorized reply. The distinction matters
+most when the principal who granted the right has left.
 
-  #manual-table(
-    (74pt, 122pt, 1fr),
-    [*Chapter*], [*Concrete objects*], [*Operation demonstrated*],
-    [Ch. 2], [`Lair #42`, `Cell (7, 1)`, `[0, 1]` vs `[1]`], [Bob draws a stipend via attenuated `SwissCap` `0x104` under membrane `m_1`; `4 GiB` archive under `[1]` collapses to `50 B` digest `0x9a3f...71c2`; `BeltLatch` advances `17 -> 18`.],
-    [Ch. 3], [`Bushel #7`, `AssetId = 7`], [Permissionless `MeasureRatchet` cuts proving cost `1,000 -> 600` rows with `AssetId = 7` intact; a `200`-row candidate dropping `spendPartial` is refused as `.goodhartFeatureLoss`.],
-    [Ch. 4], [`Soonvar`s `s_1 -> s_2 -> s_3`], [Alice pipelines `openEscrow`, `call_on_soon(s_1, deposit(500))`, and `notify(s_2)` in one flight; `@confluent` narrowing `[0, ∞] -> [490, 510]` trips Bob's `lo >= 480` early guard.],
-    [Ch. 5], [`Cell (7, 1)` vs `Cell (7, 2)`], [`Cell (7, 1)` freezes on `LocalPeer` (`epoch 4`) and activates on Solana (`epoch 5`) via `FinalityReceipt`, while sibling `Cell (7, 2)` continues serving turns uninterrupted.],
-    [Ch. 6], [`48 B` port `0x4d8e...`], [Hiding `ZKU1` proof of `Bushel #7` welds horizontally to a `1.88 ms` `MicroVoleith` Proof-of-Innocence without cross-field recursion.],
-  )
+#figure(
+  block(width: 100%, inset: 11pt, fill: rgb("#f5f8fa"), radius: 3pt)[
+    #set par(justify: false, leading: 0.48em)
+    #set text(size: 9.6pt)
+    #let boxlet(title, detail, shade) = block(width: 100%, fill: shade, inset: 10pt, radius: 3pt)[
+      *#title* #linebreak() #detail
+    ]
+    #grid(columns: (1fr, 96pt, 1fr), align: horizon, gutter: 6pt,
+      boxlet([Alice · Lair 42], [Treasury state, grants and private witnesses], rgb("#dfebf5")),
+      align(center)[request ← #linebreak() → reply],
+      boxlet([Bob · Lair 99], [Invoice, credential and expected operation], rgb("#dfebf5")),
+    )
+    #v(6pt)
+    #align(center)[↓ proposed debit #h(26pt) evidence checked against local policy ↑]
+    #v(6pt)
+    #boxlet([Execution evidence], [The method, authenticated inputs and resulting state must agree with the same request. Where needed, PanZK supplies a proof.], rgb("#dfeee7"))
+    #v(5pt)
+    #align(center)[↓ consume the right once #h(26pt) recover the accepted output ↑]
+    #v(5pt)
+    #boxlet([Ordering and publication], [An accepted history records the winning transition. The participants also arrange storage and delivery of any material needed for later use.], rgb("#f6ebdb"))
+  ],
+  caption: [Responsibilities for one debit. Arrows describe information dependencies. A particular deployment can combine several roles in one process.],
+) <fig-overview-arch>
+
+#manual-table(
+  (101pt, 1fr, 1fr),
+  [*Interface*], [*What it contributes*], [*What Bob must know*],
+  [Lair], [Confinement, local policy, exported capabilities and private memory.], [Whose authority signed the operation and which state the signature covers.],
+  [Cell], [A durable instance with its own state and ordering domain.], [Which instance owes the stipend, even if a sibling uses the same code.],
+  [Bushel and MetaBushel], [A class defines transitions. Its upgrade rules restrict future implementations.], [Which method and version apply to his right, and what must survive an upgrade.],
+  [Soonvar], [An unresolved result on which later work can depend.], [The identity of the pending call and which kind of evidence can resolve it.],
+  [Ordering anchor], [A decision about incompatible uses of a resource. A nullifier can record one consumption.], [Which decision the treasury will honor and which publication he can check.],
+  [Powercall and Anchorcall], [A Powercall brings an external request to a Lair. An Anchorcall carries an authorized effect to a host.], [Which request he approved and which concrete host effect would satisfy it.],
+)
+
+A matching commitment links two claims only when both checks use the
+same meaning for the committed bytes. Nor does a valid signature force
+the recipient to honor a proposal. The receiver chooses the accepted
+program, source of state, policy and conditions for spending. A cryptographic
+proof can enforce those choices once they have been made explicit.
+
+== Following one turn end to end <treasury-turn>
+
+The treasury example is a design exercise used throughout the book.
+Several independent experiments test parts of it. No single run
+combines every feature below.
+
+Alice's treasury is `Cell (7, 1)` in `Lair #42`. Its sibling grant pool
+is `Cell (7, 2)`. Both use the class `Bushel #7`. In the treasury's
+prefix-addressed memory, `[0, 0]` holds a fee schedule, `[0, 1]` the
+active ledger and `[1]` an archive of four GiB of memos. Bob's
+`Lair #99` holds the attenuated grant `0x104`.
+
+*1. Bind the request.* Bob names the treasury, stipend right, amount,
+recipient and deadline. The host checks the method, the current membrane
+and any required discharge. A valid approval for a different amount
+must not suffice. Retain the original request before a message can leave.
+Reconstructing a similar-looking request from a later event loses the
+connection to Bob's approval.
+
+*2. Limit the private work.* A transition can read the schedule and
+update the ledger while carrying the untouched archive as a 50-byte
+sibling digest. That reduction helps because this calculation makes
+no query of the archive. If Bob is entitled to an original memo next
+year, someone must still retain the memo and the means of opening it.
+
+*3. Preserve the unresolved choice.* A pending call can survive a delay
+while the grant pool proceeds. A reply must resolve the very call that
+was parked. If the authority expires while it is outstanding, the policy
+must say which effects can still commit. A capability to complete a
+selected message need not include authority to select a new one.
+
+*4. Check the calculation.* Pin the method's public statement and accepted
+predecessor. A proof about an unspecified starting heap will not suffice.
+When computation crosses a participant boundary, the sender can supply
+authenticated data, a closed proof, or a narrower capability to finish
+the work. The required privacy and the availability of witnesses constrain
+that choice.
+
+*5. Commit and collect.* Whichever history owns the stipend right must
+serialize its use. Publication, opening a note and spending the note
+are separate events. Bob can lose the first reply and recover a receipt,
+yet still have no spendable balance. To complete this example, start a
+fresh wallet, find the output, check that it is unspent and exercise the
+withdrawal after Alice has gone.
+
+#counterexample-box("A completed call can still leave Bob unpaid")[
+  In a local delegated-settlement experiment the host recovered the original
+  receipt for 350 units and refused another use of the approval. The payee's
+  vault nevertheless held zero. The experiment had established a tab entry.
+  An independent collection path still had to move value to the payee.
+  Compare the later funded service exercise in #link(<ch-purchase>)[Chapter 21].
 ]
 
-== Structure of this book
+To test the whole design, interrupt each stage twice. First interrupt it
+immediately before the durable decision. Then lose the reply immediately
+afterwards. Start a fresh process with only the material promised to that
+participant. The first process should still be able to complete or recover
+under the stated conditions. The second must recognize the original result
+without producing a second effect. Repeat after a change of handler,
+program or anchor and while the sibling Cell is active.
 
-The chapters progress upward from the lowest capability and memory primitives to deployed financial, naming, and autonomous-agent protocols, followed by four self-contained pedagogical appendices for readers approaching DreggOS from either systems engineering or cryptography:
+== How to read the evidence
 
-- *Chapters 2–5 (The capability operating system):* Chapter 2 specifies `Lair` confinement, `BeltLatch`, `SwissCap` membranes, `Cipherclerk` WebAuthn key derivation, and `PrefixRadixUmem` spatial framing. Chapter 3 specifies `Bushel`, reflective `MetaBushel`, `.zolean` safety-and-liveness upgrade floors, and permissionless `MeasureRatchet` optimization. Chapter 4 specifies `Soonvar<T>`, callee-target pipelining, `LVar` interval narrowing, and standing `EventStream` triggers. Chapter 5 specifies `NecessityState`, stateless sorted-gap and `ClockWheel` accumulators, two-phase per-cell migration, `Anchorcall`s, and `Powercall`s.
-- *Chapters 6–7 (The semantic virtual machine and proof-carrying metatheory):* Chapter 6 specifies `sem_vm`, whole-book weakest-precondition verification (`SemBookWP`), hiding `ZKU1` openings, `DagPcd` causal-cone recursion, `48 B` `DRGLINK/BUS/v1` cospan cuts, and the four algebraic substrates. Chapter 7 specifies `.zolean` Lean 4 CIC verification, 128-bit SWAR custom inductives, and the four reflective tactic engines (`R_lrat_rup`, `R_farkas_lia`, `R_pac_grobner`, `R_cc_node`).
-- *Chapters 8–12 (Financial, naming, interchain, network-privacy, and committee protocols):* Chapter 8 specifies `DRGPOOL5`, dual-tree `SpineLeafMirror` cross-layer nullifiers, zero-wait `Qrom128` Proof-of-Innocence, zero-capital Flash `CoReceipt`s, `GR(2^128, 5)` Dark CoW batch auctions, and `dregg-tab` PayWord channels. Chapter 9 specifies one-step zero-reveal `ObliviousNaming`, `EpochPIR`, and the four escrow-free post-quantum encryption regimes (`DRGDISC2`, `DRGRABE1`, `DRGWIBE1`, `DRGBLE1`). Chapter 10 specifies unbounded-hop `Ring71` `RLWE-IPFE` and post-quantum adaptor PTLCs. Chapter 11 specifies `dregg-onion` HORNET routing, `180 B` `AffineSurbEnvelope` blind reply blocks, post-quantum `pqtlsn` web attestation, `dregg-id`, and `keygate` non-possession brokering. Chapter 12 specifies pure-quintic `Quintic Hem` signature aggregation (`QSAGHQM2`, `zk-Hem v2`, `QSAGIVC2`), symmetric `Cut-the-Hash` threshold validator custody, and `UniformBlindVC` anonymous credentials.
-- *Chapters 13–16 (Verifiable and confidential tensor computing, real-time worlds, the Public Operatorless Agent, and formal boundaries):* Chapter 13 specifies `TensorZoda` zero-overhead model availability, `StreamReinsPire` private-probe matrix-sketch auditing (`DRGRAA02`), batched `Four-Russians` and `WhirModelCheckpoint` verifiable inference, and VRF inverse-CDF sampling. Chapter 14 specifies `Dragon's Breath` (`DRGBRTH1`) two-axis droplet computing, $C_(127)^((7))$ Matrix-FHE private LoRA, `HFHSS` two-plane RNS truncation, `MaliciousTreeRam` DORAM, and collaborative `coAkita71`/`coZoda` proofs. Chapter 15 specifies kilohertz causal Silent-VOLE / fixed-point KKT physics, `aikwua` anti-kleptographic telemetry, and the *Public Operatorless Agent* (with dual Lean 4 and Veil 2.0 SMT verification). Chapter 16 records the eight-root Lean 4 mechanization ledger, outer trust boundaries, and bibliography.
-- *Appendices A–D (Self-contained foundations):* #link(<app-cap-systems>)[Appendix A] develops capability kernels, KeyKOS `Sensory` pointers, E/CapTP promise pipelining, `LVars`, CALM, and hierarchical timing wheels. #link(<app-iops-proximity>)[Appendix B] develops multilinear extensions, sumcheck, additive-subspace FFTs, the Johnson bound, WHIR, LogUp, Twist & Shout, QROM Fiat–Shamir, and Silent-VOLE/QuickSilver. #link(<app-lattices-pq>)[Appendix C] develops cyclotomic rings, Module-LWE/SIS, gadget decomposition, smudged threshold decryption, laconic RBE/BLE, lattice PTLCs, and Galois rings `GR(2^128, 5)`. #link(<app-cic-numerics>)[Appendix D] develops the Calculus of Inductive Constructions, strict positivity, `Prop` elimination, LRAT/RUP SAT certificates, 640-bit Kulisch accumulators, and KKT contact complementarity.
+A chapter can describe an interface, a theorem about a model, a measured
+execution and an open integration problem on the same page. Read each
+claim with its scope.
+
+#manual-table(
+  (83pt, 1fr, 1fr),
+  [*Evidence*], [*What it establishes*], [*What to ask next*],
+  [Definition], [An intended transition, cost rule or interface.], [Does a deployed consumer enforce it?],
+  [Lean theorem], [A conclusion for every input satisfying its premises.], [Which program or model is quantified over? Who supplies its premises?],
+  [Differential test], [Two implementations agreed on the tested inputs, including specified refusals.], [Which inputs, forks or environmental effects were absent?],
+  [Captured execution], [A particular call, proof, resource bill or observed balance.], [Was the history local, externally pinned or independently finalized?],
+  [Service observation], [An endpoint answered, or a particular job completed.], [Could a new participant complete the job after a restart?],
+)
+
+A *profile* names a specific choice of proof parameters. `Everyday80`,
+`Standard128` and `Qrom148` refer to different choices. The transparent
+recursive payment experiment, the experimental S03 browser construction
+and verification of external chains have their own assumptions. No one
+profile describes the whole computer. In particular, verifying a
+signature inside a post-quantum proof still relies on the signature
+scheme for its claim about who signed.
+
+== Reading routes
+
+#manual-table(
+  (108pt, 1fr, 99pt),
+  [*Starting question*], [*Route through the book*], [*Decisive check*],
+  [Who can act?], [#link(<ch-lairs>)[2 · Lairs], #link(<ch-bushels>)[3 · classes], #link(<ch-soonvars>)[4 · pending calls], #link(<ch-anchors>)[5 · ordering].], [Remove the original owner.],
+  [What did a proof establish?], [#link(<ch-semvm>)[6 · SemVM], #link(<ch-zolean>)[7 · metatheory], #link(<ch-verification>)[16 · boundaries], #link(<ch-recursion>)[18 · recursion].], [Change the initial state.],
+  [Where did the money go?], [#link(<ch-dreggfi>)[8 · notes], #link(<ch-interchain>)[10 · transfers], #link(<ch-browser>)[19 · browser exits], #link(<ch-foreign>)[20 · foreign execution].], [Withdraw from a fresh process.],
+  [What is disclosed?], [#link(<ch-naming>)[9 · naming], #link(<ch-onion-zktls>)[11 · network and web], #link(<ch-qsag>)[12 · credentials].], [Change the observer.],
+  [Who did the work?], [#link(<ch-dreggference>)[13 · inference], #link(<ch-confidential-tensors>)[14 · confidential computation], #link(<ch-poa>)[15 · agents and worlds], #link(<ch-purchase>)[21 · paid service].], [Separate execution from payment.],
+  [How do I build and run it?], [#link(<ch-compiler>)[17 · compilation] and #link(<ch-operations>)[22 · operation and recovery].], [Replay the same case after an interruption.],
+)
+
+For background, the four foundations appendices cover
+#link(<app-cap-systems>)[capability systems],
+#link(<app-iops-proximity>)[proof protocols],
+#link(<app-lattices-pq>)[lattices and post-quantum constructions], and
+#link(<app-cic-numerics>)[type theory and exact arithmetic].

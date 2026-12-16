@@ -3,48 +3,61 @@
 
 = Lairs and spatial memory <ch-lairs>
 
-In a single-machine capability microkernel such as seL4 or KeyKOS (#link(<appA-confused-deputy>)[Appendix A.1]), every process executes inside an isolated protection domain whose authority is completely determined by the capabilities in its `CSpace` and the memory frames mapped into its address space. DreggOS carries that same isolation model across mutually distrusting networks through three primitives: the *`Lair`* (a private execution home), the *`Cell`* (a typed, mobile durable object instance), and *`PrefixRadixUmem`* (a single-level binary prefix-radix store with constant-size blind frames).
+Bob has lost the treasury's reply. If Alice goes offline too, what can he
+still recover? Which records would convince a replacement host that the
+treasury has already paid? Start by drawing the boundary of Alice's *Lair*,
+the private execution home that holds her objects, checks calls and remembers
+unfinished work. Some of its state can be shown to Bob as a short commitment.
+Somebody still has to keep the state that opens that commitment.
 
 == Inside a Lair
 
-A `Lair` is the private execution and confinement home of a principal or cohort. Physically, a `Lair` may run inside a user's browser extension (`Cipherclerk`), as a local workstation daemon, inside an attested hardware enclave, or across a bonded virtual cohort. Cryptographically, it is identified by a numeric `LairId` (such as Alice's `Lair #42`) and maintains six state tables:
+A *Cell* has an address `(BushelId, InstanceId)`. Alice's treasury `(7, 1)`
+and grant pool `(7, 2)` use the same class and can have different controllers,
+memory roots and ordering domains. The Lean model in `Bushel/Lair.lean`
+records a kind, class key, controller, memory root, epoch and possible
+migration destination for each cell. A tab, class instance, peer cohort and
+agent all draw from the same address space. Once the treasury occupies
+`(7, 1)`, opening a tab there fails even if the tab table is empty.
 
-- `lairId`: the numeric identifier of this confinement home.
-- `cells`: the table of hosted durable `CellRecord` instances, each binding `(cellId, kind, classVk, controller, umemRoot, epoch, frozenTo)`.
-- `exports`: the authoritative `LairExportEntry` capability registry mapping exported `swissId` handles to their pinned `SwissCap` and `DRGLINK/BUS/v1` port.
-- `consumedDischarges`: the monotonic retirement log preventing replay of single-use third-party caveat `DischargeToken`s.
-- `soons`: the local `SoonTable` tracking unresolved `Soonvar<T>` dataflow variables, causal dependencies, and settled replay identifiers (Chapter 4).
-- `latch`: the outbound `BeltLatch` anti-equivocation chain certifying every message emitted by this `Lair`.
+The Rust `Lair` in `panzk-zkvm/src/lair.rs` puts several components under
+one caller's control. Follow the owner of each fact when saving a machine.
 
-Every durable object hosted inside a `Lair` is addressed by a composite `CellId = (BushelId, InstanceId)` and tagged with one of four `CellKind` values: `tab` (a metered payment or streaming channel), `classInstance` (a general application object), `peerCohort` (a bilateral or multi-party off-spine session), or `agent` (an autonomous entity such as a Public Operatorless Agent).
-
-Why does `Lair.openCell` forbid reusing a `CellId` even under a different `CellKind`? Suppose a naive implementation keyed its cell table by `(cellId, kind)` instead of `cellId` alone. An attacker could open a fresh `tab` cell at the same `(BushelId, InstanceId)` already occupied by a live `classInstance`, shadowing or overwriting epoch-0 commitments across kind boundaries. Checking `cellId` occupancy globally across `lair.cells` eliminates mixed-kind namespace collisions and epoch-0 overwrite attacks at allocation time.
-
-#rationale("Why execution lives in Lairs rather than on blockchains")[
-  Public blockchains force every validator to re-execute every private state transition, tying application storage and throughput to global consensus. By confining private execution inside `Lair`s, ordinary turns run locally at native speed with full data privacy. External peers never inspect a `Lair`'s private memory; they verify a succinct `sem_vm` proof certifying that the transition ran the `Cell`'s pinned `classVk`, obeyed its capability caveats, and preserved every untouched spatial memory frame.
-]
-
-== Outbound anti-equivocation with BeltLatch
-
-Suppose Alice's `Lair #42` exchanges bilateral turns directly with Bob's `Lair #99` and Carol's `Lair #105` without posting every message to a blockchain. If Alice simply signs each message individually with her signing key, a dishonest or split-brain host can clone `Lair #42`'s disk image, send turn #18 saying *"pay Bob 500"* to Bob, and simultaneously send an incompatible turn #18 saying *"pay Carol 500"* to Carol. Neither peer sees the other's message immediately, and because individual signatures carry no linear sequence binding, detecting and proving the split becomes messy.
-
-Every `Lair` therefore chains all outbound turns and receipts through a monotonic `BeltLatch` signed under FIPS 204 `ML-DSA-44` (#link(<appC-galois-rings>)[Appendix C.6]) with domain context `"panzk-lair/belt-latch/v1"`. Starting from `nextSeq = 0` and an initial `genesisHead`, emitting an outbound commitment $d_n$ advances the latch head via
-$ h_(n+1) = H_"50"("lair.belt_latch.head.v1" || "lairId" || n || h_n || d_n), $
-incrementing `nextSeq` by one and recording `(n, d_n)` in the latch history.
-
-In our running trace, when Alice's `Lair #42` sends turn #18 from `Cell (7, 1)` to Bob's `Lair #99`, `BeltLatch.emit` hashes `(42, 17, h_17, d_17)` into `h_18` and signs the header. If a split-brain copy of `Lair #42` ever signs a conflicting digest $d'_17 != d_17$ at the same `(42, 17)`, the pair of signed headers forms self-proving `EquivocationEvidence`. Any peer holding both headers can submit them to an ordering anchor or peer court to slash the operator's bond without disclosing private cell contents and without any risk of framing an honest monotonic latch.
-
-#invariant-box(
-  "Honest BeltLatch non-equivocation",
-  [Every honest `BeltLatch` maintains `HistoryUnique`: all recorded sequence numbers lie below `nextSeq` and are pairwise distinct. Every call to `BeltLatch.emit` preserves `HistoryUnique`, so an honest monotonic `Lair` can never produce valid `EquivocationEvidence` against itself.],
-  src: "PanZk/Bushel/Lair.lean (BeltLatch.init_historyUnique, BeltLatch.emit_preserves_historyUnique)",
+#manual-table(
+  (93pt, 154pt, 1fr),
+  [*Component*], [*Question it answers*], [*State to account for*],
+  [`CapTpVat`], [What can Bob invoke remotely?], [Exports, local slots, vat cells and the capabilities passing across a call. Supply the live membrane registry too.],
+  [`BushelHost`], [What turn may the object accept?], [Class tables, object state, grants, spent approvals, agent waits and the host log. Restore under the right deployment.],
+  [`SoonTable`], [Which requests can still resolve?], [Headers, bounds, dependencies and settled identifiers. Some applications reconstruct them by replay.],
+  [Pool5 ledger], [What value did this local turn consume or create?], [An optional ledger with its own funded state and replay checks. Holders keep private spending witnesses.],
+  [Streams and triggers], [Which events has a subscriber processed?], [Event history, filters and subscriber cursors.],
+  [`BeltLatch`], [Which messages did this Lair sign in order?], [Signed entries and a separately trusted current tip.],
 )
 
-== Capability exports, membranes, and worker bonds
+The numeric `LairId` selects a home. Peers need a trusted binding to its key
+and deployment. A component checkpoint covers only its own format. In
+particular, moving a `CellSnapshot` carries the class and its sequence, with
+optional tab state or an instance commitment. It leaves out the vat, private
+pages and outstanding callbacks. Drain the work or arrange a separate
+verified handoff before relying on a move (#link(<ch-anchors>)[Chapter 5]).
 
-In distributed object protocols such as E and Agoric CapTP (#link(<appA-captp>)[Appendix A.3]), remote peers invoke methods by presenting an unforgeable capability reference (`SwissCap`). A tempting shortcut is to treat a syntactically valid, signed capability token as self-authenticating without consulting a local host registry. That shortcut fails in two immediate ways: first, an attacker who guesses or forges an unexported handle format can bypass host accounting; second, revoking a delegated subgraph of capabilities becomes impossible once handles have been passed transitively to third parties.
+== From a handle to a debit
 
-In DreggOS, presenting a syntactic `SwissCap` is never enough on its own. Before touching any `Cell` state, `Lair.invokeSwissCap` enforces six conditions atomically (@fig-lair-cspace). The capability's `hostVat` must match `lair.lairId`, and its `swissId` must appear in `lair.exports` with a matching `entry.cap` and `DRGLINK/BUS/v1` port commitment `entry.port`. Every `MembraneId` in `cap.membranes` must still be live in `MembraneRegistry`, so revoking one outer membrane instantaneously invalidates every capability transitively exported across it. The caller's `AuthCtx` must be self-bound to `ctx.target = target` and match `cap.grant`, closing confused-deputy replay of a valid grant intended for a sibling cell (#link(<appA-confused-deputy>)[Appendix A.1]). The requested operation bit must be permitted by `ctx.direct`, and `cap.regionScope` must cover `(target, activePrefix)`. Finally, any third-party caveat `DischargeToken`s consumed to authorize the call are retired atomically through `ctx.consumeUsedDischarges`, leaving unused tokens intact while blocking replay of spent discharges.
+Suppose Bob holds an attenuated `SwissCap` (handle `0x104`) under membrane
+$m_1$ and scoped to balance prefix `[0, 1]`. A membrane is a revocable
+boundary carried by references crossing it (#link(<appA-captp>)[Appendix A]).
+The receiving vat looks up the exported handle and checks the port against its
+retained salt. It combines the stored and presented membrane stacks, checks
+their liveness, and checks the operation and prefix against the export and
+the operation against its backing local slot. Arguments carrying capabilities
+must already carry the required membranes. The vat wraps returned capabilities
+in the effective stack.
+
+In the Lean rule `Lair.invokeSwissCap`, the authorization context must also
+name this target and match the exported grant. The rule retires the
+third-party approvals used by the call (@fig-lair-cspace). A perfectly formed
+handle missing from the export table fails. A grant for the sibling grant pool
+cannot stand in for the treasury's grant.
 
 #figure(
   diagram(
@@ -56,8 +69,8 @@ In DreggOS, presenting a syntactic `SwissCap` is never enough on its own. Before
       *Remote Peer*\
       #text(size: 7.3pt)[
         Presents `SwissCap`,\
-        `DrgLinkPort`, `AuthCtx`,\
-        & `DischargeToken`s
+        `DrgLinkPort`, `AuthCtx`\
+        and discharges
       ]
     ],
     node((1, 0), fill: rgb("#fbf5ec"), inset: 6pt, corner-radius: 4pt, width: 106pt)[
@@ -65,8 +78,8 @@ In DreggOS, presenting a syntactic `SwissCap` is never enough on its own. Before
       *Membrane Stack*\
       #text(size: 7.3pt)[
         `MembraneRegistry`\
-        Transitive liveness &\
-        attenuation gates
+        Check liveness of\
+        every membrane
       ]
     ],
     node((2, 0), fill: rgb("#eef4fa"), inset: 6pt, corner-radius: 4pt, width: 120pt)[
@@ -74,9 +87,9 @@ In DreggOS, presenting a syntactic `SwissCap` is never enough on its own. Before
       *Host `Lair` CSpace*\
       #text(size: 7.3pt)[
         1. `lair.exports` lookup\
-        2. `ctx.target == target`\
+        2. Match target\
         3. `RegionScope` check\
-        4. Retire used discharges
+        4. Retire approvals
       ]
     ],
     edge((0, 0), (1, 0), "->", label: text(size: 7.1pt)[call]),
@@ -94,94 +107,61 @@ In DreggOS, presenting a syntactic `SwissCap` is never enough on its own. Before
     edge((2, 0), (1, 1), "->", stroke: 0.75pt + rgb("#8a2424"), label-side: right, label: text(size: 7pt, fill: rgb("#8a2424"))[mismatch]),
     node((2, 1), fill: rgb("#f3f7ee"), inset: 6pt, corner-radius: 4pt, width: 120pt)[
       #set par(justify: false, leading: 0.42em)
-      *Target `Cell` + `BeltLatch`*\
+      *Admitted call*\
       #text(size: 7.3pt)[
-        Step `p_active` prefix;\
-        advance `ML-DSA-44` seq\
-        $h_(n+1) = H_"50"(... || d_n)$
+        Keep updated Lair\
+        and consumed keys\
+        for the next call
       ]
     ],
     edge((2, 0), (2, 1), "->", stroke: 0.85pt + rgb("#2f6b3c"), label: text(size: 7.1pt, fill: rgb("#2f6b3c"))[admit]),
   ),
-  caption: [Lair capability traversal (`Lair.invokeSwissCap`). Every external invocation passes through transitive membrane checks, authoritative `lair.exports` verification, spatial `RegionScope` containment, and single-use discharge retirement before mutating a `Cell` and advancing `BeltLatch`.],
+  caption: [The admission rule in `Lair.lean`. A successful check updates the spent approvals. Executing a method and signing a receipt are further steps.],
 ) <fig-lair-cspace>
 
-=== Closing the self-finding bond loophole
-
-When a `Lair` delegates proving or execution work to an optimistic worker who posts a collateral bond `bond >= valueAtRisk`, a naive slashing rule pays 10% of the bond to whoever submits a valid fraud proof and burns the remaining 90%. If the cheating worker can submit its own fraud proof (`finder == worker`), it recovers 10% of its own bond—dropping its net loss from `10` to `9` on a `10`-unit theft and making cheating profitable whenever `bond == valueAtRisk`.
-
-`Lair.slashBond` eliminates that discount structurally by requiring `finder != worker`. When an independent finder proves a fault, 10% rewards the finder and 90% is burned, so the cheating worker always forfeits the full `bond >= valueAtRisk`.
+In Rust, `invoke_exported_cap` calls a supplied function on a vat cell.
+The application must still relate the operation, prior state, payee and
+amount to the Bushel call and to any ledger turn. A permit to invoke
+withdrawal says little about whether a particular withdrawal has settled.
+#link(<ch-bushels>)[Chapter 3] follows a delegated call across a lost reply.
 
 #spec-card(
-  "Lair capability invocation, BeltLatch, and bond slashing",
-  tag: "Lair.invokeSwissCap / BeltLatch / Lair.slashBond",
-  purpose: [Authenticate external capability invocations against a `Lair`'s export table and membrane stack, chain outbound turns against equivocation, and enforce full-bond slashing for optimistic workers.],
-  inputs: [Hosted `Lair`, `MembraneRegistry`, presented `(SwissCap, DrgLinkPort)`, self-bound `AuthCtx`, target `(Target, activePrefix, opBit)`; or `(BondRecord, finder)` for slashing.],
-  outputs: [Updated `Lair` with retired `consumedDischarges`, incremented `BeltLatch` sequence `(seq, nextHead)`, or deterministic `(finderReward, burned)` bond split.],
-  law: [(1) `BeltLatch.emit` preserves `HistoryUnique`; (2) `Lair.openCell` guarantees unique `CellKind` per `CellId`; (3) `Lair.slashBond` enforces `finder != worker` so worker net loss equals full `bond >= valueAtRisk`.],
-  refusals: [Any forged unexported `SwissCap`, revoked transitive membrane, mismatched `ctx.target` or `cap.grant`, out-of-scope prefix, replayed `DischargeToken`, non-controller `freezeCell`, or self-finding `finder == worker` slash attempt returns `none`.],
-  proof: [PanZk/Bushel/Lair.lean (BeltLatch non-equivocation, full-bond worker loss, forged-export and unauthorized-freeze refuters)],
+  "Local Pool5 settlement",
+  tag: "Lair::settle_pool5_cell_turn",
+  purpose: [Stage an authorized value change and sign its outbound record.],
+  inputs: [An attached ledger, value port, `AuthorizedCellTurn`, input witnesses, bus salt, signer and optional notification stream.],
+  outputs: [The latch signs a digest of the bus commitment, journal head and post-state commitment. The Lair commits the prepared turn and optionally appends an event.],
+  refusals: [A missing ledger, failed preparation or failed latch signature leaves the turn uncommitted. The Lair checks stream sequence capacity before signing.],
+  law: [This ordering protects the in-memory operation. An external signer can still lose its reply after signing. Durable recovery requires a decision about the exact message that may be retried.],
 )
 
-#counterexample-box(
-  "Forged exports and unauthorized cell freezes are rejected",
-  [Two mechanized refuters pin the capability boundary of `Lair`. Constructing a well-formed `SwissCap` with an empty membrane stack and a valid `AuthCtx` still causes `Lair.invokeSwissCap` to return `none` whenever the handle is absent from `lair.exports`. Likewise, neither a non-controller caller nor a valid controller context bound to a sibling `CellId` can freeze a cell for migration.],
-  src: "PanZk/Bushel/Lair.lean",
-)
+== Opening a small part of private memory
 
-== Browser custody with Cipherclerk
-
-Asking end users to copy 24-word seed phrases into browser local storage invites phishing and key theft, while tying wallet signatures to elliptic curves leaves long-lived holdings exposed to future quantum adversaries. `Cipherclerk` runs an end-user `Lair` inside WebAssembly linear memory wrapped in `Zeroizing` guards and derives its full post-quantum key hierarchy directly from a hardware-backed 32-byte `WebAuthn prf` (`CTAP2 hmac-secret`) output $s_"prf"$ via RFC 9861 `TurboSHAKE256` (domain byte `0x1F`):
+A `PrefixRadixUmem` tree names regions by paths of bits. A zero selects the
+left child and a one selects the right. Paths are *disjoint* when they diverge
+at some bit. Thus `[0, 1]` is disjoint from `[1]` and overlaps its ancestor
+`[0]`. The Rust implementation shares unchanged branches and caches their
+50-byte roots. A leaf commits to one region.
 
 #manual-table(
-  (112pt, 138pt, 1fr),
-  [*Derived key*], [*Domain separator (`TS256_0x1F`)*], [*Operational role in user's `Lair`*],
-  [`sk_spend` / `pk_prf`], [`"DRGPOOL5/SPEND/v1"`, `"DRGPOOL5/PK/v1"`], [Primary 32-byte spending secret and 1-block (`46 B`) pure-hash spending public key (`0` elliptic curves).],
-  [`nk_view` / `vk_audit`], [`"DRGPOOL5/VIEW/v1"`, `"DRGPOOL5/VIEW-AUDIT/v1"`], [Incoming note decryption key and delegable read-only auditor viewing key.],
-  [`(ek_1024, dk_1024)`], [`"DRGPOOL5/MLKEM1024/v1"`], [NIST Category-5 FIPS 203 `ML-KEM-1024` stealth discovery keypair indexed by a 32-byte `dir_id`.],
-  [`sk_payword`], [`"DRGPOOL5/PAYWORD/v1"`], [Root secret for off-chain `DTIK0001` PayWord streaming micropayment hash chains.],
-  [`sk_jorts`], [`"DRGPOOL5/JORTS/v1"`], [Stateful post-quantum hash-based signing secret for low-latency peer attestations.],
+  (113pt, 125pt, 1fr),
+  [*Region*], [*Committed data*], [*Use*],
+  [`RwTwistPage`], [Size and page commitment], [An exclusive page of mutable memory.],
+  [`RoShoutPage`], [Size and table commitment], [Read-only tables. Two views can share the same leaf.],
+  [`ConfluentJoin`], [Carrier digest], [A join operation merges concurrent updates.],
+  [`SaltedSparseMap`], [Map root], [Sparse indices with individually addressed entries.],
+  [`SealedRegion`], [Seal descriptor and committed payload], [An opaque frame, local prover, graded encrypted value or threshold cohort.],
 )
 
-If a hardware authenticator is lost or damaged—or when authenticating from a roaming token without `WebAuthn prf`—single-key custody would confiscate the user's assets permanently. Every `DRGPOOL5` note and `ShieldedCoReceipt` therefore commits to a single-block (`73 B <= 135 B`) two-branch ownership root:
-$ "owner_root" = "TS256"_("0x1F")("DRGOWN/v1" || "pk_prf" || "guardian_policy_root")_[0..32]. $
-Branch 0 handles ordinary daily spends via pure `TurboSHAKE256` with zero elliptic-curve operations and zero guardian latency. Branch 1 authorizes threshold recovery through a $(t, N)$ vendor-diverse `DRGCRED2` `GuardianPolicy` supporting up to 64 guardians.
-
-#example-box("Daily Branch-0 spend versus Branch-1 guardian recovery in Cipherclerk")[
-  Suppose Alice initializes `Lair #42` on her laptop passkey (`pk_prf`) backed by a `(2, 3)` vendor-diverse `GuardianPolicy` spanning a hardware security key in a home safe, a trusted family member's `Lair`, and an independent recovery custodian (`guardian_policy_root`).
-  - *Everyday spend (Branch 0):* Alice signs a payout from `Cell (7, 1)` via biometric `WebAuthn prf`. `Cipherclerk` derives `sk_spend` inside `Zeroizing` WASM memory, opens `owner_root` along Branch 0 in one `135 B` `TurboSHAKE256` block, and settles with zero guardian round trips and zero elliptic-curve operations.
-  - *Lost-device recovery (Branch 1):* If Alice's laptop is destroyed, she registers a fresh passkey on a new device, collects `2` of her `3` guardian attestations, opens `owner_root` along Branch 1, and rotates `Cell (7, 1)`'s ownership root without exposing her private balances to the guardians.
+#block(breakable: false)[
+#example-box("Two ways to read the treasury")[
+  Alice keeps fees at `[0, 0]`, balances at `[0, 1]` and a 4 GiB archive at
+  `[1]`. Calling `frame_view` on the balance path replaces *both* the fee
+  page and the archive with sibling digests. If the payout also reads fees,
+  Alice can blind only `[1]` with `blind_at`, as in @fig-prefix-umem. She
+  must separately authorize the fee read. The balance grant alone covers a
+  narrower region.
 ]
-
-== Prefix-radix spatial memory
-
-Hardware page tables guard fixed 4 KiB pages inside a single machine. Across zero-knowledge trust cuts, a `Cell` may hold gigabytes of historical indices, sparse tables, and private memos while an individual turn touches only a few kilobytes. Re-hashing the whole address space per turn would choke the prover; exposing raw addresses to external verifiers would leak access patterns.
-
-Following KeyKOS's single-level store (#link(<appA-keykos>)[Appendix A.2]), every `Cell` organizes its durable state as a binary prefix-radix `Digest50` tree (`PrefixRadixUmem`) whose addresses are bit paths `BitPrefix := List Bool` (`false` = left, `true` = right). Two prefixes $p_1$ and $p_2$ are *spatially disjoint* (`BitPrefix.Disjoint p1 p2`, written $p_1 perp p_2$) whenever they diverge at some bit index—equivalently, neither is a prefix of the other.
-
-Every allocated prefix terminates in one of five atomic leaf types matched to its access pattern and ordering tier:
-
-#manual-table(
-  (118pt, 108pt, 1fr),
-  [*Leaf kind*], [*Commitment form*], [*Semantics and performance niche*],
-  [`rwTwistPage`], [`(logWords, pageCommit)`], [Dense `UmemTwistZk` read/write RAM (`0` hashes per in-turn memory op; #link(<appB-lookups>)[Appendix B.3]), committed as one indivisible multilinear polynomial.],
-  [`roShoutPage`], [`(logWords, tableCommit)`], [Read-only `Shout` ROM (`!` exponential comonad / transitive KeyKOS `Sensory`), freely duplicable across readers.],
-  [`confluentJoin`], [`carrierDigest`], [`@confluent` join-semilattice requiring zero external ordering touches (Tier 0; #link(<appA-lvars-calm-wheels>)[Appendix A.4]).],
-  [`saltedSparseMap`], [`mapRoot`], [Fine-grained $O(m log K)$ salted sparse dictionary (`SaltedLeafSlab`) for sparse key-value indices.],
-  [`sealedRegion`], [`(functor, payloadCommit)`], [Cryptographically sealed leaf typed by `SealFunctor`: `opaqueFrame`, `localZk prover`, `fheGraded owner noiseGrade`, or general `(t, N)` `mpcThreshold t cohort` with distinct operators (`0 < t <= |cohort|`).],
-)
-
-=== Blind spatial frames and incremental sync
-
-When a turn executes on an active prefix $p_"active"$, the prover opens only the path from the root down to $p_"active"$ and replaces every untouched spatially disjoint subtree $T_"frame"$ ($p_"active" perp p_"frame"$) with a single `50 B` `blindSibling` digest (@fig-prefix-umem). Because internal nodes hash bottom-up deterministically, substituting `blindSibling (T_frame.root H)` leaves the `50 B` tree root bit-identical before and after any transition confined to $p_"active"$ (`blindFrame_root_invariant`).
-
-#example-box("Framing Alice's treasury Cell (7, 1) during a payout turn")[
-  Inside Alice's `Lair #42`, `Cell (7, 1)` mounts three prefixes:
-  - `[0, 0]`: an immutable `!roShoutPage` holding `Bushel #7`'s fee table (read-only `Sensory` ROM).
-  - `[0, 1]`: a dense `rwTwistPage` holding active treasury balances and nonces (`4 KiB`).
-  - `[1]`: a `4 GiB` archive subtree combining closed invoice logs and a `saltedSparseMap`, whose `50 B` subtree digest is `0x9a3f...71c2`.
-
-  When Bob invokes his attenuated `SwissCap` (`swissId = 0x104`, scoped to `RegionScope((7, 1), [0, 1])` under membrane `m_1`) to withdraw his quarterly stipend, `frame_for_turn` opens `[0, 1]` and `[0, 0]` while collapsing all `4 GiB` under `[1]` into `blindSibling(0x9a3f...71c2)`. Bob's `Lair #99` verifies the updated `post_umem_root` in milliseconds without seeing a single byte of the `4 GiB` archive. When Alice later backs up `Lair #42` to a second device, `diff_since` compares roots top-down, sees that prefix `[1]`'s digest `0x9a3f...71c2` is unchanged, skips all `4 GiB` in $O(1)$, and transfers only the modified `[0, 1]` leaf.
 ]
 
 #figure(
@@ -189,7 +169,7 @@ When a turn executes on an active prefix $p_"active"$, the prover opens only the
     import cetz.draw: *
     // Root
     rect((5.0, 4.95), (10.6, 5.75), radius: 0.12, fill: rgb("#eaf0f6"), stroke: 0.8pt + rgb("#1f4e78"))
-    content((7.8, 5.35), text(size: 8.2pt, weight: "bold")[`Cell (7, 1)` `umemRoot` (`50 B` `Digest50`)])
+    content((7.8, 5.35), text(size: 8.2pt, weight: "bold")[Cell (7, 1) · 50-byte root])
 
     // Branches from root
     line((6.4, 4.95), (4.2, 4.05), stroke: 0.9pt + rgb("#1f4e78"), mark: (end: ">", fill: rgb("#1f4e78")))
@@ -204,81 +184,190 @@ When a turn executes on an active prefix $p_"active"$, the prover opens only the
 
     // Right pruned blindSibling subtree
     rect((8.8, 1.35), (14.8, 4.05), radius: 0.14, fill: rgb("#fdf8f2"), stroke: (paint: rgb("#7a4b1e"), thickness: 0.9pt, dash: "dashed"))
-    content((11.8, 3.65), text(size: 8.2pt, weight: "bold", fill: rgb("#5c3612"))[`blindSibling` (`0x9a3f...71c2`, `50 B`)])
+    content((11.8, 3.65), text(size: 8.2pt, weight: "bold", fill: rgb("#5c3612"))[Blind sibling · 50 bytes])
     line((9.1, 3.35), (14.5, 3.35), stroke: 0.4pt + rgb("#dcc0a3"))
     content((11.8, 2.35), box(width: 5.4cm, {
       set par(justify: false, leading: 0.42em)
       set text(size: 7.4pt)
-      [• Prefix `[1]` ($perp$ `[0, 1]`)\
-       • `4 GiB` of untouched `saltedSparseMap`, `sealedRegion`, and archive logs\
-       • Zero bytes opened; root invariant before and after turn]
+      [Archive at `[1]`, disjoint from `[0, 1]`\
+       4 GiB of historical memos\
+       Digest `0x9a3f...71c2` unchanged]
     }))
 
     // Left-left leaf: !roShoutPage
     line((3.3, 3.25), (2.0, 2.25), stroke: 0.8pt + rgb("#2f6b3c"), mark: (end: ">", fill: rgb("#2f6b3c")))
     content((2.35, 2.85), text(size: 7.2pt, weight: "bold", fill: rgb("#2f6b3c"))[`0`])
     rect((0.2, 0.75), (3.85, 2.25), radius: 0.12, fill: rgb("#f3faf4"), stroke: 0.8pt + rgb("#2f6b3c"))
-    content((2.02, 1.92), text(size: 7.8pt, weight: "bold", fill: rgb("#1e4d28"))[`[0, 0]` `!roShoutPage`])
+    content((2.02, 1.92), text(size: 7.8pt, weight: "bold", fill: rgb("#1e4d28"))[Fee table · 00])
     content((2.02, 1.25), box(width: 3.3cm, align(center, {
       set par(justify: false, leading: 0.42em)
       set text(size: 7.1pt)
-      [Read-only `Shout` ROM\ (transitive `Sensory`)]
+      [Read-only\ `RoShoutPage`]
     })))
 
     // Left-right leaf: active rwTwistPage
     line((5.1, 3.25), (6.3, 2.25), stroke: 1.0pt + rgb("#1f4e78"), mark: (end: ">", fill: rgb("#1f4e78")))
     content((6.0, 2.85), text(size: 7.2pt, weight: "bold", fill: rgb("#1f4e78"))[`1`])
     rect((4.3, 0.75), (8.25, 2.25), radius: 0.12, fill: rgb("#eaf0f6"), stroke: 1.0pt + rgb("#1f4e78"))
-    content((6.27, 1.92), text(size: 7.8pt, weight: "bold", fill: rgb("#163857"))[`[0, 1]` `p_active`])
+    content((6.27, 1.92), text(size: 7.8pt, weight: "bold", fill: rgb("#163857"))[Active balances · 01])
     content((6.27, 1.25), box(width: 3.6cm, align(center, {
       set par(justify: false, leading: 0.42em)
       set text(size: 7.1pt)
-      [Atomic `rwTwistPage`\ (indivisible multilinear poly)]
+      [Writable\ `RwTwistPage`]
     })))
 
     // Bottom separation banner
     content((7.8, 0.25), text(size: 7.6pt, style: "italic", fill: luma(65))[
-      Separating conjunction: `State = Opened(p_active) * BlindFrame(50 B)` — sub-slicing inside `rwTwistPage` is ill-typed
+      The fee page can be shared. The balance page is one exclusive leaf.
     ])
   }),
-  caption: [Binary `PrefixRadixUmem` spatial framing for `Cell (7, 1)`. Mutating `[0, 1]` opens only the active path and read-only ROM dependencies while collapsing the untouched `4 GiB` `[1]` branch into a single `50 B` `blindSibling` digest.],
+  caption: [A treasury view with both fee and balance leaves available. The archive under `[1]` contributes one digest to both root computations.],
 ) <fig-prefix-umem>
 
-Because every internal node carries its `50 B` subtree digest, replicating state between two `Lair`s or across backup devices skips unchanged subtrees in constant time. `PrefixRadixUmem::diff_since` traverses only branches whose roots differ, synchronizing $Delta$ modified leaves across a tree of depth $D$ in $O(Delta dot D)$ steps:
+Let $F$ be the fee digest, $B$ the balance digest and $A$ the archive
+digest. Write $N$ for the ordered branch hash. If the turn changes only
+the balances, the two roots are
+$ r = N(N(F, B), A), quad r' = N(N(F, B'), A). $
+The verifier needs the same $F$ and $A$ on both sides and a justified change
+from $B$ to $B'$. Blinding a sibling preserves the root of *that snapshot*.
+A successful write normally changes the root. The public `BlindFrameSpine`
+exposes the path and sibling roots. Hiding the path takes a separate relation
+in `prefix_umem_circuit.rs`.
 
-#pseudocode("Spatial framing and O(Delta * depth) PrefixRadixUmem::diff_since")[
-  fn frame\_for\_turn(tree, p\_active):\
-  #h(1.2em);if p\_active == []: return tree\
-  #h(1.2em);let (bit, rest) = (p\_active[0], p\_active[1..])\
-  #h(1.2em);match tree:\
-  #h(2.4em);Branch(left, right):\
-  #h(3.6em);if bit == 0: Branch(frame\_for\_turn(left, rest), BlindSibling(root(right)))\
-  #h(3.6em);else:        Branch(BlindSibling(root(left)), frame\_for\_turn(right, rest))\
-\
-  fn diff\_since(old\_node, new\_node, prefix, out):\
-  #h(1.2em);if root(old\_node) == root(new\_node):\
-  #h(2.4em);return   \/\/ Entire subtree unchanged: O(1) skip\
-  #h(1.2em);match (old\_node, new\_node):\
-  #h(2.4em);(Branch(ol, or\_), Branch(nl, nr)):\
-  #h(3.6em);diff\_since(ol, nl, prefix ++ [0], out)\
-  #h(3.6em);diff\_since(or\_, nr, prefix ++ [1], out)\
-  #h(2.4em);(\_, leaf):\
-  #h(3.6em);out.push((prefix, leaf))
+#invariant-box(
+  "What can be put back together",
+  [`pcm_op` combines compatible views of one snapshot. A blind sibling accepts an opening with the same root. Two open views can share a read-only page. Two claims to the same writable page conflict, even if the intended writes touch different words. Choose disjoint prefixes for regions that must evolve independently.],
+  src: "Bushel/PrefixUmem.lean · Bushel/UmemPcm.lean · prefix_umem.rs",
+)
+
+For incremental synchronization, `diff_since` walks intersecting paths in a
+requested scope, skips shared children and stops at equal roots. For a fixed
+shape with $k$ changed leaves at depth at most $D$, the walk visits
+$O(1 + k D)$ nodes. It reports changed paths and roots with a new slot when
+available. A backup holding only $A$ gets no archive bytes from an unchanged
+branch. To open a historical invoice later, keep the archive separately.
+
+== Which history can Bob rely on?
+
+Alice's eighteenth outbound entry has sequence 17. Starting from a genesis
+head, `BeltLatch` derives the next 50-byte head from the Lair ID, sequence,
+previous head and payload digest. Its ML-DSA-44 signature covers those
+fields and the new head under `panzk-lair/belt-latch/v1`. To restore,
+`from_signed_history` checks a consecutive single-key chain from genesis and
+compares both length and head with a trusted checkpoint.
+
+#block(breakable: false)[
+#counterexample-box(
+  "Two copies at sequence 17",
+  [Bob sees a signed payment to Bob. Carol sees a signed payment to Carol.
+  Both entries can verify under Alice's key. On comparison, `EquivocationProof`
+  checks the same Lair and sequence and a difference in payload or previous
+  head. The pair exposes the conflict. Each copy alone can still have the
+  unique sequence numbers proved by `HistoryUnique`. An old signed prefix
+  also verifies until the reader compares its tip with a current one.],
+  src: "Bushel/Lair.lean · BeltLatch and EquivocationProof in lair.rs",
+)
 ]
 
-#spec-card(
-  "PrefixRadixUmem spatial framing and sync",
-  tag: "UmemTree / Frameable / diff_since",
-  purpose: [Provide a single-level binary prefix-radix store with constant `50 B` blind frames, typed atomic leaves, and $O(Delta dot "depth")$ incremental synchronization.],
-  inputs: [Tree root `Digest50`, target path `p_active : BitPrefix`, sibling frame path `p_frame : BitPrefix`, and leaf update payload.],
-  outputs: [Updated `post_umem_root : Digest50` preserving every `BitPrefix.Disjoint` `blindSibling` frame unchanged, or minimal leaf diff stream.],
-  law: [(1) `Disjoint p1 p2` iff `Diverges p1 p2` iff neither `IsPrefix p1 p2` nor `IsPrefix p2 p1`; (2) `blindFrame_root_invariant` preserves the `50 B` root before and after any transition confined to `p_active`; (3) `roShoutPage` obeys the `!` duplicable Iris PCM law.],
-  refusals: [Attempting to frame a sub-slice inside a single `rwTwistPage` polynomial commitment is statically ill-typed; mutating a `roShoutPage` or a prefix outside `RegionScope` is rejected.],
-  proof: [PanZk/Bushel/PrefixUmem.lean (disjointness equivalence, blind-frame root invariance, sub-page framing refuter) · PanZk/Bushel/UmemPcm.lean],
+A bond policy can assign consequences to evidence. The Lean `slashBond`
+rule requires distinct worker and finder principals and a bond covering the
+value at risk. It awards the finder the integer quotient of the bond by ten
+and burns the remainder. Applying the rule requires a judge and custody of
+the bond. Distinct identifiers alone say little about collusion.
+
+=== Choosing a successor
+
+When a paid operation admits competing successors, put the decision where
+all consumers will see it. Every candidate must refer to the same accepted
+predecessor. Including the proposed worker in the predecessor key would
+give two workers separate slots.
+
+#manual-table(
+  (106pt, 160pt, 1fr),
+  [*Consumer*], [*Shared decision*], [*Recovery requirement*],
+  [SemVM account], [`anchor_journal` rechecks a verified suffix against the live journal, burns an eternal nullifier for the prior pin and emits a new checkpoint commitment.], [Use the same portal and registered kernel. Keep the journal image and current pin. The signed observation authenticates the publication. It grants no withdrawal.],
+  [Local controllers], [`publish_successor` links one synced record into a trusted directory under a kernel and predecessor key. Its winner digest binds the target.], [Save the eligible private intent first. On retry, reconcile the published winner before effects. A conflict tells the loser which intent to recover.],
 )
 
-#counterexample-box(
-  "Sub-page slicing inside an rwTwistPage is not frameable",
-  [A tempting optimization is to split one dense `rwTwistPage` into two adjacent word ranges and frame half of it out during a turn. Because an `rwTwistPage` is committed as a single indivisible multilinear polynomial (`UmemTwistZk`; #link(<appB-lookups>)[Appendix B.3]), any partial write alters the entire page commitment. `getAt` therefore never descends below a `UmemLeaf`, and framing across an internal page sub-slice is proved ill-typed—forcing independently frameable regions (such as `S_floor` and `S_ext` in Chapters 3 and 11) onto disjoint bit prefixes.],
-  src: "PanZk/Bushel/PrefixUmem.lean",
-)
+Directory synchronization makes the local decision recoverable across
+processes on supporting storage. Copying the directory into two independent
+authorities, or rolling back the portal, can give each branch its own winner.
+#link(<ch-recursion>)[Chapter 18] follows the evidence behind a checked
+suffix. The choice of an authoritative history remains with its consumer.
+
+== Leaving work behind
+
+A person may leave while a payment and a metered service are both open.
+The workshop's `lair/obligations.rs` gives the parent Lair a signed *Book*.
+The owner admits a child commitment and names its finisher. The finisher
+may attach one terminal commitment for that child. Each child keeps its own
+authority over money. Its verifier must check the original request and the
+outcome before the caller records completion.
+
+#example-box("The second child finishes first")[
+  The owner admits the service, then the payment. The payment finishes
+  while the worker still has an unpaid voucher. The parent orders each
+  event at its next sequence, independent of admission order. It saves the
+  signed actor decision before the executor signs the latch. If the executor
+  stops there, `check_current` rejects the old snapshot and `catch_up` can
+  finish the chosen row without asking the owner to sign again. The bounded
+  Book reserves room for completions and admits at most 1,024 children.
+]
+
+The payment uses a dedicated Lair identity and a single outbound slot.
+Before funding, the owner can authorize a holder to finish that slot.
+`FinishGate` checks the mandate, holder signature, exact object, zero-budget
+grant and current slot lineage against the controller's clock and grant head.
+Grant writers share the controller's lock. The holder answers a challenge
+for the selected draft. The executor stays with the controller. The bank
+has already determined the payout (#link(<ch-soonvars>)[Chapter 4]).
+
+The service watcher can request collection. The worker still needs its
+private voucher and the spending proof. An unspent channel may still be
+collectible. A spent input alone leaves the destination unknown. Matching
+payer evidence can establish the payout and change.
+
+=== Recovering the private bodies
+
+In the SDK's `personal/recovery.rs`, `MachineImage` seals selected payment
+and controller bytes before encoding two data shards and one parity shard.
+Any two current shards suffice with the recovery key, matching publications
+and an independently protected digest. Keep key custody and the latest
+digest separate from the restore set. Erasure coding addresses loss of a
+store. It cannot identify the newest valid backup.
+
+In one workshop run the controller recovered 40,904 private bytes from
+two shards of 20,609 bytes each after losing a signature. Once a service
+payment had arrived but its acknowledgement was missing, each surviving
+shard occupied 165,669 bytes. This second image had to restore 331,000
+bytes including evidence for the service. These sizes exclude the bank,
+publications and key custody. The earlier shards failed the later context
+check even though they were still intact.
+
+`ReturnView` opens a disposable controller, checks the payment receipt and
+destination opening, then reopens the service ledger, grants and encrypted
+watch. It reads the supplied heads and clocks twice and refuses a change.
+The caller must supply fresh authenticated observations. The two ledgers
+can advance separately.
+
+#example-box("Reading a saved workshop run")[
+  Set `RUN` to the private directory printed by
+  `scripts/check-personal-continuation`. In the same build environment,
+  run the read-only checks below. Keep the directory private. The fixture uses local banks and test custody.
+
+  ```sh
+  swarm-build scripts/return-personal "$RUN"
+  swarm-build scripts/return-personal "$RUN/refund"
+  ```
+
+  The paid run recovers a 100 wei note opening at insertion. Current
+  spendability needs an ownership and unspentness check. Three service
+  ticks worth six units reconcile to six paid and four returned. The refund
+  run shows the maker's principal returned while the service remains open.
+]
+
+These exercises recover particular private records after a process exits.
+They depend on surviving publications, bank state, keys and independent
+heads. #link(<ch-browser>)[Chapter 19] follows wallet custody. For Bob's
+stipend, the decisive test is still to take Alice offline and have Bob
+recover and spend from his own retained material.
