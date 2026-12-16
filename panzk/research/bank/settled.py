@@ -9,7 +9,7 @@ import time
 from certified import HERE, certified, check, load
 
 
-def main(directory, proofs, cert, generate):
+def main(directory, proofs, cert, generate, schedule):
     if (directory/"changes.json.gz").exists():
         pins = load(directory/"pins.json")
         anchor, orders = pins["anchor"], pins["policy"]
@@ -30,7 +30,7 @@ def main(directory, proofs, cert, generate):
                 source = Path(scratch)/(name+".json")
                 source.write_text(json.dumps(files[name+".json"]))
                 subprocess.run([HERE/"target/release/bank-xof", "prove", source,
-                                proofs/(name+".bin"), "joined"], check=True)
+                                proofs/(name+".bin"), schedule], check=True)
     # Drop all other evidence, especially the marker creation.
     edges = {n:files[n+".json"] for n in ("credit","expire","second")}
     del files
@@ -40,7 +40,7 @@ def main(directory, proofs, cert, generate):
         if corrupt:
             edge["signature"] = "00" * (len(edge["signature"])//2)
         return certified(anchor, [orders[name] for name in names], edge, proofs/archive,
-                         "joined", cert, names == ["credit"])
+                         schedule, cert, names == ["credit"])
 
     for name, result, archive in [("credit","fill","credit.bin"), ("expire","expire","expire.bin"),
                                   ("second","second","expire.bin")]:
@@ -71,5 +71,6 @@ if __name__ == "__main__":
     parser.add_argument("proofs", type=Path)
     parser.add_argument("--cert", type=Path, default=HERE.parents[2]/"consensus/agave/target/debug/frozen-cert")
     parser.add_argument("--generate", action="store_true", help="create a new output directory and prove both slots")
+    parser.add_argument("--schedule", default="joined")
     args = parser.parse_args()
-    main(args.directory, args.proofs, args.cert, args.generate)
+    main(args.directory, args.proofs, args.cert, args.generate, args.schedule)

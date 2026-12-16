@@ -3,7 +3,7 @@ use panzk_xorand::{Circuit, Lin, Row, blake3::*};
 
 const SIGN: usize = BLAKE3_INPUT_BITS;
 const ACC: usize = SIGN + 1;
-const INPUTS: usize = ACC + 512;
+pub const INPUTS: usize = ACC + 512;
 
 // Move intermediate wires to make room for a signed 32-coordinate accumulator.
 // Carry majority(a,b,c) = c XOR ((a XOR c) AND (b XOR c)).
@@ -55,23 +55,59 @@ pub fn circuit() -> Circuit {
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub struct Call {
-    pub bits: Vec<bool>,
+    block: [u8; 64],
+    counter: u64,
+    length: u32,
+    flags: u32,
+    subtract: bool,
+    initial: [u8; 64],
     // (input offset, producer lane, producer output offset, width)
     pub links: Vec<(usize, usize, usize, usize)>,
+}
+
+pub const WORDS: usize = INPUTS.div_ceil(64);
+pub type Input = [u64; WORDS];
+
+pub fn put_bits(words: &mut Input, start: usize, bytes: &[u8]) {
+    // All dependencies are whole words, but ACC begins after the sign bit.
+    assert_eq!(bytes.len() % 8, 0);
+    let shift = start % 64;
+    for (i, chunk) in bytes.chunks_exact(8).enumerate() {
+        let value = u64::from_le_bytes(chunk.try_into().unwrap());
+        let j = i + start / 64;
+        words[j] = (words[j] & !(u64::MAX << shift)) | (value << shift);
+        if shift != 0 {
+            words[j + 1] = (words[j + 1] & (u64::MAX << shift)) | (value >> (64 - shift));
+        }
+    }
+}
+
+pub fn expand(words: &Input) -> [bool; INPUTS] {
+    core::array::from_fn(|i| words[i / 64] >> (i % 64) & 1 != 0)
+}
+
+impl Call {
+    pub fn template(&self) -> Input {
+        let mut words = [0; WORDS];
+        put_bits(&mut words, 0, &digest_bytes(&IV));
+        put_bits(&mut words, 256, &self.block);
+        words[12] = self.counter;
+        words[13] = self.length as u64 | ((self.flags as u64) << 32);
+        words[14] = self.subtract as u64;
+        put_bits(&mut words, ACC, &self.initial);
+        words
+    }
 }
 fn call(block: &[u8], counter: u64, flags: u32) -> Call {
     let mut buf = [0; 64];
     buf[..block.len()].copy_from_slice(block);
-    let mut bits = blake3_inputs(
-        &IV,
-        &words_from_le_block(&buf),
-        counter,
-        block.len() as u32,
-        flags,
-    );
-    bits.resize(INPUTS, false);
     Call {
-        bits,
+        block: buf,
+        counter,
+        length: block.len() as u32,
+        flags,
+        subtract: false,
+        initial: [0; 64],
         links: vec![],
     }
 }
@@ -119,15 +155,11 @@ pub fn plan(images: &[(bool, Vec<u8>)], parent: &[u8], shared: bool) -> (Vec<Cal
             } else {
                 tree(&mut calls, data, 0)
             };
-            c.bits[27 * 32 + 3] = true; // ROOT
-            for i in 0..64 {
-                c.bits[24 * 32 + i] = ((j as u64 >> i) & 1) != 0;
-            }
-            c.bits[SIGN] = *neg;
+            c.flags |= ROOT;
+            c.counter = j as u64;
+            c.subtract = *neg;
             if idx == 0 {
-                for i in 0..512 {
-                    c.bits[ACC + i] = parent[64 * j + i / 8] >> (i % 8) & 1 != 0;
-                }
+                c.initial.copy_from_slice(&parent[64 * j..64 * (j + 1)]);
             } else {
                 c.links.push((ACC, *end, 512, 512));
             }
@@ -168,7 +200,7 @@ mod tests {
         let mut b = a.clone();
         b[0] = 1;
         let (calls, ends) = plan(&[(false, a), (false, b)], &[0; 2048], true);
-        assert_eq!(calls[1].bits, calls[35].bits);
+        assert_eq!(calls[1].template(), calls[35].template());
         assert_ne!(calls[1].links, calls[35].links);
         assert_eq!(intern(calls, ends).0.len(), 68);
     }
@@ -194,7 +226,7 @@ mod tests {
         let mut roots = 0;
         let mut xof = [0u8; 2048];
         for node in nodes {
-            let mut inputs = node.bits;
+            let mut inputs = expand(&node.template());
             for (dst, src, off, n) in node.links {
                 inputs[dst..dst + n].copy_from_slice(&outputs[src][off..off + n]);
             }

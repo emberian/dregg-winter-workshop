@@ -28,13 +28,41 @@ fn validate_links(calls: &[Call]) -> Checked<()> {
         for &(dst, src, start, len) in &c.links {
             if src >= i
                 || !matches!((start, len), (0, 256) | (512, 512))
-                || dst.checked_add(len).is_none_or(|end| end > c.bits.len())
+                || dst.checked_add(len).is_none_or(|end| end > INPUTS)
             {
                 return Err("invalid dependency");
             }
         }
     }
     Ok(())
+}
+
+// Physical lane bits are the low bits of the slab index. Transpose both
+// values and presence, retaining holes even when a copied value is zero.
+fn transpose(rows: &[(Input, Input)]) -> Vec<(u64, u64)> {
+    let n = rows.len();
+    if n == 0 {
+        return vec![];
+    }
+    let mut columns = vec![(0, 0); (n * INPUTS).div_ceil(64)];
+    for (block, chunk) in rows.chunks(64).enumerate() {
+        for w in 0..WORDS {
+            let mut m = [0; 64];
+            let mut v = [0; 64];
+            for (i, (mask, value)) in chunk.iter().enumerate() {
+                m[i] = mask[w];
+                v[i] = value[w];
+            }
+            dsig_binfield::poly::transpose64(&mut m);
+            dsig_binfield::poly::transpose64(&mut v);
+            for j in 0..64.min(INPUTS - w * 64) {
+                let p = (w * 64 + j) * n + 64 * block;
+                columns[p / 64].0 |= m[j] << (p % 64);
+                columns[p / 64].1 |= (v[j] & m[j]) << (p % 64);
+            }
+        }
+    }
+    columns
 }
 
 // Both sides derive every input source and the last 16,384 output positions.
@@ -57,7 +85,10 @@ pub fn run(
     }
     // Two live sides may share most of their chunk tree (e.g. program
     // capitalization changes). Bound input expansion and proved work separately.
-    let share = matches!(mode, "shared" | "wide" | "joined" | "single" | "packed");
+    let share = matches!(
+        mode,
+        "shared" | "wide" | "joined" | "single" | "packed" | "columns"
+    );
     let budget = 65_536;
     let input_budget = if share { 2 * budget } else { budget };
     let mut count = 0;
@@ -91,7 +122,7 @@ pub fn run(
     let limit = match mode {
         "wide" => 1024,
         "joined" | "packed" => 2048,
-        "single" => 4096,
+        "single" | "columns" => 4096,
         _ => 256,
     };
     let mut exports = BTreeMap::new();
@@ -125,7 +156,25 @@ pub fn run(
         let vars = SimdXorAndCo::segment_vars(&circuit, b);
         let layout = Layout::new(&[("xof", vars)]).unwrap();
         let co = SimdXorAndCo::new(&layout, "xof", &circuit, b, vec![]).unwrap();
-        let pos = |l, x| co.position(&layout, l, x);
+        // Only storage order changes. Keep execution, cuts and counter
+        // order topological. Cluster equal holes in the public bit mask so
+        // entire 64-lane words can be pinned with a single descriptor.
+        let mut physical: Vec<_> = (0..lanes).collect();
+        if mode == "columns" {
+            let mut order: Vec<_> = (0..calls.len()).collect();
+            order.sort_by_cached_key(|&i| {
+                calls[i]
+                    .links
+                    .iter()
+                    .filter(|link| link.1 >= base)
+                    .map(|link| (link.0, link.3))
+                    .collect::<Vec<_>>()
+            });
+            for (slot, logical) in order.into_iter().enumerate() {
+                physical[logical] = slot;
+            }
+        }
+        let pos = |l: usize, x| co.position(&layout, physical[l], x);
         let output = |l, j| pos(l, circuit.output_wire(j).unwrap());
         let mut wiring = Wiring::default();
         let mut words = if proof.is_none() {
@@ -134,19 +183,25 @@ pub fn run(
             vec![]
         };
         let mut links = 0;
-        let packed = mode == "packed";
+        let packed = matches!(mode, "packed" | "columns");
         // Transpose public input constants into the slab's native lane order.
         // A hole in the mask belongs to a copy, never silently assert zero.
         let mut pins = if packed {
-            vec![(0u64, 0u64); (lanes * circuit.inputs()).div_ceil(64)]
+            vec![([0u64; WORDS], [0u64; WORDS]); lanes]
         } else {
             vec![]
         };
         for (lane, c) in calls.iter().enumerate() {
-            let mut inputs = c.bits.clone();
-            let mut bound = vec![false; inputs.len()];
+            let mut inputs = c.template();
+            let mut mask = [u64::MAX; WORDS];
             for &(dst, src, start, len) in &c.links {
-                if packed && src >= base {
+                if src < base {
+                    put_bits(&mut inputs, dst, &exports[&(src, start)]);
+                    continue;
+                }
+                links += len;
+                put_bits(&mut mask, dst, &[0; 64][..len / 8]);
+                if packed {
                     // CV outputs are consecutive. Sum pins alternate with carry
                     // gates inside each u16 and have no carry at the boundary.
                     let run = if start == 0 { 256 } else { 16 };
@@ -160,35 +215,31 @@ pub fn run(
                         wiring.equal_strided(p, stride, pos(lane, dst + j), lanes, run, 1);
                     }
                 }
-                for j in 0..len {
-                    if src < base {
-                        let bit = exports[&(src, start)][j / 8] >> (j % 8) & 1 != 0;
-                        inputs[dst + j] = bit;
-                        continue;
-                    }
-                    let p = output(src - base, start + j);
-                    if !packed {
-                        wiring.equal(pos(lane, dst + j), p);
-                    }
-                    bound[dst + j] = true;
-                    links += 1;
-                    if proof.is_none() {
-                        inputs[dst + j] = (words[p / 64] >> (p % 64)) & 1 != 0;
+                if !packed || proof.is_none() {
+                    for j in 0..len {
+                        let p = output(src - base, start + j);
+                        if !packed {
+                            wiring.equal(pos(lane, dst + j), p);
+                        }
+                        if proof.is_none() {
+                            let i = dst + j;
+                            inputs[i / 64] = (inputs[i / 64] & !(1u64 << (i % 64)))
+                                | (((words[p / 64] >> (p % 64)) & 1) << (i % 64));
+                        }
                     }
                 }
             }
-            for (j, &v) in inputs.iter().enumerate() {
-                if !bound[j] {
-                    let p = pos(lane, j);
-                    if packed {
-                        pins[p / 64].0 |= 1 << (p % 64);
-                        pins[p / 64].1 |= (v as u64) << (p % 64);
-                    } else {
-                        wiring.fix(p, v);
+            if packed {
+                pins[physical[lane]] = (mask, inputs);
+            } else {
+                for j in 0..INPUTS {
+                    if mask[j / 64] >> (j % 64) & 1 != 0 {
+                        wiring.fix(pos(lane, j), inputs[j / 64] >> (j % 64) & 1 != 0);
                     }
                 }
             }
             if proof.is_none() {
+                let mut inputs = expand(&inputs);
                 if base + lane == ends[31] {
                     if fault == "counter" {
                         inputs[24 * 32] = false;
@@ -203,9 +254,16 @@ pub fn run(
                 }
             }
         }
-        for (word, (mut mask, value)) in pins.into_iter().enumerate() {
+        for (word, (mut mask, value)) in transpose(&pins).into_iter().enumerate() {
             if mask == u64::MAX {
                 wiring.fix_word(64 * word, value, 64);
+            } else if mode == "columns" {
+                while mask != 0 {
+                    let j = mask.trailing_zeros() as usize;
+                    let n = (mask >> j).trailing_ones() as usize;
+                    wiring.fix_word(64 * word + j, value >> j, n);
+                    mask &= !(((1u64 << n) - 1) << j);
+                }
             } else {
                 while mask != 0 {
                     let j = mask.trailing_zeros() as usize;
@@ -257,6 +315,10 @@ pub fn run(
                 let p = output(src - base, start + j);
                 if proof.is_none() {
                     buf[j / 8] |= (((words[p / 64] >> (p % 64)) & 1) as u8) << (j % 8);
+                }
+                #[cfg(test)]
+                if fault == "cut" && src == 224 && start == 512 && j == 0 {
+                    buf[0] ^= 1;
                 }
                 wiring.fix(p, buf[j / 8] >> (j % 8) & 1 != 0);
             }
@@ -312,6 +374,50 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forged_accumulator_cut_fails_even_with_consistent_consumer() {
+        // Eight 32-counter roots fill slab zero. Every subsequent sum
+        // starts from the transmitted bits. Forge the first coordinate
+        // after the eighth root, then use the matching false endpoint.
+        let images: Vec<_> = (1..=9).map(|x| (false, vec![x; 64])).collect();
+        let parent = vec![0; 2048];
+        let mut partial = crate::native(&images[..8], parent.clone());
+        partial[0] ^= 1;
+        let forged = crate::native(&images[8..], partial);
+        assert_ne!(forged, crate::native(&images, parent.clone()));
+        let wire = run(&images, &parent, &forged, "shared", None, "cut").unwrap();
+        assert_eq!(
+            run(&images, &parent, &forged, "shared", Some(&wire), ""),
+            Err("invalid wiring")
+        );
+    }
+
+    #[test]
+    fn transposed_masks_preserve_every_live_bit_and_hole() {
+        for n in [1, 2, 16, 32, 64, 128, 256] {
+            let rows: Vec<(Input, Input)> = (0..n)
+                .map(|i| {
+                    let mask = core::array::from_fn(|j| 0xc51e3u64.rotate_left((i * 7 + j) as u32));
+                    let val =
+                        core::array::from_fn(|j| 0xb7d33c8u64.rotate_left((i + j * 13) as u32));
+                    (mask, val)
+                })
+                .collect();
+            let pins = transpose(&rows);
+            for (i, (mask, value)) in rows.iter().enumerate() {
+                for j in 0..INPUTS {
+                    let p = j * n + i;
+                    let m = mask[j / 64] >> (j % 64) & 1;
+                    assert_eq!(pins[p / 64].0 >> (p % 64) & 1, m);
+                    assert_eq!(
+                        pins[p / 64].1 >> (p % 64) & 1,
+                        (value[j / 64] >> (j % 64)) & m
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn reject_forward_and_mis_sized_cuts() {
