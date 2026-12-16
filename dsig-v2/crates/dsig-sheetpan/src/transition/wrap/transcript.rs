@@ -39,6 +39,7 @@ pub struct Segs {
 }
 
 pub struct Ports {
+    pub tape: SegId,
     pub seg: SegId,
     pub final_word: usize,
     pub lane_evals_word: usize,
@@ -294,6 +295,7 @@ pub fn compile_into(
             .copy_from_slice(rec.call_outputs.get(i).unwrap_or(&empty));
     }
     Ok(Ports {
+        tape,
         seg: data,
         final_word: FINAL,
         lane_evals_word: LANES,
