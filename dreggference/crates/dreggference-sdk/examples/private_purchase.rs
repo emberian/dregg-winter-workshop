@@ -118,7 +118,7 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected full, cut, fault, lost, predelivery, stranded, withhold or timeout")?;
+        .ok_or("expected full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
     if arg == "prove" {
         return cold::prove(Path::new(&env::args().nth(2).ok_or("missing directory")?));
     }
@@ -152,7 +152,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(matches!(
         arg.as_str(),
-        "full" | "cut" | "fault" | "timeout" | "lost" | "withhold" | "predelivery" | "stranded"
+        "full"
+            | "cut"
+            | "fault"
+            | "timeout"
+            | "lost"
+            | "withhold"
+            | "predelivery"
+            | "stranded"
+            | "resume"
+            | "endwithhold"
     ));
     let dir = env::current_dir()?.join(format!("private-{}-{}", arg, std::process::id()));
     use std::os::unix::fs::DirBuilderExt;
@@ -197,6 +206,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         terms.registered_amount().unwrap()
     );
     if arg == "timeout" {
+        let refund = bank.opening()?.prove(terms, 0, terms.pay_root)?;
+        // Exercise the actual ledger boundary on a non-mutating fork.
+        for slot in [499, 500] {
+            let mut fork = bank.funded_pool().clone();
+            let result = fork.settle_payword(
+                &refund.stmt,
+                &refund.proof,
+                tier(),
+                slot,
+                [79; 32],
+                [80; 32],
+                refund.envelopes.clone(),
+            );
+            assert_eq!(result.is_ok(), slot == 500);
+            if slot == 499 {
+                assert_eq!(fork.current_root(), bank.funded_pool().current_root());
+            }
+        }
+        eprintln!("refund rejected at 499, accepted at 500");
         assert_eq!(bank.refund(terms)?, 140);
         assert!(bank.refund(terms).is_err());
         eprintln!("expiry refund=140 replay rejected");
@@ -206,162 +234,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cold::provision(&dir, bank.opening()?, terms)?;
     publish(&dir, leaf, 0)?;
     fs::write(dir.join("key"), [46u8; 57])?;
-    let mut cmd = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing C++ worker")?);
-    if arg == "fault" {
-        cmd.args(["--inject-fault-call", "54"]);
-    }
-    let mut worker = Worker(
-        cmd.arg("--model")
-            .arg(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("no model")?)
-            .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
-            .arg(dir.join("port"))
-            .arg("--key-file")
-            .arg(dir.join("key"))
-            .arg("--pool5-window")
-            .arg(dir.join("credit"))
-            .args([
-                "--mode",
-                "stream",
-                "--model-id",
-                "1",
-                "--threads",
-                "2",
-                "--verbose",
-            ])
-            .env_remove("PRIVATE_SKETCH_DIR")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
-    let port = loop {
-        if let Ok(s) = fs::read_to_string(dir.join("port")) {
-            if let Ok(n) = s.trim().parse::<u16>() {
-                break n;
-            }
-        }
-        if worker.0.try_wait()?.is_some() || t.elapsed().as_secs() > 30 {
-            return Err("worker failed".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    };
-    eprintln!("worker ready {:?}", t.elapsed());
     let outbox = dir.with_file_name(format!("buyer-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
-    let mut child = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?)
-        .arg("decode")
-        .env("BUYER_OUTBOX", &outbox)
-        .env("POOL5_PORT", port.to_string())
-        .env(
-            "POOL5_PURCHASE",
-            if arg == "stranded" {
-                "predelivery"
-            } else {
-                &arg
-            },
-        )
-        .env_remove("PREPARE_ONLY")
-        .env_remove("SPLIT_SETUP")
-        .env_remove("FAULT_FIRST")
-        .env_remove("REPEAT")
-        .env("PACKED_ROWS", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
-    for b in [
-        &seed,
-        &bank.scope,
-        &leaf,
-        &terms.payee_owner_root,
-        &terms.payer_refund_owner_root,
-        &terms.pay_root,
-    ] {
-        input.write_all(b)?;
-    }
-    zeroize::Zeroize::zeroize(&mut seed);
-    let expected = match arg.as_str() {
-        "full" => 4,
-        "withhold" => 0,
-        _ => 2,
-    };
-    let mut first = None;
-    for i in 1..=expected {
-        assert_eq!(bank.live_leaf(terms)?, leaf);
-        let mut wire = [0u8; 108];
-        if matches!(arg.as_str(), "predelivery" | "stranded") && i == 2 {
-            assert_eq!(output.read(&mut wire)?, 0);
-            assert_eq!(child.wait()?.code(), Some(77));
-            assert_eq!(
-                verify(terms, bank.scope, &fs::read(dir.join("earned"))?)?,
-                1
-            );
-            if arg == "stranded" {
-                // The buyer has exited and its outbox cannot be consulted.
-                eprintln!("buyer absent before delivery, worker holds tick 1");
-                break;
-            }
-            wire = fs::read(outbox.join("authorized"))?
-                .try_into()
-                .map_err(|_| "bad buyer checkpoint")?;
-            assert_eq!(verify(terms, bank.scope, &wire)?, 2);
-            mailbox(&dir, terms, bank.scope, &wire, false)?;
-            eprintln!("recovered undelivered buyer tick 2, worker held tick 1");
-            break;
-        }
-        output.read_exact(&mut wire)?;
-        let mut bad = wire;
-        bad[107] ^= 1;
-        assert!(receive(&dir, terms, bank.scope, &bad).is_err());
-        assert!(verify(terms, [0; 32], &wire).is_err());
-        let mut foreign = terms;
-        foreign.pay_root[0] ^= 1;
-        assert!(verify(foreign, bank.scope, &wire).is_err());
-        assert_eq!(verify(terms, bank.scope, &wire)?, i);
-        mailbox(&dir, terms, bank.scope, &wire, true)?;
-        let recorded = fs::read(dir.join("earned"))?;
-        assert_eq!(verify(terms, bank.scope, &recorded)?, i);
-        publish(&dir, leaf, i as u8)?;
-        if i == 1 {
-            first = Some(wire);
-        }
-        if arg == "lost" && i == 2 {
-            // Simulate transport loss after the worker durably accepted the
-            // voucher but before any acknowledgement reached the buyer.
-            break;
-        }
-        // Discard the acknowledgement twice. Demand the exact same delivery.
-        for loss in 0..2 {
-            input.write_all(&[0])?;
-            let mut retry = [0u8; 108];
-            output.read_exact(&mut retry)?;
-            assert!(retry == wire);
-            mailbox(&dir, terms, bank.scope, &retry, loss == 0)?;
-        }
-        input.write_all(&[i as u8])?;
-        eprintln!("ack tick={i} after two losses {:?}", t.elapsed());
-    }
-    drop(input);
-    let status = child.wait()?;
-    if arg == "lost" {
-        assert_eq!(status.code(), Some(76));
-    } else if matches!(arg.as_str(), "predelivery" | "stranded") {
-        assert_eq!(status.code(), Some(77));
+    let expected = if arg == "resume" {
+        // Kill the connection at tick two before ACK. The controller retains
+        // the seed, while the new operator checks only its stored voucher.
+        assert_eq!(serve("lost", &dir, &outbox, &bank, terms, &seed, 0)?, 2);
+        let earned = fs::read(dir.join("earned"))?;
+        assert!(earned == fs::read(outbox.join("authorized"))?);
+        let prior = verify(terms, bank.scope, &earned)?;
+        assert_eq!(prior, 2);
+        publish(&dir, bank.live_leaf(terms)?, prior as u8)?;
+        eprintln!(
+            "both sessions closed, replaying paid prefix of {} projections",
+            prior * 24
+        );
+        serve("resume", &dir, &outbox, &bank, terms, &seed, prior)?
     } else {
-        assert!(status.success());
-    }
-    drop(worker);
+        serve(&arg, &dir, &outbox, &bank, terms, &seed, 0)?
+    };
+    zeroize::Zeroize::zeroize(&mut seed);
     if expected == 0 {
-        assert!(!dir.join("earned").exists());
         assert_eq!(bank.refund(terms)?, 140);
         eprintln!("no voucher, expiry restored 140");
         return Ok(());
     }
-    let expected = if arg == "stranded" { 1 } else { expected };
-    if expected > 1 {
-        assert!(receive(&dir, terms, bank.scope, &first.unwrap()).is_err());
-    }
-    drop(output);
     let last = fs::read(dir.join("earned"))?;
     let tick = verify(terms, bank.scope, &last)?;
     assert_eq!(tick, expected);
@@ -414,13 +311,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         bytes.len()
     );
     assert!(cold::parse(&bytes[..bytes.len() - 1]).is_err());
-    let mut bad = cold::parse(bytes)?;
-    bad.proof.proof_bytes[0] ^= 1;
-    assert!(bank.apply_claim(terms, tick.into(), bad).is_err());
-    assert_eq!(bank.live_leaf(terms)?, leaf);
+    // Run each change through the same consumer; none may consume the leaf.
+    let mutations: &[fn(&mut escrow::Claim)] = &[
+        |c| c.stmt.pool_root[0] ^= 1,
+        |c| c.stmt.pool_scope[0] ^= 1,
+        |c| c.stmt.nf[0] ^= 1,
+        |c| c.stmt.payee_proceeds_cm[0] ^= 1,
+        |c| c.stmt.payer_refund_cm[0] ^= 1,
+        |c| c.stmt.expiry_slot += 1,
+        |c| c.stmt.settle_mode ^= 1,
+        |c| c.stmt.binding[0] ^= 1,
+        |c| c.proof.vk_digest[0] ^= 1,
+        |c| c.proof.statements_root[0] ^= 1,
+        |c| c.proof.proof_bytes[0] ^= 1,
+        |c| c.proof.batch_count += 1,
+        |c| c.proof.security_tier = 255,
+        |c| c.envelopes[0][32] ^= 1,
+        |c| c.envelopes[1][32] ^= 1,
+        |c| c.envelopes.swap(0, 1),
+    ];
+    let saved = fs::read(dir.join("claim.bin"))?;
+    for mutate in mutations {
+        let mut bad = cold::parse(&saved)?;
+        mutate(&mut bad);
+        assert!(bank.apply_claim(terms, tick.into(), bad).is_err());
+        assert_eq!(bank.live_leaf(terms)?, leaf);
+    }
+    eprintln!("rejected {} claim mutations", mutations.len());
     let t = Instant::now();
     assert_eq!(
-        bank.apply_claim(terms, tick.into(), claim)?,
+        bank.apply_claim(terms, tick.into(), cold::parse(&saved)?)?,
         (paid, 140 - paid)
     );
     assert!(bank
@@ -435,4 +355,172 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         140 - paid
     );
     Ok(())
+}
+
+fn serve(
+    arg: &str,
+    dir: &Path,
+    outbox: &Path,
+    bank: &escrow::Escrow,
+    terms: Terms,
+    seed: &[u8; 32],
+    prior: u32,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    let leaf = bank.live_leaf(terms)?;
+    let t = Instant::now();
+    let mut cmd = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing C++ worker")?);
+    if arg == "fault" {
+        cmd.args(["--inject-fault-call", "54"]);
+    }
+    let mut worker = Worker(
+        cmd.arg("--model")
+            .arg(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("no model")?)
+            .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
+            .arg(dir.join(format!("port-{prior}")))
+            .arg("--key-file")
+            .arg(dir.join("key"))
+            .arg("--pool5-window")
+            .arg(dir.join("credit"))
+            .args([
+                "--mode",
+                "stream",
+                "--model-id",
+                "1",
+                "--threads",
+                "2",
+                "--verbose",
+            ])
+            .env_remove("PRIVATE_SKETCH_DIR")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let port = loop {
+        if let Ok(s) = fs::read_to_string(dir.join(format!("port-{prior}"))) {
+            if let Ok(n) = s.trim().parse::<u16>() {
+                break n;
+            }
+        }
+        if worker.0.try_wait()?.is_some() || t.elapsed().as_secs() > 30 {
+            return Err("worker failed".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    eprintln!("worker ready {:?}", t.elapsed());
+
+    let mut child = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?)
+        .arg("decode")
+        .env("BUYER_OUTBOX", &outbox)
+        .env("POOL5_PORT", port.to_string())
+        .env(
+            "POOL5_PURCHASE",
+            if arg == "stranded" {
+                "predelivery"
+            } else {
+                arg
+            },
+        )
+        .env_remove("PREPARE_ONLY")
+        .env_remove("SPLIT_SETUP")
+        .env_remove("FAULT_FIRST")
+        .env_remove("REPEAT")
+        .env("PACKED_ROWS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    for b in [
+        seed,
+        &bank.scope,
+        &leaf,
+        &terms.payee_owner_root,
+        &terms.payer_refund_owner_root,
+        &terms.pay_root,
+    ] {
+        input.write_all(b)?;
+    }
+
+    let expected = match arg {
+        "full" | "resume" => 4,
+        "endwithhold" => 3,
+        "withhold" => 0,
+        _ => 2,
+    };
+    let mut first = None;
+    for i in prior + 1..=expected {
+        assert_eq!(bank.live_leaf(terms)?, leaf);
+        let mut wire = [0u8; 108];
+        if matches!(arg, "predelivery" | "stranded") && i == 2 {
+            assert_eq!(output.read(&mut wire)?, 0);
+            assert_eq!(child.wait()?.code(), Some(77));
+            assert_eq!(
+                verify(terms, bank.scope, &fs::read(dir.join("earned"))?)?,
+                1
+            );
+            if arg == "stranded" {
+                // The buyer has exited and its outbox cannot be consulted.
+                eprintln!("buyer absent before delivery, worker holds tick 1");
+                break;
+            }
+            wire = fs::read(outbox.join("authorized"))?
+                .try_into()
+                .map_err(|_| "bad buyer checkpoint")?;
+            assert_eq!(verify(terms, bank.scope, &wire)?, 2);
+            mailbox(dir, terms, bank.scope, &wire, false)?;
+            eprintln!("recovered undelivered buyer tick 2, worker held tick 1");
+            break;
+        }
+        output.read_exact(&mut wire)?;
+        let mut bad = wire;
+        bad[107] ^= 1;
+        assert!(receive(dir, terms, bank.scope, &bad).is_err());
+        assert!(verify(terms, [0; 32], &wire).is_err());
+        let mut foreign = terms;
+        foreign.pay_root[0] ^= 1;
+        assert!(verify(foreign, bank.scope, &wire).is_err());
+        assert_eq!(verify(terms, bank.scope, &wire)?, i);
+        mailbox(dir, terms, bank.scope, &wire, true)?;
+        let recorded = fs::read(dir.join("earned"))?;
+        assert_eq!(verify(terms, bank.scope, &recorded)?, i);
+        publish(dir, leaf, i as u8)?;
+        if i == prior + 1 {
+            first = Some(wire);
+        }
+        if arg == "lost" && i == 2 {
+            // Simulate transport loss after the worker durably accepted the
+            // voucher but before any acknowledgement reached the buyer.
+            break;
+        }
+        // Discard the acknowledgement twice. Demand the exact same delivery.
+        for loss in 0..2 {
+            input.write_all(&[0])?;
+            let mut retry = [0u8; 108];
+            output.read_exact(&mut retry)?;
+            assert!(retry == wire);
+            mailbox(dir, terms, bank.scope, &retry, loss == 0)?;
+        }
+        input.write_all(&[i as u8])?;
+        eprintln!("ack tick={i} after two losses {:?}", t.elapsed());
+    }
+    drop(input);
+    let status = child.wait()?;
+    if arg == "lost" {
+        assert_eq!(status.code(), Some(76));
+    } else if matches!(arg, "predelivery" | "stranded") {
+        assert_eq!(status.code(), Some(77));
+    } else {
+        assert!(status.success());
+    }
+    drop(worker);
+    if expected == 0 {
+        assert!(!dir.join("earned").exists());
+        return Ok(0);
+    }
+    let expected = if arg == "stranded" { 1 } else { expected };
+    if expected > prior + 1 {
+        assert!(receive(dir, terms, bank.scope, &first.unwrap()).is_err());
+    }
+    drop(output);
+    Ok(expected)
 }

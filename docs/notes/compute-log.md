@@ -152,12 +152,12 @@ registered circuit's small chain limit and avoids claiming token atomicity.
 The buyer checks the GGUF and uses the same five-token prefill locally.
 One R1 KSK covers all 96 ordered decode matrices. QAUTH uses the live
 funded leaf as channel and zero **additional** DPW tab fee. The controller
-pins the bank and supplies the buyer opening on a private pipe. Only the
-buyer can advance its release code after receipt and pre-decrypt checks.
+pins the bank and supplies the buyer opening on a private pipe. The
+buyer advances its release code after receipt and pre-decrypt checks.
 The mailbox checks terms, scope, exact progression and preimage before
 syncing the cumulative frame. The operator publishes a 33-byte local
 permit from that durable result. Each group needs the previous permit.
-The single-session worker refuses other request modes and extra KSKs.
+The single-connection worker refuses other request modes and extra KSKs.
 The operator directory must be private. No payer-supplied credit file
 or restart of the same lease at zero is safe. No hostile same-account
 isolation, proof of honest buyer release or on-chain generation proof.
@@ -176,7 +176,7 @@ not reserve settlement priority after expiry.
 ### Reproduction
 
 Build the C++ Vulkan worker with this revision's `--pool5-window`.
-On persvati, in the private source tree, the binary is `boundedworker`.
+On persvati, in the private source tree, the binary is `restartworker`.
 Run from a private writable directory. The sketch directory must be new
 or trusted. It contains verifier secrets. A failed check retires one sketch. The next
 run takes an exclusive cache lock and regenerates retired entries only.
@@ -191,7 +191,7 @@ swarm-build cargo build --locked -j2 -p dreggference-sdk --example private_purch
 export PRIVATE_BUYER="${CARGO_TARGET_DIR:-target}/debug/examples/private_step"
 purchase="${CARGO_TARGET_DIR:-target}/debug/examples/private_purchase"
 PREPARE_ONLY=1 swarm-build taskset -c 4,5 "$PRIVATE_BUYER" decode
-for mode in timeout full cut lost predelivery withhold fault stranded; do
+for mode in timeout full cut lost predelivery withhold fault stranded resume endwithhold; do
   swarm-build taskset -c 6,7 /usr/bin/time -v "$purchase" "$mode" || break
 done
 ```
@@ -250,7 +250,7 @@ compel payment for a response still held only by the buyer.
 The first cutoff refused answer 25 but packed 89 groups. After e4294ca5d,
 the same trial packed exactly 24. This still leaves up-front registration
 and at most one unpaid group. The gate assumes a single trusted supervisor,
-one session for the opening and no rollback of its private files.
+one active session for the opening and no rollback of its private files.
 
 
 After the bit flip, one mask/sketch record was renewed with fresh probes
@@ -258,5 +258,77 @@ in 1.785 s, preserving original layer and binding indices. The writer
 rewrites the 43786990-byte container atomically. The next real purchase
 accepted that replacement. In `stranded`, the buyer exited at tick two
 before delivery. Without consulting the outbox, the claimant produced a
-261578-byte proof for tick one, receiving two units. The acknowledgement
-boundary matters more than local counters.
+261578-byte proof for tick one, receiving two units. The durable delivery boundary determines what a
+worker can prove even when an acknowledgement is lost.
+
+### Independent withdrawal and restart
+
+Market's b5d92fb96 export consumed the same R1 path. Set
+`DREGG_EXIT_PIN` to a fresh private path outside the job directory for
+`full`. In the persvati run ending in 434980 the buyer matched both
+passes (616 ms prefill, 9536 ms encrypted decode). The funding parent
+exited without applying the claim. Market reported on board #933 that
+a fresh host accepted the 11314 B pre-service ledger and 269393 B
+claim with an independently supplied 72 B pin (digest, expected channel
+nullifier and amount) and fixture worker custody. Withdrawal of 8 took
+vault backing from 250 to 242. Replay and redirect failed. Never import
+the opening, worker folder or buyer files as a substitute for public
+evidence. This relies on an authenticated latest pin and a unique host
+ordering state. Copying an in-memory ledger does not establish finality.
+
+**Fresh reviews.** GLM and Kimi independently flagged that collecting a
+prefix did not complete the original job. In `resume`, the buyer exits
+after tick two was delivered but before ACK. The operator and buyer
+restart. The surviving supervisor checks the live lease, verifies the
+stored voucher and exact outbox match, then supplies the same authority.
+The new buyer recomputes the paid prefix locally with the pinned model and
+fixed prompt. It registers only the remaining 48 matrices, uses fresh
+masks and QAUTH sequences 49–96, and compares the full chain against
+local execution. Both halves used 48 checked remote answers each.
+Registration took 40.10 + 20.60 s, second continuation 4.72 s, total
+78.24 s including controls and settlement. Worker 8, buyer 132. This
+tests one clean paid boundary with the supervisor alive. Arbitrary
+mid-query retries and concurrent controllers are outside that guarantee.
+
+GLM's terminal withholding prediction reproduced exactly. In
+`endwithhold` all 96 answers verified and the buyer selected 13, but
+with tick four suppressed the worker could collect only 6 and the buyer
+recovered 134. **One group of unpaid risk remains**, including the last
+group. Moving payment before verification would shift that risk to the
+buyer. The current operator limit bounds exposure without promising
+fair exchange. The lease reserves 10, leaving 130 in immediate change.
+The five-tick capacity and four-tick service cap are deliberate.
+
+Both reviewers questioned the decryption counter. It belongs to the
+Rust buyer, where verification precedes decryption. The worker key file
+is for signing receipts. No production isolation is demonstrated by
+fixture keys or local processes. The original buyer already compared
+portable transcript digests and selected tokens. The transformed
+values and secret sketch probes stay off the payment pipe.
+
+Kimi suggested testing the saved package itself. Reopening claim.bin
+through the normal ledger consumer rejected 16 changes to the public
+statement, VK, statement root, slab, count, tier or delivery memos.
+The original still settled. A fork of the same funding ledger rejected
+the refund proof at slot 499 and accepted at 500. The live host then
+refunded once. Buyer outbox publication now uses a unique temporary file
+so an abandoned partial write cannot block the next publication.
+
+A second review focused on restart. The suggested double-skip and
+reset-counter failures did not reproduce. The registration loop skips
+paid matrices. The generation loop still visits them and applies local
+integer arithmetic. The operator initializes both prefix and answered
+from the durable credit. The second session began at block 12, GID 1,
+QAUTH 49 and produced 48 verified receipts, followed by a four-tick close.
+Neither the controller seed nor activation state goes to the restarted
+worker. Both code reviews used scoped source only, with no run directories.
+
+`AUDIT_PROJECTIONS=1` additionally compares every returned float bit
+against the independent CPU integer projection before voucher release.
+All 96 matched in audit.log. CPU comparisons cost 183 ms inside a
+9.577 s decode. Registration took 40.818 s, of which 18.872 s was
+reported inside the C++ worker. End to end 56.07 s. For this buyer
+with resident weights, local calculation remains far cheaper. The next
+performance target is retaining independently verified prepared weights
+across leases on both sides while refreshing session masks and retaining
+retirement state. No result here establishes a speed advantage.
