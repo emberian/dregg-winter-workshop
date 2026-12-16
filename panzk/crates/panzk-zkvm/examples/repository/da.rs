@@ -93,9 +93,33 @@ fn read_exact_file(path: &Path, len: usize) -> Result<Vec<u8>, String> {
 }
 
 pub fn recover(repo: &Path, id: [u8; 32]) -> Result<Vec<u8>, String> {
+    recover_from(&[repo], id)
+}
+
+pub fn recover_with_cache(repo: &Path, cache: &Path, id: [u8; 32]) -> Result<Vec<u8>, String> {
+    recover_from(&[repo, cache], id)
+}
+
+fn recover_from(stores: &[&Path], id: [u8; 32]) -> Result<Vec<u8>, String> {
+    let repo = stores[0];
     let name = hex(id);
     let manifest = read_exact_file(&repo.join("da").join(&name), MANIFEST_BYTES)?;
-    if sha256(&manifest) != id || !manifest.starts_with(VERSION) {
+    if sha256(&manifest) != id {
+        return Err("invalid DA manifest ID".into());
+    }
+    reconstruct(&manifest, |i, len| {
+        let path = Path::new(&format!("shard-{i}")).join(&name);
+        stores
+            .iter()
+            .filter_map(move |store| read_exact_file(&store.join(&path), len).ok())
+    })
+}
+
+fn reconstruct<I: IntoIterator<Item = Vec<u8>>>(
+    manifest: &[u8],
+    mut fetch: impl FnMut(usize, usize) -> I,
+) -> Result<Vec<u8>, String> {
+    if manifest.len() != MANIFEST_BYTES || !manifest.starts_with(VERSION) {
         return Err("invalid DA manifest".into());
     }
     let raw = &manifest[VERSION.len()..VERSION.len() + 8];
@@ -106,13 +130,13 @@ pub fn recover(repo: &Path, id: [u8; 32]) -> Result<Vec<u8>, String> {
     let width = plan.cols() * 8;
     let mut rows = Vec::with_capacity(plan.rows());
     for (i, digest) in manifest[DIGESTS..].chunks_exact(32).enumerate() {
-        let path = repo.join(format!("shard-{i}")).join(&name);
-        let Ok(shard) = read_exact_file(&path, per_shard * width) else {
+        let len = per_shard * width;
+        let Some(shard) = fetch(i, len)
+            .into_iter()
+            .find(|s| s.len() == len && sha256(s) == digest)
+        else {
             continue;
         };
-        if sha256(&shard) != digest {
-            continue;
-        }
         for (j, row) in shard.chunks_exact(width).enumerate() {
             rows.push((i * per_shard + j, words(row).collect()));
         }
@@ -133,6 +157,69 @@ pub fn recover(repo: &Path, id: [u8; 32]) -> Result<Vec<u8>, String> {
     // Check all three roots and even the missing shards' digests.
     if encode(&bytes)?.manifest != manifest {
         return Err("DA reconstruction does not match manifest".into());
+    }
+    Ok(bytes)
+}
+
+/// The low nibble selects groups sent here, the high nibble groups retained
+/// by the receiver. The plan always uses two distinct authenticated groups.
+pub fn delta(cache: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let Encoding {
+        mut manifest,
+        shards,
+        ..
+    } = encode(bytes)?;
+    let name = hex(sha256(&manifest));
+    let mut retained = 0u8;
+    let mut sent = 0u8;
+    for (i, group) in shards.iter().enumerate() {
+        let path = cache.join(format!("shard-{i}")).join(&name);
+        if read_exact_file(&path, group.len()).is_ok_and(|data| data == *group) {
+            retained |= 1 << i;
+            if retained.count_ones() == 2 {
+                break;
+            }
+        }
+    }
+    for i in 0..SHARDS {
+        if (retained | sent).count_ones() == 2 {
+            break;
+        }
+        sent |= (1 << i) & !retained;
+    }
+    manifest.push((retained << 4) | sent);
+    for (i, group) in shards.iter().enumerate() {
+        if sent & (1 << i) != 0 {
+            manifest.extend(group);
+        }
+    }
+    Ok(manifest)
+}
+
+pub fn apply_delta(cache: &Path, data: &[u8]) -> Result<Vec<u8>, String> {
+    let (manifest, rest) = data
+        .split_at_checked(MANIFEST_BYTES)
+        .ok_or("short manifest")?;
+    let (&mask, mut payload) = rest.split_first().ok_or("missing group mask")?;
+    let sent = mask & 15;
+    let retained = mask >> 4;
+    if mask.count_ones() != 2 || sent & retained != 0 {
+        return Err("expected two distinct groups".into());
+    }
+    let name = hex(sha256(manifest));
+    let bytes = reconstruct(manifest, |i, len| {
+        if retained & (1 << i) != 0 {
+            read_exact_file(&cache.join(format!("shard-{i}")).join(&name), len).ok()
+        } else if sent & (1 << i) != 0 {
+            let (group, rest) = payload.split_at_checked(len)?;
+            payload = rest;
+            Some(group.to_vec())
+        } else {
+            None
+        }
+    })?;
+    if !payload.is_empty() {
+        return Err("trailing group data".into());
     }
     Ok(bytes)
 }
@@ -190,6 +277,10 @@ mod tests {
                         fs::remove_file(path(i)).unwrap();
                     }
                 }
+                let patch = delta(&repo, &bytes).unwrap();
+                let missing = 2usize.saturating_sub(mask.count_ones() as usize);
+                assert_eq!(patch.len(), MANIFEST_BYTES + 1 + missing * shards[0].len());
+                assert_eq!(apply_delta(&repo, &patch).unwrap(), bytes);
                 let result = recover(&repo, id);
                 if mask.count_ones() >= 2 {
                     assert_eq!(result.unwrap(), bytes, "mask={mask:04b}, corrupt={corrupt}");
@@ -198,6 +289,12 @@ mod tests {
                 }
             }
         }
+        let mut patch = delta(&repo, &bytes).unwrap();
+        patch.push(0);
+        assert!(apply_delta(&repo, &patch).is_err());
+        patch.pop();
+        patch[MANIFEST_BYTES] = 0x11; // One group counted twice.
+        assert!(apply_delta(&repo, &patch).is_err());
         // All shards are intact again. A damaged manifest must still fail.
         let manifest = repo.join("da").join(name);
         let mut damaged = fs::read(&manifest).unwrap();

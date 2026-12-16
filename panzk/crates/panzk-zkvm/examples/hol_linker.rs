@@ -3,19 +3,18 @@
 //! Usage: hol_linker SINGLE EIGHT INDEX [--prove OUT | --verify LINK]
 #[path = "repository/identity.rs"]
 mod identity;
+#[path = "hol_diamond/interface.rs"]
+mod interface;
 #[path = "math_support/prime.rs"]
 mod prime;
 use dsig_binfield::{BinDigest, BinZkProfile};
+use interface::EIGHT;
 use panzk_zkvm::{
-    zkhol::{Builder, Dag, check_dag},
-    zolean::{
-        HolTheory, ZoleanCert, ZoleanDomain, ZoleanSmoothBucket, execute_hol_semvm,
-        expr_hash_to_digest48, hol_sequent_hash48, search::Claim, zkhol_semvm_program,
-    },
+    zkhol::{Dag, check_dag},
+    zolean::{HolTheory, ZoleanCert, execute_hol_semvm, hol_sequent_hash48, search::Claim},
 };
 use std::{fs, io::Write, time::Instant};
 const SINGLE: [u32; 1] = [2026];
-const EIGHT: [u32; 8] = [2026, 2027, 2028, 2029, 2030, 2031, 2032, 2033];
 const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
 
 // Each token is issued only after checking an exact, closed goal under
@@ -33,83 +32,31 @@ fn verify_input(bounds: &[u32], bytes: &[u8]) -> Result<Lemma, String> {
 }
 
 struct Interface {
-    builder: Builder,
-    terms: Vec<u32>,
-    theory: HolTheory,
-    goal: BinDigest,
+    claim: Claim,
 }
 impl Interface {
     fn new(parents: &[Lemma], index: usize) -> Result<Self, String> {
-        let selected = *EIGHT.get(index).ok_or("projection outside public tuple")?;
-        let mut b = prime::library_builder();
-        let single = prime::terms(&mut b, &SINGLE)[0];
-        let terms = prime::terms(&mut b, &EIGHT);
-        let bundle = b.bundle_goal(&terms)?;
-        b.axiom(&[], single);
-        b.axiom(&[], bundle);
-        let empty = b.hlist(&[]);
-        let d = Dag {
-            w: b.peek(),
-            axs: vec![(empty, single), (empty, bundle)],
-            steps: vec![],
-        };
-        check_dag(&d)?;
-        let theory = HolTheory::from_dag(&d);
-        prime::check_signature(&theory.tables);
-        if !theory
-            .axiom_seq_hashes
-            .iter()
-            .copied()
-            .map(expr_hash_to_digest48)
-            .eq(parents.iter().map(|p| p.goal))
-        {
+        let (claim, imports) = interface::link(index)?;
+        if !imports.into_iter().eq(parents.iter().map(|p| p.goal)) {
             return Err("undischarged or reordered library imports".into());
         }
-        let goal = prime::requested_goal(&[SINGLE[0], selected]);
-        Ok(Self {
-            builder: b,
-            terms,
-            theory,
-            goal,
-        })
+        Ok(Self { claim })
     }
 
-    fn claim(&self) -> Claim {
-        // Public capacity for this eight-way projection and pair.
-        let mut budget = ZoleanSmoothBucket {
-            region_lane_vars: vec![3, 4, 4, 11, 9, 9, 8, 8, 9, 4, 4, 3],
-            hash_log_instances: 11,
-            arena_log_k: 16,
-            fuel_bucket: 0,
-        };
-        let mut envelope = budget.to_envelope();
-        envelope.fuel_bucket = None;
-        budget.fuel_bucket = envelope
-            .resolved_fuel_bucket(zkhol_semvm_program())
-            .fuel_envelope;
-        Claim {
-            domain: ZoleanDomain::ZkHol,
-            root: self.theory.theory_root,
-            goal: self.goal,
-            profile: PROFILE,
-            budgets: vec![budget],
-        }
-    }
-
-    fn derive(self, index: usize) -> Result<Dag, String> {
-        let mut b = self.builder;
+    fn derive(&self, index: usize) -> Result<Dag, String> {
+        let (mut b, terms) = interface::projection_input(true)?;
         let a = b.use_axiom(0);
         let tuple = b.use_axiom(1);
-        let selected = b.project_bundle(tuple, &self.terms, index)?;
+        let selected = b.project_bundle(tuple, &terms, index)?;
         let root = b.bundle(&[a, selected])?;
         let d = b.finish();
         check_dag(&d)?;
-        if HolTheory::from_dag(&d).theory_root != self.theory.theory_root {
+        if HolTheory::from_dag(&d).theory_root != self.claim.root {
             return Err("different library for link".into());
         }
         let s = &d.steps[root as usize];
         if root as usize + 1 != d.steps.len()
-            || hol_sequent_hash48(&d.w.ar, s.hyps, s.concl) != self.goal
+            || hol_sequent_hash48(&d.w.ar, s.hyps, s.concl) != self.claim.goal
         {
             return Err("different conclusion for link".into());
         }
@@ -151,7 +98,7 @@ fn run() -> Result<(), String> {
         parent_time,
         setup
     );
-    let claim = interface.claim();
+    let claim = &interface.claim;
     if let [opt, path] = options
         && opt == "--verify"
     {
