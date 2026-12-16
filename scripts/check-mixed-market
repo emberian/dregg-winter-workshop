@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Requires the private worker and buyer environment used by check-private-delivery.
+# The model and buyer-local sketches must already be prepared.
+set -euo pipefail
+umask 077
+if [[ $# != 2 || ( $1 != full && $1 != cut ) ]]; then
+    echo 'usage: check-mixed-market full|cut NEW_PRIVATE_RUN_DIR' >&2
+    exit 2
+fi
+: "${DREGG_BONSAI_2B_GGUF:?supply the registered model}" "${PRIVATE_SKETCH_DIR:?supply prepared sketches}"
+: "${DPW_LIVE_WORKER_BIN:?supply a private inference worker}" "${PRIVATE_BUYER:?supply the private buyer executable}"
+mode=$1
+mkdir -m700 "$2"
+root=$(cd "$2" && pwd -P)
+export RAYON_NUM_THREADS=2 DSIG_THREADS=2 DREGG_AUCTION_TIER=Everyday80
+export DREGG_MARKET_ROOT="$root/ledger" DREGG_EXIT_PIN="$root/export.pin" BUYER_RESULT_PIN="$root/result.pin"
+unset DREGG_LOCAL_WORKER DREGG_LOCAL_BUYER DREGG_BUYER_HEAD DREGG_OPERATOR_DIR
+market=${VERIFIED_PURCHASE:-verified_purchase}
+host=${EARNED_EXIT:-earned_exit}
+(
+    cd "$root"
+    "${PRIVATE_PURCHASE:-private_purchase}" "$mode" >purchase.log 2>&1
+)
+private=("$root"/private-"$mode"-*)
+test "${#private[@]}" = 1
+test -s "${private[0]}/claim.bin"
+if [[ $mode == full ]]; then
+    "$PRIVATE_BUYER" verify "$root"/buyer-*/result.bin "$BUYER_RESULT_PIN"
+else
+    test ! -e "$BUYER_RESULT_PIN"
+    if compgen -G "$root/buyer-*/result.bin" >/dev/null; then exit 1; fi
+fi
+
+# A different buyer and payee enter before the earlier job closes.
+mkdir "$root/orders"
+export DREGG_LOCAL_WORKER=45 DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/second.head"
+"$market" --operator "$DREGG_BONSAI_2B_GGUF" "$root/operator" "$root/orders" 4 5 1 >"$root/operator.log" 2>&1 &
+server=$!
+trap 'kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true' EXIT
+for attempt in {1..300}; do
+    if [[ -f $root/operator/provider ]]; then break; fi
+    kill -0 "$server"
+    sleep 0.2
+done
+"$market" --prepare-buy "$DREGG_BONSAI_2B_GGUF" "$root/orders/second" 760,314 1 3 5 15 "$root/operator/provider" >"$root/prepare.out" 2>"$root/prepare.log"
+pin=$(awk '/Retain ledger pin/{print $NF}' "$root/prepare.log")
+test -n "$pin"
+if DREGG_LOCAL_WORKER=43 "$host" --cut "${private[0]}" <"$DREGG_EXIT_PIN" >"$root/ack"; then exit 1; else test "$?" = 75; fi
+"$market" --timeout "$root/orders/second" 3 4 500 "$pin" >"$root/refund.pin"
+cp "$root/ledger/market-head" "$root/before-retry"
+DREGG_LOCAL_WORKER=43 "$host" --withdraw "${private[0]}" <"$DREGG_EXIT_PIN" >"$root/terminal"
+cmp "$root/ack" "$root/terminal"
+cmp "$root/before-retry" "$root/ledger/market-head"
+"$market" --balance "$root/orders/second" 3 4 0 "$pin" <"$root/refund.pin"
+DREGG_LOCAL_BUYER=42 "$market" --encrypted-balance "${private[0]}" "$DREGG_EXIT_PIN" <"$root/terminal"

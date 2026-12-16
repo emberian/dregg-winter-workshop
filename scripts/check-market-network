@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Two operators, two simultaneous funded buyers, one ordered local D12 host.
+# --close reopens existing jobs after all producers leave.
+set -euo pipefail
+umask 077
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo 'usage: check-market-network MODEL NEW_PRIVATE_DIR [ROW_CACHE] | --close RUN_DIR' >&2
+    exit 2
+fi
+market=${VERIFIED_PURCHASE:-verified_purchase}
+exit_host=${EARNED_EXIT:-earned_exit}
+root=$2
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_MARKET_ROOT="$root/ledger"
+unset DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER DREGG_BUYER_HEAD DREGG_OPERATOR_DIR
+unset DREGG_DROP_FIRST_PAYMENT DREGG_DROP_FIRST_RESPONSE DREGG_STOP_AFTER_RESPONSE DREGG_CUT_BUYER_ADMISSION
+launch() {
+    local model=$1
+    mkdir -m 700 "$root"
+    mkdir "$root/orders" "$root/private"
+    DREGG_LOCAL_WORKER=43 DREGG_DROP_FIRST_RESPONSE=1 DREGG_STOP_AFTER_RESPONSE=1 \
+        "$market" --operator "$model" "$root/a" "$root/orders" 3 5 1 >"$root/a.log" 2>&1 &
+    a=$!
+    DREGG_LOCAL_WORKER=45 DREGG_DROP_FIRST_PAYMENT=1 \
+        "$market" --operator "$model" "$root/b" "$root/orders" 4 5 1 >"$root/b.log" 2>&1 &
+    b=$!
+    cleanup() {
+        for job in $(jobs -pr); do kill "$job" 2>/dev/null || true; done
+    }
+    trap cleanup EXIT
+    for attempt in {1..300}; do
+        if [[ -f $root/a/provider && -f $root/b/provider ]]; then break; fi
+        kill -0 "$a" "$b"
+        sleep 0.2
+    done
+    cat "$root/a/provider" "$root/b/provider" >"$root/directory"
+    if [[ -n ${2:-} ]]; then
+        cp "$2" "$root/a/rows"
+        cp "$2" "$root/b/rows"
+    fi
+    DREGG_LOCAL_BUYER=42 DREGG_BUYER_HEAD="$root/private/first" \
+        "$market" --buy "$model" "$root/orders/first" 760,314 1 3 5 15 "$root/directory" >"$root/first.result" 2>"$root/first.log" &
+    one=$!
+    DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/private/second" \
+        "$market" --buy "$model" "$root/orders/second" 760,6511 1 1 5 5 "$root/directory" >"$root/second.result" 2>"$root/second.log" &
+    two=$!
+    # Reap failures immediately, even when an operator is still waiting
+    # for an order that a failed buyer will never submit. Bash 5.1+ on hbox.
+    local -A pending=([$a]=1 [$b]=1 [$one]=1 [$two]=1)
+    local ended status replacement=
+    while (( ${#pending[@]} )); do
+        status=0
+        wait -n -p ended "${!pending[@]}" || status=$?
+        unset 'pending['"$ended"']'
+        if [[ $ended == "$a" ]]; then
+            test "$status" = 75
+            DREGG_LOCAL_WORKER=43 "$market" --resume-operator "$model" "$root/a" "$root/orders" 3 5 1 >>"$root/a.log" 2>&1 &
+            replacement=$!
+            pending[$replacement]=1
+        elif (( status != 0 )); then
+            echo "Network participant failed. See $root/*.log" >&2
+            exit "$status"
+        fi
+    done
+    test -n "$replacement"
+    trap - EXIT
+}
+if [[ $1 != --close ]]; then
+    launch "$1" "${3:-}"
+    model=$1
+else
+    model=${DREGG_BONSAI_2B_GGUF:-}
+fi
+
+role() {
+    order="$root/orders/$1"
+    pin=$(awk '/Retain ledger pin/{print $NF}' "$root/$1.log")
+    rate=$(awk '/^Selected /{print $(NF-3)}' "$root/$1.log")
+    test -n "$pin"
+    case "$rate" in
+        3) export DREGG_LOCAL_WORKER=43 DREGG_OPERATOR_DIR="$root/a" ;;
+        4) export DREGG_LOCAL_WORKER=45 DREGG_OPERATOR_DIR="$root/b" ;;
+        *) echo "missing accepted provider for $1" >&2; exit 1 ;;
+    esac
+    case "$1" in
+        first) export DREGG_LOCAL_BUYER=42; cap=3 ;;
+        second) export DREGG_LOCAL_BUYER=44; cap=1 ;;
+    esac
+}
+checks=$(mktemp -d "$root/check.XXXXXXXX")
+for name in first second; do
+    role "$name"
+    test -s "$order/result.json"
+    "$market" --collect "$order" "$cap" "$rate" 1 "$pin" >"$checks/$name.authority"
+    if [[ $name == first ]]; then first_rate=$rate; else test "$first_rate" != "$rate"; fi
+done
+# Prepare both claims first. Lose the first receipt after commitment,
+# spend the second from a historical root, then retry the first.
+role first
+if "$exit_host" --cut "$order/exit" <"$checks/first.authority" >"$checks/first.ack"; then exit 1; else test "$?" = 75; fi
+role second
+"$exit_host" --withdraw "$order/exit" <"$checks/second.authority" >"$checks/second.pin"
+cp "$root/ledger/market-head" "$checks/head"
+role first
+"$exit_host" --withdraw "$order/exit" <"$checks/first.authority" >"$checks/first.pin"
+cmp "$checks/first.pin" "$checks/first.ack"
+for name in first second; do
+    role "$name"
+    "$market" --balance "$order" "$cap" "$rate" 1 "$pin" <"$checks/$name.pin" >"$checks/$name.bill"
+    cat "$checks/$name.bill"
+    if [[ -n $model ]]; then
+        DREGG_BUYER_HEAD="$root/private/$name" "$market" --recover-result "$model" "$order" >"$checks/$name.answer"
+    fi
+done
+cmp "$checks/head" "$root/ledger/market-head"
+echo "Retained comparison records in $checks" >&2
