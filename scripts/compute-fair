@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Exercise the current packed C++ credit barrier in isolation. No wallet or network."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+worker = root / "dark-pouw"
+source = (worker / "dark-pouw-worker.cpp").read_text()
+buyer = (root / "dreggference/crates/dreggference-node/examples/confidential_buyer.rs").read_text()
+# Refuse to apply the interpretation below to a buyer with a different
+# release schedule. This is a drift alarm, not a test of Rust execution.
+for fragment in ("const GROUP: u64 = 24;", "const TICKS: u64 = 4;",
+                 "if n % GROUP == 0 && n % PROJECTIONS != 0 {",
+                 ".save(outbox)?;\n            service.release()?;"):
+    if fragment not in buyer:
+        raise SystemExit("recheck buyer release policy")
+
+
+def extract(start, stop):
+    i = source.index(start)
+    return source[i:source.index(stop, i)]
+
+
+probe = r"""
+#include "stream_reinspire_constants.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <fstream>
+#include <vector>
+using namespace dpw;
+using bytes = std::vector<uint8_t>;
+using digest = std::array<uint8_t,32>;
+constexpr uint32_t MSG_HELLO = 1;
+uint64_t read_u64_le(const uint8_t *p) {
+    uint64_t n = 0;
+    for (int i=7; i>=0; --i) n = (n<<8) | p[i];
+    return n;
+}
+uint32_t read_u32_le(const uint8_t *p) {
+    uint32_t n = 0;
+    for (int i=3; i>=0; --i) n = (n<<8) | p[i];
+    return n;
+}
+void put(uint8_t *p, uint64_t n) {
+    for (int i=0; i<8; ++i, n>>=8) p[i] = uint8_t(n);
+}
+"""
+probe += extract("constexpr uint32_t MSG_STREAM_QUERY_AUTH", "constexpr size_t QAUTH_MSG_BYTES")
+probe += extract("struct pool5_decode_window {", "bool handle_client_frame(")
+probe += r"""
+// Fixtures contain just the admission fields. No signature or packed
+// computation is simulated. accepted() models a successful handler.
+int main() {
+    using W = pool5_decode_window;
+    static_assert(W::group_size == 24 && W::token_size == 96);
+    for (int cap : {4,8,12,16}) {
+        W w;
+        w.path = "credit";
+        w.leaf.fill(7);
+        w.max_ticks = cap;
+        auto credit = [&](int n, int key = 7) {
+            std::ofstream f(w.path, std::ios::binary);
+            f << std::string(32, char(key)) << char(n);
+            f.close();
+            assert(f);
+        };
+        for (int i=0; i<96; ++i) {
+            bytes b(16);
+            put(b.data(), i+1);
+            put(b.data()+8, i);
+            assert(w.admit(MSG_REGISTER_PACKED_GROUP, b));
+            w.accepted(MSG_REGISTER_PACKED_GROUP);
+        }
+        auto attempt = [&](int i, bool allowed) {
+            if (i%96 == 0) {
+                bytes b(61);
+                put(b.data(), i/96+1);
+                b[53] = 1;
+                assert(w.admit(MSG_STAGE_PACKED_KSK, b) == allowed);
+                if (allowed) w.accepted(MSG_STAGE_PACKED_KSK);
+            }
+            constexpr size_t off = DPW_MULTI_HEADER_BYTES_CONST + 4;
+            bytes b(off+20+QAUTH_WIRE_BYTES);
+            b[1] = 1;
+            auto q = b.data()+off;
+            put(q, i/96+1);
+            put(q+8, i%96+1);
+            q[19] = DPW_PACKED_QFLAG_INLINE_QAUTH_CONST;
+            std::copy(w.leaf.begin(), w.leaf.end(), q+20);
+            put(q+52, i+1);
+            assert(w.admit(MSG_QUERY_PACKED_MULTI, b) == allowed);
+            if (allowed) {
+                w.accepted(MSG_QUERY_PACKED_MULTI);
+                assert(!w.admit(MSG_QUERY_PACKED_MULTI, b));
+            }
+        };
+        int peak = 0;
+        for (int t=0; t<cap; ++t) {
+            int start = 24*t;
+            credit(t, 9);  // another channel
+            attempt(start, false);
+            credit(t+1);   // premature credit
+            attempt(start, false);
+            credit(t);
+            for (int i=start; i<start+24; ++i) {
+                attempt(i, true);
+                peak = std::max(peak, int(w.answered)-start);
+            }
+            // Buyer withholds. No next group or next token key upload.
+            attempt(start+24, false);
+            // Durable credit, ACK never arrives. Old request stays closed.
+            credit(t+1);
+            attempt(start+23, false);
+        }
+        attempt(24*cap, false);
+        assert(peak == 24);
+        std::printf("%d ticks, %llu admissions, peak %d uncredited projections, "
+                    "final projection admitted at %d earned ticks\n",
+                    cap, (unsigned long long)w.answered, peak, cap-1);
+    }
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run(["c++", "-std=c++17", "-I", worker, "-x", "c++", "-", "-o", "probe"],
+                   cwd=tmp, input=probe, text=True, check=True)
+    subprocess.run(["./probe"], cwd=tmp, check=True)
