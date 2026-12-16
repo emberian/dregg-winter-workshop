@@ -1277,6 +1277,9 @@ pub struct QuantizedPtq1Matrix {
     pub stats: ScaleStats,
 }
 
+mod direct;
+pub use direct::ptq1_with_column_roots;
+
 impl QuantizedPtq1Matrix {
     /// Convert a `ColMaxNorm7` (`M = 7`, `|trit * q| <= 127`) matrix into a `dark_pouw::IntWeight`
     /// carrying the exact per-column `col_scales`.
@@ -1287,8 +1290,31 @@ impl QuantizedPtq1Matrix {
                 self.mode
             )));
         }
-        let kb = self.k / TILE;
         let mut w = vec![0i8; self.k * self.n];
+        let (col_l1_max, col_l2sq_max, wmax) = self.expand_and_measure(&mut w);
+        Ok(IntWeight {
+            name: name.to_string(),
+            k: self.k,
+            n: self.n,
+            w,
+            col_scale: self.col_scales.clone(),
+            lq: 7,
+            col_l2sq_max,
+            wmax,
+            col_l1_max,
+            scale_rel_err_rms: f64::from(self.stats.rms_rel_err),
+        })
+    }
+
+    fn expand_and_measure(&self, w: &mut [i8]) -> (u64, u64, u32) {
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("ssse3") && std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: required CPU features were detected; expand checks the shape.
+            if let Some(bounds) = unsafe { direct::expand(self, w) } {
+                return bounds;
+            }
+        }
+        let kb = self.k / TILE;
         let mut col_l2sq_max = 0u64;
         let mut col_l1_max = 0u64;
         let mut wmax = 0u32;
@@ -1320,18 +1346,7 @@ impl QuantizedPtq1Matrix {
                 col_l1_max = col_l1_max.max(l1);
             }
         }
-        Ok(IntWeight {
-            name: name.to_string(),
-            k: self.k,
-            n: self.n,
-            w,
-            col_scale: self.col_scales.clone(),
-            lq: 7,
-            col_l2sq_max,
-            wmax,
-            col_l1_max,
-            scale_rel_err_rms: f64::from(self.stats.rms_rel_err),
-        })
+        (col_l1_max, col_l2sq_max, wmax)
     }
 
     /// Exact integer matmul `Y_int = X_int * W_int^T` over `i64` for any mode (`M = 7, 8, 11..=14`).
@@ -1390,6 +1405,9 @@ pub fn quantize_ptq1_columns(
     n: usize,
     mode: ScaleQuantMode,
 ) -> Result<QuantizedPtq1Matrix, InferenceError> {
+    #[cfg(target_arch = "x86_64")]
+    let (trits, scales) = direct::decode(rows, k, n)?;
+    #[cfg(not(target_arch = "x86_64"))]
     let (trits, scales) = decode_ptq1_f32_blocks(rows, k, n)?;
     let kb = k / TILE;
     let mut group_scales = vec![0u16; n * kb];
@@ -2432,6 +2450,42 @@ mod tests {
         }
         h.extend_from_slice(&data);
         std::fs::write(path, h).unwrap();
+    }
+
+    #[test]
+    fn direct_commitments_match_transcoded_tiles_and_zero_groups() {
+        let mut seed = 991;
+        for n in [16, 128, 256, 257] {
+            let k = TILE * 3;
+            let (mut raw, _, _) = gguf_rows_with_wide_col_dr(k, n, &mut seed);
+            // Force one positive group to round to q = 0.
+            raw[26..28].copy_from_slice(&1u16.to_le_bytes());
+            let (iw, roots) = ptq1_with_column_roots(&raw, k, n, "a+b").unwrap();
+            let reference = transcode_tensor(&raw, k, n).ok()
+                .map(|(tiles, _)| w_matrix_root_from_ptq1_tiles(&tiles, k, n).unwrap().1);
+            assert_eq!(roots, reference);
+            assert_eq!(iw.name, "a+b");
+            raw.fill(0);
+            let (zero, no_root) = ptq1_with_column_roots(&raw, k, n, "empty").unwrap();
+            assert!(no_root.is_none());
+            assert!(zero.w.iter().all(|&x| x == 0));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_decode_matches_canonical_for_every_byte_and_tail() {
+        let raw: Vec<_> = (0..=255u8).flat_map(|x| {
+            let mut b = [x; 28];
+            b[26..].copy_from_slice(&u16::from(x).to_le_bytes());
+            b
+        }).collect();
+        assert_eq!(direct::decode(&raw, TILE, 256).unwrap(),
+                   decode_ptq1_f32_blocks(&raw, TILE, 256).unwrap());
+        assert!(direct::decode(&raw[..27], TILE, 1).is_err());
+        let mut nan = [0u8; 28];
+        nan[27] = 0x7f;
+        assert!(direct::decode(&nan, TILE, 1).is_err());
     }
 
     #[test]
