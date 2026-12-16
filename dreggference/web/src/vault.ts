@@ -649,6 +649,15 @@ export class VaultWasm {
     } finally { seeds.forEach(s=>s.fill(0)); }
   }
 
+  async evmNoteSpent(scope: Uint8Array, commitment: Uint8Array, index: number, nullifiers: Uint8Array): Promise<boolean> {
+    if (!Number.isInteger(index) || index<0 || index>=2**32 || nullifiers.length%32!==0)
+      throw new Error("Invalid EVM spent set");
+    const value = expectLength(await this.call("dw_evm_spent",
+      [scope,commitment,u64le(BigInt(index)),nullifiers]),1,"EVM spent status")[0];
+    if (value!==0 && value!==1) throw new Error("Invalid EVM spent result");
+    return value===1;
+  }
+
   async discoverEvmNotes(scope: Uint8Array, memo: Uint8Array) {
     const raw=await this.call("dw_evm_discover",[scope,memo]);
     if (raw.length % 137) throw new Error("Malformed EVM discovery result");

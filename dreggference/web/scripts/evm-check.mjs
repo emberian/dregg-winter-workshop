@@ -70,8 +70,8 @@ try {
   const [from] = await rpc("eth_accounts");
   // Move CREATE off the deterministic Anvil address in the named route.
   if (solanaExit) await rpc("anvil_setNonce", from, "0x" + randomInt(1, 2 ** 46).toString(16));
-  const transact = async (data, value, target, sender = from, expectedStatus = "0x1") => {
-    const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000" });
+  const transact = async (data, value, target, sender = from, expectedStatus = "0x1", budget) => {
+    const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000", ...(budget??{}) });
     for (let attempt = 0; attempt < 100; attempt++) {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
@@ -181,7 +181,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {prf, terms, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
-  if (native && rows.delivery) {
+  if (native && rows.delivery && !rows.batch) {
     return (await import("./p3-delivery-wallet.mjs")).runDelivery({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
   }
   if (native && rows.batch) {

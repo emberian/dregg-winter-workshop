@@ -67,3 +67,23 @@ pub unsafe extern "C" fn dw_evm_discover(ptr: *const u8, len: usize) -> i32 {
         })
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_spent(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let scope = f.array("pool scope")?;
+        let commitment = f.array("commitment")?;
+        let index = f.u64("leaf index")?;
+        let spent = f.next()?;
+        f.finish()?;
+        with_vault(|vault| {
+            Ok(vec![u8::from(vault.evm_note_spent(
+                &scope,
+                &commitment,
+                index,
+                spent,
+            )?)])
+        })
+    })
+}

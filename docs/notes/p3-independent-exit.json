@@ -1,0 +1,79 @@
+{
+  "setup": {
+    "directSetup": [
+      3971026,
+      1273430,
+      594468,
+      3254074,
+      4428095,
+      286682,
+      4171642,
+      5239921,
+      2488358,
+      3648036,
+      680582
+    ],
+    "gas": 30036314,
+    "program": "0x878179ae7ad82f27e31873966e2e81fbea5d9b0ecd0ed0b00260b34de7c3f6e6",
+    "compiler": "EvmDsl",
+    "runtimes": {
+      "ring": 18206,
+      "transcript": 5707,
+      "merkle": 2532,
+      "fold": 14856,
+      "constraints": 20281,
+      "pcs": 1099,
+      "regular": 19103,
+      "book": 24002,
+      "ordinary": 11318,
+      "air": 16692,
+      "router": 2970
+    }
+  },
+  "receipt": {
+    "deliverySettled": true,
+    "independentGasAccounts": true,
+    "invoiceRetained": false,
+    "memoBytes": 6386,
+    "memoMs": 1.3299999833106995,
+    "proofMs": 1273,
+    "transfer": {
+      "bytes": 76900,
+      "zeros": 613,
+      "floor": 3078610,
+      "gas": 13072206
+    },
+    "publication": 71711,
+    "exits": [
+      {
+        "wire": {
+          "bytes": 76932,
+          "zeros": 597,
+          "floor": 3080370,
+          "gas": 13098951
+        },
+        "publication": 71717,
+        "proofBytes": 69984,
+        "proofMs": 1268.6050000190735,
+        "recoveryAndProofMs": 1459.7020000000011,
+        "amount": 150
+      },
+      {
+        "wire": {
+          "bytes": 76964,
+          "zeros": 567,
+          "floor": 3082550,
+          "gas": 13073306
+        },
+        "publication": 78191,
+        "proofBytes": 70016,
+        "proofMs": 1266.4399999976158,
+        "recoveryAndProofMs": 1446.7436669999988,
+        "amount": 50
+      }
+    ],
+    "throughRecipientExit": 26314585,
+    "throughAllExits": 39466082,
+    "emptyReserves": true
+  }
+}

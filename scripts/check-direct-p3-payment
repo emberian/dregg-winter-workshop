@@ -135,6 +135,10 @@ def check_batch(run, target):
     payment, withdrawal = run["phases"]
     result = run["result"]
     width = result["width"]
+    encrypted=result.get("encryptedDelivery",False)
+    if encrypted and (result.get("invoiceRetained") is not False or result.get("coldScans")!=width
+                      or result.get("spentRescans")!=width or result.get("memoBytes")!=6386):
+        raise ValueError("missing independent discovery evidence")
     roots = payment["roots"] + withdrawal["roots"]
     if width not in (8,16) or len(set(roots)) != width//4:
         raise ValueError("wrong number of independent subtrees")
@@ -154,7 +158,17 @@ def check_batch(run, target):
             if not (0 <= tx["zeros"] <= tx["bytes"] and
                     21000 + 40*tx["bytes"] - 30*tx["zeros"] == tx["floor"] <= tx["gas"] <= 2**24):
                 raise ValueError("invalid transaction accounting")
-        if any(t["bytes"] != b+484+192 for t,b in zip(phase["spends"],phase["proofBytes"],strict=True)):
+        if "caps" in result:
+            caps=result["caps"]
+            if (not encrypted or caps["certificate"]>2**24 or caps["row"]>2**24
+                    or caps["publication"]>2**24 or caps["feeWei"]<=0
+                    or phase["batch"]["gas"]>caps["certificate"]
+                    or any(t["gas"]>caps["row"] for t in phase["spends"])
+                    or phase["publication"]>caps["publication"]
+                    or phase["staleGas"]>caps["row"]
+                    or any(g>caps["solo"] for g in phase["control"])):
+                raise ValueError("submitted attempt ceiling below receipts")
+        if any(t["bytes"] != b+(6948 if encrypted else 484)+192 for t,b in zip(phase["spends"],phase["proofBytes"],strict=True)):
             raise ValueError("wrong batch opening size")
         if not all(0 < g <= 2**24 for g in [*phase["control"],phase["publication"],
                                            phase["ordinaryPublication"],phase["staleGas"]]):
@@ -238,8 +252,8 @@ def main():
     axis.add_argument("--axis-deps",type=Path,help="warm native Plonky3 release/deps for the batch prover")
     cli.add_argument("--delivery",action="store_true",help="Encrypted discovery and withdrawal from public logs without a retained invoice")
     args = cli.parse_args()
-    if args.delivery and (args.rfq or args.batch or args.unfolded or args.export_public):
-        cli.error("--delivery is a standalone folded route")
+    if args.delivery and (args.rfq or args.unfolded or args.export_public):
+        cli.error("--delivery requires folded payments")
     if args.batch and (args.unfolded or args.rfq or args.export_public):
         cli.error("--batch is a separate folded wallet exercise")
     if args.batch and not args.archive and not (args.axis_prover or args.axis_deps):
@@ -252,13 +266,15 @@ def main():
         cli.error("--rank-check applies only when building a new wallet")
     if not __debug__:
         cli.error("run with assertions enabled")
-    if args.archive and args.delivery:
+    if args.archive and args.delivery and not args.batch:
         records=json.loads((ROOT/"docs/notes/p3-delivery.json").read_text())["runs"]
         return all([check_delivery(r,args.target) for r in records])
     if args.archive and args.batch:
-        batch = json.loads((ROOT/"docs/notes/p3-joint.json").read_text())
+        archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
+        batch = json.loads((ROOT/"docs/notes"/archive).read_text())
         runs=batch["runs"]
-        if {(r["result"]["rate"],r["result"]["width"]) for r in runs}!={(5,8),(8,8),(8,16)}:
+        expected={(5,8),(8,16)} if args.delivery else {(5,8),(8,8),(8,16)}
+        if any(bool(run["result"].get("encryptedDelivery"))!=args.delivery for run in runs) or {(r["result"]["rate"],r["result"]["width"]) for r in runs}!=expected:
             raise ValueError("incomplete batch archive")
         results = [check_batch(run, args.target) for run in runs
                    if args.width is None or args.width == run["result"]["width"]]
@@ -344,7 +360,7 @@ def main():
         print(output, end="")
         if args.batch:
             record = batch_record(output)
-            if record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
+            if bool(record["result"].get("encryptedDelivery")) != args.delivery or record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
                 raise ValueError("inconsistent batch profile")
             return check_batch(record, args.target)
         if args.delivery:

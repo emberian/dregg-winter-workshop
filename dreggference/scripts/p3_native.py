@@ -48,13 +48,12 @@ if __name__ == "__main__":
     ap.add_argument("--delivery", action="store_true")
     args = ap.parse_args()
     if args.delivery and (
-        args.batch
-        or args.rfq
+        args.rfq
         or args.solana_exit
         or not args.folded
         or (not args.link and not args.wasm)
     ):
-        ap.error("delivery needs standalone folded WASM")
+        ap.error("delivery needs folded WASM")
     if args.width != 8 and not args.batch:
         ap.error("--width is for --batch")
     names = NAMES + JOINT if args.batch else NAMES
@@ -68,7 +67,7 @@ if __name__ == "__main__":
         or (not args.link and not (args.axis_prover and args.wasm))
     ):
         ap.error(
-            "batch requires --folded --axis-prover EXE --wasm FILE and no other route"
+            "batch requires --folded --axis-prover EXE --wasm FILE without RFQ or Solana exit"
         )
     if args.axis_prover and not args.batch:
         ap.error("--axis-prover requires --batch")
