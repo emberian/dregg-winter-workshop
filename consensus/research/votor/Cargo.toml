@@ -3,6 +3,11 @@ name = "votor-certificate-replay"
 version = "0.1.0"
 edition = "2021"
 publish = false
+default-run = "votor-certificate-replay"
+
+[[bin]]
+name = "votor-epoch-quorum"
+path = "../epoch/quorum/src/main.rs"
 
 # Research binary only. Keep the unstable native client out of the relay.
 [workspace]
