@@ -1,6 +1,6 @@
 # Factoring the Solana verifier
 
-## Signed Everyday80 comparison
+## Original signed Everyday80 comparison
 
 On one proof of a banked D12 JoinSplit the [streaming SDK](../../dreggference/crates/dreggference-sdk/src/pool_tab/compact.rs)
 combined proof writes and SBF verifier work. The terminal receipt was
@@ -46,7 +46,7 @@ Once the row cursor passes a flat row, the writer can use its retired
 table space. The fold cursor measures bucket slots and grants no new
 row space. Repeated-block work keeps the last 512 bucket slots until
 ring switching. The verifier constrains the append offset and ceiling.
-Opening the leaves requires the complete proof. The partial upload binds
+The original scheduler waited for the entire proof before opening any leaves. The partial upload binds
 a prefix, so retain the exact proof for restart. The SDK includes a
 full-account prefix comparison. Closing an unfinished stage releases
 rent and cannot recover fees already paid.
@@ -59,6 +59,55 @@ DSIG_THREADS=2 cargo test -j2 --locked -p dreggference-sdk \
   --test pool5_payword102_and_relayer_litesvm -- --include-ignored \
   --nocapture --test-threads=1 joinsplit_d12_banked payword_d12 independent_rfq_d12
 ```
+
+## Streaming tree openings during the upload
+
+The compact Everyday80 planner reads the current tree, active query
+count and consumed proof offset from the 168-byte stage header. It uses
+the fixed BaseFold schedule in the proof prefix to bound the *whole*
+next tree read. With n active queries, a binary level of width 2^i
+has at most min(n, 2^i) occupied parents. Each takes at most one
+unknown sibling. Sum this over parent levels and multiply by the
+32-byte digest size. Add 80 bytes per active stage-zero opening, or at
+most three 24-byte words per active inner fiber. Collisions and paired
+siblings can only reduce this bound. The SDK schedules an opening
+alongside a write only when the available prefix reaches that bound
+or all remaining bytes have arrived.
+
+The verifier itself never sees bytes beyond the confirmed write cursor.
+It verifies the same paths and folds in order and requires the complete
+declared payload before entering the last two trees. Keeping those
+trees separate preserves the existing final crank and application
+packet fusion. The D12 signed test forks from the first overlapped
+tree write and runs the same proof through both schedules. It compares
+the complete verified accounts, tests early-tail refusal and still
+executes both independent private exits. Rebuild the SBF verifier
+alongside the SDK before using this schedule.
+
+### Signed Persvati comparison, 15 December 2026
+
+The [short lease test](solana-short-close.md) uses the 128 KiB layout.
+Each row compares one identical proof on two forks under the same SBFv3
+binary. Figures stop at verification. The third row is an alternative
+outcome of the same funded lease.
+
+| Note | Old packets | Streaming packets | Signed bytes before → after | CU before → after | Streaming peak CU |
+|---|---:|---:|---:|---:|---:|
+| Worker 5,000 | 81 | 74 | 287,875 → 286,405 | 30,410,011 → 30,410,744 | 1,080,307 |
+| Buyer 7,000 | 79 | 72 | 281,878 → 280,408 | 30,334,660 → 30,335,393 | 1,061,089 |
+| Timeout 12,000 | 79 | 73 | 282,526 → 281,266 | 30,318,125 → 30,318,713 | 1,069,278 |
+
+Add one signed Token-2022 consumption packet per exit. For the split,
+that brings the two independent withdrawals from 162 to 148 packets,
+saving 70,000 base-fee lamports while adding 1,466 CU. The peak signed
+packet was 4,096 bytes. These figures exclude funding, key registration,
+the separate public lease close and negative controls. Proof sizes vary.
+Neither the 62 post-prefix cranks nor temporary stage balances changed.
+Both split proofs reached the penultimate tree while still uploading.
+The program refused an early crank with ERR_INCOMPLETE_UPLOAD and
+preserved the entire prior account. The timeout proof completed upload
+earlier. The signed RFQ, banked JoinSplit and PayWord tests also passed
+the same-proof comparison.
 
 ## A common template across five flat programs
 

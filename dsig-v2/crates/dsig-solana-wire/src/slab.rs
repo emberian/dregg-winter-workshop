@@ -1279,8 +1279,10 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
     } else {
         let tail_need = compact_tail_len(vk);
         // Before ring switch the split determines the location of live scratch.
-        // After it we read only the contiguous upload. Require the entire proof
-        // for the tree passes and final cursor equality, including trailing bytes.
+        // After ring switch split_stage exposes only the written prefix.
+        // An early tree can verify before later siblings arrive. The final two
+        // trees require the entire proof so the last tree remains separately
+        // schedulable alongside application consumption.
         let size = compact_size(stage[STAGE_TIER], layout, proof_len, tail_need)
             .ok_or(ERR_PROOF_FORMAT)?;
         let written = rd_u32(stage, STAGE_WRITTEN) as usize;
@@ -1291,8 +1293,15 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
         {
             return Err(ERR_PROOF_FORMAT);
         }
+        if written != proof_len && step == STEP_INNER_TREES {
+            let vars = vk.wprg.word_vars_for_tier(L::TIER) + stage_log_b(stage)?;
+            let params = L::params(stage[STAGE_TIER], vars).ok_or(ERR_PROOF_FORMAT)?;
+            if stage[STAGE_TREE_CURSOR] as usize + 2 >= params.num_trees {
+                return Err(ERR_INCOMPLETE_UPLOAD);
+            }
+        }
         match step {
-            STEP_TREE0_LEAVES..=STEP_DONE if written != proof_len => return Err(ERR_INCOMPLETE_UPLOAD),
+            STEP_FINAL_CHECK..=STEP_DONE if written != proof_len => return Err(ERR_INCOMPLETE_UPLOAD),
             STEP_RING_SWITCH..=STEP_DONE => written,
             _ => compact_head(layout).ok_or(ERR_PROOF_FORMAT)?,
         }
@@ -4307,7 +4316,8 @@ fn compact_banked_d12_retires_only_dead_bytes() {
             s[STAGE_PAYLOAD_OFF + n..STAGE_PAYLOAD_OFF + limit].copy_from_slice(&p[n..limit]);
             n = limit;
             wr_u32(&mut s, STAGE_WRITTEN, n as u32);
-            if step == STEP_TREE0_LEAVES {
+            if step == STEP_INNER_TREES && s[STAGE_TREE_CURSOR] as usize + 1
+                == BaseFoldParams::everyday80(p[6] as usize + log_b).unwrap().num_trees {
                 let mut short = s.clone();
                 wr_u32(&mut short, STAGE_WRITTEN, (n - 1) as u32);
                 assert_eq!(verify_crank_step(&h, &vk, &mut short, 0), Err(ERR_INCOMPLETE_UPLOAD));

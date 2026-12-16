@@ -3,7 +3,48 @@
 //! Layout selection is explicit. Use compact_tail_len with the pinned
 //! frozen key. Banked circuits may use a smaller word workspace.
 use super::*;
-use dsig_solana_wire::{slab::STEP_TREE0_LEAVES, wire::*};
+use dsig_solana_wire::{
+    pcs::BaseFoldParams,
+    slab::{STEP_INNER_TREES, STEP_TREE0_LEAVES, STEP_TREE0_MERKLE},
+    wire::*,
+};
+
+/// Conservative end of the next tree read, computed from the immutable
+/// proof header and 168-byte confirmed stage header. A binary multiproof
+/// needs at most one sibling per occupied parent. The sorted frontier
+/// never widens, and each inner fiber consumes at most three Ext3 words.
+/// This bounds an entire tree even if SBF splits the work across cranks.
+/// The final two trees require the full upload, preserving terminal fusion.
+fn tree_read_end(h: &[u8], proof: &[u8]) -> Option<usize> {
+    let step = h[STAGE_CRANK_STEP];
+    if !matches!(
+        step,
+        STEP_TREE0_LEAVES | STEP_TREE0_MERKLE | STEP_INNER_TREES
+    ) {
+        return Some(0);
+    }
+    let p = BaseFoldParams::everyday80(usize::from(*proof.get(6)?) + usize::from(*proof.get(8)?))?;
+    let tree = usize::from(h[STAGE_TREE_CURSOR]);
+    if tree + 2 >= p.num_trees {
+        return Some(proof.len());
+    }
+    let count = usize::from(u16::from_le_bytes(
+        h[STAGE_ACTIVE_COUNT..][..2].try_into().ok()?,
+    ));
+    let cursor = u32::from_le_bytes(h[STAGE_PROOF_CURSOR..][..4].try_into().ok()?) as usize;
+    let height = p.d0() - p.fold_schedule[..=tree].iter().sum::<usize>();
+    let parents = (0..height).map(|i| count.min(1 << i)).sum::<usize>();
+    let leaf_bytes = match step {
+        STEP_TREE0_LEAVES => 16 + 2 * 24 + p.salt_bytes(),
+        STEP_INNER_TREES => 3 * 24,
+        _ => 0,
+    };
+    Some(
+        cursor
+            .checked_add(leaf_bytes * count + p.digest_bytes() * parents)?
+            .min(proof.len()),
+    )
+}
 
 /// Rebuild from the original proof and the same salt after a restart.
 /// Keep the proof immutable through the entire upload. A header identifies
@@ -158,7 +199,7 @@ impl<'a> CompactPlan<'a> {
         let cap = writer_packet_room(&self.writer, &[blank, crank.clone()])?.min(ZK_MAX_CHUNK_V1);
         let end = n + room.min(cap);
         let mut packet = vec![self.write(n as u32, &self.proof[n..end])];
-        if h[STAGE_CRANK_STEP] != STEP_TREE0_LEAVES || end == self.proof.len() {
+        if end >= tree_read_end(h, self.proof)? {
             packet.push(crank);
         }
         Some(packet)

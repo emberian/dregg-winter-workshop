@@ -82,6 +82,12 @@ pub(super) fn compare(
         let mut before_final = None;
         let mut refused = false;
         let mut incomplete = false;
+        let mut streamed = 0;
+        let mut reference = None;
+        let p = dsig_solana_wire::pcs::BaseFoldParams::everyday80(
+            proof[6] as usize + proof[8] as usize,
+        )
+        .unwrap();
         loop {
             let a = svm.get_account(&key).unwrap();
             let h = &a.data[..STAGE_STATE_OFF];
@@ -106,13 +112,50 @@ pub(super) fn compare(
                 assert_eq!(a.data, fork.get_account(&key).unwrap().data);
                 refused = true;
             }
-            if h[STAGE_CRANK_STEP] == dsig_solana_wire::slab::STEP_TREE0_LEAVES
+            if (dsig_solana_wire::slab::STEP_TREE0_LEAVES
+                ..=dsig_solana_wire::slab::STEP_INNER_TREES)
+                .contains(&h[STAGE_CRANK_STEP])
+                && next.len() == 2
+            {
+                streamed += 1;
+                if reference.is_none() {
+                    // The old scheduler waited for the entire proof at the
+                    // first tree. Replay the identical bytes from this fork.
+                    let mut baseline = svm.clone();
+                    let mut old = cost;
+                    loop {
+                        let acc = baseline.get_account(&key).unwrap();
+                        let mut packet = plan.next(&key, &acc.owner, &acc.data).unwrap();
+                        if packet.is_empty() {
+                            assert!(zk_stage_verified(&acc.data));
+                            reference = Some((acc.data, old));
+                            break;
+                        }
+                        if packet.len() == 2
+                            && plan.cursor(&key, &acc.owner, &acc.data).unwrap()
+                                + packet[0].data.len()
+                                - 5
+                                < proof.len()
+                        {
+                            packet.pop();
+                        }
+                        old.send(&mut baseline, writer, &packet);
+                        assert!(old.packets < 200);
+                    }
+                }
+            }
+            if h[STAGE_CRANK_STEP] == dsig_solana_wire::slab::STEP_INNER_TREES
+                && h[STAGE_TREE_CURSOR] as usize + 2 == p.num_trees
                 && next[0].data[0] == OP_WRITE_STAGE
                 && !incomplete
             {
                 let mut fork = svm.clone();
                 let ix = ix_zk_verify_crank_auto(verifier, vk, &key, h);
-                send_err(&mut fork, &[ix], writer, &[writer]);
+                expect_custom(
+                    &send_err(&mut fork, &[ix], writer, &[writer]),
+                    ERR_INCOMPLETE_UPLOAD,
+                    "missing tail before terminal trees",
+                );
                 assert_eq!(a.data, fork.get_account(&key).unwrap().data);
                 incomplete = true;
             }
@@ -123,8 +166,13 @@ pub(super) fn compare(
         }
         let a = svm.get_account(&key).unwrap();
         assert!(refused && paired > 0 && plan.matches_upload(&key, verifier, &a.data));
+        if let Some((bytes, old)) = reference {
+            assert!(a.data == bytes, "streamed verification changed the stage");
+            assert_eq!(cost.packets + streamed - 1, old.packets);
+            eprintln!("same-proof complete-before-trees {old:?}");
+        }
         assert!(a.data.len() < STAGE_PAYLOAD_OFF + proof.len() + tail);
-        eprintln!("compact layout={layout} stage={} rent={} prefix={} cranks={cranks} paired={paired} missing_tail_control={incomplete} cancel={cancel:?} {cost:?}",a.data.len(),a.lamports,packets.len());
+        eprintln!("compact layout={layout} stage={} rent={} prefix={} cranks={cranks} paired={paired} streamed={streamed} missing_tail_control={incomplete} cancel={cancel:?} {cost:?}",a.data.len(),a.lamports,packets.len());
         if matches!(budget, Cranks::Fuse(_)) {
             let (snap, before) = before_final.unwrap();
             let (n, cu) = (before.packets, before.cu);
