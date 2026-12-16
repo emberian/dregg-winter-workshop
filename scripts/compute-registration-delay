@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Add a fixed RTT only to DPW group registration on a Linux loopback lease.
+
+Set DPW_REAL_WORKER to the absolute operator executable, DPW_DELAY_MS to the
+added registration RTT (use 0 for a control), and DPW_LIVE_WORKER_BIN to this
+script. Run scripts/check-encrypted-handoff with a fresh directory. Compare
+[registration-delay] in a.log and b.log. No saved frames or network shaping.
+"""
+import asyncio
+import ctypes
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import sys
+import time
+
+HOST = "127.0.0.1"
+REGISTER = 18
+STAGE = 14
+HEADER = struct.Struct("<4sIQ")
+
+
+async def relay(buyer, worker, rtt_ms):
+    # DPW has one ordered response per request. Track only the opcode so
+    # a generic OK/error reply gets the same delay as its request.
+    pending = asyncio.Queue(maxsize=128)
+    start = end = None
+    count = inflight = peak = 0
+    one_way = rtt_ms / 2000
+
+    async def receive(reader, queue, upstream):
+        nonlocal start, count, inflight, peak
+        while True:
+            header = await reader.readexactly(HEADER.size)
+            magic, opcode, size = HEADER.unpack(header)
+            if magic != b"DPW1" or size > 8 << 20:
+                raise ValueError("invalid loopback frame")
+            payload = await reader.readexactly(size)
+            now = time.monotonic()
+            if upstream:
+                await pending.put(opcode)
+                if opcode == REGISTER:
+                    if start is None:
+                        start = now
+                    count += 1
+                    inflight += 1
+                    peak = max(peak, inflight)
+                elif opcode == STAGE:
+                    if not count or inflight or end is None:
+                        raise ValueError("staging before registration drained")
+                    print(f"[registration-delay] rtt_ms={rtt_ms:g} groups={count} "
+                          f"peak_inflight={peak} elapsed_ms={(end-start)*1000:.3f}",
+                          file=sys.stderr, flush=True)
+            else:
+                opcode = pending.get_nowait()
+            await queue.put((now + (one_way if opcode == REGISTER else 0),
+                             opcode, header, payload))
+
+    async def send(writer, queue, upstream):
+        nonlocal inflight, end
+        while True:
+            # Deadlines are relative to arrival, so 16 pipelined requests
+            # pay one propagation delay, not 16 consecutive sleeps.
+            due, opcode, header, payload = await queue.get()
+            delay = due - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            writer.writelines((header, payload))
+            await writer.drain()
+            if not upstream and opcode == REGISTER:
+                inflight -= 1
+                end = time.monotonic()
+
+    up = asyncio.Queue(maxsize=32)
+    down = asyncio.Queue(maxsize=32)
+    await asyncio.gather(receive(buyer[0], up, True), send(worker[1], up, True),
+                         receive(worker[0], down, False), send(buyer[1], down, False))
+
+
+async def proxy(port_file, internal, rtt_ms):
+    # Publish the proxy port only after the real worker has bound its socket.
+    while not internal.exists():
+        await asyncio.sleep(.005)
+    port = int(internal.read_text())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind((HOST, 0))
+        listener.listen(1)
+        listener.setblocking(False)
+        tmp = port_file.with_name(port_file.name + ".publish")
+        with tmp.open("x") as f:
+            print(listener.getsockname()[1], file=f)
+        tmp.rename(port_file)
+        sock, _ = await asyncio.get_running_loop().sock_accept(listener)
+    buyer = await asyncio.open_connection(sock=sock)
+    worker = await asyncio.open_connection(HOST, port)
+    try:
+        await relay(buyer, worker, rtt_ms)
+    finally:
+        buyer[1].close()
+        worker[1].close()
+
+
+def main():
+    args = sys.argv[1:]
+    worker = Path(os.environ["DPW_REAL_WORKER"])
+    delay = float(os.environ["DPW_DELAY_MS"])
+    if (sys.platform != "linux" or not worker.is_absolute() or worker.samefile(__file__)
+            or not 0 <= delay <= 1000 or "--pool5-window" not in args
+            or "--pool5-resident" in args or "--private-socket" in args):
+        raise SystemExit("expected a Linux loopback worker and 0–1000 ms RTT")
+    for flag, value in (("--host", HOST), ("--port", "0")):
+        if args.count(flag) != 1 or args[args.index(flag) + 1] != value:
+            raise SystemExit("expected loopback with ephemeral port")
+    if args.count("--port-file") != 1:
+        raise SystemExit("expected one fresh port file")
+    i = args.index("--port-file") + 1
+    port_file = Path(args[i])
+    internal = port_file.with_name(port_file.name + ".operator")
+    if internal.exists() or port_file.exists():
+        raise SystemExit("refusing stale port files")
+    args[i] = str(internal)
+    parent = os.getpid()
+    if os.fork():
+        # The controller's PID remains the real operator, including SIGKILL.
+        os.execv(worker, [str(worker), *args])
+    # PR_SET_PDEATHSIG. Also cover parent death between fork and prctl.
+    if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != parent:
+        os._exit(1)
+    try:
+        asyncio.run(proxy(port_file, internal, delay))
+    except asyncio.IncompleteReadError:
+        pass  # Closing the one-shot lease ends both directions.
+
+
+if __name__ == "__main__":
+    main()
