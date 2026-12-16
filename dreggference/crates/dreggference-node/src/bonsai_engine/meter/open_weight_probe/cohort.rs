@@ -1,9 +1,15 @@
 //! One trusted local auditor of consenting requests. Opened activations are
 //! visible across a cohort. A changed cohort needs a fresh proof. No voucher,
 //! recovery authority or claim of cross-user privacy follows from this test.
+use crate::bonsai_engine::meter::open_weight_wire::Shape;
+
 use super::*;
 use bonsai_model::four_russians_sumcheck::Fp;
-use std::sync::Arc;
+use std::{
+    io::{Read, Seek, Write},
+    process::Command,
+    sync::Arc,
+};
 
 const PROMPTS: [[u32; 2]; 4] = [[760, 314], [314, 760], [760, 279], [279, 314]];
 const COUNT: usize = 97;
@@ -69,6 +75,11 @@ struct Timing {
     verify: u128,
     bytes: usize,
     claims: usize,
+    raw_xy: usize,
+    packed_xy: usize,
+    wire_bytes: usize,
+    encode_us: u128,
+    decode_us: u128,
 }
 
 fn context(
@@ -95,6 +106,7 @@ struct Pair<'a> {
     rows: Rows,
     prover: WhirModelCheckpoint,
     buyer: WhirModelCheckpoint,
+    stream: &'a File,
 }
 
 impl Pair<'_> {
@@ -120,7 +132,7 @@ impl Pair<'_> {
         let mut pt = context(self.index, self.w, ids, t);
         let mut vt = pt.clone();
         let clock = Instant::now();
-        let mut proof = prove_batched_prefill_four_russians_whir(
+        let original = prove_batched_prefill_four_russians_whir(
             &mut pt,
             &self.prover,
             &parts,
@@ -129,8 +141,30 @@ impl Pair<'_> {
         )
         .unwrap();
         totals.prove += clock.elapsed().as_micros();
-        totals.bytes += proof.proof_bytes();
+        totals.bytes += original.proof_bytes();
         totals.claims += parts.len();
+        // Only the proof decoded from this complete frame reaches verification.
+        let shape = Shape::new(parts.len(), width * t, self.w.k, self.w.n).unwrap();
+        let clock = Instant::now();
+        let frame = shape.encode(&original).unwrap();
+        totals.encode_us += clock.elapsed().as_micros();
+        if stacked && ids.len() == 4 {
+            let mut stream = self.stream;
+            stream
+                .write_all(&u32::try_from(frame.len()).unwrap().to_le_bytes())
+                .unwrap();
+            stream.write_all(&frame).unwrap();
+        }
+        let clock = Instant::now();
+        let mut proof = shape.decode(&frame).unwrap();
+        totals.decode_us += clock.elapsed().as_micros();
+        assert!(proof == original);
+        drop(original);
+        assert!(shape.encode(&proof).unwrap() == frame);
+        totals.raw_xy += shape.raw_xy_bytes();
+        totals.packed_xy += frame.len() - shape.prefix_bytes();
+        totals.wire_bytes += frame.len();
+        drop(frame);
         let clock = Instant::now();
         assert_eq!(proof.projections.len(), parts.len());
         let ActivationOpening::Opened { x, y } = &proof.activations else {
@@ -157,6 +191,27 @@ impl Pair<'_> {
                     &self.buyer
                 )
                 .is_err());
+            }
+            // These are validly encoded frames. The independent checkpoint
+            // and sumcheck verifier must reject their altered contents.
+            if self.index == 0 {
+                for change_binding in [true, false] {
+                    let mut altered = proof.clone();
+                    if change_binding {
+                        altered.weight_binding[0] ^= 1;
+                    } else {
+                        let q = &mut altered.projections[0].round_polys[0].0;
+                        *q = *q + B61Ext5::ONE;
+                    }
+                    let bad = shape.decode(&shape.encode(&altered).unwrap()).unwrap();
+                    let mut vt = context(self.index, self.w, ids, t);
+                    assert!(verify_batched_prefill_four_russians_open_weight(
+                        &mut vt,
+                        &bad,
+                        &self.buyer
+                    )
+                    .is_err());
+                }
             }
             // Same size, one changed job output.
             let ActivationOpening::Opened { y, .. } = &mut proof.activations else {
@@ -187,6 +242,7 @@ fn registered_shared_auditor_cohort() {
     assert!(!rebuilt);
     eprintln!("cohort restore_us={}", clock.elapsed().as_micros());
     let cfg = config();
+    assert_eq!(cfg.act_bits, 10);
     let mut records: Vec<_> = (0..COUNT).map(|_| Rows::default()).collect();
     let retained: usize = order
         .iter()
@@ -231,6 +287,7 @@ fn registered_shared_auditor_cohort() {
     let mut packed = Arc::try_unwrap(cache).ok().expect("exclusive worker cache");
     let mut buyer_setup = 0u128;
     let mut prover_setup = 0u128;
+    let mut stream = tempfile::tempfile().unwrap();
     let mut costs = [[Timing::default(); 3]; 3];
     for (i, (w, rows)) in order.into_iter().zip(records).enumerate() {
         let (packed_w, _) = packed.remove(&w.name).unwrap();
@@ -242,6 +299,7 @@ fn registered_shared_auditor_cohort() {
         buyer_setup += clock.elapsed().as_micros();
         assert_eq!(buyer.open_weight_digest(), prover.open_weight_digest());
         let pair = Pair {
+            stream: &stream,
             index: i,
             w,
             rows,
@@ -265,6 +323,55 @@ fn registered_shared_auditor_cohort() {
         }
     }
     assert!(packed.is_empty());
+    // A new process receives just framed proofs and a path to the pinned
+    // model. It has no producer cache, packed matrices or proof objects.
+    assert_eq!(
+        stream.metadata().unwrap().len() as usize,
+        costs[2][2].wire_bytes + COUNT * 4
+    );
+    stream.rewind().unwrap();
+    let replay = |file: File| {
+        Command::new(env::current_exe().unwrap())
+            .env_clear()
+            .env(
+                "DREGG_BONSAI_2B_GGUF",
+                env::var_os("DREGG_BONSAI_2B_GGUF").unwrap(),
+            )
+            .env("DSIG_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
+            .args([
+                "cohort_cold_replay",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(file)
+            .output()
+            .unwrap()
+    };
+    let output = replay(stream.try_clone().unwrap());
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && diagnostics.contains("cold verified 97"),
+        "{diagnostics}"
+    );
+    eprintln!("{diagnostics}");
+    // Same framing and shape, different binding. Require a fresh process
+    // to actually reject in verification, not just fail on missing stdin.
+    let offset = std::io::SeekFrom::Start(4 + 20);
+    stream.seek(offset).unwrap();
+    let mut binding_byte = [0u8];
+    stream.read_exact(&mut binding_byte).unwrap();
+    stream.seek(offset).unwrap();
+    stream.write_all(&[binding_byte[0] ^ 1]).unwrap();
+    stream.rewind().unwrap();
+    let wrong = replay(stream);
+    let refusal = String::from_utf8_lossy(&wrong.stderr);
+    assert!(
+        !wrong.status.success() && refusal.contains("cold proof refused at 0"),
+        "{refusal}"
+    );
+    eprintln!("cold reader refused changed weight binding on first complete frame");
     eprintln!("cohort retained_xy_bytes={retained} prover_setup_us={prover_setup} buyer_setup_us={buyer_setup}");
     for (j, k) in [1usize, 2, 4].into_iter().enumerate() {
         for (m, mode) in ["single", "list", "stack"].into_iter().enumerate() {
@@ -275,7 +382,48 @@ fn registered_shared_auditor_cohort() {
             assert_eq!(c.claims, COUNT * if m == 2 { 1 } else { k });
             let rps = 1e6 * k as f64 / c.verify as f64;
             let cold = (buyer_setup + c.verify) / k as u128;
+            assert!(c.wire_bytes < c.bytes);
+            let decode_verify_rps = 1e6 * k as f64 / (c.verify + c.decode_us) as f64;
+            eprintln!("cohort_codec k={k} mode={mode} raw_xy_bytes={} packed_xy_bytes={} wire_bytes={} encode_us={} decode_us={} decode_verify_rps={decode_verify_rps:.3}",
+                c.raw_xy, c.packed_xy, c.wire_bytes, c.encode_us, c.decode_us);
             eprintln!("cohort k={k} mode={mode} claims={} prove_us={} verify_us={} bytes={} warm_verify_requests_per_s={rps:.3} amortized_buyer_setup_plus_verify_us={cold}",c.claims,c.prove,c.verify,c.bytes);
         }
     }
+}
+
+/// Projection-only audit. The fixed inputs select transcript contexts.
+/// This does not establish a complete inference chain or authorize payment.
+#[test]
+#[ignore = "requires 97 framed proofs on stdin from registered_shared_auditor_cohort"]
+fn cohort_cold_replay() {
+    dark_3pc_core::par::set_num_threads(2);
+    let clock = Instant::now();
+    let model = PaidModel::load(&PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").unwrap()))
+        .unwrap()
+        .into_weights();
+    let order = model.worker_weights(false, true);
+    assert_eq!(order.len(), COUNT);
+    let mut input = std::io::stdin().lock();
+    let mut read_us = 0;
+    let mut verify_us = 0;
+    for (i, w) in order.into_iter().enumerate() {
+        let rows = if i == COUNT - 1 { 1 } else { 2 };
+        let shape = Shape::new(1, rows * 4, w.k, w.n).unwrap();
+        let read = Instant::now();
+        let proof = shape.read_frame(&mut input).unwrap();
+        read_us += read.elapsed().as_micros();
+        let buyer = WhirModelCheckpoint::new(vec![pack_stapled_weight(w).unwrap()]).unwrap();
+        let mut vt = context(i, w, &[0, 1, 2, 3], rows);
+        let check = Instant::now();
+        assert!(
+            verify_batched_prefill_four_russians_open_weight(&mut vt, &proof, &buyer).is_ok(),
+            "cold proof refused at {i}"
+        );
+        verify_us += check.elapsed().as_micros();
+    }
+    assert_eq!(input.read(&mut [0]).unwrap(), 0);
+    eprintln!(
+        "cold verified {COUNT} full frames read_us={read_us} verify_us={verify_us} total_us={}",
+        clock.elapsed().as_micros()
+    );
 }

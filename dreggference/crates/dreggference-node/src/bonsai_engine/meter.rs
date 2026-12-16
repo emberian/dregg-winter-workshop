@@ -7,6 +7,7 @@ mod handoff;
 pub use handoff::GenerationHandoff;
 pub mod audit;
 mod journal;
+pub mod open_weight_wire;
 pub(crate) mod packed_y;
 mod policy;
 pub use policy::ControllerHistory;
