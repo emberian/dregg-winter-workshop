@@ -25,6 +25,8 @@
 //!   `DPW_HELLO_FLAG_COMPACT_RECEIPTS` stream receipts omit it (`2,823 B` instead of `4,135 B`) and
 //!   the client rebuilds the self-contained `WorkerStreamReceipt`.
 
+mod registration;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -1674,7 +1676,6 @@ impl DpwPackedGpuClient {
         scale_mode: ScaleQuantMode,
     ) -> Result<RegisteredPackedGpuSummary, InferenceError> {
         self.ensure_connected()?;
-        let (sm, sb) = scale_mode_to_wire(scale_mode)?;
         let (local_scales_hash, w_digest, maybe_iw) = match quant {
             BonsaiWeightQuant::Ptq1_0 => {
                 let qm = quantize_ptq1_columns(raw_blocks, k, n, scale_mode)?;
@@ -1724,60 +1725,10 @@ impl DpwPackedGpuClient {
             }
         };
 
-        let canonical_manifest_idx = u32::try_from(layer_id).map_err(|_| {
-            client_err(format!(
-                "canonical_manifest_idx {layer_id} overflows u32 for {name}"
-            ))
-        })?;
-        self.register_manifest_index(name, canonical_manifest_idx);
-        let gid = self.next_gid;
-        self.next_gid = self.next_gid.saturating_add(1);
-        let group_manifest_root = compute_packed_group_manifest_root(
-            gid,
-            layer_id,
-            &self.cfg.crs_seed,
-            &self.cfg.params,
-            scale_mode,
-            name,
-            k,
-            n,
-            &w_digest,
-        )?;
-
-        let mut payload = Vec::with_capacity(128 + name.len());
-        payload.extend_from_slice(&gid.to_le_bytes());
-        payload.extend_from_slice(&layer_id.to_le_bytes());
-        payload.extend_from_slice(&self.cfg.crs_seed);
-        payload.extend_from_slice(&(self.cfg.params.n as u32).to_le_bytes());
-        payload.extend_from_slice(&self.cfg.params.z_bits.to_le_bytes());
-        payload.extend_from_slice(&(self.cfg.params.ell as u32).to_le_bytes());
-        payload.push(u8::from(self.cfg.params.is_production()));
-        payload.push(sm);
-        payload.push(sb);
-        put_wire_str(&mut payload, name);
-        payload.extend_from_slice(&(k as u64).to_le_bytes());
-        payload.extend_from_slice(&(n as u64).to_le_bytes());
-        payload.extend_from_slice(&w_digest);
-
-        self.write_frame_checked(DPW_MSG_REGISTER_PACKED_GROUP, &payload)?;
-        let (rtype, reply) = self.read_frame_checked(DPW_MAX_CTRL_FRAME_BYTES)?;
-        if rtype == DPW_MSG_ERROR {
-            return Err(client_err(format!(
-                "DPW1 REGISTER_PACKED_GROUP {name} refused: {}",
-                decode_error_msg(&reply)
-            )));
-        }
-        if rtype != DPW_MSG_OK || reply.len() != 40 {
-            return Err(client_err("DPW1 malformed REGISTER_PACKED_GROUP reply"));
-        }
-        let mut off = 0usize;
-        let remote_setup_ms = read_f64_le(&reply, &mut off)?;
-        let remote_scales_hash = read_arr::<32>(&reply, &mut off)?;
-        if remote_scales_hash != local_scales_hash {
-            return Err(client_err(format!(
-                "DPW1 REGISTER_PACKED_GROUP {name}: per-column col_scales SHA-256 mismatch"
-            )));
-        }
+        let summary = self.exchange_group(name, k, n, layer_id, scale_mode, w_digest, local_scales_hash)?;
+        let gid = summary.gid;
+        let group_manifest_root = summary.group_manifest_root;
+        let canonical_manifest_idx = layer_id as u32; // checked by exchange_group
 
         if let Some(iw) = maybe_iw {
             let mut bank = None;
@@ -1843,6 +1794,70 @@ impl DpwPackedGpuClient {
                     sketch,
                 },
             );
+        }
+
+        Ok(summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exchange_group(
+        &mut self, name: &str, k: usize, n: usize, layer_id: u64, scale_mode: ScaleQuantMode,
+        w_digest: Digest, local_scales_hash: [u8; 32],
+    ) -> Result<RegisteredPackedGpuSummary, InferenceError> {
+        let (sm, sb) = scale_mode_to_wire(scale_mode)?;
+        let canonical_manifest_idx = u32::try_from(layer_id).map_err(|_| {
+            client_err(format!(
+                "canonical_manifest_idx {layer_id} overflows u32 for {name}"
+            ))
+        })?;
+        self.register_manifest_index(name, canonical_manifest_idx);
+        let gid = self.next_gid;
+        self.next_gid = self.next_gid.saturating_add(1);
+        let group_manifest_root = compute_packed_group_manifest_root(
+            gid,
+            layer_id,
+            &self.cfg.crs_seed,
+            &self.cfg.params,
+            scale_mode,
+            name,
+            k,
+            n,
+            &w_digest,
+        )?;
+
+        let mut payload = Vec::with_capacity(128 + name.len());
+        payload.extend_from_slice(&gid.to_le_bytes());
+        payload.extend_from_slice(&layer_id.to_le_bytes());
+        payload.extend_from_slice(&self.cfg.crs_seed);
+        payload.extend_from_slice(&(self.cfg.params.n as u32).to_le_bytes());
+        payload.extend_from_slice(&self.cfg.params.z_bits.to_le_bytes());
+        payload.extend_from_slice(&(self.cfg.params.ell as u32).to_le_bytes());
+        payload.push(u8::from(self.cfg.params.is_production()));
+        payload.push(sm);
+        payload.push(sb);
+        put_wire_str(&mut payload, name);
+        payload.extend_from_slice(&(k as u64).to_le_bytes());
+        payload.extend_from_slice(&(n as u64).to_le_bytes());
+        payload.extend_from_slice(&w_digest);
+
+        self.write_frame_checked(DPW_MSG_REGISTER_PACKED_GROUP, &payload)?;
+        let (rtype, reply) = self.read_frame_checked(DPW_MAX_CTRL_FRAME_BYTES)?;
+        if rtype == DPW_MSG_ERROR {
+            return Err(client_err(format!(
+                "DPW1 REGISTER_PACKED_GROUP {name} refused: {}",
+                decode_error_msg(&reply)
+            )));
+        }
+        if rtype != DPW_MSG_OK || reply.len() != 40 {
+            return Err(client_err("DPW1 malformed REGISTER_PACKED_GROUP reply"));
+        }
+        let mut off = 0usize;
+        let remote_setup_ms = read_f64_le(&reply, &mut off)?;
+        let remote_scales_hash = read_arr::<32>(&reply, &mut off)?;
+        if remote_scales_hash != local_scales_hash {
+            return Err(client_err(format!(
+                "DPW1 REGISTER_PACKED_GROUP {name}: per-column col_scales SHA-256 mismatch"
+            )));
         }
 
         Ok(RegisteredPackedGpuSummary {
