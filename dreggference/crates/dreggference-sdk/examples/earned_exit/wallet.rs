@@ -78,25 +78,28 @@ fn discover(
 ) -> Result<DiscoveredPool5Note> {
     let first = delivery.first_leaf;
     let second = first.checked_add(1).ok_or("claim index overflow")?;
-    let [pay, refund, ..] = pool
+    let frames = pool
         .published_memos()
         .get(delivery.first_memo..)
-        .ok_or("missing claim")?
-    else {
-        return Err("incomplete claim delivery".into());
-    };
+        .ok_or("missing claim")?;
     let cm = |i: u32| pool.leaf_commitment(i.into()).ok_or("missing output");
     let path = |i| pool.tree().opening(i).ok_or("missing inclusion path");
-    let mut notes = vault.scan_pool5_joinsplit_memos(
-        &pool.pool_scope(),
-        TREE_POOL5_L1,
-        &pool.current_root(),
-        first.into(),
-        &[cm(first)?, cm(second)?],
-        [&path(first)?.0, &path(second)?.0],
-        &delivery.memo_hash,
-        [pay, refund],
-    )?;
+    let mut notes = match frames {
+        [pay] if !refund_side && pool5_joinsplit_memo_hash(&[pay]) == delivery.memo_hash => {
+            vault.scan_pool5_discovery_memos(&pool.pool_scope(), &[pay])
+        }
+        [pay, refund] => vault.scan_pool5_joinsplit_memos(
+            &pool.pool_scope(),
+            TREE_POOL5_L1,
+            &pool.current_root(),
+            first.into(),
+            &[cm(first)?, cm(second)?],
+            [&path(first)?.0, &path(second)?.0],
+            &delivery.memo_hash,
+            [pay, refund],
+        )?,
+        _ => return Err("unexpected claim delivery".into()),
+    };
     let [note] = notes.as_slice() else {
         return Err("expected one receipt for this wallet".into());
     };
@@ -157,15 +160,23 @@ fn verify_exit(
         return Err("withdrawal consumed another note".into());
     }
     verify_pool5_proof(
-        Pool5DepthMode::ProductionD12, &statement, tier(), tier(), proof,
+        Pool5DepthMode::ProductionD12,
+        &statement,
+        tier(),
+        tier(),
+        proof,
     )?;
-    let balance = predecessor.vault_balance(&QUOTE)
-        .checked_sub(amount).ok_or("vault overdraft")?;
-    predecessor.apply_spend_transition(&statement)
+    let balance = predecessor
+        .vault_balance(&QUOTE)
+        .checked_sub(amount)
+        .ok_or("vault overdraft")?;
+    predecessor
+        .apply_spend_transition(&statement)
         .map_err(|e| format!("receiver refused exit: {e:?}"))?;
     let (expected_bytes, expected_pin) = predecessor.export_ledger()?;
     if predecessor.vault_balance(&QUOTE) != balance
-        || expected_pin != terminal || expected_bytes != candidate
+        || expected_pin != terminal
+        || expected_bytes != candidate
     {
         return Err("candidate differs from verified withdrawal".into());
     }
@@ -189,41 +200,69 @@ pub(super) fn inspect(spent: bool) -> Result<()> {
     }
     let expected_nf: Word = fixed(&mut input)?;
     let predecessor_pin = fixed(&mut input)?;
-    let predecessor = Pool::reopen_ledger(
-        &framed(&mut input, MAX_LEDGER_BYTES)?, predecessor_pin,
-    )?;
+    let predecessor = Pool::reopen_ledger(&framed(&mut input, MAX_LEDGER_BYTES)?, predecessor_pin)?;
     let note = discover(&predecessor, &vault, delivery, amount, false, false)?;
     if note.nullifier != expected_nf {
         return Err("withdrawal consumed another note".into());
     }
     let response = framed(&mut input, MAX_PROOF)?;
     let candidate = bounded(input, MAX_LEDGER_BYTES)?;
-    verify_exit(predecessor, note.nullifier, amount, &response, &candidate, pin)?;
+    verify_exit(
+        predecessor,
+        note.nullifier,
+        amount,
+        &response,
+        &candidate,
+        pin,
+    )?;
     std::io::stdout().write_all(&pin)?;
     Ok(())
 }
 
 #[test]
 fn receiver_rejects_unproved_spent_marker_candidate() {
-    let mut pool = Pool::new(ChainDomain::Solana {
-        cluster_genesis: [2; 32], program_id: [1; 32], pool_id: [3; 32],
-    }, 12).unwrap();
-    pool.deposit_note(DrgPool5Note::standard(QUOTE, 4, [4; 32], [5; 24])).unwrap();
+    let mut pool = Pool::new(
+        ChainDomain::Solana {
+            cluster_genesis: [2; 32],
+            program_id: [1; 32],
+            pool_id: [3; 32],
+        },
+        12,
+    )
+    .unwrap();
+    pool.deposit_note(DrgPool5Note::standard(QUOTE, 4, [4; 32], [5; 24]))
+        .unwrap();
     let (before, before_pin) = pool.export_ledger().unwrap();
     let statement = Pool5SpendPublic {
-        pool_root: pool.current_root(), pool_scope: pool.pool_scope(),
-        nf0: [5; 32], nf1: [6; 32], cm_out: [[7; 32], [8; 32], [9; 32]],
-        pub_asset: QUOTE, pub_out: 4, binding: destination(),
+        pool_root: pool.current_root(),
+        pool_scope: pool.pool_scope(),
+        nf0: [5; 32],
+        nf1: [6; 32],
+        cm_out: [[7; 32], [8; 32], [9; 32]],
+        pub_asset: QUOTE,
+        pub_out: 4,
+        binding: destination(),
     };
     // A host can fabricate a structurally valid snapshot with spent markers.
     pool.apply_spend_transition(&statement).unwrap();
     let (candidate, terminal) = pool.export_ledger().unwrap();
-    assert!(Pool::reopen_ledger(&candidate, terminal).unwrap()
+    assert!(Pool::reopen_ledger(&candidate, terminal)
+        .unwrap()
         .is_nullifier_spent(&statement.nf0));
     let response: Vec<u8> = [statement.nf0, statement.nf1]
-        .into_iter().chain(statement.cm_out).flatten().collect();
-    assert!(verify_exit(Pool::reopen_ledger(&before, before_pin).unwrap(),
-        statement.nf0, 4, &response, &candidate, terminal).is_err());
+        .into_iter()
+        .chain(statement.cm_out)
+        .flatten()
+        .collect();
+    assert!(verify_exit(
+        Pool::reopen_ledger(&before, before_pin).unwrap(),
+        statement.nf0,
+        4,
+        &response,
+        &candidate,
+        terminal
+    )
+    .is_err());
 }
 
 // Fixture-only buyer. The independent worker exit never needs this key.

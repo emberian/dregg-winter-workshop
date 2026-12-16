@@ -1,4 +1,4 @@
-//! Exit a partial local D12 purchase after the buyer and prover have gone.
+//! Exit a paid local D12 purchase after the buyer and prover have gone.
 //! --fixture NEW_DIR runs independent funding, claim and exit processes.
 //! --withdraw DIR reads ledger.bin and claim.bin. On stdin supply the trusted
 //! pre-claim checkpoint pin (32), channel nullifier (32), and earned quote
@@ -224,14 +224,10 @@ fn withdraw(dir: &Path, cut: bool) -> Result<()> {
     let pin = fixed(&mut src)?;
     let nf: Word = fixed(&mut src)?;
     let due = u64::from_le_bytes(fixed(&mut src)?);
-    if due == 0 || due == 10 {
-        return Err(
-            "unsupported settlement mode: this exit requires a partial claim and refund pair"
-                .into(),
-        );
-    }
-    if src.read(&mut [0])? != 0 || !matches!(due, 2 | 4 | 6 | 8) {
-        return Err("expected a pinned partial lease at rate two".into());
+    // Amount comes from the retained job. The receiving wallet must
+    // independently open that exact amount before any checkpoint is published.
+    if src.read(&mut [0])? != 0 || due == 0 {
+        return Err("expected a pinned positive worker claim".into());
     }
     let lock = File::options()
         .write(true)
@@ -258,14 +254,19 @@ fn withdraw(dir: &Path, cut: bool) -> Result<()> {
         || s.settle_mode != PAYWORD_SETTLE_MODE_TICKS
         || s.expiry_slot != 500
         || s.payee_proceeds_cm == [0; 32]
-        || s.payer_refund_cm == [0; 32]
     {
         return Err("claim differs from funded lease or pinned ledger".into());
     }
-    let [pay, refund] = claim.envelopes.as_slice() else {
-        return Err("partial claim requires two delivery frames".into());
-    };
-    let hash = pool5_joinsplit_memo_hash(&[pay, refund]);
+    let count = 1 + usize::from(s.payer_refund_cm != [0; 32]);
+    if claim.envelopes.len() != count || due > before {
+        return Err("unexpected settlement amount or deliveries".into());
+    }
+    let frames = claim
+        .envelopes
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<Vec<_>>();
+    let hash = pool5_joinsplit_memo_hash(&frames);
     let location = delivery(&pool, hash)?;
     let settle = |host: &mut Pool, recipient| {
         host.settle_payword(
@@ -283,10 +284,10 @@ fn withdraw(dir: &Path, cut: bool) -> Result<()> {
     }
     let start = Instant::now();
     let append = settle(&mut pool, [79; 32]).map_err(|e| format!("claim refused: {e:?}"))?;
-    if append != (first, 2)
+    if append != (first, count)
         || !pool.is_nullifier_spent(&nf)
         || pool.leaf_commitment(first.into()) != Some(s.payee_proceeds_cm)
-        || pool.leaf_commitment((first + 1).into()) != Some(s.payer_refund_cm)
+        || (count == 2 && pool.leaf_commitment((first + 1).into()) != Some(s.payer_refund_cm))
         || pool.vault_balance(&QUOTE) != before
     {
         return Err("unexpected claim effects".into());
