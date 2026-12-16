@@ -33,6 +33,8 @@ use dsig_slab::binext_mul::apply_frob;
 
 use crate::structured::{LaneRef, RowBinExtLin, RowBinExtRegion, RowBinExtTerm};
 
+pub mod packed;
+
 pub const KECCAK_GKR_LAYERS: usize = 12;
 /// Round-constant bit positions that are ever set (`RC[i]` has bits only at `2^j - 1`).
 pub const KECCAK_RC_BITS: [usize; 7] = [0, 1, 3, 7, 15, 31, 63];
@@ -156,6 +158,30 @@ impl KeccakGkrLayout {
         f_in: BinExt,
         layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
     ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
+        let first = self.start_layers(words, nz_bit, layers);
+        self.finish_layers(words, nz_bit, (top_mu, top_value, f_in), layers, &first)
+    }
+
+    // Each layer's F feeds the previous layer's KA lane. The first pass
+    // also produces U(s) and mu so a caller can fill the chains between
+    // passes. None of the layer outputs depend on the boundary or ends.
+    fn start_layers(
+        &self,
+        words: &mut [u64],
+        nz_bit: BinExt,
+        layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
+    ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
+        Self::run_layers(words, nz_bit, &[BinExt::ZERO; PACK], BinExt::ZERO, layers, |_| BinExt::ZERO)
+    }
+
+    fn finish_layers(
+        &self,
+        words: &mut [u64],
+        nz_bit: BinExt,
+        (top_mu, top_value, f_in): (&[BinExt; PACK], BinExt, BinExt),
+        layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
+        first: &[KeccakLayerOutput; KECCAK_GKR_LAYERS],
+    ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
         let sv = Self::SLOT_VARS;
         RowBinExtRegion::write_slot(words, sv, Self::NZ_LANE, Self::A_NZ, nz_bit);
         let top = Self::kb_lane(0) - 1;
@@ -165,27 +191,35 @@ impl KeccakGkrLayout {
         RowBinExtRegion::write_slot(words, sv, top, Self::B_V, top_value);
         RowBinExtRegion::write_slot(words, sv, Self::kb_lane(KECCAK_GKR_LAYERS), Self::B_F, f_in);
 
-        // Each layer's `F` feeds the previous layer's `KA` lane: one pass for the `F`s, one to fill.
-        let run = |words: &mut [u64], f_next: &dyn Fn(usize) -> BinExt| -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
-            let mut mu_in = *top_mu;
-            let mut v_in = top_value;
-            core::array::from_fn(|l| {
-                let inp = LayerInputs::of(&layers[l], nz_bit, &mu_in, v_in, f_next(l));
-                let mut p = Prog {
-                    rows: None,
-                    words: Some(&mut *words),
-                    lane: [l, Self::kb_lane(l)],
-                    next: [0; 2],
-                    deferred: [Vec::new(), Vec::new()],
-                };
-                let out = layer_program(&mut p, &inp);
-                mu_in = out.mu;
-                v_in = out.v_next;
-                out
-            })
-        };
-        let first = run(words, &|_| BinExt::ZERO);
-        run(words, &|l| if l + 1 < KECCAK_GKR_LAYERS { first[l + 1].f } else { f_in })
+        Self::run_layers(words, nz_bit, top_mu, top_value, layers, |l| {
+            if l + 1 < KECCAK_GKR_LAYERS { first[l + 1].f } else { f_in }
+        })
+    }
+
+    fn run_layers(
+        words: &mut [u64],
+        nz_bit: BinExt,
+        top_mu: &[BinExt; PACK],
+        top_value: BinExt,
+        layers: &[KeccakLayerWitness; KECCAK_GKR_LAYERS],
+        f_next: impl Fn(usize) -> BinExt,
+    ) -> [KeccakLayerOutput; KECCAK_GKR_LAYERS] {
+        let mut mu_in = *top_mu;
+        let mut v_in = top_value;
+        core::array::from_fn(|l| {
+            let inp = LayerInputs::of(&layers[l], nz_bit, &mu_in, v_in, f_next(l));
+            let mut p = Prog {
+                rows: None,
+                words: Some(&mut *words),
+                lane: [l, Self::kb_lane(l)],
+                next: [0; 2],
+                deferred: [Vec::new(), Vec::new()],
+            };
+            let out = layer_program(&mut p, &inp);
+            mu_in = out.mu;
+            v_in = out.v_next;
+            out
+        })
     }
 }
 
