@@ -9,7 +9,7 @@ use rand::{SeedableRng, rngs::StdRng};
 
 pub const MAGIC: &[u8; 8] = b"DWWP3S03";
 pub const SALT: usize = 8;
-pub type Tree = MerkleTreeHidingMmcs<
+pub type StockTree = MerkleTreeHidingMmcs<
     K,
     u8,
     SerializingHasher<Tag<0>>,
@@ -19,6 +19,13 @@ pub type Tree = MerkleTreeHidingMmcs<
     32,
     SALT,
 >;
+#[cfg(not(p3_stream_salts))]
+pub type Tree = StockTree;
+#[cfg(p3_stream_salts)]
+#[path = "p3_stream_salts.rs"]
+mod stream;
+#[cfg(p3_stream_salts)]
+pub use stream::Tree;
 pub type Data = BooleanWhirData<K, F, Tree>;
 pub type Proof = BooleanWhirDeferredProof<K, F, Tree>;
 

@@ -76,12 +76,69 @@ privacy tier. Likewise, the delivery memo's successful decryption is
 separate from hiding the payment proof. All measured funds, wallets and
 RPC history are local synthetic fixtures.
 
-The scheduler retains all salt rows for each live tree. At the wider rate
-that adds appreciable memory, even if the EVM receives fewer rows. A
-streamed hash sink and seed-derived salts with explicit per-leaf domains
-are worth comparing with the stock backend. A new fold schedule should
-also count proof bytes, host memory and gas together. Full compression
-of the verifier and batch support for this salted profile remain open.
+Full compression of the verifier and batch support for this salted
+profile remain open. A new fold schedule should count proof bytes,
+host memory and gas together.
+
+## Streaming browser commitment data
+
+The opt-in `--stream-salts` browser build holds a fresh secret seed per
+matrix and expands the salt at each absolute row index when hashing or
+opening. Across matrices and MMCS clones, the seeds come from distinct
+draws of the salt RNG. Each 64-byte salt is the concatenation of two
+Keccak256 outputs tagged with S03 role 8. The inputs bind the 32-byte seed,
+the little-endian row index and a one-byte block counter. This relies on
+pseudorandom expansion from fresh secret entropy. The existing S03
+verifier authenticates the supplied salt and row using its original
+key and transcript. This change leaves the separate algebraic disclosure
+analysis open.
+
+| Rate | Stock Wasm allocation | Seed-backed allocation | Transfer proof time | Transfer gas | Through recipient exit, including publication |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 106.25 MiB | 86.19 MiB | 1.98 s | 13,193,231 | 26,550,282 |
+| 8 | 776.38 MiB | 616.31 MiB | 19.83 s | 11,898,486 | 23,983,318 |
+
+These are fresh Chrome wallet instances and exact Wasm linear memory sizes
+after proving. The rate-8 run retains the rank check. Stock proof times
+were 1.79 s and 17.88 s respectively. Gas varies with the realized proof
+and calldata. The funded runs recovered both recipients from local
+publication, withdrew 150 and 50 wei, and checked zero reserves. The
+rate-8 first attempt returned the generic generation error. A fresh run
+completed all three proofs, as did two fixed-entropy native synthetic
+proof checks. Native differential tests also checked a mixed-height
+batch, fresh seeds after cloning, and salt tamper rejection against the
+stock MMCS. GLM and Kimi returned model recognition errors, so this work
+has no new external review.
+
+### Coset-local commitment and opening
+
+The rate-8 base commitment encodes 256 cosets of 8,192 rows with 16
+base-field entries per row. The full encoded matrix occupies 256 MiB and
+the full binary digest tree occupies about 128 MiB. The host probe uses
+the actual additive NTT, S03 leaf width, compression tags and pruned
+opening order, with public synthetic input and salt seeds. It builds the
+same root by retaining just the upper tree of coset roots. Once indices
+are known it re-encodes each queried coset once and combines the lower
+authentication paths with the upper tree. The WHIR query grouping stays
+independent of the encoder's coset partition.
+
+| Rate-8 base probe | Peak process RSS | Commit and open |
+|---|---:|---:|
+| Dense matrix with lazy salt rows | 387.36 MiB | 3.82 s |
+| One coset at a time with lazy salt rows | 6.53 MiB | 4.17 s |
+
+Both modes produced byte-identical roots, 27 opened salted rows and
+pruned siblings. The fixture includes repeated queries, queries in a
+shared coset and the final row of the domain. The stock binary MMCS
+verified both. These are native CPU measurements for the base tree.
+The Chrome measurements above still use the dense codeword.
+
+The WHIR integration needs a commitment path that accepts the unexpanded
+matrix and can return an opening handle backed by coset roots and the
+original coefficients. The current streamed sink accepts finished rows
+but still returns a dense encoded matrix. The later extension rounds
+also need a coset-aware encoder or they can become the new peak. Measure
+all rounds together in Chrome before changing the default.
 
 ## Findings from the parallel review
 
@@ -107,7 +164,9 @@ base and extension symbols without omitting path checks.
 ```sh
 scripts/check-direct-p3-payment --salted --delivery --rate 5 --p3-target "$P3_WASM_TARGET"
 scripts/check-direct-p3-payment --salted --delivery --rate 8 --rank-check --p3-target "$P3_WASM_TARGET"
+scripts/check-direct-p3-payment --salted --delivery --rate 8 --rank-check --stream-salts --p3-target "$P3_WASM_TARGET"
 scripts/check-direct-p3-payment --salted --delivery --archive
+python3 -B dreggference/scripts/p3_salted_probe.py --cosets --deps "$P3_NATIVE_DEPS"
 ```
 
 Use warm dependencies for the isolated build. The checker launches
