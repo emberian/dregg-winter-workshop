@@ -122,7 +122,7 @@ def enroll(trusted):
     write(trusted / "pinned.json", enrolled)
 
 
-def produce(d, trusted):
+def produce(d, trusted, keccak=False):
     fixture = ROOT / "consensus/agave/code-opening.json.gz"
     pins = json.loads((ROOT / "consensus/research/deployment/pins.json").read_bytes())
     source = json.loads(gzip.decompress(fixture.read_bytes()))
@@ -150,7 +150,7 @@ def produce(d, trusted):
                 **{k: edge[k] for k in ("slot", "block", "bank", "last")},
             )
         )
-    for mode, indices, label in CASES:
+    for mode, indices, label in cases(keccak):
         spec = write(
             private / "jobs",
             dict(
@@ -168,6 +168,14 @@ CASES = [
     ("zero", [0], "solo-credit"),
     ("zero", [1], "solo-expire"),
 ]
+
+
+def cases(keccak):
+    for shape, indices, label in CASES:
+        yield ("keccak-" if keccak else "") + shape, indices, label
+    if keccak:
+        yield "keccak-full-zero", [0, 1], "joint-explicit"
+        yield "keccak-zero", [1, 0], "joint-reversed"
 
 
 def check_result(result, edge, req):
@@ -195,7 +203,7 @@ def check_result(result, edge, req):
         assert old["lamports"] + 1 == new["lamports"]
 
 
-def receive(d, trusted):
+def receive(d, trusted, keccak=False, trace=None):
     from copy import deepcopy
     import tempfile
 
@@ -208,12 +216,14 @@ def receive(d, trusted):
     reference = json.loads((GATE / "measured/path.json").read_bytes())["orders"]
     stats = {}
     with local_osaka() as rpc, tempfile.TemporaryDirectory() as scratch:
+        if trace:
+            trace.mkdir()
         check = deploy(rpc, a)
         dest = rpc("eth_accounts")[7]
         assert rpc("eth_getCode", dest, "latest") == "0x"
         send = transaction_sender(rpc)
         work = Path(scratch)
-        for mode, indices, label in CASES:
+        for mode, indices, label in cases(keccak):
             packet = d / label
             proof = (packet / "proof.bin").read_bytes()
             meta = (packet / "manifest.json").read_bytes()
@@ -226,8 +236,11 @@ def receive(d, trusted):
             jobs = dict(banks=requests, fragment_sha256=a["fragment_sha256"])
             path = work / "requests"
             write(path, jobs)
+            cmd = command("verify", mode, reg, path, packet)
+            if trace and label in ("joint-zero", "joint-explicit", "joint-reversed"):
+                cmd.append(trace / label)
             output = sp.run(
-                command("verify", mode, reg, path, packet),
+                cmd,
                 check=True,
                 capture_output=True,
             )
@@ -263,9 +276,11 @@ def receive(d, trusted):
                     write(path, expect)
                     write(work / "manifest.json", manifest)
                     (work / "proof.bin").write_bytes(wire)
-                    p = sp.run(
-                        command("verify", policy, reg, path, work), capture_output=True
-                    )
+                    cmd = command("verify", policy, reg, path, work)
+                    if keccak and trace and policy == mode:
+                        cmd.append(work / "failed-trace")
+                    p = sp.run(cmd, capture_output=True)
+                    assert not (work / "failed-trace").exists(), tag
                     assert p.returncode and not p.stdout, tag
                     return p.stderr.decode()
 
@@ -282,7 +297,7 @@ def receive(d, trusted):
                     + (d / "solo-expire/proof.bin").read_bytes(),
                 )
                 bad = deepcopy(jobs)
-                bad["banks"][1]["routes"][1]["pin"] = "00" * 32
+                bad["banks"][1]["routes"][-1]["pin"] = "00" * 32
                 refuse("wrong last funded request", expect=bad)
                 bad = deepcopy(edges)
                 before = bad[1]["changes"][0]["new"]
@@ -290,7 +305,16 @@ def receive(d, trusted):
                 error = refuse("changed second row under original bank", manifest=bad)
                 print("second-bank change", error[-160:])
                 assert "invalid" in error or "failed" in error
-                refuse("wrong schedule", policy="general" if mode == "zero" else "zero")
+                shape = mode.removeprefix("keccak-").removeprefix("full-")
+                prefix = mode.removesuffix(shape)
+                refuse(
+                    "wrong schedule",
+                    policy=prefix + ("general" if shape == "zero" else "zero"),
+                )
+                other = shape if keccak else "keccak-" + shape
+                wrong_suite = refuse("wrong suite", policy=other)
+                if keccak:
+                    assert "invalid" in wrong_suite, wrong_suite
                 bad = deepcopy(jobs)
                 bad["fragment_sha256"] = "00" * 32
                 refuse("different registration", expect=bad)
@@ -302,7 +326,7 @@ def receive(d, trusted):
                     wire=proof[:2048] * 2 + proof[4096:],
                     expect=bad,
                 )
-                print("14 negative controls refused with no output", flush=True)
+                print("15 negative controls refused with no output", flush=True)
     return accepted, stats
 
 
@@ -313,16 +337,26 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("enroll", "produce", "receive"))
     parser.add_argument("trusted", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument(
+        "--keccak",
+        action="store_true",
+        help="experimental KECCAK256 transcript and roots",
+    )
+    parser.add_argument(
+        "--trace", type=Path, help="new directory for successful public replays"
+    )
     parser.add_argument("dir", type=Path, nargs="?")
     args = parser.parse_args()
+    if args.trace and not (args.action == "receive" and args.keccak):
+        parser.error("--trace requires receive --keccak and the evm-trace feature")
     if args.action == "enroll":
         enroll(args.trusted)
     elif args.dir is None:
         parser.error("packet directory required")
     elif args.action == "produce":
-        produce(args.dir, args.trusted)
+        produce(args.dir, args.trusted, args.keccak)
     else:
-        results, stats = receive(args.dir, args.trusted)
+        results, stats = receive(args.dir, args.trusted, args.keccak, args.trace)
         print("Matched all three Run10 intent IDs and singleton roots")
         if args.report:
             with args.report.open("x") as f:

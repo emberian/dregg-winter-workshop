@@ -158,13 +158,61 @@ pub struct Port {
     pub value: Vec<u8>,
 }
 
+// Use exactly the same Qrom128 geometry as the control. The new construction
+// is experimental and does not inherit the native Fiat–Shamir argument.
+fn suite(
+    keccak: bool,
+    vars: usize,
+    _trace: bool,
+) -> Checked<(BinTranscript, dsig_binfield::BinPcsParams)> {
+    let params = dsig_binfield::BinPcsParams::for_target(vars, TARGET)
+        .map_err(|_| "unsupported geometry")?;
+    if !keccak {
+        return Ok((BinTranscript::new(b"workshop/bank-signed-xof/v1"), params));
+    }
+    #[cfg(not(feature = "evm-bank"))]
+    return Err("Keccak suite disabled");
+    #[cfg(feature = "evm-bank")]
+    {
+        const DOMAIN: &[u8] = b"workshop/bank-signed-xof/keccak/v1";
+        #[cfg(feature = "evm-trace")]
+        if _trace {
+            return Ok((
+                BinTranscript::new_evm_traced(DOMAIN),
+                params.with_keccak_merkle(),
+            ));
+        }
+        Ok((BinTranscript::new_evm(DOMAIN), params.with_keccak_merkle()))
+    }
+}
+
+#[derive(Default)]
+pub struct Replay {
+    pub tape: Vec<u8>,
+    pub frame: String,
+    pub trees: Vec<serde_json::Value>,
+    pub statement: String,
+}
+
 pub fn execute_ports(
+    calls: &[Call],
+    outputs: &[Port],
+    mode: &str,
+    proof: Option<&[u8]>,
+    fault: &str,
+    digest: &[u8],
+) -> Checked<Vec<u8>> {
+    execute_recorded(calls, outputs, mode, proof, fault, digest, None)
+}
+
+pub fn execute_recorded(
     calls: &[Call],
     outputs: &[Port],
     mode: &str,
     mut proof: Option<&[u8]>,
     fault: &str,
     digest: &[u8],
+    replay: Option<&mut Replay>,
 ) -> Checked<Vec<u8>> {
     use std::collections::BTreeMap;
     if calls.is_empty() || calls.len() > 65536 || outputs.is_empty() {
@@ -175,6 +223,17 @@ pub fn execute_ports(
         .any(|p| p.node >= calls.len() || !matches!((p.start, p.value.len()), (0, 32) | (512, 64)))
     {
         return Err("invalid output port");
+    }
+    let generated = mode == "joint-keccak";
+    let keccak = generated || mode == "joint-keccak-full";
+    if generated && (calls.len() > 8192 || digest.len() != 32) {
+        return Err("generated wiring requires a single joint statement");
+    }
+    let mode = if keccak { "joint" } else { mode };
+    if replay.is_some()
+        && (!cfg!(feature = "evm-trace") || !keccak || proof.is_none() || calls.len() > 8192)
+    {
+        return Err("replay requires one Keccak verifier group and evm-trace");
     }
     validate_links(calls)?;
     let circuit = circuit();
@@ -200,6 +259,8 @@ pub fn execute_ports(
         calls.len(),
         exports.values().map(Vec::len).sum::<usize>()
     );
+    #[cfg(feature = "evm-trace")]
+    let mut replay = replay;
     for (idx, calls) in calls.chunks(limit).enumerate() {
         let base = idx * limit;
         let lanes = calls.len().next_power_of_two();
@@ -389,24 +450,81 @@ pub fn execute_ports(
             lanes << circuit.row_vars(),
             stmt.len()
         );
-        let mut t = BinTranscript::new(b"workshop/bank-signed-xof/v1");
+        let (mut t, params) = suite(keccak, layout.committed_vars(), replay.is_some())?;
+        eprintln!(
+            "suite={} vars={} queries={} pow={} folds={:?}",
+            if keccak { "keccak-lab" } else { "native" },
+            params.bit_vars,
+            params.queries,
+            params.pow_bits,
+            params.fold_schedule
+        );
         if let Some(wire) = proof.as_mut() {
             let steps =
                 SimdXorAndProof::from_bytes(read(wire)?).ok_or("invalid SimdXorAndProof")?;
             let link = WiringProof::from_bytes(read(wire)?).ok_or("invalid WiringProof")?;
             let op = SlabOpening::from_bytes(read(wire)?).ok_or("invalid SlabOpening")?;
 
-            let mut v = SlabVerifier::new(layout, &op.commitment, TARGET, &stmt, &mut t)
-                .map_err(|_| "invalid commitment")?;
+            let mut v =
+                SlabVerifier::new_with_params(layout, &op.commitment, params, &stmt, &mut t)
+                    .map_err(|_| "invalid commitment")?;
             v.run(&co, &steps, &mut t).map_err(|_| "invalid XOF rows")?;
-            v.run(&wiring, &link, &mut t)
-                .map_err(|_| "invalid wiring")?;
+            if generated {
+                v.run(
+                    &wiring.generated_by(digest.try_into().unwrap()),
+                    &link,
+                    &mut t,
+                )
+            } else {
+                v.run(&wiring, &link, &mut t)
+            }
+            .map_err(|_| "invalid wiring")?;
+            #[cfg(feature = "evm-trace")]
+            if let Some(rec) = replay.as_deref_mut() {
+                use dsig_field::keccak::keccak256;
+                let (result, trees) =
+                    dsig_binfield::pcs::with_keccak_merkle_witness(|| v.finish(&op, &mut t));
+                result.map_err(|_| "invalid opening")?;
+                if !trees
+                    .iter()
+                    .map(|tree| tree.root)
+                    .eq(std::iter::once(op.commitment.root)
+                        .chain(op.pcs.inner_roots.iter().copied()))
+                {
+                    return Err("replay root coverage");
+                }
+                rec.trees=trees.into_iter().map(|tree|serde_json::json!({
+                    "tree_id":tree.tree_id,"height":tree.height,"root":hex::encode(tree.root),
+                    "leaves":tree.leaves.iter().map(|(pos,v)|(*pos,hex::encode(v))).collect::<Vec<_>>(),
+                    "siblings":tree.siblings.iter().map(hex::encode).collect::<Vec<_>>()
+                })).collect();
+                rec.statement = hex::encode(stmt);
+                rec.frame = hex::encode(keccak256(t.evm_pending_frame().ok_or("missing frame")?));
+                rec.tape = t
+                    .take_evm_calls()
+                    .ok_or("missing calls")?
+                    .into_iter()
+                    .flat_map(|c| c.to_replay_bytes())
+                    .collect();
+                continue;
+            }
             v.finish(&op, &mut t).map_err(|_| "invalid opening")?;
         } else {
             let mut rng = XofRng::from_seed([17; 32]);
-            let mut p = SlabProver::commit(layout, words, TARGET, &stmt, &mut t).unwrap();
+            let mut p = SlabProver::commit_with_params(layout, words, params, &stmt, &mut t)
+                .map_err(|_| "commit failed")?;
             let steps = p.run(&co, &mut rng, &mut t).unwrap().to_bytes();
-            let link = p.run(&wiring, &mut rng, &mut t).unwrap().to_bytes();
+            let link = if generated {
+                p.run(
+                    &wiring.generated_by(digest.try_into().unwrap()),
+                    &mut rng,
+                    &mut t,
+                )
+            } else {
+                p.run(&wiring, &mut rng, &mut t)
+            }
+            .unwrap()
+            .to_bytes();
             let op = p.open(&mut t).unwrap().to_bytes();
             eprintln!(
                 "steps={} link={} opening={}",
@@ -446,6 +564,30 @@ mod tests {
             run(&images, &parent, &forged, "shared", Some(&wire), ""),
             Err("invalid wiring")
         );
+    }
+
+    #[cfg(feature = "evm-bank")]
+    #[test]
+    fn generated_key_never_replaces_counter_and_copy_constraints() {
+        // Give the wrong final block a matching public output, including
+        // its contribution to the signed accumulator. The only lie is
+        // inside the generated wiring. The arithmetic rows remain valid.
+        let images = vec![(false, vec![7u8; 174])];
+        let parent = vec![0; 2048];
+        let (calls, ends) = plan(&images, &parent, true);
+        let child = crate::native(&images, parent.clone());
+        let mode = "joint-keccak";
+        for fault in ["counter", "splice"] {
+            let mut forged = child.clone();
+            crate::wrong_last(&images[0].1, &parent, &mut forged, fault);
+            assert_ne!(forged, child);
+            let key = dsig_field::keccak::keccak256(&forged);
+            let wire = execute(&calls, ends, &forged, mode, None, fault, &key).unwrap();
+            assert_eq!(
+                execute(&calls, ends, &forged, mode, Some(&wire), "", &key),
+                Err("invalid wiring")
+            );
+        }
     }
 
     #[test]

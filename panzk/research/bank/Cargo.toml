@@ -19,6 +19,9 @@ solana-pubkey={version="4",features=["curve25519"]}
 overflow-checks=true
 
 [features]
+# Experimental joint bank suite. Keep existing entry points unchanged.
+evm-bank = ["dsig-binfield/row-lab"]
+evm-trace = ["evm-bank", "dsig-binfield/verification-trace"]
 recursive = ["dep:dsig-sheetpan"]
 
 [dependencies.dsig-sheetpan]
