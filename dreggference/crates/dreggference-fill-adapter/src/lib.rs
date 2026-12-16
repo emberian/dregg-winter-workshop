@@ -57,7 +57,9 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     }
     let checkpoint = first.try_borrow()?;
     let historical = first.owned_by(program);
-    if first.is_writable() {
+    // Privileges are shared by the transaction. A following close may
+    // promote a signed adapter cursor, never the retained checkpoint.
+    if first.is_writable() && !(historical && first.is_signer()) {
         return Err(ProgramError::InvalidAccountData);
     }
     let cursor = if historical {

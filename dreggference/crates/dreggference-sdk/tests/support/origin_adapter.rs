@@ -14,20 +14,27 @@ use std::path::PathBuf;
 fn send_packet(
     vm: &mut LiteSVM,
     ixs: &[Instruction],
-    signers: &[&Keypair; 2],
+    signers: &[&Keypair],
     success: bool,
     top_up: u64,
 ) -> Price {
-    let payer = signers[0].pubkey();
-    let scratch = signers[1].pubkey();
-    let total =
-        |vm: &LiteSVM| vm.get_balance(&payer).unwrap() + vm.get_balance(&scratch).unwrap_or(0);
+    let total = |vm: &LiteSVM| {
+        signers
+            .iter()
+            .map(|k| vm.get_balance(&k.pubkey()).unwrap_or(0))
+            .sum::<u64>()
+    };
     let before = total(vm);
-    let prior = vm.get_account(&scratch);
+    let prior: Vec<_> = signers[1..]
+        .iter()
+        .map(|k| vm.get_account(&k.pubkey()))
+        .collect();
     let price = packet(vm, ixs, signers, success);
     assert_eq!(total(vm) + price.fee + top_up, before);
     if !success {
-        assert_eq!(vm.get_account(&scratch), prior);
+        for (k, old) in signers[1..].iter().zip(prior) {
+            assert_eq!(vm.get_account(&k.pubkey()), old);
+        }
     }
     price
 }
@@ -306,11 +313,19 @@ pub(super) fn exercise(
                 .unwrap();
             let scratch = Keypair::new();
             let signers = [&relayer, &scratch];
-            let relay = Relay {
-                payer,
-                checkpoint,
-                result: scratch.pubkey(),
-                rent,
+            let (pin, relay) = if let Some((_, walk)) = &walk {
+                assert!(walk.settlement(payer, cursor.pubkey(), rent).is_err());
+                walk.settlement(payer, scratch.pubkey(), rent).unwrap()
+            } else {
+                (
+                    pin,
+                    Relay {
+                        payer,
+                        checkpoint,
+                        result: scratch.pubkey(),
+                        rent,
+                    },
+                )
             };
             let packets = if claimed {
                 relay
@@ -325,7 +340,7 @@ pub(super) fn exercise(
                     })
                     .unwrap()
             };
-            if let Some((raw, w)) = &walk {
+            if let (Some((raw, w)), Expected::History(_, archive)) = (&walk, &expected) {
                 assert_eq!(raw.pin(), w.pin());
                 eprintln!("raw control");
                 history::descend(
@@ -335,6 +350,9 @@ pub(super) fn exercise(
                     [&relayer, &cursor],
                     raw,
                     escrow,
+                    archive,
+                    &proof,
+                    adapter::history::Transport::Raw,
                 );
                 eprintln!("delta settlement");
                 price += history::descend(
@@ -344,6 +362,9 @@ pub(super) fn exercise(
                     [&relayer, &cursor],
                     w,
                     escrow,
+                    archive,
+                    &proof,
+                    adapter::history::Transport::Delta,
                 );
             }
             let cp = vm.get_account(&checkpoint).unwrap();
@@ -478,34 +499,94 @@ pub(super) fn exercise(
             };
             let expected = current.data.len() + extra;
             let top_up = vm.minimum_balance_for_rent_exemption(expected) - reserved_rent;
-            price += send_packet(&mut vm, &ixs, &signers, true, top_up);
-            assert_eq!(vm.get_balance(&relay.result).unwrap_or(0), 0);
-            let decided = vm.get_account(&escrow).unwrap();
-            assert_eq!(decided.data.len(), expected);
-            if strict {
-                // Resign the final instruction group under a fresh blockhash.
-                // A lost success reply cannot pay twice or leak transient rent.
-                send_packet(&mut vm, &ixs, &signers, false, 0);
-                assert_eq!(vm.get_account(&escrow).unwrap(), decided);
-            }
-            assert_eq!(vm.get_account(&checkpoint).unwrap(), cp);
-            if walk.is_some() {
-                // Repeat every upload with fresh signatures. Verification may
-                // succeed twice, but the consumed reservation cannot pay twice.
-                let mut duplicate = vm.clone();
-                for upload in &packets[..packets.len() - 1] {
-                    send_packet(&mut duplicate, upload, &signers, true, 0);
-                }
-                send_packet(&mut duplicate, &ixs, &signers, false, 0);
-                assert_eq!(duplicate.get_account(&escrow).unwrap(), decided);
-                price += send_packet(
-                    &mut vm,
+            let (terminal, final_signers) = if let Some((_, walk)) = &walk {
+                use adapter::history::Reclaim;
+                use dreggference_sdk::pool_tab::SOLANA_V1_TX_MAX_BYTES as LIMIT;
+                let Reclaim::Combined {
+                    packet: terminal,
+                    signers: required,
+                } = walk.reclaim(&relay, &ixs).unwrap()
+                else {
+                    panic!("expected combined close")
+                };
+                let keys = vec![&relayer, &scratch, &cursor];
+                assert_eq!(required, [payer, scratch.pubkey(), cursor.pubkey()]);
+                // Serialize the real signed v1 shape at the boundary. Padding
+                // tests the planner only. Submit the genuine evidence below.
+                let size = |packet: &[Instruction]| {
+                    let tx = build_zk_tx_v1(
+                        packet,
+                        &payer,
+                        &keys,
+                        vm.latest_blockhash(),
+                        Some(1_400_000),
+                    )
+                    .unwrap();
+                    tx.message.serialize().len() + 64 * tx.signatures.len()
+                };
+                let mut boundary = ixs.clone();
+                let n = boundary[verify].data.len() + LIMIT - size(&terminal);
+                boundary[verify].data.resize(n, 0);
+                let Reclaim::Combined { packet, .. } = walk.reclaim(&relay, &boundary).unwrap()
+                else {
+                    panic!("exact fit")
+                };
+                assert_eq!(size(&packet), LIMIT);
+                boundary[verify].data.push(0);
+                assert_eq!(
+                    walk.reclaim(&relay, &boundary).unwrap(),
+                    Reclaim::Separate {
+                        close: walk_relay.close(adapter),
+                        signers: [payer, cursor.pubkey()]
+                    }
+                );
+                boundary[verify].data.resize(LIMIT, 0);
+                assert!(walk.reclaim(&relay, &boundary).is_err());
+                // Exercise an independent settlement followed by cleanup too.
+                let mut separate = vm.clone();
+                send_packet(&mut separate, &ixs, &signers, true, top_up);
+                assert_eq!(separate.get_account(&checkpoint).unwrap(), cp);
+                send_packet(
+                    &mut separate,
                     &[walk_relay.close(adapter)],
                     &[&relayer, &cursor],
                     true,
                     0,
                 );
+                assert_eq!(separate.get_balance(&checkpoint).unwrap_or(0), 0);
+                // Fail the second close after consuming the reservation
+                // and closing the evidence. Both balances must roll back.
+                let mut broken = terminal.clone();
+                broken.last_mut().unwrap().data[0] = 0xff;
+                send_packet(&mut vm, &broken, &keys, false, 0);
+                assert_eq!(vm.get_account(&escrow).unwrap(), current);
+                (terminal, keys)
+            } else {
+                (ixs.clone(), signers.to_vec())
+            };
+            price += send_packet(&mut vm, &terminal, &final_signers, true, top_up);
+            assert_eq!(vm.get_balance(&relay.result).unwrap_or(0), 0);
+            let decided = vm.get_account(&escrow).unwrap();
+            assert_eq!(decided.data.len(), expected);
+            if strict {
+                // A lost reply cannot pay twice or leak transient rent.
+                send_packet(&mut vm, &terminal, &final_signers, false, 0);
+                assert_eq!(vm.get_account(&escrow).unwrap(), decided);
+            }
+            if let Some((_, walk)) = &walk {
                 assert_eq!(vm.get_balance(&checkpoint).unwrap_or(0), 0);
+                // Recreate even the cursor, using fresh signed transactions.
+                // Verification succeeds again. The reservation remains spent.
+                let mut duplicate = vm.clone();
+                for (page, _) in walk.remaining(checkpoint, None).unwrap() {
+                    send_packet(&mut duplicate, page, &[&relayer, &cursor], true, 0);
+                }
+                assert_eq!(duplicate.get_account(&checkpoint).unwrap(), cp);
+                for upload in &packets[..packets.len() - 1] {
+                    send_packet(&mut duplicate, upload, &signers, true, 0);
+                }
+                send_packet(&mut duplicate, &terminal, &final_signers, false, 0);
+                assert_eq!(duplicate.get_account(&escrow).unwrap(), decided);
             }
             assert_eq!(vm.get_account(&source).unwrap(), retained);
             prior = current;
