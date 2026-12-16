@@ -9,6 +9,8 @@
 #![deny(warnings)]
 
 mod active;
+#[cfg(all(test, unix))]
+mod bundle_proof;
 pub mod cce;
 mod circuit;
 pub mod optcert;
