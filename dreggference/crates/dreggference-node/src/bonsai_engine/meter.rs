@@ -27,3 +27,6 @@ pub use worker_resume::{WorkerGeneration, WorkerJournal, WorkerMeter};
 
 #[cfg(test)]
 mod successor_tests;
+
+#[cfg(test)]
+mod open_weight_probe;
