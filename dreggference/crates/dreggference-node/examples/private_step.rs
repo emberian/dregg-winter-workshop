@@ -97,6 +97,10 @@ impl Purchase {
                 .map_err(|_| std::io::Error::other("bad paid checkpoint"))?;
             assert_eq!(v.current_voucher().tick, 2);
             48
+        } else if mode == "suffix" {
+            // The funding controller checked the previous operator's
+            // two earned groups. This channel starts with zero vouchers.
+            48
         } else {
             0
         };
@@ -205,6 +209,16 @@ impl BonsaiProjectionBackend for Run {
                 {
                     return Err(InferenceError::Gguf("cut after 53 projections".into()));
                 }
+                if self.purchase.as_ref().is_some_and(|p| p.mode == "kill")
+                    && self.remote_calls == 53
+                {
+                    use std::io::{Read, Write};
+                    std::io::stdout().write_all(&[53]).unwrap();
+                    std::io::stdout().flush().unwrap();
+                    let mut ack = [0];
+                    std::io::stdin().read_exact(&mut ack).unwrap();
+                    assert_eq!(ack, [53]);
+                }
                 // After restart reconstruct the paid state from fixed inputs.
                 // Only the remaining matrices have worker registrations.
                 if let Some(p) = &mut self.purchase {
@@ -236,8 +250,20 @@ impl BonsaiProjectionBackend for Run {
                     assert_eq!(c.stats().compact_stream_receipts, n);
                     assert_eq!(c.stats().sk_reads, n);
                     assert_eq!(c.stats().rejected_queries, 0);
-                    p.release(p.prefix + self.remote_calls)
-                        .map_err(|e| InferenceError::Gguf(e.to_string()))?;
+                    if p.mode == "suffix" {
+                        // QAUTH follows the model position. The new worker
+                        // earns only its own groups, the last after delivery.
+                        if self.remote_calls > 48 {
+                            return Err(InferenceError::Gguf("excess suffix work".into()));
+                        }
+                        if self.remote_calls == 24 {
+                            p.release(24)
+                                .map_err(|e| InferenceError::Gguf(e.to_string()))?;
+                        }
+                    } else {
+                        p.release(p.prefix + self.remote_calls)
+                            .map_err(|e| InferenceError::Gguf(e.to_string()))?;
+                    }
                 }
                 report!(
                     "remote {} rows={rows} {:?} cumulative={:?}",
@@ -422,14 +448,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let key = dir.path().join("key");
     let port = dir.path().join("port");
-    fs::write(&key, [46u8; 57])?;
-    let sk = Ed448SigningKey::from_seed([46; 57]);
     let addr32 = |x| Address::new_from_array([x; 32]);
     let purchase = env::var("POOL5_PURCHASE")
         .ok()
         .map(Purchase::open)
         .transpose()?;
     let funded = purchase.is_some();
+    let suffix = purchase.as_ref().is_some_and(|p| p.mode == "suffix");
+    let seed = if suffix { [47u8; 57] } else { [46u8; 57] };
+    fs::write(&key, seed)?;
+    let sk = Ed448SigningKey::from_seed(seed);
     if funded {
         assert!(matches!(
             purchase.as_ref().unwrap().mode.as_str(),
@@ -440,6 +468,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 | "withhold"
                 | "predelivery"
                 | "resume"
+                | "kill"
+                | "suffix"
                 | "endwithhold"
         ));
         assert_eq!(scope, Scope::Decode);
@@ -674,13 +704,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 drop(dir);
                 std::process::exit(76);
             }
-            if p.mode == "fault" || p.mode == "cut" {
+            if matches!(p.mode.as_str(), "fault" | "cut" | "kill") {
                 let err = result.err().ok_or("expected interruption")?;
                 assert_eq!(run.remote_calls, 53);
                 if p.mode == "fault" {
                     assert_eq!(c.pending_slash_evidence().len(), 1);
                     assert_eq!(c.stats().rejected_queries, 1);
                     assert_eq!(c.stats().rejected_sk_reads, 0);
+                } else if p.mode == "kill" {
+                    assert_eq!(c.stats().verified_receipts, 53);
                 } else {
                     assert!(err.to_string().contains("cut after 53"));
                 }
@@ -734,12 +766,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             got.generation.generated_tokens,
             reference.generation.generated_tokens
         );
-        if let Some(p) = &run.purchase {
+        if let Some(p) = &mut run.purchase {
             let dir = PathBuf::from(env::var_os("BUYER_OUTBOX").ok_or("missing buyer outbox")?);
             let pin = env::var_os("BUYER_RESULT_PIN")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| dir.join("result.pin"));
+            if suffix {
+                assert_eq!((p.replayed, run.remote_calls), (48, 48));
+                assert_eq!(c.stats().verified_receipts, 48);
+                assert_eq!(c.stats().packed_queries, 48);
+                assert_eq!(c.stats().staged_ksks, 1);
+            }
             delivery::publish(&dir, &pin, p.leaf, &got)?;
+            if suffix {
+                p.release(run.remote_calls)?;
+            }
             report!("private_step verify {:?} {:?}", dir.join("result.bin"), pin);
         }
         report!(

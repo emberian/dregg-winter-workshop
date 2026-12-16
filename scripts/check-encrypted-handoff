@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# One real funded encrypted token. Private fixture keys and a fresh ordered ledger.
+set -euo pipefail
+umask 077
+[[ $# == 1 || ( $# == 2 && $2 == --replacement-first ) ]] || { echo 'usage: check-encrypted-handoff NEW_DIR [--replacement-first]' >&2; exit 2; }
+for var in PRIVATE_BUYER PRIVATE_PURCHASE EARNED_EXIT DPW_LIVE_WORKER_BIN DREGG_BONSAI_2B_GGUF PRIVATE_SKETCH_DIR; do
+    [[ ${!var} == /* && -e ${!var} ]] || { echo "need absolute $var" >&2; exit 2; }
+done
+unset BUYER_RESULT_PIN DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER DREGG_PREFIX_JOB
+export DREGG_AUCTION_TIER=Everyday80 AUDIT_PROJECTIONS=1 RAYON_NUM_THREADS=2
+mkdir -m700 "$1"
+cd "$1"
+export DREGG_MARKET_ROOT="$PWD/market"
+export DREGG_EXIT_PIN="$PWD/a.pin"
+"$PRIVATE_PURCHASE" kill >a.log 2>&1
+prefix=(private-kill-*)
+[[ ${#prefix[@]} == 1 && -f $prefix/claim.bin ]]
+a=${prefix[0]}
+if compgen -G 'buyer-*/result.bin' >/dev/null; then exit 1; fi
+buyer=("$PWD"/buyer-*)
+[[ ${#buyer[@]} == 1 && -f $buyer/authorized ]]
+export DREGG_PREFIX_JOB="$buyer"
+# The first worker keeps its files offline until collection.
+mv "$a" offline
+
+refuse() {
+    local rc=0
+    cp market/market-head head.saved
+    "$@" >refused.out 2>>refused.log || rc=$?
+    [[ $rc == 1 && ! -s refused.out ]] || { echo "expected refusal (got $rc)" >&2; exit 1; }
+    cmp market/market-head head.saved
+}
+export DREGG_LOCAL_WORKER=45 DREGG_EXIT_PIN="$PWD/b.pin"
+# A stale authority cannot reserve another channel.
+head -c64 a.pin >bad.pin
+printf '\003\000\000\000\000\000\000\000' >>bad.pin
+refuse "$PRIVATE_PURCHASE" suffix <bad.pin
+[[ ! -e b.pin ]]
+mkdir -m700 altered
+cp "$buyer/opening" altered/
+head -c107 "$buyer/authorized" >altered/authorized
+DREGG_PREFIX_JOB="$PWD/altered" refuse "$PRIVATE_PURCHASE" suffix <a.pin
+"$PRIVATE_PURCHASE" suffix <a.pin >b.log 2>&1
+jobs=(private-suffix-*/claim.bin)
+[[ ${#jobs[@]} == 1 ]]
+b=${jobs[0]%/*}
+export DREGG_EXIT_PIN="$PWD/c.pin"
+refuse "$PRIVATE_PURCHASE" suffix <a.pin
+[[ ! -e c.pin ]]
+"$PRIVATE_BUYER" verify buyer-*/result.bin buyer-*/result.pin
+unset DREGG_EXIT_PIN DREGG_PREFIX_JOB
+mv offline "$a"
+# Refuse a different key and a different channel, then interrupt after signing.
+refuse "$EARNED_EXIT" --withdraw "$a" <a.pin
+refuse "$EARNED_EXIT" --withdraw "$b" <a.pin
+order=(a b)
+if [[ $# == 2 ]]; then order=(b a); fi
+for item in "${order[@]}"; do
+    dir=${!item}
+    if [[ $item == a ]]; then export DREGG_LOCAL_WORKER=43; else export DREGG_LOCAL_WORKER=45; fi
+    rc=0
+    "$EARNED_EXIT" --cut "$dir" <"$item.pin" >"$item.end" || rc=$?
+    [[ $rc == 75 && $(wc -c <"$item.end") == 32 ]]
+    "$EARNED_EXIT" --withdraw "$dir" <"$item.pin" >again
+    cmp again "$item.end"
+done
+first=${order[0]}
+if [[ $first == a ]]; then export DREGG_LOCAL_WORKER=43; else export DREGG_LOCAL_WORKER=45; fi
+cp market/market-head head.saved
+"$EARNED_EXIT" --withdraw "${!first}" <"$first.pin" >again
+cmp again "$first.end"
+cmp market/market-head head.saved
+"$PRIVATE_PURCHASE" balance "$a" "$b"
+grep -hE 'interrupted |iteration 1 matched|Cold exit ready|buyer gone elapsed|fund D12' a.log b.log

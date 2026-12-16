@@ -70,8 +70,8 @@ resolve any ambiguous ACK before pricing the suffix. Reject a second
 attempt on the same admitted grant. Fund only the remaining groups
 under a new identity with a fresh session and an explicit retry budget.
 The current private socket refuses nonzero initial credit and the
-ordinary launcher sells whole tokens. The suffix calculation is a
-target for integration. Shorter payment intervals would reduce the
+ordinary launcher sells whole tokens. The [local encrypted handoff](compute-handoff.md) now exercises
+that suffix with a separate loopback credit adapter. Shorter payment intervals would reduce the
 projection count at risk while adding voucher traffic and round trips.
 Moving the final voucher ahead of delivery instead exposes the buyer to
 a missing answer. Neither approach supplies atomic exchange.

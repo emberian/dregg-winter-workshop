@@ -2,12 +2,14 @@
 //! For full/cut with DREGG_MARKET_ROOT, retain a fresh DREGG_EXIT_PIN.
 //! Run earned_exit --withdraw on the same private directory and market.
 //! Keep the caller-supplied head directory protected across participants.
-#[path = "private_purchase/renew.rs"]
-mod renew;
 #[path = "private_purchase/cold.rs"]
 mod cold;
 #[path = "funded_inference/escrow.rs"]
 mod escrow;
+#[path = "private_purchase/handoff.rs"]
+mod handoff;
+#[path = "private_purchase/renew.rs"]
+mod renew;
 use dreggference_sdk::dreggfi_router::{
     draw_os_bytes, local_market::LocalMarket, DreggFiClientWallet,
 };
@@ -132,7 +134,10 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected renew DIR, resident, full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+        .ok_or("expected renew DIR, resident, full, cut, kill, suffix, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if arg == "balance" {
+        return handoff::balance();
+    }
     if arg == "renew" {
         let dir = env::args_os().nth(2).ok_or("expected renew DIR")?;
         if env::args_os().nth(3).is_some() {
@@ -171,22 +176,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().write_all(&[tick as u8])?;
         return Ok(());
     }
+    if arg == "suffix" && env::var_os("DREGG_MARKET_ROOT").is_none() {
+        return Err("suffix requires an ordered market".into());
+    }
     if env::var_os("DREGG_MARKET_ROOT").is_some() {
-        if !matches!(arg.as_str(), "full" | "cut") || env::var_os("DREGG_EXIT_PIN").is_none() {
+        if !matches!(arg.as_str(), "full" | "cut" | "kill" | "suffix")
+            || env::var_os("DREGG_EXIT_PIN").is_none()
+        {
             return Err(
-                "shared encrypted purchase requires full or cut and a fresh DREGG_EXIT_PIN".into(),
+                "shared encrypted purchase requires full, cut, kill or suffix and a fresh DREGG_EXIT_PIN".into(),
             );
         }
         escrow::configure_buyer_from_env()?;
         if escrow::buyer_prf()? != [42; 32]
-            || escrow::worker_prf()? != [43; 32]
+            || escrow::worker_prf()? != [if arg == "suffix" { 45 } else { 43 }; 32]
             || !matches!(
                 env::var("DREGG_AUCTION_TIER").as_deref(),
                 Err(env::VarError::NotPresent) | Ok("Everyday80")
             )
         {
             return Err(
-                "shared encrypted purchase requires buyer 42, worker 43 and Everyday80".into(),
+                "shared encrypted purchase requires buyer 42, worker 43 (45 for suffix) and Everyday80".into(),
             );
         }
         for name in [
@@ -218,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     purchase(&arg, None, 0)
 }
 
+use handoff::{cursor, replacement};
+
 fn purchase(
     arg: &str,
     resident: Option<(&Path, u16)>,
@@ -227,6 +239,8 @@ fn purchase(
         arg,
         "full"
             | "cut"
+            | "kill"
+            | "suffix"
             | "fault"
             | "timeout"
             | "lost"
@@ -277,17 +291,30 @@ fn purchase(
     let mut market = env::var_os("DREGG_MARKET_ROOT")
         .map(|root| LocalMarket::open(Path::new(&root)))
         .transpose()?;
-    let (host, delivery) =
-        escrow::auction_on(market.as_ref().and_then(LocalMarket::pool).cloned())?;
-    eprintln!("auction {:?}", start.elapsed());
     let mut seed: [u8; 32] = draw_os_bytes().unwrap();
-
-    let terms = Terms::open_registered(&seed, 5, 2, 500, root(43), root(42)).unwrap();
+    let terms = Terms::open_registered(
+        &seed,
+        5,
+        2,
+        500,
+        if arg == "suffix" { root(45) } else { root(43) },
+        root(42),
+    )
+    .unwrap();
     assert!(
         terms.max_ticks <= dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
     );
-    let t = Instant::now();
-    let mut bank = escrow::fund(host, delivery, terms)?;
+    let t;
+    let mut bank = if arg == "suffix" {
+        t = Instant::now();
+        replacement(market.as_ref().ok_or("missing market")?, terms)?
+    } else {
+        let (host, delivery) =
+            escrow::auction_on(market.as_ref().and_then(LocalMarket::pool).cloned())?;
+        eprintln!("auction {:?}", start.elapsed());
+        t = Instant::now();
+        escrow::fund(host, delivery, terms)?
+    };
     let leaf = bank.live_leaf(terms)?;
     // Optional cold exit. Publish the funding snapshot before work starts,
     // and hand the expected digest and lease identity to a separate holder.
@@ -364,11 +391,20 @@ fn purchase(
     if let Some((operator, _)) = resident {
         publish(operator, leaf, 0)?;
     } else {
-        publish(&dir, leaf, 0)?;
-        fs::write(dir.join("key"), [46u8; 57])?;
+        publish(&dir, leaf, cursor(arg, 0))?;
+        fs::write(
+            dir.join("key"),
+            [if arg == "suffix" { 47u8 } else { 46 }; 57],
+        )?;
     }
     let outbox = dir.with_file_name(format!("buyer-{}-{run}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
+    if shared && arg == "kill" {
+        // Retain the buyer's own opening before service. The successor
+        // needs no access to the failed worker's directory.
+        cold::provision(&outbox, bank.opening()?, terms)?;
+        fs::File::open(env::current_dir()?)?.sync_all()?;
+    }
     let expected = if arg == "resume" {
         // Kill the connection at tick two before ACK. The controller retains
         // the seed, while the new operator checks only its stored voucher.
@@ -413,6 +449,10 @@ fn purchase(
         .arg("prove")
         .arg(&dir)
         .env_clear()
+        .env(
+            "DREGG_LOCAL_WORKER",
+            if arg == "suffix" { "45" } else { "43" },
+        )
         .env("RAYON_NUM_THREADS", "2")
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -525,6 +565,10 @@ fn spawn_worker(
                 "--verbose",
             ])
             .env_remove("PRIVATE_SKETCH_DIR")
+            .env_remove("DREGG_PREFIX_JOB")
+            .env_remove("DREGG_EXIT_PIN")
+            .env_remove("DREGG_MARKET_ROOT")
+            .env_remove("BUYER_RESULT_PIN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .spawn()?,
@@ -591,7 +635,7 @@ fn serve(
     let leaf = bank.live_leaf(terms)?;
     check_live(dir, bank, terms)?;
     let t = Instant::now();
-    let (worker, port) = if let Some((_, port)) = resident {
+    let (mut worker, port) = if let Some((_, port)) = resident {
         (None, port)
     } else {
         let (worker, port) = spawn_worker(arg, dir, prior)?;
@@ -609,6 +653,7 @@ fn serve(
                 arg
             },
         )
+        .env_remove("DREGG_PREFIX_JOB")
         .env_remove("PREPARE_ONLY")
         .env_remove("SPLIT_SETUP")
         .env_remove("FAULT_FIRST")
@@ -676,7 +721,7 @@ fn serve(
         publish(
             resident.map_or(dir, |(operator, _)| operator),
             leaf,
-            i as u8,
+            cursor(arg, i as u8),
         )?;
         if i == prior + 1 {
             first = Some(wire);
@@ -700,6 +745,16 @@ fn serve(
         std::io::stderr()
             .lock()
             .write_all(format!("ack tick={i} after two losses {:?}\n", t.elapsed()).as_bytes())?;
+    }
+    if arg == "kill" {
+        let mut marker = [0];
+        output.read_exact(&mut marker)?;
+        assert_eq!(marker, [53]);
+        let op = &mut worker.as_mut().ok_or("missing worker")?.0;
+        op.kill()?;
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(op.wait()?.signal(), Some(9));
+        input.write_all(&marker)?;
     }
     drop(input);
     let status = child.wait()?;
