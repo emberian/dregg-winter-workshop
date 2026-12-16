@@ -1,0 +1,70 @@
+[
+  {
+    "grid": 64,
+    "seats": 1000,
+    "prices": [
+      32,
+      32
+    ],
+    "ticket_B": 820000,
+    "issue_ms": 252.99,
+    "freeze_ms": 85.53,
+    "decrypt_ms": 133.13,
+    "calls": [
+      {
+        "ands": 123780,
+        "selectors": 2000,
+        "rounds": 14,
+        "offline_B": 261519,
+        "online_B": 284694,
+        "kernel_ms": 3.1,
+        "dealer_ms": 1.97
+      },
+      {
+        "ands": 123780,
+        "selectors": 2000,
+        "rounds": 14,
+        "offline_B": 261519,
+        "online_B": 284694,
+        "kernel_ms": 2.93,
+        "dealer_ms": 1.78
+      }
+    ],
+    "output_shares_B": 12000,
+    "publication_B": 4000
+  },
+  {
+    "grid": 256,
+    "seats": 10000,
+    "prices": [
+      127,
+      128
+    ],
+    "ticket_B": 23560000,
+    "issue_ms": 2615.71,
+    "freeze_ms": 903.92,
+    "decrypt_ms": 1461.84,
+    "calls": [
+      {
+        "ands": 1215300,
+        "selectors": 20000,
+        "rounds": 14,
+        "offline_B": 2580837,
+        "online_B": 2804082,
+        "kernel_ms": 46.09,
+        "dealer_ms": 19.61
+      },
+      {
+        "ands": 1215300,
+        "selectors": 20000,
+        "rounds": 14,
+        "offline_B": 2580837,
+        "online_B": 2804082,
+        "kernel_ms": 54.89,
+        "dealer_ms": 16.5
+      }
+    ],
+    "output_shares_B": 120000,
+    "publication_B": 40000
+  }
+]

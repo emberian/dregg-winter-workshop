@@ -2,6 +2,8 @@
 
 Research model, 16 December 2026. A liquidity provider funds a policy, receives no per-fill reports or decryptable balance updates, and chooses when to leave irrevocably. We want to specify which economic facts really have to exist before exit. [Lean model](DarkLadder.lean) · [Two-exit experiment](dark-ladder.py) · [Earlier dispatch model](private-dispatch.md).
 
+[Standing positions](standing-positions.md) extends this to simultaneous conditional trader positions and a three-party computation with two scheduled closes and a fixed terminal exit.
+
 ## The contract changes the observation
 
 Freeze the policy, backed inventory, trading rule, admission order, exit rule and permitted information before the first trade. A request to exit fixes a ledger cutoff and disables cancellation **before** revealing a payout. Hide intermediate deltas from the LP itself. Giving the LP an encrypted history under its own key defeats that property.
