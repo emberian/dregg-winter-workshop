@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Check public descriptor recovery and signer restart without chain or model access."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import time
+
+
+def require(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("new_dir", type=Path)
+    args = parser.parse_args()
+    base = args.new_dir.resolve()
+    base.mkdir(mode=0o700)
+    public = base / "public"
+    public.mkdir(mode=0o700)
+    exe = Path(os.environ["PRIVATE_PURCHASE"]).resolve(strict=True)
+    env = {"RAYON_NUM_THREADS": "2", "DREGG_COMPACT_ORDER": "1"}
+
+    def call(*params, fail=False, extra=None):
+        result = subprocess.run([exe, *params], env=dict(env, **(extra or {})),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        require(result.returncode == int(fail), f"unexpected status for {params[0]}")
+        if fail:
+            require(not result.stdout, "refused operation disclosed a public record")
+        return result.stdout
+
+    for label, worker in (("43", "43"), ("45", "45"), ("alternate", "43")):
+        root = base / label
+        first = call("wallet-init", worker, root)
+        require(first[:9] == b"R1WAL001" + bytes([int(worker)]), "bad wallet export")
+        require(call("wallet-public", worker, root) == first, "lost public reply rotated owner")
+        call("wallet-init", worker, root, fail=True)
+        require(call("wallet-public", worker, root) == first, "duplicate init replaced key")
+        (public / (label + ".wallet")).write_bytes(first)
+
+    secret = base / "43/prf"
+    require(secret.stat().st_mode & 0o777 == 0o600, "private file mode")
+    call("wallet-public", "45", base / "43", fail=True)
+    secret.chmod(0o644)
+    call("wallet-public", "43", base / "43", fail=True)
+    secret.chmod(0o600)
+    hardlink = base / "link"
+    os.link(secret, hardlink)
+    call("wallet-public", "43", base / "43", fail=True)
+    hardlink.unlink()  # Created by this run.
+    with secret.open("ab") as f:
+        f.write(b"!")
+    call("wallet-public", "43", base / "43", fail=True)
+
+    roster = {"DREGG_WALLET_ROSTER": str(public)}
+    signer = base / "signer"
+
+    def start(label):
+        pin = base / (label + ".pin")
+        with pin.open("xb") as out:
+            proc = subprocess.Popen([exe, "signer", "43", signer, base / (label + ".sock"), "3"],
+                                    env=dict(env, **roster), stdin=subprocess.DEVNULL, stdout=out)
+        try:
+            deadline = time.monotonic() + 10
+            while pin.stat().st_size != 89:
+                require(proc.poll() is None and time.monotonic() < deadline, "signer start failed")
+                time.sleep(.02)
+            return pin.read_bytes()
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+    original = public / "43.wallet"
+    saved = original.read_bytes()
+    first = start("first")
+    require((signer / "wallet.pin").stat().st_size == 32, "missing signer payee pin")
+    reject = ["signer", "43", signer, base / "rejected.sock", "3"]
+    call(*reject, fail=True)
+    for other in [(public / "alternate.wallet").read_bytes(),
+                  (public / "45.wallet").read_bytes(), saved[:-1], saved + b"!"]:
+        original.write_bytes(other)
+        call(*reject, fail=True, extra=roster)
+    original.write_bytes(saved)
+    require(start("restored") == first, "restoring public files changed signing identity")
+    print("Public re-export, private file controls, signer pin and exact restart passed.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()

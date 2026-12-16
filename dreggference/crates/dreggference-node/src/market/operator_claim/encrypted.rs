@@ -80,12 +80,10 @@ pub(in crate::market) fn recover_encrypted(
     let job = encrypted_job(root, leaf);
     let _grant = directory(&job)?;
     let master = read(&root.join("master"), 33, true)?;
-    if master.len() != 33
-        || !matches!(master[0], 43 | 45)
-        || escrow::worker_prf()? != [master[0]; 32]
-    {
+    if master.len() != 33 || !matches!(master[0], 43 | 45) {
         return Err("wrong encrypted operator identity or wallet".into());
     }
+    let wallet = escrow::operator_wallet::for_payout(master[0])?;
     let keys = derive_operator_keys(master[1..].try_into()?);
     if read(&root.join("key"), 57, true)?.as_slice() != keys.ed448.as_seed() {
         return Err("worker identity differs from signer".into());
@@ -102,7 +100,7 @@ pub(in crate::market) fn recover_encrypted(
     if request.leaf != leaf
         || (terms.max_ticks == 5 && master[0] != 43)
         || request.offer.attestation.pk != *keys.mldsa44.pk()
-        || terms.payee_owner_root != escrow::worker_root()?
+        || terms.payee_owner_root != escrow::descriptor(*wallet)?.owner_root
     {
         return Err("encrypted award differs from selected operator or leaf".into());
     }
@@ -146,6 +144,7 @@ pub(in crate::market) fn recover_encrypted(
         salt,
         source: Source::Encrypted {
             _signer: signer,
+            wallet,
             job,
             funding,
             index,

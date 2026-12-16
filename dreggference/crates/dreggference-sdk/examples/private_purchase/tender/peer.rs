@@ -253,6 +253,12 @@ impl Signer {
         let mut public = [0; 89];
         public[..57].copy_from_slice(&keys.ed448_verifying_key().0);
         public[57..].copy_from_slice(&keys.mldsa44.pk_hash());
+        // Pin the operator's chosen payee independently of the buyer's
+        // roster. A missing or substituted public wallet cannot turn an
+        // existing signer back into a fixture after restart.
+        if escrow::operator_wallet::payee(id).is_some() || dir.join("wallet.pin").try_exists()? {
+            channel::retain(&dir, "wallet.pin", &root(id))?;
+        }
         seat::open(&dir)?;
         Ok(Self {
             id,

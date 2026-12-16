@@ -107,6 +107,23 @@ def run(base, mode):
                 "DPW_ORDER_PIN", "EARNED_EXIT"):
         env.pop(key, None)
 
+    custody = os.environ.get("DREGG_TEST_OPERATOR_WALLETS", "0")
+    require(custody in ("0", "1"), "expected DREGG_TEST_OPERATOR_WALLETS=0 or 1")
+    wallets = custody == "1"
+    env.pop("DREGG_OPERATOR_WALLET", None)
+    env.pop("DREGG_WALLET_ROSTER", None)
+    signer_env = dict(THREADS, DREGG_COMPACT_ORDER="1")
+    if wallets:
+        # Only the new public descriptors leave provisioning. In particular
+        # neither the signer nor buyer gets DREGG_OPERATOR_WALLET.
+        for worker, label in (("43", "43"), ("45", "45"), ("43", "alternate")):
+            exported = sp.run([env["PRIVATE_PURCHASE"], "wallet-init", worker,
+                               base / (label + "-wallet")], env=THREADS, check=True,
+                              stdout=sp.PIPE, stdin=sp.DEVNULL).stdout
+            require(exported[:9] == b"R1WAL001" + bytes([int(worker)]), "wrong export")
+            (public / (label + ".wallet")).write_bytes(exported)
+        env["DREGG_WALLET_ROSTER"] = signer_env["DREGG_WALLET_ROSTER"] = str(public)
+
     def buy(label, code):
         path = base / (label + ".log")
         with path.open("xb") as log:
@@ -123,7 +140,7 @@ def run(base, mode):
             with pin.open("xb") as out, (base / (worker + ".log")).open("xb") as log:
                 signer = sp.Popen([env["PRIVATE_PURCHASE"], "signer", worker, base / worker,
                                    public / (worker + ".sock"), slots], stdin=sp.DEVNULL,
-                                  env=dict(THREADS, DREGG_COMPACT_ORDER="1"), stdout=out, stderr=log)
+                                  env=signer_env, stdout=out, stderr=log)
             signers.append(signer)
             ready(signer, pin, 89)
         answer, log = buy("pending", 75)
@@ -163,6 +180,20 @@ def run(base, mode):
     require(not answer and "awaiting operator payout" in log
             and not (order / "complete.json").exists(), "buyer did not stop before settlement")
     funded = history(ledger)
+    if wallets:
+        # A restart must pin the actual recipients as well as signing keys.
+        del env["DREGG_WALLET_ROSTER"]
+        answer, _ = buy("missing-roster", 1)
+        require(not answer and history(ledger) == funded, "wallet downgrade on retry")
+        env["DREGG_WALLET_ROSTER"] = str(public)
+        original = public / "43.wallet"
+        original.rename(base / "saved-wallet")
+        try:
+            shutil.copyfile(public / "alternate.wallet", original)
+            answer, _ = buy("changed-roster", 1)
+            require(not answer and history(ledger) == funded, "new payout wallet on retry")
+        finally:
+            (base / "saved-wallet").replace(original)
     pending_again, _ = buy("pending-again", 75)
     require(not pending_again and history(ledger) == funded, "pending retry moved funding")
     for name, _, _ in ROLES:
@@ -210,10 +241,12 @@ def run(base, mode):
         ready(host, state / "provider")
         shutil.copyfile(state / "provider", provider)
 
-        def collect(worker, leaf, tick, reject=False, interrupt=None):
+        def collect(worker, leaf, tick, reject=False, interrupt=None, key=None):
             before = history(ledger)
             root = base / worker
             participant = dict(THREADS, DREGG_LOCAL_WORKER=worker)
+            if wallets and key != "fixture":
+                participant["DREGG_OPERATOR_WALLET"] = str(base / ((key or worker) + "-wallet") / "prf")
             if interrupt == "intent":
                 participant["DREGG_CUT_PAYOUT_INTENT"] = "1"
             with (base / "payout.log").open("ab") as log:
@@ -243,6 +276,11 @@ def run(base, mode):
                 collect(worker, leaf, tick, reject=True)
             finally:
                 saved.rename(channel)
+            if wallets:
+                collect(worker, leaf, tick, reject=True, key="fixture")
+                collect(worker, leaf, tick, reject=True, key="45" if worker == "43" else "43")
+                if worker == "43":
+                    collect(worker, leaf, tick, reject=True, key="alternate")
             collect(worker, leaf, 2, reject=True)
             collect("45" if worker == "43" else "43", leaf, tick, reject=True)
         receipts = {}
@@ -326,7 +364,8 @@ def run(base, mode):
             require((order / name / "settled.pin").stat().st_size == 32, "missing buyer receipt")
     print(json.dumps(dict(case=mode, paid=[2 * t for _, _, t in jobs],
                           withdrawal_order=[int(job[0]) for job in receipts],
-                          buyer=132 if finish else 136, completed=finish)))
+                          buyer=132 if finish else 136, completed=finish,
+                          **({"independent_wallets": True} if wallets else {}))))
 
 
 if __name__ == "__main__":

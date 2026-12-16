@@ -1,7 +1,7 @@
 //! Compact settlement keeps the private ledger on its ordered host. The
 //! wallet checks note-tree effects. Only the host knows the SHA-256 digest
 //! of the complete successor, including private maps and spent sets.
-use super::super::{codec, escrow, tier};
+use super::super::{codec, tier};
 use super::{
     close, decode, descriptor, ensure, operator_claim, LocalMarket, Reply, Request, Result, Word,
     DOMAIN, LIMIT,
@@ -159,7 +159,7 @@ pub(super) fn collect(
             return Err("changed worker authority".into());
         }
         let opened = codec::parse(&claim)?;
-        let vault = WasmPool5Vault::open(escrow::worker_prf()?, None)?;
+        let vault = WasmPool5Vault::open(*paid.wallet()?, None)?;
         let delivery = Delivery {
             reserved: paid.reserved()?,
             stmt: &opened.stmt,

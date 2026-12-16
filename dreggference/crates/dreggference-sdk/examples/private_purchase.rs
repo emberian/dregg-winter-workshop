@@ -35,6 +35,9 @@ fn tier() -> SolanaSecurityTier {
     SolanaSecurityTier::Everyday80
 }
 fn root(n: u8) -> [u8; 32] {
+    if let Some(d) = escrow::operator_wallet::payee(n) {
+        return d.owner_root;
+    }
     DreggFiClientWallet::from_webauthn_prf([n; 32], None)
         .unwrap()
         .descriptor()
@@ -153,6 +156,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
         .ok_or("expected renew DIR, resident, full, cut, kill, suffix, audit DIR, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if matches!(arg.as_str(), "wallet-init" | "wallet-public") {
+        let args: Vec<_> = env::args_os().skip(2).collect();
+        let [id, dir] = args.as_slice() else {
+            return Err("expected wallet-init or wallet-public ID PRIVATE_DIR".into());
+        };
+        let id = id.to_str().ok_or("invalid id")?.parse()?;
+        return if arg == "wallet-init" {
+            escrow::operator_wallet::init(id, Path::new(dir))
+        } else {
+            escrow::operator_wallet::export(id, Path::new(dir))
+        };
+    }
+    escrow::operator_wallet::configure()?;
     if arg == "restore-summary" {
         return handoff::restore_summary();
     }
@@ -708,6 +724,7 @@ fn spawn_worker(
             .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
             .arg(dir.join(format!("port-{prior}")))
             .env_remove("DREGG_TENDER_DIR")
+            .env_remove("DREGG_WALLET_ROSTER")
             .env_remove("DPW_ORDER_PIN")
             .arg("--pool5-window")
             .arg(dir.join("credit"))

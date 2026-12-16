@@ -73,7 +73,7 @@ use dreggference_node::bonsai_engine::meter::ControllerHistory;
 mod codec;
 #[allow(dead_code)]
 #[path = "../../../dreggference-sdk/examples/funded_inference/escrow.rs"]
-mod escrow;
+pub(crate) mod escrow;
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 const QUOTE: [u8; 32] = [9; 32];

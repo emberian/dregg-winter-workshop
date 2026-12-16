@@ -128,6 +128,7 @@ enum Source {
     },
     Encrypted {
         _signer: std::fs::File,
+        wallet: Zeroizing<Word>,
         job: std::path::PathBuf,
         funding: Word,
         index: u32,
@@ -214,6 +215,13 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
 }
 
 impl Payment {
+    pub(super) fn wallet(&self) -> Result<Zeroizing<Word>> {
+        Ok(match &self.source {
+            Source::Encrypted { wallet, .. } => wallet.clone(),
+            Source::Registered { .. } => Zeroizing::new(escrow::worker_prf()?),
+        })
+    }
+
     fn settlement(&self, index: u32) -> Result<(Word, u64)> {
         let r = &self.request;
         let t = r.terms;
@@ -230,7 +238,7 @@ impl Payment {
         if index >= LEAF_LIMIT
             || r.plan.request.asset != QUOTE
             || t.expiry_slot != CLAIM_EXPIRY
-            || escrow::worker_root()? != t.payee_owner_root
+            || escrow::descriptor(*self.wallet()?)?.owner_root != t.payee_owner_root
         {
             return Err("wrong local worker or settlement channel".into());
         }
@@ -448,9 +456,14 @@ pub(super) fn prove_compact(
             root,
             path,
             buyer,
-            worker: escrow::worker_descriptor(terms.payee_owner_root)?,
+            worker: escrow::descriptor(*paid.wallet()?)?,
         };
-        let claim = opening.prove(terms, paid.frame.tick.into(), paid.frame.preimage)?;
+        let claim = opening.prove_with_wallet(
+            terms,
+            paid.frame.tick.into(),
+            paid.frame.preimage,
+            Some(&*paid.wallet()?),
+        )?;
         if claim.stmt.nf != nf || claim.stmt.pool_root != root || claim.stmt.pool_scope != scope {
             return Err("worker claim differs from funded channel".into());
         }

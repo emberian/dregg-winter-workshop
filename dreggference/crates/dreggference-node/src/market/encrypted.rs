@@ -169,6 +169,14 @@ impl Order {
         if !dir.is_absolute() {
             return Err("absolute signer directory required".into());
         }
+        if let Some(wallet) = crate::market::escrow::operator_wallet::configure()? {
+            return Ok(Some(dreggference_wire::receipt::sha256(&[
+                b"private-order/roster-with-wallet/v1",
+                &exact::<89>(&dir.join("43.pin"))?,
+                &exact::<89>(&dir.join("45.pin"))?,
+                &wallet,
+            ])));
+        }
         Ok(Some(dreggference_wire::receipt::sha256(&[
             b"private-order/roster/v1",
             &exact::<89>(&dir.join("43.pin"))?,
@@ -537,6 +545,11 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
         Ok(value) if value == "1" => true,
         _ => return Err("expected DREGG_COMPACT_ORDER=1 or 0".into()),
     };
+    if env::var_os("DREGG_OPERATOR_WALLET").is_some()
+        || (!compact && env::var_os("DREGG_WALLET_ROSTER").is_some())
+    {
+        return Err("the buyer accepts only public operator wallets in compact mode".into());
+    }
     if compact {
         match env::var("DREGG_AUCTION_TIER").as_deref() {
             Ok("Everyday80") | Err(env::VarError::NotPresent) => (),
