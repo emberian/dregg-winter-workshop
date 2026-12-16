@@ -31,6 +31,7 @@ def main():
     cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
     cli.add_argument("run", type=Path, help="original check-recursive-dag --bridge --seals 2 run directory")
     cli.add_argument("--fixtures", type=Path, help="export this verified profile for the SFT1 differential")
+    cli.add_argument("--project", action="store_true", help="prove the entire ThreeStage verifier and retain only the registered matrix query")
     cli.add_argument("--replace-opening", action="store_true", help="also prove and verify the ThreeStage opening inside Sheetpan")
     cli.add_argument("--negative", action="store_true", help="also issue complete descendants of three invalid joins")
     cli.add_argument("--reuse", type=Path, help="artifact directory from a previous run of this script")
@@ -38,8 +39,8 @@ def main():
     profiles.add_argument("--three-stage", action="store_true", help="use rate 1/16 with fewer authentication paths")
     profiles.add_argument("--rate16", action="store_true", help="use the smaller packet profile with twice the encoded domain")
     args = cli.parse_args()
-    if args.replace_opening and not args.three_stage:
-        cli.error("--replace-opening requires --three-stage")
+    if (args.project or args.replace_opening) and not args.three_stage:
+        cli.error("the projected and replaced opening routes require --three-stage")
     flags = ["--three-stage"] if args.three_stage else ["--rate16"] if args.rate16 else []
     binary = args.binary.resolve(strict=True)
     output = Path(tempfile.mkdtemp(prefix="sheetpan-folded-"))
@@ -83,6 +84,23 @@ def main():
         else:
             run(cold, "check-replacement", "request", "proof")
 
+    def project(source, original, request):
+        issuer = output / ("project-" + source)
+        cold = output / ("decision-" + source)
+        for folder in (issuer, cold):
+            folder.mkdir()
+            shutil.copyfile(request, folder / "request")
+        (issuer / "input").write_bytes(original)
+        # Give the issuer no original verifier verdict. Produce the entire
+        # candidate before consulting even the native differential.
+        run(issuer, "project", "request", "input", "candidate")
+        shutil.copyfile(issuer / "candidate", cold / "candidate")
+        if source == "fold":
+            run(cold, "check-projected", "request", "candidate")
+            run(issuer, "project-wiring", "request", "input")
+        else:
+            run(cold, "reject-projected", "request", "candidate", expect="Coprocessor(")
+
     def exercise(source, dest, last=None):
         print("case", source, "profile", flags[0] if flags else "standard", flush=True)
         issuer = output / ("issuer-" + source)
@@ -111,6 +129,12 @@ def main():
             run(issuer, "fold-join", "request", dest, "source")
         shutil.copyfile(issuer / dest, receiver / dest)
         account(receiver / dest)
+        if args.project:
+            original = (issuer / dest).read_bytes()
+            project(source, original, receiver / "request")
+            if source == "fold" and args.negative:
+                print("case altered SFR2 sibling", flush=True)
+                project("changed-sibling", changed_sibling(original, three_stage=True), receiver / "request")
         if source == "fold":
             run(receiver, "check-folded", "request", dest)
             if args.fixtures:

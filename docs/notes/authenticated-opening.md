@@ -2,6 +2,9 @@
 
 16 December 2026 · [Previous terminal](folded-successor.md) · [Queue](proof-queue.md) · [Cold replay](../../scripts/check-folded-join)
 
+[SFQ1 now compiles the ThreeStage prefix and opening together](projected-successor.md).
+The measurements below describe the earlier control.
+
 A prover with a two-key SFR2 payment receipt produced a **364,168-byte
 SFC1**. A fresh receiver with its own registered graph, endpoint request
 and keys accepted those bytes. It had no original receipt, coordinate

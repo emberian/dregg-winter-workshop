@@ -103,3 +103,67 @@ theorem slot_query (x y z : E) (hi : List E) (pair : Nat → E)
 
 #assert_std_axioms slot_query
 end PanZk.Zkvm.FoldedWeight
+
+namespace PanZk.Zkvm.FoldedWeight
+open PanZk.Zkvm.BinExtRecursion
+
+/-- One row of the word finals followed by the extension finals. The row
+    carries its group's challenge and its registered constant contribution. -/
+structure FinalRow where
+  a : E
+  b : E
+  c : E
+  gamma : E
+  constSum : E
+
+/-- Forward powers as used by `UnifiedStepCo::linear_query`. -/
+def forward (α p : E) : List E → E
+  | [] => 0
+  | v :: vs => p * v + forward α (p * α) vs
+
+/-- The circuit folds from the last FFT value towards the first term. -/
+def horner (α : E) : List E → E
+  | [] => 0
+  | v :: vs => v + α * horner α vs
+
+def FinalRow.native (r : FinalRow) : E :=
+  r.a + r.gamma * r.b + (r.gamma * r.gamma) * r.c + r.constSum
+
+def FinalRow.circuit (r : FinalRow) : E :=
+  r.a + r.gamma * (r.b + r.gamma * r.c)
+
+/-- The link consumes one power even though only the receiver computes
+    its contribution. The lookup and FFT terms consume another five
+    before the receiver's public transcript evaluation. -/
+private theorem split_tail (α p link t read ind cw coeffs tr : E) (rows : List FinalRow) :
+    forward α p (rows.map FinalRow.native ++ [link,t,read,ind,cw,coeffs,tr]) =
+      forward α p (rows.map FinalRow.constSum ++ [link,0,0,0,0,0,tr]) +
+      p * horner α (rows.map FinalRow.circuit ++ [0,t,read,ind,cw,coeffs]) := by
+  induction rows generalizing p with
+  | nil =>
+    simp only [List.map_nil, List.nil_append, forward, horner]
+    grind
+  | cons r rs ih =>
+    simp only [List.map_cons, List.cons_append, forward, horner]
+    rw [ih]
+    unfold FinalRow.native FinalRow.circuit
+    grind
+
+/-- SFQ1's target equals the original single-table target for any sequence
+    of finals. This includes the four prior claims, the exact link power
+    and the two public corrections, with no restriction on α. -/
+theorem projected_target (α v₀ v₁ v₂ v₃ link t read ind cw coeffs tr : E) (rows : List FinalRow) :
+    forward α 1 ([v₀,v₁,v₂,v₃] ++ rows.map FinalRow.native ++ [link,t,read,ind,cw,coeffs,tr]) =
+      horner α [v₀,v₁,v₂,v₃] +
+      (forward α (frob 2 α) (rows.map FinalRow.constSum ++ [link,0,0,0,0,0,tr]) +
+       frob 2 α * horner α (rows.map FinalRow.circuit ++ [0,t,read,ind,cw,coeffs])) := by
+  rw [← split_tail]
+  simp only [List.cons_append, List.nil_append, forward, horner]
+  have scale : (1 * α * α * α * α) = frob 2 α := by
+    rw [frob_eq_pow_binExt320]
+    grind
+  rw [scale]
+  grind
+
+#assert_std_axioms projected_target
+end PanZk.Zkvm.FoldedWeight

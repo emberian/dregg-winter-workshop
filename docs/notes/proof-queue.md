@@ -11,12 +11,15 @@ the child is never a premise.
 
 ## Current boundary
 
-A [segmented journal](folded-successor.md) now consumes a two-segment
-suffix from its current pin. The [authenticated opening](authenticated-opening.md)
-consumes the ThreeStage transcript, 87 ordered draws, three trees, all
-folds and the terminal codeword in one proof. Its 181 input words are
-now the target outputs for the prefix compiler. The SFC1 comparison
-reader still derives those words natively.
+The [projected successor](projected-successor.md) now proves the whole
+ThreeStage SFR2 verifier with only its registered public query outside
+the circuit. A Lair can opt into that statement at enrollment. SFQ1
+uses a different output language and cannot consume itself. A parent
+must also bind the child query response without accumulating a list
+of unchecked or individually replayed evaluations.
+
+The [authenticated opening](authenticated-opening.md) and the original
+[segmented journal](folded-successor.md) remain separate controls.
 
 [SFR2](folded-join.md) has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
@@ -44,8 +47,8 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Compile the ThreeStage SFR2 prefix on the [SFA1 boundary](authenticated-opening.md). | Replace the native 84,264-byte prefix reduction. Bind the 25 aligned state words, six root words and 150 words of evaluation to SFA1 directly. Reuse the 8,192-instance table if capacity permits. | Alter a reduction, root or query coordinate and regenerate downstream messages. |
-| 1b | Compile the weight of the actual 29-variable table, with 142 dynamic words and one Keccak argument. | Apply the [five-limb contraction](../../panzk/lean/PanZk/Zkvm/FoldedWeight.lean) to the 164,372 aligned operands. Measure committed wiring versus per-edge expansion. Account for 851 irregular singleton pairs and the remaining strided rules. | Substitute a same-shape graph with one changed pin or source mapping. |
+| 1a | Compile the SFQ1 output verifier. | Use the live 27-variable [6,3,3] receipt, tuple lookup, five-layer FFT, and the registered child projection. Measure repeated-key shape and memory over two iterations. | Change the bound query coordinates, FFT order or lookup tuple at the same opening point. |
+| 1b | Fold the outstanding public queries. | Bind two independently issued 207-coordinate requests to their own registered tables and reduce the receiver obligation without a growing log. Compare against the existing direct evaluator. | Switch the requested matrix, omit a repeated dependency, or substitute a response while keeping the right final tip. |
 | 1c | Build the two-input transition and close its successor registration. | The verifier can consume either valid previous join under the named application policy, validate the ordered dependency and reissue in the same admitted family. Report the full cost of any alternating key. | Mix valid proofs from unrelated origins and retain the claimed final endpoint. |
 | 1d | Exercise [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | A fresh prover with only two prior joins and a receiver request issues the next proof. A cold receiver checks with only the descendant. Repeat with a diamond and repeated ancestor. | A complete descendant of an invalid join fails even after its issuer leaves. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |
@@ -53,7 +56,7 @@ result should be useful. Coordinate shared edits on the board first.
 | 2c | Price [Lean floor witnesses](lean-judgments.md) in the consuming prover. | Compare the original and compact exports under identical approved goals and privacy envelopes. Report cold verification, proof size and RSS separately for direct Slab and SemVM. | An upgrade for the wrong code, weak policy or invalid intermediate conversion fails. |
 
 Work 1a and 1b can proceed in parallel against the same verified
-SFR2 wire example. Agree on a single layout
+SFQ1 wire example. Agree on a single layout
 before paying for another full registration. Work 2a–c can proceed
 without changing the recursive proof format.
 

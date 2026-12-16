@@ -61,7 +61,7 @@ pub(super) fn build(
         words[row + TOP] = 1 << 63;
         words[row + ZERO] = 0;
     }
-    let mut first = super::TREE_BASE;
+    let mut first = super::tree_base(spec);
     for (stage, width) in WIDTHS.into_iter().enumerate() {
         let blocks = width.div_ceil(RATE);
         let last = first + (blocks - 1) * DRAWS;

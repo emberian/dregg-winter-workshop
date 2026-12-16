@@ -221,6 +221,73 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "project" | "project-wiring" | "check-projected" | "reject-projected" => {
+            let start = Instant::now();
+            let key = graph.register_projected().unwrap();
+            let setup = start.elapsed();
+            let start = Instant::now();
+            let bytes = fs::read(dest).unwrap();
+            match action {
+                "project-wiring" => println!("{}", key.check_wiring(expected, &bytes).unwrap()),
+                "project" => {
+                    let issued = key.prove(expected, &bytes, [79; 32]).unwrap();
+                    println!(
+                        "SFQ1 {} bytes from {} query={} setup={setup:?} issue={:?}",
+                        issued.len(),
+                        bytes.len(),
+                        key.query_bytes(),
+                        start.elapsed()
+                    );
+                    fs::write(&args[4], issued).unwrap();
+                }
+                "check-projected" => {
+                    key.verify(expected, &bytes).unwrap();
+                    println!(
+                        "SFQ1 verified {} bytes query={} setup={setup:?} decision={:?}",
+                        bytes.len(),
+                        key.query_bytes(),
+                        start.elapsed()
+                    );
+                    let mut wrong = expected;
+                    wrong[0] ^= 1;
+                    assert!(key.verify(wrong, &bytes).is_err());
+                    let q = 8 + (nodes.len() - 1) * 32;
+                    for at in [
+                        0,
+                        8,
+                        q,
+                        q + key.query_bytes() - 1,
+                        q + key.query_bytes(),
+                        bytes.len() - 1,
+                    ] {
+                        let mut bad = bytes.clone();
+                        bad[at] ^= 1;
+                        assert!(key.verify(expected, &bad).is_err());
+                    }
+                    assert!(key.verify(expected, &bytes[..bytes.len() - 1]).is_err());
+                    let mut extra = bytes.clone();
+                    extra.push(0);
+                    assert!(key.verify(expected, &extra).is_err());
+                    let other = plan(false, true, &[single.relation(), single.relation()], nodes)
+                        .unwrap()
+                        .with_fold_profile(profile);
+                    assert!(
+                        other
+                            .register_projected()
+                            .unwrap()
+                            .verify(expected, &bytes)
+                            .is_err()
+                    );
+                    assert!(graph.verify_folded(expected, &bytes).is_err());
+                    println!("wrong key, tip, seams, challenge, tag and framing refused");
+                }
+                _ => {
+                    let err = key.verify(expected, &bytes).unwrap_err();
+                    assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
+                    println!("refused {err:?}");
+                }
+            }
+        }
         "replace-opening" => {
             let original = fs::read(&args[4]).unwrap();
             let start = Instant::now();

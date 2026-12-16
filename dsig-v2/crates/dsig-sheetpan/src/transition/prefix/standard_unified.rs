@@ -1,0 +1,447 @@
+//! Transcript and chained sumchecks of the one-table SFR2 unified argument.
+//! The caller links the four prior claims, binds the initial and final
+//! evaluations and supplies the outer, lookup and FFT terminal equations.
+use crate::bshout::BinExtShoutProof;
+use crate::fft_gkr::{Radix4FftGkrProof, Radix4FftLayerProof};
+use crate::gadgets::{
+    SumcheckHighDegLayout, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_rows,
+    emit_sumcheck_deg4_monomial_rows, fill_sumcheck_deg2, fill_sumcheck_deg3,
+    fill_sumcheck_deg4_monomial,
+};
+use crate::structured::{RowBinExtLin as L, RowBinExtRegion as Region, RowBinExtTerm as T};
+use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
+use crate::unified::{UnifiedStepProof, UnifiedStepSpec};
+use dsig_binfield::{BinExt as E, GF2_64};
+use dsig_slab::{Claim, Layout, SegId};
+
+pub const SEGMENT_VARS: usize = 22;
+pub const PRIOR_WORD: usize = 0;
+pub const PIN_WORD: usize = 128 * 8;
+const DIM: usize = 29;
+const PRODUCT: SumcheckHighDegLayout = SumcheckHighDegLayout {
+    base_lane: 64,
+    count: 10,
+    deg: 8,
+};
+const OUTER: usize = 256;
+const K: usize = 288;
+const OH: usize = 304;
+const FFT: usize = 320;
+const SCRATCH: usize = 384;
+pub(super) const INNER: usize = 448;
+const FREE: usize = 480 * 8;
+
+/// Segment-relative BinExt slot numbers, with eight u64 words per slot.
+#[derive(Default)]
+pub struct Slots {
+    pub alpha_outer: usize,
+    pub outer_final: usize,
+    pub bs_read: usize,
+    pub bs_k_final: usize,
+    pub bs_t_val: usize,
+    pub bs_e_val: usize,
+    pub bs_prod_final: usize,
+    pub bs_beta: usize,
+    pub bs_oh_final: usize,
+    pub bs_gamma_ind: usize,
+    pub fft_cw_val: usize,
+    pub fft_coeffs_val: usize,
+    pub alpha_in: usize,
+    pub gamma_w: usize,
+    pub gamma_be: usize,
+    pub beta_t: usize,
+    pub beta_f: usize,
+    pub tr_zeta: usize,
+    pub tr_eta: usize,
+    pub sq_zeta: usize,
+    pub inner_init: usize,
+    pub inner_final: usize,
+    pub table_val: usize,
+    pub tau_outer: Vec<usize>,
+    pub r_outer: Vec<usize>,
+    pub bs_tau_i: Vec<usize>,
+    pub bs_r_k: Vec<usize>,
+    pub bs_r_i: Vec<usize>,
+    pub bs_tau_m: Vec<usize>,
+    pub bs_tau_i2: Vec<usize>,
+    pub bs_zp: Vec<usize>,
+    pub fft_r0: Vec<usize>,
+    pub fft_initial: Vec<usize>,
+    pub fft_final: Vec<usize>,
+    pub tail_bit: Vec<usize>,
+    pub tail_slot: Vec<usize>,
+    pub tail_lane: Vec<usize>,
+    pub tau_b: Vec<usize>,
+    pub tau_r: Vec<usize>,
+    pub tau_l: Vec<usize>,
+    pub tau_p: Vec<usize>,
+    pub rho: Vec<usize>,
+    pub bs_prod_finals: [usize; 7],
+    pub bs_oh_finals: [usize; 6],
+    pub fft_rho: Vec<Vec<usize>>,
+    pub fft_finals: Vec<[usize; 4]>,
+    pub fft_betas: Vec<[usize; 2]>,
+    pub word_finals: Vec<[usize; 3]>,
+    pub be_finals: Vec<[usize; 3]>,
+}
+pub struct Ports {
+    pub slots: Slots,
+    pub point: Vec<E>,
+    pub value: E,
+    pub point_word: usize,
+    pub value_word: usize,
+}
+
+pub fn dummy(child_spec: &UnifiedStepSpec) -> UnifiedStepProof {
+    let z = E::ZERO;
+    UnifiedStepProof {
+        outer: vec![vec![z; 3]; child_spec.max_outer_vars()],
+        word_finals: vec![[z; 3]; child_spec.word_regions.len()],
+        be_finals: vec![[z; 3]; child_spec.binext_regions.len()],
+        bshout: Some(BinExtShoutProof {
+            read: z,
+            k_rounds: vec![[z; 2]; 14],
+            t_val: z,
+            e_val: z,
+            prod_rounds: vec![vec![z; 8]; 10],
+            prod_finals: vec![z; 7],
+            oh_rounds: vec![vec![z; 3]; 13],
+            oh_finals: [z; 6],
+        }),
+        ring_frob: None,
+        fft_gkr: Some(Radix4FftGkrProof {
+            cw_val: z,
+            layers: (0..6)
+                .map(|i| Radix4FftLayerProof {
+                    rounds: vec![[z; 4]; 13 - 2 * i],
+                    finals: [z; 4],
+                })
+                .collect(),
+        }),
+        inner: vec![[z; 2]; DIM],
+        table_val: z,
+    }
+}
+
+struct Writer<'a> {
+    seg: SegId,
+    rec: &'a mut TranscriptRecorder,
+    dst: &'a mut Vec<SqueezeDstSpan>,
+    words: &'a mut [u64],
+    next: usize,
+}
+impl Writer<'_> {
+    fn put(&mut self, slot: usize, v: E) {
+        Region::write_slot(self.words, 0, slot, 0, v)
+    }
+    fn value(&self, slot: usize) -> E {
+        Region::read_slot(self.words, 0, slot, 0)
+    }
+    fn values(&self, slots: &[usize]) -> Vec<E> {
+        slots.iter().map(|&s| self.value(s)).collect()
+    }
+    fn absorb(&mut self, slot: usize, msg: &[E]) {
+        for (j, &v) in msg.iter().enumerate() {
+            self.put(slot + j, v);
+        }
+        self.rec.absorb_witness_exts(self.seg, slot * 8, msg);
+    }
+    fn message<const N: usize>(&mut self, msg: &[E; N]) -> [usize; N] {
+        let start = self.next;
+        self.next += N;
+        self.absorb(start, msg);
+        std::array::from_fn(|i| start + i)
+    }
+    fn draw(&mut self, slot: usize) -> usize {
+        self.dst.push(SqueezeDstSpan {
+            sqz_word_offset: self.rec.squeezed_words(),
+            sqz_word_stride: 0,
+            seg: self.seg,
+            base_word: slot * 8,
+            stride_words: 0,
+            count: 1,
+            elem_words: 5,
+        });
+        let value = self.rec.challenge_ext().0;
+        self.put(slot, value);
+        slot
+    }
+    fn scalar(&mut self) -> usize {
+        let slot = self.next;
+        self.next += 1;
+        self.draw(slot)
+    }
+    fn draws(&mut self, count: usize) -> Vec<usize> {
+        (0..count).map(|_| self.scalar()).collect()
+    }
+    fn rounds<M: AsRef<[E]>>(&mut self, start: usize, msgs: &[M]) -> Vec<usize> {
+        msgs.iter()
+            .enumerate()
+            .map(|(i, msg)| {
+                let loc = (start + i) * 8 + 1;
+                self.absorb(loc, msg.as_ref());
+                self.draw(loc + msg.as_ref().len())
+            })
+            .collect()
+    }
+}
+
+fn segment<'a>(layout: &Layout, seg: SegId, words: &'a mut [u64]) -> Result<&'a mut [u64], String> {
+    if words.len() != layout.words()
+        || layout
+            .segments()
+            .get(seg.0)
+            .is_none_or(|s| s.vars != SEGMENT_VARS)
+    {
+        return Err("bad unified arena".into());
+    }
+    Ok(&mut words[layout.word_range(seg)])
+}
+
+/// Supply the initial target from the outer arithmetic. This only fills
+/// witness cells. The target and terminal product must be linked independently.
+pub fn fill_inner(
+    layout: &Layout,
+    main: SegId,
+    proof: &UnifiedStepProof,
+    target: E,
+    words: &mut [u64],
+) -> Result<E, String> {
+    if proof.inner.len() != DIM {
+        return Err("wrong inner rounds".into());
+    }
+    let w = segment(layout, main, words)?;
+    let rho: [E; DIM] = std::array::from_fn(|i| Region::read_slot(w, 3, INNER + i, 3));
+    Ok(fill_sumcheck_deg2(w, INNER, target, &proof.inner, &rho))
+}
+
+/// Caller supplies the Slab run counter. The prior claims must already be
+/// constrained against their source reductions in the four PRIOR_WORD lanes.
+#[allow(clippy::too_many_arguments)]
+pub fn record(
+    layout: &Layout,
+    main: SegId,
+    child_spec: &UnifiedStepSpec,
+    pins: &[u64],
+    prior: &[Claim],
+    proof: &UnifiedStepProof,
+    rec: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<Ports, String> {
+    let w = segment(layout, main, words)?;
+    let bs = proof.bshout.as_ref().ok_or("SFR2 missing bshout")?;
+    let fft = proof.fft_gkr.as_ref().ok_or("SFR2 missing fft")?;
+    let b = child_spec
+        .bshout
+        .as_ref()
+        .ok_or("SFR2 missing bshout spec")?;
+    let f = child_spec.fft_gkr.as_ref().ok_or("SFR2 missing fft spec")?;
+    let n = child_spec.max_outer_vars();
+    let valid = |r: &[Vec<E>], n, d| r.len() == n && r.iter().all(|v| v.len() == d);
+    if child_spec.ring_frob.is_some()
+        || proof.ring_frob.is_some()
+        || pins.len() != child_spec.dynamic_positions.len()
+        || PIN_WORD / 8 + pins.len() > PRODUCT.base_lane * 8
+        || prior.len() != 4
+        || prior.iter().any(|x| x.0.len() != DIM)
+        || child_spec.word_regions.is_empty()
+        || child_spec.binext_regions.is_empty()
+        || proof.word_finals.len() != child_spec.word_regions.len()
+        || proof.be_finals.len() != child_spec.binext_regions.len()
+        || proof.word_finals.len() + proof.be_finals.len() > 128
+        || n == 0
+        || n >= K - OUTER
+        || !valid(&proof.outer, n, 3)
+        || b.log_k != 14
+        || b.log_n != 10
+        || bs.k_rounds.len() != 14
+        || !valid(&bs.prod_rounds, 10, 8)
+        || bs.prod_finals.len() != 7
+        || !valid(&bs.oh_rounds, 13, 3)
+        || f.num_layers() != 6
+        || f.d_final() != 15
+        || fft.layers.len() != 6
+        || fft
+            .layers
+            .iter()
+            .enumerate()
+            .any(|(i, l)| l.rounds.len() != 13 - 2 * i)
+        || proof.inner.len() != DIM
+        || child_spec.transcript.is_none()
+        || child_spec.squeeze.is_none()
+    {
+        return Err("SFR2 unified shape".into());
+    }
+
+    // Eight slots per lane; all extension values carry their canonical
+    // three-word tails, including scratch used by the final checks.
+    let mut reg = Region::new(main, SEGMENT_VARS - 12, 3);
+    let digest = child_spec.spec_digest();
+    rec.absorb_const_app_digest(&digest);
+    rec.absorb_const_app_digest(&digest);
+    for (i, &pin) in pins.iter().enumerate() {
+        let at = PIN_WORD + 8 * i;
+        Region::write_slot(w, 0, at / 8, 0, E::from_gf64(GF2_64(pin)));
+        spec.dynamic_positions
+            .push(layout.word_range(main).start + at);
+        rec.absorb_witness_words(main, at, &[pin]);
+    }
+    for j in 0..pins.len().min(8) {
+        reg.push_lin(
+            PIN_WORD / 64,
+            (pins.len() - j).div_ceil(8),
+            L::same(j as u32).with_term(T::same_gf64(j as u32, 0)),
+        );
+    }
+    rec.absorb_const_count(prior.len());
+    let mut wr = Writer {
+        seg: main,
+        rec,
+        dst,
+        words: w,
+        next: FREE,
+    };
+    for (i, (z, v)) in prior.iter().enumerate() {
+        let start = (PRIOR_WORD + 256 * i) / 8;
+        wr.absorb(start, z);
+        wr.absorb(start + DIM, &[*v]);
+    }
+    let mut s = Slots::default();
+    s.tau_outer = wr.draws(n);
+    s.alpha_outer = wr.scalar();
+    s.r_outer = wr.rounds(OUTER, &proof.outer);
+    s.outer_final = (OUTER + n) * 8;
+    reg.push_lin(OUTER, 1, L::same(0));
+    emit_sumcheck_deg3_rows(&mut reg, OUTER, n);
+    let r = wr.values(&s.r_outer);
+    fill_sumcheck_deg3(wr.words, OUTER, E::ZERO, &proof.outer, &r);
+    s.word_finals = proof
+        .word_finals
+        .iter()
+        .map(|row| wr.message(row))
+        .collect();
+    s.be_finals = proof.be_finals.iter().map(|row| wr.message(row)).collect();
+
+    // Read, product and one-hot chains.
+    s.bs_tau_i = wr.draws(b.log_n);
+    s.bs_read = wr.message(&[bs.read])[0];
+    s.bs_r_k = wr.rounds(K, &bs.k_rounds);
+    s.bs_k_final = (K + b.log_k) * 8;
+    let equal = |reg: &mut Region, lane, slot: usize| {
+        reg.push_lin(
+            lane,
+            1,
+            L::same(0).with_term(T::fixed((slot % 8) as u32, 0, (slot / 8) as u32)),
+        )
+    };
+    equal(&mut reg, K, s.bs_read);
+    emit_sumcheck_deg2_rows(&mut reg, K, b.log_k);
+    let r = wr.values(&s.bs_r_k);
+    fill_sumcheck_deg2(wr.words, K, bs.read, &bs.k_rounds, &r);
+    [s.bs_t_val, s.bs_e_val] = wr.message(&[bs.t_val, bs.e_val]);
+    for (i, row) in bs.prod_rounds.iter().enumerate() {
+        let lane = PRODUCT.base_lane + i;
+        wr.absorb(8 * lane + 2, &row[..6]);
+        wr.absorb(8 * (lane + SumcheckHighDegLayout::STRIDE), &row[6..]);
+        s.bs_r_i.push(wr.draw(8 * lane + 1));
+    }
+    equal(&mut reg, PRODUCT.base_lane, s.bs_e_val);
+    PRODUCT.emit_rows(&mut reg);
+    let r = wr.values(&s.bs_r_i);
+    PRODUCT.fill(wr.words, bs.e_val, &bs.prod_rounds, &r);
+    s.bs_prod_final = (PRODUCT.base_lane + PRODUCT.count) * 8;
+    s.bs_prod_finals = wr.message(bs.prod_finals.as_slice().try_into().unwrap());
+    s.bs_tau_m = wr.draws(b.digit_vars());
+    s.bs_tau_i2 = wr.draws(b.log_n);
+    s.bs_beta = wr.scalar();
+    s.bs_zp = wr.rounds(OH, &bs.oh_rounds);
+    s.bs_oh_final = (OH + bs.oh_rounds.len()) * 8;
+    reg.push_lin(OH, 1, L::same(0));
+    emit_sumcheck_deg3_rows(&mut reg, OH, bs.oh_rounds.len());
+    let r = wr.values(&s.bs_zp);
+    fill_sumcheck_deg3(wr.words, OH, E::ZERO, &bs.oh_rounds, &r);
+    s.bs_oh_finals = wr.message(&bs.oh_finals);
+    s.bs_gamma_ind = wr.scalar();
+
+    s.fft_r0 = wr.draws(f.d_final());
+    s.fft_cw_val = wr.message(&[fft.cw_val])[0];
+    let mut v = fft.cw_val;
+    let mut start = FFT;
+    for layer in &fft.layers {
+        let count = layer.rounds.len();
+        let scratch = SCRATCH + start - FFT;
+        s.fft_initial.push(start * 8);
+        s.fft_final.push((start + count) * 8);
+        let slots = wr.rounds(start, &layer.rounds);
+        let r = wr.values(&slots);
+        s.fft_rho.push(slots);
+        emit_sumcheck_deg4_monomial_rows(&mut reg, start, count, scratch);
+        fill_sumcheck_deg4_monomial(wr.words, start, scratch, v, &layer.rounds, &r);
+        s.fft_finals.push(wr.message(&layer.finals));
+        let betas = [wr.scalar(), wr.scalar()];
+        let [x, y] = betas.map(|i| wr.value(i));
+        s.fft_betas.push(betas);
+        let [a, b, c, d] = layer.finals;
+        let lo = a ^ x * (a ^ b);
+        let hi = c ^ x * (c ^ d);
+        v = lo ^ y * (lo ^ hi);
+        start += count + 1;
+    }
+    s.fft_coeffs_val = wr.next;
+    wr.put(wr.next, v);
+    wr.next += 1;
+
+    let (tr, tl, tp) = child_spec.link_dims();
+    s.alpha_in = wr.scalar();
+    s.gamma_w = wr.scalar();
+    s.gamma_be = wr.scalar();
+    s.tail_bit = wr.draws(9);
+    s.tail_slot = wr.draws(
+        child_spec
+            .binext_regions
+            .iter()
+            .map(|r| r.slot_vars)
+            .max()
+            .unwrap(),
+    );
+    s.tail_lane = wr.draws(
+        child_spec
+            .binext_regions
+            .iter()
+            .map(|r| r.lane_vars)
+            .max()
+            .unwrap(),
+    );
+    s.tau_b = wr.draws(6);
+    s.tau_r = wr.draws(tr);
+    s.tau_l = wr.draws(tl);
+    s.tau_p = wr.draws(tp);
+    s.beta_t = wr.scalar();
+    s.beta_f = wr.scalar();
+    s.tr_zeta = wr.scalar();
+    s.tr_eta = wr.scalar();
+    s.sq_zeta = wr.scalar();
+
+    s.inner_init = 8 * INNER;
+    s.inner_final = 8 * (INNER + DIM);
+    s.rho = wr.rounds(INNER, &proof.inner);
+    let point = wr.values(&s.rho);
+    s.table_val = wr.message(&[proof.table_val])[0];
+    if wr.next > 6000 {
+        return Err("SFR2 unified slots overflow".into());
+    }
+    emit_sumcheck_deg2_rows(&mut reg, INNER, DIM);
+    // The caller replaces this zero by the independently assembled target.
+    // Challenges, messages and verification equations do not depend on it.
+    fill_sumcheck_deg2(wr.words, INNER, E::ZERO, &proof.inner, &point);
+    spec.binext_regions.push(reg);
+    Ok(Ports {
+        point,
+        value: proof.table_val,
+        point_word: s.rho[0] * 8,
+        value_word: s.table_val * 8,
+        slots: s,
+    })
+}

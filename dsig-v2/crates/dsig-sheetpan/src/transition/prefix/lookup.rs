@@ -91,10 +91,62 @@ pub enum WireWord {
     Witness(usize),
 }
 
+// Reserve the packed layout for both forms. Only live slots enter the transcript.
+#[derive(Clone, Copy)]
+pub(super) enum Form {
+    Packed,
+    Single { arena: SegId, queries: SegId },
+}
+impl Form {
+    // Address, row, digit, linear and one-hot dimensions.
+    fn shape(self) -> (usize, usize, usize, usize, usize) {
+        let (k, n) = match self {
+            Self::Packed => (K, N),
+            Self::Single { .. } => (18, 10),
+        };
+        (k, n, k / 2, 7 + n, DV + n)
+    }
+}
+
+pub(super) struct Lookup {
+    pub seg: SegId,
+    pub form: Form,
+}
 impl PackedLookup {
+    fn core(&self) -> Lookup {
+        Lookup {
+            seg: self.seg,
+            form: Form::Packed,
+        }
+    }
+    pub fn proof_words(&self) -> Vec<WireWord> {
+        self.core().proof_words()
+    }
+    pub fn challenge_slots(&self) -> Vec<usize> {
+        self.core().challenge_slots()
+    }
+    pub fn boundary_slots(&self) -> [(Vec<usize>, usize); 2] {
+        self.core().boundary_slots()
+    }
+    pub fn regions(&self) -> Vec<Region> {
+        self.core().regions()
+    }
+    pub fn record(
+        &self,
+        rec: &mut TranscriptRecorder,
+        dst: &mut Vec<SqueezeDstSpan>,
+        proof: &SelfShoutProof,
+        words: &mut [u64],
+    ) -> Result<(), &'static str> {
+        self.core().record(rec, dst, proof, words)
+    }
+}
+
+impl Lookup {
     /// Every word of SelfShoutProof::to_bytes in order. Counts and flags
     /// are wire framing only and do not enter the absorb stream.
     pub fn proof_words(&self) -> Vec<WireWord> {
+        let (k, n, d, q, oh) = self.form.shape();
         fn fields(out: &mut Vec<WireWord>, base: usize, n: usize) {
             for i in base..base + n {
                 out.extend((0..5).map(|j| WireWord::Witness(i * 8 + j)));
@@ -108,50 +160,56 @@ impl PackedLookup {
         }
         let mut out = vec![];
         fields(&mut out, READ, 1);
-        rounds(&mut out, K, 2, |i| r_k(i) - 2);
+        rounds(&mut out, k, 2, |i| r_k(i) - 2);
         fields(&mut out, TABLE, 2);
-        rounds(&mut out, N, D + 1, |i| r_i(i) + 1);
-        out.push(WireWord::Fixed(D as u64));
-        fields(&mut out, DIGITS, D);
+        rounds(&mut out, n, d + 1, |i| r_i(i) + 1);
+        out.push(WireWord::Fixed(d as u64));
+        fields(&mut out, DIGITS, d);
         out.push(WireWord::Fixed(1));
-        rounds(&mut out, OH, 3, |i| z(i) - 3);
+        rounds(&mut out, oh, 3, |i| z(i) - 3);
         fields(&mut out, FINALS, 6);
-        rounds(&mut out, Q, 2, |i| rho(i) - 2);
+        rounds(&mut out, q, 2, |i| rho(i) - 2);
         fields(&mut out, VALUE, 1);
         out
     }
 
     /// Segment-relative extension slots in squeeze order.
     pub fn challenge_slots(&self) -> Vec<usize> {
-        (TAU_J..READ)
-            .chain((0..K).map(r_k))
-            .chain((0..N).map(r_i))
-            .chain(TAU_M..=BETA)
-            .chain((0..OH).map(z))
+        let (k, n, _, q, oh) = self.form.shape();
+        (TAU_J..TAU_I + n)
+            .chain((0..k).map(r_k))
+            .chain((0..n).map(r_i))
+            .chain(TAU_M..TAU_I2 + n)
+            .chain([BETA])
+            .chain((0..oh).map(z))
             .chain([GAMMA])
-            .chain((0..Q).map(rho))
+            .chain((0..q).map(rho))
             .collect()
     }
 }
 
-impl PackedLookup {
+impl Lookup {
     /// Segment-relative extension slots (eight words each), ordered
     /// arena then queries. Split off each last coordinate (view), lift
     /// through the corresponding child segment, then append the view.
     pub fn boundary_slots(&self) -> [(Vec<usize>, usize); 2] {
-        let arena = (TAU_J..TAU_I).chain((0..K - 1).map(r_k)).collect();
-        [(arena, TABLE), ((0..Q).map(rho).collect(), VALUE)]
+        let (k, _, _, q, _) = self.form.shape();
+        // The packed arena repeats its lower half. Only it drops one bit.
+        let bits = k - usize::from(matches!(self.form, Form::Packed));
+        let arena = (TAU_J..TAU_I).chain((0..bits).map(r_k)).collect();
+        [(arena, TABLE), ((0..q).map(rho).collect(), VALUE)]
     }
 
     pub fn regions(&self) -> Vec<Region> {
+        let (k, _, _, q, oh) = self.form.shape();
         let mut chains = Region::new(self.seg, 8, 3);
-        emit_sumcheck_deg2_lagrange_rows(&mut chains, ADDRESS, K);
-        emit_sumcheck_deg3_rows(&mut chains, HOT, OH);
-        emit_sumcheck_deg2_lagrange_rows(&mut chains, LINEAR, Q);
+        emit_sumcheck_deg2_lagrange_rows(&mut chains, ADDRESS, k);
+        emit_sumcheck_deg3_rows(&mut chains, HOT, oh);
+        emit_sumcheck_deg2_lagrange_rows(&mut chains, LINEAR, q);
         let mut other = Region::new(self.seg, 5, 6);
         other.tail_lane_end = 0; // The chain region checks all slot tails.
-        product_chain(&mut other);
-        endpoints(&mut other);
+        product_chain(&mut other, self.form);
+        endpoints(&mut other, self.form);
         vec![chains, other]
     }
 
@@ -165,21 +223,22 @@ impl PackedLookup {
         proof: &SelfShoutProof,
         words: &mut [u64],
     ) -> Result<(), &'static str> {
+        let (k, n, d, q, oh) = self.form.shape();
         let Some((hot, finals)) = &proof.one_hot else {
-            return Err("missing packed one-hot check");
+            return Err("missing one-hot check");
         };
         if words.len() != 1 << (SEGMENT_VARS - 6)
-            || proof.prod_finals.len() != D
+            || proof.prod_finals.len() != d
             || [
-                (&proof.k_rounds, K, 2),
-                (&proof.prod_rounds, N, D + 1),
-                (hot, OH, 3),
-                (&proof.lin_rounds, Q, 2),
+                (&proof.k_rounds, k, 2),
+                (&proof.prod_rounds, n, d + 1),
+                (hot, oh, 3),
+                (&proof.lin_rounds, q, 2),
             ]
             .iter()
             .any(|(rs, n, d)| rs.len() != *n || rs.iter().any(|r| r.len() != *d))
         {
-            return Err("packed SelfShout shape");
+            return Err("SelfShout shape");
         }
         words.fill(0);
         let mut tape = Tape {
@@ -188,10 +247,13 @@ impl PackedLookup {
             dst,
             w: words,
         };
-        tape.rec.absorb_const_small(&[4, K as u8, N as u8, 6]);
-        // Packed virtual layout registers the arena first, then queries.
-        tape.rec.absorb_const_words(&[0, 1]);
-        for i in TAU_J..READ {
+        tape.rec.absorb_const_small(&[4, k as u8, n as u8, 6]);
+        let ids = match self.form {
+            Form::Packed => [0, 1],
+            Form::Single { arena, queries } => [arena.0 as u64, queries.0 as u64],
+        };
+        tape.rec.absorb_const_words(&ids);
+        for i in TAU_J..TAU_I + n {
             tape.draw(i);
         }
         tape.send(READ, &[proof.read]);
@@ -202,7 +264,7 @@ impl PackedLookup {
             tape.draw(r_i(i));
         }
         tape.send(DIGITS, &proof.prod_finals);
-        for i in TAU_M..=BETA {
+        for i in (TAU_M..TAU_I2 + n).chain([BETA]) {
             tape.draw(i);
         }
         let zp = tape.rounds(hot, z);
@@ -217,12 +279,12 @@ impl PackedLookup {
         // The product round SIMD rows have a loop-carried claim.
         // All other assignments have one lane; checks have C = 0.
         let mut reg = Region::new(self.seg, 5, 6);
-        product_chain(&mut reg);
-        for lane in PROD..PROD + N {
+        product_chain(&mut reg, self.form);
+        for lane in PROD..PROD + n {
             execute(&reg, words, lane);
         }
         reg.rows.clear();
-        endpoints(&mut reg);
+        endpoints(&mut reg, self.form);
         execute(&reg, words, 0);
         let target = read(words, LINEAR * 8);
         fill_sumcheck_deg2_lagrange(words, LINEAR, target, &proof.lin_rounds, &rq);
@@ -288,17 +350,23 @@ fn execute(reg: &Region, w: &mut [u64], lane: usize) {
 // polynomial q_x(r)=(r+x)(r+x+1) depends only on r^2+r. At x and
 // x+1 all other pairs' q values are equal and nonzero. Only these fixed
 // field constants need inverses, even when r is a node.
-fn product_chain(r: &mut Region) {
-    let mut next = 2 + D + 1;
+fn product_chain(r: &mut Region, form: Form) {
+    let (_, n, d, _, _) = form.shape();
+    let mut next = 2 + d + 1;
     let mut mul = |a: L, b: L| {
         let result = L::same(next as u32);
-        r.push_mul(PROD, N, a, b, result.clone());
+        r.push_mul(PROD, n, a, b, result.clone());
         next += 1;
         result
     };
     let x: [E; 6] = core::array::from_fn(|i| E::domain_node((i * 2) as u64));
     let c = x.map(|x| x.square() ^ x);
-    let q = c.map(|v| L::same(1).with_term(T::same_frob(1, 1)).with_const(v));
+    let mut q = c.map(|v| L::same(1).with_term(T::same_frob(1, 1)).with_const(v));
+    // The single-view product is degree ten. Its last factor is (r+x10).
+    let single = matches!(form, Form::Single { .. });
+    if single {
+        q[5] = L::same(1).with_const(x[5]);
+    }
     let pair: [L; 3] = core::array::from_fn(|i| mul(q[2 * i].clone(), q[2 * i + 1].clone()));
     let other: [L; 3] =
         core::array::from_fn(|i| mul(pair[(i + 1) % 3].clone(), pair[(i + 2) % 3].clone()));
@@ -312,16 +380,27 @@ fn product_chain(r: &mut Region) {
         let d = (0..6)
             .filter(|&j| j != i)
             .fold(E::ONE, |a, j| a * (c[i] ^ c[j]));
-        let slope = y(i * 2).xor_with(&y(i * 2 + 1));
-        let line = y(i * 2).xor_with(&mul(slope, L::same(1).with_const(x[i])));
-        let scaled = mul(line, L::constant(d.inverse()));
+        let scaled = if single && i == 5 {
+            mul(y(10), L::constant(d.inverse()))
+        } else if single {
+            // Remove the absent node x11 from each endpoint denominator.
+            let diff = x[i] ^ x[5];
+            let inv = d.inverse();
+            let lo = mul(y(i * 2), L::constant((diff ^ E::ONE) * inv));
+            let hi = mul(y(i * 2 + 1), L::constant(diff * inv));
+            lo.xor_with(&mul(lo.xor_with(&hi), L::same(1).with_const(x[i])))
+        } else {
+            let slope = y(i * 2).xor_with(&y(i * 2 + 1));
+            let line = y(i * 2).xor_with(&mul(slope, L::same(1).with_const(x[i])));
+            mul(line, L::constant(d.inverse()))
+        };
         let rest = mul(q[i ^ 1].clone(), other[i / 2].clone());
         total = total.xor_with(&mul(scaled, rest));
     }
     assert!(next <= 64);
     r.push_mul(
         PROD,
-        N,
+        n,
         total,
         one(),
         L::zero().with_term(T::shifted(0, 0, 1)),
@@ -366,91 +445,100 @@ impl Gates<'_> {
     }
 }
 
-fn endpoints(reg: &mut Region) {
+pub(super) fn one_hot_poly(values: [L; 6], beta: L, mut mul: impl FnMut(L, L) -> L) -> L {
+    let v = |i: usize| values[i].clone();
+    let e1 = sum((0..4).map(v)).with_const(E::ONE);
+    let e2 = sum((0..3).map(|i| mul(v(i), sum((i + 1..4).map(v)))));
+    let bit0 = sum([v(4), v(1), v(3)]);
+    let bit1 = sum([v(5), v(2), v(3)]);
+    [bit0, e2, e1]
+        .into_iter()
+        .fold(bit1, |h, c| c.xor_with(&mul(beta.clone(), h)))
+}
+
+fn endpoints(reg: &mut Region, form: Form) {
+    let (k, n, d, q, oh) = form.shape();
     let mut g = Gates {
         reg,
         next: VALUE + 1,
     };
     g.check(ADDRESS * 8, at(READ));
     let te = g.mul(at(TABLE), at(EVAL));
-    g.check((ADDRESS + K) * 8, te);
+    g.check((ADDRESS + k) * 8, te);
     g.check(PROD * 64, at(EVAL));
-    let mut product = g.eq(N, |i| TAU_I + i, r_i);
-    for i in 0..D {
+    let mut product = g.eq(n, |i| TAU_I + i, r_i);
+    for i in 0..d {
         product = g.mul(product, at(DIGITS + i));
     }
-    g.check((PROD + N) * 64, product);
+    g.check((PROD + n) * 64, product);
 
-    // Zero-check over the ten real digits, excluding the six padded
+    // Zero-check over the real digits, excluding padded
     // positions in the digit hypercube.
     g.check(HOT * 8, L::zero());
     let tm = g.table(DV, |i| TAU_M + i);
     let zm = g.table(DV, z);
-    let em = g.dot(&tm[..D], &zm[..D]);
-    let ei = g.eq(N, |i| TAU_I2 + i, |i| z(DV + i));
+    let em = g.dot(&tm[..d], &zm[..d]);
+    let ei = g.eq(n, |i| TAU_I2 + i, |i| z(DV + i));
     let eq = g.mul(em, ei);
-    let v = |i| at(FINALS + i);
-    let e1 = sum((0..4).map(v)).with_const(E::ONE);
-    let e2 = sum((0..3).map(|i| g.mul(v(i), sum((i + 1..4).map(v)))));
-    let bit0 = sum([v(4), v(1), v(3)]);
-    let bit1 = sum([v(5), v(2), v(3)]);
-    let hot = [bit0, e2, e1]
-        .into_iter()
-        .fold(bit1, |h, c| c.xor_with(&g.mul(at(BETA), h)));
+    let hot = one_hot_poly(
+        core::array::from_fn(|i| at(FINALS + i)),
+        at(BETA),
+        |a, b| g.mul(a, b),
+    );
     let reduced = g.mul(eq, hot);
-    g.check((HOT + OH) * 8, reduced);
+    g.check((HOT + oh) * 8, reduced);
 
     // The same gamma powers batch the read, digit products and six
     // one-hot evaluations on both sides of the linear reduction.
     let mut gamma = vec![one()];
-    for i in 0..D + 6 {
+    for i in 0..d + 6 {
         gamma.push(g.mul(gamma[i].clone(), at(GAMMA)));
     }
     let vals: Vec<_> = std::iter::once(READ)
-        .chain(DIGITS..DIGITS + D)
+        .chain(DIGITS..DIGITS + d)
         .chain(FINALS..FINALS + 6)
         .map(at)
         .collect();
     let target = g.dot(&gamma, &vals);
     g.reg.push_mul(0, 1, target, one(), at(LINEAR * 8));
 
-    // Query columns 0..64 hold the read value. Columns 64..104
-    // are indicators, 104..124 are address bits, 124..128 are unused.
+    // The 64 low columns hold the value. The upper half contains
+    // 4*d indicators, then 2*d address bits and finally unused padding.
     let row = |i| rho(7 + i);
-    let ai = g.eq(N, |i| TAU_I + i, row);
+    let ai = g.eq(n, |i| TAU_I + i, row);
     let aj = g.eq(6, |i| TAU_J + i, rho);
     let read = g.mul(ai, aj);
     let lo = g.mul(read, at(rho(6)).with_const(E::ONE));
     let col = g.table(6, rho);
     let mut products = vec![];
-    for m in 0..D {
+    for m in 0..d {
         let digit = g.table(2, |i| r_k(2 * m + i));
         products.push(g.dot(&digit, &col[4 * m..4 * m + 4]));
     }
     let mut one_hot = vec![];
     for j in 0..6 {
-        let cells: Vec<_> = (0..D)
+        let cells: Vec<_> = (0..d)
             .map(|m| {
                 let c = if j < 4 {
                     4 * m + j
                 } else {
-                    4 * D + 2 * m + j - 4
+                    4 * d + 2 * m + j - 4
                 };
                 col[c].clone()
             })
             .collect();
-        one_hot.push(g.dot(&zm[..D], &cells));
+        one_hot.push(g.dot(&zm[..d], &cells));
     }
-    let prod_cols = g.dot(&gamma[1..D + 1], &products);
-    let hot_cols = g.dot(&gamma[D + 1..], &one_hot);
-    let prod_row = g.eq(N, r_i, row);
-    let hot_row = g.eq(N, |i| z(DV + i), row);
+    let prod_cols = g.dot(&gamma[1..d + 1], &products);
+    let hot_cols = g.dot(&gamma[d + 1..], &one_hot);
+    let prod_row = g.eq(n, r_i, row);
+    let hot_row = g.eq(n, |i| z(DV + i), row);
     let upper = g
         .mul(prod_cols, prod_row)
         .xor_with(&g.mul(hot_cols, hot_row));
     let weight = lo.xor_with(&g.mul(at(rho(6)), upper));
     let expected = g.mul(weight, at(VALUE));
-    g.check((LINEAR + Q) * 8, expected);
+    g.check((LINEAR + q) * 8, expected);
     assert!(g.next <= 1 << (SEGMENT_VARS - 9));
 }
 
@@ -622,9 +710,44 @@ mod tests {
     }
 
     #[test]
+    fn degree_ten_chain_at_every_node() {
+        let mut reg = Region::new(SegId(0), 5, 6);
+        product_chain(
+            &mut reg,
+            Form::Single {
+                arena: SegId(1),
+                queries: SegId(2),
+            },
+        );
+        let mut rng = XofRng::from_seed([53; 32]);
+        let mut random = || E([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64())));
+        for first in [0, 10] {
+            let mut words = vec![0; 1 << (SEGMENT_VARS - 6)];
+            let mut claim = random();
+            put(&mut words, PROD * 64, claim);
+            for i in 0..10 {
+                let r = if first + i < 11 {
+                    E::domain_node((first + i) as u64)
+                } else {
+                    random()
+                };
+                let msg = [(); 10].map(|_| random());
+                put(&mut words, r_i(i), r);
+                for (j, &v) in msg.iter().enumerate() {
+                    put(&mut words, r_i(i) + 1 + j, v);
+                }
+                execute(&reg, &mut words, PROD + i);
+                claim = dsig_field::sumcheck::reduce_round(claim, &msg, 10, r).unwrap();
+                assert_eq!(read(&words, (PROD + i + 1) * 64), claim);
+            }
+            reg.check_witness(&words).unwrap();
+        }
+    }
+
+    #[test]
     fn degree_eleven_chain_at_every_node() {
         let mut reg = Region::new(SegId(0), 5, 6);
-        product_chain(&mut reg);
+        product_chain(&mut reg, Form::Packed);
         let mut words = vec![0; 1 << (SEGMENT_VARS - 6)];
         let mut rng = XofRng::from_seed([41; 32]);
         let mut random = || E([(); 5].map(|_| dsig_binfield::GF2_64(rng.next_u64())));

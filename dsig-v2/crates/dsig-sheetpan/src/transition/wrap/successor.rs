@@ -61,9 +61,9 @@ pub struct Terminal {
     key: Key,
 }
 
-pub(super) struct Assembly {
-    pub(super) key: Key,
-    pub(super) words: Vec<u64>,
+pub(in crate::transition::join) struct Assembly {
+    pub(in crate::transition::join) key: Key,
+    pub(in crate::transition::join) words: Vec<u64>,
     boundary: Boundary,
     #[cfg(test)]
     calls: usize,
@@ -118,7 +118,7 @@ impl Terminal {
     }
 }
 
-pub(super) fn dummy(params: &BinPcsParams) -> SlabOpening {
+pub(in crate::transition::join) fn dummy(params: &BinPcsParams) -> SlabOpening {
     let (mut op, _) = Key::dummy();
     op.pcs
         .inner_roots
@@ -132,7 +132,7 @@ pub(super) fn dummy(params: &BinPcsParams) -> SlabOpening {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Scope {
+pub(in crate::transition::join) enum Scope {
     Algebra,
     Register,
     Authenticate,
@@ -148,7 +148,7 @@ fn compile(
     assemble(profile, p, state, claim, op, Scope::Algebra)
 }
 
-pub(super) fn assemble(
+pub(in crate::transition::join) fn assemble(
     profile: FoldProfile,
     p: &BinPcsParams,
     state: [u64; 25],
@@ -164,6 +164,12 @@ pub(super) fn assemble(
     if auth && profile != FoldProfile::ThreeStage {
         return Err("SFA1 needs ThreeStage".into());
     }
+    let layout = Layout::new(&segments(d, auth)).map_err(why)?;
+    let words = vec![0; layout.words()];
+    assemble_in(p, state, claim, op, scope, layout, words, empty(), None)
+}
+
+pub(in crate::transition::join) fn segments(d: usize, auth: bool) -> Vec<(&'static str, usize)> {
     let mut segments = vec![
         if auth { ("tree", 25) } else { ("keccak", 20) },
         ("tape", 21),
@@ -175,17 +181,46 @@ pub(super) fn assemble(
     if auth {
         segments.extend(super::authenticated::SEGMENTS);
     }
-    let layout = Layout::new(&segments).map_err(why)?;
+    segments
+}
+
+pub(in crate::transition::join) struct Incoming {
+    pub tape: transcript::Origin,
+    pub root: (dsig_slab::SegId, usize),
+    pub main: dsig_slab::SegId,
+    pub point: usize,
+    pub value: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition::join) fn assemble_in(
+    p: &BinPcsParams,
+    state: [u64; 25],
+    claim: &Claim,
+    op: &SlabOpening,
+    scope: Scope,
+    layout: Layout,
+    mut words: Vec<u64>,
+    mut spec: crate::unified::UnifiedStepSpec,
+    incoming: Option<Incoming>,
+) -> Result<Assembly, String> {
+    let auth = scope != Scope::Algebra;
+    let d = p.final_vars + p.log_inv_rate;
     let id = |name: &str| layout.id(name).unwrap();
     let segs = transcript::Segs {
         keccak: id(if auth { "tree" } else { "keccak" }),
         tape: id("tape"),
         data: id("data"),
     };
-    let mut spec = empty();
-    let mut words = vec![0; layout.words()];
-    let t =
-        transcript::compile_folded_into(&layout, segs, state, op, &mut words, &mut spec, profile)?;
+    let exposed = std::mem::take(&mut spec.dynamic_positions);
+    let (origin, links) = match incoming {
+        Some(input) => (
+            input.tape,
+            Some((input.root, input.main, input.point, input.value)),
+        ),
+        None => (transcript::Origin::Standalone(state), None),
+    };
+    let (t, _) = transcript::compile_pcs(&layout, segs, origin, op, &mut words, &mut spec, p)?;
     sumcheck::compile_into(
         &layout,
         id("mle"),
@@ -297,6 +332,32 @@ pub(super) fn assemble(
             spec.dynamic_positions.extend(off..off + 5);
         }
     }
+    if let Some(((root, off), main, point, value)) = links {
+        if !auth || spec.dynamic_positions.len() != 181 || spec.transcript.is_none() {
+            return Err("expected authenticated opening ports".into());
+        }
+        // The combined tape binds the state. Supply the root and
+        // the unified terminal evaluation by internal copies.
+        for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
+            (root, off, 0, t.root_word, 0, 1, 6),
+            (main, point, 6, sumcheck::POINT_WORD, 3, 29, 5),
+            (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
+        ] {
+            spec.link_ranges.push(LinkRangeRule {
+                src_seg,
+                src_word_base,
+                src_stride_log,
+                dst_seg: t.seg,
+                dst_word_base,
+                dst_stride_log,
+                count,
+                word_pairs: (0..width).map(|j| (j, j)).collect(),
+            });
+        }
+        spec.dynamic_positions = exposed;
+    } else if !exposed.is_empty() {
+        return Err("unexpected prefix pins".into());
+    }
     spec.validate(&layout).map_err(why)?;
     let boundary = Boundary {
         state,
@@ -308,13 +369,24 @@ pub(super) fn assemble(
         draws,
     };
     let key = Key {
-        protocol: if auth {
+        protocol: if links.is_some() {
+            Protocol::Projected
+        } else if auth {
             Protocol::Authenticated
         } else {
             Protocol::Successor
         },
-        pcs: BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128)
-            .map_err(why)?,
+        pcs: if links.is_some() {
+            // Keep the ThreeStage rate and work budget. The smaller
+            // verifier table removes two rounds at the same tail size.
+            if layout.committed_vars() != 27 {
+                return Err("unexpected projected width".into());
+            }
+            BinPcsParams::new_with_schedule(27, 4, vec![6, 3, 3], 9, BinTarget::Classical128, 22)
+        } else {
+            BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128)
+        }
+        .map_err(why)?,
         layout,
         spec,
         keccak: vec![KeccakCo {

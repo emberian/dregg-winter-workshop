@@ -2,6 +2,9 @@
 
 16 December 2026 · [Folded join](folded-join.md) · [Journal](endpoint-recursion.md) · [Queue](proof-queue.md)
 
+[SFQ1 now compiles the ThreeStage prefix and opening together](projected-successor.md).
+The measurements below describe the earlier control.
+
 The [authenticated successor](authenticated-opening.md) now binds the
 ThreeStage fibers and paths to this terminal. The isolated SFT1
 measurements below remain the algebra-only control.
