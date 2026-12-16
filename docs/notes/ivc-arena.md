@@ -49,6 +49,12 @@ a valid low sentinel works under the existential relation and fails
 under the pinned prefix. Pinning the entire fixture changes the key.
 The verifier must choose the key and expected input and result.
 
+The fully pinned environment entry issued a 525,304-byte receipt. For
+the unpinned version each extra cell added 15 words and 52 rows. At 32
+cells the relation registered at 637 words and 1,877 rows. At 40 the
+2,048-row bound stopped compilation. This is a reason to share decoding
+across reads or prove a table lookup for larger inputs.
+
 ## What the rows enforce
 
 * Each read or allocation enable is a whole mask, either zero or all

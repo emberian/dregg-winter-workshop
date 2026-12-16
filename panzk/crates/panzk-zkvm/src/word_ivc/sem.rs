@@ -3,6 +3,7 @@
 //! word gates and one-block hashes, and allocates an endpoint-pair hash.
 //! There are no SemVM proofs to import. The verifier checks the actual
 //! application equations and the predecessor in the same recursive key.
+use super::arena::ArenaPlan;
 use crate::sem_vm::{HashSpongeKind, SemEffect, SemOutcome, SemVmProgram, StateRootMode};
 use dsig_sheetpan::{
     StepError,
@@ -39,6 +40,7 @@ impl Frontier {
 struct Arm {
     base: usize,
     cells: usize,
+    arena: Option<ArenaPlan>,
     disabled: Vec<u64>,
     hashes: Vec<(HashPort, [usize; 4])>,
 }
@@ -61,6 +63,27 @@ impl<'a> EndpointIvc<'a> {
         program: &'a SemVmProgram,
         entries: &[usize],
         lanes: usize,
+    ) -> Result<Self, StepError> {
+        Self::compile(program, entries, lanes, None)
+    }
+
+    /// Explicitly register the initial cell count per selected entry.
+    /// This path constrains repeated or dynamic reads and conditional
+    /// allocations as well as the returned endpoint hash.
+    pub fn register_with_arena(
+        program: &'a SemVmProgram,
+        entries: &[(usize, usize)],
+        lanes: usize,
+    ) -> Result<Self, StepError> {
+        let (ids, cells): (Vec<_>, Vec<_>) = entries.iter().copied().unzip();
+        Self::compile(program, &ids, lanes, Some(&cells))
+    }
+
+    fn compile(
+        program: &'a SemVmProgram,
+        entries: &[usize],
+        lanes: usize,
+        bounds: Option<&[usize]>,
     ) -> Result<Self, StepError> {
         let bad = StepError::BadStatement("expected a static TurboSHAKE12 endpoint book");
         if program.hash_kind() != HASH
@@ -95,6 +118,7 @@ impl<'a> EndpointIvc<'a> {
             let mut arm = Arm {
                 base,
                 cells: 0,
+                arena: None,
                 disabled: r.jit.eval_1_vec(&empty),
                 hashes: Vec::new(),
             };
@@ -107,6 +131,7 @@ impl<'a> EndpointIvc<'a> {
             for op in ops {
                 match op {
                     SemEffect::Read(_) => arm.cells += 1,
+                    SemEffect::Alloc { .. } if bounds.is_some() => {}
                     SemEffect::Hash(h) => {
                         let port = HashPort {
                             input: h.in_words.map(|i| base + i),
@@ -118,7 +143,13 @@ impl<'a> EndpointIvc<'a> {
                     _ => return Err(bad),
                 }
             }
-            if arm.cells % 2 != 0 || !matches!(ops.last(), Some(SemEffect::Hash(_))) {
+            if let Some(limits) = bounds {
+                arm.cells = limits[arms.len()];
+                arm.arena = Some(ArenaPlan::compile(&mut composer, r, base, arm.cells)?);
+            }
+            if (bounds.is_none() && arm.cells % 2 != 0)
+                || !matches!(ops.last(), Some(SemEffect::Hash(_)))
+            {
                 return Err(bad);
             }
             arms.push((k, arm));
@@ -179,7 +210,9 @@ impl<'a> EndpointIvc<'a> {
             require(w(r.status_word), z.clone());
             require(w(r.fuel_in_word), constw(r.cost));
             require(w(r.fuel_out_word), z.clone());
-            require(w(r.ret0_word), constw(arm.cells as u64));
+            if arm.arena.is_none() {
+                require(w(r.ret0_word), constw(arm.cells as u64));
+            }
             for (src, dst) in r.record[1..5].iter().zip(call) {
                 require(w(*src), L::word(dst));
             }
@@ -188,8 +221,9 @@ impl<'a> EndpointIvc<'a> {
             for (src, dst) in last.input.into_iter().zip(pair(pre, post)) {
                 require(L::word(src), L::word(dst));
             }
-            for op in &r.effects {
+            for (index, op) in r.effects.iter().enumerate() {
                 let enable = match op {
+                    SemEffect::Read(_) if arm.arena.is_some() => continue,
                     SemEffect::Read(p) => {
                         require(w(p.addr_word), constw(cell));
                         cell += 1;
@@ -201,9 +235,16 @@ impl<'a> EndpointIvc<'a> {
                         ptr_word,
                         cells,
                     } => {
-                        require(w(*ptr_word), constw(cell));
+                        if index + 1 != r.effects.len() {
+                            continue;
+                        }
+                        if arm.arena.is_none() {
+                            require(w(*ptr_word), constw(cell));
+                        }
                         for (i, [addr, fst, snd]) in cells.iter().enumerate() {
-                            require(w(*addr), constw(cell + i as u64));
+                            if arm.arena.is_none() {
+                                require(w(*addr), constw(cell + i as u64));
+                            }
                             require(w(*fst), L::word(out[2 * i]));
                             require(w(*snd), L::word(out[2 * i + 1]));
                         }
@@ -317,6 +358,9 @@ impl<'a> EndpointIvc<'a> {
                     return Err(StepError::BadStatement("unsuccessful invocation"));
                 }
                 r.jit.eval_1(&exec.region_lane_inputs[*k][0], dst);
+                if let Some(plan) = &arm.arena {
+                    plan.fill(&mut row, arena)?;
+                }
                 let last = arm.hashes.last().unwrap().0;
                 root = Some(core::array::from_fn(|i| row[last.input[i + 4]]));
             } else {
@@ -397,5 +441,64 @@ impl<'a> EndpointIvc<'a> {
         self.relation
             .verify(proof, genesis.commitment(), steps, expected.commitment())
             .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_arenas_preserve_the_payment_path() {
+        let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
+            "../../tests/sem_payment/payment.sembook"
+        ))
+        .unwrap()
+        .with_hash_kind(HASH);
+        let sequential = EndpointIvc::register(&program, &[0, 1], 2).unwrap();
+        let bounded = EndpointIvc::register_with_arena(&program, &[(0, 4), (1, 4)], 2).unwrap();
+        let root = |a, b, c| HASH.hash64([0x4452475041590001, a, b, c, 17, 19, 23, 29]);
+        let start = Frontier {
+            root: root(100, 0, 0),
+            history: [5; 4],
+        };
+        let history = [
+            (
+                Invocation {
+                    entry: 0,
+                    args: [17, 0],
+                },
+                vec![100, 0, 0, 0, 17, 19, 23, 29],
+            ),
+            (
+                Invocation {
+                    entry: 1,
+                    args: [17, 23],
+                },
+                vec![82, 17, 1, 0, 17, 19, 23, 29],
+            ),
+        ];
+        let mut rows = Vec::new();
+        let mut cursor = start;
+        for (op, witness) in history {
+            let (end, lane) = bounded.lane(cursor, op, &witness).unwrap();
+            assert_eq!(end, sequential.lane(cursor, op, &witness).unwrap().0);
+            rows.push(lane);
+            cursor = end;
+        }
+        assert_eq!(cursor.root, root(40, 57, 3));
+        assert_eq!(
+            bounded
+                .relation()
+                .check_block(start.commitment(), &rows)
+                .unwrap(),
+            cursor.commitment()
+        );
+        rows[1][bounded.io] ^= 1;
+        assert!(
+            bounded
+                .relation()
+                .check_block(start.commitment(), &rows)
+                .is_err()
+        );
     }
 }

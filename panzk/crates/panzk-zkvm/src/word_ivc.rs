@@ -2,6 +2,8 @@
 //! advice, then prove the whole block under its registered Sheetpan key.
 //! Advice is existential. Sheetpan's recursive proof is transparent.
 
+pub mod arena;
+pub mod calls;
 pub mod sem;
 
 use crate::simd_jit::{CompiledWordWitness, SimdJitError};
