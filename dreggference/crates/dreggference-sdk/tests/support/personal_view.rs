@@ -758,3 +758,6 @@ pub fn read_at(root: &Path, p: &Policy, out: &Outcome, paid: bool) -> ReturnView
         view
     })
 }
+
+#[path = "personal_coverage.rs"]
+pub mod coverage;

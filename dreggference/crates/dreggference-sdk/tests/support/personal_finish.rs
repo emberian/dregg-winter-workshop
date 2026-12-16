@@ -209,6 +209,7 @@ pub(super) fn resume(root: &Path, p: &Policy, pin: Pin, now: u64) -> [u8; 32] {
     let (mut current, right, id, mandate) = restore(root, p);
     let (approved, draft) = p.finish_binding(&dir, pin).unwrap();
     assert_eq!(id, FinishRight::approval_id(&approved));
+    super::personal_view::coverage::pending_at(root,p,pin,draft,now,&current,&right,&mandate);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
