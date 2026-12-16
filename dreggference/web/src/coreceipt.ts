@@ -305,13 +305,20 @@ export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
   check(rootFor(buy) === expected, "Public statement differs from verifier receipt");
   check(buy >= minimum && hex(settle.slice(1, 9)) === hex(word(buy)), "Delivery differs from terms");
   function movement(i: number, mint: string, delta: bigint, decimals: number) {
-    const amount = (items: Balance[]) => {
-      const x = items.find((e) => e.accountIndex === i);
+    const amount = (items: Balance[], before: boolean) => {
+      const entries = items.filter((e) => e.accountIndex === i);
+      // On a vault's first credit Solana reports no pre-token balance.
+      // A genuinely new account has zero pre-lamports, and the same
+      // transaction must create the account and credit the expected mint.
+      if (before && entries.length === 0 && delta > 0n &&
+          balance(i, false) === 0 && balance(i, true) > 0) return 0n;
+      check(entries.length === 1, "Missing or duplicate vault token balance");
+      const x = entries[0];
       check(x && x.mint === mint && x.uiTokenAmount.decimals === decimals, "Missing vault token balance");
       return BigInt(x.uiTokenAmount.amount);
     };
     check(
-      amount(meta.postTokenBalances) - amount(meta.preTokenBalances) === delta,
+      amount(meta.postTokenBalances, false) - amount(meta.preTokenBalances, true) === delta,
       "Vault change differs from fill",
     );
   }

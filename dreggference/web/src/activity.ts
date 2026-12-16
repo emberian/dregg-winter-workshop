@@ -15,12 +15,15 @@ const names:Record<string,string> = {
   faucet_usdc:"Deposit · USDC", faucet_wsol:"Deposit · wSOL", faucet_dregg:"Deposit · DREGG",
   joinsplit_direct_l1:"Private transfer", init_zk_spine_vault:"Spine vault",
   flash_swap:"Atomic swap", coreceipt_flash_swap:"Atomic swap", joinsplit_spine:"Spine transfer",
+  flash_swap_usdc_to_wsol:"Swap · USDC → wSOL", flash_swap_wsol_to_usdc:"Swap · wSOL → USDC",
 };
 const operations = new Map<number,string>([[96,"Pool registration"],[97,"Deposit"],[98,"Private spend"],[99,"Swap funding"],[100,"Atomic swap"],[102,"PayWord settlement"],[103,"Private transfer"],[115,"RFQ settlement"],[116,"Service close"]]);
 // Public references for the installation's first commissioned decode.
 // The relationship comes from our release record. Never infer a link simply
 // because the amounts or ordering of other private transfers happen to fit.
 const installation = new Map([
+  ["9c1hb5P2CB4Z9dKBJoVcFjeWsrQKVWThVLVuPrwYNbcZJC2vaBhseBy92yE63E1XHj9Wju66JQ4XhSarCDJECCY","Bonsai · reservation"],
+  ["3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK","Bonsai · collection"],
   ["3eDr2QTif2qmMzXAxeQ9kcmjp7sVosvUvginvxJnMNXgbYKL3Hihcyg7t2SZLtkKGq8xTfgrZaJKRaZhQiPCoUNU","Bonsai · reservation"],
   ["3yYZwUmLtzaBH766v7CWXPr2P9tVtyL1pfC3W8ekdThrBoSrqoU8pCDnEWJFwHNU4LhH1jJDNSUWATeM3BFuY5qy","Bonsai · collection"],
   ["4zfkiEtiTcaCkqPrKTavrUrUyFWynpYcv3qv7rW3XMoPYR9tmQJYDycjNjK93PKp241NbmKuduqKwQdGWG25G3dZ","Pool registration"],

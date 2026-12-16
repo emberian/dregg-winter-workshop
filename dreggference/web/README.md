@@ -23,10 +23,9 @@ filename. Keep the PDF in the checkout when building. The single-file
 offline copy links to the published book and makes no request on startup.
 
 The production wallet and research tools use content-hashed single-threaded
-and threaded vault modules. Keep the previous release's assets available
-during a rollout, including its original top-level WASM files for tabs
-that still use the old names. The production proof check blocks access
-to the unversioned vault and generates fresh proofs with the built files.
+and threaded vault modules. Publish the entire build together. The production
+proof check blocks access to the unversioned vault and generates fresh
+proofs with the built files.
 
 ```sh
 node scripts/workbench-check.mjs - dist
@@ -36,7 +35,7 @@ node scripts/fresh-payment-check.mjs - dist
 
 | Entry | What runs in the browser |
 |---|---|
-| `#buy` | On fi-demo.dregg.pro, check the current offer and copy a spending limit and worker identity for the [native buyer](../../scripts/buy-confidential). Keep the prompt, Devnet payer key and recovery directory on the buyer’s computer. |
+| `#buy` | Select 1–64 paid tokens and review the exact service cap, lease sizes and registered worker. The [native buyer](../../docs/notes/buy-confidential.md) keeps the prompt, private verification state and Devnet key local. |
 | `#protocol/inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
 | `#protocol/swap` | Rebuild the public statement for the Devnet capture. Run the Rust proof verifier against the original or a modified amount. |
 | `#protocol/payments` | Prove a fresh split of a synthetic 100-unit note in WASM and download the proof. Separately compare aggregated and individual payments and test relay handoffs. |
@@ -278,7 +277,7 @@ length for every proof. Warm timing excludes the first run when there is
 more than one. The memory figure is the linear-memory high-water mark.
 The native proof format still needs an EVM verifier.
 
-**Check a vault snapshot** reads the selected wallet network without
+**Vault inspection** at `#lab/vault` reads the selected wallet network without
 requesting an account or a signature. Supply a DreggFiVault address, its
 deployment block and a zero-based leaf index. The browser distinguishes
 pending notes from absent ones, checks the chain and block hash again after

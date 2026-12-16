@@ -1,16 +1,19 @@
-# Buy one confidential Bonsai token on Solana Devnet
+# Buy confidential Bonsai tokens on Solana Devnet
 
-Your computer runs Ternary Bonsai 2B on your prompt and selects the first token.
-The [worker](confidential-operator.md) helps compute the **second** token.
-Your buyer checks 96 encrypted matrix projections in four groups. Each completed
-group earns one Devnet lamport. Your buyer replays the continuation locally
-and saves it before authorizing the last group.
+Choose **1–64 paid tokens**. Your computer runs Ternary Bonsai 2B on
+your prompt and picks the first token locally. For each following token,
+the [worker](confidential-operator.md) performs 96 encrypted matrix
+projections. The buyer checks signed answers in groups of 24. Each
+verified group earns one Devnet lamport. The buyer saves the verified
+text before authorizing the fourth group of each token.
 
-**Running `buy` signs a public deposit of four Devnet lamports.** Transaction
-fees and any initial vault rent are extra. The payer address and deposit are
-public. The gateway and worker see payment details, encrypted inputs, sizes
-and timing. Keep the prompt, local verification data and wallet files on a
-computer you trust. Use a private terminal to read the result.
+**Running `buy` signs one public deposit per lease of up to four paid
+tokens.** The service costs four lamports per paid token. Transaction
+fees on each deposit and any initial vault rent are extra. The payer
+address and deposits are public. The gateway and worker see payment
+details, encrypted inputs, sizes and timing. Keep the prompt, local
+verification data and wallet files on a computer you trust. Read the
+result in a private terminal.
 
 ## Install on your computer
 
@@ -63,23 +66,32 @@ your own trusted machine. If a failed check retires a sketch, set
 ## Fund and read the result
 
 Use a funded **Devnet-only** Solana keypair, a local JSON file with mode
-0600. Set `DEVNET_PAYER` to its actual path. For test SOL, give the
+0600. Set `DEVNET_PAYER` to its actual path. Give the
 [Devnet faucet](https://faucet.solana.com/) only your public address.
-The launcher fetches a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
-and checks it against the installed pins. Availability can change before
-the worker admits you. Use a new purchase directory for each new order.
+The launcher checks a fresh [offer](https://fi-demo.dregg.pro/v1/inference/offer)
+against the installed pins before each deposit. The worker can become
+busy before admission. Use a new purchase directory for each new order.
+
+For two paid tokens and one local token, set an eight-lamport service cap.
 
 ```sh
 export DEVNET_PAYER="$HOME/.config/solana/devnet.json"
 scripts/buy-confidential buy "$JOB/prompt.txt" "$JOB/purchase" \
-  --devnet-payer "$DEVNET_PAYER" --max-lamports 4 \
+  --devnet-payer "$DEVNET_PAYER" --tokens 2 --max-lamports 8 \
   --worker-owner 1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191
 ```
 
-On success you see four acknowledgments and a verified JSON result such
-as `{"tokens":[11751,13],"text":" Paris."}`. The worker settles separately.
-To replay the saved answer offline, keep the same prompt and the original
-`outbox/result.bin` and `outbox/result.pin` together under the purchase directory.
+Set `--max-lamports` to four times `--tokens`. Five paid tokens use a cap
+of 20 and two deposits of 16 and 4. The buyer waits up to ten minutes
+for the next offer after an acknowledged lease. It keeps its private
+model state across leases and uses fresh encryption for each token.
+Only the current lease is funded. Keep the process running throughout.
+
+Each JSON line shows the continuation so far. For the example prompt,
+two paid tokens gave `[11751,13,198]` and `" Paris.\n"`. The last line reports
+whether all requested tokens verified. Acknowledgment and settlement
+are separate. To replay the saved text offline, keep the prompt and all
+`outbox/step-*` directories and run
 
 ```sh
 scripts/buy-confidential verify "$JOB/prompt.txt" "$JOB/purchase"
@@ -87,31 +99,40 @@ scripts/buy-confidential verify "$JOB/prompt.txt" "$JOB/purchase"
 
 ## If the connection drops
 
-**Keep the directory and avoid another deposit.** A lost acknowledgment
-can leave an earned payment. Run `verify` if a result was saved. Check the
-reservation against Devnet with the original directory.
+**Keep the directory and avoid another deposit.** Run `verify` on the
+original directory to recover all completed tokens. A partial result
+has `"complete":false`. Losing an acknowledgment can still leave an
+earned payment. Each lease has its own wallet. Check the first under
+`$JOB/purchase`, then any later ones under `$JOB/purchase/lease-2`,
+`$JOB/purchase/lease-3` and so on. Substitute that lease directory in
+the commands below.
 
 ```sh
 scripts/buy-confidential status "$JOB/purchase"
 ```
 
-* If the reservation is live and the worker never admitted you, retry
-  promptly with `scripts/buy-confidential use-funded "$JOB/prompt.txt" "$JOB/purchase"`.
-  It reuses the original deposit. The worker requires at least 8,000 slots
-  remaining on the initial 12,000-slot lease. An admitted session cannot
-  restart. An existing outbox also blocks another attempt.
-* An unavailable RPC or a failed status check leaves the outcome uncertain.
-  Retain the deposit signature if present and check again. Previously earned
-  groups can still settle after disconnect.
-* At expiry, if the channel remains unspent, run
-  `scripts/buy-confidential refund "$JOB/purchase"`. This prepares
-  `$JOB/purchase/settlement.json`. A [separate fee sponsor](solana-payword-rpc.md#driver)
-  must submit it. Sponsorship may cost more than the reserved amount.
-  A worker claim can win the race. A successful refund creates a private
-  pool note for this purchase wallet.
+* **Live.** If the worker never admitted this lease, there is no outbox
+  and at least 8,000 of the original 12,000 slots remain, use
+  `scripts/buy-confidential use-funded "$JOB/prompt.txt" "$JOB/purchase" --tokens 2`.
+  Supply the exact paid count for this lease (1–4). This starts one
+  session on the existing deposit. An admitted lease cannot restart.
+  Reusing a later unused deposit starts from the supplied prompt and
+  cannot restore a lost model session.
+* **Uncertain.** If competing appends made the saved opening stale, run
+  `inference-tab refresh "$JOB/purchase"` and check status again.
+  An RPC failure or `spent_unknown` leaves the payout unclear.
+  Retain the deposit signature and all records.
+* **Expired and unspent.** Run `scripts/buy-confidential refund "$JOB/purchase"`.
+  This prepares `$JOB/purchase/settlement.json`. A
+  [separate fee sponsor](solana-payword-rpc.md#driver) must submit it.
+  Sponsorship may cost more than the reserved amount. A worker claim can
+  still win the race.
+* **Partial or refunded.** After a confirmed close, run
+  `inference-tab proceeds "$JOB/purchase"` to recover a positive private
+  Pool5 note in `proceeds.json`. A fully paid lease has no buyer remainder.
 
-Keep the wallet and purchase files protected until settlement is confirmed
-and you have recovered any private funds. Destroying `owner.prf` can strand
-them. When you no longer need offline replay you may discard your prompt
-and result records. You can discard the private sketches between purchases
-and regenerate them before the next one.
+Keep the [wallet and settlement backups](inference-sponsor.md) until
+settlement is confirmed and you have recovered any private funds.
+Destroying `owner.prf` can strand them. When you no longer need offline
+replay you may discard your prompt and result records. Private sketches
+can be discarded between purchases and regenerated before the next one.
