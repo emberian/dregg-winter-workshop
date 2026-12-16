@@ -558,7 +558,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
 
     /// Persist the controller resolution before releasing payment. After
     /// storage failure reopen against the pending snapshot and retry.
-    pub(crate) fn fulfill_recorded(
+    pub fn fulfill_recorded(
         &mut self,
         client: &mut InferenceMeter,
         call: &InferenceCall,

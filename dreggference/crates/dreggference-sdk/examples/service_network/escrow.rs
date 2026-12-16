@@ -185,7 +185,6 @@ pub fn fund(
         award.plan.request.scope == scope && award.plan.request.asset == QUOTE,
         "wrong award scope or asset",
     )?;
-    award.verify(terms, openings.map(|o| o.leaf), 400)?;
     for o in &openings {
         remaining = remaining
             .checked_sub(o.amount())
@@ -204,9 +203,21 @@ pub fn fund(
             && host.vault_balance(&QUOTE) == 250,
         "unexpected auction proceeds",
     )?;
+    let reserved = CAP - remaining;
+    require(
+        reserved == award.plan.reserved && award.plan.request.buyer == buyer.owner_root,
+        "award differs from funded total or buyer",
+    )?;
+    // Only after verifying the wallet's inputs and budget may the operators
+    // hold capacity. No spend proof is attempted until both have signed.
+    let held = award.verify(openings, 400)?;
     let change = DrgPool5Note::standard(
         QUOTE,
-        quote.note.amount - (CAP - remaining),
+        quote
+            .note
+            .amount
+            .checked_sub(reserved)
+            .ok_or("insufficient auction proceeds")?,
         buyer.owner_root,
         draw_os_bytes().map_err(err)?,
     );
@@ -264,7 +275,7 @@ pub fn fund(
         change.amount,
         proof.proof_bytes.len()
     );
-    Ok(Escrow {
+    let funded = Escrow {
         host,
         openings,
         buyer,
@@ -272,7 +283,9 @@ pub fn fund(
         seller_delivery,
         change_memo,
         tier,
-    })
+    };
+    award.activate(held, &funded, 400)?;
+    Ok(funded)
 }
 
 // Settlement proofs can be prepared independently at the funded root.

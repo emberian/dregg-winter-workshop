@@ -1,12 +1,20 @@
 //! Local multi-provider market. All funding and settlement are test fixtures.
 //! Workers run in separate processes. A fresh auditor receives only authorized
 //! proof records and independently supplied callback and payout expectations.
+#[path = "service_network/bill.rs"]
+mod bill;
 #[path = "service_network/escrow.rs"]
 mod escrow;
+#[path = "service_network/grant.rs"]
+mod grant;
 #[path = "funded_inference/model.rs"]
 mod model;
 #[path = "../tests/support/observer.rs"]
 mod observer;
+#[path = "service_network/operator.rs"]
+mod operator;
+#[path = "service_network/result.rs"]
+mod result;
 #[path = "funded_inference/worker.rs"]
 mod worker;
 
@@ -26,13 +34,9 @@ use dreggference_node::{
             handoff_predecessor, model_plan, ControllerHistory, GenerationHandoff, HandoffWinner,
             InferenceCall, InferenceMeter, InferencePolicy, PortalHandoff,
         },
-        stapled_prompt_digest_for_tokens, StapledReplayModel,
+        stapled_prompt_digest_for_tokens, BonsaiGgufModel, StapledReplayModel,
     },
     paid_service::config,
-    receipt_pq::ReceiptPqKey,
-};
-use dreggference_sdk::provider_market::{
-    BuyerPolicy, Market, Offer, Plan, Request, SignedOffer, WorkerPin,
 };
 use dreggference_wire::{pool5_payword::Pool5PayWordChannelTerms as Terms, receipt::sha256};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
@@ -52,7 +56,39 @@ use worker::Worker;
 const TEMP: u32 = 65536;
 const BOOK: [u8; 50] = [0x47; 50];
 const CAP: u64 = 20;
+// Per pass. The auditor streams the archive. Four registered responses
+// together can exceed this limit without any one of them doing so.
+const MAX_RESPONSE: usize = 64 << 20;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+// All controllers and fresh auditors rebuild scale tables from their
+// own hash-checked weights. No worker supplies the registered commitment.
+fn replay_model(weights: &BonsaiGgufModel) -> Result<StapledReplayModel<'_>> {
+    if !model::real() {
+        return Ok(StapledReplayModel::commit(weights)?);
+    }
+    let verifier = StapledReplayModel::from_registered_commitment(weights, model::REGISTERED, 97)?;
+    if verifier.model_commitment() != model::REGISTERED || verifier.projection_count() != 97 {
+        return Err("unexpected Bonsai model registration".into());
+    }
+    Ok(verifier)
+}
+
+fn buyer_budget(raw: Option<&str>) -> Result<u64> {
+    let Some(raw) = raw else { return Ok(CAP) };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected an unsigned decimal quote budget".into());
+    }
+    let budget = raw.parse::<u64>()?;
+    // The partial-fill buyer has 140 quote. More headroom never enlarges
+    // the two five-token leases or permits spending the rest of the note.
+    if !(CAP..=140).contains(&budget) {
+        return Err(
+            "budget must cover the 20 quote reservation and fit the 140 quote recovery".into(),
+        );
+    }
+    Ok(budget)
+}
 
 struct Scratch(PathBuf);
 impl Scratch {
@@ -143,13 +179,126 @@ impl<'a> Donor<'a> {
     }
 }
 
+// The controller pins the actual authorization and accepted reservation set.
+// The auditor checks their identity against a separate trusted publication.
+// This is a local receipt commitment, not a portable signature certificate.
+#[derive(Clone, Copy)]
+struct PurchasePin {
+    order: [u8; 32],
+    reservations: [u8; 32],
+    tier: u8,
+}
+
+fn purchase_key() -> [u8; 32] {
+    sha256(&[b"DRGNET/fixture/purchase/v1"])
+}
+
+impl PurchasePin {
+    fn binding(self, funding: [u8; 32]) -> [u8; 32] {
+        sha256(&[
+            b"DRGNET/authorized-award/v1",
+            &self.order,
+            &self.reservations,
+            &funding,
+        ])
+    }
+
+    fn id(self, funding: [u8; 32]) -> [u8; 32] {
+        bill::purchase_id(self.binding(funding), self.tier)
+    }
+
+    fn check(self, portal: &AnchorPortalHost, dir: &Path, funding: [u8; 32]) -> Result<()> {
+        if ![
+            SolanaSecurityTier::Everyday80.tag(),
+            SolanaSecurityTier::Standard128.tag(),
+        ]
+        .contains(&self.tier)
+            || portal.published_successor(dir, purchase_key())? != Some(self.id(funding))
+        {
+            return Err("purchase differs from buyer authorization or operator acceptance".into());
+        }
+        Ok(())
+    }
+
+    fn send(self, output: &mut impl Write) -> Result<()> {
+        output.write_all(&self.order)?;
+        output.write_all(&self.reservations)?;
+        output.write_all(&[self.tier])?;
+        Ok(())
+    }
+
+    fn receive(input: &mut impl Read) -> Result<Self> {
+        Ok(Self {
+            order: read(input)?,
+            reservations: read(input)?,
+            tier: read::<1>(input)?[0],
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn buyer_purchase_pin_refuses_cross_order_replay() -> Result<()> {
+    let dir = Scratch::new()?;
+    let portal = Controller::new()?.portal;
+    let funding = [3; 32];
+    let purchase = PurchasePin {
+        order: [1; 32],
+        reservations: [2; 32],
+        tier: SolanaSecurityTier::Everyday80.tag(),
+    };
+    // A funding pin alone says nothing about authorization or activation.
+    portal.publish_successor(&dir.0, funding_key(), funding)?;
+    assert!(purchase.check(&portal, &dir.0, funding).is_err());
+    portal.publish_successor(&dir.0, purchase_key(), purchase.id(funding))?;
+    let mut pipe = vec![];
+    purchase.send(&mut pipe)?;
+    assert_eq!(pipe.len(), 65);
+    assert!(PurchasePin::receive(&mut &pipe[..64]).is_err());
+    let restored = PurchasePin::receive(&mut &pipe[..])?;
+    restored.check(&portal, &dir.0, funding)?;
+    assert!(restored.check(&portal, &dir.0, [4; 32]).is_err());
+    for wrong in [
+        PurchasePin {
+            order: [5; 32],
+            ..restored
+        },
+        PurchasePin {
+            reservations: [6; 32],
+            ..restored
+        },
+        PurchasePin {
+            tier: SolanaSecurityTier::Standard128.tag(),
+            ..restored
+        },
+    ] {
+        assert!(wrong.check(&portal, &dir.0, funding).is_err());
+    }
+    Ok(())
+}
+
 struct Evidence {
+    purchase: PurchasePin,
     scope: [u8; 32],
     archive: ProofFile,
     history: ControllerHistory,
+    key: [u8; 32],
     pins: Vec<ExpectedCall>,
     publication: PathBuf,
     leases: [Terms; 2],
+}
+
+// Exact retries may reuse evidence, but may never replace an earlier record.
+fn save_exact(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.exists() {
+        if fs::read(path)? != bytes {
+            return Err("retry differs from retained payment evidence".into());
+        }
+        File::open(path)?.sync_all()?;
+        File::open(path.parent().ok_or("missing evidence directory")?)?.sync_all()?;
+        return Ok(());
+    }
+    bill::save_new(path, bytes)
 }
 
 impl Evidence {
@@ -182,13 +331,36 @@ impl Evidence {
     }
 }
 
+// DRGRPLY2 bodies crossing the worker pipe. Only a newly confirmed
+// callback increments accepted bytes; a local callback replay sends nothing.
+#[derive(Clone, Copy)]
+struct Traffic {
+    accepted: u64,
+    sent: u64,
+}
+
+impl Traffic {
+    fn pair(first: Self, second: Self, unpaid: u64) -> Self {
+        // Each input is bounded by MAX_RESPONSE, at most two sends per pass.
+        Self {
+            accepted: first.accepted + second.accepted,
+            sent: first.sent + second.sent + unpaid,
+        }
+    }
+
+    fn illustrative_rate(self) -> Result<u64> {
+        use dreggference_sdk::provider_market::pricing::break_even;
+        Ok(break_even(2, 1, 0, self.sent, 1)?)
+    }
+}
+
 fn buy(
     worker: &mut Worker,
     client: &mut InferenceMeter,
     policy: &mut InferencePolicy<'_, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
     evidence: &mut Evidence,
     retry: Option<&Donor>,
-) -> Result<InferenceCall> {
+) -> Result<(InferenceCall, Traffic)> {
     let scope = evidence.scope;
     evidence.check_active(
         policy.portal,
@@ -201,6 +373,7 @@ fn buy(
     evidence.history.observe(policy, &call)?;
     let start = Instant::now();
     let response = worker.respond(call.nonce())?;
+    let mut sent = response.len() as u64;
     let proof = start.elapsed();
     // Lose the successor's first reply before the buyer sees it. Only the
     // pending journal entry may answer the original challenge on retry.
@@ -208,6 +381,7 @@ fn buy(
         let digest = sha256(&[&response]);
         drop(response);
         let retry = worker.pending_response()?;
+        sent += retry.len() as u64;
         if sha256(&[&retry]) != digest {
             return Err("replacement worker changed its pending response".into());
         }
@@ -226,8 +400,31 @@ fn buy(
         .map(|donor| donor.replica("retry", (0, [0; 32]), Some(call.nonce())))
         .transpose()?;
     let verify = Instant::now();
-    let (token, frame) = policy.fulfill(client, &call, response.clone())?;
-    evidence.history.observe(policy, &call)?;
+    let terms = *client.terms();
+    let index = evidence.pins.len();
+    let (token, frame) =
+        policy.fulfill_recorded(client, &call, response.clone(), |policy, call| {
+            (|| -> Result<()> {
+                let pin = ExpectedCall::confirmed(policy, call, terms, scope)?;
+                evidence
+                    .archive
+                    .append(index, call.nonce(), offer, &response)?;
+                evidence.history.observe(policy, call)?;
+                let sealed = evidence.history.seal(&evidence.key)?;
+                save_exact(
+                    &evidence
+                        .publication
+                        .join(format!("audit-controller-{index}")),
+                    &sealed,
+                )?;
+                save_exact(
+                    &evidence.publication.join(format!("audit-pin-{index}")),
+                    &ExpectedCall::encode_all(&[pin]),
+                )?;
+                Ok(())
+            })()
+            .map_err(|e| e.to_string())
+        })?;
     eprintln!(
         "proof response {} B in {:?}, verified and paid in {:?}",
         response.len(),
@@ -243,9 +440,6 @@ fn buy(
         eprintln!("identical published callback recovered the same first payment");
     }
     let pin = ExpectedCall::confirmed(policy, &call, *client.terms(), scope)?;
-    evidence
-        .archive
-        .append(evidence.pins.len(), call.nonce(), offer, &response)?;
     evidence.pins.push(pin);
     worker.ack(&frame.to_wire_bytes())?;
     eprintln!(
@@ -255,12 +449,18 @@ fn buy(
         token,
         frame.tick
     );
-    Ok(call)
+    Ok((
+        call,
+        Traffic {
+            accepted: response.len() as u64,
+            sent,
+        },
+    ))
 }
 
 impl Evidence {
     // Keep controller pins and observed Pool5 outcomes off the archive channel.
-    fn check(&self, chain: [u8; 32], paid: [u64; 2], idle: bool) -> Result<()> {
+    fn check(&self, chain: [u8; 32], paid: [u64; 2], idle: bool) -> Result<Vec<u32>> {
         // Separate transport paths do not isolate same-user processes.
         let archive = self.archive.path();
         let mut child = Command::new(env::current_exe()?)
@@ -270,10 +470,13 @@ impl Evidence {
             .env_clear()
             .envs(env::var_os(model::PATH).map(|path| (model::PATH, path)))
             .env("DSIG_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()?;
         let sent = (|| -> Result<()> {
             let mut tx = child.stdin.take().ok_or("missing private child input")?;
+            self.purchase.send(&mut tx)?;
             tx.write_all(&self.scope)?;
             tx.write_all(&ExpectedCall::encode_terms(&self.leases))?;
             for fee in paid {
@@ -290,12 +493,21 @@ impl Evidence {
             return Err(format!("independent audit failed ({})", result.status).into());
         }
         sent?;
-        Ok(())
+        let count = if idle { 2 } else { 4 };
+        if result.stdout.len() != count * 4 {
+            return Err("invalid audited token delivery".into());
+        }
+        Ok(result
+            .stdout
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect())
     }
 }
 
 fn audit(idle: bool) -> Result<()> {
     let mut input = std::io::stdin().lock();
+    let purchase = PurchasePin::receive(&mut input)?;
     let mut scope = [0; 32];
     input.read_exact(&mut scope)?;
     let mut funded = [0; 240];
@@ -326,6 +538,7 @@ fn audit(idle: bool) -> Result<()> {
     if committed != funding_digest(&scope, &terms) {
         return Err("audit terms differ from the retained award".into());
     }
+    purchase.check(&portal, &dir, committed)?;
     let mut replaced = terms;
     replaced[1].payee_owner_root[0] ^= 1;
     assert_ne!(funding_digest(&scope, &replaced), committed);
@@ -334,11 +547,11 @@ fn audit(idle: bool) -> Result<()> {
     // donor tick independently of the archive and the controller's copy.
     let grants = ExpectedCall::check_publications(&expected, &portal, &dir, &terms)?;
     let weights = model::load()?;
-    let verifier = StapledReplayModel::commit(&weights)?;
+    let verifier = replay_model(&weights)?;
     let file = File::open(env::args_os().nth(2).ok_or("missing archive")?)?;
     let report = Archive::verify_funded(
         file,
-        64 << 20,
+        MAX_RESPONSE,
         &verifier,
         &config(),
         model::prompt(),
@@ -373,7 +586,7 @@ fn audit(idle: bool) -> Result<()> {
     *shifted.get_mut(&terms[0].app_tag()).unwrap() -= 1;
     *shifted.get_mut(&terms[1].app_tag()).unwrap() += 1;
     assert!(report.check_effects(&shifted, CAP).is_err());
-    println!(
+    eprintln!(
         "fresh audit: {} response bytes, {} pins bytes, {} tokens, {} paid, ticks {ticks:?}, {} refunded",
         report.response_bytes,
         ExpectedCall::encode_all(&expected).len(),
@@ -381,6 +594,11 @@ fn audit(idle: bool) -> Result<()> {
         report.paid,
         report.reserved - report.paid
     );
+    let mut output = std::io::stdout().lock();
+    for token in &report.tokens {
+        output.write_all(&token.to_le_bytes())?;
+    }
+    output.flush()?;
     Ok(())
 }
 
@@ -577,6 +795,7 @@ impl Controller {
 
 // Only a private pipe carries these keys and externally retained pins.
 struct Restart {
+    purchase: PurchasePin,
     scope: [u8; 32],
     terms: [Terms; 2],
     custody: [u8; 32],
@@ -610,6 +829,8 @@ impl Restart {
         {
             return Err("reopened funding differs from the retained award".into());
         }
+        self.purchase
+            .check(policy.portal, publication, funding_digest(&scope, &terms))?;
         let packet = GenerationHandoff::from_bytes(&fs::read(dir.join("grant"))?, self.grant)?;
         let bytes = fs::read(dir.join(if paid {
             "controller-paid"
@@ -640,7 +861,7 @@ impl Restart {
         let grants = ExpectedCall::check_publications(&pins, policy.portal, publication, &terms)?;
         assert_eq!(grants, [self.grant]);
         let replay = start.elapsed();
-        let archive = ProofFile::resume(archive, 64 << 20, &pins)?;
+        let archive = ProofFile::resume(archive, MAX_RESPONSE, &pins)?;
         eprintln!(
             "controller {} restored {} receipts from {} B in {:?}, proof file checked in {:?}",
             std::process::id(),
@@ -651,12 +872,14 @@ impl Restart {
         );
         Ok((
             Evidence {
+                purchase: self.purchase,
                 scope,
                 archive,
                 pins,
                 publication: publication.to_owned(),
                 leases: terms,
                 history,
+                key: self.key,
             },
             packet,
         ))
@@ -669,18 +892,21 @@ impl Restart {
         archive: &Path,
         operator: &Path,
         opening: escrow::Opening,
-    ) -> Result<()> {
+    ) -> Result<Traffic> {
         let mut child = Command::new(env::current_exe()?)
             .arg("--continue")
             .args([dir, publication, archive, operator])
             .env_clear()
+            .envs(env::var_os(model::PATH).map(|path| (model::PATH, path)))
             .env("DSIG_THREADS", "2")
+            .env("RAYON_NUM_THREADS", "2")
             .envs(env::var_os("DREGG_INFERENCE_CENSUS").map(|v| ("DREGG_INFERENCE_CENSUS", v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         let sent = (|| -> Result<()> {
             let mut tx = child.stdin.take().ok_or("missing private child input")?;
+            self.purchase.send(&mut tx)?;
             for field in [
                 self.scope,
                 self.custody,
@@ -703,11 +929,17 @@ impl Restart {
             return Err(format!("successor process failed ({})", result.status).into());
         }
         sent?;
-        self.frontier = result
+        let reply: [u8; 48] = result
             .stdout
             .try_into()
-            .map_err(|_| "bad returned controller pin")?;
-        Ok(())
+            .map_err(|_| "bad returned controller pin or byte count")?;
+        self.frontier.copy_from_slice(&reply[..32]);
+        let accepted = u64::from_le_bytes(reply[32..40].try_into()?);
+        let sent = u64::from_le_bytes(reply[40..].try_into()?);
+        if !(8..=MAX_RESPONSE as u64).contains(&accepted) || sent != accepted * 2 {
+            return Err("invalid successor first response or retry size".into());
+        }
+        Ok(Traffic { accepted, sent })
     }
 }
 
@@ -721,6 +953,7 @@ fn continue_purchase() -> Result<()> {
     let archive = path()?;
     let operator = path()?;
     let mut input = std::io::stdin().lock();
+    let purchase = PurchasePin::receive(&mut input)?;
     let scope = read(&mut input)?;
     let custody = read(&mut input)?;
     let key = read(&mut input)?;
@@ -731,6 +964,7 @@ fn continue_purchase() -> Result<()> {
     let salt = read(&mut input)?;
     let terms = ExpectedCall::decode_terms(&read::<240>(&mut input)?)?;
     let restart = Restart {
+        purchase,
         scope,
         terms,
         custody,
@@ -745,7 +979,7 @@ fn continue_purchase() -> Result<()> {
     let late = evidence.history.call(&policy, 3)?;
     let paid = policy.checkpoint(&last)?;
     let weights = model::load()?;
-    let model = StapledReplayModel::commit(&weights)?;
+    let model = replay_model(&weights)?;
     let pending = fs::read(dir.join("competing"))?;
     let mut rival = InferenceMeter::resume(
         &model,
@@ -812,7 +1046,7 @@ fn continue_purchase() -> Result<()> {
         None,
     )?;
     second.handoff(&packet.to_bytes(), grant)?;
-    let first_b = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
+    let (first_b, b1) = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
     assert_eq!(first_b.id(), 4);
     assert_eq!(policy.checkpoint(&first_b)?.0, 1);
     evidence.history.check_job(
@@ -824,29 +1058,56 @@ fn continue_purchase() -> Result<()> {
     )?;
     let sealed = evidence.history.seal(&key)?;
     fs::write(dir.join("controller-paid"), &sealed)?;
-    std::io::stdout().lock().write_all(&sha256(&[&sealed]))?;
+    let mut tx = std::io::stdout().lock();
+    tx.write_all(&sha256(&[&sealed]))?;
+    tx.write_all(&b1.accepted.to_le_bytes())?;
+    tx.write_all(&b1.sent.to_le_bytes())?;
     Ok(())
 }
 
 fn market() -> Result<()> {
-    let dir = Scratch::new()?;
-    let operators = [Scratch::new()?, Scratch::new()?];
-    let retained = Scratch::new()?;
-    let proofs = Scratch::new()?;
-    let archive = proofs.0.join("responses");
+    let budget = match env::var("DREGG_SERVICE_BUDGET") {
+        Ok(raw) => buyer_budget(Some(&raw))?,
+        Err(env::VarError::NotPresent) => buyer_budget(None)?,
+        Err(_) => return Err("invalid service budget encoding".into()),
+    };
     let tier = match env::var("DREGG_AUCTION_TIER").as_deref() {
         Ok("Standard128") => SolanaSecurityTier::Standard128,
         Ok("Everyday80") | Err(env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
         _ => return Err("unknown tier".into()),
     };
+    let outputs = bill::Outputs::preflight()?;
+    let result_output = result::Output::preflight()?;
+    if outputs.archive.is_some() && model::real() {
+        return Err("synthetic export requires synthetic weights".into());
+    }
+    let dir = Scratch::new()?;
+    let operators = [Scratch::new()?, Scratch::new()?];
+    let retained = Scratch::new()?;
+    let proofs = Scratch::new()?;
+    let archive = proofs.0.join("responses");
+    let started = Instant::now();
     let (host, deliveries) = escrow::auction()?;
+    let auction_time = started.elapsed();
     let scope = host.pool_scope();
     let mut evidence;
-    let (mut pool, chain, idle) = {
+    let (mut pool, chain, idle, traffic, result_digest) = {
         let weights = model::load()?;
-        let model = StapledReplayModel::commit(&weights)?;
+        let model = replay_model(&weights)?;
+        let started = Instant::now();
         let award = admission::award(&model, scope)?;
+        let bidding_time = started.elapsed();
         let plan = &award.plan;
+        if plan.reserved > budget || plan.reserved != CAP || plan.leases.len() != 2 {
+            return Err("selected leases exceed the approved split".into());
+        }
+        // Keep the local runner's receipt lines stable for existing users.
+        println!(
+            "3 signed offers ({} B) → two proposed leases, cap {}",
+            3 * dreggference_sdk::provider_market::SignedOffer::LEN,
+            plan.reserved
+        );
+        let pinned_plan = plan.request.model_plan;
         let custody = SeedSource::OsEntropy.draw(b"network/payer");
         let client = |i: usize| {
             let l = &plan.leases[i];
@@ -870,23 +1131,56 @@ fn market() -> Result<()> {
         assert_eq!(a.plan_digest(), plan.request.model_plan);
         let terms = [*a.terms(), *b.terms()];
         plan.check_terms(&terms)?;
-        let pool = escrow::fund(host, deliveries, terms, tier, &award)?;
-        assert_eq!(pool.pool().pool_scope(), scope);
         let mut controller = Controller::new()?;
+        let started = Instant::now();
+        println!("DREGG_PHASE_V1 funding");
+        let (pool, order) = grant::purchase(
+            &mut controller.lair.bushel,
+            plan,
+            &terms,
+            scope,
+            CAP,
+            400,
+            tier.tag(),
+            |_| escrow::fund(host, deliveries, terms, tier, &award),
+        )?;
+        let funding_time = started.elapsed();
+        // Funding has consumed the signed capacity holds. Neither the
+        // bidding keys nor the operator processes take part in replay.
+        let purchase = PurchasePin {
+            order,
+            reservations: award.reservation_pin()?,
+            tier: tier.tag(),
+        };
+        drop(award);
+        println!(
+            "Both fixture operators accepted the channel commitments and confirmed activation"
+        );
+        assert_eq!(pool.pool().pool_scope(), scope);
+        eprintln!("Local auction {auction_time:?}, solicitation and selection {bidding_time:?}, acceptance and funding {funding_time:?}. Reserved {CAP} quote within buyer budget {budget}.");
         let mut policy = controller.policy(&retained.0);
         policy.portal.publish_successor(
             &retained.0,
             funding_key(),
             funding_digest(&scope, &terms),
         )?;
+        policy.portal.publish_successor(
+            &retained.0,
+            purchase_key(),
+            purchase.id(funding_digest(&scope, &terms)),
+        )?;
+        outputs.activate(purchase.id(funding_digest(&scope, &terms)))?;
         evidence = Evidence {
+            purchase,
             scope,
-            archive: ProofFile::create(&archive, 64 << 20)?,
+            archive: ProofFile::create(&archive, MAX_RESPONSE)?,
             history: ControllerHistory::new_network(&policy, scope, terms)?,
+            key: SeedSource::OsEntropy.draw(b"network/controller"),
             pins: vec![],
             publication: retained.0.clone(),
             leases: terms,
         };
+        println!("DREGG_PHASE_V1 service");
         let mut first = open(&operators[0].0, &pool, 0, None)?;
         let donor = Donor {
             dir: &dir.0,
@@ -895,8 +1189,8 @@ fn market() -> Result<()> {
             scope,
             terms: terms[0],
         };
-        buy(&mut first, &mut a, &mut policy, &mut evidence, Some(&donor))?;
-        let last = buy(&mut first, &mut a, &mut policy, &mut evidence, None)?;
+        let (_, a1) = buy(&mut first, &mut a, &mut policy, &mut evidence, Some(&donor))?;
+        let (last, a2) = buy(&mut first, &mut a, &mut policy, &mut evidence, None)?;
         let earned_a = sha256(&[&first.voucher()?]);
         // A second buyer replica requests a genuine third result while A
         // is still active. Delay delivery until the transfer has committed.
@@ -914,11 +1208,15 @@ fn market() -> Result<()> {
         )?;
         let late = policy.request(&mut rival, first.offer()?)?;
         evidence.history.observe(&policy, &late)?;
-        let key = SeedSource::OsEntropy.draw(b"network/controller");
+        let key = evidence.key;
         let prior = evidence.history.seal(&key)?;
         let prior_pin = sha256(&[&prior]);
         fs::write(dir.0.join("controller-prior"), prior)?;
-        fs::write(dir.0.join("late"), first.respond(late.nonce())?)?;
+        let late_bytes = {
+            let body = first.respond(late.nonce())?;
+            fs::write(dir.0.join("late"), &body)?;
+            body.len() as u64
+        };
         drop(rival);
         drop(first);
         // The old worker cannot assist the handoff. Only the client
@@ -927,16 +1225,13 @@ fn market() -> Result<()> {
             .portal
             .advance_era(405)
             .map_err(|e| format!("{e:?}"))?;
+        println!("DREGG_PHASE_V1 handoff");
         let (b, packet, pin) =
             resume_transfer(a, b, &last, &policy, &model, &dir.0, scope, &custody)?;
         evidence.history.transfer(&policy, &packet)?;
-        evidence.history.check_job(
-            plan.request.model_plan,
-            model::prompt(),
-            TEMP,
-            packet.tokens(),
-            None,
-        )?;
+        evidence
+            .history
+            .check_job(pinned_plan, model::prompt(), TEMP, packet.tokens(), None)?;
         assert!(evidence
             .check_active(policy.portal, &terms[0], paid.0, None)
             .is_err());
@@ -991,6 +1286,7 @@ fn market() -> Result<()> {
             println!("pre-transfer controller recovered the identical published grant");
         }
         let mut restart = Restart {
+            purchase: evidence.purchase,
             scope,
             terms,
             custody,
@@ -1004,8 +1300,8 @@ fn market() -> Result<()> {
         drop(controller);
 
         // A different process reopens the buyer and signs off on B1.
-        // It returns only the new controller pin over its private pipe.
-        restart.continue_elsewhere(
+        // It returns the new controller pin and both byte counts privately.
+        let b1 = restart.continue_elsewhere(
             &dir.0,
             &retained.0,
             &archive,
@@ -1071,7 +1367,7 @@ fn market() -> Result<()> {
                 terms,
                 [&dir.0.join("buyer-0"), &successor],
                 [&custody, &custody],
-                plan.request.model_plan,
+                pinned_plan,
                 model::prompt(),
                 TEMP,
                 &dir.0.join("transfer"),
@@ -1087,7 +1383,7 @@ fn market() -> Result<()> {
             terms,
             [&dir.0.join("buyer-0"), &successor],
             [&custody, &custody],
-            plan.request.model_plan,
+            pinned_plan,
             model::prompt(),
             TEMP,
             &dir.0.join("transfer"),
@@ -1123,7 +1419,7 @@ fn market() -> Result<()> {
         )?;
         assert_eq!((b.released(), b.chain().steps_taken()), (1, 3));
         evidence.history.check_job(
-            plan.request.model_plan,
+            pinned_plan,
             model::prompt(),
             TEMP,
             &[packet.tokens(), b.tokens()].concat(),
@@ -1131,19 +1427,22 @@ fn market() -> Result<()> {
         )?;
         let mut second = open(&operators[1].0, &pool, 1, Some(1))?;
         second.handoff(&packet.to_bytes(), pin)?;
-        buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
+        let (_, b2) = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
         assert_eq!(b.chain().steps_taken(), 4);
         evidence.history.check_job(
-            plan.request.model_plan,
+            pinned_plan,
             model::prompt(),
             TEMP,
             &[packet.tokens(), b.tokens()].concat(),
             None,
         )?;
-        (pool, b.chain().digest(), idle)
+        let traffic = [Traffic::pair(a1, a2, late_bytes), Traffic::pair(b1, b2, 0)];
+        let result_digest = result::token_digest(&[packet.tokens(), b.tokens()].concat());
+        (pool, b.chain().digest(), idle, traffic, result_digest)
     };
     // Fresh worker processes need no model for collection. The client and
     // both workers' forward states have left the system.
+    println!("DREGG_PHASE_V1 settlement");
     let frames = [
         open(&operators[0].0, &pool, 0, Some(2))?.voucher()?,
         open(&operators[1].0, &pool, 1, Some(2))?.voucher()?,
@@ -1159,16 +1458,150 @@ fn market() -> Result<()> {
         ),
         (132, 110, 136, 140)
     );
-    evidence.check(chain, balances.paid, false)
+    println!("DREGG_PHASE_V1 audit");
+    bill::finish(&outputs, &evidence, chain, &balances, tier, |tokens| {
+        result_output.finish(
+            evidence
+                .purchase
+                .id(funding_digest(&evidence.scope, &evidence.leases)),
+            tokens,
+            result_digest,
+        )
+    })?;
+    if let Some(path) = outputs.archive {
+        export_synthetic(evidence.archive.path(), &path)?;
+    }
+    let [a, b] = traffic;
+    let pa = a.illustrative_rate()?;
+    let pb = b.illustrative_rate()?;
+    eprintln!(
+        "Unpaid response bytes include {} from A's late proof and {} from B's retry.",
+        a.sent - a.accepted,
+        b.sent - b.accepted
+    );
+    eprintln!(
+        "Illustrative break-even per paid tick is {pa} and {pb} quote, assuming 1 fixed per lease, 1 per started MiB of all response bodies sent and zero marginal compute."
+    );
+    println!(
+        "DREGG_COST_V2 {} {} {} {} {pa} {pb}",
+        a.accepted, b.accepted, a.sent, b.sent
+    );
+    Ok(())
+}
+
+// Deliberate opt-in for offline replication probes. Keep journals, keys,
+// payment frames, handoff grants and controller records out of the export.
+#[cfg(unix)]
+fn export_synthetic(source: &Path, destination: &Path) -> Result<()> {
+    const LIMIT: u64 = 17 << 20; // Four synthetic responses at 4 MiB plus framing.
+    let mut bytes = Vec::new();
+    File::open(source)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if model::real() || bytes.len() as u64 > LIMIT || !bytes.starts_with(b"DRGAUD01") {
+        return Err("invalid synthetic archive".into());
+    }
+    bill::save_new(destination, &bytes)?;
+    let digest = sha256(&[&bytes]).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    println!("DREGG_SYNTHETIC_SHA256 {digest}");
+    Ok(())
+}
+#[cfg(not(unix))]
+fn export_synthetic(_source: &Path, _destination: &Path) -> Result<()> {
+    Err("private synthetic export needs Unix file permissions".into())
 }
 
 fn main() -> Result<()> {
     match env::args().nth(1).as_deref() {
-        Some("--continue") if !model::real() => continue_purchase(),
+        Some("--operator") => operator::serve(),
+        Some("--continue") => continue_purchase(),
         Some("--worker") => Ok(worker::serve()?),
         Some("--audit") => audit(false),
         Some("--audit-idle") => audit(true),
-        Some("--synthetic") if !model::real() => market(),
-        _ => Err("Local fixture only. Unset DREGG_BONSAI_2B_GGUF and pass --synthetic.".into()),
+        Some("--synthetic") if !model::real() && env::args_os().len() == 2 => market(),
+        Some("--registered-local") if model::real() && env::args_os().len() == 2 => {
+            eprintln!("Registered Bonsai 2B, local test balances and provider identities. No live transactions.");
+            market()
+        }
+        Some("--help" | "-h") => {
+            println!("service_network --synthetic           Unset DREGG_BONSAI_2B_GGUF
+service_network --registered-local    Set DREGG_BONSAI_2B_GGUF to the pinned model
+Local auction and ledger in both modes. DREGG_SERVICE_BUDGET accepts 20 through 140 quote.
+DREGG_AUCTION_TIER selects Everyday80 (default) or Standard128.
+DREGG_ORDER_PIN saves the activated purchase ID before service to a new absolute path.
+DREGG_RESULT saves the audited token IDs to a new private file.
+DREGG_BILL saves a private JSON bill to a new absolute path after the final audit.
+DREGG_SYNTHETIC_ARCHIVE saves only synthetic proof records to a new absolute file.
+Use paid-inference --help for the native funded wallet workflow.");
+            Ok(())
+        }
+        _ => Err("Choose --synthetic without DREGG_BONSAI_2B_GGUF or --registered-local with the pinned file.".into()),
     }
+}
+
+#[test]
+fn budget_covers_only_the_fixed_auction_reservation() {
+    assert_eq!(buyer_budget(None).unwrap(), 20);
+    for n in [20u64, 21, 140] {
+        assert_eq!(buyer_budget(Some(&n.to_string())).unwrap(), n);
+    }
+    for bad in [
+        "",
+        "0",
+        "19",
+        "141",
+        "+20",
+        "20.0",
+        "20 ",
+        "18446744073709551616",
+    ] {
+        assert!(buyer_budget(Some(bad)).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_archive_export_is_private_and_exclusive() {
+    use std::os::unix::{fs::symlink, fs::PermissionsExt};
+    let dir = Scratch::new().unwrap();
+    let source = dir.0.join("src");
+    let target = dir.0.join("out");
+    fs::write(&source, b"DRGAUD01").unwrap();
+    if model::real() {
+        assert!(export_synthetic(&source, &target).is_err());
+        assert!(!target.exists());
+        return;
+    }
+    export_synthetic(&source, &target).unwrap();
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    fs::write(&source, b"DRGAUD01changed").unwrap();
+    assert!(export_synthetic(&source, &target).is_err());
+    let alias = dir.0.join("alias");
+    symlink(&target, &alias).unwrap();
+    assert!(export_synthetic(&source, &alias).is_err());
+    assert_eq!(fs::read(target).unwrap(), b"DRGAUD01");
+}
+
+#[test]
+fn traffic_counts_unpaid_bytes_without_adding_ticks() {
+    let pass = Traffic {
+        accepted: 1 << 19,
+        sent: 1 << 19,
+    };
+    let retry = Traffic {
+        accepted: pass.accepted,
+        sent: pass.sent * 2,
+    };
+    let a = Traffic::pair(pass, pass, 1);
+    let b = Traffic::pair(retry, pass, 0);
+    assert_eq!(a.accepted, 1 << 20);
+    assert_eq!(a.accepted, b.accepted);
+    assert_eq!(a.sent, (1 << 20) + 1);
+    assert_eq!(b.sent, 3 << 19);
+    assert_eq!(Traffic::pair(pass, pass, 0).illustrative_rate().unwrap(), 1);
+    assert_eq!(a.illustrative_rate().unwrap(), 2);
+    assert_eq!(b.illustrative_rate().unwrap(), 2);
 }
