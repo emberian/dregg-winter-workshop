@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Explicit local integration run. Uses the real registered model, two
+# independent buyer processes and the normal cold settlement commands.
+set -euo pipefail
+umask 077
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "usage: check-resident-market MODEL NEW_PRIVATE_DIR [ROW_CACHE]" >&2
+    exit 2
+fi
+model=$1
+root=$2
+market=${VERIFIED_PURCHASE:-verified_purchase}
+checks=$(dirname "$0")
+export RAYON_NUM_THREADS=2 DSIG_THREADS=2
+mkdir -m 700 "$root"
+mkdir "$root/orders"
+export DREGG_OPERATOR_DIR="$root/operator"
+unset DREGG_STOP_AFTER_RESPONSE DREGG_BUYER_HEAD DREGG_CUT_BUYER_ADMISSION
+DREGG_DROP_FIRST_RESPONSE=1 DREGG_DROP_FIRST_PAYMENT=1 "$market" --operator "$model" "$root/operator" "$root/orders" 3 5 2 >"$root/operator.log" 2>&1 &
+server=$!
+cleanup() {
+    if [[ -n $server ]]; then
+        kill "$server" 2>/dev/null || true
+        wait "$server" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+for attempt in {1..300}; do
+    if [[ -f "$root/operator/provider" ]]; then break; fi
+    kill -0 "$server"
+    sleep 0.2
+done
+# The launcher provisions the trusted local directory. A remote peer
+# must never be able to add its own trusted operator key.
+cp "$root/operator/provider" "$root/directory"
+if [[ $# == 3 ]]; then cp "$3" "$root/operator/rows"; fi
+buy() {
+    local name=$1 identity=$2 prompt=$3 capacity=$4 budget=$5
+    local dir="$root/orders/$name"
+    DREGG_LOCAL_BUYER=$identity "$market" --buy "$model" "$dir" "$prompt" 1 "$capacity" 5 "$budget" "$root/directory" >"$root/$name.json" 2>"$root/$name.log"
+    test -s "$dir/result.json"
+    test ! -e "$dir/worker"
+}
+buy first 42 760,314 4 14
+buy second 44 760,6511,314 1 5
+wait "$server"
+server=
+# Both wallets must still close when the operator process is gone.
+finish() {
+    local name=$1 identity=$2 capacity=$3 pin
+    pin=$(awk '/Retain ledger pin/{print $NF}' "$root/$name.log")
+    test -n "$pin"
+    DREGG_LOCAL_BUYER=$identity "$checks/check-registered-close" "$root/orders/$name" "$capacity" 3 1 "$pin" >"$root/$name.bill"
+    cat "$root/$name.bill"
+}
+finish first 42 4
+finish second 44 1
+test "$(awk '/Reconnecting after interrupted step/{n++} END{print n+0}' "$root/first.log")" = 2
+test "$(awk '/registered model loaded/{n++} END{print n+0}' "$root/operator.log")" = 1

@@ -30,6 +30,14 @@ pub struct Book {
 }
 
 pub fn book() -> Result<Book, String> {
+    book_for_buyer(42)
+}
+
+/// Explicit fixture identity; clearing still receives only public descriptors.
+pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
+    if !matches!(buyer, 42 | 44) {
+        return Err("unsupported local fixture buyer".into());
+    }
     let domain = ChainDomain::Solana {
         program_id: [1; 32],
         cluster_genesis: [2; 32],
@@ -41,7 +49,7 @@ pub fn book() -> Result<Book, String> {
             .map(|wallet| wallet.descriptor())
             .map_err(err)
     };
-    let recipients = [descriptor(41)?, descriptor(42)?];
+    let recipients = [descriptor(41)?, descriptor(buyer)?];
     let locks = [0, 1].map(|i| {
         let buy = i == 1;
         FundedOrder {
@@ -92,7 +100,11 @@ impl Book {
 
 /// Return both public delivery records in order of admission, seller then buyer.
 pub fn auction() -> Result<(ChainShieldedPool, [AuctionDelivery; 2]), String> {
-    let book = book()?;
+    auction_for_buyer(42)
+}
+
+pub fn auction_for_buyer(buyer: u8) -> Result<(ChainShieldedPool, [AuctionDelivery; 2]), String> {
+    let book = book_for_buyer(buyer)?;
     let cert = book.clear()?;
     let Book {
         domain,
