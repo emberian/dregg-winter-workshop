@@ -9,7 +9,9 @@
 //! the note. This local adapter requires an authenticated pool and clock,
 //! including its nullifier set. It cannot establish remote finality.
 
-use crate::dreggfi_router::{ChainDomain, ChainShieldedPool, WalletPublicDescriptor};
+use crate::dreggfi_router::{
+    ChainDomain, ChainShieldedPool, DreggFiClientWallet, PayWordStatus, WalletPublicDescriptor,
+};
 use dreggference_wire::{
     pool5::{pool5_nullifier, DrgPool5Note, POOL5_QUAD_DEPTH},
     pool5_payword::{
@@ -44,6 +46,31 @@ pub enum WatchAction {
     },
     /// The channel nullifier was consumed. Check wallet delivery separately.
     Closed,
+}
+
+/// Facts about the channel at an authenticated snapshot. An unspent
+/// nullifier says nothing about packets still in flight. A consumed
+/// nullifier on its own cannot identify the winning payout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettlementStatus {
+    Unspent,
+    ConsumedUnknown,
+    /// Amounts from the payer's checked settlement history, including a
+    /// possible timeout (zero ticks). This cannot identify a submitting peer.
+    Applied {
+        ticks: u64,
+        paid: u64,
+        refunded: u64,
+        refund_spent: bool,
+    },
+}
+
+/// Keep the original opening and payer authority on the wallet side.
+/// These inputs never go into the watch slot or a delegate's ticket.
+pub struct PayerEvidence<'a> {
+    pub wallet: &'a DreggFiClientWallet,
+    pub channel: &'a DrgPool5Note,
+    pub secret: &'a [u8; 32],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,6 +262,69 @@ impl ServiceWatch {
             });
         }
         Ok(WatchAction::Wait)
+    }
+
+    /// Refresh the watch without reserving a collection or issuing a tick.
+    /// An unavailable history leaves the outcome unresolved. A mismatched
+    /// payer or opening is an error, even if the same pool contains both notes.
+    pub fn settlement_status(
+        &mut self,
+        pool: &ChainShieldedPool,
+        slot: u64,
+        evidence: Option<PayerEvidence<'_>>,
+    ) -> Result<SettlementStatus, String> {
+        if let Some(p) = &evidence {
+            if p.wallet.owner_root() != self.terms.payer_refund_owner_root
+                || p.channel.commitment() != self.leaf
+                || pool5_nullifier(
+                    &self.terms.channel_key(p.secret),
+                    &self.leaf,
+                    self.index.into(),
+                    &self.scope,
+                ) != self.nullifier
+            {
+                return Err("payer evidence for a different lease".into());
+            }
+        }
+        if self.plan(pool, slot)? != WatchAction::Closed {
+            return Ok(SettlementStatus::Unspent);
+        }
+        let Some(payer) = evidence else {
+            return Ok(SettlementStatus::ConsumedUnknown);
+        };
+        let (ticks, refunded, refund_spent) = match payer.wallet.payword_status(
+            pool,
+            &self.terms,
+            payer.channel,
+            self.index.into(),
+            payer.secret,
+        ) {
+            Ok(PayWordStatus::Exhausted) => (self.terms.max_ticks, 0, false),
+            Ok(PayWordStatus::Refund {
+                ticks,
+                output,
+                spent,
+            }) => (ticks, output.note.amount, spent),
+            Ok(PayWordStatus::Open) => return Err("conflicting PayWord consumption".into()),
+            Err(_) => return Ok(SettlementStatus::ConsumedUnknown),
+        };
+        let paid = ticks
+            .checked_mul(self.terms.unit_price)
+            .ok_or("invalid settled amount")?;
+        if ticks > self.terms.max_ticks || paid.checked_add(refunded) != Some(payer.channel.amount)
+        {
+            return Err("inconsistent lease payout".into());
+        }
+        Ok(SettlementStatus::Applied {
+            ticks,
+            paid,
+            refunded,
+            refund_spent,
+        })
+    }
+
+    pub(crate) fn verified_ticks(&self) -> u32 {
+        self.ticks
     }
 
     /// Reserve this submission attempt before handing a request to the

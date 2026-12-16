@@ -6,6 +6,7 @@
 use super::*;
 use dreggference_sdk::pool_tab::row::market::{Attempt, RiskAccount};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, BufWriter};
 
 /// One signature and no priority field in the v1 driver. Applies to the
 /// local fee schedule. A different cluster needs its own verified bound.
@@ -47,7 +48,9 @@ fn lock(path: &Path) -> Result<File, ChainError> {
 
 impl SponsorBook {
     /// Explicit creation only. Refuse to replace the journal, including
-    /// where state was written in an older format.
+    /// where state was written in an older format. One signature fee permits
+    /// cleanup only. Settlement needs at least two fees for its first packet
+    /// and the cleanup reserve. Use raise_limit to approve more later.
     pub fn create(path: &Path, payer: Address, budget: u64) -> Result<(), ChainError> {
         let _guard = lock(path)?;
         if budget < SIGNATURE_FEE {
@@ -80,8 +83,13 @@ impl SponsorBook {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, self).map_err(|_| bad("journal encode"))?;
-        tmp.flush()?;
+        // Avoid one syscall per JSON fragment as the ticket history grows.
+        // Flush explicitly so an I/O error cannot be lost in BufWriter::drop.
+        {
+            let mut writer = BufWriter::new(tmp.as_file_mut());
+            serde_json::to_writer(&mut writer, self).map_err(|_| bad("journal encode"))?;
+            writer.flush()?;
+        }
         tmp.as_file().sync_all()?;
         if create {
             tmp.persist_noclobber(path).map_err(|e| e.error)?;
@@ -99,8 +107,9 @@ impl SponsorBook {
     }
 
     pub fn read(path: &Path) -> Result<Self, ChainError> {
+        let reader = BufReader::new(File::open(path)?);
         let book: Self =
-            serde_json::from_reader(File::open(path)?).map_err(|_| bad("invalid sponsor book"))?;
+            serde_json::from_reader(reader).map_err(|_| bad("invalid sponsor book"))?;
         let mut serials = BTreeSet::new();
         let mut signatures = BTreeSet::new();
         for s in book.states() {
@@ -179,12 +188,25 @@ impl<'a> Journal<'a> {
         }
         let key = job.obligation()?;
         let attempts = book.obligations.entry(key.clone()).or_default();
-        if !close && attempts.iter().any(|(id, s)| id != &attempt && !s.closed) {
+        // Recovery may close an existing stage. A request carrying a
+        // different proof must not install a second active attempt that
+        // blocks the original holder from reconciling its signed packet.
+        if (!close || !attempts.contains_key(&attempt))
+            && attempts.iter().any(|(id, s)| id != &attempt && !s.closed)
+        {
             return Err(bad(
                 "another attempt for this obligation must be reconciled or closed",
             ));
         }
-        attempts.entry(attempt.clone()).or_default();
+        let state = attempts.entry(attempt.clone()).or_default();
+        if close && !state.cancelling && !state.closed && state.settled.is_none() {
+            // Linearize cancellation under the same lock as ticket issuance.
+            // Never wait for a possibly lost RPC reply before recording it.
+            state.cancelling = true;
+            book.save(path, false)?;
+            #[cfg(test)]
+            super::tests::disruption::cut("cancelled");
+        }
         Ok(Self {
             _guard: guard,
             path,
@@ -212,6 +234,9 @@ impl<'a> Journal<'a> {
     pub fn ticket(&self, kind: Kind) -> Result<u64, ChainError> {
         if self.state().pending.is_some() {
             return Err(bad("reconcile pending sponsor ticket first"));
+        }
+        if self.state().cancelling && kind != Kind::Close {
+            return Err(bad("stage cancellation in progress; resume close"));
         }
         // The current attempt may draw its own cleanup reserve only for
         // closing. All other attempts retain theirs even across a crash.

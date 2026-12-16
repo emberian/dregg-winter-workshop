@@ -12,7 +12,7 @@ use dsig_solana_wire::{pcs::SolanaSecurityTier, wire::*, wprg::VkView};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Write};
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub program: [u8; 32],
     pub pool_id: [u8; 32],
@@ -65,6 +65,17 @@ fn bad(s: &str) -> ChainError {
     ChainError::Decode(s.into())
 }
 impl Route {
+    /// Only the envelope builder and package verifier accept a route template.
+    /// Zero requests the actual randomized delivery digest. A supplied nonzero
+    /// digest is a pin and must match. Proof verification never uses a wildcard.
+    pub(crate) fn bind_delivery(mut self, digest: [u8; 32]) -> Result<Self, ChainError> {
+        if self.memo_hash != [0; 32] && self.memo_hash != digest {
+            return Err(bad("settlement delivery digest mismatch"));
+        }
+        self.memo_hash = digest;
+        Ok(self)
+    }
+
     fn binding(&self, scope: &[u8; 32], expiry: u64, mode: u64) -> [u8; 32] {
         pool5_payword_binding(
             &self.program,
@@ -102,6 +113,10 @@ struct State {
     charges: Vec<risk::Charge>,
     pending: Option<Packet>,
     settled: Option<String>,
+    // A close request survives an interrupted status lookup. An older
+    // settlement controller may still reconcile, but cannot resume sending.
+    #[serde(default)]
+    cancelling: bool,
     closed: bool,
     reserve_close: bool,
 }
@@ -188,15 +203,9 @@ impl Job {
         let (expected, _) = claim
             .build_statement_and_trace()
             .map_err(|_| bad("invalid claim"))?;
-        let saved = self.route;
         if self.tier != tier.tag()
             || self.scope != claim.pool_scope
-            || saved.program != route.program
-            || saved.pool_id != route.pool_id
-            || saved.verifier != route.verifier
-            || saved.vk != route.vk
-            || saved.recipient != route.recipient
-            || saved.recipient_token != route.recipient_token
+            || self.route != route.bind_delivery(self.memo_hash())?
             || args.nullifier != expected.nf
             || args.expiry_slot != expected.expiry_slot
             || args.settle_mode != expected.settle_mode
@@ -306,6 +315,8 @@ impl Job {
     }
     /// Cancel an unfinished upload and reclaim rent. This never refunds
     /// channel funds. To do that, prove a separate k=0 job after expiry.
+    /// Cancellation is durable for this proof and signer. An already sent
+    /// transaction may still land. Resume close until Confirmed or Closed.
     pub fn close(
         &self,
         rpc: &mut RpcChainClient,
@@ -375,6 +386,9 @@ impl Job {
         if s.pending.is_some() {
             return reconcile(rpc, self, &mut journal, close, session.can_retry());
         }
+        if !close && s.cancelling {
+            return Err(bad("stage cancellation in progress; resume close"));
+        }
         let s = journal.state_mut();
         let verifier = Address::from(r.verifier);
         let vk = Address::from(r.vk);
@@ -420,6 +434,20 @@ impl Job {
                 s.reserve_close = false;
                 journal.save()?;
                 return Ok(Progress::Confirmed { signature, slot });
+            }
+            if close
+                && s.charges
+                    .iter()
+                    .any(|c| c.kind == Kind::Consume && c.unknown)
+            {
+                // The spend can erase the stage before its signature becomes
+                // searchable. Closing now would make later recovery terminal.
+                // Pin this bank so a stale snapshot cannot hide the marker.
+                s.slot = slot;
+                journal.save()?;
+                return Err(bad(
+                    "payment outcome unknown at occupied nullifier; resume close",
+                ));
             }
         }
         s.slot = slot;
@@ -525,6 +553,8 @@ impl Job {
             hash: hash.to_string(),
             last_valid,
         })?;
+        #[cfg(test)]
+        tests::disruption::cut("prepared");
         broadcast(rpc, journal.state().pending.as_ref().unwrap())
     }
 }
@@ -632,8 +662,11 @@ fn reconcile(
             "isBlockhashValid",
             json!([p.hash,{"commitment":"confirmed","minContextSlot":s.slot}]),
         )?;
-        if valid["value"] == true {
-            if close && p.kind != Kind::Close {
+        let valid = valid["value"]
+            .as_bool()
+            .ok_or_else(|| bad("invalid blockhash validity response"))?;
+        if valid {
+            if (close || s.cancelling) && p.kind != Kind::Close {
                 return Ok(Progress::Pending(p.signature.clone()));
             }
             return broadcast(rpc, p);
@@ -644,7 +677,7 @@ fn reconcile(
             .rpc_call("getBlockHeight", json!([{"commitment":"finalized"}]))?
             .as_u64()
             .ok_or_else(|| bad("block height"))?;
-        if valid["value"] != false || height <= p.last_valid {
+        if height <= p.last_valid {
             return Ok(Progress::Pending(p.signature.clone()));
         }
         journal.record(true)?;
@@ -669,6 +702,8 @@ fn reconcile(
     if err.is_null() && p.kind == Kind::Consume {
         job.check_marker(rpc, slot)?;
     }
+    #[cfg(test)]
+    tests::disruption::cut("confirmed");
     let p = journal.record(false)?;
     let s = journal.state_mut();
     s.slot = slot;

@@ -9,7 +9,7 @@ use dreggference_sdk::{
         DelegatedWatch as Controller, WatchTime, OBSERVE as READ, REQUEST_COLLECTION as SCHEDULE,
     },
     dreggfi_router::{ChainDomain, ChainShieldedPool, DreggFiClientWallet},
-    service_watch::{ServiceWatch, WatchAction},
+    service_watch::{PayerEvidence, ServiceWatch, SettlementStatus, WatchAction},
 };
 use dreggference_wire::{
     pool5::{pool5_nullifier, POOL5_QUAD_DEPTH},
@@ -195,6 +195,10 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
         .schedule(&mut host, &pool, now(410), &retry)
         .is_err());
     assert_eq!(control.plan(&pool, 410).unwrap(), WatchAction::Closed);
+    let status = control.progress(&host, &pool, now(410), None).unwrap();
+    assert_eq!(status.settlement, SettlementStatus::ConsumedUnknown);
+    assert_eq!(status.payout_matches_attempt(), None);
+    assert!(status.pending.is_none());
 }
 
 /// A cumulative DTIK is real payment evidence. The local Pool5 mirror and
@@ -398,17 +402,85 @@ fn delegated_watch_durable_request_to_two_wallets() {
         grant_era: 90,
         pool_slot: 412,
     };
-    let approved = control.schedule(&mut host, &pool, deadline, &tag).unwrap();
-    assert_eq!(approved, expected);
-    let (submitted, latest) = control.checkpoint(&controller_key).unwrap();
+    // A cancellation consumes the exact unanswered request only. This
+    // alternate run starts with the same committed observation.
+    let mut cancelled = reopen(411);
+    assert!(cancelled.cancel_pending([0; 32]).is_err());
+    cancelled.cancel_pending(pin).unwrap();
+    let (cancel_bytes, cancel_head) = cancelled.checkpoint(&controller_key).unwrap();
+    drop(cancelled);
+    let mut cancelled = Controller::restore(
+        &pool,
+        411,
+        terms,
+        &controller,
+        auth,
+        recipient.clone(),
+        &cancel_bytes,
+        cancel_head,
+    )
+    .unwrap();
+    assert!(cancelled
+        .schedule(&mut host, &pool, deadline, &tag)
+        .is_err());
+    let status = cancelled.progress(&host, &pool, deadline, None).unwrap();
+    assert_eq!(status.last_cancelled, Some(pin));
+    assert_eq!(status.pending, None);
+    assert_eq!(status.last_attempt, None);
+    assert_eq!(status.verified_ticks, 3);
+    assert_eq!(status.settlement, SettlementStatus::Unspent);
+    assert_eq!(cancelled.plan(&pool, 412).unwrap(), expected);
+
+    // No external job is permitted on a failed durable reservation.
+    assert!(reopen(411)
+        .schedule_durable(
+            &mut host,
+            &pool,
+            deadline,
+            &tag,
+            &controller_key,
+            |_, _, _| Err("storage unavailable".into())
+        )
+        .is_err());
+    let mut committed = None;
+    let (control, attempt) = control
+        .schedule_durable(
+            &mut host,
+            &pool,
+            deadline,
+            &tag,
+            &controller_key,
+            |a, b, h| {
+                committed = Some((a, b, h));
+                Ok(())
+            },
+        )
+        .unwrap();
     drop(control);
+    let (persisted, submitted, latest) = committed.unwrap();
+    assert_eq!(attempt, persisted);
+    assert_eq!(attempt.request_id, auth.collection_message(&cap, &pin));
+    assert_eq!((attempt.grant_era, attempt.pool_slot), (90, 412));
+    let mut changed = submitted.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(Controller::restore(
+        &pool,
+        412,
+        terms,
+        &controller,
+        auth,
+        recipient.clone(),
+        &changed,
+        latest
+    )
+    .is_err());
     let mut control = Controller::restore(
         &pool,
         412,
         terms,
         &controller,
         auth,
-        recipient,
+        recipient.clone(),
         &submitted,
         latest,
     )
@@ -416,11 +488,15 @@ fn delegated_watch_durable_request_to_two_wallets() {
     assert_eq!(control.plan(&pool, 412).unwrap(), WatchAction::Recheck);
     assert!(control.schedule(&mut host, &pool, deadline, &tag).is_err());
 
+    assert!(control.cancel_pending(pin).is_err());
+    let lost = control.progress(&host, &pool, deadline, None).unwrap();
+    assert_eq!(lost.last_attempt, Some(attempt));
+    assert_eq!(lost.payout_matches_attempt(), None);
+    assert_eq!(lost.settlement, SettlementStatus::Unspent);
+    drop(control);
     // The controller's decision is only a trigger. The worker separately
     // supplies its own spend authority, payment word and current opening.
-    let WatchAction::Collect { ticks, amount } = approved else {
-        panic!("missing request")
-    };
+    let (ticks, amount) = (attempt.ticks, attempt.amount);
     assert_eq!(ticks, payment.tick);
     let notes = [
         terms.payee_proceeds_note(asset, amount, [2; 24]),
@@ -476,8 +552,81 @@ fn delegated_watch_durable_request_to_two_wallets() {
             frames.clone(),
         )
     };
+    let mut timeout_pool = pool.clone();
     assert_eq!(settle(&mut pool).unwrap(), (1, 2));
     assert!(settle(&mut pool).is_err());
+    // Lose the reply. Reopen only after the grant has expired. No fresh
+    // authorization is available, but the controller can still reconcile.
+    let recovered = |pool: &ChainShieldedPool, slot| {
+        Controller::restore(
+            pool,
+            slot,
+            terms,
+            &controller,
+            auth,
+            recipient.clone(),
+            &submitted,
+            latest,
+        )
+        .unwrap()
+    };
+    let mut control = recovered(&pool, 413);
+    let expired = WatchTime {
+        grant_era: 91,
+        pool_slot: 413,
+    };
+    assert!(control.observe(&host, &pool, expired, |_| Ok(())).is_err());
+    assert!(control.schedule(&mut host, &pool, expired, &tag).is_err());
+    let bare = control.progress(&host, &pool, expired, None).unwrap();
+    assert_eq!(bare.last_attempt, Some(attempt));
+    assert_eq!(bare.settlement, SettlementStatus::ConsumedUnknown);
+    assert_eq!(bare.payout_matches_attempt(), None);
+    let evidence = || PayerEvidence {
+        wallet: &buyer,
+        channel: &note,
+        secret: &secret,
+    };
+    assert!(control
+        .progress(
+            &host,
+            &pool,
+            expired,
+            Some(PayerEvidence {
+                wallet: &worker,
+                ..evidence()
+            })
+        )
+        .is_err());
+    assert!(control
+        .progress(
+            &host,
+            &pool,
+            expired,
+            Some(PayerEvidence {
+                secret: &[0; 32],
+                ..evidence()
+            })
+        )
+        .is_err());
+    let applied = control
+        .progress(&host, &pool, expired, Some(evidence()))
+        .unwrap();
+    assert_eq!(
+        applied.settlement,
+        SettlementStatus::Applied {
+            ticks: 3,
+            paid: 6,
+            refunded: 4,
+            refund_spent: false
+        }
+    );
+    assert_eq!(applied.payout_matches_attempt(), Some(true));
+    assert_eq!(
+        control
+            .progress(&host, &pool, expired, Some(evidence()))
+            .unwrap(),
+        applied
+    );
     assert_eq!(control.plan(&pool, 413).unwrap(), WatchAction::Closed);
     let commitments = [statement.payee_proceeds_cm, statement.payer_refund_cm];
     for (i, w) in [wallet(11), wallet(12)].iter().enumerate() {
@@ -499,4 +648,69 @@ fn delegated_watch_durable_request_to_two_wallets() {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].note, notes[i]);
     }
+
+    // A second branch from the same unspent snapshot loses the race to
+    // timeout. The same submitted record must report the other outcome.
+    use dreggference_sdk::dreggfi_router::seal_dreggfi_discovery_memo;
+    use dreggference_wire::pool5_payword::PAYWORD_SETTLE_MODE_REFUND;
+    let refund = terms.payer_refund_note(asset, 10, salt);
+    let desc = buyer.descriptor();
+    let envelope =
+        seal_dreggfi_discovery_memo(&desc.ek_1024, &desc.dir_id, &scope, &refund, 1, &[]).unwrap();
+    let memo = pool5_joinsplit_memo_hash(&[&envelope]);
+    let payer_auth = FaceIdPrfCustody::from_prf_secret([12; 32]).unwrap();
+    let mut timeout = witness;
+    timeout.k = 0;
+    timeout.tick_preimage = terms.pay_root;
+    timeout.auth_sk = *payer_auth.sk_spend();
+    timeout.binding = pool5_payword_binding(
+        &[2; 32],
+        &[3; 32],
+        &scope,
+        500,
+        PAYWORD_SETTLE_MODE_REFUND,
+        &[79; 32],
+        &[80; 32],
+        &memo,
+    );
+    let (expired_statement, expired_proof) = prove_pool5_payword_settle_os(&timeout, tier).unwrap();
+    assert_eq!(expired_statement.nf, statement.nf);
+    assert_eq!(
+        timeout_pool
+            .settle_payword(
+                &expired_statement,
+                &expired_proof,
+                tier,
+                500,
+                [79; 32],
+                [80; 32],
+                vec![envelope]
+            )
+            .unwrap(),
+        (1, 1)
+    );
+    assert!(settle(&mut timeout_pool).is_err());
+    let mut recovered_timeout = recovered(&timeout_pool, 501);
+    let status = recovered_timeout
+        .progress(
+            &host,
+            &timeout_pool,
+            WatchTime {
+                grant_era: 92,
+                pool_slot: 501,
+            },
+            Some(evidence()),
+        )
+        .unwrap();
+    assert_eq!(status.last_attempt, Some(attempt));
+    assert_eq!(
+        status.settlement,
+        SettlementStatus::Applied {
+            ticks: 0,
+            paid: 0,
+            refunded: 10,
+            refund_spent: false
+        }
+    );
+    assert_eq!(status.payout_matches_attempt(), Some(false));
 }
