@@ -11,6 +11,9 @@ use dsig_binfield::{
     pcs::{BinPcsError, Subspaces, TreeOpening},
 };
 
+mod selector;
+pub use selector::WrapSelector;
+
 use super::lin_twiddle;
 
 /// SDW1 starts the four extension rounds after seven base rounds.
@@ -440,6 +443,7 @@ impl WrapBaseFoldLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bshout::BinExtShoutSpec;
     use crate::unified::UnifiedStepSpec;
     use dsig_binfield::{
         BinTarget,
@@ -450,7 +454,7 @@ mod tests {
     use dsig_slab::{Bits, Layout};
 
     #[test]
-    #[ignore="set DWW_WRAP_FIBERS to the SDW1 inspector export"]
+    #[ignore = "set DWW_WRAP_FIBERS to the SDW1 inspector export"]
     fn wrap_fiber_recorded_opening() {
         let wire = std::fs::read(std::env::var_os("DWW_WRAP_FIBERS").unwrap()).unwrap();
         let mut r = dsig_binfield::wire::Reader::new(&wire);
@@ -458,57 +462,7 @@ mod tests {
         let raw: Vec<_> = (0..116).map(|_| r.word().unwrap()).collect();
         let opening = dsig_slab::SlabOpening::from_bytes(r.rest()).unwrap();
         assert!(opening.batch.is_none());
-        exercise(&raw, &folds, &opening.pcs.openings);
-        exercise_extension(&raw, &folds, &opening.pcs);
-    }
-
-    fn exercise_extension(raw: &[u64], coins: &[(BinExt, BinExt)], proof: &dsig_binfield::pcs::BinPcsProof) {
-        use dsig_binfield::pcs::final_codeword;
-        let params = crate::transition::join::wrap::params().unwrap();
-        let subs = Subspaces::coset(26, 26);
-        let g = super::super::subspace_g0_invs(26, 26);
-        let qn = raw.len();
-        let (mut unique, _) = WrapBaseFoldLayout { q_count: qn }.unpack(raw, &proof.openings[0]).unwrap();
-        let pos: Vec<_> = unique.iter().map(|p| p >> 4).collect();
-        unique.sort_unstable();
-        unique.dedup();
-        let native = OpenedFibers::rebuild_openings(&params, &proof.openings, unique, coins, &subs).unwrap();
-        let next = &native.stages[1];
-        let fibers: Vec<[BinExt; 16]> = pos.iter().map(|p| {
-            let start = next.queries.binary_search(p).unwrap() * 16;
-            next.fibers[start..start + 16].try_into().unwrap()
-        }).collect();
-        let (high, low) = proof.final_coeffs.split_last().unwrap();
-        let cw = final_codeword(&params, low, &subs);
-        let full = final_codeword(&params, &proof.final_coeffs, &subs);
-        let values: Vec<_> = pos.iter().map(|&p| cw[p]).collect();
-        let expected: Vec<_> = pos.iter().map(|&p| full[p]).collect();
-        let fold = WrapExtensionFoldLayout { fiber_base: 0, fold_base: 2 * qn, chal_lane: 4 * qn, q_count: qn };
-        let layout = Layout::new(&[("ext", 22)]).unwrap();
-        let mut reg = RowBinExtRegion::new(layout.id("ext").unwrap(), 10, 3);
-        reg.packed_gf64_slots = 1 << 7;
-        fold.emit_rows(&mut reg, &subs, &g);
-        let mut words = vec![0; layout.words()];
-        let alpha = core::array::from_fn(|i| coins[7 + i].0);
-        let beta = core::array::from_fn(|i| coins[7 + i].1);
-        assert_eq!(fold.fill(&mut words, &pos, &fibers, &alpha, &beta, *high, &values, &subs, &g), expected);
-        reg.check_witness(&words).unwrap();
-        assert_eq!((reg.rows.len(), fold.end_lane()), (41, 814));
-        for (lane, slot) in [(0, 0), (fold.chal_lane, 7), (fold.cw_base(), 0), fold.high_loc(),
-                              (fold.high_loc().0 + 1, 6), (fold.cw_base(), 2)] {
-            let i = lane * 64 + slot * 8;
-            words[i] ^= 1;
-            assert!(reg.check_witness(&words).is_err(), "lane {lane}, slot {slot}");
-            words[i] ^= 1;
-        }
-        // Even a compensating low-word change preserving the final
-        // product must fail if the high coordinate is wrong.
-        let off = fold.cw_base() * 64;
-        words[off + 16] ^= 1;
-        for i in 0..5 {
-            words[off + i] ^= high.0[i].0;
-        }
-        assert!(reg.check_witness(&words).is_err());
+        exercise(&raw, &folds, &opening.pcs.openings, Some(&opening.pcs.final_coeffs));
     }
 
     #[test]
@@ -527,17 +481,17 @@ mod tests {
             },
             TreeOpening { base_fibers: vec![], ext_fibers: vec![coins[0].0; 16 * 113 - 115], siblings: vec![] },
         ];
-        exercise(&raw, &coins, &openings);
+        exercise(&raw, &coins, &openings, None);
         let mut one = openings;
         let f = WrapBaseFoldLayout { q_count: 116 };
         one[0].base_fibers.pop();
         assert!(f.unpack(&raw, &one[0]).is_err());
         one[0].base_fibers.truncate(128);
         one[1].ext_fibers.truncate(15);
-        exercise(&[u64::MAX], &coins, &one);
+        exercise(&[u64::MAX], &coins, &one, None);
     }
 
-    fn exercise(raw: &[u64], coins: &[(BinExt, BinExt)], openings: &[TreeOpening]) {
+    fn exercise(raw: &[u64], coins: &[(BinExt, BinExt)], openings: &[TreeOpening], coeffs: Option<&[BinExt]>) {
         let params = BinPcsParams::new_with_schedule(29, 3, vec![7, 4], 12, BinTarget::Classical128, 20).unwrap();
         let qn = raw.len();
         let stride = qn.next_power_of_two();
@@ -551,8 +505,37 @@ mod tests {
         unique.dedup();
         let native = OpenedFibers::rebuild_openings(&params, openings, unique, coins, &subs).unwrap();
         let next = &native.stages[1];
-        let alg_vars = 12 + (8 + qn).next_power_of_two().trailing_zeros() as usize;
-        let layout = Layout::new(&[("fold", 17 + log_q), ("keccak", 15 + log_q), ("alg", alg_vars), ("sw", 12 + log_q)]).unwrap();
+        let pos1: Vec<_> = pos.iter().map(|p| p >> 4).collect();
+        let mut symbols: Vec<[BinExt; 16]> = pos1
+            .iter()
+            .map(|p| {
+                let start = next.queries.binary_search(p).unwrap() * 16;
+                next.fibers[start..start + 16].try_into().unwrap()
+            })
+            .collect();
+        let expected: Vec<_> = pos1.iter().map(|p| native.last_folds[next.queries.binary_search(p).unwrap()].1).collect();
+        let (high, values) = if let Some(coeffs) = coeffs {
+            use dsig_binfield::pcs::final_codeword;
+            let (high, low) = coeffs.split_last().unwrap();
+            let full = final_codeword(&params, coeffs, &subs);
+            let cw = final_codeword(&params, low, &subs);
+            assert_eq!(expected, pos1.iter().map(|&p| full[p]).collect::<Vec<_>>());
+            (*high, pos1.iter().map(|&p| cw[p]).collect::<Vec<_>>())
+        } else {
+            let high = coins[0].1;
+            (high, pos1.iter().zip(&expected).map(|(&p, &e)| e ^ high.mul_gf64(subs.point(23, p >> 12))).collect())
+        };
+        let stage = WrapExtensionFoldLayout { fiber_base: 0, fold_base: 2 * qn, chal_lane: 4 * qn, q_count: qn };
+        let log_k = if qn == 1 { 8 } else { 14 };
+        let log_n = log_q.max(1);
+        let layout = Layout::new(&[
+            ("fold", 17 + log_q),
+            ("keccak", 15 + log_q),
+            ("alg", 9 + log_k),
+            ("sw", 12 + log_q),
+            ("ind", 6 + log_n),
+        ])
+        .unwrap();
         let mut words = vec![0; layout.words()];
         let fold = layout.id("fold").unwrap();
         let k = layout.id("keccak").unwrap();
@@ -560,9 +543,9 @@ mod tests {
         let algebra = layout.id("alg").unwrap();
         let ports = WrapFiberPorts {
             algebra,
-            alpha_word: 24,
-            beta_word: 7 * 64,
-            output_word: 8 * 64 + 56,
+            alpha_word: stage.end_lane() * 64 + 24,
+            beta_word: (stage.end_lane() + 11) * 64,
+            output_word: stage.cw_base() * 64 + 56,
             tw6_word: stride * 32,
             leaf_blocks: [2, 3, 4, 5, 6, 7, 0, 1].map(|i| stride * i),
         };
@@ -582,14 +565,26 @@ mod tests {
             assert_eq!(link_ranges.iter().map(|r| r.word_pairs.len() * r.count).sum::<usize>(), 9930);
             assert_eq!(link_triples.iter().map(|r| r.word_triples.len() * r.count).sum::<usize>(), 12992);
         }
+        let selector = WrapSelector { extension: stage, ports };
+        let ind = layout.id("ind").unwrap();
+        let mut lookup = BinExtShoutSpec { arena_seg: algebra, ind_seg: ind, log_k, log_n, val_sources: vec![] };
+        let mut ext_reg = RowBinExtRegion::new(algebra, log_k - 3, 3);
+        ext_reg.packed_gf64_slots = 1 << 7;
+        stage.emit_rows(&mut ext_reg, &subs, &g);
+        selector.emit(&mut wr, &mut link_ranges, &mut lookup, &subs);
+        if qn != 1 {
+            assert_eq!((ext_reg.rows.len(), stage.end_lane()), (41, 814));
+            assert_eq!((wr.rows.len(), link_ranges.len()), (18, 16));
+            assert_eq!(link_ranges.iter().map(|r| r.word_pairs.len() * r.count).sum::<usize>(), 10086);
+        }
         let spec = UnifiedStepSpec {
             word_regions: vec![kr, wr],
-            binext_regions: vec![reg],
+            binext_regions: vec![reg, ext_reg],
             link_ranges,
             link_triples,
             dynamic_positions: vec![],
             min_link_dims: [0; 3],
-            bshout: None,
+            bshout: Some(lookup),
             ring_frob: None,
             fft_gkr: None,
             transcript: None,
@@ -600,24 +595,36 @@ mod tests {
         let alphas = core::array::from_fn(|s| coins[s].0);
         let betas = core::array::from_fn(|s| coins[s].1);
         let got = f.fill(&mut words[layout.word_range(fold)], &pos, &fibers, &alphas, &betas, &subs, &g);
+        // Pad unused instances with the actual permutation of zero.
+        let mut zero = [0; 25];
+        keccak_p(&mut zero, 12);
+        for state in words[layout.word_range(k)][8 * stride * 32..].chunks_exact_mut(32) {
+            state[..25].copy_from_slice(&zero);
+        }
         f.fill_leaves(&ports, &mut words[layout.word_range(k)], &pos, &fibers);
         let offset = |seg| layout.word_range(seg).start;
         let ext = |words: &mut [u64], word, value: BinExt| {
             words[offset(algebra) + word..offset(algebra) + word + 5].copy_from_slice(&value.0.map(|x| x.0));
         };
-        for s in 0..7 {
-            ext(&mut words, ports.alpha_word + 64 * s, alphas[s]);
-            ext(&mut words, ports.beta_word + 8 * s, betas[s]);
+        for (s, &(alpha, beta)) in coins.iter().enumerate() {
+            ext(&mut words, ports.alpha_word + s * 64, alpha);
+            ext(&mut words, ports.beta_word + s * 8, beta);
         }
+        let alpha = core::array::from_fn(|i| coins[i + 7].0);
+        let beta = core::array::from_fn(|i| coins[i + 7].1);
+        let fill_stage = |words: &mut [u64], symbols: &[[BinExt; 16]]| {
+            stage.fill(&mut words[layout.word_range(algebra)], &pos1, symbols, &alpha, &beta, high, &values, &subs, &g)
+        };
+        assert_eq!(fill_stage(&mut words, &symbols), expected);
+        let bs = spec.bshout.as_ref().unwrap();
+        // Unused lookup reads claim zero. Route those to a free slot.
+        words[layout.word_range(ind)].fill(bs.encode_ind_word(stage.high_loc().0 * 8 + 1));
+        selector.fill(raw, &got, sw, &layout, &mut words, bs, &subs);
         for (q, &p) in pos.iter().enumerate() {
-            let row = offset(sw) + 32 * (SW_Q_LANE_BASE + q);
-            words[row + SW_W_RAW_Q] = raw[q];
-            words[row + SW_W_POS0] = p as u64;
-            words[row + SW_W_TW0_BASE] = ((p as u64) << 7) ^ (1 << 26);
-            words[offset(sw) + ports.tw6_word + 32 * q] = subs.twiddle(6, p).0;
             let slot = next.queries.binary_search(&(p >> 4)).unwrap() * 16 + (p & 15);
             assert_eq!(got[q], next.fibers[slot]);
-            ext(&mut words, ports.output_word + 64 * q, next.fibers[slot]);
+            assert_eq!(words[offset(sw) + 32 * q + crate::circuit_layout::SW_W_POS1], (p >> 4) as u64);
+            assert_eq!(words[offset(sw) + ports.tw6_word + 32 * q + 4], subs.twiddle(6, p & !15).0);
 
             let leaf = hash_leaf_gf64(0, p as u64, &fibers[q]);
             let digest = offset(k) + (8 * stride + ports.leaf_blocks[7] + q) * 32;
@@ -627,10 +634,33 @@ mod tests {
         }
         let check = |words: &[u64]| spec.check_witness(&Bits { layout: &layout, words }, &[]);
         check(&words).unwrap();
+        // Detach the selected symbol without changing the extension
+        // fold or any public port. Adding (z,1+z) to a pair is in the
+        // kernel of (lo,hi) -> lo + z*(lo+hi).
+        let mut detached = words.clone();
+        let i = pos[0] & 14;
+        let j = pos1[0] * 8 + i / 2;
+        let z = alpha[0] ^ BinExt::from_gf64(subs.twiddle(7, j)) ^ beta[0].mul_gf64(subs.point(8, j));
+        symbols[0][i] ^= z;
+        symbols[0][i + 1] ^= z ^ BinExt::from_gf64(GF2_64(1));
+        assert_eq!(fill_stage(&mut detached, &symbols), expected);
+        let mut without_lookup = spec.clone();
+        without_lookup.bshout = None;
+        without_lookup.check_witness(&Bits { layout: &layout, words: &detached }, &[]).unwrap();
+        assert_eq!(bs.check_witness(&layout, &detached), Err(0));
         if qn == 1 {
-            prove_one(&layout, spec, words, &ports);
+            prove_joint(&layout, spec, words, &selector, detached);
             return;
         }
+        // Even a compensating low-word change preserving the final
+        // product must fail if the high coordinate is wrong.
+        let off = offset(algebra) + stage.cw_base() * 64;
+        let mut bad = words.clone();
+        bad[off + 16] ^= 1;
+        for i in 0..5 {
+            bad[off + i] ^= high.0[i].0;
+        }
+        assert!(check(&bad).is_err());
         // Mutate internal witnesses and the independent inputs to the links.
         let last = offset(k) + ports.leaf_blocks[7] * 32;
         for i in [
@@ -643,6 +673,18 @@ mod tests {
             offset(algebra) + ports.beta_word + 6 * 8 + 4,
             offset(algebra) + ports.alpha_word,
             offset(algebra) + ports.output_word,
+            offset(sw) + ports.tw6_word + 4,
+            offset(sw) + crate::circuit_layout::SW_W_QIDX + 32,
+            offset(sw) + crate::circuit_layout::SW_W_POS1,
+            offset(algebra) + stage.split_tw_lane(0) * 64 + 60,
+            offset(algebra) + stage.chal_lane * 64 + 56,
+            offset(algebra) + stage.high_loc().0 * 64,
+            offset(algebra) + (stage.high_loc().0 + 1) * 64 + 48,
+            offset(algebra) + stage.cw_base() * 64,
+            offset(algebra) + stage.cw_base() * 64 + 16,
+            offset(ind),
+            offset(ind) + qn - 1,
+            offset(algebra),
             offset(k) + ports.leaf_blocks[0] * 32 + 17,
             last + 8,
             last + 9,
@@ -655,24 +697,37 @@ mod tests {
             assert!(check(&words).is_err(), "accepted change at word {i}");
             words[i] ^= 1;
         }
+        if coeffs.is_some() {
+            prove_joint(&layout, spec, words, &selector, detached);
+        }
     }
 
-    // Use one full-width query to exercise both coprocessors and their one
-    // opening, keeping the table small. Pin the exposed ports independently.
-    fn prove_one(layout: &Layout, mut spec: UnifiedStepSpec, mut words: Vec<u64>, ports: &WrapFiberPorts) {
+    // The small fixture and the full inspector replay use the same
+    // proving route. Pin the exposed ports, never the transition itself.
+    fn prove_joint(layout: &Layout, mut spec: UnifiedStepSpec, mut words: Vec<u64>, selector: &WrapSelector, detached: Vec<u64>) {
         use crate::unified::UnifiedStepCo;
         use dsig_binfield::BinTranscript;
         use dsig_field::rng::XofRng;
         use dsig_slab::{KeccakCo, SlabProver, SlabVerifier, keccak::Variant};
 
         let k = layout.id("keccak").unwrap();
-        let keccak = KeccakCo { variant: Variant::TurboShake12, seg: k, instances: 8 };
-        let digest = layout.word_range(k).start + (8 + ports.leaf_blocks[7]) * 32;
-        spec.dynamic_positions.extend(digest..digest + 6);
-        let output = layout.word_range(ports.algebra).start + ports.output_word;
-        spec.dynamic_positions.extend(output..output + 5);
-        spec.dynamic_positions.push(layout.word_range(layout.id("sw").unwrap()).start + SW_Q_LANE_BASE * 32 + SW_W_RAW_Q);
-        for s in 0..7 {
+        let ports = selector.ports;
+        let stage = selector.extension;
+        let instances = 8 * stage.q_count.next_power_of_two();
+        let keccak = KeccakCo { variant: Variant::TurboShake12, seg: k, instances };
+        let digest = layout.word_range(k).start + (instances + ports.leaf_blocks[7]) * 32;
+        let alg = layout.word_range(ports.algebra).start;
+        let high = alg + stage.high_loc().0 * 64;
+        spec.dynamic_positions.extend(high..high + 5);
+        for q in 0..stage.q_count {
+            let h = digest + q * 32;
+            spec.dynamic_positions.extend(h..h + 6);
+            let cw = alg + (stage.cw_base() + q) * 64;
+            spec.dynamic_positions.extend(cw..cw + 5);
+            spec.dynamic_positions
+                .push(layout.word_range(layout.id("sw").unwrap()).start + (SW_Q_LANE_BASE + q) * 32 + SW_W_RAW_Q);
+        }
+        for s in 0..11 {
             for word in [ports.alpha_word + s * 64, ports.beta_word + s * 8] {
                 let src = layout.word_range(ports.algebra).start + word;
                 spec.dynamic_positions.extend(src..src + 5);
@@ -688,6 +743,16 @@ mod tests {
             let uni = UnifiedStepCo { spec: &spec, vk_digest: spec.spec_digest(), dynamic_values: &public, prior_claims: &prior };
             let up = sp.run(&uni, &mut rng, &mut tp).unwrap();
             let opening = sp.open(&mut tp).unwrap();
+            if stage.q_count > 1 {
+                eprintln!(
+                    "joint {} queries, {} variables, {} pins, unified {} B, opening {} B",
+                    stage.q_count,
+                    layout.bit_vars(),
+                    public.len(),
+                    up.to_bytes().len(),
+                    opening.byte_len()
+                );
+            }
             let mut tv = BinTranscript::new(b"wrap-fiber");
             let mut sv = SlabVerifier::new(layout.clone(), &opening.commitment, BinTarget::Classical128, b"w", &mut tv).unwrap();
             sv.run(&keccak, &kp, &mut tv).unwrap();
@@ -696,6 +761,10 @@ mod tests {
             sv.run(&uni, &up, &mut tv).is_ok() && sv.finish(&opening, &mut tv).is_ok()
         };
         assert!(run(words.clone()));
+        assert!(!run(detached));
+        if stage.q_count > 1 {
+            return;
+        }
         // Change beta_6*y in the last round while leaving the public
         // output, query, challenges and leaf state intact.
         let mut bad = words.clone();
