@@ -113,7 +113,14 @@ fn bank() {
     let t = Terms::decode(&bytes::<376>()).unwrap();
     assert_eq!(id, t.intent_id());
     let payee = bytes::<20>();
-    let ix = vault.fill_order(sponsor, 0, &t, invoice, payee).unwrap();
+    let first = if account(vault.address()).is_some() {
+        vault.snapshot(8, account).unwrap().next()
+    } else {
+        0
+    };
+    let ix = vault
+        .fill_order(sponsor, first, &t, invoice, payee)
+        .unwrap();
     submit(&payer, &[ix]);
     let outcome = vault.read_outcome(&t, account).unwrap();
     assert_eq!(outcome.payer, sponsor.to_bytes());
@@ -129,7 +136,7 @@ fn bank() {
         "@filled {} {} {}",
         hex(&record),
         vault.address(),
-        vault.record(0)
+        vault.record(first)
     );
     assert_eq!(read(), "paid");
     println!("@destination");
@@ -137,9 +144,8 @@ fn bank() {
     let onward = Address::from(bytes::<32>());
     assert!(account(recipient).is_none() && account(onward).is_none());
     let snapshot = vault.snapshot(8, account).unwrap();
-    let [(index, capsule)] = snapshot.capsules.as_slice() else {
-        panic!("missing capsule")
-    };
+    let (index, capsule) = snapshot.capsules.last().expect("missing capsule");
+    assert_eq!(*index, first);
     let writer_key = if recovery.is_some() {
         println!("@writer");
         read().parse().unwrap()
@@ -181,8 +187,10 @@ fn bank() {
         .leased(
             sponsor,
             slot + match recovery.as_deref() {
+                Some("partial") if std::env::var_os("AGAVE_DETACH").is_some() => 150,
                 Some("partial") => 24,
                 Some("last") => 130,
+                Some("detached") => 210,
                 _ => 2000,
             },
         );
@@ -205,6 +213,10 @@ fn bank() {
             marker_rent,
             partial,
         );
+        if std::env::var_os("AGAVE_DETACH").is_some() {
+            println!("@detached {} {}", recipient, onward);
+            return;
+        }
         assert!(account(reserve).is_none());
         assert_eq!(vault.read_outcome(&t, account).unwrap(), outcome);
         if partial {

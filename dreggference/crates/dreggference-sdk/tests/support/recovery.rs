@@ -87,6 +87,9 @@ pub(super) fn drive(
     assert_eq!(stage.phase(owner, &data), Some(WRITING));
     let complete = data[LENGTH..LENGTH + 4] == data[WRITTEN..WRITTEN + 4];
     assert_eq!(complete, !partial);
+    if std::env::var_os("AGAVE_DETACH").is_some() {
+        return 0;
+    }
     let written = u32::from_le_bytes(data[WRITTEN..WRITTEN + 4].try_into().unwrap()) as usize;
     let remaining = (stmt.len() + proof.len() - written).div_ceil(CHUNK) as u64;
     let finish = |count| match l.plan(remaining, false, count, false).unwrap() {
@@ -188,7 +191,8 @@ fn actor() {
         println!("@uploaded");
         return;
     }
-    assert_eq!(task, "rescue");
+    let cold = task == "detached";
+    assert!(cold || task == "rescue");
     let vault = RowVault {
         verifier: program,
         genesis: bytes(),
@@ -225,6 +229,26 @@ fn actor() {
     };
     quote.check(&stage, stmt).unwrap();
     let snapshot = vault.snapshot(8, account).unwrap();
+    if cold {
+        assert_eq!(stage.phase(owner, &data), Some(WRITING));
+        let complete = data[LENGTH..LENGTH + 4] == data[WRITTEN..WRITTEN + 4];
+        assert_eq!(complete, !partial);
+        if complete {
+            assert!(quote
+                .next_packet(
+                    &vault,
+                    &stage,
+                    owner,
+                    &data,
+                    who,
+                    snapshot.first,
+                    snapshot.next()
+                )
+                .is_some());
+        }
+        println!("@checked");
+        assert_eq!(read(), "funded");
+    }
     if partial {
         assert!(quote
             .next_packet(
@@ -239,8 +263,10 @@ fn actor() {
             .is_none());
         println!("@slot");
         let now: u64 = read().parse().unwrap();
-        assert!(now < deadline);
-        assert!(sweep_expired_stage(who, program, addr, owner, &data, now).is_none());
+        if !cold || now < deadline {
+            assert!(now < deadline);
+            assert!(sweep_expired_stage(who, program, addr, owner, &data, now).is_none());
+        }
         println!("@wait {deadline}");
         let slot = read().parse().unwrap();
         let sweep = sweep_expired_stage(who, program, addr, owner, &data, slot).unwrap();
@@ -271,6 +297,13 @@ fn actor() {
         assert!(turns < CHECKED_TURNS);
         submit(&key, &packet);
         turns += 1;
+    }
+    if cold {
+        // No sponsor signature is available. Only after expiry may an
+        // independent payer return the line to its original sponsor.
+        println!("@wait {deadline}");
+        assert!(read().parse::<u64>().unwrap() >= deadline);
+        submit(&key, &[lease.reclaim(program, writer, false)]);
     }
     println!("@finished {turns}");
 }
