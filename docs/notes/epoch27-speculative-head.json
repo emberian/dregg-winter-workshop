@@ -1,0 +1,816 @@
+{
+  "date": "2026-12-16",
+  "host": "persvati",
+  "cpu_set": "3-5",
+  "model_sha256": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "inputs": "See epoch27-teacher-exact.json. Draft 8-wide rows with Q4_0 block 64 and platform trunk. Replay only the correct prefixes using portable ten-bit head captures. Every emitted token must agree. No cross-engine bitwise claim.",
+  "basis": "Reference labels and logits are controls. Fixed ties prefer smaller token ID. Natural and priority are sequential scans of IDs (priority puts last 320 after first 2048), scale uses increasing column scale. Each lazy rule compares both score bounds before exact dots.",
+  "timing": "One dense measurement using VNNI on 9 groups of 8 known rows. Decisions exclude dense, model setup, authentication and data movement. Median of 5 warm decisions after 1 warmup. MTP production adds correction or bonus to candidate checking; rows counts decision invocations including recomputation, not proposed batch size. Veto elapsed_ms is one pass only through available prefixes. No actual MTP pass was sped up.",
+  "controls": "All 425 signed two-column cases including 105 ties passed in both traversal orders. All 72 single-ID and 72 premature-EOS edit controls located the first wrong token. Separate accepted-EOS termination tested at all offsets.",
+  "generation": [
+    {
+      "prompt": "coffee",
+      "rounds": 5,
+      "drafts": 30,
+      "accepted": 18,
+      "proposals": [
+        {
+          "draw_index": 1,
+          "proposed": [
+            760,
+            21388,
+            314,
+            7478,
+            10482,
+            369,
+            264
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 2,
+          "proposed": [
+            198,
+            760,
+            1156,
+            369,
+            9859,
+            364,
+            264
+          ],
+          "accepted": 5
+        },
+        {
+          "draw_index": 8,
+          "proposed": [
+            310,
+            7276,
+            279,
+            21388,
+            314,
+            7478,
+            10482
+          ],
+          "accepted": 7
+        },
+        {
+          "draw_index": 16,
+          "proposed": [
+            1061,
+            369,
+            264,
+            11190,
+            4237,
+            9640,
+            421
+          ],
+          "accepted": 4
+        },
+        {
+          "draw_index": 21,
+          "proposed": [
+            704,
+            661
+          ],
+          "accepted": 2
+        }
+      ]
+    },
+    {
+      "prompt": "garden",
+      "rounds": 7,
+      "drafts": 47,
+      "accepted": 16,
+      "proposals": [
+        {
+          "draw_index": 1,
+          "proposed": [
+            16,
+            13,
+            220,
+            16,
+            13,
+            220,
+            17
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 2,
+          "proposed": [
+            198,
+            40,
+            628,
+            3300,
+            2943,
+            3470,
+            303
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 4,
+          "proposed": [
+            1156,
+            6587,
+            728,
+            310,
+            4087,
+            303,
+            264
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 6,
+          "proposed": [
+            9859,
+            364,
+            264,
+            4145,
+            1103,
+            314,
+            3470
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 8,
+          "proposed": [
+            310,
+            1103,
+            2943,
+            2433,
+            303,
+            264,
+            13159
+          ],
+          "accepted": 4
+        },
+        {
+          "draw_index": 13,
+          "proposed": [
+            303,
+            264,
+            13159,
+            13,
+            561,
+            1156,
+            6587
+          ],
+          "accepted": 4
+        },
+        {
+          "draw_index": 18,
+          "proposed": [
+            369,
+            264,
+            29350,
+            3296,
+            13
+          ],
+          "accepted": 5
+        }
+      ]
+    },
+    {
+      "prompt": "ice",
+      "rounds": 12,
+      "drafts": 68,
+      "accepted": 11,
+      "proposals": [
+        {
+          "draw_index": 1,
+          "proposed": [
+            4350,
+            9561,
+            94708,
+            11,
+            1092,
+            8311,
+            30
+          ],
+          "accepted": 4
+        },
+        {
+          "draw_index": 6,
+          "proposed": [
+            369,
+            264,
+            6745,
+            2222,
+            303,
+            2919,
+            11
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 7,
+          "proposed": [
+            287,
+            264,
+            2222,
+            303,
+            9039,
+            11,
+            2919
+          ],
+          "accepted": 2
+        },
+        {
+          "draw_index": 10,
+          "proposed": [
+            2222,
+            11,
+            11352,
+            264,
+            2222,
+            303,
+            279
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 12,
+          "proposed": [
+            279,
+            6235,
+            1528,
+            314,
+            4766,
+            13,
+            1049
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 13,
+          "proposed": [
+            318,
+            51836,
+            8,
+            310,
+            6235,
+            318,
+            30009
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 14,
+          "proposed": [
+            2919,
+            13,
+            271,
+            8160,
+            369,
+            279,
+            6745
+          ],
+          "accepted": 0
+        },
+        {
+          "draw_index": 15,
+          "proposed": [
+            13,
+            271,
+            332,
+            3710,
+            8311,
+            948,
+            424
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 17,
+          "proposed": [
+            1817,
+            17077,
+            279,
+            2614,
+            7123,
+            25
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 19,
+          "proposed": [
+            2512,
+            279,
+            2222,
+            303
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 21,
+          "proposed": [
+            13,
+            271
+          ],
+          "accepted": 1
+        },
+        {
+          "draw_index": 23,
+          "proposed": [],
+          "accepted": 0
+        }
+      ]
+    }
+  ],
+  "decisions": {
+    "honest": {
+      "generate": {
+        "rows": 72,
+        "accepted": 72,
+        "rejected": 0,
+        "tested": 17878968,
+        "dots": 84,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 27.9182
+      },
+      "fixed": {
+        "rows": 72,
+        "accepted": 72,
+        "rejected": 0,
+        "tested": 17878968,
+        "dots": 84,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 19.1653
+      },
+      "lazy": {
+        "rows": 72,
+        "accepted": 72,
+        "rejected": 0,
+        "tested": 17878968,
+        "dots": 30,
+        "nodot_ok": 54,
+        "nodot_bad": 0,
+        "median_ms": 18.9869
+      },
+      "priority": {
+        "rows": 72,
+        "accepted": 72,
+        "rejected": 0,
+        "tested": 17878968,
+        "dots": 30,
+        "nodot_ok": 54,
+        "nodot_bad": 0,
+        "median_ms": 19.0679
+      },
+      "scale": {
+        "rows": 72,
+        "accepted": 72,
+        "rejected": 0,
+        "tested": 17878968,
+        "dots": 30,
+        "nodot_ok": 54,
+        "nodot_bad": 0,
+        "median_ms": 57.3297
+      }
+    },
+    "edit": {
+      "generate": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 80455356,
+        "dots": 385,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 126.8493
+      },
+      "fixed": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62576558,
+        "dots": 387,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 67.315
+      },
+      "lazy": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62576558,
+        "dots": 151,
+        "nodot_ok": 180,
+        "nodot_bad": 56,
+        "median_ms": 66.702
+      },
+      "priority": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62576558,
+        "dots": 151,
+        "nodot_ok": 180,
+        "nodot_bad": 56,
+        "median_ms": 66.9461
+      },
+      "scale": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62680239,
+        "dots": 290,
+        "nodot_ok": 180,
+        "nodot_bad": 4,
+        "median_ms": 201.5267
+      }
+    },
+    "eos": {
+      "generate": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 80455356,
+        "dots": 385,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 127.098
+      },
+      "fixed": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62581479,
+        "dots": 434,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 68.0774
+      },
+      "lazy": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62581479,
+        "dots": 238,
+        "nodot_ok": 180,
+        "nodot_bad": 16,
+        "median_ms": 68.1344
+      },
+      "priority": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 62581479,
+        "dots": 238,
+        "nodot_ok": 180,
+        "nodot_bad": 16,
+        "median_ms": 67.7884
+      },
+      "scale": {
+        "rows": 324,
+        "accepted": 252,
+        "rejected": 72,
+        "tested": 63378071,
+        "dots": 225,
+        "nodot_ok": 180,
+        "nodot_bad": 22,
+        "median_ms": 195.4833
+      }
+    },
+    "mtp": {
+      "generate": {
+        "rows": 65,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 16140735,
+        "dots": 76,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 25.2468
+      },
+      "fixed": {
+        "rows": 65,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 11443514,
+        "dots": 81,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 12.3953
+      },
+      "lazy": {
+        "rows": 65,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 11443514,
+        "dots": 34,
+        "nodot_ok": 40,
+        "nodot_bad": 7,
+        "median_ms": 12.3667
+      },
+      "priority": {
+        "rows": 65,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 11191838,
+        "dots": 34,
+        "nodot_ok": 40,
+        "nodot_bad": 7,
+        "median_ms": 12.0408
+      },
+      "scale": {
+        "rows": 65,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 12195033,
+        "dots": 33,
+        "nodot_ok": 40,
+        "nodot_bad": 7,
+        "median_ms": 38.8058
+      },
+      "produce": {
+        "rows": 69,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 17134011,
+        "dots": 81,
+        "nodot_ok": 0,
+        "nodot_bad": 0,
+        "median_ms": 26.9908
+      },
+      "lazy_produce": {
+        "rows": 89,
+        "accepted": 45,
+        "rejected": 20,
+        "tested": 17403170,
+        "dots": 67,
+        "nodot_ok": 40,
+        "nodot_bad": 7,
+        "median_ms": 21.6956
+      }
+    }
+  },
+  "veto": [
+    {
+      "foils": 0,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 7,
+      "avoided_suffix_rows": 39,
+      "initial_vetoes": 4,
+      "exact_dots": 1117,
+      "elapsed_ms": 1.8746,
+      "charged_dense_rows_by_round": [
+        1,
+        8,
+        8,
+        8,
+        3,
+        1,
+        8,
+        8,
+        8,
+        5,
+        8,
+        6,
+        8,
+        8,
+        8,
+        8,
+        1,
+        8,
+        1,
+        8,
+        2,
+        2,
+        3,
+        1
+      ],
+      "panel": "causal prefix + five controls"
+    },
+    {
+      "foils": 16,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 2,
+      "avoided_suffix_rows": 8,
+      "initial_vetoes": 0,
+      "exact_dots": 1091,
+      "elapsed_ms": 1.7771,
+      "charged_dense_rows_by_round": [
+        8,
+        8,
+        8,
+        5,
+        3,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        6,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        2,
+        5,
+        3,
+        1
+      ],
+      "panel": "first IDs"
+    },
+    {
+      "foils": 128,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 2,
+      "avoided_suffix_rows": 8,
+      "initial_vetoes": 0,
+      "exact_dots": 8145,
+      "elapsed_ms": 13.219,
+      "charged_dense_rows_by_round": [
+        8,
+        8,
+        8,
+        5,
+        3,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        6,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        2,
+        5,
+        3,
+        1
+      ],
+      "panel": "first IDs"
+    },
+    {
+      "foils": 256,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 3,
+      "avoided_suffix_rows": 15,
+      "initial_vetoes": 1,
+      "exact_dots": 16150,
+      "elapsed_ms": 26.2357,
+      "charged_dense_rows_by_round": [
+        8,
+        8,
+        8,
+        5,
+        3,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        6,
+        8,
+        8,
+        8,
+        8,
+        8,
+        8,
+        1,
+        8,
+        2,
+        5,
+        3,
+        1
+      ],
+      "panel": "first IDs"
+    },
+    {
+      "foils": 512,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 10,
+      "avoided_suffix_rows": 50,
+      "initial_vetoes": 3,
+      "exact_dots": 30709,
+      "elapsed_ms": 49.8513,
+      "charged_dense_rows_by_round": [
+        8,
+        8,
+        8,
+        5,
+        3,
+        8,
+        8,
+        2,
+        8,
+        5,
+        8,
+        6,
+        5,
+        8,
+        8,
+        2,
+        1,
+        1,
+        1,
+        8,
+        2,
+        2,
+        3,
+        1
+      ],
+      "panel": "first IDs"
+    },
+    {
+      "foils": 2048,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 17,
+      "avoided_suffix_rows": 79,
+      "initial_vetoes": 3,
+      "exact_dots": 107066,
+      "elapsed_ms": 173.9601,
+      "charged_dense_rows_by_round": [
+        8,
+        6,
+        8,
+        5,
+        3,
+        8,
+        2,
+        2,
+        2,
+        5,
+        5,
+        6,
+        5,
+        8,
+        3,
+        2,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        1
+      ],
+      "panel": "first IDs"
+    },
+    {
+      "foils": 2368,
+      "visited": 65,
+      "mismatches": 20,
+      "caught": 19,
+      "avoided_suffix_rows": 93,
+      "initial_vetoes": 5,
+      "exact_dots": 121924,
+      "elapsed_ms": 198.2325,
+      "charged_dense_rows_by_round": [
+        1,
+        6,
+        8,
+        5,
+        3,
+        1,
+        2,
+        2,
+        2,
+        5,
+        5,
+        6,
+        5,
+        8,
+        3,
+        2,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        1
+      ],
+      "panel": "first 2048 + last 320"
+    }
+  ],
+  "coarse_pass_seconds": 0.825283
+}
