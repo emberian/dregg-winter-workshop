@@ -4,6 +4,8 @@ Design review, 16 December 2026. This is a proposed functionality and a list of 
 
 **Priority for investigation.** [Fix the trade now and discharge it later](#fix-the-trade-now-and-discharge-it-later). The workshop already has several ways of finding a crossing. Use those as possible ways to source delivery behind an existing promise.
 
+The [dispatch experiments](private-dispatch.md) separate private maturity, LP allocation leakage and the cost of making promises before the rest of the demand is known.
+
 ## The security question
 
 In [universal composability](https://eprint.iacr.org/2000/067), for every permitted adversary there must be a simulator such that an environment cannot distinguish an execution of the protocol from interaction with the ideal service and simulator, up to the claimed advantage. The environment can run other protocols, supply correlated inputs and act on the outputs. A perfectly private computation of an overly revealing function can meet that definition.
