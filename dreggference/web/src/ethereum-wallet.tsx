@@ -94,6 +94,11 @@ async function account(p: Provider) {
   return accounts.length ? checkedHex(accounts[0], 20) : "";
 }
 
+// A forwarded smart-account deposit hides the salt in an internal call.
+// Recovery only has standard RPC transaction inputs, not execution traces.
+const directAccount = async (p: Provider, address: string) =>
+  await rpc(p, "eth_getCode", address, "latest") === "0x";
+
 async function inspect(p: Provider, d: Deployment, session?: Session) {
   const first = BigInt(d.deploymentBlock);
   const { status, stable } = await readEvmHeader(p, d.vault, first, d.chainId === SEPOLIA ? d : undefined);
@@ -133,7 +138,7 @@ async function inspect(p: Provider, d: Deployment, session?: Session) {
 
 type Scan = Awaited<ReturnType<typeof inspect>>;
 const isEth = (payment: Payment) => payment.note.asset.every(b => b === 0);
-const ethNotes = (scan?: Scan) => scan?.payments.filter(isEth) ?? [];
+const ethNotes = (scan?: Scan) => scan?.payments.filter(p => isEth(p) && p.note.amount > 0n) ?? [];
 const balance = (scan?: Scan) => ethNotes(scan).reduce((sum, { note }) => sum + note.amount, 0n);
 const leaf = (p: Payment) => p.snapshot.indices[0];
 
@@ -240,6 +245,7 @@ export function EthereumWallet(props: Props) {
   const [wrongNetwork, setWrongNetwork] = createSignal(false);
   const [scan, setScan] = createSignal<Scan>();
   const [sender, setSender] = createSignal("");
+  const [direct, setDirect] = createSignal(false);
   const [funds, setFunds] = createSignal<bigint>();
   const [action, setAction] = createSignal<Action>();
   const [review, setReview] = createSignal<Review>();
@@ -252,7 +258,7 @@ export function EthereumWallet(props: Props) {
   const chainId = () => deployment()?.chainId ?? SEPOLIA;
   const sepolia = () => chainId() === SEPOLIA;
   const network = () => sepolia() ? "Ethereum Sepolia" : "Local Anvil";
-  const disabled = () => !!busy() || !!pending() || brokenRecord() || !sender() || !session() || !scan();
+  const disabled = () => !!busy() || !!pending() || brokenRecord() || !sender() || !direct() || !session() || !scan();
   const ready = () => !!session() && !!scan();
   const needsRoot = () => {
     const s = scan()?.status;
@@ -309,7 +315,9 @@ export function EthereumWallet(props: Props) {
     if (wrong) return;
     const address = await account(p);
     const value = address ? BigInt(checkedHex(await rpc(p, "eth_getBalance", address, "latest"))) : undefined;
+    const plain = address ? await directAccount(p, address) : false;
     if (!live()) return;
+    setDirect(plain);
     setSender(address);
     setFunds(value);
     if (!d) return;
@@ -361,8 +369,16 @@ export function EthereumWallet(props: Props) {
   }
   const events = ["chainChanged", "accountsChanged", "disconnect"];
   onMount(() => {
-    const detach = window.cipherclerk?.on("lock", clearSession);
-    if (detach) onCleanup(detach);
+    const bridge = window.cipherclerk;
+    if (bridge) {
+      onCleanup(bridge.on("lock", clearSession));
+      onCleanup(bridge.on("unlock", () => {
+        const next = props.session();
+        if (next?.descriptor === session()?.descriptor) return;
+        setSession(next);
+        changed();
+      }));
+    }
     for (const e of events) p?.on?.(e, changed);
     refresh();
   });
@@ -437,7 +453,8 @@ export function EthereumWallet(props: Props) {
     await run("Checking the vault…", async live => {
       const current = () => live() && p === provider() && item.session.descriptor === props.session()?.descriptor;
       const verify = async () => {
-        if (await account(p) !== item.sender || await chain(p) !== BigInt(d.chainId) || !current())
+        if (!await directAccount(p, item.sender) || await account(p) !== item.sender ||
+          await chain(p) !== BigInt(d.chainId) || !current())
           throw new Error("Account or chain changed. Refresh and review again.");
       };
       await verify();
@@ -602,7 +619,7 @@ export function EthereumWallet(props: Props) {
                   </>}</Show>
                 </dl>
                 <p>{{
-                  deposit: "The deposit publishes your amount, Ethereum address and Dregg owner fingerprint together.",
+                  deposit: "The deposit publishes your amount, Ethereum address and Dregg owner fingerprint together. Submit directly from your account. This wallet cannot recover deposits routed through smart wallets or batchers.",
                   send: "Compare the owner fingerprint with your recipient. Your gas payer is public. A second transaction publishes the root for the recipient and your change.",
                   withdraw: "Your full note pays out to the gas payer above. The amount and account are public.",
                   publish: "Update the root for all pending notes. You pay only the network fee.",
@@ -652,7 +669,8 @@ export function EthereumWallet(props: Props) {
             </>}>
               <strong id="eth-account-balance">{funds() === undefined ? "—" : ether(funds()!)}</strong>
               <a href={external("address", sender())} target="_blank" rel="noreferrer"><code>{sender()}</code></a>
-              <p>This account pays for deposits and gas. Withdrawals return here.</p>
+              <p>{direct() ? "This account pays for deposits and gas. Withdrawals return here." :
+                "Read only. Switch to a regular Ethereum account. This wallet cannot recover deposits forwarded by a smart account."}</p>
             </Show>
           </Show>
         </section>
