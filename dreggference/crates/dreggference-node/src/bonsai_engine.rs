@@ -5632,6 +5632,49 @@ pub struct StapledRecordedProjection {
     pub proof: bonsai_model::four_russians_sumcheck::FourRussiansMatMulProof,
 }
 
+// Each PTQ1 coefficient has magnitude below 2^16. Under these
+// conservative bounds an FP32 output has absolute sum <= 2^76.
+// Even 2^20 sequential FP32 additions have rounding growth below
+// 2x. With valid shapes and finite scales the discarded reference
+// projection therefore cannot be nonfinite. Fall back outside this
+// envelope, including cancellation cases with large activations.
+fn meter_fp32_finite(weight: &BonsaiPtq1Weight, x: &[f32], rows: usize) -> bool {
+    weight.quant == BonsaiWeightQuant::Ptq1_0
+        && rows != 0
+        && weight.k != 0
+        && weight.k <= 1 << 20
+        && weight.n != 0
+        && weight.k % 128 == 0
+        && weight.k.checked_mul(rows) == Some(x.len())
+        && weight.n.checked_mul(rows).is_some()
+        && weight.n.checked_mul(weight.k / 128 * 28) == Some(weight.raw_blocks.len())
+        && x.iter().all(|v| v.abs() <= (1u64 << 40) as f32)
+        // Reuse the same GGUF shape validator as the reference kernel.
+        && weight.apply_fp32_rows(&[], 0).is_ok()
+        && weight.raw_blocks.chunks_exact(28).all(|block| block[27] & 0x7c != 0x7c)
+}
+
+// Only the paid clear backend can substitute the shape/finiteness
+// check. All other backends retain their original execution and effects.
+type MeterGuard<B> = fn(&mut B, &BonsaiPtq1Weight, &[f32], usize) -> bool;
+
+impl StapledBonsaiBackend<ClearFp32Backend> {
+    /// Emit only DRGRPLY2 projections. Keep public constructors on the
+    /// original audit path for comparison and standalone verification.
+    fn for_meter(mut self) -> Self {
+        self.meter_guard = Some(|inner, weight, x, rows| {
+            let start = Instant::now();
+            if !meter_fp32_finite(weight, x, rows) {
+                return false;
+            }
+            inner.stats.projections += 1;
+            inner.stats.infer_ms += start.elapsed().as_secs_f64() * 1e3;
+            true
+        });
+        self
+    }
+}
+
 /// Projection-backend wrapper that executes any underlying [`BonsaiProjectionBackend`] while
 /// producing chained Method-of-Four-Russians (`Fp61` / `B61Ext5`) + `Standard128` `Akita` PCS
 /// proofs for every `PTQ1_0` linear projection (including `lm_head`!), returning the exact
@@ -5653,7 +5696,8 @@ pub struct StapledBonsaiBackend<B: BonsaiProjectionBackend> {
     >,
     // Only the funded meter requests replay-only bundles. All public
     // constructors retain full projection witnesses for independent audit.
-    replay_only: bool,
+    meter_guard: Option<MeterGuard<B>>,
+    planned_order: Vec<String>,
     pending_records: Vec<StapledRecordedProjection>,
     pending_links: Vec<StapledLayerLink>,
     step_index: u64,
@@ -5685,7 +5729,8 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             max_projections,
             shared_cache: None,
             packed_cache: HashMap::new(),
-            replay_only: false,
+            meter_guard: None,
+            planned_order: Vec::new(),
             pending_records: Vec::new(),
             pending_links: Vec::new(),
             step_index: 0,
@@ -5698,13 +5743,6 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             pinned_model_commitment: [0u8; 32],
             elide_scale_tables: true,
         }
-    }
-
-    /// Retain only DRGRPLY2 projections, without standalone audit records.
-    /// These bundles must go straight to `into_replay_bytes`.
-    fn for_meter(mut self) -> Self {
-        self.replay_only = true;
-        self
     }
 
     /// Construct a [`StapledBonsaiBackend`] borrowing a startup-cached [`SharedStapledWeightCache`]
@@ -5742,7 +5780,14 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
         }
         let commit = compute_stapled_model_commitment(&entries);
         self.pinned_model_commitment = commit;
+        self.plan_order(&weights[..entries.len()]);
         Ok(commit)
+    }
+
+    fn plan_order(&mut self, weights: &[&BonsaiPtq1Weight]) {
+        if self.planned_order.iter().map(String::as_str).ne(weights.iter().map(|w| w.name.as_str())) {
+            self.planned_order = weights.iter().map(|w| w.name.clone()).collect();
+        }
     }
 
     fn get_or_pack_weight(
@@ -5783,6 +5828,11 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
     ) {
         let prompt_digest = chain.prompt_digest();
         let step_chain_digest = chain.digest();
+        if self.pinned_model_commitment != model_commitment {
+            // A caller supplying an independent commitment may have no
+            // local plan. The final commitment check still applies.
+            self.planned_order.clear();
+        }
         self.pinned_model_commitment = model_commitment;
         self.prompt_digest = prompt_digest;
         self.step_chain_digest = step_chain_digest;
@@ -5823,6 +5873,22 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             .transcript
             .take()
             .ok_or_else(|| engine_err("finalize_stapled_bundle called without begin_stapled_step"))?;
+        if self.pending_records.len() != self.expected_projection_count as usize {
+            return Err(engine_err("recorded projection count differs from stapled header"));
+        }
+        if temperature_q16 != self.temperature_q16 {
+            return Err(engine_err("sampling temperature differs from stapled header"));
+        }
+        let pairs: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> = self.pending_records
+            .iter()
+            .map(|r| (r.layer_name.as_str(), r.proof.weight_commit))
+            .collect();
+        let actual_commit = compute_stapled_model_commitment(&pairs);
+        if actual_commit != self.pinned_model_commitment {
+            return Err(engine_err(
+                "executed projection sequence differs from pre-committed stapled model_commitment",
+            ));
+        }
         if self.pending_records.is_empty() {
             return Err(engine_err("no ternary projections recorded for stapled bundle"));
         }
@@ -5851,33 +5917,32 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
 
         let mut records = std::mem::take(&mut self.pending_records);
         let layer_links = std::mem::take(&mut self.pending_links);
-        let projections: Vec<StapledProjectionRecord> = if self.replay_only {
+        let projections: Vec<StapledProjectionRecord> = if self.meter_guard.is_some() {
             std::mem::take(&mut records)
                 .into_iter()
                 .map(|r| StapledProjectionRecord { layer_name: r.layer_name, proof: r.proof })
                 .collect()
         } else {
             records
-                .iter()
+                .iter_mut()
                 .map(|r| {
+                    // Preserve the complete audit record, but avoid allocating
+                    // a second scale table just to discard it on the wire.
+                    let scales = if self.elide_scale_tables {
+                        r.proof.weight_opening.scale_opening.as_mut()
+                            .map(|s| std::mem::take(&mut s.scales_fp))
+                    } else {
+                        None
+                    };
                     let mut proof = r.proof.clone();
-                    if self.elide_scale_tables {
+                    if let Some(scales) = scales {
+                        r.proof.weight_opening.scale_opening.as_mut().unwrap().scales_fp = scales;
                         proof.elide_scale_table();
                     }
                     StapledProjectionRecord { layer_name: r.layer_name.clone(), proof }
                 })
                 .collect()
         };
-        let pairs: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> = projections
-            .iter()
-            .map(|r| (r.layer_name.as_str(), r.proof.weight_commit))
-            .collect();
-        let actual_commit = compute_stapled_model_commitment(&pairs);
-        if actual_commit != self.pinned_model_commitment {
-            return Err(engine_err(
-                "executed projection sequence differs from pre-committed stapled model_commitment",
-            ));
-        }
         let bundle = StapledInferenceBundle {
             version: STAPLED_BUNDLE_VERSION,
             model_name: self.model_name.clone(),
@@ -5888,7 +5953,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             step_chain_digest: self.step_chain_digest,
             temperature_q16,
             logit_scale_f32_bits: logit_scale_bits,
-            expected_projection_count: projections.len() as u32,
+            expected_projection_count: self.expected_projection_count,
             selected_token: vrf_sample.token_id as u32,
             projections,
             layer_links,
@@ -5957,18 +6022,32 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
-        let inner_out = self.inner.project_rotated(weight, x_rot, rows)?;
         let active_transcript = self.transcript.is_some();
+        let should_prove = active_transcript
+            && self
+                .max_projections
+                .map_or(true, |lim| self.pending_records.len() < lim);
+        if should_prove {
+            let index = self.pending_records.len();
+            if index >= self.expected_projection_count as usize
+                || (!self.planned_order.is_empty() && self.planned_order.get(index) != Some(&weight.name))
+            {
+                return Err(engine_err(format!("unexpected stapled projection {index}: {}", weight.name)));
+            }
+        }
+        let inner_out = if should_prove
+            && self.meter_guard.is_some_and(|guard| guard(&mut self.inner, weight, x_rot, rows))
+        {
+            None
+        } else {
+            Some(self.inner.project_rotated(weight, x_rot, rows)?)
+        };
         if active_transcript && weight.quant != BonsaiWeightQuant::Ptq1_0 {
             return Err(engine_err(format!(
                 "stapled prover refuses unproven non-PTQ1_0 projection '{}' ({:?})",
                 weight.name, weight.quant
             )));
         }
-        let should_prove = active_transcript
-            && self
-                .max_projections
-                .map_or(true, |lim| self.pending_records.len() < lim);
         if should_prove {
             let (packed_w, wc) = self.get_or_pack_weight(weight)?;
             let StapledProjection { x_i64, y_i128, proved_out, last_row_scale_bits } =
@@ -5982,7 +6061,11 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i128(v))
                 .collect();
 
-            if inner_out.len() != proved_out.len() || inner_out.iter().any(|v| !v.is_finite()) {
+            if rows.checked_mul(weight.n) != Some(proved_out.len())
+                || inner_out.as_ref().is_some_and(|values| {
+                    values.len() != proved_out.len() || values.iter().any(|v| !v.is_finite())
+                })
+            {
                 return Err(engine_err(format!(
                     "inner backend projection '{}' shape/finiteness diverged from proved PTQ1_0 output",
                     weight.name
@@ -5991,14 +6074,14 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
             self.last_logit_scale_f32_bits = last_row_scale_bits;
             drop((inner_out, x_i64, y_i128));
 
-            let x_commit = bonsai_model::four_russians_sumcheck::commit_fp_matrix(
-                bonsai_model::four_russians_sumcheck::ACTIVATION_COMMIT_DOMAIN,
-                rows,
-                weight.k,
-                &x_fp,
-            );
             let tr = self.transcript.as_mut().expect("active stapled transcript");
             if let Some(prev) = self.pending_records.last() {
+                let x_commit = bonsai_model::four_russians_sumcheck::commit_fp_matrix(
+                    bonsai_model::four_russians_sumcheck::ACTIVATION_COMMIT_DOMAIN,
+                    rows,
+                    weight.k,
+                    &x_fp,
+                );
                 let link = if prev.proof.y_commit == x_commit {
                     StapledLayerLink::DirectChain
                 } else {
@@ -6011,7 +6094,7 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 self.pending_links.push(link);
             }
             tr.absorb_bytes(b"layer_name", weight.name.as_bytes());
-            let (proof, x_fp, y_fp) = if self.replay_only {
+            let (proof, x_fp, y_fp) = if self.meter_guard.is_some() {
                 let proof = bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck_for_replay(
                     tr, &packed_w, wc, &x_fp, y_fp, rows,
                 );
@@ -6035,7 +6118,7 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
             });
             return Ok(proved_out);
         }
-        Ok(inner_out)
+        Ok(inner_out.expect("unproved projection always invokes the inner backend"))
     }
 
     fn stats(&self) -> BonsaiProjStats {
@@ -6085,6 +6168,7 @@ pub fn run_stapled_bonsai_pass<B: BonsaiProjectionBackend>(
         && backend.pinned_model_commitment != [0u8; 32]
         && backend.max_projections.is_none()
     {
+        backend.plan_order(&all_weights);
         backend.pinned_model_commitment
     } else {
         backend.precommit_weights(&all_weights)?
@@ -6097,15 +6181,22 @@ pub fn run_stapled_bonsai_pass<B: BonsaiProjectionBackend>(
         expected_proj_count,
         ziv_cert.as_ref(),
     );
-    let (_last_hidden, _fwd_logits, _act_digest, _logit_digest) = forward_tokens_verifiable(
-        model,
-        backend,
-        state,
-        token_ids,
-        VerifiableTokenMode::ChunkBuf,
-        true, // Stream `lm_head` through `StapledBonsaiBackend` so final logits are cryptographically proved!
-        None,
-    )?;
+    if backend.meter_guard.is_some() {
+        // No DRGVTOK2 consumer here. Still execute the same portable
+        // trunk and prove the last row's head. The staple has its own
+        // transcript, and derives logits from the proved integer output.
+        VerifiableTokenMode::ChunkBuf.validate_lm_head(true, None, state.uses_exact_fp32_gdn())?;
+        let (hidden, _) = forward_trunk(
+            model, backend, state, token_ids, TokenMathMode::Portable, false, None,
+        )?;
+        let d = model.config.hidden_size;
+        let last = &hidden[(token_ids.len() - 1) * d..token_ids.len() * d];
+        model.lm_head_rows(backend, last, 1, &model.output_norm, true, None)?;
+    } else {
+        forward_tokens_verifiable(
+            model, backend, state, token_ids, VerifiableTokenMode::ChunkBuf, true, None,
+        )?;
+    }
     let (bundle, records, logits, prob_root, total_mass) = backend.finalize_stapled_bundle(
         temperature_q16,
         client_nonce,
@@ -6154,6 +6245,8 @@ fn stapled_dequantize_proved_output(
 /// count, and every `PTQ1_0` group-scale table keyed by `scale_commit`, so bundles may omit
 /// them.
 pub struct StapledReplayModel<'m> {
+    // Only the owner that checked the model/cache association can opt in.
+    registered: Option<&'m meter::RegisteredWorkerCache>,
     model: &'m BonsaiGgufModel,
     model_commitment: [u8; 32],
     projection_count: usize,
@@ -6175,6 +6268,7 @@ impl<'m> StapledReplayModel<'m> {
             scale_tables.insert_from_packed(&packed);
         }
         Ok(Self {
+            registered: None,
             model,
             model_commitment: compute_stapled_model_commitment(&entries),
             projection_count: entries.len(),
@@ -6201,7 +6295,7 @@ impl<'m> StapledReplayModel<'m> {
             scale_tables.insert_from_ptq1_0_blocks(weight.n, weight.k, &weight.raw_blocks)
                 .map_err(|e| engine_err(format!("registered scales {}: {e}", weight.name)))?;
         }
-        Ok(Self { model, model_commitment: expected, projection_count: count, scale_tables })
+        Ok(Self { registered: None, model, model_commitment: expected, projection_count: count, scale_tables })
     }
 
     /// Reuse a cache this party built itself with [`precommit_stapled_model_weights`].
@@ -6216,6 +6310,7 @@ impl<'m> StapledReplayModel<'m> {
             scale_tables.insert_from_packed(packed);
         }
         Self {
+            registered: None,
             model,
             model_commitment,
             projection_count,
@@ -17236,6 +17331,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stapled_plan_refuses_wrong_order_and_incomplete_header() {
+        use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
+        let mut seed = 0x5151;
+        let first = synth_ptq1_weight("first", 256, 32, 0.05, false, &mut seed);
+        let second = synth_ptq1_weight("second", 256, 32, 0.05, false, &mut seed);
+        let mut be = StapledBonsaiBackend::new(ClearFp32Backend::default(), "Bonsai", 10, Some(1));
+        let root = be.precommit_weights(&[&first, &second]).unwrap();
+        let chain = StapledStepChain::new([4; 32]);
+        let x = vec![0.25; first.k];
+        be.begin_stapled_step(root, &chain, 0, 65536, 1, None);
+        let err = be.project_rotated(&second, &x, 1).unwrap_err();
+        assert!(err.to_string().contains("unexpected stapled projection"));
+        assert_eq!(be.stats().projections, 0);
+        assert!(be.pending_records.is_empty());
+
+        // The lone projection matches the pinned commitment exactly.
+        // Reject the incorrect header count independently of that check.
+        be.begin_stapled_step(root, &chain, 0, 65536, 2, None);
+        be.project_rotated(&first, &x, 1).unwrap();
+        assert_eq!(be.pending_records.len(), 1);
+        let err = be.finalize_stapled_bundle(
+            65536, [5; 32], VrfServerCommitment::commit(&[6; 32]), [6; 32], None,
+        ).err().expect("must reject the missing projection");
+        assert!(err.to_string().contains("count differs"));
+    }
+
+    #[test]
+    fn meter_fp32_guard_is_conservative_and_only_for_proved_outputs() {
+        let mut seed = 0x0BAD_8301;
+        let mut weight = synth_ptq1_weight("guard", 256, 32, 0.05, false, &mut seed);
+        let mut input = synth_f32_vec(512, -2.0, 2.0, &mut seed);
+        input[0] = (1u64 << 40) as f32;
+        assert!(meter_fp32_finite(&weight, &input, 2));
+        let reference = weight.apply_fp32_rows(&input, 2).unwrap();
+        assert_eq!(reference.len(), 64);
+        assert!(reference.iter().all(|v| v.is_finite()));
+        let mut backend = StapledBonsaiBackend::new(
+            ClearFp32Backend::default(), "Bonsai", 10, None,
+        ).for_meter();
+        // Without an active transcript the caller actually uses FP32.
+        assert_eq!(backend.project_rotated(&weight, &input, 2).unwrap(), reference);
+        assert_eq!(backend.stats().projections, 1);
+        assert!(!meter_fp32_finite(&weight, &input, 1));
+        for v in [1.0e20, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            input[0] = v;
+            assert!(!meter_fp32_finite(&weight, &input, 2));
+        }
+        input[0] = 1.0;
+        let last = weight.raw_blocks.len() - 1;
+        let good = weight.raw_blocks[last];
+        for malformed in [0x7c, 0x7e, 0xfc, 0xff] {
+            weight.raw_blocks[last] = malformed;
+            assert!(!meter_fp32_finite(&weight, &input, 2));
+        }
+        weight.raw_blocks[last] = good;
+        assert!(meter_fp32_finite(&weight, &input, 2));
+        weight.raw_blocks.pop();
+        assert!(!meter_fp32_finite(&weight, &input, 2));
+    }
+
+    #[test]
     fn stapled_four_russians_and_vrf_bonsai_tiny_test_end_to_end_and_payword_gate() {
         use bonsai_model::four_russians_sumcheck::{
             prove_vrf_inverse_cdf, ProbMerkleSumTree, StapledProjWitness, VrfServerCommitment,
@@ -17292,6 +17448,16 @@ pub(crate) mod tests {
             .iter()
             .any(|l| matches!(l, StapledLayerLink::UnprovedTransition { .. })));
         let wire0 = passes[0].bundle.to_bytes();
+        // Compare against the old clone-then-elide path. Every full audit
+        // record keeps its scale table while the wire copy retains no storage.
+        let mut reference = passes[0].bundle.clone();
+        for (wire, audit) in reference.projections.iter_mut().zip(&passes[0].records) {
+            assert_eq!(wire.proof.weight_opening.scale_opening.as_ref().unwrap().scales_fp.capacity(), 0);
+            wire.proof = audit.proof.clone();
+            wire.proof.elide_scale_table();
+        }
+        assert_eq!(reference.to_bytes(), wire0);
+        drop(reference);
         assert_eq!(&wire0[..8], STAPLED_BUNDLE_MAGIC);
         let b0 = StapledInferenceBundle::from_bytes(&wire0).unwrap();
         let b1 = StapledInferenceBundle::from_bytes(&passes[1].bundle.to_bytes()).unwrap();
@@ -17299,6 +17465,12 @@ pub(crate) mod tests {
         // 1. The verifier commits the model itself, then replays both steps: whole-pass verdicts.
         let committed = StapledReplayModel::commit(&model).unwrap();
         assert_eq!(committed.model_commitment(), b0.model_commitment);
+        let mut invalid = b0.clone();
+        invalid.expected_projection_count += 1;
+        let mut reject = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        assert!(reject.verify_next_replay_bytes(
+            invalid.into_replay_bytes(), client_nonce, server_commits[0], 0, temp,
+        ).is_err());
         let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
         let v0 = replay.verify_next_step(&b0, client_nonce, server_commits[0], 0, temp).unwrap();
         assert_eq!(v0.regime(), TransitionRegime::VerifiedReplay);

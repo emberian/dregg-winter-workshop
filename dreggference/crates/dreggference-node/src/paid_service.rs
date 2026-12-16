@@ -81,7 +81,8 @@ impl PaidModel {
     }
 
     pub fn verifier(&self) -> Result<PaidVerifier<'_>, String> {
-        StapledReplayModel::from_registered_commitment(self.weights.model(), REGISTERED, 97)
+        self.weights
+            .verifier(97)
             .map(PaidVerifier)
             .map_err(|e| e.to_string())
     }
