@@ -356,7 +356,8 @@ shared path. The old peak must be unchanged. Without a suitable retained
 path, the checker requests archived siblings. Filling the last pending
 leaf can end this opportunity, so issue the extension first. There is
 no universal recovery guarantee for subscribers who did not save a
-receipt or whose required path has disappeared.
+receipt or whose required path has disappeared. A separate retry reply can
+sometimes supply the path even after the checkpoint forgets it, as below.
 
 The four late completions changed only one sibling in each of the
 sampled subscriber openings. The replacement sends the changed sibling
@@ -415,3 +416,78 @@ routine. Availability checks cover both successful catch-up and loss
 of the one remaining path. A separate real packet test injects a failure
 before commit, discards a successful terminal reply, and recovers the
 identical stored answer from another process.
+
+## An activity that waits for a witness
+
+What must a replacement reader observe before it can renew an old
+receipt? [ReceiptActivity.lean](../../panzk/research/public_agent/ReceiptActivity.lean)
+uses the Personal lane's Lean activity compiler. Its source has two
+routes to a second opening, the service retry slot and a forwarded
+reply. The reader can erase which route supplied the opening. If it
+also erases whether combining the openings succeeded, the compiler
+produces two conflicting next operations after the same visible
+history. One must retain the renewed proof and the other must await
+repair. The impossibility theorem concerns this particular interface
+and control policy over Boolean answers. It assumes an honest host for
+interpreting the answers. It says nothing about inferring other facts
+from application data.
+
+The [executable host](../../panzk/research/public_agent/receipt_activity.py)
+runs the generated six-row table. Two local SQLite services answer the
+same 16 synthetic audiences about one checked Run10 expiry outcome.
+Positions 1 and 15 start pending. The reader keeps its answer at index
+7 from count 8. Both histories end at revision 18 with an identical
+73-byte ledger checkpoint and answer root. The service pins differ
+because their retry records differ.
+
+| Fill order | Inputs in addition to the old receipt and trusted heads | Reader outcome |
+|---|---|---|
+| 15, 1 | Last reply 1 | Saves a 289 B JSON proof |
+| 1, 15 | Last reply 15 | Waits at `awaitRepair` |
+| 1, 15 | Forwarded reply 1 from the first run | Saves the identical proof |
+| 1, 15 | Last reply 15 and a 32 B hash saved locally after fill 1 | Saves the identical proof |
+
+The retry evidence for 15 covers leaves 8–15. The old receipt is
+missing the updated hash for leaves 0–3. A bystander watching fill 1
+can keep just that hash. Its full opening becomes stale after fill 15,
+but the hash still works. The reader restarts at entry, checks the
+heads and verifies the assembled proof before saving. A flipped hash,
+a valid old opening presented as current and a changed audience all
+interrupt the invocation. A failed combination of two valid openings
+leaves the reader waiting. In a three-leaf regression, a different
+archive route still answers the same request.
+
+The [path projection](../../panzk/research/public_agent/history.py)
+works for arbitrary ordinal pairs. Starting where the two paths meet,
+send the other branch's hash, the shared upper siblings and the other
+peaks. The wire length fixes the split. Previously known siblings below
+that split must still work. A fill changes only its leaf, so the same
+siblings open the pending leaf at the prior root and the completed
+answer at the new root. The caller pins each root and count separately.
+The result establishes membership of the original answer. It supplies
+no authority to publish, proof of history continuity, guarantee of
+future availability or hiding of access patterns.
+
+At 65,536 requests the last fill alone supplied a **448 B** projection
+of a 1,433 B JSON opening for the subscriber at index 7. This verified
+after all four fills, without the earlier 416 B bridge or the 33 B
+patch. The original two-stage computation independently produced the
+same opening. On hbox the complete handoff with both routes took
+2.45 s and peaked at 24,464 KiB. The two small service histories and
+controls took 1.22 s and 25,116 KiB, excluding Lean compilation.
+Their final service records were 855 and 856 B. The 32 B rescue is
+specific to this schedule and excludes the local last reply. The
+experiment provides neither a scheduler nor a storage promise.
+
+After `scripts/check-public-agent`, reuse its evidence and verifier.
+The fixture suite includes the activity replay. Rebuilding the table
+additionally requires the Personal lane's `activities/{Core,Lease,Projection}.lean`.
+The [check](../../panzk/research/public_agent/check-activity.sh)
+builds them in a temporary directory and compares the compiled output.
+
+    PA=panzk/research/public_agent
+    PUBLIC_AGENT_FIXTURES=/tmp/watch-run/evidence
+    PUBLIC_AGENT_CERT=${PUBLIC_AGENT_CERT:-consensus/agave/target/debug/frozen-cert}
+    "$PA/check-activity.sh"
+    SWARM_MEM_MAX=2G DSIG_THREADS=2 RAYON_NUM_THREADS=2 swarm-build \
+      python3 -B "$PA/receipt_activity.py" "$PUBLIC_AGENT_FIXTURES" "$PUBLIC_AGENT_CERT"
