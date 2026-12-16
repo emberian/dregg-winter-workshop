@@ -193,6 +193,15 @@ pub fn default_state_dir() -> Result<PathBuf, DsketchError> {
 }
 
 impl SketchMacKey {
+    /// Separate domain for local registration receipts. Never reuse container tags.
+    pub(crate) fn registration_hasher(&self) -> blake3::Hasher {
+        let key = Zeroizing::new(blake3::derive_key(
+            "dreggference/ptq1-colmaxnorm7/validated-registration/v1",
+            &self.container[..],
+        ));
+        blake3::Hasher::new_keyed(&key)
+    }
+
     /// Derive the subkeys from a 32-byte client secret.
     pub fn from_secret(secret: &[u8; SKETCH_SECRET_LEN]) -> Self {
         Self {
