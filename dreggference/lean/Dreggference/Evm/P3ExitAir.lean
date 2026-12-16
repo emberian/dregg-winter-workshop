@@ -1,10 +1,11 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.P3Wide
+import Dreggference.Evm.P3ExitTranscript
 import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
 /-!
-Exit1 gate and affine wiring transcript replay.
+Exit2 gate and affine wiring transcript replay.
 
 The fixed input contains the receiver's 168-byte request and 2,600 bytes of
 outer proof. The output supplies the root, 21-coordinate point and value to
@@ -183,15 +184,8 @@ private def finish := seqList [
 -- Hash tag 4 with that prefix, the complete request, and the cap digest.
 private def initTranscript := seqList [
   pre 4,
-  put (state+0) (c 0x4457572f45786974312f31397832342f7175616431362f506f6c7936342d3139),
-  put (state+32) (c 0x322f32312f3433332f3130342f382f73616c7438010000000000000082800000),
-  put (state+64) (c 0x000000008a8000000000008000800080000000808b8000000000000001000080),
-  put (state+96) (c 0x00000000818000800000008009800000000000808a0000000000000088000000),
-  put (state+128) (c 0x0000000009800080000000000a000080000000008b800080000000008b000000),
-  put (state+160) (c 0x0000008089800000000000800380000000000080028000000000008080000000),
-  put (state+192) (c 0x000000800a800000000000000a00008000000080818000800000008080800000),
-  put (state+224) (c 0x000000800100008000000000088000800000008000013e1c1b242c063714030a),
-  put (state+256) (c 0x2b1927292d0f150812023d380e00000000000000000000000000000000000000),
+  seqList (P3ExitTranscript.contextTag.zipIdx.map fun (word,i) =>
+    put (state+32*i) (c word)),
   calldataCopy (c (state+269)) (c 0) (c 200),
   put state (digest (c 469)),
   pre 5]

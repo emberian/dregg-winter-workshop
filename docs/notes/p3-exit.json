@@ -1,6 +1,6 @@
 {
   "chain": "Local Osaka Anvil 31337",
-  "scope": "Exit1 ETH full withdrawal from fresh synthetic deposit",
+  "scope": "Standalone ETH full withdrawal from fresh synthetic deposit",
   "runs": [
     {
       "setup": {
@@ -53,7 +53,8 @@
         "fold": 1057170,
         "constraints": 1030704,
         "payment": 0
-      }
+      },
+      "profile": "Exit1"
     },
     {
       "setup": {
@@ -107,7 +108,124 @@
         "fold": 1057170,
         "constraints": 1030704,
         "payment": 0
+      },
+      "profile": "Exit1"
+    },
+    {
+      "profile": "Exit2",
+      "setup": {
+        "vault": 683078,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 2995704,
+        "constraints": 4497990,
+        "pcs": 308462,
+        "regular": 4103939,
+        "book": 1247347,
+        "ordinary": 2399281,
+        "air": 3635934
+      },
+      "funding": [
+        476863,
+        171149,
+        173235,
+        153190,
+        171149,
+        156135,
+        158221
+      ],
+      "laterGas": 155276,
+      "browser": {
+        "browserMs": 1920.5999999642372,
+        "wasmBytes": 28639232,
+        "proofBytes": 53591
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "rejectedPayoutGas": 7836348,
+      "changedInputs": 19,
+      "replayGas": 2152440,
+      "bytes": 53712,
+      "zeros": 568,
+      "floor": 2152440,
+      "intrinsic": 873576,
+      "gas": 7863129,
+      "vaultAndCallGas": 87571,
+      "inclusiveCallGas": {
+        "air": 2569487,
+        "regular": 927926,
+        "ordinary": 1025445,
+        "book": 1876,
+        "pcs": 4332495,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 394508,
+        "fold": 1057170,
+        "constraints": 1030704,
+        "payment": 0
+      }
+    },
+    {
+      "profile": "Exit2",
+      "setup": {
+        "vault": 683066,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 2995704,
+        "constraints": 4497990,
+        "pcs": 308462,
+        "regular": 4103939,
+        "book": 1247347,
+        "ordinary": 2399281,
+        "air": 3635934
+      },
+      "funding": [
+        476863,
+        171149,
+        173223,
+        153178,
+        171149,
+        156135,
+        158221
+      ],
+      "laterGas": 155276,
+      "browser": {
+        "browserMs": 1924.0999999642372,
+        "wasmBytes": 28639232,
+        "proofBytes": 52973
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "rejectedPayoutGas": 7818158,
+      "changedInputs": 19,
+      "replayGas": 2126340,
+      "bytes": 53040,
+      "zeros": 542,
+      "floor": 2126340,
+      "intrinsic": 863136,
+      "gas": 7844939,
+      "vaultAndCallGas": 87309,
+      "inclusiveCallGas": {
+        "air": 2569487,
+        "regular": 927926,
+        "ordinary": 1025445,
+        "book": 1876,
+        "pcs": 4325007,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 387270,
+        "fold": 1057170,
+        "constraints": 1030704,
+        "payment": 0
       }
     }
-  ]
+  ],
+  "graphs": {
+    "Exit1": "a9d5bc17905a336c6b9bc380cc041a86b413721c3177846cf227c045ec9bc5ba",
+    "Exit2": "dc8283dfd60f518c8b692e98af6c4e3342573dba0ff6dd642249ef8e6d871152"
+  }
 }

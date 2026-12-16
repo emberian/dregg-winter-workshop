@@ -3,9 +3,9 @@ import Dreggference.Evm.Zku1SemVmVerifier
 import Dreggference.Evm.P3Wide
 
 /-!
-Public Keccak wiring for Exit1. Each port occupies 25 successive states
-with stride 32. For a state index k = 25*p + r, active gates occupy
-the first 25 lanes when p < 19 and r < 24.
+Exit2 round-major wiring. State indices 16r+p cover 16 paths.
+384+4r+p covers the three remaining permutations. Final outputs
+are at 480+p and 508+p. All states use a stride of 32 words.
 
 Input [[u;20], [v;20], gamma, request] uses LE192 field words.
 The 168-byte request participates in the ordinary evaluator.
@@ -44,14 +44,13 @@ private def bitW := 0x1800
 private def scratch := 0x1a00
 private def corr := 0x2200
 private def cols := 0x2a00
-private def lowU := 0x2c00
-private def lowV := 0x2e00
-private def highU := 0x3000
-private def highV := 0x3400
-private def subsets := 0x3800
-private def maskWords := 0x4000
-private def lowProducts := 0x4400
-private def table := 0x4800
+private def roundU := 0x2c00
+private def roundV := 0x3000
+private def weights := 0x3400
+private def ports := 0x3800
+private def activeU := 0x3820
+private def table := 0x4000
+
 
 private def readPoints := seqList [
   P3Wide.init table, set 0 (c 0), set 1 (c u),
@@ -99,95 +98,49 @@ private def rc : List Nat :=
    0x8000000080008081,0x8000000000008009,0x8a,0x88,0x80008009,0x8000000a] ++
    Zku1.rcList
 
-private def active (k : Nat) := k < 475 && k%25 < 24
+-- Sum the equality weights over matching ports first. In the
+-- three-port block the high two coordinates must both be one and
+-- the low two cannot both be one. The missing fourth has weight
+-- u₀u₁v₀v₁. For Iota we only need the gate side of this marginal.
+private def portWeights (wide : Bool) :=
+  let bit := fun src i => get src (11+i)
+  let matchBit := fun i => flip (plus (bit u i) (bit v i))
+  let low := mul (matchBit 0) (matchBit 1)
+  if wide then seqList [
+    put ports (mul low (mul (matchBit 2) (matchBit 3))),
+    put activeU (c 1)]
+  else seqList [
+    set 3 (mul (bit u 0) (bit u 1)), set 4 (mul (bit v 0) (bit v 1)),
+    set 5 (mul (bit u 7) (bit u 8)), set 6 (mul (bit v 7) (bit v 8)),
+    put ports (mul (plus low (mul (t 3) (t 4))) (mul (t 5) (t 6))),
+    put activeU (mul (flip (t 3)) (t 5))]
 
--- Store one 16-bit mask for each high bucket, in ascending order.
--- The zero padding above k=474 means both k and k+1 fit nine bits.
-private def maskWord (base : Nat) (take : Nat → Bool) : Nat :=
-  (List.range 256).foldl (fun acc i =>
-    if active (base+i) && take (base+i) then acc ||| 2^(255-i/16*16-15+i%16)
-    else acc) 0
-
-private def masks (dst : Nat) (take : Nat → Bool) :=
-  seqList [put dst (c (maskWord 0 take)), put (dst+32) (c (maskWord 256 take))]
-
--- Each table stores all subsets of four adjacent weights. A mask
--- of sixteen weights then reads four words and XORs their values.
-private def subset (input dst : Nat) := seqList ((List.range 4).map fun j =>
-  let block := dst + 512*j
-  seqList [put block (c 0),
-    seqList ((List.range 4).flatMap fun i =>
-      (List.range (2^i)).map fun a =>
-        put (cell block (a+2^i)) (plus (get block a) (get input (4*j+i))))])
-
-private def bucket (src : Nat) : EvmStmt :=
-  eAnd (eShr (eMload (eAdd (c src) (t 0))) (c 240)) (c 65535)
-
-private def selected (src : Nat) (m : EvmStmt) := seqList [
-  set 3 m,
-  total ((List.range 4).map fun j =>
-    let nibble := eAnd (eShr (t 3) (c (4*j))) (c 15)
-    eMload (eAdd (c (src + 512*j)) (eShl nibble (c 5))))]
-
-private def productRounds := seqList [
-  eqs (cell u 11) lowU 4, eqs (cell v 11) lowV 4,
-  eqs (cell u 15) highU 5, eqs (cell v 15) highV 5,
-  masks maskWords (fun _ => true),
-  -- Keep the lowest four bits in each bucket. The fifth carry occurs
-  -- exactly when those bits are all ones.
-  seqList ((List.range 16).map fun i =>
-    put (cell lowProducts i) (mul (get lowU i) (get lowV i))),
-  subset lowProducts subsets,
-  put sameRound (c 0), set 0 (c 0),set 1 (c highU),set 2 (c highV),
-  whileDo (eLt (t 0) (c 60)) (seqList [
-    put sameRound (plus (ld sameRound)
-      (mul (mul (eMload (t 1)) (eMload (t 2))) (selected subsets (bucket maskWords)))),
-    inc (tmp 0) 2, inc (tmp 1) 32,inc (tmp 2) 32]),
-  seqList ((List.range 15).map fun i =>
-    put (cell lowProducts i) (mul (get lowU i) (get lowV (i+1)))),
-  put (cell lowProducts 15) (c 0),
-  subset lowProducts subsets,
-  set 4 (mul (get lowU 15) (get lowV 0)),
-  put nextRound (c 0),set 0 (c 0),set 1 (c highU),set 2 (c highV),
-  whileDo (eLt (t 0) (c 60)) (seqList [
-    set 5 (mul (eMload (t 2)) (selected subsets (bucket maskWords))),
-    whenDo (eAnd (bucket maskWords) (c 32768)) (set 5
-      (plus (t 5) (mul (t 4) (eMload (eAdd (t 2) (c 32)))))),
-    put nextRound (plus (ld nextRound) (mul (eMload (t 1)) (t 5))),
-    inc (tmp 0) 2,inc (tmp 1) 32,inc (tmp 2) 32])]
-
--- Collect gate-point weights by round number. The coefficient of X^r
--- in the product below modulo X^25 - 1 sums all k congruent to r.
--- Remove the 37 excess states, then use residues 0 through 23 only.
-private def residues :=
-  let left := subsets
-  let right := subsets+1024
-  seqList [put left (c 1), seqList ((List.range 9).map fun i =>
-    let src := if i%2 = 0 then left else right
-    let dst := if i%2 = 0 then right else left
-    let stride := 2^i%25
-    seqList [
-      calldataCopy (c dst) eCalldataSize (c 800),
-      set 0 (c 0),set 1 (c stride),
-      whileDo (eLt (t 0) (c (min 25 (2^i)))) (seqList [
-        set 2 (eAdd (c dst) (eShl (t 0) (c 5))),
-        set 3 (eAdd (c dst) (eShl (t 1) (c 5))),
-        set 4 (eMload (eAdd (c src) (eShl (t 0) (c 5)))),
-        set 5 (mul (t 4) (get u (11+i))),
-        mstore (t 2) (plus (eMload (t 2)) (plus (t 4) (t 5))),
-        mstore (t 3) (plus (eMload (t 3)) (t 5)),
-        inc (tmp 0) 1,inc (tmp 1) 1,whenDo (eEq (t 1) (c 25)) (set 1 (c 0))])]),
-    seqList ((List.range 37).map fun i =>
-      let k := 475+i
-      let r := cell right (k%25)
-      put r (plus (ld r) (mul (get lowU (k%16)) (get highU (k/16)))))]
+-- Only the last transition leaves the rectangular block. Its target
+-- has round coordinate 30 in the path block and 31 in the other.
+private def blockRounds (wide : Bool) :=
+  let start := if wide then 15 else 13
+  let terminal := if wide then 30 else 31
+  let uRow := eMload (t 0)
+  seqList [
+    portWeights wide,
+    eqs (cell u start) roundU 5, eqs (cell v start) roundV 5,
+    set 0 (c roundU), set 1 (c roundV), set 2 (c weights),
+    set 3 (c 0), set 4 (c 0),
+    whileDo (eLt (t 0) (c (cell roundU 24))) (seqList [
+      set 3 (plus (t 3) (mul uRow (eMload (t 1)))),
+      set 4 (plus (t 4) (mul uRow (eMload (eAdd (t 1) (c 32))))),
+      mstore (t 2) (if wide then uRow else plus (eMload (t 2)) (mul uRow (ld activeU))),
+      inc (tmp 0) 32, inc (tmp 1) 32, inc (tmp 2) 32]),
+    set 4 (plus (t 4) (mul (get roundU 23) (plus (get roundV 24) (get roundV terminal)))),
+    put sameRound (plus (ld sameRound) (mul (t 3) (ld ports))),
+    put nextRound (plus (ld nextRound) (mul (t 4) (ld ports)))]
 
 private def constantPart :=
   let x := get u
-  let w := get (subsets+1024)
+  let w := get weights
   let lanes := total ((List.range 25).map (get ul))
   seqList [
-    residues,
+    blockRounds true, blockRounds false,
     put off (mul lanes (total ((List.range 24).map w))),
     put bitW (c 1),
     seqList ((List.range 6).map fun i => put (cell bitW (i+1)) (mul (get bitW i) (x i))),
@@ -221,7 +174,7 @@ private def lanes :=
 
 private def evaluatePoint := seqList [
   eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
-  productRounds, constantPart, shifts, lanes,
+  constantPart, shifts, lanes,
   set 0 (mul (ld linear) (ld sameRound)),
   set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
   set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]

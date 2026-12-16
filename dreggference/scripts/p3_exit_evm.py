@@ -1,4 +1,4 @@
-"""Fund the local Exit1 pool, replay the browser proof, measure withdrawal."""
+"""Fund the local Exit2 pool, replay the browser proof, measure withdrawal."""
 import hashlib
 import secrets
 import subprocess
@@ -18,9 +18,9 @@ NAMES = ["vault", "ring", "transcript", "merkle", "fold", "constraints", "pcs", 
 
 def compile_pool(rpc, plan):
     # Pin the circuit graph, never the payment, leaf or destination.
-    expected = "a9d5bc17905a336c6b9bc380cc041a86b413721c3177846cf227c045ec9bc5ba"
+    expected = "dc8283dfd60f518c8b692e98af6c4e3342573dba0ff6dd642249ef8e6d871152"
     if hashlib.sha256(plan.read_bytes()).hexdigest() != expected:
-        raise ValueError("unexpected Exit1 wiring graph")
+        raise ValueError("unexpected Exit2 wiring graph")
     sender = rpc("eth_accounts")[0]
     start = int(rpc("eth_getTransactionCount", sender, "latest"), 16)
     assert start + len(NAMES) <= 128
@@ -98,7 +98,7 @@ def exercise(rpc, addresses, programs, root, env):
     amount = 739
     recipient = "0x" + secrets.token_hex(20)
     salt = secrets.token_bytes(32)
-    owner_slot = 5
+    owner_slot = secrets.randbelow(7)
     deposits_gas = []
     leaves = []
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as proc:
@@ -182,10 +182,13 @@ def exercise(rpc, addresses, programs, root, env):
             calls[name] = calls.get(name,0) + int(child["gasUsed"],16)
             account(child)
     account(trace)
-    return dict(setup=setup, funding=deposits_gas, laterGas=int(later["gasUsed"],16), browser=stats, paidWei=amount, remainingWei=7,
+    # The children of AIR and PCS already appear in those two subtotals.
+    vault_gas = gas - intrinsic - calls["air"] - calls["pcs"]
+    assert vault_gas > 0 and calls["ordinary"] >= calls["book"]
+    return dict(profile="Exit2",setup=setup, funding=deposits_gas, laterGas=int(later["gasUsed"],16), browser=stats, paidWei=amount, remainingWei=7,
                 historicalRoot=True, rejectedPayoutGas=rejected_payout, changedInputs=len(offsets)+2, replayGas=replay,
                 bytes=len(data), zeros=zeros, floor=floor, intrinsic=intrinsic,
-                gas=gas, inclusiveCallGas=calls)
+                gas=gas, vaultAndCallGas=vault_gas, inclusiveCallGas=calls)
 
 
 def run(root, env):

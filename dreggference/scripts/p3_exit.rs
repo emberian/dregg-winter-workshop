@@ -36,14 +36,27 @@ use std::{fs, path::Path, time::Instant};
 const WORDS: usize = 1 << 14;
 const KECCAK_LANES: usize = 25;
 const STATE_STRIDE: usize = 32;
-const PERMUTATION_STRIDE: usize = 25 * STATE_STRIDE;
-const ORDINARY: usize = 19 * PERMUTATION_STRIDE;
+// The path has 16 ports, and the owner, note and nullifier occupy three
+// of four ports in a second rectangle. Store final states separately.
+const ORDINARY: usize = 480 * STATE_STRIDE;
+const KEY_AT: usize = 16160;
+
+fn state_base(port: usize, round: usize) -> usize {
+    let state = match (port, round) {
+        (0..=15, 0..=23) => 16 * round + port,
+        (0..=15, 24) => 480 + port,
+        (16..=18, 0..=23) => 384 + 4 * round + port - 16,
+        (16..=18, 24) => 508 + port - 16,
+        _ => unreachable!(),
+    };
+    state * STATE_STRIDE
+}
 const OUTER_BYTES: usize = 32 + 24 * (5 + 19 * 3 + 3 + 1 + 20 * 2 + 1);
 const MASK_AT: usize = 15872;
 const ROUNDS: usize = 20;
 const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
-const PROFILE: &[u8] = b"DWW/Exit1/19x24/quad16/Poly64-192/21/433/104/8/salt8";
+const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/433/104/8/salt8";
 type Hash = [u64; 4];
 type PathNodes = [[Hash; 4]; 16];
 type Challenger<H = salted::Tag<2>> = BinaryChallenger<K, HashChallenger<u8, H, 32>>;
@@ -169,13 +182,14 @@ struct Circuit {
     values: Vec<u64>,
     gates: Vec<[Side; 3]>,
     proving: bool,
-    permutations: usize,
+    cursor: usize,
 }
 
 impl Circuit {
     fn input(&mut self, x: u64) -> Side {
-        let i = self.values.len();
-        self.values.push(x);
+        let i = self.cursor;
+        self.values[i] = x;
+        self.cursor += 1;
         at(i)
     }
     fn equal(&mut self, x: Side, y: Side) {
@@ -188,19 +202,23 @@ impl Circuit {
     }
     // One Keccak256 block. The four preimage lengths 40/120/112/128
     // distinguish the three tagged calls and the untagged internal node.
-    fn hash(&mut self, plan: &Permutation, mut input: Vec<Side>) -> [Side; 4] {
+    fn hash(&mut self, plan: &Permutation, port: usize, mut input: Vec<Side>) -> [Side; 4] {
         assert!(input.len() < 17);
         input.push(constant(1));
         input.resize(25, constant(0));
         input[16].constant |= 1 << 63;
-        let mut base = self.permutations * PERMUTATION_STRIDE;
-        self.permutations += 1;
-        assert!(base + PERMUTATION_STRIDE <= ORDINARY);
+        let mut base = state_base(port, 0);
         for (lane, x) in input.into_iter().enumerate() {
+            // The path children are the first sixteen input lanes themselves.
+            if port < 16 && lane < 16 {
+                assert_eq!(x.terms[0].word, base + lane);
+                continue;
+            }
             self.values[base + lane] = eval(&x, &self.values);
             self.equal(at(base + lane), x);
         }
-        for rc in plan.rc {
+        for (round, rc) in plan.rc.into_iter().enumerate() {
+            let next_base = state_base(port, round + 1);
             let linear: Vec<_> = (0..KECCAK_LANES)
                 .map(|j| Side {
                     constant: 0,
@@ -217,11 +235,11 @@ impl Circuit {
                 } else {
                     0
                 };
-                let next_word = base + STATE_STRIDE + j;
+                let next_word = next_base + j;
                 self.values[next_word] = next;
                 self.gates[base + j] = [a, b, xor(c, at(next_word))];
             }
-            base += STATE_STRIDE;
+            base = next_base;
         }
         std::array::from_fn(|i| at(base + i))
     }
@@ -229,29 +247,34 @@ impl Circuit {
         // Only values depend on private data. All memory positions, gates
         // and public coefficients are generated in the same order on replay.
         let mut cs = Self {
-            values: vec![0; ORDINARY],
+            values: vec![0; WORDS],
             gates: vec![std::array::from_fn(|_| constant(0)); ORDINARY],
             proving: private.is_some(),
-            permutations: 0,
+            cursor: KEY_AT,
         };
         let key = private.map_or([0; 4], |w| w.key).map(|x| cs.input(x));
         let salt = private.map_or([0; 4], |w| w.salt).map(|x| cs.input(x));
         let owner = cs.hash(
             plan,
+            16,
             [vec![constant(tag(b"EXIT/OWN"))], key.to_vec()].concat(),
         );
         let mut preimage = vec![constant(tag(b"EXIT/CMT"))];
         preimage.extend(public[12..18].iter().copied().map(constant));
         preimage.extend(owner);
         preimage.extend(salt);
-        let note = cs.hash(plan, preimage);
+        let note = cs.hash(plan, 17, preimage);
+        let header = cs.gates.split_off(ORDINARY);
         let mut current = note.clone();
         let mut index = constant(0);
         for level in 0..16 {
+            // Level-local temporaries occupy the fourth (unused) port.
+            let scratch = (387 + 4 * level) * STATE_STRIDE;
+            cs.cursor = scratch;
             let masks: [Side; 2] = std::array::from_fn(|bit| {
                 let i = level * 2 + bit;
                 let digit = private.map_or(0, |w| (w.index >> i) & 1);
-                let addr = cs.values.len();
+                let addr = cs.cursor;
                 let mask = cs.input(0u64.wrapping_sub(digit as u64));
                 cs.equal(
                     mask.clone(),
@@ -267,9 +290,13 @@ impl Circuit {
                 index = xor(index.clone(), cs.and(mask.clone(), constant(1u64 << i)));
                 mask
             });
-            let children = private
-                .map_or([[0; 4]; 4], |w| w.path[level])
-                .map(|child| child.map(|x| cs.input(x)));
+            let children: [[Side; 4]; 4] = std::array::from_fn(|j| {
+                std::array::from_fn(|k| {
+                    let word = state_base(level, 0) + 4 * j + k;
+                    cs.values[word] = private.map_or(0, |w| w.path[level][j][k]);
+                    at(word)
+                })
+            });
             for lane in 0..4 {
                 let mut pair = |i: usize| {
                     let left = children[i][lane].clone();
@@ -286,19 +313,24 @@ impl Circuit {
                     xor(left, current[lane].clone()),
                 ]);
             }
-            current = cs.hash(plan, children.into_iter().flatten().collect());
+            current = cs.hash(plan, level, children.into_iter().flatten().collect());
+            assert_eq!(cs.cursor, scratch + 12);
+            assert_eq!(cs.gates.len(), ORDINARY + 32 * level + 25);
+            cs.gates.resize_with(ORDINARY + 32 * (level + 1), || {
+                std::array::from_fn(|_| constant(0))
+            });
         }
+        cs.gates.extend(header);
         let mut preimage = vec![constant(tag(b"EXIT/NUL"))];
         preimage.extend(public[..4].iter().copied().map(constant));
         preimage.extend(key);
         preimage.extend(note);
         preimage.push(index);
-        let nf = cs.hash(plan, preimage);
+        let nf = cs.hash(plan, 18, preimage);
         for (x, &word) in current.into_iter().chain(nf).zip(&public[4..12]) {
             cs.equal(x, constant(word));
         }
-        assert_eq!(cs.permutations * PERMUTATION_STRIDE, ORDINARY);
-        assert!(cs.values.len() <= MASK_AT && cs.gates.len() <= WORDS);
+        assert_eq!(cs.gates.len(), ORDINARY + 512 + 83);
         cs
     }
     fn terms(&self, u: &[F], gamma: F, eta: F) -> [wire::Terms; 2] {
@@ -395,8 +427,18 @@ fn prove(
     gates.resize(WORDS, [0; 3]);
     let mut rng = StdRng::from_seed(seed);
     let mut words = cs.values.clone();
-    for lane in (0..ORDINARY).filter(|i| i % STATE_STRIDE >= KECCAK_LANES) {
-        words[lane] = rng.random();
+    // Randomize every unused coordinate, including the explicit masks.
+    let mut used = vec![false; WORDS];
+    for side in cs.gates.iter().flatten() {
+        for term in &side.terms {
+            used[term.word] = true;
+        }
+    }
+    assert!(!used[MASK_AT..MASK_AT + 4 * 65].contains(&true));
+    for (x, live) in words.iter_mut().zip(used) {
+        if !live {
+            *x = rng.random();
+        }
     }
     words.resize_with(2 * WORDS, || rng.random());
     let masks: Vec<_> = (0..5 + 3 * ROUNDS)
