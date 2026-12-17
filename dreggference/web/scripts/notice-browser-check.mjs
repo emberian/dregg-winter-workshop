@@ -78,8 +78,11 @@ try {
   if (offline && process.env.FI_DIRECT) await page.goto(base.href);
   else if (offline) await audit();
   else {
-    await page.goto(new URL("#activity", base).href);
-    await page.locator("#pool-view a[href='#verify']").click();
+    // The receipt reader is the Receipt tab of Proofs.
+    await page.goto(new URL("#proofs", base).href);
+    await page.locator(".df-tabs a[href='#verify']").click();
+    assert.equal(await page.locator(".df-nav a[aria-current=page]").textContent(), "Proofs");
+    assert.equal(await page.locator(".df-tabs a[aria-current=page]").textContent(), "Receipt");
   }
   await clean();
   await fits();
@@ -139,7 +142,7 @@ try {
   if (offline && process.env.FI_DIRECT) await page.goto(base.href);
   else if (offline) await audit();
   else {
-    await page.locator(".df-nav a[href='#activity']").click();
+    await page.locator(".df-nav a[data-section='wallet']").click();
     await panel.waitFor({ state: "detached" });
     await page.locator("#find-page").click();
     const search = page.locator("#df-jump input");
