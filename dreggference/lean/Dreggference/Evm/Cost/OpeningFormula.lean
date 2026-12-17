@@ -197,4 +197,29 @@ def oodBits (vars R s : Nat) : Float := (191 * s).toFloat + 1 - (2 * listBits R 
 #guard (oodBits 21 8 1 - 148.36).abs < 0.01 ∧ oodBits 21 8 2 > 168.35
 #guard proxGap 21 8 < qromNeed 80 40 0 256 ∧ proxGap 23 8 < qromNeed 80 40 0 256
 
+/-! ### At a wider challenge field
+
+The proximity-gap and out-of-domain terms grow one bit per bit of the challenge field; the query
+terms do not depend on it. `wider` is the field's width beyond Poly192's. With rounds as the
+formulas above read them (ExitP: 21 variables at rate 8, then 16 at rate 12; S03: 23, 19 and 15
+variables at rates 8, 11 and 14, folding 4), the gap term is `186.4 - vars - 2 R` at Poly192, so
+the worst round is the last one, and `leastWider` is how many more field bits every round needs
+to meet `Everyday80`: 30 for ExitP and 33 for S03. A 256-bit challenge field (four `GF(2^64)`
+limbs) clears both by 31 or more bits, with one out-of-domain sample. -/
+
+def proxGapWider (wider vars R : Nat) : Float := proxGap vars R + wider.toFloat
+def oodBitsWider (wider vars R s : Nat) : Float := oodBits vars R s + (wider * s).toFloat
+
+def exitRounds : List (Nat × Nat) := [(21, 8), (16, 12)]
+def s03Rounds : List (Nat × Nat) := [(23, 8), (19, 11), (15, 14)]
+
+/-- The least extra field bits at which every round's gap term meets `Everyday80` (QROM, the
+larger ask). -/
+def leastWider (rounds : List (Nat × Nat)) : Nat :=
+  ((List.range 129).find? fun w => rounds.all fun (v, R) => proxGapWider w v R ≥ qromNeed 80 40 0 256).getD 129
+
+#guard leastWider exitRounds = 30 ∧ leastWider s03Rounds = 33
+#guard (exitRounds ++ s03Rounds).all fun (v, R) => proxGapWider 64 v R ≥ qromNeed 80 40 0 256 + 31
+#guard oodBitsWider 64 21 8 1 > 168.35 ∧ oodBitsWider 64 23 8 1 > 168.35
+
 end Dreggference.Evm.Cost.OpeningFormula
