@@ -1,0 +1,165 @@
+{
+  "scope": "Private local rehearsals, test balances, separate histories",
+  "wallet": {
+    "body": 466987,
+    "metadata": 1573,
+    "spend": 268498,
+    "pair": 192616,
+    "memos": 4272,
+    "profile": "SLB1-D6-Both-Qrom148-Uniform-v1",
+    "confirmation": "synthetic",
+    "relay": "Rust daemon test, ledger commit and restart",
+    "chainSubmission": false
+  },
+  "market": {
+    "test": "retained_worker_after_intent_and_host_death",
+    "source": "previously paid private workshop order",
+    "authority": "Rust LocalMarket",
+    "observations": [
+      "test market::payout::tests::retained_worker_after_intent_and_host_death ... Fetch reply bytes after 209 more deposits, full 13130 -> 19858, compact 1988 -> 2436",
+      "Payout after ACK loss, 5395 B common worker state. Extra 270537 B of attempt files or a damaged signature failed. Extra 2420 B of signed intent recovered the original terminal twice."
+    ]
+  },
+  "exit": {
+    "chain": "Local Osaka Anvil 31337",
+    "profile": "ExitP 528 433 rate 8 / S03 rate 8",
+    "scope": "Same received note and withdrawal statement. Separate payer. Alternate branches.",
+    "original": {
+      "originalSetup": {
+        "ring": 3882593,
+        "transcript": 1280531,
+        "merkle": 643162,
+        "fold": 3168903,
+        "constraints": 4339651,
+        "pcs": 309014,
+        "regular": 4083208,
+        "book": 5239921,
+        "ordinary": 2399929,
+        "air": 3570286,
+        "router": 1341167,
+        "bootstrap": 1842862
+      },
+      "originalSend": 11342325,
+      "originalExit": 11095801
+    },
+    "setup": {
+      "ring": 3882593,
+      "transcript": 1280531,
+      "merkle": 643162,
+      "fold": 3168903,
+      "constraints": 4339651,
+      "pcs": 309014,
+      "regular": 4083208,
+      "book": 5239921,
+      "ordinary": 2399929,
+      "air": 3570286,
+      "router": 1931154,
+      "bootstrap": 1842862,
+      "exit_ring": 3882569,
+      "exit_transcript": 1314498,
+      "exit_merkle": 642310,
+      "exit_fold": 3116862,
+      "exit_constraints": 4497990,
+      "exit_pcs": 308882,
+      "exit_regular": 4790491,
+      "exit_book": 1791830,
+      "exit_ordinary": 2399281,
+      "exit_air": 3630724
+    },
+    "funding": {
+      "deposit": 154486,
+      "transfer": 11342325,
+      "laterDeposit": 88262
+    },
+    "historicalRoot": true,
+    "matchingStatementBytes": 352,
+    "paymentWei": 739,
+    "remainingWei": 271,
+    "changedInputs": 23,
+    "rejectedPayoutGas": 8441798,
+    "ordinaryMinusPrivate": 2619886,
+    "receipts": {
+      "ordinary": {
+        "gas": 11095801,
+        "calldataBytes": 63940,
+        "zeroBytes": 473,
+        "intrinsic": 1038364,
+        "floor": 2564410,
+        "inclusiveCalls": {
+          "vault": 105302,
+          "air": 4910963,
+          "regular": 733083,
+          "ordinary": 3516225,
+          "book": 8637,
+          "pcs": 5004690,
+          "transcript": 235948,
+          "ring": 1852925,
+          "merkle": 420503,
+          "fold": 1556843,
+          "constraints": 1123978,
+          "callback": 816,
+          "payout": 0
+        },
+        "replayGas": {
+          "ordinary": 2564410,
+          "private": 2158060,
+          "resalted": 2144840
+        }
+      },
+      "private": {
+        "gas": 8475915,
+        "calldataBytes": 53956,
+        "zeroBytes": 706,
+        "intrinsic": 875824,
+        "floor": 2158060,
+        "inclusiveCalls": {
+          "vault": 105302,
+          "exit_air": 3173388,
+          "exit_regular": 1217003,
+          "exit_ordinary": 1340334,
+          "exit_book": 2740,
+          "exit_pcs": 4289123,
+          "exit_transcript": 235135,
+          "exit_ring": 1805010,
+          "exit_merkle": 393097,
+          "exit_fold": 1015161,
+          "exit_constraints": 1030704,
+          "callback": 816,
+          "payout": 0
+        },
+        "replayGas": {
+          "ordinary": 2564410,
+          "private": 2158060,
+          "resalted": 2144840
+        }
+      },
+      "resalted": {
+        "gas": 8467709,
+        "calldataBytes": 53636,
+        "zeroBytes": 720,
+        "intrinsic": 870536,
+        "floor": 2144840,
+        "inclusiveCalls": {
+          "vault": 105302,
+          "exit_air": 3173388,
+          "exit_regular": 1217003,
+          "exit_ordinary": 1340334,
+          "exit_book": 2740,
+          "exit_pcs": 4286333,
+          "exit_transcript": 235135,
+          "exit_ring": 1805010,
+          "exit_merkle": 390426,
+          "exit_fold": 1015161,
+          "exit_constraints": 1030704,
+          "callback": 816,
+          "payout": 0
+        },
+        "replayGas": {
+          "ordinary": 2564410,
+          "private": 2158060,
+          "resalted": 2144840
+        }
+      }
+    }
+  }
+}

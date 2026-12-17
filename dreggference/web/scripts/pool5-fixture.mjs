@@ -94,7 +94,7 @@ export async function fixture(server) {
     memos.push(Buffer.from(env).toString("base64"));
     return {leaf_index:String(index), pool_root:snapshot().pool_root, note_cm:hex(cm),drgdisc2_memo:memos.at(-1)};
   }
-  async function handle(path, body) {
+  async function handle(path, body, checkedPair) {
     if (path === "/v1/inference/status") return {ready:false};
     if (path === "/v1/status" || path === "/v1/sync") return snapshot();
     const tx_signature = "3".repeat(88);
@@ -147,7 +147,12 @@ export async function fixture(server) {
       assert.equal(stmt.pool_root,snapshot().pool_root);
       assert.equal(stmt.pool_scope,status.pool_scope);
       assert.equal(body.poi_mode,"Both");
-      for (const index of [0,1]) {
+      if (checkedPair) {
+        assert.equal(body.association_profile,"SLB1-D6-Both-Qrom148-Uniform-v1");
+        assert.deepEqual(checkedPair.links,[stmt.poi_link_commit0,stmt.poi_link_commit1]);
+        assert.equal(checkedPair.clean,snapshot().clean_assoc_root);
+        assert.equal(checkedPair.gap,snapshot().bad_gap_root);
+      } else for (const index of [0,1]) {
         const poi = body.association_proofs[index];
         assert.equal(poi.statement.poi_link_commit, stmt["poi_link_commit"+index]);
         assert.equal(poi.statement.clean_assoc_root,snapshot().clean_assoc_root);
@@ -165,5 +170,8 @@ export async function fixture(server) {
     }
     throw new Error("Unexpected request " + path);
   }
-  return {status,handle};
+  function previewJoinRoot(stmt) {
+    return tree([...commitments,bytes(stmt.cm_out0),bytes(stmt.cm_out1)],12).root;
+  }
+  return {status,handle,previewJoinRoot};
 }
