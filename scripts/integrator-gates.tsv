@@ -286,3 +286,4 @@ lv-opening	dsig-slab	test:uniform_zk_byte_verify_kat	-	uniform_zk_byte_verify_ka
 lv-opening	dsig-field	lib	-	duplex::tests::duplex_kat_file_is_current	light	-	--exact
 leanverifier	dsig-slab	lib	lean-wiring	wiring_lean::tests::	light	-	-
 svmexec-lanes	panzk-zkvm	test:checked_lanes	-	sixteen_checked_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+evmlift-trie	dreggference-sdk	test:evm_plain_transfer	-	mainnet_plain_transfers	light	-	--nocapture
