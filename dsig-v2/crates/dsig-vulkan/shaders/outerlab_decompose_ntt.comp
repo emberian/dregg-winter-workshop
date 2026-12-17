@@ -3,7 +3,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 
-// Ring71 Akita tier-1 leaf witness for a general Fp column (dsig_lattice_pcs::commit::commit_fp):
+// Ring71 OuterLab71 tier-1 leaf witness for a general Fp column (dsig_lattice_pcs::commit::commit_fp):
 // every 64-scalar leaf ring q = row * n_col + col of `evals` (coefficients 64..70 are zero) is
 // split by ring71::decompose_balanced71_into(., 11, 6) into 6 balanced limbs in [-1023, 1024]
 // and each limb is transformed by Ring71Coeff::to_ntt (144 CRT evaluation slots).

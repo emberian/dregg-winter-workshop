@@ -9,7 +9,7 @@ use dsig_field::merkle::{root_from_opening, salted_root_from_opening};
 use dsig_field::poly::horner;
 use dsig_field::rng::SplitMix64;
 use dsig_keccak_gkr::Variant;
-use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS};
+use dsig_lattice_pcs::params::{OuterLab71Params, GENERAL_LIMBS};
 use dsig_lattice_pcs::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff};
 use dsig_vulkan::keccak::TraceOutputs;
 use dsig_vulkan::{Device, Error, cpu};
@@ -266,7 +266,7 @@ fn ring_ntt_matches_cpu_and_rejects_non_canonical() {
     assert_eq!(cpu::ring_ntt_words(&bad), expect);
 }
 
-fn upload_akita_crs_helper(dev: &Device, params: &AkitaParams) -> dsig_vulkan::ring::GpuCrs {
+fn upload_outerlab_crs_helper(dev: &Device, params: &OuterLab71Params) -> dsig_vulkan::ring::GpuCrs {
     let s = params.shape;
     let cols = GENERAL_LIMBS * s.n_col;
     let mut mat = Vec::with_capacity(s.kappa_1 * cols * CRT71_LEN);
@@ -275,7 +275,7 @@ fn upload_akita_crs_helper(dev: &Device, params: &AkitaParams) -> dsig_vulkan::r
             mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
         }
     }
-    dev.upload_akita_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap()
+    dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat).unwrap()
 }
 
 fn reduce_tier1_crt(words: &[u64], m_rows: usize, kappa_1: usize) -> Vec<Vec<Ring71Coeff>> {
@@ -295,18 +295,18 @@ fn reduce_tier1_crt(words: &[u64], m_rows: usize, kappa_1: usize) -> Vec<Vec<Rin
 }
 
 #[test]
-fn akita_tier1_matches_commit_fp_and_rejects_bad_witness() {
-    let Some(dev) = gpu("akita_tier1") else { return };
+fn outerlab_tier1_matches_commit_fp_and_rejects_bad_witness() {
+    let Some(dev) = gpu("outerlab_tier1") else { return };
     let mut rng = SplitMix64::new(31);
     for num_vars in [12usize, 13, 16] {
-        let params = AkitaParams::setup(num_vars, [num_vars as u8; 32]).unwrap();
-        let crs = upload_akita_crs_helper(&dev, &params);
+        let params = OuterLab71Params::setup(num_vars, [num_vars as u8; 32]).unwrap();
+        let crs = upload_outerlab_crs_helper(&dev, &params);
         let mut evals: Vec<Fp> = (0..1usize << num_vars).map(|_| rng.fp()).collect();
         for (i, v) in [P - 1, (P - 1) / 2, P.div_ceil(2), 0, 1, 1023, 1024, 1025, P - 1024].into_iter().enumerate() {
             evals[i] = Fp::from_canonical(v).unwrap();
         }
         let state = dsig_lattice_pcs::commit::commit_fp(&params, &evals, [9; 32]);
-        let crt_words = dev.akita_tier1_crt_fp(&crs, &evals).unwrap();
+        let crt_words = dev.outerlab_tier1_crt_fp(&crs, &evals).unwrap();
         let tier1 = reduce_tier1_crt(&crt_words, params.shape.m_rows, params.shape.kappa_1);
         let gpu_state = dsig_lattice_pcs::commit::commit_fp_with_tier1(&params, &evals, tier1, [9; 32]);
         assert_eq!(gpu_state.tier1, state.tier1, "num_vars={num_vars}");
@@ -329,13 +329,13 @@ fn akita_tier1_matches_commit_fp_and_rejects_bad_witness() {
 
         let mut tampered = evals.clone();
         tampered[77] += Fp::ONE;
-        let bad_t1 = reduce_tier1_crt(&dev.akita_tier1_crt_fp(&crs, &tampered).unwrap(), params.shape.m_rows, params.shape.kappa_1);
+        let bad_t1 = reduce_tier1_crt(&dev.outerlab_tier1_crt_fp(&crs, &tampered).unwrap(), params.shape.m_rows, params.shape.kappa_1);
         assert_ne!(bad_t1, state.tier1);
 
         let mut raw: Vec<u64> = evals.iter().map(|f| f.value()).collect();
         raw[300] = P + 5;
-        assert_eq!(dev.akita_tier1_crt_words(&crs, &raw), Err(Error::NonCanonical { index: 300, count: 1 }));
-        assert!(matches!(dev.akita_tier1_crt_fp(&crs, &evals[..64]), Err(Error::Shape(_))));
+        assert_eq!(dev.outerlab_tier1_crt_words(&crs, &raw), Err(Error::NonCanonical { index: 300, count: 1 }));
+        assert!(matches!(dev.outerlab_tier1_crt_fp(&crs, &evals[..64]), Err(Error::Shape(_))));
     }
 }
 
