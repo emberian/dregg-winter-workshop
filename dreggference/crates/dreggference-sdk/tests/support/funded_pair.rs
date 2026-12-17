@@ -197,7 +197,7 @@ impl Pair<'_> {
         duplicate.data[1 + ExecutePool5JoinSplitArgs::BODY_LEN..]
             .copy_from_slice(&repeated.encode_bytes()[1..]);
         // The second leg is admitted with the first leg's nullifiers counted as spent
-        // (the compiled D12 admission, adcc270b6).
+        // (the compiled D12 admission, f447b4952).
         expect_custom(
             &send_err(svm, &[duplicate], relayer, &[relayer]),
             DreggError::NullifierAlreadySpent as u32,

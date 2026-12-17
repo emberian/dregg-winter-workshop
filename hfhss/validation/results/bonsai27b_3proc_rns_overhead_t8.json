@@ -1,7 +1,7 @@
 {
  "benchmark": "bonsai27b_3proc_rns_overhead",
  "what": "Ternary Bonsai 2.5 27B layer 0, Mode A, 8 tokens, three custodian processes: --trunc-bits (bit-dealt trunc_v, spline_v), --fp61-generic (the ring-generic block at Fp61) and the two-plane default (Zm: trunc_rns, spline_v2, range_check_rns), same binary and box. Bytes summed over the three custodians per stage; rounds max custodian per stage.",
- "commit": "9d50862",
+ "commit": "4718015",
  "box": "build box, dispatcher timing job (reserved cores), release, -C target-cpu=native",
  "tokens": 8,
  "per_stage_identical_bits_vs_fp61_generic": true,

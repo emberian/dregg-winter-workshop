@@ -57,7 +57,7 @@ The implemented subset supports ES256 keys, 37-byte authenticator data, and
 `cdj_dfa.dsig.cbor` is `cdjDescriptor 9`, the automaton on 512 symbols. Real assertions need it: Chrome adds a
 random `other_keys_can_be_added_here` member that takes a localhost assertion from 135 to 244 bytes, and
 Android and cross-origin assertions run to about 450.
-[Binary circuit](../crates/panzk-passkey/src/binary_half.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/ba207995769ed9b02e5e55936a1765b323d8b224/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
+[Binary circuit](../crates/panzk-passkey/src/binary_half.rs) · [Circle-P256 Lean](https://github.com/emberian/dsig-v2/blob/d176fe8227907e7f5045449957aa2fefe0e2b17e/lean/Dsig/Crypto/CircleP256.lean) · [Regression tests](../crates/panzk-passkey/tests/hiding.rs)
 
 ## Proof size and cost
 
@@ -69,8 +69,8 @@ Sizes are exact canonical wire lengths (`to_bytes().len()`).
 | Build / Backend | Profile | Binary Half (B) | P-256 Half (B) | Total Proof (B) | Warm Prove | Verify | Peak RSS (MiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Legacy `Fp61` split WHIR | `qrom-s` (`QROM-128`) | 323,409 | 954,811–957,307 | 1,278,268–1,280,764 | 9.99 s | 656–713 ms | 932 |
-| Legacy `Fp61` staggered WHIR (`403de4d`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
-| Legacy `Fp61` WHIR+`Ring71` (`0e813d5`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
+| Legacy `Fp61` staggered WHIR (`ea8ccb3`) | `qrom-s` (`QROM-128`) | 323,409 | 787,100–787,420 | 1,110,557–1,110,877 | 10.58–11.12 s | 492–503 ms | 1,670 |
+| Legacy `Fp61` WHIR+`Ring71` (`7c0e27b`) | `qrom-s` (`tau=14`, heuristic tail) | 199,235 | 292,636–293,145 | 491,919–492,428 | 7.41–7.59 s | 1,718–1,976 ms | 3,376 |
 | **Unified Binary Spine + `Circle-P256`** | **`Everyday80` (opt-in)** | **114,846** | **81,677** | **196,580** (`192.0 KiB`) | **513.6 ms** | **129.5 ms** | **264** |
 | **Unified Binary Spine + `Circle-P256`** | **`Standard128` (`QROM-128`)** | **175,622–177,022** | **157,153–158,753** | **334,232–335,382** (`326.4–327.5 KiB`) | **599.0 ms** | **191.7–197.7 ms** | **307** |
 

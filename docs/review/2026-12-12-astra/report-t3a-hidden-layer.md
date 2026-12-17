@@ -1,7 +1,7 @@
 # Target 3a outside review: generic hidden layer
 
 Reviewer: outside lane `t3a`  
-Repository: `emberian/dregg-winter-workshop`, `main` at `117398aa`  
+Repository: `emberian/dregg-winter-workshop`, `main` at `16e43650`  
 Date: 2026-12-12
 
 ## Scope and method

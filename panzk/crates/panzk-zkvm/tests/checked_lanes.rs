@@ -31,7 +31,7 @@
 //! accounts and authority, their states solved from the rows.
 //!
 //! Measured 2026-12-17 on persvati (prover sources of dsig-slab, dsig-binfield and dsig-field as
-//! committed at 6cbfb314f), best of three, SIMD form (one-region ragged form in brackets). One
+//! committed at c2bb885b4), best of three, SIMD form (one-region ragged form in brackets). One
 //! thread, bench mode on CPU 1 at 4.0 GHz: 16 lanes 6.9 ms; 4,096 lanes 704 ms (668); 65,536
 //! lanes 10.0 s (9.16 s), 4.0 GB peak (3.2 GB), proof 396 KB (opening 377 KB), verification
 //! 9.9 ms. Slope 4,096 to 65,536: 151 us per lane (138): commitment 32, lane rows 46 (34), links

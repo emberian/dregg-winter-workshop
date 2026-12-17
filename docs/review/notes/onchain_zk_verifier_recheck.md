@@ -1,6 +1,6 @@
-# Recheck of findings 1 and 2 against 13c69564 (HEAD d2b45638)
+# Recheck of findings 1 and 2 against d1bd2a75 (HEAD c1f8da4d)
 
-Read: git show 13c69564 for dsig-solana-sbf and dsig-solana-wire, current program.rs:61-102, 177, 340, 554-577,
+Read: git show d1bd2a75 for dsig-solana-sbf and dsig-solana-wire, current program.rs:61-102, 177, 340, 554-577,
 pinocchio-system-0.7.1 create_account_allow_prefund.rs, litesvm/agave feature table. Nothing executed.
 
 ## Finding 1 (pre-funded PDA) : FIXED

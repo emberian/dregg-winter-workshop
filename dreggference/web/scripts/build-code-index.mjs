@@ -8,9 +8,9 @@ import { CAPTURE_KEYS } from "./site-deployment.ts";
 
 const indexFile = new URL("../src/code-index.json", import.meta.url);
 const root = new URL("../../../", import.meta.url);
-const workshop = "27354be1925c9ca0c1a270ae70bff58bd407b4f1";
-const payment32 = "963a97265763af1a82f09ca236eb2c02d5cc38cd";
-const sepolia = "a55d1065055fdd82f9ed895d421dc98c1edcfb15";
+const workshop = "32ead062975f7ece77ce157cdcde02e13baecf9f";
+const payment32 = "c88f9ce3b65f8b32561e987025decd9da39ebf23";
+const sepolia = "3af7e5a710979e6c418aeb585b77c3aa99efa01f";
 
 /** @typedef {{path:string, from:number, to:number, name:string, scope:string,
  *  language:"Rust"|"Lean", revision:string, excerpt:string}} Anchor */

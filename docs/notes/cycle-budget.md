@@ -94,7 +94,7 @@ and costs a little over twice a Step.
 Keccak rows of each key, from `Cycle::hash_rows` (the Merkle-path rows are
 reserved for every key of a registration, whether it verifies a child or
 not). The tree rows are from the run of 2026-12-17 10:16 on the tree at
-`4fbff33a8`, in which a fold's stream is its two answers and its quotient
+`009e5ec7d`, in which a fold's stream is its two answers and its quotient
 and a tree has four keys; before that change a tree's Step took 1,441
 transcript calls and its Join 3,048. The chain rows were measured before
 it and should each have about 210 fewer transcript calls now.

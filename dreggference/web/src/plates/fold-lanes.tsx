@@ -18,7 +18,7 @@ function multiply(x:bigint) {
 
 const source = (file:string, name:string, from:number, to:number) => repoCode({
   path:"dsig-v2/crates/dsig-solana-wire/src/" + file + ".rs", name, from, to,
-  language:"Rust", scope:"Everyday80", revision:"27354be1925c9ca0c1a270ae70bff58bd407b4f1",
+  language:"Rust", scope:"Everyday80", revision:"32ead062975f7ece77ce157cdcde02e13baecf9f",
 });
 
 // One copy per lane on the scope. Left terminal is the high bit.

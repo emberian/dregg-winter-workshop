@@ -40,17 +40,17 @@ i9-12900 host (22 threads), AMDVLK:
 | Server pass (`lora_forward`) | Run in the JSON | CPU ms (i9) | Device ms |
 | :--- | :--- | ---: | ---: |
 | First port, one submission per kernel, loaded host | `loaded_amdvlk_lora_k1_285_rank_32` | 3,338.9 | 115.2 |
-| `HybridR2`, one submission, int8 GEMM | `idle_amdvlk_hybrid_lora_k1_285_rank_32_at_210c5f2` | 2,020.6 | **84.5** |
+| `HybridR2`, one submission, int8 GEMM | `idle_amdvlk_hybrid_lora_k1_285_rank_32_at_60a4f6d` | 2,020.6 | **84.5** |
 | `HybridR2`, one submission, native-word GEMM | same run | 2,020.6 | 87.0 |
-| `GaloisBsgs`, one submission, int8 GEMM | `idle_amdvlk_galois_lora_k1_285_rank_32_at_210c5f2` | 2,884.3 | **112.3** |
+| `GaloisBsgs`, one submission, int8 GEMM | `idle_amdvlk_galois_lora_k1_285_rank_32_at_60a4f6d` | 2,884.3 | **112.3** |
 
 The int8 GEMM against the native-word GEMM on the full tensor at `K_1 = 285`, GPU timestamps: 38.8 ms
 against 48.2 ms (minima). From those minima, about `1.4e13` int8 MAC/s, about half of the card's
 packed-dot peak (derivation in [`gpu-fhe-rx6750xt.md`](gpu-fhe-rx6750xt.md)).
 
 Earlier CPU versions of the same pass, same shape, on a 32-vCPU EPYC-Milan: 5,219 / 5,309 ms per plaintext
-prime at `b24e791`, 3,584 / 3,504 ms at `f45b94a` (`[Measured]` `validation/results/c127_ctct_lora.json`),
-3,045 / 3,082 ms at `79c528c` (`[Measured]` `validation/results/c127_shape_sweep_epyc.json`), and 3,085 ms for
+prime at `36ed70f`, 3,584 / 3,504 ms at `bd7b8f9` (`[Measured]` `validation/results/c127_ctct_lora.json`),
+3,045 / 3,082 ms at `fd6a570` (`[Measured]` `validation/results/c127_shape_sweep_epyc.json`), and 3,085 ms for
 the whole pass in the per-phase run (`cpu_baseline_epyc_milan_32_vcpu` in `gpu_fhe_rx6750xt.json`).
 
 ### 0.2 What is between this and the target

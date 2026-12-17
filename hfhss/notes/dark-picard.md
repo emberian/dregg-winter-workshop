@@ -79,7 +79,7 @@ depth scaling is the question that matters.
 Setup: 4 prompts (prose, code, arithmetic, physics) x 8 greedy decode steps = 32 steps per model, f32 on CPU.
 The layer evaluation reproduces the Hugging Face logits to `1.2e-6` (SmolLM3) and `7.6e-7` (Qwen3) relative. Each
 cell is the fraction of the 32 steps whose greedy token after `k` sweeps equals the sequential one. `L = 36`.
-Commit `5409dd7`; raw per-step records are in the JSON results.
+Commit `5392439`; raw per-step records are in the JSON results.
 
 SmolLM3-3B-Base:
 

@@ -1,7 +1,7 @@
 import { createMemo, createSignal, createUniqueId, For, type JSX } from "solid-js";
 
 // Public geometry only. See buyer-wasm/gpu/worker.js and adjoint.wgsl at this revision.
-const source = "https://github.com/emberian/dregg-winter-workshop/blob/fabeab3a029347bab01e2a26c3262733820ab1aa/";
+const source = "https://github.com/emberian/dregg-winter-workshop/blob/09428d786e94deef2364c6d5bebf7e08ba2107f1/";
 const gpu = source + "dreggference/web/buyer-wasm/gpu/";
 const shader = gpu + "adjoint.wgsl#L";
 const rust = source + "hfhss/crates/dark-pouw/src/stream_reinspire.rs#L6433-L6461";

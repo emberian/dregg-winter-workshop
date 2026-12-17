@@ -1,7 +1,7 @@
 {
  "what": "C127 ct x ct datapath (RNS NTT/INTT, W-slot transform, hybrid key switch with seed-expanded key a-halves, HybridR2 relinearization, stage tensor GEMMs, W trace, output switch, whole encrypted LoRA forward pass in both relinearization modes, one-submission batching, int8 dot-product GEMM) as Vulkan compute kernels on an AMD Radeon RX 6750 XT, each phase bit-exact against the CPU path and timed against it",
  "date": "2026-11-29",
- "commit": "047dee1",
+ "commit": "20fa6bd",
  "binary": "crates/dark-pouw/src/bin/c127_gpu_fhe_bench.rs",
  "ring": {
   "n": 512,
@@ -38,7 +38,7 @@
  "timing_rule": "minimum over 5 runs; device_ms is the wall time of the driver call (every submission waited on a fence); kernels is the per-kernel submit-to-fence time inside the fastest run",
  "host_load_note": "the GPU host is shared: idle_* runs were taken with it nearly idle, loaded_* runs with other jobs holding a 1-minute load average of 14 to 29 (device times move little, CPU times and bus transfers move a lot)",
  "runs": {
-  "idle_amdvlk_profile_shape_k1_8_at_37468a2": {
+  "idle_amdvlk_profile_shape_k1_8_at_d392656": {
    "n": 512,
    "k1": 8,
    "rank": 8,
@@ -2665,7 +2665,7 @@
     }
    ]
   },
-  "idle_amdvlk_hybrid_lora_k1_285_rank_32_at_210c5f2": {
+  "idle_amdvlk_hybrid_lora_k1_285_rank_32_at_60a4f6d": {
    "n": 512,
    "k1": 285,
    "rank": 32,
@@ -3741,7 +3741,7 @@
     }
    ]
   },
-  "idle_amdvlk_galois_lora_k1_285_rank_32_at_210c5f2": {
+  "idle_amdvlk_galois_lora_k1_285_rank_32_at_60a4f6d": {
    "n": 512,
    "k1": 285,
    "rank": 32,
@@ -6616,7 +6616,7 @@
     }
    ]
   },
-  "idle_amdvlk_fused_inner_product_n512_at_53799da": {
+  "idle_amdvlk_fused_inner_product_n512_at_6123d39": {
    "n": 512,
    "k1": 8,
    "rank": 8,
@@ -8070,9 +8070,9 @@
      }
     }
    ],
-   "note": "Fused key inner product (ks_ntt.comp at 53799da: accumulators as variables, one Montgomery reduction per product, 256 invocations) against the separate schedule; interleaved rows are sums of GPU timestamp intervals, the Amdahl rows wall-clock minima of 5 of the same submission. Idle card (control 27.98 ms at n = 512)."
+   "note": "Fused key inner product (ks_ntt.comp at 6123d39: accumulators as variables, one Montgomery reduction per product, 256 invocations) against the separate schedule; interleaved rows are sums of GPU timestamp intervals, the Amdahl rows wall-clock minima of 5 of the same submission. Idle card (control 27.98 ms at n = 512)."
   },
-  "idle_amdvlk_fused_inner_product_n128_at_53799da": {
+  "idle_amdvlk_fused_inner_product_n128_at_6123d39": {
    "n": 128,
    "k1": 8,
    "rank": 8,
@@ -9526,10 +9526,10 @@
      }
     }
    ],
-   "note": "Fused key inner product (ks_ntt.comp at 53799da: accumulators as variables, one Montgomery reduction per product, 256 invocations) against the separate schedule; interleaved rows are sums of GPU timestamp intervals, the Amdahl rows wall-clock minima of 5 of the same submission. Idle card (control 27.98 ms at n = 512)."
+   "note": "Fused key inner product (ks_ntt.comp at 6123d39: accumulators as variables, one Montgomery reduction per product, 256 invocations) against the separate schedule; interleaved rows are sums of GPU timestamp intervals, the Amdahl rows wall-clock minima of 5 of the same submission. Idle card (control 27.98 ms at n = 512)."
   },
   "idle_amdvlk_fused_inner_product_n512_512_invocations": {
-   "note": "ks_ntt.comp built with KS_LS = 512 (same arithmetic as 53799da), gated at n = 16 and n = 512; the two interleaved relinearization rows as printed (min ms; median and max in the kernel line of the log).",
+   "note": "ks_ntt.comp built with KS_LS = 512 (same arithmetic as 6123d39), gated at n = 16 and n = 512; the two interleaved relinearization rows as printed (min ms; median and max in the kernel line of the log).",
    "rows": [
     "relinearize, separate inner product (ks_ip), 10 interleaved runs, sum of GPU kernel intervals (min)                 27.97         ",
     "relinearize, inner product in the digit column NTT (ks_ntt), 10 interleaved runs, sum of GPU kernel intervals (min)                 25.86         "
@@ -9538,7 +9538,7 @@
  },
  "epyc_recorded": "validation/results/c127_ctct_lora.json (HybridR2 entries): the EPYC-Milan 32 vCPU stage times quoted in notes/gpu-fhe-rx6750xt.md",
  "cpu_baseline_epyc_milan_32_vcpu": {
-  "commit": "b9fa0c6",
+  "commit": "407193f",
   "load_average_before": [
    6.9,
    5.74,

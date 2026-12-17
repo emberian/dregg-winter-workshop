@@ -72,7 +72,7 @@
       <div class="eyebrow">02 · Sub-500 KB Privacy-Preserving WebAuthn</div>
       <h2>Prove hardware-bound login in 444–492 KB.</h2>
       <p>
-        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked hybrid proof: wire-deduplicated VOLE-in-the-head (<code>tau = 14</code> on <code>qrom-s</code>) paired with a unified linked P-256 sumcheck, 400-bit Merkle WHIR Round-0, and a <code>Ring71</code>/OuterLab tail (<code>dsig-v2 @ 0e813d5</code>).
+        <code>panzk-passkey</code> hides the P-256 credential public key, signature, blinding bytes, authenticator data, and client data JSON behind a 128-bit MAC-linked hybrid proof: wire-deduplicated VOLE-in-the-head (<code>tau = 14</code> on <code>qrom-s</code>) paired with a unified linked P-256 sumcheck, 400-bit Merkle WHIR Round-0, and a <code>Ring71</code>/OuterLab tail (<code>dsig-v2 @ 7c0e27b</code>).
       </p>
     </article>
     <article class="card">
@@ -222,7 +222,7 @@
     <div class="section-head">
       <div>
         <div class="eyebrow">Interactive Proof-Byte Anatomy</div>
-        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>403de4d</code> &rarr; <code>0e813d5</code>)</h2>
+        <h2>WebAuthn Passkey Compression Explorer (Original &rarr; <code>ea8ccb3</code> &rarr; <code>7c0e27b</code>)</h2>
       </div>
       <p class="section-note">
         Compare exact canonical wire proof bytes (<code>ZkPasskeyProof::to_bytes</code>) on the 132-byte <code>valid</code> vector (AMD EPYC-Milan, 32 threads, seed 0).
@@ -231,10 +231,10 @@
 
     <div class="explorer-shell">
       <div class="toggle-row" role="group" aria-label="Passkey profile selector">
-        <button class="chip active" data-profile="now-faest" type="button">Now (0e813d5) · faest-128s</button>
-        <button class="chip" data-profile="now-qrom" type="button">Now (0e813d5) · qrom-s</button>
-        <button class="chip" data-profile="after-faest" type="button">Staggered (403de4d) · faest-128s</button>
-        <button class="chip" data-profile="after-qrom" type="button">Staggered (403de4d) · qrom-s</button>
+        <button class="chip active" data-profile="now-faest" type="button">Now (7c0e27b) · faest-128s</button>
+        <button class="chip" data-profile="now-qrom" type="button">Now (7c0e27b) · qrom-s</button>
+        <button class="chip" data-profile="after-faest" type="button">Staggered (ea8ccb3) · faest-128s</button>
+        <button class="chip" data-profile="after-qrom" type="button">Staggered (ea8ccb3) · qrom-s</button>
         <button class="chip" data-profile="before-faest" type="button">Original · faest-128s</button>
         <button class="chip" data-profile="before-qrom" type="button">Original · qrom-s</button>
       </div>
@@ -330,7 +330,7 @@
             <td><code>954.6 MiB</code></td>
           </tr>
           <tr>
-            <td>Passkey Staggered (<code>403de4d</code>) · <code>faest-128s</code></td>
+            <td>Passkey Staggered (<code>ea8ccb3</code>) · <code>faest-128s</code></td>
             <td><code>158,835 B</code></td>
             <td><code>11.50 s</code></td>
             <td><code>8.80–11.22 s</code></td>
@@ -339,7 +339,7 @@
             <td><code>1,712.0 MiB</code></td>
           </tr>
           <tr>
-            <td>Passkey Staggered (<code>403de4d</code>) · <code>qrom-s</code></td>
+            <td>Passkey Staggered (<code>ea8ccb3</code>) · <code>qrom-s</code></td>
             <td><code>323,409 B</code></td>
             <td><code>11.45 s</code></td>
             <td><code>10.58–11.12 s</code></td>
@@ -348,7 +348,7 @@
             <td><code>1,710.0 MiB</code></td>
           </tr>
           <tr class="hi-row">
-            <td><strong>Passkey Current (<code>0e813d5</code>) · <code>faest-128s</code></strong></td>
+            <td><strong>Passkey Current (<code>7c0e27b</code>) · <code>faest-128s</code></strong></td>
             <td><strong><code>151,341 B</code></strong></td>
             <td><strong><code>7.29 s</code></strong></td>
             <td><strong><code>7.67–7.89 s</code></strong></td>
@@ -357,7 +357,7 @@
             <td><code>2,645.5 MiB</code></td>
           </tr>
           <tr class="hi-row">
-            <td><strong>Passkey Current (<code>0e813d5</code>) · <code>qrom-s</code></strong></td>
+            <td><strong>Passkey Current (<code>7c0e27b</code>) · <code>qrom-s</code></strong></td>
             <td><strong><code>199,235 B</code></strong></td>
             <td><strong><code>7.87 s</code></strong></td>
             <td><strong><code>7.41–7.59 s</code></strong></td>
@@ -444,7 +444,7 @@
         <ul class="plain-list">
           <li><strong>Concrete <code>min</code>/<code>bool</code> article instantiation:</strong> <code>CompilerBridge</code> is non-vacuous via <code>StdBase</code>, but automatically extracting <code>PanSemRep</code> directly from the concrete linked <code>min</code>/<code>bool</code>/<code>panSem</code> OpenTheory article closure remains open (checked against HOL4 vectors today).</li>
           <li><strong>General <code>.sexp</code> <code>System::wiring</code> emission:</strong> <code>panzk-zkvm</code>'s <code>System::wiring</code> and <code>panzk-zktls</code>'s word-spine wiring and HTTP framing check are authored and falsifier-tested in Rust rather than emitted with a Lean proof for arbitrary <code>.sexp</code> programs.</li>
-          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 0e813d5</code>, <code>509/509</code> <code>lake build</code> green).</li>
+          <li><strong>End-to-end Rust verifier soundness:</strong> Mechanized refinement from Rust's hiding <code>verify_zk</code>, <code>Ring71</code>/OuterLab tail, and VOLE ROM extraction to <code>Sat</code> remains open (aligned pin: <code>dsig-v2 @ 7c0e27b</code>, <code>509/509</code> <code>lake build</code> green).</li>
           <li><strong>Passkey subset:</strong> ES256 only, 37-byte authenticator data, <code>1 &le; prefix_len &lt; cdj_len &le; 512</code> (real macOS, iOS and Android assertions run 260–450 bytes), no extensions or cross-origin assertions.</li>
         </ul>
       </article>
