@@ -1,28 +1,31 @@
 import SolanaLift.Compile.Bushel
+import SolanaLift.Compile.Principal
 import SolanaLift.Compile.Weth
 
 /-!
 # A cell operation on the runtime's memory
 
-`SolanaLift.Compile.Bushel.cellFun` keeps every slot of a cell operation in memory: the argument
-words in the instruction data, the cells in the data of the cell's account, the `letE` slots on
-the stack. This module fixes where those are in the input the runtime serializes, and what the
-operation may assume of the memory it runs on.
+`SolanaLift.Compile.Bushel.cellFun` keeps every slot of an operation in memory: the argument
+words and the cells wherever its `Layout` puts them in the serialized input, the `letE` slots on
+the stack. This module says what the operation may assume of the memory it runs on, for every
+layout, and what the runtime serializes for a call on a cell.
 
-The instruction has two accounts. Account 0 is the authority: a signer with no data. Account 1
-is the cell: its data is a 32-byte header holding the authority's key, then `ncells` 8-byte
-little-endian words (the class's state words, then its result words). The instruction data is
-`nargs` 8-byte little-endian words. In the runtime's aligned serialization (`serialize_legacy`)
-account 0's record starts at byte 8 and is 10336 bytes long (no data), so account 1's record
-starts at 10344 and its data at 10432; with `D = 32 + 8 ncells` (a multiple of 8, so no
-alignment padding) account 1's record ends at `20680 + D`, where the instruction data's length
-is, and the data follows at `20688 + D`.
-
-* `cellLayout`, `cellPre` (in `SolanaLift.Compile.Bushel`): the slot layout and the checks the
-  program makes before it runs; `cell_input` derives their offsets from `Svm`'s serializer.
-* `CellMem b S`: the memories that hold the serialized input `b` at `0x400000000` except in the
-  cell words, and a writable stack of `S` bytes at `0x200000000`. `cellFrame`: on them the first
-  `n` slots are words of their own (`Frame`), for every `n` whose scratch slots fit the stack.
+* `SlotMem L b S`: the memories that hold the serialized input `b` at `0x400000000` except in
+  the cell words of `L`, and a writable stack of `S` bytes at `0x200000000`. `slotFrame`: for a
+  layout whose cell words lie inside the input, 8 bytes apart from each other and from every
+  argument word (`SlotFits`), the first `n` slots are words of their own on those memories
+  (`Frame`), for every `n` whose scratch slots fit the stack. Its two instances:
+  `cellLayout_slotFits` (a cell's program) and `regLayout_slotFits` (the principal registry's,
+  whose cells are in two accounts).
+* `cell_input`: the runtime serializes a call on a cell (`CellCall`: the signer, its principal
+  account, the cell, the Clock) into the buffer whose records are at the offsets
+  `SolanaLift.Compile.Bushel` names (`CellBuf`).
+* `cell_checks`: the code of the first check of `cellPre` that fails on the start memory is
+  `callFail`, a function of the call's accounts and words: whether account `0` signed (`3`),
+  whether the registry owns the principal account (`7`) and its key is the signer's (`8`),
+  whether account `3` is the Clock (`13`), whether `caller` is the principal's word (`15`),
+  whether the other context words are those of the principal's own authority (`16`), and
+  whether `era` is the Clock's slot (`17`). The other checks hold of every `CellCall`.
 -/
 
 namespace SolanaLift.Compile.Bushel
@@ -65,6 +68,20 @@ theorem load_input {mem : GuestMem} (k : Nat) (hk : k + 8 ≤ mem.input.data.siz
     hs,
     offsetOf_of mem.input k 8 hk hr (by decide)]
 
+/-- A 1-byte load inside the input region, above the stack, reads the input byte. -/
+theorem load1_input {mem : GuestMem} (k : Nat) (hk : k + 1 ≤ mem.input.data.size)
+    (hr : mem.input.vaddr.toNat + k < 2 ^ 64)
+    (below : mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat) :
+    mem.load .b1 (mem.input.vaddr + UInt64.ofNat k) = some (mem.input.data.get! k).toUInt64 := by
+  have ha : (mem.input.vaddr + UInt64.ofNat k).toNat = mem.input.vaddr.toNat + k := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
+  have hs := Trjitt.Compile.Weth.offsetOf_below mem.stack (mem.input.vaddr + UInt64.ofNat k)
+    (UInt64.ofNat 1) (by rw [ha]; omega) (by decide)
+  unfold GuestMem.load
+  simp only [show MemWidth.b1.bytes = UInt64.ofNat 1 from rfl,
+    hs,
+    offsetOf_of mem.input k 1 hk hr (by decide)]
+
 /-- An 8-byte store inside the writable stack writes the stack. -/
 theorem store_stack {mem : GuestMem} (k : Nat) (v : UInt64) (hk : k + 8 ≤ mem.stack.data.size)
     (hr : mem.stack.vaddr.toNat + k < 2 ^ 64) (hw : mem.stack.writable = true) :
@@ -92,138 +109,174 @@ theorem store_input {mem : GuestMem} (k : Nat) (v : UInt64) (hk : k + 8 ≤ mem.
     offsetOf_of mem.input k 8 hk hr (by decide)]
   rw [hw]; rfl
 
-/-! ## Where each slot of a cell operation is -/
+theorem toNat_inp : (0x400000000 : UInt64).toNat = 0x400000000 := rfl
+theorem toNat_stk : (0x200000000 : UInt64).toNat = 0x200000000 := rfl
+
+/-! ## The frame of a layout -/
 
 /-- The byte offset in the input of an argument word or a cell. -/
-def inOff (sg : ProgSig) (i : Nat) : Nat :=
-  if i < sg.nargs then (cellLayout sg).argOff + 8 * i
-  else (cellLayout sg).cellOff + 8 * (i - sg.nargs)
+def inOff (sg : ProgSig) (L : Layout) (i : Nat) : Nat :=
+  if i < sg.nargs then L.argOff i else L.cellOff (i - sg.nargs)
 
 /-- The byte offset in the stack of a `letE` slot. -/
 def stOff (sg : ProgSig) (i : Nat) : Nat := 8 * (i - (sg.nargs + sg.ncells + 1))
 
-theorem slotAddr_cell {sg : ProgSig} {i : Nat} {a : UInt64}
-    (h : slotAddr sg (cellLayout sg) 0x400000000 i = some a) :
-    (i < sg.nargs + sg.ncells ∧ a = 0x400000000 + UInt64.ofNat (inOff sg i)) ∨
+theorem slotAddr_at {sg : ProgSig} {L : Layout} {i : Nat} {a : UInt64}
+    (hs : L.scratch = 0x200000000) (h : slotAddr sg L 0x400000000 i = some a) :
+    (i < sg.nargs + sg.ncells ∧ a = 0x400000000 + UInt64.ofNat (inOff sg L i)) ∨
       (sg.nargs + sg.ncells < i ∧ a = 0x200000000 + UInt64.ofNat (stOff sg i)) := by
   unfold slotAddr loc at h
   unfold inOff stOff
   by_cases h₁ : i < sg.nargs
   · rw [ite_eq_left h₁] at h
-    simp only [vInp, ite_true, Option.some.injEq] at h
+    simp only [Option.some.injEq] at h
     exact .inl ⟨by omega, by rw [ite_eq_left h₁]; exact h.symm⟩
   · by_cases h₂ : i < sg.nargs + sg.ncells
     · rw [ite_eq_right h₁, ite_eq_left h₂] at h
-      simp only [vInp, ite_true, Option.some.injEq] at h
+      simp only [Option.some.injEq] at h
       exact .inl ⟨h₂, by rw [ite_eq_right h₁]; exact h.symm⟩
     · by_cases h₃ : i = sg.nargs + sg.ncells
       · rw [ite_eq_right h₁, ite_eq_right h₂, ite_eq_left h₃] at h
         cases h
       · rw [ite_eq_right h₁, ite_eq_right h₂, ite_eq_right h₃] at h
-        simp only [vInp, vStk, show (2 : Nat) ≠ 0 from by decide, ite_false,
-          Option.some.injEq] at h
-        exact .inr ⟨by omega, by rw [← h]; rfl⟩
+        simp only [Option.some.injEq] at h
+        exact .inr ⟨by omega, by rw [← hs]; exact h.symm⟩
 
-/-- The memories of a cell operation's run on the serialized input `b`: the input region at
+/-- The address of an argument word or a cell. -/
+theorem slotAddr_inOff (sg : ProgSig) (L : Layout) {i : Nat} (hi : i < sg.nargs + sg.ncells) :
+    slotAddr sg L 0x400000000 i = some (0x400000000 + UInt64.ofNat (inOff sg L i)) := by
+  unfold slotAddr loc inOff
+  by_cases h₁ : i < sg.nargs
+  · rw [ite_eq_left h₁, ite_eq_left h₁]
+  · rw [ite_eq_right h₁, ite_eq_left hi, ite_eq_right h₁]
+
+/-- Byte `j` of the input is in a cell word of the layout. -/
+def InCells (sg : ProgSig) (L : Layout) (j : Nat) : Prop :=
+  ∃ c, c < sg.ncells ∧ L.cellOff c ≤ j ∧ j < L.cellOff c + 8
+
+/-- The memories of an operation's run on the serialized input `b`: the input region at
     `0x400000000`, writable, of `b`'s size, holding `b` outside the cell words; a writable stack of
     `S` bytes at `0x200000000`. -/
-structure CellMem (sg : ProgSig) (b : ByteArray) (S : Nat) (mem : GuestMem) : Prop where
+structure SlotMem (sg : ProgSig) (L : Layout) (b : ByteArray) (S : Nat) (mem : GuestMem) :
+    Prop where
   inVaddr : mem.input.vaddr = 0x400000000
   inWritable : mem.input.writable = true
   inSize : mem.input.data.size = b.size
-  inKeep : ∀ j, ¬ ((cellLayout sg).cellOff ≤ j ∧ j < (cellLayout sg).cellOff + 8 * sg.ncells) →
-    mem.input.data.get! j = b.get! j
+  inKeep : ∀ j, ¬ InCells sg L j → mem.input.data.get! j = b.get! j
   stVaddr : mem.stack.vaddr = 0x200000000
   stWritable : mem.stack.writable = true
   stSize : mem.stack.data.size = S
 
-/-- The word slot `i` holds in a memory of a cell operation. -/
-def slotRead (sg : ProgSig) (mem : GuestMem) (i : Nat) : UInt64 :=
-  if i < sg.nargs + sg.ncells then readU64LE mem.input.data (inOff sg i)
-  else readU64LE mem.stack.data (stOff sg i)
-
-/-- What the frame needs of the input and the stack. -/
-structure CellFits (sg : ProgSig) (b : ByteArray) (S n : Nat) : Prop where
-  args : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size
+/-- What the frame needs of a layout, the input and the stack: every argument word and cell inside
+    the input, the cells 8 bytes apart from each other and from every argument word, the scratch
+    slots at the stack. -/
+structure SlotFits (sg : ProgSig) (L : Layout) (b : ByteArray) (S n : Nat) : Prop where
+  args : ∀ i, i < sg.nargs → L.argOff i + 8 ≤ b.size
+  cells : ∀ j, j < sg.ncells → L.cellOff j + 8 ≤ b.size
+  cellsApart : ∀ j j', j < sg.ncells → j' < sg.ncells → j ≠ j' →
+    L.cellOff j + 8 ≤ L.cellOff j' ∨ L.cellOff j' + 8 ≤ L.cellOff j
+  argsApart : ∀ i j, i < sg.nargs → j < sg.ncells →
+    L.argOff i + 8 ≤ L.cellOff j ∨ L.cellOff j + 8 ≤ L.argOff i
   small : b.size < 2 ^ 32
   stack : S ≤ 2 ^ 32
+  scratchAt : L.scratch = 0x200000000
   scratch : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ S
 
-theorem inOff_fits {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n) {i : Nat}
-    (hi : i < sg.nargs + sg.ncells) : inOff sg i + 8 ≤ b.size := by
-  have := hf.args
-  simp only [inOff, cellLayout, ixLenOff, cellDataOff, cellDataLen] at *
-  split <;> omega
+/-- The word slot `i` holds in a memory of an operation's run. -/
+def slotRead (sg : ProgSig) (L : Layout) (mem : GuestMem) (i : Nat) : UInt64 :=
+  if i < sg.nargs + sg.ncells then readU64LE mem.input.data (inOff sg L i)
+  else readU64LE mem.stack.data (stOff sg i)
 
-theorem toNat_inp : (0x400000000 : UInt64).toNat = 0x400000000 := rfl
-theorem toNat_stk : (0x200000000 : UInt64).toNat = 0x200000000 := rfl
+variable {sg : ProgSig} {L : Layout} {b : ByteArray} {S n : Nat}
 
-theorem load_slot {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n)
-    {mem : GuestMem} (hm : CellMem sg b S mem) {i : Nat} {a : UInt64} (hi : i < n)
-    (ha : slotAddr sg (cellLayout sg) 0x400000000 i = some a) :
-    mem.load .b8 a = some (slotRead sg mem i) := by
+theorem SlotFits.inOff_fits (hf : SlotFits sg L b S n) {i : Nat} (hi : i < sg.nargs + sg.ncells) :
+    inOff sg L i + 8 ≤ b.size := by
+  unfold inOff
+  split
+  · exact hf.args i (by omega)
+  · exact hf.cells _ (by omega)
+
+theorem SlotMem.below {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32) :
+    mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat := by
+  rw [hm.stVaddr, hm.stSize, hm.inVaddr, toNat_stk, toNat_inp]; omega
+
+theorem SlotMem.load8 {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) {off : Nat} (hoff : off + 8 ≤ b.size) :
+    mem.load .b8 (0x400000000 + UInt64.ofNat off) = some (readU64LE mem.input.data off) := by
+  have e := load_input (mem := mem) off (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (hm.below hS)
+  rw [hm.inVaddr] at e
+  exact e
+
+theorem SlotMem.load1 {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) {off : Nat} (hoff : off + 1 ≤ b.size) :
+    mem.load .b1 (0x400000000 + UInt64.ofNat off) = some (mem.input.data.get! off).toUInt64 := by
+  have e := load1_input (mem := mem) off (by rw [hm.inSize]; omega)
+    (by rw [hm.inVaddr, toNat_inp]; omega) (hm.below hS)
+  rw [hm.inVaddr] at e
+  exact e
+
+theorem load_slot (hf : SlotFits sg L b S n) {mem : GuestMem} (hm : SlotMem sg L b S mem) {i : Nat}
+    {a : UInt64} (hi : i < n) (ha : slotAddr sg L 0x400000000 i = some a) :
+    mem.load .b8 a = some (slotRead sg L mem i) := by
   have hb := hf.small
   have hS := hf.stack
   have hsc := hf.scratch
-  rcases slotAddr_cell ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
-  · have fit := inOff_fits hf hl
-    have e := load_input (mem := mem) (inOff sg i) (by rw [hm.inSize]; omega)
-      (by rw [hm.inVaddr]; rw [toNat_inp]; omega)
-      (by rw [hm.inVaddr, hm.stVaddr, hm.stSize, toNat_inp, toNat_stk]; omega)
-    rw [hm.inVaddr] at e
-    rw [e, slotRead, ite_eq_left hl]
+  rcases slotAddr_at hf.scratchAt ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
+  · rw [hm.load8 hS hb (hf.inOff_fits hl), slotRead, ite_eq_left hl]
   · have e := load_stack (mem := mem) (stOff sg i) (by rw [hm.stSize]; unfold stOff; omega)
       (by rw [hm.stVaddr, toNat_stk]; unfold stOff; omega)
     rw [hm.stVaddr] at e
     rw [e, slotRead, ite_eq_right (by omega)]
 
-theorem inOff_apart {sg : ProgSig} {i j : Nat} (hi : i < sg.nargs + sg.ncells)
-    (hj : j < sg.nargs + sg.ncells) (hne : j ≠ i) :
-    inOff sg i + 8 ≤ inOff sg j ∨ inOff sg j + 8 ≤ inOff sg i := by
-  simp only [inOff, cellLayout, ixLenOff, cellDataOff, cellDataLen]
-  split <;> split <;> omega
+theorem inOff_apart (hf : SlotFits sg L b S n) {i j : Nat} (hi₁ : sg.nargs ≤ i)
+    (hi : i < sg.nargs + sg.ncells) (hj : j < sg.nargs + sg.ncells) (hne : j ≠ i) :
+    inOff sg L i + 8 ≤ inOff sg L j ∨ inOff sg L j + 8 ≤ inOff sg L i := by
+  unfold inOff
+  rw [ite_eq_right (show ¬ i < sg.nargs by omega)]
+  split
+  · rename_i hj'
+    rcases hf.argsApart j (i - sg.nargs) hj' (by omega) with h | h
+    · exact .inr h
+    · exact .inl h
+  · exact hf.cellsApart _ _ (by omega) (by omega) (by omega)
 
-theorem inOff_cell {sg : ProgSig} {i : Nat} (h₁ : sg.nargs ≤ i) (h₂ : i < sg.nargs + sg.ncells) :
-    (cellLayout sg).cellOff ≤ inOff sg i ∧
-      inOff sg i + 8 ≤ (cellLayout sg).cellOff + 8 * sg.ncells := by
-  simp only [inOff, ite_eq_right (show ¬ i < sg.nargs by omega)]
-  omega
-
-theorem CellMem.writeInput {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (o : Nat) (v : UInt64) (lo : (cellLayout sg).cellOff ≤ o)
-    (hi : o + 8 ≤ (cellLayout sg).cellOff + 8 * sg.ncells) :
-    CellMem sg b S
-      ({ mem with input := { mem.input with data := write64 mem.input.data o v } } : GuestMem) :=
+theorem SlotMem.writeInput {mem : GuestMem} (hm : SlotMem sg L b S mem) (c : Nat) (v : UInt64)
+    (hc : c < sg.ncells) :
+    SlotMem sg L b S
+      ({ mem with input := { mem.input with data := write64 mem.input.data (L.cellOff c) v } } :
+        GuestMem) :=
   ⟨hm.inVaddr, hm.inWritable, by simp only [write64_size, hm.inSize], fun j hj => by
+    have hout : ¬ (L.cellOff c ≤ j ∧ j < L.cellOff c + 8) := fun h => hj ⟨c, hc, h⟩
     simp only
     rw [write64_outside _ _ (by unfold within64; omega), hm.inKeep j hj],
     hm.stVaddr, hm.stWritable, hm.stSize⟩
 
-theorem CellMem.writeStack {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (o : Nat) (v : UInt64) :
-    CellMem sg b S
+theorem SlotMem.writeStack {mem : GuestMem} (hm : SlotMem sg L b S mem) (o : Nat) (v : UInt64) :
+    SlotMem sg L b S
       ({ mem with stack := { mem.stack with data := write64 mem.stack.data o v } } : GuestMem) :=
   ⟨hm.inVaddr, hm.inWritable, hm.inSize, hm.inKeep, hm.stVaddr, hm.stWritable,
     by simp only [write64_size, hm.stSize]⟩
 
-/-- **The first `n` slots of a cell operation are words of their own** on the memories of its
-    run, for every `n` whose scratch slots fit the stack. -/
-theorem cellFrame {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b S n) :
-    Frame sg (cellLayout sg) 0x400000000 n (CellMem sg b S) where
+/-- **The first `n` slots of an operation are words of their own** on the memories of its run,
+    for every layout whose cell words lie inside the input, 8 bytes apart from each other and from
+    every argument word, and every `n` whose scratch slots fit the stack. -/
+theorem slotFrame (hf : SlotFits sg L b S n) : Frame sg L 0x400000000 n (SlotMem sg L b S) where
   read mem hm i a hi ha := ⟨_, load_slot hf hm hi ha⟩
   write mem hm i a v hi hge ha := by
     have hb := hf.small
     have hS := hf.stack
     have hsc := hf.scratch
     have ha' := ha
-    rcases slotAddr_cell ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
-    · have fit := inOff_fits hf hl
-      have cell := inOff_cell hge hl
-      have hm' := hm.writeInput (inOff sg i) v cell.1 cell.2
+    rcases slotAddr_at hf.scratchAt ha with ⟨hl, rfl⟩ | ⟨hl, rfl⟩
+    · have fit := hf.inOff_fits hl
+      have ioc : inOff sg L i = L.cellOff (i - sg.nargs) := by
+        unfold inOff; rw [ite_eq_right (by omega)]
+      have hm' := hm.writeInput (i - sg.nargs) v (by omega)
+      rw [← ioc] at hm'
       refine ⟨_, ?_, hm', ?_, ?_⟩
-      · have e := store_input (mem := mem) (inOff sg i) v (by rw [hm.inSize]; omega)
-          (by rw [hm.inVaddr, toNat_inp]; omega)
-          (by rw [hm.inVaddr, hm.stVaddr, hm.stSize, toNat_inp, toNat_stk]; omega) hm.inWritable
+      · have e := store_input (mem := mem) (inOff sg L i) v (by rw [hm.inSize]; omega)
+          (by rw [hm.inVaddr, toNat_inp]; omega) (hm.below hS) hm.inWritable
         rw [hm.inVaddr] at e
         exact e
       · rw [load_slot hf hm' hi ha', slotRead, ite_eq_left hl]
@@ -235,7 +288,7 @@ theorem cellFrame {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b
         split
         · rename_i hjl
           show some (readU64LE (write64 _ _ _) _) = _
-          rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (inOff_apart hl hjl hne)]
+          rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (inOff_apart hf hge hl hjl hne)]
         · rfl
     · have hm' := hm.writeStack (stOff sg i) v
       have fit : stOff sg i + 8 ≤ S := by unfold stOff; omega
@@ -253,141 +306,54 @@ theorem cellFrame {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b
         split
         · rfl
         · rename_i hjl
-          rcases slotAddr_cell hc with ⟨hc', -⟩ | ⟨hc', -⟩
+          rcases slotAddr_at hf.scratchAt hc with ⟨hc', -⟩ | ⟨hc', -⟩
           · exact absurd hc' hjl
           show some (readU64LE (write64 _ _ _) _) = _
           rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (by unfold stOff; omega)]
 
-/-! ## The runtime's input for a cell instruction -/
+/-- A cell's program: its argument words and cells are inside an input that holds the
+    instruction data, and apart. -/
+theorem cellLayout_slotFits (sg : ProgSig) {b : ByteArray} {S n : Nat}
+    (big : argsOff sg + 8 * sg.nargs ≤ b.size) (small : b.size < 2 ^ 32) (hS : S ≤ 2 ^ 32)
+    (hn : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ S) : SlotFits sg (cellLayout sg) b S n where
+  args i hi := by
+    simp only [cellLayout, argsOff, ixLenOff, clockRecOff, cellDataOff, cellDataLen] at *; omega
+  cells j hj := by
+    simp only [cellLayout, argsOff, ixLenOff, clockRecOff, cellDataOff, cellDataLen] at *; omega
+  cellsApart j j' _ _ hne := by simp only [cellLayout]; omega
+  argsApart i j _ hj := by
+    simp only [cellLayout, argsOff, ixLenOff, clockRecOff, cellDataOff, cellDataLen]; omega
+  small := small
+  stack := hS
+  scratchAt := rfl
+  scratch := hn
 
-open SolanaLift.Refine in
-/-- An instruction of a cell program as the runtime holds it: two account positions, the second
-    not repeating the first, resolving to the authority `aa` (no data) and the cell `ac` (the
-    header and the cell words), with their keys; instruction data of `nargs` words.
-
-    Discharged by the transaction (accounts, keys, data) and transaction loading (the positions
-    resolve). -/
-structure CellCall (sg : ProgSig) (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (ka kc : Svm.Pubkey)
-    (aa ac : Svm.Account) : Prop where
-  count : instr.accounts.size = 2
-  fresh : ∀ i, i < 2 →
-    Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none
-  acc₀ : t.accounts[(instr.accounts.getD 0 default).indexInTxn]? = some aa
-  acc₁ : t.accounts[(instr.accounts.getD 1 default).indexInTxn]? = some ac
-  key₀ : t.keys[(instr.accounts.getD 0 default).indexInTxn]? = some ka
-  key₁ : t.keys[(instr.accounts.getD 1 default).indexInTxn]? = some kc
-  authSize : aa.data.size = 0
-  cellSize : ac.data.size = cellDataLen sg
-  ixSize : instr.data.size = 8 * sg.nargs
-
-open SolanaLift.Refine in
-/-- **The runtime serializes a cell instruction into the input `cellLayout` and `cellPre`
-    read.** Under the aligned layout with copied data, for a program whose argument words end
-    within an instruction's 16-bit offset: one writable region at offset 0 holding the whole
-    buffer, under 4 GiB and holding at least the argument words; the account count `2`; the two
-    records at `8` and `10344` (so the cell's data at `cellDataOff`); the instruction data's
-    length at `ixLenOff sg` and the data after it. -/
-theorem cell_input (sg : ProgSig) (hfit : (cellLayout sg).argOff + 8 * sg.nargs ≤ 32768)
-    (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t : Svm.TxnCtx}
-    {instr : Svm.InstrInfo} {pk ka kc : Svm.Pubkey} {aa ac : Svm.Account}
-    (prog : t.programKey? instr = some pk) (call : CellCall sg t instr ka kc aa ac) :
-    ∃ sr, Svm.serializeParameters cfg t instr false = .ok sr ∧
-      sr.inputRegions t instr = #[wholeInput sr.buffer] ∧
-      sr.regions = #[wholeRegion sr.buffer.size] ∧
-      (cellLayout sg).argOff + 8 * sg.nargs ≤ sr.buffer.size ∧ sr.buffer.size < 2 ^ 32 ∧
-      sr.preLens = #[0, cellDataLen sg] ∧
-      RecordAt sr.buffer 8 (instr.accounts.getD 0 default).isSigner ka aa ∧
-      RecordAt sr.buffer 10344 (instr.accounts.getD 1 default).isSigner kc ac ∧
-      readU64LE sr.buffer 0 = 2 ∧ readU64LE sr.buffer (ixLenOff sg) = UInt64.ofNat (8 * sg.nargs) ∧
-      Seg sr.buffer (ixLenOff sg + 8) instr.data := by
-  have hfit' := hfit
-  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at hfit'
-  have res : Resolves t instr := by
-    intro i hi _
-    rw [call.count] at hi
-    rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
-    · exact ⟨by rw [call.acc₀]; rfl, by rw [call.key₀]; rfl⟩
-    · exact ⟨by rw [call.acc₁]; rfl, by rw [call.key₁]; rfl⟩
-  obtain ⟨sr, ok, input, regions, buf, -, preSize, pre⟩ :=
-    serialize_legacy cfg hc t instr pk (by rw [call.count]; decide) prog res
-  have tailSize := legacyTail_size_le cfg.directAccountPointers t instr
-  generalize legacyTail cfg.directAccountPointers t instr = tail at buf tailSize
-  have r₀ : legacyRecord t instr 0 =
-      fullRecord (instr.accounts.getD 0 default).isSigner (instr.accounts.getD 0 default).isWritable
-        ka aa := by
-    simp only [legacyRecord, call.fresh 0 (by decide), call.acc₀, call.key₀, Option.getD_some,
-      fullRecord]
-  have r₁ : legacyRecord t instr 1 =
-      fullRecord (instr.accounts.getD 1 default).isSigner (instr.accounts.getD 1 default).isWritable
-        kc ac := by
-    simp only [legacyRecord, call.fresh 1 (by decide), call.acc₁, call.key₁, Option.getD_some,
-      fullRecord]
-  have recs : legacyRecords t instr 2 = legacyRecord t instr 0 ++ legacyRecord t instr 1 := by
-    simp only [legacyRecords, ByteArray.empty_append]
-  rw [call.count, recs, r₀, r₁] at buf
-  have s₀ := fullRecord_size (instr.accounts.getD 0 default).isSigner
-    (instr.accounts.getD 0 default).isWritable ka aa
-  have s₁ := fullRecord_size (instr.accounts.getD 1 default).isSigner
-    (instr.accounts.getD 1 default).isWritable kc ac
-  rw [call.authSize, show Layout.aligned 0 = 0 from rfl] at s₀
-  rw [call.cellSize, show Layout.aligned (cellDataLen sg) = cellDataLen sg by
-    simp only [Layout.aligned, cellDataLen]; omega] at s₁
-  have whole := Seg.refl sr.buffer
-  rw [buf] at whole
-  have ixS := whole.inl.inl.inr
-  have ixLenS := whole.inl.inl.inl.inr
-  have rec₁ := whole.inl.inl.inl.inl.inr.inr
-  have rec₀ := whole.inl.inl.inl.inl.inr.inl
-  have cntS := whole.inl.inl.inl.inl.inl
-  simp only [ByteArray.size_append, u64le_size, s₀, s₁, Nat.zero_add] at ixS ixLenS rec₁ rec₀
-  rw [← buf] at ixS ixLenS rec₁ rec₀ cntS
-  have size : sr.buffer.size = ixLenOff sg + 8 + 8 * sg.nargs + 32 + tail.size := by
-    rw [buf]
-    simp only [ByteArray.size_append, u64le_size, s₀, s₁, Svm.Pubkey.size_eq, call.ixSize,
-      ixLenOff, cellDataOff]
-    omega
-  rw [call.count] at tailSize
-  simp only [ixLenOff, cellDataOff, cellDataLen] at size
-  refine ⟨sr, ok, input, regions,
-    by simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen]; omega, by omega, ?_,
-    recordAt (rec₀.at (by omega : _ = 8)), recordAt (rec₁.at (by omega : _ = 10344)), ?_, ?_,
-    ixS.at (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega)⟩
-  · apply Array.ext
-    · rw [preSize, call.count]; rfl
-    · intro i h₁ h₂
-      rw [preSize, call.count] at h₁
-      have e := pre i (by rw [call.count]; exact h₁)
-      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by rw [preSize, call.count]; exact h₁),
-        Option.getD_some] at e
-      rw [e]
-      rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
-      · simp only [legacyPreLen, call.fresh 0 (by decide), call.acc₀, Option.getD_some,
-          call.authSize]; rfl
-      · simp only [legacyPreLen, call.fresh 1 (by decide), call.acc₁, Option.getD_some,
-          call.cellSize]; rfl
-  · have := cntS.read64 0 (by rw [u64le_size]; omega)
-    rw [Nat.add_zero, read64_u64le] at this
-    exact this
-  · have := (ixLenS.at (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega :
-      _ = ixLenOff sg)).read64 0 (by rw [u64le_size]; omega)
-    rw [Nat.add_zero, read64_u64le, call.ixSize] at this
-    exact this
-
-/-! ## The runtime's start memory -/
-
-/-- A 1-byte load inside the input region, above the stack, reads the input byte. -/
-theorem load1_input {mem : GuestMem} (k : Nat) (hk : k + 1 ≤ mem.input.data.size)
-    (hr : mem.input.vaddr.toNat + k < 2 ^ 64)
-    (below : mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat) :
-    mem.load .b1 (mem.input.vaddr + UInt64.ofNat k) = some (mem.input.data.get! k).toUInt64 := by
-  have ha : (mem.input.vaddr + UInt64.ofNat k).toNat = mem.input.vaddr.toNat + k := by
-    rw [UInt64.toNat_add, UInt64.toNat_ofNat']; omega
-  have hs := Trjitt.Compile.Weth.offsetOf_below mem.stack (mem.input.vaddr + UInt64.ofNat k)
-    (UInt64.ofNat 1) (by rw [ha]; omega) (by decide)
-  unfold GuestMem.load
-  simp only [show MemWidth.b1.bytes = UInt64.ofNat 1 from rfl,
-    hs,
-    offsetOf_of mem.input k 1 hk hr (by decide)]
+/-- The registry's program: its argument words (the signer's key) and its cells (the root's
+    counter, the principal account's five words) are inside an input that holds both accounts'
+    records, and apart. -/
+theorem regLayout_slotFits {b : ByteArray} {S n : Nat}
+    (big : Principal.regIxLenOff ≤ b.size) (small : b.size < 2 ^ 32) (hS : S ≤ 2 ^ 32)
+    (hn : 8 * (n - (Principal.regSg.nargs + Principal.regSg.ncells + 1)) ≤ S) :
+    SlotFits Principal.regSg Principal.regLayout b S n where
+  args i hi := by
+    simp only [Principal.regLayout, Principal.regSg, Principal.regIxLenOff, Principal.acctRecOff,
+      Principal.rootRecOff, signerKeyOff] at *; omega
+  cells j hj := by
+    simp only [Principal.regLayout, Principal.regSg, Principal.regIxLenOff, Principal.acctRecOff,
+      Principal.rootRecOff] at *
+    split <;> omega
+  cellsApart j j' hj hj' hne := by
+    simp only [Principal.regLayout, Principal.regSg, Principal.acctRecOff,
+      Principal.rootRecOff] at *
+    split <;> split <;> omega
+  argsApart i j hi hj := by
+    simp only [Principal.regLayout, Principal.regSg, Principal.acctRecOff, Principal.rootRecOff,
+      signerKeyOff] at *
+    split <;> omega
+  small := small
+  stack := hS
+  scratchAt := rfl
+  scratch := hn
 
 /-- The stack of the runtime's start state: 4 KiB for a program without internal calls, at most
     128 KiB. -/
@@ -401,156 +367,527 @@ theorem scenario_stack (img : LoadedElf) (prog : VerifiedProgram) (b : ByteArray
   · omega
   · split <;> omega
 
-/-- The runtime's start memory on the serialized input `b` is a memory of a cell operation's
-    run, with the start state's stack. -/
-theorem scenario_cellMem (sg : ProgSig) (img : LoadedElf) (prog : VerifiedProgram) (b : ByteArray)
-    (cu : Int64) (r2 : UInt64) :
-    CellMem sg b (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size
+/-- The runtime's start memory on the serialized input `b` is a memory of an operation's run,
+    with the start state's stack, for every layout. -/
+theorem scenario_slotMem (sg : ProgSig) (L : Layout) (img : LoadedElf) (prog : VerifiedProgram)
+    (b : ByteArray) (cu : Int64) (r2 : UInt64) :
+    SlotMem sg L b (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size
       (MainnetBench.scenarioVm img prog b cu r2).mem :=
   ⟨rfl, rfl, rfl, fun _ _ => rfl, rfl, rfl, rfl⟩
 
-/-- The frame's needs on the start memory: the input `cell_input` describes, and scratch slots
-    within the 4 KiB every start state's stack has. -/
-theorem scenario_cellFits (sg : ProgSig) (img : LoadedElf) (prog : VerifiedProgram)
-    (b : ByteArray) (cu : Int64) (r2 : UInt64) (n : Nat)
-    (big : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size) (small : b.size < 2 ^ 32)
-    (hn : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ 4096) :
-    CellFits sg b (MainnetBench.scenarioVm img prog b cu r2).mem.stack.data.size n :=
-  have hs := scenario_stack img prog b cu r2
-  ⟨big, small, by omega, by omega⟩
+/-- A cell's program reaches every slot and check from its base register, for a class whose
+    argument words end within 64 KiB of the input. -/
+theorem cellLayout_fits (sg : ProgSig) (n : Nat) (hfit : argsOff sg + 8 * sg.nargs ≤ 65536)
+    (hn : 8 * (n - (sg.nargs + sg.ncells + 1)) ≤ 32768) : (cellLayout sg).fits sg n := by
+  simp only [argsOff, ixLenOff, clockRecOff, cellDataOff, cellDataLen] at hfit
+  refine ⟨fun i hi => ?_, fun j hj => ?_, hn⟩ <;>
+    simp only [Layout.reach, cellLayout, argsOff, ixLenOff, clockRecOff, cellDataOff,
+      cellDataLen] <;> omega
 
-/-! ## The checks, in account terms -/
+/-! ## Words and addresses as bytes -/
 
-theorem below_cell {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) :
-    mem.stack.vaddr.toNat + mem.stack.data.size ≤ mem.input.vaddr.toNat := by
-  rw [hm.stVaddr, hm.stSize, hm.inVaddr, toNat_stk, toNat_inp]; omega
-
-theorem holds_is8 {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {off : Nat}
-    (hoff : off + 8 ≤ b.size) (v code : UInt64) :
-    Pre.holds? mem 0x400000000 (.is .b8 off v code) = some (readU64LE mem.input.data off == v) := by
-  have e := load_input (mem := mem) off (by rw [hm.inSize]; omega)
-    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
-  rw [hm.inVaddr] at e
-  rw [Pre.holds?, e]
-  rfl
-
-theorem holds_is1 {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {off : Nat}
-    (hoff : off + 1 ≤ b.size) (v code : UInt64) :
-    Pre.holds? mem 0x400000000 (.is .b1 off v code) =
-      some ((mem.input.data.get! off).toUInt64 == v) := by
-  have e := load1_input (mem := mem) off (by rw [hm.inSize]; omega)
-    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
-  rw [hm.inVaddr] at e
-  rw [Pre.holds?, e]
-  rfl
-
-theorem holds_same {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (hS : S ≤ 2 ^ 32) (small : b.size < 2 ^ 32) {o₁ o₂ : Nat}
-    (h₁ : o₁ + 8 ≤ b.size) (h₂ : o₂ + 8 ≤ b.size) (code : UInt64) :
-    Pre.holds? mem 0x400000000 (.same o₁ o₂ code) =
-      some (readU64LE mem.input.data o₁ == readU64LE mem.input.data o₂) := by
-  have e₁ := load_input (mem := mem) o₁ (by rw [hm.inSize]; omega)
-    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
-  have e₂ := load_input (mem := mem) o₂ (by rw [hm.inSize]; omega)
-    (by rw [hm.inVaddr, toNat_inp]; omega) (below_cell hm hS)
-  rw [hm.inVaddr] at e₁ e₂
-  simp only [Pre.holds?, e₁, e₂]
-
-/-- Every offset a check of a cell's program reads at is an instruction's 16-bit offset, for a
-    class whose argument words end within one. -/
-theorem cellPre_fits (sg : ProgSig) (hfit : (cellLayout sg).argOff + 8 * sg.nargs ≤ 32768) :
-    ∀ q ∈ cellPre sg, q.fits := by
-  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at hfit
-  intro q hq
-  simp only [cellPre, List.mem_cons, List.not_mem_nil, or_false] at hq
-  rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-  all_goals (simp only [Pre.fits, ixLenOff, cellDataOff, cellDataLen] <;> omega)
+/-- The little-endian bytes of a list of 64-bit words, eight per word. -/
+def wordBytes : List Word → ByteArray
+  | [] => ByteArray.empty
+  | w :: ws => Svm.Bytes.u64le (UInt64.ofBitVec w).toNat ++ wordBytes ws
 
 open SolanaLift.Refine in
-/-- **The ten checks of a cell's program, in account terms.** On a memory holding the input the
-    runtime serializes for a `CellCall` (the facts `cell_input` returns), every check reads mapped
-    memory, and the code of the first that fails is: none when account 0 signed and the cell's
-    header is its key; `3` when account 0 did not sign; `8` when it signed and the header is
-    another key. The other checks (two accounts, account 0's empty data, the cell not a
-    duplicate, the cell's data length, the instruction's length) hold of every `CellCall`. -/
-theorem cell_checks {sg : ProgSig} {b : ByteArray} {S : Nat} {mem : GuestMem}
-    (hm : CellMem sg b S mem) (hd : mem.input.data = b) (hS : S ≤ 2 ^ 32)
-    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {ka kc : Svm.Pubkey} {aa ac : Svm.Account}
-    (call : CellCall sg t instr ka kc aa ac)
-    (big : (cellLayout sg).argOff + 8 * sg.nargs ≤ b.size) (small : b.size < 2 ^ 32)
-    {s₁ : Bool} (R₀ : RecordAt b 8 (instr.accounts.getD 0 default).isSigner ka aa)
-    (R₁ : RecordAt b 10344 s₁ kc ac) (cnt : readU64LE b 0 = 2)
-    (ixLen : readU64LE b (ixLenOff sg) = UInt64.ofNat (8 * sg.nargs)) :
-    (∀ q ∈ cellPre sg, (q.holds? mem 0x400000000).isSome) ∧
-      preFail mem 0x400000000 (cellPre sg) =
-        if (instr.accounts.getD 0 default).isSigner then
-          (if Weth.holderOf ac.data = ka.bytes then none else some 8)
-        else some 3 := by
+theorem wordBytes_size : ∀ ws : List Word, (wordBytes ws).size = 8 * ws.length
+  | [] => rfl
+  | w :: ws => by
+    simp only [wordBytes, ByteArray.size_append, u64le_size, wordBytes_size ws, List.length_cons]
+    omega
+
+open SolanaLift.Refine in
+theorem wordBytes_read : ∀ (ws : List Word) (i : Nat), i < ws.length →
+    readU64LE (wordBytes ws) (8 * i) = UInt64.ofBitVec (ws.getD i 0)
+  | [], _, h => absurd h (Nat.not_lt_zero _)
+  | w :: ws, 0, _ => by
+    have e := (Seg.refl (wordBytes (w :: ws))).inl.read64 0 (by rw [u64le_size]; omega)
+    simp only [wordBytes] at e
+    rw [Nat.add_zero, read64_u64le, UInt64.ofNat_toNat] at e
+    exact e
+  | w :: ws, i + 1, h => by
+    have e := (Seg.refl (wordBytes (w :: ws))).inr.read64 (8 * i)
+      (by rw [wordBytes_size]; simp only [List.length_cons] at h; omega)
+    simp only [wordBytes, u64le_size] at e
+    rw [show 0 + 8 + 8 * i = 8 * (i + 1) by omega,
+      wordBytes_read ws i (by simp only [List.length_cons] at h; omega)] at e
+    exact e
+
+theorem ofBitVec_inj {x y : Word} : UInt64.ofBitVec x = UInt64.ofBitVec y ↔ x = y :=
+  ⟨fun h => by simpa using congrArg UInt64.toBitVec h, fun h => by rw [h]⟩
+
+/-- The first 32 bytes of `x` as an address: four little-endian words. -/
+def bytesAddr (x : ByteArray) : Addr :=
+  ⟨readU64LE x 0, readU64LE x 8, readU64LE x 16, readU64LE x 24⟩
+
+/-- A key as an address: its four little-endian words. -/
+def keyAddr (k : Svm.Pubkey) : Addr := bytesAddr k.bytes
+
+theorem bytesAddr_iff (x : ByteArray) (y : Addr) :
+    bytesAddr x = y ↔ readU64LE x 0 = y.a ∧ readU64LE x 8 = y.b ∧ readU64LE x 16 = y.c ∧
+      readU64LE x 24 = y.d := by
+  cases y
+  simp only [bytesAddr, Addr.mk.injEq]
+
+/-! ## The runtime's input for a call on a cell -/
+
+open SolanaLift.Refine in
+/-- A call on a cell as the runtime holds it: four account positions, none repeating an earlier
+    one, resolving to the signer `aa` (no data), its principal account `pa` (40 bytes), the cell
+    `ac` (the class's words) and the Clock account `ck` (40 bytes), with their keys; instruction
+    data of `nargs` words.
+
+    Discharged by the transaction (accounts, keys, data) and transaction loading (the positions
+    resolve). -/
+structure CellCall (sg : ProgSig) (t : Svm.TxnCtx) (instr : Svm.InstrInfo)
+    (ka kp kc kk : Svm.Pubkey) (aa pa ac ck : Svm.Account) : Prop where
+  count : instr.accounts.size = 4
+  fresh : ∀ i, i < 4 →
+    Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none
+  acc₀ : t.accounts[(instr.accounts.getD 0 default).indexInTxn]? = some aa
+  acc₁ : t.accounts[(instr.accounts.getD 1 default).indexInTxn]? = some pa
+  acc₂ : t.accounts[(instr.accounts.getD 2 default).indexInTxn]? = some ac
+  acc₃ : t.accounts[(instr.accounts.getD 3 default).indexInTxn]? = some ck
+  key₀ : t.keys[(instr.accounts.getD 0 default).indexInTxn]? = some ka
+  key₁ : t.keys[(instr.accounts.getD 1 default).indexInTxn]? = some kp
+  key₂ : t.keys[(instr.accounts.getD 2 default).indexInTxn]? = some kc
+  key₃ : t.keys[(instr.accounts.getD 3 default).indexInTxn]? = some kk
+  signerSize : aa.data.size = 0
+  principalSize : pa.data.size = 40
+  cellSize : ac.data.size = cellDataLen sg
+  clockSize : ck.data.size = 40
+  ixSize : instr.data.size = 8 * sg.nargs
+
+open SolanaLift.Refine in
+/-- The serialized input of a call on a cell: the account count, the four records at the offsets
+    `SolanaLift.Compile.Bushel` names, the instruction data's length and the data. -/
+structure CellBuf (sg : ProgSig) (b : ByteArray) (instr : Svm.InstrInfo)
+    (ka kp kc kk : Svm.Pubkey) (aa pa ac ck : Svm.Account) : Prop where
+  big : argsOff sg + 8 * sg.nargs ≤ b.size
+  small : b.size < 2 ^ 32
+  r₀ : RecordAt b 8 (instr.accounts.getD 0 default).isSigner ka aa
+  r₁ : RecordAt b prRecOff (instr.accounts.getD 1 default).isSigner kp pa
+  r₂ : RecordAt b cellRecOff (instr.accounts.getD 2 default).isSigner kc ac
+  r₃ : RecordAt b (clockRecOff sg) (instr.accounts.getD 3 default).isSigner kk ck
+  cnt : readU64LE b 0 = 4
+  ixLen : readU64LE b (ixLenOff sg) = UInt64.ofNat (8 * sg.nargs)
+  ix : Seg b (argsOff sg) instr.data
+
+open SolanaLift.Refine in
+/-- **The runtime serializes a call on a cell into the input `cellLayout` and `cellPre` read.**
+    Under the aligned layout with copied data: one writable region at offset 0 holding the whole
+    buffer, under 4 GiB; the data lengths `0, 40, cellDataLen sg, 40`; and `CellBuf`. -/
+theorem cell_input (sg : ProgSig) (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {pk ka kp kc kk : Svm.Pubkey}
+    {aa pa ac ck : Svm.Account} (prog : t.programKey? instr = some pk)
+    (call : CellCall sg t instr ka kp kc kk aa pa ac ck) :
+    ∃ sr, Svm.serializeParameters cfg t instr false = .ok sr ∧
+      sr.inputRegions t instr = #[wholeInput sr.buffer] ∧
+      sr.regions = #[wholeRegion sr.buffer.size] ∧
+      sr.preLens = #[0, 40, cellDataLen sg, 40] ∧
+      CellBuf sg sr.buffer instr ka kp kc kk aa pa ac ck := by
+  have res : Resolves t instr := by
+    intro i hi _
+    rw [call.count] at hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+    · exact ⟨by rw [call.acc₀]; rfl, by rw [call.key₀]; rfl⟩
+    · exact ⟨by rw [call.acc₁]; rfl, by rw [call.key₁]; rfl⟩
+    · exact ⟨by rw [call.acc₂]; rfl, by rw [call.key₂]; rfl⟩
+    · exact ⟨by rw [call.acc₃]; rfl, by rw [call.key₃]; rfl⟩
+  obtain ⟨sr, ok, input, regions, buf, -, preSize, pre⟩ :=
+    serialize_legacy cfg hc t instr pk (by rw [call.count]; decide) prog res
+  have tailSize := legacyTail_size_le cfg.directAccountPointers t instr
+  generalize legacyTail cfg.directAccountPointers t instr = tail at buf tailSize
+  have r₀ : legacyRecord t instr 0 =
+      fullRecord (instr.accounts.getD 0 default).isSigner (instr.accounts.getD 0 default).isWritable
+        ka aa := by
+    simp only [legacyRecord, call.fresh 0 (by decide), call.acc₀, call.key₀, Option.getD_some,
+      fullRecord]
+  have r₁ : legacyRecord t instr 1 =
+      fullRecord (instr.accounts.getD 1 default).isSigner (instr.accounts.getD 1 default).isWritable
+        kp pa := by
+    simp only [legacyRecord, call.fresh 1 (by decide), call.acc₁, call.key₁, Option.getD_some,
+      fullRecord]
+  have r₂ : legacyRecord t instr 2 =
+      fullRecord (instr.accounts.getD 2 default).isSigner (instr.accounts.getD 2 default).isWritable
+        kc ac := by
+    simp only [legacyRecord, call.fresh 2 (by decide), call.acc₂, call.key₂, Option.getD_some,
+      fullRecord]
+  have r₃ : legacyRecord t instr 3 =
+      fullRecord (instr.accounts.getD 3 default).isSigner (instr.accounts.getD 3 default).isWritable
+        kk ck := by
+    simp only [legacyRecord, call.fresh 3 (by decide), call.acc₃, call.key₃, Option.getD_some,
+      fullRecord]
+  have recs : legacyRecords t instr 4 = legacyRecord t instr 0 ++ legacyRecord t instr 1 ++
+      legacyRecord t instr 2 ++ legacyRecord t instr 3 := by
+    simp only [legacyRecords, ByteArray.empty_append]
+  rw [call.count, recs, r₀, r₁, r₂, r₃] at buf
+  have s₀ := fullRecord_size (instr.accounts.getD 0 default).isSigner
+    (instr.accounts.getD 0 default).isWritable ka aa
+  have s₁ := fullRecord_size (instr.accounts.getD 1 default).isSigner
+    (instr.accounts.getD 1 default).isWritable kp pa
+  have s₂ := fullRecord_size (instr.accounts.getD 2 default).isSigner
+    (instr.accounts.getD 2 default).isWritable kc ac
+  have s₃ := fullRecord_size (instr.accounts.getD 3 default).isSigner
+    (instr.accounts.getD 3 default).isWritable kk ck
+  rw [call.signerSize, show Layout.aligned 0 = 0 from rfl] at s₀
+  rw [call.principalSize, show Layout.aligned 40 = 40 from rfl] at s₁
+  rw [call.cellSize, show Layout.aligned (cellDataLen sg) = cellDataLen sg by
+    simp only [Layout.aligned, cellDataLen]; omega] at s₂
+  rw [call.clockSize, show Layout.aligned 40 = 40 from rfl] at s₃
+  have whole := Seg.refl sr.buffer
+  rw [buf] at whole
+  have ixS := whole.inl.inl.inr
+  have ixLenS := whole.inl.inl.inl.inr
+  have recS := whole.inl.inl.inl.inl.inr
+  have rec₃ := recS.inr
+  have rec₂ := recS.inl.inr
+  have rec₁ := recS.inl.inl.inr
+  have rec₀ := recS.inl.inl.inl
+  have cntS := whole.inl.inl.inl.inl.inl
+  simp only [ByteArray.size_append, u64le_size, s₀, s₁, s₂, s₃, Nat.zero_add] at ixS ixLenS rec₃
+    rec₂ rec₁ rec₀
+  rw [← buf] at ixS ixLenS rec₃ rec₂ rec₁ rec₀ cntS
+  have size : sr.buffer.size = ixLenOff sg + 8 + 8 * sg.nargs + 32 + tail.size := by
+    rw [buf]
+    simp only [ByteArray.size_append, u64le_size, s₀, s₁, s₂, s₃, Svm.Pubkey.size_eq, call.ixSize,
+      ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff]
+    omega
+  rw [call.count] at tailSize
+  simp only [ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen] at size
+  refine ⟨sr, ok, input, regions, ?_, ⟨by simp only [argsOff, ixLenOff, clockRecOff,
+    cellDataOff, cellRecOff, prRecOff, cellDataLen]; omega, by omega,
+    recordAt (rec₀.at (by omega)),
+    recordAt (rec₁.at (by simp only [prRecOff]; omega)),
+    recordAt (rec₂.at (by simp only [cellRecOff, prRecOff]; omega)),
+    recordAt (rec₃.at (by simp only [clockRecOff, cellDataOff, cellRecOff, prRecOff,
+      cellDataLen]; omega)), ?_, ?_,
+    ixS.at (by simp only [argsOff, ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff,
+      cellDataLen]; omega)⟩⟩
+  · apply Array.ext
+    · rw [preSize, call.count]; rfl
+    · intro i h₁ h₂
+      rw [preSize, call.count] at h₁
+      have e := pre i (by rw [call.count]; exact h₁)
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by rw [preSize, call.count]; exact h₁),
+        Option.getD_some] at e
+      rw [e]
+      rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+      · simp only [legacyPreLen, call.fresh 0 (by decide), call.acc₀, Option.getD_some,
+          call.signerSize]; rfl
+      · simp only [legacyPreLen, call.fresh 1 (by decide), call.acc₁, Option.getD_some,
+          call.principalSize]; rfl
+      · simp only [legacyPreLen, call.fresh 2 (by decide), call.acc₂, Option.getD_some,
+          call.cellSize]; rfl
+      · simp only [legacyPreLen, call.fresh 3 (by decide), call.acc₃, Option.getD_some,
+          call.clockSize]; rfl
+  · have := cntS.read64 0 (by rw [u64le_size]; omega)
+    rw [Nat.add_zero, read64_u64le] at this
+    exact this
+  · have := (ixLenS.at (by simp only [ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff,
+      cellDataLen]; omega : _ = ixLenOff sg)).read64 0 (by rw [u64le_size]; omega)
+    rw [Nat.add_zero, read64_u64le, call.ixSize] at this
+    exact this
+
+/-! ## Checks on a memory of the run -/
+
+/-- Every byte a comparison reads is inside an input of `n` bytes, at widths 1 and 8. -/
+def Chk.inBuf (n : Nat) : Chk → Prop
+  | .is .b1 off _ _ => off + 1 ≤ n
+  | .is .b8 off _ _ => off + 8 ≤ n
+  | .is _ _ _ _ => False
+  | .same o₁ o₂ _ => o₁ + 8 ≤ n ∧ o₂ + 8 ≤ n
+
+def Pre.inBuf (n : Nat) : Pre → Prop
+  | .chk c => c.inBuf n
+  | .unlessZero off cs => off + 8 ≤ n ∧ ∀ c ∈ cs, c.inBuf n
+
+theorem chk_mapped {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) : ∀ c : Chk, c.inBuf b.size → (c.holds? mem 0x400000000).isSome
+  | .is .b1 _ _ _, h => by rw [Chk.holds?, hm.load1 hS small h]; rfl
+  | .is .b8 _ _ _, h => by rw [Chk.holds?, hm.load8 hS small h]; rfl
+  | .is .b2 _ _ _, h => h.elim
+  | .is .b4 _ _ _, h => h.elim
+  | .same _ _ _, h => by
+    simp only [Chk.holds?, hm.load8 hS small h.1, hm.load8 hS small h.2, Option.isSome_some]
+
+theorem pre_mapped {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) : ∀ q : Pre, q.inBuf b.size → q.mapped mem 0x400000000
+  | .chk c, h => chk_mapped hm hS small c h
+  | .unlessZero _ _, h =>
+    ⟨by rw [hm.load8 hS small h.1]; rfl, fun c hc => chk_mapped hm hS small c (h.2 c hc)⟩
+
+theorem fail_is8 {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) {off : Nat} (hoff : off + 8 ≤ b.size) (v code : UInt64) :
+    Pre.fail mem 0x400000000 (.chk (.is .b8 off v code)) =
+      if readU64LE mem.input.data off = v then none else some code := by
+  simp only [Pre.fail, chkFail, Chk.holds?, hm.load8 hS small hoff, Option.map_some,
+    Option.some.injEq, beq_iff_eq, Chk.code]
+
+theorem fail_is1 {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) {off : Nat} (hoff : off + 1 ≤ b.size) (v code : UInt64) :
+    Pre.fail mem 0x400000000 (.chk (.is .b1 off v code)) =
+      if (mem.input.data.get! off).toUInt64 = v then none else some code := by
+  simp only [Pre.fail, chkFail, Chk.holds?, hm.load1 hS small hoff, Option.map_some,
+    Option.some.injEq, beq_iff_eq, Chk.code]
+
+theorem fail_same {mem : GuestMem} (hm : SlotMem sg L b S mem) (hS : S ≤ 2 ^ 32)
+    (small : b.size < 2 ^ 32) {o₁ o₂ : Nat} (h₁ : o₁ + 8 ≤ b.size) (h₂ : o₂ + 8 ≤ b.size)
+    (code : UInt64) :
+    Pre.fail mem 0x400000000 (.chk (.same o₁ o₂ code)) =
+      if readU64LE mem.input.data o₁ = readU64LE mem.input.data o₂ then none else some code := by
+  simp only [Pre.fail, chkFail, Chk.holds?, hm.load8 hS small h₁, hm.load8 hS small h₂,
+    Option.some.injEq, beq_iff_eq, Chk.code]
+
+theorem preFail_none {mem : GuestMem} {inp : UInt64} {q : Pre} {qs : List Pre}
+    (h : q.fail mem inp = none) : preFail mem inp (q :: qs) = preFail mem inp qs := by
+  simp only [preFail, h]
+
+theorem preFail_if {mem : GuestMem} {inp : UInt64} {q : Pre} {qs : List Pre} {c : UInt64}
+    {P : Prop} [Decidable P] (h : q.fail mem inp = if P then none else some c) :
+    preFail mem inp (q :: qs) = if P then preFail mem inp qs else some c := by
+  simp only [preFail, h]
+  by_cases a : P <;> simp [a]
+
+/-- Four checks with one code fail together: the first that fails gives the code. -/
+theorem preFail_group4 {mem : GuestMem} {inp : UInt64} {q₀ q₁ q₂ q₃ : Pre} {qs : List Pre}
+    {c : UInt64} {P P₀ P₁ P₂ P₃ : Prop} [Decidable P] [Decidable P₀] [Decidable P₁]
+    [Decidable P₂] [Decidable P₃] (hP : P ↔ P₀ ∧ P₁ ∧ P₂ ∧ P₃)
+    (h₀ : q₀.fail mem inp = if P₀ then none else some c)
+    (h₁ : q₁.fail mem inp = if P₁ then none else some c)
+    (h₂ : q₂.fail mem inp = if P₂ then none else some c)
+    (h₃ : q₃.fail mem inp = if P₃ then none else some c) :
+    preFail mem inp (q₀ :: q₁ :: q₂ :: q₃ :: qs) = if P then preFail mem inp qs else some c := by
+  simp only [preFail, h₀, h₁, h₂, h₃]
+  by_cases a₀ : P₀ <;> by_cases a₁ : P₁ <;> by_cases a₂ : P₂ <;> by_cases a₃ : P₃ <;>
+    simp [a₀, a₁, a₂, a₃, hP]
+
+/-! ## The checks of a cell's program, in account terms -/
+
+/-- **The code of the first check of a cell's program that fails**, in terms of the call: whether
+    account `0` signed (`3`); whether the registry `reg` owns the principal account (`7`); whether
+    the principal account's key `pkey` is the signer's key `ka` (`8`); whether account `3`'s key
+    `kk` is the Clock's (`13`); whether `caller` (word `1` of the call `ws`) is the principal's
+    word `p` (`15`); whether `actor` (word `2`) is `caller`, `floor` (word `3`) is `0`, `ceil`
+    (word `4`) is `2^64 - 1` and `co` (word `7`) is `0` (`16`); whether `era` (word `5`) is the
+    Clock's slot `slot` (`17`). `none` when all hold. -/
+def callFail (reg : Addr) (signed : Bool) (ka owner kk : Svm.Pubkey) (pkey : ByteArray)
+    (p slot : Word) (ws : List Word) : Option UInt64 :=
+  if signed = true then
+    if keyAddr owner = reg then
+      if pkey = ka.bytes then
+        if keyAddr kk = clockAddr then
+          if ws.getD 1 0 = p then
+            if ws.getD 2 0 = ws.getD 1 0 ∧ ws.getD 3 0 = 0 ∧ ws.getD 4 0 = Kit.maxW ∧
+                ws.getD 7 0 = 0 then
+              if ws.getD 5 0 = slot then none else some 17
+            else some 16
+          else some 15
+        else some 13
+      else some 8
+    else some 7
+  else some 3
+
+theorem cellPre_inBuf (reg : Addr) (sg : ProgSig) {b : ByteArray}
+    (big : argsOff sg + 8 * sg.nargs ≤ b.size) (h8 : 8 ≤ sg.nargs) :
+    ∀ q ∈ cellPre reg sg, q.inBuf b.size := by
+  simp only [argsOff, ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]
+    at big
+  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append, List.forall_mem_cons,
+    List.forall_mem_nil, Pre.inBuf, Chk.inBuf, and_true, argsOff, ixLenOff, clockRecOff,
+    cellDataOff, cellRecOff, prRecOff, prDataOff, cellDataLen, signerKeyOff]
+  and_intros <;> omega
+
+theorem cellPre_fits (reg : Addr) (sg : ProgSig) (hfit : argsOff sg + 8 * sg.nargs ≤ 65536)
+    (h8 : 8 ≤ sg.nargs) : ∀ q ∈ cellPre reg sg, q.fits (cellLayout sg) := by
+  simp only [argsOff, ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]
+    at hfit
+  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append, List.forall_mem_cons,
+    List.forall_mem_nil, Pre.fits, Chk.fits, Layout.reach, cellLayout, and_true, argsOff,
+    ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff, prDataOff, cellDataLen,
+    signerKeyOff]
+  and_intros <;> omega
+
+open SolanaLift.Refine in
+/-- **The checks of a cell's program, in account terms.** On a memory holding the input the
+    runtime serializes for a `CellCall` (`cell_input`), with the call's words `ws`, the
+    principal account's data its key `pkey` then its word `p`, and the Clock account's data
+    beginning with the slot `slot`: every check reads mapped memory, and the code of the first
+    that fails is `callFail`. -/
+theorem cell_checks (reg : Addr) {b : ByteArray} {S : Nat} {mem : GuestMem}
+    (hm : SlotMem sg (cellLayout sg) b S mem) (hd : mem.input.data = b) (hS : S ≤ 2 ^ 32)
+    {t : Svm.TxnCtx} {instr : Svm.InstrInfo} {ka kp kc kk : Svm.Pubkey}
+    {aa pa ac ck : Svm.Account} (call : CellCall sg t instr ka kp kc kk aa pa ac ck)
+    (cb : CellBuf sg b instr ka kp kc kk aa pa ac ck) (h8 : 8 ≤ sg.nargs)
+    (ws : List Word) (hws : ws.length = sg.nargs) (hix : instr.data = wordBytes ws)
+    (pkey : ByteArray) (p : Word) (hpk : pkey.size = 32) (hpd : pa.data = pkey ++ wordBytes [p])
+    (slot : Word) (rest : ByteArray) (hck : ck.data = wordBytes [slot] ++ rest) :
+    (∀ q ∈ cellPre reg sg, q.mapped mem 0x400000000) ∧
+      preFail mem 0x400000000 (cellPre reg sg) =
+        callFail reg (instr.accounts.getD 0 default).isSigner ka pa.owner kk pkey p slot ws := by
+  have big := cb.big
+  have small := cb.small
   have big' := big
-  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at big'
-  have cs := call.cellSize
-  unfold cellDataLen at cs
-  generalize hs : (instr.accounts.getD 0 default).isSigner = s at R₀
-  have h1 : (Pre.is .b8 0 2 2).holds? mem 0x400000000 = some true := by
-    rw [holds_is8 hm hS small (by omega), hd, cnt]; rfl
-  have h2 : (Pre.is .b1 9 1 3).holds? mem 0x400000000 = some s := by
+  simp only [argsOff, ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]
+    at big'
+  refine ⟨fun q hq => pre_mapped hm hS small q (cellPre_inBuf reg sg big h8 q hq), ?_⟩
+  have R₀ := cb.r₀
+  generalize hs : (instr.accounts.getD 0 default).isSigner = s at R₀ ⊢
+  -- The words of the call.
+  have arg : ∀ i, i < 8 → readU64LE b (argsOff sg + 8 * i) = UInt64.ofBitVec (ws.getD i 0) :=
+    fun i hi => by
+      rw [cb.ix.read64 (8 * i) (by rw [call.ixSize]; omega), hix,
+        wordBytes_read _ _ (by rw [hws]; omega)]
+  have a1 := arg 1 (by decide)
+  have a2 := arg 2 (by decide)
+  have a3 := arg 3 (by decide)
+  have a4 := arg 4 (by decide)
+  have a5 := arg 5 (by decide)
+  have a7 := arg 7 (by decide)
+  simp only [Nat.mul_one, Nat.reduceMul] at a1 a2 a3 a4 a5 a7
+  have pw : readU64LE b (prDataOff + 32) = UInt64.ofBitVec p := by
+    have e := cb.r₁.dataSeg.read64 32 (by rw [call.principalSize]; omega)
+    rw [hpd] at e
+    have e' := (Seg.refl (pkey ++ wordBytes [p])).inr.read64 0
+      (by rw [wordBytes_size]; simp)
+    rw [hpk, Nat.add_zero, Nat.zero_add] at e'
+    rw [show prDataOff + 32 = prRecOff + 88 + 32 from rfl, e, e',
+      show (0 : Nat) = 8 * 0 from rfl, wordBytes_read _ _ (by simp)]
+    rfl
+  have sw : readU64LE b (clockRecOff sg + 88) = UInt64.ofBitVec slot := by
+    have e := cb.r₃.dataSeg.read64 0 (by rw [call.clockSize]; omega)
+    rw [hck, Nat.add_zero] at e
+    have e' := (Seg.refl (wordBytes [slot] ++ rest)).inl.read64 0 (by rw [wordBytes_size]; simp)
+    rw [Nat.add_zero] at e'
+    rw [e, e', show (0 : Nat) = 8 * 0 from rfl, wordBytes_read _ _ (by simp)]
+    rfl
+  have hhold : Weth.holderOf pa.data = pkey := by
+    have e := (Seg.refl (pkey ++ wordBytes [p])).inl.extract
+    rw [Nat.zero_add, hpk] at e
+    rw [hpd]
+    exact e
+  -- Each check.
+  have fb : ∀ off, off + 8 ≤ b.size → ∀ v code : UInt64,
+      Pre.fail mem 0x400000000 (.chk (.is .b8 off v code)) =
+        if readU64LE b off = v then none else some code := fun off h v code => by
+    rw [fail_is8 hm hS small h, hd]
+  have f1 : ∀ off, off + 1 ≤ b.size → ∀ v code : UInt64,
+      Pre.fail mem 0x400000000 (.chk (.is .b1 off v code)) =
+        if (b.get! off).toUInt64 = v then none else some code := fun off h v code => by
+    rw [fail_is1 hm hS small h, hd]
+  have fs : ∀ o₁ o₂, o₁ + 8 ≤ b.size → o₂ + 8 ≤ b.size → ∀ code : UInt64,
+      Pre.fail mem 0x400000000 (.chk (.same o₁ o₂ code)) =
+        if readU64LE b o₁ = readU64LE b o₂ then none else some code := fun o₁ o₂ h₁ h₂ code => by
+    rw [fail_same hm hS small h₁ h₂, hd]
+  have q2 : Pre.fail mem 0x400000000 (.chk (.is .b8 0 4 2)) = none := by
+    rw [fb 0 (by omega), cb.cnt]; rfl
+  have q3 : Pre.fail mem 0x400000000 (.chk (.is .b1 9 1 3)) =
+      if s = true then none else some 3 := by
     have e : b.get! 9 = if s then 1 else 0 := R₀.signer
-    rw [holds_is1 hm hS small (by omega), hd, e]
+    rw [f1 9 (by omega), e]
     cases s <;> rfl
-  have h3 : (Pre.is .b8 88 0 4).holds? mem 0x400000000 = some true := by
+  have q4 : Pre.fail mem 0x400000000 (.chk (.is .b8 88 0 4)) = none := by
     have e : readU64LE b 88 = UInt64.ofNat aa.data.size := R₀.len
-    rw [holds_is8 hm hS small (by omega), hd, e, call.authSize]; rfl
-  have h4 : (Pre.is .b1 10344 0xff 5).holds? mem 0x400000000 = some true := by
-    rw [holds_is1 hm hS small (by omega), hd, R₁.mark]; rfl
-  have h5 : (Pre.is .b8 10424 (UInt64.ofNat (cellDataLen sg)) 6).holds? mem 0x400000000 =
-      some true := by
-    have e : readU64LE b 10424 = UInt64.ofNat ac.data.size := R₁.len
-    rw [holds_is8 hm hS small (by omega), hd, e, call.cellSize]
-    simp only [beq_self_eq_true]
-  have h6 : (Pre.is .b8 (ixLenOff sg) (UInt64.ofNat (8 * sg.nargs)) 7).holds? mem 0x400000000 =
-      some true := by
-    rw [holds_is8 hm hS small (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega), hd, ixLen]
-    simp only [beq_self_eq_true]
-  have key : ∀ i, i < 4 → ∀ o, o = 16 + 8 * i → ∀ o', o' = cellDataOff + 8 * i →
-      (Pre.same o o' 8).holds? mem 0x400000000 =
-        some (readU64LE ka.bytes (8 * i) == readU64LE ac.data (8 * i)) := by
-    intro i hi o ho o' ho'
-    have a : readU64LE b o = readU64LE ka.bytes (8 * i) := by
-      rw [ho, show 16 + 8 * i = 8 + 8 + 8 * i by omega]; exact R₀.key (8 * i) (by omega)
-    have c : readU64LE b o' = readU64LE ac.data (8 * i) := by
-      rw [ho', show cellDataOff + 8 * i = 10344 + 88 + 8 * i by unfold cellDataOff; omega]
-      exact R₁.dataSeg.read64 (8 * i) (by omega)
-    rw [holds_same hm hS small (by omega) (by unfold cellDataOff at ho'; omega), hd, a, c]
-  have h7 := key 0 (by decide) 16 rfl cellDataOff rfl
-  have h8 := key 1 (by decide) 24 rfl (cellDataOff + 8) rfl
-  have h9 := key 2 (by decide) 32 rfl (cellDataOff + 16) rfl
-  have h10 := key 3 (by decide) 40 rfl (cellDataOff + 24) rfl
-  simp only [Nat.mul_zero, Nat.mul_one, Nat.reduceMul] at h7 h8 h9 h10
-  refine ⟨fun q hq => ?_, ?_⟩
-  · simp only [cellPre, List.mem_cons, List.not_mem_nil, or_false] at hq
-    rcases hq with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
-    all_goals simp only [h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, Option.isSome_some]
-  · have holder := Weth.holderOf_iff (d := ac.data) (by omega) ka
-    have four : (∀ i, i < 4 → readU64LE ka.bytes (8 * i) = readU64LE ac.data (8 * i)) ↔
-        (readU64LE ka.bytes 0 = readU64LE ac.data 0 ∧ readU64LE ka.bytes 8 = readU64LE ac.data 8 ∧
-          readU64LE ka.bytes 16 = readU64LE ac.data 16 ∧
-          readU64LE ka.bytes 24 = readU64LE ac.data 24) :=
-      ⟨fun h => ⟨h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide)⟩,
-        fun ⟨a₀, a₁, a₂, a₃⟩ i hi => by
-          rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
-          · exact a₀
-          · exact a₁
-          · exact a₂
-          · exact a₃⟩
-    simp only [cellPre, preFail, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, Pre.code,
-      Option.some.injEq, beq_iff_eq, holder, four, ite_true]
-    by_cases a₀ : readU64LE ka.bytes 0 = readU64LE ac.data 0 <;>
-    by_cases a₁ : readU64LE ka.bytes 8 = readU64LE ac.data 8 <;>
-    by_cases a₂ : readU64LE ka.bytes 16 = readU64LE ac.data 16 <;>
-    by_cases a₃ : readU64LE ka.bytes 24 = readU64LE ac.data 24 <;>
-    simp [a₀, a₁, a₂, a₃]
+    rw [fb 88 (by omega), e, call.signerSize]; rfl
+  have q5 : Pre.fail mem 0x400000000 (.chk (.is .b1 prRecOff 0xff 5)) = none := by
+    rw [f1 _ (by simp only [prRecOff]; omega), cb.r₁.mark]; rfl
+  have q6 : Pre.fail mem 0x400000000 (.chk (.is .b8 (prRecOff + 80) 40 6)) = none := by
+    rw [fb _ (by simp only [prRecOff]; omega), cb.r₁.len, call.principalSize]; rfl
+  have q7 : ∀ i, i < 4 → ∀ v : UInt64,
+      Pre.fail mem 0x400000000 (.chk (.is .b8 (prRecOff + 40 + 8 * i) v 7)) =
+        if readU64LE pa.owner.bytes (8 * i) = v then none else some 7 := fun i hi v => by
+    rw [fb _ (by simp only [prRecOff]; omega), cb.r₁.owner (8 * i) (by omega)]
+  have q8 : ∀ i, i < 4 →
+      Pre.fail mem 0x400000000 (.chk (.same (signerKeyOff + 8 * i) (prDataOff + 8 * i) 8)) =
+        if readU64LE ka.bytes (8 * i) = readU64LE pa.data (8 * i) then none else some 8 :=
+    fun i hi => by
+      rw [fs _ _ (by simp only [signerKeyOff]; omega) (by simp only [prDataOff, prRecOff]; omega),
+        show signerKeyOff + 8 * i = 8 + 8 + 8 * i by simp only [signerKeyOff]; omega,
+        R₀.key (8 * i) (by omega),
+        show prDataOff + 8 * i = prRecOff + 88 + 8 * i from rfl,
+        cb.r₁.dataSeg.read64 (8 * i) (by rw [call.principalSize]; omega)]
+  have q9 : Pre.fail mem 0x400000000 (.chk (.is .b1 cellRecOff 0xff 9)) = none := by
+    rw [f1 _ (by simp only [cellRecOff, prRecOff]; omega), cb.r₂.mark]; rfl
+  have q10 : Pre.fail mem 0x400000000
+      (.chk (.is .b8 (cellRecOff + 80) (UInt64.ofNat (cellDataLen sg)) 10)) = none := by
+    rw [fb _ (by simp only [cellRecOff, prRecOff]; omega), cb.r₂.len, call.cellSize]
+    exact ite_eq_left rfl
+  have q11 : Pre.fail mem 0x400000000 (.chk (.is .b1 (clockRecOff sg) 0xff 11)) = none := by
+    rw [f1 _ (by simp only [clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]; omega),
+      cb.r₃.mark]; rfl
+  have q12 : Pre.fail mem 0x400000000 (.chk (.is .b8 (clockRecOff sg + 80) 40 12)) = none := by
+    rw [fb _ (by simp only [clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]; omega),
+      cb.r₃.len, call.clockSize]; rfl
+  have q13 : ∀ i, i < 4 → ∀ v : UInt64,
+      Pre.fail mem 0x400000000 (.chk (.is .b8 (clockRecOff sg + 8 + 8 * i) v 13)) =
+        if readU64LE kk.bytes (8 * i) = v then none else some 13 := fun i hi v => by
+    rw [fb _ (by simp only [clockRecOff, cellDataOff, cellRecOff, prRecOff, cellDataLen]; omega),
+      cb.r₃.key (8 * i) (by omega)]
+  have q14 : Pre.fail mem 0x400000000
+      (.chk (.is .b8 (ixLenOff sg) (UInt64.ofNat (8 * sg.nargs)) 14)) = none := by
+    rw [fb _ (by simp only [ixLenOff, clockRecOff, cellDataOff, cellRecOff, prRecOff,
+      cellDataLen]; omega), cb.ixLen]
+    exact ite_eq_left rfl
+  have q15 : Pre.fail mem 0x400000000 (.chk (.same (argsOff sg + 8) (prDataOff + 32) 15)) =
+      if ws.getD 1 0 = p then none else some 15 := by
+    rw [fs _ _ (by omega) (by simp only [prDataOff, prRecOff]; omega), a1, pw]
+    simp only [ofBitVec_inj]
+  have q16a : Pre.fail mem 0x400000000 (.chk (.same (argsOff sg + 16) (argsOff sg + 8) 16)) =
+      if ws.getD 2 0 = ws.getD 1 0 then none else some 16 := by
+    rw [fs _ _ (by omega) (by omega), a2, a1]
+    simp only [ofBitVec_inj]
+  have q16b : Pre.fail mem 0x400000000 (.chk (.is .b8 (argsOff sg + 24) 0 16)) =
+      if ws.getD 3 0 = 0 then none else some 16 := by
+    rw [fb _ (by omega), a3, show (0 : UInt64) = UInt64.ofBitVec 0 from rfl]
+    simp only [ofBitVec_inj]
+  have q16c : Pre.fail mem 0x400000000
+      (.chk (.is .b8 (argsOff sg + 32) 0xffffffffffffffff 16)) =
+      if ws.getD 4 0 = Kit.maxW then none else some 16 := by
+    rw [fb _ (by omega), a4, show (0xffffffffffffffff : UInt64) = UInt64.ofBitVec Kit.maxW from rfl]
+    simp only [ofBitVec_inj]
+  have q16d : Pre.fail mem 0x400000000 (.chk (.is .b8 (argsOff sg + 56) 0 16)) =
+      if ws.getD 7 0 = 0 then none else some 16 := by
+    rw [fb _ (by omega), a7, show (0 : UInt64) = UInt64.ofBitVec 0 from rfl]
+    simp only [ofBitVec_inj]
+  have q17 : Pre.fail mem 0x400000000 (.chk (.same (argsOff sg + 40) (clockRecOff sg + 88) 17)) =
+      if ws.getD 5 0 = slot then none else some 17 := by
+    rw [fs _ _ (by omega) (by simp only [clockRecOff, cellDataOff, cellRecOff, prRecOff,
+      cellDataLen]; omega), a5, sw]
+    simp only [ofBitVec_inj]
+  have own : keyAddr pa.owner = reg ↔ readU64LE pa.owner.bytes (8 * 0) = reg.a ∧
+      readU64LE pa.owner.bytes (8 * 1) = reg.b ∧ readU64LE pa.owner.bytes (8 * 2) = reg.c ∧
+      readU64LE pa.owner.bytes (8 * 3) = reg.d := bytesAddr_iff _ _
+  have clk : keyAddr kk = clockAddr ↔ readU64LE kk.bytes (8 * 0) = clockAddr.a ∧
+      readU64LE kk.bytes (8 * 1) = clockAddr.b ∧ readU64LE kk.bytes (8 * 2) = clockAddr.c ∧
+      readU64LE kk.bytes (8 * 3) = clockAddr.d := bytesAddr_iff _ _
+  have key : pkey = ka.bytes ↔
+      readU64LE ka.bytes (8 * 0) = readU64LE pa.data (8 * 0) ∧
+      readU64LE ka.bytes (8 * 1) = readU64LE pa.data (8 * 1) ∧
+      readU64LE ka.bytes (8 * 2) = readU64LE pa.data (8 * 2) ∧
+      readU64LE ka.bytes (8 * 3) = readU64LE pa.data (8 * 3) := by
+    rw [← hhold, Weth.holderOf_iff (by rw [call.principalSize]; decide)]
+    exact ⟨fun h => ⟨h 0 (by decide), h 1 (by decide), h 2 (by decide), h 3 (by decide)⟩,
+      fun ⟨a₀, a₁, a₂, a₃⟩ i hi => by
+        rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+        · exact a₀
+        · exact a₁
+        · exact a₂
+        · exact a₃⟩
+  have ctx : (ws.getD 2 0 = ws.getD 1 0 ∧ ws.getD 3 0 = 0 ∧ ws.getD 4 0 = Kit.maxW ∧
+      ws.getD 7 0 = 0) ↔ (ws.getD 2 0 = ws.getD 1 0 ∧ ws.getD 3 0 = 0 ∧ ws.getD 4 0 = Kit.maxW ∧
+      ws.getD 7 0 = 0) := Iff.rfl
+  simp only [cellPre, isAddr, sameAddr, List.cons_append, List.nil_append]
+  rw [preFail_none q2, preFail_if q3, preFail_none q4, preFail_none q5, preFail_none q6,
+    preFail_group4 own (q7 0 (by decide) _) (q7 1 (by decide) _) (q7 2 (by decide) _)
+      (q7 3 (by decide) _),
+    preFail_group4 key (q8 0 (by decide)) (q8 1 (by decide)) (q8 2 (by decide))
+      (q8 3 (by decide)),
+    preFail_none q9, preFail_none q10, preFail_none q11, preFail_none q12,
+    preFail_group4 clk (q13 0 (by decide) _) (q13 1 (by decide) _) (q13 2 (by decide) _)
+      (q13 3 (by decide) _),
+    preFail_none q14, preFail_if q15, preFail_group4 ctx q16a q16b q16c q16d, preFail_if q17]
+  rfl
 
 end SolanaLift.Compile.Bushel

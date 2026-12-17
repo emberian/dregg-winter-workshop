@@ -8,7 +8,7 @@ The first half of the correspondence between `BushelProg.run` and `evalLcnfFun` 
 temporary to the word `BExp.eval` computes, in a number of steps `expFuel` fixed by the
 expression, and the code `trCond` writes for a branch continues with the branch `BBody.run`
 and `BushelProg.run` take. Both are stated for any environment of `evalLcnf` that binds the
-input address, the scratch address and the memory token (`EnvOK`), and any memory that holds
+base register, the scratch address and the memory token (`EnvOK`), and any memory that holds
 the slot environment at the slot addresses (`Holds`).
 -/
 
@@ -263,9 +263,10 @@ end Steps
 
 /-! ## Environments and memories -/
 
-/-- The `evalLcnf` environment binds the input address, the scratch address and the memory. -/
+/-- The `evalLcnf` environment binds the base register (the input's address plus `L.mid`) and
+    the scratch address. -/
 structure Base (L : Layout) (inp : UInt64) (env : LcnfEnv) : Prop where
-  inp : env vInp = some (.u64 inp)
+  base : env vBase = some (.u64 (inp + UInt64.ofNat L.mid))
   stk : env vStk = some (.u64 L.scratch)
 
 def EnvOK (L : Layout) (inp : UInt64) (env : LcnfEnv) (mem : GuestMem) : Prop :=
@@ -273,12 +274,12 @@ def EnvOK (L : Layout) (inp : UInt64) (env : LcnfEnv) (mem : GuestMem) : Prop :=
 
 theorem Base.setTmp {L : Layout} {inp : UInt64} {env : LcnfEnv} (h : Base L inp env) (r : Nat)
     (v : LcnfVal) : Base L inp (env.set (vTmp r) v) :=
-  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vInp, vTmp]; omega)]; exact h.inp,
+  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vBase, vTmp]; omega)]; exact h.base,
    by rw [LcnfEnv.set_ne _ _ _ _ (by simp only [vStk, vTmp]; omega)]; exact h.stk⟩
 
 theorem Base.setTok {L : Layout} {inp : UInt64} {env : LcnfEnv} (h : Base L inp env)
     (v : LcnfVal) : Base L inp (env.set vTok v) :=
-  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp [vInp, vTok])]; exact h.inp,
+  ⟨by rw [LcnfEnv.set_ne _ _ _ _ (by simp [vBase, vTok])]; exact h.base,
    by rw [LcnfEnv.set_ne _ _ _ _ (by simp [vStk, vTok])]; exact h.stk⟩
 
 theorem EnvOK.setTmp {L : Layout} {inp : UInt64} {env : LcnfEnv} {mem : GuestMem}
@@ -315,35 +316,6 @@ theorem loc_zero_iff (sg : ProgSig) (L : Layout) (i : Nat) :
       · rw [ite_eq_left h3]; simp [h3]
       · rw [ite_eq_right h3]; simp only [reduceCtorEq, false_iff]; exact h3
 
-theorem loc_at_of (sg : ProgSig) (L : Layout) (n i : Nat) (hfit : L.fits sg n) (hi : i < n)
-    (b off : Nat) (h : loc sg L i = .at b off) : off < 32768 ∧ (b = vInp ∨ b = vStk) := by
-  obtain ⟨h1, h2, h3⟩ := hfit
-  unfold loc at h
-  by_cases ha : i < sg.nargs
-  · rw [ite_eq_left ha, Loc.at.injEq] at h
-    obtain ⟨rfl, rfl⟩ := h
-    exact ⟨by omega, .inl rfl⟩
-  · simp only [ha, ↓reduceIte] at h
-    by_cases hc : i < sg.nargs + sg.ncells
-    · rw [ite_eq_left hc, Loc.at.injEq] at h
-      obtain ⟨rfl, rfl⟩ := h
-      exact ⟨by omega, .inl rfl⟩
-    · rw [ite_eq_right hc] at h
-      by_cases hf : i = sg.nargs + sg.ncells
-      · rw [ite_eq_left hf] at h; cases h
-      · rw [ite_eq_right hf, Loc.at.injEq] at h
-        obtain ⟨rfl, rfl⟩ := h
-        refine ⟨?_, .inr rfl⟩
-        have : 8 * (i - (sg.nargs + sg.ncells + 1)) < 8 * (n - (sg.nargs + sg.ncells + 1)) := by
-          omega
-        omega
-
-theorem loc_at_exists (sg : ProgSig) (L : Layout) (i : Nat) (hi : i ≠ flagIx sg) :
-    ∃ b off, loc sg L i = .at b off := by
-  cases h : loc sg L i with
-  | zero => exact absurd ((loc_zero_iff sg L i).mp h) hi
-  | «at» b off => exact ⟨b, off, rfl⟩
-
 theorem effMemAddr_ofNat' (base : UInt64) (n : Nat) (hn : n < 32768) :
     effMemAddr base (Int16.ofNat n) = base + UInt64.ofNat n := by
   rw [effMemAddr]
@@ -359,21 +331,71 @@ theorem effMemAddr_ofNat' (base : UInt64) (n : Nat) (hn : n < 32768) :
   apply BitVec.eq_of_toNat_eq
   simp [Int64.ofInt]
 
-/-- Under `Base`, the base variable of a slot holds the base of its address, and the
-    instruction's address is the slot's. -/
+/-- **The base register reaches the input**: an instruction's offset `L.rel off` from
+    `inp + L.mid` is byte `off` of the input, for every input address, in wrapping 64-bit
+    arithmetic. -/
+theorem effMemAddr_rel (L : Layout) (inp : UInt64) (off : Nat) (h : L.reach off) :
+    effMemAddr (inp + UInt64.ofNat L.mid) (L.rel off) = inp + UInt64.ofNat off := by
+  have ht : (L.rel off).toInt = (off : Int) - L.mid := by
+    unfold Layout.rel
+    rw [Int16.toInt_ofInt]
+    unfold Layout.reach at h
+    have hsz : ((Int16.size : Nat) : Int) = 65536 := rfl
+    rw [Int.bmod_def, hsz]
+    split <;> omega
+  rw [effMemAddr, ht, UInt64.add_assoc]
+  congr 1
+  have hI : (Int64.toUInt64 (Int64.ofInt ((off : Int) - L.mid))).toNat =
+      (((off : Int) - L.mid) % 18446744073709551616).toNat := by
+    show (BitVec.ofInt 64 ((off : Int) - L.mid)).toNat = _
+    rw [BitVec.toNat_ofInt]; rfl
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_add, hI, UInt64.toNat_ofNat', UInt64.toNat_ofNat']
+  omega
+
+/-- Under `Base`, a slot below `n` other than the accept flag is read and written by one
+    instruction on a base variable that holds an address from which the instruction's offset is
+    the slot's address. -/
 theorem slot_base (sg : ProgSig) (L : Layout) (inp : UInt64) (env : LcnfEnv) (n i : Nat)
-    (hfit : L.fits sg n) (hi : i < n) (hB : Base L inp env) (b off : Nat)
-    (h : loc sg L i = .at b off) :
-    ∃ base, env b = some (.u64 base) ∧
-      slotAddr sg L inp i = some (effMemAddr base (Int16.ofNat off)) := by
-  obtain ⟨hoff, hb⟩ := loc_at_of sg L n i hfit hi b off h
-  rcases hb with rfl | rfl
-  · refine ⟨inp, hB.inp, ?_⟩
-    simp only [slotAddr, h, effMemAddr_ofNat' _ _ hoff]
-    rfl
-  · refine ⟨L.scratch, hB.stk, ?_⟩
-    simp only [slotAddr, h, effMemAddr_ofNat' _ _ hoff]
-    rfl
+    (hfit : L.fits sg n) (hi : i < n) (hB : Base L inp env) (hf : i ≠ flagIx sg) :
+    ∃ b o base, env b = some (.u64 base) ∧
+      slotAddr sg L inp i = some (effMemAddr base o) ∧
+      (∀ r k, loadSlot sg L i r k = .letMemLoad (tmpP r) tokP .b8 (.var b) o tok k) ∧
+      (∀ y k, storeSlot sg L i y k = .letMemStore tokP .b8 (.var b) o y tok k) := by
+  obtain ⟨h1, h2, h3⟩ := hfit
+  cases h : loc sg L i with
+  | zero => exact absurd ((loc_zero_iff sg L i).mp h) hf
+  | input off =>
+    have hr : L.reach off := by
+      unfold loc at h
+      by_cases ha : i < sg.nargs
+      · rw [ite_eq_left ha] at h; cases h; exact h1 i ha
+      · rw [ite_eq_right ha] at h
+        by_cases hc : i < sg.nargs + sg.ncells
+        · rw [ite_eq_left hc] at h; cases h; exact h2 _ (by omega)
+        · rw [ite_eq_right hc] at h; split at h <;> cases h
+    refine ⟨vBase, L.rel off, _, hB.base, ?_, fun r k => by simp only [loadSlot, h],
+      fun y k => by simp only [storeSlot, h]⟩
+    simp only [slotAddr, h, effMemAddr_rel L inp off hr]
+  | scratch off =>
+    have hs : off < 32768 := by
+      unfold loc at h
+      by_cases ha : i < sg.nargs
+      · rw [ite_eq_left ha] at h; cases h
+      · rw [ite_eq_right ha] at h
+        by_cases hc : i < sg.nargs + sg.ncells
+        · rw [ite_eq_left hc] at h; cases h
+        · rw [ite_eq_right hc] at h
+          by_cases hz : i = sg.nargs + sg.ncells
+          · rw [ite_eq_left hz] at h; cases h
+          · rw [ite_eq_right hz] at h
+            cases h
+            have : 8 * (i - (sg.nargs + sg.ncells + 1)) < 8 * (n - (sg.nargs + sg.ncells + 1)) := by
+              omega
+            omega
+    refine ⟨vStk, Int16.ofNat off, _, hB.stk, ?_, fun r k => by simp only [loadSlot, h],
+      fun y k => by simp only [storeSlot, h]⟩
+    simp only [slotAddr, h, effMemAddr_ofNat' _ _ hs]
 
 /-! ## Expressions -/
 
@@ -446,8 +468,7 @@ theorem loadSlot_eval (i : Nat) (hi : i < senv.length) (r : Nat) (env : LcnfEnv)
     · intro k f jps
       simp only [loadSlot, hz]
       exact step_letVal f env jps (vTmp r) _ 0 k rfl
-  · obtain ⟨b, off, hloc⟩ := loc_at_exists sg L i hfl
-    obtain ⟨base, hb, haddr⟩ := slot_base sg L inp env n i hfit (by omega) hE.1 b off hloc
+  · obtain ⟨b, o, base, hb, haddr, hload, -⟩ := slot_base sg L inp env n i hfit (by omega) hE.1 hfl
     have hl := hH.load i _ hi haddr
     refine ⟨(env.set (vTmp r) (.u64 (UInt64.ofBitVec (senv.getD i 0)))).set vTok (.memTok mem),
       ⟨⟨(hE.1.setTmp r _).setTok _, LcnfEnv.set_self _ _ _⟩, ?_, ?_⟩, ?_⟩
@@ -455,7 +476,7 @@ theorem loadSlot_eval (i : Nat) (hi : i < senv.length) (r : Nat) (env : LcnfEnv)
     · intro x hx hxt
       rw [LcnfEnv.set_ne _ _ _ _ hxt, LcnfEnv.set_ne _ _ _ _ (by omega)]
     · intro k f jps
-      simp only [loadSlot, hloc]
+      rw [hload]
       exact step_load f env jps r b _ k base _ mem hb hE.2 hl
 
 /-- The code of `e` binds temporary `r` to its value, from any environment. -/
