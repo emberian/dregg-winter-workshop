@@ -355,13 +355,12 @@ nothing else on trust. The worker's offer is signed with its ML-DSA-44
 receipt key, and the buyer accepts it only if the registry pins that key
 for the named operator, the bond is active and not unbonding, the model
 record matches and the endpoint record lists every endpoint the offer
-names. The gateway relays the signed bytes and cannot change them.
-`dreggference-node enrol` needs the upgraded program: the endpoint record
-is opcode 11, which the image deployed on 2026-12-13 lacks. Run it after
-the program upgrade above.
+names. The gateway relays the signed bytes and cannot change them. The
+endpoint record is opcode 11, part of the program the deployment builds
+from the tree.
 
-From zero, on the operator's own machine (`$P` is
-`4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a`, `$RPC` a Devnet RPC URL):
+From zero, on the operator's own machine (`$P` is the deployed program id
+from the network description, `$RPC` a Devnet RPC URL):
 
 1. Keys. `solana-keygen new -o operator.json` makes the Solana key that
    owns the bond. `dreggference-node operator-keys --keypair operator.json
@@ -373,7 +372,7 @@ From zero, on the operator's own machine (`$P` is
 2. Funds. The operator key needs about 0.05 SOL for rent and fees and at
    least the program's `min_operator_bond` of `$DREGG` in its Token-2022
    account. Check: `dreggference-node --rpc-url $RPC --program-id $P status`
-   prints the config, including `min_operator_bond`.
+   prints the config, including `min_operator_bond`. Way back: none needed.
 3. Enrol. `dreggference-node --rpc-url $RPC --program-id $P enrol --keypair
    operator.json --offer-url https://<host>/v1/inference/offer --session-url
    wss://<host>/bonsai --model-id 1 [--bond ATOMS]`. If model 1 is not
@@ -395,17 +394,15 @@ From zero, on the operator's own machine (`$P` is
    supervisor with `worker.key` as its key file. It refuses to start if the
    worker's HELLO keys are not the ones `worker.key` derives. Check: `GET
    https://<host>/v1/inference/offer` returns `"version":2,"status":"ready"`
-   with an `offer` field, and `buy-confidential` (or the site) finds the
-   operator through the registry. Way back: stop the supervisor; its offers
+   with an `offer` field, and the site's Compute tab reports the worker
+   available, which it does only after the registry confirms the offer.
+   Way back: stop the supervisor; its offers
    expire 60 seconds after its last bank check.
 
-The present Bonsai worker on persvati keeps its own `worker.key`. Enrol it
-with `--ed448-key /…/operator/worker.key --x448-pk HEX --ed448-pq-root HEX`
-in place of the derived keys (take the X448 key and PQ root that
-`operator-keys` prints for the operator key: the Bonsai worker does not use
-them, but the identity records them). Its offers stop verifying until the
-site build that reads the registry is installed, so install that build, the
-supervisor and `offer.json` together.
+A worker that already has its own `worker.key` enrols with `--ed448-key
+worker.key --x448-pk HEX --ed448-pq-root HEX` in place of the derived keys
+(the X448 key and PQ root that `operator-keys` prints for the operator key
+serve: the Bonsai worker does not use them, but the identity records them).
 
 Ethereum Sepolia. The inference escrow `0xddaa…51af` fixes its `worker`,
 `workerOwner`, model and price in its constructor, so it serves one

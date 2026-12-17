@@ -329,9 +329,6 @@ export async function ethStatus(storage: PaymentStorage, orderId: string, offset
   const saved = await storage.read(id);
   if (!saved) return;
   const r: Reservation = JSON.parse(utf8(saved));
-  // A reservation saved before payees came from signed offers carries its payee in the
-  // deployment it saved; the escrow's immutable workerOwner is checked against it either way.
-  r.workerOwner ??= (r.deployment.service as { worker_owner?: string }).worker_owner!;
   const p = provider();
   const lease = await observe(p, r);
   signal.throwIfAborted();
