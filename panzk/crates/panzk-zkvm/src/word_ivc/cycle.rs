@@ -8,6 +8,7 @@
 use super::WordIvcError;
 use crate::simd_jit::CompiledWordWitness;
 use dsig_sheetpan::StepError;
+use dsig_sheetpan::transition::HashPort;
 use dsig_sheetpan::transition::prefix::{Ports, Program};
 use dsig_slab::word_ops::WordCircuitBundle;
 
@@ -24,6 +25,8 @@ pub struct StepProgram {
     given: Vec<usize>,
     /// Values of the fixed words among the program's declared inputs.
     fixed: Vec<u64>,
+    /// The program's hash ports, every word of which is a given word.
+    hashes: Vec<HashPort>,
 }
 
 impl StepProgram {
@@ -42,16 +45,25 @@ impl StepProgram {
             fixed: vec![],
         };
         let given: Vec<usize> = (0..bundle.input_words).collect();
-        Self::new(bundle, ports, &given)
+        Self::new(bundle, ports, &[], &given)
     }
 
-    /// Register explicit ports. `given` lists the words a caller supplies to
-    /// [`Self::witness`], in order. Fixed words among the declared inputs
-    /// are supplied automatically. The remaining words must be solvable
-    /// from the rows, and a fixed word among them is a condition on what
-    /// the rows solve.
-    pub fn new(bundle: WordCircuitBundle, ports: Ports, given: &[usize]) -> Result<Self, WordIvcError> {
+    /// Register explicit ports and hash ports. `given` lists the words a
+    /// caller supplies to [`Self::witness`], in order. Fixed words among the
+    /// declared inputs are supplied automatically. The remaining words must
+    /// be solvable from the rows, and a fixed word among them is a condition
+    /// on what the rows solve. The rows compute no hash, so every word of a
+    /// hash port is a given word; [`Self::fill_hashes`] writes the outputs.
+    pub fn new(
+        bundle: WordCircuitBundle,
+        ports: Ports,
+        hashes: &[HashPort],
+        given: &[usize],
+    ) -> Result<Self, WordIvcError> {
         bundle.validate().map_err(|_| StepError::Codec)?;
+        if hashes.iter().any(|h| h.input.iter().chain(&h.output).any(|i| !given.contains(i))) {
+            return Err(StepError::BadStatement("a hash port reads a word no caller gives").into());
+        }
         let supplied = || ports.fixed.iter().filter(|&&(i, _)| i < bundle.input_words);
         let fixed: Vec<u64> = supplied().map(|&(_, v)| v).collect();
         let mut inputs = given.to_vec();
@@ -59,11 +71,37 @@ impl StepProgram {
         let evaluator = CompiledWordWitness::compile(&bundle.and_system, &inputs)
             .map_err(WordIvcError::Witness)?;
         Ok(Self {
-            program: Program::from_bundle(bundle, ports, &[])?,
+            program: Program::from_bundle(bundle, ports, hashes)?,
             evaluator,
             given: given.to_vec(),
             fixed,
+            hashes: hashes.to_vec(),
         })
+    }
+
+    /// Write the image of each hash port into its output words among
+    /// `given`, the words of one application in the order
+    /// [`Self::witness`] takes them, so that a caller states the other words
+    /// and the step meets its ports. The image is the cycle's own
+    /// ([`HashPort::digest`]), which the registration checks.
+    pub fn fill_hashes(&self, given: &mut [u64]) -> Result<(), WordIvcError> {
+        if given.len() != self.given.len() {
+            return Err(WordIvcError::AdviceShape);
+        }
+        let Some(&top) = self.given.iter().max() else { return Ok(()) };
+        let mut lane = vec![0; top + 1];
+        for (&i, &v) in self.given.iter().zip(given.iter()) {
+            lane[i] = v;
+        }
+        for port in &self.hashes {
+            for (&o, v) in port.output.iter().zip(port.digest(&lane)) {
+                lane[o] = v;
+            }
+        }
+        for (&i, v) in self.given.iter().zip(given.iter_mut()) {
+            *v = lane[i];
+        }
+        Ok(())
     }
 
     /// `copies` applications in a single step, registered once over lanes
@@ -135,13 +173,16 @@ pub fn tab_steps(copies: usize) -> Result<StepProgram, WordIvcError> {
 /// compares the `tab_step.wprog` beside it with `tabStepWprg`.
 pub const TAB_STEP_PORTS: &[u8] = include_bytes!("../../artifacts/tab_step.ports");
 
-/// Decode the `WPRT` v2 bytes of `PanZk.Zkvm.CycleTab.encodePorts`: magic,
-/// version, the numbers of state-in, state-out, published and fixed words,
-/// the state-in, state-out and published indices, then each fixed word as an
-/// index and a little-endian `u64` value. Every word is a little-endian
-/// `u32`. A Step program has as many state-out words as state-in; a Join
-/// program has half as many (`PanZk.Bushel.Cell.joinPorts`).
-pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
+/// Decode the `WPRT` v3 bytes of `PanZk.Zkvm.CycleTab.encodePorts`: magic,
+/// version, the numbers of state-in, state-out, published and fixed words
+/// and of hash ports, the state-in, state-out and published indices, each
+/// fixed word as an index and a little-endian `u64` value, then each hash
+/// port as the numbers of its input and output words and their indices.
+/// Every word is a little-endian `u32`. A Step program has as many state-out
+/// words as state-in; a Join program has half as many
+/// (`PanZk.Bushel.Cell.joinPorts`). The hash ports of a kit class are
+/// `PanZk.Bushel.Kit.Class.hashPorts`.
+pub fn ports_from_lean(bytes: &[u8]) -> Result<(Ports, Vec<HashPort>), StepError> {
     if bytes.len() % 4 != 0 {
         return Err(StepError::Codec);
     }
@@ -149,11 +190,11 @@ pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     let mut next = || words.next().ok_or(StepError::Codec);
-    if next()? != u32::from_le_bytes(*b"WPRT") || next()? != 2 {
+    if next()? != u32::from_le_bytes(*b"WPRT") || next()? != 3 {
         return Err(StepError::Codec);
     }
-    let (state_in, state_out, public, fixed) =
-        (next()? as usize, next()? as usize, next()? as usize, next()? as usize);
+    let (state_in, state_out, public, fixed, hashes) =
+        (next()? as usize, next()? as usize, next()? as usize, next()? as usize, next()? as usize);
     let mut list = |n: usize| -> Result<Vec<usize>, StepError> {
         (0..n).map(|_| next().map(|w| w as usize)).collect()
     };
@@ -167,10 +208,18 @@ pub fn ports_from_lean(bytes: &[u8]) -> Result<Ports, StepError> {
             Ok((index, low | (next()? as u64) << 32))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let hashes = (0..hashes)
+        .map(|_| -> Result<HashPort, StepError> {
+            let (input, output) = (next()? as usize, next()? as usize);
+            let input = (0..input).map(|_| next().map(|w| w as usize)).collect::<Result<_, _>>()?;
+            let output = (0..output).map(|_| next().map(|w| w as usize)).collect::<Result<_, _>>()?;
+            Ok(HashPort { input, output })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if next().is_ok() {
         return Err(StepError::Codec);
     }
-    Ok(Ports { state_in, state_out, public, fixed })
+    Ok((Ports { state_in, state_out, public, fixed }, hashes))
 }
 
 /// The total tab escrow step `PanZk.Bushel.Examples.tabStepProg` as a cycle
@@ -191,21 +240,22 @@ pub fn tab_step() -> Result<StepProgram, WordIvcError> {
 }
 
 /// A compiled bushel operation as a cycle program: the `WPRG` bytes Lean
-/// compiled, registered under the `WPRT` ports Lean emitted for them
-/// (`PanZk.Bushel.Cell.ports`). A caller gives the state words and the
-/// argument words: the published words among the declared inputs.
-/// `PanZk.Bushel.Cell.sound`: every satisfying trace under these ports is
-/// one accepted run of the operation.
+/// compiled, registered under the `WPRT` ports and hash ports Lean emitted
+/// for them (`PanZk.Bushel.Cell.ports`, `PanZk.Bushel.Kit.Class.hashPorts`).
+/// A caller gives the state words and the argument words: the published
+/// words among the declared inputs. `PanZk.Bushel.Kit.Class.relation_step`:
+/// every trace that satisfies the circuit under these ports and hash ports
+/// is one step of the class whose call meets its hash ports.
 pub fn class_step(wprg: &[u8], ports: &[u8]) -> Result<StepProgram, WordIvcError> {
     let bundle = WordCircuitBundle::from_lean_wprg_bytes(wprg).map_err(|_| StepError::Codec)?;
-    let ports = ports_from_lean(ports)?;
+    let (ports, hashes) = ports_from_lean(ports)?;
     let given: Vec<usize> = ports
         .state_in
         .iter()
         .chain(ports.public.iter().filter(|&&i| i < bundle.input_words))
         .copied()
         .collect();
-    StepProgram::new(bundle, ports, &given)
+    StepProgram::new(bundle, ports, &hashes, &given)
 }
 
 #[cfg(test)]

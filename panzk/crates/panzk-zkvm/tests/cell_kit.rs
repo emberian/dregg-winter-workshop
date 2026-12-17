@@ -1,6 +1,7 @@
 //! Classes of the Lean class kit as cells (`lean/PanZk/Bushel/ClassCell.lean`):
-//! the voice (`Voice.lean`: one statement per sequence number) and the
-//! capability (`Cap.lean`: mint, derive, exercise, revoke, drop).
+//! the voice (`Voice.lean`: one statement per sequence number), the
+//! capability (`Cap.lean`: mint, derive, exercise, revoke, drop) and the
+//! escrow (`Escrow.lean`), whose PayWord chain id is its hash port's image.
 //!
 //! The classes are the bytes `panzk-class-emit` writes (`scripts/emit-all`,
 //! job `panzk/class-steps`): `artifacts/<name>_step.wprog` and `.ports`.
@@ -10,7 +11,7 @@
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cell_kit -- --nocapture
 //! ```
-use panzk_zkvm::bushel_host::{AuthCtx, AuthGrant, Target};
+use panzk_zkvm::bushel_host::{AuthCtx, AuthGrant, TAB_CHAIN_DOMAIN, Target, bushel_tab_chain_id};
 use panzk_zkvm::cell::{Cell, CellError, Class, Turn};
 
 /// Words of a call's verified context and sequence number, before its
@@ -338,7 +339,7 @@ fn an_escrow_turn_costs() {
         let turn = cell.turn(&escrow, &ctx, tag, seq, 0, &ops, &signed).unwrap();
         // The escrow's results are the asset and amount moved, the refusal
         // code and the count (`Escrow.Result.results`).
-        assert_eq!(turn.public[CONTEXT + 22 + HEADER + 2], 0, "escrow call {i} is accepted");
+        assert_eq!(escrow_why(&turn), 0, "escrow call {i} is accepted");
         let t = Instant::now();
         cell.attest(&escrow, [i as u8 + 20; 32]).unwrap();
         let prove = t.elapsed();
@@ -353,6 +354,77 @@ fn an_escrow_turn_costs() {
             receipt.len(),
         );
     }
+}
+
+/// Operand words of an escrow call: twenty-two, then the four digest words of
+/// its hash port (`Escrow.Call.digest`), which [`Cell::turn`] computes.
+const ESCROW_OPERANDS: usize = 26;
+
+/// The refusal code of an escrow turn: its third result word, after the
+/// asset and amount moved (`Escrow.Result.results`).
+fn escrow_why(turn: &Turn) -> u64 {
+    turn.public[CONTEXT + ESCROW_OPERANDS + HEADER + 2]
+}
+
+/// The four little-endian words of 32 bytes.
+fn words32(bytes: &[u8; 32]) -> [u64; 4] {
+    core::array::from_fn(|k| u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().unwrap()))
+}
+
+/// The escrow's PayWord chain id is its class's: an escrow named after its
+/// Authmesh object is opened; a pin stating the chain id of another cell is
+/// refused (`anchorMismatch`, 21) and leaves the state as it was; a pin
+/// stating `bushel_tab_chain_id` of the cell is accepted, the digest words
+/// the turn publishes are that chain id (`Escrow.Pinned`), and the cell is
+/// pinned to it (`EscrowCell.accepted_pin`). The three turns are proved
+/// under the registration with the hash port and the receipt is decided.
+#[test]
+fn an_escrow_pins_the_chain_id_its_class_computes() {
+    const PAYER: u64 = 7;
+    const PAYEE: u64 = 8;
+    const BUSHEL: u64 = 27;
+    const CELL: Target = Target::index(BUSHEL, 1);
+    let escrow = class("escrow");
+    let mut cell = Cell::open(&escrow, CELL, [9; 32]).unwrap();
+    let payer = own(PAYER, CELL);
+    let signed = [7u8; 50];
+
+    // open: asset, budget, grace, expiry, payer, payee, controller, domain,
+    // then the cell's own object: its bushel word and its name.
+    let mut open = vec![5, 1000, 10, 100, PAYER, PAYEE, 9, 1, 2, 3, 4, 5, 6, 7, BUSHEL];
+    open.extend(CELL.instance.words());
+    let opened = cell.turn(&escrow, &payer, 3, 0, 0, &open, &signed).unwrap();
+    assert_eq!(escrow_why(&opened), 0);
+
+    // pin id chain root max fee step payer payee allowance domain.
+    let (payword_id, allowance_id) = ([0x42u8; 32], [0xA1u8; 32]);
+    let pin = |chain: [u8; 32]| {
+        let mut p = Vec::with_capacity(22);
+        p.extend(words32(&payword_id));
+        p.extend(words32(&chain));
+        p.extend([3, 0, 0, 0, 10, 5, 4, PAYER, PAYEE]);
+        p.extend(words32(&allowance_id));
+        p.push(TAB_CHAIN_DOMAIN);
+        p
+    };
+    let chain = bushel_tab_chain_id(BUSHEL, 1, &payword_id, &allowance_id, PAYER, PAYEE);
+    let elsewhere = bushel_tab_chain_id(BUSHEL, 2, &payword_id, &allowance_id, PAYER, PAYEE);
+    assert_ne!(chain, elsewhere);
+
+    let refused = cell.turn(&escrow, &payer, 9, 1, 0, &pin(elsewhere), &signed).unwrap();
+    assert_eq!((escrow_why(&refused), refused.after.clone()), (21, opened.after.clone()));
+
+    let pinned = cell.turn(&escrow, &payer, 9, 1, 0, &pin(chain), &signed).unwrap();
+    assert_eq!(escrow_why(&pinned), 0);
+    // The digest words the turn published, and the chain the cell holds
+    // (state words 35 .. 38), are the chain id.
+    assert_eq!(pinned.public[CONTEXT + 22..CONTEXT + ESCROW_OPERANDS], words32(&chain));
+    assert_eq!(pinned.after[35..39], words32(&chain));
+
+    cell.attest(&escrow, [12; 32]).unwrap();
+    let (tip, receipt) = cell.proved();
+    assert_eq!(tip.blocks, 3);
+    escrow.verify(tip, receipt).unwrap();
 }
 
 /// A derived capability is exercised after a Join of its parent's receipt

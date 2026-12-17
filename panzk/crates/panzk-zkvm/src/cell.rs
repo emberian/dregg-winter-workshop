@@ -203,6 +203,19 @@ impl Class {
         Ok((tip, turns))
     }
 
+    /// Write the outputs of the class's hash ports into the words `args` of a
+    /// call on `state` (`PanZk.Bushel.Kit.Class.hashes`): the program cannot
+    /// compute them, and the registration checks them on every step.
+    fn ported(&self, state: &[u64], args: &mut [u64]) -> Result<(), CellError> {
+        if args.len() != self.args {
+            return Err(CellError::Shape);
+        }
+        let mut given: Vec<u64> = state.iter().chain(args.iter()).copied().collect();
+        self.step.fill_hashes(&mut given).map_err(CellError::Program)?;
+        args.copy_from_slice(&given[state.len()..]);
+        Ok(())
+    }
+
     /// One application of the program: the next statement, what the call
     /// published, and the witness a proof of it needs.
     fn apply(&self, tip: &Tip, args: &[u64]) -> Result<(Tip, Turn, Vec<u64>), CellError> {
@@ -322,6 +335,7 @@ impl Cell {
             ctx.slice_end(),
             ctx.verified_era(),
         ]);
+        class.ported(&self.live.state, &mut args)?;
         let (next, turn, _) = class.apply(&self.live, &args)?;
         self.live = next;
         self.pending.push(args);
@@ -336,8 +350,11 @@ impl Cell {
     /// slice, the verified era, `seq`, the second signer `co` (zero for
     /// none), then the operands, zero filled. The turn also publishes
     /// `signed` as seven words no program reads, so a receiver that holds
-    /// the turns finds the signed call of each. A call the class refuses is
-    /// a step too, and its [`Turn`] carries the reason.
+    /// the turns finds the signed call of each. The output words of the
+    /// class's hash ports are computed here from the call's other words and
+    /// the cell's state, whatever the operands put there (the escrow's
+    /// digest words, `PanZk.Bushel.Escrow.Call.digest`). A call the class
+    /// refuses is a step too, and its [`Turn`] carries the reason.
     #[allow(clippy::too_many_arguments)]
     pub fn turn(
         &mut self,
@@ -372,6 +389,7 @@ impl Cell {
         args.extend_from_slice(operands);
         args.resize(CONTEXT + room, 0);
         args.extend(digest50_to_words(signed));
+        class.ported(&self.live.state, &mut args)?;
         let (next, turn, _) = class.apply(&self.live, &args)?;
         self.live = next;
         self.pending.push(args);
