@@ -87,7 +87,9 @@ fn register_four(first: Book) -> Cycle {
 /// verifier Joins of the same four Steps, as a left comb, state: the same
 /// book, the same digest and the same size. A receiver that holds the two
 /// descriptors and the first book accepts both, and a Step takes the
-/// four-child receipt as its child.
+/// four-child receipt as its child. The fourth key also joins four held
+/// nodes of the four kinds (a node of four, a leaf, a Step and a verifier
+/// Join) into one receipt of the sizes' sum plus three.
 ///
 /// The fourth key's tape is past the 4,096 permutation calls that sixteen
 /// binary powers of the transcript coordinate index, so the fresh claims
@@ -182,6 +184,35 @@ fn four_held_payment_nodes_join_under_one_opening() {
     let digest_e = tree.program().digest(digest, &ops_e, &book_e).unwrap();
     let stepped = tree.advance(count(7), &shared, &witness(book, ops_e), [60; 32]).unwrap();
 
+    // (d) Four held nodes of the four kinds under the fourth key: a node of
+    // four Steps (kind 3), a leaf (kind 0), a Step (kind 1) and a verifier
+    // Join of two closed Steps (kind 2).
+    let mut steps = vec![];
+    for i in 0..4 {
+        let seed = [70 + i as u8; 32];
+        steps.push(tree.advance_held(zero, &leaf, &witness(FIRST, shard[i]), seed).unwrap());
+    }
+    let node = tree.join_shared_held(steps, &comb_trace, [74; 32]).unwrap();
+    assert_eq!((node.count(), node.kind()), (count(7), 3));
+    let leaf_node = tree.leaf_held([75; 32]).unwrap();
+    let step_node = tree.advance_held(zero, &leaf, &witness(FIRST, shard[2]), [76; 32]).unwrap();
+    let pair = merge(books[0], books[1]);
+    let join_node = tree
+        .join_held((one, &closed[0]), (one, &closed[1]), &merge_trace(books[0], books[1]), [77; 32])
+        .unwrap();
+    assert_eq!((join_node.count(), join_node.kind()), (count(3), 2));
+    let pair_digest = join_program.join_digest(digests[0], digests[1], &[], &pair).unwrap();
+    let mut mixed_trace = vec![];
+    let (mut mixed_book, mut mixed_digest) = (book, digest);
+    for (next, next_digest) in [(FIRST, first), (books[2], digests[2]), (pair, pair_digest)] {
+        mixed_trace.extend(merge_trace(mixed_book, next));
+        mixed_book = merge(mixed_book, next);
+        mixed_digest = join_program.join_digest(mixed_digest, next_digest, &[], &mixed_book).unwrap();
+    }
+    let mixed = tree
+        .join_shared(vec![node, leaf_node, step_node, join_node], &mixed_trace, [78; 32])
+        .unwrap();
+
     let keys = (
         tree.key_digests(),
         tree.join_key_digest().unwrap(),
@@ -213,6 +244,10 @@ fn four_held_payment_nodes_join_under_one_opening() {
     let accepted = receiver.verify(count(8), &stepped).unwrap();
     assert_eq!((accepted.state, accepted.digest), (book_e.to_vec(), digest_e));
     assert_eq!(accepted.public, ops_e);
+    // The node of four kinds: sizes 7, 0, 1 and 3, and three applications.
+    let accepted = receiver.verify(count(14), &mixed).unwrap();
+    assert_eq!((accepted.state, accepted.digest), (mixed_book.to_vec(), mixed_digest));
+    assert!(receiver.verify(count(13), &mixed).is_err());
     // Another size, and another first state word.
     assert!(receiver.verify(count(6), &shared).is_err());
     let mut changed = shared.clone();
@@ -227,7 +262,12 @@ fn four_held_payment_nodes_join_under_one_opening() {
         "four children, three verifier Joins: children closed in {close:?}, joined in {joins:?}; {} B; verified in {verify_joined:?}",
         joined.len()
     );
-    eprintln!("four children: step over the shared receipt {} B; total {:?}", stepped.len(), started.elapsed());
+    eprintln!(
+        "four children: step over the shared receipt {} B; node of four kinds {} B; total {:?}",
+        stepped.len(),
+        mixed.len(),
+        started.elapsed()
+    );
 }
 
 #[test]
