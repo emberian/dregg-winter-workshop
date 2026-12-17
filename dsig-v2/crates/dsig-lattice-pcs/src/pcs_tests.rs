@@ -13,12 +13,12 @@ use crate::commit::{
 };
 use crate::fold_rel::BridgeMaskClaim;
 use crate::outer_lab::{TCommitMsg, pack_l2_witness, unpack_l2_witness};
-use crate::params::{AkitaParams, BRIDGE_MASK_MAX, ColumnKind};
+use crate::params::{OuterLab71Params, BRIDGE_MASK_MAX, ColumnKind};
 use crate::prover::{prove_open, prove_open_linear, prove_open_linear_with_mask};
 use crate::ring71::{CHAL71_MAX_TRIALS, DEG71, Ring71Coeff, fp_from_signed};
 use crate::jl::{TailError, ceil_sqrt};
 use crate::verifier::{
-    AkitaVerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
+    OuterLab71VerifyError, verify_open, verify_open_linear, verify_open_linear_with_mask,
 };
 
 fn random_point(rng: &mut SplitMix64, n: usize) -> Vec<Ext5> {
@@ -27,7 +27,7 @@ fn random_point(rng: &mut SplitMix64, n: usize) -> Vec<Ext5> {
 
 #[test]
 fn sparse_one_hot_matches_packed_bits_and_opens() {
-    let params = AkitaParams::setup(14, [7u8; 32]).unwrap();
+    let params = OuterLab71Params::setup(14, [7u8; 32]).unwrap();
     let ones = [3usize, 1024, 8191, 15_999];
     let mut packed = vec![0u64; params.shape.num_rings()];
     for &idx in &ones {
@@ -43,19 +43,19 @@ fn sparse_one_hot_matches_packed_bits_and_opens() {
 
     let mut rng = SplitMix64::new(99);
     let point = random_point(&mut rng, 14);
-    let (v_claim, proof) = prove_open(&params, &st_sparse, &point, &mut Transcript::new(b"akita-test")).unwrap();
+    let (v_claim, proof) = prove_open(&params, &st_sparse, &point, &mut Transcript::new(b"outerlab-test")).unwrap();
     assert_eq!(proof.weight, Some(ones.len() as u128));
-    verify_open(&params, &st_sparse.root, &point, v_claim, ColumnKind::Bit, Some(4), &proof, &mut Transcript::new(b"akita-test"))
+    verify_open(&params, &st_sparse.root, &point, v_claim, ColumnKind::Bit, Some(4), &proof, &mut Transcript::new(b"outerlab-test"))
         .unwrap();
     assert_eq!(
-        verify_open(&params, &st_sparse.root, &point, v_claim, ColumnKind::Bit, Some(3), &proof, &mut Transcript::new(b"akita-test")),
-        Err(AkitaVerifyError::WeightBoundExceeded)
+        verify_open(&params, &st_sparse.root, &point, v_claim, ColumnKind::Bit, Some(3), &proof, &mut Transcript::new(b"outerlab-test")),
+        Err(OuterLab71VerifyError::WeightBoundExceeded)
     );
 }
 
 #[test]
 fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
-    let params = AkitaParams::setup(13, [21u8; 32]).unwrap();
+    let params = OuterLab71Params::setup(13, [21u8; 32]).unwrap();
     let mut rng = SplitMix64::new(1234);
     let evals: Vec<Fp> = (0..params.shape.num_scalars()).map(|_| rng.fp()).collect();
     let st_simd = commit_fp_int16(&params, &evals, [33u8; 32]);
@@ -65,22 +65,22 @@ fn general_fp61_simd_commit_matches_ntt_bit_for_bit_and_opens() {
     assert_eq!(st_simd.root, st_ntt.root);
 
     let point = random_point(&mut rng, 13);
-    let (v_claim, proof) = prove_open(&params, &st_simd, &point, &mut Transcript::new(b"akita-fp")).unwrap();
-    verify_open(&params, &st_simd.root, &point, v_claim, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"akita-fp"))
+    let (v_claim, proof) = prove_open(&params, &st_simd, &point, &mut Transcript::new(b"outerlab-fp")).unwrap();
+    verify_open(&params, &st_simd.root, &point, v_claim, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"outerlab-fp"))
         .unwrap();
     assert_eq!(
-        verify_open(&params, &st_simd.root, &point, v_claim + Ext5::ONE, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"akita-fp")),
-        Err(AkitaVerifyError::SumcheckFinalMismatch)
+        verify_open(&params, &st_simd.root, &point, v_claim + Ext5::ONE, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"outerlab-fp")),
+        Err(OuterLab71VerifyError::SumcheckFinalMismatch)
     );
     assert_eq!(
-        verify_open(&params, &st_simd.root, &point, v_claim, ColumnKind::GeneralFp, Some(1), &proof, &mut Transcript::new(b"akita-fp")),
-        Err(AkitaVerifyError::WeightClaimUnsupported)
+        verify_open(&params, &st_simd.root, &point, v_claim, ColumnKind::GeneralFp, Some(1), &proof, &mut Transcript::new(b"outerlab-fp")),
+        Err(OuterLab71VerifyError::WeightClaimUnsupported)
     );
 }
 
 #[test]
 fn regression_expected_kind_and_parameters_are_bound() {
-    let params = AkitaParams::setup(13, [55u8; 32]).unwrap();
+    let params = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2026);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
@@ -90,7 +90,7 @@ fn regression_expected_kind_and_parameters_are_bound() {
 
     assert_eq!(
         verify_open(&params, &st.root, &point, v_claim, ColumnKind::GeneralFp, None, &proof, &mut Transcript::new(b"bind")),
-        Err(AkitaVerifyError::KindMismatch)
+        Err(OuterLab71VerifyError::KindMismatch)
     );
     let mut relabelled = proof.clone();
     relabelled.kind = ColumnKind::Ternary;
@@ -100,7 +100,7 @@ fn regression_expected_kind_and_parameters_are_bound() {
         verify_open(&params, &st.root, &point, v_claim, ColumnKind::Ternary, None, &relabelled, &mut Transcript::new(b"bind"))
             .is_err()
     );
-    let mut other = AkitaParams::setup(13, [55u8; 32]).unwrap();
+    let mut other = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
     other.crs_seed[0] ^= 1;
     assert!(
         verify_open(&other, &st.root, &point, v_claim, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"bind")).is_err()
@@ -109,41 +109,41 @@ fn regression_expected_kind_and_parameters_are_bound() {
 
 #[test]
 fn adversarial_mutations_all_rejected() {
-    let params = AkitaParams::setup(13, [55u8; 32]).unwrap();
+    let params = OuterLab71Params::setup(13, [55u8; 32]).unwrap();
     let mut rng = SplitMix64::new(2027);
     let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &packed, [66u8; 32]);
     let point = random_point(&mut rng, 13);
     let (v_claim, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"adv")).unwrap();
-    let run = |pf: &crate::prover::AkitaProof, v: Ext5| {
+    let run = |pf: &crate::prover::OuterLab71Proof, v: Ext5| {
         verify_open(&params, &st.root, &point, v, ColumnKind::Bit, None, pf, &mut Transcript::new(b"adv"))
     };
     run(&proof, v_claim).unwrap();
 
-    assert_eq!(run(&proof, v_claim + Ext5::ONE), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    assert_eq!(run(&proof, v_claim + Ext5::ONE), Err(OuterLab71VerifyError::SumcheckFinalMismatch));
 
     let mut bad_weight = proof.clone();
     bad_weight.weight = Some(proof.weight.unwrap() - 1);
-    assert_eq!(run(&bad_weight, v_claim), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    assert_eq!(run(&bad_weight, v_claim), Err(OuterLab71VerifyError::SumcheckFinalMismatch));
 
     let mut bad_final = proof.clone();
     bad_final.sumcheck_final += Ext5::ONE;
-    assert_eq!(run(&bad_final, v_claim), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    assert_eq!(run(&bad_final, v_claim), Err(OuterLab71VerifyError::SumcheckFinalMismatch));
 
     let mut bad_row = proof.clone();
     bad_row.row_evals[0] += Ext5::ONE;
-    assert_eq!(run(&bad_row, v_claim), Err(AkitaVerifyError::RowEvalMismatch));
+    assert_eq!(run(&bad_row, v_claim), Err(OuterLab71VerifyError::RowEvalMismatch));
 
     let mut bad_uv = proof.clone();
     bad_uv.u_v[0] = bad_uv.u_v[0].add(&Ring71Coeff::one());
-    assert!(matches!(run(&bad_uv, v_claim), Err(AkitaVerifyError::Tail(_))));
+    assert!(matches!(run(&bad_uv, v_claim), Err(OuterLab71VerifyError::Tail(_))));
 
     let mut bad_t = proof.clone();
     match &mut bad_t.outer_lab.rounds[0].t_msg {
         TCommitMsg::Outer(c) => c[0] = c[0].add(&Ring71Coeff::one()),
         TCommitMsg::Direct(cs) => cs[0][0] = cs[0][0].add(&Ring71Coeff::one()),
     }
-    assert!(matches!(run(&bad_t, v_claim), Err(AkitaVerifyError::Tail(_))));
+    assert!(matches!(run(&bad_t, v_claim), Err(OuterLab71VerifyError::Tail(_))));
 
     // Final witness over l_2 bound: rejected cleanly with FinalL2Bound.
     let (plan, _) = params.lab_for(ColumnKind::Bit);
@@ -152,27 +152,27 @@ fn adversarial_mutations_all_rejected() {
     z[0] = ceil_sqrt(last.out_bound_sq) as i64 + 1;
     let mut bad_norm = proof.clone();
     bad_norm.outer_lab.final_witness = pack_l2_witness(&z).unwrap();
-    assert_eq!(run(&bad_norm, v_claim), Err(AkitaVerifyError::Tail(TailError::FinalL2Bound)));
+    assert_eq!(run(&bad_norm, v_claim), Err(OuterLab71VerifyError::Tail(TailError::FinalL2Bound)));
 
     // Truncated final witness: rejected as Shape.
     let mut short = proof.clone();
     short.outer_lab.final_witness.pop();
-    assert_eq!(run(&short, v_claim), Err(AkitaVerifyError::Tail(TailError::Shape)));
+    assert_eq!(run(&short, v_claim), Err(OuterLab71VerifyError::Tail(TailError::Shape)));
 
     // Out-of-range or tampered `[HKKTW26]` challenge nonces: rejected cleanly.
     let mut oob_row_nonce = proof.clone();
     oob_row_nonce.row_fold_nonce = CHAL71_MAX_TRIALS;
-    assert_eq!(run(&oob_row_nonce, v_claim), Err(AkitaVerifyError::Shape));
+    assert_eq!(run(&oob_row_nonce, v_claim), Err(OuterLab71VerifyError::Shape));
     let mut bad_row_nonce = proof.clone();
     bad_row_nonce.row_fold_nonce ^= 1;
-    assert!(matches!(run(&bad_row_nonce, v_claim), Err(AkitaVerifyError::Tail(_))));
+    assert!(matches!(run(&bad_row_nonce, v_claim), Err(OuterLab71VerifyError::Tail(_))));
 
     let mut oob_fold_nonce = proof.clone();
     oob_fold_nonce.outer_lab.rounds[0].fold_nonce = CHAL71_MAX_TRIALS;
-    assert_eq!(run(&oob_fold_nonce, v_claim), Err(AkitaVerifyError::Tail(TailError::Shape)));
+    assert_eq!(run(&oob_fold_nonce, v_claim), Err(OuterLab71VerifyError::Tail(TailError::Shape)));
     let mut bad_fold_nonce = proof.clone();
     bad_fold_nonce.outer_lab.rounds[0].fold_nonce ^= 1;
-    assert!(matches!(run(&bad_fold_nonce, v_claim), Err(AkitaVerifyError::Tail(_))));
+    assert!(matches!(run(&bad_fold_nonce, v_claim), Err(OuterLab71VerifyError::Tail(_))));
 
     // Non-boolean `{0, 1, -1}` witness: weight 1, yet `(-1)(-1 - 1) = +2 != 0` violates `b(b - 1) = 0`.
     let (m_rows, n_col) = (params.shape.m_rows, params.shape.n_col);
@@ -185,7 +185,7 @@ fn adversarial_mutations_all_rejected() {
     assert_eq!(proof_nb.weight, Some(1));
     assert_eq!(
         verify_open(&params, &st_nb.root, &point, v_nb, ColumnKind::Bit, None, &proof_nb, &mut Transcript::new(b"adv-nb")),
-        Err(AkitaVerifyError::SumcheckFinalMismatch)
+        Err(OuterLab71VerifyError::SumcheckFinalMismatch)
     );
 
     // Non-boolean integer `w(0) = 2` witness: small norm `||w||_2^2 = 4 < Q_0`, `2(2 - 1) = 2 != 0`.
@@ -197,18 +197,18 @@ fn adversarial_mutations_all_rejected() {
     let (v_two, proof_two) = prove_open(&params, &st_two, &point, &mut Transcript::new(b"adv-two")).unwrap();
     assert_eq!(
         verify_open(&params, &st_two.root, &point, v_two, ColumnKind::Bit, None, &proof_two, &mut Transcript::new(b"adv-two")),
-        Err(AkitaVerifyError::SumcheckFinalMismatch)
+        Err(OuterLab71VerifyError::SumcheckFinalMismatch)
     );
 
     // Tampered FastBool projection output `y[0] += 1`: rejected cleanly with SumcheckFinalMismatch.
     let mut bad_fb = proof.clone();
     bad_fb.fastbool_proj.as_mut().unwrap().y[0] = bad_fb.fastbool_proj.as_ref().unwrap().y[0].wrapping_add(1);
-    assert_eq!(run(&bad_fb, v_claim), Err(AkitaVerifyError::SumcheckFinalMismatch));
+    assert_eq!(run(&bad_fb, v_claim), Err(OuterLab71VerifyError::SumcheckFinalMismatch));
 
     // Tampered FastBool projection exceeding cap_sq: rejected cleanly with FastBoolNormBound.
     let mut bad_fb_norm = proof.clone();
     bad_fb_norm.fastbool_proj.as_mut().unwrap().y[0] = i32::MAX;
-    assert_eq!(run(&bad_fb_norm, v_claim), Err(AkitaVerifyError::FastBoolNormBound));
+    assert_eq!(run(&bad_fb_norm, v_claim), Err(OuterLab71VerifyError::FastBoolNormBound));
 
     // High-norm Remark 3.8 wraparound witness `[-(P-1)/2, -(P-1)/2, -(P-1)/2, (P-1)/2, 0, ...]`:
     // satisfies `sum w(w - 1) == 0 (mod P)` yet is rejected by BOTH the FastBool 5-layer ternary
@@ -238,26 +238,26 @@ fn two_point_weights(p0: &[Ext5], p1: &[Ext5], c: Ext5) -> Vec<Ext5> {
 #[test]
 fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
     let nv = 13;
-    let params = AkitaParams::setup_norm1(nv, [5u8; 32]).unwrap();
+    let params = OuterLab71Params::setup_norm1(nv, [5u8; 32]).unwrap();
     let mut rng = SplitMix64::new(808);
     let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st = commit_bits_packed(&params, &words, [6u8; 32]);
     let (p0, p1, c) = (random_point(&mut rng, nv), random_point(&mut rng, nv), rng.ext5());
     let weights = two_point_weights(&p0, &p1, c);
 
-    let (v, proof) = prove_open_linear(&params, &st, &weights[..], &mut Transcript::new(b"akita-lin")).unwrap();
+    let (v, proof) = prove_open_linear(&params, &st, &weights[..], &mut Transcript::new(b"outerlab-lin")).unwrap();
     let direct = dsig_field::poly::mle_eval_base(&st.evals, &p0) + c * dsig_field::poly::mle_eval_base(&st.evals, &p1);
     assert_eq!(v, direct);
-    verify_open_linear(&params, &st.root, &weights[..], v, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"akita-lin"))
+    verify_open_linear(&params, &st.root, &weights[..], v, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"outerlab-lin"))
         .unwrap();
     assert_eq!(
-        verify_open_linear(&params, &st.root, &weights[..], v + Ext5::ONE, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"akita-lin")),
-        Err(AkitaVerifyError::SumcheckFinalMismatch)
+        verify_open_linear(&params, &st.root, &weights[..], v + Ext5::ONE, ColumnKind::Bit, None, &proof, &mut Transcript::new(b"outerlab-lin")),
+        Err(OuterLab71VerifyError::SumcheckFinalMismatch)
     );
 
     // Blinded bridge mask committed inside root + checked in round 0 merged traces!
     let mask_counts = 640usize;
-    let mparams = AkitaParams::setup_norm1_with_mask(nv, mask_counts, [9u8; 32]).unwrap();
+    let mparams = OuterLab71Params::setup_norm1_with_mask(nv, mask_counts, [9u8; 32]).unwrap();
     let masks: Vec<i64> = (0..mask_counts)
         .map(|_| (rng.next_u64() % (2 * BRIDGE_MASK_MAX as u64 + 1)) as i64 - BRIDGE_MASK_MAX)
         .collect();
@@ -273,21 +273,21 @@ fn linear_form_opening_and_blinded_mask_claim_and_falsifiers() {
         .map(|(&m, &ep)| ep.mul_base(fp_from_signed(m)))
         .sum();
     let mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval };
-    let (mv, mproof) = prove_open_linear_with_mask(&mparams, mst, &weights[..], Some(mc), &mut Transcript::new(b"akita-mask")).unwrap();
-    verify_open_linear_with_mask(&mparams, &mroot, &weights[..], mv, ColumnKind::Bit, None, Some(mc), &mproof, &mut Transcript::new(b"akita-mask"))
+    let (mv, mproof) = prove_open_linear_with_mask(&mparams, mst, &weights[..], Some(mc), &mut Transcript::new(b"outerlab-mask")).unwrap();
+    verify_open_linear_with_mask(&mparams, &mroot, &weights[..], mv, ColumnKind::Bit, None, Some(mc), &mproof, &mut Transcript::new(b"outerlab-mask"))
         .unwrap();
 
     let bad_mc = BridgeMaskClaim { eta_powers: &eta_powers, mask_eval: mask_eval + Ext5::ONE };
     assert!(verify_open_linear_with_mask(
         &mparams, &mroot, &weights[..], mv, ColumnKind::Bit, None, Some(bad_mc),
-        &mproof, &mut Transcript::new(b"akita-mask"),
+        &mproof, &mut Transcript::new(b"outerlab-mask"),
     ).is_err());
 }
 
 #[test]
 fn proof_size_report() {
     for nv in [13usize, 16] {
-        let params = AkitaParams::setup_norm1(nv, [3u8; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1(nv, [3u8; 32]).unwrap();
         let mut rng = SplitMix64::new(nv as u64);
         let packed: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
         let st = commit_bits_packed(&params, &packed, [4u8; 32]);
@@ -317,7 +317,7 @@ impl crate::prover::LinearForm for PointEqForm {
     }
 
     fn absorb<T: dsig_field::WordChannel>(&self, tr: &mut T) {
-        tr.absorb_field(b"akita71/test-eq-point", &self.point);
+        tr.absorb_field(b"outerlab71/test-eq-point", &self.point);
     }
 
     fn weights(&self) -> Vec<Ext5> {
@@ -362,7 +362,7 @@ fn adversarial_completeness_torture() {
 
     for nv in [12usize, 13, 16, 18] {
         // 1. Norm-1 (`Bit` and `Ternary`)
-        let norm1_params = AkitaParams::setup_norm1(nv, [0x41u8; 32]).unwrap();
+        let norm1_params = OuterLab71Params::setup_norm1(nv, [0x41u8; 32]).unwrap();
         let num_rings = norm1_params.shape.num_rings();
         let n_col = norm1_params.shape.n_col;
 
@@ -410,7 +410,7 @@ fn adversarial_completeness_torture() {
                     .expect("honest bit proof must verify");
                 if seed_idx == 0 {
                     let wire = pf.to_bytes();
-                    let decoded = crate::prover::AkitaProof::from_bytes(&norm1_params, ColumnKind::Bit, &wire)
+                    let decoded = crate::prover::OuterLab71Proof::from_bytes(&norm1_params, ColumnKind::Bit, &wire)
                         .expect("canonical wire roundtrip");
                     assert_eq!(decoded, pf);
                 }
@@ -481,7 +481,7 @@ fn adversarial_completeness_torture() {
                     .expect("honest ternary proof must verify");
                 if seed_idx == 0 {
                     let wire = pf.to_bytes();
-                    let decoded = crate::prover::AkitaProof::from_bytes(&norm1_params, ColumnKind::Ternary, &wire)
+                    let decoded = crate::prover::OuterLab71Proof::from_bytes(&norm1_params, ColumnKind::Ternary, &wire)
                         .expect("canonical wire roundtrip");
                     assert_eq!(decoded, pf);
                 }
@@ -506,7 +506,7 @@ fn adversarial_completeness_torture() {
 
         // 3. Blinded bridge mask (`with_mask`, `mask_counts = 1280`)
         let mask_counts = 1280usize;
-        let mask_params = AkitaParams::setup_norm1_with_mask(nv, mask_counts, [0x44u8; 32]).unwrap();
+        let mask_params = OuterLab71Params::setup_norm1_with_mask(nv, mask_counts, [0x44u8; 32]).unwrap();
         let m_rings = mask_params.shape.num_rings();
         let m_ncol = mask_params.shape.n_col;
         let masks_sqwave: Vec<i64> = (0..mask_counts)
@@ -579,7 +579,7 @@ fn adversarial_completeness_torture() {
         }
 
         // 4. GeneralFp (saturated balanced limbs & correlated square-wave concentrators)
-        let fp_params = AkitaParams::setup(nv, [0x46u8; 32]).unwrap();
+        let fp_params = OuterLab71Params::setup(nv, [0x46u8; 32]).unwrap();
         let n_scalars = fp_params.shape.num_scalars();
         let fp_row_scalars = fp_params.shape.n_col * LEAF_SCALARS_PER_RING;
 
@@ -615,7 +615,7 @@ fn adversarial_completeness_torture() {
                     .expect("honest GeneralFp proof must verify");
                 if seed_idx == 0 {
                     let wire = pf.to_bytes();
-                    let decoded = crate::prover::AkitaProof::from_bytes(&fp_params, ColumnKind::GeneralFp, &wire)
+                    let decoded = crate::prover::OuterLab71Proof::from_bytes(&fp_params, ColumnKind::GeneralFp, &wire)
                         .expect("canonical wire roundtrip");
                     assert_eq!(decoded, pf);
                 }
@@ -667,7 +667,7 @@ fn adversarial_completeness_torture_standard128() {
     let mut overall_max_final = 0.0f64;
 
     for nv in [12usize, 16] {
-        let params = AkitaParams::setup_norm1_for_tier(nv, SecurityTier::Standard128, [0x61u8; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1_for_tier(nv, SecurityTier::Standard128, [0x61u8; 32]).unwrap();
         assert_eq!(params.shape.tier, SecurityTier::Standard128);
         assert!(root_hermite_delta0_ring71(params.shape.beta_b_sq, params.shape.kappa_0) <= 1.003409);
         assert!(root_hermite_delta0_ring71(params.shape.beta_a_sq, params.shape.kappa_1) <= 1.003409);
@@ -706,7 +706,7 @@ fn adversarial_completeness_torture_standard128() {
                     .expect("honest Standard128 bit proof must verify");
                 if seed_idx == 0 {
                     let wire = pf.to_bytes();
-                    let decoded = crate::prover::AkitaProof::from_bytes(&params, ColumnKind::Bit, &wire)
+                    let decoded = crate::prover::OuterLab71Proof::from_bytes(&params, ColumnKind::Bit, &wire)
                         .expect("Standard128 canonical wire roundtrip");
                     assert_eq!(decoded, pf);
                 }

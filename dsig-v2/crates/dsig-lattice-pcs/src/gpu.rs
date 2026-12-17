@@ -1,35 +1,35 @@
 //! Optional Vulkan GPU backend for `dsig-lattice-pcs` (`--features vulkan`).
 //!
-//! Caches the `Ring71` Akita tier-1 Ajtai CRS (`A_ntt`) in VRAM via [`GpuAkitaCrs`] and runs
+//! Caches the `Ring71` OuterLab71 tier-1 Ajtai CRS (`A_ntt`) in VRAM via [`GpuOuterLabCrs`] and runs
 //! balanced base-`2^11` decomposition, 144-slot CRT NTT, and dynamic-rank Ajtai accumulation on
-//! the GPU via `dsig-vulkan`, returning a standard [`AkitaProverState`] bit-identical to
+//! the GPU via `dsig-vulkan`, returning a standard [`OuterLab71ProverState`] bit-identical to
 //! [`crate::commit::commit_fp`].
 
 use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_vulkan::ring::GpuCrs;
 
-use crate::commit::{AkitaProverState, commit_fp_with_tier1};
-use crate::params::{AkitaParams, GENERAL_LIMBS};
+use crate::commit::{OuterLab71ProverState, commit_fp_with_tier1};
+use crate::params::{OuterLab71Params, GENERAL_LIMBS};
 use crate::ring71::{CRT71_LEN, DEG71, Ring71Acc, Ring71Coeff, Ring71Ntt};
 
-/// Pre-uploaded `Ring71` Akita tier-1 Ajtai CRS matrix resident in VRAM.
-pub struct GpuAkitaCrs {
+/// Pre-uploaded `Ring71` OuterLab71 tier-1 Ajtai CRS matrix resident in VRAM.
+pub struct GpuOuterLabCrs {
     inner: GpuCrs,
 }
 
-impl GpuAkitaCrs {
+impl GpuOuterLabCrs {
     pub fn inner(&self) -> &GpuCrs {
         &self.inner
     }
 }
 
-/// Upload `params.a_ntt` to VRAM once as a reusable [`GpuAkitaCrs`].
-pub fn upload_crs(dev: &dsig_vulkan::Device, params: &AkitaParams) -> Result<GpuAkitaCrs, dsig_vulkan::Error> {
+/// Upload `params.a_ntt` to VRAM once as a reusable [`GpuOuterLabCrs`].
+pub fn upload_crs(dev: &dsig_vulkan::Device, params: &OuterLab71Params) -> Result<GpuOuterLabCrs, dsig_vulkan::Error> {
     let s = params.shape;
     if s.leaf_limbs != GENERAL_LIMBS {
         return Err(dsig_vulkan::Error::Shape(
-            "general Fp columns need AkitaParams::setup (6 leaf limbs)".into(),
+            "general Fp columns need OuterLab71Params::setup (6 leaf limbs)".into(),
         ));
     }
     let cols = GENERAL_LIMBS * s.n_col;
@@ -39,8 +39,8 @@ pub fn upload_crs(dev: &dsig_vulkan::Device, params: &AkitaParams) -> Result<Gpu
             mat.extend_from_slice(&params.a_ntt[r][c].0.map(Fp::value));
         }
     }
-    let inner = dev.upload_akita_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat)?;
-    Ok(GpuAkitaCrs { inner })
+    let inner = dev.upload_outerlab_crs_raw(s.m_rows, s.n_col, s.kappa_1, &mat)?;
+    Ok(GpuOuterLabCrs { inner })
 }
 
 fn reduce_tier1_crt(words: &[u64], m_rows: usize, kappa_1: usize) -> Vec<Vec<Ring71Coeff>> {
@@ -58,29 +58,29 @@ fn reduce_tier1_crt(words: &[u64], m_rows: usize, kappa_1: usize) -> Vec<Vec<Rin
     })
 }
 
-/// Compute Tier-1 `Ring71` row commitments on the GPU using a VRAM-cached [`GpuAkitaCrs`],
+/// Compute Tier-1 `Ring71` row commitments on the GPU using a VRAM-cached [`GpuOuterLabCrs`],
 /// bit-identical to [`crate::commit::commit_fp`].
-pub fn akita_tier1_gpu(
+pub fn outerlab_tier1_gpu(
     dev: &dsig_vulkan::Device,
-    crs: &GpuAkitaCrs,
+    crs: &GpuOuterLabCrs,
     evals: &[Fp],
 ) -> Result<Vec<Vec<Ring71Coeff>>, dsig_vulkan::Error> {
-    let crt = dev.akita_tier1_crt_fp(&crs.inner, evals)?;
+    let crt = dev.outerlab_tier1_crt_fp(&crs.inner, evals)?;
     Ok(reduce_tier1_crt(&crt, crs.inner.m_rows, crs.inner.kappa_1))
 }
 
-/// End-to-end GPU-accelerated general `Fp61` commitment using a VRAM-cached [`GpuAkitaCrs`],
-/// returning a full [`AkitaProverState`] ready for [`crate::prover::prove_open`].
+/// End-to-end GPU-accelerated general `Fp61` commitment using a VRAM-cached [`GpuOuterLabCrs`],
+/// returning a full [`OuterLab71ProverState`] ready for [`crate::prover::prove_open`].
 pub fn commit_fp_gpu(
     dev: &dsig_vulkan::Device,
-    crs: &GpuAkitaCrs,
-    params: &AkitaParams,
+    crs: &GpuOuterLabCrs,
+    params: &OuterLab71Params,
     evals: &[Fp],
     blinder_seed: [u8; 32],
-) -> Result<AkitaProverState, dsig_vulkan::Error> {
+) -> Result<OuterLab71ProverState, dsig_vulkan::Error> {
     if params.shape.leaf_limbs != GENERAL_LIMBS {
         return Err(dsig_vulkan::Error::Shape(
-            "general Fp columns need AkitaParams::setup (6 leaf limbs)".into(),
+            "general Fp columns need OuterLab71Params::setup (6 leaf limbs)".into(),
         ));
     }
     if evals.len() != params.shape.num_scalars() {
@@ -90,7 +90,7 @@ pub fn commit_fp_gpu(
             params.shape.num_scalars()
         )));
     }
-    let tier1 = akita_tier1_gpu(dev, crs, evals)?;
+    let tier1 = outerlab_tier1_gpu(dev, crs, evals)?;
     Ok(commit_fp_with_tier1(params, evals, tier1, blinder_seed))
 }
 
@@ -147,7 +147,7 @@ mod tests {
         let Ok(dev) = dsig_vulkan::Device::open() else {
             return;
         };
-        let params = AkitaParams::setup(12, [0x22; 32]).unwrap();
+        let params = OuterLab71Params::setup(12, [0x22; 32]).unwrap();
         let crs = upload_crs(&dev, &params).unwrap();
         let mut rng = SplitMix64::new(99);
         let evals: Vec<Fp> = (0..1 << 12).map(|_| rng.fp()).collect();
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(gpu_st.tier1, cpu_st.tier1);
         assert_eq!(gpu_st.root, cpu_st.root);
         let z: Vec<Ext5> = (0..12).map(|_| rng.ext5()).collect();
-        let (val, proof) = prove_open(&params, &gpu_st, &z, &mut Transcript::new(b"gpu-akita")).unwrap();
+        let (val, proof) = prove_open(&params, &gpu_st, &z, &mut Transcript::new(b"gpu-outerlab")).unwrap();
         verify_open(
             &params,
             &gpu_st.root,
@@ -165,7 +165,7 @@ mod tests {
             ColumnKind::GeneralFp,
             None,
             &proof,
-            &mut Transcript::new(b"gpu-akita"),
+            &mut Transcript::new(b"gpu-outerlab"),
         )
         .unwrap();
     }

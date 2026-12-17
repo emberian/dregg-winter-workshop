@@ -15,7 +15,7 @@ use dsig_field::rng::XofRng;
 
 use crate::ajtai_int8::{Kernel, commit_slices_tiled_int16};
 use crate::params::{
-    AkitaParams, BRIDGE_MASK_MAX, ColumnKind, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS,
+    OuterLab71Params, BRIDGE_MASK_MAX, ColumnKind, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS,
 };
 use crate::ring71::{
     DEG71, IDX71, RING71_WIRE_BYTES, Ring71Coeff, Ring71Ntt, decompose_balanced71_into, digit_pow2,
@@ -23,9 +23,9 @@ use crate::ring71::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AkitaCommitment(pub Vec<Ring71Coeff>);
+pub struct OuterLab71Commitment(pub Vec<Ring71Coeff>);
 
-impl AkitaCommitment {
+impl OuterLab71Commitment {
     pub fn zero(rank: usize) -> Self {
         Self(vec![Ring71Coeff::ZERO; rank])
     }
@@ -58,7 +58,7 @@ impl AkitaCommitment {
     }
 }
 
-/// Packed bit/trit representation retained on [`AkitaProverState`] so opening sumcheck and
+/// Packed bit/trit representation retained on [`OuterLab71ProverState`] so opening sumcheck and
 /// `FastBool` forward projections run directly on 64-bit words without repacking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PackedWitness {
@@ -71,7 +71,7 @@ pub enum PackedWitness {
 }
 
 /// Prover commitment state retaining the 2-tier `Ring71` tree for `O(N)` opening.
-pub struct AkitaProverState {
+pub struct OuterLab71ProverState {
     pub kind: ColumnKind,
     pub evals: Vec<Fp>,
     /// Packed 64-bit bit/trit words for `FastBool` & packed-word early sumcheck rounds.
@@ -89,7 +89,7 @@ pub struct AkitaProverState {
     pub(crate) mask_raw: Vec<i64>,
     /// Balanced base-`2^b_m` digits of `mask_raw` (`len_gm` rings, empty if plain PCS).
     pub(crate) g_m: Vec<Ring71Coeff>,
-    pub root: AkitaCommitment,
+    pub root: OuterLab71Commitment,
     /// Exact counter of ring/field multiplications performed in Tier-1 leaf commitment (`0` for bits/trits!).
     pub tier1_muls: usize,
     /// Exact counter of nonzero bit/trit additions performed in Tier-1 leaf commitment.
@@ -127,7 +127,7 @@ fn decompose_masks(masks: &[i64], b_m: u32, d_m: usize) -> Vec<Ring71Coeff> {
 /// Build `g_t`, `blinders`, `g_m`, and `root = B * (g_t || blinders || g_m)` from `tier1`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_root(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     kind: ColumnKind,
     evals: Vec<Fp>,
     packed: PackedWitness,
@@ -137,9 +137,9 @@ pub(crate) fn finish_root(
     blinder_seed: [u8; 32],
     tier1_muls: usize,
     tier1_adds: usize,
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let s = &params.shape;
-    assert_eq!(mask_raw.len(), s.mask_counts, "mask count mismatch with AkitaParams");
+    assert_eq!(mask_raw.len(), s.mask_counts, "mask count mismatch with OuterLab71Params");
     let mut g_t = vec![Ring71Coeff::ZERO; s.len_gt()];
     let mut off = 0usize;
     for row in &tier1 {
@@ -170,9 +170,9 @@ pub(crate) fn finish_root(
         root_w_ntt.extend(par::map_range(g_m.len(), 32, |i| g_m[i].to_ntt()));
     }
     debug_assert_eq!(root_w_ntt.len(), s.len_root_witness());
-    let root = AkitaCommitment(ajtai_mul71(&params.b_ntt, &root_w_ntt));
+    let root = OuterLab71Commitment(ajtai_mul71(&params.b_ntt, &root_w_ntt));
 
-    AkitaProverState {
+    OuterLab71ProverState {
         kind,
         evals,
         packed,
@@ -191,10 +191,10 @@ pub(crate) fn finish_root(
 /// Commit a packed `{0, 1}` bit-table (`words.len() == N / 64`) with **additions only (`0` muls,
 /// `0` work on `0` bits)**.
 pub fn commit_bits_packed(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     words: &[u64],
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     assert_eq!(params.shape.mask_counts, 0, "use commit_bits_packed_with_mask for mask-enabled params");
     commit_bits_packed_inner(params, words, Vec::new(), blinder_seed)
 }
@@ -204,12 +204,12 @@ pub fn commit_bits_packed(
 /// Non-`Clone` with crate-private internals (`mask_raw`, `g_m`): opening consumes this state by
 /// value via [`crate::prover::prove_open_linear_with_mask`] or [`Self::open_once`], making reuse
 /// of a commitment's one-time parity mask across two openings unrepresentable in safe Rust.
-pub struct AkitaMaskedProverState {
-    pub(crate) state: AkitaProverState,
+pub struct OuterLab71MaskedProverState {
+    pub(crate) state: OuterLab71ProverState,
 }
 
-impl AkitaMaskedProverState {
-    pub fn root(&self) -> &AkitaCommitment {
+impl OuterLab71MaskedProverState {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.state.root
     }
 
@@ -220,24 +220,24 @@ impl AkitaMaskedProverState {
 
 /// Commit a packed `{0, 1}` bit-table together with signed bridge parity masks bound inside `root`.
 ///
-/// Returns a non-`Clone` one-time [`AkitaMaskedProverState`] that must be consumed by value on opening.
+/// Returns a non-`Clone` one-time [`OuterLab71MaskedProverState`] that must be consumed by value on opening.
 pub fn commit_bits_packed_with_mask(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     words: &[u64],
     masks: Vec<i64>,
     blinder_seed: [u8; 32],
-) -> AkitaMaskedProverState {
+) -> OuterLab71MaskedProverState {
     assert!(params.shape.mask_counts > 0, "use commit_bits_packed for unmasked params");
     assert_eq!(masks.len(), params.shape.mask_counts);
-    AkitaMaskedProverState { state: commit_bits_packed_inner(params, words, masks, blinder_seed) }
+    OuterLab71MaskedProverState { state: commit_bits_packed_inner(params, words, masks, blinder_seed) }
 }
 
 fn commit_bits_packed_inner(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     words: &[u64],
     masks: Vec<i64>,
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let shape = params.shape;
     assert_eq!(words.len(), shape.num_rings());
     let m_rows = shape.m_rows;
@@ -308,10 +308,10 @@ fn commit_bits_packed_inner(
 /// Commit a sparse `{0, 1}` vector given ONLY its nonzero indices `ones` in `0..N`:
 /// `O(ones.len())` leaf additions, `0` muls, `0` work on zero rows!
 pub fn commit_sparse_ones(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     ones: &[usize],
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let shape = params.shape;
     assert_eq!(shape.mask_counts, 0);
     let n = shape.num_scalars();
@@ -375,7 +375,7 @@ pub fn commit_sparse_ones(
     )
 }
 
-fn decompose_fp_rows(params: &AkitaParams, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>> {
+fn decompose_fp_rows(params: &OuterLab71Params, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>> {
     let shape = params.shape;
     let m_rows = shape.m_rows;
     let n_col = shape.n_col;
@@ -400,13 +400,13 @@ pub use commit_fp_ntt as commit_fp;
 
 /// Compute the same commitment using the signed 16-bit matrix kernel.
 pub fn commit_fp_int16(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     evals: &[Fp],
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let shape = params.shape;
     assert_eq!(evals.len(), shape.num_scalars());
-    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs AkitaParams::setup (not setup_norm1)");
+    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs OuterLab71Params::setup (not setup_norm1)");
     assert_eq!(shape.mask_counts, 0);
     let leaf_limbs = decompose_fp_rows(params, evals);
     let tier1 = commit_slices_tiled_int16(&params.a_coeff, &leaf_limbs, Kernel::best());
@@ -427,13 +427,13 @@ pub fn commit_fp_int16(
 
 /// Compute a general field commitment using the `Ring71` CRT transforms.
 pub fn commit_fp_ntt(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     evals: &[Fp],
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let shape = params.shape;
     assert_eq!(evals.len(), shape.num_scalars());
-    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs AkitaParams::setup (not setup_norm1)");
+    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs OuterLab71Params::setup (not setup_norm1)");
     assert_eq!(shape.mask_counts, 0);
     let leaf_limbs = decompose_fp_rows(params, evals);
     let tier1: Vec<Vec<Ring71Coeff>> = par::map_range(shape.m_rows, 1, |row| {
@@ -455,17 +455,17 @@ pub fn commit_fp_ntt(
     )
 }
 
-/// Complete a general `Fp61` [`AkitaProverState`] from externally computed (e.g. GPU-accelerated)
+/// Complete a general `Fp61` [`OuterLab71ProverState`] from externally computed (e.g. GPU-accelerated)
 /// Tier-1 row commitments `tier1`, decomposing leaf witnesses and forming the Tier-2 root.
 pub fn commit_fp_with_tier1(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     evals: &[Fp],
     tier1: Vec<Vec<Ring71Coeff>>,
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     let shape = params.shape;
     assert_eq!(evals.len(), shape.num_scalars());
-    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs AkitaParams::setup (not setup_norm1)");
+    assert_eq!(shape.leaf_limbs, GENERAL_LIMBS, "GeneralFp needs OuterLab71Params::setup (not setup_norm1)");
     assert_eq!(shape.mask_counts, 0);
     assert_eq!(tier1.len(), shape.m_rows, "tier1 row count");
     let leaf_limbs = decompose_fp_rows(params, evals);
@@ -486,12 +486,12 @@ pub fn commit_fp_with_tier1(
 
 /// Test helper: commit raw custom limb polynomials directly (used by adversarial mutation tests).
 pub fn commit_raw_limbs(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     kind: ColumnKind,
     evals: Vec<Fp>,
     leaf_limbs: Vec<Vec<Ring71Coeff>>,
     blinder_seed: [u8; 32],
-) -> AkitaProverState {
+) -> OuterLab71ProverState {
     assert_eq!(leaf_limbs.len(), params.shape.m_rows);
     assert!(kind.limb_count() <= params.shape.leaf_limbs);
     assert_eq!(params.shape.mask_counts, 0);

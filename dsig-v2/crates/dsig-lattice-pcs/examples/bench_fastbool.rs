@@ -17,7 +17,7 @@ use dsig_lattice_pcs::commit::{PackedWitness, commit_bits_packed};
 use dsig_lattice_pcs::fastbool::{
     FastBoolParams, forward_packed_bits, sample_fastbool_lambda,
 };
-use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
+use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::sumcheck::{
     OpeningTerms, ZeroCheck, fastbool_point_eq_k, prepare_point_eq_bits,
@@ -111,7 +111,7 @@ fn main() {
         let n = 1usize << log_n;
         let mut rng = SplitMix64::new(0xFA57_0000 + log_n as u64);
         let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
-        let params = AkitaParams::setup_norm1(log_n, [0x42; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1(log_n, [0x42; 32]).unwrap();
         let fb_params = FastBoolParams::for_num_vars(log_n).unwrap();
 
         // 1. Dense Bit `{0, 1}` column
@@ -164,7 +164,7 @@ fn main() {
         );
         let new_bit_tbl = 2 * (n >> k_bit) * EXT_BYTES; // `w_cur` + `w_eff` materialized at `N / 2^k`
 
-        // Full end-to-end Akita `prove_open` & `verify_open`
+        // Full end-to-end OuterLab71 `prove_open` & `verify_open`
         let tp = Instant::now();
         let (v_open_b, pf_b) = prove_open(&params, &st_bit, &point, &mut Transcript::new(b"e2e-b")).unwrap();
         let prv_b_ms = tp.elapsed().as_secs_f64() * 1e3;

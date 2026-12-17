@@ -2264,7 +2264,7 @@ mod tests {
 
     #[test]
     fn deployed_outer_lab_schedules_nv_16_20_24_match_lean_specs() {
-        use crate::params::{AkitaShape, GENERAL_LIMBS};
+        use crate::params::{OuterLab71Shape, GENERAL_LIMBS};
 
         #[derive(Debug, PartialEq, Eq)]
         struct ExpectedRound {
@@ -2315,7 +2315,7 @@ mod tests {
             }
         }
 
-        // Exact `LEASH`-safe `Everyday80` schedules emitted by `AkitaShape::with_options` + `OuterLabPlan::build`,
+        // Exact `LEASH`-safe `Everyday80` schedules emitted by `OuterLab71Shape::with_options` + `OuterLabPlan::build`,
         // checked against the full `Dsig.Crypto.OuterLabSound.planSoundnessCheck` invariants.
         let expected: &[(&str, usize, usize, usize, usize, u128, &[ExpectedRound])] = &[
             (
@@ -2397,7 +2397,7 @@ mod tests {
 
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
         for &(label, nv, leaf, mask, exp_n0, exp_in_sq, exp_rounds) in expected {
-            let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
+            let s = OuterLab71Shape::with_options(nv, leaf, mask).unwrap();
             let n0 = s.w1_len(s.widest_kind());
             let plan = OuterLabPlan::build(n0, s.w1_bound_sq).unwrap();
             // Exercise deployed metadata through nv=24. The cursor parser
@@ -2502,7 +2502,7 @@ mod tests {
 
     #[test]
     fn standard128_outer_lab_meets_delta0_and_2_minus_128_post_grinding() {
-        use crate::params::{AkitaShape, GENERAL_LIMBS};
+        use crate::params::{OuterLab71Shape, GENERAL_LIMBS};
         use crate::ring71::{CHAL71_STD128_T1, CHAL71_STD128_T2, chal71_split_set_log2};
 
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
@@ -2514,7 +2514,7 @@ mod tests {
 
         for (leaf, mask) in [(1usize, 0usize), (1, 1280), (GENERAL_LIMBS, 0)] {
             for nv in [16usize, 20, 24] {
-                let s = AkitaShape::with_tier(nv, leaf, mask, SecurityTier::Standard128).unwrap();
+                let s = OuterLab71Shape::with_tier(nv, leaf, mask, SecurityTier::Standard128).unwrap();
                 assert_eq!(s.tier, SecurityTier::Standard128);
                 let n0 = s.w1_len(s.widest_kind());
                 let plan = OuterLabPlan::build_for_tier(n0, s.w1_bound_sq, SecurityTier::Standard128).unwrap();

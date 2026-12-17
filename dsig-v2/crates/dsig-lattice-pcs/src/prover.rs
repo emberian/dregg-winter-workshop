@@ -11,19 +11,19 @@ use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::WordChannel;
 
-use crate::commit::{AkitaCommitment, AkitaMaskedProverState, AkitaProverState, PackedWitness};
+use crate::commit::{OuterLab71Commitment, OuterLab71MaskedProverState, OuterLab71ProverState, PackedWitness};
 use crate::fastbool::{
     FastBoolParams, FastBoolProjectionProof, forward_fp_exact, forward_packed_bits,
     sample_fastbool_lambda,
 };
 use crate::fold_rel::{
-    AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
+    OuterLab71FoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
 use crate::jl::ProveError;
 use crate::outer_lab::{
     OuterLabProof, commit_round0, prove_after_round0_jl, prove_round0_jl, rings_l2_sq,
 };
-use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
+use crate::params::{OuterLab71Params, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::ring71::{
     CHAL71_MAX_TRIALS, NTT71_LEN, RING71_WIRE_BYTES, Ring71Acc, Ring71Coeff, Ring71Ntt,
     SecurityTier, decompose_balanced71_into, dot71, sample_chal71_for_tier, sample_deg2_71,
@@ -36,7 +36,7 @@ use crate::sumcheck::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AkitaProof {
+pub struct OuterLab71Proof {
     pub kind: ColumnKind,
     /// Exact `sum_x w(x)^2` (the Hamming weight), present iff `kind.has_weight_claim()`.
     pub weight: Option<u128>,
@@ -57,7 +57,7 @@ pub struct AkitaProof {
     pub outer_lab: OuterLabProof,
 }
 
-impl AkitaProof {
+impl OuterLab71Proof {
     /// Serialized size in bytes.
     pub fn wire_bytes(&self) -> usize {
         let weight_bytes = if self.weight.is_some() { 16 } else { 0 };
@@ -72,15 +72,15 @@ impl AkitaProof {
 /// Binds the public parameters, column kind, commitment, and point.
 pub(crate) fn absorb_open_header<T: WordChannel>(
     tr: &mut T,
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     kind: ColumnKind,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     point: &[Ext5],
 ) {
-    tr.absorb_bytes(b"akita71/params", &params.transcript_descriptor());
-    tr.absorb_bytes(b"akita71/kind", &[kind.tag()]);
-    tr.absorb_bytes(b"akita71/root", &root.to_wire_bytes());
-    tr.absorb_field(b"akita71/point", point);
+    tr.absorb_bytes(b"outerlab71/params", &params.transcript_descriptor());
+    tr.absorb_bytes(b"outerlab71/kind", &[kind.tag()]);
+    tr.absorb_bytes(b"outerlab71/root", &root.to_wire_bytes());
+    tr.absorb_field(b"outerlab71/point", point);
 }
 
 /// A public multilinear weight function. Its transcript encoding must determine every weight.
@@ -103,7 +103,7 @@ impl LinearForm for [Ext5] {
         self.len()
     }
     fn absorb<T: WordChannel>(&self, tr: &mut T) {
-        tr.absorb_field(b"akita71/dense-weights", self);
+        tr.absorb_field(b"outerlab71/dense-weights", self);
     }
     fn weights(&self) -> Vec<Ext5> {
         self.to_vec()
@@ -116,20 +116,20 @@ impl LinearForm for [Ext5] {
 /// Binds the public parameters, column kind, and commitment for a linear-form opening.
 pub(crate) fn absorb_linear_header<T: WordChannel>(
     tr: &mut T,
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     kind: ColumnKind,
-    root: &AkitaCommitment,
+    root: &OuterLab71Commitment,
     form: &(impl LinearForm + ?Sized),
     mask: Option<BridgeMaskClaim<'_>>,
 ) {
-    tr.absorb_bytes(b"akita71/params", &params.transcript_descriptor());
-    tr.absorb_bytes(b"akita71/kind", &[kind.tag()]);
-    tr.absorb_bytes(b"akita71/root", &root.to_wire_bytes());
-    tr.absorb_bytes(b"akita71/linear-form/v2", &[]);
+    tr.absorb_bytes(b"outerlab71/params", &params.transcript_descriptor());
+    tr.absorb_bytes(b"outerlab71/kind", &[kind.tag()]);
+    tr.absorb_bytes(b"outerlab71/root", &root.to_wire_bytes());
+    tr.absorb_bytes(b"outerlab71/linear-form/v2", &[]);
     form.absorb(tr);
     if let Some(mask) = mask {
-        tr.absorb_field(b"akita71/mask-weights", mask.eta_powers);
-        tr.absorb_field(b"akita71/mask-value", &[mask.mask_eval]);
+        tr.absorb_field(b"outerlab71/mask-weights", mask.eta_powers);
+        tr.absorb_field(b"outerlab71/mask-value", &[mask.mask_eval]);
     }
 }
 
@@ -163,17 +163,17 @@ pub(crate) fn sample_opening_terms<T: WordChannel>(
 
 pub(crate) fn sample_row_fold_chals<T: WordChannel>(tr: &mut T, m_rows: usize, tier: SecurityTier) -> Vec<Ring71Ntt> {
     (0..m_rows)
-        .map(|i| sample_chal71_for_tier(tr, b"akita71/row-fold", &(i as u32).to_le_bytes(), tier).to_ntt())
+        .map(|i| sample_chal71_for_tier(tr, b"outerlab71/row-fold", &(i as u32).to_le_bytes(), tier).to_ntt())
         .collect()
 }
 
 /// Open the committed column at `point`: proves `f(point) = v` for the returned `v`.
 pub fn prove_open<T: WordChannel + Clone>(
-    params: &AkitaParams,
-    state: &AkitaProverState,
+    params: &OuterLab71Params,
+    state: &OuterLab71ProverState,
     point: &[Ext5],
     tr: &mut T,
-) -> Result<(Ext5, AkitaProof), ProveError> {
+) -> Result<(Ext5, OuterLab71Proof), ProveError> {
     let m = params.shape.num_vars;
     assert_eq!(point.len(), m);
     assert!(params.shape.supports(state.kind));
@@ -183,7 +183,7 @@ pub fn prove_open<T: WordChannel + Clone>(
     // Compute `v_claim` and factored weights in a single packed-word pass (0 `N`-sized `eq_table`!).
     let (v_claim, weights) = match (state.kind, &state.packed) {
         (ColumnKind::Bit, PackedWitness::Bits(words)) => {
-            let fb_params = FastBoolParams::for_num_vars(m).expect("AkitaShape num_vars in 12..=28");
+            let fb_params = FastBoolParams::for_num_vars(m).expect("OuterLab71Shape num_vars in 12..=28");
             let k = fastbool_point_eq_k(m, fb_params.upper_vars());
             prepare_point_eq_bits(words, point, k)
         }
@@ -197,11 +197,11 @@ pub fn prove_open<T: WordChannel + Clone>(
 
 /// Open a public linear form of the committed column: proves `sum_x weights[x] f(x) = v`.
 pub fn prove_open_linear<T: WordChannel + Clone>(
-    params: &AkitaParams,
-    state: &AkitaProverState,
+    params: &OuterLab71Params,
+    state: &OuterLab71ProverState,
     form: &(impl LinearForm + ?Sized),
     tr: &mut T,
-) -> Result<(Ext5, AkitaProof), ProveError> {
+) -> Result<(Ext5, OuterLab71Proof), ProveError> {
     assert_eq!(params.shape.mask_counts, 0);
     prove_open_linear_with_mask_ref(params, state, form, None, tr)
 }
@@ -212,25 +212,25 @@ pub fn prove_open_linear<T: WordChannel + Clone>(
 /// Consumes `state` by value so the commitment's one-time parity mask cannot be reused across two
 /// openings.
 pub fn prove_open_linear_with_mask<T: WordChannel + Clone>(
-    params: &AkitaParams,
-    state: AkitaMaskedProverState,
+    params: &OuterLab71Params,
+    state: OuterLab71MaskedProverState,
     form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut T,
-) -> Result<(Ext5, AkitaProof), ProveError> {
+) -> Result<(Ext5, OuterLab71Proof), ProveError> {
     prove_open_linear_with_mask_ref(params, &state.state, form, mask_claim, tr)
 }
 
-impl AkitaMaskedProverState {
+impl OuterLab71MaskedProverState {
     /// Atomically consume this commitment state to build the blinded bridge linear form from its
     /// private one-time `mask_raw` and immediately produce its single `Ring71` opening proof.
     pub fn open_once<Ctx, T: WordChannel + Clone, F, X, E>(
         self,
-        params: &AkitaParams,
+        params: &OuterLab71Params,
         ctx: &mut Ctx,
         build: impl FnOnce(&[i64], &mut Ctx) -> Result<(F, Vec<Ext5>, Ext5, X), E>,
         transcript: impl FnOnce(&mut Ctx) -> &mut T,
-    ) -> Result<(AkitaCommitment, Ext5, AkitaProof, X), Result<E, ProveError>>
+    ) -> Result<(OuterLab71Commitment, Ext5, OuterLab71Proof, X), Result<E, ProveError>>
     where
         F: LinearForm,
     {
@@ -243,12 +243,12 @@ impl AkitaMaskedProverState {
 }
 
 pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
-    params: &AkitaParams,
-    state: &AkitaProverState,
+    params: &OuterLab71Params,
+    state: &OuterLab71ProverState,
     form: &(impl LinearForm + ?Sized),
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut T,
-) -> Result<(Ext5, AkitaProof), ProveError> {
+) -> Result<(Ext5, OuterLab71Proof), ProveError> {
     assert_eq!(form.num_weights(), params.shape.num_scalars());
     assert!(params.shape.supports(state.kind));
     assert_eq!(mask_claim.is_some(), params.shape.mask_counts > 0);
@@ -291,20 +291,20 @@ pub(crate) fn prove_open_linear_with_mask_ref<T: WordChannel + Clone>(
 }
 
 fn prove_open_after_header<T: WordChannel + Clone>(
-    params: &AkitaParams,
-    state: &AkitaProverState,
+    params: &OuterLab71Params,
+    state: &OuterLab71ProverState,
     weights: OpeningWeights<'_>,
     v_claim: Ext5,
     mask_claim: Option<BridgeMaskClaim<'_>>,
     tr: &mut T,
-) -> Result<AkitaProof, ProveError> {
+) -> Result<OuterLab71Proof, ProveError> {
     let s = &params.shape;
     let kind = state.kind;
     let (m_rows, n_col) = (s.m_rows, s.n_col);
     let gw = kind.limb_count();
     let row_rings = gw * n_col;
 
-    tr.absorb_field(b"akita71/v_claim", &[v_claim]);
+    tr.absorb_field(b"outerlab71/v_claim", &[v_claim]);
     let weight = kind.has_weight_claim().then(|| match &state.packed {
         PackedWitness::Bits(words) => words.iter().map(|w| w.count_ones() as u128).sum(),
         PackedWitness::Ternary { pos, neg } => pos
@@ -315,12 +315,12 @@ fn prove_open_after_header<T: WordChannel + Clone>(
         PackedWitness::None => state.evals.iter().filter(|&&v| v != Fp::ZERO).count() as u128,
     });
     if let Some(wt) = weight {
-        tr.absorb_words(b"akita71/weight", &[wt as u64, (wt >> 64) as u64]);
+        tr.absorb_words(b"outerlab71/weight", &[wt as u64, (wt >> 64) as u64]);
     }
 
     // Phase 1: `FastBool` 5-layer ternary projection (for `Bit`) + MSB-first opening sumcheck.
     let (fastbool_fwd, fastbool_lambda) = if kind == ColumnKind::Bit {
-        let fb_params = FastBoolParams::for_num_vars(s.num_vars).expect("AkitaShape num_vars in 12..=28");
+        let fb_params = FastBoolParams::for_num_vars(s.num_vars).expect("OuterLab71Shape num_vars in 12..=28");
         let fwd = match &state.packed {
             PackedWitness::Bits(words) => forward_packed_bits(fb_params, words, tr),
             _ => forward_fp_exact(fb_params, &state.evals, tr),
@@ -351,7 +351,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
         prove_opening_sumcheck(tr, &state.evals, &state.packed, weights, &terms, fb_ref, &tau)
     };
     let fastbool_proj = fastbool_fwd.map(|f| f.proof);
-    tr.absorb_field(b"akita71/sc_final", &[sumcheck_final]);
+    tr.absorb_field(b"outerlab71/sc_final", &[sumcheck_final]);
 
     // Phase 2: 2-tier `Ring71` row evaluation reduction at `z*`.
     let e_lo: [Ext5; LEAF_SCALARS_PER_RING] = eq_table(&z_star[..6]).try_into().unwrap();
@@ -402,7 +402,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
         }
         acc
     });
-    tr.absorb_field(b"akita71/row_evals", &row_evals);
+    tr.absorb_field(b"outerlab71/row_evals", &row_evals);
 
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
     let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
@@ -452,7 +452,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let g_v_ntt: Vec<Ring71Ntt> = par::map_range(g_v.len(), 32, |i| g_v[i].to_ntt());
     let u_v: Vec<Ring71Coeff> = par::map_range(s.kappa_v, 1, |r| dot71(&params.bv_ntt[r], &g_v_ntt));
     for e in &u_v {
-        tr.absorb_bytes(b"akita71/u_v", &e.to_wire_bytes());
+        tr.absorb_bytes(b"outerlab71/u_v", &e.to_wire_bytes());
     }
 
     // Fold the `m_rows` leaf rows with short challenges `c_rows[0..m_rows]` in `C_{28, 9}`,
@@ -468,7 +468,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let mut best_row_fold: Option<(u8, T, Vec<Ring71Ntt>, Vec<Ring71Coeff>, u128)> = None;
     for cand_nonce in 0..CHAL71_MAX_TRIALS {
         let mut cand_tr = tr.clone();
-        cand_tr.absorb_bytes(b"akita71/row-fold-nonce", &[cand_nonce]);
+        cand_tr.absorb_bytes(b"outerlab71/row-fold-nonce", &[cand_nonce]);
         let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows, s.tier);
         let cand_z: Vec<Ring71Coeff> = if let Some((pos, neg)) = compact {
             packed_z::fold(&cand_c_rows, pos, neg, n_col)
@@ -522,9 +522,9 @@ fn prove_open_after_header<T: WordChannel + Clone>(
         build_round0_extra_traces(params, kind, &row_evals, &thetas, mask_claim, t)
     })?;
 
-    let alpha0 = sample_uniform71(tr, b"akita71/alpha0").to_ntt();
-    let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"akita71/jl_gamma", &[t as u8]));
-    let fold_pub = AkitaFoldPublic {
+    let alpha0 = sample_uniform71(tr, b"outerlab71/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"outerlab71/jl_gamma", &[t as u8]));
+    let fold_pub = OuterLab71FoldPublic {
         params,
         kind,
         root: &state.root,
@@ -536,7 +536,7 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let (lane0, rhs0) = fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &jl0.trace_elems, padded_len);
     let outer_lab = prove_after_round0_jl(crs, plan, tr, committed, jl0, lane0, rhs0, None)?;
 
-    Ok(AkitaProof {
+    Ok(OuterLab71Proof {
         kind,
         weight,
         fastbool_proj,

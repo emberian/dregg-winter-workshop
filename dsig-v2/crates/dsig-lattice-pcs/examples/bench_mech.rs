@@ -8,7 +8,7 @@ use dsig_field::transcript::Transcript;
 use dsig_field::{Ext5, Fp, par};
 use dsig_hypergraph::{TernaryGroupMatrix, prove_bonsai_witness_trits};
 use dsig_lattice_pcs::commit::{commit_bits_packed, commit_fp};
-use dsig_lattice_pcs::params::AkitaParams;
+use dsig_lattice_pcs::params::OuterLab71Params;
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ternary_bonsai::{PackedTernaryTile, commit_ternary_packed};
 
@@ -28,7 +28,7 @@ fn main() {
     let base: Vec<Fp> = (0..1 << 20).map(|_| rng.fp()).collect();
     time("par::map_range Ext5 lift 2^20", 5, || par::map_range(base.len(), 4096, |i| Ext5::from_base(base[i])));
 
-    let norm1 = AkitaParams::setup_norm1(nv, [1; 32]).unwrap();
+    let norm1 = OuterLab71Params::setup_norm1(nv, [1; 32]).unwrap();
     let words: Vec<u64> = (0..norm1.shape.num_rings()).map(|_| rng.next_u64()).collect();
     let st_bits = time("ring71 commit_bits_packed 2^18", 2, || commit_bits_packed(&norm1, &words, [2; 32]));
     let tile = PackedTernaryTile::sample_bonsai_tile(1, 1 << nv, nv, 7);
@@ -36,7 +36,7 @@ fn main() {
     let point: Vec<Ext5> = (0..nv).map(|_| rng.ext5()).collect();
     time("ring71 prove_open bit 2^18", 1, || prove_open(&norm1, &st_bits, &point, &mut Transcript::new(b"b")).unwrap());
     time("ring71 prove_open ternary 2^18", 1, || prove_open(&norm1, &st_tern, &point, &mut Transcript::new(b"b")).unwrap());
-    let general = AkitaParams::setup(16, [4; 32]).unwrap();
+    let general = OuterLab71Params::setup(16, [4; 32]).unwrap();
     let evals: Vec<Fp> = (0..general.shape.num_scalars()).map(|_| rng.fp()).collect();
     let st_fp = time("ring71 commit_fp 2^16", 1, || commit_fp(&general, &evals, [5; 32]));
     time("ring71 prove_open general 2^16", 1, || prove_open(&general, &st_fp, &point[..16], &mut Transcript::new(b"g")).unwrap());

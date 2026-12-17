@@ -1,6 +1,6 @@
-//! Wire format of a 2-tier `Ring71` [`AkitaProof`] (`wire.rs`).
+//! Wire format of a 2-tier `Ring71` [`OuterLab71Proof`] (`wire.rs`).
 //!
-//! Every count is fixed by the public parameters and [`ColumnKind`], so [`AkitaProof::from_bytes`]
+//! Every count is fixed by the public parameters and [`ColumnKind`], so [`OuterLab71Proof::from_bytes`]
 //! rejects any string with wrong length, non-canonical field elements, or malformed encodings.
 
 use alloc::vec::Vec;
@@ -9,8 +9,8 @@ use dsig_field::ext5::{EXT_BYTES, Ext5};
 
 use crate::fastbool::FastBoolProjectionProof;
 use crate::outer_lab::OuterLabProof;
-use crate::params::{AkitaParams, ColumnKind};
-use crate::prover::AkitaProof;
+use crate::params::{OuterLab71Params, ColumnKind};
+use crate::prover::OuterLab71Proof;
 use crate::ring71::{CHAL71_MAX_TRIALS, RING71_WIRE_BYTES, Ring71Coeff};
 use crate::sumcheck::OpeningSumcheckMsgs;
 
@@ -38,7 +38,7 @@ fn put_exts(out: &mut Vec<u8>, xs: &[Ext5]) {
     }
 }
 
-impl AkitaProof {
+impl OuterLab71Proof {
     /// The proof's wire encoding ([`Self::wire_bytes`] bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire_bytes());
@@ -73,7 +73,7 @@ impl AkitaProof {
     }
 
     /// Decode a proof for a column of `kind` under `params`.
-    pub fn from_bytes(params: &AkitaParams, kind: ColumnKind, bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(params: &OuterLab71Params, kind: ColumnKind, bytes: &[u8]) -> Option<Self> {
         let s = &params.shape;
         if !s.supports(kind) {
             return None;
@@ -143,7 +143,7 @@ mod tests {
         let mut rng = SplitMix64::new(31);
         for kind in [ColumnKind::Bit, ColumnKind::GeneralFp] {
             let nv = 13;
-            let params = AkitaParams::setup(nv, [9u8; 32]).unwrap();
+            let params = OuterLab71Params::setup(nv, [9u8; 32]).unwrap();
             let st = if kind == ColumnKind::Bit {
                 let words: Vec<u64> = (0..params.shape.num_rings()).map(|_| rng.next_u64()).collect();
                 commit_bits_packed(&params, &words, [1u8; 32])
@@ -155,32 +155,32 @@ mod tests {
             let (v, proof) = prove_open(&params, &st, &point, &mut Transcript::new(b"wire")).unwrap();
             let bytes = proof.to_bytes();
             assert_eq!(bytes.len(), proof.wire_bytes());
-            let back = AkitaProof::from_bytes(&params, kind, &bytes).unwrap();
+            let back = OuterLab71Proof::from_bytes(&params, kind, &bytes).unwrap();
             assert_eq!(back, proof);
             verify_open(&params, &st.root, &point, v, kind, None, &back, &mut Transcript::new(b"wire")).unwrap();
 
-            assert!(AkitaProof::from_bytes(&params, kind, &bytes[..bytes.len() - 1]).is_none());
+            assert!(OuterLab71Proof::from_bytes(&params, kind, &bytes[..bytes.len() - 1]).is_none());
             let mut long = bytes.clone();
             long.push(0);
-            assert!(AkitaProof::from_bytes(&params, kind, &long).is_none());
+            assert!(OuterLab71Proof::from_bytes(&params, kind, &long).is_none());
             let other = if kind == ColumnKind::Bit { ColumnKind::GeneralFp } else { ColumnKind::Bit };
-            assert!(AkitaProof::from_bytes(&params, other, &bytes).is_none());
+            assert!(OuterLab71Proof::from_bytes(&params, other, &bytes).is_none());
             let off = 1
                 + if kind.has_weight_claim() { 16 } else { 0 }
                 + if kind == ColumnKind::Bit { FastBoolProjectionProof::WIRE_BYTES } else { 0 };
             let mut bad = bytes.clone();
             bad[off..off + 8].fill(0xff);
-            assert!(AkitaProof::from_bytes(&params, kind, &bad).is_none());
+            assert!(OuterLab71Proof::from_bytes(&params, kind, &bad).is_none());
 
             if kind == ColumnKind::Bit {
                 let mut bad_retry = proof.clone();
                 bad_retry.fastbool_proj.as_mut().unwrap().retry = FASTBOOL_MAX_RETRIES;
-                assert!(AkitaProof::from_bytes(&params, kind, &bad_retry.to_bytes()).is_none());
+                assert!(OuterLab71Proof::from_bytes(&params, kind, &bad_retry.to_bytes()).is_none());
             }
 
             let mut bad_row_nonce = proof.clone();
             bad_row_nonce.row_fold_nonce = CHAL71_MAX_TRIALS;
-            assert!(AkitaProof::from_bytes(&params, kind, &bad_row_nonce.to_bytes()).is_none());
+            assert!(OuterLab71Proof::from_bytes(&params, kind, &bad_row_nonce.to_bytes()).is_none());
         }
     }
 }
