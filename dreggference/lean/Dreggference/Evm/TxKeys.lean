@@ -80,6 +80,8 @@ structure KeyRes where
   numWords : Nat := 0
   andRows : Nat := 0
   mulRows : Nat := 0
+  /-- The linear terms of the AND rows (`Dsig.Cost.Circuit.rowTerms`). -/
+  terms : Nat := 0
   pubWords : Nat := 0
   perms : Nat := 0
   /-- `defsOrdered` of the plan, and `KeyHyp` in the run's environment. -/
@@ -164,6 +166,7 @@ def keyFrame (feats : List Feature) (fr : FrameRec) (solve : Bool) : IO KeyRes :
           numWords := cc.numWords
           andRows := cc.andRows.length
           mulRows := cc.mulRows.length
+          terms := cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0
           pubWords := cc.pubIoWords.length
           perms := sc.perms
           ordered := defsOrdered P.defs

@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.TxKeys
+import Dsig.Cost.Circuit
 
 /-!
 # `evm-block-cost`: a recorded block's cost, from the frames' path templates
@@ -33,6 +34,7 @@ structure Tpl where
   perms : Nat
   count : Nat
   gas : Nat
+  terms : Nat
 
 /-- A table row by part. -/
 structure Part where
@@ -103,7 +105,7 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
         | none =>
           fresh := fresh + 1
           tpls.set (m.insert key ⟨addrHex fr.codeAddress, k.numWords, k.andRows, k.mulRows,
-            k.pubWords, k.perms, 1, k.gas⟩)
+            k.pubWords, k.perms, 1, k.gas, k.terms⟩)
       sums.modify fun s =>
         { numWords := s.numWords + tx.numWords
           andRows := s.andRows + tx.andRows
@@ -170,21 +172,35 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
   for p in parts ++ [tot] do
     IO.println s!"{pad 40 p.name} | {pad 12 (fmt p.ands)} | {pad 10 (fmt p.muls)} | {pad 9 (fmt p.perms)} | {pad 9 (fmt p.pubs)} | {pad 6 (fmt p.recov)}"
   IO.println "(the execution's Keccak-f are inside its AND rows, about 683 rows each; the other parts' are coprocessor calls)"
-  -- an estimate, from the prices measured today
+  -- The block as one flat batch: each distinct template a member whose instances are its lanes,
+  -- priced by the cost model (`Dsig.Cost.Circuit`, `circuitIr`: one persvati core).
+  let shapes : List Dsig.Cost.Circuit.Shape := tl.map fun t =>
+    { lanes := t.count, words := t.words, rows := t.ands, terms := t.terms,
+      verifierTerms := t.terms, mulRows := t.muls }
+  let P := Dsig.Cost.Circuit.circuitIr
+  let proverPs := (shapes.map (Dsig.Cost.Circuit.proverPs P)).sum
+  let verifierPs := (shapes.map (Dsig.Cost.Circuit.verifierPs P)).sum
+  let bits := (shapes.map Dsig.Cost.Circuit.Shape.committedBits).sum
+  let lanes := (shapes.map (·.lanes)).sum
+  let words := (tl.map fun t => t.words * t.count).sum
+  let vTerms := (shapes.map (·.verifierTerms)).sum
+  IO.println ""
+  IO.println s!"flat batch (execution): {tl.length} members, {lanes} lanes; words {fmt words}, \
+    committed words at stride {fmt (bits / 64)}; AND rows {fmt s.andRows}, multiplication rows \
+    {fmt s.mulRows}; distinct-template terms a verifier reads {fmt vTerms}"
+  IO.println s!"  cost model ({P.calibration}): prover {proverPs / 1000000000} ms one core, \
+    verifier circuit side {verifierPs / 1000000000} ms"
   let kUs : Float := 29.0
-  let mUs : Float := 23.0
-  let execKeccakAnd := s.perms * 683
   let keccakS := (tot.perms - s.perms).toFloat * kUs / 1e6
-  let mulS := tot.muls.toFloat * mUs / 1e6 + 0.070
-  IO.println s!"estimate (not a measurement): coprocessor Keccak-f {fmt (tot.perms - s.perms)} x {kUs} us = {keccakS} s; \
-    multiplication rows {fmt tot.muls} x {mUs} us + 70 ms (one row shape) = {mulS} s"
+  IO.println s!"  coprocessor Keccak-f {fmt (tot.perms - s.perms)} x {kUs} us (hbox, 16 threads) = {keccakS} s; \
+    the execution's {fmt s.perms} Keccak-f are inside its AND rows; \
+    envelopes and plain transfers at plain-transfer size are not in the cost-model figure; \
+    the read/write table (about 6,200 entries, block-report) and {tot.recov} signature recoveries are not priced here"
   match andUs with
   | some a =>
-    let andS := tot.ands.toFloat * a / 1e6
-    IO.println s!"  AND rows {fmt tot.ands} (of them {fmt execKeccakAnd} the execution's Keccak) x {a} us = {andS} s; \
-      total {keccakS + mulS + andS} s, before signature recoveries ({tot.recov}, price not measured here)"
-    IO.println s!"  per code-running transaction (mean): {(keccakS + mulS + andS) / (nTx + nPlain + nOther).toFloat} s"
-  | none => IO.println "  AND row price not given: pass it as the second argument (us per row)"
+    IO.println s!"  with the AND row price given ({a} us): envelopes and plain transfers \
+      {(envAnd + (nPlain + nOther) * plainAnd).toFloat * a / 1e6} s"
+  | none => pure ()
   return 0
 
 /-- One erased-shape template as `EVM_TEMPLATES` writes it. -/
@@ -227,11 +243,108 @@ def compare (files : List String) (heavy : Nat) : IO UInt32 := do
       {if later.contains r.key then "seen again" else "not seen again"}"
   return 0
 
+/-! ## Code and basic-block recurrence -/
+
+/-- The basic blocks of a frame's run, as executed: a block starts at the frame's first
+instruction, at every `JUMPDEST` and after every `JUMP` or `JUMPI`. Each instruction with the
+program counter its block starts at. -/
+def blockStarts (fr : FrameRec) : Array Nat := Id.run do
+  let mut out : Array Nat := Array.mkEmpty fr.runs.size
+  let mut start := 0
+  let mut prevJump := true
+  for r in fr.runs do
+    let op := r.getOp
+    let isDest := match op with | some (.jump .jumpdest) => true | _ => false
+    if prevJump || isDest then start := r.pc
+    out := out.push start
+    prevJump := match op with | some (.jump .jump) | some (.jump .jumpi) => true | _ => false
+  return out
+
+/-- `--code`: per code hash and per (code hash, basic block) the instructions executed and their
+gas, and per frame its distinct basic blocks, basic-block executions and the largest repeat count
+of one block. Lines `C`, `B` and `F`, tab-separated. -/
+def codeDump (dir : System.FilePath) (out : System.FilePath) : IO UInt32 := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let codes ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap Nat (Nat × Nat))
+  let blocks ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap (Nat × Nat) (Nat × Nat))
+  let frames ← IO.mkRef (#[] : Array String)
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
+    fun (t : TxRun) (acc : Acc) => do
+      for fr in acc.frames do
+        if !fr.ranCode || fr.ctx.code.size == 0 then continue
+        let h := keccakNat fr.ctx.code
+        let gas := fr.instrGas
+        let starts := blockStarts fr
+        let mut cnt : Std.HashMap Nat Nat := {}
+        let mut execs := 0
+        let mut bm ← blocks.get
+        for i in [0:starts.size] do
+          let st := starts[i]!
+          let g := gas.getD i 0
+          let (a, b) := bm.getD (h, st) (0, 0)
+          bm := bm.insert (h, st) (a + 1, b + g)
+          if (fr.runs[i]?.map (·.pc)) == some st then
+            cnt := cnt.insert st (cnt.getD st 0 + 1)
+            execs := execs + 1
+        blocks.set bm
+        let fg := gas.foldl (· + ·) 0
+        codes.modify fun m => let (a, b) := m.getD h (0, 0); m.insert h (a + fr.runs.size, b + fg)
+        let mx := cnt.fold (fun a _ v => max a v) 0
+        frames.modify (·.push s!"F\t{addrHex fr.codeAddress}\t{t.index}:{fr.frame}\t{fr.runs.size}\t{cnt.size}\t{execs}\t{mx}\t{fg}")
+  let mut lines : Array String := #[]
+  for (h, (a, b)) in (← codes.get).toList do lines := lines.push s!"C\t{h}\t{a}\t{b}"
+  for ((h, st), (a, b)) in (← blocks.get).toList do lines := lines.push s!"B\t{h}:{st}\t{a}\t{b}"
+  lines := lines ++ (← frames.get)
+  IO.FS.writeFile out ("\n".intercalate lines.toList ++ "\n")
+  IO.println s!"wrote {lines.size} lines to {out}"
+  return 0
+
+/-- `--code-compare`: for each later dump, the share of instructions and gas in code hashes and in
+(code hash, basic block) pairs some earlier dump has; and the frames whose code address is in
+`heavy`, or the eight heaviest by gas, with their basic-block counts. -/
+def codeCompare (files : List String) (heavy : List String) : IO UInt32 := do
+  let mut seenC : Std.HashSet String := {}
+  let mut seenB : Std.HashSet String := {}
+  for f in files, i in [0:files.length] do
+    let ls := (← IO.FS.lines f).map (·.splitOn "\t")
+    if i > 0 then
+      let mut ci := 0; let mut cg := 0; let mut ti := 0; let mut tg := 0
+      let mut bi := 0; let mut bg := 0
+      for l in ls do
+        match l with
+        | ["C", k, a, b] =>
+          ti := ti + a.toNat!; tg := tg + b.toNat!
+          if seenC.contains k then ci := ci + a.toNat!; cg := cg + b.toNat!
+        | ["B", k, a, b] =>
+          if seenB.contains k then bi := bi + a.toNat!; bg := bg + b.toNat!
+        | _ => pure ()
+      IO.println s!"{f}: code seen before: instructions {fmt ci}/{fmt ti}, gas {fmt cg}/{fmt tg}; \
+        basic blocks seen before: instructions {fmt bi}/{fmt ti}, gas {fmt bg}/{fmt tg}"
+    for l in ls do
+      match l with
+      | ["C", k, _, _] => seenC := seenC.insert k
+      | ["B", k, _, _] => seenB := seenB.insert k
+      | _ => pure ()
+    let fs := (ls.filterMap fun l => match l with
+      | ["F", a, id, n, d, e, m, g] => some (a, id, n.toNat!, d.toNat!, e.toNat!, m.toNat!, g.toNat!)
+      | _ => none)
+    let top := (fs.qsort fun x y => x.2.2.2.2.2.2 > y.2.2.2.2.2.2).toList.take 8
+    let pick := fs.toList.filter fun x => heavy.any fun h => x.1.startsWith h
+    for (a, id, n, d, e, m, g) in (pick ++ top).eraseDups do
+      IO.println s!"  {a} tx:frame {id}: instructions {fmt n}, gas {fmt g}, distinct basic blocks {d}, \
+        basic-block executions {fmt e}, largest repeat {fmt m}"
+  return 0
+
 end Dreggference.Evm.BlockCost
 
 def main (args : List String) : IO UInt32 := do
   match args with
   | "--compare" :: files => Dreggference.Evm.BlockCost.compare files 20000
+  | ["--code", dir, out] => Dreggference.Evm.BlockCost.codeDump dir out
+  | "--code-compare" :: rest =>
+    let (heavy, files) := rest.partition (·.startsWith "0x")
+    Dreggference.Evm.BlockCost.codeCompare files heavy
   | [dir] => Dreggference.Evm.BlockCost.run dir none 11000 182
   | [dir, a] => Dreggference.Evm.BlockCost.run dir (a.toNat?.map (·.toFloat / 1000.0)) 11000 182
   | [dir, a, pa, pk] =>
