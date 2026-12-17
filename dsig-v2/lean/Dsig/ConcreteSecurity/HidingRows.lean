@@ -156,7 +156,9 @@ theorem hidingRows_opening (r : Row) (hr : r ∈ hidingRows) :
     r.OpeningSound ∧ r.soundness ≤ Frac.twoNeg 128 := by
   have h := List.all_eq_true.mp hidingRows_check r hr
   simp only [Bool.and_eq_true] at h
-  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1⟩
+  have h128 := List.all_eq_true.mp
+    (by decide : hidingRows.all (fun r => decide (128 ≤ r.soundnessBits)) = true) r hr
+  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1 (of_decide_eq_true h128)⟩
 
 theorem hidingRows_layout :
     hidingRows.all (fun r => (⟨⟨r, .merged, .full⟩, 16⟩ : Dsig.Cost.HidingPlan).valid) = true := by

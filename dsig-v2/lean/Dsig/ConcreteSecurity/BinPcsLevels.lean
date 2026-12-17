@@ -200,6 +200,7 @@ def envelope (t : Target) (k : Nat) (e : Frac) : Frac :=
   | .classical128 => classicalRomEnvelope e
   | .qrom128 | .qrom148 => qromEnvelope k e
   | .common128 => e
+  | .everyday80 => Row.everyday80Envelope k e
 
 def soundness (lr : LevelRow) : Frac := envelope lr.target lr.challengeRounds lr.rbr
 
@@ -249,6 +250,7 @@ theorem levelOk_single {r : Row} (h : r.levelOk = true) : (⟨[r]⟩ : LevelRow)
   · exact Frac.le_trans (Dsig.Spine.qromEnvelope_mono (Nat.le_refl _) hr) h2
   · exact Frac.le_trans (Dsig.Spine.qromEnvelope_mono (Nat.le_refl _) hr) h2
   · exact Frac.le_trans hr h2
+  · exact Frac.le_trans (Row.everyday80Envelope_mono hr) h2
 
 end LevelRow
 

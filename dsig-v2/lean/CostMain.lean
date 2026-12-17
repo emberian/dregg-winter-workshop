@@ -15,21 +15,15 @@ import Dsig.Cost.LevelRates
   fewer expected bytes when the shortest path charges a later stage's fibers as the wire does.
 * `cost-model plan-table-shapes from to`: the shapes the measurement table times, one line each,
   for `cargo run --release -p dsig-binfield --example binpcs_plan_table -- measure`.
-* `cost-model profile from to`: per size, today's shipped rows (`classical128`, `qrom128`) and the
-  `common128` rows by destination (`Dsig.Cost.Profile`: `chain`, `offchain`), each with expected
-  bytes, one-core prover time, the opening's Solana compute units and upload transactions and its
-  calldata gas; and the hiding lead of each destination with its data bits.
-* `cost-model profile-rows-write from to`: writes those `common128` rows, transparent and hiding,
-  as `Dsig/ConcreteSecurity/CommonRows.lean` with their `meets` and `tight` checks and pinned lines,
-  and as the Rust tables `crates/dsig-binfield/src/pcs_common_rows.rs`.
-* `cost-model levels [from to]`: per size (default `2^26` to `2^30`) and target (`classical128`,
-  `qrom128`), the shipped row's stages at single rates and split into segments of decreasing rate
-  (`Dsig.Cost.LevelRates`, the accounting of `Dsig.ConcreteSecurity.BinPcsLevels`): expected bytes,
-  one-core encode, opening and grinding times, the hiding data capacity, and each segment's rate,
-  folds, agreement, list bound, queries and grinding.
-* `cost-model levels-best from to`: per size, target (`classical128`, `qrom128`, `common128`) and
-  destination (`Dsig.Cost.Profile`), the single-rate row `bestFor` chooses and the per-level split
-  of its stages with the least score (`LevelRates.bestLevel`), each with its score.
+* `cost-model profile from to`: per size, today's shipped row (Everyday80 on `classical128` rows,
+  48-byte digests) and, by destination (`Dsig.Cost.Profile`: `chain`, `offchain`), the rows and
+  hiding leads of `everyday80`, `common128` and `classical128`: one-core prover time, and at 32, 40
+  and 48-byte digests the expected bytes, the opening's Solana compute units and upload
+  transactions and its calldata gas.
+* `cost-model profile-rows-write from to`: writes the `common128` rows, transparent and hiding,
+  as `Dsig/ConcreteSecurity/CommonRows.lean` and `crates/dsig-binfield/src/pcs_common_rows.rs`.
+* `cost-model everyday-rows-write from to`: the same for `everyday80`, as
+  `Dsig/ConcreteSecurity/EverydayRows.lean` and `crates/dsig-binfield/src/pcs_everyday_rows.rs`.
 * `cost-model hiding [from] [to]`: per size and target, the hiding plan of today (the transparent
   row) and the best valid hiding plan for each first fold `5..8`: data bits, expected opening
   bytes at one claim, the row.
@@ -163,7 +157,9 @@ theorem hidingRows_opening (r : Row) (hr : r ∈ hidingRows) :
     r.OpeningSound ∧ r.soundness ≤ Frac.twoNeg 128 := by
   have h := List.all_eq_true.mp hidingRows_check r hr
   simp only [Bool.and_eq_true] at h
-  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1⟩
+  have h128 := List.all_eq_true.mp
+    (by decide : hidingRows.all (fun r => decide (128 ≤ r.soundnessBits)) = true) r hr
+  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1 (of_decide_eq_true h128)⟩
 
 theorem hidingRows_layout :
     hidingRows.all (fun r => (⟨⟨r, .merged, .full⟩, 16⟩ : Dsig.Cost.HidingPlan).valid) = true := by
@@ -225,20 +221,15 @@ open Dsig.Cost.Profile in
 def profileCmd (lo hi : Nat) : IO UInt32 := do
   let out ← IO.getStdout
   for n in [lo:hi+1] do
-    let today := fun (t : Target) => (shippedRow n t).map fun r =>
+    let today := (shippedRow n .classical128).map fun r =>
       (r, ((⟨r, .merged, .full⟩ : Opening).expectedBytes 1).total)
-    IO.println (line s!"{n}\ttoday-classical128" (today .classical128))
-    IO.println (line s!"{n}\ttoday-qrom128" (today .qrom128))
+    IO.println (line s!"{n}\ttoday(everyday80-on-classical128)" today)
     for d in [Destination.chain, Destination.offchain] do
-      IO.println (line s!"{n}\tcommon128-{d.code}" (bestFor d n .common128))
-      match hidingLead d n .common128 with
-      | some c => IO.println (line s!"{n}\tcommon128-{d.code}-hiding data_bits={c.dataBits}" (some (c.plan.opening.row, c.bytes)))
-      | none => IO.println s!"{n}\tcommon128-{d.code}-hiding\tnone"
-    match (inherited n .classical128, leadOf (allCandidates n .classical128)) with
-    | (some a, some b) =>
-      IO.println (line s!"{n}\ttoday-hiding-inherited data_bits={a.dataBits}" (some (a.plan.opening.row, a.bytes)))
-      IO.println (line s!"{n}\ttoday-hiding-own-fold data_bits={b.dataBits}" (some (b.plan.opening.row, b.bytes)))
-    | _ => pure ()
+      for t in [Target.everyday80, .common128, .classical128] do
+        IO.println (line s!"{n}\t{t.code}-{d.code}" (bestFor d n t))
+        match hidingLead d n t with
+        | some c => IO.println (line s!"{n}\t{t.code}-{d.code}-hiding data_bits={c.dataBits}" (some (c.plan.opening.row, c.bytes)))
+        | none => IO.println s!"{n}\t{t.code}-{d.code}-hiding\tnone"
     out.flush
   return 0
 
@@ -275,99 +266,123 @@ info: {"\n".intercalate (rows.map Row.line)}
 #guard_msgs in
 #eval IO.println (\"\\n\".intercalate ({name}.map Row.line))"
 
-/-- The Rust table `crates/dsig-binfield/src/pcs_common_rows.rs`: the four sets of
-`CommonRows.lean`, in the same order, as `BinPlan` constants. -/
-def commonRust (lo hi : Nat) (sets : List (String × String × List Row)) : String :=
+/-- A Rust table of row sets (`crates/dsig-binfield/src/pcs_*_rows.rs`), as `BinPlan` constants in
+the Lean module's order. -/
+def rowsRust (cmd moduleName rustTarget header : String) (lo hi : Nat)
+    (sets : List (String × String × List Row)) : String :=
   let consts := sets.map fun (name, doc, rows) =>
     s!"/// {doc}\npub const {name}: &[BinPlan] = &[\n{"\n".intercalate (rows.map rowRust)}\n];"
-  s!"//! The common profile's rows by destination (`BinTarget::Common128`): per size, the row a proof
-//! posted to or verified on a chain takes and the row a proof only folded or joined off chain takes,
-//! transparent and hiding.
+  s!"{header}
 //!
-//! Generated by `lake exe cost-model profile-rows-write {lo} {hi}` (`dsig-v2/lean/CostMain.lean`); do not edit.
-//! Lean `Dsig.ConcreteSecurity.CommonRows` proves every row meets `common128` and misses it with
+//! Generated by `lake exe cost-model {cmd} {lo} {hi}` (`dsig-v2/lean/CostMain.lean`); do not edit.
+//! Lean `Dsig.ConcreteSecurity.{moduleName}` proves every row meets its target and misses it with
 //! one query fewer, and that every hiding row's plan is valid; `tests/lean_binpcs_plan.rs` holds
 //! these tables to the Lean lines.
 
 use super::BinPlan;
-use crate::pcs::BinTarget::Common128;
+use crate::pcs::BinTarget::{rustTarget};
 
 {"\n\n".intercalate consts}
 "
 
-open Dsig.Cost.Profile in
-def profileRowsWriteCmd (lo hi : Nat) : IO UInt32 := do
+/-- One target's rows by destination, transparent and hiding, written as a Lean module (checked
+by the kernel, lines pinned) and a Rust table. -/
+def destinationRowsWrite (t : Target) (cmd moduleName rustFile lean rust doc rustHeader : String)
+    (lo hi : Nat) : IO UInt32 := do
   let sizes := (List.range (hi + 1 - lo)).map (lo + ·)
-  let transparent := fun (d : Destination) => sizes.filterMap fun n => (bestFor d n .common128).map (·.1)
-  let hidingOf := fun (d : Destination) =>
-    let cs := (List.range (hi + 2 - lo)).map fun i => hidingFor d (lo + i) .common128
+  let transparent := fun (d : Dsig.Cost.Profile.Destination) =>
+    sizes.filterMap fun n => (Dsig.Cost.Profile.bestFor d n t).map (·.1)
+  let hidingOf := fun (d : Dsig.Cost.Profile.Destination) =>
+    let cs := (List.range (hi + 2 - lo)).map fun i => Dsig.Cost.Profile.hidingFor d (lo + i) t
     (List.range (hi + 1 - lo)).flatMap fun i =>
       (hidingRowsFrom (cs.getD i []) (cs.getD (i + 1) [])).map (·.plan.opening.row)
   let chain := transparent .chain
   let off := transparent .offchain
   let hChain := hidingOf .chain
   let hOff := hidingOf .offchain
+  let docs := ["Transparent rows for proofs that go on a chain, one a size.",
+    "Transparent rows for proofs that stay off chain, one a size.",
+    "Hiding rows for proofs that go on a chain, per size in the order they are tried.",
+    "Hiding rows for proofs that stay off chain, per size in the order they are tried."]
+  let leanNames := [s!"{lean}ChainRows", s!"{lean}OffchainRows", s!"{lean}HidingChainRows", s!"{lean}HidingOffchainRows"]
+  let rustNames := [s!"{rust}_CHAIN_ROWS", s!"{rust}_OFFCHAIN_ROWS", s!"{rust}_HIDING_CHAIN_ROWS", s!"{rust}_HIDING_OFFCHAIN_ROWS"]
+  let sets := [chain, off, hChain, hOff]
+  let leanSets := "\n\n".intercalate ((List.range 4).map fun i =>
+    commonSet (leanNames.getD i "") (docs.getD i "") (sets.getD i []))
   let body := s!"import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.Cost.Opening
 
 /-!
-# The common profile's rows, by destination
+{doc}
 
-Generated by `lake exe cost-model profile-rows-write {lo} {hi}` (`dsig-v2/lean/CostMain.lean`); do not edit.
+Generated by `lake exe cost-model {cmd} {lo} {hi}` (`dsig-v2/lean/CostMain.lean`); do not edit.
 
-Rows of the binary-field opening at `Target.common128` (every round's error at most `2^-128` under
-the accounting of `BinPcsPlan`: the Johnson radius with the `[CWYZ26]` affine fold, grinding
-credited in full, 32-byte digests, no adversary query budget), `2^{lo}` to `2^{hi}` bits, chosen by
-`Dsig.Cost.Profile.bestFor`: `commonChainRows` for proofs posted to or verified on a chain (fewest
-bytes, one-core proving valued at 10 ms a kilobyte), `commonOffchainRows` for proofs only folded or
-joined off chain (0.3 ms a kilobyte). `commonHidingChainRows` and `commonHidingOffchainRows` are the
-hiding plans a size tries in order (`Dsig.Cost.hidingRowsFrom`) at those rows' rate and grinding.
+Rows `2^{lo}` to `2^{hi}` bits, chosen by `Dsig.Cost.Profile.bestFor`: `{lean}ChainRows` for proofs
+posted to or verified on a chain (fewest bytes, one-core proving valued at 10 ms a kilobyte),
+`{lean}OffchainRows` for proofs only folded or joined off chain (0.3 ms a kilobyte).
+`{lean}HidingChainRows` and `{lean}HidingOffchainRows` are the hiding plans a size tries in order
+(`Dsig.Cost.hidingRowsFrom`) at those rows' rate and grinding.
 
 Every row meets the target and misses it with one query fewer (`_check`, by kernel reduction), so
 it has the verifier statement `Row.OpeningSound` (`_opening`), conditional as that statement is on
 `CWYZ26_AffineBaseFoldSound` at the row's shape; every hiding row's plan is `HidingPlan.valid` with
-16 uniform rows (`commonHiding_layout`).
-
-The same command writes the Rust tables (`crates/dsig-binfield/src/pcs_common_rows.rs`); the lines
-pinned after each set are recomputed from them by `crates/dsig-binfield/tests/lean_binpcs_plan.rs`.
+16 uniform rows (`{lean}Hiding_layout`). The same command writes the Rust tables
+(`crates/dsig-binfield/src/{rustFile}`); the lines pinned after each set are recomputed from them by
+`crates/dsig-binfield/tests/lean_binpcs_plan.rs`.
 -/
 
 namespace Dsig.ConcreteSecurity.BinPcsPlan
 
 set_option exponentiation.threshold 4096
 
-{commonSet "commonChainRows" "Transparent rows for proofs that go on a chain, one a size." chain}
+{leanSets}
 
-{commonSet "commonOffchainRows" "Transparent rows for proofs that stay off chain, one a size." off}
-
-{commonSet "commonHidingChainRows" "Hiding rows for proofs that go on a chain, per size in the order they are tried." hChain}
-
-{commonSet "commonHidingOffchainRows" "Hiding rows for proofs that stay off chain, per size in the order they are tried." hOff}
-
-theorem commonHiding_layout :
-    (commonHidingChainRows ++ commonHidingOffchainRows).all
+theorem {lean}Hiding_layout :
+    ({lean}HidingChainRows ++ {lean}HidingOffchainRows).all
       (fun r => (⟨⟨r, .merged, .full⟩, 16⟩ : Dsig.Cost.HidingPlan).valid) = true := by
   decide +kernel
 
-#assert_std_axioms commonChainRows_opening commonOffchainRows_opening commonHidingChainRows_opening
-  commonHidingOffchainRows_opening commonHiding_layout
+#assert_std_axioms {lean}ChainRows_opening {lean}OffchainRows_opening {lean}HidingChainRows_opening
+  {lean}HidingOffchainRows_opening {lean}Hiding_layout
 
 end Dsig.ConcreteSecurity.BinPcsPlan
 "
-  IO.FS.writeFile "Dsig/ConcreteSecurity/CommonRows.lean" body
-  IO.FS.writeFile "../crates/dsig-binfield/src/pcs_common_rows.rs" (commonRust lo hi
-    [("COMMON_CHAIN_ROWS", "Transparent rows for proofs that go on a chain, one a size.", chain),
-     ("COMMON_OFFCHAIN_ROWS", "Transparent rows for proofs that stay off chain, one a size.", off),
-     ("COMMON_HIDING_CHAIN_ROWS", "Hiding rows for proofs that go on a chain, per size in the order they are tried.", hChain),
-     ("COMMON_HIDING_OFFCHAIN_ROWS", "Hiding rows for proofs that stay off chain, per size in the order they are tried.", hOff)])
+  IO.FS.writeFile s!"Dsig/ConcreteSecurity/{moduleName}.lean" body
+  IO.FS.writeFile s!"../crates/dsig-binfield/src/{rustFile}" (rowsRust cmd moduleName (targetRust t) rustHeader lo hi
+    ((List.range 4).map fun i => (rustNames.getD i "", docs.getD i "", sets.getD i [])))
   IO.println s!"{chain.length} chain, {off.length} offchain, {hChain.length} hiding chain, {hOff.length} hiding offchain rows"
   return 0
 
+def profileRowsWriteCmd (lo hi : Nat) : IO UInt32 :=
+  destinationRowsWrite .common128 "profile-rows-write" "CommonRows" "pcs_common_rows.rs" "common" "COMMON"
+    "# The common profile's rows, by destination
+
+Rows of the binary-field opening at `Target.common128` (every round's error at most `2^-128` under
+the accounting of `BinPcsPlan`: the Johnson radius with the `[CWYZ26]` affine fold, grinding
+credited in full, 32-byte digests, no adversary query budget). A comparison profile; no deployment
+defaults to it."
+    "//! The common profile's rows by destination (`BinTarget::Common128`): per size, the row a proof
+//! posted to or verified on a chain takes and the row a proof only folded or joined off chain takes,
+//! transparent and hiding." lo hi
+
+def everydayRowsWriteCmd (lo hi : Nat) : IO UInt32 :=
+  destinationRowsWrite .everyday80 "everyday-rows-write" "EverydayRows" "pcs_everyday_rows.rs" "everyday" "EVERYDAY"
+    "# The Everyday80 tier's own rows, by destination
+
+Rows of the binary-field opening at `Target.everyday80`, the tier by its definition: soundness at
+most `2^-80` against `2^40` quantum queries and at most `2^-104` against `2^64` classical queries
+(`Row.everyday80Envelope`, both `[CDHZ25]` and ROM envelopes at 32-byte digests, grinding credited at
+half), under the accounting of `BinPcsPlan` (the Johnson radius with the `[CWYZ26]` affine fold).
+The default hiding tier; it ran on `classical128` rows (`2^-192` a round, 48-byte digests) before."
+    "//! The Everyday80 tier's own rows by destination (`BinTarget::Everyday80`): per size, the row a
+//! proof posted to or verified on a chain takes and the row a proof only folded or joined off chain
+//! takes, transparent and hiding." lo hi
 
 def parseTarget : String → Target
   | "q" => .qrom128
   | "q148" => .qrom148
   | "common128" => .common128
+  | "e80" => .everyday80
   | _ => .classical128
 
 def planTableWriteCmd : IO UInt32 := do
@@ -422,6 +437,7 @@ def main (args : List String) : IO UInt32 := do
   | ["levels-best", a, b] => levelsBestCmd a.toNat! b.toNat!
   | ["profile", a, b] => profileCmd a.toNat! b.toNat!
   | ["profile-rows-write", a, b] => profileRowsWriteCmd a.toNat! b.toNat!
+  | ["everyday-rows-write", a, b] => everydayRowsWriteCmd a.toNat! b.toNat!
   | ["plan-table-write"] => planTableWriteCmd
   | ["plan-table-exact"] => do
     let gaps := PlanTable.exactGaps shippedRows
