@@ -181,7 +181,7 @@ theorem pair_exact {base : List Sequent} {xs : List Claim} {a b : Sequent} :
   · rintro rfl
     exact .pair
 
-theorem tooth_beta : Layer [] [] (.hol (decL (exArena 1) exTables 10,
+example : Layer [] [] (.hol (decL (exArena 1) exTables 10,
     decTm (exArena 1) exTables 9)) :=
   .hol (d := exDag 1 0) (imports := []) ex_accepted rfl
 
@@ -222,8 +222,9 @@ theorem wf : WellFounded (fun p v => p ∈ g.parents v) :=
 
 /-- Starting only with root acceptance, isolate a failed local check
     on the cone, exhibit a finite-log collision, or derive every claim.
-    The refinement premise mentions just one invocation and its inputs.
-    It does not grant validity of any parent. -/
+    The refinement premise `refines` mentions just one invocation and its
+    inputs. It does not grant validity of any parent. No `Log` instance
+    discharges it; `GuestRefinement.counter_sound` reduces it to `extract`. -/
 theorem sound (base : List Sequent)
     (refines : ∀ xs w out, g.check xs w out = true → Layer base xs out)
     (root : V) (ok : g.accepted root) :
@@ -268,6 +269,8 @@ structure Charges (root : V) where
   exactCone : ∀ v, v ∈ nodes ↔ InCausalCone g.parents v root
   cap : nodes.length ≤ 2^20
 
+/-- `Log.sound` at the root, plus a sum bound: any per-vertex `err` at most
+2^-148 over at most 2^20 charged vertices sums to at most 2^-128. -/
 theorem budgeted (base : List Sequent)
     (refines : ∀ xs w out, g.check xs w out = true → Layer base xs out)
     (root : V) (ok : g.accepted root) (bill : g.Charges root)
@@ -323,8 +326,7 @@ theorem checked :
   · exact .hol (d := right) (h := 10) (c := 9) (imports := [fact 9]) (by decide) rfl
   · exact .hol (d := join) (h := 10) (c := 9) (imports := [fact 12, fact 9]) (by decide) rfl
 
-theorem wrong_import :
-    exports { join with axs := [(10,9),(10,12)] } 10 9 = false := by decide
+example : exports { join with axs := [(10,9),(10,12)] } 10 9 = false := by decide
 
 theorem linked : Deriv [] (fact 9).1 (fact 9).2 := by
   obtain ⟨seed,l,r,j⟩ := checked
@@ -337,6 +339,6 @@ theorem linked : Deriv [] (fact 9).1 (fact 9).2 := by
 
 end Diamond
 
-#assert_std_axioms Diamond.linked Diamond.wrong_import counter_trace leaf_exact discharge pair_exact Layer.sound Log.sound Log.budgeted
+#assert_std_axioms Diamond.linked counter_trace leaf_exact discharge pair_exact Layer.sound Log.sound Log.budgeted
 
 end PanZk.Zkvm.GuestInduction
