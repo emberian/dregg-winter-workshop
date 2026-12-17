@@ -31,9 +31,9 @@ and Fiat–Shamir soundness for that profile are still under study.
 | `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs. The unit runs `protocol_lab_serve`, which is a cargo example of `dreggference-node`, not an installed binary target |
 | `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
-| `dreggfi-sponsor` | hbox | Persistent submission journal, signature budget, verification stages and worker collection |
+| `dreggfi-sponsor` | hbox | `payword-settlement sponsor`: persistent submission journal, signature budget and worker collection; polls the operator supervisor over Tailscale with requests signed by the fee payer |
 | `dreggfi-model` | persvati | GGUF digest and optional client reports |
-| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
+| `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers; serves the sponsor routes and records a settlement only after its own Devnet read |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`.
 Each network has one description under [ops/network](../../dreggference/web/ops/network): `devnet.json` holds the addresses of these four hosts and `local.json` a loopback stack. The gateway reads its `gateway` object, `market-node` its `market` object and `fi-stack` its `stack` object. No address is compiled into the gateway. The worker listens on loopback only and is reached by its iroh endpoint ID (see Reaching a worker). WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
@@ -351,6 +351,51 @@ Steps, after the bring-up created the program and pool:
    all of them.
 
 ### Spine settlement on chain
+
+What changed. The relay settles every JoinSplit of `DRGPOOL5` notes with
+opcode 103 (proof consumed on chain, both nullifier markers created, both
+outputs appended), the WIBE sweep included. It creates no `ZkSpineVault`
+and sends none of its instructions; that program is the operatorless
+agent's. A sweep request now carries an SBF-form proof, its bound
+`recipient` and `output_tree: pool5_l1`. A JoinSplit
+asking for `layerless_spine` with `DRGPOOL5` inputs is refused. The
+relay's Dark CoW order book is retired: `/v1/intent/swap` accepts only
+`atomic_flash_swap`, and two wallets trading with each other prove both
+legs under RFQ (opcode 115). The relay holds no maker's fill secret.
+
+What stays with one trusted party: `pqtlsn` fiat escrows. An escrow is a
+CoReceipt note that the relay releases against the notary committee's
+endorsement of a fiat payment; until a program arm checks that
+endorsement on chain, the escrow, its change, its proceeds and the
+`DRGPOOL5` nullifiers its funding spent live only in the relay's ledger
+(the spine tree), and are lost or respendable on `DRGPOOL5` if
+`ledger.json` is lost. Putting only the funding on chain would let the
+maker cancel the escrow on chain (opcode 101) after an off-chain release.
+
+The relayer's note key is `relayer_note.key` in the state directory, 32
+random bytes, `0600`. The program gains opcodes 120 (a publisher appends a pair of association
+roots to its own account of a pool) and 121 (a batch of two association
+proofs checked against those roots, in the transaction of the 103 whose
+links they answer). The relay does not send 120 or 121 yet.
+
+On the fresh deployment, after the relay starts as in Installation:
+
+1. Check the note key: `stat -c %a <state dir>/relayer_note.key` prints
+   `600`, and `relayer_owner_root` in `/v1/status` is that key's owner
+   root (the relay derives it at every start). Add `relayer_note.key` to
+   the key backups; without it the relay's own notes cannot be spent.
+2. Check the routes: a `layerless_spine` request spending `DRGPOOL5`
+   notes answers 400, a `direct_l1` send settles and its signature shows
+   opcode 103 on the explorer, and `/v1/intent/swap` with
+   `settlement_mode: dark_cow_netting` answers 400.
+3. Back up `ledger.json` with the keys: it is the only record of fiat
+   escrows (above).
+
+A second relay can settle `DRGPOOL5` JoinSplits on the same pool: it needs
+the pool's `config.json`, its own funded fee payer and its own note key;
+the verifier keys are on chain, and its `DRGPOOL5` mirror rebuilds from
+the pool's `DRGLEAF1`/`DRGMEMO1` logs. It cannot serve the first relay's
+fiat escrows: they exist only in that relay's ledger.
 
 ### Enrolling an operator
 
