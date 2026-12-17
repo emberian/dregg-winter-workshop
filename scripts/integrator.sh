@@ -505,8 +505,12 @@ sbf_build() { # cycle
   local P; P=$(hroot hbox)
   if ! grep -qE '^(dreggference/crates|dsig-v2/crates|identity/|qsag/crates)/|^Cargo\.lock$' "$ST/changed.used.$1" \
     && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/qsag_solana_sbf.so" < /dev/null; then return 0; fi
-  JOB_TARGET=$P/target-sbf rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; rm -rf $P/sbf/next && mkdir -p $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-program/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dsig-v2/crates/dsig-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-col-dispute/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path qsag/crates/qsag-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && rm -rf $P/sbf/current && mv $P/sbf/next $P/sbf/current"
-  echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
+  # Each image builds on its own and replaces only its own file in sbf/current, so one program that
+  # does not build keeps its last good image and does not hold back the others. qsag's treasury
+  # builds as qsag/docs/SOLANA_PQ_CUSTODY.md says (SBPFv3, --ignore-rust-version: its crates
+  # declare the workspace's rust 1.99.1, above the platform tools' 1.89).
+  JOB_TARGET=$P/target-sbf rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=''; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x='' && case \$m in qsag/*) x='--arch v3 -- --locked --ignore-rust-version' ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
 # The web app's wasm (gitignored outputs in dreggference/web/public: the two wallet vaults, the
@@ -558,9 +562,25 @@ lean_loop() {
     hssh persvati "cat $P/logs/$id/verdict.tsv" < /dev/null 2>/dev/null | grep '^lean:' > "$ST/lean-new.tsv"
     { [ -f "$ST/lean.tsv" ] && awk -F'\t' 'NR==FNR{n[$1]=1; next} !($1 in n)' "$ST/lean-new.tsv" "$ST/lean.tsv"; cat "$ST/lean-new.tsv"; } > "$ST/lean.tsv.new"
     mv "$ST/lean.tsv.new" "$ST/lean.tsv"
+    lean_budget "$P/logs/$id/lean-budget.tsv" "$P/src"
     echo "$id finished $(date '+%H:%M:%S'): $(awk -F'\t' '{printf "%s %s %ss; ", $1, $2, $3}' "$ST/lean-new.tsv") logs $P/logs/$id" > "$ST/lean-run"
     write_verdict
   done
+}
+
+# Ember's budget for a Lean module (2026-12-17): under 2 GB and under 60 s. Each pass's per-module log
+# (scripts/lean_budget.sh) joins lean-budget.tsv, newest line per module; the report names the
+# modules over budget with owner and last commit (lean-budget.txt), and lean-budget-counts.log keeps
+# the count per pass so the verdict shows its direction.
+lean_budget() { # remote log, remote tree root
+  local new=$ST/lean-budget.new n prev
+  hssh persvati "cat $1 2>/dev/null" < /dev/null > "$new"
+  [ -s "$new" ] || { rm -f "$new"; return 0; }
+  { [ -f "$ST/lean-budget.tsv" ] && awk -F'\t' 'NR==FNR{k[$1"/"$2]=1; next} !(($1"/"$2) in k)' "$new" "$ST/lean-budget.tsv"; cat "$new"; } > "$ST/lean-budget.tsv.next"
+  mv "$ST/lean-budget.tsv.next" "$ST/lean-budget.tsv"; rm -f "$new"
+  (cd "$REPO" && bash scripts/lean_budget.sh report "$ST/lean-budget.tsv" "$2") > "$ST/lean-budget.txt" 2>/dev/null
+  n=$(grep -c . "$ST/lean-budget.txt"); prev=$(tail -1 "$ST/lean-budget-counts.log" 2>/dev/null | awk '{print $2}')
+  echo "$(date '+%H:%M') $n $(cut -f2 "$ST/lean-budget.tsv" | sort -u | grep -c .)" >> "$ST/lean-budget-counts.log"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -695,6 +715,7 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
     echo; echo "Standalone workspaces:"
     for f in "$ST"/standalone/*.status; do [ -f "$f" ] && printf '  %-48s %s\n' "$(basename "$f" .status | tr _ /)" "$(cat "$f")"; done
     echo; echo "Lean projects (persvati; $(cat "$ST/lean-run" 2>/dev/null)):"; column -t -s "$(printf '\t')" "$ST/lean.tsv" 2>/dev/null | sed 's/^/  /'
+    echo; echo "Lean modules over budget (2 GB or 60 s; modules compiled since the guard was wired, newest measure):"; sed 's/^/  /' "$ST/lean-budget.txt" 2>/dev/null
     echo; echo "Tests (slow loop, hbox): batch ${cyc:-none} on snapshot ${snap:-none} took ${csecs:-?} s."
     echo "Fast gate: $(cat "$ST/fastgate.txt" 2>/dev/null)"
     echo "SBF images (hbox sbf/current): $(cat "$ST/sbf.txt" 2>/dev/null)"
@@ -718,6 +739,11 @@ write_verdict() { # from the loops' state files; called by each loop when it fin
       echo "Compile: RED, $n error(s) (fast pass ${fid:-?} of the working tree, ${fsecs:-?} s):"
       grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort | uniq -c | awk '{printf "    %s (%d)\n", $2, $1}'
       [ "$n" = 0 ] && grep -m1 -E '^error' "$ST/logs/$flid.log" 2>/dev/null | sed 's/^/    /' | cut -c1-200
+    fi
+    if [ -f "$ST/lean-budget-counts.log" ]; then
+      local bn bp bm
+      read -r _ bn bm < <(tail -1 "$ST/lean-budget-counts.log"); bp=$(tail -2 "$ST/lean-budget-counts.log" | head -1 | awk '{print $2}')
+      echo "Lean budget (2 GB, 60 s): $bn of $bm modules measured are over ($( [ "$bn" -lt "${bp:-$bn}" ] && echo "down from $bp" || { [ "$bn" -gt "${bp:-$bn}" ] && echo "up from $bp" || echo "unchanged"; } )); worst: $(head -3 "$ST/lean-budget.txt" | awk '{print $4 " (" $1 " MiB, " $3 ")"}' | sed 's#^.*/##' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
     fi
     {
       for f in "$ST"/standalone/*.status; do [ -f "$f" ] && grep -q '^red' "$f" && echo "standalone: $(basename "$f" .status | tr _ /)"; done
