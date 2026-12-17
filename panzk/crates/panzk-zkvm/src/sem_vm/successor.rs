@@ -108,6 +108,46 @@ impl SemVmProgram {
     }
 }
 
+impl SemVmProgram {
+    /// The run grammar a registered verifier book takes for receipts of this proof's shape: a
+    /// line `bit_vars queries`, then per coprocessor run `tag sends products claims checks
+    /// header`, `checks` without the two per product and `header` the words the run absorbs
+    /// before its masks. The plan's structural runs are checked against the recorded verifier.
+    #[cfg(test)]
+    pub(crate) fn registered_grammar(
+        &self,
+        stmt: &SemVmStatement,
+        proof: &SemVmZkProof,
+        profile: BinZkProfile,
+    ) -> Result<String, SemVmError> {
+        let plan = self.zk_successor(stmt, &proof.trace_shape, profile)?;
+        plan.check_opening_shape(proof)?;
+        let (trace, _) = dsig_field::duplex::with_duplex_tap(|| self.verify_zk_and_record(stmt, profile, proof));
+        let trace = trace?;
+        assert_eq!(trace.uniform_plan.params.descriptor_words(), plan.descriptor_words());
+        let op = &plan.opening().params;
+        let mut grammar = format!("{} {}\n", op.bit_vars, op.queries);
+        let runs = plan.runs();
+        assert_eq!(runs.len(), trace.coprocessors.len());
+        let ends = trace.coprocessors.iter().skip(1).map(|c| c.a_run_off).chain([trace.a_cb_start]);
+        for ((r, c), end) in runs.iter().zip(&trace.coprocessors).zip(ends) {
+            assert_eq!((r.tag, r.sends, r.products), (c.family_tag as usize, c.sends, c.products));
+            let header = end.checked_sub(c.a_run_off + 5 * r.slots.len()).unwrap();
+            assert!(header > 0);
+            grammar.push_str(&format!(
+                "{} {} {} {} {} {}\n",
+                r.tag,
+                r.sends,
+                r.products,
+                r.claims.len(),
+                r.queries.len() - 2 * r.products,
+                header
+            ));
+        }
+        Ok(grammar)
+    }
+}
+
 impl SuccessorPlan {
     pub fn runs(&self) -> &[RunOrdinal] {
         &self.runs

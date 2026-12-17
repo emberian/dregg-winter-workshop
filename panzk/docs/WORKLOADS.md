@@ -226,6 +226,33 @@ before the rows past 2²¹ bits, 90 calls were 219,816 B under the plan table's
 108 MiB at 2²², about 200 MiB at 2²³ and 2²⁴. The prover of a batch holds
 every call's witness, and nothing is settled between its calls.
 
+Every pointer link (arena, hash, call and wide call) now runs its host and
+pointer segment claims as one ragged sum-check (`PointerLinkCo::shared_batches`,
+Lean `Dsig.Spine.SharedLinkBatch.shared_link_batch_sound`) instead of a claim
+batch per segment. A link with `h` hosts and `parts` target parts replaces its
+`2 h` host and pointer batches by one sum-check over the largest segment and
+makes `h + parts + 4` checks where it made `3 h + parts + 3`; each segment keeps
+its own claim, and the run absorbs one more header word. The same tests, hbox,
+December 17, bytes exact, both columns on one tree from before the switch was
+committed:
+
+| Workload | Before | Shared links | Mask slots | Everyday80 | Compact |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trivial | 74,904 B | 73,224 B | 219 | | |
+| Tab turn | 105,384 B | 100,848 B | 564 | | |
+| Payment, two debits | 105,048 B | 101,864 B | 542 | | |
+| Ledger append | 133,832 B | 128,760 B | 657 | | |
+| Tab batch, 1 call | 105,816 B | 104,520 B | 612 | 92,040 B | 98,024 B |
+| Tab batch, 2 calls | 143,528 B | 113,448 B | 829 | 100,104 B | 106,712 B |
+| Tab batch, 12 calls | 144,928 B | 138,512 B | 888 | 120,180 B | 108,588 B |
+| Tab batch, 90 calls | 173,352 B | 167,752 B | 989 | 147,240 B | none |
+
+The batch of two calls now fits the 2²⁰-bit class (opening 79,104 B), so a
+second call costs 8,928 B where it cost 37,712 B. On the tree of the commit
+that made the switch the mask slots and the part outside the opening are the
+same, and the openings differ by at most 1.4 KB (the tab turn 101,832 B, the
+batch of two 112,872 B, of ninety 168,952 B).
+
 A hiding table of 2²² to 2²⁴ bits opens under rows of its own
 (`SMALL_TABLE_ROWS`, Lean `SemTurnPlan`): against the plan table's rates and
 folds at those sizes without its grinding (182, 180 and 180 queries; 174,408 B,

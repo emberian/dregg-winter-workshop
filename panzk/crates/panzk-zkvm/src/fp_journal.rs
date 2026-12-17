@@ -3,7 +3,6 @@
 //! This experimental journal binds claims. It grants no effects.
 use super::*;
 use crate::sem_vm::HashSpongeKind;
-use dsig_field::duplex::with_duplex_tap;
 use std::{fs, io::Write, path::PathBuf};
 const BUDGET: DagPcdSecurityBudget = DagPcdSecurityBudget::ZERO_LOSS_128_1M;
 fn path(key: &str) -> PathBuf {
@@ -59,42 +58,9 @@ fn register() {
     let (stmt, proof) = input();
     let profile = BUDGET.node_zk_profile().unwrap();
     let plan = p.zk_successor(&stmt, &proof.trace_shape, profile).unwrap();
-    plan.check_opening_shape(&proof).unwrap();
-    // Measure the public framing of a verified reference. The run
-    // dimensions and query counts come from the verifier, never advice.
-    let (trace, _) = with_duplex_tap(|| p.verify_zk_and_record(&stmt, profile, &proof));
-    let trace = trace.unwrap();
     let op = &plan.opening().params;
-    assert_eq!(
-        trace.uniform_plan.params.descriptor_words(),
-        plan.descriptor_words()
-    );
-    let mut grammar = format!("{} {}\n", op.bit_vars, op.queries);
     let runs = plan.runs();
-    let ends = trace
-        .coprocessors
-        .iter()
-        .skip(1)
-        .map(|c| c.a_run_off)
-        .chain([trace.a_cb_start]);
-    assert_eq!(runs.len(), trace.coprocessors.len());
-    for ((r, c), end) in runs.iter().zip(&trace.coprocessors).zip(ends) {
-        assert_eq!(
-            (r.tag, r.sends, r.products),
-            (c.family_tag as usize, c.sends, c.products)
-        );
-        let header = end.checked_sub(c.a_run_off + 5 * r.slots.len()).unwrap();
-        assert!(header > 0);
-        grammar.push_str(&format!(
-            "{} {} {} {} {} {}\n",
-            r.tag,
-            r.sends,
-            r.products,
-            r.claims.len(),
-            r.queries.len() - 2 * r.products,
-            header
-        ));
-    }
+    let grammar = p.registered_grammar(&stmt, &proof, profile).unwrap();
     let digest = p.statement_commitment(&stmt, &proof.trace_shape).unwrap();
     let mut other = stmt.clone();
     other.arg0 ^= 1;

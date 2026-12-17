@@ -899,7 +899,7 @@ mod hiding {
     fn shared_segment_batches_hidden_roundtrip_and_view() {
         let f = fixture(2);
         let b = fixture(92);
-        let co = f.co.experimental_shared_batches();
+        let co = f.co.shared_batches();
         let proof = harness::run(&f.layout, &f.words, &co, Variant::default()).unwrap();
         assert_eq!(sent_for(&proof.inner, true).len(), co.hidden_shape(&f.layout).sends);
         harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &|p| sent_for(p, true));
@@ -1106,7 +1106,7 @@ fn shared_segment_batches_roundtrip_and_keep_all_terminals() {
         co.bound().bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap().tau_b[0]
     };
     let old_coin = first_coin(f.co.clone());
-    f.co = f.co.experimental_shared_batches();
+    f.co = f.co.shared_batches();
     assert_ne!(old_coin, first_coin(f.co.clone()));
     let after = f.co.hidden_shape(&f.layout);
     assert_eq!(prior.products, after.products);

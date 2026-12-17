@@ -1813,13 +1813,11 @@ pub struct SemOpeningShape {
     pub reduced_fibers: bool,
 }
 
-/// One run in the standard hiding schedule. The shared-batch count
-/// prices the experimental schedule with the same trace.
+/// One run in the standard hiding schedule and its mask slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SemMaskCost {
     pub family: &'static str,
     pub slots: usize,
-    pub experimental_shared_slots: usize,
 }
 
 /// Complete native execution trace of a [`SemVmProgram`], ready for 1-pass SIMD table assembly.
@@ -4233,7 +4231,9 @@ impl SemVmProgram {
         shape: &SemTraceShape,
     ) -> Result<Option<PointerLinkCo>, SemVmError> {
         let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, false)? else { return Ok(None) };
-        PointerLinkCo::new(layout, target, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
+        PointerLinkCo::new(layout, target, hosts)
+            .map(|co| Some(co.bound().shared_batches()))
+            .map_err(|e| SemVmError::Layout(format!("{kind:?} link: {e:?}")))
     }
 
     /// The transparent call/return link. Every trace has one: the entry's root call is a port.
@@ -4269,13 +4269,8 @@ impl SemVmProgram {
         let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, true)? else { return Ok(None) };
         let co = PointerLinkCo::new(layout, target, hosts)
             .map_err(|e| SemVmError::Layout(format!("{kind:?} zk link: {e:?}")))?
-            .bound();
-        // Test-only protocol comparison. Both the prover and fresh verifier
-        // must select this domain before building the mask plan.
-        #[cfg(test)]
-        if matches!(kind, LinkKind::Arena) && std::env::var_os("DSIG_SHARED_ARENA").is_some_and(|v| v == "1") {
-            return Ok(Some(co.experimental_shared_batches()));
-        }
+            .bound()
+            .shared_batches();
         Ok(Some(co))
     }
 
@@ -5121,17 +5116,9 @@ impl SemVmProgram {
         let cos = self.hidden_coprocessors(&plan, &exec.statement, &shape, None)?;
         let mut costs = Vec::new();
         macro_rules! collect_slots {
-            (3, $co:expr, $message:expr, $label:expr) => {{
-                let shared = (*$co).clone().experimental_shared_batches();
-                costs.push(SemMaskCost {
-                    family: $label,
-                    slots: ($co).hidden_shape(&plan.layout).slots().max(1),
-                    experimental_shared_slots: shared.hidden_shape(&plan.layout).slots().max(1),
-                });
-            }};
             ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
                 let slots = ($co).hidden_shape(&plan.layout).slots().max(1);
-                costs.push(SemMaskCost { family: $label, slots, experimental_shared_slots: slots });
+                costs.push(SemMaskCost { family: $label, slots });
             }};
         }
         visit_hidden!(cos, without_messages, collect_slots);
@@ -9280,7 +9267,6 @@ mod tests {
         assert_eq!(costs.len(), trace.coprocessors.len());
         for (cost, run) in costs.iter().zip(&trace.coprocessors) {
             assert_eq!(cost.slots, (run.sends + 3 * run.products).max(1));
-            assert!(cost.experimental_shared_slots <= cost.slots);
         }
         assert_eq!(trace.snapshot_call_idx + 1, prefix.calls.len());
         assert!(full.calls.starts_with(&prefix.calls));

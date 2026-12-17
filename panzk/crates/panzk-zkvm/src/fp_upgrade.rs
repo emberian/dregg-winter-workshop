@@ -67,6 +67,15 @@ fn produce() {
         start.elapsed()
     );
     save("upgrade.zolean", &bytes);
+    // The leaf grammar of `panzk-fp-pcs-emit --upgrade DIR grammar.txt`, from the recorder.
+    let (exec, _) = w.execute(&env).unwrap();
+    let ZoleanProof::Zk(proof) = &cert.proof else {
+        panic!("expected a hiding certificate")
+    };
+    let grammar = zklean_semvm_program()
+        .registered_grammar(&exec.statement, proof, BUDGET.node_zk_profile().unwrap())
+        .unwrap();
+    save("grammar.txt", grammar.as_bytes());
 }
 
 #[test]

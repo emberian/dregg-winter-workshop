@@ -68,11 +68,12 @@ impl SemVmProgram {
                 (1, 2)
             };
             (3, $co:expr, $p:expr) => {{
-                // Unshared batches. Index, two share sums, one row per
-                // host, one batch per lifted target, host and pointer.
+                // Index, two share sums, one row per host, one batch per
+                // lifted target, and one shared batch for every host and
+                // pointer segment, each segment keeping its own claim.
                 let h = ($co).hosts.len();
-                let n = ($co).target.parts.len() + 2 * h;
-                (n, 3 + h + n)
+                let parts = ($co).target.parts.len();
+                (parts + 2 * h, 3 + h + parts + usize::from(h != 0))
             }};
             (4, $co:expr, $p:expr) => {{
                 let mut claims = 0;
@@ -252,20 +253,37 @@ mod tests {
         let runs = prog.zk_query_ordinals(&exec.statement, &shape).unwrap();
         assert_eq!(
             runs.iter().map(|r| r.queries.len()).collect::<Vec<_>>(),
-            [4, 4, 20, 13, 4, 2, 2]
+            [4, 4, 17, 12, 4, 2, 2]
         );
         let end = runs.last().unwrap();
         assert_eq!(
             (end.slots.end, end.claims.end, end.queries.end),
-            (523, 14, 49)
+            (465, 14, 45)
         );
-        let mut zeros = vec![BinExt::ZERO; 563];
+        let mut zeros = vec![BinExt::ZERO; 505];
         assert!(check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));
         assert!(!check_bank_scales(&runs, 19, BinExt::ZERO, &zeros));
         zeros[57] = BinExt::ONE;
         assert!(!check_bank_scales(&runs, 20, BinExt::ZERO, &zeros));
         shape.region_lane_vars.clear();
         assert!(prog.zk_query_ordinals(&exec.statement, &shape).is_err());
+    }
+
+    /// Writes the counter leaf's run grammar as `counter.txt` into `DWW_WRITE_GRAMMARS`, the leaf
+    /// grammar of `panzk-fp-pcs-emit --inline DIR 20 Q counter.txt`.
+    #[test]
+    #[ignore = "proves the counter leaf; writes its registered grammar"]
+    fn counter_registered_grammar() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DWW_WRITE_GRAMMARS").unwrap());
+        let prog = counter();
+        let exec = prog
+            .execute(0, 0, 0, 1 << 20, [0; 4], vec![0, 17, 23, 41])
+            .unwrap();
+        let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
+        let options = SemProveOptions::new(SemHidingPolicy::new(profile), [0x42; 32]);
+        let proof = prog.prove(&exec, &options).unwrap();
+        let grammar = prog.registered_grammar(&exec.statement, &proof, profile).unwrap();
+        std::fs::write(dir.join("counter.txt"), grammar).unwrap();
     }
 
     // The caller has already checked this entire receipt. Independently

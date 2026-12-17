@@ -85,7 +85,7 @@ fn table_report(book: &SemVmProgram, exec: &SemExecution) {
     }
     println!("  mask slots {cop_slots} ({} bank words before the claim batch's)", 5 * cop_slots);
     for s in &slots {
-        println!("    slots {:<16} {:>6}  (shared batches {:>6})", s.family, s.slots, s.experimental_shared_slots);
+        println!("    slots {:<16} {:>6}", s.family, s.slots);
     }
 }
 

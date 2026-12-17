@@ -73,6 +73,18 @@ fn exercise(recursive: bool) {
     let p1 = issue(genesis, first, mid);
     let p2 = issue(mid, second, end);
     let sibling = issue(genesis, pair, end);
+    // The leaf grammars of a single payment and of the pair, the inputs of `panzk-fp-pcs-emit
+    // --positional --journal`; `registration.json` records each distinct one.
+    if let (true, Some(dir)) = (recursive, std::env::var_os("DWW_WRITE_GRAMMARS")) {
+        let profile = policy.profile().unwrap();
+        for (name, call, before, after, proof) in
+            [("grammar0", first, genesis, mid, &p1), ("grammar1", pair, genesis, end, &sibling)]
+        {
+            let stmt = call.statement(&program, root(before), root(after));
+            let grammar = program.registered_grammar(&stmt, proof, profile).unwrap();
+            std::fs::write(std::path::Path::new(&dir).join(name), grammar).unwrap();
+        }
+    }
     let start = || EndpointJournal::new(&program, policy, [7; 32], root(genesis)).unwrap();
     let mut journal = start();
     let (mut home, key) = make_test_lair(42, 16);
