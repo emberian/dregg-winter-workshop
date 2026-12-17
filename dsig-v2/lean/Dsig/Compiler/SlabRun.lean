@@ -11,7 +11,8 @@ computed, carried by the circuit instead of rebuilt by a solver.
 A `Def` names what determines a word: row `idx` of the circuit determines word `dst` (`dst`
 occurs once in the row, unshifted, in its `c` side: `rowDefines`, so the row is
 `w dst = (a & b) ⊕ (c without dst)`); row `idx` is the carry row of `dst` (`SlabDsl.carryRow`
-with a constant carry in, which fixes `dst` as the carries of its two operands: `carry_unique`);
+whose carry in is a constant `0` or `1` or the top bit of a word, which fixes `dst` as the carries
+of its two operands: `carry_unique`);
 or an instance of a call block determines its output words (for a coprocessor that is a
 function: `FnOk`). A list of `Def`s in an order in which each reads
 only the circuit's inputs and words defined before it (`stepsOk`) is run by `runSteps`.
@@ -138,28 +139,54 @@ theorem carryWord_bit (A B : BitVec 64) (c0 : Bool) (i : Nat) (hi : i < 64) :
   rw [carryWord, BitVec.getLsbD_setWidth, BitVec.getLsbD_ofBoolListLE]
   simp [hi, List.getD_eq_getElem?_getD]
 
-/-- What the scheduler and `Step.wf` check of a carry row: it is `carryRow A B k dst` for a
-constant carry in `k` that is `0` or `1`. -/
-def rowCarries (dst : Nat) (A B : SlabLin) (k : BitVec 64) (r : SlabAndRow) : Bool :=
-  carryRow A B (SlabLin.const k) dst == r && decide (k.toNat ≤ 1)
+/-- A carry in that is one bit: a constant `0` or `1`, or the top bit of a word. -/
+def cinOk (cin : SlabLin) : Bool :=
+  (cin.terms.isEmpty && decide (cin.constWord.toNat ≤ 1)) ||
+    match cin.terms with
+    | [(p, _)] => cin == SlabLin.shift p (.srl 63)
+    | _ => false
 
-theorem carry_unique {dst : Nat} {A B : SlabLin} {k : BitVec 64} {r : SlabAndRow}
-    (h : rowCarries dst A B k r = true) (w : Nat → BitVec 64) (hs : r.Sat w) :
-    w dst = carryWord (A.eval w) (B.eval w) (k.getLsbD 0) := by
-  unfold rowCarries at h
-  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-  obtain ⟨hr, hk⟩ := h
-  subst hr
-  have hci : ∀ i, 0 < i → k.getLsbD i = false := by
-    have hk' : k = 0#64 ∨ k = 1#64 := by
-      rcases (show k.toNat = 0 ∨ k.toNat = 1 by omega) with e | e
+theorem cinOk_bits {cin : SlabLin} (h : cinOk cin = true) (w : Nat → BitVec 64) :
+    ∀ i, 0 < i → (cin.eval w).getLsbD i = false := by
+  unfold cinOk at h
+  rcases Bool.or_eq_true_iff.1 h with h1 | h1
+  · simp only [Bool.and_eq_true, List.isEmpty_iff, decide_eq_true_eq] at h1
+    obtain ⟨ht, hk⟩ := h1
+    have he : cin.eval w = cin.constWord := by
+      unfold SlabLin.eval
+      rw [ht]
+      rfl
+    rw [he]
+    have hk' : cin.constWord = 0#64 ∨ cin.constWord = 1#64 := by
+      rcases (show cin.constWord.toNat = 0 ∨ cin.constWord.toNat = 1 by omega) with e | e
       · exact .inl (BitVec.eq_of_toNat_eq (by simpa using e))
       · exact .inr (BitVec.eq_of_toNat_eq (by simpa using e))
-    rcases hk' with rfl | rfl
-    · exact zero_bits
-    · exact one_bits
-  simp only [carryRow, SlabAndRow.Sat, eval_xor, eval_word, eval_sl1, eval_const] at hs
-  have hb := carry_bits hci hs
+    rcases hk' with e | e
+    · rw [e]; exact zero_bits
+    · rw [e]; exact one_bits
+  · split at h1
+    · rename_i p op _
+      have e : cin = SlabLin.shift p (.srl 63) := by simpa using h1
+      rw [e, eval_shift, eval_srl _ _ (by decide)]
+      intro i hi
+      obtain ⟨n, rfl⟩ : ∃ n, i = n + 1 := ⟨i - 1, by omega⟩
+      exact shr63_bit_succ _ n
+    · cases h1
+
+/-- What the scheduler and `Step.wf` check of a carry row: it is `carryRow A B cin dst` for a
+one-bit carry in. -/
+def rowCarries (dst : Nat) (A B cin : SlabLin) (r : SlabAndRow) : Bool :=
+  carryRow A B cin dst == r && cinOk cin
+
+theorem carry_unique {dst : Nat} {A B cin : SlabLin} {r : SlabAndRow}
+    (h : rowCarries dst A B cin r = true) (w : Nat → BitVec 64) (hs : r.Sat w) :
+    w dst = carryWord (A.eval w) (B.eval w) ((cin.eval w).getLsbD 0) := by
+  unfold rowCarries at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  obtain ⟨hr, hk⟩ := h
+  subst hr
+  simp only [carryRow, SlabAndRow.Sat, eval_xor, eval_word, eval_sl1] at hs
+  have hb := carry_bits (cinOk_bits hk w) hs
   apply BitVec.eq_of_getLsbD_eq
   intro i hi
   rw [hb i hi, carryWord_bit _ _ _ i hi]
@@ -169,7 +196,7 @@ theorem carry_unique {dst : Nat} {A B : SlabLin} {k : BitVec 64} {r : SlabAndRow
 /-- One definition, resolved: a defining row, or a function from input words to output words. -/
 inductive Step where
   | row (dst : Nat) (r : SlabAndRow)
-  | carry (dst : Nat) (A B : SlabLin) (k : BitVec 64) (r : SlabAndRow)
+  | carry (dst : Nat) (A B cin : SlabLin) (r : SlabAndRow)
   | call (run : List (BitVec 64) → List (BitVec 64)) (ins outs : List Nat)
 
 def Step.dsts : Step → List Nat
@@ -179,12 +206,12 @@ def Step.dsts : Step → List Nat
 
 def Step.reads : Step → List Nat
   | .row dst r => rowReads dst r
-  | .carry _ A B _ _ => linWords A ++ linWords B
+  | .carry _ A B cin _ => linWords A ++ linWords B ++ linWords cin
   | .call _ ins _ => ins
 
 def Step.wf : Step → Bool
   | .row dst r => rowDefines dst r
-  | .carry dst A B k r => rowCarries dst A B k r
+  | .carry dst A B cin r => rowCarries dst A B cin r
   | .call .. => true
 
 /-- What a step says of a witness. -/
@@ -195,7 +222,7 @@ def Step.Holds (w : Nat → BitVec 64) : Step → Prop
 
 def Step.exec (w : Nat → BitVec 64) : Step → Nat → BitVec 64
   | .row dst r => upd w dst (rowVal dst r w)
-  | .carry dst A B k _ => upd w dst (carryWord (A.eval w) (B.eval w) (k.getLsbD 0))
+  | .carry dst A B cin _ => upd w dst (carryWord (A.eval w) (B.eval w) ((cin.eval w).getLsbD 0))
   | .call run ins outs => updMany w outs (run (ins.map w))
 
 def runSteps : List Step → (Nat → BitVec 64) → Nat → BitVec 64
@@ -264,15 +291,17 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
           rcases contains_insAll _ _ _ hi with h1 | h1
           · exact absurd (List.mem_singleton.1 h1) hid
           · exact hk i h1
-      | carry dst A B k r =>
+      | carry dst A B cin r =>
         have hA : A.eval cur = A.eval w := eval_congr fun j hj =>
-          hk j (hreads j (List.mem_append.2 (.inl hj)))
+          hk j (hreads j (List.mem_append.2 (.inl (List.mem_append.2 (.inl hj)))))
         have hB : B.eval cur = B.eval w := eval_congr fun j hj =>
+          hk j (hreads j (List.mem_append.2 (.inl (List.mem_append.2 (.inr hj)))))
+        have hC : cin.eval cur = cin.eval w := eval_congr fun j hj =>
           hk j (hreads j (List.mem_append.2 (.inr hj)))
-        have hval : carryWord (A.eval cur) (B.eval cur) (k.getLsbD 0) = w dst := by
-          rw [hA, hB]
+        have hval : carryWord (A.eval cur) (B.eval cur) ((cin.eval cur).getLsbD 0) = w dst := by
+          rw [hA, hB, hC]
           exact (carry_unique hwf w hs).symm
-        show upd cur dst (carryWord (A.eval cur) (B.eval cur) (k.getLsbD 0)) i = w i
+        show upd cur dst (carryWord (A.eval cur) (B.eval cur) ((cin.eval cur).getLsbD 0)) i = w i
         unfold upd
         by_cases hid : i = dst
         · subst hid
@@ -297,11 +326,14 @@ theorem runSteps_eq (w : Nat → BitVec 64) : ∀ (ss : List Step) (known : Std.
 
 /-! ## The definitions of a circuit -/
 
-/-- The step of a carry row: its operands and carry in read off `carryRow`'s shape (the last term
-of `a` and of `b` is `dst ≪ 1`, the constant of `c` is the carry in). `Step.wf` checks them. -/
+/-- The step of a carry row: its operands and carry in read off `carryRow`'s shape (`c` is
+`dst`, `dst ≪ 1`, then the carry in; `a` and `b` end in `dst ≪ 1` and the carry in). `Step.wf`
+checks them. -/
 def carryStep (dst : Nat) (r : SlabAndRow) : Step :=
-  let k := r.c.constWord
-  .carry dst ⟨r.a.constWord ^^^ k, r.a.terms.dropLast⟩ ⟨r.b.constWord ^^^ k, r.b.terms.dropLast⟩ k r
+  let cin : SlabLin := ⟨r.c.constWord, r.c.terms.drop 2⟩
+  let cut := fun (l : SlabLin) =>
+    (⟨l.constWord ^^^ cin.constWord, l.terms.take (l.terms.length - 1 - cin.terms.length)⟩ : SlabLin)
+  .carry dst (cut r.a) (cut r.b) cin r
 
 /-- What determines a word: row `idx` of the circuit's AND rows determines `dst`, row `idx` is
 the carry row of `dst`, or instance
