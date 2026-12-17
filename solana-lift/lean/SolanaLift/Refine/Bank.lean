@@ -99,6 +99,83 @@ theorem commitChange_of {b : Svm.SlotBank} {keys : Array Svm.Pubkey} {w : Array 
 theorem stored_live {a : Svm.Account} (h : a.lamports ≠ 0) : a.stored? = some a := by
   simp [Svm.Account.stored?, h]
 
+/-! ## The commit, account by account -/
+
+/-- The change the commit makes at address `k` for an account the
+    transaction left as `v`: the bank's account before, `v` after (none when
+    `v` holds no lamports). -/
+def commitAt (b : Svm.SlotBank) (k : Svm.Pubkey) (v : Svm.Account) : Change :=
+  ⟨keyOf k, (b.account k).map ofSvm, v.stored?.map ofSvm⟩
+
+set_option maxHeartbeats 1000000 in
+/-- **The commit of an executed transaction, account by account.** For a
+    transaction the runtime admits against bank `b` (unseen by its status
+    cache) and executes without error, leaving the accounts `new i` at
+    positions `idx i` (`i < n`, addresses `k i`) and every other position but
+    the fee payer's as it was: `Svm.executeTxn` executes it; committing it is
+    a run of its changes from the bank's state to the next bank's state; the
+    change at each writable position `idx i` is `commitAt b (k i) (new i)`;
+    and every change is the fee payer's, a no-op, or one of those.
+
+    Program-independent: a leaf supplies `exec` (its transaction theorem) and
+    what its instruction left (`hnew`, `hother`). -/
+theorem commit_of_after (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted)
+    (admit : Svm.admitTxn b.toBank tx = .ok a)
+    (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false) {L : Nat} {t' : Svm.TxnCtx}
+    {cu' : Nat} (exec : Svm.executeAdmitted b.toBank tx a = .ok (executedOk b.toBank tx a L t' cu'))
+    {n : Nat} {idx : Nat → Nat} {k : Nat → Svm.Pubkey} {new : Nat → Svm.Account}
+    (hkey : ∀ i, i < n → a.keys[idx i]? = some (k i))
+    (hnew : ∀ i, i < n → t'.accounts[idx i]? = some (new i))
+    (hother : ∀ j, j ≠ 0 → (∀ i, i < n → idx i ≠ j) → t'.accounts[j]? = a.before[j]?) :
+    ∃ r : Svm.ExecutedTxn,
+      Svm.executeTxn b.toBank tx = .ok (.executed r none) ∧
+      run (stateOf b.account) (txnChanges b r) =
+        some (stateOf (b.commitAccounts tx.numSignatures (.executed r none)).account) ∧
+      (∀ i, i < n → a.writable[idx i]? = some true → commitAt b (k i) (new i) ∈ txnChanges b r) ∧
+      (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
+        ∃ i, i < n ∧ c = commitAt b (k i) (new i)) := by
+  obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
+  have distinctKeys := admissionKeys_distinct hk
+  let r := executedRun b.toBank tx a L t' cu'
+  refine ⟨r, ?_, commitAccounts_run b _ r distinctKeys, ?_, ?_⟩
+  · rw [executeTxn_admitted b.toBank tx a admit unseen, exec]
+    rfl
+  · intro i hi hw
+    rw [txnChanges, mem_commitChanges]
+    have hlt : idx i < a.keys.size := by
+      rcases Nat.lt_or_ge (idx i) a.keys.size with h | h
+      · exact h
+      · have hk₁ := hkey i hi
+        rw [Array.getElem?_eq_none h] at hk₁; cases hk₁
+    refine ⟨idx i, hlt, ?_⟩
+    rw [show r.admitted = a from rfl, show r.after = t'.accounts from rfl,
+      commitChange_of (hkey i hi) (hnew i hi) hw]
+    exact List.mem_singleton_self _
+  · intro c hc
+    rw [txnChanges, mem_commitChanges] at hc
+    obtain ⟨j, hj, hc⟩ := hc
+    obtain ⟨kk, v, hk', hv, rfl⟩ := mem_commitChange hc
+    change a.keys[j]? = some kk at hk'
+    change t'.accounts[j]? = some v at hv
+    by_cases hm : ∃ i, i < n ∧ idx i = j
+    · obtain ⟨i, hi, rfl⟩ := hm
+      rw [hnew i hi] at hv
+      cases hv
+      rw [hkey i hi] at hk'
+      cases hk'
+      exact .inr (.inr ⟨i, hi, rfl⟩)
+    by_cases z : j = 0
+    · subst z
+      left
+      show keyOf kk = keyOf (a.keys.getD 0 default)
+      rw [Array.getD_eq_getD_getElem?, hk']
+      rfl
+    · right; left
+      rw [hother j z (fun i h e => hm ⟨i, h, e⟩), hbefore, Array.getElem?_map, hk'] at hv
+      show (b.account kk).map ofSvm = v.stored?.map ofSvm
+      have hv' : (b.account kk).getD Svm.emptyAccount = v := Option.some.inj hv
+      rw [← hv', get_stored]
+
 /-! ## The join -/
 
 set_option maxHeartbeats 2000000 in
