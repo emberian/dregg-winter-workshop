@@ -444,6 +444,14 @@ theorem linRegs_spec (I : Interp F) : ∀ (ts : List Tree) (st : St), st.Ok I �
     | zero => exact e2 _ _ v1
     | succ k => exact v2 k (by simpa using hk)
 
+theorem linRegs_length : ∀ (st : St) (ts : List Tree), (linRegs st ts).2.length = ts.length
+  | _, [] => rfl
+  | st, _ :: ts => by simp only [linRegs, List.length_cons, linRegs_length _ ts]
+
+/-- One register per root. -/
+theorem linearizeAll_length (roots : List Tree) : (linearizeAll roots).2.length = roots.length :=
+  linRegs_length _ _
+
 /-- **Every root's register replays to the root.** -/
 theorem linearizeAll_eval (I : Interp F) (roots : List Tree) (k : Nat) (hk : k < roots.length) :
     (replay I (linearizeAll roots).1).getD ((linearizeAll roots).2.getD k 0) CommRingOps.zero =
