@@ -250,92 +250,115 @@ def St.load (σ : St) (srcs : List Src) (o : Word) : Option Sym :=
 def updLog (log : List (Word × Sym)) (o : Word) (y : Sym) : List (Word × Sym) :=
   if log.any (·.1 = o) then log.map fun e => if e.1 = o then (o, y) else e else log ++ [(o, y)]
 
-/-- An instruction's effect on the lifter's state, and the directions left. -/
-def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
-  let next (σ' : St) : St := { σ' with pc := σ.pc + 4 }
-  let wr (rd : Reg) (r : Option (B × Sym)) : Option (St × List Bool) :=
-    r.map fun (b, y) => (next ({ σ with b := b }.set rd y), dirs)
-  match i with
+/-- An instruction that writes `rd` and falls through (an integer operation, `lui`, `auipc`):
+`rd` and the lifted value. `none` for every other instruction and for operations the lifter does
+not take. -/
+def St.alu (σ : St) : Instr → Option (Reg × B × Sym)
   | .rtype op rd rs1 rs2 =>
     let x := σ.rd rs1
     let y := σ.rd rs2
-    wr rd <| match op with
+    (match op with
       | .add => σ.b.add x y
       | .sub => σ.b.sub x y
       | .xor => σ.b.xor x y
       | .or => σ.b.or x y
       | .and => σ.b.and x y
       | .sltu => σ.b.ltu x y
-      | _ => none
+      | _ => none).map fun p => (rd, p)
   | .itype op rd rs1 imm =>
     let x := σ.rd rs1
     let c : Sym := .const (imm.signExtend 64)
-    wr rd <| match op with
+    (match op with
       | .addi => σ.b.add x c
       | .xori => σ.b.xor x c
       | .ori => σ.b.or x c
       | .andi => σ.b.and x c
       | .sltiu => σ.b.ltu x c
-      | .slti => none
+      | .slti => none).map fun p => (rd, p)
   | .shiftiop op rd rs1 sh =>
     let x := σ.rd rs1
-    wr rd <| match op with
+    (match op with
       | .slli => σ.b.shl sh.toNat x
       | .srli => σ.b.shr sh.toNat x
-      | .srai => σ.b.sar sh.toNat x
+      | .srai => σ.b.sar sh.toNat x).map fun p => (rd, p)
   | .rtypew op rd rs1 rs2 =>
     let x := σ.rd rs1
     let y := σ.rd rs2
-    wr rd <| match op with
-      | .addw => do let (b, s) ← σ.b.add x y; b.shlSar 0 0 s
-      | .subw => do let (b, s) ← σ.b.sub x y; b.shlSar 0 0 s
-      | _ => none
+    (match op with
+      | .addw => (σ.b.add x y).bind fun p => p.1.shlSar 0 0 p.2
+      | .subw => (σ.b.sub x y).bind fun p => p.1.shlSar 0 0 p.2
+      | _ => none).map fun p => (rd, p)
   | .shiftiwop op rd rs1 sh =>
     let x := σ.rd rs1
-    wr rd <| match op with
+    (match op with
       | .slli => σ.b.shlSar sh.toNat 0 x
       | .srli => if sh.toNat = 0 then σ.b.shlSar 0 0 x else σ.b.shlShr sh.toNat x
-      | .srai => σ.b.shlSar 0 sh.toNat x
+      | .srai => σ.b.shlSar 0 sh.toNat x).map fun p => (rd, p)
   | .addiw rd rs1 imm =>
-    wr rd do let (b, s) ← σ.b.add (σ.rd rs1) (.const (imm.signExtend 64)); b.shlSar 0 0 s
-  | .utype .lui rd imm => wr rd (some (σ.b, .const (uimm imm)))
-  | .utype .auipc rd imm => wr rd (some (σ.b, .const (σ.pc + uimm imm)))
+    ((σ.b.add (σ.rd rs1) (.const (imm.signExtend 64))).bind fun p => p.1.shlSar 0 0 p.2).map fun p => (rd, p)
+  | .utype .lui rd imm => some (rd, σ.b, .const (uimm imm))
+  | .utype .auipc rd imm => some (rd, σ.b, .const (σ.pc + uimm imm))
+  | _ => none
+
+/-- Write `rd`, then go to `pc'`. -/
+def St.wrTo (σ : St) (rd : Reg) (b : B) (y : Sym) (pc' : Word) : St :=
+  { ({ σ with b := b }.set rd y) with pc := pc' }
+
+/-- After an instruction that writes `rd` the value `y` and falls through. -/
+def St.wr (σ : St) (rd : Reg) (b : B) (y : Sym) : St := σ.wrTo rd b y (σ.pc + 4)
+
+/-- `1` exactly when the branch goes the way `d` says. -/
+def B.dirCond (b : B) (op : BOp) (x y : Sym) (d : Bool) : Option (B × Sym) :=
+  (b.cond op x y).bind fun p => if d then some p else p.1.not1 p.2
+
+/-- Continue at `pc'` after a branch whose condition register is `p`. -/
+def St.branchTo (σ : St) (p : B × Sym) (pc' : Word) : Option St :=
+  match p.2 with
+  | .const c => if c = 1 then some { σ with b := p.1, pc := pc' } else none
+  | .reg r _ => some { σ with b := p.1, pc := pc', conds := σ.conds.push r }
+  | _ => none
+
+/-- A conditional branch taken (`d`) or not: its condition register, or nothing when the
+condition is a constant that goes that way. -/
+def St.branch (σ : St) (op : BOp) (rs1 rs2 : Reg) (imm : BitVec 13) (d : Bool) : Option St :=
+  if d && !aligned4 (σ.pc + imm.signExtend 64) then none else
+  (σ.b.dirCond op (σ.rd rs1) (σ.rd rs2) d).bind fun p =>
+    σ.branchTo p (if d then σ.pc + imm.signExtend 64 else σ.pc + 4)
+
+/-- An instruction's effect on the lifter's state, and the directions left. -/
+def liftInstr (cfg : Cfg) (σ : St) (i : Instr) (dirs : List Bool) : Option (St × List Bool) :=
+  match i with
   | .jal rd imm =>
-    let t := σ.pc + imm.signExtend 64
-    if aligned4 t then some ({ σ.set rd (.const (σ.pc + 4)) with pc := t }, dirs) else none
+    if aligned4 (σ.pc + imm.signExtend 64) then
+      some (σ.wrTo rd σ.b (.const (σ.pc + 4)) (σ.pc + imm.signExtend 64), dirs)
+    else none
   | .jalr rd rs1 imm =>
     match σ.rd rs1 with
     | .const c =>
-      let t := (c + imm.signExtend 64) &&& ~~~1
-      if aligned4 t then some ({ σ.set rd (.const (σ.pc + 4)) with pc := t }, dirs) else none
+      if aligned4 ((c + imm.signExtend 64) &&& ~~~1) then
+        some (σ.wrTo rd σ.b (.const (σ.pc + 4)) ((c + imm.signExtend 64) &&& ~~~1), dirs)
+      else none
     | _ => none
   | .branch op rs1 rs2 imm =>
     match dirs with
     | [] => none
-    | d :: dirs' => do
-      let (b, q) ← σ.b.cond op (σ.rd rs1) (σ.rd rs2)
-      let (b, q) ← if d then some (b, q) else b.not1 q
-      let t := σ.pc + imm.signExtend 64
-      if d && !aligned4 t then none else
-      let pc' := if d then t else σ.pc + 4
-      match q with
-      | .const c => if c = 1 then some ({ σ with b := b, pc := pc' }, dirs') else none
-      | .reg r _ => some ({ σ with b := b, pc := pc', conds := σ.conds.push r }, dirs')
-      | _ => none
+    | d :: dirs' => (σ.branch op rs1 rs2 imm d).map fun σ' => (σ', dirs')
   | .load .ld rd rs1 imm =>
     match σ.rd rs1 with
     | .frame c =>
-      let o := c + imm.signExtend 64
-      if o ∈ cfg.slots then (σ.load cfg.srcs o).map fun y => (next (σ.set rd y), dirs) else none
+      if c + imm.signExtend 64 ∈ cfg.slots then
+        (σ.load cfg.srcs (c + imm.signExtend 64)).map fun y => (σ.wr rd σ.b y, dirs)
+      else none
     | _ => none
   | .store .sd rs1 rs2 imm =>
     match σ.rd rs1 with
     | .frame c =>
-      let o := c + imm.signExtend 64
-      if o ∈ cfg.slots then some (next { σ with log := updLog σ.log o (σ.rd rs2) }, dirs) else none
+      if c + imm.signExtend 64 ∈ cfg.slots then
+        some ({ σ with log := updLog σ.log (c + imm.signExtend 64) (σ.rd rs2), pc := σ.pc + 4 }, dirs)
+      else none
     | _ => none
-  | .fence => some (next σ, dirs)
-  | _ => none
+  | .fence => some ({ σ with pc := σ.pc + 4 }, dirs)
+  | _ => (σ.alu i).map fun (rd, b, y) => (σ.wr rd b y, dirs)
 
 /-- Fetch, check and lift the instruction at the pc. -/
 def liftOne (cfg : Cfg) (σ : St) (dirs : List Bool) : Option (St × List Bool) :=

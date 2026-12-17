@@ -11,3 +11,8 @@ import RvLift.Run.Machine
 import RvLift.Elf
 import RvLift.Sha256
 import RvLift.Run.Examples
+import RvLift.Arx.Bits
+import RvLift.Arx.Lift
+import RvLift.Arx.Frame
+import RvLift.Arx.Ops
+import RvLift.Arx.Sound
