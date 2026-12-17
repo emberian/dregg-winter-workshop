@@ -292,6 +292,32 @@ def sets : List (Nat × BExp) → BBody
   | [] => .skip
   | a :: r => .seq (.set a.1 a.2) (sets r)
 
+/-- Operand `i` of a call: the words after the eight of its context and
+    sequence number. -/
+abbrev opnd (i : Nat) : BExp := .var (8 + i)
+
+/-- The OR of the seven words in slots `at .. at + 6`: `Name.any` of the
+    name there. -/
+def anyAt (at_ : Nat) : BExp :=
+  .or (.or (.or (.or (.or (.or (.var at_) (.var (at_ + 1))) (.var (at_ + 2))) (.var (at_ + 3)))
+    (.var (at_ + 4))) (.var (at_ + 5))) (.var (at_ + 6))
+
+/-- Operands `at .. at + n - 1` are the words in slots `slot ..`. -/
+def isE (n at_ slot : Nat) : G :=
+  G.all ((List.range n).map fun i => G.eq (opnd (at_ + i)) (.var (slot + i)))
+
+/-- Copy operands `at .. at + n - 1` to slots `slot ..`. -/
+def load (n at_ slot : Nat) : List (Nat × BExp) :=
+  (List.range n).map fun i => (slot + i, opnd (at_ + i))
+
+/-- Copy slots `src .. src + n - 1` to slots `slot ..`. -/
+def copy (n src slot : Nat) : List (Nat × BExp) :=
+  (List.range n).map fun i => (slot + i, .var (src + i))
+
+/-- Zero slots `slot .. slot + n - 1`. -/
+def clear (n slot : Nat) : List (Nat × BExp) :=
+  (List.range n).map fun i => (slot + i, .lit 0)
+
 /-- One operation of a class's program: its tag, its guards and the body of
     an accepted call. -/
 structure PArm (Y : Type) where

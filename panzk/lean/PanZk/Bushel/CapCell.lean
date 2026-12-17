@@ -41,7 +41,7 @@ what follows once it is).
 namespace PanZk.Bushel.Cap
 
 open PanZk.Bushel
-open PanZk.Bushel.Kit (W Name)
+open PanZk.Bushel.Kit (W Name pubs)
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleSound
 
@@ -76,12 +76,6 @@ def cls : Kit.Class Call St Result Why where
     child's, and the child continues vouched. -/
 def JoinDerive (l r _x t : List W) : Prop :=
   ∃ p c : St, l = p.cells ∧ r = c.cells ∧ Derived p c ∧ t = (vouch c).cells
-
-/-- The turns a history published: the words of every Step of the tree. -/
-def pubs : Log → List (List W)
-  | .leaf _ => []
-  | .step p x _ => x :: pubs p
-  | .join l r _ _ => pubs l ++ pubs r
 
 /-- What every state of a history satisfies once open, of the turns `ps` the
     history published: the turn that made it is among them; entitled, it has

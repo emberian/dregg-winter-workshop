@@ -11,7 +11,7 @@ ordering spine and releasing it, freezing it for another ordering domain and
 activating it there, moving it between domains, pinning a PayWord chain to
 it and settling a voucher of that chain.
 
-`step c s` is the whole machine: a call `c` (twenty-five words) on a state
+`step c s` is the whole machine: a call `c` (thirty words) on a state
 `s` (fifty-one words) is one of eleven operations, or names none. Each
 operation is a list of checks, each with the reason it refuses for, and the
 state and asset delta of the accepted call (`Arm`). A refused call leaves
@@ -19,7 +19,7 @@ the state as it was and reports its reason; it is still a result, so a
 history records refusals as it records acceptances.
 
 `PanZk.Bushel.EscrowProg` is the same machine as a `BushelProg`, with
-`run_words` saying the compiled program computes `step` on every twenty-five
+`run_words` saying the compiled program computes `step` on every thirty
 argument words and every state. `PanZk.Bushel.EscrowCell` registers it as a
 class of the recursive cycle.
 
@@ -57,7 +57,8 @@ structure Ident where
 
 /-- The fifty-one state words of an escrow cell. `seq = 0` is a vacant cell;
     an open cell counts its accepted calls from `1`. A PayWord chain is
-    pinned exactly when `pwMax ≠ 0`. `self` is written by no operation. -/
+    pinned exactly when `pwMax ≠ 0`. `self` is the name the opening call
+    gave the cell; no later operation writes it (`step_self`). -/
 structure St where
   asset : W
   budget : W
@@ -132,9 +133,9 @@ theorem St.cells_inj {s t : St} (h : s.cells = t.cells) : s = t := by
   simp only [St.cells, List.cons.injEq, and_true] at h
   simp [h]
 
-/-- The twenty-five words of a call: the operation, the six words of its
+/-- The thirty words of a call: the operation, the six words of its
     verified context, the sequence number it was signed at, the second
-    signer, and seventeen operand words whose meaning the operation gives. -/
+    signer, and twenty-two operand words whose meaning the operation gives. -/
 structure Call where
   tag : W
   caller : W
@@ -161,17 +162,27 @@ structure Call where
   p14 : W
   p15 : W
   p16 : W
+  p17 : W
+  p18 : W
+  p19 : W
+  p20 : W
+  p21 : W
 
 def Call.words (c : Call) : List W :=
   [c.tag, c.caller, c.actor, c.floor, c.ceil, c.era, c.seq, c.co,
    c.p0, c.p1, c.p2, c.p3, c.p4, c.p5, c.p6, c.p7, c.p8, c.p9, c.p10, c.p11, c.p12, c.p13,
-   c.p14, c.p15, c.p16]
+   c.p14, c.p15, c.p16, c.p17, c.p18, c.p19, c.p20, c.p21]
 
 def Call.ofFn (g : Nat → W) : Call :=
   ⟨g 0, g 1, g 2, g 3, g 4, g 5, g 6, g 7, g 8, g 9, g 10, g 11, g 12, g 13, g 14, g 15, g 16,
-    g 17, g 18, g 19, g 20, g 21, g 22, g 23, g 24⟩
+    g 17, g 18, g 19, g 20, g 21, g 22, g 23, g 24, g 25, g 26, g 27, g 28, g 29⟩
 
-theorem Call.words_ofFn (g : Nat → W) : (Call.ofFn g).words = (List.range 25).map g := rfl
+theorem Call.words_ofFn (g : Nat → W) : (Call.ofFn g).words = (List.range 30).map g := rfl
+
+/-- The object an `open` names the cell: its class word and its name
+    (`p14 .. p21`). -/
+def Call.ident (c : Call) : Ident :=
+  ⟨c.p14, ⟨c.p15, c.p16, c.p17, c.p18, c.p19, c.p20, c.p21⟩⟩
 
 /-! ## Reasons -/
 
@@ -323,19 +334,20 @@ def expire : Arm where
      (leW s.expiry c.era && leW s.grace (c.era - s.expiry), .graceNotElapsed)]
   ok _ s := ⟨{ s with closed := 1, seq := s.seq + 1 }, s.asset, 0 - (s.budget - s.settled), 0, 1⟩
 
-/-- `open asset budget grace expiry payer payee controller domain`
-    (`p0 .. p13`): a vacant cell becomes an escrow of the payer's budget.
-    Every state word but the cell's own name is written. -/
+/-- `open asset budget grace expiry payer payee controller domain ident`
+    (`p0 .. p21`): a vacant cell becomes an escrow of the payer's budget and
+    takes the object the call names, whose name is not the zero name. Every
+    state word is written. -/
 def open_ : Arm where
   checks c s :=
     [(s.seq == 0, .occupied), (c.seq == 0, .staleSeq), (c.actor == c.p4, .unauthorizedCaller),
-     (ltW c.p1 9223372036854775808#64, .badParams)]
-  ok c s :=
+     (ltW c.p1 9223372036854775808#64 && c.ident.name.any != 0, .badParams)]
+  ok c _ :=
     ⟨{ asset := c.p0, budget := c.p1, grace := c.p2, expiry := c.p3, settled := 0, closed := 0,
        payer := c.p4, payee := c.p5, seq := 1, held := 0, heldAt := 0, frozen := 0,
        controller := c.p6, domain := ⟨c.p7, c.p8, c.p9, c.p10, c.p11, c.p12, c.p13⟩,
        frozenTo := .zero, pwTicks := 0, pwMax := 0, pwFee := 0, pwStep := 0, pwId := .zero,
-       pwChain := .zero, pwTip := .zero, self := s.self },
+       pwChain := .zero, pwTip := .zero, self := c.ident },
       c.p0, c.p1, 0, 1⟩
 
 /-- `hold`: one of the two parties takes the escrow off the spine, at the
@@ -496,7 +508,8 @@ macro "arm_facts" h:ident : tactic =>
   `(tactic| simp only [settle, roll, expire, open_, hold, release, freeze, activate, migrate, pin,
       voucher, live, heldRule, List.cons_append, List.nil_append, List.forall_mem_cons,
       List.not_mem_nil, false_imp_iff, implies_true, and_true, Bool.and_eq_true, Bool.or_eq_true,
-      beq_iff_eq, bne_iff_ne, ne_eq, leW_iff, ltW_iff, D4.is_iff, Name.is_iff] at $h:ident)
+      beq_iff_eq, bne_iff_ne, ne_eq, leW_iff, ltW_iff, D4.is_iff, Name.is_iff,
+      Name.any_eq_zero] at $h:ident)
 
 /-! ## What every accepted call satisfies -/
 
@@ -523,13 +536,33 @@ theorem accepted_seq {c : Call} {s : St} {r : Result} (h : Accepted c s r) :
   case _ => exact ⟨all.2.1, next _ all.2.2.1⟩
   case _ => exact ⟨all.2.1, next _ all.2.2.1⟩
 
-/-- **No operation writes the cell's name.** -/
-theorem step_self {c : Call} {s : St} {r : Result} (h : step c s = some r) : r.st.self = s.self := by
+/-- **An open cell keeps its name.** No call on an open cell writes the
+    object it is. -/
+theorem step_self {c : Call} {s : St} {r : Result} (h : step c s = some r) (opened : s.seq ≠ 0) :
+    r.st.self = s.self := by
   obtain ⟨a, mem, rfl⟩ := step_some h
-  rcases a.run_cases refuse c s with ⟨e, _⟩ | ⟨y, e⟩
+  rcases a.run_cases refuse c s with ⟨e, all⟩ | ⟨y, e⟩
   · rw [e]
-    each_arm mem <;> rfl
+    each_arm mem
+    case _ => rfl
+    case _ => rfl
+    case _ => rfl
+    case _ => arm_facts all; exact absurd all.1 opened
+    all_goals rfl
   · rw [e]; rfl
+
+/-- **How an escrow comes to be.** An accepted call on a vacant cell is an
+    `open`: the cell takes the object the call names, whose name is not the
+    zero name, and is open afterwards. -/
+theorem accepted_born {c : Call} {s : St} {r : Result} (h : Accepted c s r) (vacant : s.seq = 0) :
+    c.tag = 3 ∧ r.st.self = c.ident ∧ c.ident.name ≠ .zero ∧ r.st.seq ≠ 0 := by
+  obtain ⟨a, mem, all, rfl⟩ := h.arm
+  each_arm mem <;> arm_facts all
+  case _ => exact absurd vacant all.1
+  case _ => exact absurd vacant all.1
+  case _ => exact absurd vacant all.1
+  case _ => exact ⟨tag, rfl, all.2.2.2.2, show (1 : W) ≠ 0 by decide⟩
+  all_goals exact absurd vacant all.1
 
 /-- **An open escrow keeps its terms.** A call on an open cell leaves the
     asset, the budget, the grace, the two parties and the controller as
@@ -691,7 +724,7 @@ theorem step_conserves {c : Call} {s : St} {r : Result} (h : step c s = some r) 
       omega
     case _ =>
       -- open
-      obtain ⟨hv, -, -, lt⟩ := all
+      obtain ⟨hv, -, -, lt, -⟩ := all
       have lt' : c.p1.toNat < 2 ^ 63 := lt
       refine ⟨fun _ => ⟨Nat.zero_le _, lt'⟩, ?_⟩
       rw [escrowed_open _ (show (open_.ok c s).st.seq ≠ 0 from one) rfl, escrowed_vacant _ hv,
@@ -899,7 +932,7 @@ def codes : List Call → St → Option (List W × St)
 private def vacantCell : St := St.ofFn fun _ => 0
 
 private def openedCalls : List Call :=
-  [.of 3 7 7 0 (ps := [5, 1000, 10, 100, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7]),
+  [.of 3 7 7 0 (ps := [5, 1000, 10, 100, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 40, 41, 42, 43, 44, 45, 46, 47]),
    .of 0 8 7 1 (ceil := 500) (ps := [300]),
    .of 1 7 7 2 (ps := [200])]
 
@@ -930,9 +963,12 @@ private def movedCalls : List Call :=
 #guard (codes movedCalls vacantCell).map (·.1) = some [0, 0, 0, 0, 8, 23, 0, 0]
 #guard (codes movedCalls vacantCell).map (fun q => (q.2.domain, q.2.frozen, q.2.settled)) =
   some (⟨11, 12, 13, 14, 15, 16, 17⟩, 0, 400)
+#guard (codes movedCalls vacantCell).map (·.2.self) = some ⟨40, ⟨41, 42, 43, 44, 45, 46, 47⟩⟩
+#guard (step (.of 3 7 7 0 (ps := [5, 1000, 10, 100, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7, 40])) vacantCell).map
+  (·.why) = some 16
 #guard step (.of 11 0 0 0) vacantCell |>.isNone
 
-#assert_std_axioms step_refused accepted_seq step_self step_terms accepted_authority
+#assert_std_axioms step_refused accepted_seq step_self accepted_born step_terms accepted_authority
 #assert_std_axioms accepted_frozen accepted_held step_conserves accepted_voucher voucher_chain
 #assert_std_axioms pin_chained
 
