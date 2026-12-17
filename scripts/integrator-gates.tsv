@@ -304,6 +304,7 @@ circuit-ir-bench	panzk-zkvm	test:checked_lanes	-	sixteen_lane_form_lanes	light	D
 svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 svmexec-real	panzk-zkvm	test:checked_lanes	-	sixteen_path_elim_lanes	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 evmlift	dreggference-sdk	test:evm_uniswap_v3_swap	-	uniswap_v3_swap	light	-	--nocapture
+evmlift-tmpl	dreggference-sdk	test:evm_plain_tmpl	-	plain_transfers_one_template	light	-	--nocapture
 costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_THREADS=1 CALIB_REPS=3	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
