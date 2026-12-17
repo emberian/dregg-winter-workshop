@@ -6,7 +6,7 @@ See [gluing, geometry and hidden random checks](bonsai-gluing.md) for the subseq
 
 ## Two signals through the whole 27B trunk
 
-[The experiment](../../scripts/epoch27/syndrome.rs) attaches two scalar checks to each output row over M31, the field modulo 2³¹−1. For an integer matrix W and input row x, take the sum of y and its first moment with respect to output index j. Compare them with x times the two precomputed columns W·1 and W·j. Accumulate discrepancies with bitwise OR to prevent cancellation across operations.
+The experiment attaches two scalar checks to each output row over M31, the field modulo 2³¹−1. For an integer matrix W and input row x, take the sum of y and its first moment with respect to output index j. Compare them with x times the two precomputed columns W·1 and W·j. Accumulate discrepancies with bitwise OR to prevent cancellation across operations.
 
 The two extra columns for 256 matrices cost **16.5 MiB** versus 6,287,392,768 packed matrix bytes. The discrepancy state takes eight bytes across all rows. On persvati, two shared-host CPU trials spent 30.5 and 36.4 ms checking the 2,304 actual projection rows over all 64 layers. The corresponding scan times were 4.087 and 1.597 s. Column preparation took 24.50 and 6.35 s once, excluding GGUF decode and pack. These costs omit controls. The final trial took 26.73 s including load, setup and controls. The process peak RSS reported by time was 6,715,644 KiB. The 16.5 MiB figure counts coefficient payload only. Both transcripts matched. The gate covers trunk projections only. It does not check the head, embedding or nonlinear transitions.
 
@@ -44,13 +44,13 @@ Use the pinned public fixture and build commands from [sparse replay](sparse-bon
 
 ```sh
 umask 077
-scripts/epoch27/audit-plan manifest >private.plan
+(cd hfhss/lean && lake exe bonsai-audit-plan "$OLDPWD/manifest") >private.plan
 "$bin" "$model" screen private.plan archives
 ```
 
-The [Lean command](../../scripts/epoch27/Audit.lean) consumes the fixed manifest before drawing entropy. It calls the proved schedule. The Rust executor rejects malformed permutations and checks each opening against the plan's root. Protect that plan just like the pinned model. Replacing it changes the test. The 64-slot honest experiment used 64 copies of a real Pinned record. The negative experiment used 64 copies of the real Single record. These exercise the schedule and full arithmetic against a repeated fault, not 128 distinct generations. The former passed, the latter rejected on both the layer-37 spot check and the full replay. A 63-line manifest was refused. No network or payment ran.
+The [Lean command](../../hfhss/lean/BonsaiAuditPlan.lean) consumes the fixed manifest before drawing entropy. It calls the proved schedule. The Rust executor rejects malformed permutations and checks each opening against the plan's root. Protect that plan just like the pinned model. Replacing it changes the test. The 64-slot honest experiment used 64 copies of a real Pinned record. The negative experiment used 64 copies of the real Single record. These exercise the schedule and full arithmetic against a repeated fault, not 128 distinct generations. The former passed, the latter rejected on both the layer-37 spot check and the full replay. A 63-line manifest was refused. No network or payment ran.
 
-Build `ffn_audit` like `sparse_audit` and pass the GGUF as its only argument. [The epoch build](../../scripts/epoch27/build) also builds `syndrome`. In a fresh private directory use the same trusted index as open replay, then run `"$bin/driver" "$model" france 5 "$bin/syndrome"`. The Lean files use the toolchain in hfhss/lean. They were checked by the Lean kernel with only standard axioms reported.
+Build `ffn_audit` like `sparse_audit` and pass the GGUF as its only argument. The Lean files use the toolchain in hfhss/lean. They were checked by the Lean kernel with only standard axioms reported.
 
 ## A signal-processing alternative for future models
 

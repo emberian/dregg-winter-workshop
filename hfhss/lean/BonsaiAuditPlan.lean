@@ -1,8 +1,18 @@
 import Hfhss.BonsaiPolicy
 
-/- Local verifier. Read all 64 previously authenticated roots, then assign a
-private random rank to each input and draw two offsets. Keep the resulting
-plan with the verifier. Input position identifies the local job. -/
+/-!
+# Verifier-side audit plan for 64 Bonsai layer roots
+
+`lake exe bonsai-audit-plan MANIFEST > private.plan`, run by the verifier. `MANIFEST` lists the 64
+previously authenticated provider roots in order, one lowercase 32-byte hex root per line. After
+reading the whole manifest the verifier draws a private 128-bit rank for each root and two offsets
+`a b : Slot`, sorts the roots by rank, and assigns the row at sorted position `i` the layers
+`Hfhss.BonsaiPolicy.schedule i a b`. Each output line is `input-index root layer extra`.
+
+The plan must be held independently of the provider: replacing it changes the test, and a failed
+challenge is not redrawn. `dreggference-node`'s `sparse_audit` example executes such a plan and
+checks each opening against the plan's root.
+-/
 open Hfhss.BonsaiPolicy
 
 def main (args : List String) : IO Unit := do
