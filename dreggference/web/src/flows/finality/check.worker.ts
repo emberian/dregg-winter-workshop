@@ -8,10 +8,15 @@ import { sha256 } from "@noble/hashes/sha2.js";
 const dst = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 const bls = curve.longSignatures;
 type PublicKey = ReturnType<typeof curve.G1.Point.fromBytes>;
-type Input = { mode: number; wasm: ArrayBuffer; evidence: ArrayBuffer };
+type Input = { mode: number; wasm: ArrayBuffer; evidence: ArrayBuffer; anchor?: unknown };
 
-async function verify({ mode, wasm, evidence }: Input) {
-  const source = new Uint8Array(evidence);
+// An Ethereum check reads {anchor, evidence}: the receiver's starting point
+// and the untouched capture. The report digest names the capture alone.
+async function verify({ mode, wasm, evidence, anchor }: Input) {
+  const file = new Uint8Array(evidence);
+  const source = anchor === undefined ? file : new TextEncoder().encode(JSON.stringify({
+    anchor, evidence: JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(file)),
+  }));
   const wasmDigest = bytesToHex(sha256(new Uint8Array(wasm)));
   const cache = new Map<string, PublicKey>();
   let api: { memory: WebAssembly.Memory; check(mode: number, length: number): number };
@@ -78,7 +83,7 @@ async function verify({ mode, wasm, evidence }: Input) {
   if (ok !== 1 || !report || report.error) throw Error(report?.error || "Incomplete evidence");
   const expected = mode === 0 ? report.updates.length : mode === 1 ? 1 : 2;
   if (signatures < expected) throw Error("Missing signature checks");
-  postMessage({ report, signatures, wasmDigest, digest: bytesToHex(sha256(source)), bytes: source.length });
+  postMessage({ report, signatures, wasmDigest, digest: bytesToHex(sha256(file)), bytes: file.length });
 }
 
 self.onmessage = (event: MessageEvent<Input>) => {
