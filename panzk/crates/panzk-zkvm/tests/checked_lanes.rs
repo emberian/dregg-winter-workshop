@@ -30,6 +30,15 @@
 //! the Lean reference interpreter's runs; later lanes transfer `1 + (u mod 8)` with the same
 //! accounts and authority, their states solved from the rows.
 //!
+//! Measured 2026-12-17 on persvati (prover sources of dsig-slab, dsig-binfield and dsig-field as
+//! committed at 6cbfb314f), best of three, SIMD form (one-region ragged form in brackets). One
+//! thread, bench mode on CPU 1 at 4.0 GHz: 16 lanes 6.9 ms; 4,096 lanes 704 ms (668); 65,536
+//! lanes 10.0 s (9.16 s), 4.0 GB peak (3.2 GB), proof 396 KB (opening 377 KB), verification
+//! 9.9 ms. Slope 4,096 to 65,536: 151 us per lane (138): commitment 32, lane rows 46 (34), links
+//! 11, opening 62. Sixteen threads on the shared Zen 5c cores at load average 46-55: 65,536 lanes
+//! 7.3 s (6.8 s), 112 us per lane (103). A lane commits 2^14 bits (256 words, 183 used), and
+//! commitment and opening are 62% of the prover's time.
+//!
 //! ```sh
 //! cargo test --locked -p panzk-zkvm --test checked_lanes -- --nocapture
 //! CHECKED_LANES=16,256,4096 CHECKED_LANES_FORM=simd \
