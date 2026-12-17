@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 
 [Service]
 EnvironmentFile=%h/.config/dreggfi-demo/model.env
-ExecStart=/usr/bin/python3 -I %h/.local/lib/dreggfi-demo/model_status.py
+ExecStart=%h/.local/lib/dreggfi-demo/model-status
 NoNewPrivileges=yes
 Restart=always
 RestartSec=10

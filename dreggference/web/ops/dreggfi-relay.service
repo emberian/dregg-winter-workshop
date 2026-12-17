@@ -9,8 +9,9 @@ WorkingDirectory=/tank/dreggfi/devnet-20261215
 Environment=DREGGFI_ALLOWED_ORIGIN=https://fi-demo.dregg.pro DREGGFI_MIN_SECURITY_TIER=Everyday80 DSIG_THREADS=2 RAYON_NUM_THREADS=2
 ExecStartPre=/usr/bin/sha256sum --check relay.sha256
 ExecStartPre=/usr/bin/test -s pool/ledger.json
-ExecStart=/usr/bin/flock -n -F .relay.lock ./dreggfi-devnetd serve --helius --state-dir pool --relayer-keypair /tank/dreggfi/devnet/keys/relayer.json --bind 100.64.0.2:47920
+ExecStart=/tank/dreggfi/devnet-20261215/relay-guard --relayer-keypair /tank/dreggfi/devnet/keys/relayer.json --bind 100.64.0.2:47920
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=10
 UMask=0077
 NoNewPrivileges=yes
