@@ -14,6 +14,8 @@
 //!   its constants; `is_zero(h)`: whether `h`'s value is zero (the compiled code skips a product
 //!   then; the models' test is equality with zero); `coord(i)`: coordinate `i` of the point, zero
 //!   past it; `word(i)`: word `i` of the statement, zero past it;
+//! * `add_eq_mul(a, h, b, n, i)`: `a + h · eq(b, n, i)` as one value (the wiring evaluator's
+//!   `addEqMul`); `a` itself when `h` or the `eq` factor is zero;
 //! * `eq(b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the
 //!   point reading zero (served from a table of the run once it has been read a few times);
 //! * the scratch list only grows: `push(t, h)` appends `h` when `t` is the list's length and
@@ -64,6 +66,7 @@ pub(crate) struct Counts {
     pub get: u64,
     pub word: u64,
     pub is_zero: u64,
+    pub add_eq_mul: u64,
 }
 
 impl Arena {
@@ -204,6 +207,41 @@ impl Arena {
             return a;
         }
         self.push(x ^ y)
+    }
+
+    /// The value `eq(b, n, i)` without making a handle for it when `n` is above `EQ_BITS`: the high
+    /// coordinates first, zero without the low read when they give zero.
+    fn eq_value(&mut self, b: u64, n: u64, i: u64) -> BinExt {
+        if n > EQ_BITS && n <= 64 {
+            let hi = self.eq_at(b.wrapping_add(EQ_BITS), n - EQ_BITS, i >> EQ_BITS);
+            let hv = self.get(hi);
+            if hv == BinExt::ZERO {
+                return BinExt::ZERO;
+            }
+            let lo = self.eq_at(b, EQ_BITS, i);
+            return self.get(lo) * hv;
+        }
+        let h = self.eq_at(b, n, i);
+        self.get(h)
+    }
+
+    /// The operation `addEqMul`: `a + h · eq(b, n, i)` as one value; `a` when `h` or the `eq` factor
+    /// is zero (`eq` is not read when `h` is zero).
+    pub(crate) fn op_add_eq_mul(&mut self, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
+        #[cfg(test)]
+        {
+            self.counts.add_eq_mul += 1;
+        }
+        let av = self.get(a);
+        let hv = self.get(h);
+        if hv == BinExt::ZERO {
+            return a;
+        }
+        let e = self.eq_value(b, n, i);
+        if e == BinExt::ZERO {
+            return a;
+        }
+        self.push(av ^ hv * e)
     }
 
     /// The operation `isZero`, true only for a zero value. A handle that names no value fails the

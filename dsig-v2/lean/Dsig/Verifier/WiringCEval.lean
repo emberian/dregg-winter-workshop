@@ -46,60 +46,64 @@ variable {env : Env F}
 
 /-- **`walk` pushes the sum of the blocks it visits.** For a block function whose pushed value at
 item `j` and base `c` is `val j c` on any scratch list extending `t0` (appending at most `M`
-entries), `walk` from level `v` and item `j` appends at most `M` per visited item plus one and
-pushes `acc` plus the visited items' values, placed from cursor `c`. -/
-theorem walk_eq (tgt : Bool) (mu n nI tb lo : UInt64) (t0 : List F) (val : UInt64 → UInt64 → F)
+entries), `walk` from level `v`, item `j` and next level `nxt` appends at most `M` per visited item
+plus one and pushes `acc` plus the visited items' values, placed from cursor `c`. `vars` is the
+walk's `itemVarsAt` at the header it is given. -/
+theorem walk_eq (tgt : Bool) (mu n nI tb c6 c7 o6 o7 o8 : UInt64) (vars : UInt64 → UInt64)
+    (hvars : ∀ j, itemVarsAt (Model env) c6 c7 o6 o7 o8 j = vars j) (t0 : List F) (val : UInt64 → UInt64 → F)
     (M L : Nat) (hL : L < 2 ^ 64)
     (hB : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ L → j.toNat < nI.toNat →
-      itemVars (Model env) j ≠ 255 →
-      ∃ tl : List F, blockAt (H := Model env) tgt (t0 ++ pre) mu n tb j c = t0 ++ pre ++ tl ∧
+      vars j ≠ 255 →
+      ∃ tl : List F, blockAt (H := Model env) tgt (t0 ++ pre) mu n tb c6 c7 o6 o7 o8 j c = t0 ++ pre ++ tl ∧
         tl.length ≤ M ∧ (top (H := Model env) (t0 ++ pre ++ tl) : F) = val j c)
-    (v j c : UInt64) (acc : F) (pre : List F) (hv : v.toNat < 255)
-    (hlen : (t0 ++ pre).length + (visits (itemVars (Model env)) nI lo v j).length * M + 1 ≤ L) :
-    ∃ tl : List F, walk (H := Model env) tgt mu n nI tb lo (t0 ++ pre) v j c acc = t0 ++ pre ++ tl ∧
-      tl.length ≤ (visits (itemVars (Model env)) nI lo v j).length * M + 1 ∧
-      (top (H := Model env) (t0 ++ pre ++ tl) : F) =
-        add acc (sumVis (itemVars (Model env)) val c (visits (itemVars (Model env)) nI lo v j)) := by
+    (v j nxt c : UInt64) (acc : F) (pre : List F) (hv : v.toNat < 255)
+    (hlen : (t0 ++ pre).length + (visits vars nI v j nxt).length * M + 1 ≤ L) :
+    ∃ tl : List F, walk (H := Model env) tgt mu n nI tb c6 c7 o6 o7 o8 (t0 ++ pre) v j nxt c acc =
+        t0 ++ pre ++ tl ∧
+      tl.length ≤ (visits vars nI v j nxt).length * M + 1 ∧
+      (top (H := Model env) (t0 ++ pre ++ tl) : F) = add acc (sumVis vars val c (visits vars nI v j nxt)) := by
   by_cases h : j < nI
-  · by_cases hvj : itemVars (Model env) j == v
-    · have hvis : visits (itemVars (Model env)) nI lo v j =
-          j :: visits (itemVars (Model env)) nI lo v (j + 1) := by
-        rw [visits, dif_pos h, ite_eq_left_of hvj]
+  · by_cases hvj : vars j == v
+    · have hvis : visits vars nI v j nxt = j :: visits vars nI v (j + 1) nxt := by
+        rw [visits, dite_eq_left h, ite_eq_left_of hvj]
       rw [hvis, List.length_cons] at hlen ⊢
-      rw [walk, dif_pos h, ite_eq_left_of hvj]
-      have hv255 : itemVars (Model env) j ≠ 255 := by
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [hvars, ite_eq_left_of hvj]
+      have hv255 : vars j ≠ 255 := by
         rw [beq_iff_eq] at hvj; rw [hvj]; intro e; rw [e] at hv; exact absurd hv (by decide)
       obtain ⟨tl1, e1, l1, v1⟩ := hB pre j c (by rw [Nat.add_mul] at hlen; omega)
         (UInt64.lt_iff_toNat_lt.1 h) hv255
       have ea : t0 ++ pre ++ tl1 = t0 ++ (pre ++ tl1) := by simp
       rw [ea] at e1 v1
       rw [e1]
-      dsimp only
-      obtain ⟨tl2, e2, l2, v2⟩ := walk_eq tgt mu n nI tb lo t0 val M L hL hB v (j + 1) (c + pow2 v)
-        (Ops.add (acc : Model env) (top (H := Model env) (t0 ++ (pre ++ tl1))) : Model env) (pre ++ tl1) hv
-        (by simp only [List.length_append] at hlen ⊢; rw [Nat.add_mul] at hlen; omega)
+      obtain ⟨tl2, e2, l2, v2⟩ := walk_eq tgt mu n nI tb c6 c7 o6 o7 o8 vars hvars t0 val M L hL hB v (j + 1) nxt
+        (c + pow2 v) (Ops.add (acc : Model env) (top (H := Model env) (t0 ++ (pre ++ tl1))) : Model env)
+        (pre ++ tl1) hv (by simp only [List.length_append] at hlen ⊢; rw [Nat.add_mul] at hlen; omega)
       rw [e2]
       refine ⟨tl1 ++ tl2, by simp, ?_, ?_⟩
       · simp only [List.length_append]; rw [Nat.add_mul]; omega
       · rw [show t0 ++ pre ++ (tl1 ++ tl2) = t0 ++ (pre ++ tl1) ++ tl2 by simp, v2, add_def, v1]
         rw [beq_iff_eq] at hvj
         simp only [sumVis, hvj, add_assoc]
-    · have hvis : visits (itemVars (Model env)) nI lo v j = visits (itemVars (Model env)) nI lo v (j + 1) := by
-        rw [visits, dif_pos h, ite_eq_right_of_not hvj]
+    · have hvis : visits vars nI v j nxt = visits vars nI v (j + 1) (nextLevel v (vars j) nxt) := by
+        rw [visits, dite_eq_left h, ite_eq_right_of_not hvj]
       rw [hvis] at hlen ⊢
-      rw [walk, dif_pos h, ite_eq_right_of_not hvj]
-      exact walk_eq tgt mu n nI tb lo t0 val M L hL hB v (j + 1) c acc pre hv hlen
-  · by_cases hlv : lo < v
-    · have hvis : visits (itemVars (Model env)) nI lo v j = visits (itemVars (Model env)) nI lo (v - 1) 0 := by
-        rw [visits, dif_neg h, dif_pos hlv]
+      rw [walk, dite_eq_left h]
+      dsimp only
+      rw [hvars, ite_eq_right_of_not hvj]
+      exact walk_eq tgt mu n nI tb c6 c7 o6 o7 o8 vars hvars t0 val M L hL hB v (j + 1) _ c acc pre hv hlen
+  · by_cases hlv : nxt < v
+    · have hvis : visits vars nI v j nxt = visits vars nI nxt 0 nxt := by
+        rw [visits, dite_eq_right h, dite_eq_left hlv]
       rw [hvis] at hlen ⊢
-      rw [walk, dif_neg h, dif_pos hlv]
-      exact walk_eq tgt mu n nI tb lo t0 val M L hL hB (v - 1) 0 c acc pre
-        (by rw [pred_toNat hlv]; omega) hlen
-    · have hvis : visits (itemVars (Model env)) nI lo v j = [] := by
-        rw [visits, dif_neg h, dif_neg hlv]
+      rw [walk, dite_eq_right h, dite_eq_left hlv]
+      exact walk_eq tgt mu n nI tb c6 c7 o6 o7 o8 vars hvars t0 val M L hL hB nxt 0 nxt c acc pre
+        (by have := UInt64.lt_iff_toNat_lt.1 hlv; omega) hlen
+    · have hvis : visits vars nI v j nxt = [] := by
+        rw [visits, dite_eq_right h, dite_eq_right hlv]
       rw [hvis] at hlen ⊢
-      rw [walk, dif_neg h, dif_neg hlv, push_def]
+      rw [walk, dite_eq_right h, dite_eq_right hlv, push_def]
       refine ⟨[acc], rfl, by simp, ?_⟩
       rw [top_append _ _ (by simp only [List.length_nil, Nat.zero_mul, Nat.add_zero] at hlen; omega)]
       simp only [sumVis, add_zero]
@@ -107,7 +111,7 @@ termination_by (v.toNat, (nI - j).toNat)
 decreasing_by
   · exact Prod.Lex.right _ (sub_succ_lt h)
   · exact Prod.Lex.right _ (sub_succ_lt h)
-  · exact Prod.Lex.left _ _ (pred_lt hlv)
+  · exact Prod.Lex.left _ _ (UInt64.lt_iff_toNat_lt.1 hlv)
 
 end walk
 
@@ -157,6 +161,24 @@ theorem sumIf_eq (n : UInt64) (p : UInt64 → Bool) (f : UInt64 → Model env) :
     cases p (UInt64.ofNat m)
     · exact (add_zero _).symm
     · rfl
+
+/-- The fused sum `sumEq` is `Σ_k g k · eq(bV .. bV + kV, k)`. -/
+theorem sumEq_eq (n bV kV : UInt64) (g : UInt64 → Model env) :
+    (sumEq n bV kV g : Model env) =
+      sumTo (fun k => mul (g (UInt64.ofNat k) : F) (eqVec (vec env.x bV kV) (UInt64.ofNat k).toNat)) n.toNat := by
+  unfold sumEq
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a k => (Ops.addEqMul a (g (UInt64.ofNat k)) bV kV (UInt64.ofNat k) :
+      Model env)) (WiringC.zero : Model env) =
+      sumTo (fun k => mul (g (UInt64.ofNat k) : F) (eqVec (vec env.x bV kV) (UInt64.ofNat k).toNat)) m from h _
+  intro m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ih]
+    rfl
 
 /-- `bit` reads bit `u` of `x`, zero past bit 63. -/
 theorem bit_eq' (x : UInt64) (k : Nat) (hk : k < 2 ^ 64) : bit x (UInt64.ofNat k) = x.toNat.testBit k := by
@@ -320,7 +342,8 @@ include hw
 theorem blockAt_target (t : List F) (mu n tb j c : UInt64) (hj : j.toNat < nItemsW (decode env.w))
     (it : Item) (hit : itemAt (decode env.w) j.toNat = some it) (hmu : it.vars ≤ mu.toNat)
     (h64 : it.vars < 64) :
-    blockAt (H := Model env) true t mu n tb j c =
+    blockAt (H := Model env) true t mu n tb (cnt (Model env) 6) (cnt (Model env) 7) (oSt (Model env))
+        (oSz (Model env)) (oSl (Model env)) j c =
       t ++ [mul ((placedAt it c).hiScale (vec env.x 0 mu))
         ((decode env.w).targetContrib it.kind ((placedAt it c).rk (vec env.x 0 mu))
           ((placedAt it c).rb (vec env.x 0 mu)))] := by
@@ -340,6 +363,7 @@ theorem blockAt_target (t : List F) (mu n tb j c : UInt64) (hj : j.toNat < nItem
   rw [hPk, hP]
   unfold blockAt
   dsimp only
+  rw [itemB_def, itemK_def]
   obtain ⟨-, -, -, -, -, -, l6, l7, -⟩ := decode_len env.w
   rcases itemAt_kind _ _ it hit with ⟨h1, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, hk⟩
   · rw [ite_eq_left_of ((ult j 6 6 rfl).2 h1), push_def, mul_def, hhi, hk]
@@ -447,18 +471,6 @@ end blocks
 
 /-! ## The target -/
 
-theorem visits_length (vars : UInt64 → UInt64) (nI lo v j : UInt64) :
-    (visits vars nI lo v j).length ≤ nI.toNat := by
-  have hnd : ((visits vars nI lo v j).map UInt64.toNat).Nodup := by
-    refine (visits_pairwise vars nI lo v j).map _ (fun a b hab e => ?_)
-    have := UInt64.toNat_inj.mp e; subst this; unfold VisitLt at hab; omega
-  have hsub : (visits vars nI lo v j).map UInt64.toNat ⊆ List.range nI.toNat := by
-    intro a ha
-    obtain ⟨x, hx, rfl⟩ := List.mem_map.mp ha
-    exact List.mem_range.mpr ((mem_visits vars nI lo v j x).mp hx).1
-  have := hnd.length_le_of_subset hsub
-  simpa using this
-
 theorem pow_le_sizeSum : ∀ (l : List Item) (it : Item), it ∈ l → 2 ^ it.vars ≤ sizeSum l
   | [], _, h => absurd h (by simp)
   | a :: l, it, h => by
@@ -491,9 +503,9 @@ theorem visited_item (hnl : (decode env.w).legacyFlat = false) (j : UInt64)
     have h2 := (plan_facts _ hok).2.1
     exact (Nat.pow_le_pow_iff_right (by decide : 1 < 2)).mp (Nat.le_trans h1 h2)
 
-theorem maxv_le (hnl : (decode env.w).legacyFlat = false) :
-    (maxFrom (Model env) (nItems (Model env)) 0 0).toNat ≤ 62 :=
-  maxFrom_le _ 0 0 62 (by decide) (fun k _ hk hv => by
+theorem maxv_le (hnl : (decode env.w).legacyFlat = false) : (maxLevel (Model env)).toNat ≤ 62 :=
+  maxFrom_le _ _ _ _ _ _ 0 0 62 (by decide) (fun k _ hk hv => by
+    show (itemVars (Model env) k).toNat ≤ 62
     obtain ⟨it, -, e, h62, -⟩ := visited_item hw hok hnl k hk hv; omega)
 
 /-- **The compact mode's walk is the sum over the placed blocks**, for any block function whose
@@ -504,46 +516,43 @@ theorem walk_place (hnl : (decode env.w).legacyFlat = false) (tgt : Bool) (mu n 
     (hB : ∀ (pre : List F) (j c : UInt64), (t0 ++ pre).length + M ≤ 2 ^ 61 →
       j.toNat < nItemsW (decode env.w) → ∀ it, itemAt (decode env.w) j.toNat = some it →
       it.vars ≤ 62 → it.vars ≤ mu.toNat →
-      ∃ tl : List F, blockAt (H := Model env) tgt (t0 ++ pre) mu n tb j c = t0 ++ pre ++ tl ∧
+      ∃ tl : List F, blockAt (H := Model env) tgt (t0 ++ pre) mu n tb (cnt (Model env) 6) (cnt (Model env) 7)
+          (oSt (Model env)) (oSz (Model env)) (oSl (Model env)) j c = t0 ++ pre ++ tl ∧
         tl.length ≤ M ∧ (top (H := Model env) (t0 ++ pre ++ tl) : F) = g (placedAt it c)) :
-    ∃ tl : List F, walk (H := Model env) tgt mu n (nItems (Model env)) tb
-        (minFrom (Model env) (nItems (Model env)) 0 255) t0 (maxFrom (Model env) (nItems (Model env)) 0 0)
-        0 0 (CommRingOps.zero : F) = t0 ++ tl ∧ tl.length ≤ (2 ^ 16 + 6) * M + 1 ∧
+    ∃ tl : List F, walk (H := Model env) tgt mu n (nItems (Model env)) tb (cnt (Model env) 6) (cnt (Model env) 7)
+        (oSt (Model env)) (oSz (Model env)) (oSl (Model env)) t0 (maxLevel (Model env)) 0 (maxLevel (Model env))
+        0 (CommRingOps.zero : F) = t0 ++ tl ∧ tl.length ≤ (2 ^ 16 + 6) * M + 1 ∧
       (top (H := Model env) (t0 ++ tl) : F) = sumList ((layoutFrom 0 (decode env.w).plan).map g) := by
   let val : UInt64 → UInt64 → F := fun j c => match itemAt (decode env.w) j.toNat with
     | some it => g (placedAt it c) | none => zero
   have hN := nItems_toNat hw
   have hnI : nItemsW (decode env.w) < 2 ^ 16 + 6 := by
     rw [nItems_decode]; have := hw.2.2.1; omega
-  have hlenV := visits_length (itemVars (Model env)) (nItems (Model env))
-    (minFrom (Model env) (nItems (Model env)) 0 255) (maxFrom (Model env) (nItems (Model env)) 0 0) 0
-  have hW := walk_eq (env := env) tgt mu n (nItems (Model env)) tb (minFrom (Model env) (nItems (Model env)) 0 255)
-    t0 val M (2 ^ 61) (by decide)
+  have hI : LevelInv (itemVars (Model env)) (maxLevel (Model env)) 0 (maxLevel (Model env)) :=
+    ⟨Nat.le_refl _, fun i hi => absurd hi (by simp)⟩
+  have hlenV := visits_length (itemVars (Model env)) (nItems (Model env)) _ 0 _ hI
+  have hlenM : (visits (itemVars (Model env)) (nItems (Model env)) (maxLevel (Model env)) 0
+      (maxLevel (Model env))).length * M ≤ (2 ^ 16 + 6) * M := Nat.mul_le_mul_right _ (by omega)
+  have hW := walk_eq (env := env) tgt mu n (nItems (Model env)) tb _ _ _ _ _ (itemVars (Model env))
+    (fun _ => rfl) t0 val M (2 ^ 61) (by decide)
     (fun pre j c hl hj hv => by
       obtain ⟨it, hit, -, h62, hmu'⟩ := visited_item hw hok hnl j hj hv
       obtain ⟨tl, e1, e2, e3⟩ := hB pre j c hl (by rw [← hN]; exact hj) it hit h62 (by omega)
       refine ⟨tl, e1, e2, ?_⟩
       rw [e3]; simp only [val, hit])
-    (maxFrom (Model env) (nItems (Model env)) 0 0) 0 0 (CommRingOps.zero : F) []
+    (maxLevel (Model env)) 0 (maxLevel (Model env)) 0 (CommRingOps.zero : F) []
     (by have := maxv_le hw hok hnl; omega)
-    (by rw [List.append_nil]
-        have : (visits (itemVars (Model env)) (nItems (Model env)) (minFrom (Model env) (nItems (Model env)) 0 255)
-          (maxFrom (Model env) (nItems (Model env)) 0 0) 0).length * M ≤ (2 ^ 16 + 6) * M :=
-          Nat.mul_le_mul_right _ (by omega)
-        omega)
+    (by rw [List.append_nil]; omega)
   simp only [List.append_nil] at hW
   obtain ⟨tl, e1, e2, e3⟩ := hW
-  refine ⟨tl, e1, Nat.le_trans e2 (by
-    have : (visits (itemVars (Model env)) (nItems (Model env)) (minFrom (Model env) (nItems (Model env)) 0 255)
-      (maxFrom (Model env) (nItems (Model env)) 0 0) 0).length * M ≤ (2 ^ 16 + 6) * M :=
-      Nat.mul_le_mul_right _ (by omega)
-    omega), ?_⟩
+  refine ⟨tl, e1, Nat.le_trans e2 (by omega), ?_⟩
   rw [e3, zero_add, sumVis_layout (decode env.w) _ val g _ 0 ?_ ?_, visits_plan hw hok hnl]
   · rfl
   · intro j hj
-    rw [mem_visits] at hj
+    rw [mem_visits _ _ _ _ _ _ hI] at hj
     have hmax := maxv_le hw hok hnl
-    have hv : itemVars (Model env) j ≠ 255 := fun e => by rw [e] at hj; simp only [UInt64.reduceToNat] at hj; omega
+    have hv : itemVars (Model env) j ≠ 255 := fun e => by
+      rw [e] at hj; simp only [UInt64.reduceToNat] at hj; omega
     obtain ⟨it, hit, e, h62, -⟩ := visited_item hw hok hnl j hj.1 hv
     exact ⟨it, hit, e, by omega, fun c' => by simp only [val, hit]; rfl⟩
   · rw [visits_plan hw hok hnl]
@@ -793,12 +802,12 @@ theorem rho_take (wb n : UInt64) (hn : 6 ≤ n.toNat) : (vec env.x wb n).take 6 
 theorem rho_drop (wb n : UInt64) (hn : 6 ≤ n.toNat) : (vec env.x wb n).drop 6 = vec env.x (wb + 6) (n - 6) :=
   vec_drop env.x wb n 6 hn
 
-/-- **A run from the table.** With the run table at `tb`, `runAt` is the run's sum. -/
-theorem runAt_eq (t pre : List F) (tb wb n p len : UInt64) (htb : tb.toNat = t.length)
+/-- **A run from the table.** With the run table at `tb`, `runAt acc` is `acc` plus the run's sum. -/
+theorem runAt_eq (acc : Model env) (t pre : List F) (tb wb n p len : UInt64) (htb : tb.toNat = t.length)
     (hlen : t.length + 8192 + pre.length < 2 ^ 64) (hn : 6 ≤ n.toNat) (hl1 : 1 ≤ len.toNat)
     (hl : len.toNat ≤ 64) :
-    (runAt (H := Model env) (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n p len : F) =
-      runSum (vec env.x 0 6) (vec env.x wb n) p.toNat len.toNat := by
+    (runAt (H := Model env) acc (t ++ tableList (vec env.x 0 6) (vec env.x wb 6) 4096 ++ pre) tb wb n p len : F) =
+      add (acc : F) (runSum (vec env.x 0 6) (vec env.x wb n) p.toNat len.toNat) := by
   have hρ : 6 ≤ (vec env.x wb n).length := by rw [vec_length]; exact hn
   rw [runSum_split _ _ _ _ hρ hl1 hl, rho_take wb n hn, rho_drop wb n hn]
   unfold runAt
@@ -830,19 +839,19 @@ theorem runAt_eq (t pre : List F) (tb wb n p len : UInt64) (htb : tb.toNat = t.l
       tabC (vec env.x 0 6) (vec env.x wb 6) (p.toNat % 64) (len.toNat - 1) := by
     rw [get_def, hi1, List.append_assoc, getD_append_right,
       getD_append_left _ _ _ (by rw [tableList_length]; omega), g2]
-  have hw0 : (Ops.eq (wb + 6) (n - 6) (p >>> 6) : Model env) = eqVec (vec env.x (wb + 6) (n - 6)) (p.toNat / 64) := by
-    rw [eq_def, u_shr _ _ (by decide)]; rfl
-  have hw1 : (Ops.eq (wb + 6) (n - 6) (p >>> 6 + 1) : Model env) =
+  have hw0 : eqVec (vec env.x (wb + 6) (n - 6)) (p >>> 6).toNat = eqVec (vec env.x (wb + 6) (n - 6)) (p.toNat / 64) := by
+    rw [u_shr _ _ (by decide)]; rfl
+  have hw1 : eqVec (vec env.x (wb + 6) (n - 6)) (p >>> 6 + 1).toNat =
       eqVec (vec env.x (wb + 6) (n - 6)) (p.toNat / 64 + 1) := by
-    rw [eq_def, u_add (by rw [u_shr _ _ (by decide)]; have := p.toNat_lt; simp only [UInt64.reduceToNat]; omega),
+    rw [u_add (by rw [u_shr _ _ (by decide)]; have := p.toNat_lt; simp only [UInt64.reduceToNat]; omega),
       u_shr _ _ (by decide)]; rfl
   by_cases hc : (p &&& 63) + len ≤ 64
   · have hc' : p.toNat % 64 + len.toNat ≤ 64 := by
       have := UInt64.le_iff_toNat_le.1 hc; rw [u_add (by rw [hoff]; omega), hoff] at this; exact this
-    rw [ite_eq_left_of hc, mul_def, hA, hw0, tabC_zero _ _ _ _ (by omega), zero_mul, add_zero]
+    rw [ite_eq_left_of hc, addEqMul_def, hA, hw0, tabC_zero _ _ _ _ (by omega), zero_mul, add_zero]
   · have hc' : ¬ p.toNat % 64 + len.toNat ≤ 64 := fun h => hc (UInt64.le_iff_toNat_le.2 (by
       rw [u_add (by rw [hoff]; omega), hoff]; exact h))
-    rw [ite_eq_right_of_not hc, add_def, mul_def, mul_def, hA, hC, hw0, hw1]
+    rw [ite_eq_right_of_not hc, addEqMul_def, addEqMul_def, hA, hC, hw0, hw1, add_assoc]
 
 end runs
 
@@ -873,7 +882,7 @@ theorem listAt_w0 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
       (decode env.w).contrib .legacyEqual (vec env.x bV kV) rb (vec env.x wb n) := by
   unfold listAt
   simp only [show ((0 : UInt64) == 0) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
-  rw [sum_eq, cnt_toNat 0 (by decide)]
+  rw [sumEq_eq, cnt_toNat 0 (by decide)]
   simp only [UInt64.reduceToNat, Wiring.contrib]
   rw [show (decode env.w).equal = (List.range (cntN env.w 0)).map fun k =>
       (wd env.w (10 + 2 * k), wd env.w (10 + 2 * k + 1)) from rfl, sumIdx_rangeMap]
@@ -883,7 +892,7 @@ theorem listAt_w0 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
   have h1 := rdk (env := env) 10 2 1 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
   have h0 := rdk0 (env := env) 10 2 10 rfl k (by omega) (by simp only [UInt64.reduceToNat]; omega)
   simp only [UInt64.reduceToNat] at h0 h1
-  rw [mulz_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega)]
+  rw [add_def, eq_def, eq_def, h0, h1, u_ofNat (by omega)]
   exact mul_comm _ _
 
 theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
@@ -892,7 +901,7 @@ theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
   unfold listAt
   simp only [show ((1 : UInt64) == 0) = false from rfl, show ((1 : UInt64) == 1) = true from rfl,
     ite_true, Bool.false_eq_true, ite_false]
-  rw [sum_eq, cnt_toNat 1 (by decide)]
+  rw [sumEq_eq, cnt_toNat 1 (by decide)]
   simp only [UInt64.reduceToNat, Wiring.contrib]
   rw [show (decode env.w).fixed = (List.range (cntN env.w 1)).map fun k =>
       (wd env.w (oFxN env.w + 2 * k), decide (wd env.w (oFxN env.w + 2 * k + 1) ≠ 0)) from rfl,
@@ -904,7 +913,7 @@ theorem listAt_w1 (t : List F) (tb wb n bV kV : UInt64) (rb : List F) :
   have h0 := rdk0 (env := env) (oFx (Model env)) 2 _ (oFx_toNat hw) k (by omega)
     (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN oWcN at hb; omega)
   simp only [UInt64.reduceToNat] at h0
-  rw [mulz_def, eq_def, eq_def, h0, u_ofNat (by omega)]
+  rw [eq_def, h0, u_ofNat (by omega)]
   exact mul_comm _ _
 
 theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
@@ -924,7 +933,7 @@ theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.le
   · unfold listAt
     simp only [show ((2 : UInt64) == 0) = false from rfl, show ((2 : UInt64) == 1) = false from rfl,
       show ((2 : UInt64) == 2) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
-    rw [mul_def, hS, sum_eq, cnt_toNat 2 (by decide)]
+    rw [mul_def, hS, sumEq_eq, cnt_toNat 2 (by decide)]
     simp only [UInt64.reduceToNat, Wiring.contrib]
     rw [show (decode env.w).wordCopies = (List.range (cntN env.w 2)).map fun k =>
         (wd env.w (oWcN env.w + 2 * k), wd env.w (oWcN env.w + 2 * k + 1)) from rfl, sumIdx_rangeMap,
@@ -937,13 +946,13 @@ theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.le
     have h1 := rdk (env := env) (oWc (Model env)) 2 1 _ (oWc_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN oFwN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h1
-    rw [mulz_def, add_def, eq_def, eq_def, eq_def, h0, h1, u_ofNat (by omega), hword, hword]
+    rw [add_def, eq_def, eq_def, h0, h1, u_ofNat (by omega), hword, hword]
     field_alg
   · unfold listAt
     simp only [show ((3 : UInt64) == 0) = false from rfl, show ((3 : UInt64) == 1) = false from rfl,
       show ((3 : UInt64) == 2) = false from rfl, show ((3 : UInt64) == 3) = true from rfl,
       ite_true, Bool.false_eq_true, ite_false]
-    rw [mul_def, hS, sum_eq, cnt_toNat 3 (by decide)]
+    rw [mul_def, hS, sumEq_eq, cnt_toNat 3 (by decide)]
     simp only [UInt64.reduceToNat, Wiring.contrib]
     rw [show (decode env.w).fixedWords = (List.range (cntN env.w 3)).map fun k =>
         (wd env.w (oFwN env.w + 2 * k), wd env.w (oFwN env.w + 2 * k + 1)) from rfl, sumIdx_rangeMap,
@@ -954,7 +963,7 @@ theorem listAt_w23 (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.le
     have h0 := rdk0 (env := env) (oFw (Model env)) 2 _ (oFw_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN oScN at hb; omega)
     simp only [UInt64.reduceToNat] at h0
-    rw [mulz_def, eq_def, eq_def, h0, u_ofNat (by omega), hword]
+    rw [eq_def, h0, u_ofNat (by omega), hword]
     field_alg
 
 theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt64) (htb : tb.toNat = t.length)
@@ -970,7 +979,7 @@ theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt
     simp only [show ((4 : UInt64) == 0) = false from rfl, show ((4 : UInt64) == 1) = false from rfl,
       show ((4 : UInt64) == 2) = false from rfl, show ((4 : UInt64) == 3) = false from rfl,
       show ((4 : UInt64) == 4) = true from rfl, ite_true, Bool.false_eq_true, ite_false]
-    rw [sum_eq, cnt_toNat 4 (by decide)]
+    rw [sumEq_eq, cnt_toNat 4 (by decide)]
     simp only [UInt64.reduceToNat, Wiring.contrib]
     rw [show (decode env.w).subwordCopies = (List.range (cntN env.w 4)).map fun k =>
         (wd env.w (oScN env.w + 3 * k), wd env.w (oScN env.w + 3 * k + 1), wd env.w (oScN env.w + 3 * k + 2))
@@ -987,16 +996,17 @@ theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt
     have h2 := rdk (env := env) (oSc (Model env)) 3 2 _ (oSc_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN oSfN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h1 h2
-    rw [mulz_def, add_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+    rw [runAt_eq _ t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
         (by rw [h2]; exact hmem.2.1),
-      runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1) (by rw [h2]; exact hmem.2.1),
+      runAt_eq _ t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1) (by rw [h2]; exact hmem.2.1),
+      zero_def, zero_add,
       h0, h1, h2, u_ofNat (by omega)]
     exact mul_comm _ _
   · unfold listAt
     simp only [show ((5 : UInt64) == 0) = false from rfl, show ((5 : UInt64) == 1) = false from rfl,
       show ((5 : UInt64) == 2) = false from rfl, show ((5 : UInt64) == 3) = false from rfl,
       show ((5 : UInt64) == 4) = false from rfl, ite_true, Bool.false_eq_true, ite_false]
-    rw [sum_eq, cnt_toNat 5 (by decide)]
+    rw [sumEq_eq, cnt_toNat 5 (by decide)]
     simp only [UInt64.reduceToNat, Wiring.contrib]
     rw [show (decode env.w).subwordFixed = (List.range (cntN env.w 5)).map fun k =>
         (wd env.w (oSfN env.w + 3 * k), wd env.w (oSfN env.w + 3 * k + 1), wd env.w (oSfN env.w + 3 * k + 2))
@@ -1011,8 +1021,8 @@ theorem listAt_w45 (hok : (decode env.w).ok) (t pre : List F) (tb wb n kV : UInt
     have h2 := rdk (env := env) (oSf (Model env)) 3 2 _ (oSf_toNat hw) k (by omega)
       (by simp only [UInt64.reduceToNat]; unfold oStN at hb; omega)
     simp only [UInt64.reduceToNat] at h0 h2
-    rw [mulz_def, eq_def, runAt_eq t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
-        (by rw [h2]; exact hmem.2.1), h0, h2, u_ofNat (by omega)]
+    rw [runAt_eq _ t pre _ wb n _ _ htb hlen hn (by rw [h2]; exact hmem.1)
+        (by rw [h2]; exact hmem.2.1), zero_def, zero_add, h0, h2, u_ofNat (by omega)]
     exact mul_comm _ _
 
 end wlists
@@ -1042,7 +1052,8 @@ theorem blockAt_weight (t' : List F) (mu n tb j c : UInt64)
     (hlen : t'.length + (2 ^ 44 + 1) ≤ 2 ^ 61)
     (hn6 : 6 ≤ n.toNat) (hn : n.toNat ≤ 64) (hj : j.toNat < nItemsW (decode env.w))
     (it : Item) (hit : itemAt (decode env.w) j.toNat = some it) (hmu : it.vars ≤ mu.toNat) (h64 : it.vars < 64) :
-    ∃ tl : List F, blockAt (H := Model env) false t' mu n tb j c = t' ++ tl ∧
+    ∃ tl : List F, blockAt (H := Model env) false t' mu n tb (cnt (Model env) 6) (cnt (Model env) 7)
+        (oSt (Model env)) (oSz (Model env)) (oSl (Model env)) j c = t' ++ tl ∧
       tl.length ≤ 2 ^ 44 + 1 ∧
       (top (H := Model env) (t' ++ tl) : F) =
         mul ((placedAt it c).hiScale (vec env.x 0 mu))
@@ -1067,6 +1078,7 @@ theorem blockAt_weight (t' : List F) (mu n tb j c : UInt64)
   have ht61 : t'.length < 2 ^ 61 := by omega
   unfold blockAt
   dsimp only
+  rw [itemB_def, itemK_def]
   obtain ⟨-, -, -, -, -, -, l6, l7, -⟩ := decode_len env.w
   rcases itemAt_kind _ _ it hit with ⟨h1, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, h2, hk⟩ | ⟨h1, hk⟩
   · rw [ite_eq_left_of ((ult j 6 6 rfl).2 h1), push_def, hk]
