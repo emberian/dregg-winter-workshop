@@ -397,7 +397,6 @@ theorem ite_isZero (a : Model env) (x y : F) (h : (a : F) = zero → x = y) :
   · simp only [hz, ↓reduceIte]; exact h ((isZero_iff a).1 hz)
   · simp only [hz, Bool.false_eq_true, ↓reduceIte]
 
-omit [LawfulCommRing F] in
 theorem axes_head (k kEnd : UInt64) (h : k < kEnd) :
     axesFrom env.w k.toNat (kEnd.toNat - k.toNat)
       = axisAt env.w k :: axesFrom env.w (k + 1).toNat (kEnd.toNat - (k + 1).toNat) := by

@@ -90,7 +90,6 @@ theorem rd_toNat (i : UInt64) (n : Nat) (h : i.toNat = n) : (rd (Model env) i).t
 theorem cnt_toNat (k : UInt64) (hk : k.toNat < 9) : (cnt (Model env) k).toNat = cntN env.w k.toNat :=
   rd_toNat _ _ (by rw [u_add (by simp only [UInt64.reduceToNat]; omega)]; rfl)
 
-omit [LawfulCommRing F] in
 theorem cnt_lt (hw : WordsOk env.w) (k : Nat) (hk : k < 9) : cntN env.w k < 2 ^ 32 := by
   obtain ⟨-, h6, h3, -⟩ := hw
   by_cases h : k < 6
@@ -140,7 +139,6 @@ theorem oSt_toNat : (oSt (Model env)).toNat = oStN env.w :=
         have := cnt_lt hw 3 (by decide); have := cnt_lt hw 4 (by decide); omega)
     (cnt_lt hw 5 (by decide))
 
-omit [LawfulCommRing F] in
 /-- Every offset is below `2 ^ 40`. -/
 theorem oSt_lt : oStN env.w + 6 * cntN env.w 6 + 4 * cntN env.w 7 + 4 * cntN env.w 8 < 2 ^ 40 := by
   have := cnt_lt hw 0 (by decide); have := cnt_lt hw 1 (by decide); have := cnt_lt hw 2 (by decide)

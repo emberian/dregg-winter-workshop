@@ -6,14 +6,17 @@ import Dsig.Verifier.WiringSumsSplit
 
 `Dsig.Verifier.WiringC` is the scalar code `dsig-slab` links; its operations
 act on handles and on tokens of a scratch list. Here they act on a field `F`
-itself and on a `List F` (`Model`): the field operations, the zero test as
-equality with zero (`mulz_def`: a product skipped for a zero factor is the
-product), the coordinates of a point, `eq` as `eqVec` of the coordinates it
+itself and on a `List F` (`Model`): the field operations, a zero test that
+answers true only for zero (`Env.isZ`, `Env.isZ_ok`; `mulz_def`: a product
+skipped for a zero factor is the product), the coordinates of a point, `eq` as `eqVec` of the coordinates it
 names, and the scratch list
 with `push` appending and `get` reading an entry (zero past the end). That
 the Rust operations compute these (products and sums of `GF(2^320)`, tables
-of `eq`, a list that refuses a stale token) is outside the proof, as in
-`PanZk.Zkvm.KeyWeightCSound`.
+of `eq`, a list that refuses a stale token, `sw_is_zero` true only for zero)
+is outside the proof, as in `PanZk.Zkvm.KeyWeightCSound`. Every theorem holds
+for every such zero test, so it holds both for the Rust's and for the
+constant `false` of the recording instance (`Dsig.Verifier.WiringCRecord`),
+whose program is the unskipped one.
 
 The kernels equal their sums for every input:
 
@@ -71,10 +74,14 @@ theorem loop_eq {α : Type} (n : UInt64) (f : α → UInt64 → α) (acc : α) :
 
 variable {F : Type} [LawfulCommRing F]
 
-/-- A point and the words of an encoded statement. -/
-structure Env (F : Type) where
+/-- A point, the words of an encoded statement, and the zero test the instance runs. -/
+structure Env (F : Type) [CommRingOps F] where
   x : List F
   w : UInt64 → UInt64
+  /-- `isZero`: equality with zero at the Rust kernels, `false` at the recording instance. -/
+  isZ : F → Bool
+  /-- The contract of `isZero`: true only for zero (`sw_is_zero` discharges it in the Rust). -/
+  isZ_ok : ∀ v, isZ v = true → v = CommRingOps.zero
 
 /-- Field elements of the model: `F`, with the operations of `env`. -/
 abbrev Model (_ : Env F) : Type := F
@@ -94,7 +101,7 @@ noncomputable instance instModel (env : Env F) : Ops (Model env) (List F) where
   push t h := t ++ [h]
   get t i := t.getD i.toNat (zero : F)
   len t := UInt64.ofNat t.length
-  isZero v := @decide ((v : F) = (CommRingOps.zero : F)) (Classical.propDecidable _)
+  isZero v := env.isZ v
   addEqMul a h b n i := (add a (mul h (eqVec (vec env.x b n) i.toNat)) : F)
 
 section model
@@ -114,14 +121,13 @@ variable {env : Env F}
 @[simp] theorem len_def (t : List F) : Ops.len (H := Model env) t = UInt64.ofNat t.length := rfl
 @[simp] theorem addEqMul_def (a h : Model env) (b n i : UInt64) :
     (Ops.addEqMul a h b n i : Model env) = (add (a : F) (mul (h : F) (eqVec (vec env.x b n) i.toNat)) : F) := rfl
-theorem isZero_def (a : Model env) :
-    Ops.isZero a = @decide ((a : F) = CommRingOps.zero) (Classical.propDecidable _) := rfl
+theorem isZero_def (a : Model env) : Ops.isZero a = env.isZ a := rfl
 
 /-- A product the code skips for a zero first factor is the product. -/
 @[simp] theorem mulz_def (a b : Model env) : (mulz a b : Model env) = (mul (a : F) b : F) := by
   unfold mulz
   split
-  · next h => rw [@of_decide_eq_true _ (Classical.propDecidable _) h]; exact (LawfulCommRing.zero_mul _).symm
+  · next h => rw [env.isZ_ok _ h]; exact (LawfulCommRing.zero_mul _).symm
   · rfl
 
 end model
@@ -1089,7 +1095,7 @@ theorem stridedSide_eq (rkb K rbb B wb n start stride count width : UInt64)
     have hsh' := congrArg UInt64.toNat hsh
     rw [u_shr _ _ hH', u_shr _ _ hH', hlast] at hsh'
     rw [isZero_def] at hz
-    have hz := @of_decide_eq_true _ (Classical.propDecidable _) hz
+    have hz := env.isZ_ok _ hz
     rw [eq_def, u_shr _ _ hH', ← vec_drop env.x wb n H hHn] at hz
     exact (stridedSide_far _ _ _ _ _ _ _ _ (by rw [vec_length]; exact hHn) hc' hw' hsh'.symm hz).symm
   · exact stridedSideCore_eq env _ _ _ _ _ _ _ _ _ _ _ ht hn
