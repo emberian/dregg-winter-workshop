@@ -238,18 +238,17 @@ theorem rows_hold (r : Reg) (hk : ∀ b ∈ r.blocks, b.k ≤ r.wordVars) (ops :
   have hj' : j < (r.blocks.getD bi Block.none).rows.length := by rw [hget]; exact hj
   have fe (n f : Nat) (env : List Nat) (hn : env.getD n 0 = bi) (hf : f < 5) :=
     field_eval r env n bi f hn hbi hf
-  have hmem : region.inst r.params [c, bi] ∈ (template.piece r.params).words := by
+  have hmem : region.inst r.params [bi] ∈ (template.piece r.params).words := by
     apply word_mem
-    exact mem_range _ _ _ _ _ bi (by simpa using hbi)
-      (mem_range _ _ _ _ _ c (by simpa using hc) (mem_one TItem.inst r.params [c, bi] (.word region)))
-  have hrm : TWRow.inst r.params [j, c, bi] row ∈ (region.inst r.params [c, bi]).rows := by
+    exact mem_range _ _ _ _ _ bi (by simpa using hbi) (mem_one TItem.inst r.params [bi] (.word region))
+  have hrm : TWRow.inst r.params [j, c, bi] row ∈ (region.inst r.params [bi]).rows := by
     simp only [region, TWRegion.inst]
-    refine mem_range _ _ _ _ _ j ?_ (mem_one _ _ _ _)
+    refine mem_range _ _ _ _ _ c (by simpa using hc) (mem_range _ _ _ _ _ j ?_ (mem_one _ _ _ _))
     simp only [rowCount, fe 1 3 [c, bi] rfl (by decide), Reg.meta, hget]
     simpa using hj
   have h := hW _ hmem _ hrm
-  have ek : (k (.var 1)).eval r.params [c, bi] = b.k := by
-    simp only [k, fe 1 1 [c, bi] rfl (by decide), Reg.meta, hget]; rfl
+  have ek : (k (.var 0)).eval r.params [bi] = b.k := by
+    simp only [k, fe 0 1 [bi] rfl (by decide), Reg.meta, hget]; rfl
   have ek2 : (k (.var 2)).eval r.params [j, c, bi] = b.k := by
     simp only [k, fe 2 1 [j, c, bi] rfl (by decide), Reg.meta, hget]; rfl
   have es : (slot (.var 2)).eval r.params [j, c, bi] = b.slot := by
@@ -263,7 +262,7 @@ theorem rows_hold (r : Reg) (hk : ∀ b ∈ r.blocks, b.k ≤ r.wordVars) (ops :
   simp only [row, TWRow.inst, WRow.crossVal, Option.map, UInt64.xor_zero] at hl
   rw [form_eval r bi c j hbi hj' ops _ _ _ 0 (by decide), form_eval r bi c j hbi hj' ops _ _ _ 1 (by decide),
     form_eval r bi c j hbi hj' ops _ _ _ 2 (by decide), hrowget] at hl
-  have hw : WorkSound.lane b.k (seg (Ex.eval r.params [c, bi] 0)) (c * 2 ^ (r.wordVars - b.k) + b.slot + i) =
+  have hw : WorkSound.lane b.k (seg (Ex.eval r.params [bi] 0)) (c * 2 ^ (r.wordVars - b.k) + b.slot + i) =
       fun j => seg 0 (c * 2 ^ r.wordVars + (b.slot + i) * 2 ^ b.k + j) := by
     funext x
     simp only [WorkSound.lane, eval_ofNat, Nat.add_assoc]
