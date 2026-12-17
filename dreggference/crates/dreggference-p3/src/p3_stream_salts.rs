@@ -1,4 +1,6 @@
 //! Seed-backed salt rows for S03. The stock MMCS verifies the same openings.
+//! Research route, compiled only with `--cfg p3_stream_salts`; it needs direct
+//! p3-commit and p3-matrix dependencies, which the stock crate build omits.
 use std::sync::Mutex;
 
 use p3_commit::{BatchOpening, BatchOpeningRef, Mmcs, MmcsProofGeometry};

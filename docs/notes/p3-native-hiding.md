@@ -6,7 +6,7 @@ The [constructive simulator and Lean distribution theorem](p3-privacy.md) now te
 
 **Fixed challenge tapes only.** I found sufficient linear conditions for shifting one valid direct wallet witness to another while keeping the algebraic messages fixed. All seven checked tapes meet them. This includes the two browser transfers and two independent withdrawals at log inverse rates 5 and 8. There is no zero-knowledge theorem for the hashed protocol here. Do not treat a passing rank screen as permission to put real credentials in the prover.
 
-The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The [Python replay](../../dreggference/scripts/p3_native_hiding.py) recovers the challenges and ordered sample positions. The [Rust diagnostic](../../dreggference/scripts/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.
+The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The Python replay recovers the challenges and ordered sample positions. The [Rust diagnostic](../../dreggference/crates/dreggference-p3/src/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.
 
 | Public tapes, second layout | Minimum block rank | High rank on available masks | High rank on S alone | Conditional wire rank in bits |
 |---|---:|---:|---:|---:|
@@ -20,20 +20,20 @@ The second layout moves three groups of sixteen ordinary words into holes. In th
 
 Let K be Poly64 and F its cubic extension Poly192. Fix the public program and statement and **externally fix all challenges**. These include both sumchecks, the bit ring switch and WHIR. Start with independent uniform random mask words. Take two private witnesses of the same public statement, each satisfying every gate.
 
-Write X for the 65,536 logical words with all unused positions filled independently at random. The first logical X words can be private. The [direct prover](../../dreggference/scripts/p3_native.rs) commits to Z = (X + S, S), with S independent and uniform in K^65536. The argument below concerns the algebraic transcript under this fixed tape, including the actual opened field elements and excluding digests. A sufficient test is an invertible translation of the masks between the two witnesses that preserves a collection of measurements containing this transcript. Bijection here is over ideal independent uniforms. A single real wallet CSPRNG seed does not give this many statistically independent bits.
+Write X for the 65,536 logical words with all unused positions filled independently at random. The first logical X words can be private. The [direct prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) commits to Z = (X + S, S), with S independent and uniform in K^65536. The argument below concerns the algebraic transcript under this fixed tape, including the actual opened field elements and excluding digests. A sufficient test is an invertible translation of the masks between the two witnesses that preserves a collection of measurements containing this transcript. Bijection here is over ideal independent uniforms. A single real wallet CSPRNG seed does not give this many statistically independent bits.
 
 We use three steps. Fix the nonlinear gate messages. Preserve a stronger collection of linear measurements than the opening sends. Then correct the wiring messages within the kernel of those measurements.
 
 ## 1. Mask the gates and their three endpoints
 
-The [gate prover](../../dreggference/scripts/p3_native_gate.rs) uses 71 independent F elements in X. Mask j takes words 65024 + 4j through 65026 + 4j. No ordinary form reads these 213 words. The fourth word in each slot is available for other randomization.
+The [gate prover](../../dreggference/crates/dreggference-p3/src/p3_native_gate.rs) uses 71 independent F elements in X. Mask j takes words 65024 + 4j through 65026 + 4j. No ordinary form reads these 213 words. The fourth word in each slot is available for other randomization.
 
 For x in F^22 put D(x) = x₀² + x₀. Replace A(x), B(x), C(x) by A′ = A + D μA and analogously B′ and C′. On the Boolean cube D vanishes. Add to the outer summand eq(r,x)(A′B′ + C′) a polynomial
 
     M(x) = Σᵢ mᵢ(xᵢ) ∏_{j>i} xⱼ
     mᵢ(t) = aᵢ₀ + Σ_{k=2..dᵢ} aᵢₖ (tᵏ + t)
 
-where d₀ = 5 and the other 21 degrees are 3. Each mᵢ has equal endpoint values, so its contribution sums to zero. The gate sumcheck sends the constant and powers two through degree d, reconstructing the linear term. At round i, prior masks affect the linear term only and later masks sum away. The dᵢ fresh coefficients translate the entire transmitted message. At the final point u, requiring u₀ outside {0,1} makes the map from μA, μB, μC to the three terminals invertible. Thus first choose the three new μ to match the old endpoints. Then choose 68 coefficients to restore all the messages, with a unique inverse for the reverse change. The verifier derives M(u) from the terminal equation and checks all four readings through [the same wiring sumcheck](../../dreggference/scripts/p3_native_wire.rs).
+where d₀ = 5 and the other 21 degrees are 3. Each mᵢ has equal endpoint values, so its contribution sums to zero. The gate sumcheck sends the constant and powers two through degree d, reconstructing the linear term. At round i, prior masks affect the linear term only and later masks sum away. The dᵢ fresh coefficients translate the entire transmitted message. At the final point u, requiring u₀ outside {0,1} makes the map from μA, μB, μC to the three terminals invertible. Thus first choose the three new μ to match the old endpoints. Then choose 68 coefficients to restore all the messages, with a unique inverse for the reverse change. The verifier derives M(u) from the terminal equation and checks all four readings through [the same wiring sumcheck](../../dreggference/crates/dreggference-p3/src/p3_native_wire.rs).
 
 ## 2. Preserve WHIR and the bit opening together
 
@@ -90,22 +90,3 @@ failed screen need not mean that a real disclosure exists.
 ## Remaining obligations
 
 The translated witness generally changes the Merkle roots, hence real Fiat–Shamir draws. Externally fixed coins are not the conditional distribution obtained by fixing the output of a hash on the witness. The test does not prove a simulator for the hash transcript, a bound on bad tapes or an adaptive or quantum random-oracle reduction. It also omits the cost of fresh entropy, seed compromise and rollback, side channels, memory clearing, user metadata and availability. An entropy statement about individual unobserved leaves is only an ingredient in a random-oracle proof. The rate-8 masked wallet should remain a local experiment. These probes are not enforced at acceptance and a failed sufficient screen alone would not prove an actual disclosure.
-
-## Reproduce
-
-Use the same warm Poly64/Poly192 release library as the [direct prover](../../dreggference/scripts/p3_native.rs), the compiler's second plan and its public proof directory. Each fixture contains only `program.bin`, `public.bin` and `proof.bin` as inputs to this diagnostic. The folded variant uses the same opening challenges and a separate program tag. Its extra advice is derived from the already public quantities. The test ignores that advice and the Merkle path bytes. Validate the complete proof independently.
-
-```sh
-export DSIG_THREADS=2 RUSTUP_TOOLCHAIN=nightly
-deps="$P3_TARGET/release/deps"
-d=/tmp/dww-direct-v2
-out=$(mktemp -d)
-python3 -B dreggference/scripts/p3_native_hiding.py --kernel "$out/rank" \
-  --rlib "$deps"/libp3_binary_field-*.rlib --plan "$d/plan.bin" \
-  "$d"/{transfer,partial,withdraw}
-for rate in 5 8; do
-  python3 -B dreggference/scripts/p3_native_hiding.py --kernel "$out/rank" \
-    --plan "$d/plan.bin" --folded --rate "$rate" \
-    "$d/export$rate"/{transfer,withdraw}
-done
-```

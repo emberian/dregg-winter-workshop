@@ -148,7 +148,6 @@ deployer=0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266
 scripts/prepare-evm-payment plan --chain-id 31337 --deployer "$deployer" --nonce 0 --atomic --output "$work/now"
 scripts/prepare-evm-payment plan --chain-id 31337 --deployer "$deployer" --nonce 0 --output "$work/later"
 python3 -B dreggference/scripts/test_evm_payment.py
-python3 -B dreggference/scripts/pool5_economy.py --check --compare-wallet
 cd dreggference/web
 node_modules/.bin/tsc --noEmit
 node scripts/evm-select-check.mjs

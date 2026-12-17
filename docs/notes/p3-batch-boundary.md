@@ -5,8 +5,7 @@ DirectP3Lab packets. It checks outer sumchecks, exact wiring, folded
 advice and the upstream PCS, including all Merkle paths. The four rate-5
 and rate-8 browser packets passed, with 190 rejected mutation controls.
 It takes roughly 4.4–5.4 milliseconds per packet. Live vault state is
-outside this verifier. Its source is
-[p3_batch_child.rs](../../dreggference/scripts/p3_batch_child.rs).
+outside this verifier.
 
 ## The first proposed cut
 
@@ -73,17 +72,6 @@ The [batch authorization design](direct-p3-batching.md) still preserves the
 direct fallback, individually consumable payments, stale-row skipping and
 atomic trade groups. Native batching of verification work alone grants
 no certificate authority.
-
-## Reproduce
-
-Only public packet directories are required. The warm Rust dependency
-directory is the existing Plonky3 native target.
-
-```sh
-python3 -B dreggference/scripts/p3_batch_child.py --help
-DSIG_THREADS=2 LEAN_NUM_THREADS=1 python3 -B \
-  dreggference/scripts/p3_batch_packet.py /tmp/dww-direct-v2 --project
-```
 
 [Recorded rows](p3-batch-boundary.json) retain byte counts, floors,
 intrinsic gas, runtime size and explicit incomplete status.

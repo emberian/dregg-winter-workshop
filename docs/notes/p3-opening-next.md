@@ -15,7 +15,7 @@ new profile, without an EVM receipt or a browser proof.
 | Wider base | 5 / 3 / 3 / 6 | 2 | 27 / 20 / 17 | 20 / 20 / 19 | 864 / 296 | 57,022 |
 | Wider base, larger domains | 5 / 3 / 3 / 6 | 1 | 27 / 18 / 16 | 20 / 21 / 20 | 864 / 272 | 56,126 |
 
-The [shape probe](../../dreggference/scripts/p3_opening_next.py) calls the
+The shape probe calls the
 pinned Plonky3 constructor. It checks that the separately derived round
 schedule agrees with its proof geometry. All three profiles use the same
 104-bit composed target, one OOD sample per commitment and zero grinding.
@@ -92,10 +92,3 @@ transfer and one independent withdrawal at the same reduction. Compare
 the actual opening gas intervals against S03, including the extra
 terminal work. Check the full Lean decision against the native one and
 test substituted rows, salts and paths both within and across packets.
-
-## Replay the schedule and price model
-
-```sh
-python3 -B dreggference/scripts/p3_opening_next.py \
-  --deps /tmp/dww-p3.xaBHIh/target/release/deps
-```

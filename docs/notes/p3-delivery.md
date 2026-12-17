@@ -123,15 +123,10 @@ backups, finality proofs and recovery without archives remain work.
 
 ## Reproduce
 
-Build a new isolated wallet from warm artifacts. Older warm direct WASM
-does not export dw_evm_seal or dw_evm_discover.
+The S03 transfer and withdrawal now prove and verify natively in Cargo.
+The browser run settles them on loopback Osaka from Lean-linked verifiers.
 
 ```sh
-scripts/check-direct-p3-payment --delivery --p3-target "$P3_WASM_TARGET"
-scripts/check-direct-p3-payment --delivery --wasm "$NEW_DIRECT_WASM"
-scripts/check-direct-p3-payment --archive --delivery
+cargo test --locked -p dreggference-p3 --test payment
+scripts/check-pool5-preproduction exit
 ```
-
-Rate 5 is the local default. Add --rate 8 when using the matching build.
-No public WASM was overwritten. The SDK cryptography and note semantics
-remain shared with the existing native implementation.

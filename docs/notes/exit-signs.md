@@ -128,8 +128,6 @@ From the workshop root with warm Lean imports and Foundry, use a
 scoped offline build. The run here used rustc against the existing
 Cargo test fingerprint while the shared Cargo directory was busy.
 Set WHIR_CAPACITY to the executable when using a separate target.
-EXIT_REQUEST optionally points to the fixed synthetic request from
-p3_exit.py without --settle.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 LEAN_NUM_THREADS=1

@@ -59,15 +59,3 @@ notes** to try 60 plus 40 units with a full or partial withdrawal. That
 exercise checks JSPE locally with fresh test keys. The funded runs use
 S03 and the Lean-generated EVM verifier. Rate 8 includes the disclosure
 screen. Rate 5 omits it. General zero knowledge remains open.
-
-## Reproduce
-
-Use the threaded dependencies from [salted delivery](p3-salted-delivery.md).
-The per-note budgets are checked independently of the whole-spend
-phase ceiling. Archive mode checks the recorded arithmetic. Live local
-mode rebuilds the wallet when supplied the dependency targets.
-
-```sh
-scripts/check-direct-p3-payment --archive --batch --salted --delivery --pair-notes --rate 8 --send-per-note 3000000 --redeem-per-note 5000000
-scripts/check-direct-p3-payment --batch --salted --delivery --pair-notes --width 8 --rate 8 --rank-check --stream-salts --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
-```

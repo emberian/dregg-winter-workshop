@@ -74,15 +74,7 @@ would save under 0.6% of execution.
 
 ## Replay
 
-With the warm Jaune dependencies, Foundry and the public folded exports,
-run from the repository root.
-
-```sh
-DSIG_THREADS=2 LEAN_NUM_THREADS=1 python3 -B \
-  dreggference/scripts/p3_opening_bill.py /tmp/dww-direct-v2
-```
-
-The [replay](../../dreggference/scripts/p3_opening_bill.py) uses only
+The replay used only
 `program.bin`, `public.bin` and `proof.bin` in each
 `export{5,8}/{transfer,withdraw}` directory. One Lean run emits both
 profiles and both decision variants. A fresh loopback Anvil checks

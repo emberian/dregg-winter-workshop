@@ -36,7 +36,7 @@ Each step occupies a 32-row block padded with four identically zero rows. Split 
 | Complete arithmetic graph products | 7,719 | 5,071 |
 | Complete arithmetic graph operations | 20,299 | 10,785 |
 
-The [native fixture builder](../../dreggference/scripts/member_witness.rs) generates an ETH transfer, a partial public token withdrawal and a token exit with a dummy second input. All 6,585 original rows and all 4,377 candidate rows passed. Every removed child word reconstructed exactly. The 768 six-round transitions across those three runs all agreed with the original trace states or their specified duplicates. A separate sweep covered 128 position/step combinations and refused 640 changes to padding, domain, selected digest, index and selector.
+The native fixture builder generates an ETH transfer, a partial public token withdrawal and a token exit with a dummy second input. All 6,585 original rows and all 4,377 candidate rows passed. Every removed child word reconstructed exactly. The 768 six-round transitions across those three runs all agreed with the original trace states or their specified duplicates. A separate sweep covered 128 position/step combinations and refused 640 changes to padding, domain, selected digest, index and selector.
 
 Direct enumeration of the candidate GF320 word matrices and 12,800 pointer lane terms agreed with the factored arithmetic on the captured transfer, withdrawal and Standard128 challenge tapes. These are evaluated test points. A new proof using a new descriptor will have different coins.
 

@@ -33,7 +33,7 @@ The [browser](../../dreggference/web/wasm/src/lib.rs) uses
 The 31 corrections of 5,182 words each explain most of the volume.
 Changing only the representation of the public roots would hardly help.
 
-The [native comparison](../../dreggference/scripts/pool5_association_pair.rs)
+The native comparison
 uses the same two original
 [Lean descriptors and Rust trace builders](../../panzk/crates/panzk-zkvm/src/pool5_joinsplit_poi.rs)
 for all three runs. These two inputs occupy different exclusion gaps.
@@ -128,23 +128,7 @@ everyone who relies on it.
 
 ## Repeat
 
-Use the pinned host Rust toolchain with matching warm `dsig_field`,
-`dsig_binfield` and `dsig_slab` release rlibs and an existing
-`dreggference_wire` host rlib. The wrapper defaults to
-`target/release/deps` and `target/debug/deps`, respectively.
-Override with `POOL5_PAIR_DEPS` and `POOL5_PAIR_WIRE_DEPS` in a
-different warm workspace. No Cargo rebuild is performed. The last
-command also needs the [supplier prerequisites](pool5-supplier.md).
-
-```sh
-scripts/check-pool5-association-pair
-scripts/check-pool5-association-pair --sweep
-scripts/check-pool5-association-pair --supplier
-```
-
-The last mode locally passes synthetic salts, deposit indices and
-public commitments to a test prover by pipe. No private fixture data
-is written to disk. The independent receiver process gets the 160-byte
-public query and canonical proof bytes only. The receiver does not
-see the witness, credential or original association proofs. A deployed
-wallet should keep the prover inside its custody boundary.
+The paired prover now lives in the browser vault's
+[association pair](../../dreggference/web/wasm/src/poi_pair.rs).
+`scripts/check-pool5-preproduction wallet` checks its wire format against
+the private pair Wasm build.

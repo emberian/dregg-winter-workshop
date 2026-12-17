@@ -1,7 +1,7 @@
 # Exact algebraic simulation at a fixed payment tape
 
 The [Lean theorem](../../dreggference/lean/Dreggference/Evm/P3Privacy.lean)
-and [constructive test](../../dreggference/scripts/p3_privacy.rs) establish
+and constructive test establish
 a stronger result than the earlier rank census. Under the explicit
 linear-map hypotheses, the whole fixed-tape algebraic view has the same
 distribution as a sampler that takes no payment witness. Lean checked
@@ -146,17 +146,6 @@ is another source of general honest-verifier ZK techniques. Neither is
 silently substituted into the running payment key.
 
 ## Reproduce
-
-The native driver reuses the existing Plonky3 release dependencies. Its
-packet inputs contain only the key, statement and proof. If words.bin is
-present it must be an explicitly synthetic local witness fixture.
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/p3_privacy.py \
-  --deps "$DEPS" --plan "$PLAN" --repeat 2 "$SYNTHETIC_TRANSFER" "$SYNTHETIC_WITHDRAWAL"
-DSIG_THREADS=2 python3 -B dreggference/scripts/p3_privacy.py \
-  --deps "$DEPS" --plan "$PLAN" --folded --rate 8 "$PUBLIC_TRANSFER" "$PUBLIC_WITHDRAWAL"
-```
 
 The Lean file needs only warm core dependencies and can be checked with
 `lake env lean -j1 Dreggference/Evm/P3Privacy.lean` from dreggference/lean.

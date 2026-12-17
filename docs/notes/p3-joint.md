@@ -16,7 +16,7 @@ calculation across independent payments, with no challenge period.
 
 ## Same proof bytes, two execution routes
 
-The [test](../../dreggference/web/scripts/p3-batch-wallet.mjs) takes a local
+The test takes a local
 chain snapshot at the start of each phase, settles the exact packets by
 the direct method and publishes the root. It restores the snapshot before
 using the same packets through the shared route. Each comparison includes
@@ -60,13 +60,13 @@ degree ceiling of 46. The [Lean terminal](../../dreggference/lean/Dreggference/E
 uses the optimized regular formulas and the packed ordinary evaluator on
 one common folded vector.
 
-The [relay](../../dreggference/scripts/p3_joint.py) needs only the 352-byte
+The relay needs only the 352-byte
 statement and 2,840-byte prefix of each proof. It replays the child's own
 Fiat–Shamir transcript under the profile key to derive 46 coordinates.
 Every 1,520-byte row contains those coordinates, the public statement and
 two claimed answers. All ordered rows, the graph digest, count and domain
 are bound before scalarization and row weighting. For each child-index bit
-the [prover](../../dreggference/scripts/p3_batch_axis.rs) sends 47 packed
+the prover sends 47 packed
 coefficients. The [axis contract](../../dreggference/lean/Dreggference/Evm/P3BatchAxis.lean)
 performs the 44 statement projections separately at each child's own
 point, folds the 90 field inputs and scalarized answers, and checks the
@@ -89,7 +89,7 @@ at 192 bytes for either width. Two answers, a local index and three siblings
 are inserted after the prefix of the original packet. Each leaf hashes the
 full 1,520-byte row, and each branch hashes two 32-byte digests.
 
-A [replacement relay](../../dreggference/web/scripts/p3-batch-wallet.mjs)
+A replacement relay
 reads the publication input by transaction hash, reconstructs both roots and
 every opening, and submits the individual calls from a different account.
 It still needs the public child packets. The book cannot reconstruct missing
@@ -144,17 +144,3 @@ the independently checkable statement and the direct exit. The parallel
 [recursive receipt experiment](receipt-parts.md) measured a different
 SemVM relation, with public data delivery on Osaka and a cold native
 decision. It cannot replace the private vault verifier.
-
-## Reproduce
-
-Use the same folded wallet prerequisites as the [direct payment](direct-p3-payment.md).
-DEPS is the native Plonky3 release/deps directory, and WASM the corresponding
-absolute folded rate-8 wallet file. The example starts local Osaka Anvil.
-The archive checks totals, calldata floors, deployment and transaction limits.
-It does not rerun the proofs.
-
-```sh
-scripts/check-direct-p3-payment --archive --batch
-scripts/check-direct-p3-payment --archive --batch --width 16 --target 8000000
-scripts/check-direct-p3-payment --batch --rate 8 --width 16 --wasm "$WASM" --axis-deps "$DEPS"
-```

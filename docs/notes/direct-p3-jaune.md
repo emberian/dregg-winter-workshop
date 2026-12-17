@@ -54,17 +54,10 @@ The optional `--rank-check` builds a local prepublication fixed-challenge maskin
 
 ## Reproduce and check
 
-From the repository root, use the pinned Plonky3 checkout and browser prerequisites in [the browser notes](p3-native-browser.md). The driver targets local Anvil. `--p3-target` reuses prepared dependencies; `--wasm` accepts a matching direct-only wallet instead.
+The S03 transfer and withdrawal now prove and verify natively in Cargo.
+The browser run settles them on loopback Osaka from Lean-linked verifiers.
 
 ```sh
-scripts/check-direct-p3-payment --archive
-scripts/check-direct-p3-payment --archive --rfq
-scripts/check-direct-p3-payment --archive --target 8000000  # expected exit 1
-scripts/check-direct-p3-payment --p3-target "$P3_TARGET"
-scripts/check-direct-p3-payment --p3-target "$P3_TARGET" --rate 8
-scripts/check-direct-p3-payment --p3-target "$P3_TARGET" --unfolded
-scripts/check-direct-p3-payment --p3-target "$P3_TARGET" --rfq
-scripts/check-direct-p3-payment --p3-target "$P3_TARGET" --rank-check
+cargo test --locked -p dreggference-p3 --test payment
+scripts/check-pool5-preproduction exit
 ```
-
-Archive checks recompute wire sums, zero-byte calldata floors, per-transaction cap compliance, publication accounting, setup totals and complete exit totals. Ordinary payment targets apply to each aggregate spend; RFQ targets apply to each successful proof transaction. Archive mode checks both historical payments and these Lean receipts. It verifies recorded accounting and does not rerun proofs or establish security.

@@ -15,11 +15,11 @@ The [host protocol](settlement-rfq-host.md) gives the precise capsule format, me
 ## What failed without a partial payment
 
 * Each browser refused a changed incoming commitment, an altered local preview, the wrong ordering and an expired proposal. The changed proposals carried recalculated memo hashes.
-* The [relay](../../dreggference/web/scripts/row-settle.mjs) exercised the ordinary payment route with each tagged leg and tried an altered memo. Both failed. Early pair consumption with zero or one finished proof, changed expiry, crossed statements, duplicate legs, early cleanup and replay also failed.
+* The relay exercised the ordinary payment route with each tagged leg and tried an altered memo. Both failed. Early pair consumption with zero or one finished proof, changed expiry, crossed statements, duplicate legs, early cleanup and replay also failed.
 * On one Anvil branch the pair landed after expiry. The transaction reverted for 45,250 gas. Both receipts remained ready until a party removed them with the expiry cleanup call.
 * On another branch Bob used a fresh valid withdrawal proof to spend his input first. A pair transaction then reverted for 165,731 gas. Both receipts remained ready. Alice's nullifiers, both asset balances, root and leaf counters remained exactly as they were after Bob's withdrawal. No logs survived the failed transaction.
 
-Both branches used the original staged proofs. The [runner](../../dreggference/web/scripts/rfq-wallet.mjs) restored the local snapshot between alternatives. In the successful history all four nullifiers went from fresh to spent, the committed leaf count rose from two to eight, and the backing balances stayed unchanged until withdrawals. Recovery scanned the published prefix by invoice commitment without taking an append position from the relay. Each exit checked the independent recipient balance increase and vault decrease in the correct asset.
+Both branches used the original staged proofs. The runner restored the local snapshot between alternatives. In the successful history all four nullifiers went from fresh to spent, the committed leaf count rose from two to eight, and the backing balances stayed unchanged until withdrawals. Recovery scanned the published prefix by invoice commitment without taking an append position from the relay. Each exit checked the independent recipient balance increase and vault decrease in the correct asset.
 
 ## Whole receipt costs
 
@@ -43,14 +43,3 @@ The same verifier deployment procedure passed a separate `--settle` run with unp
 A solicited party learns the pair, size and negotiated invoice. The preview omits the individual nullifiers and change commitments. Releasing a proof exposes its public statement even if the other party walks away. Public observers see staged data, the two linked legs, commitments, nullifiers, deadline, timestamps and publication. Funding and exits reveal their amounts and assets. This tiny two-depositor rehearsal offers little anonymity against inference. The shared RFQ memo occupies the normal memo slot. It does not authenticate an extra encrypted delivery feed.
 
 The test conductor supplies distinct simulated passkey inputs, coordinates the invoice exchange, retains the wallets' private recovery records and pays the relay transactions. Each proof and recovery runs inside its own browser context. This is a bilateral quote with known counterparties. Private order discovery, auction fairness, anonymous transport, unsolicited delivery, production passkey recovery and remote finality require separate evidence.
-
-## Run locally
-
-Follow the [wallet instructions](../../dreggference/web/README.md) for Chrome, Playwright, the Lean artifacts and both WASM profiles. From the workshop root, build the mock token if its artifact is missing, then run the quote.
-
-```sh
-(cd dreggference/evm && forge build --offline --use 0.8.30 -j2 test/DreggFiTestHelpers.sol)
-(cd dreggference/web && DSIG_THREADS=2 CARGO_BUILD_JOBS=2 node scripts/evm-check.mjs --rfq)
-```
-
-The default is Everyday80. The stronger control can be selected with `--standard128`. The local relay accepts a warm `ROW_TEST_BINARY` as described in [joined-row.md](joined-row.md). Every transaction goes to an isolated loopback Osaka Anvil. The [standalone host controls](../../dreggference/scripts/rfq_host.py) simulate opening verification and are separate from this browser test.

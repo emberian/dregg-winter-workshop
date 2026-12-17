@@ -1,6 +1,6 @@
 # Native-field batch arithmetic relation
 
-`dreggference/scripts/p3_batch_algebra.py` exports and evaluates the existing
+The batch-algebra experiment exported and evaluated the existing
 ordinary-wiring arithmetic DAG as a fixed GF(2^192) relation. It uses precisely
 the upstream `p3_fold.mul` basis; multiplication is not expanded to 36,864
 Boolean products. The shared topology has 92 inputs, 2,409 multiplication gates,

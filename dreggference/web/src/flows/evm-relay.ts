@@ -3,7 +3,7 @@ import { paymentBatch } from "./records";
 const format = (n: number | bigint) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
 
 // Proposed for the width-8 archive. Only width 16 recorded enforced limits.
-// Keep in step with scripts/p3-batch-wallet.mjs and ../scripts/p3_sponsor.py.
+// Recorded with the sponsor limits in docs/notes/p3-sponsor.md.
 const proposed = {
   certificate: 10_000_000,
   row: 9_000_000,

@@ -8,7 +8,7 @@
 | --- | --- |
 | [Receipt status](../../dreggference/scripts/row_effects.py) under normal Python | Both matching receipts accepted. Both mismatches refused. |
 | The same function with Python optimization enabled | Both mismatches accepted because the interpreter removed an assertion. |
-| [Saved Plonky3 measurement](../../dreggference/scripts/price_p3.py) | The writer retained all recorded cases and samples but omitted the revision needed to replay the file. |
+| Saved Plonky3 measurement | The writer retained all recorded cases and samples but omitted the revision needed to replay the file. |
 
 The initial gate exited 1. The sample substitution tested the reporting path only. An operator must independently establish which executable produced a new measurement.
 

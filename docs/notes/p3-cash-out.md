@@ -50,7 +50,7 @@ deployment. The public method shape reveals a full cash-out.
 
 ## A smaller exit relation for existing notes
 
-The [host experiment](../../dreggference/scripts/p3_exit_shape.py)
+The host experiment
 extracts the first input from the quarter layout. It uses the existing
 ownership derivation, standard note commitment, index-dependent
 nullifier and the same 16-level private path. It requires a real input,
@@ -115,14 +115,10 @@ host checks above are local results.
 
 ## Reproduce
 
-```sh
-# Use the synthetic withdraw fixture from p3_native_trace.py.
-python3 -B dreggference/scripts/p3_exit_shape.py "$FIXTURES/withdraw/words.bin" --deps "$P3_NATIVE_DEPS"
-scripts/check-direct-p3-payment --archive --salted --delivery --cash-out
-scripts/check-direct-p3-payment --archive --batch --salted --delivery --cash-out
-scripts/check-direct-p3-payment --salted --delivery --cash-out --rate 8 --stream-salts --rank-check --p3-target "$COSET_WORK/target"
-scripts/check-direct-p3-payment --batch --salted --delivery --cash-out --rate 8 --width 16 --stream-salts --rank-check --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
-```
+The S03 transfer and withdrawal now prove and verify natively in Cargo.
+The browser run settles them on loopback Osaka from Lean-linked verifiers.
 
-The archived runs replay the accounting. The live checks use local
-synthetic wallets and the [threaded prover](p3-salted-delivery.md).
+```sh
+cargo test --locked -p dreggference-p3 --test payment
+scripts/check-pool5-preproduction exit
+```

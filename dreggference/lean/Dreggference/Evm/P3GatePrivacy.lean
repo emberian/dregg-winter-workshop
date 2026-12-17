@@ -4,8 +4,8 @@ import Dreggference.Evm.P3GateField
 import Dreggference.Evm.NativePaymentSound
 
 /-!
-Fixed-tape S03 masking in p3_native_gate.rs and its inverse in
-p3_privacy.rs::match_gates. The endpoints occupy the first component of
+Fixed-tape S03 masking in p3_native_gate.rs and its inverse, `couple` in
+dreggference-p3's sampled_views_are_real_prover_outputs test. The endpoints occupy the first component of
 P3Privacy.Fields and appear *after* the free coefficients in the transcript.
 -/
 namespace Dreggference.Evm.P3GatePrivacy

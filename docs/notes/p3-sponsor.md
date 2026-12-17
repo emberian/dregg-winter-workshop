@@ -7,7 +7,7 @@ An attempt can fail and consume the allowance. Refuse before signing if
 funding is short. Never count the note, the vault's reserves, a future
 withdrawal or a promise to reimburse as available money.
 
-The [offline quote](../../dreggference/scripts/p3_sponsor.py) models this
+The offline quote models this
 policy. The local vault has no fee collection or reimbursement mechanism.
 The script reads archived receipts and sends nothing.
 
@@ -45,7 +45,7 @@ overhead, refunds, collection and retries are excluded throughout.
 
 ## Limits a signer could enforce
 
-The [browser driver](../../dreggference/web/scripts/evm-check.mjs) requests
+The browser driver requested
 16,777,216 gas **for each transaction**, even publication. The browser
 column applies the scenario fee ceiling to these limits. The driver does
 not pin that price. The proposed column would require a signer enforcing
@@ -67,7 +67,7 @@ conditions still require their own validated limits.
 
 ## What a failed prefix costs
 
-The [race](../../dreggference/web/scripts/p3-batch-wallet.mjs) let one
+The race let one
 wallet settle directly after certification. A relay paying the certificate
 and first stale row spent 13,518,063 + 2,393,280 gas, or **$16.89** at the
 scenario price, excluding the competing direct spend. If everyone then
@@ -109,17 +109,3 @@ durable journal before signing. Reconcile against authenticated final
 outcomes. A local deadline alone cannot retire an outstanding signature.
 Any replacement signer must inherit the journal. The Python model assumes
 these inputs and does not implement persistence, signing or finality.
-
-## Run offline
-
-Each quote starts with a fresh hypothetical allowance. The default refuses
-an unfunded transfer. The tests reuse a single account across jobs.
-
-```sh
-python3 dreggference/scripts/p3_sponsor.py
-python3 dreggference/scripts/p3_sponsor.py --width 1 --phase exit --prepaid
-python3 dreggference/scripts/p3_sponsor.py --tight --prepaid
-python3 dreggference/scripts/p3_sponsor.py --tight --risk-wei 108525249331100000
-python3 dreggference/scripts/p3_sponsor.py --max-wei-per-gas 1000000000 --usd-per-eth 1500
-python3 dreggference/scripts/p3_sponsor.py --test
-```

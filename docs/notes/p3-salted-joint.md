@@ -162,18 +162,6 @@ check on both pairs of nullifiers. Kimi's review prompted the
 
 ## Replay
 
-Use the [threaded build](p3-salted-delivery.md) dependency target and the
-native Plonky3 release dependency directory. The first command checks
-both archived bills offline. The other checks use local fixtures only.
-
 ```sh
-scripts/check-direct-p3-payment --batch --delivery --salted --archive
-scripts/check-direct-p3-payment --batch --delivery --salted --split --archive
-scripts/check-direct-p3-payment --batch --delivery --salted --split --rate 5 --width 8 --stream-salts --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
-scripts/check-direct-p3-payment --delivery --salted --split --archive
-scripts/check-direct-p3-payment --delivery --salted --split --rate 8 --stream-salts --rank-check --p3-target "$COSET_WORK/target"
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)
-scripts/check-direct-p3-payment --batch --delivery --salted --width 8 --rate 5 --stream-salts --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
-scripts/check-direct-p3-payment --batch --delivery --salted --width 16 --rate 8 --stream-salts --rank-check --p3-target "$COSET_WORK/target" --axis-deps "$P3_NATIVE_DEPS"
-python3 -B dreggference/scripts/p3_sponsor.py --salted --width 16 --rate 8 --tight --prepaid
 ```

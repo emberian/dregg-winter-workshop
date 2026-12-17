@@ -134,20 +134,9 @@ in this run. Failed pair transactions emitted no logs. The fixture
 compared the root, published and pending counts, all four nullifier
 flags, both reserves and both approvals before and after failure.
 
-## Reproduce
+## Evidence
 
-Use the [combined S03 wallet build](p3-native-browser.md), local Foundry,
-Chrome, Playwright, the existing vault bytecode and warm Lean artifacts.
-Set NODE_PATH if Playwright is installed outside the web workspace.
-The archive command checks accounting only.
-
-```sh
-scripts/check-direct-p3-payment --archive --rfq --salted --rate 8
-DSIG_THREADS=2 scripts/check-direct-p3-payment --rfq --salted --rate 8 --wasm "$DREGGFI_WASM_OUT/dreggfi_vault_mt.wasm"
-```
-
-The [wallet exchange](../../dreggference/web/scripts/rfq-wallet.mjs)
-uses [browser-local invoice and recovery preparation](../../dreggference/web/scripts/p3-rfq.mjs).
+The wallet exchange used browser-local invoice and recovery preparation.
 The compiler refinement covers the emitted router under its stated
 premises. Browser and Anvil checks provide integration evidence. Proof
 soundness, policy approval, production key agreement, durable private

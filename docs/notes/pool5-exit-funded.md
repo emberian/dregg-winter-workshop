@@ -25,7 +25,7 @@ threaded browser Wasm library. The original atomic deployment accepted
 it. Another fresh process saw no spendable recipient balance.
 
 The harness used the same synthetic test input and salts to build the
-[local native ExitP proof](../../dreggference/scripts/p3_private_exit.rs).
+[local native ExitP proof](../../dreggference/crates/dreggference-p3/src/p3_private_exit.rs).
 For the comparison a fresh Anvil deployed the
 [dual router](../../dreggference/lean/Dreggference/Evm/NativePayment.lean)
 at the same nonce as the ordinary router. The constructor pins the new
@@ -92,7 +92,7 @@ refer to the native replay only.
 | Local deployment | [Lean](../../dreggference/lean/Dreggference/Evm/ExitP.lean) reads and pins the graph, links the module addresses and compiles EvmDsl to bytecode. The test uses a warm local S03 deployment plan and the existing Solidity constructor. |
 | Ordinary payment and recovery | The TypeScript wallet and Rust Wasm module run under Node. Each process opens a test PRF and uses read-only loopback RPC. There is no real passkey in this experiment. |
 | Witness | The wallet computes both public statements and returns the synthetic note salt, dummy salt, index and path to the local test. The [Rust fixture helper](../../dreggference/scripts/exit_private_plan.rs) derives the fixed test credential for that wallet. Real credentials must remain in custody. |
-| New proof | The Rust [issuer and verifier](../../dreggference/scripts/p3_exit.rs) run the sumchecks and binary WHIR. The [Rust exporter](../../dreggference/scripts/p3_exit_wire.rs) creates the proof body, including ring advice. |
+| New proof | The Rust [issuer and verifier](../../dreggference/crates/dreggference-p3/src/p3_exit.rs) run the sumchecks and binary WHIR. The [Rust exporter](../../dreggference/crates/dreggference-p3/src/p3_exit_wire.rs) creates the proof body, including ring advice. |
 | Actual acceptance | Lean-generated EVM runtimes compute the statement checks, transcript, wiring, opening and vault transition. No host verdict authorizes payment. |
 | Raw tests | The Node harness drives the local fixture and ABI calls, compares the emitted outer reading against the native issuer, checks the opening, then verifies receipts, logs, balances and refusal paths. |
 

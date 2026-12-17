@@ -1,6 +1,6 @@
 # Compress the two Keccak column views before binary WHIR
 
-The [Plonky3 binary Keccak harness](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186cd283b1fd2d8e493655c82/examples/examples/prove_hash_binary.rs) commits to bits, but sends a field element for every column in **two** row views. Its single WHIR opening hides a substantial fixed cost. A [host experiment](../../dreggference/scripts/p3_verifier_cost.py) checks one alternative terminal calculation over the same two fields. The state relation can use 156 elements instead of 3,250. This is a protocol proposal. No new Plonky3 proof, Lean verifier or vault authorization was produced by this experiment.
+The [Plonky3 binary Keccak harness](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186cd283b1fd2d8e493655c82/examples/examples/prove_hash_binary.rs) commits to bits, but sends a field element for every column in **two** row views. Its single WHIR opening hides a substantial fixed cost. A host experiment checks one alternative terminal calculation over the same two fields. The state relation can use 156 elements instead of 3,250. This is a protocol proposal. No new Plonky3 proof, Lean verifier or vault authorization was produced by this experiment.
 
 ## What travels
 
@@ -53,9 +53,3 @@ This accounting uses one rolling flag accumulator and leaves its contribution to
 The experiment computes valid messages directly from synthetic extension-field readings. It checks each interpolation identity, both final readings, and a changed lane. It does not implement Fiat–Shamir, sampled codewords or actual AIR integration.
 
 These messages expose linear and nonlinear projections of the state. There is no hiding argument. Use public verifier traces for a first integration. For wallet witnesses one needs simulated openings and masks across **all** extra disclosures. The new reductions also need fresh error accounting and a proof that the column layout and transcript enforce the intended statement. Direct code for an authenticated proof remains a separate task.
-
-Run from the workshop root without any Plonky3 build.
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/p3_verifier_cost.py
-```

@@ -1,39 +1,19 @@
 // Run from web/ with Playwright, Chrome, Anvil and cast installed. No live RPC.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomInt } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
 import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
-const native = process.argv.includes("--native");
-const noon = native && process.env.P3_NOON === "1";
-const service = process.argv.includes("--service");
-const stream = process.argv.includes("--stream");
-const layers = process.argv.includes("--layers");
-if (stream && layers) throw new Error("--stream already includes the layer reduction.");
-const rfq = process.argv.includes("--rfq");
-const solanaExit = process.argv.includes("--solana-exit");
-const settle = solanaExit || rfq || process.argv.includes("--settle");
-if (service && (stream || layers || rfq || !settle || process.env.EVM_CAPITAL_OUT)) {
-  throw new Error("Use --service only with --settle in the isolated local test.");
-}
-const rowLab = settle || process.argv.includes("--row");
+const rowLab = process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
-if (native && (!settle || (rfq && solanaExit) || stream || layers || service || standard
-    || !process.env.P3_NATIVE_INIT || !process.env.P3_NATIVE_WASM)) {
-  throw new Error("Launch the direct payment via p3_native.py with the matching WASM and verifier.");
-}
-const tier = native ? "DirectP3Lab" : standard ? "Standard128" : "Everyday80";
-const fillOnly = settle || process.argv.includes("--fill-only");
+const tier = standard ? "Standard128" : "Everyday80";
+const fillOnly = process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
-if ((layers || stream) && !settle) throw new Error("--layers requires --settle or --rfq.");
-if (settle && withdrawFill) throw new Error("--settle exercises payment and exit together.");
 if (terminalOnly && (rowLab || withdrawFill)) throw new Error("Row and withdrawal checks require the browser.");
 if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
 
@@ -58,7 +38,6 @@ const sig = s => execFileSync("cast", ["sig", s], {encoding: "utf8"}).trim();
 const word = n => BigInt(n).toString(16).padStart(64, "0");
 const tail = hex => word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
 const evmHex = path => readFileSync(new URL("../../evm/" + path, import.meta.url)).toString("hex");
-let capital, phase;
 let to;
 let vite, browser;
 try {
@@ -70,15 +49,12 @@ try {
   assert.equal(local.exitCode, null);
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
-  // Move CREATE off the deterministic Anvil address in the named route.
-  if (solanaExit || (native && rfq && process.env.P3_NATIVE_FORMAT === "DWWP3S03")) await rpc("anvil_setNonce", from, "0x" + randomInt(1, 2 ** 46).toString(16));
-  const transact = async (data, value, target, sender = from, expectedStatus = "0x1", budget) => {
-    const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000", ...(budget??{}) });
+  const transact = async (data, value, target) => {
+    const hash = await rpc("eth_sendTransaction", { from, ...(target ? {to:target} : {}), data, value, gas: "0x700000" });
     for (let attempt = 0; attempt < 100; attempt++) {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
-        assert.equal(receipt.status, expectedStatus, hash);
-        if (capital) await capital.record(phase,receipt,data);
+        assert.equal(receipt.status, "0x1", hash);
         return receipt;
       }
       await wait(20);
@@ -97,10 +73,10 @@ try {
     console.log(JSON.stringify({localDeployment:name, address, gas:Number(BigInt(receipt.gasUsed))}));
     return address;
   };
-  const fixed = native ? "" : evmHex("test/fixtures/jsp2-statement.bin");
+  const fixed = evmHex("test/fixtures/jsp2-statement.bin");
   const descriptor = fixed.slice(445 * 2, 477 * 2);
   if (!fillOnly) await terminalChecks(send, descriptor, fixed, deploy);
-  if (!terminalOnly) await browserChecks(send, descriptor, deploy, transact);
+  if (!terminalOnly) await browserChecks(send, descriptor, deploy);
 } finally {
   local.kill();
   await browser?.close();
@@ -132,19 +108,11 @@ async function terminalChecks(send, descriptor, fixed, deploy) {
   }
 }
 
-async function browserChecks(send, descriptor, deploy, transact) {
+async function browserChecks(send, descriptor, deploy) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   to = await deploy("DreggFiVault");
-  const rows = native
-    ? await (await import("./p3-settle.mjs")).deployDirect({rpc,sig,word,tail,pool:to,transact})
-    : settle && await (await import("./row-settle.mjs")).deployRows({
-    tier,deploy,transact,rpc,sig,word,tail,pool:to,layers,stream,service
-  });
-  await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
-  // These tests load wallet modules lazily. Prevent an unrelated dev
-  // dependency refresh from reloading a context during proof generation.
+  await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,456,789,1,2,3600].map(word).join(""));
   vite = await createServer({
-    ...(native ? {optimizeDeps:{noDiscovery:true},cacheDir:dirname(process.env.P3_NATIVE_INIT)+"/vite-local"} : {}),
     server:{port:0,host:"127.0.0.1",strictPort:false,hmr:false},
   });
   await vite.listen();
@@ -159,7 +127,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const reopen = async (key, terms = []) => {
     const prf = Array.isArray(key) ? key : Array(32).fill(key);
     const page = await browser.newPage();
-    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM,noon || !!rows.quoteS03) : 1;
+    const threads = 1;
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
@@ -167,10 +135,8 @@ async function browserChecks(send, descriptor, deploy, transact) {
     await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/#lab/prover`);
     const workloads = page.locator("#prover-bench-workload");
     assert.equal(await workloads.inputValue(), "js-1-12");
-    if (!native) {
-      await workloads.selectOption("evm-transfer-" + schedule);
-      assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
-    }
+    await workloads.selectOption("evm-transfer-" + schedule);
+    assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
     const owner = await page.evaluate(async ({prf, terms, fields, threads}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
@@ -185,27 +151,9 @@ async function browserChecks(send, descriptor, deploy, transact) {
       const order = {program,genesis,originPool,chainId:31337n,vault:address,targetPool,spineScope,salt};
       window.fixture = {vault, ownerRoot, terms:new Uint8Array(terms), order};
       return bytesToHex(ownerRoot);
-    }, {prf, terms, threads, fields:solanaExit ? null : orderBytes.map(b => [...b])});
+    }, {prf, terms, threads, fields:orderBytes.map(b => [...b])});
     return {page, owner};
   };
-  if (noon) {
-    assert.ok(rows.delivery && rows.salted && !rows.batch && !rfq && !solanaExit);
-    return (await import("./noon-wallet.mjs")).runNoon({rpc,transact,rows,reopen,vault:to,sig,word});
-  }
-  if (native && rows.delivery && !rows.batch && !rfq) {
-    return (await import("./p3-delivery-wallet.mjs")).runDelivery({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
-  }
-  if (native && rows.batch) {
-    return (await import("./p3-batch-wallet.mjs")).runBatch({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
-  }
-  if (solanaExit) {
-    assert.ok(!rfq && !service && !layers && !stream);
-    return (await import("./solana-exit.mjs")).runExit({rpc, port, rows, reopen, tier, schedule, vault:to, sig});
-  }
-  if (rfq) {
-    const { runQuote } = await import("./rfq-wallet.mjs");
-    return runQuote({ rpc, transact, sig, word, tail, rows, reopen, tier, schedule, vault:to });
-  }
   let {page, owner} = await reopen(17);
   const recipient = await reopen(23);
   assert.notEqual(recipient.owner, owner);
@@ -325,10 +273,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
   assert.ok(result.bytes <= 96200);
   await deposit(2, true); // publish both the pending tail and the new deposit
   assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
-  if (!native) {
+  {
     // Independently reconstruct the JSP2 transcript input inside the EVM.
     // The raw statement result cannot be used as a vault receipt.
-    const front = rows.front || await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
+    const front = await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
     const vk = descriptor;
     const envelope = result.statement + result.proof;
     const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
@@ -346,84 +294,9 @@ async function browserChecks(send, descriptor, deploy, transact) {
       writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
     }
   }
-  if (settle) {
-    await page.context().close();
-    if (process.env.EVM_CAPITAL_OUT) {
-      capital = await (await import("./evm-capital.mjs")).capture(rpc,to,rows.verifier);
-    }
-    phase = "Transfer";
-    const transfer = await rows.spend(to,result);
-    phase = "Publish root";
-    const publish = sig("commitRoot()");
-    const publication = await send(publish);
-    const publicationWire = {method:"commitRoot()", input:publish, bytes:4, zeros:0,
-      intrinsic:21064, floor:21160, gas:publication};
-    console.log(JSON.stringify({tier,transfer,publication}));
-    const buyer = await reopen(23);
-    assert.equal(buyer.owner,recipient.owner);
-    const {exit, recovery} = await buyer.page.evaluate(async ({address,invoiceSalt,schedule,archive})=>{
-      const {readEvmSnapshot} = await import("/src/evm-snapshot.ts");
-      const {bytesToHex,randomBytes} = await import("/src/encoding.ts");
-      const {vault,ownerRoot} = window.fixture;
-      const asset=new Uint8Array(32);
-      const note={ownerRoot,amount:150n,salt:new Uint8Array(invoiceSalt)};
-      const cm=await vault.evmCommitment(asset,note);
-      // Only the synthetic recipient's public lookup. Never export the
-      // invoice salt, wallet material, or an unrestricted browser trace.
-      const reads = [];
-      const request = async query => {
-        const result = await window.snapshotRpc(query);
-        if (archive) {
-          let value = result;
-          if (query.method === "eth_getBlockByNumber") value = {hash:result.hash};
-          if (query.method === "eth_getLogs") {
-            value = result.map(({address,topics,removed}) => ({address,topics,removed}));
-          }
-          reads.push({...query,result:value});
-        }
-        return result;
-      };
-      const s = await readEvmSnapshot({request},vault,address,0n,{invoice:cm});
-      if (s.state!=="verified") throw new Error("Expected a published payment");
-      if (bytesToHex(cm)!==bytesToHex(s.commitments[0])) throw new Error("Wrong invoice");
-      const empty=()=>({ownerRoot,amount:0n,salt:randomBytes(24)});
-      const beginExit=performance.now();
-      const {statement,digest,proofBytes}=await vault.proveEvm({
-        poolScope:s.poolScope,root:s.root,asset,
-        inputs:[{index:s.indices[0],path:s.paths[0],note},{index:0,path:s.paths[1],note:empty(),dummy:true}],
-        outputs:[empty(),empty(),empty()],withdrawal:150n,
-        recipient:new Uint8Array(20).fill(0x56),memoHash:randomBytes(32),
-      },schedule,true);
-      return {
-        exit:{proofMs:performance.now()-beginExit,statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)},
-        recovery:archive ? {address,invoice:bytesToHex(cm),reads} : null,
-      };
-    },{address:to,invoiceSalt,schedule,archive:!!process.env.EVM_RECOVERY_OUT});
-    await buyer.page.context().close();
-    const destination="0x"+"56".repeat(20);
-    const balance = async a=>BigInt(await rpc("eth_getBalance",a,"latest"));
-    const before=await balance(destination);
-    const held=await balance(to);
-    phase = "Withdrawal";
-    const withdrawal=await rows.spend(to,exit);
-    assert.equal(await balance(destination)-before,150n);
-    assert.equal(held-await balance(to),150n);
-    if (recovery) {
-      writeFileSync(process.env.EVM_RECOVERY_OUT, JSON.stringify({tier,...recovery},null,2)+"\n",{flag:"wx"});
-    }
-    if (capital) {
-      const {rows} = capital;
-      assert.equal(rows.reduce((n,r)=>n+r.gas,0),transfer.gas+publication+withdrawal.gas);
-      assert.equal(rows.reduce((n,r)=>n+r.verifier.added-r.verifier.cleared,0),0);
-      writeFileSync(process.env.EVM_CAPITAL_OUT, JSON.stringify({tier,proofBytes:[result.bytes,exit.proof.length/2],rows},null,2)+"\n",{flag:"wx"});
-    }
-    console.log(JSON.stringify({tier,settled:true,conditional:service,paidWei:150,transfer,publication,publicationWire,withdrawal,
-      gas:transfer.gas+publication+withdrawal.gas,proofBytes:[result.bytes,exit.proof.length/2]}));
-    return;
-  }
   console.log(JSON.stringify({chrome:browser.version(), tier, schedule, rowLab, withdrawFill, syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
     candidate:result.candidate, fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,
-    verifiedDigest:result.digest, proofBytes:result.bytes, settled:false}));
+    verifiedDigest:result.digest, proofBytes:result.bytes}));
   if (fillOnly || rowLab || withdrawFill) return;
   const runs = ["transfer","single","fee","withdraw"].map(action => [action,schedule]);
   if (standard) runs.push(["transfer","small"],["transfer","fast"]);
