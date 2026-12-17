@@ -1,0 +1,40 @@
+# The Rust program that the Lean-compiled voice cell (solana-lift/lean/SolanaLift/Compile/Bushel.lean,
+# `cellProgram` of PanZk.Bushel.Voice) is compared with: the same input offsets, checks, codes and
+# step, written by hand with no dependencies. tests/lean_sbpf_voice_litesvm.rs runs both ELFs in
+# the Solana runtime through LiteSVM on vectors computed by `Voice.step` and compares their
+# results, cell data and compute units.
+# Build: cargo-build-sbf --arch v3 --manifest-path dreggference/crates/voice-cell-rs/Cargo.toml
+# --sbf-out-dir <dir> -- --locked (scripts/artifacts.tsv, job dregg/voice-cell-rs-sbf).
+# A crate of its own beside weth-transfer-rs: cargo-build-sbf builds one cdylib per package, and
+# emit-all builds the two programs as parallel jobs.
+[package]
+name = "voice-cell-rs"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dev-dependencies]
+litesvm = "0.18.3"
+solana-account = "4.7"
+solana-address = { version = ">=2.7.0, <2.9" }
+solana-instruction = "~3.5.0"
+solana-instruction-error = "~2.5.0"
+solana-keypair = "3.1.2"
+solana-signer = "3.0.1"
+solana-transaction = "4.3"
+solana-transaction-error = "~3.4.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
