@@ -389,4 +389,68 @@ theorem step64_eq (kind scope root nonzero distinct unspent cms same positive he
     omega
   simp only [e]
 
+/-- A funded auction's settlement: `n` new leaves, each a note of one of two
+assets, consuming its locks, and crediting `amt0` to the first asset's vault
+`bal0` and `amt1` to the second's `bal1`. The host supplies whether the two
+assets differ, whether the locks are nonzero, distinct and unconsumed,
+whether the commitments are nonzero and whether every note is of one of the
+two assets. A note may be worth zero. -/
+def auctionCode (assets nonzero distinct unspent cms same : Bool)
+    (leaves cap n bal0 amt0 bal1 amt1 : Nat) : Nat :=
+  if !assets then 11
+  else if !nonzero then 4
+  else if !distinct then 5
+  else if !unspent then 6
+  else if !same then 11
+  else if !cms then 9
+  else if cap < leaves + n then 7
+  else if 2 ^ 64 ≤ bal0 + amt0 ∨ 2 ^ 64 ≤ bal1 + amt1 then 10
+  else 0
+
+theorem auctionCode_eq_zero {assets nonzero distinct unspent cms same : Bool}
+    {leaves cap n bal0 amt0 bal1 amt1 : Nat} :
+    auctionCode assets nonzero distinct unspent cms same leaves cap n bal0 amt0 bal1 amt1 = 0 ↔
+      assets ∧ nonzero ∧ distinct ∧ unspent ∧ same ∧ cms ∧ leaves + n ≤ cap ∧
+        bal0 + amt0 < 2 ^ 64 ∧ bal1 + amt1 < 2 ^ 64 := by
+  unfold auctionCode
+  by_cases h1 : cap < leaves + n <;>
+    by_cases h2 : 2 ^ 64 ≤ bal0 + amt0 ∨ 2 ^ 64 ≤ bal1 + amt1 <;>
+    cases assets <;> cases nonzero <;> cases distinct <;> cases unspent <;> cases same <;>
+    cases cms <;> simp [h1, h2] <;> omega
+
+/-- The linked auction decision; each credited total is `hi * 2^64 + lo`. -/
+@[export dww_d12_auction]
+def auction64 (assets nonzero distinct unspent cms same : UInt8)
+    (leaves cap n bal0 lo0 hi0 bal1 lo1 hi1 : UInt64) : UInt8 :=
+  if assets = 0 then 11
+  else if nonzero = 0 then 4
+  else if distinct = 0 then 5
+  else if unspent = 0 then 6
+  else if same = 0 then 11
+  else if cms = 0 then 9
+  else if cap < n ∨ cap - n < leaves then 7
+  else if (hi0 ≠ 0 ∨ 18446744073709551615 - bal0 < lo0) ∨
+      (hi1 ≠ 0 ∨ 18446744073709551615 - bal1 < lo1) then 10
+  else 0
+
+theorem auction64_eq (assets nonzero distinct unspent cms same : UInt8)
+    (leaves cap n bal0 lo0 hi0 bal1 lo1 hi1 : UInt64) :
+    (auction64 assets nonzero distinct unspent cms same leaves cap n bal0 lo0 hi0 bal1 lo1
+      hi1).toNat =
+      auctionCode (assets ≠ 0) (nonzero ≠ 0) (distinct ≠ 0) (unspent ≠ 0) (cms ≠ 0) (same ≠ 0)
+        leaves.toNat cap.toNat n.toNat bal0.toNat (hi0.toNat * 2 ^ 64 + lo0.toNat) bal1.toNat
+        (hi1.toNat * 2 ^ 64 + lo1.toNat) := by
+  unfold auction64 auctionCode
+  simp only [full64]
+  simp only [max_sub, ne_eq, UInt64.lt_iff_toNat_lt, word_zero, decide_not, Bool.not_not,
+    decide_eq_true_eq, apply_ite UInt8.toNat, UInt8.reduceToNat]
+  have h0 := bal0.toNat_lt
+  have h1 := bal1.toNat_lt
+  have e : ((¬hi0.toNat = 0 ∨ 18446744073709551615 - bal0.toNat < lo0.toNat) ∨
+        (¬hi1.toNat = 0 ∨ 18446744073709551615 - bal1.toNat < lo1.toNat)) ↔
+      (2 ^ 64 ≤ bal0.toNat + (hi0.toNat * 2 ^ 64 + lo0.toNat) ∨
+        2 ^ 64 ≤ bal1.toNat + (hi1.toNat * 2 ^ 64 + lo1.toNat)) := by
+    omega
+  simp only [e]
+
 end Dreggference.D12Room

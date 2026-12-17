@@ -24,6 +24,10 @@ append is committed.
   ticket), and a withdrawal (`commit_verified_reserved_exit`, `debit > 0`).
 * `collect` is `settle_payword` after its proof check, with `keep` the
   ticket that `commit_retained` installs in the same append.
+* `auction` is `settle_funded_auction`: the notes of a cleared funded book,
+  each of one of two distinct assets and possibly worth zero, crediting
+  each asset what its notes are worth and consuming the book's locks
+  (`locks`, the pool's `consumed_auction_locks`).
 
 The admission of each append is `D12Room.admit` on `facts`, what the
 host computes from its sets and the appended notes. The Rust links it as
@@ -64,8 +68,10 @@ structure State where
   memos : Nat
   refunds : List Nat
   tickets : List Nat
+  /-- The consumed auction locks (`consumed_auction_locks`). -/
+  locks : List Nat
 
-def init : State := ⟨[], [], fun _ => 0, 0, [], []⟩
+def init : State := ⟨[], [], fun _ => 0, 0, [], [], []⟩
 
 /-- A depth-12 tree, `1 << (2 * 12)` positions. -/
 def capacity : Nat := 16777216
@@ -75,12 +81,14 @@ inductive Op where
   | spend (scope root : Bool) (burn : List Nat) (asset debit : Nat) (outs : List Note)
       (frames : Nat) (release : Option Nat)
   | collect (scope root : Bool) (channel : Nat) (outs : List Note) (keep : Bool)
+  | auction (goods quote : Nat) (locks : List Nat) (outs : List Note)
   deriving Repr
 
 def Op.burn : Op → List Nat
   | .credit .. => []
   | .spend _ _ burn .. => burn
   | .collect _ _ channel .. => [channel]
+  | .auction .. => []
 
 def total (notes : List Note) : Nat := (notes.map Note.amount).sum
 
@@ -130,6 +138,30 @@ def facts (s : State) : Op → Facts
       distinct := decide [channel].Nodup, unspent := decide (∀ n ∈ [channel], n ∉ s.spent),
       cms := decide (∀ o ∈ outs, o.cm ≠ 0), same := true, positive := true, held := true,
       leaves := s.leaves.length, cap := capacity, n := outs.length, bal := s.vault 0, amount := 0 }
+  | .auction .. =>
+    { kind := 3, scope := true, root := true, nonzero := true, distinct := true, unspent := true,
+      cms := true, same := true, positive := true, held := true, leaves := s.leaves.length,
+      cap := capacity, n := 0, bal := 0, amount := 0 }
+
+/-- What notes of `asset` among `l` are worth. -/
+def sumAsset (asset : Nat) (l : List Note) : Nat :=
+  (l.map fun o => if o.asset = asset then o.amount else 0).sum
+
+/-- The vaults after an auction credits each of its two assets what its
+notes of that asset are worth. -/
+def auctionVault (v : Nat → Nat) (goods quote : Nat) (outs : List Note) : Nat → Nat :=
+  credited (credited v goods (sumAsset goods outs)) quote (sumAsset quote outs)
+
+/-- The admission decision of an append: `D12Room.auctionCode` for an
+auction (linked as `auction64`, `D12Room.auction64_eq`), `D12Room.admit` on
+`facts` otherwise (linked as `step64`, `D12Room.step64_eq`). -/
+def verdict (s : State) : Op → Nat
+  | .auction goods quote locks outs =>
+    auctionCode (decide (goods ≠ quote)) (decide (0 ∉ locks)) (decide locks.Nodup)
+      (decide (∀ l ∈ locks, l ∉ s.locks)) (decide (∀ o ∈ outs, o.cm ≠ 0))
+      (decide (∀ o ∈ outs, o.asset = goods ∨ o.asset = quote)) s.leaves.length capacity
+      outs.length (s.vault goods) (sumAsset goods outs) (s.vault quote) (sumAsset quote outs)
+  | op => admit (facts s op)
 
 /-- The ledger after an admitted append, before the checkpoint check. -/
 def post (s : State) : Op → State
@@ -137,17 +169,20 @@ def post (s : State) : Op → State
   | .spend _ _ burn asset debit outs frames release =>
     { leaves := s.leaves ++ outs, spent := burn ++ s.spent, vault := debited s.vault asset debit,
       memos := s.memos + frames, refunds := s.refunds,
-      tickets := (held s.tickets release).getD s.tickets }
+      tickets := (held s.tickets release).getD s.tickets, locks := s.locks }
   | .collect _ _ channel outs keep =>
     { leaves := s.leaves ++ outs, spent := channel :: s.spent, vault := s.vault,
       memos := s.memos + outs.length, refunds := channel :: s.refunds,
-      tickets := if keep then channel :: s.tickets else s.tickets }
+      tickets := if keep then channel :: s.tickets else s.tickets, locks := s.locks }
+  | .auction goods quote locks outs =>
+    { s with leaves := s.leaves ++ outs, vault := auctionVault s.vault goods quote outs,
+             memos := s.memos + outs.length, locks := locks ++ s.locks }
 
-/-- One ordered append: `D12Room.admit` on what the host computes, which the
-Rust runs as the linked `step64` (`D12Room.step64_eq`), then the checkpoint
-check. An error leaves the ledger as it was. -/
+/-- One ordered append: its `verdict` on what the host computes, which the
+Rust runs as the linked `step64` or `auction64`, then the checkpoint check.
+An error leaves the ledger as it was. -/
 def step (s : State) (op : Op) : Except Nat State :=
-  let c := admit (facts s op)
+  let c := verdict s op
   if c ≠ 0 then .error c else settle (post s op)
 
 /-- A refused append changes nothing, as a failed commit leaves the head. -/
@@ -186,9 +221,9 @@ theorem admitSpend_ok {s : State} {scope root : Bool} {burn : List Nat}
   exact this
 
 theorem step_admit {s t : State} {op : Op} (h : step s op = .ok t) :
-    admit (facts s op) = 0 ∧ settle (post s op) = .ok t := by
+    verdict s op = 0 ∧ settle (post s op) = .ok t := by
   unfold step at h
-  by_cases c : admit (facts s op) = 0
+  by_cases c : verdict s op = 0
   · simp only [c, ne_eq, not_true_eq_false, ↓reduceIte] at h
     exact ⟨c, h⟩
   · simp [c] at h
@@ -196,10 +231,10 @@ theorem step_admit {s t : State} {op : Op} (h : step s op = .ok t) :
 /-- A spend's admission: its ticket, then the debit decision. -/
 theorem admit_spend (s : State) (scope root : Bool) (burn : List Nat) (asset debit : Nat)
     (outs : List Note) (frames : Nat) (release : Option Nat) :
-    admit (facts s (.spend scope root burn asset debit outs frames release)) =
+    verdict s (.spend scope root burn asset debit outs frames release) =
       if (held s.tickets release).isSome then admitSpend s scope root burn asset debit outs
       else 13 := by
-  cases h : (held s.tickets release).isSome <;> simp [admit, facts, admitSpend, h]
+  cases h : (held s.tickets release).isSome <;> simp [verdict, admit, facts, admitSpend, h]
 
 theorem credit_ok {s t : State} {asset : Nat} {outs : List Note}
     (h : step s (.credit asset outs) = .ok t) :
@@ -210,7 +245,7 @@ theorem credit_ok {s t : State} {asset : Nat} {outs : List Note}
       ∀ c ∈ t.tickets, c ∈ t.refunds := by
   obtain ⟨a, st⟩ := step_admit h
   obtain ⟨rfl, r, tk⟩ := settle_ok st
-  simp only [admit, facts, ↓reduceIte] at a
+  simp only [verdict, admit, facts, ↓reduceIte] at a
   by_cases same : ∀ o ∈ outs, o.asset = asset
   · by_cases pos : ∀ o ∈ outs, 0 < o.amount
     · simp only [decide_eq_true same, decide_eq_true pos, Bool.not_true, Bool.false_eq_true,
@@ -233,15 +268,15 @@ theorem spend_ok {s t : State} {scope root : Bool} {burn : List Nat} {asset debi
       admitSpend s scope root burn asset debit outs = 0 ∧
       t = { leaves := s.leaves ++ outs, spent := burn ++ s.spent,
             vault := debited s.vault asset debit, memos := s.memos + frames,
-            refunds := s.refunds, tickets := tickets } ∧
+            refunds := s.refunds, tickets := tickets, locks := s.locks } ∧
       room t.leaves.length t.spent.length t.memos t.tickets.length ∧
       ∀ c ∈ t.tickets, c ∈ t.refunds := by
   obtain ⟨a, st⟩ := step_admit h
   obtain ⟨rfl, r, tk⟩ := settle_ok st
   cases e : held s.tickets release with
-  | none => simp [admit, facts, e] at a
+  | none => simp [verdict, admit, facts, e] at a
   | some tickets =>
-    simp only [admit, facts, e, Option.isSome_some, Bool.not_true, Bool.false_eq_true,
+    simp only [verdict, admit, facts, e, Option.isSome_some, Bool.not_true, Bool.false_eq_true,
       and_false, ↓reduceIte, true_or] at a
     simp only [post, e, Option.getD_some] at r tk ⊢
     exact ⟨tickets, rfl, a, rfl, r, tk⟩
@@ -252,17 +287,32 @@ theorem collect_ok {s t : State} {scope root : Bool} {channel : Nat} {outs : Lis
       admitSpend s scope root [channel] 0 0 outs = 0 ∧
       t = { leaves := s.leaves ++ outs, spent := channel :: s.spent, vault := s.vault,
             memos := s.memos + outs.length, refunds := channel :: s.refunds,
-            tickets := if keep then channel :: s.tickets else s.tickets } ∧
+            tickets := if keep then channel :: s.tickets else s.tickets, locks := s.locks } ∧
       room t.leaves.length t.spent.length t.memos t.tickets.length ∧
       ∀ c ∈ t.tickets, c ∈ t.refunds := by
   obtain ⟨a, st⟩ := step_admit h
   obtain ⟨rfl, r, tk⟩ := settle_ok st
-  simp only [admit, facts] at a
+  simp only [verdict, admit, facts] at a
   by_cases n : outs.length = 0 ∨ 2 < outs.length
   · simp only [n, and_self, ↓reduceIte, or_true] at a
     cases a
   · simp only [n, and_false, ↓reduceIte, or_true] at a
     exact ⟨by omega, by omega, a, rfl, r, tk⟩
+
+theorem auction_ok {s t : State} {goods quote : Nat} {locks : List Nat} {outs : List Note}
+    (h : step s (.auction goods quote locks outs) = .ok t) :
+    goods ≠ quote ∧ (∀ o ∈ outs, o.asset = goods ∨ o.asset = quote) ∧ 0 ∉ locks ∧
+      locks.Nodup ∧ (∀ l ∈ locks, l ∉ s.locks) ∧
+      t = { s with leaves := s.leaves ++ outs, vault := auctionVault s.vault goods quote outs,
+                   memos := s.memos + outs.length, locks := locks ++ s.locks } ∧
+      room t.leaves.length t.spent.length t.memos t.tickets.length ∧
+      ∀ c ∈ t.tickets, c ∈ t.refunds := by
+  obtain ⟨a, st⟩ := step_admit h
+  obtain ⟨rfl, r, tk⟩ := settle_ok st
+  have := auctionCode_eq_zero.mp a
+  simp only [decide_eq_true_eq] at this
+  obtain ⟨gq, z, nd, un, same, -⟩ := this
+  exact ⟨gq, same, z, nd, un, rfl, r, tk⟩
 
 /-! ## Nullifiers -/
 
@@ -285,6 +335,9 @@ theorem step_ok {s t : State} {op : Op} (h : step s op = .ok t) :
     obtain ⟨_, _, d, rfl, r, tk⟩ := collect_ok h
     obtain ⟨_, _, z, nd, un, _⟩ := admitSpend_ok d
     exact ⟨rfl, nd, z, un, r, tk⟩
+  | auction goods quote locks outs =>
+    obtain ⟨_, _, _, _, _, rfl, r, tk⟩ := auction_ok h
+    exact ⟨by simp [Op.burn], List.nodup_nil, by simp [Op.burn], by simp [Op.burn], r, tk⟩
 
 /-- Along any sequence of appends, the burned nullifiers of the admitted
 appends and the starting set are all distinct. -/
@@ -378,6 +431,7 @@ def Proved (s : State) : Op → Prop
       total ins = total outs + debit ∧ (debit ≠ 0 → asset = tx)
   | .collect _ _ channel outs _ =>
     ∃ c ∈ s.leaves, c.nf = channel ∧ (∀ o ∈ outs, o.asset = c.asset) ∧ total outs = c.amount
+  | .auction .. => True
 
 /-- No asset's vault is below what its unspent notes can claim. -/
 def Backed (s : State) : Prop := ∀ asset, live s asset ≤ s.vault asset
@@ -454,6 +508,54 @@ private theorem worth_burned {spent burn : List Nat} {asset : Nat} {n : Note}
   unfold worth
   simp [b]
 
+private theorem worth_le_sumAsset (spent : List Nat) (asset : Nat) (l : List Note) :
+    (l.map (worth spent asset)).sum ≤ sumAsset asset l := by
+  induction l with
+  | nil => simp [sumAsset]
+  | cons x xs ih =>
+    simp only [sumAsset, List.map_cons, List.sum_cons] at ih ⊢
+    have : worth spent asset x ≤ if x.asset = asset then x.amount else 0 := by
+      unfold worth; split <;> split <;> simp_all
+    omega
+
+private theorem worth_eq_sumAsset {spent : List Nat} (asset : Nat) {l : List Note}
+    (fresh : ∀ o ∈ l, o.nf ∉ spent) : (l.map (worth spent asset)).sum = sumAsset asset l := by
+  induction l with
+  | nil => simp [sumAsset]
+  | cons x xs ih =>
+    have := ih (fun o m => fresh o (by simp [m]))
+    simp only [sumAsset, List.map_cons, List.sum_cons] at this ⊢
+    have one : worth spent asset x = if x.asset = asset then x.amount else 0 := by
+      unfold worth; have := fresh x (by simp); split <;> simp_all
+    omega
+
+private theorem sumAsset_none {asset : Nat} {l : List Note} (none : ∀ o ∈ l, o.asset ≠ asset) :
+    sumAsset asset l = 0 := by
+  induction l with
+  | nil => simp [sumAsset]
+  | cons x xs ih =>
+    have := ih (fun o m => none o (by simp [m]))
+    simp only [sumAsset, List.map_cons, List.sum_cons] at this ⊢
+    simp [none x (by simp), this]
+
+/-- An auction whose notes are all of its two distinct assets credits each
+asset exactly what its notes are worth. -/
+theorem auctionVault_apply {v : Nat → Nat} {goods quote : Nat} {outs : List Note}
+    (gq : goods ≠ quote) (two : ∀ o ∈ outs, o.asset = goods ∨ o.asset = quote) (a : Nat) :
+    auctionVault v goods quote outs a = v a + sumAsset a outs := by
+  unfold auctionVault credited
+  by_cases g : a = goods
+  · subst g
+    simp [gq]
+  · by_cases q : a = quote
+    · subst q
+      simp [g]
+    · have zero : sumAsset a outs = 0 := sumAsset_none fun o m e => by
+        rcases two o m with h | h
+        · exact g (e ▸ h)
+        · exact q (e ▸ h)
+      simp [g, q, zero]
+
 private theorem spend_backed {s : State} {burn : List Nat} {asset debit frames : Nat}
     {outs : List Note} {tickets refunds : List Nat}
     (backed : Backed s) (fresh : ∀ n ∈ burn, n ∉ s.spent) (covered : debit ≤ s.vault asset)
@@ -461,7 +563,7 @@ private theorem spend_backed {s : State} {burn : List Nat} {asset debit frames :
       (∀ n ∈ ins, n.nf ∈ burn ∧ n.asset = tx) ∧ (∀ o ∈ outs, o.asset = tx) ∧
       total ins = total outs + debit ∧ (debit ≠ 0 → asset = tx)) :
     Backed ⟨s.leaves ++ outs, burn ++ s.spent, debited s.vault asset debit,
-      s.memos + frames, refunds, tickets⟩ := by
+      s.memos + frames, refunds, tickets, s.locks⟩ := by
   obtain ⟨ins, tx, sub, each, outsAsset, balance, which⟩ := proved
   intro a
   have before := backed a
@@ -524,6 +626,14 @@ theorem step_backed {s t : State} {op : Op} (backed : Backed s) (proved : Proved
     have v : debited s.vault 0 0 = s.vault := by funext b; simp [debited]
     simp only [List.singleton_append, v] at spend
     exact spend
+  | auction goods quote locks outs =>
+    obtain ⟨gq, two, _, _, _, rfl, _⟩ := auction_ok h
+    intro a
+    have before := backed a
+    have le := worth_le_sumAsset s.spent a outs
+    unfold live at before ⊢
+    simp only [List.map_append, List.sum_append, auctionVault_apply gq two]
+    omega
 
 /-- A sequence of appends, each admitted one with what its verified proof
 states. -/
@@ -569,6 +679,7 @@ def Op.outs : Op → List Note
   | .credit _ outs => outs
   | .spend _ _ _ _ _ outs _ _ => outs
   | .collect _ _ _ outs _ => outs
+  | .auction _ _ _ outs => outs
 
 /-- The new positions' nullifiers are distinct from every position's, and
 neither spent nor burned by the append. The nullifier of a position is
@@ -589,6 +700,7 @@ def Exact (s : State) : Op → Prop
       ∀ n ∈ s.leaves, n.nf ∈ burn → n ∈ ins
   | .collect _ _ channel outs _ =>
     ∃ c ∈ s.leaves, c.nf = channel ∧ (∀ o ∈ outs, o.asset = c.asset) ∧ total outs = c.amount
+  | .auction .. => True
 
 theorem Exact.proved {s : State} {op : Op} (h : Exact s op) : Proved s op := by
   cases op with
@@ -597,6 +709,7 @@ theorem Exact.proved {s : State} {op : Op} (h : Exact s op) : Proved s op := by
     obtain ⟨ins, tx, sub, each, outs, bal, which, _⟩ := h
     exact ⟨ins, tx, sub, each, outs, bal, which⟩
   | collect => exact h
+  | auction => trivial
 
 /-- Each position's nullifier is its own. -/
 def Distinct (s : State) : Prop := (s.leaves.map Note.nf).Nodup
@@ -666,7 +779,7 @@ private theorem spend_exact {s : State} {burn : List Nat} {asset debit frames : 
       total ins = total outs + debit ∧ (debit ≠ 0 → asset = tx) ∧
       ∀ n ∈ s.leaves, n.nf ∈ burn → n ∈ ins) :
     Balanced ⟨s.leaves ++ outs, burn ++ s.spent, debited s.vault asset debit,
-      s.memos + frames, refunds, tickets⟩ := by
+      s.memos + frames, refunds, tickets, s.locks⟩ := by
   obtain ⟨ins, tx, sub, each, outsAsset, total_eq, which, only⟩ := exact
   intro a
   have before := bal a
@@ -734,6 +847,15 @@ theorem step_exact {s t : State} {op : Op} (bal : Balanced s) (nd : Distinct s)
     have v : debited s.vault 0 0 = s.vault := by funext b; simp [debited]
     simp only [List.singleton_append, v] at spend
     exact ⟨spend, tnd⟩
+  | auction goods quote locks outs =>
+    obtain ⟨gq, two, _, _, _, rfl, _⟩ := auction_ok h
+    refine ⟨fun a => ?_, tnd⟩
+    have before := bal a
+    have eq := worth_eq_sumAsset (spent := s.spent) a (l := outs)
+      (fun o m => by simpa [Op.burn, Op.outs] using born o m)
+    unfold live at before ⊢
+    simp only [List.map_append, List.sum_append, auctionVault_apply gq two]
+    omega
 
 /-- A sequence of appends, each admitted one with an exact proof and fresh
 new positions. -/
@@ -770,6 +892,7 @@ theorem conserved (ops : List Op) (proofs : AllExact init ops) (asset : Nat) :
 
 def Op.inflow (asset : Nat) : Op → Nat
   | .credit a outs => if a = asset then total outs else 0
+  | .auction _ _ _ outs => sumAsset asset outs
   | _ => 0
 
 def Op.outflow (asset : Nat) : Op → Nat
@@ -798,6 +921,10 @@ theorem step_vault {s t : State} {op : Op} (h : step s op = .ok t) (asset : Nat)
   | collect scope root channel outs keep =>
     obtain ⟨_, _, _, rfl, _⟩ := collect_ok h
     simp [Op.outflow, Op.inflow]
+  | auction goods quote locks outs =>
+    obtain ⟨gq, two, _, _, _, rfl, _⟩ := auction_ok h
+    simp only [auctionVault_apply gq two, Op.outflow, Op.inflow]
+    omega
 
 /-! ## Tickets -/
 

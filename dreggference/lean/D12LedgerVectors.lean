@@ -58,6 +58,9 @@ def encode : Op → String
     s!"spend {bit scope} {bit root} {burns} {asset} {debit} {notes outs} {frames} {r}"
   | .collect scope root channel outs keep =>
     s!"collect {bit scope} {bit root} {channel} {notes outs} {bit keep}"
+  | .auction goods quote locks outs =>
+    let ls := " ".intercalate (toString locks.length :: locks.map toString)
+    s!"auction {goods} {quote} {ls} {notes outs}"
 
 def summary (s : State) : String :=
   s!"{s.leaves.length} {s.spent.length} {s.memos} {s.refunds.length} {s.tickets.length} " ++
