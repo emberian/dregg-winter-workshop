@@ -91,7 +91,7 @@ disk_wait() { # box
 # rjob <box> <id> <memcap> <time limit> <command words...>; JOB_TARGET, JOB_DIR, JOB_ENV optional.
 # JOB_SLOT names the integrator's reserved build slot on the box (~/swarm/bin/swarm-slot: lanes share
 # three slots of 8 jobs per box; the integrator's builds take integ-* slots beside them, JOB_JOBS jobs
-# each, and like every build wait while a lane holds a quiet window there).
+# each).
 rjob() {
   local h=$1 id=$2 cap=$3 tl=$4; shift 4
   local R Lh q cmd deadline
@@ -417,7 +417,7 @@ gate_cmd() { # gid -> the bash snippet that runs its executables on the box that
   [ "$filters" = - ] && filters=""; [ "$env" = - ] && env=""; [ "$args" = - ] && args=""
   # LiteSVM tests load the batch's own SBF images unless the row names others; a row naming the
   # integrator's directory on one box reads the same directory on the box that runs it.
-  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/qsag_solana_sbf.so WETH_RS_SO=$(hroot "$h")/sbf/current/weth_transfer_rs.so"
+  local sbf="DREGG_PROGRAM_SO=$(hroot "$h")/sbf/current/dreggference_program.so DSIG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/dsig_solana_sbf.so DREGG_COL_DISPUTE_SO=$(hroot "$h")/sbf/current/dreggference_col_dispute.so QSAG_SOLANA_SBF_SO=$(hroot "$h")/sbf/current/qsag_solana_sbf.so WETH_RS_SO=$(hroot "$h")/sbf/current/weth_transfer_rs.so VOICE_RS_SO=$(hroot "$h")/sbf/current/voice_cell_rs.so"
   env=${env//\/home\/ember\/mdpool\/dww-integ\//$(hroot "$h")/}; env=${env//\/home\/hbox\/lanes\/dww-integ\//$(hroot "$h")/}
   script="cd $(hroot "$h")/wt/$dir; rc=0"
   for e in $(cat "$ST/exes.$kid"); do
@@ -448,7 +448,7 @@ gate_result() { # gid cycle logid rc peak
 }
 
 # A `bin` request: the executables its build made, copied under a name of their own on the box that
-# built them and on persvati (where quiet windows are), so a later build cannot replace them under
+# built them and on persvati (where its bench cores are), so a later build cannot replace them under
 # the lane. bins/ directories older than a day are removed by box_status.
 bin_out() { # gid cycle kid
   local gid=$1 cyc=$2 kid=$3 h line lane crate dir rel d pd exes
@@ -532,13 +532,14 @@ big() { # heavy gates, one at a time, on hbox (32 GB)
 sbf_build() { # cycle
   local P; P=$(hroot hbox)
   if ! grep -qE '^(dreggference/crates|dsig-v2/crates|identity/|qsag/crates)/|^Cargo\.lock$' "$ST/changed.used.$1" \
-    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/qsag_solana_sbf.so && test -f $P/sbf/current/weth_transfer_rs.so" < /dev/null; then return 0; fi
+    && hssh hbox "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so && test -f $P/sbf/current/dreggference_col_dispute.so && test -f $P/sbf/current/qsag_solana_sbf.so && test -f $P/sbf/current/weth_transfer_rs.so && test -f $P/sbf/current/voice_cell_rs.so" < /dev/null; then return 0; fi
   # Each image builds on its own and replaces only its own file in sbf/current, so one program that
   # does not build keeps its last good image and does not hold back the others. qsag's treasury
   # builds as qsag/docs/SOLANA_PQ_CUSTODY.md says (SBPFv3, --ignore-rust-version: its crates
   # declare the workspace's rust 1.99.1, above the platform tools' 1.89). weth-transfer-rs (a
-  # standalone workspace, the Rust twin the Lean sBPF WETH program is compared with) is SBPFv3 too.
-  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
+  # standalone workspace, the Rust twin the Lean sBPF WETH program is compared with) and voice-cell-rs
+  # (the same for the voice cell) are SBPFv3 too.
+  JOB_SLOT=integ-sbf JOB_JOBS=4 JOB_TARGET=$P/target-sbf JOB_ENV=CARGO_BUILD_JOBS=4 rjob hbox "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; mkdir -p $P/sbf/current; bad=; for m in dreggference/crates/dreggference-program dsig-v2/crates/dsig-solana-sbf dreggference/crates/dreggference-col-dispute qsag/crates/qsag-solana-sbf dreggference/crates/weth-transfer-rs dreggference/crates/voice-cell-rs; do rm -rf $P/sbf/next && mkdir -p $P/sbf/next && echo \"==== \$m\" && x= && case \$m in qsag/*) x=\"--arch v3 -- --locked --ignore-rust-version\" ;; */weth-transfer-rs|*/voice-cell-rs) x=\"--arch v3 -- --locked\" ;; esac && \$S --manifest-path \$m/Cargo.toml --sbf-out-dir $P/sbf/next \$x && cp $P/sbf/next/*.so $P/sbf/current/ || bad=\"\$bad \$m\"; done; echo \"failed:\$bad\"; [ -z \"\$bad\" ]"
   echo "$( [ "$RC" = 0 ] && echo green || echo "red ($(grep -m1 '^failed:' "$ST/logs/sbf-$1.log"))" ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
 }
 
@@ -698,8 +699,6 @@ stall_watch() { # the fast loop silent 15 min, or the slow loop 90 min: the root
     # shellcheck disable=SC2086
     last=$(stat -f %m $f "$ST/serve-started" 2>/dev/null | sort -n | tail -1)
     [ $(( now - ${last:-$now} )) -ge "$limit" ] || continue
-    # A lane's quiet window on persvati holds the fast loop by design; it is not a stall.
-    [ "$which" = fast ] && hssh persvati "read -r u _ < ~/.swarm-slots/quiet 2>/dev/null && [ \"\$u\" -gt \$(date +%s) ]" < /dev/null 2>/dev/null && continue
     a=$(stat -f %m "$ST/stall-alarm.$which" 2>/dev/null || echo 0)
     [ "$a" -gt "${last:-0}" ] && [ $(( now - a )) -lt 1800 ] && continue
     touch "$ST/stall-alarm.$which"
@@ -879,21 +878,10 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
-# `quiet [persvati|hbox] <N>m [reason]` from a lane: for N minutes (at most 15; 30 apart; persvati only) no new build slot on
-# that box goes to anyone else, the integrator's own builds there included (they wait in swarm-slot);
-# builds already running finish first, and the reply names them.
-quiet_request() { # from box minutes reason
-  local from=${1//[^a-zA-Z0-9_-]/} h=${2// /} n=$3 why=${4//[^a-zA-Z0-9 ,.:_-]/} out
-  out=$(hssh "$h" "\$HOME/.local/bin/swarm-slot quiet $n $from $why" < /dev/null 2>&1 | tr '\n' ' ' | sed 's/  */ /g')
-  log "quiet from $from on $h for $n min: $out"
-  "${XBUS[@]}" send "$ME" "$from" "integrator: $h: $out" > /dev/null
-}
-
 take_requests() {
   local from text kind crate target filters env args after t prev dir
   while IFS=$'\t' read -r from text; do
     text=$(sed -E 's/^[a-z0-9-]+: +//' <<< "$text")
-    if [[ "$text" =~ ^quiet\ +((hbox|persvati)\ +)?([0-9]+)\ *(m|min|minutes)?(\ +(.*))?$ ]]; then quiet_request "$from" "${BASH_REMATCH[2]:-persvati}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[6]}"; continue; fi
     [[ "$text" =~ ^(test|bin)\  ]] || continue
     kind=${text%% *}
     crate=""; target=all; filters=""; env=""; args=""; after=0; prev=""
