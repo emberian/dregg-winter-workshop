@@ -216,7 +216,7 @@ dregg-authmesh = { path = "identity/crates/dregg-authmesh" }
 # pqtlsn's own byte layouts (the receipt, the signed statement, the request templates, the record
 # commitments, the digests; no_std, no dependencies, Keccak-256 supplied by the caller). The
 # workshop reads notary receipts through it (`panzk_zktls::pqtlsn_receipt`), never through copies.
-pqtlsn-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "41850937e0cad44559ff0f99f8e067a69e1c7dbf" }
+pqtlsn-wire = { git = "https://github.com/emberian/pqtlsn.git", rev = "296709103ac728834a562b2f72ebd53415d8da29", features = ["alloc"] }
 aes = "0.8"
 aes-gcm = "0.10"
 aes-gcm-siv = "0.11"

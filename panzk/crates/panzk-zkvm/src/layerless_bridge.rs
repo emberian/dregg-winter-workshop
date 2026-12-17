@@ -1346,6 +1346,7 @@ mod tests {
                 template,
                 req_commit: [0x03; 32],
                 sats_commit: [0x04; 32],
+                cats_commit: [0x09; 32],
                 seat_keys: seat_pins_digest(&seat_pins),
                 share_root: [0x06; 32],
             },
