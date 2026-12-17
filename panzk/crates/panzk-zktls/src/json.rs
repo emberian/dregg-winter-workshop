@@ -303,7 +303,7 @@ pub fn extract_json_path(doc: &[u8], hidden: &[bool], path: &[JsonPathSegment<'_
 }
 
 /// Validate a complete skeleton without requiring any one value to be disclosed.
-pub(crate) fn validate_template(doc: &[u8], hidden: &[bool]) -> Result<(), ZkTlsError> {
+pub fn validate_template(doc: &[u8], hidden: &[bool]) -> Result<(), ZkTlsError> {
     parse_document(doc, hidden, None).map(|_| ())
 }
 
