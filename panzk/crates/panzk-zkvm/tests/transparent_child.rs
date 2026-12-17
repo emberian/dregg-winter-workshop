@@ -53,6 +53,8 @@ fn driven(ops: &[Option<u64>], align_at: &[usize]) -> TransparentChildTrace {
         end: cursor("end"),
         opening_start: cursor("opening_start"),
         run_shapes: Vec::new(),
+        tiling: Vec::new(),
+        opening_claims: Vec::new(),
     }
 }
 
