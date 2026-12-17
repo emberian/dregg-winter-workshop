@@ -165,30 +165,37 @@ theorem SlabSound.forall_imp {w : Nat → BitVec 64} {α ι : Type} {m : SlabM �
     SlabSound w m (fun a => ∀ i, H i → P i a) :=
   ⟨fun s hs i hi => (h i hi).hold s hs⟩
 
-theorem Supported_mono (keys more : List Expr) (e : Expr) (h : Supported keys e = true) :
-    Supported (keys ++ more) e = true := by
-  match e, h with
-  | .lit _, _ =>
-    unfold Supported; rfl
-  | .op1 _ a, h =>
-    unfold Supported at h ⊢
+mutual
+theorem Supported_mono (keys more : List Expr) : ∀ e : Expr, Supported keys e = true →
+    Supported (keys ++ more) e = true
+  | .lit _, _ => by simp [Supported]
+  | .op1 _ a, h => by
+    simp only [Supported] at h ⊢
     exact Supported_mono keys more a h
-  | .op2 o a b, h =>
-    unfold Supported at h ⊢
-    simp only [Bool.and_eq_true] at h ⊢
+  | .op2 o a b, h => by
+    simp only [Supported, Bool.and_eq_true] at h ⊢
     exact ⟨⟨h.1.1, Supported_mono keys more a h.1.2⟩, Supported_mono keys more b h.2⟩
-  | .load (.write hh k v) x, h =>
-    unfold Supported at h ⊢
-    simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at h ⊢
-    rcases h with h | ⟨⟨⟨h1, h2⟩, h3⟩, h4⟩
-    · exact Or.inl (List.mem_append_left _ h)
-    · exact Or.inr ⟨⟨⟨Supported_mono keys more _ h1, Supported_mono keys more k h2⟩,
-        Supported_mono keys more v h3⟩, Supported_mono keys more x h4⟩
-  | .arg _, h | .env _, h | .keccak _, h | .load .init _, h =>
-    unfold Supported at h ⊢
-    simp only [decide_eq_true_eq] at h ⊢
+  | .load hh x, h => by
+    rw [supported_load] at h ⊢
+    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
+    rcases h with hm | ⟨hx, hl⟩
+    · exact Or.inl (List.mem_append_left _ hm)
+    · exact Or.inr ⟨Supported_mono keys more x hx, supLoad_mono keys more hh x hl⟩
+  | .arg _, h | .env _, h | .keccak _, h => by
+    simp only [Supported, decide_eq_true_eq] at h ⊢
     exact List.mem_append_left _ h
-termination_by sizeOf e
+theorem supLoad_mono (keys more : List Expr) : ∀ (h : Store) (x : Expr), supLoad keys h x = true →
+    supLoad (keys ++ more) h x = true
+  | .init, _, h => by simp [supLoad] at h
+  | .write hh k v, x, h => by
+    rw [supLoad] at h ⊢
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+    obtain ⟨⟨hk, hv⟩, hr⟩ := h
+    refine ⟨⟨Supported_mono keys more k hk, Supported_mono keys more v hv⟩, ?_⟩
+    rcases hr with hr | hr
+    · exact Or.inl (List.mem_append_left _ hr)
+    · exact Or.inr (supLoad_mono keys more hh x hr)
+end
 
 /-- Each Keccak term's words are supported by the atoms and the Keccak terms before it. -/
 def KeccaksOk (keys : List Expr) : List Data → Bool

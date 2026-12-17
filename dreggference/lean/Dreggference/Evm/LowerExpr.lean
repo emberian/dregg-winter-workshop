@@ -104,7 +104,8 @@ theorem Inputs.not_mem_of_find {ins : Inputs} {e : Expr} (h : ins.find e = none)
   subst he
   exact absurd (decide_eq_true rfl) (h _ hm2)
 
-/-- The operations `compileE` lowers, given the atoms in `ins`. -/
+mutual
+/-- The operations `compileE` lowers, given the atom expressions `keys`. -/
 def Supported (keys : List Expr) : Expr → Bool
   | .lit _ => true
   | .op1 _ a => Supported keys a
@@ -112,10 +113,37 @@ def Supported (keys : List Expr) : Expr → Bool
     (match o with
       | .add | .sub | .lt | .gt | .eq | .and | .or | .xor => true
       | _ => false) && Supported keys a && Supported keys b
-  | e@(.load (.write h k v) x) =>
-    decide (e ∈ keys) || (Supported keys (.load h x) && Supported keys k && Supported keys v &&
-      Supported keys x)
+  | e@(.load h x) => decide (e ∈ keys) || (Supported keys x && supLoad keys h x)
   | e => decide (e ∈ keys)
+/-- A read of `x` through the writes of `h` that `compileE` can select. -/
+def supLoad (keys : List Expr) : Store → Expr → Bool
+  | .init, _ => false
+  | .write h k v, x => Supported keys k && Supported keys v &&
+      (decide (Expr.load h x ∈ keys) || supLoad keys h x)
+end
+
+theorem supported_load (keys : List Expr) (h : Store) (x : Expr) :
+    Supported keys (.load h x) = (decide (Expr.load h x ∈ keys) || (Supported keys x && supLoad keys h x)) := by
+  rw [Supported]
+
+theorem supported_load_write {keys : List Expr} {h : Store} {k v x : Expr}
+    (hs : Supported keys (.load (.write h k v) x) = true) :
+    Expr.load (.write h k v) x ∈ keys ∨
+      (Supported keys (.load h x) = true ∧ Supported keys k = true ∧ Supported keys v = true ∧
+        Supported keys x = true) := by
+  rw [supported_load] at hs
+  simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at hs
+  rcases hs with hm | ⟨hx, hsl⟩
+  · exact Or.inl hm
+  · rw [supLoad] at hsl
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hsl
+    obtain ⟨⟨hk, hv⟩, hr⟩ := hsl
+    refine Or.inr ⟨?_, hk, hv, hx⟩
+    rw [supported_load]
+    simp only [Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true]
+    rcases hr with hr | hr
+    · exact Or.inl hr
+    · exact Or.inr ⟨hx, hr⟩
 
 /-- Select `a` when the flag `f` is `1` and `b` when it is `0`, limb by limb. -/
 def selectW (f : SlabLin) (as bs : List SlabLin) : SlabM (List SlabLin) := do
@@ -497,8 +525,8 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .load (.write h k v) x, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Inputs.not_mem_of_find hf, decide_false, Bool.false_or, Bool.and_eq_true] at hs
-    obtain ⟨⟨⟨hh, hk⟩, hv⟩, hx⟩ := hs
+    rcases supported_load_write hs with hm | ⟨hh, hk, hv, hx⟩
+    · exact absurd hm (Inputs.not_mem_of_find hf)
     apply (compileE_sound w env ins hins x hx).step; intro key hkey
     apply (compileE_sound w env ins hins k hk).step; intro k' hk'
     apply (compileE_sound w env ins hins v hv).step; intro v' hv'
@@ -536,7 +564,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .load .init _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
+    simp [Supported, supLoad, Inputs.not_mem_of_find hf] at hs
   | .op2 .mul _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported] at hs
