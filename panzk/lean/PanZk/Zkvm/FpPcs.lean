@@ -334,6 +334,8 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     let leafRole ← if leafMode == .parallel then SP.isZero (← SP.shr v.secondRoute 1) else SP.isZero v.secondRoute
     let parentRole ← if leafMode == .parallel then SP.bit0 (← SP.shr v.secondRoute 1) else SP.bit0 v.secondRoute
     let chain ← SP.bit0 v.mode
+    if leafMode == .parallel then
+      SP.trapIf chain
     let enabled ← if leafMode == .parallel then
         SP.and (← SP.isZero chain) leafRole
       else if parents.isEmpty && leafMode != .journal then SP.and chain leafRole else pure chain
