@@ -641,69 +641,6 @@ impl BinPcsParams {
             .collect()
     }
 
-    /// The bytes of [`BinPcsProof::to_bytes`] for `claims` claims, given what the query phase
-    /// opened in each stage (`opened[i]`: opened fibers and Merkle path siblings of tree `i`).
-    /// The `pow_nonce` word is always present on the wire (`_nonzero_nonce` is ignored).
-    pub fn proof_bytes(&self, claims: usize, opened: &[OpenedCounts], _nonzero_nonce: bool) -> ProofBytes {
-        assert_eq!(opened.len(), self.fold_schedule.len(), "one count per stage");
-        let fibers = opened.iter().map(|o| o.fibers as f64).collect();
-        let siblings = opened.iter().map(|o| o.siblings as f64).collect();
-        self.bytes_with(claims, fibers, siblings)
-    }
-
-    /// The expected bytes of a proof for `claims` claims: in [`OpeningEncoding::Merged`], at the
-    /// expected distinct fibers and Merkle siblings of `queries` uniform samples (with
-    /// replacement); in [`OpeningEncoding::CanopyPaths`], at the exact fixed per-stage counts of
-    /// `queries` drawn paths and `2^c_s` canopy digests.
-    pub fn expected_proof_bytes(&self, claims: usize) -> ProofBytes {
-        let q = self.queries as f64;
-        let bits = self.stage_leaf_bits();
-        let (fibers, siblings) = match self.encoding {
-            OpeningEncoding::Merged => (
-                bits.iter().map(|&h| accounting::expected_distinct(1 << h, q)).collect(),
-                bits.iter().map(|&h| accounting::expected_siblings(1 << h, q)).collect(),
-            ),
-            OpeningEncoding::CanopyPaths => (
-                vec![q; bits.len()],
-                bits.iter().map(|&h| q * (h - self.canopy_depth(h)) as f64).collect(),
-            ),
-        };
-        self.bytes_with(claims, fibers, siblings)
-    }
-
-    fn bytes_with(&self, claims: usize, fibers: Vec<f64>, siblings: Vec<f64>) -> ProofBytes {
-        const DIGEST: f64 = BIN_DIGEST_BYTES as f64;
-        let count = COUNT_BYTES as f64;
-        let ext = BIN_EXT_BYTES as f64;
-        let stages = self.fold_schedule.len();
-        let fiber_bytes = (0..stages)
-            .map(|i| {
-                let symbols = fibers[i] * (1usize << self.fold_schedule[i]) as f64;
-                if i == 0 { symbols * 8.0 } else { (symbols - fibers[i - 1]) * ext }
-            })
-            .collect();
-        let (canopy_counts, canopy_bytes) = match self.encoding {
-            OpeningEncoding::Merged => (0, vec![0.0; stages]),
-            OpeningEncoding::CanopyPaths => (
-                stages,
-                self.stage_leaf_bits()
-                    .into_iter()
-                    .map(|h| (1usize << self.canopy_depth(h)) as f64 * DIGEST)
-                    .collect(),
-            ),
-        };
-        ProofBytes {
-            framing: count * (7 + 3 * stages + canopy_counts) as f64,
-            lane_evals: (claims * 64) as f64 * ext,
-            sumcheck: (2 * self.word_vars + 2 * self.total_folds()) as f64 * ext,
-            inner_roots: (stages - 1) as f64 * DIGEST,
-            final_coeffs: ((1usize << self.final_vars) + 1) as f64 * ext,
-            fibers: fiber_bytes,
-            siblings: siblings.iter().zip(canopy_bytes).map(|(&s, c)| s * DIGEST + c).collect(),
-            pow_trailer: 8.0,
-        }
-    }
-
     /// Every integer of the shape as 64-bit words (`notes/wire.md` 2.3 item 3), for binding into a
     /// transcript: `DESCRIPTOR_VERSION` (`"binpcs/4"`), `bit_vars`, `log_inv_rate`, `queries`,
     /// `target.transcript_tag()`, `pow_bits`, `final_vars`, `encoding`, `domain_offset`,
@@ -1397,44 +1334,6 @@ impl OpenedCounts {
             out.push(Self { fibers: q.len(), siblings });
         }
         out
-    }
-}
-
-/// The bytes of a [`BinPcsProof`], itemized as [`BinPcsProof::to_bytes`] writes them; exact for
-/// [`BinPcsParams::proof_bytes`], expected values for [`BinPcsParams::expected_proof_bytes`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct ProofBytes {
-    /// The `u64` lengths: seven vectors, three per stage opening, and one per canopy in the canopy
-    /// encoding (`56 + 24 stages`, plus `8` a stage of canopies).
-    pub framing: f64,
-    /// `64` lane values per claim (`2560 K`).
-    pub lane_evals: f64,
-    /// `(c0, c2)` per round of the sum-check and `(e0, e1)` per fold round
-    /// (`80 (word_vars + total_folds)`).
-    pub sumcheck: f64,
-    /// One `48`-byte root per inner tree.
-    pub inner_roots: f64,
-    /// `2^final_vars + 1` coefficients of `40` bytes.
-    pub final_coeffs: f64,
-    /// Per stage, the opened fibers: `2^f_0` symbols of `8` bytes in stage 0; in stage `i > 0`,
-    /// `2^f_i` symbols of `40` bytes per fiber less one per fiber opened in stage `i - 1`.
-    pub fibers: Vec<f64>,
-    /// Per stage, `48` bytes per Merkle sibling, and in the canopy encoding `48` per canopy node.
-    pub siblings: Vec<f64>,
-    /// The grinding nonce word, `8` bytes, written whether or not it is zero.
-    pub pow_trailer: f64,
-}
-
-impl ProofBytes {
-    pub fn total(&self) -> f64 {
-        self.framing
-            + self.lane_evals
-            + self.sumcheck
-            + self.inner_roots
-            + self.final_coeffs
-            + self.fibers.iter().sum::<f64>()
-            + self.siblings.iter().sum::<f64>()
-            + self.pow_trailer
     }
 }
 
@@ -4542,43 +4441,6 @@ mod tests {
         assert_eq!(p.domain_offset, 1u64 << d0);
         let subs = p.subspaces(p.word_vars + 1);
         assert!(subs.point(0, 0).0 >= 1u64 << d0);
-    }
-
-    /// Exact byte formula (`proof_bytes` and `expected_proof_bytes` for canopy paths) matches
-    /// `BinPcsProof::to_bytes().len()` across 1- and 2-stage shapes, both encodings, 1 and 2
-    /// claims, and `pow_bits = 0` vs `pow_bits > 0`.
-    #[test]
-    fn proof_bytes_formula_matches_serialized_bytes_for_merged_and_canopy() {
-        let mut rng = SplitMix64::new(0xB17E_512E);
-        for (bit_vars, target) in [(13usize, BinTarget::Classical128), (17, BinTarget::Classical128), (22, BinTarget::Classical128), (18, BinTarget::Qrom128)] {
-            let base = BinPcsParams::for_target(bit_vars, target).unwrap();
-            let words: Vec<u64> = (0..1usize << base.word_vars).map(|_| rng.next_u64()).collect();
-            for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
-                let params = base.clone().with_encoding(encoding);
-                let (comm, state) = commit(&params, &words);
-                for n_claims in [1usize, 2] {
-                    let claims: Vec<(Vec<BinExt>, BinExt)> = (0..n_claims)
-                        .map(|_| {
-                            let z: Vec<BinExt> = (0..bit_vars).map(|_| rand_ext(&mut rng)).collect();
-                            let v = mle_eval_bits(&words, &z);
-                            (z, v)
-                        })
-                        .collect();
-                    let proof = open(&params, &state, &claims, &mut BinTranscript::new(b"size-check")).unwrap();
-                    let wire = proof.to_bytes();
-                    assert_eq!(wire.len() % 8, 0, "word-aligned proof");
-                    assert_eq!(BinPcsProof::from_bytes(&wire).as_ref(), Some(&proof));
-                    verify(&params, &comm, &claims, &proof, &mut BinTranscript::new(b"size-check")).unwrap();
-                    let counts = OpenedCounts::of(&params, &proof);
-                    let exact = params.proof_bytes(n_claims, &counts, proof.pow_nonce != 0).total();
-                    assert_eq!(exact, wire.len() as f64, "bit_vars={bit_vars} {encoding:?} claims={n_claims}");
-                    if encoding == OpeningEncoding::CanopyPaths {
-                        let expected = params.expected_proof_bytes(n_claims).total();
-                        assert_eq!(expected, wire.len() as f64, "canopy expected_proof_bytes is exact");
-                    }
-                }
-            }
-        }
     }
 
     /// Pre-flip test required by `report-t1b`: mutating one descriptor field, the encoding, the

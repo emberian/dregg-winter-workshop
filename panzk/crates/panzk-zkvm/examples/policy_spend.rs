@@ -92,16 +92,9 @@ fn main() {
         );
         let fits = placed.is_ok_and(|r| r.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS);
         assert_eq!(fits, bits == 21);
-        // Full-fiber estimator less five recovered words per distinct leaf.
-        // Add ZKU1 header, batch vector length, two fields per round and final value.
-        let p = &plan.params;
-        let bytes = p.expected_proof_bytes(1);
-        let opening =
-            bytes.total() - bytes.fibers[0] * 5.0 / 64.0 + (64 + 8 + 80 * bits + 40) as f64;
-        println!(
-            "bits={bits} fits={fits} queries={} expected opening={opening:.1} B",
-            p.queries
-        );
+        // The opening's expected bytes at this row are the Lean cost model's
+        // (`cost-model hiding-rows`, `Dsig.Cost.Opening.expectedBytes` on the reduced wire).
+        println!("bits={bits} fits={fits} queries={}", plan.params.queries);
     }
 }
 #[cfg(not(feature = "full"))]

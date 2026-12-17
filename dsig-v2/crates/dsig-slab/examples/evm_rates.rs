@@ -39,14 +39,13 @@ fn main() {
                 }
                 let p = &u.params;
                 println!(
-                    "bv={bv} r={r} f={f} data={} q={} bits={:.2} w=({},{},{}) full_pcs_expected_bytes={:.0}",
+                    "bv={bv} r={r} f={f} data={} q={} bits={:.2} w=({},{},{})",
                     u.data_words(),
                     p.queries,
                     p.qrom_bits,
                     p.agreement,
                     p.mca_m,
-                    p.mca_d,
-                    p.expected_proof_bytes(1).total()
+                    p.mca_d
                 );
             }
         }

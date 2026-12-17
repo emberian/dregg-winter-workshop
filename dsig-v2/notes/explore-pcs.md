@@ -346,11 +346,12 @@ only as the explicit `BinPcsParams::new(_, 2, 3, _)`.
 transparent and the hiding opening (`zk_basefold.rs` carried its own copy of the constants and of
 the Octopus estimate; it now calls these, with its numerics unchanged: the `sem_vm_bus_profile`
 digests of `tree 10` and `merkle 512`, hiding and transparent, are identical before and after).
-`src/pcs_plan.rs`: `best_schedule` (for a rate and a grinding level, the folds and final size with
-the fewest expected bytes, by a shortest path over stages), `BinPlan`, `plan`, and
-`BinPcsParams::from_row` / `from_plan`, which build parameters from a row's integers. `src/pcs_plan_rows.rs`
-and `lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` are generated together by
-`examples/binpcs_plan_table.rs write` from the measurements in `examples/binpcs_plan_table.tsv`.
+`src/pcs_plan.rs`: `BinPlan`, `plan`, and `BinPcsParams::from_row`, which build parameters from a
+row's integers. The chooser (for a rate and a grinding level, the folds and final size with the
+fewest expected bytes, by a shortest path over stages) and the rule are Lean,
+`Dsig.Cost.PlanTable`: `cost-model plan-table-write` (`dsig-v2/lean`) writes `src/pcs_plan_rows.rs`
+and `lean/Dsig/ConcreteSecurity/BinPcsShipped.lean` together from the measurements in
+`examples/binpcs_plan_table.tsv`.
 
 ### The size formula
 
@@ -369,7 +370,9 @@ final size `2^F`, stage folds `f_i`:
 with `u_i` the distinct fibers opened in stage `i` and `b_i` the siblings of its tree. (This is the
 protocol this section measured. Since the fused opening below, the sum-check lines are `80 w`, the
 lengths `20 + 12 S`, and stage `i > 0` sends `(u_i 2^(f_i) - u_(i-1)) 40` bytes of fibers.)
-`BinPcsParams::proof_bytes` is this formula, itemized (`ProofBytes`); it equals `to_bytes().len()`
+`BinPcsParams::proof_bytes` was this formula, itemized (`ProofBytes`; today the formula is Lean's
+`Dsig.Cost.Opening.exactBytes` and `expectedBytes`, held to real proofs by
+`tests/lean_opening_bytes.rs`); it equaled `to_bytes().len()`
 on every proof made in the measurements below (all 180 size, target and shape combinations, every
 repetition, asserted) and in `pcs_plan::tests`. `expected_proof_bytes` puts in the expectations:
 the `q` queries are uniform with replacement on stage 0's fiber index and stay uniform after each

@@ -9,6 +9,10 @@ import Dsig.Cost.PlanTable
 * `cost-model plan-table-write`: writes the transparent plan table (`Dsig.Cost.PlanTable`) from
   the measurement table, both `crates/dsig-binfield/src/pcs_plan_rows.rs` and
   `Dsig/ConcreteSecurity/BinPcsShipped.lean`; run from `dsig-v2/lean`.
+* `cost-model plan-table-exact`: each shipped row whose rate and grinding have a schedule with
+  fewer expected bytes when the shortest path charges a later stage's fibers as the wire does.
+* `cost-model plan-table-shapes from to`: the shapes the measurement table times, one line each,
+  for `cargo run --release -p dsig-binfield --example binpcs_plan_table -- measure`.
 * `cost-model hiding [from] [to]`: per size and target, the hiding plan of today (the transparent
   row) and the best valid hiding plan for each first fold `5..8`: data bits, expected opening
   bytes at one claim, the row.
@@ -222,5 +226,14 @@ def main (args : List String) : IO UInt32 := do
   | ["hiding-rows", a, b] => hidingRowsCmd a.toNat! b.toNat!
   | ["hiding-rows-write"] => hidingRowsWriteCmd 18 39
   | ["plan-table-write"] => planTableWriteCmd
+  | ["plan-table-exact"] => do
+    let gaps := PlanTable.exactGaps shippedRows
+    for (r, e, s, b) in gaps do
+      IO.println s!"{r.line} exp={PlanTable.fixed e 0} -> {s.line} exp={PlanTable.fixed b 0} ({PlanTable.fixed (100.0 * (b / e - 1.0)) 2 true}%)"
+    IO.println s!"{gaps.length} of {shippedRows.length} rows have a cheaper schedule at their rate and grinding"
+    return 0
+  | ["plan-table-shapes", a, b] => do
+    for l in PlanTable.shapeLines a.toNat! b.toNat! do IO.println l
+    return 0
   | "best" :: a :: b :: t :: rate :: pows => bestCmd a.toNat! b.toNat! (parseTarget t) rate.toNat! (pows.map String.toNat!)
-  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | hiding [from to] | hiding-rows from to | hiding-rows-write | best from to c|q rate pow..."; return 2
+  | _ => IO.eprintln "usage: cost-model rows | plan-table-write | plan-table-shapes from to | plan-table-exact | hiding [from to] | hiding-rows from to | hiding-rows-write | best from to c|q rate pow..."; return 2

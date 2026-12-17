@@ -30,7 +30,7 @@ layout formula read in the code; **[measured]** with the machine, threads and ru
   `merkle 512` [exact]. Over today's `BinPcs`, which commits the next power of two, that halves
   the committed table when `D` falls under a power of two (both Merkle workloads: `2^23 -> 2^22`,
   `2^26 -> 2^25`) and changes nothing when it does not (both tree workloads, 53.9% data). Expected
-  opening bytes at `Classical128` fall 20% and 14% on Merkle (`expected_proof_bytes`), and the
+  opening bytes at `Classical128` fall 20% and 14% on Merkle (`Dsig.Cost.Opening.expectedBytes`), and the
   prover's commit, claim batch and opening work halves there [measured, section 3].
 * **A commitment that pays for the dense prefix** closes the rest: commit the table as `2^k` row
   blocks (`k` = the plan row's first fold), encode only the `L` rows that hold data, and let the
@@ -120,7 +120,7 @@ With `n` table bits, `m = n - 6` word variables, rate `2^-R`, first fold `f0`, `
   then `m` rounds over `2^m`-entry tables;
 * opening: the ring-switch and BaseFold sum-checks over `2^m` words, the code folds over
   `2^(m+R)` symbols in the first round and half as many each round after, the inner trees;
-* proof: the plan row's opening for one claim (`BinPcsParams::expected_proof_bytes`), about
+* proof: the plan row's opening for one claim (`Dsig.Cost.Opening.expectedBytes`), about
   `q (2^f0 * 8 + h0 * 50)` for stage 0 with `h0 = m + R - f0`, plus the later stages and
   `80 (2m - final_vars)` bytes of sum-check messages; and `(2n + 1) 40` for the batch.
 
@@ -175,7 +175,7 @@ linear claims nothing is added, with split claims (the prover sends each `W~(pi_
 verifier checks the sum, which needs no change to `claim_batch.rs`) 40 bytes per piece of each
 claim. Verifier: `c_T(z)` and `eq(pi_T(z), r)` per piece of each claim, `O(n')` each.
 
-**What it saves** [exact sizes; opening bytes are `expected_proof_bytes` at each size plus the
+**What it saves** [exact sizes; opening bytes are `Dsig.Cost.Opening.expectedBytes` at each size plus the
 batch's `(2n + 1) 40`, the measured ones in section 3]:
 
 | workload | `D` (pieces) | today | tiled | opening bytes, `Classical128` | `Qrom128` |

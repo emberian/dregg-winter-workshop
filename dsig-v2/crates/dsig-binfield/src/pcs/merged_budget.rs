@@ -133,9 +133,12 @@ mod tests {
         );
         let bound = p.merged_payload_bound().unwrap();
         assert_eq!(bound, 241_504);
+        // The wire's fiber and sibling arrays at folds `[6, 4]` (`Dsig.Cost.Opening.bytesWith`):
+        // `2^6` base symbols of 8 bytes a stage-0 fiber, `2^4` extension symbols of 40 bytes a
+        // stage-1 fiber less one a stage-0 fiber, 48 bytes a sibling.
         let payload = |sampled: &[usize]| {
-            let actual = p.proof_bytes(1, &OpenedCounts::of_queries(&p, sampled), false);
-            actual.fibers.iter().chain(&actual.siblings).sum::<f64>() as usize
+            let c = OpenedCounts::of_queries(&p, sampled);
+            c[0].fibers * 64 * 8 + (c[1].fibers * 16 - c[0].fibers) * BIN_EXT_BYTES + (c[0].siblings + c[1].siblings) * BIN_DIGEST_BYTES
         };
         assert_eq!(payload(&spread), bound);
         for sampled in [vec![0; 116], (0..116).collect(), [0, 1, 15, 16].repeat(29)] {
