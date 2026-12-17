@@ -519,9 +519,10 @@ the local operator for its key custody, and one ordered host for settlement.
   proceeds and refunds against those rows. Schedule generation is compared
   byte for byte. The fifth reserved primary tick buys no model work.
 * [R1Delivery](../../dreggference/lean/Dreggference/R1Delivery.lean)
-  proves that the buyer's outbox cannot distinguish an unsent frame from
-  provider custody after a lost reply. Credit permits local proof
-  creation even before the provider sends an ACK.
+  proves, for histories over its eleven-event prerequisite order, that the
+  buyer's projection cannot distinguish an unsent frame from provider
+  custody after a lost reply, and that credit permits local proof creation
+  before any ACK. The events are not derived from the Rust code.
 * [R1Composition.earned_split](../../dreggference/lean/Dreggference/R1Composition.lean)
   derives the checked prefix and the single payout/refund split for a
   valid first claim under the same order and publication assumptions.
