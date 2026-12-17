@@ -486,19 +486,23 @@ theorem stepRows_sound (w : Nat → BitVec 64) : ∀ (s : List Change) (b : Nat)
 def stepCircuitRows (s : List Change) : List SlabAndRow × (Fin 1024 → Nat) :=
   stepRows (place s changesBase) parentAcc
 
+/-- The parent's opening: the 800 words after the changes (`BankStep.openRowsAt`). -/
+def openBase (s : List Change) : Nat := placeEnd s changesBase
+
 /-- The bank of shape `s`, its images hashed by tree openings: the AND rows, a `Blake3Arx.prog`
-block running every side's compressions and a `Sha256Arx.prog` block running the bank hash's.
-Public words as `BankStep.stepCircuit`: the 18 inner message words, the parent's 1024
-coordinates, the child's 1024 coordinates, the 8 words of the bank hash. -/
+block running every side's compressions and a `Sha256Arx.prog` block running the bank hash's and
+the parent opening's. Public words as `BankStep.stepCircuit`: the 18 inner message words (parent
+bank hash, signature count, last blockhash) and the 8 words of the bank hash; the parent's vector
+is opened from the parent bank hash, the child's is bound by the bank hash. -/
 def stepCircuit (s : List Change) : SlabArxCircuit where
   base :=
-    { numWords := placeEnd s changesBase
-      pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++ (List.finRange 1024).map parentAcc ++
-        (List.finRange 1024).map (stepCircuitRows s).2 ++
+    { numWords := openBase s + 800
+      pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 }
+      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 ++
+        BankStep.openRowsAt (openBase s) }
   arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
-    ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0⟩]
+    ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s)⟩]
 
 /-- **What the emitted circuit of one bank says.** Every satisfying trace holds, for each change,
 openings of the images of its lengths whose last chunks are open and hold the change's address as
@@ -520,9 +524,21 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
   have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
   have st := stepRows_sound w s changesBase parentAcc hs
-    (fun r hr => rows r (List.mem_append_left _ hr)) (h.2 _ (List.mem_cons_self ..))
+    (fun r hr => rows r (List.mem_append_left _ (List.mem_append_left _ hr)))
+    (h.2 _ (List.mem_cons_self ..))
   exact ⟨st.1, st.2.1, st.2.2,
-    BankSlab.bankRows_sound _ 0 w (fun r hr => rows r (List.mem_append_right _ hr))
-      (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)))⟩
+    BankSlab.bankRows_sound _ 0 w
+      (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+      (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x
+        (List.mem_append_left _ hx))⟩
+
+/-- **The circuit opens its parent**, as `BankStep.stepCircuit_opens`. -/
+theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s).Sat pubIo w) :
+    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) :=
+  BankStep.openRowsAt_sound (openBase s) w
+    (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+    (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx))
 
 end PanZk.Solana.BankOpen
