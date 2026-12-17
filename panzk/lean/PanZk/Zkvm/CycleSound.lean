@@ -850,18 +850,31 @@ variable {A : Type}
       plus one per application of the join program, the comb `Comb` of the
       children's frames into the statement, and every child verifier's
       proof-dependent equations, each on its own tape (`placed`).
-      Discharged by: the same parties as `step` for each child's link, the
-      size and kind gate and the child verifiers, `line_gate.rs` lowering
-      `LineFold.Rows` for every link and merge, and for `Comb`
-      `CycleWork.comb_sound`: a table satisfying the Join work template
-      (`Dsig.Sheetpan.Work`) at `n - 1` copies joins the children's pinned
-      frames into the statement by `Comb` of `J` (the registered relation
-      of the left state followed by the right) and `G := joinDigest`;
-      `CycleWork.join_sound` is its case of two children.
+      A theorem for the Join key of a tree registration at `J :=
+      Hashed.Relation (portHash perm) c p hs (l ++ r)`, `G := joinDigest
+      perm`: `CycleJoin.join_field` proves this field for the experiment
+      whose Join shells are the tables on which the key's Lean pieces and
+      gate hold (`Work.template` at `n - 1` copies, `fanGate n own`, per
+      child `Line.template`, `Line.Bind`, `Line.Answers`, per merge
+      `Line.template` and `Line.Merge`, and `Line.Publish`) on the tape of
+      the merges' challenges above the children's links, with the plays
+      and each child's `pending` the shell records: `Links`, `Merges`, the
+      size, `Comb` (`CycleWork.comb_sound`) and each child's statement read
+      from its pins are theorems about those pieces. Left to the
+      cryptographic assumptions: that an accepted Join receipt is such a
+      shell (knowledge soundness of the Slab proof under the Join key,
+      Fiat–Shamir for the transcript that absorbs each child's statement,
+      fresh point, answers and quotient before its `b` and `t`, and each
+      merge's quotient before its coin), and the Keccak coprocessor
+      computing `perm`. The last `example` of `CycleJoin` fills `base`,
+      `step`, `join` and `shared` on one experiment.
     * `shared`: an accepted shared-opening Join shell exposes the same as
       `join` for `k.fan .shared` children, except that their equations hold
       only together, as `pooled`: no child has an opening of its own.
-      Discharged by: the same parties as `join`, with the in-circuit
+      `CycleJoin.shared_field` proves the rows of this field as
+      `join_field` does, for the experiment whose shared-opening shells
+      record `pooled` of the children. What `pooled` records is discharged
+      by the same parties as `join`, with the in-circuit
       verifier of one opening of all the roots (`dsig_binfield::pcs::forest`)
       in place of the children's opening verifiers. That verifier is
       lowered: `dsig-sheetpan`'s `wrap::successor::wire_pool` registers, for

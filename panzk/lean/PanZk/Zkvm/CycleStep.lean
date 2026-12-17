@@ -50,8 +50,9 @@ proposed answers the child verifier's) is a theorem about the emitted
 pieces above; the play, the tape and `pending` are what the experiment's
 shells are. `base_field` is `CycleBase.base_field` on the same experiment
 with Base shells `CycleBase.baseShell`, so one experiment has both fields
-as theorems and the last `example` fills them; four fields of `Residual`
-remain assumed (`join`, `shared`, `resolve`, `resolve2`).
+as theorems and the last `example` fills them. `CycleJoin` adds the Join
+and shared-opening Join shells to the same experiment and fills `join`
+and `shared`; `resolve` and `resolve2` remain assumed.
 
 Not covered here: that the child verifier's equations hold at the pinned
 statement, the queried coordinates (which `LineSound.bound` ties to the
