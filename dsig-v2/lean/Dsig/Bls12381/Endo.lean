@@ -11,7 +11,8 @@ ePrint 2021/1130; blst's test). As two ladders by `xAbs` (64 bits, Hamming weigh
 doublings and 10 additions, against 254 doublings and 133 additions for `[r] P = O`.
 
 `EndoG1` states the direction a circuit needs: every point of `E1` that passes the test is in
-`G1`. Its proof uses the group law of `E1` and lives in the Mathlib package
+`G1`. (The converse, that every point of `G1` passes, is `DsigReal.Bls12381Group.endo_of_inG1`;
+it uses `r_prime` and `endoTest_g1` from here.) Its proof uses the group law of `E1` and lives in the Mathlib package
 (`DsigReal.Bls12381Group.endoG1`, `dsig-v2/lean-real`): the three points of `E1` on a
 horizontal line sum to `O`, so `P + endo P + endo² P = O`; `endo` is additive, so the test gives
 `endo² P = [z⁴] P` and hence `[z⁴ - z² + 1] P = O`. `Dsig` stays Mathlib-free, so its consumers
@@ -52,6 +53,32 @@ theorem beta_ne_one : beta ≠ 1 := by decide
 
 /-- `r = xAbs⁴ - xAbs² + 1`. -/
 theorem r_eq : r = xAbs ^ 4 - xAbs ^ 2 + 1 := by decide
+
+open Dsig.Sidecar.Prime in
+/-- A primality certificate for `r`: Pocklington steps over the factorisation
+`r - 1 = 2^32 · 3 · 11 · 19 · 10177 · 125527 · 859267 · 906349² · 2508409 · 2529403 · 52437899 ·
+254760293²`, with trial division below `2^20`. -/
+def rCert : Cert where
+  n := r
+  chain := [
+    .trial 2, .trial 3, .trial 7, .trial 11, .trial 19, .trial 23, .trial 43, .trial 79,
+    .trial 10177, .trial 18329, .trial 110573, .trial 125527, .trial 609743, .trial 859267,
+    .trial 906349,
+    .pock 2508409 11 [(2, 3), (3, 4), (7, 2), (79, 1)],
+    .pock 2529403 2 [(2, 1), (3, 1), (23, 1), (18329, 1)],
+    .pock 52437899 2 [(2, 1), (43, 1), (609743, 1)],
+    .pock 2653753 5 [(2, 3), (3, 1), (110573, 1)],
+    .pock 63690073 7 [(2, 3), (3, 1), (2653753, 1)],
+    .pock 254760293 2 [(2, 2), (63690073, 1)],
+    .pock r 7 [(2, 32), (3, 1), (11, 1), (19, 1), (10177, 1), (125527, 1), (859267, 1),
+      (906349, 2), (2508409, 1), (2529403, 1), (52437899, 1), (254760293, 2)]]
+
+/-- `r` is prime. -/
+theorem r_prime : Dsig.Sidecar.Prime.IsPrime r :=
+  Dsig.Sidecar.Prime.check_sound (c := rCert) (by decide +kernel)
+
+/-- `g1` passes the test (the kernel evaluates both ladders). -/
+theorem endoTest_g1 : EndoTest g1 := by decide +kernel
 
 /-- The point of `E1` with abscissa `x` and the square root `Fp.sqrt?` picks, if there is one. -/
 def liftX (x : Fp) : Option (Pt Fp) := (Fp.sqrt? (x * x * x + b1)).map (Pt.aff x)
