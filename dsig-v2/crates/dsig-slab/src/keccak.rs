@@ -18,7 +18,11 @@ use dsig_binfield::{BinExt, BinTranscript};
 use dsig_field::rng::XofRng;
 use dsig_binfield::poly::{eq_eval, eq_table, fold};
 use dsig_field::sumcheck::verify_rounds;
-use dsig_keccak_gkr::{Boundary, ROW_VARS, WORDS_PER_STATE};
+use dsig_keccak_gkr::{
+    Boundary, ROW_VARS, WORDS_PER_STATE, bind_and_draw_r0, gkr_element_count, prove_with_r0, verify_with_r0,
+};
+use crate::hidden::{Algebra, Coprocessor, HiddenShape, Tx};
+use crate::keccak_in_place::{AlgGkrWrap, TxGkrChannel};
 pub use dsig_keccak_gkr::{GkrError, GkrProof, State, Variant};
 
 use crate::layout::{Layout, SegId};
@@ -40,7 +44,7 @@ impl KeccakCo {
         ROW_VARS + instances.trailing_zeros() as usize + 1
     }
 
-    fn lift_claims(&self, layout: &Layout, boundary: Vec<dsig_keccak_gkr::BoundaryClaim>) -> Result<Vec<Claim>, GkrError> {
+    fn lift_claims<V>(&self, layout: &Layout, boundary: Vec<dsig_keccak_gkr::BoundaryClaim<V>>) -> Result<Vec<(Vec<BinExt>, V)>, GkrError> {
         boundary
             .into_iter()
             .map(|c| {
@@ -94,6 +98,58 @@ impl CoVerifier for KeccakCo {
 
     fn verify(&self, layout: &Layout, proof: &GkrProof, t: &mut BinTranscript) -> Result<Vec<Claim>, GkrError> {
         self.claims(layout, proof, t)
+    }
+}
+
+/// The same relation in either mode. The transparent [`CoProver`] above is unchanged: in the
+/// transparent mode this binds, draws and sends exactly what `dsig_keccak_gkr::prove` does.
+impl Coprocessor for KeccakCo {
+    type Proof = GkrProof;
+    type Error = GkrError;
+
+    fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
+        HiddenShape {
+            sends: gkr_element_count(self.variant, self.instances.trailing_zeros() as usize),
+            products: self.variant.gkr_rounds(),
+        }
+    }
+
+    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(GkrProof, Vec<Claim>), GkrError> {
+        if !self.instances.is_power_of_two() || table.layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
+            return Err(GkrError::InstanceCount);
+        }
+        if self.variant.mixed() {
+            return Err(GkrError::ProofShape);
+        }
+        let log = self.instances.trailing_zeros() as usize;
+        let r0 = tx.bind_public_header(|h| {
+            h.absorb_small(b"keccak-bin-gkr/params", &[self.variant.tag(), log as u8]);
+            h.absorb_header(b"keccak-bin-gkr/statement-boundary", STATEMENT);
+            h.draw_challenges(ROW_VARS + log)
+        });
+        let words = table.segment(self.seg);
+        let inputs: Vec<State> =
+            (0..self.instances).map(|i| core::array::from_fn(|lane| words[i * WORDS_PER_STATE + lane])).collect();
+        let (boundary, proof) = prove_with_r0(self.variant, &inputs, &r0, &mut TxGkrChannel(tx));
+        Ok((proof, self.lift_claims(table.layout, boundary.claims)?))
+    }
+
+    fn verify_in<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &GkrProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, GkrError> {
+        if !self.instances.is_power_of_two() || layout.segments().get(self.seg.0).is_none_or(|s| s.vars != Self::vars(self.instances)) {
+            return Err(GkrError::InstanceCount);
+        }
+        if self.variant.mixed() {
+            return Err(GkrError::ProofShape);
+        }
+        let r0 = bind_and_draw_r0(self.variant, self.instances, STATEMENT, t)?;
+        let boundary = verify_with_r0(self.variant, self.instances, &r0, proof, &mut AlgGkrWrap(a), t)?;
+        self.lift_claims(layout, boundary)
     }
 }
 
@@ -211,6 +267,24 @@ impl KeccakSponge1BlockCo {
 
     fn log_instances(&self) -> usize {
         self.keccak.instances.trailing_zeros() as usize
+    }
+
+    /// The shape a transparent verifier of this sponge reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentHash.parseSponge` takes: the layout's `bit_vars`, the segment's
+    /// index (which `bind_pad` absorbs), its `vars` and `sel = offset >> vars` (the bits
+    /// [`Layout::lift`] appends), the variant's tag ([`Variant::tag`]), `msg_bytes` and the domain
+    /// byte. The instances are `2^(vars - ROW_VARS - 1)`.
+    pub fn transparent_shape(&self, layout: &Layout) -> Vec<u64> {
+        let s = &layout.segments()[self.keccak.seg.0];
+        vec![
+            layout.bit_vars() as u64,
+            self.keccak.seg.0 as u64,
+            s.vars as u64,
+            (s.offset >> s.vars) as u64,
+            u64::from(self.keccak.variant.tag()),
+            self.msg_bytes as u64,
+            u64::from(self.domain_byte),
+        ]
     }
 
     /// Bit `b` (`< 2048`) of the padded block of an empty message prefix: the domain byte at
@@ -399,6 +473,77 @@ impl CoVerifier for KeccakSponge1BlockCo {
         }
         claims.push(self.pad_claim(layout, &rho, proof.pad_value));
         Ok(claims)
+    }
+}
+
+#[cfg(test)]
+mod hidden_tests {
+    use super::*;
+    use crate::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+    use dsig_binfield::BinZkProfile;
+
+    fn table(instances: usize) -> (Layout, KeccakCo, Vec<u64>) {
+        let layout = Layout::new(&[("k", KeccakCo::vars(instances))]).unwrap();
+        let seg = layout.id("k").unwrap();
+        let co = KeccakCo { variant: Variant::TurboShake12, seg, instances };
+        let mut words = vec![0; layout.words()];
+        let range = layout.word_range(seg);
+        let half = range.len() / 2;
+        for i in 0..instances {
+            let mut state: State = core::array::from_fn(|j| (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ j as u64);
+            words[range.start + i * WORDS_PER_STATE..][..25].copy_from_slice(&state);
+            dsig_field::keccak::keccak_p12(&mut state);
+            words[range.start + half + i * WORDS_PER_STATE..][..25].copy_from_slice(&state);
+        }
+        (layout, co, words)
+    }
+
+    // The transparent mode of the hidden implementation sends exactly the
+    // bytes of the transparent prover.
+    #[test]
+    fn plain_mode_matches_the_transparent_prover() {
+        let (layout, co, words) = table(4);
+        let bits = Bits { layout: &layout, words: &words };
+        let mut rng = XofRng::from_seed([1; 32]);
+        let mut a = BinTranscript::new(b"keccak-modes");
+        let mut b = a.clone();
+        let (pa, ca) = CoProver::prove(&co, &bits, &mut rng, &mut a).unwrap();
+        let (pb, cb) = co.prove_in(&bits, &mut rng, &mut Tx::plain(&mut b)).unwrap();
+        assert_eq!(pa.to_bytes(), pb.to_bytes());
+        assert_eq!(ca, cb);
+        assert_eq!(a.challenge_ext(), b.challenge_ext());
+    }
+
+    fn hidden(words: &[u64], layout: &Layout, co: &KeccakCo, seed: u8) -> Result<(), String> {
+        let shapes = vec![co.hidden_shape(layout).mask_shape()];
+        let mut rng = XofRng::from_seed([seed; 32]);
+        for _ in 0..16 {
+            let mut t = BinTranscript::new(b"keccak-hidden");
+            let mut p = ZkSlabProver::commit_uniform(layout.clone(), words, &shapes, b"stmt", BinZkProfile::Everyday80, &mut rng, &mut t)
+                .map_err(|e| format!("{e:?}"))?;
+            let proof = p.run_hidden(co, &mut rng, &mut t).map_err(|e| format!("{e:?}"))?;
+            let opening = match p.open_uniform(&mut t) {
+                Ok(o) => o,
+                Err(ZkSlabError::GeneralPosition) => continue,
+                Err(e) => return Err(format!("{e:?}")),
+            };
+            let mut t = BinTranscript::new(b"keccak-hidden");
+            let mut v = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"stmt", BinZkProfile::Everyday80, &mut t)
+                .map_err(|e| format!("{e:?}"))?;
+            v.run_hidden(co, &proof, &mut t).map_err(|e| format!("{e:?}"))?;
+            return v.finish_uniform(&opening, &mut t).map_err(|e| format!("{e:?}"));
+        }
+        Err("general position retries exhausted".into())
+    }
+
+    #[test]
+    fn hidden_mode_proves_the_permutation_relation() {
+        let (layout, co, mut words) = table(4);
+        hidden(&words, &layout, &co, 7).unwrap();
+        // An output word that is not the permutation of its input.
+        let at = layout.word_range(co.seg).start + layout.word_range(co.seg).len() / 2 + WORDS_PER_STATE + 3;
+        words[at] ^= 1;
+        assert!(hidden(&words, &layout, &co, 7).is_err());
     }
 }
 

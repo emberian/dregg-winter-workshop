@@ -364,6 +364,33 @@ impl KeccakInPlaceCo {
         self
     }
 
+    /// The shape a transparent verifier of these permutations reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentHash.parsePerm` takes; `None` unless the link is [`Self::bound`],
+    /// of one 12- or 24-round variant without midpoints, with a batch per boundary and host
+    /// ([`Self::new`]). A segment is `vars sel`, with `sel = offset >> vars` the bits
+    /// [`Layout::lift`] appends:
+    ///
+    /// ```text
+    /// bit_vars variant_tag hosts
+    ///   per host: seg lane_vars stride_vars ports
+    ///     per port: in_word x 25, out_word x 25
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.described || self.mode != BatchMode::Separate || self.checkpoints.is_some() {
+            return None;
+        }
+        let mut out = vec![layout.bit_vars() as u64, u64::from(self.variant.tag()), self.hosts.len() as u64];
+        for h in &self.hosts {
+            let s = &layout.segments()[h.seg.0];
+            out.extend([s.vars as u64, (s.offset >> s.vars) as u64, h.lane_vars as u64, h.stride_vars as u64]);
+            out.push(h.ports.len() as u64);
+            for p in &h.ports {
+                out.extend(p.in_words.iter().chain(&p.out_words).map(|&w| w as u64));
+            }
+        }
+        Some(out)
+    }
+
     fn bind_header(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<(), KeccakInPlaceError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![u64::from(self.variant.tag()), self.hosts.len() as u64] } else { Vec::new() };
@@ -530,7 +557,7 @@ impl KeccakInPlaceCo {
     }
 }
 
-struct TxGkrChannel<'a, 'b>(&'a mut Tx<'b>);
+pub(crate) struct TxGkrChannel<'a, 'b>(pub(crate) &'a mut Tx<'b>);
 
 impl GkrChannel for TxGkrChannel<'_, '_> {
     #[inline]
@@ -544,7 +571,7 @@ impl GkrChannel for TxGkrChannel<'_, '_> {
     }
 }
 
-struct AlgGkrWrap<'a, A>(&'a mut A);
+pub(crate) struct AlgGkrWrap<'a, A>(pub(crate) &'a mut A);
 
 impl<A: Algebra> GkrAlgebra for AlgGkrWrap<'_, A> {
     type V = A::V;
