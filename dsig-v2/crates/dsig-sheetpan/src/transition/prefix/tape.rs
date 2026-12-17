@@ -129,6 +129,7 @@ pub fn compile_recorded(
         const_runs: rec.const_runs,
         const_words_table: None,
         witness_spans: TranscriptCheckSpec::coalesce_spans(&rec.witness_spans),
+        restarts: rec.restarts,
     };
     let mut squeeze = SqueezeCheckSpec {
         keccak_seg: keccak,
@@ -143,28 +144,37 @@ pub fn compile_recorded(
     squeeze.dst_spans = SqueezeCheckSpec::coalesce_dst_spans(dst);
 
     // KeccakCo proves bits 1600..2048 of each boundary are zero. Use
-    // the first such word as the zero origin for all capacity words.
-    spec.link_ranges.push(LinkRangeRule {
-        src_seg: keccak,
-        src_word_base: 25,
-        src_stride_log: 0,
-        dst_seg: keccak,
-        dst_word_base: 0,
-        dst_stride_log: 0,
-        count: 1,
-        word_pairs: (RATE_WORDS..25).map(|i| (0, i)).collect(),
-    });
-    if calls > 1 {
+    // the first such word as the zero origin for the capacity words of
+    // every call that starts a duplex, and chain the calls between them.
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(transcript.restarts.iter().copied())
+        .collect();
+    for &p in &starts {
         spec.link_ranges.push(LinkRangeRule {
             src_seg: keccak,
-            src_word_base: output,
-            src_stride_log: 5,
+            src_word_base: 25,
+            src_stride_log: 0,
             dst_seg: keccak,
-            dst_word_base: 32,
-            dst_stride_log: 5,
-            count: calls - 1,
-            word_pairs: (RATE_WORDS..25).map(|i| (i, i)).collect(),
+            dst_word_base: 32 * p,
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: (RATE_WORDS..25).map(|i| (0, i)).collect(),
         });
+    }
+    for (i, &p) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).copied().unwrap_or(calls);
+        if end > p + 1 {
+            spec.link_ranges.push(LinkRangeRule {
+                src_seg: keccak,
+                src_word_base: output + 32 * p,
+                src_stride_log: 5,
+                dst_seg: keccak,
+                dst_word_base: 32 * (p + 1),
+                dst_stride_log: 5,
+                count: end - p - 1,
+                word_pairs: (RATE_WORDS..25).map(|i| (i, i)).collect(),
+            });
+        }
     }
     spec.transcript = Some(transcript);
     if spec.squeeze.is_some() {
@@ -373,33 +383,7 @@ mod tests {
 
             // Prove complete candidates. None of the negative runs uses
             // a local witness check or the native verifier as its verdict.
-            let run = |table: Vec<u64>| {
-                // Let the candidate name its own final state. Rejection
-                // must follow from the equations, even for a new claim.
-                let claim = table[boundary..boundary + 25].to_vec();
-                let mut rng = XofRng::from_seed([42; 32]);
-                let mut tp = BinTranscript::new(b"prefix-test");
-                let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"t", &mut tp).unwrap();
-                let proofs: Vec<_> = permutations.iter().map(|k| sp.run(k, &mut rng, &mut tp).unwrap()).collect();
-                let prior = sp.take_claims();
-                let uni = UnifiedStepCo {
-                    spec: &spec,
-                    vk_digest: spec.spec_digest(),
-                    dynamic_values: &claim,
-                    prior_claims: &prior,
-                };
-                let proof = sp.run(&uni, &mut rng, &mut tp).unwrap();
-                let op = sp.open(&mut tp).unwrap();
-                let mut tv = BinTranscript::new(b"prefix-test");
-                let mut sv =
-                    SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"t", &mut tv).unwrap();
-                for (k, p) in permutations.iter().zip(&proofs) {
-                    sv.run(k, p, &mut tv).unwrap();
-                }
-                let prior = sv.take_claims();
-                let v = UnifiedStepCo { prior_claims: &prior, ..uni };
-                sv.run(&v, &proof, &mut tv).is_ok() && sv.finish(&op, &mut tv).is_ok()
-            };
+            let run = |table: Vec<u64>| proves(&layout, &spec, &permutations, table, boundary);
             assert!(run(words.clone()));
             let base = layout.word_range(k).start;
             for i in [
@@ -418,37 +402,155 @@ mod tests {
             // downstream draws and a new aligned state. Isolate a wrong
             // constant, initial capacity, mid-chain capacity and top pad.
             for (first, w) in [(0, 0), (0, 17), (1, 24), (ports.calls - 1, 16)] {
-                let mut bad = words.clone();
-                let out = base + layout.word_range(k).len() / 2;
                 let mut delta = [0; 25];
                 delta[w] = 1;
-                for p in first..ports.calls {
-                    let mut state = [0; 25];
-                    for i in 0..25 {
-                        bad[base + p * 32 + i] ^= delta[i];
-                        state[i] = bad[base + p * 32 + i];
-                    }
-                    keccak_p12(&mut state);
-                    for i in 0..25 {
-                        delta[i] = words[out + 32 * p + i] ^ state[i];
-                        bad[out + 32 * p + i] = state[i];
-                    }
-                }
-                let stream: Vec<_> = draws
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(p, &n)| bad[out + p * 32..out + p * 32 + n].iter().copied())
-                    .collect();
-                for span in &dst {
-                    for j in 0..span.count {
-                        let a = span.sqz_word_offset + j * span.sqz_word_stride;
-                        let b = data.start + span.base_word + j * span.stride_words;
-                        bad[b..b + span.elem_words].copy_from_slice(&stream[a..a + span.elem_words]);
-                    }
-                }
-                bad.copy_within(base + ports.state_word..base + ports.state_word + 25, boundary);
+                let bad = rederive(&layout, k, &words, &ports, first, delta, &draws, &dst, seg, boundary);
                 assert!(!run(bad), "accepted a rederived prefix at call {first} word {w}");
             }
+        }
+    }
+
+    // Let the candidate name its own final state. Rejection must follow
+    // from the equations, even for a new claim.
+    fn proves(layout: &Layout, spec: &UnifiedStepSpec, permutations: &[KeccakCo], table: Vec<u64>, boundary: usize) -> bool {
+        let claim = table[boundary..boundary + 25].to_vec();
+        let mut rng = XofRng::from_seed([42; 32]);
+        let mut tp = BinTranscript::new(b"prefix-test");
+        let mut sp = SlabProver::commit(layout.clone(), table, BinTarget::Classical128, b"t", &mut tp).unwrap();
+        let proofs: Vec<_> = permutations.iter().map(|k| sp.run(k, &mut rng, &mut tp).unwrap()).collect();
+        let prior = sp.take_claims();
+        let uni = UnifiedStepCo {
+            spec,
+            vk_digest: spec.spec_digest(),
+            dynamic_values: &claim,
+            prior_claims: &prior,
+        };
+        let proof = sp.run(&uni, &mut rng, &mut tp).unwrap();
+        let op = sp.open(&mut tp).unwrap();
+        let mut tv = BinTranscript::new(b"prefix-test");
+        let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"t", &mut tv).unwrap();
+        for (k, p) in permutations.iter().zip(&proofs) {
+            sv.run(k, p, &mut tv).unwrap();
+        }
+        let prior = sv.take_claims();
+        let v = UnifiedStepCo { prior_claims: &prior, ..uni };
+        sv.run(&v, &proof, &mut tv).is_ok() && sv.finish(&op, &mut tv).is_ok()
+    }
+
+    // XOR `delta` into the input of call `first`, then supply valid
+    // permutations from there on, each next input changed by the change
+    // of the output before it, and every downstream draw and the final
+    // state copied from the new outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn rederive(
+        layout: &Layout,
+        k: SegId,
+        words: &[u64],
+        ports: &Ports,
+        first: usize,
+        mut delta: [u64; 25],
+        draws: &[usize],
+        dst: &[SqueezeDstSpan],
+        data: SegId,
+        boundary: usize,
+    ) -> Vec<u64> {
+        let mut bad = words.to_vec();
+        let base = layout.word_range(k).start;
+        let out = base + layout.word_range(k).len() / 2;
+        for p in first..ports.calls {
+            let mut state = [0; 25];
+            for i in 0..25 {
+                bad[base + p * 32 + i] ^= delta[i];
+                state[i] = bad[base + p * 32 + i];
+            }
+            keccak_p12(&mut state);
+            for i in 0..25 {
+                delta[i] = words[out + 32 * p + i] ^ state[i];
+                bad[out + 32 * p + i] = state[i];
+            }
+        }
+        let stream: Vec<_> = draws
+            .iter()
+            .enumerate()
+            .flat_map(|(p, &n)| bad[out + p * 32..out + p * 32 + n].iter().copied())
+            .collect();
+        let start = layout.word_range(data).start;
+        for span in dst {
+            for j in 0..span.count {
+                let a = span.sqz_word_offset + j * span.sqz_word_stride;
+                let b = start + span.base_word + j * span.stride_words;
+                bad[b..b + span.elem_words].copy_from_slice(&stream[a..a + span.elem_words]);
+            }
+        }
+        bad.copy_within(base + ports.state_word..base + ports.state_word + 25, boundary);
+        bad
+    }
+
+    #[test]
+    fn two_duplexes_share_one_tape() {
+        const OTHER: &[u8] = b"dsig-sheetpan/second-duplex/v1";
+        let layout = Layout::new(&[("k", 16), ("data", 15)]).unwrap();
+        let mut words = vec![0; layout.words()];
+        let seg = layout.id("data").unwrap();
+        let k = layout.id("k").unwrap();
+        let data = layout.word_range(seg);
+        let mut spec = empty_spec();
+        let mut rec = TranscriptRecorder::new(DOMAIN);
+        let mut reals = [BinTranscript::new(DOMAIN), BinTranscript::new(OTHER)];
+        let mut dst = vec![];
+        for (s, real) in reals.iter_mut().enumerate() {
+            if s == 1 {
+                rec.restart(OTHER);
+            }
+            let raw: [u64; 20] = core::array::from_fn(|i| (100 * s + i + 1) as u64);
+            let at = 32 * s;
+            words[data.start + at..data.start + at + raw.len()].copy_from_slice(&raw);
+            real.absorb_words(b"raw", &raw);
+            rec.absorb_witness_words(seg, at, &raw);
+            for i in 0..3 {
+                let w = 64 + 32 * s + 8 * i;
+                dst.push(SqueezeDstSpan {
+                    sqz_word_offset: rec.squeezed_words(),
+                    sqz_word_stride: 0,
+                    seg,
+                    base_word: w,
+                    stride_words: 0,
+                    count: 1,
+                    elem_words: 5,
+                });
+                let r = rec.challenge_ext().0;
+                assert_eq!(r, real.challenge_ext());
+                words[data.start + w..data.start + w + 5].copy_from_slice(&r.0.map(|x| x.0));
+            }
+        }
+        rec.align();
+        reals[1].align();
+        let recorded = rec.finish();
+        let [restart] = recorded.restarts[..] else {
+            panic!("one restart expected");
+        };
+        let draws = recorded.call_used_words.clone();
+        let ports = compile_recorded(&layout, k, recorded, &dst, &mut words, &mut spec).unwrap();
+        assert_eq!(spec.transcript.as_ref().unwrap().restarts, [restart]);
+        assert_eq!(&ports.state, reals[1].state());
+        let boundary = data.start + 160;
+        words[boundary..boundary + 25].copy_from_slice(reals[1].state());
+        ports.link_state(&mut spec, seg, 160);
+        spec.dynamic_positions.extend(boundary..boundary + 25);
+        spec.validate(&layout).unwrap();
+        spec.check_witness(&Bits { layout: &layout, words: &words }, reals[1].state()).unwrap();
+        let permutations = [KeccakCo { variant: Variant::TurboShake12, seg: k, instances: 16 }];
+        let run = |table: Vec<u64>| proves(&layout, &spec, &permutations, table, boundary);
+        assert!(run(words.clone()));
+        // The second duplex continuing the first, with its own message,
+        // and a second duplex from a nonzero capacity, each carried
+        // through every later permutation, draw and the final state.
+        let out = layout.word_range(k).start + layout.word_range(k).len() / 2 + 32 * (restart - 1);
+        let mut capacity = [0; 25];
+        capacity[17] = 1;
+        for delta in [words[out..out + 25].try_into().unwrap(), capacity] {
+            let bad = rederive(&layout, k, &words, &ports, restart, delta, &draws, &dst, seg, boundary);
+            assert!(!run(bad));
         }
     }
 }

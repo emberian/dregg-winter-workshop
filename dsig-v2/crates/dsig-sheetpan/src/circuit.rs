@@ -514,6 +514,7 @@ impl StepVk {
             const_runs: Vec::new(),
             const_words_table: Some(const_words_table),
             witness_spans: TranscriptCheckSpec::coalesce_spans(&trace.recorded.witness_spans),
+            restarts: vec![],
         };
         let squeeze_spec = SqueezeCheckSpec {
             keccak_seg: segs.keccak,
@@ -3560,6 +3561,7 @@ mod tests {
                 const_runs: Vec::new(),
                 const_words_table: Some(const_words_table),
                 witness_spans: TranscriptCheckSpec::coalesce_spans(&trace.recorded.witness_spans),
+                restarts: vec![],
             }),
             squeeze: Some(SqueezeCheckSpec {
                 keccak_seg: segs.keccak,
