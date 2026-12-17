@@ -1003,6 +1003,7 @@ dependencies = [
 name = "qsag-cred"
 version = "0.1.0"
 dependencies = [
+ "dregg-authmesh",
  "dregg-tab",
  "qsag-accel",
  "qsag-addr",

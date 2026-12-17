@@ -14,6 +14,8 @@ qsag-asm = { path = "../qsag-asm", default-features = false }
 qsag-accel = { path = "../qsag-accel", default-features = false, features = ["alloc"] }
 qsag-addr = { path = "../qsag-addr" }
 qsag-policy = { path = "../qsag-policy" }
+# A tab's budget intervals are Authmesh grants, decided by dregg-authmesh's word decisions.
+dregg-authmesh = { path = "../../../identity/crates/dregg-authmesh", default-features = false }
 dregg-tab = { path = "../../../identity/crates/dregg-tab", default-features = false, features = ["alloc"] }
 dsig-binfield = { workspace = true, optional = true }
 dsig-compress = { workspace = true, optional = true }
