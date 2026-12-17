@@ -38,6 +38,9 @@ structure InvLaw (F : Type) [CommRing F] [FieldInv F] : Prop where
 /-- `Fp` is such a field (`Fp.mul_inv`). -/
 theorem Fp.invLaw : InvLaw Fp := ⟨by decide, fun _ h => Fp.mul_inv h⟩
 
+/-- `r` has 255 bits: double-and-add for `[r] P` takes 254 steps below the top bit. -/
+theorem r_log2 : r.log2 = 254 := (Nat.log2_eq_iff (by decide)).2 ⟨by decide, by decide⟩
+
 namespace Pt
 
 variable {F : Type} [CommRing F] [DecidableEq F] [FieldInv F]
@@ -86,6 +89,25 @@ theorem smul_eq_foldl (P : Pt F) {k : Nat} (hk : 1 ≤ k) :
     smul k P = (msbBits k k.log2).foldl (dblAdd P) P := by
   rw [smul, smulBits_eq, msbBits_cons, List.foldl_cons, Nat.testBit_log2 (by omega)]
   rfl
+
+/-- **A double-and-add chain.** If `Q 0 = P` and, for each `j < k.log2`, `Q (j + 1)` is one
+double-and-add step from `Q j` at bit `k.log2 - 1 - j` of `k`, then `[k] P = Q k.log2`. A circuit
+holds `Q j` in committed slots and discharges each step with `tangent_eq`, `chord_eq` or
+`cancel_eq`. -/
+theorem smul_of_steps (P : Pt F) {k : Nat} (hk : 1 ≤ k) (Q : Nat → Pt F) (h0 : Q 0 = P)
+    (hs : ∀ j, j < k.log2 → Q (j + 1) = dblAdd P (Q j) (k.testBit (k.log2 - 1 - j))) :
+    smul k P = Q k.log2 := by
+  rw [smul_eq_foldl P hk]
+  have pre : ∀ m, m ≤ k.log2 →
+      ((List.range m).map fun j => k.testBit (k.log2 - 1 - j)).foldl (dblAdd P) P = Q m := by
+    intro m
+    induction m with
+    | zero => intro _; simp [h0]
+    | succ m ih =>
+      intro hm
+      rw [List.range_succ, List.map_append, List.foldl_append, ih (by omega), hs m (by omega)]
+      rfl
+  exact pre _ (Nat.le_refl _)
 
 /-! ## Witnessed steps -/
 
