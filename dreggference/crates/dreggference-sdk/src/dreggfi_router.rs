@@ -13,12 +13,12 @@
 //!    shielded intents internally with **zero** public DEX footprint before touching any external
 //!    AMM or OTC desk.
 //! 3. **External Liquidity Venues:** Routes strictly the unnetted residual across external venues
-//!    returning typed [`VenueEvidence`] (`ConfirmedOnChain` / `AttestedPqTlsnOtc` vs. explicit
+//!    returning typed [`VenueEvidence`] (`ConfirmedOnChain` / `PqtlsnOtc` vs. explicit
 //!    test-only [`SimulatedSolanaAmmVenue`] / [`SimulatedEvmVaultVenue`] carrying
 //!    `VenueEvidence::SimulatedForTesting`, rejected unless the coordinator is explicitly
-//!    constructed in [`CoordinatorExecutionMode::SimulationMode`]), plus [`PqTlsnOtcAdapter`]
-//!    (general `(t, N)` post-quantum notary-committee `pqtlsn/statement` v1 attested quotes with
-//!    unique per-execution receipts and `DRGLINK/BUS/v1` binding).
+//!    constructed in [`CoordinatorExecutionMode::SimulationMode`]), plus [`PqtlsnOtcVenue`]
+//!    (quotes notarized by pinned `pqtlsn` seats, with unique per-execution receipts and
+//!    `DRGLINK/BUS/v1` binding).
 //! 4. **1-Tap FaceID-PRF Client & Gasless Relayer ([`DreggFiClientWallet`],
 //!    [`GaslessInterchainRelayer`]):** Derives post-quantum spend/viewing/`ML-KEM-1024` keys from
 //!    32-byte WebAuthn `prf` secrets, submits gasless cross-chain `ShieldedCoReceipt` swaps paying
@@ -57,7 +57,6 @@ use dreggference_wire::pool5_joinsplit::{
     pool5_joinsplit_vk, prove_pool5_joinsplit, verify_pool5_joinsplit, Pool5JoinSplitInput,
     Pool5JoinSplitPublic, Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness,
 };
-use dsig_binfield::BinZkProfile;
 use dsig_dark_coord::dark_fba::{self, Custodian, Order as DarkOrder, OwnerKey};
 use dsig_dark_coord::pq_adaptor_sig::{PqPublicKey, PqSecretKey};
 use dsig_dark_coord::pq_ptlc::{
@@ -76,13 +75,8 @@ use panzk_passkey::prf_custody::{
     FaceIdPrfCustody, GuardianPolicy, NoteDiscoveryEnvelope, PrfDirectoryEntry,
     MAX_NOTE_DISCOVERY_PLAINTEXT, NOTE_DISCOVERY_MAGIC,
 };
-use panzk_zktls::json::{extract_json_path, JsonKind, JsonPathSegment};
-use panzk_zktls::pqtlsn_bridge::{
-    jorts_ev80_verify, pq_seat_key_hash, verify_pqtlsn_session_exchange, PqGroupPolicy,
-    PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnSessionExchangeReceipt,
-    PqTlsnSessionPolicy, PqTlsnWireStatement, JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT,
-};
-use panzk_zktls::threshold_notary::ExchangeWire;
+use panzk_zktls::pqtlsn_receipt::{seat_pins_digest, SeatSignature};
+use panzk_zktls::ZkTlsError;
 use panzk_zkvm::bushel_host::PrincipalId;
 use panzk_zkvm::co_receipt::pqtlsn_statement_commit48;
 use panzk_zkvm::dark_batch::{
@@ -93,6 +87,7 @@ use solana_address::Address;
 use zeroize::Zeroizing;
 
 use crate::coreceipt_flash::build_atomic_flash_fill_instructions;
+use crate::pqtlsn_https::NotarizedJsonCall;
 
 /// Canonical wire magic for a pool-scope-bound `DRGPOOL5` note-discovery payload inside a
 /// `DRGDISC2` envelope (`DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).
@@ -207,18 +202,12 @@ pub enum ChainDomain {
         spine_id: [u8; 32],
         genesis_tip_root: [u8; 32],
     },
-    /// Off-chain `pqtlsn` fiat/OTC rail, scoped by the 32-byte notary-committee digest
-    /// (see [`pqtlsn_committee_scope_digest`]) and the attested server identity.
-    OffchainPqTlsn {
-        committee_digest: [u8; 32],
+    /// Off-chain `pqtlsn` fiat/OTC rail, scoped by the digest of the pinned notary seat list
+    /// ([`seat_pins_digest`], the statement's `seat_keys`) and the attested server identity.
+    OffchainPqtlsn {
+        seat_pins_digest: [u8; 32],
         server_id: [u8; 32],
     },
-}
-
-/// Canonical `32 B` committee digest used in [`ChainDomain::OffchainPqTlsn`] scopes:
-/// `keccak256(PqTlsnCommittee::digest())` (the committee's 50-byte `(t, N)` + seat-pin commitment).
-pub fn pqtlsn_committee_scope_digest(committee: &PqTlsnCommittee) -> [u8; 32] {
-    keccak256_hash(&committee.digest())
 }
 
 impl ChainDomain {
@@ -239,10 +228,10 @@ impl ChainDomain {
                 spine_id,
                 genesis_tip_root,
             } => layerless_spine_scope(spine_id, genesis_tip_root),
-            Self::OffchainPqTlsn {
-                committee_digest,
+            Self::OffchainPqtlsn {
+                seat_pins_digest,
                 server_id,
-            } => pqtlsn_rail_scope(committee_digest, server_id),
+            } => pqtlsn_rail_scope(seat_pins_digest, server_id),
         }
     }
 
@@ -253,7 +242,7 @@ impl ChainDomain {
             Self::Solana { .. } => 1,
             Self::Evm { .. } => 2,
             Self::LayerlessSpine { .. } => 3,
-            Self::OffchainPqTlsn { .. } => 4,
+            Self::OffchainPqtlsn { .. } => 4,
         };
         tshake32(&[DOMAIN_CHAIN_TAG, &[kind], &scope])
     }
@@ -273,7 +262,7 @@ impl ChainDomain {
                 out
             }
             Self::LayerlessSpine { spine_id, .. } => *spine_id,
-            Self::OffchainPqTlsn { server_id, .. } => *server_id,
+            Self::OffchainPqtlsn { server_id, .. } => *server_id,
         }
     }
 
@@ -284,9 +273,9 @@ impl ChainDomain {
             Self::LayerlessSpine {
                 genesis_tip_root, ..
             } => *genesis_tip_root,
-            Self::OffchainPqTlsn {
-                committee_digest, ..
-            } => *committee_digest,
+            Self::OffchainPqtlsn {
+                seat_pins_digest, ..
+            } => *seat_pins_digest,
         }
     }
 }
@@ -871,8 +860,8 @@ pub enum ExternalVenueKind {
     SolanaAmm,
     /// EVM multichain AMM pool settling into an EVM shielded vault.
     EvmAmm,
-    /// Post-quantum `(t, N)` `pqtlsn/statement` v1 attested fiat or OTC liquidity quote.
-    PqTlsnOtc,
+    /// A fiat or OTC liquidity quote notarized by pinned `pqtlsn` seats ([`PqtlsnOtcVenue`]).
+    PqtlsnOtc,
 }
 
 /// Configuration for canonical power-of-2 bucket splitting, randomized partial-fill tranching,
@@ -1665,9 +1654,9 @@ pub enum VenueEvidence {
         tx_or_block_digest: [u8; 32],
         proof_digest: [u8; 32],
     },
-    /// Post-quantum `(t, N)` notary-committee `pqtlsn/statement` v1 attested OTC execution bound
-    /// uniquely to `(order_id, nullifier, buy_proceeds_cm, remainder_cm, now_slot)`.
-    AttestedPqTlsnOtc {
+    /// An OTC execution against a quote notarized by pinned `pqtlsn` seats ([`PqtlsnOtcVenue`]),
+    /// bound uniquely to `(order_id, nullifier, buy_proceeds_cm, remainder_cm, now_slot)`.
+    PqtlsnOtc {
         execution_id: [u8; 32],
         statement_digest: [u8; 32],
         commit48: [u8; 48],
@@ -1695,7 +1684,7 @@ pub struct ExternalVenueExecution {
     pub bus_commit48: Option<[u8; 48]>,
     /// Serialized Solana v1 flash-fill transaction size (`<= 4,096 B`) when executed on Solana.
     pub solana_v1_tx_bytes: Option<usize>,
-    /// Explicit settlement evidence provenance (`ConfirmedOnChain` / `AttestedPqTlsnOtc` vs. `SimulatedForTesting`).
+    /// Explicit settlement evidence provenance (`ConfirmedOnChain` / `PqtlsnOtc` vs. `SimulatedForTesting`).
     pub evidence: VenueEvidence,
 }
 
@@ -2298,214 +2287,121 @@ impl ExternalLiquidityVenue for SimulatedEvmVaultVenue {
     }
 }
 
-/// Cryptographically attested `pqtlsn/statement` v1 fiat/OTC liquidity quote endorsed by a
-/// general `(t, N)` post-quantum notary committee.
+/// A fiat/OTC liquidity quote as a `pqtlsn` receipt of the desk's quote call, and the salt of its
+/// `DRGLINK/BUS/v1` port commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PqTlsnAttestedOtcQuote {
-    pub wire_statement: PqTlsnWireStatement,
-    pub endorsements: Vec<PqTlsnSeatEndorsement>,
-    pub sell_asset: [u8; 32],
-    pub buy_asset: [u8; 32],
-    pub rate_num: u64,
-    pub rate_den: u64,
-    pub max_sell_amount: u64,
+pub struct PqtlsnOtcQuote {
+    /// The `pqtlsn-receipt/6` bytes of the call ([`NotarizedJsonCall::read`]).
+    pub receipt: Vec<u8>,
     pub bus_salt: [u8; 32],
 }
 
-impl PqTlsnAttestedOtcQuote {
-    /// Canonical `32 B` `context` commitment bound inside [`PqTlsnWireStatement::context`] so an
-    /// attested HTTPS/OTC quote cannot be spliced onto a different asset pair, rate, or cap.
-    pub fn quote_context_digest(
-        sell_asset: &[u8; 32],
-        buy_asset: &[u8; 32],
-        rate_num: u64,
-        rate_den: u64,
-        max_sell_amount: u64,
-    ) -> [u8; 32] {
-        tshake32(&[
-            b"DREGGFI/PQTLSN-OTC-QUOTE/v1",
-            sell_asset,
-            buy_asset,
-            &rate_num.to_le_bytes(),
-            &rate_den.to_le_bytes(),
-            &max_sell_amount.to_le_bytes(),
-        ])
-    }
+/// What a venue asks of a quote call: the request line it must open with, the pair the desk
+/// must name, and the venue's assets for that pair's two sides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqtlsnOtcTerms {
+    /// The attested request opens with these public bytes (for example
+    /// `GET /v1/quote?pair=SOL-USDC&side=sell `).
+    pub request_prefix: String,
+    /// The response's `"pair"` member.
+    pub pair: String,
+    pub sell_asset: [u8; 32],
+    pub buy_asset: [u8; 32],
 }
 
-/// External fiat / OTC liquidity adapter verifying `(t, N)` post-quantum `pqtlsn/statement` v1
-/// notary-committee attestations, refusing classical TLS downgrades, and pinning `DRGLINK/BUS/v1`.
+/// External fiat / OTC liquidity venue whose quotes are calls to a desk notarized by pinned
+/// `pqtlsn` seats.
+///
+/// `seat_pins` is the seat list (SHA3-256 of each seat's ML-DSA-87 key, seat by seat). A quote is
+/// accepted when its receipt verifies under those seats, its statement names the pinned server and
+/// a time in the freshness window, its request opens with [`PqtlsnOtcTerms::request_prefix`], and
+/// its response is a JSON quote for [`PqtlsnOtcTerms::pair`]: the rate is
+/// `rate_num / rate_den` buy units per sell unit, up to `max_sell` sell units.
 #[derive(Clone)]
-pub struct PqTlsnOtcAdapter {
+pub struct PqtlsnOtcVenue {
     pub venue_id: String,
-    pub committee: PqTlsnCommittee,
-    pub group_policy: PqGroupPolicy,
+    pub seat_pins: Vec<[u8; 32]>,
     pub expected_server_id: [u8; 32],
-    pub expected_template: [u8; 32],
     pub min_timestamp: u64,
     pub max_timestamp: u64,
-    pub active_quote: PqTlsnAttestedOtcQuote,
+    pub terms: PqtlsnOtcTerms,
+    pub active_quote: PqtlsnOtcQuote,
     pub remaining_quote_sell: u64,
     inventory: BTreeMap<[u8; 32], u64>,
     executed_ids: HashSet<[u8; 32]>,
 }
 
-struct VerifiedOtcCommitments {
-    c_bus32: [u8; 32],
-    commit48: [u8; 48],
-    stmt_digest: [u8; 32],
+/// A quote read from a verified receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedOtcQuote {
+    pub rate_num: u64,
+    pub rate_den: u64,
+    pub max_sell_amount: u64,
+    /// `C_bus` of the statement digest under the quote's salt.
+    pub c_bus32: [u8; 32],
+    pub commit48: [u8; 48],
+    pub statement_digest: [u8; 32],
 }
 
-impl PqTlsnOtcAdapter {
+impl PqtlsnOtcVenue {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         venue_id: impl Into<String>,
-        committee: PqTlsnCommittee,
-        group_policy: PqGroupPolicy,
+        seat_pins: Vec<[u8; 32]>,
         expected_server_id: [u8; 32],
-        expected_template: [u8; 32],
         min_timestamp: u64,
         max_timestamp: u64,
-        active_quote: PqTlsnAttestedOtcQuote,
+        terms: PqtlsnOtcTerms,
+        active_quote: PqtlsnOtcQuote,
         initial_inventory: BTreeMap<[u8; 32], u64>,
     ) -> Result<Self, DreggFiRouterError> {
-        if active_quote.rate_num == 0 || active_quote.rate_den == 0 || active_quote.max_sell_amount == 0 {
-            return Err(DreggFiRouterError::InvalidConfig(
-                "PqTlsnOtcAdapter quote requires positive rate and capacity",
-            ));
-        }
-        let remaining_quote_sell = active_quote.max_sell_amount;
-        let adapter = Self {
+        let mut venue = Self {
             venue_id: venue_id.into(),
-            committee,
-            group_policy,
+            seat_pins,
             expected_server_id,
-            expected_template,
             min_timestamp,
             max_timestamp,
+            terms,
             active_quote,
-            remaining_quote_sell,
+            remaining_quote_sell: 0,
             inventory: initial_inventory,
             executed_ids: HashSet::new(),
         };
-        adapter.verify_quote_attestation(&adapter.active_quote)?;
-        Ok(adapter)
+        venue.remaining_quote_sell = venue.verify_quote(&venue.active_quote)?.max_sell_amount;
+        Ok(venue)
     }
 
-    /// Cryptographically verify a `pqtlsn/statement` v1 OTC quote against `self.committee`,
-    /// `self.group_policy` (refusing classical TLS downgrades), freshness window, context binding,
-    /// and every seat's PQ signature (`ML-DSA-87`, `ML-DSA-44`, or `JortsEv80`).
-    /// Returns `(pool5_c_bus32, spine_commit48)`.
-    pub fn verify_quote_attestation(
-        &self,
-        quote: &PqTlsnAttestedOtcQuote,
-    ) -> Result<([u8; 32], [u8; 48]), DreggFiRouterError> {
-        let verified = self.verify_quote_commitments(quote)?;
-        Ok((verified.c_bus32, verified.commit48))
-    }
-
-    fn verify_quote_commitments(
-        &self,
-        quote: &PqTlsnAttestedOtcQuote,
-    ) -> Result<VerifiedOtcCommitments, DreggFiRouterError> {
-        self.group_policy
-            .admits(quote.wire_statement.group)
-            .map_err(|e| DreggFiRouterError::ZkTls(format!("{e:?}")))?;
-
-        let encoded = quote.wire_statement.to_bytes();
-        PqTlsnWireStatement::from_bytes(&encoded)
-            .map_err(|e| DreggFiRouterError::ZkTls(format!("malformed pqtlsn/statement: {e:?}")))?;
-
-        if !ct_eq_32(&quote.wire_statement.server_id, &self.expected_server_id) {
+    /// Check a quote's receipt under `self.seat_pins`, its server and freshness window, its
+    /// request line, and read the quote from its response.
+    pub fn verify_quote(&self, quote: &PqtlsnOtcQuote) -> Result<VerifiedOtcQuote, DreggFiRouterError> {
+        let zk = |e: ZkTlsError| DreggFiRouterError::ZkTls(format!("pqtlsn quote: {e:?}"));
+        let call = NotarizedJsonCall::read(&quote.receipt, &self.seat_pins, self.terms.request_prefix.as_bytes())
+            .map_err(zk)?;
+        let core = &call.verified.statement.core;
+        if !ct_eq_32(&core.server_id, &self.expected_server_id) {
             return Err(DreggFiRouterError::ZkTls("pqtlsn server_id mismatch".into()));
         }
-        if !ct_eq_32(&quote.wire_statement.template, &self.expected_template) {
-            return Err(DreggFiRouterError::ZkTls("pqtlsn template mismatch".into()));
-        }
-        if quote.wire_statement.time_unix < self.min_timestamp
-            || quote.wire_statement.time_unix > self.max_timestamp
-        {
+        if core.time_unix < self.min_timestamp || core.time_unix > self.max_timestamp {
             return Err(DreggFiRouterError::ZkTls(
                 "pqtlsn quote timestamp outside freshness window".into(),
             ));
         }
-        let expected_ctx = PqTlsnAttestedOtcQuote::quote_context_digest(
-            &quote.sell_asset,
-            &quote.buy_asset,
-            quote.rate_num,
-            quote.rate_den,
-            quote.max_sell_amount,
-        );
-        if !ct_eq_32(&quote.wire_statement.context, &expected_ctx) {
+        if call.json_str("pair").map_err(zk)? != self.terms.pair {
+            return Err(DreggFiRouterError::ZkTls("pqtlsn quote names another pair".into()));
+        }
+        let rate_num = call.json_u64("rate_num").map_err(zk)?;
+        let rate_den = call.json_u64("rate_den").map_err(zk)?;
+        let max_sell_amount = call.json_u64("max_sell").map_err(zk)?;
+        if rate_num == 0 || rate_den == 0 || max_sell_amount == 0 {
             return Err(DreggFiRouterError::ZkTls(
-                "pqtlsn statement context does not match OTC quote parameters".into(),
+                "pqtlsn quote needs a positive rate and capacity".into(),
             ));
         }
-        if quote.endorsements.len() < self.committee.threshold() {
-            return Err(DreggFiRouterError::ZkTls(
-                "pqtlsn endorsements below (t, N) committee threshold".into(),
-            ));
-        }
-        let stmt_digest = quote.wire_statement.digest();
-        let seats = self.committee.seats();
-        let mut prev_seat: Option<usize> = None;
-        for e in &quote.endorsements {
-            if prev_seat.is_some_and(|p| e.seat <= p) {
-                return Err(DreggFiRouterError::ZkTls(
-                    "pqtlsn endorsements must have strictly ascending distinct seats".into(),
-                ));
-            }
-            prev_seat = Some(e.seat);
-            let Some(pin_seat) = seats.get(e.seat) else {
-                return Err(DreggFiRouterError::ZkTls(
-                    "pqtlsn seat index out of committee range".into(),
-                ));
-            };
-            if pin_seat.scheme != e.scheme
-                || e.public_key.len() != e.scheme.public_key_len()
-                || e.signature.len() != e.scheme.signature_len()
-                || pq_seat_key_hash(e.scheme, &e.public_key) != pin_seat.key_hash
-            {
-                return Err(DreggFiRouterError::ZkTls(
-                    "pqtlsn seat key or scheme does not match committee pin".into(),
-                ));
-            }
-            let sig_ok = match e.scheme {
-                PqSeatScheme::MlDsa87 => quote
-                    .wire_statement
-                    .verify_mldsa87(&e.public_key, &e.signature),
-                PqSeatScheme::MlDsa44 => dreggference_wire::mldsa44::mldsa44_verify(
-                    &e.public_key,
-                    &encoded,
-                    PQTLSN_STATEMENT_MLDSA_CONTEXT,
-                    &e.signature,
-                ),
-                PqSeatScheme::JortsEv80 { height } => {
-                    let pk: &[u8; JORTS_EV80_PK_LEN] = e
-                        .public_key
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| DreggFiRouterError::ZkTls("invalid JortsEv80 pk".into()))?;
-                    jorts_ev80_verify(pk, usize::from(height), &stmt_digest, &e.signature).is_some()
-                }
-            };
-            if !sig_ok {
-                return Err(DreggFiRouterError::ZkTls(format!(
-                    "pqtlsn seat {} signature verification failed",
-                    e.seat
-                )));
-            }
-        }
-        let c_bus32 = bus_port_commitment(SCHEMA_PQTLSN_ORACLE_V1, &stmt_digest, &quote.bus_salt)
-            .ok_or_else(|| {
-                DreggFiRouterError::ZkTls("pqtlsn bus_salt must be non-zero".into())
-            })?;
-        let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &quote.wire_statement.to_bytes());
-        Ok(VerifiedOtcCommitments {
-            c_bus32,
-            commit48,
-            stmt_digest,
-        })
+        let statement_digest = call.statement_digest();
+        let c_bus32 = bus_port_commitment(SCHEMA_PQTLSN_ORACLE_V1, &statement_digest, &quote.bus_salt)
+            .ok_or_else(|| DreggFiRouterError::ZkTls("pqtlsn bus_salt must be non-zero".into()))?;
+        let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, call.statement_bytes());
+        Ok(VerifiedOtcQuote { rate_num, rate_den, max_sell_amount, c_bus32, commit48, statement_digest })
     }
 
     // Quote and evidence derive from the same authenticated snapshot. Never
@@ -2515,71 +2411,71 @@ impl PqTlsnOtcAdapter {
         sell_asset: &[u8; 32],
         buy_asset: &[u8; 32],
         sell_amount: u64,
-    ) -> Result<(ExternalVenueQuote, VerifiedOtcCommitments), DreggFiRouterError> {
-        let commitments = self.verify_quote_commitments(&self.active_quote)?;
-        if !ct_eq_32(sell_asset, &self.active_quote.sell_asset)
-            || !ct_eq_32(buy_asset, &self.active_quote.buy_asset)
-        {
+    ) -> Result<(ExternalVenueQuote, VerifiedOtcQuote), DreggFiRouterError> {
+        let verified = self.verify_quote(&self.active_quote)?;
+        if !ct_eq_32(sell_asset, &self.terms.sell_asset) || !ct_eq_32(buy_asset, &self.terms.buy_asset) {
             return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter quote asset mismatch".into(),
+                "PqtlsnOtcVenue quote asset mismatch".into(),
             ));
         }
         if sell_amount == 0 || sell_amount > self.remaining_quote_sell {
             return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter quote capacity exceeded".into(),
+                "PqtlsnOtcVenue quote capacity exceeded".into(),
             ));
         }
-        let buy_u128 = (u128::from(sell_amount) * u128::from(self.active_quote.rate_num))
-            / u128::from(self.active_quote.rate_den);
+        let buy_u128 = (u128::from(sell_amount) * u128::from(verified.rate_num))
+            / u128::from(verified.rate_den);
         let buy_out = u64::try_from(buy_u128).map_err(|_| Pool5Error::Overflow)?;
         let avail_buy = self.inventory.get(buy_asset).copied().unwrap_or(0);
         if buy_out == 0 || buy_out > avail_buy {
             return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter insufficient buy-asset inventory".into(),
+                "PqtlsnOtcVenue insufficient buy-asset inventory".into(),
             ));
         }
         let quote = ExternalVenueQuote {
             venue_id: self.venue_id.clone(),
-            venue_kind: ExternalVenueKind::PqTlsnOtc,
+            venue_kind: ExternalVenueKind::PqtlsnOtc,
             chain: self.chain(),
             sell_asset: *sell_asset,
             buy_asset: *buy_asset,
             sell_amount,
             buy_out,
             fee_paid: 0,
-            max_sell_capacity: self.max_sell_capacity(sell_asset, buy_asset),
+            max_sell_capacity: self.capacity_under(&verified, buy_asset),
         };
-        Ok((quote, commitments))
+        Ok((quote, verified))
+    }
+
+    /// The most a quote lets the venue sell: the quote's remaining capacity, and what the buy
+    /// inventory covers at its rate.
+    fn capacity_under(&self, verified: &VerifiedOtcQuote, buy_asset: &[u8; 32]) -> u64 {
+        let avail_buy = self.inventory.get(buy_asset).copied().unwrap_or(0);
+        let max_by_inv = (u128::from(avail_buy) * u128::from(verified.rate_den)) / u128::from(verified.rate_num);
+        self.remaining_quote_sell.min(u64::try_from(max_by_inv).unwrap_or(u64::MAX))
     }
 }
 
-impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
+impl ExternalLiquidityVenue for PqtlsnOtcVenue {
     fn venue_id(&self) -> &str {
         &self.venue_id
     }
 
     fn venue_kind(&self) -> ExternalVenueKind {
-        ExternalVenueKind::PqTlsnOtc
+        ExternalVenueKind::PqtlsnOtc
     }
 
     fn chain(&self) -> ChainDomain {
-        ChainDomain::OffchainPqTlsn {
-            committee_digest: pqtlsn_committee_scope_digest(&self.committee),
+        ChainDomain::OffchainPqtlsn {
+            seat_pins_digest: seat_pins_digest(&self.seat_pins),
             server_id: self.expected_server_id,
         }
     }
 
     fn max_sell_capacity(&self, sell_asset: &[u8; 32], buy_asset: &[u8; 32]) -> u64 {
-        if !ct_eq_32(sell_asset, &self.active_quote.sell_asset)
-            || !ct_eq_32(buy_asset, &self.active_quote.buy_asset)
-        {
+        if !ct_eq_32(sell_asset, &self.terms.sell_asset) || !ct_eq_32(buy_asset, &self.terms.buy_asset) {
             return 0;
         }
-        let avail_buy = self.inventory.get(buy_asset).copied().unwrap_or(0);
-        let max_by_inv = (u128::from(avail_buy) * u128::from(self.active_quote.rate_den))
-            / u128::from(self.active_quote.rate_num);
-        self.remaining_quote_sell
-            .min(u64::try_from(max_by_inv).unwrap_or(u64::MAX))
+        self.verify_quote(&self.active_quote).map_or(0, |v| self.capacity_under(&v, buy_asset))
     }
 
     fn quote(
@@ -2607,11 +2503,7 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
         let (q, commitments) = self.verified_quote(sell_asset, buy_asset, sell_amount)?;
-        let VerifiedOtcCommitments {
-            c_bus32,
-            commit48,
-            stmt_digest,
-        } = commitments;
+        let VerifiedOtcQuote { c_bus32, commit48, statement_digest: stmt_digest, .. } = commitments;
         if q.buy_out < min_buy_out {
             return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
         }
@@ -2638,7 +2530,7 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         ]);
         if self.executed_ids.contains(&execution_id) {
             return Err(DreggFiRouterError::TamperDetected(
-                "duplicate PqTlsnOtcAdapter execution_id rejected".into(),
+                "duplicate PqtlsnOtcVenue execution_id rejected".into(),
             ));
         }
 
@@ -2669,7 +2561,7 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
 
         Ok(ExternalVenueExecution {
             venue_id: q.venue_id,
-            venue_kind: ExternalVenueKind::PqTlsnOtc,
+            venue_kind: ExternalVenueKind::PqtlsnOtc,
             chain: q.chain,
             sell_asset: *sell_asset,
             buy_asset: *buy_asset,
@@ -2678,7 +2570,7 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
             settlement_digest: execution_id,
             bus_commit48: Some(commit48),
             solana_v1_tx_bytes: None,
-            evidence: VenueEvidence::AttestedPqTlsnOtc {
+            evidence: VenueEvidence::PqtlsnOtc {
                 execution_id,
                 statement_digest: stmt_digest,
                 commit48,
@@ -4408,7 +4300,7 @@ pub enum OnionBlindRouteKind {
     /// Gasless `ShieldedCoReceipt` swap / flash-fill intent submission.
     CoReceiptSwap = 2,
     /// Non-custodial `pqtlsn` Web2/Fiat HTTPS -> shielded `CoReceipt` settlement submission.
-    PqTlsnFiatCoReceipt = 3,
+    PqtlsnFiatCoReceipt = 3,
     /// Blinded 1-round `DRGWIBE1` Witness-KEM claim & `PrfDirectoryEntry` graduation submission.
     WibeClaim = 4,
 }
@@ -4418,7 +4310,7 @@ impl OnionBlindRouteKind {
         match v {
             1 => Some(Self::JoinSplit),
             2 => Some(Self::CoReceiptSwap),
-            3 => Some(Self::PqTlsnFiatCoReceipt),
+            3 => Some(Self::PqtlsnFiatCoReceipt),
             4 => Some(Self::WibeClaim),
             _ => None,
         }
@@ -4864,179 +4756,112 @@ impl OnionBlindRelayerIngress {
 
 // =================================================================================================
 // 8. Non-Custodial Private Fiat / Web2 HTTPS -> Shielded `CoReceipt` Settlement (`PqTlsnFact`)
+//
+// A payment is read from a `pqtlsn` receipt's response opened under the disclosed `SATS_0`
+// (`crate::pqtlsn_https`); that disclosure is temporary: the witnessed-call proof replaces it.
 // =================================================================================================
 
-/// Maker's pinned fiat / Web2 HTTPS payment confirmation specification bound into both
-/// `SemBusPredicateKind::PqTlsnFact::expected_template` and `PqTlsnWireStatement::context`.
+/// What a maker's escrow asks of the payer's bank confirmation: a `pqtlsn` receipt of one call to
+/// the bank whose request opens with `request_prefix` and whose JSON response names the payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PqTlsnFiatPaymentSpec {
-    /// Required JSON `"status"` value (e.g., `"COMPLETED"`).
+pub struct PqtlsnFiatPaymentSpec {
+    /// The attested request opens with these public bytes (for example `GET /v1/transfers/`).
+    pub request_prefix: String,
+    /// Required `"status"` (e.g. `"COMPLETED"`).
     pub expected_status: String,
-    /// Required JSON `"recipient_iban_hash"` value (hex hash of maker's bank IBAN).
+    /// Required `"reference"`: the payment reference the maker gave the payer for this escrow.
+    pub expected_reference: String,
+    /// Required `"recipient_iban_hash"` (hex hash of the maker's bank IBAN).
     pub expected_recipient_iban_hash: String,
-    /// Minimum required JSON `"amount_cents"` integer (e.g., `150_000` for `$1,500.00`).
+    /// Required `"currency"` (ISO 4217, e.g. `"USD"`).
+    pub expected_currency: String,
+    /// Least `"amount_cents"` (e.g. `150_000` for 1,500.00).
     pub min_amount_cents: u64,
-    /// Escrowed shielded `USDC` amount released atomically upon verified discharge.
+    /// Escrowed shielded `USDC` amount released upon a verified payment.
     pub escrow_usdc_amount: u64,
 }
 
-impl PqTlsnFiatPaymentSpec {
-    /// Canonical `32 B` template commitment pinned into `SemBusPredicateKind::PqTlsnFact::expected_template`.
-    pub fn template_digest(&self) -> [u8; 32] {
-        tshake32(&[
-            b"DREGGFI/PQTLSN-FIAT-TMPL/v1",
-            &(self.expected_status.len() as u32).to_le_bytes(),
-            self.expected_status.as_bytes(),
-            &(self.expected_recipient_iban_hash.len() as u32).to_le_bytes(),
-            self.expected_recipient_iban_hash.as_bytes(),
-            &self.min_amount_cents.to_le_bytes(),
-        ])
-    }
-
-    /// Canonical `32 B` escrow context commitment pinned into `PqTlsnWireStatement::context`.
-    pub fn context_digest(&self, order_id: &[u8; 32], usdc_asset: &[u8; 32]) -> [u8; 32] {
-        let tmpl = self.template_digest();
-        tshake32(&[
-            b"DREGGFI/PQTLSN-FIAT-CTX/v1",
-            order_id,
-            usdc_asset,
-            &self.escrow_usdc_amount.to_le_bytes(),
-            &tmpl,
-        ])
-    }
-}
-
-/// Verified structural JSON fields extracted from a redacted post-quantum TLS 1.3 payment
-/// confirmation response.
+/// A bank payment confirmation read from a verified `pqtlsn` receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedFiatPaymentJson {
+pub struct VerifiedFiatPayment {
     pub status: String,
+    pub reference: String,
     pub recipient_iban_hash: String,
+    pub currency: String,
     pub amount_cents: u64,
+    /// The session id and transcript id, which a settlement consumes once
+    /// ([`PqtlsnSessionReplayGuard`]).
+    pub sid: [u8; 32],
+    pub transcript_id: [u8; 32],
+    /// The signed statement and the seats' signatures, as a `PqTlsnFact` discharge carries them.
+    pub statement: Vec<u8>,
+    pub signatures: Vec<SeatSignature>,
 }
 
-/// Verify a post-quantum word-spine TLS 1.3 [`PqTlsnSessionExchangeReceipt`] against `policy` and
-/// `wire`, and check the three structural JSON payment confirmation claims (`status`,
-/// `recipient_iban_hash`, `amount_cents >= min_amount_cents`) over the redacted JSON body (where
-/// sender account number / balance strings remain hidden in zero knowledge).
-/// Supply the order ID and asset from the local escrow. Settlement must also
-/// check the discharge statement and consume session freshness exactly once.
-pub fn verify_redacted_fiat_payment_response(
-    policy: &PqTlsnSessionPolicy,
-    wire: &ExchangeWire,
-    receipt: &PqTlsnSessionExchangeReceipt,
-    spec: &PqTlsnFiatPaymentSpec,
-    order_id: &[u8; 32],
-    usdc_asset: &[u8; 32],
-    profile: BinZkProfile,
-) -> Result<VerifiedFiatPaymentJson, DreggFiRouterError> {
-    // Derive the expected context from the local escrow, independently of the
-    // notary-endorsed transcript checked by verify_pqtlsn_session_exchange below.
-    if receipt.attestation.transcript.context != spec.context_digest(order_id, usdc_asset) {
-        return Err(DreggFiRouterError::ZkTls("payment escrow context mismatch".into()));
+/// Check `receipt` under `seat_pins` as the payer's confirmation of the payment `spec` names:
+/// the statement names `expected_server_id` and a time in `[min_timestamp, max_timestamp]`, the
+/// request opens with `spec.request_prefix`, and the response's JSON `status`, `reference`,
+/// `recipient_iban_hash` and `currency` are the spec's and its `amount_cents` is at least
+/// `spec.min_amount_cents`. Settlement must also consume the session exactly once.
+pub fn verify_fiat_payment_receipt(
+    receipt: &[u8],
+    seat_pins: &[[u8; 32]],
+    expected_server_id: &[u8; 32],
+    min_timestamp: u64,
+    max_timestamp: u64,
+    spec: &PqtlsnFiatPaymentSpec,
+) -> Result<VerifiedFiatPayment, DreggFiRouterError> {
+    let zk = |e: ZkTlsError| DreggFiRouterError::ZkTls(format!("pqtlsn payment receipt: {e:?}"));
+    let call = NotarizedJsonCall::read(receipt, seat_pins, spec.request_prefix.as_bytes()).map_err(zk)?;
+    let st = &call.verified.statement;
+    if !ct_eq_32(&st.core.server_id, expected_server_id) {
+        return Err(DreggFiRouterError::ZkTls("pqtlsn server_id mismatch".into()));
     }
-
-    // Locate the HTTP/1.1 body inside `receipt.response_template` (excluding trailing TLS `0x17` record type).
-    let raw = &receipt.response_template;
-    let body_start = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .ok_or_else(|| DreggFiRouterError::ZkTls("HTTP response missing CRLFCRLF".into()))?;
-    let body_end = raw.len().saturating_sub(1);
-    if body_start >= body_end || raw[body_end] != 0x17 {
+    if st.core.time_unix < min_timestamp || st.core.time_unix > max_timestamp {
         return Err(DreggFiRouterError::ZkTls(
-            "malformed TLS 1.3 inner response record".into(),
+            "pqtlsn statement timestamp outside the escrow's window".into(),
         ));
     }
-    let body = &raw[body_start..body_end];
-    for range in &receipt.response_hidden_json_strings {
-        if range.start > range.end || range.start < body_start || range.end > body_end {
-            return Err(DreggFiRouterError::ZkTls(
-                "invalid hidden JSON string range".into(),
-            ));
+    let field = |key: &str, want: &str| -> Result<String, DreggFiRouterError> {
+        let got = call.json_str(key).map_err(zk)?;
+        if got != want {
+            return Err(DreggFiRouterError::ZkTls(format!("payment {key} '{got}' != expected '{want}'")));
         }
-    }
-
-    let status_path = [JsonPathSegment::Key(b"status")];
-    let claim = verify_pqtlsn_session_exchange(policy, wire, Some(&status_path), profile, receipt)
-        .map_err(|e| DreggFiRouterError::ZkTls(format!("verify_pqtlsn_session_exchange: {e:?}")))?;
-
-    let (status_bytes, status_kind) = claim
-        .value
-        .as_ref()
-        .ok_or_else(|| DreggFiRouterError::ZkTls("missing JSON status field".into()))?;
-    if *status_kind != JsonKind::String {
-        return Err(DreggFiRouterError::ZkTls("JSON status is not a string".into()));
-    }
-    let status_str = core::str::from_utf8(status_bytes)
-        .map_err(|_| DreggFiRouterError::ZkTls("non-UTF8 JSON status".into()))?;
-    if status_str != spec.expected_status {
-        return Err(DreggFiRouterError::ZkTls(format!(
-            "payment status '{status_str}' != expected '{}'",
-            spec.expected_status
-        )));
-    }
-
-    let mut hidden_mask = vec![false; body.len()];
-    for range in &receipt.response_hidden_json_strings {
-        hidden_mask[range.start - body_start..range.end - body_start].fill(true);
-    }
-
-    let iban_val = extract_json_path(
-        body,
-        &hidden_mask,
-        &[JsonPathSegment::Key(b"recipient_iban_hash")],
-    )
-    .map_err(|e| DreggFiRouterError::ZkTls(format!("extract recipient_iban_hash: {e:?}")))?;
-    if iban_val.kind != JsonKind::String {
-        return Err(DreggFiRouterError::ZkTls(
-            "JSON recipient_iban_hash is not a string".into(),
-        ));
-    }
-    let iban_str = core::str::from_utf8(&body[iban_val.span])
-        .map_err(|_| DreggFiRouterError::ZkTls("non-UTF8 recipient_iban_hash".into()))?;
-    if iban_str != spec.expected_recipient_iban_hash {
-        return Err(DreggFiRouterError::ZkTls(format!(
-            "recipient_iban_hash '{iban_str}' != expected '{}'",
-            spec.expected_recipient_iban_hash
-        )));
-    }
-
-    let cents_val = extract_json_path(body, &hidden_mask, &[JsonPathSegment::Key(b"amount_cents")])
-        .map_err(|e| DreggFiRouterError::ZkTls(format!("extract amount_cents: {e:?}")))?;
-    if cents_val.kind != JsonKind::Number {
-        return Err(DreggFiRouterError::ZkTls(
-            "JSON amount_cents is not a number".into(),
-        ));
-    }
-    let amount_cents = core::str::from_utf8(&body[cents_val.span])
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .ok_or_else(|| DreggFiRouterError::ZkTls("invalid u64 amount_cents".into()))?;
+        Ok(got.to_string())
+    };
+    let status = field("status", &spec.expected_status)?;
+    let reference = field("reference", &spec.expected_reference)?;
+    let recipient_iban_hash = field("recipient_iban_hash", &spec.expected_recipient_iban_hash)?;
+    let currency = field("currency", &spec.expected_currency)?;
+    let amount_cents = call.json_u64("amount_cents").map_err(zk)?;
     if amount_cents < spec.min_amount_cents {
         return Err(DreggFiRouterError::ZkTls(format!(
             "underpaid fiat payment: amount_cents {amount_cents} < required {}",
             spec.min_amount_cents
         )));
     }
-
-    Ok(VerifiedFiatPaymentJson {
-        status: status_str.to_string(),
-        recipient_iban_hash: iban_str.to_string(),
+    Ok(VerifiedFiatPayment {
+        status,
+        reference,
+        recipient_iban_hash,
+        currency,
         amount_cents,
+        sid: st.core.sid,
+        transcript_id: st.transcript_id,
+        statement: call.statement_bytes().to_vec(),
+        signatures: call.seat_signatures(),
     })
 }
 
 /// Replay-protection guard tracking consumed post-quantum TLS 1.3 sessions `(sid, transcript_id)`
 /// so one bank transfer confirmation can never discharge two separate `CoReceipt` escrows.
 #[derive(Clone, Debug, Default)]
-pub struct PqTlsnFiatSessionReplayGuard {
+pub struct PqtlsnSessionReplayGuard {
     consumed_sids: HashSet<[u8; 32]>,
     consumed_transcripts: HashSet<[u8; 32]>,
 }
 
-impl PqTlsnFiatSessionReplayGuard {
+impl PqtlsnSessionReplayGuard {
     pub fn new() -> Self {
         Self::default()
     }

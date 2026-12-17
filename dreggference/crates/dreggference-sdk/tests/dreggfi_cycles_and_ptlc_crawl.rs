@@ -89,8 +89,8 @@ fn setup_5_networks_with_depth(depth: usize) -> (BTreeMap<String, ChainShieldedP
     pools.insert(
         "pqtlsn-fiat".to_string(),
         ChainShieldedPool::new(
-            ChainDomain::OffchainPqTlsn {
-                committee_digest: [0x51; 32],
+            ChainDomain::OffchainPqtlsn {
+                seat_pins_digest: [0x51; 32],
                 server_id: [0x52; 32],
             },
             depth,
@@ -124,7 +124,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
     //    Pool 0: Solana(SOL)        <-> Base(ETH)
     //    Pool 1: Base(ETH)          <-> Arbitrum(ARB)
     //    Pool 2: Arbitrum(ARB)      <-> LayerlessSpine(DRG)
-    //    Pool 3: LayerlessSpine(DRG)<-> PqTlsnFiat(USD)
+    //    Pool 3: LayerlessSpine(DRG)<-> PqtlsnFiat(USD)
     let mut exchange_pools = Vec::new();
     for i in 0..4usize {
         let (_, vat_sk) = PqSecretKey::keygen_with_rng(params, &mut rng).unwrap();
@@ -144,7 +144,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
         exchange_pools.push(ex);
     }
 
-    // Verify 4-pool multi-hop path discovery from Solana(SOL) to PqTlsnFiat(USD)!
+    // Verify 4-pool multi-hop path discovery from Solana(SOL) to PqtlsnFiat(USD)!
     let preview_route = find_best_intersecting_pool_path(
         &exchange_pools,
         "solana",
@@ -162,9 +162,9 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
     //    Maker 0: Solana(SOL)         -> Base(ETH)
     //    Maker 1: Base(ETH)           -> Arbitrum(ARB)
     //    Maker 2: Arbitrum(ARB)       -> LayerlessSpine(DRG)
-    //    Maker 3: LayerlessSpine(DRG) -> PqTlsnFiat(USD)
-    //    Maker 4: PqTlsnFiat(USD)     -> Solana(SOL)
-    //    PLUS Maker 5 (acyclic residual): Solana(SOL) -> PqTlsnFiat(USD) routed via the 4
+    //    Maker 3: LayerlessSpine(DRG) -> PqtlsnFiat(USD)
+    //    Maker 4: PqtlsnFiat(USD)     -> Solana(SOL)
+    //    PLUS Maker 5 (acyclic residual): Solana(SOL) -> PqtlsnFiat(USD) routed via the 4
     //    intersecting exchange pools using a 5-hop constant-norm Ring71 PTLC crawl!
     let mut wallets = Vec::new();
     let mut intents = Vec::new();
@@ -211,7 +211,7 @@ fn five_network_conservation_ring_and_four_pool_multihop_ptlc_crawl_zero_wrapped
         wallets.push(w);
     }
 
-    // Maker 5: acyclic intent from Solana(SOL) -> PqTlsnFiat(USD), guaranteed to trigger the
+    // Maker 5: acyclic intent from Solana(SOL) -> PqtlsnFiat(USD), guaranteed to trigger the
     // 4-intersecting-pool multi-hop Ring71 PTLC fallback crawl!
     let w_crawl = DreggFiClientWallet::from_webauthn_prf([0x99; 32], None).unwrap();
     let crawl_sell = 12_000u64;

@@ -13,7 +13,7 @@ use dreggference_sdk::dreggfi_router::{
     DreggFiClientWallet, DreggFiPrivacyPlanner, DreggFiRouterError, ExternalLiquidityVenue,
     ExternalVenueExecution, ExternalVenueKind, ExternalVenueQuote, GaslessInterchainRelayer,
     InterchainCoWNetter, InterchainDreggFiCoordinator, MultichainLedgerSnapshot,
-    PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter, SimulatedEvmVaultVenue, SimulatedSolanaAmmVenue,
+    PqtlsnOtcQuote, PqtlsnOtcTerms, PqtlsnOtcVenue, SimulatedEvmVaultVenue, SimulatedSolanaAmmVenue,
     VenueEvidence,
 };
 use dreggference_wire::coreceipt_flash::{
@@ -24,103 +24,63 @@ use dreggference_wire::pool5::{DrgPool5Note, Pool5Error};
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
 use panzk_passkey_wasm::pool5::WasmPool5Vault;
-use panzk_zktls::pqtlsn_bridge::{
-    JortsEv80SigningKey, PqGroupPolicy, PqSeatPin, PqSeatScheme, PqTlsnCommittee,
-    PqTlsnSeatEndorsement, PqTlsnWireRelease, PqTlsnWireStatement, GROUP_MLKEM1024,
-    GROUP_SECP256R1, GROUP_X25519, PQTLSN_ENGINE_AUTHENTICATED,
-};
+use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
+use panzk_zktls::pqtlsn_receipt::{seat_key_digest, seat_key_pair, verify_receipt};
 use panzk_zkvm::dark_batch::{DarkBatchError, DarkSettlementTerms};
 use solana_address::Address;
 
-fn build_pqtlsn_otc_fixture(
-    sell_asset: [u8; 32],
-    buy_asset: [u8; 32],
-    rate_num: u64,
-    rate_den: u64,
-    max_sell_amount: u64,
-    buy_inventory: u64,
-) -> (PqTlsnOtcAdapter, Vec<JortsEv80SigningKey>) {
-    let height: u8 = 4; // 16 leaves, fast keygen/sign/verify in < 2 ms
-    let mut signers = Vec::new();
-    let mut pins = Vec::new();
-    for i in 0..3u8 {
-        let sk_seed = draw_os_bytes::<32>().unwrap();
-        let pk_seed = draw_os_bytes::<20>().unwrap();
-        let signer = JortsEv80SigningKey::generate(sk_seed, pk_seed, usize::from(height));
-        let pk = signer.public_key();
-        pins.push(PqSeatPin::from_public_key(PqSeatScheme::JortsEv80 { height }, &pk).unwrap());
-        signers.push(signer);
-        let _ = i;
-    }
-    let committee = PqTlsnCommittee::new(2, pins).unwrap();
-    let server_id = [0x51u8; 32];
-    let template_id = [0x52u8; 32];
-    let context = PqTlsnAttestedOtcQuote::quote_context_digest(
-        &sell_asset,
-        &buy_asset,
-        rate_num,
-        rate_den,
-        max_sell_amount,
-    );
-    let wire_statement = PqTlsnWireStatement {
-        sid: draw_os_bytes::<32>().unwrap(),
-        context,
-        time_unix: 1_797_000_000,
-        group: GROUP_MLKEM1024,
-        suite: 0x1303, // TLS_CHACHA20_POLY1305_SHA256
-        server_id,
-        template: template_id,
-        req_commit: [0xA1; 32],
-        sats_commit: [0xA2; 32],
-        seat_keys: [0xA3; 32],
-        share_root: [0xA4; 32],
-        engine: PQTLSN_ENGINE_AUTHENTICATED,
-        binding: 2,
-        split: 1,
-        seats: 3,
-        threshold: 2,
-        transcript_id: [0xA5; 32],
-        release: PqTlsnWireRelease::Relayed {
-            resp_commit: [0xA6; 32],
-        },
-    };
-    let digest = wire_statement.digest();
-    let mut endorsements = Vec::new();
-    for seat in [0usize, 2usize] {
-        let salt = draw_os_bytes::<20>().unwrap();
-        let sig = signers[seat].sign(0, &digest, &salt).unwrap();
-        endorsements.push(PqTlsnSeatEndorsement {
-            seat,
-            scheme: PqSeatScheme::JortsEv80 { height },
-            public_key: signers[seat].public_key().to_vec(),
-            signature: sig,
-        });
-    }
-    let quote = PqTlsnAttestedOtcQuote {
-        wire_statement,
-        endorsements,
+/// The `otc-quote` fixture: a `pqtlsn-receipt/6` of `GET /v1/quote?pair=SOL-USDC&side=sell` on
+/// `otc.test` (three seats, threshold two) answering
+/// `{"pair":"SOL-USDC","side":"sell","rate_num":150500000,"rate_den":1000000,"max_sell":50000000,...}`.
+const OTC_RECEIPT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pqtlsn"
+));
+const OTC_PINS_HEX: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pins.hex"
+));
+
+fn otc_pins() -> Vec<[u8; 32]> {
+    OTC_PINS_HEX
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let b: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16).unwrap()).collect();
+            b.try_into().unwrap()
+        })
+        .collect()
+}
+
+fn otc_terms(sell_asset: [u8; 32], buy_asset: [u8; 32]) -> PqtlsnOtcTerms {
+    PqtlsnOtcTerms {
+        request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
+        pair: "SOL-USDC".to_string(),
         sell_asset,
         buy_asset,
-        rate_num,
-        rate_den,
-        max_sell_amount,
-        bus_salt: draw_os_bytes::<32>().unwrap(),
-    };
+    }
+}
+
+/// A venue quoting the `otc-quote` fixture (150.5 buy units per sell unit, up to 50,000,000 sell
+/// units) for `sell_asset -> buy_asset`, holding `buy_inventory` of the buy asset.
+fn build_pqtlsn_otc_fixture(sell_asset: [u8; 32], buy_asset: [u8; 32], buy_inventory: u64) -> PqtlsnOtcVenue {
+    let pins = otc_pins();
+    let v = verify_receipt(OTC_RECEIPT, &pins).expect("the otc-quote fixture verifies");
+    let at = v.statement.core.time_unix;
     let mut inv = BTreeMap::new();
     inv.insert(buy_asset, buy_inventory);
-    let adapter = PqTlsnOtcAdapter::new(
+    PqtlsnOtcVenue::new(
         "pqtlsn-otc-sol-usdc",
-        committee,
-        PqGroupPolicy::RequirePostQuantum,
-        server_id,
-        template_id,
-        1_796_999_000,
-        1_797_001_000,
-        quote,
+        pins,
+        v.statement.core.server_id,
+        at - 1_000,
+        at + 1_000,
+        otc_terms(sell_asset, buy_asset),
+        PqtlsnOtcQuote { receipt: OTC_RECEIPT.to_vec(), bus_salt: draw_os_bytes::<32>().unwrap() },
         inv,
     )
-    .unwrap();
-    (adapter, signers)
+    .unwrap()
 }
 
 #[test]
@@ -278,14 +238,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
         15,
     )
     .unwrap();
-    let (mut pqtlsn_otc, _signers) = build_pqtlsn_otc_fixture(
-        asset_x,
-        asset_y,
-        150_500_000, // 150.5 USDC per SOL
-        1_000_000,
-        50_000_000,
-        20_000_000_000,
-    );
+    let mut pqtlsn_otc = build_pqtlsn_otc_fixture(asset_x, asset_y, 20_000_000_000); // 150.5 USDC per SOL
 
     // Capture exact multichain ledger snapshot BEFORE order acceptance/relayer fees (`#21`).
     let before_snap = MultichainLedgerSnapshot::capture_with_actors(
@@ -404,7 +357,7 @@ fn e2e_faceid_prf_gasless_cow60_residual40_fmd_sync_and_conservation() {
                 "Solana flash-fill tx {tx_bytes} B exceeds 4,096 B"
             );
         }
-        if exec.venue_kind == ExternalVenueKind::PqTlsnOtc {
+        if exec.venue_kind == ExternalVenueKind::PqtlsnOtc {
             assert!(exec.bus_commit48.is_some());
         }
     }
@@ -598,7 +551,7 @@ fn anti_correlation_odd_amount_bucket_splitter_and_zero_1to1_fingerprinting() {
             &[
                 (0, ExternalVenueKind::SolanaAmm, 50_000_000_000),
                 (1, ExternalVenueKind::EvmAmm, 50_000_000_000),
-                (2, ExternalVenueKind::PqTlsnOtc, 50_000_000_000),
+                (2, ExternalVenueKind::PqtlsnOtc, 50_000_000_000),
             ],
         )
         .unwrap();
@@ -633,7 +586,7 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         GaslessInterchainRelayer::new(relayer_pubkey, SolanaSecurityTier::Everyday80).unwrap();
     relayer.set_min_fee(asset_x, 100);
 
-    // Scope parity check: SDK `LayerlessSpine` & `OffchainPqTlsn` scopes MUST match wire bit-for-bit.
+    // Scope parity check: SDK `LayerlessSpine` & `OffchainPqtlsn` scopes MUST match wire bit-for-bit.
     let spine_id = [0x31u8; 32];
     let genesis_tip = [0x32u8; 32];
     assert_eq!(
@@ -644,15 +597,15 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         .pool_scope(),
         layerless_spine_scope(&spine_id, &genesis_tip)
     );
-    let comm_dig = [0x33u8; 32];
+    let pins_dig = [0x33u8; 32];
     let srv_id = [0x34u8; 32];
     assert_eq!(
-        ChainDomain::OffchainPqTlsn {
-            committee_digest: comm_dig,
+        ChainDomain::OffchainPqtlsn {
+            seat_pins_digest: pins_dig,
             server_id: srv_id,
         }
         .pool_scope(),
-        pqtlsn_rail_scope(&comm_dig, &srv_id)
+        pqtlsn_rail_scope(&pins_dig, &srv_id)
     );
 
     let dep = DrgPool5Note::standard(asset_x, 10_000, alice.owner_root(), draw_os_bytes::<24>().unwrap());
@@ -796,34 +749,35 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
         Err(DreggFiRouterError::DarkBatch(DarkBatchError::FlowMismatch))
     ));
 
-    // 7. pqtlsn OTC classical TLS downgrade, insufficient quorum, duplicate seat, bad sig, splice!
-    let (otc, _) = build_pqtlsn_otc_fixture(asset_x, asset_y, 200, 1, 10_000, 2_000_000);
-    assert!(otc.verify_quote_attestation(&otc.active_quote).is_ok());
+    // 7. pqtlsn OTC: the fixture's quote verifies; a quote for another pair or request line,
+    //    under other seats, outside the freshness window, keeping one seat's signature, or with an
+    //    altered response record is refused.
+    let otc = build_pqtlsn_otc_fixture(asset_x, asset_y, 2_000_000);
+    let quote = otc.verify_quote(&otc.active_quote).unwrap();
+    assert_eq!((quote.rate_num, quote.rate_den, quote.max_sell_amount), (150_500_000, 1_000_000, 50_000_000));
 
-    for classical_group in [GROUP_SECP256R1, GROUP_X25519] {
-        let mut downgraded = otc.active_quote.clone();
-        downgraded.wire_statement.group = classical_group;
-        assert!(otc.verify_quote_attestation(&downgraded).is_err());
+    let mut other_pair = otc.clone();
+    other_pair.terms.pair = "ETH-USDC".into();
+    assert!(other_pair.verify_quote(&other_pair.active_quote).is_err());
+    let mut other_request = otc.clone();
+    other_request.terms.request_prefix = "GET /v1/quote?pair=ETH-USDC".into();
+    assert!(other_request.verify_quote(&other_request.active_quote).is_err());
+    let mut other_seats = otc.clone();
+    other_seats.seat_pins = (0..3u8).map(|i| seat_key_digest(&seat_key_pair(&[0x21 * (i + 1); 32]).0)).collect();
+    assert!(other_seats.verify_quote(&other_seats.active_quote).is_err());
+    let mut late = otc.clone();
+    late.max_timestamp = late.min_timestamp;
+    assert!(late.verify_quote(&late.active_quote).is_err());
+
+    let original = Receipt::from_bytes(OTC_RECEIPT).unwrap();
+    let mut one_seat = original.clone();
+    one_seat.signatures.truncate(1);
+    let mut altered = original.clone();
+    altered.response_records[0][10] ^= 1;
+    for receipt in [one_seat.to_bytes(), altered.to_bytes()] {
+        let q = PqtlsnOtcQuote { receipt, bus_salt: otc.active_quote.bus_salt };
+        assert!(otc.verify_quote(&q).is_err());
     }
-    let mut sub_quorum = otc.active_quote.clone();
-    sub_quorum.endorsements.pop();
-    assert!(otc.verify_quote_attestation(&sub_quorum).is_err());
-
-    let mut dup_seat = otc.active_quote.clone();
-    dup_seat.endorsements[1] = dup_seat.endorsements[0].clone();
-    assert!(otc.verify_quote_attestation(&dup_seat).is_err());
-
-    let mut bad_sig = otc.active_quote.clone();
-    bad_sig.endorsements[0].signature[12] ^= 0x80;
-    assert!(otc.verify_quote_attestation(&bad_sig).is_err());
-
-    let mut spliced_rate = otc.active_quote.clone();
-    spliced_rate.rate_num += 1;
-    assert!(otc.verify_quote_attestation(&spliced_rate).is_err());
-
-    let mut stale_quote = otc.active_quote.clone();
-    stale_quote.wire_statement.time_unix = otc.max_timestamp + 1;
-    assert!(otc.verify_quote_attestation(&stale_quote).is_err());
 
     // 8. DRGDISC2 ciphertext & MAC tamper rejection!
     let valid_memo = seal_dreggfi_discovery_memo(
@@ -843,7 +797,7 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     assert!(scan_bad.discovered_notes.is_empty());
     assert_eq!(scan_bad.false_positive_hints, 1);
 
-    // 9. PqTlsnOtcAdapter unique execution receipts (`#15`): distinct nullifiers yield distinct
+    // 9. PqtlsnOtcVenue unique execution receipts (`#15`): distinct nullifiers yield distinct
     //    execution_ids, and replaying the exact same `(order, nullifier, proceeds_cm, rem_cm, slot)` fails!
     let dummy_terms = ShieldedCoReceiptTerms {
         sell_mint: asset_x,

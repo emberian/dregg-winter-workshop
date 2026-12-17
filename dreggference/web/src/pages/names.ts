@@ -78,7 +78,7 @@ function refusal(r: LabReply): [string, string] {
   if (/holds \d+ registrations/.test(error)) return [`the lab directory is full (${CAP_SLOTS} names)`, "Start a fresh directory below the slots to continue."];
   if (/NameAlreadyRegistered/.test(error)) return ["already registered", "Its key falls in no gap of the directory, so a second claim has nowhere to go. " + error];
   if (/FeeNullifierAlreadySpent/.test(error)) return ["fee nullifier already spent", error];
-  if (/requires a VerifiedWebAttestation/.test(error)) return ["no web attestation", "A domain is claimed only with an attestation, and the lab runs no TLS session. Sign with the lab notary to use its own committee."];
+  if (/requires a VerifiedWebAttestation/.test(error)) return ["no web attestation", "A domain is claimed only with a pqtlsn receipt of its /.well-known/dregg.json page (pqtlsn_receipt_b64, seat_pins_hex, pk_prf_hex, owner_cap_commit_hex), and the lab runs no TLS session."];
   if (inner) return [inner[2]!, `${error.split(":")[0]} · HTTP ${r.status}`];
   return [error || "HTTP " + r.status, ""];
 }
@@ -155,11 +155,8 @@ export function mountNames(root: HTMLElement, path: string): () => void {
   const secretInput = h("input", { type: "password", placeholder: "64 hex characters · blank: the lab makes one when you claim",
     spellcheck: "false", autocomplete: "off", "aria-label": "Secret" });
   const ownerInput = h("input", { placeholder: "64 hex characters · blank: the lab's owner root", spellcheck: "false", autocomplete: "off", "aria-label": "Owner root" });
-  const notary = h("input", { type: "checkbox", checked: true, "aria-label": "Sign with the lab notary" });
   const secretField = h("label", { class: "bn-field" }, h("span", {}, "Secret"), secretInput);
   const ownerField = h("label", { class: "bn-field" }, h("span", {}, "Owner root"), ownerInput);
-  const notaryField = h("label", { class: "nm-check" }, notary,
-    h("span", {}, "Sign with the lab notary: a 2-of-3 ML-DSA-87 committee of the lab's own over a fixed transcript. No TLS session runs."));
   const form = h("form", { class: "nm-ask" }, nameInput, claimKey, lookKey);
   const reach = h("section", { class: "bn-panel nm-reach", "aria-label": "Claim or look up a name" },
     h("header", {}, h("h2", {}, "Claim a name, or look one up"), badge("local")),
@@ -167,7 +164,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       form,
       h("div", { class: "nm-modes" }, h("span", { class: "bn-label" }, "Who can find it"),
         h("div", { class: "nm-seg", role: "radiogroup", "aria-label": "Who can find it" }, ...modeButtons)),
-      modeWho, secretField, ownerField, notaryField));
+      modeWho, secretField, ownerField));
 
   // What the last turn showed the directory.
   const learned = h("div", { class: "bn-body nm-learned-body" },
@@ -224,7 +221,6 @@ export function mountNames(root: HTMLElement, path: string): () => void {
     modeWho.textContent = modeText[m].who;
     secretField.hidden = m !== "scoped_secret";
     ownerField.hidden = m !== "scoped_public";
-    notaryField.hidden = m !== "web_attested";
     nameInput.placeholder = m === "web_attested" ? "a domain, like example.org" : "a name, like alice-lab";
   }
 
@@ -339,7 +335,6 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       else if (verb === "lookup") return "A secret-holders name is found only with its secret, and none is entered or held here for this name.";
     }
     if (mode === "scoped_public" && owner) b.owner_root_hex = owner;
-    if (verb === "claim" && mode === "web_attested") b.lab_notary = notary.checked;
     if (verb === "claim" && mode === "global_handle") b.include_artifacts = true;
     return b;
   }
@@ -389,7 +384,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       name, mode: m, slot, key: key0, scope: str(d.directory_scope_hex), epoch: num(d.epoch) ?? 0, at: Date.now(),
       owner: str(d.owner_auth_root_hex), secret, ownerRoot: str(d.owner_root_hex),
       proof: num(d.proof_bytes) ? `${str(d.proof_backend) ?? "proof"} · ${bytes(d.proof_bytes)}` : undefined,
-      attestation: att ? `${str(att.committee) ?? "committee"} · seats ${Array.isArray(att.endorsing_seats) ? att.endorsing_seats.join(", ") : "—"} · ${bytes(att.signature_bytes)} of signatures` : undefined,
+      attestation: att ? `pqtlsn receipt · statement ${short(str(att.statement_digest_hex) ?? "", 8, 6)}` : undefined,
     };
     held = [entry, ...held.filter(n => !(n.name === name && n.mode === m && n.scope === entry.scope))];
     saveHeld(held);
@@ -409,7 +404,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       } catch (error) { checks.push([false, "The public words could not be read: " + (error instanceof Error ? error.message : String(error))]); }
     }
     const what = m === "global_handle" ? `zero-knowledge proof ${bytes(d.proof_bytes)} · proved ${ms(d.prove_ms)} · verified ${ms(d.verify_ms)}`
-      : m === "web_attested" ? `lab notary quorum verified in ${ms(att?.verify_ms)}` : "authenticated insertion, no proof in this mode";
+      : m === "web_attested" ? `pqtlsn receipt verified in ${ms(d.verify_ms)}` : "authenticated insertion, no proof in this mode";
     log.add({ kind: "ok", title: `Claimed ${name} · slot ${slot}`, tag: ms(r.ms),
       detail: [modeText[m].label + " · key ", h("code", {}, short(key0, 8, 6)), ` · epoch ${String(d.epoch)} · ${what}`] });
 
@@ -418,7 +413,7 @@ export function mountNames(root: HTMLElement, path: string): () => void {
       ? `A record sealed to one reader's ML-KEM-1024 key (a ${bytes(d.reader_kem_ct_bytes)} encapsulation beside it), padded to 2,048 bytes before sealing.`
       : "A sealed record, padded to 2,048 bytes before sealing, so every record has the same width."));
     if (m === "global_handle") saw.push(h("li", {}, `A ${bytes(d.proof_bytes)} zero-knowledge proof that the key hashes a valid name and that the claimant holds the owner's spending secret, and a fee nullifier that cannot be spent twice.`));
-    else if (m === "web_attested") saw.push(h("li", {}, "The domain itself: the attestation's transcript names it. Plus the committee's signatures (" + (att ? bytes(att.signature_bytes) : "—") + ")."));
+    else if (m === "web_attested") saw.push(h("li", {}, "The domain itself: the pqtlsn statement's server names it, and its seats signed the statement."));
     else saw.push(h("li", {}, "A fee nullifier, so the same fee cannot claim twice. Scoped names are first come: no proof is asked."));
     const hidden: Node[] = [];
     if (m !== "web_attested") hidden.push(h("li", {}, "The name. ", m === "global_handle"

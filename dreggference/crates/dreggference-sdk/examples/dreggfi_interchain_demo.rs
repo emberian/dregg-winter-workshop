@@ -12,17 +12,24 @@ use dreggference_sdk::dreggfi_router::{
     generate_foreign_decoy_envelope, os_xof_rng, ChainDomain, ChainShieldedPool,
     DenominationPolicy, DreggFiClientWallet, ExternalLiquidityVenue,
     GaslessInterchainRelayer, InterchainCoWNetter, InterchainDreggFiCoordinator,
-    MultichainLedgerSnapshot, PqTlsnAttestedOtcQuote, PqTlsnOtcAdapter,
+    MultichainLedgerSnapshot, PqtlsnOtcQuote, PqtlsnOtcTerms, PqtlsnOtcVenue,
     SimulatedEvmVaultVenue, SimulatedSolanaAmmVenue,
 };
 use dreggference_wire::coreceipt_flash::ShieldedCoReceiptTerms;
 use dreggference_wire::pool5::DrgPool5Note;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
-use panzk_zktls::pqtlsn_bridge::{
-    JortsEv80SigningKey, PqGroupPolicy, PqSeatPin, PqSeatScheme, PqTlsnCommittee,
-    PqTlsnSeatEndorsement, PqTlsnWireRelease, PqTlsnWireStatement, GROUP_MLKEM1024,
-    PQTLSN_ENGINE_AUTHENTICATED,
-};
+use panzk_zktls::pqtlsn_receipt::verify_receipt;
+
+/// A `pqtlsn` receipt of an OTC desk's quote call (`GET /v1/quote?pair=SOL-USDC&side=sell` on
+/// `otc.test`, three seats, threshold two), and its seats' pins.
+const OTC_RECEIPT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pqtlsn"
+));
+const OTC_PINS_HEX: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pins.hex"
+));
 use panzk_zkvm::dark_batch::DarkSettlementTerms;
 use solana_address::Address;
 
@@ -199,81 +206,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(|e| format!("{e:?}"))?;
 
-    let height: u8 = 4;
-    let mut signers = Vec::new();
-    let mut pins = Vec::new();
-    for _ in 0..3 {
-        let sk_seed = draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?;
-        let pk_seed = draw_os_bytes::<20>().map_err(|e| format!("{e:?}"))?;
-        let s = JortsEv80SigningKey::generate(sk_seed, pk_seed, usize::from(height));
-        pins.push(
-            PqSeatPin::from_public_key(PqSeatScheme::JortsEv80 { height }, &s.public_key())
-                .map_err(|e| format!("{e:?}"))?,
-        );
-        signers.push(s);
-    }
-    let committee = PqTlsnCommittee::new(2, pins).map_err(|e| format!("{e:?}"))?;
-    let server_id = [0x51; 32];
-    let template_id = [0x52; 32];
-    let ctx = PqTlsnAttestedOtcQuote::quote_context_digest(
-        &asset_x,
-        &asset_y,
-        150_500_000,
-        1_000_000,
-        50_000_000,
-    );
-    let wire_statement = PqTlsnWireStatement {
-        sid: draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?,
-        context: ctx,
-        time_unix: 1_797_000_000,
-        group: GROUP_MLKEM1024,
-        suite: 0x1303,
-        server_id,
-        template: template_id,
-        req_commit: [0xA1; 32],
-        sats_commit: [0xA2; 32],
-        seat_keys: [0xA3; 32],
-        share_root: [0xA4; 32],
-        engine: PQTLSN_ENGINE_AUTHENTICATED,
-        binding: 2,
-        split: 1,
-        seats: 3,
-        threshold: 2,
-        transcript_id: [0xA5; 32],
-        release: PqTlsnWireRelease::Relayed {
-            resp_commit: [0xA6; 32],
-        },
-    };
-    let digest = wire_statement.digest();
-    let mut endorsements = Vec::new();
-    for seat in [0usize, 1usize] {
-        let salt = draw_os_bytes::<20>().map_err(|e| format!("{e:?}"))?;
-        let sig = signers[seat].sign(0, &digest, &salt).unwrap();
-        endorsements.push(PqTlsnSeatEndorsement {
-            seat,
-            scheme: PqSeatScheme::JortsEv80 { height },
-            public_key: signers[seat].public_key().to_vec(),
-            signature: sig,
-        });
-    }
+    let pins = OTC_PINS_HEX
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            (0..32)
+                .map(|i| u8::from_str_radix(&l[2 * i..2 * i + 2], 16))
+                .collect::<Result<Vec<u8>, _>>()
+                .map(|b| <[u8; 32]>::try_from(b).expect("32 bytes"))
+        })
+        .collect::<Result<Vec<[u8; 32]>, _>>()?;
+    let notarized = verify_receipt(OTC_RECEIPT, &pins).map_err(|e| format!("{e:?}"))?;
+    let at = notarized.statement.core.time_unix;
     let mut otc_inv = BTreeMap::new();
     otc_inv.insert(asset_y, 20_000_000_000);
-    let mut pqtlsn_otc = PqTlsnOtcAdapter::new(
+    let mut pqtlsn_otc = PqtlsnOtcVenue::new(
         "pqtlsn-otc-sol-usdc",
-        committee,
-        PqGroupPolicy::RequirePostQuantum,
-        server_id,
-        template_id,
-        1_796_999_000,
-        1_797_001_000,
-        PqTlsnAttestedOtcQuote {
-            wire_statement,
-            endorsements,
+        pins,
+        notarized.statement.core.server_id,
+        at - 1_000,
+        at + 1_000,
+        PqtlsnOtcTerms {
+            request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
+            pair: "SOL-USDC".to_string(),
             sell_asset: asset_x,
             buy_asset: asset_y,
-            rate_num: 150_500_000,
-            rate_den: 1_000_000,
-            max_sell_amount: 50_000_000,
+        },
+        PqtlsnOtcQuote {
+            receipt: OTC_RECEIPT.to_vec(),
             bus_salt: draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?,
         },
         otc_inv,

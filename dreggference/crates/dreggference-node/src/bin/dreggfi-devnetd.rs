@@ -2,7 +2,7 @@
 //! Live Solana Devnet daemon (`dreggfi-devnetd`) for the post-quantum `DreggFi` stack:
 //! - Strictly targets Solana Devnet (pinning exact Devnet genesis hash, refusing Mainnet/Testnet/localnet).
 //! - Serves loopback-default (`127.0.0.1:47920`) CORS-scoped JSON routes (`API.md` + blind onion ingress +
-//!   `DRGWIBE1` -> `ObliviousDirectory` + `DRGRABE1` + `PqTlsnFiatCoReceipt`):
+//!   `DRGWIBE1` -> `ObliviousDirectory` + `DRGRABE1` + `PqtlsnFiatCoReceipt`):
 //!   `GET /health`, `GET /v1/status`, `GET /v1/sync?after=&limit=`, `POST /v1/devnet/faucet`,
 //!   `POST /v1/intent/swap`, `POST /v1/relay/joinsplit`, `GET /v1/inference/status`,
 //!   `POST /v1/wibe/deposit`, `POST /v1/wibe/claim`,
@@ -86,7 +86,7 @@ use dreggference_sdk::coreceipt_flash::{
 };
 use dreggference_sdk::dreggfi_router::{
     pad_onion_reply_plaintext, OnionBlindRelayerIngress,
-    OnionBlindRouteKind, PqTlsnFiatPaymentSpec, PqTlsnFiatSessionReplayGuard,
+    verify_fiat_payment_receipt, OnionBlindRouteKind, PqtlsnFiatPaymentSpec, PqtlsnSessionReplayGuard,
     ONION_MAX_REPLY_PAYLOAD_LEN, ONION_SURB_BYTES_1MAC,
 };
 use dreggference_sdk::oblivious_naming::{NamingRecord, ObliviousDirectory};
@@ -151,11 +151,7 @@ use panzk_passkey_wasm::pool5::{
     pool5_spend_vk, seal_pool5_discovery_memo_scoped, Pool5DepthMode,
     Pool5WalletDescriptor, WasmPool5Vault,
 };
-use panzk_zktls::pqtlsn_bridge::{
-    jorts_ev80_verify, pq_seat_key_hash, pqtlsn_seat_keys_digest, JortsEv80SigningKey, PqGroupPolicy,
-    PqSeatPin, PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnWireStatement,
-    JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT,
-};
+use panzk_zktls::pqtlsn_receipt::{pqtlsn_wire, seat_key_digest, seat_key_pair, seat_pins_digest};
 use panzk_zkvm::co_receipt::pqtlsn_statement_commit48;
 use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode, Pool5PoiWitness};
 use rand_core::{OsRng, RngCore};
@@ -256,136 +252,80 @@ struct DevnetConfig {
     usdc: AssetConfig,
     dregg: AssetConfig,
     amm: AmmPoolConfig,
-    /// The `pqtlsn` notary committee whose endorsements settle fiat escrows. Absent: the daemon
-    /// pins a `(2, 3)` devnet committee from `pqtlsn_notary_seat_{0,1,2}.key`
-    /// ([`PinnedPqTlsnCommittee::load`]).
+    /// The `pqtlsn` notary seats whose signatures settle fiat escrows: SHA3-256 of each seat's
+    /// ML-DSA-87 verification key, hex, in seat order. Absent: the daemon pins
+    /// [`DEVNET_NOTARY_SEATS`] devnet seats whose ML-DSA-87 seeds are the `0600` keyfiles
+    /// `pqtlsn_notary_seat_{i}.key` ([`PinnedPqtlsnSeats::load`]).
     #[serde(default)]
-    pqtlsn_committee: Option<PqTlsnCommitteeConfig>,
+    pqtlsn_seat_pins_hex: Option<Vec<String>>,
 }
 
-/// One pinned `pqtlsn` notary seat in `config.json`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PqTlsnSeatConfig {
-    /// `mldsa87`, `mldsa44` or `jorts_ev80`.
-    scheme: String,
-    /// Jorts tree height (`jorts_ev80` only).
-    #[serde(default)]
-    height: Option<u8>,
-    public_key_b64: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PqTlsnCommitteeConfig {
-    threshold: usize,
-    seats: Vec<PqTlsnSeatConfig>,
-}
-
-/// Seats and threshold of the devnet committee pinned when `config.json` names none.
+/// Seats of the devnet notary pinned when `config.json` names none.
 const DEVNET_NOTARY_SEATS: usize = 3;
-const DEVNET_NOTARY_THRESHOLD: usize = 2;
-/// `2^8` one-time Jorts leaves per devnet seat.
-const DEVNET_NOTARY_JORTS_HEIGHT: usize = 8;
 
-fn parse_seat_scheme(scheme: &str, height: Option<u64>) -> Result<PqSeatScheme, String> {
-    match scheme {
-        "mldsa87" => Ok(PqSeatScheme::MlDsa87),
-        "mldsa44" => Ok(PqSeatScheme::MlDsa44),
-        "jorts_ev80" => Ok(PqSeatScheme::JortsEv80 {
-            height: u8::try_from(height.unwrap_or(4)).map_err(|_| "jorts_ev80 height out of range")?,
-        }),
-        other => Err(format!("unsupported pqtlsn seat scheme '{other}'")),
-    }
-}
-
-/// The devnet notary signing key of one seat: Jorts Everyday80 from its persisted `0600` seed,
-/// with the public seed derived from it, so the seat's public key is a pure function of the file.
-fn devnet_notary_signing_key(seed: &[u8; 32]) -> JortsEv80SigningKey {
-    let pk_seed_full = keccak256_parts(&[b"DRGPQTLSN/DEVNET-NOTARY/PK-SEED/v1", seed]);
-    // A Jorts public key is `pk_seed || root`, two halves of `JORTS_EV80_PK_LEN`.
-    let mut pk_seed = [0u8; JORTS_EV80_PK_LEN / 2];
-    pk_seed.copy_from_slice(&pk_seed_full[..JORTS_EV80_PK_LEN / 2]);
-    JortsEv80SigningKey::generate(*seed, pk_seed, DEVNET_NOTARY_JORTS_HEIGHT)
-}
-
-/// The daemon's pinned `pqtlsn` notary committee. Fiat escrow settlement accepts endorsements
-/// only from these seats; callers never supply committee keys.
+/// The daemon's pinned `pqtlsn` notary seats. Fiat escrow settlement accepts signatures only
+/// from these seats, at least the statement's threshold of them (pqtlsn's statement decoder
+/// requires `2t > n`); callers never supply seat keys.
 #[derive(Clone)]
-struct PinnedPqTlsnCommittee {
-    committee: PqTlsnCommittee,
-    seat_public_keys: Vec<Vec<u8>>,
-    /// `pqtlsn_seat_keys_digest` of the seat keys, which a statement's `seat_keys` must equal.
-    seat_keys_digest: [u8; 32],
+struct PinnedPqtlsnSeats {
+    /// SHA3-256 of each seat's ML-DSA-87 key, seat by seat ([`seat_key_digest`]).
+    seat_pins: Vec<[u8; 32]>,
+    /// [`seat_pins_digest`] of the pins, which a statement's `seat_keys` must equal.
+    seat_pins_digest: [u8; 32],
 }
 
-impl PinnedPqTlsnCommittee {
-    fn from_seats(threshold: usize, seats: Vec<(PqSeatScheme, Vec<u8>)>) -> Result<Self, String> {
-        let mut pins = Vec::with_capacity(seats.len());
-        for (scheme, pk) in &seats {
-            pins.push(
-                PqSeatPin::from_public_key(*scheme, pk)
-                    .map_err(|e| format!("invalid pinned pqtlsn seat: {e:?}"))?,
-            );
-        }
-        let committee = PqTlsnCommittee::new(threshold, pins)
-            .map_err(|e| format!("invalid pinned PqTlsnCommittee: {e:?}"))?;
-        let seat_public_keys: Vec<Vec<u8>> = seats.into_iter().map(|(_, pk)| pk).collect();
-        let refs: Vec<&[u8]> = seat_public_keys.iter().map(Vec::as_slice).collect();
-        let seat_keys_digest = pqtlsn_seat_keys_digest(&refs);
-        Ok(Self { committee, seat_public_keys, seat_keys_digest })
-    }
-
-    /// The committee `config.json` pins, or else the devnet committee whose seat seeds are the
-    /// `0600` keyfiles `pqtlsn_notary_seat_{i}.key` in `state_dir`, created from the OS CSPRNG on
-    /// first start.
-    fn load(state_dir: &Path, cfg: Option<&PqTlsnCommitteeConfig>) -> Result<Self, String> {
-        if let Some(c) = cfg {
-            let mut seats = Vec::with_capacity(c.seats.len());
-            for s in &c.seats {
-                let scheme = parse_seat_scheme(&s.scheme, s.height.map(u64::from))?;
-                let pk = BASE64
-                    .decode(&s.public_key_b64)
-                    .map_err(|e| format!("config.json pqtlsn seat public_key_b64: {e}"))?;
-                seats.push((scheme, pk));
-            }
-            return Self::from_seats(c.threshold, seats);
-        }
-        let mut seats = Vec::with_capacity(DEVNET_NOTARY_SEATS);
-        for i in 0..DEVNET_NOTARY_SEATS {
-            let path = state_dir.join(format!("pqtlsn_notary_seat_{i}.key"));
-            let seed = if path.exists() {
-                read_secret_keyfile_0600(&path)?
-            } else {
-                let mut s = Zeroizing::new([0u8; 32]);
-                OsRng.fill_bytes(&mut s[..]);
-                write_secret_keyfile_0600(&path, &s[..])?;
-                s
-            };
-            let pk = devnet_notary_signing_key(&seed).public_key().to_vec();
-            seats.push((
-                PqSeatScheme::JortsEv80 { height: DEVNET_NOTARY_JORTS_HEIGHT as u8 },
-                pk,
+impl PinnedPqtlsnSeats {
+    fn new(seat_pins: Vec<[u8; 32]>) -> Result<Self, String> {
+        if seat_pins.is_empty() || seat_pins.len() > usize::from(pqtlsn_wire::statement::MAX_SEATS) {
+            return Err(format!(
+                "a pqtlsn notary has 1..={} seats, not {}",
+                pqtlsn_wire::statement::MAX_SEATS,
+                seat_pins.len()
             ));
         }
-        Self::from_seats(DEVNET_NOTARY_THRESHOLD, seats)
+        let seat_pins_digest = seat_pins_digest(&seat_pins);
+        Ok(Self { seat_pins, seat_pins_digest })
+    }
+
+    /// The seats `config.json` pins, or else the devnet seats whose ML-DSA-87 seeds are the
+    /// `0600` keyfiles `pqtlsn_notary_seat_{i}.key` in `state_dir`, created from the OS CSPRNG on
+    /// first start ([`seat_key_pair`]).
+    fn load(state_dir: &Path, cfg: Option<&[String]>) -> Result<Self, String> {
+        if let Some(c) = cfg {
+            let pins = c
+                .iter()
+                .map(|h| hex_decode_fixed::<32>(h).map_err(|e| format!("config.json pqtlsn seat pin: {e}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Self::new(pins);
+        }
+        let mut pins = Vec::with_capacity(DEVNET_NOTARY_SEATS);
+        for i in 0..DEVNET_NOTARY_SEATS {
+            let seed = devnet_notary_seat_seed(state_dir, i)?;
+            let (public_key, _) = seat_key_pair(&seed);
+            pins.push(seat_key_digest(&public_key));
+        }
+        Self::new(pins)
     }
 
     fn status_json(&self) -> Value {
         json!({
-            "threshold": self.committee.threshold(),
-            "seats": self
-                .committee
-                .seats()
-                .iter()
-                .zip(&self.seat_public_keys)
-                .map(|(pin, pk)| json!({
-                    "scheme_tag": hex_encode(&pin.scheme.tag_bytes()),
-                    "public_key_b64": BASE64.encode(pk),
-                }))
-                .collect::<Vec<_>>(),
-            "seat_keys_digest": hex_encode(&self.seat_keys_digest),
-            "committee_digest": hex_encode(&self.committee.digest()),
+            "seat_pins": self.seat_pins.iter().map(|p| hex_encode(p)).collect::<Vec<_>>(),
+            "seat_pins_digest": hex_encode(&self.seat_pins_digest),
         })
     }
+}
+
+/// The ML-DSA-87 seed of devnet notary seat `i`: the `0600` keyfile `pqtlsn_notary_seat_{i}.key`
+/// in `state_dir`, created from the OS CSPRNG when absent.
+fn devnet_notary_seat_seed(state_dir: &Path, i: usize) -> Result<Zeroizing<[u8; 32]>, String> {
+    let path = state_dir.join(format!("pqtlsn_notary_seat_{i}.key"));
+    if path.exists() {
+        return read_secret_keyfile_0600(&path);
+    }
+    let mut s = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut s[..]);
+    write_secret_keyfile_0600(&path, &s[..])?;
+    Ok(s)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -532,16 +472,21 @@ struct PersistedFiatEscrow {
     escrow_leaf_index: u32,
     /// The escrow note's nullifier, spent by the settlement.
     escrow_nullifier_hex: String,
+    /// The payment confirmation's request line prefix and JSON terms
+    /// ([`PqtlsnFiatPaymentSpec`]).
+    request_prefix: String,
     expected_status: String,
+    expected_reference: String,
     expected_recipient_iban_hash: String,
+    expected_currency: String,
     min_amount_cents: u64,
     escrow_amount: u64,
     expected_server_id_hex: String,
     min_timestamp: u64,
     max_timestamp: u64,
-    /// Digest of the daemon's pinned `PqTlsnCommittee` at lock time; settlement requires the
-    /// committee to be unchanged.
-    committee_digest_hex: String,
+    /// Digest of the daemon's pinned `pqtlsn` seats at lock time ([`seat_pins_digest`]);
+    /// settlement requires the seats to be unchanged.
+    seat_pins_digest_hex: String,
     funding_input_tree: String,
     funding_nullifiers_hex: [String; 2],
     /// Spine-tree index of the funding JoinSplit's change output.
@@ -790,37 +735,38 @@ impl WibeCohortState {
 /// A [`PersistedFiatEscrow`] decoded for settlement (`#32`).
 #[derive(Clone)]
 struct FiatEscrowView {
-    escrow_id: [u8; 32],
     asset_key: String,
     asset_mint: [u8; 32],
     escrow_leaf_index: u32,
     escrow_nf: [u8; 32],
-    spec: PqTlsnFiatPaymentSpec,
+    spec: PqtlsnFiatPaymentSpec,
     expected_server_id: [u8; 32],
     min_timestamp: u64,
     max_timestamp: u64,
-    committee_digest: Vec<u8>,
+    seat_pins_digest: [u8; 32],
     claimed: bool,
 }
 
 impl FiatEscrowView {
     fn decode(p: &PersistedFiatEscrow) -> Result<Self, String> {
         Ok(Self {
-            escrow_id: hex_decode_fixed::<32>(&p.escrow_id_hex)?,
             asset_key: p.asset.clone(),
             asset_mint: hex_decode_fixed::<32>(&p.asset_mint_hex)?,
             escrow_leaf_index: p.escrow_leaf_index,
             escrow_nf: hex_decode_fixed::<32>(&p.escrow_nullifier_hex)?,
-            spec: PqTlsnFiatPaymentSpec {
+            spec: PqtlsnFiatPaymentSpec {
+                request_prefix: p.request_prefix.clone(),
                 expected_status: p.expected_status.clone(),
+                expected_reference: p.expected_reference.clone(),
                 expected_recipient_iban_hash: p.expected_recipient_iban_hash.clone(),
+                expected_currency: p.expected_currency.clone(),
                 min_amount_cents: p.min_amount_cents,
                 escrow_usdc_amount: p.escrow_amount,
             },
             expected_server_id: hex_decode_fixed::<32>(&p.expected_server_id_hex)?,
             min_timestamp: p.min_timestamp,
             max_timestamp: p.max_timestamp,
-            committee_digest: hex_decode_vec_bounded(&p.committee_digest_hex, 64)?,
+            seat_pins_digest: hex_decode_fixed::<32>(&p.seat_pins_digest_hex)?,
             claimed: p.claimed,
         })
     }
@@ -1043,8 +989,8 @@ struct DaemonState {
     onion_ingress: OnionBlindRelayerIngress,
     wibe_cohort: WibeCohortState,
     reconciliation: Option<Value>,
-    pqtlsn_committee: PinnedPqTlsnCommittee,
-    fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
+    pqtlsn_seats: PinnedPqtlsnSeats,
+    fiat_replay_guard: PqtlsnSessionReplayGuard,
     receipt_pickup_cache: BTreeMap<String, Value>,
     faucet_rate_log: BTreeMap<String, Vec<Instant>>,
     submit_deposits_onchain: bool,
@@ -2708,7 +2654,7 @@ fn cmd_init_devnet(
             owner_fee_num: 5,
             owner_fee_den: 10_000,
         },
-        pqtlsn_committee: None,
+        pqtlsn_seat_pins_hex: None,
     };
     let cfg_path = state_dir.join("config.json");
     fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
@@ -2904,7 +2850,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
         relayer_owner_root_hex,
         recent_txs,
         min_tier_label,
-        pqtlsn_committee_json,
+        pqtlsn_seats_json,
         cross_layer_count,
         fiat_escrows_json,
         pool_id,
@@ -2949,7 +2895,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             st.cfg.relayer_owner_root_hex.clone(),
             st.ledger.recent_txs.clone(),
             st.min_tier.name(),
-            st.pqtlsn_committee.status_json(),
+            st.pqtlsn_seats.status_json(),
             st.cross_layer_spent_l1.len(),
             json!({
                 "total": st.ledger.fiat_escrows.len(),
@@ -3030,7 +2976,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "relayer_pubkey": relayer_pubkey,
             "relayer_owner_root": relayer_owner_root_hex,
             "recent_txs": recent_txs,
-            "pqtlsn_committee": pqtlsn_committee_json,
+            "pqtlsn_seats": pqtlsn_seats_json,
             "fiat_escrows": fiat_escrows_json,
             "cross_layer_spent_l1_nullifiers": cross_layer_count,
         });
@@ -4883,7 +4829,7 @@ fn handle_admin_sanction(
             "deposit_leaf_idx": deposit_leaf_idx.to_string(),
             "bad_gap_root": hex_encode(&st.bad_gap.root()),
             "sanctioned_count": st.ledger.sanctioned_leaves.len(),
-            "association_roots_account": published.as_ref().ok().flatten().map(|a| a.to_string()),
+            "association_roots_account": published.as_ref().ok().and_then(Option::as_ref).map(|a| a.to_string()),
             "publish_error": published.as_ref().err(),
         }),
     )
@@ -4898,13 +4844,13 @@ fn handle_admin_sanction(
 /// spends the escrow note's nullifier. The lock settles inside the daemon: both outputs go to the
 /// spine tree, and the funding nullifiers of `DRGPOOL5` notes are recorded as cross-layer spends.
 ///
-/// Endorsements are checked against the daemon's pinned `PqTlsnCommittee` only; a request naming
-/// its own committee (`committee_seats` / `committee_threshold`) is refused.
+/// Settlement signatures are checked against the daemon's pinned `pqtlsn` seats only; a request
+/// naming its own seats (`seat_pins`) is refused.
 fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    if body.get("committee_seats").is_some() || body.get("committee_threshold").is_some() {
+    if body.get("seat_pins").is_some() {
         return (
             400,
-            json!({"error": "caller-supplied pqtlsn committee refused: endorsements are checked against the daemon's pinned PqTlsnCommittee (GET /v1/status pqtlsn_committee)"}),
+            json!({"error": "caller-supplied pqtlsn seats refused: signatures are checked against the daemon's pinned seats (GET /v1/status pqtlsn_seats)"}),
         );
     }
     let asset_key = body.get("asset").and_then(Value::as_str).unwrap_or("usdc");
@@ -4953,9 +4899,18 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         .and_then(Value::as_str)
         .unwrap_or("COMPLETED")
         .to_string();
-    let expected_recipient_iban_hash = match body.get("expected_recipient_iban_hash").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => return (400, json!({"error": "missing expected_recipient_iban_hash"})),
+    let required = |field: &str| match body.get(field).and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => Err((400, json!({"error": format!("missing {field}")}))),
+    };
+    let (request_prefix, expected_reference, expected_recipient_iban_hash, expected_currency) = match (
+        required("request_prefix"),
+        required("expected_reference"),
+        required("expected_recipient_iban_hash"),
+        required("expected_currency"),
+    ) {
+        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+        (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (.., Err(e)) => return e,
     };
     let min_amount_cents = match body
         .get("min_amount_cents")
@@ -5000,9 +4955,12 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             json!({"error": "funding_joinsplit must keep all value shielded (public_withdraw_amount = 0, relayer_fee = 0, no recipient)"}),
         );
     }
-    let spec = PqTlsnFiatPaymentSpec {
+    let spec = PqtlsnFiatPaymentSpec {
+        request_prefix,
         expected_status,
+        expected_reference,
         expected_recipient_iban_hash,
+        expected_currency,
         min_amount_cents,
         escrow_usdc_amount: terms.total_sell,
     };
@@ -5025,7 +4983,7 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         return (409, json!({"error": "fiat escrow already registered"}));
     }
     let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
-    let committee_digest = st.pqtlsn_committee.committee.digest();
+    let pinned_seats_digest = st.pqtlsn_seats.seat_pins_digest;
     let fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(&terms.app_tag(), &fill_secret);
 
     let mirror_snap = st.snapshot_mirror();
@@ -5046,14 +5004,17 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             asset_mint_hex: hex_encode(&asset_mint),
             escrow_leaf_index: escrow_idx,
             escrow_nullifier_hex: hex_encode(&escrow_nf),
+            request_prefix: spec.request_prefix.clone(),
             expected_status: spec.expected_status.clone(),
+            expected_reference: spec.expected_reference.clone(),
             expected_recipient_iban_hash: spec.expected_recipient_iban_hash.clone(),
+            expected_currency: spec.expected_currency.clone(),
             min_amount_cents: spec.min_amount_cents,
             escrow_amount: spec.escrow_usdc_amount,
             expected_server_id_hex: hex_encode(&expected_server_id),
             min_timestamp,
             max_timestamp,
-            committee_digest_hex: hex_encode(&committee_digest),
+            seat_pins_digest_hex: hex_encode(&pinned_seats_digest),
             funding_input_tree: input_tree.as_str().to_string(),
             funding_nullifiers_hex: [hex_encode(&funding.stmt.nf0), hex_encode(&funding.stmt.nf1)],
             change_leaf_index: change_idx,
@@ -5070,8 +5031,6 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             return (500, json!({"error": format!("record/persist fiat escrow failed: {e}")}));
         }
     };
-    let context_digest = spec.context_digest(&escrow_id, &asset_mint);
-    let template_digest = spec.template_digest();
     (
         200,
         json!({
@@ -5083,15 +5042,12 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             "change_leaf_index": change_idx.to_string(),
             "escrow_tree_root": hex_encode(&escrow_tree_root),
             "funding_input_tree": input_tree.as_str(),
-            "template_digest": hex_encode(&template_digest),
-            "context_digest": hex_encode(&context_digest),
-            "committee_digest": hex_encode(&committee_digest),
-            "seat_keys_digest": hex_encode(&st.pqtlsn_committee.seat_keys_digest),
+            "seat_pins_digest": hex_encode(&pinned_seats_digest),
         }),
     )
 }
 
-/// Live `OnionBlindRouteKind::PqTlsnFiatCoReceipt` handler invoked over `/v1/onion/submit` (`#32`).
+/// Live `OnionBlindRouteKind::PqtlsnFiatCoReceipt` handler invoked over `/v1/onion/submit` (`#32`).
 fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
     let escrow_id = match body
         .get("escrow_id")
@@ -5102,18 +5058,14 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         Ok(v) => v,
         Err(e) => return (400, json!({"error": e})),
     };
-    let stmt_raw = match body
-        .get("wire_statement_b64")
+    let receipt = match body
+        .get("receipt_b64")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing wire_statement_b64".to_string())
+        .ok_or_else(|| "missing receipt_b64".to_string())
         .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
     {
         Ok(b) => b,
         Err(e) => return (400, json!({"error": e})),
-    };
-    let wire_stmt = match PqTlsnWireStatement::from_bytes(&stmt_raw) {
-        Ok(s) => s,
-        Err(e) => return (400, json!({"error": format!("malformed pqtlsn/statement: {e:?}")})),
     };
     let desc_raw = match body
         .get("recipient_descriptor_b64")
@@ -5128,63 +5080,6 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         Ok(d) => d,
         Err(e) => return (400, json!({"error": format!("invalid recipient_descriptor_b64: {e}")})),
     };
-    let endorsements_arr = match body.get("endorsements").and_then(Value::as_array) {
-        Some(a) if !a.is_empty() => a,
-        _ => return (400, json!({"error": "missing endorsements"})),
-    };
-    let mut endorsements = Vec::with_capacity(endorsements_arr.len());
-    for item in endorsements_arr {
-        let seat = match item.get("seat").and_then(Value::as_u64) {
-            Some(s) => s as usize,
-            None => return (400, json!({"error": "missing endorsement.seat"})),
-        };
-        let scheme = match item.get("scheme").and_then(Value::as_str) {
-            Some("mldsa87") => PqSeatScheme::MlDsa87,
-            Some("mldsa44") => PqSeatScheme::MlDsa44,
-            Some("jorts_ev80") => {
-                let h = item.get("height").and_then(Value::as_u64).unwrap_or(4) as u8;
-                PqSeatScheme::JortsEv80 { height: h }
-            }
-            _ => return (400, json!({"error": "unsupported endorsement scheme"})),
-        };
-        let pk = match item
-            .get("public_key_b64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing endorsement.public_key_b64".to_string())
-            .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
-        {
-            Ok(b) => b,
-            Err(e) => return (400, json!({"error": e})),
-        };
-        let sig = match item
-            .get("signature_b64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "missing endorsement.signature_b64".to_string())
-            .and_then(|b| BASE64.decode(b).map_err(|e| e.to_string()))
-        {
-            Ok(b) => b,
-            Err(e) => return (400, json!({"error": e})),
-        };
-        endorsements.push(PqTlsnSeatEndorsement {
-            seat,
-            scheme,
-            public_key: pk,
-            signature: sig,
-        });
-    }
-    let payment_status = body.get("payment_status").and_then(Value::as_str).unwrap_or("");
-    let payment_iban_hash = body
-        .get("payment_recipient_iban_hash")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let payment_amount_cents = match body
-        .get("payment_amount_cents")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-    {
-        Some(v) => v,
-        None => return (400, json!({"error": "missing payment_amount_cents"})),
-    };
-
     let (escrow, pool_scope, pinned) = {
         let st = state.lock().unwrap();
         let Some(pos) = st.fiat_escrow_pos(&escrow_id) else {
@@ -5197,107 +5092,41 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         if e.claimed {
             return (409, json!({"error": "fiat escrow already settled"}));
         }
-        if let Err(err) = st.fiat_replay_guard.check_fresh(&wire_stmt.sid, &wire_stmt.transcript_id) {
-            return (409, json!({"error": format!("{err:?}")}));
-        }
         (
             e,
             hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap(),
-            st.pqtlsn_committee.clone(),
+            st.pqtlsn_seats.clone(),
         )
     };
 
-    if PqGroupPolicy::RequirePostQuantum.admits(wire_stmt.group).is_err() {
-        return (400, json!({"error": "classical TLS 1.3 group rejected; RequirePostQuantum enforced"}));
-    }
-    if wire_stmt.server_id != escrow.expected_server_id {
-        return (400, json!({"error": "pqtlsn server_id mismatch"}));
-    }
-    if wire_stmt.template != escrow.spec.template_digest() {
-        return (400, json!({"error": "pqtlsn template_digest mismatch"}));
-    }
-    let expected_ctx = escrow.spec.context_digest(&escrow.escrow_id, &escrow.asset_mint);
-    if wire_stmt.context != expected_ctx {
-        return (400, json!({"error": "pqtlsn context_digest does not bind this escrow order"}));
-    }
-    if wire_stmt.time_unix < escrow.min_timestamp || wire_stmt.time_unix > escrow.max_timestamp {
-        return (400, json!({"error": "pqtlsn statement timestamp outside escrow freshness window"}));
-    }
-    if payment_status != escrow.spec.expected_status {
-        return (400, json!({"error": "fiat payment status mismatch"}));
-    }
-    if payment_iban_hash != escrow.spec.expected_recipient_iban_hash {
-        return (400, json!({"error": "fiat recipient_iban_hash mismatch"}));
-    }
-    if payment_amount_cents < escrow.spec.min_amount_cents {
-        return (400, json!({"error": "underpaid fiat amount_cents"}));
-    }
-    // Only the daemon's pinned committee settles: the one the escrow was locked under, named by
-    // the statement itself.
-    if escrow.committee_digest.as_slice() != pinned.committee.digest().as_slice() {
+    // Only the daemon's pinned seats settle: the ones the escrow was locked under.
+    if escrow.seat_pins_digest != pinned.seat_pins_digest {
         return (
             409,
-            json!({"error": "daemon pqtlsn committee changed since this escrow was locked"}),
+            json!({"error": "daemon pqtlsn seats changed since this escrow was locked"}),
         );
     }
-    if wire_stmt.seat_keys != pinned.seat_keys_digest
-        || usize::from(wire_stmt.seats) != pinned.committee.size()
-        || usize::from(wire_stmt.threshold) != pinned.committee.threshold()
-    {
-        return (
-            400,
-            json!({"error": "pqtlsn statement does not name the daemon's pinned committee (seat_keys, seats, threshold)"}),
-        );
-    }
-    if endorsements.len() < pinned.committee.threshold() {
-        return (400, json!({"error": "pqtlsn endorsements below (t, N) committee threshold"}));
-    }
-    let encoded_stmt = wire_stmt.to_bytes();
-    let stmt_digest = wire_stmt.digest();
-    let seats = pinned.committee.seats();
-    let mut prev_seat: Option<usize> = None;
-    for e in &endorsements {
-        if prev_seat.is_some_and(|p| e.seat <= p) {
-            return (400, json!({"error": "pqtlsn endorsements must have strictly ascending distinct seats"}));
-        }
-        prev_seat = Some(e.seat);
-        let Some(pin) = seats.get(e.seat) else {
-            return (400, json!({"error": "pqtlsn seat index out of range"}));
-        };
-        if pin.scheme != e.scheme
-            || e.public_key.len() != e.scheme.public_key_len()
-            || e.signature.len() != e.scheme.signature_len()
-            || pq_seat_key_hash(e.scheme, &e.public_key) != pin.key_hash
-        {
-            return (400, json!({"error": "pqtlsn seat key/scheme does not match committee pin"}));
-        }
-        let ok = match e.scheme {
-            PqSeatScheme::MlDsa87 => wire_stmt.verify_mldsa87(&e.public_key, &e.signature),
-            PqSeatScheme::MlDsa44 => dreggference_wire::mldsa44::mldsa44_verify(
-                &e.public_key,
-                &encoded_stmt,
-                PQTLSN_STATEMENT_MLDSA_CONTEXT,
-                &e.signature,
-            ),
-            PqSeatScheme::JortsEv80 { height } => {
-                let Ok(pk): Result<&[u8; JORTS_EV80_PK_LEN], _> = e.public_key.as_slice().try_into()
-                else {
-                    return (400, json!({"error": "invalid JortsEv80 pk length"}));
-                };
-                jorts_ev80_verify(pk, usize::from(height), &stmt_digest, &e.signature).is_some()
-            }
-        };
-        if !ok {
-            return (400, json!({"error": format!("pqtlsn seat {} PQ signature invalid", e.seat)}));
-        }
-    }
-    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &wire_stmt.to_bytes());
+    // The payment is what the bank's response says, read from the receipt's disclosed `SATS_0`
+    // (temporary: the witnessed-call proof replaces that disclosure).
+    let payment = match verify_fiat_payment_receipt(
+        &receipt,
+        &pinned.seat_pins,
+        &escrow.expected_server_id,
+        escrow.min_timestamp,
+        escrow.max_timestamp,
+        &escrow.spec,
+    ) {
+        Ok(p) => p,
+        Err(e) => return (400, json!({"error": format!("pqtlsn payment receipt refused: {e:?}")})),
+    };
+    let (sid, transcript_id) = (payment.sid, payment.transcript_id);
+    let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &payment.statement);
 
     let mut st = state.lock().unwrap();
     if st.fiat_escrow_pos(&escrow_id).map_or(true, |p| st.ledger.fiat_escrows[p].claimed) {
         return (409, json!({"error": "fiat escrow already settled"}));
     }
-    if let Err(err) = st.fiat_replay_guard.check_fresh(&wire_stmt.sid, &wire_stmt.transcript_id) {
+    if let Err(err) = st.fiat_replay_guard.check_fresh(&sid, &transcript_id) {
         return (409, json!({"error": format!("{err:?}")}));
     }
     let escrow_nf = escrow.escrow_nf;
@@ -5338,11 +5167,11 @@ fn handle_pqtlsn_fiat_coreceipt(state: &Arc<Mutex<DaemonState>>, body: &Value) -
         st.ledger.fiat_escrows[pos].claimed = true;
         st.ledger.fiat_escrows[pos].proceeds_leaf_index = Some(leaf_idx);
         st.fiat_replay_guard
-            .consume(wire_stmt.sid, wire_stmt.transcript_id)
+            .consume(sid, transcript_id)
             .map_err(|e| format!("{e:?}"))?;
         st.ledger
             .consumed_fiat_sessions
-            .push((hex_encode(&wire_stmt.sid), hex_encode(&wire_stmt.transcript_id)));
+            .push((hex_encode(&sid), hex_encode(&transcript_id)));
         st.save_ledger()?;
         Ok((leaf_idx, memo_b64))
     })();
@@ -5483,7 +5312,7 @@ fn handle_onion_submit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     let (inner_status, inner_resp) = match frame.route {
         OnionBlindRouteKind::JoinSplit => handle_relay_joinsplit(state, &inner_json),
         OnionBlindRouteKind::CoReceiptSwap => handle_intent_swap(state, &inner_json),
-        OnionBlindRouteKind::PqTlsnFiatCoReceipt => handle_pqtlsn_fiat_coreceipt(state, &inner_json),
+        OnionBlindRouteKind::PqtlsnFiatCoReceipt => handle_pqtlsn_fiat_coreceipt(state, &inner_json),
         OnionBlindRouteKind::WibeClaim => handle_wibe_claim(state, &inner_json),
     };
 
@@ -7775,7 +7604,7 @@ struct RebuiltState {
     bad_gap: BadDepositGapTree,
     spine: SpineLeafMirror,
     oblivious_dir: ObliviousDirectory,
-    fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
+    fiat_replay_guard: PqtlsnSessionReplayGuard,
 }
 
 fn rebuild_state_from_ledger(
@@ -7860,7 +7689,7 @@ fn rebuild_state_from_ledger(
             .map_err(|e| format!("replay ObliviousDirectory graduation: {e:?}"))?;
     }
 
-    let mut fiat_replay_guard = PqTlsnFiatSessionReplayGuard::new();
+    let mut fiat_replay_guard = PqtlsnSessionReplayGuard::new();
     for (sid_hex, tid_hex) in &ledger.consumed_fiat_sessions {
         let sid = hex_decode_fixed::<32>(sid_hex)?;
         let tid = hex_decode_fixed::<32>(tid_hex)?;
@@ -7987,7 +7816,7 @@ fn cmd_serve(
     );
 
     let wibe_cohort = WibeCohortState::load_or_init_os_keyfiles(state_dir)?;
-    let pqtlsn_committee = PinnedPqTlsnCommittee::load(state_dir, cfg.pqtlsn_committee.as_ref())?;
+    let pqtlsn_seats = PinnedPqtlsnSeats::load(state_dir, cfg.pqtlsn_seat_pins_hex.as_deref())?;
     let admin_token = load_or_init_admin_token(state_dir)?;
     let publisher = association::load_or_init_publisher(state_dir)?;
     if cfg.association_publisher.as_deref() != Some(publisher.pubkey().to_string().as_str()) {
@@ -8024,7 +7853,7 @@ fn cmd_serve(
         onion_ingress,
         wibe_cohort,
         reconciliation: None,
-        pqtlsn_committee,
+        pqtlsn_seats,
         fiat_replay_guard,
         receipt_pickup_cache: BTreeMap::new(),
         faucet_rate_log: BTreeMap::new(),
@@ -8590,7 +8419,7 @@ mod tests {
                 owner_fee_num: 5,
                 owner_fee_den: 10_000,
             },
-            pqtlsn_committee: None,
+            pqtlsn_seat_pins_hex: None,
         };
         let tree = SparsePool5Tree::new(POOL_DEPTH).unwrap();
         let mut known_roots = BTreeSet::new();
@@ -8600,7 +8429,7 @@ mod tests {
         let oblivious_dir = ObliviousDirectory::new(pool_scope, 8, 64).unwrap();
         let rpc = RpcChainClient::new(DEFAULT_RPC_URL).unwrap();
         let spine = SpineLeafMirror::replay(&cfg, &[]).unwrap();
-        let pqtlsn_committee = PinnedPqTlsnCommittee::load(dir.path(), None).unwrap();
+        let pqtlsn_seats = PinnedPqtlsnSeats::load(dir.path(), None).unwrap();
         let state = Arc::new(Mutex::new(DaemonState {
             #[cfg(feature = "pool5-pair-lab")]
             pair_enabled: false,
@@ -8624,8 +8453,8 @@ mod tests {
             onion_ingress: OnionBlindRelayerIngress::new(777),
             wibe_cohort,
             reconciliation: None,
-            pqtlsn_committee,
-            fiat_replay_guard: PqTlsnFiatSessionReplayGuard::new(),
+            pqtlsn_seats,
+            fiat_replay_guard: PqtlsnSessionReplayGuard::new(),
             receipt_pickup_cache: BTreeMap::new(),
             faucet_rate_log: BTreeMap::new(),
             submit_deposits_onchain: false,
@@ -9370,11 +9199,8 @@ mod tests {
 
     #[test]
     fn http_e2e_hardened_routes_fiat_onion_swap_poi_sanctions_payword_and_bounds() {
-        use panzk_zktls::key_schedule::TLS13_CHACHA20_POLY1305_SHA256;
-        use panzk_zktls::pqtlsn_bridge::{
-            pqtlsn_seat_keys_digest, pqtlsn_share_root, JortsEv80SigningKey, PqTlsnWireRelease,
-            GROUP_MLKEM1024, GROUP_SECP256R1, PQTLSN_ENGINE_AUTHENTICATED,
-        };
+        use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::receipt::Receipt;
+        use panzk_zktls::pqtlsn_receipt::verify_receipt;
 
         let (tmp, state) = test_daemon_state();
 
@@ -9427,22 +9253,32 @@ mod tests {
             )
         };
 
-        // 3. `#32` & `#6`: LIVE `/v1/fiat/escrow` + LIVE `/v1/onion/submit` (`PqTlsnFiatCoReceipt`)
-        //    + Classical TLS rejection + Failed validation does NOT consume `(sid, transcript_id)`
+        // 3. `#32` & `#6`: LIVE `/v1/fiat/escrow` + LIVE `/v1/onion/submit` (`PqtlsnFiatCoReceipt`)
+        //    + an altered receipt is refused and does NOT consume `(sid, transcript_id)`
         //    + Multi-tick sliding onion replay ring `A(t1) -> B(t2) -> A(t1)`!
         let taker_vault = WasmPool5Vault::open([0x5Au8; 32], None).unwrap();
         let taker_desc = taker_vault.descriptor();
-        // The daemon's pinned devnet notary committee (`pqtlsn_notary_seat_{i}.key`): the only
-        // seats whose endorsements settle.
-        let notary = devnet_notary_keys(&state.lock().unwrap().state_dir);
-        let (seat0, seat2) = (&notary[0], &notary[2]);
-        let pk0 = seat0.public_key();
-        let pk1 = notary[1].public_key();
-        let pk2 = seat2.public_key();
-        let seat_keys = pqtlsn_seat_keys_digest(&[&pk0, &pk1, &pk2]);
-        assert_eq!(seat_keys, state.lock().unwrap().pqtlsn_committee.seat_keys_digest);
-        let notary_height = DEVNET_NOTARY_JORTS_HEIGHT as u64;
-        let share_root = pqtlsn_share_root(&[[0x41; 32], [0x42; 32], [0x43; 32]]);
+        // The daemon pinned its devnet seats from `pqtlsn_notary_seat_{i}.key`; this test pins the
+        // seats of the `fiat-payment` fixture (a pqtlsn receipt of `GET /v1/transfers/tr_8KQ2M7` on
+        // `bank.test`), as `config.json`'s `pqtlsn_seat_pins_hex` would.
+        let devnet_pins: Vec<[u8; 32]> = devnet_notary_keys(&state.lock().unwrap().state_dir)
+            .iter()
+            .map(|(pk, _)| seat_key_digest(pk))
+            .collect();
+        assert_eq!(seat_pins_digest(&devnet_pins), state.lock().unwrap().pqtlsn_seats.seat_pins_digest);
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/");
+        let fiat_receipt = fs::read(format!("{fixture}fiat-payment.pqtlsn")).unwrap();
+        let fiat_pins_hex: Vec<String> = fs::read_to_string(format!("{fixture}fiat-payment.pins.hex"))
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let fiat_pins: Vec<[u8; 32]> = fiat_pins_hex.iter().map(|h| hex_decode_fixed::<32>(h).unwrap()).collect();
+        state.lock().unwrap().pqtlsn_seats = PinnedPqtlsnSeats::new(fiat_pins.clone()).unwrap();
+        let notarized = verify_receipt(&fiat_receipt, &fiat_pins).unwrap();
+        let (server_id, notarized_at) = (notarized.statement.core.server_id, notarized.statement.core.time_unix);
 
         let fiat_terms = ShieldedCoReceiptTerms {
             sell_mint: usdc_id,
@@ -9462,8 +9298,7 @@ mod tests {
         };
         let fiat_fill_secret = [0x42u8; 32];
         let fiat_salt = [0x43u8; 24];
-        let server_id = [0x55u8; 32];
-        let iban_hash = "iban_sha256_de89370400440532013000";
+        let iban_hash = "696ec5e5334f190475425522233aa18134c9192c7c55b940e2bad8063a94edda";
 
         let escrow_body = |salt: [u8; 24], funding: Option<&Value>| -> Value {
             let mut b = json!({
@@ -9472,11 +9307,14 @@ mod tests {
                 "fill_secret": hex_encode(&fiat_fill_secret),
                 "escrow_salt": hex_encode(&salt),
                 "expected_server_id": hex_encode(&server_id),
+                "request_prefix": "GET /v1/transfers/",
                 "expected_status": "COMPLETED",
+                "expected_reference": "DREGG-ESCROW-7F3A",
                 "expected_recipient_iban_hash": iban_hash,
+                "expected_currency": "USD",
                 "min_amount_cents": "2500",
-                "min_timestamp": 1_700_000_000u64,
-                "max_timestamp": 1_900_000_000u64,
+                "min_timestamp": notarized_at - 600,
+                "max_timestamp": notarized_at + 600,
             });
             if let Some(f) = funding {
                 b["funding_joinsplit"] = f.clone();
@@ -9486,14 +9324,12 @@ mod tests {
         let (funding, funding_stmt) =
             funded_escrow_joinsplit(&state, &fiat_terms, &fiat_fill_secret, fiat_salt, 0x0F);
 
-        // A caller naming its own notary committee is refused, even with a funded lock.
+        // A caller naming its own notary seats is refused, even with a funded lock.
         let mut self_notarized = escrow_body(fiat_salt, Some(&funding));
-        self_notarized["committee_threshold"] = json!(1);
-        self_notarized["committee_seats"] =
-            json!([{"scheme": "jorts_ev80", "height": 4, "public_key_b64": BASE64.encode(&pk0)}]);
+        self_notarized["seat_pins"] = json!([hex_encode(&devnet_pins[0])]);
         let (code, resp) = handle_fiat_escrow(&state, &self_notarized);
         assert_eq!(code, 400, "{resp}");
-        assert!(resp["error"].as_str().unwrap().contains("caller-supplied pqtlsn committee refused"));
+        assert!(resp["error"].as_str().unwrap().contains("caller-supplied pqtlsn seats refused"));
         // An unfunded lock (the old way: escrow note from thin air) is refused.
         let (code, resp) = handle_fiat_escrow(&state, &escrow_body(fiat_salt, None));
         assert_eq!(code, 400, "{resp}");
@@ -9534,38 +9370,14 @@ mod tests {
         let (code, resp) = handle_fiat_escrow(&state, &escrow_body(fiat_salt, Some(&funding)));
         assert_eq!(code, 409, "{resp}");
 
-        let spec = PqTlsnFiatPaymentSpec {
-            expected_status: "COMPLETED".into(),
-            expected_recipient_iban_hash: iban_hash.into(),
-            min_amount_cents: 2500,
-            escrow_usdc_amount: 25_000_000,
+        let fiat_req = |receipt: &[u8]| {
+            json!({
+                "escrow_id": fiat_escrow_id,
+                "receipt_b64": BASE64.encode(receipt),
+                "recipient_descriptor_b64": BASE64.encode(taker_desc.encode()),
+            })
         };
-        let template_d = spec.template_digest();
-        let context_d = spec.context_digest(&fiat_escrow_id_bytes, &usdc_id);
-        let sid = [0xA1u8; 32];
-        let tid = [0xA2u8; 32];
-
-        let make_endorsements = |stmt: &PqTlsnWireStatement, leaf_num: u32| -> Value {
-            let dig = stmt.digest();
-            let sig0 = seat0.sign(leaf_num, &dig, &[0xB0u8; 20]).unwrap();
-            let sig2 = seat2.sign(leaf_num, &dig, &[0xB2u8; 20]).unwrap();
-            json!([
-                {
-                    "seat": 0,
-                    "scheme": "jorts_ev80",
-                    "height": notary_height,
-                    "public_key_b64": BASE64.encode(&pk0),
-                    "signature_b64": BASE64.encode(&sig0),
-                },
-                {
-                    "seat": 2,
-                    "scheme": "jorts_ev80",
-                    "height": notary_height,
-                    "public_key_b64": BASE64.encode(&pk2),
-                    "signature_b64": BASE64.encode(&sig2),
-                },
-            ])
-        };
+        let original = Receipt::from_bytes(&fiat_receipt).unwrap();
 
         let (circuit_a, worker_pk) = {
             let st = state.lock().unwrap();
@@ -9579,45 +9391,16 @@ mod tests {
             st.onion_ingress.setup_client_circuit(12, 11, 512).unwrap()
         };
 
-        // 3a. Classical TLS 1.3 group (`GROUP_SECP256R1`) over LIVE `/v1/onion/submit` MUST be rejected
-        //     and MUST NOT burn `(sid, tid)`!
-        let bad_tls_stmt = PqTlsnWireStatement {
-            sid,
-            context: context_d,
-            time_unix: 1_750_000_000,
-            group: GROUP_SECP256R1,
-            suite: TLS13_CHACHA20_POLY1305_SHA256,
-            server_id,
-            template: template_d,
-            req_commit: [0x61u8; 32],
-            sats_commit: [0x62u8; 32],
-            seat_keys,
-            share_root,
-            engine: PQTLSN_ENGINE_AUTHENTICATED,
-            binding: 2,
-            split: 1,
-            seats: 3,
-            threshold: 2,
-            transcript_id: tid,
-            release: PqTlsnWireRelease::Relayed {
-                resp_commit: [0x77u8; 32],
-            },
-        };
-        let bad_fiat_req = serde_json::to_vec(&json!({
-            "escrow_id": fiat_escrow_id,
-            "wire_statement_b64": BASE64.encode(bad_tls_stmt.to_bytes()),
-            "recipient_descriptor_b64": BASE64.encode(taker_desc.encode()),
-            "endorsements": make_endorsements(&bad_tls_stmt, 1),
-            "payment_status": "COMPLETED",
-            "payment_recipient_iban_hash": iban_hash,
-            "payment_amount_cents": "2500",
-        }))
-        .unwrap();
+        // 3a. A receipt whose response record was altered, over LIVE `/v1/onion/submit`, MUST be
+        //     rejected and MUST NOT burn `(sid, tid)`!
+        let mut altered = original.clone();
+        altered.response_records[0][10] ^= 1;
+        let bad_fiat_req = serde_json::to_vec(&fiat_req(&altered.to_bytes())).unwrap();
         let pkt_a = seal_onion_blind_submission(
             &circuit_a,
             &worker_pk,
             10,
-            OnionBlindRouteKind::PqTlsnFiatCoReceipt,
+            OnionBlindRouteKind::PqtlsnFiatCoReceipt,
             ONION_MAX_REPLY_PAYLOAD_LEN,
             &bad_fiat_req,
         )
@@ -9641,88 +9424,26 @@ mod tests {
         let inner_bad: Value =
             serde_json::from_slice(&open_onion_blind_reply(&circuit_a, &pkt_a.surb_state, &bwd_bad).unwrap())
                 .unwrap();
-        assert_eq!(inner_bad["http_status"], json!(400), "classical TLS must be rejected");
+        assert_eq!(inner_bad["http_status"], json!(400), "an altered receipt must be rejected");
 
-        // 3a'. A statement notarized by a committee of the caller's choosing (valid signatures, but
-        //      not the daemon's pinned seats) is refused, and does not burn `(sid, tid)`.
+        // 3a'. The receipt keeping only one seat's signature (below the statement's threshold) is
+        //      refused, and does not burn `(sid, tid)`.
         {
-            let rogue: Vec<JortsEv80SigningKey> = (0..3u8)
-                .map(|i| JortsEv80SigningKey::generate([0x11 * (i + 1); 32], [0xA0 + i; 20], 4))
-                .collect();
-            let rogue_pks: Vec<_> = rogue.iter().map(|k| k.public_key()).collect();
-            let rogue_stmt = PqTlsnWireStatement {
-                seat_keys: pqtlsn_seat_keys_digest(&[&rogue_pks[0], &rogue_pks[1], &rogue_pks[2]]),
-                group: GROUP_MLKEM1024,
-                ..bad_tls_stmt
-            };
-            let dig = rogue_stmt.digest();
-            let rogue_endorsements: Vec<Value> = [0usize, 2]
-                .iter()
-                .map(|&i| {
-                    json!({
-                        "seat": i,
-                        "scheme": "jorts_ev80",
-                        "height": 4,
-                        "public_key_b64": BASE64.encode(&rogue_pks[i]),
-                        "signature_b64": BASE64.encode(rogue[i].sign(1, &dig, &[0xB0u8; 20]).unwrap()),
-                    })
-                })
-                .collect();
-            let (code, resp) = handle_pqtlsn_fiat_coreceipt(
-                &state,
-                &json!({
-                    "escrow_id": fiat_escrow_id,
-                    "wire_statement_b64": BASE64.encode(rogue_stmt.to_bytes()),
-                    "recipient_descriptor_b64": BASE64.encode(taker_desc.encode()),
-                    "endorsements": rogue_endorsements,
-                    "payment_status": "COMPLETED",
-                    "payment_recipient_iban_hash": iban_hash,
-                    "payment_amount_cents": "2500",
-                }),
-            );
+            let mut one_seat = original.clone();
+            one_seat.signatures.truncate(1);
+            let (code, resp) = handle_pqtlsn_fiat_coreceipt(&state, &fiat_req(&one_seat.to_bytes()));
             assert_eq!(code, 400, "{resp}");
-            assert!(resp["error"].as_str().unwrap().contains("pinned committee"), "{resp}");
+            assert!(resp["error"].as_str().unwrap().contains("pqtlsn payment receipt refused"), "{resp}");
         }
 
-        // 3b. Valid PQ `GROUP_MLKEM1024` statement with SAME `(sid, tid)` at tick 11 (`B(t2)`) succeeds
-        //     end-to-end over HTTP `/v1/onion/submit`!
-        let good_tls_stmt = PqTlsnWireStatement {
-            sid,
-            context: context_d,
-            time_unix: 1_750_000_000,
-            group: GROUP_MLKEM1024,
-            suite: TLS13_CHACHA20_POLY1305_SHA256,
-            server_id,
-            template: template_d,
-            req_commit: [0x61u8; 32],
-            sats_commit: [0x62u8; 32],
-            seat_keys,
-            share_root,
-            engine: PQTLSN_ENGINE_AUTHENTICATED,
-            binding: 2,
-            split: 1,
-            seats: 3,
-            threshold: 2,
-            transcript_id: tid,
-            release: PqTlsnWireRelease::Relayed {
-                resp_commit: [0x78u8; 32],
-            },
-        };
-        let good_fiat_req = serde_json::to_vec(&json!({
-            "escrow_id": fiat_escrow_id,
-            "wire_statement_b64": BASE64.encode(good_tls_stmt.to_bytes()),
-            "recipient_descriptor_b64": BASE64.encode(taker_desc.encode()),
-            "endorsements": make_endorsements(&good_tls_stmt, 2),
-            "payment_status": "COMPLETED",
-            "payment_recipient_iban_hash": iban_hash,
-            "payment_amount_cents": "2500",
-        }))
-        .unwrap();
+        // 3b. The receipt itself, same `(sid, tid)`, at tick 11 (`B(t2)`) settles end-to-end over
+        //     HTTP `/v1/onion/submit`!
+        let good_fiat_req = serde_json::to_vec(&fiat_req(&fiat_receipt)).unwrap();
         let pkt_b = seal_onion_blind_submission(
             &circuit_b,
             &worker_pk,
             11,
-            OnionBlindRouteKind::PqTlsnFiatCoReceipt,
+            OnionBlindRouteKind::PqtlsnFiatCoReceipt,
             ONION_MAX_REPLY_PAYLOAD_LEN,
             &good_fiat_req,
         )
@@ -9750,8 +9471,8 @@ mod tests {
         assert_eq!(inner_ok["body"]["route"], json!("pqtlsn_fiat_coreceipt"));
         assert_eq!(inner_ok["body"]["proceeds_leaf_index"], json!("2"));
 
-        // 3b'. Restart: the settled escrow comes back claimed from `ledger.json`, and a fresh
-        //      session endorsed by the same pinned seats is refused.
+        // 3b'. Restart: the settled escrow comes back claimed from `ledger.json`, and the same
+        //      receipt does not settle it again.
         {
             let mut st = state.lock().unwrap();
             let reloaded = load_persisted_ledger_strict(&st.state_dir).unwrap();
@@ -9767,23 +9488,7 @@ mod tests {
             st.spine = rebuilt.spine;
             st.fiat_replay_guard = rebuilt.fiat_replay_guard;
         }
-        let again_stmt = PqTlsnWireStatement {
-            sid: [0xC1u8; 32],
-            transcript_id: [0xC2u8; 32],
-            ..good_tls_stmt.clone()
-        };
-        let (code, resp) = handle_pqtlsn_fiat_coreceipt(
-            &state,
-            &json!({
-                "escrow_id": fiat_escrow_id,
-                "wire_statement_b64": BASE64.encode(again_stmt.to_bytes()),
-                "recipient_descriptor_b64": BASE64.encode(taker_desc.encode()),
-                "endorsements": make_endorsements(&again_stmt, 3),
-                "payment_status": "COMPLETED",
-                "payment_recipient_iban_hash": iban_hash,
-                "payment_amount_cents": "2500",
-            }),
-        );
+        let (code, resp) = handle_pqtlsn_fiat_coreceipt(&state, &fiat_req(&fiat_receipt));
         assert_eq!(code, 409, "settled escrow must stay settled across restart: {resp}");
 
         // 3c. `#6`: Multi-tick replay `A(t1=10) -> B(t2=11) -> A(t1=10)` MUST be rejected by sliding ring!
@@ -10089,7 +9794,8 @@ mod tests {
         let reloaded =
             rebuild_state_from_ledger(&cfg_clone, &reloaded_ledger, &mut reloaded_onion).unwrap();
         assert_eq!(hex_encode(&reloaded.bad_gap.root()), expected_bad_gap_root);
-        assert!(reloaded.fiat_replay_guard.check_fresh(&sid, &tid).is_err());
+        let fiat_session = &notarized.statement;
+        assert!(reloaded.fiat_replay_guard.check_fresh(&fiat_session.core.sid, &fiat_session.transcript_id).is_err());
         assert!(!reloaded_onion.export_worker_replay_entries().is_empty());
         check_pool5_mirror_parity(&onchain, &reloaded.tree).unwrap();
         assert_eq!(reloaded.spine.tree.len(), 3);
@@ -10922,13 +10628,10 @@ mod tests {
         (body, stmt)
     }
 
-    /// The devnet notary signing keys the daemon pinned in `state_dir`.
-    fn devnet_notary_keys(state_dir: &Path) -> Vec<JortsEv80SigningKey> {
+    /// The devnet notary seats' ML-DSA-87 key pairs the daemon pinned in `state_dir`.
+    fn devnet_notary_keys(state_dir: &Path) -> Vec<(Vec<u8>, qsag_cred::MlDsaSigningKey)> {
         (0..DEVNET_NOTARY_SEATS)
-            .map(|i| {
-                let seed = read_secret_keyfile_0600(&state_dir.join(format!("pqtlsn_notary_seat_{i}.key"))).unwrap();
-                devnet_notary_signing_key(&seed)
-            })
+            .map(|i| seat_key_pair(&devnet_notary_seat_seed(state_dir, i).unwrap()))
             .collect()
     }
 

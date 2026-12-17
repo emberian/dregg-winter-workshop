@@ -110,10 +110,7 @@ use dsig_slab::slab_circuit::{
 use panzk_passkey::prf_custody::{
     compute_dir_id, compute_owner_root, derive_pk_prf, seal_note_discovery, NoteDiscoveryEnvelope,
 };
-use panzk_zktls::{
-    verify_pqtlsn_session_exchange, ExchangeWire, JsonPathSegment, PqGroupPolicy, PqNamedGroup,
-    PqTlsnCommittee, PqTlsnQuorumAttestation, PqTlsnSessionExchangeReceipt, PqTlsnSessionPolicy,
-};
+use crate::pqtlsn_https::NotarizedJsonCall;
 use zeroize::Zeroizing;
 
 // ------------------------------------------------------------------------------------------------
@@ -2123,117 +2120,69 @@ fn hex_decode_32(bytes: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Proof-carrying `panzk-zktls` (`PqTlsnFact`) TLS 1.3 `X25519MLKEM768` / post-quantum WebPKI
-/// domain ownership attestation (`AUDIT_W5_09 C1`).
+/// A web domain's attestation of its owner, from a `pqtlsn` receipt of one call to the domain
+/// (`AUDIT_W5_09 C1`).
 ///
-/// Fields are strictly private: the ONLY ways to construct a [`VerifiedWebAttestation`] are
-/// [`Self::verify_pqtlsn_session_exchange`] (full word-spine ZK HTTP/JSON exchange) or
-/// [`Self::verify_pqtlsn_quorum_attestation`] (quorum-notarized PQ TLS 1.3 transcript), both
-/// unconditionally refusing classical TLS 1.3 downgrades (`0x0017`, `0x001D`)!
+/// The only constructor is [`Self::verify_receipt`]: the receipt verifies under the verifier's
+/// pinned notary seats, the seats checked the certificate and SNI against `domain`, the request is
+/// `GET <well_known_path>`, and the JSON response states `owner_auth_root`. The response is read
+/// from the plaintext opened under the disclosed `SATS_0` ([`crate::pqtlsn_https`]); that
+/// disclosure is temporary: the witnessed-call proof replaces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedWebAttestation {
     domain: String,
     owner_auth_root: [u8; 32],
-    named_group: PqNamedGroup,
-    transcript_digest: Digest50,
+    named_group: u16,
+    statement_digest: [u8; 32],
     attestation_nullifier: [u8; 32],
 }
 
 impl VerifiedWebAttestation {
-    /// Verify a full `panzk-zktls` TLS 1.3 word-spine HTTP/JSON session exchange proving that
-    /// `https://<domain>/...` served `owner_auth_root` (64-hex JSON string at `owner_json_path`)
-    /// over a post-quantum TLS 1.3 group (e.g. `X25519MLKEM768` `0x11EC` / `MLKEM1024`).
-    pub fn verify_pqtlsn_session_exchange(
+    /// Check `receipt` under `seat_pins` (SHA3-256 of each seat's ML-DSA-87 key, seat by seat) as
+    /// `https://<domain><well_known_path>` serving `owner_auth_root` as the 64-hex JSON string at
+    /// the top-level member `owner_json_key`, notarized at or after `not_before_unix`.
+    pub fn verify_receipt(
         domain: &str,
         owner_auth_root: [u8; 32],
-        policy: &PqTlsnSessionPolicy,
-        wire: &ExchangeWire,
-        owner_json_path: &[JsonPathSegment<'_>],
-        profile: BinZkProfile,
-        receipt: &PqTlsnSessionExchangeReceipt,
+        receipt: &[u8],
+        seat_pins: &[[u8; 32]],
+        well_known_path: &str,
+        owner_json_key: &str,
+        not_before_unix: u64,
     ) -> Result<Self, NamingError> {
         validate_web_domain(domain)?;
-        if policy.sni_hostname != domain.as_bytes() {
+        let fail = |e: panzk_zktls::ZkTlsError| NamingError::WebAttestationFailed(format!("pqtlsn receipt: {e:?}"));
+        let request_prefix = format!("GET {well_known_path} HTTP/1.1\r\n");
+        let call = NotarizedJsonCall::read(receipt, seat_pins, request_prefix.as_bytes()).map_err(fail)?;
+        if call.verified.server_name != domain.as_bytes() {
             return Err(NamingError::WebAttestationFailed(
-                "PqTlsnSessionPolicy.sni_hostname does not match claimed domain".into(),
+                "the notarized server is not the claimed domain".into(),
             ));
         }
-        let group = policy
-            .group_policy
-            .admits(receipt.attestation.transcript.named_group)
-            .map_err(|e| NamingError::WebAttestationFailed(format!("PQ group rejected: {e:?}")))?;
-        let claim = verify_pqtlsn_session_exchange(
-            policy,
-            wire,
-            Some(owner_json_path),
-            profile,
-            receipt,
-        )
-        .map_err(|e| NamingError::WebAttestationFailed(format!("pqtlsn exchange failed: {e:?}")))?;
-        let Some((val_bytes, _kind)) = claim.value else {
-            return Err(NamingError::WebAttestationFailed(
-                "pqtlsn exchange response missing owner_auth_root JSON claim".into(),
-            ));
-        };
-        let claimed_root = hex_decode_32(&val_bytes).ok_or_else(|| {
-            NamingError::WebAttestationFailed(
-                "pqtlsn owner_auth_root JSON value is not 64-char hex".into(),
-            )
+        let core = &call.verified.statement.core;
+        if core.time_unix < not_before_unix {
+            return Err(NamingError::WebAttestationFailed("the notarization is older than allowed".into()));
+        }
+        let claimed_root = hex_decode_32(call.json_str(owner_json_key).map_err(fail)?.as_bytes()).ok_or_else(|| {
+            NamingError::WebAttestationFailed("owner_auth_root JSON value is not 64-char hex".into())
         })?;
         if !ct_eq_32(&claimed_root, &owner_auth_root) {
             return Err(NamingError::WebAttestationFailed(
-                "pqtlsn response owner_auth_root mismatch".into(),
+                "the domain states another owner_auth_root".into(),
             ));
         }
-        let transcript_digest = receipt.attestation.transcript.digest();
+        let statement_digest = call.statement_digest();
         let attestation_nullifier = tshake32(&[
-            b"DRGNAME/WEB-ATTEST-NF/v1",
+            b"DRGNAME/WEB-ATTEST-NF/v2",
             domain.as_bytes(),
             &owner_auth_root,
-            &transcript_digest,
+            &statement_digest,
         ]);
         Ok(Self {
             domain: domain.to_string(),
             owner_auth_root,
-            named_group: group,
-            transcript_digest,
-            attestation_nullifier,
-        })
-    }
-
-    /// Verify a `(t, N)` PQ notary [`PqTlsnQuorumAttestation`] over TLS 1.3 `X25519MLKEM768` /
-    /// post-quantum group binding `sni_hostname == domain` and `owner_auth_root`.
-    pub fn verify_pqtlsn_quorum_attestation(
-        domain: &str,
-        owner_auth_root: [u8; 32],
-        committee: &PqTlsnCommittee,
-        group_policy: &PqGroupPolicy,
-        wire: &ExchangeWire,
-        attestation: &PqTlsnQuorumAttestation,
-    ) -> Result<Self, NamingError> {
-        validate_web_domain(domain)?;
-        let group = group_policy
-            .admits(attestation.transcript.named_group)
-            .map_err(|e| NamingError::WebAttestationFailed(format!("PQ group rejected: {e:?}")))?;
-        if attestation.transcript.sni_hostname != domain.as_bytes() {
-            return Err(NamingError::WebAttestationFailed(
-                "pqtlsn transcript SNI hostname does not match claimed domain".into(),
-            ));
-        }
-        let transcript_digest = attestation
-            .verify(committee, group_policy, wire)
-            .map_err(|e| NamingError::WebAttestationFailed(format!("quorum verify failed: {e:?}")))?;
-        let attestation_nullifier = tshake32(&[
-            b"DRGNAME/WEB-ATTEST-NF/v1",
-            domain.as_bytes(),
-            &owner_auth_root,
-            &transcript_digest,
-        ]);
-        Ok(Self {
-            domain: domain.to_string(),
-            owner_auth_root,
-            named_group: group,
-            transcript_digest,
+            named_group: core.group,
+            statement_digest,
             attestation_nullifier,
         })
     }
@@ -2246,12 +2195,15 @@ impl VerifiedWebAttestation {
         self.owner_auth_root
     }
 
-    pub fn named_group(&self) -> PqNamedGroup {
+    /// The TLS `NamedGroup` of the notarized session (one of pqtlsn's post-quantum groups,
+    /// `pqtlsn_wire::table::Group`).
+    pub fn named_group(&self) -> u16 {
         self.named_group
     }
 
-    pub fn transcript_digest(&self) -> Digest50 {
-        self.transcript_digest
+    /// Keccak-256 of the signed statement.
+    pub fn statement_digest(&self) -> [u8; 32] {
+        self.statement_digest
     }
 
     pub fn attestation_nullifier(&self) -> [u8; 32] {
@@ -5484,17 +5436,6 @@ mod tests {
             SecAccessPolicy, SecGatedProfile, WitnessKemParams, wibe_dkg_deal_seat_with_rng,
             wibe_dkg_derive_master_pk,
         };
-        use panzk_zktls::pqtlsn_bridge::{
-            GROUP_SECP256R1, GROUP_X25519_MLKEM768, PQTLSN_BRIDGE_DOMAIN,
-            PQTLSN_ENGINE_AUTHENTICATED, PqSeatPin, PqSeatScheme, PqTlsnCommittee,
-            PqTlsnDeferredTranscript, PqTlsnQuorumAttestation, PqTlsnReleaseBinding,
-            PqTlsnSeatEndorsement,
-        };
-        use panzk_zktls::{ExchangeWire, WireRecord};
-        use qsag_cred::{
-            MlDsaLevel, ml_dsa_keygen_from_seed as mldsa_keygen,
-            ml_dsa_sign_deterministic as mldsa_sign,
-        };
 
         let scope = tshake32(&[b"TEST/4MODE-UNIFIED/v1"]);
         let mut dir = ObliviousDirectory::new(scope, 8, 50).expect("dir");
@@ -5540,119 +5481,44 @@ mod tests {
             .expect("register ScopedPublic");
         assert_eq!(dir.scoped_public_kem_ct(sdsi_slot), Some(&sdsi_kem_ct));
 
-        // Mode 3 (`WebAttested`): Gate `ember.software` via live `panzk-zktls` TLS 1.3 `X25519MLKEM768`!
-        let (web_c, web_g, web_owner) = test_custody(43);
+        // Mode 3 (`WebAttested`): `alice.test` serves its owner root at `/.well-known/dregg.json`,
+        // notarized by one pqtlsn seat (the `web-owner` fixture). The record's `pk_prf` and
+        // `owner_cap_commit` are the ones whose `compute_owner_root` the page states.
+        let (web_c, _, _) = test_custody(43);
         let web_rec = NamingRecord {
             ek_mlkem1024: *web_c.mlkem1024_encapsulation_key(),
-            pk_prf: web_c.pk_prf(),
+            pk_prf: [0x43; 32],
             onion_intro_surb: test_onion_surb(63),
             onion_surb_mode: AffineSurbMode::SingleMac,
-            owner_cap_commit: web_g,
+            owner_cap_commit: [0x44; 32],
             lease_era: 100,
             record_seq: 0,
         };
-        assert_eq!(compute_owner_root(&web_rec.pk_prf, &web_rec.owner_cap_commit), web_owner);
-        // Build a real 2-of-3 ML-DSA-87 PQ-TLSN notary quorum attesting `ember.software` under X25519MLKEM768!
-        let keys: Vec<_> = (0..3u8)
-            .map(|i| mldsa_keygen(MlDsaLevel::MlDsa87, &[0x70 + i; 32]))
-            .collect();
-        let pins: Vec<_> = keys
-            .iter()
-            .map(|(pk, _)| PqSeatPin::from_public_key(PqSeatScheme::MlDsa87, pk).unwrap())
-            .collect();
-        let committee = PqTlsnCommittee::new(2, pins).unwrap();
-        let group_policy = PqGroupPolicy::Exact(PqNamedGroup::X25519MlKem768);
-        let wire = ExchangeWire {
-            request_seq: 0,
-            request: WireRecord {
-                ciphertext: b"GET /.well-known/dregg.json HTTP/1.1\r\nHost: ember.software\r\n\r\n".to_vec(),
-                tag: [0x11; 16],
-            },
-            response_seq: 0,
-            response: WireRecord {
-                ciphertext: b"HTTP/1.1 200 OK\r\n\r\n{\"owner\":\"ok\"}".to_vec(),
-                tag: [0x22; 16],
-            },
+        let web_owner = compute_owner_root(&web_rec.pk_prf, &web_rec.owner_cap_commit);
+        let web_receipt = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/web-owner.pqtlsn"
+        ));
+        let web_pins: Vec<[u8; 32]> = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/web-owner.pins.hex"
+        ))
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| hex_decode_32(l.trim().as_bytes()).expect("pin is 64 hex"))
+        .collect();
+        let verify_web = |domain: &str, owner: [u8; 32], pins: &[[u8; 32]], path: &str| {
+            VerifiedWebAttestation::verify_receipt(domain, owner, web_receipt, pins, path, "owner_auth_root", 0)
         };
-        let (req_record_digest, resp_record_digest) = wire.record_digests().unwrap();
-        let transcript = PqTlsnDeferredTranscript {
-            threshold: committee.threshold(),
-            committee_size: committee.size(),
-            committee_digest: committee.digest(),
-            share_commitments: vec![[0x31; 50], [0x32; 50], [0x33; 50]],
-            session_id: [0x44; 32],
-            context: [0x55; 32],
-            engine: PQTLSN_ENGINE_AUTHENTICATED,
-            sni_hostname: b"ember.software".to_vec(),
-            timestamp_unix_s: 1_760_000_000,
-            named_group: GROUP_X25519_MLKEM768,
-            cipher_suite: 0x1303, // TLS_CHACHA20_POLY1305_SHA256
-            hello_hash: [0x66; 32],
-            handshake_hash: [0x77; 32],
-            opened_shts: [0x88; 32],
-            request_seq: 0,
-            req_record_digest,
-            response_seq: 0,
-            resp_record_digest,
-            release_binding: PqTlsnReleaseBinding::Deferred {
-                sats_commit: [0x91; 32],
-                pad_commit: [0x92; 32],
-                release_lock: [0x93; 32],
-            },
-        };
-        let sign_msg = transcript.signing_message();
-        let e0 = PqTlsnSeatEndorsement {
-            seat: 0,
-            scheme: PqSeatScheme::MlDsa87,
-            public_key: keys[0].0.clone(),
-            signature: mldsa_sign(&keys[0].1, &sign_msg, PQTLSN_BRIDGE_DOMAIN).unwrap(),
-        };
-        let e2 = PqTlsnSeatEndorsement {
-            seat: 2,
-            scheme: PqSeatScheme::MlDsa87,
-            public_key: keys[2].0.clone(),
-            signature: mldsa_sign(&keys[2].1, &sign_msg, PQTLSN_BRIDGE_DOMAIN).unwrap(),
-        };
-        let pq_att = PqTlsnQuorumAttestation::assemble(transcript.clone(), vec![e0, e2]);
-        let verified_web = VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
-            "ember.software",
-            web_owner,
-            &committee,
-            &group_policy,
-            &wire,
-            &pq_att,
-        )
-        .expect("X25519MLKEM768 WebAttested verification succeeds");
-        // Classical secp256r1 downgrade MUST be rejected fail-closed!
-        let mut classical_tr = transcript.clone();
-        classical_tr.named_group = GROUP_SECP256R1;
-        let classical_att = PqTlsnQuorumAttestation::assemble(classical_tr, pq_att.endorsements.clone());
-        assert!(
-            VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
-                "ember.software",
-                web_owner,
-                &committee,
-                &group_policy,
-                &wire,
-                &classical_att,
-            )
-            .is_err(),
-            "classical secp256r1 downgrade MUST be rejected!"
-        );
-        // Wrong domain SNI MUST be rejected!
-        assert!(
-            VerifiedWebAttestation::verify_pqtlsn_quorum_attestation(
-                "evil.github.io",
-                web_owner,
-                &committee,
-                &group_policy,
-                &wire,
-                &pq_att,
-            )
-            .is_err()
-        );
+        let verified_web = verify_web("alice.test", web_owner, &web_pins, "/.well-known/dregg.json")
+            .expect("the fixture attests alice.test's owner root");
+        // Another domain, another owner root, other seats or another path are each refused.
+        assert!(verify_web("bob.test", web_owner, &web_pins, "/.well-known/dregg.json").is_err());
+        assert!(verify_web("alice.test", [0x99; 32], &web_pins, "/.well-known/dregg.json").is_err());
+        assert!(verify_web("alice.test", web_owner, &[[0x55; 32]], "/.well-known/dregg.json").is_err());
+        assert!(verify_web("alice.test", web_owner, &web_pins, "/.well-known/other.json").is_err());
         dir.register_web_attested(&verified_web, &web_rec)
-            .expect("register WebAttested ember.software");
+            .expect("register WebAttested alice.test");
 
         let trusted_root = dir.finalize_epoch(20).expect("finalize");
         assert_eq!(dir.last_finalized_root(), Some(trusted_root));
@@ -5762,8 +5628,7 @@ mod tests {
         let unregistered_gh = NamingScopeMode::WebAttested {
             domain: "newcomer.github.io".into(),
         };
-        let mut notary_root32 = [0u8; 32];
-        notary_root32.copy_from_slice(&committee.digest()[..32]);
+        let notary_root32 = panzk_zktls::pqtlsn_receipt::seat_pins_digest(&web_pins);
         let delivery_wibe = UnifiedAddressResolver::resolve_and_seal(
             &mut book,
             &unregistered_gh,
