@@ -4,7 +4,7 @@ import Dsig.Curves.Circuits
 /-!
 # `Dsig.Curves.Verify` — the Ed25519 verification equation as one circuit
 
-`verifyCircuit` takes the scalars `S` (words 0..3) and `k` (4..7) and the 32-byte encodings of
+`verifyPiece` takes the scalars `S` (words 0..3) and `k` (4..7) and the 32-byte encodings of
 `A` (words 8..11) and `R` (12..15), and constrains
 
 * the private square roots to decode `A` and `R` (RFC 8032 section 5.1.3: `y` the low 255 bits
@@ -13,8 +13,8 @@ import Dsig.Curves.Circuits
 * `[S] B + [k] (-A) = R` as computed by the Straus–Shamir ladder `Ladder.ladder` over the 256
   bits of `S` and `k`, with the complete extended-coordinates formulas of `Edwards`.
 
-`verifyCircuit_sound` states this about every satisfying trace. `k = SHA-512(R || A || M) mod L`
-is an input here, not yet computed in the circuit. A residue is asserted zero by
+`verifyPiece_sound` states this about every satisfying trace. `Ed25519` adds the computation of
+`k = SHA-512(R || A || M) mod L` and emits the circuit. A residue is asserted zero by
 `zeroPiece`: the four words are `0`, `p` or `2 p`, selected by two mask words.
 -/
 
@@ -200,11 +200,8 @@ def rangePieces : Piece :=
 
 def verifyWords : Nat := rangeBase + 20
 
-/-- The circuit. Public: `k` and the encodings of `A` and `R` (words 4..15). `S` (words 0..3) is
-private, as are the square roots. -/
-def verifyCircuit : SlabCircuit :=
-  Circuits.ofPiece verifyWords ((List.range 12).map (· + 4))
-    (decodePiece ++ compiled.1 ++ zeroPieces ++ rangePieces)
+/-- Decoding, the equation and the range checks: words `0 .. verifyWords - 1`. -/
+def verifyPiece : Piece := decodePiece ++ compiled.1 ++ zeroPieces ++ rangePieces
 
 
 /-! ## Soundness -/
@@ -402,12 +399,12 @@ theorem decodeRows_sound {w : Nat → BitVec 64} {e0 e1 e2 e3 top x0 x1 x2 x3 : 
   have := (w x1).isLt; have := (w x2).isLt; have := (w x3).isLt
   constructor <;> omega
 
-/-- **Soundness of the Ed25519 verification circuit (without the hash).** On every trace
-satisfying `verifyCircuit`, with `encA`, `encR` the values of words 8..11 and 12..15, `S` of words
+/-- **Soundness of decoding, range checks and the verification equation.** On every trace
+satisfying `verifyPiece`, with `encA`, `encR` the values of words 8..11 and 12..15, `S` of words
 0..3 and `bitPairs w scalarBits` the bits of `S` and `k` (words 4..7) from bit 255 down: the
 private words decode `encA` to `A = (xA, yA)` and `encR` to `R = (xR, yR)`, `S < L`, and the
 Straus–Shamir ladder of `[S] B + [k] (-A)` ends at a projective representative of `R`. -/
-theorem verifyCircuit_sound {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (h : verifyCircuit.Sat pubIo w) :
+theorem verifyPiece_sound {w : Nat → BitVec 64} (h : verifyPiece.Sat w) :
     let enc := fun i => limbVal w (wordsLin [i, i + 1, i + 2, i + 3])
     let Q := ladder identity Bpt (negAff (fe w xAw) (fe w yAw)) (edAdd Bpt (negAff (fe w xAw) (fe w yAw)))
       identity (bitPairs w scalarBits)
@@ -416,9 +413,8 @@ theorem verifyCircuit_sound {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (
       enc 0 < ellNat ∧ Q.X - fe w xRw * Q.Z = 0 ∧ Q.Y - fe w yRw * Q.Z = 0 := by
   intro enc Q
   obtain ⟨⟨⟨hd, hc⟩, hz⟩, hrng⟩ := by
-    have := Circuits.ofPiece_sat h
-    simp only [Piece.sat_append] at this
-    exact this
+    simp only [verifyPiece, Piece.sat_append] at h
+    exact h
   have hh := compile_sound w eqnProg inputRegs [fe w xAw, fe w yAw, fe w xRw, fe w yRw] 26
     (inputs_hold w) eqnProg_wf hc
   obtain ⟨e1, e2, e3, e4⟩ := eqnProg_eval w (fe w xAw) (fe w yAw) (fe w xRw) (fe w yRw)
