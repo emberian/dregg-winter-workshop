@@ -25,6 +25,15 @@ inner PCS at the state and claim already bound by SFJ1.
 | Issue after registration | 3.27 s | 3.40 s |
 | Cold decision after registration | 240 ms | 382 ms |
 
+The remaining native receipt sections are concrete. GKR proof bodies
+are 48,816 and 49,776 bytes, unified argument bodies are 6,504 and
+7,344 bytes, and the retained inner PCS openings are 307,584 and
+343,384 bytes. The receiver still reconstructs the registered query
+responses at 124 extension coordinates per view. The forest circuit
+has 11,114 and 12,455 active extension rows, with 1,551 and 2,082
+duplex calls. The cold decision times above include all these native
+checks and the new SFO1 proof. They do not isolate a component timing.
+
 Both receivers used independent processes with their own checkpoint
 image and pin. A changed, re-encoded stage-two Merkle sibling kept the
 SFJ1 prefix and opening codec valid. The issuer produced complete
