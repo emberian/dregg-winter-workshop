@@ -45,10 +45,17 @@ structure Shape where
   terms : Nat
   verifierTerms : Nat
   mulRows : Nat := 0
+  /-- Words a lane gives its links (committed in the lane's stride). -/
+  linkWords : Nat := 0
+  /-- Linked word ports a lane, and links a lane. -/
+  linkPorts : Nat := 0
   links : Nat := 0
   deriving Repr, DecidableEq
 
-def Shape.committedBits (s : Shape) : Nat := 64 * s.lanes * stride s.words
+/-- The words a lane commits: its own and its link words. -/
+def Shape.laneWords (s : Shape) : Nat := s.words + s.linkWords
+
+def Shape.committedBits (s : Shape) : Nat := 64 * s.lanes * stride s.laneWords
 
 /-- Linear terms of a row: its three operands' terms. -/
 def rowTerms (r : SlabAndRow) : Nat := r.a.terms.length + r.b.terms.length + r.c.terms.length
@@ -68,28 +75,31 @@ structure Prices where
   openPerStrideWord : Nat
   perRow : Nat
   perTerm : Nat
-  perLinkLane : Nat
+  perLink : Nat
+  perLinkPort : Nat
   perMulRow : Nat
   verifierPerTerm : Nat
   calibration : String
 
-/-- `circuit-ir`'s and `intmul`'s measurements, 2026-12-17, one persvati Zen 5 core at 4.0 GHz,
-SIMD lanes of one template (4,096 to 65,536 lanes, slope), `dsig-slab` at `ffd35e744`
-(`panzk-zkvm` tests `checked_lanes.rs` `family_cost`/`lanes_cost` and `word_and_terms.rs`):
-commitment 0.133 µs and opening 0.24 to 0.27 µs per stride word per lane, a word-AND row 0.32
-to 0.47 µs (midpoint taken) plus 0.014 µs per linear term, an adjacent link 9 to 11 µs per lane,
-the verifier 37 ns per linear term it reads; a 64×64 multiplier row 23 µs in the hiding mode
-(`intmul`, same core). -/
+/-- `circuit-ir`'s lane-form measurement and `intmul`'s, 2026-12-17, one persvati Zen 5 core at
+4.0 GHz, SIMD lanes of one template (slope from 4,096 to 65,536 lanes), `dsig-slab` at
+`56392896f` (`panzk-zkvm` tests `checked_lanes.rs`, `word_and_terms.rs`): commitment 0.133 µs
+and opening 0.28 µs per stride word per lane, the stride counting link words; 0.40 µs per
+word-AND row with its terms (0.32 µs a row and about 14 ns a linear term); a link about 0.3 µs
+plus 0.02 µs per linked word port; the verifier 37 ns per linear term it reads; a 64×64
+multiplier row 23 µs in the hiding mode (`intmul`, same core). -/
 def circuitIr : Prices :=
-  { commitPerStrideWord := 133000, openPerStrideWord := 255000, perRow := 395000,
-    perTerm := 14000, perLinkLane := 10000000, perMulRow := 23000000, verifierPerTerm := 37,
-    calibration := "persvati Zen 5 4.0 GHz, one core, dsig-slab ffd35e744 (circuit-ir, intmul, 2026-12-17)" }
+  { commitPerStrideWord := 133000, openPerStrideWord := 280000, perRow := 320000,
+    perTerm := 14000, perLink := 300000, perLinkPort := 20000, perMulRow := 23000000,
+    verifierPerTerm := 37,
+    calibration := "persvati Zen 5 4.0 GHz, one core, dsig-slab 56392896f (circuit-ir, intmul, 2026-12-17)" }
 
 /-- The prover's time: per lane, the stride's commitment and opening, the rows, the terms, the
 links and the multiplier rows. -/
 def proverPs (p : Prices) (s : Shape) : Nat :=
-  s.lanes * (stride s.words * (p.commitPerStrideWord + p.openPerStrideWord)
-    + s.rows * p.perRow + s.terms * p.perTerm + s.links * p.perLinkLane + s.mulRows * p.perMulRow)
+  s.lanes * (stride s.laneWords * (p.commitPerStrideWord + p.openPerStrideWord)
+    + s.rows * p.perRow + s.terms * p.perTerm + s.links * p.perLink + s.linkPorts * p.perLinkPort
+    + s.mulRows * p.perMulRow)
 
 /-- The verifier's circuit-side time: the terms it reads. -/
 def verifierPs (p : Prices) (s : Shape) : Nat := s.verifierTerms * p.verifierPerTerm
@@ -111,13 +121,16 @@ def hidingClass (target : Target) (bits bank : Nat) : Option Row :=
 /-! ## Against a measured lane
 
 `svmexec` (2026-12-17, 293619c36): 65,536 lanes of one lifted sBPF path, 180 words and 131 rows a
-lane, one link, 151 µs per lane on one core: commitment 32, rows 46, links 11, opening 62. The
-prices above, measured on other circuits, predict commitment 34.0, opening 65.3, rows 51.7 plus
-the terms (not reported) and links 10: 161 µs without the terms, 6.7 percent over. -/
+lane, one link of 83 word ports, 151 µs per lane on one core: commitment 32, rows 46, links 11,
+opening 62. `circuit-ir`'s prices, measured on other circuits, predict commitment 34.0, opening
+71.7, rows 41.9 plus the terms (not reported; at 14 ns each, 300 terms would be 4.2) and the link
+2.0: 149.6 µs before the terms. The links' 11 µs is the older link prover's (9 to 11 µs for 83
+ports, against 1.7 µs for 28 ports now). -/
 
-def svmexecLane : Shape := { words := 180, rows := 131, terms := 0, verifierTerms := 0, links := 1 }
+def svmexecLane : Shape :=
+  { words := 180, rows := 131, terms := 0, verifierTerms := 0, links := 1, linkPorts := 83 }
 
 #guard stride 180 = 256
-#guard proverPs circuitIr svmexecLane = 161073000
+#guard proverPs circuitIr svmexecLane = 149608000
 
 end Dsig.Cost.Circuit
