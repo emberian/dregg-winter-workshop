@@ -1816,12 +1816,13 @@ mod tests {
             assert!(SlabCircuitProof::from_wire_bytes(&trailing).is_err());
             assert!(SlabCircuitProof::from_wire_bytes(&wire[..wire.len() - 1]).is_err());
             assert_eq!(proof.shout_proofs.len(), 2, "one shared-address SelfShoutCo per read table");
+            assert_eq!(proof.mul_proofs.len(), 1, "one IntMulCo for the 64-bit rows");
             assert_eq!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &proof), Ok(()));
 
             assert!(verify_slab_circuit(&c, &[pub_io[0] ^ 1, pub_io[1]], b"ctx", profile, &proof).is_err());
             assert!(verify_slab_circuit(&c, &pub_io, b"other", profile, &proof).is_err());
             let mut no_mul = proof.clone();
-            no_mul.mul_proof = None;
+            no_mul.mul_proofs.clear();
             assert_eq!(
                 verify_slab_circuit(&c, &pub_io, b"ctx", profile, &no_mul),
                 Err(SlabCircuitError::ProofShape)
@@ -1833,11 +1834,7 @@ mod tests {
             assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_and).is_err());
 
             let mut bad_mul = proof.clone();
-            bad_mul
-                .mul_proof
-                .as_mut()
-                .unwrap()
-                .tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
+            bad_mul.mul_proofs[0].tamper_for_test(|inner, _, _, _| inner.seg_val ^= BinExt::ONE);
             assert!(verify_slab_circuit(&c, &pub_io, b"ctx", profile, &bad_mul).is_err());
 
             let mut bad_shout = proof.clone();
@@ -2068,9 +2065,10 @@ mod tests {
     /// Whole-proof zero knowledge for a full [`LoadedSlabCircuit`] (`WordAndCo` + `IntMulCo` +
     /// two `SelfShoutCo`s + `Wiring`) under `ZKU1`: two distinct valid witnesses
     /// sharing the same `pub_io` produce the EXACT SAME complete proof view (every coprocessor's
-    /// padded inner proof and product-check wires, padded claim-batch rounds, clear `m~(r)`,
-    /// folded `WordClaim`, and `UniformPlan::open_bound` PCS opening) under shifted bank slots and
-    /// shifted uniform words.
+    /// padded inner proof and product-check wires, the multiplier's clear `columns`, padded
+    /// claim-batch rounds, clear `m~(r)`, folded `WordClaim`, and `UniformPlan::open_bound` PCS
+    /// opening) under shifted bank slots, a shifted multiplier mask segment and shifted uniform
+    /// words.
     #[test]
     fn slab_circuit_two_witnesses_one_whole_uniform_proof_view() {
         use crate::claim_batch::{claim_batch_clear_rounds_at, prove_claim_batch_hidden, verify_claim_batch_hidden};
@@ -2095,7 +2093,7 @@ mod tests {
         let shapes = plan.shapes();
         let statement = c.statement_bytes(&pub_io, b"two-witness-slab-circuit");
         let data_a = c.fill_table_words(&plan, &w_a, &statement, &mut XofRng::from_seed([1; 32]));
-        let data_b = c.fill_table_words(&plan, &w_b, &statement, &mut XofRng::from_seed([2; 32]));
+        let mut data_b = c.fill_table_words(&plan, &w_b, &statement, &mut XofRng::from_seed([2; 32]));
         assert_ne!(data_a, data_b);
 
         let cop_slots = cop_mask_slots(&shapes);
@@ -2107,7 +2105,8 @@ mod tests {
         let n_words = reserved.committed_words();
 
         let sh_and = plan.word_co.hidden_shape(&plan.layout);
-        let mul_co = plan.mul_co.as_ref().unwrap();
+        assert_eq!(plan.mul_cos.len(), 1, "one multiplier, for the 64-bit row");
+        let mul_co = &plan.mul_cos[0];
         let sh_mul = mul_co.hidden_shape(&plan.layout);
         let sh_s0 = plan.shout_cos[0].hidden_shape(&plan.layout);
         let sh_s1 = plan.shout_cos[1].hidden_shape(&plan.layout);
@@ -2199,14 +2198,25 @@ mod tests {
             .chain(proofs_a.0.inner().inner.iter().flatten().copied())
             .chain(core::iter::once(proofs_a.0.inner().seg_val))
             .collect();
-        let sent_mul: Vec<BinExt> = gp_sent(&proofs_a.1.inner().base_gkr).into_iter()
-            .chain(gp_sent(&proofs_a.1.inner().mul_gkr))
-            .chain(core::iter::once(proofs_a.1.inner().q_val))
-            .chain(proofs_a.1.inner().bilin.iter().flatten().copied())
-            .chain(proofs_a.1.inner().bilin_finals)
-            .chain(proofs_a.1.inner().linear.iter().flatten().copied())
-            .chain(core::iter::once(proofs_a.1.inner().seg_val))
+        // The multiplier's padded fields in the order `IntMulCo::prove_in` sends them; `columns`
+        // goes in the clear and is not among them.
+        let mp = proofs_a.1.inner();
+        let sent_mul: Vec<BinExt> = core::iter::once(mp.root)
+            .chain(gp_sent(&mp.var_gkr))
+            .chain(core::iter::once(mp.twist_mask))
+            .chain(mp.twist.iter().flatten().copied())
+            .chain(core::iter::once(mp.base_eval))
+            .chain(mp.b_bits.iter().copied())
+            .chain(gp_sent(&mp.base_gkr))
+            .chain(gp_sent(&mp.prod_gkr))
+            .chain(mp.a_bits.iter().copied())
+            .chain(mp.c_bits.iter().copied())
+            .chain(mp.gather.iter().flatten().copied())
+            .chain(core::iter::once(mp.seg_val))
+            .chain(mp.mask_rounds.iter().flatten().copied())
+            .chain(core::iter::once(mp.mask_val))
             .collect();
+        assert_eq!(sent_mul.len(), mul_co.hidden_shape(&plan.layout).sends);
         let shout_sent = |s: &SelfShoutProof| -> Vec<BinExt> {
             core::iter::once(s.read)
                 .chain(s.k_rounds.iter().flatten().copied())
@@ -2266,6 +2276,30 @@ mod tests {
                 }
             }
             bank_b[base..base + shape.slots()].copy_from_slice(&pads);
+        }
+
+        // The multiplier's `columns[i] = s_i + q_i` are sent in the clear, `q_i` the field element
+        // in words `8 i .. 8 i + 5` of its mask segment, and `s_i` a function of the witness and
+        // of challenges drawn before the columns. Those challenges are the same in A's run and in
+        // B's explanation (every padded message before them is explained to be A's), so B's
+        // explaining pass reads `s_B + q_B`, and adding `columns_A + columns_B` to B's mask
+        // makes B send A's columns. The explanation below then runs on the shifted mask.
+        {
+            let mut tb = t_post_root.clone();
+            let mut scratch = vec![BinExt::ZERO; total_slots];
+            explain_one(&plan.layout, &plan.word_co, 0, bases[0], &data_b, &proofs_a.0, &sent_and, &mut scratch, &mut tb);
+            tb.absorb_word(LABEL_RUN, 1);
+            let mut tx = Tx::explaining(&mut tb, &sent_mul);
+            let bits_b = crate::slab::Bits { layout: &plan.layout, words: &data_b };
+            let (inner_b, _) = mul_co.prove_in(&bits_b, &mut XofRng::from_seed([0; 32]), &mut tx).unwrap();
+            assert_ne!(inner_b.columns, mp.columns, "witness B's own mask sends other columns");
+            let mask = plan.layout.word_range(mul_co.mask);
+            for (i, (&ca, &cb)) in mp.columns.iter().zip(&inner_b.columns).enumerate() {
+                let delta = ca ^ cb;
+                for l in 0..5 {
+                    data_b[mask.start + 8 * i + l] ^= delta.0[l].0;
+                }
+            }
         }
 
         let mut bank_b = vec![BinExt::ZERO; total_slots];
