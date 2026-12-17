@@ -56,6 +56,22 @@
 //! Slope 4,096 to 65,536: 152 / 81 us per lane: commitment 34 / 17, lane rows 46 / 20, links
 //! 11 / 9, opening 62 / 35.
 //!
+//! *The lane form* (`CHECKED_LANES_FORM=lanes`, `sixteen_lane_form_lanes`):
+//! `spl_token_transfer_checked_lanes.slbc` (Lean `SolanaLift.CheckedElim.checkedLanes`,
+//! `checkedLanes_relation`) is 22 rows over 23 words (122 terms) with no public words; each of the
+//! 174 port positions is a lane word, a constant or a free value
+//! (`spl_token_transfer_checked_lanes.forms`). The links hold the word positions: every state
+//! position is a word on both sides, one constant on both sides, or one free value on both sides
+//! (passed through), and the published positions that are words go in the instruction table. The
+//! receiver checks the rest (`Template::receiver`): constant state positions at the start and
+//! the end, each passed-through free value at the start, at the end and in every lane's published
+//! positions that name it (the authority), constant published positions. A lane commits 2^11 bits
+//! (32 words, 26 used); the constant-one word is lane word 15, fixed by the circuit's first row.
+//! Same tree and settings: 4,096 lanes 72.9 ms (commitment 5.3, rows 32.5, links 7.4, opening
+//! 27.7), 205 KB, verification 1.7 ms, 43 MiB peak; 65,536 lanes 1.53 s (258, 572, 114, 583),
+//! 292 KB, verification 5.5 ms, 598 MiB peak; slope 23.7 us per lane: commitment 4.1, rows 8.8,
+//! links 1.7, opening 9.0.
+//!
 //! *A family of N instances, three ways* (`family_cost`; same words, instance `u` at word
 //! `u * 256`, no links; same session): N flat copies as `SLBC` v1 AND rows, one `SLBC` v2
 //! `UniformRowBlock` of N instances, and one [`SimdWordAndCo`] of N lanes. Transparent (one
@@ -77,6 +93,7 @@
 //! CHECKED_FAMILY=16,256,4096 \
 //!   cargo test --locked -p panzk-zkvm --test checked_lanes -- --ignored --nocapture family_cost
 //! ```
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -96,6 +113,9 @@ const WPRG: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_
 const CHAIN: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked.chain");
 const ELIM_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_elim.slbc");
 const ELIM_KEEP: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_elim.keep");
+const LANES_SLBC: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.slbc");
+const LANES_KEEP: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.keep");
+const LANES_FORMS: &[u8] = include_bytes!("../../../../solana-lift/artifacts/spl_token_transfer_checked_lanes.forms");
 const STATEMENT: &[u8] = b"panzk-zkvm/checked-lanes/v1";
 const SEG: &str = "lanes";
 
@@ -105,21 +125,64 @@ enum Circuit {
     /// The emitted step rows (`.wprg`) over the whole solved trace.
     Trace,
     /// The reduced circuit of linear witness elimination (`_elim.slbc`) over the trace words
-    /// `_elim.keep` names.
+    /// `_elim.keep` names; its `pubIoWords` are the ports.
     Reduced,
+    /// The lane form (`_lanes.slbc`, Lean `SolanaLift.CheckedElim.checkedLanes`) over the trace
+    /// words `_lanes.keep` names: no public words, and every port position a lane word, a constant
+    /// or a free value (`_lanes.forms`).
+    Lanes,
+}
+
+/// Where one port position's value is in a lane (Lean `PortForm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortForm {
+    Word(usize),
+    Const(u64),
+    /// A value of the lane that no word holds, named by its number.
+    Free(u64),
+}
+
+fn u32s(bytes: &[u8]) -> Vec<usize> {
+    bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect()
+}
+
+/// `.forms`: per position a kind byte (0 word, 1 constant, 2 free value) and a `u64` LE payload.
+fn port_forms(bytes: &[u8]) -> Vec<PortForm> {
+    assert_eq!(bytes.len() % 9, 0);
+    bytes
+        .chunks_exact(9)
+        .map(|b| {
+            let v = u64::from_le_bytes(b[1..].try_into().unwrap());
+            match b[0] {
+                0 => PortForm::Word(v as usize),
+                1 => PortForm::Const(v),
+                2 => PortForm::Free(v),
+                k => panic!("port form kind {k}"),
+            }
+        })
+        .collect()
 }
 
 /// The circuit, its ports and the lane geometry, all read from the emitted bytes.
 struct Template {
     step: StepProgram,
     system: WordSystem,
-    /// [`Circuit::Reduced`]: the loaded circuit and, per lane word `k`, the trace word `keep[k]`.
+    /// [`Circuit::Reduced`] and [`Circuit::Lanes`]: the loaded circuit and, per lane word `k`, the
+    /// trace word `keep[k]`.
     reduced: Option<(LoadedSlabCircuit, Vec<usize>)>,
+    /// Per port position, state_in (`s`) ++ published (`p`) ++ state_out (`s`) ++ [one], its form.
+    ports: Vec<PortForm>,
+    s: usize,
+    p: usize,
+    /// The state positions that are lane words on both sides, linked lane to lane, and their
+    /// input and output words.
+    chained: Vec<usize>,
     state_in: Vec<usize>,
     state_out: Vec<usize>,
+    /// The published positions that are lane words, and their words.
+    public_pos: Vec<usize>,
     public: Vec<usize>,
-    /// The constant-one word: `oneW`, the first word after the declared inputs, in the trace;
-    /// the last `pubIoWords` entry of the reduced circuit.
+    /// The constant-one word (the trace's `oneW`, the first word after the declared inputs).
     one: usize,
     /// The link words, the first three past the circuit's words.
     next: usize,
@@ -130,29 +193,56 @@ struct Template {
 
 impl Template {
     fn load(circuit: Circuit) -> Self {
+        use PortForm::*;
         let step = StepProgram::from_lean_wprg(WPRG).unwrap();
         let ports = step.program().ports().clone();
-        let (system, reduced, state_in, public, state_out, one) = match circuit {
+        let (s, p) = (ports.state_in.len(), ports.public.len());
+        let (system, reduced, forms) = match circuit {
             Circuit::Trace => {
                 let bundle = WordCircuitBundle::from_lean_wprg_bytes(WPRG).unwrap();
                 assert!(bundle.mul_rows.is_empty());
-                (bundle.and_system, None, ports.state_in, ports.public, ports.state_out, bundle.input_words)
+                let words = ports.state_in.iter().chain(&ports.public).chain(&ports.state_out).chain([&bundle.input_words]);
+                (bundle.and_system, None, words.map(|&w| Word(w)).collect::<Vec<_>>())
             }
             Circuit::Reduced => {
                 let c = LoadedSlabCircuit::from_slbc_bytes(ELIM_SLBC).unwrap();
                 assert!(c.is_word_and_only());
-                let keep: Vec<usize> =
-                    ELIM_KEEP.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+                let keep = u32s(ELIM_KEEP);
                 assert_eq!(keep.len(), c.num_words());
                 // `pubIoWords`: state_in ++ published ++ state_out ++ [one], entries may repeat.
-                let (s, p) = (ports.state_in.len(), ports.public.len());
-                let io = c.pub_io_words().to_vec();
-                assert_eq!(io.len(), 2 * s + p + 1);
-                let system = c.word_system().unrolled();
-                let (state_in, public, state_out) = (io[..s].to_vec(), io[s..s + p].to_vec(), io[s + p..2 * s + p].to_vec());
-                (system, Some((c, keep)), state_in, public, state_out, io[2 * s + p])
+                let forms = c.pub_io_words().iter().map(|&w| Word(w)).collect();
+                (c.word_system().unrolled(), Some((c, keep)), forms)
+            }
+            Circuit::Lanes => {
+                let c = LoadedSlabCircuit::from_slbc_bytes(LANES_SLBC).unwrap();
+                let system = c.pure_and_system().expect("the lane form is AND rows without public words");
+                let keep = u32s(LANES_KEEP);
+                assert_eq!(keep.len(), c.num_words());
+                (system, Some((c, keep)), port_forms(LANES_FORMS))
             }
         };
+        assert_eq!(forms.len(), 2 * s + p + 1);
+        let Word(one) = forms[2 * s + p] else { panic!("the constant-one position is not a lane word") };
+        // A state position is a word on both sides (linked), one constant on both sides, or one
+        // free value on both sides (passed through every lane; the receiver checks it).
+        let mut chained = Vec::new();
+        for j in 0..s {
+            match (forms[j], forms[s + p + j]) {
+                (Word(_), Word(_)) => chained.push(j),
+                (Const(a), Const(b)) => assert_eq!(a, b, "state position {j}: no step follows another"),
+                (Free(a), Free(b)) if a == b => {}
+                pair => panic!("state position {j}: no link for {pair:?}"),
+            }
+        }
+        let word = |k: usize| match forms[k] {
+            Word(w) => w,
+            f => unreachable!("{f:?}"),
+        };
+        let state_in = chained.iter().map(|&j| word(j)).collect();
+        let state_out = chained.iter().map(|&j| word(s + p + j)).collect();
+        let public_pos: Vec<usize> = (0..p).filter(|&i| matches!(forms[s + i], Word(_))).collect();
+        let public = public_pos.iter().map(|&i| word(s + i)).collect();
+
         let n = system.word_count;
         let word_vars = system.transparent_word_vars();
         assert!(n + 3 <= 1 << word_vars, "no room for the link words in a lane");
@@ -169,22 +259,108 @@ impl Template {
             only_one && holds(1) && !holds(0)
         });
         assert!(pins_one, "no row fixes the constant-one word");
-        Self { step, system, reduced, state_in, state_out, public, one, next: n, first: n + 1, last: n + 2, word_vars }
+        Self {
+            step,
+            system,
+            reduced,
+            ports: forms,
+            s,
+            p,
+            chained,
+            state_in,
+            state_out,
+            public_pos,
+            public,
+            one,
+            next: n,
+            first: n + 1,
+            last: n + 2,
+            word_vars,
+        }
+    }
+
+    /// The lane word of state position `j`, on the input side or the output side.
+    fn state_word(&self, j: usize, output: bool) -> usize {
+        match self.ports[if output { self.s + self.p + j } else { j }] {
+            PortForm::Word(w) => w,
+            f => panic!("state position {j} is {f:?}"),
+        }
     }
 
     /// A lane's words from its solved trace `w`, which ran from `before` on the published words
-    /// `x` to `after`: the trace itself, or the words `keep` names, which satisfy the reduced
-    /// circuit with ports `before ++ x ++ after ++ [1]`.
+    /// `x` to `after`: the trace itself, or the words `keep` names, which satisfy the circuit
+    /// (with ports `before ++ x ++ after ++ [1]` when it has public words); the port forms hold.
     fn lane(&self, before: &[u64], x: &[u64], after: &[u64], w: &[u64]) -> Vec<u64> {
-        match &self.reduced {
+        let io: Vec<u64> = before.iter().chain(x).chain(after).chain(&[1]).copied().collect();
+        let lane = match &self.reduced {
             None => w.to_vec(),
             Some((c, keep)) => {
                 let lane: Vec<u64> = keep.iter().map(|&k| w[k]).collect();
-                let io: Vec<u64> = before.iter().chain(x).chain(after).chain(&[1]).copied().collect();
-                c.check_witness(&io, &lane).unwrap();
+                c.check_witness(if c.pub_io_len() == 0 { &[] } else { &io }, &lane).unwrap();
                 lane
             }
+        };
+        self.check_ports(&io, &lane).unwrap_or_else(|k| panic!("port position {k}"));
+        lane
+    }
+
+    /// Lean `forms.map (eval w f) = s ++ x ++ t ++ [1]` for some free values `f`: a word position
+    /// holds its lane word, a constant position its constant, positions naming one free value one
+    /// value.
+    fn check_ports(&self, io: &[u64], lane: &[u64]) -> Result<(), usize> {
+        let mut free = HashMap::new();
+        for (k, (&f, &v)) in self.ports.iter().zip(io).enumerate() {
+            let holds = match f {
+                PortForm::Word(w) => lane[w] == v,
+                PortForm::Const(c) => c == v,
+                PortForm::Free(f) => *free.entry(f).or_insert(v) == v,
+            };
+            if !holds {
+                return Err(k);
+            }
         }
+        Ok(())
+    }
+
+    /// What the receiver checks itself, the port positions that are no lane word: a constant
+    /// state position holds its constant at the start and at the end; a free value of the state is
+    /// passed through every lane, so the start, the end and every lane's published positions
+    /// naming it hold one value; a free value only published holds one value within each lane; a
+    /// constant published position holds its constant in every lane.
+    fn receiver(&self, st: &Statement<'_>) -> Result<(), String> {
+        use PortForm::*;
+        let (s, p) = (self.s, self.p);
+        let mut through = HashMap::new();
+        for j in 0..s {
+            let holds = match self.ports[j] {
+                Word(_) => true,
+                Const(c) => st.start[j] == c && st.end[j] == c,
+                Free(f) => {
+                    let v = *through.entry(f).or_insert(st.start[j]);
+                    st.start[j] == v && st.end[j] == v
+                }
+            };
+            if !holds {
+                return Err(format!("state position {j}"));
+            }
+        }
+        for (u, x) in st.public.iter().enumerate() {
+            let mut own = HashMap::new();
+            for (i, &xi) in x.iter().enumerate().take(p) {
+                let holds = match self.ports[s + i] {
+                    Word(_) => true,
+                    Const(c) => xi == c,
+                    Free(f) => match through.get(&f) {
+                        Some(&v) => xi == v,
+                        None => *own.entry(f).or_insert(xi) == xi,
+                    },
+                };
+                if !holds {
+                    return Err(format!("published position {i} of lane {u}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn stride_vars(&self) -> usize {
@@ -196,23 +372,28 @@ impl Template {
     }
 }
 
-/// The start state, then per lane its published words and its words ([`Template::lane`]).
+/// The start state, then per lane its published words, its words ([`Template::lane`]) and the
+/// state it leaves.
+#[derive(Clone)]
 struct Lanes {
     start: Vec<u64>,
     public: Vec<Vec<u64>>,
     traces: Vec<Vec<u64>>,
+    after: Vec<Vec<u64>>,
 }
 
 impl Lanes {
-    fn end(&self, tpl: &Template) -> Vec<u64> {
-        let w = self.traces.last().unwrap();
-        tpl.state_out.iter().map(|&i| w[i]).collect()
+    fn end(&self) -> &[u64] {
+        self.after.last().unwrap()
+    }
+
+    fn statement(&self) -> Statement<'_> {
+        Statement { public: &self.public, start: &self.start, end: self.end() }
     }
 }
 
 fn chain(tpl: &Template) -> (Vec<u64>, Vec<(Vec<u64>, Vec<u64>)>) {
-    let s = tpl.state_in.len();
-    let p = tpl.public.len();
+    let (s, p) = (tpl.s, tpl.p);
     let words: Vec<u64> = CHAIN.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     assert_eq!((words.len() - s) % (p + s), 0);
     let steps = words[s..].chunks_exact(p + s).map(|x| (x[..p].to_vec(), x[p..].to_vec())).collect();
@@ -226,6 +407,7 @@ fn lanes(tpl: &Template, n: usize) -> Lanes {
     let mut state = start.clone();
     let mut public = Vec::with_capacity(n);
     let mut traces = Vec::with_capacity(n);
+    let mut afters = Vec::with_capacity(n);
     for u in 0..n {
         let x = match steps.get(u) {
             Some((x, _)) => x.clone(),
@@ -244,18 +426,20 @@ fn lanes(tpl: &Template, n: usize) -> Lanes {
         }
         traces.push(tpl.lane(&state, &x, &after, &w));
         public.push(x);
+        afters.push(after.clone());
         state = after;
     }
-    Lanes { start, public, traces }
+    Lanes { start, public, traces, after: afters }
 }
 
-/// The public instruction table: per lane `[1, NEXT, FIRST, LAST, published words..]`.
-fn instructions(public: &[Vec<u64>], lane_vars: usize) -> PublicTable {
+/// The public instruction table: per lane `[1, NEXT, FIRST, LAST, published words..]` (the
+/// published positions that are lane words).
+fn instructions(tpl: &Template, public: &[Vec<u64>], lane_vars: usize) -> PublicTable {
     let n = public.len();
     let rows = (0..n)
         .map(|u| {
             let mut r = vec![1, u64::from(u + 1 < n), u64::from(u == 0), u64::from(u + 1 == n)];
-            r.extend(&public[u]);
+            r.extend(tpl.public_pos.iter().map(|&i| public[u][i]));
             r
         })
         .collect();
@@ -269,7 +453,9 @@ struct Statement<'a> {
     end: &'a [u64],
 }
 
-fn link(tpl: &Template, layout: &Layout, lane_vars: usize, table: PublicTable, start: &[u64], end: &[u64]) -> AdjacentLinkCo {
+/// The links of statement `st`: the chain, the instruction table, the start and the end, over the
+/// lane words of the chained state positions and of the published positions.
+fn link(tpl: &Template, layout: &Layout, lane_vars: usize, st: &Statement<'_>) -> AdjacentLinkCo {
     let seg = layout.id(SEG).unwrap();
     let host = |target, source, record: Vec<usize>, en: usize, values: &[usize]| AdjacentHost {
         seg,
@@ -281,13 +467,14 @@ fn link(tpl: &Template, layout: &Layout, lane_vars: usize, table: PublicTable, s
         ports: vec![LinkPort { en_word: en, addr_word: None, val_words: [en].iter().chain(values).copied().collect() }],
         chain: false,
     };
-    let row = |words: &[u64]| {
-        let r: Vec<u64> = [1].iter().chain(words).copied().collect();
+    let row = |state: &[u64]| {
+        let r: Vec<u64> = [1].into_iter().chain(tpl.chained.iter().map(|&j| state[j])).collect();
         RecordSource::Public(Arc::new(PublicTable { lane_vars: 0, rows: vec![r] }))
     };
     let cols = |c: usize| (0..c).collect::<Vec<_>>();
     let own: Vec<usize> = [tpl.next, tpl.first, tpl.last].iter().chain(&tpl.public).copied().collect();
-    let s = tpl.state_in.len();
+    let s = tpl.chained.len();
+    let table = instructions(tpl, st.public, lane_vars);
     let hosts = vec![
         // Lane u's output state is lane u + 1's input state.
         host(
@@ -300,8 +487,8 @@ fn link(tpl: &Template, layout: &Layout, lane_vars: usize, table: PublicTable, s
         // Lane u's link words and published words are row u of the instruction table.
         host(StaticTarget::Shift(0), RecordSource::Public(Arc::new(table)), cols(1 + own.len()), tpl.one, &own),
         // Lane 0 starts in the start state; the last lane ends in the end state.
-        host(StaticTarget::Row(0), row(start), cols(1 + s), tpl.first, &tpl.state_in),
-        host(StaticTarget::Row(0), row(end), cols(1 + s), tpl.last, &tpl.state_out),
+        host(StaticTarget::Row(0), row(st.start), cols(1 + s), tpl.first, &tpl.state_in),
+        host(StaticTarget::Row(0), row(st.end), cols(1 + s), tpl.last, &tpl.state_out),
     ];
     AdjacentLinkCo::new(layout, hosts).unwrap()
 }
@@ -397,18 +584,16 @@ where
 }
 
 /// Prove the lanes in `form` and verify against the receiver's statement: the instruction table,
-/// start and end states it is given.
+/// start and end states it is given, which it first checks itself ([`Template::receiver`]).
 fn prove(tpl: &Template, form: Form, lanes: &Lanes, words: Vec<u64>, receiver: Option<Statement<'_>>) -> Result<Cost, String> {
     let n = lanes.traces.len();
     assert!(n.is_power_of_two() && n >= 2);
     let lane_vars = n.trailing_zeros() as usize;
     let layout = tpl.layout(lane_vars);
-    let end = lanes.end(tpl);
-    let prover_link = link(tpl, &layout, lane_vars, instructions(&lanes.public, lane_vars), &lanes.start, &end);
-    let verifier_link = match receiver {
-        Some(s) => link(tpl, &layout, lane_vars, instructions(s.public, lane_vars), s.start, s.end),
-        None => prover_link.clone(),
-    };
+    let st = receiver.unwrap_or_else(|| lanes.statement());
+    tpl.receiver(&st).map_err(|e| format!("receiver {e}"))?;
+    let prover_link = link(tpl, &layout, lane_vars, &lanes.statement());
+    let verifier_link = link(tpl, &layout, lane_vars, &st);
     let link = Some((&prover_link, &verifier_link));
     match form {
         Form::Simd => {
@@ -438,6 +623,13 @@ fn sixteen_reduced_lanes() {
     sixteen(Circuit::Reduced);
 }
 
+/// As [`sixteen_checked_lanes`], every lane the lane form: the receiver checks the positions that
+/// are no lane word.
+#[test]
+fn sixteen_lane_form_lanes() {
+    sixteen(Circuit::Lanes);
+}
+
 fn sixteen(circuit: Circuit) {
     let tpl = Template::load(circuit);
     let n = 16;
@@ -451,11 +643,11 @@ fn sixteen(circuit: Circuit) {
 
     // Lane 5's destination balance after the transfer, changed in lane 5 and carried into lane 6:
     // the link holds and lane 5's credit row does not.
-    let credit = tpl.state_out[tpl.state_in.len() - 31 + 9];
+    let credit = tpl.s - 31 + 9;
     let mut changed = ok.traces.clone();
-    changed[5][credit] ^= 1;
-    changed[6][tpl.state_in[tpl.state_in.len() - 31 + 9]] ^= 1;
-    let changed = Lanes { start: ok.start.clone(), public: ok.public.clone(), traces: changed };
+    changed[5][tpl.state_word(credit, true)] ^= 1;
+    changed[6][tpl.state_word(credit, false)] ^= 1;
+    let changed = Lanes { traces: changed, ..ok.clone() };
     for form in [Form::Simd, Form::Ragged] {
         let e = prove(&tpl, form, &changed, table(&tpl, &layout, &changed), None).unwrap_err();
         assert!(e.starts_with("verify lanes"), "one word, {form:?}: {e}");
@@ -463,34 +655,46 @@ fn sixteen(circuit: Circuit) {
 
     // Lane 6 solved from a state lane 5 did not leave: its rows hold and the chain link does not.
     let mut other = ok.traces.clone();
-    let mut state: Vec<u64> = tpl.state_out.iter().map(|&i| other[5][i]).collect();
-    state[tpl.state_in.len() - 31 + 9] += 1;
+    let mut state = ok.after[5].clone();
+    state[credit] += 1;
     let given: Vec<u64> = state.iter().chain(&ok.public[6]).copied().collect();
     let w = tpl.step.witness(&given).unwrap();
     tpl.step.program().check(&state, &w).unwrap();
     other[6] = tpl.lane(&state, &ok.public[6], &tpl.step.program().state_of(&w), &w);
-    let other = Lanes { start: ok.start.clone(), public: ok.public.clone(), traces: other };
+    let other = Lanes { traces: other, ..ok.clone() };
     let e = prove(&tpl, Form::Simd, &other, table(&tpl, &layout, &other), None).unwrap_err();
     assert!(e.starts_with("verify links"), "chain: {e}");
 
-    // The receiver's statement differs from the lanes: an amount, the start state, the end state.
-    let end = ok.end(&tpl);
-    let mut amount = ok.public.clone();
-    amount[3][0] += 1;
-    let mut start = ok.start.clone();
-    start[9] += 1;
-    let mut last = end.clone();
-    last[9] -= 1;
-    for (what, receiver) in [
-        ("amount", Statement { public: &amount, start: &ok.start, end: &end }),
-        ("start", Statement { public: &ok.public, start: &start, end: &end }),
-        ("end", Statement { public: &ok.public, start: &ok.start, end: &last }),
-    ] {
+    // The receiver's statement differs from the lanes: an amount; at the start or at the end, a
+    // balance (state position 9), a field every step passes through (position 1, which positions
+    // 48 and 53 alias) or a field the step fixes to a constant (position 22); the authority lane 3
+    // publishes. A position that is a lane word is held by the links, one that is not by the
+    // receiver.
+    let end = ok.end();
+    let at = |k: usize| if matches!(tpl.ports[k], PortForm::Word(_)) { "verify links" } else { "receiver" };
+    let (s, p) = (tpl.s, tpl.p);
+    let mut cases: Vec<(String, &str, Vec<Vec<u64>>, Vec<u64>, Vec<u64>)> = Vec::new();
+    let mut public = ok.public.clone();
+    public[3][0] += 1;
+    cases.push(("amount".into(), at(s), public, ok.start.clone(), end.to_vec()));
+    for (what, j) in [("balance", 9), ("passed-through", 1), ("constant", 22)] {
+        let mut start = ok.start.clone();
+        start[j] ^= 1;
+        cases.push((format!("{what} at the start"), at(j), ok.public.clone(), start, end.to_vec()));
+        let mut last = end.to_vec();
+        last[j] ^= 1;
+        cases.push((format!("{what} at the end"), at(s + p + j), ok.public.clone(), ok.start.clone(), last));
+    }
+    let mut public = ok.public.clone();
+    public[3][2] ^= 1;
+    cases.push(("authority".into(), at(s + 2), public, ok.start.clone(), end.to_vec()));
+    for (what, expect, public, start, end) in &cases {
+        let receiver = Statement { public, start, end };
         let e = prove(&tpl, Form::Simd, &ok, words.clone(), Some(receiver)).unwrap_err();
-        assert!(e.starts_with("verify links"), "{what}: {e}");
+        assert!(e.starts_with(*expect), "{what}: {e}");
     }
     // The same statement, given to the receiver separately, verifies.
-    let same = Statement { public: &ok.public, start: &ok.start, end: &end };
+    let same = Statement { public: &ok.public, start: &ok.start, end };
     prove(&tpl, Form::Simd, &ok, words, Some(same)).unwrap();
 }
 
@@ -509,7 +713,8 @@ fn reps() -> usize {
 }
 
 /// Cost per lane: `CHECKED_LANES` (comma-separated powers of two, default `16,256,4096`),
-/// `CHECKED_LANES_FORM` (`simd`, `ragged`, or `elim` / `elim-ragged` for the reduced circuit),
+/// `CHECKED_LANES_FORM` (`simd`, `ragged`, `elim` / `elim-ragged` for the reduced circuit,
+/// `lanes` / `lanes-ragged` for the lane form),
 /// `CHECKED_LANES_REPS` (default 3; the best of them). One size per process gives that size's
 /// peak RSS.
 #[test]
@@ -520,6 +725,8 @@ fn lanes_cost() {
         Ok("ragged") => (Circuit::Trace, Form::Ragged),
         Ok("elim") => (Circuit::Reduced, Form::Simd),
         Ok("elim-ragged") => (Circuit::Reduced, Form::Ragged),
+        Ok("lanes") => (Circuit::Lanes, Form::Simd),
+        Ok("lanes-ragged") => (Circuit::Lanes, Form::Ragged),
         _ => (Circuit::Trace, Form::Simd),
     };
     let reps = reps();
