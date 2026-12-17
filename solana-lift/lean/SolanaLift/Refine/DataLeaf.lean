@@ -232,16 +232,15 @@ set_option maxHeartbeats 2000000 in
 /-- **A data-only leaf in the bank.** For a transaction the runtime admits
     against bank `b` (unseen by its status cache), whose one instruction is a
     data-only instruction to a certified program (as in
-    `dataLeaf_executeAdmitted`), whose accounts are live, at addresses `k i`,
-    and none of them the fee payer: `Svm.executeTxn` executes it without
-    error; committing it is a run of its changes from the bank's state to the
-    next bank's state; the bank holds each of the leaf's accounts before; each
-    writable account's change, its data replaced by its record's bytes, is
-    among the changes; and every change is the fee payer's, leaves its
-    account as it was, or is one of those.
-
-    `notPayer` is discharged by a leaf from owners (a token account is owned
-    by the token program, a fee payer by the System program). -/
+    `dataLeaf_executeAdmitted`), at addresses `k i`, those other than the fee
+    payer live: `Svm.executeTxn` executes it without error; committing it is a
+    run of its changes from the bank's state to the next bank's state; the
+    bank holds each of the leaf's accounts other than the fee payer before;
+    each such writable account's change, its data replaced by its record's
+    bytes, is among the changes; and every change is the fee payer's, leaves
+    its account as it was, or is one of those. An account of the instruction
+    may be the fee payer (an authority that signs and pays): its change is the
+    fee payer's. -/
 theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
     (rc : RuntimeCertificate b.features elf) (admit : Svm.admitTxn b.toBank tx = .ok a)
     (unseen : (a.nonce.isNone && b.toBank.alreadyProcessed tx) = false)
@@ -265,9 +264,8 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
       (a.instructionContext tx L).accounts[idxOf (tx.instrInfo a.writable ix) i]? = some (acc i))
     (hkey : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
       a.keys[idxOf (tx.instrInfo a.writable ix) i]? = some (k i))
-    (live : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size → (acc i).lamports ≠ 0)
-    (notPayer : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
-      idxOf (tx.instrInfo a.writable ix) i ≠ 0)
+    (live : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
+      idxOf (tx.instrInfo a.writable ix) i ≠ 0 → (acc i).lamports ≠ 0)
     {B' : ByteArray} {cu' : Nat}
     (sizes : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
       (recordData B' (recOff acc i) (acc i).data.size).size = (acc i).data.size)
@@ -282,12 +280,14 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
       Svm.executeTxn b.toBank tx = .ok (.executed r none) ∧
       PanZk.Solana.run (stateOf b.account) (txnChanges b r) =
         some (stateOf (b.commitAccounts tx.numSignatures (.executed r none)).account) ∧
-      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size → b.account (k i) = some (acc i)) ∧
-      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
+      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size → idxOf (tx.instrInfo a.writable ix) i ≠ 0 →
+        b.account (k i) = some (acc i)) ∧
+      (∀ i, i < (tx.instrInfo a.writable ix).accounts.size → idxOf (tx.instrInfo a.writable ix) i ≠ 0 →
         a.writable[idxOf (tx.instrInfo a.writable ix) i]? = some true →
         leafChange acc k B' i ∈ txnChanges b r) ∧
       (∀ c ∈ txnChanges b r, c.key = keyOf (a.keys.getD 0 default) ∨ c.old = c.new ∨
-        ∃ i, i < (tx.instrInfo a.writable ix).accounts.size ∧ c = leafChange acc k B' i) := by
+        ∃ i, i < (tx.instrInfo a.writable ix).accounts.size ∧ idxOf (tx.instrInfo a.writable ix) i ≠ 0 ∧
+          c = leafChange acc k B' i) := by
   obtain ⟨hk, hbefore, -⟩ := admitTxn_ok admit
   have distinctKeys := admissionKeys_distinct hk
   have hsize : a.before.size = a.keys.size := by rw [hbefore, Array.size_map]
@@ -305,18 +305,20 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
   have distinct := fresh_distinct fresh
   -- The bank holds each of the leaf's accounts.
   have before_at : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
+      idxOf (tx.instrInfo a.writable ix) i ≠ 0 →
       a.before[idxOf (tx.instrInfo a.writable ix) i]? = some (acc i) := by
-    intro i hi
+    intro i hi hne
     have h := hacc i hi
-    rw [ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm (notPayer i hi))] at h
+    rw [ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm hne)] at h
     exact h
-  have bank : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size → b.account (k i) = some (acc i) := by
-    intro i hi
-    have hv := before_at i hi
+  have bank : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
+      idxOf (tx.instrInfo a.writable ix) i ≠ 0 → b.account (k i) = some (acc i) := by
+    intro i hi hne
+    have hv := before_at i hi hne
     rw [hbefore, Array.getElem?_map, hkey i hi] at hv
     have hv' : (b.account (k i)).getD Svm.emptyAccount = acc i := Option.some.inj hv
     cases e : b.account (k i) with
-    | none => rw [e] at hv'; exact absurd (by rw [← hv']; rfl) (live i hi)
+    | none => rw [e] at hv'; exact absurd (by rw [← hv']; rfl) (live i hi hne)
     | some u => rw [e] at hv'; rw [← hv']; rfl
   -- The accounts after.
   let W := writeBack (cleared (a.instructionContext tx L) (tx.instrInfo a.writable ix) 0)
@@ -328,13 +330,14 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
   let r := executedRun b.toBank tx a L { W with stack := [] } cu'
   have after : r.after = W.accounts := rfl
   have stored : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
+      idxOf (tx.instrInfo a.writable ix) i ≠ 0 →
       ({ acc i with data := recordData B' (recOff acc i) (acc i).data.size } : Svm.Account).stored? =
         some { acc i with data := recordData B' (recOff acc i) (acc i).data.size } :=
-    fun i hi => stored_live (live i hi)
+    fun i hi hne => stored_live (live i hi hne)
   refine ⟨r, ?_, commitAccounts_run b _ r distinctKeys, bank, ?_, ?_⟩
   · rw [executeTxn_admitted b.toBank tx a admit unseen, exec]
     rfl
-  · intro i hi hw
+  · intro i hi hne hw
     rw [txnChanges, mem_commitChanges]
     have hlt : idxOf (tx.instrInfo a.writable ix) i < a.keys.size := by
       rcases Nat.lt_or_ge (idxOf (tx.instrInfo a.writable ix) i) a.keys.size with h | h
@@ -342,8 +345,8 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
       · have hk₁ := hkey i hi
         rw [Array.getElem?_eq_none h] at hk₁; cases hk₁
     refine ⟨idxOf (tx.instrInfo a.writable ix) i, hlt, ?_⟩
-    rw [show r.admitted = a from rfl, after, commitChange_of (hkey i hi) (written i hi) hw, bank i hi,
-      stored i hi]
+    rw [show r.admitted = a from rfl, after, commitChange_of (hkey i hi) (written i hi) hw, bank i hi hne,
+      stored i hi hne]
     exact List.mem_singleton_self _
   · intro c hc
     rw [txnChanges, mem_commitChanges] at hc
@@ -351,6 +354,12 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
     obtain ⟨kk, v, hk', hv, rfl⟩ := mem_commitChange hc
     change a.keys[j]? = some kk at hk'
     change W.accounts[j]? = some v at hv
+    by_cases z : j = 0
+    · subst z
+      left
+      show keyOf kk = keyOf (a.keys.getD 0 default)
+      rw [Array.getD_eq_getD_getElem?, hk']
+      rfl
     by_cases hm : ∃ m, m < (tx.instrInfo a.writable ix).accounts.size ∧
         idxOf (tx.instrInfo a.writable ix) m = j
     · obtain ⟨m, hm, rfl⟩ := hm
@@ -359,24 +368,18 @@ theorem dataLeaf_commit (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {el
       rw [hkey m hm] at hk'
       cases hk'
       right; right
-      refine ⟨m, hm, ?_⟩
-      rw [bank m hm, stored m hm]
+      refine ⟨m, hm, z, ?_⟩
+      rw [bank m hm z, stored m hm z]
       rfl
     · have hm' : ∀ m, m < (tx.instrInfo a.writable ix).accounts.size →
           idxOf (tx.instrInfo a.writable ix) m ≠ j := fun m h e => hm ⟨m, h, e⟩
       have untouched : W.accounts[j]? = (a.instructionContext tx L).accounts[j]? :=
         writeBack_other j _ hm'
-      rw [untouched, ctx, set!_get? _ _ _ _ hpos] at hv
-      by_cases z : j = 0
-      · subst z
-        left
-        show keyOf kk = keyOf (a.keys.getD 0 default)
-        rw [Array.getD_eq_getD_getElem?, hk']
-        rfl
-      · rw [ite_eq_right (Ne.symm z), hbefore, Array.getElem?_map, hk'] at hv
-        right; left
-        show (b.account kk).map ofSvm = v.stored?.map ofSvm
-        have hv' : (b.account kk).getD Svm.emptyAccount = v := Option.some.inj hv
-        rw [← hv', get_stored]
+      rw [untouched, ctx, set!_get? _ _ _ _ hpos, ite_eq_right (Ne.symm z), hbefore, Array.getElem?_map,
+        hk'] at hv
+      right; left
+      show (b.account kk).map ofSvm = v.stored?.map ofSvm
+      have hv' : (b.account kk).getD Svm.emptyAccount = v := Option.some.inj hv
+      rw [← hv', get_stored]
 
 end SolanaLift.Refine
