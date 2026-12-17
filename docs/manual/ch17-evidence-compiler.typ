@@ -105,7 +105,12 @@ The recipient's storage matters even if another address supplies code.
 
 To use `fuse_checked` at call entry one still owes a `Frame.Run.Prefix`
 witness for each route, the stack, memory and gas premises at the
-cut, and agreement about the slot observed. Ninety differential executions
+cut, and agreement about the slot observed. For the vault itself,
+`VaultViewCall.fresh_of_returns` needs none of these. It evaluates
+dispatch, decoding and both view bodies of the compiled program from
+`pc = 0`, so any two calls that returned satisfy the interval test
+exactly when the stored word does. It does not show that a call has
+enough gas to return. Ninety differential executions
 under Jaune checked five views, with decoy slots and words up to
 $2^256 - 1$. A change of return-buffer address preserved the lifted word
 but failed the suffix recognizer. That is a useful refusal. A word-level
