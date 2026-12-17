@@ -230,3 +230,155 @@ binary opening at 2^24-2^28.
 * `fold_ring71.rs` compiles only under `cfg(test)`; PikkuFold has no caller outside its file and
   the SBF program (survey `wraps-recursion-chain.md` §1.5-1.6). Both are research constructions to
   keep, not dead code.
+
+## 6. The published Akita as a replacement, measured (2026-12-17, evening)
+
+Our construction is renamed OuterLab71 (ember, 2026-12-17); "Akita" below means only the
+published scheme.
+
+### Licence
+
+`github.com/LayerZero-Labs/akita`: every workspace crate declares `license = "Apache-2.0 OR MIT"`;
+the repository carries `LICENSE-APACHE` (Apache License 2.0) and `LICENSE-MIT` ("MIT License,
+Copyright (c) 2025 a16z", the standard permission grant). The Whiteout code lives in `a16z/jolt`
+(PR 2349, closed unmerged, branch `whiteout/w3-sigma`), which also ships `LICENSE-APACHE` and
+`LICENSE-MIT`. Both are permissive: we may depend on it or vendor it, keeping the notices. The
+`third_party/lattice-estimator` submodule (malb) is used only for offline cross-checks; it was not
+fetched or built, and its licence was not established. Akita's README: "not yet a formally audited
+production release", no backward-compatibility guarantees, and the PCS itself "does not provide
+zero knowledge".
+
+### How it was run
+
+Cloned outside the repository into `persvati:/home/ember/mdpool/lattice/akita-src` and
+`hbox:/tank/lanes/lattice/akita-src`, at two pinned commits:
+
+* **169-bit** (current): `b5cd0fb1736bcbfc7ce39d4f96d4a19095471f96` (main, 2026-12-11), toolchain
+  1.99.1 (the same as ours), policy `Quantum169BitADPS16`.
+* **128-bit**: `6d135405e`, the parent of `dfdbd7674` ("raise Module-SIS to NIST security category
+  3 (169-bit ADPS16)", 2026-10-20). The current code rejects the retired 128-bit policy tag, so this
+  is the newest code at 128 bits; it predates later prover work (`e65991cd4` moved one-hot to K=16).
+
+Build scripts read first: the workspace has none outside `profile/akita-recursion` (not built);
+the only non-standard one among dependencies is `jolt-algebra`/`jolt-field` (Jolt git revs
+`25d87ba` and `1618f4b`), which validates the toolchain through a Python script that runs only
+`git` and `cc --version`, and assembles bundled field-arithmetic `.S` files. No network access.
+Built with `--features parallel,profile-ci-fp128-base,profile-ci-fp64,transcript-keccak --example
+profile` through `swarm-slot`; measured with the repository's own profile harness
+(`crates/akita-pcs/examples/profile`): setup, commit, prove, encode, verify, one opening of one
+multilinear polynomial at one extension-field point. The harness only runs sizes with a trusted
+schedule row: dense fp64 at 2^20, 2^26, 2^28, 2^30; dense fp128 at 2^24-2^30; one-hot fp64 at 2^28
+and up (one nonzero per 16 entries). Dense rows are uniformly random full-field values. There is no
+harness row for dense small integers (ternary); the paper prices them at gadget depth 1.
+
+Ours: `bench_akita --sweep` (added for this, `BENCH_TIERS`, `BENCH_VARS`, `BENCH_KINDS`), the
+same statement through `prove_open` / `verify_open`, built in a lane copy of the integrator's
+persvati tree. Hash: `cost-model profile` (Lean model; opening bytes, Solana CU and transactions,
+one-core prover time; 32-byte digests), with a trit counted as 2 bits.
+
+### One thread, persvati bench core (Zen 5, pinned 4.0 GHz, `bench-mode exec --cpu 2`)
+
+| values N | scheme | values | quantum bits | commitment + proof | commit | prove | verify |
+|---|---|---|---|---:|---:|---:|---:|
+| 2^20 | OuterLab71 Everyday80 | ternary | 86 | 1,602 + 58,518 B | 130 ms | 461 ms | 40.5 ms |
+| 2^20 | OuterLab71 Standard128 | ternary | 128 | 2,136 + 72,780 B | 171 ms | 801 ms | 67.7 ms |
+| 2^20 | OuterLab71 Standard128 | Fp61 | 128 | 5,340 + 129,864 B | 309 ms | 1,803 ms | 139 ms |
+| 2^20 | Akita 128-bit | fp64 | 128 | 63,452 B | 19.7 ms | 354 ms | 3.9 ms |
+| 2^20 | Akita 169-bit | fp64 | 169 | 68,175 B | 23.5 ms | 361 ms | 3.9 ms |
+| 2^24 | OuterLab71 Standard128 | ternary | 128 | 2,670 + 98,402 B | 3,852 ms | 4,475 ms | 262 ms |
+| 2^24 | OuterLab71 Standard128 | Fp61 | 128 | 5,874 + 176,119 B | 5,512 ms | 13,583 ms | 529 ms |
+| 2^24 | Akita 128-bit | fp128 | 128 | 68,217 B | 758 ms | 1,301 ms | 12.8 ms |
+| 2^24 | Akita 169-bit | fp128 | 169 | 73,547 B | 694 ms | 1,946 ms | 10.9 ms |
+| 2^26 | Akita 128-bit | fp64 | 128 | 66,239 B | 1,238 ms | 1,628 ms | 10.7 ms |
+| 2^26 | Akita 169-bit | fp64 | 169 | 72,119 B | 856 ms | 2,593 ms | 8.9 ms |
+| 2^28 | OuterLab71 Standard128 | ternary | 128 | 3,204 + 124,110 B | 71,233 ms | 42,783 ms | 1,002 ms (10.8 GB peak) |
+| 2^28 | Akita 128-bit | fp64 | 128 | 66,332 B | 8,261 ms | 5,186 ms | 17.9 ms |
+| 2^28 | Akita 169-bit | fp64 | 169 | 72,684 B | 4,494 ms | 9,451 ms | 16.9 ms |
+| 2^28 | Akita 169-bit | fp128 | 169 | 75,564 B | 10,977 ms | 19,059 ms | 26.5 ms |
+| 2^28 | Akita 128-bit | one-hot fp64 | 128 | 64,343 B | 109 ms | 536 ms | 7.4 ms |
+| 2^28 | Akita 169-bit | one-hot fp64 | 169 | 70,375 B | 1,693 ms | 1,132 ms | 7.7 ms |
+| 2^30 | Akita 169-bit | one-hot fp64 | 169 | 71,940 B | 6,903 ms | 3,040 ms | 11.9 ms |
+
+Akita's proof bytes are the harness's `native_total`; its commitment is not in that figure (the
+book gives 256 B compressed). OuterLab71's Everyday80 and Fp61 rows at 2^28 were not run.
+
+The hash commitment, the same N trits as 2N bits, opening only (Lean model, one core):
+
+| bits | Everyday80 chain row | Classical128 chain row | common128 chain row | prover |
+|---|---:|---:|---:|---:|
+| 2^21 (2^20 trits) | 69,427 B, 0.58M CU, 19 tx | 77,660 B, 0.33M CU, 21 tx | 55,176 B, 0.42M CU, 15 tx | 27 ms |
+| 2^25 (2^24 trits) | 143,066 B, 1.09M CU, 38 tx | 162,746 B, 0.80M CU, 43 tx | 107,217 B, 0.76M CU, 29 tx | 215 ms |
+| 2^29 (2^28 trits) | 266,819 B, 1.91M CU, 71 tx | 283,284 B, 2.06M CU, 75 tx | 192,145 B, 1.28M CU, 51 tx | 1.97-2.43 s |
+
+All threads on hbox (Akita 169-bit only, `swarm-build`, load average 43 on 24 threads from other
+seats): dense fp64 2^20 0.17 + 1.97 s, 2^26 1.66 + 6.50 s, 2^28 7.44 + 15.4 s; dense fp128 2^24
+1.34 + 5.13 s, 2^28 17.0 + 21.2 s; one-hot 2^28 2.34 + 4.33 s, 2^30 10.1 + 8.84 s (commit +
+prove). Slower than one quiet persvati core: hbox had no idle cores, so these are not a usable
+multi-thread figure, and OuterLab71 was not run there.
+
+What the table says. Against OuterLab71 at the comparable tier, Akita commits arbitrary 64-bit
+values 5-16 times faster than OuterLab71 commits trits (2^20: 23.5 against 171 ms; 2^28: 4.5
+against 71.2 s), proves 2-5 times faster, verifies 17-60 times faster, and its proof stays at
+63-76 KB from 2^20 to 2^30 while ours grows from 75 to 127 KB, at 169 quantum bits against our
+128. Against the hash rows, Akita's bytes are smaller from 2^24 trits up (73 against 107-163 KB)
+and 2.6-3.9 times smaller at 2^28 trits (73 against 192-283 KB); the hash opening proves faster
+(2 s against 5-19 s at 2^28) and is the only one with a Solana verifier.
+
+### What adopting it for the model weights would take
+
+* **Fields.** Akita's fields are `2^32-99` (ext 4), `2^64-59` (ext 2) and a 128-bit prime
+  `2^128-0x...` (ext 1); its openings are at points of those extensions. Bonsai's weights are
+  ternary integers, so committing them in Akita's ring is free of field questions (depth-1 digits,
+  no blowup). But Bonsai's matmul sum-check (`four_russians_sumcheck.rs`) runs over
+  `B61Ext5 = Fp61[X]/(X^5-X-5)` and produces its weight claim `W~(r_2, r_3)` at an `Fp61^5` point.
+  An Akita opening cannot answer a claim at an `Fp61^5` point: the multilinear extension in another
+  field is another statement. There is no bridge in the tree for that (our parity bridge goes
+  `GF(2^320)` to `Fp61` and costs an O(N) verifier). The clean route is to run the weight side of
+  the matmul sum-check in Akita's fp128 field: the integers involved (trits, 10-bit activations,
+  exact `PTQ1_0` scales `|M| < 2^40`, sums over K <= 17,408) fit without wrap in 128 bits, and the
+  fp16 group scales become a second small-valued polynomial (the `fp128_dense_bounded` schedule
+  exists). The rest of the inference proof (VRF sampling, transcript chaining) is field-agnostic
+  bytes and hashes.
+* **Model root.** "W committed once and opened once per block" is Akita's batched opening:
+  claims on separately formed commitments share one proof (paper §1.1). Today a market reply
+  carries one OuterLab71 opening per projection, 50,579 B on average (6,878,725 B over 136 checks,
+  `market-verify-batch.md:11`); a batched Akita opening per block would be one ~70-76 KB proof for
+  all of them. Not measured: the harness's multi-group modes need schedule rows we did not admit.
+* **Verifier.** Direct mode scans the setup prefix (the 4-27 ms above). Setup offloading replaces
+  the scan with a setup-product sum-check plus one carried prefix opening (`book/src/how/
+  setup-offloading.md`), so the verifier no longer recomputes the matrices; it is selected by
+  recursive schedule rows (`fp128_onehot_recursive`, `fp64_dense_recursive`, ...) and pays only
+  when the verifier runs inside another proof or on chain. OuterLab71 has no counterpart.
+* **What stays ours.** `co_outerlab71` (today `co_akita71`): N seats over secret-shared witnesses
+  producing one receipt. Akita's distributed proving splits one prover's work; it is not a
+  multi-party prover. Akita's commitments are linear (Ajtai), so the same construction could be
+  rebuilt over them, but that is new work. Also ours: the SBF OuterLab crank verifier, SLBZ, LNP-Lite,
+  PikkuFold, the `R_243` ring switch: research constructions that stay.
+* **Dependency footprint.** Eighteen `akita-*` crates plus Jolt's `jolt-field`, `jolt-poly`,
+  `jolt-transcript` at a pinned git revision and arkworks; same toolchain (1.99.1).
+
+### Trust
+
+* **Akita**: written proofs. Paper Thm 10.31, knowledge soundness of the Fiat-Shamir opening in the
+  classical ROM from Module-SIS; no QROM analysis; the later-fold response model is a completeness
+  heuristic; open ledger items in issue #120 (response ledger about 2^-119.72, D64 extraction term
+  2^-127.06); Module-SIS priced by their Rust estimator checked against the lattice-estimator, at
+  169 quantum bits (ADPS16). Not audited.
+* **OuterLab71**: Lean states the per-round algebra and checks the six Everyday80 schedules;
+  knowledge soundness of the opening is the hypothesis `extractor`; no Standard128 schedule is
+  checked; Module-SIS by a root-Hermite formula and Core-SVP constants, 128.2 quantum bits (CL21).
+* **Nothing of Akita is formalised by us.** Adopting it means the Lean side states its opening's
+  knowledge soundness as an assumption, as it already does for ours; the difference is that Akita's
+  assumption has a published proof behind it and a larger security margin.
+
+### Recommendation
+
+**Replace OuterLab71 with the published Akita for the model weights**, as the lattice option of
+the weights path, not as the default: the hash route (WHIR for the batched prefill, the binary
+opening on chain) stays the default and the only on-chain route. On every axis measured Akita
+dominates OuterLab71 for this statement (bytes, commit, prove, verify, and security margin), and
+against the hash rows it wins on bytes from 2^24 values up, which is the weights' regime. The
+first step is a prototype: the weight side of the matmul sum-check in fp128, the weights and scale
+tables committed once, one batched opening per block, measured against today's 50.6 KB per
+projection. **Keep OuterLab71** as a research construction (renamed) and for `co_outerlab71`,
+which Akita has no counterpart for; do not extend it for weights.
