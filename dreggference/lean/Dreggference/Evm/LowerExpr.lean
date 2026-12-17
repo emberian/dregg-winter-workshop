@@ -328,9 +328,10 @@ def op3L : Op3 → Expr → List SlabLin → List SlabLin → List SlabLin →
     | some k => noH do
       let p ← mulL x y
       modPow2W k p
-    | none => do
-      let r ← mulmodL x y z
-      return (r.1, [r.2])
+    | none =>
+      if c.constOf? 3 = some (2 ^ 256 - 1) then noH (mulmodMaxL x y) else do
+        let r ← mulmodL x y z
+        return (r.1, [r.2])
 
 /-- A storage read at key limbs `key` through one write of `v` at `k`, over the read `old`
 beneath it. -/
@@ -731,7 +732,16 @@ theorem op3L_sound (w : Nat → BitVec 64) (env : Env) (o : Op3) (a b c : Expr)
       rw [hr.2, toNat_lit_small hlt, hcv, toNat_mulmod_all, toNat_pow2 hk,
         if_neg (Nat.pos_iff_ne_zero.mp (Nat.two_pow_pos k)), U256.toNat_mul_mod,
         Nat.mod_mod_of_dvd _ (Nat.pow_dvd_pow 2 (by omega : k ≤ 256))]
-    | none => exact (mulmodL_sound w hx hy hz).step fun r hr => SlabSound.pure w _ hr
+    | none =>
+      dsimp only
+      split
+      · next hmax =>
+        have hcv := Expr.constOf?_eval env 3 c _ hmax
+        apply noH_holds
+        show SlabSound w (mulmodMaxL x y) fun r => Holds w r (U256.mulmod (a.eval env) (b.eval env) (c.eval env))
+        rw [hcv]
+        exact mulmodMaxL_sound w hx hy
+      · exact (mulmodL_sound w hx hy hz).step fun r hr => SlabSound.pure w _ hr
 
 theorem readThroughW_sound (w : Nat → BitVec 64) {key k' v' old : List SlabLin} {x k v o : U256}
     (hkey : Holds w key x) (hk' : Holds w k' k) (hv' : Holds w v' v) (hold : Holds w old o) :
@@ -1085,7 +1095,9 @@ theorem op3L_noPub (o : Op3) (c : Expr) (x y z : List SlabLin) : NoPub (op3L o c
     split
     · exact noH_noPub (NoPub.bind (NoPub.of (mulL_pubIoRev _ _)) fun _ =>
         NoPub.of (modPow2W_pubIoRev _ _))
-    · exact NoPub.bind (NoPub.of (mulmodL_pubIoRev _ _ _)) fun _ => NoPub.pure _
+    · split
+      · exact noH_noPub (NoPub.of (mulmodMaxL_pubIoRev _ _))
+      · exact NoPub.bind (NoPub.of (mulmodL_pubIoRev _ _ _)) fun _ => NoPub.pure _
 
 theorem readThroughW_noPub (key k v old : List SlabLin) : NoPub (readThroughW key k v old) :=
   NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ => selectW_noPub _ _ _

@@ -346,6 +346,7 @@ def opTable : List (String × Cost) :=
    ("SMOD", opCost2 fun x y => do let r ← smodL x y; return r.1),
    ("ADDMOD", opCost3 fun x y z => do let r ← addmodL x y z; return r.1),
    ("MULMOD", opCost3 fun x y z => do let r ← mulmodL x y z; return r.1),
+   ("MULMOD by 2^256-1", opCost2 mulmodMaxL),
    ("EXP 256^y", opCost1 fun y => expPow2L 8 y),
    ("EXP 3", opCost1 fun x => expK x 3),
    ("EXP 2^64-1", opCost1 fun x => expK x (2 ^ 64 - 1))]
