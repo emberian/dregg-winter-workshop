@@ -52,11 +52,22 @@ open Dsig.ConcreteSecurity (Frac words)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row shippedRows)
 open Dsig.Piop.Twist (tuples)
 
-/-! ## The hash calls of the query phase -/
+/-! ## The hash calls of the query phase
 
-/-- The addressed leaf hash: `TurboSHAKE256(payload | le64((tree << 56) | index), 0x1A, 48)`. -/
+The event and the theorems about it hold for any permutation: the hashes are those of the
+`Permutation` instance in scope (`Permutation.keccak`, `TurboSHAKE256`, when none is given), so the
+event is a property of each permutation a Fiat–Shamir statement ranges over. -/
+
+open Dsig.Emit.Duplex (Permutation)
+
+section Generic
+
+variable [Permutation]
+
+/-- The addressed leaf hash: the sponge of `payload | le64((tree << 56) | index)`, domain `0x1A`,
+48 bytes (`TurboSHAKE256` at the Keccak instance). -/
 def leafDigest (tree idx : Nat) (payload : Bytes) : Bytes :=
-  turboShake256List (payload ++ leafAddr tree idx) 0x1A 48
+  Permutation.sponge (payload ++ leafAddr tree idx) 0x1A 48
 
 theorem hashLeafGf_eq (tree idx : Nat) (vals : List GF2_64) :
     hashLeafGf tree idx vals = leafDigest tree idx (vals.flatMap gfBytes) := rfl
@@ -188,8 +199,9 @@ the joint grinding words and coins, or `MerkleCollision r root pf`.
 
 Who discharges each hypothesis: `hr`, `hK`, `hclLen` are the plan table and the claims' shape, which
 `verify` checks (`claimsBad`, `rowOf`); `hfalse` is the statement being false of every list member,
-the case soundness is about; `hhonest` holds for the constant members
-(`BinPcsVerifySound.constMember_honest`) and is open in general; `hbf` is `[CWYZ26]` for the running
+the case soundness is about; `hhonest` holds for every word's member
+(`OpeningHonest.honestMember_honest`, the deployed fold `OpeningHonest.honestMembers_deployed`);
+`hbf` is `[CWYZ26]` for the running
 query phase, open (what its proof takes: `BinPcsVerifySound`'s module doc; it is satisfiable on the
 honest branch, `BinPcsVerifySound.CWYZ26_honest_branch`). Fiat–Shamir is not a hypothesis here: the
 bound is over the interactive verifier's coins. -/
@@ -218,6 +230,8 @@ theorem verify_opening_sound_or_collision (r : Row) (hr : r ∈ shippedRows) (ro
   · exact .inr hc
   · exact .inl (verify_opening_sound r hr root pf N hN claims hK hclLen (MerkleCollision r root pf)
       members hhonest hbf hfalse hc)
+
+end Generic
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabPiopSound in
 /-- **The `ZKU1` verifier extracts a satisfying witness, or the Merkle event holds.** If the

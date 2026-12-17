@@ -44,6 +44,14 @@ namespace Dsig.Spine.BinPcsPaths
 set_option autoImplicit false
 
 open Dsig.Spine.BinPcsVerify (Bytes hashNode climbOne climb climbAll increasing rootFromOpening)
+open Dsig.Emit.Duplex (Permutation)
+
+/-! Every definition and theorem below the teeth holds for any permutation: the hashes are those
+of the `Permutation` instance in scope (`Permutation.keccak` when none is given). -/
+
+section Generic
+
+variable [Permutation]
 
 /-! ## The canopy-path verifier (wire.md 3.3, encoding 1) -/
 
@@ -1769,6 +1777,8 @@ theorem paths_to_opening (tree h c : Nat) (T : PTree) (hT : Shaped h T) (hF : Fu
       CollisionAmong tree (T.nodes tree h 0 ++ pathsNodes tree h c canopy Q) := by
   obtain ⟨hm, _, _, hq⟩ := opening_iff_paths tree h c T hT hF hc h64 L hne hinc
   exact (hq canopy Q hQ hacc).imp_left hm
+
+end Generic
 
 /-! ## Instances and teeth
 
