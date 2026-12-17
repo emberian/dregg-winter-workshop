@@ -786,6 +786,84 @@ def openOut (s : List Change) : Nat := openOutAt (openBase s)
 def openRows (s : List Change) : List SlabAndRow := openRowsAt (openBase s)
 def openInsts (s : List Change) : List (List Nat × List Nat) := openInstsAt (openBase s)
 
+/-! ### The byte links of a lattice vector as one uniform row block
+
+`BankSlab.rawLinkRows acc mw` ties bytes `32 ..` of a SHA-256 message to the serialized vector:
+one row per byte, four per message word. When the message words from word `8` advance by `1`
+and the accumulator is `accAt A`, they are one template of four rows (`linkTemplate`: byte `e`
+of message word `0` against coordinate `e / 2`'s byte `3 - e % 2`) at 512 strided positions. -/
+
+def linkTemplate : List SlabAndRow :=
+  (List.range 4).map fun e => PanZk.Passkey.Sha256Chain.linkByteRow 0 e (1 + e / 2) (3 - e % 2)
+
+/-- The 2048 byte links of the vector `A` into message words from `m0`. -/
+def linkBlock (A : Nat × Nat) (m0 : Nat) : UniformRowBlock :=
+  ⟨512, 0, [.affine m0 1, .affine A.1 (2 * A.2), .affine (A.1 + A.2) (2 * A.2)], linkTemplate, []⟩
+
+theorem linkByteRow_congr {v w : Nat → BitVec 64} {ia ib ia' ib' ka kb : Nat} (h1 : v ia = w ia')
+    (h2 : v ib = w ib') (h : (PanZk.Passkey.Sha256Chain.linkByteRow ia ka ib kb).Sat v) :
+    (PanZk.Passkey.Sha256Chain.linkByteRow ia' ka ib' kb).Sat w := by
+  unfold SlabAndRow.Sat PanZk.Passkey.Sha256Chain.linkByteRow PanZk.Passkey.Sha256Slab.shr at *
+  simp only [eval_xor, eval_shift, eval_const, eval_zero] at *
+  rw [← h1, ← h2]; exact h
+
+/-- **The block's rows give the byte links.** -/
+theorem linkBlock_sound (A : Nat × Nat) (m0 : Nat) (mw : Nat → Nat) (hm : ∀ j, mw (8 + j) = m0 + j)
+    (w : Nat → BitVec 64) (h : ∀ r ∈ (linkBlock A m0).unrollAnd, r.Sat w) :
+    ∀ r ∈ BankSlab.rawLinkRows (accAt A) mw, r.Sat w := by
+  intro r hr
+  obtain ⟨q, hq, rfl⟩ := List.mem_map.1 hr
+  have hq := List.mem_range.1 hq
+  let ρ := q / 4
+  have hρ : ρ < 512 := by omega
+  have t : (PanZk.Passkey.Sha256Chain.linkByteRow 0 (q % 4) (1 + q % 4 / 2) (3 - q % 4 % 2)).Sat
+      ((linkBlock A m0).view ρ w) :=
+    (Dsig.Compiler.SlabGadgets.UniformRowBlock.instAnd_sat _ ρ w _).1
+      (h _ (List.mem_flatMap.2 ⟨ρ, List.mem_range.2 hρ, List.mem_map.2 ⟨_,
+        List.mem_map.2 ⟨q % 4, List.mem_range.2 (by omega), rfl⟩, rfl⟩⟩))
+  rw [show (32 + q) % 4 = q % 4 by omega, show 3 - q % 2 = 3 - q % 4 % 2 by omega]
+  refine linkByteRow_congr ?_ ?_ t
+  · simp only [UniformRowBlock.view, linkBlock, List.getElem?_cons_zero, BlockRef.value]
+    rw [show (32 + q) / 4 = 8 + ρ by omega, hm, Nat.mul_one]
+  · have e2 : q % 4 / 2 = 0 ∨ q % 4 / 2 = 1 := by omega
+    rcases e2 with e2 | e2
+    · simp only [UniformRowBlock.view, linkBlock, e2, Nat.add_zero, List.getElem?_cons_succ,
+        List.getElem?_cons_zero, BlockRef.value, accAt]
+      congr 1; rw [show q / 2 % 1024 = 2 * ρ by omega]; ac_rfl
+    · simp only [UniformRowBlock.view, linkBlock, e2, List.getElem?_cons_succ,
+        List.getElem?_cons_zero, BlockRef.value, accAt]
+      congr 1; rw [show q / 2 % 1024 = 2 * ρ + 1 by omega, Nat.mul_add, Nat.mul_one]; ac_rfl
+
+/-- The bank hash's rows other than its byte links. -/
+def bankFixed : List SlabAndRow :=
+  hashRows (BankSlab.ivWord 0) (BankSlab.innerMsg 0) 72 2 ++
+    hashRows (BankSlab.ivWord 0) (BankSlab.outerMsg 0) 2080 33
+
+theorem bankRows_sat (A : Nat × Nat) (w : Nat → BitVec 64) (hF : ∀ r ∈ bankFixed, r.Sat w)
+    (hB : ∀ r ∈ (linkBlock A 56).unrollAnd, r.Sat w) : ∀ r ∈ BankSlab.bankRows (accAt A) 0, r.Sat w := by
+  intro r hr
+  simp only [BankSlab.bankRows, List.mem_append] at hr
+  rcases hr with (hr | hr) | hr
+  · exact hF r (List.mem_append_left _ hr)
+  · exact hF r (List.mem_append_right _ hr)
+  · exact linkBlock_sound A 56 _ (fun j => by simp [BankSlab.outerMsg, BankSlab.innerOut]; omega) w hB r hr
+
+/-- The parent opening's rows other than its byte links. -/
+def openFixedAt (b : Nat) : List SlabAndRow :=
+  hashRows (openIvAt b) (openMsgAt b) 2080 33 ++
+    (List.range 8).map fun j => SlabAndRow.eqLin (wd (openOutAt b + 8 * 32 + j)) (wd (BankSlab.innerMsg 0 j))
+
+theorem openRowsAt_sat (b : Nat) (w : Nat → BitVec 64) (hF : ∀ r ∈ openFixedAt b, r.Sat w)
+    (hB : ∀ r ∈ (linkBlock parentAccA (b + 16)).unrollAnd, r.Sat w) : ∀ r ∈ openRowsAt b, r.Sat w := by
+  intro r hr
+  simp only [openRowsAt, List.mem_append] at hr
+  rcases hr with (hr | hr) | hr
+  · exact hF r (List.mem_append_left _ hr)
+  · have e : parentAcc = accAt parentAccA := funext fun i => (accAt_parentAccA i).symm
+    rw [e] at hr
+    exact linkBlock_sound parentAccA (b + 16) _ (fun j => by simp [openMsgAt]; omega) w hB r hr
+  · exact hF r (List.mem_append_right _ hr)
+
 /-- **An opening opens the parent.** On every trace satisfying the opening's rows and compressions
 from word `b`, the parent bank hash (the first 32 bytes of the inner message) is SHA-256 of some
 32 bytes and `serialize` of the parent's vector. -/
@@ -824,9 +902,9 @@ def stepCircuit (s : List Change) : SlabArxCircuit where
     { numWords := openBase s + 800
       pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := stepFixed (place s changesBase) parentAccA ++ BankSlab.bankRows (stepCircuitRows s).2 0 ++
-        openRows s
-      blocks := stepBlocks (place s changesBase) parentAccA }
+      andRows := stepFixed (place s changesBase) parentAccA ++ bankFixed ++ openFixedAt (openBase s)
+      blocks := stepBlocks (place s changesBase) parentAccA ++
+        [linkBlock (stepRows (place s changesBase) parentAccA).2 56, linkBlock parentAccA (openBase s + 16)] }
   arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
     ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ openInsts s⟩]
 
@@ -847,13 +925,18 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
         BankSlab.serialize (BankSlab.rawOf w (stepCircuitRows s).2)) := by
   have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
+  have blks : ∀ b ∈ (stepCircuit s).base.blocks, ∀ r ∈ b.unrollAnd, r.Sat w := fun b hb r hr =>
+    h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨b, hb, hr⟩))
   have st := stepRows_sound w s changesBase parentAccA hs
-    (fun r hr => SlabCircuit.sat_cov h.1.2.2.1 (fun x hx => List.mem_append_left _ (List.mem_append_left _ hx))
-      (fun b hb => hb) (stepRows_cov _ _ r hr))
+    (fun r hr => (stepRows_cov _ _ r hr).sat
+      (fun x hx => rows x (List.mem_append_left _ (List.mem_append_left _ hx)))
+      (fun b hb => blks b (List.mem_append_left _ hb)))
     (h.2 _ (List.mem_cons_self ..))
   exact ⟨st.1, st.2.1, fun i => by rw [← accAt_parentAccA]; exact st.2.2 i,
     BankSlab.bankRows_sound _ 0 w
-      (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+      (bankRows_sat (stepRows (place s changesBase) parentAccA).2 w
+        (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+        (blks _ (List.mem_append_right _ (List.mem_cons_self ..))))
       (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x
         (List.mem_append_left _ hx))⟩
 
@@ -865,7 +948,9 @@ theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat 
     ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
       PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) := by
   exact openRowsAt_sound (openBase s) w
-    (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+    (openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+      (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
+        List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
     (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx))
 
 end PanZk.Solana.BankStep

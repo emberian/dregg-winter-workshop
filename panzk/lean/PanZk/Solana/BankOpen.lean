@@ -558,9 +558,11 @@ def stepCircuit (s : List Change) : SlabArxCircuit where
     { numWords := openBase s + 800
       pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := stepFixed (place s changesBase) BankStep.parentAccA ++
-        BankSlab.bankRows (stepCircuitRows s).2 0 ++ BankStep.openRowsAt (openBase s)
-      blocks := stepBlocks (place s changesBase) BankStep.parentAccA }
+      andRows := stepFixed (place s changesBase) BankStep.parentAccA ++ BankStep.bankFixed ++
+        BankStep.openFixedAt (openBase s)
+      blocks := stepBlocks (place s changesBase) BankStep.parentAccA ++
+        [BankStep.linkBlock (stepRows (place s changesBase) BankStep.parentAccA).2 56,
+         BankStep.linkBlock BankStep.parentAccA (openBase s + 16)] }
   arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
     ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ BankStep.openInstsAt (openBase s)⟩]
 
@@ -583,13 +585,18 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
         BankSlab.serialize (BankSlab.rawOf w (stepCircuitRows s).2)) := by
   have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
+  have blks : ∀ b ∈ (stepCircuit s).base.blocks, ∀ r ∈ b.unrollAnd, r.Sat w := fun b hb r hr =>
+    h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨b, hb, hr⟩))
   have st := stepRows_sound w s changesBase BankStep.parentAccA hs
-    (fun r hr => SlabCircuit.sat_cov h.1.2.2.1 (fun x hx => List.mem_append_left _ (List.mem_append_left _ hx))
-      (fun b hb => hb) (stepRows_cov _ _ r hr))
+    (fun r hr => (stepRows_cov _ _ r hr).sat
+      (fun x hx => rows x (List.mem_append_left _ (List.mem_append_left _ hx)))
+      (fun b hb => blks b (List.mem_append_left _ hb)))
     (h.2 _ (List.mem_cons_self ..))
   exact ⟨st.1, st.2.1, fun i => by rw [← BankStep.accAt_parentAccA]; exact st.2.2 i,
     BankSlab.bankRows_sound _ 0 w
-      (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+      (BankStep.bankRows_sat (stepRows (place s changesBase) BankStep.parentAccA).2 w
+        (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+        (blks _ (List.mem_append_right _ (List.mem_cons_self ..))))
       (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x
         (List.mem_append_left _ hx))⟩
 
@@ -599,7 +606,9 @@ theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat 
     ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
       PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) :=
   BankStep.openRowsAt_sound (openBase s) w
-    (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+    (BankStep.openRowsAt_sat _ w (fun r hr => h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr)))
+      (fun r hr => h.1.2.2.1 r (List.mem_append_left _ (List.mem_flatMap.2 ⟨_,
+        List.mem_append_right _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)), hr⟩))))
     (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx))
 
 end PanZk.Solana.BankOpen
