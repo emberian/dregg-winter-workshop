@@ -1,5 +1,6 @@
 import PanZk.Zkvm.TransparentDuplex
 import PanZk.Zkvm.SemVmTranscriptSound
+import PanZk.Zkvm.TransparentQueryModel
 import PanZk.WitnessedCall.ValueCommit
 import Dsig.Tactics.StdAxioms
 
@@ -183,17 +184,23 @@ them. `coinsAt r W` is the coins the arena holds: the copies of the drawn
 words at the challenge positions of the plan, and the query words at `qW`.
 
 `verifyBound_of_obligations` reduces the bound verifier's accept on the arena to
-the proof's shape, its coins, the grinding coin and the open lemmas
-`Obligations`. `TransparentOpeningEntry.opening_accepts` moves it to the
-parent's words with `TransparentDuplex.opening_inputs` (the root is the six
-words the child's header absorbed, the claim the closing step exported, the
-start state that of the duplex run of the call table on `A`) and discharges
-the shape (`TransparentOpeningCoins.obligations_shape`), the coins
+the proof's shape, its coins, the grinding coin, stage `0`'s queries and the
+open lemmas `Obligations`. The query phase is taken stage by stage
+(`queryPhase_of_stages`, from `TransparentQueryModel.queryPhase_ok_of`): its
+queries and folds per stage, as the program's tables hold them.
+`TransparentOpeningAccepts.opening_accepts` moves it to the parent's words with
+`TransparentDuplex.opening_inputs` (the root is the six words the child's header
+absorbed, the claim the closing step exported, the start state that of the
+duplex run of the call table on `A`) and discharges the shape
+(`TransparentOpeningCoins.obligations_shape`), the coins
 (`TransparentOpeningEntry.obligations_coins`), the grinding coin
-(`TransparentOpeningCoins.powWord_clear`) and, with no grinding, the nonce
+(`TransparentOpeningCoins.powWord_clear`), with no grinding the nonce
 (`TransparentOpeningEntry.obligations_nonce`: the entry's nonce check,
 `qpEntryMerged`'s `badNonce`, read through the values of a status-`0` run,
-`SpTri`) from the derivation.
+`SpTri`), and stage `0`'s queries (`TransparentOpeningQuery.obligations_queries`:
+the entry calls the query list's chain on the count at `kCell`, and its lanes
+hold the sorted, deduplicated query words, `q_chain_sound`, `queries_sorted`)
+from the derivation.
 
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
@@ -202,9 +209,10 @@ derivation of the opening's entry:
   with status `0` (`TransparentOpeningEntry.opening_field`); the claims
   region's lane `0` is `colsSrc` of the opening's shape (`opening_cols`). What
   remains is each region's run against its model (`colsOk`, `sumcheckOk`).
-* `query`: the query list (`q_chain_sound`, `queries_sorted`), the leaf and
-  climb chains (`qrun_iff_rootFromOpening`) and the final codeword
-  (`fcaSrc`, `fcbSrc`). -/
+* `stages` (`StagesOk`): stage `0`'s leaf chain (`leaf0Src`: the base fibers'
+  folds and leaf digests), the later stages' leaf chains (`leafSrc`: the
+  rebuilt fibers, `LaterOk`), every stage's climb chain (`climbSrc`, through
+  `qrun_iff_rootFromOpening`) and the final codeword (`fcaSrc`, `fcbSrc`). -/
 
 open Dsig.Spine.BinPcsVerify (Proof Opening Transcript Coins verifyBound verifyBound_ok_iff coinsBound claimsBad
   shapeBad colsOk sumcheckOk queryPhase totalFolds le64)
@@ -229,13 +237,16 @@ pQ, pL, pF`. -/
 def hdrWord (r : Row) (W : Nat → BitVec 64) (s i : Nat) : Nat :=
   (W (2 * (qpHdr (openingPlan r).arena + 4 * s) + i)).toNat
 
-/-- Stage `s`'s opening as the leaf and climb chains read it. -/
+/-- Stage `s`'s opening as the leaf and climb chains read it. A later stage's leaf lane reads
+sent symbol `i` from the word address `2 pSym + 5 i` computed in 64-bit words (`leafSrc`: `pSym`
+shifted, plus `5 i`), so its position wraps at `2 ^ 64`; the cells of the base fibers and the
+siblings are addressed in cells, as `heapStream` addresses them. -/
 def stageOpening (r : Row) (W : Nat → BitVec 64) (K k s : Nat) : Opening :=
   let sibs := (List.range (hdrWord r W s 2)).map fun i => digestW W (2 * (hdrWord r W s 3 + 3 * i))
   if s = 0 then
     ⟨(List.range (K * 2 ^ k)).map fun i => Dsig.BinField.GF2_64.ofNat (W (2 * hdrWord r W 0 4 + i)).toNat, [], sibs⟩
   else
-    ⟨[], (List.range (hdrWord r W s 1)).map fun i => extW W (2 * hdrWord r W s 4 + 5 * i), sibs⟩
+    ⟨[], (List.range (hdrWord r W s 1)).map fun i => extW W ((2 * hdrWord r W s 4 + 5 * i) % 2 ^ 64), sibs⟩
 
 /-- **The proof a bound, merged, one-claim opening's arena holds**, read from the heap's words
 from cell `0`. -/
@@ -261,6 +272,64 @@ def coinsAt (r : Row) (W : Nat → BitVec 64) : Coins :=
   TransparentOpening.mkCoins r (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
     ((List.range r.queries).map fun i => (W ((openingPlan r).arena.qW + i)).toNat)
 
+/-- Stage `0`'s queries as the query list's cells hold them: the first words of the `K` cells
+from `sCell`, `K` the deduplicated count at `kCell`. -/
+def queryList (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : List Nat :=
+  (List.range (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1.toNat).map fun j =>
+    (heap (BitVec.ofNat 64 ((openingPlan r).arena.sCell + j))).1.toNat
+
+open Dsig.Spine.BinPcsVerify (E Bytes twBases d0 wordVars foldFiber hashLeafGf rootFromOpening finalCodeword
+  chunks dedupSorted)
+open PanZk.Zkvm.TransparentQueryModel (LaterOk MerkleLater stagesOf)
+
+/-- **The stages of the query phase on the arena's proof**, with `L s` and `V s` the queries and
+folds of stage `s` (`TransparentQueryModel.queryPhase_ok_of` on `arenaProof`, its coins and its
+root): stage `0` folds its base fibers to `V 0` and opens their leaf digests to the root, the later
+stages rebuild (`LaterOk`) and reach their roots (`MerkleLater`), and the last stage's folds are the
+final codeword's values at its queries. -/
+def StagesOk (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (L : Nat → List Nat)
+    (V : Nat → List E) : Prop :=
+  let W := heapStream heap 0#64
+  let pf := arenaProof r heap
+  let tws := twBases (d0 r) (wordVars r + 1)
+  let fc := ((coinsAt r W).rs.take (totalFolds r)).toArray
+  let f0 := r.folds.headD 0
+  let op0 := pf.openings.headD default
+  V 0 = ((L 0).zip (chunks (2 ^ f0) op0.base)).map (fun (q, f) =>
+      foldFiber tws fc q f0 0 (f.map Dsig.Crypto.RingSwitchSubfield.ofLimb0)) ∧
+    rootFromOpening 0 (d0 r - f0) (((L 0).zip (chunks (2 ^ f0) op0.base)).map fun (q, f) => (q, hashLeafGf 0 q f))
+      op0.sibs = some (digestW W (rootWord r)) ∧
+    LaterOk tws fc pf L V r.folds.tail 1 f0 ∧
+    MerkleLater pf r.folds.tail 1 (d0 r - f0) (stagesOf pf L V r.folds.tail 1) ∧
+    ((L r.folds.tail.length).zip (V r.folds.tail.length)).all (fun (pos, f) =>
+      (finalCodeword r tws pf.final).getD pos Dsig.Piop.CommRingOps.zero == f) = true
+
+/-- **The query phase accepts the arena's proof** when stage `0`'s queries are the sorted,
+deduplicated sampled indices (`hq`), the row's folds are its fold rounds (`hsum`) and the stages
+hold (`StagesOk`). -/
+theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (hne : r.folds ≠ [])
+    (hsum : r.folds.sum = totalFolds r)
+    (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
+    (h : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V) :
+    queryPhase r (digestW (heapStream heap 0#64) (rootWord r)) (arenaProof r heap)
+      ((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)) (arenaProof r heap).final
+      (coinsAt r (heapStream heap 0#64)).qIdx = .ok () := by
+  obtain ⟨L, V, hL0, hV0, hroot, hlater, hmerkle, hfin⟩ := h
+  obtain ⟨k0, ks, hks⟩ := List.exists_cons_of_ne_nil hne
+  have hst : (qpStages r (openingPlan r)).length = r.folds.length := by simp [qpStages]
+  have hop0 : (arenaProof r heap).openings.headD default = stageOpening r (heapStream heap 0#64)
+      (heap (BitVec.ofNat 64 (openingPlan r).arena.kCell)).1.toNat k0 0 := by
+    simp [arenaProof, qpStages, hks, List.range_succ_eq_map]
+  refine TransparentQueryModel.queryPhase_ok_of r _ _ _ _ _ L V (by simp [arenaProof, hst]) ?_ (hL0.trans hq)
+    ?_ ?_ hV0 hroot hlater hmerkle hfin
+  · simp only [coinsAt, TransparentOpening.mkCoins, List.length_take, List.length_append, List.length_map,
+      List.length_range, hsum]
+    omega
+  · rw [hop0, hL0, hks]
+    simp [stageOpening, queryList]
+  · rw [hop0]
+    simp [stageOpening]
+
 /-- The transcript the opening resumes: the duplex in state `ks`, aligned, nothing pending. -/
 def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false, 0⟩⟩
 
@@ -272,15 +341,16 @@ structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : 
   field : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true ∧
     sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
       (coinsAt r (heapStream heap 0#64)) = true
-  query : queryPhase r (digestW (heapStream heap 0#64) (rootWord r)) (arenaProof r heap)
-    ((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)) (arenaProof r heap).final
-    (coinsAt r (heapStream heap 0#64)).qIdx = .ok ()
+  stages : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V
 
 /-- **The bound verifier accepts the arena's proof** against its root and claim, from a transcript
 `t` whose coins are the arena's (`hcoins`), when the claim and proof have the row's shape
-(`hshape`), the grinding coin is clear (`hpow`), with no grinding the nonce is `0` (`hnonce`) and the
-open lemmas hold. -/
+(`hshape`), the grinding coin is clear (`hpow`), with no grinding the nonce is `0` (`hnonce`), the
+row's folds are its fold rounds (`hne`, `hsum`), stage `0` queries the sorted, deduplicated indices
+(`hq`) and the open lemmas hold. -/
 theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (t : Transcript)
+    (hne : r.folds ≠ []) (hsum : r.folds.sum = totalFolds r)
+    (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
     (hshape : claimsBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] = false ∧
       shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = false)
     (hcoins : coinsBound r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
@@ -289,7 +359,7 @@ theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × 
     verifyBound r (digestW (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
-  exact ⟨hshape.1, hshape.2, h.field.1, h.field.2, hnonce, hpow, rfl, h.query⟩
+  exact ⟨hshape.1, hshape.2, h.field.1, h.field.2, hnonce, hpow, rfl, queryPhase_of_stages r heap hne hsum hq h.stages⟩
 
 theorem flatMap_congr {α β : Type} (f g : α → List β) : ∀ (l : List α), (∀ a ∈ l, f a = g a) →
     l.flatMap f = l.flatMap g
@@ -304,6 +374,6 @@ theorem extW_congr (W W' : Nat → BitVec 64) (o o' : Nat) (h : ∀ k < 5, W (o 
   simp only [Nat.add_zero] at h0
   simp only [extW, h0, h 1 (by decide), h 2 (by decide), h 3 (by decide), h 4 (by decide)]
 
-#assert_std_axioms verifyBound_of_obligations flatMap_congr extW_congr
+#assert_std_axioms queryPhase_of_stages verifyBound_of_obligations flatMap_congr extW_congr
 
 end PanZk.Zkvm.TransparentOpeningSound
