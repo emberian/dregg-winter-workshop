@@ -5,26 +5,20 @@ import Dreggference.Evm.LowerStatement
 # What a lowered path costs
 
 `pathCost P t` runs the path circuit's builder (`lowerPath P`) and counts what it emitted: witness
-words, AND rows, 64-bit multiplication rows and public words. The counts are split by the phase
-of `lowerPath` that emitted them, by running the same builders from the same states:
-
-* **Keccak**: the Keccak pass (`keccakPass`): each Keccak-256 the path computes, its message
-  words and its permutations. `perms` counts the Keccak-f permutations, which become coprocessor
-  calls when the circuit is lifted (`TrieCall`, `KeccakCall.liftKeccak`), removing their rows.
-* **Execution**: everything else the circuit computes: the storage keys it reads, the branch
-  conditions and guards the path took, and the outputs (writes and returned words).
-* **State access**, counted rather than circuited here: the storage words read at entry (each a
-  trie opening at a published key), the storage writes (each a trie update), and the words the
-  path observed from other instructions (`Tree.eff`: balances, code hashes, gas).
+words, AND rows, 64-bit multiplication rows and public words, the Keccak-f permutations of the
+Keccak-256 terms it computes (each becomes one coprocessor call when the circuit is lifted:
+`TrieCall`, `KeccakCall.liftKeccak`), and what the path reads and writes as state access,
+counted rather than circuited here: the storage words read at entry (each a trie opening at a
+published key), the storage writes (each a trie update), and the words the path observed from
+other instructions and calls (`Tree.eff`, `Tree.call`: balances, code hashes, gas, call results).
 
 `Tree.gasCharged` is the gas the path's `charge` nodes take: every instruction's static and memory
 gas; the storage instructions' warm/cold and set/reset prices are the meter's (`SymGas`) and are
-not in it. `rowsPerGas` divides the execution rows (AND plus multiplication) by it.
+not in it. `rowsPerKGas` divides the execution rows (AND plus multiplication) by it.
 
 `pathCostAt t ds` is the census entry point: the cost of the path of `t` along branch directions
-`ds`, and whether every operation on it is lowered (`PathSpec.Ok`); a path with an operation the
-lowering does not take yet is reported with `ok = false` and the operations it is missing
-(`missingOps`), since its counts would leave them out.
+`ds`. Whether every operation on the path is lowered is read off the circuit (`lowered`: it holds
+no `failRow`); the operations that are not are named by `sharedCost`.
 -/
 
 namespace Dreggference.Evm.Sym
@@ -83,94 +77,6 @@ def Tree.observed : Tree → Nat
 /-- The Keccak-f permutations of the Keccak-256 terms, one per 136-byte rate block. -/
 def keccakPerms (ks : List Data) : Nat := (ks.map fun d => PanZk.Keccak.Keccak256Slab.k256Blocks d.size).sum
 
-/-! ## Operations the lowering does not take -/
-
-mutual
-/-- The operations of `e` that `compileE` does not lower (with the atoms `keys`). -/
-def Expr.missing (keys : List Expr) : Expr → List String
-  | e@(.op1 o a) => (if o.lowered then [] else [reprStr o]) ++
-      (if e ∈ keys then [] else a.missing keys)
-  | e@(.op2 o a b) => (if o.lowered b then [] else [reprStr o]) ++
-      (if e ∈ keys then [] else a.missing keys ++ b.missing keys)
-  | e@(.op3 _ a b c) => if e ∈ keys then [] else a.missing keys ++ b.missing keys ++ c.missing keys
-  | e@(.word _) => if e ∈ keys then [] else ["word"]
-  | e@(.rdsize _) => if e ∈ keys then [] else ["rdsize"]
-  | e@(.load h x) => if e ∈ keys then [] else x.missing keys ++ h.missing keys
-  | .keccak d => d.missing keys
-  | _ => []
-def Store.missing (keys : List Expr) : Store → List String
-  | .init => []
-  | .write h k v => h.missing keys ++ k.missing keys ++ v.missing keys
-def Data.missing (keys : List Expr) : Data → List String
-  | .nil => []
-  | .cons w ws => w.missing keys ++ ws.missing keys
-  | .part e _ _ ws => "part" :: e.missing keys ++ ws.missing keys
-  | .cd _ _ ws => "cd" :: ws.missing keys
-  | .lit _ ws => "lit" :: ws.missing keys
-  | .rd _ _ _ ws => "rd" :: ws.missing keys
-  | .zeros _ ws => "zeros" :: ws.missing keys
-end
-
-/-- The distinct operations a path spec needs that the lowering does not take. -/
-def PathSpec.missingOps (P : PathSpec) : List String :=
-  let es := P.plan.loads ++ P.conds.map Prod.fst ++ P.outs ++
-    P.plan.keccaks.map Expr.keccak
-  (es.flatMap (Expr.missing P.keys2)).eraseDups
-
-/-! ## The cost of a path -/
-
-structure PathCost where
-  /-- The whole circuit `lowerPath P`. -/
-  total : Cost
-  /-- The Keccak pass: message words and permutation rows. -/
-  keccak : Cost
-  /-- Keccak-f permutations (coprocessor calls once lifted). -/
-  perms : Nat
-  /-- Storage keys, conditions and outputs. -/
-  exec : Cost
-  /-- Storage words read at entry: trie openings. -/
-  reads : Nat
-  /-- Storage writes: trie updates. -/
-  writes : Nat
-  /-- Words observed from other state reads. -/
-  observed : Nat
-  /-- Branch conditions and guards the path checks. -/
-  conds : Nat
-  /-- Gas of the path's `charge` nodes. -/
-  gas : Nat
-  /-- Every operation on the path is lowered (`PathSpec.Ok`). -/
-  ok : Bool
-  /-- The operations it is missing when it is not. -/
-  missing : List String
-  deriving Repr
-
-/-- Execution rows (AND and multiplication) per unit of charged gas, times 1000. -/
-def PathCost.rowsPerKGas (c : PathCost) : Nat := c.exec.rows * 1000 / max c.gas 1
-
-/-- The cost of the path circuit of spec `P`, whose branch-free tree is `t`. The phases are
-`lowerPath`'s own, run from the states it runs them from. -/
-def pathCost (P : PathSpec) (t : Tree) : PathCost :=
-  let r0 := (allocPubVec P.size).run SlabSt.empty
-  let r1 := (keccakPass (mkIns r0.1.words 0 P.plan.base) P.plan.keccaks).run r0.2
-  let sEnd := ((lowerPath P).run SlabSt.empty).2
-  let keccak := Cost.delta r0.2 r1.2
-  { total := Cost.ofSt sEnd
-    keccak
-    perms := keccakPerms P.plan.keccaks
-    exec := Cost.delta r1.2 sEnd
-    reads := P.plan.loads.length
-    writes := t.writes.length
-    observed := t.observed
-    conds := P.conds.length
-    gas := t.gasCharged
-    ok := P.Ok
-    missing := P.missingOps }
-
-/-- **The census entry point.** The cost of the path of `t` along branch directions `ds`;
-`none` when `ds` is not a path of `t`. -/
-def pathCostAt (t : Tree) (ds : List Bool) : Option PathCost :=
-  (t.walk ds).map fun (cs, t') => pathCost (specOf cs t') t'
-
 /-! ## Shared subterms
 
 The lifter builds expressions by reusing subterms (an operand pushed twice, a word written to
@@ -221,7 +127,7 @@ def nodeCost (e : Expr) : Cost :=
     let ins ← holes.mapM fun h => do
       let v ← allocPrivVec 4
       pure (h, v.words.map WWord.lin)
-    compileE ins e'
+    compileE [] ins e'
   Cost.delta { nextWord := 4 * holes.length } (m.run SlabSt.empty).2
 
 /-- A node of the measured graph: its own cost, its kind and its operands' node indices. -/
@@ -315,8 +221,9 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
             ((Cost.of (selectW SlabLin.zero (litLins 0) (litLins 0))).add (Cost.of (isZeroW (litLins 0))))
         | _ => nodeCost e
       let lowered := match e with
-        | .op1 o _ => o.lowered
-        | .op2 o _ b => o.lowered b
+        | .op1 .blobhash _ | .op1 .blockhash _ => false
+        | .op2 .exp _ (.lit _) => true
+        | .op2 .exp _ _ => false
         | _ => true
       let o := occ[i]!
       let rd := match e with | .load .. => 1 | _ => 0
@@ -345,6 +252,59 @@ opaque sharedCost (roots : List Expr) : SharedCost
 /-- The expressions of a path: its conditions, its storage keys read, its outputs. -/
 def pathRoots (cs : List (Expr × Bool)) (t : Tree) : List Expr :=
   cs.map Prod.fst ++ outsOf t
+
+/-! ## The cost of a path -/
+
+structure PathCost where
+  /-- The whole circuit `lowerPath P`. -/
+  total : Cost
+  /-- Everything after the public words: definitions, conditions, outputs, storage keys and
+  the Keccak-256 terms they need. -/
+  exec : Cost
+  /-- Keccak-f permutations of the Keccak-256 terms (coprocessor calls once lifted). -/
+  perms : Nat
+  /-- Storage words read at entry: trie openings. -/
+  reads : Nat
+  /-- Storage writes: trie updates. -/
+  writes : Nat
+  /-- Words observed from other state reads and calls. -/
+  observed : Nat
+  /-- Observations the path's guards define (internal wires). -/
+  defs : Nat
+  /-- Branch conditions and guards the circuit checks. -/
+  conds : Nat
+  /-- Gas of the path's `charge` nodes. -/
+  gas : Nat
+  /-- Every operation on the path is lowered (`lowered`). -/
+  ok : Bool
+  /-- The operations it is missing when it is not. -/
+  missing : List (String × Nat)
+  deriving Repr
+
+/-- Execution rows (AND and multiplication) per unit of charged gas, times 1000. -/
+def PathCost.rowsPerKGas (c : PathCost) : Nat := c.exec.rows * 1000 / max c.gas 1
+
+/-- The cost of the path circuit of spec `P`, whose branch-free tree is `t`. -/
+def pathCost (P : PathSpec) (t : Tree) : PathCost :=
+  let r0 := (allocPubVec P.size).run SlabSt.empty
+  let sEnd := ((lowerPath P).run SlabSt.empty).2
+  let sc := sharedCost (P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs)
+  { total := Cost.ofSt sEnd
+    exec := Cost.delta r0.2 sEnd
+    perms := sc.perms
+    reads := P.plan.loads.length
+    writes := t.writes.length
+    observed := t.observed
+    defs := P.defs.length
+    conds := P.conds.length
+    gas := t.gasCharged
+    ok := !sEnd.rowsRev.contains failRow
+    missing := sc.missing }
+
+/-- **The census entry point.** The cost of the path of `t` along branch directions `ds`;
+`none` when `ds` is not a path of `t`. -/
+def pathCostAt (t : Tree) (ds : List Bool) : Option PathCost :=
+  (t.walk ds).map fun (cs, t') => pathCost (specOf cs t') t'
 
 /-! ## Cost of each operation
 
@@ -411,7 +371,7 @@ def toySharedLowered : Cost :=
   let m : SlabM (List SlabLin × Inputs) := do
     let x ← freshLimbs 4
     let y ← freshLimbs 4
-    compileE [(.arg 4, x), (.arg 36, y)] toyShared
+    compileE [] [(.arg 4, x), (.arg 36, y)] toyShared
   Cost.delta { nextWord := 8 } (m.run SlabSt.empty).2
 
 #guard (sharedCost [toyShared]).occurrences = 15
@@ -424,7 +384,7 @@ def toyPath : PathSpec :=
   let b := Expr.op2 .mul a a
   let c := Expr.op2 .add b a
   let d := Expr.op2 .and c b
-  { plan := { base := [.arg 4, .arg 36] }, conds := [(.op2 .lt d c, true)], outs := [b, c] }
+  { plan := { base := [.arg 4, .arg 36] }, defs := [], conds := [(.op2 .lt d c, true)], outs := [b, c] }
 
 /-- A condition's own check: the zero test of its limbs and the direction row. -/
 def condCheckCost : Cost :=

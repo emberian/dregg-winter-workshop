@@ -427,7 +427,7 @@ theorem stepsW_sound (w : Nat → BitVec 64) (addr slotA : Array (List WWord)) (
     unfold stepsW
     rw [hgs]
     apply (SlabSound.forall_imp fun env hyp =>
-      lowerPath_body_sound w transferSpec transferSpec_ok (mkVec _ gs.flatten) env hyp).step
+      lowerPath_body_sound w transferSpec (mkVec _ gs.flatten) env hyp).step
     intro _ hpath
     apply (differW_sound w _ _).step; intro _ hdA
     apply (differW_sound w _ _).step; intro _ hdB

@@ -440,7 +440,7 @@ theorem txBody_sound (w : Nat → BitVec 64) (UA UB : UpdateK) (AU : AcctUpdate)
   apply (allocPrivVec_sound w _).step; intro stB _
   apply (allocPrivVec_sound w _).step; intro stT _
   apply (SlabSound.forall_imp fun env hyp =>
-    lowerPath_body_sound w transferSpec transferSpec_ok (exVec pub rest) env hyp).step
+    lowerPath_body_sound w transferSpec (exVec pub rest) env hyp).step
   intro _ hpath
   have hel := exWords_length pub rest
   apply (slotKeyW_sound w _ (seg_length _ _ _ (by omega))).step; intro ka hka

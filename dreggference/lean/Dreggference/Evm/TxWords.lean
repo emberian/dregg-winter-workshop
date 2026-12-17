@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.LowerPath
-import Dreggference.Evm.LowerStatement
+import Dreggference.Evm.LowerBase
 
 /-!
 # Exact word arithmetic for a transaction's envelope

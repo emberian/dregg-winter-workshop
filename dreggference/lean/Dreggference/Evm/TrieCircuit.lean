@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.StateTrie
 import Dreggference.Evm.TrieKeccak
-import Dreggference.Evm.LowerStatement
+import Dreggference.Evm.LowerBase
 
 /-!
 # Merkle-Patricia node encodings in the circuit

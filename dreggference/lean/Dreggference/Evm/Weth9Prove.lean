@@ -50,7 +50,7 @@ theorem transferPath_some : (transferRel.walk transferDirs).isSome = true := by 
 theorem transfer_walk : transferRel.walk transferDirs = some transferPath := walk_pathOf transferPath_some
 
 set_option maxRecDepth 100000 in
-theorem transferSpec_ok : transferSpec.Ok = true := by decide +kernel
+theorem transferSpec_defs : transferSpec.defs = [] := by decide +kernel
 
 def transferCircuit : SlabCircuit := SlabM.build (lowerPath transferSpec)
 
@@ -92,8 +92,8 @@ theorem transfer_of {w : Nat → BitVec 64} (pub : List WWord) (hlen : pub.lengt
   obtain ⟨cs, t'⟩ := p
   obtain ⟨hnl, hcs, houts, hwl, hleaf⟩ := hsh
   rw [transfer_rel ctx hcode args hargs hcd s hs hm]
-  have := path_statement_of hw transferSpec hcs [.lit 1] houts hleaf pub hlen hP
-    { ctx, store := storeOf ctx s } ?_ ?_ (strip s) rfl
+  have := path_statement_of hw transferSpec (CondsCover.of_eq hcs) [.lit 1] houts hleaf pub hlen hP
+    { ctx, store := storeOf ctx s } (DefsHold.of_nil transferSpec_defs) ?_ ?_ (strip s) rfl
   · rcases this with h | ⟨e', h, hst⟩
     · exact Or.inl h
     · right
@@ -151,7 +151,7 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
           [(Nat.toU256 (pubNat pubIo 8), Nat.toU256 (pubNat pubIo 9)),
            (Nat.toU256 (pubNat pubIo 10), Nat.toU256 (pubNat pubIo 11))] (storeOf ctx s) := by
   unfold transferCircuit at hsat
-  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w transferSpec transferSpec_ok) hsat
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w transferSpec) hsat
   generalize ((lowerPath transferSpec).run SlabSt.empty).1 = pub at hpub hP
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
@@ -167,13 +167,13 @@ theorem transfer_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
 (`hrel`), a witness satisfying the path's circuit gives: the run halts exceptionally or reverts
 with no data, in a state holding the entry storage.
 
-`hw`, `hwr`, `hleaf`, `hok` and `hP` are facts about the lifted tree that an instance proves by
+`hw`, `hwr`, `hleaf`, `hdefs` and `hP` are facts about the lifted tree that an instance proves by
 kernel evaluation; `hrel` is the lifting theorem of the entry point (`transfer_rel`, ...);
 `hsat` is the proof's verification; `hatoms` and `hreads` are the verifier's comparison of the
 published words with the transaction and its storage openings under the pre-state root. -/
 theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).isSome = true)
     (hwr : (pathOf t ds).2.writes = []) (hleaf : (pathOf t ds).2.leaf = some (.revert, .nil, 0))
-    (hP : specAt t ds = P) (hok : P.Ok = true)
+    (hP : specAt t ds = P) (hdefs : P.defs = [])
     {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (SlabM.build (lowerPath P)).Sat pubIo w)
     (ctx : CallContext) (s : Frame.State)
     (hrel : Res.of (Frame.run ⟨0, ctx, s⟩) = t.run { ctx, store := storeOf ctx s } (strip s))
@@ -191,7 +191,8 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
     rfl
   rw [hrel]
   rcases path_statement (cs := (pathOf t ds).1) (t' := (pathOf t ds).2) (walk_pathOf hw)
-    (specAt t ds) rfl [] houts hleaf hok hsat { ctx, store := storeOf ctx s } hatoms hreads (strip s) rfl
+    (specAt t ds) (specOf_cover _ _) [] houts hleaf hsat { ctx, store := storeOf ctx s }
+    (DefsHold.of_nil hdefs) hatoms hreads (strip s) rfl
     with h | ⟨e', h, hst⟩
   · exact Or.inl h
   · rw [hwr] at hst
@@ -201,13 +202,10 @@ theorem revert_run {t : Tree} {ds : List Bool} {P : PathSpec} (hw : (t.walk ds).
 
 /-- The path on which a call sends value: `iszero(callvalue)` is zero, then a revert. -/
 def valueRevertSpec : PathSpec :=
-  { plan := { base := [.env .callvalue] }, conds := [(.op1 .iszero (.env .callvalue), false)],
-    outs := [] }
+  { plan := { base := [.env .callvalue] }, defs := [],
+    conds := [(.op1 .iszero (.env .callvalue), false)], outs := [] }
 
 def valueRevertCircuit : SlabCircuit := SlabM.build (lowerPath valueRevertSpec)
-
-set_option maxRecDepth 100000 in
-theorem valueRevertSpec_ok : valueRevertSpec.Ok = true := by decide +kernel
 
 set_option maxRecDepth 100000 in
 theorem valueRevertSpec_transfer : (transferRel.walk [false]).isSome = true ∧
@@ -257,7 +255,7 @@ theorem transferValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVe
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_transfer
-  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
     (transfer_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue) (valueRevert_reads _)
 
 #assert_std_axioms transferValueRevert_proved
@@ -273,7 +271,7 @@ theorem approveValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → BitVec
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_approve
-  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
     (approve_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue) (valueRevert_reads _)
 
 #assert_std_axioms approveValueRevert_proved
@@ -289,7 +287,7 @@ theorem transferFromValueRevert_proved {pubIo : List (BitVec 64)} {w : Nat → B
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s :=
   have h := valueRevertSpec_transferFrom
-  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 valueRevertSpec_ok hsat ctx s
+  revert_run h.1 h.2.1 h.2.2.1 h.2.2.2 rfl hsat ctx s
     (transferFrom_rel ctx hcode args hargs hcd s hs hm) (valueRevert_atoms _ hvalue)
     (valueRevert_reads _)
 
@@ -308,7 +306,7 @@ set_option maxRecDepth 100000 in
 theorem transferBalanceRevert_shape : (transferRel.walk transferBalanceDirs).isSome = true ∧
     (pathOf transferRel transferBalanceDirs).2.writes = [] ∧
     (pathOf transferRel transferBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
-    transferBalanceRevertSpec.Ok = true ∧
+    transferBalanceRevertSpec.defs = [] ∧
     transferBalanceRevertSpec.plan.base = [.env .callvalue, .env .caller, .arg 36] ∧
     transferBalanceRevertSpec.nb = 3 ∧ transferBalanceRevertSpec.nl = 1 := by
   decide +kernel
@@ -334,8 +332,8 @@ theorem transferBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat → Bit
     (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
-  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferBalanceRevert_shape
-  refine revert_run (P := transferBalanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+  obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferBalanceRevert_shape
+  refine revert_run (P := transferBalanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
     (transfer_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
   · intro j e he
     rw [hbase] at he
@@ -366,7 +364,7 @@ theorem transferFromBalanceRevert_shape :
     (transferFromRel.walk transferFromBalanceDirs).isSome = true ∧
     (pathOf transferFromRel transferFromBalanceDirs).2.writes = [] ∧
     (pathOf transferFromRel transferFromBalanceDirs).2.leaf = some (.revert, .nil, 0) ∧
-    transferFromBalanceRevertSpec.Ok = true ∧
+    transferFromBalanceRevertSpec.defs = [] ∧
     transferFromBalanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68] ∧
     transferFromBalanceRevertSpec.nb = 3 ∧ transferFromBalanceRevertSpec.nl = 1 := by
   decide +kernel
@@ -390,8 +388,8 @@ theorem transferFromBalanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat →
     (hread : (storeOf ctx s (Nat.toU256 (pubNat pubIo 3))).toNat = pubNat pubIo 4) :
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
-  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferFromBalanceRevert_shape
-  refine revert_run (P := transferFromBalanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+  obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferFromBalanceRevert_shape
+  refine revert_run (P := transferFromBalanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
     (transferFrom_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
   · intro j e he
     rw [hbase] at he
@@ -421,7 +419,7 @@ theorem transferFromAllowanceRevert_shape :
     (transferFromRel.walk transferFromAllowanceDirs).isSome = true ∧
     (pathOf transferFromRel transferFromAllowanceDirs).2.writes = [] ∧
     (pathOf transferFromRel transferFromAllowanceDirs).2.leaf = some (.revert, .nil, 0) ∧
-    transferFromAllowanceRevertSpec.Ok = true ∧
+    transferFromAllowanceRevertSpec.defs = [] ∧
     transferFromAllowanceRevertSpec.plan.base = [.env .callvalue, .arg 4, .arg 68, .env .caller] ∧
     transferFromAllowanceRevertSpec.nb = 4 ∧ transferFromAllowanceRevertSpec.nl = 2 := by
   decide +kernel
@@ -449,8 +447,8 @@ theorem transferFromAllowanceRevert_proved {pubIo : List (BitVec 64)} {w : Nat �
     (hreadB : (storeOf ctx s (Nat.toU256 (pubNat pubIo 5))).toNat = pubNat pubIo 7) :
     Res.of (Frame.run ⟨0, ctx, s⟩) = .halted ∨
       ∃ e', Res.of (Frame.run ⟨0, ctx, s⟩) = .reverted [] e' ∧ storeOf ctx e' = storeOf ctx s := by
-  obtain ⟨hw, hwr, hleaf, hok, hbase, hnb, hnl⟩ := transferFromAllowanceRevert_shape
-  refine revert_run (P := transferFromAllowanceRevertSpec) hw hwr hleaf rfl hok hsat ctx s
+  obtain ⟨hw, hwr, hleaf, hdefs, hbase, hnb, hnl⟩ := transferFromAllowanceRevert_shape
+  refine revert_run (P := transferFromAllowanceRevertSpec) hw hwr hleaf rfl hdefs hsat ctx s
     (transferFrom_rel ctx hcode args hargs hcd s hs hm) ?_ ?_
   · intro j e he
     rw [hbase] at he
