@@ -1845,10 +1845,15 @@ as its escaped value, which holds for these lengths by their definition). -/
 example : fillAll Example.σ cred pieces = request :=
   requestPieces_fill _ _ _ _ _ _ _ _ _ _ fun i _ => by cases i <;> rfl
 
-#guard piecesLen pieces == request.length
-#guard request.length == 521 && (cred 0).length == 75 && (salt 0).length == 32
-#guard (skelHoles Example.chatTemplate.skel).all fun i => decide (ViewOk views i)
-#guard runSalts.length == (runPairs views pieces).length
+example : piecesLen pieces = request.length ∧ request.length = 521 ∧ (cred 0).length = 75 ∧
+    (salt 0).length = 32 ∧ runSalts.length = (runPairs views pieces).length := by
+  decide +kernel
+
+/-- Every hole's view is well formed: the committed one's commitment is 32 bytes
+(`valueCommitBytes_length`, `valueCommitBytes_range`). -/
+example : ∀ i, ViewOk views i
+  | 0 => ⟨valueCommitBytes_length _ _, valueCommitBytes_range _ _⟩
+  | _ + 1 => trivial
 
 end ReqExample
 
