@@ -35,23 +35,7 @@ impl Registration {
 
     // The direct routes all use the verifier's frozen-account transcript.
     pub fn key(self) -> (&'static [u8], [u8; 32]) {
-        match self {
-            Self::Fill => {
-                let (payload, pin) = coreceipt_fill_d12_vk();
-                (payload, *pin)
-            }
-            Self::JoinSplit => {
-                pool5_joinsplit_sbf_vk(POOL_DEPTH, Pool5JoinSplitForm::Flat).unwrap()
-            }
-            Self::Spend => {
-                let (payload, pin) = pool5_spend_vk(Pool5DepthMode::ProductionD12);
-                (payload, *pin)
-            }
-            Self::PayWord => (
-                &pool5_payword_d12_vk().0,
-                dreggference_sdk::pool_tab::payword::sbf_key_digest(),
-            ),
-        }
+        dreggference_node::program_upgrade::registered_key(self.name()).unwrap()
     }
 
     pub fn configured(self, cfg: &mut DevnetConfig) -> &mut Option<String> {
@@ -392,6 +376,7 @@ pub(super) fn quote_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dreggference_wire::pool5_payword::pool5_payword_d12_vk;
     use dsig_solana_wire::wire::VK_PHASE;
 
     #[test]
