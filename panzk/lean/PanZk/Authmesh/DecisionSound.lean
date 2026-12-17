@@ -1,4 +1,5 @@
 import PanZk.Bushel.Authmesh
+import PanZk.Bushel.CapGraph
 import PanZk.Authmesh.Decision
 
 /-! # The compiled decisions are the kernel's
@@ -443,6 +444,73 @@ theorem satisfiedBy_iff (gate : AuthmeshPolicyGate) (consumed : List DischargeKe
     rw [AuthCtx.actsForSelf_eq_actsFor ctx reqTarget bit ht, AuthCtx.actsFor, ht]
     exact hauth bit hlt hbit
 
+/-! ## Capability tables
+
+`CapSys` (`PanZk.Bushel.CapGraph`) is the table of slots a Bushel host keeps; its guards are
+decided by `delegateSlot64` and `invokeSlot64`, which `panzk-zkvm`'s `CapTable` links. A node has
+finitely many slots on the host (`n`); `CapSys` has no bound, so the correspondence is stated for
+a slot inside the bound. -/
+
+theorem w_eq_iff (x y : BitVec 64) : w x = w y ↔ x = y :=
+  ⟨fun e => UInt64.ofBitVec.inj e, fun e => e ▸ rfl⟩
+
+/-- `delegateSlot64` admits exactly when every clause holds. -/
+theorem delegateSlot64_eq_zero_iff (att : Bool) (ch a h v d n : UInt64) (e : Bool) :
+    delegateSlot64 att ch a h v d n e = 0 ↔ att = true ∧ ch = a ∧ h = v ∧ d < n ∧ e = true := by
+  unfold delegateSlot64
+  cases att <;> cases e <;> by_cases h1 : ch = a <;> by_cases h2 : h = v <;>
+    by_cases h3 : d < n <;> simp [h1, h2, h3]
+
+/-- **A delegation turn of the table is admitted exactly when the linked decision admits it.**
+For a destination slot inside the bound `n`, `CapSys.delegateSlot` changes the table exactly
+when the actor holds a capability in `capSlot` and one in `viaSlot` and `delegateSlot64`, given
+the attenuation verdict `att`, returns `0` on their words. -/
+theorem delegateSlot_isSome_iff (S : CapSys) (actor : PrincipalId) (cs vs : Nat) (child : AuthGrant)
+    (ds : Nat) (n : UInt64) (hd : ds < n.toNat)
+    (att : AuthGrant → Bool) (hatt : ∀ p, att p = true ↔ Attenuates child p) :
+    (S.delegateSlot actor cs vs child ds).isSome = true ↔
+      ∃ c v, S.nodes actor cs = some c ∧ S.nodes actor vs = some v ∧
+        delegateSlot64 (att c.grant) (w c.grant.holder) (w actor) (w child.holder) (w v.grant.root)
+          (UInt64.ofNat ds) n (S.nodes v.grant.root ds).isNone = 0 := by
+  have hds : UInt64.ofNat ds < n := by
+    have hlt : ds < 2 ^ 64 := Nat.lt_trans hd n.toNat_lt
+    rw [UInt64.lt_iff_toNat_lt]
+    simpa [UInt64.toNat_ofNat, Nat.mod_eq_of_lt hlt] using hd
+  unfold CapSys.delegateSlot
+  cases hc : S.nodes actor cs with
+  | none => simp
+  | some c =>
+    cases hv : S.nodes actor vs with
+    | none => simp
+    | some v =>
+      simp only [delegateSlot64_eq_zero_iff, w_eq_iff, hatt, hds, true_and, Option.some.injEq]
+      split <;> simp_all
+
+/-- `invokeSlot64` on a grant's words admits exactly when the grant is the actor's, permits the
+operation and covers the object. -/
+theorem invokeSlot64_eq_zero_iff (g : AuthGrant) (actor : PrincipalId) (t : Target) (bit : UInt64) :
+    invokeSlot64 (w g.holder) (w actor) (w g.opsMask) bit (scopeTag g.scope) (scopeB g.scope)
+        (scopeI g.scope) (w t.bushelId) (w t.instanceId) = 0 ↔
+      g.holder = actor ∧ g.permits bit.toNat = true ∧ g.scope.covers t = true := by
+  unfold invokeSlot64
+  rw [permits64_grant, covers64_eq]
+  by_cases h1 : g.holder = actor <;> cases g.permits bit.toNat <;> cases g.scope.covers t <;>
+    simp [h1]
+
+/-- **An invocation through a slot is admitted exactly when the linked decision admits it.** -/
+theorem invokeViaSlot_isSome_iff (S : CapSys) (actor : PrincipalId) (slot : Nat) (t : Target)
+    (bit : UInt64) :
+    (S.invokeViaSlot actor slot t bit.toNat).isSome = true ↔
+      ∃ c, S.nodes actor slot = some c ∧
+        invokeSlot64 (w c.grant.holder) (w actor) (w c.grant.opsMask) bit (scopeTag c.grant.scope)
+          (scopeB c.grant.scope) (scopeI c.grant.scope) (w t.bushelId) (w t.instanceId) = 0 := by
+  unfold CapSys.invokeViaSlot
+  cases hc : S.nodes actor slot with
+  | none => simp
+  | some c =>
+    simp only [invokeSlot64_eq_zero_iff, Option.some.injEq, exists_eq_left']
+    split <;> simp_all
+
 /-! ## What a transparent presentation rests on -/
 
 /-- **The assumption of a transparent presentation.** `verify p m s` is the verifier's signature
@@ -527,6 +595,10 @@ theorem links_checked_sound {Msg Sig : Type} {verify : PrincipalId → Msg → S
 end PanZk.Authmesh
 
 #assert_std_axioms
+  PanZk.Authmesh.delegateSlot64_eq_zero_iff
+  PanZk.Authmesh.delegateSlot_isSome_iff
+  PanZk.Authmesh.invokeSlot64_eq_zero_iff
+  PanZk.Authmesh.invokeViaSlot_isSome_iff
   PanZk.Authmesh.covers64_eq
   PanZk.Authmesh.narrows64_eq
   PanZk.Authmesh.permits64_eq
