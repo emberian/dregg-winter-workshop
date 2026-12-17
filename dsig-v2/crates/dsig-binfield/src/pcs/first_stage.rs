@@ -178,6 +178,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
     let h_len = coeffs.words() >> k;
     let n = coeffs.words().trailing_zeros() as usize;
 
+    let mut trace = super::PhaseTrace::start();
     // Gamma[b][b'] = sum_h p(h, b) W(h, b').
     let gamma: Vec<BinExt> = par::map_range(kk * kk, 1, |bb| {
         let (b, b2) = (bb / kk, bb % kk);
@@ -192,6 +193,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
     let mut y_cum = vec![BinExt::ZERO; kk];
     let mut high = BinExt::ZERO;
     let mut stage_coins = Vec::with_capacity(k);
+    trace.lap(format_args!("first stage: Gamma of {} claims on {kk} positions", banks.len()));
 
     for (j, sc) in scales.iter().enumerate() {
         let m = kk >> j;
@@ -271,6 +273,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
         y_cum = add_scaled(&y_cum, beta, &y_j);
         f = (0..pairs).map(|y| add_scaled(&add_scaled(fe[y], alpha, fo[y]), beta, &tloc[y])).collect();
         g = (0..pairs).map(|y| add_scaled(&ws[y], alpha, ge[y])).collect();
+        trace.lap(format_args!("first stage: round {j}"));
     }
 
     // The folded tables at 2^(n-k).
@@ -280,6 +283,7 @@ pub fn run<C: StageCoeffs + ?Sized>(
         *x ^= d;
     }
     dsig_field::traffic::stream(0, h_len * core::mem::size_of::<BinExt>());
+    trace.lap(format_args!("first stage: folded coefficients"));
     let psis: Vec<PhiLut> = banks
         .iter()
         .zip(eta_pows)
@@ -302,11 +306,13 @@ pub fn run<C: StageCoeffs + ?Sized>(
             psi.apply_xor_slice(&u, part);
         }
     });
+    trace.lap(format_args!("first stage: folded weight"));
     let msg = match after {
         After::Fold(next) => table_message(&p, &w, Some(next)),
         After::Tail => table_message(&p, &w, None),
         After::End => ([BinExt::ZERO; 2], [BinExt::ZERO; 2]),
     };
+    trace.lap(format_args!("first stage: next message"));
     Stage { p, w, msg, coins: stage_coins, high }
 }
 
