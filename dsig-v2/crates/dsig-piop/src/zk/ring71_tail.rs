@@ -17,7 +17,7 @@
 //! - **Zero-knowledge:** By `dsig_whir::zk` Lemma D, `(g_A, g_B, g_R)` are statistically uniform
 //!   subject to their Round-0 linear claims (`<= 2^-240` distance), independent of the committed
 //!   witnesses. Degree bounds `deg(g_X) < D_X` hold structurally by construction, and
-//!   `root_g` + `AkitaProof` are deterministic functions of `(g_A, g_B, g_R)`, preserving HVZK.
+//!   `root_g` + `OuterLab71Proof` are deterministic functions of `(g_A, g_B, g_R)`, preserving HVZK.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -25,9 +25,9 @@ use std::sync::{Mutex, OnceLock};
 use dsig_field::pack::{BitReader, BitWriter};
 use dsig_field::rng::XofRng;
 use dsig_field::{Ext5, Fp, Transcript, WordChannel, par, poly};
-use dsig_lattice_pcs::commit::{AkitaCommitment, commit_fp_int16};
-use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
-use dsig_lattice_pcs::prover::{AkitaProof, LinearForm, prove_open_linear};
+use dsig_lattice_pcs::commit::{OuterLab71Commitment, commit_fp_int16};
+use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
+use dsig_lattice_pcs::prover::{OuterLab71Proof, LinearForm, prove_open_linear};
 use dsig_lattice_pcs::verifier::verify_open_linear;
 use dsig_whir::round0::{
     bind_round0, check_grind, grind_and_absorb, monomial_weights, open_round0_queries,
@@ -36,7 +36,7 @@ use dsig_whir::round0::{
 };
 use dsig_whir::{Commitment as WhirCommitment, Opening, ProverState, WhirError, WhirParams};
 
-/// Transparent CRS seed for the `Ring71` tail commitment (`AkitaParams::setup`).
+/// Transparent CRS seed for the `Ring71` tail commitment (`OuterLab71Params::setup`).
 const TAIL_CRS_SEED: [u8; 32] = *b"dsig-piop/ring71-whir-tail/v1\0\0\0";
 
 /// Single PoW grinding round bits covering the 3-way shift query challenge (`A0`, `B0`, `R0`).
@@ -54,18 +54,18 @@ const EXT5_BASIS: [Ext5; 5] = [
     Ext5([Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ZERO, Fp::ONE]),
 ];
 
-/// Cached `AkitaParams` for a given `log2` scalar length (`12..=26`).
-fn akita_params_for(nv: usize) -> Option<&'static AkitaParams> {
+/// Cached `OuterLab71Params` for a given `log2` scalar length (`12..=26`).
+fn outerlab_params_for(nv: usize) -> Option<&'static OuterLab71Params> {
     if !(12..=26).contains(&nv) {
         return None;
     }
-    static CACHE: OnceLock<Mutex<HashMap<usize, &'static AkitaParams>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<usize, &'static OuterLab71Params>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache.lock().unwrap();
     if let Some(&p) = guard.get(&nv) {
         return Some(p);
     }
-    let p = Box::leak(Box::new(AkitaParams::setup(nv, TAIL_CRS_SEED)?));
+    let p = Box::leak(Box::new(OuterLab71Params::setup(nv, TAIL_CRS_SEED)?));
     guard.insert(nv, p);
     Some(p)
 }
@@ -101,7 +101,7 @@ fn select_round0_params(nv: usize) -> Result<WhirParams, usize> {
 /// unified two-phase `(batch, psi, late)` triple `(n_a, n_b, n_rem)`.
 pub(crate) struct Ring71TailPlan {
     pub whir: [WhirParams; 3],
-    pub akita: &'static AkitaParams,
+    pub outerlab: &'static OuterLab71Params,
 }
 
 impl Ring71TailPlan {
@@ -120,9 +120,9 @@ impl Ring71TailPlan {
         let pb = select_round0_params(nb)?;
         let pr = select_round0_params(nrem)?;
         let total_fp = 5 * (pa.schedule.final_dim + pb.schedule.final_dim + pr.schedule.final_dim);
-        let akita_vars = total_fp.max(1).next_power_of_two().trailing_zeros().max(12) as usize;
-        let akita = akita_params_for(akita_vars).ok_or(akita_vars)?;
-        let leaked: &'static Ring71TailPlan = Box::leak(Box::new(Ring71TailPlan { whir: [pa, pb, pr], akita }));
+        let outerlab_vars = total_fp.max(1).next_power_of_two().trailing_zeros().max(12) as usize;
+        let outerlab = outerlab_params_for(outerlab_vars).ok_or(outerlab_vars)?;
+        let leaked: &'static Ring71TailPlan = Box::leak(Box::new(Ring71TailPlan { whir: [pa, pb, pr], outerlab }));
         let mut guard = cache.lock().unwrap();
         Ok(*guard.entry(key).or_insert(leaked))
     }
@@ -140,15 +140,15 @@ impl Ring71TailPlan {
 /// `Ring71` + Outer-Committed `LaBRADOR` proof on their masked folded polynomials.
 #[derive(Clone, Debug)]
 pub struct Ring71TailProof {
-    pub akita_vars: usize,
+    pub outerlab_vars: usize,
     pub ood: [Vec<Ext5>; 3],
     pub sumcheck0: [Vec<[Ext5; 2]>; 3],
     pub mask0: [Ext5; 3],
-    pub root_g: AkitaCommitment,
+    pub root_g: OuterLab71Commitment,
     pub pow_nonce: u64,
     /// Authenticated Round-0 Merkle openings for `[batch, psi, late]`.
     pub opening0: [Opening; 3],
-    pub akita_proof: AkitaProof,
+    pub outerlab_proof: OuterLab71Proof,
 }
 
 /// Compactly-bound linear form over the packed `Fp61` limbs of `(g_A, g_B, g_R)`.
@@ -195,7 +195,7 @@ fn lift_ext_weights_to_limbs(w_mono: &[Ext5], out: &mut [Ext5]) {
 }
 
 fn build_tail_weights(
-    akita_scalars: usize,
+    outerlab_scalars: usize,
     dims: [usize; 3],
     terms: &[Vec<dsig_whir::sumcheck::Term>; 3],
     rs: &[Vec<Ext5>; 3],
@@ -214,7 +214,7 @@ fn build_tail_weights(
         slice
     });
 
-    let mut weights = vec![Ext5::ZERO; akita_scalars];
+    let mut weights = vec![Ext5::ZERO; outerlab_scalars];
     let mut offset = 0usize;
     for x in 0..3 {
         let w_mono = monomial_weights(&terms[x], &rs[x], dims[x], sc_scales[x], &ys[x], &shift_scales[x]);
@@ -232,8 +232,8 @@ fn bind_tail_header(
     claims: [&[(Vec<Ext5>, Ext5)]; 3],
     t: &mut Transcript,
 ) -> Result<(), WhirError> {
-    t.absorb(b"dsig-piop/zk/ring71-tail/v1", &[plan.akita.shape.num_vars as u8]);
-    t.absorb(b"dsig-piop/zk/ring71-crs", &plan.akita.transcript_descriptor());
+    t.absorb(b"dsig-piop/zk/ring71-tail/v1", &[plan.outerlab.shape.num_vars as u8]);
+    t.absorb(b"dsig-piop/zk/ring71-crs", &plan.outerlab.transcript_descriptor());
     for x in 0..3 {
         bind_round0(&plan.whir[x], commitments[x], claims[x], t)?;
     }
@@ -265,7 +265,7 @@ pub(crate) fn open_ring71_tail(
     }
 
     // Pack `(g_A, g_B, g_R)` limbs into one `2^18` `Fp61` vector and commit BEFORE PoW & queries.
-    let mut evals = vec![Fp::ZERO; plan.akita.shape.num_scalars()];
+    let mut evals = vec![Fp::ZERO; plan.outerlab.shape.num_scalars()];
     let mut off = 0usize;
     for x in 0..3 {
         for c in &folded[x].coef {
@@ -275,8 +275,8 @@ pub(crate) fn open_ring71_tail(
     }
     let mut blinder_seed = [0u8; 32];
     rng.fill(&mut blinder_seed);
-    let akita_state = commit_fp_int16(&plan.akita, &evals, blinder_seed);
-    let root_g = akita_state.root.clone();
+    let outerlab_state = commit_fp_int16(&plan.outerlab, &evals, blinder_seed);
+    let root_g = outerlab_state.root.clone();
     t.absorb(b"dsig-piop/zk/tail-root", &root_g.to_wire_bytes());
 
     // Single PoW grind covering the 3-way union-bounded shift queries on `A0`, `B0`, `R0`.
@@ -313,7 +313,7 @@ pub(crate) fn open_ring71_tail(
     let rs = [f0.r, f1.r, f2.r];
 
     let (tail_form, sc_scales, shift_scales) = build_tail_weights(
-        plan.akita.shape.num_scalars(),
+        plan.outerlab.shape.num_scalars(),
         dims,
         &terms,
         &rs,
@@ -331,19 +331,19 @@ pub(crate) fn open_ring71_tail(
                     .sum::<Ext5>()
         })
         .sum();
-    let (v_claim, akita_proof) =
-        prove_open_linear(&plan.akita, &akita_state, &tail_form, t).map_err(|_| WhirError::Shape)?;
+    let (v_claim, outerlab_proof) =
+        prove_open_linear(&plan.outerlab, &outerlab_state, &tail_form, t).map_err(|_| WhirError::Shape)?;
     debug_assert_eq!(v_claim, expected_v, "tail linear form must match sumcheck0 + shift claims");
 
     Ok(Ring71TailProof {
-        akita_vars: plan.akita.shape.num_vars,
+        outerlab_vars: plan.outerlab.shape.num_vars,
         ood,
         sumcheck0,
         mask0,
         root_g,
         pow_nonce,
         opening0,
-        akita_proof,
+        outerlab_proof,
     })
 }
 
@@ -355,7 +355,7 @@ pub(crate) fn verify_ring71_tail(
     proof: &Ring71TailProof,
     t: &mut Transcript,
 ) -> Result<(), WhirError> {
-    if proof.akita_vars != plan.akita.shape.num_vars || proof.root_g.0.len() != plan.akita.shape.kappa_0 {
+    if proof.outerlab_vars != plan.outerlab.shape.num_vars || proof.root_g.0.len() != plan.outerlab.shape.kappa_0 {
         return Err(WhirError::Shape);
     }
     bind_tail_header(plan, commitments, claims, t)?;
@@ -407,7 +407,7 @@ pub(crate) fn verify_ring71_tail(
 
     let dims = plan.dim_folded();
     let (tail_form, sc_scales, shift_scales) = build_tail_weights(
-        plan.akita.shape.num_scalars(),
+        plan.outerlab.shape.num_scalars(),
         dims,
         &terms,
         &rs,
@@ -426,13 +426,13 @@ pub(crate) fn verify_ring71_tail(
         })
         .sum();
     verify_open_linear(
-        &plan.akita,
+        &plan.outerlab,
         &proof.root_g,
         &tail_form,
         v_claim,
         ColumnKind::GeneralFp,
         None,
-        &proof.akita_proof,
+        &proof.outerlab_proof,
         t,
     )
     .map_err(|_| WhirError::FinalClaim)
@@ -442,7 +442,7 @@ impl Ring71TailProof {
     /// Canonical 61-bit packed encoding of [`Ring71TailProof`].
     pub fn to_packed_bytes(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.put_bits(self.akita_vars as u64, 8);
+        w.put_bits(self.outerlab_vars as u64, 8);
         for x in 0..3 {
             w.put_exts(&self.ood[x]);
             write_sc_packed(&mut w, &self.sumcheck0[x]);
@@ -453,9 +453,9 @@ impl Ring71TailProof {
         let root_raw = self.root_g.to_wire_bytes();
         w.put_u32(root_raw.len());
         w.put_aligned_bytes(&root_raw);
-        let akita_raw = self.akita_proof.to_bytes();
-        w.put_u32(akita_raw.len());
-        w.put_aligned_bytes(&akita_raw);
+        let outerlab_raw = self.outerlab_proof.to_bytes();
+        w.put_u32(outerlab_raw.len());
+        w.put_aligned_bytes(&outerlab_raw);
         w.finish()
     }
 
@@ -464,7 +464,7 @@ impl Ring71TailProof {
         let mut r = BitReader::new(bytes);
         let parse = (|| -> Option<Self> {
             let nv = r.take_bits(8)? as usize;
-            let akita = akita_params_for(nv)?;
+            let outerlab = outerlab_params_for(nv)?;
             let mut ood: [Vec<Ext5>; 3] = Default::default();
             let mut sumcheck0: [Vec<[Ext5; 2]>; 3] = Default::default();
             let mut mask0 = [Ext5::ZERO; 3];
@@ -477,16 +477,16 @@ impl Ring71TailProof {
             }
             let pow_nonce = r.take_u64()?;
             let root_len = r.take_count(8)?;
-            if root_len != akita.commit_wire_bytes() {
+            if root_len != outerlab.commit_wire_bytes() {
                 return None;
             }
             let root_bytes = r.take_aligned_bytes(root_len)?;
-            let root_g = AkitaCommitment::from_wire_bytes(akita.shape.kappa_0, root_bytes)?;
-            let akita_len = r.take_count(8)?;
-            let akita_bytes = r.take_aligned_bytes(akita_len)?;
+            let root_g = OuterLab71Commitment::from_wire_bytes(outerlab.shape.kappa_0, root_bytes)?;
+            let outerlab_len = r.take_count(8)?;
+            let outerlab_bytes = r.take_aligned_bytes(outerlab_len)?;
             r.finish()?;
-            let akita_proof = AkitaProof::from_bytes(akita, ColumnKind::GeneralFp, akita_bytes)?;
-            Some(Self { akita_vars: nv, ood, sumcheck0, mask0, root_g, pow_nonce, opening0, akita_proof })
+            let outerlab_proof = OuterLab71Proof::from_bytes(outerlab, ColumnKind::GeneralFp, outerlab_bytes)?;
+            Some(Self { outerlab_vars: nv, ood, sumcheck0, mask0, root_g, pow_nonce, opening0, outerlab_proof })
         })();
         parse.ok_or(WhirError::Encoding)
     }
