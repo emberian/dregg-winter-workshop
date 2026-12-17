@@ -719,4 +719,254 @@ theorem leafPathW_sound (w : Nat → BitVec 64) (kw : WVec 4) (D : Nat) (hD : D 
 
 #assert_std_axioms leafPathW_sound
 
+
+/-! ## The key's nibbles are Ethereum's -/
+
+theorem nibbles_toNat : ∀ bs : Raw, (Trie.nibbles bs).map (·.toNat) = keyNibs bs
+  | [] => rfl
+  | b :: bs => by
+    have h1 : (b >>> 4).toNat = b.toNat / 16 := by
+      rw [UInt8.toNat_shiftRight, Nat.shiftRight_eq_div_pow]; rfl
+    have h2 : (b &&& 15).toNat = b.toNat % 16 := by
+      rw [UInt8.toNat_and]; exact Nat.and_two_pow_sub_one_eq_mod _ 4
+    rw [keyNibs_cons, ← nibbles_toNat bs]
+    simp [Trie.nibbles, h1, h2]
+
+theorem keyNibs_nibs (bs : Raw) : Nibs (keyNibs bs) := by
+  intro x hx
+  simp only [keyNibs, List.mem_map] at hx
+  obtain ⟨d, _, rfl⟩ := hx
+  exact nibOf_lt bs d
+
+theorem keyNibs_inj {a b : Raw} (h : keyNibs a = keyNibs b) : a = b := by
+  rw [← packNibs_keyNibs a, ← packNibs_keyNibs b, h]
+
+/-- The 32 bytes of a word are the bytes the trie key hashes. -/
+theorem toBytes_eq_word (x : Jaune.U256) : x.toBytes = Trie.word x.toNat := by
+  apply List.ext_getElem
+  · simp [Jaune.U256.length_toBytes, Trie.word]
+  · intro i h1 h2
+    have hi : i < 32 := by simpa [Jaune.U256.length_toBytes] using h1
+    apply UInt8.toNat_inj.1
+    have hL := Jaune.U256.toNat_getD_toBytes x i
+    rw [if_pos hi, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem h1, Option.getD_some] at hL
+    rw [hL]
+    simp only [Trie.word, List.getElem_map, List.getElem_reverse, List.getElem_range, List.length_range]
+    rw [Nat.shiftRight_eq_div_pow, show 248 - 8 * i = 8 * (32 - 1 - i) by omega, Nat.pow_mul]
+    show _ = (BitVec.ofNat 8 _).toNat
+    rw [BitVec.toNat_ofNat]
+
+/-- The trie key of a storage slot held as a word. -/
+theorem slotKey_eq (x : Jaune.U256) : slotKey x.toNat = keyNibs (kec x.toBytes) := by
+  rw [slotKey, nibbles_toNat, toBytes_eq_word]
+
+/-! ## A storage write at a key held in words -/
+
+/-- Keccak-256 of the bytes a list of segments spells. -/
+theorem keccakLayW_bytes (w : Nat → BitVec 64) (gs : List Seg) (hok : segsOk w 0 gs) :
+    SlabSound w (keccakLayW (segsLen gs) (segLay 0 gs))
+      (fun out => wordBytes w out.indices = kec (gs.flatMap (Seg.eval w))) := by
+  refine (keccakLayW_sound w _ _).weaken fun out h => ?_
+  have := h (gs.flatMap (Seg.eval w)) (eval_length w gs 0 hok) (fun p => segLay_spells w gs hok p)
+  rw [wordBytes_vals, this, KeccakBridge.keccak256Words_eq_jaune]
+  rfl
+
+/-- A leaf whose path item is the segments `ps`, holding a value of `L` minimal bytes taken from
+the words `vw` (as `TrieCircuit.leafSegs`, with the path from segments). -/
+def leafSegsG (ps : List Seg) (L : Nat) (vw : List Nat) : List Seg :=
+  listSegs (ps ++ [.c [UInt8.ofNat (0x81 + L), UInt8.ofNat (0x80 + L)], .r vw (32 - L) L])
+
+/-- The position of the value bytes in a leaf whose path item has `pl` bytes. -/
+def leafValPosK (pl L : Nat) : Nat := (rlpHeader 192 (pl + (2 + L))).length + pl + 2
+
+/-- The length of that leaf's encoding. -/
+def leafLenK (pl L : Nat) : Nat := (rlpHeader 192 (pl + (2 + L))).length + (pl + (2 + L))
+
+theorem leafSegsG_body_len (ps : List Seg) (L : Nat) (vw : List Nat) :
+    segsLen (ps ++ [.c [UInt8.ofNat (0x81 + L), UInt8.ofNat (0x80 + L)], .r vw (32 - L) L]) =
+      segsLen ps + (2 + L) := by
+  simp [segsLen_append, segsLen, Seg.len]
+
+theorem leafSegsG_ok (w : Nat → BitVec 64) (ps : List Seg) (hps : ∀ pos, segsOk w pos ps) (L : Nat)
+    (vw : List Nat) (hvw : vw.length = 4) (hL : L ≤ 32)
+    (hpos : 32 - L ≤ leafValPosK (segsLen ps) L)
+    (hz : ∀ i, i < 32 - L → (wordBytes w vw).getD i 0 = 0) : segsOk w 0 (leafSegsG ps L vw) := by
+  refine listSegs_ok w _ _ ?_
+  rw [segsOk_append, leafSegsG_body_len]
+  refine ⟨hps _, trivial, ⟨?_, by rw [hvw]; omega, fun j hj => ?_⟩, trivial⟩
+  · simp only [Seg.len, List.length_cons, List.length_nil]
+    unfold leafValPosK at hpos
+    omega
+  · rcases hj with hj | hj
+    · exact hz j hj
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [wordBytes_length, hvw]; omega)]
+      rfl
+
+theorem leafSegsG_eval (w : Nat → BitVec 64) (ps : List Seg) (hps : ∀ pos, segsOk w pos ps) (p : List Nat)
+    (hpe : ps.flatMap (Seg.eval w) = rlpBytes (hp p true)) (L : Nat) (vw : List Nat) (hvw : vw.length = 4)
+    (x : Jaune.U256) (hx : wordBytes w vw = x.toBytes) (hL1 : 1 ≤ L) (hL : L ≤ 32)
+    (hpos : 32 - L ≤ leafValPosK (segsLen ps) L) (hv : ValOk x.toBytes L) :
+    (leafSegsG ps L vw).flatMap (Seg.eval w) = (leafNode p x.toNat).enc := by
+  simp only [leafNode, Node.enc]
+  refine listSegs_eval w _ _ (leafSegsG_ok w ps hps L vw hvw hL hpos (hx ▸ hv.zero)).2 _ ?_
+  simp only [List.flatMap_append, List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil,
+    List.flatten_cons, List.flatten_nil, valItem x L hL1 hL hv, hx, hpe]
+  rw [List.take_of_length_le (by simp [Jaune.U256.length_toBytes]; omega)]
+
+/-- An in-place update of one storage leaf below `shape.length` branches with the given
+patterns of present children, at whatever key the key words hold; value lengths as in
+`TrieCircuit.Update`. -/
+structure UpdateK where
+  shape : List (List Bool)
+  len : Nat
+  len' : Nat
+  deriving Repr
+
+def lenOkK (D L : Nat) : Bool :=
+  decide (1 ≤ L) && decide (L ≤ 32) && decide (32 - L ≤ leafValPosK (pathLen D) L)
+
+def UpdateK.ok (U : UpdateK) : Bool :=
+  U.shape.all (·.length == 16) && decide (U.shape.length ≤ 61) &&
+    lenOkK U.shape.length U.len && lenOkK U.shape.length U.len' &&
+    chainOkK (leafLenK (pathLen U.shape.length) U.len) U.shape &&
+    chainOkK (leafLenK (pathLen U.shape.length) U.len') U.shape
+
+/-- Words `pub`: the storage root before (0-3) and after (4-7), the value before (8-11) and
+after (12-15). `kw` holds the 32 bytes of the trie key; `st` the sixteen child digests of every
+level before the write, 64 words per level. -/
+def updateBodyK (U : UpdateK) (pub : WVec 16) (kw : WVec 4) (st : WVec (64 * U.shape.length)) :
+    SlabM Unit := do
+  let st' ← allocPrivVec (64 * U.shape.length)
+  let sb := (st.words.headD default).idx
+  let sb' := (st'.words.headD default).idx
+  let ob ← Sym.wordMsgW (Sym.chunk pub.words 2)
+  let nb ← Sym.wordMsgW (Sym.chunk pub.words 3)
+  valCheckW U.len ob
+  valCheckW U.len' nb
+  let ps ← leafPathW kw U.shape.length
+  let lp ← keccakLayW (segsLen (leafSegsG ps U.len (ob.map (·.idx))))
+    (segLay 0 (leafSegsG ps U.len (ob.map (·.idx))))
+  let lq ← keccakLayW (segsLen (leafSegsG ps U.len' (nb.map (·.idx))))
+    (segLay 0 (leafSegsG ps U.len' (nb.map (·.idx))))
+  let r ← chain2K kw sb sb' 0 U.shape lp lq
+  emitRows (List.zipWith SlabAndRow.eqLin (r.1.words.map (·.lin)) ((pub.words.take 4).map (·.lin)))
+  emitRows (List.zipWith SlabAndRow.eqLin (r.2.words.map (·.lin)) (((pub.words.drop 4).take 4).map (·.lin)))
+
+theorem updateBodyK_noPub (U : UpdateK) (pub : WVec 16) (kw : WVec 4) (st : WVec (64 * U.shape.length)) :
+    Sym.NoPub (updateBodyK U pub kw st) := by
+  unfold updateBodyK
+  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
+  refine Sym.NoPub.bind (valCheckW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (valCheckW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (leafPathW_noPub _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
+  refine Sym.NoPub.bind (chain2K_noPub _ _ _ _ _ _ _) fun _ => ?_
+  refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
+  exact Sym.NoPub.of fun _ => rfl
+
+/-- What an accepted keyed update says: an opened path at the key the words hold. -/
+def UpdateConclK (w : Nat → BitVec 64) (pub : List WWord) (kw : WVec 4) : Prop :=
+  ∃ P P' : Node, Wf true P ∧ P.isStub = false ∧
+    rootOf P = wordBytes w ((pub.take 4).map (·.idx)) ∧
+    P.get (keyNibs (wordBytes w kw.indices)) =
+      some (some (rlpBytes (beBytes (PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 2))))) ∧
+    P.storeAll [(keyNibs (wordBytes w kw.indices), PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub 3))] = some P' ∧
+    rootOf P' = wordBytes w (((pub.drop 4).take 4).map (·.idx))
+
+theorem key_split (bs : Raw) (hb : bs.length = 32) (shape : List (List Bool)) (hD : shape.length ≤ 64) :
+    keyOf (levelsK bs 0 shape) ++ (keyNibs bs).drop shape.length = keyNibs bs := by
+  rw [keyOf_levelsK]
+  have : ((List.range shape.length).map fun t => nibOf bs (0 + t)) = (keyNibs bs).take shape.length := by
+    simp only [Nat.zero_add, keyNibs, ← List.map_take, List.take_range, hb]
+    rw [Nat.min_eq_left (by omega)]
+  rw [this, List.take_append_drop]
+
+theorem updateBodyK_sound (w : Nat → BitVec 64) (U : UpdateK) (hU : U.ok = true) (pub : WVec 16)
+    (kw : WVec 4) (st : WVec (64 * U.shape.length)) :
+    SlabSound w (updateBodyK U pub kw st) (fun _ => UpdateConclK w pub.words kw) := by
+  simp only [UpdateK.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hU
+  obtain ⟨⟨⟨⟨⟨hsh, hD⟩, hL⟩, hL'⟩, hc⟩, hc'⟩ := hU
+  have hpl : pub.words.length = 16 := pub.len_eq
+  have hch : ∀ i, i < 4 → (Sym.chunk pub.words i).length = 4 :=
+    fun i hi => Sym.chunk_length _ _ (by omega)
+  have hlenOk : ∀ L, lenOkK U.shape.length L = true →
+      1 ≤ L ∧ L ≤ 32 ∧ 32 - L ≤ leafValPosK (pathLen U.shape.length) L := by
+    intro L h; simpa [lenOkK, and_assoc] using h
+  have hKB : (wordBytes w kw.indices).length = 32 := by simp [wordBytes_length, WVec.indices, kw.len_eq]
+  unfold updateBodyK
+  apply (allocPrivVec_sound w _).step; intro st' _
+  apply (wordMsg_bytes w _ (hch 2 (by decide))).step; intro ob ⟨hob, hobx⟩
+  apply (wordMsg_bytes w _ (hch 3 (by decide))).step; intro nb ⟨hnb, hnbx⟩
+  generalize hx : u256Of ((Sym.chunk pub.words 2).map (·.eval w)) = x at hobx
+  generalize hx' : u256Of ((Sym.chunk pub.words 3).map (·.eval w)) = x' at hnbx
+  apply (valCheckW_sound w _ (hlenOk _ hL).1 (hlenOk _ hL).2.1 ob hob).step; intro _ hvo
+  apply (valCheckW_sound w _ (hlenOk _ hL').1 (hlenOk _ hL').2.1 nb hnb).step; intro _ hvn
+  rw [hobx] at hvo; rw [hnbx] at hvn
+  apply (leafPathW_sound w kw U.shape.length hD).step; intro ps ⟨hpe, hpok, hpsl⟩
+  have hvl : (ob.map (·.idx)).length = 4 := by simp [hob]
+  have hvl' : (nb.map (·.idx)).length = 4 := by simp [hnb]
+  have hposA : 32 - U.len ≤ leafValPosK (segsLen ps) U.len := hpsl ▸ (hlenOk _ hL).2.2
+  have hposB : 32 - U.len' ≤ leafValPosK (segsLen ps) U.len' := hpsl ▸ (hlenOk _ hL').2.2
+  have heA := leafSegsG_eval w ps hpok _ hpe U.len _ hvl x hobx (hlenOk _ hL).1 (hlenOk _ hL).2.1 hposA hvo
+  have heB := leafSegsG_eval w ps hpok _ hpe U.len' _ hvl' x' hnbx (hlenOk _ hL').1 (hlenOk _ hL').2.1 hposB hvn
+  have hokA := leafSegsG_ok w ps hpok U.len _ hvl (hlenOk _ hL).2.1 hposA (hobx ▸ hvo.zero)
+  have hokB := leafSegsG_ok w ps hpok U.len' _ hvl' (hlenOk _ hL').2.1 hposB (hnbx ▸ hvn.zero)
+  have hlenA : (leafNode ((keyNibs (wordBytes w kw.indices)).drop U.shape.length) x.toNat).enc.length =
+      leafLenK (pathLen U.shape.length) U.len := by
+    rw [← heA, eval_length w _ 0 hokA, ← hpsl]
+    simp only [leafSegsG, listSegs, segsLen, Seg.len, leafSegsG_body_len, leafLenK]
+  have hlenB : (leafNode ((keyNibs (wordBytes w kw.indices)).drop U.shape.length) x'.toNat).enc.length =
+      leafLenK (pathLen U.shape.length) U.len' := by
+    rw [← heB, eval_length w _ 0 hokB, ← hpsl]
+    simp only [leafSegsG, listSegs, segsLen, Seg.len, leafSegsG_body_len, leafLenK]
+  apply (keccakLayW_digest w _ hokA _ heA).step; intro lp hlp
+  apply (keccakLayW_digest w _ hokB _ heB).step; intro lq hlq
+  apply (chain2K_sound w kw _ _ U.shape 0 lp lq _ _ (fun ks hks => hsh ks hks) (by omega) rfl rfl hlp hlq
+    (hlenA ▸ hc) (hlenB ▸ hc')).step
+  intro r ⟨hrp, hrq, _, _⟩
+  apply (emitRows_sound w _).step; intro _ hr1
+  refine (emitRows_sound w _).weaken fun _ hr2 => ?_
+  have e1 := eqRows_vals w _ _ (by simp [r.1.len_eq, hpl]) hr1
+  have e2 := eqRows_vals w _ _ (by simp [r.2.len_eq, hpl]) hr2
+  have hxv : PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub.words 2) = x.toNat := by
+    rw [← hx]; exact (holds_u256Of w _ (hch 2 (by decide))).2
+  have hxv' : PanZk.Zkvm.Word256.linsVal w (Sym.chunk pub.words 3) = x'.toNat := by
+    rw [← hx']; exact (holds_u256Of w _ (hch 3 (by decide))).2
+  have hnib : Nibs ((keyNibs (wordBytes w kw.indices)).drop U.shape.length) :=
+    fun a ha => keyNibs_nibs _ a (List.mem_of_mem_drop ha)
+  have hll : ((keyNibs (wordBytes w kw.indices)).drop U.shape.length).length < 2 ^ 32 := by
+    rw [List.length_drop, keyNibs_length, hKB]
+    exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) (by decide)
+  have hwf := wf_leafNode _ x.toNat hnib hll (Jaune.U256.toNat_lt x)
+  have hne : x'.toNat ≠ 0 := by
+    intro h0
+    have := beBytes_toBytes x' U.len' (hlenOk _ hL').1 (hlenOk _ hL').2.1 hvn.zero hvn.lead
+    rw [h0] at this
+    have hl := congrArg List.length this
+    simp [beBytes, Jaune.U256.length_toBytes] at hl
+    have := (hlenOk _ hL').1; omega
+  have hlv := levelsK_ok (wordBytes w kw.indices) 0 U.shape (fun ks hks => hsh ks hks)
+  have hkey := key_split (wordBytes w kw.indices) hKB U.shape (by omega)
+  generalize (st.words.headD default).idx = sb at hrp hrq
+  generalize (keyNibs (wordBytes w kw.indices)).drop U.shape.length = p at hrp hrq hwf hkey
+  refine ⟨build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x.toNat),
+    build w sb 0 (levelsK (wordBytes w kw.indices) 0 U.shape) (leafNode p x'.toNat),
+    wf_build w sb _ hwf _ 0 hlv, build_not_stub w sb 0 _ _ rfl, ?_, ?_, ?_, ?_⟩
+  · unfold Digest at hrp; unfold rootOf
+    rw [← hrp, wordBytes_vals, wordBytes_idx, WVec.vals, e1]
+  · rw [hxv, ← hkey, get_build w _ _ _ _ 0 hlv]
+    simp [leafNode, get_leaf]
+  · rw [hxv', ← hkey]
+    simp only [Node.storeAll, Node.store, ite_eq_right hne]
+    rw [put_build w _ _ _ (leafNode p x.toNat) (leafNode p x'.toNat)
+      (by simp [leafNode, Node.put]) _ 0 hlv]
+    rfl
+  · unfold Digest at hrq; unfold rootOf
+    rw [← hrq, wordBytes_vals, wordBytes_idx, WVec.vals, e2]
+
+#assert_std_axioms updateBodyK_sound
+
 end Dreggference.Evm.TrieKey
