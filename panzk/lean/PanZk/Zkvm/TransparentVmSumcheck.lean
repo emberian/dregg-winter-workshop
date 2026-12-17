@@ -180,6 +180,65 @@ theorem quadRounds_model (a b : Nat) (x : BinExt320) (vars : Nat) :
   have hl : (quadMsgs S a vars).length = vars := by simp [quadMsgs]
   simp [Sumcheck.verifyQuad, hl, hq]
 
-#assert_std_axioms verifyQuadRounds_spec quadRounds_model
+/-! ## `eq` -/
+
+theorem eqEval_loop (body : V × V → V → VM (ForInStep V))
+    (hbody : ∀ (x y : V) (xv yv : BinExt320) (acc : V) (a : BinExt320) (s : St), TransparentVmSpec.Inv S s →
+      Holds S s x xv → Holds S s y yv → Holds S s acc a →
+      Spec S s (body (x, y) acc) True
+        (fun r s' => ∃ acc', r = ForInStep.yield acc' ∧ Val S s (a * (1 + xv + yv)) acc' s')) :
+    ∀ (xs ys : List V) (xv yv : List BinExt320) (s : St) (acc : V) (a : BinExt320), TransparentVmSpec.Inv S s →
+      HoldsL S s xs xv → HoldsL S s ys yv → Holds S s acc a →
+      Spec S s (forIn (xs.zip ys) acc body) True (Val S s (a * Sumcheck.eqEval xv yv))
+  | [], ys, xv, yv, s, acc, a, hs, hx, _, ha => by
+    cases hx
+    rw [List.zip_nil_left, List.forIn_nil]
+    exact Spec.pure hs acc ⟨by rw [show Sumcheck.eqEval ([] : List BinExt320) yv = 1 from rfl,
+      Lean.Grind.Semiring.mul_one]; exact ha, rfl, rfl⟩
+  | x :: xs, [], xv, yv, s, acc, a, hs, hx, hy, ha => by
+    cases hy; cases hx
+    rw [List.zip_nil_right, List.forIn_nil]
+    exact Spec.pure hs acc ⟨by rw [show Sumcheck.eqEval (_ :: _ : List BinExt320) [] = 1 from rfl,
+      Lean.Grind.Semiring.mul_one]; exact ha, rfl, rfl⟩
+  | x :: xs, y :: ys, xv, yv, s, acc, a, hs, hx, hy, ha => by
+    cases hx with
+    | cons hx1 hxs =>
+    cases hy with
+    | cons hy1 hys =>
+    rename_i xb xbs yb ybs
+    rw [List.zip_cons_cons, List.forIn_cons]
+    refine Spec.bindT (hbody x y xb yb acc a s hs hx1 hy1 ha) ?_
+    rintro r s1 hE ⟨acc', rfl, hacc, hcur, hep⟩
+    refine (eqEval_loop body hbody xs ys xbs ybs s1 acc' _ hE.inv (HoldsL.mono hE hxs) (HoldsL.mono hE hys) hacc).conseq
+      Iff.rfl ?_
+    intro r' s2 _ ⟨hv, hc2, he2⟩
+    refine ⟨?_, hc2.trans hcur, he2.trans hep⟩
+    have e : a * Sumcheck.eqEval (xb :: xbs) (yb :: ybs) = a * (1 + xb + yb) * Sumcheck.eqEval xbs ybs := by
+      show a * ((1 - xb - yb + xb * yb + xb * yb) * Sumcheck.eqEval xbs ybs) = _
+      grind
+    rw [e]; exact hv
+
+/-- **`eqEval`** holds `Sumcheck.eqEval` of the two points' values and checks nothing. -/
+theorem eqEval_spec {s : St} (h : TransparentVmSpec.Inv S s) {xs ys : List V} {xv yv : List BinExt320}
+    (hx : HoldsL S s xs xv) (hy : HoldsL S s ys yv) :
+    Spec S s (TransparentVm.eqEval xs ys) True (Val S s (Sumcheck.eqEval xv yv)) := by
+  unfold TransparentVm.eqEval
+  refine Spec.bindT (const_spec h 1) ?_
+  rintro acc s1 hE ⟨hacc, hcur, hep⟩
+  refine Spec.bindT (eqEval_loop _ ?_ xs ys xv yv s1 acc 1 hE.inv (hx.mono hE) (hy.mono hE) hacc) ?_
+  · intro x y xb yb acc a s2 h2 hx1 hy1 ha
+    refine Spec.bindT (lin_spec' h2 1 (.cons hx1 (.cons hy1 .nil))) ?_
+    rintro l s3 hE3 ⟨hl, hc3, he3⟩
+    refine Spec.bindT (mul_spec hE3.inv (ha.mono hE3) hl) ?_
+    rintro m s4 hE4 ⟨hm, hc4, he4⟩
+    refine Spec.pure hE4.inv _ ⟨m, rfl, ?_, hc4.trans hc3, he4.trans he3⟩
+    have e : a * (1 + xb + yb) = a * (1 + (1 : BinExt320) * xb + 1 * yb) := by grind
+    rw [e]; exact hm
+  · rintro r s2 hE2 ⟨hv, hc2, he2⟩
+    refine Spec.pure hE2.inv _ ⟨?_, hc2.trans hcur, he2.trans hep⟩
+    have e : Sumcheck.eqEval xv yv = 1 * Sumcheck.eqEval xv yv := by grind
+    rw [e]; exact hv
+
+#assert_std_axioms verifyQuadRounds_spec quadRounds_model eqEval_spec
 
 end PanZk.Zkvm.TransparentVmSumcheck
