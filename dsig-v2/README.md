@@ -56,7 +56,7 @@ Lean 4 proofs in [`lean/Dsig/`](lean/Dsig/), [`lean-real/`](lean-real/), and [`l
 
 ```sh
 # 1. Measure native Circle-P256 standalone & linked ECDSA proofs (Everyday80 + Standard128)
-cargo run --release -p dsig-circle-p256 --example bench_circle_p256
+cargo test --profile test -p dsig-circle-p256 --test measure -- measure_circle_p256 --ignored --nocapture
 
 # 2. Run the 3-custodian dark batch auction benchmark (Ext5 MAC + sacrifice, Farkas certificate)
 cargo run --release -p dsig-dark-coord --example bench_dark_fba_ext5

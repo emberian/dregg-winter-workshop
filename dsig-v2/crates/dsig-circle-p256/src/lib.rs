@@ -14,10 +14,16 @@
 
 pub mod basefold;
 pub mod circle;
+pub mod domain;
 pub mod ecdsa;
+pub mod ecfft;
+pub mod field;
+pub mod fields;
 pub mod fp256;
 pub mod mac_link;
+pub mod qcir;
 pub mod quad_gkr;
+pub mod template;
 
 pub use basefold::{
     BaseFoldError, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile,
@@ -27,4 +33,5 @@ pub use ecdsa::{
     CircleLinkedPhase2, CircleLinkedProof, prove_ecdsa, prove_ecdsa_with_profile, verify_ecdsa,
     verify_ecdsa_with_profile,
 };
-pub use fp256::{CircleScalar, Fp256, Fp256Ext2};
+pub use field::{PrimeField, Scalar};
+pub use fp256::{Fp256, Fp256Ext2};

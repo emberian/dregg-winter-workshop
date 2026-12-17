@@ -11,6 +11,9 @@ use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
 
 use dsig_field::Transcript;
 
+use crate::domain::FoldDomain;
+use crate::field::{PrimeField, Scalar};
+
 /// `p_256 = 2^256 - 2^224 + 2^192 + 2^96 - 1` (little-endian 64-bit limbs).
 pub const P256_MODULUS: [u64; 4] = [
     0xffff_ffff_ffff_ffff,
@@ -1506,55 +1509,92 @@ impl MulAssign for Fp256Ext2 {
     }
 }
 
-/// Scalar field over `F_{p_256}`: `Fp256` (`Everyday80`, 32 B) or `Fp256Ext2` (`Standard128`, 64 B).
-pub trait CircleScalar:
-    Copy
-    + Default
-    + PartialEq
-    + Eq
-    + fmt::Debug
-    + Send
-    + Sync
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Neg<Output = Self>
-    + Mul<Output = Self>
-    + AddAssign
-    + SubAssign
-    + MulAssign
-    + 'static
-{
-    const ZERO: Self;
-    const ONE: Self;
-    const BYTES: usize;
-    /// Number of `Fp256` base-field slots required to store one scalar (`1` for `Fp256`, `2` for `Fp256Ext2`).
-    const BASE_SLOTS: usize;
-    /// Lazy unreduced wide accumulator for inner products and sumchecks.
-    type WideAcc: Copy + Default + Send;
+impl PrimeField for Fp256 {
+    const ZERO: Self = Fp256::ZERO;
+    const ONE: Self = Fp256::ONE;
+    const NEG_ONE: Self = Fp256::NEG_ONE;
+    const INV2: Self = Fp256::INV2;
+    const INV6: Self = Fp256::from_u64(6).inverse();
+    const INV_FACT: [Self; 16] = {
+        let mut fact = Fp256::ONE;
+        let mut k = 1;
+        while k <= 15 {
+            fact = fact.mul_const(Fp256::from_u64(k as u64));
+            k += 1;
+        }
+        let mut out = [Fp256::ZERO; 16];
+        out[15] = fact.inverse();
+        let mut k = 15;
+        while k > 0 {
+            out[k - 1] = out[k].mul_const(Fp256::from_u64(k as u64));
+            k -= 1;
+        }
+        out
+    };
+    const BYTES: usize = 32;
+    const MODULUS_BITS: u32 = 256;
+    type WideAcc = Fp256WideAcc;
 
-    fn from_base(x: Fp256) -> Self;
-    fn mul_base(self, x: Fp256) -> Self;
-    fn square(self) -> Self;
-    fn inverse(self) -> Self;
-    fn is_zero(self) -> bool;
-    fn double(self) -> Self;
-    fn wide_zero() -> Self::WideAcc;
-    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self);
-    fn wide_add_prod_base(acc: &mut Self::WideAcc, a: Self, b: Fp256);
-    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc);
-    fn wide_reduce(acc: Self::WideAcc) -> Self;
-    fn butterfly_block(lo: &mut [Self], hi: &mut [Self], tw: Fp256);
-    fn fft_tile(tile: &mut [Self], block_twiddles: &[&[Fp256]], tile_idx: usize);
-    fn write_base_slots(self, dst: &mut [Fp256]);
-    fn add_slot_weight(weight: Self, slot: usize, weights: &mut [Self]);
-    fn append_bytes(&self, out: &mut Vec<u8>);
-    fn read_bytes(input: &mut &[u8]) -> Option<Self>;
-    fn sample_transcript(t: &mut Transcript) -> Self;
-    fn sample_rng(rng: &mut dsig_field::rng::XofRng) -> Self;
-    fn absorb_slice(t: &mut Transcript, label: &[u8], vals: &[Self]);
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        Fp256::from_u64(v)
+    }
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        Fp256::is_zero(self)
+    }
+    #[inline(always)]
+    fn square(self) -> Self {
+        self.square_fast()
+    }
+    #[inline(always)]
+    fn double(self) -> Self {
+        self.double_fast()
+    }
+    #[inline]
+    fn inverse(self) -> Self {
+        Fp256::inverse(self)
+    }
+    fn batch_inverse(vals: &mut [Self]) {
+        Fp256::batch_inverse(vals)
+    }
+    #[inline]
+    fn write_le(self, out: &mut [u8]) {
+        out[..32].copy_from_slice(&self.to_le_bytes());
+    }
+    #[inline]
+    fn read_le(bytes: &[u8]) -> Option<Self> {
+        Fp256::from_le_bytes(bytes.get(..32)?.try_into().ok()?)
+    }
+    fn sample_transcript(t: &mut Transcript) -> Self {
+        Fp256::sample_transcript(t)
+    }
+    fn sample_rng(rng: &mut dsig_field::rng::XofRng) -> Self {
+        Fp256::sample_rng(rng)
+    }
+    #[inline(always)]
+    fn wide_zero() -> Self::WideAcc {
+        Fp256WideAcc::ZERO
+    }
+    #[inline(always)]
+    fn wide_add_prod(acc: &mut Self::WideAcc, a: Self, b: Self) {
+        acc.add_prod(a, b);
+    }
+    #[inline(always)]
+    fn wide_merge(dst: &mut Self::WideAcc, src: &Self::WideAcc) {
+        dst.add_assign_wide(src);
+    }
+    #[inline(always)]
+    fn wide_reduce(acc: Self::WideAcc) -> Self {
+        acc.reduce()
+    }
+    fn domain(log_size: usize) -> &'static FoldDomain<Self> {
+        crate::circle::cached_domain(log_size)
+    }
 }
 
-impl CircleScalar for Fp256 {
+impl Scalar for Fp256 {
+    type Base = Fp256;
     const ZERO: Self = Fp256::ZERO;
     const ONE: Self = Fp256::ONE;
     const BYTES: usize = 32;
@@ -1659,7 +1699,8 @@ impl CircleScalar for Fp256 {
     }
 }
 
-impl CircleScalar for Fp256Ext2 {
+impl Scalar for Fp256Ext2 {
+    type Base = Fp256;
     const ZERO: Self = Fp256Ext2::ZERO;
     const ONE: Self = Fp256Ext2::ONE;
     const BYTES: usize = 64;

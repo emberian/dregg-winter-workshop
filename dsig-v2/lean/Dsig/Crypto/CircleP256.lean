@@ -596,7 +596,7 @@ structure CircleBaseFoldSchedule where
   grindBits     : Nat
   digestBits    : Nat        -- 256 (32 B) or 400 (50 B)
   saltBits      : Nat        -- 128 (16 B) or 256 (32 B)
-  extDeg        : Nat        -- 1 (Fp256) or 2 (Fp256Ext2)
+  extDeg        : Nat        -- 1 (base field) or 2 (quadratic extension)
   listM         : Nat        -- Johnson list parameter m (eta = sqrt(rho)/(2*m))
   qromLogT      : Nat        -- 40 for Everyday80, 64 for Standard128
   targetBits    : Nat        -- 80 for Everyday80, 128 for Standard128
@@ -606,6 +606,9 @@ structure CircleBaseFoldSchedule where
   sLoDen        : Nat
   sHiNum        : Nat        -- rational upper bracket for sqrt(rho)
   sHiDen        : Nat
+  /-- The base field's prime: `p_256` for the circle instance, the prime of an elliptic-curve FFT
+  instance otherwise (`Dsig.Crypto.EcfftSchedules`). -/
+  fieldP        : Nat := p256P
 
 namespace CircleBaseFoldSchedule
 
@@ -615,11 +618,11 @@ def sLo (s : CircleBaseFoldSchedule) : Frac := Frac.ofDiv s.sLoNum s.sLoDen
 
 def sHi (s : CircleBaseFoldSchedule) : Frac := Frac.ofDiv s.sHiNum s.sHiDen
 
-/-- Challenge field size `|E| = p_256^extDeg`. -/
-def fieldSize (s : CircleBaseFoldSchedule) : Nat := p256P ^ s.extDeg
+/-- Challenge field size `|E| = p^extDeg`. -/
+def fieldSize (s : CircleBaseFoldSchedule) : Nat := s.fieldP ^ s.extDeg
 
-theorem fieldSize_pos (s : CircleBaseFoldSchedule) : 0 < s.fieldSize :=
-  Nat.pow_pos p256P_pos
+theorem fieldSize_pos (s : CircleBaseFoldSchedule) (h : 0 < s.fieldP) : 0 < s.fieldSize :=
+  Nat.pow_pos h
 
 /-- Johnson agreement threshold `θ = sHi * (2 m + 1) / (2 m) ≥ sqrt(rho) + sqrt(rho)/(2 m)`. -/
 def johnsonTheta (s : CircleBaseFoldSchedule) : Frac :=

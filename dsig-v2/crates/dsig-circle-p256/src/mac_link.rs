@@ -12,8 +12,8 @@ use dsig_field::par;
 use dsig_field::rng::XofRng;
 use dsig_field::Transcript;
 
-use crate::circle::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_in_place, mle_eval_scalar};
-use crate::fp256::{CircleScalar, Fp256};
+use crate::domain::{PAR_MIN_PAIRS, eq_eval, eq_table, fold_scalar_in_place, mle_eval_scalar};
+use crate::field::{PrimeField, Scalar};
 
 pub const SHARED_BITS: usize = 768;
 pub const BLOCKS: usize = 6;
@@ -149,27 +149,9 @@ fn build_patterns_by_chunk(a: &[[u128; BLOCKS]; REPS]) -> Vec<[u8; MAC_BITS]> {
 /// Largest interpolation degree supported by [`interp_at`].
 const MAX_INTERP_DEG: usize = 15;
 
-/// `INV_FACT[k] = (k!)^{-1}` for `k <= MAX_INTERP_DEG`, evaluated at compile time.
-const INV_FACT: [Fp256; MAX_INTERP_DEG + 1] = {
-    let mut fact = Fp256::ONE;
-    let mut k = 1;
-    while k <= MAX_INTERP_DEG {
-        fact = fact.mul_const(Fp256::from_u64(k as u64));
-        k += 1;
-    }
-    let mut out = [Fp256::ZERO; MAX_INTERP_DEG + 1];
-    out[MAX_INTERP_DEG] = fact.inverse();
-    let mut k = MAX_INTERP_DEG;
-    while k > 0 {
-        out[k - 1] = out[k].mul_const(Fp256::from_u64(k as u64));
-        k -= 1;
-    }
-    out
-};
-
 /// Evaluate the degree-`d` polynomial with values `vals[0..=d]` on the nodes `0..=d` at `r`
 /// using stack-allocated prefix/suffix products (zero heap allocations).
-fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
+fn interp_at<S: Scalar>(vals: &[S], r: S) -> S {
     let d = vals.len() - 1;
     assert!(d <= MAX_INTERP_DEG, "interpolation degree {d} exceeds {MAX_INTERP_DEG}");
     let mut diffs = [S::ZERO; MAX_INTERP_DEG + 1];
@@ -185,7 +167,7 @@ fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
     let mut prefix = S::ONE;
     let mut acc = S::ZERO;
     for i in 0..=d {
-        let w = INV_FACT[i] * INV_FACT[d - i];
+        let w = <S::Base as PrimeField>::INV_FACT[i] * <S::Base as PrimeField>::INV_FACT[d - i];
         let term = (vals[i] * prefix * suffix[i]).mul_base(w);
         if (d - i) & 1 == 1 {
             acc -= term;
@@ -198,20 +180,20 @@ fn interp_at<S: CircleScalar>(vals: &[S], r: S) -> S {
 }
 
 #[inline]
-fn pow2_s<S: CircleScalar>(e: usize) -> S {
-    let mut v = Fp256::ONE;
+fn pow2_s<S: Scalar>(e: usize) -> S {
+    let mut v = <S::Base as PrimeField>::ONE;
     for _ in 0..e {
-        v = v.double_fast();
+        v = PrimeField::double(v);
     }
     S::from_base(v)
 }
 
 /// Sparse linear accumulator `(slot, weight)` eliminating 18 dense `Vec<S>` allocations.
-struct SparseWeights<S: CircleScalar> {
+struct SparseWeights<S: Scalar> {
     terms: Vec<(usize, S)>,
 }
 
-impl<S: CircleScalar> SparseWeights<S> {
+impl<S: Scalar> SparseWeights<S> {
     #[inline]
     fn with_capacity(cap: usize) -> Self {
         Self { terms: Vec::with_capacity(cap) }
@@ -230,7 +212,7 @@ impl<S: CircleScalar> SparseWeights<S> {
             if S::BASE_SLOTS == 1 {
                 self.terms.push((slot, weight));
             } else {
-                // Match `CircleScalar::add_slot_weight` cleanly via a 2-slot mini array.
+                // Match `Scalar::add_slot_weight` cleanly via a 2-slot mini array.
                 let mut pair = [S::ZERO; 2];
                 S::add_slot_weight(weight, 0, &mut pair);
                 self.terms.push((slot, pair[0]));
@@ -247,7 +229,7 @@ impl<S: CircleScalar> SparseWeights<S> {
         }
     }
 
-    fn dot_base(&self, x: &[Fp256]) -> S {
+    fn dot_base(&self, x: &[S::Base]) -> S {
         let mut acc = S::wide_zero();
         for &(idx, w) in &self.terms {
             S::wide_add_prod_base(&mut acc, w, x[idx]);
@@ -258,7 +240,7 @@ impl<S: CircleScalar> SparseWeights<S> {
 
 /// Univariate-separable mask of degree `deg` per round (`deg_last` on final round) over `n` vars.
 #[derive(Clone, Debug)]
-struct DegMask<S: CircleScalar> {
+struct DegMask<S: Scalar> {
     n: usize,
     deg: usize,
     deg_last: usize,
@@ -266,7 +248,7 @@ struct DegMask<S: CircleScalar> {
     coeffs: Vec<Vec<S>>,
 }
 
-impl<S: CircleScalar> DegMask<S> {
+impl<S: Scalar> DegMask<S> {
     const fn scalar_count(n: usize, deg: usize, deg_last: usize) -> usize {
         1 + (n - 1) * deg + deg_last
     }
@@ -281,7 +263,7 @@ impl<S: CircleScalar> DegMask<S> {
         Self { n, deg, deg_last, m0, coeffs }
     }
 
-    fn write_into(&self, base_slot: usize, input: &mut [Fp256]) {
+    fn write_into(&self, base_slot: usize, input: &mut [S::Base]) {
         let stride = S::BASE_SLOTS;
         let mut pos = base_slot;
         self.m0.write_base_slots(&mut input[pos..pos + stride]);
@@ -379,7 +361,7 @@ pub struct MacLinkMaskLayout {
 }
 
 impl MacLinkMaskLayout {
-    pub fn compute<S: CircleScalar>(base_slot: usize) -> Self {
+    pub fn compute<S: Scalar>(base_slot: usize) -> Self {
         let stride = S::BASE_SLOTS;
         let mut cur = base_slot;
         let mut alloc = |scalars: usize| -> usize {
@@ -413,7 +395,7 @@ impl MacLinkMaskLayout {
 }
 
 /// Sampled `MacLink` masks written into `V_D` before `CircleBaseFold::commit`.
-pub struct MacLinkMasks<S: CircleScalar> {
+pub struct MacLinkMasks<S: Scalar> {
     pub layout: MacLinkMaskLayout,
     quartic_m: [DegMask<S>; 3],
     quartic_r: [[S; 4]; 3],
@@ -423,8 +405,8 @@ pub struct MacLinkMasks<S: CircleScalar> {
     chunk_r: [[S; 2]; 3],
 }
 
-impl<S: CircleScalar> MacLinkMasks<S> {
-    pub fn sample_and_write(base_slot: usize, input: &mut [Fp256], rng: &mut XofRng) -> Result<Self, MacLinkError> {
+impl<S: Scalar> MacLinkMasks<S> {
+    pub fn sample_and_write(base_slot: usize, input: &mut [S::Base], rng: &mut XofRng) -> Result<Self, MacLinkError> {
         let layout = MacLinkMaskLayout::compute::<S>(base_slot);
         if base_slot + layout.total_base_slots > input.len() {
             return Err(MacLinkError::MaskBudget);
@@ -496,13 +478,13 @@ pub enum MacLinkError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MaskedRoundPoly<S: CircleScalar> {
+pub struct MaskedRoundPoly<S: Scalar> {
     pub p0: S,
     pub high: Vec<S>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProductLayerProof<S: CircleScalar, const K: usize> {
+pub struct ProductLayerProof<S: Scalar, const K: usize> {
     pub s_mask: S,
     pub rounds: Vec<MaskedRoundPoly<S>>,
     pub children: [S; K],
@@ -510,7 +492,7 @@ pub struct ProductLayerProof<S: CircleScalar, const K: usize> {
 
 /// Complete Zero-Knowledge 3-Rep `GF(2^128)` `MacLink` proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MacLinkProof<S: CircleScalar> {
+pub struct MacLinkProof<S: Scalar> {
     pub quartic: [ProductLayerProof<S, 4>; 3],
     pub leaf: ProductLayerProof<S, 3>,
     pub t6: ProductLayerProof<S, 2>,
@@ -518,7 +500,7 @@ pub struct MacLinkProof<S: CircleScalar> {
     pub t2: ProductLayerProof<S, 2>,
 }
 
-impl<S: CircleScalar> MacLinkProof<S> {
+impl<S: Scalar> MacLinkProof<S> {
     fn write_layer<const K: usize>(lp: &ProductLayerProof<S, K>, out: &mut Vec<u8>) {
         lp.s_mask.append_bytes(out);
         out.push(lp.rounds.len() as u8);
@@ -600,7 +582,7 @@ impl<S: CircleScalar> MacLinkProof<S> {
 
 /// Scale `v` by a small signed integer `c` (used in Round-0 bucket epilogue).
 #[inline(always)]
-fn scale_small_i64<S: CircleScalar>(v: S, c: i64) -> S {
+fn scale_small_i64<S: Scalar>(v: S, c: i64) -> S {
     match c {
         0 => S::ZERO,
         1 => v,
@@ -609,8 +591,8 @@ fn scale_small_i64<S: CircleScalar>(v: S, c: i64) -> S {
         -2 => -v.double(),
         3 => v.double() + v,
         -3 => -(v.double() + v),
-        _ if c > 0 => v.mul_base(Fp256::from_u64(c as u64)),
-        _ => -v.mul_base(Fp256::from_u64((-c) as u64)),
+        _ if c > 0 => v.mul_base(<S::Base as PrimeField>::from_u64(c as u64)),
+        _ => -v.mul_base(<S::Base as PrimeField>::from_u64((-c) as u64)),
     }
 }
 
@@ -619,7 +601,7 @@ fn scale_small_i64<S: CircleScalar>(v: S, c: i64) -> S {
 /// * **Rounds 1..n:** stack accumulators with lazy `WideAcc` + in-place folding.
 /// * Returns `(rounds, challenges, final_sc, children, w_eval)` directly (avoiding a separate
 ///   `mle_eval_scalar(&w_tbl, &r_ch)` sweep!).
-fn prove_prod_sumcheck_signs<S: CircleScalar, const K: usize, const B: usize>(
+fn prove_prod_sumcheck_signs<S: Scalar, const K: usize, const B: usize>(
     mut w_tbl: Vec<S>,
     sign_cols: [&[u8]; K],
     rand: [S; K],
@@ -658,7 +640,7 @@ fn prove_prod_sumcheck_signs<S: CircleScalar, const K: usize, const B: usize>(
         let scale = pow2_s::<S>(rem);
         let m_const = scale * prefix_m + if rem > 0 { pow2_s::<S>(rem - 1) * suffix[k] } else { S::ZERO };
         for pt in 0..=d {
-            let x = S::from_base(Fp256::from_u64(pt as u64));
+            let x = S::from_base(<S::Base as PrimeField>::from_u64(pt as u64));
             let mut mv = m_const;
             let mut xp = x;
             for &c in &mask.coeffs[k] {
@@ -810,7 +792,7 @@ fn prove_prod_sumcheck_signs<S: CircleScalar, const K: usize, const B: usize>(
             let (w0, w1) = (w_tbl[0], w_tbl[1]);
             let dw = w1 - w0;
             for pt in 0..=d {
-                let x = S::from_base(Fp256::from_u64(pt as u64));
+                let x = S::from_base(<S::Base as PrimeField>::from_u64(pt as u64));
                 let zx = x * (S::ONE - x);
                 let mut prod = w0 + x * dw;
                 for j in 0..K {
@@ -855,7 +837,7 @@ fn prove_prod_sumcheck_signs<S: CircleScalar, const K: usize, const B: usize>(
     Ok((rounds, challenges, claim, finals, w_eval))
 }
 
-fn verify_prod_sumcheck<S: CircleScalar>(
+fn verify_prod_sumcheck<S: Scalar>(
     rounds: &[MaskedRoundPoly<S>],
     n: usize,
     deg: usize,
@@ -890,7 +872,7 @@ fn verify_prod_sumcheck<S: CircleScalar>(
 
 /// Linear weights & target scalar produced by `MacLink` to merge into the single `CircleBaseFold`
 /// linear claim on `V_D`.
-pub struct MacLinkLinearClaim<S: CircleScalar> {
+pub struct MacLinkLinearClaim<S: Scalar> {
     pub weights: Vec<S>,
     pub claim: S,
 }
@@ -906,7 +888,7 @@ pub struct MacLinkWitnessSlots {
 
 /// Decompose `alpha_6 * T6_left~(r_t6) + beta_6 * T6_right~(r_t6)` into exact sparse linear weights
 /// on `V_D` (`x_bits`, `one_wire`), `T2_prod` (`256`), and `T3_prod` (`1024`).
-fn decompose_t6_children<S: CircleScalar>(
+fn decompose_t6_children<S: Scalar>(
     r_t6: &[S],
     alpha_6: S,
     beta_6: S,
@@ -948,7 +930,7 @@ fn decompose_t6_children<S: CircleScalar>(
 }
 
 /// Decompose `T3_left~(r_t3)` and `T3_right~(r_t3)` (`10` vars: low 2 = `t in 0..4`, high 8 = `h in 0..256`).
-fn decompose_t3_children<S: CircleScalar>(
+fn decompose_t3_children<S: Scalar>(
     r_t3: &[S],
     slots: MacLinkWitnessSlots,
 ) -> (SparseWeights<S>, Vec<S>, SparseWeights<S>) {
@@ -971,7 +953,7 @@ fn decompose_t3_children<S: CircleScalar>(
 }
 
 /// Decompose `T2_left~(r_t2)` (`s0`) and `T2_right~(r_t2)` (`s1`) (`8` vars: `h in 0..256`).
-fn decompose_t2_children<S: CircleScalar>(
+fn decompose_t2_children<S: Scalar>(
     r_t2: &[S],
     slots: MacLinkWitnessSlots,
 ) -> (SparseWeights<S>, SparseWeights<S>) {
@@ -987,7 +969,7 @@ fn decompose_t2_children<S: CircleScalar>(
 }
 
 /// Dot product of `w: &[S]` against a sign-bit slice (`0 => +1, 1 => -1`), ZERO field muls!
-fn dot_signs<S: CircleScalar>(w: &[S], signs: &[u8]) -> S {
+fn dot_signs<S: Scalar>(w: &[S], signs: &[u8]) -> S {
     let mut acc = S::ZERO;
     for (&wi, &sb) in w.iter().zip(signs.iter()) {
         if sb == 0 {
@@ -1001,7 +983,7 @@ fn dot_signs<S: CircleScalar>(w: &[S], signs: &[u8]) -> S {
 
 /// Factored `8,192`-element `T6` weight builder (6× fewer muls by factoring `eq_c[c]` out of the
 /// `m = 0..384` accumulation loop).
-fn build_t6_weights_factored<S: CircleScalar>(
+fn build_t6_weights_factored<S: Scalar>(
     pat_by_chunk: &[[u8; MAC_BITS]],
     r_leaf: &[S],
     alpha_ab: S,
@@ -1035,7 +1017,7 @@ fn build_t6_weights_factored<S: CircleScalar>(
 
 /// Direct verifier evaluation of `mle_eval_scalar(&w_t6, &r_t6)` without materializing `w_t6`
 /// (7× fewer muls and 64× fewer Montgomery reductions via stack L1 buckets + `WideAcc`).
-fn eval_t6_weights_direct<S: CircleScalar>(
+fn eval_t6_weights_direct<S: Scalar>(
     pat_by_chunk: &[[u8; MAC_BITS]],
     r_leaf: &[S],
     alpha_ab: S,
@@ -1067,7 +1049,7 @@ fn eval_t6_weights_direct<S: CircleScalar>(
     S::wide_reduce(total)
 }
 
-fn t6_const_offset<S: CircleScalar>(r_leaf: &[S], alpha_ab: S, beta_ab: S) -> S {
+fn t6_const_offset<S: Scalar>(r_leaf: &[S], alpha_ab: S, beta_ab: S) -> S {
     let eq_m = eq_table(&r_leaf[6..15]);
     let mut pad_m_sum = S::ZERO;
     for &em in &eq_m[MAC_BITS..512] {
@@ -1077,7 +1059,7 @@ fn t6_const_offset<S: CircleScalar>(r_leaf: &[S], alpha_ab: S, beta_ab: S) -> S 
 }
 
 /// Build `l0_c~(r_leaf)` sparse linear weights on `V_D`.
-fn build_l0c_weights_sparse<S: CircleScalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> SparseWeights<S> {
+fn build_l0c_weights_sparse<S: Scalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> SparseWeights<S> {
     let eq_c0 = r_leaf[0..6].iter().fold(S::ONE, |acc, &r| acc * (S::ONE - r));
     let eq_m = eq_table(&r_leaf[6..15]);
     let mut w = SparseWeights::with_capacity(MAC_BITS + 4);
@@ -1089,12 +1071,12 @@ fn build_l0c_weights_sparse<S: CircleScalar>(r_leaf: &[S], slots: MacLinkWitness
     w
 }
 
-struct SparseLinearEq<S: CircleScalar> {
+struct SparseLinearEq<S: Scalar> {
     weights: SparseWeights<S>,
     target: S,
 }
 
-fn add_rand_weights_sparse<S: CircleScalar>(
+fn add_rand_weights_sparse<S: Scalar>(
     r_slot: usize,
     coeffs: &[S],
     scale: S,
@@ -1107,9 +1089,9 @@ fn add_rand_weights_sparse<S: CircleScalar>(
 }
 
 /// Prove 3-rep `GF(2^128)` `MacLink` in zero knowledge against committed `V_D`.
-pub fn prove_mac_link<S: CircleScalar>(
+pub fn prove_mac_link<S: Scalar>(
     slots: MacLinkWitnessSlots,
-    input: &[Fp256],
+    input: &[S::Base],
     challenges_a: &[[u128; BLOCKS]; REPS],
     macs: &[u128; REPS],
     masks: &MacLinkMasks<S>,
@@ -1121,9 +1103,9 @@ pub fn prove_mac_link<S: CircleScalar>(
     let mut x_bits = [0u8; SHARED_BITS];
     for i in 0..SHARED_BITS {
         let v = input[slots.x_bits_start + i];
-        if v.is_zero() {
+        if PrimeField::is_zero(v) {
             x_bits[i] = 0;
-        } else if v == Fp256::ONE {
+        } else if v == <S::Base as PrimeField>::ONE {
             x_bits[i] = 1;
         } else {
             return Err(MacLinkError::MacMismatch);
@@ -1132,9 +1114,9 @@ pub fn prove_mac_link<S: CircleScalar>(
     let mut b_bits = [0u8; MAC_BITS];
     for m in 0..MAC_BITS {
         let v = input[slots.b_bits_start + m];
-        if v.is_zero() {
+        if PrimeField::is_zero(v) {
             b_bits[m] = 0;
-        } else if v == Fp256::ONE {
+        } else if v == <S::Base as PrimeField>::ONE {
             b_bits[m] = 1;
         } else {
             return Err(MacLinkError::MacMismatch);
@@ -1492,7 +1474,7 @@ pub fn prove_mac_link<S: CircleScalar>(
 }
 
 /// Verify a `MacLinkProof`, returning the single `MacLinkLinearClaim` to merge into `CircleBaseFold`.
-pub fn verify_mac_link<S: CircleScalar>(
+pub fn verify_mac_link<S: Scalar>(
     slots: MacLinkWitnessSlots,
     challenges_a: &[[u128; BLOCKS]; REPS],
     macs: &[u128; REPS],
@@ -1671,7 +1653,7 @@ pub fn verify_mac_link<S: CircleScalar>(
     Ok(batch_sparse_linear_eqs(slots.input_len, &eqs, t))
 }
 
-fn batch_sparse_linear_eqs<S: CircleScalar>(
+fn batch_sparse_linear_eqs<S: Scalar>(
     len: usize,
     eqs: &[SparseLinearEq<S>],
     t: &mut Transcript,
@@ -1694,9 +1676,9 @@ fn batch_sparse_linear_eqs<S: CircleScalar>(
 mod tests {
     use super::*;
     use crate::basefold::PAD_SLOTS;
-    use crate::fp256::Fp256Ext2;
+    use crate::fp256::{Fp256, Fp256Ext2};
 
-    fn dot_base<S: CircleScalar>(w: &[S], x: &[Fp256]) -> S {
+    fn dot_base<S: Scalar<Base = Fp256>>(w: &[S], x: &[Fp256]) -> S {
         let mut acc = S::wide_zero();
         for (&wi, &xi) in w.iter().zip(x.iter()) {
             if !wi.is_zero() {
@@ -1729,7 +1711,7 @@ mod tests {
         }
     }
 
-    fn run_mac_link_test<S: CircleScalar>() {
+    fn run_mac_link_test<S: Scalar<Base = Fp256>>() {
         let mut rng = XofRng::from_seed([0x77; 32]);
         let qx = [0x11u8; 32];
         let qy = [0x22u8; 32];
