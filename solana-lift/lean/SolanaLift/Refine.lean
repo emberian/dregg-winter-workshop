@@ -202,6 +202,9 @@ structure MemRel (cfg : Svm.MemCfg) (j : Sbpf.GuestMem) (s : Svm.Memory) : Prop 
   rodata : ∃ k, Window j.rodata (if cfg.lowerRodata then 0 else 0x100000000) k s.rodata
   stack : Window j.stack Svm.stackRegionStart 0 s.stack
   stackWritable : j.stack.writable = true
+  /-- The runtime's stack is `Svm.stackMax` = 256 KiB; this bound keeps a gapped
+      virtual stack address inside region 2. -/
+  stackSmall : s.stack.size ≤ 2 ^ 31
   heap : Window j.heap 0x300000000 0 s.heap
   heapWritable : j.heap.writable = true
   /-- The input is one `Svm` region holding exactly trjitt's input bytes. -/
