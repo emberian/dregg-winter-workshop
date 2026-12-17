@@ -77,11 +77,14 @@
 //! tree of depth `kb`, the Frobenius sum-check `3 n / 2^320`, the forest's batching
 //! `kappa / 2^320`, the batching of the bit claims `(K + 1) / 2^320` for `K` products, the bit
 //! sum-check `12 / 2^320`, the gather `2 m / 2^320` for `2^m` words, the mask reduction
-//! `(1 + 2 (kb + 9)) / 2^320`. `Dsig.Spine.IntMulSound` proves each step's bound for the earlier
-//! form of steps 6 and 7 (per-bit values sent, batched at a bit and word-slot point); the bit
-//! sum-check and the composition of the steps into one statement are not yet proved. The generator's order is `Dsig.Spine.IntMulOrder.generator_hasOrder`. The row's map to
-//! words is bound into the transcript by its digest before the first challenge, and the shape by
-//! its widths and weights.
+//! `(1 + 2 (kb + 9)) / 2^320`. Lean proves the sum of these, `errorNumerator`, for the receiver
+//! of this file composed step by step: `Dsig.Spine.IntMulSound.chain_count_generator` (in
+//! `Dsig.Spine.IntMulSound.Compose`) says that for every prover strategy, if some row of the
+//! committed segment does not hold, the challenge tuples on which the receiver accepts with true
+//! evaluation claims on the segment and the mask are at most `errorNumerator / |S|` of them; its
+//! link to `verify_in` is by reading. The generator's order is
+//! `Dsig.Spine.IntMulOrder.generator_hasOrder`. The row's map to words is bound into the
+//! transcript by its digest before the first challenge, and the shape by its widths and weights.
 
 use std::sync::OnceLock;
 
