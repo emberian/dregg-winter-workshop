@@ -12,11 +12,12 @@ value and caller, that `Jaune.Frame.run` from the first instruction is the lifte
 against the token's storage at entry. The trees are computed by `exec` and checked by the
 kernel; nothing in them was written by hand.
 
-The other entry points are refused by `exec`, each at an instruction the lifter does not
-model: `withdraw` sends ether with `CALL`, `totalSupply` reads `BALANCE`, `decimals` unpacks a
-packed slot with `EXP`, and `name` and `symbol` write memory at an offset computed from the
-stored string's length (`MSTORE` at a non-literal offset). `deposit` (four
-bytes of call data) lifts but its selector lemma needs the short call data case.
+`decimals()` and `totalSupply()` lift too (`Weth9Trace`): `EXP` at a literal exponent and
+`BALANCE` as an observation. `withdraw` stops at its `CALL`, outside the lifted instructions,
+and `name` and `symbol` stop in `exec` at an `MSTORE` whose offset depends on the stored string's
+length (program counters 217 and 770); `trace` lifts them along one execution. `deposit` (four
+bytes of call data) lifts whole; `Weth9Trace.holds_selector` is the selector fact for four-byte
+call data.
 -/
 
 namespace Dreggference.Evm.Weth9

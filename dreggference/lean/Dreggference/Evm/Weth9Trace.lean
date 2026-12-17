@@ -139,7 +139,7 @@ def decimalsCd : Bytes := [0x31, 0x3c, 0xe5, 0x67]
 def nameCd : Bytes := [0x06, 0xfd, 0xde, 0x03]
 def symbolCd : Bytes := [0x95, 0xd8, 0x9b, 0x41]
 def totalSupplyCd : Bytes := [0x18, 0x16, 0x0d, 0xdd]
-def withdrawCd : Bytes := [0x2e, 0x1a, 0x7d, 0x4d] ++ (Nat.toU256 1).toBytes
+def withdrawCd : Bytes := [0x2e, 0x1a, 0x7d, 0x4d] ++ (Nat.toU256 0).toBytes
 
 /-- The tree `trace` lifts for a call written down, assuming nothing about the call. -/
 def traced (cd : Bytes) (fuel : Nat) : Except Stuck Tree :=
@@ -189,9 +189,9 @@ set_option maxRecDepth 100000 in
 example (e : Frame.State) : (tracedTree symbolCd 2000).run (envAt symbolCd) e ≠ .off :=
   traced_ne_off (by decide +kernel) e
 
+set_option maxRecDepth 100000 in
 /-- `totalSupply()` traced: its guards hold where it was traced; its one observation is
 `BALANCE`. -/
-set_option maxRecDepth 100000 in
 example : (traced totalSupplyCd 300).toOption.isSome = true ∧
     (tracedTree totalSupplyCd 300).census.effs = 1 := by
   decide +kernel
@@ -256,7 +256,7 @@ def sameAsJaune (cd : Bytes) (fuel : Nat) : Bool :=
   let jaune := resOutput (Res.of (Frame.run ⟨0, callOf cd, frameAt⟩))
   jaune.isSome && resOutput ((tracedTree cd fuel).run (envAt cd) (strip frameAt)) == jaune
 
-/-- The frame's storage is the environment's at the slots read. -/
+-- The frame's storage is the environment's at the slots read.
 #guard [0, 1, 2, 3].all fun k => storeOf (callOf []) frameAt (Nat.toU256 k) == storeAt (Nat.toU256 k)
 #guard sameAsJaune decimalsCd 300
 #guard sameAsJaune nameCd 2000
@@ -266,5 +266,19 @@ def sameAsJaune (cd : Bytes) (fuel : Nat) : Bool :=
   some (true, (Nat.toU256 18).toBytes)
 #guard resOutput ((tracedTree totalSupplyCd 300).run (envAt totalSupplyCd) (strip frameAt)) ==
   some (true, balanceAt.toBytes)
+
+-- A call the traced tree does not describe: with value sent, `decimals()` reverts in Jaune and the
+-- tree's guard on `CALLVALUE` fails, so its run is `off`; with another balance observed,
+-- `totalSupply()`'s tree is `off`.
+#guard resOutput (Res.of (Frame.run ⟨0, { callOf decimalsCd with value := 1 }, frameAt⟩)) ==
+  some (false, [])
+#guard match (tracedTree decimalsCd 300).run
+    { envAt decimalsCd with ctx := { callOf decimalsCd with value := 1 } } (strip frameAt) with
+  | .off => true
+  | _ => false
+#guard match (tracedTree totalSupplyCd 300).run
+    { envAt totalSupplyCd with obs := fun _ => 0 } (strip frameAt) with
+  | .off => true
+  | _ => false
 
 end Dreggference.Evm.Weth9
