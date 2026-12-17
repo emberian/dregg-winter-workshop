@@ -23,7 +23,15 @@ specification (`Statement.recordNonce`, `Primitives.chacha20Block`, `polyClamp`)
 `start_satisfies`: the emitted `rec_start` region satisfies `startC`. The proof runs
 `sop_bvcgen (kernel)` over the region's operations and hands the words it leaves to `start_post`,
 which reads the traps, the hosted block (`chachaBlock_bridge`) and the header block's Poly1305 step
-(`polyStepW_acc`) and applies `chunk`'s contract to `RecSoFar` at `y = 0` (`start_recSoFar`). -/
+(`polyStepW_acc`) and applies `chunk`'s contract to `RecSoFar` at `y = 0` (`start_recSoFar`).
+
+`end_record`: from `RecSoFar` with every ciphertext cell done and the checks `rec_end` makes at the
+tag cell, the record `hdr ‖ ct ‖ tag` is laid out at its header cell (`RecordAt`), opens under
+RFC 8439 (`aeadOpen_of`, `aeadTag_words`) to a `TLSInnerPlaintext` whose content is the first `L`
+plaintext bytes and whose type is the carried one (`innerSplit_of`), its application data is the
+stream from the position (the last stream word through `checkWordW_streamByte`), and its chain
+digest is the hash `rec_end` computes; `appStream_app`, `appStream_ku`, `appStream_nst` and
+`appStream_close` are `appStream`'s step on such a record. -/
 
 namespace PanZk.WitnessedCall.RecordBook
 
@@ -385,13 +393,15 @@ theorem keyIn_words (cs : List (BitVec 64)) (s : Bytes) (h : KeyIn cs s) :
   obtain ⟨h0, h1, h2, h3, h4, h5, h7, h8, h9, h10⟩ := h
   exact ⟨by rw [h0, h1, h2, h3], h4, h5, by rw [h7, h8, h9, h10]⟩
 
-theorem keyIn_congr (cs cs' : List (BitVec 64)) (s : Bytes) (h : KeyIn cs s) (he : ∀ i < 11, cw cs' i = cw cs i) :
-    KeyIn cs' s := by
+theorem keyIn_congr (cs cs' : List (BitVec 64)) (s : Bytes) (h : KeyIn cs s)
+    (he : ∀ i < 11, i ≠ 6 → cw cs' i = cw cs i) : KeyIn cs' s := by
   unfold KeyIn at h ⊢
   rw [← h]
   simp only [cws, iKey, iNxt, List.range_succ, List.range_zero, List.map_append, List.map_cons, List.map_nil]
-  rw [he 0 (by decide), he 1 (by decide), he 2 (by decide), he 3 (by decide), he 4 (by decide), he 5 (by decide),
-    he 7 (by decide), he 8 (by decide), he 9 (by decide), he 10 (by decide)]
+  rw [he 0 (by decide) (by decide), he 1 (by decide) (by decide), he 2 (by decide) (by decide),
+    he 3 (by decide) (by decide), he 4 (by decide) (by decide), he 5 (by decide) (by decide),
+    he 7 (by decide) (by decide), he 8 (by decide) (by decide), he 9 (by decide) (by decide),
+    he 10 (by decide) (by decide)]
 
 
 theorem leWords_two (b : Bytes) :
@@ -714,7 +724,7 @@ theorem start_post (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x : Nat →
       simp only [BitVec.toNat_ofNat, show (6 : UInt8).toNat = 6 from rfl, ctCells]
       omega
     have hC := hcall (by simp [hz]) s (cws ((List.range 51).map x) iDg 4) hs
-      (keyIn_congr _ _ s hkey (fun i hi => by rw [eC i (by omega), hx i (by omega)])) hrec hcount
+      (keyIn_congr _ _ s hkey (fun i hi _ => by rw [eC i (by omega), hx i (by omega)])) hrec hcount
     have hhc : hdrCell (a0 + 1#64) C = a0 := by
       unfold hdrCell
       rw [eY]
@@ -728,6 +738,361 @@ theorem start_post (H : Hash8) (mem : Heap) (a0 a1 ret : BitVec 64) (x : Nat →
     unfold StateTail at hC
     rw [hhc, eDx, eCl', e2 iSeq (by decide), e2 iPos (by decide), e2 iBase (by decide), e2 iSlen (by decide)] at hC
     exact hC
+
+/-! ## 7. Opening one record -/
+
+theorem chacha20Stream_length (key nonce : Bytes) : ∀ m c, (chacha20Stream key nonce m c).length = 64 * m
+  | 0, _ => rfl
+  | m + 1, c => by
+    rw [chacha20Stream, List.length_append, chacha20Block_length, chacha20Stream_length key nonce m (c + 1)]
+    omega
+
+/-- Byte `i` of the keystream from counter `c` is byte `i mod 64` of block `c + i / 64`. -/
+theorem chacha20Stream_getD (key nonce : Bytes) : ∀ m c i, i < 64 * m →
+    (chacha20Stream key nonce m c).getD i 0 = (chacha20Block key (c + i / 64) nonce).getD (i % 64) 0
+  | 0, _, i, h => absurd h (by omega)
+  | m + 1, c, i, h => by
+    rw [chacha20Stream, List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD]
+    by_cases hi : i < 64
+    · rw [List.getElem?_append_left (by rw [chacha20Block_length]; exact hi), Nat.div_eq_of_lt hi,
+        Nat.mod_eq_of_lt hi, Nat.add_zero]
+    · rw [List.getElem?_append_right (by rw [chacha20Block_length]; omega), chacha20Block_length,
+        ← List.getD_eq_getElem?_getD, chacha20Stream_getD key nonce m (c + 1) (i - 64) (by omega),
+        ← List.getD_eq_getElem?_getD]
+      have e1 : c + 1 + (i - 64) / 64 = c + i / 64 := by omega
+      have e2 : (i - 64) % 64 = i % 64 := by omega
+      rw [e1, e2]
+
+/-- RFC 8439 encryption of `n` bytes, byte by byte. -/
+theorem chacha20Xor_map (key nonce : Bytes) (n : Nat) (f : Nat → Nat) :
+    chacha20Xor key nonce ((List.range n).map f) =
+      (List.range n).map fun i => f i ^^^ (chacha20Block key (1 + i / 64) nonce).getD (i % 64) 0 := by
+  unfold chacha20Xor
+  simp only [List.length_map, List.length_range]
+  have hl := chacha20Stream_length key nonce ((n + 63) / 64) 1
+  apply List.ext_getElem
+  · simp [hl]; omega
+  · intro i h1 h2
+    simp only [List.getElem_map, List.getElem_zip, List.getElem_range]
+    congr 1
+    have hi : i < n := by simpa using h2
+    have := chacha20Stream_getD key nonce ((n + 63) / 64) 1 i (by omega)
+    rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by rw [hl]; omega)] at this
+    simpa using this
+
+theorem dropWhile_replicate_zero (k : Nat) (l : List Nat) :
+    (List.replicate k 0 ++ l).dropWhile (· == 0) = l.dropWhile (· == 0) := by
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [List.replicate_succ, ih]
+
+/-- `TLSInnerPlaintext` split: content, a nonzero type byte, zeros. -/
+theorem innerSplit_of (C : Bytes) (t k : Nat) (ht : t ≠ 0) :
+    innerSplit (C ++ [t] ++ List.replicate k 0) = some (C, t) := by
+  unfold innerSplit
+  rw [List.reverse_append, List.reverse_append, List.reverse_replicate, dropWhile_replicate_zero]
+  have : ([t].reverse ++ C.reverse).dropWhile (· == 0) = t :: C.reverse := by
+    simp [ht]
+  rw [this]
+  simp
+
+/-- RFC 8439 opening of a ciphertext followed by its tag. -/
+theorem aeadOpen_of (key nonce aad ct tag : Bytes) (ht : tag = aeadTag key nonce aad ct) (hl : tag.length = 16) :
+    aeadOpen key nonce aad (ct ++ tag) = some (chacha20Xor key nonce ct) := by
+  subst ht
+  unfold aeadOpen
+  have h1 : (ct ++ aeadTag key nonce aad ct).length - 16 = ct.length := by simp [hl]
+  have h2 : ¬ (ct ++ aeadTag key nonce aad ct).length < 16 := by simp [hl]
+  simp only [h2, ↓reduceIte, h1, List.take_left' rfl, List.drop_left' rfl]
+
+theorem leBytes_leNat : ∀ (c : Bytes), ByteRange c → leBytes c.length (leNat c) = c
+  | [], _ => rfl
+  | x :: c, hc => by
+    have hx : x < 256 := hc x List.mem_cons_self
+    have e : leNat (x :: c) = x + 256 * leNat c := by simp [leNat]
+    rw [List.length_cons, leBytes, e, show (x + 256 * leNat c) % 256 = x by omega,
+      show (x + 256 * leNat c) / 256 = leNat c by omega,
+      leBytes_leNat c (fun b hb => hc b (List.mem_cons_of_mem _ hb))]
+
+theorem wordBytes_leNat (c : Bytes) (hc : c.length = 8) (hb : ByteRange c) :
+    wordBytes (BitVec.ofNat 64 (leNat c)) = c := by
+  have hlt : leNat c < 2 ^ 64 := by
+    have := leNat_lt c hb; rw [hc] at this; simpa using this
+  rw [wordBytes, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hlt, ← hc, leBytes_leNat c hb]
+
+/-- Four little-endian words of 32 bytes give the bytes back. -/
+theorem bytesOfWords_leWords4 (b : Bytes) (hl : b.length = 32) (hb : ByteRange b) :
+    bytesOfWords (leWords 4 b) = b := by
+  have hr : ∀ k, ByteRange ((b.drop (8 * k)).take 8) :=
+    fun k x hx => hb x (List.mem_of_mem_drop (List.mem_of_mem_take hx))
+  simp only [leWords, bytesOfWords, List.flatMap_cons, List.flatMap_nil, List.append_nil]
+  rw [wordBytes_leNat _ (by simp [hl]) (by simpa using hr 0), wordBytes_leNat _ (by simp [hl]) (by simpa using hr 1),
+    wordBytes_leNat _ (by simp [hl]) (by simpa [List.drop_drop] using hr 2),
+    wordBytes_leNat _ (by simp [hl]) (by simpa [List.drop_drop] using hr 3)]
+  rw [List.drop_drop, List.drop_drop, List.take_of_length_le (l := b.drop (8 + (8 + 8))) (by simp [hl])]
+  simp only [Nat.reduceAdd]
+  rw [show List.drop 24 b = List.drop 8 (List.drop 16 b) by rw [List.drop_drop], List.take_append_drop,
+    show List.drop 16 b = List.drop 8 (List.drop 8 b) by rw [List.drop_drop], List.take_append_drop,
+    List.take_append_drop]
+
+theorem map_range_zeros (f : Nat → Nat) (n m : Nat) (hnm : n ≤ m) (h : ∀ i, n ≤ i → i < m → f i = 0) :
+    (List.range m).map f = (List.range n).map f ++ List.replicate (m - n) 0 := by
+  obtain ⟨d, rfl⟩ : ∃ d, m = n + d := ⟨m - n, by omega⟩
+  rw [List.range_add, List.map_append, List.map_map, Nat.add_sub_cancel_left]
+  congr 1
+  apply List.eq_replicate_iff.mpr
+  refine ⟨by simp, fun b hb => ?_⟩
+  obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hb
+  simp only [List.mem_range] at hj
+  exact h (n + j) (by omega) (by omega)
+
+theorem rec_parts (hdrB ct tag : Bytes) (h5 : hdrB.length = 5) (h16 : tag.length = 16) :
+    (hdrB ++ ct ++ tag).length = ct.length + 21 ∧ ctLenOf (hdrB ++ ct ++ tag) = ct.length ∧
+    (hdrB ++ ct ++ tag).take 5 = hdrB ∧ (hdrB ++ ct ++ tag).drop 5 = ct ++ tag ∧
+    slice (hdrB ++ ct ++ tag) 5 ct.length = ct ∧ (hdrB ++ ct ++ tag).drop ((hdrB ++ ct ++ tag).length - 16) = tag := by
+  have hl : (hdrB ++ ct ++ tag).length = ct.length + 21 := by simp [h5, h16]; omega
+  refine ⟨hl, by rw [ctLenOf, hl]; omega, ?_, ?_, ?_, ?_⟩
+  · rw [List.append_assoc, List.take_left' h5]
+  · rw [List.append_assoc, List.drop_left' h5]
+  · rw [slice, List.append_assoc, List.drop_left' h5, List.take_left' rfl]
+  · rw [hl, show ct.length + 21 - 16 = (hdrB ++ ct).length by simp [h5]; omega, List.drop_left' rfl]
+
+theorem leWords_tag (t0 t1 : BitVec 64) : leWords 2 (wordBytes t0 ++ wordBytes t1) = [t0, t1] := by
+  have h8 : ∀ t : BitVec 64, (wordBytes t).length = 8 := fun t => by simp [wordBytes]
+  have hw : ∀ t : BitVec 64, BitVec.ofNat 64 (leNat (wordBytes t)) = t := fun t => by
+    rw [leNat_wordBytes]; exact BitVec.eq_of_toNat_eq (by simp)
+  rw [leWords_two, List.take_left' (h8 t0), List.drop_left' (h8 t0), List.take_of_length_le (Nat.le_of_eq (h8 t1)), hw, hw]
+
+theorem getD_byte (b : Bytes) (hb : ByteRange b) (i : Nat) : b.getD i 0 < 256 := by
+  rw [List.getD_eq_getElem?_getD]
+  cases h : b[i]? with
+  | none => simp
+  | some v => simpa using hb v (List.mem_of_getElem? h)
+
+theorem ptByte_lt (mem : Heap) (hp : BitVec 64) (key nonce : Bytes) (i : Nat) : ptByte mem hp key nonce i < 256 :=
+  Nat.xor_lt_two_pow (n := 8) (byteOf_lt _ _) (getD_byte _ (chacha20Block_byteRange _ _ _) _)
+
+theorem byteOf_ptWord (mem : Heap) (hp : BitVec 64) (key nonce : Bytes) (t k : Nat) (hk : k < 8) :
+    byteOf (ptWord mem hp key nonce t) k = ptByte mem hp key nonce (8 * t + k) := by
+  have hr : ByteRange ((List.range 8).map fun k => ptByte mem hp key nonce (8 * t + k)) := by
+    intro b hb
+    obtain ⟨j, _, rfl⟩ := List.mem_map.mp hb
+    exact ptByte_lt _ _ _ _ _
+  unfold ptWord
+  rw [byteOf_ofNat_leNat _ hr (by simp), List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_range hk]
+  rfl
+
+/-- **One record, at its tag cell.** From what the record's cells established (`RecSoFar` with
+all ciphertext cells done) and the checks `rec_end` makes at the tag cell `p` (the tag, the type
+byte in place, the last stream word, the chain hash), the record `hdr ‖ ct ‖ tag` is laid out at
+its header cell, opens under the key and the record nonce to a plaintext whose content is the
+first `L` plaintext bytes and whose type is the carried type, its application data (type 23) is
+the stream from the position, and its chain digest is the hash `rec_end` computes. -/
+theorem end_record (H : Hash8) (mem : Heap) (p : BitVec 64) (cs : List (BitVec 64)) (s : Bytes) (dg0 : List (BitVec 64))
+    (hR : RecSoFar H mem p cs s dg0) (hy : (cw cs iY).toNat = 16 * ctCells (cw cs iCt).toNat)
+    (t0 t1 : BitVec 64) (hmt : mem p = (t0, t1))
+    (htag : polyTagW (polyStepW (cw cs iH) (cw cs (iH + 1)) (cw cs (iH + 2)) (cw cs iR0) (cw cs iR1) (cw cs iS1) 5#64
+      (cw cs iCt)).1 (polyStepW (cw cs iH) (cw cs (iH + 1)) (cw cs (iH + 2)) (cw cs iR0) (cw cs iR1) (cw cs iS1) 5#64
+      (cw cs iCt)).2.1 (polyStepW (cw cs iH) (cw cs (iH + 1)) (cw cs (iH + 2)) (cw cs iR0) (cw cs iR1) (cw cs iS1) 5#64
+      (cw cs iCt)).2.2 (cw cs iSk) (cw cs (iSk + 1)) = (t0, t1))
+    (htyp : cw cs iTypAcc = cw cs iTyp <<< (8 * ((cw cs iL).toNat % 8)))
+    (hlast : (checkWordW mem 0#64 (cw cs iPrev) (cw cs iY) (cw cs iSb) (cw cs (iSb + 1)) (cw cs (iSb + 2))
+      (cw cs iLs) (cw cs iLowM) (cw cs iOn) (cw cs iK0) (cw cs iBase) (cw cs iL1) (cw cs iCt) (cw cs iL)).1 = 0#64) :
+    ∃ rec, RecordAt mem (hdrCell p cs) rec ∧ nextRec (hdrCell p cs) rec = p + 1#64 ∧
+      recChain H dg0 rec = H (cws cs iDg 4 ++ [cw cs iHdr, cw cs iCt, t0, t1]) ∧
+      (rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) ∧
+      (aeadOpen (trafficKeyIv realPrimitives s).1 (recordNonce (trafficKeyIv realPrimitives s).2 (cw cs iSeq).toNat)
+          (rec.take 5) (rec.drop 5) >>= innerSplit) =
+        some ((List.range (cw cs iL).toNat).map (ptByte mem (hdrCell p cs) (trafficKeyIv realPrimitives s).1
+          (recordNonce (trafficKeyIv realPrimitives s).2 (cw cs iSeq).toNat)), (cw cs iTyp).toNat) ∧
+      ((cw cs iTyp).toNat = 23 → (List.range (cw cs iL).toNat).map (ptByte mem (hdrCell p cs)
+          (trafficKeyIv realPrimitives s).1 (recordNonce (trafficKeyIv realPrimitives s).2 (cw cs iSeq).toNat)) =
+        streamBytes mem (cw cs iBase) (cw cs iPos).toNat (cw cs iL).toNat) ∧
+      (∀ k < 8, byteOf (cw cs iPt0) k = ptByte mem (hdrCell p cs) (trafficKeyIv realPrimitives s).1
+          (recordNonce (trafficKeyIv realPrimitives s).2 (cw cs iSeq).toNat) k) := by
+  obtain ⟨hy64, hyle, hn16, hLn, htyps, hmh, hhdr, hnw, hctr, hr0, hr1, hs1, hsk, hacc, hh2, hdg, hstr, hpad, hzero,
+    hta, hprev, hpt0, hsb, hk0, hlowM, hon, hls, hl1⟩ := hR
+  generalize hyv : (cw cs iY).toNat = y at *
+  generalize hnv : (cw cs iCt).toNat = n at *
+  generalize hLv : (cw cs iL).toNat = L at *
+  have hhp : hdrCell p cs = p - BitVec.ofNat 64 (1 + y / 16) := by rw [hdrCell, hyv]
+  rw [hhp]
+  generalize hhpv : p - BitVec.ofNat 64 (1 + y / 16) = hp at *
+  generalize hkv : trafficKeyIv realPrimitives s = kv at *
+  generalize hnon : recordNonce kv.2 (cw cs iSeq).toNat = nonce at *
+  have hy0 : y ≠ 0 := by unfold ctCells at hy; omega
+  have hcc : y / 16 = ctCells n := by omega
+  have hLy : L < y := by unfold ctCells at hy; omega
+  have hct16 : 16 * ((n + 15) / 16) ≤ y := by unfold ctCells at hy; omega
+  have hpadded : (List.range y).map (ctByte mem hp) =
+      (List.range n).map (ctByte mem hp) ++ List.replicate (y - n) 0 :=
+    map_range_zeros _ n y (by omega) fun i h1 h2 => hzero i h1 h2
+  have hpadded16 : (List.range (16 * ((n + 15) / 16))).map (ctByte mem hp) =
+      (List.range n).map (ctByte mem hp) ++ pad16 ((List.range n).map (ctByte mem hp)) := by
+    rw [map_range_zeros _ n _ (by omega) fun i h1 h2 => hzero i h1 (by omega), pad16]
+    congr 2
+    simp only [List.length_map, List.length_range]
+    omega
+  have hctw : BitVec.ofNat 64 n = cw cs iCt := by
+    apply BitVec.eq_of_toNat_eq; rw [BitVec.toNat_ofNat, ← hnv]; exact Nat.mod_eq_of_lt (BitVec.isLt _)
+  have hp1 : hp + 1 + BitVec.ofNat 64 (ctCells n) = p := by
+    rw [← hhpv, ← hcc, BitVec.ofNat_add, BitVec.add_assoc, show BitVec.ofNat 64 1 = 1 from rfl,
+      BitVec.sub_add_cancel]
+  have htagl : (wordBytes t0 ++ wordBytes t1).length = 16 := by simp [wordBytes]
+  have hctl : ((List.range n).map (ctByte mem hp)).length = n := by simp
+  obtain ⟨hrl, hcl, ht5, hd5, hsl, htg⟩ := rec_parts [23, 3, 3, (n + 16) / 256, (n + 16) % 256]
+    ((List.range n).map (ctByte mem hp)) (wordBytes t0 ++ wordBytes t1) rfl htagl
+  rw [hctl] at hrl hcl hsl
+  have hcells : ctPadded ([23, 3, 3, (n + 16) / 256, (n + 16) % 256] ++ (List.range n).map (ctByte mem hp) ++
+      (wordBytes t0 ++ wordBytes t1)) = (List.range y).map (ctByte mem hp) := by
+    rw [ctPadded]; dsimp only; rw [hcl, hsl, hctl, ← hy, hpadded]
+  have hsB : streamBytes mem (hp + 1) 0 y = (List.range y).map (ctByte mem hp) := by
+    simp only [streamBytes, Nat.zero_add]; rfl
+  -- the tag
+  have hsk' : [cw cs iSk, cw cs (iSk + 1)] = leWords 2 (slice (chacha20Block kv.1 0 nonce) 16 16) := by
+    rw [← hsk]; rfl
+  have hacc' : polyVal (cw cs iH) (cw cs (iH + 1)) (cw cs (iH + 2)) % polyP =
+      polyAcc (polyClamp (leNat ((chacha20Block kv.1 0 nonce).take 16))) (1 + y / 16)
+        ([23, 3, 3, (n + 16) / 256, (n + 16) % 256] ++ pad16 [23, 3, 3, (n + 16) / 256, (n + 16) % 256] ++
+          (List.range n).map (ctByte mem hp) ++ pad16 ((List.range n).map (ctByte mem hp))) 0 % polyP := by
+    rw [hacc, show min y (16 * ((n + 15) / 16)) = 16 * ((n + 15) / 16) by omega, hpadded16]
+    simp only [List.append_assoc]
+    rfl
+  have htagEq := aeadTag_words kv.1 nonce [23, 3, 3, (n + 16) / 256, (n + 16) % 256]
+    ((List.range n).map (ctByte mem hp)) (1 + y / 16) _ _ _ _ _ _ _ _ hh2 hr0 hr1 hs1 hsk' hacc'
+    (by simp [pad16]; omega)
+  rw [hctl, show (BitVec.ofNat 64 [23, 3, 3, (n + 16) / 256, (n + 16) % 256].length : BitVec 64) = 5#64 from rfl,
+    hctw, htag] at htagEq
+  -- the plaintext
+  have hpL : ptByte mem hp kv.1 nonce L = (cw cs iTyp).toNat := by
+    rw [hta, ite_eq_left_of_eq_true _ _ (eq_true hLy)] at htyp
+    have e := congrArg BitVec.toNat htyp
+    rw [BitVec.toNat_ofNat, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq] at e
+    have hpl := ptByte_lt mem hp kv.1 nonce L
+    have ht : (cw cs iTyp).toNat < 256 := by omega
+    have hk : 2 ^ (8 * (L % 8)) ≤ 2 ^ 56 := Nat.pow_le_pow_right (by decide) (by omega)
+    have h1 : ptByte mem hp kv.1 nonce L * 2 ^ (8 * (L % 8)) < 2 ^ 64 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul (show ptByte mem hp kv.1 nonce L ≤ 255 by omega) hk) (by decide)
+    have h2 : (cw cs iTyp).toNat * 2 ^ (8 * (L % 8)) < 2 ^ 64 :=
+      Nat.lt_of_le_of_lt (Nat.mul_le_mul (show (cw cs iTyp).toNat ≤ 255 by omega) hk) (by decide)
+    rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at e
+    exact Nat.eq_of_mul_eq_mul_right (Nat.two_pow_pos _) e
+  have hP : chacha20Xor kv.1 nonce ((List.range n).map (ctByte mem hp)) =
+      (List.range L).map (ptByte mem hp kv.1 nonce) ++ [(cw cs iTyp).toNat] ++ List.replicate (n - (L + 1)) 0 := by
+    rw [chacha20Xor_map, ← hpL, show [ptByte mem hp kv.1 nonce L] = [L].map (ptByte mem hp kv.1 nonce) from rfl,
+      ← List.map_append,
+      ← List.range_succ]
+    exact map_range_zeros _ (L + 1) n (by omega) fun i h1 h2 => hpad i (by omega) (by omega)
+  have hpt0' : ∀ k < 8, byteOf (cw cs iPt0) k = ptByte mem hp kv.1 nonce k := by
+    intro k hk
+    rw [hpt0, ite_eq_right_of_eq_false _ _ (eq_false hy0), byteOf_ptWord _ _ _ _ _ _ hk, Nat.mul_zero, Nat.zero_add]
+  refine ⟨[23, 3, 3, (n + 16) / 256, (n + 16) % 256] ++ (List.range n).map (ctByte mem hp) ++
+    (wordBytes t0 ++ wordBytes t1), ⟨by omega, by omega, ?_, ?_, ?_, ?_⟩, ?_, ?_, ⟨rfl, by omega⟩, ?_, ?_, hpt0'⟩
+  · intro b hb
+    simp only [List.mem_append, List.mem_cons, List.mem_map, List.not_mem_nil, or_false] at hb
+    rcases hb with ((rfl | rfl | rfl | rfl | rfl) | ⟨_, _, rfl⟩) | hb
+    · decide
+    · decide
+    · decide
+    · omega
+    · omega
+    · exact byteOf_lt _ _
+    · rcases hb with hb | hb <;> exact leBytes_byteRange 8 _ b hb
+  · rw [hmh, hdrWord, ht5, hcl, hhdr, hctw]
+  · rw [hcl, ← hy, hcells, hsB]
+  · rw [hcl, hp1, htg, cellBytes16, hmt]
+  · rw [nextRec, hcl, ← hp1]
+    apply BitVec.eq_of_toNat_eq
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat, show (1 : BitVec 64).toNat = 1 from rfl]
+    omega
+  · rw [recChain, hcells, hcl, show ctCells n / 4 = y / 64 by unfold ctCells at hy ⊢; omega, ← hdg, hdrWord, ht5,
+      ← hhdr, hctw, htg, leWords_tag]
+    rfl
+  · have htagEq' : wordBytes t0 ++ wordBytes t1 = aeadTag kv.1 nonce [23, 3, 3, (n + 16) / 256, (n + 16) % 256]
+        ((List.range n).map (ctByte mem hp)) := htagEq.symm
+    rw [ht5, hd5, aeadOpen_of kv.1 nonce _ _ _ htagEq' htagl]
+    show innerSplit _ = _
+    rw [hP]
+    exact innerSplit_of _ _ _ (by omega)
+  · intro h23
+    apply List.ext_getElem (by simp [streamBytes])
+    intro i h1 _
+    simp only [List.getElem_map, List.getElem_range, streamBytes]
+    have hi : i < L := by simpa using h1
+    symm
+    generalize hpv : (cw cs iPos).toNat = pos at *
+    by_cases hw : (pos % 8 + i) / 8 < y / 8
+    · exact hstr h23 i hi hw
+    · have hs8 : pos % 8 < 8 := Nat.mod_lt _ (by decide)
+      have hon' : cw cs iOn = maskOf true := by rw [hon, ite_eq_left_of_eq_true _ _ (eq_true h23)]; rfl
+      have key := checkWordW_streamByte mem 0#64 (cw cs iPrev) (cw cs iY) (cw cs iSb) (cw cs (iSb + 1))
+        (cw cs (iSb + 2)) (cw cs iLs) (cw cs iLowM) (cw cs iOn) (cw cs iK0) (cw cs iBase) (cw cs iL1) (cw cs iCt)
+        (cw cs iL) (pos % 8) L hs8 (hsb 0 (by decide)) (hsb 1 (by decide)) (hsb 2 (by decide)) hls hlowM hon'
+        (by rw [hyv]; unfold ctCells at hy; omega) (by rw [hyv]; omega) (by rw [hk0, hyv]; omega) hlast
+        (pos % 8 + i - y) (by omega) (by rw [hyv]; omega) (Or.inl (by rw [hyv]; exact hy0))
+      rw [hk0, hyv, show 8 * (pos / 8 + y / 8) + (pos % 8 + i - y) = pos + i by omega,
+        ite_eq_right_of_eq_false _ _ (eq_false (show ¬ pos % 8 ≤ pos % 8 + i - y by omega)), hprev,
+        ite_eq_right_of_eq_false _ _ (eq_false hy0),
+        byteOf_ptWord _ _ _ _ _ _ (by omega)] at key
+      rw [key]
+      congr 1
+      omega
+
+/-! ## 8. One step of `appStream` -/
+
+/-- The record a step of `appStream` opens. -/
+def opened (s : Bytes) (seq : Nat) (rec : Bytes) : Option (Bytes × Nat) :=
+  aeadOpen (trafficKeyIv realPrimitives s).1 (recordNonce (trafficKeyIv realPrimitives s).2 seq) (rec.take 5)
+    (rec.drop 5) >>= innerSplit
+
+theorem appStream_cons (closed : Bool) (s : Bytes) (seq : Nat) (rec : Bytes) (rest : List Bytes)
+    (hh : rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) :
+    appStream realPrimitives closed s seq (rec :: rest) =
+      match opened s seq rec with
+      | some (content, 23) => (appStream realPrimitives closed s (seq + 1) rest).map (content ++ ·)
+      | some ([24, 0, 0, 1, x], 22) =>
+        if x ≤ 1 then appStream realPrimitives closed (nextSecret realPrimitives s) 0 rest else none
+      | some (4 :: l2 :: l1 :: l0 :: body, 22) =>
+        if 65536 * l2 + 256 * l1 + l0 = body.length then appStream realPrimitives closed s (seq + 1) rest
+        else none
+      | some ([1, 0], 21) => if rest = [] then some [] else none
+      | _ => none := by
+  rw [appStream]
+  unfold opened
+  generalize trafficKeyIv realPrimitives s = kv
+  obtain ⟨key, iv⟩ := kv
+  dsimp only
+  rw [ite_eq_left_of_eq_true _ _ (eq_true hh)]
+  rfl
+
+theorem appStream_app (closed : Bool) (s : Bytes) (seq : Nat) (rec : Bytes) (rest : List Bytes) (C : Bytes)
+    (hh : rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) (ho : opened s seq rec = some (C, 23)) :
+    appStream realPrimitives closed s seq (rec :: rest) =
+      (appStream realPrimitives closed s (seq + 1) rest).map (C ++ ·) := by
+  rw [appStream_cons _ _ _ _ _ hh, ho]
+  rfl
+
+theorem appStream_ku (closed : Bool) (s : Bytes) (seq : Nat) (rec : Bytes) (rest : List Bytes) (b : Nat)
+    (hh : rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) (ho : opened s seq rec = some ([24, 0, 0, 1, b], 22))
+    (hb : b ≤ 1) :
+    appStream realPrimitives closed s seq (rec :: rest) =
+      appStream realPrimitives closed (nextSecret realPrimitives s) 0 rest := by
+  rw [appStream_cons _ _ _ _ _ hh, ho]
+  simp [hb]
+
+theorem appStream_nst (closed : Bool) (s : Bytes) (seq : Nat) (rec : Bytes) (rest : List Bytes)
+    (l2 l1 l0 : Nat) (body : Bytes)
+    (hh : rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) (ho : opened s seq rec = some (4 :: l2 :: l1 :: l0 :: body, 22))
+    (hl : 65536 * l2 + 256 * l1 + l0 = body.length) :
+    appStream realPrimitives closed s seq (rec :: rest) = appStream realPrimitives closed s (seq + 1) rest := by
+  rw [appStream_cons _ _ _ _ _ hh, ho]
+  simp [hl]
+
+theorem appStream_close (closed : Bool) (s : Bytes) (seq : Nat) (rec : Bytes)
+    (hh : rec.take 3 = [23, 3, 3] ∧ 5 + 16 ≤ rec.length) (ho : opened s seq rec = some ([1, 0], 21)) :
+    appStream realPrimitives closed s seq [rec] = some [] := by
+  rw [appStream_cons _ _ _ _ _ hh, ho]
+  simp
 
 set_option maxHeartbeats 4000000 in
 /-- **`rec_start` satisfies `startC`.** Every status-0 run of the emitted `rec_start` region, whose
@@ -756,3 +1121,4 @@ end PanZk.WitnessedCall.RecordBook
   PanZk.WitnessedCall.RecordBook.chachaBlock_bridge
   PanZk.WitnessedCall.RecordBook.ptWord_chunk
   PanZk.WitnessedCall.RecordBook.start_satisfies
+  PanZk.WitnessedCall.RecordBook.end_record
