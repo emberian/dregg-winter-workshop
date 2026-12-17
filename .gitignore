@@ -396,6 +396,10 @@ dreggference/web/public/*.wasm
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.slbc
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_tmpl.wit
+/dreggference/crates/dreggference-sdk/artifacts/evm/block_state.pub
+/dreggference/crates/dreggference-sdk/artifacts/evm/block_state.slcl
+/dreggference/crates/dreggference-sdk/artifacts/evm/block_state.wit
+/dreggference/crates/dreggference-sdk/artifacts/evm/block_state_templates.tsv
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.pub
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.run
 /dreggference/crates/dreggference-sdk/artifacts/evm/plain_24.sec
