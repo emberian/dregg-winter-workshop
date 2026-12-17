@@ -761,7 +761,7 @@ theorem omegaAt_eq (hL40 : t.s.length < 2 ^ 40) :
     ∃ L : List F, IntMulC.omegaAt (H := Model env) t sb0 sb1 (UInt64.ofNat r2N) (UInt64.ofNat wcN) (UInt64.ofNat thN)
         (UInt64.ofNat epN) (UInt64.ofNat rwN)
       = St.mk (t.s ++ L ++ [sumTo (fun g => sumTo (fun r => runVal (decode env.w) env.g y η θ ρw g r)
-          ((decode env.w).Mg g)) (decode env.w).G]) t.d t.ok := by
+          ((decode env.w).Mg g)) (decode env.w).G]) t.d t.ok ∧ L.length ≤ 2 ^ 38 := by
   have hG := G_lt hW
   let S : Nat → F := fun j => sumTo (fun g => sumTo (fun r => runVal (decode env.w) env.g y η θ ρw g r)
     ((decode env.w).Mg g)) j
@@ -773,8 +773,10 @@ theorem omegaAt_eq (hL40 : t.s.length < 2 ^ 40) :
           (UInt64.ofNat thN) (UInt64.ofNat epN) (UInt64.ofNat rwN) t'' g r) 0 t') (fun j (t' : Tok env) => ∃ L : List F,
       t' = St.mk (t.s ++ L ++ [S j]) t.d t.ok ∧ L.length ≤ j * 2 ^ 28) (by omega)
     ({ t with s := t.s ++ [((zero : Model env) : F)] } : St F) ⟨[], by simp only [List.append_nil]; rfl, by simp⟩ ?step
-  · obtain ⟨L, hL', _⟩ := h
-    exact ⟨L, hL'⟩
+  · obtain ⟨L, hL', hl⟩ := h
+    refine ⟨L, hL', Nat.le_trans hl ?_⟩
+    have := Nat.mul_le_mul_right (2 ^ 28) (show (decode env.w).G ≤ 2 ^ 10 by omega)
+    exact Nat.le_trans this (by decide)
   intro j b hj ⟨L, hb, hlen⟩
   have hK := K_lt hW j hj; have hJ := J_lt hW j hj
   rw [kOf_eq hW j hj, jOf_eq hW j hj, u_two, ← UInt64.ofNat_add]
