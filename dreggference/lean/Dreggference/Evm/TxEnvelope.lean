@@ -31,6 +31,13 @@ call data floor), the state after (the refund to the sender and the fee to the c
 to the frame's world, or to the world before the value transfer when the frame failed), the
 receipt (status, cumulative gas, logs) and the block output's counters.
 
+`run_finished_accounts`, `run_writesOnlyStorage`: account by account, for a frame that leaves
+the sender's account and the coinbase's balance alone, and for one that writes only its target's
+storage (`WritesOnlyStorage`; every lifted tree does: `Sym.Tree.run_finished_writesOnlyStorage`):
+the sender's nonce plus one and balance less `gasUsed × effectiveGasPrice`, the blob fee and the
+value; the target plus the value; the coinbase plus `gasUsed × (effectiveGasPrice − baseFee)`;
+every other account unchanged.
+
 `admit_inv`, `admitted_facts`: what admission establishes, as checks on words (nonce, balance
 against the maximum cost, gas limit against the intrinsic gas and the call data floor, fee caps
 against the base fee, chain id), with the sender the one `recoverSender` gives.
