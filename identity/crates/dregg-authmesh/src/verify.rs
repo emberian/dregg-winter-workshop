@@ -10,7 +10,7 @@ use crate::ctx::{AuthCtx, AuthFailure};
 use crate::word;
 use crate::word::Meter;
 use crate::grant::{
-    AuthGrant, CallEvidence, DelegationLink, Digest50, GrantScope, HostId, NoTranscript, PrincipalId, SignedDischarge, Target, digest50,
+    AuthGrant, CallEvidence, DelegationLink, Digest50, GrantScope, HostId, IdCommit, NoTranscript, PrincipalId, SignedDischarge, Target, digest50,
     discharge_message, host_bound_message, link_message, rule_message, words_bytes,
 };
 
@@ -26,6 +26,18 @@ pub trait CallAuthenticator {
     /// The grant `root` gave `caller`, if `proof` proves it for the message `message` the
     /// caller tagged; `None` if it does not.
     fn verify_folded(&self, root: PrincipalId, caller: PrincipalId, message: &Digest50, proof: &Self::Folded) -> Option<AuthGrant>;
+
+    /// The commitment ([`PrincipalGenesis::commit`]) of the public verifying key this
+    /// authenticator holds for `principal`, if it holds one.
+    ///
+    /// A 64-bit principal index is too short to pin a long-lived policy by, so a consumer that
+    /// pins a principal by its key (a gated envelope's root) asks which key stands at the index.
+    /// An authenticator of symmetric keys holds no public key and answers `None`.
+    ///
+    /// [`PrincipalGenesis::commit`]: crate::PrincipalGenesis::commit
+    fn key_commit(&self, _principal: PrincipalId) -> Option<IdCommit> {
+        None
+    }
 }
 
 /// How a call shows the authority it acts under.

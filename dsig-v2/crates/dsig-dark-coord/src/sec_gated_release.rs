@@ -70,7 +70,7 @@ use dsig_realcrypto::mlkem1024::{
 use num_integer::Integer;
 
 use crate::authmesh_gate::{
-    Admitted, AuthmeshClaim, AuthmeshGate, AuthmeshRefusal, MLDSA44_PK_LEN, PinnedAuthenticator,
+    Admitted, AuthmeshClaim, AuthmeshGate, AuthmeshRefusal, CallAuthenticator, MLDSA44_PK_LEN,
     ReleaseRequest, claim_action, keyring_of,
 };
 use crate::lwe_estimator::{
@@ -918,7 +918,7 @@ fn absorb_authmesh_claim<P>(h: &mut TurboShake256, claim: &AuthmeshClaim<P>) {
 
 /// Check a claim on an `Authmesh` gate with the seat's own authenticator, for the entry points
 /// that take one. A seat with a predicate hook releases only through witnesses the hook sees.
-fn check_presented<A: PinnedAuthenticator>(
+fn check_presented<A: CallAuthenticator>(
     seat: SeatView<'_>,
     gate: &AuthmeshGate,
     gate_id: &[u8; 32],
@@ -2000,10 +2000,10 @@ pub fn extract_partial_gated_os(
 }
 
 /// [`extract_partial_gated_os`] for a claim on an `Authmesh` gate checked with the seat's own
-/// authenticator `auth`: any [`PinnedAuthenticator`], so a seat can take a folded presentation
-/// ([`dregg_authmesh::CallAuthority::Folded`]) its authenticator understands. The claimant tags
-/// [`AuthmeshGate::signing_message`] for [`ReleaseRequest::ConditionKey`].
-pub fn extract_partial_presented_os<A: PinnedAuthenticator>(
+/// authenticator `auth`, which must hold the gate's root key ([`CallAuthenticator::key_commit`]).
+/// A seat takes a folded presentation ([`dregg_authmesh::CallAuthority::Folded`]) this way. The
+/// claimant tags [`AuthmeshGate::signing_message`] for [`ReleaseRequest::ConditionKey`].
+pub fn extract_partial_presented_os<A: CallAuthenticator>(
     params: &SecGatedParams,
     share: &SeatSecretShare,
     gate: &AuthmeshGate,
@@ -4382,11 +4382,12 @@ pub fn extract_blinded_partial_with_rng(
 }
 
 /// [`extract_blinded_partial_with_rng`] for a claim on an `Authmesh` gate checked with the
-/// seat's own authenticator `auth`: any [`PinnedAuthenticator`], so a seat can take a folded
-/// presentation ([`dregg_authmesh::CallAuthority::Folded`]) its authenticator understands. The
-/// claimant tags [`AuthmeshGate::signing_message`] for [`ReleaseRequest::BlindedShare`] with this
-/// `eph_root` and `ct.wibe_memo_hash()`.
-pub fn extract_blinded_partial_presented_with_rng<A: PinnedAuthenticator>(
+/// seat's own authenticator `auth`, which must hold the gate's root key
+/// ([`CallAuthenticator::key_commit`]). A seat takes a folded presentation
+/// ([`dregg_authmesh::CallAuthority::Folded`]) this way. The claimant tags
+/// [`AuthmeshGate::signing_message`] for [`ReleaseRequest::BlindedShare`] with this `eph_root`
+/// and `ct.wibe_memo_hash()`.
+pub fn extract_blinded_partial_presented_with_rng<A: CallAuthenticator>(
     params: &WitnessKemParams,
     share: &WitnessKemSeatShare,
     gate: &AuthmeshGate,
@@ -5589,10 +5590,7 @@ mod tests {
         fn verify_folded(&self, _: PrincipalId, _: PrincipalId, _: &Digest50, proof: &Self::Folded) -> Option<AuthGrant> {
             match *proof {}
         }
-    }
-
-    impl PinnedAuthenticator for MacPinned {
-        fn commit_of(&self, principal: PrincipalId) -> Option<IdCommit> {
+        fn key_commit(&self, principal: PrincipalId) -> Option<IdCommit> {
             self.commits.get(&principal).copied()
         }
     }

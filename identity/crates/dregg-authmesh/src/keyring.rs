@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, mldsa44_verify};
 
-use crate::grant::{AuthGrant, Digest50, PrincipalGenesis, PrincipalId, digest50};
+use crate::grant::{AuthGrant, Digest50, IdCommit, PrincipalGenesis, PrincipalId, digest50};
 use crate::verify::CallAuthenticator;
 
 /// The ML-DSA context string of every tag a [`Mldsa44Keyring`] checks.
@@ -57,6 +57,10 @@ impl CallAuthenticator for Mldsa44Keyring {
 
     fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
         self.keys.get(&principal).is_some_and(|public_key| mldsa44_verify(public_key, message, MLDSA44_AUTH_CONTEXT, tag))
+    }
+
+    fn key_commit(&self, principal: PrincipalId) -> Option<IdCommit> {
+        self.key(principal).map(|key| PrincipalGenesis::of_key(key).commit())
     }
 }
 
