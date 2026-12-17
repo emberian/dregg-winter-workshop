@@ -280,7 +280,7 @@ theorem reg_inOff (i : Nat) (hi : i < 10) :
   repeat' split
   all_goals omega
 
-set_option maxHeartbeats 4000000 in
+set_option maxHeartbeats 1000000 in
 set_option maxRecDepth 8000 in
 /-- **What the runtime does to the principal registry's accounts on a registration.**
     `Svm.bpfExecute` of the program `Svm.Elf.load` makes of the ELF compiled from the registry's
@@ -299,8 +299,8 @@ set_option maxRecDepth 8000 in
     * if account `0` did not sign, it fails with the program error `3`, and if it signed and `kr`
       is not `root`, with `6`; the accounts are as before.
 
-    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell` (it
-    evaluates both equations when it writes the registry's ELF and its bound); `rc`,
+    Hypotheses, and who discharges them: `h` and `hB`, the emitter `solana-lift-cell registry`
+    (it evaluates both equations when it writes the registry's ELF and its bound); `rc`,
     `certifyRuntime` on the ELF's bytes; `prog`, `call`, `hroot`, `hacct`, the transaction
     (program id, accounts, keys, data) and transaction loading; `rules`, the transaction's
     writable flags, the deployment (the registry's program owns its accounts), the runtime's
@@ -370,17 +370,16 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
   have hin : st0.mem.input.data = sr.buffer := by rw [hst0]; rfl
   obtain ⟨hpre, hfail⟩ := reg_checks root hm hin hS call hrs hps rb
   -- The words the program reads: the signer's key, the counter, the principal account's words.
-  let k := addrKey (keyAddr ka)
   have hslots : ∀ i a, i < regSg.nargs + regSg.ncells →
       slotAddr regSg regLayout 0x400000000 i = some a →
       st0.mem.load .b8 a = some (UInt64.ofBitVec
-        ((keyWords k ++ Reg.cells ⟨next, key, id⟩).getD i 0)) := by
+        ((keyWords (addrKey (keyAddr ka)) ++ Reg.cells ⟨next, key, id⟩).getD i 0)) := by
     intro i a hi ha
     have hi' : i < 10 := hi
     rw [load_slot hf hm (by omega) ha, slotRead, ite_eq_left hi, hin, reg_inOff i hi']
     refine congrArg some ?_
     by_cases h₁ : i < 4
-    · rw [if_pos h₁]
+    · rw [ite_eq_left h₁]
       rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
       · exact rb.r₀.key 0 (by decide)
       · exact rb.r₀.key 8 (by decide)
@@ -389,9 +388,9 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     · by_cases h₂ : i = 4
       · subst h₂
         have e := rb.r₁.dataSeg.read64 (8 * 0) (by rw [hrs]; omega)
-        rw [hroot, wordBytes_read [next] 0 (by decide)] at e
+        rw [hroot, wordBytes_read [next] 0 Nat.zero_lt_one] at e
         exact e
-      · rw [if_neg h₁, if_neg h₂]
+      · rw [ite_eq_right h₁, ite_eq_right h₂]
         have e := rb.r₂.dataSeg.read64 (8 * (i - 5)) (by rw [hps]; omega)
         rw [hacct, wordBytes_read _ _ (by
           simp only [keyWords, List.length_append, List.length_cons, List.length_nil]; omega)] at e
@@ -413,11 +412,11 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
   have hrun := cellFun_run regSg regLayout (regPre root) [] 6 regProg regProg_ok (by decide)
     (regSg.nargs + regSg.ncells + 1 + regProg.need) (Nat.le_refl _) hfit (regPre_fits root)
     (fun q hq => by cases hq) 0x400000000 _ (slotFrame hf) st0.mem hm hpre
-    (fun _ _ q hq => by cases hq) (keyWords k) (Reg.cells ⟨next, key, id⟩) rfl rfl hslots
+    (fun _ _ q hq => by cases hq) (keyWords (addrKey (keyAddr ka))) (Reg.cells ⟨next, key, id⟩) rfl rfl hslots
     (cellFuel regSg (regPre root) [] 6 regProg) (Nat.le_refl _)
   have htake : (Reg.cells ⟨next, key, id⟩).take 6 ++ List.replicate (regSg.ncells - 6) 0 =
       Reg.cells ⟨next, key, id⟩ := rfl
-  rw [htake, regProg_run k ⟨next, key, id⟩] at hrun
+  rw [htake, regProg_run (addrKey (keyAddr ka)) ⟨next, key, id⟩] at hrun
   generalize hres : evalLcnfFun (cellFuel regSg (regPre root) [] 6 regProg)
     (cellFun regSg regLayout (regPre root) [] 6 regProg) [0x400000000] st0.mem = res at hrun
   have hshape : ∃ v m, res = .ok v m ∨ res = .abort v m := by
@@ -484,15 +483,15 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     simp only at hrun
     rw [hrun] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
-    rw [exec code t r0 (by rw [hmo, hin]) (fun e => absurd e hc0), if_neg hc0]
+    rw [exec code t r0 (by rw [hmo, hin]) (fun e => absurd e hc0), ite_eq_right hc0]
   have pass : ∀ s, s = true → keyAddr kr = root →
       preFail st0.mem 0x400000000 (regPre root) = regFail root s kr →
       preFail st0.mem 0x400000000 (regPre root) = none := by
     intro s hs hk e
-    rw [e, hs, regFail, if_pos rfl, if_pos hk]
+    rw [e, hs, regFail, ite_eq_left rfl, ite_eq_left hk]
   refine ⟨fun hs hk s hr => ?_, fun hs hk hr => ?_,
     fun hs => fails 3 (by decide) (by rw [hfail, hs]; rfl),
-    fun hs hk => fails 6 (by decide) (by rw [hfail, hs, regFail, if_pos rfl, if_neg hk])⟩
+    fun hs hk => fails 6 (by decide) (by rw [hfail, hs, regFail, ite_eq_left rfl, ite_eq_right hk])⟩
   · -- Signed, the root, and `register` accepts: both accounts written.
     rw [pass _ hs hk hfail] at hrun
     simp only [hr, Option.map, preFail] at hrun
@@ -504,7 +503,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     have c0 : regLayout.cellOff 0 = rootRecOff + 88 := rfl
     have cS : ∀ m, regLayout.cellOff (m + 1) = acctRecOff + 88 + 8 * m := fun m => by
       show (if m + 1 = 0 then rootRecOff + 88 else acctRecOff + 88 + 8 * (m + 1 - 1)) = _
-      rw [if_neg (by omega), Nat.add_sub_cancel]
+      rw [ite_eq_right (by omega), Nat.add_sub_cancel]
     have hcellw : ∀ j, j < 6 → readU64LE o'.mem.input.data (regLayout.cellOff j) =
         UInt64.ofBitVec (s.cells.getD j 0) := by
       intro j hj
@@ -512,14 +511,12 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
         (by show 4 + j < 4 + 6; omega)
       have e := hcl j _ hj ha
       rw [load_slot hf hm' (by show 4 + j < 4 + 6 + 1 + 1; omega) ha, slotRead,
-        ite_eq_left (by show 4 + j < 4 + 6; omega)] at e
+        ite_eq_left (by show 4 + j < 4 + 6; omega), Option.some.injEq] at e
       have io : inOff regSg regLayout (regSg.nargs + j) = regLayout.cellOff j := by
         unfold inOff
-        rw [ite_eq_right (by omega)]
-        congr 1
-        omega
-      rw [io] at e
-      exact Option.some.inj e
+        rw [ite_eq_right (by omega), show regSg.nargs + j - regSg.nargs = j by omega]
+      rw [← io]
+      exact e
     have notIn : ∀ j, ¬ (rootRecOff + 88 ≤ j ∧ j < rootRecOff + 88 + 8) →
         ¬ (acctRecOff + 88 ≤ j ∧ j < acctRecOff + 88 + 40) → ¬ InCells regSg regLayout j := by
       rintro j h₁ h₂ ⟨c', hc', l₁, l₂⟩
@@ -537,7 +534,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
         (by rw [wordBytes_size]; rfl) fun m hm1 => ?_
       obtain rfl : m = 0 := by omega
       rw [← cut.read64 (8 * 0) (by rw [ByteArray.size_extract]; omega)]
-      exact (hcellw 0 (by decide)).trans (wordBytes_read [s.next] 0 (by decide)).symm
+      exact (hcellw 0 (by decide)).trans (wordBytes_read [s.next] 0 Nat.zero_lt_one).symm
     have win₂ : recordData o'.mem.input.data acctRecOff pa.data.size =
         wordBytes (keyWords s.key ++ [s.id]) := by
       unfold recordData
@@ -610,7 +607,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
         · exact .inl ⟨rules.writable₁, rules.owner₁⟩
         · exact .inl ⟨rules.writable₂, rules.owner₂⟩)
     rw [← pre] at des
-    rw [exec 0 _ r0 sz (fun _ => des), if_pos rfl, count]
+    rw [exec 0 _ r0 sz (fun _ => des), ite_eq_left rfl, count]
     have wb : writeBack t instr o'.mem.input.data acct 3 =
         ((t.setAccount (instr.accounts.getD 0 default).indexInTxn aa).setAccount
           (instr.accounts.getD 1 default).indexInTxn { ra with data := wordBytes [s.next] }).setAccount
@@ -632,7 +629,7 @@ theorem register_bpfExecute (root : Addr) (invoke : Svm.Invoker) (env : Svm.Exec
     rw [e] at hmatch
     obtain ⟨-, r0, hmo⟩ := hmatch
     rw [← hmo] at hm'
-    rw [exec rejectCode t r0 hm'.inSize (fun e => absurd e (by decide)), if_neg (by decide)]
+    rw [exec rejectCode t r0 hm'.inSize (fun e => absurd e (by decide)), ite_eq_right (by decide)]
 
 #assert_std_axioms reg_input reg_checks register_bpfExecute
 
