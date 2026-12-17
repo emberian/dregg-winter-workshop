@@ -738,6 +738,56 @@ impl Model {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A step claim and the evidence against it.
+// ---------------------------------------------------------------------------------------------
+
+/// What a worker asserts about one step of this integer model without proving it: the fields a
+/// replay receipt of the step carries. States are named by [`State::digest`]. Who signed it, and
+/// how, is the caller's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepReceipt {
+    pub model: [u8; 32],
+    pub input: StepInput,
+    pub state_in: [u8; 32],
+    pub state_out: [u8; 32],
+    pub token: u32,
+}
+
+impl Model {
+    /// The receipt an honest worker issues for the step on `(input, state)`.
+    pub fn step_receipt(&self, input: &StepInput, state: &State) -> Result<StepReceipt, ClearError> {
+        let (next, token) = self.replay_step(input, state)?;
+        Ok(StepReceipt {
+            model: self.commitment,
+            input: *input,
+            state_in: state.digest(&self.step),
+            state_out: next.digest(&self.step),
+            token,
+        })
+    }
+
+    /// Whether a step proof contradicts `receipt`: `state_in` is the state the receipt names, the
+    /// proof shows that the step on the receipt's own input and that state gives
+    /// `(state_out, token)`, and the receipt says otherwise. `Ok(true)` is evidence that the
+    /// receipt is wrong that needs no recomputation of the model; `Ok(false)` means the proof
+    /// confirms the receipt. An error means the evidence itself does not check.
+    pub fn step_contradicts(
+        &self,
+        receipt: &StepReceipt,
+        state_in: &State,
+        state_out: &State,
+        token: u32,
+        proof: &[u8],
+    ) -> Result<bool, ClearError> {
+        if receipt.model != self.commitment || receipt.state_in != state_in.digest(&self.step) {
+            return Err(ClearError::Statement);
+        }
+        self.verify_step(&receipt.input, state_in, state_out, token, proof)?;
+        Ok(receipt.token != token || receipt.state_out != state_out.digest(&self.step))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Session certificates.
 // ---------------------------------------------------------------------------------------------
 
