@@ -20,8 +20,11 @@ The forms and the hypotheses tested here are those of:
 * `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
   `plainStmt`'s, a fork from Prague to BPO2, a legacy or EIP-1559 transaction with no access
   list, a sender without code, a target above the precompile range;
-* `SysStmt.sysStmt`, `SysStmt.requestStmt`, `SysStmt.depositStmt`, `SysStmt.balStmt` and
-  `BlockLog.withdrawalsStmt` for the operations that are not transactions.
+* `TxTreeStmt.delStmt` (a call to a target whose code is an EIP-7702 designator) and
+  `TxTreeStmt.noCodeStmt` (a call to a codeless target whose words are not left empty);
+* `SysStmt.sysStmt`, `SysStmt.requestStmt`, `SysStmt.depositStmt`, `SysStmt.buildStmt`,
+  `SysStmt.limitStmt` and `BlockLog.withdrawalsStmt` for the operations that are not
+  transactions.
 
 This is a classification of each operation by the shape a statement needs, computed on the
 replayed block; the statements themselves, and what their remaining hypotheses ask (a frame's
@@ -85,13 +88,13 @@ def classifyTx (s : TxShape) : String × List String :=
   if s.create then ("none", ["hto: creation"]) else
   if s.auth then ("none", ["hauth: authorization list"]) else
   if s.precompile then ("none", ["hpre: precompile target"]) else
-  if s.delegatedTarget then ("none", ["hdel: delegated target"]) else
+  if s.delegatedTarget then ("delStmt", []) else
   if s.code then ("rootStmt", []) else
+  if s.leftEmpty then ("none", ["noCodeStmt hTe: target left empty"]) else
   let plainFails :=
     (if s.sameST || s.coinbaseST then ["sender, target, coinbase not distinct"] else []) ++
-    (if s.blob then ["blob fee"] else []) ++
-    (if s.leftEmpty then ["target left empty"] else [])
-  if !plainFails.isEmpty then ("none", plainFails) else
+    (if s.blob then ["blob fee"] else [])
+  if !plainFails.isEmpty then ("noCodeStmt", plainFails.map ("not plainStmt: " ++ ·)) else
   let tmplFails :=
     (if !s.tmplFork then ["fork before Prague"] else []) ++
     (if s.accessList then ["access list"] else []) ++
@@ -103,17 +106,22 @@ def classifyTx (s : TxShape) : String × List String :=
 /-- The covering form of an operation that is not a transaction. -/
 def classifyOp (block : BlockContext) (st : State) : BodyOperation → String × List String
   | .systemCall a _ _ =>
-    if (st.getCode a).size == 0 then ("none", ["system contract without code"]) else ("none", ["system call"])
+    if decide (isValidDelegation (st.getCode a)) then ("none", ["hdel: delegated system contract"])
+    else if decide (block.rules.isPrecompile a) then ("none", ["hpre: precompile"]) else ("sysStmt", [])
   | .withdrawals ws _ =>
     let ok := (ws.foldl (fun (acc : State × Bool) w =>
       let b := (acc.1.get w.address).balance + w.amount * (10 ^ 9 : Nat).toU256
       (acc.1.addBalance w.address (w.amount * (10 ^ 9 : Nat).toU256), acc.2 && b != 0)) (st, true)).2
     if ok then ("withdrawalsStmt", []) else ("none", ["WdOk: a credit leaves a zero balance"])
-  | .depositRequests => ("none", ["deposit requests"])
-  | .requestCall _ _ _ => ("none", ["request call"])
+  | .depositRequests => ("depositStmt", [])
+  | .requestCall _ a _ =>
+    if (st.getCode a).size == 0 then ("none", ["hne: request contract without code"])
+    else if decide (isValidDelegation (st.getCode a)) then ("none", ["hdel: delegated request contract"])
+    else if decide (block.rules.isPrecompile a) then ("none", ["hpre: precompile"]) else ("requestStmt", [])
   | .rewards .. => ("none", ["proof-of-work rewards"])
-  | .buildAccessList => ("none", ["access-list build"])
-  | .checkAccessListLimit => ("none", ["access-list limit"])
+  | .buildAccessList => ("buildStmt", [])
+  | .checkAccessListLimit =>
+    if block.rules.blockAccessListRules.isNone then ("limitStmt", []) else ("limitStmt", ["pre: the item limit"])
   | .transaction tx _ => classifyTx (shape block st tx)
 
 def opName : BodyOperation → String
@@ -155,7 +163,7 @@ def run (dir : System.FilePath) : IO UInt32 := do
     match op with
     | .transaction tx i =>
       let s := shape block p.state tx
-      if form == "rootStmt" || form == "plainStmt" || form == "tmplStmt" then
+      if form != "none" then
         for n in notes s do
           let k := form ++ " with " ++ n
           noteT := noteT.insert k ((noteT.getD k 0) + 1)
