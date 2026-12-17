@@ -32,27 +32,10 @@ to the protocol:
   `mle w v.tail * mle z v`, the product `closeAt` compares. So `wirePacket`
   is a strategy the wiring check accepts, not a model chosen for the proof.
 
-**What the instance still needs** (the next steps, in order):
-1. `H`, the opening measurement: the readings the opening sends of the table
-   at fixed coins. At the screen's split they are the ring-switch tensor and
-   bit rows, each out-of-domain answer and each row opened before the low
-   fold (`p3_native_hiding::high`), each a product of a high factor and the
-   low fold equality: `H z = (row ⊗ eq(low coins)) · z` per row. Defined as a
-   list of such readings it is additive by the same argument as `wire_add`.
-2. `embed`: spare logical words and mask fields into the table, the identity
-   on the coordinates the certificate moves.
-3. The certificate in the screen's own shape. The Rust screen proves rank
-   facts through kernel vectors `D` (one per vector, 512 high positions) and
-   low corrections `E` (per block, the free lanes after the first fold
-   group): a generator column is `D ⊗ E`, and `H (D ⊗ E) = 0` holds when
-   `row · D = 0` for every high row and the first fold kills `E`. A checker
-   over that compact form (`D`, the free lanes, and the solved coefficients)
-   evaluates `W` on `D ⊗ unit` columns by `wire_add` and is linear in size,
-   unlike `RankColumns.check` over all 2^23 table bits.
-4. The theorem that the compact checker's acceptance gives
-   `RankColumns.check` (and so `Maps`) at that tape, and a compiled checker
-   the Rust screen calls with its certificate. Then `s03_tape` has an
-   instance at every tape the screen accepts.
+The other two maps and the instance are in P3HidingOpening.lean (`openingH`,
+`embed`, `s03_hiding`); the certificate the instance needs, its checker and
+the theorem that acceptance gives `RankColumns.check` are in
+P3HidingCert.lean (`check_of_accepts`, `s03_hiding_accepted`).
 -/
 namespace Dreggference.Evm.P3HidingMaps
 set_option autoImplicit false

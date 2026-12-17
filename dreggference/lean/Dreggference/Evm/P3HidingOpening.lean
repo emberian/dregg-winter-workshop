@@ -44,30 +44,13 @@ the first share only at words `free` marks: for S03 the spare logical words
 `s03Free`, which no gate reads and which are not gate masks (`sat_spare`:
 the gates do not see them). Every other coin is unused.
 
-**What remains for an instance at every tape the screen accepts** (the
-certificate; the Rust screen `p3_native_hiding::rank` computes it):
-1. *Generators* `D ⊗ E ⊗ X^q`: a kernel vector `D` of the high rows on the 512
-   positions (equal on both shares of an occupied block, any value on a free
-   block), a low vector `E` on one 16-lane group whose first four lanes are
-   zero and whose first fold `Σ eq(low[0:4])[l] E[l]` vanishes, and a bit `q`.
-   Its table is `quiet` for both readings: the row readings vanish because
-   `r · D = 0`, the fold readings because the first fold of `E` does
-   (`eq(low)` is `eq(low[0:4]) ⊗ eq(low[4:8])` and `E` lies in one group).
-2. *Wire solutions*: binary coefficients over the 9,216 generators whose
-   `W` images are the unit vectors of the 8,256 wire bits. `W` of a generator
-   is read through `wire_add` from `W` of `D ⊗ unit-lane` columns, which is
-   what `p3_native_hiding::make_rows` and `WordResponses` compute.
-3. *Repairs* for `covers`: per high position, a combination of the 320
-   restricted high directions with the same row readings (the screen's
-   high-rank equality), and per block a combination of free lanes with the
-   same low fold (the screen's low-rank check); their tensor product repairs
-   a unit bit, because the two corrections act on different axes.
-4. Feeding the Rust certificate in: the checker is a compiled Lean function
-   over `D`, the lane corrections, the solved coefficients and the two right
-   inverses; the Rust screen exports those arrays (a few hundred kilobytes)
-   and calls the compiled checker, so the release depends on the Lean check,
-   not the Rust elimination. The theorem to prove is that the compact
-   checker's acceptance gives `RankColumns.check embed (openingH ..) (s03W ..)`.
+**The certificate** `s03_hiding` still assumes is stated in the screen's
+tensor form in P3HidingCert.lean: generators `D ⊗ E · X^q`, a high vector per
+high position and a lane vector per block for the repairs, and solve bits
+for the wire. `check_of_accepts` proves that its checker's acceptance gives
+`RankColumns.check` for these maps, and `s03_hiding_accepted` is the hiding
+theorem under that acceptance alone. Its module doc lists what running the
+checker per packet still needs.
 -/
 namespace Dreggference.Evm.P3HidingOpening
 set_option autoImplicit false
