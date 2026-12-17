@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Finality.Bank
-import Dreggference.Finality.Mainnet
+import Dreggference.Finality.LightJson
+import PanZk.Passkey.Sha256
 
 /-!
 Ordinary Agave bank replay. Only the raw 2048-byte BLAKE3 XOF comes
@@ -134,7 +135,7 @@ private def xof (binary : System.FilePath) (image : Image) : IO Raw := do
 private def hex (j : Json) (name : String) (n : Nat) : IO Bytes := do
   let s ← IO.ofExcept (j.getObjValAs? String name)
   unless s.length == 2*n do throw (IO.userError s!"bad {name} length")
-  IO.ofExcept (Mainnet.hexPairs s.toList)
+  IO.ofExcept (LightJson.hexPairs s.toList)
 
 /-- t.bank and t.last must be authenticated before trusting the result.
 The two ordered maps below bind all XOF calls to the same pre/postimages
