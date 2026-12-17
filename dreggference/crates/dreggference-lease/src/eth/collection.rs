@@ -666,7 +666,7 @@ pub fn export_claim(dir: &Path, dest: &Path) -> Result<Word> {
         &serde_json::to_vec(&json!({"hash":row.hash}))?,
     )?;
     let parent = dest.parent().context("missing handoff directory")?;
-    let stage = tempfile::tempdir_in(parent)?;
+    let stage = private_stage(parent)?;
     row.publish(stage.path())?;
     atomic_write(&stage.path().join("earned"), &voucher)?;
     fs::rename(stage.path(), dest)?;

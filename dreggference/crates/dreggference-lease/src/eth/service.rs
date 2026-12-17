@@ -41,6 +41,7 @@ pub(super) fn endpoint(chain: u64, raw: &str) -> Result<()> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Early {
+    channel: Word,
     tx: Word,
     height: u64,
     block: Word,
@@ -60,7 +61,12 @@ impl Early {
     ) -> Result<Option<Lease>> {
         ensure!(height >= self.height as u128, "safe head behind funding");
         ensure!(safe == latest, "safe and latest disagree");
-        Ok(safe.filter(|l| l.ticks == 4 && l.payer == self.payer && l.expiry == self.expiry))
+        Ok(safe.filter(|l| {
+            l.ticks == 4
+                && l.payer == self.payer
+                && l.expiry == self.expiry
+                && keccak(&[l.scope, l.root].concat()) == self.channel
+        }))
     }
 }
 
@@ -204,6 +210,7 @@ impl Bank {
             );
         }
         Ok(Early {
+            channel: *channel,
             tx: *hash,
             height,
             block,
@@ -217,6 +224,10 @@ impl Bank {
     /// the opening, or missing data with a reusable payer nonce are pending.
     pub(super) fn confirm_early(&self, dir: &Path, channel: &Word) -> Result<Option<Lease>> {
         let info: Early = serde_json::from_slice(&read(&dir.join("early.json"), 2048)?)?;
+        ensure!(
+            info.channel == *channel,
+            "provisional lease belongs to another channel"
+        );
         let head = self.rpc("eth_getBlockByNumber", json!([self.safe(), false]))?;
         let safe = self.lease_at(channel, self.safe())?;
         let absent = safe.is_none();
@@ -346,8 +357,7 @@ pub fn stage_service(
         "duplicate admission"
     );
     let stage = staging.join(hex::encode(channel));
-    fs::create_dir(&stage)?;
-    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))?;
+    fs::DirBuilder::new().mode(0o700).create(&stage)?;
     if let Some(early) = provisional {
         atomic_write(&stage.join("early.json"), &serde_json::to_vec(&early)?)?;
     }
@@ -454,6 +464,14 @@ mod tests {
         };
         assert_eq!(
             prior.reconciled(u128::MAX, Some(replacement.clone()), Some(replacement))?,
+            None
+        );
+        let other = Lease {
+            root: [11; 32],
+            ..lease.clone()
+        };
+        assert_eq!(
+            prior.reconciled(u128::MAX, Some(other.clone()), Some(other))?,
             None
         );
         assert_eq!(
