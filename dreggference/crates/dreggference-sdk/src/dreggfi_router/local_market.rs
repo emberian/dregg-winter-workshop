@@ -108,6 +108,12 @@ fn publish(dir: &File, path: &Path, bytes: &[u8], replace: bool) -> Result<(), S
     result
 }
 
+#[cfg(test)]
+thread_local! {
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MARKER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct LocalMarket {
     root: PathBuf,
     directory: File,
@@ -133,8 +139,15 @@ pub fn payout_effect(
     spent.sort_unstable();
     let memo = pool5_joinsplit_memo_hash(&deliveries.iter().map(Vec::as_slice).collect::<Vec<_>>());
     sha256(&[
-        b"DREGGFI/PAYOUT-EFFECT/v1", &base, &root, &channel, &spent[0], &spent[1],
-        &asset, &due.to_le_bytes(), &memo,
+        b"DREGGFI/PAYOUT-EFFECT/v1",
+        &base,
+        &root,
+        &channel,
+        &spent[0],
+        &spent[1],
+        &asset,
+        &due.to_le_bytes(),
+        &memo,
     ])
 }
 
@@ -171,13 +184,27 @@ impl ChainShieldedPool {
         {
             return Err(invalid());
         }
-        let mut new = self.spent_nullifiers.difference(&before.spent_nullifiers)
-            .copied().filter(|nf| *nf != channel);
-        let spent = [new.next().ok_or_else(invalid)?, new.next().ok_or_else(invalid)?];
+        let mut new = self
+            .spent_nullifiers
+            .difference(&before.spent_nullifiers)
+            .copied()
+            .filter(|nf| *nf != channel);
+        let spent = [
+            new.next().ok_or_else(invalid)?,
+            new.next().ok_or_else(invalid)?,
+        ];
         if new.next().is_some() {
             return Err(invalid());
         }
-        Ok(payout_effect(base, self.current_root(), channel, spent, asset, due, added))
+        Ok(payout_effect(
+            base,
+            self.current_root(),
+            channel,
+            spent,
+            asset,
+            due,
+            added,
+        ))
     }
 }
 
@@ -258,6 +285,8 @@ impl LocalMarket {
 
     fn read_snapshot(&self, pin: Pin) -> Result<ChainShieldedPool, String> {
         let bytes = read(&snapshot_path(&self.root, pin), MAX_LEDGER_BYTES)?;
+        #[cfg(test)]
+        FULL_READS.with(|n| n.set(n.get() + 1));
         ChainShieldedPool::reopen_ledger(&bytes, pin)
     }
 
@@ -274,16 +303,25 @@ impl LocalMarket {
         if self.uncertain {
             return Err("reopen market after uncertain publication".into());
         }
-        if !self.pool().is_some_and(|p| p.is_nullifier_spent(&nf)) {
+        if nf == [0; 32] {
+            return Err("invalid nullifier query".into());
+        }
+        let Some(head) = self.pool() else {
+            return Ok(None);
+        };
+        if !head.is_nullifier_spent(&nf) {
             return Ok(None);
         }
         let (mut left, mut right) = (0, self.history.len() - 1);
         while left < right {
             let mid = left + (right - left) / 2;
-            if self
-                .read_snapshot(self.history[mid])?
-                .is_nullifier_spent(&nf)
-            {
+            // Use only pins from the locked history. Authenticate the entire
+            // file, but never rebuild the D12 tree to answer a marker query.
+            let pin = self.history[mid];
+            let bytes = read(&snapshot_path(&self.root, pin), MAX_LEDGER_BYTES)?;
+            #[cfg(test)]
+            MARKER_READS.with(|n| n.set(n.get() + 1));
+            if head.committed_spend(&bytes, pin, nf)? {
                 right = mid;
             } else {
                 left = mid + 1;
@@ -475,6 +513,43 @@ mod tests {
         assert_eq!(next.snapshot(prior).unwrap().vault_balance(&[4; 32]), 10);
         fs::write(file, b"bad").unwrap();
         assert!(next.snapshot(spent).is_err());
+    }
+
+    #[test]
+    fn late_spend_lookup_authenticates_midpoints_without_rebuilding_trees() {
+        let d = TestDir::new();
+        let mut host = d.open();
+        let mut pool = funded();
+        let mut pins = vec![host.commit(pool.clone()).unwrap()];
+        for n in 1..=209u8 {
+            pool.apply_verified_outputs(
+                pool.pool_scope(),
+                pool.current_root(),
+                [[n; 32]],
+                [4; 32],
+                0,
+                [[n; 32]],
+            )
+            .unwrap();
+            pins.push(host.commit(pool.clone()).unwrap());
+        }
+        drop(host);
+        let host = d.open();
+        let prior = FULL_READS.with(|n| n.get());
+        for n in [1, 2, 33, 104, 105, 106, 209] {
+            MARKER_READS.with(|n| n.set(0));
+            assert_eq!(host.first_spend([n; 32]).unwrap(), Some(pins[n as usize]));
+            assert!((1..=8).contains(&MARKER_READS.with(|n| n.get())));
+        }
+        assert_eq!(host.first_spend([210; 32]).unwrap(), None);
+        assert!(host.first_spend([0; 32]).is_err());
+        assert_eq!(FULL_READS.with(|n| n.get()), prior);
+        // A genuine, correctly framed neighbouring snapshot is still wrong
+        // at the first midpoint. A corrupt file cannot mean "not spent".
+        let file = snapshot_path(&d.0, pins[104]);
+        fs::write(file, fs::read(snapshot_path(&d.0, pins[103])).unwrap()).unwrap();
+        assert!(host.first_spend([105; 32]).is_err());
+        assert!(host.snapshot(pins[104]).is_err());
     }
 
     #[test]
