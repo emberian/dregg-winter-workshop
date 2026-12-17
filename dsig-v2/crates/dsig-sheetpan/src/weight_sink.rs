@@ -6,6 +6,7 @@ use dsig_binfield::{
 };
 use dsig_field::par;
 use dsig_slab::hidden::Tx;
+use dsig_slab::quad::SparseWeights;
 
 /// An accumulator for public linear weights. Implementations can specialize
 /// already bound variables instead of materializing the entire bit cube.
@@ -278,20 +279,21 @@ impl WeightSink for Cross<'_> {
         }
     }
 }
-/// Project directly into a caller-owned slice, one coefficient per word.
-/// A view multiplier can be absorbed into the 64 low weights once.
+/// Project onto the word table bound at the low six variables, one coefficient per word, kept
+/// sparse ([`SparseWeights`]): word products and single bits as points, grids and equality tables
+/// as streams. A view multiplier can be absorbed into the 64 low weights once.
 pub(crate) struct Bound<'a> {
     low: &'a [BinExt],
     scale: BinExt,
     eq: Vec<BinExt>,
-    weights: &'a mut [BinExt],
+    weights: &'a mut SparseWeights,
 }
 impl<'a> Bound<'a> {
-    pub fn new(low: &'a [BinExt], weights: &'a mut [BinExt]) -> Self {
+    pub fn new(low: &'a [BinExt], weights: &'a mut SparseWeights) -> Self {
         Self::scaled(low, weights, BinExt::ONE)
     }
 
-    pub fn scaled(low: &'a [BinExt], weights: &'a mut [BinExt], scale: BinExt) -> Self {
+    pub fn scaled(low: &'a [BinExt], weights: &'a mut SparseWeights, scale: BinExt) -> Self {
         assert_eq!(low.len(), 6);
         let mut eq = eq_table(low);
         if scale != BinExt::ONE {
@@ -313,7 +315,7 @@ impl WeightSink for Bound<'_> {
     }
     fn add(&mut self, i: usize, v: BinExt) {
         if v != BinExt::ZERO {
-            self.weights[i / 64] ^= self.eq[i % 64] * v;
+            self.weights.point(i / 64, self.eq[i % 64] * v);
         }
     }
     fn add_word_product(
@@ -331,46 +333,51 @@ impl WeightSink for Bound<'_> {
         emit(&mut |addresses, value| {
             let contribution = scale * value;
             for &word in addresses {
-                self.weights[word] ^= contribution;
+                self.weights.point(word, contribution);
             }
         });
     }
-    /// One product per word of the grid, the rows split across the pool (their words are
-    /// disjoint).
+    /// One stream when `stride` is a power of two: the rows as its block scales, the word
+    /// weights (at their positions `q`) as its low table of `stride` entries; points otherwise.
     fn add_word_grid(&mut self, bits: &[BinExt; 64], base: usize, stride: usize, rows: &[BinExt], words: &[(usize, BinExt)]) {
-        if rows.is_empty() {
+        let end = (base + stride * rows.len()).min(self.weights.len());
+        if end <= base {
             return;
         }
         let scale = self.eq.iter().zip(bits).fold(BinExt::ZERO, |z, (&a, &b)| z ^ a * b);
-        let scaled: Vec<(usize, BinExt)> = words.iter().map(|&(q, c)| (q, scale * c)).collect();
-        let end = (base + stride * rows.len()).min(self.weights.len());
-        par::for_each_aligned_chunk_mut(&mut self.weights[base..end], stride, 1 << 10, |off, part| {
-            for (i, slot) in part.chunks_mut(stride).enumerate() {
-                let w = rows[off / stride + i];
-                if w != BinExt::ZERO {
-                    for &(q, c) in &scaled {
-                        if q < slot.len() {
-                            slot[q] ^= w * c;
-                        }
-                    }
+        let mut lo = vec![BinExt::ZERO; stride];
+        for &(q, c) in words {
+            if q < stride {
+                lo[q] ^= scale * c;
+            }
+        }
+        if stride.is_power_of_two() {
+            self.weights.stream(base, end - base, &lo, rows.iter().copied());
+            return;
+        }
+        for (r, &w) in rows.iter().enumerate() {
+            for (q, &c) in lo.iter().enumerate() {
+                let at = base + stride * r + q;
+                if at < end {
+                    self.weights.point(at, w * c);
                 }
             }
-        });
+        }
     }
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
         assert_eq!(self.len(), 1 << z.len());
-        crate::unified::add_prior_claim(
-            self.weights,
-            &z[6..],
-            self.scale * scale * eq_eval(self.low, &z[..6]),
-        );
+        if let Some((start, low, high)) =
+            crate::unified::prior_claim_stream(&z[6..], self.scale * scale * eq_eval(self.low, &z[..6]))
+        {
+            self.weights.stream(start, low.len() * high.len(), &low, high);
+        }
     }
 }
 
 /// The remaining inner rounds after [`Cross::rounds`], sent through `tx`; the messages as sent,
 /// the point and the table's value there.
 pub(crate) fn finish(
-    w: Vec<BinExt>,
+    w: SparseWeights,
     words: &[u64],
     label: &[u8],
     tx: &mut Tx<'_>,
@@ -378,7 +385,7 @@ pub(crate) fn finish(
     mut point: Vec<BinExt>,
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let eq6: [BinExt; 64] = eq_table(&point).try_into().unwrap();
-    let value = dsig_slab::quad::prove_c02_rounds_on_words(w, words, &eq6, label, tx, &mut rounds, &mut point);
+    let value = dsig_slab::quad::prove_c02_rounds_on_weights(w, words, &eq6, label, tx, &mut rounds, &mut point);
     (rounds, point, value)
 }
 
@@ -440,14 +447,14 @@ mod tests {
             vec![BinExt::ONE; 6],
         ] {
             for scale in [tx.challenge_ext(), BinExt::ZERO, BinExt::ONE] {
-                let mut expected = [BinExt::ZERO; 8];
-                let mut actual = expected;
+                let mut expected = SparseWeights::new(8);
+                let mut actual = SparseWeights::new(8);
                 let mut bound = Bound::scaled(&point, &mut expected, scale);
                 for (i, &v) in dense.iter().enumerate() {
                     bound.add(i, v);
                 }
                 Bound::scaled(&point, &mut actual, scale).add_word_product(&bits, emit);
-                assert_eq!(actual, expected);
+                assert_eq!(actual.dense(), expected.dense());
             }
         }
     }
@@ -490,11 +497,11 @@ mod tests {
             assert_eq!(cross.entries, cross_grid.entries, "projected, base {base} stride {stride} rows {n_rows}");
             for point in [tx.challenge_exts(6), vec![BinExt::ZERO; 6], vec![BinExt::ONE; 6]] {
                 let scale = tx.challenge_ext();
-                let mut expected = vec![BinExt::ZERO; words.len()];
-                let mut actual = expected.clone();
+                let mut expected = SparseWeights::new(words.len());
+                let mut actual = SparseWeights::new(words.len());
                 Bound::scaled(&point, &mut expected, scale).add_word_product(&bits, emit);
                 Bound::scaled(&point, &mut actual, scale).add_word_grid(&bits, base, stride, &rows, &grid);
-                assert_eq!(actual, expected, "bound, base {base} stride {stride} rows {n_rows}");
+                assert_eq!(actual.dense(), expected.dense(), "bound, base {base} stride {stride} rows {n_rows}");
             }
         }
     }
@@ -532,7 +539,7 @@ mod tests {
             let mut b = a.clone();
             let expected = crate::structured::prove_quad_bits(dense, &words, b"inner", &mut a);
             let (rounds, point) = cross.rounds(b"inner", &mut Tx::plain(&mut b));
-            let mut weights = vec![BinExt::ZERO; words.len()];
+            let mut weights = SparseWeights::new(words.len());
             let mut bound = Bound::new(&point, &mut weights);
             for i in 0..1 << vars {
                 if i % 3 == 0 {

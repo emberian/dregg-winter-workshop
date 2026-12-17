@@ -602,8 +602,25 @@ impl<'a> UnifiedStepCo<'a> {
 /// unrestricted point needs only O(sqrt(N)) scratch, with no divisions.
 pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinExt) {
     debug_assert_eq!(weights.len(), 1usize << z.len());
-    if scale == BinExt::ZERO {
+    let Some((start, low, high)) = prior_claim_stream(z, scale) else {
         return;
+    };
+    let block = low.len();
+    let segment = &mut weights[start..start + block * high.len()];
+    par::for_each_aligned_chunk_mut(segment, block, (1usize << 13).div_ceil(block), |off, chunk| {
+        for (dst, &factor) in chunk.chunks_exact_mut(block).zip(&high[off / block..]) {
+            if factor != BinExt::ZERO {
+                mul_add_slice(factor, &low, dst);
+            }
+        }
+    });
+}
+
+/// [`add_prior_claim`] as a stream: `scale * eq(z, x)` is `high[j] * low[i]` at
+/// `start + j |low| + i` over its segment, `high` already scaled; `None` when `scale` is zero.
+pub(crate) fn prior_claim_stream(z: &[BinExt], scale: BinExt) -> Option<(usize, Vec<BinExt>, Vec<BinExt>)> {
+    if scale == BinExt::ZERO {
+        return None;
     }
     let mut vars = z.len();
     let mut start = 0;
@@ -616,18 +633,9 @@ pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinEx
         }
         vars -= 1;
     }
-    let segment = &mut weights[start..start + (1 << vars)];
     let (lo, hi) = z[..vars].split_at(vars.div_ceil(2));
-    let low = eq_table(lo);
-    let high = eq_table(hi);
-    let block = low.len();
-    par::for_each_aligned_chunk_mut(segment, block, (1usize << 13).div_ceil(block), |off, chunk| {
-        for (dst, &factor) in chunk.chunks_exact_mut(block).zip(&high[off / block..]) {
-            if factor != BinExt::ZERO {
-                mul_add_slice(scale * factor, &low, dst);
-            }
-        }
-    });
+    let high = eq_table(hi).into_iter().map(|f| scale * f).collect();
+    Some((start, eq_table(lo), high))
 }
 
 /// Singleton link ranges address a fixed word directly. Splitting the
@@ -968,8 +976,9 @@ impl<'a> UnifiedStepCo<'a> {
         }, &mut cross);
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
         phase.lap("uni/weights projected, six rounds");
-        // One weight per word of the table (80 MiB at 2^27 bits), zeroed and first touched by the pool.
-        let mut weights = par::fill_vec(table.words.len(), BinExt::ZERO, 1 << 14, |_, _| {});
+        // One weight per word of the table (80 MiB at 2^27 bits), mostly zero: kept as the streams
+        // and points added, and written whole only where the rounds run (VRAM or an arena buffer).
+        let mut weights = dsig_slab::quad::SparseWeights::new(table.words.len());
         let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
         let mut drawn = draws.iter().copied();
         self.add_weights(table.layout, &sent, &mut |n| drawn.by_ref().take(n).collect(), &mut bound);

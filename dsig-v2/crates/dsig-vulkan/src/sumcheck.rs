@@ -249,8 +249,10 @@ impl Device {
     }
 }
 
-/// The claim batch's word weights `K'` as streams (`dsig_slab::claim_batch`): stream `t` covers
-/// `[base_t, base_t + count_t)` and adds `s_t[j] lo_t[i]` at `base_t + (j << step_log_t) + i`.
+/// A table sum-check's weights `w` as streams and points (`dsig_slab::quad::SparseWeights`: the
+/// claim batch's `K'`, `UnifiedStepCo`'s table weights): stream `t` covers
+/// `[base_t, base_t + count_t)` and adds `s_t[j] lo_t[i]` at `base_t + (j << step_log_t) + i`;
+/// point `k` adds `point_values[k]` at `points[k]` (repeated indices add up).
 /// `desc` holds six words a stream (`base, count, step_log, lo_at, s_at, 0`; the last two index
 /// `tables`); `routes` holds `blocks + 1` offsets, then for each block of `2^block_log` entries
 /// the ids of the streams that meet it. Blocks hold at least 32 entries.
@@ -260,10 +262,12 @@ pub struct WeightStreams {
     pub tables: Vec<BinExt>,
     pub block_log: u32,
     pub blocks: u32,
+    pub points: Vec<u32>,
+    pub point_values: Vec<BinExt>,
 }
 
 impl WeightStreams {
-    /// `K'` on the host, `n` entries.
+    /// `w` on the host, `n` entries.
     pub fn to_vec(&self, n: usize) -> Vec<BinExt> {
         let mut w = vec![BinExt::ZERO; n];
         for d in self.desc.chunks_exact(6) {
@@ -271,6 +275,9 @@ impl WeightStreams {
             for rel in 0..count {
                 w[base + rel] += self.tables[s_at + (rel >> step_log)] * self.tables[lo_at + (rel & ((1 << step_log) - 1))];
             }
+        }
+        for (&i, &v) in self.points.iter().zip(&self.point_values) {
+            w[i as usize] += v;
         }
         w
     }
@@ -378,9 +385,9 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         Self::start_inner(dev, WSource::Table(w), MSource::Words(words, eq6), tail_threshold, true)
     }
 
-    /// Start a `[c0, 0, c2]` session whose `w` is built on the device from `streams` (the claim
-    /// batch's weights, [`WeightStreams`]) and whose `m` is `words` at `eq6`: only the streams'
-    /// tables and the words cross the bus.
+    /// Start a `[c0, 0, c2]` session whose `w` is built on the device from `streams` (streams and
+    /// points, [`WeightStreams`]) and whose `m` is `words` at `eq6`: only the streams' tables, the
+    /// points and the words cross the bus.
     pub fn start_c02_streams_with_threshold(
         dev: D,
         streams: &WeightStreams,
@@ -437,9 +444,14 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
             scratch.push(dev.buffer(64 * BIN_EXT_BYTES as u64)?);
         }
         if let WSource::Streams(st) = w {
+            assert_eq!(st.points.len(), st.point_values.len());
             scratch.push(dev.buffer((st.desc.len().max(1) * 4) as u64)?);
             scratch.push(dev.buffer((st.routes.len().max(1) * 4) as u64)?);
             scratch.push(dev.buffer((st.tables.len().max(1) * BIN_EXT_BYTES) as u64)?);
+            if !st.points.is_empty() {
+                scratch.push(dev.buffer((st.points.len() * 4) as u64)?);
+                scratch.push(dev.buffer((st.point_values.len() * BIN_EXT_BYTES) as u64)?);
+            }
         }
         let mut steps = Vec::new();
         match m {
@@ -456,6 +468,10 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 steps.push(Step::Upload(&scratch[st_at], u32s_as_bytes(&st.desc)));
                 steps.push(Step::Upload(&scratch[st_at + 1], u32s_as_bytes(&st.routes)));
                 steps.push(Step::Upload(&scratch[st_at + 2], binexts_as_bytes(&st.tables)));
+                if !st.points.is_empty() {
+                    steps.push(Step::Upload(&scratch[st_at + 3], u32s_as_bytes(&st.points)));
+                    steps.push(Step::Upload(&scratch[st_at + 4], binexts_as_bytes(&st.point_values)));
+                }
             }
         }
         let timed = !scratch.is_empty();
@@ -475,6 +491,17 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
                 push,
                 groups,
             ));
+            if !st.points.is_empty() {
+                // Mode 1: XOR every point into `w`, one 32-bit limb an invocation.
+                let limbs = to_u32(st.points.len() * 10, "point limbs")?;
+                let groups = (limbs as usize).div_ceil(128).min(4096) as u32;
+                steps.push(Step::Dispatch(
+                    Kernel::SlabClaimWeights,
+                    vec![&scratch[st_at + 3], &scratch[st_at + 1], &scratch[st_at + 4], &w_cur],
+                    [limbs, 0, 0, 1],
+                    groups,
+                ));
+            }
         }
         if timed {
             steps.push(Step::TimerStop);
