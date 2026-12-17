@@ -136,7 +136,8 @@ emitter writes, that the absorbed words are the arena's words `0, 1, 2, ..` in
 order, that the cursor's calls are the plan's call lanes, that the arena
 copy of every drawn word before the queries is where `coinPos` (the
 challenge positions the field half reads, `fdShape`) puts it, and that every
-query's word is a query word of its block at its arena query word. -/
+query's word is a query word of its block at its arena query word, and that the grinding word is
+word `0` of a block whose grinding check the chain makes. -/
 
 /-- A transcript event over the arena: absorb the word at an offset (`none`: a zero word), or draw. -/
 inductive OEv where
@@ -226,7 +227,9 @@ def coinsChecked (r : Row) (p : TxPlan) : Bool :=
       let d := cr.1.getD (coinWords r + i) 0
       let qs := (blockWords p.chals (d / 17)).2
       qs.contains (d % 17, i) && qBaseOf p.arena qs + d % 17 == p.arena.qW + i) &&
-    decide (p.bits < 64) && decide (p.powBits < 64) && p.bits == Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0
+    decide (p.bits < 64) && decide (p.powBits < 64) && p.bits == Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0 &&
+    (let dp := cr.1.getD (coinWords r - 1) 0
+     dp % 17 == 0 && (blockWords p.chals (dp / 17)).1 == some 0)
 
 /-- **What the emitter decides of the opening's proof shape**: one claim's lanes, as many
 sum-check messages as the row's word variables, an inner root per stage but the last, a fold

@@ -925,7 +925,7 @@ theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : K
   have hbb : Dsig.Spine.BinPcsVerify.bindBound (resumed ks) = resumed ks := rfl
   rw [hbb]
   simp only [coinsChecked, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hco
-  obtain ⟨⟨⟨⟨⟨⟨⟨habs, hcl⟩, hpos⟩, hlen⟩, hq⟩, hb64⟩, -⟩, hbits⟩ := hco
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨habs, hcl⟩, hpos⟩, hlen⟩, hq⟩, hb64⟩, -⟩, hbits⟩, -⟩ := hco
   obtain ⟨n, hn⟩ : ∃ n, (absOffs (coinsO r (openingPlan r).offsets)).length = n := ⟨_, rfl⟩
   rw [hn] at habs
   have hA : ∀ k (h : k < (absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst (heapStream heap 0#64)))).length),
@@ -1004,5 +1004,78 @@ theorem obligations_shape (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64
   simp [Dsig.Spine.BinPcsVerify.shapeBad, arenaProof, h1, h2, h3, h4, hst]
 
 #assert_std_axioms obligations_shape
+
+/-! ## The grinding word -/
+
+open PanZk.WitnessedCall.Text (ksOf lanesOf_ksOf)
+
+/-- Every word the opening's cursor draws is drawn by its calls: its offset is below `17` times
+their drawn-from blocks. -/
+theorem draw_bound (r : Row) (hco : coinsChecked r (openingPlan r) = true) :
+    ∀ k < coinWords r + r.queries,
+      (oCursor (coinsO r (openingPlan r).offsets) {}).1.getD k 0 < 17 * drawn (laneCalls (openingPlan r).lanes) := by
+  simp only [coinsChecked, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hco
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨habs, hcl⟩, -⟩, hlen⟩, -⟩, -⟩, -⟩, -⟩, -⟩ := hco
+  obtain ⟨n, hn⟩ : ∃ n, (absOffs (coinsO r (openingPlan r).offsets)).length = n := ⟨_, rfl⟩
+  rw [hn] at habs
+  let W : Nat → BitVec 64 := fun _ => 0#64
+  have hA : ∀ k (h : k < (absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst W))).length),
+      W k = (absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst W)))[k] := by
+    intro k h
+    have e : absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst W)) = (List.range n).map W := by
+      rw [absorbs_inst, habs, List.map_map]; rfl
+    simp only [e, List.getElem_map, List.getElem_range]
+  have hsim : Sim (resumed (ksOf [])).d ⟨[], [], false, 0⟩ :=
+    ⟨fun j hj => lanesOf_ksOf [] j hj, rfl, by simp [resumed], rfl, rfl, fun h => absurd h (by simp [resumed])⟩
+  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA (resumed (ksOf [])) [] hsim
+  obtain ⟨hdo, hca⟩ := cursorRun_inst W (coinsO r (openingPlan r).offsets) {}
+  rw [hdo, hca, hcl] at hDk
+  rw [hdo] at hDlen
+  intro k hk
+  exact (hDk k (by omega)).2
+
+/-- **The grinding word the arena holds is clear under the grinding mask.** For a row whose plan
+the emitter checks, if the opening's transcript chain meets `TxCalls` over the real sponge from
+any state, the grinding coin `coinsAt` reads is `0` modulo `2 ^ powBits`. -/
+theorem powWord_clear (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (st : List (BitVec 64))
+    (hplan : planChecked (openingPlan r) = true) (hco : coinsChecked r (openingPlan r) = true)
+    (hcalls : PanZk.Zkvm.SemVmTranscript.TxCalls (realSponge 12 0x1F) heap (openingPlan r).stream (openingPlan r).arena
+      (openingPlan r).chals
+      (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
+      (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
+      (openingPlan r).lanes st) :
+    (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0 := by
+  have hbound := draw_bound r hco
+  simp only [coinsChecked, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hco
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨-, -⟩, hpos⟩, hlen⟩, -⟩, -⟩, hp64⟩, -⟩, hpw0, hpw1⟩ := hco
+  obtain ⟨hC, -, -, -, -⟩ := planChecked_facts _ hplan
+  obtain ⟨R1, -, R3, -⟩ := TransparentOpeningSound.txCalls_real 12 0x1F heap _ _ _ _ _ _ st 0 0 hcalls hC
+  generalize (oCursor (coinsO r (openingPlan r).offsets) {}).1 = ds at hbound hpos hlen hpw0 hpw1
+  have hk : coinWords r - 1 < coinWords r := by unfold coinWords; omega
+  have hcp : (coinPos r (openingPlan r)).getD (coinWords r - 1) 0 =
+      copyPos (openingPlan r).arena (ds.getD (coinWords r - 1) 0) := by
+    rw [← hpos, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_take, ite_eq_left hk,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show coinWords r - 1 < ds.length by omega)]
+    rfl
+  have hdb := hbound (coinWords r - 1) (by omega)
+  generalize ds.getD (coinWords r - 1) 0 = d at hcp hdb hpw0 hpw1
+  have hw : (coinsAt r (heapStream heap 0#64)).powWord =
+      (heapStream heap 0#64 ((coinPos r (openingPlan r)).getD (coinWords r - 1) 0)).toNat := by
+    rw [show coinWords r - 1 = 10 + 10 * r.folds.sum + 5 * r.finalVars by unfold coinWords; omega]
+    rfl
+  rw [hw, hcp]
+  unfold copyPos
+  rw [show d % 17 = 0 by simpa using hpw0, R1 (d / 17) 0 (Nat.zero_le _) (by omega) (by decide), Nat.add_zero]
+  have h3 := R3 (d / 17) (Nat.zero_le _) (by omega) (by simpa using hpw1)
+  have := toNat_and_mask (squeezedFrom (perm 12) (heapStream heap 0#64) (laneCalls (openingPlan r).lanes) st 0 0
+    (17 * (d / 17))) _ hp64
+  rw [h3] at this
+  by_cases h0 : (openingPlan r).powBits = 0
+  · have : r.powBits = 0 := h0
+    rw [this, Nat.pow_zero, Nat.mod_one]
+  · rw [ite_eq_right h0] at this
+    exact this.symm
+
+#assert_std_axioms draw_bound powWord_clear
 
 end PanZk.Zkvm.TransparentOpeningCoins
