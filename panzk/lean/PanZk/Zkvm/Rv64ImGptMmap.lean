@@ -1,4 +1,5 @@
 import PanZk.Zkvm.Rv64ImGptSpec
+import PanZk.Zkvm.SemBookLookFree
 
 /-!
 # `PanZk.Zkvm.Rv64ImGptMmap` — `SemDsl` Ragged `RV64IM + GptCNode + Mmap` Regions, Static Lifter & Soundness
@@ -1070,143 +1071,11 @@ def emitRv64ImGptSemBook (outPath : String) : IO Unit := do
 
 /-- Structural & row-0 anchor gate check for `rv64ImGptBook` from `R_0` (`rv64_boot_entry`) and
 `R_8` (`rv64_static_lifted_bb`). -/
-private def sopNoLook : SOp → Bool
-  | .look .. | .peek .. => false
-  | _ => true
-
-private theorem materialize_effects (l : WordLin) (st : RSt) :
-    (materialize l st).2.effects = st.effects := by
-  unfold materialize
-  split
-  · rfl
-  · split <;> rfl
-
-private theorem asMask_effects (c : WordLin) (st : RSt) :
-    (asMask c st).2.effects = st.effects := by
-  unfold asMask
-  split
-  · rfl
-  · split
-    · rfl
-    · exact materialize_effects c st
-
-private theorem asId_effects (l : WordLin) (st : RSt) :
-    (asId l st).2.effects = st.effects := by
-  unfold asId
-  split
-  · rfl
-  · exact materialize_effects l st
-
-private theorem matList_effects : ∀ (ls : List WordLin) (st : RSt),
-    (matList ls st).2.effects = st.effects
-  | [], _ => rfl
-  | l :: ls, st => (matList_effects ls _).trans (materialize_effects l st)
-
-private theorem enable_effects (c : WordLin) (st : RSt) :
-    (enable c st).2.effects = st.effects := by
-  unfold enable
-  have h1 := asMask_effects c st
-  generalize asMask c st = r1 at h1 ⊢
-  obtain ⟨m, s1⟩ := r1
-  dsimp only at h1 ⊢
-  split
-  · exact (materialize_effects _ _).trans h1
-  · split <;> exact h1
-
-private theorem stepOp_asLook (st : RSt) (op : SOp) (h : sopNoLook op = true) :
-    (stepOp st op).effects.filterMap Effect.asLook = st.effects.filterMap Effect.asLook := by
-  cases op
-  case look | peek => simp [sopNoLook] at h
-  case const | xor | not | and | or | ltu | isZero | neZero | extLin | extMul | extFromWords | extToWords =>
-    rfl
-  case trap c =>
-    simp [stepOp, opTrap, trapState, enable_effects]
-  case shift a sh =>
-    dsimp only [stepOp, opShift]
-    cases bareWord? (val st a) with
-    | some _ => rfl
-    | none => simp [pushVal, materialize_effects]
-  case add a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects]
-  case sub a b =>
-    simp [stepOp, opAdd, pushVal, asId_effects]
-  case mul a b =>
-    simp [stepOp, opMul, pushVal, List.filterMap, Effect.asLook, materialize_effects]
-  case bit0 a =>
-    simp [stepOp, opBit0, pushVal, asMask_effects]
-  case mux m t f =>
-    simp [stepOp, opMux, pushVal, asMask_effects]
-  case consRead c p =>
-    simp [stepOp, opRead, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
-  case consAlloc c f s =>
-    simp [stepOp, opAlloc, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
-  case hashRead c p =>
-    simp [stepOp, opHashRead, pushVal, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
-  case hashAlloc c v0 v1 v2 v3 =>
-    simp [stepOp, opHashAlloc, pushVal, List.filterMap, Effect.asLook, matList_effects, enable_effects]
-  case hash c ins =>
-    simp [stepOp, opHash, pushVal, List.filterMap, Effect.asLook, matList_effects, enable_effects]
-  case call c k a0 a1 cs adj =>
-    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects, matList_effects, enable_effects]
-  case callRow0 c src a0 a1 cs =>
-    simp [stepOp, opCall, pushVal, callState, List.filterMap, Effect.asLook, materialize_effects, matList_effects, enable_effects]
-  case hashAl ins nout =>
-    simp [stepOp, opHashAl, List.filterMap, Effect.asLook, matList_effects]
-  case tread c key tbl pos n =>
-    simp [stepOp, opTread, pushVals, List.filterMap, Effect.asLook, materialize_effects, enable_effects]
-  case block c ins =>
-    simp [stepOp, opBlock, List.filterMap, Effect.asLook, matList_effects]
-
-private theorem stepX_asLook (sb : Nat) (p : RSt × XSt) (op : SOp) (h : sopNoLook op = true) :
-    (stepX sb p op).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook := by
-  cases op with
-  | extLin _ _ => rfl
-  | extMul _ _ => simp [stepX, fieldRow, List.filterMap, Effect.asLook]
-  | extFromWords _ => rfl
-  | extToWords a =>
-    dsimp only [stepX]
-    cases ELin.bareSlot? (xval p.2 a) with
-    | some s => rfl
-    | none => simp [fieldRow, List.filterMap, Effect.asLook]
-  | _ => exact stepOp_asLook p.1 _ h
-
-private theorem foldl_stepX_asLook (sb : Nat) :
-    ∀ (ops : List SOp) (p : RSt × XSt),
-      ops.all sopNoLook = true →
-      (ops.foldl (stepX sb) p).1.effects.filterMap Effect.asLook = p.1.effects.filterMap Effect.asLook
-  | [], _, _ => rfl
-  | op :: ops, p, h => by
-    simp only [List.all_cons, Bool.and_eq_true] at h
-    rw [List.foldl_cons, foldl_stepX_asLook sb ops _ h.2, stepX_asLook sb p op h.1]
-
-private theorem compile_asLook_nil (src : SemSrc) (h : src.ops.all sopNoLook = true) :
-    (compile src).effects.filterMap Effect.asLook = [] := by
-  have h1 : (compile src).effects = (materialize (runOps src).status (runOps src)).2.effects.reverse := rfl
-  rw [h1, List.filterMap_reverse, materialize_effects]
-  unfold runOps run2
-  rw [foldl_stepX_asLook src.slotBase src.ops _ h]
-  rfl
-
-private theorem chainedRegions_nil_of_noLook (b : SemBook)
-    (h : b.srcs.all (fun s => s.ops.all sopNoLook) = true) :
-    chainedRegions b = [] ∧ peeksChains b = true := by
-  have hall : ∀ s ∈ b.srcs, (compile s).effects.filterMap Effect.asLook = [] :=
-    fun s hs => compile_asLook_nil s (List.all_eq_true.mp h s hs)
-  have hp : peeked b = [] := by
-    unfold peeked
-    rw [List.flatMap_eq_nil_iff]
-    intro s hs; rw [hall s hs]; rfl
-  have hs : shiftReaders b = [] := by
-    unfold shiftReaders
-    rw [List.filterMap_eq_nil_iff]
-    intro s hmem; rw [hall s hmem]; rfl
-  have hch : chainedRegions b = [] := by unfold chainedRegions; rw [hp, hs]; rfl
-  exact ⟨hch, by unfold peeksChains; rw [hch]; rfl⟩
-
 theorem rv64ImGptBook_anchors_ok :
     checkBookAnchors rv64ImGptBook 0 = true ∧
     checkBookAnchors rv64ImGptBook 8 = true := by
-  have ⟨hCh, hPk⟩ := chainedRegions_nil_of_noLook rv64ImGptBook (by decide +kernel)
+  have ⟨hCh, hPk⟩ := PanZk.Zkvm.SemBookLookFree.chainedRegions_nil_of_noLook rv64ImGptBook
+    (by decide +kernel)
   unfold checkBookAnchors
   rw [hCh, hPk]
   decide +kernel
