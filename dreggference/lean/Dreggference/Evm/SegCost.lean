@@ -1,0 +1,624 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.Census
+import Dreggference.Evm.LowerCost
+
+/-!
+# Segment templates: what a cut costs, measured on recorded blocks
+
+A segment template is a piece of a contract's code lifted once, as a function of the code alone,
+from a symbolic entry. Executions are then chains of segment instances, and what a whole-path
+template kept internal crosses every cut: stack words and memory. This module walks every
+code-running frame of a recorded block instruction by instruction (`Census.Acc`, Jaune's replay)
+and, for each cut rule, measures each segment execution's hand-off.
+
+**Cut rules.**
+* `bb` (rule A), basic blocks as executed: a segment starts at the frame's first instruction, at
+  every `JUMPDEST` and after every `JUMP` or `JUMPI` (the rule of `evm-block-cost --code`). Its key
+  is (code hash, start pc): a basic block's instructions are fixed by its start.
+* `loop` (rule B), loop bodies: a segment runs until the next instruction's pc already occurs in
+  this segment (only a jump can return to a pc, so every later segment starts at a `JUMPDEST`
+  that is a loop head or a revisited internal function), or the frame ends. Its key is
+  (code hash, start pc, the segment's pc sequence), i.e. the start and the directions of every
+  branch and the target of every jump inside.
+* `loop+call` (rule B'): rule B, and a segment also ends after every `CALL`, `CALLCODE`,
+  `DELEGATECALL`, `STATICCALL`, `CREATE` and `CREATE2`.
+
+**Stack hand-off.** Each segment execution runs an abstract stack whose entries are `inp j` (the
+word at depth `j` of the stack the segment started with), `const` (a word the segment computed
+from its code alone: a push, `PC`, `CODESIZE`, arithmetic on constants) or `data` (any other word
+the segment made). `DUP`, `SWAP` and `POP` move entries and do not read them.
+* in ports: the distinct entry depths whose word an instruction other than a move reads (an
+  operand of an operation, an offset, a jump target). Words a segment only moves are routed by the
+  linker: the permutation is a function of the code, so they are not ports.
+* out ports: the `data` and `const` entries left on the stack at the cut.
+* window: the naive hand-off, the entry words the segment consumed (low-water mark below its
+  entry) and the words it leaves above that mark.
+* links: the distinct earlier segment executions that produced the words of the in ports (a
+  frame-wide producer map follows moved words to the segment that made them).
+
+**Memory hand-off.** Byte ranges each instruction reads and writes, from the concrete operands:
+`MLOAD`, `MSTORE`, `MSTORE8`, `KECCAK256`, `CALLDATACOPY`, `CODECOPY`, `RETURNDATACOPY`,
+`EXTCODECOPY`, `MCOPY`, `LOG*`, `RETURN`, `REVERT`, the calls' input and output (the output
+length as returned), the creations' init code. Table reads are the bytes read that this segment
+has not written before; writes are every byte written. Words are the 32-byte aligned words those
+bytes touch. An access whose offset is not a `const` entry is counted (its address is data: a
+template without a table could not fix it).
+
+**Form C** (the root's structured key, `~/.dww-xbus/root/idea-structured-keys.md`): one lane per
+executed instruction, rows from a fixed per-opcode gadget, stack moves as wiring by stack height,
+memory at every address through the read/write table. Each executed word operation is priced by
+`Sym.nodeCost` (`compileE` on that one node over fresh operand limbs): C0 with every operand a
+variable; C1 with an operand that a `PUSH` of the same basic block put there as a literal (the
+gadget a decoder can select from the listing). `EXP` is priced at its run's exponent (a lower
+bound: form C has no variable-exponent gadget). Every memory instruction's 32-byte words are
+table entries. Lanes are the value-producing instructions other than `PUSH`, `PC`, `CODESIZE`
+and moves; committed words are each word operation's gadget words and four words for every other
+lane.
+
+**State.** Storage (`SLOAD`, `SSTORE`, `TLOAD`, `TSTORE`), other state reads (`BALANCE`,
+`EXTCODESIZE`, `EXTCODECOPY`, `EXTCODEHASH`, `BLOCKHASH`, `SELFBALANCE`), logs and calls.
+-/
+
+namespace Dreggference.Evm.SegCost
+
+open Jaune Recording Census
+
+/-! ## Stack arity -/
+
+/-- Words an instruction byte takes from the stack and leaves on it (`DUP`, `SWAP`, `POP` and
+`JUMPDEST` are handled as moves). `none` for a byte the walk does not know. -/
+def arity (b : Nat) : Option (Nat × Nat) :=
+  if b == 0x00 then some (0, 0)
+  else if b ≥ 0x01 && b ≤ 0x07 then some (2, 1)
+  else if b == 0x08 || b == 0x09 then some (3, 1)
+  else if b == 0x0a || b == 0x0b then some (2, 1)
+  else if b ≥ 0x10 && b ≤ 0x14 then some (2, 1)
+  else if b == 0x15 || b == 0x19 || b == 0x1e then some (1, 1)
+  else if (b ≥ 0x16 && b ≤ 0x18) || (b ≥ 0x1a && b ≤ 0x1d) then some (2, 1)
+  else if b == 0x20 then some (2, 1)
+  else if b == 0x31 || b == 0x35 || b == 0x3b || b == 0x3f || b == 0x40 || b == 0x49 then some (1, 1)
+  else if b == 0x37 || b == 0x39 || b == 0x3e then some (3, 0)
+  else if b == 0x3c then some (4, 0)
+  else if b ≥ 0x30 && b ≤ 0x4b then some (0, 1)
+  else if b == 0x51 || b == 0x54 || b == 0x5c then some (1, 1)
+  else if b == 0x52 || b == 0x53 || b == 0x55 || b == 0x5d || b == 0x57 then some (2, 0)
+  else if b == 0x56 then some (1, 0)
+  else if b == 0x5e then some (3, 0)
+  else if b ≥ 0x58 && b ≤ 0x5a then some (0, 1)
+  else if b ≥ 0x5f && b ≤ 0x7f then some (0, 1)
+  else if b ≥ 0xa0 && b ≤ 0xa4 then some (b - 0xa0 + 2, 0)
+  else if b == 0xf0 then some (3, 1)
+  else if b == 0xf1 || b == 0xf2 then some (7, 1)
+  else if b == 0xf4 || b == 0xfa then some (6, 1)
+  else if b == 0xf5 then some (4, 1)
+  else if b == 0xf3 || b == 0xfd then some (2, 0)
+  else if b == 0xfe then some (0, 0)
+  else if b == 0xff then some (1, 0)
+  else none
+
+/-- Instructions whose result is a function of their operands alone (arithmetic, comparison,
+bitwise, shifts): constant operands give a constant. -/
+def pure_ (b : Nat) : Bool := b ≥ 0x01 && b ≤ 0x1e && b != 0x0c && b != 0x0d && b != 0x0e && b != 0x0f
+
+/-- Instructions whose result is a function of the code alone. -/
+def codeConst (b : Nat) : Bool := (b ≥ 0x5f && b ≤ 0x7f) || b == 0x58 || b == 0x38
+
+def isCall (b : Nat) : Bool := b == 0xf0 || b == 0xf1 || b == 0xf2 || b == 0xf4 || b == 0xf5 || b == 0xfa
+def isStor (b : Nat) : Bool := b == 0x54 || b == 0x55 || b == 0x5c || b == 0x5d
+def isOther (b : Nat) : Bool := b == 0x31 || b == 0x3b || b == 0x3c || b == 0x3f || b == 0x40 || b == 0x47
+
+/-- The memory an instruction touches, from its operands `s` (top first) and the return data
+length after it `rd`: byte ranges read and written, each with the stack position of its offset. -/
+def memAccess (b : Nat) (s : Array Nat) (rd : Nat) : List (Nat × Nat × Nat) × List (Nat × Nat × Nat) :=
+  let g (i : Nat) := s.getD i 0
+  if b == 0x51 then ([(g 0, 32, 0)], [])
+  else if b == 0x52 then ([], [(g 0, 32, 0)])
+  else if b == 0x53 then ([], [(g 0, 1, 0)])
+  else if b == 0x20 then ([(g 0, g 1, 0)], [])
+  else if b == 0x37 || b == 0x39 || b == 0x3e then ([], [(g 0, g 2, 0)])
+  else if b == 0x3c then ([], [(g 1, g 3, 1)])
+  else if b == 0x5e then ([(g 1, g 2, 1)], [(g 0, g 2, 0)])
+  else if (b ≥ 0xa0 && b ≤ 0xa4) || b == 0xf3 || b == 0xfd then ([(g 0, g 1, 0)], [])
+  else if b == 0xf1 || b == 0xf2 then ([(g 3, g 4, 3)], [(g 5, min (g 6) rd, 5)])
+  else if b == 0xf4 || b == 0xfa then ([(g 2, g 3, 2)], [(g 4, min (g 5) rd, 4)])
+  else if b == 0xf0 || b == 0xf5 then ([(g 1, g 2, 1)], [])
+  else ([], [])
+
+/-! ## The walk -/
+
+inductive Slot where
+  | inp (j : Nat)
+  | const
+  | data
+deriving BEq, Inhabited
+
+inductive Rule where
+  | bb
+  | loop
+  | loopCall
+deriving BEq, Inhabited
+
+def Rule.name : Rule → String
+  | .bb => "bb (A)"
+  | .loop => "loop (B)"
+  | .loopCall => "loop+call (B')"
+
+def rules : List Rule := [.bb, .loop, .loopCall]
+
+/-- One segment execution's hand-off. -/
+structure Exec where
+  key : UInt64
+  instrs : Nat := 0
+  gas : Nat := 0
+  inPorts : Nat := 0
+  outData : Nat := 0
+  outConst : Nat := 0
+  winIn : Nat := 0
+  winOut : Nat := 0
+  links : Nat := 0
+  rdBytes : Nat := 0
+  rdWords : Nat := 0
+  wrBytes : Nat := 0
+  wrWords : Nat := 0
+  memData : Nat := 0
+  stor : Nat := 0
+  other : Nat := 0
+  logs : Nat := 0
+  calls : Nat := 0
+  /-- The segment ends at a `JUMP`/`JUMPI` whose target is not a constant of the segment, and of
+  those, whose target is an entry word. -/
+  jumpData : Bool := false
+  jumpInp : Bool := false
+deriving Inhabited
+
+/-- Bytes beyond which an access is not followed (an instruction that faulted on its memory
+expansion carries operands no run reached). -/
+def memCap : Nat := 1 <<< 26
+
+/-- An open segment's state. -/
+structure Open where
+  start : Nat
+  pcs : UInt64
+  stk : List Slot := []
+  below : Nat := 0
+  reads : Std.HashSet Nat := {}
+  visited : Std.HashSet Nat := {}
+  written : Std.HashSet Nat := {}
+  rdW : Std.HashSet Nat := {}
+  wrW : Std.HashSet Nat := {}
+  e : Exec
+
+def ensure (stk : List Slot) (below n : Nat) : List Slot × Nat :=
+  let l := stk.length
+  if l ≥ n then (stk, below) else
+    (stk ++ (List.range (n - l)).map (fun i => Slot.inp (below + i)), below + (n - l))
+
+def Open.new (h : Nat) (pc : Nat) : Open :=
+  { start := pc, pcs := mixHash (hash h) (hash pc), e := { key := 0 } }
+
+/-- Close a segment: its key, ports, links; and the frame's producer map (bottom first) after
+it. `id` numbers the segment execution within the frame. -/
+def Open.close (o : Open) (rule : Rule) (h : Nat) (prod : Array Nat) (id : Nat) : Exec × Array Nat :=
+  let key := match rule with
+    | .bb => mixHash (hash h) (hash o.start)
+    | _ => mixHash (mixHash (hash h) (hash o.start)) o.pcs
+  let n := prod.size
+  let producer (j : Nat) : Option Nat := if j < n then prod[n - 1 - j]? else none
+  let links := (o.reads.fold (fun (s : Std.HashSet Nat) j =>
+    match producer j with | some p => s.insert p | none => s) {}).size
+  let outData := (o.stk.filter (· == .data)).length
+  let outConst := (o.stk.filter (· == .const)).length
+  let base := prod.extract 0 (n - min n o.below)
+  let prod' := o.stk.reverse.foldl (fun (a : Array Nat) s =>
+    match s with
+    | .inp j => a.push ((producer j).getD id)
+    | _ => a.push id) base
+  let e : Exec := { o.e with key := key, inPorts := o.reads.size, outData := outData }
+  let e := { e with outConst := outConst, winIn := o.below, winOut := o.stk.length }
+  let e := { e with links := links, rdWords := o.rdW.size, wrWords := o.wrW.size }
+  (e, prod')
+
+/-- One instruction on the open segment: `b` its byte, `s` the concrete stack before it (top
+first, as numbers), `rd` the return data length after it, `g` its gas. -/
+def Open.step (o : Open) (pc b : Nat) (s : Array Nat) (rd g : Nat) : Open := Id.run do
+  let mut o := { o with pcs := mixHash o.pcs (hash pc), visited := o.visited.insert pc,
+                        e := { o.e with instrs := o.e.instrs + 1, gas := o.e.gas + g } }
+  if b ≥ 0x80 && b ≤ 0x8f then
+    let n := b - 0x7f
+    let (stk, below) := ensure o.stk o.below n
+    return { o with stk := stk[n - 1]! :: stk, below }
+  if b ≥ 0x90 && b ≤ 0x9f then
+    let n := b - 0x8f
+    let (stk, below) := ensure o.stk o.below (n + 1)
+    let a := stk.toArray
+    let a := (a.set! 0 a[n]!).set! n a[0]!
+    return { o with stk := a.toList, below }
+  if b == 0x50 then
+    let (stk, below) := ensure o.stk o.below 1
+    return { o with stk := stk.drop 1, below }
+  if b == 0x5b then return o
+  let (a, p) := (arity b).getD (0, 0)
+  let (stk, below) := ensure o.stk o.below a
+  let ops := stk.take a
+  let mut reads := o.reads
+  for x in ops do
+    if let .inp j := x then reads := reads.insert j
+  let allConst := ops.all (· == .const)
+  let out : Slot := if codeConst b || (pure_ b && allConst) then .const else .data
+  o := { o with stk := (List.replicate p out) ++ stk.drop a, below, reads }
+  -- Jumps: the target's provenance.
+  if b == 0x56 || b == 0x57 then
+    let t := ops.headD .data
+    o := { o with e := { o.e with jumpData := t != .const, jumpInp := (match t with | .inp _ => true | _ => false) } }
+  -- Memory.
+  let (rds, wrs) := memAccess b s rd
+  let mut e := o.e
+  let mut written := o.written
+  let mut rdW := o.rdW
+  let mut wrW := o.wrW
+  for (off, len, pos) in rds do
+    if len == 0 || off + len > memCap then continue
+    if ops.getD pos .data != .const then e := { e with memData := e.memData + 1 }
+    for i in [off:off + len] do
+      if !written.contains i then
+        e := { e with rdBytes := e.rdBytes + 1 }
+        rdW := rdW.insert (i / 32)
+  for (off, len, pos) in wrs do
+    if len == 0 || off + len > memCap then continue
+    if ops.getD pos .data != .const then e := { e with memData := e.memData + 1 }
+    for i in [off:off + len] do
+      written := written.insert i
+      wrW := wrW.insert (i / 32)
+    e := { e with wrBytes := e.wrBytes + len }
+  if isStor b then e := { e with stor := e.stor + 1 }
+  if isOther b then e := { e with other := e.other + 1 }
+  if b ≥ 0xa0 && b ≤ 0xa4 then e := { e with logs := e.logs + 1 }
+  if isCall b then e := { e with calls := e.calls + 1 }
+  return { o with e, written, rdW, wrW }
+
+/-- Every segment execution of one frame under `rule`. -/
+def frameSegs (rule : Rule) (h : Nat) (fr : FrameRec) : Array Exec := Id.run do
+  let gas := fr.instrGas
+  let code := fr.ctx.code
+  let mut out : Array Exec := #[]
+  let mut prod : Array Nat := #[]
+  let mut cur : Option Open := none
+  let mut prevJump := true
+  let mut prevCall := false
+  for r in fr.runs, i in [0:fr.runs.size] do
+    let b := if r.pc < code.size then (code.get! r.pc).toNat else 0
+    let cut := match cur with
+      | none => true
+      | some o => match rule with
+        | .bb => prevJump || b == 0x5b
+        | .loop => o.visited.contains r.pc
+        | .loopCall => o.visited.contains r.pc || prevCall
+    if cut then
+      if let some o := cur then
+        let (e, p) := o.close rule h prod out.size
+        out := out.push e
+        prod := p
+      cur := some (Open.new h r.pc)
+    let s := (r.state.machine.stack.take 8).toArray.map (·.toNat)
+    let rd := (fr.runs[i + 1]?.map (·.state.machine.returnData.length)).getD 0
+    cur := cur.map (·.step r.pc b s rd (gas.getD i 0))
+    prevJump := b == 0x56 || b == 0x57
+    prevCall := isCall b
+  if let some o := cur then
+    out := out.push (o.close rule h prod out.size).1
+  return out
+
+
+/-! ## Form C: one gadget per executed instruction -/
+
+/-- Form C's counts. -/
+structure FormC where
+  instrs : Nat := 0
+  free : Nat := 0
+  envReads : Nat := 0
+  wordOps : Nat := 0
+  litOps : Nat := 0
+  c0 : Sym.Cost := {}
+  c1 : Sym.Cost := {}
+  exps : Nat := 0
+  expCost : Sym.Cost := {}
+  memInstrs : Nat := 0
+  memRd : Nat := 0
+  memWr : Nat := 0
+  perms : Nat := 0
+  stor : Nat := 0
+  other : Nat := 0
+  calls : Nat := 0
+  lanes : Nat := 0
+  words : Nat := 0
+  gas : Nat := 0
+deriving Inhabited
+
+def addCost (a b : Sym.Cost) : Sym.Cost := ⟨a.words + b.words, a.ands + b.ands, a.muls + b.muls, a.pubs + b.pubs⟩
+
+def FormC.add (a b : FormC) : FormC :=
+  { instrs := a.instrs + b.instrs, free := a.free + b.free, envReads := a.envReads + b.envReads,
+    wordOps := a.wordOps + b.wordOps, litOps := a.litOps + b.litOps, c0 := addCost a.c0 b.c0,
+    c1 := addCost a.c1 b.c1, exps := a.exps + b.exps, expCost := addCost a.expCost b.expCost,
+    memInstrs := a.memInstrs + b.memInstrs, memRd := a.memRd + b.memRd, memWr := a.memWr + b.memWr,
+    perms := a.perms + b.perms, stor := a.stor + b.stor, other := a.other + b.other,
+    calls := a.calls + b.calls, lanes := a.lanes + b.lanes, words := a.words + b.words,
+    gas := a.gas + b.gas }
+
+/-- The node of a word operation, its operands literal where `lits` says (top first). -/
+def wordNode (op : Op) (lits : List (Option Nat)) : Option Sym.Expr :=
+  let arg (i : Nat) : Sym.Expr := match lits.getD i none with
+    | some n => .lit n
+    | none => Sym.holeExpr i
+  match op with
+  | .next (.plain p) =>
+    match Sym.Op2.ofPlain p, Sym.Op3.ofPlain p with
+    | some o, _ => some (.op2 o (arg 0) (arg 1))
+    | _, some o => some (.op3 o (arg 0) (arg 1) (arg 2))
+    | _, _ => match p with
+      | .iszero => some (.op1 .iszero (arg 0))
+      | .not => some (.op1 .not (arg 0))
+      | .clz => some (.op1 .clz (arg 0))
+      | _ => none
+  | _ => none
+
+abbrev CostCache := Std.HashMap (Nat × List (Option Nat)) Sym.Cost
+
+def cachedCost (cache : CostCache) (b : Nat) (lits : List (Option Nat)) (e : Sym.Expr) :
+    Sym.Cost × CostCache :=
+  match cache[(b, lits)]? with
+  | some c => (c, cache)
+  | none => let c := Sym.nodeCost e; (c, cache.insert (b, lits) c)
+
+def wordsTouched (off len : Nat) : Nat :=
+  if len == 0 || off + len > memCap then 0 else (off + len + 31) / 32 - off / 32
+
+/-- Form C over one frame. Literal provenance is followed inside a basic block only. -/
+def formCFrame (cache : CostCache) (fr : FrameRec) : FormC × CostCache := Id.run do
+  let gas := fr.instrGas
+  let code := fr.ctx.code
+  let mut fc : FormC := {}
+  let mut cache := cache
+  let mut lits : List (Option Nat) := []
+  let mut prevJump := true
+  for r in fr.runs, i in [0:fr.runs.size] do
+    let b := if r.pc < code.size then (code.get! r.pc).toNat else 0
+    if prevJump || b == 0x5b then lits := []
+    prevJump := b == 0x56 || b == 0x57
+    let op := r.getOp
+    let st := r.state.machine.stack
+    let s := (st.take 8).toArray.map (·.toNat)
+    fc := { fc with instrs := fc.instrs + 1, gas := fc.gas + gas.getD i 0 }
+    let pop (n : Nat) (l : List (Option Nat)) := l.drop n
+    -- Moves and pushes: wiring.
+    if b ≥ 0x5f && b ≤ 0x7f then
+      let v := match op with | some (.next (.push bs _)) => some (Jaune.Bytes.toNat bs) | _ => none
+      lits := v :: lits
+      fc := { fc with free := fc.free + 1 }
+      continue
+    if b ≥ 0x80 && b ≤ 0x8f then
+      lits := lits.getD (b - 0x80) none :: lits
+      fc := { fc with free := fc.free + 1 }
+      continue
+    if b ≥ 0x90 && b ≤ 0x9f then
+      let n := b - 0x8f
+      let a := (lits ++ List.replicate (n + 1 - min (n + 1) lits.length) none).toArray
+      lits := ((a.set! 0 a[n]!).set! n a[0]!).toList
+      fc := { fc with free := fc.free + 1 }
+      continue
+    if b == 0x50 || b == 0x5b || b == 0x56 || b == 0x57 || b == 0x00 then
+      lits := pop (if b == 0x50 || b == 0x56 then 1 else if b == 0x57 then 2 else 0) lits
+      fc := { fc with free := fc.free + 1 }
+      continue
+    let (a, p) := (arity b).getD (0, 0)
+    let opLits := (List.range a).map fun j => lits.getD j none
+    lits := List.replicate p none ++ pop a lits
+    if p == 1 && !codeConst b then fc := { fc with lanes := fc.lanes + 1 }
+    if b == 0x0a then
+      -- EXP at the run's exponent.
+      let e := Sym.Expr.op2 .exp (match opLits.headD none with | some n => .lit n | none => Sym.holeExpr 0) (.lit (s.getD 1 0))
+      let (c, cache') := cachedCost cache b [opLits.headD none, some (s.getD 1 0)] e
+      cache := cache'
+      fc := { fc with exps := fc.exps + 1, expCost := addCost fc.expCost c, words := fc.words + c.words }
+      continue
+    if let some op := op then
+      if let some e0 := wordNode op [] then
+        let (c0, cache') := cachedCost cache b [] e0
+        cache := cache'
+        let lit := opLits.any (·.isSome)
+        let (c1, cache') := if lit then
+            match wordNode op opLits with
+            | some e1 => cachedCost cache b opLits e1
+            | none => (c0, cache)
+          else (c0, cache)
+        cache := cache'
+        fc := { fc with wordOps := fc.wordOps + 1, litOps := fc.litOps + (if lit then 1 else 0),
+                        c0 := addCost fc.c0 c0, c1 := addCost fc.c1 c1, words := fc.words + c0.words }
+        continue
+    if p == 1 && !codeConst b then fc := { fc with words := fc.words + 4 }
+    let rd := (fr.runs[i + 1]?.map (·.state.machine.returnData.length)).getD 0
+    let (rds, wrs) := memAccess b s rd
+    if !rds.isEmpty || !wrs.isEmpty then
+      let mr := (rds.map fun (o, l, _) => wordsTouched o l).sum
+      let mw := (wrs.map fun (o, l, _) => wordsTouched o l).sum
+      fc := { fc with memInstrs := fc.memInstrs + 1, memRd := fc.memRd + mr, memWr := fc.memWr + mw }
+    if b == 0x20 then fc := { fc with perms := fc.perms + (s.getD 1 0 + 136) / 136 }
+    if isStor b then fc := { fc with stor := fc.stor + 1 }
+    if isOther b then fc := { fc with other := fc.other + 1 }
+    if isCall b then fc := { fc with calls := fc.calls + 1 }
+    if (b ≥ 0x30 && b ≤ 0x4b && b != 0x31 && b != 0x3b && b != 0x3c && b != 0x3f && b != 0x40) || b == 0x58 || b == 0x59 || b == 0x5a then
+      fc := { fc with envReads := fc.envReads + 1 }
+  return (fc, cache)
+
+/-! ## Tables -/
+
+def fmt (n : Nat) : String :=
+  if n < 1000 then toString n
+  else
+    let r := toString (n % 1000)
+    fmt (n / 1000) ++ "," ++ String.ofList (List.replicate (3 - r.length) '0') ++ r
+decreasing_by omega
+
+/-- The whole-path proxy key of a frame: code hash and its pc sequence. -/
+def pathKey (h : Nat) (fr : FrameRec) : UInt64 :=
+  fr.runs.foldl (fun a r => mixHash a (hash r.pc)) (hash h)
+
+/-- Per rule and block: every execution, and the distinct keys with the instructions of one
+execution. -/
+structure Book where
+  execs : Array Exec := #[]
+  distinct : Std.HashMap UInt64 Nat := {}
+  /-- Instructions executed per key in this block. -/
+  perKey : Std.HashMap UInt64 Nat := {}
+deriving Inhabited
+
+def Book.add (bk : Book) (es : Array Exec) : Book :=
+  es.foldl (fun bk e =>
+    { execs := bk.execs.push e,
+      distinct := bk.distinct.insert e.key (max e.instrs (bk.distinct.getD e.key 0)),
+      perKey := bk.perKey.insert e.key (bk.perKey.getD e.key 0 + e.instrs) }) bk
+
+/-- A frame the walk reports by itself. -/
+structure Heavy where
+  addr : String
+  id : String
+  instrs : Nat
+  perRule : List (Rule × Array Exec)
+  fc : FormC
+deriving Inhabited
+
+structure Block where
+  number : Nat
+  books : List (Rule × Book)
+  paths : Book
+  heavy : Array Heavy
+  instrs : Nat
+  gas : Nat
+  formC : FormC
+  /-- Form C per code hash, with the code's address. -/
+  formCByCode : Std.HashMap Nat (String × FormC)
+deriving Inhabited
+
+def quant (xs : Array Nat) : String :=
+  if xs.isEmpty then "-" else
+    let s := xs.qsort (· < ·)
+    let at_ (q : Nat) := s[min (s.size - 1) (s.size * q / 100)]!
+    s!"{at_ 50}/{at_ 90}/{s[s.size - 1]!}/{fmt (xs.foldl (· + ·) 0)}"
+
+def metrics : List (String × (Exec → Nat)) :=
+  [("instructions", (·.instrs)), ("in ports", (·.inPorts)), ("out ports (data)", (·.outData)),
+   ("out ports (const)", (·.outConst)), ("window in", (·.winIn)), ("window out", (·.winOut)),
+   ("links", (·.links)), ("mem table read words", (·.rdWords)), ("mem table read bytes", (·.rdBytes)),
+   ("mem written words", (·.wrWords)), ("mem written bytes", (·.wrBytes)),
+   ("mem accesses at data offsets", (·.memData)), ("storage", (·.stor)), ("other state", (·.other)),
+   ("logs", (·.logs)), ("calls", (·.calls))]
+
+def printExecs (indent : String) (es : Array Exec) : IO Unit := do
+  for (name, f) in metrics do
+    IO.println s!"{indent}{name}: {quant (es.map f)}"
+  let jd := (es.filter (·.jumpData)).size
+  let ji := (es.filter (·.jumpInp)).size
+  IO.println s!"{indent}segments ending at a jump whose target is not a segment constant: {fmt jd} (target an entry word: {fmt ji})"
+
+def walkBlock (dir : System.FilePath) (heavyAddrs : List String) : IO Block := do
+  let r ← load dir
+  let state ← liftE "pre-state" (preState r)
+  let ref ← IO.mkRef ((rules.map fun ru => (ru, ({} : Book))), ({} : Book), (#[] : Array Heavy), 0, 0)
+  let cref ← IO.mkRef (({} : FormC), ({} : Std.HashMap Nat (String × FormC)), ({} : CostCache))
+  let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
+    fun (t : TxRun) (acc : Acc) => do
+      for fr in acc.frames do
+        if !fr.ranCode || fr.ctx.code.size == 0 then continue
+        let h := keccakNat fr.ctx.code
+        let a := addrHex fr.codeAddress
+        let (tot, byCode, cache) ← cref.get
+        let (fc, cache) := formCFrame cache fr
+        let (ca, cfc) := byCode.getD h (a, {})
+        cref.set (tot.add fc, byCode.insert h (ca, cfc.add fc), cache)
+        let (books, paths, heavy, n, g) ← ref.get
+        let segs := rules.map fun ru => (ru, frameSegs ru h fr)
+        let books := books.map fun (ru, bk) => (ru, bk.add ((segs.lookup ru).getD #[]))
+        let pk : Exec := { key := pathKey h fr, instrs := fr.runs.size }
+        let paths := paths.add #[pk]
+        let heavy := if fr.runs.size ≥ 20000 || heavyAddrs.any (a.startsWith ·) then
+            heavy.push ⟨a, s!"{t.index}:{fr.frame}", fr.runs.size, segs, fc⟩ else heavy
+        ref.set (books, paths, heavy, n + fr.runs.size, g + fr.instrGas.foldl (· + ·) 0)
+  let (books, paths, heavy, n, g) ← ref.get
+  let (tot, byCode, _) ← cref.get
+  return ⟨r.number, books, paths, heavy, n, g, tot, byCode⟩
+
+def printFormC (indent : String) (fc : FormC) : IO Unit := do
+  IO.println s!"{indent}instructions {fmt fc.instrs}: moves/pushes/control (no rows) {fmt fc.free}, context reads {fmt fc.envReads}, word operations {fmt fc.wordOps} (with a literal operand from a PUSH of the same basic block {fmt fc.litOps}), EXP {fmt fc.exps}, memory instructions {fmt fc.memInstrs}, storage {fmt fc.stor}, other state {fmt fc.other}, calls {fmt fc.calls}"
+  IO.println s!"{indent}C0 (operands variables): {fmt fc.c0.ands} AND rows, {fmt fc.c0.muls} mul rows; C1 (PUSH literals): {fmt fc.c1.ands} AND, {fmt fc.c1.muls} mul; EXP at its exponent: {fmt fc.expCost.ands} AND, {fmt fc.expCost.muls} mul"
+  IO.println s!"{indent}memory table entries (32-byte words): read {fmt fc.memRd}, written {fmt fc.memWr}; Keccak-f {fmt fc.perms}; lanes {fmt fc.lanes}; committed words {fmt fc.words}"
+
+def distinctInstrs (bk : Book) : Nat := bk.distinct.fold (fun a _ v => a + v) 0
+
+def run (dirs : List String) (heavyAddrs : List String) : IO UInt32 := do
+  let mut blocks : Array Block := #[]
+  for d in dirs do
+    let t0 ← IO.monoMsNow
+    let b ← walkBlock d heavyAddrs
+    IO.println s!"\n=== block {b.number}: {fmt b.instrs} instructions, {fmt b.gas} gas in instructions; walked in {(← IO.monoMsNow) - t0} ms ==="
+    IO.println s!"whole paths (code hash, pc sequence): {fmt b.paths.execs.size} frames, {fmt b.paths.distinct.size} distinct, distinct-template instructions {fmt (distinctInstrs b.paths)}"
+    for (ru, bk) in b.books do
+      IO.println s!"-- {ru.name}: {fmt bk.execs.size} segment executions, {fmt bk.distinct.size} distinct keys, distinct-template instructions {fmt (distinctInstrs bk)} (median/p90/max/total per execution:)"
+      printExecs "   " bk.execs
+    for hv in b.heavy do
+      IO.println s!"heavy frame {hv.addr} tx:frame {hv.id}, {fmt hv.instrs} instructions:"
+      for (ru, es) in hv.perRule do
+        let keys := (es.foldl (fun (s : Std.HashSet UInt64) e => s.insert e.key) {}).size
+        let tot (f : Exec → Nat) := fmt (es.foldl (fun a e => a + f e) 0)
+        IO.println s!"   {ru.name}: {fmt es.size} executions, {keys} distinct keys; in ports {tot (·.inPorts)}, out ports {tot (·.outData)}+{tot (·.outConst)} const, links {tot (·.links)}, window {tot (·.winIn)} in/{tot (·.winOut)} out, mem table read words {tot (·.rdWords)}, written words {tot (·.wrWords)}, storage {tot (·.stor)}, calls {tot (·.calls)}"
+      printFormC "   form C: " hv.fc
+    IO.println "-- form C, the block:"
+    printFormC "   " b.formC
+    IO.println "   form C by code (top 15 by gas): gas | address | C0 AND+mul | C1 AND+mul | rows per 1000 gas (C1) | memory words"
+    let codes := b.formCByCode.toArray.qsort fun x y => x.2.2.gas > y.2.2.gas
+    for (_, (a, fc)) in codes.extract 0 15 do
+      IO.println s!"   {fmt fc.gas}\t{a}\t{fmt fc.c0.ands}+{fmt fc.c0.muls}\t{fmt fc.c1.ands}+{fmt fc.c1.muls}\t{(fc.c1.ands + fc.c1.muls + fc.expCost.ands + fc.expCost.muls) * 1000 / max fc.gas 1}\t{fmt (fc.memRd + fc.memWr)}"
+    (← IO.getStdout).flush
+    blocks := blocks.push b
+  -- Recurrence: the share of a later block's instructions in keys an earlier block has.
+  IO.println "\n=== recurrence: instructions of a later block in keys seen in an earlier block ==="
+  for i in [1:blocks.size] do
+    let b := blocks[i]!
+    let earlier := blocks.extract 0 i
+    let line (name : String) (bk : Book) (prev : Array Book) : String :=
+      let hit := bk.perKey.fold (fun a k v => if prev.any (·.perKey.contains k) then a + v else a) 0
+      s!"{name} {fmt hit}/{fmt b.instrs} ({pct hit b.instrs})"
+    IO.println s!"block {b.number}: {line "whole paths" b.paths (earlier.map (·.paths))}"
+    for (ru, bk) in b.books do
+      IO.println s!"   {line ru.name bk (earlier.map fun e => ((e.books.lookup ru).getD {}))}"
+  -- Cost for the first block with circuitIr's prices (an estimate where labelled).
+  if let some b := blocks[0]? then
+    IO.println s!"\n=== cost, block {b.number}, circuitIr prices (us); execution rows as whole-path lowering gave (2.13M AND rows estimated, 3.93M lowered), sharing lost at cuts not counted here ==="
+    let ratio : Float := 33.1e6 / (distinctInstrs b.paths).toFloat
+    IO.println s!"verifier terms per distinct-template instruction (whole paths 33.1M / {fmt (distinctInstrs b.paths)}): {ratio}"
+    for (ru, bk) in b.books do
+      let s (f : Exec → Nat) := bk.execs.foldl (fun a e => a + f e) 0
+      let links := s (·.links)
+      let ports := s (·.inPorts)
+      let mem := s (·.rdWords) + s (·.wrWords)
+      let linkUs := links.toFloat * 0.3 + (2 * ports).toFloat * 0.02
+      -- memtable: per access 3 AND rows and 2 committed words (leaves not priced).
+      let memUs := mem.toFloat * (3 * 0.32 + 2 * 0.413)
+      let terms := (distinctInstrs bk).toFloat * ratio
+      IO.println s!"{ru.name}: links {fmt links} ({fmt ports} linked words, both ends) {linkUs / 1e6} s; memory table entries {fmt mem} words = {fmt (3 * mem)} AND rows + {fmt (2 * mem)} words, {memUs / 1e6} s; hand-off total {(linkUs + memUs) / 1e6} s against 2.13M rows x 0.32 us = 0.68 s (whole paths: 0 hand-off); verifier terms (estimate) {terms / 1e6}M = {terms * 37e-9} s at 37 ns"
+    let fc := b.formC
+    let andUs := (fc.c1.ands + fc.expCost.ands).toFloat * 0.32
+    let mulUs := (fc.c1.muls + fc.expCost.muls).toFloat * 23.0
+    let memE := fc.memRd + fc.memWr
+    let memUs := memE.toFloat * (3 * 0.32 + 2 * 0.413)
+    let wordUs := fc.words.toFloat * 0.413
+    IO.println s!"form C (C1): {fmt (fc.c1.ands + fc.expCost.ands)} AND rows {andUs / 1e6} s + {fmt (fc.c1.muls + fc.expCost.muls)} mul rows {mulUs / 1e6} s; memory table entries {fmt memE} words {memUs / 1e6} s; committed words {fmt fc.words} {wordUs / 1e6} s at 0.413 us (no stride padding); total {(andUs + mulUs + memUs + wordUs) / 1e6} s. Whole paths as lowered: 3.93M AND 1.26 s + 41,668 mul 0.96 s + 4.00M words (5.87M at stride) 2.42 s. Ratio lifted/form-C AND rows: {3.93e6 / (fc.c1.ands + fc.expCost.ands).toFloat} (C1), {3.93e6 / (fc.c0.ands + fc.expCost.ands).toFloat} (C0); mul rows {41668.0 / (fc.c1.muls + fc.expCost.muls).toFloat}"
+  return 0
+
+end Dreggference.Evm.SegCost
+
+def main (args : List String) : IO UInt32 := do
+  let (heavy, dirs) := args.partition (·.startsWith "0x")
+  if dirs.isEmpty then
+    IO.eprintln "usage: evm-seg-cost <recording dir>... [0x<address prefix>...]"
+    return 2
+  Dreggference.Evm.SegCost.run dirs heavy
