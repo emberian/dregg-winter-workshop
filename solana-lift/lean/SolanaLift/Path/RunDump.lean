@@ -34,15 +34,62 @@ bytes never written are constants of the template.
 
 These are counts of the replayed runs, not of lowered circuits.
 
-The program is verified with `AgaveConfig.forElf` except for the stack frame gaps: the
-runtime gives sBPF v0 programs gaps only while feature `virtual_address_space_adjustments`
-is off (Svm `Program.stackGaps`), and it is on for current mainnet, so a v0 program there
-calls with a 4 KiB frame bump. `forElf` alone decides by version and would bump by 8 KiB.
+The program is verified with `AgaveConfig.forElf image vasAdjust`: the runtime gives sBPF v0
+programs stack frame gaps only while feature `virtual_address_space_adjustments` is off (Svm
+`Program.stackGaps`), and it is on for current mainnet, so a v0 program there calls with a 4 KiB
+frame bump.
 
 Stack ranges in a record are at `0x200000000` plus the offset in the stack's bytes as the
 runtime stores them (frames packed, without the gaps of sBPF v0's address space), which is
 how trjitt's `GuestMem.stack` stores them too.
 -/
+
+namespace SolanaLift.Path
+open Trjitt Trjitt.Sbpf Trjitt.MainnetBench
+
+/-- Where the runtime maps the input. -/
+def inputBase : UInt64 := 0x400000000
+
+/-- One input region: its offset from `inputBase`, its size and whether it is writable. -/
+structure RegionShape where
+  off : Nat
+  size : Nat
+  writable : Bool
+  deriving Repr, DecidableEq, Inhabited
+
+/-- What of a run's entry machine a path fixes: the registers, the stack and heap sizes, and
+the input regions (the first is `GuestMem.input`, the rest `extRegions`). -/
+structure RunShape where
+  regs : Array UInt64
+  stack : Nat
+  heap : Nat
+  regions : Array RegionShape
+  deriving Repr, DecidableEq, Inhabited
+
+def RunShape.first (sh : RunShape) : RegionShape := sh.regions.getD 0 default
+
+def RunShape.rest (sh : RunShape) : Array RegionShape := sh.regions.extract 1 sh.regions.size
+
+/-- A region of the input space: its bytes are the space's at its offsets. -/
+def regionOf (space : ByteArray) (r : RegionShape) : MemRegion :=
+  { vaddr := inputBase + r.off.toUInt64, data := space.extract r.off (r.off + r.size),
+    writable := r.writable }
+
+/-- trjitt's machine entering a run of shape `sh` on the input space `space` (the bytes at each
+offset from `inputBase`) with `cu` units: `scenarioVm`'s read-only image, the shape's registers,
+zero stack and heap of its sizes, and its regions of the space. -/
+def spaceVm (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape) (space : ByteArray)
+    (cu : Int64) : VmState :=
+  let base := scenarioVm image prog ByteArray.empty cu
+  { base with
+    regs := sh.regs
+    mem := { base.mem with
+      input := regionOf space sh.first
+      extRegions := sh.rest.map (regionOf space)
+      stack := { base.mem.stack with data := zeroByteArray sh.stack }
+      heap := { base.mem.heap with data := zeroByteArray sh.heap } } }
+
+end SolanaLift.Path
 
 namespace SolanaLift.Path.RunDump
 open Trjitt Trjitt.Sbpf Trjitt.MainnetBench
@@ -186,27 +233,24 @@ def Run.parse (b : ByteArray) : Except String Run := do
 
 /-! ## The machine a run starts in -/
 
-def inputBase : UInt64 := 0x400000000
+/-- The shape of a recorded run: its registers, the stack and heap it was given (at least
+`scenarioVm`'s), and its input regions. -/
+def Run.shape (image : LoadedElf) (prog : VerifiedProgram) (d : Run) : RunShape :=
+  let base := scenarioVm image prog ByteArray.empty 0
+  { regs := d.regs.extract 0 11
+    stack := max d.stackSize base.mem.stack.data.size
+    heap := max d.heapSize base.mem.heap.data.size
+    regions := d.input.map fun r => { off := r.off, size := r.data.size, writable := r.writable } }
 
-def regionOf (r : Region) : MemRegion :=
-  { vaddr := inputBase + r.off.toUInt64, data := r.data, writable := r.writable }
+/-- The input space of a recorded run: each region's bytes at its offset, zero elsewhere. -/
+def Run.space (d : Run) : ByteArray :=
+  let n := d.input.foldl (fun m r => max m (r.off + r.data.size)) 0
+  d.input.foldl (fun s r => r.data.copySlice 0 s r.off r.data.size) (zeroByteArray n)
 
-/-- trjitt's machine for the run: `scenarioVm`'s read-only image, stack and heap, the
-recorded registers and units, and the recorded input regions (the first as
-`GuestMem.input`, the rest as `extRegions`). -/
+/-- trjitt's machine for the run: `spaceVm` of its shape and space (`SolanaLift.Path.RunLift`
+proves paths from it), the first region as `GuestMem.input`, the rest as `extRegions`. -/
 def entryVm (image : LoadedElf) (prog : VerifiedProgram) (d : Run) : VmState :=
-  let base := scenarioVm image prog ByteArray.empty (Int64.ofNat d.cu)
-  let stack := max d.stackSize base.mem.stack.data.size
-  let heap := max d.heapSize base.mem.heap.data.size
-  let rs := d.input.map regionOf
-  let first := rs[0]?.getD { vaddr := inputBase, data := .empty, writable := true }
-  let mem : GuestMem :=
-    { base.mem with
-      input := first
-      extRegions := rs.extract 1 rs.size
-      stack := { base.mem.stack with data := zeroByteArray stack }
-      heap := { base.mem.heap with data := zeroByteArray heap } }
-  { base with regs := d.regs.extract 0 11, mem }
+  spaceVm image prog (d.shape image prog) d.space (Int64.ofNat d.cu)
 
 /-- Write recorded bytes at a virtual address: the stack and heap by offset in their bytes,
 an input region by its address. -/
@@ -469,8 +513,7 @@ def program (d : Run) : Except String (LoadedElf × VerifiedProgram) := do
     | .ok i => pure i
     | .error e => throw s!"run {d.index}: ELF relocation failed: {reprStr e}"
   -- the runtime's stack has gaps only for sBPF v0 without `virtual_address_space_adjustments`
-  let cfg := { AgaveConfig.forElf image with
-    enableStackFrameGaps := image.version.stackFrameGaps && !d.vasAdjust }
+  let cfg := AgaveConfig.forElf image d.vasAdjust
   let prog ← match verifyProgramWithConfig image.version image.text image.entryPc cfg with
     | .ok p => pure p
     | .error _ => throw s!"run {d.index}: sBPF verification failed"

@@ -1,0 +1,276 @@
+import SolanaLift.Path.CheckedLane
+import SolanaLift.Path.RunDump
+
+/-!
+# A path of a run, from the machine the runtime entered it in
+
+Current mainnet maps a program's input as several regions (each account's data in its own
+region, `GuestMem.extRegions` in trjitt's machine), at addresses that are the offsets of the
+aligned layout from `inputBase`. `svm-test dump-tx` records each run's entry machine with every
+region (`SolanaLift.Path.RunDump`). This file lifts such a run from the machine the runtime
+entered it in, for every program and every input of the run's shape.
+
+* `RunShape`: what of a run's entry machine is fixed for a path: the registers, the stack and
+  heap sizes, and each input region's offset, size and writability.
+* `spaceVm`: trjitt's machine for a shape and an input space (the bytes at each offset from
+  `inputBase`; a region's bytes are the space's at its offsets). `RunDump.entryVm` is
+  `spaceVm` of the recorded shape and space, so the replay of a record runs this machine.
+* `runCtx`, `runSt`: the symbolic executor's context and entry state for a shape and the
+  space bytes it fixes (`known`); every other byte of the space is a variable of the path.
+* `run_entry_rel`: the entry machine on any space holding the known bytes is related to
+  `runSt`.
+* `run_path`: a path the executor accepts from `runSt` is a run of the reference machine from
+  `spaceVm`, ending successfully with register 0 and the units the path computes.
+* `exitSpec`, `run_lowerPath`: the circuit of the path's conditions and its register 0, and
+  what a satisfying witness of it establishes: the machine halts successfully from `spaceVm`
+  with register 0 the circuit's output. For a run that returns a nonzero code (a failing
+  instruction) that code is all the runtime keeps: `Svm.bpfExecute` then returns the
+  transaction context unchanged and `.fail (programError code)`.
+-/
+
+namespace SolanaLift.Path
+open Trjitt Trjitt.Sbpf Trjitt.MainnetBench Trjitt.Decompile Trjitt.Decompile.Sym
+open Dsig.Compiler.SlabCircuit
+
+set_option autoImplicit false
+
+/-- The facts of a shape the relation needs, on a space of `n` bytes: eleven registers, the
+first region at offset zero and writable, every region inside the space, the space under
+4 GiB. -/
+def RunShape.ok (sh : RunShape) (n : Nat) : Bool :=
+  sh.regs.size == 11 && sh.first.off == 0 && sh.first.writable && decide (n < 2 ^ 32) &&
+    sh.regions.all fun r => r.off + r.size ≤ n
+
+/-- The executor's context for runs of shape `sh` whose space bytes at the offsets of `known`
+are fixed. -/
+def runCtx (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
+    (known : List (Nat × UInt8)) : Ctx :=
+  let vm := scenarioVm image prog ByteArray.empty 0
+  { ver := prog.version, cfg := prog.cfg, code := [(0, prog.insns)]
+    stack := ⟨0x200000000, sh.stack⟩
+    heap := ⟨0x300000000, sh.heap⟩
+    input := ⟨inputBase + sh.first.off.toUInt64, sh.first.size⟩
+    rodata := ⟨vm.mem.rodata.vaddr, vm.mem.rodata.data.size⟩
+    known, ro := roOf image
+    ext := sh.rest.map fun r => ⟨inputBase + r.off.toUInt64, r.size, r.writable⟩ }
+
+/-- The executor's entry state: the shape's registers as constants, and the values the path
+takes for the addresses that are not constants (`Sym.addrOf`), in order. -/
+def runSt (prog : VerifiedProgram) (sh : RunShape) (gs : List UInt64) : St :=
+  { pc := prog.entryPc, regs := sh.regs.map .k, frames := #[], stack := [], heap := [],
+    input := [], used := 0, steps := 0, guesses := gs }
+
+/-- The environment of a path on the space `space`. -/
+def spaceEnv (prog : VerifiedProgram) (space : ByteArray) : Env :=
+  { ver := prog.version, input := space }
+
+/-! ## The entry relation -/
+
+theorem extract_size' {b : ByteArray} {a n : Nat} (h : a + n ≤ b.size) :
+    (b.extract a (a + n)).size = n := by
+  rw [ByteArray.size_extract]; omega
+
+theorem extract_get!' {b : ByteArray} {a n i : Nat} (h : a + n ≤ b.size) (hi : i < n) :
+    (b.extract a (a + n)).get! i = b.get! (a + i) := by
+  have bs : b.data.size = b.size := rfl
+  rw [Contract.get!_eq, Contract.get!_eq, ByteArray.data_extract, Array.getElem?_extract,
+    ite_eq_left (by omega)]
+
+/-- An input-space byte nothing has written evaluates to the space's byte. -/
+theorem inputByte_eval {known : List (Nat × UInt8)} {space : ByteArray}
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (cx : Ctx) (hk : cx.known = known)
+    (ver : Version) (k : Nat) :
+    ((inputByte cx k).eval { ver, input := space }).toUInt8 = space.get! k := by
+  unfold inputByte
+  rw [hk]
+  cases h : lookup known k with
+  | some v => simp only [E.eval]; rw [toUInt8_toUInt64]; exact (hknown k v h).symm
+  | none => simp only [E.eval]; rw [toUInt8_toUInt64]
+
+theorem ok_parts {sh : RunShape} {n : Nat} (h : sh.ok n = true) :
+    sh.regs.size = 11 ∧ sh.first.off = 0 ∧ sh.first.writable = true ∧ n < 2 ^ 32 ∧
+      ∀ r ∈ sh.regions, r.off + r.size ≤ n := by
+  simp only [RunShape.ok, Bool.and_eq_true, beq_iff_eq, Array.all_eq_true', decide_eq_true_eq] at h
+  exact ⟨h.1.1.1.1, h.1.1.1.2, h.1.1.2, h.1.2, h.2⟩
+
+theorem first_mem {sh : RunShape} (h : 0 < sh.regions.size) : sh.first ∈ sh.regions := by
+  unfold RunShape.first
+  rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem h, Option.getD_some]
+  exact Array.getElem_mem h
+
+theorem rest_mem {sh : RunShape} {i : Nat} (hi : i < sh.rest.size) : sh.rest[i] ∈ sh.regions := by
+  unfold RunShape.rest at hi ⊢
+  rw [Array.getElem_extract]
+  exact Array.getElem_mem _
+
+/-- **The entry states are related.** On any space holding the known bytes and every region of
+an `ok` shape, with any units. -/
+theorem run_entry_rel (image : LoadedElf) (prog : VerifiedProgram) {sh : RunShape}
+    {known : List (Nat × UInt8)} {space : ByteArray} (gs : List UInt64) (cu : Int64)
+    (hok : sh.ok space.size = true) (hne : 0 < sh.regions.size)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) :
+    Rel (runCtx image prog sh known) (spaceEnv prog space) cu.toInt (runSt prog sh gs)
+      (spaceVm image prog sh space cu) := by
+  obtain ⟨hregs, hoff, hw, hsmall, hfit⟩ := ok_parts hok
+  have hf := hfit _ (first_mem hne)
+  refine ⟨rfl, hregs, by simp [runSt, hregs], ?_, rfl, ?_, ?_,
+    zero_region _ _ sh.stack _ _ rfl rfl rfl (fun _ => rfl),
+    zero_region _ _ sh.heap _ _ rfl rfl rfl (fun _ => rfl),
+    ⟨rfl, extract_size' hf, hw, ?_⟩, ⟨rfl, rfl, ?_⟩, by simp [spaceVm, runCtx], ?_⟩
+  · intro i hi
+    show sh.regs[i]! = ((sh.regs.map E.k)[i]!).eval _
+    rw [getElem!_pos _ i (by omega), getElem!_pos _ i (by simp; omega), Array.getElem_map]
+    rfl
+  · intro i h
+    exact absurd h (Nat.not_lt_zero i)
+  · show cu.toInt = cu.toInt - ((0 : Nat) : Int)
+    omega
+  · intro j hj
+    show (space.extract sh.first.off (sh.first.off + sh.first.size)).get! j = _
+    rw [extract_get!' hf hj, hoff, Nat.zero_add]
+    simp only [St.cell, runSt, Log.byteAt, runCtx]
+    cases hk : lookup known j with
+    | some v => simp only [E.eval]; rw [toUInt8_toUInt64]; exact hknown j v hk
+    | none => simp only [E.eval, spaceEnv]; rw [toUInt8_toUInt64]
+  · intro j v h _
+    exact (lookup_map (fun i => image.rodata.get! i) _ j v h).symm
+  · intro i hi
+    have hi' : i < sh.rest.size := by simpa [runCtx] using hi
+    have hr := hfit _ (rest_mem hi')
+    have hx : (runCtx image prog sh known).ext[i]! =
+        ⟨inputBase + sh.rest[i].off.toUInt64, sh.rest[i].size, sh.rest[i].writable⟩ := by
+      rw [getElem!_pos (runCtx image prog sh known).ext i hi]
+      simp [runCtx]
+    have hs : (spaceVm image prog sh space cu).mem.extRegions[i]! = regionOf space sh.rest[i] := by
+      rw [getElem!_pos (spaceVm image prog sh space cu).mem.extRegions i (by simpa [spaceVm] using hi')]
+      simp [spaceVm]
+    rw [hx, hs]
+    refine ⟨rfl, extract_size' hr, rfl, fun j hj => ?_⟩
+    show (space.extract sh.rest[i].off (sh.rest[i].off + sh.rest[i].size)).get! j = _
+    rw [extract_get!' hr hj]
+    have hb : (runCtx image prog sh known).extBase i = sh.rest[i].off := by
+      have hlt : sh.rest[i].off < 2 ^ 64 := by omega
+      unfold Ctx.extBase
+      simp only [runCtx, Array.getElem?_map, Array.getElem?_eq_getElem hi', Option.map_some,
+        Option.getD_some, hoff]
+      rw [show ((0 : Nat).toUInt64) = 0 from rfl, UInt64.add_zero, UInt64.add_comm inputBase, UInt64.add_sub_cancel]
+      simp [Nat.toUInt64, Nat.mod_eq_of_lt hlt]
+    simp only [St.cell, runSt, extByteAt, Option.getD_none, hb]
+    exact (inputByte_eval hknown (runCtx image prog sh known) rfl prog.version _).symm
+
+
+/-- An `ok` shape has a first region: the default region is not writable. -/
+theorem ok_nonempty {sh : RunShape} {n : Nat} (h : sh.ok n = true) : 0 < sh.regions.size := by
+  obtain ⟨-, -, hw, -⟩ := ok_parts h
+  rcases Nat.eq_zero_or_pos sh.regions.size with h0 | h0
+  · have : sh.first = default := by
+      unfold RunShape.first
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_none (by omega)]
+      rfl
+    rw [this] at hw
+    cases hw
+  · exact h0
+
+/-- The context describes the program, when its slot table has one entry per slot. -/
+theorem runCtx_agrees (image : LoadedElf) (prog : VerifiedProgram) (sh : RunShape)
+    (known : List (Nat × UInt8)) (slots : prog.insns.size = prog.numSlots) :
+    Agrees (runCtx image prog sh known) prog :=
+  let h := entry_agrees image prog 0 [] slots
+  ⟨h.ver, h.cfg, h.code⟩
+
+/-! ## The run -/
+
+/-- **A path the executor accepts from a run's entry is a run.** `ran` is a symbolic run to the
+outermost exit from `runSt` for spaces of shape `sh` whose bytes at the offsets of `known` are
+fixed. Then on every space of that shape (`hok`) holding the known bytes (`hknown`) on which the
+path's conditions hold (`hc`), with units covering the path's budget (`hbud`), the reference
+machine halts successfully from `spaceVm`, with register 0 the path's final register 0 and the
+path's units spent.
+
+Who discharges the hypotheses: `slots` and `hsys` are facts of the program certificate and of
+the syscall handler (`sys_ok_builtin` for the built-in one); `ran` is the evaluation of
+`Sym.run`, a computation; `hok` is a computation on the shape; `hknown`, `hbud` and `hc` are
+the receiver's, of the input space and units it is given. -/
+theorem run_path {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
+    {final : St}
+    {conds : List Cond}
+    (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
+      hints [] = .ok (.exit final, rest, conds))
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
+    (hc : ∀ x ∈ conds, x.holds (spaceEnv prog space)) :
+    ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
+      out.regs[0]! = (final.regs[0]!).eval (spaceEnv prog space) ∧
+      out.cu.toInt = cu.toInt - final.used := by
+  obtain ⟨out, rel, k, hk⟩ :=
+    run_sound (p := prog) (sys := sys) (ρ := spaceEnv prog space) (c0 := cu.toInt)
+      (runCtx_agrees image prog sh known slots) rfl hsys hbud fuel _ _ hints [] _ rest conds
+      (run_entry_rel image prog gs cu hok (ok_nonempty hok) hknown) ran hc
+  exact ⟨out, k, hk, rel.regs 0 (by omega), rel.cu⟩
+
+/-- The path a run's exit asks the circuit to prove: the run's conditions and its register 0.
+A run that returns an error code leaves nothing else the runtime keeps: `Svm.bpfExecute`
+returns the transaction context it was given and `.fail (programError code)`. -/
+def exitSpec (ver : Version) (final : St) (conds : List Cond) : PathSpec :=
+  { ver, conds, outs := [final.regs[0]!] }
+
+/-- **A satisfied exit circuit is a run of the reference machine.** For a run of the executor to
+the outermost exit (`ran`), the circuit of its conditions and register 0 (`hc`), and any public
+words and witness satisfying it (`hsat`) whose first public words are the path's atoms on the
+space (`hin`): the reference machine halts successfully from `spaceVm` with register 0 the
+circuit's first output (a constant output is its constant and has no public word) and the
+path's units spent.
+
+Who discharges the hypotheses: `slots`, `hsys`, `ran`, `hok` as in `run_path`; `hc` is the
+lowering, a computation; `hsat` is what the proof system's verifier establishes; `hknown`,
+`hbud` and `hin` are the receiver's, of its input space, units and the public words. -/
+theorem run_lowerPath {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
+    {final : St}
+    {conds : List Cond}
+    (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
+      hints [] = .ok (.exit final, rest, conds))
+    {c : SlabCircuit} (hc : pathCircuit? (exitSpec prog.version final conds) = some c)
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : c.Sat pubIo w)
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
+    (hin : AtomsHold pubIo (spaceEnv prog space) (exitSpec prog.version final conds).atoms) :
+    ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
+      out.regs[0]!.toBitVec = ((exitSpec prog.version final conds).outputs pubIo).getD 0 0#64 ∧
+      out.cu.toInt = cu.toInt - final.used := by
+  obtain ⟨hconds, houts⟩ := pathCircuit_sound hc hsat (spaceEnv prog space) rfl hin
+  obtain ⟨out, k, hrun, hr0, hcu⟩ := run_path slots hsys ran cu hok hknown hbud hconds
+  refine ⟨out, k, hrun, ?_, hcu⟩
+  have := houts 0 (by simp [exitSpec])
+  rw [this, hr0]
+  rfl
+
+/-- **A satisfied lane of the exit circuit is a run.** For the lane form of the exit circuit
+(`hL`, `laneForm`, a computation) and a lane witness satisfying it (`hs`, the proof system's
+verifier) whose port forms evaluate to `pub` and `1` (`hp`): `run_lowerPath`'s conclusion on
+`pub`. -/
+theorem run_lane {image : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
+    (slots : prog.insns.size = prog.numSlots) (hsys : SysOk prog.cfg sys) {sh : RunShape}
+    {known : List (Nat × UInt8)} {gs : List UInt64} {budget fuel : Nat} {hints rest : List Bool}
+    {final : St}
+    {conds : List Cond}
+    (ran : run (runCtx image prog sh known) none (fun _ => false) budget fuel (runSt prog sh gs)
+      hints [] = .ok (.exit final, rest, conds))
+    {c : SlabCircuit} (hc : pathCircuit? (exitSpec prog.version final conds) = some c)
+    {c3 : Dsig.Compiler.SlabCall.Circuit} {forms : List Dsig.Compiler.SlabLinElim.PortForm}
+    {kept : Array Nat} (hL : laneForm c = some (c3, forms, kept))
+    {w f : Nat → BitVec 64} (hs : c3.Sat [] w) {pub : List (BitVec 64)}
+    (hp : forms.map (·.eval w f) = pub ++ [1#64])
+    {space : ByteArray} (cu : Int64) (hok : sh.ok space.size = true)
+    (hknown : ∀ j v, lookup known j = some v → space.get! j = v) (hbud : (budget : Int) ≤ cu.toInt)
+    (hin : AtomsHold pub (spaceEnv prog space) (exitSpec prog.version final conds).atoms) :
+    ∃ out k, (∀ F, runFuel prog sys (k + F) (spaceVm image prog sh space cu) = .halt .ok out) ∧
+      out.regs[0]!.toBitVec = ((exitSpec prog.version final conds).outputs pub).getD 0 0#64 ∧
+      out.cu.toInt = cu.toInt - final.used := by
+  obtain ⟨w', hw'⟩ := laneForm_sound hL hs hp
+  exact run_lowerPath slots hsys ran hc hw' cu hok hknown hbud hin
+
+end SolanaLift.Path
