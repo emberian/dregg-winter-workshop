@@ -348,18 +348,18 @@ theorem trPre_run (L : Layout) (inp : UInt64) (mem : GuestMem) (k : LcnfCode) (j
     obtain ⟨g, rfl⟩ : ∃ g, f' = g + 1 + 1 + 1 := ⟨f' - 3, by simp only [preFuel] at hf'; omega⟩
     simp only [trPre]
     rw [step_jpDecl, step_loadW (g + 1) env _ 0 vBase .b8 _ _ _ x mem hE.1 hE.2 hx',
-      step_if g _ _ .eq (tmp 0) (.litU64 0) x 0 _ _ (evalArgU64_var _ hx1) (evalArgU64_lit _ _),
+      step_if g _ _ .ne (tmp 0) (.litU64 0) x 0 _ _ (evalArgU64_var _ hx1) (evalArgU64_lit _ _),
       failOr_preFail_cons]
     by_cases h0 : x = 0
     · subst h0
       have hq : Pre.fail mem inp (.unlessZero off cs) = none := by simp [Pre.fail, hx]
-      have hj : evalJcc64 .eq (0 : UInt64) 0 = true := by simp [evalJcc64]
-      rw [hq, hj, ite_eq_left rfl]
+      have hj : evalJcc64 .ne (0 : UInt64) 0 = false := by simp [evalJcc64]
+      rw [hq, hj, ite_eq_right (by simp)]
       exact hJ _ hE1 g (by simp only [preFuel] at hf'; omega)
     · have hq : Pre.fail mem inp (.unlessZero off cs) = chkFail mem inp cs := by
         simp [Pre.fail, hx, h0]
-      have hj : evalJcc64 .eq x 0 = false := by simp [evalJcc64, h0]
-      rw [hq, hj, ite_eq_right (by simp)]
+      have hj : evalJcc64 .ne x 0 = true := by simp [evalJcc64, h0]
+      rw [hq, hj, ite_eq_left rfl]
       exact trChks_run L inp mem _ _ _ (f + preFuel ps + 1) (failOr_ne _ _ _ hP)
         (fun env' hE' => hJ env' hE' _ (Nat.le_refl _)) cs hcf hcm _ hE1 g
         (by simp only [preFuel] at hf'; omega)
