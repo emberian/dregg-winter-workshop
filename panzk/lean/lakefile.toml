@@ -131,3 +131,9 @@ root = "SpineBench"
 [[lean_exe]]
 name = "witnessed-call-emit"
 root = "WitnessedCallEmit"
+
+# The segment Step fragment and Join of the endpoint cycle (PanZk.Zkvm.CycleSegment), loaded by
+# panzk_zkvm::word_ivc::sem: `lake exe panzk-cycle-segment-emit ../crates/panzk-zkvm/artifacts`.
+[[lean_exe]]
+name = "panzk-cycle-segment-emit"
+root = "PanZk.Zkvm.CycleSegmentEmit"
