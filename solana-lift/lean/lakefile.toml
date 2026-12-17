@@ -1,0 +1,33 @@
+name = "solanaLift"
+version = "0.1.0"
+defaultTargets = ["SolanaLift", "solana-lift-emit", "solana-lift-replay"]
+
+# Proofs of lifted Solana program logic. trjitt (the verified sBPF JIT and its
+# decompiler) owns the lifting and the sBPF semantics; this project consumes
+# its theorems at a pinned commit and joins them to the word circuits of panzk.
+[[lean_lib]]
+name = "SolanaLift"
+globs = ["SolanaLift.+"]
+
+# Writes artifacts/spl_token_transfer.wprg.
+[[lean_exe]]
+name = "solana-lift-emit"
+root = "SolanaLiftEmit"
+
+# Certifies programs/spl_token.so and writes artifacts/spl_token_transfer.chain.
+[[lean_exe]]
+name = "solana-lift-replay"
+root = "SolanaLiftReplay"
+
+[[require]]
+name = "panzk"
+path = "../../panzk/lean"
+
+[[require]]
+name = "dsig"
+path = "../../dsig-v2/lean"
+
+[[require]]
+name = "trjitt"
+git = "https://github.com/emberian/trjitt.git"
+rev = "004e4e418f93f16aaae92b74cd2da0bb7d710b82"
