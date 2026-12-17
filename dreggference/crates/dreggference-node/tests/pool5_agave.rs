@@ -349,7 +349,7 @@ fn agave_payment() {
             }
             cost.send(
                 &relayer,
-                ix_zk_verify_crank_auto(&verifier, &vk, &stage, &data),
+                ix_zk_verify_crank_auto(&verifier, &vk, &stage),
             );
             if i % 20 == 0 {
                 println!("crank {i}");

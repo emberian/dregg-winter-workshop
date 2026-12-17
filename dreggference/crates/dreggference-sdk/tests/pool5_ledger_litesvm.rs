@@ -159,7 +159,7 @@ fn stage(
         if zk_stage_verified(&acc.data) {
             return pda;
         }
-        send(svm, &[ix_zk_verify_crank_auto(verifier, vk_pda, &pda, &acc.data)], writer);
+        send(svm, &[ix_zk_verify_crank_auto(verifier, vk_pda, &pda)], writer);
     }
     panic!("proof did not verify");
 }

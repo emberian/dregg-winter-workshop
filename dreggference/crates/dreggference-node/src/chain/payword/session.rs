@@ -146,7 +146,7 @@ impl Session {
                 Some(plan) => plan
                     .next(&stage, &verifier, h)
                     .ok_or_else(|| bad("invalid compact stage cursor"))?,
-                None => vec![ix_zk_verify_crank_auto(&verifier, &vk, &stage, h)],
+                None => vec![ix_zk_verify_crank_auto(&verifier, &vk, &stage)],
             };
             let kind = if write_offset(&ixs).is_some() {
                 Kind::Upload

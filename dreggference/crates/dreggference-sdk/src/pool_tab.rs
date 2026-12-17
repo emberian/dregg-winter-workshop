@@ -670,92 +670,18 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-// The WPRG row cost of these Pool5 circuit families was measured in
-// LiteSVM (tests/pool5_{payword102_and_relayer,coreceipt_flash}_litesvm.rs).
-// The keys are the SBF digests of the circuits dreggference-wire ships, so a
-// circuit regenerated from the Lean keeps its schedule; those tests check
-// that every crank still fits the transaction budget. Any other key keeps
-// the verifier's default row chunk.
-struct ProfiledKeys {
-    everyday: Vec<[u8; 32]>,
-    standard: Vec<[u8; 32]>,
-}
-
-fn profiled_keys() -> &'static ProfiledKeys {
-    use dreggference_wire::pool5_joinsplit::{pool5_joinsplit_sbf_vk, Pool5JoinSplitForm};
-    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256};
-    static KEYS: std::sync::OnceLock<ProfiledKeys> = std::sync::OnceLock::new();
-    KEYS.get_or_init(|| {
-        let digest = |vk: &(Vec<u8>, [u8; 32])| sbf_vk_digest(&HostKeccak256, &vk.0);
-        let joinsplit = |depth| {
-            pool5_joinsplit_sbf_vk(depth, Pool5JoinSplitForm::Flat)
-                .expect("dreggference-wire ships the flat JoinSplit at depths 2 and 12")
-                .1
-        };
-        let spend = digest(dreggference_wire::pool5::pool5_spend_d2_vk());
-        let fill = digest(dreggference_wire::coreceipt_flash::coreceipt_fill_d2_vk());
-        let consolidate = digest(dreggference_wire::pool5::pool5_consolidate_d2_vk());
-        ProfiledKeys {
-            // Segmented D12 PayWord: 260 rows peaked at 1,247,961 CU. The
-            // depth-ten Spine outbox pool key (POOL_SPEND_VK_DIGEST) also fits
-            // 260-row cranks; see svm_spine_vault.
-            everyday: vec![
-                digest(dreggference_wire::pool5_payword::pool5_payword_d2_vk()),
-                digest(dreggference_wire::pool5_payword::pool5_payword_d12_vk()),
-                spend,
-                joinsplit(2),
-                joinsplit(12),
-                fill,
-                consolidate,
-                dreggference_wire::pool_spend::POOL_SPEND_VK_DIGEST,
-            ],
-            standard: vec![spend, fill, consolidate],
-        }
-    })
-}
-
-fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
-    use dreggference_wire::anon_pool::ZK_RECEIPT_TIER_STANDARD128;
-    use dsig_solana_wire::wire::{STAGE_STATEMENTS_ROOT, STAGE_VK_DIGEST};
-    let digest = stage.get(STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT)?;
-    let listed = |keys: &[[u8; 32]]| keys.iter().any(|key| key == digest);
-    // Signed v1 LiteSVM packets peaked at 1.252M and 1.212M CU respectively.
-    match tier {
-        ZK_RECEIPT_TIER if listed(&profiled_keys().everyday) => Some(260),
-        // The prefix Spine rail is denser. 190 rows peak at 1.246M CU.
-        ZK_RECEIPT_TIER if digest == dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST => Some(190),
-        ZK_RECEIPT_TIER_STANDARD128 if listed(&profiled_keys().standard) => Some(90),
-        _ => None,
-    }
-}
-
-/// Select the crank schedule from the stage header. An unprofiled VK keeps
-/// the verifier's default row chunk. Callers can use [`ix_zk_verify_crank`]
-/// directly to override a schedule after a verifier program upgrade.
-pub fn ix_zk_verify_crank_auto(
-    verifier: &Address,
-    vk: &Address,
-    stage: &Address,
-    stage_data: &[u8],
-) -> Instruction {
-    use dsig_solana_wire::slab::{STEP_INNER_FINAL, STEP_OUTER, STEP_OUTER_CONST, STEP_WPRG_WEIGHTS};
-    use dsig_solana_wire::wire::{STAGE_CRANK_STEP, STAGE_TIER};
-    let tier = stage_data.get(STAGE_TIER).copied().unwrap_or(ZK_RECEIPT_TIER);
-    let phase = stage_data.get(ZK_STAGE_PHASE_OFF).copied().unwrap_or(ZK_PHASE_FROZEN);
-    let step = if phase == ZK_PHASE_FROZEN {
-        STEP_OUTER
-    } else {
-        stage_data.get(STAGE_CRANK_STEP).copied().unwrap_or(STEP_OUTER)
-    };
-    let rows = profiled_pool5_weights(stage_data, tier);
-    let (max_steps, row_chunk) = match step {
-        STEP_WPRG_WEIGHTS => (1, rows),
-        STEP_OUTER_CONST if tier == ZK_RECEIPT_TIER && rows.is_some() => (2, None),
-        // Merge inner final and ring switch on measured Standard128 keys too.
-        STEP_INNER_FINAL if tier == ZK_RECEIPT_TIER || rows.is_some() => (2, None),
-        _ => (1, None),
-    };
-    ix_zk_verify_crank(verifier, vk, stage, max_steps, row_chunk)
+/// Advance verification by as much as one transaction allows; anyone may send it. The verifier
+/// meters itself (`dsig_solana_wire::slab::Crank::Metered`): it keeps running equality, constant
+/// and weight rows and further sub-steps while the transaction's remaining compute covers the
+/// next unit, and leaves the fusible tail (the last tree and the final check) to the crank that
+/// reaches it or to the consumer ([`zk_stage_can_finish`]). Sign it with the full 1.4M compute
+/// limit; every key gets the same instruction, so no per-key schedule exists.
+pub fn ix_zk_verify_crank_auto(verifier: &Address, vk: &Address, stage: &Address) -> Instruction {
+    zk_ix(
+        verifier,
+        vec![AccountMeta::new_readonly(*vk, false), AccountMeta::new(*stage, false)],
+        vec![ZK_OP_VERIFY_CRANK, u8::MAX, 0, 0, 0, 0],
+    )
 }
 
 /// True when the slab's last polynomial check can run immediately before

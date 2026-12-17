@@ -7611,7 +7611,7 @@ mod tests {
         let verifier = Address::new_from_array([31; 32]);
         let vk = Address::new_from_array([32; 32]);
         let stage = Address::new_from_array([33; 32]);
-        let crank = ix_zk_verify_crank_auto(&verifier, &vk, &stage, &[0; 168]);
+        let crank = ix_zk_verify_crank_auto(&verifier, &vk, &stage);
         let freeze = ix_zk_freeze_vk(&verifier, &writer.pubkey(), &[34; 32]);
         for ix in [crank, freeze] {
             let hash = Hash::default();

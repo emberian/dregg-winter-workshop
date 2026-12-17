@@ -403,7 +403,7 @@ fn stage_and_crank_proof(
             break;
         }
         let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
-        let crank = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data);
+        let crank = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda);
         let cu = cost.send(svm, writer, &[crank]);
         remaining += 1;
         match by_step.iter_mut().find(|(l, _, _, _)| *l == lbl) {

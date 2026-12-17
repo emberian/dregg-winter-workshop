@@ -271,8 +271,9 @@ also covers a subsequent token withdrawal.
 | Refund including opcode 102 | 258,130 | 296,928 | 157 | 89,573,551 | 1,162,544 |
 
 The largest signed packet was 4,096 bytes. Totals exclude pool setup,
-deposits, failed controls and retries. The 260-row schedule applies only
-to the exact profiled Everyday80 digest. It took 89 cranks after upload,
+deposits, failed controls and retries. These figures used a fixed 260-row
+schedule for the profiled Everyday80 digest; cranks are now metered by the
+verifier for every key. It took 89 cranks after upload,
 down from 177. Weight evaluation alone fell from 64,489,118 CU to
 59,434,446 CU with the larger crank and then to 55,294,682 CU with
 the [five-product GF192 kernel](solana-row-compiler.md). Proof lengths vary. The collection upload included the

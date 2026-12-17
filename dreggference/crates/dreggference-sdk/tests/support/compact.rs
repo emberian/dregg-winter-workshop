@@ -150,7 +150,7 @@ pub(super) fn compare(
                 && !incomplete
             {
                 let mut fork = svm.clone();
-                let ix = ix_zk_verify_crank_auto(verifier, vk, &key, h);
+                let ix = ix_zk_verify_crank_auto(verifier, vk, &key);
                 expect_custom(
                     &send_err(&mut fork, &[ix], writer, &[writer]),
                     ERR_INCOMPLETE_UPLOAD,

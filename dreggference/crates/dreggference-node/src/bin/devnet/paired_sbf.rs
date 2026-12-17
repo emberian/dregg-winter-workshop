@@ -244,7 +244,7 @@ impl Bank {
             if zk_stage_verified(&account.data) {
                 break;
             }
-            let ix = ix_zk_verify_crank_auto(&self.verifier, &self.vk, &stage, &account.data);
+            let ix = ix_zk_verify_crank_auto(&self.verifier, &self.vk, &stage);
             cost.send(&mut self.svm, &self.relayer, &[ix]);
         }
         assert!(zk_stage_verified(

@@ -929,6 +929,34 @@ fn fill_eq_resumable<F: SlabExt>(
     None
 }
 
+/// Parents a metered equality crank expands between two reads of the meter.
+const EQ_UNIT: usize = 32;
+
+/// [`fill_eq_resumable`] under the crank meter: a fixed crank expands `budget` parents, a
+/// metered one expands [`EQ_UNIT`] parents at a time while the meter allows. Both resume from
+/// the same cursor and leave the same table.
+#[allow(clippy::too_many_arguments)]
+fn fill_eq_metered<F: SlabExt>(
+    buf: &mut [u8],
+    base_off: usize,
+    r: &[F],
+    count: usize,
+    (tile_bits, high): (usize, &mut [u8]),
+    mut cursor: usize,
+    budget: usize,
+    units: &mut Units,
+) -> Option<usize> {
+    if !units.metered() {
+        return fill_eq_resumable(buf, base_off, r, count, (tile_bits, high), cursor, budget);
+    }
+    loop {
+        cursor = fill_eq_resumable(buf, base_off, r, count, (tile_bits, &mut *high), cursor, EQ_UNIT)?;
+        if !units.more(0) {
+            return Some(cursor);
+        }
+    }
+}
+
 #[inline]
 fn mle_u64_from_scratch<F: SlabExt>(mut word: u64, scratch: &[u8], base_off: usize) -> F {
     let mut acc = F::ZERO;
@@ -1232,25 +1260,201 @@ fn stage_log_b(stage: &[u8]) -> Result<usize, u32> {
     Ok(bc.trailing_zeros() as usize)
 }
 
+/// How much work one crank transaction does.
+///
+/// `Chunks` stops every phase at its fixed chunk (`row_chunk` rows of weights, `0` for the
+/// verifier's default), so every machine takes the same steps: host replays and fixed schedules.
+/// `Metered` reads the transaction's remaining compute units (`sol_remaining_compute_units`) and
+/// keeps working, unit by unit and substep by substep, while more than `keep` units would remain
+/// after the next unit. A transaction that carries another instruction after the crank names that
+/// instruction's need as `keep`. Off chain there is no meter and a metered crank runs its substeps
+/// to their ends. Either way the stage passes through the same states; only where a crank stops
+/// differs, and every phase resumes from its cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Crank {
+    Chunks { row_chunk: usize },
+    Metered { keep: u64 },
+}
+
+/// Compute units left in the current transaction; unbounded off chain.
+#[inline(always)]
+fn compute_left() -> u64 {
+    #[cfg(target_os = "solana")]
+    {
+        // SAFETY: the syscall takes no arguments and only reads the meter.
+        unsafe { pinocchio::syscalls::sol_remaining_compute_units() }
+    }
+    #[cfg(not(target_os = "solana"))]
+    {
+        u64::MAX
+    }
+}
+
+/// Room left after a metered phase's last unit for its epilogue (cursor and accumulator
+/// writes, a partial output dot or bucket flush) and the instruction's return.
+const UNIT_MARGIN: u64 = 40_000;
+
+/// The meter of one crank. A phase asks [`Units::more`] before each unit; the answer is yes
+/// while the transaction keeps `keep + UNIT_MARGIN + extra` plus twice the dearest unit this
+/// phase has run. Fixed cranks always answer yes and stop at their chunk sizes.
+struct Units {
+    keep: Option<u64>,
+    last: u64,
+    dearest: u64,
+}
+
+impl Units {
+    fn new(crank: Crank) -> Self {
+        let keep = match crank {
+            Crank::Chunks { .. } => None,
+            Crank::Metered { keep } => Some(keep),
+        };
+        Self { keep, last: 0, dearest: 0 }
+    }
+
+    #[inline(always)]
+    fn metered(&self) -> bool {
+        self.keep.is_some()
+    }
+
+    /// Forget the previous phase's unit sizes.
+    fn phase(&mut self) {
+        self.last = 0;
+        self.dearest = 0;
+    }
+
+    #[inline(always)]
+    fn more(&mut self, extra: u64) -> bool {
+        let Some(keep) = self.keep else { return true };
+        let left = compute_left();
+        if self.last != 0 {
+            self.dearest = self.dearest.max(self.last.saturating_sub(left));
+        }
+        self.last = left;
+        left > keep + UNIT_MARGIN + extra + 2 * self.dearest
+    }
+
+    /// Do not count the work since the last read as a unit.
+    fn skip(&mut self) {
+        self.last = 0;
+    }
+
+    fn left(&self) -> u64 {
+        compute_left()
+    }
+}
+
 /// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step for
 /// [`TIER_EVERYDAY80`], [`TIER_STANDARD128`], [`TIER_EVM_UNIQUE80`], [`TIER_EVM_JOHNSON128`] or
-/// [`TIER_EVM_JOHNSON106`].
+/// [`TIER_EVM_JOHNSON106`], with each phase stopped at its fixed chunk (`row_chunk` weight rows,
+/// `0` for the default).
 pub fn verify_crank_step<H: Keccak256Oracle>(
     h: &H,
     vk: &VkView<'_>,
     stage: &mut [u8],
     row_chunk: usize,
 ) -> Result<bool, u32> {
+    verify_crank(h, vk, stage, 1, Crank::Chunks { row_chunk })
+}
+
+/// One crank: up to `max_steps` sub-steps. A fixed crank runs exactly that many (fewer if
+/// verification ends). A metered crank starts a further sub-step only when the transaction can
+/// afford it (`continue_metered`), and never starts the fusible tail (the last tree and the final
+/// check) as a continuation: that tail is left for its own crank or for the transaction that
+/// consumes the receipt, which the SDK schedules from the stage header (`zk_stage_can_finish`).
+pub fn verify_crank<H: Keccak256Oracle>(
+    h: &H,
+    vk: &VkView<'_>,
+    stage: &mut [u8],
+    max_steps: usize,
+    crank: Crank,
+) -> Result<bool, u32> {
     if stage.len() < STAGE_STATE_OFF {
         return Err(ERR_PROOF_FORMAT);
     }
-    match stage[STAGE_TIER] {
-        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
-            verify_crank_step_tier::<TierE80, H>(h, vk, stage, row_chunk)
+    let mut units = Units::new(crank);
+    let row_chunk = match crank {
+        Crank::Chunks { row_chunk } => row_chunk,
+        Crank::Metered { .. } => 0,
+    };
+    for k in 0..max_steps.max(1) {
+        let tier = stage[STAGE_TIER];
+        if k > 0 && units.metered() && !continue_metered(vk, stage, &units)? {
+            return Ok(false);
         }
-        TIER_STANDARD128 => verify_crank_step_tier::<TierS128, H>(h, vk, stage, row_chunk),
-        _ => Err(ERR_PROOF_FORMAT),
+        units.phase();
+        let done = match tier {
+            TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
+                verify_crank_step_tier::<TierE80, H>(h, vk, stage, row_chunk, &mut units)?
+            }
+            TIER_STANDARD128 => {
+                verify_crank_step_tier::<TierS128, H>(h, vk, stage, row_chunk, &mut units)?
+            }
+            _ => return Err(ERR_PROOF_FORMAT),
+        };
+        if done {
+            return Ok(true);
+        }
     }
+    Ok(false)
+}
+
+/// Whether a metered crank starts the stage's next sub-step.
+///
+/// Metered phases (equality tables, constants, weights, weight fold) stop themselves at the
+/// meter, so starting one needs only room for its first-crank setup. Every other sub-step runs
+/// whole, so it starts only below an upper bound of its cost: Everyday80 bounds measured on the
+/// largest Solana key (the depth-12 JoinSplit, `word_vars = 14`, run16 on a local Agave 4.5.0)
+/// with a fifth added; smaller keys cost less. Other tiers start no fixed sub-step as a
+/// continuation. A compact stage still being written starts nothing that reads past the head.
+fn continue_metered(vk: &VkView<'_>, stage: &[u8], units: &Units) -> Result<bool, u32> {
+    let step = stage[STAGE_CRANK_STEP];
+    let tier = stage[STAGE_TIER];
+    if stage[STAGE_PHASE] == PHASE_VERIFIED || step == STEP_FINAL_CHECK || step == STEP_DONE {
+        return Ok(false);
+    }
+    let e80 = matches!(
+        tier,
+        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106
+    );
+    // The last tree carries the final check where the tree crank fuses them (tailed keys and
+    // always-chunked tiers); elsewhere the final check is its own sub-step.
+    if step == STEP_INNER_TREES && (vk.wprg.needs_scratch_tail() || !e80) {
+        let layout_tier = if e80 { TierE80::TIER } else { TierS128::TIER };
+        let vars = vk.wprg.word_vars_for_tier(layout_tier) + stage_log_b(stage)?;
+        let trees = if e80 {
+            TierE80::params(tier, vars)
+        } else {
+            TierS128::params(tier, vars)
+        }
+        .ok_or(ERR_PROOF_FORMAT)?
+        .num_trees;
+        if stage[STAGE_TREE_CURSOR] as usize + 1 >= trees {
+            return Ok(false);
+        }
+    }
+    if stage[STAGE_LAYOUT] != 0
+        && rd_u32(stage, STAGE_WRITTEN) != rd_u32(stage, STAGE_PROOF_LEN)
+        && step >= STEP_RING_SWITCH
+        && step <= STEP_DONE
+    {
+        return Ok(false);
+    }
+    let bound: u64 = match step {
+        STEP_OUTER_EQ | STEP_INNER_EQ | STEP_OUTER_CONST | STEP_WPRG_WEIGHTS | STEP_WEIGHT_FOLD => {
+            150_000
+        }
+        _ if !e80 => return Ok(false),
+        STEP_OUTER => 300_000,
+        STEP_PUB_AND_INNER => 500_000,
+        STEP_INNER_FINAL | STEP_RING_SWITCH => 400_000,
+        STEP_BF_SUMCHECK => 800_000,
+        STEP_BF_WFINAL => 950_000,
+        STEP_TREE0_LEAVES | STEP_TREE0_MERKLE => 700_000,
+        STEP_INNER_TREES => 1_300_000,
+        _ => return Ok(false),
+    };
+    Ok(units.left() > units.keep.unwrap_or(0) + UNIT_MARGIN + bound)
 }
 
 fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
@@ -1258,6 +1462,7 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
     vk: &VkView<'_>,
     stage: &mut [u8],
     row_chunk: usize,
+    units: &mut Units,
 ) -> Result<bool, u32> {
     let phase = stage[STAGE_PHASE];
     if phase == PHASE_VERIFIED {
@@ -1307,6 +1512,7 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
         }
     };
     let row_chunk = match (row_chunk, tailed) {
+        (0, _) if units.metered() => usize::MAX,
         (0, false) => L::DEFAULT_ROW_CHUNK_VAL,
         (0, true) => L::DEFAULT_TAIL_ROW_CHUNK_VAL,
         (n, _) => n,
@@ -1332,26 +1538,26 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
         }
         STEP_WPRG_WEIGHTS => {
             if tailed {
-                crank_wprg_weights_bucketed::<L>(vk, stage, proof_len, row_chunk)?;
+                crank_wprg_weights_bucketed::<L>(vk, stage, proof_len, row_chunk, units)?;
             } else {
-                crank_wprg_weights::<L>(vk, stage, proof_len, row_chunk)?;
+                crank_wprg_weights::<L>(vk, stage, proof_len, row_chunk, units)?;
             }
             Ok(false)
         }
         STEP_OUTER_EQ if tailed || L::TIER == TIER_STANDARD128 => {
-            crank_outer_eq::<L>(vk, stage, proof_len)?;
+            crank_outer_eq::<L>(vk, stage, proof_len, units)?;
             Ok(false)
         }
         STEP_OUTER_CONST if tailed || L::TIER == TIER_STANDARD128 => {
-            crank_outer_const::<L>(vk, stage, proof_len)?;
+            crank_outer_const::<L>(vk, stage, proof_len, units)?;
             Ok(false)
         }
         STEP_INNER_EQ if tailed || L::TIER == TIER_STANDARD128 => {
-            crank_inner_eq::<L>(vk, stage, proof_len)?;
+            crank_inner_eq::<L>(vk, stage, proof_len, units)?;
             Ok(false)
         }
         STEP_WEIGHT_FOLD if tailed => {
-            crank_weight_fold::<L>(vk, stage, proof_len)?;
+            crank_weight_fold::<L>(vk, stage, proof_len, units)?;
             Ok(false)
         }
         STEP_SLIR_CONST if vk.n_blocks() > 0 => {
@@ -1623,7 +1829,12 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
 }
 
 #[inline(never)]
-fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+fn crank_outer_eq<L: TierLayout>(
+    vk: &VkView<'_>,
+    stage: &mut [u8],
+    proof_len: usize,
+    units: &mut Units,
+) -> Result<(), u32> {
     let (_, fv) = vk.flat_region();
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
@@ -1638,8 +1849,8 @@ fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     } else {
         &mut []
     };
-    if let Some(next) = fill_eq_resumable(
-        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, (TILE_BITS, high), cursor, budget,
+    if let Some(next) = fill_eq_metered(
+        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, (TILE_BITS, high), cursor, budget, units,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
@@ -1650,13 +1861,32 @@ fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
 }
 
 #[inline(never)]
-fn crank_outer_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+fn crank_outer_const<L: TierLayout>(
+    vk: &VkView<'_>,
+    stage: &mut [u8],
+    proof_len: usize,
+    units: &mut Units,
+) -> Result<(), u32> {
     let lo = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let gamma_word = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
-    let (part, hi) =
-        const_sum_rows::<L>(vk, small, tbl, lo, vk.wprg.num_and_rows, gamma_word, L::CONST_BUDGET);
+    let rows = vk.wprg.num_and_rows;
+    let (part, hi) = if units.metered() {
+        // Constant rows in units of a twentieth of the fixed budget, while the meter allows.
+        let mut part = L::F::ZERO;
+        let mut hi = lo;
+        loop {
+            let (p, next) = const_sum_rows::<L>(vk, small, tbl, hi, rows, gamma_word, L::CONST_BUDGET / 20);
+            part ^= p;
+            hi = next;
+            if hi >= rows || !units.more(0) {
+                break (part, hi);
+            }
+        }
+    } else {
+        const_sum_rows::<L>(vk, small, tbl, lo, rows, gamma_word, L::CONST_BUDGET)
+    };
     let acc = L::F::read_le(state_buf, L::ST_CONST_ACC) ^ part;
     if hi >= vk.wprg.num_and_rows {
         let scale_data = L::F::read_le(state_buf, L::ST_SCALE_DATA);
@@ -1992,7 +2222,12 @@ fn crank_pub_and_inner<L: TierLayout, H: Keccak256Oracle>(
 }
 
 #[inline(never)]
-fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+fn crank_inner_eq<L: TierLayout>(
+    vk: &VkView<'_>,
+    stage: &mut [u8],
+    proof_len: usize,
+    units: &mut Units,
+) -> Result<(), u32> {
     let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
@@ -2024,8 +2259,8 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     } else {
         (TILE_BITS, &mut small[..0])
     };
-    if let Some(next) = fill_eq_resumable(
-        tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, high, cursor, budget,
+    if let Some(next) = fill_eq_metered(
+        tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, high, cursor, budget, units,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
@@ -2289,6 +2524,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     stage: &mut [u8],
     proof_len: usize,
     row_chunk: usize,
+    units: &mut Units,
 ) -> Result<(), u32> {
     let row_cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
@@ -2300,11 +2536,15 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     } else {
         tbl_buckets::<L::F>(vk)
     };
-    let row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
+    let mut row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
 
     let tiles = if tiled::<L>(vk) { &small[..] } else { &[][..] };
     let mut i = row_cursor;
     while i < row_end {
+        if i > row_cursor && !units.more(0) {
+            row_end = i;
+            break;
+        }
         if !sparse && i + 5 <= row_end && chi_cycle(vk, i) {
             let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
             let first = i;
@@ -2320,13 +2560,18 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
             loop {
                 add_chi_cycle(vk, tbl, i, gamma, tiles);
                 i += 5;
-                if i + 5 > row_end || !chi_cycle(vk, i) || !contiguous(i) {
+                // The closing output dot costs about three products per 32-row tile plus the
+                // unaligned ends; keep room for it before taking another cycle.
+                let dot = 900 * (3 * (i - first) / TILE + 2 * TILE) as u64;
+                if i + 5 > row_end || !chi_cycle(vk, i) || !contiguous(i) || !units.more(dot) {
                     break;
                 }
             }
             let off = bk_off + 1024 * L::F::BYTES;
             let dot = output_dot::<L::F>(tiles, tbl, rho_w_off, first, start, i);
             (L::F::read_le(tbl, off) ^ dot).write_le(tbl, off);
+            // The dot was paid for above; it is not a unit.
+            units.skip();
             continue;
         }
         let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
@@ -2389,7 +2634,12 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
 }
 
 #[inline(never)]
-fn crank_weight_fold<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
+fn crank_weight_fold<L: TierLayout>(
+    vk: &VkView<'_>,
+    stage: &mut [u8],
+    proof_len: usize,
+    units: &mut Units,
+) -> Result<(), u32> {
     let mut slot = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
@@ -2411,11 +2661,15 @@ fn crank_weight_fold<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
 
     let mut acc = L::F::ZERO;
     let mut folded = 0usize;
-    while slot < 512 && folded < L::FOLD_OPS {
+    let cap = if units.metered() { usize::MAX } else { L::FOLD_OPS };
+    while slot < 512 && folded < cap {
         let va = L::F::read_le(tbl, bk_off + slot * L::F::BYTES);
         let vb = L::F::read_le(tbl, bk_off + (512 + slot) * L::F::BYTES);
         let vc = L::F::read_le(tbl, bk_off + (1024 + slot) * L::F::BYTES);
         if !(va.is_zero() && vb.is_zero() && vc.is_zero()) {
+            if folded > 0 && !units.more(0) {
+                break;
+            }
             let op = LeanShiftOp::decode((slot >> 6) as u8, (slot & 63) as u8)
                 .ok_or(ERR_PROOF_FORMAT)?;
             let sides = va ^ L::F::pre_mul_apply(&pre_gamma, vb) ^ L::F::pre_mul_apply(&pre_g2, vc);
@@ -2469,6 +2723,7 @@ fn crank_wprg_weights<L: TierLayout>(
     stage: &mut [u8],
     proof_len: usize,
     row_chunk: usize,
+    units: &mut Units,
 ) -> Result<(), u32> {
     let row_cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
@@ -2484,7 +2739,7 @@ fn crank_wprg_weights<L: TierLayout>(
         rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
     }
 
-    let row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
+    let mut row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
     let mut cache = SmallShiftCache::<L::F>::new();
     let g2 = gamma_word * gamma_word;
     let side_coeffs = [L::F::ONE, gamma_word, g2];
@@ -2495,6 +2750,10 @@ fn crank_wprg_weights<L: TierLayout>(
     let mut b_len = 0usize;
 
     for i in row_cursor..row_end {
+        if i > row_cursor && !units.more(0) {
+            row_end = i;
+            break;
+        }
         let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
         let mut r_keys = [0u16; 12];
         let mut r_xors = [L::F::ZERO; 12];
