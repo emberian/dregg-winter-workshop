@@ -755,6 +755,9 @@ impl ChainShieldedPool {
     /// Each recipient gets both slots even when one amount is zero.
     /// The host must authenticate the recipient descriptors at admission.
     /// Prepare every delivery before publishing any leaves or consuming locks.
+    /// D12Room.auction64 admits the settlement (distinct assets, nonzero,
+    /// distinct and unconsumed locks, nonzero commitments, capacity, both
+    /// vault balances) before anything changes.
     #[allow(clippy::too_many_arguments)]
     pub fn settle_funded_auction(
         &mut self,
@@ -771,32 +774,20 @@ impl ChainShieldedPool {
         if recipients.len() != locks.len() {
             return Err(DreggFiRouterError::InvalidConfig("expected a recipient per lock"));
         }
+        if locks.iter().any(|lock| lock.held.owner == [0; 32]) {
+            return Err(DreggFiRouterError::InvalidConfig("missing lock owner"));
+        }
         let tree = match self.chain {
             ChainDomain::LayerlessSpine { .. } => TREE_LAYERLESS_SPINE,
             _ => TREE_POOL5_L1,
         };
-        if assets[0] == assets[1] {
-            return Err(Pool5Error::AssetMismatch.into());
-        }
-        for lock in locks {
-            if lock.held.key == [0; 32] || lock.held.owner == [0; 32] {
-                return Err(DreggFiRouterError::InvalidConfig("missing lock or owner"));
-            }
-            if self.consumed_auction_locks.contains(&lock.held.key) {
-                return Err(DreggFiRouterError::DarkCoord("auction lock already consumed".into()));
-            }
-        }
         let issued = dark_fba::funded::FundedBatch::freeze(cert.batch_address, salt, terms, locks)
             .and_then(|mut book| book.settle(cert, now))
             .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
-        let capacity = 1u64 << (2 * self.tree.depth());
-        if u64::from(self.tree.len()) + 2 * issued.len() as u64 > capacity {
-            return Err(Pool5Error::PoolFull.into());
-        }
-        let mut balances = assets.map(|asset| self.vault_balance(&asset));
         let mut deliveries = Vec::with_capacity(issued.len());
         let mut memos = Vec::with_capacity(issued.len() * 2);
         let mut commitments = Vec::with_capacity(issued.len() * 2);
+        let mut totals = [0u128; 2];
         let mut rng = os_xof_rng()?;
         for (holding, recipient) in issued.into_iter().zip(recipients) {
             let amounts = [holding.goods, holding.quote];
@@ -806,12 +797,8 @@ impl ChainShieldedPool {
                 DrgPool5Note::standard(assets[i], amounts[i], holding.owner, salt)
             });
             for (i, note) in notes.iter().enumerate() {
-                balances[i] = balances[i].checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
-                let cm = note.commitment();
-                if cm == [0; 32] {
-                    return Err(Pool5Error::ZeroLeaf.into());
-                }
-                commitments.push(cm);
+                totals[i] += u128::from(note.amount);
+                commitments.push(note.commitment());
             }
             let first_leaf = self.tree.len() + commitments.len() as u32 - 2;
             let first_memo = self.published_memos.len() + memos.len();
@@ -821,15 +808,30 @@ impl ChainShieldedPool {
             deliveries.push(AuctionDelivery { first_leaf, first_memo, memo_hash });
             memos.extend([first, second]);
         }
-        // SparsePool5Tree::insert rejects only a zero leaf or insufficient
-        // capacity. Preflight both for the whole book without cloning the tree.
+        let keys: Vec<[u8; 32]> = locks.iter().map(|lock| lock.held.key).collect();
+        let balances = assets.map(|asset| self.vault_balance(&asset));
+        admitted(ledger::admit_auction(&ledger::AuctionFacts {
+            assets: assets[0] != assets[1],
+            nonzero: !keys.contains(&[0; 32]),
+            distinct: !keys.iter().enumerate().any(|(i, key)| keys[..i].contains(key)),
+            unspent: !keys.iter().any(|key| self.consumed_auction_locks.contains(key)),
+            cms: !commitments.contains(&[0; 32]),
+            // Every note above is built with one of the two assets.
+            same: true,
+            leaves: self.tree.len(),
+            cap: self.capacity(),
+            n: commitments.len(),
+            balances,
+            totals,
+        }))?;
         for cm in commitments {
-            let (_, root) = self.tree.insert(cm).expect("preflighted auction leaf");
-            self.leaf_commitments.push(cm);
-            self.record_root(self.tree.len(), root);
+            self.append_leaf(cm);
         }
-        self.vault_balances.extend(assets.into_iter().zip(balances));
-        self.consumed_auction_locks.extend(locks.iter().map(|lock| lock.held.key));
+        // Admitted: each new balance is below 2^64.
+        for ((asset, bal), total) in assets.into_iter().zip(balances).zip(totals) {
+            self.vault_balances.insert(asset, bal + total as u64);
+        }
+        self.consumed_auction_locks.extend(keys);
         self.published_memos.extend(memos);
         Ok(deliveries)
     }

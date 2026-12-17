@@ -13,7 +13,13 @@ use std::{
     process::Command,
 };
 
-const EXPORTS: [&str; 4] = ["dww_d12_room", "dww_d12_split", "dww_d12_onward", "dww_d12_step"];
+const EXPORTS: [&str; 5] = [
+    "dww_d12_room",
+    "dww_d12_split",
+    "dww_d12_onward",
+    "dww_d12_step",
+    "dww_d12_auction",
+];
 
 fn run(command: &mut Command) -> Vec<u8> {
     let output = command
@@ -74,7 +80,9 @@ fn main() {
             "extern uint64_t dww_d12_split(uint64_t,uint64_t);\n",
             "extern uint64_t dww_d12_onward(uint64_t,uint64_t,uint64_t);\n",
             "extern uint8_t dww_d12_step(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,",
-            "uint8_t,uint8_t,uint8_t,uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n"
+            "uint8_t,uint8_t,uint8_t,uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n",
+            "extern uint8_t dww_d12_auction(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,",
+            "uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n"
         ),
     )
     .unwrap();
