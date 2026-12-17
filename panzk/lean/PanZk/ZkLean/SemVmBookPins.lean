@@ -29,9 +29,9 @@ open PanZk.Zkvm.SemVmBookDigest
 def bookDigestHex (book : PanZk.Zkvm.SemVmRegionsEmit.SemBook) : String :=
   String.join ((bookDigest book).map hexByte)
 
-def zkLeanSemBookDigestHex : String := "a8c28e83698e7a3bf5e91d96d9f39d093333760277e89491995b94e7d571966aec2f1d4aa1530a5883852ab6eb88d59a"
+def zkLeanSemBookDigestHex : String := "41b0070991a1560ee7523effaa94f7e9094bc5fa49e14c2b09a12594a6571a855dff21e8e6bbf5071559fbf78a316289"
 
-def zkHolSemBookDigestHex : String := "d828bf2458d02b2216ac2c5cba8a8857f79b826952c74301e8cea194ebf2f20d09398e7c2a7fd253d5eb0b499ab0a273"
+def zkHolSemBookDigestHex : String := "9850c50c17967d31ad33bb4c0b312523c89fd52ba0c6595fc78903b1f6a53af4260692c87cc15055798979b56357e4bd"
 
 #guard bookDigestHex zkLeanSemBook == zkLeanSemBookDigestHex
 #guard bookDigestHex zkHolSemBook == zkHolSemBookDigestHex
