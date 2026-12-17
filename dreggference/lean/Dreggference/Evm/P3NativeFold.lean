@@ -36,20 +36,20 @@ private def step := 0x4c0
 private def stop := 0x4e0
 private def wt := 0x500
 private def prep := 0x700
--- ExitP's 128-column base rows need 128 weight words from `wt`, so its
+-- ExitP's 64-column base rows need 64 weight words from `wt`, so its
 -- caches and accumulators sit higher (`big`).
-private def prepAt (big : Bool) := if big then 0x1500 else prep
+private def prepAt (big : Bool) := if big then 0xd00 else prep
 private def accum := 0xa00
 private def out := 0x1c00
-private def accumAt (big : Bool) := if big then 0x1800 else accum
-private def outAt (big : Bool) := if big then 0x2400 else out
+private def accumAt (big : Bool) := if big then 0x1000 else accum
+private def outAt (big : Bool) := if big then 0x2200 else out
 private def table := 0xa000
 
 #guard accum + 96*43 ≤ out
 #guard out + 32*(14*43 + 10*31 + 6*22) ≤ table
-#guard wt + 32*128 ≤ prepAt true ∧ prepAt true + 3*192 ≤ accumAt true
+#guard wt + 32*64 ≤ prepAt true ∧ prepAt true + 3*192 ≤ accumAt true
 #guard accumAt true + 96*27 ≤ outAt true
-#guard outAt true + 32*((27 + 17) + (9*27 + 6*17)) ≤ table
+#guard outAt true + 32*((27 + 18) + (10*27 + 6*18)) ≤ table
 
 -- The first weight variable controls adjacent symbols. The remaining
 -- variables double the tensor in place, matching adjacent-pair interpolation.
@@ -244,11 +244,12 @@ def prog (rate : Nat) : EvmProg :=
   else if rate == 8 then scheduled 27 22 17 21 19 18 13 9 768 16 23
   else { fns := #[], main := check (c 0) }
 
--- ExitP binds 16 packed variables as 7, 3 and a final 6: 27 base rows of
--- 128 symbols (fold draws 11 to 17, 9 selector bits of a 17-bit index), then
--- 17 rows of 8 extension symbols (draws 20 to 22, 6 bits of 19). 29 draws.
+-- ExitP binds 16 packed variables as 6, 4 and a final 6: 27 base rows of
+-- 64 symbols (fold draws 11 to 16, 10 selector bits of an 18-bit index),
+-- then 18 rows of 16 extension symbols (draws 19 to 22, 6 bits of 18). 29
+-- draws.
 def exit1 : EvmProg :=
-  framed true (29*24) [(27, 11, 128, 17, 9), (17, 20, 8, 19, 6)]
+  framed true (29*24) [(27, 11, 64, 18, 10), (18, 19, 16, 18, 6)]
 
 theorem prog_refines (rate : Nat) (code : ByteArray)
     (hc : (prog rate).compile = .ok code)
