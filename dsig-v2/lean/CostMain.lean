@@ -2,6 +2,8 @@ import Dsig.Cost.Hiding
 import Dsig.Cost.PlanTable
 import Dsig.Cost.Profile
 import Dsig.Cost.LevelRates
+import Dsig.Cost.FieldWidth
+import Dsig.ConcreteSecurity.CommonRows
 
 /-!
 `cost-model`: the Lean cost model of the proof system, run compiled.
@@ -20,6 +22,10 @@ import Dsig.Cost.LevelRates
   hiding leads of `everyday80`, `common128` and `classical128`: one-core prover time, and at 32, 40
   and 48-byte digests the expected bytes, the opening's Solana compute units and upload
   transactions and its calldata gas.
+* `cost-model field-width from to`: the challenge field's least width per row set and size, and at
+  192, 256 and 320 bits the least query count meeting the tier or the term that rules it out, with
+  the bytes at that symbol width (`Dsig.Cost.FieldWidth`); the largest numerator a term outside the
+  opening may have per tier and width, and those terms' numerators.
 * `cost-model profile-grind from to`: chain rows of `everyday80` and `common128` at most 16, 24 and
   30 grinding bits, on a 12-core prover and on a single-thread one.
 * `cost-model profile-rows-write from to`: writes the `common128` rows, transparent and hiding,
@@ -450,6 +456,50 @@ def levelsBestCmd (lo hi : Nat) : IO UInt32 := do
         out.flush
   return 0
 
+
+open Dsig.Cost.FieldWidth in
+/-- `cost-model field-width lo hi`: per row set (tier and destination) and size, the row's least
+challenge-field width, and at `192`, `256` and `320` bits the least query count meeting the tier
+(or the term that rules the width out) with its expected bytes at `b / 8`-byte symbols; then the
+largest numerator a term outside the opening may have per tier and width, and the terms' numerators
+by size. -/
+def fieldWidthCmd (lo hi : Nat) : IO UInt32 := do
+  let out ← IO.getStdout
+  let widths := [192, 256, 320]
+  let sets : List (String × List Row) :=
+    [ ("e80-chain", everydayChainRows), ("e80-offchain", everydayOffchainRows),
+      ("e80-hiding-chain", everydayHidingChainRows), ("e80-hiding-offchain", everydayHidingOffchainRows),
+      ("common128-chain", commonChainRows), ("common128-offchain", commonOffchainRows),
+      ("classical128", shippedRows.filter (·.target == .classical128)),
+      ("classical128-hiding", hidingRows.filter (·.target == .classical128)),
+      ("qrom128", shippedRows.filter (·.target == .qrom128)),
+      ("qrom128-hiding", hidingRows.filter (·.target == .qrom128)),
+      ("qrom148", (shippedRows.filter (·.target == .qrom128)).map fun r => { r with target := .qrom148 }) ]
+  IO.println ("set\tn\trate\tq320\tleast_width\t" ++ "\t".intercalate (widths.map fun b => s!"w{b}"))
+  for (name, rows) in sets do
+    for r in rows.filter (fun r => lo ≤ r.bitVars && r.bitVars ≤ hi) do
+      let cols := widths.map fun b =>
+        match leastQueriesAt b r with
+        | none => s!"no({bindingTerm b r})"
+        | some t =>
+          let row := { r with queries := t }
+          let bytes := ((⟨row, .merged, .full⟩ : Opening).expectedBytes 1 row.target.digestBytes (b / 8)).total
+          s!"q{t},{bytes.round.toUInt64}B"
+      let lw := match leastWidth r with | some w => toString w | none => "-"
+      IO.println (s!"{name}\t{r.bitVars}\t1/{2 ^ r.logInvRate}\t{(leastQueriesAt 320 r).getD 0}\t{lw}\t" ++
+        "\t".intercalate cols)
+    out.flush
+  IO.println ("\ntier\t" ++ "\t".intercalate (widths.map fun b => s!"max_numer_w{b}"))
+  for t in [Target.everyday80, .common128, .classical128, .qrom128, .qrom148] do
+    IO.println (s!"{t.code}\t" ++ "\t".intercalate (widths.map fun b => toString (CoTerm.maxNumerAt b t)))
+  IO.println ("\nn\tterm\tnumer\t" ++ "\t".intercalate (widths.map fun b => s!"admits_w{b}(e80,c128,c,q,q148)"))
+  for n in [lo:hi+1] do
+    for c in coTerms n do
+      IO.println (s!"{n}\t{c.name}\t{c.numer}\t" ++ "\t".intercalate (widths.map fun b =>
+        String.join ([Target.everyday80, .common128, .classical128, .qrom128, .qrom148].map fun t =>
+          if c.admitsAt b t then "Y" else "n")))
+  return 0
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["rows"] => rowsCmd
@@ -461,6 +511,7 @@ def main (args : List String) : IO UInt32 := do
   | ["levels", a, b] => levelsCmd a.toNat! b.toNat!
   | ["levels-best", a, b] => levelsBestCmd a.toNat! b.toNat!
   | ["profile", a, b] => profileCmd a.toNat! b.toNat!
+  | ["field-width", a, b] => fieldWidthCmd a.toNat! b.toNat!
   | ["profile-grind", a, b] => profileGrindCmd a.toNat! b.toNat!
   | ["profile-rows-write", a, b] => profileRowsWriteCmd a.toNat! b.toNat!
   | ["everyday-rows-write", a, b] => everydayRowsWriteCmd a.toNat! b.toNat!
