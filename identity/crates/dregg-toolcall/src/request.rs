@@ -1,12 +1,18 @@
 //! The request a broker sends for an admitted call: `PanZk.WitnessedCall.requestBytes` of the
-//! capability with its body skeleton rendered (`render`), and the byte ranges the notary's seats
-//! must not see.
+//! capability with its body skeleton rendered (`render`), the byte ranges the notary's seats must
+//! not see, and the layout blocks a witnessed-call proof checks the request against. The layout is
+//! Lean's `requestPieces` and `layoutBlocks`, compiled ([`crate::layout`]); this module fills its
+//! runs and compares a notarized request with it.
 
 use core::ops::Range;
+use std::collections::BTreeMap;
 
 use zeroize::Zeroizing;
 
 use crate::capability::{Capability, HeaderValue, HoleView, Piece};
+use crate::layout::{self, RPiece, Template};
+
+pub use crate::layout::esc;
 
 /// Why a request could not be assembled for an admitted call: the broker's registration of the
 /// capability lacks a value it needs.
@@ -24,32 +30,6 @@ pub enum RenderError {
     Shown(Vec<u8>),
 }
 
-/// RFC 8785 §3.2.2.2: one byte of a string value as it is written inside the quotes
-/// (`PanZk.WitnessedCall.escByte`).
-fn esc_byte(b: u8, out: &mut Vec<u8>) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    match b {
-        b'"' => out.extend_from_slice(b"\\\""),
-        b'\\' => out.extend_from_slice(b"\\\\"),
-        8 => out.extend_from_slice(b"\\b"),
-        9 => out.extend_from_slice(b"\\t"),
-        10 => out.extend_from_slice(b"\\n"),
-        12 => out.extend_from_slice(b"\\f"),
-        13 => out.extend_from_slice(b"\\r"),
-        0..=31 => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]),
-        _ => out.push(b),
-    }
-}
-
-/// A string value as it is written inside the quotes (`esc`).
-pub fn esc(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    for &b in s {
-        esc_byte(b, &mut out);
-    }
-    out
-}
-
 /// One slot as a caller fills it: the name, the value, and what a verifier is told of it. A
 /// committed view's commitment is `TurboSHAKE256(salt ‖ esc value, 0x2A)[0..32]` (`HoleAgrees`,
 /// `dsig_calltree::commit::segment_commit` of [`esc`] of the value), which whoever holds the salt
@@ -61,93 +41,42 @@ pub struct SlotFill {
     pub view: HoleView,
 }
 
-/// An assembled request: its bytes and the ranges kept from the notary's seats, in order.
+/// The lengths of a request's runs (`bodyLens`, `credLens`): of each hidden or committed hole's
+/// escaped value and of each credential. With the template and the slot views they fix the
+/// request's layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunLengths {
+    pub holes: BTreeMap<u64, u64>,
+    pub credentials: BTreeMap<u64, u64>,
+}
+
+/// An assembled request: its bytes, the ranges kept from the notary's seats in order, and its run
+/// lengths.
 pub struct Filled {
     pub text: Zeroizing<Vec<u8>>,
     pub private: Vec<Range<usize>>,
+    pub lengths: RunLengths,
 }
 
-/// A run of a request whose bytes are kept from the notary's seats.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Run {
-    /// Credential header value `i`.
-    Cred(u64),
-    /// The escaped value of body hole `i`.
-    Hole(u64),
+fn template(cap: &Capability) -> Template<'_> {
+    Template { method: &cap.method, target: &cap.target, host: &cap.server, headers: &cap.headers, skel: &cap.skel }
 }
 
-/// A request as `PanZk.WitnessedCall.RequestLayout` lays it out: public literal bytes, private
-/// runs, and the decimal body length of `Content-Length`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Seg {
-    Lit(Vec<u8>),
-    Run(Run),
-    ContentLength,
+/// The pieces of the request of a call on `cap` with slot views `args` and run lengths `lengths`
+/// (`requestPieces`), as the compiled layout writes them.
+fn pieces_words(cap: &Capability, args: &[(Vec<u8>, HoleView)], lengths: &RunLengths) -> Zeroizing<Vec<u64>> {
+    layout::piece_words(
+        &template(cap),
+        &|i| cap.view(args, i),
+        &|i| lengths.holes.get(&i).copied().unwrap_or(0),
+        &|i| lengths.credentials.get(&i).copied().unwrap_or(0),
+    )
 }
 
-/// The head's segments and the body's, for a call whose slot views are `args`: a shown hole is
-/// the literal escaped value, any other hole a private run (`holePiece`).
-fn layout(cap: &Capability, args: &[(Vec<u8>, HoleView)]) -> (Vec<Seg>, Vec<Seg>) {
-    let mut head = Vec::new();
-    let lit = |head: &mut Vec<Seg>, b: &[u8]| match head.last_mut() {
-        Some(Seg::Lit(l)) => l.extend_from_slice(b),
-        _ => head.push(Seg::Lit(b.to_vec())),
-    };
-    lit(&mut head, &cap.method);
-    lit(&mut head, b" ");
-    lit(&mut head, &cap.target);
-    lit(&mut head, b" HTTP/1.1\r\nHost: ");
-    lit(&mut head, &cap.server);
-    lit(&mut head, b"\r\n");
-    for (name, value) in &cap.headers {
-        lit(&mut head, name);
-        lit(&mut head, b": ");
-        match value {
-            HeaderValue::Shown(v) => lit(&mut head, v),
-            HeaderValue::Credential(i) => head.push(Seg::Run(Run::Cred(*i))),
-        }
-        lit(&mut head, b"\r\n");
-    }
-    lit(&mut head, b"Content-Length: ");
-    head.push(Seg::ContentLength);
-    lit(&mut head, b"\r\n\r\n");
-    let mut body = Vec::new();
-    for piece in &cap.skel {
-        match piece {
-            Piece::Lit(s) => lit(&mut body, s),
-            Piece::Hole(i) => match cap.view(args, *i) {
-                HoleView::Shown(v) => lit(&mut body, &esc(&v)),
-                _ => body.push(Seg::Run(Run::Hole(*i))),
-            },
-        }
-    }
-    (head, body)
-}
-
-/// Write `segs` to `out`, each private run as `run` gives it, recording its range when it is not
-/// empty.
-fn write_segs(
-    segs: &[Seg],
-    out: &mut Vec<u8>,
-    private: &mut Vec<Range<usize>>,
-    content_length: usize,
-    run: &mut dyn FnMut(&Run) -> Result<Zeroizing<Vec<u8>>, RenderError>,
-) -> Result<(), RenderError> {
-    for seg in segs {
-        match seg {
-            Seg::Lit(b) => out.extend_from_slice(b),
-            Seg::ContentLength => out.extend_from_slice(content_length.to_string().as_bytes()),
-            Seg::Run(r) => {
-                let bytes = run(r)?;
-                let start = out.len();
-                out.extend_from_slice(&bytes);
-                if out.len() > start {
-                    private.push(start..out.len());
-                }
-            }
-        }
-    }
-    Ok(())
+/// **The layout blocks of a call's request** (`layoutBlocks views (requestPieces …)`): what the
+/// witnessed-call proof's request check hashes and a receiver recomputes, four words a block.
+pub fn layout_blocks(cap: &Capability, args: &[(Vec<u8>, HoleView)], lengths: &RunLengths) -> Vec<[u64; 4]> {
+    layout::layout_blocks(&pieces_words(cap, args, lengths))
 }
 
 /// Assemble the request of a call on `cap` (`requestBytes cap.method cap.target cap.server
@@ -165,111 +94,145 @@ pub fn render(
         return Err(RenderError::Shown(s.name.clone()));
     }
     let args: Vec<(Vec<u8>, HoleView)> = slots.iter().map(|s| (s.name.clone(), s.view.clone())).collect();
-    let (head, body_segs) = layout(cap, &args);
-    let mut run = |r: &Run| -> Result<Zeroizing<Vec<u8>>, RenderError> {
-        match r {
-            Run::Cred(i) => {
-                let cred = credential(*i).ok_or(RenderError::Credential(*i))?;
-                if cred.iter().any(|b| !(0x20..=0x7e).contains(b)) {
-                    return Err(RenderError::CredentialNotPrintable(*i));
-                }
-                Ok(cred)
-            }
-            Run::Hole(i) => {
-                let value = match cap.slots.iter().find(|(_, h)| h == i) {
-                    Some((name, _)) => slots
-                        .iter()
-                        .find(|s| &s.name == name)
-                        .map(|s| s.value.clone())
-                        .ok_or_else(|| RenderError::Slot(name.clone()))?,
-                    None => pinned(*i).ok_or(RenderError::Pinned(*i))?,
-                };
-                Ok(Zeroizing::new(esc(&value)))
-            }
+    // The escaped values of the holes not shown, and the credentials, with their lengths.
+    let mut runs: BTreeMap<u64, Zeroizing<Vec<u8>>> = BTreeMap::new();
+    let mut lengths = RunLengths::default();
+    for piece in &cap.skel {
+        let Piece::Hole(i) = piece else { continue };
+        if matches!(cap.view(&args, *i), HoleView::Shown(_)) || runs.contains_key(i) {
+            continue;
         }
-    };
-    let mut body = Zeroizing::new(Vec::new());
-    let mut body_private = Vec::new();
-    write_segs(&body_segs, &mut body, &mut body_private, 0, &mut run)?;
+        let value = match cap.slots.iter().find(|(_, h)| h == i) {
+            Some((name, _)) => slots
+                .iter()
+                .find(|s| &s.name == name)
+                .map(|s| s.value.clone())
+                .ok_or_else(|| RenderError::Slot(name.clone()))?,
+            None => pinned(*i).ok_or(RenderError::Pinned(*i))?,
+        };
+        let escaped = esc(&value);
+        lengths.holes.insert(*i, escaped.len() as u64);
+        runs.insert(*i, escaped);
+    }
+    let mut creds: BTreeMap<u64, Zeroizing<Vec<u8>>> = BTreeMap::new();
+    for (_, value) in &cap.headers {
+        let HeaderValue::Credential(i) = value else { continue };
+        let cred = credential(*i).ok_or(RenderError::Credential(*i))?;
+        if cred.iter().any(|b| !(0x20..=0x7e).contains(b)) {
+            return Err(RenderError::CredentialNotPrintable(*i));
+        }
+        lengths.credentials.insert(*i, cred.len() as u64);
+        creds.insert(*i, cred);
+    }
     let mut text = Zeroizing::new(Vec::new());
     let mut private = Vec::new();
-    write_segs(&head, &mut text, &mut private, body.len(), &mut run)?;
-    let at = text.len();
-    text.extend_from_slice(&body);
-    private.extend(body_private.into_iter().map(|r| r.start + at..r.end + at));
-    Ok(Filled { text, private })
+    for piece in layout::read_pieces(&pieces_words(cap, &args, &lengths)) {
+        let start = text.len();
+        let run = match piece {
+            RPiece::Lit(b) => {
+                text.extend_from_slice(&b);
+                false
+            }
+            RPiece::Body { hole, .. } => {
+                text.extend_from_slice(&runs[&hole]);
+                true
+            }
+            RPiece::Cred { index, .. } => {
+                text.extend_from_slice(&creds[&index]);
+                true
+            }
+        };
+        if run && text.len() > start {
+            private.push(start..text.len());
+        }
+    }
+    Ok(Filled { text, private, lengths })
 }
 
 /// Why a notarized request template is not a call's request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateMismatch {
-    /// The public bytes differ from the capability's at this position.
+    /// The public bytes differ from the layout's at this position.
     Public(usize),
-    /// A private range is not where the layout has a private run, or one is left over.
+    /// The private ranges are not the layout's non-empty runs; the first that differs starts here.
     Range(usize),
     /// A private byte of the template is not zero.
     NotRedacted(usize),
-    /// `Content-Length` is not the body's length.
-    Length,
+}
+
+/// The run lengths a notarized request shows: the credentials' from the start of the request
+/// (they precede the body), the body runs' from its end, each the private range that starts (or
+/// ends) where the run would, else zero. [`check_template`] then compares the whole request with
+/// the layout these lengths give, so a wrong reading is a mismatch, never an acceptance.
+fn read_lengths(pieces: &[RPiece], body: usize, text_len: usize, private: &[Range<usize>]) -> RunLengths {
+    let mut lengths = RunLengths::default();
+    let (head, tail) = pieces.split_at(pieces.len() - body);
+    let mut pos = 0usize;
+    let mut ranges = private.iter().peekable();
+    for piece in head {
+        match piece {
+            RPiece::Cred { index, .. } => {
+                if let Some(r) = ranges.next_if(|r| r.start == pos) {
+                    lengths.credentials.insert(*index, r.len() as u64);
+                    pos = r.end;
+                }
+            }
+            p => pos += p.len(),
+        }
+    }
+    let rest: Vec<&Range<usize>> = ranges.collect();
+    let mut ranges = rest.into_iter().rev().peekable();
+    let mut pos = text_len;
+    for piece in tail.iter().rev() {
+        match piece {
+            RPiece::Body { hole, .. } => {
+                if let Some(r) = ranges.next_if(|r| r.end == pos) {
+                    lengths.holes.insert(*hole, r.len() as u64);
+                    pos = r.start;
+                }
+            }
+            p => pos = pos.saturating_sub(p.len()),
+        }
+    }
+    lengths
 }
 
 /// **Is this the request of the call?** `text` and `private` are a request as every notary seat
 /// checked it (`panzk_zktls::pqtlsn_receipt::VerifiedReceipt::requests`: the plaintext with every
 /// private byte zero, and the private ranges). They are the capability's request for slot views
-/// `args` when every public byte is the layout's literal byte (shown slot values and pinned shown
-/// holes included, `Content-Length` the body's length), and the private ranges are exactly the
-/// non-empty private runs of the layout: the credential header values and the hidden and committed
-/// hole values (`RequestLayout`'s pieces, whose filling is `requestBytes`, `requestPieces_fill`).
-pub fn check_template(cap: &Capability, args: &[(Vec<u8>, HoleView)], text: &[u8], private: &[Range<usize>]) -> Result<(), TemplateMismatch> {
-    let (head, body) = layout(cap, args);
-    let mut pos = 0usize;
-    let mut ranges = private.iter().peekable();
-    let mut length_at = None;
-    let mut body_start = 0usize;
-    for (k, seg) in head.iter().chain(body.iter()).enumerate() {
-        if k == head.len() {
-            body_start = pos;
-        }
-        match seg {
-            Seg::Lit(b) => {
-                let end = pos.checked_add(b.len()).ok_or(TemplateMismatch::Public(pos))?;
-                if text.get(pos..end) != Some(b.as_slice()) {
-                    return Err(TemplateMismatch::Public(pos));
-                }
-                pos = end;
-            }
-            Seg::ContentLength => {
-                let digits = text[pos.min(text.len())..].iter().take_while(|b| b.is_ascii_digit()).count();
-                if digits == 0 {
-                    return Err(TemplateMismatch::Public(pos));
-                }
-                length_at = Some(pos..pos + digits);
-                pos += digits;
-            }
-            Seg::Run(_) => {
-                if let Some(r) = ranges.peek().filter(|r| r.start == pos) {
-                    if r.end <= r.start || r.end > text.len() {
-                        return Err(TemplateMismatch::Range(pos));
-                    }
-                    if let Some(z) = (r.start..r.end).find(|&i| text[i] != 0) {
-                        return Err(TemplateMismatch::NotRedacted(z));
-                    }
-                    pos = r.end;
-                    ranges.next();
+/// `args` when, for the run lengths they show, `text` is the layout's pieces (`requestPieces`,
+/// whose filling is `requestBytes`, `requestPieces_fill`) with every run zero and every literal
+/// byte in place (shown slot values, pinned shown holes, `Content-Length` included), and the
+/// private ranges are exactly the layout's non-empty runs: the credential header values and the
+/// hidden and committed hole values. Returns those run lengths, which fix the call's layout
+/// blocks ([`layout_blocks`]).
+pub fn check_template(
+    cap: &Capability,
+    args: &[(Vec<u8>, HoleView)],
+    text: &[u8],
+    private: &[Range<usize>],
+) -> Result<RunLengths, TemplateMismatch> {
+    let zero_runs = layout::read_pieces(&pieces_words(cap, args, &RunLengths::default()));
+    let lengths = read_lengths(&zero_runs, cap.skel.len(), text.len(), private);
+    let mut expected = Vec::with_capacity(text.len());
+    let mut runs = Vec::new();
+    for piece in layout::read_pieces(&pieces_words(cap, args, &lengths)) {
+        let start = expected.len();
+        match piece {
+            RPiece::Lit(b) => expected.extend_from_slice(&b),
+            p => {
+                expected.resize(start + p.len(), 0);
+                if p.len() > 0 {
+                    runs.push(start..expected.len());
                 }
             }
         }
     }
-    if let Some(r) = ranges.next() {
-        return Err(TemplateMismatch::Range(r.start));
+    if let Some(k) = (0..runs.len().max(private.len())).find(|&k| runs.get(k) != private.get(k)) {
+        return Err(TemplateMismatch::Range(private.get(k).or(runs.get(k)).map_or(0, |r| r.start)));
     }
-    if pos != text.len() {
-        return Err(TemplateMismatch::Public(pos));
+    if let Some(p) = (0..text.len().max(expected.len())).find(|&p| text.get(p) != expected.get(p)) {
+        return Err(if runs.iter().any(|r| r.contains(&p)) { TemplateMismatch::NotRedacted(p) } else { TemplateMismatch::Public(p) });
     }
-    let length = length_at.ok_or(TemplateMismatch::Length)?;
-    if text[length] != *(text.len() - body_start).to_string().as_bytes() {
-        return Err(TemplateMismatch::Length);
-    }
-    Ok(())
+    Ok(lengths)
 }
-
