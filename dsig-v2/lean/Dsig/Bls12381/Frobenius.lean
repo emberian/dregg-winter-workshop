@@ -156,6 +156,26 @@ theorem Fp.pow_p_pow (a : Fp) : ∀ n : Nat, a ^ (p ^ n) = a
   | 0 => by simp only [Nat.pow_zero, Semiring.pow_one]
   | n + 1 => by rw [Nat.pow_succ, pow_mul', Fp.pow_p_pow a n, Fp.pow_p]
 
+/-- `a ^ (p - 1) = 1` for `a ≠ 0`. -/
+theorem Fp.pow_p_sub_one {a : Fp} (ha : a ≠ 0) : a ^ (p - 1) = 1 := by
+  have h := Fp.pow_p a
+  rw [congrArg (fun e => a ^ e) (show p = (p - 1) + 1 by decide), Semiring.pow_succ] at h
+  have h0 : (a ^ (p - 1) - 1) * a = 0 := by
+    generalize a ^ (p - 1) = e at h ⊢; grind
+  rcases Dsig.Sidecar.Prime.fin_mul_eq_zero p_prime h0 with h1 | h1
+  · grind
+  · exact absurd h1 ha
+
+/-- `Fp.inv` is the inverse of every nonzero element. -/
+theorem Fp.mul_inv {a : Fp} (ha : a ≠ 0) : a * Fp.inv a = 1 := by
+  unfold Fp.inv
+  dsimp only
+  split
+  · next h => rw [CommSemiring.mul_comm]; exact h
+  · rw [Fp.invPow, powBin_eq, CommSemiring.mul_comm, ← Semiring.pow_succ,
+      show p - 2 + 1 = p - 1 by decide]
+    exact Fp.pow_p_sub_one ha
+
 /-! ## Lifting a Frobenius power through an extension -/
 
 theorem Quad.natCast_eq {K : Type} [CommRing K] {β : K} (n : Nat) :
