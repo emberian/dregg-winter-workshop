@@ -250,7 +250,6 @@ section lists
 variable {env : Env F} (hw : WordsOk env.w)
 include hw
 
-omit [LawfulCommRing F] in
 theorem k_lt (i : Nat) (hi : i < 9) (k : Nat) (hk : k < cntN env.w i) : k < 2 ^ 32 :=
   Nat.lt_trans hk (cnt_lt hw i hi)
 
