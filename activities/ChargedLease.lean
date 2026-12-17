@@ -353,7 +353,10 @@ theorem selection_history (h : History m q s fees payments t) :
       | lapsed => exact .record ih ((lower_iff (.inl rfl)).mp go).1
     | _ => exact .stutter ih
 
-theorem conservation (h : History m q s fees payments t) :
+/-- The debits and bank payments recorded along a history are exactly the
+change in the head's debit and payment fields. The decision never grants a
+charge once the head is charged, nor a collection once it is paid. -/
+theorem effects_match_head (h : History m q s fees payments t) :
     s.debits q ++ fees = t.debits q ∧ s.paid.toList ++ payments = t.paid.toList := by
   induction h with
   | start => simp
@@ -372,7 +375,7 @@ committed debit can outlive an interruption before external settlement.
 Neither kind of effect can occur twice. -/
 theorem at_most_once (h : History m q s fees payments t) :
     fees.length ≤ 1 ∧ payments.length ≤ 1 := by
-  obtain ⟨spent, paid⟩ := conservation h
+  obtain ⟨spent, paid⟩ := effects_match_head h
   have a := congrArg List.length spent
   have b := congrArg List.length paid
   simp only [List.length_append] at a b
@@ -429,7 +432,7 @@ theorem high_payment {tx : String} (h : History m q s fees payments t)
     fees = [m.tick] ∧ payments = [(m.tick, tx)] ∧ t.paid = some (m.tick, tx) ∧
     t.stage = .charged ∧ ∃ a : Answer, Fits m a ∧
       t.chosen = some (.fulfilled a.result) ∧ Bound m q t.row (some a.result) := by
-  obtain ⟨spent, bank⟩ := conservation h
+  obtain ⟨spent, bank⟩ := effects_match_head h
   simp only [unpaid, Option.toList_none, List.nil_append] at bank
   have settled : t.paid = some (m.tick, tx) := by
     rw [bank] at paid
@@ -490,7 +493,7 @@ theorem low_payment {k : Nat} {tx : String} (h : History m q s fees payments t)
     (paid : (k, tx) ∈ payments) (lower : k ≠ m.tick) :
     fees = [] ∧ payments = [(k, tx)] ∧ t.paid = some (k, tx) ∧
       t.chosen = some .lapsed ∧ 0 < k ∧ k + 1 = m.tick := by
-  have bank := (conservation h).2
+  have bank := (effects_match_head h).2
   simp only [unpaid, Option.toList_none, List.nil_append] at bank
   have settled : t.paid = some (k, tx) := by rw [bank] at paid; simpa using paid
   have result := paid_lapse h unpaid settled lower

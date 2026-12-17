@@ -9,6 +9,10 @@ program counter is required by the executable.
 
 An effect can change the state and then fail. Both continuations are
 skipped on that path, even when an irreversible write has occurred.
+
+`link` is the Lean meaning of those functions. The printer `Emit.direct`
+in Main.lean that writes them as Rust text is tested by CheckRust.rs,
+which recovers each function's call tree and compares it with the source.
 -/
 namespace Activity.Native
 
