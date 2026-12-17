@@ -1,0 +1,9 @@
+snapshot version 
+slot 482658441
+bank hash 8M52K544caa5rLGFSXUKqwzkUkwFRgM5QpNWMQSvqLLs
+block id HzKfDyWnrEH7obAXg2xnwmh7mu54AjUkuf8KsPLCcVUG
+signature count 1088
+capitalization 639435466011164162
+lamports per signature 5000
+block height 460660400
+lattice hash blake3 4pLbyM7Mg6BGytwHhPcE7UZkvcHrSjSobrUj91Wt3yAh

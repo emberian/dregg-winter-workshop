@@ -327,14 +327,16 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
     }
     log(&format!("{} active features the model knows; {} it does not: {:?}", features.len(), unknown.len(), unknown));
 
-    // One context per block, each with the sysvars, builtins and Alpenglow accounts and the
-    // accounts its own transactions can read, as of the snapshot; the first also with the vote
-    // accounts and the feature accounts.
+    // One context per block with the accounts its own transactions can read, as of the
+    // snapshot, that no earlier context holds; the first also with the builtins, the Alpenglow,
+    // vote and feature accounts.
     let write = |name: String, bytes: &[u8]| -> Result<(), String> {
         let p = out.join(name);
         fs::write(&p, bytes).map_err(|e| format!("writing {}: {e}", p.display()))
     };
     let mut parent = m.clone();
+    let sysvar_owner = b58("Sysvar1111111111111111111111111111111111111");
+    let mut held: HashSet<Key> = HashSet::new();
     for (i, b) in chain.iter().enumerate() {
         let (mut k, t) = block_keys(b);
         for tk in &t {
@@ -351,6 +353,12 @@ pub fn cmd_capture(a: &CaptureArgs) -> Result<(), String> {
         if i == 0 {
             accounts.extend(feature_accounts.iter().map(|(k, v)| (*k, v.clone())));
         }
+        // An account an earlier context holds is left out: a chained replay takes an account
+        // from the dump only if no earlier block had it in view (Svm `Chain.replayChild`), and
+        // program loading does not depend on a context's own accounts (`Exec.executeBlock_eq`
+        // holds for any program cache). The sysvars stay in every context: Svm reads rent and
+        // the epoch schedule from each context before it chains it.
+        accounts.retain(|k, a| a.owner == sysvar_owner || held.insert(*k));
         let ctx = blockctx::Context { block: b, parent: &parent, accounts: &accounts, features: features.clone(), t1: &t1, t2: &t2 };
         let pb = blockctx::blockctx(&ctx);
         let footer = b.footer().unwrap();
