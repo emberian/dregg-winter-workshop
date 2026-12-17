@@ -198,9 +198,12 @@ No prepared plan or historical Plonky3 checkout is required. To use the
 Node Wasm runner, omit `POOL5_CHROME`. Optional `ATOMIC_PLAN` and
 `DREGGFI_WASM_OUT` reuse a matching local plan and built modules.
 [The bootstrap](../../evm/script/PaymentBootstrap.sol) still uses solc.
-[The S03 linker](../../lean/Dreggference/Evm/P3LocalLink.lean) pins a public
-ordinary wiring tape recovered from the original deployment. Its semantic
-equivalence to the graph is a remaining compiler obligation.
+[The S03 linker](../../lean/Dreggference/Evm/P3LocalLink.lean) deploys the
+ordinary wiring tape that [P3OrdinaryTape](../../lean/Dreggference/Evm/P3OrdinaryTape.lean)
+compiles from the S03 graph, byte for byte the original deployment's. The
+test `ordinary_tape_matches_the_ordinary_terms` runs it at sampled points
+against the ordinary part of `p3_native_wire::evaluate`. That the tape
+computes the multilinear extension of the S03 weights is not yet a theorem.
 
 The browser wallet creates the transfer and both withdrawal proofs in Wasm.
 The native verifier independently checks the transfer. A new wallet reconstructs

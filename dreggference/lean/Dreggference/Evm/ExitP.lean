@@ -71,13 +71,13 @@ private def wiring (data : ByteArray) :
   return (P3NativeOrdinary.book tape.size words.toList, p, ← sparse (← plan.getObjVal? "extraKernel"))
 
 /-- The router's ExitP AIR is the module at `first + 21`, its ExitP PCS the one at `first + 17`. -/
-def linkAt (chain deployer first : Nat) (tape graph : ByteArray) :
+def linkAt (chain deployer first : Nat) (graph : ByteArray) :
     Except String (List (String × EvmProg)) := do
   P3LocalLink.checkChain chain
   let addr := fun i => P3LocalLink.create deployer (first + i)
   let (book, ordinary, extra) ← wiring graph
   let s03 ← P3LocalLink.linkAt deployer first
-    (fun l => NativePayment.atomicWithExit chain l (addr 21) (addr 17)) tape
+    (fun l => NativePayment.atomicWithExit chain l (addr 21) (addr 17))
   return s03 ++ [
     ("exit_ring", P3ExitRing.prog),
     ("exit_transcript", P3ExitTranscript.profile (addr 12) true),

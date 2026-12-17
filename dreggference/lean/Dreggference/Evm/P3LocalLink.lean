@@ -8,6 +8,7 @@ import Dreggference.Evm.P3NativeConstraints
 import Dreggference.Evm.P3NativePCS
 import Dreggference.Evm.P3NativeRegular
 import Dreggference.Evm.P3NativeOrdinary
+import Dreggference.Evm.P3OrdinaryTape
 import Dreggference.Evm.P3NativeAir
 import Lean.Data.Json
 
@@ -18,7 +19,8 @@ initialization arguments come from the deployment planner, so emit the bare
 vault program here. `linkAtomic chain deployer first` is the atomic schedule
 for any chain, deployer and first nonce. `linkSepolia` is the published Sepolia
 schedule: deployer `0xcffa…5500` from nonce 4 with the deferred-publication
-router on chain 11155111.
+router on chain 11155111. The ordinary wiring book and its plan are
+`P3OrdinaryTape.tape` and `P3OrdinaryTape.plan`, compiled from the S03 graph.
 -/
 namespace Dreggference.Evm.P3LocalLink
 set_option autoImplicit false
@@ -32,28 +34,11 @@ def create (sender nonce : Nat) : Nat :=
 def sepoliaDeployer := 0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500
 def vk := 0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45
 
--- P3LocalLink.tape is the public data returned by the S03 ordinary book
--- (runtime Keccak 3c7447a220aca481584f48fdd6fcf142cbaf2c0e055517ca39669a6f961a613e).
--- The first 125 tagged instructions generate the two bit-weight blocks.
--- The remaining instructions alternate length-prefixed XOR and product runs.
-private def ordinary : P3NativeOrdinary.Plan := {
-  size := 20656
-  digest := 0xe5084cd947eb44c5f3005efa9b9eba733cba6a23cc5d56a338da215fc47cae75
-  n := 92
-  first := 500
-  slots := 5243
-  bits0 := 185
-  bits1 := 153
-  constantAt := 5236
-  matrixAt := 5242
-}
-
-def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) (tape : ByteArray) :
+def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     Except String (List (String × EvmProg)) := do
   if first + 21 ≥ 128 then throw "the schedule needs nonces below 128"
   let addr := fun i => create deployer (first + i)
-  if tape.size != ordinary.size || (keccak256Word tape.data.toList).toNat != ordinary.digest then
-    throw "unexpected S03 ordinary wiring tape"
+  let tape := P3OrdinaryTape.tape
   let mut words := #[]
   for i in [0:(tape.size+31)/32] do
     let chunk := tape.extract (32*i) (32*i+32)
@@ -70,7 +55,7 @@ def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) (ta
     ("pcs", P3NativePCS.profile true pcs false),
     ("regular", P3NativeRegular.prog),
     ("book", P3NativeOrdinary.book tape.size words.toList),
-    ("ordinary", P3NativeOrdinary.prog (addr 7) ordinary),
+    ("ordinary", P3NativeOrdinary.prog (addr 7) P3OrdinaryTape.plan),
     ("air", P3NativeAir.profile true vk (addr 6) (addr 8) 0),
     ("router", router ⟨pool, addr 9, addr 5, vk⟩),
     ("vault", NativePayment.paymentVault)]
@@ -80,10 +65,10 @@ def checkChain (chain : Nat) : Except String Unit :=
   if chain = 0 || chain ≥ 2^64 then throw "chain id must be in 1 .. 2^64 - 1" else pure ()
 
 /-- The atomic S03 schedule on `chain`: every delivery publishes the root. -/
-def linkAtomic (chain deployer first : Nat) (tape : ByteArray) :
+def linkAtomic (chain deployer first : Nat) :
     Except String (List (String × EvmProg)) := do
   checkChain chain
-  linkAt deployer first (NativePayment.atomicDelivery chain) tape
+  linkAt deployer first (NativePayment.atomicDelivery chain)
 
 /-- The published Sepolia schedule, reproduced for its deployment record. -/
 def linkSepolia := linkAt sepoliaDeployer 4 (NativePayment.deferredDelivery 11155111)
