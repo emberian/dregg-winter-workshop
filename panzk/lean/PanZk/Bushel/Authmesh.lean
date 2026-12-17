@@ -1004,6 +1004,37 @@ def satisfiedBy (gate : AuthmeshPolicyGate) (consumed : List DischargeKey)
   ctx.verifiedEra.toNat ≤ gate.maxEra.toNat ∧
   ∃ consumed', ctx.consumeUsedDischarges consumed reqTarget = some consumed'
 
+/-- A gate requires at least one operation. Only then does `satisfiedBy` tie a claimant to the
+gate's root (`satisfiedBy_actsFor_root`); a gate that requires none is satisfied the same way
+whatever its root is (`satisfiedBy_root_irrelevant`). A consumer refuses to pin a gate that does
+not require one (`gateRequiresOps64_iff` in `PanZk.Authmesh.DecisionSound` is its check). -/
+def RequiresOps (gate : AuthmeshPolicyGate) : Prop := gate.requiredOpsMask ≠ 0
+
+/-- **A gate that requires no operation does not depend on its root:** a context satisfies it
+exactly when it satisfies the same gate with any other root. -/
+theorem satisfiedBy_root_irrelevant {gate : AuthmeshPolicyGate} (h : ¬ gate.RequiresOps)
+    (root : PrincipalId) (consumed : List DischargeKey) (ctx : AuthCtx) (reqTarget : Target) :
+    gate.satisfiedBy consumed ctx reqTarget ↔
+      ({ gate with root := root } : AuthmeshPolicyGate).satisfiedBy consumed ctx reqTarget := by
+  have h0 : gate.requiredOpsMask = 0 := Classical.not_not.mp h
+  simp [satisfiedBy, h0, BitVec.getLsbD_zero]
+
+/-- **A gate that requires an operation is satisfied only by a context that does one of its
+required operations for the gate's root, on the requested object.** -/
+theorem satisfiedBy_actsFor_root {gate : AuthmeshPolicyGate} (h : gate.RequiresOps)
+    {consumed : List DischargeKey} {ctx : AuthCtx} {reqTarget : Target}
+    (hs : gate.satisfiedBy consumed ctx reqTarget) :
+    ∃ bit, bit < 64 ∧ gate.requiredOpsMask.getLsbD bit = true ∧
+      ctx.actsForSelf reqTarget bit = gate.root := by
+  have hbit : ∃ bit, bit < 64 ∧ gate.requiredOpsMask.getLsbD bit = true := by
+    refine Classical.byContradiction fun hno => h (BitVec.eq_of_getLsbD_eq fun i hi => ?_)
+    rw [show (0 : BitVec 64).getLsbD i = false by simp]
+    cases hb : gate.requiredOpsMask.getLsbD i
+    · rfl
+    · exact absurd ⟨i, hi, hb⟩ hno
+  obtain ⟨bit, hlt, hb⟩ := hbit
+  exact ⟨bit, hlt, hb, hs.2.2.1 bit hb⟩
+
 /-- Executable transition form of `AuthmeshPolicyGate`: checks target binding, scope coverage,
 era bound, and strict used-discharge consumption, returning the updated consumed-discharge set
 atomically (closing the one-shot discharge transition seam). -/

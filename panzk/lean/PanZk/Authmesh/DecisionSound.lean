@@ -408,6 +408,13 @@ theorem gateFrame64_iff (gate : AuthmeshPolicyGate) (ctx : AuthCtx) (reqTarget :
     rw [ht]
     exact ⟨⟨⟨rfl, rfl⟩, hc⟩, he⟩
 
+/-- `gateRequiresOps64` on a gate's mask is `AuthmeshPolicyGate.RequiresOps`. -/
+theorem gateRequiresOps64_iff (gate : AuthmeshPolicyGate) :
+    gateRequiresOps64 (w gate.requiredOpsMask) = true ↔ gate.RequiresOps := by
+  have e : gateRequiresOps64 (w gate.requiredOpsMask) = !(w gate.requiredOpsMask == w 0) := rfl
+  rw [e, w_beq]
+  simp [AuthmeshPolicyGate.RequiresOps]
+
 /-- **A policy gate is satisfied exactly when its frame holds, each of the 64 operation bits it
 requires is done for its root, and the discharges are consumed.** Bits past 63 need no check:
 no mask has one. -/
