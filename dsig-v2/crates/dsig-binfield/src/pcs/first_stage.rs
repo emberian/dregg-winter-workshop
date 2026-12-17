@@ -125,8 +125,9 @@ impl ClaimBanks {
     }
 }
 
-/// `sum_u X^u phi(e lanes[u])`: the ring-switching contraction of `sum_u X^u (x) e lanes[u]`.
-fn contract(lanes: &[BinExt; 64], e: BinExt, phi: &PhiLut) -> BinExt {
+/// `sum_u X^u phi(e lanes[u])`: the ring-switching contraction of `sum_u X^u (x) e lanes[u]`; for
+/// the lanes of a table at a point `z`, the table's inner product with the weight `phi(e z^.)`.
+pub(crate) fn contract(lanes: &[BinExt; 64], e: BinExt, phi: &PhiLut) -> BinExt {
     let mut acc = BinExt::ZERO;
     for u in (0..64).rev() {
         acc = acc.mul_x() ^ phi.apply(e * lanes[u]);

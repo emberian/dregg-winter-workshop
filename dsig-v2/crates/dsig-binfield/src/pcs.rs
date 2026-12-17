@@ -3373,6 +3373,35 @@ fn final_evaluator<'a>(
     }
 }
 
+/// The code of the stage that starts at fold step `step`: the polynomial with the `2^m` low
+/// novel-basis coefficients `low` and the high one `high` at index `2^m` (`m = word_vars - step`)
+/// on the step-`step` domain of `2^(m + log_inv_rate)` points, one additive transform per limb, as
+/// [`final_codeword`] encodes the final polynomial. A stage's `k` affine folds of the code before
+/// it are this code of the polynomial the folds left (a fold of `Enc(p)` is `Enc` of the folded
+/// `p`), which [`fold_code`] computes from the code.
+pub(crate) fn encode_stage(params: &BinPcsParams, subs: &Subspaces, step: usize, low: &[BinExt], high: BinExt) -> Vec<BinExt> {
+    let m = params.word_vars - step;
+    assert_eq!(low.len(), 1 << m, "the stage's low coefficients");
+    let vars = m + 1;
+    let d = m + params.log_inv_rate;
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..vars).map(|s| subs.byte_luts(step + s)).collect();
+    let mut out = vec![BinExt::ZERO; 1 << d];
+    for limb in 0..5 {
+        let mut row = vec![GF2_64::ZERO; 1 << vars];
+        for (r, x) in row.iter_mut().zip(low) {
+            *r = x.0[limb];
+        }
+        row[1 << m] = high.0[limb];
+        let code = additive_fft_luts(&bit_reversed(&row), d, &luts, 0);
+        par::for_each_chunk_mut(&mut out, 1 << 14, |off, part| {
+            for (o, &c) in part.iter_mut().zip(&code[off..]) {
+                o.0[limb] = c;
+            }
+        });
+    }
+    out
+}
+
 /// One entry of [`final_codeword`]. The low novel-basis coefficients are multilinear
 /// monomial coefficients in the successive subspace coordinates. Each pair consumes
 /// one coordinate and the domain index loses its low bit. The lone high coefficient

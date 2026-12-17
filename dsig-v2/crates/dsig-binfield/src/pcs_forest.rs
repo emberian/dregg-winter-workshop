@@ -217,63 +217,6 @@ fn table_sigma(lanes: &[[BinExt; 64]], powers: &[BinExt], pows: &[BinExt; 320]) 
     ring_sigma(&combined, pows)
 }
 
-const CHUNK: usize = 1 << 12;
-
-/// `(c0, c2)` of one pair of an index round: `<a, wa>` and `<a + b, wa + wb>`.
-fn pair_terms<P: Coeffs>(a: &[P], b: &[P], wa: &[BinExt], wb: &[BinExt], lift: impl Fn(P) -> BinExt + Sync) -> [BinExt; 2] {
-    let n = a.len();
-    par::fold_range(
-        n.div_ceil(CHUNK),
-        1,
-        || ([BinExt::ZERO; 2], vec![BinExt::ZERO; CHUNK], vec![BinExt::ZERO; CHUNK], vec![BinExt::ZERO; CHUNK]),
-        |(acc, mut pa, mut ps, mut ws), blk| {
-            let at = blk * CHUNK;
-            let len = CHUNK.min(n - at);
-            for i in 0..len {
-                pa[i] = lift(a[at + i]);
-                ps[i] = pa[i] ^ lift(b[at + i]);
-                ws[i] = wa[at + i] ^ wb[at + i];
-            }
-            let c0 = dot(&pa[..len], &wa[at..at + len]);
-            let c2 = dot(&ps[..len], &ws[..len]);
-            ([acc[0] ^ c0, acc[1] ^ c2], pa, ps, ws)
-        },
-        |(a, pa, ps, ws), (b, _, _, _)| ([a[0] ^ b[0], a[1] ^ b[1]], pa, ps, ws),
-    )
-    .0
-}
-
-/// `a + r (a + b)`, entry by entry.
-fn bind_pair<P: Coeffs>(a: &[P], b: &[P], r: BinExt, lift: impl Fn(P) -> BinExt + Sync) -> Vec<BinExt> {
-    par::fill_vec(a.len(), BinExt::ZERO, CHUNK, |off, out| {
-        for (i, slot) in out.iter_mut().enumerate() {
-            let x = lift(a[off + i]);
-            *slot = x ^ (r * (x ^ lift(b[off + i])));
-        }
-    })
-}
-
-/// The message of the first fold round on the tables `p`, `w` at the `times_y` scales `scales`:
-/// [`block_message`] over the blocks, each block's first `t` read from the whole of `p`.
-fn round_message(p: &[BinExt], w: &[BinExt], scales: &[GF2_64]) -> RoundMessage {
-    let n = p.len();
-    let len = (2 * FOLD_BLOCK).min(n);
-    let zero: RoundMessage = ([BinExt::ZERO; 2], [BinExt::ZERO; 2]);
-    par::fold_range(
-        n / len,
-        1,
-        || (zero, PairScratch::new(len / 2)),
-        |(acc, mut s), blk| {
-            let at = blk * len;
-            let first_t = times_y_odd_ext(p, at / 2, scales);
-            let part = block_message(&p[at..at + len], &w[at..at + len], Some(scales), first_t, &mut s);
-            (xor_messages(acc, part), s)
-        },
-        |(a, s), (b, _)| (xor_messages(a, b), s),
-    )
-    .0
-}
-
 /// Open every claim of `claims[i]` on `tables[i]` together. With `bound`, `t` already depends
 /// on every root and claim and nothing of the statement is absorbed.
 pub fn open(
@@ -293,18 +236,19 @@ pub fn open(
     let mut trace = PhaseTrace::start();
     let roots: Vec<BinDigest> = tables.iter().map(|s| s.commitment.root).collect();
     bind(params, &roots, claims, bound, t);
-    let n_words = 1usize << params.word_vars;
+    let k0 = params.fold_schedule[0];
 
-    let mut lane_evals = Vec::with_capacity(tables.len());
-    for (state, table) in tables.iter().zip(claims) {
-        let coeffs = &state.coeffs[..];
-        let mut lanes = Vec::with_capacity(table.len());
-        for (z, _) in table.iter() {
-            let s = lane_evals_by(n_words, 1, |c| coeffs[c].0, &StreamingEq::new_monomial(&z[6..]))[0];
-            t.absorb_ext(b"binpcs/lanes", &s);
-            lanes.push(s);
-        }
-        lane_evals.push(lanes);
+    // Every claim's block lanes on every table ([`first_stage`]); on its own table their sum over
+    // the block positions is the lanes its table's opening absorbs.
+    let points: Vec<(usize, &[BinExt])> =
+        claims.iter().enumerate().flat_map(|(i, table)| table.iter().map(move |(z, _)| (i, &z[..]))).collect();
+    let banks: Vec<Vec<first_stage::ClaimBanks>> =
+        points.iter().map(|&(_, z)| tables.iter().map(|s| first_stage::ClaimBanks::new(&s.coeffs[..], z, k0)).collect()).collect();
+    let lanes_on: Vec<Vec<[BinExt; 64]>> = banks.iter().map(|b| b.iter().map(first_stage::ClaimBanks::lanes).collect()).collect();
+    let mut lane_evals: Vec<Vec<[BinExt; 64]>> = vec![Vec::new(); tables.len()];
+    for (&(own, _), lanes) in points.iter().zip(&lanes_on) {
+        t.absorb_ext(b"binpcs/lanes", &lanes[own]);
+        lane_evals[own].push(lanes[own]);
     }
     let eta = t.challenge_ext();
     let alpha = t.challenge_ext();
@@ -313,74 +257,87 @@ pub fn open(
     let phi = PhiLut::new(&pows);
     let powers = eta_powers(eta, claims);
     let gammas = gamma_powers(gamma, tables.len());
+    let eps: Vec<BinExt> = powers.iter().flatten().copied().collect();
 
     let subs = params.subspaces(params.word_vars + 1);
     let total_folds = params.total_folds();
+    let d0 = params.word_vars + params.log_inv_rate;
     let scales_at = |step: usize| subs.times_y_scales(step + 1, params.word_vars - step - 1);
-    let mut scales = scales_at(0);
 
-    // Each table's weight `gamma^i W_i`, and the claim `sum_i gamma^i sigma_i`.
+    // The claim `sum_i gamma^i sigma_i`, and the tables' inner products with each other's weights,
+    // `m[i][i'] = <p_i, gamma^i' W_i'>`, read off the lanes: every index round is a quadratic form
+    // in them and no weight is written.
     let mut claim = BinExt::ZERO;
-    let mut weights: Vec<Vec<BinExt>> = Vec::with_capacity(tables.len());
-    for (((state, table), (lanes, eps)), &g) in tables.iter().zip(claims).zip(lane_evals.iter().zip(&powers)).zip(&gammas) {
+    for ((lanes, eps), &g) in lane_evals.iter().zip(&powers).zip(&gammas) {
         claim ^= g * table_sigma(lanes, eps, &pows);
-        let monos: Vec<(StreamingEq, BinExt)> =
-            table.iter().zip(eps).map(|((z, _), &ep)| (StreamingEq::new_monomial(&z[6..]), ep)).collect();
-        let mut w = first_round(&state.coeffs, &monos, &phi, &scales, None).0;
-        if g != BinExt::ONE {
-            par::for_each_chunk_mut(&mut w, CHUNK, |_, chunk| chunk.iter_mut().for_each(|x| *x *= g));
-        }
-        weights.push(w);
     }
-    trace.lap(format_args!("forest: lanes and weights of {} tables", tables.len()));
+    let nt = tables.len();
+    let m: Vec<BinExt> = par::map_range(nt * nt, 1, |ii| {
+        let (i, i2) = (ii / nt, ii % nt);
+        let inner = points
+            .iter()
+            .zip(&lanes_on)
+            .zip(&eps)
+            .filter(|((point, _), _)| point.0 == i2)
+            .fold(BinExt::ZERO, |acc, ((_, lanes), &ep)| acc ^ first_stage::contract(&lanes[i], ep, &phi));
+        gammas[i2] * inner
+    });
+    let quad = |a: &[BinExt]| -> BinExt {
+        a.iter().enumerate().fold(BinExt::ZERO, |acc, (i, &ai)| acc ^ ai * dot(&m[i * nt..(i + 1) * nt], a))
+    };
+    trace.lap(format_args!("forest: lanes of {} claims on {nt} tables", points.len()));
 
-    // The index rounds: the first on the committed coefficients, the rest on bound tables.
+    // The index rounds, on each current table's coefficients over the committed ones.
     let mut index_rounds = Vec::with_capacity(k);
     let mut r_index = Vec::with_capacity(k);
-    let gf = |x: GF2_64| BinExt::from_gf64(x);
-    let mut msg = [BinExt::ZERO; 2];
-    for a in 0..tables.len() / 2 {
-        let part = pair_terms(&tables[2 * a].coeffs, &tables[2 * a + 1].coeffs, &weights[2 * a], &weights[2 * a + 1], gf);
-        msg = [msg[0] ^ part[0], msg[1] ^ part[1]];
-    }
-    index_rounds.push(msg);
-    let r = sumcheck_challenge(t, &mut claim, msg);
-    r_index.push(r);
-    let id = |x: BinExt| x;
-    let mut polys: Vec<Vec<BinExt>> =
-        (0..tables.len() / 2).map(|a| bind_pair(&tables[2 * a].coeffs, &tables[2 * a + 1].coeffs, r, gf)).collect();
-    weights = (0..weights.len() / 2).map(|a| bind_pair(&weights[2 * a], &weights[2 * a + 1], r, id)).collect();
-    while polys.len() > 1 {
+    let mut combos: Vec<Vec<BinExt>> =
+        (0..nt).map(|i| (0..nt).map(|j| if i == j { BinExt::ONE } else { BinExt::ZERO }).collect()).collect();
+    while combos.len() > 1 {
         let mut msg = [BinExt::ZERO; 2];
-        for a in 0..polys.len() / 2 {
-            let part = pair_terms(&polys[2 * a], &polys[2 * a + 1], &weights[2 * a], &weights[2 * a + 1], id);
-            msg = [msg[0] ^ part[0], msg[1] ^ part[1]];
+        for pair in combos.chunks_exact(2) {
+            let sum: Vec<BinExt> = pair[0].iter().zip(&pair[1]).map(|(&x, &y)| x ^ y).collect();
+            msg = [msg[0] ^ quad(&pair[0]), msg[1] ^ quad(&sum)];
         }
         index_rounds.push(msg);
         let r = sumcheck_challenge(t, &mut claim, msg);
         r_index.push(r);
-        polys = (0..polys.len() / 2).map(|a| bind_pair(&polys[2 * a], &polys[2 * a + 1], r, id)).collect();
-        weights = (0..weights.len() / 2).map(|a| bind_pair(&weights[2 * a], &weights[2 * a + 1], r, id)).collect();
+        combos = combos.chunks_exact(2).map(|pair| pair[0].iter().zip(&pair[1]).map(|(&x, &y)| x ^ (r * (x ^ y))).collect()).collect();
     }
     let e = index_weights(&r_index);
-    let mut p_cur = polys.pop().expect("one polynomial");
-    let mut w_table = weights.pop().expect("one weight");
     trace.lap(format_args!("forest: {k} index rounds"));
 
-    // The opening of the combined polynomial: [`open_pre_and_post`] from its sum-check on, with
-    // the stage-0 code folded table by table.
-    let d0 = params.word_vars + params.log_inv_rate;
-    let mut msg = round_message(&p_cur, &w_table, &scales);
+    // The opening of `p* = sum_i e_i p_i` against `W* = sum_i e_i gamma^i W_i`: its first stage on
+    // block lanes, a claim of table `i` weighted by `e_i gamma^i` outside phi, then the rounds,
+    // trees, final polynomial and grinding of [`open_pre_and_post`].
+    let stage_scales: Vec<Vec<GF2_64>> = (0..k0).map(scales_at).collect();
+    let next_scales = (k0 < total_folds).then(|| scales_at(k0));
+    let after = match &next_scales {
+        Some(next_scales) => first_stage::After::Fold(next_scales),
+        None if params.final_vars > 0 => first_stage::After::Tail,
+        None => first_stage::After::End,
+    };
+    let stage_claims: Vec<first_stage::StageClaim<'_>> = points
+        .iter()
+        .zip(&banks)
+        .zip(&eps)
+        .map(|((&(own, _), b), &ep)| first_stage::StageClaim { banks: b, ep, outside: e[own] * gammas[own] })
+        .collect();
+    let cols = first_stage::HostColumns::new(tables.iter().map(|s| &s.coeffs[..]).collect(), e.clone(), k0);
     let mut sumcheck = Vec::with_capacity(params.word_vars);
     let mut fold_terms = Vec::with_capacity(total_folds);
+    let mut coins = OpeningCoins { eta, ring_alpha: alpha, folds: Vec::with_capacity(total_folds), queries: Vec::new() };
+    let out = first_stage::run(cols, &stage_claims, &phi, None, &stage_scales, after, t, &mut claim, &mut sumcheck, &mut fold_terms, &mut coins);
+    let ((mut p_cur, mut w_table), mut msg, mut high) = (out.tables, out.msg, out.high);
+    let mut scales = next_scales.unwrap_or_default();
+    let mut step = k0;
+    trace.lap(format_args!("forest: stage 0 on block lanes"));
+
     let mut inner_roots = Vec::with_capacity(params.fold_schedule.len() - 1);
     let mut inner_trees: Vec<(Vec<BinExt>, BinMerkleTree, usize)> = Vec::with_capacity(params.fold_schedule.len() - 1);
-    let mut high = BinExt::ZERO;
-    let mut step = 0usize;
     for (stage_idx, &k_fold) in params.fold_schedule.iter().enumerate() {
         let stage_first = step;
         let mut stage_coins = Vec::with_capacity(k_fold);
-        for _ in 0..k_fold {
+        for _ in 0..if stage_idx == 0 { 0 } else { k_fold } {
             let m = params.word_vars - step - 1;
             let (c, e_terms) = msg;
             sumcheck.push(c);
@@ -401,15 +358,10 @@ pub fn open(
             step += 1;
         }
         if stage_idx + 1 < params.fold_schedule.len() {
+            // Stage 1's code is the code of the polynomial stage 0 folded to (the stage-0 words
+            // of `p*` are `sum_i e_i c_i`, which has no tree); later ones fold the code before.
             let code_ext = match inner_trees.last() {
-                None => {
-                    let mut sum = vec![BinExt::ZERO; (1usize << d0) >> k_fold];
-                    for (state, &ei) in tables.iter().zip(&e) {
-                        let folded = fold_code(Code::Base(&state.code0), stage_first, &stage_coins, &subs);
-                        mul_add_slice(ei, &folded, &mut sum);
-                    }
-                    sum
-                }
+                None => encode_stage(params, &subs, step, &p_cur, high),
                 Some((code, _, _)) => fold_code(Code::Ext(code), stage_first, &stage_coins, &subs),
             };
             let next_fold = params.fold_schedule[stage_idx + 1];
