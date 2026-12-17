@@ -872,7 +872,7 @@ mod tests {
         let mut tree = SortedGapTree::new(NFT_DEPTH).unwrap();
         let params = SpineParams {
             genesis: spine_genesis_tip(&CHAIN, &tree.state_digest(), NFT_DEPTH),
-            nft_target: BinTarget::Classical128,
+            nft_target: BinTarget::Everyday80,
             inner_profile: BinZkProfile::default(),
             circuits: &circuits,
         };

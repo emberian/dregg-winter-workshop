@@ -696,12 +696,12 @@ mod tests {
         let run = |tbl: Vec<u64>| -> Result<(), ()> {
             let mut xrng = XofRng::from_seed([11; 32]);
             let mut tp = BinTranscript::new(b"bs-test");
-            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Classical128, b"b", &mut tp).unwrap();
+            let mut sp = SlabProver::commit(layout.clone(), tbl, BinTarget::Everyday80, b"b", &mut tp).unwrap();
             let uni = UnifiedStepCo { spec: &spec, vk_digest: [0x22; 50], dynamic_values: &[], prior_claims: &[], bound: false };
             let proof = sp.run(&uni, &mut xrng, &mut tp).unwrap();
             let op = sp.open(&mut tp).unwrap();
             let mut tv = BinTranscript::new(b"bs-test");
-            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Classical128, b"b", &mut tv).unwrap();
+            let mut sv = SlabVerifier::new(layout.clone(), &op.commitment, BinTarget::Everyday80, b"b", &mut tv).unwrap();
             sv.run(&uni, &proof, &mut tv).map_err(|_| ())?;
             sv.finish(&op, &mut tv).map_err(|_| ())
         };
