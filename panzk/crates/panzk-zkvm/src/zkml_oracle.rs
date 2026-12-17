@@ -805,7 +805,7 @@ mod tests {
                 authority: CallAuthority::Chain(vec![link.clone()]),
                 evidence: CallEvidence {
                     amplifier: None,
-                    discharges: vec![SignedDischarge { token, tag: d_tag, zktls: None }],
+                    discharges: vec![SignedDischarge { token, tag: d_tag, transcript: None }],
                 },
                 bushel_id: TAB_BUSHEL,
                 instance_id: 1,

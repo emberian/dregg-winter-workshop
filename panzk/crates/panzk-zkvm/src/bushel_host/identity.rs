@@ -30,34 +30,7 @@ use std::collections::BTreeMap;
 
 use super::{BushelId, Digest50, InstanceId, META_BUSHEL_ID, MetaState, PrincipalId, TabParams, digest50, words_bytes};
 
-/// The `50 B` commitment of a genesis: the identity itself.
-pub type IdCommit = Digest50;
-
-/// The index of a commitment: its first eight bytes, little-endian.
-pub fn compact_index(commit: &IdCommit) -> u64 {
-    u64::from_le_bytes(commit[..8].try_into().expect("eight bytes"))
-}
-
-/// A principal: the hash of its verifying key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrincipalGenesis {
-    pub key_hash: Digest50,
-}
-
-impl PrincipalGenesis {
-    /// The principal of the verifying key with canonical bytes `key`.
-    pub fn of_key(key: &[u8]) -> Self {
-        Self { key_hash: digest50(b"bushel.id.principal.key.v1", &[key]) }
-    }
-
-    pub fn commit(&self) -> IdCommit {
-        digest50(b"bushel.id.principal.v1", &[&self.key_hash])
-    }
-
-    pub fn id(&self) -> PrincipalId {
-        compact_index(&self.commit())
-    }
-}
+pub use dregg_authmesh::{IdCommit, PrincipalGenesis, compact_index};
 
 /// A bushel: the digest of its class's verifying key at genesis, a nonce, and the commitment of
 /// its genesis class state ([`class_init_commit`]).

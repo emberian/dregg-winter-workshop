@@ -23,6 +23,7 @@ dsig-twist = { workspace = true }
 dsig-hypergraph = { workspace = true }
 dsig-dark-coord = { workspace = true, optional = true }
 dark-pouw = { workspace = true, optional = true }
+dregg-authmesh = { workspace = true, optional = true }
 dregg-tab = { workspace = true, features = ["alloc"], optional = true }
 dreggference-wire = { workspace = true, features = ["alloc"], optional = true }
 panzk-zktls = { path = "../panzk-zktls", optional = true }
@@ -53,6 +54,7 @@ full = [
     "dep:dsig-calltree",
     "dep:dark-pouw",
     "dep:dsig-dark-coord",
+    "dep:dregg-authmesh",
     "dep:dregg-tab",
     "dep:dreggference-wire",
     "dep:panzk-zktls",

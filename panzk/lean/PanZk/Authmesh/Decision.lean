@@ -102,7 +102,30 @@ positive and the used prefix stays inside the slice. An admitted debit returns a
 def debit64 (cap spent amount : UInt64) : UInt64 :=
   if 0 < amount ∧ spent ≤ cap ∧ amount ≤ cap - spent then spent + amount else 0
 
+/-- Whether a charge of `amount` units, possibly none, fits a grant with slice length `cap` of
+which `spent` units are used. -/
+@[export dww_authmesh_charge_fits]
+def chargeFits64 (cap spent amount : UInt64) : Bool :=
+  decide (spent ≤ cap) && decide (amount ≤ cap - spent)
+
 /-! ## The meter -/
+
+/-- A charge fits exactly when the used prefix with it added stays inside the slice. -/
+theorem chargeFits64_iff (cap spent amount : UInt64) :
+    chargeFits64 cap spent amount = true ↔ spent.toNat + amount.toNat ≤ cap.toNat := by
+  unfold chargeFits64
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨hle, hfit⟩
+    have fit := UInt64.le_iff_toNat_le.mp hfit
+    have le := UInt64.le_iff_toNat_le.mp hle
+    rw [UInt64.toNat_sub_of_le _ _ hle] at fit
+    omega
+  · intro h
+    have hle : spent ≤ cap := UInt64.le_iff_toNat_le.mpr (by omega)
+    refine ⟨hle, UInt64.le_iff_toNat_le.mpr ?_⟩
+    rw [UInt64.toNat_sub_of_le _ _ hle]
+    omega
 
 /-- A debit is admitted exactly when it is positive and fits, and the meter then advances by it. -/
 theorem debit64_ne_zero_iff (cap spent amount : UInt64) :

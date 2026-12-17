@@ -1909,7 +1909,7 @@ mod tests {
         };
         let tag = ZkCapFoldAuthenticator::tag(&mut fx.root_signer, &host_bound_message(&host, &discharge_message(&token)))
             .unwrap();
-        draft.evidence.discharges.push(SignedDischarge { token, tag, zktls: None });
+        draft.evidence.discharges.push(SignedDischarge { token, tag, transcript: None });
         let msg = host_bound_message(&host, &draft.message());
         let wit = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], true, true);
         let pres = fx.circuit.present(

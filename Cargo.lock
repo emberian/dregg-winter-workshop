@@ -5437,6 +5437,7 @@ version = "0.1.0"
 dependencies = [
  "dark-pouw",
  "dregg-id",
+ "dregg-authmesh",
  "dregg-tab",
  "dreggference-wire",
  "dsig-binfield",
