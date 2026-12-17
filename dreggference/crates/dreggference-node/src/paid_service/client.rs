@@ -247,6 +247,13 @@ impl<'a> PaidClient<'a> {
             .map_err(|e| e.to_string())
     }
 
+    /// Buy this order as an open run ([`crate::paid_service::market_rpc::OpenRun`]): after
+    /// [`Self::set_receipt`], every receipt must name `lease` and step `i` is drawn with
+    /// `draws[i] = (client, server)`.
+    pub fn set_open_run(&mut self, lease: Word, draws: Vec<(Word, Word)>) -> Result<(), String> {
+        self.meter.set_open_run(lease, draws).map_err(|e| e.to_string())
+    }
+
     pub fn terms(&self) -> &Pool5PayWordChannelTerms {
         self.meter.terms()
     }

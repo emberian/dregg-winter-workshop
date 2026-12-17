@@ -137,6 +137,9 @@ pub(super) enum Decision {
 }
 pub struct InferenceMeter<'a> {
     receipt: Option<Box<super::signed::Identity>>,
+    /// An open run: the lease every receipt names and the `(client, server)` draw nonces this
+    /// buyer fixed for each step.
+    open: Option<(Digest, Vec<(Digest, Digest)>)>,
     pub(super) replay: StapledReplayVerifier<'a>,
     pub(super) channel: TabTickSession,
     outbox: Journal,
@@ -243,6 +246,22 @@ impl<'a> InferenceMeter<'a> {
         }
         Ok(())
     }
+    /// Buy this order as an open run: every receipt names `lease`, and step `i` is drawn with
+    /// the buyer's nonces `draws[i] = (client, server)`. Its receipts are read under the operator
+    /// key the signed-replay session pins ([`Self::set_receipt`]) and the run's lease; a response
+    /// without that session is refused. Setting the same run again changes nothing.
+    pub(crate) fn set_open_run(
+        &mut self,
+        lease: Digest,
+        draws: Vec<(Digest, Digest)>,
+    ) -> Result<(), InferenceError> {
+        if draws.is_empty() || self.open.as_ref().is_some_and(|o| *o != (lease, draws.clone())) {
+            return Err(engine_err("an open run needs one draw per step and cannot change"));
+        }
+        self.open = Some((lease, draws));
+        Ok(())
+    }
+
     /// Call before funding. Retain the high-entropy custody secret separately
     /// from this journal. Every opening generates a fresh per-lease salt.
     #[allow(clippy::too_many_arguments)]
@@ -299,6 +318,7 @@ impl<'a> InferenceMeter<'a> {
             temperature_q16,
             failed: false,
             receipt: None,
+            open: None,
             pending: None,
         })
     }
@@ -452,6 +472,7 @@ impl<'a> InferenceMeter<'a> {
             temperature_q16,
             failed: false,
             receipt: None,
+            open: None,
             pending,
         })
     }
@@ -724,12 +745,29 @@ impl<'a> InferenceMeter<'a> {
         {
             return Err(engine_err("pending response, exhausted or expired channel"));
         }
-        let nonce = sha256(&[
-            b"dreggference/inference/challenge/v1",
-            &self.terms().app_tag(),
-            &self.replay.chain().digest(),
-            &SeedSource::OsEntropy.draw(b"dreggference/inference/nonce"),
-        ]);
+        let nonce = match &self.open {
+            // In an open run both nonces of a step are the buyer's: the worker must have
+            // committed to the server nonce the buyer fixed.
+            Some((_, draws)) => {
+                let step = usize::try_from(self.chain().steps_taken())
+                    .map_err(|_| engine_err("step bound exceeded"))?;
+                let (client, server) = *draws
+                    .get(step)
+                    .ok_or_else(|| engine_err("open run has no draw for this step"))?;
+                if commit != VrfServerCommitment::commit(&server) {
+                    return Err(engine_err(
+                        "worker committed to another server nonce than the open run fixed",
+                    ));
+                }
+                client
+            }
+            None => sha256(&[
+                b"dreggference/inference/challenge/v1",
+                &self.terms().app_tag(),
+                &self.replay.chain().digest(),
+                &SeedSource::OsEntropy.draw(b"dreggference/inference/nonce"),
+            ]),
+        };
         self.pending = Some((commit, nonce));
         Ok(nonce)
     }
@@ -791,10 +829,18 @@ impl<'a> InferenceMeter<'a> {
             .ok_or_else(|| engine_err("unsolicited response"))?;
         self.failed = true;
         let global_step = self.chain().steps_taken();
+        if self.open.is_some() && self.receipt.is_none() {
+            return Err(engine_err("an open run is signed replay: no operator key is pinned"));
+        }
         if let Some(identity) = &self.receipt {
+            // An open run's receipts name the run's lease, not the order's.
+            let identity = match &self.open {
+                Some((lease, _)) => (identity.0, *lease),
+                None => **identity,
+            };
             return super::signed::verify(
                 &mut self.replay,
-                identity,
+                &identity,
                 self.model_plan,
                 self.temperature_q16,
                 nonce,

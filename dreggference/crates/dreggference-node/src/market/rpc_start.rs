@@ -104,6 +104,7 @@ pub(super) fn start(
     lease: &LiveLease,
     prompt: &[u32],
     temp: u32,
+    open: Option<rpc::OpenRun>,
 ) -> Result<(PeerWorker, VerifiedSession)> {
     if prompt.is_empty() || prompt.len() > 4096 {
         return Err("invalid prompt length".into());
@@ -143,6 +144,7 @@ pub(super) fn start(
         receive(client.rpc(rpc::Prompt {
             tokens: prompt.to_vec(),
             temperature: temp,
+            open,
         }))
         .await?;
         Ok((connection, session))
@@ -285,6 +287,7 @@ mod tests {
                 &lease,
                 &[8],
                 65536,
+                None,
             ) {
                 Err(e) => e.to_string(),
                 Ok(_) => panic!("accepted invalid operator"),

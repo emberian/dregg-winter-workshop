@@ -781,6 +781,17 @@ impl WorkerMeter {
 
     /// Commit before seeing the client challenge. At most one unpaid pass.
     pub fn offer(&mut self, slot: u64) -> Result<VrfServerCommitment, InferenceError> {
+        let secret = SeedSource::OsEntropy.draw(b"dreggference/inference/worker-nonce");
+        self.offer_secret(slot, secret)
+    }
+
+    /// Commit to a server nonce the buyer fixed: an open run, in which both draw nonces of
+    /// every step come from the buyer and the worker chooses nothing.
+    pub fn offer_fixed(&mut self, slot: u64, secret: [u8; 32]) -> Result<VrfServerCommitment, InferenceError> {
+        self.offer_secret(slot, secret)
+    }
+
+    fn offer_secret(&mut self, slot: u64, secret: [u8; 32]) -> Result<VrfServerCommitment, InferenceError> {
         if !self.can_generate
             || !matches!(self.phase, Phase::Ready)
             || self.session == [0; 32]
@@ -792,7 +803,6 @@ impl WorkerMeter {
                 "worker is uninitialized, busy, expired or exhausted",
             ));
         }
-        let secret = SeedSource::OsEntropy.draw(b"dreggference/inference/worker-nonce");
         self.phase = Phase::Failed;
         self.journal
             .save(&[&self.snapshot_prefix(), &[OFFER], &secret], false)?;

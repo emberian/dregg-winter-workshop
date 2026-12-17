@@ -28,6 +28,8 @@ pub struct PaidWorker<'a> {
     serving_key: Option<crate::receipt_pq::ReceiptPqKey>,
     signed_replay: bool,
     session_lease: [u8; 32],
+    /// An open run: the buyer's `(client, server)` draw nonces for each step.
+    open: Option<Vec<([u8; 32], [u8; 32])>>,
 }
 
 impl PaidWorker<'static> {
@@ -61,6 +63,26 @@ impl<'a> PaidWorker<'a> {
             self.signed_replay = true;
         }
         self
+    }
+
+    /// Serve this lease as an open run: signed replay in which the buyer fixes both draw nonces
+    /// of every step (`draws[step] = (client, server)`) and the lease each receipt names. The
+    /// worker then chooses nothing, so the same weights, prompt, temperature, lease and nonces
+    /// give the same receipt bytes before the signature, as `open::OpenRun` issues them.
+    pub fn with_open_run(mut self, lease: [u8; 32], draws: Vec<([u8; 32], [u8; 32])>) -> Self {
+        self = self.with_signed_replay();
+        self.session_lease = lease;
+        self.open = Some(draws);
+        self
+    }
+
+    /// The buyer's draw nonces of the step the worker is at, in an open run.
+    fn open_draw(&self) -> Result<Option<([u8; 32], [u8; 32])>, String> {
+        let Some(draws) = &self.open else {
+            return Ok(None);
+        };
+        let step = self.meter.accepted_tokens().len();
+        draws.get(step).copied().map(Some).ok_or_else(|| "open run has no draw for this step".into())
     }
 
     pub fn authenticate_session(
@@ -106,6 +128,7 @@ impl<'a> PaidWorker<'a> {
             signed_replay: false,
             serving_key: None,
             session_lease: super::session::lease_binding(lease),
+            open: None,
         })
     }
 
@@ -220,9 +243,11 @@ impl<'a> PaidWorker<'a> {
                 });
         }
         self.prepare(slot)?;
-        self.meter
-            .offer(slot)
-            .map_err(|_| "worker busy or exhausted".into())
+        match self.open_draw()? {
+            Some((_, server)) => self.meter.offer_fixed(slot, server),
+            None => self.meter.offer(slot),
+        }
+        .map_err(|_| "worker busy or exhausted".into())
     }
 
     /// A lost reply may be retried only with the original challenge. Always
@@ -267,6 +292,9 @@ impl<'a> PaidWorker<'a> {
                 .map_err(|_| "pending response does not match request".into());
         }
         self.prepare(slot)?;
+        if self.open_draw()?.is_some_and(|(client, _)| client != nonce) {
+            return Err("open run challenge differs from the buyer's fixed draw".into());
+        }
         let generation = self
             .job
             .as_mut()
