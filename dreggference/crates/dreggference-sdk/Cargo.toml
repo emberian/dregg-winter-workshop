@@ -11,6 +11,7 @@ test-funding-interruption = []
 
 [dependencies]
 dark-pouw = { workspace = true }
+dregg-authmesh = { workspace = true }
 dregg-onion = { workspace = true }
 dreggference-wire = { path = "../dreggference-wire", features = ["std"] }
 dsig-binfield = { workspace = true }

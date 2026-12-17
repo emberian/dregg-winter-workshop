@@ -1,11 +1,20 @@
 #[path = "support/capability_directory.rs"]
 mod routes;
-use dreggference_sdk::capability_directory::{Endorsement, RouteError, RoutePolicy, SolverService};
-use dreggference_wire::interchain::CrossChainCoReceiptTerms;
+use dreggference_sdk::capability_directory::{
+    Endorsement, Reply, RouteError, RoutePolicy, SolverService,
+};
+use dreggference_wire::{interchain::CrossChainCoReceiptTerms, mldsa44::MLDSA44_PK_LEN};
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
-use panzk_zkvm::bushel_host::CapTurn;
-use qsag_cred::{ml_dsa_keygen_from_seed, MlDsaLevel};
+use panzk_zkvm::{bushel_host::CapTurn, spined::MLDSA44_AUTH_CONTEXT};
+use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel};
 use routes::{contact, Fixture, SERVICE};
+
+fn reply<'a>(keys: &'a [[u8; MLDSA44_PK_LEN]; 2], i: usize, signature: &'a [u8]) -> Reply<'a> {
+    Reply {
+        key: &keys[i],
+        signature,
+    }
+}
 
 #[test]
 fn only_a_current_named_solver_can_endorse_an_order() {
@@ -35,11 +44,25 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     assert!(matches!(f.ask(policy, 0, 1), Err(RouteError::NoDelegation)));
     f.delegate(0);
     f.delegate(1);
-    // A holder really has the grant. The untrusted route hint still
-    // cannot substitute an arbitrary payout for the directory commitment.
+    let keys = f.solver_keys;
+    let holders = f.holders;
+    // A holder really has the grant. A proposed payout the named solver did
+    // not make is refused by the solver, which signs only its own profile.
     f.profiles[0].payout = [11; 20];
-    assert!(matches!(f.ask(policy, 0, 1), Err(RouteError::WrongProfile)));
+    let substituted = f.ask(policy, 0, 1).unwrap();
     f.profiles[0].payout = [61; 20];
+    let solver0 = FaceIdPrfCustody::from_prf_secret([84; 32]).unwrap();
+    assert!(matches!(
+        Endorsement::open(
+            &solver0,
+            f.profiles[0],
+            holders[0],
+            substituted.encrypted(),
+            f.host.bushel_host(),
+            policy
+        ),
+        Err(RouteError::BadEnvelope)
+    ));
     assert!(matches!(f.ask(policy, 0, 3), Err(RouteError::InvalidOrder)));
     let mut primary = f.ask(policy, 0, 1).unwrap();
     let mut backup = f.ask(policy, 1, 2).unwrap();
@@ -53,6 +76,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     assert!(Endorsement::open(
         &stranger,
         f.profiles[0],
+        holders[0],
         &inbox,
         f.host.bushel_host(),
         policy
@@ -62,11 +86,11 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     let inbox = f.deliver(1, &mut backup);
     let b = f.reply(1, &inbox, policy, 2);
     let pair = [
-        (&backup, contact(1), Some(b.as_slice())),
-        (&primary, contact(0), Some(a.as_slice())),
+        (&backup, contact(1), Some(reply(&keys, 1, &b))),
+        (&primary, contact(0), Some(reply(&keys, 0, &a))),
     ];
     let selected = policy
-        .select(f.host.bushel_host_mut(), &f.book, &f.root, pair)
+        .select(f.host.bushel_host(), &f.book, &f.root, pair)
         .unwrap();
     assert_eq!(selected.payout(), [61; 20]);
     assert_eq!(selected.fee(), 1);
@@ -77,7 +101,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     // solver can endorse the same invoice through its independent grant.
     let fallback = policy
         .select(
-            f.host.bushel_host_mut(),
+            f.host.bushel_host(),
             &f.book,
             &f.root,
             [(&primary, contact(0), None), pair[0]],
@@ -89,7 +113,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     assert_eq!(fallback.charge(), 102);
     assert!(policy
         .select(
-            f.host.bushel_host_mut(),
+            f.host.bushel_host(),
             &f.book,
             &f.root,
             [(&primary, contact(0), None), (&backup, contact(1), None)]
@@ -97,10 +121,10 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         .is_err());
     assert!(policy
         .select(
-            f.host.bushel_host_mut(),
+            f.host.bushel_host(),
             &f.book,
             &f.root,
-            [(&primary, contact(0), Some(b.as_slice()))]
+            [(&primary, contact(0), Some(reply(&keys, 0, &b)))]
         )
         .is_err());
 
@@ -110,20 +134,20 @@ fn only_a_current_named_solver_can_endorse_an_order() {
     assert!(repeat.introduce(|id| f.spent.insert(id)).is_err());
     assert!(policy
         .select(
-            f.host.bushel_host_mut(),
+            f.host.bushel_host(),
             &f.book,
             &f.root,
-            [(&repeat, contact(0), Some(a.as_slice()))]
+            [(&repeat, contact(0), Some(reply(&keys, 0, &a)))]
         )
         .is_err());
     let renewed = f.reply(0, repeat.encrypted(), policy, 1);
     assert_eq!(
         policy
             .select(
-                f.host.bushel_host_mut(),
+                f.host.bushel_host(),
                 &f.book,
                 &f.root,
-                [(&repeat, contact(0), Some(renewed.as_slice()))]
+                [(&repeat, contact(0), Some(reply(&keys, 0, &renewed)))]
             )
             .unwrap()
             .pin(),
@@ -172,22 +196,22 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         RoutePolicy { era: 100, ..policy },
     ] {
         assert!(denied
-            .select(f.host.bushel_host_mut(), &f.book, &f.root, pair)
+            .select(f.host.bushel_host(), &f.book, &f.root, pair)
             .is_err());
     }
     let mut next = f.root;
     next.epoch += 1;
     assert!(policy
-        .select(f.host.bushel_host_mut(), &f.book, &next, pair)
+        .select(f.host.bushel_host(), &f.book, &next, pair)
         .is_err());
     let mut new_delivery = contact(0);
     new_delivery.dir_id = contact(1).dir_id;
     assert!(policy
         .select(
-            f.host.bushel_host_mut(),
+            f.host.bushel_host(),
             &f.book,
             &f.root,
-            [(&primary, new_delivery, Some(a.as_slice()))]
+            [(&primary, new_delivery, Some(reply(&keys, 0, &a)))]
         )
         .is_err());
     let mut rotated = f.book.clone();
@@ -195,21 +219,45 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         .confirm_owner_rotation("spruce", [96; 32], 1)
         .unwrap();
     assert!(policy
-        .select(f.host.bushel_host_mut(), &rotated, &f.root, [pair[1]])
+        .select(f.host.bushel_host(), &rotated, &f.root, [pair[1]])
         .is_err());
 
-    // Change the registered principal key while retaining the credential.
-    let (new_key, _) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[87; 32]);
-    f.host
-        .bushel_host_mut()
-        .authenticator_mut()
-        .enroll(3, new_key.try_into().unwrap());
-    assert!(policy
-        .select(f.host.bushel_host_mut(), &f.book, &f.root, [pair[0]])
-        .is_err());
+    // A valid signature by a key the name does not pin is no reply, and
+    // neither is the other solver's key with its own signature.
+    let message = Endorsement::open(
+        &solver0,
+        f.profiles[0],
+        holders[0],
+        primary.encrypted(),
+        f.host.bushel_host(),
+        policy,
+    )
+    .unwrap()
+    .message();
+    let (other, other_sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[87; 32]);
+    let other: [u8; MLDSA44_PK_LEN] = other.try_into().unwrap();
+    let signed = ml_dsa_sign_deterministic(&other_sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
+    let stray = Reply {
+        key: &other,
+        signature: &signed,
+    };
+    let swapped = Reply {
+        key: &keys[1],
+        signature: &a,
+    };
+    for wrong in [stray, swapped] {
+        assert!(policy
+            .select(
+                f.host.bushel_host(),
+                &f.book,
+                &f.root,
+                [(&primary, contact(0), Some(wrong))]
+            )
+            .is_err());
+    }
     f.turn(CapTurn::Revoke { slot: 0 });
     assert!(policy
-        .select(f.host.bushel_host_mut(), &f.book, &f.root, pair)
+        .select(f.host.bushel_host(), &f.book, &f.root, pair)
         .is_err());
     f.delegate(0);
     // Same object, holder, operation, slot and expiry. The derivation
@@ -219,6 +267,7 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         Endorsement::open(
             &primary_keys,
             f.profiles[0],
+            holders[0],
             primary.encrypted(),
             f.host.bushel_host(),
             policy
@@ -226,17 +275,17 @@ fn only_a_current_named_solver_can_endorse_an_order() {
         Err(RouteError::NoDelegation)
     ));
     assert!(policy
-        .select(f.host.bushel_host_mut(), &f.book, &f.root, [pair[1]])
+        .select(f.host.bushel_host(), &f.book, &f.root, [pair[1]])
         .is_err());
     let replacement = f.ask(policy, 0, 1).unwrap();
     let current = f.reply(0, replacement.encrypted(), policy, 1);
     assert_ne!(
         policy
             .select(
-                f.host.bushel_host_mut(),
+                f.host.bushel_host(),
                 &f.book,
                 &f.root,
-                [(&replacement, contact(0), Some(current.as_slice()))]
+                [(&replacement, contact(0), Some(reply(&keys, 0, &current)))]
             )
             .unwrap()
             .pin(),

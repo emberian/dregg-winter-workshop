@@ -8,7 +8,7 @@ use crate::{
 use dreggference_wire::{pool5_payword::Pool5PayWordChannelTerms, receipt::sha256};
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
 use panzk_zkvm::bushel_host::{
-    cap_digest, BushelHost, CallAuthenticator, Digest50, FloorChecker, GrantScope, HostId,
+    cap_digest, AuthCtx, BushelHost, CallAuthenticator, Digest50, FloorChecker, HostId,
     PrincipalId, Target,
 };
 pub const OBSERVE: u32 = 0;
@@ -39,20 +39,19 @@ impl WatchAuthority {
         if host.host_id() != &self.host_id {
             return Err("different watch host".into());
         }
-        let caps = host.caps();
-        let grant = caps
-            .invoke_via_slot(self.holder, self.slot, self.target, op)
-            .map_err(|_| "watch operation not delegated")?;
-        if grant.root != self.owner
-            || grant.scope != GrantScope::Object(self.target.0, self.target.1)
-            || now.grant_era > grant.expiry_era
-            || !grant.caveats.is_empty()
-        {
+        let slot = host
+            .caps()
+            .slot(self.holder, self.slot)
+            .filter(|c| c.grant.holder == self.holder)
+            .ok_or("watch operation not delegated")?;
+        // Authmesh decides whether the holder's grant does `op` on the target
+        // for the owner at the grant era, with no discharge presented.
+        let acts_for = AuthCtx::of_grant(slot.grant.clone(), self.target, now.grant_era)
+            .map(|ctx| ctx.acts_for(op));
+        if acts_for != Some(self.owner) {
             return Err("wrong watch grant, expired or undischarged".into());
         }
-        Ok(cap_digest(
-            caps.slot(self.holder, self.slot).ok_or("missing slot")?,
-        ))
+        Ok(cap_digest(slot))
     }
     /// Sign only after resuming the exact encrypted observation under a trusted
     /// pin and checking the proposed collection locally.

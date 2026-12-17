@@ -1,26 +1,33 @@
-//! Route a private cross-chain order to a named solver. Each candidate opens
-//! a scoped-secret naming record's owner_cap_commit with its SolverProfile.
-//! The wallet separately trusts the current directory checkpoint, petnames,
-//! Bushel deployment, service, clocks and order. Use a dedicated object and
-//! zero-budget operation for endorsements. No grant authorizes a transfer.
+//! Route a private cross-chain order to a named solver. A solver's
+//! scoped-secret name resolves to its Authmesh principal: the record's
+//! owner_cap_commit pins its ML-DSA-44 key, and the principal id is the
+//! holder whose capability slot carries the endorsement grant. The solver's
+//! profile (slot, payout, introduction tick) is an untrusted proposal until
+//! the solver signs a reply over it with the pinned key. The wallet separately
+//! trusts the current directory checkpoint, petnames, Bushel deployment,
+//! service, clocks and order. Use a dedicated object and zero-budget operation
+//! for endorsements. No grant authorizes a transfer.
 //!
-//! Send only the encrypted request. A reply is a host-verifiable signature.
+//! Send only the encrypted request. A reply is a signature by the named key.
 //! Select before reserving an order, and persist the selected pin with the
 //! payment. Never fail over an already dispatched payment to a second solver.
 
 use crate::{
     named_recipient::{ContactError, ContactPin},
     oblivious_naming::{
-        DirectoryRoot, NamingScopeMode, OnlinePirResolution, PetnameBook, UnifiedAddressResolver,
+        principal_pin, DirectoryRoot, NamingScopeMode, OnlinePirResolution, PetnameBook,
+        PrincipalPin, UnifiedAddressResolver,
     },
 };
+use dregg_authmesh::{AuthCtx, Mldsa44Keyring};
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dregg_onion::hornet::{AffineBackwardPacket, AffineSurbEnvelope, SURB_E2E_TAG_LEN};
 use dreggference_wire::{interchain::CrossChainCoReceiptTerms as Terms, receipt::sha256};
 use dsig_field::rng::XofRng;
 use panzk_passkey::prf_custody::{seal_note_discovery, FaceIdPrfCustody, NoteDiscoveryEnvelope};
 use panzk_zkvm::bushel_host::{
-    cap_digest, BushelHost, CallAuthenticator, Digest50, FloorChecker, GrantScope, HostId,
-    PrincipalId, Target,
+    cap_digest, BushelHost, CallAuthenticator, Digest50, FloorChecker, HostId, PrincipalId,
+    Target,
 };
 
 type Digest = [u8; 32];
@@ -34,12 +41,12 @@ pub struct SolverService {
     pub target: Target,
 }
 
-/// An untrusted opening available alongside the contact. A slot number can
-/// be reused. Bind each request separately to the current derivation.
+/// What a solver proposes alongside its contact, untrusted until the solver
+/// signs a reply over its commitment. A slot number can be reused. Bind each
+/// request separately to the current derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SolverProfile {
     pub service: SolverService,
-    pub holder: PrincipalId,
     pub slot: u32,
     pub payout: [u8; 20],
     /// Tick for the record's one-use onion introduction.
@@ -47,49 +54,48 @@ pub struct SolverProfile {
 }
 
 impl SolverProfile {
-    pub fn commitment(&self) -> Digest {
+    /// The digest of the profile as proposed by `holder`, the principal the
+    /// solver's name resolves to.
+    pub fn commitment(&self, holder: PrincipalId) -> Digest {
         sha256(&[
-            b"dreggference/evm-origin-solver/v1",
+            b"dreggference/evm-origin-solver/v2",
             &self.service.host_id,
             &self.service.issuer.to_le_bytes(),
             &self.service.target.0.to_le_bytes(),
             &self.service.target.1.to_le_bytes(),
-            &self.holder.to_le_bytes(),
+            &holder.to_le_bytes(),
             &self.slot.to_le_bytes(),
             &self.payout,
             &self.intro_tick.to_le_bytes(),
         ])
     }
 
+    /// The digest of `holder`'s capability in the profile's slot when it lets
+    /// the holder endorse orders on the service object for the service's
+    /// issuer at `era`, with no budget. The issuer and the clock are the
+    /// wallet's; the decision is Authmesh's (`AuthCtx::acts_for`), on the grant
+    /// the host's capability table holds for the holder.
     fn credential<A: CallAuthenticator, F: FloorChecker>(
         &self,
         host: &BushelHost<A, F>,
         service: SolverService,
+        holder: PrincipalId,
         era: u64,
     ) -> Option<Digest50> {
         if self.service != service
             || service.host_id == [0; 32]
             || host.host_id() != &service.host_id
-            || service.issuer == self.holder
+            || service.issuer == holder
             || self.payout == [0; 20]
         {
             return None;
         }
-        let target = service.target;
-        let grant = host
-            .caps()
-            .invoke_via_slot(self.holder, self.slot, target, ENDORSE_ORDER)
-            .ok()?;
-        if grant.root != service.issuer
-            || grant.scope != GrantScope::Object(target.0, target.1)
-            || grant.ops_mask != 1 << ENDORSE_ORDER
-            || grant.cap != 0
-            || era > grant.expiry_era
-            || !grant.caveats.is_empty()
-        {
+        let cap = host.caps().slot(holder, self.slot)?;
+        if cap.grant.holder != holder || cap.grant.cap != 0 {
             return None;
         }
-        Some(cap_digest(host.caps().slot(self.holder, self.slot)?))
+        let ctx = AuthCtx::of_grant(cap.grant.clone(), service.target, era)?;
+        (ctx.acts_for(ENDORSE_ORDER) == service.issuer).then(|| cap_digest(cap))
     }
 }
 
@@ -128,6 +134,8 @@ pub struct Solicitation {
     issued_at: u64,
     issued_era: u64,
     profile: SolverProfile,
+    holder: PrincipalId,
+    holder_pin: PrincipalPin,
     credential: Digest50,
     terms: Terms,
     fee: u64,
@@ -217,17 +225,15 @@ impl RoutePolicy<'_> {
             return Err(RouteError::WrongProfile);
         }
         let terms = self.offer(fee)?;
-        let credential = profile
-            .credential(host, self.service, self.era)
-            .ok_or(RouteError::NoDelegation)?;
         let petname = pin.petname.to_owned();
         let directory = *pir.trusted_root;
         let (wallet, resolved) =
             UnifiedAddressResolver::resolve_pinned_record(book, pin, mode, self.era, pir)
                 .map_err(RouteError::Contact)?;
-        if resolved.record.owner_cap_commit != profile.commitment() {
-            return Err(RouteError::WrongProfile);
-        }
+        let holder = resolved.principal_id().ok_or(RouteError::WrongProfile)?;
+        let credential = profile
+            .credential(host, self.service, holder, self.era)
+            .ok_or(RouteError::NoDelegation)?;
         let intro = AffineSurbEnvelope::from_bytes(
             resolved.record.onion_surb_mode,
             &resolved.record.onion_intro_surb,
@@ -242,7 +248,7 @@ impl RoutePolicy<'_> {
             .fill(&mut nonce);
         let plain = [
             &MAGIC[..],
-            &profile.commitment(),
+            &profile.commitment(holder),
             &terms.encode(),
             &fee.to_le_bytes(),
             &credential,
@@ -261,7 +267,7 @@ impl RoutePolicy<'_> {
             &resolved.record.record_seq.to_le_bytes(),
             &wallet.owner_root,
             &wallet.dir_id,
-            &profile.commitment(),
+            &profile.commitment(holder),
             &credential,
             &terms.encode(),
             &fee.to_le_bytes(),
@@ -272,6 +278,8 @@ impl RoutePolicy<'_> {
             issued_at: self.timestamp,
             issued_era: self.era,
             profile,
+            holder,
+            holder_pin: resolved.record.owner_cap_commit,
             credential,
             terms,
             fee,
@@ -290,20 +298,27 @@ impl RoutePolicy<'_> {
 
     /// Choose the lowest fee among live, authorized responses in preference
     /// order. Supply a fresh policy, current authenticated root and book.
-    /// Pass the wallet's current contact pins alongside each reply. Names and
-    /// owners alone cannot detect a local change of the delivery-key pin.
-    /// The approval borrows the host and book through local authorization.
+    /// Pass the wallet's current contact pins alongside each reply, and the
+    /// verifying key and signature of each reply. The key must be the one the
+    /// solver's name pins. Names and owners alone cannot detect a local change
+    /// of the delivery-key pin.
     pub fn select<'a, 'b, A: CallAuthenticator, F: FloorChecker>(
         &self,
-        host: &'a mut BushelHost<A, F>,
+        host: &BushelHost<A, F>,
         book: &'a PetnameBook,
         directory: &'a DirectoryRoot,
-        replies: impl IntoIterator<Item = (&'b Solicitation, ContactPin<'b>, Option<&'b [u8]>)>,
+        replies: impl IntoIterator<Item = (&'b Solicitation, ContactPin<'b>, Option<Reply<'b>>)>,
     ) -> Result<ApprovedRoute<'a>, RouteError> {
         let chosen = replies
             .into_iter()
-            .filter_map(|(q, pin, tag)| {
-                let tag = tag?;
+            .filter_map(|(q, pin, reply)| {
+                let reply = reply?;
+                let mut named = Mldsa44Keyring::new();
+                if principal_pin(reply.key) != q.holder_pin
+                    || named.enroll_key(*reply.key) != Some(q.holder)
+                {
+                    return None;
+                }
                 let entry = book.get_by_petname(&q.petname).ok()??;
                 if q.terms != self.offer(q.fee).ok()?
                     || q.directory != *directory
@@ -319,10 +334,9 @@ impl RoutePolicy<'_> {
                     || entry.owner_auth_root != q.owner
                     || entry.min_record_seq != q.sequence
                     || entry.last_verified_epoch != directory.epoch
-                    || q.profile.credential(host, self.service, self.era)? != q.credential
-                    || !host
-                        .authenticator_mut()
-                        .verify(q.profile.holder, &q.message, tag)
+                    || q.profile.credential(host, self.service, q.holder, self.era)?
+                        != q.credential
+                    || !named.verify(q.holder, &q.message, reply.signature)
                 {
                     return None;
                 }
@@ -340,6 +354,14 @@ impl RoutePolicy<'_> {
     }
 }
 
+/// A solver's answer to a solicitation: its ML-DSA-44 verifying key and its
+/// signature, under `MLDSA44_AUTH_CONTEXT`, over [`Endorsement::message`].
+#[derive(Clone, Copy)]
+pub struct Reply<'a> {
+    pub key: &'a [u8; MLDSA44_PK_LEN],
+    pub signature: &'a [u8],
+}
+
 /// The solver inspects all fields and its own live grant before signing
 /// message(). A request alone is neither a paid order nor proof of funding.
 pub struct Endorsement {
@@ -351,10 +373,12 @@ pub struct Endorsement {
 
 impl Endorsement {
     /// Independently check the solver's expected terms and live delegation.
-    /// The solver must also review the exact fee before signing.
+    /// `holder` is the solver's own principal, the one its name pins. The
+    /// solver must also review the exact fee before signing.
     pub fn open<A: CallAuthenticator, F: FloorChecker>(
         custody: &FaceIdPrfCustody,
         profile: SolverProfile,
+        holder: PrincipalId,
         encrypted: &[u8],
         host: &BushelHost<A, F>,
         policy: RoutePolicy<'_>,
@@ -365,7 +389,7 @@ impl Endorsement {
         const END: usize = 40 + Terms::LEN;
         if bytes.len() != END + 8 + 50 + 32
             || &bytes[..8] != MAGIC
-            || bytes[8..40] != profile.commitment()
+            || bytes[8..40] != profile.commitment(holder)
         {
             return Err(BadEnvelope);
         }
@@ -375,7 +399,7 @@ impl Endorsement {
             return Err(RouteError::InvalidOrder);
         }
         let credential = profile
-            .credential(host, policy.service, policy.era)
+            .credential(host, policy.service, holder, policy.era)
             .ok_or(RouteError::NoDelegation)?;
         if credential != bytes[END + 8..END + 58] {
             return Err(RouteError::NoDelegation);

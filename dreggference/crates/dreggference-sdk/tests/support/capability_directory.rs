@@ -14,10 +14,11 @@ use dreggference_sdk::{
     dreggfi_router::DreggFiClientWallet,
     named_recipient::ContactPin,
     oblivious_naming::{
-        DirectoryRoot, EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode,
-        ObliviousDirectory, OnlinePirResolution, PetnameBook,
+        pinned_principal, principal_pin, DirectoryRoot, EpochPirClient, EpochPirMirror,
+        NamingRecord, NamingScopeMode, ObliviousDirectory, OnlinePirResolution, PetnameBook,
     },
 };
+use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
 use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
 use panzk_zkvm::{
@@ -37,6 +38,9 @@ const SCOPE: [u8; 32] = [61; 32];
 pub struct Fixture {
     pub host: SpinedHost,
     pub profiles: [SolverProfile; 2],
+    /// The verifying keys the two solvers' names pin, and their principals.
+    pub solver_keys: [[u8; MLDSA44_PK_LEN]; 2],
+    pub holders: [u64; 2],
     pub root: DirectoryRoot,
     pub book: PetnameBook,
     keys: [MlDsaSigningKey; 3],
@@ -52,6 +56,9 @@ pub struct Fixture {
 
 fn secret(i: usize) -> [u8; 32] {
     [84 + i as u8; 32]
+}
+fn solver_sk(i: usize) -> MlDsaSigningKey {
+    ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[2 + i as u8; 32]).1
 }
 fn mode(i: usize) -> NamingScopeMode {
     NamingScopeMode::ScopedSecret {
@@ -75,11 +82,20 @@ impl Fixture {
         let mut genesis = SpinedGenesis::new(SERVICE.host_id, SERVICE.issuer);
         genesis.nft_depth = 6;
         genesis.tct_log2_capacity = 8;
-        let keys = [1, 2, 3].map(|id| {
-            let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[id as u8; 32]);
-            genesis.principals.push((id, pk.try_into().unwrap()));
-            sk
+        let (issuer_pk, issuer_sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[1; 32]);
+        genesis
+            .principals
+            .push((SERVICE.issuer, issuer_pk.try_into().unwrap()));
+        let solver_keys: [[u8; MLDSA44_PK_LEN]; 2] = [2u8, 3].map(|seed| {
+            let (pk, _) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[seed; 32]);
+            pk.try_into().unwrap()
         });
+        // A solver is the principal its key names; its name pins the same key.
+        let holders = solver_keys.map(|pk| pinned_principal(&principal_pin(&pk)));
+        for (pk, id) in solver_keys.iter().zip(holders) {
+            genesis.principals.push((id, *pk));
+        }
+        let keys = [issuer_sk, solver_sk(0), solver_sk(1)];
         let mut host = genesis.build_host().unwrap();
         let edge = |root| AuthGrant {
             holder: 1,
@@ -88,8 +104,12 @@ impl Fixture {
             ..AuthGrant::own(root)
         };
         assert!(host.bushel_host_mut().install_cap_genesis(
-            CapTable::genesis(&[(1, 0, AuthGrant::own(1)), (1, 1, edge(2)), (1, 2, edge(3))])
-                .unwrap()
+            CapTable::genesis(&[
+                (1, 0, AuthGrant::own(1)),
+                (1, 1, edge(holders[0])),
+                (1, 2, edge(holders[1]))
+            ])
+            .unwrap()
         ));
 
         let mut dir = ObliviousDirectory::new(SCOPE, 8, 50).unwrap();
@@ -100,7 +120,6 @@ impl Fixture {
             let circuit = ClientCircuit::setup(&relays, 199, 1, 0, 100).unwrap();
             let profile = SolverProfile {
                 service: SERVICE,
-                holder: 2 + i as u64,
                 slot: 3,
                 payout: payouts[i],
                 intro_tick: 7 + i as u64,
@@ -119,7 +138,7 @@ impl Fixture {
                 pk_prf: wallet.pk_prf,
                 onion_intro_surb: surb.to_bytes(),
                 onion_surb_mode: AffineSurbMode::SingleMac,
-                owner_cap_commit: profile.commitment(),
+                owner_cap_commit: principal_pin(&solver_keys[i]),
                 lease_era: 100,
                 record_seq: 0,
             };
@@ -155,6 +174,8 @@ impl Fixture {
         Self {
             host,
             profiles,
+            solver_keys,
+            holders,
             root,
             book,
             keys,
@@ -166,6 +187,13 @@ impl Fixture {
             circuits,
             seen: std::array::from_fn(|_| TickDedupSet::with_capacity(8)),
             spent: Default::default(),
+        }
+    }
+    /// Solver `i`'s reply: its named key and `signature`.
+    pub fn answer<'a>(&'a self, i: usize, signature: &'a [u8]) -> Reply<'a> {
+        Reply {
+            key: &self.solver_keys[i],
+            signature,
         }
     }
     pub fn turn(&mut self, action: CapTurn) {
@@ -186,7 +214,7 @@ impl Fixture {
             via_slot: 1 + i as u32,
             dst_slot: p.slot,
             child: AuthGrant {
-                holder: p.holder,
+                holder: self.holders[i],
                 scope: GrantScope::Object(SERVICE.target.0, SERVICE.target.1),
                 ops_mask: 1 << ENDORSE_ORDER,
                 cap: 0,
@@ -245,14 +273,22 @@ impl Fixture {
     pub fn reply(&self, i: usize, wire: &[u8], policy: RoutePolicy<'_>, fee: u64) -> Vec<u8> {
         let p = self.profiles[i];
         let custody = FaceIdPrfCustody::from_prf_secret(secret(i)).unwrap();
-        let q = Endorsement::open(&custody, p, wire, self.host.bushel_host(), policy).unwrap();
+        let q = Endorsement::open(
+            &custody,
+            p,
+            self.holders[i],
+            wire,
+            self.host.bushel_host(),
+            policy,
+        )
+        .unwrap();
         assert_eq!(*q.terms(), policy.offer(fee).unwrap());
         assert_eq!(q.fee(), fee);
         let slot = self
             .host
             .bushel_host()
             .caps()
-            .slot(p.holder, p.slot)
+            .slot(self.holders[i], p.slot)
             .unwrap();
         assert_eq!(cap_digest(slot), q.credential());
         ml_dsa_sign_deterministic(&self.keys[i + 1], &q.message(), MLDSA44_AUTH_CONTEXT).unwrap()
@@ -284,10 +320,10 @@ fn exercise<T>(
     let tag = fixture.reply(i, &delivered, policy, fee);
     let selected = policy
         .select(
-            fixture.host.bushel_host_mut(),
+            fixture.host.bushel_host(),
             &fixture.book,
             &fixture.root,
-            [(&q, contact(i), Some(tag.as_slice()))],
+            [(&q, contact(i), Some(fixture.answer(i, &tag)))],
         )
         .unwrap();
     assert_eq!(selected.payout(), payout);
