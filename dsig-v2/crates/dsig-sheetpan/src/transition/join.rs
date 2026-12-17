@@ -186,7 +186,6 @@ pub struct Graph<'a> {
     layout: Layout,
     shared: Option<axis::Shared<'a>>,
     bridge: bool,
-    fold_profile: prefix::FoldProfile,
 }
 
 impl<'a> Graph<'a> {
@@ -252,7 +251,6 @@ impl<'a> Graph<'a> {
             layout,
             shared: None,
             bridge: false,
-            fold_profile: prefix::FoldProfile::Standard,
         })
     }
 

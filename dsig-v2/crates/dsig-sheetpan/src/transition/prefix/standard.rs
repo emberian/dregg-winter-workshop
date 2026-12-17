@@ -13,7 +13,6 @@ use wrap::{
 };
 
 const TAG: &[u8; 4] = b"SFQ1";
-const PROFILE: FoldProfile = FoldProfile::ThreeStage;
 
 struct Input {
     kg: GkrProof,
@@ -733,9 +732,6 @@ pub struct ProjectedVerifier<'g, 'a> {
 impl<'a> Graph<'a> {
     /// Register the whole proof-dependent verifier, before seeing a child.
     pub fn register_projected(&self) -> Result<ProjectedVerifier<'_, 'a>, StepError> {
-        if self.fold_profile != PROFILE {
-            return Err(StepError::BadStatement("SFQ1 requires ThreeStage"));
-        }
         let child = self.register_folded()?;
         let blank = vec![[0; 4]; self.nodes.len()];
         let pins = child.values(&blank)?;

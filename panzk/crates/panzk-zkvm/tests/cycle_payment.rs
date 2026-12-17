@@ -13,7 +13,7 @@
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{FoldProfile, Start};
+use dsig_sheetpan::transition::join::prefix::Start;
 use panzk_zkvm::{
     fixed_point_recursion::checkpoint::{
         Balances, EndpointJournal, Ops, PAYMENT_FRAME_BYTES, PaymentRequest, payment_program,
@@ -126,7 +126,7 @@ fn payment_cycle_admitted_to_journal() {
 
     // An issuer joins the other two and projects them.
     let graph = key
-        .segment_join(anchor, [LANES as u64; 2], FoldProfile::ThreeStage)
+        .segment_join(anchor, [LANES as u64; 2])
         .unwrap();
     let (tip, bridge) = graph
         .prove(

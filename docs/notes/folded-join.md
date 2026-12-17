@@ -33,10 +33,11 @@ justify joint hiding of correlated views, links, outputs and openings.
 | Single terminal opening | 346,160 | 344,424 | 290,288 | 296,096 |
 | **Entire packet in bytes** | **526,280** | **428,696** | **374,560** | **380,368** |
 
-SFR2 replaces SFR1. The issuer and reader select the same profile in
-advance via `Graph::with_fold_profile`. A packet cannot request another
-profile. Each uses 29 variables, 9 final variables, 22 work bits and the
-same target. Standard and Compact fold [6, 3, 3, 2]. ThreeStage folds
+SFR2 replaces SFR1. These three output profiles were measured here;
+only ThreeStage remains, because the projected verifier and the cycle
+consume it, so the profile is no longer a choice and Graph has no
+profile setting. Each used 29 variables, 9 final variables, 22 work
+bits and the same target. Standard and Compact fold [6, 3, 3, 2]. ThreeStage folds
 [6, 4, 4]. Standard uses rate 1/8 with 117 draws. The other two use
 rate 1/16 with 87 draws and double the encoded domain. These are
 **output** parameters. The constrained SDW1 still uses [7, 4], 12
