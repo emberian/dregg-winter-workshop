@@ -60,6 +60,7 @@ def run (dir : String) : IO UInt32 := do
   let mut plainPerKey := 0
   let mut plainShared := 0
   let mut accesses := 0
+  let mut shown := false
   let mut templates : Std.HashMap (Nat × List UInt8) Nat := {}
   for raw in r.transactions, i in [0:r.transactions.size] do
     let tx ← match decodeRaw raw with
@@ -108,6 +109,15 @@ def run (dir : String) : IO UInt32 := do
       templates := templates.insert tkey (templates.getD tkey 0 + 1)
       if tx.data.isEmpty && reach.codes.isEmpty && tx.accessList.isEmpty then
         plainN := plainN + 1
+        if !shown && (match tx.type with | .eip1559 .. => true | _ => false) then
+          shown := true
+          let w (a : Address) := s!"nonce {(before.get a).nonce.toNat} balance {(before.get a).balance.toNat} code 0x{String.ofList (Nat.toDigits 16 (keccakNat (before.get a).code))}"
+          IO.println s!"first plain transfer: tx {i}, raw 0x{Bytes.toHex raw}, block gas used before {bout.blockGasUsed}, block gas limit {block.gasLimit}, base fee {block.baseFeePerGas}, coinbase 0x{block.coinbase.toHex}, fork {repr block.fork}"
+          IO.println s!"  sender 0x{snd.toHex}: {w snd}"
+          match tx.type.to? with
+          | some t => IO.println s!"  recipient 0x{t.toHex}: {w t}"
+          | none => pure ()
+          IO.println s!"  coinbase: {w block.coinbase}"
         plainPerKey := plainPerKey + pk
         plainShared := plainShared + pb + pa
       T := T'
