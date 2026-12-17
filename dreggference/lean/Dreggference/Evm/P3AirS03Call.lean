@@ -12,7 +12,8 @@ read them (`P3OrdinaryEvm.Calldata`), that is the list `u ++ v ++ [γ]` of the t
 challenges (`v` with the selector last) and the statement words.
 
 * `pub cd`: the 44 statement words, eight little-endian bytes each from call-data byte 0;
-* `us`, `vs`: the challenge lists; `child_calldata`.
+* `us`, `vs`: the challenge lists; `child_calldata`;
+* `s03_masks`: what `maskWeight 22 71` leaves after them, the masks' closed form at these points.
 -/
 
 namespace Dreggference.Evm.P3AirS03Call
@@ -121,51 +122,32 @@ theorem child_calldata {z s cd : Bytes} {M0 M G : Nat → UInt8} (ho : OuterOut 
 section Masks
 open Jaune Dreggference.Evm.Straight
 open Dreggference.Evm.ViewCall (HaltOk)
-open Dreggference.Evm.Tactics (EvmHoare)
+open Dreggference.Evm.Tactics (EvmHoare hoare_weaken)
 open Dreggference.Evm.P3WideTimes (word)
 open Dreggference.Evm.P3WideField (rep)
-open Dreggference.Evm.P3OrdinaryTape (tight s03 tape)
-open Dreggference.Evm.P3OrdinaryEvm (Collides)
-open Dreggference.Evm.P3OrdinaryProg (bs)
 open Dreggference.Evm.P3MaskBasis (gateBasis)
 open Dreggference.Evm.P3AirMaskWeight (Kept)
-open Dsig.Piop.Twist (mle)
 variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
-  {R : Except Fault Frame.Exit → Prop} {w : World} {ctxR ctxO : CallContext}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
 
 /-- **The masks with the transcript's points**: after S03's `outer` and `inner`, `maskWeight 22 71`
-leaves the masks' word, and for evaluator frames run on the 1,456 bytes at `raw` (each finishing
-normally), the XOR of their first words is the constant of `system gateBasis (pub cd)` at
-`u`, `γ`, `η`, and the masks' word XOR their second words its weight extension at the selector
-and `v` (or the ordinary tape has an explicit Keccak collision). -/
+leaves the claim `sigIn` at `sigma`, keeps the memory outside its scratch (`Kept`), and leaves at
+`mask` the masks' closed form with the gate field's monomial basis at `u`, `γ`, `η` and the table
+point `v[0:22]`, the form `P3PaymentClosing.s03_closing` completes with the evaluators' words. -/
 theorem s03_masks (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = some P3Wide.productFn)
-    (hrank : 0 < rank) (ht : tight s03 = true) {z s : Bytes} {M0 M G : Nat → UInt8}
-    (ho : OuterOut z s ctx.calldata M0 M) (hi : InnerOut z s ctx.calldata M G)
-    (hcdR : ctxR.calldata = rd G 0x1300 1456) (hcdO : ctxO.calldata = rd G 0x1300 1456)
-    (codeR codeO : ByteArray) (addr : Nat)
-    (hcR : P3NativeRegular.prog.compile = .ok codeR) (hCodeR : ctxR.code = codeR)
-    (hcO : (P3NativeOrdinary.prog addr (P3OrdinaryTape.plan s03)).compile = .ok codeO) (hCodeO : ctxO.code = codeO)
-    (sR sO : Frame.State) (hER : sR.machine.stack = []) (hEO : sO.machine.stack = [])
-    (oR oO : Bytes) (xR xO : Frame.State)
-    (hrunR : Frame.run ⟨0, ctxR, sR⟩ = .ok (.finished oR xR)) (hrunO : Frame.run ⟨0, ctxO, sO⟩ = .ok (.finished oO xO)) :
+    (hrank : 0 < rank) {z s : Bytes} {M0 M G : Nat → UInt8}
+    (ho : OuterOut z s ctx.calldata M0 M) (hi : InnerOut z s ctx.calldata M G) :
     EvmHoare fns ctx rank hidden (Line w G [])
       (fun st => ∃ G', Line w G' [] st ∧ val G' 0x480 = rep (sigIn z s ctx.calldata) ∧ Kept 22 G G' ∧
-        (Collides (bs (tape s03)) ∨ ∃ A B A' B' : Nat, oR = word A ++ word B ∧ oO = word A' ++ word B' ∧
-          A ^^^ A' = rep ((P3S03Program.system gateBasis (pub ctx.calldata)).program.constant
-            (us z s ctx.calldata) (γ z s ctx.calldata) (η z s ctx.calldata)) ∧
-          val G' 0x620 ^^^ (B ^^^ B') =
-            rep (mle (NativePaymentSound.dup ((P3S03Program.system gateBasis (pub ctx.calldata)).program.weight
-              (us z s ctx.calldata) (γ z s ctx.calldata) (η z s ctx.calldata))).tab
-              ((vs z s ctx.calldata).getD 22 zero :: (vs z s ctx.calldata).take 22)))) R
+        val G' 0x620 = rep (P3MaskClosed.maskClosed gateBasis P3S03Program.maskAt 22 (us z s ctx.calldata)
+          (γ z s ctx.calldata) (η z s ctx.calldata) (((vs z s ctx.calldata).take 22).take 6)
+          (((vs z s ctx.calldata).take 22).drop 6))) R
       (P3AirCommon.maskWeight 22 71) := by
-  have hc := child_calldata ho hi
   have kk : ∀ q, 0x4c0 ≤ q → q < 0x500 → G q = M q := fun q q1 q2 =>
     hi.keep q (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
-  refine P3AirClosing.s03_air_closing hR hE hfn hrank ht (us z s ctx.calldata) (vs z s ctx.calldata)
-    (γ z s ctx.calldata) (η z s ctx.calldata) (sigIn z s ctx.calldata) (pub ctx.calldata)
-    (us_length _ _ _) (vs_length _ _ _) (pub_length _) (by rw [hcdR]; exact hc) (by rw [hcdO]; exact hc)
-    codeR codeO addr hcR hCodeR hcO hCodeO sR sO hER hEO oR oO xR xO hrunR hrunO (fun i hi' => ?_)
-    (fun j hj => ?_) ?_ ?_ hi.cs
+  refine hoare_weaken (fun _ h => h) (fun st ⟨G', hl, hm, hs', hk⟩ => ⟨G', hl, hs', hk, hm⟩) (fun _ h => h)
+    (P3AirMaskWeight.s03_mask hR hE hfn hrank (us z s ctx.calldata) ((vs z s ctx.calldata).take 22)
+      (us_length _ _ _) (by simp [vs_length]) (fun i hi' => ?_) (fun j hj => ?_) ?_ ?_ hi.cs)
   · rw [hi.vv i hi', vs, List.take_left' (by simp), getD_map _ hi']
   · rw [val_congr fun q q1 q2 => hi.keep q (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
       (by omega), ho.uu j hj, us, getD_map _ hj]
