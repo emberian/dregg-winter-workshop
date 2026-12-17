@@ -115,6 +115,12 @@ root = "ZkLeanSlabEmit"
 name = "zklean-upgrade-emit"
 root = "ZkLeanUpgradeEmit"
 
+# The gates of the recursive keys in dsig-sheetpan/descriptors (PanZk.Zkvm.CycleCounter):
+# `lake exe cycle-gate-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors`.
+[[lean_exe]]
+name = "cycle-gate-emit"
+root = "PanZk.Zkvm.CycleCounterEmit"
+
 # The ZkLean certificate checks in tests/ (the shell checks there run panzk-art).
 [[lean_lib]]
 name = "PanZkTests"
