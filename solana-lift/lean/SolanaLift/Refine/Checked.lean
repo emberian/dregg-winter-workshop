@@ -503,8 +503,7 @@ set_option maxHeartbeats 4000000 in
     transaction and the bank's program account): `hfee`, `hload`
     (evaluations of `Svm.validateFeePayer` and `Svm.loadAccounts` on the
     bank), `hsys` (no instructions sysvar among the keys), `budgetIxs` and
-    `room` (the transaction's other instructions), `authLive` (an authority
-    that does not pay holds lamports; the bank), and the compute budget's
+    `room` (the transaction's other instructions), and the compute budget's
     limits. -/
 theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedPorts s x tt)
     (b : Svm.SlotBank) (tx : Svm.Txn) (a : Svm.Admitted) {elf : ByteArray}
@@ -532,7 +531,6 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     (mint : MintWords (key 1) (acc 1) (checkedView s x) mintW)
     (dst : AccountWords (key 2) (acc 2) (checkedView s x) dstW)
     (rules : CheckedRules (a.instructionContext tx L) (tx.instrInfo a.writable ix) pk acc)
-    (authLive : idxOf (tx.instrInfo a.writable ix) 3 ≠ 0 → (acc 3).lamports ≠ 0)
     (hcu : a.budget.unitLimit < 2 ^ 63) (heap : 32768 ≤ a.budget.heapSize)
     (heapMax : a.budget.heapSize ≤ Svm.heapMax)
     (budget : Svm.heapCost a.budget.heapSize + 105 + Svm.computeBudgetUnits * (tx.instrs.size - 1) ≤
@@ -604,15 +602,13 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
     · exact notPayer 0 (by decide) own₀
     · exact notPayer 1 (by decide) own₁
     · exact notPayer 2 (by decide) own₂
-  have live : ∀ i, i < (tx.instrInfo a.writable ix).accounts.size →
-      idxOf (tx.instrInfo a.writable ix) i ≠ 0 → (acc i).lamports ≠ 0 := by
-    obtain ⟨l₀, l₁, l₂⟩ := checked_relation_live rel
-    intro i hi hne
-    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
+  obtain ⟨l₀, l₁, l₂⟩ := checked_relation_live rel
+  have live : ∀ i, i < 3 → (acc i).lamports ≠ 0 := by
+    intro i hi
+    rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2) with rfl | rfl | rfl
     · rw [src.lamports]; omega
     · rw [mint.lamports]; omega
     · rw [dst.lamports]; omega
-    · exact authLive hne
   -- The source and destination are writable.
   have ixs : 3 < ix.accounts.size := by
     have := call.count; simp [Svm.Txn.instrInfo] at this; omega
@@ -620,24 +616,36 @@ theorem checked_commit {s x tt : List Word} (rel : Relation checkedStep checkedP
   rw [instrInfo_writable tx a.writable ix 0 (by omega)] at wr₀
   have wr₂ := rules.writable₂
   rw [instrInfo_writable tx a.writable ix 2 (by omega)] at wr₂
-  obtain ⟨r, exec, runC, bank, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
-    budgetIxs room prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey live
+  obtain ⟨r, exec, runC, held, mem, cls⟩ := dataLeaf_commit b tx a rc admit unseen hfee hload hsys hix
+    budgetIxs room prog (rules.program ▸ token_not_precompile) pa call.fresh call.hacc call.hkey
     sizes (by rw [cb]; omega) run (by rw [heapEnv, cb]; omega)
+  have bank : ∀ i, i < 3 → b.account (key i) = some (acc i) := fun i hi => by
+    rw [held i (by omega) (token i hi), stored_live (live i hi)]
+  have leaf : ∀ i, i < 3 → commitAt b (key i)
+      { acc i with data := recordData B' (recOff acc i) (acc i).data.size } = leafChange acc key B' i :=
+    fun i hi => commitAt_leafChange b B' (bank i hi) (live i hi)
   have effs := congrArg PanZk.Solana.Effect.changes eff
   simp only [checkedEffect, List.cons.injEq] at effs
   obtain ⟨e₀, -, e₂, -⟩ := effs
-  refine ⟨r, exec, runC, ⟨B', eff⟩, fun i hi => bank i (by omega) (token i hi), ?_, ?_, ?_⟩
-  · rw [e₀]; exact mem 0 (by omega) (token 0 (by decide)) (getD_true wr₀)
-  · rw [e₂]; exact mem 2 (by omega) (token 2 (by decide)) (getD_true wr₂)
+  refine ⟨r, exec, runC, ⟨B', eff⟩, bank, ?_, ?_, ?_⟩
+  · rw [e₀, ← leaf 0 (by decide)]; exact mem 0 (by omega) (getD_true wr₀)
+  · rw [e₂, ← leaf 2 (by decide)]; exact mem 2 (by omega) (getD_true wr₂)
   · intro c hc
-    rcases cls c hc with h | h | ⟨i, hi, -, rfl⟩
+    rcases cls c hc with h | h | ⟨i, hi, rfl⟩
     · exact .inr (.inl h)
     · exact .inr (.inr h)
     · rcases (by omega : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3) with rfl | rfl | rfl | rfl
-      · left; rw [eff]; simp
-      · left; rw [eff]; simp
-      · left; rw [eff]; simp
-      · right; right
-        simp only [leafChange, kept₃]
+      · left; rw [leaf 0 (by decide), eff]; simp
+      · left; rw [leaf 1 (by decide), eff]; simp
+      · left; rw [leaf 2 (by decide), eff]; simp
+      · rw [kept₃]
+        by_cases z : idxOf (tx.instrInfo a.writable ix) 3 = 0
+        · right; left
+          show keyOf (key 3) = keyOf (a.keys.getD 0 default)
+          have hk3 : a.keys[idxOf (tx.instrInfo a.writable ix) 3]? = some (key 3) := call.hkey 3 (by omega)
+          rw [Array.getD_eq_getD_getElem?, ← z, hk3]
+          rfl
+        · right; right
+          exact commitAt_kept b (held 3 (by omega) z)
 
 end SolanaLift.Refine
