@@ -19,13 +19,13 @@ scripts/check-dreggference-wiring --before-exit "$job" --authority "$authority" 
 | [paid-inference prepare-collection or prepare-refund](paid-inference-cli.md#prepare-a-claim-after-disconnect) | Saved SettlementPackage to [payword-settlement verify](solana-payword-rpc.md) | Live settlement requires additional authority. A local D12 claim file uses another format. |
 | [Packed DPW1](inference-protocol-paths.md) with `--tab-voucher-out` | DVCH0001 hex text to `claim-tab --voucher` | The flag consumes hex contents. Keep the value private. This is a DRGTAB01 escrow. |
 | service_network DREGG_RESULT | Buyer checks the token sequence hash and purchase ID, then publishes a separate private result | No continuation state or proof is embedded. The bill reader must reject a result file. |
-| [service_network](market-launch.md) via buy-verified-service.py | Bill to the JS reader or local market.html, separate order reference for comparison | Keep token IDs separate. A matching accounting bill supplies no proof or payment right. |
-| Synthetic service_network audit | DRGAUD01 archive to replicate-service-archive.py | Supply a digest independently and audit proof contents separately. |
+| [service_network](market-launch.md) DREGG_BILL | Bill to the JS reader or local market.html, separate order reference for comparison | Keep token IDs separate. A matching accounting bill supplies no proof or payment right. |
+| Synthetic service_network audit | DRGAUD01 archive at DREGG_SYNTHETIC_ARCHIVE | Supply a digest independently and audit proof contents separately. |
 | [funded_inference](funded-inference.md) | Child proof response to the live controller | Replacing a worker leaves the controller and host in charge. |
 | [Flappy browser](../../dreggference/flappy-dreggon/app.js) | FDRP0002 to the daemon bounty route | A local acknowledgement records a nullifier. It does not deliver a spendable reward. |
 | [Flappy headless exporter](../../dreggference/flappy-dreggon/scripts/funded-run.mjs) | Proof plus public `flapsHex` to the local sponsor | The privacy-preserving browser export omits that tape. Sponsor policy binds the intended wallet. |
 
-For deeper checks, [check-funded-inference.py](../../scripts/check-funded-inference.py) drives the browser-controlled buyer, [check-service-recovery.py](../../scripts/check-service-recovery.py) reconciles a synthetic worker replacement and [check-earned-exit.py](../../scripts/check-earned-exit.py) checks the recorded withdrawal. Each needs its own built example or saved files. The wiring smoke tests run none of those purchases.
+For deeper checks, [check-funded-inference.py](../../scripts/check-funded-inference.py) drives the browser-controlled buyer, `service_network --synthetic` asserts a synthetic worker replacement and [check-earned-exit.py](../../scripts/check-earned-exit.py) checks the recorded withdrawal. Each needs its own built example or saved files. The wiring smoke tests run none of those purchases.
 
 ## Check an encrypted delivery before withdrawal
 

@@ -2,30 +2,31 @@
 
 15 December 2026 · [Choose a route](market-map.html) · [Read a local bill](../../dreggference/web/market.html) · [Compare model guarantees](market-guarantees.md)
 
-**For a native purchase, start with the [Rust market node](market-node.md#what-runs-in-the-workshop).** Its buyer checks signed offers and authorizes a reservation against recovered funds. The following older SDK example uses a Python launcher for budget approval, bill reconciliation and result publication. The four-step numbers use a synthetic model and fixture wallets. Running this example does not demonstrate a full DreggOS application.
+**For a native purchase, start with the [Rust market node](market-node.md#what-runs-in-the-workshop).** Its buyer checks signed offers and authorizes a reservation against recovered funds. The following older SDK example enforces the budget, writes the bill and publishes the result itself. The four-step numbers use a synthetic model and fixture wallets. Running this example does not demonstrate a full DreggOS application.
 
 **The local buyer recovers 140 quote units from an auction, reserves 20 and pays eight.** Two workers each earn four for two verified steps. The buyer keeps 120 outside the leases and recovers 12 unused units, finishing with 132. The two workers withdraw independently. A separate encrypted computation paid eight to **one** worker for a different unit of work.
 
 ## Reproduce the older SDK example
 
-From the workshop root, preview the four-layer synthetic job. The preview requires no model download, wallet or RPC.
+From the workshop root, describe the four-layer synthetic job. The description requires no model download, wallet or RPC.
 
 ```sh
-python3 -B scripts/buy-verified-service.py --synthetic --budget 20
+cargo run --locked -j4 -p dreggference-sdk --example service_network -- --describe
 ```
 
-To execute on Unix, use a trusted warm `service_network` example. The default is `target/debug/examples/service_network` or the corresponding path under `CARGO_TARGET_DIR`. Pass `--executable PATH` for a different location. Keep outputs in a private directory outside the checkout.
+To execute on Unix, keep outputs in a private directory outside the checkout. Each output path must be new and absolute.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
 run=$(mktemp -d)
-python3 -B scripts/buy-verified-service.py --synthetic --budget 20 --approve \
-  --bill "$run/bill.json" --result "$run/tokens.json" --order-pin "$run/order.pin"
+DREGG_SERVICE_BUDGET=20 DREGG_BILL="$run/bill.json" DREGG_RESULT="$run/tokens.json" \
+  DREGG_ORDER_PIN="$run/order.pin" \
+  cargo run --locked -j4 -p dreggference-sdk --example service_network -- --synthetic
 node scripts/service-receipt.mjs "$run/bill.json" \
   --budget 20 --tier Everyday80 --model synthetic --max-unit-price 2
 ```
 
-The budget checks the full reservation. Eight alone cannot fund this job. The [buyer](../../scripts/buy-verified-service.py) checks the order reference, bill and result before publishing the private token IDs and then the bill. The staged Everyday80 run returned four private IDs and the buyer reopened with 132. Keep the controller reference separately. A pin or result alone can survive an interrupted write. The command above compares bill terms and arithmetic. For an identity check use the separately retained reference in the local viewer. The unsigned bill cannot establish proof validity or finality.
+The budget checks the full reservation. Eight alone cannot fund this job. The example checks the audited tokens against the controller's retained digest before publishing the private token IDs and then the bill. The staged Everyday80 run returned four private IDs and the buyer reopened with 132. Keep the controller reference separately. A pin or result alone can survive an interrupted write. The command above compares bill terms and arithmetic. For an identity check use the separately retained reference in the local viewer. The unsigned bill cannot establish proof validity or finality.
 
 Everyday80 is the default Pool5 tier. Select `--tier Standard128` for the stronger settlement control and use that tier when reading the bill. The model's inference settings stay fixed. With pinned registered weights, replace `--synthetic` by `--registered-local GGUF`. The serving worker sees the prompt. The four-step measurements here use synthetic weights.
 
@@ -33,7 +34,7 @@ Everyday80 is the default Pool5 tier. Select `--tier Standard128` for the strong
 
 * **Before funding**, three local [operator processes](../../dreggference/crates/dreggference-sdk/examples/service_network/operator.rs) each generate their own ML-DSA signing key. The buyer gets public pins over inherited private pipes and checks signed offers. The buyer’s [Lair grant](../../dreggference/crates/dreggference-sdk/examples/service_network/grant.rs) authorized the 20-unit reservation once. Replaced and expired grants were refused. The two selected operators accepted the proposed channel commitments before funding and confirmed activation before serving. These keys belong to the operators. The launcher still supplies the roster, fixture payment wallets and clock. The same local environment runs the serving workers. A signed reservation does not establish an independently administered remote model endpoint.
 * **During service**, [Lair policy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) governs requests and callbacks. The client checks the model response before releasing a cumulative voucher. The donor retires after two steps. The successor inherits the generation with zero earned ticks. One late donor proof earns nothing. The successor can resend a saved reply after loss and collect exactly once.
-* **After service**, a fresh auditor checks the response archive against independent callback and payout expectations. The [replica tool](../../scripts/replicate-service-archive.py) can resume a partial synthetic archive copy using a separately authenticated digest. Copy integrity alone cannot establish correct inference or payment. The [disruption report](market-disruption.md) describes local trust and recovery limits.
+* **After service**, a fresh auditor checks the response archive against independent callback and payout expectations. A copy of the synthetic archive written to `DREGG_SYNTHETIC_ARCHIVE` is checked against a separately authenticated SHA-256 digest. Copy integrity alone cannot establish correct inference or payment. The [disruption report](market-disruption.md) describes local trust and recovery limits.
 
 ## One worker actually took eight out
 
@@ -67,21 +68,9 @@ Run the broker with a warm example.
 
 The [guarantee note](market-guarantees.md) works a prefix with two issued ticks, one durable and one acknowledged. Closing immediately pays two. Redelivering the second voucher before closure can raise payment to four. A local counter cannot substitute for the worker's retained claim.
 
-## Profile a new run
-
-On Linux the [profiler](../../scripts/measure-market.py) makes another purchase. It saves a matching bill and process measurements in new private files. Use these together.
-
-```sh
-profile=$(mktemp -d)
-python3 -B scripts/measure-market.py --exe "${CARGO_TARGET_DIR:-target}/debug/examples/service_network" \
-  --output "$profile/perf.json" --bill "$profile/bill.json"
-```
-
-The profiler samples processes, so a short-lived worker can escape attribution. The relay topology, utilization and unit rates are assumptions. The receipt and profile stay on the local machine.
-
 ## What was exercised
 
-The local purchase ran under both auction tiers with separate operator signers, three worker processes, two controller instances and two fresh audits. The buyer wrapper also saved a private result whose four token IDs matched the audit and retained controller digest. The offline viewer and terminal reader accepted the corresponding bill and refused a different budget or purchase reference. The bill remains an unsigned summary.
+The local purchase ran under both auction tiers with separate operator signers, three worker processes, two controller instances and two fresh audits. The example also saved a private result whose four token IDs matched the audit and retained controller digest. The offline viewer and terminal reader accepted the corresponding bill and refused a different budget or purchase reference. The bill remains an unsigned summary.
 
 The final exit control additionally sends the withdrawal proof, pinned predecessor and candidate terminal ledger to the worker process. The worker verifies the actual proof and exact transition before acknowledging the candidate. Publication follows acknowledgement. Repeating the command reconstructs and verifies the same terminal pin without debiting again. These are fixture identities and a local ordered ledger. Independent long-lived key custody and external finality are outside this result.
 

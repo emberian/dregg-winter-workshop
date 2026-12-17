@@ -51,13 +51,12 @@ The native terminal fixtures loaded the registered model and a loopback bank. Th
 
 ## Reproduce
 
-Use the warm test profile and two threads per job. The runs above used direct Rust 1.99.1 linkage against warm dependencies on hbox. The [checker](../../scripts/check-service-recovery.py) invokes a fresh local example, checks balances and response lengths at both cuts and requires separate controller processes. It also mutates the transcript to ensure missing or inconsistent evidence fails. It reports aggregate timings and byte counts without emitting token IDs.
+Use the warm test profile and two threads per job. The runs above used direct Rust 1.99.1 linkage against warm dependencies on hbox. The [example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) asserts the paid ticks, the reopened balances and the bill accounting itself and exits with an error at the first refused step.
 
 ```sh
-DSIG_THREADS=2 cargo build --offline --locked --profile test -j2 -p dreggference-sdk --example service_network
-python3 scripts/check-service-recovery.py
-python3 scripts/check-service-recovery.py --tier Standard128
-python3 scripts/test_service_recovery.py
+DSIG_THREADS=2 RAYON_NUM_THREADS=2 cargo run --locked -j4 -p dreggference-sdk --example service_network -- --synthetic
+DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_AUCTION_TIER=Standard128 \
+  cargo run --locked -j4 -p dreggference-sdk --example service_network -- --synthetic
 ```
 
 The [settlement sensitivity study](market-interruption-costs.md) prices a different service. In the archived width-16 rate-8 transfer case, three successful shared completions cover the shared certificate. One stale attempt raises the threshold to four. Even one direct fallback erases the margin under the 8M average target. These are conditional costs based on archived measurements. They do not establish a live fallback probability.

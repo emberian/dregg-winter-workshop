@@ -14,7 +14,7 @@ The model asks what an operator selling the complete service would need to charg
 
 All prices are scenarios. Assume $0.36 per reserved two-thread host hour with 60% of provisioned time occupied by these purchases, $0.05 per decimal GB of outbound traffic, $0.02 per decimal GB per 30 days, and seven days of retention. Fees default to zero. Supply compute cost is occupied seconds times the hourly rate divided by 3,600 and the utilization fraction.
 
-The [disruption checker](../../scripts/check-service-recovery.py) timed two complete synthetic-model purchases on hbox, one per auction tier. The accounting below partitions elapsed time on **one host**. Each wall second is charged once. The Everyday80 sample took 36.091682 seconds.
+Two complete synthetic-model [`service_network`](market-disruption.md#reproduce) purchases were timed on hbox, one per auction tier. The accounting below partitions elapsed time on **one host**. Each wall second is charged once. The Everyday80 sample took 36.091682 seconds.
 
 | Account | Basis in this sample | USD per purchase |
 |---|---|---:|
@@ -50,7 +50,7 @@ The inputs are the aggregates from the two disruption reports. The price is per 
 
 ## Alternative process accounting
 
-A [process profile](../../scripts/measure-market.py) pairs with a [local bill](../../scripts/buy-verified-service.py). Pairing requires the same purchase ID, tier, model and verified step count. These files are private local summaries. They do not authenticate each other. No identifier is emitted.
+A process profile pairs with a local bill. Pairing requires the same purchase ID, tier, model and verified step count. These files are private local summaries. They do not authenticate each other. No identifier is emitted.
 
 The CPU row prices a **separate purchase** at $0.18 per occupied core-hour before utilization. It uses child-tree CPU once. Worker, auditor, operator and controller CPU estimates come from process sampling, which misses short children and process tails. Unknown processes and unsampled CPU remain a separate supply expense. Controller work mixes buyer checks with coordination and settlement. The default puts it all on the supply side. Use `--buyer-controller-share` between 0 and 1 to shift the indicated fraction to the buyer. Both extremes appear in the report. Neither assumes a measured split. Historical profiles price accepted traffic only. The new profile also records the workers’ sends. It excludes funding and exit traffic whose sizes are absent in the profile. Do not add the CPU row to a host row.
 

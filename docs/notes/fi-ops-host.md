@@ -119,7 +119,7 @@ provides `serve`, `submit`, `rollover` and `pickup`. DPF pickup uses two
 replicas. Check recovery of the receipt against its digest with two of four
 [Tensor ZODA groups](proof-repository.md) and refusal with one. Two local
 processes demonstrate the protocol, with independent custody and durable
-retention still unverified. Private inference [archive replication](../../scripts/replicate-service-archive.py)
+retention still unverified. Private inference archive replication
 is a separate owner-only operation.
 
 **Watchers.** A [named delegate](authmesh-journeys.md#a-named-watcher)
