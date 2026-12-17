@@ -5,6 +5,10 @@
 //! table entry or port word is not accepted; the table holds exactly the blocks' capacities; the
 //! proof's bytes decode to the proof, and a truncated or extended byte string does not decode. A
 //! step with a packed (`arx2`) block is refused.
+//!
+//! The hiding form of the same block: the steps as members of one hiding batch
+//! (`prove_slab_circuit_batch`), every member's arx instances in one `ArxCo` per program shared
+//! by the batch and tied to the members' port words by wiring inside the one commitment.
 
 use dsig_binfield::{BinExt, BinTarget};
 use dsig_field::rng::XofRng;
@@ -13,7 +17,8 @@ use dsig_slab::deferred::{
     DeferredBlockProof, DeferredError, prove_deferred_block, prove_deferred_block_unchecked, table_instances,
     verify_deferred_block,
 };
-use dsig_slab::slab_circuit::LoadedSlabCircuit;
+use dsig_binfield::BinZkProfile;
+use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabBatchItem, SlabBatchProof, prove_slab_circuit_batch, verify_slab_circuit_batch};
 
 const SLCL: &[u8] = include_bytes!("../descriptors/sha256_one_block.slcl");
 const SHA256_ARXP: &[u8] = include_bytes!("../descriptors/sha256_compress.arxp");
@@ -271,4 +276,34 @@ fn deferred_arx_takes_no_packed_block() {
     let refused = |e: &DeferredError| matches!(e, DeferredError::Step(0, _));
     let proved = prove_deferred_block(&[(&c, &pub_io, &w)], CONTEXT, TARGET, &mut XofRng::from_seed([5; 32]));
     assert!(proved.is_err_and(|e| refused(&e)));
+}
+
+/// The split block (five, one and five SHA-256 compressions) as one hiding batch: one `ArxCo` of
+/// eleven instances for the three members, one arx proof; the batch verifies and its bytes decode
+/// to it; a changed public word is not accepted; the prover refuses a member whose output word is
+/// not the program's output.
+#[test]
+fn hiding_batch_shares_one_arx_coprocessor_across_steps() {
+    let b = split_block();
+    let items: Vec<SlabBatchItem<'_>> =
+        b.circuits.iter().zip(&b.pub_ios).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
+    let witnesses: Vec<&[u64]> = b.witnesses.iter().map(Vec::as_slice).collect();
+    let profile = BinZkProfile::Everyday80;
+    let proof = prove_slab_circuit_batch(&items, &witnesses, profile, &mut XofRng::from_seed([12; 32])).unwrap();
+    assert_eq!(proof.arx_proofs.len(), 1);
+    assert_eq!(verify_slab_circuit_batch(&items, profile, &proof), Ok(()));
+    assert_eq!(SlabBatchProof::from_wire_bytes(&proof.to_wire_bytes()), Ok(proof.clone()));
+    let mut other = b.pub_ios.clone();
+    other[1][0] ^= 1;
+    let changed: Vec<SlabBatchItem<'_>> =
+        b.circuits.iter().zip(&other).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
+    assert!(verify_slab_circuit_batch(&changed, profile, &proof).is_err());
+
+    let mut w = b.witnesses.clone();
+    w[2][26] ^= 1 << 3;
+    let ios: Vec<Vec<u64>> = w.iter().map(|w| w[24..32].to_vec()).collect();
+    let items: Vec<SlabBatchItem<'_>> =
+        b.circuits.iter().zip(&ios).map(|(c, io)| SlabBatchItem { circuit: c, pub_io: io, context: CONTEXT }).collect();
+    let witnesses: Vec<&[u64]> = w.iter().map(Vec::as_slice).collect();
+    assert!(prove_slab_circuit_batch(&items, &witnesses, profile, &mut XofRng::from_seed([13; 32])).is_err());
 }

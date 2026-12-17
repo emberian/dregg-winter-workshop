@@ -31,8 +31,8 @@ use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::deferred::{prove_deferred_block, table_instances, verify_deferred_block};
 use dsig_slab::slab_circuit::{
-    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitProof, prove_slab_circuit,
-    verify_slab_circuit,
+    CallCo, LoadedSlabCircuit, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabBatchItem, SlabCircuitProof, prove_slab_circuit,
+    prove_slab_circuit_batch, verify_slab_circuit, verify_slab_circuit_batch,
 };
 use dsig_slab::{SlabProver, SlabVerifier};
 use panzk_zkvm::simd_jit::CompiledWordWitness;
@@ -335,7 +335,9 @@ fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], 
 /// BLAKE3 compressions) as one block whose arx blocks are all deferred into one table proved once
 /// (`dsig_slab::deferred`, Lean `Dsig.Compiler.SlabCallDefer.block_sat`), beside each circuit
 /// proved inline, both transparent at `Classical128` (the PCS target of `Everyday80`). Prints the
-/// main proofs' and the table proof's prove and verify ms and bytes.
+/// main proofs' and the table proof's prove and verify ms and bytes. Then the same block hiding
+/// (`Everyday80`) as one batch: both circuits under one commitment with one `ArxCo` per program
+/// for the two of them, linked by wiring inside the commitment; its prove and verify ms and bytes.
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step circuit"]
 fn bank_step_and_term_with_deferred_arx_tables() {
@@ -392,6 +394,28 @@ fn bank_step_and_term_with_deferred_arx_tables() {
     other[last] ^= 1;
     let changed = [(&step, other.as_slice()), (&term, term_io.as_slice())];
     assert!(verify_deferred_block(&changed, CONTEXT, target, &proof).is_err());
+
+    let items = [
+        SlabBatchItem { circuit: &step, pub_io: &step_io, context: CONTEXT },
+        SlabBatchItem { circuit: &term, pub_io: &term_io, context: CONTEXT },
+    ];
+    let profile = BinZkProfile::Everyday80;
+    let mut rng = XofRng::from_seed([0xD3; 32]);
+    let t0 = Instant::now();
+    let batch = prove_slab_circuit_batch(&items, &[&step_w, &term_w], profile, &mut rng).unwrap();
+    let prove_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t0 = Instant::now();
+    verify_slab_circuit_batch(&items, profile, &batch).unwrap();
+    let verify_ms = t0.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "hiding batch (bank step, 174-byte term), {} arx programs: prove {prove_ms:.1} ms, verify {verify_ms:.1} ms, \
+         proof {} B (DSIG_THREADS {:?})",
+        batch.arx_proofs.len(),
+        batch.to_wire_bytes().len(),
+        std::env::var("DSIG_THREADS").ok(),
+    );
+    let changed = [SlabBatchItem { circuit: &step, pub_io: &other, context: CONTEXT }, items[1]];
+    assert!(verify_slab_circuit_batch(&changed, profile, &batch).is_err());
 }
 
 /// What a receiver is given for one bank: the shape of its change table (as
