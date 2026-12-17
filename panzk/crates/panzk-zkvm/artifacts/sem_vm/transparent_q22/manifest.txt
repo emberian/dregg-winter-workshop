@@ -13,4 +13,5 @@
 21 aligned_link 57877 59843
 22 wiring 59843 60006
 900 end 60006 60517
-1000 replay 0 61329
+1000 replay 0 60517
+# opening 1100: the binding step and the opening, 97 duplex calls; root at absorbed word 290, claim at export word 6365
