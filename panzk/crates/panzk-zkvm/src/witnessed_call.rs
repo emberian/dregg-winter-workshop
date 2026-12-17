@@ -15,7 +15,8 @@
 //!
 //! The composed book of one call ([`WITNESSED_CALL_SEMBOOK`], Lean `callBook`) runs both
 //! directions and the request check against the call template's layout from one root
-//! ([`execute_call`], [`check_call_statement`]).
+//! ([`execute_call`], [`check_call_statement`]). A run of calls folds their roots in one proof
+//! ([`run`], `witnessed_run.sembook`).
 //!
 //! In this cut the record ciphertexts are public: the verifier holds them (it recomputes
 //! pqtlsn's record commitment from them through pqtlsn's functions) and recomputes the chain
@@ -28,6 +29,8 @@ use panzk_zktls::pqtlsn_receipt::PqtlsnKeccak;
 use panzk_zktls::pqtlsn_receipt::pqtlsn_wire::digest::{cats_commitment, sats_commitment};
 
 use crate::sem_vm::{HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement};
+
+pub mod run;
 
 /// The book (Lean `PanZk.WitnessedCall.RecordBook.recordBook`, `panzk-zkvm-emit
 /// witnessed-call-artifacts`).
@@ -149,15 +152,26 @@ pub fn records_program() -> Result<SemVmProgram, SemVmError> {
     SemVmProgram::from_lean_book_bytes(WITNESSED_RECORDS_SEMBOOK)
 }
 
-struct Arena(Vec<u64>);
+/// The arena a book reads, two words a cell.
+pub(crate) struct Arena(pub(crate) Vec<u64>);
 
 impl Arena {
-    fn cell(&mut self, a: u64, b: u64) -> u64 {
+    /// The arena with the text regions' transition table at cell 0 and zero cells up to
+    /// [`ROOT_ADVICE`].
+    pub(crate) fn with_table(prog: &SemVmProgram) -> Result<Self, SemVmError> {
+        let table = crate::witnessed_text::transition_table(prog)?;
+        let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
+        for (v, next) in table.iter().enumerate() {
+            ar.0[2 * (crate::witnessed_text::TABLE_CELL as usize + v)] = *next;
+        }
+        Ok(ar)
+    }
+    pub(crate) fn cell(&mut self, a: u64, b: u64) -> u64 {
         let c = (self.0.len() / 2) as u64;
         self.0.extend([a, b]);
         c
     }
-    fn set(&mut self, c: u64, a: u64, b: u64) {
+    pub(crate) fn set(&mut self, c: u64, a: u64, b: u64) {
         self.0[2 * c as usize] = a;
         self.0[2 * c as usize + 1] = b;
     }
@@ -290,20 +304,32 @@ pub fn execute_call(
     blocks: &[[u64; 4]],
     salts: &[[u8; 32]],
 ) -> Result<CallRun, SemVmError> {
-    let table = crate::witnessed_text::transition_table(prog)?;
-    let mut ar = Arena(vec![0; 2 * ROOT_ADVICE as usize]);
-    for (v, next) in table.iter().enumerate() {
-        ar.0[2 * (crate::witnessed_text::TABLE_CELL as usize + v)] = *next;
-    }
+    let mut ar = Arena::with_table(prog)?;
+    let (call, req_stream, resp_stream) = append_call(&mut ar, prog, request, response, blocks, salts)?;
+    debug_assert_eq!(call, ROOT_ADVICE);
+    let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
+    Ok(CallRun { execution, request: req_stream, response: resp_stream })
+}
+
+/// Append one call's area to the arena: its call advice (two cells), the response and request
+/// areas and the request layout. Returns the call advice cell (`call_root`'s `arg0`) and the
+/// request's and the response's application data.
+pub(crate) fn append_call(
+    ar: &mut Arena,
+    prog: &SemVmProgram,
+    request: CallSide<'_>,
+    response: CallSide<'_>,
+    blocks: &[[u64; 4]],
+    salts: &[[u8; 32]],
+) -> Result<(u64, Vec<u8>, Vec<u8>), SemVmError> {
     let call = ar.cell(0, 0);
     ar.cell(0, 0);
-    let (resp_adv, resp_stream, _) = append_direction(&mut ar, response.secret, response.records)?;
-    let (req_adv, req_stream, _) = append_direction(&mut ar, request.secret, request.records)?;
+    let (resp_adv, resp_stream, _) = append_direction(ar, response.secret, response.records)?;
+    let (req_adv, req_stream, _) = append_direction(ar, request.secret, request.records)?;
     let lay = crate::witnessed_text::append_layout(&mut ar.0, prog.hash_kind(), blocks, salts)?;
     ar.set(call, resp_adv, req_adv);
     ar.set(call + 1, lay, 0);
-    let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
-    Ok(CallRun { execution, request: req_stream, response: resp_stream })
+    Ok((call, req_stream, resp_stream))
 }
 
 /// The composed book's settled root: the book sponge's hash of the two directions' roots
