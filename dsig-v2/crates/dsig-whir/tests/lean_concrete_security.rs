@@ -64,12 +64,13 @@ fn eta_index(eta: f64, rate: f64) -> usize {
     (eta * 1024.0 / rate.sqrt()).round() as usize
 }
 
+/// One round of a descriptor line: `fold:logDomain:dim:queries:oodNext:eta`.
+fn round(r: &dsig_whir::schedule::RoundSpec) -> String {
+    format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate))
+}
+
 fn line(plan: &str, s: &Schedule) -> String {
-    let rounds: Vec<String> = s
-        .rounds
-        .iter()
-        .map(|r| format!("{}:{}:{}:{}:{}:{}", r.fold_vars, r.log_domain, r.dim, r.queries, r.ood_next, eta_index(r.eta, r.rate)))
-        .collect();
+    let rounds: Vec<String> = s.rounds.iter().map(round).collect();
     format!(
         "whir regime={} plan={} n={} zk={} vars={} blind={} mask={} ood0={} final={}/{} k={} rbr_sixteenths={} rounds={}",
         regime_name(s.config.regime),
