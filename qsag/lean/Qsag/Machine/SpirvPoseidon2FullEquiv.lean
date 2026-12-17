@@ -390,38 +390,6 @@ private def recordCall (ls : List Nat) (r : Nat) (args : List (Val Unit)) (g : G
     Option (Option (Val Unit) × List (Val Unit) × Glob Unit) :=
   some (some (.n r), args, {g with evs := ls.map Ev.blk ++ g.evs})
 
-private def scalarFast (fallback : CallFn Unit) : CallFn Unit := fun id args g =>
-  match id, args with
-  | 10, [.n x] => recordCall [11] (reduceWord x) [.n x] g
-  | 15, [.n x, .n y] => recordCall [11,11,16] (addWords x y) [.n x, .n y] g
-  | 19, [.n x, .n y] => recordCall [11,11,20] (subWords x y) [.n x, .n y] g
-  | 22, [.n x] => recordCall [11,11,20,23] (negWord x) [.n x] g
-  | 26, [.n x, .n y] => recordCall [11,11,20,11,11,16,11,27] (reducePair x y) [.n x, .n y] g
-  | 30, [.n x, .n y] => recordCall [11,11,20,11,11,16,11,27,11,11,31] (multiplyWords x y) [.n x, .n y] g
-  | 33, [.n x] => recordCall [11,11,20,11,11,16,11,27,11,11,31,34] (squareWord x) [.n x] g
-  | 40, [.n x, .n y] => recordCall [11,11,20,11,11,16,11,27,41] (shiftWord x y) [.n x, .n y] g
-  | 43, [.n x] => recordCall [11,11,20,11,11,16,11,27,11,11,31,11,11,20,11,11,16,11,27,11,11,31,34,11,11,20,11,11,16,11,27,11,11,31,11,11,20,11,11,16,11,27,11,11,31,34,44] (seventhWord x) [.n x] g
-  | _, _ => fallback id args g
-
-private theorem scalarFast_correct (w : World Unit) (bf depth : Nat) :
-    scalarFast (callFn p2 w bf (depth + 8)) = callFn p2 w bf (depth + 8) := by
-  funext fid args g
-  unfold scalarFast
-  split <;> kernel_rfl
-
-private def fastCalls (w : World Unit) (bf : Nat) : Nat → CallFn Unit
-  | 0 => scalarFast (callFn p2 w bf 8)
-  | d+1 => scalarFast (callBody p2 w bf (fastCalls w bf d))
-
-private theorem fastCalls_correct (w : World Unit) (bf d : Nat) :
-    fastCalls w bf d = callFn p2 w bf (d + 8) := by
-  induction d with
-  | zero => exact scalarFast_correct w bf 0
-  | succ d ih =>
-    unfold fastCalls
-    rw [ih]
-    exact scalarFast_correct w bf (d+1)
-
 private def katWorld (input : Nat → Nat) : World Unit where
   secBin _ _ _ _ := ()
   secUn _ _ _ := ()
@@ -448,8 +416,6 @@ def katWords : List Nat :=
    7807009921345120310,2413869689279715014,11875300792986830377,1872634884137602556,
    15069512080271275672,14253608580209913153,14550618143248480092,107036164978639472]
 
-private def zeroKat := katWorld (fun _ => 0)
-
 private def countingWords : List Nat :=
   [13782584570844608145,13136387643152332171,7171133015474200819,7643370872200861694,
    14144755201299840503,16470027036684692562,1748465969625202405,1718729118078964347,
@@ -460,57 +426,12 @@ def countingState : Poseidon2State12 :=
    ⟨Goldilocks.ofNat 4, Goldilocks.ofNat 5, Goldilocks.ofNat 6, Goldilocks.ofNat 7⟩,
    ⟨Goldilocks.ofNat 8, Goldilocks.ofNat 9, Goldilocks.ofNat 10, Goldilocks.ofNat 11⟩⟩
 
-private theorem fastKat : stores (fastCalls zeroKat 1100 4 p2.entry [] ⟨[], [], 0⟩) =
-    some (expectedStores katWords) := by kernel_rfl
-
-private theorem fastCounting : stores (fastCalls (katWorld id) 1100 4 p2.entry [] ⟨[], [], 0⟩) =
-    some (expectedStores countingWords) := by kernel_rfl
-
 /-- Observe every destination and value in store order. -/
 def poseidonEntryStores (img : Image) (input : Nat → Nat) :=
   stores (callFn img (katWorld input) 1100 12 img.entry [] ⟨[], [], 0⟩)
 
 private theorem zeroOracle : (poseidon2Perm12 state12Zero).toList.map (·.val) = katWords :=
   poseidon2Perm12_zero_kat
-
-private theorem entry_eq_fast (input : Nat → Nat) :
-    poseidonEntryStores p2 input = stores (fastCalls (katWorld input) 1100 4 p2.entry [] ⟨[], [], 0⟩) :=
-  (congrArg (fun call : CallFn Unit => stores (call p2.entry [] ⟨[],[],0⟩))
-    (fastCalls_correct (katWorld input) 1100 4)).symm
-
-theorem spirv_poseidon2_perm12_entry_kat_and_equiv :
-    decode poseidon2Perm12SpvWords = some p2 ∧
-    poseidonEntryStores p2 (fun _ => 0) =
-      some (expectedStores ((poseidon2Perm12 state12Zero).toList.map (·.val))) ∧
-    poseidonEntryStores p2 id =
-      some (expectedStores ((poseidon2Perm12 countingState).toList.map (·.val))) := by
-  have counting : (poseidon2Perm12 countingState).toList.map (·.val) = countingWords :=
-    poseidon2Perm12_counting_kat
-  let want := fun xs => some (expectedStores xs)
-  exact ⟨p2_decoded, (entry_eq_fast _).trans (fastKat.trans (congrArg want zeroOracle.symm)),
-    (entry_eq_fast _).trans (fastCounting.trans (congrArg want counting.symm))⟩
-
-/-- A consumer expecting the twelve outputs at the wrong storage root fails the KAT. -/
-theorem poseidon_wrong_binding_rejected :
-    ¬ poseidonEntryStores p2 (fun _ => 0) = some (katWords.zipIdx.map fun (x,k) => (600,[0,k],x)) := by
-  intro wrong
-  have correct := spirv_poseidon2_perm12_entry_kat_and_equiv.2.1.trans
-    (congrArg (fun xs => some (expectedStores xs)) zeroOracle)
-  have mismatch : some (expectedStores katWords) ≠
-      some (katWords.zipIdx.map fun (x,k) => (600,[0,k],x)) := by decide
-  exact mismatch (correct.symm.trans wrong)
-
-#tooth_pair spirv_poseidon2_perm12_entry_kat_and_equiv vs poseidon_wrong_binding_rejected
-
-#print axioms p2_decoded
-#print axioms spirv_u64_mul_hilo_exact
-#print axioms spirv_fp_reduce128_refines_goldilocks
-#print axioms spirv_fp_mul_refines_goldilocks
-#print axioms spirv_fp_sq_refines_goldilocks
-#print axioms spirv_fp_shift_refines_goldilocks
-#print axioms spirv_sbox7_refines_goldilocks
-#print axioms spirv_poseidon2_perm12_entry_kat_and_equiv
-#print axioms poseidon_wrong_binding_rejected
 
 namespace Universal
 -- Serialize the large kernel reductions for the decoded round path.
@@ -816,5 +737,50 @@ theorem entry_word_rounds (input : Nat → Nat) :
 #export_eqns wordExternal wordInternal wordRounds
 
 end Universal
+
+theorem spirv_poseidon2_perm12_entry_kat_and_equiv :
+    decode poseidon2Perm12SpvWords = some p2 ∧
+    poseidonEntryStores p2 (fun _ => 0) =
+      some (expectedStores ((poseidon2Perm12 state12Zero).toList.map (·.val))) ∧
+    poseidonEntryStores p2 id =
+      some (expectedStores ((poseidon2Perm12 countingState).toList.map (·.val))) := by
+  have counting : (poseidon2Perm12 countingState).toList.map (·.val) = countingWords :=
+    poseidon2Perm12_counting_kat
+  have zeroWords : (Universal.wordRounds addWords seventhWord Universal.rawME Universal.rawMI
+      (fun _ => 0)).words.map clip = katWords := by
+    rw [(Universal.evaluatedRounds addWords seventhWord Universal.rawME Universal.rawMI
+      (fun _ => 0)).property]
+    decide +kernel
+  have countWords : (Universal.wordRounds addWords seventhWord Universal.rawME Universal.rawMI
+      id).words.map clip = countingWords := by
+    rw [(Universal.evaluatedRounds addWords seventhWord Universal.rawME Universal.rawMI
+      id).property]
+    decide +kernel
+  refine ⟨p2_decoded, ?_, ?_⟩
+  · rw [Universal.entry_word_rounds, zeroWords, zeroOracle]
+  · rw [Universal.entry_word_rounds, countWords, counting]
+
+/-- A consumer expecting the twelve outputs at the wrong storage root fails the KAT. -/
+theorem poseidon_wrong_binding_rejected :
+    ¬ poseidonEntryStores p2 (fun _ => 0) = some (katWords.zipIdx.map fun (x,k) => (600,[0,k],x)) := by
+  intro wrong
+  have correct := spirv_poseidon2_perm12_entry_kat_and_equiv.2.1.trans
+    (congrArg (fun xs => some (expectedStores xs)) zeroOracle)
+  have mismatch : some (expectedStores katWords) ≠
+      some (katWords.zipIdx.map fun (x,k) => (600,[0,k],x)) := by decide
+  exact mismatch (correct.symm.trans wrong)
+
+#tooth_pair spirv_poseidon2_perm12_entry_kat_and_equiv vs poseidon_wrong_binding_rejected
+
+#print axioms p2_decoded
+#print axioms spirv_u64_mul_hilo_exact
+#print axioms spirv_fp_reduce128_refines_goldilocks
+#print axioms spirv_fp_mul_refines_goldilocks
+#print axioms spirv_fp_sq_refines_goldilocks
+#print axioms spirv_fp_shift_refines_goldilocks
+#print axioms spirv_sbox7_refines_goldilocks
+#print axioms spirv_poseidon2_perm12_entry_kat_and_equiv
+#print axioms poseidon_wrong_binding_rejected
+
 end Qsag.Spv
 end
