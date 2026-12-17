@@ -440,7 +440,7 @@ mod tests {
 
     fn uniform_tab(profile: dsig_binfield::BinZkProfile, require_quote: bool) {
         use crate::bushel_host::{DischargeToken, SignedDischarge, ThirdPartyCaveat};
-        use crate::zktls_oracle::{pqtlsn_discharge_message, tests::pqtlsn::discharge_pqtlsn_at_profile};
+        use crate::zktls_oracle::{pqtlsn_discharge_message, tests::pqtlsn::discharge_pqtlsn};
         use crate::uniform_blind_vc::{
             IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UniformBlindVcCircuit,
             UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord,
@@ -560,16 +560,15 @@ mod tests {
         if require_quote {
             let condition = ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 };
             let target = (TAB_BUSHEL, 1);
-            let (terms, transcript) = discharge_pqtlsn_at_profile(
-                ADMIN, condition.caveat_id, panzk_zktls::GROUP_MLKEM1024, false, profile,
-            );
+            let (terms, transcript) = discharge_pqtlsn(ADMIN, condition.caveat_id);
             let digest = terms.digest();
             assert!(terms.request_template.is_some());
             assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &digest), Err(AuthFailure::BadOracleCaveat));
             let mut notary = TabSigner::mldsa44([ADMIN as u8 + 10; 32]);
             let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&digest)).unwrap();
-            for seat in terms.committee.seats() {
-                deployment.raw(&seat.key_hash);
+            deployment.u8(terms.seat_pins.len() as u8);
+            for pin in &terms.seat_pins {
+                deployment.raw(pin);
             }
             deployment.blob(&tag);
             let deployment = deployment.finish();
@@ -614,9 +613,8 @@ mod tests {
             assert!(!host.discharge_consumed(ADMIN, 73));
             call = authorize(&host, draft.clone(), bind, 0x45);
             if let CallAuthority::Folded(p) = &call.authority {
-                eprintln!("Everyday80 proof payloads in bytes, delegation + credential {}, request {}, response {}",
-                    p.zk_proof_bytes(), transcript.receipt.request_receipt.byte_len(),
-                    transcript.receipt.response_receipt.byte_len());
+                eprintln!("Everyday80 proof payloads in bytes, delegation + credential {}, pqtlsn receipt {}",
+                    p.zk_proof_bytes(), transcript.receipt.len());
             }
             host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
             let before = host.export_checkpoint().unwrap();

@@ -26,6 +26,8 @@ pub struct Deployment {
     pub owner: PrincipalId,
     pub root: UniformCapRecord,
     pub object: (BushelId, InstanceId),
+    /// The proof profile the node checks folded calls and credentials at.
+    pub profile: BinZkProfile,
     pub terms: PqTlsnOracleCaveat,
     pub registration: Vec<u8>,
     pub initial: Digest50,
@@ -123,7 +125,7 @@ impl Deployment {
     fn frame(&self) -> Vec<u8> {
         let mut frame = b"DRGDELG1".to_vec();
         frame.extend(digest50_framed(
-            b"spined/delegation/v1",
+            b"spined/delegation/v2",
             &[
                 &self.genesis.to_bytes(),
                 &self.issuer,
@@ -134,6 +136,7 @@ impl Deployment {
                 &self.root.cap_id(),
                 &self.object.0.to_le_bytes(),
                 &self.object.1.to_le_bytes(),
+                &[self.profile.id()],
                 &self.terms.digest(),
                 &self.initial,
             ],
@@ -150,7 +153,7 @@ impl Deployment {
                 "expected fixed grant root and no transition stream",
             ));
         }
-        let profile = self.terms.profile;
+        let profile = self.profile;
         let mut host = self
             .genesis
             .build_at(profile, NodeAuthenticator::Ordinary)?;

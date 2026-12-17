@@ -470,27 +470,29 @@ impl HttpsToolSpec {
     }
 }
 
-/// The terms of a post-quantum `pqtlsn` (`MLKEM1024` / `X25519MLKEM768`) `(t, N)` notarized HTTPS
-/// JSON call: pins the PQ notary committee, group downgrade policy, server name, freshness window,
-/// request commitment, structural JSON path, and maximum result length.
+/// The terms of a pqtlsn-notarized HTTPS JSON call: the seats (their ML-DSA-87 key digests in seat
+/// order), the key-exchange groups admitted, the server name, the freshness window, the request's
+/// method and target (and, when given, its whole JSON body), the JSON path the result is read at,
+/// and the longest result taken. The evidence is the receipt itself
+/// ([`PqTlsnOracleTranscript`]); the result is read from the response it discloses, a disclosure
+/// the witnessed-call proof replaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqTlsnHttpsToolSpec {
-    pub committee: panzk_zktls::PqTlsnCommittee,
-    pub group_policy: panzk_zktls::PqGroupPolicy,
+    pub seat_pins: Vec<[u8; 32]>,
+    pub allowed_groups: Vec<u16>,
     pub sni_hostname: Vec<u8>,
     pub min_timestamp: u64,
     pub max_timestamp: u64,
-    /// Commitment of the exact HTTP/1.1 request method and target opened from the request record.
+    /// [`panzk_zktls::request_commitment`] of the exact HTTP/1.1 request method and target.
     pub request_commitment: [u8; 32],
     /// Verifier-chosen JSON body with private, possibly repeated string slots.
     pub request_template: Option<crate::zktls_oracle::PqTlsnJsonTemplate>,
     /// Structural JSON path into the HTTP `200 OK` response body.
     pub json_path: Vec<CaveatJsonSegment>,
-    /// Whether `pqtlsn`'s peek-resistant authenticated MPC engine is required.
+    /// Whether pqtlsn's authenticated engine is required.
     pub require_peek_resistant: bool,
     /// Maximum byte length of the extracted JSON value.
     pub max_result_len: u32,
-    pub profile: BinZkProfile,
 }
 
 impl PqTlsnHttpsToolSpec {
@@ -498,8 +500,8 @@ impl PqTlsnHttpsToolSpec {
         PqTlsnOracleCaveat {
             notary: 0,
             caveat_id: 0,
-            committee: self.committee.clone(),
-            group_policy: self.group_policy,
+            seat_pins: self.seat_pins.clone(),
+            allowed_groups: self.allowed_groups.clone(),
             sni_hostname: self.sni_hostname.clone(),
             min_timestamp: self.min_timestamp,
             max_timestamp: self.max_timestamp,
@@ -509,10 +511,11 @@ impl PqTlsnHttpsToolSpec {
             json_path: self.json_path.clone(),
             expected_value: expected_value.to_vec(),
             require_peek_resistant: self.require_peek_resistant,
-            profile: self.profile,
         }
     }
 
+    /// The canonical bytes of these terms: the seat pins' digest
+    /// ([`panzk_zktls::pqtlsn_receipt::seat_pins_digest`]), then every other term in order.
     fn bytes(&self) -> Vec<u8> {
         let mut path = Vec::new();
         for seg in &self.json_path {
@@ -528,9 +531,11 @@ impl PqTlsnHttpsToolSpec {
                 }
             }
         }
+        let groups: Vec<u8> = self.allowed_groups.iter().flat_map(|g| g.to_le_bytes()).collect();
         let mut out = [
-            &self.committee.digest()[..],
-            &self.group_policy.tag_bytes(),
+            &panzk_zktls::pqtlsn_receipt::seat_pins_digest(&self.seat_pins)[..],
+            &(self.allowed_groups.len() as u64).to_le_bytes(),
+            &groups,
             &(self.sni_hostname.len() as u64).to_le_bytes(),
             &self.sni_hostname,
             &words_bytes(&[self.min_timestamp, self.max_timestamp]),
@@ -539,11 +544,6 @@ impl PqTlsnHttpsToolSpec {
             &path,
             &[u8::from(self.require_peek_resistant)],
             &self.max_result_len.to_le_bytes(),
-            &[match self.profile {
-                BinZkProfile::Everyday80 => 0u8,
-                BinZkProfile::Standard128 => 1,
-                BinZkProfile::Qrom148 => 2,
-            }],
         ]
         .concat();
         if let Some(t) = &self.request_template {
@@ -574,8 +574,7 @@ pub enum ToolCallSpec {
     },
     /// A slice of the response to one notarized HTTPS request.
     NotarizedHttps(HttpsToolSpec),
-    /// A zero-knowledge JSON path claim from a post-quantum `pqtlsn` (`MLKEM1024` /
-    /// `X25519MLKEM768`) `(t, N)` deferred-release HTTPS session.
+    /// The JSON value at a path in the response to one pqtlsn-notarized HTTPS call.
     PqTlsnHttps(PqTlsnHttpsToolSpec),
     /// The stream receipt numbered `seq` on `channel` for model `model_id` and the query with
     /// root `query_root`, signed by the `ML-DSA-44` key with hash `mldsa44_pk_hash`.
@@ -612,7 +611,7 @@ impl ToolCallSpec {
                 digest50(b"bushel.agent.tool.spec.https.v1", &[&spec.bytes()])
             }
             Self::PqTlsnHttps(spec) => {
-                digest50(b"bushel.agent.tool.spec.pqtlsn_https.v1", &[&spec.bytes()])
+                digest50(b"bushel.agent.tool.spec.pqtlsn_https.v2", &[&spec.bytes()])
             }
             Self::ModelReceipt {
                 channel,
@@ -1554,10 +1553,10 @@ mod tests {
     fn pqtlsn_template_survives_suspension_and_evidence_delivery() {
         use crate::zktls_oracle::tests::pqtlsn::discharge_pqtlsn;
         let (form_bytes, evidence_bytes, expected) = {
-            let (terms, transcript) = discharge_pqtlsn(ADMIN, 192, panzk_zktls::GROUP_MLKEM1024, false);
+            let (terms, transcript) = discharge_pqtlsn(ADMIN, 192);
             let spec = ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
-                committee: terms.committee,
-                group_policy: terms.group_policy,
+                seat_pins: terms.seat_pins,
+                allowed_groups: terms.allowed_groups,
                 sni_hostname: terms.sni_hostname,
                 min_timestamp: terms.min_timestamp,
                 max_timestamp: terms.max_timestamp,
@@ -1566,7 +1565,6 @@ mod tests {
                 json_path: terms.json_path,
                 require_peek_resistant: true,
                 max_result_len: 32,
-                profile: terms.profile,
             });
             let pending = form(UmemBoundary::genesis([3; 50]), spec, b"private-quote", None);
             let evidence = ToolEvidence::PqTlsnHttps {
