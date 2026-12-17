@@ -40,8 +40,9 @@ is that family at a tape.
 
 **`embed`.** The coins are one bit per committed bit. The odd coins are the
 share `S` and land on both shares (`Z = (X + S, S)`); the even coins land on
-the first share only at words `free` marks: the spare logical words, which
-no gate reads and which are not gate masks. Every other coin is unused.
+the first share only at words `free` marks: for S03 the spare logical words
+`s03Free`, which no gate reads and which are not gate masks (`sat_spare`:
+the gates do not see them). Every other coin is unused.
 
 **What remains for an instance at every tape the screen accepts** (the
 certificate; the Rust screen `p3_native_hiding::rank` computes it):
@@ -314,6 +315,81 @@ theorem embed_bit (free : Nat → Bool) (c : BitVec tableBits) (j : Nat) (hj : j
   · have h1 : j % 2 = 1 := by omega
     simp [h1]
 
+/-! ## The spare words of S03
+
+`embed` lands the even coins on the words its `free` argument marks. For S03
+these are `s03Free pub`: the logical words that no side of any gate of
+`P3S03Graph.gates pub` reads and that no mask field occupies. `sat_spare`
+is what makes them spare: a table satisfies the S03 gates exactly when it does
+after any change of those words, so the prover may fill them with its coins. -/
+
+open Dsig.Compiler.SlabCircuit in
+/-- The words the three sides of a row read. -/
+def rowReads (r : SlabAndRow) : List Nat := (r.a.terms ++ r.b.terms ++ r.c.terms).map Prod.fst
+
+/-- Every word some gate of the S03 graph reads, for the statement `pub`. -/
+def readWords (pub : List (BitVec 64)) : List Nat :=
+  (P3S03Graph.gates pub).flatMap fun g => rowReads g.2
+
+/-- The words of the 71 mask fields: three of every four words from `maskAt`
+(`P3S03Program.maskField`). -/
+def maskWord (w : Nat) : Bool :=
+  decide (P3S03Program.maskAt ≤ w ∧ w < P3S03Program.maskAt + 4 * 71 ∧
+    (w - P3S03Program.maskAt) % 4 < 3)
+
+/-- **The spare words of S03**: logical words outside the mask fields that no
+gate reads. -/
+def s03Free (pub : List (BitVec 64)) (w : Nat) : Bool :=
+  decide (w < 2 ^ 16) && !maskWord w && !((Std.HashSet.ofList (readWords pub)).contains w)
+
+theorem s03Free_iff (pub : List (BitVec 64)) (w : Nat) :
+    s03Free pub w = true ↔ w < 2 ^ 16 ∧ maskWord w = false ∧ w ∉ readWords pub := by
+  simp [s03Free, Std.HashSet.contains_ofList, and_assoc]
+
+/-- A spare word is no word of any mask field. -/
+theorem s03Free_not_mask {pub : List (BitVec 64)} {w : Nat} (h : s03Free pub w = true)
+    {j k : Nat} (hj : j < 71) (hk : k < 3) : w ≠ P3S03Program.maskAt + 4 * j + k := by
+  intro e
+  have m := of_decide_eq_false ((s03Free_iff pub w).1 h).2.1
+  apply m
+  simp only [P3S03Program.maskAt] at e ⊢
+  omega
+
+open Dsig.Compiler.SlabCircuit in
+private theorem eval_congr (l : SlabLin) {t t' : Nat → BitVec 64}
+    (h : ∀ x ∈ l.terms, t x.1 = t' x.1) : l.eval t = l.eval t' := by
+  unfold SlabLin.eval
+  generalize l.constWord = acc
+  generalize l.terms = ts at h
+  induction ts generalizing acc with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [List.foldl_cons]
+    rw [h x List.mem_cons_self]
+    exact ih _ (fun y hy => h y (List.mem_cons_of_mem _ hy))
+
+/-- **The spare words are unconstrained**: two tables that agree on every word
+`s03Free` does not mark satisfy the S03 gates together. -/
+theorem sat_spare (pub : List (BitVec 64)) {t t' : Nat → BitVec 64}
+    (agree : ∀ w, s03Free pub w = false → t w = t' w) :
+    P3S03Graph.Sat pub t ↔ P3S03Graph.Sat pub t' := by
+  have side : ∀ g ∈ P3S03Graph.gates pub, ∀ w ∈ rowReads g.2, t w = t' w := by
+    intro g hg w hw
+    apply agree
+    rw [Bool.eq_false_iff]
+    intro hf
+    exact ((s03Free_iff pub w).1 hf).2.2 (List.mem_flatMap.2 ⟨g, hg, hw⟩)
+  have row : ∀ g ∈ P3S03Graph.gates pub, g.2.Sat t ↔ g.2.Sat t' := by
+    intro g hg
+    have r := side g hg
+    simp only [rowReads, List.map_append, List.mem_append, List.mem_map] at r
+    unfold Dsig.Compiler.SlabCircuit.SlabAndRow.Sat
+    rw [eval_congr _ fun x hx => r x.1 (.inl (.inl ⟨x, hx, rfl⟩)),
+      eval_congr _ fun x hx => r x.1 (.inl (.inr ⟨x, hx, rfl⟩)),
+      eval_congr _ fun x hx => r x.1 (.inr ⟨x, hx, rfl⟩)]
+  unfold P3S03Graph.Sat
+  exact and_congr_right fun _ => forall₂_congr row
+
 /-! ## The S03 maps and the hiding theorem at a tape -/
 
 section Tape
@@ -366,4 +442,4 @@ end Dreggference.Evm.P3HidingOpening
 
 open Dreggference.Evm.P3HidingOpening in
 #assert_std_axioms reading_xor measure_xor openingH_xor s03W_xor embed_xor embed_bit cantor_step
-  s03_hiding
+  s03Free_iff s03Free_not_mask sat_spare s03_hiding
