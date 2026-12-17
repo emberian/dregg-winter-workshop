@@ -14,8 +14,9 @@ word is the XOR of its shares. Both share branches have the same matrix
 coefficient, so (1 + v[22]) + v[22] = 1 eliminates the share coordinate.
 The separate ordinary-row evaluator must bind the public statement.
 
-`prog_refines` relates compiled bytecode to the DSL execution. The
-matrix identity is tested separately against the dense gate evaluator.
+`prog_refines` relates compiled bytecode to the DSL execution. The blocks
+(`constantPart`, `ports`, `rounds`, `close`, `evaluatePoint`) are public so
+the proofs of what they compute (`P3RegularS03`) can name them.
 -/
 namespace Dreggference.Evm.P3NativeRegular
 set_option autoImplicit false
@@ -66,7 +67,7 @@ private def lanes := P3EqTable.lanes ul vl cols corr gamma linear sameLane
 
 -- Inner products of port weights on [0,42) and [0,48). The first 32
 -- align directly. In the following 16, split the first ten as 8 + 2.
-private def ports : Ln :=
+def ports : Ln :=
   let x := fun i => get u (16+i)
   let y := fun i => get v (16+i)
   let eqBit := fun i => flip (plus (x i) (y i))
@@ -81,20 +82,20 @@ private def ports : Ln :=
     set 4 (mul (mul (one 3) (eqBit 0)) (mul (zero 1) (zero 2))),
     put fullPorts (plus (t 2) (mul (t 3) (plus (t 4) (mul (t 0) (zero 3)))))]
 
-private def rc : List Nat :=
+def rc : List Nat :=
   [0x1,0x8082,0x800000000000808a,0x8000000080008000,0x808b,0x80000001,
    0x8000000080008081,0x8000000000008009,0x8a,0x88,0x80008009,0x8000000a] ++
    Zku1.rcList
 
 -- Iota is sparse: only bits at 2^k-1, k=0,...,6, can be nonzero.
 -- Compute these seven equality entries with shared prefixes and suffixes.
-private def iotas (start : Nat) : Fx :=
+def iotas (start : Nat) : Fx :=
   total ((List.range 7).map fun k =>
     let rows := (List.range 12).filterMap fun i =>
       if rc[start+i]!.testBit (2^k-1) then some (get ut (start+i)) else none
     mul (get bitW k) (total rows))
 
-private def constantPart : Ln :=
+def constantPart : Ln :=
   let x := get u
   let lanes := total ((List.range 25).map (get ul))
   .seq [
@@ -117,7 +118,7 @@ private def constantPart : Ln :=
 -- Group the round number as six blocks of four. The first three
 -- blocks include only full-round ports. Increment of the low pair
 -- either stays within its block or advances the high three bits.
-private def roundSums : Ln :=
+def roundSums : Ln :=
   let a := get u 11
   let b := get v 11
   let d := get u 12
@@ -136,14 +137,14 @@ private def roundSums : Ln :=
     put sameRound (mul (t 0) (t 3)),
     put nextRound (plus (mul (t 1) (t 5)) (mul (t 0) (t 4)))]
 
-private def rounds := seqList [eqs (cell u 13) ut 3, eqs (cell v 13) vt 3, roundSums.stmt]
+def rounds := seqList [eqs (cell u 13) ut 3, eqs (cell v 13) vt 3, roundSums.stmt]
 
-private def close : Ln := .seq [
+def close : Ln := .seq [
   set 0 (mul (ld linear) (ld sameRound)),
   set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
   set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]
 
-private def evaluatePoint := seqList [
+def evaluatePoint := seqList [
     eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
     eqs (cell u 11) ut 5, constantPart.stmt, ports.stmt, rounds, shifts, lanes.stmt, close.stmt]
 
