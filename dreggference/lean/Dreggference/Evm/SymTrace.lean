@@ -548,14 +548,25 @@ def Steps.ofRuns (rs : Array Frame.Running) (start : Nat) : Steps where
   word n p := (((rs[start + n]?).bind fun r => r.state.machine.stack[p]?).map (·.toNat)).getD 0
   rdsize n := ((rs[start + n + 1]?).map (·.state.machine.returnData.length)).getD 0
 
+/-- The bytes instruction `n` gives `Env.rd n` in a run: for `EXTCODECOPY`, the bytes it wrote at
+its destination (`extcopy`); for any other instruction, the return data after it. -/
+def runBytes (r r' : Frame.Running) : Bytes :=
+  match r.getOp with
+  | some (.next (.plain .extcodecopy)) =>
+    r'.state.machine.memory.data.sliceD (r.state.machine.stack.getD 1 0).toNat
+      (r.state.machine.stack.getD 3 0).toNat 0
+  | _ => r'.state.machine.returnData
+
 /-- The environment of that run as `trace` numbers its observations: `.obs n` is the word
 instruction `n` (counted from `start`) left on top of the stack, `Env.rd n` the return data after
-it. -/
+it, or the bytes an `EXTCODECOPY` copied (`runBytes`). -/
 def Env.ofRuns (ctx : CallContext) (store : U256 → U256) (rs : Array Frame.Running) (start : Nat) :
     Env where
   ctx := ctx
   store := store
   obs n := ((rs[start + n + 1]?).bind (·.state.machine.stack.head?)).getD 0
-  rd n := ((rs[start + n + 1]?).map (·.state.machine.returnData)).getD []
+  rd n := match rs[start + n]?, rs[start + n + 1]? with
+    | some r, some r' => runBytes r r'
+    | _, _ => []
 
 end Dreggference.Evm.Sym
