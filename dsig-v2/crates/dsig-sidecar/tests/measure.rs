@@ -136,8 +136,10 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     let sc = new(n, profile);
     let setup = t0.elapsed().as_secs_f64() * 1e3;
     let mut rng = XofRng::from_seed([0x42; 32]);
-    // Warm the domain cache once.
+    // The first proof also builds the domain cache (cold); the timed one reuses it (warm).
+    let t0 = Instant::now();
     let _ = sc.prove::<S>(&copies, &mut rng).unwrap();
+    let cold = t0.elapsed().as_secs_f64() * 1e3;
     let mut rng = XofRng::from_seed([0x42; 32]);
     let t1 = Instant::now();
     let (pubs, proof) = sc.prove::<S>(&copies, &mut rng).unwrap();
@@ -151,11 +153,12 @@ fn run_batch<B: dsig_sidecar::PrimeField, S: dsig_sidecar::Scalar<Base = B>>(
     let (muls, perms) = dsig_sidecar::op_count::take();
     let bytes = proof.byte_len(&sc);
     println!(
-        "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig)",
+        "{label} sidecar {:12} n={n:5}: log_deg {:2} | setup {setup:9.1} ms | prove cold {cold:9.1} ms, warm {prove:9.1} ms ({:7.2} ms/sig) | verify {verify:8.1} ms ({muls} mul, {perms} perm) | {bytes:9} B ({:7.1} B/sig) | peak RSS {}",
         profile.name(),
         sc.params.log_deg,
         prove / n as f64,
         bytes as f64 / n as f64,
+        peak_rss(),
     );
 }
 

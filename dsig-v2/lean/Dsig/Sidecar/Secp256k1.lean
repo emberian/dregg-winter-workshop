@@ -24,15 +24,15 @@ The layout of `Dsig.Sidecar.Weierstrass` with:
 
 | slots | contents |
 |---|---|
-| `769` | `v`, the parity of `y_R` (bit `0` of `y_R`) |
-| `770 .. 1025` | bits of `r` |
-| `1026 .. 1281` | bits of `s` |
+| `769 .. 1024` | bits of `r` |
+| `1025 .. 1280` | bits of `s` |
+| `1281` | `v`, the parity of `y_R` (bit `0` of `y_R`) |
 | `1282 .. 1536` | bits `1 .. 255` of `y_R` |
 | `1537 .. 1942` | field elements, table and accumulators |
 
 `linkRange = (1, 768)`: `Q_x | Q_y | e` (the binary side hashes `Q` to the sender address and
 computes `e` from the transaction). `pubBits` are slots `1 .. 1281`: proved on its own, the
-verifier pins `Q`, `e`, `v`, `r` and `s`.
+verifier pins `Q`, `e`, `r`, `s` and `v`.
 -/
 
 namespace Dsig.Sidecar.Secp256k1
@@ -44,9 +44,9 @@ set_option autoImplicit false
 
 /-! ## Layout -/
 
-def vSlot : Nat := 769
-def rSlots : List Nat := slots 770 256
-def sSlots : List Nat := slots 1026 256
+def rSlots : List Nat := slots 769 256
+def sSlots : List Nat := slots 1025 256
+def vSlot : Nat := 1281
 def yExtra : List Nat := slots 1282 255
 
 /-- `(y² - x³) - 7` in register 7. -/
@@ -71,8 +71,8 @@ theorem onCurve_of_zero {x y : K} (h : (y * y - x * x * x) - Fin.ofNat p 7 = 0) 
   simp only [Curve.mulP, hcp, hca, hcb, Nat.zero_mul, Nat.add_zero]
   rw [hv]
 
-/-- secp256k1 in the short-Weierstrass circuit: `v` (bit `0` of `y_R`) between `e` and `r`, the
-public bits `Q`, `e`, `v`, `r`, `s`. -/
+/-- secp256k1 in the short-Weierstrass circuit: the bits of `y_R` after `s`, the public bits `Q`,
+`e`, `r`, `s` and `v` (bit `0` of `y_R`). -/
 def inst : Inst p where
   C := curve
   F := formulas
@@ -84,12 +84,11 @@ def inst : Inst p where
   curveProg := onCurveProg
   curveOut := 7
   curve_sound := fun w x y h => onCurve_of_zero (by rw [onCurveProg_eval] at h; exact h)
-  rBase := 770
-  sBase := 1026
+  rBase := 769
+  sBase := 1025
   fb := 1537
   ybits := true
-  yLow := [vSlot]
-  yHigh := yExtra
+  yBitSlots := vSlot :: yExtra
   y_len := fun _ => by simp [yExtra, Weierstrass.slots_length]
   pubLen := 1281
   pub_mem := fun t ht => by
@@ -109,8 +108,8 @@ section Main
 variable {input : Nat → K}
 
 /-- **Soundness of the per-signature secp256k1 circuit.** On every input on which `circuit`
-holds, the committed key `Q` (slots `1 .. 512`), digest `e` (`513 .. 768`), parity `v` (`769`),
-`r` (`770 .. 1025`) and `s` (`1026 .. 1281`), read as little-endian integers, satisfy `Rel`:
+holds, the committed key `Q` (slots `1 .. 512`), digest `e` (`513 .. 768`), `r` (`769 .. 1024`),
+`s` (`1025 .. 1280`) and parity `v` (`1281`), read as little-endian integers, satisfy `Rel`:
 `Q` and `R = (r, y_R)` are on the curve with canonical coordinates, `y_R` has parity `v`,
 `r, s ∈ [1, n)`, and `e G + r Q - s R`, by the complete formulas, is the identity. -/
 theorem secp256k1Sidecar_sound (h : circuit.Holds input) :
@@ -120,7 +119,7 @@ theorem secp256k1Sidecar_sound (h : circuit.Holds input) :
   refine ⟨y, ?_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
   rw [hy rfl]
   have hb1 : (input vSlot).val ≤ 1 := hb vSlot (by
-    simp [Weierstrass.bitSlots, inst])
+    simp [Weierstrass.bitSlots, Weierstrass.yBits, inst])
   show bitsVal input (vSlot :: yExtra) % 2 = _
   simp only [bitsVal]
   omega
@@ -160,6 +159,130 @@ theorem secp256k1Sidecar_batch_sound (n : Nat) (hn : 0 < n)
         (sblock circuit circuit.lgStride i input vSlot).val := fun i hi =>
   secp256k1Sidecar_sound (Weierstrass.batch_sound inst n hn h hones i hi)
 
+/-! ## `n` copies linked to a binary-side proof
+
+In linked mode the MAC over `GF(2^128)` ties each copy's public bits to the words of a proof on the
+binary side (`dsig-sidecar/src/mac_link.rs`; for the EVM, the transaction's words in evmlift's
+signature circuit, `Dreggference.Evm.TxSigCircuit`). The string the MAC covers is `linkString`:
+copy after copy, each copy's 1,281 bits `Q_x | Q_y | e | r | s | v` (256 bits each, least
+significant first, then the parity), in 128-bit blocks (bit `j` of block `k` is bit `128 k + j` of
+the string, zero past its end). `Linked` is the equality those MACs bind, and `linked_ecrecover`
+reads the batch's statement on the binary side's integers. -/
+
+/-- The integers one copy links: the key, the digest, the signature and the parity. -/
+structure LinkVals where
+  qx : Nat
+  qy : Nat
+  e : Nat
+  r : Nat
+  s : Nat
+  v : Nat
+
+/-- Bit `t` of a copy's linked string: bit `t % 256` of `Q_x, Q_y, e, r, s` for `t < 1280`, then
+`v`'s bit `0`. -/
+def LinkVals.bit (x : LinkVals) (t : Nat) : Bool :=
+  if t < 1280 then ([x.qx, x.qy, x.e, x.r, x.s].getD (t / 256) 0).testBit (t % 256) else x.v.testBit 0
+
+/-- **The MAC's string** for `n` copies: copy `i`'s bits at positions `1281 i .. 1281 i + 1280`. -/
+def linkString (vals : Nat → LinkVals) (n : Nat) : List Bool :=
+  (List.range n).flatMap fun i => (List.range 1281).map (vals i).bit
+
+theorem linkString_length (vals : Nat → LinkVals) : ∀ n, (linkString vals n).length = 1281 * n
+  | 0 => rfl
+  | n + 1 => by
+    rw [linkString, @List.range_succ n, List.flatMap_append, List.length_append, ← linkString,
+      linkString_length vals n]
+    simp [Nat.mul_succ]
+
+theorem linkString_getD (vals : Nat → LinkVals) :
+    ∀ n i t, i < n → t < 1281 → (linkString vals n).getD (1281 * i + t) false = (vals i).bit t
+  | 0, _, _, hi, _ => absurd hi (Nat.not_lt_zero _)
+  | n + 1, i, t, hi, ht => by
+    rw [linkString, @List.range_succ n, List.flatMap_append, ← linkString]
+    rcases Nat.lt_or_ge i n with h | h
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_append_left (by rw [linkString_length]; omega),
+        ← List.getD_eq_getElem?_getD, linkString_getD vals n i t h ht]
+    · have hi : i = n := by omega
+      subst hi
+      rw [List.getD_eq_getElem?_getD, List.getElem?_append_right (by rw [linkString_length]; omega),
+        linkString_length, show 1281 * i + t - 1281 * i = t by omega]
+      simp [ht]
+
+/-- **The equality the MAC binds**, copy by copy: slot `1 + t` of copy `i`'s block holds bit `t` of
+copy `i`'s linked string (`linkString_getD`: bit `1281 i + t` of `linkString vals n`). -/
+def Linked (n : Nat) (input : Nat → K) (vals : Nat → LinkVals) : Prop :=
+  ∀ i, i < n → ∀ t, t < 1281 → (sblock circuit circuit.lgStride i input (1 + t)).val = ((vals i).bit t).toNat
+
+/-- Slots holding the bits of an integer below `2^256` hold its value. -/
+theorem bitsVal_of_bits {input : Nat → K} {base x : Nat} (hx : x < 2 ^ 256)
+    (h : ∀ t, t < 256 → (input (base + t)).val = (x.testBit t).toNat) : bitsVal input (slots base 256) = x := by
+  have hb : Bits input (slots base 256) := by
+    intro s hs
+    obtain ⟨t, ht, rfl⟩ := List.mem_map.1 hs
+    rw [h t (List.mem_range.1 ht)]
+    exact Bool.toNat_le _
+  have hl : (slots base 256).length = 256 := Weierstrass.slots_length _ _
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases hi : i < 256
+  · rw [bitsVal_testBit hb i (by rw [hl]; exact hi), Weierstrass.slots_getD _ _ _ hi, h i hi]
+    cases x.testBit i <;> rfl
+  · have h1 := bitsVal_lt hb
+    rw [hl] at h1
+    have hp : 2 ^ 256 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [Nat.testBit_lt_two_pow (by omega), Nat.testBit_lt_two_pow (by omega)]
+
+/-- **`n` linked copies give `ecrecover` of the binary side's integers.** If the batch holds with
+every copy's slot `0` one, the copies are `Linked` to `vals`, and each copy's integers are below
+`2^256` with `v` below 2, then for every copy `ecrecover e r s v = some (Q_x, Q_y)` and
+`ecdsaVerify (Q_x, Q_y) e r s`.
+
+Who discharges the hypotheses: `hG` is `DsigReal.Secp256k1Group.groupLaw` (`dsig-v2/lean-real`);
+`h` and `hones` the sidecar proof's verification (`secp256k1Sidecar_batch_sound`); `hL` the MAC
+link: the sidecar's MACs of its committed bits and the binary proof's MACs of `linkString vals n`
+are equal, which for two different strings happens for at most a `2^-128` fraction of the
+challenges per repetition (`PanZk.Passkey.MacLink.mac_reps_sound`); `hv` the binary side's words
+(each 256-bit word is below `2^256`; the parity word is checked to be a bit there). -/
+theorem linked_ecrecover (hG : GroupLaw) (n : Nat) (hn : 0 < n)
+    (h : (stack n circuit circuit.lgStride).Holds input)
+    (hones : ∀ i, i < n → input (stackIdx (circuit.lgStride 0) i 0) = 1)
+    {vals : Nat → LinkVals} (hL : Linked n input vals)
+    (hv : ∀ i, i < n → (vals i).qx < 2 ^ 256 ∧ (vals i).qy < 2 ^ 256 ∧ (vals i).e < 2 ^ 256 ∧
+      (vals i).r < 2 ^ 256 ∧ (vals i).s < 2 ^ 256 ∧ (vals i).v < 2) :
+    ∀ i, i < n →
+      ecrecover (vals i).e (vals i).r (vals i).s (vals i).v = some ((vals i).qx, (vals i).qy) ∧
+        ecdsaVerify ((vals i).qx, (vals i).qy) (vals i).e (vals i).r (vals i).s = true := by
+  intro i hi
+  have hc : circuit.Holds (sblock circuit circuit.lgStride i input) :=
+    Weierstrass.batch_sound inst n hn h hones i hi
+  obtain ⟨b1, b2, b3, b4, b5, b6⟩ := hv i hi
+  have hl := hL i hi
+  have word : ∀ (k x base : Nat), k < 5 → base = 1 + 256 * k →
+      [(vals i).qx, (vals i).qy, (vals i).e, (vals i).r, (vals i).s].getD k 0 = x → x < 2 ^ 256 →
+      bitsVal (sblock circuit circuit.lgStride i input) (slots base 256) = x := by
+    intro k x base hk hb hx hlt
+    refine bitsVal_of_bits hlt fun t ht => ?_
+    have e := hl (256 * k + t) (by omega)
+    rw [show 1 + (256 * k + t) = base + t by omega] at e
+    rw [e]
+    simp only [LinkVals.bit, show 256 * k + t < 1280 by omega, ↓reduceIte,
+      show (256 * k + t) / 256 = k by omega, show (256 * k + t) % 256 = t by omega, hx]
+  have hqx := word 0 _ 1 (by decide) rfl rfl b1
+  have hqy := word 1 _ 257 (by decide) rfl rfl b2
+  have he := word 2 _ 513 (by decide) rfl rfl b3
+  have hr := word 3 _ 769 (by decide) rfl rfl b4
+  have hs := word 4 _ 1025 (by decide) rfl rfl b5
+  have hvv : (sblock circuit circuit.lgStride i input vSlot).val = (vals i).v := by
+    have e := hl 1280 (by decide)
+    rw [show vSlot = 1 + 1280 from rfl, e]
+    simp only [LinkVals.bit, show ¬ (1280 < 1280) by decide, ↓reduceIte]
+    rcases (by omega : (vals i).v = 0 ∨ (vals i).v = 1) with h0 | h0 <;> rw [h0] <;> rfl
+  have := secp256k1Sidecar_ecrecover hG hc
+  rw [show qxSlots = slots 1 256 from rfl, show qySlots = slots 257 256 from rfl,
+    show eSlots = slots 513 256 from rfl, show rSlots = slots 769 256 from rfl,
+    show sSlots = slots 1025 256 from rfl, hqx, hqy, he, hr, hs, hvv] at this
+  exact this
+
 end Main
 
 /-! ## The artifact -/
@@ -174,6 +297,6 @@ def artifact : ByteArray := encode circuit
 #guard circuit.lgStride 0 == 11
 #guard decide circuit.WF
 #guard artifact.size == 2388996
-#guard fnv1a64 artifact == 7342271130838737647
+#guard fnv1a64 artifact == 14144512438939459657
 
 end Dsig.Sidecar.Secp256k1
