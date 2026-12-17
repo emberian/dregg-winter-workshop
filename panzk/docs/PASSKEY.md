@@ -126,7 +126,11 @@ under the native verifier. `cargo test --release -p panzk-passkey-wasm --test we
   `ZkPasskeySystem` on `challenge = SHA-256("DRGCHN/PASSKEY-DELEGATE/v2" || pk_chan || epoch_le8 || channel_id || spend_cap_le8 || expiry_epoch_le8)`
   together with a `184 B` `DRGTAB01` (`DVCH0001` PayWord) `TabVoucherBinding` binds `(tab_id, allowance_id, tick <= max_ticks,
   preimage, chain_id, pay_root, max_ticks * unit_price <= spend_cap)` and `epoch <= expiry_epoch` to the ES256 credential
-  behind the per-channel salted `pk_commit`, proves `base64url` and `clientDataOk` challenge uniqueness (cross-context
+  behind the per-channel salted `pk_commit`. The scope is the Authmesh grant of
+  `lean/PanZk/Passkey/DelegationGrant.lean` (root the passkey, holder the channel key, the channel's object, spending,
+  `[0, spend_cap)`, until `expiry_epoch`), and the verifier decides it with `dregg-authmesh`'s linked `live` and
+  `spend_admits` (`admitsSpend_iff`); the voucher's escrow is matched to the channel by its 128-bit Authmesh object name
+  (`admitsSpend_eq_old_or_collision`). It also proves `base64url` and `clientDataOk` challenge uniqueness (cross-context
   assertion reuse reduces to a 114-byte SHA-256 collision), establishes Solana legacy/`v0` transaction non-confusion, and
   proves non-vacuous salted-commitment witness-indistinguishability (`salted_commitment_witness_indistinguishable`,
   `salted_commitment_exact_count_wi`, `channel_salted_cross_channel_unlinkable`) plus HVZK on the `768`-bit `MacLink`
