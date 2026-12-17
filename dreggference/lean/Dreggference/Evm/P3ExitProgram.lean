@@ -714,7 +714,14 @@ Hypotheses and who owes them: `hz`, that the committed table is a table of bits,
 binary commitment. `O` is any opening procedure, and its error is the last
 term. That the verifier's final evaluation is the multilinear extension of
 `(system basis pub).program.weight` is a statement about the Rust and EVM
-evaluators which nothing here proves. -/
+evaluators. `P3ExitRounds.exit_close_closed` states the constant and the
+weights' extension as the regular rounds' closed forms
+(`regularConst_closed`, `regularMatrix_closed`), two registers of the extra
+kernel for the dummy ports (`P3ExitDummy.exit_close_kernel`), two registers of
+the ordinary tape (`P3ExitSound.exit_close_values`) and the masks' closed
+form (`P3MaskClosed.exitMaskMatrix_closed`), given `P3ExitTape.regular`, which
+`kernelTight` evaluates on every build. That the evaluators compute these
+closed forms and run the two tapes is not proved here. -/
 theorem sound (two : ∀ x : R, add x x = zero) {S : List R} (hS : S.Nodup) (basis : Nat → R)
     {pub : List (BitVec 64)} (hp : pub.length = 44) (w : Nat → BitVec 64)
     (z : Nat → R) (hz : logical z = bits w) (A : Strategy R) (O : Opening R)
