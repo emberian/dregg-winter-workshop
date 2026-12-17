@@ -103,40 +103,53 @@ const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v11";
 const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v11";
 const PROTOCOL_ZK_COMPACT: &[u8] = b"panzk-zkvm/sem-vm/zk-compact/v2";
 
-/// One opening shape of a small hiding table: a single fold stage of `2^fold` rows, the rest
-/// sent as the final polynomial, fibers in the reduced encoding ([`FiberWire::Reduced`]).
+/// One opening shape of a SemVM hiding table: a fold stage of `2^k` rows for each `k` in `folds`,
+/// the rest sent as the final polynomial. A one-stage row sends its fibers in the reduced
+/// encoding ([`FiberWire::Reduced`]), a row of more stages the full fibers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SmallTableRow {
     pub bit_vars: usize,
     pub log_inv_rate: usize,
-    pub fold: usize,
+    pub folds: &'static [usize],
     pub final_vars: usize,
     pub pow_bits: u32,
 }
 
 impl SmallTableRow {
-    const fn new(bit_vars: usize, log_inv_rate: usize, fold: usize, final_vars: usize, pow_bits: u32) -> Self {
-        Self { bit_vars, log_inv_rate, fold, final_vars, pow_bits }
+    const fn new(bit_vars: usize, log_inv_rate: usize, folds: &'static [usize], final_vars: usize, pow_bits: u32) -> Self {
+        Self { bit_vars, log_inv_rate, folds, final_vars, pow_bits }
+    }
+
+    /// The fiber encoding of the row's opening: reduced fibers need a single fold stage.
+    pub fn wire(&self) -> FiberWire {
+        if self.folds.len() == 1 { FiberWire::Reduced } else { FiberWire::Full }
     }
 
     /// The opening's parameters at `target`: the query count is the least the accounting of
     /// [`BinPcsParams`] admits (Lean `Dsig.ConcreteSecurity.SemTurnPlan` holds the rows of
     /// `Qrom128` and `Classical128` and proves each meets its target).
     pub fn params(&self, target: BinTarget) -> Result<BinPcsParams, SemVmError> {
-        BinPcsParams::new_with_schedule(self.bit_vars, self.log_inv_rate, vec![self.fold], self.final_vars, target, self.pow_bits)
+        BinPcsParams::new_with_schedule(self.bit_vars, self.log_inv_rate, self.folds.to_vec(), self.final_vars, target, self.pow_bits)
             .map_err(|e| SemVmError::Layout(format!("small-table opening {self:?}: {e:?}")))
     }
 }
 
 /// The openings [`SemHidingPolicy::Standard`] tries, smallest first, before the slab's plan
-/// table. The plan table's rows for these sizes are sized for large tables' prover time: rate
-/// `1/8`, 174 to 179 queries, 16 to 18 grinding bits and a final polynomial of up to `2^10`
-/// coefficients, 122 KB to 131 KB of opening for a table whose commitment takes 2 ms. At rate
-/// `1/64` without grinding the same table opens in 62 KB (`2^19` bits), 76 KB (`2^20`) or
-/// 100 KB (`2^21`) and its commitment takes a few milliseconds more
-/// (`tests/sem_vm_turn_cost.rs`, `opening_shapes_for_small_tables`).
-pub const SMALL_TABLE_ROWS: [SmallTableRow; 3] =
-    [SmallTableRow::new(19, 6, 5, 8, 0), SmallTableRow::new(20, 6, 5, 9, 0), SmallTableRow::new(21, 6, 6, 9, 0)];
+/// table. The plan table's rows are sized for large tables' prover time: rate `1/8`, 174 to 179
+/// queries, 16 to 18 grinding bits and a final polynomial of up to `2^10` coefficients, 122 KB to
+/// 131 KB of opening at `2^19..2^21` bits and 174 KB at `2^22`. Without grinding, at rate `1/64`
+/// with one fold stage the table opens in 62 KB (`2^19` bits), 76 KB (`2^20`), 100 KB (`2^21`)
+/// or 126 KB (`2^22`); at `2^23` (rate `1/64`) and `2^24` (rate `1/32`) two fold stages and
+/// full fibers open it in 151 KB and 194 KB (`tests/sem_vm_turn_cost.rs`,
+/// `opening_shapes_for_small_tables`). Past `2^24` bits a table opens under the plan table.
+pub const SMALL_TABLE_ROWS: [SmallTableRow; 6] = [
+    SmallTableRow::new(19, 6, &[5], 8, 0),
+    SmallTableRow::new(20, 6, &[5], 9, 0),
+    SmallTableRow::new(21, 6, &[6], 9, 0),
+    SmallTableRow::new(22, 6, &[6], 10, 0),
+    SmallTableRow::new(23, 6, &[5, 3], 9, 0),
+    SmallTableRow::new(24, 5, &[6, 3], 9, 0),
+];
 
 /// The openings [`SemHidingPolicy::Compact`] tries: rate `1/512`, 58 queries, for the fewest
 /// bytes (55 KB, 71 KB and 83 KB of opening) at eight times the code of [`SMALL_TABLE_ROWS`].
@@ -144,7 +157,7 @@ pub const SMALL_TABLE_ROWS: [SmallTableRow; 3] =
 /// block of 64 that the hiding of a row needs. The `2^20` row is Lean
 /// `Dsig.ConcreteSecurity.BinPcsPlan.evmJoinSplit`.
 pub const COMPACT_TABLE_ROWS: [SmallTableRow; 3] =
-    [SmallTableRow::new(19, 9, 5, 8, 16), SmallTableRow::new(20, 9, 6, 8, 18), SmallTableRow::new(21, 9, 6, 9, 16)];
+    [SmallTableRow::new(19, 9, &[5], 8, 16), SmallTableRow::new(20, 9, &[6], 8, 18), SmallTableRow::new(21, 9, &[6], 9, 16)];
 
 /// Local policy, never supplied by the proof: the profile, the small-table openings tried before
 /// the slab's plan table, and the protocol label.
@@ -204,7 +217,7 @@ impl SemZkSchedule {
             if let Ok(reserved) = placed
                 && reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS
             {
-                return Ok(SemOpeningPlan { plan, reserved, pinned: Some(params), wire: FiberWire::Reduced });
+                return Ok(SemOpeningPlan { plan, reserved, pinned: Some(params), wire: row.wire() });
             }
         }
         if !self.plan_table {
@@ -5189,17 +5202,17 @@ impl SemVmProgram {
         let mut verified = 0;
         // Reduced fibers require a single fold stage. Limit the encoded table to 2^25 symbols.
         for (bits, rate, folds) in [
-            (21, 9, vec![7]), (21, 9, vec![6]),
-            (22, 9, vec![6]), (22, 9, vec![7]),
-            (23, 8, vec![6]), (23, 8, vec![7]),
-            (23, 7, vec![6]), (23, 7, vec![7]),
+            (21, 9, &[7][..]), (21, 9, &[6]),
+            (22, 9, &[6]), (22, 9, &[7]),
+            (23, 8, &[6]), (23, 8, &[7]),
+            (23, 7, &[6]), (23, 7, &[7]),
         ] {
             let last = bits - 6 - folds.iter().sum::<usize>();
-            let params = BinPcsParams::new_with_schedule(bits, rate, folds.clone(), last, target, 18).unwrap();
+            let params = BinPcsParams::new_with_schedule(bits, rate, folds.to_vec(), last, target, 18).unwrap();
             eprint!("RV64 bits={bits} rate={rate} folds={folds:?} queries={} ", params.queries);
             let schedule = || SemZkSchedule {
                 profile,
-                rows: vec![SmallTableRow::new(bits, rate, folds[0], last, 18)],
+                rows: vec![SmallTableRow::new(bits, rate, folds, last, 18)],
                 plan_table: false,
                 protocol: b"panzk-zkvm/sem-vm/rv64-test/v1",
             };
@@ -5931,10 +5944,11 @@ impl SemVmProgram {
             return Err(SemVmError::Opening("profile mismatch".into()));
         }
         let cop_slots: usize = shapes.iter().flatten().flatten().map(|d| d + 1).sum();
-        let SemOpeningPlan { plan: uplan, reserved, wire, .. } = SemZkSchedule::standard(profile, false).opening_plan(layout, cop_slots)?;
-        if wire != FiberWire::Full && inline.is_some() {
-            // A book that consumes the opening reads full fibers: a child it verifies is a
-            // table past the small-table rows.
+        let SemOpeningPlan { plan: uplan, reserved, wire, pinned } = SemZkSchedule::standard(profile, false).opening_plan(layout, cop_slots)?;
+        if pinned.is_some() && inline.is_some() {
+            // A registered book that consumes the opening verifies the plan table's shapes only:
+            // its children are proved at `Qrom148` (`DagPcdSecurityBudget::node_zk_profile` under
+            // `ZERO_LOSS_128_1M`), which has no small-table rows.
             return Err(SemVmError::Opening("a small-table opening has no in-book verifier".into()));
         }
         let num_masks = cop_slots + 2 * uplan.params.bit_vars;
@@ -6576,8 +6590,9 @@ pub struct SemAkitaPolicy;
 /// ([`ZkSlabProver::run_hidden`]).
 #[derive(Clone, Copy, Debug)]
 pub enum SemHidingPolicy<'a> {
-    /// The schedule at `profile`: a table of up to `2^21` bits opens under the first of
-    /// [`SMALL_TABLE_ROWS`] that holds it, a larger one under the slab's plan table.
+    /// The schedule at `profile`: a table of up to `2^24` bits opens under the first of
+    /// [`SMALL_TABLE_ROWS`] that holds it, a larger one under the slab's plan table (at
+    /// `Qrom148`, which has no small-table rows, every table does).
     ///
     /// Without an envelope the proof hides the table's contents but publishes its size classes in
     /// [`SemVmZkProof::trace_shape`]: which regions ran and each one's activation count rounded
