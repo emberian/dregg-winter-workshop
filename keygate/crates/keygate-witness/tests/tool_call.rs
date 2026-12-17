@@ -10,9 +10,6 @@
 //! the agent gets back.
 
 use std::collections::BTreeMap;
-use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use dregg_authmesh::{AuthGrant, GrantRecord, GrantScope, HostId, MLDSA44_AUTH_CONTEXT, PrincipalGenesis};
 use dregg_toolcall::{Capability, Clause, HoleView, Outcome, SlotFill, presentation_action};
@@ -21,9 +18,7 @@ use keygate_broker::{Broker, BrokerOptions, Caller};
 use keygate_core::Namespace;
 use keygate_core::config::Config;
 use keygate_core::secret::SecretBytes;
-use keygate_witness::{Evidence, Pins, PqtlsnWitness, Rejected, verify_call};
-use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
-use pqtlsn_test_support::server::{self, Seen, ServerFault, Shape};
+use keygate_witness::{Evidence, Pins, PqtlsnWitness, Rejected, StandIn, verify_call};
 use qsag_cred::{MlDsaLevel, MlDsaSigningKey, ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic};
 
 /// The notes account's API key, which only the broker holds.
@@ -64,30 +59,6 @@ fn grant(owner: &Key, child: AuthGrant) -> GrantRecord {
 
 fn now() -> u64 {
     keygate_core::unix_time().unwrap()
-}
-
-/// A stand-in server per connection for one host, under one test PKI.
-struct Servers {
-    root: Vec<u8>,
-    leaf: Vec<u8>,
-    key: Vec<u8>,
-    seen: Arc<Mutex<Vec<JoinHandle<Seen>>>>,
-}
-
-impl Servers {
-    fn new(host: &str) -> Self {
-        let (pki, key) = server::pki_named(host);
-        Servers { root: pki.root_der.clone(), leaf: pki.leaf_der().to_vec(), key, seen: Arc::default() }
-    }
-    fn connect(&self) -> impl Fn(&str) -> std::io::Result<TcpStream> + Send + Sync + 'static {
-        let (root, leaf, key, seen) = (self.root.clone(), self.leaf.clone(), self.key.clone(), self.seen.clone());
-        move |_server: &str| {
-            let pki = server::pki_from_der(root.clone(), leaf.clone(), &key);
-            let (port, h) = server::serve_shaped(pki, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, ServerFault::None, Shape::Bytes(RESPONSE));
-            seen.lock().unwrap().push(h);
-            TcpStream::connect(("127.0.0.1", port))
-        }
-    }
 }
 
 struct Agent<'a> {
@@ -137,8 +108,8 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     broker.set(Namespace::Service, "notes", SecretBytes::new(SECRET.as_bytes().to_vec()), false, false, OPERATOR).unwrap();
     broker.set(Namespace::Service, "mail", SecretBytes::new(b"re_mail_secret_000".to_vec()), false, false, OPERATOR).unwrap();
 
-    let servers = Servers::new("notes.example.test");
-    let witness = PqtlsnWitness { connect: Box::new(servers.connect()), roots: vec![servers.root.clone()], now_unix: Box::new(now) };
+    let servers = StandIn::new("notes.example.test", RESPONSE);
+    let witness = PqtlsnWitness { connect: Box::new(servers.connector()), roots: vec![servers.root.clone()], now_unix: Box::new(now) };
     let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
     let owner_pin = PrincipalGenesis::of_key(&owner.pk).pin();
     for (cap, row) in [(&notes, "notes"), (&mail, "mail")] {
@@ -205,7 +176,7 @@ fn a_tool_call_inside_its_grant_is_witnessed_and_outside_it_is_refused_by_clause
     }
 
     // The server received the credential; the agent received it nowhere.
-    let seen: Vec<Seen> = servers.seen.lock().unwrap().drain(..).map(|h| h.join().unwrap()).collect();
+    let seen = servers.seen();
     assert_eq!(seen.len(), 2, "only the two admitted calls reached the server");
     for s in &seen {
         assert!(s.client_finished_ok);

@@ -16,10 +16,11 @@ pqtlsn-wire.workspace = true
 panzk-zktls.workspace = true
 dregg-authmesh.workspace = true
 dregg-mldsa44.workspace = true
+# The offline TLS server a stand-in service is (StandIn).
+pqtlsn-test-support.workspace = true
 
 [dev-dependencies]
 keygate-core.workspace = true
-pqtlsn-test-support.workspace = true
 qsag-cred.workspace = true
 tempfile.workspace = true
 

@@ -30,6 +30,8 @@
 //! (`PanZk.WitnessedCall`), which this check does not run.
 
 use std::net::TcpStream;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use dregg_authmesh::{GrantRecord, HostId, PrincipalGenesis, PrincipalPin};
 use dregg_mldsa44::MLDSA44_PK_LEN;
@@ -84,6 +86,47 @@ impl Witness for PqtlsnWitness {
         let pins = Self::pins(&receipt)?;
         let v = verify_receipt(&receipt, &pins).map_err(|e| format!("the receipt does not verify: {e:?}"))?;
         Ok(Witnessed { receipt, statement: v.statement_bytes, response: n.response_plaintext, sealed })
+    }
+}
+
+/// A stand-in for a web2 service: pqtlsn-test-support's offline TLS 1.3 server, one per
+/// connection, answering for one host name under one test root with fixed HTTP bytes. What each
+/// server read is kept ([`StandIn::seen`]).
+pub struct StandIn {
+    pub host: String,
+    pub root: Vec<u8>,
+    leaf: Vec<u8>,
+    key: Vec<u8>,
+    response: &'static [u8],
+    seen: Arc<Mutex<Vec<JoinHandle<pqtlsn_test_support::server::Seen>>>>,
+}
+
+impl StandIn {
+    pub fn new(host: &str, response: &'static [u8]) -> Self {
+        let (pki, key) = pqtlsn_test_support::server::pki_named(host);
+        StandIn { host: host.into(), root: pki.root_der.clone(), leaf: pki.leaf_der().to_vec(), key, response, seen: Arc::default() }
+    }
+
+    /// Connect to a fresh server for this host; any other name is refused.
+    pub fn connector(&self) -> impl Fn(&str) -> std::io::Result<TcpStream> + Send + Sync + 'static {
+        use pqtlsn_test_support::server::{pki_from_der, serve_shaped, ServerFault, Shape};
+        let (host, root, leaf, key, response, seen) =
+            (self.host.clone(), self.root.clone(), self.leaf.clone(), self.key.clone(), self.response, self.seen.clone());
+        move |server: &str| {
+            if server != host {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no stand-in answers for {server}")));
+            }
+            let pki = pki_from_der(root.clone(), leaf.clone(), &key);
+            let (port, h) = serve_shaped(pki, NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, ServerFault::None, Shape::Bytes(response));
+            seen.lock().unwrap_or_else(|p| p.into_inner()).push(h);
+            TcpStream::connect(("127.0.0.1", port))
+        }
+    }
+
+    /// The requests the servers read so far, in order (each server's thread is joined).
+    pub fn seen(&self) -> Vec<pqtlsn_test_support::server::Seen> {
+        let handles: Vec<_> = self.seen.lock().unwrap_or_else(|p| p.into_inner()).drain(..).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     }
 }
 
