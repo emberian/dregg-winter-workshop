@@ -121,6 +121,81 @@ def restart(exercise, certs, store, stop):
                 print(f"Published {len(packed):,} byte image", flush=True)
 
 
+def retained(exercise, binary, certs, env):
+    """Keep complementary shard pairs, then decide after publication has stopped."""
+    def publish(source, store, pin):
+        run = subprocess.run([binary, "publish", source, store, pin], env=env,
+                             input=os.urandom(32), stdout=subprocess.PIPE, check=True)
+        return dict(line.split() for line in run.stdout.decode().splitlines())
+
+    with tempfile.TemporaryDirectory(prefix="upgrade-receivers-") as tmp:
+        root = Path(tmp)
+        strict, bridge, pin = root / "strict", root / "bridge", root / "pin"
+        with tempfile.TemporaryDirectory(prefix="upgrade-publisher-") as publisher:
+            store = Path(publisher)
+            ids = publish(certs, store, pin)
+            for dest, shards in ((strict, (0, 2)), (bridge, (1, 3))):
+                dest.mkdir()
+                shutil.copyfile(store / "release", dest / "release")
+                for role, name in ids.items():
+                    if dest == bridge and role == "upgrade":
+                        continue
+                    for part in ("da", *(f"shard-{i}" for i in shards)):
+                        (dest / part).mkdir(exist_ok=True)
+                        shutil.copyfile(store / part / name, dest / part / name)
+                size = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file())
+                print(f"{dest.name} retained {size:,} B plus {pin.stat().st_size} B pin")
+
+        def admit(store, route, output, expected=None, head=pin):
+            run = subprocess.run([binary, "admit", store, head, route, output],
+                                 env=env, capture_output=True, text=True)
+            if expected is None:
+                if run.returncode:
+                    raise SystemExit(run.stderr)
+                print(f"{route} verified {sum(p.stat().st_size for p in output.iterdir()):,} B of certificates")
+                return
+            if run.returncode != 1 or expected not in run.stderr or output.exists():
+                raise SystemExit(f"Expected clean refusal for {expected!r}, got {run}")
+            print(f"{route} refused — {expected}")
+
+        refused = root / "refused"
+        admit(bridge, "both", refused, "upgrade unavailable")
+        release = strict / "release"
+        signed = release.read_bytes()
+        release.write_bytes(signed[:-1] + bytes([signed[-1] ^ 1]))
+        admit(strict, "both", refused, "publication signature refused")
+        release.write_bytes(signed)
+        shard = strict / "shard-2" / ids["hol"]
+        shard.rename(root / "late")
+        admit(strict, "both", refused, "DA recovery needs two valid shards")
+        # A's narrower policy needs no HOL input. The other two proofs still work.
+        admit(strict, "lean", root / "lean")
+        (root / "late").rename(shard)
+        admit(strict, "both", root / "both")
+        admit(bridge, "bridge", root / "local")
+        # Compare overlapping exports after reconstruction from disjoint stores.
+        for route, extra in (("lean", "upgrade"), ("local", "hol")):
+            files = {p.name: p.read_bytes() for p in (root / route).iterdir()}
+            wanted = {name: (root / "both" / name).read_bytes()
+                      for name in ("genesis.cert", f"{extra}.cert")}
+            if files != wanted:
+                raise SystemExit(f"Unexpected recovered inputs for {route}")
+        exercise("two_lairs_and_one_bounty", root / "both")
+        exercise("local_batch_body", root / "local")
+
+        # Even an independently pinned and correctly signed publication can
+        # offer a valid certificate for the wrong obligation.
+        wrong = root / "wrong"
+        wrong.mkdir()
+        for role in ("genesis", "upgrade", "hol"):
+            source = "genesis" if role == "hol" else role
+            shutil.copyfile(certs / f"{source}.cert", wrong / f"{role}.cert")
+        publish(wrong, root / "other", root / "other-pin")
+        admit(root / "other", "bridge", refused, "wrong pinned publication")
+        admit(root / "other", "bridge", refused, "receiver refused upgrade evidence",
+              head=root / "other-pin")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test_binary", type=Path, help="panzk-zkvm library test binary with full features")
@@ -128,11 +203,15 @@ def main():
     inputs.add_argument("--producer", type=Path, help="upgrade_producer example")
     inputs.add_argument("--certs", type=Path, help="reuse a directory from an earlier rehearsal")
     parser.add_argument("--restart", type=Path, help="run the paid restart phases with this private state directory")
+    parser.add_argument("--publication", type=Path,
+                        help="use upgrade_publication to recover retained evidence after publisher exit")
     parser.add_argument("--through", type=int, choices=range(1, 6), default=5,
                         help="stop after this restart phase, inclusive")
     args = parser.parse_args()
     if not args.restart and args.through != 5:
         parser.error("--through requires --restart")
+    if args.restart and args.publication:
+        parser.error("--restart and --publication are separate rehearsals")
     env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
     if args.producer:
         directory = Path(tempfile.mkdtemp(prefix="funded-upgrade-"))
@@ -159,6 +238,9 @@ def main():
 
     if args.restart:
         restart(exercise, directory, args.restart, args.through)
+        return
+    if args.publication:
+        retained(exercise, args.publication.resolve(), directory, env)
         return
     exercise("two_lairs_and_one_bounty", directory)
     # Only the original registration and the HOL certificate go to C.

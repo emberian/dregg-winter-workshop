@@ -94,6 +94,44 @@ scripts/check-funded-upgrade "$TEST_BINARY" --producer target/debug/examples/upg
 Reuse the printed certificate directory with `--certs DIR` in place
 of `--producer PATH`. Every run creates new hosts and rechecks the evidence.
 
+## After the publisher exits
+
+The [publication control](../../panzk/crates/panzk-zkvm/examples/upgrade_publication.rs)
+signs an ordered set of three [repository](proof-repository.md) DA manifest
+IDs with an ephemeral ML-DSA-44 key. The slots mean registration, replacement
+zkLean and supporting zkHOL. The receiver keeps a 32-byte SHA-256 pin over
+the public key and the three IDs separately from the store. The harness
+removes its temporary publication directory before starting any receiver.
+Neither the publisher nor the certificate producer takes part in recovery.
+
+| Receiver policy | Locally retained files, including signed release | Recovered certificate bytes |
+|---|---:|---:|
+| Both proofs, groups 0 and 2 for all three slots | 5,247,602 B | 3,254,516 B |
+| Local batch bridge, groups 1 and 3 for registration and HOL only | 3,150,152 B | 2,103,672 B |
+
+These sizes exclude the pin and filesystem overhead. The padded DA groups
+cost more than the original certificates. Independent recovery is the
+benefit. C lacks even the DA manifest for the replacement Lean proof. Its
+registration and HOL receipts match B's byte for byte. Removing one of B's
+HOL groups blocks B while A's policy can still verify 2,298,184 bytes of
+registration and replacement Lean evidence. Restoring that group lets B
+proceed. The funded and local bridge tests then run on the recovered files.
+
+The signature authenticates the publication. It grants no installation
+rights. The control changes a signature, tries a different pin and gives
+the bridge a correctly signed, separately pinned release containing the
+registration certificate in the HOL slot. All three fail before handoff.
+The last case reaches the receiver's actual floor checker. Its policy
+still relies on the local bridge and preservation assumptions above.
+This exercises local retention and fresh processes. It assumes trusted
+pin selection and establishes neither remote availability nor freshness.
+
+```sh
+cargo build --offline --locked -j2 --profile test -p panzk-zkvm --example upgrade_publication
+scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" \
+  --publication target/debug/examples/upgrade_publication
+```
+
 ## Reboot at each boundary
 
 [The restart control](../../scripts/check-funded-recovery) runs the paid

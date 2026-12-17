@@ -1,14 +1,24 @@
-//! A bounded call tree for RetWord books. The verifier chooses the tree.
+//! A bounded call tree for SemVM books. The verifier chooses the tree.
 //! The proof selects enabled paths, and every allocated activation has a
 //! distinct copy of its region equations. The native witness traversal and
 //! the constraints both use the effect index to identify a call site.
-use super::arena::ArenaPlan;
 use crate::sem_vm::{SemEffect, SemRegion, SemVmProgram, StateRootMode, SubcallPort};
 use dsig_sheetpan::{
     StepError,
     transition::{Transition, TransitionPorts},
 };
 use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystem, WordSystemComposer};
+
+use super::arena::ArenaPlan;
+
+#[path = "calls/projected.rs"]
+mod projected;
+pub use projected::Access;
+
+enum Memory {
+    ReadOnly(ArenaPlan),
+    Projected(usize),
+}
 
 const BAD_TREE: StepError = StepError::BadStatement("invalid SemVM call tree");
 const TOO_LARGE: StepError = StepError::BadStatement("call tree exceeds transition capacity");
@@ -36,10 +46,10 @@ fn inputs<'a>(p: &'a SubcallPort, dst: &'a SemRegion) -> impl Iterator<Item = (u
 }
 
 /// The root activation's input and reply form a four-word transition.
-/// The initial read-only Arena, if present, is existential.
+/// A projected activation binds only the accessed part of the input.
 pub struct CallRelation<'a> {
     frames: Vec<Frame<'a>>,
-    arena: ArenaPlan,
+    arena: Memory,
     system: WordSystem,
 }
 
@@ -55,7 +65,35 @@ impl<'a> CallRelation<'a> {
         tree: &CallTree,
         initial_cells: usize,
     ) -> Result<Self, StepError> {
-        if program.root_mode() != StateRootMode::RetWord || !program.channels().is_empty() {
+        Self::lower(program, tree, initial_cells, None)
+    }
+
+    /// A successful internal activation, including ArenaHashPtr books.
+    /// The reply is the raw activation record, *not* a settled post-root.
+    /// The receiver supplies the immutable initial image. A public route
+    /// may come from anyone. It describes reads and allocations in effect
+    /// order, descending into every expanded child at its call site.
+    pub fn projected(
+        program: &'a SemVmProgram,
+        tree: &CallTree,
+        image: &[u64],
+        route: &[Access],
+    ) -> Result<Self, StepError> {
+        if image.len() % 2 != 0 {
+            return Err(BAD_TREE);
+        }
+        Self::lower(program, tree, image.len() / 2, Some((image, route)))?.require_success()
+    }
+
+    fn lower(
+        program: &'a SemVmProgram,
+        tree: &CallTree,
+        initial_cells: usize,
+        projection: Option<(&[u64], &[Access])>,
+    ) -> Result<Self, StepError> {
+        if !program.channels().is_empty()
+            || (projection.is_none() && program.root_mode() != StateRootMode::RetWord)
+        {
             return Err(BAD_TREE);
         }
         let mut composer = WordSystemComposer::empty();
@@ -88,6 +126,7 @@ impl<'a> CallRelation<'a> {
                 let p = match effect {
                     SemEffect::Call(p) => p,
                     SemEffect::Read(_) => continue,
+                    SemEffect::Alloc { .. } if projection.is_some() => continue,
                     _ => return Err(StepError::BadStatement("unsupported effect in call tree")),
                 };
                 let Some(child) = supplied.next().ok_or(BAD_TREE)? else {
@@ -121,8 +160,12 @@ impl<'a> CallRelation<'a> {
         if heads.iter().zip(pinned).any(|(&n, pin)| pin && n != 1) {
             return Err(BAD_TREE);
         }
-        let nodes: Vec<_> = frames.iter().map(|f| (f.base, f.region)).collect();
-        let arena = ArenaPlan::read_only(&mut composer, &nodes, initial_cells)?;
+        let arena = if projection.is_some() {
+            Memory::Projected(initial_cells)
+        } else {
+            let nodes: Vec<_> = frames.iter().map(|f| (f.base, f.region)).collect();
+            Memory::ReadOnly(ArenaPlan::read_only(&mut composer, &nodes, initial_cells)?)
+        };
         let mut system = composer.finish().map_err(|_| StepError::Codec)?;
         let z = L::zero();
         let on = L::from_const(u64::MAX);
@@ -188,6 +231,9 @@ impl<'a> CallRelation<'a> {
                 );
             }
         }
+        if let Some((image, route)) = projection {
+            projected::wire(&frames, &mut system, image, route)?;
+        }
         if system.num_rows() > 2048 {
             return Err(TOO_LARGE);
         }
@@ -202,7 +248,10 @@ impl<'a> CallRelation<'a> {
     /// Fix a verifier-supplied prefix of the initial Arena in the key.
     /// For example, bind the term DAG and leave the proof steps as advice.
     pub fn bind_prefix(mut self, cells: &[[u64; 2]]) -> Result<Self, StepError> {
-        self.arena.bind_prefix(&mut self.system, cells)?;
+        let Memory::ReadOnly(plan) = &self.arena else {
+            return Err(BAD_TREE);
+        };
+        plan.bind_prefix(&mut self.system, cells)?;
         Ok(self)
     }
 
@@ -258,10 +307,23 @@ impl<'a> CallRelation<'a> {
         self.witness_read_only(arg0, arg1, fuel, &[])
     }
 
+    pub fn witness_read_only(
+        &self,
+        arg0: u64,
+        arg1: u64,
+        fuel: u64,
+        arena: &[u64],
+    ) -> Result<Vec<u64>, StepError> {
+        if !matches!(self.arena, Memory::ReadOnly(_)) {
+            return Err(BAD_TREE);
+        }
+        self.witness_on(arg0, arg1, fuel, arena)
+    }
+
     /// Solve the original staged programs in call order. Even hostile
     /// inputs cannot recurse beyond the registered tree. The returned
     /// row is unpadded. Resize to Transition::lane_words for Sheetpan.
-    pub fn witness_read_only(
+    pub fn witness_on(
         &self,
         arg0: u64,
         arg1: u64,
@@ -274,15 +336,26 @@ impl<'a> CallRelation<'a> {
         row[r.arg0_word] = arg0;
         row[r.arg1_word] = arg1;
         row[r.fuel_in_word] = fuel;
-        self.fill(0, &mut row, arena)?;
-        self.arena.fill(&mut row, arena)?;
+        if matches!(self.arena, Memory::Projected(n) if arena.len()!=2*n) {
+            return Err(BAD_TREE);
+        }
+        self.fill(0, &mut row, arena, &mut Vec::new())?;
+        if let Memory::ReadOnly(plan) = &self.arena {
+            plan.fill(&mut row, arena)?;
+        }
         if !self.system.eval_check(&row) {
             return Err(StepError::BadStatement("invalid call witness"));
         }
         Ok(row)
     }
 
-    fn fill(&self, id: usize, row: &mut [u64], arena: &[u64]) -> Result<(), StepError> {
+    fn fill(
+        &self,
+        id: usize,
+        row: &mut [u64],
+        arena: &[u64],
+        suffix: &mut Vec<[u64; 2]>,
+    ) -> Result<(), StepError> {
         let frame = &self.frames[id];
         let r = frame.region;
         let b = frame.base;
@@ -293,12 +366,32 @@ impl<'a> CallRelation<'a> {
                 SemEffect::Read(p) => {
                     if row[b + p.en_word] != 0 {
                         let addr = usize::try_from(row[b + p.addr_word]).map_err(|_| BAD_TREE)?;
-                        let pair = arena
-                            .chunks_exact(2)
-                            .nth(addr)
-                            .ok_or(StepError::BadStatement("read past initial Arena"))?;
-                        row[b + p.fst_word] = pair[0];
-                        row[b + p.snd_word] = pair[1];
+                        let n = arena.len() / 2;
+                        let [x, y] = if addr < n {
+                            [arena[2 * addr], arena[2 * addr + 1]]
+                        } else {
+                            *suffix
+                                .get(addr - n)
+                                .ok_or(StepError::BadStatement("read past current Arena"))?
+                        };
+                        row[b + p.fst_word] = x;
+                        row[b + p.snd_word] = y;
+                    }
+                }
+                SemEffect::Alloc {
+                    en_word,
+                    ptr_word,
+                    cells,
+                } => {
+                    if row[b + en_word] != 0 {
+                        let n = arena.len() / 2;
+                        while !(n + suffix.len()).is_multiple_of(cells.len()) {
+                            suffix.push([0, 0]);
+                        }
+                        row[b + ptr_word] = (n + suffix.len()) as u64;
+                        for &[_, x, y] in cells {
+                            suffix.push([row[b + x], row[b + y]]);
+                        }
                     }
                 }
                 SemEffect::Call(p) => {
@@ -316,7 +409,7 @@ impl<'a> CallRelation<'a> {
                     for (src, to) in inputs(p, dst) {
                         row[c + to] = row[b + src] & en;
                     }
-                    self.fill(child, row, arena)?;
+                    self.fill(child, row, arena, suffix)?;
                     if en != 0 {
                         row[b + p.ret0_word] = row[c + dst.ret0_word];
                         row[b + p.fuel_out_word] = row[c + dst.fuel_out_word];
@@ -457,7 +550,7 @@ mod tests {
         for (src, dst) in inputs(next, tail.region) {
             bad[tail.base + dst] = bad[src];
         }
-        calls.fill(id, &mut bad, &[]).unwrap();
+        calls.fill(id, &mut bad, &[], &mut Vec::new()).unwrap();
         bad[next.ret0_word] = bad[tail.base + tail.region.ret0_word];
         recompute_root(&calls, &mut bad);
         assert_ne!(row[root.region.ret0_word], bad[root.region.ret0_word]);

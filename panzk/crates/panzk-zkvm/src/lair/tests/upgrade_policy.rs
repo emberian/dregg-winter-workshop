@@ -1,12 +1,13 @@
 //! Receiver-local rules for one escrow optimization. The class floor stays the pinned
 //! Lean interface. Each Lair chooses its extra obligations independently.
 
-use crate::bushel_host::{Digest50, FloorChecker, digest50, table_digest};
+use crate::bushel_host::{Digest50, FloorChecker, table_digest};
 use crate::floor_checker::{
     MethodShape, ZkHolFloor, ZkHolFloorChecker, ZkLeanFloor, ZkLeanFloorChecker, table_naming,
     zklean_floor_digest,
 };
 use crate::zolean::{UpgradeAct, UpgradeCode};
+use dsig_field::keccak::digest50_framed as digest50;
 
 // UpgradeFloor.Op in constructor order: spend, expire, spendN. Table digests also
 // commit to order and both flags, which the underlying floor theorems don't specify.
