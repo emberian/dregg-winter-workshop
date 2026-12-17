@@ -339,8 +339,8 @@ section PlanOkN
 
 variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F}
 
-theorem lits : ((2 : UInt64) ^ 10).toNat = 2 ^ 10 ∧ ((2 : UInt64) ^ 12).toNat = 2 ^ 12 ∧
-    ((2 : UInt64) ^ 20).toNat = 2 ^ 20 ∧ ((2 : UInt64) ^ 40).toNat = 2 ^ 40 ∧ (40 : UInt64).toNat = 40 ∧
+theorem lits : (1024 : UInt64).toNat = 2 ^ 10 ∧ (4096 : UInt64).toNat = 2 ^ 12 ∧
+    (1048576 : UInt64).toNat = 2 ^ 20 ∧ (1099511627776 : UInt64).toNat = 2 ^ 40 ∧ (40 : UInt64).toNat = 40 ∧
     (320 : UInt64).toNat = 320 ∧ (1 : UInt64).toNat = 1 ∧ (0 : UInt64) = UInt64.ofNat 0 := by decide
 
 theorem planOk_words (h : IntMulC.planOk (Model env) = true) : WordsOk env.w := by

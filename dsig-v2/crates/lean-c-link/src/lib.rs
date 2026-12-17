@@ -53,6 +53,16 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         .arg(out.join(&c))
         .arg(module));
 
+    let lean_prefix = || {
+        let prefix = run(Command::new("lean").args([&version, "--print-prefix"]));
+        PathBuf::from(String::from_utf8(prefix).unwrap().trim())
+    };
+    let source = fs::read_to_string(out.join(&c)).unwrap();
+    let header = fs::read_to_string(lean_prefix().join("include/lean/lean.h")).unwrap();
+    if let Err(calls) = runtime_free(&source, &header, exports) {
+        panic!("{module}: the code its exports reach calls the Lean runtime or uses boxed values: {calls:?}");
+    }
+
     let mut shim = format!("#include \"{c}\"\n");
     for (name, prototype) in exports {
         shim.push_str("extern ");
@@ -64,10 +74,6 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
 
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let lean_prefix = || {
-        let prefix = run(Command::new("lean").args([&version, "--print-prefix"]));
-        PathBuf::from(String::from_utf8(prefix).unwrap().trim())
-    };
     let (mut cc, ar, gc_ld) = if arch == "wasm32" {
         // The toolchain's own clang, for code generation and for the unboxed primitives of
         // lean.h. No WASI libc.
@@ -152,6 +158,106 @@ pub fn link(project: &Path, module: &str, exports: &[(&str, &str)], lib_name: &s
         .arg(&object));
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={lib_name}");
+}
+
+/// The functions `lean -c` defined in `source`, by name, with their bodies: a definition starts
+/// at a line `LEAN_EXPORT …(…) {` or `static …(…) {` and runs until its braces close (the
+/// generated code is not indented).
+fn definitions(source: &str) -> std::collections::HashMap<&str, &str> {
+    let mut defs = std::collections::HashMap::new();
+    let mut lines = source.split_inclusive('\n');
+    let mut offset = 0;
+    while let Some(line) = lines.next() {
+        offset += line.len();
+        let head = line.trim_end();
+        if !(head.starts_with("LEAN_EXPORT ") || head.starts_with("static ")) || !head.ends_with('{') || head.contains('=') {
+            continue;
+        }
+        let Some(open) = head.find('(') else { continue };
+        let name = head[..open].rsplit([' ', '*']).next().unwrap_or("");
+        let body_start = offset;
+        let mut depth = 1i64;
+        for line in lines.by_ref() {
+            offset += line.len();
+            depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+            if depth <= 0 {
+                break;
+            }
+        }
+        if !name.is_empty() {
+            defs.insert(name, &source[body_start..offset]);
+        }
+    }
+    defs
+}
+
+/// The identifiers called in `body`: a name followed by `(`.
+fn callees(body: &str) -> impl Iterator<Item = &str> {
+    let bytes = body.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    (0..bytes.len()).filter_map(move |i| {
+        if bytes[i] != b'(' {
+            return None;
+        }
+        let mut j = i;
+        while j > 0 && ident(bytes[j - 1]) {
+            j -= 1;
+        }
+        (j < i && (j == 0 || !ident(bytes[j - 1]))).then(|| &body[j..i])
+    })
+}
+
+/// **The code the exports reach needs no Lean runtime.** From each export, through every call to
+/// a function `lean -c` wrote (`l_…`), no function uses a boxed `lean_object` or reads a global
+/// the module initializer sets (a closed term lifted out, such as a `UInt64` power, computed by
+/// `l_UInt64_pow` at initialization), every `l_…` callee is defined in `source` (not in the
+/// runtime's library), and every `lean_…` callee is a `static inline` scalar helper of `lean.h`. The `Err` names what breaks it.
+pub fn runtime_free(source: &str, header: &str, exports: &[(&str, &str)]) -> Result<(), Vec<String>> {
+    let defs = definitions(source);
+    let inline: std::collections::HashSet<&str> = header
+        .lines()
+        .filter_map(|l| l.strip_prefix("static inline "))
+        .filter_map(|l| l.find('(').map(|p| l[..p].rsplit([' ', '*']).next().unwrap_or("")))
+        .collect();
+    // Globals the module initializer fills (`static T l_…;`, a closed term `lean -c` lifted out):
+    // without the runtime's initialization they are never set.
+    let lifted: Vec<&str> = source
+        .lines()
+        .filter_map(|l| l.strip_prefix("static "))
+        .filter(|l| l.ends_with(';') && !l.contains('(') && !l.contains('=') && !l.starts_with("const "))
+        .filter_map(|l| l.trim_end_matches(';').rsplit([' ', '*']).next())
+        .collect();
+    let mut bad = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<&str> = exports.iter().map(|(name, _)| *name).collect();
+    while let Some(f) = stack.pop() {
+        if !seen.insert(f) {
+            continue;
+        }
+        let Some(body) = defs.get(f) else {
+            bad.push(format!("{f} is not defined in the module"));
+            continue;
+        };
+        if body.contains("lean_object") {
+            bad.push(format!("{f} uses boxed values"));
+        }
+        for global in &lifted {
+            if body.match_indices(global).any(|(i, _)| {
+                let next = body.as_bytes().get(i + global.len()).copied().unwrap_or(b' ');
+                !(next.is_ascii_alphanumeric() || next == b'_')
+            }) {
+                bad.push(format!("{f} reads {global}, which the module initializer sets"));
+            }
+        }
+        for callee in callees(body) {
+            if callee.starts_with("l_") {
+                stack.push(callee);
+            } else if callee.starts_with("lean_") && !inline.contains(callee) {
+                bad.push(format!("{f} calls {callee}"));
+            }
+        }
+    }
+    if bad.is_empty() { Ok(()) } else { Err(bad) }
 }
 
 /// The `llvm/bin` directory of the Solana platform tools that cargo-build-sbf builds with: from

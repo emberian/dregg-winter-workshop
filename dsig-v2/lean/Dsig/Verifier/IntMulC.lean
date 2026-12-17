@@ -407,26 +407,27 @@ decreasing_by exact sub_succ_lt h
 the strided groups' templates fit their stride and their rows `2^n`, and the sizes keep every
 position the receiver computes far from `2^64`: at most `2^40` rows and words, fewer than `2^10`
 groups, `2^10` products and `2^10` linear terms per group, linear runs of at most `2^12` bits, so
-no sum, product or loop count below wraps and the scratch list stays under `2^40` entries. -/
+no sum, product or loop count below wraps and the scratch list stays under `2^40` entries. The
+caps are written as literals: a power of a `UInt64` compiles to a call into the Lean runtime. -/
 def planOk : Bool :=
   let n := nOf H
   let m := mOf H
-  n ≤ 40 && m ≤ 40 && gOf H < 2 ^ 10 && 1 ≤ gOf H &&
+  n ≤ 40 && m ≤ 40 && gOf H < 1024 && 1 ≤ gOf H &&
   (loop (gOf H) (fun ok g =>
     let o := grp H g
     let rw := rowW H o
-    ok && o < 2 ^ 40 && kOf H o < 2 ^ 10 && jOf H o < 2 ^ 10 && 1 ≤ kOf H o && 1 ≤ jOf H o &&
+    ok && o < 1099511627776 && kOf H o < 1024 && jOf H o < 1024 && 1 ≤ kOf H o && 1 ≤ jOf H o &&
       (loop (kOf H o) (fun ok' k => ok' && 1 ≤ laOf H (prodAt o k) && laOf H (prodAt o k) ≤ 320
         && 1 ≤ lbOf H (prodAt o k) && lbOf H (prodAt o k) ≤ 320) 0 true) &&
-      (loop (jOf H o) (fun ok' j => ok' && 1 ≤ lcOf H (linAt H o j) && lcOf H (linAt H o j) ≤ 2 ^ 12) 0 true) &&
+      (loop (jOf H o) (fun ok' j => ok' && 1 ≤ lcOf H (linAt H o j) && lcOf H (linAt H o j) ≤ 4096) 0 true) &&
       (if kindOf H o == 0 then
-        cntOf H o ≤ (1 <<< n) && atOf H o < 2 ^ 40 &&
+        cntOf H o ≤ (1 <<< n) && atOf H o < 1099511627776 &&
           loop (cntOf H o * rw) (fun ok' w => ok' && rd H (atOf H o + w) < (1 <<< m)) 0 true
       else
         kindOf H o == 1 && sOf H o ≤ m && iOf H o ≤ n && sOf H o + iOf H o ≤ m
           && pOf H o ≤ (1 <<< (n - iOf H o))
           && cntOf H o == pOf H o * (1 <<< iOf H o) && hiOf H o < (1 <<< (m - sOf H o - iOf H o))
-          && atOf H o < 2 ^ 40 && pOf H o < 2 ^ 20
+          && atOf H o < 1099511627776 && pOf H o < 1048576
           && loop (pOf H o * rw) (fun ok' w => ok' && rd H (atOf H o + w) < (1 <<< sOf H o)) 0 true)) 0 true)
 
 /-- The first column of product `k` of group `g` among all columns. -/
