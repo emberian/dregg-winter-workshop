@@ -153,11 +153,16 @@ impl SettlementPackage {
         File::open(path)
             .and_then(|f| f.take(LIMIT + 1).read_to_end(&mut bytes))
             .map_err(|e| e.to_string())?;
-        if bytes.len() > LIMIT as usize {
+        Self::parse(&bytes)
+    }
+
+    /// [`SettlementPackage::load`] for bytes received from the worker.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > 4 << 20 {
             return Err("oversized settlement package".into());
         }
         let package: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid settlement package")?;
+            serde_json::from_slice(bytes).map_err(|_| "invalid settlement package")?;
         if !(1..=2).contains(&package.envelopes.len())
             || digest(&package.envelopes) != package.job.memo_hash()
         {

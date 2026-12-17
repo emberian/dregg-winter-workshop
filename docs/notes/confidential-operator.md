@@ -41,7 +41,8 @@ to match the sponsor to the same lease directory and public owner.
   It provides the [wallet and admission checks](../../dreggference/crates/dreggference-node/src/bin/inference-tab.rs).
 * `operator` is mode 0700. Keep the worker seed, payout wallet and all
   per-lease files private. Each lease contains a hard link to `owner.prf`.
-  The only file to send to the fee sponsor is `settlement.json`.
+  The supervisor gives the fee sponsor each lease's `settlement.json` and
+  nothing else.
 
 The C++ worker and wallet run as the same operator account. Both belong
 to the trusted host. A private socket limits who can submit work, while
@@ -53,19 +54,22 @@ For a **new identity only**, from the private installation directory run
 umask 077
 mkdir -m 700 operator
 owner=$(bin/inference-tab wallet operator)
-bin/inference-tab config operator "$owner"
+bin/inference-tab config operator "$owner" "$SPONSOR_KEY" "$SPONSOR_PEER"
 bin/supervisor identity --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 bin/inference-tab check operator
 ```
 
-Publish only the resulting public owner and two receipt pins through the
-independently distributed buyer pins. Reuse the original operator state on
+`SPONSOR_KEY` is the hexadecimal Ed25519 public key of the fee sponsor's
+payer (`payword-settlement sponsor --check` prints it) and `SPONSOR_PEER`
+the private IPv4 address it connects from. Publish only the resulting
+public owner and two receipt pins through the independently distributed
+buyer pins. Reuse the original operator state on
 restart. The [user service](../../dreggference/web/ops/dreggfi-bonsai.service)
 runs on two CPUs in `swarm.slice` with a 16 GiB cap. By default the Rust
 server listens on loopback. The unit adds the private tailnet address on
 port 47924, and accepts only the workshop gateway's actual peer address
-there. Public TLS terminates at that gateway, so it can see the grant,
+there, plus the sponsor's address for the sponsor routes alone. Public TLS terminates at that gateway, so it can see the grant,
 vouchers, encrypted projection traffic and timing. Never log frames. The
 buyer also makes a public Devnet deposit. Metadata and payment amounts are
 observable.
@@ -80,8 +84,8 @@ evidence intact. The mailbox checks each lease against its own terms.
 
 The uncached `GET /v1/inference/offer` returns a fresh `observed_unix_s`
 on every request. Only a ready offer carries the payment terms, pins,
-endpoint and `checked_unix_s`. The bank check and sponsor heartbeat must
-each be less than 60 seconds old. The supervisor publishes no per-buyer
+endpoint and `checked_unix_s`. The bank check and the sponsor's last signed
+statement of capacity must each be less than 60 seconds old. The supervisor publishes no per-buyer
 progress, remaining credit or estimated completion time.
 
 | Status | Meaning |
@@ -133,11 +137,14 @@ progress, remaining credit or estimated completion time.
    claim. A dropped acknowledgment can still correspond to a durable tick.
    An already admitted commitment cannot start a second session.
    Preserve its original evidence and use the buyer's expiry path if unspent.
-6. The fee sponsor separately observes settlement. The operator waits for
-   `settled.signature` and a later `sponsor.ready` before accepting another
-   lease. These local records are assertions by the authorized sponsor.
-   Confirm actual payment against the bank. A prepare failure or an unresolved
-   settlement closes new sales until recovery.
+6. The fee sponsor fetches the claim from the supervisor and reports the
+   consuming signature. The supervisor runs `inference-tab inspect` on the
+   lease and writes `settled.signature` only when its own RPC shows that
+   signature executing this lease's worker collection at `confirmed`
+   commitment. It then waits for a later signed statement of capacity from
+   the sponsor before accepting another lease. A confirmed bank can still
+   roll back. A prepare failure or an unresolved settlement closes new sales
+   until recovery.
 
 If the model or GPU is unavailable, stop the supervisor and run
 `bin/supervisor recover --root operator` on the private installation.
@@ -149,10 +156,11 @@ confirmation. The independent fee sponsor still has to submit the package.
 
 ## Checks
 
-Run `cargo test --locked --bin supervisor --test solana_recover` in
+Run `cargo test --locked --bin supervisor --test solana_recover --test sponsor_desk` in
 `dreggference/crates/dreggference-lease`. The offline checks cover refused
 or repeated grants, key-digest mismatch, crossed sessions, closed offers,
-sponsor freshness, interrupted collection and the shared GPU lock.
+signed sponsor requests, settlement only on the supervisor's own chain
+reading, interrupted collection and the shared GPU lock.
 To check startup against an installed Vulkan worker, set
 `DWW_TEST_GPU_WORKER` and `DREGG_BONSAI_2B_GGUF` to the executable and model
 paths. Run `cargo test --locked --bin supervisor -- --ignored tests::native_vulkan_identity_and_private_lease_socket --exact`
@@ -180,7 +188,8 @@ grant. Single-token restart controls covered 1, 2 and 3 paid groups.
 
 An interrupted run left the operator a third-tick voucher. With the isolated
 transport harness, a restarted supervisor retained all 108 bytes, withheld
-new admissions until a simulated sponsor acknowledgment and a later heartbeat,
+new admissions until a simulated sponsor acknowledgment and a later heartbeat
+(the file records the native sponsor has since replaced),
 then accepted another Vulkan connection. A zero-tick disconnect freed that
 lease without creating a claim. A second restart accepted a fresh connection
 with the same public pins. The deployment unit and test harness used different

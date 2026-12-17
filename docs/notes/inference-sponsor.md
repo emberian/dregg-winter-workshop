@@ -54,13 +54,13 @@ availability can change. A timeout and an earned claim still race after expiry.
 
 ## Sponsor installation
 
-Run the [sponsor](../../scripts/sponsor-inference) under a private service
-account outside the HTTP server. Provision a dedicated Devnet fee payer
-and preserve one durable journal per payer. The SSH alias `persvati` must
-reach the worker from that account with a pinned host key and batch mode.
-Use `--worker-root` for a different directory relative to its remote home.
-The default is `.local/lib/dreggfi-bonsai/operator`. No private wallet or
-signer is copied across SSH.
+The sponsor is `payword-settlement sponsor` in
+[dreggference-node](../../dreggference/crates/dreggference-node/src/bin/payword-settlement/sponsor.rs).
+Run it under a private service account outside any web server, beside a
+dedicated Devnet fee payer, with one durable book per payer. It reaches the
+worker's supervisor over HTTP on the private network and signs every
+request with the fee payer's key. No wallet, signer or journal leaves
+either host, and the sponsor writes nothing on the worker host.
 
 The example below reserves at most three lifetime claims in this sponsor
 directory with up to 2,400,000 lamports of modeled signature charges. It is
@@ -71,9 +71,10 @@ schedule. Confirm the payer has sufficient Devnet SOL separately. The
 local trials. Collection is much more expensive than the test purchase.
 
 Set `PAYER_PUBLIC` and `DEVNET_PAYER` to the local sponsor's public address
-and private keypair path respectively. Obtain `WORKER_OWNER` from the trusted
-release. Run the initialization once with a new directory. Reuse the same
-directory and journal across restarts.
+and private keypair path respectively, `WORKER` to the supervisor's private
+URL and `WORKER_OWNER` to the public owner from the trusted release. Run the
+initialization once with a new directory. Reuse the same directory and book
+across restarts.
 
 ```sh
 umask 077
@@ -82,45 +83,57 @@ export SPONSOR="$HOME/.local/share/dreggfi-sponsor"
 cargo build --locked -j2 -p dreggference-node --bin payword-settlement
 mkdir -m 700 -p "$SPONSOR"
 target/debug/payword-settlement init "$SPONSOR/book.json" "$PAYER_PUBLIC" 2400000
-scripts/sponsor-inference --state "$SPONSOR" --driver target/debug/payword-settlement \
-  --worker-owner "$WORKER_OWNER" --max-tabs 3 --fee-limit 2400000 --check
-```
-
-`--check` reads the worker queue and local book without enabling purchases.
-The following foreground process enables automatic sponsorship. Append
-`--helius` for a host with a private `~/.helius-key`. The Rust process
-constructs that endpoint in memory. Keep the URL and credential out of
-arguments, logs and web configuration.
-
-```sh
-scripts/sponsor-inference --state "$SPONSOR" --driver target/debug/payword-settlement \
+target/debug/payword-settlement sponsor --worker "$WORKER" --state "$SPONSOR" \
   --worker-owner "$WORKER_OWNER" --max-tabs 3 --fee-limit 2400000 \
-  --devnet-payer "$DEVNET_PAYER"
+  --devnet-payer "$DEVNET_PAYER" --check
 ```
 
-The sponsor advertises readiness while idle with room for another claim
-and at least 800,000 uncharged signature lamports. A single job can use
-more than that threshold, subject to the shared budget. It saves each
-package under the commitment and resumes the same package after interruption.
-Once the sponsor has saved the claim locally it can finish even if the
-worker goes offline. The next connection can replay the acknowledgment.
-One lease consumes one job slot regardless of how many tokens it covered.
-The sponsor accepts only native workshop worker claims. The Rust driver verifies
-the proof and memo binding, checks the actual pool and key, reconciles
-previous tickets and stages, then submits a verifier crank sequence and
-opcode 102. It checks the confirmed consumer signature and spend marker
-before the worker receives `settled.signature`. When a cached blockhash
-would reproduce an earlier signed crank, the driver waits for a new hash.
-If a repeat broadcast returns `AlreadyProcessed`, the original packet
-stays pending until the status check resolves. A retry never issues a
-second fee ticket for that packet. Only a later heartbeat
-permits another sale. A confirmed bank can roll back.
+The first line printed is `Fee payer key HEX`. The operator pins that value
+as `sponsor_key`, and the sponsor's private address as `sponsor_peer`, in
+the worker's `operator/deployment.json` (see the module documentation of
+[the supervisor's Solana adapter](../../dreggference/crates/dreggference-lease/src/bin/supervisor/solana.rs)).
+Until then the supervisor refuses the sponsor. `--check` then lists the
+worker's prepared claims and the local book without stating capacity or
+signing a transaction. Without `--check` the same command runs the sponsor.
+Use `--helius` for a host with a private `~/.helius-key`, or `--rpc-url`.
+The Rust process constructs the Helius endpoint in memory. Keep the URL and
+credential out of arguments, logs and web configuration.
+
+Every request carries an Ed25519 signature by the fee payer over the route
+and the exact body, which names a nonce the supervisor issued in the last
+minute and accepts once. An idle poll states whether the sponsor can take
+another claim: it can while it holds fewer than `--max-tabs` lifetime claims
+and at least 800,000 uncharged signature lamports remain. The supervisor
+sells only within a minute of such a statement, and only after the last
+claim it recorded as settled. A single job can use more than that
+threshold, subject to the shared budget. One lease consumes one claim
+regardless of how many tokens it covered.
+
+The sponsor names each claim by the SHA-256 of its package, checks the
+bytes against that name, and accepts only a worker collection in the
+workshop deployment that pays the pinned owner, never a timeout refund.
+It saves the package before signing and resumes the same package after an
+interruption, even while the worker host is unreachable. The settlement
+path verifies the proof and memo binding, checks the actual pool and key,
+reconciles previous tickets and stages, then submits a verifier crank
+sequence and opcode 102. When a cached blockhash would reproduce an earlier
+signed crank, the driver waits for a new hash. If a repeat broadcast returns
+`AlreadyProcessed`, the original packet stays pending until the status check
+resolves. A retry never issues a second fee ticket for that packet.
+
+The sponsor then reports the consuming signature. The supervisor does not
+take the report as payment. It runs `inference-tab inspect` on the lease,
+which reads the lease's spend marker and its transaction history from the
+worker's own RPC at `confirmed` commitment, and records
+`settled.signature` only when that history holds an executed worker
+collection under the reported signature. Until then the sponsor repeats
+the report on each poll. A confirmed bank can roll back.
 
 ## Recovery
 
 * The buyer records `deposit.signature` before broadcast. Its presence
   alone does not establish that the transaction landed. Check the retained
-  signature and run `scripts/buy-confidential status DIR` before deciding
+  signature and run `buy-confidential status DIR` before deciding
   whether another order is appropriate. The wallet refuses to authorize a
   replacement deposit with a new blockhash on an ambiguous retry.
 * Run `inference-tab inspect DIR` for one lease. A `live` or `expired`
@@ -168,14 +181,18 @@ permits another sale. A confirmed bank can roll back.
   Preserve all earlier packages and the same journal. Stage closure
   alone returns no buyer funds.
 
-The [offline sponsor controls](../../scripts/test-sponsor-inference.py)
-check deployment, recipient and mode substitutions, full and partial
-deliveries, one-job limits, offline workers and lost acknowledgments.
-The Rust tests cover every lease length and use a loopback confirmed bank
-for full, partial and timeout D12 proofs on four- and sixteen-tick grants. They do not submit transactions.
+The sponsor's tests in `payword-settlement` check deployment, recipient
+and mode substitutions, full and partial deliveries, one unresolved claim,
+an unreachable worker, lost reports, the reserve limit and both halves over
+loopback HTTP with the supervisor's desk. The supervisor's tests check
+signed polls, the address rule and that only its own chain reading settles
+a lease. The Rust wallet tests cover every lease length and use a loopback
+confirmed bank for full, partial and timeout D12 proofs on four- and
+sixteen-tick grants. None of them submit transactions.
 
 ```sh
-python3 -B scripts/test-sponsor-inference.py
+cargo test --locked -j2 -p dreggference-node --bin payword-settlement -- sponsor
+cargo test --locked -j2 -p dreggference-lease --bin supervisor --test sponsor_desk
 DSIG_THREADS=2 RAYON_NUM_THREADS=2 cargo test --locked -j2 -p dreggference-node \
   --bin inference-tab -- --include-ignored --test-threads=1
 ```

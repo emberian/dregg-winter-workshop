@@ -14,10 +14,13 @@ mod wallet;
 
 use dreggference_node::{
     chain::{
-        payword::{sbf_key_digest, Route},
+        payword::Route,
         ChainClient, RpcChainClient,
     },
-    inference_funding::{FundingObserver, FundingPool},
+    inference_funding::{
+        workshop::{self, GENESIS, POOL_ID, PROGRAM, RPC, VERIFIER, VK},
+        FundingObserver, FundingPool,
+    },
     paid_service::SettlementPackage,
 };
 use dreggference_sdk::{
@@ -25,10 +28,9 @@ use dreggference_sdk::{
     dreggfi_router::{draw_os_bytes, WalletPublicDescriptor},
 };
 use dreggference_wire::{
-    pool5::{pool5_scope, Pool5State, POOL5_QUAD_DEPTH},
+    pool5::{Pool5State, POOL5_QUAD_DEPTH},
     pool5_payword::{Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier},
     pool_spend::QuadStep,
-    protocol::NATIVE_SOL_MINT,
 };
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
@@ -46,7 +48,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str =
     "inference-tab wallet DIR                         Create owner.prf and print public owner
-inference-tab config DIR WORKER_OWNER_HEX         Pin the workshop offer
+inference-tab config DIR WORKER_OWNER_HEX [SPONSOR_KEY_HEX SPONSOR_IPV4]
+  Pin the workshop offer. An operator also names its fee sponsor's public key
+  and address, which the supervisor reads from the same file.
 inference-tab check DIR                           Check worker and Devnet deployment
 inference-tab fund DIR --devnet-payer KEYPAIR --max-lamports LIMIT [--tokens COUNT]
   Reserve 1 to 4 paid tokens (default 1) in a single Devnet SOL channel.
@@ -65,12 +69,6 @@ inference-tab proceeds DIR [START_INDEX]          Locate a positive private outp
 Append --helius to use a private ~/.helius-key for Devnet RPC.
 Settlement proof output is DIR/settlement.json. Use payword-settlement separately.";
 
-const RPC: &str = "https://api.devnet.solana.com";
-const GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
-const PROGRAM: &str = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
-const VERIFIER: &str = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS";
-const VK: &str = "2RZFKaLtZShjLWHon9o3vGgkQhk4tp2HV8rSKjq1AdE9";
-const POOL_ID: &str = "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a";
 const TICKS_PER_TOKEN: u64 = 4;
 const MAX_TICKS: u64 = 16;
 const _: () =
@@ -120,6 +118,11 @@ struct Config {
     worker_owner: Word,
     unit_price: u64,
     max_ticks: u64,
+    // The operator's supervisor reads these two. The wallet only carries them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sponsor_key: Option<Word>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sponsor_peer: Option<std::net::Ipv4Addr>,
 }
 
 fn word(s: &str) -> Result<Word> {
@@ -137,6 +140,8 @@ impl Config {
             worker_owner,
             unit_price: PRICE,
             max_ticks: MAX_TICKS,
+            sponsor_key: None,
+            sponsor_peer: None,
         }
     }
 
@@ -152,17 +157,7 @@ impl Config {
         {
             return Err("unexpected Devnet deployment or worker terms".into());
         }
-        let program: Address = self.program.parse()?;
-        let pool_id = word(&self.pool_id)?.0;
-        let genesis: Address = GENESIS.parse()?;
-        Ok(FundingPool {
-            scope: pool5_scope(program.as_array(), genesis.as_array(), &pool_id),
-            program,
-            pool_id,
-            asset: NATIVE_SOL_MINT,
-            verifier: self.verifier.parse()?,
-            payword_vk: sbf_key_digest(),
-        })
+        Ok(workshop::pool())
     }
 }
 
@@ -468,8 +463,12 @@ fn run(args: &[String]) -> Result<()> {
             println!("{}", hex(&owner(dir)?.1.owner_root));
             return Ok(());
         }
-        ("config", [worker]) => {
-            let cfg = Config::new(word(worker)?);
+        ("config", [worker, sponsor @ ..]) if matches!(sponsor.len(), 0 | 2) => {
+            let mut cfg = Config::new(word(worker)?);
+            if let [key, peer] = sponsor {
+                cfg.sponsor_key = Some(word(key)?);
+                cfg.sponsor_peer = Some(peer.parse()?);
+            }
             cfg.pool()?;
             return save(dir, "deployment.json", &serde_json::to_vec(&cfg)?, false);
         }
