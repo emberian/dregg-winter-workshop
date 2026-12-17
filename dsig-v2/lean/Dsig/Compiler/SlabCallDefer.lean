@@ -36,8 +36,7 @@ set_option autoImplicit false
 
 /-- The port words of a block's instances in order: families in order, instances `r < count` in
 order. Entry `k` of the block's range in a table is instance `k` of this list. -/
-def CallBlock.ports (b : CallBlock) : List (List Nat × List Nat) :=
-  b.families.flatMap fun f => (List.range f.count).map fun r => (f.inWords r, f.outWords r)
+def CallBlock.ports (b : CallBlock) : List (List Nat × List Nat) := expandAll b.families
 
 /-- A table of one coprocessor's instances: per entry, the input words and the output words its
 own proof commits. -/
@@ -65,7 +64,7 @@ def LinkedAll (proj : BitVec 64 → BitVec 64) (T : Table) : Nat → List CallBl
 
 theorem mem_ports {b : CallBlock} {f : Family} (hf : f ∈ b.families) {r : Nat} (hr : r < f.count) :
     (f.inWords r, f.outWords r) ∈ b.ports := by
-  unfold CallBlock.ports
+  unfold CallBlock.ports expandAll Family.expand
   exact List.mem_flatMap.2 ⟨f, hf, List.mem_map.2 ⟨r, List.mem_range.2 hr, rfl⟩⟩
 
 /-- **A deferred block linked into a satisfied table is satisfied.** -/
