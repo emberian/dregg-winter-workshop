@@ -43,6 +43,16 @@ make it live. `Red.count` turns this into the count (through `Dsig.Piop.Twist.rb
   images of the columns (`kb`) and the cubic sum-check of
   `Σ_x Σ_c W_c(x) (1 + b_c(x) (Abar(x) + 1))` (`3 n`), whose final check is the grouped
   `frobCheck`.
+* `selCheck_sound` (the leaf checks of steps 5 and 6): leaves `sel(bit, G)` with public
+  constants `G`; the sent bit evaluations rebuild the leaf claim,
+  `s + 1 = Σ_col eq(ρ, col) (G_col + 1) ê_col` (`selLeaf_mle`). The forest's columns are
+  `k + 2^κ s` and the linear tree's `off_j + s`, so this flat sum is the brief's nested
+  `Σ_k eq(ν, k) Σ_s eq(ρ_a, s) …` and `Σ_j Σ_s eq(ρ_c, off_j + s) …` reindexed.
+* `gather_identity`, `gatherRed_sound` (step 7, `Words` the committed segment and the runs'
+  reads): the per-bit evaluations of all runs, batched by `θ ++ ζ` (`6 + sv`, the vector
+  zero-check `vzeroRed`) and by the powers of `η` (`M - 1`, `powRed`), are the sum over the
+  segment's words of `Ω[w] bits~(θ, w)`, and the quadratic sum-check (`2 m`) ends in the
+  segment's extension at `(θ, ρ_w)` (`mle_bitsAt`).
 
 The link from these definitions to `verify_in` in `crates/dsig-slab/src/intmul.rs` is by
 reading only.
@@ -1235,5 +1245,586 @@ theorem colRed_degSum (C : Cols R) (q : Nat → R) (n kb : Nat) :
 end Columns
 
 
+
+/-! ## 5. Leaves with public constants, and the base forest's batching -/
+
+section SelLeaves
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+open Dsig.Spine.IntMulExponent (sel)
+
+/-- Leaf columns with public constants: on `w` column variables, column `col` (when `present`)
+has the leaf `sel (bit col x) (G col)`; absent columns are ones. The base forest's columns are
+`k + 2^κ s` with `G = g^(u_k 2^(s + lb_k - 1))`, the linear tree's `off_j + s` with
+`G = g^(v_j 2^s)`. -/
+structure SelCols (R : Type) where
+  w : Nat
+  present : Nat → Bool
+  bit : Nat → Nat → Bool
+  G : Nat → R
+
+def SelCols.leaf (S : SelCols R) (n : Nat) : Nat → R := fun y =>
+  if S.present (y / 2 ^ n) then sel (S.bit (y / 2 ^ n) (y % 2 ^ n)) (S.G (y / 2 ^ n)) else one
+
+def SelCols.bitTab (S : SelCols R) (col : Nat) : Nat → R := fun x => bitVal (S.bit col x)
+
+/-- The weighted sum the receiver rebuilds from the sent bit evaluations `e`. -/
+def SelCols.rebuild (S : SelCols R) (ρ : List R) (e : Nat → R) : R :=
+  sumTo (fun col => if S.present col then mul (eqTab ρ col) (mul (add (S.G col) one) (e col))
+    else zero) (2 ^ S.w)
+
+omit [DecidableEq R] in
+theorem selLeaf_mle (h2 : Char2 R) (S : SelCols R) (n : Nat) (r ρ : List R) (hr : r.length = n)
+    (hρ : ρ.length = S.w) :
+    mle (S.leaf n) (r ++ ρ) = add one (S.rebuild ρ (fun col => mle (S.bitTab col) r)) := by
+  rw [mle_append]
+  have hin : ∀ hi, mle (fun lo => S.leaf n (lo + 2 ^ r.length * hi)) r
+      = add one (if S.present hi then mul (add (S.G hi) one) (mle (S.bitTab hi) r) else zero) := by
+    intro hi
+    have hc : mle (fun lo => S.leaf n (lo + 2 ^ r.length * hi)) r
+        = mle (fun lo => if S.present hi then add one (mul (S.bitTab hi lo) (add (S.G hi) one))
+            else one) r := by
+      apply mle_congr
+      intro lo hlo
+      rw [hr] at hlo ⊢
+      have e1 : (lo + 2 ^ n * hi) / 2 ^ n = hi := by
+        rw [Nat.add_mul_div_left _ _ (Nat.two_pow_pos n), Nat.div_eq_of_lt hlo, Nat.zero_add]
+      have e2 : (lo + 2 ^ n * hi) % 2 ^ n = lo := by
+        rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlo]
+      simp only [SelCols.leaf, e1, e2]
+      split
+      · rw [sel_char2 h2]; rfl
+      · rfl
+    rw [hc]
+    split
+    · rw [mle_affine, mul_comm]
+    · rw [mle_const, add_zero]
+  rw [show (fun hi => mle (fun lo => S.leaf n (lo + 2 ^ r.length * hi)) r)
+      = fun hi => add one (if S.present hi then mul (add (S.G hi) one) (mle (S.bitTab hi) r)
+          else zero) from funext hin]
+  rw [← sum_eq_mul_eq_mle, hρ]
+  rw [show (fun x => mul (eqTab ρ x) (add one (if S.present x then mul (add (S.G x) one)
+        (mle (S.bitTab x) r) else zero)))
+      = fun x => add (eqTab ρ x) (if S.present x then mul (eqTab ρ x) (mul (add (S.G x) one)
+        (mle (S.bitTab x) r)) else zero) from funext fun x => by
+    rw [left_distrib, mul_one]
+    split
+    · rfl
+    · rw [LawfulCommRing.mul_zero]]
+  rw [sumTo_add, ← hρ, sum_eqTab, hρ]
+  rfl
+
+/-- The leaf check: the bit evaluations `e` (step `tag`, positions `col`) rebuild the leaf claim,
+`s + 1 = Σ_col eq(ρ, col) (G_col + 1) e_col`. -/
+def selCheck (S : SelCols R) (n : Nat) (o : List R × R) (msg : List R) : Option (List R × List R) :=
+  if o.1.length = n + S.w ∧ add o.2 one = S.rebuild (o.1.drop n) (fun col => msg.getD col zero)
+  then some (o.1.take n, msg) else none
+
+/-- The bit claims a leaf check leaves: every present column's sent value is its bit table's
+extension at the row point. -/
+def selOut (S : SelCols R) (n : Nat) (o : List R × List R) : Bool :=
+  decide (o.1.length = n) && (List.range (2 ^ S.w)).all (fun col =>
+    !S.present col || decide (o.2.getD col zero = mle (S.bitTab col) o.1))
+
+theorem selCheck_sound (h2 : Char2 R) (S : SelCols R) (n tag : Nat) :
+    (Red.step tag (selCheck S n) (treeIn (S.leaf n) (n + S.w) 0)).Sound
+      (treeIn (S.leaf n) (n + S.w) 0) (selOut S n) :=
+  Red.step_sound tag _ _ _ fun o msg b hb hout => by
+    simp only [selCheck] at hb
+    split at hb
+    · next hc =>
+      cases hb
+      simp only [selOut, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range,
+        Bool.or_eq_true, Bool.not_eq_true'] at hout
+      simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨hc.1, ?_⟩
+      show o.2 = mle (S.leaf n) o.1
+      have hpt : o.1 = o.1.take n ++ o.1.drop n := (List.take_append_drop n o.1).symm
+      rw [hpt, selLeaf_mle h2 S n _ _ hout.1 (by simp [hc.1])]
+      have hreb : S.rebuild (o.1.drop n) (fun col => msg.getD col zero)
+          = S.rebuild (o.1.drop n) (fun col => mle (S.bitTab col) (o.1.take n)) := by
+        unfold SelCols.rebuild
+        apply sumTo_congr
+        intro col hcol
+        split
+        · next hp =>
+          rcases hout.2 col hcol with h | h
+          · rw [hp] at h; cases h
+          · simp only [h]
+        · rfl
+      rw [← hreb, ← hc.2, add_comm o.2 one, add_cancel_left_char2 h2]
+    · cases hb
+
+end SelLeaves
+
+/-! ## 6. Sums, exchanged -/
+
+section SumAlgebra
+
+variable {R : Type} [LawfulCommRing R]
+
+theorem sumTo_add_len (f : Nat → R) (a : Nat) : ∀ k,
+    sumTo f (a + k) = add (sumTo f a) (sumTo (fun i => f (a + i)) k)
+  | 0 => (add_zero _).symm
+  | k + 1 => by
+    show add (sumTo f (a + k)) (f (a + k)) = add (sumTo f a) (add (sumTo _ k) (f (a + k)))
+    rw [sumTo_add_len f a k, add_assoc]
+
+/-- A sum over `B · A` indices is a double sum, the inner index low. -/
+theorem sumTo_split (f : Nat → R) (A : Nat) : ∀ B,
+    sumTo f (A * B) = sumTo (fun hi => sumTo (fun lo => f (lo + A * hi)) A) B
+  | 0 => by rw [Nat.mul_zero]; rfl
+  | B + 1 => by
+    rw [Nat.mul_succ, sumTo_add_len, sumTo_split f A B]
+    show _ = add _ (sumTo (fun lo => f (lo + A * B)) A)
+    congr 1
+    exact sumTo_congr _ fun l _ => by rw [Nat.add_comm]
+
+theorem sumTo_comm (f : Nat → Nat → R) (A : Nat) : ∀ B,
+    sumTo (fun a => sumTo (fun b => f a b) B) A = sumTo (fun b => sumTo (fun a => f a b) A) B
+  | 0 => sumTo_eq_zero _ fun _ _ => rfl
+  | B + 1 => by
+    show sumTo (fun a => add (sumTo (fun b => f a b) B) (f a B)) A = add _ _
+    rw [sumTo_add, sumTo_comm f A B]
+
+theorem sumTo_mul_right' (c : R) (f : Nat → R) : ∀ n,
+    mul (sumTo f n) c = sumTo (fun i => mul (f i) c) n
+  | 0 => LawfulCommRing.zero_mul c
+  | n + 1 => by
+    show mul (add (sumTo f n) (f n)) c = add (sumTo _ n) (mul (f n) c)
+    rw [right_distrib, sumTo_mul_right' c f n]
+
+theorem sumTo_zero' (n : Nat) : sumTo (fun _ => (zero : R)) n = zero :=
+  sumTo_eq_zero _ fun _ _ => rfl
+
+/-- `eq(θ ++ ζ, β + 2^|θ| t) = eq(θ, β) eq(ζ, t)` for `β < 2^|θ|`. -/
+theorem eqTab_append : ∀ (θ ζ : List R) (β t : Nat), β < 2 ^ θ.length →
+    eqTab (θ ++ ζ) (β + 2 ^ θ.length * t) = mul (eqTab θ β) (eqTab ζ t)
+  | [], ζ, β, t, h => by
+    have : β = 0 := by simp at h; omega
+    subst this
+    show eqTab ζ (0 + 1 * t) = mul one (eqTab ζ t)
+    rw [Nat.zero_add, Nat.one_mul, one_mul]
+  | r :: θ, ζ, β, t, h => by
+    show mul (if (β + 2 ^ (θ.length + 1) * t) % 2 = 1 then r else sub one r)
+        (eqTab (θ ++ ζ) ((β + 2 ^ (θ.length + 1) * t) / 2))
+      = mul (mul (if β % 2 = 1 then r else sub one r) (eqTab θ (β / 2))) (eqTab ζ t)
+    have e1 : (β + 2 ^ (θ.length + 1) * t) % 2 = β % 2 := by
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ θ.length) 2, Nat.mul_assoc]; omega
+    have e2 : (β + 2 ^ (θ.length + 1) * t) / 2 = β / 2 + 2 ^ θ.length * t := by
+      rw [Nat.pow_succ, Nat.mul_comm (2 ^ θ.length) 2, Nat.mul_assoc]; omega
+    simp only [List.length_cons] at h
+    rw [e1, e2, eqTab_append θ ζ (β / 2) t (by rw [Nat.pow_succ] at h; omega), mul_assoc]
+
+end SumAlgebra
+
+/-! ## 7. The gather -/
+
+section Gather
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+private instance instAssocMul : Std.Associative (α := R) mul := ⟨mul_assoc⟩
+private instance instCommMul : Std.Commutative (α := R) mul := ⟨mul_comm⟩
+
+/-- The committed word segment and how runs read it: `M` runs, run `ρ` of `W ρ ≤ 2^sv` words,
+slot `t` of row `x` reading word `rd ρ x t < 2^m`; bit `β` of word `w` is `wbit w β`. -/
+structure Words where
+  n : Nat
+  m : Nat
+  sv : Nat
+  M : Nat
+  W : Nat → Nat
+  rd : Nat → Nat → Nat → Nat
+  wbit : Nat → Nat → Bool
+
+/-- The words and the reads are in range (true of a laid-out segment). -/
+def Words.OK (G : Words) : Prop :=
+  (∀ ρ, ρ < G.M → G.W ρ ≤ 2 ^ G.sv) ∧
+    ∀ ρ x t, ρ < G.M → x < 2 ^ G.n → t < G.W ρ → G.rd ρ x t < 2 ^ G.m
+
+/-- Bit `s` of run `ρ` over rows: bit `s % 64` of the word in slot `s / 64`. -/
+def Words.bitTab (G : Words) (ρ s : Nat) : Nat → R :=
+  fun x => bitVal (G.wbit (G.rd ρ x (s / 64)) (s % 64))
+
+/-- The committed segment as a bit table, bit `β` of word `w` at `β + 64 w`. -/
+def Words.segTab (G : Words) : Nat → R := fun y => bitVal (G.wbit (y / 64) (y % 64))
+
+/-- `bits~(θ, w)`: the extension over the bit position of word `w`'s bits. -/
+def Words.bitsAt (G : Words) (θ : List R) : Nat → R :=
+  fun w => mle (fun β => bitVal (G.wbit w β)) θ
+
+/-- `Ω[w]`: over the runs, rows and slots that read word `w`, `η^ρ eq(pt_ρ, x) eq(ζ, t)`. -/
+def Words.omega (G : Words) (pts : Nat → List R) (ζ : List R) (η : R) : Nat → R := fun w =>
+  sumTo (fun ρ => sumTo (fun t => sumTo (fun x => if G.rd ρ x t = w then
+    mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x)) else zero) (2 ^ G.n)) (G.W ρ)) G.M
+
+/-- **The gather identity.** The per-bit evaluations of every run, combined with `η^ρ` and
+`eq(θ ++ ζ, s)`, are the sum over the segment's words of `Ω[w] bits~(θ, w)`. -/
+theorem gather_identity (G : Words) (hG : G.OK) (pts : Nat → List R) (θ ζ : List R) (η : R)
+    (hθ : θ.length = 6) (hpts : ∀ ρ, ρ < G.M → (pts ρ).length = G.n) :
+    sumTo (fun ρ => mul (npow η ρ) (sumTo (fun s => mul (eqTab (θ ++ ζ) s)
+      (mle (G.bitTab ρ s) (pts ρ))) (64 * G.W ρ))) G.M
+      = sumTo (fun w => mul (G.omega pts ζ η w) (G.bitsAt θ w)) (2 ^ G.m) := by
+  -- the right side, summed over runs, slots and rows first
+  have hR : sumTo (fun w => mul (G.omega pts ζ η w) (G.bitsAt θ w)) (2 ^ G.m)
+      = sumTo (fun ρ => sumTo (fun t => sumTo (fun x =>
+          mul (mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x))) (G.bitsAt θ (G.rd ρ x t)))
+          (2 ^ G.n)) (G.W ρ)) G.M := by
+    unfold Words.omega
+    rw [sumTo_congr _ fun w _ => sumTo_mul_right' _ _ _]
+    rw [sumTo_comm _ (2 ^ G.m) G.M]
+    apply sumTo_congr
+    intro ρ hρ
+    rw [sumTo_congr _ fun w _ => sumTo_mul_right' _ _ _, sumTo_comm _ (2 ^ G.m) (G.W ρ)]
+    apply sumTo_congr
+    intro t ht
+    rw [sumTo_congr _ fun w _ => sumTo_mul_right' _ _ _, sumTo_comm _ (2 ^ G.m) (2 ^ G.n)]
+    apply sumTo_congr
+    intro x hx
+    have hd := sumTo_delta (fun w => G.bitsAt θ w) (G.rd ρ x t)
+      (mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x))) (2 ^ G.m) (hG.2 ρ x t hρ hx ht)
+    rw [mul_comm _ (G.bitsAt θ (G.rd ρ x t)), ← hd]
+    apply sumTo_congr
+    intro w _
+    exact mul_comm _ _
+  rw [hR]
+  apply sumTo_congr
+  intro ρ hρ
+  rw [sumTo_split _ 64, ← sumTo_mul_left']
+  have hbits : ∀ t x, G.bitsAt θ (G.rd ρ x t)
+      = sumTo (fun β => mul (eqTab θ β) (bitVal (G.wbit (G.rd ρ x t) β))) 64 := by
+    intro t x
+    unfold Words.bitsAt
+    rw [← sum_eq_mul_eq_mle, hθ]
+  apply sumTo_congr
+  intro t _
+  have hlhs : sumTo (fun lo => mul (eqTab (θ ++ ζ) (lo + 64 * t)) (mle (G.bitTab ρ (lo + 64 * t)) (pts ρ))) 64
+      = sumTo (fun β => sumTo (fun x => mul (mul (eqTab θ β) (eqTab ζ t))
+          (mul (eqTab (pts ρ) x) (bitVal (G.wbit (G.rd ρ x t) β)))) (2 ^ G.n)) 64 := by
+    apply sumTo_congr
+    intro β hβ
+    have e : eqTab (θ ++ ζ) (β + 64 * t) = mul (eqTab θ β) (eqTab ζ t) := by
+      have := eqTab_append θ ζ β t (by rw [hθ]; exact hβ)
+      rwa [hθ] at this
+    rw [e, ← sum_eq_mul_eq_mle, hpts ρ hρ, ← sumTo_mul_left']
+    apply sumTo_congr
+    intro x _
+    have e1 : (β + 64 * t) / 64 = t := by omega
+    have e2 : (β + 64 * t) % 64 = β := by omega
+    simp only [Words.bitTab, e1, e2]
+  rw [hlhs]
+  have hrhs : sumTo (fun x => mul (mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x)))
+        (G.bitsAt θ (G.rd ρ x t))) (2 ^ G.n)
+      = sumTo (fun β => sumTo (fun x => mul (mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x)))
+          (mul (eqTab θ β) (bitVal (G.wbit (G.rd ρ x t) β)))) (2 ^ G.n)) 64 := by
+    rw [← sumTo_comm]
+    apply sumTo_congr
+    intro x _
+    rw [hbits t x, ← sumTo_mul_left']
+  rw [hrhs, ← sumTo_mul_left']
+  apply sumTo_congr
+  intro β _
+  rw [← sumTo_mul_left']
+  apply sumTo_congr
+  intro x _
+  ac_rfl
+
+omit [DecidableEq R] in
+theorem sumTo_sub' (f g : Nat → R) : ∀ n,
+    sumTo (fun i => sub (f i) (g i)) n = sub (sumTo f n) (sumTo g n)
+  | 0 => (LawfulCommRing.sub_self _).symm
+  | n + 1 => by
+    show add (sumTo _ n) (sub (f n) (g n)) = sub (add (sumTo f n) (f n)) (add (sumTo g n) (g n))
+    rw [sumTo_sub' f g n, add_sub_sub_comm]
+
+omit [DecidableEq R] in
+theorem evalCoeffs_snoc (x a : R) : ∀ l : List R,
+    UniPoly.evalCoeffs (l ++ [a]) x = add (UniPoly.evalCoeffs l x) (mul (npow x l.length) a)
+  | [] => by
+    show add a (mul x zero) = add zero (mul one a)
+    rw [LawfulCommRing.mul_zero, add_zero, zero_add, one_mul]
+  | c :: l => by
+    show add c (mul x (UniPoly.evalCoeffs (l ++ [a]) x))
+      = add (add c (mul x (UniPoly.evalCoeffs l x))) (mul (mul x (npow x l.length)) a)
+    rw [evalCoeffs_snoc x a l, left_distrib, add_assoc, mul_assoc]
+
+omit [DecidableEq R] in
+/-- `Σ_i η^i f(i)` is the polynomial with coefficients `f(0), f(1), …` at `η`. -/
+theorem evalCoeffs_range (f : Nat → R) (η : R) : ∀ M,
+    UniPoly.evalCoeffs ((List.range M).map f) η = sumTo (fun i => mul (npow η i) (f i)) M
+  | 0 => rfl
+  | M + 1 => by
+    rw [List.range_succ, List.map_append, List.map_singleton, evalCoeffs_snoc,
+      evalCoeffs_range f η M, List.length_map, List.length_range]
+    rfl
+
+/-- The vector zero-check: tables `tabs x ρ` for `ρ < M`, all claimed to vanish, bound at the
+same `N` challenges. -/
+def vzeroRed {X : Type} (N M : Nat) (tabs : X → Nat → Nat → R) (ok : X → Bool) :
+    Red R X (X × List R) where
+  N := N
+  deg := fun _ => 1
+  run _ x rs := some (x, rs)
+  live _ x pref := ok x && (List.range M).all (fun ρ => zeroLive (tabs x ρ) N pref)
+
+theorem vzeroRed_sound {X : Type} (N M : Nat) (tabs : X → Nat → Nat → R) (ok : X → Bool) :
+    (vzeroRed N M tabs ok).Sound
+      (fun x => ok x && (List.range M).all (fun ρ => allZero (tabs x ρ) N))
+      (fun o => ok o.1 && decide (o.2.length = N)
+        && (List.range M).all (fun ρ => decide (mle (tabs o.1 ρ) o.2 = zero))) where
+  start _ x hl := by
+    simp only [vzeroRed, zeroLive, List.length_nil, Nat.sub_zero] at hl
+    exact hl
+  finish _ x rs hlen hacc := by
+    simp only [Red.accepts, vzeroRed, Bool.and_eq_true, List.all_eq_true] at hacc hlen
+    simp only [vzeroRed, Bool.and_eq_true, List.all_eq_true]
+    refine ⟨hacc.1.1, fun ρ hρ => ?_⟩
+    simp only [zeroLive, hlen, Nat.sub_self, allZero, Nat.pow_zero, List.range_one, List.all_cons,
+      List.all_nil, Bool.and_true]
+    exact hacc.2 ρ hρ
+  flip S hS _ x pref hlen hdead := by
+    simp only [vzeroRed] at hlen hdead ⊢
+    cases hok : ok x with
+    | false => simp only [Bool.false_and]; exact filter_false_length S _
+    | true =>
+      simp only [hok, Bool.true_and] at hdead ⊢
+      obtain ⟨ρ, hρ, hz⟩ : ∃ ρ, ρ ∈ List.range M ∧ zeroLive (tabs x ρ) N pref = false := by
+        apply Decidable.byContradiction
+        intro hno
+        have : (List.range M).all (fun ρ => zeroLive (tabs x ρ) N pref) = true :=
+          List.all_eq_true.mpr fun ρ hρ => by
+            cases h : zeroLive (tabs x ρ) N pref with
+            | false => exact absurd ⟨ρ, hρ, h⟩ hno
+            | true => rfl
+        rw [this] at hdead; cases hdead
+      refine Nat.le_trans (length_filter_mono S _ _ fun r _ hr => ?_)
+        (zero_flip_bound S hS (tabs x ρ) N pref hlen hz)
+      exact (List.all_eq_true.mp hr) ρ hρ
+
+/-- Batching by the powers of one challenge `η`: values `cs x` claimed zero become
+`Σ_i η^i cs_i = 0`. -/
+def powRed {X : Type} (M : Nat) (cs : X → List R) (ok : X → Bool) : Red R X (X × R) where
+  N := 1
+  deg := fun _ => M - 1
+  run _ x rs := some (x, rs.headD zero)
+  live _ x pref := match pref with
+    | [] => ok x && (cs x).all (fun c => decide (c = zero))
+    | η :: _ => ok x && decide (UniPoly.eval ⟨cs x⟩ η = zero)
+
+theorem powRed_sound {X : Type} (M : Nat) (cs : X → List R) (ok : X → Bool)
+    (hM : ∀ x, (cs x).length ≤ M) :
+    (powRed M cs ok).Sound (fun x => ok x && (cs x).all (fun c => decide (c = zero)))
+      (fun o => ok o.1 && decide (UniPoly.eval ⟨cs o.1⟩ o.2 = zero)) where
+  start _ _ hl := hl
+  finish P x rs hlen hacc := by
+    simp only [powRed] at hlen
+    match rs, hlen with
+    | [η], _ => simpa only [Red.accepts, powRed, List.headD] using hacc
+  flip S hS P x pref hlen hdead := by
+    simp only [powRed] at hlen
+    match pref, hlen with
+    | [], _ =>
+      simp only [powRed, List.nil_append] at hdead ⊢
+      cases hok : ok x with
+      | false => simp only [Bool.false_and]; exact filter_false_length S _
+      | true =>
+        simp only [hok, Bool.true_and] at hdead ⊢
+        have hnz : ∃ c ∈ (⟨cs x⟩ : UniPoly R).coeffs, c ≠ zero := by
+          apply Decidable.byContradiction
+          intro hno
+          have : (cs x).all (fun c => decide (c = zero)) = true := List.all_eq_true.mpr fun c hc =>
+            decide_eq_true (Decidable.byContradiction fun h => hno ⟨c, hc, h⟩)
+          rw [this] at hdead; cases hdead
+        have hpos : 0 < M := by
+          obtain ⟨c, hc, _⟩ := hnz
+          have h1 : 0 < (cs x).length := List.length_pos_of_mem hc
+          have := hM x
+          omega
+        exact schwartzZippel_roots_le_deg (M - 1) ⟨cs x⟩ S hS
+          (by show (cs x).length ≤ M - 1 + 1; have := hM x; omega) hnz
+
+/-- The gather's per-run defect tables over the bit index `s < 64 W ρ` of the run. -/
+def Words.dTab (G : Words) (pts : Nat → List R) (ehat : Nat → Nat → R) (ρ : Nat) : Nat → R :=
+  fun s => if s < 64 * G.W ρ then sub (ehat ρ s) (mle (G.bitTab ρ s) (pts ρ)) else zero
+
+/-- The receiver's combined value `Σ_ρ η^ρ Σ_{s < 64 W ρ} ê_{ρ,s} eq(θ ++ ζ, s)`. -/
+def Words.target (G : Words) (ehat : Nat → Nat → R) (θζ : List R) (η : R) : R :=
+  sumTo (fun ρ => mul (npow η ρ) (sumTo (fun s => mul (eqTab θζ s) (ehat ρ s)) (64 * G.W ρ))) G.M
+
+/-- The gather sum-check's summand `Ω[w] bits~(θ, w)` over the `m` word variables. -/
+def Words.terms (G : Words) (pts : Nat → List R) (θζ : List R) (η : R) : List (Term R) :=
+  [(one, [Factor.full (G.omega pts (θζ.drop 6) η), Factor.full (G.bitsAt (θζ.take 6))])]
+
+omit [DecidableEq R] in
+theorem cubeSum_single (A B : Nat → R) (m : Nat) :
+    cubeSum [(one, [Factor.full A, Factor.full B])] m = sumTo (fun w => mul (A w) (B w)) (2 ^ m) := by
+  unfold cubeSum
+  apply sumTo_congr
+  intro w _
+  show add (mul one (mul (A w) (mul (B w) one))) zero = _
+  rw [mul_one, one_mul, add_zero]
+
+omit [DecidableEq R] in
+theorem evalMle_single (A B : Nat → R) (rs : List R) :
+    evalMle [(one, [Factor.full A, Factor.full B])] rs = mul (mle A rs) (mle B rs) := by
+  show add (mul one (mul (mle A rs) (mul (mle B rs) one))) zero = _
+  rw [mul_one, one_mul, add_zero]
+
+omit [DecidableEq R] in
+/-- The gather's last claim is the committed segment's extension at `(θ, ρ_w)`. -/
+theorem mle_bitsAt (G : Words) (θ ρw : List R) (hθ : θ.length = 6) :
+    mle (G.bitsAt θ) ρw = mle G.segTab (θ ++ ρw) := by
+  rw [mle_append]
+  congr 1
+  funext hi
+  apply mle_congr
+  intro lo hlo
+  rw [hθ] at hlo ⊢
+  simp only [Words.segTab]
+  congr 2 <;> omega
+
+/-- The receiver's check of the gather's last round: the sent segment value `v` (step `tagF`)
+and its own `Ω~(ρ_w)`. -/
+def gatherFinal {C : Type} (G : Words) (pts : C → Nat → List R) (θζ : C → List R) (η : C → R)
+    (o : C × List R × R) (msg : List R) : Option (C × List R × R) :=
+  if o.2.1.length = G.m ∧
+      o.2.2 = mul (mle (G.omega (pts o.1) ((θζ o.1).drop 6) (η o.1)) o.2.1) (msg.getD 0 zero)
+  then some (o.1, o.2.1, msg.getD 0 zero) else none
+
+/-- The gather's context after `η`: `((x, θ ++ ζ), η)`. -/
+abbrev GCtx (X R : Type) := (X × List R) × R
+
+/-- The run points have `n` coordinates. -/
+def Words.okP {X : Type} (G : Words) (pts : X → Nat → List R) (ok : X → Bool) (x : X) : Bool :=
+  ok x && (List.range G.M).all (fun ρ => decide ((pts x ρ).length = G.n))
+
+def Words.okG {X : Type} (G : Words) (pts : X → Nat → List R) (ok : X → Bool) (c : GCtx X R) : Bool :=
+  G.okP pts ok c.1.1 && decide (c.1.2.length = 6 + G.sv)
+
+/-- What the gather ends in: the segment value is the committed segment's extension at
+`(θ, ρ_w)` (`mle_bitsAt`), the claim the polynomial commitment discharges. -/
+def Words.out {X : Type} (G : Words) (pts : X → Nat → List R) (ok : X → Bool)
+    (o : GCtx X R × List R × R) : Bool :=
+  G.okG pts ok o.1 && decide (o.2.1.length = G.m)
+    && decide (o.2.2 = mle (G.bitsAt (o.1.1.2.take 6)) o.2.1)
+
+/-- The gather (step 7): bit and slot point `θ ++ ζ`, run batching `η`, the quadratic sum-check
+over the words (round messages of step `tagR`), the segment value (step `tagF`). -/
+def gatherRed {X : Type} (G : Words) (pts : X → Nat → List R) (ehat : X → Nat → Nat → R)
+    (ok : X → Bool) (tagR tagF : Nat) : Red R X (GCtx X R × List R × R) :=
+  ((((vzeroRed (6 + G.sv) G.M (fun x => G.dTab (pts x) (ehat x)) (G.okP pts ok)).comp
+    (powRed G.M (fun o => (List.range G.M).map fun ρ => mle (G.dTab (pts o.1) (ehat o.1) ρ) o.2)
+      (fun o => G.okP pts ok o.1 && decide (o.2.length = 6 + G.sv)))).comp
+    (Red.step 0 (fun c (_ : List R) => some (c, G.target (ehat c.1.1) c.1.2 c.2))
+      (fun c => (G.okP pts ok c.1.1 && decide (c.1.2.length = 6 + G.sv))
+        && decide (UniPoly.eval ⟨(List.range G.M).map fun ρ =>
+          mle (G.dTab (pts c.1.1) (ehat c.1.1) ρ) c.1.2⟩ c.2 = zero)))).comp
+    (scRed tagR G.m (fun _ => 2) (fun c : GCtx X R => G.terms (pts c.1.1) c.1.2 c.2) (G.okG pts ok))).comp
+    (Red.step tagF (gatherFinal G (fun c : GCtx X R => pts c.1.1) (fun c => c.1.2) (fun c => c.2))
+      (scOut G.m (fun c : GCtx X R => G.terms (pts c.1.1) c.1.2 c.2) (G.okG pts ok)))
+
+/-- The gather's input claim: every sent per-bit evaluation is the run's bit table's extension
+at the run's point (stated as the defect tables vanishing, `Words.dTab`). -/
+def Words.gatherIn {X : Type} (G : Words) (pts : X → Nat → List R) (ehat : X → Nat → Nat → R)
+    (ok : X → Bool) (x : X) : Bool :=
+  G.okP pts ok x && (List.range G.M).all (fun ρ => allZero (G.dTab (pts x) (ehat x) ρ) (6 + G.sv))
+
+/-- **The gather.** A false per-bit evaluation of some run leaves a false segment claim except on
+at most `(6 + sv) + (M - 1) + 2 m` challenge values: the bit and slot point, the run batching,
+the quadratic sum-check over the `2^m` words. Hypothesis `hG`: the runs fit their slots and read
+words of the segment (true of a laid-out segment). -/
+theorem gatherRed_sound {X : Type} (G : Words) (hG : G.OK) (pts : X → Nat → List R)
+    (ehat : X → Nat → Nat → R) (ok : X → Bool) (tagR tagF : Nat) :
+    (gatherRed G pts ehat ok tagR tagF).Sound (G.gatherIn pts ehat ok) (G.out pts ok) := by
+  have v := vzeroRed_sound (R := R) (6 + G.sv) G.M (fun x => G.dTab (pts x) (ehat x)) (G.okP pts ok)
+  have pw := powRed_sound (R := R) G.M
+    (fun o : X × List R => (List.range G.M).map fun ρ => mle (G.dTab (pts o.1) (ehat o.1) ρ) o.2)
+    (fun o => G.okP pts ok o.1 && decide (o.2.length = 6 + G.sv)) (fun o => by simp)
+  have hmid : (fun o : X × List R => (G.okP pts ok o.1 && decide (o.2.length = 6 + G.sv))
+        && ((List.range G.M).map fun ρ => mle (G.dTab (pts o.1) (ehat o.1) ρ) o.2).all
+          (fun c => decide (c = zero)))
+      = fun o => G.okP pts ok o.1 && decide (o.2.length = 6 + G.sv)
+        && (List.range G.M).all (fun ρ => decide (mle (G.dTab (pts o.1) (ehat o.1) ρ) o.2 = zero)) := by
+    funext o
+    rw [List.all_map]
+    rfl
+  rw [hmid] at pw
+  have st := Red.step_sound (R := R) 0
+    (fun c (_ : List R) => some (c, G.target (ehat c.1.1) c.1.2 c.2))
+    (fun c : GCtx X R => (G.okP pts ok c.1.1 && decide (c.1.2.length = 6 + G.sv))
+        && decide (UniPoly.eval ⟨(List.range G.M).map fun ρ =>
+          mle (G.dTab (pts c.1.1) (ehat c.1.1) ρ) c.1.2⟩ c.2 = zero))
+    (scIn G.m (fun c : GCtx X R => G.terms (pts c.1.1) c.1.2 c.2) (G.okG pts ok))
+    (fun c _ b hb hout => by
+      cases hb
+      simp only [scIn, Words.okG, Words.okP, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+        List.mem_range] at hout
+      obtain ⟨⟨⟨hok, hpts⟩, hlen⟩, ht⟩ := hout
+      simp only [Words.okP, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
+      refine ⟨⟨⟨hok, hpts⟩, hlen⟩, ?_⟩
+      show UniPoly.evalCoeffs _ c.2 = zero
+      rw [evalCoeffs_range]
+      have hθ : (c.1.2.take 6).length = 6 := by simp [hlen]
+      have hcol : ∀ ρ, ρ < G.M → mle (G.dTab (pts c.1.1) (ehat c.1.1) ρ) c.1.2
+          = sub (sumTo (fun s => mul (eqTab c.1.2 s) (ehat c.1.1 ρ s)) (64 * G.W ρ))
+            (sumTo (fun s => mul (eqTab c.1.2 s) (mle (G.bitTab ρ s) (pts c.1.1 ρ))) (64 * G.W ρ)) := by
+        intro ρ hρ
+        rw [← sum_eq_mul_eq_mle, hlen, sumTo_stop _ (64 * G.W ρ) (fun s hs => by
+          simp only [Words.dTab, ite_eq_right (show ¬ s < 64 * G.W ρ by omega),
+            LawfulCommRing.mul_zero]) _ (by
+              have := hG.1 ρ hρ
+              rw [Nat.pow_add]
+              exact Nat.mul_le_mul (by decide) this), ← sumTo_sub']
+        apply sumTo_congr
+        intro s hs
+        simp only [Words.dTab, ite_eq_left hs, LawfulCommRing.mul_sub]
+      rw [sumTo_congr _ fun ρ hρ => by rw [hcol ρ hρ, LawfulCommRing.mul_sub], sumTo_sub']
+      have hid := gather_identity G hG (pts c.1.1) (c.1.2.take 6) (c.1.2.drop 6) c.2 hθ hpts
+      rw [List.take_append_drop] at hid
+      rw [hid, ← cubeSum_single]
+      unfold Words.target Words.terms at ht
+      rw [← ht]
+      exact LawfulCommRing.sub_self _)
+  have sc := scRed_sound (R := R) tagR G.m (fun _ => 2)
+    (fun c : GCtx X R => G.terms (pts c.1.1) c.1.2 c.2) (G.okG pts ok)
+    (fun c t ht f hf => by
+      simp only [Words.terms, List.mem_singleton] at ht
+      subst ht
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+      rcases hf with rfl | rfl <;> exact Factor.full_valid _)
+    (fun c t ht i => by
+      simp only [Words.terms, List.mem_singleton] at ht
+      subst ht
+      simp [termDeg, Factor.full])
+  have fin := Red.step_sound (R := R) tagF
+    (gatherFinal G (fun c : GCtx X R => pts c.1.1) (fun c => c.1.2) (fun c => c.2))
+    (scOut G.m (fun c : GCtx X R => G.terms (pts c.1.1) c.1.2 c.2) (G.okG pts ok)) (G.out pts ok)
+    (fun o msg b hb hout => by
+      simp only [gatherFinal] at hb
+      split at hb
+      · next hc =>
+        cases hb
+        simp only [Words.out, Bool.and_eq_true, decide_eq_true_eq] at hout
+        simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
+        refine ⟨⟨hout.1.1, hc.1⟩, ?_⟩
+        rw [hc.2, Words.terms, evalMle_single, hout.2]
+      · cases hb)
+  exact Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound v pw) st) sc) fin
+
+theorem gatherRed_degSum {X : Type} (G : Words) (pts : X → Nat → List R) (ehat : X → Nat → Nat → R)
+    (ok : X → Bool) (tagR tagF : Nat) :
+    degSum (gatherRed G pts ehat ok tagR tagF).deg 0 (gatherRed G pts ehat ok tagR tagF).N
+      = (6 + G.sv) + (G.M - 1) + 2 * G.m := by
+  simp only [gatherRed, Red.comp_degSum]
+  show degSum (fun _ => 1) 0 (6 + G.sv) + degSum (fun _ => G.M - 1) 0 1 + degSum _ 0 0
+    + degSum (fun _ => 2) 0 G.m + degSum _ 0 0 = _
+  rw [degSum_const _ 1 (6 + G.sv) 0 (fun _ _ => rfl), degSum_const _ (G.M - 1) 1 0 (fun _ _ => rfl),
+    degSum_const _ 2 G.m 0 (fun _ _ => rfl)]
+  simp only [degSum]
+  omega
+
+end Gather
 
 end Dsig.Spine.IntMulSound
