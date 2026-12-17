@@ -19,7 +19,7 @@ namespace PanZk.Passkey.WebAuthnSlab.Witness
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets
 open Dsig.Emit.RealCrypto (shaH0)
-open PanZk.Passkey.Sha256Slab PanZk.Passkey.Sha256Words PanZk.Passkey.WebAuthnSlab
+open PanZk.Passkey.Sha256Slab PanZk.Passkey.Sha256Words PanZk.Passkey.Sha256Chain PanZk.Passkey.WebAuthnSlab
 
 set_option autoImplicit false
 

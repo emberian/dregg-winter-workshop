@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import PanZk.Solana.Blake3
+import PanZk.Solana.BankSlab
 import PanZk.Passkey.Sha256
 import Dreggference.Finality.Bank
 
@@ -52,13 +53,11 @@ namespace Dreggference.Finality.SolanaChain
 open PanZk.Solana (Change pre post)
 open PanZk.Passkey (sha256 sha256Iter sha256Pad digestBytes)
 open SignedDifference (Lattice Delta)
+open PanZk.Solana.BankSlab (Raw serialize serialize_length le64 bankHash)
 
 set_option autoImplicit false
 
 abbrev Bytes := List UInt8
-
-/-- A lattice vector: 1024 coordinates in `Z/2^16`. -/
-abbrev Raw := Fin 1024 → Fin 65536
 
 /-- The Accounts Lattice Hash of one image (SIMD-0215). -/
 def L : Lattice := fun img i => PanZk.Solana.Blake3.lattice img i
@@ -79,19 +78,6 @@ theorem advance_int (r : Raw) (cs : List Change) :
   simp only [rawInt, advance]
   unfold SignedDifference.advance
   omega
-
-/-- The 2048 bytes Agave hashes: each coordinate as a little-endian `u16`. -/
-def serialize (r : Raw) : Bytes :=
-  List.ofFn fun j : Fin 2048 =>
-    let x := (r ⟨j.val / 2, by omega⟩).val
-    UInt8.ofNat (if j.val % 2 = 0 then x % 256 else x / 256)
-
-def le64 (x : UInt64) : Bytes := PanZk.Solana.leBytes 8 x.toNat
-
-/-- `delta.rs::authenticate`: SHA-256 of the inner hash and the lattice vector, where the inner
-hash is SHA-256 of the parent bank hash, the signature count and the last blockhash. -/
-def bankHash (parent : Bytes) (signatures : UInt64) (last : Bytes) (r : Raw) : Bytes :=
-  sha256 (sha256 (parent ++ le64 signatures ++ last) ++ serialize r)
 
 /-- A bank: its hash and its lattice vector. -/
 structure State where
@@ -146,9 +132,6 @@ theorem sha256_length (m : Bytes) : (sha256 m).length = 32 := by
   have h (n : Nat) : (PanZk.Passkey.beBytes 4 n).length = 4 := rfl
   simp only [h]
   decide
-
-theorem serialize_length (r : Raw) : (serialize r).length = 2048 := by
-  simp only [serialize, List.length_ofFn]
 
 theorem serialize_injective {r r' : Raw} (h : serialize r = serialize r') : r = r' := by
   unfold serialize at h

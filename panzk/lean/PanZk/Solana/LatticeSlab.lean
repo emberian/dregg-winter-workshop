@@ -473,4 +473,31 @@ theorem termRows_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 1024) (add : Bo
   rw [Int.natCast_emod]
   rfl
 
+/-! ## The emitted circuit -/
+
+/-- The accumulator's input coordinate `i` in `termCircuit`: after the term's own words. -/
+def accInLoc (len : Nat) (i : Fin 1024) : Nat := termWords len + i.val
+
+/-- One image of `len` bytes added to an accumulator. Public words: the 1024 input coordinates,
+then the 1024 output coordinates. -/
+def termCircuit (len : Nat) : SlabCircuit where
+  numWords := termWords len + 1024
+  pubIoWords := (List.finRange 1024).map (accInLoc len) ++ (List.range 1024).map (sumLoc len 0)
+  andRows := termRows len true (accInLoc len) 0
+
+/-- **What the emitted circuit says.** A satisfying trace of `termCircuit len` with public words
+`pubIo` has, at each output coordinate, the input coordinate plus the lattice hash coordinate of
+the image the trace holds, modulo `2^16`. -/
+theorem termCircuit_sound (len : Nat) (hl : 0 < len) (hl' : len ≤ 1024)
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (h : (termCircuit len).Sat pubIo w) :
+    ∀ i : Fin 1024, ((w (sumLoc len 0 i.val)).toNat % 65536 : Int) =
+      (((w (accInLoc len i)).toNat % 65536 : Int) +
+        ((lattice (imageOf w (imageBase 0) len) i).val : Int)) % 65536 := by
+  intro i
+  have rows : ∀ r ∈ termRows len true (accInLoc len) 0, r.Sat w :=
+    fun r hr => h.2.2.1 r (List.mem_append_right _ hr)
+  have := termRows_sound len hl hl' true (accInLoc len) 0 w rows i
+  simp only [↓reduceIte, Int.one_mul] at this
+  exact this
+
 end PanZk.Solana.LatticeSlab
