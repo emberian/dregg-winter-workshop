@@ -28,6 +28,13 @@ pub fn pool5_pda(program_id: &Address, pool_id: &[u8; 32]) -> (Address, u8) {
     Address::find_program_address(&[SEED_POOL5, pool_id], program_id)
 }
 
+/// The pool's ledger account `[drgpool5_ledger, pool_id]`, read-only. Every instruction that appends
+/// to the pool carries it as its last account, and the program admits the append with the room
+/// its outstanding retained exit tickets leave ([`crate::pool5_ledger`]).
+pub fn pool5_ledger_meta(program_id: &Address, pool_id: &[u8; 32]) -> AccountMeta {
+    AccountMeta::new_readonly(crate::pool5_ledger::pool5_ledger_pda(program_id, pool_id), false)
+}
+
 /// PDA of a per-asset `DRGPOOL5` vault (`DRGPVLT5`): `[SEED_POOL5_VAULT, pool_id, asset_mint]`.
 pub fn pool5_asset_vault_pda(
     program_id: &Address,
@@ -125,6 +132,7 @@ pub fn ix_deposit_pool5_note(
         accounts.push(AccountMeta::new(vault_tok, false));
         accounts.push(AccountMeta::new_readonly(*token_prog, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Instruction {
         program_id: *program_id,
         accounts,
@@ -169,6 +177,7 @@ pub fn ix_spend_pool5_private(
         accounts.push(AccountMeta::new(*recipient_tok, false));
         accounts.push(AccountMeta::new_readonly(*token_prog, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Instruction {
         program_id: *program_id,
         accounts,
@@ -265,6 +274,7 @@ pub fn ix_flash_settle_coreceipt_fill(
         accounts.push(AccountMeta::new(buy_vault_tok, false));
         accounts.push(AccountMeta::new_readonly(*buy_token_prog, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Some(Instruction {
         program_id: *program_id,
         accounts,
@@ -308,6 +318,7 @@ pub fn ix_cancel_or_reclaim_coreceipt(
         accounts.push(AccountMeta::new(*recipient_tok, false));
         accounts.push(AccountMeta::new_readonly(*token_prog, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Instruction {
         program_id: *program_id,
         accounts,
@@ -343,6 +354,7 @@ pub fn ix_settle_or_refund_pool5_payword(
     if let Some(tok) = recipient_tok {
         accounts.push(AccountMeta::new_readonly(*tok, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Instruction {
         program_id: *program_id,
         accounts,
@@ -402,6 +414,7 @@ pub fn ix_execute_pool5_joinsplit(
         accounts.push(AccountMeta::new(*s.relayer_tok, false));
         accounts.push(AccountMeta::new_readonly(*s.token_program, false));
     }
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Instruction {
         program_id: *program_id,
         accounts,
@@ -459,6 +472,8 @@ pub fn ix_execute_pool5_joinsplit_pair(
         }),
     );
     ix.data.extend_from_slice(&b.encode_bytes()[1..]);
+    // The pair's accounts go before the ledger account, which stays last.
+    let ledger = ix.accounts.pop()?;
     for nf in [&b.nf0, &b.nf1] {
         ix.accounts.push(AccountMeta::new(
             pool5_nullifier_pda(program_id, pool_id, nf).0,
@@ -470,6 +485,7 @@ pub fn ix_execute_pool5_joinsplit_pair(
         ix.accounts
             .push(AccountMeta::new(*s.recipient_toks[1], false));
     }
+    ix.accounts.push(ledger);
     Some(ix)
 }
 
@@ -510,6 +526,7 @@ pub fn ix_execute_pool5_rfq(
     }
     accounts.push(AccountMeta::new_readonly(*verifier, false));
     accounts.push(AccountMeta::new_readonly(system_program::ID, false));
+    accounts.push(pool5_ledger_meta(program_id, pool_id));
     Some(Instruction { program_id: *program_id, accounts, data })
 }
 

@@ -111,7 +111,7 @@ pub(super) fn settle(
     assert!(build([stages[0]; 2], expiry, legs).is_none());
     assert!(build(stages, expiry, &[*a; 2]).is_none());
     let ix = build(stages, expiry, legs).unwrap();
-    assert_eq!(ix.accounts.len(), 10);
+    assert_eq!(ix.accounts.len(), 11);
     assert_eq!(ix.data.len(), 9 + 2 * ExecutePool5JoinSplitArgs::BODY_LEN);
     let reject = |vm: &mut LiteSVM, ix: Instruction, code: DreggError, label: &str| {
         let before = snapshot(vm);
