@@ -15,6 +15,8 @@ pub mod bank;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod delta;
 #[cfg(not(target_arch = "wasm32"))]
+mod decision;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod deployment;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "bin/eth_replay/mod.rs"]
