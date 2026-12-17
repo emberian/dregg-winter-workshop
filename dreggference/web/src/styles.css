@@ -18,12 +18,6 @@
   #tab-wallet { color: inherit; font-weight: inherit; }
   #wallet-route:not(:empty)::before { content: "/"; margin-inline: 10px; color: var(--muted); font-weight: 400; }
   #passkey-help { margin-top: 5px; }
-  .wallet-chain {
-    display: flex; align-items: center; gap: 7px;
-    font-weight: 620; font-size: 13px; margin-top: 6px;
-  }
-  .wallet-chain .coin { width: 20px; height: 20px; flex: none; filter: drop-shadow(0 1px 1px #081f3540); }
-  .wallet-chain a { border-left: 1px solid var(--control-border); margin-left: 4px; padding-left: 11px; }
   .symbols { position: absolute; width: 0; height: 0; }
   .icon {
     display: block;
@@ -125,7 +119,7 @@
     container-type: inline-size;
   }
   .panel-heading { padding: 14px var(--inset); min-height: 54px; gap: 12px; }
-  :is(.ledger,.settings,#panel-wallet) .panel-heading {
+  :is(.settings,#panel-wallet) .panel-heading {
     background: linear-gradient(#ffffff22,transparent 50%,#06193308);
     border-radius: 10px 10px 0 0;
   }
@@ -157,12 +151,6 @@
   .token { display: block; width: 33px; height: 33px; flex: none; }
   .asset { flex-wrap: nowrap; gap: 11px; }
   .asset small { display: block; font-size: 12px; }
-  .ledger td { font-size: 13px; }
-  .ledger td:nth-child(2) { color: var(--muted); }
-  .ledger td:last-child:not([colspan]) { font: 13px var(--mono); }
-  .ledger td[colspan] { padding-block: 24px; text-align: center; color: var(--muted); }
-  .ledger .panel-row { font-size: 12px; }
-  .ledger td a[href^="#explorer"] { font-weight: 600; }
   :is(.network,.settings) a[target="_blank"][href]::after { content: " ↗"; }
 
   /* Connection state and proof controls */
@@ -327,9 +315,7 @@
     .holdings :is(th,td):nth-child(2) { display: none; }
   }
   @container (max-width: 440px) {
-    .ledger td:nth-child(2), .ledger th:nth-child(2) { display: none; }
     .transfers a { flex-direction: column; font-size: 12px; }
-    .ledger td:last-child:not([colspan]) { font-size: 11px; }
     .holdings td:last-child { font-size: 14px; }
   }
   @media (min-width: 796px) {
@@ -373,10 +359,8 @@
   }
   @media (max-width: 370px) {
     --inset: 12px;
-    .wallet-chain { gap: 5px; font-size: 12px; }
     .token { width: 26px; height: 26px; }
     .asset { gap: 6px; }
-    .ledger td:last-child:not([colspan]) { font-size: 10px; }
     .metrics dd { font-size: 12px; }
     .network .metrics { gap: 4px; padding-inline: 7px; }
     .metrics dt { font-size: 11px; }
