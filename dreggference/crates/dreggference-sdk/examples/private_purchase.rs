@@ -926,6 +926,14 @@ fn serve(
                     // decision for this tick before touching the payer.
                     drop(worker.take());
                     check_live(dir, bank, terms)?;
+                    if i == 1 {
+                        // Never send a replacement the payer seed if there
+                        // is no first decision to recover. The order owner
+                        // alone can close an idle lease after expiry.
+                        dreggference_node::paid_service::r1_group::require_publication(
+                            outbox, leaf, i,
+                        )?;
+                    }
                     let earned = dir.join("earned");
                     let authorized = outbox.join("authorized");
                     let prior = if i == 1 {

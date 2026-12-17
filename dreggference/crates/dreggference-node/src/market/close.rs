@@ -130,7 +130,11 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         nf,
     };
     match mode.as_str() {
-        "--timeout" => order.timeout(slot, market),
+        "--timeout" => {
+            let terminal = order.timeout(slot, market, super::shared_market)?;
+            std::io::stdout().lock().write_all(&terminal)?;
+            Ok(())
+        }
         "--collect" => order.collect(tick, due, market),
         "--balance" | "--retained-balance" => order.balance(
             tick,
@@ -247,6 +251,114 @@ fn check_renewal(
         return Err("renewal does not contain the live funding commitment".into());
     }
     Ok(())
+}
+
+/// A stopped, noncompact primary has a buyer-held opening and a separate
+/// 64-byte funding pin. Never take the PayWord seed or open the worker's wallet.
+/// Caller holds the private order and controller directory locks.
+pub(crate) fn refund_idle_r1(initial: &Path, root: &Path) -> Result<()> {
+    use dreggference_node::{
+        paid_service::r1_group,
+        slot_clock::{SlotClock, SLOT_MS},
+    };
+    use dreggference_sdk::service_watch::{ServiceWatch, WatchAction};
+    use std::time::Duration;
+
+    escrow::configure_buyer_from_env()?;
+    let buyer = initial.join("buyer");
+    let _lock = lock(&buyer)?;
+    let pin = read(&initial.join("pin"), 64)?;
+    let funded: Word = read(&buyer.join("claim.pin"), 32)?
+        .try_into()
+        .map_err(|_| "bad R1 pin")?;
+    if pin.len() != 64 || pin[..32] != funded {
+        return Err("missing independent R1 funding authority".into());
+    }
+    let nf: Word = pin[32..].try_into()?;
+    let market = LocalMarket::open(root)?;
+    let pool = market.snapshot(funded)?;
+    let (opening, terms) = codec::read_opening(&buyer, 5, 2, 500)?;
+    let amount = terms
+        .registered_amount()
+        .map_err(|_| "wrong R1 reservation")?;
+    let channel = terms.channel_note(QUOTE, amount, &opening.secret, opening.salt);
+    let index = u64::from(opening.index);
+    let leaf = channel.commitment();
+    if terms.payer_refund_owner_root != escrow::buyer_root()?
+        || pool.current_root() != opening.root
+        || pool.tree().len() != opening.first
+        || opening.scope != dreggference_wire::pool5::pool5_scope(&[1; 32], &[2; 32], &[3; 32])
+        || pool5_nullifier(
+            &terms.channel_key(&opening.secret),
+            &leaf,
+            index,
+            &opening.scope,
+        ) != nf
+    {
+        return Err("wrong R1 owner or funding".into());
+    }
+    // This local D12 pilot admits work at 450. Conservatively start the
+    // fixture clock there on every cold wait. Never advance from an EOF
+    // directly to expiry. A deployed host needs its own authoritative clock.
+    const ADMISSION: u64 = 450;
+    let clock = SlotClock::wall(ADMISSION);
+    let mut watch = ServiceWatch::new(
+        &pool,
+        opening.scope,
+        terms,
+        &channel,
+        index,
+        &opening.secret,
+        ADMISSION,
+    )?;
+    let live = market.pool().ok_or("empty R1 market")?;
+    let (terminal, market, opening) = if watch.plan(live, ADMISSION)? == WatchAction::Closed {
+        let refund = terms
+            .payer_refund_note(QUOTE, amount, opening.salt)
+            .commitment();
+        (refund_receipt(&market, nf, refund)?.1, market, opening)
+    } else {
+        drop(market);
+        eprintln!(
+            "R1 owner waiting for local expiry at slot {}",
+            terms.expiry_slot
+        );
+        while clock.now() < terms.expiry_slot {
+            std::thread::sleep(Duration::from_millis(SLOT_MS));
+        }
+        let market = LocalMarket::open(root)?;
+        // Absence of a voucher is insufficient: the idle decision must
+        // win against the original, possibly unacknowledged, first group.
+        r1_group::retire_unissued(&buyer, leaf, funded)?;
+        watch.confirm_idle()?;
+        let slot = clock.now();
+        let action = watch.submit(market.pool().ok_or("missing R1 head")?, slot)?;
+        if action != (WatchAction::Refund { amount }) && action != WatchAction::Closed {
+            return Err("R1 refund not due".into());
+        }
+        let order = Order {
+            dir: &buyer,
+            pool: pool.clone(),
+            opening,
+            terms,
+            nf,
+        };
+        let terminal = order.timeout(slot, Some(market), || Ok(Some(LocalMarket::open(root)?)))?;
+        let market = LocalMarket::open(root)?;
+        let (opening, restored) = codec::read_opening(&buyer, 5, 2, 500)?;
+        if restored != terms || opening.root != pool.current_root() {
+            return Err("R1 opening changed during settlement".into());
+        }
+        (terminal, market, opening)
+    };
+    Order {
+        dir: &buyer,
+        pool,
+        opening,
+        terms,
+        nf,
+    }
+    .balance(0, 0, amount, Some(market), terminal, true, false)
 }
 
 struct Order<'a> {
@@ -393,7 +505,12 @@ fn timeout_claim(
 }
 
 impl Order<'_> {
-    fn timeout(self, slot: u64, mut market: Option<LocalMarket>) -> Result<()> {
+    fn timeout(
+        self,
+        slot: u64,
+        mut market: Option<LocalMarket>,
+        reopen: impl Fn() -> Result<Option<LocalMarket>>,
+    ) -> Result<Word> {
         let Self {
             dir,
             pool,
@@ -464,7 +581,7 @@ impl Order<'_> {
             .map_err(|e| format!("timeout refused: {e:?}"))?;
             let record = host.export_ledger()?;
             if let Some(old) = expected {
-                let mut current = super::shared_market()?.ok_or("shared market unavailable")?;
+                let mut current = reopen()?.ok_or("shared market unavailable")?;
                 if current.pin() != Some(old) {
                     if !current.contains(old)? {
                         return Err("market lost the retained timeout predecessor".into());
@@ -491,8 +608,7 @@ impl Order<'_> {
         if read(&dir.join("refunded.bin"), MAX_LEDGER_BYTES)? != bytes {
             return Err("conflicting timeout ledger".into());
         }
-        std::io::stdout().lock().write_all(&terminal)?;
-        Ok(())
+        Ok(terminal)
     }
 
     fn collect(self, tick: u32, due: u64, market: Option<LocalMarket>) -> Result<()> {

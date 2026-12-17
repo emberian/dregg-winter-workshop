@@ -528,6 +528,40 @@ impl Order {
 pub(super) enum Outcome {
     AwaitingPayout,
     Delivered,
+    Refunded,
+}
+
+// Hold the order lock on entry. A surviving controller owns the initial
+// directory lock; never race its dispatch or its voucher pipeline.
+fn refund_if_idle(root: &Path) -> Result<bool> {
+    let initial = root.join("initial");
+    let buyer = initial.join("buyer");
+    if !buyer.join("r1-mandate-1").try_exists()?
+        || root.join("replacement").try_exists()?
+        || root.join("complete.json").try_exists()?
+        || exact::<1>(&root.join("settlement.mode"))? != [0]
+    {
+        return Ok(false);
+    }
+    private(&initial)?;
+    private(&buyer)?;
+    let controller = File::open(&initial)?;
+    controller
+        .try_lock()
+        .map_err(|_| "funding controller is still active")?;
+    for path in [
+        "state",
+        "settled.pin",
+        "buyer/authorized",
+        "buyer/result.bin",
+        "worker/earned",
+    ] {
+        if initial.join(path).try_exists()? {
+            return Ok(false);
+        }
+    }
+    crate::market::refund_idle_r1(&initial, &root.join("market"))?;
+    Ok(true)
 }
 
 pub(super) fn run(args: &[String]) -> Result<Outcome> {
@@ -554,6 +588,17 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
         match env::var("DREGG_AUCTION_TIER").as_deref() {
             Ok("Everyday80") | Err(env::VarError::NotPresent) => (),
             _ => return Err("compact encrypted orders require Everyday80".into()),
+        }
+    }
+    // A cold owner can reopen a stopped order with only its private
+    // directory, wallet and ordered ledger. No worker or model required.
+    if !compact && input.is_none() && root.join("initial").try_exists()? {
+        private(&root)?;
+        let lock = File::open(&root)?;
+        lock.try_lock()
+            .map_err(|_| "another process owns this order")?;
+        if refund_if_idle(&root)? {
+            return Ok(Outcome::Refunded);
         }
     }
     let mut order = Order {
@@ -642,5 +687,11 @@ pub(super) fn run(args: &[String]) -> Result<Outcome> {
     if fresh && !mode.try_exists()? {
         retain(&order.root, "settlement.mode", &[u8::from(compact)])?;
     }
-    order.complete()
+    match order.complete() {
+        Err(error) if !compact && refund_if_idle(&order.root)? => {
+            eprintln!("encrypted service stopped ({error}); owner recovered the reservation");
+            Ok(Outcome::Refunded)
+        }
+        result => result,
+    }
 }
