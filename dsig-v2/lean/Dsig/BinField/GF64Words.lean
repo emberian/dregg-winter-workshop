@@ -12,7 +12,9 @@ field elements are the words below `2^64`, the Rust `u64`, with bit `i` the coef
 * `gmul` (shift-and-add with interleaved reduction) is carried by `toKN` to the product of
   `K m64` (`toKN_gmul`), by Horner's rule.
 * `rmul a b = gmul a b` below `2^64` (`rmul_eq_gmul`): both are `xor`-bilinear and they agree
-  on the `64 × 64` pairs of basis monomials, checked by kernel evaluation (`basisOK_eq`).
+  on the `64 × 64` pairs of basis monomials: on `2^i, 2^j` the first is `reduce128 (2^(i+j))`
+  (`clmul_two_pow`) and the second `mulX` iterated `i + j` times from `1` (`gmul_two_pow`,
+  `mulXIter_one`), so kernel evaluation checks only the 127 monomials `X^k` (`powOK_eq`).
 
 `Dsig.BinField.GF2_64` builds the field on these facts.
 -/
@@ -334,17 +336,82 @@ theorem lin_ext (f g : Nat → Nat)
       · rw [zero_of f hf, zero_of g hg]
   exact key 64 (Nat.le_refl _)
 
-/-- The Rust product and the shift-and-add product on all pairs of basis monomials. -/
-def basisOK : Bool :=
-  (List.range 64).all fun i => (List.range 64).all fun j => rmul (2 ^ i) (2 ^ j) == gmul (2 ^ i) (2 ^ j)
+def mulXIter : Nat → Nat → Nat
+  | 0, r => r
+  | n + 1, r => mulXIter n (mulX r)
 
-theorem basisOK_eq : basisOK = true := by decide +kernel
+theorem mulXIter_succ' : ∀ n r, mulXIter (n + 1) r = mulX (mulXIter n r)
+  | 0, _ => rfl
+  | n + 1, r => by rw [mulXIter, mulXIter_succ' n (mulX r), mulXIter]
+
+theorem mulXIter_add (m : Nat) : ∀ n r, mulXIter (m + n) r = mulXIter m (mulXIter n r)
+  | 0, _ => rfl
+  | n + 1, r => by rw [← Nat.add_assoc, mulXIter, mulXIter_add m n (mulX r), mulXIter]
+
+theorem mulX_zero : mulX 0 = 0 := by decide
+
+theorem mulX_two_pow {k : Nat} (hk : k < 63) : mulX (2 ^ k) = 2 ^ (k + 1) := by
+  have hb : (2 ^ k).testBit 63 = false := by
+    rw [Nat.testBit_two_pow]; exact decide_eq_false (by omega)
+  rw [mulX, hb, ite_eq_right (by simp), Nat.xor_zero, shl64, mask64, Nat.and_two_pow_sub_one_eq_mod,
+    Nat.shiftLeft_eq, ← Nat.pow_succ, Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by decide) (by omega))]
+
+theorem mulXIter_one : ∀ j, j < 64 → mulXIter j 1 = 2 ^ j
+  | 0, _ => rfl
+  | j + 1, h => by rw [mulXIter_succ', mulXIter_one j (by omega), mulX_two_pow (by omega)]
+
+theorem hmul_two_pow_low (b i : Nat) : ∀ n r, n ≤ i → hmul b n (2 ^ i) r = mulXIter n r
+  | 0, _, _ => rfl
+  | n + 1, r, h => by
+    have hb : (2 ^ i).testBit n = false := by
+      rw [Nat.testBit_two_pow]; exact decide_eq_false (by omega)
+    rw [hmul, hb, ite_eq_right (by simp), Nat.xor_zero, hmul_two_pow_low b i n _ (by omega), mulXIter]
+
+theorem hmul_two_pow_high (b i : Nat) : ∀ n, i < n → hmul b n (2 ^ i) 0 = mulXIter i b
+  | 0, h => absurd h (Nat.not_lt_zero _)
+  | n + 1, h => by
+    rw [hmul, mulX_zero, Nat.zero_xor]
+    by_cases hn : n = i
+    · subst hn
+      rw [Nat.testBit_two_pow_self, ite_eq_left rfl]
+      exact hmul_two_pow_low b n n b (Nat.le_refl _)
+    · have hb : (2 ^ i).testBit n = false := by
+        rw [Nat.testBit_two_pow]; exact decide_eq_false (fun h' => hn h'.symm)
+      rw [hb, ite_eq_right (by simp)]
+      exact hmul_two_pow_high b i n (by omega)
+
+theorem gmul_two_pow {i : Nat} (hi : i < 64) (b : Nat) : gmul (2 ^ i) b = mulXIter i b :=
+  hmul_two_pow_high b i 64 hi
+
+theorem clmulLoop_two_pow (a j : Nat) : ∀ n i acc, clmulLoop a (2 ^ j) n i acc =
+    acc ^^^ (if i ≤ j ∧ j < i + n then a <<< j else 0)
+  | 0, i, acc => by rw [ite_eq_right (by omega), Nat.xor_zero]; rfl
+  | n + 1, i, acc => by
+    rw [clmulLoop, clmulLoop_two_pow a j n (i + 1)]
+    have hb : ((2 ^ j >>> i) &&& 1 = 1) ↔ i = j := by
+      rw [bit_cond, Nat.testBit_two_pow, decide_eq_true_eq]; exact eq_comm
+    by_cases hij : i = j
+    · subst hij
+      rw [ite_eq_left (hb.mpr rfl), ite_eq_right (by omega), ite_eq_left (by omega), Nat.xor_zero]
+    · rw [ite_eq_right (fun h => hij (hb.mp h)), Nat.xor_zero]
+      by_cases hc : i + 1 ≤ j ∧ j < i + 1 + n
+      · rw [ite_eq_left hc, ite_eq_left (by omega)]
+      · rw [ite_eq_right hc, ite_eq_right (by omega)]
+
+theorem clmul_two_pow (a : Nat) {j : Nat} (hj : j < 64) : clmul a (2 ^ j) = a <<< j := by
+  rw [clmul, clmulLoop_two_pow, ite_eq_left (by omega), Nat.zero_xor]
+
+/-- `reduce128` on each monomial `X^k`, `k < 127`, against `mulX` iterated `k` times from `1`. -/
+def powOK : Bool := (List.range 127).all fun k => reduce128 (2 ^ k) == mulXIter k 1
+
+theorem powOK_eq : powOK = true := by decide +kernel
 
 theorem basis_agree {i j : Nat} (hi : i < 64) (hj : j < 64) :
     rmul (2 ^ i) (2 ^ j) = gmul (2 ^ i) (2 ^ j) := by
-  have h := basisOK_eq
-  simp only [basisOK, List.all_eq_true, List.mem_range, beq_iff_eq] at h
-  exact h i hi j hj
+  have h := powOK_eq
+  simp only [powOK, List.all_eq_true, List.mem_range, beq_iff_eq] at h
+  rw [rmul, clmul_two_pow _ hj, Nat.shiftLeft_eq, ← Nat.pow_add, h _ (by omega), gmul_two_pow hi,
+    ← mulXIter_one j hj, ← mulXIter_add]
 
 /-- `reduce128 (clmul a b)` is the product of `GF(2)[X] / (X^64 + X^4 + X^3 + X + 1)`. -/
 theorem rmul_eq_gmul {a b : Nat} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) : rmul a b = gmul a b := by
