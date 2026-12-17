@@ -16,7 +16,7 @@ use dreggference_wire::{
     pool5_discovery::{v3_envelope, TREE_POOL5_L1, V3_FRAME_LEN},
     receipt::sha256,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 type Word = [u8; 32];
 const MAGIC: &[u8; 8] = b"DRGPLD01";
@@ -111,13 +111,90 @@ impl<'a> Reader<'a> {
         }
         Ok(())
     }
-    fn set(&mut self, max: usize) -> Result<HashSet<Word>, String> {
-        let mut set = HashSet::new();
-        self.ordered(max, |_, k| {
-            set.insert(k);
+    fn words(&mut self, max: usize) -> Result<&'a [Word], String> {
+        let count = self.count(max)?;
+        Ok(self.take(count * 32)?.as_chunks::<32>().0)
+    }
+
+    fn markers(&mut self, max: usize) -> Result<&'a [Word], String> {
+        let rows = self.words(max)?;
+        if rows.first() == Some(&[0; 32]) || !rows.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err("noncanonical ledger markers".into());
+        }
+        Ok(rows)
+    }
+}
+
+// Keep the large fields borrowed while checking the exact pinned snapshot.
+// History probes and full reconstruction share the complete V1 framing.
+struct PinnedLedger<'a> {
+    domain: ChainDomain,
+    root: Word,
+    history: Word,
+    commitments: &'a [Word],
+    spent: &'a [Word],
+    locks: &'a [Word],
+    balances: BTreeMap<Word, u64>,
+    refunds: BTreeMap<Word, Option<(u32, usize)>>,
+    memos: Vec<&'a [u8]>,
+}
+
+impl<'a> PinnedLedger<'a> {
+    fn parse(bytes: &'a [u8], expected: Word) -> Result<Self, String> {
+        if bytes.len() > MAX_LEDGER_BYTES || pin(bytes) != expected {
+            return Err("oversized ledger or wrong ledger pin".into());
+        }
+        let mut r = Reader(bytes);
+        if r.take(8)? != MAGIC {
+            return Err("unknown ledger version".into());
+        }
+        let domain = ChainDomain::Solana {
+            cluster_genesis: r.fixed()?,
+            program_id: r.fixed()?,
+            pool_id: r.fixed()?,
+        };
+        let root = r.fixed()?;
+        let history = r.fixed()?;
+        let commitments = r.words(LEAVES)?;
+        let count = commitments.len();
+        let spent = r.markers(MARKERS)?;
+        let locks = r.markers(count / 2)?;
+        let mut balances = BTreeMap::new();
+        r.ordered(ASSETS, |r, k| {
+            balances.insert(k, u64::from_le_bytes(r.fixed()?));
             Ok(())
         })?;
-        Ok(set)
+        let mut refunds = BTreeMap::new();
+        r.ordered(MEMOS.min(count), |r, k| {
+            let leaf = u32::from_le_bytes(r.fixed()?);
+            let memo = u32::from_le_bytes(r.fixed()?);
+            let position = match (leaf, memo) {
+                (u32::MAX, u32::MAX) => None,
+                (u32::MAX, _) | (_, u32::MAX) => return Err("partial refund position".into()),
+                _ => Some((leaf, memo as usize)),
+            };
+            refunds.insert(k, position);
+            Ok(())
+        })?;
+        let mut memos = Vec::new();
+        for _ in 0..r.count(MEMOS.min(count))? {
+            let len = r.count(V3_FRAME_LEN)?;
+            memos.push(r.take(len)?);
+        }
+        if !r.0.is_empty() {
+            return Err("trailing ledger data".into());
+        }
+        Ok(Self {
+            domain,
+            root,
+            history,
+            commitments,
+            spent,
+            locks,
+            balances,
+            refunds,
+            memos,
+        })
     }
 }
 
@@ -148,25 +225,38 @@ impl ChainShieldedPool {
             || self.vault_balances.len() > ASSETS
             || self.spent_nullifiers.len() > MARKERS
             || self.consumed_auction_locks.len() > leaves / 2
-            || self.payword_refunds.len() > memos.len()
             || self.spent_nullifiers.contains(&[0; 32])
             || self.consumed_auction_locks.contains(&[0; 32])
         {
             return Err("unsupported local ledger state or size".into());
         }
 
+        Self::check_deliveries(leaves, memos, &self.payword_refunds, |nf| {
+            self.is_nullifier_spent(nf)
+        })
+    }
+
+    fn check_deliveries(
+        leaves: usize,
+        memos: &[impl AsRef<[u8]>],
+        refunds: &BTreeMap<Word, Option<(u32, usize)>>,
+        is_spent: impl Fn(&Word) -> bool,
+    ) -> Result<(), String> {
+        if refunds.len() > memos.len() {
+            return Err("too many refund records".into());
+        }
         // A raw publication can contain arbitrary bytes. Limit V1 to the
         // canonical buckets used here. A correctly framed but unreadable
         // ciphertext is still a ledger record and must survive recovery.
         let mut i = 0;
         while i < memos.len() {
-            let m = &memos[i];
+            let m = memos[i].as_ref();
             if m.len() == SINGLE && NoteDiscoveryEnvelope::decode(m).is_ok() {
                 i += 1;
             } else if v3_envelope(m, TREE_POOL5_L1, 0).is_some()
                 && memos
                     .get(i + 1)
-                    .and_then(|m| v3_envelope(m, TREE_POOL5_L1, 1))
+                    .and_then(|m| v3_envelope(m.as_ref(), TREE_POOL5_L1, 1))
                     .is_some()
             {
                 i += 2;
@@ -176,12 +266,12 @@ impl ChainShieldedPool {
         }
         let mut refund_leaves = HashSet::new();
         let mut refund_memos = HashSet::new();
-        for (nf, position) in &self.payword_refunds {
-            if !self.spent_nullifiers.contains(nf) {
+        for (nf, position) in refunds {
+            if !is_spent(nf) {
                 return Err("PayWord record without spend".into());
             }
             if let Some((leaf, memo)) = *position {
-                let raw = memos.get(memo).ok_or("missing refund delivery")?;
+                let raw = memos.get(memo).ok_or("missing refund delivery")?.as_ref();
                 if leaf as usize >= leaves
                     || !refund_leaves.insert(leaf)
                     || !refund_memos.insert(memo)
@@ -245,58 +335,48 @@ impl ChainShieldedPool {
         Ok((out, digest))
     }
 
+    /// Private lookup for a midpoint already accepted by LocalMarket.
+    /// Its pin authenticates the entire file. The current, fully reopened
+    /// head supplies the validated commitment prefix. No intermediate tree
+    /// or ring state is needed to locate a spend. A caller needing a pool
+    /// must still reopen the selected snapshot in full.
+    pub(super) fn committed_spend(
+        &self,
+        bytes: &[u8],
+        expected: Word,
+        nf: Word,
+    ) -> Result<bool, String> {
+        let view = PinnedLedger::parse(bytes, expected)?;
+        if nf == [0; 32]
+            || view.domain != self.chain
+            || !self.leaf_commitments.starts_with(view.commitments)
+            || !view.spent.iter().all(|key| self.is_nullifier_spent(key))
+        {
+            return Err("invalid spend query or inconsistent history".into());
+        }
+        let contains = |key: &Word| view.spent.binary_search(key).is_ok();
+        Self::check_deliveries(view.commitments.len(), &view.memos, &view.refunds, contains)?;
+        Ok(contains(&nf))
+    }
+
     /// Check the independently retained pin before allocating the tree.
     /// The pin must be the latest accepted one for this deployment.
     pub fn reopen_ledger(bytes: &[u8], expected: [u8; 32]) -> Result<Self, String> {
-        if bytes.len() > MAX_LEDGER_BYTES || pin(bytes) != expected {
-            return Err("oversized ledger or wrong ledger pin".into());
-        }
-        let mut r = Reader(bytes);
-        if r.take(8)? != MAGIC {
-            return Err("unknown ledger version".into());
-        }
-        let domain = ChainDomain::Solana {
-            cluster_genesis: r.fixed()?,
-            program_id: r.fixed()?,
-            pool_id: r.fixed()?,
-        };
-        let root: Word = r.fixed()?;
-        let history: Word = r.fixed()?;
-        let mut pool = Self::new(domain, POOL5_QUAD_DEPTH).map_err(|_| "invalid pool depth")?;
-        let count = r.count(LEAVES)?;
-        let commitments = r.take(count * 32)?;
-        pool.spent_nullifiers = r.set(MARKERS)?;
-        pool.consumed_auction_locks = r.set(count / 2)?;
-        r.ordered(ASSETS, |r, k| {
-            pool.vault_balances
-                .insert(k, u64::from_le_bytes(r.fixed()?));
-            Ok(())
-        })?;
-        r.ordered(MEMOS.min(count), |r, k| {
-            let leaf = u32::from_le_bytes(r.fixed()?);
-            let memo = u32::from_le_bytes(r.fixed()?);
-            let position = match (leaf, memo) {
-                (u32::MAX, u32::MAX) => None,
-                (u32::MAX, _) | (_, u32::MAX) => return Err("partial refund position".into()),
-                _ => Some((leaf, memo as usize)),
-            };
-            pool.payword_refunds.insert(k, position);
-            Ok(())
-        })?;
-        for _ in 0..r.count(MEMOS.min(count))? {
-            let len = r.count(V3_FRAME_LEN)?;
-            pool.published_memos.push(r.take(len)?.to_vec());
-        }
-        if !r.0.is_empty() {
-            return Err("trailing ledger data".into());
-        }
-        for chunk in commitments.chunks_exact(32) {
-            let cm: Word = chunk.try_into().map_err(|_| "truncated leaf")?;
+        let view = PinnedLedger::parse(bytes, expected)?;
+        let mut pool =
+            Self::new(view.domain, POOL5_QUAD_DEPTH).map_err(|_| "invalid pool depth")?;
+        pool.spent_nullifiers.extend(view.spent.iter().copied());
+        pool.consumed_auction_locks
+            .extend(view.locks.iter().copied());
+        pool.vault_balances = view.balances;
+        pool.payword_refunds = view.refunds;
+        pool.published_memos = view.memos.into_iter().map(<[u8]>::to_vec).collect();
+        for &cm in view.commitments {
             let (_, tip) = pool.tree.insert(cm).ok_or("invalid ledger leaf")?;
             pool.leaf_commitments.push(cm);
             pool.record_root(pool.tree.len(), tip);
         }
-        if root != pool.current_root() || history != rings(&pool) {
+        if view.root != pool.current_root() || view.history != rings(&pool) {
             return Err("inconsistent pool root history".into());
         }
         pool.check_checkpoint()?;
@@ -519,7 +599,13 @@ mod tests {
         assert_eq!(reopened.consumed_auction_locks, p.consumed_auction_locks);
         assert_eq!(reopened.payword_refunds, p.payword_refunds);
         assert_eq!(reopened.export_ledger().unwrap(), (bytes.clone(), expected));
-        let malformed = |b: &[u8]| assert!(ChainShieldedPool::reopen_ledger(b, pin(b)).is_err());
+        assert!(p.committed_spend(&bytes, expected, [10; 32]).unwrap());
+        assert!(!p.committed_spend(&bytes, expected, [12; 32]).unwrap());
+        assert!(p.committed_spend(&bytes, expected, [0; 32]).is_err());
+        let malformed = |b: &[u8]| {
+            assert!(ChainShieldedPool::reopen_ledger(b, pin(b)).is_err());
+            assert!(p.committed_spend(b, pin(b), [10; 32]).is_err());
+        };
         for end in [0, 7, 32, 168, bytes.len() - 1] {
             malformed(&bytes[..end]);
         }
@@ -546,10 +632,13 @@ mod tests {
                 malformed(&bad);
             }
         }
+        // Full reopen additionally reconstructs the actual root and ring
+        // history. Midpoints always require the *original* accepted pin.
         for offset in [0, 104, 136, 172] {
             let mut bad = bytes.clone();
             bad[offset] ^= 1;
-            malformed(&bad);
+            assert!(p.committed_spend(&bad, expected, [10; 32]).is_err());
+            assert!(ChainShieldedPool::reopen_ledger(&bad, pin(&bad)).is_err());
         }
         p.published_memos[0] = vec![1; 32];
         assert!(p.export_ledger().is_err());
