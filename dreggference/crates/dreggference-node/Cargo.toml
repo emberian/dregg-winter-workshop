@@ -21,6 +21,10 @@ path = "src/bin/dreggfi-devnetd.rs"
 name = "market-node"
 path = "src/bin/market-node.rs"
 
+[[bin]]
+name = "fi-stack"
+path = "src/bin/fi-stack.rs"
+
 [dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
