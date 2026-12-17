@@ -35,9 +35,8 @@ cooperative's authorized maintenance queue. The first n−k−1 decisions
 are visible. All remaining decisions yield identical bills. At seven
 slots the invoices hide every decision even for biased votes.
 
-[Run the finite oracle](collective.py) with `python3 collective.py`.
-It checks all possible bills for two through six issues, then compares
-the proposed dispatch against that bound. Let the providers distinguish
+A finite oracle checked all possible bills for two through six issues,
+then compared the proposed dispatch against that bound. Let the providers distinguish
 the press block during retrieval and the protection vanishes.
 
 ## What to build

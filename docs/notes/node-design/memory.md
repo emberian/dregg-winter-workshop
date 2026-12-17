@@ -36,10 +36,9 @@ changed positions can remain visible.
 
 ## Test the design
 
-Run `python3 -B docs/notes/node-design/memory.py` from the root. This
-[probe](memory.py) uses the actual ledger and receipt verifier with random
-audiences and assumed answers. It computes its own checkpoint pin and
-cross-checks the root against a reference tree. It assumes finality.
+A probe used the workshop ledger and receipt verifier with random
+audiences and assumed answers. It computed its own checkpoint pin and
+cross-checked the root against a reference tree. It assumed finality.
 Readers retain their leaf, opening at count eight and old root.
 
 On persvati, filling positions 1 and 15 in either order at count 16 then

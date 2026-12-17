@@ -44,25 +44,22 @@ much. Budget for contingency and disclosure before accepting votes.
 
 ## Try the experiments first
 
-On persvati, with Cargo, Lean 4.37.0-rc2, Python 3.10+ and the workshop checkout, give the
-[questions](predict.md) to participants separately before showing results.
+Give the [questions](predict.md) to participants separately before showing
+results. All six ran on persvati with local fixtures. The native absence
+rehearsal is a cargo test:
 
 ```sh
-swarm-build taskset -c 4,5 python3 -B docs/notes/node-design/predict.py
-swarm-build taskset -c 4,5 docs/notes/node-design/check
+swarm-build cargo test --locked -j2 -p dreggference-lease --test absence -- --nocapture
 ```
-
-All six ran on persvati with local fixtures. To run only the native
-absence rehearsal use `docs/notes/node-design/check --absence`.
 
 | Probe | What changed the answer |
 | --- | --- |
 | [Absence](../../../dreggference/crates/dreggference-lease/tests/absence.rs) | Rehearse the [native ETH functions](../../../dreggference/crates/dreggference-lease/src/program/generated.rs) offline. Before selection the worker needs a signer. After export the relay can follow an existing selection. Lose the independent hash and it stalls even with a receipt. An unanswered RPC never counts as an absent transaction. |
-| [Decision](decision.py) | Race release, withdrawal and replacement, then east against west in the [publication store](../../../panzk/research/public_agent/publication.py). Eight serial schedules and two concurrent races produced one winner per scope. Repeat the draft bytes at a new revision. Old decisions fail and the original winner remains readable. Independent stores accepted both routes. |
-| [Archive](memory.py) | A common 128-byte patch plus a 105-byte checkpoint renewed seven openings in either fill order. Omission and corruption produced the predicted reader failures. Earlier caching shifts 64 bytes off the return path. |
-| [Invoices](collective.py) | Exhaustive two through six issue model. Labelling each real block defeats all invoice cover. |
-| [Debugger](futures.py) | Two previews change success from half to certainty. Bind the first request at the issuer and lose its reply. Four histories recover the chosen answer and exclude its sibling. |
-| [Prediction](predict.py) | One calendar clear makes both late retries conflict. The archive identifies the winner. Neither history determines the independent lease's spent ticks. |
+| Decision | Race release, withdrawal and replacement, then east against west in the [publication store](../../../panzk/research/public_agent/publication.py). Eight serial schedules and two concurrent races produced one winner per scope. Repeat the draft bytes at a new revision. Old decisions fail and the original winner remains readable. Independent stores accepted both routes. |
+| Archive | A common 128-byte patch plus a 105-byte checkpoint renewed seven openings in either fill order. Omission and corruption produced the predicted reader failures. Earlier caching shifts 64 bytes off the return path. |
+| Invoices | Exhaustive two through six issue model. Labelling each real block defeats all invoice cover. |
+| Debugger | Two previews change success from half to certainty. Bind the first request at the issuer and lose its reply. Four histories recover the chosen answer and exclude its sibling. |
+| Prediction | One calendar clear makes both late retries conflict. The archive identifies the winner. Neither history determines the independent lease's spent ticks. |
 
 Absence uses hand-labelled requirements and hypothetical replies for one
 lease. It cannot inspect actual eligibility. Decision assumes prior approval,

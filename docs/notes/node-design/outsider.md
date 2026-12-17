@@ -32,7 +32,7 @@ Start with one trusted custodian holding encrypted drafts and controlling key re
 
 ## Give this to a stranger
 
-The [local decision experiment](decision.py) exercised all six orders of
+A local decision experiment exercised all six orders of
 release, withdrawal and replacement plus a concurrent race. A dispatcher
 consulted the original decision after the draft had reopened at the same
 digest. Only release triggered the library inbox. Sending its opaque

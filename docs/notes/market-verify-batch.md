@@ -4,7 +4,7 @@ For this local fixture, keep a two-worker verifier for an isolated request. When
 
 ## What ran
 
-The [probe](market-verify-batch.rs) runs the actual [client and worker](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter.rs) and [Lair policy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs). The inputs use the four-layer synthetic PTQ1_0 model and eight independent first-token jobs. Prompts have 1, 7, 3 and 5 tokens, twice. Each job has its own controller, arbitrary local fixture credentials, challenge, funded-note commitment in a local sparse tree, private histories and PayWord chain. The worker constructs its own generation against a separately loaded copy of the weights. The verifier uses the original model configuration with eight-position chunks, ten-bit activations and Q16 temperature 65,536. Payment follows whole-pass replay and a confirmed local callback. No transfer to a successor was allowed.
+A standalone probe ran the actual [client and worker](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter.rs) and [Lair policy](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs). The inputs use the four-layer synthetic PTQ1_0 model and eight independent first-token jobs. Prompts have 1, 7, 3 and 5 tokens, twice. Each job has its own controller, arbitrary local fixture credentials, challenge, funded-note commitment in a local sparse tree, private histories and PayWord chain. The worker constructs its own generation against a separately loaded copy of the weights. The verifier uses the original model configuration with eight-position chunks, ten-bit activations and Q16 temperature 65,536. Payment follows whole-pass replay and a confirmed local callback. No transfer to a successor was allowed.
 
 Eight responses passed **136 projection checks**, reached identical token and state at both ends and earned 8 × 2 = 16 quote units of cumulative claims. A changed response digest failed acknowledgement. Exact redelivery gave no second payment. Presenting a different job's response to a fresh replay verifier failed. The sparse tree is a local input fixture. No auction funding proof, bank admission, network, public settlement or monetary withdrawal is measured. The checks use real proof generation and replay on test weights. They do not establish timing for registered 2B service.
 
@@ -49,17 +49,4 @@ Pairing trades the first buyer's modeled latency for throughput with one inner w
 
 The revised producer prints eight ordered SHA-256 digests of the complete replay records, including the challenge, offer, prompt, selected token and resulting chain. The reader needs those external digests before decoding any reply. Save the producer log independently if the files cross a trust boundary. The pins establish byte identity relative to a trusted producer log. They carry no evidence of host settlement and cannot detect joint replacement of that log and the files.
 
-The probe accepts `--check-inputs` with the same ordered digests to check files without replaying the benchmark. On copies of the original fixture, separately computed hashes passed, a 50-byte first file was refused, an altered last byte of the second file was refused and a missing digest list was refused. This checks the revised parser. It does not retroactively authenticate the original timing run.
-
-## Reproduction
-
-Use [the Linux runner](market-verify-batch.sh) from the workshop root. It compiles a standalone binary with rustc +1.99.1 against matching dependency rlibs, then creates its own private fixture directory. The measured hbox run used the warm `next` artifacts present at 19:20 on December 15. The original runs used the same proof and scheduling code. The revised input checks and summary were exercised separately against existing files without a new timing run.
-
-```sh
-DEPS=/path/to/deps LIBS=/path/to/matching/node-and-wire-rlibs \
-  CPUS=6,8 bash docs/notes/market-verify-batch.sh
-```
-
-To calculate the summary without compiling or running any proof, use `bash docs/notes/market-verify-batch.sh --summary ONE_LOG TWO_LOG`. The summary warns about historical logs without pins and refuses a mismatch between pinned logs.
-
-Select separate physical cores, set EXTRA_LIBS for an additional library search directory and DARK_3PC if the dependency directory contains multiple alternatives. The recheck path reads only the probe's own trusted test files. Keep real payment records and prompts out of the fixture directory.
+The probe accepted `--check-inputs` with the same ordered digests to check files without replaying the benchmark. On copies of the original fixture, separately computed hashes passed, a 50-byte first file was refused, an altered last byte of the second file was refused and a missing digest list was refused. This checks the revised parser. It does not retroactively authenticate the original timing run.
