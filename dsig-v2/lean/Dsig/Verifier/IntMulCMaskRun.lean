@@ -262,6 +262,137 @@ theorem omegaMask_eq (mbit : Nat → Bool) : ∃ L : List F,
 
 end Mask
 
+/-! ## The mask check at the receiver's positions -/
+
+local infixl:65 " ⊟ " => IntMulC.Ops.sub
+local infixl:70 " ⊠ " => IntMulC.Ops.mul
+
+section MaskDefs
+
+variable (env)
+
+/-- `Ω_M~(ρ_m)`, as `receive` computes it after the mask value. -/
+noncomputable def bT28 (t3 : Tok env) : Tok env :=
+  IntMulC.omegaMask (H := Model env) (bT27 env t3) (sb0 env t3) (IntMulC.Ops.len (H := Model env) (bT17 env t3))
+    (IntMulC.Ops.len (H := Model env) (bT15 env t3)) (IntMulC.Ops.len (H := Model env) (cT5 env t3))
+    (IntMulC.Ops.len (H := Model env) (bT25 env t3))
+
+/-- The mask check: the mask gather's last claim against `Ω_M~(ρ_m)` times the mask value. -/
+noncomputable def bT29 (t3 : Tok env) : Tok env :=
+  IntMulC.Ops.assertZero (bT28 env t3)
+    ((IntMulC.Ops.get (bT28 env t3) (IntMulC.Ops.len (H := Model env) (bT25 env t3) - 1) : Model env) ⊟
+      IntMulC.top (H := Model env) (bT28 env t3) ⊠
+        IntMulC.Ops.get (bT28 env t3) (IntMulC.Ops.len (H := Model env) (bT26 env t3)))
+
+end MaskDefs
+
+section MaskTokens
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+  (hN : t3.d + ((decode env.w).kb + (decode env.w).n) ≤ env.ch.length)
+  (cap : Nat) (hcap : cap ≤ 2 ^ 40) (bt bt1 : BT F)
+  (hbt : encBT cap (decode env.w).d0 (decode env.w).n (2 * (decode env.w).G) (decode env.w).D0 (decode env.w).D0 t3 bt)
+  (hbt1 : encBT cap (decode env.w).d1 (decode env.w).n (decode env.w).K (decode env.w).D1 (decode env.w).D1 (b2Fn env t3) bt1)
+  (hLb : (b2Fn env t3).s.length < 2 ^ 39)
+  (hNm : (b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm ≤ env.ch.length)
+include hW h hL hN hcap hbt hbt1 hLb hNm
+
+/-- `t27`'s list extends `t22`'s by the segment check's entries, the mask rounds, `ρ_m` and the
+mask value. -/
+theorem shape27 : ∃ L : List F, (bT27 env t3).s = (bT22 env t3).s ++ L ∧ L.length ≤ 2 ^ 38 + 2 ^ 8 ∧
+    (bT27 env t3).s.length = (bT25 env t3).s.length + (decode env.w).mm + 1 ∧
+    vec (bT27 env t3).s (bT25 env t3).s.length (decode env.w).mm = rmv env t3 := by
+  have hmm := mm_le hW
+  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  obtain ⟨L, hs, hl, _⟩ := bT24_shape hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e25 := bT25_s hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l25 := bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e27 : (bT27 env t3).s = (bT25 env t3).s ++ rmv env t3 ++ [mvv env t3] := by
+    rw [bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm, bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  refine ⟨L ++ (fmv env t3 :: rBlock (maskQ env t3) 2 [] (fmv env t3) (rmv env t3)) ++ rmv env t3 ++ [mvv env t3], ?_, ?_, ?_, ?_⟩
+  · rw [e27, e25, hs]; simp only [List.append_assoc, List.cons_append]
+  · have := rBlock_length (maskQ env t3) 2 (rmv env t3) [] (fmv env t3)
+    rw [hr] at this
+    simp only [List.length_append, List.length_cons, List.length_nil, this]
+    omega
+  · rw [e27]; simp [hr]; omega
+  · rw [e27, vec_left _ _ _ _ (by simp [hr]), ← Nat.add_zero (bT25 env t3).s.length, vec_mid, ← hr, vec_self]
+
+theorem len27 : (bT27 env t3).s.length < 2 ^ 40 := by
+  obtain ⟨L, hs, hl, _⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb (by omega)
+  rw [hs, List.length_append]; omega
+
+/-- **`Ω_M~(ρ_m)` after the mask value**: `omegaMask` appends entries ending in the extension at
+`ρ_m` of `Plan.maskRuns`' `Ω` at the claims the second batch leaves, `η` and `θ`. -/
+theorem bT28_eq (mbit : Nat → Bool) : ∃ L : List F, bT28 env t3 = St.mk ((bT27 env t3).s ++ L ++
+    [mle (((decode env.w).maskRuns env.basis).omega ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt) (etv env t3)
+      (thv env t3)) (rmv env t3)]) (bT27 env t3).d (bT27 env t3).ok ∧ L.length ≤ 2 ^ 38 := by
+  have hkb := kb_le' hW
+  have hNb : (b2Fn env t3).d + 7 + (decode env.w).m ≤ env.ch.length := by omega
+  have hN8 := hN8 hW t3 h hL hN
+  have hR := reads22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  obtain ⟨L, hs, hl, hl27, hv⟩ := shape27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hp : (bT22 env t3).s <+: (bT27 env t3).s := by rw [hs]; exact List.prefix_append _ _
+  -- `γ` sits below `t11`
+  have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
+  have pB : (colFn env t3).s <+: (b2Fn env t3).s := batch_grows _ _ _ _ _
+  have p2 : (b2Fn env t3).s <+: (bT27 env t3).s := by
+    refine List.IsPrefix.trans ?_ hp
+    rw [bT22_eq hW t3 hL40 hNb, bT21_eq hW t3 hL40 hNb, bT20_s hW t3 hL40 hNb, bT19_eq hW t3 hL40 (by omega),
+      bT18_eq hW t3 hL40 (by omega), bT17_s hW t3 hL40 (by omega), bT16_eq hW t3 (by omega)]
+    simp only [List.append_assoc]; exact List.prefix_append _ _
+  have p11 : (cT11 env t3).s <+: (bT27 env t3).s := by
+    refine List.IsPrefix.trans ?_ (pB.trans p2)
+    rw [colFn_eq hW t3 h hL hN8, cT12_eq hW t3 h hL hN8, List.append_assoc]; exact List.prefix_append _ _
+  have hg : (cT5 env t3).s.length + (decode env.w).kb ≤ (bT27 env t3).s.length := by
+    have := ((pre11 hW t3 h hL hN8).2.1.trans p11).length_le; rw [cT6_len hW] at this; exact this
+  have hγ := (reads11 hW t3 h hL hN8 _ p11).1
+  have l27 := len27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  unfold bT28
+  rw [len_def, len_def, len_def, len_def]
+  exact omegaMask_eq hW (bT27 env t3) (hR.mono hp) ⟨hg, hγ⟩ ⟨by omega, hv⟩ l27 (sb0 env t3)
+    (fun t _ => leafPt_eq hW t3 h hL t) mbit
+
+/-- **The mask check**: `t29` keeps `t28`'s list and challenges and conjoins `maskFinal`'s
+equation: the mask gather's last claim is `Ω_M~(ρ_m)` times the sent mask value. -/
+theorem bT29_eq (mbit : Nat → Bool) : ∃ L : List F, bT29 env t3 = St.mk ((bT27 env t3).s ++ L ++
+    [mle (((decode env.w).maskRuns env.basis).omega ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt) (etv env t3)
+      (thv env t3)) (rmv env t3)]) ((b2Fn env t3).d + 7 + (decode env.w).m + (decode env.w).mm)
+    ((bT24 env t3).ok && decide (scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3)
+      = mul (mle (((decode env.w).maskRuns env.basis).omega ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt)
+        (etv env t3) (thv env t3)) (rmv env t3)) (mvv env t3))) ∧ L.length ≤ 2 ^ 38 := by
+  have hmm := mm_le hW
+  obtain ⟨L, hL', hl⟩ := bT28_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm mbit
+  have l27 := len27 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l25 := bT25_len hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have hr := rmv_length hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e27 := bT27_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have e26 := bT26_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm
+  have l26 : (bT26 env t3).s.length = (bT25 env t3).s.length + (decode env.w).mm := by rw [e26]; simp [hr]
+  have l27' : (bT27 env t3).s.length = (bT26 env t3).s.length + 1 := by rw [e27]; simp
+  have g1 : (bT28 env t3).s.getD ((bT25 env t3).s.length - 1) zero = scRunC (maskQ env t3) 2 [] (fmv env t3) (rmv env t3) := by
+    rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e27, getD_left _ _ _ (by omega), e26,
+      getD_left _ _ _ (by omega), show (bT25 env t3).s.length - 1 = (bT24 env t3).s.length + 4 * (decode env.w).mm by omega,
+      bT25_claim hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNm]
+  have g2 : (bT28 env t3).s.getD (bT26 env t3).s.length zero = mvv env t3 := by
+    rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e27, getD_concat _ _ _ rfl]
+  have g3 : (IntMulC.top (H := Model env) (bT28 env t3) : F) = mle (((decode env.w).maskRuns env.basis).omega
+      ((decode env.w).maskWords mbit) (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3)) (rmv env t3) := by
+    rw [hL']; exact top_eq (St.mk ((bT27 env t3).s ++ L) _ _) _ (by simp; omega)
+  refine ⟨L, ?_, hl⟩
+  have hp1 : (UInt64.ofNat (bT25 env t3).s.length - 1).toNat = (bT25 env t3).s.length - 1 := by
+    rw [u_sub (by rw [u_ofNat (by omega)]; simp; omega), u_ofNat (by omega)]; rfl
+  have hp2 : (UInt64.ofNat (bT26 env t3).s.length).toNat = (bT26 env t3).s.length := u_ofNat (by omega)
+  unfold bT29
+  rw [assertZero_def]
+  simp only [sub_def, mul_def, get_def, len_def, hp1, hp2, g1, g2, g3]
+  rw [hL']
+  simp only [e27, LawfulIntegralDomain.sub_eq_zero_iff]
+
+end MaskTokens
+
 end Dsig.Verifier.IntMulCMaskRun
 
 #assert_std_axioms Dsig.Verifier.IntMulCMaskRun.omegaMask_eq Dsig.Verifier.IntMulCMaskRun.maskW_cols
+  Dsig.Verifier.IntMulCMaskRun.bT28_eq Dsig.Verifier.IntMulCMaskRun.bT29_eq
