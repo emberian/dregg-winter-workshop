@@ -1,5 +1,5 @@
-import PanZk.Authmesh.Keccak256Slab
-import PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit
+import PanZk.Keccak.Keccak256Slab
+import PanZk.Pool.Pool5JoinSplitAndPoiSlabEmit
 
 /-!
 # `Pool5JoinSplit` for the EVM vault: `KECCAK256` notes and tree, three outputs, shielded fee
@@ -41,27 +41,27 @@ against the public `poolRoot`; a statement against the vault's leaves, with a co
 among the trace's node calls, needs the vault's tree, which `DreggFiVault` holds.
 -/
 
-namespace PanZk.Authmesh.Pool5JoinSplitEvm
+namespace PanZk.Pool.Pool5JoinSplitEvm
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (QuadStep StepWF pathIdx poolDomain encodeSlabCircuitWprg wprgTotalTerms)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag nf5Tag pkPrf5 ownerRoot5 note5Nullifier four_pow_eq_two_pow digit4_of_two_bits
    mod_next_four_pow pathIdx_cons_zero)
-open PanZk.Authmesh.CoReceiptFill (turboShake1Block32_eq_hash32Lo)
-open PanZk.Authmesh.Pool5Consolidate
+open PanZk.Pool.CoReceiptFill (turboShake1Block32_eq_hash32Lo)
+open PanZk.Pool.Pool5Consolidate
   (assertZeroWhenMaskAllOnesVec assertZeroWhenMaskAllOnesVec_pubIoRev
    assertZeroWhenMaskAllOnesVec_sound)
-open PanZk.Authmesh.Pool5JoinSplitAndPoi
+open PanZk.Pool.Pool5JoinSplitAndPoi
   (JsHash JsHash.Sound jsFlatHash jsFlatHash_sound assertZeroWhenMaskAllOnesW
    assertZeroWhenMaskAllOnesW_sound assertNeqVec4 assertNeqVec4_sound)
-open PanZk.Authmesh.KeccakChunkBank (quadMerkleStepWithW quadMerkleStepWithW_pubIoRev)
-open PanZk.Authmesh.Keccak256Slab
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Keccak.KeccakChunkBank (quadMerkleStepWithW quadMerkleStepWithW_pubIoRev)
+open PanZk.Keccak.Keccak256Slab
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -869,16 +869,16 @@ def emitPool5JoinSplitEvmWprg (d : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit-evm d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
-end PanZk.Authmesh.Pool5JoinSplitEvm
+end PanZk.Pool.Pool5JoinSplitEvm
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5JoinSplitEvm.evmNote_msg_bytes
-  PanZk.Authmesh.Pool5JoinSplitEvm.quadMerkleStepWithW_soundK
-  PanZk.Authmesh.Pool5JoinSplitEvm.quadMerkleClimbWithW_soundK
-  PanZk.Authmesh.Pool5JoinSplitEvm.evmJsInputW_soundAt
-  PanZk.Authmesh.Pool5JoinSplitEvm.evmJsOutputW_sound
-  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmBody_soundAt
-  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmM_soundAt
-  PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5JoinSplitEvm.tooth_evm_joinsplit_same_nullifier_unsat
-  PanZk.Authmesh.Pool5JoinSplitEvm.tooth_evm_joinsplit_pub_out_over_u128_unsat
+  PanZk.Pool.Pool5JoinSplitEvm.evmNote_msg_bytes
+  PanZk.Pool.Pool5JoinSplitEvm.quadMerkleStepWithW_soundK
+  PanZk.Pool.Pool5JoinSplitEvm.quadMerkleClimbWithW_soundK
+  PanZk.Pool.Pool5JoinSplitEvm.evmJsInputW_soundAt
+  PanZk.Pool.Pool5JoinSplitEvm.evmJsOutputW_sound
+  PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmBody_soundAt
+  PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmM_soundAt
+  PanZk.Pool.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid
+  PanZk.Pool.Pool5JoinSplitEvm.tooth_evm_joinsplit_same_nullifier_unsat
+  PanZk.Pool.Pool5JoinSplitEvm.tooth_evm_joinsplit_pub_out_over_u128_unsat

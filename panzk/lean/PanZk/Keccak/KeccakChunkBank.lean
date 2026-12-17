@@ -28,18 +28,18 @@ limbs `21 ..< 25` of the input state to zero, and the per-slot absorb rows
 300 chi rows of every slot (`emitTurboShake12OneBlock`) and the pinned capacity limbs.
 -/
 
-namespace PanZk.Authmesh.KeccakChunkBank
+namespace PanZk.Keccak.KeccakChunkBank
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (nodeTag poolDomain quadNode QuadStep StepWF climb climb_zero climb_one climb_two climb_three
    pathRoot pathIdx)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (four_pow_eq_two_pow digit4_of_two_bits mod_next_four_pow pathIdx_cons_zero)
-open PanZk.Authmesh.CoReceiptFill (turboShake1Block32_eq_hash32Lo)
+open PanZk.Pool.CoReceiptFill (turboShake1Block32_eq_hash32Lo)
 
 set_option autoImplicit false
 
@@ -438,15 +438,15 @@ theorem quadMerkleClimbWithW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d
   · rw [pathIdx_cons_zero, hlen, four_pow_eq_two_pow, ← hmod, ← hdig]
     exact mod_next_four_pow (leafIdx.val w).toNat t
 
-end PanZk.Authmesh.KeccakChunkBank
+end PanZk.Keccak.KeccakChunkBank
 
 #assert_std_axioms
-  PanZk.Authmesh.KeccakChunkBank.chunkBlock_sat
-  PanZk.Authmesh.KeccakChunkBank.emitTurboShake12OneBlock_of_permRows
-  PanZk.Authmesh.KeccakChunkBank.bankBlocks_sat
-  PanZk.Authmesh.KeccakChunkBank.pow2Split_sum
-  PanZk.Authmesh.KeccakChunkBank.stdChunks_cover
-  PanZk.Authmesh.KeccakChunkBank.limbOfBytes_padBlock_capacity
-  PanZk.Authmesh.KeccakChunkBank.absorbIntoBankSlotW_sound
-  PanZk.Authmesh.KeccakChunkBank.quadMerkleStepWithW_sound
-  PanZk.Authmesh.KeccakChunkBank.quadMerkleClimbWithW_sound
+  PanZk.Keccak.KeccakChunkBank.chunkBlock_sat
+  PanZk.Keccak.KeccakChunkBank.emitTurboShake12OneBlock_of_permRows
+  PanZk.Keccak.KeccakChunkBank.bankBlocks_sat
+  PanZk.Keccak.KeccakChunkBank.pow2Split_sum
+  PanZk.Keccak.KeccakChunkBank.stdChunks_cover
+  PanZk.Keccak.KeccakChunkBank.limbOfBytes_padBlock_capacity
+  PanZk.Keccak.KeccakChunkBank.absorbIntoBankSlotW_sound
+  PanZk.Keccak.KeccakChunkBank.quadMerkleStepWithW_sound
+  PanZk.Keccak.KeccakChunkBank.quadMerkleClimbWithW_sound

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The `DRGPOOL4` note, its 4-ary `TurboSHAKE256` pool tree, and the witness of the zero-knowledge
-//! pool-spend circuit `PanZk.Authmesh.PoolSpend.poolSpendCircuit`.
+//! pool-spend circuit `PanZk.Pool.PoolSpend.poolSpendCircuit`.
 //!
 //! **Note.** A depositor samples a 32-byte `seed` and a 32-byte `salt` and takes 64 bytes of
 //! `TurboSHAKE256("DRGPOOL4/NOTE/v1" || seed || salt)` (12 rounds, domain byte `0x1F`): bytes

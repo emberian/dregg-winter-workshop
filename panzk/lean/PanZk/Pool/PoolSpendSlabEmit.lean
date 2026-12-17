@@ -40,7 +40,7 @@ running digest. Hence some child equals the running digest.
 constants, cumulative term offsets, terms). `emitMain` writes `poolSpendWprg`.
 -/
 
-namespace PanZk.Authmesh.PoolSpend
+namespace PanZk.Pool.PoolSpend
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabKeccak
 open PanZk.Authmesh.OnionStamp (boolRow boolRow_sat)
@@ -838,4 +838,4 @@ def emitMain (args : List String) : IO UInt32 := do
     IO.eprintln "usage: OUT.wprg"
     return 2
 
-end PanZk.Authmesh.PoolSpend
+end PanZk.Pool.PoolSpend

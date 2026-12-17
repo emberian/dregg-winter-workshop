@@ -6,7 +6,7 @@ The executable experiment changed a proof circuit. It has no authority to spend.
 
 ## The cut
 
-The [current trace](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs) allocates four selector masks and all four 256-bit children per level. The [Lean emitter](../../panzk/lean/PanZk/Authmesh/KeccakChunkBank.lean) enforces strict one-hot masks, two absolute-index bits, 16 masked child-word equalities and the hash. In the emitted quarter descriptor, each hash adds 17 rate packing equations and eight references to the common zero word. Each of the 32 steps costs 51 rows.
+The [current trace](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs) allocates four selector masks and all four 256-bit children per level. The [Lean emitter](../../panzk/lean/PanZk/Keccak/KeccakChunkBank.lean) enforces strict one-hot masks, two absolute-index bits, 16 masked child-word equalities and the hash. In the emitted quarter descriptor, each hash adds 17 rate packing equations and eight references to the common zero word. Each of the 32 steps costs 51 rows.
 
 Let U[0..16] be the little-endian rate words of a padded quaternary node. Require the low seven bytes of U[0] to equal DRGQN5K and the top byte of U[16] to equal 0x81. The capacity is the implicit all-zero vector. For j from 0 to 15 the eliminated child word is exactly
 

@@ -1,6 +1,6 @@
 import Dsig.Tactics.StdAxioms
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.PoolSpendSlabEmit
+import PanZk.Pool.PoolSpendSlabEmit
 
 /-!
 # Multi-Asset Variable-Amount `DRGPOOL5` (`2-in / 3-out`) Note Spend as One `SlabCircuit`
@@ -42,11 +42,11 @@ soundness proof (`0 sorry`) for `DRGPOOL5`:
   binding and cross-deployment (`pool_scope`) domain separation.
 -/
 
-namespace PanZk.Authmesh.Pool5Spend
+namespace PanZk.Pool.Pool5Spend
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabKeccak
 open PanZk.Authmesh.OnionStamp (boolRow boolRow_sat)
-open PanZk.Authmesh.PoolSpend (hashRows hashRows_sound hashOut hash32Lo nodeTag poolDomain
+open PanZk.Pool.PoolSpend (hashRows hashRows_sound hashOut hash32Lo nodeTag poolDomain
   quadNode QuadStep StepWF climb climb_zero climb_one climb_two climb_three pathRoot pathRoot_length
   treeNode treeNode_length pathIdx pathIdx_lt pathRoot_extract Pool poolLeaf poolLeaf_length
   SpongeQuery TraceCollision TraceCollision.pair pathQueries member_extract paths_collide_of_ne
@@ -1232,17 +1232,17 @@ def emitPool5SpendWprg (d : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-spend d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
-end PanZk.Authmesh.Pool5Spend
+end PanZk.Pool.Pool5Spend
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5Spend.pool5Note_msg_bytes
-  PanZk.Authmesh.Pool5Spend.pool5Nullifier_msg_bytes
-  PanZk.Authmesh.Pool5Spend.ownerRoot5_msg_bytes
-  PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5Spend.slotResolved_of_member
-  PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sound
-  PanZk.Authmesh.Pool5Spend.pool5_distinct_note_openings_collision
-  PanZk.Authmesh.Pool5Spend.pool5_scope_separation_collision
-  PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_unsat
-  PanZk.Authmesh.Pool5Spend.tooth_spend_typed_note_pool_collision
-  PanZk.Authmesh.Pool5Spend.tooth_spend_duplicate_nullifier_unsat
+  PanZk.Pool.Pool5Spend.pool5Note_msg_bytes
+  PanZk.Pool.Pool5Spend.pool5Nullifier_msg_bytes
+  PanZk.Pool.Pool5Spend.ownerRoot5_msg_bytes
+  PanZk.Pool.Pool5Spend.pool5SpendCircuit_sat_implies_valid
+  PanZk.Pool.Pool5Spend.slotResolved_of_member
+  PanZk.Pool.Pool5Spend.pool5SpendCircuit_sound
+  PanZk.Pool.Pool5Spend.pool5_distinct_note_openings_collision
+  PanZk.Pool.Pool5Spend.pool5_scope_separation_collision
+  PanZk.Pool.Pool5Spend.tooth_spend_typed_note_unsat
+  PanZk.Pool.Pool5Spend.tooth_spend_typed_note_pool_collision
+  PanZk.Pool.Pool5Spend.tooth_spend_duplicate_nullifier_unsat

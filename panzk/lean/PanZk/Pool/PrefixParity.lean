@@ -9,7 +9,7 @@ linear forms for a nonempty list. This specifies Boolean constraints only.
 The caller must also bind the public table and exclude any padded positions.
 -/
 
-namespace PanZk.Authmesh.PrefixParity
+namespace PanZk.Pool.PrefixParity
 
 /-- Check the products and final parity, starting after a prefix of parity `p`. -/
 def checks : Bool → List Bool → Prop
@@ -74,4 +74,4 @@ theorem selects_row {es : List Bool} (h : checks false es) :
         simp at len
         simpa [dot] using hcols cs len
 
-end PanZk.Authmesh.PrefixParity
+end PanZk.Pool.PrefixParity

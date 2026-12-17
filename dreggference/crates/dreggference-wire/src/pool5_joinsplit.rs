@@ -3,7 +3,7 @@
 //! `relayer_fee` + `relayer_recipient_binding` + zero-value random-nullifier dummy inputs +
 //! optional typed `out_note0` `app_tag` + `DRGLINK/BUS/v1` Proof-of-Innocence links),
 //! Association-Set Proof-of-Innocence hash helpers, and scoped read-only `vk_audit` helpers
-//! matching `PanZk.Authmesh.Pool5JoinSplitAndPoi` bit-for-bit.
+//! matching `PanZk.Pool.Pool5JoinSplitAndPoi` bit-for-bit.
 
 pub mod rfq;
 
@@ -63,7 +63,7 @@ pub const POOL5_POI_PUB_WORDS: usize = 18;
 /// [`crate::pool5::POOL5_QUAD_DEPTH`] deep; a JoinSplit witness may be built for any emitted depth.
 pub const POOL5_JOINSPLIT_MAX_DEPTH: usize = 16;
 
-/// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit(depth)`.
+/// Exact witness trace length of `PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit(depth)`.
 pub const fn pool5_joinsplit_words(depth: usize) -> usize {
     4_712 + 690 * depth
 }
@@ -82,7 +82,7 @@ pub const POOL5_JOINSPLIT_BANK_STRIDE: usize = 336;
 /// Words of one Keccak call's 13 states.
 const KECCAK_SLOT_WORDS: usize = 325;
 
-/// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedStd(depth)`:
+/// Exact witness trace length of `PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBankedStd(depth)`:
 /// the public words, the bank, and the `120 + 40 depth` words of the body outside Keccak calls.
 pub const fn pool5_joinsplit_banked_words(depth: usize) -> usize {
     POOL5_JOINSPLIT_PUB_WORDS
@@ -112,7 +112,7 @@ impl Pool5JoinSplitForm {
     }
 }
 
-/// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit(depth)`.
+/// Exact witness trace length of `PanZk.Pool.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit(depth)`.
 pub const fn pool5_poi_words(depth: usize) -> usize {
     1_017 + 690 * depth
 }
@@ -257,14 +257,14 @@ pub fn pool5_assoc_gap_leaf(bad_gap_lo: u64, bad_gap_hi: u64) -> [u8; 32] {
 
 /// Read-only audit viewing key root `vk_audit_root = TurboSHAKE256("DRGPOOL5/VIEW-AUDIT/v1" || prf)[0..32]`
 /// (`54 B`, 1 block), bit-identical to `panzk_passkey::prf_custody::derive_vk_audit_root` and
-/// Lean `PanZk.Authmesh.Pool5JoinSplitAndPoi.vkAuditFromPrf`.
+/// Lean `PanZk.Pool.Pool5JoinSplitAndPoi.vkAuditFromPrf`.
 pub fn pool5_vk_audit_root(prf_secret: &[u8; 32]) -> [u8; 32] {
     tshake_one_block_32(POOL5_VIEW_AUDIT_TAG, prf_secret)
 }
 
 /// Domain-separated spend key `TurboSHAKE256("DRGPOOL5/SPEND-KEY/v1" || prf)[0..32]` (`53 B`, 1 block),
 /// bit-identical to `panzk_passkey::prf_custody::derive_spend_key_domain_separated` and Lean
-/// `PanZk.Authmesh.Pool5JoinSplitAndPoi.skSpendFromPrf`.
+/// `PanZk.Pool.Pool5JoinSplitAndPoi.skSpendFromPrf`.
 pub fn pool5_sk_spend_domain(prf_secret: &[u8; 32]) -> [u8; 32] {
     tshake_one_block_32(POOL5_SPEND_KEY_TAG, prf_secret)
 }
@@ -342,7 +342,7 @@ impl Pool5JoinSplitRelayerTerms {
     }
 }
 
-/// Public statement (`42` `u64` words) of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`.
+/// Public statement (`42` `u64` words) of `PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5JoinSplitPublic {
     pub pool_root: [u8; 32],
@@ -716,7 +716,7 @@ impl JsTrace {
 }
 
 /// Complete witness of a `2-in / 2-out` gasless `Pool5JoinSplit` matching
-/// `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBody` (`SlabM`).
+/// `PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitBody` (`SlabM`).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5JoinSplitWitness {
@@ -1056,7 +1056,7 @@ impl Pool5JoinSplitWitness {
     }
 }
 
-/// Synthesize the single-source `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`
+/// Synthesize the single-source `PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`
 /// public statement, output notes, and exact witness trace.
 #[cfg(feature = "alloc")]
 pub fn synthesize_pool5_joinsplit_witness(

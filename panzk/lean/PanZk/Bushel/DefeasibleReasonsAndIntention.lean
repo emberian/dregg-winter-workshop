@@ -1,6 +1,6 @@
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.SemVmBookDigest
-import PanZk.Authmesh.Pool5SpendSlabEmit
+import PanZk.Pool.Pool5SpendSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
 import Dsig.Tactics.StdAxioms
 
@@ -49,11 +49,11 @@ open PanZk.Zkvm.SemVmRegionsEmit
 open PanZk.Zkvm.SemVmRegionsEmit.SemReg
 open PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SemDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (QuadStep StepWF pathRoot pathIdx treeNode treeNode_length pathRoot_extract
    Pool poolLeaf poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair
    TraceCollision.mono pathQueries emptyLeaf)
-open PanZk.Authmesh.Pool5Spend (QuadMemberAt pool5Root)
+open PanZk.Pool.Pool5Spend (QuadMemberAt pool5Root)
 open PanZk.Authmesh.UniformBlindVc (vcRegLeaf vcRegLeafTag vcRegLeaf_msg_bytes)
 
 set_option autoImplicit false
@@ -1845,17 +1845,17 @@ private theorem buildQuadPathAux_spec (leaves : Pool)
       else (3, treeNode (poolLeaf leaves) h (4 * pIdx), treeNode (poolLeaf leaves) h (4 * pIdx + 1), treeNode (poolLeaf leaves) h (4 * pIdx + 2))
     have hstepWF : StepWF step := by
       rcases hdig with hd | hd | hd | hd <;> simp [step, hd, StepWF, htl]
-    have hclimb : PanZk.Authmesh.PoolSpend.climb step (treeNode (poolLeaf leaves) h idx) =
+    have hclimb : PanZk.Pool.PoolSpend.climb step (treeNode (poolLeaf leaves) h idx) =
         treeNode (poolLeaf leaves) (h + 1) pIdx := by
       rcases hdig with hd | hd | hd | hd
       · have heq : idx = 4 * pIdx := by dsimp [pIdx, digit] at hd ⊢; omega
-        simp [step, hd, heq, PanZk.Authmesh.PoolSpend.climb, treeNode]
+        simp [step, hd, heq, PanZk.Pool.PoolSpend.climb, treeNode]
       · have heq : idx = 4 * pIdx + 1 := by dsimp [pIdx, digit] at hd ⊢; omega
-        simp [step, hd, heq, PanZk.Authmesh.PoolSpend.climb, treeNode]
+        simp [step, hd, heq, PanZk.Pool.PoolSpend.climb, treeNode]
       · have heq : idx = 4 * pIdx + 2 := by dsimp [pIdx, digit] at hd ⊢; omega
-        simp [step, hd, heq, PanZk.Authmesh.PoolSpend.climb, treeNode]
+        simp [step, hd, heq, PanZk.Pool.PoolSpend.climb, treeNode]
       · have heq : idx = 4 * pIdx + 3 := by dsimp [pIdx, digit] at hd ⊢; omega
-        simp [step, hd, heq, PanZk.Authmesh.PoolSpend.climb, treeNode]
+        simp [step, hd, heq, PanZk.Pool.PoolSpend.climb, treeNode]
     have hfirst : step.1 = digit := by
       rcases hdig with hd | hd | hd | hd <;> simp [step, hd]
     refine ⟨by simp [List.length_append]; exact hlen, ?_, ?_, ?_⟩
@@ -1866,7 +1866,7 @@ private theorem buildQuadPathAux_spec (leaves : Pool)
       · exact hstepWF
     · rw [pathRoot_append]
       change pathRoot (buildQuadPathAux leaves (h + 1) k pIdx)
-          (PanZk.Authmesh.PoolSpend.climb step (treeNode (poolLeaf leaves) h idx)) =
+          (PanZk.Pool.PoolSpend.climb step (treeNode (poolLeaf leaves) h idx)) =
         treeNode (poolLeaf leaves) (h + (k + 1)) 0
       rw [hclimb, show h + (k + 1) = h + 1 + k by omega]
       exact hroot

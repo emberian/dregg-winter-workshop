@@ -159,7 +159,7 @@
       "excerpt": "if in_sum != total_out {"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5JoinSplitAndPoiSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5JoinSplitAndPoiSlabEmit.lean",
       "from": 838,
       "to": 852,
       "name": "pool5JoinSplitCircuit_sat_implies_valid",
@@ -191,7 +191,7 @@
       "excerpt": "let total_out = out012.checked_add(pub_out).ok_or(Pool5Error::Overflow)?;"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5SpendSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5SpendSlabEmit.lean",
       "from": 784,
       "to": 804,
       "name": "pool5SpendCircuit_sat_implies_valid",
@@ -223,7 +223,7 @@
       "excerpt": "if self.buy_delivered < self.min_buy_required {"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/CoReceiptFillSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/CoReceiptFillSlabEmit.lean",
       "from": 1247,
       "to": 1274,
       "name": "tooth_fill_underpay_buy_unsat",
@@ -255,7 +255,7 @@
       "excerpt": "let is_refund = self.k == 0;"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5PayWordSlabEmit.lean",
       "from": 884,
       "to": 898,
       "name": "pool5PayWordSettleCircuit_host_sound",
@@ -437,7 +437,7 @@
       "excerpt": "cur = quad_node_hash(&children);"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5SpendSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5SpendSlabEmit.lean",
       "from": 874,
       "to": 904,
       "name": "pool5SpendCircuit_sound",
@@ -459,7 +459,7 @@
       "excerpt": "cur = quad_node_hash(&step.children(&cur));"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5SpendSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5SpendSlabEmit.lean",
       "from": 593,
       "to": 609,
       "name": "cur_path5",
@@ -481,7 +481,7 @@
       "excerpt": "path.push(QuadStep { position, siblings });"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5SpendSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5SpendSlabEmit.lean",
       "from": 593,
       "to": 609,
       "name": "cur_path5",
@@ -513,7 +513,7 @@
       "excerpt": "tshake_one_block_32(POOL5_NULLIFIER_TAG, &body)"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5JoinSplitAndPoiSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5JoinSplitAndPoiSlabEmit.lean",
       "from": 1444,
       "to": 1461,
       "name": "tooth_joinsplit_distinct_nullifiers_unsat",
@@ -535,7 +535,7 @@
       "excerpt": "if (a & b) ^ c != 0 {"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/PoolSpendSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/PoolSpendSlabEmit.lean",
       "from": 745,
       "to": 768,
       "name": "encodeSlabCircuitWprg",
@@ -873,7 +873,7 @@
       "excerpt": "let amount = channel.amount.checked_sub(k.checked_mul(self.unit_price)?)?;"
     },
     {
-      "path": "panzk/lean/PanZk/Authmesh/Pool5PayWordSlabEmit.lean",
+      "path": "panzk/lean/PanZk/Pool/Pool5PayWordSlabEmit.lean",
       "from": 375,
       "to": 384,
       "name": "payword_refund_recoverable",

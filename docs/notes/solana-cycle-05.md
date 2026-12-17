@@ -143,7 +143,7 @@ Try the low-risk RPC changes even if the overlay fails.
 ## 3A and 3B · Bilateral private exchange
 
 Both scouts converged on a candidate with no new circuit. The
-[Lean body](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitAndPoiSlabEmit.lean#L650)
+[Lean body](../../panzk/lean/PanZk/Pool/Pool5JoinSplitAndPoiSlabEmit.lean#L650)
 already separates membership scope from the routing input. Test this
 binding before writing a new host operation.
 

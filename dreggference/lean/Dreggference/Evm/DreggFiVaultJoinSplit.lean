@@ -7,7 +7,7 @@ import Dsig.Emit.TurboShake
 # `DreggFiJoinSplitVault`: the EVM pool of the `Pool5JoinSplit` circuit
 
 `DreggFiVault` hashes its tree and notes with `keccak256` (`DRGQN5K`, `DRGPN5K`). The
-`Pool5JoinSplit` circuit (`PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`,
+`Pool5JoinSplit` circuit (`PanZk.Pool.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit`,
 `dreggference-wire` `pool5_joinsplit.rs`) proves membership in a tree hashed with single-block
 `TurboSHAKE256` over `Keccak-p[1600, 12]`, so no root of the keccak256 tree is a root a JoinSplit
 proof can open. This contract is a second pool whose every hash is the circuit's, byte for byte:

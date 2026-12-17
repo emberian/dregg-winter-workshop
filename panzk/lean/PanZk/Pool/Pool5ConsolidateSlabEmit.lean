@@ -1,6 +1,6 @@
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.Pool5SpendSlabEmit
-import PanZk.Authmesh.CoReceiptFillSlabEmit
+import PanZk.Pool.Pool5SpendSlabEmit
+import PanZk.Pool.CoReceiptFillSlabEmit
 
 /-!
 # `8-to-1` `DRGPOOL5` Dust Consolidation Circuit in Zero-Offset `SlabDsl` (`SlabM`)
@@ -31,23 +31,23 @@ proof (`0 sorry`) for consolidating up to `8` active `135 B` `DRGPOOL5` notes sh
 Authored end-to-end in `Dsig.Compiler.SlabDsl` (`SlabM`) with **zero** hardcoded magic word offsets.
 -/
 
-namespace PanZk.Authmesh.Pool5Consolidate
+namespace PanZk.Pool.Pool5Consolidate
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (poolDomain Pool poolLeaf poolLeaf_length treeNode treeNode_length pathRoot
    TraceCollision emptyLeaf encodeSlabCircuitWprg wprgTotalTerms)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
    pool5_distinct_note_openings_collision zero_mask_of_carry_eq)
-open PanZk.Authmesh.CoReceiptFill
+open PanZk.Pool.CoReceiptFill
   (turboShake1Block32_eq_hash32Lo quadMerkleStepW quadMerkleStepW_pubIoRev quadMerkleStepW_adv
    quadMerkleClimbW_sound)
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -1012,18 +1012,18 @@ def emitPool5ConsolidateWprg (d : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-consolidate d={d} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
-end PanZk.Authmesh.Pool5Consolidate
+end PanZk.Pool.Pool5Consolidate
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5Consolidate.consolidateInputW_soundAt
-  PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateBody_soundAt
-  PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateM_soundAt
-  PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5Consolidate.pool5ConsolidateCircuit_sound
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_overflow_unsat
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_cross_asset_unsat
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_cross_asset_pool_collision
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_dummy_zero_nullifier
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_typed_note_unsat
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_typed_note_pool_collision
-  PanZk.Authmesh.Pool5Consolidate.tooth_consolidate_duplicate_active_nullifier_unsat
+  PanZk.Pool.Pool5Consolidate.consolidateInputW_soundAt
+  PanZk.Pool.Pool5Consolidate.pool5ConsolidateBody_soundAt
+  PanZk.Pool.Pool5Consolidate.pool5ConsolidateM_soundAt
+  PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit_sat_implies_valid
+  PanZk.Pool.Pool5Consolidate.pool5ConsolidateCircuit_sound
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_overflow_unsat
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_unsat
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_cross_asset_pool_collision
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_dummy_zero_nullifier
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_unsat
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_typed_note_pool_collision
+  PanZk.Pool.Pool5Consolidate.tooth_consolidate_duplicate_active_nullifier_unsat

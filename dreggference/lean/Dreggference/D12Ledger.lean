@@ -32,7 +32,7 @@ transitions of `D12LedgerVectors.lean` into its OUT_DIR, and the test
 `d12_ledger_replays_lean_vectors` replays them on `ChainShieldedPool`.
 
 What a proof states about a spend is the premise `Proved`. It is
-discharged for a spend by `PanZk.Authmesh.Pool5Spend.pool5SpendCircuit_sound`
+discharged for a spend by `PanZk.Pool.Pool5Spend.pool5SpendCircuit_sound`
 (two inputs, each a slot of the pool or a dummy worth zero; three outputs of
 one asset; `in0 + in1 = out0 + out1 + out2 + pub_out`) and for a PayWord
 collection by `pool5PayWordSettleCircuit_host_sound` (`paid + refund` is the

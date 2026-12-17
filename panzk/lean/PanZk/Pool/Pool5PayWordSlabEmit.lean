@@ -1,5 +1,5 @@
 import Dsig.Compiler.SlabDsl
-import PanZk.Authmesh.CoReceiptFillSlabEmit
+import PanZk.Pool.CoReceiptFillSlabEmit
 
 /-!
 # `DRGPAYW/v1` Shielded PayWord Streaming Channel Sub-Protocol in `DRGPOOL5` (`SlabM` / `WPRG` v1)
@@ -40,25 +40,25 @@ onion relays) directly onto `DRGPOOL5`'s `135 B` `DrgPool5Note`:
    and `payer_refund_owner_root` completely shielded inside the ZK proof!
 -/
 
-namespace PanZk.Authmesh.Pool5PayWord
+namespace PanZk.Pool.Pool5PayWord
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
 open Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend
+open PanZk.Pool.PoolSpend
   (hash32Lo nodeTag poolDomain QuadStep StepWF pathRoot treeNode treeNode_length pathIdx
    Pool poolLeaf poolLeaf_length SpongeQuery TraceCollision TraceCollision.pair
    TraceCollision.mono emptyLeaf encodeSlabCircuitWprg wprgTotalTerms)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.Pool5Spend
   (pk5Tag own5Tag pkPrf5 ownerRoot5 note5Tag nf5Tag pool5Depth note5Words note5Commit
    note5Nullifier QuadMemberAt pool5Root SlotResolved slotResolved_of_member four_pow_eq_two_pow
    pool5_distinct_note_openings_collision)
-open PanZk.Authmesh.CoReceiptFill
+open PanZk.Pool.CoReceiptFill
   (turboShake1Block32_eq_hash32Lo assertNonZeroVec4 assertNonZeroVec4_pubIoRev assertNonZeroVec4_sound
    selectMaskVec selectMaskVec_pubIoRev selectMaskVec_sound
    quadMerkleStepW quadMerkleStepW_pubIoRev quadMerkleClimbW_sound)
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -1280,33 +1280,33 @@ def emitPool5PayWordWprg (d maxSteps : Nat) (outPath : String) : IO Unit := do
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-payword d={d} maxSteps={maxSteps} wprg: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} terms={wprgTotalTerms c} bytes={bytes.size}"
 
-end PanZk.Authmesh.Pool5PayWord
+end PanZk.Pool.Pool5PayWord
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5PayWord.payword_refund_recoverable
-  PanZk.Authmesh.Pool5PayWord.payWordChain_add
-  PanZk.Authmesh.Pool5PayWord.payWordChanDomain_msg_bytes
-  PanZk.Authmesh.Pool5PayWord.payWordAppTag_msg_bytes
-  PanZk.Authmesh.Pool5PayWord.payWordChanKey_msg_bytes
-  PanZk.Authmesh.Pool5PayWord.payWordNoteOwnerRoot_msg_bytes
-  PanZk.Authmesh.Pool5PayWord.payWordStep12_msg_bytes
-  PanZk.Authmesh.Pool5PayWord.isLtConstMaskW_sound
-  PanZk.Authmesh.Pool5PayWord.assertLeConstW_sound
-  PanZk.Authmesh.Pool5PayWord.maskWordW_sound
-  PanZk.Authmesh.Pool5PayWord.payWordStepW_sound
-  PanZk.Authmesh.Pool5PayWord.payWordChainLoop_sound
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordBody_soundAt
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleM_soundAt
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_sat_implies_valid
-  PanZk.Authmesh.Pool5PayWord.checkPayWordHost_sound
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_host_sound
-  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_sound
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_forged_tick_unsat
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_over_max_ticks_unsat
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_zero_tick_settle_unsat
-  PanZk.Authmesh.Pool5PayWord.payword_settleMode_cases
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_settle_authenticates_payee
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_refund_mode
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_same_leaf_same_nullifier
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_overpay_deposit_unsat
-  PanZk.Authmesh.Pool5PayWord.tooth_payword_same_leaf_same_nullifier
+  PanZk.Pool.Pool5PayWord.payword_refund_recoverable
+  PanZk.Pool.Pool5PayWord.payWordChain_add
+  PanZk.Pool.Pool5PayWord.payWordChanDomain_msg_bytes
+  PanZk.Pool.Pool5PayWord.payWordAppTag_msg_bytes
+  PanZk.Pool.Pool5PayWord.payWordChanKey_msg_bytes
+  PanZk.Pool.Pool5PayWord.payWordNoteOwnerRoot_msg_bytes
+  PanZk.Pool.Pool5PayWord.payWordStep12_msg_bytes
+  PanZk.Pool.Pool5PayWord.isLtConstMaskW_sound
+  PanZk.Pool.Pool5PayWord.assertLeConstW_sound
+  PanZk.Pool.Pool5PayWord.maskWordW_sound
+  PanZk.Pool.Pool5PayWord.payWordStepW_sound
+  PanZk.Pool.Pool5PayWord.payWordChainLoop_sound
+  PanZk.Pool.Pool5PayWord.pool5PayWordBody_soundAt
+  PanZk.Pool.Pool5PayWord.pool5PayWordSettleM_soundAt
+  PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit_sat_implies_valid
+  PanZk.Pool.Pool5PayWord.checkPayWordHost_sound
+  PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit_host_sound
+  PanZk.Pool.Pool5PayWord.pool5PayWordSettleCircuit_sound
+  PanZk.Pool.Pool5PayWord.tooth_payword_forged_tick_unsat
+  PanZk.Pool.Pool5PayWord.tooth_payword_over_max_ticks_unsat
+  PanZk.Pool.Pool5PayWord.tooth_payword_zero_tick_settle_unsat
+  PanZk.Pool.Pool5PayWord.payword_settleMode_cases
+  PanZk.Pool.Pool5PayWord.tooth_payword_settle_authenticates_payee
+  PanZk.Pool.Pool5PayWord.tooth_payword_refund_mode
+  PanZk.Pool.Pool5PayWord.tooth_payword_same_leaf_same_nullifier
+  PanZk.Pool.Pool5PayWord.tooth_payword_overpay_deposit_unsat
+  PanZk.Pool.Pool5PayWord.tooth_payword_same_leaf_same_nullifier

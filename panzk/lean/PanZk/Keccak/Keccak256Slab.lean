@@ -23,7 +23,7 @@ A 32-byte EVM value `v` (memory bytes `v[0] .. v[31]`) is carried as 4 words, wo
 values is word concatenation, and a `uint128` is the two words `bswap64 hi, bswap64 lo`.
 -/
 
-namespace PanZk.Authmesh.Keccak256Slab
+namespace PanZk.Keccak.Keccak256Slab
 
 open Dsig.Compiler.SlabCircuit
 open Dsig.Compiler.SlabGadgets
@@ -684,16 +684,16 @@ theorem nonZero128MaskW_sound (w : Nat → BitVec 64) (a : W128) :
   · rw [ite_eq_left (hz.2 h), if_pos h]
   · rw [ite_eq_right (fun h' => h (hz.1 h')), if_neg h]
 
-end PanZk.Authmesh.Keccak256Slab
+end PanZk.Keccak.Keccak256Slab
 
 #assert_std_axioms
-  PanZk.Authmesh.Keccak256Slab.keccakFArray_bridge
-  PanZk.Authmesh.Keccak256Slab.absorbLinAt_eval
-  PanZk.Authmesh.Keccak256Slab.spongeRows_sound
-  PanZk.Authmesh.Keccak256Slab.keccak256SlotsW_sound
-  PanZk.Authmesh.Keccak256Slab.keccak256FlatW_sound
-  PanZk.Authmesh.Keccak256Slab.bswap64_le8
-  PanZk.Authmesh.Keccak256Slab.bswap64W_sound
-  PanZk.Authmesh.Keccak256Slab.u128BeW_sound
-  PanZk.Authmesh.Keccak256Slab.add128W_sound
-  PanZk.Authmesh.Keccak256Slab.nonZero128MaskW_sound
+  PanZk.Keccak.Keccak256Slab.keccakFArray_bridge
+  PanZk.Keccak.Keccak256Slab.absorbLinAt_eval
+  PanZk.Keccak.Keccak256Slab.spongeRows_sound
+  PanZk.Keccak.Keccak256Slab.keccak256SlotsW_sound
+  PanZk.Keccak.Keccak256Slab.keccak256FlatW_sound
+  PanZk.Keccak.Keccak256Slab.bswap64_le8
+  PanZk.Keccak.Keccak256Slab.bswap64W_sound
+  PanZk.Keccak.Keccak256Slab.u128BeW_sound
+  PanZk.Keccak.Keccak256Slab.add128W_sound
+  PanZk.Keccak.Keccak256Slab.nonZero128MaskW_sound

@@ -1,4 +1,4 @@
-import PanZk.Authmesh.Pool5JoinSplitEvmPortsLayout
+import PanZk.Pool.Pool5JoinSplitEvmPortsLayout
 
 /-!
 # JSP2 six-round checkpoints
@@ -8,10 +8,10 @@ TurboSHAKE uses only the latter half. We compose each pair of six-round checks
 on the lanes selected by the emitter and reuse the JSP1 soundness theorem.
 -/
 
-namespace PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+namespace PanZk.Pool.Pool5JoinSplitEvm.Ports
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabKeccak
-open PanZk.Authmesh.Keccak256Slab
+open PanZk.Keccak.Keccak256Slab
 
 set_option autoImplicit false
 
@@ -176,8 +176,8 @@ theorem quarterCompact_sat_implies_valid
     ((portEquations_iff table).mp checkpoints.portEquations)
     ((quarterCompact_sat_iff _ _ _).mp hsat)
 
-end PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+end PanZk.Pool.Pool5JoinSplitEvm.Ports
 
-open PanZk.Authmesh.Pool5JoinSplitEvm.Ports in
+open PanZk.Pool.Pool5JoinSplitEvm.Ports in
 #assert_std_axioms quarterWordCount_eq quarterIndex_range QuarterEquations.portEquations
   quarterCompact_sat_implies_valid

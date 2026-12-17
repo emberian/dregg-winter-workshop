@@ -1,4 +1,4 @@
-import PanZk.Authmesh.Pool5JoinSplitEvmSlabEmit
+import PanZk.Pool.Pool5JoinSplitEvmSlabEmit
 
 /-!
 # Depth-16 EVM JoinSplit with committed permutation boundaries
@@ -9,15 +9,15 @@ sponge semantics. Only the boundary words and 12-round checkpoints are stored.
 The SLBC and the ordered permutation ports must be verified on the same table.
 -/
 
-namespace PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+namespace PanZk.Pool.Pool5JoinSplitEvm.Ports
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabKeccak
 open Dsig.Compiler.SlabDsl
-open PanZk.Authmesh.PoolSpend (poolDomain)
+open PanZk.Pool.PoolSpend (poolDomain)
 open PanZk.Authmesh.UniformBlindVc (absorbIntoSlotW)
-open PanZk.Authmesh.Pool5JoinSplitAndPoi (JsHash)
-open PanZk.Authmesh.Keccak256Slab
-open PanZk.Authmesh.Pool5Spend.SlabAt
+open PanZk.Pool.Pool5JoinSplitAndPoi (JsHash)
+open PanZk.Keccak.Keccak256Slab
+open PanZk.Pool.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -271,7 +271,7 @@ def encode : IO ByteArray := encodeWith "JSP1" (compact logical) portOffsets por
 def encodeQuarter : IO ByteArray :=
   encodeWith "JSP2" (quarterCompact logical) quarterOffsets quarterIndex
 
-end PanZk.Authmesh.Pool5JoinSplitEvm.Ports
+end PanZk.Pool.Pool5JoinSplitEvm.Ports
 
 #assert_std_axioms
-  PanZk.Authmesh.Pool5JoinSplitEvm.Ports.compact_sat_implies_valid
+  PanZk.Pool.Pool5JoinSplitEvm.Ports.compact_sat_implies_valid

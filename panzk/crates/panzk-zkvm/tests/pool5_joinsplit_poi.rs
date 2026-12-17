@@ -1,4 +1,4 @@
-//! End-to-end integration tests & benchmarks for `PanZk.Authmesh.Pool5JoinSplitAndPoi`:
+//! End-to-end integration tests & benchmarks for `PanZk.Pool.Pool5JoinSplitAndPoi`:
 //! 1. Zero-wait Association-Set Proof-of-Innocence (`CleanInclusion`, `BadGapExclusion`, `Both`)
 //!    over `MicroVoleithProver` (`d = 2, 6, 12`) and hiding `UniformPlan` (`ZkPcsMode::Uniform`).
 //! 2. Atomic `Pool5JoinSplit` (`2-in / 2-out` gasless `relayer_fee` + random-nullifier dummy slot)

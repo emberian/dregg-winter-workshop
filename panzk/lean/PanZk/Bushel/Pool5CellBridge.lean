@@ -3,7 +3,7 @@ import Dsig.Tooth
 import Dsig.Tactics.StdAxioms
 import PanZk.Bushel.Spec
 import PanZk.Bushel.PrefixUmem
-import PanZk.Authmesh.Pool5SpendSlabEmit
+import PanZk.Pool.Pool5SpendSlabEmit
 
 /-! # `PanZk.Bushel.Pool5CellBridge` — Unified `DRGPOOL5` Shielded Notes & `Bushel`/`Cell` `DeltaVec` Conservation Ports
 
@@ -12,7 +12,7 @@ and stateful `Bushel` / `Cell` (`Umem` + `DeltaVec`) conservation ports — acro
 `DRGLINK/BUS/v1` commitments:
 
 1. **Exact `135 B` `DRGPOOL5` Notes (`Pool5Note`) & Injective `AssetBridge`:**
-   - Every consumed or minted note commits via `PanZk.Authmesh.Pool5Spend.note5Commit` (`"DRGPN5\x01"`,
+   - Every consumed or minted note commits via `PanZk.Pool.Pool5Spend.note5Commit` (`"DRGPN5\x01"`,
      exact `135 B` single `Keccak-p[1600,12]` block, `Pool5Note.preimageBytes_eq_135`), with standard
      value-port notes enforcing `appTag = [0, 0, 0, 0]` (`Pool5Note.isStandard`).
    - `AssetBridge` maps each `Bushel` `AssetId` injectively to its 32-byte `DRGPOOL5` `asset_id`
@@ -48,8 +48,8 @@ namespace PanZk.Bushel.Pool5CellBridge
 
 open PanZk.Bushel
 open PanZk.Bushel.PrefixUmem
-open PanZk.Authmesh.PoolSpend (TraceCollision)
-open PanZk.Authmesh.Pool5Spend
+open PanZk.Pool.PoolSpend (TraceCollision)
+open PanZk.Pool.Pool5Spend
   (note5Tag nf5Tag pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    pool5Note_msg_bytes pool5Nullifier_msg_bytes pool5_distinct_note_openings_collision
    QuadMemberAt pool5Root)
@@ -87,7 +87,7 @@ theorem drglinkBusCommit48_binding_or_collision (H : Sponge64)
 /-! ## 2. Exact `135 B` `DRGPOOL5` Notes & Injective `AssetBridge` -/
 
 /-- Exact `135-Byte` single-block `DRGPOOL5` multi-asset shielded note (`DrgPool5Note`),
-matching `dreggference_wire::pool5::DrgPool5Note` and `PanZk.Authmesh.Pool5Spend.note5Commit`. -/
+matching `dreggference_wire::pool5::DrgPool5Note` and `PanZk.Pool.Pool5Spend.note5Commit`. -/
 structure Pool5Note where
   assetId : List (BitVec 64)
   amount : BitVec 64

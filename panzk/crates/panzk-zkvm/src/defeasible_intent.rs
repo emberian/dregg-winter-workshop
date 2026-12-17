@@ -564,7 +564,7 @@ pub fn vc_reg_leaf(slot: u64, cap_id: &[u8; 32], flag: u64) -> [u8; 32] {
 }
 
 /// Sparse 4-ary `TurboSHAKE256` Merkle tree (`quad_node_hash`) for the capability revocation
-/// registry, producing standard `QuadStep` openings matching `PanZk.Authmesh.PoolSpend.climb`.
+/// registry, producing standard `QuadStep` openings matching `PanZk.Pool.PoolSpend.climb`.
 #[derive(Clone, Debug)]
 pub struct RegQuadTree {
     depth: usize,
