@@ -4630,6 +4630,7 @@ impl SemVmProgram {
         }
         if let (Some(co), Some(p)) = (&adjacent_co, &inner.adjacent) {
             sv.run_co("adjacent_link", co, p, t)?;
+            crate::transparent_child::run_shape("adjacent_link", || co.transparent_shape(layout));
         }
         if let (Some(co), Some(p)) = (&perm_co, &inner.perm) {
             sv.run_co("perm", co, p, t)?;
