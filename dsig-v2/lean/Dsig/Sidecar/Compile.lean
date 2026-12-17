@@ -832,6 +832,9 @@ def compile {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : List (Gadget 
     (link : Nat × Nat) (pub : List Nat) : QCircuit q :=
   toCircuit (build bit gs) inSize link pub
 
+theorem compile_pubBits {q : Nat} [NeZero q] (bit : Nat → Nat → Nat) (gs : List (Gadget q)) (inSize : Nat)
+    (link : Nat × Nat) (pub : List Nat) : (compile bit gs inSize link pub).pubBits = pub := rfl
+
 /-- **Compiler soundness.** On every input on which the compiled circuit `Holds`, every gadget
 holds: booleanity and linear relations of the input slots, and for every program, under the
 condition that its selection bits are `0` or `1`, each asserted register has the value `evalProg`

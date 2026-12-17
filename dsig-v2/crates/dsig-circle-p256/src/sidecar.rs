@@ -18,7 +18,9 @@
 //! **Pins**, in the same linear claim, under an `eq` over the copy bits at a point `rho` drawn after
 //! the GKR: slot 0 of every block is one (the `hones` hypothesis of `stack_holds`; the prover sets
 //! it in all `2^k` blocks), and in standalone mode every copy's `pubBits` equal the public bits the
-//! verifier supplies (blocks past `n` hold zeros there), the bits weighted by powers of `sigma`.
+//! verifier supplies (blocks past `n` hold zeros there), packed 128 bits to a chunk and the chunks
+//! weighted by powers of `sigma`: the verifier's public-input work is a few multiplications per
+//! copy, not one addition per bit.
 //!
 //! The transcript binds the circuit's bytes, `n`, the profile and the public bits before the
 //! commitment root, and the zero-check weights `z1, z2` are drawn after it.
@@ -56,6 +58,9 @@ impl From<BaseFoldError> for SidecarError {
         Self::BaseFold(e)
     }
 }
+
+/// Public bits per packed chunk: below `2^128`, under every prime this crate proves over.
+const PACK_BITS: usize = 128;
 
 /// The slots `lo .. lo + 2^log_size` of every copy, copy `c`'s slot `s` at
 /// `base + (s - lo) + 2^log_size c`.
@@ -164,37 +169,57 @@ impl<S: Scalar> InputMap<S> for SidecarInput<'_> {
         batch.form.add_term(Term { low_bits: r0.log_size, sparse: vec![(0, sc)], high: l.region_high(r0, &copy_pairs) });
         batch.claim += sc;
 
-        // The public bits: `Σ_c eq(rho, c) Σ_j sigma^j V[slot(c, pub_j)] = Σ_{c < n} eq(rho, c) Σ_j sigma^j bit_(c, j)`.
+        // The public bits, packed: chunk `i` of 128 consecutive public slots is pinned to the integer
+        // its bits spell, `Σ_c eq(rho, c) Σ_i tau_i Σ_t 2^t V[slot(c, pub_(128 i + t))] =
+        // Σ_{c < n} eq(rho, c) Σ_i tau_i chunk_(c, i)`, `tau_i = sc sigma^i`. The circuit makes the
+        // public slots bits (`Ed25519.pubBits_bits`, `Secp256k1.pubBits_bits`), and a chunk below
+        // `2^128 < p` pinned in the field is pinned as an integer (`Bits.bitsVal_of_packField`).
         if let Some(bits) = self.pub_bits.filter(|_| !self.pub_slots.is_empty()) {
             let sigma = S::sample_transcript(t);
             let sc = batch.next_scale();
-            let mut gamma = Vec::with_capacity(self.pub_slots.len());
+            let np = self.pub_slots.len();
+            let chunks = np.div_ceil(PACK_BITS);
+            let mut tau = Vec::with_capacity(chunks);
             let mut g = sc;
-            for _ in self.pub_slots {
-                gamma.push(g);
+            for _ in 0..chunks {
+                tau.push(g);
                 g *= sigma;
+            }
+            let mut pow2 = Vec::with_capacity(PACK_BITS);
+            let mut p = S::ONE;
+            for _ in 0..PACK_BITS {
+                pow2.push(p);
+                p = p.double();
             }
             for r in &l.regions {
                 let sparse: Vec<(usize, S)> = self
                     .pub_slots
                     .iter()
-                    .zip(&gamma)
-                    .filter(|&(&s, _)| s >= r.lo && s < r.lo + (1usize << r.log_size))
-                    .map(|(&s, &gj)| (s - r.lo, gj))
+                    .enumerate()
+                    .filter(|&(_, &s)| s >= r.lo && s < r.lo + (1usize << r.log_size))
+                    .map(|(j, &s)| (s - r.lo, tau[j / PACK_BITS] * pow2[j % PACK_BITS]))
                     .collect();
                 if !sparse.is_empty() {
                     batch.form.add_term(Term { low_bits: r.log_size, sparse, high: l.region_high(r, &copy_pairs) });
                 }
             }
             let eq_rho = eq_table(&rho);
-            let np = self.pub_slots.len();
+            let t32 = <S::Base as PrimeField>::from_u64(1 << 32);
+            let two64 = S::from_base(t32 * t32);
             let mut claim = S::ZERO;
-            for (c, chunk) in bits.chunks_exact(np).enumerate().take(self.copies) {
+            for (c, copy_bits) in bits.chunks_exact(np).enumerate().take(self.copies) {
                 let mut bc = S::ZERO;
-                for (&b, &gj) in chunk.iter().zip(&gamma) {
-                    if b {
-                        bc += gj;
+                for (chunk, &ti) in copy_bits.chunks(PACK_BITS).zip(&tau) {
+                    let (mut lo, mut hi) = (0u64, 0u64);
+                    for (t, &b) in chunk.iter().enumerate() {
+                        if t < 64 {
+                            lo |= (b as u64) << t;
+                        } else {
+                            hi |= (b as u64) << (t - 64);
+                        }
                     }
+                    let v = S::from_base(<S::Base as PrimeField>::from_u64(lo)) + two64.mul_base(<S::Base as PrimeField>::from_u64(hi));
+                    bc += ti * v;
                 }
                 claim += eq_rho[c] * bc;
             }

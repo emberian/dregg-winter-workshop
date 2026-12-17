@@ -559,6 +559,29 @@ theorem ed25519Sidecar_sound (h : circuit.Holds input) :
     Core (bitsVal input aSlots) (bitsVal input rSlots) (bitsVal input kSlots) (bitsVal input sSlots) :=
   sound_of_idem (fun _ hb => Prime.fin_idem Prime.p25519_prime hb) h
 
+/-- **The public slots are bits** whenever the circuit holds, so the prover's linear claim,
+which pins each chunk of 128 public slots by its packed value, pins every public bit
+(`bitsVal_of_packField`). -/
+theorem pubBits_bits (h : circuit.Holds input) : Bits input circuit.pubBits := by
+  have mem : ∀ g, g ∈ gadgets → g.Sem bit input := compile_sound bit gadgets inSize _ _ input h
+  intro s hs
+  have hs' : s ∈ bitSlots := by
+    have hp : circuit.pubBits = (List.range 768).map (· + 1) := by unfold circuit; exact compile_pubBits ..
+    rw [hp, List.mem_map] at hs
+    obtain ⟨t, ht, rfl⟩ := hs
+    rw [List.mem_range] at ht
+    have hx : t + 1 ∈ aSlots ∨ t + 1 ∈ rSlots ∨ t + 1 ∈ kSlots := by
+      simp only [aSlots, rSlots, kSlots, slots, List.mem_map, List.mem_range]
+      by_cases h1 : t < 256
+      · exact Or.inl ⟨t, h1, by omega⟩
+      · by_cases h2 : t < 512
+        · exact Or.inr (Or.inl ⟨t - 256, by omega, by omega⟩)
+        · exact Or.inr (Or.inr ⟨t - 512, by omega, by omega⟩)
+    unfold bitSlots
+    simp only [List.mem_append]
+    grind
+  exact val_le_one (Prime.fin_idem Prime.p25519_prime (mem (.bool _) (mem_bool hs')))
+
 /-- **Batches.** `n ≥ 1` signatures in power-of-two blocks (`stack n circuit circuit.lgStride`,
 which the prover loads as one copy): on every input on which the batch holds and every copy's
 slot `0` is one, each copy's block satisfies `Core`. `h` is discharged by a sidecar proof of the
