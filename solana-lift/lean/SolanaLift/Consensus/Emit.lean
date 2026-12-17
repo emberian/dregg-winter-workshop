@@ -3,13 +3,16 @@ import Svm.Spec.Crypto.Blake3
 import Svm.Spec.Crypto.Sha256
 import PanZk.Solana.BankStep
 import PanZk.Solana.FoldJoinRows
+import Dsig.Compiler.SlabCallArx
 
 /-!
 # Circuits and test vectors of the consensus half, from one captured bank
 
 What `solana-consensus-emit` (`SolanaConsensusEmit.lean`) writes. The circuits are the Lean values
 the theorems are about (`LatticeSlab.termCircuit`, `BankSlab.bankCircuit`, `BankStep.stepCircuit`,
-`FoldJoin.joinCircuit`), encoded by their own encoders. A vector places a bank's data at the words
+`FoldJoin.joinCircuit`). A slab circuit is written as `SLCL` (`Dsig.Compiler.SlabCall.encode` of
+`SlabCall.ofSlabArx`, which has the same satisfying witnesses: `ofSlabArx_sat`), the Join program as
+`WPRG`. A vector places a bank's data at the words
 the circuit's layout names: the Rust tests solve the remaining words from it.
 
 Everything here is bytes in, bytes out. A bank is read once into `ByteArray`s (`Bank.load`); an
@@ -254,6 +257,10 @@ def lanes (x : ByteArray) (out : ByteArray) : ByteArray := Id.run do
 
 /-! ## What is written -/
 
+/-- The bytes of a slab circuit with compression blocks: `SLCL`. -/
+def encodeCircuit (c : SlabArxCircuit) : ByteArray :=
+  Dsig.Compiler.SlabCall.encode (Dsig.Compiler.SlabCall.ofSlabArx c)
+
 def stats (c : SlabArxCircuit) : String :=
   s!"{c.base.numWords} words, {c.base.andRows.length} rows, " ++
     s!"{c.arx.foldl (fun n b => n + b.instances.length) 0} compressions"
@@ -263,7 +270,7 @@ the image words and the 1024 input coordinates, then the input and the output co
 def emitTerm (dir : System.FilePath) (b : Bank) (img : ByteArray) : IO Unit := do
   let len := img.size
   let c := termCircuit len
-  IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.slax") (Dsig.Compiler.SlabArx.encode c)
+  IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.slcl") (encodeCircuit c)
   let v := (Vec.empty.image img 0).fill 1024 (coord (accInLoc len)) (lane b.parent)
   let after := addLanes b.parent (latticeHash img)
   IO.FS.writeBinFile (dir / s!"solana_lattice_term_{len}.vec")
@@ -273,7 +280,7 @@ def emitTerm (dir : System.FilePath) (b : Bank) (img : ByteArray) : IO Unit := d
 /-- `bankCircuit` and the bank's hash: the message words and the child's coordinates, then the
 frozen bank hash. -/
 def emitBankHash (dir : System.FilePath) (b : Bank) : IO Unit := do
-  IO.FS.writeBinFile (dir / "solana_bank_hash.slax") (Dsig.Compiler.SlabArx.encode bankCircuit)
+  IO.FS.writeBinFile (dir / "solana_bank_hash.slcl") (encodeCircuit bankCircuit)
   let v := (Vec.empty.bankHash b 0).fill 1024 (coord bankAcc) (lane b.child)
   IO.FS.writeBinFile (dir / "solana_bank_hash.vec") (v.finish b.frozen)
   IO.println s!"bank hash {hex b.frozen}: {stats bankCircuit}"
@@ -297,7 +304,7 @@ and the bank hash's message words, then the frozen bank hash. -/
 def emitStep (dir : System.FilePath) (b : Bank) : IO Unit := do
   let s := shape b
   let c := BankStep.stepCircuit s
-  IO.FS.writeBinFile (dir / "solana_bank_step.slax") (Dsig.Compiler.SlabArx.encode c)
+  IO.FS.writeBinFile (dir / "solana_bank_step.slcl") (encodeCircuit c)
   let h ← IO.FS.Handle.mk (dir / "solana_bank_step.vec") .write
   let mut v := (Vec.empty.bankHash b 0).fill 1024 (coord BankStep.parentAcc) (lane b.parent)
   let mut placed := BankStep.place s BankStep.changesBase
