@@ -9,9 +9,11 @@
 //! caller and the leaf's caveats; it does not learn the intermediate holders, their caveats, the
 //! registry slots or the number of hops.
 //!
-//! **Principals.** Each principal is enrolled with an `ML-DSA-44` verifying key
-//! ([`ZkCapFoldAuthenticator::enroll`]). A call tag is that key's signature over the call message
-//! ([`ZkCapFoldAuthenticator::tag`]).
+//! **Principals.** Each principal is an `ML-DSA-44` verifying key, enrolled as the index its
+//! bytes name ([`ZkCapFoldAuthenticator::enroll`], [`PrincipalGenesis::of_key`]); the
+//! authenticator answers for the key's commitment at that index
+//! ([`CallAuthenticator::key_commit`]), so a consumer can pin a principal by its key. A call tag
+//! is that key's signature over the call message ([`ZkCapFoldAuthenticator::tag`]).
 //!
 //! **Roots.** A principal's root capability is pinned by its digest, together with the objects
 //! its grants are about ([`ZkCapFoldAuthenticator::pin_root`]); its holder must be the
@@ -34,6 +36,8 @@ use dsig_field::keccak::turboshake256;
 use qsag_cred::cap_fold::{CapFoldCircuit, CapFoldError, CapPresentation, CapRecord, RegDigest};
 use qsag_cred::tab::{PqSignature, PqVerifierKey, TabSigner};
 
+use dregg_authmesh::{IdCommit, PrincipalGenesis};
+
 use crate::bushel_host::{AuthGrant, CallAuthenticator, Digest50, GrantScope, PrincipalId};
 
 const DOM_CALL_TAG: &[u8] = b"bushel.authmesh.pq-call/v1";
@@ -45,6 +49,8 @@ pub enum ZkAuthError {
     /// Only `ML-DSA-44` principals: a call tag is one signature in the call's `tag` bytes.
     NotMlDsa44,
     UnknownPrincipal,
+    /// Another key is enrolled at the index this key's bytes name.
+    IndexHeld,
     /// The root capability is not held by the principal pinning it.
     RootHolderMismatch,
     SigningFailed,
@@ -75,12 +81,21 @@ impl ZkCapFoldAuthenticator {
         Ok(Self { circuit, principals: BTreeMap::new(), roots: BTreeMap::new(), registry_root })
     }
 
-    pub fn enroll(&mut self, principal: PrincipalId, vk: PqVerifierKey) -> Result<(), ZkAuthError> {
-        if !matches!(vk, PqVerifierKey::MlDsa44 { .. }) {
+    /// Enroll `vk` as the principal its bytes name ([`PrincipalGenesis::of_key`] of the encoded
+    /// public key), and say which that is. Enrolling a key again is a no-op; a key whose index
+    /// another key holds is refused.
+    pub fn enroll(&mut self, vk: PqVerifierKey) -> Result<PrincipalId, ZkAuthError> {
+        let PqVerifierKey::MlDsa44 { public_key } = &vk else {
             return Err(ZkAuthError::NotMlDsa44);
+        };
+        let principal = PrincipalGenesis::of_key(public_key).id();
+        match self.principals.get(&principal) {
+            Some(held) if *held != vk => Err(ZkAuthError::IndexHeld),
+            _ => {
+                self.principals.insert(principal, vk);
+                Ok(principal)
+            }
         }
-        self.principals.insert(principal, vk);
-        Ok(())
     }
 
     /// Pin `root` as the capability `principal` grants from, about the objects of `scope`.
@@ -127,6 +142,13 @@ impl CallAuthenticator for ZkCapFoldAuthenticator {
         let (offset, cap, expiry_era, ops_mask) =
             self.circuit.verify(proof, root_digest, &self.registry_root, message).ok()?;
         Some(AuthGrant { root, holder: caller, scope: *scope, ops_mask, offset, cap, expiry_era, caveats: Vec::new() })
+    }
+
+    fn key_commit(&self, principal: PrincipalId) -> Option<IdCommit> {
+        match self.principals.get(&principal)? {
+            PqVerifierKey::MlDsa44 { public_key } => Some(PrincipalGenesis::of_key(public_key).commit()),
+            PqVerifierKey::WotsFanout64 { .. } => None,
+        }
     }
 }
 
@@ -279,9 +301,20 @@ mod tests {
     const TAB_BUSHEL: BushelId = 7;
     const SETTLE: u64 = 1 << TAB_SETTLE_BIT;
 
+    /// The principals of a [`World`]: the index each one's key names.
+    #[derive(Clone, Copy)]
+    struct Ids {
+        admin: PrincipalId,
+        payer: PrincipalId,
+        mid: PrincipalId,
+        payee: PrincipalId,
+    }
+
     struct World {
         host: BushelHost<ZkCapFoldAuthenticator, AnyFloor>,
+        /// Each principal's signer, by its index.
         signers: BTreeMap<PrincipalId, TabSigner>,
+        ids: Ids,
         registry: CapRegistry,
         root: CapRecord,
         /// Payer to an intermediate holder (budget 800), then to the payee (settle only, 500).
@@ -290,10 +323,14 @@ mod tests {
     }
 
     fn class() -> MetaState {
+        class_of(ADMIN)
+    }
+
+    fn class_of(controller: PrincipalId) -> MetaState {
         MetaState {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
-            controller: ADMIN,
+            controller,
             default_domain: Some(OrderingDomain::LocalPeer),
             min_conservation_grade: crate::bushel_host::CertGrade::ImmediateZk,
             transfer_hook: None,
@@ -325,9 +362,10 @@ mod tests {
 
     /// A folded call by the payee under the payer's root, presenting `hops` of the chain.
     fn folded_call(w: &mut World, hops: usize, seq: u64, tick: u64) -> SignedCall<CapPresentation> {
+        let Ids { payer, payee, .. } = w.ids;
         let draft = SignedCall {
-            caller: PAYEE,
-            root: PAYER,
+            caller: payee,
+            root: payer,
             authority: CallAuthority::<()>::Folded(()),
             evidence: CallEvidence::default(),
             bushel_id: TAB_BUSHEL,
@@ -338,37 +376,41 @@ mod tests {
         };
         let message = w.host.signing_message(&draft.message());
         let chain = CapChain { root: w.root, hops: w.chain[..hops].to_vec() };
-        let holder = w.signers.get_mut(&PAYEE).unwrap();
+        let holder = w.signers.get_mut(&payee).unwrap();
         let p = w.circuit.present(&chain, &w.registry, holder, &message, [seq as u8; 32]).unwrap();
         let mut c = draft.with_authority(CallAuthority::Folded(p));
-        c.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&PAYEE).unwrap(), &message).unwrap();
+        c.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&payee).unwrap(), &message).unwrap();
         c
     }
 
     fn world() -> World {
-        let mut signers: BTreeMap<PrincipalId, TabSigner> =
-            [ADMIN, PAYER, MID, PAYEE].into_iter().map(|p| (p, TabSigner::mldsa44([p as u8; 32]))).collect();
-        let root = CapRecord::root(&signers[&PAYER].party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
+        let signer = |label: PrincipalId| TabSigner::mldsa44([label as u8; 32]);
+        let (mut payer_s, mut mid_s) = (signer(PAYER), signer(MID));
+        let root = CapRecord::root(&payer_s.party_id(), 0, 1_000, 1_000, u64::MAX, [1, 2]);
         let mut registry = CapRegistry::new();
         registry.add_root(root);
-        let mid = CapRecord::child_of(&root, &signers[&MID].party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
-        let leaf = CapRecord::child_of(&mid, &signers[&PAYEE].party_id(), 0, 500, 900, SETTLE, [5, 6]);
-        for (grantor, parent, child) in [(PAYER, root, mid), (MID, mid, leaf)] {
-            let s = signers.get_mut(&grantor).unwrap();
+        let mid = CapRecord::child_of(&root, &mid_s.party_id(), 0, 800, 900, SETTLE | 0b110, [3, 4]);
+        let leaf = CapRecord::child_of(&mid, &signer(PAYEE).party_id(), 0, 500, 900, SETTLE, [5, 6]);
+        for (s, parent, child) in [(&mut payer_s, root, mid), (&mut mid_s, mid, leaf)] {
             let sig = CapRegistry::sign_grant(s, &child).unwrap();
             registry.admit(&parent, &child, &s.verifier_key(), &sig).unwrap();
         }
         let mut auth = ZkCapFoldAuthenticator::new(registry.root()).unwrap();
-        for (p, s) in &signers {
-            auth.enroll(*p, s.verifier_key()).unwrap();
-        }
-        auth.pin_root(PAYER, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
-        let host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 });
-        let mut w = World { host, signers, registry, root, chain: vec![mid, leaf], circuit: CapFoldCircuit::load().unwrap() };
-        let reg = own_call(&mut w, ADMIN, (META_BUSHEL_ID, TAB_BUSHEL), 0, HostOp::Register { genesis: class(), cert: vec![3u8; 50] });
+        let mut signers = BTreeMap::new();
+        let mut enroll = |s: TabSigner| {
+            let id = auth.enroll(s.verifier_key()).unwrap();
+            signers.insert(id, s);
+            id
+        };
+        let ids = Ids { admin: enroll(signer(ADMIN)), payer: enroll(payer_s), mid: enroll(mid_s), payee: enroll(signer(PAYEE)) };
+        auth.pin_root(ids.payer, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+        let host = BushelHost::new(auth, AnyFloor, class_of(ids.admin), AnchorView { root_era: 0, now_era: 0 });
+        let mut w = World { host, signers, ids, registry, root, chain: vec![mid, leaf], circuit: CapFoldCircuit::load().unwrap() };
+        let register = HostOp::Register { genesis: class_of(ids.admin), cert: vec![3u8; 50] };
+        let reg = own_call(&mut w, ids.admin, (META_BUSHEL_ID, TAB_BUSHEL), 0, register);
         assert!(w.host.register_bushel(&reg).unwrap().accepted().is_some());
-        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: PAYER, payee: PAYEE };
-        let open = own_call(&mut w, PAYER, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
+        let params = TabParams { asset: TAB_BUSHEL, budget: 1000, grace: 10, expiry: 100, payer: ids.payer, payee: ids.payee };
+        let open = own_call(&mut w, ids.payer, (TAB_BUSHEL, 1), 0, HostOp::OpenTab(params));
         assert!(w.host.submit(&open).unwrap().accepted().is_some());
         w
     }
@@ -394,19 +436,19 @@ mod tests {
         let mut replay = c1.clone();
         replay.seq = 2;
         let replay_message = w.host.signing_message(&replay.message());
-        replay.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&PAYEE).unwrap(), &replay_message).unwrap();
+        replay.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&w.ids.payee).unwrap(), &replay_message).unwrap();
         assert_eq!(w.host.submit(&replay).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadAuthorityProof)));
         // The intermediate holder's leaf is not the caller's.
         let mut not_leaf = folded_call(&mut w, 2, 2, 350);
-        not_leaf.caller = MID;
+        not_leaf.caller = w.ids.mid;
         let not_leaf_message = w.host.signing_message(&not_leaf.message());
-        not_leaf.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&MID).unwrap(), &not_leaf_message).unwrap();
+        not_leaf.tag = ZkCapFoldAuthenticator::tag(w.signers.get_mut(&w.ids.mid).unwrap(), &not_leaf_message).unwrap();
         assert_eq!(w.host.submit(&not_leaf).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::BadAuthorityProof)));
         // Revoking the payee's grant moves the registry root; a presentation against the old
         // root is refused, and no new one can be made.
         let stale = folded_call(&mut w, 2, 2, 350);
         let slot = w.registry.slot_of(&w.chain[1]).unwrap();
-        let mid = w.signers.get_mut(&MID).unwrap();
+        let mid = w.signers.get_mut(&w.ids.mid).unwrap();
         let sig = w.registry.sign_revoke(mid, slot).unwrap();
         w.registry.revoke(slot, &mid.verifier_key(), &sig).unwrap();
         let root = w.registry.root();
@@ -418,12 +460,18 @@ mod tests {
     }
 
     #[test]
-    fn enrollment_and_root_pinning_refuse_wrong_keys() {
+    fn enrollment_names_each_key_by_its_bytes_and_root_pinning_refuses_wrong_keys() {
         let w = world();
         let mut auth = ZkCapFoldAuthenticator::new(w.registry.root()).unwrap();
-        assert_eq!(auth.pin_root(PAYER, &w.root, GrantScope::Any), Err(ZkAuthError::UnknownPrincipal));
-        auth.enroll(PAYEE, w.signers[&PAYEE].verifier_key()).unwrap();
-        assert_eq!(auth.pin_root(PAYEE, &w.root, GrantScope::Any), Err(ZkAuthError::RootHolderMismatch));
+        assert_eq!(auth.pin_root(w.ids.payer, &w.root, GrantScope::Any), Err(ZkAuthError::UnknownPrincipal));
+        let payee_vk = w.signers[&w.ids.payee].verifier_key();
+        assert_eq!(auth.enroll(payee_vk.clone()), Ok(w.ids.payee));
+        assert_eq!(auth.enroll(payee_vk.clone()), Ok(w.ids.payee));
+        let PqVerifierKey::MlDsa44 { public_key } = &payee_vk else { unreachable!() };
+        assert_eq!(auth.key_commit(w.ids.payee), Some(PrincipalGenesis::of_key(public_key).commit()));
+        assert_eq!(auth.key_commit(w.ids.payer), None);
+        assert_eq!(auth.enroll(PqVerifierKey::WotsFanout64 { authority_pk: [7; 32] }), Err(ZkAuthError::NotMlDsa44));
+        assert_eq!(auth.pin_root(w.ids.payee, &w.root, GrantScope::Any), Err(ZkAuthError::RootHolderMismatch));
     }
 
     #[test]
