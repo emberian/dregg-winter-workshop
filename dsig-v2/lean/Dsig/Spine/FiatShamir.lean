@@ -133,17 +133,17 @@ structure Output where
 /-- The transcript the bound opening resumes: from `Transcript.new []`, the enclosing proof's
 words, then the statement (`bindStatement`) at the row's digest width. -/
 def stmtTranscript [Permutation] (r : Row) (o : Output) : Transcript :=
-  bindStatement r.target.digestBytes r o.root o.claims ((Transcript.new []).absorbWords o.pre)
+  bindStatement (.turboShake r.target.digestBytes) r o.root o.claims ((Transcript.new []).absorbWords o.pre)
 
 /-- The bound verifier over `p` accepts the output, its digests the row's width
 (`Target.digestBytes`). -/
 def Accepts (p : KeccakState → KeccakState) (r : Row) (o : Output) : Prop :=
-  verifyBoundP p r.target.digestBytes r o.root o.claims o.pf (@stmtTranscript (Permutation.of p) r o) = .ok ()
+  verifyBoundP p (.turboShake r.target.digestBytes) r o.root o.claims o.pf (@stmtTranscript (Permutation.of p) r o) = .ok ()
 
 /-- At `Keccak-p[1600, 12]` it is the deployed verifier's accept. -/
 theorem accepts_keccak (r : Row) (o : Output) :
     Accepts keccakP12 r o ↔
-      verifyBound r.target.digestBytes r o.root o.claims o.pf (stmtTranscript r o) = .ok () := by
+      verifyBound (.turboShake r.target.digestBytes) r o.root o.claims o.pf (stmtTranscript r o) = .ok () := by
   unfold Accepts
   rw [← Dsig.Emit.Duplex.keccak_eq_of, ← verifyBound_eq_verifyBoundP]
 

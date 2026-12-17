@@ -114,22 +114,22 @@ def zeroPf : Proof :=
   ⟨[], [], [], [], [], [⟨List.replicate 256 zero, [], []⟩], 0, []⟩
 
 /-- The leaves of the all-zero stage-`0` tree, each the addressed hash of two zero symbols. -/
-def zeroLeaves : List (Nat × Bytes) := (List.range 128).map fun i => (i, hashLeafGf 48 0 i [zero, zero])
+def zeroLeaves : List (Nat × Bytes) := (List.range 128).map fun i => (i, hashLeafGf (.turboShake 48) 0 i [zero, zero])
 
 /-- The root of the all-zero stage-`0` tree of height `7`. -/
-def zeroRoot : Bytes := (rootFromOpening 48 0 7 zeroLeaves []).getD []
+def zeroRoot : Bytes := (rootFromOpening (.turboShake 48) 0 7 zeroLeaves []).getD []
 
 /-- The full frontier climbs to a root whatever the leaf digests are: the climb pairs siblings by
 index only. -/
 theorem rootFromOpening_full (f : Nat → Bytes) :
-    (rootFromOpening 48 0 7 ((List.range 128).map fun i => (i, f i)) []).isSome = true := by
+    (rootFromOpening (.turboShake 48) 0 7 ((List.range 128).map fun i => (i, f i)) []).isSome = true := by
   simp [rootFromOpening, climbAll, climb, increasing, List.range_succ]
 
-theorem rootFromOpening_zero : rootFromOpening 48 0 7 zeroLeaves [] = some zeroRoot := by
-  have h := rootFromOpening_full (fun i => hashLeafGf 48 0 i [zero, zero])
+theorem rootFromOpening_zero : rootFromOpening (.turboShake 48) 0 7 zeroLeaves [] = some zeroRoot := by
+  have h := rootFromOpening_full (fun i => hashLeafGf (.turboShake 48) 0 i [zero, zero])
   unfold zeroRoot zeroLeaves
   revert h
-  cases rootFromOpening 48 0 7 ((List.range 128).map fun i => (i, hashLeafGf 48 0 i [zero, zero])) [] with
+  cases rootFromOpening (.turboShake 48) 0 7 ((List.range 128).map fun i => (i, hashLeafGf (.turboShake 48) 0 i [zero, zero])) [] with
   | none => intro h; exact absurd h (by decide)
   | some v => intro _; rfl
 
@@ -156,9 +156,9 @@ theorem zip_replicate {α β : Type} (b : β) : ∀ l : List α, l.zip (List.rep
 set_option maxRecDepth 20000 in
 theorem queryPhase_zero (rFold : List (E × E)) (hr : rFold.length = 1) (fin : List E)
     (hfin : ∀ x ∈ fin, x = zero) :
-    queryPhase 48 row13 zeroRoot zeroPf rFold fin (List.range 128) = .ok () := by
+    queryPhase (.turboShake 48) row13 zeroRoot zeroPf rFold fin (List.range 128) = .ok () := by
   have hleaves : (((List.range 128).zip (List.replicate 128 [(zero : GF2_64), zero])).map
-      fun (q, f) => (q, hashLeafGf 48 0 q f)) = zeroLeaves := by
+      fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f)) = zeroLeaves := by
     have h := zip_replicate [(zero : GF2_64), zero] (List.range 128)
     rw [List.length_range] at h
     rw [h, List.map_map]; rfl
@@ -248,7 +248,7 @@ theorem length_le_sum {α : Type} (f : α → Nat) : ∀ (l : List α) (a : α),
 
 theorem baseFoldOf_zero (η α : E) (rFold : List (E × E)) (hr : rFold.length = 1) (fin : List E)
     (hfin : ∀ x ∈ fin, x = zero) :
-    baseFoldOf 48 row13 zeroRoot zeroPf η α rFold fin (List.range 128) = true := by
+    baseFoldOf (.turboShake 48) row13 zeroRoot zeroPf η α rFold fin (List.range 128) = true := by
   unfold baseFoldOf; rw [queryPhase_zero rFold hr fin hfin]
 
 /-- **Without the length premise the hypothesis is false at the running query phase.** At the
@@ -264,7 +264,7 @@ theorem unrestricted_final_refuted (trueFinals : List (List (E × E) → List E)
       ∃ (badFold : List (E × E) → Bool) (goodFib : List (E × E) → Nat → Bool),
         (∀ rFold qIdx, rFold.length = row13.shape.totalFolds →
           (∀ tf ∈ trueFinals, finalOf rFold ≠ tf rFold) →
-          baseFoldOf 48 row13 zeroRoot zeroPf η α rFold (finalOf rFold) qIdx = true →
+          baseFoldOf (.turboShake 48) row13 zeroRoot zeroPf η α rFold (finalOf rFold) qIdx = true →
             badFold rFold = true ∨ qIdx.all (goodFib rFold) = true) ∧
         ((tuples (coinPairs BinExt320.elems BinExt320.elems) row13.shape.totalFolds).filter
             badFold).length * 2 ^ 640 ≤ row13.shape.mcaNum * (2 ^ 640) ^ row13.shape.totalFolds ∧
@@ -292,7 +292,7 @@ fibers at every fold coin. -/
 theorem CWYZ26_needs_zero_member (trueFinals : List (List (E × E) → List E))
     (hmiss : ∀ rFold, ∀ tf ∈ trueFinals, tf rFold ≠ List.replicate (2 ^ 6 + 1) zero)
     (merkleCollision : Prop) (hnc : ¬ merkleCollision) (η α : E) :
-    ¬ CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf 48 row13 zeroRoot zeroPf η α) trueFinals
+    ¬ CWYZ26_AffineBaseFoldSound row13.shape (baseFoldOf (.turboShake 48) row13 zeroRoot zeroPf η α) trueFinals
       merkleCollision := by
   rintro ⟨_, h⟩
   obtain ⟨badFold, goodFib, ha, hb, hc⟩ := h hnc fun _ => List.replicate (2 ^ 6 + 1) zero

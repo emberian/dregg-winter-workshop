@@ -1,4 +1,7 @@
 import Dsig.Emit.Duplex
+import Dsig.Emit.Keccak256
+import Dsig.ConcreteSecurity.EverydayRows
+import Dsig.ConcreteSecurity.CommonRows
 import Dsig.ConcreteSecurity.BinPcsShipped
 
 /-!
@@ -10,14 +13,15 @@ on the bytes the Rust writes: `BinPcsParams::descriptor_words`, the commitment r
 way, over the word duplex of `dsig_field::Duplex` (`Dsig.Emit.Duplex`), and every
 check `verify_inner` makes is made here in the same order with the same refusal (`Err`).
 
-* The Merkle digest width `db` (`DigestWidth`, `32`, `40` or `48` bytes: `digestWidths`) is an
-  explicit argument of every definition that reads, hashes or absorbs a digest. A row's own width is
-  `r.target.digestBytes`; a descriptor binds the width it was made at (`widthCode`), and
-  `verifyDescriptor` reads it from there. At `db = 48` every byte is the one before the width was a
-  parameter.
+* The Merkle hash suite `ms : MerkleSuite` (`BinMerkleHash`: TurboSHAKE256 or Keccak-256 trees at a
+  digest width `ms.db` of `32`, `40` or `48` bytes, `digestWidths`) is an explicit argument of every
+  definition that hashes; the ones that only read or absorb a digest take the width `db`. A
+  TurboSHAKE row's suite is `.turboShake r.target.digestBytes`; a descriptor binds the suite it was
+  made at (`widthCode`, the Keccak bit), and `verifyDescriptor` reads it from there
+  (`suiteOf`). At `.turboShake 48` every byte is the one before the suite was a parameter.
 * `decodeProof db` is `BinPcsProof::from_bytes(_, db)`; `verifyDescriptor` reads the descriptor and
   takes the parameters from the plan table (`shippedRows`), refusing a descriptor that is not the
-  table's row for its size and target at its width (`BinPcsParams::canonical`).
+  table's row for its size and target at its suite (`BinPcsParams::canonical`).
 * `coins` replays the transcript: `bind_pcs_statement`, the lanes, `eta`, `alpha`, the fold
   rounds' `(alpha_j, beta_j)` with the inner roots between stages, the final polynomial, the tail
   rounds' `r_j`, the grinding word and the query indices.
@@ -42,7 +46,9 @@ namespace Dsig.Spine.BinPcsVerify
 set_option autoImplicit false
 
 open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit Dsig.Crypto.RingSwitchSubfield
-open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows)
+open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayChainRows everydayOffchainRows
+  everydayHidingChainRows everydayHidingOffchainRows commonChainRows commonOffchainRows commonHidingChainRows
+  commonHidingOffchainRows)
 open Dsig.Piop.Twist (tuples)
 open Dsig.ConcreteSecurity (Frac words)
 open Dsig.Emit.Duplex (Permutation)
@@ -122,6 +128,23 @@ theorem widthOfCode_widthCode {db : Nat} (h : db ∈ digestWidths) : widthOfCode
 
 /-- At `48` bytes the descriptor's encoding word is `0`, as before the width was a parameter. -/
 example : 4 * widthCode 48 = 0 := rfl
+
+/-- The Merkle hash suite (`BinMerkleHash`): TurboSHAKE256 or Keccak-256 trees, at a digest width in
+bytes. -/
+inductive MerkleSuite
+  | turboShake (db : Nat)
+  | keccak (db : Nat)
+  deriving DecidableEq, Repr
+
+/-- The suite's digest width in bytes. -/
+def MerkleSuite.db : MerkleSuite → Nat
+  | .turboShake db => db
+  | .keccak db => db
+
+/-- `uses_keccak_merkle` as a descriptor bit. -/
+def MerkleSuite.keccakBit : MerkleSuite → Nat
+  | .turboShake _ => 0
+  | .keccak _ => 1
 
 /-! ## The transcript (`dsig_field::Duplex`, `BinTranscript`) -/
 
@@ -295,26 +318,41 @@ def d0 (r : Row) : Nat := r.shape.d0
 /-- `"binpcs/4"` read as a little-endian `u64` (`pcs::DESCRIPTOR_VERSION`). -/
 def descriptorVersion : Nat := leNat (lbl "binpcs/4")
 
-/-- `BinPcsParams::descriptor_words` at a plan-table row and digest width `db` (merged encoding `0`,
-TurboSHAKE256 trees, the width's code times `4`, coset offset `2^d0`). -/
-def descriptorWords (db : Nat) (r : Row) : List Nat :=
+/-- `BinPcsParams::descriptor_words` at a plan-table row and Merkle suite (merged encoding `0`, `2` for
+Keccak trees, the width's code times `4`, coset offset `2^d0`). -/
+def descriptorWords (ms : MerkleSuite) (r : Row) : List Nat :=
   [descriptorVersion, r.bitVars, r.logInvRate, r.queries, tag r.target, r.powBits, r.finalVars,
-    4 * widthCode db, 2 ^ d0 r, r.folds.length] ++ r.folds
+    2 * ms.keccakBit + 4 * widthCode ms.db, 2 ^ d0 r, r.folds.length] ++ r.folds
 
 /-- `descriptor_words` serialized as little-endian 64-bit words. -/
-def descriptor (db : Nat) (r : Row) : Bytes :=
-  (descriptorWords db r).flatMap le64
+def descriptor (ms : MerkleSuite) (r : Row) : Bytes :=
+  (descriptorWords ms r).flatMap le64
 
-/-- The row a descriptor names (its size and target), if the plan table has one. -/
+/-- Every row a descriptor may name: the shipped table, then the destination tiers' tables
+(`Everyday80`'s and `common128`'s chain and off-chain rows, transparent and hiding), which hold two
+rows a size. -/
+def descriptorRows : List Row :=
+  shippedRows ++ everydayChainRows ++ everydayOffchainRows ++
+    everydayHidingChainRows ++ everydayHidingOffchainRows ++
+    commonChainRows ++ commonOffchainRows ++ commonHidingChainRows ++
+    commonHidingOffchainRows
+
+/-- The row a descriptor names: among the rows of its size and target (`descriptorRows`), the one
+whose descriptor agrees with it in every word but the suite's, else the first of its size and target
+(whose descriptor `verifyDescriptor` then refuses as `shape`). -/
 def rowOf (desc : Bytes) : Option Row :=
   if desc.length % 8 != 0 || desc.length < 80 then none else
   let bitVars := leNat ((desc.drop 8).take 8)
   let t := leNat ((desc.drop 32).take 8)
-  shippedRows.find? fun r => r.bitVars == bitVars && tag r.target == t
+  let cands := descriptorRows.filter fun r => r.bitVars == bitVars && tag r.target == t
+  let fields := fun (d : Bytes) => d.take 56 ++ d.drop 64
+  (cands.find? fun r => fields (descriptor (.turboShake 48) r) == fields desc) <|> cands.head?
 
-/-- The digest width a descriptor names: the code in its encoding word. -/
-def widthOf (desc : Bytes) : Option Nat :=
-  widthOfCode (leNat ((desc.drop 56).take 8) / 4)
+/-- The Merkle suite a descriptor names in its encoding word: bit `1` Keccak, the width's code
+above it. -/
+def suiteOf (desc : Bytes) : Option MerkleSuite :=
+  let w := leNat ((desc.drop 56).take 8)
+  (widthOfCode (w / 4)).map fun db => if (w / 2) % 2 = 1 then .keccak db else .turboShake db
 
 /-! ## Binary-field helpers -/
 
@@ -535,61 +573,111 @@ def foldFiberGo (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) :
 def foldFiber (tws : Subspaces) (fc : Array (E × E)) (q k step : Nat) (fiber : List E) : E :=
   (foldFiberGo tws fc q k step k 0 fiber.toArray).getD 0 zero
 
-/-! ## Addressed Merkle multi-openings at digest width `db` (`bin_root_from_opening`) -/
+/-! ## Addressed Merkle multi-openings in a hash suite (`BinMerkleHash`, `bin_root_from_opening`) -/
 
 /-- `bin_leaf_addr(tree, index) = (tree << 56) | index` as little-endian bytes. -/
 def leafAddr (tree idx : Nat) : Bytes := le64 (((tree % 256) <<< 56) ||| idx)
 
-/-- `bin_hash_leaf_words`: `TurboSHAKE256(words | leaf address, 0x1A)` squeezed to `db` bytes. -/
-def hashLeafGf [Permutation] (db tree idx : Nat) (vals : List GF2_64) : Bytes :=
-  Permutation.sponge (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A db
+/-- `x.to_be_bytes()` of a `u64`. -/
+def be64 (n : Nat) : Bytes := (le64 n).reverse
 
-/-- `bin_hash_leaf` of extension symbols, squeezed to `db` bytes. -/
-def hashLeafExt [Permutation] (db tree idx : Nat) (vals : List E) : Bytes :=
-  Permutation.sponge (extsBytes vals ++ leafAddr tree idx) 0x1A db
+/-- The Keccak suite's `26`-byte header (`keccak_header`): the domain byte, the tree, level and index
+as big-endian `u64`s, and the branch byte. -/
+def keccakHeader (domain : UInt8) (tree lvl idx : Nat) (branch : UInt8) : Bytes :=
+  [domain] ++ be64 tree ++ be64 lvl ++ be64 idx ++ [branch]
 
-/-- `bin_hash_node`: `TurboSHAKE256(l | r | tree | level | index, 0x1B)` squeezed to `db` bytes; with
-`db`-byte children the input is `2 db + 24` bytes. -/
-def hashNode [Permutation] (db tree lvl idx : Nat) (l r : Bytes) : Bytes :=
-  Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B db
+/-- `keccak_digest`: `keccak256(header | body)` at branch `0`, and above `32` bytes the first
+`db - 32` bytes of the same at branch `1` after it. -/
+def keccakDigest (db : Nat) (domain : UInt8) (tree lvl idx : Nat) (body : Bytes) : Bytes :=
+  let first := keccak256 (keccakHeader domain tree lvl idx 0 ++ body)
+  if db ≤ 32 then first.take db
+  else first ++ (keccak256 (keccakHeader domain tree lvl idx 1 ++ body)).take (db - 32)
+
+/-- `BinMerkleHash::hash_leaf(tree, index, payload)`. TurboSHAKE: `TurboSHAKE256(payload | leaf
+address, 0x1A)` squeezed to `db` bytes (`bin_hash_leaf`); Keccak: `keccakDigest` of the payload under
+the header `(0x1A, tree, 0, index)`. -/
+def hashLeaf [Permutation] : MerkleSuite → Nat → Nat → Bytes → Bytes
+  | .turboShake db, tree, idx, payload => Permutation.sponge (payload ++ leafAddr tree idx) 0x1A db
+  | .keccak db, tree, idx, payload => keccakDigest db 0x1A tree 0 idx payload
+
+/-- `hash_field_leaf` of `GF2_64` words: their little-endian bytes as the payload. -/
+def hashLeafGf [Permutation] (ms : MerkleSuite) (tree idx : Nat) (vals : List GF2_64) : Bytes :=
+  hashLeaf ms tree idx (vals.flatMap gfBytes)
+
+/-- `hash_field_leaf` of extension symbols: their limbs' little-endian bytes as the payload. -/
+def hashLeafExt [Permutation] (ms : MerkleSuite) (tree idx : Nat) (vals : List E) : Bytes :=
+  hashLeaf ms tree idx (extsBytes vals)
+
+/-- `BinMerkleHash::hash_node`. TurboSHAKE: `TurboSHAKE256(l | r | tree | level | index, 0x1B)`
+squeezed to `db` bytes (`bin_hash_node`; with `db`-byte children the input is `2 db + 24` bytes);
+Keccak: `keccakDigest` of `l | r` under the header `(0x1B, tree, level, index)` (one `keccak256` at
+`32` bytes). -/
+def hashNode [Permutation] : MerkleSuite → Nat → Nat → Nat → Bytes → Bytes → Bytes
+  | .turboShake db, tree, lvl, idx, l, r => Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B db
+  | .keccak db, tree, lvl, idx, l, r => keccakDigest db 0x1B tree lvl idx (l ++ r)
+
+/-- The TurboSHAKE suite's leaf, as the sponge it is. -/
+theorem hashLeafGf_turboShake [Permutation] (db tree idx : Nat) (vals : List GF2_64) :
+    hashLeafGf (.turboShake db) tree idx vals =
+      Permutation.sponge (vals.flatMap gfBytes ++ leafAddr tree idx) 0x1A db := rfl
+
+theorem hashLeafExt_turboShake [Permutation] (db tree idx : Nat) (vals : List E) :
+    hashLeafExt (.turboShake db) tree idx vals =
+      Permutation.sponge (extsBytes vals ++ leafAddr tree idx) 0x1A db := rfl
+
+/-- The TurboSHAKE suite's node, as the sponge it is. -/
+theorem hashNode_turboShake [Permutation] (db tree lvl idx : Nat) (l r : Bytes) :
+    hashNode (.turboShake db) tree lvl idx l r =
+      Permutation.sponge (l ++ r ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B db := rfl
+
+/-- The Keccak suite's node is the Rust test `keccak_node_is_one_call_at_32_bytes`'s: at `32` bytes
+one `keccak256` of the header `(0x1B, 7, 3, 11, 0)` and the children, at `40` bytes that and the
+first `8` bytes of the branch-`1` call (values from `cast keccak`). -/
+example : hashNode (.keccak 32) 7 3 11 (List.replicate 32 0x09) (List.replicate 32 0x43) =
+    [0x83, 0x4a, 0x6e, 0x08, 0xb8, 0x38, 0x29, 0x83, 0x64, 0x82, 0x45, 0x79, 0x33, 0x53, 0x71, 0x99, 0x9d, 0xaf, 0x4c, 0x73, 0x4b, 0x7e, 0x15, 0xd5, 0x92, 0x17, 0x5e, 0x94, 0x20, 0xa7, 0x18, 0x3f] := by
+  decide +kernel
+
+example : hashNode (.keccak 40) 7 3 11 (List.replicate 40 0x09) (List.replicate 40 0x43) =
+    [0x97, 0x2a, 0x73, 0xfc, 0xbb, 0x09, 0x67, 0xef, 0x48, 0x66, 0xc7, 0x78, 0x1f, 0x28, 0x76, 0x24, 0xb1, 0xae, 0x6f, 0x97, 0x16, 0x2b, 0xfe, 0x51, 0xfa, 0x8f, 0x4d, 0x81, 0xa4, 0x8f, 0x68, 0xc9, 0xc3, 0x87, 0xa9, 0x37, 0xec, 0x23, 0x97, 0xcc] := by
+  decide +kernel
 
 /-- A lone node at heap index `n` climbs to level `lvl` (`half = 2 ^ (h - lvl)`) with the next sibling. -/
-def climbOne [Permutation] (db tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
+def climbOne [Permutation] (ms : MerkleSuite) (tree lvl half n : Nat) (d : Bytes) : List Bytes → Option ((Nat × Bytes) × List Bytes)
   | [] => none
   | s :: ss =>
     let p := n / 2
-    some ((p, if n % 2 == 0 then hashNode db tree lvl (p - half) d s else hashNode db tree lvl (p - half) s d), ss)
+    some ((p, if n % 2 == 0 then hashNode ms tree lvl (p - half) d s else hashNode ms tree lvl (p - half) s d), ss)
 
 /-- One level `lvl` (`half = 2 ^ (h - lvl)`) of the climb: a node with its partner, or with the next sibling. -/
-def climb [Permutation] (db tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climb [Permutation] (ms : MerkleSuite) (tree lvl half : Nat) : List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | [], sibs => some ([], sibs)
-  | [(n, d)], sibs => (climbOne db tree lvl half n d sibs).map fun (x, s) => ([x], s)
+  | [(n, d)], sibs => (climbOne ms tree lvl half n d sibs).map fun (x, s) => ([x], s)
   | (n, d) :: tl@((m, e) :: rest), sibs =>
     if m == n ^^^ 1 then
       let p := n / 2
-      (climb db tree lvl half rest sibs).map fun (l, s) => ((p, hashNode db tree lvl (p - half) d e) :: l, s)
-    else match climbOne db tree lvl half n d sibs with
-      | some (x, s) => (climb db tree lvl half tl s).map fun (l, s) => (x :: l, s)
+      (climb ms tree lvl half rest sibs).map fun (l, s) => ((p, hashNode ms tree lvl (p - half) d e) :: l, s)
+    else match climbOne ms tree lvl half n d sibs with
+      | some (x, s) => (climb ms tree lvl half tl s).map fun (l, s) => (x :: l, s)
       | none => none
 
-def climbAll [Permutation] (db tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
+def climbAll [Permutation] (ms : MerkleSuite) (tree : Nat) : Nat → Nat → List (Nat × Bytes) → List Bytes → Option (List (Nat × Bytes) × List Bytes)
   | 0, _, level, sibs => some (level, sibs)
-  | rem + 1, lvl, level, sibs => match climb db tree lvl (2 ^ rem) level sibs with
-    | some (level, sibs) => climbAll db tree rem (lvl + 1) level sibs
+  | rem + 1, lvl, level, sibs => match climb ms tree lvl (2 ^ rem) level sibs with
+    | some (level, sibs) => climbAll ms tree rem (lvl + 1) level sibs
     | none => none
 
 def increasing : List Nat → Bool
   | a :: tl@(b :: _) => a < b && increasing tl
   | _ => true
 
-/-- `bin_root_from_opening(tree, height, leaves, siblings)` at digest width `db`. -/
-def rootFromOpening [Permutation] (db tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
+/-- `bin_root_from_opening(tree, height, leaves, siblings)` at digest width `ms`. -/
+def rootFromOpening [Permutation] (ms : MerkleSuite) (tree h : Nat) (leaves : List (Nat × Bytes)) (sibs : List Bytes) : Option Bytes :=
   if leaves.isEmpty || !increasing (leaves.map (·.1)) then none
   else if h = 0 then
     if leaves.length = 1 ∧ (leaves.headD (0, [])).1 = 0 ∧ sibs.isEmpty then some (leaves.headD (0, [])).2
     else none
   else if 64 ≤ h ∨ ((leaves.getLast?.map (·.1)).getD 0) >>> h ≠ 0 then none
-  else match climbAll db tree h 1 (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
+  else match climbAll ms tree h 1 (leaves.map fun (i, d) => (2 ^ h + i, d)) sibs with
     | some (level, []) => some (level.headD (0, [])).2
     | _ => none
 
@@ -647,17 +735,17 @@ def rebuildGo (tws : Subspaces) (fc : Array (E × E)) (pf : Proof) :
     | .ok (st, lq, lf) => .ok ((nextQ, fibers) :: st, lq, lf)
 
 /-- The Merkle check of the stages after `0`, tree `s` at height `h - k`. -/
-def merkleGo [Permutation] (db : Nat) (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
+def merkleGo [Permutation] (ms : MerkleSuite) (pf : Proof) : List Nat → Nat → Nat → List (List Nat × List E) → Except Err Unit
   | k :: ks, s, d, (qs, fibers) :: rest =>
-    let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt db s q f)
-    if rootFromOpening db s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
-    then .error (.merkle s) else merkleGo db pf ks (s + 1) (d - k) rest
+    let leaves := (qs.zip (chunks (2 ^ k) fibers)).map fun (q, f) => (q, hashLeafExt ms s q f)
+    if rootFromOpening ms s (d - k) leaves (pf.openings.getD s default).sibs != some (pf.roots.getD (s - 1) [])
+    then .error (.merkle s) else merkleGo ms pf ks (s + 1) (d - k) rest
   | _, _, _, _ => .ok ()
 
 /-- The query phase on the fold challenges `rFold`, the final polynomial `fin` and the sampled
 stage-`0` fiber indices `qIdx`: `OpenedFibers::rebuild`, every stage's Merkle opening, and the last
-stage's folds on `final_codeword`, every digest `db` bytes. -/
-def queryPhase [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
+stage's folds on `final_codeword`, every digest `ms` bytes. -/
+def queryPhase [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof) (rFold : List (E × E)) (fin : List E)
     (qIdx : List Nat) : Except Err Unit :=
   let tws := twBases (d0 r) (wordVars r + 1)
   let fcw := finalCodeword r tws fin
@@ -672,9 +760,9 @@ def queryPhase [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof) (r
   match rebuildGo tws fc pf r.folds.tail 1 f0 qs folds0 with
   | .error e => .error e
   | .ok (stages, lastQ, lastFolds) =>
-    let leaves0 := (qs.zip base).map fun (q, f) => (q, hashLeafGf db 0 q f)
-    if rootFromOpening db 0 (d0 r - f0) leaves0 op0.sibs != some root then .error (.merkle 0)
-    else match merkleGo db pf r.folds.tail 1 (d0 r - f0) stages with
+    let leaves0 := (qs.zip base).map fun (q, f) => (q, hashLeafGf ms 0 q f)
+    if rootFromOpening ms 0 (d0 r - f0) leaves0 op0.sibs != some root then .error (.merkle 0)
+    else match merkleGo ms pf r.folds.tail 1 (d0 r - f0) stages with
     | .error e => .error e
     | .ok () =>
       if (lastQ.zip lastFolds).all fun (pos, f) => fcw.getD pos zero == f then .ok () else .error .finalPoly
@@ -692,11 +780,11 @@ structure Coins where
   qIdx : List Nat
 
 /-- `bind_pcs_statement` (bare opening, without a word claim): descriptor words, claim count,
-each claim's point and value, then the commitment root as `db / 8` words. -/
-def bindStatement [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
-  let t := (t.absorbWords (descriptorWords db r)).absorbWord claims.length
+each claim's point and value, then the commitment root as `ms / 8` words. -/
+def bindStatement [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (t : Transcript) : Transcript :=
+  let t := (t.absorbWords (descriptorWords ms r)).absorbWord claims.length
   let t := claims.foldl (fun t cl => (t.absorbExts cl.1).absorbExt cl.2) t
-  t.absorbDigest db root
+  t.absorbDigest ms.db root
 
 /-- `bind_statement` for an opening inside a proof (`Binding::InProof`): align to a block boundary
 and absorb nothing of the statement. -/
@@ -741,12 +829,12 @@ def sampleQueries [Permutation] (bits : Nat) : Nat → Transcript → List Nat �
     (q :: qs, t)
 
 /-- The transcript of `verify_inner` (bare, internal PoW), replayed from `t`. -/
-def coins [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
-  let t := bindStatement db r root claims t
+def coins [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof) (t : Transcript) : Coins :=
+  let t := bindStatement ms r root claims t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages db pf r.folds.length r.folds 0 0 t
+  let (fs, t) := foldStages ms.db pf r.folds.length r.folds 0 0 t
   let t := t.absorbExts pf.final
   let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
   let (w, t) := (t.absorbWord pf.nonce).drawWord
@@ -756,12 +844,12 @@ def coins [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Clai
 /-- The transcript of `verify_bound` (`Binding::InProof`): the duplex of the proof that holds the
 opening, aligned to a block boundary (`bindBound`) and with nothing of the statement absorbed, then
 the rounds and queries of `coins`. -/
-def coinsBound [Permutation] (db : Nat) (r : Row) (pf : Proof) (t : Transcript) : Coins :=
+def coinsBound [Permutation] (ms : MerkleSuite) (r : Row) (pf : Proof) (t : Transcript) : Coins :=
   let t := bindBound t
   let t := pf.lanes.foldl (fun t s => t.absorbExts s) t
   let (eta, t) := t.challengeExt
   let (alpha, t) := t.challengeExt
-  let (fs, t) := foldStages db pf r.folds.length r.folds 0 0 t
+  let (fs, t) := foldStages ms.db pf r.folds.length r.folds 0 0 t
   let t := t.absorbExts pf.final
   let (ts, t) := runRounds (tailRound pf) (totalFolds r) r.finalVars t
   let (w, t) := (t.absorbWord pf.nonce).drawWord
@@ -770,10 +858,10 @@ def coinsBound [Permutation] (db : Nat) (r : Row) (pf : Proof) (t : Transcript) 
 
 /-- A bound opening draws the coins of a bare one whose bound statement leaves the transcript
 where the alignment does. -/
-theorem coinsBound_eq_coins [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem coinsBound_eq_coins [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (t tBare : Transcript)
-    (hAlign : bindBound t = bindStatement db r root claims tBare) :
-    coinsBound db r pf t = coins db r root claims pf tBare := by
+    (hAlign : bindBound t = bindStatement ms r root claims tBare) :
+    coinsBound ms r pf t = coins ms r root claims pf tBare := by
   unfold coinsBound coins
   rw [hAlign]
 
@@ -828,9 +916,9 @@ def wEvalOf (claims : List (Claim E)) (η α : E) (rp : List E) : E :=
   (claims.foldl (fun (acc, ep) cl => (add acc (frobEval fc rp (cl.1.drop 6) ep), mul ep η)) (zero, one)).1
 
 /-- The query phase as `binPcsVerifyAt`'s `baseFoldAccepts`. -/
-def baseFoldOf [Permutation] (db : Nat) (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E))
+def baseFoldOf [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (pf : Proof) (_ _ : E) (rFold : List (E × E))
     (fin : List E) (qIdx : List Nat) : Bool :=
-  match queryPhase db r root pf rFold fin qIdx with
+  match queryPhase ms r root pf rFold fin qIdx with
   | .ok () => true
   | .error _ => false
 
@@ -850,45 +938,45 @@ def shapeBad (r : Row) (claims : List (Claim E)) (pf : Proof) : Bool :=
     pf.final.length != 2 ^ r.finalVars + 1 || pf.openings.length != r.folds.length
 
 /-- **The verifier** (`verify_inner` without an external PoW header), at a plan-table row and
-digest width `db`. -/
-def verify [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+digest width `ms`. -/
+def verify [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
-  let c := coins db r root claims pf t
+  let c := coins ms r root claims pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOk r claims pf c then .error .sumcheck else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
-  queryPhase db r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-- **The bound verifier** (`pcs::verify_bound`, the opening inside a proof under
 `Binding::InProof`): the checks of `verify`, on the coins the transcript `t` of the proof that
 holds the opening draws after aligning (`coinsBound`). The statement (root and claims) is not
 absorbed: the proof's transcript has bound it before. -/
-def verifyBound [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
+def verifyBound [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E)) (pf : Proof)
     (t : Transcript) : Except Err Unit :=
   if claimsBad r claims then .error .claims else
   if shapeBad r claims pf then .error .shape else
-  let c := coinsBound db r pf t
+  let c := coinsBound ms r pf t
   if !colsOk claims pf then .error .ringSwitch else
   if !sumcheckOk r claims pf c then .error .sumcheck else
   if r.powBits = 0 ∧ pf.nonce ≠ 0 then .error .shape else
   if c.powWord % 2 ^ r.powBits != 0 then .error .pow else
   if !pf.canopies.isEmpty then .error .shape else
-  queryPhase db r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
+  queryPhase ms r root pf (c.rs.take (totalFolds r)) pf.final c.qIdx
 
 /-- **What an accept of the bound verifier is**: each of its checks, on the coins `coinsBound`
 draws. -/
-theorem verifyBound_ok_iff [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
+theorem verifyBound_ok_iff [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
     (pf : Proof) (t : Transcript) :
-    verifyBound db r root claims pf t = .ok () ↔
+    verifyBound ms r root claims pf t = .ok () ↔
       claimsBad r claims = false ∧ shapeBad r claims pf = false ∧ colsOk claims pf = true ∧
-      sumcheckOk r claims pf (coinsBound db r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
-      (coinsBound db r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
-      queryPhase db r root pf ((coinsBound db r pf t).rs.take (totalFolds r)) pf.final
-        (coinsBound db r pf t).qIdx = .ok () := by
+      sumcheckOk r claims pf (coinsBound ms r pf t) = true ∧ (r.powBits = 0 → pf.nonce = 0) ∧
+      (coinsBound ms r pf t).powWord % 2 ^ r.powBits = 0 ∧ pf.canopies = [] ∧
+      queryPhase ms r root pf ((coinsBound ms r pf t).rs.take (totalFolds r)) pf.final
+        (coinsBound ms r pf t).qIdx = .ok () := by
   unfold verifyBound
   dsimp only
   constructor
@@ -921,11 +1009,11 @@ and target at the width it names (`BinPcsParams::canonical`), on the proof
 `BinPcsProof::from_bytes` reads at that width. -/
 def verifyDescriptor [Permutation] (desc root : Bytes) (claims : List (Claim E)) (proof : Bytes) (t : Transcript) :
     Except Err Unit :=
-  match rowOf desc, widthOf desc with
-  | some r, some db =>
-    match decodeProof db proof with
+  match rowOf desc, suiteOf desc with
+  | some r, some ms =>
+    match decodeProof ms.db proof with
     | none => .error .decode
-    | some pf => if descriptor db r != desc then .error .shape else verify db r root claims pf t
+    | some pf => if descriptor ms r != desc then .error .shape else verify ms r root claims pf t
   | _, _ => .error .size
 
 /-! ## The link to `binPcsVerifyAt` -/
@@ -1015,12 +1103,12 @@ read from the proof (`laneEvalsOf`, `ringPOf`, `finalOf`) and the verifier's own
 (`finalEvalOf`, `wEvalOf`) and query phase (`baseFoldOf`); the final polynomial's length, which
 `binPcsVerifyAt` checks, is the one `shapeBad` passed. This is the predicate
 `Row.OpeningSound` bounds over the grinding words and coins. -/
-theorem verify_accept_binPcsVerifyAt [Permutation] (db : Nat) (r : Row) (root : Bytes) (claims : List (Claim E))
-    (pf : Proof) (t : Transcript) (h : verify db r root claims pf t = .ok ()) :
-    let c := coins db r root claims pf t
+theorem verify_accept_binPcsVerifyAt [Permutation] (ms : MerkleSuite) (r : Row) (root : Bytes) (claims : List (Claim E))
+    (pf : Proof) (t : Transcript) (h : verify ms r root claims pf t = .ok ()) :
+    let c := coins ms r root claims pf t
     (c.powWord % 2 ^ r.powBits == 0 &&
       binPcsVerifyAt r.shape claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.eta c.alpha c.rs c.qIdx) = true := by
   dsimp only
   unfold verify at h
@@ -1039,18 +1127,18 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (db : Nat) (r : Row) (root : 
   have hlen : pf.final.length = 2 ^ r.finalVars + 1 :=
     Classical.byContradiction fun hne => hshape (by simp [shapeBad, hne])
   have hcols' : colsOk claims pf = true := by simpa using hcols
-  have hsc' : sumcheckOk r claims pf (coins db r root claims pf t) = true := by simpa using hsc
-  have hpow' : (coins db r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
+  have hsc' : sumcheckOk r claims pf (coins ms r root claims pf t) = true := by simpa using hsc
+  have hpow' : (coins ms r root claims pf t).powWord % 2 ^ r.powBits = 0 := by simpa using hpow
   have hsc'' : claimGo pf (totalFolds r) 0
-      (sigmaOf pf claims.length (coins db r root claims pf t).eta (coins db r root claims pf t).alpha)
-      (coins db r root claims pf t).rs =
+      (sigmaOf pf claims.length (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha)
+      (coins ms r root claims pf t).rs =
     mul (finalEvalOf r.finalVars pf.final
-        (((coins db r root claims pf t).rs.map Prod.fst).drop (totalFolds r)))
-      (wEvalOf claims (coins db r root claims pf t).eta (coins db r root claims pf t).alpha
-        ((coins db r root claims pf t).rs.map Prod.fst)) :=
+        (((coins ms r root claims pf t).rs.map Prod.fst).drop (totalFolds r)))
+      (wEvalOf claims (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha
+        ((coins ms r root claims pf t).rs.map Prod.fst)) :=
     of_decide_eq_true hsc'
-  have hq : baseFoldOf db r root pf (coins db r root claims pf t).eta (coins db r root claims pf t).alpha
-      ((coins db r root claims pf t).rs.take (totalFolds r)) pf.final (coins db r root claims pf t).qIdx = true := by
+  have hq : baseFoldOf ms r root pf (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha
+      ((coins ms r root claims pf t).rs.take (totalFolds r)) pf.final (coins ms r root claims pf t).qIdx = true := by
     unfold baseFoldOf; rw [h]
   simp only [Bool.and_eq_true, beq_iff_eq]
   refine ⟨hpow', ?_⟩
@@ -1058,26 +1146,26 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (db : Nat) (r : Row) (root : 
   refine ⟨⟨⟨hcols', ?_⟩, hlen⟩, hq⟩
   rw [← sigmaOf_eq]
   have hrun := affRun_claimGo pf (totalFolds r)
-    (sigmaOf pf claims.length (coins db r root claims pf t).eta (coins db r root claims pf t).alpha)
-    (coins db r root claims pf t).rs []
+    (sigmaOf pf claims.length (coins ms r root claims pf t).eta (coins ms r root claims pf t).alpha)
+    (coins ms r root claims pf t).rs []
   simp only [List.nil_append] at hrun
   exact hrun.trans (congrArg some hsc'')
 
 /-- **`binPcs_opening_sound` about the verifier that runs.** At every row whose opening statement
 holds (`Row.OpeningSound`: every shipped row, `shippedRows_opening_sound`, and every Everyday80 row,
-`everyday*Rows_opening`), at every digest width `db`, with the
+`everyday*Rows_opening`), at every digest width `ms`, with the
 verifier's own pieces in `binPcsVerifyAt` (those `verify_accept_binPcsVerifyAt` shows an accept of
 `verify` reaches) and the proof's messages as the prover strategy, the grinding check and the
 soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
 collision. -/
-theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound [Permutation] (ms : MerkleSuite) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List BinPcsMember)
     (hhonest : ∀ m ∈ members, m.Honest r.shape claims (finalEvalOf r.finalVars) (wEvalOf claims))
-    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf db r root pf η α)
+    (hbf : ∀ η α, CWYZ26_AffineBaseFoldSound r.shape (baseFoldOf ms r root pf η α)
       (members.map BinPcsMember.trueFinal) merkleCollision)
     (hfalse : ∀ m ∈ members, ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m.wTable))
     (hnocoll : ¬ merkleCollision) :
@@ -1089,12 +1177,12 @@ theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r.OpeningS
     let accPow := AllCoinsPow.filter fun c =>
       (c.1 % 2 ^ r.powBits == 0) &&
       binPcsVerifyAt p claims (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf)
-        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
+        (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf ms r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
   hr N hN claims hK hclLen
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
-    (baseFoldOf db r root pf) merkleCollision members hhonest hbf hfalse hnocoll
+    (baseFoldOf ms r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 
 /-! ## The verifier over a permutation
 
@@ -1105,13 +1193,13 @@ Every definition above that permutes takes the instance `[Permutation]`: the tra
 theorems above hold for every instance. -/
 
 /-- The coins `coinsBound` draws with the transcript over the permutation `p`. -/
-abbrev coinsBoundP (p : KeccakState → KeccakState) : Nat → Row → Proof → Transcript → Coins :=
+abbrev coinsBoundP (p : KeccakState → KeccakState) : MerkleSuite → Row → Proof → Transcript → Coins :=
   @coinsBound (Permutation.of p)
 
 /-- **The bound verifier over the permutation `p`**: the transcript's calls and every Merkle hash
 over `p`, and the sponge over `p` in place of `TurboSHAKE256`. -/
 abbrev verifyBoundP (p : KeccakState → KeccakState) :
-    Nat → Row → Bytes → List (Claim E) → Proof → Transcript → Except Err Unit :=
+    MerkleSuite → Row → Bytes → List (Claim E) → Proof → Transcript → Except Err Unit :=
   @verifyBound (Permutation.of p)
 
 /-- The deployed bound verifier is the one over `Keccak-p[1600, 12]`. -/

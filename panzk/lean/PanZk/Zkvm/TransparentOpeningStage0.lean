@@ -4,7 +4,7 @@ import PanZk.Zkvm.TransparentOpeningClimb
 /-! # Stage `0` from the derivation: its folds and its opening to the root
 
 `opening_stage0`: for the book the emitter writes, in an accepted run over the real sponge, the
-opening's stage `0` opens the leaves `(q, hashLeafGf 48 0 q f)` of its queries `q` (the query list's
+opening's stage `0` opens the leaves `(q, hashLeafGf (.turboShake 48) 0 q f)` of its queries `q` (the query list's
 cells) and base fibers `f` (`arenaProof`'s base symbols in chunks of `2 ^ f0`) to the root
 (`StagesOk`'s second conjunct), and its fold table (`fold0Tab`: the stage's table, or the final
 codeword's cells at the queries when it is the only stage) holds `foldFiber` of each base fiber on
@@ -77,10 +77,10 @@ theorem chunks_range' {α : Type} (n K : Nat) (hn : 0 < n) (g : Nat → α) :
 /-- **A leaf digest on words.** `hashLeafGf 0 q` of the fiber whose symbols are the words `ws` is the
 first six lanes of the program's sponge over `ws` and `q` under `0x1A`. -/
 theorem hashLeafGf_words (ws : List (BitVec 64)) (qw : BitVec 64) :
-    hashLeafGf 48 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
+    hashLeafGf (.turboShake 48) 0 qw.toNat (ws.map fun w => Dsig.BinField.GF2_64.ofNat w.toNat) =
       dig6 (stAfter (ws ++ [qw]) 0x1A ((ws ++ [qw]).length / 17 + 1) ((ws ++ [qw]).length / 17 + 1)) := by
   rw [← sponge_words]
-  unfold hashLeafGf
+  rw [Dsig.Spine.BinPcsVerify.hashLeafGf_turboShake]
   have hsp : (Dsig.Emit.Duplex.Permutation.keccak).sponge = Dsig.Emit.turboShake256List := rfl
   rw [hsp]
   congr 1
@@ -145,7 +145,7 @@ theorem sampleQueries_lt [Dsig.Emit.Duplex.Permutation] (bits : Nat) : ∀ (n : 
 
 theorem coinsBound_qIdx [Dsig.Emit.Duplex.Permutation] (r : Row) (pf : Dsig.Spine.BinPcsVerify.Proof)
     (t : Dsig.Spine.BinPcsVerify.Transcript) :
-    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound 48 r pf t).qIdx =
+    ∃ t', (Dsig.Spine.BinPcsVerify.coinsBound (.turboShake 48) r pf t).qIdx =
       (Dsig.Spine.BinPcsVerify.sampleQueries (d0 r - r.folds.headD 0) r.queries t').1 := ⟨_, rfl⟩
 
 theorem flatMap_two_zero {α β : Type} (f g : α → β) (a : α) (l : List α) :
@@ -233,8 +233,8 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
       ((arenaProof r heap).openings.headD default).base)).map (fun (q, f) =>
         foldFiber (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
           q (r.folds.headD 0) 0 (f.map ofLimb0)) ∧
-    rootFromOpening 48 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
-      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf 48 0 q f))
+    rootFromOpening (.turboShake 48) 0 (d0 r - r.folds.headD 0) (((queryList r heap).zip (chunks (2 ^ r.folds.headD 0)
+      ((arenaProof r heap).openings.headD default).base)).map fun (q, f) => (q, hashLeafGf (.turboShake 48) 0 q f))
       ((arenaProof r heap).openings.headD default).sibs = some (digestW (heapStream heap 0#64) (rootWord r)) := by
   obtain ⟨hne, hsum, hk, hh, hnq, hnqq, -, -, hsC⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
@@ -424,7 +424,7 @@ theorem opening_stage0 (steps : List Step) (calls : List (Nat × Bool)) (op : Op
     · exact hqne h
     · rw [hql] at hqne; simp at h hqne; omega
   · rw [List.map_map]
-    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf 48 0 x.1 x.2)) = Prod.fst :=
+    have : ((fun x : Item => x.1) ∘ fun x : Nat × List Dsig.BinField.GF2_64 => (x.1, hashLeafGf (.turboShake 48) 0 x.1 x.2)) = Prod.fst :=
       funext fun _ => rfl
     rw [this, List.map_fst_zip (by omega)]
     exact hinc

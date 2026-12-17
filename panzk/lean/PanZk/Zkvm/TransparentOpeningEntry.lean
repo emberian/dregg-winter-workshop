@@ -618,7 +618,7 @@ theorem obligations_coins (steps : List Step) (calls : List (Nat × Bool)) (op :
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
-    Dsig.Spine.BinPcsVerify.coinsBound 48 r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
+    Dsig.Spine.BinPcsVerify.coinsBound (.turboShake 48) r (TransparentOpeningSound.arenaProof r heap) (TransparentOpeningSound.resumed ks) =
       TransparentOpeningSound.coinsAt r (heapStream heap 0#64) := by
   obtain ⟨hplan, hco, -, hcalls⟩ := opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
     hstatus

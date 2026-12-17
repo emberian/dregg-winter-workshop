@@ -739,14 +739,14 @@ theorem coinsBound_runT (r : Row) (W : Nat → BitVec 64) (offs : StreamOffsets)
     (hroots : ∀ s, pf.roots.getD s [] = digestOf W offs.innerRoots[s]?)
     (hfin : pf.final = (List.range (2 ^ r.finalVars + 1)).map fun i => extW W (offs.finalPos + 5 * i))
     (hnon : pf.nonce = (W offs.noncePos).toNat) (t : Transcript) :
-    coinsBound 48 r pf t =
+    coinsBound (.turboShake 48) r pf t =
       mkCoins r (fun k => ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD k 0).toNat)
         ((List.range r.queries).map fun i => qv (Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0)
           ((runT ((coinsO r offs).map (OEv.inst W)) (Dsig.Spine.BinPcsVerify.bindBound t)).1.getD (coinWords r + i) 0)) := by
   unfold coinsBound
   generalize Dsig.Spine.BinPcsVerify.bindBound t = t0
   obtain ⟨L1, L2⟩ := lanes_runT W offs t0
-  dsimp only
+  dsimp only [Dsig.Spine.BinPcsVerify.MerkleSuite.db]
   rw [hl, L1, challengeExt_runT]
   dsimp only
   rw [challengeExt_runT]
@@ -906,7 +906,7 @@ theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : K
       (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
       (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
       (openingPlan r).lanes st) :
-    coinsBound 48 r (arenaProof r heap) (resumed ks) = coinsAt r (heapStream heap 0#64) := by
+    coinsBound (.turboShake 48) r (arenaProof r heap) (resumed ks) = coinsAt r (heapStream heap 0#64) := by
   have hpf := coinsBound_runT r (heapStream heap 0#64) (openingPlan r).offsets (arenaProof r heap) rfl
     (fun i => by
       show ((openingPlan r).offsets.sumcheck.map _).getD i _ = _

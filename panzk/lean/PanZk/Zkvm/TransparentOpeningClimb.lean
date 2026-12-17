@@ -146,7 +146,7 @@ theorem climbQ_split (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64)
 
 theorem qstep_merge (tree lvl half n : Nat) (d e : Bytes) (r : List Item) (S : List Bytes) :
     qstep tree lvl half ((n, d) :: (n ^^^ 1, e) :: r) S =
-      some (r, (n / 2, hashNode 48 tree (if n / 2 < half then lvl + 1 else lvl)
+      some (r, (n / 2, hashNode (.turboShake 48) tree (if n / 2 < half then lvl + 1 else lvl)
         (n / 2 - if n / 2 < half then half / 2 else half) d e), S,
         if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
   simp only [qstep, beq_self_eq_true, ite_true]
@@ -155,7 +155,7 @@ theorem qstep_merge (tree lvl half n : Nat) (d e : Bytes) (r : List Item) (S : L
 theorem qstep_single (tree lvl half n : Nat) (d : Bytes) (r : List Item) (S : List Bytes)
     (hr : ∀ m e r', r = (m, e) :: r' → m ≠ n ^^^ 1) :
     qstep tree lvl half ((n, d) :: r) S =
-      (climbOne 48 tree (if n / 2 < half then lvl + 1 else lvl) (if n / 2 < half then half / 2 else half) n d S).map
+      (climbOne (.turboShake 48) tree (if n / 2 < half then lvl + 1 else lvl) (if n / 2 < half then half / 2 else half) n d S).map
         fun (x, s) => (r, x, s, if n / 2 < half then lvl + 1 else lvl, if n / 2 < half then half / 2 else half) := by
   cases r with
   | nil => simp only [qstep]; split <;> simp_all
@@ -267,9 +267,9 @@ theorem climb_step (E : Env) (rid tree rootPos : Nat) (htree : tree < 2 ^ 64) (h
     simp only [Bool.false_eq_true, ite_false] at hT1 hroot hnext
     let D := dig6 fun k => cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
     let sb := sibAt E.heap (E.w 4) (E.w 2).toNat
-    let OUT := if N.toNat % 2 == 0 then hashNode 48 tree cl (N.toNat / 2 - ch) D sb
-      else hashNode 48 tree cl (N.toNat / 2 - ch) sb D
-    have hsel : hashNode 48 tree cl (N.toNat / 2 - ch)
+    let OUT := if N.toNat % 2 == 0 then hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch) D sb
+      else hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch) sb D
+    have hsel : hashNode (.turboShake 48) tree cl (N.toNat / 2 - ch)
         (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 4 + (E.w 2 <<< 1 + E.w 2)) k
           else cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k))
         (dig6 fun k => if N.getLsbD 0 = true then cellWord E.heap (E.w 3 + E.w 0 <<< 2) (1 + k)
@@ -411,7 +411,7 @@ theorem climb_root (heap : BitVec 64 → BitVec 64 × BitVec 64) (tree h rootPos
     (hG : ClimbG heap tree rootPos 0#64 (BitVec.ofNat 64 K) [0#64, pQ, pSib, nsib, 1#64, BitVec.ofNat 64 (2 ^ (h - 1))])
     (h0 : 0 < h) (h56 : h ≤ 56) (hQ : climbQ heap pQ 0 K = leaves.map fun (i, d) => (2 ^ h + i, d))
     (hne : leaves ≠ []) (hinc : increasing (leaves.map (·.1)) = true) (hlt : ∀ x ∈ leaves, x.1 < 2 ^ h) :
-    rootFromOpening 48 tree h leaves (sibsOf heap pSib 0 nsib.toNat) =
+    rootFromOpening (.turboShake 48) tree h leaves (sibsOf heap pSib 0 nsib.toNat) =
       some (dig6 fun k => heapStream heap 0#64 (rootPos + k)) := by
   have hKl : K = leaves.length := by
     have := congrArg List.length hQ
@@ -573,7 +573,7 @@ theorem opening_roots (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
           leaves.map (fun (i, d) => (2 ^ ((qpStages r (openingPlan r)).getD s default).h + i, d)) →
         leaves ≠ [] → increasing (leaves.map (·.1)) = true →
         (∀ x ∈ leaves, x.1 < 2 ^ ((qpStages r (openingPlan r)).getD s default).h) →
-        rootFromOpening 48 s ((qpStages r (openingPlan r)).getD s default).h leaves
+        rootFromOpening (.turboShake 48) s ((qpStages r (openingPlan r)).getD s default).h leaves
           ((List.range (hv heap (openingPlan r).arena s 2).toNat).map fun i =>
             TransparentOpeningSound.digestW (heapStream heap 0#64) (2 * ((hv heap (openingPlan r).arena s 3).toNat + 3 * i))) =
           some (TransparentOpeningSound.digestW (heapStream heap 0#64) ((qpStages r (openingPlan r)).getD s default).rootPos) := by

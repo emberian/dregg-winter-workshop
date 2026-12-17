@@ -547,8 +547,8 @@ theorem inAt_short (p : KeccakState → KeccakState) (m : List UInt8) (d : UInt8
 `db` output bytes. -/
 theorem hashNode_eq [H : Permutation] (db tree lvl idx : Nat) (hdb : db ≤ 48) (a b : Bytes)
     (ha : a.length = db) (hb : b.length = db) :
-    hashNode db tree lvl idx a b = (output (H.perm (nodeIn tree lvl idx a b))).take db := by
-  unfold hashNode
+    hashNode (.turboShake db) tree lvl idx a b = (output (H.perm (nodeIn tree lvl idx a b))).take db := by
+  show H.sponge (a ++ b ++ le64 tree ++ le64 lvl ++ le64 idx) 0x1B db = _
   rw [H.sponge_eq, spongeWith_eq _ _ _ _ (by omega),
     inAt_short _ _ _ (by rw [length_nodeMsg _ _ _ _ _ _ ha hb]; omega)]
   rfl
@@ -591,8 +591,8 @@ def leafMsg (q : Nat) : Bytes := (fiber r sym q).flatMap gfBytes ++ leafAddr 0 q
 
 /-- The `db`-byte digest of the node at height `h` and index `idx` of the stage-`0` tree of `sym`. -/
 def nodeD : Nat → Nat → Bytes
-  | 0, q => hashLeafGf db 0 q (fiber r sym q)
-  | h + 1, idx => hashNode db 0 (h + 1) idx (nodeD h (2 * idx)) (nodeD h (2 * idx + 1))
+  | 0, q => hashLeafGf (.turboShake db) 0 q (fiber r sym q)
+  | h + 1, idx => hashNode (.turboShake db) 0 (h + 1) idx (nodeD h (2 * idx)) (nodeD h (2 * idx + 1))
 
 /-- The permutation calls that compute `nodeD h idx`: a leaf's sponge calls, a node's one call. -/
 def nodeCalls : Nat → Nat → List (KeccakState × KeccakState)
