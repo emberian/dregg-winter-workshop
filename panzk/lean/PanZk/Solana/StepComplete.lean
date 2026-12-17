@@ -85,20 +85,21 @@ def termOut (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (img 
     (av : Fin 1024 → BitVec 64) : Fin 1024 → BitVec 64 := fun i =>
   accSum add (av i) (xv (fill img.length b img) (rootBase img.length b) i.val)
 
-/-- **A trace holding a term's values satisfies it.** -/
-theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Nat → BitVec 64,
-    ∀ (b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Fin 1024 → BitVec 64)
-      (w : Nat → BitVec 64), 0 < img.length → img.length ≤ 2 ^ 32 →
-      (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k) →
-      (∀ i, w (accAt A i) = av i) →
+/-- **A trace holding a term's values satisfies it**, for compression values `fill` under which
+the term's compressions hold (`hI`). -/
+theorem term_of_val_at (fill : Nat → Nat → Bytes → Nat → BitVec 64) (b : Nat) (img : Bytes) (add : Bool)
+    (A : Nat × Nat) (av : Fin 1024 → BitVec 64) (w : Nat → BitVec 64)
+    (hI : ∀ w : Nat → BitVec 64, TermBase img.length w b img →
+      (∀ k, rootBase img.length b ≤ k → k < accBase img.length b → w k = fill img.length b img k) →
+      ∀ x ∈ termInsts img.length b, InstSat w x)
+    (hv : ∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k)
+    (hA : ∀ i, w (accAt A i) = av i) :
       (∀ r ∈ termFixed img.length b, r.Sat w) ∧
       (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
       (∀ x ∈ termInsts img.length b, InstSat w x) ∧
       (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
       imageOf w (imageBase b) img.length = img ∧
       ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := by
-  obtain ⟨fill, hfill⟩ := term_complete htree
-  refine ⟨fill, fun b img add A av w hl hl' hv hA => ?_⟩
   obtain ⟨l0, l1, l2, l3, l4⟩ := term_layout img.length b
   have cc : constCount = 80 := rfl
   have hw : TermWords img.length w b img := by
@@ -123,15 +124,38 @@ theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Na
       accVal add av (xv (fill img.length b img) (rootBase img.length b)) o := fun o ho => by
     rw [hv _ (by omega) (by omega), termVal, if_neg (by omega), if_neg (by omega), if_neg (by omega),
       if_neg (by omega), if_neg (by omega), if_pos (by omega), Nat.add_sub_cancel_left]
-  obtain ⟨hF, hB, hI⟩ := hfill img.length add A b img hl hl' rfl w hw tree fun i hi => by
+  have hF : ∀ r ∈ termFixed img.length b, r.Sat w := by
+    intro r hr
+    simp only [termFixed, List.mem_append] at hr
+    rcases hr with (hr | hr) | hr
+    · exact constRows_complete b w hw.small hw.ivw r hr
+    · exact maskRows_complete (imageBase b) img w (hw.image _ (Nat.le_refl _)) hw.last r hr
+    · exact xconstRows_complete _ _ w hw.ctr r hr
+  have hB := accBlock_complete add A (rootBase img.length b) (accBase img.length b) w fun i hi => by
     rw [acc (2 * i) (by omega), show accBase img.length b + 2 * i + 1 = accBase img.length b + (2 * i + 1)
       by omega, acc (2 * i + 1) (by omega), accVal_carry _ _ _ _ hi, accVal_sum _ _ _ _ hi, hA, x i hi]
     exact ⟨rfl, rfl⟩
-  refine ⟨hF, hB, hI, fun i => ?_, imageOf_of w _ img fun j hj => by rw [hw.image j (by omega), u_ofU],
+  refine ⟨hF, hB, hI w hw.base tree, fun i => ?_, imageOf_of w _ img fun j hj => by rw [hw.image j (by omega), u_ofU],
     hw.image⟩
   rw [accAt_sumAcc, sumLoc, show accBase img.length b + 2 * i.val + 1 = accBase img.length b + (2 * i.val + 1)
     by omega, acc _ (by omega), accVal_sum _ _ _ _ i.isLt]
   rfl
+
+/-- **A trace holding a term's values satisfies it**, with `TreeFill`'s compression values. -/
+theorem term_of_val (htree : TreeFill) : ∃ fill : Nat → Nat → Bytes → Nat → BitVec 64,
+    ∀ (b : Nat) (img : Bytes) (add : Bool) (A : Nat × Nat) (av : Fin 1024 → BitVec 64)
+      (w : Nat → BitVec 64), 0 < img.length → img.length ≤ 2 ^ 32 →
+      (∀ k, b ≤ k → k < b + termWords img.length → w k = termVal fill b img add av k) →
+      (∀ i, w (accAt A i) = av i) →
+      (∀ r ∈ termFixed img.length b, r.Sat w) ∧
+      (∀ r ∈ (termBlock img.length add A b).unrollAnd, r.Sat w) ∧
+      (∀ x ∈ termInsts img.length b, InstSat w x) ∧
+      (∀ i : Fin 1024, w (accAt (sumAcc img.length b) i) = termOut fill b img add av i) ∧
+      imageOf w (imageBase b) img.length = img ∧
+      ∀ j, j ≤ img.length / 4 → w (imageBase b + j) = ofU (leWord img j) := by
+  obtain ⟨fill, hfill⟩ := htree
+  exact ⟨fill, fun b img add A av w hl hl' hv hA =>
+    term_of_val_at fill b img add A av w (hfill img.length b img hl hl' rfl) hv hA⟩
 
 /-! ## The checks of one change -/
 
