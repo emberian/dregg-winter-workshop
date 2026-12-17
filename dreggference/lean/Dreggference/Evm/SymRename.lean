@@ -1,0 +1,282 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.SymExtend
+import Dreggference.Evm.SymMatch
+
+/-!
+# Renaming observations: one template serves every instance
+
+`rename f` maps every observation index (`Expr.obs`, the return data of a call `Expr.rdsize`,
+`Data.rd`, the observations a tree binds) and every memory snapshot index (`Mem.entry`,
+`Size.entry`) through `f`. A renamed expression read in an environment is the expression read in
+the environment pulled back along `f` (`Expr.eval_rename`, `Env.comap`), and so is a renamed tree's
+run (`Tree.run_rename`).
+
+`lift_rename`: in `exec`, lifting from a state renamed by a shift `(b + ·)` gives the renamed tree,
+and at a stop the renamed stop. So the instance of a segment template at atom base `b`
+(`Seg.segEntryAt b`) is the template (`b = 0`) renamed, and what a receiver proves of the template
+holds of every instance in the environment of its frame.
+-/
+
+namespace Dreggference.Evm.Sym
+
+open Jaune
+
+set_option autoImplicit false
+
+mutual
+def Expr.rename (f : Nat → Nat) : Expr → Expr
+  | .lit n => .lit n
+  | .arg b o => .arg (b.rename f) o
+  | .env e => .env e
+  | .obs i => .obs (f i)
+  | .op1 o a => .op1 o (a.rename f)
+  | .op2 o a b => .op2 o (a.rename f) (b.rename f)
+  | .op3 o a b c => .op3 o (a.rename f) (b.rename f) (c.rename f)
+  | .keccak ws => .keccak (ws.rename f)
+  | .load h k => .load (h.rename f) (k.rename f)
+  | .word d => .word (d.rename f)
+  | .rdsize j => .rdsize (f j)
+def Data.rename (f : Nat → Nat) : Data → Data
+  | .nil => .nil
+  | .cons w ws => .cons (w.rename f) (ws.rename f)
+  | .part e s l ws => .part (e.rename f) s l (ws.rename f)
+  | .cd b o l ws => .cd (b.rename f) o l (ws.rename f)
+  | .lit bs ws => .lit bs (ws.rename f)
+  | .rd j o l ws => .rd (f j) o l (ws.rename f)
+  | .zeros l ws => .zeros l (ws.rename f)
+  | .mem h c o l ws => .mem (h.rename f) (c.rename f) o l (ws.rename f)
+def Store.rename (f : Nat → Nat) : Store → Store
+  | .init => .init
+  | .write h k v => .write (h.rename f) (k.rename f) (v.rename f)
+def Mem.rename (f : Nat → Nat) : Mem → Mem
+  | .zero => .zero
+  | .entry b => .entry (f b)
+  | .write h c o d => .write (h.rename f) (c.rename f) o (d.rename f)
+end
+
+def Size.rename (f : Nat → Nat) : Size → Size
+  | .lit n => .lit n
+  | .entry b => .entry (f b)
+  | .after s x l => .after (s.rename f) (x.rename f) l
+
+/-- The environment read through `f`: observation, return data and snapshot `i` are the
+environment's `f i`. -/
+def Env.comap (env : Env) (f : Nat → Nat) : Env :=
+  { env with obs := fun i => env.obs (f i), rd := fun j => env.rd (f j),
+             mem := fun b => env.mem (f b), msize := fun b => env.msize (f b) }
+
+@[simp] theorem Env.comap_ctx (env : Env) (f : Nat → Nat) : (env.comap f).ctx = env.ctx := rfl
+@[simp] theorem Env.comap_store (env : Env) (f : Nat → Nat) : (env.comap f).store = env.store := rfl
+@[simp] theorem Env.comap_obs (env : Env) (f : Nat → Nat) (i : Nat) : (env.comap f).obs i = env.obs (f i) := rfl
+@[simp] theorem Env.comap_rd (env : Env) (f : Nat → Nat) (i : Nat) : (env.comap f).rd i = env.rd (f i) := rfl
+@[simp] theorem Env.comap_mem (env : Env) (f : Nat → Nat) (i : Nat) : (env.comap f).mem i = env.mem (f i) := rfl
+@[simp] theorem Env.comap_msize (env : Env) (f : Nat → Nat) (i : Nat) :
+    (env.comap f).msize i = env.msize (f i) := rfl
+
+mutual
+theorem Expr.eval_rename (env : Env) (f : Nat → Nat) : ∀ e : Expr, (e.rename f).eval env = e.eval (env.comap f)
+  | .lit _ => rfl
+  | .arg b o => by simp only [Expr.rename, Expr.eval, Expr.eval_rename env f b, Env.comap_ctx]
+  | .env _ => rfl
+  | .obs _ => rfl
+  | .op1 o a => by simp only [Expr.rename, Expr.eval, Expr.eval_rename env f a, Env.comap_ctx]
+  | .op2 o a b => by simp only [Expr.rename, Expr.eval, Expr.eval_rename env f a, Expr.eval_rename env f b]
+  | .op3 o a b c => by
+    simp only [Expr.rename, Expr.eval, Expr.eval_rename env f a, Expr.eval_rename env f b,
+      Expr.eval_rename env f c]
+  | .keccak ws => by simp only [Expr.rename, Expr.eval, Data.bytes_rename env f ws]
+  | .load h k => by simp only [Expr.rename, Expr.eval, Store.eval_rename env f h, Expr.eval_rename env f k]
+  | .word d => by simp only [Expr.rename, Expr.eval, Data.bytes_rename env f d]
+  | .rdsize _ => rfl
+theorem Data.bytes_rename (env : Env) (f : Nat → Nat) : ∀ d : Data, (d.rename f).bytes env = d.bytes (env.comap f)
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.rename, Data.bytes, Expr.eval_rename env f w, Data.bytes_rename env f ws]
+  | .part e s l ws => by
+    simp only [Data.rename, Data.bytes, Expr.eval_rename env f e, Data.bytes_rename env f ws]
+  | .cd b o l ws => by
+    simp only [Data.rename, Data.bytes, Expr.eval_rename env f b, Data.bytes_rename env f ws, Env.comap_ctx]
+  | .lit bs ws => by simp only [Data.rename, Data.bytes, Data.bytes_rename env f ws]
+  | .rd j o l ws => by simp only [Data.rename, Data.bytes, Data.bytes_rename env f ws, Env.comap_rd]
+  | .zeros l ws => by simp only [Data.rename, Data.bytes, Data.bytes_rename env f ws]
+  | .mem h c o l ws => by
+    simp only [Data.rename, Data.bytes, Mem.byte_rename env f h, Expr.eval_rename env f c,
+      Data.bytes_rename env f ws]
+theorem Store.eval_rename (env : Env) (f : Nat → Nat) : ∀ h : Store, (h.rename f).eval env = h.eval (env.comap f)
+  | .init => rfl
+  | .write h k v => by
+    funext x
+    simp only [Store.rename, Store.eval, Store.eval_rename env f h, Expr.eval_rename env f k,
+      Expr.eval_rename env f v]
+theorem Mem.byte_rename (env : Env) (f : Nat → Nat) : ∀ h : Mem, (h.rename f).byte env = h.byte (env.comap f)
+  | .zero => rfl
+  | .entry _ => rfl
+  | .write h c o d => by
+    funext j
+    simp only [Mem.rename, Mem.byte, Mem.byte_rename env f h, Expr.eval_rename env f c,
+      Data.bytes_rename env f d]
+end
+
+theorem Size.eval_rename (env : Env) (f : Nat → Nat) : ∀ s : Size, (s.rename f).eval env = s.eval (env.comap f)
+  | .lit _ => rfl
+  | .entry _ => rfl
+  | .after s x l => by simp only [Size.rename, Size.eval, Size.eval_rename env f s, Expr.eval_rename env f x]
+
+mutual
+theorem Expr.rename_comp (f g : Nat → Nat) : ∀ e : Expr, (e.rename f).rename g = e.rename (g ∘ f)
+  | .lit _ => rfl
+  | .arg b o => by simp only [Expr.rename, Expr.rename_comp f g b]
+  | .env _ => rfl
+  | .obs _ => rfl
+  | .op1 o a => by simp only [Expr.rename, Expr.rename_comp f g a]
+  | .op2 o a b => by simp only [Expr.rename, Expr.rename_comp f g a, Expr.rename_comp f g b]
+  | .op3 o a b c => by
+    simp only [Expr.rename, Expr.rename_comp f g a, Expr.rename_comp f g b, Expr.rename_comp f g c]
+  | .keccak ws => by simp only [Expr.rename, Data.rename_comp f g ws]
+  | .load h k => by simp only [Expr.rename, Store.rename_comp f g h, Expr.rename_comp f g k]
+  | .word d => by simp only [Expr.rename, Data.rename_comp f g d]
+  | .rdsize _ => rfl
+theorem Data.rename_comp (f g : Nat → Nat) : ∀ d : Data, (d.rename f).rename g = d.rename (g ∘ f)
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.rename, Expr.rename_comp f g w, Data.rename_comp f g ws]
+  | .part e s l ws => by simp only [Data.rename, Expr.rename_comp f g e, Data.rename_comp f g ws]
+  | .cd b o l ws => by simp only [Data.rename, Expr.rename_comp f g b, Data.rename_comp f g ws]
+  | .lit bs ws => by simp only [Data.rename, Data.rename_comp f g ws]
+  | .rd j o l ws => by simp only [Data.rename, Data.rename_comp f g ws]; rfl
+  | .zeros l ws => by simp only [Data.rename, Data.rename_comp f g ws]
+  | .mem h c o l ws => by
+    simp only [Data.rename, Mem.rename_comp f g h, Expr.rename_comp f g c, Data.rename_comp f g ws]
+theorem Store.rename_comp (f g : Nat → Nat) : ∀ h : Store, (h.rename f).rename g = h.rename (g ∘ f)
+  | .init => rfl
+  | .write h k v => by
+    simp only [Store.rename, Store.rename_comp f g h, Expr.rename_comp f g k, Expr.rename_comp f g v]
+theorem Mem.rename_comp (f g : Nat → Nat) : ∀ h : Mem, (h.rename f).rename g = h.rename (g ∘ f)
+  | .zero => rfl
+  | .entry _ => rfl
+  | .write h c o d => by
+    simp only [Mem.rename, Mem.rename_comp f g h, Expr.rename_comp f g c, Data.rename_comp f g d]
+end
+
+mutual
+theorem Expr.rename_id : ∀ e : Expr, e.rename id = e
+  | .lit _ => rfl
+  | .arg b o => by simp only [Expr.rename, Expr.rename_id b]
+  | .env _ => rfl
+  | .obs _ => rfl
+  | .op1 o a => by simp only [Expr.rename, Expr.rename_id a]
+  | .op2 o a b => by simp only [Expr.rename, Expr.rename_id a, Expr.rename_id b]
+  | .op3 o a b c => by simp only [Expr.rename, Expr.rename_id a, Expr.rename_id b, Expr.rename_id c]
+  | .keccak ws => by simp only [Expr.rename, Data.rename_id ws]
+  | .load h k => by simp only [Expr.rename, Store.rename_id h, Expr.rename_id k]
+  | .word d => by simp only [Expr.rename, Data.rename_id d]
+  | .rdsize _ => rfl
+theorem Data.rename_id : ∀ d : Data, d.rename id = d
+  | .nil => rfl
+  | .cons w ws => by simp only [Data.rename, Expr.rename_id w, Data.rename_id ws]
+  | .part e s l ws => by simp only [Data.rename, Expr.rename_id e, Data.rename_id ws]
+  | .cd b o l ws => by simp only [Data.rename, Expr.rename_id b, Data.rename_id ws]
+  | .lit bs ws => by simp only [Data.rename, Data.rename_id ws]
+  | .rd j o l ws => by simp only [Data.rename, Data.rename_id ws]; rfl
+  | .zeros l ws => by simp only [Data.rename, Data.rename_id ws]
+  | .mem h c o l ws => by simp only [Data.rename, Mem.rename_id h, Expr.rename_id c, Data.rename_id ws]
+theorem Store.rename_id : ∀ h : Store, h.rename id = h
+  | .init => rfl
+  | .write h k v => by simp only [Store.rename, Store.rename_id h, Expr.rename_id k, Expr.rename_id v]
+theorem Mem.rename_id : ∀ h : Mem, h.rename id = h
+  | .zero => rfl
+  | .entry _ => rfl
+  | .write h c o d => by simp only [Mem.rename, Mem.rename_id h, Expr.rename_id c, Data.rename_id d]
+end
+
+/-- The shift by `b` has a left inverse, so renaming by it is injective. -/
+theorem shift_left_inv (b : Nat) : (fun x => x - b) ∘ (fun x => b + x) = id := by
+  funext x; simp
+
+theorem Expr.rename_shift_inj {b : Nat} {e e' : Expr}
+    (h : e.rename (b + ·) = e'.rename (b + ·)) : e = e' := by
+  have := congrArg (Expr.rename (· - b)) h
+  rwa [Expr.rename_comp, Expr.rename_comp, shift_left_inv, Expr.rename_id, Expr.rename_id] at this
+
+theorem Expr.rename_shift_eq_iff {b : Nat} {e e' : Expr} :
+    e.rename (b + ·) = e'.rename (b + ·) ↔ e = e' :=
+  ⟨Expr.rename_shift_inj, fun h => h ▸ rfl⟩
+
+def Tree.rename (f : Nat → Nat) : Tree → Tree
+  | .charge n k => .charge n (k.rename f)
+  | .grow n s rs k => .grow n (s.rename f) (rs.map fun r => (r.1.rename f, r.2)) (k.rename f)
+  | .sload key k => .sload (key.rename f) (k.rename f)
+  | .sstore key v k => .sstore (key.rename f) (v.rename f) (k.rename f)
+  | .log ts d k => .log (ts.map (·.rename f)) (d.rename f) (k.rename f)
+  | .branch c nz z => .branch (c.rename f) (nz.rename f) (z.rename f)
+  | .guard c d k => .guard (c.rename f) d (k.rename f)
+  | .eff op args out k => .eff op (args.map (·.rename f)) (out.map f) (k.rename f)
+  | .extcopy args s j k => .extcopy (args.map (·.rename f)) (s.rename f) (f j) (k.rename f)
+  | .call op args s input i n k =>
+    .call op (args.map (·.rename f)) (s.rename f) (input.rename f) (f i) n (k.rename f)
+  | .ret d n => .ret (d.rename f) n
+  | .revert d n => .revert (d.rename f) n
+  | .stop => .stop
+  | .selfdestruct x s => .selfdestruct (x.rename f) (s.rename f)
+  | .invalid => .invalid
+
+theorem map_eval_rename (env : Env) (f : Nat → Nat) (l : List Expr) :
+    (l.map (·.rename f)).map (Expr.eval env) = l.map (Expr.eval (env.comap f)) := by
+  simp [Expr.eval_rename]
+
+/-- **A renamed tree runs as the tree in the environment read through `f`.** -/
+theorem Tree.run_rename (env : Env) (f : Nat → Nat) :
+    ∀ (t : Tree) (e : Frame.State), (t.rename f).run env e = t.run (env.comap f) e := by
+  intro t
+  induction t <;> intro e <;>
+    simp only [Tree.rename, Tree.run, List.map_map, Function.comp_def, Expr.eval_rename,
+      Size.eval_rename, Data.bytes_rename, Env.comap_ctx, Env.comap_rd, Env.comap_obs, *] <;> rfl
+
+/-- The symbolic state renamed: its expressions, memory, size and storage, its next observation
+index and its return data's call. -/
+def SymState.rename (f : Nat → Nat) (σ : SymState) : SymState :=
+  { σ with stack := σ.stack.map (·.rename f), mem := σ.mem.rename f, msize := σ.msize.rename f,
+           store := σ.store.rename f, obs := f σ.obs, rd := σ.rd.map f }
+
+/-- **A frame state is the renamed symbolic state in `env` exactly when it is the symbolic state in
+the environment read through `f`.** -/
+theorem match_rename_iff (env : Env) (f : Nat → Nat) (σ : SymState) (s : Frame.State) :
+    Match env (σ.rename f) s ↔ Match (env.comap f) σ s := by
+  constructor
+  · intro h
+    exact { stack := by rw [h.stack]; simp [SymState.rename, Expr.eval_rename]
+            len := by simpa [SymState.rename] using h.len
+            mem := by rw [h.mem]; simp [SymState.rename, Mem.byte_rename]
+            size := by rw [h.size]; simp [SymState.rename, Size.eval_rename]
+            aligned := by simpa [SymState.rename, Size.eval_rename] using h.aligned
+            store := fun hc k => by
+              have := h.store (by simpa [SymState.rename] using hc) k
+              simpa [SymState.rename, Store.eval_rename] using this
+            rd := fun j hj => by
+              have := h.rd (f j) (by simp [SymState.rename, hj])
+              simpa using this }
+  · intro h
+    exact { stack := by rw [h.stack]; simp [SymState.rename, Expr.eval_rename]
+            len := by simpa [SymState.rename] using h.len
+            mem := by rw [h.mem]; simp [SymState.rename, Mem.byte_rename]
+            size := by rw [h.size]; simp [SymState.rename, Size.eval_rename]
+            aligned := by simpa [SymState.rename, Size.eval_rename] using h.aligned
+            store := fun hc k => by
+              have := h.store (by simpa [SymState.rename] using hc) k
+              simpa [SymState.rename, Store.eval_rename] using this
+            rd := fun j hj => by
+              simp only [SymState.rename, Option.map_eq_some_iff] at hj
+              obtain ⟨j', hj', rfl⟩ := hj
+              simpa using h.rd j' hj' }
+
+/-- **A renamed tree describes the run from the renamed state in `env` exactly when the tree
+describes it from the state in the environment read through `f`.** -/
+theorem cont_rename_iff (env : Env) (f : Nat → Nat) (σ : SymState) (t : Tree) :
+    Cont env (σ.rename f) (t.rename f) ↔ Cont (env.comap f) σ t := by
+  constructor
+  · intro h s hs
+    have := h s ((match_rename_iff env f σ s).2 hs)
+    simpa [SymState.rename, Tree.run_rename] using this
+  · intro h s hs
+    have := h s ((match_rename_iff env f σ s).1 hs)
+    simpa [SymState.rename, Tree.run_rename] using this
+
+end Dreggference.Evm.Sym
