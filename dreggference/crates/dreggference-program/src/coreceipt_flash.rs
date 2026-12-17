@@ -44,6 +44,7 @@ use crate::cpi::{
 };
 use crate::processor::{check_bump, load_config, require_program_owned, verify_token_account};
 
+pub(crate) mod fiat_escrow;
 pub(crate) mod pool5_association;
 pub(crate) mod pool5_ledger;
 pub(crate) mod pool5_short;

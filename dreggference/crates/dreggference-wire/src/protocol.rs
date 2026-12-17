@@ -336,6 +336,15 @@ pub enum DreggError {
     /// A `DRGP5TK1` retained exit ticket or `DRGP5LG1` ledger account is absent, already
     /// present, or belongs to another pool or channel.
     Pool5TicketInvalid = 106,
+    /// A fiat escrow record or claim is malformed, of another pool or escrow, or its funding is
+    /// not the `EXECUTE_POOL5_JOINSPLIT` it names.
+    FiatEscrowInvalid = 107,
+    /// `FiatRelease.endorse64` refused a seat's endorsement.
+    FiatEndorsementRefused = 108,
+    /// `FiatRelease.release64` refused the release.
+    FiatReleaseRefused = 109,
+    /// `FiatRelease.cancel64` refused the reclaim.
+    FiatReclaimRefused = 110,
 }
 
 impl From<crate::pool5::Pool5Error> for DreggError {

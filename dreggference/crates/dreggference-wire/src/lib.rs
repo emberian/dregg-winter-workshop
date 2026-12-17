@@ -23,6 +23,7 @@ pub mod anon_pool;
 #[cfg(feature = "evm-proof")]
 pub mod cohort;
 pub mod coreceipt_flash;
+pub mod fiat_escrow;
 pub mod ed25519_strict;
 pub mod ed448_slash;
 pub mod interchain;

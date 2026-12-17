@@ -40,6 +40,10 @@ def count4 (m : UInt8) : UInt8 :=
 def shapeOk (seats threshold : UInt8) : Bool :=
   seats ≤ 4 && 1 ≤ threshold && threshold ≤ seats && seats < threshold + threshold
 
+/-- `1` when the program records an escrow with this committee shape, else `0`. -/
+@[export dww_fiat_shape]
+def shape64 (seats threshold : UInt8) : UInt8 := if shapeOk seats threshold then 1 else 0
+
 /-- The mask with seat `seat` added, or `0` when the endorsement is refused. -/
 @[export dww_fiat_endorse]
 def endorse64 (status seats endorsed seat sigOk : UInt8) : UInt8 :=
@@ -114,6 +118,26 @@ theorem shapeOk_majority (seats threshold : UInt8) (h : shapeOk seats threshold 
   simp only [UInt8.toNat_add] at hlt'
   simp at h4' h1'
   omega
+
+/-- A recorded escrow's committee has at most four seats and a strict-majority threshold. -/
+theorem shape64_majority {seats threshold : UInt8} (h : shape64 seats threshold = 1) :
+    1 ≤ threshold.toNat ∧ threshold.toNat ≤ seats.toNat ∧ seats.toNat ≤ 4 ∧
+      seats.toNat < 2 * threshold.toNat := by
+  apply shapeOk_majority
+  unfold shape64 at h
+  split at h
+  · assumption
+  · simp at h
+
+/-- A release counts at least `threshold` distinct seats of the committee, which for a recorded
+shape is more than half of it. -/
+theorem release64_majority {status seats threshold endorsed facts : UInt8}
+    (h : release64 status seats threshold endorsed facts = 1) :
+    seats.toNat < 2 * (count4 endorsed).toNat ∧ endorsed >>> seats = 0 := by
+  obtain ⟨_, _, hs, hm, hc⟩ := release64_open h
+  have := shapeOk_majority seats threshold hs
+  have hc' := UInt8.le_iff_toNat_le.mp hc
+  exact ⟨by omega, hm⟩
 
 /-- A released escrow is open no longer: nothing releases it again, and nothing cancels it. -/
 theorem released_is_final (seats threshold endorsed facts ownerCancel : UInt8)

@@ -264,6 +264,7 @@ pub fn process_instruction(
         association::ix::VERIFY_POOL5_ASSOCIATION => {
             coreceipt_flash::pool5_association::verify(program_id, accounts, body)
         }
+        coreceipt_flash::fiat_escrow::OP => coreceipt_flash::fiat_escrow::process(program_id, accounts, body),
         _ => Err(err(DreggError::InvalidInstruction)),
     }
 }
