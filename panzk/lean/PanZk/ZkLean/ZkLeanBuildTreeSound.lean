@@ -502,12 +502,14 @@ def ZkLeanTableSlotCertified (mem : Heap) (bundlePtr : BitVec 64) (CallOk : SRec
       tabFPtr.getLsbD 0 = false ∧
       readHash4 mem fp = readHash4 mem tabFPtr)
 
-private theorem getLsbD_ofNat_false_of_lt {n i : Nat} (hi : i < 64) (h : n < 2 ^ i) :
+/-- Bit `i` of a 64-bit literal below `2 ^ i` is clear. -/
+theorem getLsbD_ofNat_false_of_lt {n i : Nat} (hi : i < 64) (h : n < 2 ^ i) :
     (BitVec.ofNat 64 n).getLsbD i = false := by
   rw [BitVec.getLsbD_ofNat]
   simp only [hi, decide_true, Bool.true_and, Nat.testBit_lt_two_pow h]
 
-private theorem getLsbD_mask_pow2 (k i : Nat) (_hk : k ≤ 64) (hi : i < 64) :
+/-- Bit `i` of the low-`k`-bit mask. -/
+theorem getLsbD_mask_pow2 (k i : Nat) (_hk : k ≤ 64) (hi : i < 64) :
     (BitVec.ofNat 64 (2 ^ k - 1)).getLsbD i = decide (i < k) := by
   rw [BitVec.getLsbD_ofNat]
   simp only [hi, decide_true, Bool.true_and, Nat.testBit_two_pow_sub_one]

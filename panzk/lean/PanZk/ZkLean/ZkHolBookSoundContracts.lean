@@ -1,4 +1,5 @@
 import PanZk.ZkLean.ZkHolBookSoundSem
+import PanZk.ZkLean.ZkLeanBuildTreeSound
 
 /-!
 # `PanZk.ZkLean.ZkHolBookSoundContracts`: 12-Region `zkHolSemBook` Contracts & Table Lookup Theorems
@@ -22,6 +23,9 @@ set_option autoImplicit false
 set_option maxRecDepth 8192
 set_option maxHeartbeats 800000
 
+section ZkHolContractsDraft
+
+/-- `nodeCertArr[0 .. nA - 1]` and `memoCertArr[0 .. nM - 1]` match the `itemPtr` certificates in
 `nodeArr` and `memoArr`, and `stepCertArr[0 .. nS - 1]` matches `stepArr`. -/
 def MemoTablePinned (mem : Heap) (bundlePtr : BitVec 64) : Prop :=
   let nM := (((mem (bundlePtr + 13#64)).2 >>> 16) &&& 0xFFFF#64).toNat
@@ -176,7 +180,7 @@ theorem pack_depth_idx_16 {d i : BitVec 64}
       simp [h16]
   have hHi : ((d ||| (i <<< 16)) >>> 16) = i := by
     apply BitVec.eq_of_getLsbD_eq; intro k hk
-    simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
+    simp only [getLsbD_ushiftRight_add, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft]
     by_cases h48 : k < 48
     · have hk16 : k + 16 < 64 := by omega
       have hge16 : ¬ (k + 16 < 16) := by omega
@@ -292,7 +296,7 @@ theorem encodeHolEnvKey64_parts (isFv : Bool) (envId key32 : Nat)
       simp [h32]
   · apply BitVec.eq_of_getLsbD_eq; intro i hi
     rw [hm32, hm30]
-    simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_and,
+    simp only [getLsbD_ushiftRight_add, BitVec.getLsbD_or, BitVec.getLsbD_and,
       BitVec.getLsbD_shiftLeft]
     by_cases h32 : i < 32
     · have hi32 : i + 32 < 64 := by omega
@@ -353,7 +357,7 @@ theorem decodeRawEnvEntry_encode (isFv : Bool) (envId key32 : Nat) (val : BitVec
     apply BitVec.eq_of_getLsbD_eq; intro i hi
     dsimp only [hiBv]
     rw [hm30]
-    simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_and]
+    simp only [getLsbD_ushiftRight_add, BitVec.getLsbD_or, BitVec.getLsbD_and]
     by_cases hi0 : i = 0
     · subst hi0
       simp only [Nat.zero_add, getLsbD_mask_pow2 30 31 (by decide) (by decide)]
@@ -452,7 +456,7 @@ theorem decodeRawEnvEntry_key_eq {key64 val : BitVec 64}
   refine ⟨hE, hK, ?_⟩
   have hBit62 : key64.getLsbD 62 = true := by
     have hb := congrArg (·.getLsbD 0) hTagBit
-    simpa [BitVec.getLsbD_and, BitVec.getLsbD_ushiftRight] using hb
+    simpa [BitVec.getLsbD_and, getLsbD_ushiftRight_add] using hb
   have hm32 : (0xFFFFFFFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 32 - 1) := by decide
   have hm30 : (0x3FFFFFFF#64 : BitVec 64) = BitVec.ofNat 64 (2 ^ 30 - 1) := by decide
   have hLoBv : BitVec.ofNat 64 (key64 &&& 0xFFFFFFFF#64).toNat = (key64 &&& 0xFFFFFFFF#64) :=
@@ -464,7 +468,7 @@ theorem decodeRawEnvEntry_key_eq {key64 val : BitVec 64}
   have hIsFvEq : decide (((key64 >>> 32).toNat >>> 31) ≠ 0) = key64.getLsbD 63 := by
     have h63 : ((key64 >>> 32) >>> 31) = if key64.getLsbD 63 then 1#64 else 0#64 := by
       apply BitVec.eq_of_getLsbD_eq; intro i hi
-      simp only [BitVec.getLsbD_ushiftRight]
+      simp only [getLsbD_ushiftRight_add]
       by_cases hi0 : i = 0
       · subst hi0; cases hb63 : key64.getLsbD 63 <;> simp [hb63]
       · have hge : ¬ (i + 31 + 32 < 64) := by omega
@@ -484,7 +488,7 @@ theorem decodeRawEnvEntry_key_eq {key64 val : BitVec 64}
   apply BitVec.eq_of_getLsbD_eq; intro i hi
   rw [hm32, hm30]
   simp only [BitVec.getLsbD_or, BitVec.getLsbD_and, BitVec.getLsbD_shiftLeft,
-    BitVec.getLsbD_ushiftRight, getLsbD_mask_pow2 32 i (by decide) hi]
+    getLsbD_ushiftRight_add, getLsbD_mask_pow2 32 i (by decide) hi]
   by_cases h32 : i < 32
   · simp [h32]
   · simp only [h32, decide_false, Bool.and_false, Bool.false_or, hi, decide_true, Bool.true_and]
