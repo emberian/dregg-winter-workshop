@@ -26,7 +26,7 @@ interface IPcs {
     function pcsDebug(uint256[43] calldata state, bytes calldata proof, uint256 stop)
         external
         view
-        returns (uint256[18] memory);
+        returns (uint256[21] memory);
 }
 
 interface IPcsKernels {
@@ -250,7 +250,7 @@ contract KeccakSlabPcsTest {
     function test_checkpoints_smoke_evmjohnson128() public view {
         Fx memory f = load("smoke_and_row", "evmjohnson128");
         uint256[43] memory st = katState(f);
-        uint256[18] memory d = pcs.pcsDebug(st, f.proof, 1);
+        uint256[21] memory d = pcs.pcsDebug(st, f.proof, 1);
         string memory k = checkpoint(f.kat, "STEP_RING_SWITCH");
         checkTranscript(f.kat, k, d);
         eq("alpha_rs", d[3], ext(hexField(f.kat, string.concat(k, ".alpha_rs")), 0));
@@ -264,6 +264,11 @@ contract KeccakSlabPcsTest {
         eq("r_fold[0]", d[9], ext(hexField(f.kat, string.concat(k, ".r_fold")), 0));
         eq("final_coeffs[0]", d[10], ext(hexField(f.kat, string.concat(k, ".final_coeffs")), 0));
         eq("roots[1]", d[13], word32(hexField(f.kat, string.concat(k, ".roots")), 32));
+        // the affine folds' challenges and the final polynomial's high coefficient
+        eq("b_fold[0]", d[18], ext(hexField(f.kat, string.concat(k, ".b_fold")), 0));
+        eq("d_mask", d[19], ext(hexField(f.kat, string.concat(k, ".d_mask")), 0));
+        uint256 nFinal = 1 << vm.parseJsonUint(f.meta, ".params.final_vars");
+        eq("high", d[20], ext(hexField(f.kat, string.concat(k, ".final_coeffs")), nFinal));
         d = pcs.pcsDebug(st, f.proof, 4);
         k = checkpoint(f.kat, "STEP_BF_WFINAL");
         checkTranscript(f.kat, k, d);
@@ -272,7 +277,7 @@ contract KeccakSlabPcsTest {
         eq("active_idx[0]", d[12], q0);
     }
 
-    function checkTranscript(string memory kat, string memory k, uint256[18] memory d) internal view {
+    function checkTranscript(string memory kat, string memory k, uint256[21] memory d) internal view {
         bytes memory tr = hexField(kat, string.concat(k, ".transcript"));
         eq("transcript", d[0], word32(tr, 0));
         eq("counter", d[1], uint256(uint8(tr[32])) | (uint256(uint8(tr[33])) << 8));
@@ -328,12 +333,13 @@ contract KeccakSlabPcsTest {
         if (tampers("smoke_and_row", "everyday80") != 6) revert("expected six commitment-phase tampers");
     }
 
+    /// The depth-2 JoinSplit proofs under Everyday80 (rate 1/16, 109 queries) and EvmJohnson106 have
+    /// no TREE0_MERKLE byte range (the fixture's rejections list one tamper per non-empty range), so
+    /// five phases carry a tamper.
     function test_tampers_joinsplit_d2_everyday80() public view {
-        if (tampers("pool5_joinsplit_d2", "everyday80") != 6) revert("expected six commitment-phase tampers");
+        if (tampers("pool5_joinsplit_d2", "everyday80") != 5) revert("expected five commitment-phase tampers");
     }
 
-    /// The depth-2 JoinSplit proof under EvmJohnson106 has no TREE0_MERKLE byte range (the
-    /// fixture's rejections list one tamper per non-empty range), so five phases carry a tamper.
     function test_tampers_joinsplit_d2_evmjohnson106() public view {
         if (tampers("pool5_joinsplit_d2", "evmjohnson106") != 5) revert("expected five commitment-phase tampers");
     }

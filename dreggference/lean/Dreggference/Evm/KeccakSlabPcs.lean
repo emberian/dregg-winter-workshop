@@ -35,9 +35,20 @@ then the `X` fold). The tower constants the Rust multiplies by (`X_0 .. X_5`, th
 * **Coset domain.** `store_disjoint_dom_in_scratch` starts from `basis[i] = e_i`; the basis rows and
   `g0^-1` do not depend on `d0` (a prefix of the same sequence), so they are one Lean table;
   the shifts (which start at `e_d0`) are computed on-chain. A step's twiddles are read from
-  nibble tables built when the step is first used.
+  nibble tables built when the step is first used; each entry also holds the twiddle times a
+  scale chosen at the build (`fBuildNib`), so the products the affine folds need per query
+  (`β y`, `δ x`, `high · y`) are lookups.
 * **Hashes.** Leaves and nodes hash the proof's own bytes. The folded values that inner-tree
   leaves hash are converted back to tower bytes with the inverse of `phi` (`X^i ↦ alpha^i`).
+* **Affine folds (`[CWYZ26]`, `pcs::affine_fold_pair`, `pcs::mask_join`).** The mask joins the
+  committed word as `m + (γ + δ Y) ω`: the proof sends `<ω, w>` and `<low(Y ω), w>` (one
+  `TAG_BF_MASK` absorb, then `γ` nonzero and `δ`). Every fold round sends `(c0, c2, e0, e1)` (one
+  `TAG_BF_RD` absorb), draws `r` then `β`, and the claim becomes `q(r) + β (e0 + r e1)`. A pair
+  `(lo, hi)` at the points `x, x + 1` folds to `lo + (x + r + β y)(lo + hi)`, `y` the next step's
+  coordinate of the output index (`point(s, j) = twiddle(s, j >> 1) + (j & 1)`). The final
+  polynomial is followed by one high coefficient: the final check adds
+  `high · point(code_word_vars, pos >> final_vars)` at each query position. `W_rs` and the
+  `W_final` dot product read only the `r`s and the low coefficients.
 -/
 
 namespace Dreggference.Evm.KeccakSlab.Pcs
@@ -80,10 +91,11 @@ def domRows (mul : Nat → Nat → Nat) (inv : Nat → Nat) : Nat → List Nat �
     let ws := (b.drop 1).map fun x => mul x g
     (g, ws) :: domRows mul inv k (ws.map fun w => mul w w ^^^ w)
 
-/-- The universal coset rows in the polynomial basis (`d0 ≤ 20`, `16` steps). -/
-def domPoly : List (Nat × List Nat) := domRows pmul pinv 16 (phiCols.take 20)
+/-- The universal coset rows in the polynomial basis (`d0 ≤ 20`, `20` steps as `COSET_WINDOWS`:
+the high coefficient's check reads step `code_word_vars ≤ 16`). -/
+def domPoly : List (Nat × List Nat) := domRows pmul pinv 20 (phiCols.take 20)
 /-- The same rows in the tower, as the Rust computes them. -/
-def domTower : List (Nat × List Nat) := domRows tmul64 tinv 16 ((List.range 20).map (2 ^ ·))
+def domTower : List (Nat × List Nat) := domRows tmul64 tinv 20 ((List.range 20).map (2 ^ ·))
 
 /-- Big-endian packing of 64-bit entries into 32-byte words. -/
 def pack8 (xs : List Nat) : List Nat :=
@@ -120,22 +132,27 @@ def spreadModel (x : Nat) : Nat :=
 #guard Kat.gf64A.all fun a => spreadModel (a ||| (a <<< 128)) == spreadModel a ||| (spreadModel a <<< 128)
 -- The coset rows in the polynomial basis are `phi` of the Rust's tower rows.
 #guard domTower.map (fun (g, ws) => (phi g, ws.map phi)) == domPoly
-#guard domW.length == 184
+#guard domW.length == 190
 
 /-! ## 2. Memory map (all below the `phi` tables' end `0x20000`, so no extra expansion) -/
 
 def mHB : Nat := 0x3500          -- hash frame (0x300 bytes)
+-- 0x3800 .. 0x4000 is the constraint phases' `eq(rho_j)` table, not read here
+def mBF : Nat := 0x3800          -- beta of every fold round (16)
+def mDel : Nat := 0x3A00         -- delta of the mask join
+def mHigh : Nat := 0x3A20        -- the final polynomial's high coefficient
+def mHP : Nat := 0x3A40          -- high · point(code_word_vars, k), k < 2^log_inv_rate (16)
 def mA : Nat := 0x4000           -- active words: value | index << 224 (200)
 def mMI : Nat := 0x5900          -- Merkle indices (200)
 def mMH : Nat := 0x7200          -- Merkle hashes (200)
 def mPI : Nat := 0x8B00          -- tower-wire tables (2 × 256 words)
-def mS : Nat := 0xCB00           -- s_u (64) / nibble tables (2 × 80)
+def mS : Nat := 0xCB00           -- s_u (64) / nibble tables (3 × 80, over mL1, mL2, mK)
 def mNbA : Nat := 0xCB00
 def mNbB : Nat := 0xCB00 + 80 * 32
+def mNbC : Nat := 0xCB00 + 160 * 32
 def mL1 : Nat := 0xD300          -- layer buffer (64) / mask monomials
 def mL2 : Nat := 0xDB00          -- layer buffer (64) / suffix products
-def mK : Nat := 0xE300           -- conjugate constants (64) / coset shifts (16) / table columns
-def mSH : Nat := mK
+def mK : Nat := 0xE300           -- conjugate constants (64) / table columns
 def mRF : Nat := 0xEB00          -- r_fold (16)
 def mZ : Nat := 0xED00           -- z chain (16)
 def mRoots : Nat := 0xEF00       -- roots (8)
@@ -144,10 +161,16 @@ def mHyp : Nat := 0xF100         -- xor transform of the final coefficients (8)
 def mW : Nat := 0xF200           -- W_rs (4)
 def mF : Nat := 0xF280           -- one fiber (4)
 def mK0 : Nat := 0xF300          -- phi(X_k) (6)
-def mOneR : Nat := 0xF3C0        -- 1 + r_t (16)
+def mOneR : Nat := 0xF3C0        -- 1 + r_t (16) / coset shifts (≤ 17, over mRho)
+def mSH : Nat := mOneR
 def mRho : Nat := 0xF5C0         -- rho (≤ 22)
-def mDomW : Nat := 0xF880        -- packed coset rows (184 × 8 B)
-def mDomG : Nat := 0xFE40        -- packed g0^-1 (16 × 8 B)
+def mDomW : Nat := 0xF880        -- packed coset rows (190 × 8 B in 48 words)
+def mDomG : Nat := 0xFE80        -- packed g0^-1 (20 × 8 B)
+
+-- The packed tables end below the `phi` tables, and the nibble tables below `r_fold`.
+#guard mDomW + 32 * (pack8 domW).length ≤ mDomG
+#guard mDomG + 32 * (pack8 domG).length ≤ tblPhi
+#guard mNbC + 80 * 32 ≤ mRF ∧ mHP + 16 * 32 ≤ mA
 
 /-! ## 3. Registers (`reg 64 ..`, and four low slots) -/
 
@@ -216,6 +239,16 @@ def rB : Nat := rr 60
 def rH : Nat := rr 61
 def rStop : Nat := rr 62
 def rPm : Nat := rr 63
+-- registers of the tree phases, after `mHP`
+def rSc : Nat := 0x3C40          -- the scale of the nibble tables being built
+def rShc : Nat := 0x3C60         -- their scaled shift entry
+def rNbV : Nat := 0x3C80         -- `scaledTo`'s operand
+def rTa : Nat := 0x3CA0          -- nibble tables of an inner tree's steps s, s + 1, s + 2
+def rTb : Nat := 0x3CC0
+def rTc : Nat := 0x3CE0
+def rBe0 : Nat := 0x3D00         -- the betas of a fiber's two folds
+def rBe1 : Nat := 0x3D20
+#guard mHP + 16 * 32 ≤ rSc ∧ rBe1 + 32 ≤ mA
 -- low slots (`0x40 ..`, below every DSL buffer)
 def xWo : Nat := 0x40
 def xWl : Nat := 0x60
@@ -330,45 +363,61 @@ def fInitPI : EvmFn := {
         (eXor (ldD (ld rT0) (ld rJ)) (ld rT2)))])]
 }
 
-/-- `rTw := twiddle(step, rTwJ)` from the step's nibble tables at `rNb`. -/
+/-- `rTw := (σ · twiddle(step, rTwJ)) | (twiddle(step, rTwJ) << 192)` from the step's nibble
+tables at `rNb` (built with the scale `σ`). -/
 def fTw : EvmFn := {
   name := "_twiddle"
   body := sw rTw (xorList ((List.range 5).map fun q =>
     eMload (eAdd (ld rNb) (eAdd (pn (512 * q)) (eShl (eAnd (eShr (ld rTwJ) (pn (4 * q))) (pn 15)) (pn 5))))))
 }
 
-/-- Nibble tables of step `rStep` at `rNb`: table `p` maps a nibble `x` to the sum of the row
-entries `w_(4p + k)` over the bits `k` of `x` (entries `≥ d0 - step - 1` are zero, as in the
-Rust row), table `0` also carries the shift. -/
+/-- `dst := (rSc · v) | (v << 192)` for a `GF(2^64)` value `v` (no product when either is zero). -/
+def scaledTo (dst : Nat) (v : EvmStmt) : EvmStmt := seqList [
+  sw rNbV v,
+  sw dst (eShl (ld rNbV) (pn 192)),
+  whenDo (ld rSc) (whenDo (ld rNbV) (seqList [
+    sw rEA (ld rSc), sw rEB (ld rNbV), .callFn fnScal, sw dst (eOr (ld dst) (ld rER))]))]
+
+/-- Nibble tables of step `rStep` at `rNb`, scaled by `rSc` (`Ext3`): table `p` maps a nibble `x`
+to `(σ v) | (v << 192)`, `v` the sum of the row entries `w_(4p + k)` over the bits `k` of `x`
+(entries `≥ d0 - step - 1` are zero, as in the Rust row; table `0` also carries the shift). The
+twiddle and its product with `σ` are one lookup, as both are linear in the point: an affine fold's
+`β y` and the mask join's `δ x` need no product per query. -/
 def fBuildNib : EvmFn := {
   name := "_build_nibbles"
   body := seqList [
     sw rT0 (eAdd (pn mDomW) (eShl (eShr (eMul (ld rStep) (eSub (pn 39) (ld rStep))) (pn 1)) (pn 3))),
     sw rT3 (eSub (eSub (ld rD0) (ld rStep)) (pn 1)),
+    scaledTo rShc (ldI mSH (ld rStep)),
     forR rB (pn 20) (seqList [
       sw rT1 (eAdd (ld rNb) (eShl (eShr (ld rB) (pn 2)) (pn 9))),
-      whenDo (isZ (eAnd (ld rB) (pn 3))) (mstore (ld rT1) (eMul (ldI mSH (ld rStep)) (isZ (ld rB)))),
-      sw rT2 (eMul (eShr (eMload (eAdd (ld rT0) (eShl (ld rB) (pn 3)))) (pn 192)) (eLt (ld rB) (ld rT3))),
+      whenDo (isZ (eAnd (ld rB) (pn 3))) (mstore (ld rT1) (eMul (ld rShc) (isZ (ld rB)))),
+      scaledTo rT2 (eMul (eShr (eMload (eAdd (ld rT0) (eShl (ld rB) (pn 3)))) (pn 192)) (eLt (ld rB) (ld rT3))),
       sw rH (eShl (pn 1) (eAnd (ld rB) (pn 3))),
       forR rJ (ld rH) (swD (eAdd (ld rT1) (eShl (ld rH) (pn 5))) (ld rJ)
         (eXor (ldD (ld rT1) (ld rJ)) (ld rT2)))])]
 }
 
-/-- Coset shifts `SH[step]` for `step < cwv`: `s = shift · g0^-1`, next shift `s^2 + s`,
+/-- The plain twiddle and the scaled one of a lookup. -/
+def twPlain : EvmStmt := eShr (ld rTw) (pn 192)
+def twScaled : EvmStmt := eAnd (ld rTw) (pn m192)
+
+/-- Coset shifts `SH[step]` for `step ≤ cwv`: `s = shift · g0^-1`, next shift `s^2 + s`,
 starting from `phi(e_d0)` (read from the `phi` byte tables). -/
 def fShifts : EvmFn := {
   name := "_coset_shifts"
   body := seqList [
     sw rT0 (eMload (eAdd (pn tblPhi) (eAdd (eShl (eShr (ld rD0) (pn 3)) (pn 13))
       (eShl (eShl (pn 1) (eAnd (ld rD0) (pn 7))) (pn 5))))),
-    forR rK (ld rCwv) (seqList [
+    forR rK (eAdd (ld rCwv) (pn 1)) (seqList [
       scalTo rT1 (ld rT0) (eShr (eMload (eAdd (pn mDomG) (eShl (ld rK) (pn 3)))) (pn 192)),
       swI mSH (ld rK) (ld rT1),
       sqrTo rT0 (ld rT1),
       sw rT0 (eXor (ld rT0) (ld rT1))])]
 }
 
-/-- `rFout := rLo + (rFr + rFtw) (rLo + rHi)` (`fold_pair`, `rFtw` a `GF(2^64)` twiddle). -/
+/-- `rFout := rLo + (rFr + rFtw) (rLo + rHi)`, `rFtw` the pair's `GF(2^64)` twiddle `x`: the affine
+fold `affine_fold_pair` when the caller sets `rFr = r + β y`. -/
 def fFold : EvmFn := {
   name := "_fold_pair"
   body := seqList [
@@ -445,7 +494,8 @@ def fFold6 : EvmFn := {
 def fDbg : EvmFn := {
   name := "_debug"
   body := returnWords [ld rTRS, ld rTRC, ld rCUR, ld rAlpha, ld rMu, ld rTgt, ld rGam, ld rClm,
-    ld rCntA, ld mRF, ld mFC, ld mA, ld mMI, ld (mRoots + 32), ld mMH, ld rLvl, ld rMC, ld rV]
+    ld rCntA, ld mRF, ld mFC, ld mA, ld mMI, ld (mRoots + 32), ld mMH, ld rLvl, ld rMC, ld rV,
+    ld mBF, ld mDel, ld mHigh]
 }
 
 /-! ## 6. Phases -/
@@ -508,27 +558,39 @@ def fSum : EvmFn := {
     -- z = rho_w ‖ rho_b ‖ 0 (z_len = cwv - 1 ≥ wv + 1)
     forR rI (ld rWv) (swI mZ (ld rI) (ldI hoRhoW (ld rI))),
     swI mZ (ld rWv) (ld hoRhoB),
-    sw rT0 (pExt (ld rCUR)), absorbProofExts 0x50 1,
+    -- the mask join: `<ω, w>` and `<low(Y ω), w>` in one absorb, then `γ ≠ 0` and `δ`
+    sw rT0 (pExt (ld rCUR)), sw rT1 (pExt (eAdd (ld rCUR) (pn 24))), absorbProofExts 0x50 2,
     .callFn fnTrChalNZ, sw rGam (ld rCh),
-    emul rT1 (ld rGam) (ld rT0),
-    sw rClm (eXor (ld rTgt) (ld rT1)),
+    .callFn fnTrChal, sw mDel (ld rCh),
+    emul rT0 (ld rGam) (ld rT0),
+    emul rT1 (ld rCh) (ld rT1),
+    sw rClm (xorList [ld rTgt, ld rT0, ld rT1]),
     sw mRoots (cd (pAt (pn 12))),
     need (eEq (ld mRoots) (ld hoRoot0)) errMerkle,
     sw rTree (pn 0), sw rNc (pn 1),
+    -- each round: `(c0, c2, e0, e1)` in one absorb, `r` then `β`; claim `q(r) + β (e0 + r e1)`
     forR rI (ld rTf) (seqList [
-      sw rT0 (pExt (ld rCUR)), sw rT1 (pExt (eAdd (ld rCUR) (pn 24))), absorbProofExts 0x51 2,
-      .callFn fnTrChal, swI mRF (ld rI) (ld rCh),
-      emul rT2 (ld rCh) (ld rT1),
-      emul rT2 (ld rCh) (xorList [ld rClm, ld rT1, ld rT2]),
-      sw rClm (eXor (ld rT0) (ld rT2)),
+      sw rT0 (pExt (ld rCUR)), sw rT1 (pExt (eAdd (ld rCUR) (pn 24))),
+      sw rU0 (pExt (eAdd (ld rCUR) (pn 48))), sw rU1 (pExt (eAdd (ld rCUR) (pn 72))),
+      absorbProofExts 0x51 4,
+      .callFn fnTrChal, swI mRF (ld rI) (ld rCh), sw rR0 (ld rCh),
+      .callFn fnTrChal, swI mBF (ld rI) (ld rCh),
+      emul rT2 (ld rR0) (ld rT1),
+      emul rT2 (ld rR0) (xorList [ld rClm, ld rT1, ld rT2]),
+      emul rT3 (ld rR0) (ld rU1),
+      emul rT3 (ld rCh) (eXor (ld rU0) (ld rT3)),
+      sw rClm (xorList [ld rT0, ld rT2, ld rT3]),
       whenDo (eAnd (eEq (eAdd (ld rI) (pn 1)) (ld rNc)) (eLt (eAdd (ld rTree) (pn 1)) (ld rNt))) (seqList [
         inc rTree,
         swI mRoots (ld rTree) (cd (pAt (ld rCUR))),
         sw rTag (pn 0x52), sw rSrc (pAt (ld rCUR)), sw rLen (pn 32), .callFn fnTrAbsorbCd,
         advance 32,
         sw rNc (eAdd (ld rNc) (pn 2))])]),
+    -- `2^final_vars` low coefficients and the high one, in one absorb
     forR rI (ld rNfin) (swI mFC (ld rI) (pExt (eAdd (ld rCUR) (eMul (ld rI) (pn 24))))),
-    sw rTag (pn 0x53), sw rSrc (pAt (ld rCUR)), sw rLen (eMul (ld rNfin) (pn 24)), .callFn fnTrAbsorbCd,
+    sw mHigh (pExt (eAdd (ld rCUR) (eMul (ld rNfin) (pn 24)))),
+    sw rTag (pn 0x53), sw rSrc (pAt (ld rCUR)), sw rLen (eMul (eAdd (ld rNfin) (pn 1)) (pn 24)),
+    .callFn fnTrAbsorbCd,
     sw rCUR (eAdd (ld rCUR) (ld rLen)),
     need (eLe (ld rCUR) (ld rPLEN)) errProofFormat]
 }
@@ -649,35 +711,51 @@ def fTree0 : EvmFn := {
     sw rT3 (ld rCUR),
     sw rCUR (eAdd (ld rCUR) (eMul (ld rCntA) (pn 80))),
     need (eLe (ld rCUR) (ld rPLEN)) errProofFormat,
-    sw rNb (pn mNbA), sw rStep (pn 0), .callFn fnBuildNib,
+    -- step 0 scaled by `δ`, step 1 by `β_0`
+    sw rSc (ld mDel), sw rNb (pn mNbA), sw rStep (pn 0), .callFn fnBuildNib,
+    sw rSc (ld mBF), sw rNb (pn mNbB), sw rStep (pn 1), .callFn fnBuildNib,
     -- `fnBuildNib` uses `rT0 .. rT3`
     sw rT3 (eSub (ld rCUR) (eMul (ld rCntA) (pn 80))),
-    sw rR0 (ld mRF),
+    sw rR0 (ld mRF), sw rBe0 (ld mBF),
     mstore8 (pn mHB) (pn 0),
     forR rI (ld rCntA) (seqList [
       sw rT0 (eAdd (ld rT3) (eMul (ld rI) (pn 80))),
       calldataCopy (pn (mHB + 1)) (pAt (ld rT0)) (pn 80),
       swI mMH (ld rI) (eKeccakMem (pn mHB) (pn 81)),
       sw rW (eAnd (cd (pAt (ld rT0))) (pn (m128 <<< 128))), .callFn fnToPoly3, sw rT1 (ld rW),
-      sw rTwJ (ldI mMI (ld rI)), .callFn fnTw,
-      sw rFr (ld rR0), sw rFtw (ld rTw),
-      scalTo rT2 (eXor (ld rR0) (ld rTw)) (eXor (eAnd (ld rT1) (pn m64)) (eShr (ld rT1) (pn 64))),
-      sw rT2 (eXor (ld rT2) (eAnd (ld rT1) (pn m64))),
-      sw rLo (pExt (eAdd (ld rT0) (pn 16))), sw rHi (pExt (eAdd (ld rT0) (pn 40))), .callFn fnFold,
-      emul rT1 (ld rGam) (ld rFout),
-      swI mA (ld rI) (eOr (eXor (ld rT1) (ld rT2)) (eShl (ldI mMI (ld rI)) (pn 224)))])]
+      sw rIdx (ldI mMI (ld rI)),
+      -- the fold lands on `y = point(1, q)`: `rFr = r_0 + β_0 y`
+      sw rNb (pn mNbB), sw rTwJ (eShr (ld rIdx) (pn 1)), .callFn fnTw,
+      sw rFr (xorList [twScaled, ld rR0, eMul (ld rBe0) (eAnd (ld rIdx) (pn 1))]),
+      -- the mask join at `x = twiddle(0, q)`: `m + (γ + δ Y) w` at `Y = x, x + 1`
+      sw rNb (pn mNbA), sw rTwJ (ld rIdx), .callFn fnTw, sw rFtw twPlain,
+      sw rT2 (eXor twScaled (ld rGam)),
+      sw rLo (pExt (eAdd (ld rT0) (pn 16))),
+      emul rLo (ld rT2) (ld rLo),
+      sw rLo (eXor (ld rLo) (eAnd (ld rT1) (pn m64))),
+      sw rHi (pExt (eAdd (ld rT0) (pn 40))),
+      emul rHi (eXor (ld rT2) (ld mDel)) (ld rHi),
+      sw rHi (eXor (ld rHi) (eAnd (eShr (ld rT1) (pn 64)) (pn m64))),
+      .callFn fnFold,
+      swI mA (ld rI) (eOr (ld rFout) (eShl (ld rIdx) (pn 224)))])]
 }
 
 /-- `STEP_INNER_TREES`: open, hash and fold every fiber of each inner tree, then climb it. -/
 def fInner : EvmFn := {
   name := "_inner_trees"
   body := seqList [
+    -- tables of steps `s` (any scale: its twiddles), `s + 1` scaled by `β_s` and `s + 2` scaled by
+    -- `β_(s+1)` (the folds' `y`); tree `1` reads step `1` from `fTree0`, and each next tree its
+    -- step `s` from this tree's `s + 2`
+    sw rTa (pn mNbB), sw rTb (pn mNbA), sw rTc (pn mNbC),
     sw rTree (pn 1),
     whileDo (eLt (ld rTree) (ld rNt)) (seqList [
-      sw rStep (eAdd (ld rTree) (eSub (ld rTree) (pn 1))),
-      sw rNb (pn mNbB), sw rStep (eAdd (ld rStep) (pn 1)), .callFn fnBuildNib,
-      sw rNb (pn mNbA), sw rStep (eSub (ld rStep) (pn 1)), .callFn fnBuildNib,
+      sw rStep (eSub (eAdd (ld rTree) (ld rTree)) (pn 1)),
       sw rR0 (ldI mRF (ld rStep)), sw rR1 (ldI mRF (eAdd (ld rStep) (pn 1))),
+      sw rBe0 (ldI mBF (ld rStep)), sw rBe1 (ldI mBF (eAdd (ld rStep) (pn 1))),
+      sw rStep (eAdd (ld rStep) (pn 1)), sw rSc (ld rBe0), sw rNb (ld rTb), .callFn fnBuildNib,
+      sw rStep (eAdd (ld rStep) (pn 1)), sw rSc (ld rBe1), sw rNb (ld rTc), .callFn fnBuildNib,
+      sw rStep (eSub (ld rStep) (pn 2)),
       sw rApos (pn 0), sw rNext (pn 0),
       whileDo (eLt (ld rApos) (ld rCntA)) (seqList [
         sw rFib (eShr (ldI mA (ld rApos)) (pn 226)),
@@ -699,30 +777,43 @@ def fInner : EvmFn := {
             advance 24])),
         swI mMI (ld rNext) (ld rFib),
         swI mMH (ld rNext) (eKeccakMem (pn mHB) (pn 97)),
-        sw rNb (pn mNbA),
-        sw rTwJ (eShl (ld rFib) (pn 1)), .callFn fnTw, sw rT2 (ld rTw),
-        sw rTwJ (eAdd (ld rTwJ) (pn 1)), .callFn fnTw,
-        sw rFr (ld rR0), sw rLo (ld mF), sw rHi (ld (mF + 32)), sw rFtw (ld rT2), .callFn fnFold,
+        -- the pairs `2 fib`, `2 fib + 1` of step `s` fold onto `point(s + 1, ·) = tw_hi, tw_hi + 1`
+        sw rNb (ld rTa),
+        sw rTwJ (eShl (ld rFib) (pn 1)), .callFn fnTw, sw rT2 twPlain,
+        sw rTwJ (eAdd (ld rTwJ) (pn 1)), .callFn fnTw, sw rT3 twPlain,
+        sw rNb (ld rTb), sw rTwJ (ld rFib), .callFn fnTw, sw rT1 twPlain,
+        sw rFr (eXor twScaled (ld rR0)),
+        sw rLo (ld mF), sw rHi (ld (mF + 32)), sw rFtw (ld rT2), .callFn fnFold,
         sw rU0 (ld rFout),
-        sw rLo (ld (mF + 64)), sw rHi (ld (mF + 96)), sw rFtw (ld rTw), .callFn fnFold,
+        sw rFr (eXor (ld rFr) (ld rBe0)),
+        sw rLo (ld (mF + 64)), sw rHi (ld (mF + 96)), sw rFtw (ld rT3), .callFn fnFold,
         sw rU1 (ld rFout),
-        sw rNb (pn mNbB), sw rTwJ (ld rFib), .callFn fnTw,
-        sw rFr (ld rR1), sw rLo (ld rU0), sw rHi (ld rU1), sw rFtw (ld rTw), .callFn fnFold,
+        -- which fold onto `point(s + 2, fib)`
+        sw rNb (ld rTc), sw rTwJ (eShr (ld rFib) (pn 1)), .callFn fnTw,
+        sw rFr (xorList [twScaled, ld rR1, eMul (ld rBe1) (eAnd (ld rFib) (pn 1))]),
+        sw rLo (ld rU0), sw rHi (ld rU1), sw rFtw (ld rT1), .callFn fnFold,
         swI mA (ld rNext) (eOr (ld rFout) (eShl (ld rFib) (pn 224))),
         inc rNext]),
       need (ld rNext) errMerkle,
       sw rCntA (ld rNext),
       sw rHt (eSub (eSub (ld rD0) (ld rStep)) (pn 2)),
       sw rMC (ld rNext), sw rRoot (ldI mRoots (ld rTree)), .callFn fnClimb,
+      sw rT0 (ld rTa), sw rTa (ld rTc), sw rTc (ld rT0),
       inc rTree])]
 }
 
 /-- `STEP_FINAL_CHECK`: encode the final polynomial (additive FFT over the last coset steps) and
-compare every active value. -/
+compare every active value with it plus `high · point(cwv, pos >> final_vars)` (`mHP`). -/
 def fFinal : EvmFn := {
   name := "_final_check"
   body := seqList [
     need (eEq (ld rCUR) (ld rPLEN)) errProofFormat,
+    sw rSc (ld mHigh), sw rStep (ld rCwv), sw rNb (pn mNbB), .callFn fnBuildNib,
+    forR rK (eShl (pn 1) (ld rLir)) (seqList [
+      sw rTwJ (eShr (ld rK) (pn 1)), .callFn fnTw,
+      swI mHP (ld rK) (eXor twScaled (eMul (ld mHigh) (eAnd (ld rK) (pn 1))))]),
+    -- the encoding's tables are plain
+    sw rSc (pn 0),
     forR rK (ld rCode) (seqList [
       sw rT0 (eShr (ld rK) (eSub (ld rDf) (ld rFv))), sw rT1 (pn 0),
       forR rJ (ld rFv) (sw rT1 (eOr (eShl (ld rT1) (pn 1)) (eAnd (eShr (ld rT0) (ld rJ)) (pn 1)))),
@@ -738,7 +829,7 @@ def fFinal : EvmFn := {
           (eAnd (ld rI) (eSub (eShl (pn 1) (ld rH)) (pn 1)))),
         sw rTwJ (ld rI), .callFn fnTw,
         sw rT3 (ldD (ld rSrcA) (eAdd (ld rT2) (eShl (pn 1) (ld rH)))),
-        scalTo rT0 (ld rT3) (ld rTw),
+        scalTo rT0 (ld rT3) twPlain,
         sw rT0 (eXor (ld rT0) (ldD (ld rSrcA) (ld rT2))),
         swD (ld rDstA) (eShl (ld rI) (pn 1)) (ld rT0),
         swD (ld rDstA) (eAdd (eShl (ld rI) (pn 1)) (pn 1)) (eXor (ld rT0) (ld rT3))]),
@@ -747,17 +838,35 @@ def fFinal : EvmFn := {
     forR rI (ld rCntA) (seqList [
       sw rT0 (ldI mA (ld rI)), sw rT1 (eShr (ld rT0) (pn 224)),
       need (eLt (ld rT1) (ld rCode)) errFinalPoly,
-      need (eEq (ldD (ld rSrcA) (ld rT1)) (eAnd (ld rT0) (pn m192))) errFinalPoly])]
+      need (eEq (eXor (ldD (ld rSrcA) (ld rT1)) (ldI mHP (eShr (ld rT1) (ld rFv))))
+        (eAnd (ld rT0) (pn m192))) errFinalPoly])]
 }
 
-/-- `(tier, log_inv_rate, queries, pow_bits)` of the `Ext3`-layout tiers. -/
-def tierParams : List (Nat × Nat × Nat × Nat) :=
-  [(1, 3, 195, 16), (3, 4, 174, 20), (4, 4, 59, 20), (5, 4, 43, 22)]
+/-- `(tier, log_inv_rate, queries at even code_word_vars, at odd, pow_bits)` of the `Ext3`-layout
+tiers (`pcs.rs`; `Everyday80`'s are the rows of `Dsig/ConcreteSecurity/SolanaOpening.lean`). -/
+def tierParams : List (Nat × Nat × Nat × Nat × Nat) :=
+  [(1, 4, 98, 109, 16), (3, 4, 174, 174, 20), (4, 4, 59, 59, 20), (5, 4, 43, 43, 22)]
 
 /-- `(word_vars, code_word_vars, final_vars, num_trees)` of `BaseFoldParams::everyday80`
 (pad 9, fold schedule `1, 2, 2, ...`). -/
 def wvParams : List (Nat × Nat × Nat × Nat) :=
   [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
+
+/-- `wvParams` as one word: bytes `(code_word_vars, final_vars, num_trees)` at `24 (wv - 8)`. -/
+def wvWord : Nat :=
+  wvParams.foldl (fun acc (wv, c, f, n) => acc ||| ((c ||| (f <<< 8) ||| (n <<< 16)) <<< (24 * (wv - 8)))) 0
+/-- `tierParams` as one word: bytes `(log_inv_rate, q_even, q_odd, pow_bits)` at `32 tier` (zero for
+the tags `0` and `2`, which are not `Ext3`-layout tiers). -/
+def tierWord : Nat :=
+  tierParams.foldl (fun acc (t, lir, qe, qo, pw) =>
+    acc ||| ((lir ||| (qe <<< 8) ||| (qo <<< 16) ||| (pw <<< 24)) <<< (32 * t))) 0
+
+-- Every field fits its byte, and the words read back as the rows.
+#guard wvParams.all fun (wv, c, f, n) => 8 ≤ wv && wv < 15 && c < 256 && f < 256 && n < 256 &&
+  (wvWord >>> (24 * (wv - 8))) % 2 ^ 24 == c + 256 * f + 65536 * n
+#guard tierParams.all fun (t, lir, qe, qo, pw) => t < 6 && 0 < lir && lir < 256 && qe < 256 &&
+  qo < 256 && pw < 256 && (tierWord >>> (32 * t)) % 2 ^ 32 == lir + 2 ^ 8 * qe + 2 ^ 16 * qo + 2 ^ 24 * pw
+#guard (tierWord >>> 0) % 256 == 0 && (tierWord >>> 64) % 256 == 0 && wvWord < 2 ^ 168
 
 def dbgAt (n : Nat) : EvmStmt := whenDo (eEq (ld rStop) (pn n)) (.callFn fnDbg)
 
@@ -778,15 +887,18 @@ def fPcs : EvmFn := {
     -- field words are canonical packed Ext3
     forR rI (pn 40) (whenDo (eOr (eLt (ld rI) (pn 6)) (eGt (ld rI) (pn 19)))
       (need (eLt (ldI mHO (ld rI)) (pn (2 ^ 192))) errProofFormat)),
-    -- BaseFoldParams::for_tier(tier, wv)
-    sw rLir (pn 0),
-    seqList (tierParams.map fun (t, lir, q, pw) => whenDo (eEq (ld hoTier) (pn t))
-      (seqList [sw rLir (pn lir), sw rQ (pn q), sw rPow (pn pw)])),
+    -- BaseFoldParams::for_tier(tier, wv), read from the packed rows
+    need (eLt (eSub (ld hoWv) (pn 8)) (pn 7)) errProofFormat,
+    sw rT0 (eShr (pn wvWord) (eMul (eSub (ld hoWv) (pn 8)) (pn 24))),
+    sw rCwv (eAnd (ld rT0) (pn 0xff)),
+    sw rFv (eAnd (eShr (ld rT0) (pn 8)) (pn 0xff)),
+    sw rNt (eAnd (eShr (ld rT0) (pn 16)) (pn 0xff)),
+    need (eLt (ld hoTier) (pn 6)) errProofFormat,
+    sw rT0 (eShr (pn tierWord) (eShl (ld hoTier) (pn 5))),
+    sw rLir (eAnd (ld rT0) (pn 0xff)),
     need (ld rLir) errProofFormat,
-    sw rCwv (pn 0),
-    seqList (wvParams.map fun (wv, c, f, n) => whenDo (eEq (ld hoWv) (pn wv))
-      (seqList [sw rCwv (pn c), sw rFv (pn f), sw rNt (pn n)])),
-    need (ld rCwv) errProofFormat,
+    sw rQ (eAnd (eShr (ld rT0) (eAdd (pn 8) (eShl (eAnd (ld rCwv) (pn 1)) (pn 3)))) (pn 0xff)),
+    sw rPow (eAnd (eShr (ld rT0) (pn 24)) (pn 0xff)),
     need (eAnd (eAnd (eAnd (eEq (ld hoCwv) (ld rCwv)) (eEq (ld hoFinalVars) (ld rFv)))
       (eAnd (eEq (ld hoTrees) (ld rNt)) (eEq (ld hoQueries) (ld rQ))))
       (eAnd (eAnd (eEq (ld hoPow) (ld rPow)) (eEq (ld hoLir) (ld rLir))) (eEq (ld hoPad) (pn 9)))) errProofFormat,
@@ -817,9 +929,26 @@ def pcsFns : Array EvmFn :=
   #[fSlot, fSqr, fScal, fToWire, fInitPI, fTw, fBuildNib, fShifts, fFold, fDbg, fClimb, fInsQ,
     fFold6, fRing, fSum, fW, fWFin, fPowQ, fTree0, fInner, fFinal, fPcs]
 
+/-- The subroutines a statement calls. -/
+def stmtCalls : EvmStmt → List Nat
+  | .seq a b | .ifNz a b | .whileNz a b => stmtCalls a ++ stmtCalls b
+  | .callFn i => [i]
+  | _ => []
+
+/-- `p` with the body of every subroutine `main` never reaches emptied (the indices stay). `fns` is
+topologically ordered (`fns[i]` calls only `j < i`), so one pass from the top marks them all. -/
+def pruneUnreached (p : EvmProg) : EvmProg :=
+  let mark (live : Array Bool) (s : EvmStmt) : Array Bool :=
+    (stmtCalls s).foldl (fun a j => a.set! j true) live
+  let live := (List.range p.fns.size).reverse.foldl
+    (fun l i => if l[i]! then mark l ((p.fns[i]?.map (·.body)).getD .skip) else l)
+    (mark (Array.replicate p.fns.size false) p.main)
+  { p with fns := p.fns.mapIdx fun i f => if live[i]! then f else { f with body := .skip } }
+
 /-- `pcsVerify(uint256[43] state, bytes proof) returns (bool)`; `pcsDebug(state, proof, stop)`
-returns the phase registers after phase `stop` (`1 ..= 7`). -/
-def keccakSlabPcsProg : EvmProg := {
+returns the phase registers after phase `stop` (`1 ..= 7`). The kernels the commitment phases do
+not call (`mle`, `eq`, the memory and `u64` absorbs) are emptied. -/
+def keccakSlabPcsProg : EvmProg := pruneUnreached {
   fns := kernelFns ++ pcsFns
   main := selectorDispatch [
     ("pcsVerify(uint256[43],bytes)", seqList [sw rStop (pn 0xff), .callFn fnPcs]),
