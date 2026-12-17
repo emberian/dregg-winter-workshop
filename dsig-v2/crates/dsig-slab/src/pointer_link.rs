@@ -1427,6 +1427,51 @@ impl PointerLinkCo {
         &self.widths
     }
 
+    /// The shape a transparent verifier of this link reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentLinks.parse` takes; `None` for a link whose `bind` absorbs its
+    /// description (not [`Self::bound`]). A segment is `vars sel`, with `sel = offset >> vars`
+    /// the bits [`Layout::lift`] appends:
+    ///
+    /// ```text
+    /// bit_vars shared indexed parts columns
+    ///   per part: seg entry_vars slot_vars column..
+    /// chunks width..
+    /// hosts
+    ///   per host: seg lane_vars stride_vars ptr_seg ports
+    ///     per port: en_word val_word.. [addr_word when indexed]
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.described {
+            return None;
+        }
+        let seg = |id: SegId| {
+            let s = &layout.segments()[id.0];
+            [s.vars as u64, (s.offset >> s.vars) as u64]
+        };
+        let t = &self.target;
+        let mut out = vec![layout.bit_vars() as u64, u64::from(self.shared_batches), u64::from(t.indexed)];
+        out.extend([t.parts.len() as u64, t.columns() as u64]);
+        for p in &t.parts {
+            out.extend(seg(p.seg));
+            out.extend([p.entry_vars as u64, p.slot_vars as u64]);
+            out.extend(p.columns.iter().map(|&c| c as u64));
+        }
+        out.push(self.widths.len() as u64);
+        out.extend(self.widths.iter().map(|&w| w as u64));
+        out.push(self.hosts.len() as u64);
+        for h in &self.hosts {
+            out.extend(seg(h.seg));
+            out.extend([h.lane_vars as u64, h.stride_vars as u64]);
+            out.extend(seg(h.ptr_seg));
+            out.push(h.ports.len() as u64);
+            for p in &h.ports {
+                out.push(p.en_word as u64);
+                out.extend(p.coord_words().map(|x| x as u64));
+            }
+        }
+        Some(out)
+    }
+
     fn check(&self, layout: &Layout) -> Result<(), PointerLinkError> {
         let segs = layout.segments();
         let seg_ok = |id: SegId, vars: usize| segs.get(id.0).is_some_and(|s| s.vars == vars);

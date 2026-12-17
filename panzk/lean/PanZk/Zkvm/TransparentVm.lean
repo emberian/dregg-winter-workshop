@@ -158,6 +158,27 @@ def lagrangeWeights (d : Nat) : List BinExt320 :=
   (List.range (d + 1)).map fun i =>
     BinExt320.inv (((List.range (d + 1)).filter (· != i)).foldl (fun acc j => acc * (node i + node j)) 1)
 
+/-- `lagrangeWeights d` for `d < 32`, each computed once, at its first use: an
+inversion in `BinExt320` takes about half a second in the interpreter that runs
+the emitter, and every round of a sum-check needs the weights of its degree. -/
+def lagrangeCache : Array (Thunk (List BinExt320)) :=
+  (Array.range 32).map fun d => Thunk.mk fun _ => lagrangeWeights d
+
+/-- `lagrangeWeights`, read from `lagrangeCache` when it holds the degree. -/
+def cachedWeights (d : Nat) : List BinExt320 :=
+  match lagrangeCache[d]? with
+  | some w => w.get
+  | none => lagrangeWeights d
+
+theorem cachedWeights_eq (d : Nat) : cachedWeights d = lagrangeWeights d := by
+  unfold cachedWeights lagrangeCache
+  split
+  · next w h =>
+    simp only [Array.getElem?_map, Array.getElem?_range, Option.map_eq_some_iff] at h
+    obtain ⟨d', h1, rfl⟩ := h
+    split at h1 <;> simp_all [Thunk.get]
+  · rfl
+
 /-- `dsig_field::sumcheck::reduce_round`: the round polynomial of degree `d`
 with message `[p(0), p(node 2), .., p(node d)]` and `p(1) = claim + p(0)`,
 evaluated at `r`. -/
@@ -165,7 +186,7 @@ def reduceRound (d : Nat) (claim : V) (msg : List V) (r : V) : VM V := do
   let p1 ← add claim (msg.getD 0 0)
   let ys := [msg.getD 0 0, p1] ++ msg.drop 1
   let ds ← (List.range (d + 1)).mapM fun j => lin (node j) [(r, 1)]
-  let ws := lagrangeWeights d
+  let ws := cachedWeights d
   let mut terms : List (V × BinExt320) := []
   for i in List.range (d + 1) do
     let mut acc := ys.getD i 0
