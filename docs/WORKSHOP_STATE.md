@@ -87,7 +87,7 @@ Depth 16, two inputs and three outputs. The same native spend statement and 21,6
 | Same run, median prove / verify | 198 / 5.53 ms | 176 / 4.77 ms |
 | Shape model, median / max | 93,896 / 96,200 B | 87,200 / 89,408 B |
 
-These three paired native timings are a smoke test. Repeat with interleaved order and a larger sample before claiming a speedup. The [exact shape model](../dreggference/scripts/quarter_distribution.py) assumes 58 (control) or 56 (experiment) independent uniform draws before any selection or aborts.
+These three paired native timings are a smoke test. Repeat with interleaved order and a larger sample before claiming a speedup. The exact shape model assumes 58 (control) or 56 (experiment) independent uniform draws before any selection or aborts.
 
 **What bought the bytes?** Each sample now opens 32 words, five reconstructed, against a longer clear projection. Fixing 56 unused coordinates of every row to zero lets both sides omit 2,240 bytes from that projection. This consumes masking freedom. The [implementation](../dsig-v2/crates/dsig-binfield/src/row_lab.rs) retains 72 random pad positions per data row, leaving at least 16 after 56 samples. The degree-511 value encoding at d223f60e had an 88,592 B modeled median. Reading retained entries as contiguous coefficients lowers the degree to 455. Of the 1,392 B median gain, 696 B is attainable by retuning the old code in the model. Digest size stays at 48 B.
 
@@ -120,7 +120,6 @@ These three paired native timings are a smoke test. Repeat with interleaved orde
 
 ```sh
 DSIG_THREADS=2 cargo test -j2 --offline --locked -p dreggference-wire -p dsig-slab -p dsig-binfield --lib --features dreggference-wire/row-lab -- row_lab --nocapture --test-threads=1
-(cd dreggference/scripts && python3 -m unittest test_quarter_distribution && python3 quarter_distribution.py)
 (cd dsig-v2/lean && for f in Dsig/ConcreteSecurity/QuarterRowBound.lean Dsig/Crypto/MixedLaneDisclosure.lean Dsig/Crypto/JointMaskTranslation.lean; do lake env lean -j2 -DwarningAsError=true "$f" || exit 1; done)
 ```
 

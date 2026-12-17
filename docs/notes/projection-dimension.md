@@ -101,9 +101,8 @@ At Standard128 the upload alone is 237,568 B, shared across distinct
 layers. Reducing the answer dimension does not by itself reduce that
 cost or the padded ring size. See [the seed boundary](inference-boundary.md).
 
-Run `python3 -B dreggference/scripts/projection_dimension.py`. The
-[script](../../dreggference/scripts/projection_dimension.py) enumerates all
-81 two-by-two matrices over F₃ and counts distinct answers separately
-for each cache value. It also checks three exact integer tokens against
-the full output sum on a synthetic sparse layer and computes both byte
+An exact enumeration covered all
+81 two-by-two matrices over F₃ and counted distinct answers separately
+for each cache value. It also checked three exact integer tokens against
+the full output sum on a synthetic sparse layer and computed both byte
 bounds. These are recovery checks, with no timing or cryptographic claims.

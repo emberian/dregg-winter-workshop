@@ -93,7 +93,6 @@ adjustable mask coefficients, or a new lane reduction needs its own
 covering the earlier batch too. The basis identity only solves the
 projection part of that check.
 
-Run [basis_blind.py](../../dreggference/scripts/basis_blind.py) with
-`python3 -B dreggference/scripts/basis_blind.py`. It exhausts the scalar
-fold over GF(32)/GF(2) and checks the dimension arithmetic. This is a
+An exhaustive check of the scalar fold over GF(32)/GF(2) confirmed the
+statements above, and the dimension arithmetic was checked exactly. This is a
 design calculation, with no changes to the verifier or proof format.

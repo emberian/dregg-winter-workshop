@@ -98,7 +98,5 @@ restore interpolation. The rank-375 test, earlier batch and adaptive
 hiding would still need work. Even granting those checks, the split
 already costs about 2,605 B more on average.
 
-Run [fold_symmetry.py](../../dreggference/scripts/fold_symmetry.py)
-with `python3 -B dreggference/scripts/fold_symmetry.py`. It enumerates
-the equality cases for two rows and three columns over GF(2) and
-computes the expected costs by exact rational occupancy.
+The equality cases were enumerated for two rows and three columns over
+GF(2), and the expected costs computed by exact rational occupancy.

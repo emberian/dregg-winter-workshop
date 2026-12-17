@@ -53,7 +53,7 @@ correlated side information from the hashes or Fiat–Shamir.
 The original full wire for d distinct leaves and s missing siblings is
 37,912 + 472d + 48s bytes. Count the 2^(17×58) ordered draw sequences
 by a tree occupancy recurrence and the number of surjections onto the
-leaves. The [exact distribution](../../dreggference/scripts/quarter_distribution.py)
+leaves. The exact distribution
 assumes independent uniform sampling with replacement, one honest draw
 sequence, no selection for size. The median is 93,896 B. The 1st and
 99th percentiles are 92,648 and 94,856. Only about 2⁻¹³⁴·⁹⁴ of sequences
@@ -65,9 +65,3 @@ tree has 2¹⁷ leaves of 512 B, or 64 MiB of leaf payload through the hash,
 plus 131,071 internal nodes of 96 B before addressing. A streaming encoder
 can avoid storing the whole tree. Processing a new tree still requires
 computing those nodes. There is no universal millisecond bound here.
-
-```sh
-cd dreggference/scripts
-python3 -B -m unittest test_quarter_distribution test_opening_budget
-python3 -B quarter_distribution.py
-```

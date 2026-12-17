@@ -133,10 +133,9 @@ I would benchmark this for latency or narrower public ranges before
 pursuing a bandwidth claim. At bound 46.3639 only 12 strips can occur,
 which cuts strip replication from 50,331,648 to 18,874,368 bytes.
 
-Run `python3 dreggference/scripts/softmax_buckets.py` from the root.
-The [clear falsifier](../../dreggference/scripts/softmax_buckets.py)
-checks 186 synthetic 8,192-key rows including ties, a single outlier,
+The clear falsifier
+checked 186 synthetic 8,192-key rows including ties, a single outlier,
 both knot windows and near-boundary offsets. Maximum probability L1
-error was 3.802 × 10⁻⁵ with nearest rounding. It simulates the selected
+error was 3.802 × 10⁻⁵ with nearest rounding. It simulated the selected
 arithmetic, omitting private gates, randomized truncation, rsqrt, the
 model and transport. No end-to-end speed or quality result follows.
