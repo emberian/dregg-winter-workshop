@@ -81,7 +81,11 @@ structure Split where
 variable {D : Type} [DecidableEq D] {H : D → D} {root word : D}
 
 /-- `prior` is the outcome at this nullifier. Zero is the payer branch,
-which supplies the root. Slot 500 also admits the worker branch. -/
+which supplies the root. Slot 500 also admits the worker branch. The
+`prior` guard stands for the ledger's nullifier test; on the ledger
+itself a channel is collected at most once because its nullifier enters
+the set (D12Ledger.collected_once), whatever the attempts and their
+order. -/
 def spend (H : D → D) (base : Nat) (root : D) (prior : Option Split)
     (now tick : Nat) (word : D) : Option Split :=
   if prior.isSome then none
@@ -261,24 +265,6 @@ theorem closed (H : D → D) (base : Nat) (root : D) (p : Split)
   | nil => rfl
   | cons a rest ih => simp only [transfers, spent, ih]
 
-theorem at_most_once (H : D → D) (base : Nat) (root : D) (attempts : List (Attempt D)) :
-    transfers H base root none attempts = [] ∨
-    ∃ p, transfers H base root none attempts = [p] ∧ p.paid + p.refund = capacity base * 2 := by
-  induction attempts with
-  | nil => exact Or.inl rfl
-  | cons a rest ih =>
-    rw [transfers]
-    cases h : spend H base root none a.now a.tick a.word with
-    | none => exact ih
-    | some p =>
-      refine Or.inr ⟨p, by simp [closed], ?_⟩
-      by_cases zero : a.tick = 0
-      · simp only [spend, Option.isSome_none, Bool.false_eq_true, ite_false, zero, ite_true] at h
-        split at h
-        · cases h; simp
-        · contradiction
-      · exact (paid_split h (Nat.pos_of_ne_zero zero)).2.2.2.2.2
-
 /-- At the exact expiry boundary either submission can win. Neither
 the other submission nor any suffix can pay a second time. -/
 theorem expiry_race (work : Prefix checked delivered worker leaf base tick)
@@ -295,6 +281,6 @@ theorem expiry_race (work : Prefix checked delivered worker leaf base tick)
 
 #assert_std_axioms schedule Prefix.bounds Prefix.covered spent timeout collect_earned
   paid_split overcharge_witness early_close booked replacement_complete closed
-  at_most_once expiry_race
+  expiry_race
 
 end Dreggference.R1Session
