@@ -68,6 +68,10 @@ impl Scope {
 // No PayWord preimage is sent to the compute process.
 struct Purchase {
     payer: dreggference_wire::pool5_payword::ShieldedPayWordPayer,
+    native_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    pool_scope: [u8; 32],
+    group: Option<dreggference_node::paid_service::r1_group::Buyer>,
+    recovering: Option<u32>,
     leaf: [u8; 32],
     mode: String,
     prefix: usize,
@@ -75,6 +79,22 @@ struct Purchase {
     operator: u8,
 }
 impl Purchase {
+    #[cfg(feature = "fault-injection")]
+    fn interrupt(&self, at: &str, position: u32) -> std::io::Result<()> {
+        if self.mode == "managed"
+            && self.recovering.is_none()
+            && env::var(at).ok().and_then(|s| s.parse().ok()) == Some(position)
+        {
+            eprintln!("R1 fault injection {at}={position}");
+            // SAFETY: SIGKILL is directed only at the calling test process.
+            unsafe {
+                libc::raise(libc::SIGKILL);
+            }
+            return Err(std::io::Error::other("R1 interruption did not fire"));
+        }
+        Ok(())
+    }
+
     fn open(mode: String) -> std::io::Result<Self> {
         use std::io::Read;
         let mut info = [[0u8; 32]; 6];
@@ -82,6 +102,25 @@ impl Purchase {
             std::io::stdin().read_exact(bytes)?;
         }
         let [seed, scope, leaf, worker, buyer, root] = info;
+        let native_key = match env::var_os("DREGG_NATIVE_R1") {
+            None => None,
+            Some(v) if v == "1" && matches!(mode.as_str(), "managed" | "suffix") => Some(
+                zeroize::Zeroizing::new(blake3::derive_key("Dregg R1 local approval v1", &seed)),
+            ),
+            _ => return Err(std::io::Error::other("expected managed native R1 funding")),
+        };
+        let recovering = match env::var_os("DREGG_R1_RECOVER") {
+            None => None,
+            Some(v) if mode == "managed" && native_key.is_some() => {
+                let tick = v
+                    .to_str()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .filter(|i| (1..=4).contains(i))
+                    .ok_or_else(|| std::io::Error::other("invalid R1 recovery tick"))?;
+                Some(tick)
+            }
+            _ => return Err(std::io::Error::other("invalid native R1 recovery")),
+        };
         let [operator, capacity] = if mode == "suffix" {
             let mut award = [0; 2];
             std::io::stdin().read_exact(&mut award)?;
@@ -126,6 +165,10 @@ impl Purchase {
         };
         Ok(Self {
             payer,
+            native_key,
+            pool_scope: scope,
+            group: None,
+            recovering,
             leaf,
             mode,
             prefix,
@@ -146,16 +189,35 @@ impl Purchase {
         }
         let tick = (completed / GROUP) as u32;
         assert!((1..=4).contains(&tick));
+        if let Some(group) = &mut self.group {
+            if self.recovering.is_none() {
+                group.commit(tick).map_err(std::io::Error::other)?;
+            } else if self.recovering != Some(tick) {
+                return Err(std::io::Error::other("wrong recovery position"));
+            }
+            group.authorize(tick).map_err(std::io::Error::other)?;
+        }
+        #[cfg(feature = "fault-injection")]
+        if self.group.is_some() {
+            self.interrupt("DREGG_R1_CUT_BEFORE_ISSUE", tick)?;
+        }
         let wire = self.payer.issue_tick(tick).unwrap().to_wire_bytes();
         let dir = PathBuf::from(
             env::var_os("BUYER_OUTBOX")
                 .ok_or_else(|| std::io::Error::other("missing buyer outbox"))?,
         );
-        let mut f = tempfile::NamedTempFile::new_in(&dir)?;
-        f.write_all(&wire)?;
-        f.as_file().sync_all()?;
-        f.persist(dir.join("authorized"))?;
+        let path = dir.join("authorized");
+        if self.recovering.is_none() || !path.try_exists()? || fs::read(&path)? != wire {
+            let mut f = tempfile::NamedTempFile::new_in(&dir)?;
+            f.write_all(&wire)?;
+            f.as_file().sync_all()?;
+            f.persist(path)?;
+        }
         fs::File::open(&dir)?.sync_all()?;
+        #[cfg(feature = "fault-injection")]
+        if self.group.is_some() {
+            self.interrupt("DREGG_R1_CUT_AFTER_SYNC", tick)?;
+        }
         if self.mode == "predelivery" && tick == 2 {
             std::process::exit(77);
         }
@@ -171,6 +233,11 @@ impl Purchase {
                 return Err(e);
             }
             if ack[0] == tick as u8 {
+                if self.recovering.is_none() {
+                    if let Some(group) = &self.group {
+                        group.advance().map_err(std::io::Error::other)?;
+                    }
+                }
                 return Ok(());
             }
             if ack[0] != 0 {
@@ -341,6 +408,11 @@ impl BonsaiProjectionBackend for Run {
                     assert_eq!(c.stats().compact_stream_receipts, n);
                     assert_eq!(c.stats().sk_reads, n);
                     assert_eq!(c.stats().rejected_queries, 0);
+                    if let Some(group) = &p.group {
+                        group.accept(c).map_err(InferenceError::Gguf)?;
+                        #[cfg(feature = "fault-injection")]
+                        p.interrupt("DREGG_R1_CUT_AFTER_PROJECTION", n as u32)?;
+                    }
                     if p.pay_after_delivery() {
                         // QAUTH follows the model position. Each channel earns
                         // only its own groups, the last after publication.
@@ -587,7 +659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let key = dir.path().join("key");
     let port = dir.path().join("port");
     let addr32 = |x| Address::new_from_array([x; 32]);
-    let purchase = env::var("POOL5_PURCHASE")
+    let mut purchase = env::var("POOL5_PURCHASE")
         .ok()
         .map(Purchase::open)
         .transpose()?;
@@ -629,6 +701,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(scope, Scope::Decode);
         assert_eq!(packed_rows, 1);
         assert!(env::var_os("REPEAT").is_none() && env::var_os("PREPARE_ONLY").is_none());
+    }
+    if let Some(buyer) = purchase.as_mut() {
+        if let Some(key) = buyer.native_key.take() {
+            let outbox = PathBuf::from(env::var_os("BUYER_OUTBOX").ok_or("missing R1 outbox")?);
+            let prompt_id =
+                dreggference_node::verifiable_math::stapled_prompt_digest_for_tokens(&prompt);
+            buyer.group = Some(dreggference_node::paid_service::r1_group::Buyer::open(
+                outbox,
+                key,
+                buyer.pool_scope,
+                buyer.leaf,
+                *buyer.payer.terms(),
+                ed_pin,
+                pq_pin,
+                prompt_id,
+            )?);
+            if let Some(tick) = buyer.recovering {
+                // Revalidate the selected predecessor chain without reissuing
+                // any of its already acknowledged frames.
+                for previous in 1..tick {
+                    buyer.group.as_mut().unwrap().authorize(previous)?;
+                }
+                if buyer.group.as_ref().unwrap().incomplete()? {
+                    eprintln!("R1 incomplete group {tick}, no new voucher");
+                    std::process::exit(79);
+                }
+                if tick == 4 {
+                    let dir = PathBuf::from(env::var_os("BUYER_OUTBOX").unwrap());
+                    let pin = env::var_os("BUYER_RESULT_PIN")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| dir.join("result.pin"));
+                    delivery::verify(&dir.join("result.bin"), &pin, &reference)?;
+                }
+                buyer.release(tick as usize * GROUP)?;
+                eprintln!("R1 restored {tick} group(s) and delivered exact cumulative voucher");
+                std::process::exit(74);
+            }
+        }
     }
     let session = (!funded).then(|| {
         PqTabPayer::new(
@@ -779,6 +889,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(worker), addr)
     };
     let mut c = DpwPackedGpuClient::connect_pinned(&addr, ed_pin, cfg)?;
+    if let Some(group) = purchase.as_ref().and_then(|p| p.group.as_ref()) {
+        group.attach(&mut c)?;
+    }
     if let Some(session) = session {
         let ack = c.attach_tab_payer(
             DpwPackedTabPayer::new(session, 100)?,

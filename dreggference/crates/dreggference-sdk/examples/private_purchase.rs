@@ -817,13 +817,22 @@ fn serve(
         (Some(worker), port)
     };
     let mut buyer = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?);
+    // A normal local market-node order always uses the native gate.
+    // Compact external signers have a distinct admission and payout path.
+    let native = env::var("DREGG_NATIVE_R1").as_deref() == Ok("1")
+        || (env::var("DREGG_MANAGED_ORDER").as_deref() == Ok("1")
+            && matches!(arg, "managed" | "suffix")
+            && env::var("DREGG_COMPACT_ORDER").as_deref() != Ok("1"));
+    if native {
+        buyer.env("DREGG_NATIVE_R1", "1");
+    }
     buyer
         .env_remove("DPW_ORDER_PIN")
         .env_remove("DREGG_TENDER_DIR");
     if dir.join("operator.pin").try_exists()? {
         buyer.env("DPW_ORDER_PIN", dir.join("operator.pin"));
     }
-    let mut child = buyer
+    buyer
         .arg("decode")
         .env("BUYER_OUTBOX", &outbox)
         .env("POOL5_PORT", port.to_string())
@@ -835,6 +844,7 @@ fn serve(
                 arg
             },
         )
+        .env_remove("DREGG_R1_RECOVER")
         .env_remove("DREGG_PREFIX_JOB")
         .env_remove("PREPARE_ONLY")
         .env_remove("SPLIT_SETUP")
@@ -842,31 +852,36 @@ fn serve(
         .env_remove("REPEAT")
         .env("PACKED_ROWS", "1")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
-    for b in [
-        seed,
-        &bank.scope,
-        &leaf,
-        &terms.payee_owner_root,
-        &terms.payer_refund_owner_root,
-        &terms.pay_root,
-    ] {
-        input.write_all(b)?;
-    }
-
-    if arg == "suffix" {
-        input.write_all(&[
-            if terms.payee_owner_root == root(45) {
-                47
-            } else {
-                46
-            },
-            terms.max_ticks as u8,
-        ])?;
-    }
+        .stdout(Stdio::piped());
+    // A replacement buyer gets the original funded terms and payer secret
+    // over a fresh pipe. The funding controller survives both processes.
+    let launch = |cmd: &mut Command| -> std::io::Result<_> {
+        let mut child = cmd.spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        for b in [
+            seed,
+            &bank.scope,
+            &leaf,
+            &terms.payee_owner_root,
+            &terms.payer_refund_owner_root,
+            &terms.pay_root,
+        ] {
+            input.write_all(b)?;
+        }
+        if arg == "suffix" {
+            input.write_all(&[
+                if terms.payee_owner_root == root(45) {
+                    47
+                } else {
+                    46
+                },
+                terms.max_ticks as u8,
+            ])?;
+        }
+        Ok((child, input, output))
+    };
+    let (mut child, mut input, mut output) = launch(&mut buyer)?;
     let managed =
         arg == "managed" || (arg == "suffix" && env::var_os("DREGG_MANAGED_ORDER").is_some());
     let expected = match arg {
@@ -903,24 +918,97 @@ fn serve(
         if managed {
             // EOF between complete frames only. A torn frame, bad proof,
             // payment error or ambiguous checkpoint cannot fund a successor.
-            if output.read(&mut wire[..1])? == 0 {
+            let recovered = if output.read(&mut wire[..1])? == 0 {
                 let status = child.wait()?;
-                if status.code() != Some(74) || i == 1 {
-                    return Err(format!("service stopped before tick {i}: {status}").into());
+                if !status.success() && status.code() != Some(74) && arg == "managed" && native {
+                    // A dead buyer's status never authorizes a voucher. A fresh
+                    // buyer must find the exact paid prefix and a committed
+                    // decision for this tick before touching the payer.
+                    drop(worker.take());
+                    check_live(dir, bank, terms)?;
+                    let earned = dir.join("earned");
+                    let authorized = outbox.join("authorized");
+                    let prior = if i == 1 {
+                        if earned.try_exists()? {
+                            return Err("unexpected initial R1 credit".into());
+                        }
+                        None
+                    } else {
+                        let frame = fs::read(&earned)?;
+                        if verify(terms, bank.scope, &frame)? != i - 1 {
+                            return Err("wrong R1 prior credit".into());
+                        }
+                        Some(frame)
+                    };
+                    let staged = if authorized.try_exists()? {
+                        Some(fs::read(&authorized)?)
+                    } else {
+                        None
+                    };
+                    let unsent = if staged == prior {
+                        None
+                    } else {
+                        let saved = staged.ok_or("missing prior authorization")?;
+                        if verify(terms, bank.scope, &saved)? != i {
+                            return Err("ambiguous R1 outbox".into());
+                        }
+                        Some(saved)
+                    };
+                    if i != expected && outbox.join("result.bin").try_exists()? {
+                        return Err("premature R1 delivery".into());
+                    }
+                    eprintln!("native R1 buyer stopped before tick {i}: {status}");
+                    (child, input, output) = launch(buyer.env("DREGG_R1_RECOVER", i.to_string()))?;
+                    if output.read(&mut wire[..1])? == 0 {
+                        let stop = child.wait()?;
+                        if stop.code() == Some(79)
+                            && i > 1
+                            && unsent.is_none()
+                            && !outbox.join("result.bin").try_exists()?
+                        {
+                            check_live(dir, bank, terms)?;
+                            eprintln!(
+                                "native R1 retained {} earned ticks, incomplete group unpaid",
+                                i - 1
+                            );
+                            return Ok(i - 1);
+                        }
+                        return Err(format!("no recoverable R1 voucher at tick {i}: {stop}").into());
+                    }
+                    output.read_exact(&mut wire[1..])?;
+                    if let Some(saved) = unsent {
+                        if saved != wire {
+                            return Err("R1 recovery changed the synchronized voucher".into());
+                        }
+                        eprintln!("R1 recovered byte-identical synchronized tick {i}");
+                    }
+                    if fs::read(outbox.join("authorized"))? != wire {
+                        return Err("recovered authorization differs from delivery".into());
+                    }
+                    true
+                } else {
+                    if status.code() != Some(74) || i == 1 {
+                        return Err(format!("service stopped before tick {i}: {status}").into());
+                    }
+                    let prior = fs::read(dir.join("earned"))?;
+                    if prior != fs::read(outbox.join("authorized"))?
+                        || verify(terms, bank.scope, &prior)? != i - 1
+                        || outbox.join("result.bin").try_exists()?
+                    {
+                        return Err("ambiguous disconnect".into());
+                    }
+                    check_live(dir, bank, terms)?;
+                    return Ok(i - 1);
                 }
-                let prior = fs::read(dir.join("earned"))?;
-                if prior != fs::read(outbox.join("authorized"))?
-                    || verify(terms, bank.scope, &prior)? != i - 1
-                    || outbox.join("result.bin").try_exists()?
-                {
-                    return Err("ambiguous disconnect".into());
-                }
-                check_live(dir, bank, terms)?;
-                return Ok(i - 1);
-            }
-            output.read_exact(&mut wire[1..])?;
+            } else {
+                output.read_exact(&mut wire[1..])?;
+                false
+            };
             if verify(terms, bank.scope, &wire)? != i {
                 return Err("unexpected voucher sequence".into());
+            }
+            if native {
+                dreggference_node::paid_service::r1_group::require_publication(outbox, leaf, i)?;
             }
             check_live(dir, bank, terms)?;
             tender::credit(dir, terms, leaf, &wire, i)?;
@@ -932,7 +1020,38 @@ fn serve(
                 mailbox(dir, terms, bank.scope, &wire, false)?;
             }
             publish(dir, leaf, i as u8)?;
+            let stress = recovered
+                && (env::var_os("DREGG_R1_CUT_BEFORE_ISSUE").is_some()
+                    || env::var_os("DREGG_R1_CUT_AFTER_SYNC").is_some());
+            if stress {
+                // Exercise retransmission against the durable mailbox. The
+                // same tick cannot issue another credit or advance the permit.
+                for _ in 0..2 {
+                    input.write_all(&[0])?;
+                    let mut retry = [0; 108];
+                    output.read_exact(&mut retry)?;
+                    if retry != wire || fs::read(dir.join("earned"))? != wire {
+                        return Err("changed recovered R1 voucher on retry".into());
+                    }
+                    receive(dir, terms, bank.scope, &retry)?;
+                }
+            }
             input.write_all(&[i as u8])?;
+            if recovered {
+                drop(input);
+                if output.read(&mut [0])? != 0
+                    || child.wait()?.code() != Some(74)
+                    || outbox.join("result.bin").try_exists()? != (i == expected)
+                {
+                    return Err("expected one recovered tick and paid-prefix stop".into());
+                }
+                check_live(dir, bank, terms)?;
+                eprintln!(
+                    "native R1 recovered tick {i}, lost ACKs={}",
+                    if stress { 2 } else { 0 }
+                );
+                return Ok(i);
+            }
             continue;
         }
         output.read_exact(&mut wire)?;

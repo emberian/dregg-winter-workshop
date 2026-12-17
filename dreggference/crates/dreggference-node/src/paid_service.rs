@@ -5,6 +5,8 @@ pub mod checkpoint;
 pub mod compact;
 #[cfg(unix)]
 pub mod r1;
+#[cfg(unix)]
+pub mod r1_group;
 mod client;
 mod collection;
 mod job;

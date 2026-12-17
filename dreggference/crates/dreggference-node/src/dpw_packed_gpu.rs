@@ -1181,6 +1181,8 @@ pub struct DpwPackedGpuClient {
     last_receipt_seq: u64,
     pub last_receipt: Option<WorkerReceipt>,
     pub last_stream_receipt: Option<WorkerStreamReceipt>,
+    // Moved out of the sole R1 batch before its plaintext buffers are dropped.
+    verified_projection: Option<Box<(WorkerStreamReceipt, VerifiedPayment)>>,
     pending_slash_evidence: Vec<DpwPackedGpuSlashEvidence>,
     stats: DpwPackedGpuStats,
 }
@@ -1330,6 +1332,7 @@ impl DpwPackedGpuClient {
             last_receipt_seq: 0,
             last_receipt: None,
             last_stream_receipt: None,
+            verified_projection: None,
             pending_slash_evidence: Vec::new(),
             stats: DpwPackedGpuStats::default(),
         })
@@ -1387,6 +1390,13 @@ impl DpwPackedGpuClient {
 
     pub fn stats(&self) -> &DpwPackedGpuStats {
         &self.stats
+    }
+
+    /// Consume an externally billed, one-query R1 projection. Neither an
+    /// earlier success nor the last limb of a split projection can qualify.
+    /// Direct batch callers get their own payment from the returned batch.
+    pub fn take_verified_projection(&mut self) -> Option<(WorkerStreamReceipt, VerifiedPayment)> {
+        self.verified_projection.take().map(|pair| *pair)
     }
 
     pub fn pending_slash_evidence(&self) -> &[DpwPackedGpuSlashEvidence] {
@@ -2418,6 +2428,7 @@ impl DpwPackedGpuClient {
         &mut self,
         req: DpwPackedBatchRequest<'_>,
     ) -> Result<DpwPackedBatchResult, InferenceError> {
+        self.verified_projection = None;
         self.ensure_connected()?;
         // A barrier's deferred ticks are owed before the worker serves another one.
         self.settle_pending_ticks()?;
@@ -2474,6 +2485,7 @@ impl DpwPackedGpuClient {
         &mut self,
         reqs: Vec<DpwPackedBatchRequest<'_>>,
     ) -> Result<Vec<DpwPackedBatchResult>, InferenceError> {
+        self.verified_projection = None;
         self.ensure_connected()?;
         let m = reqs.len();
         if m == 0 || m > DPW_MULTI_MAX_QUERIES {
@@ -2752,6 +2764,7 @@ impl DpwPackedGpuClient {
     /// if present, otherwise stages one via `DPW_MSG_STAGE_PACKED_KSK`. Returns `Some(ack)` only
     /// when this call staged a new session on the wire, and `None` on amortized sub-row slot reuse.
     pub fn begin_packed_step(&mut self, rows: usize) -> Result<Option<StagedPackedKskAck>, InferenceError> {
+        self.verified_projection = None;
         self.cfg.validate()?;
         if rows == 0 {
             return Ok(None);
@@ -2811,6 +2824,7 @@ impl DpwPackedGpuClient {
         x_rot: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
+        self.verified_projection = None;
         let padded = pad_speculative_rows_to_bucket(rows, self.cfg.row_bucket, usize::MAX);
         if padded == rows || x_rot.len() != rows * weight.k {
             return self.project_rotated_packed_exact(weight, x_rot, rows);
@@ -2999,6 +3013,7 @@ impl DpwPackedGpuClient {
         }
 
         let mut y_limbs = vec![0i64; n_limbs * out_limb_stride];
+        let single = rows == 1 && packed_rows == 1 && planned.len() == 1 && self.tab_payer.is_none();
         let per_frame = if self.cfg.barrier_multi { DPW_MULTI_MAX_QUERIES } else { 1 };
         let mut it = planned.into_iter().peekable();
         while it.peek().is_some() {
@@ -3042,6 +3057,11 @@ impl DpwPackedGpuClient {
             };
             for ((at, len), out) in spans.into_iter().zip(outs) {
                 y_limbs[at..at + len].copy_from_slice(&out.decrypted);
+                if single {
+                    self.verified_projection = out.stream_receipt.filter(|sr| sr.fee == 0)
+                        .zip(out.verified_payment)
+                        .map(Box::new);
+                }
             }
         }
         Ok((y_limbs, n_limbs, base))
@@ -5183,6 +5203,71 @@ mod tests {
         assert_eq!(PqTabPayer::resume(&session_path).unwrap().released_ticks(), 3);
         drop(odd);
         eprintln!("LIVE_CPP_TAB_REPLAY_PASS: replay_refused=true claim_ticks=1 qauth_fee_mismatch_refused_before_attach=true");
+    }
+
+    // Small-ring transport control only. Exercise real payment witnesses,
+    // including the absolute positions of a replacement's first group.
+    #[cfg(unix)]
+    #[test]
+    fn r1_projection_evidence_is_single_use_and_ordered() {
+        use crate::paid_service::r1_group::evidence::GroupEvidence;
+        let params = StreamParams::insecure_test(128);
+        let seed = [0x61; 57];
+        let sk = Ed448SigningKey::from_seed(seed);
+        let pk = sk.verifying_key().0;
+        let pq = crate::receipt_pq::ReceiptPqKey::from_ed448(&sk).pk_hash();
+        let channel = [0x77; 32];
+        let weights: Vec<_> = (24..50)
+            .map(|i| make_synth_q4_weight(&format!("matrix-{i}"), 64, 32))
+            .collect();
+        let registerable = weights.iter()
+            .map(|w| (w.name.clone(), w.to_col_max_norm7_int_weight().unwrap()))
+            .collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = DpwPackedGpuConfig {
+            params,
+            packed_rows: 1,
+            expected_mldsa44_pk_hash: Some(pq),
+            qauth: Some(DpwPackedQAuthConfig {
+                channel,
+                model_id: 1,
+                fee_per_query: 0,
+                client_ed448_sk: Ed448SigningKey::from_seed([0x72; 57]),
+                current_slot: 5000,
+                max_slot_skew: 64,
+            }),
+            ..Default::default()
+        };
+        let handle = mock_dpw_packed_worker_multi(
+            listener, seed, BTreeMap::new(), registerable, params, cfg.crs_seed, false,
+        );
+        let mut client = DpwPackedGpuClient::connect_pinned(&addr.to_string(), pk, cfg).unwrap();
+        client.resume_qauth_seq(25);
+        for (i, w) in weights.iter().enumerate() {
+            client.register_manifest_index(&w.name, 24 + i as u32);
+            client.prepare_weight(w).unwrap();
+        }
+        client.begin_step(1).unwrap();
+        let mut group = GroupEvidence::new(channel, pk, pq, 24).unwrap();
+        for (i, w) in weights.iter().enumerate() {
+            client.project_rotated(w, &[0.25; 64], 1).unwrap();
+            if i == 25 {
+                assert!(client.project_rotated(w, &[], 1).is_err());
+                assert!(client.take_verified_projection().is_none());
+                break;
+            }
+            let (receipt, payment) = client.take_verified_projection().unwrap();
+            assert!(client.take_verified_projection().is_none());
+            assert_eq!(receipt.digest(), payment.receipt_digest());
+            let accepted = group.push(receipt, payment);
+            assert_eq!(accepted.is_ok(), i < 24);
+        }
+        let checked = group.finish().unwrap();
+        assert_eq!(checked.records().len(), 24);
+        assert_ne!(checked.digest(), [0; 32]);
+        drop(client);
+        handle.join().unwrap();
     }
 
     /// Regression: `DpwPackedGpuClient` separates 1-based connection group ids (`conn_group_id`)
