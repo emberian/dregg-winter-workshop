@@ -26,9 +26,18 @@ try {
   });
   await page.goto(url.href);
   const panel = page.locator("#lab-view .lab-tool");
+  const current = label => page.locator("#lab-view .lab-index a[aria-current=page]").filter({hasText:label});
+  // Within one section, through the lab's own list.
   const navigate = async label => {
-    await page.locator("#lab-view").getByRole("link", { name: label, exact: true }).click();
-    await page.locator("#lab-view a[aria-current=page]").filter({hasText:label}).waitFor();
+    await page.locator("#lab-view .lab-index").getByRole("link", { name: label, exact: true }).click();
+    await current(label).waitFor();
+  };
+  // Another section's experiment, by its address in the same document, so the
+  // objects made so far stay in the image.
+  const open = async (path, label, section) => {
+    await page.evaluate(path => { location.hash = "lab/" + path; }, path);
+    await current(label).waitFor({ state: "attached" });
+    assert.equal(await page.locator(".df-nav a[aria-current=page]").textContent(), section);
   };
   const run = async (button, kind) => {
     const trigger = panel.getByRole("button", {name:button, exact:true});
@@ -93,19 +102,19 @@ try {
   assert.equal((await run("Run trace", "EncryptedProjection")).controls.length, 2);
   await navigate("Operator selection");
   assert.equal((await run("Run trace", "DiscoveryRound")).lengths.Signature, 2420);
-  await navigate("Cuckoo encryption");
+  await open("ble", "Cuckoo encryption", "Names");
   await panel.getByLabel(/Try Bob/).check();
   const ble = await run("Run DRGBLE1 round", "CuckooBleRound");
   assert.ok(ble.lengths.DaEscrowReceipt > 0 && ble.controls.length === 1);
   assert.doesNotMatch(await panel.locator(".lab-result").textContent(), /meet at the lighthouse/);
-  await navigate("Lair");
+  await open("lair", "Lair", "Grants");
   assert.equal((await run("Write prefix", "LairStep")).lengths.Digest50, 50);
   await navigate("Operatorless agent");
   await run("Post mail", "KeeperStep");
   const keeper = await run("Seal inbox and reveal beacon", "KeeperStep");
   assert.equal(keeper.lengths.WorkerStreamReceiptBody, 289);
   assert.equal(keeper.lengths.Signature, 2420);
-  await navigate("Reflective kernel");
+  await open("zolean", "Reflective kernel", "Proofs");
   await panel.locator("select").first().selectOption("farkas_lia");
   await page.route("**/v1/lab/zolean/prove", route => route.fulfill({
     headers: { "Access-Control-Allow-Origin": "*" },
