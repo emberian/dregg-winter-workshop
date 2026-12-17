@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.Weth9Tx
-import PanZk.Zkvm.CycleSound
+import Dreggference.Evm.TxCycle
 
 /-!
 # A sequence of WETH9 transfers as one receipt of the recursive cycle
@@ -26,21 +26,8 @@ open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.WordCompile
 open PanZk.Zkvm.CycleCounter (Word value)
 open PanZk.Zkvm.CycleSound
+open Dreggference.Evm.TxCycle (stepCircuit slabMulToWord slabMulToWord_sat_iff)
 set_option autoImplicit false
-
-/-- A slab multiplication row as a word-circuit multiplication row (the same linear forms). -/
-def slabMulToWord (r : SlabMul64Row) : IntMul64Row :=
-  ⟨slabLinToWord r.lhs, slabLinToWord r.rhs, slabLinToWord r.lo, slabLinToWord r.hi⟩
-
-theorem slabMulToWord_sat_iff (r : SlabMul64Row) (w : Nat → BitVec 64) :
-    (slabMulToWord r).Sat w ↔ r.Sat w := by
-  simp only [IntMul64Row.Sat, SlabMul64Row.Sat, slabMulToWord, slabLinToWord_eval]
-
-/-- A slab circuit's rows as the word circuit a cycle registers (`WPRG`, the same wire tags),
-with `inputWords` declared inputs and a four-word state out at word 4. -/
-def stepCircuit (c : SlabCircuit) (inputWords : Nat) : WordCircuit :=
-  { numWords := c.numWords, inputWords := inputWords, outputOffset := 4, outputWords := 4,
-    andRows := c.andRows.map slabRowToWord, mulRows := c.mulRows.map slabMulToWord }
 
 /-- The ports of a transaction step: state root before, state root after, the sixteen call
 words and the four words of the gas the call starts with. This is `work::Ports` as the test
