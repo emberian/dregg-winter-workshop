@@ -1,22 +1,26 @@
 //! Payments under the general recursive cycle, admitted to a Lair journal.
 //!
-//! Twelve SemVM payment calls (`payment.sembook`, three independently issued
-//! SSP1 blocks) form the history. The first block is checkpointed in the
-//! journal. The other two enter through a projected join. The cycle then
-//! runs the Lean-emitted payment program `PanZk.Zkvm.CyclePayment.paymentStep`
-//! four calls at a time, from the balances the anchored tip commits to. A
-//! receiver holding only the journal checkpoint and its own request decides
-//! the latest receipt. `paymentStep_sound` relates the registered rows to
-//! legal payments. The witness of each step is solved from those rows.
+//! Twelve SemVM payment calls (`payment.sembook`, three blocks of the
+//! endpoint cycle) form the history. The first block is a history from
+//! genesis and is checkpointed in the journal. The other two are issued as
+//! independent segments, one from each frontier, and joined into one
+//! receipt (`PanZk.Zkvm.CycleSegment.run_segments`), which the journal
+//! admits from its checkpoint. A payment cycle is then enrolled at that
+//! checkpoint: the Lean-emitted payment program
+//! `PanZk.Zkvm.CyclePayment.paymentStep` runs four calls at a time from the
+//! balances the checkpoint's root commits to. A receiver holding only the
+//! journal checkpoint and its own request decides the latest receipt.
+//! `paymentStep_sound` relates the registered rows to legal payments. The
+//! witness of each step is solved from those rows.
 //!
 //! ```sh
 //! DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture
 //! ```
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::Start;
+use dsig_sheetpan::transition::join::prefix::Cycle;
 use panzk_zkvm::{
     fixed_point_recursion::checkpoint::{
-        Balances, EndpointJournal, Ops, PAYMENT_FRAME_BYTES, PaymentRequest, payment_program,
+        Balances, EndpointJournal, Ops, PaymentRequest, payment_program,
     },
     sem_vm::{HashSpongeKind, SemVmProgram},
     word_ivc::cycle::{PAYMENT_WPRG, StepProgram},
@@ -65,12 +69,8 @@ fn count(n: u64) -> [u64; 5] {
 }
 
 /// A base and four payment blocks, decided by a journal that resumes from
-/// its checkpoint image.
-///
-/// Wall time 48 s with `DSIG_THREADS=4`, of which 28 s is the SemVM history
-/// and its projection and about 3.4 s is each payment block. Peak RSS
-/// 6.1 GiB. Receipts are 325 to 327 KB and fit the fixed 334,664-byte
-/// frame. The journal decides one in 0.24 s including registration.
+/// its checkpoint image, after a SemVM history admitted as one receipt from
+/// genesis and one receipt of two joined segments.
 #[test]
 fn payment_cycle_admitted_to_journal() {
     let started = Instant::now();
@@ -80,13 +80,13 @@ fn payment_cycle_admitted_to_journal() {
             .with_hash_kind(HASH);
     let key = EndpointIvc::register(&book, &[0, 1], LANES).unwrap();
     let genesis_balances: Balances = [1_000_000, 0, 0];
-    let mut journal = EndpointJournal::projected(&key, [7; 32], root(genesis_balances)).unwrap();
+    let mut journal = EndpointJournal::inductive(&key, [7; 32], root(genesis_balances)).unwrap();
     let (genesis, _) = journal.frontiers().unwrap();
 
-    // Three SemVM blocks, each issued from its own starting frontier.
+    // Three SemVM blocks, each issued as its own segment from its frontier.
     let mut balances = genesis_balances;
     let mut requests = vec![];
-    let mut frames = vec![];
+    let mut receipts = vec![];
     let mut cursors = vec![genesis];
     for block in 0..3u64 {
         let mut arenas = vec![];
@@ -102,10 +102,10 @@ fn payment_cycle_admitted_to_journal() {
             requests.push((op, root(balances)));
         }
         let from = *cursors.last().unwrap();
-        let (end, frame) = key.append(from, None, &arenas, [block as u8 + 1; 32]).unwrap();
+        let (end, receipt) = key.append(from, None, &arenas, [block as u8 + 1; 32]).unwrap();
         assert_eq!(end, key.extend(from, &requests[4 * block as usize..]).unwrap());
         cursors.push(end);
-        frames.push(frame);
+        receipts.push(receipt);
     }
     assert_eq!(balances, [999_633, 351, 16]);
     let (anchor, middle, end) = (cursors[1], cursors[2], cursors[3]);
@@ -119,57 +119,44 @@ fn payment_cycle_admitted_to_journal() {
 
     // The journal admits the first block and keeps a checkpoint.
     let first = journal
-        .verify_extension(&requests[..LANES], &frames[0])
+        .verify_extension(&requests[..LANES], &receipts[0])
         .unwrap();
     journal.advance(&first).unwrap();
-    let (image, pin) = (journal.checkpoint(), journal.pin());
 
-    // An issuer joins the other two and projects them.
-    let graph = key
-        .segment_join(anchor, [LANES as u64; 2])
+    // An issuer joins the other two segments.
+    let joined = key
+        .join((1, &receipts[1]), (1, &receipts[2]), [anchor, middle, end], [31; 32])
         .unwrap();
-    let (tip, bridge) = graph
-        .prove(
-            &[
-                key.unframe(&frames[1]).unwrap(),
-                key.unframe(&frames[2]).unwrap(),
-            ],
-            [31; 32],
-        )
-        .unwrap();
-    assert_eq!(tip, end.commitment());
-    let folded = graph.fold_join(tip, &bridge, [43; 32]).unwrap();
-    let projected = graph
-        .register_projected()
-        .unwrap()
-        .prove(tip, &folded, [79; 32])
-        .unwrap();
-    let anchored = started.elapsed();
-
-    // The journal can admit the projected pair directly, without a cycle.
+    let segments = started.elapsed();
+    key.verify(3, anchor, end, &joined).unwrap();
+    // The segments only meet in this order.
+    assert!(
+        key.join((1, &receipts[2]), (1, &receipts[1]), [middle, end, anchor], [32; 32])
+            .is_err()
+    );
     let suffix = journal
-        .verify_folded_extension(&requests[LANES..], LANES, &projected)
+        .verify_joined_extension(&requests[LANES..], LANES, &joined)
         .unwrap();
     assert_eq!(suffix.head().count(), 12);
     assert_eq!((suffix.state(), suffix.head().digest()), (end.root, end.history));
     assert!(
         journal
-            .verify_folded_extension(&requests[LANES..], LANES, &folded)
+            .verify_joined_extension(&requests[LANES..], LANES, &receipts[1])
             .is_err()
     );
     let mut other_requests = requests[LANES..].to_vec();
     other_requests[5].1[0] ^= 1;
     assert!(
         journal
-            .verify_folded_extension(&other_requests, LANES, &projected)
+            .verify_joined_extension(&other_requests, LANES, &joined)
             .is_err()
     );
+    journal.advance(&suffix).unwrap();
+    let (image, pin) = (journal.checkpoint(), journal.pin());
 
-    // The cycle: payment program, first state fixed to the tip's balances.
+    // The payment cycle, first state fixed to the checkpoint's balances.
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
-    let cycle = graph
-        .register_cycle(step.program().clone(), Start::Constant(balances.to_vec()))
-        .unwrap();
+    let cycle = Cycle::register(step.program().clone(), balances.to_vec()).unwrap();
     eprintln!(
         "payment program {:?}; step key dimensions={:?} links={:?}",
         cycle.program().capacity(),
@@ -180,9 +167,8 @@ fn payment_cycle_admitted_to_journal() {
         let given: Vec<u64> = state.into_iter().chain(ops).collect();
         step.witness(&given).unwrap()
     };
-    let mut receipts = vec![cycle.begin(tip, &projected, [57; 32]).unwrap()];
+    let mut receipts = vec![cycle.leaf([57; 32]).unwrap()];
     let base = cycle.verify(count(0), &receipts[0]).unwrap();
-    assert_eq!(base.outputs, [middle.commitment(), tip]);
     assert_eq!((base.state.as_slice(), base.digest), (&balances[..], [0; 4]));
     let mut states = vec![balances];
     for n in 0..4u64 {
@@ -227,13 +213,12 @@ fn payment_cycle_admitted_to_journal() {
     drop(cycle);
 
     // The receiver: a journal resumed from its image, enrolled for payments.
-    let fresh = EndpointJournal::projected(&key, [7; 32], root(genesis_balances)).unwrap();
+    let fresh = EndpointJournal::inductive(&key, [7; 32], root(genesis_balances)).unwrap();
     let checkpoint = fresh.resume(&image, pin).unwrap();
-    let tail: &[(Invocation, Root); 8] = requests[LANES..].try_into().unwrap();
     let mut wrong_origin = balances;
     wrong_origin[0] ^= 1;
-    assert!(checkpoint.payment_cycle(tail, wrong_origin).is_err());
-    let mut payments = checkpoint.payment_cycle(tail, balances).unwrap();
+    assert!(checkpoint.payment_cycle(wrong_origin).is_err());
+    let mut payments = checkpoint.payment_cycle(balances).unwrap();
 
     let order = |journal: &EndpointJournal<'_>, from: usize, to: usize| -> PaymentRequest {
         let mut order = journal.payment_request(states[from]).unwrap();
@@ -242,15 +227,13 @@ fn payment_cycle_admitted_to_journal() {
         }
         order
     };
-    let frame = |raw: &[u8]| EndpointJournal::frame_payment(raw).unwrap();
-    assert!(receipts.iter().all(|r| r.len() <= PAYMENT_FRAME_BYTES - 8));
 
     // Latest first: three blocks, with no earlier receipt decided.
     let three = order(&payments, 0, 3);
     let restored = PaymentRequest::restore(&three.to_bytes(), three.pin()).unwrap();
     let t = Instant::now();
     let checked = payments
-        .verify_payment_frame(&restored, &frame(&receipts[3]))
+        .verify_payment(&restored, &receipts[3])
         .unwrap();
     let decided = t.elapsed();
     assert_eq!(checked.head().count(), 24);
@@ -280,25 +263,22 @@ fn payment_cycle_admitted_to_journal() {
     for (name, request) in [("reordered", &other), ("short", &short), ("balance", &wrong_balance)] {
         assert!(
             payments
-                .verify_payment_frame(request, &frame(&receipts[3]))
+                .verify_payment(request, &receipts[3])
                 .is_err(),
             "{name}"
         );
     }
     assert!(
         payments
-            .verify_payment_frame(&three, &frame(&receipts[2]))
+            .verify_payment(&three, &receipts[2])
             .is_err()
     );
-    let mut bytes = frame(&receipts[3]);
-    *bytes.last_mut().unwrap() = 1;
-    assert!(payments.verify_payment_frame(&three, &bytes).is_err());
-    let mut bytes = frame(&receipts[3]);
-    bytes[8 + receipts[3].len() - 1] ^= 1;
-    assert!(payments.verify_payment_frame(&three, &bytes).is_err());
+    let mut bytes = receipts[3].clone();
+    *bytes.last_mut().unwrap() ^= 1;
+    assert!(payments.verify_payment(&three, &bytes).is_err());
     assert!(
         payments
-            .verify_payment_frame(&order(&payments, 0, 4), &frame(&candidate))
+            .verify_payment(&order(&payments, 0, 4), &candidate)
             .is_err()
     );
 
@@ -306,13 +286,13 @@ fn payment_cycle_admitted_to_journal() {
     payments.advance(&checked).unwrap();
     assert!(
         payments
-            .verify_payment_frame(&three, &frame(&receipts[3]))
+            .verify_payment(&three, &receipts[3])
             .is_err(),
         "a stale request"
     );
     let next = order(&payments, 3, 4);
     let checked = payments
-        .verify_payment_frame(&next, &frame(&receipts[4]))
+        .verify_payment(&next, &receipts[4])
         .unwrap();
     assert_eq!(checked.head().count(), 28);
     payments.advance(&checked).unwrap();
@@ -320,7 +300,7 @@ fn payment_cycle_admitted_to_journal() {
     assert_eq!(payment_program().capacity(), step.program().capacity());
 
     eprintln!(
-        "anchor {anchored:?}, journal decision {decided:?}, receipts {:?}, total {:?}",
+        "segments {segments:?}, journal decision {decided:?}, receipts {:?}, total {:?}",
         receipts.iter().map(Vec::len).collect::<Vec<_>>(),
         started.elapsed()
     );
