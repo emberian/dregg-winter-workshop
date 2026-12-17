@@ -873,7 +873,7 @@ next_requests() { # "from<TAB>text" for bus messages to integrator after our off
     }
     fs.writeFileSync(offFile, String(off + end + 1));' "$HOME/.dww-xbus/xbus.jsonl" "$ST/bus-offset"
 }
-# `quiet [persvati|hbox] <N>m [reason]` from a lane: for N minutes (at most 30) no new build slot on
+# `quiet [persvati|hbox] <N>m [reason]` from a lane: for N minutes (at most 15; 30 apart; persvati only) no new build slot on
 # that box goes to anyone else, the integrator's own builds there included (they wait in swarm-slot);
 # builds already running finish first, and the reply names them.
 quiet_request() { # from box minutes reason

@@ -51,7 +51,10 @@ uncommitted count; detail in `verdict-detail.txt`).
   under `xbus lock <you> file:scripts/integrator-gates.tsv`.
 * For one run of a test now, send `test <crate> [lib|<test file>|--bin X] <filters…>`
   to `integrator` on the bus: it runs first in the next batch and the reply carries the
-  result line and log path. For a timing, send `quiet persvati <N>m <reason>` first.
+  result line and log path. For a binary you run yourself (a measurement), send
+  `bin <crate> lib|<test file>|--bin X|--bench X`: it is built in the integrator's warm target,
+  not run, and the reply gives its path on hbox and persvati. For a timing on persvati, send
+  `quiet persvati <N>m <reason>` when you are ready to run (at most 15 minutes, 30 apart).
 * A build you run yourself on hbox or persvati goes through `~/.local/bin/swarm-slot`
   (three shared slots of 8 jobs per box; ~/swarm/RULES.md).
 * Read the verdict when you want to know; do not wait on it. Commit coherent
