@@ -702,7 +702,8 @@ pub fn open_weights_inv_t(temperature_q16: u32) -> u32 {
 }
 
 /// Prove an open-weights thought of `tokens` tokens in the clear: the tokens `model` samples
-/// after `prompt` with the draws of `seed` at the pinned temperature, and their certificate.
+/// after `prompt` with the draws of `seed` at the pinned temperature, and their certificate, one
+/// block proof. Prompt and thought together must fit the model's context.
 pub fn prove_thought(
     spec: &CommonsMindSpec,
     model: &clear_infer::Model,
@@ -712,7 +713,7 @@ pub fn prove_thought(
 ) -> Result<(Vec<u32>, Vec<u8>), CommonsMindError> {
     let draws: Vec<u32> = (0..u64::from(tokens)).map(|i| proved_draw(seed, i)).collect();
     model
-        .prove_session(open_weights_inv_t(spec.open_weights.temperature_q16), &prompt.tokens(), &draws)
+        .prove_block(open_weights_inv_t(spec.open_weights.temperature_q16), &prompt.tokens(), &draws)
         .map_err(|e| CommonsMindError::VerifierRejected(format!("thought cannot be proved: {e:?}")))
 }
 
@@ -735,7 +736,7 @@ pub fn verify_proved_thought(
     let draws: Vec<u32> =
         (0..thought.len() as u64).map(|i| proved_draw(&sealed_beacon.derived_seed, i)).collect();
     model
-        .verify_session(
+        .verify_block(
             open_weights_inv_t(spec.open_weights.temperature_q16),
             &prompt.tokens(),
             &draws,

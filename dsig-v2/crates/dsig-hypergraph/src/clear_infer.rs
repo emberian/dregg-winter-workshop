@@ -1,10 +1,10 @@
 //! Proofs, in the clear, that a public model generated tokens.
 //!
 //! A model here is a file Lean emits (`lean/Dsig/Infer`, `lake exe infer-emit`): the forward pass
-//! and the sampling rule of one token as an integer program (`Dsig.Infer.stepProg`), compiled to
-//! an open hypergraph with advice (`Dsig.Infer.compile`), and the same step unrolled over a block
-//! of tokens from a fresh session (`Dsig.Infer.blockProg`). The weights are constants of the
-//! program, so the file's `TurboSHAKE256` pin is the model commitment a statement names.
+//! and the sampling rule of one token as an integer program (`Dsig.Infer.stepProg`), written as
+//! gadget templates and one call per instruction (`Dsig.Infer.templatize`). The loader instances
+//! the templates into the open hypergraph `Dsig.Infer.compile` defines. The weights are constants
+//! of the program, so the file's `TurboSHAKE256` pin is the model commitment a statement names.
 //!
 //! The arithmetic is the program's: integers, power-of-two rescales that round down, saturation,
 //! table lookups, one integer square root and one integer division per norm. There is no
@@ -15,11 +15,13 @@
 //! * A **step** takes the token, the position, the draw of the step, the inverse temperature and
 //!   the recurrent state, and gives the next state and the sampled token. All of them are public
 //!   in a step proof; [`State::digest`] names a state in a statement that does not carry it.
-//! * A **block** takes the prompt and one draw per sampled token and gives the sampled tokens.
-//!   The state between its steps is inside the circuit. One `Optic + Shout` proof covers the
-//!   block; because every register of the compiled program is a linear function of table outputs,
-//!   the circuit's depth, and so the number of sumchecks in the proof, does not grow with the
-//!   number of tokens.
+//! * A **block** takes the prompt and one draw per sampled token and gives the sampled tokens, from
+//!   a fresh session. Its circuit is the step's instanced once per position ([`Model::block`]):
+//!   each instance reads the state and the one-hot token the one before it output, so the state
+//!   between steps is inside the circuit. One `Optic + Shout` proof covers the block; because
+//!   every register of the program is a linear function of table outputs, the circuit's depth
+//!   within a step is fixed, and the number of sumchecks grows with the positions, not with the
+//!   program.
 //!
 //! What a proof establishes: the outputs are the outputs of `Dsig.Infer.Prog.run` of the named
 //! program on the stated public inputs. It hides nothing (prompt, tokens and, in a step proof, the
@@ -27,7 +29,9 @@
 //! ran the model or when.
 //!
 //! A receiver's work is one pass over the circuit, as [`verify_optic_with_shout`] does for any
-//! hypergraph: it holds the model file, and its time grows with the circuit.
+//! hypergraph: it holds the model file, and its time grows with the circuit. On the nano stack
+//! that pass costs more than recomputing the tokens ([`Model::replay_block`]); the proof is
+//! evidence a third party can check without running the model's code, not a cheaper check.
 
 use dsig_field::dcbor::Cbor;
 use dsig_field::ext5::EXT_BYTES;
@@ -37,7 +41,7 @@ use dsig_field::{Ext5, Fp, Transcript};
 use dsig_whir::{Commitment, WhirProof};
 
 use crate::open_hypergraph::loader::{self, LoadError};
-use crate::open_hypergraph::{HgError, OpenHypergraph, Sort};
+use crate::open_hypergraph::{HgError, Op, OpenHypergraph, Sort};
 use crate::optic_adjoint::LevelProof;
 use crate::optic_shout::{
     OpticShoutError, OpticShoutProof, prove_optic_with_shout_from_wires, verify_optic_with_shout,
@@ -46,7 +50,7 @@ use crate::shout_lookup::{ShoutParams, ShoutProof};
 
 /// `Dsig.Infer.inferBundle Cfg.nano 0x57A91ED1 2 3`, written by `lake exe infer-emit`:
 /// `descriptors/clear_infer_nano.dsig.cbor`.
-pub const CLEAR_INFER_NANO_PIN: &str = "321552ba992c45b2db0aea2a1b7b1cbc49e5de29ac56eeba78917972fe6f63fd";
+pub const CLEAR_INFER_NANO_PIN: &str = "52f9a1406c50f38df9a499d23a781b411902983c99ac593155d696c27fd424b0";
 
 const PIN_DOMAIN: u8 = 0x21;
 const MAX_MODEL_BYTES: usize = 1 << 30;
@@ -115,6 +119,45 @@ pub struct Circuit {
     n_out: usize,
 }
 
+/// One edge of a template, its payload already placed in the program's arena.
+struct TEdge {
+    op: Op,
+    srcs: Vec<u32>,
+    tgts: Vec<u32>,
+}
+
+/// A gadget (`Dsig.Infer.Template`): `compileInstr` of one instruction shape. Its wires are its
+/// operands `0..n_args`, the constant one at `n_args`, then its own, whose sorts are `sorts`.
+struct Template {
+    n_args: usize,
+    sorts: Vec<Sort>,
+    edges: Vec<TEdge>,
+    adv: Vec<u32>,
+    hints: Vec<Hint>,
+    zeros: Vec<u32>,
+    res: Vec<u32>,
+}
+
+/// One instruction of the step program.
+enum Code {
+    Input,
+    Const(Fp),
+    MatVec { rows: u32, cols: u32, at: u32, srcs: Vec<u32> },
+    Call { t: u32, args: Vec<u32> },
+}
+
+/// The step program of a model file: templates, calls, and one arena holding every table and
+/// matrix once.
+struct Program {
+    ins: Vec<Segment>,
+    outs: Vec<(String, usize)>,
+    out_regs: Vec<u32>,
+    code: Vec<Code>,
+    templates: Vec<Template>,
+    params: Vec<Fp>,
+    n_inputs: usize,
+}
+
 /// The recurrent state between two steps, by segment. A segment that is absent is zero: the
 /// state of a fresh session is `State::default()`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,10 +205,10 @@ pub struct Kat {
     pub tokens: Vec<u32>,
 }
 
-/// A model file: the step, a block, and its pin.
+/// A model file: the step program, its circuit, and the pin.
 pub struct Model {
+    program: Program,
     step: Circuit,
-    block: Circuit,
     kat: Kat,
     commitment: [u8; 32],
 }
@@ -279,10 +322,116 @@ fn hint_of(c: &Cbor, wires: usize) -> Result<Hint, ClearError> {
     Ok(hint)
 }
 
-impl Circuit {
-    fn of(c: &Cbor) -> Result<Self, ClearError> {
-        let hg = loader::hypergraph_of(field(c, "net")?)?;
-        let ins = loader::array(field(c, "in")?)?
+impl Hint {
+    fn map(self, f: impl Fn(u32) -> u32) -> Self {
+        match self {
+            Hint::Limb { src, sh, m } => Hint::Limb { src: f(src), sh, m },
+            Hint::ShrLimb { src, s, bias, sh, m } => Hint::ShrLimb { src: f(src), s, bias, sh, m },
+            Hint::ClampLimb { src, lo, hi, sh, m } => Hint::ClampLimb { src: f(src), lo, hi, sh, m },
+            Hint::FlagGt { src, c } => Hint::FlagGt { src: f(src), c },
+            Hint::FlagLt { src, c } => Hint::FlagLt { src: f(src), c },
+            Hint::SqrtLimb { src, sh, m } => Hint::SqrtLimb { src: f(src), sh, m },
+            Hint::DivLimb { a, b, sh, m } => Hint::DivLimb { a: f(a), b: f(b), sh, m },
+        }
+    }
+}
+
+fn u32s_of(c: &Cbor) -> Result<Vec<u32>, ClearError> {
+    loader::array(c)?.iter().map(u32_of).collect()
+}
+
+fn fp_of(c: &Cbor) -> Result<Fp, ClearError> {
+    Fp::from_canonical(loader::uint(c)?).ok_or(ClearError::Shape)
+}
+
+impl Template {
+    /// `[operands, sorts, edges, advice, hints, zero wires, results]`; `tables` maps a table's
+    /// name to its offset and length in `params`, which also takes the template's own payloads.
+    fn of(c: &Cbor, tables: &[(u64, u32, u32)], params: &mut Vec<Fp>) -> Result<Self, ClearError> {
+        let f = loader::array(c)?;
+        if f.len() != 7 {
+            return Err(ClearError::Shape);
+        }
+        let n_args = loader::uint(&f[0])? as usize;
+        let sorts = loader::array(&f[1])?
+            .iter()
+            .map(|s| match loader::uint(s)? {
+                0 => Ok(Sort::Field),
+                1 => Ok(Sort::Index),
+                _ => Err(ClearError::Shape),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let own = n_args as u32 + 1;
+        let wires = own as usize + sorts.len();
+        let local = |ws: Vec<u32>| if ws.iter().all(|w| (*w as usize) < wires) { Ok(ws) } else { Err(ClearError::Shape) };
+        let mut edges = Vec::new();
+        for e in loader::array(&f[2])? {
+            let e = loader::array(e)?;
+            if e.len() != 4 {
+                return Err(ClearError::Shape);
+            }
+            let payload = loader::array(&e[1])?;
+            let op = match loader::op_of(&e[0])? {
+                // A lookup names its table.
+                Op::Lookup { len, at } if payload.is_empty() => {
+                    let (_, off, tlen) =
+                        *tables.iter().find(|t| t.0 == at as u64).ok_or(ClearError::Shape)?;
+                    if tlen != len {
+                        return Err(ClearError::Shape);
+                    }
+                    Op::Lookup { len, at: off }
+                }
+                op @ (Op::Const(_) | Op::Mul) if payload.is_empty() => op,
+                op @ Op::MatVec { .. } if payload.len() == op.payload_len() => {
+                    let at = u32::try_from(params.len()).map_err(|_| ClearError::Shape)?;
+                    for x in payload {
+                        params.push(fp_of(x)?);
+                    }
+                    op.with_at(at as usize)
+                }
+                _ => return Err(ClearError::Shape),
+            };
+            let (srcs, tgts) = (local(u32s_of(&e[2])?)?, local(u32s_of(&e[3])?)?);
+            // An edge drives only the template's own wires.
+            if tgts.iter().any(|w| *w < own) {
+                return Err(ClearError::Shape);
+            }
+            edges.push(TEdge { op, srcs, tgts });
+        }
+        let adv = local(u32s_of(&f[3])?)?;
+        if adv.iter().any(|w| *w < own || sorts[(*w - own) as usize] != Sort::Index) {
+            return Err(ClearError::Shape);
+        }
+        let hints = loader::array(&f[4])?.iter().map(|h| hint_of(h, wires)).collect::<Result<Vec<_>, _>>()?;
+        if hints.len() != adv.len() {
+            return Err(ClearError::Shape);
+        }
+        Ok(Self { n_args, sorts, edges, adv, hints, zeros: local(u32s_of(&f[5])?)?, res: local(u32s_of(&f[6])?)? })
+    }
+}
+
+impl Program {
+    fn of(item: &Cbor) -> Result<Self, ClearError> {
+        let mut params = Vec::new();
+        let mut tables = Vec::new();
+        for t in loader::array(field(item, "tabs")?)? {
+            let t = loader::array(t)?;
+            if t.len() != 2 {
+                return Err(ClearError::Shape);
+            }
+            let entries = loader::array(&t[1])?;
+            let (off, len) = (params.len(), entries.len());
+            for x in entries {
+                params.push(fp_of(x)?);
+            }
+            let fit = |n: usize| u32::try_from(n).map_err(|_| ClearError::Shape);
+            tables.push((loader::uint(&t[0])?, fit(off)?, fit(len)?));
+        }
+        let templates = loader::array(field(item, "templates")?)?
+            .iter()
+            .map(|t| Template::of(t, &tables, &mut params))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ins = loader::array(field(item, "in")?)?
             .iter()
             .map(|s| {
                 let f = loader::array(s)?;
@@ -296,7 +445,7 @@ impl Circuit {
                 Ok(Segment { name: text_of(&f[0])?, count: loader::uint(&f[1])? as usize, lo, hi })
             })
             .collect::<Result<Vec<_>, ClearError>>()?;
-        let outs = loader::array(field(c, "out")?)?
+        let outs = loader::array(field(item, "out")?)?
             .iter()
             .map(|s| {
                 let f = loader::array(s)?;
@@ -306,32 +455,194 @@ impl Circuit {
                 Ok((text_of(&f[0])?, loader::uint(&f[1])? as usize))
             })
             .collect::<Result<Vec<_>, ClearError>>()?;
-        let hints = loader::array(field(c, "hints")?)?
-            .iter()
-            .map(|h| hint_of(h, hg.num_wires()))
-            .collect::<Result<Vec<_>, ClearError>>()?;
-        let n_pub: usize = ins.iter().map(|s| s.count).sum();
-        let n_out: usize = outs.iter().map(|o| o.1).sum();
-        if n_pub + hints.len() != hg.inputs().len() || n_out > hg.outputs().len() {
-            return Err(ClearError::Shape);
+        // The code, with the number of registers defined so far: an instruction reads only those.
+        let (mut code, mut regs, mut n_inputs) = (Vec::new(), 0usize, 0usize);
+        for c in loader::array(field(item, "code")?)? {
+            let f = loader::array(c)?;
+            let earlier = |rs: Vec<u32>| if rs.iter().all(|r| (*r as usize) < regs) { Ok(rs) } else { Err(ClearError::Shape) };
+            let (instr, defines) = match (f.first().map(loader::uint).transpose()?, f.len()) {
+                (Some(0), 3) => {
+                    n_inputs += 1;
+                    (Code::Input, 1)
+                }
+                (Some(1), 2) => (Code::Const(fp_of_int(int_of(&f[1])?)), 1),
+                (Some(2), 5) => {
+                    let (rows, cols) = (u32_of(&f[1])?, u32_of(&f[2])?);
+                    let (matrix, srcs) = (loader::array(&f[3])?, earlier(u32s_of(&f[4])?)?);
+                    if matrix.len() as u64 != rows as u64 * cols as u64 || srcs.len() != cols as usize || rows == 0 {
+                        return Err(ClearError::Shape);
+                    }
+                    let at = u32::try_from(params.len()).map_err(|_| ClearError::Shape)?;
+                    for x in matrix {
+                        params.push(fp_of_int(int_of(x)?));
+                    }
+                    (Code::MatVec { rows, cols, at, srcs }, rows as usize)
+                }
+                (Some(3), n) if n >= 2 => {
+                    let t = u32_of(&f[1])?;
+                    let template = templates.get(t as usize).ok_or(ClearError::Shape)?;
+                    let args = earlier(f[2..].iter().map(u32_of).collect::<Result<Vec<_>, _>>()?)?;
+                    if args.len() != template.n_args {
+                        return Err(ClearError::Shape);
+                    }
+                    (Code::Call { t, args }, template.res.len())
+                }
+                _ => return Err(ClearError::Shape),
+            };
+            code.push(instr);
+            regs += defines;
         }
-        // Public inputs are field wires; advice is index wires, each with one hint.
-        let sorts = hg.wires();
-        if hg.inputs()[..n_pub].iter().any(|w| sorts[*w as usize] != Sort::Field)
-            || hg.inputs()[n_pub..].iter().any(|w| sorts[*w as usize] != Sort::Index)
+        let out_regs = u32s_of(field(item, "outs")?)?;
+        if out_regs.iter().any(|r| *r as usize >= regs)
+            || outs.iter().map(|o| o.1).sum::<usize>() != out_regs.len()
+            || ins.iter().map(|s| s.count).sum::<usize>() != n_inputs
+            || u32::try_from(params.len()).is_err()
         {
             return Err(ClearError::Shape);
         }
-        let mut hint_of = vec![0u32; hg.num_wires()];
-        for (i, w) in hg.inputs()[n_pub..].iter().enumerate() {
-            if hint_of[*w as usize] != 0 {
-                return Err(ClearError::Shape);
-            }
-            hint_of[*w as usize] = i as u32 + 1;
-        }
-        Ok(Self { hg, ins, outs, hints, hint_of, n_pub, n_out })
+        Ok(Self { ins, outs, out_regs, code, templates, params, n_inputs })
     }
 
+    /// The registers of output segment `name`.
+    fn out_segment(&self, name: &str) -> Result<&[u32], ClearError> {
+        let mut at = 0;
+        for (n, count) in &self.outs {
+            if n == name {
+                return Ok(&self.out_regs[at..at + count]);
+            }
+            at += count;
+        }
+        Err(ClearError::Shape)
+    }
+}
+
+/// A circuit under construction: instances of the step program over shared wires.
+struct Build<'a> {
+    p: &'a Program,
+    wires: Vec<Sort>,
+    ops: Vec<Op>,
+    s_off: Vec<u32>,
+    s_w: Vec<u32>,
+    t_off: Vec<u32>,
+    t_w: Vec<u32>,
+    pubs: Vec<u32>,
+    adv: Vec<u32>,
+    hints: Vec<Hint>,
+    zeros: Vec<u32>,
+    one: u32,
+}
+
+impl<'a> Build<'a> {
+    /// The empty circuit with its constant one, as `Dsig.Infer.compile` starts.
+    fn new(p: &'a Program) -> Self {
+        let mut b = Self {
+            p,
+            wires: Vec::new(),
+            ops: Vec::new(),
+            s_off: vec![0],
+            s_w: Vec::new(),
+            t_off: vec![0],
+            t_w: Vec::new(),
+            pubs: Vec::new(),
+            adv: Vec::new(),
+            hints: Vec::new(),
+            zeros: Vec::new(),
+            one: 0,
+        };
+        b.one = b.edge(Op::Const(Fp::ONE), &[], 1);
+        b
+    }
+
+    /// `op` on `srcs` with `targets` fresh field wires: the first of them.
+    fn edge(&mut self, op: Op, srcs: &[u32], targets: usize) -> u32 {
+        let first = self.wires.len() as u32;
+        self.wires.resize(self.wires.len() + targets, Sort::Field);
+        self.ops.push(op);
+        self.s_w.extend_from_slice(srcs);
+        self.t_w.extend(first..first + targets as u32);
+        self.s_off.push(self.s_w.len() as u32);
+        self.t_off.push(self.t_w.len() as u32);
+        first
+    }
+
+    fn public(&mut self) -> u32 {
+        self.wires.push(Sort::Field);
+        self.pubs.push(self.wires.len() as u32 - 1);
+        self.wires.len() as u32 - 1
+    }
+
+    /// One instance of the step program. Input `j` reads `bind[j]`, or a new public input when
+    /// that is `None`. Returns the wire of every register. Wires are numbered as
+    /// `Dsig.Infer.Templated.expand` numbers them.
+    fn instance(&mut self, bind: &[Option<u32>]) -> Vec<u32> {
+        let p = self.p;
+        let mut regw: Vec<u32> = Vec::new();
+        let mut input = 0;
+        for c in &p.code {
+            match c {
+                Code::Input => {
+                    let w = match bind[input] {
+                        Some(w) => w,
+                        None => self.public(),
+                    };
+                    input += 1;
+                    regw.push(w);
+                }
+                Code::Const(v) => regw.push(self.edge(Op::Const(*v), &[], 1)),
+                Code::MatVec { rows, cols, at, srcs } => {
+                    let s: Vec<u32> = srcs.iter().map(|r| regw[*r as usize]).collect();
+                    let first = self.edge(Op::MatVec { rows: *rows, cols: *cols, at: *at }, &s, *rows as usize);
+                    regw.extend(first..first + rows);
+                }
+                Code::Call { t, args } => {
+                    let t = &p.templates[*t as usize];
+                    let (m, base, one) = (t.n_args as u32, self.wires.len() as u32, self.one);
+                    let args: Vec<u32> = args.iter().map(|r| regw[*r as usize]).collect();
+                    let at = |w: u32| if w < m { args[w as usize] } else if w == m { one } else { base + (w - m - 1) };
+                    self.wires.extend_from_slice(&t.sorts);
+                    for e in &t.edges {
+                        self.ops.push(e.op);
+                        self.s_w.extend(e.srcs.iter().map(|w| at(*w)));
+                        self.t_w.extend(e.tgts.iter().map(|w| at(*w)));
+                        self.s_off.push(self.s_w.len() as u32);
+                        self.t_off.push(self.t_w.len() as u32);
+                    }
+                    self.adv.extend(t.adv.iter().map(|w| at(*w)));
+                    self.hints.extend(t.hints.iter().map(|h| h.map(at)));
+                    self.zeros.extend(t.zeros.iter().map(|w| at(*w)));
+                    regw.extend(t.res.iter().map(|w| at(*w)));
+                }
+            }
+        }
+        regw
+    }
+
+    /// The circuit whose outputs are `outs` followed by every zero wire.
+    fn finish(self, ins: Vec<Segment>, outs: Vec<(String, usize)>, out_wires: Vec<u32>) -> Result<Circuit, ClearError> {
+        let (n_pub, n_out) = (self.pubs.len(), out_wires.len());
+        let mut hint_of = vec![0u32; self.wires.len()];
+        for (i, w) in self.adv.iter().enumerate() {
+            hint_of[*w as usize] = i as u32 + 1;
+        }
+        let inputs = [self.pubs, self.adv].concat();
+        let outputs = [out_wires, self.zeros].concat();
+        let hg = loader::hypergraph_of_csr(
+            self.wires,
+            self.ops,
+            self.s_off,
+            self.s_w,
+            self.t_off,
+            self.t_w,
+            inputs,
+            outputs,
+            self.p.params.clone(),
+        )
+        .map_err(|e| ClearError::Load(LoadError::Graph(e)))?;
+        Ok(Circuit { hg, ins, outs, hints: self.hints, hint_of, n_pub, n_out })
+    }
+}
+
+impl Circuit {
     pub fn hypergraph(&self) -> &OpenHypergraph {
         &self.hg
     }
@@ -523,31 +834,38 @@ impl Model {
         if dsig_field::dcbor::encode_to_vec(&item) != bytes {
             return Err(ClearError::Load(LoadError::Cbor));
         }
-        if loader::uint(field(&item, "version")?)? != 1 {
+        if loader::uint(field(&item, "version")?)? != 2 {
             return Err(ClearError::Shape);
         }
         let k = loader::array(field(&item, "kat")?)?;
         if k.len() != 4 {
             return Err(ClearError::Shape);
         }
-        let u32s = |c: &Cbor| loader::array(c)?.iter().map(u32_of).collect::<Result<Vec<u32>, ClearError>>();
-        let kat = Kat { inv_t: u32_of(&k[0])?, prompt: u32s(&k[1])?, draws: u32s(&k[2])?, tokens: u32s(&k[3])? };
-        let step = Circuit::of(field(&item, "step")?)?;
-        let block = Circuit::of(field(&item, "block")?)?;
+        let kat = Kat { inv_t: u32_of(&k[0])?, prompt: u32s_of(&k[1])?, draws: u32s_of(&k[2])?, tokens: u32s_of(&k[3])? };
+        let program = Program::of(&item)?;
+        let mut build = Build::new(&program);
+        let regw = build.instance(&vec![None; program.n_inputs]);
+        let outs = program.out_regs.iter().map(|r| regw[*r as usize]).collect();
+        let step = build.finish(program.ins.clone(), program.outs.clone(), outs)?;
+        // What a session feeds a step and reads from it (`Dsig.Infer.stepInputs`).
         for name in ["tok", "pos", "mask", "draw", "invT"] {
             step.segment(name)?;
         }
-        if step.outs.last().map(|o| (o.0.as_str(), o.1)) != Some(("tok", 1))
+        let state_ins = step.ins.iter().filter(|s| s.name.starts_with("state:"));
+        if step.ins.len() != 5 + state_ins.clone().count()
+            || state_ins.clone().any(|s| !matches!(program.out_segment(&s.name), Ok(o) if o.len() == s.count))
+            || step.outs.iter().any(|o| !o.0.starts_with("state:") && o.0 != "tok" && o.0 != "hot")
+            || program.out_segment("tok")?.len() != 1
+            || program.out_segment("hot")?.len() != step.segment("tok")?.count
             || step.segment("pos")?.count != step.segment("mask")?.count
-            || block.segment("prompt")?.count % step.segment("tok")?.count != 0
-            || block.outs.len() != 1
-            || block.outs[0].1 != block.segment("draw")?.count
+            || step.segment("draw")?.count != 1
+            || step.segment("invT")?.count != 1
         {
             return Err(ClearError::Shape);
         }
         let mut commitment = [0u8; 32];
         turboshake256(bytes, PIN_DOMAIN, &mut commitment);
-        Ok(Self { step, block, kat, commitment })
+        Ok(Self { program, step, kat, commitment })
     }
 
     /// [`Model::load`] of the file with pin `pin_hex`.
@@ -566,10 +884,6 @@ impl Model {
         &self.step
     }
 
-    pub fn block(&self) -> &Circuit {
-        &self.block
-    }
-
     pub fn kat(&self) -> &Kat {
         &self.kat
     }
@@ -583,10 +897,55 @@ impl Model {
         self.step.ins.iter().find(|s| s.name == "pos").map_or(0, |s| s.count)
     }
 
-    /// `(prompt tokens, sampled tokens)` of the block circuit.
-    pub fn block_shape(&self) -> (usize, usize) {
-        let prompt = self.block.ins.iter().find(|s| s.name == "prompt").map_or(0, |s| s.count);
-        (prompt / self.vocab().max(1), self.block.outs[0].1)
+    /// The circuit of a block from a fresh session, `k` prompt tokens then `n` sampled: the step
+    /// instanced at positions `0 .. k + n - 1`. Instance `t` reads the prompt token or the
+    /// one-hot token instance `t - 1` sampled, its position and mask as constants, the draw of
+    /// its sample, and the state instance `t - 1` output (zero at `t = 0`): the inputs
+    /// `Dsig.Infer.session` feeds each step. Public inputs: `invT`, the `k` one-hot prompt
+    /// tokens, the `n` draws. Outputs: the `n` sampled tokens.
+    pub fn block(&self, k: usize, n: usize) -> Result<Circuit, ClearError> {
+        let p = &self.program;
+        let vocab = self.vocab();
+        if k == 0 || n == 0 || k + n - 1 > self.context() {
+            return Err(ClearError::Statement);
+        }
+        let mut b = Build::new(p);
+        let (one, zero) = (b.one, b.edge(Op::Const(Fp::ZERO), &[], 1));
+        let inv_t = b.public();
+        let prompt: Vec<u32> = (0..k * vocab).map(|_| b.public()).collect();
+        let draws: Vec<u32> = (0..n).map(|_| b.public()).collect();
+        let (mut prev, mut tokens): (Option<Vec<u32>>, Vec<u32>) = (None, Vec::new());
+        for t in 0..k + n - 1 {
+            let of_prev = |name: &str, count: usize| -> Result<Vec<Option<u32>>, ClearError> {
+                Ok(match &prev {
+                    Some(regw) => p.out_segment(name)?.iter().map(|r| Some(regw[*r as usize])).collect(),
+                    None => vec![Some(zero); count],
+                })
+            };
+            let mut bind = Vec::with_capacity(p.n_inputs);
+            for seg in &p.ins {
+                match seg.name.as_str() {
+                    "tok" if t < k => bind.extend(prompt[t * vocab..(t + 1) * vocab].iter().map(|w| Some(*w))),
+                    "tok" => bind.extend(of_prev("hot", seg.count)?),
+                    "pos" => bind.extend((0..seg.count).map(|j| Some(if j == t { one } else { zero }))),
+                    "mask" => bind.extend((0..seg.count).map(|j| Some(if j <= t { one } else { zero }))),
+                    "draw" => bind.push(Some(if t + 1 >= k { draws[t + 1 - k] } else { zero })),
+                    "invT" => bind.push(Some(inv_t)),
+                    name => bind.extend(of_prev(name, seg.count)?),
+                }
+            }
+            let regw = b.instance(&bind);
+            if t + 1 >= k {
+                tokens.push(regw[p.out_segment("tok")?[0] as usize]);
+            }
+            prev = Some(regw);
+        }
+        let seg = |name: &str, block: &str, count: usize| -> Result<Segment, ClearError> {
+            let s = self.step.segment(name)?;
+            Ok(Segment { name: block.into(), count, lo: s.lo, hi: s.hi })
+        };
+        let ins = vec![seg("invT", "invT", 1)?, seg("tok", "prompt", k * vocab)?, seg("draw", "draw", n)?];
+        b.finish(ins, vec![("tok".into(), n)], tokens)
     }
 
     fn step_public(&self, input: &StepInput, state: &State) -> Result<Vec<i64>, ClearError> {
@@ -616,6 +975,7 @@ impl Model {
         for (name, count) in &self.step.outs {
             match (name.as_str(), state.get(name)) {
                 ("tok", _) => outs.push(token as i64),
+                ("hot", _) => outs.extend(one_hot(*count, token)),
                 (_, Some(v)) if v.len() == *count => outs.extend_from_slice(v),
                 _ => return Err(ClearError::Statement),
             }
@@ -630,7 +990,7 @@ impl Model {
             at += count;
             if name == "tok" {
                 token = u32::try_from(v[0]).map_err(|_| ClearError::Shape)?;
-            } else {
+            } else if name != "hot" {
                 state.push((name.clone(), v.to_vec()));
             }
         }
@@ -695,21 +1055,15 @@ impl Model {
         self.step.verify(&public, &outs, proof, &self.step_statement(input, state_in, state_out, token))
     }
 
+    /// The public inputs of a block: `invT`, the one-hot prompt tokens, the draws.
     fn block_public(&self, inv_t: u32, prompt: &[u32], draws: &[u32]) -> Result<Vec<i64>, ClearError> {
-        let (k, n) = self.block_shape();
         let vocab = self.vocab();
-        if prompt.len() != k || draws.len() != n || prompt.iter().any(|t| *t as usize >= vocab) {
+        if prompt.iter().any(|t| *t as usize >= vocab) {
             return Err(ClearError::Statement);
         }
-        let mut public = Vec::with_capacity(self.block.n_pub);
-        for seg in &self.block.ins {
-            match seg.name.as_str() {
-                "invT" => public.push(inv_t as i64),
-                "prompt" => prompt.iter().for_each(|t| public.extend(one_hot(vocab, *t))),
-                "draw" => public.extend(draws.iter().map(|d| *d as i64)),
-                _ => return Err(ClearError::Shape),
-            }
-        }
+        let mut public = vec![inv_t as i64];
+        prompt.iter().for_each(|t| public.extend(one_hot(vocab, *t)));
+        public.extend(draws.iter().map(|d| *d as i64));
         Ok(public)
     }
 
@@ -717,16 +1071,18 @@ impl Model {
         outs.iter().map(|t| u32::try_from(*t).map_err(|_| ClearError::Shape)).collect()
     }
 
-    /// Recompute a block from a fresh session: the sampled tokens.
+    /// Recompute a block from a fresh session: the tokens sampled after `prompt`, one per draw.
     pub fn replay_block(&self, inv_t: u32, prompt: &[u32], draws: &[u32]) -> Result<Vec<u32>, ClearError> {
-        Self::tokens_of(self.block.evaluate(&self.block_public(inv_t, prompt, draws)?)?.outputs())
+        let block = self.block(prompt.len(), draws.len())?;
+        Self::tokens_of(block.evaluate(&self.block_public(inv_t, prompt, draws)?)?.outputs())
     }
 
     /// Prove a block from a fresh session. Returns the sampled tokens and one proof.
     pub fn prove_block(&self, inv_t: u32, prompt: &[u32], draws: &[u32]) -> Result<(Vec<u32>, Vec<u8>), ClearError> {
-        let trace = self.block.evaluate(&self.block_public(inv_t, prompt, draws)?)?;
+        let block = self.block(prompt.len(), draws.len())?;
+        let trace = block.evaluate(&self.block_public(inv_t, prompt, draws)?)?;
         let tokens = Self::tokens_of(trace.outputs())?;
-        let proof = self.block.prove(&trace, &self.block_statement(inv_t, prompt, draws, &tokens))?;
+        let proof = block.prove(&trace, &self.block_statement(inv_t, prompt, draws, &tokens))?;
         Ok((tokens, proof))
     }
 
@@ -739,9 +1095,13 @@ impl Model {
         tokens: &[u32],
         proof: &[u8],
     ) -> Result<(), ClearError> {
+        if tokens.len() != draws.len() {
+            return Err(ClearError::Statement);
+        }
+        let block = self.block(prompt.len(), draws.len())?;
         let public = self.block_public(inv_t, prompt, draws)?;
         let outs: Vec<i64> = tokens.iter().map(|t| *t as i64).collect();
-        self.block.verify(&public, &outs, proof, &self.block_statement(inv_t, prompt, draws, tokens))
+        block.verify(&public, &outs, proof, &self.block_statement(inv_t, prompt, draws, tokens))
     }
 }
 
@@ -792,116 +1152,6 @@ impl Model {
         }
         self.verify_step(&receipt.input, state_in, state_out, token, proof)?;
         Ok(receipt.token != token || receipt.state_out != state_out.digest(&self.step))
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Session certificates.
-// ---------------------------------------------------------------------------------------------
-
-const CERT_BLOCK: u8 = 0;
-const CERT_STEPS: u8 = 1;
-
-impl Model {
-    fn state_words(&self) -> usize {
-        self.step.n_out - 1
-    }
-
-    /// Prove a session from a fresh state: `prompt` fed at positions `0..`, then one sampled token
-    /// per draw, each fed back. Returns the sampled tokens and a certificate
-    /// [`Model::verify_session`] checks.
-    ///
-    /// A session of the block circuit's shape is one block proof. Any other shape that fits the
-    /// context is one step proof per position with the state after each step, so that
-    /// certificate grows with the session.
-    pub fn prove_session(&self, inv_t: u32, prompt: &[u32], draws: &[u32]) -> Result<(Vec<u32>, Vec<u8>), ClearError> {
-        if (prompt.len(), draws.len()) == self.block_shape() {
-            let (tokens, proof) = self.prove_block(inv_t, prompt, draws)?;
-            let mut cert = vec![CERT_BLOCK];
-            cert.extend_from_slice(&proof);
-            return Ok((tokens, cert));
-        }
-        let k = prompt.len();
-        if k == 0 || draws.is_empty() || k + draws.len() - 1 > self.context() {
-            return Err(ClearError::Statement);
-        }
-        let mut w = Writer(vec![CERT_STEPS]);
-        let (mut state, mut last, mut tokens) = (State::default(), 0, Vec::new());
-        for t in 0..k + draws.len() - 1 {
-            let sampling = t + 1 >= k;
-            let input = StepInput {
-                tok: if t < k { prompt[t] } else { last },
-                pos: t as u32,
-                draw: if sampling { draws[t + 1 - k] } else { 0 },
-                inv_t,
-            };
-            let (next, token, proof) = self.prove_step(&input, &state)?;
-            for (_, v) in &next.0 {
-                v.iter().for_each(|x| w.0.extend_from_slice(&x.to_le_bytes()));
-            }
-            w.len(token as usize);
-            w.blob(&proof);
-            (state, last) = (next, token);
-            if sampling {
-                tokens.push(token);
-            }
-        }
-        Ok((tokens, w.0))
-    }
-
-    /// Check that `tokens` are the tokens the model samples after `prompt` under `draws` and
-    /// `inv_t`, from a fresh state.
-    pub fn verify_session(
-        &self,
-        inv_t: u32,
-        prompt: &[u32],
-        draws: &[u32],
-        tokens: &[u32],
-        certificate: &[u8],
-    ) -> Result<(), ClearError> {
-        let (tag, body) = certificate.split_first().ok_or(ClearError::Encoding)?;
-        let k = prompt.len();
-        if tokens.len() != draws.len() {
-            return Err(ClearError::Statement);
-        }
-        match *tag {
-            CERT_BLOCK => self.verify_block(inv_t, prompt, draws, tokens, body),
-            CERT_STEPS => {
-                if k == 0 || draws.is_empty() || k + draws.len() - 1 > self.context() {
-                    return Err(ClearError::Statement);
-                }
-                let mut r = Reader(body);
-                let (mut state, mut last) = (State::default(), 0);
-                for t in 0..k + draws.len() - 1 {
-                    let sampling = t + 1 >= k;
-                    let input = StepInput {
-                        tok: if t < k { prompt[t] } else { last },
-                        pos: t as u32,
-                        draw: if sampling { draws[t + 1 - k] } else { 0 },
-                        inv_t,
-                    };
-                    let words = r.take(8 * self.state_words())?;
-                    let mut words = words.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()));
-                    let next = State(
-                        self.step
-                            .outs
-                            .iter()
-                            .filter(|(name, _)| name != "tok")
-                            .map(|(name, count)| (name.clone(), words.by_ref().take(*count).collect()))
-                            .collect(),
-                    );
-                    let token = r.u32()?;
-                    // The token a sampling step outputs is the one the statement lists.
-                    if sampling && token != tokens[t + 1 - k] {
-                        return Err(ClearError::Statement);
-                    }
-                    self.verify_step(&input, &state, &next, token, r.blob()?)?;
-                    (state, last) = (next, token);
-                }
-                if r.0.is_empty() { Ok(()) } else { Err(ClearError::Encoding) }
-            }
-            _ => Err(ClearError::Encoding),
-        }
     }
 }
 

@@ -40,7 +40,6 @@ fn session(model: &Model, inv_t: u32, prompt: &[u32], draws: &[u32]) -> (Steps, 
 fn recomputation_gives_the_tokens_lean_computed() {
     let model = nano();
     let kat = model.kat().clone();
-    assert_eq!(model.block_shape(), (kat.prompt.len(), kat.draws.len()));
     let (steps, tokens) = session(&model, kat.inv_t, &kat.prompt, &kat.draws);
     assert_eq!(tokens, kat.tokens);
     assert_eq!(model.replay_block(kat.inv_t, &kat.prompt, &kat.draws).unwrap(), kat.tokens);
@@ -119,11 +118,13 @@ fn a_block_of_tokens_is_one_proof() {
     assert_eq!(tokens, kat.tokens);
     let start = Instant::now();
     model.verify_block(kat.inv_t, &kat.prompt, &kat.draws, &tokens, &proof).unwrap();
+    let block = model.block(kat.prompt.len(), kat.draws.len()).unwrap();
     eprintln!(
-        "clear_infer nano block {:?}: advice={} zero_wires={} prove={proving:?} verify={:?} proof_bytes={}",
-        model.block_shape(),
-        model.block().advice_len(),
-        model.block().zero_wires(),
+        "clear_infer nano block ({}, {}): advice={} zero_wires={} prove={proving:?} verify={:?} proof_bytes={}",
+        kat.prompt.len(),
+        kat.draws.len(),
+        block.advice_len(),
+        block.zero_wires(),
         start.elapsed(),
         proof.len()
     );
@@ -165,33 +166,28 @@ fn a_step_proof_is_the_evidence_against_a_wrong_step_receipt() {
 }
 
 #[test]
-fn a_session_certificate_is_a_block_proof_or_linked_step_proofs() {
+fn a_block_of_any_shape_within_the_context_is_one_proof_of_the_chained_steps() {
     let model = nano();
     let kat = model.kat().clone();
-    // The block circuit's shape: one proof.
-    let (tokens, block) = model.prove_session(kat.inv_t, &kat.prompt, &kat.draws).unwrap();
-    assert_eq!(tokens, kat.tokens);
-    model.verify_session(kat.inv_t, &kat.prompt, &kat.draws, &tokens, &block).unwrap();
-    // Another shape: one prompt token and two sampled, as two linked step proofs.
-    let (prompt, draws) = (&kat.prompt[..1], &kat.draws[..2]);
-    let (tokens, steps) = model.prove_session(kat.inv_t, prompt, draws).unwrap();
-    assert_eq!(tokens, session(&model, kat.inv_t, prompt, draws).1);
-    model.verify_session(kat.inv_t, prompt, draws, &tokens, &steps).unwrap();
-    eprintln!("clear_infer nano session: block certificate {} B, two-step certificate {} B", block.len(), steps.len());
-    let mut other = tokens.clone();
-    other[1] = (other[1] + 1) % model.vocab() as u32;
-    assert!(model.verify_session(kat.inv_t, prompt, draws, &other, &steps).is_err());
-    assert!(model.verify_session(kat.inv_t, prompt, &[draws[0], draws[1] ^ 1], &tokens, &steps).is_err());
-    assert!(model.verify_session(kat.inv_t, &kat.prompt, &kat.draws, &kat.tokens, &steps).is_err());
+    // One prompt token and four sampled: every position of the context, and not the shape Lean
+    // ran. The block circuit is the step instanced per position, so its tokens are the tokens of
+    // the chained steps.
+    let (prompt, draws) = (&kat.prompt[..1], [kat.draws[0], kat.draws[1], kat.draws[2], 7]);
+    assert_eq!(prompt.len() + draws.len() - 1, model.context());
+    let (_, chained) = session(&model, kat.inv_t, prompt, &draws);
+    let (tokens, proof) = model.prove_block(kat.inv_t, prompt, &draws).unwrap();
+    assert_eq!(tokens, chained);
+    model.verify_block(kat.inv_t, prompt, &draws, &tokens, &proof).unwrap();
+    // The shape is part of the statement: the same tokens split differently are another claim.
+    assert!(model.verify_block(kat.inv_t, &[prompt[0], tokens[0]], &draws[1..], &tokens[1..], &proof).is_err());
+    // A session longer than the context has no circuit.
+    assert_eq!(model.prove_block(kat.inv_t, &kat.prompt, &draws).err(), Some(ClearError::Statement));
 }
 
-/// Costs on a model file given by `DSIG_CLEAR_INFER_BUNDLE` (`lake exe infer-emit --tiny OUT K N`
-/// writes the widths of `BonsaiConfig::tiny_test`).
-#[test]
-#[ignore = "needs DSIG_CLEAR_INFER_BUNDLE, a model file written by infer-emit"]
-fn measure_a_model_file() {
-    let path = std::env::var_os("DSIG_CLEAR_INFER_BUNDLE").unwrap();
-    let bytes = std::fs::read(path).unwrap();
+/// Costs on a model file under `tests/measure/` (`infer-emit --cfg small OUT K N` writes a stack
+/// with a known-answer session of `K` prompt and `N` sampled tokens; the files are not committed).
+fn measure(file: &str) {
+    let bytes = std::fs::read(format!("{}/tests/measure/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let start = Instant::now();
     let model = Model::load(&bytes).unwrap();
     eprintln!("clear_infer measure: file_bytes={} load={:?}", bytes.len(), start.elapsed());
@@ -218,18 +214,39 @@ fn measure_a_model_file() {
     );
 
     let start = Instant::now();
+    let block = model.block(kat.prompt.len(), kat.draws.len()).unwrap();
+    let building = start.elapsed();
+    let start = Instant::now();
+    assert_eq!(model.replay_block(kat.inv_t, &kat.prompt, &kat.draws).unwrap(), kat.tokens);
+    let replaying = start.elapsed();
+    let start = Instant::now();
     let (tokens, proof) = model.prove_block(kat.inv_t, &kat.prompt, &kat.draws).unwrap();
     let proving = start.elapsed();
     assert_eq!(tokens, kat.tokens);
     let start = Instant::now();
     model.verify_block(kat.inv_t, &kat.prompt, &kat.draws, &tokens, &proof).unwrap();
     eprintln!(
-        "clear_infer measure block {:?}: edges={} advice={} zero_wires={} prove={proving:?} verify={:?} proof_bytes={}",
-        model.block_shape(),
-        model.block().hypergraph().num_edges(),
-        model.block().advice_len(),
-        model.block().zero_wires(),
+        "clear_infer measure block ({}, {}): edges={} advice={} zero_wires={} build={building:?} replay={replaying:?} prove={proving:?} verify={:?} proof_bytes={}",
+        kat.prompt.len(),
+        kat.draws.len(),
+        block.hypergraph().num_edges(),
+        block.advice_len(),
+        block.zero_wires(),
         start.elapsed(),
         proof.len()
     );
+}
+
+/// Half the widths of `BonsaiConfig::tiny_test`: `infer-emit --cfg small tests/measure/small.cbor 2 7`.
+#[test]
+#[ignore = "needs tests/measure/small.cbor, written by infer-emit"]
+fn measure_the_small_stack() {
+    measure("small.cbor");
+}
+
+/// The widths of `BonsaiConfig::tiny_test`: `infer-emit --cfg tiny tests/measure/tiny.cbor 1 3`.
+#[test]
+#[ignore = "needs tests/measure/tiny.cbor, written by infer-emit"]
+fn measure_the_tiny_stack() {
+    measure("tiny.cbor");
 }

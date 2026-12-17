@@ -169,7 +169,7 @@ def flag (h : Hint) : CM Nat := do
   let idx ← CM.advice h
   CM.lookup (idName 2) (fun _ => idTable 2) idx
 
-def compileInstr (tabs : List (List Int)) (one : Nat) : Instr → CM Unit
+def compileInstr (tabs : Array (Array Int)) (one : Nat) : Instr → CM Unit
   | .input _ _ => do
     let w ← CM.wire .field
     modify fun st => { st with pub := st.pub.push w, regw := st.regw.push w }
@@ -177,8 +177,8 @@ def compileInstr (tabs : List (List Int)) (one : Nat) : Instr → CM Unit
     let w ← CM.edge1 (.const (ofInt c)) [] []
     CM.reg w
   | .matvec r c m srcs => do
-    let ws ← srcs.mapM CM.regWire
-    let outs ← CM.edge (.matVec r c 0) (m.map ofInt) ws
+    let ws ← srcs.toList.mapM CM.regWire
+    let outs ← CM.edge (.matVec r c 0) (m.toList.map ofInt) ws
     for o in outs do
       CM.reg o
   | .mul a b => do
@@ -212,12 +212,12 @@ def compileInstr (tabs : List (List Int)) (one : Nat) : Instr → CM Unit
     CM.reg o
   | .lut t a => do
     let wa ← CM.regWire a
-    let tb := tabs.getD t []
+    let tb := tabs.getD t #[]
     let idx ← CM.advice (.limb wa 0 61)
-    let c ← CM.lookup (idName tb.length) (fun _ => idTable tb.length) idx
+    let c ← CM.lookup (idName tb.size) (fun _ => idTable tb.size) idx
     let z ← CM.lin [(1, wa), (-1, c)]
     CM.zero z
-    let o ← CM.lookup (lutName t) (fun _ => tb.map ofInt) idx
+    let o ← CM.lookup (lutName t) (fun _ => tb.toList.map ofInt) idx
     CM.reg o
   | .isqrt a k => do
     let wa ← CM.regWire a
@@ -272,11 +272,144 @@ def compile (p : Prog) : Compiled :=
       { wires := st.wires.toList
         edges := st.edges.toList
         inputs := st.pub.toList ++ st.adv.toList
-        outputs := (p.outs.map fun r => st.regw.getD r 0) ++ st.zeros.toList }
+        outputs := (p.outs.toList.map fun r => st.regw.getD r 0) ++ st.zeros.toList }
     nPub := st.pub.size
-    nOut := p.outs.length
+    nOut := p.outs.size
     hints := st.hints.toList
     plIds := st.plIds.toList }
+
+/-! ## Templates
+
+Every instruction other than `input`, `const` and `matvec` compiles to the same edges whatever
+registers it reads: only the wires of its operands differ. A `Template` is `compileInstr` of the
+instruction with operands `0, 1, ..`, recorded once; `expand` compiles a program by instancing
+templates, and gives the net `compile` gives (the emitter checks `expandsToCompile` on what it
+writes). A model file carries the templates and one call per instruction, and the loader
+instances them the same way. -/
+
+/-- The registers an instruction reads, when it is one a template covers. -/
+def Instr.operands : Instr → List Nat
+  | .mul a b => [a, b]
+  | .shr a _ _ => [a]
+  | .clamp a _ _ _ => [a]
+  | .lut _ a => [a]
+  | .isqrt a _ => [a]
+  | .divf a b _ _ => [a, b]
+  | .sel f a b => [f, a, b]
+  | _ => []
+
+/-- The instruction with its operands replaced by `0, 1, ..`: the key of its template. -/
+def Instr.shape : Instr → Instr
+  | .mul _ _ => .mul 0 1
+  | .shr _ s w => .shr 0 s w
+  | .clamp _ lo n k => .clamp 0 lo n k
+  | .lut t _ => .lut t 0
+  | .isqrt _ k => .isqrt 0 k
+  | .divf _ _ w k => .divf 0 1 w k
+  | .sel _ _ _ => .sel 0 1 2
+  | i => i
+
+def Instr.templated : Instr → Bool
+  | .input _ _ | .const _ | .matvec _ _ _ _ => false
+  | _ => true
+
+/-- `compileInstr` of a shape with `m` operands, from the state whose wires are the operands
+(`0 .. m - 1`) and the constant one (`m`). Wires from `m + 1` on are the template's own. -/
+structure Template where
+  nArgs : Nat
+  st : CState
+
+def mkTemplate (tabs : Array (Array Int)) (shape : Instr) : Template :=
+  let m := shape.operands.length
+  let base : CState := { wires := Array.replicate (m + 1) .field, regw := Array.range m }
+  { nArgs := m, st := ((compileInstr tabs m shape).run base).2 }
+
+/-- A template wire in the net it is instanced into: operand `j` is `args[j]`, the template's
+one is the net's, and its own wires follow the net's `base` wires in order. -/
+def Template.wire (t : Template) (args : Array Nat) (one base w : Nat) : Nat :=
+  if w < t.nArgs then args.getD w 0 else if w = t.nArgs then one else base + (w - (t.nArgs + 1))
+
+def Hint.mapWires (f : Nat → Nat) : Hint → Hint
+  | .limb src sh m => .limb (f src) sh m
+  | .shrLimb src s bias sh m => .shrLimb (f src) s bias sh m
+  | .clampLimb src lo hi sh m => .clampLimb (f src) lo hi sh m
+  | .flagGt src c => .flagGt (f src) c
+  | .flagLt src c => .flagLt (f src) c
+  | .sqrtLimb src sh m => .sqrtLimb (f src) sh m
+  | .divLimb a b sh m => .divLimb (f a) (f b) sh m
+
+/-- Append an instance of `t` on the operand wires `args`. -/
+def Template.instance (t : Template) (args : Array Nat) (one : Nat) (st : CState) : CState :=
+  let f := t.wire args one st.wires.size
+  let m := t.nArgs
+  { st with
+    wires := st.wires ++ t.st.wires.extract (m + 1) t.st.wires.size
+    edges := st.edges ++ t.st.edges.map fun ed => { ed with srcs := ed.srcs.map f, tgts := ed.tgts.map f }
+    plIds := st.plIds ++ t.st.plIds
+    adv := st.adv ++ t.st.adv.map f
+    hints := st.hints ++ t.st.hints.map (·.mapWires f)
+    zeros := st.zeros ++ t.st.zeros.map f
+    regw := st.regw ++ (t.st.regw.extract m t.st.regw.size).map f }
+
+/-- One instruction of a model file: a primitive, or a call of template `tid` on registers. -/
+inductive Call where
+  | prim (i : Instr)
+  | call (tid : Nat) (args : List Nat)
+
+/-- A program as templates and calls. -/
+structure Templated where
+  templates : Array Template
+  shapes : Array Instr
+  calls : Array Call
+
+def templatize (p : Prog) : Templated := Id.run do
+  let mut ids : Std.HashMap Instr Nat := {}
+  let mut out : Templated := { templates := #[], shapes := #[], calls := Array.mkEmpty p.code.size }
+  for i in p.code do
+    if i.templated then
+      let shape := i.shape
+      let tid ← match ids[shape]? with
+        | some tid => pure tid
+        | none =>
+          let tid := out.templates.size
+          ids := ids.insert shape tid
+          out := { out with templates := out.templates.push (mkTemplate p.tables shape), shapes := out.shapes.push shape }
+          pure tid
+      out := { out with calls := out.calls.push (.call tid i.operands) }
+    else
+      out := { out with calls := out.calls.push (.prim i) }
+  return out
+
+/-- The circuit of a templated program: what a loader of a model file builds. -/
+def Templated.expand (tp : Templated) (tables : Array (Array Int)) (outs : Array Nat) : Compiled :=
+  let body : CM Unit := do
+    let one ← CM.edge1 (.const Fp61.one) [] []
+    for c in tp.calls do
+      match c with
+      | .prim i => compileInstr tables one i
+      | .call tid args =>
+        modify fun st =>
+          match tp.templates[tid]? with
+          | some t => t.instance (args.map fun r => st.regw.getD r 0).toArray one st
+          | none => st
+  let (_, st) := body.run {}
+  { net :=
+      { wires := st.wires.toList
+        edges := st.edges.toList
+        inputs := st.pub.toList ++ st.adv.toList
+        outputs := (outs.toList.map fun r => st.regw.getD r 0) ++ st.zeros.toList }
+    nPub := st.pub.size
+    nOut := outs.size
+    hints := st.hints.toList
+    plIds := st.plIds.toList }
+
+/-- Instancing templates gives the net `compile` gives, wire for wire. -/
+def expandsToCompile (p : Prog) : Bool :=
+  let a := compile p
+  let b := (templatize p).expand p.tables p.outs
+  a.net.wires == b.net.wires && a.net.edges == b.net.edges && a.net.inputs == b.net.inputs &&
+    a.net.outputs == b.net.outputs && a.nPub == b.nPub && a.nOut == b.nOut && a.hints == b.hints &&
+    a.plIds == b.plIds
 
 /-- The CSR form of the net with equal payloads stored once: every table and every matrix a
 program reads many times is one range of `params`. Payload offsets enter neither the relation
