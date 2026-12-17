@@ -30,3 +30,46 @@ perspective. Check the last review after a restart or context change.
 
 Coordinate larger reviews to avoid duplicate passes. Small tasks, idle
 windows, and review-only work need no timers or nested rounds of reviewers.
+
+# Builds go through the integrator
+
+Lanes do not run cargo on the Mac. One agent, xbus peer `integrator`, runs
+every check, test and example on hbox against the Mac working tree,
+uncommitted edits included (`scripts/integrator.sh`). Ask on the bus:
+
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "check <crate>... [cargo flags]"
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "test <crate> <lib|test target> <filter>... [-- --nocapture]"
+    node ~/.dww-xbus/xbus.mjs send <you> integrator "run [-p <crate>] <example> [args]"
+    node ~/.dww-xbus/xbus.mjs wait <you> --for-build
+
+The answer comes to you on the bus: verdict, wall time, peak memory, errors
+and the log (`~/.dww-xbus/integrator/logs/<id>.log`). Checks run before tests;
+one test at a time; never a whole-crate suite. Between requests it checks the
+whole workspace every few minutes and sends each owning lane its errors; the
+current list, grouped by owner, is `~/.dww-xbus/integrator/latest-errors.txt`
+(owners by path: `scripts/integrator-owners.tsv`). Single-file
+`lake env lean -M 8000` checks stay with the lanes.
+
+# Whole-tree verdict
+
+Whether the committed tree builds as a whole, every Lean project included, is
+answered on hbox by one command from the Mac:
+
+    scripts/hbox_verdict.sh [--with <path>]... [--wait] [selector ...]
+    scripts/hbox_verdict.sh --show [<run>]
+
+It exports the committed tree (HEAD; `--with` lays uncommitted files over it),
+syncs it into one warm tree on hbox, and builds there under `swarm-build`, one
+step at a time: `lake build` of every Lean project plus every `lean_lib` and
+`lean_exe` it declares, `cargo check --locked --workspace --all-targets`, the
+standalone workspaces, the wasm crates of the web app, then
+`scripts/fast_gate.sh`. Selectors narrow it: `lean`, `lean:<dir>`, `cargo`,
+`gate`, or the paths you changed (each Lean project that holds or requires
+them, and cargo when they are Rust). `--show` prints one line per step:
+green, red, oom or timeout, wall seconds, peak memory. Logs are under
+`/tank/lanes/dww-integ/logs/<run>/` on hbox. One verdict runs at a time.
+
+Every Lean file belongs to a Lake project. A generator or check run by a
+script is a `lean_exe` (or a `lean_lib` root) in the project it imports, so the
+build covers it; never `lean --run` a file outside a target or hand-build
+oleans with `LEAN_PATH`.
