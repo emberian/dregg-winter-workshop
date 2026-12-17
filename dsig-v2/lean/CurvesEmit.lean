@@ -2,8 +2,8 @@ import Dsig.Curves.Circuits
 import Dsig.Curves.Ed25519
 
 /-! `lake exe dsig-curves-emit <dir>`: writes the curve circuits (`.slbc`) and their witness
-recipes (`.wrec`) that `dsig-v2/crates/dsig-curves` loads. The crate keeps the two Ed25519
-circuits gzipped (`gzip -9 ed25519_*.slbc ed25519_*.wrec`). -/
+recipes (`.wrec`) that `dsig-v2/crates/dsig-curves` loads. The crate keeps the Ed25519
+circuit gzipped (`gzip -9 ed25519_1.slbc ed25519_1.wrec`). -/
 
 open Dsig.Compiler.SlabCircuit Dsig.Curves.Circuits
 
@@ -20,9 +20,7 @@ def artifacts : List (String × ByteArray) :=
     ("bench_read_4096.slbc", encodeSlabCircuitSlbc (benchRead 4096)), ("bench_read_4096.wrec", benchReadRecipe 4096),
     ("bench_read_16384.slbc", encodeSlabCircuitSlbc (benchRead 16384)), ("bench_read_16384.wrec", benchReadRecipe 16384),
     ("ed25519_1.slbc", encodeSlabCircuitSlbc (Dsig.Curves.Ed25519.ed25519Circuit 1)),
-    ("ed25519_1.wrec", Dsig.Curves.Ed25519.ed25519Recipe 1),
-    ("ed25519_3.slbc", encodeSlabCircuitSlbc (Dsig.Curves.Ed25519.ed25519Circuit 3)),
-    ("ed25519_3.wrec", Dsig.Curves.Ed25519.ed25519Recipe 3) ]
+    ("ed25519_1.wrec", Dsig.Curves.Ed25519.ed25519Recipe 1) ]
 
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "."

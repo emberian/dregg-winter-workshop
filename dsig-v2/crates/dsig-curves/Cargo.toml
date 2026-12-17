@@ -1,0 +1,20 @@
+[package]
+name = "dsig-curves"
+description = "Elliptic-curve arithmetic inside the slab prover: Lean-emitted SLBC circuits for GF(2^255 - 19) and its curve, their witness recipes, and measured unit costs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dsig-slab = { path = "../dsig-slab" }
+dsig-binfield = { path = "../dsig-binfield" }
+dsig-field = { path = "../dsig-field" }
+num-bigint = "0.4"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+
+[lints]
+workspace = true
