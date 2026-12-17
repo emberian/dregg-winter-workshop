@@ -1,15 +1,10 @@
----
-[package]
-edition = "2024"
-[dependencies]
-dsig-binfield = {path="../../../dsig-v2/crates/dsig-binfield"}
-dsig-field = {path="../../../dsig-v2/crates/dsig-field"}
-dsig-realcrypto = {path="../../../dsig-v2/crates/dsig-realcrypto"}
-dsig-slab = {path="../../../dsig-v2/crates/dsig-slab"}
-panzk-xorand = {path="../../../panzk/crates/panzk-xorand"}
----
-// A single private column check, deliberately tiny and low soundness.
-// DSIG_THREADS=2 cargo +nightly -Zscript run --release --offline --manifest-path registration.rs
+//! A private-column check in fresh Slab ZK: the provider keeps a ZODA-encoded GF(2^64) matrix and per-column
+//! salts, publishes one salted digest per column, and for each job proves inside one XOR-AND circuit that the
+//! hashed folded row `u = L^T W` and one sampled column satisfy `E(u)_j = L^T c_j`, revealing only the answer bit.
+//! The fixture is a 4 x 4 matrix with one sampled column per job, so its soundness is deliberately tiny (3/16 per
+//! fixed attempt); it measures sizes and costs, see docs/notes/syndropil/registration.md.
+//!
+//! `DSIG_THREADS=2 cargo run --locked --release -p panzk-xorand --example private_column`
 use dsig_binfield::{
     BinTranscript, BinZkProfile, GF2_64 as F,
     wire::{Reader, Writer},

@@ -1,6 +1,6 @@
 # Reusing a private matrix in Slab
 
-[Executable](../../../scripts/epoch27/syndropil/registration.rs) · [Related column design](proof-systems.md#a-private-release-with-fresh-hidden-openings) · [Prime-field alternative](weight-openings.md)
+[Related column design](proof-systems.md#a-private-release-with-fresh-hidden-openings) · [Prime-field alternative](weight-openings.md)
 
 A provider can keep encoded matrix columns private and prove a check on a sampled column inside Slab. **The verifier receives an authenticated list of salted hashes once.** Each new proof hashes only a freshly folded row and sampled columns inside the circuit. Forming the row still takes a dense pass over the weights. This tests a binary-field linear map. An integer matrix multiply needs additional arithmetic.
 
@@ -18,12 +18,7 @@ For fixed wrong u, linearity makes the difference the encoding of a nonzero row,
 
 ## What the code checks
 
-Run from the repository root with the local crates and nightly Cargo.
-
-```sh
-DSIG_THREADS=2 CARGO_BUILD_JOBS=2 cargo +nightly -Zscript run --release --offline \
-    --manifest-path scripts/epoch27/syndropil/registration.rs
-```
+Run from the repository root: `DSIG_THREADS=2 cargo run --locked --release -p panzk-xorand --example private_column`.
 
 The two jobs repeat the same query on one random 4 × 4 matrix. Only the provider and its operator see the matrix. Each job uses a fresh nonce, row salt and Slab coins. The private column salts persist. Reusing a column inside fresh proofs avoids publishing a stream of encoded symbols. Repeated answers themselves can leak the matrix. There is no input confidentiality, hidden release identity or protection against observable side channels.
 
