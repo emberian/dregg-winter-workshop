@@ -1,0 +1,19 @@
+//! Link the weight and correction of a recursion key from
+//! dsig-v2/lean/Dsig/Sheetpan/KeyWeightC.lean (related to `PanZk.Zkvm.KeyWeight` by
+//! `PanZk.Zkvm.KeyWeightCSound`). `src/key_weight.rs` supplies the field operations the
+//! compiled code calls. A host without the pinned Lean toolchain cannot build this crate.
+use std::path::Path;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    lean_c_link::link(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean"),
+        "Dsig/Sheetpan/KeyWeightC.lean",
+        &[
+            ("sp_draws", "uint64_t %(uint64_t)"),
+            ("sp_weight", "uint64_t %(uint64_t)"),
+            ("sp_correction", "uint64_t %(uint64_t)"),
+        ],
+        "sheetpan_key_weight",
+    );
+}
