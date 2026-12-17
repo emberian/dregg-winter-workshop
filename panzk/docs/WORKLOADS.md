@@ -39,7 +39,7 @@ over another heap that passes ordinary execution verification and fails the
 checkpoint check. The host must atomically replace the accepted checkpoint.
 A counterparty still needs the information to use its resulting state.
 
-| Standard128, one seeded run | Default proof | Compact20 proof |
+| Standard128, one seeded run, December 14 | Default proof | Compact20 proof |
 | --- | ---: | ---: |
 | First order | 154,720 B | 96,528 B |
 | Second order | 156,496 B | 97,248 B |
@@ -49,11 +49,174 @@ A counterparty still needs the information to use its resulting state.
 
 Add a 32-byte successor per receipt plus the public order. One prover knows
 both witnesses. No intermediate state is independently settled. The pair
-adds just 440 B outside the opening relative to a single order. Compact20
-uses 2²³ encoded symbols, reduced fibers and a distinct transcript. Select it
-explicitly on both sides with the policy `SemHidingPolicy::Compact20`
-when the data and masks fit 9,216 words. A proof cannot choose the schedule.
-The default and oblivious paths retain their existing wire formats.
+adds just 440 B outside the opening relative to a single order. A proof
+cannot choose the schedule.
+
+These sizes are of December 14. Since December 17 the default schedule opens
+a small table at rate 1/64 and the compact policy is `SemHidingPolicy::Compact`:
+a single debit is 103,840 B and the pair 105,048 B by default, 97,392 B and
+98,024 B compact ([next section](#where-a-small-turns-proof-goes)).
+
+## Where a small turn's proof goes
+
+A turn is small when its table is: a handful of activations, a few heap cells
+and sponge blocks. Its cost is then almost all fixed. The
+[cost test](../crates/panzk-zkvm/tests/sem_vm_turn_cost.rs) proves four
+workloads as `Standard128` hiding proofs and itemizes each: a trivial book
+(one activation, no heap, no hash), the tab escrow settle as a state book
+(one activation, 16 arena ports, 2 sponge blocks), the payment book (1
+activation, 8 arena ports, 3 blocks) and a ledger append (a 20-level Merkle
+path climbed to its root: 21 activations, 162 arena ports, 20 blocks).
+
+```sh
+DSIG_THREADS=4 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1 SEMVM_VERIFY_TRACE=1 cargo test --locked --profile test -p panzk-zkvm --test sem_vm_turn_cost -- --test-threads=1 --nocapture
+```
+
+Before the change of December 17 the tab turn's 154,280 B were:
+
+| Part | Bytes | |
+| --- | ---: | --- |
+| Opening: Merkle paths | 38,256 | 797 siblings of 48 B for 167 distinct fibers |
+| Opening: stage-0 fibers | 42,752 | 167 fibers of 32 words |
+| Opening: final polynomial | 41,000 | 1,025 coefficients of 40 B |
+| Opening: lanes, sum-check, fold terms, claim batch, root | 6,040 | |
+| Entry rows | 2,480 | 61 mask slots |
+| Region rows | 2,928 | 72 |
+| Sponge rows | 3,448 | 85 |
+| Arena link | 6,584 | 159 |
+| Hash link | 4,792 | 116 |
+| Call link | 4,824 | 117 |
+| Wiring (the statement's pins) | 1,072 | 26 |
+| Shape header and framing | 104 | |
+
+The opening was 83% of the proof and the three links 62% of the rest. The
+table tells the same story. Its data is 893 words (650 of them the two sponge
+blocks, 122 the region's one lane). The committed table was 2²¹ bits, 32,768
+words: 16,384 in the plan's sixteen uniform rows, 4,096 in the pad blocks of
+the other sixteen, 3,390 in the mask bank (five words for each of the 636
+mask slots and the claim batch's 42), and 893 of data. A proof's size class
+is set by its mask slots, not by what it computes: the trivial book's 38 data
+words sit beside 1,345 bank words.
+
+The opening was the plan table's row for a 2²¹-bit table, shaped for large
+tables' prover time: rate 1/8, 174 queries, a final polynomial of 2¹⁰
+coefficients and 18 grinding bits, which took 8 ms of a 39 ms proof to save
+six queries. The [sweep](../crates/panzk-zkvm/tests/sem_vm_turn_cost.rs)
+(`opening_shapes_for_small_tables`) opens a random table under every
+single-stage shape that fits a hiding plan. At 2²⁰ bits, the opening alone
+(a proof's has its claim batch as well, 1.7 KB):
+
+| Rate | Queries | Final | Opening |
+| --- | ---: | ---: | ---: |
+| 1/8 (the plan table's row) | 176 | 2⁹ | 93,064 B |
+| 1/32 | 108 | 2⁹ | 81,424 B |
+| 1/64 | 90 | 2⁹ | 75,592 B |
+| 1/128 | 77 | 2⁹ | 74,632 B |
+| 1/512, 16 grinding bits | 58 | 2⁹ | 69,136 B |
+| 1/64, two stages | 92 | 2⁷ | 102,504 B |
+
+A second fold stage costs more than the final polynomial it shortens, and a
+wider first fold more in fibers than it saves in paths. Past rate 1/64 a
+further halving of the rate buys 1 KB to 3 KB and doubles the code.
+
+A hiding table of up to 2²¹ bits now opens under the first of three rows that
+holds it (`SMALL_TABLE_ROWS`: 2¹⁹, 2²⁰ and 2²¹ bits at rate 1/64, one stage,
+no grinding), its fibers sent without the five symbols the final polynomial
+fixes. `SemHidingPolicy::Compact` uses rate 1/512 with 58 queries
+(`COMPACT_TABLE_ROWS`, the old Compact20 shape and one row either side).
+[Lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/SemTurnPlan.lean) proves each
+row meets its target under the opening's exact accounting and misses it with
+one query fewer, and the test holds the Rust rows to the Lean lines. Larger
+tables still take the plan table's rows.
+
+| Workload | Before | Default | Compact | Before: opening + rest | Now: opening + rest |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trivial | 80,784 B | 74,904 B | 67,104 B | 71,152 + 9,632 | 65,272 + 9,632 |
+| Tab turn | 154,280 B | 105,384 B | 99,080 B | 128,048 + 26,232 | 79,152 + 26,232 |
+| Payment, two debits | 157,272 B | 105,048 B | 98,024 B | 132,000 + 25,272 | 79,776 + 25,272 |
+| Ledger append | 204,112 B | 133,832 B | 116,904 B | 172,808 + 31,304 | 102,528 + 31,304 |
+
+Fixed test seeds; the bytes are exact. The old compact schedule gave
+98,408 B and 98,216 B for the tab turn and the payment and refused the ledger
+append, whose table passed its one 9,216-word row.
+
+Times are from the integrator's runs on hbox (i9-12900, `DSIG_THREADS=4`)
+while it ran other gates, not from a quiet box. Before and after are two runs
+twenty minutes apart; the verifier's unchanged steps took 6% to 9% less in
+the second, which bounds the difference in load. Medians of five warm runs:
+
+| Workload | Prove before | Prove after | Decode and verify before | After |
+| --- | ---: | ---: | ---: | ---: |
+| Trivial | 25.5 ms | 20.7 ms | 4.7 ms | 4.2 ms |
+| Tab turn | 39.0 ms | 31.6 ms | 6.3 ms | 7.2 ms |
+| Payment, two debits | 67.6 ms (least 37.0) | 34.9 ms | 6.9 ms | 7.8 ms |
+| Ledger append | 77.1 ms (least 65.8) | 45.8 ms | 4.9 ms | 8.1 ms |
+
+The second run's verifier paid for the new rows: a shape outside the plan
+table had its query count searched again at every commitment, opening and
+verification, in exact big-number arithmetic. The parameters are now built
+once per shape. In a later run on a box 1.7 times as loaded the tab turn's
+verification took 7.0 ms, which scales to about 4 ms; a quiet run is still
+owed. The whole test process peaked at 588 MiB, which a 2²⁷-bit table in the
+same process sets, not a small turn.
+
+Where the tab turn's 31.6 ms go now, in one traced run: 15.1 ms in the opening, of which the
+opening's own phases are 1.5 ms and the rest is the check that the drawn coins
+leave the uniform rows in general position; 8.1 ms in the seven coprocessor
+runs (sponge rows 2.7, hash link 2.0, arena link 1.0, call link 1.0, regions
+0.7, entry 0.5); 4.4 ms committing (2.1 the code, 2.2 its Merkle tree). The
+general-position check is the largest item of a small hiding proof.
+
+### What a step costs inside a proof
+
+The same Merkle-climb book at four depths, default schedule:
+
+| Levels | Data words | Mask slots | Proof | Opening shape |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 857 | 656 | 105,632 B | 2²⁰ bits, rate 1/64 |
+| 20 | 12,539 | 761 | 133,832 B | 2²¹ bits, rate 1/64 |
+| 160 | 102,171 | 897 | 284,496 B | 2²⁴ bits, plan table |
+| 1,280 | 800,795 | 1,016 | 423,048 B | 2²⁷ bits, plan table |
+
+Twenty times the work adds 28 KB, and of that 24 KB is the step to the next
+table size; the part outside the opening grows by 4.2 KB. Within a size class
+a further step is close to free in bytes: mask slots grow with the logarithm
+of the lane count. So many small turns proved together cost one opening. The
+2²¹-bit row leaves about 14,400 words beside a 4,000-word bank: sixteen tab
+turns at about 850 words each, near 134 KB for all, 8.4 KB a turn against
+105 KB alone. That is the table's arithmetic; no book that loops over tab
+turns exists yet to measure. The prover of such a batch holds every turn's
+witness, and nothing is settled between its turns.
+
+Past 2²¹ bits the proof falls back to the plan table and more than doubles.
+The sweep now covers 2²² to 2²⁴ bits; at 2²² the rate-1/64 one-stage shape is
+125,856 B against about 174 KB for the plan table's.
+
+### The floor
+
+A hiding proof under this opening cannot be smaller than its opening at 2¹⁹
+bits: below that a row cannot hold a pad block and the columns the
+general-position check works on. That opening is 65 KB at rate 1/64 (91
+queries of a 48-byte-digest path and a 27-word fiber, and 257 final
+coefficients), 57 KB at rate 1/512. The trivial book adds 9.6 KB: the entry
+rows, one region, the call link for the root call, the wiring. So about 75 KB,
+67 KB compact. A turn with heap reads and hashes adds the two other links and
+the sponge rows, 16 KB to 22 KB, and its 600 to 660 mask slots put it in the
+2²⁰-bit class, 14 KB more of opening. Three changes to the shape of the runs
+would take about 240 of those slots (10 KB) but not change the class: the
+root call as a wiring copy in place of a lookup, the entry and sponge rows in
+the regions' one batch, and one shared batch for a link's host and pointer
+claims. They change what a parent proof verifies of a transparent child and
+wait on that work. Below the opening's floor the routes are a batch of turns
+under one opening, above, and a lattice opening in place of the hash-based
+one.
+
+A region's lane already commits only its boundary words, one word for each
+AND row and one for each linear form it materialises (the tab turn: 122 words
+for 88 AND rows and 22 equalities), and the hiding sponge one word for each
+AND of chi. A program-walk form that composes shifts through the program
+could drop at most 14 of the tab turn's 122 words, and 68 of the 1,270 of all
+pinned regions, and no bytes of a small proof.
 
 ## Applications
 
