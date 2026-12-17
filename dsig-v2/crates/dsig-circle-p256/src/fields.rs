@@ -100,6 +100,13 @@ mod tests {
         assert_eq!((-Fp25519::ONE).legendre(), 1);
         assert_eq!((-FpSecp256k1::ONE).legendre(), -1);
         assert_eq!((-FpBls381::ONE).legendre(), -1);
+        let mut rng = dsig_field::rng::XofRng::from_seed([9; 32]);
+        for _ in 0..32 {
+            let a = <Fp25519 as PrimeField>::sample_rng(&mut rng);
+            let euler = a.pow_limbs(&[0xffff_ffff_ffff_fff6, u64::MAX, u64::MAX, 0x3fff_ffff_ffff_ffff]);
+            let want = if PrimeField::is_zero(a) { 0 } else if euler == Fp25519::ONE { 1 } else { -1 };
+            assert_eq!(a.legendre(), want);
+        }
         let x = Fp25519::from_u64(1234567);
         let s = (x * x).sqrt().unwrap();
         assert!(s == x || s == -x);
