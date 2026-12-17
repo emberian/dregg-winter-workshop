@@ -18,8 +18,9 @@ from (`loop_eq`, `sum_eq`, `sumIf_eq`, `prod_eq`), and each state of the
 shifted-range recurrence is the entry of `KeyWeight.shiftedStep`
 (`shState_eq`), so the compiled `shifted` is `KeyWeight.shifted` of the
 padded vectors it reads (`shifted_eq`, for lengths below 64 and bases
-whose sums stay below `2^64`), and the compiled range sum is
-`KeyWeight.rangeSum` (`rangeSum_eq`).
+whose sums stay below `2^64`), the compiled range sum is
+`KeyWeight.rangeSum` (`rangeSum_eq`), and the child-lane kernel is
+`KeyWeight.child` (`child_eq`).
 -/
 
 namespace PanZk.Zkvm.KeyWeightCSound
@@ -516,9 +517,118 @@ theorem rangeSum_eq (rb rn base count : UInt64) (hrn : rn.toNat < 64)
       by_cases e : base.toNat + count.toNat = 2 ^ rn.toNat <;> simp [e]
     simp only [hb, beq_iff_eq]
 
+/-! ### Child and stride-four lanes -/
+
+theorem sub0_toNat (n k : UInt64) : (sub0 n k).toNat = n.toNat - k.toNat := by
+  unfold sub0
+  by_cases h : k ≤ n
+  · simp only [h, ite_true]; exact sub_toNat (UInt64.le_iff_toNat_le.1 h)
+  · have := mt UInt64.le_iff_toNat_le.2 h
+    simp only [h, ite_false, UInt64.toNat_zero]; omega
+
+theorem pv_take (b n k : UInt64) (hk : k.toNat ≤ n.toNat) :
+    (pv env.x b n n).take k.toNat = pv env.x b k k := by
+  simp only [pv, ← List.map_take, List.take_range, Nat.min_eq_left hk]
+  apply List.map_congr_left
+  intro u hu
+  have hu := List.mem_range.1 hu
+  simp [hu, show u < n.toNat by omega]
+
+theorem pv_drop_one (b n : UInt64) (hn : n.toNat < 2 ^ 63) :
+    (pv env.x b n n).drop 1 = pv env.x (b + 1) (sub0 n 1) (sub0 n 1) := by
+  apply List.ext_getElem
+  · simp [sub0_toNat]
+  · intro u h1 h2
+    simp only [List.getElem_drop, pv, List.getElem_map, List.getElem_range]
+    simp only [pv_length, sub0_toNat, List.length_drop] at h1 h2
+    have hu : u < 2 ^ 64 := by omega
+    have hu1 : 1 + u < 2 ^ 64 := by omega
+    simp only [show 1 + u < n.toNat by omega, show u < (sub0 n 1).toNat by rw [sub0_toNat]; omega, ite_true]
+    congr 2
+    rw [UInt64.add_assoc]; congr 1
+    apply UInt64.toNat_inj.1
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' hu1, UInt64.toNat_ofNat_of_lt' hu]
+    simp; omega
+
+theorem max_toNat (a b : UInt64) : (max a b).toNat = max a.toNat b.toNat := by
+  rw [UInt64.max_def]
+  by_cases h : a ≤ b
+  · simp only [h, ite_true, Nat.max_eq_right (UInt64.le_iff_toNat_le.1 h)]
+  · have h' := mt UInt64.le_iff_toNat_le.2 h
+    simp only [h, ite_false, Nat.max_eq_left (Nat.le_of_lt (Nat.lt_of_not_le h'))]
+
+theorem pv_getD_full (b n k : UInt64) :
+    (pv env.x b n n).getD k.toNat 0 = (vat (H := Model env) b n k : E) := by
+  by_cases hk : k.toNat < n.toNat
+  · rw [pv_getD b n n k.toNat hk, UInt64.ofNat_toNat]
+  · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by simp; omega), vat_eq]; simp [hk]
+
+/-- `shifted_eq` with every argument below `2^32` and lengths below 32. -/
+theorem shifted_eq' (rb rl rn hb hl hn baseR baseRho count : UInt64) (hrn : rn.toNat < 32)
+    (hR : baseR.toNat < 2 ^ 32) (hRho : baseRho.toNat < 2 ^ 32) (hC : count.toNat < 2 ^ 32) :
+    (shifted (H := Model env) rb rl rn hb hl hn baseR baseRho count : E) =
+      KeyWeight.shifted (pv env.x rb rl rn) (pv env.x hb hl hn) baseR.toNat baseRho.toNat count.toNat := by
+  have : 2 ^ rn.toNat ≤ 2 ^ 32 := Nat.pow_le_pow_right (by decide) (by omega)
+  exact shifted_eq _ _ _ _ _ _ _ _ _ (by omega) (by omega) (by omega)
+
+/-- The compiled child-lane kernel is `KeyWeight.child` of the vectors it reads. -/
+theorem child_eq (rb rn hb hn baseR baseRho count : UInt64) (hrn : rn.toNat < 32)
+    (hhn : hn.toNat < 2 ^ 32) (hR : baseR.toNat < 2 ^ 32) (hC : count.toNat < 2 ^ 32)
+    (hRho : baseRho.toNat < 2 ^ 32) :
+    (child (H := Model env) rb rn hb hn baseR baseRho count : E) =
+      KeyWeight.child (pv env.x rb rn rn) (pv env.x hb hn hn) baseR.toNat baseRho.toNat count.toNat := by
+  unfold child KeyWeight.child
+  simp only [pv_length, beq_toNat, UInt64.toNat_zero]
+  by_cases h0 : count.toNat = 0
+  · simp [h0]
+  simp only [h0, beq_iff_eq, ite_false]
+  have hlo : (sub0 rn 1).toNat = rn.toNat - 1 := by rw [sub0_toNat]; rfl
+  have hp : (pow2 (sub0 rn 1)).toNat = 2 ^ (rn.toNat - 1) := by rw [pow2_toNat _ (by omega), hlo]
+  have hpl : 2 ^ (rn.toNat - 1) ≤ 2 ^ 31 := Nat.pow_le_pow_right (by decide) (by omega)
+  have he : (baseR + count).toNat = baseR.toNat + count.toNat := add_toNat (by omega)
+  have hr0 : (pv env.x hb hn hn).getD 0 0 = (vat (H := Model env) hb hn 0 : E) := pv_getD_full hb hn 0
+  have htop : (pv env.x rb rn rn).getD (rn.toNat - 1) 0 = (vat (H := Model env) rb rn (sub0 rn 1) : E) := by
+    rw [← hlo]; exact pv_getD_full rb rn (sub0 rn 1)
+  have hrlo : (pv env.x rb rn rn).take (rn.toNat - 1) = pv env.x rb (sub0 rn 1) (sub0 rn 1) := by
+    rw [← hlo]; exact pv_take rb rn (sub0 rn 1) (by omega)
+  have hd1 : (pv env.x hb hn hn).drop 1 = pv env.x (hb + 1) (sub0 hn 1) (sub0 hn 1) := pv_drop_one hb hn (by omega)
+  have hm2 : (baseRho % 2).toNat = baseRho.toNat % 2 := UInt64.toNat_mod _ _
+  have hd2 : (baseRho / 2).toNat = baseRho.toNat / 2 := UInt64.toNat_div _ _
+  rw [hr0, htop, hrlo, hd1]
+  simp only [UInt64.lt_iff_toNat_lt, hp, he]
+  congr 1
+  · split
+    · rename_i hlt
+      have a1 : (min (baseR + count) (pow2 (sub0 rn 1)) - baseR).toNat =
+          min (baseR.toNat + count.toNat) (2 ^ (rn.toNat - 1)) - baseR.toNat := by
+        rw [sub_toNat (by rw [min_toNat, he, hp]; omega), min_toNat, he, hp]
+      rw [shifted_eq' _ _ _ _ _ _ _ _ _ (by rw [hlo]; omega) hR (by rw [hd2]; omega) (by rw [a1]; omega),
+        a1, hd2, mul_def, mul_def, add_def, one_def, eqBit_eq, hm2]
+      rfl
+    · exact env.gf0
+  · split
+    · rename_i hgt
+      have hmx : (max baseR (pow2 (sub0 rn 1))).toNat = max baseR.toNat (2 ^ (rn.toNat - 1)) := by
+        rw [max_toNat, hp]
+      have a1 : (max baseR (pow2 (sub0 rn 1)) - pow2 (sub0 rn 1)).toNat =
+          max baseR.toNat (2 ^ (rn.toNat - 1)) - 2 ^ (rn.toNat - 1) := by
+        rw [sub_toNat (by rw [hmx, hp]; omega), hmx, hp]
+      have a2 : (baseRho / 2 + (max baseR (pow2 (sub0 rn 1)) - baseR)).toNat =
+          baseRho.toNat / 2 + (max baseR.toNat (2 ^ (rn.toNat - 1)) - baseR.toNat) := by
+        rw [add_toNat (by rw [hd2, sub_toNat (by rw [hmx]; omega), hmx]; omega), hd2,
+          sub_toNat (by rw [hmx]; omega), hmx]
+      have a3 : (baseR + count - max baseR (pow2 (sub0 rn 1))).toNat =
+          baseR.toNat + count.toNat - max baseR.toNat (2 ^ (rn.toNat - 1)) := by
+        rw [sub_toNat (by rw [hmx, he]; omega), hmx, he]
+      rw [shifted_eq' _ _ _ _ _ _ _ _ _ (by rw [hlo]; omega) (by rw [a1]; omega) (by rw [a2]; omega)
+        (by rw [a3]; omega), a1, a2, a3, mul_def, mul_def, eqBit_eq, hm2]
+      rfl
+    · exact env.gf0
+
 end model
 
 #assert_std_axioms shifted_eq
 #assert_std_axioms rangeSum_eq
+#assert_std_axioms child_eq
 
 end PanZk.Zkvm.KeyWeightCSound
