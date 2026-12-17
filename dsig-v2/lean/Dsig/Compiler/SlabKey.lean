@@ -91,7 +91,8 @@ A per-instance key is not registered before the instance exists, and a node that
 children should not have to hold each child's key. `committed_child` and `committed_accepts`
 state what a node establishes when it takes the one key-dependent value of a verification with
 an opening of the key's digest; `Registry.Admits` is the registry invariant they use
-(`admit_admits`), and `direct` is the reading in which the node holds the key.
+(`admit_admits`), and `direct` is the reading in which the node holds the key. `planned_child` is
+the case with no digest at all: the claim names the code and the node computes the value from it.
 
 ## What stays outside
 
@@ -543,17 +544,26 @@ verification accepts with value `v`, and `v` is opened from `id` at the proof's 
 statement holds of the child's public words, or the event `Bad` occurred. No collision
 resistance of `Hk` is used: the opening binds the value to the admitted key itself.
 
-Two readings of `opened`, one definition of acceptance:
+Three ways a node comes by the value, one definition of acceptance:
 
 * the node holds the key (`direct`): the evidence is the key, and the check is that it has the
   digest and the value. This is what a receiver does today (`dsig_slab::slab_circuit` builds the
   plan from the circuit; the cycle's final receiver evaluates each registered key's maps once);
   its cost is the key's weight per child. `direct_binding` discharges `binding` for it up to a
   collision of `Hk`.
-* the digest is a commitment to the key's wiring table under the polynomial commitment the
-  proofs use, and the evidence is an opening at the point. The node's cost is then one opening,
-  shared by all its children when they are opened together, and does not grow with the key.
-  `binding` is that commitment's evaluation binding.
+* the key is named by its code (`planned_child`): the claim carries the code, no digest and no
+  registry entry, and the node computes the value from the code with a function `weight` that
+  agrees with the wiring of `C.key`. `expand` is the `weight` that materialises the key and
+  evaluates it; a `weight` that evaluates each family of repeated template instances in closed
+  form costs time in the size of the code, not of the key. This is the reading for a key whose
+  structure varies with the instance (a Solana bank's: the code is a few numbers per account
+  change, the key megabytes), because there the code is the whole of what varies.
+* the digest is a commitment and the evidence an opening at the point (`committed_child` with
+  `binding` the commitment's evaluation binding). An evaluator reads a key's words as loop
+  bounds and indices (`PanZk.Zkvm.KeyWeight`), which committed field values cannot be, so this
+  reading applies only to a family of keys with one public structure whose constants alone
+  differ: the structure is evaluated by the node, the constants are committed and opened. It is
+  not a way to hide a key's structure from the node.
 
 Who discharges the hypotheses: `sound` is the proof system's soundness with the key entering as
 this one value (for slab circuits, the verifier of `dsig_slab::slab_circuit`; for cycle nodes,
@@ -633,6 +643,36 @@ theorem committed_accepts {R : Rels} {Code : Type} [DecidableEq Code] {C : Canon
   have hc : e.code = cl.code := of_decide_eq_true hc
   have hid : e.id = cl.key := by simpa using hid
   exact committed_child sound binding (hc ▸ hid ▸ hreg e he) hcheck hopen
+
+/-- **What a node establishes of a child whose key is named by its code.** The claim carries the
+code `c`; the node computes the key's wiring value at the proof's point from the code and runs
+the rest of the verification with it. Who discharges the hypotheses: `sound` as in
+`committed_child`; `hw` is the theorem of the function `weight` the node runs (`expand_spec` for
+the one that materialises the key; for a closed-form evaluator, its agreement with the wiring of
+the expanded key); `hval` and `hcheck` are the node's computation and check. -/
+theorem planned_child {R : Rels} {Code : Type} {C : Canon R Code} {Proof Pt Val : Type} {Bad : Prop}
+    {wiring : Key → Pt → Val} {point : List Word → Proof → Pt}
+    {check : List Word → Proof → Val → Prop}
+    (sound : ∀ k pub π, check pub π (wiring k (point pub π)) → Bad ∨ k.proves R pub)
+    {weight : Code → Pt → Option Val}
+    (hw : ∀ c x v, weight c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v)
+    {c : Code} {pub : List Word} {π : Proof} {v : Val}
+    (hval : weight c (point pub π) = some v) (hcheck : check pub π v) : Bad ∨ C.spec c pub := by
+  obtain ⟨k, hk, e⟩ := hw c _ v hval
+  exact (sound k pub π (e ▸ hcheck)).imp (fun b => b) (C.sound c k hk pub)
+
+/-- The value computed by materialising the key of the code and evaluating its wiring. -/
+def expand {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : Key → Pt → Val) :
+    Code → Pt → Option Val :=
+  fun c x => (C.key c).map (wiring · x)
+
+theorem expand_spec {R : Rels} {Code Pt Val : Type} (C : Canon R Code) (wiring : Key → Pt → Val) :
+    ∀ c x v, expand C wiring c x = some v → ∃ k, C.key c = some k ∧ wiring k x = v := by
+  intro c x v h
+  unfold expand at h
+  cases hk : C.key c with
+  | none => simp [hk] at h
+  | some k => exact ⟨k, rfl, by simpa [hk] using h⟩
 
 /-- The node holds the key: the evidence is a key with the digest and the value. -/
 def direct {Pt Val : Type} (Hk : Key → Digest50) (wiring : Key → Pt → Val) :
