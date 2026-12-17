@@ -5,9 +5,10 @@
 //!
 //! During inference, `Ternary-Bonsai-2.5-27B` verifies 100% of its 401 routed matmuls off-chain
 //! via pre-decrypt `Settled` (`p61 * M61` / `M31` Freivalds), three-custodian `Ext2` `MAC2`
-//! checks, and `PTQ1_0`-bound `WinningTileProof`s, while `dreggference` verifies `DPWT` tile
-//! disputes, `dreggference-col-dispute` `PTJ1` / `PTC1` single-column `PTQ1_0` verdicts, and
-//! `ErasureReceipt`s natively on Solana SBF.
+//! checks, and `PTQ1_0`-bound `WinningTileProof`s. The receipt below is checked off-chain by
+//! [`BonsaiAuditReceipt::verify`]. No Solana program verifies a `DPWT` tile, a `PTJ1` / `PTC1`
+//! column verdict or an `ErasureReceipt`: `dreggference-col-dispute` is the `Dispute58` court for
+//! `StreamReinsPIRe-PTQ1` products, a different statement.
 //!
 //! This module carries a session's eight commitments
 //! `(model_ptq1_root, prompt_commitment, response_commitment, winning_tile_digest,
@@ -33,11 +34,11 @@
 //! opening); and the `DPWT` job tree's `A` planes vs `B_c`, which rest on the settler having derived the
 //! context from that tile's job root.
 //!
-//! Emitted byte-exact SBF artifacts (with zero synthetic outer-SNARK wrapper theater):
+//! Emitted byte-exact wire artifacts (no outer SNARK wraps them):
 //! 1. Byte-exact `dreggference-wire` `DPWT` (`WinningTileProof` + `Ptq1WeightOpening`) bytes.
 //! 2. Byte-exact `dreggference-wire` `ErasureReceipt` (`17 + 224 N B` algebraic core + `17 + 427 N B`
 //!    `prev_commits`-chained, N-of-N strict Ed448 custodian-attested receipt; `689 B` / `1,298 B` at `N = 3`).
-//! 3. Byte-exact `dreggference-col-dispute` **`PTJ1`** (`198 B` job, `136 B` ix-0 args
+//! 3. Byte-exact **`PTJ1`** (`198 B` job, `136 B` ix-0 args
 //!    `root || n || m || row_tree_root || claimant || source_job`, `32 B` ix-1 `output_tree_root`, `1,205 B`
 //!    `PTC1` cache holding the `1,160 B` `40`-tile `K = 5120` column opening, and ix-4 `resolve`
 //!    witness `row_i40 || claimed || row_path || output_path`).

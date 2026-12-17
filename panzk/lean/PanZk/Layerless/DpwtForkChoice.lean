@@ -4,7 +4,7 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `PanZk.Layerless.DpwtForkChoice` — `DPWT` Useful-Inference Checkpoints to `NecessityState.cumWork` & Fork-Choice Soundness
 
-Closes `LAYERLESS-EXPERIMENTAL.md §9 & §11 #8` by bridging committee-free `DPWT` useful-inference
+Bridges committee-free `DPWT` useful-inference
 checkpoints directly to `PanZk.Layerless.Spine.NecessityState.cumWork` and proving ASERT
 difficulty-weighted fork-choice resistance against timestamp-manipulation / private-subblock-count
 attacks over `runDpwtSpine` executions.

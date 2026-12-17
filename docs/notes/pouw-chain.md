@@ -59,7 +59,7 @@ Not verified: the Q1 date in the thread ember saw; Nockchain's tip height and ha
 
 | Question | Answer | Source |
 |---|---|---|
-| Paper | "Proofs of Useful Work from Arbitrary Matrix Multiplication", Ilan Komargodski and Omri Weinstein (the arXiv page lists these two; there is no "Schen", though `hfhss/paper-dark-pouw/main.typ:320` cites three authors), v4 2025-11-13 | P arxiv.org/abs/2504.09971 |
+| Paper | "Proofs of Useful Work from Arbitrary Matrix Multiplication", Ilan Komargodski and Omri Weinstein in v4 (2025-11-13), the current version; v1 to v3 also list Itamar Schen | P arxiv.org/abs/2504.09971 |
 | Construction | Noise E = E_L E_R, F = F_L F_R from a random oracle on (σ, A, B); A' = A+E, B' = B+F; the ticket is a hash of every intermediate r×r block product; denoise C = C' − [(A F_L) F_R + E_L (E_R (B + F_L F_R))] | P §2, §6.5 |
 | Hardness | Assumption 6.4, a conjecture: no algorithm computes all intermediate values of multiplying two random n×n rank-r matrices in time o(n^(ω_r+1)/r) ("a batch of low-rank random linear equations") | P §6 |
 | Overhead | 1+o(1) over naive matmul (not over fast matmul); the first instantiation has α ≥ 3 | P §6.4 |
@@ -306,6 +306,6 @@ small turns).
 * `SpineTransition.lean` lists 8 `NecessityState` fields; the structure has 9 (`mortalRing`).
 * `DpwtForkChoice.lean` cites `LAYERLESS-EXPERIMENTAL.md`, which is not in the tree or its history.
 * `hfhss/notes/lpn-pouw-and-bounty-chain.md` §7 runs `dark_pouw_chain_bench`, deleted in 7d9510b7f.
-* The cuPOW citation in `hfhss/paper-dark-pouw/main.typ:320` adds an author the arXiv page does not list.
+* The cuPOW citation in `hfhss/paper-dark-pouw/main.typ:320` had "R. Schen" and the v1 title; corrected to v4 (two authors), noting that v1 to v3 list Itamar Schen.
 * Manual ch18, ch20 and `docs/map/survey/wraps-recursion-chain.md` predate the cycle receipts and the
   light clients ("recursion is a hypothesis", "predicts no proving time").

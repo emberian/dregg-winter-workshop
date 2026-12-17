@@ -3,7 +3,7 @@
 //! Connects all four verified subsystems on one pruned consensus state [`NecessityState`]:
 //! 1. **Lean-emitted `ZkSlab` conservation & `BushelHost` turn verification** (zero Rust-authored
 //!    constraint builders):
-//!    - `conservation_k4.wprog` (`PanZk.Layerless.WprgEmit.conservationKernelWprg`, `28,246 B`);
+//!    - `conservation_k4.wprog` (`PanZk.Layerless.WprgEmit.conservationKernelWprg`, `13,858 B`);
 //!    - `permuted_conservation_k4.slbc` (`PanZk.Layerless.PermutedConservation.permutedConservationSlbc`,
 //!      `32,339 B`, unsorted 8-leg `SelfShout` bijection + strict-run 128-bit conservation);
 //!    - `tab_escrow.wprog` (`PanZk.Bushel.Examples.tabWprg`, `39,784 B`) via [`BushelHost`] and

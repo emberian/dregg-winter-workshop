@@ -8,7 +8,7 @@ The spine holds only what Tier 2 (`NecessityLaws`) forces into common knowledge:
 
 ```
 NecessityState = (tctRoot, nftRoot, nftNextFree, eraRing, feeExcess, height, cumWork,
-                  weightRegistryRoot)
+                  weightRegistryRoot, mortalRing)
 ```
 
 There is no hibernation tree and no resurrection bitmap. Fungible balances live in the

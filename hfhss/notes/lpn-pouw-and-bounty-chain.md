@@ -136,9 +136,8 @@ cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'chain::tests'
 cargo test --manifest-path crates/dark-pouw/Cargo.toml --lib 'vulkan_miner::tests'
 (cd lean && lake env lean Hfhss/LpnPouw.lean)
 
-# 3. Run GPU benchmark (Mesa RADV) or CPU benchmark
-RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path crates/dark-pouw/Cargo.toml --bin dark_pouw_chain_bench
-VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.x86_64.json \
-  crates/dark-pouw/target/release/dark_pouw_chain_bench --mode gpu --spv-dir /tmp/spv --ts 4,16,128,512 --reps 7 --chain-blocks 20 --json gpu.json
-crates/dark-pouw/target/release/dark_pouw_chain_bench --mode cpu --synthetic --ts 4,16,128,512 --reps 3 --chain-blocks 20 --json cpu.json
 ```
+
+The benchmark binary that produced §4 to §6 (`dark_pouw_chain_bench`, with the `BountyPool` escrow) was
+removed on 2026-12-06 (7d9510b7f) and `bounty_pool` on 2026-12-08 (67d210254). The numbers above stand as
+recorded in `validation/results/dark_pouw_gpu_chain_and_lpn.json`; they cannot be rerun from this tree.

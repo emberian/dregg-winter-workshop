@@ -6,7 +6,7 @@ import PanZk.Layerless.ConservationKernel
 /-!
 # `PanZk.Layerless.PermutedConservationSlab` — `2K`-Leg Multiset Permutation + Strict-Run 128-Bit Conservation `SlabCircuit`
 
-Closes `LAYERLESS-EXPERIMENTAL.md §3 / §11 #3`: composes an `O(K)` `SelfShout` multiset
+Composes an `O(K)` `SelfShout` multiset
 permutation check over `2K = 8` unsorted turn legs directly in front of the strict-run 128-bit
 conservation scan inside a single Lean-authored `SlabCircuit` (`SLBC` v1).
 
