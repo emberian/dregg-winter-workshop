@@ -97,17 +97,17 @@ theorem finalMaskedCrossCheck_iff_evalCoeffs_zero (m : FinalMasks) (sh : FinalCr
     dsimp only [lhs, rhs, v1, v2, finalMaskedOpenFirst, finalMaskedOpenSecond, finalMaskedResidualCoeffs]
     rw [evalCoeffs3_eq]
     simp only [towerAdd_mul_distrib, towerMul_add_distrib]
-    rw [show towerMul 7 m.r1x (towerMul 7 tau yfq) = towerMul 7 tau (towerMul 7 m.r1x yfq) by ac_rfl,
-        show towerMul 7 (towerMul 7 tau xfp) m.r2y = towerMul 7 tau (towerMul 7 xfp m.r2y) by ac_rfl,
+    rw [show towerMul 7 m.r1x (towerMul 7 tau yfq) = towerMul 7 tau (towerMul 7 m.r1x yfq) by tower_ac,
+        show towerMul 7 (towerMul 7 tau xfp) m.r2y = towerMul 7 tau (towerMul 7 xfp m.r2y) by tower_ac,
         show towerMul 7 (towerMul 7 tau xfp) (towerMul 7 tau yfq) =
-          towerMul 7 tau (towerMul 7 tau (towerMul 7 xfp yfq)) by ac_rfl,
-        show towerMul 7 m.r2x (towerMul 7 tau yfp) = towerMul 7 tau (towerMul 7 m.r2x yfp) by ac_rfl,
-        show towerMul 7 (towerMul 7 tau xfq) m.r1y = towerMul 7 tau (towerMul 7 xfq m.r1y) by ac_rfl,
+          towerMul 7 tau (towerMul 7 tau (towerMul 7 xfp yfq)) by tower_ac,
+        show towerMul 7 m.r2x (towerMul 7 tau yfp) = towerMul 7 tau (towerMul 7 m.r2x yfp) by tower_ac,
+        show towerMul 7 (towerMul 7 tau xfq) m.r1y = towerMul 7 tau (towerMul 7 xfq m.r1y) by tower_ac,
         show towerMul 7 (towerMul 7 tau xfq) (towerMul 7 tau yfp) =
-          towerMul 7 tau (towerMul 7 tau (towerMul 7 xfq yfp)) by ac_rfl,
-        show towerMul 7 (towerMul 7 tau tau) claim1 = towerMul 7 tau (towerMul 7 tau claim1) by ac_rfl,
-        show towerMul 7 (towerMul 7 tau tau) claim2 = towerMul 7 tau (towerMul 7 tau claim2) by ac_rfl]
-    ac_rfl
+          towerMul 7 tau (towerMul 7 tau (towerMul 7 xfq yfp)) by tower_ac,
+        show towerMul 7 (towerMul 7 tau tau) claim1 = towerMul 7 tau (towerMul 7 tau claim1) by tower_ac,
+        show towerMul 7 (towerMul 7 tau tau) claim2 = towerMul 7 tau (towerMul 7 tau claim2) by tower_ac]
+    tower_ac
   rw [hDec, hXor, hDiff]
 
 theorem finalMaskedCrossCheck_complete (m : FinalMasks) (sh : FinalCrossShares)

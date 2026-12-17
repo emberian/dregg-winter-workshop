@@ -42,6 +42,18 @@ instance instCommTowerAdd7 : Std.Commutative (towerAdd 7) := ⟨towerAdd_comm 7�
 instance instAssocTowerMul7 : Std.Associative (towerMul 7) := ⟨towerMul_assoc 7⟩
 instance instCommTowerMul7 : Std.Commutative (towerMul 7) := ⟨towerMul_comm 7⟩
 
+theorem towerMul_left_comm7 (a b c : Tower128) :
+    towerMul 7 a (towerMul 7 b c) = towerMul 7 b (towerMul 7 a c) :=
+  towerMul_left_comm_of_assoc 7 (towerMul_assoc 7) a b c
+
+/-- AC normalization of `towerAdd 7` / `towerMul 7` expressions by rewriting with associativity,
+    commutativity and left-commutativity. `tower_ac`'s reflection proof makes the kernel unfold
+    `towerMul 7` symbolically when it matches the AC context against the goal (tens of seconds
+    per use); these rewrites leave proof terms the kernel checks syntactically. -/
+macro "tower_ac" : tactic =>
+  `(tactic| simp only [towerAdd_assoc, towerAdd_comm, towerAdd_left_comm, towerMul_assoc,
+    towerMul_comm, towerMul_left_comm7])
+
 /-! ## 1. `Tower128` Powers, Quadratic Non-Vanishing & `PassWeights` Half-Plane Batching -/
 
 @[expose] def TENSOR_BITS : Nat := 7
@@ -391,7 +403,7 @@ theorem ternaryEval_step_eq_evalCoeffs {b : Nat} (g : Tower128) (rest : Challeng
   rw [evalCoeffs3_eq]
   simp only [ternaryEval, ternaryBasis0, ternaryBasis1, ternaryBasisSlope, towerFrobeniusPoly,
     towerAdd_mul_distrib, towerMul_add_distrib, towerOne_mul]
-  ac_rfl
+  tower_ac
 
 theorem ternaryEval_diffTab {b : Nat} (gs : ChallengeTuple b) (x y : TernaryTab b) :
     ternaryEval gs (diffTab x y) = towerAdd 7 (ternaryEval gs x) (ternaryEval gs y) := by
@@ -406,7 +418,7 @@ theorem ternaryEval_diffTab {b : Nat} (gs : ChallengeTuple b) (x y : TernaryTab 
     cases x with | branch x0 x1 x2 =>
     cases y with | branch y0 y1 y2 =>
     simp only [diffTab, ternaryEval, ih rest, towerMul_add_distrib]
-    ac_rfl
+    tower_ac
 
 def weightedBoolSum : {b : Nat} → BoolWeights b → TernaryTab b → Tower128
   | 0, .leaf w, .leaf s => towerMul 7 w s
@@ -562,7 +574,7 @@ theorem weightedBoolSum_unit_honestRoundTab (m b : Nat) :
       vecCross (.branch xp0 xp1) (.branch yq0 yq1) (.branch xq0 xq1) (.branch yp0 yp1)
     rw [ih xp0 yq0 xq0 yp0, ih xp1 yq1 xq1 yp1]
     simp only [vecCross, vecDot]
-    ac_rfl
+    tower_ac
 
 theorem vecAdd_zero (n : Nat) : vecAdd (vecZero n) (vecZero n) = vecZero n := by
   induction n with
@@ -596,7 +608,7 @@ theorem vecAdd_swap {n : Nat} (a b c d : Vec128 n) :
     cases d with | leaf dv =>
     dsimp only [vecAdd]
     congr 1
-    ac_rfl
+    tower_ac
   | succ n ih =>
     cases a with | branch a0 a1 =>
     cases b with | branch b0 b1 =>
@@ -618,7 +630,7 @@ theorem vecDot_add_left {n : Nat} (x1 x2 y : Vec128 n) :
     cases y with | branch y0 y1 =>
     simp only [vecAdd, vecDot]
     rw [ih x10 x20 y0, ih x11 x21 y1]
-    ac_rfl
+    tower_ac
 
 theorem vecDot_add_right {n : Nat} (x y1 y2 : Vec128 n) :
     vecDot x (vecAdd y1 y2) = towerAdd 7 (vecDot x y1) (vecDot x y2) := by
@@ -634,7 +646,7 @@ theorem vecDot_add_right {n : Nat} (x y1 y2 : Vec128 n) :
     cases y2 with | branch y20 y21 =>
     simp only [vecAdd, vecDot]
     rw [ih x0 y10 y20, ih x1 y11 y21]
-    ac_rfl
+    tower_ac
 
 theorem vecDot_scale_left {n : Nat} (c : Tower128) (x y : Vec128 n) :
     vecDot (btreeScale c x) y = towerMul 7 c (vecDot x y) := by
@@ -656,7 +668,7 @@ theorem vecDot_scale_right {n : Nat} (c : Tower128) (x y : Vec128 n) :
     cases x with | leaf a =>
     cases y with | leaf b =>
     dsimp only [btreeScale, vecDot]
-    ac_rfl
+    tower_ac
   | succ n ih =>
     cases x with | branch x0 x1 =>
     cases y with | branch y0 y1 =>
@@ -694,7 +706,7 @@ theorem frobenius_quadratic_interp_eq (g p0 p1 mid : Tower128) :
           (towerAdd 7 (towerMul 7 g p1) (towerMul 7 g p1))))
         (towerAdd 7 (towerMul 7 g mid) (towerAdd 7
           (towerAdd 7 (towerMul 7 (towerMul 7 g g) p0) (towerMul 7 (towerMul 7 g g) mid))
-          (towerMul 7 (towerMul 7 g g) p1))) := by ac_rfl
+          (towerMul 7 (towerMul 7 g g) p1))) := by tower_ac
   have hR : towerAdd 7 (towerAdd 7
         (towerAdd 7 (towerAdd 7 p0 (towerMul 7 g p0)) (towerAdd 7 (towerMul 7 g p0) (towerMul 7 g (towerMul 7 g p0))))
         (towerAdd 7 (towerMul 7 g mid) (towerMul 7 g (towerMul 7 g mid))))
@@ -702,7 +714,7 @@ theorem frobenius_quadratic_interp_eq (g p0 p1 mid : Tower128) :
       towerAdd 7 (towerAdd 7 p0 (towerAdd 7 (towerMul 7 g p0) (towerMul 7 g p0)))
         (towerAdd 7 (towerMul 7 g mid) (towerAdd 7
           (towerAdd 7 (towerMul 7 g (towerMul 7 g p0)) (towerMul 7 g (towerMul 7 g mid)))
-          (towerMul 7 g (towerMul 7 g p1)))) := by ac_rfl
+          (towerMul 7 g (towerMul 7 g p1)))) := by tower_ac
   rw [hL, hR, towerAdd_self_zero, towerAdd_self_zero, towerAdd_zero, towerAdd_zero]
   simp only [towerMul_assoc]
 
@@ -767,11 +779,11 @@ theorem ternaryEval_honestRoundTab_eq (m b : Nat) :
                       (towerAdd 7 (vecDot Xq0 Yp1) (vecDot Xq1 Yp1))) =
         towerAdd 7 (towerAdd 7 p0 mid) p1 := by
       dsimp only [p0, p1, mid]
-      ac_rfl
+      tower_ac
     rw [hSlopeArg, frobenius_quadratic_interp_eq g p0 p1 mid]
     dsimp only [p0, p1, mid]
     simp only [towerMul_add_distrib]
-    ac_rfl
+    tower_ac
 
 /-- **Honest Completeness of `nextClaim` (`nextClaim_honest_complete`)**. -/
 theorem nextClaim_honest_complete (m b : Nat)
