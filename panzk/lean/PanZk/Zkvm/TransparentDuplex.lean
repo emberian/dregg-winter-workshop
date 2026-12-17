@@ -757,7 +757,7 @@ theorem schedule_split (p : List (BitVec 64) → List (BitVec 64)) (es₁ es₂ 
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.TransparentRun (VOp VSt Streams vstep run accepts extAt readsBelow wellFormed laneStreams heapStream)
-open PanZk.Zkvm.TransparentEmit (Step book)
+open PanZk.Zkvm.TransparentEmit (Step book bookChecked)
 
 theorem vstep_congr (S S' : Streams) (s n : Nat) (hS : ∀ i w, (i ≠ s ∨ w < n) → S i w = S' i w) (st : VSt)
     (op : VOp) (h : op.readsBelow s n = true) : vstep S st op = vstep S' st op := by
@@ -799,25 +799,9 @@ theorem accepts_congr (prog : List VOp) (S S' : Streams) (s n : Nat) (hb : reads
   unfold accepts run
   rw [key prog _ hb]
 
-/-- **What an accepted run of the transparent child book establishes over the
-real sponge.** In `driver_sound`'s setting, with the book's sponge relation
-the one `SemVmLinkChecks.trace_sound_real` gives (`realSponge rounds dom`) and
-`A` the absorbed stream at the descriptor's first pointer: the drawn stream
-holds `squeezed (perm rounds) calls A` on every word the call table draws, and
-every step's program accepts on the lane streams with stream 1 replaced by
-`squeezed (perm rounds) calls A`, the drawn words of the duplex run of `calls`
-on `A` under `Keccak-p[1600, rounds]`.
-
-Who discharges each hypothesis: `hwf` and `hdraw` are checked by the emitter
-for every step of the book it writes (`TransparentEmit.emit` refuses a program
-naming a stream the region does not have, or reading stream 1 at or past
-`drawnWords calls`, which is `17 * drawn calls`); `hne` and `hlen16` are
-checked by `emit` on the call table; `hn` and `hsteps` bound the lengths of
-the call table and the step list; `hder` is `SemVmLinkChecks.trace_sound_real`
-for the entry record (its sponge relation is `realSponge rounds dom`), and
-`hreg`, `hsel`, `hstatus` are the entry record's region, selector and status,
-fixed by the fold driver that calls it. -/
-theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool))
+/-- **The lemma `driver_sound_real` follows from**, with `bookChecked`'s facts
+as separate hypotheses (see `bookChecked_facts`). -/
+theorem driver_sound_real_of (steps : List Step) (calls : List (Nat × Bool))
     (hwf : ∀ s ∈ steps, wellFormed 1 s.prog = true)
     (hdraw : ∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true)
     (hne : calls ≠ []) (hlen16 : ∀ c ∈ calls, c.1 ≤ 16)
@@ -840,7 +824,44 @@ theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool))
     exact hQ w (h.resolve_left (fun h => h rfl))
   · rw [ite_eq_right hi]
 
+/-- The facts `bookChecked` decides. -/
+theorem bookChecked_facts (steps : List Step) (calls : List (Nat × Bool)) (h : bookChecked steps calls = true) :
+    (∀ s ∈ steps, wellFormed 1 s.prog = true) ∧ (∀ s ∈ steps, readsBelow 1 (17 * drawn calls) s.prog = true) ∧
+      calls ≠ [] ∧ (∀ c ∈ calls, c.1 ≤ 16) ∧ calls.length < 2 ^ 64 ∧ steps.length + 1 < 2 ^ 64 := by
+  simp only [bookChecked, Bool.and_eq_true, List.all_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+    decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨hs, hne⟩, h16⟩, hn⟩, hst⟩ := h
+  exact ⟨fun s m => (hs s m).1, fun s m => (hs s m).2, hne, h16, hn, hst⟩
+
+/-- **What an accepted run of the transparent child book establishes over the
+real sponge.** For a book the emitter writes (`bookChecked steps calls`), with
+the book's sponge relation the one `SemVmLinkChecks.trace_sound_real` gives
+(`realSponge rounds dom`) and `A` the absorbed stream at the descriptor's
+first pointer: the drawn stream holds `squeezed (perm rounds) calls A` on
+every word the call table draws, and every step's program accepts on the lane
+streams with stream 1 replaced by `squeezed (perm rounds) calls A`, the drawn
+words of the duplex run of `calls` on `A` under `Keccak-p[1600, rounds]`.
+
+Who discharges each hypothesis: `hchk` is decided by `TransparentEmit.emit`,
+which writes no book without it; `hder` is `SemVmLinkChecks.trace_sound_real`
+for the entry record (its sponge relation is `realSponge rounds dom`), and
+`hreg`, `hsel`, `hstatus` are the entry record's region, selector and status,
+fixed by the fold driver that calls it (`child_steps_of_trace` composes the
+two). -/
+theorem driver_sound_real (steps : List Step) (calls : List (Nat × Bool)) (hchk : bookChecked steps calls = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (rounds : Nat) (dom : UInt8) (r : SRec)
+    (hder : BookSem (book steps calls) heap (realSponge rounds dom) r) (hreg : r.region = 0#64)
+    (hsel : r.arg1 = 0#64) (hstatus : r.status = 0#64) :
+    (∀ n < 17 * drawn calls,
+      heapStream heap (heap r.arg0).2 n = squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) n) ∧
+    ∀ s ∈ steps, accepts s.prog (fun i w =>
+      if i = 1 then squeezed (perm rounds) calls (heapStream heap (heap r.arg0).1) w
+      else laneStreams heap (heap r.arg0).1 (heap r.arg0).2 [(heap (r.arg0 + 1#64)).1] i w) := by
+  obtain ⟨hwf, hdraw, hne, hlen16, hn, hsteps⟩ := bookChecked_facts steps calls hchk
+  exact driver_sound_real_of steps calls hwf hdraw hne hlen16 hn hsteps heap rounds dom r hder hreg hsel hstatus
+
 #assert_std_axioms permStep_real replays_real squeezed_append squeezed_last cursorRun_append duplexRun_append
-  tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real
+  tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real_of bookChecked_facts
+  driver_sound_real
 
 end PanZk.Zkvm.TransparentDuplex

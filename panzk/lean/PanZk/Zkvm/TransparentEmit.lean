@@ -32,9 +32,9 @@ for it, and the emitter refuses to write a book unless the position the Lean
 program ends at is the position the native verifier starts the next run at, and the duplex calls the
 Lean program makes are the calls the native verifier made over that span.
 The schedule is thus checked against Rust once, when the book is emitted,
-and the regions then read every word at a fixed offset. It also refuses a
-step that reads a drawn word past the ones the call table draws
-(`readsBelow`), which `TransparentDuplex.driver_sound_real` takes as given. -/
+and the regions then read every word at a fixed offset. It writes a book
+only when `bookChecked` holds of it, the one hypothesis
+`TransparentDuplex.driver_sound_real` takes about the book. -/
 
 namespace PanZk.Zkvm.TransparentEmit
 
@@ -160,6 +160,17 @@ def book (steps : List Step) (calls : List (Nat × Bool)) : SemBook :=
     srcs := driverSrc (stepPairs steps) (1 + steps.length) calls :: stepSrcs steps ++
       [TransparentReplay.replaySrc (1 + steps.length) calls] }
 
+/-- **What the emitter checks of a book before writing it**, and what
+`TransparentDuplex.driver_sound_real` takes as given: every step's program
+names only the lane's streams (`wellFormed 1`) and reads stream 1 only below
+the `drawnWords calls` words the call table draws (`readsBelow`); the table
+is not empty and every block has at most 16 words; and the table and the
+step list are shorter than `2 ^ 64`. -/
+def bookChecked (steps : List Step) (calls : List (Nat × Bool)) : Bool :=
+  steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
+    !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
+    decide (steps.length + 1 < 2 ^ 64)
+
 def emit (dir : String) : IO Unit := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
     match r with
@@ -177,8 +188,6 @@ def emit (dir : String) : IO Unit := do
     match r.mapM parseNat with
     | some [len, sq] => pure (len, sq == 1)
     | _ => throw (IO.userError s!"calls.txt: bad line {r}")
-  if calls.isEmpty then throw (IO.userError "calls.txt: no calls")
-  unless calls.all (·.1 ≤ 16) do throw (IO.userError "calls.txt: a block is longer than 16 words")
   let some first := cursors.head? | throw (IO.userError "cursors.txt is empty")
   let (_, st) := build {} (headerProg header)
   unless st.cur == first.cur do
@@ -213,12 +222,12 @@ def emit (dir : String) : IO Unit := do
       throw (IO.userError s!"{idx} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
     unless st.epos == next.epos do
       throw (IO.userError s!"{idx} ({fam}) leaves the exports stream at word {st.epos}, the next step's part starts at {next.epos}")
-    unless wellFormed 1 st.prog do
-      throw (IO.userError s!"{idx} ({fam}) names a stream the region does not have")
     steps := steps ++ [⟨selector, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
-  for s in steps do
-    unless readsBelow 1 (drawnWords calls) s.prog do
-      throw (IO.userError s!"step {s.name} reads stream 1 at or past word {drawnWords calls}, which no call of the table draws")
+  unless bookChecked steps calls do
+    let bad := steps.filter fun s => !(wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog)
+    throw (IO.userError (s!"the book fails bookChecked: steps {bad.map (·.name)} name a stream the region " ++
+      s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
+      s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}"))
   let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0
