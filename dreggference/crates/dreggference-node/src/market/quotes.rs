@@ -73,10 +73,15 @@ pub(super) fn discover(
 ) -> Result<Vec<(PathBuf, Plan, SignedOffer)>> {
     let pinned = operator_pin()?;
     let mut ranked = directory::ranked_for(net(), directory, tender, policy, pinned)?;
-    ranked.retain(|(_, plan, _)| {
-        let lease = plan.leases[0];
-        escrow::worker_descriptor(lease.payee).is_ok()
-    });
+    // The local ledger provisions the worker's wallet descriptor with the
+    // order, so it can only pay a payee it knows. On a Pool5 network the
+    // operator collects with its own wallet and the buyer needs none.
+    if super::pool5::deployment().is_none() {
+        ranked.retain(|(_, plan, _)| {
+            let lease = plan.leases[0];
+            escrow::worker_descriptor(lease.payee).is_ok()
+        });
+    }
     if ranked.is_empty() {
         return Err("no eligible bid matches the selected operator and payout".into());
     }
