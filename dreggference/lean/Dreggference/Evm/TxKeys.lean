@@ -38,12 +38,13 @@ def dirsOf (env : Env) : Tree → List Bool
 /-- A 256-bit word as four little-endian 64-bit limbs. -/
 def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
 
-/-- The public words of the path circuit of `P` for the run in `env`: the atoms, the storage keys
-read at entry, the words there, and the outputs, each read in `env`. -/
+/-- The public words of the path circuit of `P` for the run in `env`: the atoms, the record keys,
+the words there at entry, the outputs and the record writes, each read in `env`. -/
 def pubWords (P : PathSpec) (env : Env) : List Nat :=
   let ev := fun e : Expr => (e.eval env).toNat
   let keys := P.plan.loads.map ev
-  P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev
+  P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev ++
+    P.fins.map ev
 
 /-- The environment `keyStmt` reads a frame's path tree in, for a running frame `cr`: `Env.withDefs`
 of the frame's context, entry storage, observations and return data, each definition's value
