@@ -105,6 +105,15 @@ theorem worst (roster : List I) (all : ∀ i, i ∈ roster) (defaultType : T) :
   exact descend _ m.cap (Nat.le_refl _) (fun _ => Nat.le_refl _)
     (fun _ _ => defaultType) (fun _ _ _ h => h.1.1)
 
+/-- For one fixed profile there is a greatest permitted plan. This is `worst`
+with a one-element type set whose only profile is `p`. -/
+theorem greatest_allowed (roster : List I) (all : ∀ i, i ∈ roster) (p : Profile I T) :
+    ∃ x, Allowed m r p x ∧ ∀ y, Allowed m r p y → Below y x := by
+  let single : Rules I Unit :=
+    ⟨fun i k _ x => r.accepts i k (p i k) x, fun i k _ x y le h => r.up i k (p i k) x y le h⟩
+  obtain ⟨x, _, good, top⟩ := worst m single roster all ()
+  exact ⟨x, good (fun _ _ => ()), fun y ok => top y ok⟩
+
 /-- A uniform executable plan for an upward-closed objective. -/
 theorem uniform (roster : List I) (all : ∀ i, i ∈ roster) (defaultType : T)
     (G : Plan I → Prop) (up : ∀ x y, Below x y → G x → G y) :
