@@ -165,16 +165,8 @@ pub fn main() {
         let attempts = starts(&pt, header);
         // Every byte outside the PCS suffix must have a fixed length
         // across both invocations of this registered shape.
-        let predicted = plan
-            .params
-            .proof_bytes(
-                1,
-                &OpenedCounts::of_queries(&plan.params, &queries),
-                op.pcs.pow_nonce != 0,
-            )
-            .total();
-        assert_eq!(predicted, op.pcs.to_bytes().len() as f64);
-        let overhead = bytes.len() - predicted as usize;
+        // The opening's bytes as a function of the plan are Lean's (`Dsig.Cost.Opening.exactBytes`).
+        let overhead = bytes.len() - op.pcs.to_bytes().len();
         if let Some(prev) = fixed.replace(overhead) {
             assert_eq!(prev, overhead);
         }
