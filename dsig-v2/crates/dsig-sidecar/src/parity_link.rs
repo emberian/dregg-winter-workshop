@@ -11,34 +11,28 @@
 //! ([`challenges`]), and `MAC_r = Σ_j a_j X_j` with `a_j = β_0 Π_{t < k} (bit t of j ? β_{t+1} : 1)`.
 //! Two strings that differ give equal MACs for at most `(k + 1) / 2^128` of the challenges per
 //! repetition (`ParityLink.mac_count`, `mac_reps_count`); [`reps`] is 1 at `Everyday80` and 3 at
-//! `Standard128`. There is no mask: the MACs and one combination of the parities below are
-//! revealed, so the link does not hide the linked bits.
+//! `Standard128`.
 //!
-//! **The parity.** Bit `c` of `MAC_r` is the parity of the integer
-//! `S_c = Σ_p x_p Ã(p)[c]`, where `Ã(p) = M_{β_0} M_{β_k}^{j_{k-1}} ⋯ M_{β_1}^{j_0} e_ℓ` is the
-//! product of the 0/1 multiplication matrices taken over the integers (`lift_mod_two`), and
-//! `S_c ≤ 2^7 · 129^k` (`lift_sum_le`). After the MACs the prover commits a second vector
-//! (`V_aux`) holding the bits of `q_c = (S_c - μ_c) / 2`, [`q_bits`] bits each; then for `γ`
-//! drawn after it, `Σ_c γ_c (S_c - 2 q_c - μ_c) = 0` is one linear claim split across the two
-//! vectors: `u = ⟨W, V_D⟩` with `W` the [`ChainTerm`] of the `γ`-combined lift, whose fold the
-//! verifier computes per digit (`O(log n)` 128-entry vectors), and `⟨A, V_aux⟩ = u - Σ γ μ`. A
-//! zero check makes every committed `q` bit a bit, so `2 q_c + μ_c < p` and `S_c < p`, and the
-//! equation modulo `p` is the equation over the integers (`parity_of_eq`): `μ_c` is the parity of
-//! `S_c`, the MAC bit of the committed string (`parity_mac`).
+//! **The parity.** Bit `c` of `MAC_r` is the parity of the integer `S_c = Σ_p x_p Ã(p)[c]`, where
+//! `Ã(p) = M_{β_0} M_{β_k}^{j_{k-1}} ⋯ M_{β_1}^{j_0} e_ℓ` is the product of the 0/1 multiplication
+//! matrices taken over the integers (`lift_mod_two`, `parity_mac`), and `S_c ≤ 2^7 · 129^k`
+//! (`lift_sum_le`, [`sum_bound`]). The prover reveals every `S_c` ([`ParityLinkProof`]); the
+//! verifier checks each against the bound and takes the MAC bits as their parities. For `γ`
+//! drawn after them, `Σ_c γ_c S_c = ⟨W, V_D⟩` is one more linear claim in `V_D`'s opening, with
+//! `W` the [`ChainTerm`] of the `γ`-combined lift, whose fold the verifier computes per digit
+//! (`O(log n)` vectors of 128 entries). Unless the challenges fall in a set of `128 R / |S|`
+//! (`lin_count`), every `S_c` equals the committed string's sum modulo `p`, and both are below
+//! `p`, so over the integers (`parity_of_eq`, `link_bits`). The link reveals the sums, so it does
+//! not hide the linked bits; there is no mask.
 
 use dsig_field::Transcript;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
-use dsig_field::rng::XofRng;
 
-use crate::basefold::{self, BatchRate, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile, CircleProverState};
-use crate::domain::{eq_eval, eq_table};
+use crate::basefold::CircleP256Profile;
 use crate::field::{PrimeField, Scalar};
 use crate::linear_form::{ChainBlock, ChainTerm, Digit, LiftOp, LinearForm, gf128_mul_z};
-use crate::mac_link::{
-    DegMask, MacLinkError, MacLinkProof, ProductLayerProof, SparseLinearEq, SparseWeights, add_rand_weights_sparse,
-    batch_sparse_linear_eqs, gf128_mul, prove_prod_sumcheck_signs, verify_prod_sumcheck,
-};
-use crate::sidecar::{InputLayout, SidecarError};
+use crate::mac_link::{MacLinkError, gf128_mul};
+use crate::sidecar::InputLayout;
 
 /// MAC repetitions at `profile`.
 pub const fn reps(profile: CircleP256Profile) -> usize {
@@ -48,12 +42,11 @@ pub const fn reps(profile: CircleP256Profile) -> usize {
     }
 }
 
-/// The bit length of `2^6 · 129^k` (`ParityLink.Qw`): every `S_c ≤ 2^7 · 129^k`
-/// (`lift_sum_le`), so each `q_c ≤ S_c / 2` is below `2^q_bits(k)`.
-pub fn q_bits(k: usize) -> usize {
+/// `2^7 · 129^k`, the bound on every sum `S_c` (`ParityLink.lift_sum_le`); below `2^105` for
+/// `k ≤ 14`, so far below the sidecar's primes (`ParityLink.widths_fit`).
+pub fn sum_bound(k: usize) -> u128 {
     assert!(k <= 14, "at most 2^21 positions");
-    let b = (0..k).fold(1u128 << 6, |b, _| b * 129);
-    (128 - b.leading_zeros()) as usize
+    (0..k).fold(1u128 << 7, |b, _| b * 129)
 }
 
 /// The link's shape for `n` copies of a circuit.
@@ -65,7 +58,6 @@ pub struct ParityShape {
     pub n: usize,
     pub link_start: usize,
     pub link_end: usize,
-    pub qw: usize,
 }
 
 impl ParityShape {
@@ -74,22 +66,11 @@ impl ParityShape {
         if !(7..=21).contains(&d) || link_count == 0 || link_start + link_count > 1usize << log_block || n > 1usize << log_copies {
             return None;
         }
-        let k = d - 7;
-        Some(Self { reps: reps(profile), k, log_block, n, link_start, link_end: link_start + link_count, qw: q_bits(k) })
+        Some(Self { reps: reps(profile), k: d - 7, log_block, n, link_start, link_end: link_start + link_count })
     }
 
     pub fn mac_bits(&self) -> usize {
         128 * self.reps
-    }
-
-    /// Committed `q` bits: `q_m`'s bit `b` at `m · qw + b`.
-    pub fn aux_len(&self) -> usize {
-        self.mac_bits() * self.qw
-    }
-
-    /// Variables of the zero check over the `q` bits.
-    pub fn bits_vars(&self) -> usize {
-        self.aux_len().next_power_of_two().trailing_zeros() as usize
     }
 
     /// The string's `2^k` blocks; `bit(c, s)` is copy `c`'s slot `s`.
@@ -104,27 +85,6 @@ impl ParityShape {
             }
         }
         out
-    }
-
-    /// Mask scalars of the zero check, in base slots.
-    fn mask_slots<S: Scalar>(&self) -> usize {
-        (DegMask::<S>::scalar_count(self.bits_vars(), 3, 5) + 2) * S::BASE_SLOTS
-    }
-
-    /// The opening of `V_aux` at `profile` and `rate`: the smallest size that holds the pads, the
-    /// `q` bits and the zero check's masks.
-    pub fn aux_params<S: Scalar>(&self, profile: CircleP256Profile, rate: BatchRate) -> Result<CircleBaseFoldParams, SidecarError> {
-        for log_deg in 12..=26 {
-            let params = CircleBaseFoldParams::batch_at(profile, log_deg, rate);
-            if params.pad_slots() + self.aux_len() + self.mask_slots::<S>() <= 1usize << log_deg {
-                params.validate()?;
-                if <S::Base as PrimeField>::fold_depth(params.log_domain()) < log_deg {
-                    return Err(SidecarError::Layout);
-                }
-                return Ok(params);
-            }
-        }
-        Err(SidecarError::Layout)
     }
 }
 
@@ -306,237 +266,74 @@ pub fn chain_term<S: Scalar>(shape: &ParityShape, layout: &InputLayout, betas: &
     ChainTerm { row, blocks }
 }
 
-/// The zero check's masks, in `V_aux` above the `q` bits.
-pub struct ParityMasks<S: Scalar> {
-    m: DegMask<S>,
-    r: [S; 2],
-    m_slot: usize,
-    r_slot: usize,
-}
-
-/// Phase 2 of the prover: `V_aux` committed.
-pub struct ParityCommitted<S: Scalar> {
-    pub params: CircleBaseFoldParams,
-    pub commitment: CircleCommitment,
-    state: CircleProverState<S>,
-    v_aux: Vec<S::Base>,
-    masks: ParityMasks<S>,
-    sums: Vec<[u128; 128]>,
-}
-
-/// The parity link's part of a linked proof.
+/// The parity link's part of a linked proof: the sums `S_c`, repetition after repetition.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParityLinkProof<S: Scalar> {
-    pub aux_root: CircleCommitment,
-    /// `⟨W, V_D⟩`.
-    pub u: S,
-    pub bits: ProductLayerProof<S, 2>,
-    pub aux_opening: CircleBaseFoldProof<S>,
+pub struct ParityLinkProof {
+    pub sums: Vec<u128>,
 }
 
-impl<S: Scalar> ParityLinkProof<S> {
-    pub fn to_bytes(&self, aux: &CircleBaseFoldParams) -> Vec<u8> {
-        let mut out = self.aux_root.root.clone();
-        self.u.append_bytes(&mut out);
-        MacLinkProof::<S>::write_layer(&self.bits, &mut out);
-        out.extend_from_slice(&self.aux_opening.to_bytes(aux));
-        out
+impl ParityLinkProof {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.sums.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 
-    pub fn read_bytes(input: &[u8], shape: &ParityShape, aux: &CircleBaseFoldParams) -> Option<Self> {
-        let root = input.get(..aux.digest_bytes)?.to_vec();
-        let mut rest = &input[aux.digest_bytes..];
-        let u = S::read_bytes(&mut rest)?;
-        let bits = MacLinkProof::<S>::read_layer::<2>(&mut rest, shape.bits_vars(), 3, 5)?;
-        let aux_opening = CircleBaseFoldProof::<S>::from_bytes(rest, aux)?;
-        Some(Self { aux_root: CircleCommitment { root }, u, bits, aux_opening })
+    pub fn read_bytes(input: &[u8], shape: &ParityShape) -> Option<Self> {
+        (input.len() == 16 * shape.mac_bits())
+            .then(|| Self { sums: input.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect() })
+    }
+
+    /// The MACs the sums give: bit `c` of `MAC_r` is the parity of `S_{128 r + c}`.
+    pub fn macs(&self) -> Vec<u128> {
+        self.sums.chunks(128).map(|ch| ch.iter().enumerate().fold(0u128, |m, (c, &s)| m | ((s & 1) << c))).collect()
     }
 }
 
-fn mac_bit(macs: &[u128], m: usize) -> bool {
-    (macs[m / 128] >> (m % 128)) & 1 == 1
+/// The prover's sums for every repetition.
+pub fn prove_sums(betas: &[Vec<u128>], blocks: &[u128]) -> ParityLinkProof {
+    ParityLinkProof { sums: betas.iter().flat_map(|b| parity_sums(b, blocks)).collect() }
 }
 
-/// Phase 2: the parities of the string's MACs, their quotients' bits committed in `V_aux`.
-pub fn commit_aux<S: Scalar>(
-    shape: &ParityShape,
-    params: CircleBaseFoldParams,
-    betas: &[Vec<u128>],
-    blocks: &[u128],
-    macs: &[u128],
-    rng: &mut XofRng,
-) -> Result<ParityCommitted<S>, SidecarError> {
-    let pads = params.pad_slots();
-    let mut v_aux = vec![<S::Base as PrimeField>::ZERO; 1usize << params.log_deg];
-    for p in &mut v_aux[..pads] {
-        *p = <S::Base as PrimeField>::sample_rng(rng);
+/// The verifier's checks of the revealed sums: one per MAC bit, each at most [`sum_bound`], and
+/// their parities the MACs `macs` the other prover's verifier holds.
+pub fn check_sums(shape: &ParityShape, proof: &ParityLinkProof, macs: &[u128]) -> Result<(), MacLinkError> {
+    let bound = sum_bound(shape.k);
+    if proof.sums.len() != shape.mac_bits() || macs.len() != shape.reps {
+        return Err(MacLinkError::Shape);
     }
-    let sums: Vec<[u128; 128]> = betas.iter().map(|b| parity_sums(b, blocks)).collect();
-    for m in 0..shape.mac_bits() {
-        let s = sums[m / 128][m % 128];
-        let mu = mac_bit(macs, m) as u128;
-        if s & 1 != mu {
-            return Err(MacLinkError::MacMismatch.into());
-        }
-        let q = (s - mu) >> 1;
-        if q >> shape.qw != 0 {
-            return Err(MacLinkError::Shape.into());
-        }
-        for b in 0..shape.qw {
-            if (q >> b) & 1 == 1 {
-                v_aux[pads + m * shape.qw + b] = <S::Base as PrimeField>::ONE;
-            }
-        }
+    if proof.sums.iter().any(|&s| s > bound) || proof.macs() != macs {
+        return Err(MacLinkError::MacMismatch);
     }
-    let vars = shape.bits_vars();
-    let m_slot = pads + shape.aux_len();
-    let r_slot = m_slot + DegMask::<S>::scalar_count(vars, 3, 5) * S::BASE_SLOTS;
-    let m = DegMask::<S>::sample(vars, 3, 5, rng);
-    m.write_into(m_slot, &mut v_aux);
-    let r: [S; 2] = core::array::from_fn(|_| S::sample_rng(rng));
-    for (j, rv) in r.iter().enumerate() {
-        rv.write_base_slots(&mut v_aux[r_slot + j * S::BASE_SLOTS..r_slot + (j + 1) * S::BASE_SLOTS]);
-    }
-    let (commitment, state) = basefold::commit::<S>(&params, v_aux.clone(), rng)?;
-    Ok(ParityCommitted { params, commitment, state, v_aux, masks: ParityMasks { m, r, m_slot, r_slot }, sums })
+    Ok(())
 }
 
-/// `σ(bit)` weights of the zero check's last claims: `1 - 2 Σ_{i < N} eq(r, i) V_aux[pads + i]`.
-fn bits_child_eqs<S: Scalar>(shape: &ParityShape, pads: usize, r: &[S], children: &[S; 2], r_slot: usize, eqs: &mut Vec<SparseLinearEq<S>>) {
-    let vars = shape.bits_vars();
-    let z = r[vars - 1] * (S::ONE - r[vars - 1]);
-    let eq_r = eq_table(r);
-    for (j, coeffs) in [[z, S::ZERO], [S::ZERO, z]].iter().enumerate() {
-        let mut w = SparseWeights::with_capacity(shape.aux_len() + 4);
-        for (i, &e) in eq_r[..shape.aux_len()].iter().enumerate() {
-            w.add(pads + i, -e.double());
-        }
-        add_rand_weights_sparse(r_slot, coeffs, S::ONE, &mut w);
-        eqs.push(SparseLinearEq { weights: w, target: children[j] - S::ONE });
-    }
+/// Absorb the sums.
+pub fn absorb_sums(t: &mut Transcript, proof: &ParityLinkProof) {
+    t.absorb(b"parity sums", &proof.to_bytes());
 }
 
-/// `Σ_m γ_m 2 q_m` on `V_aux`, and `Σ_m γ_m μ_m`.
-fn quotient_eq<S: Scalar>(shape: &ParityShape, pads: usize, gamma: &[S], macs: &[u128]) -> (SparseWeights<S>, S) {
-    let mut w = SparseWeights::with_capacity(shape.aux_len());
-    let mut mu = S::ZERO;
-    for (m, &g) in gamma.iter().enumerate() {
-        let mut pw = g.double();
-        for b in 0..shape.qw {
-            w.add(pads + m * shape.qw + b, pw);
-            pw = pw.double();
-        }
-        if mac_bit(macs, m) {
-            mu += g;
-        }
-    }
-    (w, mu)
+fn from_u128<S: Scalar>(v: u128) -> S {
+    let lo = S::from_base(<S::Base as PrimeField>::from_u64(v as u64));
+    let hi = S::from_base(<S::Base as PrimeField>::from_u64((v >> 64) as u64));
+    lo + hi * S::from_base(<S::Base as PrimeField>::from_u64(1 << 32)).square()
 }
 
-/// `W` on `V_D`: the repetitions' chain terms under `γ`.
-fn vd_form<S: Scalar>(shape: &ParityShape, layout: &InputLayout, betas: &[Vec<u128>], gamma: &[S]) -> LinearForm<S> {
+/// `γ` (after the sums) and the claim `⟨W, V_D⟩ = Σ_c γ_c S_c` for `V_D`'s opening, `W` the
+/// repetitions' chain terms under `γ`.
+pub fn claim<S: Scalar>(shape: &ParityShape, layout: &InputLayout, betas: &[Vec<u128>], proof: &ParityLinkProof, t: &mut Transcript) -> (LinearForm<S>, S) {
+    let gamma: Vec<S> = (0..shape.mac_bits()).map(|_| S::sample_transcript(t)).collect();
     let mut form = LinearForm::new(layout.log_len);
     for (r, b) in betas.iter().enumerate() {
         form.add_chain(chain_term(shape, layout, b, &gamma[128 * r..128 * (r + 1)]));
     }
-    form
-}
-
-fn rho<S: Scalar>(vars: usize, t: &mut Transcript) -> Vec<S> {
-    (0..vars).map(|_| S::sample_transcript(t)).collect()
-}
-
-/// Phase 3: `γ`, `u`, the zero check and `V_aux`'s opening; returns the proof and the claim
-/// `⟨W, V_D⟩ = u` for `V_D`'s opening.
-pub fn prove<S: Scalar>(
-    shape: &ParityShape,
-    layout: &InputLayout,
-    aux: &ParityCommitted<S>,
-    betas: &[Vec<u128>],
-    macs: &[u128],
-    t: &mut Transcript,
-) -> Result<(ParityLinkProof<S>, LinearForm<S>, S), SidecarError> {
-    let pads = aux.params.pad_slots();
-    let gamma: Vec<S> = (0..shape.mac_bits()).map(|_| S::sample_transcript(t)).collect();
-    let mut u = S::ZERO;
-    for (m, &g) in gamma.iter().enumerate() {
-        let s = aux.sums[m / 128][m % 128];
-        let lo = S::from_base(<S::Base as PrimeField>::from_u64(s as u64));
-        let hi = S::from_base(<S::Base as PrimeField>::from_u64((s >> 64) as u64));
-        let two64 = S::from_base(<S::Base as PrimeField>::from_u64(1 << 32)).square();
-        u += g * (lo + hi * two64);
-    }
-    S::absorb_slice(t, b"pl/u", &[u]);
-    let (wq, mu) = quotient_eq(shape, pads, &gamma, macs);
-    let mut eqs = vec![SparseLinearEq { weights: wq, target: u - mu }];
-
-    let vars = shape.bits_vars();
-    let rho = rho::<S>(vars, t);
-    let pm = &aux.masks;
-    let s_mask = pm.m.hypercube_sum();
-    S::absorb_slice(t, b"pl/b_sm", &[s_mask]);
-    let mut w_eq = SparseWeights::with_capacity(4 * vars);
-    DegMask::<S>::add_sum_weights_sparse(vars, 3, 5, pm.m_slot, S::ONE, &mut w_eq);
-    eqs.push(SparseLinearEq { weights: w_eq, target: s_mask });
-    let mut signs = vec![0u8; 1usize << vars];
-    for (i, sg) in signs[..shape.aux_len()].iter_mut().enumerate() {
-        *sg = (aux.v_aux[pads + i] == <S::Base as PrimeField>::ONE) as u8;
-    }
-    let (rounds, r_ch, final_sc, children, w_eval) =
-        prove_prod_sumcheck_signs::<S, 2, 16>(eq_table(&rho), [&signs, &signs], pm.r, &pm.m, S::ONE + s_mask, b"pl/b_sc", t)?;
-    S::absorb_slice(t, b"pl/b_ch", &children);
-    let mut w_ev = SparseWeights::with_capacity(4 * vars);
-    DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, pm.m_slot, S::ONE, &mut w_ev);
-    eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * children[0] * children[1] });
-    bits_child_eqs(shape, pads, &r_ch, &children, pm.r_slot, &mut eqs);
-    let lin = batch_sparse_linear_eqs(1usize << aux.params.log_deg, &eqs, t);
-    let aux_opening = basefold::open(&aux.state, &lin.form.materialize(), lin.claim, t)?;
-    let proof = ParityLinkProof { aux_root: aux.commitment.clone(), u, bits: ProductLayerProof { s_mask, rounds, children }, aux_opening };
-    Ok((proof, vd_form(shape, layout, betas, &gamma), u))
-}
-
-/// The verifier's phase 3: checks the zero check and `V_aux`'s opening; returns `⟨W, V_D⟩ = u`
-/// for `V_D`'s opening.
-pub fn verify<S: Scalar>(
-    shape: &ParityShape,
-    layout: &InputLayout,
-    aux_params: &CircleBaseFoldParams,
-    betas: &[Vec<u128>],
-    macs: &[u128],
-    proof: &ParityLinkProof<S>,
-    t: &mut Transcript,
-) -> Result<(LinearForm<S>, S), SidecarError> {
-    let pads = aux_params.pad_slots();
-    let gamma: Vec<S> = (0..shape.mac_bits()).map(|_| S::sample_transcript(t)).collect();
-    S::absorb_slice(t, b"pl/u", &[proof.u]);
-    let (wq, mu) = quotient_eq(shape, pads, &gamma, macs);
-    let mut eqs = vec![SparseLinearEq { weights: wq, target: proof.u - mu }];
-
-    let vars = shape.bits_vars();
-    let rho = rho::<S>(vars, t);
-    let m_slot = pads + shape.aux_len();
-    let r_slot = m_slot + DegMask::<S>::scalar_count(vars, 3, 5) * S::BASE_SLOTS;
-    let lp = &proof.bits;
-    S::absorb_slice(t, b"pl/b_sm", &[lp.s_mask]);
-    let mut w_eq = SparseWeights::with_capacity(4 * vars);
-    DegMask::<S>::add_sum_weights_sparse(vars, 3, 5, m_slot, S::ONE, &mut w_eq);
-    eqs.push(SparseLinearEq { weights: w_eq, target: lp.s_mask });
-    let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, vars, 3, 5, S::ONE + lp.s_mask, b"pl/b_sc", t)?;
-    S::absorb_slice(t, b"pl/b_ch", &lp.children);
-    let mut w_ev = SparseWeights::with_capacity(4 * vars);
-    DegMask::<S>::add_eval_weights_sparse(&r_ch, 3, 5, m_slot, S::ONE, &mut w_ev);
-    let w_eval = eq_eval(&rho, &r_ch);
-    eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * lp.children[0] * lp.children[1] });
-    bits_child_eqs(shape, pads, &r_ch, &lp.children, r_slot, &mut eqs);
-    let lin = batch_sparse_linear_eqs(1usize << aux_params.log_deg, &eqs, t);
-    basefold::verify(aux_params, &proof.aux_root, &lin.form, lin.claim, &proof.aux_opening, t)?;
-    Ok((vd_form(shape, layout, betas, &gamma), proof.u))
+    let value = gamma.iter().zip(&proof.sums).fold(S::ZERO, |acc, (&g, &s)| acc + g * from_u128::<S>(s));
+    (form, value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::domain::fold_scalar_in_place;
+    use dsig_field::rng::XofRng;
     use crate::fields::{FpSecp256k1, FpSecp256k1Ext2};
 
     /// The MAC's bits are the parities of the lifted sums, for a sparse random string.
@@ -548,7 +345,7 @@ mod tests {
             let blocks: Vec<u128> = (0..1usize << k).map(|_| u128::from_le_bytes(core::array::from_fn(|_| rng.next_u64() as u8))).collect();
             let m = mac(betas, &blocks);
             let s = parity_sums(betas, &blocks);
-            let bound = (0..k).fold(1u128 << 7, |b, _| b * 129);
+            let bound = sum_bound(k);
             for c in 0..128 {
                 assert_eq!((s[c] & 1) == 1, (m >> c) & 1 == 1, "k {k} bit {c}");
                 assert!(s[c] <= bound);

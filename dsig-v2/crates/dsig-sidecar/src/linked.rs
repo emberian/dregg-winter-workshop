@@ -6,18 +6,18 @@
 //!   products, its masks inside `V_D`;
 //! * batch openings (`n` copies of public data, an EVM block's signatures): the parity link
 //!   ([`crate::parity_link`]), [`parity_link::reps`] MACs with tensor challenges over the string
-//!   with copy `c`'s slot `s` at position `c · 2^lb + s`, proved by one linear claim on `V_D` and a
-//!   second vector `V_aux` of quotient bits committed after the MACs. Its verifier's work is
-//!   `O(log n)` vectors of 128 entries.
+//!   with copy `c`'s slot `s` at position `c · 2^lb + s`, whose bits are the parities of revealed
+//!   integer sums proved by one more linear claim on `V_D`. Its verifier's work is `O(log n)`
+//!   vectors of 128 entries.
 //!
 //! The protocol has three phases, so the binary prover can commit between them:
 //! 1. [`Sidecar::commit_linked`] commits `V_D`: the copies' slots and, for the product link, the
 //!    384 MAC mask bits `b` the caller supplies and the link's masks;
 //! 2. [`SidecarLinkedCommitted::draw_phase2`] absorbs the other prover's root (`external`) after
 //!    this one and squeezes the 40-byte link challenge, which seeds the MAC challenges; the MACs
-//!    of the linked bits are then fixed (and absorbed); the parity link commits `V_aux`;
+//!    of the linked bits are then fixed (and absorbed, with the parity link's sums);
 //! 3. [`SidecarLinkedPhase2::finish`] proves the circuit (GKR) and the MAC relation on the
-//!    committed bits in one linear claim on `V_D` and one BaseFold opening (and `V_aux`'s).
+//!    committed bits in one linear claim on `V_D` and one BaseFold opening.
 //!
 //! [`Sidecar::verify_linked`] returns the link challenge, which the caller compares with the one
 //! the other prover's verifier derives.
@@ -34,17 +34,17 @@
 //!   roots, two different strings give equal MACs for few challenges. Product link:
 //!   `PanZk.Passkey.MacLink.mac_reps_sound` (`2^-128` per repetition); its revealed MACs being the
 //!   MACs of the committed bits (the grand products) is not stated in Lean. Parity link:
-//!   `Dsig.Sidecar.ParityLink` (`mac_reps_count`: `(k + 1) 2^-128` per repetition; the parities
-//!   and the quotient bits give the MACs of the committed bits, `parity_mac`, `parity_of_eq`);
+//!   `Dsig.Sidecar.ParityLink` (`mac_reps_count`: `(k + 1) 2^-128` per repetition; the revealed
+//!   sums' parities are the MACs of the committed bits, `parity_mac`, `parity_of_eq`, `lin_count`);
 //!   `Dsig.Sidecar.Secp256k1.linked_of_bits_eq` reads equal strings as `Linked`.
 
 use dsig_field::Transcript;
 use dsig_field::rng::XofRng;
 
-use crate::basefold::{self, CircleBaseFoldParams, CircleBaseFoldProof, CircleCommitment, CircleP256Profile, CircleProverState};
+use crate::basefold::{self, CircleBaseFoldProof, CircleCommitment, CircleP256Profile, CircleProverState};
 use crate::field::{PrimeField, Scalar};
 use crate::mac_link::{self, MAC_BITS, MacLinkError, MacLinkMaskLayout, MacLinkMasks, MacLinkProof, MacLinkWitnessSlots, REPS, SHARED_BITS};
-use crate::parity_link::{self, ParityCommitted, ParityLinkProof, ParityShape};
+use crate::parity_link::{self, ParityLinkProof, ParityShape};
 use crate::quad_gkr::{self, QuadGkrMasks, QuadGkrProof};
 use crate::sidecar::{Opening, Sidecar, SidecarError};
 use crate::template::{build_z_powers, eval_all, make_layer_views};
@@ -61,8 +61,8 @@ pub enum LinkedSlots {
     /// The product link: the 384 mask bits `b`, then its masks, below the copies' regions and
     /// above the GKR masks, for `2^g` groups of [`SHARED_BITS`] linked bits.
     Product { b_bits: usize, mac_mask_base: usize, g: usize, end: usize },
-    /// The parity link: nothing in `V_D`; `V_aux` opened with `aux`.
-    Parity { shape: ParityShape, aux: CircleBaseFoldParams },
+    /// The parity link: nothing in `V_D`.
+    Parity { shape: ParityShape },
 }
 
 impl LinkedSlots {
@@ -84,10 +84,9 @@ impl LinkedSlots {
                 let masks = MacLinkMaskLayout::compute::<S>(mac_mask_base, g);
                 Ok(Self::Product { b_bits: base, mac_mask_base, g, end: mac_mask_base + masks.total_base_slots })
             }
-            Opening::Batch(rate) => {
+            Opening::Batch(_) => {
                 let shape = ParityShape::new(profile, log_block, log_copies, n, link.0, link.1).ok_or(SidecarError::Layout)?;
-                let aux = shape.aux_params::<S>(profile, rate)?;
-                Ok(Self::Parity { shape, aux })
+                Ok(Self::Parity { shape })
             }
         }
     }
@@ -113,7 +112,7 @@ impl LinkedSlots {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkProof<S: Scalar> {
     Product(MacLinkProof<S>),
-    Parity(ParityLinkProof<S>),
+    Parity(ParityLinkProof),
 }
 
 /// A linked proof.
@@ -136,21 +135,20 @@ pub struct SidecarLinkedCommitted<'a, B: PrimeField, S: Scalar<Base = B>> {
     mac_masks: Vec<u128>,
     gkr_masks: QuadGkrMasks<S>,
     ml_masks: Option<MacLinkMasks<S>>,
-    aux_seed: [u8; 32],
     commitment: CircleCommitment,
     state: CircleProverState<S>,
 }
 
-enum Phase2Link<S: Scalar> {
+enum Phase2Link {
     Product { challenges_a: [Vec<u128>; REPS] },
-    Parity { betas: Vec<Vec<u128>>, aux: Box<ParityCommitted<S>> },
+    Parity { betas: Vec<Vec<u128>>, sums: ParityLinkProof },
 }
 
 /// Phase 2: the other prover's root absorbed, the link challenge and the MACs fixed.
 pub struct SidecarLinkedPhase2<'a, B: PrimeField, S: Scalar<Base = B>> {
     committed: SidecarLinkedCommitted<'a, B, S>,
     link_challenge: [u8; 40],
-    link: Phase2Link<S>,
+    link: Phase2Link,
     macs: Vec<u128>,
     transcript: Transcript,
 }
@@ -249,8 +247,6 @@ impl<B: PrimeField> Sidecar<B> {
             Some((base, g)) => Some(MacLinkMasks::<S>::sample_and_write(base, g, &mut v_d, rng)?),
             None => None,
         };
-        let mut aux_seed = [0u8; 32];
-        rng.fill(&mut aux_seed);
         let pub_bits = self.public_bits(copies);
         let (commitment, state) = basefold::commit::<S>(&self.params, v_d.clone(), rng)?;
         Ok(SidecarLinkedCommitted {
@@ -262,7 +258,6 @@ impl<B: PrimeField> Sidecar<B> {
             mac_masks: mac_masks.to_vec(),
             gkr_masks,
             ml_masks,
-            aux_seed,
             commitment,
             state,
         })
@@ -290,8 +285,9 @@ impl<B: PrimeField> Sidecar<B> {
             t.absorb(b"mac", &m.to_le_bytes());
         }
         let betas = match (ls, &proof.link) {
-            (LinkedSlots::Parity { shape, .. }, LinkProof::Parity(p)) => {
-                t.absorb(b"aux root", &p.aux_root.root);
+            (LinkedSlots::Parity { shape }, LinkProof::Parity(p)) => {
+                parity_link::check_sums(shape, p, macs)?;
+                parity_link::absorb_sums(&mut t, p);
                 Some(parity_link::challenges(&link_challenge, shape.reps, shape.k))
             }
             (LinkedSlots::Product { .. }, LinkProof::Product(_)) => None,
@@ -308,8 +304,8 @@ impl<B: PrimeField> Sidecar<B> {
                 let l = mac_link::verify_mac_link(&self.mac_slots()?, &mac_link::mac_challenges(&link_challenge, *g), &macs, p, &mut t)?;
                 (l.form, l.claim)
             }
-            (LinkedSlots::Parity { shape, aux }, LinkProof::Parity(p)) => {
-                parity_link::verify(shape, &self.layout, aux, betas.as_ref().expect("parity"), macs, p, &mut t)?
+            (LinkedSlots::Parity { shape }, LinkProof::Parity(p)) => {
+                parity_link::claim(shape, &self.layout, betas.as_ref().expect("parity"), p, &mut t)
             }
             _ => return Err(SidecarError::Layout),
         };
@@ -325,8 +321,7 @@ impl<B: PrimeField> Sidecar<B> {
     pub fn linked_proof_bytes<S: Scalar<Base = B>>(&self, proof: &SidecarLinkedProof<S>) -> Vec<u8> {
         let link = match (&proof.link, &self.linked) {
             (LinkProof::Product(p), _) => p.to_bytes(),
-            (LinkProof::Parity(p), Some(LinkedSlots::Parity { aux, .. })) => p.to_bytes(aux),
-            (LinkProof::Parity(_), _) => Vec::new(),
+            (LinkProof::Parity(p), _) => p.to_bytes(),
         };
         let mut out = proof.commitment.root.clone();
         for part in [proof.gkr.to_bytes(), link] {
@@ -362,7 +357,7 @@ impl<B: PrimeField> Sidecar<B> {
                 }
                 LinkProof::Product(p)
             }
-            LinkedSlots::Parity { shape, aux } => LinkProof::Parity(ParityLinkProof::read_bytes(link_sl, shape, aux)?),
+            LinkedSlots::Parity { shape } => LinkProof::Parity(ParityLinkProof::read_bytes(link_sl, shape)?),
         };
         let basefold = CircleBaseFoldProof::<S>::from_bytes(rest, &self.params)?;
         Some(SidecarLinkedProof { commitment: CircleCommitment { root }, gkr, link, basefold })
@@ -380,7 +375,7 @@ impl<'a, B: PrimeField, S: Scalar<Base = B>> SidecarLinkedCommitted<'a, B, S> {
     }
 
     /// Phase 2: absorb the other prover's root and fix the link challenge and the MACs (and, for
-    /// the parity link, commit `V_aux`).
+    /// the parity link, the sums).
     pub fn draw_phase2(self, external: &[u8]) -> Result<SidecarLinkedPhase2<'a, B, S>, SidecarError> {
         let sc = self.sidecar;
         let mut t = sc.linked_transcript(&self.pub_bits, &self.commitment.root, external);
@@ -395,17 +390,15 @@ impl<'a, B: PrimeField, S: Scalar<Base = B>> SidecarLinkedCommitted<'a, B, S> {
                 }
                 (Phase2Link::Product { challenges_a }, macs)
             }
-            LinkedSlots::Parity { shape, aux } => {
+            LinkedSlots::Parity { shape } => {
                 let betas = parity_link::challenges(&link_challenge, shape.reps, shape.k);
-                let blocks = sc.parity_blocks(shape, &self.shared);
-                let macs = parity_link::macs(&betas, &blocks);
+                let sums = parity_link::prove_sums(&betas, &sc.parity_blocks(shape, &self.shared));
+                let macs = sums.macs();
                 for m in &macs {
                     t.absorb(b"mac", &m.to_le_bytes());
                 }
-                let mut rng = XofRng::from_seed(self.aux_seed);
-                let aux = parity_link::commit_aux::<S>(shape, *aux, &betas, &blocks, &macs, &mut rng)?;
-                t.absorb(b"aux root", &aux.commitment.root);
-                (Phase2Link::Parity { betas, aux: Box::new(aux) }, macs)
+                parity_link::absorb_sums(&mut t, &sums);
+                (Phase2Link::Parity { betas, sums }, macs)
             }
         };
         Ok(SidecarLinkedPhase2 { committed: self, link_challenge, link, macs, transcript: t })
@@ -447,10 +440,10 @@ impl<B: PrimeField, S: Scalar<Base = B>> SidecarLinkedPhase2<'_, B, S> {
                 let (p, l) = mac_link::prove_mac_link(&sc.mac_slots()?, &c.v_d, &challenges_a, &macs, masks, t)?;
                 (LinkProof::Product(p), l.form, l.claim)
             }
-            Phase2Link::Parity { betas, aux } => {
-                let Some(LinkedSlots::Parity { shape, .. }) = &sc.linked else { return Err(SidecarError::Layout) };
-                let (p, form, u) = parity_link::prove(shape, &sc.layout, &aux, &betas, &macs, t)?;
-                (LinkProof::Parity(p), form, u)
+            Phase2Link::Parity { betas, sums } => {
+                let Some(LinkedSlots::Parity { shape }) = &sc.linked else { return Err(SidecarError::Layout) };
+                let (form, value) = parity_link::claim(shape, &sc.layout, &betas, &sums, t);
+                (LinkProof::Parity(sums), form, value)
             }
         };
         let gamma = S::sample_transcript(t);
