@@ -41,6 +41,10 @@ pub(super) struct PathLayout {
     pub names: &'static Names,
     /// First of this opening's 128 rows in the shared reads segment.
     pub reads: usize,
+    /// How many of the opening's trees, from stage 0, this slot
+    /// authenticates: all three, or the first alone when the later stages
+    /// belong to another slot of the same opening.
+    pub trees: usize,
 }
 
 impl PathLayout {
@@ -52,11 +56,17 @@ impl PathLayout {
             instances: INSTANCES,
             base: TREE_BASE,
         };
-        Self::build(heights, depths, DRAWS, compact, rows, 0)
+        Self::build(heights, depths, DRAWS, compact, rows, 0, 3)
     }
 
-    /// The rows of the opening in child slot `slot`.
-    pub fn for_params(p: &BinPcsParams, rows: Rows, slot: usize) -> Result<Self, String> {
+    /// The rows of the first `trees` trees of the opening in child slot
+    /// `slot`.
+    pub fn for_params(
+        p: &BinPcsParams,
+        rows: Rows,
+        slot: usize,
+        trees: usize,
+    ) -> Result<Self, String> {
         let depths: [usize; 3] = p
             .fold_schedule
             .as_slice()
@@ -66,10 +76,10 @@ impl PathLayout {
             .stage_leaf_bits()
             .try_into()
             .map_err(|_| "expected three PCS heights")?;
-        if slot >= SLOTS.len() {
+        if slot >= SLOTS.len() || !(1..=3).contains(&trees) {
             return Err("no such child slot".into());
         }
-        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows, slot))
+        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows, slot, trees))
     }
 
     /// Keccak rows of one opening under `p`: the leaf blocks and the
@@ -79,11 +89,13 @@ impl PathLayout {
             instances: 0,
             base: 0,
         };
-        Ok(Self::for_params(p, rows, 0)?.extent())
+        Ok(Self::for_params(p, rows, 0, 3)?.extent())
     }
 
+    // The leaf blocks and path nodes of the trees this slot authenticates.
     fn extent(self) -> usize {
-        self.draws * (self.last[2] + 1 + self.heights.into_iter().sum::<usize>())
+        let heights: usize = self.heights[..self.trees].iter().sum();
+        self.draws * (self.last[self.trees - 1] + 1 + heights)
     }
 
     fn build(
@@ -93,6 +105,7 @@ impl PathLayout {
         compact: bool,
         rows: Rows,
         slot: usize,
+        trees: usize,
     ) -> Self {
         let widths = [1 << depths[0], 5 << depths[1], 5 << depths[2]];
         let mut blocks = 0;
@@ -112,8 +125,11 @@ impl PathLayout {
             limit: rows.base,
             names: &SLOTS[slot],
             reads: 128 * slot,
+            trees: 3,
         };
+        // Every slot's rows start a whole opening apart.
         shape.base += slot * shape.extent();
+        shape.trees = trees;
         shape
     }
 
@@ -135,7 +151,7 @@ pub(super) fn wire(
     slot: usize,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot)?;
+    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot, 3)?;
     let heights = shape.heights;
     if !shape.compact {
         return Err("expected a compact opening".into());
@@ -277,7 +293,7 @@ pub(super) fn wire(
     leaves::build(layout, words, spec, shape)?;
     branch::build(layout, words, spec, &paths, shape)?;
     twiddle::build_for(layout, words, spec, shape)?;
-    fold_arith::build_for(layout, words, spec, &t.folds, shape)?;
+    fold_arith::build_for(layout, words, spec, &t.folds, id(shape.names.twiddles), shape)?;
     selector::build_for(layout, words, spec, shape)
 }
 

@@ -28,10 +28,11 @@ pub(super) fn build(
     paths: &[Vec<Vec<BinDigest>>],
     shape: PathLayout,
 ) -> Result<(), String> {
-    let count = shape.heights.into_iter().sum::<usize>() * shape.draws;
+    let trees = shape.trees;
+    let count = shape.heights[..trees].iter().sum::<usize>() * shape.draws;
     let tree_base = shape.base;
     let instances = shape.instances;
-    let first = tree_base + (shape.last[2] + 1) * shape.draws;
+    let first = tree_base + (shape.last[trees - 1] + 1) * shape.draws;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let route = layout.id(shape.names.route).ok_or("missing route segment")?;
     let branches = layout.id(shape.names.branches).ok_or("missing branches segment")?;
@@ -46,7 +47,7 @@ pub(super) fn build(
     {
         return Err("incompatible ThreeStage path layout".into());
     }
-    if paths.len() != shape.heights.len()
+    if paths.len() != trees
         || paths.iter().zip(shape.heights).any(|(draws, h)| {
             draws.len() != shape.draws || draws.iter().any(|path| path.len() != h)
         })
@@ -75,9 +76,9 @@ pub(super) fn build(
         word_pairs: vec![(0, 14)],
     });
     let mut start = first;
-    // Place tree 2 first so its last leaf and all its paths have the
-    // same draw stride. This keeps the entire mux region under 32 rows.
-    for stage in (0..shape.heights.len()).rev() {
+    // Place the last tree first so its last leaf and all its paths have
+    // the same draw stride. This keeps the entire mux region under 32 rows.
+    for stage in (0..trees).rev() {
         let height = shape.heights[stage];
         let leaf = tree_base + shape.last[stage] * shape.draws;
         let base = ADDR + start - first;

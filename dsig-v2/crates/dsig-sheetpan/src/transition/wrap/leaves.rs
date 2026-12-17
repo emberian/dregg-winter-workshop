@@ -42,7 +42,7 @@ pub(super) fn build(
         || k.len() != 2 * instances * 32
         || f.len() != 128 << STRIDE
         || r.len() != 128 * 32
-        || (shape.last[2] + 1) * shape.draws > instances.saturating_sub(shape.base)
+        || (shape.last[shape.trees - 1] + 1) * shape.draws > instances.saturating_sub(shape.base)
     {
         return Err("incompatible ThreeStage leaf layout".into());
     }
@@ -63,7 +63,7 @@ pub(super) fn build(
         words[row + ZERO] = 0;
     }
     let mut first = shape.base;
-    for (stage, width) in shape.widths.into_iter().enumerate() {
+    for (stage, width) in shape.widths.into_iter().enumerate().take(shape.trees) {
         let blocks = width.div_ceil(RATE);
         let last = first + (blocks - 1) * shape.draws;
         let suffix = width % RATE;

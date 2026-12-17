@@ -5,7 +5,7 @@
 use crate::structured::{LinkRangeRule, StructWordLin as Lin, StructWordRegion};
 use crate::transcript_tape::{SqueezeDstSpan, TranscriptRecorder};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinExt, BinPcsParams};
+use dsig_binfield::{BinExt, BinPcsParams, BinPcsProof};
 use dsig_slab::{Layout, SegId, SlabOpening};
 
 pub const INSTANCES: usize = 2048;
@@ -110,51 +110,31 @@ fn compact(params: &BinPcsParams) -> Result<bool, String> {
     }
 }
 
-/// Record the stream of one opening on `rec`, which stands at the end of
-/// the prefix verifier of the same child. Returns the ports and the
-/// number of permutation calls before the stream. The data segment is
-/// filled and its pins are appended to `spec.dynamic_positions`. Several
-/// openings may be recorded on one tape, each after a
-/// `TranscriptRecorder::restart`, before the one [`seal`].
-#[allow(clippy::too_many_arguments)]
-pub(in crate::transition) fn record(
+// Stand at the end of a child's prefix verifier, where its opening
+// starts: align, and write the state there and the commitment root into
+// the slot's data segment, whose pins they are. Returns the state and the
+// number of permutation calls before it.
+fn begin(
     layout: &Layout,
     segs: Segs,
     recorder: &mut TranscriptRecorder,
-    dst: &mut Vec<SqueezeDstSpan>,
-    op: &SlabOpening,
+    commitment: &[u8; 48],
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     params: &BinPcsParams,
-) -> Result<(Ports, usize), String> {
+) -> Result<([u64; 25], usize), String> {
     let (state, prior) = recorder.checkpoint();
-    let n_folds = params.total_folds();
-    let compact = compact(params)?;
     // The compact tree uses fewer rows, so its prefix may run past
     // INSTANCES. Bound the complete tape below instead.
-    if prior == 0 || (!compact && prior > INSTANCES) {
+    if prior == 0 || (!compact(params)? && prior > INSTANCES) {
         return Err("invalid verifier prefix length".into());
     }
-    let p = &op.pcs;
-    if op.batch.is_some()
-        || p.lane_evals.len() != 1
-        || p.sumcheck.len() != params.word_vars
-        || p.fold_terms.len() != n_folds
-        || p.inner_roots.len() + 1 != params.fold_schedule.len()
-        || p.final_coeffs.len() != (1 << params.final_vars) + 1
-    {
-        return Err("PCS transcript shape".into());
-    }
-    let nonce = INNER + 8 * p.inner_roots.len();
-    let pow = nonce + 1;
-    let query = pow + 1;
     let Segs { keccak, tape, data } = segs;
     if words.len() != layout.words()
         || spec.squeeze.is_some()
         || data == tape
         || keccak == data
         || keccak == tape
-        || query + params.queries > ETA
         || layout
             .segments()
             .get(keccak.0)
@@ -167,31 +147,28 @@ pub(in crate::transition) fn record(
     {
         return Err("PCS transcript layout".into());
     }
-    let dw = layout.word_range(data);
-    let mut t = Tape {
-        rec: recorder,
-        seg: data,
-        data: &mut words[dw.clone()],
-        dst,
-    };
-    t.data[PREFIX..PREFIX + 25].copy_from_slice(&state);
+    let dw = layout.word_range(data).start;
+    words[dw + PREFIX..dw + PREFIX + 25].copy_from_slice(&state);
+    words[dw + ROOT..dw + ROOT + 6].copy_from_slice(&root(commitment));
     spec.dynamic_positions
-        .extend(dw.start + PREFIX..dw.start + PREFIX + 25);
-    let mut pins = state.to_vec();
-    for (i, bytes) in std::iter::once(&op.commitment.root)
-        .chain(&p.inner_roots)
-        .enumerate()
-    {
-        let at = ROOT + 8 * i;
-        let digest = root(bytes);
-        t.data[at..at + 6].copy_from_slice(&digest);
-        spec.dynamic_positions
-            .extend(dw.start + at..dw.start + at + 6);
-        pins.extend(digest);
-    }
-    t.exts(LANES, &p.lane_evals[0]);
-    t.ext(ETA);
-    t.ext(START);
+        .extend((dw + PREFIX..dw + PREFIX + 25).chain(dw + ROOT..dw + ROOT + 6));
+    Ok((state, prior))
+}
+
+// The stream of an opening from its first fold round to its last draw:
+// the rounds with their fold terms and coins, each inner root after its
+// stage, the final coefficients, the remaining rounds, the nonce, the
+// work draw and the query draws. `query` is the word of the first query
+// draw, after the nonce and the work draw. Returns the fold coins and the
+// query draws.
+fn rounds(
+    t: &mut Tape<'_>,
+    p: &BinPcsProof,
+    params: &BinPcsParams,
+    query: usize,
+) -> (Vec<(BinExt, BinExt)>, Vec<u64>) {
+    let n_folds = params.total_folds();
+    let data = t.seg;
     let mut folds = Vec::with_capacity(n_folds);
     for (stage, &count) in params.fold_schedule.iter().enumerate() {
         for _ in 0..count {
@@ -212,25 +189,78 @@ pub(in crate::transition) fn record(
         t.exts(at, msg);
         t.ext(at + 32);
     }
+    let (nonce, pow) = (query - 2, query - 1);
     t.data[nonce] = p.pow_nonce;
     t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
     t.word(pow);
     let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
+    (folds, raw_queries)
+}
+
+// Whether `p` has the shape of the rounds of an opening under `params`.
+fn shaped(p: &BinPcsProof, params: &BinPcsParams) -> bool {
+    p.sumcheck.len() == params.word_vars
+        && p.fold_terms.len() == params.total_folds()
+        && p.inner_roots.len() + 1 == params.fold_schedule.len()
+        && p.final_coeffs.len() == (1 << params.final_vars) + 1
+}
+
+/// Record the stream of one opening on `rec`, which stands at the end of
+/// the prefix verifier of the same child. Returns the ports and the
+/// number of permutation calls before the stream. The data segment is
+/// filled and its pins are appended to `spec.dynamic_positions`. Several
+/// openings may be recorded on one tape, each after a
+/// `TranscriptRecorder::restart`, before the one [`seal`].
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition) fn record(
+    layout: &Layout,
+    segs: Segs,
+    recorder: &mut TranscriptRecorder,
+    dst: &mut Vec<SqueezeDstSpan>,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    params: &BinPcsParams,
+) -> Result<(Ports, usize), String> {
+    let p = &op.pcs;
+    if op.batch.is_some() || p.lane_evals.len() != 1 || !shaped(p, params) {
+        return Err("PCS transcript shape".into());
+    }
+    let query = INNER + 8 * p.inner_roots.len() + 2;
+    if query + params.queries > ETA {
+        return Err("PCS transcript layout".into());
+    }
+    let (state, prior) =
+        begin(layout, segs, recorder, &op.commitment.root, words, spec, params)?;
+    let Segs { tape, data, .. } = segs;
+    let dw = layout.word_range(data);
+    let mut t = Tape {
+        rec: recorder,
+        seg: data,
+        data: &mut words[dw.clone()],
+        dst,
+    };
+    let mut pins = state.to_vec();
+    pins.extend(root(&op.commitment.root));
+    for (i, bytes) in p.inner_roots.iter().enumerate() {
+        let at = INNER + 8 * i;
+        let digest = root(bytes);
+        t.data[at..at + 6].copy_from_slice(&digest);
+        spec.dynamic_positions
+            .extend(dw.start + at..dw.start + at + 6);
+        pins.extend(digest);
+    }
+    t.exts(LANES, &p.lane_evals[0]);
+    t.ext(ETA);
+    t.ext(START);
+    let (folds, raw_queries) = rounds(&mut t, p, params, query);
     // The stream ends with its last draw. What the enclosing key appends
     // to the tape is not part of it.
     let calls = t.rec.calls() - prior;
     if calls > INSTANCES {
         return Err("PCS transcript call overflow".into());
     }
-    let mut ctrl = StructWordRegion::new(data, 11, 5);
-    ctrl.push_and(
-        pow / 32,
-        1,
-        Lin::same((pow % 32) as u32),
-        Lin::from_const((1u64 << params.pow_bits) - 1),
-        Lin::zero(),
-    );
-    spec.word_regions.push(ctrl);
+    spec.word_regions.push(work(data, query - 1, params));
     Ok((
         Ports {
             tape,
@@ -253,6 +283,19 @@ pub(in crate::transition) fn record(
         },
         prior,
     ))
+}
+
+// The work draw at word `pow` of `data` has its low `pow_bits` bits zero.
+fn work(data: SegId, pow: usize, params: &BinPcsParams) -> StructWordRegion {
+    let mut ctrl = StructWordRegion::new(data, 11, 5);
+    ctrl.push_and(
+        pow / 32,
+        1,
+        Lin::same((pow % 32) as u32),
+        Lin::from_const((1u64 << params.pow_bits) - 1),
+        Lin::zero(),
+    );
+    ctrl
 }
 
 /// Close the tape after the last recorded opening and whatever the
@@ -308,7 +351,7 @@ pub(in crate::transition) fn seal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_binfield::{BinPcsProof, BinTarget, BinTranscript};
+    use dsig_binfield::{BinTarget, BinTranscript};
     use dsig_field::keccak::State;
 
     fn replay(

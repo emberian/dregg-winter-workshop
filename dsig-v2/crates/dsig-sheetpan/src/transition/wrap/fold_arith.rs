@@ -55,11 +55,15 @@ fn term(t: T) -> L {
     L::zero().with_term(t)
 }
 
+/// The folds of the stages `shape` authenticates. `twiddles` holds the
+/// coordinates of every draw (`twiddle::build_for`): they are a function
+/// of the draw alone, so the slots of one opening read one copy.
 pub(super) fn build_for(
     layout: &Layout,
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
     folds: &[(BinExt, BinExt)],
+    twiddles: dsig_slab::SegId,
     shape: PathLayout,
 ) -> Result<(), String> {
     let segment = |name: &str, vars| {
@@ -69,7 +73,9 @@ pub(super) fn build_for(
             .ok_or_else(|| format!("expected {vars}-bit {name}"))
     };
     let affine = segment(shape.names.affine, 24)?;
-    let twiddles = segment(shape.names.twiddles, 18)?;
+    if layout.segments().get(twiddles.0).is_none_or(|s| s.vars != 18) {
+        return Err("expected 18-bit fold coordinates".into());
+    }
     let depths = shape.depths;
     let steps: usize = depths.iter().sum();
     let coordinates = steps + depths.len();
@@ -121,7 +127,7 @@ pub(super) fn build_for(
     let delta = |s, j| BinExt::from_gf64(subs.twiddle(s, j) ^ subs.twiddle(s, 0));
     let mut step = 0;
     let mut delta_slot = DELTA;
-    for (stage, depth) in depths.into_iter().enumerate() {
+    for (stage, depth) in depths.into_iter().enumerate().take(shape.trees) {
         // Each output tree has 2^depth - 1 products. Align its root
         // to the shared port so reducing a fiber leaves only an unused gap.
         let mut next = OUT[stage] + 2 - (1 << depth);
@@ -189,7 +195,7 @@ pub(super) fn build_for(
         }
         debug_assert_eq!(prev, OUT[stage]);
     }
-    debug_assert_eq!(step, steps);
+    debug_assert!(shape.trees < depths.len() || step == steps);
     debug_assert!(delta_slot <= DELTA + 16);
     spec.binext_regions.push(reg);
     Ok(())
@@ -271,12 +277,14 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
     }
     let mut spec = crate::transition::wrap::opening::empty();
     super::twiddle::build_for(&layout, &mut words, &mut spec, PathLayout::new(compact)).unwrap();
+    let twiddles = layout.id("twiddles").unwrap();
     assert!(
         build_for(
             &layout,
             &mut words,
             &mut spec,
             &folds,
+            twiddles,
             PathLayout::new(!compact)
         )
         .is_err()
@@ -286,6 +294,7 @@ fn check_affine(compact: bool, depths: [usize; 3], domain: usize, rows: usize) {
         &mut words,
         &mut spec,
         &folds,
+        twiddles,
         PathLayout::new(compact),
     )
     .unwrap();
