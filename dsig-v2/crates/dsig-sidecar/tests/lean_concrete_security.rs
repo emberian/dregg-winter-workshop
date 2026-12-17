@@ -3,7 +3,7 @@
 //! `lean/Dsig/Crypto/EcfftSchedules.lean` (the multi-round batch schedules), so the Rust parameters
 //! are the inputs of the Lean `[BCIKS20]` / `[CDHZ25]` soundness theorems.
 
-use dsig_sidecar::{CircleBaseFoldParams, CircleP256Profile};
+use dsig_sidecar::{BatchRate, CircleBaseFoldParams, CircleP256Profile};
 
 const LEAN_SRC: &str = include_str!("../../../lean/Dsig/Crypto/CircleP256.lean");
 const LEAN_ECFFT_SRC: &str = include_str!("../../../lean/Dsig/Crypto/EcfftSchedules.lean");
@@ -19,6 +19,18 @@ fn guard_lines(src: &str) -> Vec<&str> {
         .map(|l| l.trim().trim_start_matches("info:").trim())
         .filter(|l| l.starts_with("circle-p256 "))
         .collect()
+}
+
+/// The descriptor lines of every `#guard_msgs` block of `src`, in order.
+fn all_guard_lines(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(off) = src[from..].find("#guard_msgs in") {
+        let pos = from + off;
+        out.extend(guard_lines(&src[from..pos + "#guard_msgs in".len()]));
+        from = pos + "#guard_msgs in".len();
+    }
+    out
 }
 
 fn expected_line(name: &str, p: CircleBaseFoldParams) -> String {
@@ -91,7 +103,7 @@ fn deployed_params_match_lean_guard_msgs_verbatim() {
 #[test]
 fn batch_deployed_params_match_lean_ecfft_schedules() {
     use CircleP256Profile::{Everyday80, Standard128};
-    let lean_lines = guard_lines(LEAN_ECFFT_SRC);
+    let lean_lines = all_guard_lines(LEAN_ECFFT_SRC);
     let expected = [
         expected_line("ecfft25519-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 22)),
         expected_line("ecfft25519-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
@@ -99,6 +111,13 @@ fn batch_deployed_params_match_lean_ecfft_schedules() {
         expected_line("ecfft-bls381-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
         expected_line("circle-p256-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 12)),
         expected_line("circle-p256-batch-standard128", CircleBaseFoldParams::batch(Standard128, 13)),
+        // `rateSchedules`: the BLS12-381 batch at `log_deg = 22` and each rate.
+        expected_line("ecfft-bls381-batch-everyday80-rate2", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Quarter)),
+        expected_line("ecfft-bls381-batch-standard128-rate2", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Quarter)),
+        expected_line("ecfft-bls381-batch-everyday80-rate3", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Eighth)),
+        expected_line("ecfft-bls381-batch-standard128-rate3", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Eighth)),
+        expected_line("ecfft-bls381-batch-everyday80-rate4", CircleBaseFoldParams::batch_at(Everyday80, 22, BatchRate::Sixteenth)),
+        expected_line("ecfft-bls381-batch-standard128-rate4", CircleBaseFoldParams::batch_at(Standard128, 22, BatchRate::Sixteenth)),
     ];
     assert_eq!(lean_lines.len(), expected.len(), "descriptor line count mismatch");
     for (got, want) in lean_lines.iter().zip(expected.iter()) {
@@ -108,5 +127,22 @@ fn batch_deployed_params_match_lean_ecfft_schedules() {
     for log_deg in 11..=22 {
         assert!(CircleBaseFoldParams::batch(Everyday80, log_deg).validate().is_ok(), "{log_deg}");
         assert_eq!(CircleBaseFoldParams::batch(Standard128, log_deg).validate().is_ok(), log_deg >= 12, "{log_deg}");
+    }
+    // And at the other rates (`rate_schedules_checked_every_size`, `rate_schedules_smallest_size`):
+    // `Everyday80` from 12, `Standard128` from 12 at `1/8` and 13 at `1/4`.
+    for log_deg in 11..=22 {
+        for rate in [BatchRate::Eighth, BatchRate::Quarter] {
+            assert_eq!(CircleBaseFoldParams::batch_at(Everyday80, log_deg, rate).validate().is_ok(), log_deg >= 12, "{log_deg}");
+        }
+        assert_eq!(
+            CircleBaseFoldParams::batch_at(Standard128, log_deg, BatchRate::Eighth).validate().is_ok(),
+            log_deg >= 12,
+            "{log_deg}"
+        );
+        assert_eq!(
+            CircleBaseFoldParams::batch_at(Standard128, log_deg, BatchRate::Quarter).validate().is_ok(),
+            log_deg >= 13,
+            "{log_deg}"
+        );
     }
 }
