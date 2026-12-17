@@ -142,6 +142,33 @@ pub fn c02_rounds_on_words(w: Vec<BinExt>, words: &[u64], eq6: &[BinExt; 64], mu
     c02_rounds(w, word_values(words, eq6), &mut round)
 }
 
+/// The rounds of `sum_y w(y) m(y)` on the GPU with `w` built on the device from `streams` and
+/// `m` the `words` at `eq6`, when a GPU backend applies: `(w, m)` at the point, the messages as
+/// [`c02_rounds_on_words`] sends them. `None` (nothing sent) without a backend.
+#[cfg(feature = "vulkan")]
+pub(crate) fn gpu_rounds_on_streams(
+    streams: impl FnOnce() -> dsig_vulkan::sumcheck::WeightStreams,
+    words: &[u64],
+    eq6: &[BinExt; 64],
+    mut round: impl FnMut([BinExt; 2]) -> BinExt,
+) -> Option<(BinExt, BinExt)> {
+    let n = words.len();
+    assert!(n.is_power_of_two());
+    let (session, auto, streams) = crate::gpu::maybe_start_dense_gpu_streams(n, streams, words, eq6)?;
+    let vars = n.trailing_zeros() as usize;
+    Some(match session_rounds((session, auto), vars, &mut round) {
+        Ok(at_point) => at_point,
+        Err((bound, start)) => {
+            let (mut w, mut m) = (streams.to_vec(n), word_values(words, eq6));
+            for &r in &bound {
+                w = fold(&w, r);
+                m = fold(&m, r);
+            }
+            cpu_rounds(w, m, vars - start, &mut round)
+        }
+    })
+}
+
 /// `m[i] = sum_b bit_b(words[i]) eq6[b]` on the CPU.
 fn word_values(words: &[u64], eq6: &[BinExt; 64]) -> Vec<BinExt> {
     let map = WordBitMap::new(eq6);

@@ -249,7 +249,42 @@ impl Device {
     }
 }
 
+/// The claim batch's word weights `K'` as streams (`dsig_slab::claim_batch`): stream `t` covers
+/// `[base_t, base_t + count_t)` and adds `s_t[j] lo_t[i]` at `base_t + (j << step_log_t) + i`.
+/// `desc` holds six words a stream (`base, count, step_log, lo_at, s_at, 0`; the last two index
+/// `tables`); `routes` holds `blocks + 1` offsets, then for each block of `2^block_log` entries
+/// the ids of the streams that meet it. Blocks hold at least 32 entries.
+pub struct WeightStreams {
+    pub desc: Vec<u32>,
+    pub routes: Vec<u32>,
+    pub tables: Vec<BinExt>,
+    pub block_log: u32,
+    pub blocks: u32,
+}
+
+impl WeightStreams {
+    /// `K'` on the host, `n` entries.
+    pub fn to_vec(&self, n: usize) -> Vec<BinExt> {
+        let mut w = vec![BinExt::ZERO; n];
+        for d in self.desc.chunks_exact(6) {
+            let (base, count, step_log, lo_at, s_at) = (d[0] as usize, d[1] as usize, d[2], d[3] as usize, d[4] as usize);
+            for rel in 0..count {
+                w[base + rel] += self.tables[s_at + (rel >> step_log)] * self.tables[lo_at + (rel & ((1 << step_log) - 1))];
+            }
+        }
+        w
+    }
+}
+
+/// Where a dense session's `w` comes from.
+#[derive(Clone, Copy)]
+enum WSource<'a> {
+    Table(&'a [BinExt]),
+    Streams(&'a WeightStreams),
+}
+
 /// Where a dense session's `m` comes from.
+#[derive(Clone, Copy)]
 enum MSource<'a> {
     Table(&'a [BinExt]),
     Words(&'a [u64], &'a [BinExt; 64]),
@@ -315,7 +350,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         m: &[BinExt],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, w, MSource::Table(m), tail_threshold, false)
+        Self::start_inner(dev, WSource::Table(w), MSource::Table(m), tail_threshold, false)
     }
 
     /// Start a `Chimera` session that computes `[c0, 0, c2]` only (`-33%` GPU multiplies; for
@@ -326,7 +361,7 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         m: &[BinExt],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, w, MSource::Table(m), tail_threshold, true)
+        Self::start_inner(dev, WSource::Table(w), MSource::Table(m), tail_threshold, true)
     }
 
     /// Start a `[c0, 0, c2]` session whose `m` is the 64-bit `words` at a bound point of their bit
@@ -340,34 +375,52 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         eq6: &[BinExt; 64],
         tail_threshold: usize,
     ) -> Result<Self, Error> {
-        Self::start_inner(dev, w, MSource::Words(words, eq6), tail_threshold, true)
+        Self::start_inner(dev, WSource::Table(w), MSource::Words(words, eq6), tail_threshold, true)
+    }
+
+    /// Start a `[c0, 0, c2]` session whose `w` is built on the device from `streams` (the claim
+    /// batch's weights, [`WeightStreams`]) and whose `m` is `words` at `eq6`: only the streams'
+    /// tables and the words cross the bus.
+    pub fn start_c02_streams_with_threshold(
+        dev: D,
+        streams: &WeightStreams,
+        words: &[u64],
+        eq6: &[BinExt; 64],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        Self::start_inner(dev, WSource::Streams(streams), MSource::Words(words, eq6), tail_threshold, true)
     }
 
     fn start_inner(
         dev: D,
-        w: &[BinExt],
+        w: WSource<'_>,
         m: MSource<'_>,
         tail_threshold: usize,
         skip_c1: bool,
     ) -> Result<Self, Error> {
         check_sg32(&dev)?;
-        if w.len() != m.len() || w.len() < 2 || !w.len().is_power_of_two() {
-            return Err(Error::Shape(format!(
-                "GpuDenseSumcheck requires equal power-of-two lengths >= 2, got {} and {}",
-                w.len(),
-                m.len()
-            )));
+        let n = m.len();
+        if let WSource::Table(w) = w
+            && w.len() != n
+        {
+            return Err(Error::Shape(format!("GpuDenseSumcheck requires equal lengths, got {} and {n}", w.len())));
+        }
+        if n < 2 || !n.is_power_of_two() {
+            return Err(Error::Shape(format!("GpuDenseSumcheck requires a power-of-two length >= 2, got {n}")));
         }
         let threshold = tail_threshold.max(2);
-        if w.len() <= threshold {
+        if n <= threshold {
+            let w = match w {
+                WSource::Table(w) => w.to_vec(),
+                WSource::Streams(st) => st.to_vec(n),
+            };
             return Ok(Self {
                 dev,
-                state: DenseState::Cpu { w: w.to_vec(), m: m.to_vec() },
+                state: DenseState::Cpu { w, m: m.to_vec() },
                 tail_threshold: threshold,
                 stats: SumcheckStats::default(),
             });
         }
-        let n = w.len();
         let bytes = (n as u64) * (BIN_EXT_BYTES as u64);
         let half_bytes = ((n / 2) as u64) * (BIN_EXT_BYTES as u64);
         let w_cur = dev.buffer(bytes)?;
@@ -376,31 +429,59 @@ impl<D: Deref<Target = Device>> GpuDenseSumcheck<D> {
         let m_next = dev.buffer(half_bytes)?;
         let aux = dev.buffer(160)?;
         let mut stats = SumcheckStats::default();
+        // Buffers the device reads the sources from: words and eq6, then the streams' descriptors,
+        // routes and tables.
+        let mut scratch: Vec<Buffer> = Vec::new();
+        if let MSource::Words(..) = m {
+            scratch.push(dev.buffer((n as u64) * 8)?);
+            scratch.push(dev.buffer(64 * BIN_EXT_BYTES as u64)?);
+        }
+        if let WSource::Streams(st) = w {
+            scratch.push(dev.buffer((st.desc.len().max(1) * 4) as u64)?);
+            scratch.push(dev.buffer((st.routes.len().max(1) * 4) as u64)?);
+            scratch.push(dev.buffer((st.tables.len().max(1) * BIN_EXT_BYTES) as u64)?);
+        }
+        let mut steps = Vec::new();
         match m {
-            MSource::Table(m) => dev.run_with(
-                &[
-                    Step::Upload(&w_cur, binexts_as_bytes(w)),
-                    Step::Upload(&m_cur, binexts_as_bytes(m)),
-                ],
-                |_| (),
-            )?,
+            MSource::Table(m) => steps.push(Step::Upload(&m_cur, binexts_as_bytes(m))),
             MSource::Words(words, eq6) => {
-                let words_buf = dev.buffer((n as u64) * 8)?;
-                let eq_buf = dev.buffer(64 * BIN_EXT_BYTES as u64)?;
-                let groups = n.div_ceil(256).min(4096) as u32;
-                dev.run_with(
-                    &[
-                        Step::Upload(&w_cur, binexts_as_bytes(w)),
-                        Step::Upload(&words_buf, words_as_bytes(words)),
-                        Step::Upload(&eq_buf, binexts_as_bytes(eq6)),
-                        Step::TimerStart,
-                        Step::Dispatch(Kernel::SlabWordValues, vec![&words_buf, &eq_buf, &m_cur], [to_u32(n, "words")?, 0, 0, 0], groups),
-                        Step::TimerStop,
-                    ],
-                    |_| (),
-                )?;
-                stats.gpu_kernel_ms += dev.last_kernel_ms().unwrap_or(0.0);
+                steps.push(Step::Upload(&scratch[0], words_as_bytes(words)));
+                steps.push(Step::Upload(&scratch[1], binexts_as_bytes(eq6)));
             }
+        }
+        let st_at = if matches!(m, MSource::Words(..)) { 2 } else { 0 };
+        match w {
+            WSource::Table(w) => steps.push(Step::Upload(&w_cur, binexts_as_bytes(w))),
+            WSource::Streams(st) => {
+                steps.push(Step::Upload(&scratch[st_at], u32s_as_bytes(&st.desc)));
+                steps.push(Step::Upload(&scratch[st_at + 1], u32s_as_bytes(&st.routes)));
+                steps.push(Step::Upload(&scratch[st_at + 2], binexts_as_bytes(&st.tables)));
+            }
+        }
+        let timed = !scratch.is_empty();
+        if timed {
+            steps.push(Step::TimerStart);
+        }
+        if let MSource::Words(..) = m {
+            let groups = n.div_ceil(256).min(4096) as u32;
+            steps.push(Step::Dispatch(Kernel::SlabWordValues, vec![&scratch[0], &scratch[1], &m_cur], [to_u32(n, "words")?, 0, 0, 0], groups));
+        }
+        if let WSource::Streams(st) = w {
+            let groups = n.div_ceil(128).min(4096) as u32;
+            let push = [to_u32(n, "entries")?, st.block_log, st.blocks, 0];
+            steps.push(Step::Dispatch(
+                Kernel::SlabClaimWeights,
+                vec![&scratch[st_at], &scratch[st_at + 1], &scratch[st_at + 2], &w_cur],
+                push,
+                groups,
+            ));
+        }
+        if timed {
+            steps.push(Step::TimerStop);
+        }
+        dev.run_with(&steps, |_| ())?;
+        if timed {
+            stats.gpu_kernel_ms += dev.last_kernel_ms().unwrap_or(0.0);
         }
         Ok(Self {
             dev,

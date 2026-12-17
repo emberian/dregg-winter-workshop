@@ -53,7 +53,7 @@ use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
 use crate::keccak_gkr::{GpuKeccakGkrAccelerator, GpuKeccakTrace, KeccakGkrGpuStats};
 use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
-use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats};
+use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats, WeightStreams};
 use crate::skip::{GpuSkip, SKIP_POINTS, SkipTables};
 use crate::zerocheck::GpuZerocheck;
 use crate::{Device, DeviceInfo, Error, TransferStats};
@@ -737,6 +737,31 @@ impl ServiceDenseSumcheck {
             let session = GpuDenseSumcheck::start_c02_on_words_with_threshold(
                 s.dev.clone(),
                 unsafe { w.get() },
+                unsafe { words.get() },
+                &eq6,
+                tail_threshold,
+            )?;
+            let id = s.id();
+            s.dense.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id })
+    }
+
+    /// [`GpuDenseSumcheck::start_c02_streams_with_threshold`] on the service's device.
+    pub fn start_c02_streams_with_threshold(
+        client: &GpuClient,
+        streams: &WeightStreams,
+        words: &[u64],
+        eq6: &[BinExt; 64],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        let (st, words, eq6) = (Lent::new(core::slice::from_ref(streams)), Lent::new(words), *eq6);
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let session = GpuDenseSumcheck::start_c02_streams_with_threshold(
+                s.dev.clone(),
+                unsafe { &st.get()[0] },
                 unsafe { words.get() },
                 &eq6,
                 tail_threshold,
