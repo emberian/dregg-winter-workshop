@@ -749,6 +749,74 @@ decreasing_by exact sub_succ_lt h
 @[inline] def oB (H : Type) [Ops H] : UInt64 := oTb H + nTb H + nTs H + nTl H
 @[inline] def oBt (H : Type) [Ops H] : UInt64 := oB H + 6 + linkR H + linkL H + linkP H
 
+/-! ## The bounds the evaluator is proved under -/
+
+/-- Every `i < n` meets `p`. -/
+@[inline] def all (n : UInt64) (p : UInt64 → Bool) : Bool := loop n (fun acc i => acc && p i) 0 true
+
+@[inline] def lt28 (x : UInt64) : Bool := x < 268435456
+
+/-- A lane reference's offset (tags `shift`, `child`, `stride4`) is below `2^28`. -/
+@[inline] def laneOk (H : Type) [Ops H] (o : UInt64) : Bool :=
+  let t := rd H o
+  !(t == 1 || t == 2 || t == 3) || lt28 (rd H (o + 2))
+
+@[inline] def termsOk (H : Type) [Ops H] (s size : UInt64) : Bool :=
+  all (rd H s) fun t => laneOk H (rd H (s + 1) + size * t + 2)
+
+@[inline] def wRowOk (H : Type) [Ops H] (r : UInt64) : Bool :=
+  lt28 (rd H r) && lt28 (rd H (r + 1)) && termsOk H (r + 2) 5 && termsOk H (r + 5) 5 && termsOk H (r + 8) 5 &&
+    (rd H (r + 11) == 0 || lt28 (rd H (r + 16)) && lt28 (rd H (r + 14)) && lt28 (rd H (r + 15)))
+
+@[inline] def wRegOk (H : Type) [Ops H] (g : UInt64) : Bool :=
+  (all (rd H (g + 4)) fun i => wRowOk H (rd H (g + 5) + 18 * i)) && lt28 (rd H (g + 2)) &&
+    rd H (g + 1) < 32 && rd H (g + 3) < 32
+
+@[inline] def eRowOk (H : Type) [Ops H] (r : UInt64) : Bool :=
+  lt28 (rd H r) && lt28 (rd H (r + 1)) && termsOk H (r + 2) 7 && termsOk H (r + 9) 7 && termsOk H (r + 16) 7
+
+@[inline] def eRegOk (H : Type) [Ops H] (g : UInt64) : Bool :=
+  (all (rd H (g + 8)) fun i => eRowOk H (rd H (g + 9) + 23 * i)) && rd H (g + 1) < 32 && lt28 (rd H (g + 2)) &&
+    rd H (g + 4) < 32
+
+/-- `KeyWeightCSound.LinkSmall`. -/
+@[inline] def linkOk (H : Type) [Ops H] : Bool :=
+  (all (rd H 1) fun s => rd H (rd H 2 + 2 * s) < 64 && lt28 (rd H (rd H 2 + 2 * s + 1))) &&
+  (all (rd H 7) fun i =>
+    let r := rd H 8 + 9 * i
+    lt28 (rd H (r + 1)) && lt28 (rd H (r + 4)) && rd H (r + 2) < 64 && rd H (r + 5) < 64 && lt28 (rd H (r + 6)) &&
+      all (rd H (r + 7)) fun j => lt28 (rd H (rd H (r + 8) + 2 * j)) && lt28 (rd H (rd H (r + 8) + 2 * j + 1))) &&
+  (all (rd H 9) fun i =>
+    let t := rd H 10 + 12 * i
+    lt28 (rd H (t + 1)) && lt28 (rd H (t + 4)) && lt28 (rd H (t + 7)) && rd H (t + 2) < 64 && rd H (t + 5) < 64 &&
+      rd H (t + 8) < 64 && lt28 (rd H (t + 9)) &&
+      all (rd H (t + 10)) fun j => lt28 (rd H (rd H (t + 11) + 3 * j)) &&
+        lt28 (rd H (rd H (t + 11) + 3 * j + 1)) && lt28 (rd H (rd H (t + 11) + 3 * j + 2)))
+
+/-- In each of the `rd c` records of `size` words from word `rd o`, every word
+    `idx` names is below `2^28`. -/
+@[inline] def recLt (H : Type) [Ops H] (c o size : UInt64) (idx : UInt64 → Bool) : Bool :=
+  all (rd H c) fun i => let r := rd H o + size * i
+    loop size (fun acc k => acc && (!idx k || lt28 (rd H (r + k)))) 0 true
+
+/-- `KeyWeightCSound.TrSmall`. -/
+@[inline] def trOk (H : Type) [Ops H] : Bool :=
+  lt28 (rd H 24) && recLt H 25 26 4 (fun _ => true) && recLt H 27 28 3 (fun k => k != 2) && lt28 (rd H 31) &&
+  (rd H 29 == 0 || all (rd H 32) fun i =>
+    let e := rd H 33 + 4 * i
+    lt28 (rd H e) && lt28 (rd H (e + 1)) && recLt H (e + 2) (e + 3) 3 (fun _ => true)) &&
+  recLt H 34 35 8 (fun k => k != 1 && k != 6) && recLt H 39 40 5 (fun _ => true) && rd H 39 < 256 &&
+  recLt H 41 42 7 (fun k => k != 2)
+
+/-- `KeyWeightCSound.KeySmall`: the bounds under which `KeyWeightCMain.compiled_eq`
+    makes `weight` and `correction` `KeyWeight`'s. -/
+@[never_extract] def small (H : Type) [Ops H] : Bool :=
+  11 ≤ rd H 0 && rd H 0 < 32 && rd H 3 < 256 && rd H 5 < 256 &&
+  (all (rd H 3) fun m => wRegOk H (rd H 4 + 6 * m)) && (all (rd H 5) fun m => eRegOk H (rd H 6 + 10 * m)) &&
+  linkOk H && trOk H && rd H 19 < 64 && lt28 (rd H 17) && lt28 (rd H 18) && maxOuter H < 32 &&
+  linkR H < 32 && linkL H < 32 && linkP H < 32 && lt28 (rd H 7) && lt28 (rd H 9) && lt28 (rd H 11) &&
+  lt28 (maxSlot H) && maxLane H < 32
+
 /-! ## One key -/
 
 /-- `KeyWeight.Key.correction` at `Key.point` of the query coordinates
@@ -833,6 +901,9 @@ end ops
 
 /-- One when the key draws `nq` query coordinates (`Key.draws`), else zero. -/
 @[export sp_draws] def spDraws (cx nq : UInt64) : UInt64 := if draws (Hd cx) == nq then 1 else 0
+
+/-- One when the key meets `small`, else zero. -/
+@[export sp_small] def spSmall (cx : UInt64) : UInt64 := if small (Hd cx) then 1 else 0
 
 /-- The weight at the point whose query coordinates are `0 .. nq`. -/
 @[export sp_weight] def spWeight (cx nq : UInt64) : UInt64 := weight (H := Hd cx) nq
