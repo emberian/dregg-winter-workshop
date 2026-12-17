@@ -627,3 +627,42 @@ fn the_lane_run_writes_the_honest_slots() {
         }
     }
 }
+
+/// The positions sum-check sends what the generic sum-check sends on the zero-extended tables.
+#[test]
+fn the_positions_sumcheck_is_the_generic_one_on_padded_tables() {
+    let mut rng = dsig_field::rng::SplitMix64::new(41);
+    let mut ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64::new(rng.next_u64())));
+    for (vars, sizes) in [(0usize, vec![0usize]), (1, vec![1, 0]), (5, vec![5, 5, 3, 3]), (9, vec![9, 9, 6, 6]), (7, vec![7, 0, 2])] {
+        let products: Vec<[Vec<BinExt>; 2]> = sizes.iter().map(|&v| [(0..1 << v).map(|_| ext()).collect(), (0..1 << v).map(|_| ext()).collect()]).collect();
+        let challenges: Vec<BinExt> = (0..vars).map(|_| ext()).collect();
+        let mut sent = Vec::new();
+        let mut k = 0;
+        let point = positions_sumcheck(products.clone(), vars, |m| {
+            sent.push(m.to_vec());
+            k += 1;
+            challenges[k - 1]
+        });
+        let padded: Vec<Vec<BinExt>> = products
+            .iter()
+            .flat_map(|pair| pair.iter().map(|t| {
+                let mut t = t.clone();
+                t.resize(1 << vars, BinExt::ZERO);
+                t
+            }))
+            .collect();
+        let mut generic = Vec::new();
+        let mut k = 0;
+        let (gpoint, _) = dsig_field::sumcheck::prove_multivariate_with(
+            padded,
+            2,
+            |t| t.chunks_exact(2).fold(BinExt::ZERO, |acc, pair| acc + pair[0] * pair[1]),
+            |m| {
+                generic.push(m.to_vec());
+                k += 1;
+                challenges[k - 1]
+            },
+        );
+        assert_eq!((sent, point), (generic, gpoint), "{vars} variables, tables {sizes:?}");
+    }
+}
