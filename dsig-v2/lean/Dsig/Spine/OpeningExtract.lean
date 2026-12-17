@@ -14,11 +14,12 @@ computed the root from. This module defines, as functions that compute:
   (`additive_fft` on `params.subspaces(word_vars)`; the layers of `finalCodeword` run from step `0`);
 * `Close r x m`: the codeword of `m` agrees with the word `x` on at least an `agreement / 2^20`
   fraction of the stage-`0` fibers (the radius of the `[CWYZ26]` list the plan rows bound);
-* `extract0 r log root`: the stage-`0` word read off a query log of the permutation (entries
-  `(x, p x)`, as `Strategy.run` logs them). From the root down, a node of the addressed tree is one
-  sponge call whose input state holds `l | r | le64 tree | le64 lvl | le64 idx`, the domain byte
-  `0x1B` and `0x80` at byte `135`, with zero capacity, and whose output starts with the node's
-  digest (`findNode`); a leaf's digest is the last call of a chain of calls found backwards, each
+* `extract0 db r log root`: the stage-`0` word read off a query log of the permutation (entries
+  `(x, p x)`, as `Strategy.run` logs them), for digests of `db` bytes. From the root down, a node of
+  the addressed tree is one sponge call whose input state holds `l | r | le64 tree | le64 lvl |
+  le64 idx` (`2 db + 24` bytes), the domain byte `0x1B` and `0x80` at byte `135`, with zero capacity,
+  and whose output starts with the node's digest (`findNode`); a leaf's digest is the last call of a
+  chain of calls found backwards, each
   call's input capacity the capacity of the call before it, the first call's zero
   (`chainBack`); its bytes are the fiber's words and `leafAddr 0 q` under the padding with domain
   byte `0x1A` (`leafPayload`). A position whose path or chain is not in the log reads `0`;
@@ -27,8 +28,8 @@ computed the root from. This module defines, as functions that compute:
 
 `OpeningCodewordKat` checks `codeword0` against the codewords `pcs::commit` writes, and
 `OpeningExtractHonest.extract0_treeRoot` shows `extract0` is the intended definition: on a log that
-holds the calls building a word's tree, with no two calls of equal output capacity or first 48
-output bytes, it returns that word.
+holds the calls building a word's tree, with no two calls of equal output capacity or first `db`
+output bytes, it returns that word, at every width `db ≤ 48`.
 -/
 
 namespace Dsig.Spine.OpeningExtract
@@ -76,26 +77,27 @@ def capacity (st : KeccakState) : List UInt64 := (List.range 8).map fun i => get
 
 def zeroCapacity : List UInt64 := List.replicate 8 0
 
-/-- The input bytes after a node's children: the address, the domain byte `0x1B`, zeros, `0x80`. -/
-def nodeTail (tree lvl idx : Nat) : Bytes :=
-  le64 tree ++ le64 lvl ++ le64 idx ++ [0x1B] ++ List.replicate 14 0 ++ [0x80]
+/-- The input bytes after a node's two `db`-byte children: the address, the domain byte `0x1B`,
+zeros, `0x80` at byte `135`. -/
+def nodeTail (db tree lvl idx : Nat) : Bytes :=
+  le64 tree ++ le64 lvl ++ le64 idx ++ [0x1B] ++ List.replicate (110 - 2 * db) 0 ++ [0x80]
 
-/-- The children `(l, r)` of the node `(tree, lvl, idx)` with digest `dig`, from the first call in
-the log that computes it. -/
-def findNode (log : Log) (dig : Bytes) (tree lvl idx : Nat) : Option (Bytes × Bytes) :=
+/-- The children `(l, r)` of the node `(tree, lvl, idx)` with `db`-byte digest `dig`, from the first
+call in the log that computes it. -/
+def findNode (db : Nat) (log : Log) (dig : Bytes) (tree lvl idx : Nat) : Option (Bytes × Bytes) :=
   log.findSome? fun (x, y) =>
     let bx := output x
-    if (output y).take 48 == dig && capacity x == zeroCapacity && bx.drop 96 == nodeTail tree lvl idx
-    then some (bx.take 48, (bx.drop 48).take 48) else none
+    if (output y).take db == dig && capacity x == zeroCapacity && bx.drop (2 * db) == nodeTail db tree lvl idx
+    then some (bx.take db, (bx.drop db).take db) else none
 
 /-- The digest of leaf `q` of a tree of height `h` under `root`, following `q`'s bits from the top. -/
-def descend (log : Log) (tree q : Nat) : Nat → Nat → Bytes → Option Bytes
+def descend (db : Nat) (log : Log) (tree q : Nat) : Nat → Nat → Bytes → Option Bytes
   | 0, _, dig => some dig
   | lvl + 1, idx, dig =>
-    match findNode log dig tree (lvl + 1) idx with
+    match findNode db log dig tree (lvl + 1) idx with
     | some (l, r) =>
-      if (q >>> lvl) % 2 == 0 then descend log tree q lvl (2 * idx) l
-      else descend log tree q lvl (2 * idx + 1) r
+      if (q >>> lvl) % 2 == 0 then descend db log tree q lvl (2 * idx) l
+      else descend db log tree q lvl (2 * idx + 1) r
     | none => none
 
 /-- The bytes `out ⊕ inp` of two rate blocks. -/
@@ -115,11 +117,12 @@ def chainBack (log : Log) : Nat → KeccakState → Option (List Bytes)
 def leafPad (rem : Nat) : Bytes :=
   if rem = 135 then [0x9A] else [0x1A] ++ List.replicate (134 - rem) 0 ++ [0x80]
 
-/-- The words of stage-`0` leaf `q` with digest `dig`: the chain of calls ending in a call whose
-output starts with `dig`, its bytes the fiber's `width` words, `leafAddr 0 q` and the padding. -/
-def leafPayload (r : Row) (log : Log) (q : Nat) (dig : Bytes) : Option (List GF2_64) :=
+/-- The words of stage-`0` leaf `q` with `db`-byte digest `dig`: the chain of calls ending in a call
+whose output starts with `dig`, its bytes the fiber's `width` words, `leafAddr 0 q` and the
+padding. -/
+def leafPayload (db : Nat) (r : Row) (log : Log) (q : Nat) (dig : Bytes) : Option (List GF2_64) :=
   let len := 8 * fiberWidth r + 8
-  match log.find? (fun e => (output e.2).take 48 == dig) with
+  match log.find? (fun e => (output e.2).take db == dig) with
   | none => none
   | some (x, _) =>
     match chainBack log (len / 136) x with
@@ -129,26 +132,26 @@ def leafPayload (r : Row) (log : Log) (q : Nat) (dig : Bytes) : Option (List GF2
       if bytes.drop len == leafPad (len % 136) && (bytes.take len).drop (8 * fiberWidth r) == leafAddr 0 q
       then some ((chunks 8 (bytes.take (8 * fiberWidth r))).map gfOf) else none
 
-/-- **The stage-`0` word a query log commits to under `root`**: at position `i`, word
-`i mod width` of leaf `i / width` along the path the log computes from the root, `0` where the log
-does not hold it. -/
-def extract0 (r : Row) (log : Log) (root : Bytes) (i : Nat) : GF2_64 :=
+/-- **The stage-`0` word a query log commits to under `root`**, digests of `db` bytes: at position
+`i`, word `i mod width` of leaf `i / width` along the path the log computes from the root, `0` where
+the log does not hold it. -/
+def extract0 (db : Nat) (r : Row) (log : Log) (root : Bytes) (i : Nat) : GF2_64 :=
   let q := i / fiberWidth r
-  match descend log 0 q (d0 r - r.folds.headD 0) 0 root with
+  match descend db log 0 q (d0 r - r.folds.headD 0) 0 root with
   | none => zero
   | some dig =>
-    match leafPayload r log q dig with
+    match leafPayload db r log q dig with
     | some vals => vals.getD (i % fiberWidth r) zero
     | none => zero
 
 /-- **The opening's statement is false for the word the log commits to**: every word whose
 codeword is close to it fails some claim. -/
-def ExtractedFalse (r : Row) (log : Log) (root : Bytes) (claims : List (Claim E)) : Prop :=
-  ∀ m : Nat → GF2_64, Close r (extract0 r log root) m → ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m)
+def ExtractedFalse (db : Nat) (r : Row) (log : Log) (root : Bytes) (claims : List (Claim E)) : Prop :=
+  ∀ m : Nat → GF2_64, Close r (extract0 db r log root) m → ∃ cl ∈ claims, ¬ cl.Holds (committedBitTable m)
 
 /-- An empty log commits to the zero word. -/
-theorem extract0_nil (r : Row) (root : Bytes) (i : Nat) (h : 0 < d0 r - r.folds.headD 0) :
-    extract0 r [] root i = zero := by
+theorem extract0_nil (db : Nat) (r : Row) (root : Bytes) (i : Nat) (h : 0 < d0 r - r.folds.headD 0) :
+    extract0 db r [] root i = zero := by
   obtain ⟨k, hk⟩ : ∃ k, d0 r - r.folds.headD 0 = k + 1 := ⟨_, (Nat.succ_pred_eq_of_pos h).symm⟩
   simp only [extract0, hk, descend, findNode, List.findSome?_nil]
 

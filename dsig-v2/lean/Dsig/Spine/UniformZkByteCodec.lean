@@ -16,6 +16,7 @@ set_option autoImplicit false
 open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit Dsig.Spine.BinPcsVerify
 open Dsig.Crypto.RingSwitchSubfield (ofLimb0)
 open Dsig.Compiler.SlabCircuit
+open Dsig.ConcreteSecurity.BinPcsPlan (Target)
 
 /-! ## 1. Low-Level Integer, Tag & Wire Decoders -/
 
@@ -108,6 +109,41 @@ structure ClaimBatchProofWire where
   rounds : List (E × E)
   value : E
 
+/-- The hiding profiles (`BinZkProfile`), their wire id, transcript tag and plan target. -/
+inductive BinZkProfile
+  | everyday80
+  | standard128
+  | qrom148
+  deriving DecidableEq, Repr
+
+namespace BinZkProfile
+
+def id : BinZkProfile → Nat
+  | .everyday80 => 0
+  | .standard128 => 1
+  | .qrom148 => 2
+
+def ofId? : Nat → Option BinZkProfile
+  | 0 => some .everyday80
+  | 1 => some .standard128
+  | 2 => some .qrom148
+  | _ => none
+
+def targetTag : BinZkProfile → Nat
+  | .everyday80 => 0
+  | .standard128 => 1
+  | .qrom148 => 3
+
+def planTarget : BinZkProfile → Target
+  | .everyday80 => .classical128
+  | .standard128 => .qrom128
+  | .qrom148 => .qrom128
+
+/-- The opening's Merkle digest width: its plan rows' (`uniform_target(profile).digest_width()`). -/
+def digestBytes (p : BinZkProfile) : Nat := p.planTarget.digestBytes
+
+end BinZkProfile
+
 structure Zku1OpeningWire where
   profileId : Nat
   root : Bytes
@@ -179,6 +215,8 @@ def decodeWiringProof (bs : Bytes) : Option WiringProofWire :=
   | some (parts, []) => some ⟨parts⟩
   | _ => none
 
+/-- `ZkUniformOpening::from_bytes`: the root and the opening's digests at the width of the profile
+the opening names. -/
 def decodeZku1Opening (bs : Bytes) : Option Zku1OpeningWire :=
   match WireDec.tag "ZKU1" bs with
   | none => none
@@ -186,7 +224,10 @@ def decodeZku1Opening (bs : Bytes) : Option Zku1OpeningWire :=
     match WireDec.flag s1 with
     | none => none
     | some (profId, s2) =>
-      match Dec.take 48 s2 with
+      match BinZkProfile.ofId? profId with
+      | none => none
+      | some prof =>
+      match Dec.take prof.digestBytes s2 with
       | none => none
       | some (root, s3) =>
         match Dec.word s3 with
@@ -200,7 +241,7 @@ def decodeZku1Opening (bs : Bytes) : Option Zku1OpeningWire :=
             match Dec.ext s5 with
             | none => none
             | some (bVal, pcsBs) =>
-              match decodeProof pcsBs with
+              match decodeProof prof.digestBytes pcsBs with
               | none => none
               | some pcs => some ⟨profId, root, ⟨bRounds, bVal⟩, pcsBs, pcs⟩
 

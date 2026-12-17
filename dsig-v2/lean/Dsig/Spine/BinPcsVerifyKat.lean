@@ -87,12 +87,13 @@ def find (name : String) : Option Case := (cases ()).find? (·.name == name)
 
 /-- `(word % 2^powBits == 0) && binPcsVerifyAt …` at the case's coins, with the verifier's pieces. -/
 def abstractAccepts (c : Case) : Option Bool := do
-  let pf ← decodeProof c.proof
   let r ← rowOf c.desc
-  let cn := coins r c.root c.claims pf (Transcript.new c.proto)
+  let db ← widthOf c.desc
+  let pf ← decodeProof db c.proof
+  let cn := coins db r c.root c.claims pf (Transcript.new c.proto)
   pure (cn.powWord % 2 ^ r.powBits == 0 &&
     binPcsVerifyAt r.shape c.claims (laneEvalsOf pf) (ringPOf r c.claims pf) (finalOf pf)
-      (finalEvalOf r.finalVars) (wEvalOf c.claims) (baseFoldOf r c.root pf) cn.eta cn.alpha cn.rs cn.qIdx)
+      (finalEvalOf r.finalVars) (wEvalOf c.claims) (baseFoldOf db r c.root pf) cn.eta cn.alpha cn.rs cn.qIdx)
 
 def eqAt (pt : List E) (y : Nat) : E :=
   (pt.zipIdx).foldl (fun acc (x, t) => mul acc (if y.testBit t then x else add one x)) one
@@ -112,11 +113,14 @@ def denseWeight (claims : List (Claim E)) (η α : E) (rp : List E) : E :=
 def weightAgrees (name : String) : Bool :=
   match find name with
   | none => false
-  | some c => match decodeProof c.proof, rowOf c.desc with
-    | some pf, some r =>
-      let cn := coins r c.root c.claims pf (Transcript.new c.proto)
-      let rp := cn.rs.map Prod.fst
-      wEvalOf c.claims cn.eta cn.alpha rp == denseWeight c.claims cn.eta cn.alpha rp
+  | some c => match rowOf c.desc, widthOf c.desc with
+    | some r, some db =>
+      (match decodeProof db c.proof with
+      | none => false
+      | some pf =>
+        let cn := coins db r c.root c.claims pf (Transcript.new c.proto)
+        let rp := cn.rs.map Prod.fst
+        wEvalOf c.claims cn.eta cn.alpha rp == denseWeight c.claims cn.eta cn.alpha rp)
     | _, _ => false
 
 def kat_BinPcsVerifyKat_count : Unit → Bool := fun _ =>
