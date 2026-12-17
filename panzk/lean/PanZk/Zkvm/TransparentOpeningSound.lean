@@ -251,17 +251,13 @@ def arenaProof (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Proof :
     nonce := (W offs.noncePos).toNat
     canopies := [] }
 
-/-- **The coins the arena holds**: the copies of the drawn words at the plan's challenge
-positions (`eta`, `alpha`, each fold round's `(alpha_j, beta_j)`, each tail round's `r_j`, the
-grinding word) and the query words at `qW`. -/
+/-- **The coins the arena holds**: the copies of the drawn words at the positions the field half
+reads them (`TransparentOpening.coinPos`: `eta`, `alpha`, each fold round's `(alpha_j, beta_j)`,
+each tail round's `r_j`, the grinding word), placed as `coinsBound` draws them (`mkCoins`), and
+the query words at `qW`. -/
 def coinsAt (r : Row) (W : Nat → BitVec 64) : Coins :=
-  let p := openingPlan r
-  let fd := fdShape r p
-  ⟨extW W fd.eta, extW W fd.alpha,
-    (fd.as.zip fd.bs).map (fun ab => (extW W ab.1, extW W ab.2)) ++
-      fd.rs.map (fun c => (extW W c, Dsig.Piop.CommRingOps.zero)),
-    (W ((chalWordPos p "pow").headD 0)).toNat,
-    (List.range p.nq).map fun i => (W (p.arena.qW + i)).toNat⟩
+  TransparentOpening.mkCoins r (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+    ((List.range r.queries).map fun i => (W ((openingPlan r).arena.qW + i)).toNat)
 
 /-- The transcript the opening resumes: the duplex in state `ks`, aligned, nothing pending. -/
 def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false, 0⟩⟩

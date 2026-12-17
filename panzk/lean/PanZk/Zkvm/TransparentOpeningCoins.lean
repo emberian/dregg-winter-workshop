@@ -304,12 +304,9 @@ open Dsig.Spine.BinPcsVerify (Proof Coins coinsBound foldStages runRounds foldRo
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 open PanZk.Zkvm.SemVmTranscript (StreamOffsets TxPlan)
 open PanZk.Zkvm.TransparentOpeningSound (extW digestW arenaProof resumed)
+open PanZk.Zkvm.TransparentOpening (OEv wordsO drawsO pairO foldRoundO tailRoundO roundsO stagesO lanesO finalO coinsO
+  coinWords extN mkCoins oCursor absOffs copyPos coinPos qBaseOf coinsChecked)
 open Dsig.BinField (BinExt320 GF2_64)
-
-/-- A transcript event over the arena: absorb the word at an offset (`none`: a zero word), or draw. -/
-inductive OEv where
-  | abs (o : Option Nat)
-  | draw
 
 /-- The word at an offset of `W` (`none`: zero). -/
 def wordOf (W : Nat → BitVec 64) : Option Nat → BitVec 64
@@ -319,29 +316,6 @@ def wordOf (W : Nat → BitVec 64) : Option Nat → BitVec 64
 def OEv.inst (W : Nat → BitVec 64) : OEv → Event
   | .abs o => .absorb (wordOf W o)
   | .draw => .draw
-
-def wordsO (o : Option Nat) (n : Nat) : List OEv := (List.range n).map fun i => .abs (o.map (· + i))
-def drawsO (n : Nat) : List OEv := List.replicate n .draw
-def pairO (o : Option Nat) : List OEv := wordsO o 5 ++ wordsO (o.map (· + 5)) 5
-def foldRoundO (offs : StreamOffsets) (i : Nat) : List OEv :=
-  pairO offs.sumcheck[i]? ++ pairO offs.terms[i]? ++ drawsO 10
-def tailRoundO (offs : StreamOffsets) (i : Nat) : List OEv := pairO offs.sumcheck[i]? ++ drawsO 5
-def roundsO {α : Type} (f : Nat → List α) : Nat → Nat → List α
-  | _, 0 => []
-  | i, n + 1 => f i ++ roundsO f (i + 1) n
-def stagesO (offs : StreamOffsets) (nStages : Nat) : List Nat → Nat → Nat → List OEv
-  | [], _, _ => []
-  | k :: ks, s, i => roundsO (foldRoundO offs) i k ++
-      (if s + 1 < nStages then wordsO offs.innerRoots[s]? 6 else []) ++ stagesO offs nStages ks (s + 1) (i + k)
-def lanesO (offs : StreamOffsets) : List OEv :=
-  offs.lanes.flatMap fun o => (List.range 64).flatMap fun u => wordsO (some (o + 5 * u)) 5
-def finalO (r : Row) (offs : StreamOffsets) : List OEv :=
-  (List.range (2 ^ r.finalVars + 1)).flatMap fun i => wordsO (some (offs.finalPos + 5 * i)) 5
-
-/-- **The opening's transcript over its arena.** -/
-def coinsO (r : Row) (offs : StreamOffsets) : List OEv :=
-  lanesO offs ++ drawsO 10 ++ stagesO offs r.folds.length r.folds 0 0 ++ finalO r offs ++
-    roundsO (tailRoundO offs) (totalFolds r) r.finalVars ++ [.abs (some offs.noncePos), .draw] ++ drawsO r.queries
 
 /-- Five drawn words from `k` as a field value. -/
 def ofDraws (ds : List UInt64) (k : Nat) : BinExt320 :=
@@ -744,22 +718,6 @@ theorem final_runT (W : Nat → BitVec 64) (r : Row) (offs : StreamOffsets) (t :
 
 /-! ## The coins `coinsBound` draws, by position in the drawn words -/
 
-/-- The field value of five words from `k` of a word sequence. -/
-def extN (x : Nat → Nat) (k : Nat) : BinExt320 :=
-  BinExt320.ofWords (x k) (x (k + 1)) (x (k + 2)) (x (k + 3)) (x (k + 4))
-
-/-- The coins at positions of a word sequence: `eta` at `0`, `alpha` at `5`, fold round `j`'s
-`(alpha_j, beta_j)` at `10 + 10 j` and `15 + 10 j`, tail round `j`'s `r_j` at
-`10 + 10 F + 5 j` (`F` the fold rounds), the grinding word after them, and the queries `qs`. -/
-def mkCoins (r : Row) (x : Nat → Nat) (qs : List Nat) : Coins :=
-  ⟨extN x 0, extN x 5,
-    (List.range r.folds.sum).map (fun j => (extN x (10 + 10 * j), extN x (15 + 10 * j))) ++
-      (List.range r.finalVars).map (fun j => (extN x (10 + 10 * r.folds.sum + 5 * j), Dsig.Piop.CommRingOps.zero)),
-    x (10 + 10 * r.folds.sum + 5 * r.finalVars), qs⟩
-
-/-- The drawn words before the queries. -/
-def coinWords (r : Row) : Nat := 11 + 10 * r.folds.sum + 5 * r.finalVars
-
 theorem ofDraws_app (A B : List UInt64) (a k : Nat) (h : A.length = a) : ofDraws (A ++ B) (a + k) = ofDraws B k := by
   subst h; exact ofDraws_append_right A B k
 
@@ -872,5 +830,156 @@ theorem coinsBound_runT (r : Row) (W : Nat → BitVec 64) (offs : StreamOffsets)
 #assert_std_axioms runT_length nDraws_append runT_absorbs pair_runT foldRound_runT runRounds_runT leNat_le64
   absorbDigest_digestOf tailRound_runT foldStages_runT sampleQueries_runT absorbExts_extW lanes_runT final_runT
   coinsBound_runT
+
+/-! ## The coins are the arena's copies -/
+
+open PanZk.Zkvm.TransparentOpening (openingPlan planChecked planChecked_facts laneCalls)
+open PanZk.Zkvm.TransparentOpeningSound (coinsAt)
+open PanZk.Zkvm.TransparentRun (heapStream)
+open PanZk.Zkvm.TransparentDuplex (realSponge)
+
+theorem cursorRun_inst (W : Nat → BitVec 64) : ∀ (l : List OEv) (c : TransparentVm.Cursor),
+    (cursorRun (l.map (OEv.inst W)) c).doffs = (oCursor l c).1 ∧
+      (cursorRun (l.map (OEv.inst W)) c).calls = (oCursor l c).2
+  | [], _ => ⟨rfl, rfl⟩
+  | .abs _ :: es, c => by
+    obtain ⟨h1, h2⟩ := cursorRun_inst W es c.absorb.1
+    exact ⟨h1, by simp only [List.map_cons, OEv.inst, cursorRun, oCursor, h2]⟩
+  | .draw :: es, c => by
+    obtain ⟨h1, h2⟩ := cursorRun_inst W es c.draw.2.1
+    exact ⟨by simp only [List.map_cons, OEv.inst, cursorRun, oCursor, h1],
+      by simp only [List.map_cons, OEv.inst, cursorRun, oCursor, h2]⟩
+
+theorem absorbs_inst (W : Nat → BitVec 64) : ∀ (l : List OEv), absorbs (l.map (OEv.inst W)) = (absOffs l).map (wordOf W)
+  | [] => rfl
+  | .abs _ :: es => by simp only [List.map_cons, OEv.inst, absorbs, absOffs, absorbs_inst W es]
+  | .draw :: es => by simp only [List.map_cons, OEv.inst, absorbs, absOffs, absorbs_inst W es]
+
+theorem mkCoins_congr (r : Row) (x y : Nat → Nat) (qs : List Nat) (h : ∀ k < coinWords r, x k = y k) :
+    mkCoins r x qs = mkCoins r y qs := by
+  unfold mkCoins extN
+  unfold coinWords at h
+  congr 1
+  · rw [h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega), h 4 (by omega)]
+  · rw [h 5 (by omega), h 6 (by omega), h 7 (by omega), h 8 (by omega), h 9 (by omega)]
+  · congr 1
+    · apply List.map_congr_left
+      intro j hj
+      have := List.mem_range.mp hj
+      have hF : r.folds.sum ≥ j + 1 := this
+      rw [h (10 + 10 * j) (by omega), h (10 + 10 * j + 1) (by omega), h (10 + 10 * j + 2) (by omega),
+        h (10 + 10 * j + 3) (by omega), h (10 + 10 * j + 4) (by omega), h (15 + 10 * j) (by omega),
+        h (15 + 10 * j + 1) (by omega), h (15 + 10 * j + 2) (by omega), h (15 + 10 * j + 3) (by omega),
+        h (15 + 10 * j + 4) (by omega)]
+    · apply List.map_congr_left
+      intro j hj
+      have := List.mem_range.mp hj
+      rw [h (10 + 10 * r.folds.sum + 5 * j) (by omega), h (10 + 10 * r.folds.sum + 5 * j + 1) (by omega),
+        h (10 + 10 * r.folds.sum + 5 * j + 2) (by omega), h (10 + 10 * r.folds.sum + 5 * j + 3) (by omega),
+        h (10 + 10 * r.folds.sum + 5 * j + 4) (by omega)]
+  · exact h _ (by omega)
+
+theorem toNat_and_mask (x : BitVec 64) (b : Nat) (hb : b < 64) :
+    (x &&& BitVec.ofNat 64 (if b = 0 then 0 else 2 ^ b - 1)).toNat = if b = 0 then 0 else x.toNat % 2 ^ b := by
+  by_cases h0 : b = 0
+  · simp [h0]
+  · rw [ite_eq_right h0, ite_eq_right h0, BitVec.toNat_and, BitVec.toNat_ofNat,
+      Nat.mod_eq_of_lt (show 2 ^ b - 1 < 2 ^ 64 by
+        have := Nat.pow_lt_pow_right (show 1 < 2 by decide) hb; omega),
+      Nat.and_two_pow_sub_one_eq_mod]
+
+/-- **The coins the bound verifier draws are the arena's copies.** For a row whose plan the
+emitter checks (`planChecked`, `coinsChecked`), if the transcript chain of the opening's plan
+meets `TxCalls` over the real sponge from the 25 words `st` (`SemVmTranscriptSound.txPlan_sound`
+gives it from the chain's record), then from any sponge state whose lanes are `st`, the coins
+`coinsBound` draws on the proof the arena holds are `coinsAt`: the copies of the drawn words at
+the positions the field half reads them, and the query words.
+
+Who discharges the hypotheses: `hplan` and `hco` are decided by the emitter on the plan it writes;
+`hcalls` is `txPlan_sound` for the record of the transcript chain the opening's entry calls with
+the state at its state cell; `hst` relates `ks` to that state. -/
+theorem coins_eq (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (ks : KeccakState) (st : List (BitVec 64))
+    (hst : ∀ j < 25, lanesOf ks j = st.getD j 0#64) (hplan : planChecked (openingPlan r) = true)
+    (hco : coinsChecked r (openingPlan r) = true)
+    (hcalls : PanZk.Zkvm.SemVmTranscript.TxCalls (realSponge 12 0x1F) heap (openingPlan r).stream (openingPlan r).arena
+      (openingPlan r).chals
+      (BitVec.ofNat 64 (if (openingPlan r).bits = 0 then 0 else 2 ^ (openingPlan r).bits - 1))
+      (BitVec.ofNat 64 (if (openingPlan r).powBits = 0 then 0 else 2 ^ (openingPlan r).powBits - 1))
+      (openingPlan r).lanes st) :
+    coinsBound r (arenaProof r heap) (resumed ks) = coinsAt r (heapStream heap 0#64) := by
+  have hpf := coinsBound_runT r (heapStream heap 0#64) (openingPlan r).offsets (arenaProof r heap) rfl
+    (fun i => by
+      show ((openingPlan r).offsets.sumcheck.map _).getD i _ = _
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map]
+      cases (openingPlan r).offsets.sumcheck[i]? <;> rfl)
+    (fun i => by
+      show ((openingPlan r).offsets.terms.map _).getD i _ = _
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map]
+      cases (openingPlan r).offsets.terms[i]? <;> rfl)
+    (fun s => by
+      show ((openingPlan r).offsets.innerRoots.map _).getD s _ = _
+      rw [List.getD_eq_getElem?_getD, List.getElem?_map]
+      cases (openingPlan r).offsets.innerRoots[s]? <;> rfl)
+    rfl rfl (resumed ks)
+  rw [hpf]
+  have hbb : Dsig.Spine.BinPcsVerify.bindBound (resumed ks) = resumed ks := rfl
+  rw [hbb]
+  simp only [coinsChecked, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, List.all_eq_true] at hco
+  obtain ⟨⟨⟨⟨⟨⟨⟨habs, hcl⟩, hpos⟩, hlen⟩, hq⟩, hb64⟩, -⟩, hbits⟩ := hco
+  obtain ⟨n, hn⟩ : ∃ n, (absOffs (coinsO r (openingPlan r).offsets)).length = n := ⟨_, rfl⟩
+  rw [hn] at habs
+  have hA : ∀ k (h : k < (absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst (heapStream heap 0#64)))).length),
+      heapStream heap 0#64 k = (absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst (heapStream heap 0#64))))[k] := by
+    intro k h
+    have e : absorbs ((coinsO r (openingPlan r).offsets).map (OEv.inst (heapStream heap 0#64))) =
+        (List.range n).map (heapStream heap 0#64) := by
+      rw [absorbs_inst, habs, List.map_map]; rfl
+    simp only [e, List.getElem_map, List.getElem_range]
+  have hsim : Sim (resumed ks).d ⟨st, [], false, 0⟩ :=
+    ⟨fun j hj => hst j hj, rfl, by simp [resumed], rfl, rfl, fun h => absurd h (by simp [resumed])⟩
+  obtain ⟨hDlen, hDk⟩ := runT_draws _ _ hA (resumed ks) st hsim
+  obtain ⟨hdo, hca⟩ := cursorRun_inst (heapStream heap 0#64) (coinsO r (openingPlan r).offsets) {}
+  rw [hdo, hca, hcl] at hDk
+  rw [hdo] at hDlen
+  obtain ⟨hC, -, -, -, -⟩ := planChecked_facts _ hplan
+  obtain ⟨R1, -, -, R4⟩ := TransparentOpeningSound.txCalls_real 12 0x1F heap _ _ _ _ _ _ st 0 0 hcalls hC
+  unfold coinsAt
+  generalize (runT ((coinsO r (openingPlan r).offsets).map (OEv.inst (heapStream heap 0#64))) (resumed ks)).1 = D
+    at hDlen hDk ⊢
+  generalize (oCursor (coinsO r (openingPlan r).offsets) {}).1 = ds at hDlen hDk hlen hpos hq
+  generalize squeezedFrom (perm 12) (heapStream heap 0#64) (laneCalls (openingPlan r).lanes) st 0 0 = Dsq at hDk R1 R4
+  generalize heapStream heap 0#64 = W at R1 R4 ⊢
+  have hcopy : ∀ k, k < coinWords r + r.queries → W (copyPos (openingPlan r).arena (ds.getD k 0)) = (D.getD k 0).toBitVec := by
+    intro k hk
+    obtain ⟨e1, e2⟩ := hDk k (by omega)
+    rw [e1]
+    have h1 := R1 (ds.getD k 0 / 17) (ds.getD k 0 % 17) (Nat.zero_le _) (by omega) (Nat.mod_lt _ (by decide))
+    rw [show 17 * (ds.getD k 0 / 17) + ds.getD k 0 % 17 = ds.getD k 0 by omega] at h1
+    exact h1
+  have hcp : ∀ k < coinWords r, (coinPos r (openingPlan r)).getD k 0 = copyPos (openingPlan r).arena (ds.getD k 0) := by
+    intro k hk
+    rw [← hpos, List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_take, ite_eq_left hk,
+      List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (show k < ds.length by omega)]
+    rfl
+  rw [mkCoins_congr r _ (fun k => (W ((coinPos r (openingPlan r)).getD k 0)).toNat) _ (fun k hk => by
+    show _ = (W ((coinPos r (openingPlan r)).getD k 0)).toNat
+    rw [hcp k hk, hcopy k (by omega), UInt64.toNat_toBitVec])]
+  refine congrArg (mkCoins r _) ?_
+  apply List.map_congr_left
+  intro i hi
+  obtain ⟨hmem, hqb⟩ := hq i hi
+  have hi' := List.mem_range.mp hi
+  obtain ⟨e1, e2⟩ := hDk (coinWords r + i) (by omega)
+  have h4 := R4 (ds.getD (coinWords r + i) 0 / 17) (Nat.zero_le _) (by omega)
+    (ds.getD (coinWords r + i) 0 % 17, i) (List.elem_iff.mp hmem) (Nat.mod_lt _ (by decide))
+  have hqB : SemVmTranscript.qBase (openingPlan r).arena
+      (SemVmTranscript.blockWords (openingPlan r).chals (ds.getD (coinWords r + i) 0 / 17)).2 =
+      qBaseOf (openingPlan r).arena
+      (SemVmTranscript.blockWords (openingPlan r).chals (ds.getD (coinWords r + i) 0 / 17)).2 := rfl
+  rw [hqB, hqb, show 17 * (ds.getD (coinWords r + i) 0 / 17) + ds.getD (coinWords r + i) 0 % 17 =
+    ds.getD (coinWords r + i) 0 by omega, ← e1] at h4
+  rw [← h4, toNat_and_mask _ _ hb64, UInt64.toNat_toBitVec, qv, hbits]
+
+#assert_std_axioms cursorRun_inst absorbs_inst mkCoins_congr toNat_and_mask coins_eq
 
 end PanZk.Zkvm.TransparentOpeningCoins

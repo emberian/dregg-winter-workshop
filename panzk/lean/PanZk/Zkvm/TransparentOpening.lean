@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentRun
+import PanZk.Zkvm.TransparentVm
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.BinExtVole
 
@@ -123,6 +124,109 @@ theorem planChecked_facts (p : TxPlan) (h : planChecked p = true) :
     List.isEmpty_eq_false_iff, Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq] at h
   obtain ⟨⟨⟨⟨hc, h16⟩, hne⟩, hn⟩, hpow⟩ := h
   exact ⟨contig_of_contigB _ _ _ hc, h16, hne, hn, fun c hc hname => (hpow c hc).resolve_left (by simp [hname])⟩
+
+/-! ## The opening's coins, decided on the plan
+
+`coinsO r offs` is the event list of `BinPcsVerify.coinsBound` over the arena
+offsets the plan gives the proof's fields (`TransparentOpeningCoins.
+coinsBound_runT`). Run on the verifier's cursor (`oCursor`, the cursor of
+`TransparentVm`), it gives the duplex calls and the offset of every drawn
+word in the drawn stream. `coinsChecked` decides, on the row and the plan the
+emitter writes, that the absorbed words are the arena's words `0, 1, 2, ..` in
+order, that the cursor's calls are the plan's call lanes, that the arena
+copy of every drawn word before the queries is where `coinPos` (the
+challenge positions the field half reads, `fdShape`) puts it, and that every
+query's word is a query word of its block at its arena query word. -/
+
+/-- A transcript event over the arena: absorb the word at an offset (`none`: a zero word), or draw. -/
+inductive OEv where
+  | abs (o : Option Nat)
+  | draw
+
+def wordsO (o : Option Nat) (n : Nat) : List OEv := (List.range n).map fun i => .abs (o.map (· + i))
+def drawsO (n : Nat) : List OEv := List.replicate n .draw
+def pairO (o : Option Nat) : List OEv := wordsO o 5 ++ wordsO (o.map (· + 5)) 5
+def foldRoundO (offs : StreamOffsets) (i : Nat) : List OEv :=
+  pairO offs.sumcheck[i]? ++ pairO offs.terms[i]? ++ drawsO 10
+def tailRoundO (offs : StreamOffsets) (i : Nat) : List OEv := pairO offs.sumcheck[i]? ++ drawsO 5
+def roundsO {α : Type} (f : Nat → List α) : Nat → Nat → List α
+  | _, 0 => []
+  | i, n + 1 => f i ++ roundsO f (i + 1) n
+def stagesO (offs : StreamOffsets) (nStages : Nat) : List Nat → Nat → Nat → List OEv
+  | [], _, _ => []
+  | k :: ks, s, i => roundsO (foldRoundO offs) i k ++
+      (if s + 1 < nStages then wordsO offs.innerRoots[s]? 6 else []) ++ stagesO offs nStages ks (s + 1) (i + k)
+def lanesO (offs : StreamOffsets) : List OEv :=
+  offs.lanes.flatMap fun o => (List.range 64).flatMap fun u => wordsO (some (o + 5 * u)) 5
+def finalO (r : Row) (offs : StreamOffsets) : List OEv :=
+  (List.range (2 ^ r.finalVars + 1)).flatMap fun i => wordsO (some (offs.finalPos + 5 * i)) 5
+
+/-- **The opening's transcript over its arena.** -/
+def coinsO (r : Row) (offs : StreamOffsets) : List OEv :=
+  lanesO offs ++ drawsO 10 ++ stagesO offs r.folds.length r.folds 0 0 ++ finalO r offs ++
+    roundsO (tailRoundO offs) (Dsig.Spine.BinPcsVerify.totalFolds r) r.finalVars ++ [.abs (some offs.noncePos), .draw] ++
+      drawsO r.queries
+
+/-- The drawn words before the queries. -/
+def coinWords (r : Row) : Nat := 11 + 10 * r.folds.sum + 5 * r.finalVars
+
+/-- The field value of five words from `k` of a word sequence. -/
+def extN (x : Nat → Nat) (k : Nat) : BinExt320 :=
+  BinExt320.ofWords (x k) (x (k + 1)) (x (k + 2)) (x (k + 3)) (x (k + 4))
+
+/-- The coins at positions of a word sequence: `eta` at `0`, `alpha` at `5`, fold round `j`'s
+`(alpha_j, beta_j)` at `10 + 10 j` and `15 + 10 j`, tail round `j`'s `r_j` at
+`10 + 10 F + 5 j` (`F` the fold rounds), the grinding word after them, and the queries `qs`. -/
+def mkCoins (r : Row) (x : Nat → Nat) (qs : List Nat) : Dsig.Spine.BinPcsVerify.Coins :=
+  ⟨extN x 0, extN x 5,
+    (List.range r.folds.sum).map (fun j => (extN x (10 + 10 * j), extN x (15 + 10 * j))) ++
+      (List.range r.finalVars).map (fun j => (extN x (10 + 10 * r.folds.sum + 5 * j), Dsig.Piop.CommRingOps.zero)),
+    x (10 + 10 * r.folds.sum + 5 * r.finalVars), qs⟩
+
+/-- The verifier's cursor over arena events: the drawn words' offsets in the drawn stream and the
+calls (`TransparentDuplex.cursorRun`'s `doffs` and `calls`). -/
+def oCursor : List OEv → TransparentVm.Cursor → List Nat × List (Nat × Bool)
+  | [], _ => ([], [])
+  | .abs _ :: es, c => ((oCursor es c.absorb.1).1, c.absorb.2 ++ (oCursor es c.absorb.1).2)
+  | .draw :: es, c => (c.draw.1 :: (oCursor es c.draw.2.1).1, c.draw.2.2 ++ (oCursor es c.draw.2.1).2)
+
+/-- The offsets of the absorbed words of arena events, in order. -/
+def absOffs : List OEv → List (Option Nat)
+  | [] => []
+  | .abs o :: es => o :: absOffs es
+  | .draw :: es => absOffs es
+
+/-- The arena word holding a copy of drawn word `d` (17 rate words to a block, 18 words apart). -/
+def copyPos (ar : TxArena) (d : Nat) : Nat := ar.oBase + 18 * (d / 17) + d % 17
+
+/-- The arena words of the coins before the queries, as the field half reads them: `eta`,
+`alpha`, each fold round's `alpha_j` and `beta_j`, each tail round's `r_j`, five words each, and
+the grinding word. -/
+def coinPos (r : Row) (p : TxPlan) : List Nat :=
+  let fd := fdShape r p
+  let e (o : Nat) : List Nat := (List.range 5).map (o + ·)
+  e fd.eta ++ e fd.alpha ++ (List.range r.folds.sum).flatMap (fun j => e (fd.as.getD j 0) ++ e (fd.bs.getD j 0)) ++
+    (List.range r.finalVars).flatMap (fun j => e (fd.rs.getD j 0)) ++ [(chalWordPos p "pow").headD 0]
+
+/-- The arena word the query words of a block are read from (`SemVmTranscriptSound.qBase`). -/
+def qBaseOf (ar : TxArena) (qs : List (Nat × Nat)) : Nat :=
+  match qs.head? with
+  | some (w0, i0) => ar.qW + i0 - w0
+  | none => ar.qW
+
+/-- **What the emitter decides of the opening's coins**, on its row and plan. -/
+def coinsChecked (r : Row) (p : TxPlan) : Bool :=
+  let evs := coinsO r p.offsets
+  let cr := oCursor evs {}
+  absOffs evs == (List.range (absOffs evs).length).map some &&
+    cr.2 == laneCalls p.lanes &&
+    (cr.1.take (coinWords r)).map (copyPos p.arena) == coinPos r p &&
+    cr.1.length == coinWords r + r.queries &&
+    (List.range r.queries).all (fun i =>
+      let d := cr.1.getD (coinWords r + i) 0
+      let qs := (blockWords p.chals (d / 17)).2
+      qs.contains (d % 17, i) && qBaseOf p.arena qs + d % 17 == p.arena.qW + i) &&
+    decide (p.bits < 64) && decide (p.powBits < 64) && p.bits == Dsig.Spine.BinPcsVerify.d0 r - r.folds.headD 0
 
 /-- Word offsets in the opening's arena of its start state, its root and its
 claim. -/
