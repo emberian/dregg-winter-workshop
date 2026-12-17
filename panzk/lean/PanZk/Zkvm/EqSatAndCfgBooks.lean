@@ -268,17 +268,14 @@ theorem wph_hash8W {heap : BitVec 64 → BitVec 64 × BitVec 64}
     SemWPH heap sponge CallOk V g gVal n es (hash8W w0 w1 w2 w3 w4 w5 w6 w7) (fun out n' _ =>
       n < n' ∧ out.1.id < n' ∧ out.2.1.id < n' ∧ out.2.2.1.id < n' ∧ out.2.2.2.id < n' ∧
       (gVal = true →
-        ∃ r : Reply,
-          sponge ([V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] ++ r) ∧
-          V out.1.id = r.getD 0 0#64 ∧
-          V out.2.1.id = r.getD 1 0#64 ∧
-          V out.2.2.1.id = r.getD 2 0#64 ∧
-          V out.2.2.2.id = r.getD 3 0#64)) := by
+        sponge ([V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] ++
+          [V out.1.id, V out.2.1.id, V out.2.2.1.id, V out.2.2.2.id]))) := by
   refine (wp_hash8W h0 h1 h2 h3 h4 h5 h6 h7).weaken fun out n' es' _ ⟨hn, h1, h2, h3, h4, hT, _⟩ hR _ => ?_
   refine ⟨hn, h1, h2, h3, h4, fun hgT => ?_⟩
   obtain ⟨hlog, hv0, hv1, hv2, hv3⟩ := hT hgT
   have hm := hR _ (by rw [hlog]; exact List.mem_append_right _ List.mem_cons_self)
-  exact ⟨es.reply, hm, hv0, hv1, hv2, hv3⟩
+  rw [hv0, hv1, hv2, hv3]
+  exact replyOk_hash4 hm
 
 theorem wph_callW {heap : BitVec 64 → BitVec 64 × BitVec 64}
     {sponge : List (BitVec 64) → Prop} {CallOk : SRec → Prop}
@@ -4063,11 +4060,8 @@ theorem lcrsCfgBook_sound
           exact ⟨fIn, _, fOut, hI⟩
         · sem_solve [m0, m1, LcrsMeta0.unpack, LcrsMeta1.unpack]
         · sem_solve []
-          obtain ⟨_, _, _, _, _, r, hsp, ho0, ho1, ho2, ho3⟩ :=
-            ‹_ ∧ _ ∧ _ ∧ _ ∧ _ ∧ ∃ r : Reply, sponge _ ∧ _ ∧ _ ∧ _ ∧ _›
-          exact ⟨_, _, r, hsp,
-            (by rw [Prod.mk.injEq]; exact ⟨ho0, ho1⟩),
-            (by rw [Prod.mk.injEq]; exact ⟨ho2, ho3⟩)⟩)
+          obtain ⟨_, _, _, _, _, hsp⟩ := ‹_ ∧ _ ∧ _ ∧ _ ∧ _ ∧ sponge (_ ++ [_, _, _, _])›
+          exact ⟨_, _, _, hsp, rfl, rfl⟩)
     obtain ⟨hNrPos, hNnPos, hNlLe, hLeafCall, hIntCall, hRootSpan, hSponge⟩ := hroot
     have hWf0 := LcrsMeta0.unpack_wf rec.arg0
     have hWf1 := LcrsMeta1.unpack_wf rec.arg1

@@ -1640,7 +1640,7 @@ theorem wp_hash8W {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} 
     SemWP V g gVal n es (hash8W w0 w1 w2 w3 w4 w5 w6 w7) (fun out n' es' =>
       n < n' ∧ out.1.id < n' ∧ out.2.1.id < n' ∧ out.2.2.1.id < n' ∧ out.2.2.2.id < n' ∧
       (gVal = true →
-        es'.log = es.log ++ [(.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id], es.reply)] ∧
+        es'.log = es.log ++ [(.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] 4, es.reply)] ∧
         V out.1.id = es.reply.getD 0 0#64 ∧
         V out.2.1.id = es.reply.getD 1 0#64 ∧
         V out.2.2.1.id = es.reply.getD 2 0#64 ∧
@@ -1663,7 +1663,7 @@ theorem wp_hash8W {V : Nat → BitVec 64} {g : W .mask} {gVal : Bool} {n : Nat} 
   refine ⟨by show n < n + 4; omega, by show n < n + 4; omega, by show n + 1 < n + 4; omega,
     by show n + 2 < n + 4; omega, by show n + 3 < n + 4; omega, fun hgT => ?_, fun hgF => ?_⟩
   · have hrT : es.runs (es.v g.id) = true := hruns.trans hgT
-    have hes' : es' = (es.ask (.hash (ins.map es.v))).pushAll
+    have hes' : es' = (es.ask (.hash (ins.map es.v) 4)).pushAll
         [es.reply.getD 0 0#64, es.reply.getD 1 0#64, es.reply.getD 2 0#64, es.reply.getD 3 0#64] := by
       simp only [es', estep, hashOp, hrT, ↓reduceIte]
     have hins : ins.map es.v = [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] := by

@@ -641,6 +641,66 @@ def PermReal (rounds : Nat) (io : List (BitVec 64)) : Prop :=
   io.length = 50 ∧ ∀ i, i < 25 →
     io.getD (25 + i) 0#64 = keccakPRounds rounds rounds (fun j => if j < 25 then io.getD j 0#64 else 0#64) i
 
+/-- **An instance's width names its kind.** An instance of the relation `trace_sound_real` exports
+that is not 50 words long is a one-block sponge instance. -/
+theorem spongeReal_of_length {rounds : Nat} {dom : UInt8} {io : List (BitVec 64)}
+    (h : SpongeReal rounds dom io ∨ PermReal rounds io) (hl : io.length ≠ 50) : SpongeReal rounds dom io :=
+  h.resolve_right fun hp => hl hp.1
+
+/-- An instance of the relation `trace_sound_real` exports that is not 12 words long is a
+permutation instance. -/
+theorem permReal_of_length {rounds : Nat} {dom : UInt8} {io : List (BitVec 64)}
+    (h : SpongeReal rounds dom io ∨ PermReal rounds io) (hl : io.length ≠ 12) : PermReal rounds io :=
+  h.resolve_left fun hs => hl hs.1
+
+/-- The four output words of the one-block sponge on the eight words `inp`. -/
+def spongeOutOf (rounds : Nat) (dom : UInt8) (inp : List (BitVec 64)) : List (BitVec 64) :=
+  (List.range 4).map fun j => keccakPRounds rounds rounds (sponge64InitState dom fun i => inp.getD i 0#64) j
+
+/-- **A one-block sponge instance on eight input words is its function's value**: the words after
+the inputs are `spongeOutOf` of them. -/
+theorem spongeReal_append {rounds : Nat} {dom : UInt8} {inp out : List (BitVec 64)} (hinp : inp.length = 8)
+    (h : SpongeReal rounds dom (inp ++ out)) : out = spongeOutOf rounds dom inp := by
+  obtain ⟨hl, hv⟩ := h
+  have hout : out.length = 4 := by rw [List.length_append, hinp] at hl; omega
+  have hinit : sponge64InitState dom (fun i => (inp ++ out).getD i 0#64) =
+      sponge64InitState dom (fun i => inp.getD i 0#64) := by
+    funext j
+    unfold sponge64InitState
+    split
+    · simp only [List.getD_eq_getElem?_getD]
+      rw [List.getElem?_append_left (by omega)]
+    · rfl
+  apply List.ext_getElem (by simp [spongeOutOf, hout])
+  intro j h1 _
+  have := hv j (by omega)
+  rw [hinit] at this
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append_right (show inp.length ≤ 8 + j by omega),
+    hinp, show 8 + j - 8 = j by omega, List.getElem?_eq_getElem h1, Option.getD_some] at this
+  simp [spongeOutOf, this]
+
+/-- **A one-block hash query of the exported semantics is answered by the sponge.** Over the
+relation `trace_sound_real` exports, a reply that `ReplyOk` allows to a hash query on eight input
+words with four outputs (`SOp.hash`, `SP.hash64`) is `spongeOutOf` of the inputs: the query fixes
+the reply's width, and 12 words are not a permutation instance's 50. -/
+theorem replyOk_hash_real {heap : BitVec 64 → BitVec 64 × BitVec 64} {rounds : Nat} {dom : UInt8}
+    {ins r : List (BitVec 64)} (hin : ins.length = 8)
+    (h : ReplyOk heap (fun io => SpongeReal rounds dom io ∨ PermReal rounds io) (.hash ins 4, r)) :
+    SpongeReal rounds dom (ins ++ r) ∧ r = spongeOutOf rounds dom ins := by
+  obtain ⟨hl, hsp⟩ := h
+  have hs := spongeReal_of_length hsp (by rw [List.length_append, hin, hl]; decide)
+  exact ⟨hs, spongeReal_append hin hs⟩
+
+/-- **A permutation query of the exported semantics is answered by the permutation.** Over the
+relation `trace_sound_real` exports, a reply that `ReplyOk` allows to a hash query on 25 input
+words with 25 outputs (`SP.perm`) makes a permutation instance. -/
+theorem replyOk_perm_real {heap : BitVec 64 → BitVec 64 × BitVec 64} {rounds : Nat} {dom : UInt8}
+    {ins r : List (BitVec 64)} (hin : ins.length = 25)
+    (h : ReplyOk heap (fun io => SpongeReal rounds dom io ∨ PermReal rounds io) (.hash ins 25, r)) :
+    PermReal rounds (ins ++ r) := by
+  obtain ⟨hl, hsp⟩ := h
+  exact permReal_of_length hsp (by rw [List.length_append, hin, hl]; decide)
+
 /-- **A sponge record of a satisfying witness is the sponge of its inputs**
 (`keccakSponge64_sound`). -/
 theorem sponge_row_real (rounds : Nat) (dom : UInt8) (v : Nat → BitVec 64)
@@ -687,7 +747,7 @@ theorem spongeRel_real (T : Trace) (rounds : Nat) (dom : UInt8)
 theorem replyOk_mono {heap : BitVec 64 → BitVec 64 × BitVec 64} {sp sp' : List (BitVec 64) → Prop}
     (h : ∀ io, sp io → sp' io) (q : Query × Reply) (hq : ReplyOk heap sp q) : ReplyOk heap sp' q := by
   obtain ⟨q, r⟩ := q
-  cases q <;> first | exact h _ hq | exact hq
+  cases q <;> first | exact ⟨hq.1, h _ hq.2⟩ | exact hq
 
 /-- **The book's semantics grows with the sponge**: a record that derives over a sponge derives
 over any sponge that allows at least its instances. -/
@@ -726,6 +786,7 @@ theorem links_book_sound_real (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ s
 
 #assert_std_axioms exec_gives_hLook exec_gives_root arena_gives_hArena arena_gives_entry hash_gives_hLookHash
   adj_gives_AdjFact static_gives_StaticFact table_gives_TableFact aligned_gives_AlignedFact links_book_sound
-  links_entry_sound sponge_row_real spongeRel_real bookSem_mono links_book_sound_real
+  links_entry_sound sponge_row_real spongeRel_real bookSem_mono links_book_sound_real spongeReal_of_length
+  permReal_of_length spongeReal_append replyOk_hash_real replyOk_perm_real
 
 end PanZk.Zkvm.SemVmLinks

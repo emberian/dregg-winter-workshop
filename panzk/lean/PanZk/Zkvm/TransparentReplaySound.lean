@@ -439,12 +439,12 @@ theorem step_sat (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (B
       · rw [hold c hc] at hbit
         exact absurd (runs_of_bit es _ hst hbit) hen
   | hashAl ins nout =>
-    refine push_facts heap sponge es (es.ask (.hash (ins.map es.v))) xs _
+    refine push_facts heap sponge es (es.ask (.hash (ins.map es.v) nout)) xs _
       ((List.range nout).map fun i => es.reply.getD i 0#64) nout
       (fun L w => OpSat heap sponge L w es.vals.length (.hashAl ins nout)) rfl
       (by rw [List.length_map, List.length_range]) rfl (List.prefix_append _ _) (fun hst hlog => ?_)
     have hr : sponge (ins.map es.v ++ es.reply) :=
-      hlog (.hash (ins.map es.v), es.reply) (List.mem_append_right _ (List.mem_singleton.mpr rfl))
+      (hlog (.hash (ins.map es.v) nout, es.reply) (List.mem_append_right _ (List.mem_singleton.mpr rfl))).2
     refine ⟨hst, fun _ _ w hold hnew hins => ⟨es.reply, ?_, ?_⟩⟩
     · rw [List.map_congr_left (fun i hi => hold i (hins i hi))]
       exact hr
