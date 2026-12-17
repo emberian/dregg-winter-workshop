@@ -61,7 +61,8 @@ try {
   }
   await page.goto(url + "/" + steps[1].tx);
   await detail.getByText(steps[1].tx).waitFor();
-  assert.equal(await page.locator('.df-tabs a[aria-current="page"]').textContent(), "Ethereum Sepolia");
+  assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Wallet");
+  assert.equal(await page.locator('.df-tabs a[aria-current="page"]').textContent(), "Ethereum activity");
   assert.equal(await rows.count(), 5);
   assert.match(await rows.first().innerText(), /Included/);
   assert.match(await rows.nth(1).innerText(), /Safe/);
@@ -86,7 +87,7 @@ try {
   assert.equal(await rows.count(), 0);
   assert.equal(requests.length, reads);
 
-  // The image picker uses pushState to preserve the player; it stays in Workshop › Walkthroughs.
+  // The image picker uses pushState to preserve the player; it stays in Proofs › Walkthroughs.
   await page.goto(origin + "/#image/sepolia");
   const picker = page.getByRole("combobox", { name: "Computation", exact: true });
   await page.locator("#image-view .eth-image").waitFor();
@@ -96,7 +97,8 @@ try {
   await page.waitForURL(/#image\/tx%2F/);
   await picker.selectOption({label: "Ethereum Sepolia"});
   await page.waitForURL(/#image\/sepolia$/);
-  assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Workshop");
+  assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Proofs");
+  assert.equal(await page.locator('.df-tabs a[aria-current="page"]').textContent(), "Walkthroughs");
 
   // Exercise a partial lease and a later refund with the opening filtered out.
   const channel = "0x" + "a".repeat(64);
