@@ -458,8 +458,74 @@ theorem batch_claims (n : Nat) (x s : Nat → E) (ne : ∃ i, i < n ∧ x i ≠ 
     rw [← sumTo_sub]; exact sumTo_congr fun t _ => by grind
   rw [hs, e]; grind
 
+/-! ## The batching coin and the index rounds together -/
+
+/-- The batching coins that carry claims of which some is false to a true
+    batched claim: `g` such that some `x i ≠ s i` below `n` and
+    `sum_i g^i x_i = sum_i g^i s_i`. It reads only `x` and `s`, so it is fixed
+    before `gamma` is drawn. -/
+def batchExc (n : Nat) (x s : Nat → E) (g : E) : Bool :=
+  (List.range n).any (fun i => decide (x i ≠ s i)) &&
+    decide (sumTo (fun i => g ^ i * x i) n = sumTo (fun i => g ^ i * s i) n)
+
+/-- At most `n - 1` coins of any duplicate-free list are exceptional for the
+    batching (`batch_claims`; none when every claim holds). -/
+theorem batchExc_bound (n : Nat) (x s : Nat → E) (S : List E) (nd : S.Nodup) :
+    (S.filter (batchExc n x s)).length ≤ n - 1 := by
+  by_cases ne : ∃ i, i < n ∧ x i ≠ s i
+  · refine Nat.le_trans (Twist.length_filter_mono S _ _ fun g _ hg => ?_) (batch_claims n x s ne S nd)
+    simp only [batchExc, Bool.and_eq_true] at hg
+    exact hg.2
+  · rw [List.filter_eq_nil_iff.mpr fun g _ hg => ne ?_]
+    · exact Nat.zero_le _
+    · simp only [batchExc, Bool.and_eq_true, List.any_eq_true, List.mem_range, decide_eq_true_eq] at hg
+      exact hg.1
+
+theorem pair_scale (p w : ι → E) (c : E) : ∀ idx : List ι, pair p (fun x => c * w x) idx = c * pair p w idx
+  | [] => by simp only [pair]; grind
+  | i :: idx => by simp only [pair]; rw [pair_scale p w c idx]; grind
+
+/-- **The forest opening's claims from the one remaining claim.** Tables
+    `p_i` with weights `W_i` and claims `s_i`, `i < 2^k`, batched by `g`
+    (weights `g^i W_i`, first claim `sum_i g^i s_i`) and bound by the `k`
+    index rounds with messages `(c0 j, c2 j)` and coins `r j`: if `g` is not
+    exceptional for the batching (`batchExc`), no round's coin is in its
+    round's `exc`, and the last claim is `pair` of the combined table
+    `sum_i e_i p_i` with the combined weight `sum_i e_i g^i W_i`
+    (`remaining`), then every table's claim holds: `<p_i, W_i> = s_i`.
+
+    Who discharges the hypotheses: `hg` by `gamma` being drawn after the
+    tables and claims are fixed (at most `2^k - 1` coins, `batchExc_bound`);
+    `fresh` by each `r j` being drawn after the round's message (at most two
+    coins each, `exc_bound`; over adaptive messages `rounds_count`); `last` is
+    what an opening of the one combined table at the remaining claim
+    establishes, together with each `p_i` being the table its root commits
+    to (the proximity of the combined stage-0 word). -/
+theorem forest_claims (k : Nat) (idx : List ι) (p W : Nat → ι → E) (s : Nat → E) (g : E) (c0 c2 r : Nat → E)
+    (hg : batchExc (2 ^ k) (fun i => pair (p i) (W i) idx) s g = false)
+    (fresh : ∀ j, j < k → exc (k - 1 - j) idx (after p r j) (after (fun i x => g ^ i * W i x) r j)
+      (claims (sumTo (fun i => g ^ i * s i) (2 ^ k)) c0 c2 r j) (c0 j) (c2 j) (r j) = false)
+    (last : claims (sumTo (fun i => g ^ i * s i) (2 ^ k)) c0 c2 r k =
+      pair (fun x => sumTo (fun i => coef r k i * p i x) (2 ^ k))
+        (fun x => sumTo (fun i => coef r k i * (g ^ i * W i x)) (2 ^ k)) idx) :
+    ∀ i, i < 2 ^ k → pair (p i) (W i) idx = s i := by
+  intro i hi
+  refine Decidable.byContradiction fun hne => ?_
+  have htot : total k p (fun i x => g ^ i * W i x) idx ≠ sumTo (fun i => g ^ i * s i) (2 ^ k) := by
+    intro e
+    have hsum : sumTo (fun i => g ^ i * pair (p i) (W i) idx) (2 ^ k) = sumTo (fun i => g ^ i * s i) (2 ^ k) := by
+      rw [← e, total]; exact sumTo_congr fun a _ => (pair_scale (p a) (W a) (g ^ a) idx).symm
+    have hb : batchExc (2 ^ k) (fun i => pair (p i) (W i) idx) s g = true := by
+      simp only [batchExc, Bool.and_eq_true, List.any_eq_true, List.mem_range, decide_eq_true_eq]
+      exact ⟨⟨i, hi, hne⟩, hsum⟩
+    rw [hg] at hb
+    exact Bool.false_ne_true hb
+  have hr := rounds_sound k idx p (fun i x => g ^ i * W i x) _ c0 c2 r htot fresh
+  rw [remaining p r k, remaining (fun i x => g ^ i * W i x) r k] at hr
+  exact hr last
+
 #assert_std_axioms level_bound level_complete exc_bound rounds_sound rounds_complete rounds_count
-  remaining batch_bound batch_claims
+  remaining batch_bound batch_claims batchExc_bound pair_scale forest_claims
 
 /-! ## The circuit's rows, in these terms
 
@@ -516,7 +582,36 @@ theorem head_check_remaining (hd : d.Lawful) (hone : d.ext 1 0 0 0 0 = 1) (seg :
       from rfl]
     grind
 
-#assert_std_axioms claims_sentAll head_claim_rounds head_weights_coef head_check_remaining
+/-- **Each table's claim cell from the rows' claim cell.** On a table
+    satisfying `head`, with `K = ps[0]` index rounds over `2^K` tables `p_i`
+    with weights `W_i`: if the batching coin in the cell `gamma` is not
+    exceptional for the claims in the cells `sigma_i`, no round's coin in the
+    cell `r_j` is in its round's `exc`, and the cell `claimOut` is `pair` of
+    the combined table `sum_i e_i p_i` with the combined weight
+    `sum_i e_i gamma^i W_i`, then `<p_i, W_i>` is the cell `sigma_i` for
+    every `i < 2^K`. Hypotheses as for `ForestSound.head_claim` and
+    `forest_claims`. -/
+theorem head_tables (hd : d.Lawful) (seg : Nat → Seg) (hw : seg 0 = sw) (hk : 1 ≤ ForestSound.g ps 0)
+    (h : (Forest.head.piece ps).Holds d seg) (idx : List ι) (p W : Nat → ι → E)
+    (hg : batchExc (2 ^ ForestSound.g ps 0) (fun i => pair (p i) (W i) idx) (ForestSound.sig d sw ps)
+      (ForestSound.gam d sw ps) = false)
+    (fresh : ∀ j, j < ForestSound.g ps 0 →
+      exc (ForestSound.g ps 0 - 1 - j) idx (after p (ForestSound.rv d sw ps) j)
+        (after (fun i x => ForestSound.gam d sw ps ^ i * W i x) (ForestSound.rv d sw ps) j)
+        (claims (sumTo (fun i => ForestSound.gam d sw ps ^ i * ForestSound.sig d sw ps i) (2 ^ ForestSound.g ps 0))
+          (fun j => (ForestSound.round d sw ps j).1) (fun j => (ForestSound.round d sw ps j).2.1)
+          (ForestSound.rv d sw ps) j)
+        (ForestSound.round d sw ps j).1 (ForestSound.round d sw ps j).2.1 (ForestSound.rv d sw ps j) = false)
+    (last : ForestSound.X d sw (Forest.claimOut (ForestSound.g ps 0) (ForestSound.g ps 4)) =
+      pair (fun x => sumTo (fun i => coef (ForestSound.rv d sw ps) (ForestSound.g ps 0) i * p i x)
+          (2 ^ ForestSound.g ps 0))
+        (fun x => sumTo (fun i => coef (ForestSound.rv d sw ps) (ForestSound.g ps 0) i *
+          (ForestSound.gam d sw ps ^ i * W i x)) (2 ^ ForestSound.g ps 0)) idx) :
+    ∀ i, i < 2 ^ ForestSound.g ps 0 → pair (p i) (W i) idx = ForestSound.sig d sw ps i := by
+  rw [head_claim_rounds hd seg hw hk h] at last
+  exact forest_claims _ idx p W _ _ _ _ _ hg fresh last
+
+#assert_std_axioms claims_sentAll head_claim_rounds head_weights_coef head_check_remaining head_tables
 
 end rows
 
