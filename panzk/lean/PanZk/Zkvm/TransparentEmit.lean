@@ -27,7 +27,8 @@ duplex replay of `TransparentReplay` over the receiver's call table).
 
 Every step's program is built from the duplex position the receiver recorded
 for it, and the emitter refuses to write a book unless the position the Lean
-program ends at is the position the native verifier starts the next run at.
+program ends at is the position the native verifier starts the next run at, and the duplex calls the
+Lean program makes are the calls the native verifier made over that span.
 The schedule is thus checked against Rust once, when the book is emitted,
 and the regions then read every word at a fixed offset. -/
 
@@ -56,16 +57,19 @@ def rows (s : String) : List (List String) :=
 structure RunStart where
   name : String
   cur : Cursor
+  /-- Duplex calls the native verifier had made at this point. -/
+  ncalls : Nat
   deriving Repr
 
 /-- `<name> <absorbed> <squeeze_blocks> <calls> <pending> <squeeze_pos or -1> ..`. -/
 def parseCursor (r : List String) : Option RunStart := do
-  let name :: a :: b :: _ :: p :: q :: _ := r | none
+  let name :: a :: b :: c :: p :: q :: _ := r | none
   let apos ← parseNat a
   let sblocks ← parseNat b
+  let ncalls ← parseNat c
   let pend ← parseNat p
   let (squeezing, spos) ← if q == "-1" then some (false, 0) else (parseNat q).map fun x => (true, x)
-  return { name, cur := { apos, pend, squeezing, spos, sblocks } }
+  return { name, cur := { apos, pend, squeezing, spos, sblocks }, ncalls }
 
 /-- A registered family: its verifier for the given parameters. -/
 abbrev Family := List Nat → Option (VM Unit)
@@ -158,10 +162,18 @@ def emit (dir : String) : IO Unit := do
     | none => throw (IO.userError s!"cursors.txt: bad line {r}")
   let runsPath := s!"{dir}/runs.txt"
   let runRows ← if ← System.FilePath.pathExists runsPath then pure (rows (← IO.FS.readFile runsPath)) else pure []
+  let calls ← (rows (← IO.FS.readFile s!"{dir}/calls.txt")).mapM fun r =>
+    match r.mapM parseNat with
+    | some [len, sq] => pure (len, sq == 1)
+    | _ => throw (IO.userError s!"calls.txt: bad line {r}")
+  if calls.isEmpty then throw (IO.userError "calls.txt: no calls")
+  unless calls.all (·.1 ≤ 16) do throw (IO.userError "calls.txt: a block is longer than 16 words")
   let some first := cursors.head? | throw (IO.userError "cursors.txt is empty")
   let (_, st) := build {} (headerProg header)
   unless st.cur == first.cur do
     throw (IO.userError s!"header ends at {repr st.cur}, the first run starts at {repr first.cur}")
+  unless st.calls == calls.take first.ncalls do
+    throw (IO.userError "the header's duplex calls are not the native verifier's")
   let mut steps : List Step := [⟨1, "header", 0, st.cur.apos, st.prog⟩]
   for r in runRows do
     let idx :: fam :: params := r | throw (IO.userError "runs.txt: expected <run index> <family> <parameter>..")
@@ -174,15 +186,11 @@ def emit (dir : String) : IO Unit := do
     let (_, st) := build start.cur (do absorbConst (BitVec.ofNat 64 i); body)
     unless st.cur == next.cur do
       throw (IO.userError s!"run {i} ({fam}) ends at {repr st.cur}, the next run starts at {repr next.cur}")
+    unless st.calls == (calls.drop start.ncalls).take (next.ncalls - start.ncalls) do
+      throw (IO.userError s!"run {i} ({fam}): its duplex calls are not the native verifier's calls {start.ncalls}..{next.ncalls}")
     unless wellFormed 1 st.prog do
       throw (IO.userError s!"run {i} ({fam}) names a stream the region does not have")
     steps := steps ++ [⟨i + 2, start.name, start.cur.apos, next.cur.apos, st.prog⟩]
-  let calls ← (rows (← IO.FS.readFile s!"{dir}/calls.txt")).mapM fun r =>
-    match r.mapM parseNat with
-    | some [len, sq] => pure (len, sq == 1)
-    | _ => throw (IO.userError s!"calls.txt: bad line {r}")
-  if calls.isEmpty then throw (IO.userError "calls.txt: no calls")
-  unless calls.all (·.1 ≤ 16) do throw (IO.userError "calls.txt: a block is longer than 16 words")
   let book := book steps calls
   IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
   let total := calls.foldl (fun acc c => acc + c.1) 0
