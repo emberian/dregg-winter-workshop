@@ -1028,9 +1028,10 @@ impl<'a> UnifiedStepCo<'a> {
         let (outer, r_outer, word_finals, be_finals) = if k_total > 0 {
             let tau = tx.draw_challenges(w_max);
             let alpha = tx.draw_challenge();
-            // Prepare bit-packed word regions (`wm >= 6`) and BinExt regions (`wm >= 0`).
-            let mut packed_w = Vec::with_capacity(k_w);
-            for reg in &self.spec.word_regions {
+            // Prepare bit-packed word regions (`wm >= 6`) and BinExt regions (`wm >= 0`), each
+            // region a task of the pool.
+            let packed_w = par::map_range(k_w, 1, |m| {
+                let reg = &self.spec.word_regions[m];
                 let rv = reg.row_vars();
                 let lv = reg.lane_vars;
                 let n_words = 1usize << (rv + lv);
@@ -1052,11 +1053,11 @@ impl<'a> UnifiedStepCo<'a> {
                         cw[idx] = StructWordRegion::eval_lin(&row.c, seg_words, reg.word_vars, l);
                     }
                 }
-                packed_w.push([aw, bw, cw]);
-            }
+                [aw, bw, cw]
+            });
 
-            let mut active_be = Vec::with_capacity(k_be);
-            for reg in &self.spec.binext_regions {
+            let active_be = par::map_range(k_be, 1, |m| {
+                let reg = &self.spec.binext_regions[m];
                 let rv = reg.row_vars();
                 let lv = reg.lane_vars;
                 let wm = rv + lv;
@@ -1073,8 +1074,8 @@ impl<'a> UnifiedStepCo<'a> {
                         c[idx] = RowBinExtRegion::eval_lin_words(&row.c, seg_words, reg.slot_vars, l);
                     }
                 }
-                active_be.push([a, b, c]);
-            }
+                [a, b, c]
+            });
 
             phase.lap("uni/messages/row values");
             let (rounds, point, mut word_finals) =

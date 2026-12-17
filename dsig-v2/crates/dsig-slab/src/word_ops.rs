@@ -3487,9 +3487,10 @@ struct DenseScratch {
 }
 
 impl DenseScratch {
-    fn new() -> Self {
-        let z = || vec![BinExt::ZERO; DENSE_PAIRS];
-        let z2 = || vec![BinExt::ZERO; 2 * DENSE_PAIRS];
+    /// Scratch for blocks of at most `pairs` pairs.
+    fn new(pairs: usize) -> Self {
+        let z = || vec![BinExt::ZERO; pairs];
+        let z2 = || vec![BinExt::ZERO; 2 * pairs];
         Self {
             w: [z(), z(), z(), z()],
             a: [z(), z(), z()],
@@ -3814,7 +3815,7 @@ impl DenseRegion {
         par::fold_range(
             rows / len,
             1,
-            || ([BinExt::ZERO; 4], [vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], vec![BinExt::ZERO; len]], DenseScratch::new()),
+            || ([BinExt::ZERO; 4], [vec![BinExt::ZERO; len], vec![BinExt::ZERO; len], vec![BinExt::ZERO; len]], DenseScratch::new(len / 2)),
             |(acc, mut t, mut s), blk| {
                 let at = blk * len;
                 unpack(&a[at..at + len], &mut t[0]);
@@ -3881,7 +3882,7 @@ impl DenseRegion {
         let sums = par::fold_range(
             h / len,
             1,
-            || ([BinExt::ZERO; 4], core::array::from_fn::<Vec<BinExt>, 4, _>(|_| vec![BinExt::ZERO; len]), DenseScratch::new()),
+            || ([BinExt::ZERO; 4], core::array::from_fn::<Vec<BinExt>, 4, _>(|_| vec![BinExt::ZERO; len]), DenseScratch::new(len / 2)),
             |(acc, mut t, mut s), blk| {
                 let at = blk * len;
                 match (&this.tables, &word_luts) {
@@ -4414,8 +4415,8 @@ fn prove_joint_outer(
         let r = tx.draw_challenge();
         challenges.push(r);
         finished *= (one_plus_tau ^ r) * (BinExt::ONE ^ r);
-        active.retain_mut(|(m, weight, _, dense)| {
-            dense.bind(r);
+        on_regions(&mut active, |(_, _, _, dense)| dense.len(), |(_, _, _, dense)| dense.bind(r));
+        active.retain(|(m, weight, _, dense)| {
             if dense.len() == 1 {
                 finished ^= finish(*m, *weight, dense);
                 false
@@ -4425,21 +4426,64 @@ fn prove_joint_outer(
         });
 
         if challenges.len() == BIT_VARS {
-            for (m, (reg, reg_acc)) in packed.drain(..).enumerate() {
-                let claim = match &reg.rows {
-                    RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
-                    RowWeight::Table(_) => BinExt::ZERO,
-                };
-                let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
-                if reg.w_m == BIT_VARS {
-                    finished ^= finish(m, reg.weight, &dense);
+            // Each packed region becomes dense: `(m, weight, w_m, region words or dense region)`.
+            let mut becoming: Vec<(usize, BinExt, usize, Becoming)> = packed
+                .drain(..)
+                .enumerate()
+                .map(|(m, (reg, reg_acc))| (m, reg.weight, reg.w_m, Becoming::Words(reg, reg_acc)))
+                .collect();
+            on_regions(
+                &mut becoming,
+                |(_, _, _, b)| match b {
+                    Becoming::Words(reg, _) => reg.a_words.len(),
+                    Becoming::Dense(dense) => dense.len(),
+                    Becoming::Taken => 0,
+                },
+                |(_, _, _, b)| {
+                    let Becoming::Words(reg, reg_acc) = core::mem::replace(b, Becoming::Taken) else { unreachable!("each region once") };
+                    let claim = match &reg.rows {
+                        RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
+                        RowWeight::Table(_) => BinExt::ZERO,
+                    };
+                    *b = Becoming::Dense(DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words));
+                },
+            );
+            for (m, weight, w_m, b) in becoming {
+                let Becoming::Dense(dense) = b else { unreachable!("every region made dense") };
+                if w_m == BIT_VARS {
+                    finished ^= finish(m, weight, &dense);
                 } else {
-                    active.push((m, reg.weight, reg.weight * suf[reg.w_m], dense));
+                    active.push((m, weight, weight * suf[w_m], dense));
                 }
             }
         }
     }
     (rounds, challenges, finals)
+}
+
+/// A packed region on its way to [`DenseRegion`] after the six bit rounds.
+enum Becoming {
+    Words(OuterRegion, Vec<BinExt>),
+    Taken,
+    Dense(DenseRegion),
+}
+
+/// Regions with fewer table entries than this run one to a task, side by side on the pool; larger
+/// ones run one at a time, each split across the pool by its own blocks.
+const DENSE_ALONE: usize = 1 << 15;
+
+/// `f` on every region, in an order that leaves the results unchanged (each region's work is its
+/// own): the large ones first, one at a time, then the small ones as tasks of the pool.
+fn on_regions<T: Send>(regions: &mut [T], len: impl Fn(&T) -> usize, f: impl Fn(&mut T) + Sync) {
+    let mut small: Vec<&mut T> = Vec::with_capacity(regions.len());
+    for region in regions.iter_mut() {
+        if len(region) >= DENSE_ALONE {
+            f(region);
+        } else {
+            small.push(region);
+        }
+    }
+    par::for_each_chunk_mut(&mut small, 1, |_, chunk| chunk.iter_mut().for_each(|region| f(region)));
 }
 
 /// Degree-2 sumcheck of `sum_x w(x) * m(x)` sending `[c0, c2]` per round
