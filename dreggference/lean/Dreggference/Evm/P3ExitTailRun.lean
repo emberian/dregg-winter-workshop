@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.P3RegularS03
-import Dreggference.Evm.P3ExitRegular
+import Dreggference.Evm.P3ExitTailParts
 
 /-!
 # What ExitP's constant tail computes
@@ -17,7 +16,7 @@ active-port weight `a` at `0x3820` and `γ²` at `0x920` (`constantTail_run`):
 
 The block is split in three, as `P3RegularS03.constantPart_off` splits S03's: the lanes against the
 per-round weights, the bit weights, and the rest; each part's polynomial identity is decided by
-`P3PolyNorm`.
+`P3PolyNorm` in `P3ExitTailParts`.
 -/
 
 namespace Dreggference.Evm.P3ExitTailRun
@@ -46,47 +45,6 @@ theorem runs_other (ρ : Nat → F) (b : Nat) : ∀ l : List Ln, b ∉ Ln.writes
     rw [runs_other (Ln.run x ρ) b l fun m => h (List.mem_append_right _ m),
       run_other ρ b x fun m => h (List.mem_append_left _ m)]
 end
-
-/-! ## The block's parts -/
-
-def ctl : List Ln := match P3ExitRegular.constantTail with | .seq l => l | _ => []
-
-theorem constantTail_eq : P3ExitRegular.constantTail = .seq ctl := rfl
-
-theorem ctl_split : ctl = ctl.take 1 ++ ((ctl.drop 1).take 4 ++ ctl.drop 5) := by
-  conv => lhs; rw [← List.take_append_drop 1 ctl, ← List.take_append_drop 4 (ctl.drop 1)]
-  rw [List.drop_drop]
-
-def Us : List Nat := (List.range 6).map fun i => 0x400 + 32 * i
-def wA (k : Nat) : Nat := 0x3400 + 32 * k
-def rA (k : Nat) : Nat := 0x2c00 + 32 * k
-def bA (k : Nat) : Nat := 0x1800 + 32 * k
-def lA (j : Nat) : Nat := 0x1000 + 32 * j
-
-/-- Round `k`'s constant bits, over the bit weights. -/
-def bitsPx (k : Nat) : Px := Px.sum ((List.range 7).map fun i => if (rcF k).getLsbD (2 ^ i - 1) then .v (bA i) else .z)
-/-- Round `k`'s weight after the auxiliary ports' move. -/
-def wPx (k : Nat) : Px := .a (.v (wA k)) (.m (.m (.v 0x3820) (.v (0x400 + 32 * 12))) (.v (rA (k % 12))))
-def offPx : Px :=
-  .a (.v 0xa80) (.m (.m (.v 0x920) (.v (lA 0))) (Px.sum ((List.range 24).map fun k => .m (wPx k) (bitsPx k))))
-
-theorem partA_nf : (toPx (lsub (.seq (ctl.take 1)) .ld 0xa80)).nf =
-    (Px.m (Px.sum ((List.range 25).map fun j => .v (lA j))) (Px.sum ((List.range 24).map fun k => .v (wA k)))).nf := by
-  decide +kernel
-
-theorem partB_nf : ∀ k : Fin 7, (toPx (lsub (.seq ((ctl.drop 1).take 4)) .ld (bA k))).nf = (Px.tab Us (2 ^ k.val - 1)).nf := by
-  decide +kernel
-
-theorem partC_off : (toPx (lsub (.seq (ctl.drop 5)) .ld 0xa80)).nf = offPx.nf := by decide +kernel
-theorem partC_119 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 119))).nf =
-    (Px.sum ((List.range 24).map fun k => .v (rA k))).nf := by decide +kernel
-theorem partC_120 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 120))).nf =
-    (Px.sum ((List.range 24).map fun k => .m (.v (rA k)) (bitsPx k))).nf := by decide +kernel
-
-theorem writesA : ∀ b ∈ (Ln.seq (ctl.take 1)).writes, b = 0xa80 := by decide
-theorem writesB : ∀ b ∈ (Ln.seq ((ctl.drop 1).take 4)).writes, (0x1800 ≤ b ∧ b < 0x18e0) ∨ b = 0xc00 := by decide
-
-#assert_std_axioms run_other partA_nf partB_nf partC_off partC_119 partC_120
 
 /-! ## The values -/
 
@@ -158,18 +116,30 @@ theorem constantTail_run (ρ : Nat → F) (u : List F) (hu : u.length = 20) (L W
     rw [kAB _ (by decide) (by decide)]; exact hx 12 (by decide)
   have bits := bits_eval ρB u hu vB
   rw [hrun]
-  refine ⟨(ln_px ρB _ _ _ partC_off).trans ?_, (ln_px ρB _ _ _ partC_119).trans ?_,
+  refine ⟨?_, (ln_px ρB _ _ _ partC_119).trans ?_,
     (ln_px ρB _ _ _ partC_120).trans ?_⟩
-  · show add (ρB 0xa80) (mul (mul (ρB 0x920) (ρB (lA 0))) (Px.eval ρB (Px.sum _))) = _
-    rw [vOff, vG, vL0, P3PolyNorm.eval_sum, List.map_map]
-    have e : total ((List.range 24).map (Px.eval ρB ∘ fun k => Px.m (wPx k) (bitsPx k))) =
+  · obtain ⟨ρC, hρC⟩ : ∃ ρC, ρC = Ln.run (.seq ((ctl.drop 5).take 1)) ρB := ⟨_, rfl⟩
+    have hsplit : Ln.run (.seq (ctl.drop 5)) ρB = Ln.run (.seq (ctl.drop 6)) ρC := by
+      rw [hρC, P3RegularS03.run_seq, P3RegularS03.run_seq, P3RegularS03.run_seq]
+      conv => lhs; rw [← List.take_append_drop 1 (ctl.drop 5), List.drop_drop, show 5 + 1 = 6 from rfl]
+      rw [P3RoundLanes.runs_append]
+    rw [hsplit]
+    refine (ln_px ρC _ _ _ partC_off).trans ?_
+    have kC : ∀ b, ¬ ((0x3400 ≤ b ∧ b < 0x3700) ∨ (0xc00 ≤ b ∧ b < 0xce0) ∨ b = 0x4ee0 ∨ b = 0x4f00) →
+        ρC b = ρB b := fun b hb => by rw [hρC]; exact run_other ρB b _ fun m => hb (writesW b m)
+    have bitsC := bits_eval ρC u hu fun i hi => (kC (bA i) (by unfold bA; omega)).trans (vB i hi)
+    show add (ρC 0xa80) (mul (mul (ρC 0x920) (ρC (lA 0))) (Px.eval ρC (Px.sum _))) = _
+    rw [kC 0xa80 (by decide), kC 0x920 (by decide), kC (lA 0) (by unfold lA; decide), vOff, vG, vL0,
+      P3PolyNorm.eval_sum, List.map_map]
+    have e : total ((List.range 24).map (Px.eval ρC ∘ fun k => Px.m (.v (wA k)) (bitsPx k))) =
         total ((List.range 24).map fun k =>
           mul (add (W k) (mul (mul a (u.getD 12 zero)) (Un (k % 12)))) (bitsVal (u.take 6) (rcF k))) :=
       total_map_congr fun k hk => by
         have hk := List.mem_range.1 hk
-        show mul (add (ρB (wA k)) (mul (mul (ρB 0x3820) (ρB (0x400 + 32 * 12))) (ρB (rA (k % 12)))))
-          ((bitsPx k).eval ρB) = _
-        rw [vW k hk, vA, v12, vR _ (by omega), bits k hk]
+        show mul (ρC (wA k)) ((bitsPx k).eval ρC) = _
+        rw [show ρC (wA k) = (wPx k).eval ρB by rw [hρC]; exact ln_px ρB _ _ _ (partW ⟨k, hk⟩), bitsC k hk]
+        show mul (add (ρB (wA k)) (mul (mul (ρB 0x3820) (ρB (0x400 + 32 * 12))) (ρB (rA (k % 12))))) _ = _
+        rw [vW k hk, vA, v12, vR _ (by omega)]
     rw [e]
   · rw [P3PolyNorm.eval_sum, List.map_map]
     exact total_map_congr fun k hk => vR k (List.mem_range.1 hk)
@@ -179,6 +149,6 @@ theorem constantTail_run (ρ : Nat → F) (u : List F) (hu : u.length = 20) (L W
       show mul (ρB (rA k)) ((bitsPx k).eval ρB) = _
       rw [vR k hk, bits k hk]
 
-#assert_std_axioms bits_eval constantTail_run
+#assert_std_axioms run_other bits_eval constantTail_run
 
 end Dreggference.Evm.P3ExitTailRun
