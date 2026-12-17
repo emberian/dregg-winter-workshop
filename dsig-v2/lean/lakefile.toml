@@ -19,6 +19,11 @@ root = "HgEmit"
 name = "infer-emit"
 root = "InferEmit"
 
+# The reference forward pass (Dsig.Infer.Reference) over a model file, teacher-forced.
+[[lean_exe]]
+name = "infer-ref"
+root = "InferRef"
+
 [[lean_exe]]
 name = "dsig-satcheck"
 root = "SatCheck"
