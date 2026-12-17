@@ -258,4 +258,119 @@ theorem cellFrame {sg : ProgSig} {b : ByteArray} {S n : Nat} (hf : CellFits sg b
           show some (readU64LE (write64 _ _ _) _) = _
           rw [Trjitt.Compile.Weth.read_write_apart _ _ _ _ (by unfold stOff; omega)]
 
+/-! ## The runtime's input for a cell instruction -/
+
+open SolanaLift.Refine in
+/-- An instruction of a cell program as the runtime holds it: two account positions, the second
+    not repeating the first, resolving to the authority `aa` (no data) and the cell `ac` (the
+    header and the cell words), with their keys; instruction data of `nargs` words.
+
+    Discharged by the transaction (accounts, keys, data) and transaction loading (the positions
+    resolve). -/
+structure CellCall (sg : ProgSig) (t : Svm.TxnCtx) (instr : Svm.InstrInfo) (ka kc : Svm.Pubkey)
+    (aa ac : Svm.Account) : Prop where
+  count : instr.accounts.size = 2
+  fresh : ∀ i, i < 2 →
+    Svm.Serialize.duplicateOf instr.accounts i (instr.accounts.getD i default) = none
+  acc₀ : t.accounts[(instr.accounts.getD 0 default).indexInTxn]? = some aa
+  acc₁ : t.accounts[(instr.accounts.getD 1 default).indexInTxn]? = some ac
+  key₀ : t.keys[(instr.accounts.getD 0 default).indexInTxn]? = some ka
+  key₁ : t.keys[(instr.accounts.getD 1 default).indexInTxn]? = some kc
+  authSize : aa.data.size = 0
+  cellSize : ac.data.size = cellDataLen sg
+  ixSize : instr.data.size = 8 * sg.nargs
+
+open SolanaLift.Refine in
+/-- **The runtime serializes a cell instruction into the input `cellLayout` and `cellPre`
+    read.** Under the aligned layout with copied data, for a program whose argument words end
+    within an instruction's 16-bit offset: one writable region at offset 0 holding the whole
+    buffer, under 4 GiB and holding at least the argument words; the account count `2`; the two
+    records at `8` and `10344` (so the cell's data at `cellDataOff`); the instruction data's
+    length at `ixLenOff sg` and the data after it. -/
+theorem cell_input (sg : ProgSig) (hfit : (cellLayout sg).argOff + 8 * sg.nargs ≤ 32768)
+    (cfg : Svm.SerializeCfg) (hc : cfg.vasAdjust = false) {t : Svm.TxnCtx}
+    {instr : Svm.InstrInfo} {pk ka kc : Svm.Pubkey} {aa ac : Svm.Account}
+    (prog : t.programKey? instr = some pk) (call : CellCall sg t instr ka kc aa ac) :
+    ∃ sr, Svm.serializeParameters cfg t instr false = .ok sr ∧
+      sr.inputRegions t instr = #[wholeInput sr.buffer] ∧
+      sr.regions = #[wholeRegion sr.buffer.size] ∧
+      (cellLayout sg).argOff + 8 * sg.nargs ≤ sr.buffer.size ∧ sr.buffer.size < 2 ^ 32 ∧
+      sr.preLens = #[0, cellDataLen sg] ∧
+      RecordAt sr.buffer 8 (instr.accounts.getD 0 default).isSigner ka aa ∧
+      RecordAt sr.buffer 10344 (instr.accounts.getD 1 default).isSigner kc ac ∧
+      readU64LE sr.buffer 0 = 2 ∧ readU64LE sr.buffer (ixLenOff sg) = UInt64.ofNat (8 * sg.nargs) ∧
+      Seg sr.buffer (ixLenOff sg + 8) instr.data := by
+  have hfit' := hfit
+  simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen] at hfit'
+  have res : Resolves t instr := by
+    intro i hi _
+    rw [call.count] at hi
+    rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
+    · exact ⟨by rw [call.acc₀]; rfl, by rw [call.key₀]; rfl⟩
+    · exact ⟨by rw [call.acc₁]; rfl, by rw [call.key₁]; rfl⟩
+  obtain ⟨sr, ok, input, regions, buf, -, preSize, pre⟩ :=
+    serialize_legacy cfg hc t instr pk (by rw [call.count]; decide) prog res
+  have tailSize := legacyTail_size_le cfg.directAccountPointers t instr
+  generalize legacyTail cfg.directAccountPointers t instr = tail at buf tailSize
+  have r₀ : legacyRecord t instr 0 =
+      fullRecord (instr.accounts.getD 0 default).isSigner (instr.accounts.getD 0 default).isWritable
+        ka aa := by
+    simp only [legacyRecord, call.fresh 0 (by decide), call.acc₀, call.key₀, Option.getD_some,
+      fullRecord]
+  have r₁ : legacyRecord t instr 1 =
+      fullRecord (instr.accounts.getD 1 default).isSigner (instr.accounts.getD 1 default).isWritable
+        kc ac := by
+    simp only [legacyRecord, call.fresh 1 (by decide), call.acc₁, call.key₁, Option.getD_some,
+      fullRecord]
+  have recs : legacyRecords t instr 2 = legacyRecord t instr 0 ++ legacyRecord t instr 1 := by
+    simp only [legacyRecords, ByteArray.empty_append]
+  rw [call.count, recs, r₀, r₁] at buf
+  have s₀ := fullRecord_size (instr.accounts.getD 0 default).isSigner
+    (instr.accounts.getD 0 default).isWritable ka aa
+  have s₁ := fullRecord_size (instr.accounts.getD 1 default).isSigner
+    (instr.accounts.getD 1 default).isWritable kc ac
+  rw [call.authSize, show Layout.aligned 0 = 0 from rfl] at s₀
+  rw [call.cellSize, show Layout.aligned (cellDataLen sg) = cellDataLen sg by
+    simp only [Layout.aligned, cellDataLen]; omega] at s₁
+  have whole := Seg.refl sr.buffer
+  rw [buf] at whole
+  have ixS := whole.inl.inl.inr
+  have ixLenS := whole.inl.inl.inl.inr
+  have rec₁ := whole.inl.inl.inl.inl.inr.inr
+  have rec₀ := whole.inl.inl.inl.inl.inr.inl
+  have cntS := whole.inl.inl.inl.inl.inl
+  simp only [ByteArray.size_append, u64le_size, s₀, s₁, Nat.zero_add] at ixS ixLenS rec₁ rec₀
+  rw [← buf] at ixS ixLenS rec₁ rec₀ cntS
+  have size : sr.buffer.size = ixLenOff sg + 8 + 8 * sg.nargs + 32 + tail.size := by
+    rw [buf]
+    simp only [ByteArray.size_append, u64le_size, s₀, s₁, Svm.Pubkey.size_eq, call.ixSize,
+      ixLenOff, cellDataOff]
+    omega
+  rw [call.count] at tailSize
+  simp only [ixLenOff, cellDataOff, cellDataLen] at size
+  refine ⟨sr, ok, input, regions,
+    by simp only [cellLayout, ixLenOff, cellDataOff, cellDataLen]; omega, by omega, ?_,
+    recordAt (rec₀.at (by omega : _ = 8)), recordAt (rec₁.at (by omega : _ = 10344)), ?_, ?_,
+    ixS.at (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega)⟩
+  · apply Array.ext
+    · rw [preSize, call.count]; rfl
+    · intro i h₁ h₂
+      rw [preSize, call.count] at h₁
+      have e := pre i (by rw [call.count]; exact h₁)
+      rw [Array.getD_eq_getD_getElem?, Array.getElem?_eq_getElem (by rw [preSize, call.count]; exact h₁),
+        Option.getD_some] at e
+      rw [e]
+      rcases (by omega : i = 0 ∨ i = 1) with rfl | rfl
+      · simp only [legacyPreLen, call.fresh 0 (by decide), call.acc₀, Option.getD_some,
+          call.authSize]; rfl
+      · simp only [legacyPreLen, call.fresh 1 (by decide), call.acc₁, Option.getD_some,
+          call.cellSize]; rfl
+  · have := cntS.read64 0 (by rw [u64le_size]; omega)
+    rw [Nat.add_zero, read64_u64le] at this
+    exact this
+  · have := (ixLenS.at (by simp only [ixLenOff, cellDataOff, cellDataLen]; omega :
+      _ = ixLenOff sg)).read64 0 (by rw [u64le_size]; omega)
+    rw [Nat.add_zero, read64_u64le, call.ixSize] at this
+    exact this
+
 end SolanaLift.Compile.Bushel
