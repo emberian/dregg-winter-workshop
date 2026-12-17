@@ -244,6 +244,27 @@ def bookChecked (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) 
       decide (s.cost < 2 ^ 64)) &&
     decide (steps.length + 4 + op.book.srcs.length < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls op))
 
+/-- `bookChecked` on the book `b` and its compiled regions `regs`, as `emit` decides it: the book
+is built once and each region compiled once, for this check and for the file
+(`bookCheckedWith_eq`). -/
+def bookCheckedWith (b : SemBook) (regs : List CompiledSemRegion) (steps : List Step) (calls : List (Nat × Bool))
+    (op : Opening) : Bool :=
+  steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
+    wellFormed 2 op.bind &&
+    !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
+    op.book.srcs.all (fun s => decide (s.regionId < op.book.srcs.length) && decide (1 ≤ s.cost) &&
+      decide (s.cost < 2 ^ 64)) &&
+    decide (steps.length + 4 + op.book.srcs.length < 2 ^ 64) && regs.all (fun r => decide (SemVmLinks.RegionWF b r))
+
+theorem bookCheckedWith_eq (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) :
+    bookCheckedWith (book steps calls op) (book steps calls op).regions steps calls op = bookChecked steps calls op := by
+  have h : ((book steps calls op).regions.all fun r => decide (SemVmLinks.RegionWF (book steps calls op) r)) =
+      decide (SemVmLinks.LinksWF (book steps calls op)) := by
+    rw [Bool.eq_iff_iff, List.all_eq_true, decide_eq_true_iff, SemVmLinks.LinksWF, SemBook.regions]
+    simp only [List.mem_map, decide_eq_true_eq, forall_exists_index, and_imp]
+    exact ⟨fun h s hs => h _ s hs rfl, fun h r s hs hr => hr ▸ h s hs⟩
+  rw [bookCheckedWith, bookChecked, h]
+
 /-- The words after `key` on the line of `shape.txt` that starts with `key`. -/
 def shapeLine (shape : List (List String)) (key : List String) : Option (List Nat) :=
   (shape.find? fun r => r.take key.length == key).bind fun r => (r.drop key.length).mapM parseNat
@@ -331,14 +352,16 @@ def emit (dir : String) : IO Unit := do
   let op : Opening := ⟨TransparentOpening.bindProg (TransparentOpening.bindPairs (drawnWords calls) rootPos claimOff cv
       (TransparentOpening.stateWord r) (TransparentOpening.rootWord r) (TransparentOpening.claimWord r)),
     TransparentOpening.openingBook r desc⟩
-  unless bookChecked steps calls op do
+  -- `bookChecked steps calls op`, by `bookCheckedWith_eq`, on the book built once.
+  let book := book steps calls op
+  let regs := book.regions
+  unless bookCheckedWith book regs steps calls op do
     let bad := steps.filter fun s => !(wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog)
     throw (IO.userError (s!"the book fails bookChecked: steps {bad.map (·.name)} name a stream the region " ++
       s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
       s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}, binding step well formed: {wellFormed 2 op.bind}, " ++
-      s!"port widths agree: {decide (SemVmLinks.LinksWF (book steps calls op))}"))
-  let book := book steps calls op
-  IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBook book)
+      s!"port widths agree: {regs.all fun r => decide (SemVmLinks.RegionWF book r)}"))
+  IO.FS.writeBinFile s!"{dir}/transparent_runs.sembook" (encodeSemBookWith book regs)
   IO.FS.writeBinFile s!"{dir}/opening.txplan" (SemVmTranscript.encodeTxPlan p)
   IO.FS.writeBinFile s!"{dir}/opening.qpplan"
     (SemVmQueryPhase.encodeQpPlan p.arena r.powBits .merged true (SemVmQueryPhase.qpStages r p))

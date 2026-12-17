@@ -3826,6 +3826,19 @@ def encodeSemBook (book : SemBook) : ByteArray :=
   let ba := pushU32 ba book.regions.length
   book.regions.foldl encodeSemRegion ba
 
+/-- `encodeSemBook` from regions the caller has already compiled (`regs = book.regions`), so an
+emitter that also checks the compiled regions compiles each one once. -/
+def encodeSemBookWith (book : SemBook) (regs : List CompiledSemRegion) : ByteArray :=
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x36]
+  let ba := pushU32 magic 6
+  let ba := pushString ba book.name
+  let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
+  let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
+  let ba := pushU32 ba regs.length
+  regs.foldl encodeSemRegion ba
+
+theorem encodeSemBookWith_regions (book : SemBook) : encodeSemBookWith book book.regions = encodeSemBook book := rfl
+
 /-- An entry circuit with its layout (`SVE1`): root mode and oblivious bytes, its `WPRG` v1 bytes,
 the record words, `pre_root`, `post_root`, `settled_root`, the optional `fuel_env` word (flag byte,
 then the word), and its exec and arena ports. -/
