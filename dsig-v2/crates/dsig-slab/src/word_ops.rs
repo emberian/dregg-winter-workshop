@@ -46,6 +46,7 @@ use dsig_field::sumcheck::encode_round_evals;
 use crate::hidden::{self, Algebra, Coprocessor, HiddenShape, Plain, PublicHeader, Tx};
 use crate::layout::{Layout, SegId};
 use crate::slab::{Bits, Claim, CoProver, CoVerifier};
+use crate::word_rows_lean::WordRowsEval;
 
 const LABEL_PLAIN: &[u8] = b"dsig-spine/word-and";
 const LABEL_PLAIN_OUTER: &[u8] = b"dsig-spine/word-and/outer";
@@ -2093,9 +2094,14 @@ pub enum WordOpsError {
     InnerFinal,
     /// Malformed or out-of-bounds `WPRG` binary encoding.
     Codec,
+    /// The compiled public weights ([`crate::word_rows_lean::WordRowsEval`]) do not accept the
+    /// system, or an evaluation failed.
+    Weights,
 }
 
-/// Compute `sum_{dst=0..64, Some(src) = op.src_bit(dst)} eq_r_j[dst] * eq_rho_j[src]`.
+/// Compute `sum_{dst=0..64, Some(src) = op.src_bit(dst)} eq_r_j[dst] * eq_rho_j[src]` (the
+/// written-out reference of the tests).
+#[cfg(test)]
 fn shift_bilinear(op: ShiftOp, eq_r_j: &[BinExt], eq_rho_j: &[BinExt]) -> BinExt {
     let mut acc = BinExt::ZERO;
     for dst in 0..64 {
@@ -2107,12 +2113,14 @@ fn shift_bilinear(op: ShiftOp, eq_r_j: &[BinExt], eq_rho_j: &[BinExt]) -> BinExt
 }
 
 /// Small inline memoization cache for `shift_bilinear` keyed by packed `u32` shift op.
+#[cfg(test)]
 struct ShiftBilinearCache<'a> {
     eq_r_j: &'a [BinExt],
     eq_rho_j: &'a [BinExt],
     entries: Vec<(u32, BinExt)>,
 }
 
+#[cfg(test)]
 impl<'a> ShiftBilinearCache<'a> {
     fn new(eq_r_j: &'a [BinExt], eq_rho_j: &'a [BinExt]) -> Self {
         Self { eq_r_j, eq_rho_j, entries: Vec::with_capacity(16) }
@@ -2253,284 +2261,9 @@ impl RowLayout {
     }
 }
 
-/// Exact characteristic-2 prefix sum `sum_{x = 0..limit} eq(a, x)` in `O(a.len())` field muls.
-pub(crate) fn eq_prefix_sum(a: &[BinExt], limit: usize) -> BinExt {
-    let n = a.len();
-    if limit == 0 {
-        return BinExt::ZERO;
-    }
-    if n < usize::BITS as usize && limit == (1usize << n) {
-        return BinExt::ONE;
-    }
-    let mut prefix = BinExt::ONE;
-    let mut acc = BinExt::ZERO;
-    for k in (0..n).rev() {
-        if ((limit >> k) & 1) == 1 {
-            acc ^= prefix * (BinExt::ONE ^ a[k]);
-            prefix *= a[k];
-        } else {
-            prefix *= BinExt::ONE ^ a[k];
-        }
-    }
-    acc
-}
-
-/// Exact characteristic-2 prefix inner product `sum_{x = 0..limit} eq(a, x) * eq(b, x)` in
-/// `O(a.len())` field muls (zero heap allocation).
-pub(crate) fn eq_inner_prefix(a: &[BinExt], b: &[BinExt], limit: usize) -> BinExt {
-    let n = a.len();
-    debug_assert_eq!(n, b.len());
-    if limit == 0 {
-        return BinExt::ZERO;
-    }
-    let mut pref = [BinExt::ONE; 65];
-    for k in 0..n {
-        pref[k + 1] = pref[k] * (BinExt::ONE ^ a[k] ^ b[k]);
-    }
-    if n < usize::BITS as usize && limit == (1usize << n) {
-        return pref[n];
-    }
-    let mut hi_eq = BinExt::ONE;
-    let mut acc = BinExt::ZERO;
-    for k in (0..n).rev() {
-        let w0 = (BinExt::ONE ^ a[k]) * (BinExt::ONE ^ b[k]);
-        let w1 = a[k] * b[k];
-        if ((limit >> k) & 1) == 1 {
-            acc ^= hi_eq * w0 * pref[k];
-            hi_eq *= w1;
-        } else {
-            hi_eq *= w0;
-        }
-    }
-    acc
-}
-
-/// Exact active-row inner product `sum_{active row i} eq(tau_i, i) * eq(r_i, i)` in
-/// `O(log(flat_rows) + sum_b (log(count_b) + log(T_b)))` (zero `2^rv` table allocation).
-fn eval_i_dot(sys: &WordSystem, tau_i: &[BinExt], r_i: &[BinExt]) -> BinExt {
-    let layout = RowLayout::from_system(sys);
-    let mut acc = BinExt::ZERO;
-    let f = sys.consts.len();
-    if f > 0 {
-        let fv = layout.flat_vars;
-        let hi = eq_at_index(&tau_i[fv..], layout.flat_base >> fv) * eq_at_index(&r_i[fv..], layout.flat_base >> fv);
-        acc ^= hi * eq_inner_prefix(&tau_i[..fv], &r_i[..fv], f);
-    }
-    for bp in &layout.blocks {
-        let blk = &sys.blocks[bp.block_idx];
-        let tv = bp.tpl_vars;
-        let cv = tv + bp.inst_vars;
-        let hi = eq_at_index(&tau_i[cv..], bp.row_base >> cv) * eq_at_index(&r_i[cv..], bp.row_base >> cv);
-        let t_dot = eq_inner_prefix(&tau_i[..tv], &r_i[..tv], blk.template_rows());
-        let r_dot = eq_inner_prefix(&tau_i[tv..cv], &r_i[tv..cv], blk.count);
-        acc ^= hi * t_dot * r_dot;
-    }
-    acc
-}
-
-/// Exact 2-state carry automaton evaluating
-/// `sum_{r = 0..count} eq(r_r, r) * sum_{k = 0..64} bit_w[k] * bit((idx_base + r) as u64, k)`
-/// in `O(1)` states × `<= 64` bit steps (completely independent of `count`!).
-fn eval_index_bit_sum(r_r: &[BinExt], count: usize, idx_base: usize, bit_w: &[BinExt; 64]) -> BinExt {
-    if count == 0 {
-        return BinExt::ZERO;
-    }
-    let iv = r_r.len();
-    let idx_u64 = idx_base as u64;
-    if iv < usize::BITS as usize && count == (1usize << iv) {
-        let mut weight = [BinExt::ONE, BinExt::ZERO];
-        let mut acc = [BinExt::ZERO; 2];
-        for (k, &bw) in bit_w.iter().enumerate() {
-            let bk = ((idx_u64 >> k) & 1) as usize;
-            let mut next_w = [BinExt::ZERO; 2];
-            let mut next_a = [BinExt::ZERO; 2];
-            if k < iv {
-                let rw = [BinExt::ONE ^ r_r[k], r_r[k]];
-                for carry in 0..2usize {
-                    let (w, a) = (weight[carry], acc[carry]);
-                    if w == BinExt::ZERO && a == BinExt::ZERO {
-                        continue;
-                    }
-                    let a_with_b = a ^ (w * bw);
-                    for (u, &ru) in rw.iter().enumerate() {
-                        let s = bk + carry + u;
-                        let nc = s >> 1;
-                        next_w[nc] ^= ru * w;
-                        next_a[nc] ^= ru * if (s & 1) == 1 { a_with_b } else { a };
-                    }
-                }
-            } else {
-                for carry in 0..2usize {
-                    let (w, a) = (weight[carry], acc[carry]);
-                    if w == BinExt::ZERO && a == BinExt::ZERO {
-                        continue;
-                    }
-                    let s = bk + carry;
-                    let nc = s >> 1;
-                    next_w[nc] ^= w;
-                    next_a[nc] ^= if (s & 1) == 1 { a ^ (w * bw) } else { a };
-                }
-            }
-            weight = next_w;
-            acc = next_a;
-        }
-        return acc[0] ^ acc[1];
-    }
-
-    // General `count < 2^iv`: track `(carry in {0, 1}, cmp in {0: lt, 1: ge})`.
-    let mut weight = [[BinExt::ZERO; 2]; 2];
-    let mut acc = [[BinExt::ZERO; 2]; 2];
-    weight[0][1] = BinExt::ONE;
-    for (k, &bw) in bit_w.iter().enumerate() {
-        let bk = ((idx_u64 >> k) & 1) as usize;
-        let mut next_w = [[BinExt::ZERO; 2]; 2];
-        let mut next_a = [[BinExt::ZERO; 2]; 2];
-        if k < iv {
-            let rw = [BinExt::ONE ^ r_r[k], r_r[k]];
-            let ck = (count >> k) & 1;
-            for carry in 0..2usize {
-                for cmp in 0..2usize {
-                    let (w, a) = (weight[carry][cmp], acc[carry][cmp]);
-                    if w == BinExt::ZERO && a == BinExt::ZERO {
-                        continue;
-                    }
-                    let a_with_b = a ^ (w * bw);
-                    for (u, &ru) in rw.iter().enumerate() {
-                        let s = bk + carry + u;
-                        let nc = s >> 1;
-                        let ncmp = if u < ck {
-                            0
-                        } else if u > ck {
-                            1
-                        } else {
-                            cmp
-                        };
-                        next_w[nc][ncmp] ^= ru * w;
-                        next_a[nc][ncmp] ^= ru * if (s & 1) == 1 { a_with_b } else { a };
-                    }
-                }
-            }
-        } else {
-            // Once `k >= iv`, only `cmp == 0` (`r < count`) contributes to the final answer.
-            for carry in 0..2usize {
-                let (w, a) = (weight[carry][0], acc[carry][0]);
-                if w == BinExt::ZERO && a == BinExt::ZERO {
-                    continue;
-                }
-                let s = bk + carry;
-                let nc = s >> 1;
-                next_w[nc][0] ^= w;
-                next_a[nc][0] ^= if (s & 1) == 1 { a ^ (w * bw) } else { a };
-            }
-        }
-        weight = next_w;
-        acc = next_a;
-    }
-    acc[0][0] ^ acc[1][0]
-}
-
-/// Exact carry-automaton evaluation of
-/// `sum_{d = 0..init_dp.len()} init_dp[d] * sum_{r = 0..count} eq(r_r, r) * eq(rho_hi, base_hi + d + r * s_odd)`
-/// in `O(max(init_dp.len(), s_odd) * log(count))` field operations (`s_odd >= 1`, `count >= 1`).
-fn eval_affine_cluster_sum(
-    r_r: &[BinExt],
-    count: usize,
-    rho_hi: &[BinExt],
-    base_hi: usize,
-    s_odd: usize,
-    init_dp: &[BinExt],
-) -> BinExt {
-    let iv = r_r.len();
-    debug_assert!(count >= 1 && s_odd >= 1 && iv <= rho_hi.len() && !init_dp.is_empty());
-    let hi_base = base_hi >> iv;
-    let rho_tail = &rho_hi[iv..];
-
-    if count == (1usize << iv) {
-        let mut dp = init_dp.to_vec();
-        for k in 0..iv {
-            let bk = (base_hi >> k) & 1;
-            let (r0, r1) = (BinExt::ONE ^ r_r[k], r_r[k]);
-            let (w0, w1) = (BinExt::ONE ^ rho_hi[k], rho_hi[k]);
-            let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-            let next_len = ((1 + (dp.len() - 1) + s_odd) >> 1) + 1;
-            let mut next_dp = vec![BinExt::ZERO; next_len];
-            for (c, &v) in dp.iter().enumerate() {
-                if v == BinExt::ZERO {
-                    continue;
-                }
-                let s0 = bk + c;
-                next_dp[s0 >> 1] ^= v * wt[0][s0 & 1];
-                let s1 = s0 + s_odd;
-                next_dp[s1 >> 1] ^= v * wt[1][s1 & 1];
-            }
-            dp = next_dp;
-        }
-        let mut acc = BinExt::ZERO;
-        for (c, &v) in dp.iter().enumerate() {
-            if v != BinExt::ZERO {
-                acc ^= v * eq_at_index(rho_tail, hi_base + c);
-            }
-        }
-        return acc;
-    }
-
-    let mut dp_lt = vec![BinExt::ZERO; init_dp.len()];
-    let mut dp_ge = init_dp.to_vec();
-    for k in 0..iv {
-        let bk = (base_hi >> k) & 1;
-        let ck = (count >> k) & 1;
-        let (r0, r1) = (BinExt::ONE ^ r_r[k], r_r[k]);
-        let (w0, w1) = (BinExt::ONE ^ rho_hi[k], rho_hi[k]);
-        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
-        let next_len = ((1 + (dp_lt.len() - 1) + s_odd) >> 1) + 1;
-        let mut next_lt = vec![BinExt::ZERO; next_len];
-        let mut next_ge = vec![BinExt::ZERO; next_len];
-        for c in 0..dp_lt.len() {
-            let v_lt = dp_lt[c];
-            let v_ge = dp_ge[c];
-            if v_lt == BinExt::ZERO && v_ge == BinExt::ZERO {
-                continue;
-            }
-            let s0 = bk + c;
-            let s1 = s0 + s_odd;
-            if ck == 1 {
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_both * wt[0][s0 & 1];
-                }
-                if v_lt != BinExt::ZERO {
-                    next_lt[s1 >> 1] ^= v_lt * wt[1][s1 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_ge * wt[1][s1 & 1];
-                }
-            } else {
-                if v_lt != BinExt::ZERO {
-                    next_lt[s0 >> 1] ^= v_lt * wt[0][s0 & 1];
-                }
-                if v_ge != BinExt::ZERO {
-                    next_ge[s0 >> 1] ^= v_ge * wt[0][s0 & 1];
-                }
-                let v_both = v_lt ^ v_ge;
-                if v_both != BinExt::ZERO {
-                    next_ge[s1 >> 1] ^= v_both * wt[1][s1 & 1];
-                }
-            }
-        }
-        dp_lt = next_lt;
-        dp_ge = next_ge;
-    }
-    let mut acc = BinExt::ZERO;
-    for (c, &v) in dp_lt.iter().enumerate() {
-        if v != BinExt::ZERO {
-            acc ^= v * eq_at_index(rho_tail, hi_base + c);
-        }
-    }
-    acc
-}
-
-/// Compute `sum_{j=0..64 : (c >> j) & 1 == 1} eq_r_j[j]`.
-#[inline]
+/// Compute `sum_{j=0..64 : (c >> j) & 1 == 1} eq_r_j[j]` (the written-out reference of the
+/// tests).
+#[cfg(test)]
 fn const_bit_sum(c: u64, eq_r_j: &[BinExt]) -> BinExt {
     let mut x = c;
     let mut acc = BinExt::ZERO;
@@ -2542,99 +2275,64 @@ fn const_bit_sum(c: u64, eq_r_j: &[BinExt]) -> BinExt {
     acc
 }
 
-/// Compute the public constant offset `const_sum` of `s0 * vA + s1 * vB + s2 * vC`
-/// in `O(|flat| + sum_b (|template_b| + log(count_b)))`.
-pub(crate) fn compute_const_sum_sides(
+/// The word rows' public values by their definitions (the tests' reference): the row weight
+/// `sum_{active row i} eq(tau_i, i) eq(r_i, i)`, the constant offset and the step weight at the
+/// side weights `sides`, each a sum over every row [`RowLayout`] places, block instances expanded.
+#[cfg(test)]
+pub(crate) fn brute_word_weights(
     sys: &WordSystem,
-    eq_r_j: &[BinExt],
+    tau_i: &[BinExt],
     r_i: &[BinExt],
+    r_j: &[BinExt],
+    rho_j: &[BinExt],
+    rho_w: &[BinExt],
     sides: [BinExt; 3],
-) -> BinExt {
-    let layout = RowLayout::from_system(sys);
-    let [s0, s1, s2] = sides;
-    let mut acc = BinExt::ZERO;
-
-    let f = sys.consts.len();
-    if f > 0 {
-        let fv = layout.flat_vars;
-        let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
-        let eq_flat = eq_table(&r_i[..fv]);
-        for (i, &[ca, cb, cc]) in sys.consts.iter().enumerate() {
-            let ei = flat_scale * eq_flat[i];
-            if ca != 0 && s0 != BinExt::ZERO {
-                acc ^= (ei * s0) * const_bit_sum(ca, eq_r_j);
-            }
-            if cb != 0 && s1 != BinExt::ZERO {
-                acc ^= (ei * s1) * const_bit_sum(cb, eq_r_j);
-            }
-            if cc != 0 && s2 != BinExt::ZERO {
-                acc ^= (ei * s2) * const_bit_sum(cc, eq_r_j);
-            }
-        }
-    }
-
-    for bp in &layout.blocks {
+) -> (BinExt, BinExt, BinExt) {
+    let eq_tau_i = eq_table(tau_i);
+    let eq_r_i = eq_table(r_i);
+    let eq_r_j = eq_table(r_j);
+    let eq_rho_j = eq_table(rho_j);
+    let eq_rho_w = eq_table(rho_w);
+    let row_layout = RowLayout::from_system(sys);
+    let mut i_dot = BinExt::ZERO;
+    let mut konst = BinExt::ZERO;
+    let mut weight = BinExt::ZERO;
+    let mut cache = ShiftBilinearCache::new(&eq_r_j, &eq_rho_j);
+    for bp in &row_layout.blocks {
         let blk = &sys.blocks[bp.block_idx];
-        let tv = bp.tpl_vars;
-        let cv = tv + bp.inst_vars;
-        let block_scale = eq_at_index(&r_i[cv..], bp.row_base >> cv);
-        let eq_r_t = eq_table(&r_i[..tv]);
-        let r_r = &r_i[tv..cv];
-
-        let mut static_tpl_sum = BinExt::ZERO;
-        let mut idx_bit_weight = [BinExt::ZERO; 64];
-        let mut any_idx = false;
-        for t in 0..blk.template_rows() {
-            let et = eq_r_t[t];
-            let [ca, cb, cc] = blk.consts[t];
-            if ca != 0 && s0 != BinExt::ZERO {
-                static_tpl_sum ^= (et * s0) * const_bit_sum(ca, eq_r_j);
-            }
-            if cb != 0 && s1 != BinExt::ZERO {
-                static_tpl_sum ^= (et * s1) * const_bit_sum(cb, eq_r_j);
-            }
-            if cc != 0 && s2 != BinExt::ZERO {
-                static_tpl_sum ^= (et * s2) * const_bit_sum(cc, eq_r_j);
-            }
-            let coeffs = [et * s0, et * s1, et * s2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                if coeff == BinExt::ZERO {
-                    continue;
-                }
-                for &term in blk.row_terms(t, side) {
-                    if matches!(blk.refs[term.word_idx as usize], WordBlockRef::Index) {
-                        any_idx = true;
-                        let op = term.shift_op();
-                        for dst in 0..64 {
-                            if let Some(src) = op.src_bit(dst) {
-                                idx_bit_weight[src] ^= coeff * eq_r_j[dst];
+        for r in 0..blk.count {
+            let idx_val = (blk.idx_base as u64).wrapping_add(r as u64);
+            for t in 0..blk.template_rows() {
+                let row = bp.row_base | (r << bp.tpl_vars) | t;
+                i_dot ^= eq_tau_i[row] * eq_r_i[row];
+                for (side, &s) in sides.iter().enumerate() {
+                    let coeff = s * eq_r_i[row];
+                    let mut c_side = blk.consts[t][side];
+                    for &term in blk.row_terms(t, side) {
+                        match blk.refs[term.word_idx as usize] {
+                            WordBlockRef::Affine { off, stride } => {
+                                weight ^= coeff * eq_rho_w[off + r * stride] * cache.get(term.op);
                             }
+                            WordBlockRef::Index => c_side ^= term.shift_op().apply(idx_val),
                         }
                     }
+                    konst ^= coeff * const_bit_sum(c_side, &eq_r_j);
                 }
             }
         }
-        let mut block_const = static_tpl_sum * eq_prefix_sum(r_r, blk.count);
-        if any_idx {
-            block_const ^= eval_index_bit_sum(r_r, blk.count, blk.idx_base, &idx_bit_weight);
-        }
-        acc ^= block_scale * block_const;
     }
-
-    acc
-}
-
-/// Compute the public constant offset `const_sum` of `vA + gamma * vB + gamma^2 * vC` scaled by
-/// `scale_data` (`ONE` for transparent, `1 ^ r_rb` for ZK) in `O(|flat| + sum_b (|template_b| + log(count_b)))`.
-fn compute_const_sum(
-    sys: &WordSystem,
-    eq_r_j: &[BinExt],
-    r_i: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-) -> BinExt {
-    let g1 = scale_data * gamma;
-    compute_const_sum_sides(sys, eq_r_j, r_i, [scale_data, g1, g1 * gamma])
+    for i in 0..sys.consts.len() {
+        let row = row_layout.flat_base | i;
+        i_dot ^= eq_tau_i[row] * eq_r_i[row];
+        for (side, &s) in sides.iter().enumerate() {
+            let coeff = s * eq_r_i[row];
+            konst ^= coeff * const_bit_sum(sys.consts[i][side], &eq_r_j);
+            for &term in sys.row_terms(i, side) {
+                weight ^= coeff * eq_rho_w[term.word_index()] * cache.get(term.op);
+            }
+        }
+    }
+    (i_dot, konst, weight)
 }
 
 /// Accumulate single-lane bit-shift transpose weights `W_step(j, w)` (length `64 * 2^word_vars`)
@@ -3048,188 +2746,11 @@ fn factor_word_step_weights(
     FactoredWordWeights { p_ops, q_ops, word_terms }
 }
 
-/// Evaluate `sum_{s=0..3} sides[s] * W_s~(r_j, r_i, rho_j, rho_w)` analytically in closed form.
-pub(crate) fn eval_step_weight_sides(
-    sys: &WordSystem,
-    eq_r_j: &[BinExt],
-    r_i: &[BinExt],
-    eq_rho_j: &[BinExt],
-    rho_w: &[BinExt],
-    sides: [BinExt; 3],
-) -> BinExt {
-    let layout = RowLayout::from_system(sys);
-    let [s0, s1, s2] = sides;
-    let mut cache = ShiftBilinearCache::new(eq_r_j, eq_rho_j);
-    let mut acc = BinExt::ZERO;
-
-    let f = sys.consts.len();
-    if f > 0 {
-        let fv = layout.flat_vars;
-        let flat_scale = eq_at_index(&r_i[fv..], layout.flat_base >> fv);
-        let eq_flat = eq_table(&r_i[..fv]);
-        let rho_w_stream = StreamingEq::new(rho_w);
-        for i in 0..f {
-            let ei = flat_scale * eq_flat[i];
-            let coeffs = [ei * s0, ei * s1, ei * s2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                if coeff == BinExt::ZERO {
-                    continue;
-                }
-                for &term in sys.row_terms(i, side) {
-                    acc ^= coeff * rho_w_stream.eval_at(term.word_index()) * cache.get(term.op);
-                }
-            }
-        }
-    }
-
-    for bp in &layout.blocks {
-        let blk = &sys.blocks[bp.block_idx];
-        let tv = bp.tpl_vars;
-        let iv = bp.inst_vars;
-        let cv = tv + iv;
-        let block_scale = eq_at_index(&r_i[cv..], bp.row_base >> cv);
-        let eq_r_t = eq_table(&r_i[..tv]);
-        let r_r = &r_i[tv..cv];
-
-        let mut ref_coeff = vec![BinExt::ZERO; blk.refs.len()];
-        for t in 0..blk.template_rows() {
-            let et = eq_r_t[t];
-            let coeffs = [et * s0, et * s1, et * s2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                if coeff == BinExt::ZERO {
-                    continue;
-                }
-                for &term in blk.row_terms(t, side) {
-                    let code = term.word_idx as usize;
-                    if matches!(blk.refs[code], WordBlockRef::Affine { .. }) {
-                        ref_coeff[code] ^= coeff * cache.get(term.op);
-                    }
-                }
-            }
-        }
-
-        let mut affine: Vec<(usize, usize, BinExt)> = Vec::new();
-        for (code, &rf) in blk.refs.iter().enumerate() {
-            let c = ref_coeff[code];
-            if c == BinExt::ZERO {
-                continue;
-            }
-            if let WordBlockRef::Affine { off, stride } = rf {
-                affine.push((stride, off, c));
-            }
-        }
-        if affine.is_empty() {
-            continue;
-        }
-        if blk.count == 1 {
-            let mut sum = BinExt::ZERO;
-            for &(_, off, c) in &affine {
-                sum ^= c * eq_at_index(rho_w, off);
-            }
-            acc ^= block_scale * sum;
-            continue;
-        }
-        affine.sort_unstable_by_key(|&(stride, off, _)| (stride, off));
-        let mut merged: Vec<(usize, usize, BinExt)> = Vec::with_capacity(affine.len());
-        for (stride, off, c) in affine {
-            if let Some(last) = merged.last_mut()
-                && last.0 == stride
-                && last.1 == off
-            {
-                last.2 ^= c;
-            } else {
-                merged.push((stride, off, c));
-            }
-        }
-
-        let mut block_sum = BinExt::ZERO;
-        let mut pos = 0usize;
-        while pos < merged.len() {
-            let stride = merged[pos].0;
-            let mut end = pos + 1;
-            while end < merged.len() && merged[end].0 == stride {
-                end += 1;
-            }
-            let group = &merged[pos..end];
-            pos = end;
-
-            if stride == 0 {
-                let mut g_sum = BinExt::ZERO;
-                for &(_, off, c) in group {
-                    if c != BinExt::ZERO {
-                        g_sum ^= c * eq_at_index(rho_w, off);
-                    }
-                }
-                block_sum ^= g_sum * eq_prefix_sum(r_r, blk.count);
-                continue;
-            }
-
-            let tz = stride.trailing_zeros() as usize;
-            let s_odd = stride >> tz;
-            let rho_lo = &rho_w[..tz];
-            let rho_hi = &rho_w[tz..];
-            let lo_mask = (1usize << tz) - 1;
-            let max_gap = s_odd.max(64);
-
-            let mut c_start = 0usize;
-            while c_start < group.len() {
-                let base_hi = group[c_start].1 >> tz;
-                let mut c_end = c_start + 1;
-                while c_end < group.len() && (group[c_end].1 >> tz) - base_hi <= max_gap {
-                    c_end += 1;
-                }
-                let cluster = &group[c_start..c_end];
-                c_start = c_end;
-
-                let span_hi = (cluster[cluster.len() - 1].1 >> tz) - base_hi;
-                let d_len = span_hi + 1;
-                let mut init_dp = vec![BinExt::ZERO; d_len];
-                let mut active = false;
-                for &(_, off, c) in cluster {
-                    if c == BinExt::ZERO {
-                        continue;
-                    }
-                    let lo_wt = if tz == 0 { BinExt::ONE } else { eq_at_index(rho_lo, off & lo_mask) };
-                    let w = c * lo_wt;
-                    if w != BinExt::ZERO {
-                        init_dp[(off >> tz) - base_hi] ^= w;
-                        active = true;
-                    }
-                }
-                if !active {
-                    continue;
-                }
-                block_sum ^= eval_affine_cluster_sum(r_r, blk.count, rho_hi, base_hi, s_odd, &init_dp);
-            }
-        }
-        acc ^= block_scale * block_sum;
-    }
-
-    acc
-}
-
-/// Evaluate `W_step~(rho_j, rho_w)` analytically in closed form:
-/// * Flat rows: `O(|flat_terms| + 64 * |distinct_ops|)` with `<= 80 KiB` [`StreamingEq`];
-/// * Compact [`UniformWordBlock`]s: `O(|template| + sum_clusters ((span_hi + s_odd) * log(count)))`
-///   via rank-1 `(r, t)` factorization, `trailing_zeros` power-of-2 reduction, and exact carry-state
-///   automaton (zero `O(2^rv)` or `O(2^wv)` table allocation).
-fn eval_step_weight(
-    sys: &WordSystem,
-    eq_r_j: &[BinExt],
-    r_i: &[BinExt],
-    eq_rho_j: &[BinExt],
-    rho_w: &[BinExt],
-    scale_data: BinExt,
-    gamma: BinExt,
-) -> BinExt {
-    let g1 = scale_data * gamma;
-    eval_step_weight_sides(sys, eq_r_j, r_i, eq_rho_j, rho_w, [scale_data, g1, g1 * gamma])
-}
-
 /// Forward evaluation of a `WordSystem`'s three linear constraint matrices `(A, B, C)` on the
 /// column point `(rho_j, rho_w)`: returns `[out_A, out_B, out_C]` each of length `64 << rv`
-/// indexed by `(row << 6) | b_row`, such that `<out[s], eq(r_j) x eq(r_i)> ==
-/// eval_step_weight_sides(sys, eq(r_j), r_i, eq(rho_j), rho_w, unit(s))`.
+/// indexed by `(row << 6) | b_row`, such that `<out[s], eq(r_j) x eq(r_i)>` is side `s`'s step
+/// weight at `(r_j, r_i, rho_j, rho_w)` (`crate::word_rows_lean::WordRowsEval::step_weight` with the
+/// unit side weights).
 pub(crate) fn forward_step_rows_at_col(sys: &WordSystem, eq_rho_j: &[BinExt], rho_w: &[BinExt]) -> [Vec<BinExt>; 3] {
     let layout = RowLayout::from_system(sys);
     let rv = layout.row_vars_transparent();
@@ -4710,15 +4231,17 @@ fn recv_finals<A: Algebra>(a: &mut A, t: &mut BinTranscript, label: &[u8], final
 
 /// A region's inner half in the mode of `a`: the inner sum-check of `A + gamma B + gamma^2 C`
 /// (less the constants) against the step weight, the segment's value at the inner point, and the
-/// inner final check. `gammas` is `(gamma, gamma^2)`. Returns the inner point (`6 + word_vars`
-/// coordinates) and the value.
+/// inner final check. `gammas` is `(gamma, gamma^2)`; the constant offset and the step weight are
+/// the compiled evaluator's (`ev`, built once per verification for the region's system), and a
+/// failed evaluation is a refusal. Returns the inner point (`6 + word_vars` coordinates) and the
+/// value.
 #[allow(clippy::too_many_arguments)]
 fn verify_inner_in<A: Algebra>(
     a: &mut A,
     t: &mut BinTranscript,
-    system: &WordSystem,
+    ev: &mut WordRowsEval,
     fin: &[A::V; 3],
-    eq_r_j: &[BinExt],
+    r_j: &[BinExt],
     r_i: &[BinExt],
     (gamma, g2): (BinExt, BinExt),
     rounds: &[[BinExt; 2]],
@@ -4726,14 +4249,13 @@ fn verify_inner_in<A: Algebra>(
     label_inner: &[u8],
     label_val: &[u8],
 ) -> Result<(Vec<BinExt>, A::V), WordOpsError> {
-    let const_sum = compute_const_sum(system, eq_r_j, r_i, BinExt::ONE, gamma);
+    let sides = [BinExt::ONE, gamma, g2];
+    let const_sum = ev.const_sum(r_j, r_i, sides).ok_or(WordOpsError::Weights)?;
     let target = fin[0].clone() + fin[1].clone() * gamma + fin[2].clone() * g2 + A::V::from(const_sum);
-    let (rho, f_inner) =
-        hidden::verify_quad_rounds(a, t, label_inner, target, rounds, BIT_VARS + system.transparent_word_vars())
-            .ok_or(WordOpsError::ProofShape)?;
+    let (rho, f_inner) = hidden::verify_quad_rounds(a, t, label_inner, target, rounds, BIT_VARS + ev.word_vars())
+        .ok_or(WordOpsError::ProofShape)?;
     let val = a.recv(t, label_val, &[seg_val]).pop().expect("one value received");
-    let eq_rho_j = eq_table(&rho[..BIT_VARS]);
-    let w_rho = eval_step_weight(system, eq_r_j, r_i, &eq_rho_j, &rho[BIT_VARS..], BinExt::ONE, gamma);
+    let w_rho = ev.step_weight(r_j, r_i, &rho[..BIT_VARS], &rho[BIT_VARS..], sides).ok_or(WordOpsError::Weights)?;
     if !a.zero(f_inner + val.clone() * w_rho) {
         return Err(WordOpsError::InnerFinal);
     }
@@ -5010,14 +4532,14 @@ impl Coprocessor for WordAndCo<'_> {
 
         let r_j = &r_outer[..BIT_VARS];
         let r_i = &r_outer[BIT_VARS..];
-        let e_eval = eq_eval(&tau_j, r_j) * eval_i_dot(self.system, &tau_i, r_i);
+        let mut ev = WordRowsEval::new(self.system).ok_or(WordOpsError::Weights)?;
+        let e_eval = eq_eval(&tau_j, r_j) * ev.row_dot(&tau_i, r_i).ok_or(WordOpsError::Weights)?;
         if !a.zero(f_outer + gate * e_eval) {
             return Err(WordOpsError::OuterFinal);
         }
 
-        let eq_r_j = eq_table(r_j);
         let (rho, val) = verify_inner_in(
-            a, t, self.system, &fin, &eq_r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_PLAIN_INNER, LABEL_PLAIN_VAL,
+            a, t, &mut ev, &fin, r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_PLAIN_INNER, LABEL_PLAIN_VAL,
         )?;
         Ok(vec![(layout.lift(self.seg, &rho), val)])
     }
@@ -5272,16 +4794,17 @@ impl Coprocessor for SimdWordAndCo<'_> {
         let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
         let rho_lane = &r_outer[BIT_VARS + rv..];
 
-        let e_eval = eq_eval(&tau_j, r_j) * eval_i_dot(self.system, &tau_i, r_i) * eq_eval(&tau_l, rho_lane);
+        let mut ev = WordRowsEval::new(self.system).ok_or(WordOpsError::Weights)?;
+        let e_eval =
+            eq_eval(&tau_j, r_j) * ev.row_dot(&tau_i, r_i).ok_or(WordOpsError::Weights)? * eq_eval(&tau_l, rho_lane);
         if !a.zero(f_outer + gate * e_eval) {
             return Err(WordOpsError::OuterFinal);
         }
 
         // Rank-1 inner collapse: `sum_l eq(rho_lane, l) == 1`, so the constants and the step
         // weight are evaluated once, in `O(|terms| + log B)` whatever `B = 2^lane_vars` is.
-        let eq_r_j = eq_table(r_j);
         let (mut rho_full, val) = verify_inner_in(
-            a, t, self.system, &fin, &eq_r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_SIMD_INNER, LABEL_SIMD_VAL,
+            a, t, &mut ev, &fin, r_j, r_i, (gamma, gamma * gamma), &proof.inner, proof.seg_val, LABEL_SIMD_INNER, LABEL_SIMD_VAL,
         )?;
         rho_full.extend_from_slice(rho_lane);
         Ok(vec![(layout.lift(self.seg, &rho_full), val)])
@@ -5721,17 +5244,18 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             return Err(WordOpsError::OuterFinal);
         }
 
-        let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
+        let r_j = &r_outer[..BIT_VARS];
         let gammas = (gamma, gamma * gamma);
         let mut claims = Vec::with_capacity(k_reg);
 
         for (m, r) in self.regions.iter().enumerate() {
-            let rv = r.system.transparent_row_vars();
+            let mut ev = WordRowsEval::new(r.system).ok_or(WordOpsError::Weights)?;
+            let rv = ev.row_vars();
             let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
             let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + r.lane_vars];
 
             let (mut rho_full, val) = verify_inner_in(
-                a, t, r.system, &fins[m], &eq_r_j, r_i, gammas, &proof.inners[m], proof.seg_vals[m], LABEL_RAGGED_INNER, LABEL_RAGGED_VAL,
+                a, t, &mut ev, &fins[m], r_j, r_i, gammas, &proof.inners[m], proof.seg_vals[m], LABEL_RAGGED_INNER, LABEL_RAGGED_VAL,
             )?;
             rho_full.extend_from_slice(rho_lane);
             claims.push((layout.lift(r.seg, &rho_full), val));
@@ -5803,35 +5327,34 @@ impl RaggedSimdWordAndCo<'_> {
             return Err(WordOpsError::OuterFinal);
         }
 
-        let eq_r_j = eq_table(&r_outer[..BIT_VARS]);
+        let r_j = &r_outer[..BIT_VARS];
         let g2 = gamma * gamma;
         let mut claims = Vec::with_capacity(k_reg);
         let mut regions = Vec::with_capacity(k_reg);
+        let units = [[BinExt::ONE, BinExt::ZERO, BinExt::ZERO], [BinExt::ZERO, BinExt::ONE, BinExt::ZERO], [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]];
 
         for (m, r) in self.regions.iter().enumerate() {
-            let rv = r.system.transparent_row_vars();
-            let wv = r.system.transparent_word_vars();
+            let mut ev = WordRowsEval::new(r.system).ok_or(WordOpsError::Weights)?;
+            let rv = ev.row_vars();
+            let wv = ev.word_vars();
             let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
             let rho_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + r.lane_vars];
 
-            let c_sides = [
-                compute_const_sum_sides(r.system, &eq_r_j, r_i, [BinExt::ONE, BinExt::ZERO, BinExt::ZERO]),
-                compute_const_sum_sides(r.system, &eq_r_j, r_i, [BinExt::ZERO, BinExt::ONE, BinExt::ZERO]),
-                compute_const_sum_sides(r.system, &eq_r_j, r_i, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]),
-            ];
+            let mut c_sides = [BinExt::ZERO; 3];
+            for (c, sides) in c_sides.iter_mut().zip(units) {
+                *c = ev.const_sum(r_j, r_i, sides).ok_or(WordOpsError::Weights)?;
+            }
             let const_sum = c_sides[0] ^ gamma * c_sides[1] ^ g2 * c_sides[2];
             let target = fins[m][0] ^ fins[m][1] * gamma ^ fins[m][2] * g2 ^ const_sum;
             let (mut rho_full, f_inner) =
                 hidden::verify_quad_rounds(&mut Plain, t, LABEL_RAGGED_INNER, target, &proof.inners[m], BIT_VARS + wv)
                     .ok_or(WordOpsError::ProofShape)?;
             let val = Plain.recv(t, LABEL_RAGGED_VAL, &[proof.seg_vals[m]]).pop().expect("one value");
-            let eq_rho_j = eq_table(&rho_full[..BIT_VARS]);
-            let rho_w = &rho_full[BIT_VARS..];
-            let w_sides = [
-                eval_step_weight_sides(r.system, &eq_r_j, r_i, &eq_rho_j, rho_w, [BinExt::ONE, BinExt::ZERO, BinExt::ZERO]),
-                eval_step_weight_sides(r.system, &eq_r_j, r_i, &eq_rho_j, rho_w, [BinExt::ZERO, BinExt::ONE, BinExt::ZERO]),
-                eval_step_weight_sides(r.system, &eq_r_j, r_i, &eq_rho_j, rho_w, [BinExt::ZERO, BinExt::ZERO, BinExt::ONE]),
-            ];
+            let (rho_j, rho_w) = rho_full.split_at(BIT_VARS);
+            let mut w_sides = [BinExt::ZERO; 3];
+            for (w, sides) in w_sides.iter_mut().zip(units) {
+                *w = ev.step_weight(r_j, r_i, rho_j, rho_w, sides).ok_or(WordOpsError::Weights)?;
+            }
             let w_rho = w_sides[0] ^ gamma * w_sides[1] ^ g2 * w_sides[2];
             if f_inner != val * w_rho {
                 return Err(WordOpsError::InnerFinal);
@@ -5846,7 +5369,7 @@ impl RaggedSimdWordAndCo<'_> {
 
     /// Deferred/holographic verifier for [`RaggedSimdWordAndCo`]: replays the exact same
     /// Fiat-Shamir transcript and sum-checks as [`CoVerifier::verify`] WITHOUT evaluating
-    /// `eval_step_weight` or `compute_const_sum`. Instead it consumes `advice` and emits typed
+    /// the step weight or the constant offset. Instead it consumes `advice` and emits typed
     /// [`crate::carried_public::PublicMatrixClaim`] obligations for each region's fixed
     /// `WordSystemWiring` and `WordSystemConst` matrices into `acc`.
     #[allow(clippy::too_many_arguments)]
@@ -6966,80 +6489,6 @@ mod tests {
     }
 
     #[test]
-    fn uniform_block_carry_automata_match_naive_odd_counts_and_strides() {
-        let mut rng = XofRng::from_seed([0xA7; 32]);
-        let mut rand_ext = || BinExt(core::array::from_fn(|_| dsig_binfield::GF2_64(rng.next_u64())));
-        let counts = [1usize, 3, 5, 7, 13, 17, 31, 33, 63, 65, 127];
-        let shapes = [
-            (0usize, 0usize), (0, 5), (1, 0), (1, 3), (2, 1), (2, 6),
-            (3, 2), (4, 3), (5, 7), (6, 5), (7, 11), (8, 9), (16, 13),
-        ];
-        let bit_w: [BinExt; 64] = core::array::from_fn(|_| rand_ext());
-
-        for count in counts {
-            let iv = count.next_power_of_two().trailing_zeros() as usize;
-            let r_r: Vec<BinExt> = (0..iv).map(|_| rand_ext()).collect();
-            let eq_r = eq_table(&r_r);
-
-            for idx_base in [0usize, 1, 3, 31, u32::MAX as usize] {
-                let naive = (0..count).fold(BinExt::ZERO, |acc, r| {
-                    let x = (idx_base as u64) + r as u64;
-                    let bits = (0..64).fold(BinExt::ZERO, |s, k| {
-                        if ((x >> k) & 1) == 1 { s ^ bit_w[k] } else { s }
-                    });
-                    acc ^ (eq_r[r] * bits)
-                });
-                assert_eq!(
-                    eval_index_bit_sum(&r_r, count, idx_base, &bit_w),
-                    naive,
-                    "index automaton count={count} idx_base={idx_base}"
-                );
-            }
-
-            for (stride, off) in shapes {
-                let rho_w: Vec<BinExt> = (0..18).map(|_| rand_ext()).collect();
-                let coeff = rand_ext();
-                if stride == 0 {
-                    // This is the dedicated stride==0 branch in eval_step_weight.
-                    let point = coeff * eq_at_index(&rho_w, off);
-                    let naive = (0..count).fold(BinExt::ZERO, |acc, r| acc ^ (eq_r[r] * point));
-                    assert_eq!(
-                        point * eq_prefix_sum(&r_r, count),
-                        naive,
-                        "zero-stride prefix count={count} off={off}"
-                    );
-                    continue;
-                }
-
-                let tz = stride.trailing_zeros() as usize;
-                let s_odd = stride >> tz;
-                let base_hi = off >> tz;
-                let lo_mask = (1usize << tz) - 1;
-                let lo_wt = if tz == 0 {
-                    BinExt::ONE
-                } else {
-                    eq_at_index(&rho_w[..tz], off & lo_mask)
-                };
-                let weights: [BinExt; 4] = core::array::from_fn(|_| rand_ext());
-                let init_dp: Vec<BinExt> = weights.iter().map(|&w| w * lo_wt).collect();
-                let rho_hi = &rho_w[tz..];
-                let naive = (0..count).fold(BinExt::ZERO, |acc, r| {
-                    weights.iter().enumerate().fold(acc, |acc, (d, &w)| {
-                        let scattered = w * lo_wt * eq_r[r]
-                            * eq_at_index(rho_hi, base_hi + d + r * s_odd);
-                        acc ^ scattered
-                    })
-                });
-                assert_eq!(
-                    eval_affine_cluster_sum(&r_r, count, rho_hi, base_hi, s_odd, &init_dp),
-                    naive,
-                    "affine automaton count={count} stride={stride} off={off}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn sublinear_uniform_block_evaluators_match_brute_force_and_prove_zk() {
         let mut rng = XofRng::from_seed([0xCE; 32]);
         let rand_ext = |rng: &mut XofRng| {
@@ -7049,45 +6498,9 @@ mod tests {
             (0..n).map(|_| rand_ext(rng)).collect()
         };
 
-        // 1. Prefix-sum and prefix-inner-product identities across power-of-2 and non-power-of-2 limits.
-        let a = rand_vec(&mut rng, 7);
-        let b = rand_vec(&mut rng, 7);
-        let ea = eq_table(&a);
-        let eb = eq_table(&b);
-        for limit in [0usize, 1, 2, 3, 5, 16, 37, 64, 127, 128] {
-            let brute_sum = ea[..limit].iter().copied().fold(BinExt::ZERO, |x, y| x ^ y);
-            let brute_dot = (0..limit).fold(BinExt::ZERO, |x, i| x ^ (ea[i] * eb[i]));
-            assert_eq!(eq_prefix_sum(&a, limit), brute_sum, "eq_prefix_sum limit={limit}");
-            assert_eq!(eq_inner_prefix(&a, &b, limit), brute_dot, "eq_inner_prefix limit={limit}");
-        }
-
-        // 2. Index-constant 2-state carry automaton vs brute force across carries & counts.
-        let bit_w: [BinExt; 64] = core::array::from_fn(|_| rand_ext(&mut rng));
-        for (count, idx_base) in [(1usize, 0usize), (2, 7), (3, 3), (16, 0xFFF0), (252, 3), (129, 0xFFFF_FFFF)] {
-            let iv = count.next_power_of_two().trailing_zeros() as usize;
-            let r_r = rand_vec(&mut rng, iv);
-            let eq_r = eq_table(&r_r);
-            let mut brute = BinExt::ZERO;
-            for r in 0..count {
-                let x = (idx_base as u64).wrapping_add(r as u64);
-                let mut bit_sum = BinExt::ZERO;
-                for k in 0..64 {
-                    if ((x >> k) & 1) == 1 {
-                        bit_sum ^= bit_w[k];
-                    }
-                }
-                brute ^= eq_r[r] * bit_sum;
-            }
-            assert_eq!(
-                eval_index_bit_sum(&r_r, count, idx_base, &bit_w),
-                brute,
-                "eval_index_bit_sum count={count} idx_base={idx_base}"
-            );
-        }
-
-        // 3. Full UniformWordBlock (odd, even, power-of-2, zero strides + Index ref + flat rows):
-        //    compare closed-form `eval_i_dot`, `compute_const_sum`, and `eval_step_weight`
-        //    against explicit brute-force summation over the exact placed row hypercube.
+        // 1. Full UniformWordBlock (odd, even, power-of-2, zero strides + Index ref + flat rows):
+        //    the compiled row weight, constant offset and step weight against explicit
+        //    brute-force summation over the exact placed row hypercube.
         let count_a = 252usize;
         let count_b = 128usize;
         let count_c = 1usize;
@@ -7163,70 +6576,14 @@ mod tests {
         let gamma = rand_ext(&mut rng);
         let g2 = gamma * gamma;
 
-        let eq_tau_i = eq_table(&tau_i);
-        let eq_r_i = eq_table(&r_i);
-        let eq_r_j = eq_table(&r_j);
-        let eq_rho_j = eq_table(&rho_j);
-        let eq_rho_w = eq_table(&rho_w);
-
-        let row_layout = RowLayout::from_system(&sys);
-        let mut brute_i_dot = BinExt::ZERO;
-        let mut brute_const = BinExt::ZERO;
-        let mut brute_weight = BinExt::ZERO;
-        let mut cache = ShiftBilinearCache::new(&eq_r_j, &eq_rho_j);
-
-        for bp in &row_layout.blocks {
-            let blk = &sys.blocks[bp.block_idx];
-            for r in 0..blk.count {
-                let idx_val = (blk.idx_base as u64).wrapping_add(r as u64);
-                for t in 0..blk.template_rows() {
-                    let row = bp.row_base | (r << bp.tpl_vars) | t;
-                    brute_i_dot ^= eq_tau_i[row] * eq_r_i[row];
-                    let ei = scale_data * eq_r_i[row];
-                    let coeffs = [ei, ei * gamma, ei * g2];
-                    for (side, &coeff) in coeffs.iter().enumerate() {
-                        let mut c_side = blk.consts[t][side];
-                        for &term in blk.row_terms(t, side) {
-                            let op = term.shift_op();
-                            match blk.refs[term.word_idx as usize] {
-                                WordBlockRef::Affine { off, stride } => {
-                                    brute_weight ^= coeff * eq_rho_w[off + r * stride] * cache.get(term.op);
-                                }
-                                WordBlockRef::Index => {
-                                    c_side ^= op.apply(idx_val);
-                                }
-                            }
-                        }
-                        if c_side != 0 {
-                            brute_const ^= coeff * const_bit_sum(c_side, &eq_r_j);
-                        }
-                    }
-                }
-            }
-        }
-        for i in 0..sys.consts.len() {
-            let row = row_layout.flat_base | i;
-            brute_i_dot ^= eq_tau_i[row] * eq_r_i[row];
-            let ei = scale_data * eq_r_i[row];
-            let coeffs = [ei, ei * gamma, ei * g2];
-            for (side, &coeff) in coeffs.iter().enumerate() {
-                let c_side = sys.consts[i][side];
-                if c_side != 0 {
-                    brute_const ^= coeff * const_bit_sum(c_side, &eq_r_j);
-                }
-                for &term in sys.row_terms(i, side) {
-                    brute_weight ^= coeff * eq_rho_w[term.word_index()] * cache.get(term.op);
-                }
-            }
-        }
-
-        assert_eq!(eval_i_dot(&sys, &tau_i, &r_i), brute_i_dot);
-        let mut ev = crate::word_rows_lean::WordRowsEval::new(&sys).expect("placed");
+        let sides = [scale_data, scale_data * gamma, scale_data * g2];
+        let (brute_i_dot, brute_const, brute_weight) = brute_word_weights(&sys, &tau_i, &r_i, &r_j, &rho_j, &rho_w, sides);
+        let mut ev = WordRowsEval::new(&sys).expect("placed");
         assert_eq!(ev.row_dot(&tau_i, &r_i), Some(brute_i_dot));
-        assert_eq!(compute_const_sum(&sys, &eq_r_j, &r_i, scale_data, gamma), brute_const);
-        assert_eq!(eval_step_weight(&sys, &eq_r_j, &r_i, &eq_rho_j, &rho_w, scale_data, gamma), brute_weight);
+        assert_eq!(ev.const_sum(&r_j, &r_i, sides), Some(brute_const));
+        assert_eq!(ev.step_weight(&r_j, &r_i, &rho_j, &rho_w, sides), Some(brute_weight));
 
-        // 4. End-to-end ZK prove/verify + tamper rejection on a compact UniformWordBlock WordSystem.
+        // 2. End-to-end ZK prove/verify + tamper rejection on a compact UniformWordBlock WordSystem.
         let n_inst = 37usize;
         let stride = 3usize;
         let n_words = n_inst * stride + 2;
