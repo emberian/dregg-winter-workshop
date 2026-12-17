@@ -283,6 +283,20 @@ def Compiled.toHg (c : Compiled) : Hg := Id.run do
     outputs := n.outputs
     params := params.toList }
 
+/-- Every edge of `c.toHg` reads its own payload: the operation is the net's up to its offset,
+and the `params` range at that offset is the edge's payload. With the source and target arrays,
+which `toHg` lays out as `Net.toHg` does, this makes the edges of the emitted hypergraph the
+edges of `c.net`. Checked by the emitter on each file it writes. -/
+def Compiled.toHgFaithful (c : Compiled) : Bool :=
+  let g := c.toHg
+  let params := g.params.toArray
+  g.ops.length == c.net.edges.length &&
+  (g.ops.zip c.net.edges).all fun (op, ed) =>
+    op.withAt 0 == ed.op.withAt 0 && op.payloadLen == ed.pl.length &&
+    (ed.pl.isEmpty ||
+      (op.payloadAt + ed.pl.length ≤ params.size &&
+        (ed.pl.zipIdx.all fun (x, i) => params.getD (op.payloadAt + i) Fp61.zero == x)))
+
 /-! ## Evaluating the circuit as a prover does -/
 
 def matVecRows (r c : Nat) (pl : Array Fp61) (xs : Array Fp61) : List Fp61 :=

@@ -28,7 +28,8 @@ Integers are CBOR integers (major type `0` or `1`).
 `inferChecks` is what the emitter requires before it writes: both programs pass the interval
 analysis, the step's state is closed, both nets are well formed and ordered, each net evaluated
 with its hints gives the program's outputs and zero wires on the known-answer run, and the
-block's tokens are the tokens of the chained steps on it.
+block's tokens are the tokens of the chained steps on it; and the hypergraph written, which
+stores equal payloads once, has the net's edges (`Compiled.toHgFaithful`).
 -/
 namespace Dsig.Infer
 
@@ -102,8 +103,8 @@ def inferBundle (cfg : Cfg) (seed : UInt64) (k n : Nat) : Bundle :=
     checks :=
       [("step program", step.err.isNone && step.prog.ok && step.closed),
        ("block program", block.err.isNone && block.prog.ok),
-       ("step net", cs.net.payloadsOk && cs.net.ordered && cs.toHg.wf),
-       ("block net", cb.net.payloadsOk && cb.net.ordered && cb.toHg.wf),
+       ("step net", cs.net.payloadsOk && cs.net.ordered && cs.toHg.wf && cs.toHgFaithful),
+       ("block net", cb.net.payloadsOk && cb.net.ordered && cb.toHg.wf && cb.toHgFaithful),
        ("step net computes the step", cs.runInt stepIn == some (step.prog.run stepIn, true)),
        ("chained nets give the chained tokens", netToks == toks),
        ("block net computes the block", bNet == some (bRun, true)),
