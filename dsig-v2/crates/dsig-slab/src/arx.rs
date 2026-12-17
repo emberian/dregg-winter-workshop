@@ -1258,11 +1258,14 @@ impl Coprocessor for ArxCo<'_> {
 
     fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(ArxProof, Vec<Claim>), ArxError> {
         let (tau, alpha) = tx.bind_public_header(|h| self.bind(table.layout, h))?;
+        let mut phase = crate::slab::PhaseTimer::start();
         let segs_a: Vec<&[u64]> = self.parts.iter().map(|p| table.segment(p.seg)).collect();
         let segs_b: Vec<&[u64]> = self.parts.iter().map(|p| p.seg_b.map_or(&[][..], |s| table.segment(s))).collect();
         let tables =
             self.parts.iter().zip(segs_a.iter().zip(&segs_b)).map(|(p, (a, b))| self.operand_tables(p.instances, a, b)).collect();
+        phase.lap("arx: operand words");
         let (outer, r, finals) = prove_mixed_zerocheck_in(&tau, alpha, tables, Vec::new(), LABEL_OUTER, tx);
+        phase.lap("arx: zerocheck");
         let finals: Vec<[BinExt; 3]> =
             finals.iter().map(|fin| tx.send(LABEL_FINALS, fin).try_into().expect("three finals sent")).collect();
         let gamma = tx.draw_challenge();
@@ -1270,6 +1273,7 @@ impl Coprocessor for ArxCo<'_> {
         let (mut ws, _) = self.program.slot_weights(&self.eq_b(&r_b), &eq_table(&r_k), gamma);
         let (sa, sb) = self.program.sub;
         let scalars = self.part_scalars(gamma);
+        phase.lap("arx: slot weights");
         // Per part its sub-slots folded at its instance point, and their sum over the parts
         // weighed by `scalars`: the one table the positions sum-check runs on.
         let fold = |sv: usize, segs: &[&[u64]]| -> (Vec<Vec<BinExt>>, Vec<BinExt>) {
@@ -1286,6 +1290,7 @@ impl Coprocessor for ArxCo<'_> {
             (each, sum)
         };
         let (xa_each, xa) = fold(sa, &segs_a);
+        phase.lap("arx: sub-slot A folded at the instance point");
         let mut positions = Vec::with_capacity(sa);
         let (rho, values): (Vec<BinExt>, Vec<BinExt>) = match sb {
             None => {
@@ -1315,6 +1320,7 @@ impl Coprocessor for ArxCo<'_> {
             }
         };
         let sent_values = tx.send(LABEL_VALUE, &values);
+        phase.lap("arx: sub-slot B folded, positions sum-check, values");
         let proof = ArxProof { outer, finals, positions, values: sent_values };
         Ok((proof, self.claims(table.layout, &rho, &r_i, &values)))
     }

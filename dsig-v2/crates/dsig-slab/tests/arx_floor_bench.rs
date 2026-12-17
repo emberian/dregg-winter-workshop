@@ -1,0 +1,272 @@
+//! Batches of one hash primitive proved alone, in the shape of Flock's evaluation (Bünz, Rothblum,
+//! Wang, arXiv 2607.27491, section 5): a power of two of independent BLAKE3 compressions, SHA-256
+//! compressions or Keccak-f[1600] permutations on random inputs, witness generation included,
+//! timed phase by phase and reported per instance and per AND.
+//!
+//! BLAKE3, SHA-256 and SHA-512 run on [`ArxCo`] from the Lean-emitted programs; Keccak on
+//! [`KeccakCo`]. Each trial builds the table from the inputs (witness generation: the run of the
+//! primitive, its advice words, the table), commits it, runs the coprocessor and opens. The best
+//! of `ARX_FLOOR_TRIALS` trials after one warm-up is reported, as Flock reports the best of three.
+//!
+//! ```text
+//! ARX_FLOOR=blake3:14,sha256:13,keccak:12   primitive:log2(instances), comma separated
+//! ARX_FLOOR_MODE=transparent|hiding         SlabProver, or ZkSlabProver at Everyday80
+//! ARX_FLOOR_TARGET=classical128|conventional128   transparent mode's opening target
+//! ARX_FLOOR_RATE=1..4                       transparent mode: code rate 2^-r instead of the plan's
+//! ARX_FLOOR_TRIALS=3
+//! DSIG_THREADS=1 DSIG_SLAB_TRACE=1 DSIG_PCS_TRACE=1
+//! cargo test -p dsig-slab --features comparison-params --test arx_floor_bench -- --ignored --nocapture
+//! ```
+//!
+//! `conventional128` (feature `comparison-params`) is the accounting Flock's 100-bit figure uses
+//! (round-by-round bits at the Johnson radius, no query budget), at 128 bits; it is not a
+//! security target of this crate and has no verifier here, so those runs are not verified.
+
+use std::time::Instant;
+
+use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
+use dsig_field::rng::XofRng;
+use dsig_keccak_gkr::{State, Variant, stacked_boundary_words};
+use dsig_slab::arx::{ArxCo, ArxProgram};
+use dsig_slab::hidden::Coprocessor;
+use dsig_slab::keccak::KeccakCo;
+use dsig_slab::zk::{ZkSlabError, ZkSlabProver, ZkSlabVerifier};
+use dsig_slab::{CoProver, CoVerifier, Layout, SlabProver, SlabVerifier};
+
+const BLAKE3: &[u8] = include_bytes!("../descriptors/blake3_compress.arxp");
+const SHA256: &[u8] = include_bytes!("../descriptors/sha256_compress.arxp");
+const SHA512: &[u8] = include_bytes!("../descriptors/sha512_compress.arxp");
+
+/// Seconds of one trial's phases, the proof's bytes and the verifier's seconds (zero when the
+/// target has no verifier).
+#[derive(Clone, Copy, Debug, Default)]
+struct Trial {
+    witness: f64,
+    commit: f64,
+    run: f64,
+    open: f64,
+    verify: f64,
+    bytes: usize,
+}
+
+impl Trial {
+    fn prove(&self) -> f64 {
+        self.witness + self.commit + self.run + self.open
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Transparent,
+    Hiding,
+}
+
+struct Config {
+    mode: Mode,
+    target: BinTarget,
+    rate: Option<usize>,
+    trials: usize,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn config() -> Config {
+    let mode = match env("ARX_FLOOR_MODE").as_deref() {
+        None | Some("transparent") => Mode::Transparent,
+        Some("hiding") => Mode::Hiding,
+        Some(other) => panic!("ARX_FLOOR_MODE={other}"),
+    };
+    let target = match env("ARX_FLOOR_TARGET").as_deref() {
+        None | Some("classical128") => BinTarget::Classical128,
+        #[cfg(feature = "comparison-params")]
+        Some("conventional128") => BinTarget::Conventional128,
+        Some(other) => panic!("ARX_FLOOR_TARGET={other} (conventional128 needs the comparison-params feature)"),
+    };
+    let rate = env("ARX_FLOOR_RATE").map(|v| v.parse().expect("ARX_FLOOR_RATE"));
+    let trials = env("ARX_FLOOR_TRIALS").map_or(3, |v| v.parse().expect("ARX_FLOOR_TRIALS"));
+    Config { mode, target, rate, trials }
+}
+
+/// The opening parameters of a `2^bit_vars`-bit table: the target's plan row, or at
+/// `ARX_FLOOR_RATE` the same target and grinding with folds of five.
+fn pcs_params(cfg: &Config, bit_vars: usize) -> BinPcsParams {
+    let plan = BinPcsParams::for_target(bit_vars, cfg.target).expect("a plan row");
+    match cfg.rate {
+        None => plan,
+        Some(rate) => BinPcsParams::new_with_pow(bit_vars, rate, 5, cfg.target, plan.pow_bits).expect("parameters at the rate"),
+    }
+}
+
+/// One trial of a coprocessor proved alone on its table: `fill` builds the table from the inputs.
+fn trial<C>(cfg: &Config, layout: &Layout, co: &C, fill: impl Fn() -> Vec<u64>) -> Trial
+where
+    C: CoProver + CoVerifier<Proof = <C as CoProver>::Proof> + Coprocessor<Proof = <C as CoProver>::Proof>,
+    <C as CoProver>::Error: core::fmt::Debug,
+    <C as CoVerifier>::Error: core::fmt::Debug,
+    <C as Coprocessor>::Error: core::fmt::Debug,
+{
+    let mut rng = XofRng::from_seed([5; 32]);
+    let mut out = Trial::default();
+    let t0 = Instant::now();
+    let words = fill();
+    out.witness = t0.elapsed().as_secs_f64();
+    match cfg.mode {
+        Mode::Transparent => {
+            let params = pcs_params(cfg, layout.committed_vars());
+            let mut tp = BinTranscript::new(b"arx-floor");
+            let t0 = Instant::now();
+            let mut sp = SlabProver::commit_with_params(layout.clone(), words, params.clone(), b"s", &mut tp).expect("commits");
+            out.commit = t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            let proof = sp.run(co, &mut rng, &mut tp).expect("proves");
+            out.run = t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            let opening = sp.open(&mut tp).expect("opens");
+            out.open = t0.elapsed().as_secs_f64();
+            out.bytes = opening.to_bytes().len();
+            if cfg.target.is_deployable() {
+                let t0 = Instant::now();
+                let mut tv = BinTranscript::new(b"arx-floor");
+                let mut sv = SlabVerifier::new_with_params(layout.clone(), &opening.commitment, params, b"s", &mut tv).expect("binds");
+                sv.run(co, &proof, &mut tv).expect("the run verifies");
+                sv.finish(&opening, &mut tv).expect("the opening verifies");
+                out.verify = t0.elapsed().as_secs_f64();
+            }
+        }
+        Mode::Hiding => {
+            let shapes = vec![co.hidden_shape(layout).mask_shape()];
+            for _ in 0..16 {
+                let mut t = BinTranscript::new(b"arx-floor");
+                let t0 = Instant::now();
+                let mut zp = ZkSlabProver::commit_uniform(layout.clone(), &words, &shapes, b"s", BinZkProfile::Everyday80, &mut rng, &mut t)
+                    .expect("commits");
+                out.commit = t0.elapsed().as_secs_f64();
+                let t0 = Instant::now();
+                let proof = zp.run_hidden(co, &mut rng, &mut t).expect("proves");
+                out.run = t0.elapsed().as_secs_f64();
+                let t0 = Instant::now();
+                let opening = match zp.open_uniform(&mut t) {
+                    Ok(o) => o,
+                    Err(ZkSlabError::GeneralPosition) => continue,
+                    Err(e) => panic!("{e:?}"),
+                };
+                out.open = t0.elapsed().as_secs_f64();
+                out.bytes = opening.to_bytes().len();
+                let t0 = Instant::now();
+                let mut t = BinTranscript::new(b"arx-floor");
+                let mut zv = ZkSlabVerifier::new_uniform(layout.clone(), &shapes, &opening, b"s", BinZkProfile::Everyday80, &mut t).expect("binds");
+                zv.run_hidden(co, &proof, &mut t).expect("the run verifies");
+                zv.finish_uniform(&opening, &mut t).expect("the opening verifies");
+                out.verify = t0.elapsed().as_secs_f64();
+                return out;
+            }
+            panic!("general position retries exhausted");
+        }
+    }
+    out
+}
+
+/// A warm-up trial, then `cfg.trials`: the trial with the least proving time.
+fn best<C>(cfg: &Config, layout: &Layout, co: &C, fill: impl Fn() -> Vec<u64>) -> Trial
+where
+    C: CoProver + CoVerifier<Proof = <C as CoProver>::Proof> + Coprocessor<Proof = <C as CoProver>::Proof>,
+    <C as CoProver>::Error: core::fmt::Debug,
+    <C as CoVerifier>::Error: core::fmt::Debug,
+    <C as Coprocessor>::Error: core::fmt::Debug,
+{
+    eprintln!("[floor] warm-up");
+    trial(cfg, layout, co, &fill);
+    (0..cfg.trials.max(1))
+        .map(|k| {
+            eprintln!("[floor] trial {k}");
+            trial(cfg, layout, co, &fill)
+        })
+        .min_by(|a, b| a.prove().total_cmp(&b.prove()))
+        .expect("one trial at least")
+}
+
+fn report(cfg: &Config, name: &str, log_n: usize, ands: usize, layout: &Layout, t: Trial) {
+    let n = (1usize << log_n) as f64;
+    let us = |s: f64| s / n * 1e6;
+    let bit_vars = layout.committed_vars();
+    let shape = match cfg.mode {
+        Mode::Transparent => {
+            let p = pcs_params(cfg, bit_vars);
+            format!("{:?} rate 1/{} {} queries {} pow bits", cfg.target, 1usize << p.log_inv_rate, p.queries, p.pow_bits)
+        }
+        Mode::Hiding => "hiding Everyday80".to_string(),
+    };
+    println!(
+        "floor {name} 2^{log_n} threads {} [{shape}] table 2^{bit_vars} bits: {:.2} us/instance ({:.0}/s, {:.3} ns/AND at {ands} ANDs) = witness {:.2} + commit {:.2} + run {:.2} + open {:.2} us; prove {:.3} s, verify {:.1} ms, opening {} B",
+        dsig_field::par::threads(),
+        us(t.prove()),
+        n / t.prove(),
+        t.prove() / n / ands as f64 * 1e9,
+        us(t.witness),
+        us(t.commit),
+        us(t.run),
+        us(t.open),
+        t.prove(),
+        t.verify * 1e3,
+        t.bytes,
+    );
+}
+
+fn arx(cfg: &Config, name: &str, bytes: &[u8], log_n: usize) {
+    let p = ArxProgram::from_bytes(bytes).expect("an emitted program");
+    let n = 1usize << log_n;
+    let segments = ArxCo::segments(&p, "arx", n);
+    let named: Vec<(&str, usize)> = segments.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+    let layout = Layout::new(&named).expect("a layout");
+    let co = ArxCo::in_layout(&p, &layout, "arx", n).expect("a coprocessor");
+    let m = if p.width == 64 { u64::MAX } else { (1u64 << p.width) - 1 };
+    let mut rng = dsig_field::rng::SplitMix64::new(0x666c6f6f72 ^ log_n as u64);
+    let inputs: Vec<Vec<u64>> = (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & m).collect()).collect();
+    let t = best(cfg, &layout, &co, || {
+        let mut words = vec![0u64; layout.words()];
+        co.fill(&layout, &inputs, &mut words);
+        words
+    });
+    report(cfg, name, log_n, p.advice_words() * p.width, &layout, t);
+}
+
+fn keccak(cfg: &Config, log_n: usize) {
+    let n = 1usize << log_n;
+    let layout = Layout::new(&[("keccak", KeccakCo::vars(n))]).expect("a layout");
+    let seg = layout.id("keccak").expect("the segment");
+    let co = KeccakCo { variant: Variant::Keccak24, seg, instances: n };
+    let mut rng = dsig_field::rng::SplitMix64::new(0x6b6563 ^ log_n as u64);
+    let inputs: Vec<State> = (0..n).map(|_| core::array::from_fn(|_| rng.next_u64())).collect();
+    let t = best(cfg, &layout, &co, || {
+        let outputs: Vec<State> = dsig_field::par::map_range(n, 16, |i| {
+            let mut s = inputs[i];
+            dsig_field::keccak::keccak_f(&mut s);
+            s
+        });
+        let mut words = vec![0u64; layout.words()];
+        words[layout.word_range(seg)].copy_from_slice(&stacked_boundary_words(&inputs, &outputs));
+        words
+    });
+    report(cfg, "keccak-f", log_n, 24 * 1600, &layout, t);
+}
+
+#[test]
+#[ignore = "benchmark; run with --ignored --nocapture and ARX_FLOOR set"]
+fn arx_floor_batches() {
+    let cfg = config();
+    let list = env("ARX_FLOOR").unwrap_or_else(|| "blake3:6,sha256:6,keccak:6".to_string());
+    for item in list.split(',') {
+        let (name, log_n) = item.split_once(':').expect("primitive:log2(instances)");
+        let log_n: usize = log_n.parse().expect("log2(instances)");
+        match name {
+            "blake3" => arx(&cfg, "blake3", BLAKE3, log_n),
+            "sha256" => arx(&cfg, "sha256", SHA256, log_n),
+            "sha512" => arx(&cfg, "sha512", SHA512, log_n),
+            "keccak" => keccak(&cfg, log_n),
+            other => panic!("unknown primitive {other}"),
+        }
+    }
+}
