@@ -14,7 +14,8 @@
 //!   a (generalized) Reed–Solomon code, so one schedule algebra covers both
 //!   (`lean/Dsig/Crypto/CircleP256.lean`, `EcfftSchedules.lean`);
 //! * the link to the binary side: a 3-repetition `GF(2^128)` MAC over 768 shared bits and masks
-//!   ([`mac_link`], Frigo–shelat 2024/2010, used by the passkey's P-256 half), or, when the shared
+//!   ([`mac_link`], Frigo–shelat 2024/2010, used by the passkey's P-256 half; [`linked`] runs it
+//!   for any Lean circuit that declares a `linkRange`), or, when the shared
 //!   values are public, both verifiers reading the same bytes ([`ed25519::verify_batch`]).
 //!
 //! Instances: P-256 ECDSA standalone and passkey-linked ([`ecdsa`]); Ed25519 batches
@@ -39,6 +40,7 @@ pub mod field;
 pub mod fields;
 pub mod fp256;
 pub mod linear_form;
+pub mod linked;
 pub mod mac_link;
 pub mod op_count;
 pub mod qcir;

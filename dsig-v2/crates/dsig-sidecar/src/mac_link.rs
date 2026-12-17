@@ -2,6 +2,10 @@
 //! `sigma(x) = 1 - 2x in {-1, +1}` + 6-bit Four-Russians chunk products + 4-way Quartic
 //! Grand-Product GKR (zero Phase-2 commitment, zero quotients, zero range checks!).
 //!
+//! A last product layer proves the 384 mask bits `b` are bits: `Σ_m eq(ρ, m) σ(b_m)² = 1` at a
+//! transcript point `ρ` gives `σ(b_m) = ±1` for every `m`, so the circuit that commits the linked
+//! bits needs no checks of its own for `b` ([`MacLinkWitnessSlots`] names the slots).
+//!
 //! Challenge derivation (`panzk-passkey/mac/v2`, 400-bit TurboSHAKE256 seed) and bit ordering
 //! (768 bits = `qx || qy || e`, 256 bits LSB-first per 32-byte BE integer, 6 × 128-bit blocks)
 //! are bit-exact with `dsig_realcrypto::p256_link` and `panzk_passkey::mac`.
@@ -60,6 +64,16 @@ pub fn mac_challenges(link: &[u8]) -> [[u128; BLOCKS]; REPS] {
             turboshake256(&buf, DOMAIN_IDEAL_ORACLE, &mut raw);
             *cell = u128::from_le_bytes(raw);
         }
+    }
+    out
+}
+
+/// The 40-byte link challenge squeezed from a transcript that has absorbed both provers' roots:
+/// the seed of [`mac_challenges`] and the value both verifiers compare.
+pub fn link_challenge(t: &mut Transcript) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    for chunk in out.chunks_exact_mut(8) {
+        chunk.copy_from_slice(&t.next_u64().to_le_bytes());
     }
     out
 }
@@ -359,6 +373,8 @@ pub struct MacLinkMaskLayout {
     pub leaf_rand: usize,
     /// Chunk reductions `(mask_slot, n, rand_slot)` for `T6` (`n=13`), `T3` (`n=10`), `T2` (`n=8`).
     pub chunks: [(usize, usize, usize); 3],
+    /// The mask bits' layer `(mask_slot, rand_slot)`, `n = 9`.
+    pub bits: (usize, usize),
 }
 
 impl MacLinkMaskLayout {
@@ -384,6 +400,8 @@ impl MacLinkMaskLayout {
             let r_slot = alloc(2);
             chunks[idx] = (m_slot, n, r_slot);
         }
+        let bits_mask = alloc(DegMask::<S>::scalar_count(BITS_VARS, 3, 5));
+        let bits = (bits_mask, alloc(2));
         Self {
             base_slot,
             total_base_slots: cur - base_slot,
@@ -391,9 +409,13 @@ impl MacLinkMaskLayout {
             leaf_mask,
             leaf_rand,
             chunks,
+            bits,
         }
     }
 }
+
+/// Variables of the mask bits' layer: `384` bits padded to `512`.
+const BITS_VARS: usize = 9;
 
 /// Sampled `MacLink` masks written into `V_D` before `CircleBaseFold::commit`.
 pub struct MacLinkMasks<S: Scalar> {
@@ -404,6 +426,8 @@ pub struct MacLinkMasks<S: Scalar> {
     leaf_r: [S; 3],
     chunk_m: [DegMask<S>; 3],
     chunk_r: [[S; 2]; 3],
+    bits_m: DegMask<S>,
+    bits_r: [S; 2],
 }
 
 impl<S: Scalar> MacLinkMasks<S> {
@@ -458,6 +482,12 @@ impl<S: Scalar> MacLinkMasks<S> {
                 r
             })
             .collect();
+        let bits_m = DegMask::sample(BITS_VARS, 3, 5, rng);
+        bits_m.write_into(layout.bits.0, input);
+        let bits_r: [S; 2] = core::array::from_fn(|_| S::sample_rng(rng));
+        for (k, &rv) in bits_r.iter().enumerate() {
+            rv.write_base_slots(&mut input[layout.bits.1 + k * stride..layout.bits.1 + (k + 1) * stride]);
+        }
         Ok(Self {
             layout,
             quartic_m: qm.try_into().ok().unwrap(),
@@ -466,6 +496,8 @@ impl<S: Scalar> MacLinkMasks<S> {
             leaf_r,
             chunk_m: cm.try_into().ok().unwrap(),
             chunk_r: cr.try_into().ok().unwrap(),
+            bits_m,
+            bits_r,
         })
     }
 }
@@ -499,6 +531,8 @@ pub struct MacLinkProof<S: Scalar> {
     pub t6: ProductLayerProof<S, 2>,
     pub t3: ProductLayerProof<S, 2>,
     pub t2: ProductLayerProof<S, 2>,
+    /// The mask bits are bits.
+    pub bits: ProductLayerProof<S, 2>,
 }
 
 impl<S: Scalar> MacLinkProof<S> {
@@ -566,6 +600,7 @@ impl<S: Scalar> MacLinkProof<S> {
         Self::write_layer(&self.t6, &mut out);
         Self::write_layer(&self.t3, &mut out);
         Self::write_layer(&self.t2, &mut out);
+        Self::write_layer(&self.bits, &mut out);
         out
     }
 
@@ -577,7 +612,8 @@ impl<S: Scalar> MacLinkProof<S> {
         let t6 = Self::read_layer::<2>(input, 13, 3, 5)?;
         let t3 = Self::read_layer::<2>(input, 10, 3, 5)?;
         let t2 = Self::read_layer::<2>(input, 8, 3, 5)?;
-        Some(Self { quartic: [q0, q1, q2], leaf, t6, t3, t2 })
+        let bits = Self::read_layer::<2>(input, BITS_VARS, 3, 5)?;
+        Some(Self { quartic: [q0, q1, q2], leaf, t6, t3, t2, bits })
     }
 }
 
@@ -878,10 +914,13 @@ pub struct MacLinkLinearClaim<S: Scalar> {
     pub claim: S,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct MacLinkWitnessSlots {
-    pub x_bits_start: usize, // 768 consecutive `Fp256` bits (`qx[256] || qy[256] || e[256]`)
-    pub b_bits_start: usize, // 384 consecutive `Fp256` mask bits
+    /// The committed slot of each of the 768 linked bits, in MAC order (`qx || qy || e`, each
+    /// least significant bit first).
+    pub x_slots: Vec<usize>,
+    /// 384 consecutive mask bits `b`.
+    pub b_bits_start: usize,
     pub one_wire: usize,
     pub mask_base_slot: usize,
     pub input_len: usize,
@@ -893,7 +932,7 @@ fn decompose_t6_children<S: Scalar>(
     r_t6: &[S],
     alpha_6: S,
     beta_6: S,
-    slots: MacLinkWitnessSlots,
+    slots: &MacLinkWitnessSlots,
 ) -> (SparseWeights<S>, Vec<S>, Vec<S>) {
     let eq_p_lo = eq_table(&r_t6[0..3]); // len 8
     let eq_p_hi = eq_table(&r_t6[3..6]); // len 8
@@ -908,10 +947,10 @@ fn decompose_t6_children<S: Scalar>(
         let h_lo = 2 * c;
         let a_ec = alpha_6 * ec;
         w_vd.add(slots.one_wire, a_ec * eq_p_lo[0]);
-        w_vd.add_sigma(a_ec * eq_p_lo[1], slots.x_bits_start + 3 * h_lo, slots.one_wire);
-        w_vd.add_sigma(a_ec * eq_p_lo[2], slots.x_bits_start + 3 * h_lo + 1, slots.one_wire);
+        w_vd.add_sigma(a_ec * eq_p_lo[1], slots.x_slots[3 * h_lo], slots.one_wire);
+        w_vd.add_sigma(a_ec * eq_p_lo[2], slots.x_slots[3 * h_lo + 1], slots.one_wire);
         w_t2[h_lo] += a_ec * eq_p_lo[3];
-        w_vd.add_sigma(a_ec * eq_p_lo[4], slots.x_bits_start + 3 * h_lo + 2, slots.one_wire);
+        w_vd.add_sigma(a_ec * eq_p_lo[4], slots.x_slots[3 * h_lo + 2], slots.one_wire);
         w_t3[h_lo << 2] += a_ec * eq_p_lo[5];
         w_t3[(h_lo << 2) + 1] += a_ec * eq_p_lo[6];
         w_t3[(h_lo << 2) + 2] += a_ec * eq_p_lo[7];
@@ -919,10 +958,10 @@ fn decompose_t6_children<S: Scalar>(
         let h_hi = 2 * c + 1;
         let b_ec = beta_6 * ec;
         w_vd.add(slots.one_wire, b_ec * eq_p_hi[0]);
-        w_vd.add_sigma(b_ec * eq_p_hi[1], slots.x_bits_start + 3 * h_hi, slots.one_wire);
-        w_vd.add_sigma(b_ec * eq_p_hi[2], slots.x_bits_start + 3 * h_hi + 1, slots.one_wire);
+        w_vd.add_sigma(b_ec * eq_p_hi[1], slots.x_slots[3 * h_hi], slots.one_wire);
+        w_vd.add_sigma(b_ec * eq_p_hi[2], slots.x_slots[3 * h_hi + 1], slots.one_wire);
         w_t2[h_hi] += b_ec * eq_p_hi[3];
-        w_vd.add_sigma(b_ec * eq_p_hi[4], slots.x_bits_start + 3 * h_hi + 2, slots.one_wire);
+        w_vd.add_sigma(b_ec * eq_p_hi[4], slots.x_slots[3 * h_hi + 2], slots.one_wire);
         w_t3[h_hi << 2] += b_ec * eq_p_hi[5];
         w_t3[(h_hi << 2) + 1] += b_ec * eq_p_hi[6];
         w_t3[(h_hi << 2) + 2] += b_ec * eq_p_hi[7];
@@ -933,7 +972,7 @@ fn decompose_t6_children<S: Scalar>(
 /// Decompose `T3_left~(r_t3)` and `T3_right~(r_t3)` (`10` vars: low 2 = `t in 0..4`, high 8 = `h in 0..256`).
 fn decompose_t3_children<S: Scalar>(
     r_t3: &[S],
-    slots: MacLinkWitnessSlots,
+    slots: &MacLinkWitnessSlots,
 ) -> (SparseWeights<S>, Vec<S>, SparseWeights<S>) {
     let eq_t = eq_table(&r_t3[0..2]); // len 4
     let eq_h = eq_table(&r_t3[2..10]); // len 256
@@ -943,11 +982,11 @@ fn decompose_t3_children<S: Scalar>(
     let s2_weight = eq_t[0] + eq_t[1] + eq_t[2];
     for h in 0..256 {
         let eh = eq_h[h];
-        w_vd_left.add_sigma(eh * eq_t[0], slots.x_bits_start + 3 * h, slots.one_wire);
-        w_vd_left.add_sigma(eh * eq_t[1], slots.x_bits_start + 3 * h + 1, slots.one_wire);
+        w_vd_left.add_sigma(eh * eq_t[0], slots.x_slots[3 * h], slots.one_wire);
+        w_vd_left.add_sigma(eh * eq_t[1], slots.x_slots[3 * h + 1], slots.one_wire);
         w_t2_left[h] += eh * eq_t[2];
         w_vd_left.add(slots.one_wire, eh * eq_t[3]);
-        w_vd_right.add_sigma(eh * s2_weight, slots.x_bits_start + 3 * h + 2, slots.one_wire);
+        w_vd_right.add_sigma(eh * s2_weight, slots.x_slots[3 * h + 2], slots.one_wire);
         w_vd_right.add(slots.one_wire, eh * eq_t[3]);
     }
     (w_vd_left, w_t2_left, w_vd_right)
@@ -956,15 +995,15 @@ fn decompose_t3_children<S: Scalar>(
 /// Decompose `T2_left~(r_t2)` (`s0`) and `T2_right~(r_t2)` (`s1`) (`8` vars: `h in 0..256`).
 fn decompose_t2_children<S: Scalar>(
     r_t2: &[S],
-    slots: MacLinkWitnessSlots,
+    slots: &MacLinkWitnessSlots,
 ) -> (SparseWeights<S>, SparseWeights<S>) {
     let eq_h = eq_table(r_t2);
     let mut w_l = SparseWeights::with_capacity(520);
     let mut w_r = SparseWeights::with_capacity(520);
     for h in 0..256 {
         let eh = eq_h[h];
-        w_l.add_sigma(eh, slots.x_bits_start + 3 * h, slots.one_wire);
-        w_r.add_sigma(eh, slots.x_bits_start + 3 * h + 1, slots.one_wire);
+        w_l.add_sigma(eh, slots.x_slots[3 * h], slots.one_wire);
+        w_r.add_sigma(eh, slots.x_slots[3 * h + 1], slots.one_wire);
     }
     (w_l, w_r)
 }
@@ -1059,17 +1098,46 @@ fn t6_const_offset<S: Scalar>(r_leaf: &[S], alpha_ab: S, beta_ab: S) -> S {
     (alpha_ab + beta_ab) * pad_m_sum
 }
 
-/// Build `l0_c~(r_leaf)` sparse linear weights on `V_D`.
-fn build_l0c_weights_sparse<S: Scalar>(r_leaf: &[S], slots: MacLinkWitnessSlots) -> SparseWeights<S> {
-    let eq_c0 = r_leaf[0..6].iter().fold(S::ONE, |acc, &r| acc * (S::ONE - r));
-    let eq_m = eq_table(&r_leaf[6..15]);
+/// `1 - 2 f Σ_m eq_m[m] b_m` as sparse linear weights on `V_D`: the extension of a table holding
+/// `σ(b_m)` where `f` weighs it and `+1` elsewhere.
+fn mask_sign_weights<S: Scalar>(eq_m: &[S], f: S, slots: &MacLinkWitnessSlots) -> SparseWeights<S> {
     let mut w = SparseWeights::with_capacity(MAC_BITS + 4);
     w.add(slots.one_wire, S::ONE);
-    let neg_two_eq_c0 = -eq_c0.double();
+    let neg_two_f = -f.double();
     for m in 0..MAC_BITS {
-        w.add(slots.b_bits_start + m, neg_two_eq_c0 * eq_m[m]);
+        w.add(slots.b_bits_start + m, neg_two_f * eq_m[m]);
     }
     w
+}
+
+/// Build `l0_c~(r_leaf)` sparse linear weights on `V_D`.
+fn build_l0c_weights_sparse<S: Scalar>(r_leaf: &[S], slots: &MacLinkWitnessSlots) -> SparseWeights<S> {
+    let eq_c0 = r_leaf[0..6].iter().fold(S::ONE, |acc, &r| acc * (S::ONE - r));
+    mask_sign_weights(&eq_table(&r_leaf[6..15]), eq_c0, slots)
+}
+
+/// The mask bits' layer after its sum-check at `r`: the mask's evaluation and each child's
+/// `σ(b)~(r) + z rand_j` (`z = r_8 (1 - r_8)`).
+fn bits_layer_eqs<S: Scalar>(
+    r: &[S],
+    w_eval: S,
+    final_sc: S,
+    children: &[S; 2],
+    layout: &MacLinkMaskLayout,
+    slots: &MacLinkWitnessSlots,
+    eqs: &mut Vec<SparseLinearEq<S>>,
+) {
+    let (m_slot, r_slot) = layout.bits;
+    let mut w_ev = SparseWeights::with_capacity(40);
+    DegMask::<S>::add_eval_weights_sparse(r, 3, 5, m_slot, S::ONE, &mut w_ev);
+    eqs.push(SparseLinearEq { weights: w_ev, target: final_sc - w_eval * children[0] * children[1] });
+    let z = r[BITS_VARS - 1] * (S::ONE - r[BITS_VARS - 1]);
+    let eq_m = eq_table(r);
+    for (j, coeffs) in [[z, S::ZERO], [S::ZERO, z]].iter().enumerate() {
+        let mut w = mask_sign_weights(&eq_m, S::ONE, slots);
+        add_rand_weights_sparse(r_slot, coeffs, S::ONE, &mut w);
+        eqs.push(SparseLinearEq { weights: w, target: children[j] });
+    }
 }
 
 struct SparseLinearEq<S: Scalar> {
@@ -1091,19 +1159,22 @@ fn add_rand_weights_sparse<S: Scalar>(
 
 /// Prove 3-rep `GF(2^128)` `MacLink` in zero knowledge against committed `V_D`.
 pub fn prove_mac_link<S: Scalar>(
-    slots: MacLinkWitnessSlots,
+    slots: &MacLinkWitnessSlots,
     input: &[S::Base],
     challenges_a: &[[u128; BLOCKS]; REPS],
     macs: &[u128; REPS],
     masks: &MacLinkMasks<S>,
     t: &mut Transcript,
 ) -> Result<(MacLinkProof<S>, MacLinkLinearClaim<S>), MacLinkError> {
+    if slots.x_slots.len() != SHARED_BITS {
+        return Err(MacLinkError::Shape);
+    }
     let pat_by_chunk = build_patterns_by_chunk(challenges_a);
 
     // Extract boolean witness bits (`0 => +1`, `1 => -1`), validating booleanity strictly.
     let mut x_bits = [0u8; SHARED_BITS];
     for i in 0..SHARED_BITS {
-        let v = input[slots.x_bits_start + i];
+        let v = input[slots.x_slots[i]];
         if PrimeField::is_zero(v) {
             x_bits[i] = 0;
         } else if v == <S::Base as PrimeField>::ONE {
@@ -1463,6 +1534,30 @@ pub fn prove_mac_link<S: Scalar>(
     eqs.push(SparseLinearEq { weights: w_t2l, target: t2_children[0] });
     eqs.push(SparseLinearEq { weights: w_t2r, target: t2_children[1] });
 
+    // ---- 6. The mask bits are bits (`n = 9`: `Σ_m eq(ρ, m) σ(b_m)² = 1`) ----
+    let bits_proof = {
+        let rho: Vec<S> = (0..BITS_VARS).map(|_| S::sample_transcript(t)).collect();
+        let s_mask = masks.bits_m.hypercube_sum();
+        S::absorb_slice(t, b"ml/b_sm", &[s_mask]);
+        let mut w_eq = SparseWeights::with_capacity(40);
+        DegMask::<S>::add_sum_weights_sparse(BITS_VARS, 3, 5, masks.layout.bits.0, S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: s_mask });
+        let mut signs = [0u8; 1 << BITS_VARS];
+        signs[..MAC_BITS].copy_from_slice(&b_bits);
+        let (rounds, r_ch, final_sc, children, w_eval) = prove_prod_sumcheck_signs::<S, 2, 16>(
+            eq_table(&rho),
+            [&signs, &signs],
+            masks.bits_r,
+            &masks.bits_m,
+            S::ONE + s_mask,
+            b"ml/b_sc",
+            t,
+        )?;
+        S::absorb_slice(t, b"ml/b_ch", &children);
+        bits_layer_eqs(&r_ch, w_eval, final_sc, &children, &masks.layout, slots, &mut eqs);
+        ProductLayerProof { s_mask, rounds, children }
+    };
+
     let claim = batch_sparse_linear_eqs(slots.input_len, &eqs, t);
     let proof = MacLinkProof {
         quartic: quartic_proofs.try_into().ok().unwrap(),
@@ -1470,18 +1565,22 @@ pub fn prove_mac_link<S: Scalar>(
         t6: t6_proof,
         t3: t3_proof,
         t2: t2_proof,
+        bits: bits_proof,
     };
     Ok((proof, claim))
 }
 
 /// Verify a `MacLinkProof`, returning the single `MacLinkLinearClaim` to merge into `CircleBaseFold`.
 pub fn verify_mac_link<S: Scalar>(
-    slots: MacLinkWitnessSlots,
+    slots: &MacLinkWitnessSlots,
     challenges_a: &[[u128; BLOCKS]; REPS],
     macs: &[u128; REPS],
     proof: &MacLinkProof<S>,
     t: &mut Transcript,
 ) -> Result<MacLinkLinearClaim<S>, MacLinkError> {
+    if slots.x_slots.len() != SHARED_BITS {
+        return Err(MacLinkError::Shape);
+    }
     let layout = MacLinkMaskLayout::compute::<S>(slots.mask_base_slot);
     if slots.mask_base_slot + layout.total_base_slots > slots.input_len {
         return Err(MacLinkError::MaskBudget);
@@ -1651,6 +1750,19 @@ pub fn verify_mac_link<S: Scalar>(
     eqs.push(SparseLinearEq { weights: w_t2l, target: proof.t2.children[0] });
     eqs.push(SparseLinearEq { weights: w_t2r, target: proof.t2.children[1] });
 
+    // The mask bits are bits.
+    {
+        let lp = &proof.bits;
+        let rho: Vec<S> = (0..BITS_VARS).map(|_| S::sample_transcript(t)).collect();
+        S::absorb_slice(t, b"ml/b_sm", &[lp.s_mask]);
+        let mut w_eq = SparseWeights::with_capacity(40);
+        DegMask::<S>::add_sum_weights_sparse(BITS_VARS, 3, 5, layout.bits.0, S::ONE, &mut w_eq);
+        eqs.push(SparseLinearEq { weights: w_eq, target: lp.s_mask });
+        let (r_ch, final_sc) = verify_prod_sumcheck(&lp.rounds, BITS_VARS, 3, 5, S::ONE + lp.s_mask, b"ml/b_sc", t)?;
+        S::absorb_slice(t, b"ml/b_ch", &lp.children);
+        bits_layer_eqs(&r_ch, eq_eval(&rho, &r_ch), final_sc, &lp.children, &layout, slots, &mut eqs);
+    }
+
     Ok(batch_sparse_linear_eqs(slots.input_len, &eqs, t))
 }
 
@@ -1716,7 +1828,7 @@ mod tests {
 
         let input_len = 4096usize;
         let slots = MacLinkWitnessSlots {
-            x_bits_start: PAD_SLOTS + 1,
+            x_slots: (PAD_SLOTS + 1..PAD_SLOTS + 1 + SHARED_BITS).collect(),
             b_bits_start: PAD_SLOTS + 1 + SHARED_BITS,
             one_wire: PAD_SLOTS,
             mask_base_slot: PAD_SLOTS + 1 + SHARED_BITS + MAC_BITS,
@@ -1728,7 +1840,7 @@ mod tests {
         }
         input[slots.one_wire] = Fp256::ONE;
         for i in 0..SHARED_BITS {
-            input[slots.x_bits_start + i] = if bits[i] { Fp256::ONE } else { Fp256::ZERO };
+            input[slots.x_slots[i]] = if bits[i] { Fp256::ONE } else { Fp256::ZERO };
         }
         for m in 0..MAC_BITS {
             let b = ((mask_u128[m / 128] >> (m % 128)) & 1) == 1;
@@ -1737,7 +1849,7 @@ mod tests {
         let masks = MacLinkMasks::<S>::sample_and_write(slots.mask_base_slot, &mut input, &mut rng).unwrap();
 
         let mut tp = Transcript::new(b"test-ml");
-        let (proof, lin_p) = prove_mac_link(slots, &input, &ch_a, &macs, &masks, &mut tp).unwrap();
+        let (proof, lin_p) = prove_mac_link(&slots, &input, &ch_a, &macs, &masks, &mut tp).unwrap();
         assert_eq!(lin_p.form.eval_dense(&input), lin_p.claim, "prover linear claim must match V_D");
 
         let bytes = proof.to_bytes();
@@ -1747,7 +1859,7 @@ mod tests {
         assert_eq!(decoded, proof);
 
         let mut tv = Transcript::new(b"test-ml");
-        let lin_v = verify_mac_link(slots, &ch_a, &macs, &decoded, &mut tv).unwrap();
+        let lin_v = verify_mac_link(&slots, &ch_a, &macs, &decoded, &mut tv).unwrap();
         assert_eq!(lin_v.claim, lin_p.claim);
         assert_eq!(lin_v.form, lin_p.form);
 
@@ -1755,7 +1867,7 @@ mod tests {
         let mut bad_macs = macs;
         bad_macs[1] ^= 1 << 42;
         let mut tv_bad = Transcript::new(b"test-ml");
-        let lin_bad = verify_mac_link(slots, &ch_a, &bad_macs, &decoded, &mut tv_bad).unwrap();
+        let lin_bad = verify_mac_link(&slots, &ch_a, &bad_macs, &decoded, &mut tv_bad).unwrap();
         assert_ne!(lin_bad.form.eval_dense(&input), lin_bad.claim);
     }
 

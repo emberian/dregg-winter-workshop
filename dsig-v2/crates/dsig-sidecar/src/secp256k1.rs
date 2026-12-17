@@ -82,6 +82,12 @@ pub fn batch<S: Scalar<Base = FpSecp256k1>>(
     Sidecar::new::<S>(SECP256K1_QCIR, n, profile)
 }
 
+/// A prover for one signature in linked mode ([`crate::linked`]): `Q_x | Q_y | e` (the circuit's
+/// `linkRange`) tied to the binary prover by the MAC, `v`, `r`, `s` pinned.
+pub fn linked<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) -> Result<Sidecar<FpSecp256k1>, SidecarError> {
+    Sidecar::new_linked::<S>(SECP256K1_QCIR, profile)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,11 +102,15 @@ mod tests {
 
     /// EIP-155's example transaction: the sender key (address `0x9d8a62f6…4855a4f`), the signing
     /// hash, `v = 37` (parity 0) and `(r, s)`.
+    const QX: &str = "4bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382";
+    const QY: &str = "ce28cab79ad7119ee1ad3ebcdb98a16805211530ecc6cfefa1b88e6dff99232a";
+    const E: &str = "daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53";
+
     fn eip155_public() -> Vec<bool> {
         public_bits(
-            &hex32("4bc2a31265153f07e70e0bab08724e6b85e217f8cd628ceb62974247bb493382"),
-            &hex32("ce28cab79ad7119ee1ad3ebcdb98a16805211530ecc6cfefa1b88e6dff99232a"),
-            &hex32("daf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53"),
+            &hex32(QX),
+            &hex32(QY),
+            &hex32(E),
             false,
             &hex32("28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276"),
             &hex32("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83"),
@@ -138,5 +148,40 @@ mod tests {
     fn secp256k1_sidecar_proves_the_eip155_example_transaction() {
         prove_eip155::<FpSecp256k1>(CircleP256Profile::Everyday80);
         prove_eip155::<FpSecp256k1Ext2>(CircleP256Profile::Standard128);
+    }
+
+    /// Linked mode on EIP-155's example: the MACs are the passkey's MACs of `Q_x | Q_y | e` under
+    /// the link challenge; the proof verifies against the same root and MACs and returns that
+    /// challenge, and does not verify against another root, another MAC or another pinned bit.
+    fn linked_eip155<S: Scalar<Base = FpSecp256k1>>(profile: CircleP256Profile) {
+        use crate::mac_link::{compute_macs, mac_challenges, shared_bits};
+        let copy = parse_witnesses(EIP155_WIT).unwrap().remove(0);
+        let sc = linked::<S>(profile).unwrap();
+        assert_eq!(sc.pins.len(), PUBLIC_BITS - LINKED_BITS);
+        let masks = [0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128, 0x5555_aaaa_0f0f_f0f0_3333_cccc_9999_6666, 7];
+        let mut rng = XofRng::from_seed([0x1d; 32]);
+        let p2 = sc.commit_linked::<S>(&copy, &masks, &mut rng).unwrap().draw_phase2(b"binary root");
+        let (macs, ch, pubs) = (*p2.macs(), p2.link_challenge(), p2.public_bits().to_vec());
+        assert_eq!(pubs[..], eip155_public()[LINKED_BITS..]);
+        let shared = shared_bits(&hex32(QX), &hex32(QY), &hex32(E));
+        assert_eq!(compute_macs(&mac_challenges(&ch), &shared, &masks), macs);
+        let proof = p2.finish().unwrap();
+        let back = sc.linked_proof_from_bytes::<S>(&sc.linked_proof_bytes(&proof)).unwrap();
+        assert_eq!(back, proof);
+        assert_eq!(sc.verify_linked(&pubs, b"binary root", &macs, &proof).unwrap(), ch);
+        assert!(sc.verify_linked(&pubs, b"other root", &macs, &proof).is_err());
+        let mut other = macs;
+        other[2] ^= 1 << 77;
+        assert!(sc.verify_linked(&pubs, b"binary root", &other, &proof).is_err());
+        let mut other = pubs.clone();
+        other[1] ^= true;
+        assert!(sc.verify_linked(&pubs[..pubs.len() - 1], b"binary root", &macs, &proof).is_err());
+        assert!(sc.verify_linked(&other, b"binary root", &macs, &proof).is_err());
+    }
+
+    #[test]
+    fn secp256k1_sidecar_linked_roundtrip_on_the_eip155_example() {
+        linked_eip155::<FpSecp256k1>(CircleP256Profile::Everyday80);
+        linked_eip155::<FpSecp256k1Ext2>(CircleP256Profile::Standard128);
     }
 }
