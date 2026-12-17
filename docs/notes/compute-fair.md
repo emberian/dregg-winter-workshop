@@ -14,7 +14,7 @@ verifies each projection and releases a cumulative voucher every 24.
 At every 96th projection it also compares the continuation with local
 replay, checks the transcript and saves the prefix **before** releasing
 that voucher. The local first token earns nothing.
-The [operator](../../dreggference/web/ops/bonsai_worker.py) checks the
+The [operator](../../dreggference/crates/dreggference-lease/src/bin/supervisor.rs) checks the
 mailbox credit before acknowledging. A lost ACK can therefore leave
 the provider with an earned voucher. A buyer who keeps the prefix and
 never sends the voucher creates a different outcome.

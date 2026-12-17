@@ -29,7 +29,10 @@ in the unit to the actual private installation. Keep the operator directory
 across upgrades. Follow the [sponsor and recovery guide](inference-sponsor.md)
 to match the sponsor to the same lease directory and public owner.
 
-* `bin/bonsai_worker.py` runs with system Python 3.11+ and websockets 15.
+* Build the [Rust supervisor](../../dreggference/crates/dreggference-lease/src/bin/supervisor.rs)
+  in `dreggference/crates/dreggference-lease` with
+  `cargo build --locked --release --bin supervisor`. Install the result as
+  `bin/supervisor`.
 * `bin/llama-dark-pouw-worker` is the [Vulkan worker](../../dark-pouw/dark-pouw-worker.cpp)
   built with `--private-socket` and `--pool5-ticks` support. Resolve GGML beside it
   or in the host's library path. The unit selects the Radeon ICD.
@@ -40,6 +43,10 @@ to match the sponsor to the same lease directory and public owner.
   per-lease files private. Each lease contains a hard link to `owner.prf`.
   The only file to send to the fee sponsor is `settlement.json`.
 
+The C++ worker and wallet run as the same operator account. Both belong
+to the trusted host. A private socket limits who can submit work, while
+filesystem access still follows that account's permissions.
+
 For a **new identity only**, from the private installation directory run
 
 ```sh
@@ -47,7 +54,7 @@ umask 077
 mkdir -m 700 operator
 owner=$(bin/inference-tab wallet operator)
 bin/inference-tab config operator "$owner"
-python3 -I bin/bonsai_worker.py identity --root operator \
+bin/supervisor identity --root operator \
     --model "$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 bin/inference-tab check operator
 ```
@@ -55,7 +62,7 @@ bin/inference-tab check operator
 Publish only the resulting public owner and two receipt pins through the
 independently distributed buyer pins. Reuse the original operator state on
 restart. The [user service](../../dreggference/web/ops/dreggfi-bonsai.service)
-runs on two CPUs in `swarm.slice` with a 16 GiB cap. By default the Python
+runs on two CPUs in `swarm.slice` with a 16 GiB cap. By default the Rust
 server listens on loopback. The unit adds the private tailnet address on
 port 47924, and accepts only the workshop gateway's actual peer address
 there. Public TLS terminates at that gateway, so it can see the grant,
@@ -63,7 +70,7 @@ vouchers, encrypted projection traffic and timing. Never log frames. The
 buyer also makes a public Devnet deposit. Metadata and payment amounts are
 observable.
 
-For a four-token upgrade, install the compatible C++ worker, Python
+For a four-token upgrade, install the compatible C++ worker, Rust
 supervisor and wallet together. Raise `max_ticks` in the root
 `operator/deployment.json` from 4 to 16 before restarting. Keep the old
 per-lease configurations, owner, payout salts, encrypted deliveries and
@@ -132,12 +139,24 @@ progress, remaining credit or estimated completion time.
    Confirm actual payment against the bank. A prepare failure or an unresolved
    settlement closes new sales until recovery.
 
+If the model or GPU is unavailable, stop the supervisor and run
+`bin/supervisor recover --root operator` on the private installation.
+The same exclusive lock and recovery scan apply. This can prepare a missing
+Solana package using `bin/inference-tab`. It opens no listener and needs
+no GPU identity. `scanned_leases` counts inspected directories, including
+leases that earned nothing. A successful scan says nothing about payment
+confirmation. The independent fee sponsor still has to submit the package.
+
 ## Checks
 
-Run `python3 -m unittest -v test_bonsai_worker` in
-`dreggference/web/ops` with websockets 15. The offline checks cover refused
+Run `cargo test --locked --bin supervisor --test solana_recover` in
+`dreggference/crates/dreggference-lease`. The offline checks cover refused
 or repeated grants, key-digest mismatch, crossed sessions, closed offers,
-sponsor freshness and interrupted collection.
+sponsor freshness, interrupted collection and the shared GPU lock.
+To check startup against an installed Vulkan worker, set
+`DWW_TEST_GPU_WORKER` and `DREGG_BONSAI_2B_GGUF` to the executable and model
+paths. Run `cargo test --locked --bin supervisor -- --ignored tests::native_vulkan_identity_and_private_lease_socket --exact`
+under a private GPU reservation. This uses a disposable identity and no funds.
 
 One hbox buyer used successive 16- and 4-tick leases to check 480 encrypted
 projections on persvati and independently replay five paid tokens in 76.4

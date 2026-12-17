@@ -4,10 +4,11 @@ The December 16 one-token run started about 11 seconds after the
 [deposit](https://sepolia.etherscan.io/tx/0x910581d7aa5469d48c272197332280c18254404fa85932dd6a16125ee2a92b41).
 The [collection](https://sepolia.etherscan.io/tx/0x3d5cda18334c1dd1f5df5d55dfe5a3aec9d308c831091b64f4171c661e48e383)
 still had to reach the safe head. Solana could already use the GPU in the
-meantime. The [supervisor](../../dreggference/web/ops/bonsai_worker.py)
+meantime. The [supervisor](../../dreggference/crates/dreggference-lease/src/bin/supervisor.rs)
 drops the shared inode lock when the stream ends, before calling
-`collect`. The [ETH adapter](../../dreggference/web/ops/bonsai_eth.py)
-suspends ETH offers through `pending_claim` and separately refuses admission
+`collect`. The supervisor suspends ETH offers until recovery completes.
+The [ETH adapter](../../dreggference/crates/dreggference-lease/src/eth/service.rs)
+separately refuses admission
 behind an unfinished `early.json`.
 
 **Keep the public gate for now.** A deposit included after that collection

@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=%h/.local/lib/dreggfi-bonsai-eth
-ExecStart=%h/.local/lib/dreggfi-bonsai-eth/venv/bin/python -I bin/bonsai_eth.py serve --root operator --model %h/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf --tailnet
+ExecStart=%h/.local/lib/dreggfi-bonsai-eth/bin/supervisor serve --eth --root operator --model %h/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf --tailnet
 Environment=DPW_STREAM_CPU_SCAN=1 DPW_FHAT_CACHE_MB=10240 RAYON_NUM_THREADS=2 OMP_NUM_THREADS=2
 Environment=VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
 Slice=swarm.slice
