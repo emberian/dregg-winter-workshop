@@ -189,13 +189,14 @@ parent's words with `TransparentDuplex.opening_inputs` (the root is the six
 words the child's header absorbed, the claim the closing step exported, the
 start state that of the duplex run of the call table on `A`) and discharges
 the shape (`TransparentOpeningCoins.obligations_shape`), the coins
-(`TransparentOpeningEntry.obligations_coins`) and the grinding coin
-(`TransparentOpeningCoins.powWord_clear`) from the derivation.
+(`TransparentOpeningEntry.obligations_coins`), the grinding coin
+(`TransparentOpeningCoins.powWord_clear`) and, with no grinding, the nonce
+(`TransparentOpeningEntry.obligations_nonce`: the entry's nonce check,
+`qpEntryMerged`'s `badNonce`, read through the values of a status-`0` run,
+`SpTri`) from the derivation.
 
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
-* `nonce`: with no grinding the nonce is `0`; the entry's nonce check
-  (`qpEntryMerged`'s `badNonce`).
 * `field`: the field-half regions (`colsSrc`, `wSrc`, `frobSrc`, `sigSrc`,
   `feSrc`, `finSrc`).
 * `query`: the query list (`q_chain_sound`, `queries_sorted`), the leaf and
@@ -265,7 +266,6 @@ def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false
 coordinates at the claim cell and the root at the root cell. Each field names the regions whose
 derivation is to give it (the module doc). -/
 structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop where
-  nonce : r.powBits = 0 → (arenaProof r heap).nonce = 0
   field : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true ∧
     sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
       (coinsAt r (heapStream heap 0#64)) = true
@@ -275,17 +275,18 @@ structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : 
 
 /-- **The bound verifier accepts the arena's proof** against its root and claim, from a transcript
 `t` whose coins are the arena's (`hcoins`), when the claim and proof have the row's shape
-(`hshape`), the grinding coin is clear (`hpow`) and the open lemmas hold. -/
+(`hshape`), the grinding coin is clear (`hpow`), with no grinding the nonce is `0` (`hnonce`) and the
+open lemmas hold. -/
 theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (t : Transcript)
     (hshape : claimsBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] = false ∧
       shapeBad r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = false)
     (hcoins : coinsBound r (arenaProof r heap) t = coinsAt r (heapStream heap 0#64))
     (hpow : (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0)
-    (h : Obligations r heap) :
+    (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0) (h : Obligations r heap) :
     verifyBound r (digestW (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
-  exact ⟨hshape.1, hshape.2, h.field.1, h.field.2, h.nonce, hpow, rfl, h.query⟩
+  exact ⟨hshape.1, hshape.2, h.field.1, h.field.2, hnonce, hpow, rfl, h.query⟩
 
 theorem flatMap_congr {α β : Type} (f g : α → List β) : ∀ (l : List α), (∀ a ∈ l, f a = g a) →
     l.flatMap f = l.flatMap g
