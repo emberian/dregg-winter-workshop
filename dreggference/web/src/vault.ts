@@ -641,6 +641,26 @@ export class VaultWasm {
     return descriptorFromFields(unpackFields(await this.call("dw_descriptor", [])));
   }
 
+  /** The operator and model a signed `DRGOFFR1` offer names; nothing about it is accepted yet. */
+  async offerSubject(wire: Uint8Array): Promise<{ operator: Uint8Array; modelId: bigint }> {
+    const [operator, modelId] = unpackFields(await this.call("dw_offer_subject", [wire]));
+    if (operator?.length !== 32 || modelId?.length !== 8) throw new Error("Unreadable offer subject.");
+    return { operator, modelId: new DataView(modelId.buffer, modelId.byteOffset).getBigUint64(0, true) };
+  }
+
+  /**
+   * Check a signed offer against registry accounts read from Solana (`dreggference_wire::
+   * service_offer`); the accepted offer as its JSON description, or an error naming the refusal.
+   */
+  async verifyOffer(wire: Uint8Array, program: Uint8Array, genesis: Uint8Array, accounts: {
+    config: Uint8Array; identity: Uint8Array; bond: Uint8Array; model: Uint8Array; endpoint: Uint8Array;
+  }, nowUnixS: number): Promise<string> {
+    const { config, identity, bond, model, endpoint } = accounts;
+    const out = await this.call("dw_verify_offer",
+      [wire, program, genesis, config, identity, bond, model, endpoint, u64le(BigInt(nowUnixS))]);
+    return new TextDecoder().decode(out);
+  }
+
   async validateDescriptor(raw: Uint8Array): Promise<WalletDescriptor> {
     return descriptorFromFields(fieldsExactly(await this.call("dw_validate_descriptor", [raw]), 6, "Validated descriptor"));
   }

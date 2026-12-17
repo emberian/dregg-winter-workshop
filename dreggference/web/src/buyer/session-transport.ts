@@ -1,6 +1,6 @@
 import { concatBytes, randomBytes } from "../encoding";
 import pins from "../flows/service-pins.json";
-import { offerPath, report, serviceSite, type ServicePins } from "../inference-offer";
+import { offerPath, report, serviceSite, type ReadyOffer, type ServicePins } from "../inference-offer";
 
 const chunkSize = 65536;
 const timeout = () => new Error("The encrypted worker did not respond in time.");
@@ -20,10 +20,11 @@ export function delay(ms: number, signal: AbortSignal) {
   });
 }
 
-// Never use a user-supplied API override or a URL from an offer for paid work.
+// Never use a user-supplied API override for paid work. The worker's endpoint and keys come only
+// from an offer its operator signed and the registry confirms (`report`).
 export async function waitForOffer(
   continuing: boolean, signal: AbortSignal, service: ServicePins = pins, onWait?: () => Promise<void>,
-) {
+): Promise<ReadyOffer> {
   const minutes = "chain_id" in service ? 60 : 10;
   const deadline = Date.now() + minutes * 60_000;
   let interval = 5000;
@@ -56,7 +57,7 @@ export async function waitForOffer(
       length += value.length;
     }
     const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
-    const status = report(data, service);
+    const status = await report(data, service, signal);
     if (status.offer) return status.offer;
     if (Date.now() >= deadline) break;
     if (!continuing || !["busy", "settlement_pending", "sponsor_waiting", "offline"].includes(status.state))
@@ -192,7 +193,7 @@ export class LeaseLink {
   bytesIn = 0;
   bytesOut = 0;
 
-  constructor(private readonly count: number, signal: AbortSignal, private readonly endpoint = pins.endpoint) {
+  constructor(private readonly count: number, signal: AbortSignal, private readonly endpoint: string) {
     this.signal = AbortSignal.any([signal, AbortSignal.timeout(660_000)]);
     this.control = new Channel(this.endpoint, "control", this.signal);
   }

@@ -148,7 +148,7 @@ function terms() {
     <p>The buyer selects the first token locally. Each paid token requires 96 encrypted projections from the worker.</p>
     <dl>
       <div><dt>Network</dt><dd>Solana Devnet</dd></div>
-      <div><dt>Worker owner</dt><dd>${pins.worker_owner.slice(0, 10)}…${pins.worker_owner.slice(-8)}</dd></div>
+      <div><dt>Worker</dt><dd>Any operator the Devnet registry lists, by its signed offer</dd></div>
       <div><dt>Lease capacity</dt><dd>${leaseTokens} paid tokens</dd></div>
       <div><dt>Billing unit</dt><dd>${pins.unit_price} lamport / 24 projections</dd></div>
       <div class="cp-total"><dt data-price>Deposit cap</dt><dd data-limit></dd></div>
@@ -156,14 +156,11 @@ function terms() {
     <p>The buyer authorizes each verified group separately. The worker can collect earned groups after a disconnect.
       Fees and any vault rent are additional.</p>
     <details>
-      <summary>Worker, pool and model pins</summary>
+      <summary>Pool and model pins</summary>
       <dl>
-        <div><dt>Payment owner</dt><dd>${pins.worker_owner}</dd></div>
-        <div><dt>Ed448 public key</dt><dd>${pins.worker_ed448_pk}</dd></div>
-        <div><dt>ML-DSA-44 key hash</dt><dd>${pins.worker_mldsa44_hash}</dd></div>
         <div><dt>Pool</dt><dd>${pins.pool}</dd></div>
-        <div><dt>Service</dt><dd>${pins.endpoint}</dd></div>
         <div><dt>GGUF SHA-256</dt><dd>${pins.model_sha256}</dd></div>
+        <div><dt>Operator keys</dt><dd>Read from the Devnet registry for each signed offer</dd></div>
       </dl>
     </details>
     <div data-export hidden>
@@ -305,7 +302,7 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
       : "Use a fresh prompt at $JOB/" + retryFile + " for this lease alone. It cannot resume the original continuation.";
     const route = rpc.value === "helius" ? " --helius" : "";
     const continued = " \\\n  ";
-    const owner = "--worker-owner " + pins.worker_owner;
+    const owner = offer ? "--worker-owner " + offer.worker_owner : "";
     const cli = "scripts/buy-confidential ";
     const commands: Record<string, string> = {
       checkout,
@@ -388,9 +385,12 @@ export function mountService(root: HTMLElement, network: "solana" | "ethereum" =
     };
   }
   get("[data-download]").onclick = () => {
-    if (!current()) return;
+    if (!current() || !offer) return;
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(offer, null, 2) + "\n"], { type: "application/json" }));
+    // The worker report as the operator served it: the native buyer checks the signed bytes itself.
+    const served = { version: 2, status: "ready", available: true, observed_unix_s: offer.observed_unix_s,
+      offer: offer.signed_offer };
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(served, null, 2) + "\n"], { type: "application/json" }));
     a.download = "dregg-offer.json";
     a.click();
     get("[data-export-note]").hidden = false;

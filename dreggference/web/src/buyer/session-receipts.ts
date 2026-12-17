@@ -1,7 +1,7 @@
 import { ed448 } from "@noble/curves/ed448.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToBase64, bytesToHex as hex, concatBytes, textBytes } from "../encoding";
-import pins from "../flows/service-pins.json";
+import type { Service } from "../inference-offer";
 import type { PaymentStorage } from "./payment-storage";
 import type { BuyerOrder } from "./session";
 
@@ -17,9 +17,9 @@ function groupId(orderId: string, index: number) {
   return `session.group.${orderId}.${index}`;
 }
 
-type WorkerKeys = Pick<typeof pins, "worker_ed448_pk" | "worker_mldsa44_hash">;
+type WorkerKeys = Pick<Service, "worker_ed448_pk" | "worker_mldsa44_hash">;
 
-function inspect(bytes: Uint8Array, channel: string, sequence: number, service: WorkerKeys = pins) {
+function inspect(bytes: Uint8Array, channel: string, sequence: number, service: WorkerKeys) {
   if (bytes.length !== pair) throw new Error("Incomplete projection receipts.");
   const sr = bytes.subarray(execution);
   const body = new DataView(sr.buffer, sr.byteOffset, sr.byteLength);
@@ -41,7 +41,7 @@ function inspect(bytes: Uint8Array, channel: string, sequence: number, service: 
 // stay inside the authenticated private store.
 export async function saveGroup(
   storage: PaymentStorage, orderId: string, offset: number, tick: number, channel: string,
-  receipts: Uint8Array[], voucher: Uint8Array, record?: Uint8Array, pin?: Uint8Array, service: WorkerKeys = pins,
+  receipts: Uint8Array[], voucher: Uint8Array, record: Uint8Array | undefined, pin: Uint8Array | undefined, service: WorkerKeys,
 ) {
   if (receipts.length !== group) throw new Error("Missing projection receipts.");
   receipts.forEach((bytes, i) => inspect(bytes, channel, (tick - 1) * group + i + 1, service));

@@ -70,11 +70,8 @@ export function mountEthService(root: HTMLElement, weights: string, plan: OrderP
         <details><summary>Worker, escrow and model pins</summary><dl>
           <div><dt>Escrow</dt><dd>${service.pool}</dd></div>
           <div><dt>Worker address</dt><dd>${service.worker}</dd></div>
-          <div><dt>Payment owner</dt><dd>${service.worker_owner}</dd></div>
-          <div><dt>Ed448 public key</dt><dd>${service.worker_ed448_pk}</dd></div>
-          <div><dt>ML-DSA-44 key hash</dt><dd>${service.worker_mldsa44_hash}</dd></div>
           <div><dt>GGUF SHA-256</dt><dd>${service.model_sha256}</dd></div>
-          <div><dt>Service</dt><dd>${service.endpoint}</dd></div>
+          <div><dt>Operator keys</dt><dd>Read from the Devnet registry for each signed offer</dd></div>
         </dl></details>
       </section>
     </div>`);
