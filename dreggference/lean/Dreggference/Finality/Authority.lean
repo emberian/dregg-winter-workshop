@@ -293,9 +293,17 @@ theorem step_paths (h : Step (authority p) a b) :
     exact ⟨_, rfl, .inr ⟨_, order, ⟨_, Current.composed current, signed, opened⟩,
       later, _, Next.composed next opened, successor, leaf⟩⟩
 
-/-- A verified aggregate must imply signatures by exactly the selected
-participants on the computed message. The subsequent slot attribution
-is deliberately a separate premise. -/
+/-- What the profile's checks stand for in the registry's terms.
+
+`aggregate` is BLS aggregate-signature unforgeability for the enrolled
+keys: a passing `verify` on the selected participants' keys means each of
+them signed the computed message. It is discharged by the security of
+BLS12-381 aggregate signatures and of the native blst primitive that
+Mainnet.authenticate calls, never in Lean. `duty` attributes a signed root
+to the participant's signing duty, which the BLS message does not contain;
+it needs external evidence about the duty schedule. `roster` identifies the
+registry's committee with the profile's keys. No instance exists in this
+repository, so theorems taking an `Attribution` hold relative to it. -/
 structure Attribution {c : Fork.Consensus} (r : Fork.Registry c) (p : Profile) where
   roster : ∀ {id}, EnrolledKeys p id → ∀ i, r.roster id i = number ((p.roster id).keys i)
   signedMessage : Key → Word → Prop
@@ -384,7 +392,10 @@ theorem Readback.exact {fin : Header} {blockHash : Word} (ref : Readback p v fin
 
 /-- A valid header's finality field needs an independent Casper
 interpretation. The sync signatures alone cannot supply those links.
-The reference paths are restricted to this receiver and packet family. -/
+The reference paths are restricted to this receiver and packet family.
+`finalized` is that interpretation: a header the committee validly signed
+opens a point the consensus settled. It rests on `Fork.Consensus` and
+the sync committee assumption, and no instance exists here. -/
 structure Projection (r : Fork.Registry c) (p : Profile) : Prop where
   active : ∀ {h id}, h.lane = r.lane → Current p h id →
     ∃ expected, r.active (Fork.point h) = number expected ∧
@@ -428,11 +439,11 @@ theorem chain_enrolled (trust : Attribution r p) (projection : Projection r p)
 /-- Two independently supplied packet families can have different
 observations, anchors and witnesses. Only a common registry, consensus
 assumptions and final slot are needed for the resulting point to agree. -/
-theorem chains_agree {a' b' : Head} (left : Fork.Enrolled r a) (right : Fork.Enrolled r a')
+theorem chains_agree_given_attribution {a' b' : Head} (left : Fork.Enrolled r a) (right : Fork.Enrolled r a')
     (first : Chain (authority p) a b) (second : Chain (authority q) a' b')
     (tp : Attribution r p) (tq : Attribution r q)
     (sp : Projection r p) (sq : Projection r q) (same : b.slot = b'.slot) :
     b.lane = b'.lane ∧ b.beacon = b'.beacon ∧ b.block = b'.block :=
-  Fork.chains_agree left right (checks tp sp) (checks tq sq) first second same
+  Fork.chains_agree_given_checks left right (checks tp sp) (checks tq sq) first second same
 
 end Dreggference.Finality.Fulu

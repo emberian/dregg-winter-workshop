@@ -128,7 +128,11 @@ theorem replay_vote {f : Bool} {a z : Head} {ts : List Tip} {raw : Bytes} {v : V
       readAdapter_encode true next,replay_exact.mpr tail⟩
 
 /-- Each published tip must come from a certificate valid against precisely
-the preceding head. Different publications may use different committees. -/
+the preceding head. Different publications may use different committees.
+It stands for the light-client verification of each publication against
+its predecessor; Program.publish_sound gives one such step from
+Program.Linked, whose `Faithful` bits the native receiver discharges.
+The written trace alone cannot supply it. -/
 def Certified (auth : Authority) (a : Head) : List Tip → Prop
   | [] => True
   | t :: ts => Step auth a (t.install a) ∧ Certified auth (t.install a) ts

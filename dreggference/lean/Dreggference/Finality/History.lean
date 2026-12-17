@@ -323,7 +323,11 @@ theorem repage (hp : ∀ p ∈ ps, p ≠ []) (hq : ∀ q ∈ qs, q ≠ [])
 /-- Authorization of a canonical execution hash closes under the
     *actual* parent relation. On a given walk this premise requires
     canonical decoding of the raw bytes, binding to the admitted block,
-    and validity of its execution ancestry. -/
+    and validity of its execution ancestry. It stands for the execution
+    chain's validity: a canonical header's parent hash names a canonical
+    block. A receiver cannot check this from a walk; it is part of the
+    consensus assumption that a finalized block's ancestry is canonical,
+    as `Fork.Consensus` is, and nothing here discharges it. -/
 def ParentSound (r : Reader) (canonical : Nat → Prop) (headers : Page) :=
   ∀ p raw v, raw ∈ headers → canonical p → Auth r p raw v → 0 < v.height → canonical v.parent
 
