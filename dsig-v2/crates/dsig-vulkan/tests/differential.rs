@@ -552,6 +552,63 @@ fn dense_session_on_words_has_the_cpu_messages() {
 }
 
 #[test]
+fn zerocheck_rounds_on_the_gpu_have_the_cpu_sums() {
+    use dsig_binfield::poly::{WordBitMap, eq_table, fold};
+    use dsig_binfield::{BinExt, GF2_64};
+    use dsig_vulkan::zerocheck::GpuZerocheck;
+
+    let Some(dev) = gpu("zerocheck_rounds") else { return };
+    if !dev.info().has_subgroup_size_control_32 {
+        eprintln!("zerocheck_rounds: skipped (no subgroup size 32 control)");
+        return;
+    }
+    let mut rng = SplitMix64::new(0x2E40_C4EC_u64);
+    let ext = |rng: &mut SplitMix64| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())));
+    // `[T0, Tinf]` of tables `t` with `e_k = eq(tau, k)` factored as low `2^lo_vars` entries.
+    let sums = |t: &[Vec<BinExt>; 3], tau: &[BinExt]| -> ([BinExt; 2], Vec<BinExt>, Vec<BinExt>) {
+        let k = tau.len().min(12);
+        let (lo, hi) = (eq_table(&tau[..k]), eq_table(&tau[k..]));
+        let mut out = [BinExt::ZERO; 2];
+        for p in 0..t[0].len() / 2 {
+            let e = lo[p % lo.len()] * hi[p / lo.len()];
+            let c0 = t[2].get(2 * p).copied().unwrap_or(BinExt::ZERO);
+            out[0] += e * (t[0][2 * p] * t[1][2 * p] + c0);
+            out[1] += e * ((t[0][2 * p] + t[0][2 * p + 1]) * (t[1][2 * p] + t[1][2 * p + 1]));
+        }
+        (out, lo, hi)
+    };
+    for (vars, with_c) in [(7usize, true), (11, false), (15, true)] {
+        let n = 1usize << vars;
+        let eq6: [BinExt; 64] = core::array::from_fn(|_| ext(&mut rng));
+        let mut word = |i: usize| match i % 7 { 0 => 0, 1 => u64::MAX, _ => rng.next_u64() };
+        let a: Vec<u64> = (0..n).map(&mut word).collect();
+        let b: Vec<u64> = (0..n).map(&mut word).collect();
+        let c: Vec<u64> = if with_c { (0..n).map(&mut word).collect() } else { Vec::new() };
+        let map = WordBitMap::new(&eq6);
+        let mut t: [Vec<BinExt>; 3] = [&a, &b, &c].map(|w| w.iter().map(|&x| map.eval(x)).collect());
+        let tau: Vec<BinExt> = (0..vars).map(|_| ext(&mut rng)).collect();
+        let mut z = GpuZerocheck::start_words(&dev, &a, &b, &c, &eq6).unwrap();
+        let (want, lo, hi) = sums(&t, &tau[1..]);
+        assert_eq!(z.sums(&lo, &hi).unwrap(), want, "vars={vars} first sums");
+        for round in 0..vars - 2 {
+            let r = ext(&mut rng);
+            for side in t.iter_mut().filter(|x| !x.is_empty()) {
+                *side = fold(side, r);
+            }
+            let has_next = t[0].len() >= 4;
+            let rest = &tau[round + 2..];
+            let (want, lo, hi) = sums(&t, rest);
+            let got = z.bind(r, has_next.then_some((&lo[..], &hi[..]))).unwrap();
+            if has_next {
+                assert_eq!(got, Some(want), "vars={vars} round={round}");
+            }
+            assert_eq!(z.len(), t[0].len());
+        }
+        assert_eq!(z.download().unwrap(), t, "vars={vars} tables");
+    }
+}
+
+#[test]
 fn bitsliced_binext_mul_and_sumcheck_match_cpu_bit_for_bit() {
     use dsig_binfield::{BinExt, GF2_64};
     use dsig_binfield::poly::fold;

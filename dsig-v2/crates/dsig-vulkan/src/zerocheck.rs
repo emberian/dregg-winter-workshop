@@ -1,0 +1,188 @@
+//! GPU-resident dense rounds of an outer zerocheck `sum_x e(x) (A(x) B(x) + C(x))` with an `eq`
+//! weight factored as `e(pair k) = lo[k mod |lo|] hi[k / |lo|]` (`dsig_slab::word_ops`'s
+//! `DenseRegion` with `BlockWeight::Eq`).
+//!
+//! The tables `A | B | C` stay in VRAM: a session starts from the region's packed 64-bit words at
+//! the point of their six bit rounds (`slab_word_values.comp` expands them, `8 B` an entry over
+//! the bus) or from field tables, and each round is one dispatch of
+//! `slab_zerocheck_bitsliced.comp` that folds the three tables by the round's challenge and returns
+//! `[T0, Tinf] = [sum_k e_k (A_{2k} B_{2k} + C_{2k}), sum_k e_k (A_{2k} + A_{2k+1}) (B_{2k} + B_{2k+1})]`
+//! of the folded tables (`80 B` back). The host keeps every scalar of the round message
+//! (`T1` from the running claim, the factor `k`), so the messages are the CPU prover's.
+
+use core::ops::Deref;
+
+use dsig_binfield::{BIN_EXT_BYTES, BinExt};
+
+use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, to_u32, words_as_bytes};
+
+const MODE_SUMS: u32 = 0;
+const MODE_FOLD: u32 = 1;
+const FLAG_C: u32 = 1;
+const FLAG_SUMS: u32 = 2;
+/// Bytes of the sums at the front of the aux buffer; the challenge follows them.
+const SUMS_BYTES: u64 = 2 * BIN_EXT_BYTES as u64;
+const MAX_GROUPS: usize = 1024;
+
+/// One region's tables on the device.
+pub struct GpuZerocheck<D: Deref<Target = Device>> {
+    dev: D,
+    cur: Buffer,
+    next: Buffer,
+    wts: Buffer,
+    wts_cap: usize,
+    aux: Buffer,
+    len: usize,
+    has_c: bool,
+    kernel_ms: f64,
+}
+
+impl<D: Deref<Target = Device>> GpuZerocheck<D> {
+    fn alloc(dev: D, len: usize, has_c: bool) -> Result<Self, Error> {
+        if !dev.info().has_subgroup_size_control_32 {
+            return Err(Error::Unsupported("VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU"));
+        }
+        if len < 2 || !len.is_power_of_two() {
+            return Err(Error::Shape(format!("GpuZerocheck needs a power-of-two length >= 2, got {len}")));
+        }
+        let elem = BIN_EXT_BYTES as u64;
+        let cur = dev.buffer(3 * len as u64 * elem)?;
+        let next = dev.buffer(3 * (len / 2) as u64 * elem)?;
+        // `|lo| + |hi|` of a round's factors: at most 4,096 low entries and `pairs / |lo|` high ones.
+        let wts_cap = 4096 + len / 2 + 1;
+        let wts = dev.buffer(wts_cap as u64 * elem)?;
+        let aux = dev.buffer(SUMS_BYTES + elem)?;
+        Ok(Self { dev, cur, next, wts, wts_cap, aux, len, has_c, kernel_ms: 0.0 })
+    }
+
+    /// Tables from packed words, one word a row (`c` empty for a region without a `C` side), each
+    /// entry `sum_b bit_b(word) eq6[b]`.
+    pub fn start_words(dev: D, a: &[u64], b: &[u64], c: &[u64], eq6: &[BinExt; 64]) -> Result<Self, Error> {
+        let len = a.len();
+        let has_c = !c.is_empty();
+        if b.len() != len || (has_c && c.len() != len) {
+            return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} words", b.len(), c.len())));
+        }
+        let mut s = Self::alloc(dev, len, has_c)?;
+        let sides = if has_c { 3 } else { 2 };
+        let words = s.dev.buffer((sides * len) as u64 * 8)?;
+        let eq = s.dev.buffer(64 * BIN_EXT_BYTES as u64)?;
+        let groups = len.div_ceil(256).min(4096) as u32;
+        let n = to_u32(len, "rows")?;
+        let mut steps = vec![
+            Step::UploadAt(&words, 0, words_as_bytes(a)),
+            Step::UploadAt(&words, (len * 8) as u64, words_as_bytes(b)),
+            Step::Upload(&eq, binexts_as_bytes(eq6)),
+        ];
+        if has_c {
+            steps.push(Step::UploadAt(&words, (2 * len * 8) as u64, words_as_bytes(c)));
+        }
+        steps.push(Step::TimerStart);
+        for side in 0..sides as u32 {
+            steps.push(Step::Dispatch(Kernel::SlabWordValues, vec![&words, &eq, &s.cur], [n, side * n, side * n, 0], groups));
+        }
+        steps.push(Step::TimerStop);
+        s.dev.run_with(&steps, |_| ())?;
+        s.kernel_ms += s.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(s)
+    }
+
+    /// Tables from field elements (`c` empty for a region without a `C` side).
+    pub fn start_fields(dev: D, a: &[BinExt], b: &[BinExt], c: &[BinExt]) -> Result<Self, Error> {
+        let len = a.len();
+        let has_c = !c.is_empty();
+        if b.len() != len || (has_c && c.len() != len) {
+            return Err(Error::Shape(format!("GpuZerocheck sides of {len}, {} and {} entries", b.len(), c.len())));
+        }
+        let s = Self::alloc(dev, len, has_c)?;
+        let side = (len * BIN_EXT_BYTES) as u64;
+        let mut steps = vec![Step::UploadAt(&s.cur, 0, binexts_as_bytes(a)), Step::UploadAt(&s.cur, side, binexts_as_bytes(b))];
+        if has_c {
+            steps.push(Step::UploadAt(&s.cur, 2 * side, binexts_as_bytes(c)));
+        }
+        s.dev.run_with(&steps, |_| ())?;
+        Ok(s)
+    }
+
+    /// The tables' current length.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// GPU kernel milliseconds so far.
+    pub fn kernel_ms(&self) -> f64 {
+        self.kernel_ms
+    }
+
+    fn check_factors(&self, pairs: usize, lo: &[BinExt], hi: &[BinExt]) -> Result<u32, Error> {
+        if !lo.len().is_power_of_two() || lo.len() * hi.len() != pairs || lo.len() + hi.len() > self.wts_cap {
+            return Err(Error::Shape(format!("eq factors of {} and {} entries for {pairs} pairs", lo.len(), hi.len())));
+        }
+        Ok(lo.len().trailing_zeros())
+    }
+
+    fn dispatch(&mut self, mode: u32, pairs: usize, r: BinExt, factors: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
+        let (param, flags) = match factors {
+            Some((lo, hi)) => (self.check_factors(pairs, lo, hi)?, FLAG_SUMS),
+            None => (0, 0),
+        };
+        let flags = flags | if self.has_c { FLAG_C } else { 0 };
+        let groups = pairs.div_ceil(128).clamp(1, MAX_GROUPS) as u32;
+        let push = [to_u32(pairs, "pairs")?, mode, param, flags];
+        let (src, dst) = (&self.cur, &self.next);
+        let mut steps = vec![Step::Zero(&self.aux, SUMS_BYTES), Step::UploadAt(&self.aux, SUMS_BYTES, binexts_as_bytes(core::slice::from_ref(&r)))];
+        if let Some((lo, hi)) = factors {
+            steps.push(Step::UploadAt(&self.wts, 0, binexts_as_bytes(lo)));
+            steps.push(Step::UploadAt(&self.wts, (lo.len() * BIN_EXT_BYTES) as u64, binexts_as_bytes(hi)));
+        }
+        steps.push(Step::TimerStart);
+        steps.push(Step::Dispatch(Kernel::SlabZerocheckBitsliced, vec![src, dst, &self.wts, &self.aux], push, groups));
+        steps.push(Step::TimerStop);
+        if factors.is_some() {
+            steps.push(Step::Download(&self.aux, 0, SUMS_BYTES));
+        }
+        let sums = self.dev.run_with(&steps, |slices| {
+            slices.first().map(|b| {
+                let v = copy_bytes_to_binexts(b);
+                [v[0], v[1]]
+            })
+        })?;
+        self.kernel_ms += self.dev.last_kernel_ms().unwrap_or(0.0);
+        Ok(sums)
+    }
+
+    /// `[T0, Tinf]` of the current tables, `e_k = lo[k mod |lo|] hi[k / |lo|]`.
+    pub fn sums(&mut self, lo: &[BinExt], hi: &[BinExt]) -> Result<[BinExt; 2], Error> {
+        let pairs = self.len / 2;
+        Ok(self.dispatch(MODE_SUMS, pairs, BinExt::ZERO, Some((lo, hi)))?.expect("sums requested"))
+    }
+
+    /// Fold the tables at `r` (`x_j <- x_{2j} + r (x_{2j} + x_{2j+1})`) and, given the next round's
+    /// factors, return its `[T0, Tinf]`. The tables hold at least four entries.
+    pub fn bind(&mut self, r: BinExt, next: Option<(&[BinExt], &[BinExt])>) -> Result<Option<[BinExt; 2]>, Error> {
+        if self.len < 4 {
+            return Err(Error::Shape(format!("GpuZerocheck folds tables of at least 4 entries, not {}", self.len)));
+        }
+        let out = self.dispatch(MODE_FOLD, self.len / 4, r, next)?;
+        core::mem::swap(&mut self.cur, &mut self.next);
+        self.len /= 2;
+        Ok(out)
+    }
+
+    /// The tables `[A, B, C]` (`C` empty without a `C` side).
+    pub fn download(&self) -> Result<[Vec<BinExt>; 3], Error> {
+        let side = (self.len * BIN_EXT_BYTES) as u64;
+        let mut steps = vec![Step::Download(&self.cur, 0, side), Step::Download(&self.cur, side, side)];
+        if self.has_c {
+            steps.push(Step::Download(&self.cur, 2 * side, side));
+        }
+        self.dev.run_with(&steps, |slices| {
+            let c = slices.get(2).map_or_else(Vec::new, |s| copy_bytes_to_binexts(s));
+            [copy_bytes_to_binexts(slices[0]), copy_bytes_to_binexts(slices[1]), c]
+        })
+    }
+}
