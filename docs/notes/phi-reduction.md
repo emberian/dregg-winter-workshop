@@ -45,7 +45,7 @@ Divide by d²+1. This follows from the dual power basis for X^64+X^4+X^3+X+1 and
 
 ## Cost and limitations
 
-The [host control](../../dreggference/scripts/phi_host.rs) matched all 512 original weights, the bank and final scalar, the linearized coefficients, each line and the sparse terminal on transfer, withdrawal and Standard128. A changed starting scalar with the same fold messages failed. The six quotient interpolations took about 6.2–6.6 ms on these runs with the warm test library. The additional 145 scalars comprise 18 column messages, one H claim and 126 line elements.
+The host control matched all 512 original weights, the bank and final scalar, the linearized coefficients, each line and the sparse terminal on transfer, withdrawal and Standard128. A changed starting scalar with the same fold messages failed. The six quotient interpolations took about 6.2–6.6 ms on these runs with the warm test library. The additional 145 scalars comprise 18 column messages, one H claim and 126 line elements.
 
 The Osaka probe priced the binary maps in isolation. All six m and 315 are multiples of five. They preserve Y and only require a fixed 64-bit map per limb. It measured 911,178 gas above intrinsic for 220 sets of five limb maps, including the 56 final forward squares' limb transforms. Forward squaring also needs a small Y permutation and XOR, omitted from the meter. It uses real fixture words as representative inputs and validates each limb independently.
 
