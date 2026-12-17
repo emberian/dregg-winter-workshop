@@ -89,25 +89,35 @@ private theorem add_zero_iff (a b : Tower128) :
   · rintro rfl
     exact towerAdd_self_zero 7 a
 
+private theorem towerMul_left_comm7 (a b c : Tower128) :
+    towerMul 7 a (towerMul 7 b c) = towerMul 7 b (towerMul 7 a c) :=
+  towerMul_left_comm_of_assoc 7 (towerMul_assoc 7) a b c
+
+/-- AC normalization of `towerAdd 7` / `towerMul 7` expressions by rewriting. `tower_ac`'s
+    reflection proof makes the kernel unfold `towerMul 7` symbolically; these rewrites do not. -/
+local macro "tower_ac" : tactic =>
+  `(tactic| simp only [towerAdd_assoc, towerAdd_comm, towerAdd_left_comm, towerMul_assoc,
+    towerMul_comm, towerMul_left_comm7])
+
 /-- The checker error is an explicit polynomial of degree at most two. -/
 theorem accepts_iff_residual_zero (c : FinalCommitment) (tau : Tower128) :
     accepts c tau = true ↔ RoundPoly.evalCoeffs (residual c) tau = towerZero 7 := by
-  change decide (_ = _) = true ↔ _
-  rw [decide_eq_true_eq, ← add_zero_iff]
+  simp only [accepts, decide_eq_true_eq]
+  rw [← add_zero_iff]
   have heq :
       towerAdd 7 (towerMul 7 (finalOpening c tau).1 (finalOpening c tau).2.1)
         (finalOpening c tau).2.2 = RoundPoly.evalCoeffs (residual c) tau := by
     simp only [finalOpening, residual, evalCoeffs3_eq, towerAdd_mul_distrib,
       towerMul_add_distrib]
     rw [show towerMul 7 c.rx (towerMul 7 tau c.y) =
-          towerMul 7 tau (towerMul 7 c.rx c.y) by ac_rfl,
+          towerMul 7 tau (towerMul 7 c.rx c.y) by tower_ac,
         show towerMul 7 (towerMul 7 tau c.x) c.ry =
-          towerMul 7 tau (towerMul 7 c.x c.ry) by ac_rfl,
+          towerMul 7 tau (towerMul 7 c.x c.ry) by tower_ac,
         show towerMul 7 (towerMul 7 tau c.x) (towerMul 7 tau c.y) =
-          towerMul 7 tau (towerMul 7 tau (towerMul 7 c.x c.y)) by ac_rfl,
+          towerMul 7 tau (towerMul 7 tau (towerMul 7 c.x c.y)) by tower_ac,
         show towerMul 7 (towerMul 7 tau tau) c.claim =
-          towerMul 7 tau (towerMul 7 tau c.claim) by ac_rfl]
-    ac_rfl
+          towerMul 7 tau (towerMul 7 tau c.claim) by tower_ac]
+    tower_ac
   rw [heq]
 
 theorem honest_final_complete (c : FinalCommitment)
@@ -183,9 +193,9 @@ theorem fold_product_expand (xlo xhi ylo yhi gamma : Tower128)
       (towerMul 7 gamma (towerMul 7 xhi ylo)) := by
   simp only [towerMul_add_distrib, towerAdd_mul_distrib]
   rw [show towerMul 7 (towerMul 7 gamma xhi) (towerMul 7 (towerInv 7 gamma) yhi) =
-      towerMul 7 (towerMul 7 gamma (towerInv 7 gamma)) (towerMul 7 xhi yhi) by ac_rfl,
+      towerMul 7 (towerMul 7 gamma (towerInv 7 gamma)) (towerMul 7 xhi yhi) by tower_ac,
     towerMul_inv 7 gamma hg, towerOne_mul]
-  ac_rfl
+  tower_ac
 
 theorem foldError_scaled (delta eL eR gamma : Tower128)
     (hg : gamma ≠ towerZero 7) :
@@ -194,7 +204,7 @@ theorem foldError_scaled (delta eL eR gamma : Tower128)
   simp only [foldError, towerMul_add_distrib, evalCoeffs3_eq]
   rw [← towerMul_assoc 7 gamma (towerInv 7 gamma), towerMul_inv 7 gamma hg,
     towerOne_mul]
-  ac_rfl
+  tower_ac
 
 theorem false_fold_bad_challenges_le_two (delta eL eR : Tower128)
     (hd : delta ≠ towerZero 7) (S : List Tower128) (hS : S.Nodup) :
@@ -251,7 +261,7 @@ theorem packedNext_error (claim honestClaim mu s1 honestS1 s2 honestS2 gamma : T
     packedNext (towerAdd 7 claim honestClaim) mu (towerAdd 7 s1 honestS1)
       (towerAdd 7 s2 honestS2) gamma := by
   simp only [packedNext, towerMul_add_distrib]
-  ac_rfl
+  tower_ac
 
 theorem packedNext_eq_residual (delta mu e1 e2 gamma : Tower128) :
     packedNext delta mu e1 e2 gamma = towerMul 7 (packedWeight mu gamma)
@@ -259,7 +269,7 @@ theorem packedNext_eq_residual (delta mu e1 e2 gamma : Tower128) :
   simp only [packedNext, packedResidual, evalCoeffs3_eq, towerMul_add_distrib,
     towerAdd_mul_distrib, towerMul_one]
   simp only [towerMul_assoc]
-  ac_rfl
+  tower_ac
 
 private theorem filter_or_le {A : Type} (p q : A → Bool) (S : List A) :
     (S.filter (fun a => p a || q a)).length ≤ (S.filter p).length + (S.filter q).length := by
