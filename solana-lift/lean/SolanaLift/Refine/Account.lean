@@ -149,10 +149,11 @@ theorem transfer_effect {s x tt : List Word} (rel : Relation transferStep ports 
       Svm.bpfExecute invoke env t instr cu ⟨rc.loaded, rc.loaded.toProgram env.features⟩ false =
         ⟨transferred t instr a₀ a₁ d₀ d₁, cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
       effect s tt = ⟨[⟨keyOf k₀, some (ofSvm a₀), some (ofSvm { a₀ with data := d₀ })⟩,
-        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ := by
+        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ ∧
+      d₀.size = 165 ∧ d₁.size = 165 := by
   obtain ⟨d₀, d₁, run, post₀, post₁⟩ :=
     transfer_bpfExecute rel invoke env rc prog call src dst rules cu hcu heap heapMax budget
-  refine ⟨d₀, d₁, run, ?_⟩
+  refine ⟨d₀, d₁, run, ?_, post₀.size, post₁.size⟩
   unfold effect
   rw [change_ofSvm (by decide) src post₀, change_ofSvm (by decide) dst post₁]
 

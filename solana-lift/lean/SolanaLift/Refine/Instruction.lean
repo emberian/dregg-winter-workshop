@@ -201,19 +201,20 @@ theorem transfer_executeTopLevel {s x tt : List Word} (rel : Relation transferSt
       Svm.executeTopLevel env t instr cu index =
         ⟨afterTransfer t instr index a₀ a₁ d₀ d₁, cu - Svm.heapCost env.heapSize - 76, .ok ()⟩ ∧
       effect s tt = ⟨[⟨keyOf k₀, some (ofSvm a₀), some (ofSvm { a₀ with data := d₀ })⟩,
-        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ := by
+        ⟨keyOf k₁, some (ofSvm a₁), some (ofSvm { a₁ with data := d₁ })⟩]⟩ ∧
+      d₀.size = 165 ∧ d₁.size = 165 := by
   have call' : TransferCall { pushed t instr index with returnData := {} } instr k₀ k₁ k₂ a₀ a₁ a₂
       (view s x) n := TransferCall.of_accounts (t := t) rfl rfl call
   have rules' : TransferRules { pushed t instr index with returnData := {} } instr pk a₂ :=
     ⟨rules.writable₀, rules.writable₁, rules.program, rules.growth, rules.authLamports⟩
-  obtain ⟨d₀, d₁, run, eff⟩ := transfer_effect rel (Svm.executeInstrN 4 env) env rc
+  obtain ⟨d₀, d₁, run, eff, sz₀, sz₁⟩ := transfer_effect rel (Svm.executeInstrN 4 env) env rc
     (t := { pushed t instr index with returnData := {} }) prog call' src dst rules' cu hcu heap
     heapMax budget
   have pa' : ProgramAccount (pushed t instr index) instr elf := ⟨pa.account⟩
   have hd := dispatch_certified (Svm.executeInstrN 4 env) env rc
     (t := pushed t instr index) prog (rules.program ▸ token_not_precompile) pa' cu
   rw [run] at hd
-  refine ⟨d₀, d₁, ?_, eff⟩
+  refine ⟨d₀, d₁, ?_, eff, sz₀, sz₁⟩
   have count := call.count
   have ne₀₁ := fresh_ne instr.accounts 1 0 (by decide) (by omega) (call.fresh 1 (by decide))
   have acc₁ : (Svm.TxnCtx.setAccount { pushed t instr index with returnData := {} }
