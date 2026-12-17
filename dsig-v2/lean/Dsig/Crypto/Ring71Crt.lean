@@ -1,8 +1,4 @@
-import Dsig.Crypto.Ring71CrtChunks0
-import Dsig.Crypto.Ring71CrtChunks1
-import Dsig.Crypto.Ring71CrtChunks2
-import Dsig.Crypto.Ring71CrtChunks3
-import Dsig.Crypto.Ring71CrtChunks4
+import Dsig.Crypto.Ring71CrtPacked
 import Dsig.Crypto.Ring71CrtMutations
 
 /-!
@@ -14,17 +10,18 @@ the slots are multiplied pointwise, and `crt_reduce` maps the 144 slots back to 
 Rust maps by `ring71::tests::crt_certificate_is_the_lean_data`, which also checks that the Rust
 maps are those data on a basis (both are linear).
 
-* `crt71_chunk_k`, `k < 35`: the kernel checks `sum_s x_s^d • col_s = X^d` in `K m71` for
-  `4k <= d < 4k + 4`, one declaration per chunk. One declaration for all 140 degrees was killed at
-  20 GB; a chunk starts from `x_s^(4k)` by `Nat.pow` and `X^(4k)` by `K.mulX` (`stFast`,
-  `iterMulX`), which `stAt_eq_stFast` and `npow_X_eq_iterMulX` identify with `stAt` and `npow`.
-  The chunks live in `Ring71CrtChunks0`–`4` (seven each) so that `lake` checks them in parallel;
-  the shared definitions are in `Ring71CrtCore`, the mutations in `Ring71CrtMutations`.
+* `crt71_powers`: `sum_s x_s^d • col_s = X^d` in `K m71` for every `d < 140`. The kernel evaluates
+  one check, `CrtPack.chkAll`, on integers: each column packed into one number, each degree 144
+  products and 70 digits (`Dsig.Crypto.Ring71CrtPacked`, whose `chkAll_sound` is the general
+  statement). The list arithmetic over `Fp61` that this replaces took 35 declarations in five
+  modules of two to four minutes each.
+* `crt71_chunks`: the same fact as the chunk loop `chkLoop` reports it (`chkLoop_complete`).
 * `crt71_mul`: hence for all `a, b` in `Fp61[X] / Phi_71` the circuit computes `a * b`
   (`Dsig.BinField.circ_eq_mul_of_chunks`; products of reduced elements have 139 coefficients, and
   the check covers 140 degrees).
-* Rejected mutations: one column coefficient off by one, one point off by one, and the 128 slots
-  of `<w_128>` without the coset (a modulus of degree 128 < 139) each fail chunk 0.
+* Rejected mutations (`Ring71CrtMutations`): one column coefficient off by one, one point off by
+  one, and the 128 slots of `<w_128>` without the coset (a modulus of degree 128 < 139) each fail
+  the chunk loop at degree 0.
 -/
 
 namespace Dsig.BinField
@@ -32,47 +29,12 @@ set_option autoImplicit false
 set_option Elab.async false
 open Dsig.Piop CommRingOps LawfulCommRing
 
+theorem crt71_powers : ∀ d, d < 140 → lin m71 crt71 (fun x => npow x d) = npow (K.X m71) d :=
+  CrtPack.chkAll_sound crt71Pts crt71Cols crt71_data_shape 140 (by decide +kernel)
+
 theorem crt71_chunks : ∀ k, k < 35 →
-    chkLoop m71 4 (stAt m71 crt71 (4 * k)) (npow (K.X m71) (4 * k)) = true := by
-  intro k hk
-  rw [stAt_eq_stFast, npow_X_eq_iterMulX]
-  match k, hk with
-  | 0, _ => exact crt71_chunk_0
-  | 1, _ => exact crt71_chunk_1
-  | 2, _ => exact crt71_chunk_2
-  | 3, _ => exact crt71_chunk_3
-  | 4, _ => exact crt71_chunk_4
-  | 5, _ => exact crt71_chunk_5
-  | 6, _ => exact crt71_chunk_6
-  | 7, _ => exact crt71_chunk_7
-  | 8, _ => exact crt71_chunk_8
-  | 9, _ => exact crt71_chunk_9
-  | 10, _ => exact crt71_chunk_10
-  | 11, _ => exact crt71_chunk_11
-  | 12, _ => exact crt71_chunk_12
-  | 13, _ => exact crt71_chunk_13
-  | 14, _ => exact crt71_chunk_14
-  | 15, _ => exact crt71_chunk_15
-  | 16, _ => exact crt71_chunk_16
-  | 17, _ => exact crt71_chunk_17
-  | 18, _ => exact crt71_chunk_18
-  | 19, _ => exact crt71_chunk_19
-  | 20, _ => exact crt71_chunk_20
-  | 21, _ => exact crt71_chunk_21
-  | 22, _ => exact crt71_chunk_22
-  | 23, _ => exact crt71_chunk_23
-  | 24, _ => exact crt71_chunk_24
-  | 25, _ => exact crt71_chunk_25
-  | 26, _ => exact crt71_chunk_26
-  | 27, _ => exact crt71_chunk_27
-  | 28, _ => exact crt71_chunk_28
-  | 29, _ => exact crt71_chunk_29
-  | 30, _ => exact crt71_chunk_30
-  | 31, _ => exact crt71_chunk_31
-  | 32, _ => exact crt71_chunk_32
-  | 33, _ => exact crt71_chunk_33
-  | 34, _ => exact crt71_chunk_34
-  | k + 35, h => exact absurd h (by omega)
+    chkLoop m71 4 (stAt m71 crt71 (4 * k)) (npow (K.X m71) (4 * k)) = true := fun k hk =>
+  chkLoop_complete m71 crt71 4 (4 * k) fun j hj => crt71_powers (4 * k + j) (by omega)
 
 /-- **The 144-multiplication circuit of `ring71.rs` is the product of `Fp61[X] / Phi_71`.** -/
 theorem crt71_mul (a b : K m71) :

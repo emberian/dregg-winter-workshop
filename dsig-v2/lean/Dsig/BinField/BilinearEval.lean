@@ -208,6 +208,23 @@ theorem chkLoop_sound [DecidableEq F] (pc : List (F × K m)) :
       have := chkLoop_sound pc n (d + 1) hrest j (by omega)
       rwa [Nat.add_right_comm, Nat.add_assoc] at this
 
+/-- The converse of `chkLoop_sound`: columns that reproduce `X^(d + j)` for `j < n` pass the loop
+from degree `d`. -/
+theorem chkLoop_complete [DecidableEq F] (pc : List (F × K m)) :
+    ∀ n d, (∀ j, j < n → lin m pc (fun x => npow x (d + j)) = npow (K.X m) (d + j)) →
+      chkLoop m n (stAt m pc d) (npow (K.X m) d) = true
+  | 0, _, _ => rfl
+  | n + 1, d, h => by
+    simp only [chkLoop, Bool.and_eq_true, decide_eq_true_eq]
+    refine ⟨?_, ?_⟩
+    · rw [linSt_stAt]
+      exact h 0 (Nat.succ_pos n)
+    · rw [chkStep_stAt, ← K.X_mul, ← npow]
+      exact chkLoop_complete pc n (d + 1) fun j hj => by
+        have e : d + (j + 1) = d + 1 + j := by omega
+        have := h (j + 1) (Nat.succ_lt_succ hj)
+        rwa [e] at this
+
 theorem crtCheck_sound [DecidableEq F] (pc : List (F × K m)) (N : Nat) (h : crtCheck m pc N = true) :
     ∀ d, d < N → lin m pc (fun x => npow x d) = npow (K.X m) d := by
   intro d hd
