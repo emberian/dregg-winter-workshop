@@ -1393,7 +1393,7 @@ theorem call_root (F : FrameCircuit) (S : TxShape) (hS : S.ok F = true) {pubIo :
     hnmax (by rw [← hP, ← hF]; exact hA.prio) (by rw [← hB, ← hF]; exact hA.base)
     (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := fee.over; omega)
     (UInt64.toNat_inj.mp (by rw [hsn, hN])) (by rw [hsb, ← hG, ← hF, ← hval]; exact fee.cover)
-    (code_empty hsc' hcol)
+    (.inl (code_empty hsc' hcol))
   rw [hig] at hadm
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := hA.rcpBig; omega

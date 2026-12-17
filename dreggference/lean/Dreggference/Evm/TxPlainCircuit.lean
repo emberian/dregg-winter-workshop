@@ -700,7 +700,8 @@ legacy transaction to `t` at `gasPrice`: admitted with effective price `gasPrice
 signature's chain id check passes (`hcid`, the signature circuit's check of `v`), its gas limit
 fits and covers the intrinsic gas and the floor, its nonce is the sender's and not `2^64 − 1`,
 the base fee is at most the gas price, `gasLimit × gasPrice` is below `2^256` and with the value
-at most the sender's balance, and the sender has no code. -/
+at most the sender's balance, and the sender's code is empty or, where the fork admits it, a
+delegation designator. -/
 theorem admit_legacy {block : BlockContext} {state : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {gasPrice : Nat} {t : Address} {s : Address}
     (hsg : block.rules.stateGas = none)
@@ -716,75 +717,26 @@ theorem admit_legacy {block : BlockContext} {state : State} {bout : BlockOutput}
     (hover : tx.gasLimit * gasPrice ≤ U256.max.toNat)
     (hnonce : (state.get s).nonce = tx.nonce)
     (hbal : tx.gasLimit * gasPrice + tx.value ≤ (state.get s).balance.toNat)
-    (hcode : (state.get s).code.size = 0) :
+    (hcode : (state.get s).code.size = 0 ∨
+      (block.rules.delegationEnabled = true ∧ isValidDelegation (state.get s).code)) :
     Transaction.admit block state bout tx index =
       .ok ⟨{bout with
               transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx},
             s, gasPrice, [], 0,
             (Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2⟩ := by
   have hto : tx.type.to? = some t := by rw [htype]; rfl
-  have hval : validateTransaction block.rules tx 0 =
-      .ok ((Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2) := by
-    unfold validateTransaction
-    simp only [hsg]
-    generalize Transaction.intrinsicGas block.rules tx 0 = q at hig hfl ⊢
-    obtain ⟨ig, fl⟩ := q
-    dsimp only at hig hfl ⊢
-    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-    have hinit : checkInitcodeLimit block.rules tx.type.to? tx.data.length = .ok () := by
-      unfold checkInitcodeLimit checkInitcodeSize
-      split
-      · rw [hto]; rfl
-      · rfl
-    split
-    · rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax), hinit]; rfl
-    · rename_i m hm
-      have hgc : checkTransactionGasCap block.rules.tx tx.gasLimit = .ok () := by
-        unfold checkTransactionGasCap checkTransactionGasLimit
-        rw [hm]
-        dsimp only
-        rw [ite_eq_right_of_eq_false _ _ (eq_false (by have := hcap m hm; omega))]
-      rw [hinit]
-      simp only [bind, Except.bind, hgc]
-      rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax)]
-  have hlim : checkTransactionGasLimits block
-      {bout with transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx}
-      tx = .ok 0 := by
-    unfold checkTransactionGasLimits
-    simp only [hsg, getTotalBlobGas, htype]
-    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)),
-      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-  have hfee : checkTransactionGasFee block tx = .ok (gasPrice, tx.gasLimit * gasPrice) := by
-    unfold checkTransactionGasFee checkTransactionLegacyGasFee
+  have hbg : getTotalBlobGas tx = 0 := by simp [getTotalBlobGas, htype]
+  refine TxEnvelope.admit_core hsg (TxEnvelope.validate_ok hsg hto hig hfl hcap hnmax)
+    (hbg ▸ TxEnvelope.limits_ok (bout := {bout with transactionsTrie := _}) hsg hblock (by rw [hbg]; omega))
+    hcid hrec (mg := tx.gasLimit * gasPrice) (mc := tx.gasLimit * gasPrice) ?_ ?_ ?_ ?_
+    (TxEnvelope.sender_ok hnonce hbal hcode)
+  · unfold checkTransactionGasFee checkTransactionLegacyGasFee
     rw [htype]
     dsimp only
     rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)), ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-  have hblob : checkTransactionBlobData block tx (tx.gasLimit * gasPrice) = .ok (tx.gasLimit * gasPrice, []) := by
-    unfold checkTransactionBlobData
-    rw [htype]
-  have hrecv : checkTransactionReceiver tx = .ok () := by
-    unfold checkTransactionReceiver Transaction.isEip4844
-    rw [htype]; rfl
-  have hauth : checkTransactionAuthorizationList tx = .ok () := by
-    unfold checkTransactionAuthorizationList
-    rw [htype]
-  have hsender : checkTransactionSenderAccountFor block.rules (state.get s) tx (tx.gasLimit * gasPrice) = .ok () := by
-    unfold checkTransactionSenderAccountFor checkTransactionSenderAccount
-    have hempty : (state.get s).code.isEmpty = true := by
-      simp [ByteArray.isEmpty, hcode]
-    rw [ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
-      ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
-      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
-    unfold checkTransactionSenderCode checkTransactionSenderCodeFor
-    simp only [hempty, bind, Except.bind, true_or, not_true_eq_false, ite_false, ite_true]
-    split
-    · unfold checkTransactionSenderCode
-      simp only [hempty, true_or, not_true_eq_false, ite_false]
-    · rfl
-  unfold Transaction.admit
-  simp only [bind, Except.bind, pure, Except.pure, recoverValidationSender, hsg, Except.mapError, hval]
-  unfold checkTransaction
-  simp only [bind, Except.bind, Except.mapError, hlim, hcid, hrec, hfee, hblob, hrecv, hauth, hsender]
+  · unfold checkTransactionBlobData; rw [htype]
+  · unfold checkTransactionReceiver Transaction.isEip4844; rw [htype]; rfl
+  · unfold checkTransactionAuthorizationList; rw [htype]
 
 #assert_std_axioms admit_legacy
 
@@ -1019,7 +971,7 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
     (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
     hnmax (by rw [← hP, ← hF]; exact ok.prio) (by rw [← hB, ← hF]; exact ok.base)
     (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
-    hn (by rw [← hF]; exact hb) hc, rfl, by rw [effPrice, hP, hF, hB]⟩
+    hn (by rw [← hF]; exact hb) (.inl hc), rfl, by rw [effPrice, hP, hF, hB]⟩
 
 #assert_std_axioms plain_root
 
@@ -1068,7 +1020,7 @@ theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (Bit
     (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
     hnmax hbg
     (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
-    hn (by rw [← hF]; exact hb) hc, rfl, ?_⟩
+    hn (by rw [← hF]; exact hb) (.inl hc), rfl, ?_⟩
   show gasPrice = effPrice pubIo
   rw [effPrice, hP, hF, hB]; omega
 
