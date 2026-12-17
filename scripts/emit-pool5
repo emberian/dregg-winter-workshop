@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../dreggference/lean"
+export LEAN_NUM_THREADS=1 DSIG_THREADS=2
+lake build -q Dreggference.Evm.P3LocalLink Dreggference.Evm.ExitP
+lake env lean -j1 -s65536 --run EmitPool5.lean "$@"
