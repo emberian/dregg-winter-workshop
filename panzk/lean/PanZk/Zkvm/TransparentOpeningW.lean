@@ -464,4 +464,148 @@ theorem tri_carryExts (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) :
 
 #assert_std_axioms tri_idx3v tri_carryOff tri_carryExts
 
+/-- The weight region's program: `wSrc`'s body (`wSrc_eq`). -/
+def wProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let selfId ← SP.const (BitVec.ofNat 64 rid)
+  let ip ← SP.arg0
+  let ci ← SP.arg1
+  let wv := fd.wv
+  let zf ← (List.range wv).mapM fun t => do
+    let ws ← (List.range 5).mapM fun k => SP.carryIn (5 * t + k)
+    SP.extFromWords ws
+  let wfw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + k)
+  let wf ← SP.extFromWords wfw
+  let accw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + 5 + k)
+  let acc0 ← SP.extFromWords accw
+  let b ← SP.carryIn (5 * wv + 10)
+  let pFC ← SP.carryIn (5 * wv + 11)
+  let rp ← (List.range wv).mapM fun t => streamExt one (fd.rp t)
+  let m63 ← SP.const 63#64
+  let a ← SP.and ip m63
+  let sb ← addC pFC la.sTab
+  let sa ← idx3 sb a
+  let tb ← addC pFC la.tTab
+  let ta ← idx3 tb b
+  let mut acc := acc0
+  for k in List.range wPer do
+    let sc ← addC sa (3 * k)
+    let s ← readVal one sc
+    let tc ← addC ta (3 * k)
+    let tv ← readVal one tc
+    let mut p ← SP.extLinC 0 [(wf, k, 1)]
+    for t in List.range wv do
+      let f ← SP.extLinC 1 [(rp.getD t 0, 0, 1), (zf.getD t 0, k, 1)]
+      p ← SP.extMul p f
+    let st ← SP.extMul s tv
+    let term ← SP.extMul st p
+    acc ← SP.extAdd acc term
+  let ipn ← SP.addK ip (BitVec.ofNat 64 wPer)
+  let c320 ← SP.const 320#64
+  let more ← SP.ltu ipn c320
+  let fin ← SP.not more
+  let b4 ← SP.addK b (BitVec.ofNat 64 (wPer % 5))
+  let c5 ← SP.const 5#64
+  let lt5 ← SP.ltu b4 c5
+  let b5 ← SP.sub b4 c5
+  let bn ← SP.mux lt5 b4 b5
+  let zfn ← (zf.mapM fun x => do
+    let y ← SP.extLinC 0 [(x, wPer, 1)]
+    SP.extToWords y)
+  let wfn ← SP.extLinC 0 [(wf, wPer, 1)]
+  let wfnw ← SP.extToWords wfn
+  let accnw ← SP.extToWords acc
+  let wb ← addC pFC la.w
+  let wa ← idx3 wb ci
+  let badW0 ← valBad fin wa acc
+  let badW ← SP.and badW0 fin
+  SP.trapIf (if ck.wsum then badW else z)
+  let r ← SP.callNext more selfId ipn ci (zfn.flatten ++ wfnw ++ accnw ++ [bn, pFC])
+  SP.mux more r one
+
+theorem wSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
+    wSrc rid fd la ck = SP.regionC rid "binpcs_wsum" 1 (5 * fd.wv + 12) (wProg rid fd la ck) := rfl
+
+/-- Term `k`'s product: `w^(2^k) Π_{t < wv} (1 + r'_t + z_t^(2^k))`, in the lane's order. -/
+def wP (wv : Nat) (rp zf : Nat → BinExt320) (k : Nat) (wf : BinExt320) : BinExt320 :=
+  (List.range wv).foldl (fun p t => CommRingOps.mul p
+    (CommRingOps.add (CommRingOps.add CommRingOps.one (rp t)) (frob k (zf t)))) (frob k wf)
+
+/-- The sum after a lane's first `m` terms: term `k` is `sT ((ip + k) mod 64) tT ((ip + k) mod 5)` times
+its product. -/
+def wSum (α : BinExt320) (wv : Nat) (rp zf : Nat → BinExt320) (wf acc : BinExt320) (ip m : Nat) : BinExt320 :=
+  (List.range m).foldl (fun acc k => CommRingOps.add acc
+    (CommRingOps.mul (CommRingOps.mul (sT α ((ip + k) % 64)) (tT α ((ip + k) % 5))) (wP wv rp zf k wf))) acc
+
+/-- A lane's sum, from its carried words. -/
+def wV (E : Env) (fd : FdShape) : BinExt320 :=
+  wSum (extW (heapStream E.heap 0#64) fd.alpha) fd.wv (fun t => extW (heapStream E.heap 0#64) (fd.rp t))
+    (fun t => carriedExt E (5 * t)) (carriedExt E (5 * fd.wv)) (carriedExt E (5 * fd.wv + 5)) (E.w 0).toNat 8
+
+/-- The next lane's term counter modulo `5`. -/
+def bNext (b : BitVec 64) : BitVec 64 := if (b + 3#64).toNat < 5 then b + 3#64 else b + 3#64 - 5#64
+
+/-- **What a lane of the weight region establishes**, its first term `E.w 0`, its claim `E.w 1`, its
+codeword cell carried last: the lane's sum goes to the next lane with the carried values raised to
+the `2^8`, or, past term `320`, is the advice value at the codeword cell plus `la.w + 3 ci`. -/
+def WLane (E : Env) (rid : Nat) (fd : FdShape) (la : AdvLay) : Prop :=
+  ((E.w 0 + BitVec.ofNat 64 8).toNat < 320 → Called E (BitVec.ofNat 64 rid) (E.w 0 + BitVec.ofNat 64 8) (E.w 1)
+    (((List.range fd.wv).flatMap fun t => limbs (frob 8 (carriedExt E (5 * t)))) ++
+      limbs (frob 8 (carriedExt E (5 * fd.wv))) ++ limbs (wV E fd) ++
+      [bNext (E.w (2 + (5 * fd.wv + 10))), E.w (2 + (5 * fd.wv + 11))])) ∧
+  (¬ (E.w 0 + BitVec.ofNat 64 8).toNat < 320 → advVal E.heap (E.w (2 + (5 * fd.wv + 11)) + BitVec.ofNat 64 la.w +
+    BitVec.ofNat 64 (3 * (E.w 1).toNat)) = wV E fd)
+
+theorem wSum_succ (α : BinExt320) (wv : Nat) (rp zf : Nat → BinExt320) (wf acc : BinExt320) (ip m : Nat) :
+    wSum α wv rp zf wf acc ip (m + 1) = CommRingOps.add (wSum α wv rp zf wf acc ip m)
+      (CommRingOps.mul (CommRingOps.mul (sT α ((ip + m) % 64)) (tT α ((ip + m) % 5))) (wP wv rp zf m wf)) := by
+  unfold wSum
+  rw [List.range_succ, List.foldl_append]
+  rfl
+
+theorem wP_succ (wv : Nat) (rp zf : Nat → BinExt320) (k : Nat) (wf : BinExt320) :
+    wP (wv + 1) rp zf k wf = CommRingOps.mul (wP wv rp zf k wf)
+      (CommRingOps.add (CommRingOps.add CommRingOps.one (rp wv)) (frob k (zf wv))) := by
+  unfold wP
+  rw [List.range_succ, List.foldl_append]
+  rfl
+
+theorem toNat_and63 (x : BitVec 64) : (x &&& 63#64).toNat = x.toNat % 64 := by
+  rw [BitVec.toNat_and, show (63#64).toNat = 2 ^ 6 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
+#assert_std_axioms wSrc_eq wSum_succ wP_succ toNat_and63
+
+/-- Field values raised to the `2^8` and spread to words: the words are the limbs. -/
+theorem tri_frob8Words (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) :
+    ∀ l : List Nat, (∀ n e, R n e → ∀ x ∈ l, x < e) → Tri E R (l.mapM fun x => do
+        let y ← SP.extLinC 0 [(x, 8, 1)]
+        SP.extToWords y)
+      (fun ys n e => R n e ∧ (∀ y ∈ ys.flatten, y < n) ∧
+        ys.map (fun w => w.map E.w) = l.map fun x => limbs (frob 8 (E.x x)))
+  | [], _ => tri_ret E [] fun _ _ h => ⟨h, fun _ hy => absurd hy (by simp), rfl⟩
+  | x :: l, hb => by
+    rw [List.mapM_cons]
+    let Qx : List Nat → Nat → Nat → Prop := fun w n e => R n e ∧ (∀ y ∈ w, y < n) ∧
+      w.map E.w = limbs (frob 8 (E.x x))
+    refine tri_bind E (R := Qx) (tri_bind E (tri_extLinC E R 0 [(x, 8, 1)]) fun y =>
+      tri_conseq E (tri_extToWords E _ y) (fun _ _ h => h) fun w n e ⟨a, ⟨hRa, he, hy⟩, hw, hn, hlim⟩ => ?_) fun w => ?_
+    · have hxa : x < y := hb a y hRa x List.mem_cons_self
+      have hval := hy fun t ht => by rw [List.mem_singleton.mp ht]; exact hxa
+      refine ⟨hR a y n e (by omega) (by omega) hRa, fun y' hy' => by rw [hw] at hy'; simp at hy'; omega, ?_⟩
+      · rw [hw, PanZk.Zkvm.TransparentOpeningFe.map_limbs E a _ (hlim (by omega)), hval, linVal_frob1,
+          PanZk.Zkvm.BinExtRecursion.frob_eq_npow]
+    have hR' : Mono (Qx w) := fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+      ⟨hR n e n' e' hn he h1, fun y hy => by have := h2 y hy; omega, h3⟩
+    refine tri_bind E (tri_frob8Words E (Qx w) hR' l fun n e h x' hx' => hb n e h.1 x' (List.mem_cons_of_mem _ hx'))
+      fun ys => ?_
+    refine tri_ret E _ fun n e ⟨⟨hRn, hw, hwv⟩, hys, hmap⟩ => ⟨hRn, fun y hy => ?_, ?_⟩
+    · rw [List.flatten_cons, List.mem_append] at hy
+      rcases hy with hy | hy
+      · exact hw y hy
+      · exact hys y hy
+    · rw [List.map_cons, List.map_cons, hmap, hwv]
+
+#assert_std_axioms tri_frob8Words
+
 end PanZk.Zkvm.TransparentOpeningW
