@@ -454,27 +454,30 @@ variable {A : Type}
 
     * `base`: an accepted leaf has a valid anchor (trivially, for a
       registered constant start), the registered start, the empty digest,
-      size zero and the neutral carry. Discharged by: the Base equations of
-      `work::base` and `cycle::base_bind` (lowering of Rust emitters,
-      unproved), knowledge soundness of the Slab proof under the Base key,
-      and Fiat–Shamir for its transcript.
+      size zero and the neutral carry. Discharged by: `CycleWork.base_sound`
+      (a table satisfying the Base work template publishes the registered
+      start and the empty digest), `cycle::base_bind` (lowering of a Rust
+      emitter, unproved), knowledge soundness of the Slab proof under the
+      Base key, and Fiat–Shamir for its transcript.
     * `step`: an accepted Step shell exposes a child statement `g` of some
       kind `κ`, the child's key digest selected by `κ`, the line-fold
       equations of `Link`, size `old + 1`, the registered relation `R` from
       `g.state` to `f.state` publishing `f.pub`, the digest equation, and
       the child verifier's proof-dependent equations. Discharged by:
-      `work::step` lowering the registered rows index for index (for
-      `R := Relation c ports` this is the statement that the committed work
-      segment is a satisfying trace with those ports), the lowering of the
-      size and kind gate, `line_gate.rs` lowering `LineFold.Rows`, the
+      `CycleWork.step_one` for `R` and `H` (a table satisfying the Step
+      work template relates the child's pinned frame to the statement by
+      the registered relation with its hash ports and the block chain
+      `stepDigest`; its tree rows by the Keccak coprocessor), the lowering
+      of the size and kind gate, `line_gate.rs` lowering `LineFold.Rows`, the
       in-circuit child verifier emitters, knowledge soundness of the Slab
       proof under the Step key, and Fiat–Shamir.
     * `join`: an accepted Join shell exposes two child statements, the fold
       equations of `Fork`, size `left + right + 1`, the registered relation
       `J`, the digest equation, and both child verifiers' proof-dependent
       equations. The right child's coins are `pr`, after the left child's
-      `pl`. Discharged by: the same parties as `step`, with the join
-      lowering of `work.rs` in place of `work::step`.
+      `pl`. Discharged by: the same parties as `step`, with
+      `CycleWork.join_sound` (`J` of the left state followed by the right,
+      `G := joinDigest`) in place of `CycleWork.step_one`.
     * `resolve`: a child's proof-dependent equations together with the two
       exact static answers are a full acceptance of the child. This is the
       completeness direction of the split of the child verifier into a
