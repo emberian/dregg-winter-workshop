@@ -11,6 +11,10 @@ name = "dsig"
 path = "../../dsig-v2/lean"
 
 [[require]]
+name = "panzk"
+path = "../../panzk/lean"
+
+[[require]]
 name = "jaune"
 git = "https://github.com/emberian/jaune.git"
 rev = "90038ce5e8a40a8ae3d27226c4ea46b0ddb43737"
