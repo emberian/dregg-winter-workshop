@@ -268,13 +268,13 @@ mod tests {
         slot.restore_hole(h1, first);
         slot.restore_hole(h2, second.clone());
         host.anchors.insert(target, AnchorSlot::default());
-        host.agents.slots.insert(target, slot);
+        host.agents.slots.insert(cell_target(target.0, target.1), slot);
 
         let bytes = host.snapshot_bytes().unwrap();
         assert_eq!(&bytes[..8], crate::bushel_host::snapshot::AGENT_MAGIC);
         let mut restored = BushelHost::from_snapshot_bytes(base, &bytes).unwrap();
         assert_eq!(restored.snapshot_bytes().unwrap(), bytes);
-        let saved = &restored.agents.slots[&target];
+        let saved = &restored.agents.slots[&cell_target(target.0, target.1)];
         assert!(saved.resumed.contains(&parent));
         assert_eq!(saved.mailbox_bits, 5);
         assert_eq!(saved.boundary, captured.debited(1).unwrap());
@@ -323,7 +323,7 @@ mod tests {
         // Capturing a grant without a corresponding bounded action is invalid.
         host.agents
             .slots
-            .get_mut(&target)
+            .get_mut(&cell_target(target.0, target.1))
             .unwrap()
             .grants
             .insert(h2, [7; 50]);

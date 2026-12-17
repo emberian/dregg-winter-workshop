@@ -113,7 +113,7 @@ fn base(bytes: &[u8]) -> BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor> {
         auth.enroll(PqVerifierKey::mldsa44(key.to_vec()).unwrap())
             .unwrap();
     }
-    auth.pin_root(owner, &d.root, GrantScope::Object(TAB_BUSHEL, 1))
+    auth.pin_root(owner, &d.root, GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)))
         .unwrap();
     let mut base = BushelHost::new(
         auth,
@@ -133,7 +133,7 @@ fn base(bytes: &[u8]) -> BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor> {
     let digest = d.terms.digest();
     base.register_pqtlsn_oracle_caveat(d.terms, &d.registration)
         .unwrap();
-    base.require_delegated_oracle(owner, (TAB_BUSHEL, 1), condition, &digest)
+    base.require_delegated_oracle(owner, dregg_authmesh::Target::index(TAB_BUSHEL, 1), condition, &digest)
         .unwrap();
     base
 }

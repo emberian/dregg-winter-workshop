@@ -3283,7 +3283,7 @@ mod tests {
         let alice_bob_grant = AuthGrant {
             root: BOB,
             holder: ALICE,
-            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             ops_mask: 1 << TAB_SETTLE_BIT,
             offset: 0,
             cap: 500,
@@ -3309,7 +3309,7 @@ mod tests {
         let child = AuthGrant {
             root: BOB,
             holder: CAROL,
-            scope: GrantScope::Object(TAB_BUSHEL, 1),
+            scope: GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1)),
             ops_mask: 1 << TAB_SETTLE_BIT,
             offset: 0,
             cap: 100,

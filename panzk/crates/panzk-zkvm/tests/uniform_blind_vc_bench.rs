@@ -234,7 +234,7 @@ fn uniform_blind_vc_e2e_teeth_bushel_host_and_benchmarks() {
     for s in signers.values() {
         auth.enroll(s.verifier_key()).unwrap();
     }
-    auth.pin_root(payer, &bh_root, panzk_zkvm::bushel_host::GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
+    auth.pin_root(payer, &bh_root, panzk_zkvm::bushel_host::GrantScope::Object(TAB_BUSHEL, dregg_authmesh::ObjectName::index(1))).unwrap();
     let genesis = MetaState {
         vk: table_digest(&[]),
         floor_spec: [3u8; 50],

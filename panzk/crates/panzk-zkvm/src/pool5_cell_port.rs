@@ -1491,7 +1491,7 @@ mod tests {
             };
 
             let spine = BlindFrameSpine::of_step(
-                self.cell_id,
+                crate::bushel_host::cell_target(self.cell_id.0, self.cell_id.1),
                 &Self::active_prefix(),
                 &self.umem,
                 &post_full,
@@ -1966,7 +1966,7 @@ mod tests {
         )
         .unwrap();
         let unbacked_spine =
-            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
+            BlindFrameSpine::of_step(crate::bushel_host::cell_target(cell_id.0, cell_id.1), &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
                 .unwrap();
         let unbacked_turn = AuthorizedCellTurn::sign_mldsa44(
             &cell_signer,
@@ -2100,7 +2100,7 @@ mod tests {
             },
         ];
         let spine_1 =
-            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
+            BlindFrameSpine::of_step(crate::bushel_host::cell_target(cell_id.0, cell_id.1), &BitPrefix::from_bits([false]), &tree_0, &tree_1, None)
                 .unwrap();
         let auth_1 = AuthorizedCellTurn::sign_mldsa44(
             &cell_signer,
@@ -2168,7 +2168,7 @@ mod tests {
             delta: (-500i64) as u64,
         }];
         let spine_2 =
-            BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &tree_1, &tree_2, None)
+            BlindFrameSpine::of_step(crate::bushel_host::cell_target(cell_id.0, cell_id.1), &BitPrefix::from_bits([false]), &tree_1, &tree_2, None)
                 .unwrap();
         let auth_2 = AuthorizedCellTurn::sign_mldsa44(
             &cell_signer,

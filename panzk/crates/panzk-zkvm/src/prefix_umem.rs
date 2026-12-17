@@ -1115,7 +1115,7 @@ mod tests {
         let post = tree
             .set_at(&p_rom, PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin { carrier_digest: [0x23; 50] }))
             .unwrap();
-        let frame = BlindFrameSpine::of_step((9, 1), &p_rom, &tree, &post, None).unwrap();
+        let frame = BlindFrameSpine::of_step(Target::index(9, 1), &p_rom, &tree, &post, None).unwrap();
         frame.verify_climb().unwrap();
         assert_eq!(frame.blind_siblings.len(), 2);
 
@@ -1133,7 +1133,7 @@ mod tests {
         let both = post
             .set_at(&BitPrefix::from_bits([false]), PrefixRadixUmem::Empty)
             .unwrap();
-        assert!(BlindFrameSpine::of_step((9, 1), &p_rom, &tree, &both, None).is_err());
+        assert!(BlindFrameSpine::of_step(Target::index(9, 1), &p_rom, &tree, &both, None).is_err());
     }
 
     #[test]
@@ -1174,7 +1174,7 @@ mod tests {
         }
 
         // `diff_since` over full scope visits strictly O(depth) nodes (~7), NOT 127!
-        let (diffs, visited) = tree0.diff_since(&tree1, &RegionScope::Any, (1, 1));
+        let (diffs, visited) = tree0.diff_since(&tree1, &RegionScope::Any, Target::index(1, 1));
         assert_eq!(diffs.len(), 1);
         assert_eq!(diffs[0].prefix, target_pfx);
         assert!(visited <= 14, "expected O(depth) visited nodes, got {visited}");
@@ -1182,10 +1182,10 @@ mod tests {
         // Frustum-scoped `diff_since` on disjoint right subtree (`[true]`) visits 0 changed entries!
         let right_frustum = RegionScope::Region {
             bushel_id: 1,
-            instance_id: 1,
+            instance_id: ObjectName::index(1),
             prefix: BitPrefix::from_bits([true]),
         };
-        let (right_diffs, right_visited) = tree0.diff_since(&tree1, &right_frustum, (1, 1));
+        let (right_diffs, right_visited) = tree0.diff_since(&tree1, &right_frustum, Target::index(1, 1));
         assert!(right_diffs.is_empty());
         assert!(right_visited <= 2);
 
@@ -1194,7 +1194,7 @@ mod tests {
         let blinded1 = tree1.blind_at(&BitPrefix::from_bits([true])).unwrap();
         assert_eq!(blinded0.root(), tree0.root());
         assert_eq!(blinded1.root(), tree1.root());
-        let (blind_diffs, blind_visited) = blinded0.diff_since(&blinded1, &RegionScope::Any, (1, 1));
+        let (blind_diffs, blind_visited) = blinded0.diff_since(&blinded1, &RegionScope::Any, Target::index(1, 1));
         assert_eq!(blind_diffs.len(), 1);
         assert_eq!(blind_diffs[0].prefix, target_pfx);
         assert!(blind_visited <= 14);

@@ -3051,7 +3051,7 @@ mod tests {
         AuthGrant {
             root,
             holder,
-            scope: GrantScope::Object(target.0, target.1),
+            scope: GrantScope::on(target),
             ops_mask: ops,
             offset: 0,
             cap: 1_000,
@@ -3068,8 +3068,8 @@ mod tests {
 
         let (vat_a_id, vat_b_id, vat_c_id) = (10u64, 20u64, 30u64);
         let (prin_a, prin_b, prin_c) = (100u64, 200u64, 300u64);
-        let target_b: Target = (7, 2);
-        let target_c: Target = (7, 3);
+        let target_b: Target = Target::index(7, 2);
+        let target_c: Target = Target::index(7, 3);
 
         let mut vat_a = CapTpVat::new(vat_a_id, prin_a, signer_a.public_key());
         let mut vat_b = CapTpVat::new(vat_b_id, prin_b, signer_b.public_key());
@@ -3100,7 +3100,7 @@ mod tests {
         vat_b.create_membrane(&mut reg, m_b, [0xB0; 50]).unwrap();
 
         // Vat A also owns a local cell-1 cap that it passes AS AN ARGUMENT into Vat C through `m_c`!
-        let target_a: Target = (7, 1);
+        let target_a: Target = Target::index(7, 1);
         vat_a.add_cell(1, target_a, make_world_tree(0x10));
         vat_a.mint_local_cap(prin_a, 0).unwrap();
         let cap_a_callback = vat_a
@@ -3108,7 +3108,7 @@ mod tests {
                 prin_a,
                 0,
                 1,
-                RegionScope::Object(target_a.0, target_a.1),
+                RegionScope::Object(target_a.bushel, target_a.instance),
                 attenuated_grant(prin_a, prin_c, target_a, 0b001),
                 &[],
                 &reg,
@@ -3123,7 +3123,7 @@ mod tests {
                 prin_c,
                 0,
                 1,
-                RegionScope::Object(target_c.0, target_c.1),
+                RegionScope::Object(target_c.bushel, target_c.instance),
                 attenuated_grant(prin_c, prin_a, target_c, 0b111),
                 &[m_c],
                 &reg,
@@ -3137,7 +3137,7 @@ mod tests {
                 prin_c,
                 0,
                 2,
-                RegionScope::Object(target_c.0, target_c.1),
+                RegionScope::Object(target_c.bushel, target_c.instance),
                 attenuated_grant(prin_c, prin_a, target_c, 0b011),
                 &[],
                 &reg,
@@ -3190,7 +3190,7 @@ mod tests {
                 prin_b,
                 0,
                 1,
-                RegionScope::Object(target_b.0, target_b.1),
+                RegionScope::Object(target_b.bushel, target_b.instance),
                 attenuated_grant(prin_b, prin_a, target_b, 0b001),
                 &[m_b],
                 &reg,
@@ -3208,8 +3208,8 @@ mod tests {
                 &signer_b.public_key(),
                 attenuated_grant(prin_c, prin_b, target_c, 0b001),
                 RegionScope::Region {
-                    bushel_id: target_c.0,
-                    instance_id: target_c.1,
+                    bushel_id: target_c.bushel,
+                    instance_id: target_c.instance,
                     prefix: BitPrefix::from_bits([false]),
                 },
                 &[],
@@ -3338,7 +3338,7 @@ mod tests {
 
         let (va, vb, vc) = (1u64, 2u64, 3u64);
         let (pa, pb, pc) = (11u64, 22u64, 33u64);
-        let (tb, tc): (Target, Target) = ((9, 2), (9, 3));
+        let (tb, tc): (Target, Target) = (Target::index(9, 2), Target::index(9, 3));
 
         let mut vat_a = CapTpVat::new(va, pa, signer_a.public_key());
         let mut vat_b = CapTpVat::new(vb, pb, signer_b.public_key());
@@ -3360,7 +3360,7 @@ mod tests {
                 pb,
                 0,
                 1,
-                RegionScope::Object(tb.0, tb.1),
+                RegionScope::Object(tb.bushel, tb.instance),
                 attenuated_grant(pb, pa, tb, 0b11),
                 &[m_ab],
                 &reg,
@@ -3372,7 +3372,7 @@ mod tests {
                 pc,
                 0,
                 1,
-                RegionScope::Object(tc.0, tc.1),
+                RegionScope::Object(tc.bushel, tc.instance),
                 attenuated_grant(pc, pa, tc, 0b11),
                 &[m_ac],
                 &reg,
@@ -3444,7 +3444,7 @@ mod tests {
                 pc,
                 0,
                 1,
-                RegionScope::Object(tc.0, tc.1),
+                RegionScope::Object(tc.bushel, tc.instance),
                 attenuated_grant(pc, pa, tc, 0b11),
                 &[m_ac],
                 &reg,
@@ -3535,7 +3535,7 @@ mod tests {
         let signer_b = MlDsa44VatSigner::from_seed([0x72; 32]);
         let vat_a = CapTpVat::new(101, 1001, signer_a.public_key());
         let mut vat_b = CapTpVat::new(202, 2002, signer_b.public_key());
-        vat_b.add_cell(1, (5, 1), make_world_tree(0x10));
+        vat_b.add_cell(1, Target::index(5, 1), make_world_tree(0x10));
 
         let mut bank = XanaduSubtreeBank::new();
 
@@ -3642,7 +3642,7 @@ mod tests {
     #[test]
     fn multiverse_o1_cow_fork_and_wormhole_border_conservation_vs_creative_spawn_e2e() {
         let mut store = MultiverseStore::new();
-        let target: Target = (42, 1);
+        let target: Target = Target::index(42, 1);
         let genesis_world = make_world_tree(0x01);
         let genesis_left = MatterItem {
             item_id: 1,
