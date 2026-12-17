@@ -89,23 +89,27 @@ def endian : Sbpf.EndianKind → Bool × Svm.U32
 
 /-- trjitt's one ALU class as `Svm`'s legacy, negation, product-quotient and
     `hor64` classes. In sBPF v2 `mul`, `div` and `mod` are the product-quotient
-    forms. -/
+    forms. The high multiplies and `hor64` exist only at 64 bits: trjitt's
+    `evalAlu32` halts on them and `Svm` has no such instruction. -/
 def alu (v : Sbpf.Version) (w : Svm.Width) (op : Sbpf.AluOp) (d : Svm.Reg) (src : Svm.Operand) :
     Option Svm.Instr :=
   let legacy (o : Svm.AluOp) : Option Svm.Instr := some (.alu w o d src)
   let pqr (o : Svm.PqrOp) : Option Svm.Instr := some (.pqr w o d src)
-  match op with
-  | .add => legacy .add | .sub => legacy .sub | .or => legacy .or | .and => legacy .and
-  | .lsh => legacy .lsh | .rsh => legacy .rsh | .xor => legacy .xor | .mov => legacy .mov
-  | .arsh => legacy .arsh
-  | .mul => if v.enablePqr then pqr .lmul else legacy .mul
-  | .div => if v.enablePqr then pqr .udiv else legacy .div
-  | .mod => if v.enablePqr then pqr .urem else legacy .mod
-  | .sdiv => pqr .sdiv | .smod => pqr .srem | .uhmul => pqr .uhmul | .shmul => pqr .shmul
-  | .neg => some (.neg w d)
-  | .hor64 => match src with
+  match op, w with
+  | .add, _ => legacy .add | .sub, _ => legacy .sub | .or, _ => legacy .or
+  | .and, _ => legacy .and | .lsh, _ => legacy .lsh | .rsh, _ => legacy .rsh
+  | .xor, _ => legacy .xor | .mov, _ => legacy .mov | .arsh, _ => legacy .arsh
+  | .mul, _ => if v.enablePqr then pqr .lmul else legacy .mul
+  | .div, _ => if v.enablePqr then pqr .udiv else legacy .div
+  | .mod, _ => if v.enablePqr then pqr .urem else legacy .mod
+  | .sdiv, _ => pqr .sdiv | .smod, _ => pqr .srem
+  | .uhmul, .w64 => pqr .uhmul | .shmul, .w64 => pqr .shmul
+  | .uhmul, .w32 => none | .shmul, .w32 => none
+  | .neg, _ => some (.neg w d)
+  | .hor64, .w64 => match src with
     | .imm i => some (.hor64 d i)
     | .reg _ => none
+  | .hor64, .w32 => none
 
 /-- A relative jump from `pc` by `off` lands on a pc. trjitt computes the
     target in `Int`, `Svm` in wrapping 64-bit arithmetic. -/
