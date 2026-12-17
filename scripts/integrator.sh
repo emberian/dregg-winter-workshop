@@ -204,6 +204,28 @@ lock_resolve() { # box
   "${XBUS[@]}" release "$ME" file:Cargo.lock > /dev/null
 }
 
+# A standalone workspace whose Cargo.lock lacks what a shared path crate now depends on: resolve it
+# on persvati with cargo metadata, and if that only adds packages (no locked version moves or goes)
+# and the Mac's lock still equals HEAD's, write it into the Mac tree and commit that one path.
+standalone_lock_fix() { # dir
+  local d=$1 P W added moved f
+  P=$(hroot persvati); W=$P/wt; f=$ST/lockfix.$(tr / _ <<< "$d")
+  hssh persvati "cd $W/$d && cp Cargo.lock /tmp/lf.\$\$ && PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=$P/target-misc timeout 300 cargo metadata --format-version 1 > /dev/null 2>&1; rc=\$?; cp Cargo.lock /tmp/lf.new.\$\$; cp /tmp/lf.\$\$ Cargo.lock; cat /tmp/lf.new.\$\$; rm -f /tmp/lf.\$\$ /tmp/lf.new.\$\$; exit \$rc" < /dev/null > "$f.new" 2>/dev/null || { rm -f "$f.new"; return 1; }
+  pairs() { awk '/^name = /{n=$3} /^version = /{print n" "$3}' "$1" | tr -d '"' | sort -u; }
+  cmp -s "$f.new" "$REPO/$d/Cargo.lock" && { rm -f "$f.new"; return 1; }
+  moved=$(comm -23 <(pairs "$REPO/$d/Cargo.lock") <(pairs "$f.new") | tr '\n' ' ')
+  added=$(comm -13 <(pairs "$REPO/$d/Cargo.lock") <(pairs "$f.new") | tr '\n' ',' | sed 's/,$//')
+  if [ -n "$moved" ]; then log "lockfix $d: resolution would move $moved; left alone"; rm -f "$f.new"; return 1; fi
+  (cd "$REPO" && git ls-files --error-unmatch "$d/Cargo.lock" > /dev/null 2>&1 && cmp -s "$d/Cargo.lock" <(git show "HEAD:$d/Cargo.lock")) \
+    || { log "lockfix $d: the Mac lock has uncommitted edits; left alone"; rm -f "$f.new"; return 1; }
+  "${XBUS[@]}" lock "$ME" "file:$d/Cargo.lock" --ttl-s 60 > /dev/null
+  cp "$f.new" "$REPO/$d/Cargo.lock"; rm -f "$f.new"
+  printf '%s'"'"'s Cargo.lock lists what its dependency graph now reaches\n\nThe integrator'"'"'s standalone check stopped at "cannot update the lock file". Resolved with cargo\nmetadata: added %s; no locked version moved or removed.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$d" "${added:-dependency edges only}" > "$ST/lockfix.msg"
+  (cd "$REPO" && git -c commit.gpgsign=false commit -q -F "$ST/lockfix.msg" -- "$d/Cargo.lock") && log "lockfix $d: committed $(cd "$REPO" && git log -1 --format=%h) (added ${added:-edges})"
+  "${XBUS[@]}" release "$ME" "file:$d/Cargo.lock" > /dev/null
+  return 0
+}
+
 standalone_checks() { # changed-files file, pass id: the standalone workspaces (own Cargo.lock) whose files changed, on persvati
   local changed=$1 cyc=$2 d id f
   mkdir -p "$ST/standalone"
@@ -216,6 +238,11 @@ standalone_checks() { # changed-files file, pass id: the standalone workspaces (
     if [ -f "$f.status" ] && ! grep -q "^$d/" "$changed"; then continue; fi
     id=sa-$cyc-$(tr / _ <<< "$d")
     JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+    if [ "$RC" != 0 ] && grep -q 'cannot update the lock file' "$ST/logs/$id.log" && standalone_lock_fix "$d"; then
+      sync_to persvati "$(hroot persvati)/wt" "$REPO" > /dev/null   # bring the committed lock to the box
+      JOB_TARGET=$(hroot persvati)/target-standalone rjob persvati "$id-b" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
+      id=$id-b
+    fi
     echo "$( [ "$RC" = 0 ] && echo green || echo red ) $cyc $ST/logs/$id.log" > "$f.status"
     if [ "$RC" = 0 ]; then rm -f "$f.errors"; else errors_of "$ST/logs/$id.log" | head -20 > "$f.errors"; fi
   done
