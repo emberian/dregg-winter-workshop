@@ -6,6 +6,9 @@ use crate::word_ivc::sem::{EndpointIvc, Frontier, Invocation};
 use DagPcdError::StatementMismatch;
 
 pub use dsig_sheetpan::transition::join::prefix::FoldProfile;
+#[path = "fp_payment_cycle.rs"]
+mod payment_cycle;
+pub use payment_cycle::{PaymentRequest, PAYMENT_FRAME_BYTES};
 
 type Root = [u64; 4];
 
@@ -114,6 +117,7 @@ enum SegmentProof {
 enum Admission<'a> {
     Leaf(JournalPolicy),
     Inductive(&'a EndpointIvc<'a>, Root, Option<SegmentProof>),
+    Payments(&'a EndpointIvc<'a>, payment_cycle::Origin),
 }
 
 /// Receiver-owned registration and current state. One registration per
@@ -222,6 +226,7 @@ impl<'a> EndpointJournal<'a> {
         key.extend(domain);
         key.extend(position.encode());
         match admission {
+            Admission::Payments(_, origin) => origin.bind(&mut key),
             Admission::Inductive(relation, _, profile) => {
                 if let Some(SegmentProof::Folded(profile)) = profile {
                     key.push(3);
@@ -295,6 +300,7 @@ impl<'a> EndpointJournal<'a> {
             let h = StatementHead::from_bytes(&image[..36])
                 .ok_or(StatementMismatch("invalid journal head"))?;
             match self.admission {
+                Admission::Payments(_, origin) => origin.check_count(h.count())?,
                 Admission::Leaf(policy) => policy.check_count(h.count())?,
                 Admission::Inductive(key, _, _) => {
                     if h.count() as usize % key.relation().ports().lanes != 0 {
@@ -485,7 +491,7 @@ impl<'a> EndpointJournal<'a> {
         Ok(result)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "full"))]
     pub(crate) fn compare_parent(
         &self,
         suffix: &CheckedSuffix,

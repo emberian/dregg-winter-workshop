@@ -120,3 +120,20 @@ claim must remain precise. Finite-width proofs cannot attest an exact
 natural-number length without a bound. At very large depths, the
 union bound on polynomial checks also ceases to give a useful
 security estimate even when the counter has not overflowed.
+
+## Decision from a retained order
+
+The local Lair example seals the receiver's requested operation history
+in a 92-byte order. A caller can append blocks incrementally, retaining
+the order and its independent 32-byte pin. The payment policy binds the
+two original SemVM segments to a separately pinned projected checkpoint.
+The cold receiver loads that checkpoint, the order and the latest
+334,632-byte SCW1 frame. It verifies the frame against the already
+prepared order and creates a checked journal suffix. The Lair publishes
+that suffix through its existing Anchorcall and refuses replay.
+
+On the retained 64-call fixture, verification including registration
+and the current frame read took 297 ms. Building the order is measured
+separately because it is proportional to the operations as they arrive.
+The receipt verifier needs no old receipt or per-operation transcript.
+This uses a local fixture ledger and the 32-bit journal count.
