@@ -134,7 +134,14 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     let broker = Broker::open(dir.path(), Config::parse(config).unwrap(), BrokerOptions::default()).unwrap();
     broker.set(Namespace::Service, "notes", SecretBytes::new(SECRET.as_bytes().to_vec()), false, false, OPERATOR).unwrap();
     let servers = StandIn::new("notes.example.test", RESPONSE);
-    let witness = PqtlsnWitness { connect: Box::new(servers.connector()), roots: vec![servers.root.clone()], now_unix: Box::new(now) };
+    let witness = PqtlsnWitness {
+        connect: Box::new(servers.connector()),
+        roots: vec![servers.root.clone()],
+        now_unix: Box::new(now),
+        seat: PqtlsnWitness::seat_from_seed(&[0x5e; 32]),
+    };
+    // The notary seat is the same in every session: a receiver pins it once.
+    let seats = witness.seat_pins();
     let mut desk = ToolDesk::new(broker, HOST, Box::new(witness));
     desk.register(ToolRow { capability: notes.clone(), row: "notes".into(), pinned: BTreeMap::new(), owner: Owner::Agent(agent.spec.instance_id) })
         .unwrap();
@@ -178,7 +185,9 @@ fn an_operatorless_agents_episode_of_tool_calls_is_sealed_and_a_fresh_receiver_c
     fresh.apply(&ProvedHost { model: &model }, inbox, &step).unwrap();
     let read = tool_episode(&fresh.spec, &step, 0).unwrap();
     assert_eq!(read, episode);
-    let seats = PqtlsnWitness::pins(receipts[0].as_deref().unwrap()).unwrap();
+    for r in receipts.iter().flatten() {
+        assert_eq!(PqtlsnWitness::pins(r).unwrap(), seats);
+    }
     let pins = EpisodePins { plan: &plan, seats: &seats, roots: std::slice::from_ref(&servers.root) };
     assert_eq!(verify_episode(&read, &journal, &receipts, &pins), Ok(()));
 
