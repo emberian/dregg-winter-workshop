@@ -279,18 +279,6 @@ pub(crate) fn retain_payword(
         meta.min_security_tier,
     )?;
     let operator = load_node_id(&accounts[ra::NODE_ID], program_id)?.operator;
-    {
-        let (head, tail) = accounts.split_at_mut(ra::JOB);
-        consume_accepted(
-            program_id,
-            &mut tail[0],
-            &mut head[ra::FEE_PAYER],
-            &operator,
-            MldsaJobKind::Ledger,
-            &retain_digest(sha256, &ticket_key, &effect, &stmts_root),
-            Some(view.cluster_genesis),
-        )?;
-    }
 
     {
         let (left, right) = accounts.split_at_mut(ra::NULLIFIER);
@@ -327,8 +315,24 @@ pub(crate) fn retain_payword(
     ticket
         .pack(&mut writable_data(&mut accounts[ra::TICKET])?)
         .ok_or(err(DreggError::InvalidAccountData))?;
-    let (head, tail) = accounts.split_at_mut(ra::LEDGER);
-    write_ledger(program_id, &head[ra::FEE_PAYER], &mut tail[0], &ledger, exists)
+    {
+        let (head, tail) = accounts.split_at_mut(ra::LEDGER);
+        write_ledger(program_id, &head[ra::FEE_PAYER], &mut tail[0], &ledger, exists)?;
+    }
+    // The approval job closes after the last CPI. Lamports moved outside a CPI are not
+    // synchronized for accounts the CPI does not carry, and the runtime refuses that CPI as an
+    // unbalanced instruction.
+    let (head, tail) = accounts.split_at_mut(ra::JOB);
+    consume_accepted(
+        program_id,
+        &mut tail[0],
+        &mut head[ra::FEE_PAYER],
+        &operator,
+        MldsaJobKind::Ledger,
+        &retain_digest(sha256, &ticket_key, &effect, &stmts_root),
+        Some(view.cluster_genesis),
+    )
+    .map(|_| ())
 }
 
 /// `SPEND_POOL5_TICKET` (opcode `119`): a `2-in / 3-out` spend that releases one retained exit
@@ -437,6 +441,8 @@ pub(crate) fn spend_ticket(
     if id.operator != ticket.operator {
         return Err(err(DreggError::Unauthorized));
     }
+    apply_spend(program_id, &mut accounts[..base], spl, &meta, &args)?;
+    // The approval job and the ticket close after apply_spend's CPIs (see retain_payword).
     {
         let (head, tail) = accounts.split_at_mut(base + ta::JOB);
         consume_accepted(
@@ -449,8 +455,6 @@ pub(crate) fn spend_ticket(
             Some(view.cluster_genesis),
         )?;
     }
-
-    apply_spend(program_id, &mut accounts[..base], spl, &meta, &args)?;
     {
         let (head, tail) = accounts.split_at_mut(base + ta::TICKET);
         close_pda_account(&mut tail[0], &mut head[acc::SPEND_FEE_PAYER])?;
