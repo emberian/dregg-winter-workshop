@@ -131,4 +131,32 @@ theorem bankRows_sound (acc : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64
       · simp only [ev, ↓reduceIte, Nat.sub_zero, (beByte_low _).1]
       · simp only [ev, ↓reduceIte, show 3 - (p - 32) % 2 = 2 by omega, (beByte_low _).2]
 
+/-- With the inner message words holding the parent hash, the signature count and the last
+blockhash, the output is Agave's bank hash of the accumulator's lattice vector. -/
+theorem bankRows_hash (acc : Fin 1024 → Nat) (b : Nat) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ bankRows acc b, r.Sat w) {parent last : List UInt8} {signatures : UInt64}
+    (inner : innerOf w b = parent ++ le64 signatures ++ last) :
+    digestBytes (outVec (digestBase b) w) = bankHash parent signatures last (rawOf w acc) := by
+  rw [bankRows_sound acc b w h, inner]
+  rfl
+
+/-! ## The emitted circuit -/
+
+/-- The accumulator words of `bankCircuit`: after the hash regions. -/
+def bankAcc (i : Fin 1024) : Nat := bankWords + i.val
+
+/-- The bank hash of a lattice vector. Public words: the 18 inner message words (parent hash,
+signature count, last blockhash), the 1024 accumulator words, the 8 output words. -/
+def bankCircuit : SlabCircuit where
+  numWords := bankWords + 1024
+  pubIoWords := (List.range 18).map (mIdx 0) ++ (List.finRange 1024).map bankAcc ++
+    (List.range 8).map (oIdx (digestBase 0))
+  andRows := bankRows bankAcc 0
+
+/-- **What the emitted circuit says.** -/
+theorem bankCircuit_sound (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : bankCircuit.Sat pubIo w) :
+    digestBytes (outVec (digestBase 0) w) = sha256 (sha256 (innerOf w 0) ++ serialize (rawOf w bankAcc)) :=
+  bankRows_sound bankAcc 0 w (fun r hr => h.2.2.1 r (List.mem_append_right _ hr))
+
 end PanZk.Solana.BankSlab
