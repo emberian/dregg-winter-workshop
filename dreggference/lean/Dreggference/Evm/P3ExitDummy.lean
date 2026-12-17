@@ -7,7 +7,7 @@ import Dreggference.Evm.P3RoundClosed
 
 The ExitP round evaluator `P3ExitRegular` covers the rectangular blocks of
 Keccak round gates; the round gates of ports 22 and 23 (the two blocks of the
-dummy note, in lanes 25 to 29 of other ports' cells) are left to the extra
+dummy note, in words 25 to 28 of other ports' cells) are left to the extra
 kernel. This file names their share of `P3ExitProgram.system` and proves the
 kernel computes it.
 
@@ -31,7 +31,7 @@ kernel computes it.
 The proof factors each dummy gate's equality weight through its `place`
 (lane weight, port bit, the `y` table, round weight), reads each side's
 constant and terms through `decode` (`litOf`, `readOf`, `rotation`), and sums
-the rounds into the four round registers 117 to 120 (`round_sum`,
+the rounds into the four round registers 115 to 118 (`round_sum`,
 `lit_rounds`, `word_rounds`). `regular_spec`, from the structure of the
 dummy ports' rows (`decode_dummy`): every round of a dummy lane decodes to
 what round 0 does, so the sum over the
@@ -174,9 +174,9 @@ section Values
 variable (u v : List R)
 
 def laneW (pt : List R) (x : Nat) : R := tab ((pt.drop 6).take 5) (25 + x)
-def portW (pt : List R) (b : Bool) : R := if b then pt.getD 11 zero else add one (pt.getD 11 zero)
-def yW (pt : List R) (y : Nat) : R := tab [pt.getD 12 zero, pt.getD 18 zero, pt.getD 19 zero] (y + 2)
-def roundW (pt : List R) (r : Nat) : R := tab ((pt.drop 13).take 5) r
+def portW (pt : List R) (b : Bool) : R := if b then pt.getD 14 zero else add one (pt.getD 14 zero)
+def yW (pt : List R) (y : Nat) : R := tab [pt.getD 11 zero, pt.getD 12 zero, pt.getD 13 zero] y
+def roundW (pt : List R) (r : Nat) : R := tab ((pt.drop 15).take 5) r
 def rotV (s : Nat) : R := total ((List.range 64).map fun i => mul (tab (u.take 6) ((i + s) % 64)) (tab (v.take 6) i))
 
 def gateV (q : Place) : R := mul (mul (laneW u q.x) (portW u (decide (q.port = 1)))) (yW u q.y)
@@ -188,8 +188,8 @@ def bitsOnR (c : BitVec 64) : R := bitsOn c (u.take 6)
 /-- What a decoded side constant contributes, summed over the rounds. -/
 def byRoundV : Lit → R
   | .zero => zero
-  | .ones => total ((List.range 24).map (roundW u))
-  | .rc => total ((List.range 24).map fun r => mul (roundW u r) (bitsOn (rcAt 22 r) (u.take 6)))
+  | .ones => total ((List.range 24).map fun r => roundW u (r + 3))
+  | .rc => total ((List.range 24).map fun r => mul (roundW u (r + 3)) (bitsOn (rcAt 22 r) (u.take 6)))
 
 /-- What a decoded side constant is at round `r` of port `p`. -/
 def litVal (p r : Nat) : Lit → R
@@ -200,21 +200,20 @@ def litVal (p r : Nat) : Lit → R
 /-- A decoded read at round `r`. -/
 def wordR (t : Read) (r : Nat) : R :=
   mul (mul (mul (mul (laneW v t.x) (portW v (decide (t.port = 1)))) (yW v t.y))
-    (roundW v (if t.later then next r else r))) (rotV u v t.rot)
+    (roundW v (if t.later then r + 4 else r + 3))) (rotV u v t.rot)
 
 /-- A decoded read summed over the rounds, as the kernel reads it. -/
 def wordK (t : Read) : R :=
   mul (mul (mul (mul (laneW v t.x) (portW v (decide (t.port = 1)))) (yW v t.y))
-    (if t.later then total ((List.range 24).map fun r => mul (roundW u r) (roundW v (next r)))
-      else total ((List.range 24).map fun r => mul (roundW u r) (roundW v r)))) (rotV u v t.rot)
+    (if t.later then total ((List.range 24).map fun r => mul (roundW u (r + 3)) (roundW v (r + 4)))
+      else total ((List.range 24).map fun r => mul (roundW u (r + 3)) (roundW v (r + 3))))) (rotV u v t.rot)
 
 end Values
 
 /-! ## Places, literals and reads -/
 
 theorem place_spec {n : Nat} {q : Place} (h : place n = some q) :
-    n % 32 = 25 + q.x ∧ q.x < 5 ∧ q.port = n / 32 % 2 ∧ n / 64 % 2 + 2 * (n / 4096) = q.y + 2 ∧
-      q.round = n / 128 % 32 := by
+    n % 32 = 25 + q.x ∧ q.x < 4 ∧ q.port = n / 256 % 2 ∧ q.y = n / 32 % 8 ∧ q.round = n / 512 := by
   unfold place at h
   split at h
   next hc =>
@@ -223,20 +222,19 @@ theorem place_spec {n : Nat} {q : Place} (h : place n = some q) :
   next => cases h
 
 /-- **The equality weight of a dummy-lane index** at a 20-coordinate point
-is its lane weight, port bit, `y` weight and round weight. -/
+is its offset weight, port bit, group weight and row weight. -/
 theorem tab_place (pt : List R) (hpt : pt.length = 20) {n : Nat} {q : Place} (h : place n = some q) :
     tab (pt.drop 6) n = mul (mul (mul (laneW pt q.x) (portW pt (decide (q.port = 1)))) (yW pt q.y))
       (roundW pt q.round) := by
   obtain ⟨h1, -, h3, h4, h5⟩ := place_spec h
   match pt, hpt with
-  | [_, _, _, _, _, _, l0, l1, l2, l3, l4, p, y0, r0, r1, r2, r3, r4, c0, c1], _ =>
-    show tab ([l0, l1, l2, l3, l4] ++ ([p] ++ ([y0] ++ ([r0, r1, r2, r3, r4] ++ [c0, c1])))) n =
+  | [_, _, _, _, _, _, l0, l1, l2, l3, l4, y0, y1, y2, p, r0, r1, r2, r3, r4], _ =>
+    show tab ([l0, l1, l2, l3, l4] ++ ([y0, y1, y2] ++ ([p] ++ [r0, r1, r2, r3, r4]))) n =
       mul (mul (mul (tab [l0, l1, l2, l3, l4] (25 + q.x)) (if decide (q.port = 1) then p else add one p))
-        (tab ([y0] ++ [c0, c1]) (q.y + 2))) (tab [r0, r1, r2, r3, r4] q.round)
+        (tab [y0, y1, y2] q.y)) (tab [r0, r1, r2, r3, r4] q.round)
     simp only [tab_append, List.length_cons, List.length_nil, Nat.reduceAdd, Nat.reducePow]
-    rw [show n % 32 = 25 + q.x by omega, show n / 32 % 2 = q.port by omega,
-      show n / 32 / 2 % 2 = (q.y + 2) % 2 by omega, show n / 32 / 2 / 2 % 32 = q.round by omega,
-      show n / 32 / 2 / 2 / 32 = (q.y + 2) / 2 by omega]
+    rw [show n % 32 = 25 + q.x by omega, show n / 32 % 8 = q.y by omega,
+      show n / 32 / 8 % 2 = q.port by omega, show n / 32 / 8 / 2 = q.round by omega]
     have hp : tab [p] q.port = if decide (q.port = 1) then p else add one p := by
       rw [tab_cons, tab_nil, LawfulCommRing.mul_one]
       by_cases e : q.port = 1
@@ -322,13 +320,13 @@ theorem mle_termW_rot (two : ∀ x : R, add x x = zero) (u v S : List R) (hu : u
 
 theorem decode_spec {p r j : Nat} {g0 : Place} {ss : List (Lit × List Read)}
     (h : decode p r j = some (g0, ss)) :
-    ∃ gp, place (lane p r j) = some gp ∧ gp.round = r ∧ g0 = { gp with round := 0 } ∧
+    ∃ gp, place (lane p r j) = some gp ∧ gp.round = r + 3 ∧ g0 = { gp with round := 0 } ∧
       (sides (roundRow p r j)).mapM (fun l => do pure (← litOf p r l.constWord, ← l.terms.mapM (readOf r))) =
         some ss := by
   unfold decode at h
   rcases hp : place (lane p r j) with _ | gp
   · simp [hp] at h
-  · by_cases hr : gp.round = r
+  · by_cases hr : gp.round = r + 3
     · simp [hp, hr] at h
       obtain ⟨ss', hm, he⟩ := Option.bind_eq_some_iff.1 h
       simp only [Option.some.injEq, Prod.mk.injEq] at he
@@ -394,16 +392,16 @@ theorem terms_read (two : ∀ x : R, add x x = zero) (u v : List R) (hu : u.leng
     rw [mle_termW_rot two u v _ hu hv x hs, tab_place v hv hq]
     cases t with
     | mk tx tp ty tl tr =>
-    by_cases e : q.round = r
+    by_cases e : q.round = r + 3
     · simp [e] at ht
       obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := ht
       unfold wordR
       simp only [Bool.false_eq_true, ite_false]
       rw [← e]
       ac_rfl
-    · by_cases e' : q.round = next r
-      · have e2 : (q.round = r) = False := by simp [e]
-        have e3 : (q.round = next r) = True := by simp [e']
+    · by_cases e' : q.round = r + 4
+      · have e2 : (q.round = r + 3) = False := by simp [e]
+        have e3 : (q.round = r + 4) = True := by simp [e']
         simp only [e2, e3, ite_false, ite_true, Option.some.injEq, Read.mk.injEq] at ht
         obtain ⟨rfl, rfl, rfl, rfl, rfl⟩ := ht
         unfold wordR
@@ -428,22 +426,21 @@ theorem row_matrix_dummy (two : ∀ x : R, add x x = zero) (u v : List R) (hu : 
 /-- A dummy gate's equality weight, read through its decoding. -/
 theorem gate_dummy (u : List R) (hu : u.length = 20) {p r j : Nat} {g0 : Place}
     {ss : List (Lit × List Read)} (h : decode p r j = some (g0, ss)) :
-    tab (u.drop 6) (lane p r j) = mul (gateV u g0) (roundW u r) := by
+    tab (u.drop 6) (lane p r j) = mul (gateV u g0) (roundW u (r + 3)) := by
   obtain ⟨gp, hp, hr, rfl, -⟩ := decode_spec h
   rw [tab_place u hu hp, hr]
   rfl
 
 /-! ## Every round of a dummy lane decodes like round 0
 
-Lane `k` of round `r < 24` of dummy port `22 + q` is word
-`32 (128 (1 + k / 10) + 4 r + 2 (k / 5 % 2) + q) + 25 + k % 5`, so its `place`
-is `(k % 5, q, k / 5, r)` (`place_lane`); the next round's lanes sit in round
-`next r` (`place_next`). Every term of a chi row reads a rotated lane of its
-own state (`bLin_rot`, `rotation_rotOp`) or, for the third side, the same
-lane of the next state, and the row's constants are all-ones, zero and the
-round constant, which is neither (`rc_ok`). So `decode` gives the same
-`decodeAt` in every round (`decode_dummy`), and it is defined
-(`decodeAt_some`). -/
+Lane `k` of round `r` of dummy port `22 + q` is word
+`32 (16 (r + 3) + 8 q + laneGroup k) + 25 + laneOff k`, so its `place` is
+`(laneOff k, q, laneGroup k, r + 3)` (`place_lane`); the next round's lanes
+sit in row `r + 4`. Every term of a chi row reads a rotated lane of its own
+state (`bLin_rot`, `rotation_rotOp`) or, for the third side, the same lane of
+the next state, and the row's constants are all-ones, zero and the round
+constant, which is neither (`rc_ok`). So `decode` gives the same `decodeAt` in
+every round (`decode_dummy`), and it is defined (`decodeAt_some`). -/
 
 theorem filterMap_some {α β : Type} (F : α → Option β) (G : α → β) :
     ∀ l : List α, (∀ x ∈ l, F x = some (G x)) → l.filterMap F = l.map G
@@ -484,47 +481,39 @@ theorem bLin_rot (i : Nat) : ∀ t ∈ (bLin 0 i).terms, ∃ k, t.2 = rotOp k :=
   rcases ht with h | (h | h | h | h | h) | (h | h | h | h | h) <;> subst h <;> exact ⟨_, rfl⟩
 
 /-- Lane `k` of round `r` of dummy port `22 + q`. -/
-theorem place_dummy {q r k : Nat} (hq : q < 2) (hr : r < 32) (hk : k < 25) :
-    place (32 * (128 * (1 + k / 5 / 2) + 4 * r + 2 * (k / 5 % 2) + q) + 25 + k % 5) =
-      some ⟨k % 5, q, k / 5, r⟩ := by
-  obtain ⟨f1, f2, f3, f4, f5⟩ := P3ExitProgram.sparse_field (1 + k / 5 / 2) r (k / 5 % 2) q (k % 5)
-    (Nat.mod_lt _ (by decide)) hq (Nat.mod_lt _ (by decide)) hr
+theorem place_dummy {q a k : Nat} (hq : q < 2) (hk : k < 25) :
+    place (32 * (16 * a + 8 * q + laneGroup k) + 25 + laneOff k) =
+      some ⟨laneOff k, q, laneGroup k, a⟩ := by
+  have s := P3ExitProgram.lane_slot hk
+  obtain ⟨f1, f2, f3, f4⟩ := P3ExitProgram.sparse_field a q (laneGroup k) (laneOff k) hq (by omega) s.1
   unfold place
   simp only [Nat.shiftRight_eq_div_pow, Nat.reducePow]
   rw [ite_eq_left (by omega)]
   all_goals (congr 2 <;> omega)
 
-theorem place_lane {q r k : Nat} (hq : q < 2) (hr : r < 24) (hk : k < 25) :
-    place (lane (22 + q) r k) = some ⟨k % 5, q, k / 5, r⟩ := by
+theorem place_lane {q r k : Nat} (hq : q < 2) (hk : k < 25) :
+    place (lane (22 + q) r k) = some ⟨laneOff k, q, laneGroup k, r + 3⟩ := by
   unfold lane
-  rw [ite_eq_right (by omega), show 22 + q - 22 = q by omega, P3ExitProgram.sparse_eq _ _ _ hr]
-  exact place_dummy hq (by omega) hk
-
-theorem place_next {q r k : Nat} (hq : q < 2) (hr : r < 24) (hk : k < 25) :
-    place (lane (22 + q) (r + 1) k) = some ⟨k % 5, q, k / 5, next r⟩ := by
-  unfold lane next
   rw [ite_eq_right (by omega), show 22 + q - 22 = q by omega]
-  by_cases e : r + 1 = 24
-  · rw [ite_eq_left e]
-    unfold sparse
-    rw [ite_eq_left e]
-    exact place_dummy hq (by omega) hk
-  · rw [ite_eq_right e, P3ExitProgram.sparse_eq _ _ _ (by omega)]
-    exact place_dummy hq (by omega) hk
+  exact place_dummy hq hk
+
+theorem place_next {q r k : Nat} (hq : q < 2) (hk : k < 25) :
+    place (lane (22 + q) (r + 1) k) = some ⟨laneOff k, q, laneGroup k, r + 4⟩ := by
+  rw [place_lane hq hk]
 
 /-- What a term of round `r`'s own state reads, whatever the round. -/
 def readAt (q : Nat) (t : Nat × SlabShiftOp) : Option Read :=
-  (rotation t.2).map fun s => ⟨t.1 % 5, q, t.1 / 5, false, s⟩
+  (rotation t.2).map fun s => ⟨laneOff t.1, q, laneGroup t.1, false, s⟩
 
-theorem mapM_readOf {q r : Nat} (hq : q < 2) (hr : r < 24) :
+theorem mapM_readOf {q r : Nat} (hq : q < 2) :
     ∀ ts : List (Nat × SlabShiftOp), (∀ t ∈ ts, t.1 < 25) →
       (ts.map fun t => (lane (22 + q) r t.1, t.2)).mapM (readOf r) = ts.mapM (readAt q)
   | [], _ => rfl
   | t :: ts, h => by
-    rw [List.map_cons, List.mapM_cons, List.mapM_cons, mapM_readOf hq hr ts fun x hx => h x (by simp [hx])]
+    rw [List.map_cons, List.mapM_cons, List.mapM_cons, mapM_readOf hq ts fun x hx => h x (by simp [hx])]
     have e : readOf r (lane (22 + q) r t.1, t.2) = readAt q t := by
       unfold readOf readAt
-      rw [place_lane hq hr (h t (by simp))]
+      rw [place_lane hq (h t (by simp))]
       cases rotation t.2 <;> simp
     rw [e]
 
@@ -560,22 +549,22 @@ def decodeAt (q j : Nat) : Option (Place × List (Lit × List Read)) := do
   let a ← (krA j).mapM (readAt q)
   let b ← (krB j).mapM (readAt q)
   let c ← (krC j).mapM (readAt q)
-  pure (⟨j % 5, q, j / 5, 0⟩, [(.ones, a), (.zero, b),
-    (if j = 0 then .rc else .zero, ⟨j % 5, q, j / 5, true, 0⟩ :: c)])
+  pure (⟨laneOff j, q, laneGroup j, 0⟩, [(.ones, a), (.zero, b),
+    (if j = 0 then .rc else .zero, ⟨laneOff j, q, laneGroup j, true, 0⟩ :: c)])
 
 theorem decode_dummy {q r j : Nat} (hq : q < 2) (hr : r < 24) (hj : j < 25) :
     decode (22 + q) r j = decodeAt q j := by
-  have hA := mapM_readOf hq hr (krA j) (bLin_lt _)
-  have hB := mapM_readOf hq hr (krB j) (bLin_lt _)
-  have hC := mapM_readOf hq hr (krC j) (bLin_lt _)
-  have hN : readOf r (lane (22 + q) (r + 1) j, SlabShiftOp.id) = some ⟨j % 5, q, j / 5, true, 0⟩ := by
+  have hA := mapM_readOf (r := r) hq (krA j) (bLin_lt _)
+  have hB := mapM_readOf (r := r) hq (krB j) (bLin_lt _)
+  have hC := mapM_readOf (r := r) hq (krC j) (bLin_lt _)
+  have hN : readOf r (lane (22 + q) (r + 1) j, SlabShiftOp.id) =
+      some ⟨laneOff j, q, laneGroup j, true, 0⟩ := by
     have hid : rotation SlabShiftOp.id = some 0 := rotation_rotOp 0
-    have hne : ¬ next r = r := by unfold next; split <;> omega
     unfold readOf
-    rw [place_next hq hr hj]
-    simp [hid, hne]
+    rw [place_next hq hj]
+    simp [hid]
   unfold decode decodeAt
-  rw [place_lane hq hr hj]
+  rw [place_lane hq hj]
   simp only [Option.bind_eq_bind, Option.bind_some, ne_eq, not_true_eq_false, if_false,
     roundRow, sides, bAt, SlabLin.not, SlabLin.xor, SlabLin.word, SlabLin.const]
   simp only [krA, krB, krC] at hA hB hC
@@ -591,7 +580,7 @@ theorem readAt_some (q : Nat) (ts : List (Nat × SlabShiftOp)) (h : ∀ t ∈ ts
   | nil => rfl
   | cons t ts ih =>
     obtain ⟨k, hk⟩ := h t List.mem_cons_self
-    have e : readAt q t = some ⟨t.1 % 5, q, t.1 / 5, false, k % 64⟩ := by
+    have e : readAt q t = some ⟨laneOff t.1, q, laneGroup t.1, false, k % 64⟩ := by
       unfold readAt
       rw [hk, rotation_rotOp]
       rfl
@@ -616,22 +605,22 @@ theorem regular_spec {p' j : Nat} (hp : p' < 2) (hj : j < 25) :
 /-! ## Bounds of decoded places and reads -/
 
 theorem readOf_ok {r : Nat} {x : Nat × SlabShiftOp} {t : Read} (h : readOf r x = some t)
-    (hx : x.1 < 16384) : t.x < 5 ∧ t.y + 2 < 8 ∧ t.rot < 64 := by
+    (hx : x.1 < 16384) : t.x < 4 ∧ t.y < 8 ∧ t.rot < 64 := by
   unfold readOf at h
   rcases hq : place x.1 with _ | q <;> rcases hs : rotation x.2 with _ | s <;> simp [hq, hs] at h
   obtain ⟨-, h2, -, h4, -⟩ := place_spec hq
   have h5 := (rotation_spec hs).1
-  have hy : q.y + 2 < 8 := by omega
+  have hy : q.y < 8 := by omega
   cases t with
   | mk tx tp ty tl tr =>
-  show tx < 5 ∧ ty + 2 < 8 ∧ tr < 64
-  by_cases e : q.round = r
+  show tx < 4 ∧ ty < 8 ∧ tr < 64
+  by_cases e : q.round = r + 3
   · simp [e] at h
     obtain ⟨rfl, -, rfl, -, rfl⟩ := h
     exact ⟨h2, hy, h5⟩
-  · by_cases e' : q.round = next r
-    · have e2 : (q.round = r) = False := by simp [e]
-      have e3 : (q.round = next r) = True := by simp [e']
+  · by_cases e' : q.round = r + 4
+    · have e2 : (q.round = r + 3) = False := by simp [e]
+      have e3 : (q.round = r + 4) = True := by simp [e']
       simp only [e2, e3, ite_false, ite_true, Option.some.injEq, Read.mk.injEq] at h
       obtain ⟨rfl, -, rfl, -, rfl⟩ := h
       exact ⟨h2, hy, h5⟩
@@ -639,7 +628,7 @@ theorem readOf_ok {r : Nat} {x : Nat × SlabShiftOp} {t : Read} (h : readOf r x 
 
 theorem reads_ok {r : Nat} : ∀ (ts : List (Nat × SlabShiftOp)) (rs : List Read),
     ts.mapM (readOf r) = some rs → (∀ x ∈ ts, x.1 < 16384) →
-      ∀ t ∈ rs, t.x < 5 ∧ t.y + 2 < 8 ∧ t.rot < 64
+      ∀ t ∈ rs, t.x < 4 ∧ t.y < 8 ∧ t.rot < 64
   | [], rs, h, _ => by
     simp only [List.mapM_nil, pure, Option.some.injEq] at h
     subst h
@@ -657,10 +646,10 @@ theorem reads_ok {r : Nat} : ∀ (ts : List (Nat × SlabShiftOp)) (rs : List Rea
 /-- A decoded lane's place and reads are inside the kernel's tables. -/
 theorem decode_ok {p r j : Nat} {g0 : Place} {ss : List (Lit × List Read)}
     (h : decode p r j = some (g0, ss)) (hl : lane p r j < 16384) (hf : RowFits (roundRow p r j)) :
-    (g0.x < 5 ∧ g0.y + 2 < 8) ∧ ∀ s ∈ ss, ∀ t ∈ s.2, t.x < 5 ∧ t.y + 2 < 8 ∧ t.rot < 64 := by
+    (g0.x < 4 ∧ g0.y < 8) ∧ ∀ s ∈ ss, ∀ t ∈ s.2, t.x < 4 ∧ t.y < 8 ∧ t.rot < 64 := by
   obtain ⟨gp, hp, -, rfl, hm⟩ := decode_spec h
   obtain ⟨-, h2, -, h4, -⟩ := place_spec hp
-  refine ⟨⟨h2, by show gp.y + 2 < 8; omega⟩, ?_⟩
+  refine ⟨⟨h2, by show gp.y < 8; omega⟩, ?_⟩
   obtain ⟨s0, s1, s2, rfl, h0, h1, h2⟩ := mapM_three _ _ _ _ _ hm
   intro s hs
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hs
@@ -671,10 +660,10 @@ theorem decode_ok {p r j : Nat} {g0 : Place} {ss : List (Lit × List Read)}
 
 /-! ## The kernel's forms, by name -/
 
-def gateF (g : Place) : Form := .mul (.mul (ux g.x) (lit (inp 13) (g.port = 1))) (uy g.y)
+def gateF (g : Place) : Form := .mul (.mul (ux g.x) (lit uPort (g.port = 1))) (uy g.y)
 
 def wordF (t : Read) : Form :=
-  .mul (.mul (.mul (.mul (vx t.x) (lit (inp 33) (t.port = 1))) (vy t.y))
+  .mul (.mul (.mul (.mul (vx t.x) (lit vPort (t.port = 1))) (vy t.y))
     (inp (if t.later then nextAt else sameAt))) (rot t.rot)
 
 def byRoundF : Lit → Form
@@ -703,55 +692,55 @@ theorem naive_linear : kernelNaive.2 = Form.sum (naiveParts.map matF) := by rw [
 section Inputs
 variable (u v : List R) (g : R)
 
-theorem inp_val {n : Nat} (h : n < 121) :
+theorem inp_val {n : Nat} (h : n < 119) :
     (inp n).eval (kernelVal (kernelRegs u v g)) = kernelRegs u v g n := by
   show (if (0 : Nat) = 0 then (if n < kernelInputs then kernelRegs u v g n else zero) else zero) = _
   rw [ite_eq_left rfl, ite_eq_left (show n < kernelInputs from h)]
 
-theorem ux_val {x : Nat} (h : x < 5) : (ux x).eval (kernelVal (kernelRegs u v g)) = laneW u x := by
-  rw [ux, uxAt, inp_val u v g (show 43 + x < 121 by omega)]
+theorem ux_val {x : Nat} (h : x < 4) : (ux x).eval (kernelVal (kernelRegs u v g)) = laneW u x := by
+  rw [ux, uxAt, inp_val u v g (show 43 + x < 119 by omega)]
   unfold kernelRegs
   rw [ite_eq_right (show ¬ 43 + x = 0 by omega), ite_eq_right (show ¬ 43 + x = 1 by omega),
     ite_eq_right (show ¬ 43 + x < 22 by omega), ite_eq_right (show ¬ 43 + x < 42 by omega),
-    ite_eq_right (show ¬ 43 + x = 42 by omega), ite_eq_left (show 43 + x < 48 by omega), Nat.add_sub_cancel_left]
+    ite_eq_right (show ¬ 43 + x = 42 by omega), ite_eq_left (show 43 + x < 47 by omega), Nat.add_sub_cancel_left]
   rfl
 
-theorem vx_val {x : Nat} (h : x < 5) : (vx x).eval (kernelVal (kernelRegs u v g)) = laneW v x := by
-  rw [vx, vxAt, inp_val u v g (show 48 + x < 121 by omega)]
+theorem vx_val {x : Nat} (h : x < 4) : (vx x).eval (kernelVal (kernelRegs u v g)) = laneW v x := by
+  rw [vx, vxAt, inp_val u v g (show 47 + x < 119 by omega)]
   unfold kernelRegs
-  rw [ite_eq_right (show ¬ 48 + x = 0 by omega), ite_eq_right (show ¬ 48 + x = 1 by omega),
-    ite_eq_right (show ¬ 48 + x < 22 by omega), ite_eq_right (show ¬ 48 + x < 42 by omega),
-    ite_eq_right (show ¬ 48 + x = 42 by omega), ite_eq_right (show ¬ 48 + x < 48 by omega),
-    ite_eq_left (show 48 + x < 53 by omega), Nat.add_sub_cancel_left]
+  rw [ite_eq_right (show ¬ 47 + x = 0 by omega), ite_eq_right (show ¬ 47 + x = 1 by omega),
+    ite_eq_right (show ¬ 47 + x < 22 by omega), ite_eq_right (show ¬ 47 + x < 42 by omega),
+    ite_eq_right (show ¬ 47 + x = 42 by omega), ite_eq_right (show ¬ 47 + x < 47 by omega),
+    ite_eq_left (show 47 + x < 51 by omega), Nat.add_sub_cancel_left]
   rfl
 
 theorem rot_val (s : Nat) : (rot s).eval (kernelVal (kernelRegs u v g)) = rotV u v (s % 64) := by
   have hs : s % 64 < 64 := Nat.mod_lt _ (by decide)
-  rw [rot, rotAt, inp_val u v g (show 53 + s % 64 < 121 by omega)]
+  rw [rot, rotAt, inp_val u v g (show 51 + s % 64 < 119 by omega)]
   unfold kernelRegs
-  rw [ite_eq_right (show ¬ 53 + s % 64 = 0 by omega), ite_eq_right (show ¬ 53 + s % 64 = 1 by omega),
-    ite_eq_right (show ¬ 53 + s % 64 < 22 by omega), ite_eq_right (show ¬ 53 + s % 64 < 42 by omega),
-    ite_eq_right (show ¬ 53 + s % 64 = 42 by omega), ite_eq_right (show ¬ 53 + s % 64 < 48 by omega),
-    ite_eq_right (show ¬ 53 + s % 64 < 53 by omega), ite_eq_left (show 53 + s % 64 < 117 by omega),
+  rw [ite_eq_right (show ¬ 51 + s % 64 = 0 by omega), ite_eq_right (show ¬ 51 + s % 64 = 1 by omega),
+    ite_eq_right (show ¬ 51 + s % 64 < 22 by omega), ite_eq_right (show ¬ 51 + s % 64 < 42 by omega),
+    ite_eq_right (show ¬ 51 + s % 64 = 42 by omega), ite_eq_right (show ¬ 51 + s % 64 < 47 by omega),
+    ite_eq_right (show ¬ 51 + s % 64 < 51 by omega), ite_eq_left (show 51 + s % 64 < 115 by omega),
     Nat.add_sub_cancel_left]
   rfl
 
-theorem uy_val {y : Nat} (h : y + 2 < 8) : (uy y).eval (kernelVal (kernelRegs u v g)) = yW u y := by
-  show (if y + 2 < 2 ^ 3 then tab ([14, 20, 21].map (kernelRegs u v g)) (y + 2) else zero) = _
+theorem uy_val {y : Nat} (h : y < 8) : (uy y).eval (kernelVal (kernelRegs u v g)) = yW u y := by
+  show (if y < 2 ^ 3 then tab ([13, 14, 15].map (kernelRegs u v g)) y else zero) = _
   rw [ite_eq_left h]
   rfl
 
-theorem vy_val {y : Nat} (h : y + 2 < 8) : (vy y).eval (kernelVal (kernelRegs u v g)) = yW v y := by
-  show (if y + 2 < 2 ^ 3 then tab ([34, 40, 41].map (kernelRegs u v g)) (y + 2) else zero) = _
+theorem vy_val {y : Nat} (h : y < 8) : (vy y).eval (kernelVal (kernelRegs u v g)) = yW v y := by
+  show (if y < 2 ^ 3 then tab ([33, 34, 35].map (kernelRegs u v g)) y else zero) = _
   rw [ite_eq_left h]
   rfl
 
-theorem lit13_val (b : Bool) :
-    (lit (inp 13) b).eval (kernelVal (kernelRegs u v g)) = portW u b := by
+theorem uPort_val (b : Bool) :
+    (lit uPort b).eval (kernelVal (kernelRegs u v g)) = portW u b := by
   cases b <;> rfl
 
-theorem lit33_val (b : Bool) :
-    (lit (inp 33) b).eval (kernelVal (kernelRegs u v g)) = portW v b := by
+theorem vPort_val (b : Bool) :
+    (lit vPort b).eval (kernelVal (kernelRegs u v g)) = portW v b := by
   cases b <;> rfl
 
 theorem gPow_val (side : Nat) : (gPow side).eval (kernelVal (kernelRegs u v g)) = gPowV g side := by
@@ -766,17 +755,17 @@ theorem gPow_val (side : Nat) : (gPow side).eval (kernelVal (kernelRegs u v g)) 
 theorem byRound_val (l : Lit) : (byRoundF l).eval (kernelVal (kernelRegs u v g)) = byRoundV u l := by
   cases l <;> rfl
 
-theorem gateF_val {q : Place} (hx : q.x < 5) (hy : q.y + 2 < 8) :
+theorem gateF_val {q : Place} (hx : q.x < 4) (hy : q.y < 8) :
     (gateF q).eval (kernelVal (kernelRegs u v g)) = gateV u q := by
-  show mul (mul ((ux q.x).eval _) ((lit (inp 13) (decide (q.port = 1))).eval _)) ((uy q.y).eval _) = _
-  rw [ux_val u v g hx, lit13_val, uy_val u v g hy]
+  show mul (mul ((ux q.x).eval _) ((lit uPort (decide (q.port = 1))).eval _)) ((uy q.y).eval _) = _
+  rw [ux_val u v g hx, uPort_val, uy_val u v g hy]
   rfl
 
-theorem wordF_val {t : Read} (h : t.x < 5 ∧ t.y + 2 < 8 ∧ t.rot < 64) :
+theorem wordF_val {t : Read} (h : t.x < 4 ∧ t.y < 8 ∧ t.rot < 64) :
     (wordF t).eval (kernelVal (kernelRegs u v g)) = wordK u v t := by
-  show mul (mul (mul (mul ((vx t.x).eval _) ((lit (inp 33) (decide (t.port = 1))).eval _))
+  show mul (mul (mul (mul ((vx t.x).eval _) ((lit vPort (decide (t.port = 1))).eval _))
     ((vy t.y).eval _)) ((inp (if t.later then nextAt else sameAt)).eval _)) ((rot t.rot).eval _) = _
-  rw [vx_val u v g h.1, lit33_val, vy_val u v g h.2.1, rot_val, Nat.mod_eq_of_lt h.2.2]
+  rw [vx_val u v g h.1, vPort_val, vy_val u v g h.2.1, rot_val, Nat.mod_eq_of_lt h.2.2]
   unfold wordK
   cases t.later
   · rw [ite_eq_right (by decide), ite_eq_right (by decide), inp_val u v g (by decide)]; rfl
@@ -807,27 +796,27 @@ theorem round_sum {α : Type} (G : R) (W : Nat → R) (l : List α) (P : α → 
 variable (u v : List R)
 
 theorem lit_rounds (p' : Nat) (hp : p' < 2) (l : Lit) :
-    sumTo (fun r => mul (roundW u r) (litVal u (22 + p') r l)) 24 = byRoundV u l := by
+    sumTo (fun r => mul (roundW u (r + 3)) (litVal u (22 + p') r l)) 24 = byRoundV u l := by
   cases l with
   | zero => exact sumTo_eq_zero _ fun r _ => mul_zero _
   | ones =>
-    show _ = total ((List.range 24).map (roundW u))
+    show _ = total ((List.range 24).map fun r => roundW u (r + 3))
     rw [total_range]
     exact sumTo_congr _ fun r _ => LawfulCommRing.mul_one _
   | rc =>
-    show _ = total ((List.range 24).map fun r => mul (roundW u r) (bitsOn (rcAt 22 r) (u.take 6)))
+    show _ = total ((List.range 24).map fun r => mul (roundW u (r + 3)) (bitsOn (rcAt 22 r) (u.take 6)))
     rw [total_range]
     refine sumTo_congr _ fun r _ => ?_
     show mul _ (bitsOn (rcAt (22 + p') r) _) = _
     rw [rcAt_dummy p' r hp]
 
 theorem word_rounds (t : Read) :
-    sumTo (fun r => mul (roundW u r) (wordR u v t r)) 24 = wordK u v t := by
+    sumTo (fun r => mul (roundW u (r + 3)) (wordR u v t r)) 24 = wordK u v t := by
   unfold wordR wordK
   generalize mul (mul (laneW v t.x) (portW v (decide (t.port = 1)))) (yW v t.y) = A
   generalize rotV u v t.rot = Rt
-  rw [sumTo_congr 24 (g := fun r => mul (mul A Rt) (mul (roundW u r)
-      (roundW v (if t.later then next r else r)))) (fun r _ => by ac_rfl), sumTo_mul_left]
+  rw [sumTo_congr 24 (g := fun r => mul (mul A Rt) (mul (roundW u (r + 3))
+      (roundW v (if t.later then r + 4 else r + 3)))) (fun r _ => by ac_rfl), sumTo_mul_left]
   generalize t.later = b
   cases b <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> rw [total_range] <;> ac_rfl
 
@@ -886,7 +875,7 @@ theorem dummyConst_lanes (two : ∀ x : R, add x x = zero)
   rw [add_zero]
   have e : ∀ r, r < 24 → mul (tab (u.drop 6) (lane (22 + p') r j))
       (mle (KC g (rowAt (projections pub) (lane (22 + p') r j))) (u.take 6)) =
-        mul (mul (gateV u g0) (roundW u r))
+        mul (mul (gateV u g0) (roundW u (r + 3)))
           (total (ss.zipIdx.map fun s => mul (gPowV g s.2) (litVal u (22 + p') r s.1.1))) := by
     intro r hr
     rw [rowAt_dummy _ p' r j hp hr hj, gate_dummy u hu (hx r hr), row_const_dummy two u hu g (hx r hr)]
@@ -930,14 +919,14 @@ theorem dummyMatrix_lanes (two : ∀ x : R, add x x = zero)
   rw [add_zero]
   have e : ∀ r, r < 24 → mul (tab (u.drop 6) (lane (22 + p') r j))
       (mle (Kw g (v.take 6) (v.drop 6) (rowAt (projections pub) (lane (22 + p') r j))) (u.take 6)) =
-        mul (mul (gateV u g0) (roundW u r))
+        mul (mul (gateV u g0) (roundW u (r + 3)))
           (total (ss.zipIdx.map fun s => mul (gPowV g s.2) (total (s.1.2.map fun t => wordR u v t r)))) := by
     intro r hr
     rw [rowAt_dummy _ p' r j hp hr hj, gate_dummy u hu (hx r hr),
       row_matrix_dummy two u v hu hv g (hx r hr)]
   rw [sumTo_congr 24 e, round_sum]
   refine congrArg (mul _) (total_map_congr fun s _ => congrArg (mul _) ?_)
-  rw [sumTo_congr 24 (g := fun r => total (s.1.2.map fun t => mul (roundW u r) (wordR u v t r)))
+  rw [sumTo_congr 24 (g := fun r => total (s.1.2.map fun t => mul (roundW u (r + 3)) (wordR u v t r)))
     fun r _ => (total_map_mul_left _ _ _).symm, sumTo_total]
   exact total_map_congr fun t _ => word_rounds u v t
 

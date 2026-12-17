@@ -6,17 +6,17 @@ import Dreggference.Evm.P3ExitKernel
 # The EVM runs ExitP's extra kernel
 
 `P3ExitRegular.extra plan` is the tail of the ExitP round evaluator `privateProfile plan`. It
-copies the 121 kernel inputs into a register bank at `0x4000` (zero, one, the 41 points, the lane
-weights 25 to 29 of `ul` and `vl`, the 64 rotation correlations, and registers 117 to 120 that
-the round evaluator saved), writes the operation stream at `0x8000` (eight 32-bit codes a word:
+copies the 119 kernel inputs into a register bank at `0x4000` (zero, one, the 41 points, the
+offset weights 25 to 28 of `ul` and `vl`, the 64 rotation correlations, and registers 115 to 118
+that the round evaluator saved), writes the operation stream at `0x8000` (eight 32-bit codes a word:
 the product bit, then the byte addresses of the two operand registers), runs it, writing
-operation `k` to register `121 + k`, and returns two words: the round evaluator's constant and
+operation `k` to register `119 + k`, and returns two words: the round evaluator's constant and
 matrix, each XORed with a result register.
 
 `extra_spec` states it for every `plan` that `Fits` (operands below the operation's register,
 products marked by 1, at most 512 registers, result registers among them): from memory where the
-inputs sit as `KIn` says, `extra plan` returns `word (val F off ^^^ rep (den 121 (opsOf plan) inp
-plan.offset)) ++ word (val F t2 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt))`, or halts
+inputs sit as `KIn` says, `extra plan` returns `word (val F off ^^^ rep (den 119 (opsOf plan) inp
+plan.offset)) ++ word (val F t2 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt))`, or halts
 exceptionally. `kernel_fits` discharges `Fits` for `P3ExitTape.kernel` from `kernelTight`, which
 the build evaluates (`#assert_pinned_exit`), and `kernel_spec` composes with
 `P3ExitTape.kernel_at_point`.
@@ -228,12 +228,12 @@ open EvmDsl in
 def extraTerm (plan : P3ExitRegular.Sparse) : EvmStmt := seqList [
   mstore (pushNat 0x4000) (pushNat 0), mstore (pushNat 0x4020) (pushNat 1),
   mcopy (pushNat 0x4040) (pushNat 0x400) (pushNat 1312),
-  mcopy (pushNat 0x4560) (pushNat 0x1320) (pushNat 160),
-  mcopy (pushNat 0x4600) (pushNat 0x1720) (pushNat 160),
-  mcopy (pushNat 0x46a0) (pushNat 0x2200) (pushNat 2048),
+  mcopy (pushNat 0x4560) (pushNat 0x1320) (pushNat 128),
+  mcopy (pushNat 0x45e0) (pushNat 0x1720) (pushNat 128),
+  mcopy (pushNat 0x4660) (pushNat 0x2200) (pushNat 2048),
   seqList ((List.range ((plan.ops.length + 7) / 8)).map fun k =>
     mstore (pushNat (0x8000 + 32 * k)) (pushNat (wordOf plan.ops k))),
-  mstore (pushNat 0xc00) (pushNat 0x8000), mstore (pushNat 0xc20) (pushNat 0x4f20),
+  mstore (pushNat 0xc00) (pushNat 0x8000), mstore (pushNat 0xc20) (pushNat 0x4ee0),
   .whileNz (eLt (eMload (pushNat 0xc00)) (pushNat (0x8000 + 4 * plan.ops.length))) bodyS,
   returnWords [eXor (eMload (pushNat 0xa80)) (eMload (pushNat (0x4000 + 32 * plan.offset))),
     eXor (eMload (pushNat 0xc40)) (eMload (pushNat (0x4000 + 32 * plan.linearAt)))]]
@@ -266,15 +266,15 @@ open Dsig.Piop CommRingOps
 open Dreggference.Evm.P3OrdinaryTape (den opVal Inputs)
 open Dreggference.Evm.P3OrdinaryFront (rep_zero rep_one)
 
-/-- Where `extra` reads the kernel inputs from: the 41 points at `0x400`, the lane weights 25 to
-29 of `ul` (`0x1000`) and `vl` (`0x1400`), the 64 rotation correlations at `corr` (`0x2200`), and
-bank registers 117 to 120, each the packed word of input `n`. -/
+/-- Where `extra` reads the kernel inputs from: the 41 points at `0x400`, the offset weights 25
+to 28 of `ul` (`0x1000`) and `vl` (`0x1400`), the 64 rotation correlations at `corr` (`0x2200`),
+and bank registers 115 to 118, each the packed word of input `n`. -/
 structure KIn (G : Nat → UInt8) (inp : Nat → F) : Prop where
   points : ∀ i, i < 41 → val G (0x400 + 32 * i) = rep (inp (2 + i))
-  lanesU : ∀ i, i < 5 → val G (0x1320 + 32 * i) = rep (inp (43 + i))
-  lanesV : ∀ i, i < 5 → val G (0x1720 + 32 * i) = rep (inp (48 + i))
-  corr : ∀ i, i < 64 → val G (0x2200 + 32 * i) = rep (inp (53 + i))
-  saved : ∀ i, i < 4 → val G (0x4000 + 32 * (117 + i)) = rep (inp (117 + i))
+  lanesU : ∀ i, i < 4 → val G (0x1320 + 32 * i) = rep (inp (43 + i))
+  lanesV : ∀ i, i < 4 → val G (0x1720 + 32 * i) = rep (inp (47 + i))
+  corr : ∀ i, i < 64 → val G (0x2200 + 32 * i) = rep (inp (51 + i))
+  saved : ∀ i, i < 4 → val G (0x4000 + 32 * (115 + i)) = rep (inp (115 + i))
 
 /-- The operations of a plan as a `den` list (opcode 1 a product). -/
 def opsOf (plan : P3ExitRegular.Sparse) : Array (Bool × Nat × Nat) :=
@@ -282,10 +282,10 @@ def opsOf (plan : P3ExitRegular.Sparse) : Array (Bool × Nat × Nat) :=
 
 /-- What the loop needs of a plan; `kernel_fits` gives it for `P3ExitTape.kernel`. -/
 structure Fits (plan : P3ExitRegular.Sparse) : Prop where
-  ops : ∀ k o, plan.ops[k]? = some o → o.1 ≤ 1 ∧ o.2.1 < 121 + k ∧ o.2.2 < 121 + k
-  room : 121 + plan.ops.length ≤ 512
-  offset : plan.offset < 121 + plan.ops.length
-  linear : plan.linearAt < 121 + plan.ops.length
+  ops : ∀ k o, plan.ops[k]? = some o → o.1 ≤ 1 ∧ o.2.1 < 119 + k ∧ o.2.2 < 119 + k
+  room : 119 + plan.ops.length ≤ 512
+  offset : plan.offset < 119 + plan.ops.length
+  linear : plan.linearAt < 119 + plan.ops.length
 
 theorem Fits.bound {plan : P3ExitRegular.Sparse} (h : Fits plan) :
     ∀ o ∈ plan.ops, o.1 ≤ 1 ∧ o.2.1 < 512 ∧ o.2.2 < 512 := by
@@ -378,9 +378,9 @@ theorem put_hoare (hR : HaltOk R) {w : World} {G : Nat → UInt8} (a v : Nat) (h
 def bankMem (M : Nat → UInt8) : Nat → UInt8 :=
   let G1 := upd (upd M 0x4000 (word 0)) 0x4020 (word 1)
   let G2 := upd G1 0x4040 (rd G1 0x400 1312)
-  let G3 := upd G2 0x4560 (rd G2 0x1320 160)
-  let G4 := upd G3 0x4600 (rd G3 0x1720 160)
-  upd G4 0x46a0 (rd G4 0x2200 2048)
+  let G3 := upd G2 0x4560 (rd G2 0x1320 128)
+  let G4 := upd G3 0x45e0 (rd G3 0x1720 128)
+  upd G4 0x4660 (rd G4 0x2200 2048)
 
 theorem prefix_then (hR : HaltOk R) {w : World} {M : Nat → UInt8} {Q : Frame.State → Prop}
     {X : EvmStmt} (hX : EvmHoare fns ctx rank hidden (Line w (bankMem M) []) Q R X) :
@@ -388,9 +388,9 @@ theorem prefix_then (hR : HaltOk R) {w : World} {M : Nat → UInt8} {Q : Frame.S
       (.seq (EvmDsl.mstore (EvmDsl.pushNat 0x4000) (EvmDsl.pushNat 0))
       (.seq (EvmDsl.mstore (EvmDsl.pushNat 0x4020) (EvmDsl.pushNat 1))
       (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x4040) (EvmDsl.pushNat 0x400) (EvmDsl.pushNat 1312))
-      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x4560) (EvmDsl.pushNat 0x1320) (EvmDsl.pushNat 160))
-      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x4600) (EvmDsl.pushNat 0x1720) (EvmDsl.pushNat 160))
-      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x46a0) (EvmDsl.pushNat 0x2200) (EvmDsl.pushNat 2048))
+      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x4560) (EvmDsl.pushNat 0x1320) (EvmDsl.pushNat 128))
+      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x45e0) (EvmDsl.pushNat 0x1720) (EvmDsl.pushNat 128))
+      (.seq (EvmDsl.mcopy (EvmDsl.pushNat 0x4660) (EvmDsl.pushNat 0x2200) (EvmDsl.pushNat 2048))
         X)))))) :=
   hoare_seq (put_hoare hR _ _ (by decide) (by decide)) (hoare_seq (put_hoare hR _ _ (by decide) (by decide))
     (hoare_seq (copy_hoare hR _ _ _ (by decide) (by decide) (by decide))
@@ -403,37 +403,37 @@ theorem bank_low (M : Nat → UInt8) : Low M (bankMem M) := by
   exact ((((l0.upd _ (by decide)).upd _ (by decide)).upd _ (by decide)).upd _ (by decide)).upd _
     (by decide) |>.upd _ (by decide)
 
-/-- The bank holds the 121 inputs. -/
+/-- The bank holds the 119 inputs. -/
 theorem bank_regs {M : Nat → UInt8} {inp : Nat → F} (hk : KIn M inp) (hi : Inputs inp) :
-    ∀ r, r < 121 → val (bankMem M) (0x4000 + 32 * r) = rep (inp r) := by
+    ∀ r, r < 119 → val (bankMem M) (0x4000 + 32 * r) = rep (inp r) := by
   intro r hr
   have l0 : Low M M := fun _ _ => rfl
   let G0 := upd M 0x4000 (word 0)
   let G1 := upd G0 0x4020 (word 1)
   let G2 := upd G1 0x4040 (rd G1 0x400 1312)
-  let G3 := upd G2 0x4560 (rd G2 0x1320 160)
-  let G4 := upd G3 0x4600 (rd G3 0x1720 160)
+  let G3 := upd G2 0x4560 (rd G2 0x1320 128)
+  let G4 := upd G3 0x45e0 (rd G3 0x1720 128)
   have L1 : Low M G1 := (l0.upd _ (by decide)).upd _ (by decide)
   have L2 : Low M G2 := L1.upd _ (by decide)
   have L3 : Low M G3 := L2.upd _ (by decide)
   have L4 : Low M G4 := L3.upd _ (by decide)
-  show val (upd G4 0x46a0 (rd G4 0x2200 2048)) _ = _
-  by_cases h53 : 53 ≤ r
-  · by_cases h117 : 117 ≤ r
+  show val (upd G4 0x4660 (rd G4 0x2200 2048)) _ = _
+  by_cases h51 : 51 ≤ r
+  · by_cases h115 : 115 ≤ r
     · rw [val_upd_far _ _ (by rw [rd_length]; omega), val_upd_far _ _ (by rw [rd_length]; omega),
         val_upd_far _ _ (by rw [rd_length]; omega), val_upd_far _ _ (by rw [rd_length]; omega),
         val_upd_far _ _ (by rw [word_length]; omega), val_upd_far _ _ (by rw [word_length]; omega)]
-      have := hk.saved (r - 117) (by omega)
-      rwa [show 117 + (r - 117) = r by omega] at this
-    · rw [show 0x4000 + 32 * r = 0x46a0 + 32 * (r - 53) by omega, val_copy _ 0x46a0 0x2200 2048 (r - 53) (by omega),
-        L4.val (by omega), hk.corr _ (by omega), show 53 + (r - 53) = r by omega]
+      have := hk.saved (r - 115) (by omega)
+      rwa [show 115 + (r - 115) = r by omega] at this
+    · rw [show 0x4000 + 32 * r = 0x4660 + 32 * (r - 51) by omega, val_copy _ 0x4660 0x2200 2048 (r - 51) (by omega),
+        L4.val (by omega), hk.corr _ (by omega), show 51 + (r - 51) = r by omega]
   · rw [val_upd_far _ _ (by rw [rd_length]; omega)]
-    by_cases h48 : 48 ≤ r
-    · rw [show 0x4000 + 32 * r = 0x4600 + 32 * (r - 48) by omega, val_copy _ 0x4600 0x1720 160 (r - 48) (by omega),
-        L3.val (by omega), hk.lanesV _ (by omega), show 48 + (r - 48) = r by omega]
+    by_cases h47 : 47 ≤ r
+    · rw [show 0x4000 + 32 * r = 0x45e0 + 32 * (r - 47) by omega, val_copy _ 0x45e0 0x1720 128 (r - 47) (by omega),
+        L3.val (by omega), hk.lanesV _ (by omega), show 47 + (r - 47) = r by omega]
     · rw [val_upd_far _ _ (by rw [rd_length]; omega)]
       by_cases h43 : 43 ≤ r
-      · rw [show 0x4000 + 32 * r = 0x4560 + 32 * (r - 43) by omega, val_copy _ 0x4560 0x1320 160 (r - 43) (by omega),
+      · rw [show 0x4000 + 32 * r = 0x4560 + 32 * (r - 43) by omega, val_copy _ 0x4560 0x1320 128 (r - 43) (by omega),
           L2.val (by omega), hk.lanesU _ (by omega), show 43 + (r - 43) = r by omega]
       · rw [val_upd_far _ _ (by rw [rd_length]; omega)]
         by_cases h2 : 2 ≤ r
@@ -488,13 +488,13 @@ theorem more_run (cd : Bytes) (G : Nat → UInt8) (N : Nat) :
 variable (plan : P3ExitRegular.Sparse) (inp : Nat → F) (O T2 : Nat)
 
 /-- After `j` operations: the position and destination slots, the stream, the registers below
-`121 + j` holding their `den` values, and the two words the return reads besides. -/
+`119 + j` holding their `den` values, and the two words the return reads besides. -/
 structure Inv (G : Nat → UInt8) (j : Nat) : Prop where
   le : j ≤ plan.ops.length
   pos : val G 0xc00 = 0x8000 + 4 * j
-  dst : val G 0xc20 = 0x4000 + 32 * (121 + j)
+  dst : val G 0xc20 = 0x4000 + 32 * (119 + j)
   stream : ∀ k, k < (plan.ops.length + 7) / 8 → val G (0x8000 + 32 * k) = wordOf plan.ops k
-  regs : ∀ r, r < 121 + j → val G (0x4000 + 32 * r) = rep (den 121 (opsOf plan) inp r)
+  regs : ∀ r, r < 119 + j → val G (0x4000 + 32 * r) = rep (den 119 (opsOf plan) inp r)
   off : val G 0xa80 = O
   t2 : val G 0xc40 = T2
 
@@ -504,23 +504,23 @@ theorem opsOf_get {k : Nat} {o : Nat × Nat × Nat} (h : plan.ops[k]? = some o) 
 
 /-- The register an operation writes, and every byte from 96 on outside it, kept. -/
 structure Wrote (G G' : Nat → UInt8) (j : Nat) : Prop where
-  val : val G' (0x4000 + 32 * (121 + j)) = rep (den 121 (opsOf plan) inp (121 + j))
-  rest : ∀ k, 96 ≤ k → (k < 0x4000 + 32 * (121 + j) ∨ 0x4000 + 32 * (121 + j) + 32 ≤ k) → G' k = G k
+  val : val G' (0x4000 + 32 * (119 + j)) = rep (den 119 (opsOf plan) inp (119 + j))
+  rest : ∀ k, 96 ≤ k → (k < 0x4000 + 32 * (119 + j) ∨ 0x4000 + 32 * (119 + j) + 32 ≤ k) → G' k = G k
 
 theorem Inv.next {G G' : Nat → UInt8} {j : Nat} (hf : Fits plan) (h : Inv plan inp O T2 G j)
     (hj : j < plan.ops.length) (hw : Wrote plan inp G G' j) :
     Inv plan inp O T2 (upd (upd G' 0xc00 (word ((val G' 0xc00 + 4) % 2 ^ 256))) 0xc20
         (word ((val (upd G' 0xc00 (word ((val G' 0xc00 + 4) % 2 ^ 256))) 0xc20 + 32) % 2 ^ 256))) (j + 1) := by
   have room := hf.room
-  have keep (a : Nat) (ha : 96 ≤ a) (hb : a + 32 ≤ 0x4000 + 32 * (121 + j) ∨ 0x4000 + 32 * (121 + j) + 32 ≤ a) :
+  have keep (a : Nat) (ha : 96 ≤ a) (hb : a + 32 ≤ 0x4000 + 32 * (119 + j) ∨ 0x4000 + 32 * (119 + j) + 32 ≤ a) :
       val G' a = val G a := val_congr fun k h1 h2 => hw.rest k (by omega) (by omega)
   have p0 : val G' 0xc00 = 0x8000 + 4 * j := by rw [keep _ (by omega) (by omega), h.pos]
-  have d0 : val (upd G' 0xc00 (word ((val G' 0xc00 + 4) % 2 ^ 256))) 0xc20 = 0x4000 + 32 * (121 + j) := by
+  have d0 : val (upd G' 0xc00 (word ((val G' 0xc00 + 4) % 2 ^ 256))) 0xc20 = 0x4000 + 32 * (119 + j) := by
     rw [val_upd_apart _ _ (word_length _) (by omega), keep _ (by omega) (by omega), h.dst]
   rw [d0, p0]
   have far (H : Nat → UInt8) (b : Nat) (hb : b + 32 ≤ 0xc00 ∨ 0xc40 ≤ b) :
       val (upd (upd H 0xc00 (word ((0x8000 + 4 * j + 4) % 2 ^ 256))) 0xc20
-        (word ((0x4000 + 32 * (121 + j) + 32) % 2 ^ 256))) b = val H b := by
+        (word ((0x4000 + 32 * (119 + j) + 32) % 2 ^ 256))) b = val H b := by
     rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega)]
   refine ⟨by omega, ?_, ?_, fun k hk => ?_, fun r hr => ?_, ?_, ?_⟩
   · rw [val_upd_apart _ _ (word_length _) (by omega), val_word _ _ (Nat.mod_lt _ (Nat.two_pow_pos _)),
@@ -529,7 +529,7 @@ theorem Inv.next {G G' : Nat → UInt8} {j : Nat} (hf : Fits plan) (h : Inv plan
   · have : k < 64 := by omega
     rw [far _ _ (by omega), keep _ (by omega) (by omega), h.stream k hk]
   · rw [far _ _ (by omega)]
-    by_cases e : r = 121 + j
+    by_cases e : r = 119 + j
     · subst e; exact hw.val
     · rw [keep _ (by omega) (by omega), h.regs r (by omega)]
   · rw [far _ _ (by omega), keep _ (by omega) (by omega), h.off]
@@ -575,15 +575,15 @@ theorem body_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank
   obtain ⟨hop, hl, hr⟩ := hor
   have room := hf.room
   obtain ⟨d1, d2, d3⟩ := decode_at plan inp O T2 hf h hj ho
-  have hX : val G ((pairV G >>> 240) &&& 32767) = rep (den 121 (opsOf plan) inp l) := by
+  have hX : val G ((pairV G >>> 240) &&& 32767) = rep (den 119 (opsOf plan) inp l) := by
     rw [d2, h.regs l hl]
-  have hY : val G ((pairV G >>> 224) &&& 65535) = rep (den 121 (opsOf plan) inp r) := by
+  have hY : val G ((pairV G >>> 224) &&& 65535) = rep (den 119 (opsOf plan) inp r) := by
     rw [d3, h.regs r hr]
-  have hden : den 121 (opsOf plan) inp (121 + j) =
-      opVal (op == 1) (den 121 (opsOf plan) inp l) (den 121 (opsOf plan) inp r) :=
-    den_at (opsOf plan) inp (by omega) (by rw [show 121 + j - 121 = j by omega]; exact opsOf_get plan ho)
+  have hden : den 119 (opsOf plan) inp (119 + j) =
+      opVal (op == 1) (den 119 (opsOf plan) inp l) (den 119 (opsOf plan) inp r) :=
+    den_at (opsOf plan) inp (by omega) (by rw [show 119 + j - 119 = j by omega]; exact opsOf_get plan ho)
       (by omega) (by omega)
-  have hreg : 0x4000 + 32 * (121 + j) + 32 ≤ 0x8000 := by omega
+  have hreg : 0x4000 + 32 * (119 + j) + 32 ≤ 0x8000 := by omega
   have sQ : Stable (fun s => ∃ G', Line w G' [] s ∧ Wrote plan inp G G' j) :=
     fun s t ⟨G', hs, hw⟩ k e => ⟨G', line_stable w G' [] s t hs k e, hw⟩
   refine hoare_seq (M := fun s => ∃ G', Line w G' [] s ∧ Wrote plan inp G G' j) ?_ ?_
@@ -596,14 +596,14 @@ theorem body_step (hR : HaltOk R) (hfn : fns[0]? = some P3Wide.productFn) (hrank
       show EvmHoare _ _ _ _ _ _ _ (.seq (P3Wide.times xS yS)
         (.seq (EvmDsl.eMload (EvmDsl.pushNat 0xc20)) (.prim (.coreOp 0x52))))
       have ha := prun_sound (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR xS
-        (σ := (G, [rep (den 121 (opsOf plan) inp l)])) (by rw [x_run, hX])
+        (σ := (G, [rep (den 119 (opsOf plan) inp l)])) (by rw [x_run, hX])
       have hb := prun_sound (fns := fns) (ctx := ctx) (rank := rank) (hidden := hidden) (w := w) hR yS
-        (σ := (G, [rep (den 121 (opsOf plan) inp r), rep (den 121 (opsOf plan) inp l)])) (by rw [y_run, hY])
+        (σ := (G, [rep (den 119 (opsOf plan) inp r), rep (den 119 (opsOf plan) inp l)])) (by rw [y_run, hY])
       refine hoare_seq (times_rep hR hfn hrank ha hb) ?_
       refine hoare_weaken (fun _ h => h) (fun t ht => ⟨_, ht, ?_⟩) (fun _ h => h)
         (prun_sound hR _ (store_run ctx.calldata _ _))
-      have v20 : val (scratch G (rep (den 121 (opsOf plan) inp l)) (rep (den 121 (opsOf plan) inp r))) 0xc20 =
-          0x4000 + 32 * (121 + j) := by
+      have v20 : val (scratch G (rep (den 119 (opsOf plan) inp l)) (rep (den 119 (opsOf plan) inp r))) 0xc20 =
+          0x4000 + 32 * (119 + j) := by
         rw [val_congr fun k h1 _ => scratch_frame _ _ _ _ (by omega), h.dst]
       rw [v20]
       refine ⟨?_, fun k hk hk' => ?_⟩
@@ -678,14 +678,14 @@ variable {w : World}
 
 theorem ret_spec (hf : Fits plan) {G : Nat → UInt8} (h : Inv plan inp O T2 G plan.ops.length) :
     EvmHoare fns ctx rank 0 (Line w G []) (fun _ => False)
-      (Returns (word (O ^^^ rep (den 121 (opsOf plan) inp plan.offset)) ++
-        word (T2 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt))))
+      (Returns (word (O ^^^ rep (den 119 (opsOf plan) inp plan.offset)) ++
+        word (T2 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt))))
       (EvmDsl.returnWords [
         EvmDsl.eXor (EvmDsl.eMload (EvmDsl.pushNat 0xa80)) (EvmDsl.eMload (EvmDsl.pushNat (0x4000 + 32 * plan.offset))),
         EvmDsl.eXor (EvmDsl.eMload (EvmDsl.pushNat 0xc40))
           (EvmDsl.eMload (EvmDsl.pushNat (0x4000 + 32 * plan.linearAt)))]) := by
-  have hR := returns_haltOk (word (O ^^^ rep (den 121 (opsOf plan) inp plan.offset)) ++
-        word (T2 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt)))
+  have hR := returns_haltOk (word (O ^^^ rep (den 119 (opsOf plan) inp plan.offset)) ++
+        word (T2 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt)))
   have room := hf.room
   have ho := hf.offset
   have hl := hf.linear
@@ -699,12 +699,12 @@ theorem ret_spec (hf : Fits plan) {G : Nat → UInt8} (h : Inv plan inp O T2 G p
   have m2 : (0x4000 + 32 * plan.linearAt) % 2 ^ 256 = 0x4000 + 32 * plan.linearAt := Nat.mod_eq_of_lt (by omega)
   have e1 := ret_store_run ctx.calldata G 3072 0xa80 (0x4000 + 32 * plan.offset)
   rw [m1, h.off, h.regs _ hf.offset] at e1
-  let G1 := upd G (3072 % 2 ^ 256) (word (O ^^^ rep (den 121 (opsOf plan) inp plan.offset)))
+  let G1 := upd G (3072 % 2 ^ 256) (word (O ^^^ rep (den 119 (opsOf plan) inp plan.offset)))
   have e2 := ret_store_run ctx.calldata G1 3104 0xc40 (0x4000 + 32 * plan.linearAt)
   have v1 : val G1 (0xc40 % 2 ^ 256) = T2 := by
     show val (upd G _ _) _ = _
     rw [val_upd_apart _ _ (word_length _) (by decide), h.t2]
-  have v2 : val G1 ((0x4000 + 32 * plan.linearAt) % 2 ^ 256) = rep (den 121 (opsOf plan) inp plan.linearAt) := by
+  have v2 : val G1 ((0x4000 + 32 * plan.linearAt) % 2 ^ 256) = rep (den 119 (opsOf plan) inp plan.linearAt) := by
     show val (upd G _ _) _ = _
     rw [m2, val_upd_apart _ _ (word_length _) (by omega), h.regs _ hf.linear]
   rw [v1, v2] at e2
@@ -724,13 +724,13 @@ of the operation list `opsOf plan` over `inp`; or it halts exceptionally. -/
 theorem extra_spec {ctx : CallContext} (plan : P3ExitRegular.Sparse) (hf : Fits plan) {inp : Nat → F}
     (hi : Inputs inp) {w : World} {M : Nat → UInt8} (hk : KIn M inp) :
     EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (Line w M []) (fun _ => False)
-      (Returns (word (val M 0xa80 ^^^ rep (den 121 (opsOf plan) inp plan.offset)) ++
-        word (val M 0xc40 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt))))
+      (Returns (word (val M 0xa80 ^^^ rep (den 119 (opsOf plan) inp plan.offset)) ++
+        word (val M 0xc40 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt))))
       (P3ExitRegular.extra plan) := by
-  have hR := returns_haltOk (word (val M 0xa80 ^^^ rep (den 121 (opsOf plan) inp plan.offset)) ++
-        word (val M 0xc40 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt)))
-  have hE := returns_error (word (val M 0xa80 ^^^ rep (den 121 (opsOf plan) inp plan.offset)) ++
-        word (val M 0xc40 ^^^ rep (den 121 (opsOf plan) inp plan.linearAt)))
+  have hR := returns_haltOk (word (val M 0xa80 ^^^ rep (den 119 (opsOf plan) inp plan.offset)) ++
+        word (val M 0xc40 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt)))
+  have hE := returns_error (word (val M 0xa80 ^^^ rep (den 119 (opsOf plan) inp plan.offset)) ++
+        word (val M 0xc40 ^^^ rep (den 119 (opsOf plan) inp plan.linearAt)))
   have room := hf.room
   have hb := hf.bound
   have nb : (plan.ops.length + 7) / 8 ≤ 64 := by omega
@@ -740,8 +740,8 @@ theorem extra_spec {ctx : CallContext} (plan : P3ExitRegular.Sparse) (hf : Fits 
   have sLow : ∀ k, k < 0x8000 → S k = bankMem M k := stream_low _ _ _ nb
   refine hoare_seq (prun_sound hR _ (stream_run ctx.calldata (wordOf plan.ops) _ (bankMem M) [])) ?_
   refine hoare_seq (put_hoare hR 0xc00 0x8000 (by decide) (by decide))
-    (hoare_seq (put_hoare hR 0xc20 0x4f20 (by decide) (by decide)) ?_)
-  let G0 := upd (upd S 0xc00 (word 0x8000)) 0xc20 (word 0x4f20)
+    (hoare_seq (put_hoare hR 0xc20 0x4ee0 (by decide) (by decide)) ?_)
+  let G0 := upd (upd S 0xc00 (word 0x8000)) 0xc20 (word 0x4ee0)
   have far (b : Nat) (hb : b + 32 ≤ 0xc00 ∨ 0xc40 ≤ b) : val G0 b = val S b := by
     show val (upd (upd S _ _) _ _) _ = _
     rw [val_upd_apart _ _ (word_length _) (by omega), val_upd_apart _ _ (word_length _) (by omega)]
@@ -803,11 +803,11 @@ theorem kernel_dag : ∃ c m dag, kernelCompile.run {} = ((c, m), dag) ∧ Wf ke
 /-- `kernelTight`, which the build evaluates (`#assert_pinned_exit`), gives `Fits kernel`. -/
 theorem kernel_fits (ht : kernelTight = true) : Fits kernel := by
   obtain ⟨c, m, dag, hK, w, hc, hm⟩ := kernel_dag
-  have room : 121 + kernel.ops.length ≤ 512 := by
+  have room : 119 + kernel.ops.length ≤ 512 := by
     unfold kernelTight at ht
     rw [Bool.and_eq_true] at ht
     have h := of_decide_eq_true ht.2
-    rw [show kernelInputs = 121 from rfl] at h
+    rw [show kernelInputs = 119 from rfl] at h
     exact h
   have hlen : kernel.ops.length = dag.ops.size := by
     unfold kernel; rw [hK]; simp
@@ -822,14 +822,14 @@ theorem kernel_fits (ht : kernelTight = true) : Fits kernel := by
     refine ⟨?_, this.1, this.2⟩
     show (if b then 1 else 0) ≤ 1
     split <;> omega
-  · unfold kernel; rw [hK]; simp only; rw [show kernelInputs = 121 from rfl] at hc; rw [← hlen] at hc
+  · unfold kernel; rw [hK]; simp only; rw [show kernelInputs = 119 from rfl] at hc; rw [← hlen] at hc
     unfold kernel at hc; rw [hK] at hc; exact hc
-  · unfold kernel; rw [hK]; simp only; rw [show kernelInputs = 121 from rfl] at hm; rw [← hlen] at hm
+  · unfold kernel; rw [hK]; simp only; rw [show kernelInputs = 119 from rfl] at hm; rw [← hlen] at hm
     unfold kernel at hm; rw [hK] at hm; exact hm
 
 theorem opsOf_kernel : opsOf kernel = kernelOps := by unfold opsOf kernelOps; rfl
 
-/-- **The extra kernel of the deployed ExitP round evaluator**: from memory holding the 121 inputs
+/-- **The extra kernel of the deployed ExitP round evaluator**: from memory holding the 119 inputs
 `kernelRegs u v g` where `extra` reads them (`KIn`), `P3ExitRegular.extra kernel` returns the
 round evaluator's two words at `0xa80` and `0xc40`, each XORed with the packed value of a kernel
 form over the inputs and the equality tables of `kernelPoints` (`kernelNaive`, which
@@ -845,7 +845,7 @@ theorem kernel_spec (ht : kernelTight = true) {ctx : CallContext} (u v : List F)
   have two : ∀ x : F, add x x = zero := fun x =>
     P3WideField.rep_inj (by rw [rep_add, Nat.xor_self, rep_zero])
   have h := extra_spec kernel (kernel_fits ht) (kernelRegs_lawful u v g) hk (ctx := ctx) (w := w)
-  rw [opsOf_kernel, show (121 : Nat) = kernelInputs from rfl, (kernel_at_point two u v g).1,
+  rw [opsOf_kernel, show (119 : Nat) = kernelInputs from rfl, (kernel_at_point two u v g).1,
     (kernel_at_point two u v g).2] at h
   exact h
 

@@ -43,19 +43,19 @@ private def sparse (obj : Json) : Except String P3ExitRegular.Sparse := do
   let mut ops : Array (Nat × Nat × Nat) := #[]
   for row in ← (← obj.getObjVal? "ops").getArr? do
     let [op, l, r] ← ints row | throw "malformed sparse gate"
-    let n := 121 + ops.size
+    let n := 119 + ops.size
     if op > 1 || l ≥ n || r ≥ n || n ≥ 512 then throw "invalid sparse register"
     ops := ops.push (op, l, r)
   let off ← (← obj.getObjVal? "offset").getNat?
   let lin ← (← obj.getObjVal? "linear").getNat?
-  if max off lin ≥ 121 + ops.size then throw "invalid sparse result"
+  if max off lin ≥ 119 + ops.size then throw "invalid sparse result"
   return ⟨ops.toList, off, lin⟩
 
 private def wiring (data : ByteArray) :
     Except String (EvmProg × P3NativeOrdinary.Plan × P3ExitRegular.Sparse) := do
-  if data.size != 220879 ||
+  if data.size != 221715 ||
       (keccak256Word data.data.toList).toNat !=
-        0x024a14fea9d616301cae649f48408ac9f5a5c2163efa0a048c5c49dc2b614810 then
+        0xdae2361d49eae6076c51c3e6efcb99174f77fd8e4ccededd0e640197ab764795 then
     throw "unexpected ExitP wiring graph"
   let some txt := String.fromUTF8? data | throw "malformed graph"
   let plan ← Lean.Json.parse txt

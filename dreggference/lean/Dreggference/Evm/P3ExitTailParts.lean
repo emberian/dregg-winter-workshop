@@ -36,6 +36,7 @@ def wA (k : Nat) : Nat := 0x3400 + 32 * k
 def rA (k : Nat) : Nat := 0x2c00 + 32 * k
 def bA (k : Nat) : Nat := 0x1800 + 32 * k
 def lA (j : Nat) : Nat := 0x1000 + 32 * j
+def dA (k : Nat) : Nat := 0x3840 + 32 * k
 
 /-- Round `k`'s constant bits, over the bit weights. -/
 def bitsPx (k : Nat) : Px := Px.sum ((List.range 7).map fun i => if (rcF k).getLsbD (2 ^ i - 1) then .v (bA i) else .z)
@@ -56,16 +57,16 @@ theorem partB_nf : ∀ k : Fin 7, (toPx (lsub (.seq ((ctl.drop 1).take 4)) .ld (
 theorem partW : ∀ k : Fin 24, (toPx (lsub (.seq ((ctl.drop 5).take 1)) .ld (wA k))).nf = (wPx k).nf := by
   decide +kernel
 theorem writesW : ∀ b ∈ (Ln.seq ((ctl.drop 5).take 1)).writes,
-    (0x3400 ≤ b ∧ b < 0x3700) ∨ (0xc00 ≤ b ∧ b < 0xce0) ∨ b = 0x4ee0 ∨ b = 0x4f00 := by decide
+    (0x3400 ≤ b ∧ b < 0x3700) ∨ (0xc00 ≤ b ∧ b < 0xce0) ∨ b = 0x4ea0 ∨ b = 0x4ec0 := by decide
 theorem partC_off : (toPx (lsub (.seq (ctl.drop 6)) .ld 0xa80)).nf = offPx.nf := by decide +kernel
-theorem partC_119 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 119))).nf =
-    (Px.sum ((List.range 24).map fun k => .v (rA k))).nf := by decide +kernel
-theorem partC_120 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 120))).nf =
-    (Px.sum ((List.range 24).map fun k => .m (.v (rA k)) (bitsPx k))).nf := by decide +kernel
+theorem partC_117 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 117))).nf =
+    (Px.sum ((List.range 24).map fun k => .v (dA k))).nf := by decide +kernel
+theorem partC_118 : (toPx (lsub (.seq (ctl.drop 5)) .ld (0x4000 + 32 * 118))).nf =
+    (Px.sum ((List.range 24).map fun k => .m (.v (dA k)) (bitsPx k))).nf := by decide +kernel
 
 theorem writesA : ∀ b ∈ (Ln.seq (ctl.take 1)).writes, b = 0xa80 := by decide
 theorem writesB : ∀ b ∈ (Ln.seq ((ctl.drop 1).take 4)).writes, (0x1800 ≤ b ∧ b < 0x18e0) ∨ b = 0xc00 := by decide
 
-#assert_std_axioms partA_nf partB_nf partW partC_off partC_119 partC_120
+#assert_std_axioms partA_nf partB_nf partW partC_off partC_117 partC_118
 
 end Dreggference.Evm.P3ExitTailRun

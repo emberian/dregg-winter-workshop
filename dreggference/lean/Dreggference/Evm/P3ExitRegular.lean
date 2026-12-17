@@ -8,7 +8,7 @@ are at 480+p and 508+p. All states use a stride of 32 words.
 
 Input [[u;20], [v;20], gamma, request] uses LE192 field words.
 The last bytes are unused here. ExitP activates the fourth auxiliary port,
-uses two short-call halves and adds two permutations in the spare lanes.
+uses two short-call halves and adds two permutations in the spare words.
 Returns the packed affine offset and weight over the hash gates.
 
 `privateProfile` is the deployed contract (`ExitP.linkAt`, `exit_regular`). The blocks
@@ -54,6 +54,7 @@ private def roundV := 0x3000
 private def weights := 0x3400
 private def ports := 0x3800
 private def activeU := 0x3820
+private def dummyU := 0x3840
 private def table := 0x4000
 
 -- The points, the equality weights (eqs_spec), the shift correlations and the lanes' stencil:
@@ -88,17 +89,26 @@ private def bank := 0x4000
 private def saveReg (i : Nat) := put (cell bank i)
 private def reg (i : Nat) := get bank i
 
--- After the loop: the terminal successor, the sparse permutations' extra
--- successor, then both sums weighted by the ports.
+-- The dummy ports' states are rows 3 to 27 of the path ports' round
+-- coordinates. Their two sums differ from the path block's in rows 0 to 2
+-- and 24 to 26; their round weights are kept for the constant tail.
+def dummyRows : List Nat := [0, 1, 2, 24, 25, 26]
+
+def dummyClose : Ln := .seq ([
+  saveReg 115 (plus (t 3) (total (dummyRows.map fun r => mul (get roundU r) (get roundV r)))),
+  saveReg 116 (plus (t 4) (total (dummyRows.map fun r => mul (get roundU r) (get roundV (r+1)))))] ++
+  (List.range 24).map fun k => put (cell dummyU k) (get roundU (k+3)))
+
+-- After the loop: the dummy ports' sums, the terminal successor, the
+-- auxiliary ports' extra successor, then both sums weighted by the ports.
 def blockClose (wide : Bool) : Ln :=
   let terminal := if wide then 30 else 31
   .seq [
+    if wide then dummyClose else .seq [],
     set 4 (plus (t 4) (mul (get roundU 23) (plus (get roundV 24) (get roundV terminal)))),
     -- In the four-port block only bits 11 and 12 select the port.
-    -- For ports 2 and 3, round 11 leads to terminal row 30. Keep
-    -- the full-round successors for the two sparse permutations.
+    -- For ports 2 and 3, round 11 leads to terminal row 30.
     if !wide then .seq [
-      saveReg 117 (t 3), saveReg 118 (t 4),
       set 5 (mul (ld activeU) (get u 12)),
       set 6 (mul (mul (get v 18) (get v 19)) (get v 12)),
       set 5 (mul (mul (t 5) (t 6)) (flip (plus (get u 11) (get v 11)))),
@@ -132,7 +142,7 @@ def iota (p : Nat) : Ln :=
     set 6 (plus (t 6) (mul (get bitW i) (total rows))))
 
 -- After both blocks: the lanes against the round weights, the bit weights,
--- the sparse permutations' share and the round constants.
+-- the dummy ports' round sums and the round constants.
 def constantTail : Ln :=
   let x := get u
   let w := get weights
@@ -145,8 +155,8 @@ def constantTail : Ln :=
     .seq ([5,4,3,2,1,0].flatMap fun i =>
       [set 0 (mul (t 0) (flip (x i))), put (cell bitW i) (mul (get bitW i) (t 0))]),
     .seq [
-      saveReg 119 (total ((List.range 24).map (get roundU))),
-      iota roundU, saveReg 120 (t 6),
+      saveReg 117 (total ((List.range 24).map (get dummyU))),
+      iota dummyU, saveReg 118 (t 6),
       -- In the first twelve rows ports 2 and 3 use Keccak-p[1600,12].
       -- Shift their share of each gate weight to the final 12 constants.
       set 4 (mul (ld activeU) (get u 12)),
@@ -170,8 +180,9 @@ def evaluatePoint := seqList [
   constantPart, shifts, lanes.stmt, close.stmt]
 
 -- Static program generated from the two additional 24-round dummy
--- permutations. Inputs 117 through 120 were saved before correcting
--- the short calls. Reuse the field decoder's table after the last read.
+-- permutations. Inputs 115 through 118 are the dummy rounds' sums the
+-- blocks and the constant tail saved. Reuse the field decoder's table
+-- after the last read.
 structure Sparse where
   ops : List (Nat × Nat × Nat)
   offset : Nat
@@ -196,9 +207,9 @@ def extra (plan : Sparse) :=
     mstore (c (cell stream k)) (c word)
   seqList [
     (saveReg 0 .zero).stmt, (saveReg 1 .one).stmt,
-    copy 2 u 41, copy 43 (cell ul 25) 5, copy 48 (cell vl 25) 5,
-    copy 53 corr 64, seqList words,
-    mstore (c (tmp 0)) (c stream), mstore (c (tmp 1)) (c (cell bank 121)),
+    copy 2 u 41, copy 43 (cell ul 25) 4, copy 47 (cell vl 25) 4,
+    copy 51 corr 64, seqList words,
+    mstore (c (tmp 0)) (c stream), mstore (c (tmp 1)) (c (cell bank 119)),
     whileDo (eLt (tE 0) (c (stream+4*plan.ops.length))) (seqList [
       ifThenElse (eShr pair (c 255))
         (mstore (tE 1) (P3Wide.times x y))

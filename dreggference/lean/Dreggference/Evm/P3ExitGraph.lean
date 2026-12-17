@@ -120,9 +120,21 @@ def state (p r : Nat) : Nat :=
   else if r = roundsOf p then [508, 509, 506, 507, 510, 511].getD (p - 16) 0
   else 384 + 4 * (r + (if 20 ≤ p then 12 else 0)) + (if p < 18 then p - 16 else 2 + p % 2)
 
-/-- Ports 22 and 23 use words 25 to 29 of cells the other ports occupy. -/
+/-- The offset and the group of lane `j = x + 5 y` of a dummy state: lanes
+with `x < 4` at offset `x` of group `y`, the five lanes with `x = 4` at
+offset `y % 4` of groups 5 and 6. -/
+def laneOff (j : Nat) : Nat := if j % 5 < 4 then j % 5 else j / 5 % 4
+def laneGroup (j : Nat) : Nat := if j % 5 < 4 then j / 5 else 5 + j / 20
+
+/-- Ports 22 and 23 use words 25 to 28 of cells 48 to 447, which the path
+ports and ports 16 to 21 occupy, four lanes a cell: lane `j` of state `r` of
+dummy port `p` is word `25 + laneOff j` of cell
+`16 (r + 3) + 8 p + laneGroup j`. Its word bits are the offset (0 to 4), the
+group (5 to 7), the port (8) and the row `r + 3` (9 to 13), the path ports'
+round field, so the output state is row 27. Words 29 to 31 of every cell
+stay free. -/
 def sparse (p r j : Nat) : Nat :=
-  32 * (128 * (1 + j / 5 / 2) + 4 * (if r = 24 then 31 else r) + 2 * (j / 5 % 2) + p) + 25 + j % 5
+  32 * (16 * (r + 3) + 8 * p + laneGroup j) + 25 + laneOff j
 
 def lane (p r j : Nat) : Nat := if p < 22 then 32 * state p r + j else sparse (p - 22) r j
 
@@ -165,11 +177,12 @@ def frame (pfx : List UInt8) (lits : List (BitVec 64)) (vars : List (List Nat)) 
 
 def words (at' n : Nat) : List (List Nat) := (List.range n).map fun i => [at' + i]
 
-/-- Private key, guardian root, salt and dummy salt. -/
-def keyAt := 16160
-def guardAt := 16164
-def saltAt := 16168
-def dummySaltAt := 16171
+/-- Private key, guardian root, salt and dummy salt: cell 504 after the last
+mask field (words 16128 to 16130), so no gate reads cell 505. -/
+def keyAt := 16132
+def guardAt := 16136
+def saltAt := 16140
+def dummySaltAt := 16143
 
 /-- Lanes `0 ..< 4` of the last state of port `p`: its digest. -/
 def digest (p : Nat) : List (List Nat) := (List.range 4).map fun i => [lane p (roundsOf p) i]
@@ -220,7 +233,7 @@ def secondBlock (p : Nat) (f : Nat → SlabLin) (j : Nat) : SlabLin :=
 /-- Path level `l`: words 25 to 28 of the cells of states `l`, `16 + l` and
 `32 + l` hold its two position bits with their products (`n < 4`) and its
 eight selection products. Words 29 to 31 of those cells stay free, so every
-64-word block keeps three free words (see the layout section above). -/
+32-word cell keeps three free words (see the layout section above). -/
 def cellAt (l n : Nat) : Nat := 32 * (16 * (n / 4) + l) + 25 + n % 4
 
 /-- Child word `j` of the 135-byte node message held in lanes `32 l ..< 32 l + 17`. -/
