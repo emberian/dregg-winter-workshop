@@ -955,7 +955,9 @@ impl<'a> UnifiedStepCo<'a> {
     /// the first six inner rounds, then bound at those rounds' point.
     fn prove_tx(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
         assert_eq!(table.words.len()*64,1usize<<table.layout.bit_vars());
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         let sent = self.prove_messages(table, tx)?;
+        phase.lap("uni/messages");
         let mut draws = Vec::new();
         let mut cross = crate::weight_sink::Cross::new(table.words);
         self.add_weights(table.layout, &sent, &mut |n| {
@@ -964,13 +966,16 @@ impl<'a> UnifiedStepCo<'a> {
             drawn
         }, &mut cross);
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, tx);
+        phase.lap("uni/weights projected, six rounds");
         let mut weights = vec![BinExt::ZERO; table.words.len()];
         let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
         let mut drawn = draws.iter().copied();
         self.add_weights(table.layout, &sent, &mut |n| drawn.by_ref().take(n).collect(), &mut bound);
+        phase.lap("uni/weights bound");
         let (inner, rho, table_val) = crate::weight_sink::finish(
             weights, table.words, LABEL_UNI_INNER, tx, rounds, point,
         );
+        phase.lap("uni/remaining rounds");
         let mut proof = sent.proof;
         proof.inner = inner;
         proof.table_val = tx.send(LABEL_UNI_VAL, &[table_val])[0];
@@ -1011,6 +1016,7 @@ impl<'a> UnifiedStepCo<'a> {
     /// its finals and the lookup, Frobenius and FFT arguments.
     fn prove_messages(&self, table: &Bits<'_>, tx: &mut Tx<'_>) -> Result<PrefixMessages, UnifiedError> {
         let layout = table.layout;
+        let mut phase = dsig_slab::slab::PhaseTimer::start();
         self.bind_header_in(layout, tx)?;
 
         // 1. Merged ragged degree-3 outer sumcheck covering ALL word_regions and binext_regions!
@@ -1070,8 +1076,10 @@ impl<'a> UnifiedStepCo<'a> {
                 active_be.push([a, b, c]);
             }
 
+            phase.lap("uni/messages/row values");
             let (rounds, point, mut word_finals) =
                 dsig_slab::word_ops::prove_mixed_zerocheck_in(&tau, alpha, packed_w, active_be, LABEL_UNI_OUTER, tx);
+            phase.lap("uni/messages/outer zero-check");
             let be_finals = word_finals.split_off(k_w);
             let mut send = |label: &[u8], fins: Vec<[BinExt; 3]>| -> Vec<[BinExt; 3]> {
                 fins.iter().map(|fin| {

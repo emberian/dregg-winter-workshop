@@ -54,6 +54,25 @@ pub(crate) fn trace(what: &str, start: Span, detail: core::fmt::Arguments<'_>) {
     }
 }
 
+/// The phases inside one coprocessor run, for coprocessors of other crates: under
+/// `DSIG_SLAB_TRACE=1` each [`PhaseTimer::lap`] prints the wall time and the bytes streamed since
+/// the last one, in the format of the slab's own lines.
+pub struct PhaseTimer(Span);
+
+impl PhaseTimer {
+    pub fn start() -> Self {
+        Self(Span::now())
+    }
+
+    /// Print the phase that ends here as `what` and start the next.
+    pub fn lap(&mut self, what: &str) {
+        if trace_enabled() {
+            trace(what, self.0, format_args!(""));
+        }
+        self.0 = Span::now();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlabError<E> {
     /// The table does not have `layout.words()` words.
