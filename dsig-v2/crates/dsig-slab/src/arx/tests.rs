@@ -282,3 +282,28 @@ fn sha2_compression_batches_prove() {
         assert!(run(&co, &layout, &words).is_err());
     }
 }
+
+const BLAKE3: &[u8] = include_bytes!("../../descriptors/blake3_compress.arxp");
+
+/// The emitted BLAKE3 program (Lean `Blake3Arx.prog_eval`) gives BLAKE3 of the empty input as
+/// the root compression of one empty chunk, and batches of compressions prove.
+#[test]
+fn emitted_blake3_program_hashes_and_proves() {
+    let p = ArxProgram::from_bytes(BLAKE3).unwrap();
+    assert_eq!((p.width, p.inputs, p.advice_words(), p.outputs.len()), (32, 28, 336, 16));
+    let mut inp = SHA256_H0.to_vec();
+    inp.extend([0u64; 16 + 3]);
+    inp.push(1 | 2 | 8);
+    assert_eq!(
+        p.outputs_of(&inp)[..8],
+        [0xb94913af, 0xa6a1f9f5, 0xea4d40a0, 0x49c9dc36, 0xc925cb9b, 0xb712c1ad, 0xca939acc, 0x62321fe4]
+    );
+    for n in [2, 64] {
+        let (p, layout, words) = sha_batch(BLAKE3, n, 21);
+        let co = ArxCo::new(&p, layout.id("arx").unwrap(), n).unwrap();
+        let t = std::time::Instant::now();
+        let size = run(&co, &layout, &words).unwrap();
+        eprintln!("arx blake3 x{n}: proof {size} B, prove+verify {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        hidden(&p, n, &words, &layout, &co).unwrap();
+    }
+}
