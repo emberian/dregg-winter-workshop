@@ -198,4 +198,77 @@ theorem chunkOutput_eq (b : ByteArray) (off len ctr : Nat) (pos : 0 < len) (le :
   · cases m <;> simp [Blake3.chunkStart, Blake3.chunkEnd, Svm.Crypto.Blake3.flagChunkStart,
       Svm.Crypto.Blake3.flagChunkEnd]
 
+/-! ## The chunk tree -/
+
+/-- Chunk `a` of `b`, when it has a byte. -/
+theorem chunk_eq (b : ByteArray) (a : Nat) (h : 1024 * a < b.size) :
+    conv (Svm.Crypto.Blake3.chunkOutput b (1024 * a) (min (b.size - 1024 * a) 1024) a) =
+      Blake3.node (chunkList (bytes b) a 1) a := by
+  rw [chunkOutput_eq b _ _ a (by omega) (by omega) (by omega), Blake3.node]
+  simp only [chunkList_length, Nat.le_refl, ↓reduceDIte]
+  have hd : (chunkList (bytes b) a 1).headD [] = ((bytes b).drop (1024 * a)).take 1024 := by
+    simp [chunkList]
+  have len : ((bytes b).drop (1024 * a)).length = b.size - 1024 * a := by
+    rw [List.length_drop, length_bytes]
+  rw [hd, ← len, Nat.min_comm, ← List.take_take, List.take_length]
+
+/-- **One subtree.** Chunks `a .. a + n - 1` of `b`, the last of which has a byte: `Svm`'s node
+of those bytes (from offset `1024 a`, with chunk counter `a`) is `Blake3.node` of those chunks.
+`fuel` is `Svm`'s bound on the tree depth; `hashXof` runs it at 64. -/
+theorem subtree_eq (b : ByteArray) : ∀ (fuel a n : Nat), 1 ≤ n → n ≤ 2 ^ fuel →
+    1024 * (a + n - 1) < b.size →
+    conv (Svm.Crypto.Blake3.subtree fuel b (1024 * a) (min (b.size - 1024 * a) (1024 * n)) a) =
+      Blake3.node (chunkList (bytes b) a n) a
+  | 0, a, n, h1, h2, h3 => by
+    have : n = 1 := by simp at h2; omega
+    subst this
+    rw [Svm.Crypto.Blake3.subtree, Svm.Crypto.Blake3.chunkLen,
+      show min (min (b.size - 1024 * a) (1024 * 1)) 1024 = min (b.size - 1024 * a) 1024 by omega]
+    exact chunk_eq b a (by omega)
+  | fuel + 1, a, n, h1, h2, h3 => by
+    obtain ⟨len, hlen⟩ : ∃ len, len = min (b.size - 1024 * a) (1024 * n) := ⟨_, rfl⟩
+    rw [← hlen, Svm.Crypto.Blake3.subtree]
+    by_cases one : n = 1
+    · subst one
+      rw [ite_eq_left (by simp only [Svm.Crypto.Blake3.chunkLen]; omega),
+        show len = min (b.size - 1024 * a) 1024 by omega]
+      exact chunk_eq b a (by omega)
+    · have two : 2 ≤ n := by omega
+      have kpos := Blake3.splitAt_pos n
+      have klt := Blake3.splitAt_lt two
+      obtain ⟨k, hk⟩ : ∃ k, k = Blake3.splitAt n := ⟨_, rfl⟩
+      rw [← hk] at kpos klt
+      have pow : 2 ^ (fuel + 1) = 2 * 2 ^ fuel := by rw [Nat.pow_succ]; omega
+      have kle : k ≤ 2 ^ fuel := by
+        rw [hk, Blake3.splitAt]
+        exact Nat.pow_le_pow_right (by decide)
+          (Nat.lt_succ_iff.1 ((Nat.log2_lt (by omega)).2 (by omega)))
+      have half : n ≤ 2 * k := by
+        have := Nat.lt_log2_self (n := n - 1)
+        rw [hk, Blake3.splitAt]
+        rw [Nat.pow_succ] at this
+        omega
+      have hl : Svm.Crypto.Blake3.leftLen len = 1024 * k := by
+        rw [Svm.Crypto.Blake3.leftLen, Svm.Crypto.Blake3.chunkLen, hk, Blake3.splitAt,
+          show (len - 1) / 1024 = n - 1 by omega]
+      have L := subtree_eq b fuel a k (by omega) kle (by omega)
+      have R := subtree_eq b fuel (a + k) (n - k) (by omega) (by omega) (by omega)
+      rw [show min (b.size - 1024 * a) (1024 * k) = 1024 * k by omega] at L
+      rw [show min (b.size - 1024 * (a + k)) (1024 * (n - k)) = len - 1024 * k by omega,
+        show 1024 * (a + k) = 1024 * a + 1024 * k by omega] at R
+      rw [ite_eq_right (by simp only [Svm.Crypto.Blake3.chunkLen]; omega), Blake3.node]
+      simp only [hl, Svm.Crypto.Blake3.chunkLen, Nat.mul_div_cancel_left k (show 0 < 1024 by decide),
+        chunkList_length, show ¬ n ≤ 1 by omega, ↓reduceDIte]
+      rw [← hk, chunkList_take _ a n k (by omega), chunkList_drop, ← L, ← R, conv_chain, conv_chain]
+      rfl
+
+/-- **The root node of a whole input** of at least one byte and fewer than `2^74`. -/
+theorem root_eq (b : ByteArray) (pos : 0 < b.size) (lt : b.size ≤ 1024 * 2 ^ 64) :
+    conv (Svm.Crypto.Blake3.subtree 64 b 0 b.size 0) = Blake3.rootOutput (bytes b) := by
+  have n := subtree_eq b 64 0 ((b.size + 1023) / 1024) (by omega) (by omega) (by omega)
+  rw [show 1024 * 0 = 0 from rfl, show min (b.size - 0) (1024 * ((b.size + 1023) / 1024)) = b.size by omega]
+    at n
+  rw [n, LatticeSlab.rootOutput_chunks (bytes b) (by rw [length_bytes]; exact pos), length_bytes]
+  rfl
+
 end SolanaLift.Consensus.Hash
