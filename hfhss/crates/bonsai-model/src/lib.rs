@@ -17,6 +17,7 @@
 //!   `shared_head_norm`, `lm_head`).
 //! - [`model_rns`]: full-trunk multi-layer 3PC runner (`step_with_backend`, `step`).
 //! - [`argmax`]: exact 3PC integer comparison and knockout argmax tree.
+//! - [`rms_certificate`]: integer-only check of the portable RMSNorm factor and outputs of [`trunk::rmsnorm_eps`].
 //! - [`distributed`]: one custodian of a 3-host deployment over the authenticated TCP mesh.
 
 pub mod algebraic;
@@ -39,6 +40,7 @@ pub mod model_full;
 pub mod model_rns;
 pub mod mtp;
 pub mod provision;
+pub mod rms_certificate;
 pub mod trunk;
 
 pub use algebraic::{

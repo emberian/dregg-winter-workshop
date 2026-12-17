@@ -1,6 +1,6 @@
 # Exact RMSNorm certificates for the portable 27B engine
 
-A single 64-bit scalar per row suffices to check the normalization factor without a square root. **Testing the correctly rounded value of 1/√a directly would reject 314 of 1,161 honest factors** on the 27B fixture. The actual computation rounds twice. [Integer checker](../../scripts/epoch27/rms_bracket.rs) · [Capture and independent rational control](../../scripts/epoch27/rms_bracket.py) · [Results](rms-bracket.json)
+A single 64-bit scalar per row suffices to check the normalization factor without a square root. **Testing the correctly rounded value of 1/√a directly would reject 314 of 1,161 honest factors** on the 27B fixture. The actual computation rounds twice. [Integer checker](../../hfhss/crates/bonsai-model/src/rms_certificate.rs) · [Results](rms-bracket.json)
 
 ## Arithmetic contract
 
@@ -42,22 +42,4 @@ Checking 1,157 scalar factors would use 9,256 witness bytes if materialized indi
 
 ## Reproduction
 
-In a fresh private directory on Linux use the same warm node, bonsai-model and blake3 rlibs as graph_trace.rs. Set `s` to the absolute scripts/epoch27 directory and `model` to the pinned GGUF. Use a private build target and preserve the build host resource controls. Checkpoint SHA-256 is in the JSON. Raw inputs stay local.
-
-```sh
-set -eu
-umask 077
-export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=3
-run() { swarm-build taskset -c 12-14 "$@"; }
-python3 -B "$s/rms_bracket.py" >observer.rs
-run rustc --edition=2021 -O -C overflow-checks=yes -L dependency="$deps" \
-  --extern dreggference_node="$node" --extern bonsai_model="$bonsai" \
-  --extern blake3="$blake" observer.rs
-run ./observer "$model" >trace.tsv
-python3 -B "$s/graph_trace.py" trace.tsv --check "$s/../../docs/notes/epoch27-graph-trace.json" >/dev/null
-run rustc --edition=2021 --test -O -C overflow-checks=yes "$s/rms_bracket.rs" -o tests
-run ./tests --nocapture
-run rustc --edition=2021 -O -C overflow-checks=yes "$s/rms_bracket.rs"
-run ./rms_bracket rms.bin >rows.csv
-python3 -B "$s/rms_bracket.py" --summary rows.csv >summary.json
-```
+The checker is [`bonsai_model::rms_certificate`](../../hfhss/crates/bonsai-model/src/rms_certificate.rs). `cargo test --locked -p bonsai-model --lib rms_certificate` runs it against `trunk::rmsnorm_eps` on full-width rows across every binary64 binade, rejects the adjacent factor and root words, and finds the order-dependent output at gain bits `0x3f8e2202`. The live 27B counts came from a private capture of the pinned checkpoint; they are in the JSON.
