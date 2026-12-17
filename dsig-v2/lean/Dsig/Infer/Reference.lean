@@ -191,33 +191,44 @@ def Proj.input (p : Proj) (block : Nat) (x : Array UInt16) : FloatArray := Id.ru
     v := v.push (if p.rotated && p.negate[i]! then -f else f)
   return if p.rotated then fwht block v else v
 
-/-- `Σ_{i < 128} t_i x_{xb+i}` over the trits at `tb`. -/
-def dot128 (tr : ByteArray) (xs : FloatArray) (tb xb i : Nat) (acc : Int64) : Int64 :=
+/-- `x = h 2^26 + l` with `0 ≤ l < 2^26`, for every entry of an input (exact in `Float`s). -/
+def split26 (xs : FloatArray) : FloatArray × FloatArray := Id.run do
+  let mut hs := FloatArray.emptyWithCapacity xs.size
+  let mut ls := FloatArray.emptyWithCapacity xs.size
+  for i in [0:xs.size] do
+    let x := xs.get! i
+    let h := (x / 67108864.0).floor
+    hs := hs.push h
+    ls := ls.push (x - h * 67108864.0)
+  return (hs, ls)
+
+/-- `Σ_{i < 128} t_i x_{xb+i}` over the trits at `tb`, with `x = h 2^26 + l` split by
+`split26`: each half's sum stays below `2^34`, exact in a `Float`. -/
+def dot128 (tr : ByteArray) (xh xl : FloatArray) (tb xb i : Nat) (ah al : Float) : Int64 :=
   if i < 128 then
-    let t := tr.get! (tb + i)
-    let v := (xs.get! (xb + i)).toInt64
-    dot128 tr xs tb xb (i + 1) (if t == 2 then acc + v else if t == 0 then acc - v else acc)
-  else acc
+    let t := (tr.get! (tb + i)).toUInt64.toFloat - 1.0
+    dot128 tr xh xl tb xb (i + 1) (ah + t * xh.get! (xb + i)) (al + t * xl.get! (xb + i))
+  else ah.toInt64 * 67108864 + al.toInt64
 termination_by 128 - i
 
-/-- Row `j` of `p` on an input from `Proj.input`: the exact sum at `2^-48`. -/
-def Proj.rowZ (p : Proj) (xs : FloatArray) (j : Nat) : Int := Id.run do
+/-- Row `j` of `p` on a split input from `Proj.input`: the exact sum at `2^-48`. -/
+def Proj.rowZ (p : Proj) (x : FloatArray × FloatArray) (j : Nat) : Int := Id.run do
   let kb := p.k / 128
   let mut z : Int := 0
   for b in [0:kb] do
-    let t := dot128 p.trits xs ((j * kb + b) * 128) (b * 128) 0 0
+    let t := dot128 p.trits x.1 x.2 ((j * kb + b) * 128) (b * 128) 0 0 0
     z := z + t.toInt * p.scales[j * kb + b]!
   return z
 
 /-- A projection with `binary16` outputs. -/
 def Proj.apply (p : Proj) (block : Nat) (x : Array UInt16) : Array UInt16 :=
-  let xs := p.input block x
+  let xs := split26 (p.input block x)
   let (c, s) := if p.rotated then invSqrt block else (1, 0)
   parMap p.n fun j => ofScaled (p.rowZ xs j * c) (48 + s)
 
 /-- A projection with outputs rounded to integers at `2^-16` (the logits). -/
 def Proj.applyQ16 (p : Proj) (block : Nat) (x : Array UInt16) : Array Int :=
-  let xs := p.input block x
+  let xs := split26 (p.input block x)
   let (c, s) := if p.rotated then invSqrt block else (1, 0)
   parMap p.n fun j => rneShrInt (p.rowZ xs j * c) (48 + s - 16)
 
@@ -321,9 +332,10 @@ structure GdnState where
   heads : Array HeadState
   deriving Inhabited
 
+/-- The key and value cache, each value at `2^-24` held exactly in a `Float`. -/
 structure AttnState where
-  keys : Array UInt16
-  vals : Array UInt16
+  keys : FloatArray
+  vals : FloatArray
   deriving Inhabited
 
 inductive LayerState where
@@ -341,7 +353,7 @@ def State.init (m : Model) : State :=
     layers := m.layers.map fun l => match l.mixer with
       | .gdn .. => .gdn { tail := Array.replicate ((c.convK - 1) * c.qkvDim) 0
                           heads := Array.replicate c.nv (FloatArray.mk (Array.replicate (c.hd * c.hd) 0)) }
-      | .attn .. => .attn { keys := #[], vals := #[] } }
+      | .attn .. => .attn { keys := .empty, vals := .empty } }
 
 /-- `Σ_i w[row * x.size + i] x_i` at `2^-(w.scale + 24)`. -/
 def denseRow (w : F32) (xi : Array Int) (row : Nat) : Int := Id.run do
@@ -422,25 +434,48 @@ def rope (c : Config) (cs : Array (Int × Int)) (x : Array UInt16) (dim : Nat) :
       out := out.set! (h * dim + i + half) (ofScaled (b * co + a * si) 54)
   return out
 
-/-- One query head over the cache: `Σ_t e_t v_t sigmoid(g) / Σ_t e_t`. -/
-def attnHead (c : Config) (T : Tables) (q : Array Int) (qb : Nat) (keys vals : Array Int)
+/-- `x = h 2^20 + l` with `0 ≤ l < 2^20` (an integer below `2^40` held in a `Float`). -/
+@[inline] def split20 (x : Float) : Float × Float :=
+  let h := (x / 1048576.0).floor
+  (h, x - h * 1048576.0)
+
+/-- `Σ_{d < n} q_{qb+d} k_{kb+d}` exactly, for integers below `2^40` held in `Float`s: the
+three partial sums of the `2^20` halves each stay below `2^50`. -/
+def dotQ24 (q k : FloatArray) (qb kb n : Nat) : Int := Id.run do
+  let mut hh : Float := 0
+  let mut hl : Float := 0
+  let mut ll : Float := 0
+  for d in [0:n] do
+    let (qh, ql) := split20 (q.get! (qb + d))
+    let (kh, kl) := split20 (k.get! (kb + d))
+    hh := hh + qh * kh
+    hl := hl + (qh * kl + ql * kh)
+    ll := ll + ql * kl
+  return hh.toInt64.toInt * 2 ^ 40 + hl.toInt64.toInt * 2 ^ 20 + ll.toInt64.toInt
+
+/-- One query head over the cache: `Σ_t e_t v_t sigmoid(g) / Σ_t e_t`. The cache holds values
+at `2^-24`; `e_t ≤ 2^24`, so `Σ_t e_t v_t` is summed exactly in two 64-bit halves for up to
+`2^18` positions. -/
+def attnHead (c : Config) (T : Tables) (q : FloatArray) (qb : Nat) (keys vals : FloatArray)
     (kvh len : Nat) (gate : Array UInt16) (gb : Nat) : Array UInt16 := Id.run do
   let ahd := c.ahd
   let stride := c.nkv * ahd
   let mut sc : Array Int := Array.mkEmpty len
   for t in [0:len] do
-    let mut acc : Int := 0
-    for d in [0:ahd] do
-      acc := acc + q[qb + d]! * keys[t * stride + kvh * ahd + d]!
-    sc := sc.push acc
+    sc := sc.push (dotQ24 q keys qb (t * stride + kvh * ahd) ahd)
   let mx := sc.foldl max (sc[0]!)
   let (ac, as) := invSqrt ahd
-  let es := sc.map fun s => toQ24 T.exp[(ofScaled ((s - mx) * ac) (48 + as)).toNat]!
-  let den := (es.foldl (· + ·) 0).toNat
+  let es : Array Int64 := sc.map fun s =>
+    Int64.ofInt (toQ24 T.exp[(ofScaled ((s - mx) * ac) (48 + as)).toNat]!)
+  let den := (es.foldl (fun (a : Int) (e : Int64) => a + e.toInt) 0).toNat
   return (Array.range ahd).map fun d => Id.run do
-    let mut acc : Int := 0
+    let mut ah : Int64 := 0
+    let mut al : Int64 := 0
     for t in [0:len] do
-      acc := acc + es[t]! * vals[t * stride + kvh * ahd + d]!
+      let (vh, vl) := split20 (vals.get! (t * stride + kvh * ahd + d))
+      ah := ah + es[t]! * vh.toInt64
+      al := al + es[t]! * vl.toInt64
+    let acc := ah.toInt * 2 ^ 20 + al.toInt
     ofRatio (acc * toQ24 T.sigmoid[gate[gb + d]!.toNat]!) den 48
 
 def attnMix (c : Config) (T : Tables) (cs : Array (Int × Int)) (inProj : Proj) (qNorm kNorm : F32)
@@ -454,14 +489,13 @@ def attnMix (c : Config) (T : Tables) (cs : Array (Int × Int)) (inProj : Proj) 
   let v := y.extract (2 * qd + kd) (2 * qd + 2 * kd)
   let q := rope c cs (rms c qRaw c.ahd qNorm) c.ahd
   let k := rope c cs (rms c kRaw c.ahd kNorm) c.ahd
-  let st := { keys := st.keys ++ k, vals := st.vals ++ v : AttnState }
+  let st := { keys := k.foldl (fun a x => a.push (q24F x)) st.keys
+              vals := v.foldl (fun a x => a.push (q24F x)) st.vals : AttnState }
   let len := st.keys.size / kd
-  let qi := q.map toQ24
-  let ki := st.keys.map toQ24
-  let vi := st.vals.map toQ24
+  let qf := FloatArray.mk (q.map q24F)
   let gqa := c.nh / c.nkv
   let tasks := (List.range c.nh).map fun h =>
-    Task.spawn fun _ => attnHead c T qi (h * c.ahd) ki vi (h / gqa) len gate (h * c.ahd)
+    Task.spawn fun _ => attnHead c T qf (h * c.ahd) st.keys st.vals (h / gqa) len gate (h * c.ahd)
   let o := tasks.foldl (fun acc t => acc ++ t.get) (Array.mkEmpty qd)
   (st, out.apply c.block o)
 
@@ -489,7 +523,9 @@ def step (m : Model) (T : Tables) (freqs : Array Nat) (st : State) (tok : Nat) :
   for li in [0:m.layers.size] do
     let l := m.layers[li]!
     let xn := rms c x c.d l.attnNorm
-    match l.mixer, layers[li]! with
+    let ls := layers[li]!
+    layers := layers.set! li default
+    match l.mixer, ls with
     | .gdn inProj conv ssmA dtBias alpha beta ssmNorm ssmOut, .gdn s =>
       let (s', o) := gdnMix c T inProj conv ssmA dtBias alpha beta ssmNorm ssmOut s xn
       layers := layers.set! li (.gdn s')
@@ -583,5 +619,18 @@ def Model.census (m : Model) (pos : Nat) : Census :=
   let off : Int := ((i % 3 : Nat) : Int)
   (rneOff64 (Int64.ofInt (((i : Int) - 32) * 512)) 10 (Int64.ofInt off)).toInt =
     rneShrInt (((i : Int) - 32) * 512 + off * 1024) 10
+
+-- The split sums are the exact integer sums, at the bounds they are stated for.
+#guard
+  let xs := (List.range 256).map fun i : Nat => ((i * 2654435761 % 2 ^ 40 : Nat) : Int) - (if i % 3 = 0 then 2 ^ 40 - 1 else 0)
+  let ys := (List.range 256).map fun i : Nat => ((i * 40503 * 977 % 2 ^ 40 : Nat) : Int) - (if i % 2 = 0 then 2 ^ 39 else 0)
+  let f (l : List Int) := FloatArray.mk (l.toArray.map Float.ofInt)
+  dotQ24 (f xs) (f ys) 0 0 256 = (xs.zip ys).foldl (fun a (x, y) => a + x * y) 0
+#guard
+  let xs := (List.range 128).map fun i : Nat => ((i * 2654435761 * 7919 % 2 ^ 49 : Nat) : Int) - (if i % 2 = 0 then 2 ^ 49 - 1 else 0)
+  let ts := (List.range 128).map fun i : Nat => (i * 7 + i / 3) % 3
+  let tr := ByteArray.mk (ts.toArray.map Nat.toUInt8)
+  let (h, l) := split26 (FloatArray.mk (xs.toArray.map Float.ofInt))
+  (dot128 tr h l 0 0 0 0 0).toInt = (xs.zip ts).foldl (fun a (x, t) => a + ((t : Int) - 1) * x) 0
 
 end Dsig.Infer.Reference
