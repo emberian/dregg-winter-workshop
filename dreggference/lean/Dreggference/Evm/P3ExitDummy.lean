@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.P3ExitKernel
+import Dreggference.Evm.P3RoundClosed
 
 /-!
 # The extra kernel is the dummy rounds' share of the ExitP program
@@ -137,63 +138,6 @@ def dummyMatrix (pub : List (BitVec 64)) (u : List R) (g : R) (w : List R) : R :
   mle (dummyWeight pub u g) w
 
 /-! ## Sums -/
-
-theorem sumTo_single (f : Nat → R) {a N : Nat} (ha : a < N) :
-    sumTo (fun h => if h = a then f h else zero) N = f a := by
-  rw [← sumTo_mul_unit f a N ha]
-  apply sumTo_congr
-  intro h _
-  by_cases e : h = a
-  · subst e
-    rw [if_pos rfl, show unit h h = (one : R) from if_pos rfl, LawfulCommRing.mul_one]
-  · rw [if_neg e, show unit h a = (zero : R) from if_neg (Ne.symm e), mul_zero]
-
-theorem sumTo_mem (f : Nat → R) (N : Nat) :
-    ∀ L : List Nat, L.Nodup → (∀ n ∈ L, n < N) →
-      sumTo (fun h => if h ∈ L then f h else zero) N = total (L.map f)
-  | [], _, _ => sumTo_eq_zero _ fun _ _ => rfl
-  | a :: L, hn, hl => by
-    rw [List.nodup_cons] at hn
-    have e : (fun h => if h ∈ a :: L then f h else zero) =
-        fun h => add (if h = a then f h else zero) (if h ∈ L then f h else zero) := by
-      funext h
-      by_cases h1 : h = a
-      · subst h1
-        rw [if_pos List.mem_cons_self, if_pos rfl, if_neg hn.1, add_zero]
-      · rw [if_neg h1, zero_add]
-        by_cases h2 : h ∈ L
-        · rw [if_pos (List.mem_cons_of_mem _ h2), if_pos h2]
-        · rw [if_neg (fun m => (List.mem_cons.1 m).elim h1 h2), if_neg h2]
-    rw [e, sumTo_add, sumTo_single f (hl a List.mem_cons_self),
-      sumTo_mem f N L hn.2 fun n h => hl n (List.mem_cons_of_mem _ h)]
-    rfl
-
-/-- **The extension over the gate bits of a table carried by a list of
-gates.** -/
-theorem mle_onGates (two : ∀ x : R, add x x = zero) (L : List Nat) (hL : L.Nodup) (F : Nat → Nat → R)
-    (U T : List R) (hU : U.length = 6) (hl : ∀ n ∈ L, n < 2 ^ T.length) :
-    mle (fun i => if i / 64 ∈ L then F (i / 64) (i % 64) else zero) (U ++ T) =
-      total (L.map fun n => mul (tab T n) (mle (F n) U)) := by
-  rw [mle_append]
-  have h1 : (fun hi => mle (fun lo => if (lo + 2 ^ U.length * hi) / 64 ∈ L then
-      F ((lo + 2 ^ U.length * hi) / 64) ((lo + 2 ^ U.length * hi) % 64) else zero) U) =
-      fun hi => if hi ∈ L then mle (F hi) U else zero := by
-    funext hi
-    by_cases h : hi ∈ L
-    · rw [if_pos h]
-      apply mle_congr
-      intro lo hlo
-      rw [hU] at hlo ⊢
-      rw [show (lo + 2 ^ 6 * hi) / 64 = hi by omega, show (lo + 2 ^ 6 * hi) % 64 = lo by omega, if_pos h]
-    · rw [if_neg h, mle_congr U (w := fun _ => zero) (fun lo hlo => by
-        rw [hU] at hlo ⊢
-        rw [show (lo + 2 ^ 6 * hi) / 64 = hi by omega, if_neg h]), mle_const]
-  rw [h1, ← sum_eq_mul_eq_mle]
-  rw [sumTo_congr _ (g := fun h => if h ∈ L then mul (tab T h) (mle (F h) U) else zero) fun h _ => by
-    by_cases hm : h ∈ L
-    · rw [if_pos hm, if_pos hm, tab_eq two]
-    · rw [if_neg hm, if_neg hm, mul_zero]]
-  exact sumTo_mem _ _ L hL hl
 
 /-- Sums over the rounds commute with sums over a list. -/
 theorem sumTo_total {α : Type} (l : List α) (F : α → Nat → R) (n : Nat) :
@@ -986,7 +930,7 @@ end Split
 end Dreggference.Evm.P3ExitTape
 
 open Dreggference.Evm.P3ExitTape in
-#assert_std_axioms dummyGates_nodup rowAt_dummy mle_onGates mle_termW_rot row_const_dummy row_matrix_dummy
+#assert_std_axioms dummyGates_nodup rowAt_dummy mle_termW_rot row_const_dummy row_matrix_dummy
   gate_dummy regular_spec decode_ok kernelNaive_eq gateF_val wordF_val round_sum dummy_sum
   dummyConst_lanes dummyMatrix_lanes kernelNaive_dummy kernel_dummy round_const_split round_matrix_split
   exit_close_kernel
