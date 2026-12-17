@@ -328,11 +328,14 @@ and the change) and reads the payout back from a public Devnet RPC.
 400: a Spine block has no payout. The settled transaction is listed in
 `recent_txs` as `withdraw_direct_l1`.
 
-Before a `direct_l1` settlement the relay publishes both frames on chain
-(opcodes 122 and 123): the program checks them against `memo_hash` and logs
-`["DRGMEMO1", memo_hash, count || (len || frame)*]` in the pool's history,
-and every append logs `["DRGLEAF1", leaf_index_le4, commitment]`. A relay
-that lost its ledger rebuilds those appends and pairs from these logs.
+Before a `direct_l1` settlement, a swap funding spend, a swap's proceeds and a
+faucet deposit, the relay publishes the encrypted frames on chain (opcodes
+122 and 123): the program checks them against `memo_hash` and logs
+`["DRGMEMO1", memo_hash, count || (len || frame)*]` in the pool's history.
+Every append logs `["DRGLEAF1", leaf_index_le4, commitment]` and every spent
+marker `["DRGNULL1", nullifier]`. A relay on an empty ledger rebuilds its
+whole ledger from these logs before it serves, and the wallet can find its
+notes from them with no relay.
 
 The WIBE `sweep_and_graduate` action uses this same ordered pair and
 memo hash in the claim body, with `output_tree` set to `layerless_spine`.
