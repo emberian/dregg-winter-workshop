@@ -10,6 +10,10 @@ balance remains unchanged. This is a separate decision from the ordinary
 immediate withdrawal. A later private payment requires its own approval
 and proof, as in the [supplier experiment](pool5-supplier.md).
 
+See the [market node integration](pool5-retain-host.md) for the
+operator, ledger host and buyer commands, their retained records and
+the separate later redemption.
+
 ## What ran
 
 Run `DSIG_THREADS=2 scripts/check-pool5-claim-only` at the repository
