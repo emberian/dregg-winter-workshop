@@ -57,6 +57,18 @@ pub const CHAIN4: &[u8] = include_bytes!("../descriptors/chain4.spg");
 pub const CHAIN2: &[u8] = include_bytes!("../descriptors/chain2.spg");
 /// `Dsig.Sheetpan.Chain.deg3`: degree-three `[p0, p2, p3]` round chains.
 pub const CHAIN3: &[u8] = include_bytes!("../descriptors/chain3.spg");
+/// `Dsig.Sheetpan.Chain.deg2l`: degree-two Lagrange `[p0, p2]` round chains.
+pub const CHAIN2L: &[u8] = include_bytes!("../descriptors/chain2l.spg");
+/// `Dsig.Sheetpan.Chain.gruen`: Gruen `[c1, c2]` round chains.
+pub const CHAIN_GRUEN: &[u8] = include_bytes!("../descriptors/chain_gruen.spg");
+/// `Dsig.Sheetpan.Chain.deg3m`: degree-three monomial `[c0, c2, c3]` round chains.
+pub const CHAIN3M: &[u8] = include_bytes!("../descriptors/chain3m.spg");
+/// `Dsig.Sheetpan.HighDeg.deg8`: degree-8 Lagrange rounds in 32-lane blocks.
+pub const CHAIN8: &[u8] = include_bytes!("../descriptors/chain8.spg");
+/// `Dsig.Sheetpan.HighDeg.deg9`: degree-9 Lagrange rounds in 32-lane blocks.
+pub const CHAIN9: &[u8] = include_bytes!("../descriptors/chain9.spg");
+/// `Dsig.Sheetpan.HighDeg.deg10`: degree-10 Lagrange rounds in 32-lane blocks.
+pub const CHAIN10: &[u8] = include_bytes!("../descriptors/chain10.spg");
 /// `Dsig.Sheetpan.Leaf.template`: what a cycle's leaf key fixes besides its work.
 pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
 /// `Dsig.Sheetpan.Forest.head`: the claim, index rounds and weights of one opening of several tables.
@@ -1146,4 +1158,63 @@ pub fn deg3_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()
     static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
     let ps = [reg.lane_vars, start, count].map(|x| x as u64);
     extend_with(&T, CHAIN3, &ps, reg)
+}
+
+/// `count` degree-two Lagrange rounds `[p0, p2]` from lane `start` of `reg`
+/// (`Dsig.Sheetpan.Chain.deg2l`): lane `start + k` holds the claim, the
+/// message, `r`, `c2`, `claim x` and `(r^2 + r) c2` for `x = domain_node(2)`,
+/// and the next claim is slot 0 of the next lane. `ChainSound.deg2l_chain`
+/// states that `dsig_field::sumcheck`'s degree-two rounds accept the lanes'
+/// messages and reduce the first claim to the last.
+pub fn deg2l_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count].map(|x| x as u64);
+    extend_with(&T, CHAIN2L, &ps, reg)
+}
+
+/// `count` Gruen rounds `[c1, c2]` from lane `start` of `reg`
+/// (`Dsig.Sheetpan.Chain.gruen`): lane `start + k` holds the claim, the
+/// message, `tau`, `r`, `t0 = tau (c1 + c2)` and `t1 = r c2`, and the next
+/// claim is slot 0 of the next lane. `ChainSound.gruen_chain` states that the
+/// last claim is the first reduced round by round to `q(r)`, `q` the
+/// quadratic whose `eq(tau, ·)`-weighted sum over `{0, 1}` is the claim.
+pub fn gruen_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count].map(|x| x as u64);
+    extend_with(&T, CHAIN_GRUEN, &ps, reg)
+}
+
+/// `count` degree-three monomial rounds `[c0, c2, c3]` from lane `start` of
+/// `reg` (`Dsig.Sheetpan.Chain.deg3m`): lane `start + k` holds the claim, the
+/// message, `r`, `t = r c3` and `u = r (c2 + t)`, and the next claim is slot 0
+/// of the next lane. `ChainSound.deg3m_chain` states that the last claim is
+/// the first reduced round by round to `p(r)`, `p` the cubic with
+/// `p(0) + p(1)` the claim.
+pub fn deg3m_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<()> {
+    static T: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    let ps = [reg.lane_vars, start, count].map(|x| x as u64);
+    extend_with(&T, CHAIN3M, &ps, reg)
+}
+
+/// `count < 32` Lagrange rounds of degree `deg` (8, 9 or 10) from lane `base`
+/// of `reg`, a multiple of 32 (`Dsig.Sheetpan.HighDeg`): block 0 holds each
+/// round's claim, `r` and `p0, p2, …, p6`, block 1 the rest of the message,
+/// blocks 2.. the products ([`crate::gadgets::SumcheckHighDegLayout`]
+/// places the cells). `HighDegSound.deg8_chain` states that at degree 8
+/// `dsig_field::sumcheck`'s rounds accept the lanes' messages and reduce the
+/// first claim to the last.
+pub fn high_deg_chain(reg: &mut RowBinExtRegion, deg: usize, base: usize, count: usize) -> R<()> {
+    static T8: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    static T9: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    static T10: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
+    if !base.is_multiple_of(32) || count == 0 || count >= 32 {
+        return Err(format!("degree-{deg} rounds at lane {base}, count {count}"));
+    }
+    let ps = [reg.lane_vars, base, count].map(|x| x as u64);
+    match deg {
+        8 => extend_with(&T8, CHAIN8, &ps, reg),
+        9 => extend_with(&T9, CHAIN9, &ps, reg),
+        10 => extend_with(&T10, CHAIN10, &ps, reg),
+        _ => Err(format!("no Lean template for degree-{deg} rounds")),
+    }
 }

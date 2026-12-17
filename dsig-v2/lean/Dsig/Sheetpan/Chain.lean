@@ -45,8 +45,37 @@ are `0, 1, x, x + 1` with `x = from_gf64(2)`. Lane `start + k` holds
 
 Parameter words: `0` lane variables, `1` start, `2` count.
 
-`Dsig.Sheetpan.ChainSound.deg4_chain`, `deg2_chain` and `deg3_chain` state
-what a satisfying table holds.
+`deg2l`: the degree-two rounds `[p0, p2]` of `dsig_field::sumcheck`
+(`reduce_round` at degree 2, nodes `0, 1, x`; `SelfShoutCo`'s `k` and
+linear rounds). Lane `start + k` holds
+`0: claim, 1: p0, 2: p2, 3: r, 4: c2, 5: claim x, 6: (r^2 + r) c2`:
+
+    (claim x) = claim x
+    c2 (x^2 + x) = p2 + p0 + claim x
+    (r + r^2) c2 = slot 6
+    claim r = next + p0 + slot 6
+
+`gruen`: the Gruen rounds `[c1, c2]` of the Keccak GKR layers
+(`keccak_gkr::packed`). Lane `start + k` holds
+`0: claim, 1: c1, 2: c2, 3: tau, 4: r, 5: t0, 6: t1`:
+
+    t0 = tau (c1 + c2)
+    t1 = r c2
+    r (c1 + t1) = claim + t0 + next
+
+`deg3m`: the degree-three monomial rounds `[c0, c2, c3]` of the Keccak GKR
+positions. Lane `start + k` holds
+`0: claim, 1: c0, 2: c2, 3: c3, 4: r, 5: t, 6: u`:
+
+    t = r c3
+    u = r (c2 + t)
+    r (claim + c2 + c3 + u) = c0 + next
+
+Parameter words of all three: `0` lane variables, `1` start, `2` count.
+
+`Dsig.Sheetpan.ChainSound.deg4_chain`, `deg2_chain`, `deg3_chain`,
+`deg2l_chain`, `gruen_chain` and `deg3m_chain` state what a satisfying
+table holds.
 -/
 
 namespace Dsig.Sheetpan.Chain
@@ -120,5 +149,45 @@ def deg3Region : TRegion :=
   { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg3Rows) }
 
 def deg3 : Tmpl := .one (.region deg3Region)
+
+/-- Slot `i` after one squaring. -/
+def sq (i : Nat) : TTerm := { slot := .lit i, frob := .lit 1 }
+
+/-- The four rows of `count` degree-two rounds `[p0, p2]` from `start`. -/
+def deg2lRows : List TRow :=
+  [{ start := P 1, count := P 2, a := L [s 0], b := Lc [] nodeX, c := L [s 5] },
+   { start := P 1, count := P 2, a := L [s 4], b := Lc [] nodeK, c := L [s 1, s 2, s 5] },
+   row [s 3, sq 3] [s 4] [s 6],
+   row [s 0] [s 3] [s 1, s 6, next]]
+
+/-- The rows, none when `count` is zero. -/
+def deg2lRegion : TRegion :=
+  { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg2lRows) }
+
+def deg2l : Tmpl := .one (.region deg2lRegion)
+
+/-- The three rows of `count` Gruen rounds `[c1, c2]` from `start`. -/
+def gruenRows : List TRow :=
+  [row [s 3] [s 1, s 2] [s 5],
+   row [s 4] [s 2] [s 6],
+   row [s 4] [s 1, s 6] [s 0, s 5, next]]
+
+/-- The rows, none when `count` is zero. -/
+def gruenRegion : TRegion :=
+  { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList gruenRows) }
+
+def gruen : Tmpl := .one (.region gruenRegion)
+
+/-- The three rows of `count` degree-three monomial rounds `[c0, c2, c3]` from `start`. -/
+def deg3mRows : List TRow :=
+  [row [s 4] [s 3] [s 5],
+   row [s 4] [s 2, s 5] [s 6],
+   row [s 4] [s 0, s 2, s 3, s 6] [s 1, next]]
+
+/-- The rows, none when `count` is zero. -/
+def deg3mRegion : TRegion :=
+  { seg := 0, laneVars := P 0, slotVars := 3, rows := .when (P 2) (ofList deg3mRows) }
+
+def deg3m : Tmpl := .one (.region deg3mRegion)
 
 end Dsig.Sheetpan.Chain

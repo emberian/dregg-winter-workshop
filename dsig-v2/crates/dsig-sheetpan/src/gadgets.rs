@@ -2019,6 +2019,34 @@ mod tests {
     use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
     use dsig_slab::Layout;
 
+    /// The Lean chain templates emit the hand emitters' rows term for term.
+    #[test]
+    fn lean_chain_rows_equal_the_hand_rows() {
+        let layout = Layout::new(&[("sc", 22)]).unwrap();
+        let seg = layout.id("sc").unwrap();
+        let pair = || (RowBinExtRegion::new(seg, 10, 3), RowBinExtRegion::new(seg, 10, 3));
+        for (start, count) in [(0, 1), (3, 5), (10, 13), (100, 30), (7, 0)] {
+            let (mut a, mut b) = pair();
+            emit_sumcheck_deg2_lagrange_rows(&mut a, start, count);
+            crate::lean_piece::deg2l_chain(&mut b, start, count).unwrap();
+            assert_eq!(a.rows, b.rows, "deg2l {start} {count}");
+            let (mut a, mut b) = pair();
+            emit_sumcheck_gruen_rows(&mut a, start, count);
+            crate::lean_piece::gruen_chain(&mut b, start, count).unwrap();
+            assert_eq!(a.rows, b.rows, "gruen {start} {count}");
+            let (mut a, mut b) = pair();
+            emit_sumcheck_deg3_monomial_rows(&mut a, start, count);
+            crate::lean_piece::deg3m_chain(&mut b, start, count).unwrap();
+            assert_eq!(a.rows, b.rows, "deg3m {start} {count}");
+        }
+        for (deg, base, count) in [(8, 32, 13), (8, 64, 10), (8, 0, 31), (9, 224, 17), (9, 32, 1), (10, 384, 12)] {
+            let (mut a, mut b) = pair();
+            SumcheckHighDegLayout { base_lane: base, count, deg }.emit_rows(&mut a);
+            crate::lean_piece::high_deg_chain(&mut b, deg, base, count).unwrap();
+            assert_eq!(a.rows, b.rows, "deg {deg} at {base}, {count}");
+        }
+    }
+
     #[test]
     fn all_compact_gadgets_match_ground_truth_verifiers() {
         let mut rng = SplitMix64::new(0xC0DE_4242);

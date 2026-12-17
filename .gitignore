@@ -311,6 +311,12 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain3.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain2l.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain_gruen.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain3m.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain8.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain9.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain10.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain4.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/fft.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/forest_fibers.spg
@@ -724,6 +730,12 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-sheetpan/descriptors/bs.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain2.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain3.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain2l.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain_gruen.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain3m.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain8.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain9.spg
+/dsig-v2/crates/dsig-sheetpan/descriptors/chain10.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/chain4.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/fft.spg
 /dsig-v2/crates/dsig-sheetpan/descriptors/forest_fibers.spg

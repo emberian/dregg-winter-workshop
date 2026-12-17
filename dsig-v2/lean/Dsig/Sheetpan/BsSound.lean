@@ -2,6 +2,7 @@ import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.GatesSound
 import Dsig.Spine.BinExtShout
 import Dsig.Sheetpan.ChainSound
+import Dsig.Sheetpan.HighDegSound
 
 /-!
 # `Dsig.Sheetpan.BsSound`: what the BinExtShout finals compute
@@ -207,7 +208,8 @@ variable [DecidableEq F]
     the transcript tape); the three round chains `hk`, `hprod`, `hoh'` by the
     rows `standard_unified.rs` registers for the `K`, `PRODUCT` and `OH` lanes:
     `hk` by `k_of_rows` (`Chain.deg2`), `hoh'` by `oh_of_rows` (`Chain.deg3`),
-    `hprod` by `PRODUCT.emit_rows`, still hand-written. -/
+    `hprod` by `prod_of_rows` (`HighDeg.deg8`); `verifies_rows` states the
+    three together. -/
 theorem verifies (hd : d.Lawful) (ho : T d one = 1) (seg : Nat → Seg) (hw : seg 0 = w)
     (h : (Bs.template.piece ps).Holds d seg) (node : Nat → F) (inv : F → F)
     (pf : Spine.BinExtShout.Proof F) (ch : Nat → F)
@@ -334,5 +336,129 @@ theorem oh_of_rows (hd : d.Lawful) (pf : Spine.BinExtShout.Proof F) (ch : Nat �
   rw [hcg] at hc
   simp only [Spine.Sumcheck.verifyRounds, hlen, ne_eq, not_true_eq_false, ↓reduceIte, hc, Option.map_some]
   rw [pv, hof, ← Nat.add_zero ((ol + 13) * 8), ChainSound.X_eq_C]
+
+omit [DecidableEq F] in
+/-- **The product rounds from the degree-8 rows.** With `HighDeg.deg8` at
+    `[lv, pl, 10]` holding, lane `pl` slot 0 holding `e_val`, the lanes'
+    messages (`HighDegSound.msgs8`) the product messages and slot 1 of lanes
+    `pl ..` the draws from 24 on, and the `prod_final` parameter word
+    pointing at slot 0 of lane `pl + 10`, the product reduction of
+    `BinExtShoutSpec::verify` lands on `prod_final`: the hypothesis `hprod`
+    of `verifies`. The cell facts are the recorder's (`standard_unified.rs`:
+    `PRODUCT`, `Writer::rounds`); the constant facts are
+    `HighDegSound.deg8_chain`'s. -/
+theorem prod_of_rows (hd : d.Lawful) (pf : Spine.BinExtShout.Proof F) (ch : Nat → F) (lv pl : Nat)
+    (rows : ∀ r ∈ ((HighDeg.region 8).inst [lv, pl, 10] []).rows, r.Holds d 3 w)
+    (node : Nat → F) (inv : F → F)
+    (hX : ∀ m, m < 5 → Limbs.eval d (gfL (HighDeg.node (2 * m))) = node (2 * m))
+    (hP : ∀ m, m < 4 → node (2 * m + 1) = node (2 * m) + 1)
+    (hC : ∀ m, m < 4 → Limbs.eval d (gfL (HighDeg.gadd (HighDeg.gmul (HighDeg.node (2 * m)) (HighDeg.node (2 * m)))
+      (HighDeg.node (2 * m)))) = node (2 * m) * node (2 * m) + node (2 * m))
+    (hW : ∀ j, j < 9 → Limbs.eval d (gfL (HighDeg.weight 8 j)) *
+      Spine.Sumcheck.prodExcept 9 j (fun i => node j - node i) = 1)
+    (hinv : inv (HighDegSound.D9 node) * HighDegSound.D9 node = 1)
+    (hclaim : ChainSound.C d w pl 0 = pf.eVal) (hmsg : HighDegSound.msgs8 d w pl 0 10 = pf.prodRounds)
+    (hch : ∀ i, i < 10 → ChainSound.C d w (pl + i) 1 = ch (24 + i))
+    (hpf : ps.getD 3 0 = (pl + 10) * 8) :
+    (Spine.Sumcheck.verifyRounds node inv pf.eVal pf.prodRounds 10 8 ch 24).map (·.2) = some (pv d w ps 3) := by
+  have hc := HighDegSound.deg8_chain hd [lv, pl, 10] rows node inv hX hP hC hW hinv
+  simp only [List.getD_cons_succ, List.getD_cons_zero] at hc
+  have hlen : pf.prodRounds.length = 10 := by rw [← hmsg]; simp [HighDegSound.msgs8]
+  rw [hclaim, hmsg] at hc
+  have hcg := ChainSound.rounds_congr node inv 8 (fun l => ChainSound.C d w l 1) ch pf.prodRounds pl 24 pf.eVal
+    fun i hi => by rw [hlen] at hi; exact hch i hi
+  rw [hcg] at hc
+  simp only [Spine.Sumcheck.verifyRounds, hlen, ne_eq, not_true_eq_false, ↓reduceIte, hc, Option.map_some]
+  rw [pv, hpf, ← Nat.add_zero ((pl + 10) * 8), ChainSound.X_eq_C]
+
+/-- Where `standard_unified.rs` registers the three round chains of the
+    BinExtShout verifier and what their lanes hold: the `k` rounds
+    (`Chain.deg2` at lane `kl`), the product rounds (`HighDeg.deg8` at lane
+    `pl`), the one-hot rounds (`Chain.deg3` at lane `ol`), each chain's first
+    claim, messages and challenges, and the final-claim parameter words of
+    `Bs.template` pointing at each chain's last lane. The rows are the
+    registered regions'; the cell facts are the recorder's
+    (`standard_unified.rs`: `equal(K, bs_read)`, `PRODUCT`, `push_lin(OH, 1,
+    same(0))`, `Writer::rounds`, the `bs_*_final` slots). -/
+structure Placed (d : Decode F) (w : Seg) (ps : List Nat) (pf : Spine.BinExtShout.Proof F) (ch : Nat → F)
+    (lv kl pl ol : Nat) : Prop where
+  kRows : ∀ r ∈ (Chain.deg2Region.inst [lv, kl, 14] []).rows, r.Holds d 3 w
+  kRead : ChainSound.C d w kl 0 = pf.read
+  kMsg : ChainSound.quadMsgs d w kl 14 = pf.kRounds
+  kCh : ∀ i, i < 14 → ChainSound.C d w (kl + i) 3 = ch (10 + i)
+  kFinal : ps.getD 2 0 = (kl + 14) * 8
+  pRows : ∀ r ∈ ((HighDeg.region 8).inst [lv, pl, 10] []).rows, r.Holds d 3 w
+  pClaim : ChainSound.C d w pl 0 = pf.eVal
+  pMsg : HighDegSound.msgs8 d w pl 0 10 = pf.prodRounds
+  pCh : ∀ i, i < 10 → ChainSound.C d w (pl + i) 1 = ch (24 + i)
+  pFinal : ps.getD 3 0 = (pl + 10) * 8
+  oRows : ∀ r ∈ (Chain.deg3Region.inst [lv, ol, 13] []).rows, r.Holds d 3 w
+  oZero : ChainSound.C d w ol 0 = 0
+  oMsg : ChainSound.cubicMsgs d w ol 13 = pf.ohRounds
+  oCh : ∀ i, i < 13 → ChainSound.C d w (ol + i) 4 = ch (48 + i)
+  oFinal : ps.getD 4 0 = (ol + 13) * 8
+
+/-- What the round chains need of the interpolation nodes `node`, the
+    inverse `inv` and the reading of the templates' constants: `node` is
+    `0, 1, x, x + 1` with `x` the reading of `Chain.nodeX` and `K = x^2 + x`
+    that of `Chain.nodeK`; the nodes pair as `x_{2m+1} = x_{2m} + 1`; the
+    degree-8 constants read as `x_{2m}`, `x_{2m}^2 + x_{2m}` and the
+    barycentric weights; `inv` inverts `K^4` and the product of the nine
+    degree-8 denominators. Over `BinExt320` with `domain_node` and
+    `Field::inverse` these are finite computations on `GF(2^64)` words. -/
+structure Nodes (d : Decode F) (node : Nat → F) (inv : F → F) : Prop where
+  n0 : node 0 = 0
+  n1 : node 1 = 1
+  n2 : node 2 = Limbs.eval d Chain.nodeX
+  n3 : node 3 = Limbs.eval d Chain.nodeX + 1
+  k : Limbs.eval d Chain.nodeK = Limbs.eval d Chain.nodeX * Limbs.eval d Chain.nodeX + Limbs.eval d Chain.nodeX
+  inv3 : inv (Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK *
+      Limbs.eval d Chain.nodeK) *
+    (Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK * Limbs.eval d Chain.nodeK) = 1
+  x : ∀ m, m < 5 → Limbs.eval d (gfL (HighDeg.node (2 * m))) = node (2 * m)
+  pair : ∀ m, m < 4 → node (2 * m + 1) = node (2 * m) + 1
+  c : ∀ m, m < 4 → Limbs.eval d (gfL (HighDeg.gadd (HighDeg.gmul (HighDeg.node (2 * m)) (HighDeg.node (2 * m)))
+    (HighDeg.node (2 * m)))) = node (2 * m) * node (2 * m) + node (2 * m)
+  wt : ∀ j, j < 9 → Limbs.eval d (gfL (HighDeg.weight 8 j)) *
+    Spine.Sumcheck.prodExcept 9 j (fun i => node j - node i) = 1
+  inv8 : inv (HighDegSound.D9 node) * HighDegSound.D9 node = 1
+
+/-- **The BinExtShout verifier, from the rows.** On every table satisfying
+    `Bs.template` at parameter words `ps` whose three round chains are
+    registered and recorded where `Placed` says, for every proof `pf` and
+    challenge stream `ch` recorded where the parameter words point,
+    `BinExtShout.verify` (at `spec`, nodes `node`, inverse `inv`) accepts and
+    returns the obligation the cells hold, with the indicator target in slot
+    `indTarget`. No round-chain hypothesis is left: the finals rows, the
+    `Chain.deg2`, `HighDeg.deg8` and `Chain.deg3` rows and the recorded
+    transcript give the whole verifier.
+
+    Who discharges the hypotheses: `hd`, `ho` per reading
+    (`CyclePieces.reading_lawful`, `CyclePieces.gates_one`); `hn` by the
+    field's nodes and inverse (finite facts over `BinExt320`); the transcript
+    cells `ht` … `hgamma` and `hpl` by the recorder and the registration of
+    `standard_unified.rs`. -/
+theorem verifies_rows (hd : d.Lawful) (ho : T d one = 1) (seg : Nat → Seg) (hw : seg 0 = w)
+    (h : (Bs.template.piece ps).Holds d seg) (node : Nat → F) (inv : F → F) (hn : Nodes d node inv)
+    (pf : Spine.BinExtShout.Proof F) (ch : Nat → F)
+    (ht : pf.tVal = pv d w ps 0) (he : pf.eVal = pv d w ps 1)
+    (hpf : pf.prodFinals = prodFinals.map (V d w ps)) (hoh : ∀ i : Fin 6, pf.ohFinals i = pv d w ps (14 + i))
+    (htauI : tauI.map (V d w ps) = Spine.BinExtShout.draws ch 0 10)
+    (hrI : rI.map (V d w ps) = Spine.BinExtShout.draws ch 24 10)
+    (htauM : tauM.map (V d w ps) = Spine.BinExtShout.draws ch 34 3)
+    (htauI2 : tauI2.map (V d w ps) = Spine.BinExtShout.draws ch 37 10)
+    (hz : (zM ++ zI).map (V d w ps) = Spine.BinExtShout.draws ch 48 13)
+    (hbeta : pv d w ps 5 = ch 47) (hgamma : pv d w ps 6 = ch 61)
+    (lv kl pl ol : Nat) (hpl : Placed d w ps pf ch lv kl pl ol) :
+    Spine.BinExtShout.verify node inv spec ch pf = some
+      { tauI := tauI.map (V d w ps), rK := Spine.BinExtShout.draws ch 10 14, rI := rI.map (V d w ps),
+        zM := zM.map (V d w ps), zI := zI.map (V d w ps), gammaInd := pv d w ps 6, read := pf.read,
+        tVal := pv d w ps 0, indTarget := X d w indTarget } :=
+  verifies hd ho seg hw h node inv pf ch ht he hpf hoh htauI hrI htauM htauI2 hz hbeta hgamma
+    (k_of_rows hd pf ch lv kl (ChainSound.deg2_rows _ hpl.kRows) hpl.kRead hpl.kMsg hpl.kCh hpl.kFinal)
+    (prod_of_rows hd pf ch lv pl hpl.pRows node inv hn.x hn.pair hn.c hn.wt hn.inv8 hpl.pClaim hpl.pMsg hpl.pCh
+      hpl.pFinal)
+    (oh_of_rows hd pf ch lv ol (ChainSound.deg3_rows _ hpl.oRows) node inv hn.n0 hn.n1 hn.n2 hn.n3 hn.k hn.inv3
+      hpl.oZero hpl.oMsg hpl.oCh hpl.oFinal)
 
 end Dsig.Sheetpan.BsSound
