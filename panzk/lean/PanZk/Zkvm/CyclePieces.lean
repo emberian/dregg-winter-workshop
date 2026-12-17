@@ -1,5 +1,7 @@
 import Dsig.Sheetpan.PinGateSound
 import Dsig.Sheetpan.TargetSound
+import Dsig.Sheetpan.FftSound
+import PanZk.Zkvm.BinExtRecursion
 import PanZk.Zkvm.BinExtVole
 
 /-!
@@ -56,5 +58,32 @@ theorem target_total (ps : List Nat) (seg : Nat → Seg)
       TargetSound.alphaV reading (seg 0) ps ^ 4 * TargetSound.acc reading (seg 0) ps (TargetSound.g ps 6) +
         TargetSound.X reading (seg 0) Target.base :=
   TargetSound.total_eq reading_lawful seg rfl h
+
+/-- The constant one of the FFT rows reads as `1`. -/
+theorem fft_one : FftSound.T reading Fft.one = 1 := by
+  simp only [FftSound.T, Limbs.eval, Fft.one, reading]; decide +kernel
+
+/-- The FFT rows' equality product is `eq_eval` of `dsig_binfield::poly`
+    (`BinExtRecursion.eqEvalChar2`). -/
+theorem fft_eq_prod : ∀ xs ys : List E,
+    FftSound.eqProd (FftSound.T reading Fft.one) xs ys = BinExtRecursion.eqEvalChar2 xs ys
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | x :: xs, y :: ys => by
+    rw [FftSound.eqProd, BinExtRecursion.eqEvalChar2, fft_eq_prod xs ys, fft_one]
+
+/-- **The FFT-GKR finals of a registered key, over `BinExt320`.** Any table
+    that satisfies `Fft.template` at parameter words naming a profile of
+    `Fft.profiles` passes, layer by layer, the final checks of
+    `Radix4FftGkrSpec::verify` (`FftSound.Walk`, whose equality products are
+    `eqEvalChar2` by `fft_eq_prod`), and its output slots hold the claims,
+    `r0` and the coefficient point. -/
+theorem fft_accepts (p : Fft.Profile) (hp : p ∈ Fft.profiles) (ps : List Nat) (seg : Nat → Seg)
+    (hps : ps.take 5 = p.header) (h : (Fft.template.piece ps).Holds reading seg) :
+    FftSound.Walk reading (seg 0) ps p 0 p.layers
+      ((List.range p.d).map fun i => FftSound.pv reading (seg 0) ps (7 + i))
+      (FftSound.pv reading (seg 0) ps 5) :=
+  FftSound.accepts reading_lawful p hp seg rfl hps h
 
 end PanZk.Zkvm.CyclePieces
