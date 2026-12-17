@@ -81,10 +81,11 @@ def dataRows (u : UniformPlanSpec) : Nat := u.totalRows - u.uniformRows
 /-- Log2 of words per row (`wordVars - f0`). -/
 def rowBits (u : UniformPlanSpec) : Nat := u.row.shape.wordVars - u.f0
 
-/-- Structural validity of a 128-bit hiding `ZKU1` plan: shipped row, `J ≥ 16` uniform rows
+/-- Structural validity of a hiding `ZKU1` plan: a row whose opening statement holds
+(`Row.OpeningSound`), `J ≥ 16` uniform rows
 strictly fewer than `2^f0`, and pad block strictly smaller than a row. -/
 def Valid (u : UniformPlanSpec) : Prop :=
-  u.row ∈ shippedRows ∧
+  u.row.OpeningSound ∧
   u.f0 ≤ u.row.shape.wordVars ∧
   uniformMinRows ≤ u.uniformRows ∧
   u.uniformRows < u.totalRows ∧

@@ -419,7 +419,7 @@ theorem verify_opening_sound_const (db : Nat) (r : Row) (hr : r ∈ shippedRows)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Dsig.ConcreteSecurity.Frac.ofDiv accPow.length AllCoinsPow.length ≤
       Dsig.ConcreteSecurity.Frac.twoNeg r.openingBits :=
-  verify_opening_sound db r hr root pf N hN claims hK hclLen merkleCollision
+  verify_opening_sound db r (Dsig.ConcreteSecurity.BinPcsPlan.shippedRows_opening_sound r hr) root pf N hN claims hK hclLen merkleCollision
     [constMember r.shape.wordVars r.shape.finalVars claims g]
     (fun m hm => by
       rw [List.mem_singleton.mp hm]
