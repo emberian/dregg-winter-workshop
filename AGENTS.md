@@ -85,7 +85,9 @@ the path its consumers read. A fresh clone runs `scripts/emit-all` once before a
 (on hbox or persvati: `EMIT_WRAP='env SWARM_MEM_MAX={cap}G swarm-build' scripts/emit-all`);
 `scripts/emit-all <job|family>` refreshes some, and `scripts/emit-all --check` reports which
 files on disk differ from what the sources emit. `scripts/hbox_verdict.sh` runs it as its `emit`
-step before the cargo steps.
+step before the cargo steps. A tree exported from HEAD (`git archive`, a hand-made copy for a
+remote box) holds none of them: run `scripts/emit-all` in it, or `scripts/emit-all --stage <dir>`
+to copy this checkout's as they are on disk (`scripts/hbox_gate.sh` does that).
 
 * When you change an emitter, commit the emitter and any pin of the artifact's hash; the
   artifact is ignored and `git commit -- <artifact>` refuses it. Run `scripts/emit-all <job>`
