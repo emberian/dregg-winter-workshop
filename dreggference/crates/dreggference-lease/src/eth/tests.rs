@@ -2,6 +2,16 @@
 use super::*;
 
 #[test]
+fn published_channel_is_private_before_custody() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let stage = private_stage(parent.path())?;
+    let published = parent.path().join("channel");
+    fs::rename(stage.path(), &published)?;
+    assert_eq!(published.metadata()?.permissions().mode() & 0o777, 0o700);
+    Ok(())
+}
+
+#[test]
 fn payer_mandate_interoperates_with_cast() -> Result<()> {
     // cast wallet sign, disposable scalar 1. The bytes are EIP-191
     // personal_sign bytes, distinct from a raw transaction signature.

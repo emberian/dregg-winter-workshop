@@ -1,27 +1,27 @@
 //! A fresh local Anvil per case. The fixture never accepts an RPC URL or
 //! payer credential from the caller. Only the escrow decides lease state.
 use super::{directory, now, put_json, ChildGuard};
-use crate::eth::{
+use anyhow::{bail, ensure, Context as _, Result};
+use dreggference_lease::eth::{
     address, atomic_write, encode, keccak, pad, qty, rpc, sign_transaction, turbo, word, Address,
     Bank, Lease, Word,
 };
-use anyhow::{bail, ensure, Context as _, Result};
 use rand::random;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::{
     fs,
     net::TcpListener,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
 
 const CHAIN: u64 = 31337;
-const PRICE: u128 = 1_000_000_000_000;
-const TICKS: u64 = 4;
-const MODEL: &str = crate::eth::MODEL_SHA;
+pub(super) const PRICE: u128 = 1_000_000_000_000;
+pub(super) const TICKS: u64 = 4;
+const MODEL: &str = dreggference_lease::eth::MODEL_SHA;
 const BALANCE: &str = "0xde0b6b3a7640000";
 
 fn bytes20(value: &Value) -> Result<Address> {
@@ -34,7 +34,16 @@ fn bytes20(value: &Value) -> Result<Address> {
     Ok(raw)
 }
 
-pub(super) fn compile(source: &str) -> Result<Vec<u8>> {
+pub(super) fn artifacts() -> Result<(Vec<u8>, Vec<u8>)> {
+    let kernel_path = std::env::var_os("DWW_ZKU1_INIT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../evm/artifacts/Zku1SemVmVerifier.init.bin")
+        });
+    let kernel =
+        fs::read(&kernel_path).with_context(|| format!("missing {}", kernel_path.display()))?;
+    let source = include_str!("../../../../evm/script/InferenceLease.sol");
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     directory(&dir.join("src"))?;
@@ -67,12 +76,13 @@ pub(super) fn compile(source: &str) -> Result<Vec<u8>> {
     let artifact: Value = serde_json::from_slice(&fs::read(
         dir.join("out/InferenceLease.sol/InferenceLease.json"),
     )?)?;
-    Ok(hex::decode(
+    let init = hex::decode(
         artifact["bytecode"]["object"]
             .as_str()
             .and_then(|s| s.strip_prefix("0x"))
             .context("Solidity creation bytecode")?,
-    )?)
+    )?;
+    Ok((init, kernel))
 }
 
 pub(super) struct Chain {
@@ -131,7 +141,7 @@ impl Chain {
         })
     }
 
-    fn call(&self, name: &str, args: Value) -> Result<Value> {
+    pub(super) fn call(&self, name: &str, args: Value) -> Result<Value> {
         rpc(&self.url, name, args)
     }
 
@@ -177,13 +187,18 @@ impl Chain {
 
     pub fn deploy(&self, root: &Path, code: &[u8], verifier: &[u8]) -> Result<Order> {
         let (order, secret, bank) = self.fund_order(root, code, verifier)?;
-        crate::eth::admit(&bank, root, &order.channel, &secret)?;
+        dreggference_lease::eth::admit(&bank, root, &order.channel, &secret)?;
         Ok(order)
     }
 
     // Stop at the browser handoff so the service test can exercise the
     // real grant admission boundary against this same funded contract.
-    fn fund_order(&self, root: &Path, code: &[u8], verifier: &[u8]) -> Result<(Order, Word, Bank)> {
+    pub(super) fn fund_order(
+        &self,
+        root: &Path,
+        code: &[u8],
+        verifier: &[u8],
+    ) -> Result<(Order, Word, Bank)> {
         directory(root)?;
         directory(&root.join("leases"))?;
         let p12 = bytes20(&self.send(None, verifier)?["contractAddress"])?;
@@ -278,10 +293,6 @@ impl Chain {
     }
 }
 
-#[cfg(test)]
-#[path = "eth_supervisor.rs"]
-mod eth_supervisor;
-
 pub(super) struct Order {
     pub payer_key: Word,
     pub signer: Address,
@@ -298,6 +309,25 @@ pub(super) struct Order {
 }
 
 impl Order {
+    // Independent browser frames for the supervisor and cold CLI tests.
+    #[cfg(test)]
+    #[allow(dead_code)] // The buyer-driver binary gets real frames over DPW.
+    pub(super) fn frame(&self, lease: &Lease, tick: u8) -> Vec<u8> {
+        let mut point = self.opening[..32].to_vec();
+        for _ in u64::from(tick)..TICKS {
+            point = turbo(&[&b"DRGPW12\x01"[..], &self.domain, &point].concat()).to_vec();
+        }
+        let app = turbo(&[&b"DRGPAYW/v1"[..], &lease.root, &self.domain].concat());
+        [
+            &b"DTIK0001"[..],
+            &app,
+            &lease.scope,
+            &u32::from(tick).to_le_bytes(),
+            &point,
+        ]
+        .concat()
+    }
+
     fn open(&self, chain: &Chain, bank: &Bank, expiry: u64) -> Result<()> {
         let data = [
             &keccak(b"open(bytes32,bytes32,uint64,uint64)")[..4],

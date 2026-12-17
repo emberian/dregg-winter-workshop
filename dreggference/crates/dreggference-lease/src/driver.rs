@@ -1,6 +1,7 @@
 //! Private integration runner. The live DPW buyer, encrypted worker,
 //! execution of the generated lease program, and contract are unmodified.
 //! Each case has a fresh Anvil instance and disposable payer and worker.
+mod fixture;
 mod local_chain;
 mod stream;
 
@@ -10,40 +11,17 @@ use crate::{
     eth::{self, Bank, Word},
 };
 use anyhow::{bail, ensure, Context as _, Result};
+use fixture::{directory, now, put_json, ChildGuard};
 use local_chain::{Chain, Order};
-use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Output, Stdio},
 };
-
-const ESCROW: &str = include_str!("../../../evm/script/InferenceLease.sol");
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-fn now() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
-fn directory(path: &Path) -> Result<()> {
-    fs::DirBuilder::new().mode(0o700).create(path)?;
-    Ok(())
-}
-fn put_json(path: &Path, obj: &impl Serialize) -> Result<()> {
-    eth::atomic_write(path, &serde_json::to_vec(obj)?)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -462,15 +440,7 @@ pub fn run(args: &[String]) -> Result<()> {
         env::var_os("PRIVATE_SKETCH_DIR").is_some(),
         "provide a warm private sketch"
     );
-    let code = local_chain::compile(ESCROW)?;
-    let kernel_path = env::var_os("DWW_ZKU1_INIT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../evm/artifacts/Zku1SemVmVerifier.init.bin")
-        });
-    let kernel =
-        fs::read(&kernel_path).with_context(|| format!("missing {}", kernel_path.display()))?;
+    let (code, kernel) = local_chain::artifacts()?;
     for case in cases {
         let tmp = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))

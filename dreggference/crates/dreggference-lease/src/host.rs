@@ -224,7 +224,7 @@ impl Evidence {
             "crs_seed":hex::encode(b"dreggference/stream-reinspire/v1")
         });
         // Freeze exactly the decoded records that were authenticated above.
-        let snapshot = tempfile::tempdir_in(root)?;
+        let snapshot = eth::private_stage(root)?;
         let dir = snapshot.path();
         once(dir, "request.json", &query)?;
         once(dir, "receipt.json", &reply)?;

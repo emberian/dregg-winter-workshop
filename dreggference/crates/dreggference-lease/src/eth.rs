@@ -17,7 +17,7 @@ use sha3::{
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -38,6 +38,14 @@ pub const MODEL_SHA: &str = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4
 const CHAIN: u64 = 31337;
 const SEPOLIA: u64 = 11155111;
 const MIN_REMAINING: u64 = 3600;
+
+/// This directory can become a durable channel by rename. Preserve the
+/// custody invariant even when the parent process started with umask 002.
+pub(crate) fn private_stage(parent: &Path) -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
 
 pub fn turbo(data: &[u8]) -> Word {
     let mut hash = TurboShake256::from_core(TurboShake256Core::new(0x1f));
@@ -179,19 +187,40 @@ pub fn rpc(url: &str, method: &str, params: Value) -> Result<Value> {
 }
 
 fn request(agent: &ureq::Agent, url: &str, method: &str, params: Value) -> Result<Value> {
-    bounded_request(agent,url,method,params,512 << 10)
+    bounded_request(agent, url, method, params, 512 << 10)
 }
 
 /// Read-only public activity feed. This endpoint is independent of the
 /// settlement service's operator-selected provider, account and secrets.
-pub fn read_sepolia(method:&str,params:Value) -> Result<Value> {
+pub fn read_sepolia(method: &str, params: Value) -> Result<Value> {
     static FEED: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(client);
-    ensure!(matches!(method, "eth_chainId" | "eth_getBlockByNumber" | "eth_getLogs"
-        | "eth_getTransactionByHash" | "eth_getTransactionReceipt"), "unsupported activity method");
-    bounded_request(&FEED,"https://ethereum-sepolia-rpc.publicnode.com",method,params,8 << 20)
+    ensure!(
+        matches!(
+            method,
+            "eth_chainId"
+                | "eth_getBlockByNumber"
+                | "eth_getLogs"
+                | "eth_getTransactionByHash"
+                | "eth_getTransactionReceipt"
+        ),
+        "unsupported activity method"
+    );
+    bounded_request(
+        &FEED,
+        "https://ethereum-sepolia-rpc.publicnode.com",
+        method,
+        params,
+        8 << 20,
+    )
 }
 
-fn bounded_request(agent: &ureq::Agent, url: &str, method: &str, params: Value, limit:usize) -> Result<Value> {
+fn bounded_request(
+    agent: &ureq::Agent,
+    url: &str,
+    method: &str,
+    params: Value,
+    limit: usize,
+) -> Result<Value> {
     let body = json!({"jsonrpc":"2.0", "id":1,"method":method,"params":params});
     let reply = agent
         .post(url)
@@ -200,7 +229,10 @@ fn bounded_request(agent: &ureq::Agent, url: &str, method: &str, params: Value, 
         .map_err(|_| anyhow!("RPC {method} unavailable"))?;
     ensure!(reply.status() == 200, "unexpected RPC status");
     let mut buf = Vec::new();
-    reply.into_reader().take((limit+1) as u64).read_to_end(&mut buf)?;
+    reply
+        .into_reader()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut buf)?;
     ensure!(buf.len() <= limit, "RPC response too large");
     let mut result: Value = serde_json::from_slice(&buf)?;
     ensure!(
@@ -318,7 +350,7 @@ impl Bank {
             "native-deployment.json"
         };
         let cfg: Deployment = serde_json::from_slice(&read(&root.join(name), 4096)?)
-            .map_err(|_|anyhow!("invalid deployment configuration"))?;
+            .map_err(|_| anyhow!("invalid deployment configuration"))?;
         ensure!(service || cfg.chain_id == CHAIN, "local Anvil only");
         service::endpoint(cfg.chain_id, &cfg.rpc)?;
         ensure!(
@@ -347,7 +379,9 @@ impl Bank {
     }
 
     pub fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        if self.chain != CHAIN {
+        if self.chain == CHAIN {
+            loopback(&self.url)?;
+        } else {
             ensure!(
                 matches!(
                     method,
@@ -525,15 +559,14 @@ pub fn admit(bank: &Bank, root: &Path, channel: &Word, secret: &Word) -> Result<
     let lease = bank.authenticate(channel, secret)?;
     let leases = root.join("leases");
     if !leases.try_exists()? {
-        fs::create_dir(&leases)?;
-        fs::set_permissions(&leases, fs::Permissions::from_mode(0o700))?;
+        fs::DirBuilder::new().mode(0o700).create(&leases)?;
         File::open(root)?.sync_all()?;
     }
     let _guard = lock(&leases)?;
     collection::capacity(bank, root)?;
     let dest = leases.join(hex::encode(channel));
     ensure!(!dest.try_exists()?, "lease already admitted");
-    let stage = tempfile::tempdir_in(&leases)?;
+    let stage = private_stage(&leases)?;
     atomic_write(
         &stage.path().join("credit"),
         &[channel.as_slice(), &[0]].concat(),
