@@ -243,7 +243,7 @@ theorem tooth_insufficient_qrom_headroom_rejected (u : UniformPlanConfig)
 
 /-! ## 2. Multi-Coprocessor Transcript Chaining & Disjoint Mask-Bank Conservation -/
 
-/-- All 11 `SemVmZkProof` / `ZkSlab` `run_hidden` coprocessor families chained in-circuit. -/
+/-- All 12 `SemVmZkProof` / `ZkSlab` `run_hidden` coprocessor families chained in-circuit. -/
 inductive CoprocessorFamily where
   | entryWordAnd      -- 0: `WordAndCo` ("entry")
   | raggedSimdWordAnd -- 1: `RaggedSimdWordAndCo` ("regions")
@@ -256,6 +256,7 @@ inductive CoprocessorFamily where
   | wiring            -- 8: `Wiring` (public statement pins)
   | channel           -- 9: `ChannelCo` (zero-column UFD capability channel)
   | twist             -- 10: `UmemTwistCo` / `TwistCo` (mutable RAM)
+  | intMul            -- 11: `IntMulCo` (64×64 → 128-bit integer multiplications)
   deriving DecidableEq, Repr
 
 def CoprocessorFamily.ofTag? : Nat → Option CoprocessorFamily
@@ -270,6 +271,7 @@ def CoprocessorFamily.ofTag? : Nat → Option CoprocessorFamily
   | 8 => some .wiring
   | 9 => some .channel
   | 10 => some .twist
+  | 11 => some .intMul
   | _ => none
 
 /-- Descriptor of one active `run_hidden` coprocessor step in a child's `0x30` word-duplex stream. -/
@@ -287,7 +289,7 @@ def CoprocessorStep.slots (s : CoprocessorStep) : Nat :=
 private def checkCopStepsAux : Nat → Nat → List CoprocessorStep → Option Nat
   | _, curBase, [] => some curBase
   | expectedIdx, curBase, s :: rest =>
-    if s.runIdx == expectedIdx && s.familyTag ≤ 10 && s.maskBase == curBase then
+    if s.runIdx == expectedIdx && s.familyTag ≤ 11 && s.maskBase == curBase then
       checkCopStepsAux (expectedIdx + 1) (curBase + s.slots) rest
     else
       none
@@ -319,7 +321,7 @@ private theorem checkCopStepsAux_sound :
     ∀ (steps : List CoprocessorStep) (idx base total : Nat),
       checkCopStepsAux idx base steps = some total →
       steps.map CoprocessorStep.runIdx = (List.range steps.length).map (idx + ·) ∧
-      (∀ s ∈ steps, s.familyTag ≤ 10 ∧ (CoprocessorFamily.ofTag? s.familyTag).isSome) ∧
+      (∀ s ∈ steps, s.familyTag ≤ 11 ∧ (CoprocessorFamily.ofTag? s.familyTag).isSome) ∧
       total = base + (steps.map CoprocessorStep.slots).sum ∧
       (∀ i (hi : i < steps.length) j (hj : j < steps.length), i < j →
         (steps[i]).maskBase + (steps[i]).slots ≤ (steps[j]).maskBase) ∧
@@ -345,8 +347,8 @@ private theorem checkCopStepsAux_sound :
       have htagSome : (CoprocessorFamily.ofTag? s.familyTag).isSome := by
         have : s.familyTag = 0 ∨ s.familyTag = 1 ∨ s.familyTag = 2 ∨ s.familyTag = 3 ∨
             s.familyTag = 4 ∨ s.familyTag = 5 ∨ s.familyTag = 6 ∨ s.familyTag = 7 ∨
-            s.familyTag = 8 ∨ s.familyTag = 9 ∨ s.familyTag = 10 := by omega
-        rcases this with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9 | h10 <;>
+            s.familyTag = 8 ∨ s.familyTag = 9 ∨ s.familyTag = 10 ∨ s.familyTag = 11 := by omega
+        rcases this with h0 | h1 | h2 | h3 | h4 | h5 | h6 | h7 | h8 | h9 | h10 | h11 <;>
           simp [CoprocessorFamily.ofTag?, *]
       have hrange : (List.range (rest.length + 1)).map (idx + ·) =
           idx :: (List.range rest.length).map (idx + 1 + ·) := by
