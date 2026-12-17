@@ -1989,6 +1989,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dregg-toolcall"
+version = "0.1.0"
+dependencies = [
+ "dregg-authmesh",
+ "dsig-field",
+ "zeroize",
+]
+
+[[package]]
 name = "dreggference-eth-decision"
 version = "0.1.0"
 
