@@ -69,4 +69,16 @@ fn main() {
         ],
         "slab_intmul",
     );
+    // `ArxCo`'s receiver (dsig-v2/lean/Dsig/Verifier/ArxC.lean); `src/arx/lean.rs` supplies its
+    // operations over the multiplier's arena.
+    lean_c_link::link(
+        &std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../lean"),
+        "Dsig/Verifier/ArxC.lean",
+        &[
+            ("ax_words_ok", "uint8_t %(uint64_t)"),
+            ("ax_receive", "uint64_t %(uint64_t,uint64_t)"),
+            ("ax_lag_tab", "uint64_t %(uint64_t,uint64_t,uint64_t)"),
+        ],
+        "slab_arx",
+    );
 }

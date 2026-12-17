@@ -2,7 +2,9 @@
 //! linked by `build.rs` as `slab_intmul`. This module supplies the operations the compiled code
 //! calls (`im_mul`, ..., `im_assert_zero`) over an [`Arena`] in the mode of an [`Algebra`], so
 //! that one compiled receiver serves the transparent and the hiding mode. [`receive`] runs it for
-//! `IntMulCo::verify_in` on the statement words of [`plan_words`].
+//! `IntMulCo::verify_in` on the statement words of [`plan_words`]. The [`Arena`] serves the
+//! compiled `ArxCo` receiver as well (`crate::arx`'s `lean` module), whose operations are these
+//! and a few public constants.
 //! `Dsig.Verifier.IntMulCSound` proves each compiled kernel equal to its sum at the model
 //! instance, whose operations are those of a commutative ring and whose scratch list is a list;
 //! what this module must do for that to describe a run is (the kernel contract):
@@ -100,8 +102,9 @@ pub(crate) struct Arena<'a, A: Algebra> {
     eq_reads: HashMap<(u64, u64), u8>,
 }
 
-const ZERO_H: u64 = 0;
-const ONE_H: u64 = 1;
+/// The handles of zero and one in every evaluation.
+pub(crate) const ZERO_H: u64 = 0;
+pub(crate) const ONE_H: u64 = 1;
 
 impl<'a, A: Algebra> Arena<'a, A> {
     pub(crate) fn new(alg: &'a mut A, tx: &'a mut BinTranscript, labels: Labels, sent: &'a [BinExt], words: &'a [u64]) -> Self {
@@ -125,7 +128,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         (self.vals.len() - 1) as u64
     }
 
-    fn pubv(&mut self, x: BinExt) -> u64 {
+    pub(crate) fn pubv(&mut self, x: BinExt) -> u64 {
         if x == BinExt::ZERO {
             return ZERO_H;
         }
@@ -143,7 +146,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// The public value of handle `h`; a carried value fails the evaluation.
-    fn public(&mut self, h: u64) -> BinExt {
+    pub(crate) fn public(&mut self, h: u64) -> BinExt {
         match self.val(h) {
             Slot::Pub(x) => x,
             Slot::Hid(_) => {
@@ -153,7 +156,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         }
     }
 
-    fn add(&mut self, a: u64, b: u64) -> u64 {
+    pub(crate) fn add(&mut self, a: u64, b: u64) -> u64 {
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => b,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => a,
@@ -163,7 +166,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         }
     }
 
-    fn mul(&mut self, a: u64, b: u64) -> u64 {
+    pub(crate) fn mul(&mut self, a: u64, b: u64) -> u64 {
         match (self.val(a), self.val(b)) {
             (Slot::Pub(x), _) if x == BinExt::ZERO => ZERO_H,
             (_, Slot::Pub(y)) if y == BinExt::ZERO => ZERO_H,
@@ -177,7 +180,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// The scratch entry `i` read through the token `tk`.
-    fn entry(&mut self, tk: u64, i: u64) -> u64 {
+    pub(crate) fn entry(&mut self, tk: u64, i: u64) -> u64 {
         if i >= tk || tk > self.scratch.len() as u64 {
             self.failed = true;
             return ZERO_H;
@@ -186,7 +189,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
     }
 
     /// `eq(x[b .. b + n], i)` over the public scratch entries below `tk`, as a handle.
-    fn eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+    pub(crate) fn eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
         if n > 64 || b.checked_add(n).is_none_or(|e| e > tk) || tk > self.scratch.len() as u64 {
             self.failed = true;
             return ZERO_H;
@@ -227,7 +230,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.pubv(v)
     }
 
-    fn push(&mut self, tk: u64, h: u64) -> u64 {
+    pub(crate) fn push(&mut self, tk: u64, h: u64) -> u64 {
         if tk != self.scratch.len() as u64 || (h as usize) >= self.vals.len() {
             self.failed = true;
             return self.scratch.len() as u64;
@@ -236,7 +239,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.scratch.len() as u64
     }
 
-    fn recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
+    pub(crate) fn recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
         let k = k as usize;
         let label = self.labels.get(tag as usize).copied().flatten();
         if tk != self.scratch.len() as u64 || self.at + k > self.sent.len() || label.is_none() {
@@ -261,7 +264,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.scratch.len() as u64
     }
 
-    fn draw(&mut self, tk: u64) -> u64 {
+    pub(crate) fn draw(&mut self, tk: u64) -> u64 {
         if tk != self.scratch.len() as u64 {
             self.failed = true;
             return self.scratch.len() as u64;
@@ -272,7 +275,7 @@ impl<'a, A: Algebra> Arena<'a, A> {
         self.scratch.len() as u64
     }
 
-    fn assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+    pub(crate) fn assert_zero(&mut self, tk: u64, h: u64) -> u64 {
         let ok = match self.val(h) {
             Slot::Pub(x) => x == BinExt::ZERO,
             Slot::Hid(v) => self.alg.zero(v),
@@ -281,6 +284,40 @@ impl<'a, A: Algebra> Arena<'a, A> {
             self.failed = true;
         }
         tk
+    }
+
+    /// Word `i` of the statement, zero past it.
+    pub(crate) fn word(&self, i: u64) -> u64 {
+        self.words.get(i as usize).copied().unwrap_or(0)
+    }
+
+    /// Mark the evaluation failed; the handle of zero.
+    pub(crate) fn fail(&mut self) -> u64 {
+        self.failed = true;
+        ZERO_H
+    }
+
+    /// Whether the evaluation failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether every value of the proof was received.
+    pub(crate) fn all_received(&self) -> bool {
+        self.at == self.sent.len()
+    }
+
+    /// The scratch list's handles.
+    pub(crate) fn scratch(&self) -> &[u64] {
+        &self.scratch
+    }
+
+    /// The value of handle `h` as the mode carries it.
+    pub(crate) fn carried(&mut self, h: u64) -> A::V {
+        match self.val(h) {
+            Slot::Pub(x) => A::V::from(x),
+            Slot::Hid(v) => v,
+        }
     }
 
     /// Run `f` on this arena's address; the value of the scratch list's last entry after the
@@ -405,11 +442,7 @@ pub(crate) fn receive<A: Algebra>(
         return None;
     }
     let hs: Vec<u64> = arena.scratch[t as usize - tail..].to_vec();
-    let mut carried = |h: u64| match arena.val(h) {
-        Slot::Pub(x) => A::V::from(x),
-        Slot::Hid(v) => v,
-    };
-    let (seg_val, mask_val) = (carried(hs[0]), carried(hs[1]));
+    let (seg_val, mask_val) = (arena.carried(hs[0]), arena.carried(hs[1]));
     let seg_point: Vec<BinExt> = hs[2..2 + 6 + m].iter().map(|&h| arena.public(h)).collect();
     let mask_point: Vec<BinExt> = hs[2 + 6 + m..].iter().map(|&h| arena.public(h)).collect();
     (!arena.failed).then_some(Received { seg_val, mask_val, seg_point, mask_point })

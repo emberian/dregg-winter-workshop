@@ -173,6 +173,8 @@ pub enum ArxError {
     OuterFinal,
     /// The positions sumcheck does not end at `W~(rho) X~(r_i, rho)`.
     PositionsFinal,
+    /// The receiver compiled from Lean did not accept: one of its checks did not hold.
+    Refused,
 }
 
 /// A Lean-emitted program with its slot layout.
@@ -1149,6 +1151,15 @@ impl<'a> ArxCo<'a> {
     /// The zerocheck's row point `tau` (its pinned prefix, then the drawn coordinates) and the
     /// scalar `alpha` whose powers weigh the parts.
     fn bind(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(Vec<BinExt>, BinExt), ArxError> {
+        self.absorb_header(layout, h)?;
+        let vars = self.row_vars();
+        let mut drawn = h.draw_challenges(vars - vars.min(skip::PINNED) + 1);
+        let alpha = drawn.pop().expect("one challenge at least");
+        Ok((skip::domain().tau(vars, &drawn), alpha))
+    }
+
+    /// The public header: the layout checked, the program and the parts' segments absorbed.
+    fn absorb_header(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<(), ArxError> {
         self.check_layout(layout)?;
         h.absorb_header(LABEL_PROGRAM, self.program.bytes());
         h.absorb_small(LABEL_PARAMS, &[self.program.width as u8, self.parts.len() as u8]);
@@ -1159,10 +1170,7 @@ impl<'a> ArxCo<'a> {
                 h.absorb_word(LABEL_PARAMS, seg_b.0 as u64);
             }
         }
-        let vars = self.row_vars();
-        let mut drawn = h.draw_challenges(vars - vars.min(skip::PINNED) + 1);
-        let alpha = drawn.pop().expect("one challenge at least");
-        Ok((skip::domain().tau(vars, &drawn), alpha))
+        Ok(())
     }
 
     /// Group variables of a part: its instances over the instances of a row.
@@ -1565,6 +1573,7 @@ impl SendPtr {
 }
 
 mod lanes;
+mod lean;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,372 @@
+//! [`ArxCo`]'s receiver compiled from Lean: `dsig-v2/lean/Dsig/Verifier/ArxC.lean`, linked by
+//! `build.rs` as `slab_arx`. This module writes the statement's words (`ArxC`'s module doc, "The
+//! statement's words") and supplies the operations the compiled code calls (`ax_mul`, ...,
+//! `ax_assert_zero`) over the multiplier's [`Arena`] in the mode of an [`Algebra`], so one
+//! compiled receiver serves the transparent and the hiding mode.
+//!
+//! The kernel contract is `crate::intmul_lean`'s for the operations the two share (`mul`, `add`,
+//! `sub`, `zero`, `one`, `eq_idx`, `word`, `push`, `get`, `recv`, `draw`, `assert_zero`), and:
+//!
+//! * `ax_inv(h)`: the inverse of a public `h` (`BinExt::inverse`); a carried `h` fails the
+//!   evaluation.
+//! * `ax_node(i)`: `Field::domain_node(i)`, the nodes of `poly::interpolate_at`.
+//! * `ax_skip_pt(j)`: [`skip::SkipDomain::point`] `j` for `j < 256` (Lean `skipPoint`);
+//!   `ax_pin_pt(i)`: `pin_point[i]` for `i < 8` (Lean `pinPoint`). Past them the evaluation
+//!   fails.
+use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::field::Field as _;
+
+use super::{
+    ArxCo, ArxError, ArxOp, ArxProof, LABEL_FINALS, LABEL_POSITIONS, LABEL_ROWS, LABEL_SKIP, LABEL_VALUE, Sh,
+};
+use crate::hidden::{Algebra, PublicHeader};
+use crate::intmul_lean::{Arena, Labels, ONE_H, ZERO_H};
+use crate::layout::Layout;
+use crate::skip;
+
+unsafe extern "C" {
+    fn ax_words_ok(cx: u64) -> u8;
+    fn ax_receive(cx: u64, t: u64) -> u64;
+}
+
+/// The messages by tag (`ArxC`'s `recv` tags), all carried by the mode.
+const LABELS: Labels = &[
+    Some((LABEL_SKIP, false)),
+    Some((LABEL_ROWS, false)),
+    Some((LABEL_FINALS, false)),
+    Some((LABEL_POSITIONS, false)),
+    Some((LABEL_VALUE, false)),
+];
+
+/// A lin term's shift as `ArxC` reads it: tag `256 + k`.
+fn shift_code(s: Sh) -> u64 {
+    match s {
+        Sh::Id => 0,
+        Sh::Rotr(k) => 256 + u64::from(k),
+        Sh::Shr(k) => 512 + u64::from(k),
+        Sh::Shl(k) => 768 + u64::from(k),
+    }
+}
+
+impl ArxCo<'_> {
+    /// The statement's words of `ArxC`'s module doc: the counts, `A`, `sa`, `sb`, `kv`, the
+    /// parts' sizes, the ops, the outputs, every register's word on a zero slot, the lin terms.
+    pub(crate) fn statement_words(&self) -> Vec<u64> {
+        let p = self.program;
+        let (sa, sb) = p.sub;
+        let mut terms: Vec<u64> = Vec::new();
+        let mut ops: Vec<u64> = Vec::with_capacity(4 * p.ops.len());
+        let mut c0: Vec<u64> = vec![0; p.inputs];
+        for op in &p.ops {
+            let (rec, c) = match op {
+                ArxOp::Add(i, j) => ([0, *i as u64, *j as u64, 0], c0[*i] ^ c0[*j]),
+                ArxOp::AddC(i, c) => ([1, *i as u64, *c, 0], c0[*i] ^ c),
+                ArxOp::Lin(c, ts) => {
+                    let first = terms.len() as u64 / 2;
+                    for &(r, s) in ts {
+                        terms.extend([r as u64, shift_code(s)]);
+                    }
+                    ([2, *c, first, ts.len() as u64], ts.iter().fold(*c, |acc, &(r, s)| acc ^ s.apply(c0[r], p.width)))
+                }
+                ArxOp::AndX(i, j, k) => ([3, *i as u64, *j as u64, *k as u64], c0[*k]),
+                ArxOp::Mul(i, j) => ([4, *i as u64, *j as u64, 0], 0),
+                ArxOp::MulHi(i, j) => ([5, *i as u64, *j as u64, 0], 0),
+                ArxOp::Copy(i) => ([6, *i as u64, 0, 0], 0),
+            };
+            ops.extend(rec);
+            c0.push(c);
+        }
+        let mut out = vec![
+            p.width as u64,
+            p.inputs as u64,
+            p.ops.len() as u64,
+            p.outputs.len() as u64,
+            self.parts.len() as u64,
+            p.advice as u64,
+            sa as u64,
+            sb.unwrap_or(0) as u64,
+            p.k_vars() as u64,
+            terms.len() as u64 / 2,
+        ];
+        out.extend(self.parts.iter().map(|part| u64::from(part.instances.trailing_zeros())));
+        out.extend(ops);
+        out.extend(p.outputs.iter().map(|&o| o as u64));
+        out.extend(c0);
+        out.extend(terms);
+        out
+    }
+
+    /// The receiver compiled from Lean (`ArxC.receive`) after the public header, on the
+    /// statement's words and the proof's values in the order it receives them.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn verify_lean<A: Algebra>(
+        &self,
+        layout: &Layout,
+        proof: &ArxProof,
+        a: &mut A,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, ArxError> {
+        self.absorb_header(layout, &mut PublicHeader::new(t))?;
+        let p = self.program;
+        let parts = self.parts.len();
+        let vars = self.row_vars();
+        let positions = p.sub.0 + p.half_vars();
+        let per = self.values_per_part();
+        let shaped = proof.skip.skip.len() == skip::BITS
+            && proof.skip.rows.len() == vars
+            && proof.skip.rows.iter().all(|m| m.len() == 3)
+            && proof.finals.len() == parts
+            && proof.positions.len() == positions
+            && proof.positions.iter().all(|m| m.len() == 2)
+            && proof.values.len() == per * parts;
+        if !shaped {
+            return Err(ArxError::ProofShape);
+        }
+        let mut sent = proof.skip.skip.clone();
+        sent.extend(proof.skip.rows.iter().flatten());
+        sent.extend(proof.finals.iter().flatten());
+        sent.extend(proof.positions.iter().flatten());
+        sent.extend(&proof.values);
+        let words = self.statement_words();
+        let mut arena = Arena::new(a, t, LABELS, &sent, &words);
+        // SAFETY: the compiled code reaches the arena only through the operations below, each
+        // given `cx`; the arena is not otherwise used until the call returns.
+        if call(&mut arena, |cx| u64::from(unsafe { ax_words_ok(cx) })) != 1 || arena.failed() {
+            return Err(ArxError::Malformed("statement words"));
+        }
+        // SAFETY: as above.
+        let tk = call(&mut arena, |cx| unsafe { ax_receive(cx, 0) }) as usize;
+        let tail = vars + positions + per * parts;
+        if arena.failed() || !arena.all_received() || tk != arena.scratch().len() || tk < tail {
+            return Err(ArxError::Refused);
+        }
+        let hs: Vec<u64> = arena.scratch()[tk - tail..].to_vec();
+        let point: Vec<BinExt> = hs[..vars].iter().map(|&h| arena.public(h)).collect();
+        let rho: Vec<BinExt> = hs[vars..vars + positions].iter().map(|&h| arena.public(h)).collect();
+        let values: Vec<A::V> = hs[vars + positions..].iter().map(|&h| arena.carried(h)).collect();
+        if arena.failed() {
+            return Err(ArxError::Refused);
+        }
+        Ok(self.claims(layout, &rho, &point[p.k_vars() - 1..], &values))
+    }
+}
+
+/// Run `f` with the address the operations below take as `cx`.
+fn call<A: Algebra>(arena: &mut Arena<'_, A>, f: impl FnOnce(u64) -> u64) -> u64 {
+    let mut ops: &mut dyn AxOps = arena;
+    let cx = &mut ops as *mut &mut dyn AxOps as usize as u64;
+    f(cx)
+}
+
+/// The operations of one evaluation, behind the address the compiled code carries.
+trait AxOps {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64;
+    fn op_add(&mut self, a: u64, b: u64) -> u64;
+    fn op_inv(&mut self, h: u64) -> u64;
+    fn op_node(&mut self, i: u64) -> u64;
+    fn op_skip_pt(&mut self, j: u64) -> u64;
+    fn op_pin_pt(&mut self, i: u64) -> u64;
+    fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64;
+    fn op_word(&mut self, i: u64) -> u64;
+    fn op_push(&mut self, tk: u64, h: u64) -> u64;
+    fn op_get(&mut self, tk: u64, i: u64) -> u64;
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
+    fn op_draw(&mut self, tk: u64) -> u64;
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
+}
+
+impl<A: Algebra> AxOps for Arena<'_, A> {
+    fn op_mul(&mut self, a: u64, b: u64) -> u64 {
+        self.mul(a, b)
+    }
+    fn op_add(&mut self, a: u64, b: u64) -> u64 {
+        self.add(a, b)
+    }
+    fn op_inv(&mut self, h: u64) -> u64 {
+        let x = self.public(h);
+        self.pubv(x.inverse())
+    }
+    fn op_node(&mut self, i: u64) -> u64 {
+        self.pubv(BinExt::domain_node(i))
+    }
+    fn op_skip_pt(&mut self, j: u64) -> u64 {
+        if j >= 2 * skip::BITS as u64 {
+            return self.fail();
+        }
+        self.pubv(skip::domain().point(j as usize))
+    }
+    fn op_pin_pt(&mut self, i: u64) -> u64 {
+        if i >= skip::PINNED as u64 {
+            return self.fail();
+        }
+        self.pubv(skip::domain().pin_point[i as usize])
+    }
+    fn op_eq_idx(&mut self, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+        self.eq_idx(tk, b, n, i)
+    }
+    fn op_word(&mut self, i: u64) -> u64 {
+        self.word(i)
+    }
+    fn op_push(&mut self, tk: u64, h: u64) -> u64 {
+        self.push(tk, h)
+    }
+    fn op_get(&mut self, tk: u64, i: u64) -> u64 {
+        self.entry(tk, i)
+    }
+    fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64 {
+        self.recv(tk, tag, k)
+    }
+    fn op_draw(&mut self, tk: u64) -> u64 {
+        self.draw(tk)
+    }
+    fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64 {
+        self.assert_zero(tk, h)
+    }
+}
+
+/// The operations an evaluation's compiled code was given.
+///
+/// # Safety
+/// `cx` is the address [`call`] passed for the duration of its call into the compiled code, and
+/// nothing else borrows the arena meanwhile.
+unsafe fn ops<'b>(cx: u64) -> &'b mut dyn AxOps {
+    unsafe { &mut **(cx as usize as *mut &mut dyn AxOps) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_mul(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_mul(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_add(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+
+/// `a - b`, which is `a + b` in characteristic two.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_sub(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_zero(_cx: u64) -> u64 {
+    ZERO_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_one(_cx: u64) -> u64 {
+    ONE_H
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_inv(cx: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_inv(h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_node(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_node(i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_skip_pt(cx: u64, j: u64) -> u64 {
+    unsafe { ops(cx) }.op_skip_pt(j)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_pin_pt(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_pin_pt(i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_eq_idx(cx: u64, tk: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_eq_idx(tk, b, n, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_word(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_word(i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_push(cx: u64, tk: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_push(tk, h)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_get(cx: u64, tk: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_get(tk, i)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_recv(cx: u64, tk: u64, tag: u64, k: u64) -> u64 {
+    unsafe { ops(cx) }.op_recv(tk, tag, k)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_draw(cx: u64, tk: u64) -> u64 {
+    unsafe { ops(cx) }.op_draw(tk)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ax_assert_zero(cx: u64, tk: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_assert_zero(tk, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hidden::{Coprocessor, Plain, Tx};
+    use crate::slab::Bits;
+    use dsig_field::rng::XofRng;
+
+    const PROGRAMS: [&[u8]; 3] = [
+        include_bytes!("../../descriptors/blake3_compress.arxp"),
+        include_bytes!("../../descriptors/sha256_compress.arxp"),
+        include_bytes!("../../descriptors/sha512_compress.arxp"),
+    ];
+
+    /// The compiled receiver and `verify_in` take the same proofs to the same claims and leave
+    /// the transcript in the same state, on the three hash programs at one part and at three
+    /// parts; with one sent value changed, both refuse.
+    #[test]
+    fn the_compiled_receiver_is_verify_in() {
+        for bytes in PROGRAMS {
+            let p = super::super::ArxProgram::from_bytes(bytes).unwrap();
+            for n in [p.per_word() * 4, p.per_word() * 7] {
+                let segments = ArxCo::segments(&p, "arx", n);
+                let named: Vec<(&str, usize)> = segments.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+                let layout = Layout::new(&named).unwrap();
+                let co = ArxCo::in_layout(&p, &layout, "arx", n).unwrap();
+                let mut rng = dsig_field::rng::SplitMix64::new(n as u64);
+                let ins: Vec<Vec<u64>> =
+                    (0..n).map(|_| (0..p.inputs).map(|_| rng.next_u64() & super::super::mask(p.width)).collect()).collect();
+                let mut words = vec![0u64; layout.words()];
+                co.fill(&layout, &ins, &mut words);
+                let bits = Bits { layout: &layout, words: &words };
+                let mut tp = BinTranscript::new(b"arx-lean");
+                let (proof, claims) = co.prove_in(&bits, &mut XofRng::from_seed([3; 32]), &mut Tx::plain(&mut tp)).unwrap();
+                let mut ta = BinTranscript::new(b"arx-lean");
+                let mut tb = ta.clone();
+                let rust = co.verify_in(&layout, &proof, &mut Plain, &mut ta).unwrap();
+                let lean = co.verify_lean(&layout, &proof, &mut Plain, &mut tb).unwrap();
+                assert_eq!(rust, lean, "{} bits x{n}", p.width);
+                assert_eq!(rust, claims);
+                assert_eq!(ta.challenge_ext(), tb.challenge_ext());
+                for at in [0, 200, proof.values.len() - 1] {
+                    let mut changed = proof.clone();
+                    match at {
+                        0 => changed.skip.skip[5] += BinExt::ONE,
+                        200 => changed.finals[0][1] += BinExt::ONE,
+                        _ => changed.values[at] += BinExt::ONE,
+                    }
+                    let mut ta = BinTranscript::new(b"arx-lean");
+                    let mut tb = ta.clone();
+                    assert!(co.verify_in(&layout, &changed, &mut Plain, &mut ta).is_err());
+                    assert!(co.verify_lean(&layout, &changed, &mut Plain, &mut tb).is_err());
+                }
+            }
+        }
+    }
+}
