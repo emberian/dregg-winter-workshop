@@ -6,7 +6,7 @@ must be the same in both executions. The result compares the distribution
 of the *entire* released packet and one undifferentiated abort. It permits
 a classical observer to query the commitment oracle adaptively.
 
-The [Lean proof](p3-salted-simulation.lean) lifts the existing
+The [Lean proof](../../dreggference/lean/Dreggference/Evm/P3Hiding.lean) lifts the existing
 [fixed-tape theorem](p3-privacy.md) to a deterministic replay filter.
 It also proves equality until an adaptive observer queries a hidden
 input. The probabilistic reductions below are on paper. Their assumptions
@@ -133,8 +133,9 @@ random-oracle *outputs* are collision free.
 
 For each tape the old permutation theorem applies before filtering. A
 common filter preserves multiplicities. Concatenate these filtered lists
-over tapes, then regroup by coins. The new Lean theorem `screened`
-proves equality of the successful output multisets for any two valid
+over tapes, then regroup by coins. The Lean theorem `released` equates
+the successful output multiset of one linked source with that of a
+sampler reading the public fibers only. `screened` follows for any two
 sources satisfying the pointwise links. The difference from the common
 coin count gives exactly equal *total* abort mass. This proof never
 declares a hash-selected tape independent of the view. It compares the
@@ -188,14 +189,11 @@ view, any guarantees about network metadata, and multi-session reuse.
 
 ## Check the Lean result
 
-Run from `dreggference/lean`. Only core Lean and the existing source
-file are required. All three declarations check with Lean 4.37.0-rc2.
-`screened` and `retries` use propext, Classical.choice and Quot.sound. `untilHit`
-uses no axioms.
+The theorems are part of the dreggference library. Run from
+`dreggference/lean` with warm dependencies. `released`, `screened` and
+`retries` use propext, Classical.choice and Quot.sound. `untilHit` uses
+no axioms. [The notes root](p3-salted-simulation.lean) only reprints them.
 
 ```sh
-scratch=$(mktemp -d)
-mkdir -p "$scratch/Dreggference/Evm"
-lean -j1 -o "$scratch/Dreggference/Evm/P3Privacy.olean" Dreggference/Evm/P3Privacy.lean
-LEAN_PATH="$scratch" lean -j1 ../../docs/notes/p3-salted-simulation.lean
+lake env lean -M 12000 Dreggference/Evm/P3Hiding.lean
 ```
