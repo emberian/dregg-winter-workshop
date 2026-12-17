@@ -12,8 +12,8 @@ import Dreggference.Evm.TxPlainCircuit
   each number as the RLP string of its minimal big-endian bytes (the byte count of each is shape
   data, `TrieAcct.Cls`, checked on the word's bytes), laid out as byte segments and hashed with
   the byte-layout Keccak gadget (`TrieKey.keccakLayW_bytes`); the digest is published as four
-  limbs (word 7), the `e` the `sidecar` prover's statement links to;
-* the address of the published key `(Q_x, Q_y)` (words 8, 9): Keccak-256 of its 64 big-endian
+  limbs (word 9), the `e` the `sidecar` prover's statement links to;
+* the address of the published key `(Q_x, Q_y)` (words 7, 8): Keccak-256 of its 64 big-endian
   bytes, whose low 20 bytes are the published sender's (word 0);
 * low `s` (word 10 at most `n / 2`).
 
@@ -302,7 +302,8 @@ theorem linsVal_bigLins (w : Nat → BitVec 64) (x : Nat) (hx : x < 2 ^ 256) : l
 def hiMask : BitVec 64 := BitVec.allOnes 64 <<< 32
 
 /-- Public words: 0 sender, 1 target, 2 value, 3 fee cap, 4 priority fee, 5 nonce, 6 gas limit,
-7 the signing hash (four limbs), 8 and 9 the key's coordinates, 10 `s`. -/
+7 and 8 the key's coordinates, 9 the signing hash (four limbs each; the sidecar's linked
+`Q_x ‖ Q_y ‖ e`), 10 `s`. -/
 def sigBody (S : SigShape) (pub : WVec 44) : SlabM Unit := do
   let mN ← Sym.wordMsgW (Sym.chunk pub.words 5)
   fieldCheckW mN S.nonce
@@ -322,10 +323,10 @@ def sigBody (S : SigShape) (pub : WVec 44) : SlabM Unit := do
   let fV ← fieldRunW (vec4 mV) S.value
   let tR ← keyRunW (vec4 mT) 12
   let d ← keccakLayW (segsLen (payloadSegs S fN fP fF fG tR fV)) (segLay 0 (payloadSegs S fN fP fF fG tR fV))
-  let mE ← Sym.wordMsgW (Sym.chunk pub.words 7)
+  let mE ← Sym.wordMsgW (Sym.chunk pub.words 9)
   emitRows (List.zipWith SlabAndRow.eqLin (mE.map (·.lin)) (d.words.map (·.lin)))
-  let mX ← Sym.wordMsgW (Sym.chunk pub.words 8)
-  let mY ← Sym.wordMsgW (Sym.chunk pub.words 9)
+  let mX ← Sym.wordMsgW (Sym.chunk pub.words 7)
+  let mY ← Sym.wordMsgW (Sym.chunk pub.words 8)
   let a ← keccakLayW 64 (segLay 0 [.r (mX.map (·.idx)) 0 32, .r (mY.map (·.idx)) 0 32])
   let mS ← Sym.wordMsgW (Sym.chunk pub.words 0)
   emitRows [SlabAndRow.eqLin (mS.getD 3 default).lin (a.words.getD 3 default).lin,
@@ -378,8 +379,8 @@ published key, and `s` is low. -/
 structure SigOk (S : SigShape) (pubIo : List (BitVec 64)) : Prop where
   e : Bytes.keccak (payload1559 S.cid (Sym.pubNat pubIo 5) (Sym.pubNat pubIo 4) (Sym.pubNat pubIo 3)
     (Sym.pubNat pubIo 6) ((Nat.toU256 (Sym.pubNat pubIo 1)).toBytes.drop 12) (Sym.pubNat pubIo 2)) =
-      Nat.toU256 (Sym.pubNat pubIo 7)
-  key : (Bytes.keccak ((Nat.toU256 (Sym.pubNat pubIo 8)).toBytes ++ (Nat.toU256 (Sym.pubNat pubIo 9)).toBytes)).toBytes.drop 12 =
+      Nat.toU256 (Sym.pubNat pubIo 9)
+  key : (Bytes.keccak ((Nat.toU256 (Sym.pubNat pubIo 7)).toBytes ++ (Nat.toU256 (Sym.pubNat pubIo 8)).toBytes)).toBytes.drop 12 =
     (Nat.toU256 (Sym.pubNat pubIo 0)).toBytes.drop 12
   lowS : Sym.pubNat pubIo 10 ≤ secp256k1.curveOrder / 2
 
@@ -472,10 +473,10 @@ theorem sigBody_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) 
     exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨trivial, trivial, trivial, trivial⟩, hoN _⟩, hoP _⟩, hoF _⟩, hoG _⟩, ⟨trivial, trivial⟩⟩,
       hoT _⟩, hoV _⟩, ⟨trivial, trivial⟩⟩
   apply (keccakLayW_bytes w _ hok).step; intro d hd
-  apply (wordMsg_bytes w _ (hc 7 (by decide))).step; intro mE ⟨hmE, hbE⟩
+  apply (wordMsg_bytes w _ (hc 9 (by decide))).step; intro mE ⟨hmE, hbE⟩
   apply (emitRows_sound w _).step; intro _ hEq
-  apply (wordMsg_bytes w _ (hc 8 (by decide))).step; intro mX ⟨hmX, hbX⟩
-  apply (wordMsg_bytes w _ (hc 9 (by decide))).step; intro mY ⟨hmY, hbY⟩
+  apply (wordMsg_bytes w _ (hc 7 (by decide))).step; intro mX ⟨hmX, hbX⟩
+  apply (wordMsg_bytes w _ (hc 8 (by decide))).step; intro mY ⟨hmY, hbY⟩
   have hok2 : segsOk w 0 [.r (mX.map (·.idx)) 0 32, .r (mY.map (·.idx)) 0 32] :=
     ⟨run32_ok w _ (by rw [List.length_map, hmX]) _, run32_ok w _ (by rw [List.length_map, hmY]) _, trivial⟩
   apply (keccakLayW_bytes w _ hok2).step; intro a ha
@@ -519,18 +520,18 @@ theorem sigBody_sound (w : Nat → BitVec 64) (S : SigShape) (hS : S.ok = true) 
       omega
     have hE : wordBytes w (mE.map (·.idx)) = wordBytes w d.indices := by
       rw [wordBytes_idx, WVec.indices, wordBytes_idx, eqRows_vals w mE d.words (by simp [hmE, d.len_eq]) hEq]
-    rw [hbE, hd, hpay, hu 7 (by decide)] at hE
+    rw [hbE, hd, hpay, hu 9 (by decide)] at hE
     unfold kec at hE
     rw [← U256.toU256_toBytes (Bytes.keccak _), ← hE, U256.toU256_toBytes]
   · -- the sender
     have hk : wordBytes w a.indices =
-        kec ((Nat.toU256 (Sym.pubNat (pub.words.map (·.val w)) 8)).toBytes ++
-          (Nat.toU256 (Sym.pubNat (pub.words.map (·.val w)) 9)).toBytes) := by
+        kec ((Nat.toU256 (Sym.pubNat (pub.words.map (·.val w)) 7)).toBytes ++
+          (Nat.toU256 (Sym.pubNat (pub.words.map (·.val w)) 8)).toBytes) := by
       rw [ha]
       simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil,
         run32_eval w (mX.map (·.idx)) (by rw [List.length_map, hmX]),
         run32_eval w (mY.map (·.idx)) (by rw [List.length_map, hmY]), hbX, hbY,
-        hu 8 (by decide), hu 9 (by decide)]
+        hu 7 (by decide), hu 8 (by decide)]
     have hd12 := drop12_of_rows w mS a.words hmS a.len_eq hSr
     rw [hbS, hu 0 (by decide)] at hd12
     rw [hd12, ← WVec.indices, hk]
@@ -566,14 +567,14 @@ theorem sig_hash {S : SigShape} {pubIo : List (BitVec 64)} (h : SigOk S pubIo)
     (ht : Sym.pubNat pubIo 1 = t.toNat) (hval : Sym.pubNat pubIo 2 = tx.value)
     (hF : Sym.pubNat pubIo 3 = maxFee) (hP : Sym.pubNat pubIo 4 = prio)
     (hN : Sym.pubNat pubIo 5 = tx.nonce.toNat) (hG : Sym.pubNat pubIo 6 = tx.gasLimit) :
-    tx.signingHash = some (Nat.toU256 (Sym.pubNat pubIo 7)) := by
+    tx.signingHash = some (Nat.toU256 (Sym.pubNat pubIo 9)) := by
   rw [signingHash_1559 htype hdata, ← h.e, hcid, hN, hP, hF, hG, hval,
     addr_word_bytes t _ (by rw [U256.toNat_toU256_of_lt (Sym.pubNat_lt _ _), ht])]
 
 /-- **The published key's address is the published sender.** -/
 theorem sig_key {S : SigShape} {pubIo : List (BitVec 64)} (h : SigOk S pubIo) {snd : Address}
     (hs : Sym.pubNat pubIo 0 = snd.toNat) :
-    keyAddress (Sym.pubNat pubIo 8, Sym.pubNat pubIo 9) = some snd := by
+    keyAddress (Sym.pubNat pubIo 7, Sym.pubNat pubIo 8) = some snd := by
   unfold keyAddress
   rw [h.key, addr_word_bytes snd _ (by rw [U256.toNat_toU256_of_lt (Sym.pubNat_lt _ _), hs]), toAddress_toBytes]
 
@@ -582,7 +583,7 @@ theorem sig_key {S : SigShape} {pubIo : List (BitVec 64)} (h : SigOk S pubIo) {s
 open Dsig.Sidecar.Secp256k1 Dsig.Sidecar.Weierstrass Dsig.Sidecar in
 /-- **The sender of a transaction, from the signature circuit and the sidecar circuit.** If
 `sigCircuit S` is satisfied with public words `pubIo` and the sidecar's per-signature secp256k1
-circuit holds on `input`, whose linked words are the digest and key words 7, 8 and 9 and whose
+circuit holds on `input`, whose linked words are the key and digest words 7, 8 and 9 and whose
 public bits are the transaction's `r`, `s` and parity, then for every EIP-1559 transaction with no
 call data and no access list whose fields are the published words: `recoverSender` gives the
 published sender.
@@ -595,8 +596,8 @@ theorem recoverSender_signed (hG : Dsig.Curves.Secp256k1.GroupLaw) (hA : Recover
     (S : SigShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (sigCircuit S).Sat pubIo w)
     {input : Nat → Dsig.Curves.Secp256k1.K} (hc : circuit.Holds input)
-    (he : bitsVal input eSlots = Sym.pubNat pubIo 7) (hqx : bitsVal input qxSlots = Sym.pubNat pubIo 8)
-    (hqy : bitsVal input qySlots = Sym.pubNat pubIo 9)
+    (he : bitsVal input eSlots = Sym.pubNat pubIo 9) (hqx : bitsVal input qxSlots = Sym.pubNat pubIo 7)
+    (hqy : bitsVal input qySlots = Sym.pubNat pubIo 8)
     {chainId : UInt64} {tx : Jaune.Transaction} {cid : UInt64} {prio maxFee : Nat} {t snd : Address}
     (htype : tx.type = .eip1559 cid prio maxFee (some t) []) (hcid : cid.toNat = S.cid) (hdata : tx.data = [])
     (hs : Sym.pubNat pubIo 0 = snd.toNat) (ht : Sym.pubNat pubIo 1 = t.toNat) (hval : Sym.pubNat pubIo 2 = tx.value)
@@ -632,8 +633,8 @@ theorem plain_root_signed (P : PlainShape) (hP : P.ok = true) {pubIo : List (Bit
     (S : SigShape) (hS : S.ok = true) {sigIo : List (BitVec 64)} {w' : Nat → BitVec 64}
     (hsig : (sigCircuit S).Sat sigIo w')
     {input : Nat → Dsig.Curves.Secp256k1.K} (hc : circuit.Holds input)
-    (he : bitsVal input eSlots = Sym.pubNat sigIo 7) (hqx : bitsVal input qxSlots = Sym.pubNat sigIo 8)
-    (hqy : bitsVal input qySlots = Sym.pubNat sigIo 9)
+    (he : bitsVal input eSlots = Sym.pubNat sigIo 9) (hqx : bitsVal input qxSlots = Sym.pubNat sigIo 7)
+    (hqy : bitsVal input qySlots = Sym.pubNat sigIo 8)
     {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
     {snd t : Address} {prio maxFee : Nat}
     (hfork : block.fork ≠ .amsterdam)
