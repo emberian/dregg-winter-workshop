@@ -30,6 +30,12 @@ root = "ZkvmEmit"
 name = "panzk-xorand-emit"
 root = "XorAndEmit"
 
+# Writes transparent_runs.sembook and manifest.txt into a child-shape directory
+# (panzk-zkvm/artifacts/sem_vm/transparent_q22): `lake exe panzk-transparent-emit <dir>`.
+[[lean_exe]]
+name = "panzk-transparent-emit"
+root = "TransparentRunsEmit"
+
 [[lean_exe]]
 name = "panzk-passkey-emit"
 root = "PasskeyEmit"
