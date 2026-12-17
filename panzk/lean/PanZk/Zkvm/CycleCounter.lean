@@ -286,4 +286,155 @@ theorem stepGate_decode :
 
 #assert_std_axioms stepGate_decode
 
+/-! ## The gate of a Join key -/
+
+/-- The digest a parent verifies a child of kind `k` under: the
+    registered Base digest at 0, the carried Step digest at 1 and the
+    carried Join digest at 2. -/
+def pick (k b s j : Word) : Word :=
+  if k = 0#64 then b else if k = 1#64 then s else j
+
+/-- One child slot: kind word `k`, its bits as sign words `s0` and `s1`
+    (with `h = k >>> 1`), the Base-or-Step choice `t` and the selected
+    digest `d`, seven words each. Words 0..6 carry the Step digest, 7..13
+    the Join digest and 14..20 the registered Base digest. -/
+def slotRows (k h s0 s1 t d : Nat) : List WordAndRow :=
+  [WordAndRow.eqLin (WordLin.shift k (.srl 2)) WordLin.zero,
+   WordAndRow.eqLin (wd h) (WordLin.shift k (.srl 1)),
+   WordAndRow.eqLin (wd s0) (WordLin.shift k (.sll 63)),
+   WordAndRow.eqLin (wd s1) (WordLin.shift h (.sll 63)),
+   ⟨wd s0, wd s1, WordLin.zero⟩] ++
+  (List.range 7).flatMap fun i => [muxRow s0 i (14 + i) (t + i), muxRow s1 (7 + i) (t + i) (d + i)]
+
+/-- Limb `i` of `n = l + r + 1`: `l + cin = u + 2^64 c1`,
+    `u + r = n + 2^64 c2` and `c1 + c2 = c` exactly. -/
+def limbRows (i : Nat) : List WordAndRow :=
+  let cin := if i = 0 then 52 else 88 + i - 1
+  halfRows (22 + i) cin (73 + i) (78 + i) ++ halfRows (73 + i) (28 + i) (47 + i) (83 + i) ++
+    halfRows (78 + i) (83 + i) (88 + i) 93
+
+/-- Words 0..6 the carried Step digest, 7..13 the carried Join digest,
+    14..20 the registered Base digest (fixed by the key), 21 the left
+    child's kind and 22..26 its size, 27 the right child's kind and 28..32
+    its size, 33..39 and 40..46 the digests the two children are verified
+    under, 47..51 the new size. The rest are working words. -/
+def joinGate : WordCircuit :=
+  { numWords := 94, inputWords := 33, outputOffset := 33, outputWords := 19,
+    andRows :=
+      [WordAndRow.eqLin (wd 52) (WordLin.const 1#64),
+       WordAndRow.eqLin (wd 93) WordLin.zero,
+       WordAndRow.eqLin (wd 92) WordLin.zero,
+       WordAndRow.eqLin (WordLin.shift 6 (.srl 16)) WordLin.zero,
+       WordAndRow.eqLin (WordLin.shift 13 (.srl 16)) WordLin.zero] ++
+      slotRows 21 53 54 55 59 33 ++ slotRows 27 56 57 58 66 40 ++
+      ((List.range 5).flatMap limbRows),
+    mulRows := [] }
+
+theorem eval_srl2 (v : Word) : (ShiftOp.srl 2).eval v = v >>> 2 := rfl
+
+private theorem kinds (k : Word) (top : k >>> 2 = 0#64)
+    (both : (k <<< 63) &&& ((k >>> 1) <<< 63) = 0#64) :
+    k = 0#64 ∨ k = 1#64 ∨ k = 2#64 := by
+  have q := congrArg BitVec.toNat top
+  rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow] at q
+  change k.toNat / 4 = 0 at q
+  have small : k.toNat = 0 ∨ k.toNat = 1 ∨ k.toNat = 2 ∨ k.toNat = 3 := by omega
+  rcases small with z | o | t | th
+  · exact .inl (BitVec.eq_of_toNat_eq (by simpa using z))
+  · exact .inr (.inl (BitVec.eq_of_toNat_eq (by simpa using o)))
+  · exact .inr (.inr (BitVec.eq_of_toNat_eq (by simpa using t)))
+  · have e : k = 3#64 := BitVec.eq_of_toNat_eq (by simpa using th)
+    subst e
+    exact absurd both (by decide)
+
+theorem slotRows_sound {k h s0 s1 t d : Nat} {w : Nat → Word}
+    (rows : ∀ r ∈ slotRows k h s0 s1 t d, r.Sat w) :
+    (w k = 0#64 ∨ w k = 1#64 ∨ w k = 2#64) ∧
+    ∀ i, i < 7 → w (d + i) = pick (w k) (w (14 + i)) (w i) (w (7 + i)) := by
+  simp only [slotRows, List.cons_append, List.nil_append, List.forall_mem_cons,
+    List.forall_mem_flatMap, List.mem_range, WordAndRow.sat_eqLin_iff, wd,
+    WordLin.eval_word, WordLin.eval_zero, WordLin.eval_shift, eval_srl1, eval_srl2,
+    eval_sll63] at rows
+  obtain ⟨top, hh, h0, h1, both, mux⟩ := rows
+  have both' : (w k <<< 63) &&& ((w k >>> 1) <<< 63) = 0#64 := by
+    simpa [WordAndRow.Sat, wd, WordLin.eval_word, WordLin.eval_zero, h0, h1, hh] using both
+  have kind := kinds (w k) top both'
+  refine ⟨kind, fun i hi => ?_⟩
+  have m := mux i hi
+  simp only [List.not_mem_nil, false_imp_iff, implies_true, and_true] at m
+  obtain ⟨first, second⟩ := m
+  rcases kind with z | o | two
+  · have a := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h0, z]) first
+    have b := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h1, hh, z]; decide) second
+    simp only [ite_true] at a b
+    simp [pick, z, b, a]
+  · have a := muxRow_sound (bit := 1#64) (.inr rfl) (by rw [h0, o]) first
+    have b := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h1, hh, o]; decide) second
+    simp only [ite_true, show (1#64 : Word) ≠ 0#64 by decide, ite_false] at a b
+    simp [pick, o, b, a]
+  · have a := muxRow_sound (bit := 0#64) (.inl rfl) (by rw [h0, two]; decide) first
+    have b := muxRow_sound (bit := 1#64) (.inr rfl) (by rw [h1, hh, two]; decide) second
+    simp only [ite_true, show (1#64 : Word) ≠ 0#64 by decide, ite_false] at a b
+    simp [pick, two, b]
+
+/-- **Every satisfying trace selects both children's keys by kind and adds
+    the two sizes and one exactly.** No assumption is made about how the
+    trace was produced. -/
+theorem joinGate_sound (w : Nat → Word) (h : joinGate.Sat w) :
+    (w 21 = 0#64 ∨ w 21 = 1#64 ∨ w 21 = 2#64) ∧
+    (w 27 = 0#64 ∨ w 27 = 1#64 ∨ w 27 = 2#64) ∧
+    (∀ i, i < 7 → w (33 + i) = pick (w 21) (w (14 + i)) (w i) (w (7 + i))) ∧
+    (∀ i, i < 7 → w (40 + i) = pick (w 27) (w (14 + i)) (w i) (w (7 + i))) ∧
+    value (fun i => w (47 + i.val)) =
+      value (fun i => w (22 + i.val)) + value (fun i => w (28 + i.val)) + 1 ∧
+    w 6 >>> 16 = 0#64 ∧ w 13 >>> 16 = 0#64 := by
+  have rows := h.1
+  simp only [joinGate, List.cons_append, List.nil_append, List.forall_mem_cons,
+    List.forall_mem_append, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
+    WordLin.eval_const, WordLin.eval_zero, WordLin.eval_shift, eval_srl16] at rows
+  obtain ⟨one, zero, last, hs, hj, ⟨left, right⟩, limbs⟩ := rows
+  obtain ⟨kl, dl⟩ := slotRows_sound left
+  obtain ⟨kr, dr⟩ := slotRows_sound right
+  simp only [List.forall_mem_flatMap, List.mem_range] at limbs
+  have limb := fun i (hi : i < 5) => limbs i hi
+  simp only [limbRows, List.forall_mem_append] at limb
+  obtain ⟨⟨a0, b0⟩, c0⟩ := limb 0 (by decide)
+  obtain ⟨⟨a1, b1⟩, c1⟩ := limb 1 (by decide)
+  obtain ⟨⟨a2, b2⟩, c2⟩ := limb 2 (by decide)
+  obtain ⟨⟨a3, b3⟩, c3⟩ := limb 3 (by decide)
+  obtain ⟨⟨a4, b4⟩, c4⟩ := limb 4 (by decide)
+  simp only [ite_true, show (1 : Nat) ≠ 0 by decide, show (2 : Nat) ≠ 0 by decide,
+    show (3 : Nat) ≠ 0 by decide, show (4 : Nat) ≠ 0 by decide, ite_false] at a0 a1 a2 a3 a4
+  have e := fun {x y s c : Nat} (r : ∀ q ∈ halfRows x y s c, q.Sat w) => halfRows_sound r
+  have x0 := e a0; have y0 := e b0; have z0 := e c0
+  have x1 := e a1; have y1 := e b1; have z1 := e c1
+  have x2 := e a2; have y2 := e b2; have z2 := e c2
+  have x3 := e a3; have y3 := e b3; have z3 := e c3
+  have x4 := e a4; have y4 := e b4; have z4 := e c4
+  have u : (w 52).toNat = 1 := by rw [one]; rfl
+  have v : (w 93).toNat = 0 := by rw [zero]; rfl
+  have l : (w 92).toNat = 0 := by rw [last]; rfl
+  simp only [Nat.reduceAdd, Nat.reduceSub] at x0 y0 z0 x1 y1 z1 x2 y2 z2 x3 y3 z3 x4 y4 z4
+  refine ⟨kl, kr, dl, dr, ?_, hs, hj⟩
+  unfold value radix
+  simp only [Fin.isValue, Fin.val_zero, Fin.val_one, Fin.val_two, Nat.add_zero]
+  show (w 47).toNat + 2 ^ 64 * (w 48).toNat + (2 ^ 64) ^ 2 * (w 49).toNat +
+      (2 ^ 64) ^ 3 * (w 50).toNat + (2 ^ 64) ^ 4 * (w 51).toNat =
+    (w 22).toNat + 2 ^ 64 * (w 23).toNat + (2 ^ 64) ^ 2 * (w 24).toNat +
+      (2 ^ 64) ^ 3 * (w 25).toNat + (2 ^ 64) ^ 4 * (w 26).toNat +
+    ((w 28).toNat + 2 ^ 64 * (w 29).toNat + (2 ^ 64) ^ 2 * (w 30).toNat +
+      (2 ^ 64) ^ 3 * (w 31).toNat + (2 ^ 64) ^ 4 * (w 32).toNat) + 1
+  omega
+
+#assert_std_axioms slotRows_sound joinGate_sound
+
+/-- Instance check: the emitted bytes of the join gate decode back to it. -/
+theorem joinGate_decode :
+    decodeWordCircuitWprg (encodeWordCircuitWprg joinGate) = .ok joinGate := by
+  apply decodeWordCircuitWprg_encode
+  unfold WordCircuit.FitsU32
+  decide +kernel
+
+#assert_std_axioms joinGate_decode
+
 end PanZk.Zkvm.CycleCounter
