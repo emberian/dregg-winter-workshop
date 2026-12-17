@@ -1,0 +1,152 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.BlockStateTable
+import Dreggference.Evm.SysStmt
+import Dreggference.Evm.TxCallStmt
+import Dreggference.Evm.TxPlainTmpl
+
+/-!
+# A whole block as one flat proof
+
+`block_flat` is what an accepted flat block proof means: Jaune's `Block.runBody` of a real block
+succeeds between its parent's state root and its own, for a block every operation of whose body
+(`Body.operations`) has a statement in one of the forms below, and the statements chain
+(`BlockLog.OutStmts`: each starts from the block output's words the one before it ends at,
+`BlockLog.OutW`). That they chain is a theorem (`OutStmts.chained`), not a hypothesis: the forms'
+`pre` and `post` are the words between operations, which carry the gas, blob gas, receipts and
+deposits from the first operation to the deposit-request step and the requests to the end.
+
+The forms, by operation (each a `BlockLog.OpStmt`, the transactions' through `TxStmt.op`):
+
+| operation | form |
+| --- | --- |
+| beacon-roots and history-storage calls | `SysStmt.sysStmt` with `Q := m.Holds` (`OutW.Holds.withBuilder`) |
+| a call that runs code | `TxTreeStmt.rootStmt`, `treeStmt` (a call tree), `TxCallStmt.callStmt` (a frame circuit) |
+| a call to a delegating target (EIP-7702) | `TxTreeStmt.delStmt` |
+| a call to a codeless target | `TxTreeStmt.noCodeStmt`, `TxPlainTmpl.plainStmt`, `tmplStmt`, `tmplStmt_legacy` |
+| withdrawals | `BlockLog.withdrawalsStmt` with `Q := m.Holds` (`OutW.Holds.withWd`) |
+| deposit requests | `SysStmt.depositStmt` (no hypothesis) |
+| withdrawal-request and consolidation calls | `SysStmt.requestStmt` |
+| access-list build and limit | `SysStmt.buildStmt` (`OutW.Holds.withList`), `SysStmt.limitStmt` (`limit_none`) |
+
+`OutStmts.fold_out`: the block output after the fold holds the words the last statement ends at,
+so the block's gas used, blob gas used, receipt count, deposits and requests are the chained words
+`e` (`block_flat` concludes it beside the state root).
+-/
+
+namespace Dreggference.Evm.BlockFlat
+open Jaune
+open Dreggference.Finality
+open Dreggference.Finality.History (Raw)
+open Dreggference.Evm.StateTrie Dreggference.Evm.StateHolds Dreggference.Evm.TrieCircuit
+open Dreggference.Evm.BlockLog Dreggference.Evm.BlockState Dreggference.Evm.BlockTable
+open Dreggference.Evm.BlockStateTable Dreggference.Evm.BlockTrie
+open Dsig.Piop.MemCheck (Valid)
+set_option autoImplicit false
+
+/-- **The block output after the fold holds the last words.** Unless Keccak-256 has a collision:
+for statements from the words `m` to `e` that fit the log `cur`, a prefix whose output holds `m`
+and whose state agrees with `cur`, every result of Jaune's fold of `Body.step` over the operations
+holds `e`. -/
+theorem OutStmts.fold_out {block : BlockContext} (hc : ¬ Collision) :
+    ∀ {m e : OutW} {ops : List BodyOperation} (c : OutStmts block m ops e) (cur : List (Key × Val))
+      (p q : Body.Prefix), c.stmts.Fits cur m.Holds → m.Holds p.toBlockOutput →
+      (∀ k v, look cur k = some v → view p.state k = v) →
+      ops.foldlM (Body.step block) p = .ok q → e.Holds q.toBlockOutput
+  | _, _, _, .nil _, _, p, q, _, hm, _, hq => by
+    cases hq; exact hm
+  | _, _, _, .cons s _ hpost c, cur, p, q, hfit, hm, hcur, hq => by
+    obtain ⟨hpre, hreads, hrest⟩ := hfit
+    obtain ⟨p', hstep, hp', hv⟩ := s.run hc p (fun e he => hcur e.1 e.2 (hreads e he)) (hpre _ hm)
+    rw [List.foldlM_cons, hstep] at hq
+    have hcur' : ∀ k v, look (cur ++ s.writes) k = some v → view p'.state k = v := by
+      rw [hv]; exact agree_append hcur
+    exact OutStmts.fold_out hc c (cur ++ s.writes) p' q
+      ((c.stmts.fits_iff _ _).2 ⟨((c.stmts.fits_iff _ _).1 hrest).1, c.chained⟩) (hpost _ hp') hcur' hq
+
+#assert_std_axioms OutStmts.fold_out
+
+/-- **A flat block proof: a real block between its parent's state root and its own.** For every
+accepted witness of the block's state circuit `stateCircuit B`, every block whose transactions
+Jaune decodes to `txs`, statements for every operation of its body that start from the empty
+block output's words and chain (`c : OutStmts … OutW.init … e`), operations' records whose
+read/write table checks (`hv`, the state circuit's entries before and after as its first and last
+entries) and of which each statement's reads and writes are part (`hops`), and every parent state a
+trie with the circuit's public root before holds: either two distinct byte strings have one
+Keccak-256 digest, or Jaune's `Block.runBody` succeeds, a trie holds the state after it, every
+trie holding that state has the circuit's public root after, and the block output after it holds
+the chained words `e` (the block's gas used `e.gas`, blob gas used `e.blob`, `e.txs` receipts,
+the deposits `e.deps` and the requests `e.reqs`).
+
+The chain itself is no hypothesis (`OutStmts.chained`). What a flat block proof still assumes, and
+who discharges it:
+
+* The state circuit and the table. `hB`: the receiver computes `B.ok` from the bytes it is sent
+  (`BlockStateKey.receive`, `block_state_table_bytes`). `hsat`: the verifier of the flat proof.
+  `hv`: the read/write table's memory check (`Dsig.Compiler.SlabMemory`), over the records the
+  operations' templates publish; `hops`: that each template publishes its statement's reads and
+  writes as its records (by `rfl` for `tmplStmt`, `TxPlainTmpl.tmplStmt_reads`). `hT0`, `hr0`:
+  the parent's state root, from the chain. `hdec`: Jaune's decoding of the block's transactions.
+* Transactions (each statement's own hypotheses):
+  - the top-level frame, `RootRuns`: a frame circuit (`TxCallStmt.callStmt` through
+    `frameRuns_rootRuns`; one frame, WETH9's `transfer` instantiated), or a call tree
+    (`TxTreeStmt.treeStmt`, whose `hdet` on every admitted state no theorem yet discharges: the
+    call tree's determinism in its reads and its gas as a constrained word); none for a codeless
+    target (`TxTreeStmt.emptyRuns` is proved); for a delegating target, the delegate's frame;
+  - admission, `hadmit`, over every state with the sender's words and every block output holding
+    the chained words: `TxEnvelope.admit_eip1559`, `TxPlainCircuit.admit_legacy` and (Berlin on)
+    `TxAdmit.admit_eip2930`, `TxAdmit.admit_eip4844`, from checks on words and the signature, which the
+    `sidecar` lane's secp256k1 circuit gives through `TxSig` up to its `RecoverAgrees`;
+  - `hnet`: the read/write table (`Acc.net` of the transaction's accesses on the published words);
+  - `hTc`, `hdelC`, `hcode`, `hne`, `hSf`, `hCf`, `hTe`, `hdep`: computations on published words
+    (code hashes, designators, nonemptiness, the deposit events' layout);
+  - `hsg`, `hto`, `hauth`, `hpre`: the fork and the transaction's decoding; `tmplStmt`'s word
+    equations and `hG0` (its gas-before word is the chained gas): the decoding and the chain.
+* System and request calls: `SysRuns` of the beacon-roots, history-storage, withdrawal-request
+  and consolidation contracts: a frame circuit or call tree of each lifted contract (none built);
+  `hnet`, `hTc`, `hdel`, `hpre`, `hne`: the table and words; `hdata`: the header.
+* Withdrawals: `WdOk`, that each credit leaves a nonzero balance (words). Deposit requests and the
+  access-list build: nothing. The access-list limit: `limit_none` on every fork without a block
+  access list (Prague to BPO2).
+* Not covered by any form: creation transactions and precompile targets (neither occurs in the
+  two recorded blocks), and the kinds `OpCensus` reports as `none`. -/
+theorem block_flat (B : BlockS) (hB : B.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (stateCircuit B).Sat pubIo w)
+    {fork : Fork} {parent : BlockChain} {blk : Block} {txs : List Jaune.Transaction}
+    (hdec : blk.transactions.mapM (decodeTransaction (initBlockContext fork parent blk.header).rules) = .ok txs)
+    {e : OutW}
+    (c : OutStmts (initBlockContext fork parent blk.header) OutW.init
+      (Body.operations (initBlockContext fork parent blk.header) txs blk.ommers blk.withdrawals) e)
+    (ops : List (List Rec))
+    (hops : List.Forall₂ (fun x y => (∀ e ∈ x.1, e ∈ y.1) ∧ x.2 = y.2) c.stmts.trace (trace ops))
+    (hv : Valid ((B.log w).flatMap entBefore) (accesses 0 ops) ((B.log w).flatMap entAfter))
+    (T0 : Node) (hT0 : Holds T0 parent.state) (hr0 : rootOf T0 = pubBytes pubIo 0) :
+    Collision ∨ ∃ q, Block.runBody fork parent blk = .ok q ∧ (∃ T', Holds T' q.state) ∧
+      (∀ U, Holds U q.state → rootOf U = pubBytes pubIo 1) ∧ e.Holds q.toBlockOutput := by
+  rcases block_state_table B hB hsat hdec c.stmts OutW.init.Holds OutW.init_holds c.chained ops hops hv T0 hT0
+      hr0 with hc | ⟨q, hq, hT', hU⟩
+  · exact .inl hc
+  by_cases hc : Collision
+  · exact .inl hc
+  refine .inr ⟨q, hq, hT', hU, ?_⟩
+  -- the fold that `Block.runBody` runs, from the parent's state
+  have hb : (((B.log w).flatMap entBefore).map (·.1)).Nodup := by
+    obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
+    rw [← hbe]; exact Dreggference.Evm.BlockTrie.before_keys_nodup ho.addrs ho.slots
+  obtain ⟨hmv, _⟩ := memValid_of_valid _ _ ops hb hv
+  have hfit : c.stmts.Fits ((B.log w).flatMap entBefore) OutW.init.Holds :=
+    (c.stmts.fits_iff _ _).2 ⟨memValid_of_sub _ _ _ hops hmv, c.chained⟩
+  obtain ⟨L, P, P', ho, _, _, hbe, _⟩ := state_proved B hB hsat
+  have href : Refines P T0 := by
+    rcases refines_of_root ho.wf (canonRoot_wf hT0.1 (by decide) (holds_vals hT0)) ho.open_
+        (ho.root.trans hr0.symm) with h | h
+    · exact h
+    · exact absurd h hc
+  have hbefore : ∀ k v, look ((B.log w).flatMap entBefore) k = some v → view parent.state k = v := by
+    rw [← hbe]; exact before_agrees ho hT0 href hc
+  rw [Block.runBody_eq_runStreaming] at hq
+  simp only [Body.runStreaming, hdec, bind, Except.bind] at hq
+  exact OutStmts.fold_out hc c _ (Body.Prefix.init parent.state) q hfit OutW.init_holds hbefore hq
+
+#assert_std_axioms block_flat
+
+end Dreggference.Evm.BlockFlat
