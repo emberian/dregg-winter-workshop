@@ -49,6 +49,10 @@ fn usage() -> ! {
       fetch every data shred of slot N; writes <dir>/shreds-<N>.bin
   solcap block --shreds <dir/shreds-N.bin> [--leader <base58>]
       decode the slot's shreds: entries, transactions and footer
+  solcap opening --shreds <dir/shreds-N.bin>
+      print the opening of slot N at its BlockId: the batch roots before the last three, the
+      five data shreds that bound the footer's batch and the final tick's with their paths, and
+      the parent, as consensus/src/footer.rs `open` and Lean's Solana.AlpenglowBlock read it
   solcap leaf-after --leaf <transfer-checked-*.json> --bank <block-N.bank>
       add each account's image after the block, from svm-test's bank change of the block
   solcap manifest --archive <snapshot .tar.zst>
@@ -180,6 +184,49 @@ fn cmd_block(a: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The witness that opens a block's footer and final tick at its BlockId. Every batch holds 32
+/// data shreds; the footer is the component of the second-last batch and the final tick that
+/// of the last (the reader checks both, and that the roots and the parent give the BlockId).
+fn cmd_opening(a: &Args) -> Result<(), String> {
+    let shreds = read_shreds(Path::new(a.get("shreds")))?;
+    let b = block::Block::decode(&shreds, None)?;
+    let mut s: Vec<&shred::Shred> = shreds.iter().filter(|s| s.is_data()).collect();
+    s.sort_by_key(|s| s.index);
+    let n = s.len();
+    if n < 96 || n % 32 != 0 || s.iter().any(|x| x.fec_set_index != x.index / 32 * 32) {
+        return Err(format!("slot {}: {n} data shreds are not batches of 32, at least three", b.slot));
+    }
+    // The BlockId's last leaf names the header's parent, as `consensus/src/footer.rs` `compact`
+    // reads it; a block that changes its parent later is not one this opening reads.
+    if b.markers.iter().any(|m| matches!(m, block::Marker::UpdateParent { .. })) {
+        return Err(format!("slot {}: the block updates its parent", b.slot));
+    }
+    let Some((parent_slot, parent)) = b.markers.iter().find_map(|m| match m {
+        block::Marker::Header { parent_slot, parent_block_id } => Some((*parent_slot, *parent_block_id)),
+        _ => None,
+    }) else {
+        return Err(format!("slot {}: no header names the parent", b.slot));
+    };
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut roots = Vec::new();
+    for i in (0..n - 96).step_by(32) {
+        roots.push(hex(&s[i].merkle_root()?[..20]));
+    }
+    let mut five = Vec::new();
+    for i in [n - 65, n - 64, n - 33, n - 32, n - 1] {
+        five.push(s[i].opening()?.iter().map(|p| hex(p)).collect::<Vec<_>>());
+    }
+    let doc = serde_json::json!({
+        "slot": b.slot,
+        "shred_version": b.shred_version,
+        "parent": [parent_slot, hex(&parent)],
+        "prefix": roots,
+        "shreds": five,
+    });
+    println!("{}", serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
@@ -189,6 +236,7 @@ fn main() {
     let r = match argv[1].as_str() {
         "repair" => cmd_repair(&a),
         "block" => cmd_block(&a),
+        "opening" => cmd_opening(&a),
         "leaf-after" => capture::cmd_leaf_after(Path::new(a.get("leaf")), Path::new(a.get("bank"))),
         "manifest" => capture::cmd_manifest(Path::new(a.get("archive"))),
         "capture" => capture::cmd_capture(&capture::CaptureArgs {

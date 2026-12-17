@@ -114,6 +114,25 @@ impl Shred {
         Ok(node)
     }
 
+    /// The shred as an opening reads it (`consensus/src/footer.rs` `packet_root`, Lean
+    /// `Solana.AlpenglowBlock.Packet`): the 24 header bytes after the leader signature, the
+    /// ledger bytes, and the chained root with the six proof entries. The data region after the
+    /// ledger bytes must be zero, since the reader restores it as padding.
+    pub fn opening(&self) -> Result<[Vec<u8>; 3], String> {
+        if !self.is_data() || self.proof_size() != 6 {
+            return Err(format!("shred {} of slot {}: not a data shred of a 32+32 batch", self.index, self.slot));
+        }
+        let (size, end) = (DATA_HEADERS + self.data()?.len(), self.body_end());
+        if self.payload[size..end].iter().any(|&b| b != 0) {
+            return Err(format!("shred {} of slot {}: nonzero bytes after its data", self.index, self.slot));
+        }
+        Ok([
+            self.payload[64..DATA_HEADERS].to_vec(),
+            self.payload[DATA_HEADERS..size].to_vec(),
+            self.payload[end..end + 32 + PROOF_ENTRY * 6].to_vec(),
+        ])
+    }
+
     /// The Merkle root of the previous erasure batch, which this shred carries.
     pub fn chained_root(&self) -> [u8; 32] {
         let at = self.body_end();

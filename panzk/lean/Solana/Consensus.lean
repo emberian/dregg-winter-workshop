@@ -284,7 +284,7 @@ theorem alpenglowCircuit_finalizes (hE : Dsig.Bls12381.EndoG1) {opens : Votor.Ta
     (fin : (alpenglowCircuit opens transition).Finalizes held e slot hash) :
     (alpenglow opens transition).Finalizes held e slot hash := by
   obtain ⟨t, rt, st, ht⟩ := fin
-  exact ⟨t, Votor.receive_mono (circuit_bls hE) rfl rfl rt, st, ht⟩
+  exact ⟨t, Votor.receive_mono (circuit_bls hE) (fun _ _ o => o) (fun _ _ a => a) rt, st, ht⟩
 
 /-- **Alpenglow with circuit-checked BLS is safe** under `alpenglow_safe`'s premises, which are
 stated of the BLS check `blsVerify` itself. -/

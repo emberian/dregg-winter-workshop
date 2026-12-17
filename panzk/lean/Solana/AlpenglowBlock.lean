@@ -611,6 +611,44 @@ theorem binding (transition : Votor.Schedule → Votor.Schedule → Prop) (safe 
     simp_all
   · exact absurd c safe
 
+/-! ## The receiver that is run
+
+`Consensus.checks` asks that some witness open the target, which nothing computes. A receiver is
+handed the witness: `runChecks w` are Votor's checks as it runs them, with the BLS check
+`Consensus.checks`' own (`blsVerify` on the vote's wire payload), the opening computed from `w`,
+and no succession. `run_finalizes`: what that receiver receives, `Consensus.alpenglow` with this
+module's opening finalizes, so one evaluation of `Votor.receive (runChecks w)` on a certificate,
+the epoch's voters and an opening is a finalized bank hash under `alpenglow_safe`'s regime. -/
+
+/-- The target a witness opens at a certified `(slot, shred version, BlockId)`. -/
+def target (network slot version block : Nat) (w : Witness) : Option Votor.Target :=
+  (opens slot version (PanZk.Passkey.beBytes 32 block) w).map fun o =>
+    ⟨network, version, slot, block, PanZk.Passkey.beNat o.bank, PanZk.Passkey.beNat o.last, o.producerNs⟩
+
+/-- Votor's checks with the opening computed from the witness `w`. -/
+def runChecks (w : Witness) : Votor.Checks where
+  bls v keys sig := (v.payload.map fun msg =>
+    Dsig.Bls12381.blsVerify msg (keys.map (PanZk.Passkey.beBytes 48)) (PanZk.Passkey.beBytes 96 sig)).getD false
+  opens t _ := target t.network t.slot t.version t.block w == some t
+  transition _ _ := false
+
+/-- **What the run receiver receives is finalized.** -/
+theorem run_finalizes (transition : Votor.Schedule → Votor.Schedule → Prop) {w : Witness}
+    {s : Votor.Schedule} {changes : List Votor.Schedule} {c : Votor.Certificate} {f : Votor.Footer}
+    {t : Votor.Target} (r : Votor.receive (runChecks w) s changes c f = some t) :
+    (Consensus.alpenglow opensTarget transition).Finalizes (s, changes) (c, f) t.slot
+      (PanZk.Passkey.beBytes 32 t.bank) := by
+  refine ⟨t, Votor.receive_mono (h := runChecks w) ?_ ?_ ?_ r, rfl, rfl⟩
+  · intro v keys sig ok
+    simpa [Consensus.checks, runChecks] using ok
+  · intro x _ ok
+    simp only [runChecks, target, beq_iff_eq, Option.map_eq_some_iff] at ok
+    obtain ⟨o, ho, e⟩ := ok
+    simp only [Consensus.checks, decide_eq_true_eq]
+    exact ⟨w, o, ho, by rw [← e], by rw [← e], by rw [← e]⟩
+  · intro a b ok
+    simp [runChecks] at ok
+
 /-! ## The last blockhash and proof of history -/
 
 /-- The final tick the opening reads: one hash, the opened last blockhash, no transactions. -/
