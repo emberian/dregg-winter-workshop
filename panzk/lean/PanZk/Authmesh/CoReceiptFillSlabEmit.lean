@@ -56,6 +56,7 @@ open PanZk.Authmesh.Pool5Spend
   (pk5Tag own5Tag note5Tag nf5Tag pool5Depth pkPrf5 ownerRoot5 note5Words note5Commit note5Nullifier
    QuadMemberAt pool5Root SlotResolved slotResolved_of_member pathIdx_cons_zero four_pow_eq_two_pow
    digit4_of_two_bits mod_next_four_pow pool5_distinct_note_openings_collision)
+open PanZk.Authmesh.Pool5Spend.SlabAt
 
 set_option autoImplicit false
 
@@ -749,12 +750,35 @@ theorem quadMerkleClimbW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 6
   · rw [pathIdx_cons_zero, hlen, four_pow_eq_two_pow, ← hmod, ← hdig]
     exact mod_next_four_pow (leafIdx.val w).toNat t
 
-/-- Monadic walk proving soundness of `coReceiptFillBody` in `SlabSound` with zero magic offsets. -/
-theorem coReceiptFillBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
-    (pub : CoReceiptFillPubWires) :
-    SlabSound w (coReceiptFillBody d pub)
+/-- The transition's openings `v` are the trace's own words from the body's first word `b`, in
+the order `coReceiptFillBody` allocates them: `makerOwnerRoot` `b + 4 ..< b + 8`, `skSpend`
+`b + 8 ..< b + 12`, `guardRoot` `b + 12 ..< b + 16`, `saltIn` `b + 16 ..< b + 19`, `leafIdx` `b + 19`,
+`fillSecret` `b + 20 ..< b + 24`, `remAfter` `b + 24`, `refundSalt` `b + 25 ..< b + 28`, the bus mask
+`b + 32` (all-ones exactly when the bus port is linked) and `busSalt` `b + 33 ..< b + 37`. The
+consumed co-receipt commitment, its nullifier, the remainder or refund note and the bus
+commitment are therefore functions of these trace words and the public statement. -/
+def CoReceiptOpeningAt (w : Nat → BitVec 64) (b : Nat) {d : Nat}
+    {poolRoot poolScope nf appTag sellMint : List (BitVec 64)}
+    {actionMode remSellBefore outAmount : BitVec 64} {remainderOrRefundCm : List (BitVec 64)}
+    {busSchema : BitVec 64} {buyMint : List (BitVec 64)} {minBuyReq buyDelivered : BitVec 64}
+    {receivePrecommit buyProceedsCm busPortCommit : List (BitVec 64)}
+    (v : ValidCoReceiptFill d poolRoot poolScope nf appTag sellMint actionMode remSellBefore
+      outAmount remainderOrRefundCm busSchema buyMint minBuyReq buyDelivered receivePrecommit
+      buyProceedsCm busPortCommit) : Prop :=
+  v.makerOwnerRoot = wordsAt w (b + 4) 4 ∧ v.skSpend = wordsAt w (b + 8) 4 ∧
+  v.guardRoot = wordsAt w (b + 12) 4 ∧ v.saltIn = wordsAt w (b + 16) 3 ∧ v.leafIdx = w (b + 19) ∧
+  v.fillSecret = wordsAt w (b + 20) 4 ∧ v.remAfter = w (b + 24) ∧
+  v.refundSalt = wordsAt w (b + 25) 3 ∧
+  (v.hasBusLink = false → w (b + 32) = 0#64) ∧ (v.hasBusLink = true → w (b + 32) = BitVec.allOnes 64) ∧
+  v.busSalt = wordsAt w (b + 33) 4
+
+/-- Body soundness from the entry state `s`: a valid transition whose openings are the trace's own
+words from `s.nextWord` (`CoReceiptOpeningAt`). -/
+theorem coReceiptFillBody_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+    (pub : CoReceiptFillPubWires) (s : SlabSt) :
+    SlabSoundAt w s (coReceiptFillBody d pub)
       (fun out => out = pub ∧
-        Nonempty (ValidCoReceiptFill d
+        ∃ v : ValidCoReceiptFill d
           (pub.poolRoot.vals w) (pub.poolScope.vals w) (pub.nf.vals w)
           (pub.appTag.vals w) (pub.sellMint.vals w)
           (pub.actionMode.val w) (pub.remSellBefore.val w) (pub.outAmount.val w)
@@ -762,23 +786,60 @@ theorem coReceiptFillBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 
           (pub.busSchema.val w) (pub.buyMint.vals w)
           (pub.minBuyReq.val w) (pub.buyDelivered.val w)
           (pub.receivePrecommit.vals w) (pub.buyProceedsCm.vals w)
-          (pub.busPortCommit.vals w))) := by
+          (pub.busPortCommit.vals w),
+          CoReceiptOpeningAt w s.nextWord v) := by
   unfold coReceiptFillBody
-  apply (allocPrivWord_sound w).step; intro isFill _
-  apply (allocPrivWord_sound w).step; intro isCancel _
-  apply (allocPrivWord_sound w).step; intro isReclaim _
-  apply (allocPrivWord_sound w).step; intro isOwnerMask _
-  apply (allocPrivVec_sound w 4).step; intro makerOwnerRoot _
-  apply (allocPrivVec_sound w 4).step; intro skSpend _
-  apply (allocPrivVec_sound w 4).step; intro guardRoot _
-  apply (allocPrivVec_sound w 3).step; intro saltIn _
-  apply (allocPrivWord_sound w).step; intro leafIdx _
-  apply (allocPrivVec_sound w 4).step; intro fillSecret _
-  apply (allocPrivWord_sound w).step; intro remAfter _
-  apply (allocPrivVec_sound w 3).step; intro refundSalt _
-  apply (allocPrivVec_sound w 4).step; intro zeroAppTag _
-  apply (allocPrivWord_sound w).step; intro hasBusMask _
-  apply (allocPrivVec_sound w 4).step; intro busSalt _
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s) fun isFill s1 E1 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s1) fun isCancel s2 E2 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s2) fun isReclaim s3 E3 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s3) fun isOwnerMask s4 E4 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s4) fun makerOwnerRoot s5 E5 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s5) fun skSpend s6 E6 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s6) fun guardRoot s7 E7 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s7) fun saltIn s8 E8 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s8) fun leafIdx s9 E9 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s9) fun fillSecret s10 E10 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s10) fun remAfter s11 E11 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 3) s11) fun refundSalt s12 E12 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s12) fun zeroAppTag s13 E13 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivWord_sound w) s13) fun hasBusMask s14 E14 _ => ?_
+  refine SlabSoundAt.bind (SlabSound.at (allocPrivVec_sound w 4) s14) fun busSalt s15 E15 _ => ?_
+  obtain ⟨p1, m1⟩ := allocPrivWord_run E1
+  obtain ⟨p2, m2⟩ := allocPrivWord_run E2
+  obtain ⟨p3, m3⟩ := allocPrivWord_run E3
+  obtain ⟨p4, m4⟩ := allocPrivWord_run E4
+  obtain ⟨p5, m5⟩ := allocPrivVec_run w E5
+  obtain ⟨p6, m6⟩ := allocPrivVec_run w E6
+  obtain ⟨p7, m7⟩ := allocPrivVec_run w E7
+  obtain ⟨p8, m8⟩ := allocPrivVec_run w E8
+  obtain ⟨p9, m9⟩ := allocPrivWord_run E9
+  obtain ⟨p10, m10⟩ := allocPrivVec_run w E10
+  obtain ⟨p11, m11⟩ := allocPrivWord_run E11
+  obtain ⟨p12, m12⟩ := allocPrivVec_run w E12
+  obtain ⟨p13, m13⟩ := allocPrivVec_run w E13
+  obtain ⟨p14, m14⟩ := allocPrivWord_run E14
+  obtain ⟨p15, m15⟩ := allocPrivVec_run w E15
+  have q_makerOwnerRoot : makerOwnerRoot.vals w = wordsAt w (s.nextWord + 4) 4 := by
+    rw [p5, show s4.nextWord = s.nextWord + 4 by omega]
+  have q_skSpend : skSpend.vals w = wordsAt w (s.nextWord + 8) 4 := by
+    rw [p6, show s5.nextWord = s.nextWord + 8 by omega]
+  have q_guardRoot : guardRoot.vals w = wordsAt w (s.nextWord + 12) 4 := by
+    rw [p7, show s6.nextWord = s.nextWord + 12 by omega]
+  have q_saltIn : saltIn.vals w = wordsAt w (s.nextWord + 16) 3 := by
+    rw [p8, show s7.nextWord = s.nextWord + 16 by omega]
+  have q_leafIdx : leafIdx.val w = w (s.nextWord + 19) := by
+    rw [p9, show s8.nextWord = s.nextWord + 19 by omega]; rfl
+  have q_fillSecret : fillSecret.vals w = wordsAt w (s.nextWord + 20) 4 := by
+    rw [p10, show s9.nextWord = s.nextWord + 20 by omega]
+  have q_remAfter : remAfter.val w = w (s.nextWord + 24) := by
+    rw [p11, show s10.nextWord = s.nextWord + 24 by omega]; rfl
+  have q_refundSalt : refundSalt.vals w = wordsAt w (s.nextWord + 25) 3 := by
+    rw [p12, show s11.nextWord = s.nextWord + 25 by omega]
+  have q_hasBusMask : hasBusMask.val w = w (s.nextWord + 32) := by
+    rw [p14, show s13.nextWord = s.nextWord + 32 by omega]; rfl
+  have q_busSalt : busSalt.vals w = wordsAt w (s.nextWord + 33) 4 := by
+    rw [p15, show s14.nextWord = s.nextWord + 33 by omega]
+  apply SlabSound.at
   apply (assertStrictOneHot3_sound w isFill isCancel isReclaim).step; intro _ hModes
   apply (emitRow_sound w _).step; intro _ hOwnMaskRow
   apply (assertGatedEqConstW_sound w isFill pub.actionMode 0#64).step; intro _ hM0
@@ -1012,7 +1073,9 @@ theorem coReceiptFillBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 
         let hf0 := (hOwnerIff hne).1
         ⟨hProcOff hf0, hBuyMintOff hf0, hRcvOff hf0, hSchemaOff hf0, hMinBuyOff hf0,
           hBuyDelOff hf0, rfl⟩),
-      (fun h => nomatch h), (fun _ => hBusOff hBus0)⟩⟩
+      (fun h => nomatch h), (fun _ => hBusOff hBus0)⟩,
+      q_makerOwnerRoot, q_skSpend, q_guardRoot, q_saltIn, q_leafIdx, q_fillSecret, q_remAfter,
+      q_refundSalt, fun _ => q_hasBusMask.symm.trans hBus0, fun h => Bool.noConfusion h, q_busSalt⟩
   · exact ⟨⟨makerOwnerRoot.vals w, skSpend.vals w, guardRoot.vals w, saltIn.vals w,
       leafIdx.val w, fillSecret.vals w, remAfter.val w, refundSalt.vals w,
       true, busSalt.vals w,
@@ -1023,10 +1086,58 @@ theorem coReceiptFillBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 
       hOwnerAuth, hFillRemPos, hOwnerRefPos, hRemZero, hFillBuyMin, hFillProc,
       (fun hne => absurd (hBusForcesFill hBus1) hne),
       (fun _ => ⟨hBusForcesFill hBus1, (hBusOn hBus1).trans hBusCmEq⟩),
-      (fun h => nomatch h)⟩⟩
+      (fun h => nomatch h)⟩,
+      q_makerOwnerRoot, q_skSpend, q_guardRoot, q_saltIn, q_leafIdx, q_fillSecret, q_remAfter,
+      q_refundSalt, fun h => Bool.noConfusion h, fun _ => q_hasBusMask.symm.trans hBus1, q_busSalt⟩
+
+/-- The public handles of `coReceiptFillM` and the state its body starts from (after the `50`
+public words). -/
+def crPub : CoReceiptFillPubWires := (allocCoReceiptFillPub.run SlabSt.empty).1
+
+def crBodyEntry : SlabSt := (allocCoReceiptFillPub.run SlabSt.empty).2
+
+theorem crBodyEntry_nextWord : crBodyEntry.nextWord = 50 := rfl
+
+/-- The program's public words are the statement: `SlabSoundPub` with no private claim. -/
+theorem coReceiptFillM_pubSound (w : Nat → BitVec 64) (d : Nat) :
+    SlabSoundPub w (coReceiptFillM d) (fun out => out.toPubIo w) (fun _ => True) := by
+  unfold coReceiptFillM
+  exact (allocCoReceiptFillPub_pubSound w).then_priv
+    (fun pub s => coReceiptFillBody_pubIoRev d pub s)
+    (fun pub s => by rw [coReceiptFillBody_fst])
+    (fun _ _ => ⟨fun _ _ => trivial⟩)
+
+/-- The whole program from the empty state: a valid transition whose openings are the trace's
+words from `50` (`CoReceiptOpeningAt`). -/
+theorem coReceiptFillM_soundAt (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64) :
+    SlabSoundAt w SlabSt.empty (coReceiptFillM d)
+      (fun out => ∃ v : ValidCoReceiptFill d
+        (out.poolRoot.vals w) (out.poolScope.vals w) (out.nf.vals w)
+        (out.appTag.vals w) (out.sellMint.vals w)
+        (out.actionMode.val w) (out.remSellBefore.val w) (out.outAmount.val w)
+        (out.remainderOrRefundCm.vals w)
+        (out.busSchema.val w) (out.buyMint.vals w)
+        (out.minBuyReq.val w) (out.buyDelivered.val w)
+        (out.receivePrecommit.vals w) (out.buyProceedsCm.vals w)
+        (out.busPortCommit.vals w),
+        CoReceiptOpeningAt w 50 v) := by
+  unfold coReceiptFillM
+  refine SlabSoundAt.bind (SlabSound.at (allocCoReceiptFillPub_pubSound w).sound SlabSt.empty)
+    fun pub s e _ => ?_
+  have hpub : pub = crPub := congrArg Prod.fst e
+  have hs : s = crBodyEntry := congrArg Prod.snd e
+  subst hpub hs
+  intro hrows
+  obtain ⟨hout, v, hv⟩ := coReceiptFillBody_soundAt w d hd crPub crBodyEntry hrows
+  rw [hout]
+  rw [crBodyEntry_nextWord] at hv
+  exact ⟨v, hv⟩
 
 /-- **Circuit Soundness (no hash assumption):**
-Every satisfying trace of `coReceiptFillCircuit d` (`2 * d < 64`) yields a `ValidCoReceiptFill`. -/
+Every satisfying trace of `coReceiptFillCircuit d` (`2 * d < 64`) yields a `ValidCoReceiptFill`
+whose openings are the trace's own words from word `50` (`CoReceiptOpeningAt`): the maker owner
+root at `54`, `skSpend` `58`, `guardRoot` `62`, the co-receipt salt `66`, `leafIdx` `69`,
+`fillSecret` `70`, `remAfter` `74`, the refund salt `75`, the bus mask `82` and `busSalt` `83`. -/
 theorem coReceiptFillCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (poolRoot poolScope nf appTag sellMint : List (BitVec 64))
     (actionMode remSellBefore outAmount : BitVec 64)
@@ -1045,29 +1156,13 @@ theorem coReceiptFillCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
         [actionMode, remSellBefore, outAmount] ++
         remainderOrRefundCm ++ [busSchema] ++ buyMint ++ [minBuyReq, buyDelivered] ++
         receivePrecommit ++ buyProceedsCm ++ busPortCommit ++ binding) w) :
-    Nonempty (ValidCoReceiptFill d poolRoot poolScope nf appTag sellMint
+    ∃ v : ValidCoReceiptFill d poolRoot poolScope nf appTag sellMint
       actionMode remSellBefore outAmount remainderOrRefundCm
       busSchema buyMint minBuyReq buyDelivered
-      receivePrecommit buyProceedsCm busPortCommit) := by
-  have hSpec : SlabSoundPub w (coReceiptFillM d)
-      (fun out => out.toPubIo w)
-      (fun out => Nonempty (ValidCoReceiptFill d
-        (out.poolRoot.vals w) (out.poolScope.vals w) (out.nf.vals w)
-        (out.appTag.vals w) (out.sellMint.vals w)
-        (out.actionMode.val w) (out.remSellBefore.val w) (out.outAmount.val w)
-        (out.remainderOrRefundCm.vals w)
-        (out.busSchema.val w) (out.buyMint.vals w)
-        (out.minBuyReq.val w) (out.buyDelivered.val w)
-        (out.receivePrecommit.vals w) (out.buyProceedsCm.vals w)
-        (out.busPortCommit.vals w))) := by
-    unfold coReceiptFillM
-    refine (allocCoReceiptFillPub_pubSound w).then_priv
-      (fun pub s => coReceiptFillBody_pubIoRev d pub s)
-      (fun pub s => by rw [coReceiptFillBody_fst])
-      (fun pub _ => ?_)
-    refine (coReceiptFillBody_sound w d hd pub).weaken fun out ⟨hEq, hValid⟩ => ?_
-    rwa [hEq]
-  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hsat
+      receivePrecommit buyProceedsCm busPortCommit,
+      CoReceiptOpeningAt w 50 v := by
+  obtain ⟨hio, -⟩ := SlabM.run_sound (coReceiptFillM_pubSound w d) hsat
+  have hValid := SlabM.run_soundAt (coReceiptFillM_soundAt w d hd) hsat
   let out := ((coReceiptFillM d).run SlabSt.empty).1
   change _ = out.toPubIo w at hio
   unfold CoReceiptFillPubWires.toPubIo at hio
@@ -1109,10 +1204,11 @@ theorem coReceiptFillCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
 /-- **`coReceiptFillCircuit_sound` (`DRGPOOL5` Pool Soundness):**
 Against any `DRGPOOL5` pool `leaves` with root `pool5Root d leaves`, a satisfying trace of
 `coReceiptFillCircuit d` yields an authentic Fill / MakerCancel / PostExpiryReclaim transition
-whose consumed `ShieldedCoReceipt` commitment is `SlotResolved` at its own `leafIdx`: the slot
-holds that commitment, or the commitment is the empty leaf, or the transition's own
-authentication path collides with the tree (a collision among the `2 * d` node calls of that
-path). -/
+whose openings are the trace's own words (`CoReceiptOpeningAt w 50`) and whose consumed
+`ShieldedCoReceipt` commitment is `SlotResolved` at its own `leafIdx`: the slot holds that
+commitment, or the commitment is the empty leaf, or a path from it reaches the root at its index
+and every such path, the trace's own included, has two colliding calls among its `2 * d` node
+calls. -/
 theorem coReceiptFillCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
     (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
     (poolScope nf appTag sellMint : List (BitVec 64))
@@ -1136,6 +1232,7 @@ theorem coReceiptFillCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
         actionMode remSellBefore outAmount remainderOrRefundCm
         busSchema buyMint minBuyReq buyDelivered
         receivePrecommit buyProceedsCm busPortCommit),
+      CoReceiptOpeningAt w 50 v ∧
       SlotResolved d leaves
         (note5Commit sellMint remSellBefore
           (coReceiptNoteOwnerRoot (coReceiptFillKey appTag v.fillSecret) v.makerOwnerRoot)
@@ -1143,13 +1240,13 @@ theorem coReceiptFillCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
         v.leafIdx.toNat := by
   have hRootLen : (pool5Root d leaves).length = 4 :=
     treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
-  obtain ⟨v⟩ := coReceiptFillCircuit_sat_implies_valid d hd
+  obtain ⟨v, hv⟩ := coReceiptFillCircuit_sat_implies_valid d hd
     (pool5Root d leaves) poolScope nf appTag sellMint
     actionMode remSellBefore outAmount remainderOrRefundCm
     busSchema buyMint minBuyReq buyDelivered
     receivePrecommit buyProceedsCm busPortCommit binding
     hRootLen hScope hNf hApp hSell hRemCm hBuy hRcv hProc hBusCm hBind w hsat
-  exact ⟨v, slotResolved_of_member d leaves hleaves rfl v.hmember⟩
+  exact ⟨v, hv, slotResolved_of_member d leaves hleaves rfl v.hmember⟩
 
 /-! ## 6. Negative Falsifiability Teeth & 1-Note-1-Nullifier Uniqueness Across Fill vs Cancel -/
 
@@ -1176,7 +1273,7 @@ theorem tooth_overfill_unsat (d : Nat) (hd : 2 * d < 64)
         remainderOrRefundCm ++ [busSchema] ++ buyMint ++ [minBuyReq, buyDelivered] ++
         receivePrecommit ++ buyProceedsCm ++ busPortCommit ++ binding) w := by
   intro hsat
-  obtain ⟨v⟩ := coReceiptFillCircuit_sat_implies_valid d hd
+  obtain ⟨v, -⟩ := coReceiptFillCircuit_sat_implies_valid d hd
     poolRoot poolScope nf appTag sellMint
     actionMode remSellBefore outAmount remainderOrRefundCm
     busSchema buyMint minBuyReq buyDelivered
@@ -1207,7 +1304,7 @@ theorem tooth_zero_fill_unsat (d : Nat) (hd : 2 * d < 64)
         remainderOrRefundCm ++ [busSchema] ++ buyMint ++ [minBuyReq, buyDelivered] ++
         receivePrecommit ++ buyProceedsCm ++ busPortCommit ++ binding) w := by
   intro hsat
-  obtain ⟨v⟩ := coReceiptFillCircuit_sat_implies_valid d hd
+  obtain ⟨v, -⟩ := coReceiptFillCircuit_sat_implies_valid d hd
     poolRoot poolScope nf appTag sellMint
     0#64 remSellBefore 0#64 remainderOrRefundCm
     busSchema buyMint minBuyReq buyDelivered
@@ -1238,7 +1335,7 @@ theorem tooth_fill_standard_note_unsat (d : Nat) (hd : 2 * d < 64)
         remainderOrRefundCm ++ [busSchema] ++ buyMint ++ [minBuyReq, buyDelivered] ++
         receivePrecommit ++ buyProceedsCm ++ busPortCommit ++ binding) w := by
   intro hsat
-  obtain ⟨v⟩ := coReceiptFillCircuit_sat_implies_valid d hd
+  obtain ⟨v, -⟩ := coReceiptFillCircuit_sat_implies_valid d hd
     poolRoot poolScope nf (List.replicate 4 0#64) sellMint
     actionMode remSellBefore outAmount remainderOrRefundCm
     busSchema buyMint minBuyReq buyDelivered
@@ -1269,7 +1366,7 @@ theorem tooth_fill_underpay_buy_unsat (d : Nat) (hd : 2 * d < 64)
         remainderOrRefundCm ++ [busSchema] ++ buyMint ++ [minBuyReq, buyDelivered] ++
         receivePrecommit ++ buyProceedsCm ++ busPortCommit ++ binding) w := by
   intro hsat
-  obtain ⟨v⟩ := coReceiptFillCircuit_sat_implies_valid d hd
+  obtain ⟨v, -⟩ := coReceiptFillCircuit_sat_implies_valid d hd
     poolRoot poolScope nf appTag sellMint
     0#64 remSellBefore outAmount remainderOrRefundCm
     busSchema buyMint minBuyReq buyDelivered
@@ -1436,7 +1533,8 @@ end PanZk.Authmesh.CoReceiptFill
   PanZk.Authmesh.CoReceiptFill.coReceiptBusPort_msg_bytes
   PanZk.Authmesh.CoReceiptFill.quadMerkleStepW_sound
   PanZk.Authmesh.CoReceiptFill.quadMerkleClimbW_sound
-  PanZk.Authmesh.CoReceiptFill.coReceiptFillBody_sound
+  PanZk.Authmesh.CoReceiptFill.coReceiptFillBody_soundAt
+  PanZk.Authmesh.CoReceiptFill.coReceiptFillM_soundAt
   PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sat_implies_valid
   PanZk.Authmesh.CoReceiptFill.coReceiptFillCircuit_sound
   PanZk.Authmesh.CoReceiptFill.tooth_overfill_unsat
