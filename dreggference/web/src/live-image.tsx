@@ -20,7 +20,7 @@ const Sepolia=lazy(()=>import("./plates/sepolia"));
 // Only public objects inhabit this space. Drafts and local application
 // credentials remain with their owners. Nothing here can submit a payment.
 // A settlement walkthrough opens the capture recorded in its role on this
-// deployment; without one it opens to a notice that nothing was recorded.
+// deployment; without one it says so and offers the walkthroughs that run.
 const recordedNames: Record<CaptureRole, string> = {
   inference: "inference purchase", payword: "PayWord close", transfer: "private send", swap: "swap",
 };
@@ -38,6 +38,8 @@ const entries: [string, string, string][] = [
   ["history/32","Recursive history", "history"],
   ["pool","Live pool", "pool"],
 ];
+/** The walkthroughs this deployment can open; the selector lists only these. */
+const runnable = entries.filter(([id]) => !id.startsWith("unrecorded/"));
 const marks=new Set<string>();
 const calls:Array<{when:string;name:string;receiver:string;result:string}>=[];
 const viewId=(v:string)=>v.startsWith("tx/")?v.split("/").slice(0,2).join("/"):
@@ -55,15 +57,11 @@ function recordedRun(id:string){
 function safeId(value?:string){
   const route=entries.find(entry=>entry[2]===value);
   if(route) return route[0];
-  try {return value&&value.length<2200?decodeURIComponent(value):entries[0]![0];}
+  try {return value&&value.length<2200?decodeURIComponent(value):runnable[0]![0];}
   catch {return "";}
 }
 async function restore(id:string) {
   if(objects.has(id))return objects.get(id);
-  if(id.startsWith("unrecorded/")){
-    const role=id.slice("unrecorded/".length) as CaptureRole;
-    throw Error("No "+(recordedNames[role]??"settlement")+" was recorded on this deployment. Its walkthrough opens once scripts/rebuild-proof-history.mjs records one.");
-  }
   if(id==="pool" || id.startsWith("live/")){
     offerObject(await readPool());
   }else if(id.startsWith("tx/")){
@@ -87,6 +85,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const [busy,setBusy]=createSignal(false);
   const [failure,setFailure]=createSignal("");
   const [notice,setNotice]=createSignal("");
+  const [missing,setMissing]=createSignal<CaptureRole>();
   const [search,setSearch]=createSignal("");
   const [open,setOpen]=createSignal(false);
   const [matchIndex,highlight]=createSignal(0);
@@ -130,7 +129,6 @@ function ImageDesk(props:{initial:string;position:number}){
     put(focus(),at()>=0?at():undefined,true);
   }
   const update=()=>bump(n=>n+1);
-  const objectCount=createMemo(()=>{version();return objects.size;});
   const pinned=createMemo(()=>{version();return Array.from(marks);});
   const evaluations=createMemo(()=>{version();return calls.slice(0,12);});
 
@@ -220,7 +218,11 @@ function ImageDesk(props:{initial:string;position:number}){
   };
   async function load(id:string,pos?:number,push=true){
     const current=++epoch;
-    stop();setReading(undefined);setBusy(true);setFailure("");setNotice("");setOpen(false);
+    stop();setReading(undefined);setFailure("");setNotice("");setOpen(false);
+    const role=id.startsWith("unrecorded/")?id.slice("unrecorded/".length) as CaptureRole:undefined;
+    setMissing(role);
+    if(role){batch(()=>{setFocus(id);setOrigin(id);});return;}
+    setBusy(true);
     try{
       const x=await restore(id);
       if(current!==epoch)return;
@@ -248,7 +250,7 @@ function ImageDesk(props:{initial:string;position:number}){
       calls.unshift({when:wallTime(),name:m.name,receiver:receiver.id,result:answer.id});
       calls.length=Math.min(80,calls.length);update();
       if(current!==epoch)return;
-      setNotice(m.name+" · "+answer.title);
+      setNotice(m.name+": "+answer.title);
       select(answer.id);
     }).catch(e=>{
       if(current!==epoch)return;
@@ -271,7 +273,7 @@ function ImageDesk(props:{initial:string;position:number}){
       }else{
         const b=await decodeEvidence(raw);
         const x=reflectEvidence(b);await load(x.id);
-        setNotice("Replayed signed evidence · "+b.proofs.length+" proof stages");
+        setNotice("Replayed signed evidence, "+b.proofs.length+" proof stages");
       }
     }catch(e){setFailure(e instanceof Error?e.message:"Unrecognized file.");setNotice("");}
     finally{setBusy(false);}
@@ -328,8 +330,8 @@ function ImageDesk(props:{initial:string;position:number}){
       <h1 title="Each walkthrough except Live pool replays a recorded run from an earlier deployment; Live pool reads the current one.">Walkthroughs</h1>
       <div class="im-selection">
         <select aria-label="Computation" value={origin()} onChange={e=>void load(e.currentTarget.value)}>
-          <For each={entries}>{entry=><option value={entry[0]} selected={entry[0]===origin()}>{entry[1]}</option>}</For>
-          <Show when={!entries.some(x=>x[0]===origin())}><option selected value={origin()}>{current()}</option></Show>
+          <For each={runnable}>{entry=><option value={entry[0]} selected={entry[0]===origin()}>{entry[1]}</option>}</For>
+          <Show when={!runnable.some(x=>x[0]===origin())}><option selected value={origin()}>{current()}</option></Show>
         </select>
       </div>
       <div class="im-finder">
@@ -368,6 +370,11 @@ function ImageDesk(props:{initial:string;position:number}){
     <Show when={failure()||notice()||busy()}>
       <div class="im-notice" role="status" classList={{"im-error":!!failure()}}>{failure()||notice()||"Reading public objects…"}</div>
     </Show>
+    <Show when={missing()}>{role=>
+      <p class="im-unrecorded" data-unrecorded={role()}>No {recordedNames[role()]} was recorded on this deployment.
+        Open <For each={runnable}>{([,label,route],i)=><>
+          {i()?i()===runnable.length-1?" or ":", ":""}<a href={"#image/"+route}>{label}</a></>}</For>.</p>
+    }</Show>
     <Show when={item()}>{_item=><>
       <div class="im-play" ref={strip}>
         <Show when={bundle()||isHistory()||isSepolia()}>
@@ -397,9 +404,9 @@ function ImageDesk(props:{initial:string;position:number}){
             <time title="Animation time, seconds">{clock().toFixed(1).padStart(4,"0")}<small> / {duration()}s</small></time>
           </div>
           <SpeedDial step={speed()} change={setSpeed}/>
-          <div class="im-steps"><For each={stages()}>{(name,i)=>
+          <Show when={stages().length>1}><div class="im-steps"><For each={stages()}>{(name,i)=>
             <button aria-pressed={!related()&&i()===(playing()?page():reading()??page())} onClick={()=>{showWiring(false);go(i())}}>{name}</button>
-          }</For></div>
+          }</For></div></Show>
           <button class="im-back" aria-pressed={related()} title="Turn over the panel to trace object connections" onClick={()=>showWiring(!related())}>
             <svg aria-hidden="true" viewBox="0 0 26 22" width="24" height="19" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M5 6C5 23 20 0 20 16M5 16C10 16 12 6 20 6"/>
@@ -416,7 +423,6 @@ function ImageDesk(props:{initial:string;position:number}){
         <Show when={narrow()}>
           <button class="im-inspect-key" title={"Inspect "+item()!.title} onClick={inspectSelection}>Inspect</button>
         </Show>
-        <span class="im-count">{objectCount()} objects</span>
       </div>
       <div class="im-surface">
         <div class="im-work">
@@ -427,7 +433,6 @@ function ImageDesk(props:{initial:string;position:number}){
             <Sepolia progress={phase(0)} selected={focus()} offset={at()} select={select}/>
           </Show>
           <Show when={!related()&&isHistory()}>
-            <div class="im-heading"><span>Sheetpan / endpoint</span><strong>32 calls · 43 transfers</strong></div>
             <div id="im-scene-0" class="im-scene">
               <Recursion progress={phase(0)} playing={playing()} selected={focus()} offset={at()} select={select} seek={t=>seek(0,t)}/>
             </div>
@@ -451,14 +456,13 @@ function ImageDesk(props:{initial:string;position:number}){
                 </Show>
               </div>
               <div id="im-scene-1" class="im-scene">
-                <div class="im-orientation"><strong>What does the verifier check?</strong>
+                <div class="im-orientation"><strong>What the verifier checks</strong>
                   <span>{p.kind==="payword" ? "The prover shows that a voucher authorizes the worker’s payment. The buyer checked model computation separately." :
                     p.kind==="fill" ? "The prover ties the delivered notes to the agreed order and its minimum return." :
                     p.kind==="funding" ? "The funding proof shows that spendable notes cover the order and change." :
                     "The prover shows authority to spend and conservation of value without naming the input notes."}</span>
-                  <span>Follow the verifier from the public statement to the sampled bytes it checks against the prover’s commitments.</span>
                 </div>
-                <Show when={p.proof&&p.vk} fallback={<div class="im-heading">Stage payload unavailable · <a href={"#explorer/"+b.signature}>Recover upload history</a></div>}>
+                <Show when={p.proof&&p.vk} fallback={<div class="im-heading">The stage payload is not in this capture. <a href={"#explorer/"+b.signature}>Recover its upload history</a></div>}>
                   <Argument {...plate(b,p,1)}/>
                   <FoldLanes {...plate(b,p,1)}/>
                 </Show>
@@ -487,7 +491,7 @@ function ImageDesk(props:{initial:string;position:number}){
             const obj=()=>{version();return objects.get(id)!};
             return <button onClick={()=>select(id)}><small>{obj().kind}</small><strong>{obj().title}</strong>
               <For each={Object.entries(obj().fields).slice(0,2)}>{([label,value])=>
-                <span>{label} · {shorten(display(value))}</span>}</For>
+                <span>{label}: {shorten(display(value))}</span>}</For>
               </button>;
           }}</For>
         </div>
