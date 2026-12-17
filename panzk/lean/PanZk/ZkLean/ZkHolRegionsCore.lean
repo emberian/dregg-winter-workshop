@@ -240,7 +240,7 @@ theorem zlMerkleClimbSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zlMerkleClimbSrc rfl (by decide +kernel)
   intro mem curPtr stPtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [zkHolContracts]
   by_cases hDepth0 : ((mem stPtr).1 &&& 0xFFFF#64) = 0#64
@@ -339,7 +339,7 @@ theorem zlMerkleOpenSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zlMerkleOpenSrc rfl (by decide +kernel)
   intro mem leafPtr reqPtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   sop_prune_lets_lit
   have hClimb := ‹ContractCallOk (zkHolContracts H QRun) mem _› rfl
@@ -378,7 +378,7 @@ theorem zhSortSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhSortSrc rfl (by decide +kernel)
   intro mem idxCnt stPtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [zkHolContracts]
   intro hLe
@@ -468,7 +468,7 @@ theorem zhEnvSortSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhEnvSortSrc rfl (by decide +kernel)
   intro mem idxCnt stPtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [zkHolContracts]
   by_cases hCont : (idxCnt &&& 0xFFFFFFFF#64).toNat < (idxCnt >>> 32).toNat
@@ -546,7 +546,7 @@ theorem zhEqPartsSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhEqPartsSrc rfl (by decide +kernel)
   intro mem cIdx bundlePtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   sop_prune_lets_lit
   dsimp only [zkHolContracts]
@@ -616,7 +616,7 @@ theorem zhEnvEntrySrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhEnvEntrySrc rfl (by decide +kernel)
   intro mem itemPtr bundlePtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [zkHolContracts]
   obtain ⟨hRet0, hRet1⟩ := ‹mem _ = _ ∧ mem (_ ^^^ 1#64) = _›
@@ -753,7 +753,7 @@ theorem zhBuildTreeSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhBuildTreeSrc rfl (by decide +kernel)
   intro mem a0 bundlePtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   have hkValid : (a0 &&& 0xFF#64) = 0#64 ∨ (a0 &&& 0xFF#64) = 1#64 ∨
       (a0 &&& 0xFF#64) = 2#64 ∨ (a0 &&& 0xFF#64) = 3#64 := by
@@ -1005,7 +1005,7 @@ theorem zhRootSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhRootSrc rfl (by decide +kernel)
   intro mem hdrPtr modeFlag fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   simp only [zkHolContracts, show zhRootSrc.regionId = 0 from rfl]
   dsimp only [ZkHolRootContract]

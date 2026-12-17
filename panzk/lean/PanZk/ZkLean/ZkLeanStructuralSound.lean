@@ -112,7 +112,7 @@ theorem zlCheckStructuralSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlCheckCongSubstAppSrc (by decide +kernel) mem sponge CallOk
     advPtr bundlePtr fuelIn rs
     (fun ret => ValidStructuralStep mem advPtr bundlePtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   dsimp only [ValidStructuralStep, readHash4]
   refine ⟨?_, by exact readHash4_of_alloc halloc919.1 halloc919.2, _, _, _, hcall74, ?_, ?_, ?_, ?_, ?_, ?_⟩
@@ -351,7 +351,7 @@ theorem zlCheckNatMulSrc_eval_sound
   apply evalSrc_of_opsBWP0 zlCheckNatMulSrc (by decide +kernel) mem sponge CallOk
     advPtr bundlePtr fuelIn rs
     (fun ret => ValidNatMulStep mem advPtr bundlePtr ret CallOk) ?_ hok hlog
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   sop_fire; sop_prune_lets
   sop_simp_hyps [isZeroMask64, neZeroMask64, maskOf_getLsbD_zero]

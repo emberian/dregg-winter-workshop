@@ -32,7 +32,7 @@ theorem zhStepSrc_satisfies (H : Sponge64) (QRun : Block64 → Prop) :
   apply regionSatisfiesContract_of_opsBWP0 zkHolSemBook (ScopedSemSponge H QRun) (zkHolContracts H QRun)
     zhStepSrc rfl (by decide +kernel)
   intro mem itemPtr bundlePtr fuelIn
-  sop_bvcgen
+  sop_bvcgen (kernel)
   sop_norm_traps
   -- The header checks are gated on the constant-one wire `v2`:
   have hOne : v2.getLsbD 0 = true := by show (1#64 : BitVec 64).getLsbD 0 = true; simp
