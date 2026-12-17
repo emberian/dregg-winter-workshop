@@ -17,7 +17,9 @@ states, 25 output words; 600 chi rows) is that coprocessor written as rows. So
 `SlabCall.lift gadget bases c` replaces the slots of any circuit built with
 `Keccak256Slab.allocKeccakFSlots` (`keccak256FlatW`, `TrieKeccak.keccakLayW`, ...) by calls, and
 the circuit's theorem carries over by `SlabCall.lift_carries`. `slotBases` finds the slots of a
-circuit; `liftKeccak` is the whole pass: lift, then drop the 575 interior words of each slot.
+circuit; `liftKeccak` is the whole pass: lift (`liftFast`, which checks the slots' rows in order, in time
+linear in the circuit, and returns what `SlabCall.lift gadget` does), then drop the 575 interior
+words of each slot.
 -/
 
 namespace PanZk.Keccak.KeccakCall
@@ -104,9 +106,54 @@ def anchor (r : SlabAndRow) : Option Nat :=
 /-- The slots of a circuit, in row order. -/
 def slotBases (c : SlabCircuit) : List Nat := c.andRows.filterMap anchor
 
+/-- `SlabCall.rowsOk` checked in order: the rows of each slot, in the circuit's order, are its
+rows. Linear in the rows, where `rowsOk`'s membership tests are quadratic. -/
+def rowsInOrder (s : Slot) (bases : List Nat) (rows : List SlabAndRow) : Bool :=
+  let tagged := rows.map fun r => (rowSlot s bases r, r)
+  bases.all fun b => (tagged.filter fun t => t.1 == some b).map (·.2) == s.rows b
+
+theorem rowsOk_of_inOrder {s : Slot} {bases : List Nat} {rows : List SlabAndRow}
+    (h : rowsInOrder s bases rows = true) : rowsOk s bases rows = true := by
+  unfold rowsInOrder at h
+  unfold rowsOk
+  simp only [List.all_eq_true, beq_iff_eq] at h ⊢
+  intro b hb
+  rw [h b hb]
+  simp [List.all_eq_true]
+
+/-- `SlabCall.liftOk` with the rows checked in order. -/
+def liftOkFast (s : Slot) (bases : List Nat) (c : SlabCircuit) : Bool :=
+  c.blocks.isEmpty && slotsDisjoint s.size bases &&
+  (otherWords c).all (fun i => (slotOf s bases i).isNone) &&
+  rowsInOrder s bases c.andRows
+
+/-- `SlabCall.lift gadget` with the rows checked in order (`liftFast_eq`): what a receiver
+recomputes, in time linear in the circuit. -/
+def liftFast (bs : List Nat) (c : SlabCircuit) : Option Circuit :=
+  if liftOkFast keccakFSlot bs c then
+    some { base := { c with andRows := c.andRows.filter fun r => (rowSlot keccakFSlot bs r).isNone }
+           calls := [⟨keccakFCo, bs.map fun b => Family.one (keccakFSlot.ins.map (b + ·))
+             (keccakFSlot.outs.map (b + ·))⟩] }
+  else none
+
+theorem liftFast_eq {bs : List Nat} {c : SlabCircuit} {c1 : Circuit} (h : liftFast bs c = some c1) :
+    lift gadget bs c = some c1 := by
+  unfold liftFast at h
+  split at h
+  · next hok =>
+    have hok' : liftOk gadget.toSlot bs c = true := by
+      unfold liftOkFast at hok
+      unfold liftOk
+      simp only [Bool.and_eq_true] at hok ⊢
+      exact ⟨hok.1, rowsOk_of_inOrder hok.2⟩
+    unfold lift
+    simp only [hok', ↓reduceIte]
+    exact h
+  · cases h
+
 /-- Call the Keccak coprocessor for every slot of `c`, and drop the words nothing reads. -/
 def liftKeccak (c : SlabCircuit) : Option Circuit :=
-  (lift gadget (slotBases c) c).bind Circuit.compact
+  (liftFast (slotBases c) c).bind Circuit.compact
 
 /-- **A theorem about a circuit holds of its lifted form.** Who discharges `h`: the emitter,
 which writes `c'` only when `liftKeccak` returns it. -/
@@ -114,23 +161,24 @@ theorem liftKeccak_carries (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = 
     (pubIo : List (BitVec 64)) (Spec : Prop) (hspec : ∀ w, c.Sat pubIo w → Spec)
     (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) : Spec := by
   unfold liftKeccak at h
-  cases hl : lift gadget (slotBases c) c with
-  | none => simp [hl] at h
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
   | some c1 =>
-    rw [hl] at h
+    rw [hl0] at h
+    have hl := liftFast_eq hl0
     exact compact_carries c1 c' h pubIo Spec
       (fun w1 h1 => lift_carries gadget (slotBases c) c c1 hl pubIo Spec hspec w1 h1) w hs
 
 /-- `liftKeccak c` together with, for each of its words, the word of `c` it is
 (`liftKeccakWith_complete`: a witness of `c` restricted to those words satisfies it). -/
 def liftKeccakWith (c : SlabCircuit) : Option (Circuit × Array Nat) :=
-  (lift gadget (slotBases c) c).bind fun c1 => c1.compact.map fun c2 => (c2, c1.keep)
+  (liftFast (slotBases c) c).bind fun c1 => c1.compact.map fun c2 => (c2, c1.keep)
 
 theorem liftKeccakWith_fst (c : SlabCircuit) (c' : Circuit) (k : Array Nat)
     (h : liftKeccakWith c = some (c', k)) : liftKeccak c = some c' := by
   unfold liftKeccakWith at h
   unfold liftKeccak
-  cases hl : lift gadget (slotBases c) c with
+  cases hl : liftFast (slotBases c) c with
   | none => simp [hl] at h
   | some c1 =>
     rw [hl] at h
@@ -146,10 +194,11 @@ theorem liftKeccakWith_complete (c : SlabCircuit) (c' : Circuit) (k : Array Nat)
     (h : liftKeccakWith c = some (c', k)) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
     (hs : c.Sat pubIo w) : c'.Sat pubIo fun j => w (k.getD j 0) := by
   unfold liftKeccakWith at h
-  cases hl : lift gadget (slotBases c) c with
-  | none => simp [hl] at h
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
   | some c1 =>
-    rw [hl] at h
+    rw [hl0] at h
+    have hl := liftFast_eq hl0
     cases hc : c1.compact with
     | none => simp [hc] at h
     | some c2 =>
@@ -177,10 +226,11 @@ def fns : Fns := fun _ => some keccakFRun
 
 theorem fns_ok (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') : FnOk c' fns := by
   unfold liftKeccak at h
-  cases hl : lift gadget (slotBases c) c with
-  | none => simp [hl] at h
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
   | some c1 =>
-    rw [hl] at h
+    rw [hl0] at h
+    have hl := liftFast_eq hl0
     intro k b run hb hrun i o hrel
     obtain ⟨b0, hb0, hco⟩ := compact_calls_co c1 c' h b (List.mem_of_getElem? hb)
     rw [hco, lift_calls_co gadget (slotBases c) c c1 hl b0 hb0] at hrel
@@ -202,10 +252,11 @@ theorem liftKeccak_run_eq (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = s
 theorem liftKeccak_co (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c') :
     ∀ b ∈ c'.calls, b.co = keccakFCo := by
   unfold liftKeccak at h
-  cases hl : lift gadget (slotBases c) c with
-  | none => simp [hl] at h
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
   | some c1 =>
-    rw [hl] at h
+    rw [hl0] at h
+    have hl := liftFast_eq hl0
     intro b hb
     obtain ⟨b0, hb0, hco⟩ := compact_calls_co c1 c' h b hb
     rw [hco, lift_calls_co gadget (slotBases c) c c1 hl b0 hb0]
@@ -213,10 +264,11 @@ theorem liftKeccak_co (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some 
 theorem liftKeccak_embedOk (c : SlabCircuit) (c' : Circuit) (h : liftKeccak c = some c')
     (hc0 : embedOk ⟨c, []⟩ = true) : embedOk c' = true := by
   unfold liftKeccak at h
-  cases hl : lift gadget (slotBases c) c with
-  | none => simp [hl] at h
+  cases hl0 : liftFast (slotBases c) c with
+  | none => simp [hl0] at h
   | some c1 =>
-    rw [hl] at h
+    rw [hl0] at h
+    have hl := liftFast_eq hl0
     exact compact_embedOk c1 c' h (lift_embedOk gadget (slotBases c) c c1 hl hc0)
 
 /-- **A theorem about a row circuit holds of its lifted form as a piece**
