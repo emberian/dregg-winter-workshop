@@ -328,7 +328,8 @@ fn prove_pool5_joinsplit_sbf_for_pool(
 /// ledger with this deployment's config.json reconstructs from the cluster alone. The same
 /// recovery the relay runs at startup (`native_history::recover`) reads the pool's append and
 /// nullifier logs and publications, replays them, and must reach the pool's own leaf count and
-/// root; nothing from the existing relay's ledger is read.
+/// root; nothing from the existing relay's ledger is read. The output lists the leaf
+/// commitments in pool order, from which any leaf's opening follows.
 pub(super) fn rebuild(args: &[String]) -> Result<(), String> {
     let state_dir = PathBuf::from(flag_val(args, "--state-dir").ok_or("missing --state-dir")?);
     let out = PathBuf::from(flag_val(args, "--out").ok_or("missing --out")?);
@@ -345,6 +346,7 @@ pub(super) fn rebuild(args: &[String]) -> Result<(), String> {
     let body = json!({
         "leaves": tree.len(), "root": hex_encode(&tree.root()),
         "pool_leaves": pool.next_leaf_index(), "pool_root": hex_encode(&pool.current_root()),
+        "commitments": ledger.leaves.iter().map(|l| l.note_cm_hex.clone()).collect::<Vec<_>>(),
     });
     fs::write(&out, serde_json::to_vec_pretty(&body).unwrap()).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("{body}");
