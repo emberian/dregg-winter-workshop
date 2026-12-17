@@ -8,23 +8,23 @@ use dsig_field::fp::Fp;
 use dsig_field::poly::{eq_eval, eq_table};
 use dsig_field::transcript::WordChannel;
 
-use crate::commit::AkitaCommitment;
+use crate::commit::OuterLab71Commitment;
 use crate::fastbool::{FastBoolParams, verifier_absorb_and_sample};
 use crate::fold_rel::{
-    AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
+    OuterLab71FoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
 use crate::jl::TailError;
 use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl_inner, verify_round0_jl};
-use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
+use crate::params::{OuterLab71Params, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{
-    AkitaProof, LinearForm, absorb_linear_header, absorb_open_header, sample_opening_terms,
+    OuterLab71Proof, LinearForm, absorb_linear_header, absorb_open_header, sample_opening_terms,
     sample_row_fold_chals,
 };
 use crate::ring71::{CHAL71_MAX_TRIALS, sample_deg2_71, sample_uniform71};
 use crate::sumcheck::verify_opening_sumcheck;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AkitaVerifyError {
+pub enum OuterLab71VerifyError {
     Shape,
     /// The proof is for a different [`ColumnKind`] than the caller expects.
     KindMismatch,
@@ -42,17 +42,17 @@ pub enum AkitaVerifyError {
 /// Verify an opening of `root` (committed as `expected_kind`) at `point` to `v_claim`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open<T: WordChannel>(
-    params: &AkitaParams,
-    root: &AkitaCommitment,
+    params: &OuterLab71Params,
+    root: &OuterLab71Commitment,
     point: &[Ext5],
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
-    proof: &AkitaProof,
+    proof: &OuterLab71Proof,
     tr: &mut T,
-) -> Result<(), AkitaVerifyError> {
+) -> Result<(), OuterLab71VerifyError> {
     if point.len() != params.shape.num_vars || params.shape.mask_counts != 0 {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
     verify_open_with(
         params,
@@ -73,17 +73,17 @@ pub fn verify_open<T: WordChannel>(
 /// both outstanding equations with [`PendingSetup::decide`] before accepting.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open_deferred<'p, T: WordChannel>(
-    params: &'p AkitaParams,
-    root: &AkitaCommitment,
+    params: &'p OuterLab71Params,
+    root: &OuterLab71Commitment,
     point: &[Ext5],
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
-    proof: &'p AkitaProof,
+    proof: &'p OuterLab71Proof,
     tr: &mut T,
-) -> Result<PendingSetup<'p>, AkitaVerifyError> {
+) -> Result<PendingSetup<'p>, OuterLab71VerifyError> {
     if point.len() != params.shape.num_vars || params.shape.mask_counts != 0 {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
     let mut pending = PendingSetup::new(params, expected_kind, &proof.outer_lab.final_witness);
     verify_open_with(
@@ -105,17 +105,17 @@ pub fn verify_open_deferred<'p, T: WordChannel>(
 /// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open_linear<T: WordChannel>(
-    params: &AkitaParams,
-    root: &AkitaCommitment,
+    params: &OuterLab71Params,
+    root: &OuterLab71Commitment,
     form: &(impl LinearForm + ?Sized),
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
-    proof: &AkitaProof,
+    proof: &OuterLab71Proof,
     tr: &mut T,
-) -> Result<(), AkitaVerifyError> {
+) -> Result<(), OuterLab71VerifyError> {
     if form.num_weights() != params.shape.num_scalars() || params.shape.mask_counts != 0 {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
     verify_open_with(
         params,
@@ -135,22 +135,22 @@ pub fn verify_open_linear<T: WordChannel>(
 /// Verify an opening of a linear form together with an optional blinded bridge mask evaluation claim.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open_linear_with_mask<T: WordChannel>(
-    params: &AkitaParams,
-    root: &AkitaCommitment,
+    params: &OuterLab71Params,
+    root: &OuterLab71Commitment,
     form: &(impl LinearForm + ?Sized),
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    proof: &AkitaProof,
+    proof: &OuterLab71Proof,
     tr: &mut T,
-) -> Result<(), AkitaVerifyError> {
+) -> Result<(), OuterLab71VerifyError> {
     if form.num_weights() != params.shape.num_scalars() || mask_claim.is_some() != (params.shape.mask_counts > 0) {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
     if let Some(mc) = mask_claim {
         if mc.eta_powers.len() != params.shape.mask_counts {
-            return Err(AkitaVerifyError::Shape);
+            return Err(OuterLab71VerifyError::Shape);
         }
     }
     verify_open_with(
@@ -170,25 +170,25 @@ pub fn verify_open_linear_with_mask<T: WordChannel>(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_open_with<T: WordChannel>(
-    params: &AkitaParams,
-    root: &AkitaCommitment,
+    params: &OuterLab71Params,
+    root: &OuterLab71Commitment,
     header: impl FnOnce(&mut T),
     weight_at: impl FnOnce(&[Ext5]) -> Ext5,
     v_claim: Ext5,
     expected_kind: ColumnKind,
     max_weight: Option<u128>,
     mask_claim: Option<BridgeMaskClaim<'_>>,
-    proof: &AkitaProof,
+    proof: &OuterLab71Proof,
     tr: &mut T,
     mut pending: Option<&mut setup::Trace>,
-) -> Result<(), AkitaVerifyError> {
+) -> Result<(), OuterLab71VerifyError> {
     let s = &params.shape;
     let kind = expected_kind;
     if proof.kind != kind {
-        return Err(AkitaVerifyError::KindMismatch);
+        return Err(OuterLab71VerifyError::KindMismatch);
     }
     if !kind.has_weight_claim() && max_weight.is_some() {
-        return Err(AkitaVerifyError::WeightClaimUnsupported);
+        return Err(OuterLab71VerifyError::WeightClaimUnsupported);
     }
     let expected_deg = if kind == ColumnKind::Ternary { 4 } else { 2 };
     if !s.supports(kind)
@@ -201,25 +201,25 @@ fn verify_open_with<T: WordChannel>(
         || proof.u_v.len() != s.kappa_v
         || proof.row_fold_nonce >= CHAL71_MAX_TRIALS
     {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
 
     // 1. Header, evaluation and weight claims.
     header(tr);
-    tr.absorb_field(b"akita71/v_claim", &[v_claim]);
+    tr.absorb_field(b"outerlab71/v_claim", &[v_claim]);
     if let Some(wt) = proof.weight {
         let bound = max_weight.unwrap_or(u128::MAX).min(s.num_scalars() as u128);
         if wt > bound {
-            return Err(AkitaVerifyError::WeightBoundExceeded);
+            return Err(OuterLab71VerifyError::WeightBoundExceeded);
         }
-        tr.absorb_words(b"akita71/weight", &[wt as u64, (wt >> 64) as u64]);
+        tr.absorb_words(b"outerlab71/weight", &[wt as u64, (wt >> 64) as u64]);
     }
 
     // 2. `FastBool` 5-layer ternary projection (for `Bit`) + MSB-first opening sumcheck.
     let fb_checked = if let Some(ref proj) = proof.fastbool_proj {
-        let fb_params = FastBoolParams::for_num_vars(s.num_vars).ok_or(AkitaVerifyError::Shape)?;
+        let fb_params = FastBoolParams::for_num_vars(s.num_vars).ok_or(OuterLab71VerifyError::Shape)?;
         let (cores, lambda) =
-            verifier_absorb_and_sample(fb_params, proj, tr).ok_or(AkitaVerifyError::FastBoolNormBound)?;
+            verifier_absorb_and_sample(fb_params, proj, tr).ok_or(OuterLab71VerifyError::FastBoolNormBound)?;
         Some((cores, lambda, proj.dot_lambda(&lambda)))
     } else {
         None
@@ -239,9 +239,9 @@ fn verify_open_with<T: WordChannel>(
         Ext5::ZERO
     };
     if terms.summand(proof.sumcheck_final, weight_at(&z_star), aux_z) != final_claim {
-        return Err(AkitaVerifyError::SumcheckFinalMismatch);
+        return Err(OuterLab71VerifyError::SumcheckFinalMismatch);
     }
-    tr.absorb_field(b"akita71/sc_final", &[proof.sumcheck_final]);
+    tr.absorb_field(b"outerlab71/sc_final", &[proof.sumcheck_final]);
 
     // 3. 2-tier `Ring71` row evaluation check at `z*`.
     let e_lo: [Ext5; LEAF_SCALARS_PER_RING] = eq_table(&z_star[..6]).try_into().unwrap();
@@ -250,31 +250,31 @@ fn verify_open_with<T: WordChannel>(
 
     let row_sum: Ext5 = e_row.iter().zip(&proof.row_evals).map(|(&er, &u)| er * u).sum();
     if row_sum != proof.sumcheck_final {
-        return Err(AkitaVerifyError::RowEvalMismatch);
+        return Err(OuterLab71VerifyError::RowEvalMismatch);
     }
-    tr.absorb_field(b"akita71/row_evals", &proof.row_evals);
+    tr.absorb_field(b"outerlab71/row_evals", &proof.row_evals);
 
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
     let limb_w = limb_weights(kind);
     let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
 
     for e in &proof.u_v {
-        tr.absorb_bytes(b"akita71/u_v", &e.to_wire_bytes());
+        tr.absorb_bytes(b"outerlab71/u_v", &e.to_wire_bytes());
     }
-    tr.absorb_bytes(b"akita71/row-fold-nonce", &[proof.row_fold_nonce]);
+    tr.absorb_bytes(b"outerlab71/row-fold-nonce", &[proof.row_fold_nonce]);
     let c_rows = sample_row_fold_chals(tr, s.m_rows, s.tier);
 
     // 4. Outer-committed LaBRADOR + Exact-`l_2` Tail verification.
     let (plan, crs) = params.lab_for(kind);
-    absorb_round0_commit(plan, tr, &proof.outer_lab).map_err(AkitaVerifyError::Tail)?;
+    absorb_round0_commit(plan, tr, &proof.outer_lab).map_err(OuterLab71VerifyError::Tail)?;
     let ws0 = verify_round0_jl(plan, tr, &proof.outer_lab.rounds[0].jl, |t| {
         build_round0_extra_traces(params, kind, &proof.row_evals, &thetas, mask_claim, t)
     })
-    .map_err(AkitaVerifyError::Tail)?;
+    .map_err(OuterLab71VerifyError::Tail)?;
 
-    let alpha0 = sample_uniform71(tr, b"akita71/alpha0").to_ntt();
-    let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"akita71/jl_gamma", &[t as u8]));
-    let fold_pub = AkitaFoldPublic {
+    let alpha0 = sample_uniform71(tr, b"outerlab71/alpha0").to_ntt();
+    let gammas0: [[Fp; 3]; 3] = core::array::from_fn(|t| sample_deg2_71(tr, b"outerlab71/jl_gamma", &[t as u8]));
+    let fold_pub = OuterLab71FoldPublic {
         params,
         kind,
         root,
@@ -292,5 +292,5 @@ fn verify_open_with<T: WordChannel>(
         pending.as_deref_mut(),
     );
     verify_after_round0_jl_inner(crs, plan, tr, lane0, rhs0, &proof.outer_lab, None, pending)
-        .map_err(AkitaVerifyError::Tail)
+        .map_err(OuterLab71VerifyError::Tail)
 }

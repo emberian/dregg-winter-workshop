@@ -8,7 +8,7 @@ use dsig_field::fp::Fp;
 use dsig_field::rng::SplitMix64;
 use dsig_field::transcript::Transcript;
 use dsig_lattice_pcs::commit::{commit_bits_packed, commit_fp, commit_sparse_ones};
-use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
+use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::verifier::verify_open;
 
@@ -36,12 +36,12 @@ fn main() {
             use dsig_lattice_pcs::ring71::SecurityTier;
             println!("Standard128 dense bit capacity control");
             if std::env::args().any(|s| s == "--norm1") {
-                AkitaParams::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
+                OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
             } else {
-                AkitaParams::setup_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
+                OuterLab71Params::setup_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
             }
         } else {
-            AkitaParams::setup(log_n, [0x42; 32])
+            OuterLab71Params::setup(log_n, [0x42; 32])
         }.unwrap();
         let setup_ms = t_setup.elapsed().as_secs_f64() * 1000.0;
         let n = params.shape.num_scalars();
@@ -156,9 +156,9 @@ fn sweep() {
             for kind in env_list("BENCH_KINDS", "bits,ternary,fp") {
                 let t_setup = Instant::now();
                 let params = if kind == "fp" {
-                    AkitaParams::setup_for_tier(log_n, tier, [0x42; 32])
+                    OuterLab71Params::setup_for_tier(log_n, tier, [0x42; 32])
                 } else {
-                    AkitaParams::setup_norm1_for_tier(log_n, tier, [0x42; 32])
+                    OuterLab71Params::setup_norm1_for_tier(log_n, tier, [0x42; 32])
                 };
                 let Some(params) = params else {
                     println!("{tier_name}\t{log_n}\t{kind}\tno shape");
@@ -203,7 +203,7 @@ fn sweep() {
     }
 }
 
-fn report_bit_wire(params: &AkitaParams, proof: &dsig_lattice_pcs::prover::AkitaProof) {
+fn report_bit_wire(params: &OuterLab71Params, proof: &dsig_lattice_pcs::prover::OuterLab71Proof) {
     use dsig_field::ext5::EXT_BYTES;
     use dsig_lattice_pcs::outer_lab::{HCommitMsg, TCommitMsg};
     use dsig_lattice_pcs::ring71::RING71_WIRE_BYTES as R;

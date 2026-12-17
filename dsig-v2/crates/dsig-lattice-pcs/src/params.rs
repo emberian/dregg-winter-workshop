@@ -46,7 +46,7 @@ pub const BRIDGE_MASK_BITS: u32 = 32;
 /// bridge (`n = 320 * 2^l2`, `0 <= c <= 2^l1`) at most `320 * 2^(l2 + l1 - 1) / (2^32 + 1)`; in
 /// `SLB1` (`n = 162`, `|c| <= p_max_honest`) at most `162 * p_max_honest / (2^32 + 1)`. Any two
 /// distinct equal-parity values are already `>= 1 / (2^32 + 1)` apart, so this is never a
-/// `2^-40` statistical hiding mask, and neither `SLB1` nor the Akita bridge is zero-knowledge
+/// `2^-40` statistical hiding mask, and neither `SLB1` nor the OuterLab71 bridge is zero-knowledge
 /// (their `OuterLab` openings publish witness-derived data). No security claim rests on it.
 pub const BRIDGE_MASK_MAX: i64 = 1i64 << (BRIDGE_MASK_BITS - 1);
 
@@ -120,7 +120,7 @@ impl ColumnKind {
 /// `delta_0 <= 1.003409` (`beta = 499`, `145.7`-bit classical / `128.2`-bit quantum Core-SVP) for
 /// [`SecurityTier::Standard128`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AkitaShape {
+pub struct OuterLab71Shape {
     pub tier: SecurityTier,
     pub num_vars: usize,
     pub leaf_limbs: usize,
@@ -153,7 +153,7 @@ pub struct AkitaShape {
     pub beta_a_sq: u128,
 }
 
-impl AkitaShape {
+impl OuterLab71Shape {
     /// Shape capable of opening every [`ColumnKind`] (plain, no bridge mask).
     pub fn new(num_vars: usize) -> Option<Self> {
         Self::with_options(num_vars, GENERAL_LIMBS, 0)
@@ -424,8 +424,8 @@ impl AkitaShape {
 }
 
 /// Public 2-tier `Ring71` PCS parameters and `OuterLab` CRS.
-pub struct AkitaParams {
-    pub shape: AkitaShape,
+pub struct OuterLab71Params {
+    pub shape: OuterLab71Shape,
     /// Seed every matrix below is expanded from (bound into every opening transcript).
     pub crs_seed: [u8; 32],
     /// Leaf Ajtai matrix `A` in coefficient form (`kappa_1` x `raw_leaf_len`), used by `ajtai_int8`.
@@ -486,7 +486,7 @@ fn build_a_double(a_coeff: &[Vec<Ring71Coeff>], n_col: usize) -> Vec<Vec<[u64; 2
         .collect()
 }
 
-impl AkitaParams {
+impl OuterLab71Params {
     /// Parameters able to open every [`ColumnKind`] (`Everyday80` default).
     pub fn setup(num_vars: usize, seed: [u8; 32]) -> Option<Self> {
         Self::setup_with_options(num_vars, GENERAL_LIMBS, 0, SecurityTier::Everyday80, seed)
@@ -529,7 +529,7 @@ impl AkitaParams {
         tier: SecurityTier,
         seed: [u8; 32],
     ) -> Option<Self> {
-        let shape = AkitaShape::with_tier(num_vars, leaf_limbs, mask_counts, tier)?;
+        let shape = OuterLab71Shape::with_tier(num_vars, leaf_limbs, mask_counts, tier)?;
         let mut rng = XofRng::from_seed(seed);
         let a_coeff = sample_ring71_coeff_matrix(&mut rng, shape.kappa_1, shape.raw_leaf_len());
         let a_ntt = coeff_mat_to_ntt(&a_coeff);
@@ -573,8 +573,8 @@ impl AkitaParams {
         match kind {
             ColumnKind::Bit | ColumnKind::Ternary => (&self.lab_plan_norm1, &self.lab_crs_norm1),
             ColumnKind::GeneralFp => (
-                self.lab_plan_fp.as_ref().expect("GeneralFp requires AkitaParams::setup"),
-                self.lab_crs_fp.as_ref().expect("GeneralFp requires AkitaParams::setup"),
+                self.lab_plan_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup"),
+                self.lab_crs_fp.as_ref().expect("GeneralFp requires OuterLab71Params::setup"),
             ),
         }
     }
@@ -619,7 +619,7 @@ mod tests {
     fn every_tier_and_round_meets_everyday80_delta0_across_all_scales() {
         for (leaf, mask) in [(1usize, 0usize), (1, 320), (1, 640), (1, 1280), (GENERAL_LIMBS, 0)] {
             for nv in 12..=28 {
-                let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
+                let s = OuterLab71Shape::with_options(nv, leaf, mask).unwrap();
                 assert_eq!(s.l_row + s.l_col + 6, nv);
                 let d0_b = root_hermite_delta0_ring71(s.beta_b_sq, s.kappa_0);
                 let d0_a = root_hermite_delta0_ring71(s.beta_a_sq, s.kappa_1);
@@ -667,8 +667,8 @@ mod tests {
     #[test]
     fn standard128_meets_beta499_delta0_and_strictly_exceeds_everyday80_ranks() {
         for nv in [12usize, 16, 20] {
-            let e80 = AkitaShape::with_tier(nv, 1, 0, SecurityTier::Everyday80).unwrap();
-            let s128 = AkitaShape::with_tier(nv, 1, 0, SecurityTier::Standard128).unwrap();
+            let e80 = OuterLab71Shape::with_tier(nv, 1, 0, SecurityTier::Everyday80).unwrap();
+            let s128 = OuterLab71Shape::with_tier(nv, 1, 0, SecurityTier::Standard128).unwrap();
             let d0_e80_a = root_hermite_delta0_ring71(e80.beta_a_sq, e80.kappa_1);
             let d0_s128_a = root_hermite_delta0_ring71(s128.beta_a_sq, s128.kappa_1);
             let d0_s128_b = root_hermite_delta0_ring71(s128.beta_b_sq, s128.kappa_0);

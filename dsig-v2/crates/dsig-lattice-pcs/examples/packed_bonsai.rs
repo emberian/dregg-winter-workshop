@@ -2,7 +2,7 @@
 //! Run `cargo run --profile test -p dsig-lattice-pcs --example packed_bonsai -- 20`.
 use dsig_field::{rng::SplitMix64, transcript::Transcript};
 use dsig_lattice_pcs::{
-    params::{AkitaParams, ColumnKind},
+    params::{OuterLab71Params, ColumnKind},
     prover::prove_open,
     ring71::SecurityTier,
     ternary_bonsai::{CompactTernaryState, PackedTernaryTile, commit_ternary_packed},
@@ -14,7 +14,7 @@ fn main() {
     let log_n: usize = std::env::args().nth(1).map_or(20, |s| s.parse().unwrap());
     assert!((12..=24).contains(&log_n));
     let params =
-        AkitaParams::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x34; 32]).unwrap();
+        OuterLab71Params::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x34; 32]).unwrap();
     let tile = PackedTernaryTile::sample_bonsai_tile(1, 1 << log_n, log_n, 42);
     let mut rng = SplitMix64::new(211);
     let point: Vec<_> = (0..log_n).map(|_| rng.ext5()).collect();

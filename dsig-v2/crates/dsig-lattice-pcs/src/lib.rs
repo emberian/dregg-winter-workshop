@@ -1,5 +1,10 @@
-//! `dsig-lattice-pcs`: 2-tier `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail lattice
-//! polynomial commitment scheme over the field ring `R_{p61} = Z_{p61}[X] / Phi_71(X) = GF(p61^70)`.
+//! `dsig-lattice-pcs`: OuterLab71, our own lattice polynomial commitment scheme: a two-tier Ajtai
+//! commitment over the field ring `R_{p61} = Z_{p61}[X] / Phi_71(X) = GF(p61^70)` opened by an
+//! outer-committed `LaBRADOR` recursion with Johnson-Lindenstrauss norm projections and an
+//! exact-`l_2` final round, in the LaBRADOR / Greyhound family. It is not the published Akita
+//! (ePrint 2026/1983, `github.com/LayerZero-Labs/akita`), whose ring, norm argument and proofs
+//! differ; until 2026-12-17 this crate called its own construction "Akita". The comparison and
+//! measurements are in `docs/notes/lattice-akita.md`.
 //!
 //! Binding rests on Module-SIS over `Z_{p61}[X] / Phi_71(X)` with every tier and every folding
 //! round sized via [`ring71::sis_rank_ring71_for_tier`] to match [`ring71::SecurityTier`]:
@@ -26,7 +31,7 @@ pub mod ajtai_int8;
 #[cfg(feature = "alloc")]
 pub mod ajtai_verkle;
 #[cfg(feature = "std")]
-pub mod co_akita71;
+pub mod co_outerlab71;
 #[cfg(feature = "alloc")]
 pub mod commit;
 #[cfg(feature = "alloc")]

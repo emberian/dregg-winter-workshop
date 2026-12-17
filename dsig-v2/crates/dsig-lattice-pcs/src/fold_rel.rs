@@ -20,9 +20,9 @@ use dsig_field::fp::Fp;
 use dsig_field::par;
 use dsig_field::transcript::WordChannel;
 
-use crate::commit::AkitaCommitment;
+use crate::commit::OuterLab71Commitment;
 use crate::outer_lab::ExtraTrace;
-use crate::params::{AkitaParams, ColumnKind, DECOMP_BITS, LEAF_SCALARS_PER_RING};
+use crate::params::{OuterLab71Params, ColumnKind, DECOMP_BITS, LEAF_SCALARS_PER_RING};
 use crate::ring71::{DEG71, NTT71_LEN, Ring71Acc, Ring71Coeff, Ring71Ntt, add_mul_deg2_acc, mul_deg2_71};
 use crate::jl::JL_COPIES;
 
@@ -106,7 +106,7 @@ pub fn build_eval_duals(
 /// 2. If `mask_claim` is present:
 ///    `sum_{idx < mask_counts} <phi_m_t, eta_powers[idx]> * G_{b_m}(g_m[idx]) == <phi_m_t, mask_eval>`.
 pub fn build_round0_extra_traces<T: WordChannel>(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     kind: ColumnKind,
     row_evals: &[Ext5],
     thetas: &[[Fp; 5]; 3],
@@ -189,16 +189,16 @@ pub fn build_round0_extra_traces<T: WordChannel>(
 }
 
 /// Public data of the 2-tier `Ring71` PCS relation batched into `OuterLab` round 0.
-pub struct AkitaFoldPublic<'a> {
-    pub params: &'a AkitaParams,
+pub struct OuterLab71FoldPublic<'a> {
+    pub params: &'a OuterLab71Params,
     pub kind: ColumnKind,
-    pub root: &'a AkitaCommitment,
+    pub root: &'a OuterLab71Commitment,
     pub u_v: &'a [Ring71Coeff],
     pub c_rows: &'a [Ring71Ntt],
     pub h_duals: &'a [Vec<Ring71Ntt>; 3],
 }
 
-impl AkitaFoldPublic<'_> {
+impl OuterLab71FoldPublic<'_> {
     /// Batch ALL PCS constraints (via powers of `alpha in GF(p61^70)`) plus round 0's `3` merged
     /// JL/trace equations (via independent degree-2 challenges `gammas[0..3]` in `S_3`, `|S_3| = p61^3
     /// ~ 2^182.97`) into ONE `Ring71` linear form `(lane, rhs)` over `W_1` (padded to `padded_len`).

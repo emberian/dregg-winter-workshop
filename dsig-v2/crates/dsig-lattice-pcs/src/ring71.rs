@@ -5,8 +5,8 @@
 //! `R_q = F_{p61^70}`. Every nonzero element is invertible, so a polynomial identity of degree `d`
 //! over `R_q` checked at one challenge drawn from a set `C` of distinct elements errs with
 //! probability at most `d / |C|`, with no assumption on how the challenge distributes over NTT
-//! slots (there is one slot). This is the ring proposed in `notes/compress.md`; the shipped ring
-//! is [`crate::ring64`] (`X^64 + 1`, 64 linear slots).
+//! slots (there is one slot). This is the ring of every OuterLab71 commitment and opening; the
+//! earlier split ring `X^64 + 1` (64 linear slots) survives only as test code (`ring64.rs`).
 //!
 //! **Representation.** [`Ring71Coeff`] is the power basis `c_0 + c_1 X + ... + c_69 X^69`.
 //! Products are computed modulo `X^71 - 1` (a cyclic convolution) and then reduced by
@@ -1031,7 +1031,7 @@ pub fn chal71_split_set_log2(t1: usize, t2: usize) -> f64 {
     (binom(DEG71, t1) * binom(DEG71 - t1, t2)).log2() + (t1 + t2) as f64
 }
 
-/// Challenge weight of the Akita tier folds: `|C| = C(70, 32) 4^32 ~ 2^130.2`.
+/// Challenge weight of the OuterLab71 tier folds: `|C| = C(70, 32) 4^32 ~ 2^130.2`.
 pub const TIER_WEIGHT71: usize = 32;
 /// Challenge weight of the LaBRADOR fold: `|C| = C(70, 34) 4^34 ~ 2^134.6`.
 pub const FOLD_WEIGHT71: usize = 34;

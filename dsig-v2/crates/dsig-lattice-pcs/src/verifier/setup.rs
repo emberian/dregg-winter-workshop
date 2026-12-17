@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use super::{AkitaParams, AkitaVerifyError, ColumnKind, TailError};
+use super::{OuterLab71Params, OuterLab71VerifyError, ColumnKind, TailError};
 use crate::outer_lab::{commit_mat, decode_final, fold_lane_only};
 use crate::ring71::{Ring71Acc, Ring71Coeff, Ring71Ntt, dot71};
 use dsig_field::par;
@@ -22,7 +22,7 @@ pub(crate) struct Trace {
 /// This is local state. It has no trusted wire representation.
 #[must_use = "verification is incomplete until decide succeeds"]
 pub struct PendingSetup<'p> {
-    params: &'p AkitaParams,
+    params: &'p OuterLab71Params,
     packed: &'p [u8],
     kind: ColumnKind,
     pub(super) trace: Trace,
@@ -40,7 +40,7 @@ fn project(mat: &[Vec<Ring71Ntt>], weights: &[Ring71Ntt], cols: usize) -> Vec<Ri
 }
 
 impl<'p> PendingSetup<'p> {
-    pub(super) fn new(params: &'p AkitaParams, kind: ColumnKind, packed: &'p [u8]) -> Self {
+    pub(super) fn new(params: &'p OuterLab71Params, kind: ColumnKind, packed: &'p [u8]) -> Self {
         Self {
             params,
             packed,
@@ -88,7 +88,7 @@ impl<'p> PendingSetup<'p> {
     }
 
     /// Reconstruct the omitted linear lane and check both terminal equations.
-    pub fn decide(self) -> Result<(), AkitaVerifyError> {
+    pub fn decide(self) -> Result<(), OuterLab71VerifyError> {
         let p = self.params;
         let s = &p.shape;
         let (plan, crs) = p.lab_for(self.kind);
@@ -103,12 +103,12 @@ impl<'p> PendingSetup<'p> {
             lane = fold_lane_only(&lane, rp.bw, &t.folds[i]);
             if i + 1 == plan.rounds.len() {
                 // Reuse the exact proof bytes already checked by the inner verifier.
-                let z = decode_final(rp, self.packed).map_err(AkitaVerifyError::Tail)?;
+                let z = decode_final(rp, self.packed).map_err(OuterLab71VerifyError::Tail)?;
                 if dot71(&lane, &z) != t.residual {
-                    return Err(AkitaVerifyError::Tail(TailError::LinearLane));
+                    return Err(OuterLab71VerifyError::Tail(TailError::LinearLane));
                 }
                 if commit_mat(&matrices.a_mat, &z) != t.expected_t {
-                    return Err(AkitaVerifyError::Tail(TailError::AjtaiCommitment));
+                    return Err(OuterLab71VerifyError::Tail(TailError::AjtaiCommitment));
                 }
                 return Ok(());
             }
@@ -125,7 +125,7 @@ impl<'p> PendingSetup<'p> {
                 lane.extend(project(&matrices.b_h_mat, wh, rp.len_h_digits()));
             }
         }
-        Err(AkitaVerifyError::Shape)
+        Err(OuterLab71VerifyError::Shape)
     }
 }
 
@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn agrees_across_column_kinds() {
         let nv = 14;
-        let mut p = AkitaParams::setup(nv, [42; 32]).unwrap();
+        let mut p = OuterLab71Params::setup(nv, [42; 32]).unwrap();
         let mut rng = SplitMix64::new(127);
         let point: Vec<_> = (0..nv).map(|_| rng.ext5()).collect();
         let n = p.shape.num_rings();
@@ -181,7 +181,7 @@ mod tests {
             pending.decide().unwrap();
             assert!(matches!(
                 verify_open_deferred(&p, &root, &point[1..], v, kind, None, &pf, &mut fresh()),
-                Err(AkitaVerifyError::Shape)
+                Err(OuterLab71VerifyError::Shape)
             ));
             if kind == ColumnKind::Bit {
                 let split = || {
@@ -192,13 +192,13 @@ mod tests {
                 first.trace.residual = first.trace.residual.add(&Ring71Coeff::one());
                 assert_eq!(
                     first.decide(),
-                    Err(AkitaVerifyError::Tail(TailError::LinearLane))
+                    Err(OuterLab71VerifyError::Tail(TailError::LinearLane))
                 );
                 let mut second = split();
                 second.trace.expected_t[0] = second.trace.expected_t[0].add(&Ring71Coeff::one());
                 assert_eq!(
                     second.decide(),
-                    Err(AkitaVerifyError::Tail(TailError::AjtaiCommitment))
+                    Err(OuterLab71VerifyError::Tail(TailError::AjtaiCommitment))
                 );
             }
             if kind == ColumnKind::GeneralFp {

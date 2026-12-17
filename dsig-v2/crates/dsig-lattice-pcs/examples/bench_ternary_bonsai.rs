@@ -1,11 +1,11 @@
 //! Comprehensive Benchmark & Verifier for `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`):
 //!
-//! 1. **Norm-1 `Akita` Ring-SIS Ternary Weight Commitments vs Dense `Fp61` `WHIR` & 4-Limb `Akita`**:
+//! 1. **Norm-1 `OuterLab71` Ring-SIS Ternary Weight Commitments vs Dense `Fp61` `WHIR` & 4-Limb `OuterLab71`**:
 //!    - Real Bonsai weight tile `5120 x 4096` (`20,971,520` trits in `N = 2^25`),
 //!    - Full Bonsai MLP `gate_proj` / `up_proj` / `down_proj` matrix `5120 x 17408` (`89,128,960`
 //!      trits across `3 x 2^25` tiles),
 //!    - Side-by-side comparison at `N = 2^20` and `N = 2^24` against dense `Fp61` `dsig-whir` and
-//!      6-limb `GeneralFp` `Akita` (`commit ms`, `tier1_muls == 0`, `proof KiB`, `prove ms`,
+//!      6-limb `GeneralFp` `OuterLab71` (`commit ms`, `tier1_muls == 0`, `proof KiB`, `prove ms`,
 //!      `verify ms`, and peak state memory `MiB`).
 //! 2. **Self-Adjoint `Hadamard-1024 + Ternary g128` `Optic` Prover (`K = 5120, N = 17408`)**:
 //!    - Measures forward eval, `prove_bonsai_public_optic`, `verify_bonsai_public_optic`, proof
@@ -27,10 +27,10 @@ use dsig_hypergraph::{
     prove_bonsai_public_optic, verify_bonsai_public_optic,
 };
 use dsig_lattice_pcs::commit::commit_fp;
-use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
+use dsig_lattice_pcs::params::{OuterLab71Params, ColumnKind};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ternary_bonsai::{
-    PackedTernaryTile, TiledBonsaiMatrix, akita_prover_state_bytes, commit_ternary_packed,
+    PackedTernaryTile, TiledBonsaiMatrix, outerlab_prover_state_bytes, commit_ternary_packed,
     compute_tier1_bonsai_vs_int8_budgets, compute_tm_hss_bonsai_report,
     verify_live_tier1_rns_ternary_gemm, verify_open_tiled,
 };
@@ -107,12 +107,12 @@ fn main() {
     );
     println!("  {}", "-".repeat(106));
 
-    // Compare at N = 2^20 (`1024 x 1024`) and N = 2^24 (`4096 x 4096`): Norm-1 Ternary Akita vs 6L Akita vs Dense WHIR.
+    // Compare at N = 2^20 (`1024 x 1024`) and N = 2^24 (`4096 x 4096`): Norm-1 Ternary OuterLab71 vs 6L OuterLab71 vs Dense WHIR.
     for &(label, rows, cols, log_n) in &[
         ("Tile 1024x1024 (2^20)", 1024usize, 1024usize, 20usize),
         ("Tile 4096x4096 (2^24)", 4096usize, 4096usize, 24usize),
     ] {
-        let params_n1 = AkitaParams::setup_norm1(log_n, [0x42; 32]).unwrap();
+        let params_n1 = OuterLab71Params::setup_norm1(log_n, [0x42; 32]).unwrap();
         let point: Vec<Ext5> = (0..log_n).map(|_| rng.ext5()).collect();
         let tile = PackedTernaryTile::sample_bonsai_tile(rows, cols, log_n, 0x1234 + log_n as u64);
 
@@ -121,17 +121,17 @@ fn main() {
         let com_t_ms = tc.elapsed().as_secs_f64() * 1000.0;
 
         let tp = Instant::now();
-        let (v_t, pf_t) = prove_open(&params_n1, &st_t, &point, &mut Transcript::new(b"akita-t")).unwrap();
+        let (v_t, pf_t) = prove_open(&params_n1, &st_t, &point, &mut Transcript::new(b"outerlab-t")).unwrap();
         let prv_t_ms = tp.elapsed().as_secs_f64() * 1000.0;
 
         let tv = Instant::now();
-        verify_open(&params_n1, &st_t.root, &point, v_t, ColumnKind::Ternary, None, &pf_t, &mut Transcript::new(b"akita-t"))
+        verify_open(&params_n1, &st_t.root, &point, v_t, ColumnKind::Ternary, None, &pf_t, &mut Transcript::new(b"outerlab-t"))
             .unwrap();
         let vfy_t_ms = tv.elapsed().as_secs_f64() * 1000.0;
         println!(
             "  {:<24} {:<18} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
             label,
-            "Akita Ternary(1L)",
+            "OuterLab71 Ternary(1L)",
             stats_t.tier1_muls,
             com_t_ms,
             prv_t_ms,
@@ -141,13 +141,13 @@ fn main() {
         );
         drop(params_n1);
 
-        // 6-limb GeneralFp Akita on identical table size:
-        let params_fp = AkitaParams::setup(log_n, [0x42; 32]).unwrap();
+        // 6-limb GeneralFp OuterLab71 on identical table size:
+        let params_fp = OuterLab71Params::setup(log_n, [0x42; 32]).unwrap();
         let tc_f = Instant::now();
         let st_fp = commit_fp(&params_fp, &st_t.evals, [0x22; 32]);
         let com_f_ms = tc_f.elapsed().as_secs_f64() * 1000.0;
         let tp_f = Instant::now();
-        let (v_f, pf_f) = prove_open(&params_fp, &st_fp, &point, &mut Transcript::new(b"akita-fp")).unwrap();
+        let (v_f, pf_f) = prove_open(&params_fp, &st_fp, &point, &mut Transcript::new(b"outerlab-fp")).unwrap();
         let prv_f_ms = tp_f.elapsed().as_secs_f64() * 1000.0;
         let tv_f = Instant::now();
         verify_open(
@@ -158,15 +158,15 @@ fn main() {
             ColumnKind::GeneralFp,
             None,
             &pf_f,
-            &mut Transcript::new(b"akita-fp"),
+            &mut Transcript::new(b"outerlab-fp"),
         )
         .unwrap();
         let vfy_f_ms = tv_f.elapsed().as_secs_f64() * 1000.0;
-        let fp_state_mb = akita_prover_state_bytes(&st_fp) as f64 / (1024.0 * 1024.0);
+        let fp_state_mb = outerlab_prover_state_bytes(&st_fp) as f64 / (1024.0 * 1024.0);
         println!(
             "  {:<24} {:<18} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
             label,
-            "Akita General(6L)",
+            "OuterLab71 General(6L)",
             st_fp.tier1_muls,
             com_f_ms,
             prv_f_ms,
@@ -198,9 +198,9 @@ fn main() {
         drop(st_t);
     }
 
-    // Real Bonsai `5120 x 4096` (`20,971,520` trits in ONE `N = 2^25` Norm-1 Akita commitment!)
+    // Real Bonsai `5120 x 4096` (`20,971,520` trits in ONE `N = 2^25` Norm-1 OuterLab71 commitment!)
     // AND Full Bonsai `5120 x 17408` (`89,128,960` trits across `3 x 2^25` tiles!):
-    let params_25 = AkitaParams::setup_norm1(25, [0x51; 32]).unwrap();
+    let params_25 = OuterLab71Params::setup_norm1(25, [0x51; 32]).unwrap();
     {
         let tile_5120 = PackedTernaryTile::sample_bonsai_tile(5_120, 4_096, 25, 0xB045_5120);
         let pt25: Vec<Ext5> = (0..25).map(|_| rng.ext5()).collect();
@@ -217,7 +217,7 @@ fn main() {
         println!(
             "  {:<24} {:<18} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
             "Bonsai 5120x4096 (20.9M)",
-            "Akita Ternary(1L)",
+            "OuterLab71 Ternary(1L)",
             stats25.tier1_muls,
             com25_ms,
             prv25_ms,
@@ -234,7 +234,7 @@ fn main() {
         let state_full_mb: f64 = tiled
             .states
             .iter()
-            .map(|s| akita_prover_state_bytes(s) as f64 / (1024.0 * 1024.0))
+            .map(|s| outerlab_prover_state_bytes(s) as f64 / (1024.0 * 1024.0))
             .sum();
         let tp = Instant::now();
         let (v_full, op_full) = tiled.prove_open_tiled(&params_25, &pt27, &mut Transcript::new(b"b5120x17408")).unwrap();
@@ -256,7 +256,7 @@ fn main() {
         println!(
             "  {:<24} {:<18} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}\n",
             "Bonsai 5120x17408(89.1M)",
-            "Akita 3xTile(1L)",
+            "OuterLab71 3xTile(1L)",
             0,
             com_full_ms,
             prv_full_ms,

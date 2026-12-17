@@ -1,7 +1,7 @@
 //! Reusable public weight preprocessing. Cache only the row commitments.
 //! Opening still uses the signed bitplanes from the worker's local model.
 
-use super::{AkitaParams, CompactTernaryState, PackedTernaryTile, validate_tile};
+use super::{OuterLab71Params, CompactTernaryState, PackedTernaryTile, validate_tile};
 use crate::commit::{PackedWitness, finish_root};
 use crate::params::ColumnKind;
 use crate::ring71::{RING71_WIRE_BYTES, Ring71Coeff};
@@ -10,13 +10,13 @@ use dsig_field::fp::Fp;
 
 impl CompactTernaryState {
     /// Fixed length from the local parameters. No sizes come from disk.
-    pub fn checkpoint_len(params: &AkitaParams) -> usize {
+    pub fn checkpoint_len(params: &OuterLab71Params) -> usize {
         params.shape.m_rows * params.shape.kappa_1 * RING71_WIRE_BYTES
     }
 
     /// Recover tier one from its little-endian balanced digits, one ring
     /// at a time. The compact state never needs to retain both forms.
-    pub fn rows_bytes(&self, params: &AkitaParams) -> Vec<u8> {
+    pub fn rows_bytes(&self, params: &OuterLab71Params) -> Vec<u8> {
         let shape = &params.shape;
         assert_eq!(self.0.g_t.len(), shape.len_gt());
         let radix = Fp::new(1 << shape.b_t);
@@ -39,7 +39,7 @@ impl CompactTernaryState {
     /// it) against an independent pin before using the candidate. Decoding
     /// alone does not prove the rows correspond to the supplied tile.
     pub fn restore_from_rows(
-        params: &AkitaParams,
+        params: &OuterLab71Params,
         tile: PackedTernaryTile,
         blinder_seed: [u8; 32],
         rows: &[u8],
@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn compact_rows_roundtrip_and_reject_malformed() {
         let params =
-            AkitaParams::setup_norm1_for_tier(12, SecurityTier::Standard128, [41; 32]).unwrap();
+            OuterLab71Params::setup_norm1_for_tier(12, SecurityTier::Standard128, [41; 32]).unwrap();
         let tile = PackedTernaryTile::sample_bonsai_tile(37, 103, 12, 44);
         let seed = [43; 32];
         let (dense, _) = commit_ternary_packed(&params, &tile, seed);

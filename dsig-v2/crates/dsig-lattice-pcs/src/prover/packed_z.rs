@@ -10,7 +10,7 @@ use crate::ring71::{
     fp_from_small,
 };
 
-const MAX_ROWS: usize = 512; // AkitaShape caps l_row at 9.
+const MAX_ROWS: usize = 512; // OuterLab71Shape caps l_row at 9.
 const _: () = assert!(CHAL71_L1 <= CHAL71_STD128_L1);
 const _: () = assert!(MAX_ROWS * CHAL71_STD128_L1 as usize <= i16::MAX as usize);
 

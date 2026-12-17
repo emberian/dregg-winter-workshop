@@ -1,9 +1,9 @@
-//! Norm-1 `Akita` Ring-SIS Weight Commitment & Cryptographic Parameter Analyzer for
+//! Norm-1 `OuterLab71` Ring-SIS Weight Commitment & Cryptographic Parameter Analyzer for
 //! PrismML `Ternary Bonsai 2.5 27B` (`prism_hadamard_qwen35`).
 //!
 //! ### Core Exploits of `W_tern in {-1, 0, +1}^{K x N}` (`||W_tern||_inf = 1`)
 //! 1. **Zero Radix Split (`g_w = 1` vs `4` for `GeneralFp`)**:
-//!    Every `Ring64` element of 64 trits fits directly in `[-1, +1]^64` without base-`2^16`
+//!    Every `Ring71` leaf element packs 64 trits in coefficients `0..64` and fits directly in `[-1, +1]^64` without base-`2^16`
 //!    decomposition (`4x` fewer leaf rings, `4x` smaller `A_2` commitment key, `4x` smaller leaf
 //!    prover RAM).
 //! 2. **Zero Multiplications & Zero NTTs in Tier-1 Commitment (`commit_ternary_packed`)**:
@@ -13,7 +13,7 @@
 //!    - `-1` trits perform pure NTT-slot ring subtraction `acc[r] -= a2_bit_add[i2][k][r]`,
 //!      giving `tier1_muls == 0` across tens of millions of weights!
 //! 3. **Degree-3 Trit Validity (`w(w - 1)(w + 1) = 0`)**:
-//!    Enforced inside `Akita`'s Phase-1 batched sumcheck (`ColumnKind::Ternary`), rejecting any
+//!    Enforced inside `OuterLab71`'s Phase-1 batched sumcheck (`ColumnKind::Ternary`), rejecting any
 //!    integer witness outside `{-1, 0, +1}` even when its weight is tiny (e.g. `w = 2`).
 //! 4. **PTQ1_0 (`1.75 bpw` / `28 B` per `128` weights) Exact Codec & `C_{127}^{(7)}` / `Dark-PoUW`
 //!    Tier-1 Prime-Plane & Noise Verification**:
@@ -36,11 +36,11 @@ use dsig_field::par;
 use dsig_field::poly::{eq_table, mle_eval_base};
 use dsig_field::transcript::Transcript;
 
-use crate::commit::{AkitaCommitment, AkitaProverState, PackedWitness, finish_root};
-use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
-use crate::prover::{AkitaProof, prove_open};
+use crate::commit::{OuterLab71Commitment, OuterLab71ProverState, PackedWitness, finish_root};
+use crate::params::{OuterLab71Params, ColumnKind, LEAF_SCALARS_PER_RING};
+use crate::prover::{OuterLab71Proof, prove_open};
 use crate::ring71::{DEG71, IDX71, Ring71Coeff, fp_from_signed, reduce_cyclic};
-use crate::verifier::{AkitaVerifyError, verify_open};
+use crate::verifier::{OuterLab71VerifyError, verify_open};
 
 /// Exact byte size of one `PTQ1_0` 128-trit block (`26` base-3 packed bytes + `2` FP16 scale bytes = `1.75 bpw`).
 pub const PTQ1_0_BLOCK_BYTES: usize = 28;
@@ -191,8 +191,8 @@ pub fn pack_ptq1_0_block(trits: &[i8; BONSAI_GROUP_LEN], fp16_scale_bits: u16) -
     out
 }
 
-/// Estimate heap memory held by [`AkitaProverState`] in bytes.
-pub fn akita_prover_state_bytes(st: &AkitaProverState) -> usize {
+/// Estimate heap memory held by [`OuterLab71ProverState`] in bytes.
+pub fn outerlab_prover_state_bytes(st: &OuterLab71ProverState) -> usize {
     let evals_b = st.evals.len() * core::mem::size_of::<Fp>();
     let leaf_b: usize = st
         .leaf_limbs
@@ -211,10 +211,10 @@ pub fn akita_prover_state_bytes(st: &AkitaProverState) -> usize {
 /// Commit a packed `{-1, 0, +1}` ternary witness (`tile.num_rings_padded == params.shape.num_rings()`)
 /// with **0 radix split digits (`g_w = 1`)**, **0 multiplications**, **0 NTTs on leaves**, and **0 work on zeros**!
 pub fn commit_ternary_packed(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     tile: &PackedTernaryTile,
     blinder_seed: [u8; 32],
-) -> (AkitaProverState, TernaryCommitStats) {
+) -> (OuterLab71ProverState, TernaryCommitStats) {
     commit_tile::<true>(params, tile.clone(), blinder_seed)
 }
 
@@ -222,9 +222,9 @@ pub fn commit_ternary_packed(
 /// bitplanes, root and reduction witnesses, never a second dense trit image.
 /// The inner state is private: APIs for arbitrary dense linear forms require
 /// a full witness and must not receive this representation.
-pub struct CompactTernaryState(AkitaProverState);
+pub struct CompactTernaryState(OuterLab71ProverState);
 
-fn validate_tile(params: &AkitaParams, tile: &PackedTernaryTile) -> bool {
+fn validate_tile(params: &OuterLab71Params, tile: &PackedTernaryTile) -> bool {
     let s = &params.shape;
     s.num_vars >= 10 && s.supports(ColumnKind::Ternary) && s.mask_counts == 0
         && tile.num_rings_padded == s.num_rings() && tile.pos_words.len() == s.num_rings()
@@ -235,7 +235,7 @@ fn validate_tile(params: &AkitaParams, tile: &PackedTernaryTile) -> bool {
 
 impl CompactTernaryState {
     pub fn commit(
-        params: &AkitaParams,
+        params: &OuterLab71Params,
         tile: PackedTernaryTile,
         blinder_seed: [u8; 32],
     ) -> Option<Self> {
@@ -246,33 +246,33 @@ impl CompactTernaryState {
         Some(Self(state))
     }
 
-    pub fn root(&self) -> &AkitaCommitment {
+    pub fn root(&self) -> &OuterLab71Commitment {
         &self.0.root
     }
 
     pub fn open(
         &self,
-        params: &AkitaParams,
+        params: &OuterLab71Params,
         point: &[Ext5],
         tr: &mut Transcript,
-    ) -> Result<(Ext5, AkitaProof), crate::jl::ProveError> {
+    ) -> Result<(Ext5, OuterLab71Proof), crate::jl::ProveError> {
         prove_open(params, &self.0, point, tr)
     }
 
     /// Live vector payload, excluding public parameters, capacities and allocator metadata.
     pub fn payload_bytes(&self) -> usize {
         let PackedWitness::Ternary { pos, neg } = &self.0.packed else { unreachable!() };
-        akita_prover_state_bytes(&self.0)
+        outerlab_prover_state_bytes(&self.0)
             + core::mem::size_of_val(pos.as_slice()) + core::mem::size_of_val(neg.as_slice())
             + core::mem::size_of_val(self.0.root.0.as_slice())
     }
 }
 
 fn commit_tile<const DENSE: bool>(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     tile: PackedTernaryTile,
     blinder_seed: [u8; 32],
-) -> (AkitaProverState, TernaryCommitStats) {
+) -> (OuterLab71ProverState, TernaryCommitStats) {
     let shape = params.shape;
     assert_eq!(tile.num_rings_padded, shape.num_rings());
     assert_eq!(shape.mask_counts, 0);
@@ -382,7 +382,7 @@ fn commit_tile<const DENSE: bool>(
     );
     // g_t already contains the decomposition needed by the opening.
     if !DENSE { state.tier1 = Vec::new(); }
-    let prover_state_bytes = akita_prover_state_bytes(&state);
+    let prover_state_bytes = outerlab_prover_state_bytes(&state);
     let active_entries = tile.rows * tile.cols;
     let stats = TernaryCommitStats {
         active_entries,
@@ -403,8 +403,8 @@ pub struct TiledBonsaiMatrix {
     pub rows: usize,
     pub cols: usize,
     pub tile_vars: usize,
-    pub roots: Vec<AkitaCommitment>,
-    pub states: Vec<AkitaProverState>,
+    pub roots: Vec<OuterLab71Commitment>,
+    pub states: Vec<OuterLab71ProverState>,
     pub total_pos_adds: usize,
     pub total_neg_subs: usize,
 }
@@ -412,17 +412,17 @@ pub struct TiledBonsaiMatrix {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TiledBonsaiOpening {
     pub tile_evals: Vec<Ext5>,
-    pub tile_proofs: Vec<AkitaProof>,
+    pub tile_proofs: Vec<OuterLab71Proof>,
 }
 
 impl TiledBonsaiOpening {
     pub fn wire_bytes(&self) -> usize {
-        self.tile_evals.len() * 40 + self.tile_proofs.iter().map(AkitaProof::wire_bytes).sum::<usize>()
+        self.tile_evals.len() * 40 + self.tile_proofs.iter().map(OuterLab71Proof::wire_bytes).sum::<usize>()
     }
 }
 
 impl TiledBonsaiMatrix {
-    pub fn sample_and_commit(params: &AkitaParams, rows: usize, cols: usize, seed: u64) -> Self {
+    pub fn sample_and_commit(params: &OuterLab71Params, rows: usize, cols: usize, seed: u64) -> Self {
         let tile_vars = params.shape.num_vars;
         let tile_cap = 1usize << tile_vars;
         let total = rows * cols;
@@ -447,7 +447,7 @@ impl TiledBonsaiMatrix {
         Self { rows, cols, tile_vars, roots, states, total_pos_adds, total_neg_subs }
     }
 
-    pub fn prove_open_tiled(&self, params: &AkitaParams, full_point: &[Ext5], tr: &mut Transcript) -> Result<(Ext5, TiledBonsaiOpening), crate::jl::ProveError> {
+    pub fn prove_open_tiled(&self, params: &OuterLab71Params, full_point: &[Ext5], tr: &mut Transcript) -> Result<(Ext5, TiledBonsaiOpening), crate::jl::ProveError> {
         let top_vars = self.states.len().next_power_of_two().trailing_zeros() as usize;
         assert_eq!(full_point.len(), self.tile_vars + top_vars);
         let lo_pt = &full_point[..self.tile_vars];
@@ -474,7 +474,7 @@ fn absorb_tiled_header(
     rows: usize,
     cols: usize,
     tile_vars: usize,
-    roots: &[AkitaCommitment],
+    roots: &[OuterLab71Commitment],
     full_point: &[Ext5],
     claimed_eval: Ext5,
 ) {
@@ -491,16 +491,16 @@ fn absorb_tiled_header(
 /// Verify a tiled opening of a `rows x cols` matrix committed tile-by-tile as `expected_kind`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_open_tiled(
-    params: &AkitaParams,
+    params: &OuterLab71Params,
     rows: usize,
     cols: usize,
-    roots: &[AkitaCommitment],
+    roots: &[OuterLab71Commitment],
     full_point: &[Ext5],
     claimed_eval: Ext5,
     expected_kind: ColumnKind,
     opening: &TiledBonsaiOpening,
     tr: &mut Transcript,
-) -> Result<(), AkitaVerifyError> {
+) -> Result<(), OuterLab71VerifyError> {
     let tile_vars = params.shape.num_vars;
     let top_vars = roots.len().next_power_of_two().trailing_zeros() as usize;
     if full_point.len() != tile_vars + top_vars
@@ -508,13 +508,13 @@ pub fn verify_open_tiled(
         || opening.tile_evals.len() != roots.len()
         || opening.tile_proofs.len() != roots.len()
     {
-        return Err(AkitaVerifyError::Shape);
+        return Err(OuterLab71VerifyError::Shape);
     }
     let lo_pt = &full_point[..tile_vars];
     let hi_eq = eq_table(&full_point[tile_vars..]);
     let rec: Ext5 = opening.tile_evals.iter().zip(&hi_eq).map(|(&e, &h)| h * e).sum();
     if rec != claimed_eval {
-        return Err(AkitaVerifyError::RowEvalMismatch);
+        return Err(OuterLab71VerifyError::RowEvalMismatch);
     }
     absorb_tiled_header(tr, rows, cols, tile_vars, roots, full_point, claimed_eval);
     for i in 0..roots.len() {
@@ -784,9 +784,9 @@ mod tests {
     }
 
     #[test]
-    fn norm1_ternary_akita_commits_with_zero_muls_and_rejects_non_trit_value_two() {
+    fn norm1_ternary_outerlab_commits_with_zero_muls_and_rejects_non_trit_value_two() {
         let log_n = 14usize; // N = 16,384
-        let params = AkitaParams::setup_norm1(log_n, [0x44; 32]).unwrap();
+        let params = OuterLab71Params::setup_norm1(log_n, [0x44; 32]).unwrap();
         let tile = PackedTernaryTile::sample_bonsai_tile(128, 100, log_n, 0xABCD);
         let (st, stats) = commit_ternary_packed(&params, &tile, [0x55; 32]);
 
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(pf_bad.weight, Some(1));
         assert_eq!(
             verify_open(&params, &st_bad.root, &point, v_bad, ColumnKind::Ternary, None, &pf_bad, &mut Transcript::new(b"tern-bad")),
-            Err(AkitaVerifyError::SumcheckFinalMismatch)
+            Err(OuterLab71VerifyError::SumcheckFinalMismatch)
         );
     }
 

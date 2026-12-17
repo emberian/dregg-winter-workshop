@@ -1,4 +1,4 @@
-//! Maliciously Secure General-`(t, N)` Homomorphic `Ring71` Collaborative Prover (`coAkita71`).
+//! Maliciously Secure General-`(t, N)` Homomorphic `Ring71` Collaborative Prover (`coOuterLab71`).
 //!
 //! Enables `N` mutually distrustful principals (`2 <= N <= 256`, privacy threshold `1 <= t < N`,
 //! including dishonest majority `t = N - 1`) holding secret-shared bounded integer, binary,
@@ -11,16 +11,16 @@
 //!
 //! # Five Ring-SIS Collaborative-SNARK Cryptanalytic Guardrails Enforced
 //!
-//! 1. **Zero Mod-`p61` Carry Wraparound (`CO_AKITA_LIMBS = 4`, `CO_AKITA_LIMB_BITS = 11`):**
+//! 1. **Zero Mod-`p61` Carry Wraparound (`CO_OUTERLAB_LIMBS = 4`, `CO_OUTERLAB_LIMB_BITS = 11`):**
 //!    Additive witness shares use 40-bit bounded integer smudging (`[-2^40, 2^40]`) across a
 //!    telescoping cycle (`[w]_0 = w + s_1`, `[w]_i = s_{i+1} - s_i`, `[w]_{N-1} = -s_{N-1}`), so
 //!    every share fits inside `4` balanced base-`2^11` limbs (`|[w]_i| <= 8.79e12 < 2^43`) and
 //!    `44 + log2(N) < 61` guarantees the exact integer sum `sum_{i=0}^{N-1} [w]_i = w` over `Z`
-//!    with **zero `mod p61` carry wraparound** across all `N <= CO_AKITA_MAX_SEATS = 256` (and
+//!    with **zero `mod p61` carry wraparound** across all `N <= CO_OUTERLAB_MAX_SEATS = 256` (and
 //!    algebraically up to `2^16 = 65_536`).
 //! 2. **Zero `FastBool` on Private Witness Shares:**
 //!    `FastBool` (`ePrint 2026/3264`) publishes `160` unmasked integer linear projections
-//!    `y = T * w` plus Hamming `weight`, leaking linear functionals of private shares. `coAkita71`
+//!    `y = T * w` plus Hamming `weight`, leaking linear functionals of private shares. `coOuterLab71`
 //!    never invokes `FastBool`; range and gate constraints (`BooleanActivation`,
 //!    `TernaryActivation`, `HadamardGatedPayload`) run inside a Libra-masked `eq(tau, x)` sumcheck
 //!    paired with a Schnorr-polynomial masked final evaluation gate and `LNP-Lite` Module-LWE
@@ -46,7 +46,7 @@
 //!      leakage) **before** opening `0` commitments or `0` sumcheck rounds!
 //!    - **Grief-Repellent Pairwise BDOZ `Ext5` IT-MACs:** Every multi-party opening commits shares
 //!      and tags before reveal and verifies pairwise `Ext5` IT-MACs against pre-committed verifier
-//!      keys `com_key[verifier][prover]`, raising `CoAkitaError::IdentifiableAbort { culprit }` on
+//!      keys `com_key[verifier][prover]`, raising `CoOuterLabError::IdentifiableAbort { culprit }` on
 //!      any tampering seat while blaming any corrupt verifier that attempts a false accusation.
 
 use alloc::vec;
@@ -77,46 +77,46 @@ use crate::ring71::{
 };
 
 /// Number of balanced base-`2^11` limbs per witness scalar share (`4 * 11 = 44` bits).
-pub const CO_AKITA_LIMBS: usize = 4;
+pub const CO_OUTERLAB_LIMBS: usize = 4;
 /// Bit-width of each balanced witness share limb (`11` bits, digits in `[-1023, 1024]`).
-pub const CO_AKITA_LIMB_BITS: u32 = DECOMP_BITS;
+pub const CO_OUTERLAB_LIMB_BITS: u32 = DECOMP_BITS;
 /// Statistical smudging bit-width (`40` bits) on telescoping integer witness shares.
-pub const CO_AKITA_SMUDGE_BITS: u32 = 40;
+pub const CO_OUTERLAB_SMUDGE_BITS: u32 = 40;
 /// Half-width `2^40` of each telescoping smudging draw `s_k in [-2^40, 2^40]`.
-pub const CO_AKITA_SMUDGE_BOUND: i64 = 1i64 << CO_AKITA_SMUDGE_BITS;
+pub const CO_OUTERLAB_SMUDGE_BOUND: i64 = 1i64 << CO_OUTERLAB_SMUDGE_BITS;
 /// Realistic maximum committee seat count `256` (`<= 2^16` algebraic non-wrap ceiling, keeping
 /// pairwise BDOZ key/commitment state under `8 MiB`).
-pub const CO_AKITA_MAX_SEATS: usize = 256;
+pub const CO_OUTERLAB_MAX_SEATS: usize = 256;
 /// Algebraic non-wraparound seat ceiling `2^16 = 65_536` (`N * balanced_coverage(11, 4) < (p61 - 1) / 2`).
-pub const CO_AKITA_ALGEBRAIC_NONWRAP_SEATS: usize = 1usize << 16;
+pub const CO_OUTERLAB_ALGEBRAIC_NONWRAP_SEATS: usize = 1usize << 16;
 /// Exact maximum representable share magnitude `balanced_coverage(11, 4) = 8_791_795_956_735`.
-pub const CO_AKITA_SHARE_MAX: i64 = balanced_coverage(CO_AKITA_LIMB_BITS, CO_AKITA_LIMBS) as i64;
-const _: () = assert!(CO_AKITA_SHARE_MAX == 8_791_795_956_735);
+pub const CO_OUTERLAB_SHARE_MAX: i64 = balanced_coverage(CO_OUTERLAB_LIMB_BITS, CO_OUTERLAB_LIMBS) as i64;
+const _: () = assert!(CO_OUTERLAB_SHARE_MAX == 8_791_795_956_735);
 const _: () = assert!(
-    (CO_AKITA_ALGEBRAIC_NONWRAP_SEATS as u128) * (CO_AKITA_SHARE_MAX as u128) < ((P - 1) / 2) as u128
+    (CO_OUTERLAB_ALGEBRAIC_NONWRAP_SEATS as u128) * (CO_OUTERLAB_SHARE_MAX as u128) < ((P - 1) / 2) as u128
 );
 /// Maximum absolute witness scalar allowed alongside 40-bit telescoping smudging inside 4 limbs.
-pub const CO_AKITA_MAX_WITNESS_ABS: u64 = 1u64 << 30;
+pub const CO_OUTERLAB_MAX_WITNESS_ABS: u64 = 1u64 << 30;
 /// Number of boolean subset-sum range bits (`2^5 = 32`) certifying `|w[x]| <= max_abs` (`max_abs <= 2^30`).
-pub const CO_AKITA_RANGE_LOG_BITS: usize = 5;
-pub const CO_AKITA_RANGE_BITS: usize = 1usize << CO_AKITA_RANGE_LOG_BITS;
+pub const CO_OUTERLAB_RANGE_LOG_BITS: usize = 5;
+pub const CO_OUTERLAB_RANGE_BITS: usize = 1usize << CO_OUTERLAB_RANGE_LOG_BITS;
 /// `mlwe_hiding` blinder coefficient half-width (`[-7, 8]`).
-pub const CO_AKITA_BLIND_HALF: u64 = 8;
+pub const CO_OUTERLAB_BLIND_HALF: u64 = 8;
 /// Independent `Fp61`->`Ring71` MLWE-masked trace aggregation copies (`p61^-3 < 2^-182.9`).
-pub const CO_AKITA_TRACE_LAMBDA: usize = 3;
+pub const CO_OUTERLAB_TRACE_LAMBDA: usize = 3;
 /// Maximum pre-open single-box trials (`32` trials -> `<= 5` bits RO union-bound loss, covered by `C_{30, 11}`).
-pub const CO_AKITA_MAX_BOX_TRIALS: u8 = 32;
-/// Wire format version tag for [`CoAkitaReceipt`].
-pub const CO_AKITA_WIRE_VERSION: u8 = 1;
+pub const CO_OUTERLAB_MAX_BOX_TRIALS: u8 = 32;
+/// Wire format version tag for [`CoOuterLabReceipt`].
+pub const CO_OUTERLAB_WIRE_VERSION: u8 = 1;
 
 const DOMAIN_KEY_COM: u8 = 0x51;
 const DOMAIN_OPEN_COM: u8 = 0x52;
 const DOMAIN_COIN_COM: u8 = 0x53;
 const DOMAIN_TIER1_COM: u8 = 0x54;
 
-/// Collaborative proving and standalone verification errors for `coAkita71`.
+/// Collaborative proving and standalone verification errors for `coOuterLab71`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoAkitaError {
+pub enum CoOuterLabError {
     /// Invalid `(t, N)` threshold, witness length, or shape parameter.
     Shape,
     /// OS `/dev/urandom` CSPRNG failure.
@@ -127,17 +127,17 @@ pub enum CoAkitaError {
     /// Active tampering detected by commit-then-open or grief-repellent pairwise BDOZ `Ext5` IT-MACs,
     /// pinpointing the deviating seat index `culprit in 0..N`.
     IdentifiableAbort { culprit: usize },
-    /// Single-box pre-open rejection exceeded `CO_AKITA_MAX_BOX_TRIALS`.
+    /// Single-box pre-open rejection exceeded `CO_OUTERLAB_MAX_BOX_TRIALS`.
     BoxTrialCap,
     /// Underlying `OuterLab` prover error.
     Prove(ProveError),
     /// Standalone receipt verification error.
-    Verify(CoAkitaVerifyError),
+    Verify(CoOuterLabVerifyError),
 }
 
 /// Standalone `< 64 KiB` receipt verification error (`0`-of-`N` public verifier).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoAkitaVerifyError {
+pub enum CoOuterLabVerifyError {
     Shape,
     WireDecode,
     TraceMaskMismatch,
@@ -146,21 +146,21 @@ pub enum CoAkitaVerifyError {
     Tail(TailError),
 }
 
-impl From<ProveError> for CoAkitaError {
+impl From<ProveError> for CoOuterLabError {
     fn from(e: ProveError) -> Self {
         Self::Prove(e)
     }
 }
 
-impl From<CoAkitaVerifyError> for CoAkitaError {
-    fn from(e: CoAkitaVerifyError) -> Self {
+impl From<CoOuterLabVerifyError> for CoOuterLabError {
+    fn from(e: CoOuterLabVerifyError) -> Self {
         Self::Verify(e)
     }
 }
 
-/// Public witness relation proven collaboratively in zero-knowledge by `coAkita71`.
+/// Public witness relation proven collaboratively in zero-knowledge by `coOuterLab71`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoAkitaRelation {
+pub enum CoOuterLabRelation {
     /// Every witness coordinate satisfies `w(x) in {0, 1}` (`w(x)(w(x) - 1) = 0`), suitable for
     /// `CircuitPsi` match indicator shares and binary activation layers.
     BooleanActivation,
@@ -171,12 +171,12 @@ pub enum CoAkitaRelation {
     /// satisfying `w_flag(u)(w_flag(u) - 1) = 0` AND `w_flag(u) * w_payload(u) - w_gated(u) = 0`
     /// (`CircuitPsi` payload gating `y = b * p` and quadratic Hadamard activation gates).
     HadamardGatedPayload,
-    /// Bounded integer witness `|w(x)| <= max_abs` (`max_abs <= CO_AKITA_MAX_WITNESS_ABS`) with
+    /// Bounded integer witness `|w(x)| <= max_abs` (`max_abs <= CO_OUTERLAB_MAX_WITNESS_ABS`) with
     /// public linear/multilinear projection claims and `Ring71` `OuterLab` norm certification.
     BoundedLinearActivation { max_abs: u64 },
 }
 
-impl CoAkitaRelation {
+impl CoOuterLabRelation {
     pub const fn tag(self) -> u8 {
         match self {
             Self::BooleanActivation => 1,
@@ -189,7 +189,7 @@ impl CoAkitaRelation {
     pub const fn max_abs_bound(self) -> u64 {
         match self {
             Self::BooleanActivation | Self::TernaryActivation => 1,
-            Self::HadamardGatedPayload => CO_AKITA_MAX_WITNESS_ABS,
+            Self::HadamardGatedPayload => CO_OUTERLAB_MAX_WITNESS_ABS,
             Self::BoundedLinearActivation { max_abs } => max_abs,
         }
     }
@@ -215,7 +215,7 @@ impl CoAkitaRelation {
         match self {
             Self::BooleanActivation | Self::TernaryActivation => num_vars,
             Self::HadamardGatedPayload | Self::BoundedLinearActivation { .. } => {
-                num_vars + CO_AKITA_RANGE_LOG_BITS
+                num_vars + CO_OUTERLAB_RANGE_LOG_BITS
             }
         }
     }
@@ -251,10 +251,10 @@ impl CoAkitaRelation {
         match self {
             Self::BooleanActivation | Self::TernaryActivation => num_vars,
             Self::BoundedLinearActivation { .. } => {
-                (num_vars + CO_AKITA_RANGE_LOG_BITS) + num_vars
+                (num_vars + CO_OUTERLAB_RANGE_LOG_BITS) + num_vars
             }
             Self::HadamardGatedPayload => {
-                num_vars.saturating_sub(2) + (num_vars + CO_AKITA_RANGE_LOG_BITS) + num_vars
+                num_vars.saturating_sub(2) + (num_vars + CO_OUTERLAB_RANGE_LOG_BITS) + num_vars
             }
         }
     }
@@ -264,7 +264,7 @@ impl CoAkitaRelation {
             1 => Some(Self::BooleanActivation),
             2 => Some(Self::TernaryActivation),
             3 => Some(Self::HadamardGatedPayload),
-            4 if max_abs <= CO_AKITA_MAX_WITNESS_ABS => {
+            4 if max_abs <= CO_OUTERLAB_MAX_WITNESS_ABS => {
                 Some(Self::BoundedLinearActivation { max_abs })
             }
             _ => None,
@@ -275,14 +275,14 @@ impl CoAkitaRelation {
 /// Canonical subset-sum weights `W[0..32]` for exact signed integer range `[-max_abs, max_abs]`:
 /// `sum_{y=0}^{31} W[y] == 2 * max_abs`, and `{ sum_{y=0}^{31} W[y] * b_y - max_abs : b_y in {0, 1} }`
 /// equals the exact integer interval `[-max_abs, max_abs]` for every `max_abs <= 2^30`.
-pub const fn range_subset_weights(max_abs: u64) -> [u64; CO_AKITA_RANGE_BITS] {
+pub const fn range_subset_weights(max_abs: u64) -> [u64; CO_OUTERLAB_RANGE_BITS] {
     let span = 2 * max_abs;
-    let mut w = [0u64; CO_AKITA_RANGE_BITS];
+    let mut w = [0u64; CO_OUTERLAB_RANGE_BITS];
     if span == 0 {
         return w;
     }
     let mut k = 0usize;
-    while k + 1 < CO_AKITA_RANGE_BITS && ((1u64 << (k + 1)) - 1) <= span {
+    while k + 1 < CO_OUTERLAB_RANGE_BITS && ((1u64 << (k + 1)) - 1) <= span {
         k += 1;
     }
     let mut j = 0usize;
@@ -296,28 +296,28 @@ pub const fn range_subset_weights(max_abs: u64) -> [u64; CO_AKITA_RANGE_BITS] {
 
 /// Public linear or multilinear evaluation claim `sum_{x in {0,1}^m} weights[x] * w[x] == target`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoAkitaLinearClaim {
+pub struct CoOuterLabLinearClaim {
     pub weights: Vec<Ext5>,
     pub target: Ext5,
 }
 
-impl CoAkitaLinearClaim {
+impl CoOuterLabLinearClaim {
     /// Point evaluation claim `w(point) == target` (`weights = eq_table(point)`).
     pub fn point_eval(point: &[Ext5], target: Ext5) -> Self {
         Self { weights: eq_table(point), target }
     }
 }
 
-/// Complete public statement certified by a [`CoAkitaReceipt`].
+/// Complete public statement certified by a [`CoOuterLabReceipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoAkitaStatement {
-    pub relation: CoAkitaRelation,
-    pub linear_claims: Vec<CoAkitaLinearClaim>,
+pub struct CoOuterLabStatement {
+    pub relation: CoOuterLabRelation,
+    pub linear_claims: Vec<CoOuterLabLinearClaim>,
 }
 
 /// OS `/dev/urandom` CSPRNG helper (default entropy source).
-pub fn co_akita_os_rng() -> Result<XofRng, CoAkitaError> {
-    XofRng::from_os().map_err(|_| CoAkitaError::Entropy)
+pub fn co_outerlab_os_rng() -> Result<XofRng, CoOuterLabError> {
+    XofRng::from_os().map_err(|_| CoOuterLabError::Entropy)
 }
 
 /// Unbiased uniform integer in `[0, n)`.
@@ -358,33 +358,33 @@ fn sample_nonzero_ext5(rng: &mut XofRng) -> Ext5 {
 /// One seat's 40-bit-smudged additive integer witness share (`4` balanced base-`2^11` limbs,
 /// exact integer sum across all `N` seats with **zero `mod p61` carry wraparound**).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoAkitaWitnessShare {
+pub struct CoOuterLabWitnessShare {
     pub seat: usize,
     pub threshold_t: usize,
     pub num_seats: usize,
-    /// Exact signed integer share `[w]_seat` with `|[w[k]]_seat| <= CO_AKITA_SHARE_MAX`.
+    /// Exact signed integer share `[w]_seat` with `|[w[k]]_seat| <= CO_OUTERLAB_SHARE_MAX`.
     pub values: Vec<i64>,
 }
 
-impl CoAkitaWitnessShare {
-    /// Decompose `self.values` into `CO_AKITA_LIMBS = 4` balanced base-`2^11` digit vectors in
-    /// `[-1023, 1024]`, returning `Err(CoAkitaError::InvalidWitness)` if any share exceeds 4 limbs.
-    pub fn decompose_4_limbs(&self) -> Result<[Vec<i16>; CO_AKITA_LIMBS], CoAkitaError> {
+impl CoOuterLabWitnessShare {
+    /// Decompose `self.values` into `CO_OUTERLAB_LIMBS = 4` balanced base-`2^11` digit vectors in
+    /// `[-1023, 1024]`, returning `Err(CoOuterLabError::InvalidWitness)` if any share exceeds 4 limbs.
+    pub fn decompose_4_limbs(&self) -> Result<[Vec<i16>; CO_OUTERLAB_LIMBS], CoOuterLabError> {
         let m = self.values.len();
-        let mut limbs: [Vec<i16>; CO_AKITA_LIMBS] = core::array::from_fn(|_| vec![0i16; m]);
+        let mut limbs: [Vec<i16>; CO_OUTERLAB_LIMBS] = core::array::from_fn(|_| vec![0i16; m]);
         for (k, &v) in self.values.iter().enumerate() {
-            if v.unsigned_abs() > CO_AKITA_SHARE_MAX as u64 {
-                return Err(CoAkitaError::InvalidWitness);
+            if v.unsigned_abs() > CO_OUTERLAB_SHARE_MAX as u64 {
+                return Err(CoOuterLabError::InvalidWitness);
             }
             let mut cur = v;
-            for l in 0..CO_AKITA_LIMBS {
-                let (dig, next) = digit_pow2(cur, CO_AKITA_LIMB_BITS);
+            for l in 0..CO_OUTERLAB_LIMBS {
+                let (dig, next) = digit_pow2(cur, CO_OUTERLAB_LIMB_BITS);
                 debug_assert!((-DECOMP_INF + 1..=DECOMP_INF).contains(&dig));
                 limbs[l][k] = dig as i16;
                 cur = next;
             }
             if cur != 0 {
-                return Err(CoAkitaError::InvalidWitness);
+                return Err(CoOuterLabError::InvalidWitness);
             }
         }
         Ok(limbs)
@@ -394,14 +394,14 @@ impl CoAkitaWitnessShare {
 /// Share an integer witness `w` across `(t, N)` seats (`1 <= t < N <= 65_536`) using 40-bit
 /// telescoping integer smudging (`OS /dev/urandom` CSPRNG default), guaranteeing:
 /// 1. `sum_{i=0}^{N-1} shares[i].values[k] == witness[k]` **over `Z` (zero `mod p61` wraparound)**,
-/// 2. `|shares[i].values[k]| <= 2 * 2^40 + |witness[k]| <= CO_AKITA_SHARE_MAX` (`4` base-`2^11` limbs),
+/// 2. `|shares[i].values[k]| <= 2 * 2^40 + |witness[k]| <= CO_OUTERLAB_SHARE_MAX` (`4` base-`2^11` limbs),
 /// 3. Any coalition `C` of `|C| <= t` seats has statistical distance `<= (t + 1) |w - w'| / (2 * 2^40 + 1)`.
 pub fn share_witness_smudged40(
     witness: &[i64],
     threshold_t: usize,
     num_seats: usize,
-) -> Result<Vec<CoAkitaWitnessShare>, CoAkitaError> {
-    let mut rng = co_akita_os_rng()?;
+) -> Result<Vec<CoOuterLabWitnessShare>, CoOuterLabError> {
+    let mut rng = co_outerlab_os_rng()?;
     share_witness_smudged40_with_rng(witness, threshold_t, num_seats, &mut rng)
 }
 
@@ -411,18 +411,18 @@ pub fn share_witness_smudged40_with_rng(
     threshold_t: usize,
     num_seats: usize,
     rng: &mut XofRng,
-) -> Result<Vec<CoAkitaWitnessShare>, CoAkitaError> {
+) -> Result<Vec<CoOuterLabWitnessShare>, CoOuterLabError> {
     if threshold_t == 0
         || threshold_t >= num_seats
-        || !(2..=CO_AKITA_MAX_SEATS).contains(&num_seats)
+        || !(2..=CO_OUTERLAB_MAX_SEATS).contains(&num_seats)
         || witness.len() < LEAF_SCALARS_PER_RING
         || !witness.len().is_power_of_two()
     {
-        return Err(CoAkitaError::Shape);
+        return Err(CoOuterLabError::Shape);
     }
     for &w in witness {
-        if w.unsigned_abs() > CO_AKITA_MAX_WITNESS_ABS {
-            return Err(CoAkitaError::InvalidWitness);
+        if w.unsigned_abs() > CO_OUTERLAB_MAX_WITNESS_ABS {
+            return Err(CoOuterLabError::InvalidWitness);
         }
     }
     let m = witness.len();
@@ -430,7 +430,7 @@ pub fn share_witness_smudged40_with_rng(
     for (k, &wk) in witness.iter().enumerate() {
         let mut prev_s = 0i64;
         for seat in 0..(num_seats - 1) {
-            let next_s = uniform_i64_sym(rng, CO_AKITA_SMUDGE_BOUND as u64);
+            let next_s = uniform_i64_sym(rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
             seat_vals[seat][k] = if seat == 0 { wk + next_s } else { next_s - prev_s };
             prev_s = next_s;
         }
@@ -439,16 +439,16 @@ pub fn share_witness_smudged40_with_rng(
     Ok(seat_vals
         .into_iter()
         .enumerate()
-        .map(|(seat, values)| CoAkitaWitnessShare { seat, threshold_t, num_seats, values })
+        .map(|(seat, values)| CoOuterLabWitnessShare { seat, threshold_t, num_seats, values })
         .collect())
 }
 
 // ---------------------------------------------------------------------------------------------
 // Public geometry, Module-SIS / Module-LWE sizing, CRS, and `< 64 KiB` receipt wire codec.
 
-/// Geometry and exact `Standard128` / `Everyday80` Module-SIS & Module-LWE parameters for `coAkita71`.
+/// Geometry and exact `Standard128` / `Everyday80` Module-SIS & Module-LWE parameters for `coOuterLab71`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoAkitaShape {
+pub struct CoOuterLabShape {
     pub tier: SecurityTier,
     pub num_vars: usize,
     pub max_seats: usize,
@@ -457,12 +457,12 @@ pub struct CoAkitaShape {
     /// Number of packed `64`-scalar auxiliary mask rings per limb (`Libra` round masks + Schnorr final masks).
     pub kaux_rings: usize,
     pub kaux_rings_base: usize,
-    /// Wide-box message rings `CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings` (and `_base` when `!uses_range_bits()`).
+    /// Wide-box message rings `CO_OUTERLAB_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings` (and `_base` when `!uses_range_bits()`).
     pub msg_rings: usize,
     pub msg_rings_base: usize,
-    /// Packed `64`-bit boolean subset-sum range rings (`CO_AKITA_RANGE_BITS * kw_rings`, active when `rel.uses_range_bits()`).
+    /// Packed `64`-bit boolean subset-sum range rings (`CO_OUTERLAB_RANGE_BITS * kw_rings`, active when `rel.uses_range_bits()`).
     pub range_rings: usize,
-    /// `mlwe_hiding_min_blinders(kappa_1 + CO_AKITA_TRACE_LAMBDA, CO_AKITA_BLIND_HALF, tier)`.
+    /// `mlwe_hiding_min_blinders(kappa_1 + CO_OUTERLAB_TRACE_LAMBDA, CO_OUTERLAB_BLIND_HALF, tier)`.
     pub blinder_rings: usize,
     /// Tier-0 outer commitment rank `B_0` (`u_x`, `u_y`) for range-bit relations (`max(k0_base, k0_range)`).
     pub kappa_0: usize,
@@ -502,7 +502,7 @@ pub struct CoAkitaShape {
     pub range_tail_plan: OuterLabPlan,
 }
 
-impl CoAkitaShape {
+impl CoOuterLabShape {
     /// Optimal `Standard128` shape for `(num_vars, max_seats)`.
     pub fn standard128(num_vars: usize, max_seats: usize) -> Option<Self> {
         Self::with_tier(num_vars, max_seats, SecurityTier::Standard128)
@@ -512,24 +512,24 @@ impl CoAkitaShape {
     /// every commitment matrix (`B_0`, `[A_x | A_range | A_bl]`, `OuterLab`, and `mlwe_hiding` blinders).
     pub fn with_tier(num_vars: usize, max_seats: usize, tier: SecurityTier) -> Option<Self> {
         const MAX_BETA_SQ: u128 = ((P / 2) as u128) * ((P / 2) as u128);
-        if !(6..=16).contains(&num_vars) || !(2..=CO_AKITA_MAX_SEATS).contains(&max_seats) {
+        if !(6..=16).contains(&num_vars) || !(2..=CO_OUTERLAB_MAX_SEATS).contains(&max_seats) {
             return None;
         }
         let kw_rings = 1usize << (num_vars - 6);
         // 5 `Ext5` nodes per round (`0..=4`) across up to `num_vars + 5` rounds + 5 witness factor masks + 3 Schnorr cross-term masks.
         let aux_ext5_elems_base = 5 * num_vars + 8;
         let kaux_rings_base = (5 * aux_ext5_elems_base).div_ceil(LEAF_SCALARS_PER_RING);
-        let msg_rings_base = CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings_base;
-        let aux_ext5_elems = 5 * (num_vars + CO_AKITA_RANGE_LOG_BITS) + 8;
+        let msg_rings_base = CO_OUTERLAB_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings_base;
+        let aux_ext5_elems = 5 * (num_vars + CO_OUTERLAB_RANGE_LOG_BITS) + 8;
         let aux_fp_scalars = 5 * aux_ext5_elems;
         let kaux_rings = aux_fp_scalars.div_ceil(LEAF_SCALARS_PER_RING);
-        let msg_rings = CO_AKITA_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings;
-        let range_rings = CO_AKITA_RANGE_BITS * kw_rings;
+        let msg_rings = CO_OUTERLAB_LIMBS * kw_rings + GENERAL_LIMBS * kaux_rings;
+        let range_rings = CO_OUTERLAB_RANGE_BITS * kw_rings;
 
         let l1 = tier.chal71_l1();
         let cx_per_seat = 2u64.checked_mul(l1)?.checked_mul(DECOMP_INF as u64)?;
         let b_cx = (max_seats as u64).checked_mul(cx_per_seat)?;
-        let cx_bl_per_seat = 2u64.checked_mul(l1)?.checked_mul(CO_AKITA_BLIND_HALF)?;
+        let cx_bl_per_seat = 2u64.checked_mul(l1)?.checked_mul(CO_OUTERLAB_BLIND_HALF)?;
         let b_cx_bl = (max_seats as u64).checked_mul(cx_bl_per_seat)?;
 
         let mut best: Option<((usize, usize), Self)> = None;
@@ -540,7 +540,7 @@ impl CoAkitaShape {
                 let mut kappa_1 = 5usize;
                 for _ in 0..12 {
                     let blinder_rings =
-                        mlwe_hiding_min_blinders(kappa_1 + CO_AKITA_TRACE_LAMBDA, CO_AKITA_BLIND_HALF, tier);
+                        mlwe_hiding_min_blinders(kappa_1 + CO_OUTERLAB_TRACE_LAMBDA, CO_OUTERLAB_BLIND_HALF, tier);
                     let msg_coeffs = (msg_rings * DEG71) as u64;
                     let bl_coeffs = (blinder_rings * DEG71) as u64;
                     let bl_range_coeffs = ((range_rings + blinder_rings) * DEG71) as u64;
@@ -716,8 +716,8 @@ impl CoAkitaShape {
                             range_tail_plan,
                         };
                         let est = (
-                            cand.estimate_receipt_bytes(CoAkitaRelation::BooleanActivation),
-                            cand.estimate_receipt_bytes(CoAkitaRelation::BoundedLinearActivation { max_abs: 1 }),
+                            cand.estimate_receipt_bytes(CoOuterLabRelation::BooleanActivation),
+                            cand.estimate_receipt_bytes(CoOuterLabRelation::BoundedLinearActivation { max_abs: 1 }),
                         );
                         if best.as_ref().is_none_or(|(b, _)| est < *b) {
                             best = Some((est, cand));
@@ -737,7 +737,7 @@ impl CoAkitaShape {
     }
 
     pub const fn aux_sc_vars_max(&self) -> usize {
-        self.num_vars + CO_AKITA_RANGE_LOG_BITS
+        self.num_vars + CO_OUTERLAB_RANGE_LOG_BITS
     }
 
     pub const fn aux_ext_len(&self) -> usize {
@@ -745,22 +745,22 @@ impl CoAkitaShape {
     }
 
     pub const fn wit_limb_rings(&self) -> usize {
-        CO_AKITA_LIMBS * self.kw_rings
+        CO_OUTERLAB_LIMBS * self.kw_rings
     }
 
     pub const fn aux_limb_rings(&self) -> usize {
         GENERAL_LIMBS * self.kaux_rings
     }
 
-    pub const fn kaux_rings_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn kaux_rings_for(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() { self.kaux_rings } else { self.kaux_rings_base }
     }
 
-    pub const fn msg_rings_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn msg_rings_for(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() { self.msg_rings } else { self.msg_rings_base }
     }
 
-    pub const fn active_msg_rings(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn active_msg_rings(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() {
             self.msg_rings + self.range_rings
         } else {
@@ -768,7 +768,7 @@ impl CoAkitaShape {
         }
     }
 
-    pub const fn active_narrow_rings(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn active_narrow_rings(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() {
             self.range_rings + self.blinder_rings
         } else {
@@ -776,47 +776,47 @@ impl CoAkitaShape {
         }
     }
 
-    pub const fn active_tot_rings(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn active_tot_rings(&self, rel: CoOuterLabRelation) -> usize {
         self.msg_rings_for(rel) + self.active_narrow_rings(rel)
     }
 
-    pub const fn active_tot_coeffs(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn active_tot_coeffs(&self, rel: CoOuterLabRelation) -> usize {
         self.active_tot_rings(rel) * DEG71
     }
 
-    pub const fn box_bits_bl_for(&self, rel: CoAkitaRelation) -> u32 {
+    pub const fn box_bits_bl_for(&self, rel: CoOuterLabRelation) -> u32 {
         if rel.uses_range_bits() { self.box_bits_bl_range } else { self.box_bits_bl }
     }
 
-    pub const fn mask_half_bl_for(&self, rel: CoAkitaRelation) -> u64 {
+    pub const fn mask_half_bl_for(&self, rel: CoOuterLabRelation) -> u64 {
         if rel.uses_range_bits() { self.mask_half_bl_range } else { self.mask_half_bl }
     }
 
-    pub const fn tail_digits_bl_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn tail_digits_bl_for(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() { self.tail_digits_bl_range } else { self.tail_digits_bl }
     }
 
-    pub const fn z_dig_rings_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn z_dig_rings_for(&self, rel: CoOuterLabRelation) -> usize {
         self.tail_digits * self.msg_rings_for(rel) + self.tail_digits_bl_for(rel) * self.active_narrow_rings(rel)
     }
 
-    pub const fn n0_rings_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn n0_rings_for(&self, rel: CoOuterLabRelation) -> usize {
         self.z_dig_rings_for(rel) + 2 * self.kappa_1 * self.out_digits
     }
 
-    pub const fn kappa_0_for(&self, rel: CoAkitaRelation) -> usize {
+    pub const fn kappa_0_for(&self, rel: CoOuterLabRelation) -> usize {
         if rel.uses_range_bits() { self.kappa_0 } else { self.kappa_0_base }
     }
 
-    pub fn tail_plan_for(&self, rel: CoAkitaRelation) -> &OuterLabPlan {
+    pub fn tail_plan_for(&self, rel: CoOuterLabRelation) -> &OuterLabPlan {
         if rel.uses_range_bits() { &self.range_tail_plan } else { &self.tail_plan }
     }
 
     /// Estimated receipt wire size in bytes.
-    pub fn estimate_receipt_bytes(&self, rel: CoAkitaRelation) -> usize {
+    pub fn estimate_receipt_bytes(&self, rel: CoOuterLabRelation) -> usize {
         let header_bytes = 13;
         let outer_commits = 2 * self.kappa_0_for(rel) * RING71_WIRE_BYTES;
-        let trace_bytes = 8 * CO_AKITA_TRACE_LAMBDA + 2 * CO_AKITA_TRACE_LAMBDA * RING71_WIRE_BYTES;
+        let trace_bytes = 8 * CO_OUTERLAB_TRACE_LAMBDA + 2 * CO_OUTERLAB_TRACE_LAMBDA * RING71_WIRE_BYTES;
         let sc_bytes = EXT_BYTES + rel.sumcheck_vars(self.num_vars) * rel.sumcheck_degree() * EXT_BYTES;
         let schnorr_bytes = (rel.final_gate_degree() + rel.final_factor_count() + 1) * EXT_BYTES;
         header_bytes
@@ -829,7 +829,7 @@ impl CoAkitaShape {
 
     pub fn descriptor(&self, crs_seed: &[u8; 32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(200);
-        out.extend_from_slice(b"coakita71/shape/v2");
+        out.extend_from_slice(b"coouterlab71/shape/v2");
         out.push(self.tier as u8);
         for v in [
             self.num_vars as u64,
@@ -864,15 +864,15 @@ impl CoAkitaShape {
     }
 }
 
-/// Transparent seed-expanded `Ring71` public parameters for `coAkita71`.
-pub struct CoAkitaParams {
+/// Transparent seed-expanded `Ring71` public parameters for `coOuterLab71`.
+pub struct CoOuterLabParams {
     pub crs_seed: [u8; 32],
-    pub shape: CoAkitaShape,
+    pub shape: CoOuterLabShape,
     /// `A_x` in `R^{kappa_1 x (msg_rings + range_rings)}` (homomorphic message + range-bit commitment matrix).
     pub ax_ntt: Vec<Vec<Ring71Ntt>>,
     /// `A_bl` in `R^{kappa_1 x blinder_rings}` (`mlwe_hiding` blinder matrix).
     pub abl_ntt: Vec<Vec<Ring71Ntt>>,
-    /// `a_g` in `R^{CO_AKITA_TRACE_LAMBDA x blinder_rings}` (Module-LWE trace-mask rows).
+    /// `a_g` in `R^{CO_OUTERLAB_TRACE_LAMBDA x blinder_rings}` (Module-LWE trace-mask rows).
     pub ag_ntt: Vec<Vec<Ring71Ntt>>,
     /// `B_0` in `R^{kappa_0 x (kappa_1 * out_digits)}` (Tier-0 outer commitment matrix).
     pub b0_ntt: Vec<Vec<Ring71Ntt>>,
@@ -894,10 +894,10 @@ fn sample_ntt_matrix(rng: &mut XofRng, rows: usize, cols: usize) -> Vec<Vec<Ring
     })
 }
 
-impl CoAkitaParams {
+impl CoOuterLabParams {
     /// Deterministically expand transparent `Standard128` parameters from `crs_seed`.
     pub fn setup_standard128(num_vars: usize, max_seats: usize, crs_seed: [u8; 32]) -> Option<Self> {
-        let shape = CoAkitaShape::standard128(num_vars, max_seats)?;
+        let shape = CoOuterLabShape::standard128(num_vars, max_seats)?;
         Some(Self::from_shape(shape, crs_seed))
     }
 
@@ -908,15 +908,15 @@ impl CoAkitaParams {
         tier: SecurityTier,
         crs_seed: [u8; 32],
     ) -> Option<Self> {
-        let shape = CoAkitaShape::with_tier(num_vars, max_seats, tier)?;
+        let shape = CoOuterLabShape::with_tier(num_vars, max_seats, tier)?;
         Some(Self::from_shape(shape, crs_seed))
     }
 
-    pub fn from_shape(shape: CoAkitaShape, crs_seed: [u8; 32]) -> Self {
+    pub fn from_shape(shape: CoOuterLabShape, crs_seed: [u8; 32]) -> Self {
         let mut rng = XofRng::from_seed(crs_seed);
         let ax_ntt = sample_ntt_matrix(&mut rng, shape.kappa_1, shape.msg_rings + shape.range_rings);
         let abl_ntt = sample_ntt_matrix(&mut rng, shape.kappa_1, shape.blinder_rings);
-        let ag_ntt = sample_ntt_matrix(&mut rng, CO_AKITA_TRACE_LAMBDA, shape.blinder_rings);
+        let ag_ntt = sample_ntt_matrix(&mut rng, CO_OUTERLAB_TRACE_LAMBDA, shape.blinder_rings);
         let b0_ntt = sample_ntt_matrix(&mut rng, shape.kappa_0, shape.kappa_1 * shape.out_digits);
         let mut tail_seed = [0u8; 32];
         rng.fill(&mut tail_seed);
@@ -927,7 +927,7 @@ impl CoAkitaParams {
         Self { crs_seed, shape, ax_ntt, abl_ntt, ag_ntt, b0_ntt, tail_crs, range_tail_crs }
     }
 
-    pub fn tail_crs_for(&self, rel: CoAkitaRelation) -> &OuterLabCrs {
+    pub fn tail_crs_for(&self, rel: CoOuterLabRelation) -> &OuterLabCrs {
         if rel.uses_range_bits() { &self.range_tail_crs } else { &self.tail_crs }
     }
 }
@@ -935,18 +935,18 @@ impl CoAkitaParams {
 /// Standalone `< 64 KiB` (`Standard128`) collaborative `Ring71` zero-knowledge receipt.
 ///
 /// Contains **zero** `FastBool` unmasked projections, **zero** Hamming weight leaks, and **zero**
-/// unmasked witness evaluations; verifiable by any standard single verifier via [`verify_co_akita71`].
+/// unmasked witness evaluations; verifiable by any standard single verifier via [`verify_co_outerlab71`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CoAkitaReceipt {
+pub struct CoOuterLabReceipt {
     pub tier: SecurityTier,
-    pub relation: CoAkitaRelation,
+    pub relation: CoOuterLabRelation,
     pub num_vars: usize,
-    /// Accepted single-box trial index in `0..CO_AKITA_MAX_BOX_TRIALS`.
+    /// Accepted single-box trial index in `0..CO_OUTERLAB_MAX_BOX_TRIALS`.
     pub box_trial: u8,
     /// Tier-0 outer commitment `u_x = B_0 * G^{-1}(t_x)` (`t_x` blinded by `mlwe_hiding` before `G^{-1}`).
     pub u_x: Vec<Ring71Coeff>,
     /// Module-LWE trace-mask commitments `tau_l = Tr(g_l)` (`l in 0..3`).
-    pub tau: [Fp; CO_AKITA_TRACE_LAMBDA],
+    pub tau: [Fp; CO_OUTERLAB_TRACE_LAMBDA],
     /// Libra sumcheck masking sum `S_G`.
     pub libra_mask_sum: Ext5,
     /// Masked sumcheck round messages (`num_vars` rounds of `relation.sumcheck_degree()` `Ext5`s).
@@ -958,27 +958,27 @@ pub struct CoAkitaReceipt {
     /// Masked Libra + Schnorr aggregate `gamma_hat`.
     pub gamma_hat: Ext5,
     /// Full-ring MLWE-masked trace aggregates `h_l = g_l + <H_l, x_msg> - 70^{-1} T_l` (`Tr(h_l) == tau_l`).
-    pub h: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA],
+    pub h: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA],
     /// Tier-0 outer commitment `u_y = B_0 * G^{-1}(t_y)` of the accepted single-box mask `y`.
     pub u_y: Vec<Ring71Coeff>,
     /// Masking trace inner products `w_{g, l} = <a_{g, l}, E_y> + <H_l, Y_msg>` (`l in 0..3`).
-    pub w_g: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA],
+    pub w_g: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA],
     /// Succinct `OuterLab` + Exact-`l_2` JL tail proof over the simulatable digits of `(z, t_x, t_y)`.
     pub outer_lab: OuterLabProof,
 }
 
-impl CoAkitaReceipt {
+impl CoOuterLabReceipt {
     pub fn wire_bytes(&self) -> usize {
         let sc_elems: usize = self.sumcheck_rounds.iter().map(Vec::len).sum();
-        13 + (self.u_x.len() + self.u_y.len() + 2 * CO_AKITA_TRACE_LAMBDA) * RING71_WIRE_BYTES
-            + CO_AKITA_TRACE_LAMBDA * 8
+        13 + (self.u_x.len() + self.u_y.len() + 2 * CO_OUTERLAB_TRACE_LAMBDA) * RING71_WIRE_BYTES
+            + CO_OUTERLAB_TRACE_LAMBDA * 8
             + (1 + sc_elems + self.schnorr_cross_terms.len() + self.omega_hat.len() + 1) * EXT_BYTES
             + self.outer_lab.wire_bytes()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire_bytes());
-        out.push(CO_AKITA_WIRE_VERSION);
+        out.push(CO_OUTERLAB_WIRE_VERSION);
         out.push(self.tier as u8);
         out.push(self.relation.tag());
         out.push(self.num_vars as u8);
@@ -1017,7 +1017,7 @@ impl CoAkitaReceipt {
         out
     }
 
-    pub fn from_bytes(shape: &CoAkitaShape, mut bytes: &[u8]) -> Option<Self> {
+    pub fn from_bytes(shape: &CoOuterLabShape, mut bytes: &[u8]) -> Option<Self> {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
             let (h, t) = b.split_at_checked(n)?;
             *b = t;
@@ -1036,20 +1036,20 @@ impl CoAkitaReceipt {
         }
 
         let hdr = take(&mut bytes, 13)?;
-        if hdr[0] != CO_AKITA_WIRE_VERSION {
+        if hdr[0] != CO_OUTERLAB_WIRE_VERSION {
             return None;
         }
         let tier = SecurityTier::from_u8(hdr[1])?;
         let max_abs = u64::from_le_bytes(hdr[5..13].try_into().ok()?);
-        let relation = CoAkitaRelation::from_tag_and_bound(hdr[2], max_abs)?;
+        let relation = CoOuterLabRelation::from_tag_and_bound(hdr[2], max_abs)?;
         let num_vars = hdr[3] as usize;
         let box_trial = hdr[4];
-        if tier != shape.tier || num_vars != shape.num_vars || box_trial >= CO_AKITA_MAX_BOX_TRIALS {
+        if tier != shape.tier || num_vars != shape.num_vars || box_trial >= CO_OUTERLAB_MAX_BOX_TRIALS {
             return None;
         }
         let k0_rel = shape.kappa_0_for(relation);
         let u_x = (0..k0_rel).map(|_| take_ring(&mut bytes)).collect::<Option<Vec<_>>>()?;
-        let mut tau = [Fp::ZERO; CO_AKITA_TRACE_LAMBDA];
+        let mut tau = [Fp::ZERO; CO_OUTERLAB_TRACE_LAMBDA];
         for slot in &mut tau {
             let v = u64::from_le_bytes(take(&mut bytes, 8)?.try_into().ok()?);
             *slot = Fp::from_canonical(v)?;
@@ -1098,7 +1098,7 @@ impl CoAkitaReceipt {
 
 /// Observable protocol telemetry for auditing `ePrint 2025/1026` zero-leakage abort invariants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CoAkitaTelemetry {
+pub struct CoOuterLabTelemetry {
     /// Value of `chk = lambda * R_batch` opened in Phase 0 (`Some(ZERO)` iff witness is valid).
     pub pre_open_chk: Option<Ext5>,
     /// Count of Tier-1 `Ring71` commitments opened (`0` if Phase 0 aborts on invalid witness!).
@@ -1111,7 +1111,7 @@ pub struct CoAkitaTelemetry {
 
 /// Adversarial fault-injection hooks for verifying active security and grief-repellent blame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CoAkitaFault {
+pub enum CoOuterLabFault {
     /// Seat breaks its anti-rushing coin-toss commitment during reveal.
     TamperCoinCommitReveal { seat: usize },
     /// Seat breaks its anti-rushing BDOZ opening commitment during reveal.
@@ -1251,7 +1251,7 @@ impl BdozNetwork {
                 com_key[v][p] = hash32_parts(
                     DOMAIN_KEY_COM,
                     &[
-                        b"coakita71/bdoz-key/v2",
+                        b"coouterlab71/bdoz-key/v2",
                         &sid,
                         &stmt_digest,
                         &(num_seats as u64).to_le_bytes(),
@@ -1280,7 +1280,7 @@ impl BdozNetwork {
         let chk = hash32_parts(
             DOMAIN_KEY_COM,
             &[
-                b"coakita71/bdoz-key/v2",
+                b"coouterlab71/bdoz-key/v2",
                 &self.sid,
                 &self.stmt_digest,
                 &(self.num_seats as u64).to_le_bytes(),
@@ -1297,7 +1297,7 @@ impl BdozNetwork {
         let mut seed = [0u8; 32];
         let h = hash32_parts(
             DOMAIN_KEY_COM,
-            &[b"coakita71/bdoz-kstream/v1", &self.k_seed[v][p], &base_id.to_le_bytes()],
+            &[b"coouterlab71/bdoz-kstream/v1", &self.k_seed[v][p], &base_id.to_le_bytes()],
         );
         seed.copy_from_slice(&h);
         let mut xof = XofRng::from_seed(seed);
@@ -1401,8 +1401,8 @@ impl BdozNetwork {
         label: &[u8],
         count: usize,
         rng: &mut XofRng,
-        fault: Option<CoAkitaFault>,
-    ) -> Result<Vec<Ext5>, CoAkitaError> {
+        fault: Option<CoOuterLabFault>,
+    ) -> Result<Vec<Ext5>, CoOuterLabError> {
         let n = self.num_seats;
         let coin_id = self.coin_counter;
         self.coin_counter += 1;
@@ -1411,7 +1411,7 @@ impl BdozNetwork {
             hash32_parts(
                 DOMAIN_COIN_COM,
                 &[
-                    b"coakita71/coin-com/v2",
+                    b"coouterlab71/coin-com/v2",
                     &self.sid,
                     &self.stmt_digest,
                     &(n as u64).to_le_bytes(),
@@ -1442,7 +1442,7 @@ impl BdozNetwork {
             .into_iter()
             .enumerate()
             .map(|(seat, (nonce, mut seed_share))| {
-                if fault == Some(CoAkitaFault::TamperCoinCommitReveal { seat }) {
+                if fault == Some(CoOuterLabFault::TamperCoinCommitReveal { seat }) {
                     seed_share[0] ^= 0x01;
                 }
                 SeatCoinReveal { seat, nonce, seed_share }
@@ -1451,11 +1451,11 @@ impl BdozNetwork {
 
         for (com_env, rev) in round_a_commits.iter().zip(&mut round_b_reveals) {
             if com_env.seat != rev.seat {
-                return Err(CoAkitaError::Shape);
+                return Err(CoOuterLabError::Shape);
             }
             let chk = hash_coin(rev.seat, &rev.nonce, &rev.seed_share);
             if !ct_eq_32(&chk, &com_env.commitment) {
-                return Err(CoAkitaError::IdentifiableAbort { culprit: rev.seat });
+                return Err(CoOuterLabError::IdentifiableAbort { culprit: rev.seat });
             }
         }
 
@@ -1467,21 +1467,21 @@ impl BdozNetwork {
         }
         let final_seed = hash32_parts(
             DOMAIN_COIN_COM,
-            &[b"coakita71/coin-out/v2", &self.sid, &self.stmt_digest, &coin_id.to_le_bytes(), label, &joint],
+            &[b"coouterlab71/coin-out/v2", &self.sid, &self.stmt_digest, &coin_id.to_le_bytes(), label, &joint],
         );
         let mut xof = XofRng::from_seed(final_seed);
         Ok((0..count).map(|_| Ext5([(); 5].map(|_| xof.fp()))).collect())
     }
 
     /// Zero-sum-masked two-phase Commit-then-MAC-Open of `batch`, returning `sum_i batch.shares[i]` or
-    /// pinpointing the deviating seat via `CoAkitaError::IdentifiableAbort { culprit }`.
+    /// pinpointing the deviating seat via `CoOuterLabError::IdentifiableAbort { culprit }`.
     fn open_batch(
         &mut self,
         phase: OpenPhase,
         batch: &AuthBatch,
         rng: &mut XofRng,
-        fault: Option<CoAkitaFault>,
-    ) -> Result<Vec<Ext5>, CoAkitaError> {
+        fault: Option<CoOuterLabFault>,
+    ) -> Result<Vec<Ext5>, CoOuterLabError> {
         let n = self.num_seats;
         let len = batch.len;
         let open_id = self.open_counter;
@@ -1497,21 +1497,21 @@ impl BdozNetwork {
         // Inject targeted active share/MAC faults prior to Phase-A commitment (testing MAC detection).
         if let Some(f) = fault {
             match (f, phase) {
-                (CoAkitaFault::TamperPreOpenGateShare { seat }, OpenPhase::PreOpenGate) if seat < n => {
+                (CoOuterLabFault::TamperPreOpenGateShare { seat }, OpenPhase::PreOpenGate) if seat < n => {
                     local_shares[seat][0] += Ext5::ONE;
                 }
-                (CoAkitaFault::TamperSumcheckRoundShare { seat, round }, OpenPhase::SumcheckRound(r))
+                (CoOuterLabFault::TamperSumcheckRoundShare { seat, round }, OpenPhase::SumcheckRound(r))
                     if seat < n && round == r =>
                 {
                     local_shares[seat][0] += Ext5::ONE;
                 }
-                (CoAkitaFault::TamperSumcheckRoundMac { seat, round }, OpenPhase::SumcheckRound(r))
+                (CoOuterLabFault::TamperSumcheckRoundMac { seat, round }, OpenPhase::SumcheckRound(r))
                     if seat < n && round == r =>
                 {
                     let peer = (seat + 1) % n;
                     local_macs[seat][peer][0] += Ext5::ONE;
                 }
-                (CoAkitaFault::TamperBoxOpeningShare { seat }, OpenPhase::BoxOpenZ) if seat < n => {
+                (CoOuterLabFault::TamperBoxOpeningShare { seat }, OpenPhase::BoxOpenZ) if seat < n => {
                     local_shares[seat][0] += Ext5::ONE;
                 }
                 _ => {}
@@ -1555,7 +1555,7 @@ impl BdozNetwork {
             .zip(local_macs)
             .enumerate()
             .map(|(seat, (mut shares, macs))| {
-                if open_id == 0 && fault == Some(CoAkitaFault::TamperOpenCommitReveal { seat }) {
+                if open_id == 0 && fault == Some(CoOuterLabFault::TamperOpenCommitReveal { seat }) {
                     shares[0] += Ext5::ONE;
                 }
                 SeatOpenReveal { seat, nonce: seat_nonces[seat], shares, macs }
@@ -1564,23 +1564,23 @@ impl BdozNetwork {
 
         for (com_env, rev) in round_a_commits.iter().zip(&reveals) {
             if com_env.seat != rev.seat || rev.shares.len() != len || rev.macs.len() != n {
-                return Err(CoAkitaError::Shape);
+                return Err(CoOuterLabError::Shape);
             }
             let payload = encode_seat_payload(rev.seat, &rev.nonce, &rev.shares, &rev.macs);
             let chk = hash32_parts(DOMAIN_OPEN_COM, &[&payload]);
             if !ct_eq_32(&chk, &com_env.commitment) {
-                return Err(CoAkitaError::IdentifiableAbort { culprit: rev.seat });
+                return Err(CoOuterLabError::IdentifiableAbort { culprit: rev.seat });
             }
         }
 
         // Check if a corrupt verifier attempts a false accusation in this round.
-        if let (Some(CoAkitaFault::FalseMacAccusation { accuser, target, round }), OpenPhase::SumcheckRound(r)) =
+        if let (Some(CoOuterLabFault::FalseMacAccusation { accuser, target, round }), OpenPhase::SumcheckRound(r)) =
             (fault, phase)
         {
             if accuser < n && target < n && accuser != target && round == r {
                 let fake_alpha = self.alpha[accuser][target] + Ext5::ONE;
                 if !self.verify_verifier_key_claim(accuser, target, fake_alpha, &self.k_seed[accuser][target]) {
-                    return Err(CoAkitaError::IdentifiableAbort { culprit: accuser });
+                    return Err(CoOuterLabError::IdentifiableAbort { culprit: accuser });
                 }
             }
         }
@@ -1596,9 +1596,9 @@ impl BdozNetwork {
                     if reveals[p].macs[v][k] != expected {
                         // Publicly verify accuser `v`'s pre-committed key before blaming `p`.
                         if !self.verify_verifier_key_claim(v, p, avp, &self.k_seed[v][p]) {
-                            return Err(CoAkitaError::IdentifiableAbort { culprit: v });
+                            return Err(CoOuterLabError::IdentifiableAbort { culprit: v });
                         }
-                        return Err(CoAkitaError::IdentifiableAbort { culprit: p });
+                        return Err(CoOuterLabError::IdentifiableAbort { culprit: p });
                     }
                 }
             }
@@ -1619,8 +1619,8 @@ impl BdozNetwork {
         phase: OpenPhase,
         batch: &AuthBatch,
         rng: &mut XofRng,
-        fault: Option<CoAkitaFault>,
-    ) -> Result<AuthBatch, CoAkitaError> {
+        fault: Option<CoOuterLabFault>,
+    ) -> Result<AuthBatch, CoOuterLabError> {
         let n = self.num_seats;
         let len = batch.len;
         let r_sh: Vec<Vec<Ext5>> = (0..n)
@@ -1630,7 +1630,7 @@ impl BdozNetwork {
         let diff_open = self.open_batch(phase, &batch.sub(&r_auth), rng, fault)?;
         for e in &diff_open {
             if e.as_base().is_none() {
-                return Err(CoAkitaError::InvalidWitness);
+                return Err(CoOuterLabError::InvalidWitness);
             }
         }
         Ok(r_auth.add_public(&diff_open, &self.alpha))
@@ -1643,8 +1643,8 @@ impl BdozNetwork {
         x: &AuthBatch,
         y: &AuthBatch,
         rng: &mut XofRng,
-        fault: Option<CoAkitaFault>,
-    ) -> Result<AuthBatch, CoAkitaError> {
+        fault: Option<CoOuterLabFault>,
+    ) -> Result<AuthBatch, CoOuterLabError> {
         debug_assert_eq!(x.len, y.len);
         let len = x.len;
         let (a, b, c) = self.sample_beaver_batch(len, rng);
@@ -1900,8 +1900,8 @@ fn mpc_rabbit_extract_low_bits(
     num_bits: usize,
     phase: OpenPhase,
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-) -> Result<Vec<AuthBatch>, CoAkitaError> {
+    fault: Option<CoOuterLabFault>,
+) -> Result<Vec<AuthBatch>, CoOuterLabError> {
     let n = bdoz.num_seats;
     let d = val_auth.len;
     debug_assert!((1..=54).contains(&num_bits));
@@ -1937,7 +1937,7 @@ fn mpc_rabbit_extract_low_bits(
     let mut u_vals = Vec::with_capacity(d);
     for e in u_open {
         let Some(fp) = e.as_base() else {
-            return Err(CoAkitaError::InvalidWitness);
+            return Err(CoOuterLabError::InvalidWitness);
         };
         u_vals.push(fp.value());
     }
@@ -1979,7 +1979,7 @@ fn mpc_rabbit_extract_low_bits(
     Ok(out_bits)
 }
 
-/// Obliviously extract the `CO_AKITA_RANGE_BITS = 32` subset-sum range bits `B[y * M + x] in {0, 1}`
+/// Obliviously extract the `CO_OUTERLAB_RANGE_BITS = 32` subset-sum range bits `B[y * M + x] in {0, 1}`
 /// reconstructing the centered aggregate integer `w[x] == sum_{y < 32} W[y] * B[y * M + x] - max_abs`
 /// with `0` statistical leakage (`Rabbit` over `GF(p61)`), reshared to pure `Fp` seat shares.
 fn mpc_decompose_signed_range_bits(
@@ -1987,17 +1987,17 @@ fn mpc_decompose_signed_range_bits(
     w_auth: &AuthBatch,
     max_abs: u64,
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-) -> Result<AuthBatch, CoAkitaError> {
+    fault: Option<CoOuterLabFault>,
+) -> Result<AuthBatch, CoOuterLabError> {
     let n = bdoz.num_seats;
     let m = w_auth.len;
     let weights = range_subset_weights(max_abs);
     if max_abs == 0 {
-        let zeros = vec![vec![Ext5::ZERO; CO_AKITA_RANGE_BITS * m]; n];
+        let zeros = vec![vec![Ext5::ZERO; CO_OUTERLAB_RANGE_BITS * m]; n];
         return Ok(bdoz.authenticate_shares(zeros));
     }
     let mut k = 0usize;
-    while k + 1 < CO_AKITA_RANGE_BITS && weights[k + 1] > 0 {
+    while k + 1 < CO_OUTERLAB_RANGE_BITS && weights[k + 1] > 0 {
         k += 1;
     }
     let shift_max = vec![Ext5::from_u64(max_abs); m];
@@ -2007,16 +2007,16 @@ fn mpc_decompose_signed_range_bits(
     let top_bits = mpc_rabbit_extract_low_bits(bdoz, &u_top, 33, OpenPhase::PreOpenGate, rng, fault)?;
     let b_k = top_bits[32].clone();
 
-    let mut cols: Vec<AuthBatch> = Vec::with_capacity(CO_AKITA_RANGE_BITS);
+    let mut cols: Vec<AuthBatch> = Vec::with_capacity(CO_OUTERLAB_RANGE_BITS);
     if k > 0 {
         let u_rem = u_auth.sub(&b_k.scale_scalar(Ext5::from_u64(weights[k])));
         let low_bits = mpc_rabbit_extract_low_bits(bdoz, &u_rem, k, OpenPhase::PreOpenGate, rng, fault)?;
         cols.extend(low_bits);
     }
     cols.push(b_k);
-    if k + 1 < CO_AKITA_RANGE_BITS {
+    if k + 1 < CO_OUTERLAB_RANGE_BITS {
         let zero_col = bdoz.authenticate_shares(vec![vec![Ext5::ZERO; m]; n]);
-        for _ in (k + 1)..CO_AKITA_RANGE_BITS {
+        for _ in (k + 1)..CO_OUTERLAB_RANGE_BITS {
             cols.push(zero_col.clone());
         }
     }
@@ -2034,29 +2034,29 @@ fn run_pre_open_witness_gate(
     bdoz: &mut BdozNetwork,
     w_auth: &AuthBatch,
     range_bits_auth: Option<&AuthBatch>,
-    stmt: &CoAkitaStatement,
+    stmt: &CoOuterLabStatement,
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-    telemetry: &mut CoAkitaTelemetry,
-) -> Result<(), CoAkitaError> {
+    fault: Option<CoOuterLabFault>,
+    telemetry: &mut CoOuterLabTelemetry,
+) -> Result<(), CoOuterLabError> {
     let m = w_auth.len;
     let mut residual_batches: Vec<AuthBatch> = Vec::new();
 
     match stmt.relation {
-        CoAkitaRelation::BooleanActivation => {
+        CoOuterLabRelation::BooleanActivation => {
             // R_bool(x) = w(x)^2 - w(x) == 0.
             let w_sq = bdoz.beaver_mul(OpenPhase::PreOpenGate, w_auth, w_auth, rng, fault)?;
             residual_batches.push(w_sq.sub(w_auth));
         }
-        CoAkitaRelation::TernaryActivation => {
+        CoOuterLabRelation::TernaryActivation => {
             // R_trit(x) = w(x)^3 - w(x) == 0.
             let w_sq = bdoz.beaver_mul(OpenPhase::PreOpenGate, w_auth, w_auth, rng, fault)?;
             let w_cu = bdoz.beaver_mul(OpenPhase::PreOpenGate, &w_sq, w_auth, rng, fault)?;
             residual_batches.push(w_cu.sub(w_auth));
         }
-        CoAkitaRelation::HadamardGatedPayload => {
+        CoOuterLabRelation::HadamardGatedPayload => {
             if m < 4 || !m.is_multiple_of(4) {
-                return Err(CoAkitaError::Shape);
+                return Err(CoOuterLabError::Shape);
             }
             let q = m / 4;
             let w_flag = w_auth.slice_range(0, q);
@@ -2067,17 +2067,17 @@ fn run_pre_open_witness_gate(
             residual_batches.push(flag_sq.sub(&w_flag));
             residual_batches.push(prod.sub(&w_gate));
         }
-        CoAkitaRelation::BoundedLinearActivation { max_abs } => {
-            if max_abs > CO_AKITA_MAX_WITNESS_ABS {
-                return Err(CoAkitaError::Shape);
+        CoOuterLabRelation::BoundedLinearActivation { max_abs } => {
+            if max_abs > CO_OUTERLAB_MAX_WITNESS_ABS {
+                return Err(CoOuterLabError::Shape);
             }
         }
     }
 
     if stmt.relation.uses_range_bits() {
-        let b_auth = range_bits_auth.ok_or(CoAkitaError::Shape)?;
-        if b_auth.len != CO_AKITA_RANGE_BITS * m {
-            return Err(CoAkitaError::Shape);
+        let b_auth = range_bits_auth.ok_or(CoOuterLabError::Shape)?;
+        if b_auth.len != CO_OUTERLAB_RANGE_BITS * m {
+            return Err(CoOuterLabError::Shape);
         }
         // 1. Booleanity of all `32 * M` range bits: `B(x, y)^2 - B(x, y) == 0`.
         let b_sq = bdoz.beaver_mul(OpenPhase::PreOpenGate, b_auth, b_auth, rng, fault)?;
@@ -2101,7 +2101,7 @@ fn run_pre_open_witness_gate(
 
     for claim in &stmt.linear_claims {
         if claim.weights.len() != m {
-            return Err(CoAkitaError::Shape);
+            return Err(CoOuterLabError::Shape);
         }
         let dot = w_auth.dot_public(&claim.weights);
         let neg_tgt = [Ext5::ZERO - claim.target];
@@ -2118,7 +2118,7 @@ fn run_pre_open_witness_gate(
         all_res = all_res.concat(&rb);
     }
 
-    let rhos = bdoz.coin_toss_ext5(b"coakita71/pre-open-rho", all_res.len, rng, fault)?;
+    let rhos = bdoz.coin_toss_ext5(b"coouterlab71/pre-open-rho", all_res.len, rng, fault)?;
     let r_batch = all_res.dot_public(&rhos);
     let lam_auth = bdoz.sample_nonzero_auth(rng);
     let chk_auth = bdoz.beaver_mul(OpenPhase::PreOpenGate, &lam_auth, &r_batch, rng, fault)?;
@@ -2126,7 +2126,7 @@ fn run_pre_open_witness_gate(
     telemetry.pre_open_chk = Some(chk);
 
     if chk != Ext5::ZERO {
-        return Err(CoAkitaError::InvalidWitness);
+        return Err(CoOuterLabError::InvalidWitness);
     }
     Ok(())
 }
@@ -2138,8 +2138,8 @@ fn mpc_rabbit_out_of_box_vec(
     z_auth: &AuthBatch,
     box_bits: u32,
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-) -> Result<AuthBatch, CoAkitaError> {
+    fault: Option<CoOuterLabFault>,
+) -> Result<AuthBatch, CoOuterLabError> {
     let d = z_auth.len;
     let b = box_bits as usize;
     debug_assert!(b >= 2 && b + 1 <= 54);
@@ -2165,8 +2165,8 @@ fn mpc_pre_open_dual_box_check(
     z_bl_auth: &AuthBatch,
     box_bits_bl: u32,
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-) -> Result<bool, CoAkitaError> {
+    fault: Option<CoOuterLabFault>,
+) -> Result<bool, CoOuterLabError> {
     let out_msg = mpc_rabbit_out_of_box_vec(bdoz, z_msg_auth, box_bits_msg, rng, fault)?;
     let out_bl = mpc_rabbit_out_of_box_vec(bdoz, z_bl_auth, box_bits_bl, rng, fault)?;
     let bad_count = out_msg.concat(&out_bl).sum_all();
@@ -2181,16 +2181,16 @@ fn mpc_pre_open_dual_box_check(
 
 fn absorb_statement_header<T: WordChannel>(
     tr: &mut T,
-    params: &CoAkitaParams,
-    stmt: &CoAkitaStatement,
+    params: &CoOuterLabParams,
+    stmt: &CoOuterLabStatement,
 ) {
-    tr.absorb_bytes(b"coakita71/params", &params.shape.descriptor(&params.crs_seed));
-    tr.absorb_bytes(b"coakita71/rel", &[stmt.relation.tag()]);
-    tr.absorb_words(b"coakita71/rel-bound", &[stmt.relation.max_abs_bound(), stmt.linear_claims.len() as u64]);
+    tr.absorb_bytes(b"coouterlab71/params", &params.shape.descriptor(&params.crs_seed));
+    tr.absorb_bytes(b"coouterlab71/rel", &[stmt.relation.tag()]);
+    tr.absorb_words(b"coouterlab71/rel-bound", &[stmt.relation.max_abs_bound(), stmt.linear_claims.len() as u64]);
     for (idx, claim) in stmt.linear_claims.iter().enumerate() {
-        tr.absorb_words(b"coakita71/claim-idx", &[idx as u64]);
-        tr.absorb_field(b"coakita71/claim-w", &claim.weights);
-        tr.absorb_field(b"coakita71/claim-t", &[claim.target]);
+        tr.absorb_words(b"coouterlab71/claim-idx", &[idx as u64]);
+        tr.absorb_field(b"coouterlab71/claim-w", &claim.weights);
+        tr.absorb_field(b"coouterlab71/claim-t", &[claim.target]);
     }
 }
 
@@ -2217,8 +2217,8 @@ fn ext5_theta_dot(val: Ext5, theta: &[Fp; 5]) -> Fp {
     acc
 }
 
-fn compute_statement_digest(params: &CoAkitaParams, stmt: &CoAkitaStatement) -> [u8; 32] {
-    let mut tr = Transcript::new(b"dsig-lattice-pcs/coakita71/stmt-dig/v2");
+fn compute_statement_digest(params: &CoOuterLabParams, stmt: &CoOuterLabStatement) -> [u8; 32] {
+    let mut tr = Transcript::new(b"dsig-lattice-pcs/coouterlab71/stmt-dig/v2");
     absorb_statement_header(&mut tr, params, stmt);
     let mut out = [0u8; 32];
     for chunk in 0..4 {
@@ -2228,69 +2228,69 @@ fn compute_statement_digest(params: &CoAkitaParams, stmt: &CoAkitaStatement) -> 
     out
 }
 
-/// Build the `CO_AKITA_TRACE_LAMBDA = 3` `Ring71Ntt` `coeff_dual` vectors `H_duals` (each of
+/// Build the `CO_OUTERLAB_TRACE_LAMBDA = 3` `Ring71Ntt` `coeff_dual` vectors `H_duals` (each of
 /// length `shape.active_msg_rings(rel)`) and scalar targets `T_targets` enforcing:
 /// 1. `chi * omega_f + eta_{w, f} == omega_hat[f]` for `f in 0..factor_count`,
 /// 2. `sum_{d < gate_deg} chi^d * gamma_d + chi^gate_deg * rho_libra * sum_r g_r(z*_r) == gamma_hat`.
 #[allow(clippy::too_many_arguments)]
 fn build_trace_duals_and_targets<T: WordChannel>(
-    shape: &CoAkitaShape,
-    rel: CoAkitaRelation,
+    shape: &CoOuterLabShape,
+    rel: CoOuterLabRelation,
     z_star: &[Ext5],
     rho_libra: Ext5,
     chi: Ext5,
     omega_hat: &[Ext5],
     gamma_hat: Ext5,
     tr: &mut T,
-) -> ([Vec<Ring71Ntt>; CO_AKITA_TRACE_LAMBDA], [Fp; CO_AKITA_TRACE_LAMBDA]) {
+) -> ([Vec<Ring71Ntt>; CO_OUTERLAB_TRACE_LAMBDA], [Fp; CO_OUTERLAB_TRACE_LAMBDA]) {
     let factor_count = rel.final_factor_count();
     let gate_deg = rel.final_gate_degree();
     let sc_vars = rel.sumcheck_vars(shape.num_vars);
     let num_eqs = factor_count + 1;
 
     // Sample `3` independent `[Fp; 5]` projection vectors per `Ext5` equation.
-    let thetas: Vec<[[Fp; 5]; CO_AKITA_TRACE_LAMBDA]> = (0..num_eqs)
+    let thetas: Vec<[[Fp; 5]; CO_OUTERLAB_TRACE_LAMBDA]> = (0..num_eqs)
         .map(|_| core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>())))
         .collect();
 
     let sc_deg = rel.sumcheck_degree();
     let eq_z_full = eq_table(z_star);
     let eq_z_x = match rel {
-        CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => Vec::new(),
-        CoAkitaRelation::BoundedLinearActivation { .. } => eq_table(&z_star[..shape.num_vars]),
-        CoAkitaRelation::HadamardGatedPayload => eq_table(&z_star[..shape.num_vars - 2]),
+        CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => Vec::new(),
+        CoOuterLabRelation::BoundedLinearActivation { .. } => eq_table(&z_star[..shape.num_vars]),
+        CoOuterLabRelation::HadamardGatedPayload => eq_table(&z_star[..shape.num_vars - 2]),
     };
     let lag_r: Vec<[Ext5; 5]> = z_star.iter().map(|&r| lagrange_deg_weights(r, sc_deg)).collect();
 
-    let radix4: [Fp; CO_AKITA_LIMBS] =
-        core::array::from_fn(|l| Fp::new(1u64 << (CO_AKITA_LIMB_BITS as usize * l)));
+    let radix4: [Fp; CO_OUTERLAB_LIMBS] =
+        core::array::from_fn(|l| Fp::new(1u64 << (CO_OUTERLAB_LIMB_BITS as usize * l)));
     let radix6: [Fp; GENERAL_LIMBS] =
         core::array::from_fn(|l| Fp::new(1u64 << (DECOMP_BITS as usize * l)));
     let aux_sc_vars = if rel.uses_range_bits() { shape.aux_sc_vars_max() } else { shape.num_vars };
     let aux_base = 5 * aux_sc_vars;
     let kaux_rel = shape.kaux_rings_for(rel);
 
-    let mut targets = [Fp::ZERO; CO_AKITA_TRACE_LAMBDA];
-    let duals: [Vec<Ring71Ntt>; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|copy_idx| {
+    let mut targets = [Fp::ZERO; CO_OUTERLAB_TRACE_LAMBDA];
+    let duals: [Vec<Ring71Ntt>; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|copy_idx| {
         // 1. Base witness scalar weights `w_fp[0..M]`.
         let m = shape.num_scalars();
         let mut w_fp = vec![Fp::ZERO; m];
         match rel {
-            CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => {
+            CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => {
                 let th = &thetas[0][copy_idx];
                 targets[copy_idx] += ext5_theta_dot(omega_hat[0], th);
                 for x in 0..m {
                     w_fp[x] = ext5_theta_dot(chi * eq_z_full[x], th);
                 }
             }
-            CoAkitaRelation::BoundedLinearActivation { .. } => {
+            CoOuterLabRelation::BoundedLinearActivation { .. } => {
                 let th = &thetas[0][copy_idx];
                 targets[copy_idx] += ext5_theta_dot(omega_hat[0], th);
                 for x in 0..m {
                     w_fp[x] = ext5_theta_dot(chi * eq_z_x[x], th);
                 }
             }
-            CoAkitaRelation::HadamardGatedPayload => {
+            CoOuterLabRelation::HadamardGatedPayload => {
                 let q = m / 4;
                 for f in 0..4 {
                     let th = &thetas[f][copy_idx];
@@ -2331,7 +2331,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
 
         // 3. Convert `(w_fp, aux_fp, [range_fp])` into `shape.active_msg_rings(rel)` `Ring71Ntt` duals.
         let mut msg_duals = Vec::with_capacity(shape.active_msg_rings(rel));
-        for l in 0..CO_AKITA_LIMBS {
+        for l in 0..CO_OUTERLAB_LIMBS {
             let rl = radix4[l];
             for blk in 0..shape.kw_rings {
                 let base = blk * LEAF_SCALARS_PER_RING;
@@ -2353,7 +2353,7 @@ fn build_trace_duals_and_targets<T: WordChannel>(
             let b_fac = factor_count - 1;
             let th_b = &thetas[b_fac][copy_idx];
             targets[copy_idx] += ext5_theta_dot(omega_hat[b_fac], th_b);
-            for y in 0..CO_AKITA_RANGE_BITS {
+            for y in 0..CO_OUTERLAB_RANGE_BITS {
                 for blk in 0..shape.kw_rings {
                     let base = y * m + blk * LEAF_SCALARS_PER_RING;
                     let chunk: [Fp; LEAF_SCALARS_PER_RING] =
@@ -2369,18 +2369,18 @@ fn build_trace_duals_and_targets<T: WordChannel>(
     (duals, targets)
 }
 
-/// Batch all `coAkita71` `Ring71` constraints (`u_x`, `u_y`, Tier-1 masked opening, `3` full-ring
+/// Batch all `coOuterLab71` `Ring71` constraints (`u_x`, `u_y`, Tier-1 masked opening, `3` full-ring
 /// MLWE-masked trace equations, and round-0 JL `gammas`) into ONE `(lane0, rhs0)` for `OuterLab`.
 #[allow(clippy::too_many_arguments)]
-fn build_co_akita_outer_lane(
-    params: &CoAkitaParams,
-    rel: CoAkitaRelation,
+fn build_co_outerlab_outer_lane(
+    params: &CoOuterLabParams,
+    rel: CoOuterLabRelation,
     u_x: &[Ring71Coeff],
     u_y: &[Ring71Coeff],
-    h: &[Ring71Coeff; CO_AKITA_TRACE_LAMBDA],
-    w_g: &[Ring71Coeff; CO_AKITA_TRACE_LAMBDA],
-    h_duals: &[Vec<Ring71Ntt>; CO_AKITA_TRACE_LAMBDA],
-    t_targets: &[Fp; CO_AKITA_TRACE_LAMBDA],
+    h: &[Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA],
+    w_g: &[Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA],
+    h_duals: &[Vec<Ring71Ntt>; CO_OUTERLAB_TRACE_LAMBDA],
+    t_targets: &[Fp; CO_OUTERLAB_TRACE_LAMBDA],
     c_open: &Ring71Ntt,
     alpha0: &Ring71Ntt,
     gammas0: &[[Fp; 3]; JL_COPIES],
@@ -2426,7 +2426,7 @@ fn build_co_akita_outer_lane(
         .collect();
     let w_t1: Vec<Ring71Ntt> = (0..s.kappa_1).map(|_| next_w()).collect();
     let inv70 = Fp::new(70).inverse();
-    let w_tr: [Ring71Ntt; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
+    let w_tr: [Ring71Ntt; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|l| {
         let w = next_w();
         let h_shifted = h[l].add(&Ring71Coeff::constant(t_targets[l] * inv70)).to_ntt();
         let c_term = c_open.mul(&h_shifted).reduce();
@@ -2454,7 +2454,7 @@ fn build_co_akita_outer_lane(
             for r in 0..s.kappa_1 {
                 acc.add_assign(&params.ax_ntt[r][r_idx].mul(&w_t1[r]));
             }
-            for l in 0..CO_AKITA_TRACE_LAMBDA {
+            for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                 acc.add_assign(&h_duals[l][r_idx].mul(&w_tr[l]));
             }
         } else {
@@ -2462,7 +2462,7 @@ fn build_co_akita_outer_lane(
             for r in 0..s.kappa_1 {
                 acc.add_assign(&params.abl_ntt[r][bl].mul(&w_t1[r]));
             }
-            for l in 0..CO_AKITA_TRACE_LAMBDA {
+            for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                 acc.add_assign(&params.ag_ntt[l][bl].mul(&w_tr[l]));
             }
         }
@@ -2525,8 +2525,8 @@ fn build_co_akita_outer_lane(
 /// Evaluate the Schnorr-masked final gate polynomial at `z*` (including subset-sum range constraints).
 #[allow(clippy::too_many_arguments)]
 fn eval_schnorr_final_gate_rhs(
-    shape: &CoAkitaShape,
-    rel: CoAkitaRelation,
+    shape: &CoOuterLabShape,
+    rel: CoOuterLabRelation,
     z_star: &[Ext5],
     tau_gate: &[Ext5],
     gamma_gates: &[Ext5],
@@ -2536,14 +2536,14 @@ fn eval_schnorr_final_gate_rhs(
     gamma_hat: Ext5,
 ) -> Ext5 {
     match rel {
-        CoAkitaRelation::BooleanActivation => {
+        CoOuterLabRelation::BooleanActivation => {
             let ez = eq_eval(tau_gate, z_star);
             let l0 = mle_eval(&w_agg_tables[0], z_star);
             let a2 = gamma_gates[0] * ez;
             let a1 = l0 - a2;
             a2 * omega_hat[0].square() + chi * a1 * omega_hat[0] + gamma_hat
         }
-        CoAkitaRelation::TernaryActivation => {
+        CoOuterLabRelation::TernaryActivation => {
             let ez = eq_eval(tau_gate, z_star);
             let l0 = mle_eval(&w_agg_tables[0], z_star);
             let a3 = gamma_gates[0] * ez;
@@ -2551,15 +2551,15 @@ fn eval_schnorr_final_gate_rhs(
             let w2 = omega_hat[0].square();
             a3 * w2 * omega_hat[0] + chi.square() * a1 * omega_hat[0] + gamma_hat
         }
-        CoAkitaRelation::BoundedLinearActivation { max_abs } => {
+        CoOuterLabRelation::BoundedLinearActivation { max_abs } => {
             let m_vars = shape.num_vars;
             let z_x = &z_star[..m_vars];
             let z_y = &z_star[m_vars..];
-            let tau_bool = &tau_gate[..m_vars + CO_AKITA_RANGE_LOG_BITS];
-            let tau_rec = &tau_gate[m_vars + CO_AKITA_RANGE_LOG_BITS..];
+            let tau_bool = &tau_gate[..m_vars + CO_OUTERLAB_RANGE_LOG_BITS];
+            let tau_rec = &tau_gate[m_vars + CO_OUTERLAB_RANGE_LOG_BITS..];
             let g_bool = gamma_gates[0];
             let g_rec = gamma_gates[1];
-            let inv32 = Ext5::from_base(Fp::new(CO_AKITA_RANGE_BITS as u64).inverse());
+            let inv32 = Ext5::from_base(Fp::new(CO_OUTERLAB_RANGE_BITS as u64).inverse());
             let eq_rec_x = eq_eval(tau_rec, z_x);
             let l_claims_x = mle_eval(&w_agg_tables[0], z_x);
             let lin_w0 = inv32 * (l_claims_x + g_rec * eq_rec_x);
@@ -2572,20 +2572,20 @@ fn eval_schnorr_final_gate_rhs(
                 + chi * (lin_w0 * omega_hat[0] + lin_b * omega_hat[1])
                 + gamma_hat
         }
-        CoAkitaRelation::HadamardGatedPayload => {
+        CoOuterLabRelation::HadamardGatedPayload => {
             let m_vars = shape.num_vars;
             let u_vars = m_vars - 2;
             let z_u = &z_star[..u_vars];
             let z_x = &z_star[..m_vars];
             let z_y = &z_star[m_vars..];
             let tau_had = &tau_gate[..u_vars];
-            let tau_bool = &tau_gate[u_vars..u_vars + m_vars + CO_AKITA_RANGE_LOG_BITS];
-            let tau_rec = &tau_gate[u_vars + m_vars + CO_AKITA_RANGE_LOG_BITS..];
+            let tau_bool = &tau_gate[u_vars..u_vars + m_vars + CO_OUTERLAB_RANGE_LOG_BITS];
+            let tau_rec = &tau_gate[u_vars + m_vars + CO_OUTERLAB_RANGE_LOG_BITS..];
             let g_flag = gamma_gates[0];
             let g_had = gamma_gates[1];
             let g_bool = gamma_gates[2];
             let g_rec = gamma_gates[3];
-            let inv128 = Ext5::from_base(Fp::new((4 * CO_AKITA_RANGE_BITS) as u64).inverse());
+            let inv128 = Ext5::from_base(Fp::new((4 * CO_OUTERLAB_RANGE_BITS) as u64).inverse());
             let eq_had_u = eq_eval(tau_had, z_u);
             let c00 = inv128 * g_flag * eq_had_u;
             let c01 = inv128 * g_had * eq_had_u;
@@ -2599,7 +2599,7 @@ fn eval_schnorr_final_gate_rhs(
             lin_w[2] -= c01;
 
             let rw_ext: Vec<Ext5> =
-                range_subset_weights(CO_AKITA_MAX_WITNESS_ABS).into_iter().map(Ext5::from_u64).collect();
+                range_subset_weights(CO_OUTERLAB_MAX_WITNESS_ABS).into_iter().map(Ext5::from_u64).collect();
             let w_rec_final = Ext5::ZERO - (g_rec * eq_eval(tau_rec, z_x) * mle_eval(&rw_ext, z_y));
             let a2_b = g_bool * eq_eval(tau_bool, z_star);
             let lin_b = w_rec_final - a2_b;
@@ -2616,18 +2616,18 @@ fn eval_schnorr_final_gate_rhs(
     }
 }
 
-/// Standard single-verifier verification of a `< 64 KiB` (`Standard128`) [`CoAkitaReceipt`]
+/// Standard single-verifier verification of a `< 64 KiB` (`Standard128`) [`CoOuterLabReceipt`]
 /// (`0`-of-`N` public soundness: holds even if all `N` co-provers collude).
-pub fn verify_co_akita71(
-    params: &CoAkitaParams,
-    stmt: &CoAkitaStatement,
-    receipt: &CoAkitaReceipt,
-) -> Result<(), CoAkitaVerifyError> {
+pub fn verify_co_outerlab71(
+    params: &CoOuterLabParams,
+    stmt: &CoOuterLabStatement,
+    receipt: &CoOuterLabReceipt,
+) -> Result<(), CoOuterLabVerifyError> {
     let s = &params.shape;
     let m = s.num_scalars();
     let rel = stmt.relation;
-    if rel.max_abs_bound() > CO_AKITA_MAX_WITNESS_ABS {
-        return Err(CoAkitaVerifyError::Shape);
+    if rel.max_abs_bound() > CO_OUTERLAB_MAX_WITNESS_ABS {
+        return Err(CoOuterLabVerifyError::Shape);
     }
     let sc_vars = rel.sumcheck_vars(s.num_vars);
     let sc_deg = rel.sumcheck_degree();
@@ -2637,7 +2637,7 @@ pub fn verify_co_akita71(
     if receipt.tier != s.tier
         || receipt.relation != rel
         || receipt.num_vars != s.num_vars
-        || receipt.box_trial >= CO_AKITA_MAX_BOX_TRIALS
+        || receipt.box_trial >= CO_OUTERLAB_MAX_BOX_TRIALS
         || receipt.u_x.len() != s.kappa_0_for(rel)
         || receipt.u_y.len() != s.kappa_0_for(rel)
         || receipt.sumcheck_rounds.len() != sc_vars
@@ -2646,21 +2646,21 @@ pub fn verify_co_akita71(
         || receipt.omega_hat.len() != fac_cnt
         || stmt.linear_claims.iter().any(|c| c.weights.len() != m)
     {
-        return Err(CoAkitaVerifyError::Shape);
+        return Err(CoOuterLabVerifyError::Shape);
     }
 
-    for l in 0..CO_AKITA_TRACE_LAMBDA {
+    for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
         if receipt.h[l].trace() != receipt.tau[l] {
-            return Err(CoAkitaVerifyError::TraceMaskMismatch);
+            return Err(CoOuterLabVerifyError::TraceMaskMismatch);
         }
     }
 
-    let mut tr = Transcript::new(b"dsig-lattice-pcs/coakita71/v1");
+    let mut tr = Transcript::new(b"dsig-lattice-pcs/coouterlab71/v1");
     absorb_statement_header(&mut tr, params, stmt);
     for r in &receipt.u_x {
-        tr.absorb_bytes(b"coakita71/u_x", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/u_x", &r.to_wire_bytes());
     }
-    tr.absorb_field(b"coakita71/tau", &receipt.tau);
+    tr.absorb_field(b"coouterlab71/tau", &receipt.tau);
 
     let gamma_lin: Vec<Ext5> = (0..stmt.linear_claims.len()).map(|_| tr.challenge::<Ext5>()).collect();
     let num_gate_chals = rel.num_gate_chals();
@@ -2672,30 +2672,30 @@ pub fn verify_co_akita71(
         v_claim += *g * cl.target;
     }
     match rel {
-        CoAkitaRelation::BoundedLinearActivation { max_abs } => {
+        CoOuterLabRelation::BoundedLinearActivation { max_abs } => {
             v_claim -= gamma_gates[1] * Ext5::from_u64(max_abs);
         }
-        CoAkitaRelation::HadamardGatedPayload => {
-            v_claim -= gamma_gates[3] * Ext5::from_u64(CO_AKITA_MAX_WITNESS_ABS);
+        CoOuterLabRelation::HadamardGatedPayload => {
+            v_claim -= gamma_gates[3] * Ext5::from_u64(CO_OUTERLAB_MAX_WITNESS_ABS);
         }
         _ => {}
     }
 
-    tr.absorb_field(b"coakita71/libra-sum", &[receipt.libra_mask_sum]);
+    tr.absorb_field(b"coouterlab71/libra-sum", &[receipt.libra_mask_sum]);
     let rho_libra: Ext5 = tr.challenge();
     let masked_claim = v_claim + rho_libra * receipt.libra_mask_sum;
 
     let (z_star, fin_claim) =
         verify_rounds(&mut tr, DEFAULT_ROUND_LABEL, masked_claim, &receipt.sumcheck_rounds, sc_vars, sc_deg)
-            .ok_or(CoAkitaVerifyError::SumcheckMismatch)?;
+            .ok_or(CoOuterLabVerifyError::SumcheckMismatch)?;
 
-    tr.absorb_field(b"coakita71/schnorr-cross", &receipt.schnorr_cross_terms);
+    tr.absorb_field(b"coouterlab71/schnorr-cross", &receipt.schnorr_cross_terms);
     let chi: Ext5 = tr.challenge();
-    tr.absorb_field(b"coakita71/omega-hat", &receipt.omega_hat);
-    tr.absorb_field(b"coakita71/gamma-hat", &[receipt.gamma_hat]);
+    tr.absorb_field(b"coouterlab71/omega-hat", &receipt.omega_hat);
+    tr.absorb_field(b"coouterlab71/gamma-hat", &[receipt.gamma_hat]);
 
     // Build `W_agg` tables to evaluate the Schnorr final gate equation at `z*`.
-    let w_agg_tables: Vec<Vec<Ext5>> = if !matches!(rel, CoAkitaRelation::HadamardGatedPayload) {
+    let w_agg_tables: Vec<Vec<Ext5>> = if !matches!(rel, CoOuterLabRelation::HadamardGatedPayload) {
         let mut tab = vec![Ext5::ZERO; m];
         for (g, cl) in gamma_lin.iter().zip(&stmt.linear_claims) {
             for x in 0..m {
@@ -2735,7 +2735,7 @@ pub fn verify_co_akita71(
     }
     rhs_schnorr += chi_p * fin_claim;
     if lhs_schnorr != rhs_schnorr {
-        return Err(CoAkitaVerifyError::SchnorrFinalGateMismatch);
+        return Err(CoOuterLabVerifyError::SchnorrFinalGateMismatch);
     }
 
     let (h_duals, t_targets) = build_trace_duals_and_targets(
@@ -2749,28 +2749,28 @@ pub fn verify_co_akita71(
         &mut tr,
     );
     for r in &receipt.h {
-        tr.absorb_bytes(b"coakita71/h", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/h", &r.to_wire_bytes());
     }
 
     // Absorb accepted single-box trial index, `u_y`, `w_g`, and squeeze `c_open`.
-    tr.absorb_bytes(b"coakita71/box-trial", &[receipt.box_trial]);
+    tr.absorb_bytes(b"coouterlab71/box-trial", &[receipt.box_trial]);
     for r in &receipt.u_y {
-        tr.absorb_bytes(b"coakita71/u_y", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/u_y", &r.to_wire_bytes());
     }
     for r in &receipt.w_g {
-        tr.absorb_bytes(b"coakita71/w_g", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/w_g", &r.to_wire_bytes());
     }
-    let c_open = sample_chal71_for_tier(&mut tr, b"coakita71/c-open", &[receipt.box_trial], s.tier).to_ntt();
+    let c_open = sample_chal71_for_tier(&mut tr, b"coouterlab71/c-open", &[receipt.box_trial], s.tier).to_ntt();
 
     let plan = s.tail_plan_for(rel);
-    absorb_round0_commit(plan, &mut tr, &receipt.outer_lab).map_err(CoAkitaVerifyError::Tail)?;
+    absorb_round0_commit(plan, &mut tr, &receipt.outer_lab).map_err(CoOuterLabVerifyError::Tail)?;
     let ws0 = verify_round0_jl(plan, &mut tr, &receipt.outer_lab.rounds[0].jl, |_| Vec::new())
-        .map_err(CoAkitaVerifyError::Tail)?;
-    let alpha0 = sample_uniform71(&mut tr, b"coakita71/alpha0").to_ntt();
+        .map_err(CoOuterLabVerifyError::Tail)?;
+    let alpha0 = sample_uniform71(&mut tr, b"coouterlab71/alpha0").to_ntt();
     let gammas0: [[Fp; 3]; JL_COPIES] =
-        core::array::from_fn(|t| sample_deg2_71(&mut tr, b"coakita71/jl-gamma", &[t as u8]));
+        core::array::from_fn(|t| sample_deg2_71(&mut tr, b"coouterlab71/jl-gamma", &[t as u8]));
 
-    let (lane0, rhs0) = build_co_akita_outer_lane(
+    let (lane0, rhs0) = build_co_outerlab_outer_lane(
         params,
         rel,
         &receipt.u_x,
@@ -2786,18 +2786,18 @@ pub fn verify_co_akita71(
         &receipt.outer_lab.rounds[0].jl.trace_elems,
     );
     verify_after_round0_jl(params.tail_crs_for(rel), plan, &mut tr, lane0, rhs0, &receipt.outer_lab, None)
-        .map_err(CoAkitaVerifyError::Tail)
+        .map_err(CoOuterLabVerifyError::Tail)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Malicious `(t, N)` Collaborative Prover (`prove_co_akita71`).
+// Malicious `(t, N)` Collaborative Prover (`prove_co_outerlab71`).
 
 /// Pack `4` witness limb vectors (`[-1023, 1024]^M`), `5 * (num_vars + 5) + 8` auxiliary `Ext5`
 /// masks, and optional `32 * M` `Fp` range-bit shares into `shape.active_msg_rings(rel)` rings.
 fn pack_seat_msg_rings(
-    shape: &CoAkitaShape,
-    rel: CoAkitaRelation,
-    wit_limbs: &[Vec<i16>; CO_AKITA_LIMBS],
+    shape: &CoOuterLabShape,
+    rel: CoOuterLabRelation,
+    wit_limbs: &[Vec<i16>; CO_OUTERLAB_LIMBS],
     aux_ext5: &[Ext5],
     range_bits_fp: Option<&[Fp]>,
 ) -> Vec<Ring71Coeff> {
@@ -2837,8 +2837,8 @@ fn pack_seat_msg_rings(
 
     if let Some(rbits) = range_bits_fp {
         let m = shape.num_scalars();
-        debug_assert_eq!(rbits.len(), CO_AKITA_RANGE_BITS * m);
-        for y in 0..CO_AKITA_RANGE_BITS {
+        debug_assert_eq!(rbits.len(), CO_OUTERLAB_RANGE_BITS * m);
+        for y in 0..CO_OUTERLAB_RANGE_BITS {
             for blk in 0..shape.kw_rings {
                 let base = y * m + blk * LEAF_SCALARS_PER_RING;
                 let mut coeffs = [Fp::ZERO; DEG71];
@@ -2967,50 +2967,50 @@ fn mul_auth_rings_by_public_chal(batch: &AuthBatch, c: &Ring71Coeff) -> AuthBatc
     AuthBatch { num_seats: n, len: batch.len, shares, macs, keys }
 }
 
-/// Collaboratively generate a `< 64 KiB` (`Standard128`) [`CoAkitaReceipt`] across `(t, N)` seats
+/// Collaboratively generate a `< 64 KiB` (`Standard128`) [`CoOuterLabReceipt`] across `(t, N)` seats
 /// using OS `/dev/urandom` CSPRNG entropy by default.
-pub fn prove_co_akita71(
-    params: &CoAkitaParams,
-    stmt: &CoAkitaStatement,
-    shares: &[CoAkitaWitnessShare],
-) -> Result<CoAkitaReceipt, CoAkitaError> {
-    let mut rng = co_akita_os_rng()?;
-    let mut telemetry = CoAkitaTelemetry::default();
-    prove_co_akita71_audited(params, stmt, shares, &mut rng, None, &mut telemetry)
+pub fn prove_co_outerlab71(
+    params: &CoOuterLabParams,
+    stmt: &CoOuterLabStatement,
+    shares: &[CoOuterLabWitnessShare],
+) -> Result<CoOuterLabReceipt, CoOuterLabError> {
+    let mut rng = co_outerlab_os_rng()?;
+    let mut telemetry = CoOuterLabTelemetry::default();
+    prove_co_outerlab71_audited(params, stmt, shares, &mut rng, None, &mut telemetry)
 }
 
-/// Deterministic-CSPRNG variant of [`prove_co_akita71`].
-pub fn prove_co_akita71_with_rng(
-    params: &CoAkitaParams,
-    stmt: &CoAkitaStatement,
-    shares: &[CoAkitaWitnessShare],
+/// Deterministic-CSPRNG variant of [`prove_co_outerlab71`].
+pub fn prove_co_outerlab71_with_rng(
+    params: &CoOuterLabParams,
+    stmt: &CoOuterLabStatement,
+    shares: &[CoOuterLabWitnessShare],
     rng: &mut XofRng,
-) -> Result<(CoAkitaReceipt, CoAkitaTelemetry), CoAkitaError> {
-    let mut telemetry = CoAkitaTelemetry::default();
-    let receipt = prove_co_akita71_audited(params, stmt, shares, rng, None, &mut telemetry)?;
+) -> Result<(CoOuterLabReceipt, CoOuterLabTelemetry), CoOuterLabError> {
+    let mut telemetry = CoOuterLabTelemetry::default();
+    let receipt = prove_co_outerlab71_audited(params, stmt, shares, rng, None, &mut telemetry)?;
     Ok((receipt, telemetry))
 }
 
-/// Full audited collaborative prover accepting an optional active [`CoAkitaFault`] injection and
-/// recording [`CoAkitaTelemetry`] even when aborting early on invalid witnesses or tampering.
-pub fn prove_co_akita71_audited(
-    params: &CoAkitaParams,
-    stmt: &CoAkitaStatement,
-    shares: &[CoAkitaWitnessShare],
+/// Full audited collaborative prover accepting an optional active [`CoOuterLabFault`] injection and
+/// recording [`CoOuterLabTelemetry`] even when aborting early on invalid witnesses or tampering.
+pub fn prove_co_outerlab71_audited(
+    params: &CoOuterLabParams,
+    stmt: &CoOuterLabStatement,
+    shares: &[CoOuterLabWitnessShare],
     rng: &mut XofRng,
-    fault: Option<CoAkitaFault>,
-    telemetry: &mut CoAkitaTelemetry,
-) -> Result<CoAkitaReceipt, CoAkitaError> {
-    *telemetry = CoAkitaTelemetry::default();
+    fault: Option<CoOuterLabFault>,
+    telemetry: &mut CoOuterLabTelemetry,
+) -> Result<CoOuterLabReceipt, CoOuterLabError> {
+    *telemetry = CoOuterLabTelemetry::default();
     let s = &params.shape;
     let num_seats = shares.len();
     let m = s.num_scalars();
     if !(2..=s.max_seats).contains(&num_seats) {
-        return Err(CoAkitaError::Shape);
+        return Err(CoOuterLabError::Shape);
     }
     let threshold_t = shares[0].threshold_t;
     if threshold_t == 0 || threshold_t >= num_seats {
-        return Err(CoAkitaError::Shape);
+        return Err(CoOuterLabError::Shape);
     }
     for (idx, sh) in shares.iter().enumerate() {
         if sh.seat != idx
@@ -3018,13 +3018,13 @@ pub fn prove_co_akita71_audited(
             || sh.num_seats != num_seats
             || sh.values.len() != m
         {
-            return Err(CoAkitaError::Shape);
+            return Err(CoOuterLabError::Shape);
         }
     }
 
     let rel = stmt.relation;
-    if rel.max_abs_bound() > CO_AKITA_MAX_WITNESS_ABS {
-        return Err(CoAkitaError::Shape);
+    if rel.max_abs_bound() > CO_OUTERLAB_MAX_WITNESS_ABS {
+        return Err(CoOuterLabError::Shape);
     }
 
     // Guardrail 1: Decompose every seat's 40-bit-smudged share into `4` balanced base-`2^11` limbs.
@@ -3039,15 +3039,15 @@ pub fn prove_co_akita71_audited(
     let mut bdoz = BdozNetwork::setup(sid, stmt_digest, num_seats, rng);
 
     // Authenticate the 4 limb vectors in BDOZ and linearly reconstruct `w_auth = sum_l 2^{11 l} limb_l`.
-    let limb_batches: [AuthBatch; CO_AKITA_LIMBS] = core::array::from_fn(|l| {
+    let limb_batches: [AuthBatch; CO_OUTERLAB_LIMBS] = core::array::from_fn(|l| {
         let sh_l: Vec<Vec<Ext5>> = (0..num_seats)
             .map(|i| seat_limbs[i][l].iter().map(|&d| Ext5::from_base(fp_from_small(d as i64))).collect())
             .collect();
         bdoz.authenticate_shares(sh_l)
     });
     let mut w_auth = limb_batches[0].clone();
-    for l in 1..CO_AKITA_LIMBS {
-        let scale = Ext5::from_u64(1u64 << (CO_AKITA_LIMB_BITS as usize * l));
+    for l in 1..CO_OUTERLAB_LIMBS {
+        let scale = Ext5::from_u64(1u64 << (CO_OUTERLAB_LIMB_BITS as usize * l));
         w_auth = w_auth.add(&limb_batches[l].scale_scalar(scale));
     }
 
@@ -3103,7 +3103,7 @@ pub fn prove_co_akita71_audited(
         let bl_r: Vec<Ring71Coeff> = (0..s.blinder_rings)
             .map(|_| {
                 Ring71Coeff::from_signed(&core::array::from_fn(|_| {
-                    uniform_u64_below(rng, 2 * CO_AKITA_BLIND_HALF) as i64 - (CO_AKITA_BLIND_HALF as i64) + 1
+                    uniform_u64_below(rng, 2 * CO_OUTERLAB_BLIND_HALF) as i64 - (CO_OUTERLAB_BLIND_HALF as i64) + 1
                 }))
             })
             .collect();
@@ -3122,7 +3122,7 @@ pub fn prove_co_akita71_audited(
                     .add(&dot71(&params.abl_ntt[r], &bl_ntt))
             })
             .collect();
-        if fault == Some(CoAkitaFault::SubstituteTier1Polynomial { seat: i }) {
+        if fault == Some(CoOuterLabFault::SubstituteTier1Polynomial { seat: i }) {
             txi[0] = txi[0].add(&Ring71Coeff::one());
         }
         seat_msg_rings.push(msg_r);
@@ -3158,7 +3158,7 @@ pub fn prove_co_akita71_audited(
         .into_iter()
         .enumerate()
         .map(|(i, mut tv)| {
-            if fault == Some(CoAkitaFault::TamperTier1CommitReveal { seat: i }) {
+            if fault == Some(CoOuterLabFault::TamperTier1CommitReveal { seat: i }) {
                 tv[0] = tv[0].add(&Ring71Coeff::one());
             }
             tv
@@ -3167,7 +3167,7 @@ pub fn prove_co_akita71_audited(
     for (i, com_env) in tx_round_a_commits.iter().enumerate() {
         let chk = hash32_parts(DOMAIN_TIER1_COM, &[&encode_commit_vec(i, &tx_nonces[i], &seat_tx[i])]);
         if com_env.seat != i || !ct_eq_32(&chk, &com_env.commitment) {
-            return Err(CoAkitaError::IdentifiableAbort { culprit: i });
+            return Err(CoOuterLabError::IdentifiableAbort { culprit: i });
         }
         // Verify seat `i`'s published `t_{x, i}` matches its authenticated `(seat_msg_rings[i], seat_bl_rings[i])`!
         let msg_ntt: Vec<Ring71Ntt> = seat_msg_rings[i].iter().map(Ring71Coeff::to_ntt).collect();
@@ -3176,7 +3176,7 @@ pub fn prove_co_akita71_audited(
             let expected = dot71(&params.ax_ntt[r][..active_msg_rings], &msg_ntt)
                 .add(&dot71(&params.abl_ntt[r], &bl_ntt));
             if seat_tx[i][r] != expected {
-                return Err(CoAkitaError::IdentifiableAbort { culprit: i });
+                return Err(CoOuterLabError::IdentifiableAbort { culprit: i });
             }
         }
     }
@@ -3197,11 +3197,11 @@ pub fn prove_co_akita71_audited(
     let u_x: Vec<Ring71Coeff> = (0..s.kappa_0_for(stmt.relation)).map(|r| dot71(&params.b0_ntt[r], &g_tx_ntt)).collect();
 
     // Compute and open `tau[0..3] = Tr(g_l)` via BDOZ.
-    let mut tau_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA]; num_seats];
-    let mut seat_gl = vec![[Ring71Coeff::ZERO; CO_AKITA_TRACE_LAMBDA]; num_seats];
+    let mut tau_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA]; num_seats];
+    let mut seat_gl = vec![[Ring71Coeff::ZERO; CO_OUTERLAB_TRACE_LAMBDA]; num_seats];
     for i in 0..num_seats {
         let bl_ntt: Vec<Ring71Ntt> = seat_bl_rings[i].iter().map(Ring71Coeff::to_ntt).collect();
-        for l in 0..CO_AKITA_TRACE_LAMBDA {
+        for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
             let gl = dot71(&params.ag_ntt[l], &bl_ntt);
             seat_gl[i][l] = gl;
             tau_shares[i][l] = Ext5::from_base(gl.trace());
@@ -3209,16 +3209,16 @@ pub fn prove_co_akita71_audited(
     }
     let tau_auth = bdoz.authenticate_shares(tau_shares);
     let tau_open = bdoz.open_batch(OpenPhase::TraceTau, &tau_auth, rng, fault)?;
-    let tau: [Fp; CO_AKITA_TRACE_LAMBDA] =
+    let tau: [Fp; CO_OUTERLAB_TRACE_LAMBDA] =
         core::array::from_fn(|l| tau_open[l].as_base().expect("Fp trace"));
 
-    // Start Fiat-Shamir transcript identically to `verify_co_akita71`.
-    let mut tr = Transcript::new(b"dsig-lattice-pcs/coakita71/v1");
+    // Start Fiat-Shamir transcript identically to `verify_co_outerlab71`.
+    let mut tr = Transcript::new(b"dsig-lattice-pcs/coouterlab71/v1");
     absorb_statement_header(&mut tr, params, stmt);
     for r in &u_x {
-        tr.absorb_bytes(b"coakita71/u_x", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/u_x", &r.to_wire_bytes());
     }
-    tr.absorb_field(b"coakita71/tau", &tau);
+    tr.absorb_field(b"coouterlab71/tau", &tau);
 
     let sc_vars = rel.sumcheck_vars(s.num_vars);
     let sc_deg = rel.sumcheck_degree();
@@ -3240,16 +3240,16 @@ pub fn prove_co_akita71_audited(
     }
     let sg_auth = aux_auth.dot_public(&sg_weights);
     let libra_mask_sum = bdoz.open_batch(OpenPhase::General, &sg_auth, rng, fault)?[0];
-    tr.absorb_field(b"coakita71/libra-sum", &[libra_mask_sum]);
+    tr.absorb_field(b"coouterlab71/libra-sum", &[libra_mask_sum]);
     let rho_libra: Ext5 = tr.challenge();
 
     let mut eq_cur = match rel {
-        CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => eq_table(&tau_gate),
-        CoAkitaRelation::BoundedLinearActivation { .. } => Vec::new(),
-        CoAkitaRelation::HadamardGatedPayload => eq_table(&tau_gate[..s.num_vars - 2]),
+        CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => eq_table(&tau_gate),
+        CoOuterLabRelation::BoundedLinearActivation { .. } => Vec::new(),
+        CoOuterLabRelation::HadamardGatedPayload => eq_table(&tau_gate[..s.num_vars - 2]),
     };
     let mut w_agg_cur: Vec<Vec<Ext5>> = match rel {
-        CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => {
+        CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => {
             let mut tab = vec![Ext5::ZERO; m];
             for (g, cl) in gamma_lin.iter().zip(&stmt.linear_claims) {
                 for x in 0..m {
@@ -3258,9 +3258,9 @@ pub fn prove_co_akita71_audited(
             }
             vec![tab]
         }
-        CoAkitaRelation::BoundedLinearActivation { .. } => {
-            let inv32 = Ext5::from_base(Fp::new(CO_AKITA_RANGE_BITS as u64).inverse());
-            let eq_rec = eq_table(&tau_gate[s.num_vars + CO_AKITA_RANGE_LOG_BITS..]);
+        CoOuterLabRelation::BoundedLinearActivation { .. } => {
+            let inv32 = Ext5::from_base(Fp::new(CO_OUTERLAB_RANGE_BITS as u64).inverse());
+            let eq_rec = eq_table(&tau_gate[s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS..]);
             let g_rec = gamma_gates[1];
             let mut tab = vec![Ext5::ZERO; m];
             for (g, cl) in gamma_lin.iter().zip(&stmt.linear_claims) {
@@ -3273,10 +3273,10 @@ pub fn prove_co_akita71_audited(
             }
             vec![tab]
         }
-        CoAkitaRelation::HadamardGatedPayload => {
+        CoOuterLabRelation::HadamardGatedPayload => {
             let q = m / 4;
             let u_vars = s.num_vars - 2;
-            let eq_rec = eq_table(&tau_gate[u_vars + s.num_vars + CO_AKITA_RANGE_LOG_BITS..]);
+            let eq_rec = eq_table(&tau_gate[u_vars + s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS..]);
             let g_rec = gamma_gates[3];
             let mut tabs = vec![vec![Ext5::ZERO; q]; 4];
             for (g, cl) in gamma_lin.iter().zip(&stmt.linear_claims) {
@@ -3296,20 +3296,20 @@ pub fn prove_co_akita71_audited(
     };
 
     let (mut b_tab_opt, mut w_rec_cur, mut e_bool_cur) = match rel {
-        CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => {
+        CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => {
             (None, Vec::new(), Vec::new())
         }
-        CoAkitaRelation::BoundedLinearActivation { max_abs } => {
+        CoOuterLabRelation::BoundedLinearActivation { max_abs } => {
             let b_tab = range_bits_auth.expect("range bits");
-            let tau_bool = &tau_gate[..s.num_vars + CO_AKITA_RANGE_LOG_BITS];
-            let tau_rec = &tau_gate[s.num_vars + CO_AKITA_RANGE_LOG_BITS..];
+            let tau_bool = &tau_gate[..s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS];
+            let tau_rec = &tau_gate[s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS..];
             let eq_bool = eq_table(tau_bool);
             let eq_rec = eq_table(tau_rec);
             let g_bool = gamma_gates[0];
             let g_rec = gamma_gates[1];
             let rw = range_subset_weights(max_abs);
-            let mut w_rec = vec![Ext5::ZERO; CO_AKITA_RANGE_BITS * m];
-            for y in 0..CO_AKITA_RANGE_BITS {
+            let mut w_rec = vec![Ext5::ZERO; CO_OUTERLAB_RANGE_BITS * m];
+            for y in 0..CO_OUTERLAB_RANGE_BITS {
                 let wy = Ext5::from_u64(rw[y]);
                 if wy != Ext5::ZERO {
                     let scale = Ext5::ZERO - (g_rec * wy);
@@ -3321,18 +3321,18 @@ pub fn prove_co_akita71_audited(
             let e_bool: Vec<Ext5> = eq_bool.into_iter().map(|e| g_bool * e).collect();
             (Some(b_tab), w_rec, e_bool)
         }
-        CoAkitaRelation::HadamardGatedPayload => {
+        CoOuterLabRelation::HadamardGatedPayload => {
             let b_tab = range_bits_auth.expect("range bits");
             let u_vars = s.num_vars - 2;
-            let tau_bool = &tau_gate[u_vars..u_vars + s.num_vars + CO_AKITA_RANGE_LOG_BITS];
-            let tau_rec = &tau_gate[u_vars + s.num_vars + CO_AKITA_RANGE_LOG_BITS..];
+            let tau_bool = &tau_gate[u_vars..u_vars + s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS];
+            let tau_rec = &tau_gate[u_vars + s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS..];
             let eq_bool = eq_table(tau_bool);
             let eq_rec = eq_table(tau_rec);
             let g_bool = gamma_gates[2];
             let g_rec = gamma_gates[3];
-            let rw = range_subset_weights(CO_AKITA_MAX_WITNESS_ABS);
-            let mut w_rec = vec![Ext5::ZERO; CO_AKITA_RANGE_BITS * m];
-            for y in 0..CO_AKITA_RANGE_BITS {
+            let rw = range_subset_weights(CO_OUTERLAB_MAX_WITNESS_ABS);
+            let mut w_rec = vec![Ext5::ZERO; CO_OUTERLAB_RANGE_BITS * m];
+            for y in 0..CO_OUTERLAB_RANGE_BITS {
                 let wy = Ext5::from_u64(rw[y]);
                 if wy != Ext5::ZERO {
                     let scale = Ext5::ZERO - (g_rec * wy);
@@ -3346,7 +3346,7 @@ pub fn prove_co_akita71_audited(
         }
     };
 
-    let mut w_tabs: Vec<AuthBatch> = if !matches!(rel, CoAkitaRelation::HadamardGatedPayload) {
+    let mut w_tabs: Vec<AuthBatch> = if !matches!(rel, CoOuterLabRelation::HadamardGatedPayload) {
         vec![w_auth.clone()]
     } else {
         let q = m / 4;
@@ -3361,7 +3361,7 @@ pub fn prove_co_akita71_audited(
 
     for r in 0..sc_vars {
         let unmasked_evals: AuthBatch = match rel {
-            CoAkitaRelation::BooleanActivation => {
+            CoOuterLabRelation::BooleanActivation => {
                 let half = w_tabs[0].len / 2;
                 let wu = eval_auth_line_nodes(&w_tabs[0], &eval_nodes);
                 let wu_sq = bdoz.beaver_mul(OpenPhase::SumcheckRound(r), &wu, &wu, rng, fault)?;
@@ -3380,7 +3380,7 @@ pub fn prove_co_akita71_audited(
                 }
                 acc.unwrap()
             }
-            CoAkitaRelation::TernaryActivation => {
+            CoOuterLabRelation::TernaryActivation => {
                 let half = w_tabs[0].len / 2;
                 let wu = eval_auth_line_nodes(&w_tabs[0], &eval_nodes);
                 let wu_sq = bdoz.beaver_mul(OpenPhase::SumcheckRound(r), &wu, &wu, rng, fault)?;
@@ -3400,7 +3400,7 @@ pub fn prove_co_akita71_audited(
                 }
                 acc.unwrap()
             }
-            CoAkitaRelation::BoundedLinearActivation { .. } => {
+            CoOuterLabRelation::BoundedLinearActivation { .. } => {
                 let b_tab = b_tab_opt.as_ref().unwrap();
                 let half_b = b_tab.len / 2;
                 let bu = eval_auth_line_nodes(b_tab, &eval_nodes);
@@ -3413,7 +3413,7 @@ pub fn prove_co_akita71_audited(
                     let half_w = w_tabs[0].len / 2;
                     let wu = eval_auth_line_nodes(&w_tabs[0], &eval_nodes);
                     let lu = eval_public_line_nodes(&w_agg_cur[0], &eval_nodes);
-                    let prod_w = wu.scale_pw(&lu).scale_scalar(Ext5::from_u64(CO_AKITA_RANGE_BITS as u64));
+                    let prod_w = wu.scale_pw(&lu).scale_scalar(Ext5::from_u64(CO_OUTERLAB_RANGE_BITS as u64));
                     let mut acc: Option<AuthBatch> = None;
                     for ni in 0..sc_deg {
                         let sw = prod_w.slice_range(ni * half_w, (ni + 1) * half_w).sum_all();
@@ -3439,7 +3439,7 @@ pub fn prove_co_akita71_audited(
                     acc.unwrap()
                 }
             }
-            CoAkitaRelation::HadamardGatedPayload => {
+            CoOuterLabRelation::HadamardGatedPayload => {
                 let u_vars = s.num_vars - 2;
                 let b_tab = b_tab_opt.as_ref().unwrap();
                 let half_b = b_tab.len / 2;
@@ -3551,12 +3551,12 @@ pub fn prove_co_akita71_audited(
         z_star.push(r_chal);
 
         match rel {
-            CoAkitaRelation::BooleanActivation | CoAkitaRelation::TernaryActivation => {
+            CoOuterLabRelation::BooleanActivation | CoOuterLabRelation::TernaryActivation => {
                 w_tabs[0] = fold_auth_batch(&w_tabs[0], r_chal);
                 w_agg_cur[0] = fold(&w_agg_cur[0], r_chal);
                 eq_cur = fold(&eq_cur, r_chal);
             }
-            CoAkitaRelation::BoundedLinearActivation { .. } => {
+            CoOuterLabRelation::BoundedLinearActivation { .. } => {
                 if r < s.num_vars {
                     w_tabs[0] = fold_auth_batch(&w_tabs[0], r_chal);
                     w_agg_cur[0] = fold(&w_agg_cur[0], r_chal);
@@ -3567,7 +3567,7 @@ pub fn prove_co_akita71_audited(
                 w_rec_cur = fold(&w_rec_cur, r_chal);
                 e_bool_cur = fold(&e_bool_cur, r_chal);
             }
-            CoAkitaRelation::HadamardGatedPayload => {
+            CoOuterLabRelation::HadamardGatedPayload => {
                 let u_vars = s.num_vars - 2;
                 if r < u_vars {
                     for wt in &mut w_tabs {
@@ -3579,7 +3579,7 @@ pub fn prove_co_akita71_audited(
                     eq_cur = fold(&eq_cur, r_chal);
                     if r + 1 == u_vars {
                         let inv128 =
-                            Ext5::from_base(Fp::new((4 * CO_AKITA_RANGE_BITS) as u64).inverse());
+                            Ext5::from_base(Fp::new((4 * CO_OUTERLAB_RANGE_BITS) as u64).inverse());
                         let lhs = w_tabs[0].concat(&w_tabs[0]);
                         let rhs = w_tabs[0].concat(&w_tabs[1]);
                         let qp = bdoz.beaver_mul(OpenPhase::General, &lhs, &rhs, rng, fault)?;
@@ -3619,7 +3619,7 @@ pub fn prove_co_akita71_audited(
 
     let ez_final = if eq_cur.is_empty() { Ext5::ZERO } else { eq_cur[0] };
     let cross_auth: AuthBatch = match rel {
-        CoAkitaRelation::BooleanActivation => {
+        CoOuterLabRelation::BooleanActivation => {
             let l0 = w_agg_cur[0][0];
             let a2 = gamma_gates[0] * ez_final;
             let a1 = l0 - a2;
@@ -3632,7 +3632,7 @@ pub fn prove_co_akita71_audited(
                 .add(&gamma_mask_auths[1]);
             t0.concat(&t1)
         }
-        CoAkitaRelation::TernaryActivation => {
+        CoOuterLabRelation::TernaryActivation => {
             let l0 = w_agg_cur[0][0];
             let a3 = gamma_gates[0] * ez_final;
             let a1 = l0 - a3;
@@ -3650,7 +3650,7 @@ pub fn prove_co_akita71_audited(
                 .add(&gamma_mask_auths[2]);
             t0.concat(&t1).concat(&t2)
         }
-        CoAkitaRelation::BoundedLinearActivation { .. } => {
+        CoOuterLabRelation::BoundedLinearActivation { .. } => {
             let lin_w0 = w_agg_cur[0][0];
             let a2_b = e_bool_cur[0];
             let lin_b = w_rec_cur[0] - a2_b;
@@ -3664,8 +3664,8 @@ pub fn prove_co_akita71_audited(
                 .add(&gamma_mask_auths[1]);
             t0.concat(&t1)
         }
-        CoAkitaRelation::HadamardGatedPayload => {
-            let inv128 = Ext5::from_base(Fp::new((4 * CO_AKITA_RANGE_BITS) as u64).inverse());
+        CoOuterLabRelation::HadamardGatedPayload => {
+            let inv128 = Ext5::from_base(Fp::new((4 * CO_OUTERLAB_RANGE_BITS) as u64).inverse());
             let c00 = inv128 * gamma_gates[0] * ez_final;
             let c01 = inv128 * gamma_gates[1] * ez_final;
             let mut lin = [
@@ -3706,7 +3706,7 @@ pub fn prove_co_akita71_audited(
     };
 
     let schnorr_cross_terms = bdoz.open_batch(OpenPhase::SchnorrCross, &cross_auth, rng, fault)?;
-    tr.absorb_field(b"coakita71/schnorr-cross", &schnorr_cross_terms);
+    tr.absorb_field(b"coouterlab71/schnorr-cross", &schnorr_cross_terms);
     let chi: Ext5 = tr.challenge();
 
     let mut omega_hat_auth: Option<AuthBatch> = None;
@@ -3735,8 +3735,8 @@ pub fn prove_co_akita71_audited(
     let schnorr_opened = bdoz.open_batch(OpenPhase::SchnorrOpen, &schnorr_open_batch, rng, fault)?;
     let omega_hat = schnorr_opened[..fac_cnt].to_vec();
     let gamma_hat = schnorr_opened[fac_cnt];
-    tr.absorb_field(b"coakita71/omega-hat", &omega_hat);
-    tr.absorb_field(b"coakita71/gamma-hat", &[gamma_hat]);
+    tr.absorb_field(b"coouterlab71/omega-hat", &omega_hat);
+    tr.absorb_field(b"coouterlab71/gamma-hat", &[gamma_hat]);
 
     // Phase 3: Full-Ring MLWE-Masked Trace Lift + Single-Box `Rabbit` Pre-Open Check + `OuterLab`.
     let (h_duals, t_targets) = build_trace_duals_and_targets(
@@ -3751,10 +3751,10 @@ pub fn prove_co_akita71_audited(
     );
 
     let inv70 = Fp::new(70).inverse();
-    let mut h_coeff_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA * DEG71]; num_seats];
+    let mut h_coeff_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA * DEG71]; num_seats];
     for i in 0..num_seats {
         let msg_ntt: Vec<Ring71Ntt> = seat_msg_rings[i].iter().map(Ring71Coeff::to_ntt).collect();
-        for l in 0..CO_AKITA_TRACE_LAMBDA {
+        for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
             let mut hi = seat_gl[i][l].add(&dot71(&h_duals[l], &msg_ntt));
             if i == 0 {
                 hi = hi.sub(&Ring71Coeff::constant(t_targets[l] * inv70));
@@ -3766,11 +3766,11 @@ pub fn prove_co_akita71_audited(
     }
     let h_auth = bdoz.authenticate_shares(h_coeff_shares);
     let h_opened = bdoz.open_batch(OpenPhase::TraceH, &h_auth, rng, fault)?;
-    let h: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
+    let h: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|l| {
         Ring71Coeff(core::array::from_fn(|k| h_opened[l * DEG71 + k].as_base().expect("Fp h")))
     });
     for r in &h {
-        tr.absorb_bytes(b"coakita71/h", &r.to_wire_bytes());
+        tr.absorb_bytes(b"coouterlab71/h", &r.to_wire_bytes());
     }
 
     // Preprocessed Single-Box `Rabbit` MPC Pre-Open Trial Loop (`Guardrail 3`).
@@ -3780,7 +3780,7 @@ pub fn prove_co_akita71_audited(
     let plan = s.tail_plan_for(rel);
     let tail_crs = params.tail_crs_for(rel);
 
-    for box_trial in 0..CO_AKITA_MAX_BOX_TRIALS {
+    for box_trial in 0..CO_OUTERLAB_MAX_BOX_TRIALS {
         telemetry.box_trials_run += 1;
 
         // Preprocess ONE flat uniform box vector `Y in [-mask_half, mask_half - 1]^tot_coeffs`,
@@ -3793,7 +3793,7 @@ pub fn prove_co_akita71_audited(
                 let y_val = uniform_i64_half_open(rng, mh);
                 let mut prev_s = 0i64;
                 for seat in 0..(num_seats - 1) {
-                    let next_s = uniform_i64_sym(rng, CO_AKITA_SMUDGE_BOUND as u64);
+                    let next_s = uniform_i64_sym(rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
                     let share_int = if seat == 0 { y_val + next_s } else { next_s - prev_s };
                     prev_s = next_s;
                     let fp_v = fp_from_signed(share_int);
@@ -3809,7 +3809,7 @@ pub fn prove_co_akita71_audited(
 
         // Blinded Tier-1 commitment `t_y = sum_i (A_x Y_{msg, i} + A_bl E_{y, i})` -> `u_y = B_0 G^{-1}(t_y)`.
         let mut t_y = vec![Ring71Coeff::ZERO; s.kappa_1];
-        let mut wg_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA * DEG71]; num_seats];
+        let mut wg_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA * DEG71]; num_seats];
         for i in 0..num_seats {
             let ym_ntt: Vec<Ring71Ntt> =
                 seat_y_rings[i][..active_msg_rings].iter().map(Ring71Coeff::to_ntt).collect();
@@ -3820,7 +3820,7 @@ pub fn prove_co_akita71_audited(
                     .add(&dot71(&params.abl_ntt[r], &ye_ntt));
                 t_y[r] = t_y[r].add(&tyi);
             }
-            for l in 0..CO_AKITA_TRACE_LAMBDA {
+            for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                 let wgi = dot71(&params.ag_ntt[l], &ye_ntt).add(&dot71(&h_duals[l], &ym_ntt));
                 for k in 0..DEG71 {
                     wg_shares[i][l * DEG71 + k] = Ext5::from_base(wgi.0[k]);
@@ -3836,19 +3836,19 @@ pub fn prove_co_akita71_audited(
 
         let wg_auth = bdoz.authenticate_shares(wg_shares);
         let wg_opened = bdoz.open_batch(OpenPhase::General, &wg_auth, rng, fault)?;
-        let w_g: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
+        let w_g: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|l| {
             Ring71Coeff(core::array::from_fn(|k| wg_opened[l * DEG71 + k].as_base().expect("Fp wg")))
         });
 
         let mut cand_tr = tr.clone();
-        cand_tr.absorb_bytes(b"coakita71/box-trial", &[box_trial]);
+        cand_tr.absorb_bytes(b"coouterlab71/box-trial", &[box_trial]);
         for r in &u_y {
-            cand_tr.absorb_bytes(b"coakita71/u_y", &r.to_wire_bytes());
+            cand_tr.absorb_bytes(b"coouterlab71/u_y", &r.to_wire_bytes());
         }
         for r in &w_g {
-            cand_tr.absorb_bytes(b"coakita71/w_g", &r.to_wire_bytes());
+            cand_tr.absorb_bytes(b"coouterlab71/w_g", &r.to_wire_bytes());
         }
-        let c_coeff = sample_chal71_for_tier(&mut cand_tr, b"coakita71/c-open", &[box_trial], s.tier);
+        let c_coeff = sample_chal71_for_tier(&mut cand_tr, b"coouterlab71/c-open", &[box_trial], s.tier);
         let cx_auth = mul_auth_rings_by_public_chal(&x_coeff_auth, &c_coeff);
         let z_auth = y_coeff_auth.add(&cx_auth);
 
@@ -3889,11 +3889,11 @@ pub fn prove_co_akita71_audited(
 
         let committed = commit_round0(tail_crs, plan, &mut cand_tr, w0);
         let (jl0, ws0) = prove_round0_jl(plan, &mut cand_tr, &committed, |_| Vec::new())?;
-        let alpha0 = sample_uniform71(&mut cand_tr, b"coakita71/alpha0").to_ntt();
+        let alpha0 = sample_uniform71(&mut cand_tr, b"coouterlab71/alpha0").to_ntt();
         let gammas0: [[Fp; 3]; JL_COPIES] =
-            core::array::from_fn(|t| sample_deg2_71(&mut cand_tr, b"coakita71/jl-gamma", &[t as u8]));
+            core::array::from_fn(|t| sample_deg2_71(&mut cand_tr, b"coouterlab71/jl-gamma", &[t as u8]));
         let c_ntt = c_coeff.to_ntt();
-        let (lane0, rhs0) = build_co_akita_outer_lane(
+        let (lane0, rhs0) = build_co_outerlab_outer_lane(
             params,
             rel,
             &u_x,
@@ -3911,7 +3911,7 @@ pub fn prove_co_akita71_audited(
         let outer_lab =
             prove_after_round0_jl(tail_crs, plan, &mut cand_tr, committed, jl0, lane0, rhs0, None)?;
 
-        return Ok(CoAkitaReceipt {
+        return Ok(CoOuterLabReceipt {
             tier: s.tier,
             relation: rel,
             num_vars: s.num_vars,
@@ -3930,7 +3930,7 @@ pub fn prove_co_akita71_audited(
         });
     }
 
-    Err(CoAkitaError::BoxTrialCap)
+    Err(CoOuterLabError::BoxTrialCap)
 }
 
 #[cfg(test)]
@@ -3938,14 +3938,14 @@ mod tests {
     use super::*;
     use crate::ring71::centered_fp;
 
-    fn eval_claim_for(witness: &[i64], seed: u64) -> CoAkitaLinearClaim {
+    fn eval_claim_for(witness: &[i64], seed: u64) -> CoOuterLabLinearClaim {
         let mut rng = XofRng::from_seed([seed as u8; 32]);
         let weights: Vec<Ext5> = (0..witness.len()).map(|_| Ext5([(); 5].map(|_| rng.fp()))).collect();
         let mut target = Ext5::ZERO;
         for (&w, &wt) in witness.iter().zip(&weights) {
             target += wt * Ext5::from_base(fp_from_signed(w));
         }
-        CoAkitaLinearClaim { weights, target }
+        CoOuterLabLinearClaim { weights, target }
     }
 
     #[test]
@@ -3960,7 +3960,7 @@ mod tests {
                 let limbs = sh.decompose_4_limbs().unwrap();
                 for k in 0..witness.len() {
                     let mut recomp = 0i64;
-                    for l in 0..CO_AKITA_LIMBS {
+                    for l in 0..CO_OUTERLAB_LIMBS {
                         assert!((limbs[l][k] as i64).abs() <= DECOMP_INF);
                         recomp += (limbs[l][k] as i64) * (1i64 << (11 * l));
                     }
@@ -3976,21 +3976,21 @@ mod tests {
             }
         }
         // Verify static worst-case `N = 2^16` 4-limb sum strictly below `(p61 - 1) / 2`.
-        let worst_n16 = (CO_AKITA_MAX_SEATS as u128) * (CO_AKITA_SHARE_MAX as u128);
+        let worst_n16 = (CO_OUTERLAB_MAX_SEATS as u128) * (CO_OUTERLAB_SHARE_MAX as u128);
         assert!(worst_n16 < ((P - 1) / 2) as u128);
     }
 
     #[test]
     fn collaborative_standard128_1of2_2of3_3of5_under_64kib_and_single_verifier() {
         let num_vars = 6; // 64 witness wires
-        let params = CoAkitaParams::setup_standard128(num_vars, 5, [0x71; 32]).unwrap();
+        let params = CoOuterLabParams::setup_standard128(num_vars, 5, [0x71; 32]).unwrap();
         // Verify `Standard128` shapes (`num_vars = 6, 8` -> `64..256` activations) stay `< 64 KiB`
         // even under `OuterLab`'s conservative worst-case estimator, and live-prove `nv = 8` below!
         for nv in [6, 8, 10] {
-            let sh = CoAkitaShape::standard128(nv, 5).unwrap();
-            let est = sh.estimate_receipt_bytes(CoAkitaRelation::BooleanActivation);
+            let sh = CoOuterLabShape::standard128(nv, 5).unwrap();
+            let est = sh.estimate_receipt_bytes(CoOuterLabRelation::BooleanActivation);
             std::eprintln!(
-                "coAkita71 Standard128 nv={nv} (2^{nv} wires): est={est} B, k0={} k1={} bl={} tail=({},{})x{}b out={}x{}b",
+                "coOuterLab71 Standard128 nv={nv} (2^{nv} wires): est={est} B, k0={} k1={} bl={} tail=({},{})x{}b out={}x{}b",
                 sh.kappa_0,
                 sh.kappa_1,
                 sh.blinder_rings,
@@ -4006,88 +4006,88 @@ mod tests {
         }
 
         // Live `nv = 8` (`256` secret-shared activations) `(2, 3)` `Standard128` receipt `< 64 KiB` check:
-        let params8 = CoAkitaParams::setup_standard128(8, 5, [0x72; 32]).unwrap();
+        let params8 = CoOuterLabParams::setup_standard128(8, 5, [0x72; 32]).unwrap();
         let wit8: Vec<i64> = (0..256).map(|i| ((i * 13 + 5) % 2) as i64).collect();
-        let stmt8 = CoAkitaStatement {
-            relation: CoAkitaRelation::BooleanActivation,
+        let stmt8 = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BooleanActivation,
             linear_claims: vec![eval_claim_for(&wit8, 19)],
         };
         let mut rng8 = XofRng::from_seed([0x28; 32]);
         let shares8 = share_witness_smudged40_with_rng(&wit8, 2, 3, &mut rng8).unwrap();
-        let (rec8, _) = prove_co_akita71_with_rng(&params8, &stmt8, &shares8, &mut rng8).unwrap();
+        let (rec8, _) = prove_co_outerlab71_with_rng(&params8, &stmt8, &shares8, &mut rng8).unwrap();
         std::eprintln!(
-            "coAkita71 (2, 3) Standard128 nv=8 live receipt: {} B ({:.2} KiB)",
+            "coOuterLab71 (2, 3) Standard128 nv=8 live receipt: {} B ({:.2} KiB)",
             rec8.wire_bytes(),
             rec8.wire_bytes() as f64 / 1024.0
         );
         assert!(rec8.wire_bytes() < 65_536, "nv=8 Standard128 receipt {} B >= 64 KiB", rec8.wire_bytes());
-        verify_co_akita71(&params8, &stmt8, &rec8).unwrap();
+        verify_co_outerlab71(&params8, &stmt8, &rec8).unwrap();
 
         let witness: Vec<i64> = (0..64).map(|i| ((i * 7 + 3) % 2) as i64).collect();
-        let stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::BooleanActivation,
+        let stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BooleanActivation,
             linear_claims: vec![eval_claim_for(&witness, 11), eval_claim_for(&witness, 29)],
         };
 
         for (idx, (t, n)) in [(1usize, 2usize), (2, 3), (3, 5)].into_iter().enumerate() {
             let mut rng = XofRng::from_seed([0x10 + idx as u8; 32]);
             let shares = share_witness_smudged40_with_rng(&witness, t, n, &mut rng).unwrap();
-            let (receipt, tel) = prove_co_akita71_with_rng(&params, &stmt, &shares, &mut rng).unwrap();
+            let (receipt, tel) = prove_co_outerlab71_with_rng(&params, &stmt, &shares, &mut rng).unwrap();
 
             assert_eq!(tel.pre_open_chk, Some(Ext5::ZERO));
             assert_eq!(tel.commitments_opened, n);
             assert_eq!(tel.sumcheck_rounds_opened, num_vars);
-            assert!(tel.box_trials_run >= 1 && tel.box_trials_run <= CO_AKITA_MAX_BOX_TRIALS as usize);
+            assert!(tel.box_trials_run >= 1 && tel.box_trials_run <= CO_OUTERLAB_MAX_BOX_TRIALS as usize);
 
             let bytes = receipt.to_bytes();
             assert_eq!(bytes.len(), receipt.wire_bytes());
             std::eprintln!(
-                "coAkita71 ({t}, {n}) Standard128 receipt: {} B ({:.2} KiB), box_trials={}",
+                "coOuterLab71 ({t}, {n}) Standard128 receipt: {} B ({:.2} KiB), box_trials={}",
                 bytes.len(),
                 bytes.len() as f64 / 1024.0,
                 tel.box_trials_run
             );
             assert!(bytes.len() < 65_536, "({t}, {n}) Standard128 receipt {} B >= 64 KiB", bytes.len());
 
-            let decoded = CoAkitaReceipt::from_bytes(&params.shape, &bytes).unwrap();
+            let decoded = CoOuterLabReceipt::from_bytes(&params.shape, &bytes).unwrap();
             assert_eq!(decoded, receipt);
-            verify_co_akita71(&params, &stmt, &decoded).unwrap();
+            verify_co_outerlab71(&params, &stmt, &decoded).unwrap();
 
             // `0`-of-`N` external soundness: mutating claims or any receipt field must reject.
             let mut wrong_stmt = stmt.clone();
             wrong_stmt.linear_claims[0].target += Ext5::ONE;
-            assert!(verify_co_akita71(&params, &wrong_stmt, &decoded).is_err());
+            assert!(verify_co_outerlab71(&params, &wrong_stmt, &decoded).is_err());
 
             let mut bad_tau = decoded.clone();
             bad_tau.tau[0] += Fp::ONE;
-            assert_eq!(verify_co_akita71(&params, &stmt, &bad_tau), Err(CoAkitaVerifyError::TraceMaskMismatch));
+            assert_eq!(verify_co_outerlab71(&params, &stmt, &bad_tau), Err(CoOuterLabVerifyError::TraceMaskMismatch));
 
             let mut bad_omega = decoded.clone();
             bad_omega.omega_hat[0] += Ext5::ONE;
-            assert!(verify_co_akita71(&params, &stmt, &bad_omega).is_err());
+            assert!(verify_co_outerlab71(&params, &stmt, &bad_omega).is_err());
 
             let mut bad_ux = decoded.clone();
             bad_ux.u_x[0] = bad_ux.u_x[0].add(&Ring71Coeff::one());
-            assert!(verify_co_akita71(&params, &stmt, &bad_ux).is_err());
+            assert!(verify_co_outerlab71(&params, &stmt, &bad_ux).is_err());
         }
     }
 
     #[test]
     fn ternary_activations_and_circuit_psi_hadamard_gated_payloads_verify() {
         // 1. `(2, 3)` `Standard128` over secret-shared ternary layer activations `{-1, 0, +1}` + OS CSPRNG path.
-        let params = CoAkitaParams::setup_standard128(6, 3, [0x55; 32]).unwrap();
+        let params = CoOuterLabParams::setup_standard128(6, 3, [0x55; 32]).unwrap();
         let trit_w: Vec<i64> = (0..64).map(|i| (i as i64 % 3) - 1).collect();
-        let trit_stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::TernaryActivation,
+        let trit_stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::TernaryActivation,
             linear_claims: vec![eval_claim_for(&trit_w, 77)],
         };
         let trit_shares = share_witness_smudged40(&trit_w, 2, 3).unwrap();
-        let trit_receipt = prove_co_akita71(&params, &trit_stmt, &trit_shares).unwrap();
+        let trit_receipt = prove_co_outerlab71(&params, &trit_stmt, &trit_shares).unwrap();
         assert!(trit_receipt.wire_bytes() < 65_536);
-        verify_co_akita71(&params, &trit_stmt, &trit_receipt).unwrap();
+        verify_co_outerlab71(&params, &trit_stmt, &trit_receipt).unwrap();
 
         // 2. `(3, 5)` `Standard128` over `CircuitPsi` gated payload outputs `y[u] = b[u] * p[u]`.
-        let params5 = CoAkitaParams::setup_standard128(6, 5, [0x66; 32]).unwrap();
+        let params5 = CoOuterLabParams::setup_standard128(6, 5, [0x66; 32]).unwrap();
         let mut psi_w = vec![0i64; 64];
         for u in 0..16 {
             let b = ((u * 5 + 1) % 2) as i64;
@@ -4097,23 +4097,23 @@ mod tests {
             psi_w[32 + u] = b * p;
             psi_w[48 + u] = (u as i64) * 3;
         }
-        let psi_stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::HadamardGatedPayload,
+        let psi_stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::HadamardGatedPayload,
             linear_claims: vec![eval_claim_for(&psi_w, 93)],
         };
         let mut rng = XofRng::from_seed([0x88; 32]);
         let psi_shares = share_witness_smudged40_with_rng(&psi_w, 3, 5, &mut rng).unwrap();
-        let (psi_receipt, _) = prove_co_akita71_with_rng(&params5, &psi_stmt, &psi_shares, &mut rng).unwrap();
+        let (psi_receipt, _) = prove_co_outerlab71_with_rng(&params5, &psi_stmt, &psi_shares, &mut rng).unwrap();
         assert!(psi_receipt.wire_bytes() < 65_536);
-        verify_co_akita71(&params5, &psi_stmt, &psi_receipt).unwrap();
+        verify_co_outerlab71(&params5, &psi_stmt, &psi_receipt).unwrap();
     }
 
     #[test]
     fn guardrail5_invalid_combined_witness_opens_zero_commitments_or_sumcheck_rounds() {
-        let params = CoAkitaParams::setup_standard128(6, 5, [0x91; 32]).unwrap();
+        let params = CoOuterLabParams::setup_standard128(6, 5, [0x91; 32]).unwrap();
         let valid_w: Vec<i64> = (0..64).map(|i| (i % 2) as i64).collect();
-        let stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::BooleanActivation,
+        let stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BooleanActivation,
             linear_claims: vec![eval_claim_for(&valid_w, 33)],
         };
 
@@ -4123,9 +4123,9 @@ mod tests {
             let mut rng = XofRng::from_seed([0xA0 + delta as u8; 32]);
             let mut shares = share_witness_smudged40_with_rng(&valid_w, 3, 5, &mut rng).unwrap();
             shares[2].values[0] += delta;
-            let mut tel = CoAkitaTelemetry::default();
-            let res = prove_co_akita71_audited(&params, &stmt, &shares, &mut rng, None, &mut tel);
-            assert_eq!(res, Err(CoAkitaError::InvalidWitness));
+            let mut tel = CoOuterLabTelemetry::default();
+            let res = prove_co_outerlab71_audited(&params, &stmt, &shares, &mut rng, None, &mut tel);
+            assert_eq!(res, Err(CoOuterLabError::InvalidWitness));
             assert_eq!(tel.commitments_opened, 0, "must open 0 commitments on invalid witness");
             assert_eq!(tel.sumcheck_rounds_opened, 0, "must open 0 sumcheck rounds on invalid witness");
             assert!(tel.pre_open_chk.is_some_and(|c| c != Ext5::ZERO));
@@ -4136,16 +4136,16 @@ mod tests {
         bad_psi[0] = 1;
         bad_psi[16] = 50;
         bad_psi[32] = 49; // should be 50
-        let psi_stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::HadamardGatedPayload,
+        let psi_stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::HadamardGatedPayload,
             linear_claims: Vec::new(),
         };
         let mut rng = XofRng::from_seed([0xB2; 32]);
         let psi_shares = share_witness_smudged40_with_rng(&bad_psi, 2, 3, &mut rng).unwrap();
-        let mut tel = CoAkitaTelemetry::default();
+        let mut tel = CoOuterLabTelemetry::default();
         assert_eq!(
-            prove_co_akita71_audited(&params, &psi_stmt, &psi_shares, &mut rng, None, &mut tel),
-            Err(CoAkitaError::InvalidWitness)
+            prove_co_outerlab71_audited(&params, &psi_stmt, &psi_shares, &mut rng, None, &mut tel),
+            Err(CoOuterLabError::InvalidWitness)
         );
         assert_eq!(tel.commitments_opened, 0);
         assert_eq!(tel.sumcheck_rounds_opened, 0);
@@ -4153,34 +4153,34 @@ mod tests {
 
     #[test]
     fn guardrail5_active_tampering_and_false_accusation_pinpoint_exact_culprit() {
-        let params = CoAkitaParams::setup_standard128(6, 5, [0xC3; 32]).unwrap();
+        let params = CoOuterLabParams::setup_standard128(6, 5, [0xC3; 32]).unwrap();
         let witness: Vec<i64> = (0..64).map(|i| ((i + 1) % 2) as i64).collect();
-        let stmt = CoAkitaStatement {
-            relation: CoAkitaRelation::BooleanActivation,
+        let stmt = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BooleanActivation,
             linear_claims: vec![eval_claim_for(&witness, 51)],
         };
 
         let cases = [
-            (CoAkitaFault::TamperCoinCommitReveal { seat: 2 }, 2usize, Some(0usize)),
-            (CoAkitaFault::TamperOpenCommitReveal { seat: 0 }, 0, Some(0)),
-            (CoAkitaFault::TamperPreOpenGateShare { seat: 3 }, 3, Some(0)),
-            (CoAkitaFault::TamperTier1CommitReveal { seat: 1 }, 1, Some(0)),
-            (CoAkitaFault::SubstituteTier1Polynomial { seat: 4 }, 4, Some(0)),
-            (CoAkitaFault::TamperSumcheckRoundShare { seat: 2, round: 3 }, 2, Some(3)),
-            (CoAkitaFault::TamperSumcheckRoundMac { seat: 0, round: 4 }, 0, Some(4)),
+            (CoOuterLabFault::TamperCoinCommitReveal { seat: 2 }, 2usize, Some(0usize)),
+            (CoOuterLabFault::TamperOpenCommitReveal { seat: 0 }, 0, Some(0)),
+            (CoOuterLabFault::TamperPreOpenGateShare { seat: 3 }, 3, Some(0)),
+            (CoOuterLabFault::TamperTier1CommitReveal { seat: 1 }, 1, Some(0)),
+            (CoOuterLabFault::SubstituteTier1Polynomial { seat: 4 }, 4, Some(0)),
+            (CoOuterLabFault::TamperSumcheckRoundShare { seat: 2, round: 3 }, 2, Some(3)),
+            (CoOuterLabFault::TamperSumcheckRoundMac { seat: 0, round: 4 }, 0, Some(4)),
             // Grief-repellence: corrupt seat 4 falsely accuses honest seat 1 in round 2 -> culprit MUST be 4!
-            (CoAkitaFault::FalseMacAccusation { accuser: 4, target: 1, round: 2 }, 4, Some(2)),
-            (CoAkitaFault::TamperBoxOpeningShare { seat: 2 }, 2, Some(6)),
+            (CoOuterLabFault::FalseMacAccusation { accuser: 4, target: 1, round: 2 }, 4, Some(2)),
+            (CoOuterLabFault::TamperBoxOpeningShare { seat: 2 }, 2, Some(6)),
         ];
 
         for (idx, (fault, expected_culprit, expected_rounds)) in cases.into_iter().enumerate() {
             let mut rng = XofRng::from_seed([0xD0 + idx as u8; 32]);
             let shares = share_witness_smudged40_with_rng(&witness, 3, 5, &mut rng).unwrap();
-            let mut tel = CoAkitaTelemetry::default();
-            let res = prove_co_akita71_audited(&params, &stmt, &shares, &mut rng, Some(fault), &mut tel);
+            let mut tel = CoOuterLabTelemetry::default();
+            let res = prove_co_outerlab71_audited(&params, &stmt, &shares, &mut rng, Some(fault), &mut tel);
             assert_eq!(
                 res,
-                Err(CoAkitaError::IdentifiableAbort { culprit: expected_culprit }),
+                Err(CoOuterLabError::IdentifiableAbort { culprit: expected_culprit }),
                 "fault {fault:?} did not blame expected culprit {expected_culprit}"
             );
             if let Some(exp_r) = expected_rounds {
@@ -4192,16 +4192,16 @@ mod tests {
         }
     }
 
-    /// Build a full `CoAkitaReceipt` as an `N`-of-`N` colluding committee that completely bypasses
+    /// Build a full `CoOuterLabReceipt` as an `N`-of-`N` colluding committee that completely bypasses
     /// `run_pre_open_witness_gate` and commits arbitrary chosen `Fp` values `forged_b[0..32*M]`
     /// into the range-bit rings (`0`-of-`N` public soundness refuter).
     fn colluding_committee_forge_bounded_receipt(
-        params: &CoAkitaParams,
-        stmt: &CoAkitaStatement,
+        params: &CoOuterLabParams,
+        stmt: &CoOuterLabStatement,
         witness: &[i64],
         forged_b: &[Fp],
         seed: u8,
-    ) -> CoAkitaReceipt {
+    ) -> CoOuterLabReceipt {
         let mut rng = XofRng::from_seed([seed; 32]);
         let s = &params.shape;
         let rel = stmt.relation;
@@ -4219,9 +4219,9 @@ mod tests {
             .collect();
 
         // Split `forged_b` across 2 colluding seats in `Fp`.
-        let mut b_fp_0 = vec![Fp::ZERO; CO_AKITA_RANGE_BITS * m];
-        let mut b_fp_1 = vec![Fp::ZERO; CO_AKITA_RANGE_BITS * m];
-        for idx in 0..(CO_AKITA_RANGE_BITS * m) {
+        let mut b_fp_0 = vec![Fp::ZERO; CO_OUTERLAB_RANGE_BITS * m];
+        let mut b_fp_1 = vec![Fp::ZERO; CO_OUTERLAB_RANGE_BITS * m];
+        for idx in 0..(CO_OUTERLAB_RANGE_BITS * m) {
             let r0 = rng.fp();
             b_fp_0[idx] = r0;
             b_fp_1[idx] = forged_b[idx] - r0;
@@ -4247,8 +4247,8 @@ mod tests {
         let mut seat_bl_rings = Vec::with_capacity(2);
         let mut t_x = vec![Ring71Coeff::ZERO; s.kappa_1];
         let mut x_coeff_shares = vec![vec![Ext5::ZERO; tot_coeffs]; 2];
-        let mut tau_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA]; 2];
-        let mut seat_gl = vec![[Ring71Coeff::ZERO; CO_AKITA_TRACE_LAMBDA]; 2];
+        let mut tau_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA]; 2];
+        let mut seat_gl = vec![[Ring71Coeff::ZERO; CO_OUTERLAB_TRACE_LAMBDA]; 2];
 
         for i in 0..2 {
             let msg_r = pack_seat_msg_rings(s, rel, &seat_limbs[i], &seat_aux_ext[i], Some(&seat_b[i]));
@@ -4267,7 +4267,7 @@ mod tests {
                     .add(&dot71(&params.abl_ntt[r], &bl_ntt));
                 t_x[r] = t_x[r].add(&txi);
             }
-            for l in 0..CO_AKITA_TRACE_LAMBDA {
+            for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                 let gl = dot71(&params.ag_ntt[l], &bl_ntt);
                 seat_gl[i][l] = gl;
                 tau_shares[i][l] = Ext5::from_base(gl.trace());
@@ -4285,15 +4285,15 @@ mod tests {
         let u_x: Vec<Ring71Coeff> = (0..s.kappa_0).map(|r| dot71(&params.b0_ntt[r], &g_tx_ntt)).collect();
         let tau_auth = bdoz.authenticate_shares(tau_shares);
         let tau_open = bdoz.open_batch(OpenPhase::TraceTau, &tau_auth, &mut rng, None).unwrap();
-        let tau: [Fp; CO_AKITA_TRACE_LAMBDA] =
+        let tau: [Fp; CO_OUTERLAB_TRACE_LAMBDA] =
             core::array::from_fn(|l| tau_open[l].as_base().unwrap());
 
-        let mut tr = Transcript::new(b"dsig-lattice-pcs/coakita71/v1");
+        let mut tr = Transcript::new(b"dsig-lattice-pcs/coouterlab71/v1");
         absorb_statement_header(&mut tr, params, stmt);
         for r in &u_x {
-            tr.absorb_bytes(b"coakita71/u_x", &r.to_wire_bytes());
+            tr.absorb_bytes(b"coouterlab71/u_x", &r.to_wire_bytes());
         }
-        tr.absorb_field(b"coakita71/tau", &tau);
+        tr.absorb_field(b"coouterlab71/tau", &tau);
 
         let sc_vars = rel.sumcheck_vars(s.num_vars);
         let sc_deg = rel.sumcheck_degree();
@@ -4313,18 +4313,18 @@ mod tests {
         let libra_mask_sum = bdoz
             .open_batch(OpenPhase::General, &aux_auth.dot_public(&sg_weights), &mut rng, None)
             .unwrap()[0];
-        tr.absorb_field(b"coakita71/libra-sum", &[libra_mask_sum]);
+        tr.absorb_field(b"coouterlab71/libra-sum", &[libra_mask_sum]);
         let rho_libra: Ext5 = tr.challenge();
 
         let max_abs = rel.max_abs_bound();
-        let inv32 = Ext5::from_base(Fp::new(CO_AKITA_RANGE_BITS as u64).inverse());
-        let tau_bool = &tau_gate[..s.num_vars + CO_AKITA_RANGE_LOG_BITS];
-        let tau_rec = &tau_gate[s.num_vars + CO_AKITA_RANGE_LOG_BITS..];
+        let inv32 = Ext5::from_base(Fp::new(CO_OUTERLAB_RANGE_BITS as u64).inverse());
+        let tau_bool = &tau_gate[..s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS];
+        let tau_rec = &tau_gate[s.num_vars + CO_OUTERLAB_RANGE_LOG_BITS..];
         let eq_rec = eq_table(tau_rec);
         let mut w_agg_cur: Vec<Ext5> = eq_rec.iter().map(|&e| inv32 * gamma_gates[1] * e).collect();
         let rw = range_subset_weights(max_abs);
-        let mut w_rec_cur = vec![Ext5::ZERO; CO_AKITA_RANGE_BITS * m];
-        for y in 0..CO_AKITA_RANGE_BITS {
+        let mut w_rec_cur = vec![Ext5::ZERO; CO_OUTERLAB_RANGE_BITS * m];
+        for y in 0..CO_OUTERLAB_RANGE_BITS {
             let wy = Ext5::from_u64(rw[y]);
             if wy != Ext5::ZERO {
                 let scale = Ext5::ZERO - (gamma_gates[1] * wy);
@@ -4351,7 +4351,7 @@ mod tests {
                 let half_w = w_tab.len / 2;
                 let wu = eval_auth_line_nodes(&w_tab, &eval_nodes);
                 let lu = eval_public_line_nodes(&w_agg_cur, &eval_nodes);
-                let prod_w = wu.scale_pw(&lu).scale_scalar(Ext5::from_u64(CO_AKITA_RANGE_BITS as u64));
+                let prod_w = wu.scale_pw(&lu).scale_scalar(Ext5::from_u64(CO_OUTERLAB_RANGE_BITS as u64));
                 let mut acc: Option<AuthBatch> = None;
                 for ni in 0..sc_deg {
                     let sw = prod_w.slice_range(ni * half_w, (ni + 1) * half_w).sum_all();
@@ -4439,7 +4439,7 @@ mod tests {
         let schnorr_cross_terms = bdoz
             .open_batch(OpenPhase::SchnorrCross, &t0.concat(&t1), &mut rng, None)
             .unwrap();
-        tr.absorb_field(b"coakita71/schnorr-cross", &schnorr_cross_terms);
+        tr.absorb_field(b"coouterlab71/schnorr-cross", &schnorr_cross_terms);
         let chi: Ext5 = tr.challenge();
 
         let oh0 = eta_auths[0].add(&omega_auths[0].scale_scalar(chi));
@@ -4462,17 +4462,17 @@ mod tests {
             .unwrap();
         let omega_hat = schnorr_opened[..2].to_vec();
         let gamma_hat = schnorr_opened[2];
-        tr.absorb_field(b"coakita71/omega-hat", &omega_hat);
-        tr.absorb_field(b"coakita71/gamma-hat", &[gamma_hat]);
+        tr.absorb_field(b"coouterlab71/omega-hat", &omega_hat);
+        tr.absorb_field(b"coouterlab71/gamma-hat", &[gamma_hat]);
 
         let (h_duals, t_targets) = build_trace_duals_and_targets(
             s, rel, &z_star, rho_libra, chi, &omega_hat, gamma_hat, &mut tr,
         );
         let inv70 = Fp::new(70).inverse();
-        let mut h_coeff_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA * DEG71]; 2];
+        let mut h_coeff_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA * DEG71]; 2];
         for i in 0..2 {
             let msg_ntt: Vec<Ring71Ntt> = seat_msg_rings[i].iter().map(Ring71Coeff::to_ntt).collect();
-            for l in 0..CO_AKITA_TRACE_LAMBDA {
+            for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                 let mut hi = seat_gl[i][l].add(&dot71(&h_duals[l], &msg_ntt));
                 if i == 0 {
                     hi = hi.sub(&Ring71Coeff::constant(t_targets[l] * inv70));
@@ -4484,11 +4484,11 @@ mod tests {
         }
         let h_auth_tmp = bdoz.authenticate_shares(h_coeff_shares);
         let h_opened = bdoz.open_batch(OpenPhase::TraceH, &h_auth_tmp, &mut rng, None).unwrap();
-        let h: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
+        let h: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|l| {
             Ring71Coeff(core::array::from_fn(|k| h_opened[l * DEG71 + k].as_base().unwrap()))
         });
         for r in &h {
-            tr.absorb_bytes(b"coakita71/h", &r.to_wire_bytes());
+            tr.absorb_bytes(b"coouterlab71/h", &r.to_wire_bytes());
         }
 
         let mh_narrow = s.mask_half_bl_for(rel);
@@ -4497,14 +4497,14 @@ mod tests {
         let plan = s.tail_plan_for(rel);
         let tail_crs = params.tail_crs_for(rel);
 
-        for box_trial in 0..CO_AKITA_MAX_BOX_TRIALS {
+        for box_trial in 0..CO_OUTERLAB_MAX_BOX_TRIALS {
             let mut seat_y_rings = vec![vec![Ring71Coeff::ZERO; tot_rings]; 2];
             let mut y_coeff_shares = vec![vec![Ext5::ZERO; tot_coeffs]; 2];
             for r_idx in 0..tot_rings {
                 let mh = if r_idx < s.msg_rings { s.mask_half } else { mh_narrow };
                 for k in 0..DEG71 {
                     let y_val = uniform_i64_half_open(&mut rng, mh);
-                    let s1 = uniform_i64_sym(&mut rng, CO_AKITA_SMUDGE_BOUND as u64);
+                    let s1 = uniform_i64_sym(&mut rng, CO_OUTERLAB_SMUDGE_BOUND as u64);
                     let f0 = fp_from_signed(y_val + s1);
                     let f1 = fp_from_signed(-s1);
                     seat_y_rings[0][r_idx].0[k] = f0;
@@ -4515,7 +4515,7 @@ mod tests {
             }
             let y_coeff_auth = bdoz.authenticate_shares(y_coeff_shares);
             let mut t_y = vec![Ring71Coeff::ZERO; s.kappa_1];
-            let mut wg_shares = vec![vec![Ext5::ZERO; CO_AKITA_TRACE_LAMBDA * DEG71]; 2];
+            let mut wg_shares = vec![vec![Ext5::ZERO; CO_OUTERLAB_TRACE_LAMBDA * DEG71]; 2];
             for i in 0..2 {
                 let ym_ntt: Vec<Ring71Ntt> =
                     seat_y_rings[i][..active_msg_rings].iter().map(Ring71Coeff::to_ntt).collect();
@@ -4527,7 +4527,7 @@ mod tests {
                             .add(&dot71(&params.abl_ntt[r], &ye_ntt)),
                     );
                 }
-                for l in 0..CO_AKITA_TRACE_LAMBDA {
+                for l in 0..CO_OUTERLAB_TRACE_LAMBDA {
                     let wgi = dot71(&params.ag_ntt[l], &ye_ntt).add(&dot71(&h_duals[l], &ym_ntt));
                     for k in 0..DEG71 {
                         wg_shares[i][l * DEG71 + k] = Ext5::from_base(wgi.0[k]);
@@ -4542,18 +4542,18 @@ mod tests {
             let u_y: Vec<Ring71Coeff> = (0..s.kappa_0_for(rel)).map(|r| dot71(&params.b0_ntt[r], &g_ty_ntt)).collect();
             let wg_auth_tmp = bdoz.authenticate_shares(wg_shares);
             let wg_opened = bdoz.open_batch(OpenPhase::General, &wg_auth_tmp, &mut rng, None).unwrap();
-            let w_g: [Ring71Coeff; CO_AKITA_TRACE_LAMBDA] = core::array::from_fn(|l| {
+            let w_g: [Ring71Coeff; CO_OUTERLAB_TRACE_LAMBDA] = core::array::from_fn(|l| {
                 Ring71Coeff(core::array::from_fn(|k| wg_opened[l * DEG71 + k].as_base().unwrap()))
             });
             let mut cand_tr = tr.clone();
-            cand_tr.absorb_bytes(b"coakita71/box-trial", &[box_trial]);
+            cand_tr.absorb_bytes(b"coouterlab71/box-trial", &[box_trial]);
             for r in &u_y {
-                cand_tr.absorb_bytes(b"coakita71/u_y", &r.to_wire_bytes());
+                cand_tr.absorb_bytes(b"coouterlab71/u_y", &r.to_wire_bytes());
             }
             for r in &w_g {
-                cand_tr.absorb_bytes(b"coakita71/w_g", &r.to_wire_bytes());
+                cand_tr.absorb_bytes(b"coouterlab71/w_g", &r.to_wire_bytes());
             }
-            let c_coeff = sample_chal71_for_tier(&mut cand_tr, b"coakita71/c-open", &[box_trial], s.tier);
+            let c_coeff = sample_chal71_for_tier(&mut cand_tr, b"coouterlab71/c-open", &[box_trial], s.tier);
             let z_auth = y_coeff_auth.add(&mul_auth_rings_by_public_chal(&x_coeff_auth, &c_coeff));
             let msg_coeffs = s.msg_rings_for(rel) * DEG71;
             if !mpc_pre_open_dual_box_check(
@@ -4591,17 +4591,17 @@ mod tests {
             w0.extend_from_slice(&g_ty);
             let committed = commit_round0(tail_crs, plan, &mut cand_tr, w0);
             let (jl0, ws0) = prove_round0_jl(plan, &mut cand_tr, &committed, |_| Vec::new()).unwrap();
-            let alpha0 = sample_uniform71(&mut cand_tr, b"coakita71/alpha0").to_ntt();
+            let alpha0 = sample_uniform71(&mut cand_tr, b"coouterlab71/alpha0").to_ntt();
             let gammas0: [[Fp; 3]; JL_COPIES] =
-                core::array::from_fn(|t| sample_deg2_71(&mut cand_tr, b"coakita71/jl-gamma", &[t as u8]));
+                core::array::from_fn(|t| sample_deg2_71(&mut cand_tr, b"coouterlab71/jl-gamma", &[t as u8]));
             let c_ntt = c_coeff.to_ntt();
-            let (lane0, rhs0) = build_co_akita_outer_lane(
+            let (lane0, rhs0) = build_co_outerlab_outer_lane(
                 params, rel, &u_x, &u_y, &h, &w_g, &h_duals, &t_targets, &c_ntt, &alpha0, &gammas0, &ws0,
                 &jl0.trace_elems,
             );
             let outer_lab =
                 prove_after_round0_jl(tail_crs, plan, &mut cand_tr, committed, jl0, lane0, rhs0, None).unwrap();
-            return CoAkitaReceipt {
+            return CoOuterLabReceipt {
                 tier: s.tier,
                 relation: rel,
                 num_vars: s.num_vars,
@@ -4624,48 +4624,48 @@ mod tests {
 
     #[test]
     fn bounded_linear_and_hadamard_enforce_aggregate_integer_bounds_e2e_and_0ofn() {
-        let params = CoAkitaParams::setup_standard128(6, 3, [0xE7; 32]).unwrap();
+        let params = CoOuterLabParams::setup_standard128(6, 3, [0xE7; 32]).unwrap();
 
         // 1. Valid `BoundedLinearActivation { max_abs: 1 }` with `linear_claims = []` verifies `< 64 KiB`.
         let valid_w1: Vec<i64> = (0..64).map(|i| (i as i64 % 3) - 1).collect();
-        let stmt_b1 = CoAkitaStatement {
-            relation: CoAkitaRelation::BoundedLinearActivation { max_abs: 1 },
+        let stmt_b1 = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BoundedLinearActivation { max_abs: 1 },
             linear_claims: Vec::new(),
         };
         let mut rng = XofRng::from_seed([0xE1; 32]);
         let shares_ok = share_witness_smudged40_with_rng(&valid_w1, 1, 2, &mut rng).unwrap();
-        let (rec_ok, _) = prove_co_akita71_with_rng(&params, &stmt_b1, &shares_ok, &mut rng).unwrap();
+        let (rec_ok, _) = prove_co_outerlab71_with_rng(&params, &stmt_b1, &shares_ok, &mut rng).unwrap();
         assert!(rec_ok.wire_bytes() < 65_536);
-        verify_co_akita71(&params, &stmt_b1, &rec_ok).unwrap();
+        verify_co_outerlab71(&params, &stmt_b1, &rec_ok).unwrap();
 
         // 2. Valid `BoundedLinearActivation { max_abs: 0 }` with `w = [0; 64]` and `max_abs = 2^28` both verify `< 64 KiB`.
-        let stmt_b0 = CoAkitaStatement {
-            relation: CoAkitaRelation::BoundedLinearActivation { max_abs: 0 },
+        let stmt_b0 = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BoundedLinearActivation { max_abs: 0 },
             linear_claims: Vec::new(),
         };
         let shares_z = share_witness_smudged40_with_rng(&vec![0i64; 64], 1, 2, &mut rng).unwrap();
-        let (rec_z, _) = prove_co_akita71_with_rng(&params, &stmt_b0, &shares_z, &mut rng).unwrap();
+        let (rec_z, _) = prove_co_outerlab71_with_rng(&params, &stmt_b0, &shares_z, &mut rng).unwrap();
         assert!(rec_z.wire_bytes() < 65_536);
-        verify_co_akita71(&params, &stmt_b0, &rec_z).unwrap();
+        verify_co_outerlab71(&params, &stmt_b0, &rec_z).unwrap();
 
         let wit28: Vec<i64> = (0..64).map(|i| ((i as i64) - 32) * 8_000_000).collect();
-        let stmt28 = CoAkitaStatement {
-            relation: CoAkitaRelation::BoundedLinearActivation { max_abs: 1u64 << 28 },
+        let stmt28 = CoOuterLabStatement {
+            relation: CoOuterLabRelation::BoundedLinearActivation { max_abs: 1u64 << 28 },
             linear_claims: vec![eval_claim_for(&wit28, 7)],
         };
         let shares28 = share_witness_smudged40_with_rng(&wit28, 2, 3, &mut rng).unwrap();
-        let (rec28, _) = prove_co_akita71_with_rng(&params, &stmt28, &shares28, &mut rng).unwrap();
+        let (rec28, _) = prove_co_outerlab71_with_rng(&params, &stmt28, &shares28, &mut rng).unwrap();
         assert!(rec28.wire_bytes() < 65_536);
-        verify_co_akita71(&params, &stmt28, &rec28).unwrap();
+        verify_co_outerlab71(&params, &stmt28, &rec28).unwrap();
 
         // 3. Negative aggregate-range counterexample: `num_vars = 6`, `(1, 2)`, `w[x] = 2` everywhere,
         //    `BoundedLinearActivation { max_abs: 1 }`, and `linear_claims = []` -> MUST REJECT with `0` commitments!
         let out_of_range_w2 = vec![2i64; 64];
         let shares_w2 = share_witness_smudged40_with_rng(&out_of_range_w2, 1, 2, &mut rng).unwrap();
-        let mut tel = CoAkitaTelemetry::default();
+        let mut tel = CoOuterLabTelemetry::default();
         assert_eq!(
-            prove_co_akita71_audited(&params, &stmt_b1, &shares_w2, &mut rng, None, &mut tel),
-            Err(CoAkitaError::InvalidWitness)
+            prove_co_outerlab71_audited(&params, &stmt_b1, &shares_w2, &mut rng, None, &mut tel),
+            Err(CoOuterLabError::InvalidWitness)
         );
         assert_eq!(tel.commitments_opened, 0);
         assert_eq!(tel.sumcheck_rounds_opened, 0);
@@ -4674,40 +4674,40 @@ mod tests {
         let mut w_nonzero = vec![0i64; 64];
         w_nonzero[0] = 1;
         let shares_nz = share_witness_smudged40_with_rng(&w_nonzero, 1, 2, &mut rng).unwrap();
-        let mut tel0 = CoAkitaTelemetry::default();
+        let mut tel0 = CoOuterLabTelemetry::default();
         assert_eq!(
-            prove_co_akita71_audited(&params, &stmt_b0, &shares_nz, &mut rng, None, &mut tel0),
-            Err(CoAkitaError::InvalidWitness)
+            prove_co_outerlab71_audited(&params, &stmt_b0, &shares_nz, &mut rng, None, &mut tel0),
+            Err(CoOuterLabError::InvalidWitness)
         );
         assert_eq!(tel0.commitments_opened, 0);
 
         // 4. `HadamardGatedPayload` aggregate payload overflow (`w_flag = 0, w_gated = 0`, valid 4-limb per-seat
-        //    shares summing to `CO_AKITA_MAX_WITNESS_ABS + 5`, `linear_claims = []`) -> MUST REJECT!
+        //    shares summing to `CO_OUTERLAB_MAX_WITNESS_ABS + 5`, `linear_claims = []`) -> MUST REJECT!
         let mut base_had = vec![0i64; 64];
-        base_had[16] = CO_AKITA_MAX_WITNESS_ABS as i64;
+        base_had[16] = CO_OUTERLAB_MAX_WITNESS_ABS as i64;
         let mut shares_had = share_witness_smudged40_with_rng(&base_had, 1, 2, &mut rng).unwrap();
-        shares_had[0].values[16] += 5; // individual share still << CO_AKITA_SHARE_MAX, aggregate > 2^30!
-        let stmt_had = CoAkitaStatement {
-            relation: CoAkitaRelation::HadamardGatedPayload,
+        shares_had[0].values[16] += 5; // individual share still << CO_OUTERLAB_SHARE_MAX, aggregate > 2^30!
+        let stmt_had = CoOuterLabStatement {
+            relation: CoOuterLabRelation::HadamardGatedPayload,
             linear_claims: Vec::new(),
         };
-        let mut tel_had = CoAkitaTelemetry::default();
+        let mut tel_had = CoOuterLabTelemetry::default();
         assert_eq!(
-            prove_co_akita71_audited(&params, &stmt_had, &shares_had, &mut rng, None, &mut tel_had),
-            Err(CoAkitaError::InvalidWitness)
+            prove_co_outerlab71_audited(&params, &stmt_had, &shares_had, &mut rng, None, &mut tel_had),
+            Err(CoOuterLabError::InvalidWitness)
         );
         assert_eq!(tel_had.commitments_opened, 0);
 
         // 5. `0`-of-`N` public soundness when ALL provers collude and bypass Phase-0 precheck:
-        //    (a) Sanity check: colluding helper on valid `w = [1; 64]` (`B_0 = 1, B_1 = 1`) passes `verify_co_akita71`.
-        let mut b_valid = vec![Fp::ZERO; CO_AKITA_RANGE_BITS * 64];
+        //    (a) Sanity check: colluding helper on valid `w = [1; 64]` (`B_0 = 1, B_1 = 1`) passes `verify_co_outerlab71`.
+        let mut b_valid = vec![Fp::ZERO; CO_OUTERLAB_RANGE_BITS * 64];
         for x in 0..64 {
             b_valid[x] = Fp::ONE;
             b_valid[64 + x] = Fp::ONE;
         }
         let rec_collude_valid =
             colluding_committee_forge_bounded_receipt(&params, &stmt_b1, &vec![1i64; 64], &b_valid, 0xF1);
-        verify_co_akita71(&params, &stmt_b1, &rec_collude_valid).unwrap();
+        verify_co_outerlab71(&params, &stmt_b1, &rec_collude_valid).unwrap();
 
         //    (b) Forgery attempt A on `w = [2; 64]`: boolean `B` (`B_0 = 1, B_1 = 1`, violates reconstruction `1 != 2`).
         //        Because compressed sumcheck reconstructs `p(1) = claim - p(0)`, any false sumcheck claim propagates
@@ -4715,13 +4715,13 @@ mod tests {
         let rec_forge_bool =
             colluding_committee_forge_bounded_receipt(&params, &stmt_b1, &out_of_range_w2, &b_valid, 0xF2);
         assert_eq!(
-            verify_co_akita71(&params, &stmt_b1, &rec_forge_bool),
-            Err(CoAkitaVerifyError::SchnorrFinalGateMismatch)
+            verify_co_outerlab71(&params, &stmt_b1, &rec_forge_bool),
+            Err(CoOuterLabVerifyError::SchnorrFinalGateMismatch)
         );
 
         //    (c) Forgery attempt B on `w = [2; 64]`: non-boolean `B_0 = 2, B_1 = 1` (`1*2 + 1*1 - 1 == 2`, satisfies
-        //        reconstruction, violates bit booleanity `2 * (2 - 1) != 0`) -> rejected by `verify_co_akita71`!
-        let mut b_nonbool = vec![Fp::ZERO; CO_AKITA_RANGE_BITS * 64];
+        //        reconstruction, violates bit booleanity `2 * (2 - 1) != 0`) -> rejected by `verify_co_outerlab71`!
+        let mut b_nonbool = vec![Fp::ZERO; CO_OUTERLAB_RANGE_BITS * 64];
         for x in 0..64 {
             b_nonbool[x] = Fp::TWO;
             b_nonbool[64 + x] = Fp::ONE;
@@ -4729,8 +4729,8 @@ mod tests {
         let rec_forge_nonbool =
             colluding_committee_forge_bounded_receipt(&params, &stmt_b1, &out_of_range_w2, &b_nonbool, 0xF3);
         assert_eq!(
-            verify_co_akita71(&params, &stmt_b1, &rec_forge_nonbool),
-            Err(CoAkitaVerifyError::SchnorrFinalGateMismatch)
+            verify_co_outerlab71(&params, &stmt_b1, &rec_forge_nonbool),
+            Err(CoOuterLabVerifyError::SchnorrFinalGateMismatch)
         );
     }
 }

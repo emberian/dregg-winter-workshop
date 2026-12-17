@@ -14,7 +14,7 @@ use dsig_lattice_pcs::ajtai_int8::{
     Int8Ajtai71, Int16Ajtai71, Kernel, commit_slices_tiled_int8, commit_slices_tiled_int16,
 };
 use dsig_lattice_pcs::commit::{commit_fp_int16, commit_fp};
-use dsig_lattice_pcs::params::{AkitaParams, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS};
+use dsig_lattice_pcs::params::{OuterLab71Params, GENERAL_LIMBS, LEAF_SCALARS_PER_RING, LIMB_BITS};
 use dsig_lattice_pcs::prover::prove_open;
 use dsig_lattice_pcs::ring71::{DEG71, Ring71Coeff, Ring71Ntt, decompose_balanced71_into, dot71};
 
@@ -41,7 +41,7 @@ fn kernels() -> Vec<Kernel> {
         .collect()
 }
 
-fn leaf_limbs(params: &AkitaParams, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>> {
+fn leaf_limbs(params: &OuterLab71Params, evals: &[Fp]) -> Vec<Vec<Ring71Coeff>> {
     let (m_rows, n_col) = (params.shape.m_rows, params.shape.n_col);
     par::map_range(m_rows, 1, |row| {
         let mut limbs = vec![Ring71Coeff::ZERO; GENERAL_LIMBS * n_col];
@@ -67,7 +67,7 @@ fn leaf_ntt(mat: &[Vec<Ring71Ntt>], limbs: &[Vec<Ring71Coeff>]) -> Vec<Vec<Ring7
 }
 
 fn bench_scale(log_n: usize) {
-    let params = AkitaParams::setup(log_n, [0x42; 32]).unwrap();
+    let params = OuterLab71Params::setup(log_n, [0x42; 32]).unwrap();
     let n = params.shape.num_scalars();
     let mut rng = XofRng::from_seed([7; 32]);
     let evals: Vec<Fp> = (0..n).map(|_| rng.fp()).collect();

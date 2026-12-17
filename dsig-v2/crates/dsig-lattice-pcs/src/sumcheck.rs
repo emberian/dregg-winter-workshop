@@ -723,7 +723,7 @@ pub fn verify_opening_sumcheck<T: WordChannel>(
     match msgs {
         OpeningSumcheckMsgs::Deg2(rounds) => {
             for msg in rounds {
-                tr.absorb_field(b"akita/sc_round2", msg);
+                tr.absorb_field(b"outerlab/sc_round2", msg);
                 let r = tr.challenge::<Ext5>();
                 claim = reduce_round(claim, msg, 2, r).expect("degree-2 round message");
                 chals_msb.push(r);
@@ -731,7 +731,7 @@ pub fn verify_opening_sumcheck<T: WordChannel>(
         }
         OpeningSumcheckMsgs::Deg4(rounds) => {
             for msg in rounds {
-                tr.absorb_field(b"akita/sc_round4", msg);
+                tr.absorb_field(b"outerlab/sc_round4", msg);
                 let r = tr.challenge::<Ext5>();
                 claim = reduce_round(claim, msg, 4, r).expect("degree-4 round message");
                 chals_msb.push(r);
@@ -886,7 +886,7 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
         let [p0, p2] = proj_trk.round_evals();
 
         let msg = [q0 + terms.c_eval * e0 + p0, q2 + terms.c_eval * e2 + p2];
-        tr.absorb_field(b"akita/sc_round2", &msg);
+        tr.absorb_field(b"outerlab/sc_round2", &msg);
         msgs.push(msg);
         let r = tr.challenge::<Ext5>();
         chals_msb.push(r);
@@ -1004,7 +1004,7 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
         }
 
         let msg = [e0, e2];
-        tr.absorb_field(b"akita/sc_round2", &msg);
+        tr.absorb_field(b"outerlab/sc_round2", &msg);
         msgs.push(msg);
         let r = tr.challenge::<Ext5>();
         chals_msb.push(r);
@@ -1372,7 +1372,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
                 + terms.c_eval * eval_pts[pi]
                 + terms.c_zero * tau_scale * tau_nodes[t] * z_acc[pi];
         }
-        tr.absorb_field(b"akita/sc_round4", &msg);
+        tr.absorb_field(b"outerlab/sc_round4", &msg);
         msgs.push(msg);
         let r = tr.challenge::<Ext5>();
         chals_msb.push(r);
@@ -1507,7 +1507,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
             + terms.c_eval * e3_pts[pi]
             + terms.c_zero * tau_scale * tau_nodes3[pts[pi]] * z3_acc[pi]
     });
-    tr.absorb_field(b"akita/sc_round4", &msg3);
+    tr.absorb_field(b"outerlab/sc_round4", &msg3);
     msgs.push(msg3);
     let r3 = tr.challenge::<Ext5>();
     chals_msb.push(r3);
@@ -1741,7 +1741,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
                 + terms.c_eval * e_acc[pi]
                 + terms.c_zero * tau_scale * tau_nodes[pts[pi]] * z_acc[pi]
         });
-        tr.absorb_field(b"akita/sc_round4", &msg);
+        tr.absorb_field(b"outerlab/sc_round4", &msg);
         msgs.push(msg);
         let r = tr.challenge::<Ext5>();
         chals_msb.push(r);
@@ -1891,7 +1891,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
             e2 += p2;
         }
         let msg = [e0, e2];
-        tr.absorb_field(b"akita/sc_round2", &msg);
+        tr.absorb_field(b"outerlab/sc_round2", &msg);
         msgs2.push(msg);
         tr.challenge::<Ext5>()
     } else {
@@ -1916,7 +1916,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
             },
             |a, b| core::array::from_fn(|i| a[i] + b[i]),
         );
-        tr.absorb_field(b"akita/sc_round4", &evals);
+        tr.absorb_field(b"outerlab/sc_round4", &evals);
         msgs4.push(evals);
         tr.challenge::<Ext5>()
     };
@@ -1970,7 +1970,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
                 }
             }
             let msg = [e0, e2];
-            tr.absorb_field(b"akita/sc_round2", &msg);
+            tr.absorb_field(b"outerlab/sc_round2", &msg);
             msgs2.push(msg);
             tr.challenge::<Ext5>()
         } else {
@@ -1995,7 +1995,7 @@ fn prove_opening_sumcheck_fp_fallback<T: WordChannel>(
                 },
                 |a, b| core::array::from_fn(|i| a[i] + b[i]),
             );
-            tr.absorb_field(b"akita/sc_round4", &evals);
+            tr.absorb_field(b"outerlab/sc_round4", &evals);
             msgs4.push(evals);
             tr.challenge::<Ext5>()
         };

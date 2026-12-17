@@ -2,7 +2,7 @@
 use dsig_field::{rng::SplitMix64, transcript::Transcript};
 use dsig_lattice_pcs::{
     commit::commit_bits_packed,
-    params::{AkitaParams, ColumnKind},
+    params::{OuterLab71Params, ColumnKind},
     prover::prove_open,
     ring71::{Ring71Ntt, SecurityTier},
     verifier::{verify_open, verify_open_deferred},
@@ -19,7 +19,7 @@ fn main() {
         (SecurityTier::Everyday80, 20),
         (SecurityTier::Standard128, 20),
     ] {
-        let p = AkitaParams::setup_norm1_for_tier(nv, tier, [42; 32]).unwrap();
+        let p = OuterLab71Params::setup_norm1_for_tier(nv, tier, [42; 32]).unwrap();
         let mut rng = SplitMix64::new(500 + nv as u64);
         let point: Vec<_> = (0..nv).map(|_| rng.ext5()).collect();
         let fresh = || Transcript::new(b"bench-setup-deferral");
