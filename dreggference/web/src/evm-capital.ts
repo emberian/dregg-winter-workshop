@@ -1,5 +1,6 @@
 import { collections, limit, phases, sum, type Call, type Run } from "./settlement-runs";
 import { mountRecovery } from "./evm-recovery";
+import { badge, claims, deeper, type Source } from "./bench";
 import { journey, paymentRun, restoreSepolia, stepId } from "./image-sepolia";
 
 const num = (n: number) => n.toLocaleString("en-US");
@@ -39,7 +40,34 @@ export function estimateEth(gas: number, gwei: string) {
   return (raw.slice(0, -18) + "." + raw.slice(-18)).replace(/\.?0+$/, "") + " ETH";
 }
 
+// One status badge per instrument, and what the page establishes at its foot.
+function bench(view: HTMLElement) {
+  const desk = view.querySelector<HTMLElement>(".evm-desk")!;
+  desk.classList.add("bn");
+  const marks: [string, Source][] = [
+    [".evm-public h1", "recorded"], [".evm-title h2", "recorded"], [".evm-fees .evm-head h2", "browser"],
+    [".evm-recovery .evm-head h2", "browser"],
+  ];
+  for (const [selector, kind] of marks) desk.querySelector(selector)?.append(badge(kind));
+  desk.append(
+    claims(
+      ["No theorem is shown on this page. The Sepolia verifier contract accepted each archived proof; its receipts record that."],
+      ["The archived Sepolia calls: each calldata digest and its statement and proof slices, against the pinned manifest.",
+        "Invoice membership: the Merkle path rebuilt from the public reads to the recorded root.",
+        "Fee estimates: the recorded gas times the price you enter."],
+      ["Archived RPC responses, for the Sepolia calls' inclusion and finality.",
+        "The cost runs were measured on a local Anvil node (Osaka rules, chain 31337) with synthetic funds, not on Sepolia.",
+        "A membership match holds at the recorded root only; finality, ownership and unspent status need separate evidence."]),
+    deeper([
+      ["#image/sepolia", "Walkthrough", "The Sepolia payment, call by call"],
+      ["#lab/vault", "Vault tool", "Check a note against the vault"],
+      ["#protocol/payments/salted-16", "16-wallet payment", "A recorded run"],
+      ["#protocol/recover", "Recovery cases", "When a payment stops halfway"],
+    ]));
+}
+
 export function mountEthereum(view: HTMLElement) {
+  bench(view);
   const el = <T extends HTMLElement = HTMLElement>(id: string) => view.querySelector<T>("#evm-" + id)!;
   const price = el<HTMLInputElement>("price");
   const rail = el("gas-rail");

@@ -49,7 +49,10 @@
 .evm-desk .evm-button:hover { border-color: var(--blue); color: var(--blue); }
 .evm-layout { display: grid; grid-template-columns: minmax(0, 2.05fr) minmax(300px, 1fr); gap: 18px; }
 .evm-layout > *, .evm-desk > * { min-width: 0; }
-.evm-panel { border-radius: 8px; border: 1px solid var(--rule); background: var(--enamel, var(--panel)); overflow: hidden; box-shadow: 0 1px 2px #12203418; }
+.evm-panel { border-radius: 10px; border: 1px solid var(--control-border); background: var(--enamel, var(--panel)); overflow: hidden; box-shadow: var(--rim); }
+.evm-desk :is(h1,h2) .bn-badge { margin-left: 10px; vertical-align: 3px; }
+.evm-desk .bn-claims { margin-top: 0; }
+.evm-desk .bn-deeper { margin-top: -4px; }
 .evm-panel .evm-layout { gap: 0; }
 .evm-head { min-height: 56px; border-bottom: 1px solid var(--rule); padding: 11px var(--pad); }
 .evm-content { padding: 16px var(--pad); min-width: 0; }
@@ -93,7 +96,7 @@
 .evm-call-row .evm-bar > span { width: 52px; }
 .evm-desk .evm-columns { background: var(--soft); color: var(--muted); font: 500 12px var(--sans); padding-block: 9px; }
 .evm-columns > :first-child, .evm-call-row > :nth-child(2), .evm-call-row > :first-child { text-align: left; }
-#evm-tradeoff, #evm-running, #evm-scope-note, .evm-boundary { padding: 12px var(--pad); }
+#evm-tradeoff, #evm-running, #evm-scope-note { padding: 12px var(--pad); }
 #evm-tradeoff { color: light-dark(#394550, #c6ced8); }
 .evm-head > span { font-size: 12px; }
 .evm-desk label { font-size: 13px; font-weight: 550; }
@@ -144,7 +147,7 @@
 #evm-changes :nth-child(-n + 4), #evm-changes :nth-child(4n + 1) { font-family: var(--sans); color: var(--muted); }
 #evm-persistent { padding: 16px var(--pad); border-top: 1px solid var(--rule); }
 #evm-retained { margin: 6px 0; color: var(--ink); }
-#evm-scope-note, .evm-boundary { border-top: 1px solid var(--rule); font-size: 12px; background: light-dark(#fafbfb, var(--soft)); }
+#evm-scope-note { border-top: 1px solid var(--rule); font-size: 12px; background: light-dark(#fafbfb, var(--soft)); }
 #evm-snapshot, #evm-reset { color: var(--blue); font-size: 13px; text-decoration: none; }
 #evm-snapshot:hover, #evm-reset:hover { text-decoration: underline; }
 #evm-invoice { margin-top: 6px; font-size: 13px; }
@@ -206,13 +209,13 @@
   .evm-desk .evm-button { padding-inline: 10px; }
 }
 
-.evm-public {padding-bottom:24px;border-bottom:1px solid var(--control-border)}
-.evm-public p {line-height:1.5;color:var(--muted);margin-top:6px}
-.evm-public nav, .evm-related {display:flex;flex-wrap:wrap;gap:10px 18px}
-.evm-related {padding:12px var(--pad);font-size:13px}
+.evm-public {padding-bottom:22px;border-bottom:1px solid var(--control-border)}
+.evm-public .bn-head {margin-bottom:14px}
+.evm-public .bn-head p {font-size:14px;line-height:1.5;margin-top:0}
+.evm-public nav:not(#evm-public-calls) {display:flex;flex-wrap:wrap;gap:4px}
 .evm-title h2 {font-size:21px}
 #evm-public-calls {
-  margin-top:14px; display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:0;
+  margin-top:0; display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:0;
   border-radius:7px; overflow:hidden; border:1px solid #061e36; box-shadow:var(--rim, none);
   background:linear-gradient(#264f73, #173b5c 48%, #143657 51%, #0e2a46); color:#fff6da;
 }
