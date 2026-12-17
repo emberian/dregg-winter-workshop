@@ -64,6 +64,7 @@ members = [
 
     # dreggference (edition 2021)
     "dreggference/crates/dreggference-wire",
+    "dreggference/crates/dreggference-p3",
     "dreggference/crates/dreggference-sdk",
     "dreggference/crates/dreggference-node",
 
