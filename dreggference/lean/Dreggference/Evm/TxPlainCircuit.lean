@@ -694,33 +694,116 @@ theorem not_empty_of {acc acc' : Account} (h : ¬ acc.isEmpty) (hn : acc'.nonce 
   have : acc'.balance.toNat = 0 := by rw [h3]; rfl
   rw [← toU256_toNat acc.balance, show acc.balance.toNat = 0 by omega]; rfl
 
-/-- **A plain value transfer between two state roots, as Jaune runs it.** Let a witness satisfy
-`plainTxCircuit S` with public words `pubIo`. For every block on a fork without state gas, every
-Jaune `State` held by a trie `T` whose root is the published root before, and every EIP-1559
-transaction to an address `t` with no call data and no access list whose fields, sender, block
-base fee and coinbase are the published words and whose signature recovers to the published
-sender: either two distinct byte strings have one Keccak-256 digest, or `Transaction.run`
-succeeds, uses the published gas (21,000), writes a receipt with status 1 and no logs, and every
-trie holding the state after it has the published root after.
+/-- **Admission of a legacy call, from checks on words.** As `TxEnvelope.admit_eip1559`, for a
+legacy transaction to `t` at `gasPrice`: admitted with effective price `gasPrice` when its
+signature's chain id check passes (`hcid`, the signature circuit's check of `v`), its gas limit
+fits and covers the intrinsic gas and the floor, its nonce is the sender's and not `2^64 − 1`,
+the base fee is at most the gas price, `gasLimit × gasPrice` is below `2^256` and with the value
+at most the sender's balance, and the sender has no code. -/
+theorem admit_legacy {block : BlockContext} {state : State} {bout : BlockOutput}
+    {tx : Jaune.Transaction} {index : Nat} {gasPrice : Nat} {t : Address} {s : Address}
+    (hsg : block.rules.stateGas = none)
+    (htype : tx.type = .legacy gasPrice (some t))
+    (hcid : checkTransactionChainId block tx = .ok ())
+    (hrec : recoverSender block.chainId tx = .ok s)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hig : (Transaction.intrinsicGas block.rules tx 0).1 ≤ tx.gasLimit)
+    (hfl : (Transaction.intrinsicGas block.rules tx 0).2 ≤ tx.gasLimit)
+    (hcap : ∀ m, block.rules.tx.maxGas = some m → tx.gasLimit ≤ m)
+    (hnmax : tx.nonce ≠ UInt64.max)
+    (hbase : block.baseFeePerGas ≤ gasPrice)
+    (hover : tx.gasLimit * gasPrice ≤ U256.max.toNat)
+    (hnonce : (state.get s).nonce = tx.nonce)
+    (hbal : tx.gasLimit * gasPrice + tx.value ≤ (state.get s).balance.toNat)
+    (hcode : (state.get s).code.size = 0) :
+    Transaction.admit block state bout tx index =
+      .ok ⟨{bout with
+              transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx},
+            s, gasPrice, [], 0,
+            (Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2⟩ := by
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hval : validateTransaction block.rules tx 0 =
+      .ok ((Transaction.intrinsicGas block.rules tx 0).1, (Transaction.intrinsicGas block.rules tx 0).2) := by
+    unfold validateTransaction
+    simp only [hsg]
+    generalize Transaction.intrinsicGas block.rules tx 0 = q at hig hfl ⊢
+    obtain ⟨ig, fl⟩ := q
+    dsimp only at hig hfl ⊢
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+    have hinit : checkInitcodeLimit block.rules tx.type.to? tx.data.length = .ok () := by
+      unfold checkInitcodeLimit checkInitcodeSize
+      split
+      · rw [hto]; rfl
+      · rfl
+    split
+    · rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax), hinit]; rfl
+    · rename_i m hm
+      have hgc : checkTransactionGasCap block.rules.tx tx.gasLimit = .ok () := by
+        unfold checkTransactionGasCap checkTransactionGasLimit
+        rw [hm]
+        dsimp only
+        rw [ite_eq_right_of_eq_false _ _ (eq_false (by have := hcap m hm; omega))]
+      rw [hinit]
+      simp only [bind, Except.bind, hgc]
+      rw [ite_eq_right_of_eq_false _ _ (eq_false hnmax)]
+  have hlim : checkTransactionGasLimits block
+      {bout with transactionsTrie := bout.transactionsTrie.insert (Rlp.Item.bytes index.toBytes).toBytes tx}
+      tx = .ok 0 := by
+    unfold checkTransactionGasLimits
+    simp only [hsg, getTotalBlobGas, htype]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  have hfee : checkTransactionGasFee block tx = .ok (gasPrice, tx.gasLimit * gasPrice) := by
+    unfold checkTransactionGasFee checkTransactionLegacyGasFee
+    rw [htype]
+    dsimp only
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by omega)), ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+  have hblob : checkTransactionBlobData block tx (tx.gasLimit * gasPrice) = .ok (tx.gasLimit * gasPrice, []) := by
+    unfold checkTransactionBlobData
+    rw [htype]
+  have hrecv : checkTransactionReceiver tx = .ok () := by
+    unfold checkTransactionReceiver Transaction.isEip4844
+    rw [htype]; rfl
+  have hauth : checkTransactionAuthorizationList tx = .ok () := by
+    unfold checkTransactionAuthorizationList
+    rw [htype]
+  have hsender : checkTransactionSenderAccountFor block.rules (state.get s) tx (tx.gasLimit * gasPrice) = .ok () := by
+    unfold checkTransactionSenderAccountFor checkTransactionSenderAccount
+    have hempty : (state.get s).code.isEmpty = true := by
+      simp [ByteArray.isEmpty, hcode]
+    rw [ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by rw [hnonce]; exact UInt64.lt_irrefl _)),
+      ite_eq_right_of_eq_false _ _ (eq_false (by omega))]
+    unfold checkTransactionSenderCode checkTransactionSenderCodeFor
+    simp only [hempty, bind, Except.bind, true_or, not_true_eq_false, ite_false, ite_true]
+    split
+    · unfold checkTransactionSenderCode
+      simp only [hempty, true_or, not_true_eq_false, ite_false]
+    · rfl
+  unfold Transaction.admit
+  simp only [bind, Except.bind, pure, Except.pure, recoverValidationSender, hsg, Except.mapError, hval]
+  unfold checkTransaction
+  simp only [bind, Except.bind, Except.mapError, hlim, hcid, hrec, hfee, hblob, hrecv, hauth, hsender]
 
-Who discharges the hypotheses: `hS` is `decide` on the shape; `hsat` is the proof's
-verification; `hrec` is the signature (the `sidecar` lane's secp256k1 circuit over the
-transaction's signing hash); `hblock` is the block statement's running gas count; `htype`,
-`hdata` and the word equations are the block statement's decoding of the transaction it commits
-to, and of its header (base fee, coinbase, chain id); `hT` and `hroot` are the chain's state at
-the root before. -/
-theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+#assert_std_axioms admit_legacy
+
+/-- The common part of `plain_root` and `plain_root_legacy`: as they state, for any
+transaction type whose admission (`hadmit`, given the sender's nonce, balance and empty code)
+gives the published sender and the effective price `effPrice`. -/
+theorem plain_core (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (plainTxCircuit S).Sat pubIo w)
     {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
-    {snd t : Address} {prio maxFee : Nat}
+    {snd t : Address}
     (hfork : block.fork ≠ .amsterdam)
-    (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
-    (hdata : tx.data = [])
-    (hrec : recoverSender block.chainId tx = .ok snd)
-    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hto : tx.type.to? = some t) (hdata : tx.data = []) (hal : tx.accessList = [])
+    (hauth : tx.authorizationList = []) (hblob : TxEnvelope.blobFee block tx = 0)
+    (hadmit : (state.get snd).nonce = tx.nonce →
+      tx.gasLimit * Sym.pubNat pubIo 6 + tx.value ≤ (state.get snd).balance.toNat →
+      (state.get snd).code.size = 0 →
+      ∃ a, Transaction.admit block state bout tx index = .ok a ∧ a.sender = snd ∧
+        a.effectiveGasPrice = effPrice pubIo)
     (hs : Sym.pubNat pubIo 2 = snd.toNat) (ht : Sym.pubNat pubIo 3 = t.toNat)
     (hcb : Sym.pubNat pubIo 4 = block.coinbase.toNat) (hval : Sym.pubNat pubIo 5 = tx.value)
-    (hF : Sym.pubNat pubIo 6 = maxFee) (hP : Sym.pubNat pubIo 7 = prio)
     (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
     (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
     (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
@@ -813,34 +896,18 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
   obtain ⟨hcn, hcbl, hcs, hcc⟩ := acctHeld_fields snc sbc lsc lcc hcH
   -- admission
   have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
-  have hto : tx.type.to? = some t := by rw [htype]; rfl
-  have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
-  have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
-  have hbare := TxPlain.intrinsicGas_bare hsg hto hdata hal hauth
-  have hbase21 : block.rules.gas.txBase = 21000 := TxPlain.txBase block.fork hfork
   have hnmax : tx.nonce ≠ UInt64.max := fun h => ok.nonce (by rw [hN, h]; rfl)
-  have hadm := TxEnvelope.admit_eip1559 (index := index) hsg htype rfl hrec hblock
-    (by rw [hbare, hbase21]; have := ok.gasGe; omega)
-    (by rw [hbare, hbase21]; have := ok.gasGe; split <;> omega)
-    (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
-    hnmax (by rw [← hP, ← hF]; exact ok.prio) (by rw [← hB, ← hF]; exact ok.base)
-    (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
-    (UInt64.toNat_inj.mp (by rw [hsn, hN]))
-    (by rw [hsb, ← hG, ← hF, ← hval]; exact ok.cover)
-    (code_empty hsc' hcol)
+  obtain ⟨a, hadm, haS, haP⟩ := hadmit (UInt64.toNat_inj.mp (by rw [hsn, hN]))
+    (by rw [hsb, ← hG, ← hval]; exact ok.cover) (code_empty hsc' hcol)
   have hgas := TxPlain.plain_gasUsed (index := index) hfork hto hdata hal hauth hadm
   have hpre : ¬ block.rules.isPrecompile t := fun h => by
     have := pre_small block.fork t h; have := ok.rcpBig; omega
   obtain ⟨r, out', hrun, hgu, hn', hb', hcode', hstor', htb', htn', htc'', hcb', hcn', hcc', hoth, hstorage,
-      hrec', _, _, _⟩ := TxPlain.plain_transfer hsg hto hauth hpre hadm hcodeT hts hsc htc
-  simp only at hgas hgu hn' hb' hcb' hrec'
+      hrec', _, _, _⟩ := TxPlain.plain_transfer hsg hto hauth hpre hadm hcodeT (haS ▸ hts) (haS ▸ hsc) htc
   rw [hgas] at hgu hb' hcb' hrec'
-  have hblob : TxEnvelope.blobFee block tx = 0 := by
-    unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype]
-  have heff : min prio (maxFee - block.baseFeePerGas) + block.baseFeePerGas = effPrice pubIo := by
-    rw [effPrice, hP, hF, hB]
-  rw [heff, hblob] at hb'
-  rw [heff] at hcb'
+  rw [haS] at hn' hb' hcode' hstor' hoth
+  rw [haP, hblob] at hb'
+  rw [haP] at hcb'
   refine ⟨r, out', hrun, by rw [hgu, ok.used], by rw [hrec', ok.used], fun U hU => ?_⟩
   -- the state after is held by the trie after the three steps
   have hsnE : ¬ (r.state.get snd).isEmpty := fun h => TxEnvelope.nonce_succ_ne_zero hnmax (hn' ▸ h.2.1)
@@ -892,6 +959,111 @@ theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)
       exact hT.2.2.2 k hk hnot
   rw [← holds_unique h3 hU, r3]
 
+#assert_std_axioms plain_core
+
+/-- **A plain value transfer between two state roots, as Jaune runs it.** Let a witness satisfy
+`plainTxCircuit S` with public words `pubIo`. For every block on a fork without state gas, every
+Jaune `State` held by a trie `T` whose root is the published root before, and every EIP-1559
+transaction to an address `t` with no call data and no access list whose fields, sender, block
+base fee and coinbase are the published words and whose signature recovers to the published
+sender: either two distinct byte strings have one Keccak-256 digest, or `Transaction.run`
+succeeds, uses the published gas (21,000), writes a receipt with status 1 and no logs, and every
+trie holding the state after it has the published root after.
+
+Who discharges the hypotheses: `hS` is `decide` on the shape; `hsat` is the proof's
+verification; `hrec` is the signature (the `sidecar` lane's secp256k1 circuit over the
+transaction's signing hash); `hblock` is the block statement's running gas count; `htype`,
+`hdata` and the word equations are the block statement's decoding of the transaction it commits
+to, and of its header (base fee, coinbase, chain id); `hT` and `hroot` are the chain's state at
+the root before. -/
+theorem plain_root (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (plainTxCircuit S).Sat pubIo w)
+    {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
+    {snd t : Address} {prio maxFee : Nat}
+    (hfork : block.fork ≠ .amsterdam)
+    (htype : tx.type = .eip1559 block.chainId prio maxFee (some t) [])
+    (hdata : tx.data = [])
+    (hrec : recoverSender block.chainId tx = .ok snd)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hs : Sym.pubNat pubIo 2 = snd.toNat) (ht : Sym.pubNat pubIo 3 = t.toNat)
+    (hcb : Sym.pubNat pubIo 4 = block.coinbase.toNat) (hval : Sym.pubNat pubIo 5 = tx.value)
+    (hF : Sym.pubNat pubIo 6 = maxFee) (hP : Sym.pubNat pubIo 7 = prio)
+    (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
+    (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
+    (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
+      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
+      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+  obtain ⟨z, ok⟩ := plain_proved S hS hsat
+  have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
+  have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
+  have hbare := TxPlain.intrinsicGas_bare hsg hto hdata hal hauth
+  have hbase21 : block.rules.gas.txBase = 21000 := TxPlain.txBase block.fork hfork
+  have hnmax : tx.nonce ≠ UInt64.max := fun h => ok.nonce (by rw [hN, h]; rfl)
+  refine plain_core S hS hsat hfork hto hdata hal hauth
+    (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype]) (fun hn hb hc => ?_)
+    hs ht hcb hval hB hN hG T hT hroot
+  refine ⟨_, TxEnvelope.admit_eip1559 (index := index) hsg htype rfl hrec hblock
+    (by rw [hbare, hbase21]; have := ok.gasGe; omega)
+    (by rw [hbare, hbase21]; have := ok.gasGe; split <;> omega)
+    (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
+    hnmax (by rw [← hP, ← hF]; exact ok.prio) (by rw [← hB, ← hF]; exact ok.base)
+    (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
+    hn (by rw [← hF]; exact hb) hc, rfl, by rw [effPrice, hP, hF, hB]⟩
+
 #assert_std_axioms plain_root
+
+/-- **A plain legacy transfer between two state roots, as Jaune runs it.** As `plain_root`, for a
+legacy transaction at `gasPrice` (published as both the fee cap and the priority fee, words 6
+and 7): the run succeeds with 21,000 gas and every trie holding its result has the published
+root after, or Keccak-256 has a collision. Who discharges `hcid`: the signature circuit, which
+reads the chain id from `v`; the rest as for `plain_root`. -/
+theorem plain_root_legacy (S : PlainShape) (hS : S.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (plainTxCircuit S).Sat pubIo w)
+    {block : BlockContext} {state : State} {bout : BlockOutput} {tx : Jaune.Transaction} {index : Nat}
+    {snd t : Address} {gasPrice : Nat}
+    (hfork : block.fork ≠ .amsterdam)
+    (htype : tx.type = .legacy gasPrice (some t))
+    (hcid : checkTransactionChainId block tx = .ok ())
+    (hdata : tx.data = [])
+    (hrec : recoverSender block.chainId tx = .ok snd)
+    (hblock : tx.gasLimit ≤ block.gasLimit - bout.blockGasUsed)
+    (hs : Sym.pubNat pubIo 2 = snd.toNat) (ht : Sym.pubNat pubIo 3 = t.toNat)
+    (hcb : Sym.pubNat pubIo 4 = block.coinbase.toNat) (hval : Sym.pubNat pubIo 5 = tx.value)
+    (hF : Sym.pubNat pubIo 6 = gasPrice) (hP : Sym.pubNat pubIo 7 = gasPrice)
+    (hB : Sym.pubNat pubIo 8 = block.baseFeePerGas) (hN : Sym.pubNat pubIo 9 = tx.nonce.toNat)
+    (hG : Sym.pubNat pubIo 10 = tx.gasLimit)
+    (T : Node) (hT : Holds T state) (hroot : rootOf T = pubBytes pubIo 0) :
+    Collision ∨ ∃ r out', Transaction.run block state bout tx index = .ok (r, out') ∧
+      r.gasSettlement.gasUsed = Sym.pubNat pubIo 11 ∧
+      r.receipt = makeReceipt tx none (bout.cumulativeGasUsed + Sym.pubNat pubIo 11) [] ∧
+      ∀ U, Holds U r.state → rootOf U = pubBytes pubIo 1 := by
+  obtain ⟨z, ok⟩ := plain_proved S hS hsat
+  have hsg : block.rules.stateGas = none := TxEnvelope.stateGas_none block.fork hfork
+  have hto : tx.type.to? = some t := by rw [htype]; rfl
+  have hal : tx.accessList = [] := by unfold Transaction.accessList; rw [htype]; rfl
+  have hauth : tx.authorizationList = [] := by unfold Transaction.authorizationList; rw [htype]
+  have hbare := TxPlain.intrinsicGas_bare hsg hto hdata hal hauth
+  have hbase21 : block.rules.gas.txBase = 21000 := TxPlain.txBase block.fork hfork
+  have hnmax : tx.nonce ≠ UInt64.max := fun h => ok.nonce (by rw [hN, h]; rfl)
+  have hbg : block.baseFeePerGas ≤ gasPrice := by rw [← hB, ← hF]; exact ok.base
+  refine plain_core S hS hsat hfork hto hdata hal hauth
+    (by unfold TxEnvelope.blobFee; simp [Transaction.isEip4844, htype]) (fun hn hb hc => ?_)
+    hs ht hcb hval hB hN hG T hT hroot
+  refine ⟨_, admit_legacy (index := index) hsg htype hcid hrec hblock
+    (by rw [hbare, hbase21]; have := ok.gasGe; omega)
+    (by rw [hbare, hbase21]; have := ok.gasGe; split <;> omega)
+    (fun m hm => by have := maxGas_ge block.fork hfork m hm; have := ok.gasLe; omega)
+    hnmax hbg
+    (by rw [show U256.max.toNat = 2 ^ 256 - 1 by decide, ← hG, ← hF]; have := ok.over; omega)
+    hn (by rw [← hF]; exact hb) hc, rfl, ?_⟩
+  show gasPrice = effPrice pubIo
+  rw [effPrice, hP, hF, hB]; omega
+
+#assert_std_axioms plain_root_legacy
+
 
 end Dreggference.Evm.TxPlainCircuit

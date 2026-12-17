@@ -13,12 +13,13 @@
 //! recording, replayed the block with Jaune, checked that each transfer's three updates give the
 //! trie after Jaune's run of it, and that the trie after the block has header N's state root.
 //!
-//! `TxPlainCircuit.plain_root` states what an accepted proof means: for every Jaune state held
-//! by a trie with the root before and every EIP-1559 transaction with the published words whose
-//! signature recovers to the published sender, `Transaction.run` succeeds with 21,000 gas and
+//! `TxPlainCircuit.plain_root` (EIP-1559) and `plain_root_legacy` state what an accepted proof
+//! means: for every Jaune state held by a trie with the root before and every transaction with
+//! the published words whose signature recovers to the published sender, `Transaction.run` succeeds with 21,000 gas and
 //! every trie holding the state after it has the root after, or Keccak-256 has a collision.
 //!
-//! The test proves and verifies each transfer and prints proof bytes, witness, prove and verify
+//! plain_40 pays an account that did not exist (its leaf is inserted under a branch); plain_46 is
+//! a legacy transaction. The test proves and verifies each transfer and prints proof bytes, witness, prove and verify
 //! time.
 
 use std::time::Instant;
@@ -105,7 +106,7 @@ fn prove_one(p: &Plain) -> (usize, f64, f64) {
 
 #[test]
 fn mainnet_plain_transfers_prove_and_verify() {
-    let all = [plain!("plain_24"), plain!("plain_34"), plain!("plain_35"), plain!("plain_40")];
+    let all = [plain!("plain_24"), plain!("plain_34"), plain!("plain_35"), plain!("plain_40"), plain!("plain_46")];
     let (mut bytes, mut prove, mut verify) = (0usize, 0f64, 0f64);
     for p in &all {
         let (b, pt, vt) = prove_one(p);
