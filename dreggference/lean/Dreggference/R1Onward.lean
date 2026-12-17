@@ -105,9 +105,9 @@ theorem onward64_hop {n : Note} {p : InvoiceHop} {balance amount cap : UInt64}
 #assert_std_axioms route_balance onward64_hop
 #assert_std_axioms D12Room.room64_iff D12Room.consume_ticket D12Room.cash_or_private
 #assert_std_axioms D12Room.split64_iff D12Room.split64_sum D12Room.onward64_iff D12Room.onward64_eq
-#assert_std_axioms D12Room.credit64_eq D12Room.debit64_eq D12Room.creditCode_eq_zero
+#assert_std_axioms D12Room.step64_eq D12Room.creditCode_eq_zero
   D12Room.debitCode_eq_zero
 #assert_std_axioms D12Ledger.step_ok D12Ledger.burns_distinct D12Ledger.burned_once
   D12Ledger.collected_once D12Ledger.step_backed D12Ledger.run_backed D12Ledger.solvent
-  D12Ledger.step_vault D12Ledger.release_once
+  D12Ledger.step_vault D12Ledger.release_once D12Ledger.step_exact D12Ledger.conserved
 end Dreggference.R1Circulation

@@ -36,64 +36,88 @@ const ASSETS: usize = 1024;
 /// payment. A retained ticket holds exactly this much of a checkpoint.
 pub const SPEND_SHAPE: [usize; 3] = [SPEND_LEAVES, SPEND_MARKERS, SPEND_FRAMES];
 
-// Compiled from the same Lean file by build.rs. room64_iff, split64_iff
-// and onward64_iff there relate each export to its statement over natural
-// numbers. Four unboxed words in and one out: every bit pattern is valid
-// and no pointer crosses the boundary.
+// Compiled from the same Lean file by build.rs. step64_eq, room64_iff,
+// split64_iff and onward64_iff there relate each export to its statement
+// over natural numbers. Unboxed words in and one out: every bit pattern is
+// valid and no pointer crosses the boundary.
 unsafe extern "C" {
     safe fn dww_d12_room(leaves: u64, markers: u64, memos: u64, tickets: u64) -> u8;
     safe fn dww_d12_split(balance: u64, amount: u64) -> u64;
     safe fn dww_d12_onward(balance: u64, amount: u64, cap: u64) -> u64;
-    safe fn dww_d12_credit(leaves: u64, cap: u64, n: u64, bal: u64, amount: u64) -> u8;
     #[allow(clippy::too_many_arguments)]
-    safe fn dww_d12_debit(
+    safe fn dww_d12_step(
+        kind: u8,
         scope: u8,
         root: u8,
         nonzero: u8,
         distinct: u8,
         unspent: u8,
         cms: u8,
+        same: u8,
+        positive: u8,
+        held: u8,
         leaves: u64,
         cap: u64,
         n: u64,
         bal: u64,
-        amount: u64,
+        lo: u64,
+        hi: u64,
     ) -> u8;
 }
 
-/// D12Room.credit64: may `n` new leaves credit `amount` to an asset whose
-/// vault holds `bal`, in a tree of `leaves` out of `cap` positions? Zero
-/// admits; otherwise the first refused check, as listed in D12Room.lean.
-pub(super) fn credit_code(leaves: u32, cap: u64, n: usize, bal: u64, amount: u64) -> u8 {
-    dww_d12_credit(leaves.into(), cap, n as u64, bal, amount)
+/// The kind of an append, as D12Room.Facts numbers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Credit = 0,
+    Spend = 1,
+    Collect = 2,
 }
 
-/// The facts about a statement that need the pool's sets.
+/// D12Room.Facts: what the host computes about one append before admitting
+/// it. The facts that need the pool's sets and the appended notes are
+/// computed here; everything else is decided by the compiled Lean.
+/// `same` and `positive` concern a credit's notes (every note of the
+/// credited asset, every amount positive) and `held` the ticket a spend
+/// releases. `amount` is the debit, or the credited total.
 pub(super) struct Facts {
+    pub kind: Kind,
     pub scope: bool,
     pub root: bool,
     pub nonzero: bool,
     pub distinct: bool,
     pub unspent: bool,
     pub cms: bool,
+    pub same: bool,
+    pub positive: bool,
+    pub held: bool,
+    pub leaves: u32,
+    pub cap: u64,
+    pub n: usize,
+    pub bal: u64,
+    pub amount: u128,
 }
 
-/// D12Room.debit64: may a statement with these facts burn its nullifiers,
-/// append `n` leaves and pay `amount` out of `bal`? Zero admits.
-pub(super) fn debit_code(f: Facts, leaves: u32, cap: u64, n: usize, bal: u64, amount: u64) -> u8 {
+/// D12Room.step64, the admission of D12Ledger.step: zero admits, otherwise
+/// the first refused check, as listed in D12Room.lean.
+pub(super) fn admit(f: &Facts) -> u8 {
     let b = u8::from;
-    dww_d12_debit(
+    dww_d12_step(
+        f.kind as u8,
         b(f.scope),
         b(f.root),
         b(f.nonzero),
         b(f.distinct),
         b(f.unspent),
         b(f.cms),
-        leaves.into(),
-        cap,
-        n as u64,
-        bal,
-        amount,
+        b(f.same),
+        b(f.positive),
+        b(f.held),
+        f.leaves.into(),
+        f.cap,
+        f.n as u64,
+        f.bal,
+        f.amount as u64,
+        (f.amount >> 64) as u64,
     )
 }
 
@@ -864,8 +888,8 @@ mod tests {
     /// and afterwards the leaves, spent nullifiers, frames, PayWord records,
     /// tickets and both vaults agree. As in `LocalMarket`, an append counts
     /// once `export_ledger` accepts the result, and a refused append leaves
-    /// the ledger unchanged. A ticket is released before the spend is
-    /// admitted, as `circulation_candidate` does.
+    /// the ledger unchanged. Ticket installation, as `commit_retained` does
+    /// it, and frame publication are made by the test.
     #[test]
     fn d12_ledger_replays_lean_vectors() {
         use super::super::{DreggFiRouterError as E, Pool5Error as P};
@@ -883,7 +907,9 @@ mod tests {
         };
         let code = |e: &E| match e {
             E::InvalidConfig(_) => 1,
+            E::TamperDetected(m) if m.contains("ticket") => 13,
             E::TamperDetected(_) => 2,
+            E::RelayerRejected(_) => 14,
             E::Pool5(P::UnknownRoot) => 3,
             E::Pool5(P::ZeroNullifier) => 4,
             E::Pool5(P::DuplicateNullifier) => 5,
@@ -902,7 +928,7 @@ mod tests {
             let mut t = op.split_whitespace();
             let kind = t.next().unwrap();
             let mut num = || -> u64 { t.next().unwrap().parse().unwrap() };
-            let mut notes = |num: &mut dyn FnMut() -> u64| {
+            let notes = |num: &mut dyn FnMut() -> u64| {
                 (0..num()).map(|_| [num(), num(), num(), num()]).collect::<Vec<_>>()
             };
             let scope = p.pool_scope();
@@ -922,7 +948,7 @@ mod tests {
                         .iter()
                         .enumerate()
                         .map(|(i, &[_, a, amount, _])| {
-                            DrgPool5Note::standard(word(a), amount, owner.owner_root, [i as u8 + 1; 24])
+                            DrgPool5Note::standard(word(a), amount, owner.owner_root, [(i % 255) as u8 + 1; 24])
                         })
                         .collect();
                     match built.as_slice() {
@@ -948,11 +974,9 @@ mod tests {
                         pub_out: debit,
                         binding: [0; 32],
                     };
-                    let held = match release.parse::<u64>() {
-                        Err(_) => Ok(()),
-                        Ok(c) => p.retained_exits.remove(&word(c)).map(|_| ()).ok_or(13),
-                    };
-                    held.and_then(|()| p.apply_spend_transition(&stmt).map_err(|e| code(&e)))
+                    let release = release.parse::<u64>().ok().map(word);
+                    p.apply_spend_releasing(&stmt, release)
+                        .map_err(|e| code(&e))
                         .map(|_| {
                             let pair = frame_pair(&p);
                             for frame in pair.into_iter().take(frames as usize) {
@@ -966,12 +990,12 @@ mod tests {
                     let outs = notes(&mut num);
                     let keep = num() == 1;
                     match outs.as_slice() {
-                        [_] | [_, _] => {
+                        [] | [_] | [_, _] => {
                             let stmt = Pool5PayWordSettlePublic {
                                 pool_root: if known_root { p.current_root() } else { [9; 32] },
                                 pool_scope: if known_scope { scope } else { [7; 32] },
                                 nf: word(channel),
-                                payee_proceeds_cm: word(outs[0][0]),
+                                payee_proceeds_cm: outs.first().map_or([0; 32], |o| word(o[0])),
                                 payer_refund_cm: outs.get(1).map_or([0; 32], |o| word(o[0])),
                                 expiry_slot: 500,
                                 settle_mode: 0,
@@ -995,7 +1019,7 @@ mod tests {
                                     }
                                 })
                         }
-                        // settle_payword's statement has room for two outputs.
+                        // A PayWord statement has room for two outputs.
                         _ => Err(14),
                     }
                 }

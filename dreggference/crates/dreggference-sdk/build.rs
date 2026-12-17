@@ -2,22 +2,18 @@
 //! from dreggference/lean/Dreggference/D12Room.lean and print its size
 //! limits. The unboxed exports need no Lean runtime. There is no Rust copy
 //! of any of these rules, so a host without the pinned toolchain cannot
-//! build. Also check Dreggference/D12Ledger.lean, the ledger whose appends
-//! those decisions admit, and print the transitions of D12LedgerVectors.lean
-//! for the test `d12_ledger_replays_lean_vectors`.
+//! build. Everything Lean here is a target of the dreggference Lake
+//! project: the C of `Dreggference.D12Room`, the printer `d12-room-rust`,
+//! and `d12-ledger-vectors`, which elaborates Dreggference/D12Ledger.lean
+//! and prints the transitions the test `d12_ledger_replays_lean_vectors`
+//! replays.
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
 
-const EXPORTS: [&str; 5] = [
-    "dww_d12_room",
-    "dww_d12_split",
-    "dww_d12_onward",
-    "dww_d12_credit",
-    "dww_d12_debit",
-];
+const EXPORTS: [&str; 4] = ["dww_d12_room", "dww_d12_split", "dww_d12_onward", "dww_d12_step"];
 
 fn run(command: &mut Command) -> Vec<u8> {
     let output = command
@@ -35,11 +31,14 @@ fn run(command: &mut Command) -> Vec<u8> {
 fn main() {
     let lean = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let module = "Dreggference/D12Room.lean";
-    let printer = "D12RoomRust.lean";
-    let ledger = "Dreggference/D12Ledger.lean";
-    let vectors = "D12LedgerVectors.lean";
-    for input in [module, printer, ledger, vectors, "lean-toolchain"] {
+    for input in [
+        "Dreggference/D12Room.lean",
+        "D12RoomRust.lean",
+        "Dreggference/D12Ledger.lean",
+        "D12LedgerVectors.lean",
+        "lakefile.toml",
+        "lean-toolchain",
+    ] {
         println!("cargo:rerun-if-changed={}", lean.join(input).display());
     }
     println!("cargo:rerun-if-changed=build.rs");
@@ -49,40 +48,21 @@ fn main() {
             .unwrap()
             .trim()
     );
-    // Both files are a few hundred lines over the prelude. Bound them anyway.
-    let limits = ["-M", "4096", "-j1"];
-    fs::create_dir_all(out.join("Dreggference")).unwrap();
-    run(Command::new("lean")
-        .current_dir(&lean)
-        .arg(&version)
-        .args(limits)
-        .arg("-o")
-        .arg(out.join("Dreggference/D12Room.olean"))
-        .arg("-c")
-        .arg(out.join("D12Room.c"))
-        .arg(module));
-    let bounds = run(Command::new("lean")
-        .current_dir(&lean)
-        .env("LEAN_PATH", &out)
-        .arg(&version)
-        .args(limits)
-        .args(["--run", printer]));
+    // The C of D12Room and both printers are targets of the dreggference
+    // Lake project. Building them elaborates D12Ledger, whose theorems the
+    // vectors import, and nothing outside Init.
+    run(Command::new("lake").current_dir(&lean).args([
+        "build",
+        "Dreggference.D12Room:c",
+        "d12-room-rust",
+        "d12-ledger-vectors",
+    ]));
+    let build = lean.join(".lake/build");
+    let bounds = run(&mut Command::new(build.join("bin/d12-room-rust")));
     fs::write(out.join("d12_room.rs"), bounds).unwrap();
-    run(Command::new("lean")
-        .current_dir(&lean)
-        .env("LEAN_PATH", &out)
-        .arg(&version)
-        .args(limits)
-        .arg("-o")
-        .arg(out.join("Dreggference/D12Ledger.olean"))
-        .arg(ledger));
-    let transitions = run(Command::new("lean")
-        .current_dir(&lean)
-        .env("LEAN_PATH", &out)
-        .arg(&version)
-        .args(limits)
-        .args(["--run", vectors]));
+    let transitions = run(&mut Command::new(build.join("bin/d12-ledger-vectors")));
     fs::write(out.join("d12_vectors.txt"), transitions).unwrap();
+    fs::copy(build.join("ir/Dreggference/D12Room.c"), out.join("D12Room.c")).unwrap();
 
     // Compile the whole output and let the C compiler compare the ABI the
     // Rust declares with Lean's own declarations.
@@ -93,9 +73,8 @@ fn main() {
             "extern uint8_t dww_d12_room(uint64_t,uint64_t,uint64_t,uint64_t);\n",
             "extern uint64_t dww_d12_split(uint64_t,uint64_t);\n",
             "extern uint64_t dww_d12_onward(uint64_t,uint64_t,uint64_t);\n",
-            "extern uint8_t dww_d12_credit(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n",
-            "extern uint8_t dww_d12_debit(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,",
-            "uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n"
+            "extern uint8_t dww_d12_step(uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,uint8_t,",
+            "uint8_t,uint8_t,uint8_t,uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);\n"
         ),
     )
     .unwrap();

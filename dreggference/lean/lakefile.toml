@@ -82,3 +82,15 @@ root = "RowServiceVectors"
 [[lean_exe]]
 name = "emit-p3-graphs"
 root = "Dreggference.Evm.P3GraphsMain"
+
+# The ledger's size limits as Rust constants, and the transitions of
+# Dreggference.D12Ledger.step that the test d12_ledger_replays_lean_vectors
+# replays. dreggference-sdk/build.rs builds and runs both, with the C of
+# Dreggference.D12Room (`lake build Dreggference.D12Room:c`).
+[[lean_exe]]
+name = "d12-room-rust"
+root = "D12RoomRust"
+
+[[lean_exe]]
+name = "d12-ledger-vectors"
+root = "D12LedgerVectors"

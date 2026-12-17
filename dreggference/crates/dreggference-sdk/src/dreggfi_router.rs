@@ -329,8 +329,8 @@ pub struct ChainShieldedPool {
     published_memos: Vec<Vec<u8>>,
 }
 
-/// The refusal an admission code of D12Room.credit64 or D12Room.debit64
-/// names; zero admits. The codes and their order are listed in D12Room.lean.
+/// The refusal an admission code of D12Room.step64 names; zero admits.
+/// The codes and their order are listed in D12Room.lean.
 fn admitted(code: u8) -> Result<(), DreggFiRouterError> {
     use DreggFiRouterError as E;
     Err(match code {
@@ -345,6 +345,9 @@ fn admitted(code: u8) -> Result<(), DreggFiRouterError> {
         8 => Pool5Error::InsufficientVaultFunds.into(),
         9 => Pool5Error::ZeroLeaf.into(),
         10 => Pool5Error::Overflow.into(),
+        11 => Pool5Error::AssetMismatch.into(),
+        13 => E::TamperDetected("released exit ticket is not held".into()),
+        14 => E::RelayerRejected("a PayWord collection has one or two outputs".into()),
         _ => E::InvalidConfig("unknown ledger admission code"),
     })
 }
@@ -494,20 +497,20 @@ impl ChainShieldedPool {
     }
 
     /// Atomically deposit public funds into this chain's shielded vault and insert the `135 B` note.
-    /// D12Room.credit64 admits the amount, the tree capacity and the vault balance before any
+    /// D12Room.step64 admits the amount, the tree capacity and the vault balance before any
     /// mutation, so `Err` leaves the pool byte-for-byte unchanged.
     pub fn deposit_note(
         &mut self,
         note: DrgPool5Note,
     ) -> Result<(u32, [u8; 32]), DreggFiRouterError> {
         let bal = self.vault_balance(&note.asset_id);
-        admitted(ledger::credit_code(self.tree.len(), self.capacity(), 1, bal, note.amount))?;
         let cm = note.commitment();
-        let (leaf_idx, new_root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
+        let positive = note.amount > 0;
+        let facts = self.credit_facts(1, bal, true, positive, note.amount.into(), cm != [0; 32]);
+        admitted(ledger::admit(&facts))?;
         self.vault_balances.insert(note.asset_id, bal + note.amount);
-        self.leaf_commitments.push(cm);
-        self.record_root(self.tree.len(), new_root);
-        Ok((leaf_idx, new_root))
+        let leaf_idx = self.append_leaf(cm);
+        Ok((leaf_idx, self.current_root()))
     }
 
     /// Apply a verified gasless `Pool5JoinSplit` statement: check scope, root, and nullifier
@@ -522,10 +525,11 @@ impl ChainShieldedPool {
             .public_withdraw_amount
             .checked_add(stmt.relayer_fee)
             .ok_or(Pool5Error::Overflow)?;
-        self.apply_verified_outputs(
-            stmt.pool_scope, stmt.pool_root, [stmt.nf0, stmt.nf1],
-            stmt.pub_asset, pub_out, [stmt.cm_out0, stmt.cm_out1],
-        )
+        let indices = self.apply_verified_outputs(
+            ledger::Kind::Spend, stmt.pool_scope, stmt.pool_root, &[stmt.nf0, stmt.nf1],
+            stmt.pub_asset, pub_out, &[stmt.cm_out0, stmt.cm_out1], None,
+        )?;
+        Ok((indices.try_into().expect("two outputs"), self.current_root()))
     }
 
     /// Apply a previously verified three-output Pool5 spend. As with JoinSplit,
@@ -534,10 +538,22 @@ impl ChainShieldedPool {
         &mut self,
         stmt: &dreggference_wire::pool5::Pool5SpendPublic,
     ) -> Result<([u32; 3], [u8; 32]), DreggFiRouterError> {
-        self.apply_verified_outputs(
-            stmt.pool_scope, stmt.pool_root, [stmt.nf0, stmt.nf1],
-            stmt.pub_asset, stmt.pub_out, stmt.cm_out,
-        )
+        self.apply_spend_releasing(stmt, None)
+    }
+
+    /// The same spend, also releasing the retained exit ticket of
+    /// `release`. Whether the ticket is held is part of the admission; the
+    /// caller authorizes its use.
+    fn apply_spend_releasing(
+        &mut self,
+        stmt: &dreggference_wire::pool5::Pool5SpendPublic,
+        release: Option<[u8; 32]>,
+    ) -> Result<([u32; 3], [u8; 32]), DreggFiRouterError> {
+        let indices = self.apply_verified_outputs(
+            ledger::Kind::Spend, stmt.pool_scope, stmt.pool_root, &[stmt.nf0, stmt.nf1],
+            stmt.pub_asset, stmt.pub_out, &stmt.cm_out, release,
+        )?;
+        Ok((indices.try_into().expect("three outputs"), self.current_root()))
     }
 
     /// Check an independent depth-12 PayWord proof against this Solana pool
@@ -606,19 +622,17 @@ impl ChainShieldedPool {
         stmt: &dreggference_wire::pool5_payword::Pool5PayWordSettlePublic,
         envelopes: Vec<Vec<u8>>,
     ) -> Result<(u32, usize), DreggFiRouterError> {
-        let pay = stmt.payee_proceeds_cm;
         let refund = stmt.payer_refund_cm;
-        let n = usize::from(pay != [0; 32]) + usize::from(refund != [0; 32]);
+        let outputs: Vec<_> = [stmt.payee_proceeds_cm, refund]
+            .into_iter()
+            .filter(|cm| *cm != [0; 32])
+            .collect();
+        let n = outputs.len();
         let first = self.tree.len();
-        if n == 1 {
-            // The mode check above requires at least one output.
-            let cm = if pay == [0; 32] { refund } else { pay };
-            self.apply_verified_outputs(stmt.pool_scope, stmt.pool_root, [stmt.nf], [0; 32], 0, [cm])?;
-        } else {
-            self.apply_verified_outputs(
-                stmt.pool_scope, stmt.pool_root, [stmt.nf], [0; 32], 0, [pay, refund],
-            )?;
-        }
+        self.apply_verified_outputs(
+            ledger::Kind::Collect, stmt.pool_scope, stmt.pool_root, &[stmt.nf], [0; 32], 0,
+            &outputs, None,
+        )?;
         // The refund is last for both tick settlement and timeout. Index
         // only after the nullifier and all output leaves have been applied.
         let position = (refund != [0; 32]).then(|| {
@@ -629,16 +643,54 @@ impl ChainShieldedPool {
         Ok((first, n))
     }
 
-    fn apply_verified_outputs<const N: usize, const M: usize>(
+    /// The facts D12Room.step64 decides a credit of `n` notes on, totalling
+    /// `amount`, to an asset whose vault holds `bal`.
+    fn credit_facts(
+        &self,
+        n: usize,
+        bal: u64,
+        same: bool,
+        positive: bool,
+        amount: u128,
+        cms: bool,
+    ) -> ledger::Facts {
+        ledger::Facts {
+            kind: ledger::Kind::Credit,
+            scope: true,
+            root: true,
+            nonzero: true,
+            distinct: true,
+            unspent: true,
+            cms,
+            same,
+            positive,
+            held: true,
+            leaves: self.tree.len(),
+            cap: self.capacity(),
+            n,
+            bal,
+            amount,
+        }
+    }
+
+    /// Burn `nullifiers`, append `outputs` and pay `pub_out` of `asset`,
+    /// releasing the ticket of `release`, once D12Room.step64 admits the
+    /// append. Everything is decided before any mutation.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_verified_outputs(
         &mut self,
+        kind: ledger::Kind,
         scope: [u8; 32],
         root: [u8; 32],
-        nullifiers: [[u8; 32]; M],
+        nullifiers: &[[u8; 32]],
         asset: [u8; 32],
         pub_out: u64,
-        outputs: [[u8; 32]; N],
-    ) -> Result<([u32; N], [u8; 32]), DreggFiRouterError> {
-        let facts = ledger::Facts {
+        outputs: &[[u8; 32]],
+        release: Option<[u8; 32]>,
+    ) -> Result<Vec<u32>, DreggFiRouterError> {
+        let bal = self.vault_balance(&asset);
+        admitted(ledger::admit(&ledger::Facts {
+            kind,
             scope: ct_eq_32(&scope, &self.pool_scope),
             root: self.is_known_root(&root),
             nonzero: !nullifiers.contains(&[0; 32]),
@@ -648,21 +700,32 @@ impl ChainShieldedPool {
                 .any(|(i, nf)| nullifiers[..i].contains(nf)),
             unspent: !nullifiers.iter().any(|nf| self.spent_nullifiers.contains(nf)),
             cms: !outputs.contains(&[0; 32]),
-        };
-        let bal = self.vault_balance(&asset);
-        admitted(ledger::debit_code(facts, self.tree.len(), self.capacity(), N, bal, pub_out))?;
+            same: true,
+            positive: true,
+            held: release.is_none_or(|c| self.retained_exits.contains_key(&c)),
+            leaves: self.tree.len(),
+            cap: self.capacity(),
+            n: outputs.len(),
+            bal,
+            amount: pub_out.into(),
+        }))?;
+        if let Some(c) = release {
+            self.retained_exits.remove(&c);
+        }
         if pub_out > 0 {
             self.vault_balances.insert(asset, bal - pub_out);
         }
         self.spent_nullifiers.extend(nullifiers);
-        let mut indices = [0u32; N];
-        for (i, cm) in outputs.into_iter().enumerate() {
-            let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
-            indices[i] = idx;
-            self.leaf_commitments.push(cm);
-            self.record_root(self.tree.len(), root);
-        }
-        Ok((indices, self.current_root()))
+        Ok(outputs.iter().map(|&cm| self.append_leaf(cm)).collect())
+    }
+
+    /// Append one admitted leaf. D12Room.step64 has checked the capacity
+    /// and that the commitment is nonzero, the only refusals of the tree.
+    fn append_leaf(&mut self, cm: [u8; 32]) -> u32 {
+        let (idx, root) = self.tree.insert(cm).expect("admitted leaf");
+        self.leaf_commitments.push(cm);
+        self.record_root(self.tree.len(), root);
+        idx
     }
 
     /// Consume a single `ShieldedCoReceipt` nullifier, release `sold_amount` from the sell vault
@@ -676,29 +739,12 @@ impl ChainShieldedPool {
         sold_amount: u64,
         remainder_note: Option<DrgPool5Note>,
     ) -> Result<(Option<u32>, [u8; 32]), DreggFiRouterError> {
-        let facts = ledger::Facts {
-            scope: true,
-            root: self.is_known_root(pool_root),
-            nonzero: nullifier != [0u8; 32],
-            distinct: true,
-            unspent: !self.spent_nullifiers.contains(&nullifier),
-            cms: true,
-        };
-        let n = usize::from(remainder_note.is_some());
-        let bal = self.vault_balance(sell_asset);
-        admitted(ledger::debit_code(facts, self.tree.len(), self.capacity(), n, bal, sold_amount))?;
-        self.vault_balances.insert(*sell_asset, bal - sold_amount);
-        self.spent_nullifiers.insert(nullifier);
-        let rem_idx = if let Some(rem) = remainder_note {
-            let cm = rem.commitment();
-            let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
-            self.leaf_commitments.push(cm);
-            self.record_root(self.tree.len(), root);
-            Some(idx)
-        } else {
-            None
-        };
-        Ok((rem_idx, self.current_root()))
+        let remainder: Vec<_> = remainder_note.iter().map(DrgPool5Note::commitment).collect();
+        let indices = self.apply_verified_outputs(
+            ledger::Kind::Spend, self.pool_scope, *pool_root, &[nullifier], *sell_asset,
+            sold_amount, &remainder, None,
+        )?;
+        Ok((indices.first().copied(), self.current_root()))
     }
 
     /// Clear an externally funded book into ordered [goods, quote] pairs.
@@ -789,41 +835,26 @@ impl ChainShieldedPool {
     }
 
     /// Atomically credit incoming settlement proceeds into this chain's shielded vault and insert
-    /// all bucketed shielded output notes. The loop below is D12Ledger.notesCode (each note of
-    /// this asset, positive, with a `u64` running total); D12Room.credit64 then admits the total,
-    /// the tree capacity and the vault balance. Nothing changes before both pass, so `Err` leaves
-    /// the pool byte-for-byte unchanged. A credit of no notes is refused, as the Lean ledger does.
+    /// all bucketed shielded output notes. D12Room.step64 admits the notes' asset, their positive
+    /// amounts, their total, the tree capacity and the vault balance before anything changes, so
+    /// `Err` leaves the pool byte-for-byte unchanged. A credit of no notes is refused.
     pub fn settle_shielded_proceeds(
         &mut self,
         buy_asset: &[u8; 32],
         notes: &[DrgPool5Note],
     ) -> Result<Vec<(u32, DrgPool5Note)>, DreggFiRouterError> {
-        let mut total: u64 = 0;
-        for note in notes {
-            if !ct_eq_32(&note.asset_id, buy_asset) {
-                return Err(Pool5Error::AssetMismatch.into());
-            }
-            if note.amount == 0 {
-                return Err(DreggFiRouterError::InvalidConfig(
-                    "credited amount must be positive",
-                ));
-            }
-            total = total.checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
-        }
         let bal = self.vault_balance(buy_asset);
-        admitted(ledger::credit_code(self.tree.len(), self.capacity(), notes.len(), bal, total))?;
-
-        // Commit all notes & balance atomically after full prevalidation.
+        admitted(ledger::admit(&self.credit_facts(
+            notes.len(),
+            bal,
+            notes.iter().all(|note| ct_eq_32(&note.asset_id, buy_asset)),
+            notes.iter().all(|note| note.amount > 0),
+            notes.iter().map(|note| u128::from(note.amount)).sum(),
+            notes.iter().all(|note| note.commitment() != [0; 32]),
+        )))?;
+        let total: u64 = notes.iter().map(|note| note.amount).sum();
         self.vault_balances.insert(*buy_asset, bal + total);
-        let mut inserted = Vec::with_capacity(notes.len());
-        for &note in notes {
-            let cm = note.commitment();
-            let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
-            self.leaf_commitments.push(cm);
-            self.record_root(self.tree.len(), root);
-            inserted.push((idx, note));
-        }
-        Ok(inserted)
+        Ok(notes.iter().map(|&note| (self.append_leaf(note.commitment()), note)).collect())
     }
 }
 
