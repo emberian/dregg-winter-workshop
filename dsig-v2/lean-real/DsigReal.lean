@@ -6,3 +6,4 @@ import DsigReal.Bls12381Group
 import DsigReal.BlsVerify
 import DsigReal.Weierstrass
 import DsigReal.P256Group
+import DsigReal.Secp256k1Group
