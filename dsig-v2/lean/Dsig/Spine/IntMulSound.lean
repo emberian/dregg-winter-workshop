@@ -53,6 +53,23 @@ make it live. `Red.count` turns this into the count (through `Dsig.Piop.Twist.rb
   zero-check `vzeroRed`) and by the powers of `η` (`M - 1`, `powRed`), are the sum over the
   segment's words of `Ω[w] bits~(θ, w)`, and the quadratic sum-check (`2 m`) ends in the
   segment's extension at `(θ, ρ_w)` (`mle_bitsAt`).
+* `forestBatch_sound` (step 5's batching): sent product bases `Âbar_k`, one of them false,
+  leave a false claim on the forest's root layer at `(r2, μ)` except on `κ` values; the forest
+  itself is `treeRed` over `n + κ` root variables and its leaves are checked by `selCheck`.
+* `maskRed_sound` (step 8, `Mask` the committed mask segment, slot `c` the field element of its
+  `2^9` bits): the leaf identity and the twisted mask value, as linear forms in the mask's bits
+  against public weights (`maskA_linear`, `maskC_linear`), batched by `η_m` (one value) and
+  reduced by the quadratic sum-check over `kb + 9` variables to the mask segment's extension.
+* `errorNumerator_eq_steps`: `Dsig.Spine.IntMulExponent.errorNumerator` is the sum of the
+  steps' round-by-round bounds.
+
+Not yet here: the composition of these steps into one reduction from "some row of the shape is
+not satisfied" (through `Dsig.Spine.IntMulExponent.sumRow_sat_iff_roots` and the product of a
+tree's leaves) to the two evaluation claims, with its counting theorem. Each step's input and
+output claims are stated so that `Red.comp_sound` and `Red.frame_sound` chain them; what that
+composition still needs is the instantiation of `Cols`, `SelCols`, `Words` and `Mask` from the
+rows of a `SumRow` shape and the witness words, with the root layers of the three trees shown
+to be the variable-base, base and linear roots.
 
 The link from these definitions to `verify_in` in `crates/dsig-slab/src/intmul.rs` is by
 reading only.
@@ -1460,6 +1477,7 @@ def Words.omega (G : Words) (pts : Nat → List R) (ζ : List R) (η : R) : Nat 
   sumTo (fun ρ => sumTo (fun t => sumTo (fun x => if G.rd ρ x t = w then
     mul (npow η ρ) (mul (eqTab ζ t) (eqTab (pts ρ) x)) else zero) (2 ^ G.n)) (G.W ρ)) G.M
 
+omit [DecidableEq R] in
 /-- **The gather identity.** The per-bit evaluations of every run, combined with `η^ρ` and
 `eq(θ ++ ζ, s)`, are the sum over the segment's words of `Ω[w] bits~(θ, w)`. -/
 theorem gather_identity (G : Words) (hG : G.OK) (pts : Nat → List R) (θ ζ : List R) (η : R)
@@ -1826,5 +1844,297 @@ theorem gatherRed_degSum {X : Type} (G : Words) (pts : X → Nat → List R) (eh
   omega
 
 end Gather
+
+/-! ## 8. The mask reduction -/
+
+section MaskSec
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+open Dsig.Spine.IntMulExponent (sqIter_mul sqIter_one')
+
+/-- The committed mask segment: `2^kb` slots of `2^9` bits, slot `c` the field element
+`q_c = Σ_{β < 512} bit_{β + 512 c} basis_β`; `LB` slots are used, slot `c` twisted `jc c` times. -/
+structure Mask (R : Type) where
+  kb : Nat
+  LB : Nat
+  jc : Nat → Nat
+  basis : Nat → R
+  mbit : Nat → Bool
+
+def Mask.tab (Mk : Mask R) : Nat → R := fun y => bitVal (Mk.mbit y)
+
+def Mask.q (Mk : Mask R) (c : Nat) : R := sumTo (fun β => mul (Mk.tab (β + 512 * c)) (Mk.basis β)) 512
+
+/-- The public weights of the leaf identity's mask side, `eq(ρ_v, c) basis_β`. -/
+def Mask.wA (Mk : Mask R) (ρ : List R) : Nat → R := fun y =>
+  if y / 512 < Mk.LB then mul (eqTab ρ (y / 512)) (Mk.basis (y % 512)) else zero
+
+/-- The public weights of the twisted mask value, `eq(γ, c) basis_β^(2^j_c)`. -/
+def Mask.wC (Mk : Mask R) (γ : List R) : Nat → R := fun y =>
+  if y / 512 < Mk.LB then mul (eqTab γ (y / 512)) (sqIter (Mk.basis (y % 512)) (Mk.jc (y / 512)))
+  else zero
+
+omit [DecidableEq R] in
+theorem sqIter_bitVal (b : Bool) (j : Nat) : sqIter (bitVal b : R) j = bitVal b := by
+  cases b
+  · exact Dsig.Spine.IntMulExponent.sqIter_zero' j
+  · exact sqIter_one' j
+
+omit [DecidableEq R] in
+/-- A sum over the used slots of a slot weight times the slot's value, as a sum over the mask's
+bits against public weights. -/
+theorem mask_linear (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (e : Nat → R) (f : Nat → Nat → R)
+    (hf : ∀ c, c < Mk.LB → e c = sumTo (fun β => mul (Mk.tab (β + 512 * c)) (f c β)) 512) :
+    sumTo e Mk.LB
+      = sumTo (fun y => mul (if y / 512 < Mk.LB then f (y / 512) (y % 512) else zero) (Mk.tab y))
+          (2 ^ (9 + Mk.kb)) := by
+  rw [Nat.pow_add, show 2 ^ 9 = 512 from rfl, sumTo_split _ 512,
+    sumTo_stop _ Mk.LB (fun c hc => sumTo_eq_zero _ fun β hβ => by
+      rw [show (β + 512 * c) / 512 = c by omega, ite_eq_right (by omega), LawfulCommRing.zero_mul])
+      _ hLB]
+  apply sumTo_congr
+  intro c hc
+  rw [hf c hc]
+  apply sumTo_congr
+  intro β hβ
+  rw [show (β + 512 * c) / 512 = c by omega, show (β + 512 * c) % 512 = β by omega, ite_eq_left hc,
+    mul_comm]
+
+omit [DecidableEq R] in
+theorem maskA_linear (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (ρ : List R) :
+    sumTo (fun c => mul (eqTab ρ c) (Mk.q c)) Mk.LB
+      = sumTo (fun y => mul (Mk.wA ρ y) (Mk.tab y)) (2 ^ (9 + Mk.kb)) := by
+  rw [mask_linear Mk hLB _ (fun c β => mul (eqTab ρ c) (Mk.basis β)) (fun c _ => by
+    rw [Mask.q, ← sumTo_mul_left']
+    exact sumTo_congr _ fun β _ => by rw [mul_left_comm' (eqTab ρ c)])]
+  rfl
+
+omit [DecidableEq R] in
+theorem maskC_linear (h2 : Char2 R) (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (γ : List R) :
+    sumTo (fun c => mul (eqTab γ c) (sqIter (Mk.q c) (Mk.jc c))) Mk.LB
+      = sumTo (fun y => mul (Mk.wC γ y) (Mk.tab y)) (2 ^ (9 + Mk.kb)) := by
+  rw [mask_linear Mk hLB _ (fun c β => mul (eqTab γ c) (sqIter (Mk.basis β) (Mk.jc c))) (fun c _ => by
+    rw [Mask.q, sqIter_sumTo' h2, ← sumTo_mul_left']
+    exact sumTo_congr _ fun β _ => by
+      rw [sqIter_mul, Mask.tab, sqIter_bitVal, mul_left_comm' (eqTab γ c)])]
+  rfl
+
+/-- The mask's two claims at the context `x`: the leaf identity's slot sum is `valA x` and the
+twisted slot sum is `Qv x`; their defects, batched by `η_m`. -/
+def Mask.defects {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R) (x : X) :
+    List R :=
+  [sub (valA x) (sumTo (fun c => mul (eqTab (rhoV x) c) (Mk.q c)) Mk.LB),
+   sub (Qv x) (sumTo (fun c => mul (eqTab (gam x) c) (sqIter (Mk.q c) (Mk.jc c))) Mk.LB)]
+
+/-- The weights of the batched mask claim, `wA + η_m wC`. -/
+def Mask.weights {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (c : X × R) : Nat → R :=
+  fun y => add (Mk.wA (rhoV c.1) y) (mul c.2 (Mk.wC (gam c.1) y))
+
+def Mask.terms {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (c : X × R) : List (Term R) :=
+  [(one, [Factor.full (Mk.weights rhoV gam c), Factor.full Mk.tab])]
+
+/-- The receiver's last check of the mask sum-check: the sent mask value `v` (step `tagF`) and
+its own weight extension. -/
+def maskFinal {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (o : (X × R) × List R × R)
+    (msg : List R) : Option ((X × R) × List R × R) :=
+  if o.2.1.length = 9 + Mk.kb ∧ o.2.2 = mul (mle (Mk.weights rhoV gam o.1) o.2.1) (msg.getD 0 zero)
+  then some (o.1, o.2.1, msg.getD 0 zero) else none
+
+/-- What the mask reduction ends in: the sent value is the mask segment's extension at `ρ_m`,
+the claim the polynomial commitment discharges. -/
+def Mask.out {X : Type} (Mk : Mask R) (ok : X → Bool) (o : (X × R) × List R × R) : Bool :=
+  ok o.1.1 && decide (o.2.1.length = 9 + Mk.kb) && decide (o.2.2 = mle Mk.tab o.2.1)
+
+/-- The mask reduction (step 8): `η_m`, then the quadratic sum-check of
+`Σ_y (wA + η_m wC)(y) bit(y)` over the mask's `kb + 9` variables (rounds of step `tagR`), the
+mask value (step `tagF`). -/
+def maskRed {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R) (ok : X → Bool)
+    (tagR tagF : Nat) : Red R X ((X × R) × List R × R) :=
+  (((powRed 2 (Mk.defects rhoV gam valA Qv) ok).comp
+    (Red.step 0 (fun c (_ : List R) => some (c, add (valA c.1) (mul c.2 (Qv c.1))))
+      (fun c => ok c.1 && decide (UniPoly.eval ⟨Mk.defects rhoV gam valA Qv c.1⟩ c.2 = zero)))).comp
+    (scRed tagR (9 + Mk.kb) (fun _ => 2) (Mk.terms rhoV gam) (fun c => ok c.1))).comp
+    (Red.step tagF (maskFinal Mk rhoV gam) (scOut (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)))
+
+/-- **The mask reduction.** If the leaf identity or the twisted mask value is false of the
+committed mask, the mask claim at the end is false except on at most `1 + 2 (kb + 9)` challenge
+values. Hypotheses: `h2` and `hLB` as for `colRed_sound`. -/
+theorem maskRed_sound {X : Type} (h2 : Char2 R) (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb)
+    (rhoV gam : X → List R) (valA Qv : X → R) (ok : X → Bool) (tagR tagF : Nat) :
+    (maskRed Mk rhoV gam valA Qv ok tagR tagF).Sound
+      (fun x => ok x && (Mk.defects rhoV gam valA Qv x).all (fun c => decide (c = zero)))
+      (Mk.out ok) := by
+  have pw := powRed_sound (R := R) 2 (Mk.defects rhoV gam valA Qv) ok (fun _ => Nat.le_refl _)
+  have st := Red.step_sound (R := R) 0 (fun c (_ : List R) => some (c, add (valA c.1) (mul c.2 (Qv c.1))))
+    (fun c : X × R => ok c.1 && decide (UniPoly.eval ⟨Mk.defects rhoV gam valA Qv c.1⟩ c.2 = zero))
+    (scIn (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)) (fun c _ b hb hout => by
+      cases hb
+      simp only [scIn, Bool.and_eq_true, decide_eq_true_eq] at hout
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨hout.1, ?_⟩
+      have hcs : cubeSum (Mk.terms rhoV gam c) (9 + Mk.kb)
+          = add (sumTo (fun c' => mul (eqTab (rhoV c.1) c') (Mk.q c')) Mk.LB)
+              (mul c.2 (sumTo (fun c' => mul (eqTab (gam c.1) c') (sqIter (Mk.q c') (Mk.jc c'))) Mk.LB)) := by
+        rw [Mask.terms, cubeSum_single, maskA_linear Mk hLB, maskC_linear h2 Mk hLB,
+          ← sumTo_mul_left', ← sumTo_add]
+        apply sumTo_congr
+        intro y _
+        simp only [Mask.weights]
+        rw [right_distrib, mul_assoc]
+      have ht := hout.2
+      rw [hcs] at ht
+      show add (sub (valA c.1) _) (mul c.2 (add (sub (Qv c.1) _) (mul c.2 zero))) = zero
+      rw [LawfulCommRing.mul_zero, add_zero, LawfulCommRing.mul_sub, add_sub_sub_comm, ht,
+        LawfulCommRing.sub_self])
+  have sc := scRed_sound (R := R) tagR (9 + Mk.kb) (fun _ => 2) (Mk.terms rhoV gam) (fun c => ok c.1)
+    (fun c t ht f hf => by
+      simp only [Mask.terms, List.mem_singleton] at ht
+      subst ht
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
+      rcases hf with rfl | rfl <;> exact Factor.full_valid _)
+    (fun c t ht i => by
+      simp only [Mask.terms, List.mem_singleton] at ht
+      subst ht
+      simp [termDeg, Factor.full])
+  have fin := Red.step_sound (R := R) tagF (maskFinal Mk rhoV gam)
+    (scOut (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)) (Mk.out ok) (fun o msg b hb hout => by
+      simp only [maskFinal] at hb
+      split at hb
+      · next hc =>
+        cases hb
+        simp only [Mask.out, Bool.and_eq_true, decide_eq_true_eq] at hout
+        simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
+        refine ⟨⟨hout.1.1, hc.1⟩, ?_⟩
+        rw [hc.2, Mask.terms, evalMle_single, hout.2]
+      · cases hb)
+  exact Red.comp_sound (Red.comp_sound (Red.comp_sound pw st) sc) fin
+
+theorem maskRed_degSum {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R)
+    (ok : X → Bool) (tagR tagF : Nat) :
+    degSum (maskRed Mk rhoV gam valA Qv ok tagR tagF).deg 0
+      (maskRed Mk rhoV gam valA Qv ok tagR tagF).N = 1 + 2 * (Mk.kb + 9) := by
+  simp only [maskRed, Red.comp_degSum]
+  show degSum (fun _ => 2 - 1) 0 1 + degSum _ 0 0 + degSum (fun _ => 2) 0 (9 + Mk.kb)
+    + degSum _ 0 0 = _
+  rw [degSum_const _ 2 (9 + Mk.kb) 0 (fun _ _ => rfl)]
+  simp only [degSum]
+  omega
+
+end MaskSec
+
+/-! ## 9. The base forest -/
+
+section Forest
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- The forest's batched root value `Σ_{k < 2^κ} eq(μ, k) Âbar_k`, padded trees (`k ≥ K`, all
+leaves one) contributing `1`. -/
+def forestValue (K : Nat) (μ : List R) (Ahat : Nat → R) : R :=
+  sumTo (fun k => mul (eqTab μ k) (if k < K then Ahat k else one)) (2 ^ μ.length)
+
+/-- The defects of the sent product bases at `r2`. -/
+def forestDefect {X : Type} (K : Nat) (abar : Nat → Nat → R) (r2 : X → List R) (Ahat : X → Nat → R)
+    (x : X) : Nat → R :=
+  fun k => if k < K then sub (Ahat x k) (mle (abar k) (r2 x)) else zero
+
+/-- The forest's batching (step 5): `μ` on `κ` coordinates, then the claim on the forest's root
+layer at `(r2, μ)`, the context `x` carried alongside. -/
+def forestBatch {X : Type} (n κ K : Nat) (abar : Nat → Nat → R)
+    (r2 : X → List R) (Ahat : X → Nat → R) (ok : X → Bool) : Red R X ((List R × R) × X) :=
+  (zeroRed κ (forestDefect K abar r2 Ahat) (fun x => ok x && decide ((r2 x).length = n))).comp
+    (Red.step 0 (fun o (_ : List R) => some ((r2 o.1 ++ o.2, forestValue K o.2 (Ahat o.1)), o.1))
+      (fun o => (ok o.1 && decide ((r2 o.1).length = n)) && decide (o.2.length = κ)
+        && decide (mle (forestDefect K abar r2 Ahat o.1) o.2 = zero)))
+
+/-- **The forest's batching.** If some sent product base `Âbar_k` is not `Abar_k~(r2)`, the
+forest root claim at `(r2, μ)` is false except on at most `κ` values. Hypothesis `hroot`: the
+forest's root layer is `Abar_k` on tree `k < K` and one on the padded trees, which
+`Dsig.Spine.IntMulExponent.leafProd_pow_weight` gives for the multiplier's forest leaves. -/
+theorem forestBatch_sound {X : Type} (n κ ka K : Nat) (FL : Nat → R) (abar : Nat → Nat → R)
+    (hroot : ∀ x k, x < 2 ^ n → lay FL (n + κ) ka (x + 2 ^ n * k) = if k < K then abar k x else one)
+    (r2 : X → List R) (Ahat : X → Nat → R) (ok : X → Bool) :
+    (forestBatch n κ K abar r2 Ahat ok).Sound
+      (fun x => (ok x && decide ((r2 x).length = n)) && allZero (forestDefect K abar r2 Ahat x) κ)
+      (fun ac => treeIn FL (n + κ) ka ac.1 && (ok ac.2 && decide ((r2 ac.2).length = n))) :=
+  Red.comp_sound (zeroRed_sound κ _ _) (Red.step_sound 0 _ _ _ fun o _ b hb hout => by
+    cases hb
+    simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq, List.length_append] at hout
+    obtain ⟨⟨hlen, hval⟩, hok, hr2⟩ := hout
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+    have hμ : o.2.length = κ := by omega
+    refine ⟨⟨⟨hok, hr2⟩, hμ⟩, ?_⟩
+    rw [mle_append, hr2] at hval
+    have hcol : ∀ k, mle (fun lo => lay FL (n + κ) ka (lo + 2 ^ n * k)) (r2 o.1)
+        = if k < K then mle (abar k) (r2 o.1) else one := by
+      intro k
+      split
+      · next hk =>
+        apply mle_congr
+        intro lo hlo
+        rw [hr2] at hlo
+        rw [hroot lo k hlo, ite_eq_left hk]
+      · next hk =>
+        rw [← mle_const one (r2 o.1)]
+        apply mle_congr
+        intro lo hlo
+        rw [hr2] at hlo
+        rw [hroot lo k hlo, ite_eq_right hk]
+    rw [show (fun hi => mle (fun lo => lay FL (n + κ) ka (lo + 2 ^ n * hi)) (r2 o.1))
+        = fun k => if k < K then mle (abar k) (r2 o.1) else one from funext hcol,
+      ← sum_eq_mul_eq_mle] at hval
+    rw [← sum_eq_mul_eq_mle, forestValue] at *
+    rw [← LawfulCommRing.sub_self (sumTo (fun k => mul (eqTab o.2 k)
+      (if k < K then mle (abar k) (r2 o.1) else one)) (2 ^ o.2.length))]
+    conv => rhs; arg 1; rw [← hval]
+    rw [← sumTo_sub']
+    apply sumTo_congr
+    intro k _
+    unfold forestDefect
+    split
+    · rw [LawfulCommRing.mul_sub]
+    · rw [LawfulCommRing.mul_zero, LawfulCommRing.sub_self])
+
+theorem forestBatch_degSum {X : Type} (n κ K : Nat) (abar : Nat → Nat → R) (r2 : X → List R)
+    (Ahat : X → Nat → R) (ok : X → Bool) :
+    degSum (forestBatch n κ K abar r2 Ahat ok).deg 0 (forestBatch n κ K abar r2 Ahat ok).N = κ := by
+  simp only [forestBatch, Red.comp_degSum]
+  show degSum (fun _ => 1) 0 κ + degSum _ 0 0 = κ
+  rw [degSum_const _ 1 κ 0 (fun _ _ => rfl), Nat.mul_one]
+  rfl
+
+end Forest
+
+/-! ## 10. The error numerator is the sum of the steps' bounds -/
+
+section Budget
+
+variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
+
+/-- `Dsig.Spine.IntMulExponent.errorNumerator` is the sum, in protocol order, of the
+round-by-round bounds of the steps above: root, variable-base tree, columns and Frobenius step,
+forest batching, forest, linear tree, gather, mask reduction. -/
+theorem errorNumerator_eq_steps {X Y Z : Type} (n ka kb kc κ K : Nat) (LV LC FL : Nat → R)
+    (C : Cols R) (q : Nat → R) (abar : Nat → Nat → R) (r2 : X → List R) (Ahat : X → Nat → R)
+    (okX : X → Bool) (G : Words) (pts : Y → Nat → List R) (ehat : Y → Nat → Nat → R)
+    (okY : Y → Bool) (Mk : Mask R) (hMk : Mk.kb = kb) (rhoV gam : Z → List R) (valA Qv : Z → R)
+    (okZ : Z → Bool) (t₁ t₂ t₃ t₄ t₅ t₆ t₇ t₈ t₉ t₁₀ : Nat) :
+    Dsig.Spine.IntMulExponent.errorNumerator n G.m ka kb kc κ G.sv G.M
+      = degSum (rootRed n kb kc LV LC).deg 0 (rootRed n kb kc LV LC).N
+        + degSum (treeRed t₁ t₂ LV n kb).deg 0 (treeRed t₁ t₂ LV n kb).N
+        + degSum (colRed C q n kb).deg 0 (colRed C q n kb).N
+        + degSum (forestBatch n κ K abar r2 Ahat okX).deg 0 (forestBatch n κ K abar r2 Ahat okX).N
+        + degSum (treeRed t₃ t₄ FL (n + κ) ka).deg 0 (treeRed t₃ t₄ FL (n + κ) ka).N
+        + degSum (treeRed t₅ t₆ LC n kc).deg 0 (treeRed t₅ t₆ LC n kc).N
+        + degSum (gatherRed G pts ehat okY t₇ t₈).deg 0 (gatherRed G pts ehat okY t₇ t₈).N
+        + degSum (maskRed Mk rhoV gam valA Qv okZ t₉ t₁₀).deg 0
+            (maskRed Mk rhoV gam valA Qv okZ t₉ t₁₀).N := by
+  rw [rootRed_degSum, treeRed_degSum, treeRed_degSum, treeRed_degSum, colRed_degSum,
+    forestBatch_degSum, gatherRed_degSum, maskRed_degSum, treeNum_eq, treeNum_eq, treeNum_eq, hMk]
+  unfold Dsig.Spine.IntMulExponent.errorNumerator
+  omega
+
+end Budget
 
 end Dsig.Spine.IntMulSound

@@ -35,11 +35,10 @@ theorem `Dsig.Spine.IntMulOrder.generator_hasOrder`, from the factorization of `
 with a primality certificate for each factor and the sixteen cofactor powers evaluated by the
 kernel; the Rust test `generator_has_order_2_320_minus_1` repeats the computation.
 
-The error of the reduction itself (root comparison, the trees' layer sum-checks, the column
-batching, the twisted sum-check, the gather onto the word segment) is the sum of the
-per-challenge degrees in `errorNumerator`, over `2^320`; each summand is an instance of
-`Dsig.Piop.Twist.sumcheck_sound` or of one linear or multilinear coincidence. That composition
-is stated in the Rust module documentation and is not mechanised here.
+The error of the reduction itself is `errorNumerator` over `2^320`. Each of its summands is the
+round-by-round bound of one step proved in `Dsig.Spine.IntMulSound` (root, trees, columns and
+Frobenius step, forest batching, gather, mask); the composition of those steps into one
+statement about the receiver is not yet mechanised there.
 -/
 import Dsig.Piop.TwistChar2
 import Dsig.BinField.Algebra
@@ -427,14 +426,18 @@ def treeNumerator (n : Nat) : Nat → Nat
   | 0 => 0
   | l + 1 => treeNumerator n l + (3 * (n + l) + 1)
 
-/-- The numerator of the reduction's error over `2^320` for `2^n` rows on a segment of `2^m`
-words with trees of depth `ka`, `kb`, `kc`: the root point, the three trees, the column
-batching, the twisted sum-check, the bit point, the gather's batching and rounds, and the mask
-reduction's batching and rounds. -/
-def errorNumerator (n m ka kb kc : Nat) : Nat :=
-  n + treeNumerator n ka + treeNumerator n kb + treeNumerator n kc + kb + 3 * n
-    + max ka (max kb kc) + 2 + 2 * m + 1 + 2 * (kb + 9)
+/-- The numerator of the reduction's error over `2^320` for `2^n` rows, a segment of `2^m` words,
+a variable-base tree of depth `kb`, `2^κ` base trees of depth `ka`, a linear tree of depth `kc`,
+`sv` slot variables and `runs = 2 K + J` runs, summed in protocol order (the step's bound in
+`Dsig.Spine.IntMulSound` in brackets): the root point `n` (`rootRed_degSum`), the variable-base
+tree (`treeRed_degSum`), the column batching `kb` and the Frobenius sum-check `3 n`
+(`colRed_degSum`), the forest batching `κ` (`forestBatch_sound`) and the forest over `n + κ`
+root variables, the linear tree, the gather's bit, slot and run batching and its `m` quadratic
+rounds (`gatherRed_degSum`), the mask reduction (`maskRed_degSum`). -/
+def errorNumerator (n m ka kb kc κ sv runs : Nat) : Nat :=
+  n + treeNumerator n kb + (kb + 3 * n) + κ + treeNumerator (n + κ) ka + treeNumerator n kc
+    + ((6 + sv) + (runs - 1) + 2 * m) + (1 + 2 * (kb + 9))
 
-#guard errorNumerator 20 34 8 8 9 < 2 ^ 11
+#guard errorNumerator 20 34 8 8 9 0 2 3 < 2 ^ 11
 
 end Dsig.Spine.IntMulExponent
