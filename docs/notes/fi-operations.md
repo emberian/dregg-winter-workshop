@@ -289,6 +289,62 @@ live depth-12 pool that is the last `3 × tickets` of 16,777,216.
 
 ### Solana withdrawal and wallet recovery
 
+What changed. The wallet has a Withdraw tab: it proves a JoinSplit with a
+public amount bound to a Solana address, the relay submits it as opcode
+103, and the program pays the token account that address owns (the
+image already deployed has this arm). The wallet then reads the payout
+from `api.devnet.solana.com`, not from the relay. A Spine request with a
+public amount is refused. On every scan the wallet reads the pool account
+pinned in the site bundle from the same RPC and accepts the relay's root
+only if the account lists it. The faucet takes a salt drawn by the wallet.
+The new image adds opcodes 122 and 123: before each direct JoinSplit and
+each swap funding spend the relay stages the pair's two encrypted frames
+and publishes them; the
+program checks them against `memo_hash` and logs them. Every pool append
+now logs its leaf index and commitment (`Program data: RFJHTEVBRjE=…`); a
+publication logs `Program data: RFJHTUVNTzE=…`. The relay rebuilds a
+missing ledger suffix, with these frames, from those logs.
+
+Order: program upgrade, then relay, then site. A new relay on the old
+image fails every direct send at the publication step (502, nothing
+spent). A new site against an old relay flags every faucet deposit as a
+different note: the old relay ignores `note_salt` and draws its own.
+
+1. After the program upgrade, check the new image on a deposit: request
+   a faucet drip from the old site, take its signature from `/v1/status`
+   `recent_txs`, and run
+   `solana confirm -v <signature> --url devnet | grep 'Program data: RFJHTEVBRjE='`.
+   One line per appended leaf. Nothing to undo.
+2. Relay. Back up `cp -a /tank/dreggfi/devnet-20261215/pool
+   /tank/dreggfi/devnet-20261215/pool.before-memos`, replace
+   `dreggfi-devnetd` and `relay.sha256` as in step 5 of the release plan,
+   start. Check: one direct send from the new site answers 200; in
+   `solana transaction-history <pool5_pda> --url devnet --limit 5` the
+   transaction before the send's 103 holds `Program data: RFJHTUVNTzE=`
+   under `solana confirm -v`. The relayer pays about 0.03 SOL of rent per
+   send while the frames are staged and gets it back when they are
+   published. Way back: the previous binary and digest; the ledger is
+   unchanged by the new binary until it appends.
+3. Site. From `dreggference/web`, `npm run build` (it rebuilds the vault
+   Wasm, which now has `dw_check_pool_root`), install `dist` beside the
+   previous directory. Check in a browser: a scan ends with `root on
+   Devnet`; the faucet result says `opened with this wallet's salt`;
+   Withdraw 0.01 USDC to a fresh address and
+   `spl-token balance --owner <address> <usdc mint> --url devnet` prints
+   0.01. Way back: the previous `dist`.
+
+What the relay still does alone, and what a second relay needs. The relay
+pays every fee, chooses which requests to submit, holds the association
+trees and sanction list, and serves Merkle paths; the wallet checks those
+paths against the chain's root, so a relay can withhold or delay notes but
+cannot show a note the pool does not hold. Spine-tree notes and the
+proceeds memo of an atomic swap (sealed by the relay) are still only in
+this relay's `ledger.json`. A second relay on the same pool needs its own funded
+relayer key, `config.json`, and a copy of this relay's `ledger.json`
+taken after the upgrade: appends since then, with the frames of every
+direct send, it rebuilds from the logs. Earlier swap settlements (opcodes
+100, 101) log nothing it can read, so it cannot start from an empty ledger.
+
 ### Spine settlement on chain
 
 ### Enrolling an operator

@@ -68,6 +68,11 @@ impl Funding {
         })
     }
 
+    /// The change and fee frames the relay publishes on chain before the spend.
+    pub(super) fn frames(&self) -> &[String] {
+        &self.pair.memos
+    }
+
     /// Under the settlement lock and rollback snapshot. Persist only with
     /// the proceeds in the same signed candidate as the four instructions.
     pub(super) fn append(

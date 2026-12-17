@@ -1423,7 +1423,12 @@ impl DaemonState {
                 self.mark_nullifier_spent(nf);
             }
         }
-        self.record_tx(tx_sig, &format!("joinsplit_{}", settlement.as_str()));
+        let kind = if stmt.public_withdraw_amount == 0 {
+            format!("joinsplit_{}", settlement.as_str())
+        } else {
+            "withdraw_direct_l1".to_owned()
+        };
+        self.record_tx(tx_sig, &kind);
         self.save_ledger()?;
         Ok((idx0, idx1, root))
     }
@@ -2180,6 +2185,33 @@ fn upload_and_freeze_vk_devnet(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Stage `frames` in the relayer's memo buffer and publish them (opcodes `122`, `123`), each in
+/// its own confirmed v1 transaction. Returns the publication's signature.
+fn publish_memo_frames(
+    rpc_url: &str,
+    writer: &Keypair,
+    program: &Address,
+    pool_id: &[u8; 32],
+    frames: &[String],
+) -> Result<String, String> {
+    let frames = frames
+        .iter()
+        .map(|f| BASE64.decode(f).map_err(|e| format!("frame base64: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+    let (writes, publish, _) = dreggference_sdk::pool5_memo::ix_publish_pool5_frames(
+        program, &writer.pubkey(), pool_id, &refs, dreggference_wire::pool5_memo::V1_WRITE_CHUNK,
+    );
+    for ix in writes.iter().chain(std::iter::once(&publish)) {
+        let wire = signed_upload_v1(writer, std::slice::from_ref(ix), get_latest_blockhash(rpc_url)?)?;
+        let sig = send_raw_wire_and_confirm(rpc_url, &wire).map_err(|e| e.to_string())?;
+        if ix.data[0] == dreggference_wire::pool5_memo::ix::PUBLISH_POOL5_MEMO {
+            return Ok(sig);
+        }
+    }
+    Err("no publication instruction".into())
+}
+
 fn stage_and_crank_proof_devnet(
     rpc_url: &str,
     verifier: &Address,
@@ -3357,6 +3389,10 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
         },
         None => return (400, json!({"error": "missing receive_descriptor"})),
     };
+    let salt = match body.get("note_salt").and_then(Value::as_str).map(hex_decode_fixed::<24>) {
+        Some(Ok(s)) => s,
+        _ => return (400, json!({"error": "note_salt must be 48 hex digits drawn by the wallet"})),
+    };
     // Reserve the insertion position through confirmation. Otherwise two concurrent
     // deposits can seal the opening to the wrong leaf and permanently diverge.
     let mut st = state.lock().unwrap();
@@ -3379,10 +3415,10 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
     }
     entry.push(now);
     let mint = Address::from_str(&asset.mint).unwrap();
-    let mut salt = [0u8; 24];
     let mut seed = [0u8; 32];
-    OsRng.fill_bytes(&mut salt);
     OsRng.fill_bytes(&mut seed);
+    // The wallet draws the salt, so it holds the opening before the relay
+    // answers and checks `note_cm` itself. Opcode 97 publishes the preimage.
     let note = DrgPool5Note::standard(mint.to_bytes(), amount, owner_root, salt);
     let leaf_idx = st.tree.len();
     let memo_b64 = match seal_pool5_discovery_memo_scoped(
@@ -4145,6 +4181,14 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         }
     } else { None };
     let rpc_url = cfg_clone.rpc_url.clone();
+    if let Some(funding) = &funding {
+        // The change and fee frames go on chain before the funding spend (opcodes 122, 123).
+        let program = Address::from_str(&cfg_clone.dreggfi_program_id).unwrap();
+        let pool_id = hex_decode_fixed::<32>(&cfg_clone.pool_id_hex).unwrap();
+        if let Err(e) = publish_memo_frames(&rpc_url, &relayer_copy, &program, &pool_id, funding.frames()) {
+            return (502, json!({"error": format!("publishing the change frames failed: {e}")}));
+        }
+    }
     let stage_pda = match stage_and_crank_proof_devnet(
         &rpc_url,
         &verifier_id,
@@ -4477,6 +4521,11 @@ fn parse_relay_request(
     binary: Option<&[u8]>,
 ) -> Result<(JoinSplitRequest, Box<DiscoveryPair>), (u16, Value)> {
     let req = parse_joinsplit_request(body, binary)?;
+    // Only opcode 103 pays a public amount. A Spine block has no payout leg,
+    // so a withdrawal proven for it would remove value that nobody receives.
+    if settlement == JoinSplitSettlement::LayerlessSpine && req.stmt.public_withdraw_amount != 0 {
+        return Err((400, json!({"error": "public withdrawal requires settlement_mode direct_l1"})));
+    }
     let tree = settlement.output_tree();
     if body.get("output_tree").and_then(Value::as_str) != Some(tree.as_str()) {
         return Err((400, json!({"error": "output_tree must match settlement_mode"})));
@@ -4971,6 +5020,12 @@ fn handle_joinsplit_payload(
         };
         // Staging uses a fresh salt and makes no ledger or nullifier changes.
         drop(st);
+        // The pair's frames go on chain first (opcodes 122, 123): the program checks them
+        // against memo_hash and logs them, so a wallet or another relay can read them back
+        // from the pool's history. A publication whose JoinSplit never lands is ignored.
+        if let Err(e) = publish_memo_frames(&rpc_url, &relayer_copy, &program_id, &pool_id, &pair.memos) {
+            return (502, json!({"error": format!("publishing the discovery frames failed: {e}")}));
+        }
         let stage_pda = match stage_and_crank_proof_devnet(
             &rpc_url,
             &verifier_id,
@@ -5091,6 +5146,7 @@ fn publish_confirmed_joinsplit(
             "out0_leaf_index": out0_idx.to_string(),
             "out1_leaf_index": out1_idx.to_string(),
             "output_tree_root": hex_encode(&output_root),
+            "public_withdraw_amount": stmt.public_withdraw_amount.to_string(),
         }),
     )
 }
@@ -8259,6 +8315,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
             "receive_descriptor": desc_b64,
             "asset": "usdc",
             "amount": "25000000", // 25.00 USDC
+            "note_salt": hex_encode(&{ let mut s = [0u8; 24]; OsRng.fill_bytes(&mut s); s }),
         })),
     )?;
     println!(
@@ -8274,6 +8331,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
             "receive_descriptor": desc_b64,
             "asset": "wsol",
             "amount": "50000000", // 0.05 wSOL
+            "note_salt": hex_encode(&{ let mut s = [0u8; 24]; OsRng.fill_bytes(&mut s); s }),
         })),
     )?;
     println!(
@@ -8808,11 +8866,20 @@ mod tests {
         let mut body = json!({"ownerRoot5": hex_encode(&desc.owner_root), "amount": "25", "asset": "usdc"});
         assert_eq!(handle_faucet(&state, &body).0, 400);
         body["receive_descriptor"] = json!(BASE64.encode(desc.encode()));
+        body["pool_scope"] = json!(hex_encode(&scope));
+        let (status, reply) = handle_faucet(&state, &body);
+        assert_eq!((status, &reply["error"]), (400, &json!("note_salt must be 48 hex digits drawn by the wallet")));
+        let salt = [0x5A; 24];
+        body["note_salt"] = json!(hex_encode(&salt));
         body["pool_scope"] = json!(hex_encode(&[22; 32]));
         assert_eq!(handle_faucet(&state, &body).0, 400);
         body["pool_scope"] = json!(hex_encode(&scope));
         let (status, reply) = handle_faucet(&state, &body);
         assert_eq!(status, 200, "{reply}");
+        // The deposit is the note the wallet can compute from its own salt.
+        let mint = Address::from_str(&state.lock().unwrap().cfg.usdc.mint).unwrap();
+        let expected = DrgPool5Note::standard(mint.to_bytes(), 25, desc.owner_root, salt);
+        assert_eq!(reply["note_cm"], json!(hex_encode(&expected.commitment())));
         let ledger = load_persisted_ledger_strict(dir.path()).unwrap();
         assert_eq!(ledger.leaves.len(), 1);
         let memo = BASE64.decode(&ledger.drgdisc2_memos_b64[0]).unwrap();
@@ -10615,6 +10682,39 @@ mod tests {
         }
     }
 
+    /// The Spine route has no payout leg, so it refuses a public amount before any proof work.
+    /// The direct route records the settlement as a withdrawal and returns the amount it paid.
+    #[test]
+    fn public_withdrawal_settles_only_on_pool5_and_is_labelled() {
+        let (_dir, state) = test_daemon_state();
+        let pool_scope = hex_decode_fixed::<32>(&state.lock().unwrap().cfg.pool_scope_hex).unwrap();
+        let root = state.lock().unwrap().tree.root();
+        let mut stmt = joinsplit_public(root, 0x30, pool_scope);
+        stmt.public_withdraw_amount = 7;
+        let proved = ProvedSlab {
+            vk_digest: [1; 32], statements_root: [2; 32], batch_count: 1,
+            security_tier: SolanaSecurityTier::Standard128.tag(), proof_bytes: vec![0; 8],
+        };
+        let body = json!({
+            "settlement_mode": "layerless_spine", "output_tree": "layerless_spine",
+            "joinsplit": joinsplit_json(&stmt, &proved), "memo_hash": hex_encode(&[0x44; 32]),
+        });
+        let (status, reply) = handle_relay_joinsplit(&state, &body);
+        assert_eq!(status, 400);
+        assert_eq!(reply["error"], "public withdrawal requires settlement_mode direct_l1");
+
+        let mut st = state.lock().unwrap();
+        st.commit_joinsplit_outputs(
+            JoinSplitSettlement::DirectL1, LeafTree::Pool5L1, &stmt, fixture_pair(LeafTree::Pool5L1), "exit-sig",
+        ).unwrap();
+        stmt = joinsplit_public(st.tree.root(), 0x50, pool_scope);
+        st.commit_joinsplit_outputs(
+            JoinSplitSettlement::DirectL1, LeafTree::Pool5L1, &stmt, fixture_pair(LeafTree::Pool5L1), "send-sig",
+        ).unwrap();
+        let kinds: Vec<_> = st.ledger.recent_txs.iter().map(|t| (t.tx_signature.as_str(), t.kind.as_str())).collect();
+        assert_eq!(kinds, [("exit-sig", "withdraw_direct_l1"), ("send-sig", "joinsplit_direct_l1")]);
+    }
+
     #[test]
     fn layerless_spine_joinsplit_outputs_keep_pool5_parity_across_restart() {
         let (dir, state) = test_daemon_state();
@@ -11106,7 +11206,7 @@ mod tests {
             .collect()
     }
 
-    fn fixture_pair(tree: LeafTree) -> Box<DiscoveryPair> {
+    pub(super) fn fixture_pair(tree: LeafTree) -> Box<DiscoveryPair> {
         use dreggference_wire::pool5_discovery::frame_v3;
         let mut envelope = vec![0; NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES];
         envelope[..8].copy_from_slice(b"DRGDISC2");
