@@ -85,7 +85,7 @@ theorem conc_cont {env : Env} {ev : Option Steps} :
 
 theorem conc_at {ev : Option Steps} {ps : List Nat} {σ σ₁ : SymState} {g : Tree → Tree}
     (h : conc ev ps σ = (g, σ₁)) : σ₁.pc = σ.pc ∧ σ₁.stack.length = σ.stack.length := by
-  obtain ⟨⟨st, rfl, hl⟩, _⟩ := conc_cont (env := ⟨default, fun _ => 0, fun _ => 0, fun _ => []⟩) ps σ h
+  obtain ⟨⟨st, rfl, hl⟩, _⟩ := conc_cont (env := { ctx := default, store := fun _ => 0 }) ps σ h
   exact ⟨rfl, hl⟩
 
 /-! ## `EXP` at the size of one execution -/
@@ -193,7 +193,6 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       cases h
       exact (calldatacopy_lifts hat heq hlen).cont hk
     · cases h
-    · cases h
   · split at h
     · rename_i d o n rest heq
       split at h
@@ -259,9 +258,12 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · cases h
     · cases h
   · split at h
-    · rename_i hroom
-      cases h
-      exact (msize_lifts hat hroom).cont hk
+    · rename_i m hms
+      split at h
+      · rename_i hroom
+        cases h
+        exact (msize_lifts hms hat hroom).cont hk
+      · cases h
     · cases h
   · split at h
     · rename_i hroom
@@ -780,6 +782,12 @@ theorem Tree.run_ne_off (env : Env) : ∀ (t : Tree), t.closed = true → ∀ e,
   intro t
   induction t with
   | charge n k ih =>
+    intro hc e
+    simp only [Tree.run]
+    split
+    · exact ih hc _
+    · exact fun h => by cases h
+  | grow n sz rs k ih =>
     intro hc e
     simp only [Tree.run]
     split

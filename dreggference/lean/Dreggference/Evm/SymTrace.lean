@@ -31,7 +31,7 @@ set_option autoImplicit false
 
 /-- Every guard of the tree holds in `env`. -/
 def Tree.Described (env : Env) : Tree → Prop
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.Described env
   | .branch _ nz z => nz.Described env ∧ z.Described env
   | .guard c d k => decide (c.eval env ≠ 0) = d ∧ k.Described env
@@ -39,7 +39,7 @@ def Tree.Described (env : Env) : Tree → Prop
 
 /-- The tree has no observing instruction. -/
 def Tree.effFree : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.effFree
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.effFree
   | .branch _ nz z => nz.effFree && z.effFree
   | .eff _ _ _ _ | .extcopy _ _ _ _ | .call _ _ _ _ _ _ _ => false
   | .ret _ _ | .revert _ _ | .stop | .selfdestruct _ _ | .invalid => true
@@ -50,6 +50,12 @@ theorem Tree.run_ne_off_of_described (env : Env) :
   intro t
   induction t with
   | charge n k ih =>
+    intro hd hf e
+    simp only [Tree.run]
+    split
+    · exact ih hd hf _
+    · exact fun h => by cases h
+  | grow n sz rs k ih =>
     intro hd hf e
     simp only [Tree.run]
     split
@@ -96,7 +102,7 @@ theorem Tree.run_ne_off_of_described (env : Env) :
 
 /-- `Tree.Described` as a function. -/
 def Tree.holds (env : Env) : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.holds env
   | .branch _ nz z => nz.holds env && z.holds env
   | .guard c d k => (decide (c.eval env ≠ 0) == d) && k.holds env
@@ -106,6 +112,7 @@ theorem Tree.holds_iff (env : Env) : ∀ t : Tree, t.holds env = true ↔ t.Desc
   intro t
   induction t with
   | charge _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
+  | grow _ _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | sload _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | sstore _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
   | log _ _ k ih => simp only [Tree.holds, Tree.Described]; exact ih
@@ -143,9 +150,13 @@ def Data.obsBelow (n : Nat) : Data → Bool
   | .part e _ _ ws => e.obsBelow n && ws.obsBelow n
   | .cd b _ _ ws => b.obsBelow n && ws.obsBelow n
   | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.obsBelow n
+  | .mem h c _ _ ws => h.obsBelow n && c.obsBelow n && ws.obsBelow n
 def Store.obsBelow (n : Nat) : Store → Bool
   | .init => true
   | .write h k v => h.obsBelow n && k.obsBelow n && v.obsBelow n
+def Mem.obsBelow (n : Nat) : Mem → Bool
+  | .zero | .entry _ => true
+  | .write h c _ d => h.obsBelow n && c.obsBelow n && d.obsBelow n
 end
 
 mutual
@@ -212,6 +223,10 @@ theorem Data.bytes_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n
     simp only [Data.obsBelow] at hb
     simp only [Data.bytes]
     rw [Data.bytes_obs h ws hb]
+  | .mem hm c _ _ ws, hb => by
+    simp only [Data.obsBelow, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Mem.byte_obs h hm hb.1.1, Expr.eval_obs h c hb.1.2, Data.bytes_obs h ws hb.2]
 theorem Store.eval_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
     ∀ s : Store, s.obsBelow n = true → s.eval { F with obs := ob } = s.eval F
   | .init, _ => rfl
@@ -220,6 +235,15 @@ theorem Store.eval_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n
     funext x
     simp only [Store.eval]
     rw [Expr.eval_obs h k hb.1.2, Expr.eval_obs h v hb.2, Store.eval_obs h hs hb.1.1]
+theorem Mem.byte_obs {F : Env} {ob : Nat → U256} {n : Nat} (h : ∀ j, j < n → ob j = F.obs j) :
+    ∀ m : Mem, m.obsBelow n = true → m.byte { F with obs := ob } = m.byte F
+  | .zero, _ => rfl
+  | .entry _, _ => rfl
+  | .write hm c _ d, hb => by
+    simp only [Mem.obsBelow, Bool.and_eq_true] at hb
+    funext j
+    simp only [Mem.byte]
+    rw [Mem.byte_obs h hm hb.1.1, Expr.eval_obs h c hb.1.2, Data.bytes_obs h d hb.2]
 end
 
 /-! ## Shared subterms as definitions -/
@@ -253,7 +277,7 @@ theorem le_bumpPast : ∀ (out : List Nat) (m : Nat), m ≤ bumpPast m out
 /-- Read from `m`, the first observation index not taken: the first index not taken after the
 tree. A branch is read through its nonzero side, then its zero side. -/
 def Tree.next : Nat → Tree → Nat
-  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.next m
+  | m, .charge _ k | m, .grow _ _ _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.next m
   | m, .eff _ _ out k => k.next (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.next (max m (i + 1))
   | m, .extcopy _ _ i k => k.next (max m (i + 1))
@@ -267,7 +291,7 @@ def Tree.next : Nat → Tree → Nat
 /-- `env`, with each definition of the tree read from `m` (`letOf`) setting its observation to
 its expression's value there. -/
 def Tree.canon : Env → Nat → Tree → Env
-  | env, m, .charge _ k | env, m, .sload _ k | env, m, .sstore _ _ k | env, m, .log _ _ k =>
+  | env, m, .charge _ k | env, m, .grow _ _ _ k | env, m, .sload _ k | env, m, .sstore _ _ k | env, m, .log _ _ k =>
     k.canon env m
   | env, m, .eff _ _ out k => k.canon env (bumpPast m out)
   | env, m, .call _ _ _ _ i _ k => k.canon env (max m (i + 1))
@@ -281,7 +305,7 @@ def Tree.canon : Env → Nat → Tree → Env
 
 /-- The observation indices the tree read from `m` defines. -/
 def Tree.defs : Nat → Tree → List Nat
-  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.defs m
+  | m, .charge _ k | m, .grow _ _ _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.defs m
   | m, .eff _ _ out k => k.defs (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.defs (max m (i + 1))
   | m, .extcopy _ _ i k => k.defs (max m (i + 1))
@@ -294,7 +318,7 @@ def Tree.defs : Nat → Tree → List Nat
 
 /-- Every definition of the tree read from `m` reads only observations before its own. -/
 def Tree.fresh : Nat → Tree → Bool
-  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.fresh m
+  | m, .charge _ k | m, .grow _ _ _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.fresh m
   | m, .eff _ _ out k => k.fresh (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.fresh (max m (i + 1))
   | m, .extcopy _ _ i k => k.fresh (max m (i + 1))
@@ -307,7 +331,7 @@ def Tree.fresh : Nat → Tree → Bool
 
 /-- Every guard of the tree read from `m` that is not a definition holds in `F`. -/
 def Tree.Conds (F : Env) : Nat → Tree → Prop
-  | m, .charge _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.Conds F m
+  | m, .charge _ k | m, .grow _ _ _ k | m, .sload _ k | m, .sstore _ _ k | m, .log _ _ k => k.Conds F m
   | m, .eff _ _ out k => k.Conds F (bumpPast m out)
   | m, .call _ _ _ _ i _ k => k.Conds F (max m (i + 1))
   | m, .extcopy _ _ i k => k.Conds F (max m (i + 1))
@@ -321,7 +345,7 @@ def Tree.Conds (F : Env) : Nat → Tree → Prop
 theorem Tree.le_next : ∀ (t : Tree) (m : Nat), m ≤ t.next m := by
   intro t
   induction t with
-  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+  | charge _ k ih | grow _ _ _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
     intro m; simp only [Tree.next]; exact ih m
   | eff _ _ out k ih =>
     intro m; simp only [Tree.next]; exact Nat.le_trans (le_bumpPast out m) (ih _)
@@ -345,7 +369,7 @@ theorem Tree.canon_eq : ∀ (t : Tree) (env : Env) (m : Nat),
     t.canon env m = { env with obs := (t.canon env m).obs } := by
   intro t
   induction t with
-  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+  | charge _ k ih | grow _ _ _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
     intro env m; simp only [Tree.canon]; exact ih env m
   | eff _ _ out k ih => intro env m; simp only [Tree.canon]; exact ih env _
   | call _ _ _ _ i _ k ih => intro env m; simp only [Tree.canon]; exact ih env _
@@ -372,7 +396,7 @@ theorem Tree.canon_obs_lt : ∀ (t : Tree) (env : Env) (m j : Nat), j < m →
     (t.canon env m).obs j = env.obs j := by
   intro t
   induction t with
-  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+  | charge _ k ih | grow _ _ _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
     intro env m j hj; simp only [Tree.canon]; exact ih env m j hj
   | eff _ _ out k ih =>
     intro env m j hj; simp only [Tree.canon]
@@ -405,7 +429,7 @@ theorem Tree.canon_obs_undef : ∀ (t : Tree) (env : Env) (m j : Nat), j ∉ t.d
     (t.canon env m).obs j = env.obs j := by
   intro t
   induction t with
-  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+  | charge _ k ih | grow _ _ _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
     intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env m j hj
   | eff _ _ out k ih =>
     intro env m j hj; simp only [Tree.canon]; simp only [Tree.defs] at hj; exact ih env _ j hj
@@ -446,7 +470,7 @@ theorem Tree.described_of : ∀ (t : Tree) (env : Env) (m : Nat) (F : Env), t.fr
     F = { env with obs := F.obs } → t.Conds F m → t.Described F := by
   intro t
   induction t with
-  | charge _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
+  | charge _ k ih | grow _ _ _ k ih | sload _ k ih | sstore _ _ k ih | log _ _ k ih =>
     intro env m F hf hF he hc
     simp only [Tree.fresh, Tree.next, Tree.canon, Tree.Conds] at hf hF hc
     exact ih env m F hf hF he hc

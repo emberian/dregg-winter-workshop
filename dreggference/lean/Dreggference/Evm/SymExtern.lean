@@ -102,10 +102,10 @@ theorem Match.applyReadTouch {env : Env} {σ : SymState} {s : Frame.State} (h : 
     h.aligned, fun hc k => by rw [hworld]; exact h.store hc k, fun j hj => by rw [hmach]; exact h.rd j hj⟩
 
 /-- The symbolic state after `EXTCODECOPY`. -/
-def extcopyPost (σ : SymState) (rest : List Expr) (d n : Nat) : SymState :=
+def extcopyPost (σ : SymState) (rest : List Expr) (dx : Expr) (n : Nat) : SymState :=
   { σ with pc := σ.pc + 1, stack := rest, obs := σ.obs + 1
-           mem := (d % W, Data.mkRd σ.obs 0 (n % W) .nil) :: σ.mem
-           msize := memorySizeAfterAccess σ.msize (d % W) (n % W) }
+           mem := σ.mem.put dx (Data.mkRd σ.obs 0 (n % W) .nil)
+           msize := σ.msize.grow dx (n % W) }
 
 /-- **`EXTCODECOPY` is its `extcopy` node.** With the destination, the code offset and the size
 literal, every frame state that is the symbolic state runs as the node does wherever the node
@@ -115,11 +115,11 @@ row's. Who discharges the hypotheses: `hat` the code's decoder (`Reads`), `hσ` 
 `plainStep`, `hk` the lift of the rest of the code. -/
 theorem extcopy_cont {env : Env} {σ : SymState} {k : Tree}
     (hat : PlainOp.At env.ctx.code σ.pc .extcodecopy)
-    {ax : Expr} {d o n : Nat} {rest : List Expr} (hσ : σ.stack = ax :: .lit d :: .lit o :: .lit n :: rest)
-    (hk : Cont env (extcopyPost σ rest d n) k) :
-    Cont env σ (.extcopy [ax, .lit d, .lit o, .lit n] σ.msize σ.obs k) := by
+    {ax dx : Expr} {o n : Nat} {rest : List Expr} (hσ : σ.stack = ax :: dx :: .lit o :: .lit n :: rest)
+    (hk : Cont env (extcopyPost σ rest dx n) k) :
+    Cont env σ (.extcopy [ax, dx, .lit o, .lit n] σ.msize σ.obs k) := by
   intro s hm
-  have hs : s.machine.stack = ax.eval env :: Nat.toU256 d :: Nat.toU256 o :: Nat.toU256 n ::
+  have hs : s.machine.stack = ax.eval env :: dx.eval env :: Nat.toU256 o :: Nat.toU256 n ::
       rest.map (Expr.eval env) := by rw [hm.stack, hσ]; rfl
   have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok (Step.ofHalt (σ.pc + 1)
       (PlainOp.stepCore σ.pc env.ctx s .extcodecopy)) := by
@@ -130,22 +130,22 @@ theorem extcopy_cont {env : Env} {σ : SymState} {k : Tree}
     fun _ _ => rfl
   simp only [Tree.run, List.map_cons, List.map_nil, List.getD_cons_succ, List.getD_cons_zero]
   rw [hcore, hcore]
-  let B : Frame.State := bareCall (strip s) [ax.eval env, (Expr.lit d).eval env, (Expr.lit o).eval env,
-    (Expr.lit n).eval env] σ.msize 0 []
-  have hB : B.machine.stack = ax.eval env :: Nat.toU256 d :: Nat.toU256 o :: Nat.toU256 n :: [] := rfl
+  let B : Frame.State := bareCall (strip s) [ax.eval env, dx.eval env, (Expr.lit o).eval env,
+    (Expr.lit n).eval env] (σ.msize.eval env) 0 []
+  have hB : B.machine.stack = ax.eval env :: dx.eval env :: Nat.toU256 o :: Nat.toU256 n :: [] := rfl
   have hBsz : B.machine.memory.size = s.machine.memory.size := by
-    show (callMem σ.msize 0 []).size = _
+    show (callMem (σ.msize.eval env) 0 []).size = _
     rw [hm.size]; rfl
   have hv : B.readView = s.readView := rfl
-  rw [show bareCall (strip s) [ax.eval env, (Expr.lit d).eval env, (Expr.lit o).eval env,
-    (Expr.lit n).eval env] σ.msize 0 [] = B from rfl]
+  rw [show bareCall (strip s) [ax.eval env, dx.eval env, (Expr.lit o).eval env,
+    (Expr.lit n).eval env] (σ.msize.eval env) 0 [] = B from rfl]
   unfold Frame.State.liftRead
   rw [extcopy_closed _ _ _ _ hs, extcopy_closed _ _ _ _ hB, hv, hBsz]
   have hgB : B.machine.gasLeft = s.machine.gasLeft := rfl
   rw [hgB]
   simp only [Expr.eval, lit_toNat]
   by_cases hg : extcopyCost env.ctx.block.rules env.ctx s.readView (ax.eval env).toAddress
-      s.machine.memory.size (d % W) (n % W) ≤ s.machine.gasLeft
+      s.machine.memory.size ((dx.eval env).toNat) (n % W) ≤ s.machine.gasLeft
   · simp only [hg, ite_true, Res.cont]
     have hlen := length_extcopyBytes s.readView (ax.eval env).toAddress (o % W) (n % W)
     split
@@ -153,7 +153,7 @@ theorem extcopy_cont {env : Env} {σ : SymState} {k : Tree}
       have hbytes : extcopyBytes s.readView (ax.eval env).toAddress (o % W) (n % W) = env.rd σ.obs := by
         have h1 := hc.1
         simp only [applyReadTouch_withMachine] at h1
-        have h2 := sliceD_write B.machine.memory (d % W)
+        have h2 := sliceD_write B.machine.memory ((dx.eval env).toNat)
           (extcopyBytes s.readView (ax.eval env).toAddress (o % W) (n % W))
         rw [hlen] at h2
         exact h2.symm.trans h1
@@ -162,16 +162,18 @@ theorem extcopy_cont {env : Env} {σ : SymState} {k : Tree}
         · rfl
         · show rest.length ≤ 1024
           have := hm.len; rw [hσ] at this; simp at this; omega
-        · show mb (s.machine.memory.write (d % W) _) = memByte env ((d % W, Data.mkRd σ.obs 0 (n % W) .nil) :: σ.mem)
+        · show mb (s.machine.memory.write (dx.eval env).toNat _) = (σ.mem.put dx (Data.mkRd σ.obs 0 (n % W) .nil)).byte env
           have e2 : (Data.mkRd σ.obs 0 (n % W) .nil).bytes env = env.rd σ.obs := by
             rw [Data.mkRd_bytes]
             show Jaune.List.sliceD (env.rd σ.obs) 0 (n % W) 0 ++ [] = _
             rw [List.append_nil, sliceD_full _ (by rw [hc.2])]
           rw [← mb_write_data hm.mem, e2, hbytes]
-        · show (s.machine.memory.write (d % W) _).size = _
+        · show (s.machine.memory.write ((dx.eval env).toNat) _).size = _
           rw [MemoryEffect.write_size (by rw [hm.size]; exact hm.aligned), hlen, hm.size]
-          rfl
-        · exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
+          show _ = (σ.msize.grow dx (n % W)).eval env
+          rw [Size.eval_grow]
+        · show 32 ∣ (σ.msize.grow dx (n % W)).eval env
+          rw [Size.eval_grow]; exact MemoryEffect.memorySizeAfterAccess_dvd _ _ hm.aligned
         · exact hm.store
         · exact hm.rd
       · simp only [applyReadTouch_withMachine, B, bareCall, ← strip_applyReadTouch]
@@ -445,11 +447,11 @@ theorem selfdestruct_cont {env : Env} {σ : SymState} (hat : HaltOp.At env.ctx.c
     (Frame.run_iff _ _).mp ⟨.halt (step_of_halt (r := ⟨σ.pc, env.ctx, s⟩) hat)⟩
   rw [hrun]
   have hs : s.machine.stack = x.eval env :: rest.map (Expr.eval env) := by rw [hm.stack, hσ]; rfl
-  have hR : CallRel (rest.map (Expr.eval env)) s.machine.memory (callMem σ.msize 0 []) s
-      (bareCall (strip s) [x.eval env] σ.msize 0 []) :=
+  have hR : CallRel (rest.map (Expr.eval env)) s.machine.memory (callMem (σ.msize.eval env) 0 []) s
+      (bareCall (strip s) [x.eval env] (σ.msize.eval env) 0 []) :=
     ⟨rfl, rfl, rfl, hs, rfl, rfl, rfl, by rw [hm.size]; rfl, rfl, rfl⟩
-  have hb : (bareCall (strip s) [x.eval env] σ.msize 0 []).machine.stack = [x.eval env] := rfl
-  show _ = Res.of (HaltOp.step env.ctx (bareCall (strip s) [x.eval env] σ.msize 0 []) .selfdestruct)
+  have hb : (bareCall (strip s) [x.eval env] (σ.msize.eval env) 0 []).machine.stack = [x.eval env] := rfl
+  show _ = Res.of (HaltOp.step env.ctx (bareCall (strip s) [x.eval env] (σ.msize.eval env) 0 []) .selfdestruct)
   rcases hsg : env.ctx.block.rules.stateGas with _ | state
   · exact (selfdestruct_rel env.ctx hsg _ hR hb).res
   · exact (selfdestructA_rel env.ctx state hsg _ hR hb).res

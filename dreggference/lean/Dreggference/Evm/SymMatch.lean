@@ -118,6 +118,9 @@ theorem Data.length_bytes (env : Env) : (d : Data) → (d.bytes env).length = d.
   | .zeros l ws => by
     show (List.replicate l 0 ++ ws.bytes env).length = l + ws.size
     rw [List.length_append, List.length_replicate, Data.length_bytes env ws]
+  | .mem h c o l ws => by
+    show ((List.range l).map _ ++ ws.bytes env).length = l + ws.size
+    rw [List.length_append, List.length_map, List.length_range, Data.length_bytes env ws]
 
 theorem Data.wordPart_bytes (env : Env) (e : Expr) (s l : Nat) (ws : Data) :
     (Data.wordPart e s l ws).bytes env = Jaune.List.sliceD (e.eval env).toBytes s l 0 ++ ws.bytes env := by
@@ -194,6 +197,24 @@ theorem Data.mkLit_bytes (env : Env) (bs : List UInt8) (ws : Data) :
       rw [List.append_assoc]
     · rfl
 
+theorem Data.mkMem_bytes (env : Env) (h : Mem) (c : Expr) (o l : Nat) (ws : Data) :
+    (Data.mkMem h c o l ws).bytes env =
+      (List.range l).map (fun k => h.byte env ((c.eval env).toNat + o + k)) ++ ws.bytes env := by
+  unfold Data.mkMem
+  split
+  · rename_i h0
+    subst h0
+    rfl
+  · rfl
+
+/-- The bytes `[a, a + l)` of a list given by its byte function. -/
+theorem map_range_drop_take {α : Type} (f : Nat → α) {n a : Nat} (h : a ≤ n) (l : Nat) :
+    (((List.range n).map f).drop a).take l = (List.range (min l (n - a))).map (fun k => f (a + k)) := by
+  apply List.ext_getElem
+  · simp
+  · intro i h1 h2
+    simp only [List.getElem_take, List.getElem_drop, List.getElem_map, List.getElem_range]
+
 theorem Data.mkZeros_bytes (env : Env) (l : Nat) (ws : Data) :
     (Data.mkZeros l ws).bytes env = List.replicate l 0 ++ ws.bytes env := by
   unfold Data.mkZeros
@@ -226,6 +247,9 @@ theorem Data.cat_bytes (env : Env) : (a b : Data) → (a.cat b).bytes env = a.by
   | .zeros l ws, b => by
     show (Data.mkZeros l (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
     rw [Data.mkZeros_bytes, Data.cat_bytes env ws b, List.append_assoc]
+  | .mem h c o l ws, b => by
+    show (Data.mkMem h c o l (ws.cat b)).bytes env = (_ ++ ws.bytes env) ++ _
+    rw [Data.mkMem_bytes, Data.cat_bytes env ws b, List.append_assoc]
 
 theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
     (d.slice a l).bytes env = ((d.bytes env).drop a).take l
@@ -315,6 +339,24 @@ theorem Data.slice_bytes (env : Env) : (d : Data) → (a l : Nat) →
       · simp only [h, ↓reduceIte]
         rw [Data.mkZeros_bytes, Data.slice_bytes env ws, List.drop_zero, List.drop_replicate,
           List.take_replicate]
+  | .mem h c o n ws, a, l => by
+    by_cases hl : l = 0
+    · subst hl; simp [Data.slice, Data.bytes]
+    · unfold Data.slice
+      rw [if_neg hl]
+      dsimp only
+      show _ = (((List.range n).map (fun k => h.byte env ((c.eval env).toNat + o + k)) ++
+        ws.bytes env).drop a).take l
+      rw [piece_drop_take (by rw [List.length_map, List.length_range])]
+      by_cases ha : n ≤ a
+      · simp only [ha, ↓reduceIte]; rw [Data.slice_bytes env ws]
+      · simp only [ha, ↓reduceIte]
+        rw [Data.mkMem_bytes, Data.slice_bytes env ws, List.drop_zero, map_range_drop_take _ (by omega)]
+        congr 1
+        apply List.map_congr_left
+        intro k _
+        congr 1
+        omega
 
 theorem wordOf_eval (env : Env) (d : Data) : (wordOf d).eval env = Bytes.toU256 (d.bytes env) := by
   unfold wordOf
@@ -335,80 +377,140 @@ theorem wordOf_eval (env : Env) (d : Data) : (wordOf d).eval env = Bytes.toU256 
 
 /-! ## The symbolic memory -/
 
-/-- The byte at `j` of the symbolic memory: the newest write that covers it, else zero. -/
-def memByte (env : Env) : List (Nat × Data) → Nat → UInt8
-  | [], _ => 0
-  | (o, d) :: rest, j =>
-    if o ≤ j ∧ j < o + d.size then (d.bytes env).getD (j - o) 0 else memByte env rest j
+/-- The bytes of a write at a literal offset over base zero. -/
+theorem Mem.byte_write_zero (env : Env) (h : Mem) (o : Nat) (d : Data) (j : Nat) :
+    (Mem.write h (.lit 0) o d).byte env j =
+      if o ≤ j ∧ j < o + d.size then (d.bytes env).getD (j - o) 0 else h.byte env j := by
+  simp only [Mem.byte, Expr.eval, toU256_zero_toNat, Nat.zero_add, Data.length_bytes]
 
-/-- **The lifter's read of a memory range is the bytes of the symbolic memory there.** -/
-theorem readData_bytes (env : Env) : ∀ (mem : List (Nat × Data)) (off len : Nat),
-    (readData mem off len).bytes env = (List.range len).map (fun k => memByte env mem (off + k))
-  | [], off, len => by
+/-- **The lifter's read at a literal offset is the bytes of the symbolic memory there.** -/
+theorem readLit_bytes (env : Env) : ∀ (h : Mem) (off len : Nat),
+    (readLit h off len).bytes env = (List.range len).map (fun k => h.byte env (off + k))
+  | .zero, off, len => by
     show (Data.mkZeros len .nil).bytes env = _
     rw [Data.mkZeros_bytes]
     apply List.ext_getElem
     · simp [Data.bytes]
     · intro i h1 h2
-      simp [memByte, Data.bytes]
-  | (o, d) :: rest, off, len => by
-    unfold readData
+      simp [Mem.byte, Data.bytes]
+  | .entry b, off, len => by
+    show (Data.mkMem _ _ off len .nil).bytes env = _
+    rw [Data.mkMem_bytes]
+    simp [Data.bytes, Expr.eval, toU256_zero_toNat]
+  | .write h c o d, off, len => by
+    unfold readLit
     split
-    · rename_i h
-      subst h
-      rfl
-    · rename_i hl
-      split
-      · rename_i hdis
-        rw [readData_bytes env rest off len]
-        apply List.map_congr_left
-        intro k hk
-        have hk' := List.mem_range.mp hk
-        simp only [memByte]
-        rw [if_neg (by omega)]
-      · rename_i hov
-        dsimp only
-        rw [Data.cat_bytes, Data.cat_bytes, readData_bytes env rest, readData_bytes env rest,
-          Data.slice_bytes, take_drop_eq_sliceD _ (by rw [Data.length_bytes]; omega), sliceD_eq_map,
-          Data.length_bytes]
-        have hsplit : len = (max off o - off) + ((min (off + len) (o + d.size) - max off o) +
-            (off + len - min (off + len) (o + d.size))) := by omega
-        conv => rhs; rw [hsplit]
-        simp only [List.range_add, List.map_append, List.map_map]
-        congr 1
-        · apply List.map_congr_left
-          intro k hk
-          have hk' := List.mem_range.mp hk
-          simp only [memByte]
-          rw [if_neg (by omega)]
-        congr 1
-        · rw [show min (min (off + len) (o + d.size) - max off o) (d.size - (max off o - o)) =
-            min (off + len) (o + d.size) - max off o by omega]
+    · split
+      · rename_i hl
+        subst hl
+        rfl
+      · rename_i hl
+        split
+        · rename_i hdis
+          rw [readLit_bytes env h off len]
           apply List.map_congr_left
           intro k hk
           have hk' := List.mem_range.mp hk
-          simp only [Function.comp, memByte]
-          rw [if_pos (by omega)]
+          rw [Mem.byte_write_zero, if_neg (by omega)]
+        · rename_i hov
+          dsimp only
+          rw [Data.cat_bytes, Data.cat_bytes, readLit_bytes env h, readLit_bytes env h,
+            Data.slice_bytes, take_drop_eq_sliceD _ (by rw [Data.length_bytes]; omega), sliceD_eq_map,
+            Data.length_bytes]
+          have hsplit : len = (max off o - off) + ((min (off + len) (o + d.size) - max off o) +
+              (off + len - min (off + len) (o + d.size))) := by omega
+          conv => rhs; rw [hsplit]
+          simp only [List.range_add, List.map_append, List.map_map]
           congr 1
-          omega
-        · apply List.map_congr_left
-          intro k hk
-          have hk' := List.mem_range.mp hk
-          simp only [Function.comp, memByte]
-          rw [if_neg (by omega)]
+          · apply List.map_congr_left
+            intro k hk
+            have hk' := List.mem_range.mp hk
+            rw [Mem.byte_write_zero, if_neg (by omega)]
           congr 1
-          omega
+          · rw [show min (min (off + len) (o + d.size) - max off o) (d.size - (max off o - o)) =
+              min (off + len) (o + d.size) - max off o by omega]
+            apply List.map_congr_left
+            intro k hk
+            have hk' := List.mem_range.mp hk
+            simp only [Function.comp]
+            rw [Mem.byte_write_zero, if_pos (by omega)]
+            congr 1
+            omega
+          · apply List.map_congr_left
+            intro k hk
+            have hk' := List.mem_range.mp hk
+            simp only [Function.comp]
+            rw [Mem.byte_write_zero, if_neg (by omega)]
+            congr 1
+            omega
+    · rw [Data.mkMem_bytes]
+      simp [Data.bytes, Expr.eval, toU256_zero_toNat]
 
-theorem readData_size (env : Env) (mem : List (Nat × Data)) (off len : Nat) :
-    (readData mem off len).size = len := by
-  rw [← Data.length_bytes env, readData_bytes, List.length_map, List.length_range]
+/-- The lifter's read at a computed offset is the bytes of the symbolic memory there. -/
+theorem readSym_bytes (env : Env) (h : Mem) (x : Expr) (len : Nat) :
+    (readSym h x len).bytes env = (List.range len).map (fun k => h.byte env ((x.eval env).toNat + k)) := by
+  unfold readSym
+  split
+  · rw [Data.mkZeros_bytes]
+    apply List.ext_getElem
+    · simp [Data.bytes]
+    · intro i h1 h2
+      simp [Mem.byte, Data.bytes]
+  · rename_i h' c d
+    split
+    · rename_i hc
+      obtain ⟨rfl, hle⟩ := hc
+      rw [Data.slice_bytes, List.drop_zero]
+      have hlen := Data.length_bytes env d
+      apply List.ext_getElem
+      · simp; omega
+      · intro i h1 h2
+        simp only [List.length_map, List.length_range] at h2
+        simp only [List.getElem_take, List.getElem_map, List.getElem_range, Mem.byte, Nat.add_zero]
+        rw [if_pos (by omega), Nat.add_sub_cancel_left, List.getD_eq_getElem?_getD,
+          List.getElem?_eq_getElem (by omega), Option.getD_some]
+    · rw [Data.mkMem_bytes]
+      simp [Data.bytes]
+  · rw [Data.mkMem_bytes]
+    simp [Data.bytes]
+
+/-- **The lifter's read of a memory range is the bytes of the symbolic memory there.** -/
+theorem readAt_bytes (env : Env) (h : Mem) (x : Expr) (len : Nat) :
+    (readAt h x len).bytes env = (List.range len).map (fun k => h.byte env ((x.eval env).toNat + k)) := by
+  unfold readAt
+  split
+  · rw [readLit_bytes]
+    simp only [Expr.eval, lit_toNat]
+  · exact readSym_bytes env h _ len
+
+theorem readAt_size (env : Env) (h : Mem) (x : Expr) (len : Nat) : (readAt h x len).size = len := by
+  rw [← Data.length_bytes env, readAt_bytes, List.length_map, List.length_range]
+
+theorem Size.eval_grow (env : Env) (s : Size) (x : Expr) (l : Nat) :
+    (s.grow x l).eval env = memorySizeAfterAccess (s.eval env) (x.eval env).toNat l := by
+  unfold Size.grow
+  split
+  · rename_i hl
+    subst hl
+    simp [memorySizeAfterAccess]
+  · split
+    · simp only [Size.eval, Expr.eval, lit_toNat]
+    · rfl
+
+theorem Size.eval_grows (env : Env) : ∀ (s : Size) (rs : List (Expr × Nat)),
+    (s.grows rs).eval env = memorySizeAfterAccesses (s.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+  | _, [] => rfl
+  | s, (x, l) :: rs => by
+    show ((s.grow x l).grows rs).eval env = _
+    rw [Size.eval_grows env _ rs, Size.eval_grow]
+    rfl
 
 structure Match (env : Env) (σ : SymState) (s : Frame.State) : Prop where
   stack : s.machine.stack = σ.stack.map (Expr.eval env)
   len : σ.stack.length ≤ 1024
-  mem : mb s.machine.memory = memByte env σ.mem
-  size : s.machine.memory.size = σ.msize
-  aligned : 32 ∣ σ.msize
+  mem : mb s.machine.memory = σ.mem.byte env
+  size : s.machine.memory.size = σ.msize.eval env
+  aligned : 32 ∣ σ.msize.eval env
   /-- Until a message call has run, the recipient's storage is the symbolic store. -/
   store : σ.called = false →
     ∀ k, (Jaune.State.get s.world.state env.ctx.recipient).storage.get k = σ.store.eval env k
@@ -488,31 +590,31 @@ theorem Guarded.cont {env : Env} {g : Tree → Tree} {D : Prop} (hg : Guarded en
 
 /-! ## Jaune's memory and the symbolic memory -/
 
-/-- **Jaune's read of a memory range is the lifter's read** (`readData`), for a memory whose
+/-- **Jaune's read of a memory range is the lifter's read** (`readAt`), for a memory whose
 bytes are the symbolic memory's. -/
-theorem read_of_match {env : Env} {σ : SymState} {m : Machine} (hm : mb m.memory = memByte env σ.mem)
-    (off len : Nat) : (m.memory.read off len).1 = (readData σ.mem off len).bytes env := by
-  rw [read_eq, hm, readData_bytes]
+theorem read_of_match {env : Env} {σ : SymState} {m : Machine} (hm : mb m.memory = σ.mem.byte env)
+    (x : Expr) (len : Nat) : (m.memory.read (x.eval env).toNat len).1 = (readAt σ.mem x len).bytes env := by
+  rw [read_eq, hm, readAt_bytes]
 
 /-- Jaune's read of a range, as the first `len` bytes of the words that cover it (`span`). -/
 theorem read_of_match_span {env : Env} {σ : SymState} {m : Machine}
-    (hm : mb m.memory = memByte env σ.mem) (off len : Nat) :
-    (m.memory.read off len).1 = ((readData σ.mem off (span len)).bytes env).take len := by
-  rw [read_eq, hm, readData_bytes, ← List.map_take, List.take_range,
+    (hm : mb m.memory = σ.mem.byte env) (x : Expr) (len : Nat) :
+    (m.memory.read (x.eval env).toNat len).1 = ((readAt σ.mem x (span len)).bytes env).take len := by
+  rw [read_eq, hm, readAt_bytes, ← List.map_take, List.take_range,
     Nat.min_eq_left (by unfold span; omega)]
 
 /-- The same, as the array slice a frame's memory read is. -/
 theorem sliceD_of_match {env : Env} {σ : SymState} {s : Frame.State} (hm : Match env σ s)
-    (off len : Nat) :
-    Jaune.Array.sliceD s.machine.memory.data off len 0 = (readData σ.mem off len).bytes env :=
-  read_of_match hm.mem off len
+    (x : Expr) (len : Nat) :
+    Jaune.Array.sliceD s.machine.memory.data (x.eval env).toNat len 0 = (readAt σ.mem x len).bytes env :=
+  read_of_match hm.mem x len
 
-/-- Writing a byte string's bytes is pushing it on the symbolic memory. -/
-theorem mb_write_data {env : Env} {mem : List (Nat × Data)} {m : Memory} (hm : mb m = memByte env mem)
-    (off : Nat) (x : Data) : mb (m.write off (x.bytes env)) = memByte env ((off, x) :: mem) := by
+/-- Writing a byte string's bytes at an offset word is writing it to the symbolic memory. -/
+theorem mb_write_data {env : Env} {h : Mem} {m : Memory} (hm : mb m = h.byte env)
+    (x : Expr) (d : Data) : mb (m.write (x.eval env).toNat (d.bytes env)) = (h.put x d).byte env := by
   funext j
-  rw [mb_write, Data.length_bytes, hm]
-  rfl
+  rw [mb_write, hm]
+  simp only [Mem.put, Mem.byte, offBase_toNat]
 
 /-! ## Stripped states -/
 

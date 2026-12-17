@@ -326,9 +326,13 @@ def Data.avoids (ns : List Nat) : Data → Bool
   | .part e _ _ ws => e.avoids ns && ws.avoids ns
   | .cd b _ _ ws => b.avoids ns && ws.avoids ns
   | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.avoids ns
+  | .mem h c _ _ ws => h.avoids ns && c.avoids ns && ws.avoids ns
 def Store.avoids (ns : List Nat) : Store → Bool
   | .init => true
   | .write h k v => h.avoids ns && k.avoids ns && v.avoids ns
+def Mem.avoids (ns : List Nat) : Mem → Bool
+  | .zero | .entry _ => true
+  | .write h c _ d => h.avoids ns && c.avoids ns && d.avoids ns
 end
 
 mutual
@@ -399,6 +403,10 @@ theorem Data.bytes_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     simp only [Data.avoids] at hb
     simp only [Data.bytes]
     rw [Data.bytes_avoids h ws hb]
+  | .mem hm c _ _ ws, hb => by
+    simp only [Data.avoids, Bool.and_eq_true] at hb
+    simp only [Data.bytes]
+    rw [Mem.byte_avoids h hm hb.1.1, Expr.eval_avoids h c hb.1.2, Data.bytes_avoids h ws hb.2]
 theorem Store.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     (h : ∀ j, j ∉ ns → ob j = F.obs j) :
     ∀ s : Store, s.avoids ns = true → s.eval { F with obs := ob } = s.eval F
@@ -408,6 +416,15 @@ theorem Store.eval_avoids {F : Env} {ob : Nat → U256} {ns : List Nat}
     funext x
     simp only [Store.eval]
     rw [Expr.eval_avoids h k hb.1.2, Expr.eval_avoids h v hb.2, Store.eval_avoids h hs hb.1.1]
+theorem Mem.byte_avoids {F : Env} {ob : Nat → U256} {ns : List Nat} (h : ∀ j, j ∉ ns → ob j = F.obs j) :
+    ∀ m : Mem, m.avoids ns = true → m.byte { F with obs := ob } = m.byte F
+  | .zero, _ => rfl
+  | .entry _, _ => rfl
+  | .write hm c _ d, hb => by
+    simp only [Mem.avoids, Bool.and_eq_true] at hb
+    funext j
+    simp only [Mem.byte]
+    rw [Mem.byte_avoids h hm hb.1.1, Expr.eval_avoids h c hb.1.2, Data.bytes_avoids h d hb.2]
 end
 
 /-- Each definition's observation is defined once, and its expression reads neither its own

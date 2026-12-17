@@ -66,6 +66,7 @@ def whyName : Stuck.Why → String
   | .stack => "stack"
   | .fork f => s!"needs {repr f}"
   | .jumpdest _ => "jump target"
+  | .size => "memory size not a literal"
 
 /-- The histogram key of a stop: the instruction and the reason. -/
 def stopKey (s : Stuck) : String :=
@@ -221,9 +222,9 @@ one literal byte string. -/
 def restartState (r : Frame.Running) : SymState :=
   let m := r.state.machine.memory
   let bytes := (List.range m.size).map fun i => m.data.getD i 0
-  let words : List (Nat × Data) := if m.size = 0 then [] else [(0, .lit bytes .nil)]
+  let words : Mem := if m.size = 0 then .zero else .write .zero (.lit 0) 0 (.lit bytes .nil)
   { pc := r.pc, stack := r.state.machine.stack.map (Sym.Expr.lit ·.toNat), mem := words,
-    msize := m.size, store := .init, obs := 0 }
+    msize := .lit m.size, store := .init, obs := 0 }
 
 /-- The environment of a stretch that starts at instruction `start`: the frame's call, the
 recipient's storage then, and the run's words and return data numbered from `start`. -/
@@ -325,11 +326,25 @@ def dataKey (erase : Bool) : Sym.Data → UInt64
   | .lit bs ws => mixHash (mixHash 35 (if erase then hash bs.length else hash bs)) (dataKey erase ws)
   | .rd j o l ws => mixHash (mixHash 36 (hash (j, o, l))) (dataKey erase ws)
   | .zeros l ws => mixHash (mixHash 37 (hash l)) (dataKey erase ws)
+  | .mem h c o l ws =>
+    mixHash (mixHash (mixHash 39 (memKey erase h)) (mixHash (exprKey erase c) (hash (o, l)))) (dataKey erase ws)
 /-- A hash of a store. -/
 def storeKey (erase : Bool) : Sym.Store → UInt64
   | .init => 41
   | .write h k v => mixHash (mixHash (mixHash 42 (storeKey erase h)) (exprKey erase k)) (exprKey erase v)
+/-- A hash of a memory. -/
+def memKey (erase : Bool) : Sym.Mem → UInt64
+  | .zero => 71
+  | .entry b => mixHash 72 (hash b)
+  | .write h c o d =>
+    mixHash (mixHash (mixHash 73 (memKey erase h)) (mixHash (exprKey erase c) (hash o))) (dataKey erase d)
 end
+
+/-- A hash of a memory size; with `erase`, a literal size hashes alike. -/
+def sizeKey (erase : Bool) : Size → UInt64
+  | .lit n => if erase then 81 else mixHash 81 (hash n)
+  | .entry b => mixHash 82 (hash b)
+  | .after s x l => mixHash (mixHash (mixHash 83 (sizeKey erase s)) (exprKey erase x)) (hash l)
 
 /-! The hashes above walk an expression as the tree it denotes. The lifter's expressions are graphs
 that share subterms (a `DUP` copies a pointer), and those of a Uniswap `mulDiv` block are
@@ -405,6 +420,10 @@ unsafe def dataKeyM (erase : Bool) (d : Sym.Data) : StateM KeyMemo UInt64 := do
     | .zeros l ws => do
       let ks ← dataKeyM erase ws
       pure (mixHash (mixHash 37 (hash l)) ks)
+    | .mem h c o l ws => do
+      let kc ← exprKeyM erase c
+      let ks ← dataKeyM erase ws
+      pure (mixHash (mixHash (mixHash 39 (memKey erase h)) (mixHash kc (hash (o, l)))) ks)
   modify fun (a, b, c) => (a, b.insert p h, c)
   return h
 unsafe def storeKeyM (erase : Bool) (s : Sym.Store) : StateM KeyMemo UInt64 := do
@@ -426,6 +445,10 @@ unsafe def exprsKeyM (erase : Bool) (acc : UInt64) (es : List Sym.Expr) : StateM
 
 unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt64
   | .charge n k => treeKeyM erase (mixHash (mixHash acc 51) (if erase then 0 else hash n)) k
+  | .grow n sz rs k => do
+    let a ← rs.foldlM (fun a r => do let k ← exprKeyM erase r.1; pure (mixHash (mixHash a k) (hash r.2)))
+      (mixHash (mixHash (mixHash acc 65) (if erase then 0 else hash n)) (sizeKey erase sz))
+    treeKeyM erase a k
   | .sload key k => do
     let kk ← exprKeyM erase key
     treeKeyM erase (mixHash (mixHash acc 52) kk) k
@@ -448,12 +471,12 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
     let a ← exprsKeyM erase (mixHash (mixHash (mixHash acc 57) (hash (opName (.next (.plain op))))) (hash out)) args
     treeKeyM erase a k
   | .extcopy args msize j k => do
-    let a ← exprsKeyM erase (mixHash (mixHash acc 63) (hash (if erase then (j, 0) else (j, msize)))) args
+    let a ← exprsKeyM erase (mixHash (mixHash (mixHash acc 63) (hash j)) (sizeKey erase msize)) args
     treeKeyM erase a k
   | .call op args msize input i n k => do
     let ki ← dataKeyM erase input
     let a ← exprsKeyM erase (mixHash (mixHash (mixHash (mixHash acc 58) (hash (opName (.next (.message op)))))
-        ki) (hash (if erase then (i, 0, 0) else (i, msize, n)))) args
+        ki) (mixHash (hash (if erase then (i, 0) else (i, n))) (sizeKey erase msize))) args
     treeKeyM erase a k
   | .ret d l => do
     let kd ← dataKeyM erase d
@@ -464,7 +487,7 @@ unsafe def treeKeyM (erase : Bool) (acc : UInt64) : Tree → StateM KeyMemo UInt
   | .stop => pure (mixHash acc 61)
   | .selfdestruct x msize => do
     let kx ← exprKeyM erase x
-    pure (mixHash (mixHash (mixHash acc 64) kx) (if erase then 0 else hash msize))
+    pure (mixHash (mixHash (mixHash acc 64) kx) (sizeKey erase msize))
   | .invalid => pure (mixHash acc 62)
 
 unsafe def treeKeyImpl (erase : Bool) (acc : UInt64) (t : Tree) : UInt64 :=
@@ -477,6 +500,9 @@ sides, the expressions' operations and the byte strings' layout are kept. -/
 @[implemented_by treeKeyImpl]
 def treeKey (erase : Bool) (acc : UInt64) : Tree → UInt64
   | .charge n k => treeKey erase (mixHash (mixHash acc 51) (if erase then 0 else hash n)) k
+  | .grow n sz rs k =>
+    treeKey erase (rs.foldl (fun a r => mixHash (mixHash a (exprKey erase r.1)) (hash r.2))
+      (mixHash (mixHash (mixHash acc 65) (if erase then 0 else hash n)) (sizeKey erase sz))) k
   | .sload key k => treeKey erase (mixHash (mixHash acc 52) (exprKey erase key)) k
   | .sstore key v k =>
     treeKey erase (mixHash (mixHash (mixHash acc 53) (exprKey erase key)) (exprKey erase v)) k
@@ -489,15 +515,15 @@ def treeKey (erase : Bool) (acc : UInt64) : Tree → UInt64
       (mixHash (mixHash (mixHash acc 57) (hash (opName (.next (.plain op))))) (hash out))) k
   | .extcopy args msize j k =>
     treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
-      (mixHash (mixHash acc 63) (hash (if erase then (j, 0) else (j, msize))))) k
+      (mixHash (mixHash (mixHash acc 63) (hash j)) (sizeKey erase msize))) k
   | .call op args msize input i n k =>
     treeKey erase (args.foldl (fun a e => mixHash a (exprKey erase e))
       (mixHash (mixHash (mixHash (mixHash acc 58) (hash (opName (.next (.message op)))))
-        (dataKey erase input)) (hash (if erase then (i, 0, 0) else (i, msize, n))))) k
+        (dataKey erase input)) (mixHash (hash (if erase then (i, 0) else (i, n))) (sizeKey erase msize)))) k
   | .ret d l => mixHash (mixHash (mixHash acc 59) (dataKey erase d)) (hash l)
   | .revert d l => mixHash (mixHash (mixHash acc 60) (dataKey erase d)) (hash l)
   | .stop => mixHash acc 61
-  | .selfdestruct x msize => mixHash (mixHash (mixHash acc 64) (exprKey erase x)) (if erase then 0 else hash msize)
+  | .selfdestruct x msize => mixHash (mixHash (mixHash acc 64) (exprKey erase x)) (sizeKey erase msize)
   | .invalid => mixHash acc 62
 
 /-- A frame that lifts whole, for the templates: its code's hash, its selector, its tree's hash

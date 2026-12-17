@@ -6,7 +6,7 @@ import Dreggference.Evm.SymSound
 # Segment templates agree with Jaune's frame run, one at a time and chained
 
 **One segment** (`seg_cut`, `seg_ends`): for every code (through `Reads`, so a code table of any
-bytes), every block start, entry depth and entry memory size, the template `segLiftAt` lifts
+bytes), every block start and entry depth, the template `segLiftAt` lifts
 describes Jaune's run of the frame from every state that matches the segment entry: where the
 lift reaches its cut, the template's tree before the cut followed by any tree that describes the
 run from the cut state describes the run from the start (`Cont`); where the block ends the frame,
@@ -15,8 +15,13 @@ the template describes the run outright.
 **The hand-off** (`link_match`): a frame state at a cut matches the next segment's entry when the
 next entry's stack words evaluate to the cut's (the stack links), its memory bytes are the cut's
 (the read/write table), its memory size is the cut's and its stack has the cut's length. For an
-instance entry `segEntryAt b` the stack condition is one equation per handed-in word
-(`entry_link`): `env.obs (b + j)` is the cut's word at depth `j`.
+instance entry `segEntryAt b` the conditions are one equation per handed-in word, `env.obs (b + j)`
+is the cut's word at depth `j`, and two for the memory: the snapshot `env.mem b` is the cut's
+memory bytes and `env.msize b` its size (`entry_link`).
+
+**Every frame state is a segment entry** (`entry_match`): a state whose stack has `depth` words
+matches `segEntryAt b pc depth` in the environment whose handed-in words are its stack words and
+whose snapshot `b` is its memory, so a template applies to every execution of its block.
 
 **The chain** (`Chain`, `Chain.cont`, `Chain.entry`): stages, each a lift from its entry that
 stops at a cut, linked to the next stage's entry, the last ending the frame, compose into one tree
@@ -41,17 +46,17 @@ open Jaune Sym
 the fork's instruction set; the continuation `k` by the next stage's statement. -/
 theorem seg_cut {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth msize : Nat} {st : Stuck}
-    (h : segLiftAt cfg getOp jumpOk b start depth msize = .error st) (k : Tree)
-    (hk : Cont env st.state k) : Cont env (segEntryAt b start depth msize) (st.pre k) :=
+    {b start depth : Nat} {st : Stuck}
+    (h : segLiftAt cfg getOp jumpOk b start depth = .error st) (k : Tree)
+    (hk : Cont env st.state k) : Cont env (segEntryAt b start depth) (st.pre k) :=
   lift_stuck hcfg hc none _ _ st h k hk
 
 /-- **One segment that ends the frame.** Hypotheses as for `seg_cut`. -/
 theorem seg_ends {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
     {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk)
-    {b start depth msize : Nat} {t : Tree}
-    (h : segLiftAt cfg getOp jumpOk b start depth msize = .ok t) :
-    Cont env (segEntryAt b start depth msize) t :=
+    {b start depth : Nat} {t : Tree}
+    (h : segLiftAt cfg getOp jumpOk b start depth = .ok t) :
+    Cont env (segEntryAt b start depth) t :=
   lift_cont hcfg hc none _ _ t h
 
 /-- A tree that describes the run from `σ'` describes it from `σ` when `σ` is at `σ'`'s program
@@ -70,7 +75,7 @@ by the links (one per handed word, `entry_link`), the memory equation by the rea
 segment's shape. -/
 theorem link_match {env : Env} {σ σ' : SymState} {s : Frame.State}
     (hstack : σ'.stack.map (Expr.eval env) = σ.stack.map (Expr.eval env))
-    (hmem : memByte env σ'.mem = memByte env σ.mem) (hsize : σ'.msize = σ.msize)
+    (hmem : σ'.mem.byte env = σ.mem.byte env) (hsize : σ'.msize.eval env = σ.msize.eval env)
     (hcalled : σ'.called = true) (hrd : σ'.rd = none) (hm : Match env σ s) : Match env σ' s where
   stack := by rw [hm.stack, hstack]
   len := by
@@ -90,13 +95,13 @@ theorem stackAtoms_eval (env : Env) (b depth : Nat) :
 /-- **The links of an instance entry.** The cut's stack has `depth` words, the instance's
 handed-in word `j` is the cut's word at depth `j`, the table's memory is the cut's, and the sizes
 agree: then the cut's states are the instance's entry states. -/
-theorem entry_link {env : Env} {σ : SymState} {b pc depth msize : Nat} {s : Frame.State}
+theorem entry_link {env : Env} {σ : SymState} {b pc depth : Nat} {s : Frame.State}
     (hlen : σ.stack.length = depth)
     (hwords : ∀ j (hj : j < depth), env.obs (b + j) = (σ.stack[j]'(hlen ▸ hj)).eval env)
-    (hmem : memByte env (segEntryAt b pc depth msize).mem = memByte env σ.mem)
-    (hsize : msize = σ.msize) (hm : Match env σ s) :
-    Match env (segEntryAt b pc depth msize) s := by
-  refine link_match ?_ hmem hsize rfl rfl hm
+    (hmem : env.mem b = σ.mem.byte env) (hsize : env.msize b = σ.msize.eval env)
+    (hm : Match env σ s) :
+    Match env (segEntryAt b pc depth) s := by
+  refine link_match ?_ (by funext j; exact congrFun hmem j) hsize rfl rfl hm
   show (stackAtoms b depth).map (Expr.eval env) = _
   rw [stackAtoms_eval]
   apply List.ext_getElem
@@ -126,20 +131,48 @@ theorem Chain.cont {env : Env} {σ : SymState} {t : Tree} (h : Chain env σ t) :
 /-- **A frame as a chain of segment instances.** A chain whose first entry is the instance entry
 of the block at pc 0 with an empty stack and memory describes the frame's run from its first
 instruction (the frame statement of `CallTree`, `Cont env .entry t`). -/
-theorem Chain.entry {env : Env} {b : Nat} {t : Tree} (h : Chain env (segEntryAt b 0 0 0) t) :
+theorem Chain.entry {env : Env} {b : Nat} {t : Tree} (h : Chain env (segEntryAt b 0 0) t)
+    (hmem : env.mem b = fun _ => 0) (hsize : env.msize b = 0) :
     Cont env .entry t := by
-  refine Cont.of_match (σ' := segEntryAt b 0 0 0) rfl (fun s hm => ?_) h.cont
-  exact link_match (σ := .entry) (σ' := segEntryAt b 0 0 0) (by simp [segEntryAt, stackAtoms, SymState.entry])
-    (by simp [segEntryAt, SymState.entry]) rfl rfl rfl hm
+  refine Cont.of_match (σ' := segEntryAt b 0 0) rfl (fun s hm => ?_) h.cont
+  exact link_match (σ := .entry) (σ' := segEntryAt b 0 0) (by simp [segEntryAt, stackAtoms, SymState.entry])
+    (by funext j; simp [segEntryAt, SymState.entry, Mem.byte, hmem])
+    (by simp [segEntryAt, SymState.entry, Size.eval, hsize]) rfl rfl hm
 
 /-- **A frame from its first instruction**, read off a chain: on every frame state at pc 0 with an
 empty stack and empty memory, Jaune's run agrees with the composed tree read against the
 recipient's storage at entry and any observations. -/
 theorem Chain.run {ctx : CallContext} {obs : Nat → U256} {rd : Nat → Bytes} {b : Nat} {t : Tree}
     (s : Frame.State)
-    (h : Chain { ctx, store := storeOf ctx s, obs, rd } (segEntryAt b 0 0 0) t)
+    (h : Chain { ctx, store := storeOf ctx s, obs, rd } (segEntryAt b 0 0) t)
     (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
     (Res.of (Frame.run ⟨0, ctx, s⟩)).Agrees (t.run { ctx, store := storeOf ctx s, obs, rd } (strip s)) :=
-  h.entry s (match_entry _ s hs hm rfl)
+  h.entry rfl rfl s (match_entry _ s hs hm rfl)
+
+/-- **Every frame state is a segment entry.** A frame state whose stack has `depth` words matches
+the instance entry `segEntryAt b pc depth` in every environment whose handed-in words
+`obs (b + j)` are its stack words and whose snapshot `b` is its memory (bytes and size). Who
+discharges the hypotheses: the instance's environment is built from the run (the handed-in words
+by the links, the snapshot by the read/write table at the segment's start). -/
+theorem entry_match {env : Env} {b pc depth : Nat} {s : Frame.State}
+    (hlen : s.machine.stack.length = depth)
+    (hwords : ∀ j (hj : j < depth), env.obs (b + j) = s.machine.stack[j]'(hlen ▸ hj))
+    (hmem : env.mem b = mb s.machine.memory) (hsize : env.msize b = s.machine.memory.size)
+    (hal : 32 ∣ s.machine.memory.size) (hroom : depth ≤ 1024) :
+    Match env (segEntryAt b pc depth) s where
+  stack := by
+    show _ = (stackAtoms b depth).map (Expr.eval env)
+    rw [stackAtoms_eval]
+    apply List.ext_getElem
+    · simp [hlen]
+    · intro j h1 h2
+      simp only [List.getElem_map, List.getElem_range]
+      exact (hwords j (by simpa using h2)).symm
+  len := by simp [segEntryAt, stackAtoms, hroom]
+  mem := by show _ = (Mem.entry b).byte env; funext j; simp [Mem.byte, hmem]
+  size := by show _ = (Size.entry b).eval env; simp [Size.eval, hsize]
+  aligned := by show 32 ∣ (Size.entry b).eval env; simp [Size.eval, hsize, hal]
+  store := by intro h; cases h
+  rd := by intro j h; cases h
 
 end Dreggference.Evm.Seg

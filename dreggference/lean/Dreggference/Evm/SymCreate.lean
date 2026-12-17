@@ -340,22 +340,22 @@ theorem resumedState_create_rel {t b : Frame.State} (h : CallRel rest M0 B0 t b)
 /-! ## A creation is its node -/
 
 /-- The symbolic state after a creation. -/
-def createPost (σ : SymState) (rest : List Expr) (io is i : Nat) : SymState :=
+def createPost (σ : SymState) (rest : List Expr) (io : Expr) (is i : Nat) : SymState :=
   { σ with pc := σ.pc + 1, stack := .obs i :: rest, obs := i + 1, rd := some i, called := true
-           msize := memorySizeAfterAccesses σ.msize [(io % W, is % W)] }
+           msize := σ.msize.grows [(io, is % W)] }
 
 /-- A creation's operands as the instruction reads them: the init code's offset and size, and no
 output range. -/
 theorem createArg_lits {env : Env} {op : MessageOp} {m : Nat} (hop : createArity op = some m)
-    {v : Expr} {io is : Nat} {more : List Expr} {args : List Expr}
-    (hargs : args = v :: .lit io :: .lit is :: more) (hn : args.length = m) :
-    callArg op (args.map (·.eval env)) 0 = io % W ∧ callArg op (args.map (·.eval env)) 1 = is % W ∧
+    {v io : Expr} {is : Nat} {more : List Expr} {args : List Expr}
+    (hargs : args = v :: io :: .lit is :: more) (hn : args.length = m) :
+    callArg op (args.map (·.eval env)) 0 = (io.eval env).toNat ∧ callArg op (args.map (·.eval env)) 1 = is % W ∧
       callArg op (args.map (·.eval env)) 3 = 0 := by
   subst hargs
   have hm : more.length + 3 = m := by simp at hn; omega
   cases op <;> simp only [createArity, Option.some.injEq, reduceCtorEq] at hop <;> subst hop <;>
     simp only [callArg, callInPos, List.map_cons, List.getD_cons_succ, List.getD_cons_zero] <;>
-    refine ⟨lit_toNat io, lit_toNat is, ?_⟩
+    refine ⟨trivial, lit_toNat is, ?_⟩
   · have : more = [] := List.eq_nil_of_length_eq_zero (by omega)
     subst this; simp [List.getD]; rfl
   · obtain ⟨x, rfl⟩ : ∃ x, more = [x] := by
@@ -366,18 +366,21 @@ theorem createArg_lits {env : Env} {op : MessageOp} {m : Nat} (hop : createArity
 /-- What the creator is after the creation, from the bare creator's state `b` the node goes on
 with: the frame matches the post-creation symbolic state wherever the node's checks pass. -/
 theorem match_post_create {env : Env} {σ : SymState} {s t b : Frame.State} {rest : List Expr}
-    {io is i : Nat} (hm : Match env σ s)
+    {io : Expr} {is i : Nat} (hm : Match env σ s)
     (hstack : t.machine.stack = b.machine.stack ++ rest.map (Expr.eval env))
     (hlen : rest.length < 1024) (hmem : mb t.machine.memory = mb s.machine.memory)
-    (hsize : t.machine.memory.size = memorySizeAfterAccesses σ.msize [(io % W, is % W)])
+    (hsize : t.machine.memory.size = memorySizeAfterAccesses (σ.msize.eval env) [((io.eval env).toNat, is % W)])
     (hrd : t.machine.returnData = env.rd i)
     (hc : b.machine.stack = [env.obs i] ∧ b.machine.returnData = env.rd i ∧ (env.rd i).length < W) :
     Match env (createPost σ rest io is i) t := by
   obtain ⟨hbs, _, hlt⟩ := hc
-  refine ⟨?_, ?_, hmem.trans hm.mem, hsize, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, hmem.trans hm.mem, ?_, ?_, ?_, ?_⟩
   · rw [hstack, hbs]; rfl
   · show rest.length + 1 ≤ 1024; omega
-  · exact MemoryEffect.memorySizeAfterAccesses_dvd _ hm.aligned
+  · show _ = (σ.msize.grows _).eval env
+    rw [hsize, Size.eval_grows]; rfl
+  · show 32 ∣ (σ.msize.grows _).eval env
+    rw [Size.eval_grows]; exact MemoryEffect.memorySizeAfterAccesses_dvd _ hm.aligned
   · intro h; cases h
   · intro j hj
     cases hj
@@ -394,9 +397,9 @@ discharges the hypotheses: `hat` the code's decoder (`Reads`), `hσ`, `hn` and `
 theorem create_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop : createArity op = some m)
     (hat : NextOp.At env.ctx.code σ.pc (.message op))
     {args rest : List Expr} (hσ : σ.stack = args ++ rest) (hn : args.length = m)
-    {v : Expr} {io is : Nat} {more : List Expr} (hargs : args = v :: .lit io :: .lit is :: more)
+    {v io : Expr} {is : Nat} {more : List Expr} (hargs : args = v :: io :: .lit is :: more)
     {i : Nat} {k : Tree} (hk : Cont env (createPost σ rest io is i) k) :
-    Cont env σ (.call op args σ.msize (readData σ.mem (io % W) (is % W)) i 0 k) := by
+    Cont env σ (.call op args σ.msize (readAt σ.mem io (is % W)) i 0 k) := by
   intro s hm
   obtain ⟨h0, h1, h3⟩ := createArg_lits (env := env) hop hargs hn
   have hm3 : 3 ≤ m := by rw [← hn, hargs]; simp
@@ -406,32 +409,32 @@ theorem create_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop 
     have := hm.len
     rw [hσ, List.length_append] at this; omega
   have hroom' : (rest.map (·.eval env)).length < 1024 := by simpa using hroom
-  have hl : ((readData σ.mem (io % W) (is % W)).bytes env).length = is % W := by
-    rw [Data.length_bytes, readData_size env]
+  have hl : ((readAt σ.mem io (is % W)).bytes env).length = is % W := by
+    rw [Data.length_bytes, readAt_size env]
   have hR : CallRel (rest.map (·.eval env)) s.machine.memory
-      (callMem σ.msize (callArg op (args.map (·.eval env)) 0)
-        ((readData σ.mem (io % W) (is % W)).bytes env)) s
-      (bareCall (strip s) (args.map (·.eval env)) σ.msize (callArg op (args.map (·.eval env)) 0)
-        ((readData σ.mem (io % W) (is % W)).bytes env)) :=
+      (callMem (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+        ((readAt σ.mem io (is % W)).bytes env)) s
+      (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+        ((readAt σ.mem io (is % W)).bytes env)) :=
     ⟨rfl, rfl, rfl, hs, rfl, rfl, rfl, hm.size, rfl, rfl⟩
   have hin : ∀ q, q < callArg op (args.map (·.eval env)) 1 →
       mb s.machine.memory (callArg op (args.map (·.eval env)) 0 + q) =
-        mb (callMem σ.msize (callArg op (args.map (·.eval env)) 0)
-          ((readData σ.mem (io % W) (is % W)).bytes env)) (callArg op (args.map (·.eval env)) 0 + q) := by
+        mb (callMem (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+          ((readAt σ.mem io (is % W)).bytes env)) (callArg op (args.map (·.eval env)) 0 + q) := by
     intro q hq
     rw [h1] at hq
     rw [h0, mb_callMem, hl]
-    by_cases hlt : io % W + q < σ.msize
-    · rw [if_pos ⟨hlt, by omega, by omega⟩, readData_bytes, congrFun hm.mem]
+    by_cases hlt : (io.eval env).toNat + q < σ.msize.eval env
+    · rw [if_pos ⟨hlt, by omega, by omega⟩, readAt_bytes, congrFun hm.mem]
       rw [Nat.add_sub_cancel_left]
       simp [List.getD_eq_getElem?_getD, List.getElem?_range hq]
     · rw [if_neg (by omega), mb_of_size_le _ (by rw [hm.size]; omega)]
   have hlen' : (args.map (·.eval env)).length = m := by rw [List.length_map, hn]
-  have hbs : (bareCall (strip s) (args.map (·.eval env)) σ.msize (callArg op (args.map (·.eval env)) 0)
-      ((readData σ.mem (io % W) (is % W)).bytes env)).machine.stack = args.map (·.eval env) := rfl
+  have hbs : (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+      ((readAt σ.mem io (is % W)).bytes env)).machine.stack = args.map (·.eval env) := rfl
   have hrel := createStep_rel (ctx := env.ctx) hop hR hbs hlen' hroom' hin
-  have hsz : (bareCall (strip s) (args.map (·.eval env)) σ.msize (callArg op (args.map (·.eval env)) 0)
-      ((readData σ.mem (io % W) (is % W)).bytes env)).machine.memory.size = σ.msize := rfl
+  have hsz : (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env) (callArg op (args.map (·.eval env)) 0)
+      ((readAt σ.mem io (is % W)).bytes env)).machine.memory.size = σ.msize.eval env := rfl
   rw [hsz, h0, h1] at hrel
   have hstep : step ⟨σ.pc, env.ctx, s⟩ = .ok ((MessageOp.step env.ctx s op).toStep (σ.pc + 1)) := by
     rw [step_of_next (r := ⟨σ.pc, env.ctx, s⟩) (n := .message op) hat]; rfl
@@ -440,8 +443,8 @@ theorem create_cont {env : Env} {σ : SymState} {op : MessageOp} {m : Nat} (hop 
   have hz : ∀ x : Nat, min 0 x = 0 := fun x => Nat.zero_min x
   simp only [hz, and_true]
   generalize MessageOp.step env.ctx s op = oT at hrel hstep
-  generalize MessageOp.step env.ctx (bareCall (strip s) (args.map (·.eval env)) σ.msize
-    (io % W) ((readData σ.mem (io % W) (is % W)).bytes env)) op = oB at hrel ⊢
+  generalize MessageOp.step env.ctx (bareCall (strip s) (args.map (·.eval env)) (σ.msize.eval env)
+    ((io.eval env).toNat) ((readAt σ.mem io (is % W)).bytes env)) op = oB at hrel ⊢
   cases oT with
   | done xT =>
     cases oB with

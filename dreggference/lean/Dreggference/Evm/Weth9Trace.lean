@@ -209,20 +209,19 @@ example : (exec { selector := some 0x2e1a7d4d, cdsize := some 36 }
 -- and in `trace`, along Jaune's run of `withdraw(0)`.
 #guard (traced withdrawCd 600).toOption.isSome
 
-/-- Stopped at the program counter `pc` at an `MSTORE` whose offset is not a literal. -/
-def stuckAtMstore (pc : Nat) : Except Stuck Tree → Bool
+/-- Stopped at the program counter `pc` at a `RETURN` whose length (operand 1) is not a literal. -/
+def stuckAtReturn (pc : Nat) : Except Stuck Tree → Bool
   | .error st =>
-    st.pc == pc && st.why == .literal 0 &&
+    st.pc == pc && st.why == .literal 1 &&
       match st.op with
-      | some (.next (.plain .mstore)) => true
+      | some (.halt .return_) => true
       | _ => false
   | _ => false
 
-set_option maxRecDepth 100000 in
-/-- `name()` stops in `exec` at an `MSTORE` at an offset computed from the stored string. -/
-example : stuckAtMstore 217 (exec { selector := some 0x06fdde03, cdsize := some 4 }
-    table.getOp table.jumpOk 600 .entry) = true := by
-  decide +kernel
+-- `name()` lifts in `exec` through its memory writes at offsets computed from the stored string
+-- and stops at the `RETURN` whose length is the string's, read from storage.
+#guard stuckAtReturn 326 (exec { selector := some 0x06fdde03, cdsize := some 4 }
+    table.getOp table.jumpOk 600 .entry)
 
 /-! ## The traced trees run as Jaune runs the call -/
 

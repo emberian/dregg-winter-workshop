@@ -9,9 +9,11 @@ stack, whatever bytes the row's effect writes (`MemoryEffect.apply`) and whateve
 the instruction is one `charge` of its base price and the extension of the ranges it touches,
 followed by the symbolic state whose memory has the bytes the effect leaves; `memory_halt` is the
 row whose effect does not apply (the return data bound). Each instruction is then one short
-lemma, at literal offsets and over any range: `MLOAD`, `MSTORE`, `MSTORE8`, `KECCAK256`,
-`CALLDATACOPY`, `CODECOPY` (given the code's table), `RETURNDATACOPY` (of known return data,
-with its bound as a branch) and `MCOPY`.
+lemma, at any offset word and over a range of literal length: `MLOAD`, `MSTORE`, `MSTORE8`,
+`KECCAK256`, `CALLDATACOPY`, `CODECOPY` (given the code's table), `RETURNDATACOPY` (of known
+return data, with its bound as a branch) and `MCOPY`. The charge is `chargeMem`: one `charge`
+where the size and offsets are literals, else `grow`, which runs as that charge
+(`chargeMem_run`).
 -/
 
 namespace Dreggference.Evm.Sym
@@ -73,6 +75,42 @@ theorem memory_charge {r : Frame.Running} {pc' : Nat} {row : MemoryRow} {env : E
     subst hp'
     exact Or.inr ⟨out, ⟨hout, hm'.symm, hrd⟩, hn, hk⟩
 
+theorem litRanges_eval (env : Env) : ∀ {rs : List (Expr × Nat)} {ls : List (Nat × Nat)},
+    litRanges rs = some ls → rs.map (fun r => ((r.1.eval env).toNat, r.2)) = ls
+  | [], _, h => by cases h; rfl
+  | (.lit o, l) :: rs, ls, h => by
+    rcases hr : litRanges rs with _ | ls'
+    · simp [litRanges, hr] at h
+    · simp only [litRanges, hr, Option.map_some, Option.some.injEq] at h
+      subst h
+      simp only [List.map_cons, Expr.eval, lit_toNat, litRanges_eval env hr]
+  | (.arg _ _, _) :: _, _, h | (.env _, _) :: _, _, h | (.obs _, _) :: _, _, h
+  | (.op1 _ _, _) :: _, _, h | (.op2 _ _ _, _) :: _, _, h | (.op3 _ _ _ _, _) :: _, _, h
+  | (.keccak _, _) :: _, _, h | (.load _ _, _) :: _, _, h | (.word _, _) :: _, _, h
+  | (.rdsize _, _) :: _, _, h => by simp [litRanges] at h
+
+/-- **`chargeMem` runs as the charge of its price in the environment.** -/
+theorem chargeMem_run (env : Env) (n : Nat) (s : Size) (rs : List (Expr × Nat)) (k : Tree)
+    (e : Frame.State) : (chargeMem n s rs k).run env e =
+      (Tree.charge (n + expCosts (s.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) k).run env e := by
+  rcases hl : litRanges rs with _ | ls
+  · cases s <;> simp only [chargeMem, hl] <;> rfl
+  · cases s
+    · simp only [chargeMem, hl]
+      rw [litRanges_eval env hl]
+      rfl
+    · simp only [chargeMem, hl]; rfl
+    · simp only [chargeMem, hl]; rfl
+
+/-- A node that runs as another describes the same instruction. -/
+theorem Lifts.congr {env : Env} {σ σ' : SymState} {f g : Tree → Tree} {G : Frame.State → Prop}
+    (hfg : ∀ k e, (f k).run env e = (g k).run env e) (h : Lifts env σ g σ' G) : Lifts env σ f σ' G := by
+  intro s hm
+  rcases h s hm with he | ⟨s', hn, hg, hng⟩
+  · exact Or.inl fun k => (hfg k _).trans (he k)
+  · exact Or.inr ⟨s', hn, fun hG => ⟨(hg hG).1, fun k => (hfg k _).trans ((hg hG).2 k)⟩,
+      fun hG k => (hfg k _).trans (hng hG k)⟩
+
 theorem step_plain_memory' {env : Env} {σ : SymState} {op : PlainOp} {row : MemoryRow}
     (hat : PlainOp.At env.ctx.code σ.pc op) (hf : PlainOp.family op = .memory row)
     (s : Frame.State) :
@@ -91,18 +129,18 @@ theorem memory_lifts {env : Env} {σ σ' : SymState} {op : PlainOp} {row : Memor
     (hargs : Jaune.Words.toList row.arity args = pre.map (Expr.eval env))
     (hroom : rest.length < 1024) {pushed : Option U256}
     (happ : ∀ s, Match env σ s → ∃ mem', row.effect.apply env.ctx.calldata env.ctx.code
-      s.machine.returnData args s.machine.memory = some (mem', pushed) ∧ mb mem' = memByte env σ'.mem)
+      s.machine.returnData args s.machine.memory = some (mem', pushed) ∧ mb mem' = σ'.mem.byte env)
     (hpc : σ'.pc = σ.pc + 1)
     (hstack : σ'.stack.map (Expr.eval env) = MemoryEffect.stackAfter pushed (rest.map (Expr.eval env)))
     (hlen : σ'.stack.length ≤ 1024)
-    (hsize : σ'.msize = memorySizeAfterAccesses σ.msize (row.effect.ranges args))
+    (hsize : σ'.msize.eval env = memorySizeAfterAccesses (σ.msize.eval env) (row.effect.ranges args))
     (hstore : σ'.store = σ.store) (hrd : σ'.rd = σ.rd)
     (hcalled : σ'.called = σ.called := by rfl) :
-    Lifts env σ (.charge (row.base args + expCosts σ.msize (row.effect.ranges args))) σ' := by
+    Lifts env σ (.charge (row.base args + expCosts (σ.msize.eval env) (row.effect.ranges args))) σ' := by
   refine Lifts.pure fun s hm => ?_
   obtain ⟨mem', happ', hmb⟩ := happ s hm
   have hc : s.machine.memoryExpansionCost (row.effect.ranges args) =
-      expCosts σ.msize (row.effect.ranges args) := by
+      expCosts (σ.msize.eval env) (row.effect.ranges args) := by
     show expCosts s.machine.memory.size _ = _
     rw [hm.size]
   have key := memory_charge (env := env) (r := ⟨σ.pc, env.ctx, s⟩)
@@ -148,82 +186,70 @@ theorem stack_room {σ : SymState} {pre rest : List Expr} (hσ : σ.stack = pre 
 
 theorem mstore_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .mstore)
-    {off : Nat} {x : Expr} {rest : List Expr} (hσ : σ.stack = .lit off :: x :: rest)
+    {x v : Expr} {rest : List Expr} (hσ : σ.stack = x :: v :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + expCost σ.msize (off % W) 32))
-      { σ with pc := σ.pc + 1, stack := rest, mem := (off % W, .cons x .nil) :: σ.mem,
-               msize := memorySizeAfterAccess σ.msize (off % W) 32 } := by
-  have e : mstoreRow.base (Nat.toU256 off, x.eval env) +
-      expCosts σ.msize (mstoreRow.effect.ranges (Nat.toU256 off, x.eval env)) =
-      Gas.veryLow + expCost σ.msize (off % W) 32 := by
-    show Gas.veryLow + expCosts σ.msize [((Nat.toU256 off).toNat, 32)] = _
-    rw [lit_toNat]; rfl
-  rw [← e]
-  refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := (off % W, .cons x .nil) :: σ.mem
-                    msize := memorySizeAfterAccess σ.msize (off % W) 32 })
-    hat mstore_family rfl (Nat.toU256 off, x.eval env) [.lit off, x] rest hσ rfl
-    (stack_room (pre := [.lit off, x]) hσ hlen (by simp)) (pushed := none) (fun s hm => ⟨_, rfl, ?_⟩) rfl rfl
-    (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccess σ.msize (Nat.toU256 off).toNat 32; rw [lit_toNat])
-    rfl rfl
-  show mb (s.machine.memory.write (Nat.toU256 off).toNat (x.eval env).toBytes) = _
-  rw [lit_toNat, show (x.eval env).toBytes = (Data.cons x .nil).bytes env from (List.append_nil _).symm]
+    Lifts env σ (chargeMem Gas.veryLow σ.msize [(x, 32)])
+      { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put x (.cons v .nil),
+               msize := σ.msize.grow x 32 } := by
+  refine Lifts.congr (chargeMem_run env _ _ _) ?_
+  refine memory_lifts (row := mstoreRow)
+    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put x (.cons v .nil)
+                    msize := σ.msize.grow x 32 })
+    hat mstore_family rfl (x.eval env, v.eval env) [x, v] rest hσ rfl
+    (stack_room (pre := [x, v]) hσ hlen (by simp)) (pushed := none) (fun s hm => ⟨_, rfl, ?_⟩) rfl rfl
+    (by rw [hσ] at hlen; simp at hlen ⊢; omega) (by rw [Size.eval_grow]; rfl) rfl rfl
+  show mb (s.machine.memory.write (x.eval env).toNat (v.eval env).toBytes) = _
+  rw [show (v.eval env).toBytes = (Data.cons v .nil).bytes env from (List.append_nil _).symm]
   exact mb_write_data hm.mem _ _
 
 theorem mload_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .mload)
-    {off : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: rest) (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + expCost σ.msize (off % W) 32))
-      { σ with pc := σ.pc + 1, stack := wordOf (readData σ.mem (off % W) 32) :: rest,
-               msize := memorySizeAfterAccess σ.msize (off % W) 32 } := by
-  have e : mloadRow.base (Nat.toU256 off) + expCosts σ.msize (mloadRow.effect.ranges (Nat.toU256 off)) =
-      Gas.veryLow + expCost σ.msize (off % W) 32 := by
-    show Gas.veryLow + expCosts σ.msize [((Nat.toU256 off).toNat, 32)] = _
-    rw [lit_toNat]; rfl
-  rw [← e]
-  refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := wordOf (readData σ.mem (off % W) 32) :: rest
-                    msize := memorySizeAfterAccess σ.msize (off % W) 32 })
-    hat mload_family rfl (Nat.toU256 off) [.lit off] rest hσ rfl
-    (stack_room (pre := [.lit off]) hσ hlen (by simp)) (pushed := some ((wordOf (readData σ.mem (off % W) 32)).eval env))
-    (fun s hm => ⟨(s.machine.memory.read (off % W) 32).2, ?_, ?_⟩) rfl rfl
-    (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccess σ.msize (Nat.toU256 off).toNat 32; rw [lit_toNat])
-    rfl rfl
-  · show some ((s.machine.memory.read (Nat.toU256 off).toNat 32).2,
-      some (Bytes.toU256 (s.machine.memory.read (Nat.toU256 off).toNat 32).1)) = _
-    rw [lit_toNat, read_of_match hm.mem, wordOf_eval]
+    {x : Expr} {rest : List Expr} (hσ : σ.stack = x :: rest) (hlen : σ.stack.length ≤ 1024) :
+    Lifts env σ (chargeMem Gas.veryLow σ.msize [(x, 32)])
+      { σ with pc := σ.pc + 1, stack := wordOf (readAt σ.mem x 32) :: rest,
+               msize := σ.msize.grow x 32 } := by
+  refine Lifts.congr (chargeMem_run env _ _ _) ?_
+  refine memory_lifts (row := mloadRow)
+    (σ' := { σ with pc := σ.pc + 1, stack := wordOf (readAt σ.mem x 32) :: rest
+                    msize := σ.msize.grow x 32 })
+    hat mload_family rfl (x.eval env) [x] rest hσ rfl
+    (stack_room (pre := [x]) hσ hlen (by simp)) (pushed := some ((wordOf (readAt σ.mem x 32)).eval env))
+    (fun s hm => ⟨(s.machine.memory.read (x.eval env).toNat 32).2, ?_, ?_⟩) rfl rfl
+    (by rw [hσ] at hlen; simp at hlen ⊢; omega) (by rw [Size.eval_grow]; rfl) rfl rfl
+  · show some ((s.machine.memory.read (x.eval env).toNat 32).2,
+      some (Bytes.toU256 (s.machine.memory.read (x.eval env).toNat 32).1)) = _
+    rw [read_of_match hm.mem, wordOf_eval]
   · exact (mb_extend _ _ _).trans hm.mem
 
 theorem keccak_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .keccak256)
-    {off len : Nat} {rest : List Expr} (hσ : σ.stack = .lit off :: .lit len :: rest)
+    {x : Expr} {len : Nat} {rest : List Expr} (hσ : σ.stack = x :: .lit len :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32 +
-      expCost σ.msize (off % W) (len % W)))
-      { σ with pc := σ.pc + 1, stack := .keccak (readData σ.mem (off % W) (len % W)) :: rest
-               msize := memorySizeAfterAccess σ.msize (off % W) (len % W) } := by
-  have e : keccakRow.base (Nat.toU256 off, Nat.toU256 len) +
-      expCosts σ.msize (keccakRow.effect.ranges (Nat.toU256 off, Nat.toU256 len)) =
-      Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32 + expCost σ.msize (off % W) (len % W) := by
+    Lifts env σ (chargeMem (Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32) σ.msize
+        [(x, len % W)])
+      { σ with pc := σ.pc + 1, stack := .keccak (readAt σ.mem x (len % W)) :: rest
+               msize := σ.msize.grow x (len % W) } := by
+  refine Lifts.congr (chargeMem_run env _ _ _) ?_
+  have e : keccakRow.base (x.eval env, Nat.toU256 len) +
+      expCosts (σ.msize.eval env) (keccakRow.effect.ranges (x.eval env, Nat.toU256 len)) =
+      Gas.keccak256 + Gas.keccak256Word * ceilDiv (len % W) 32 +
+        expCosts (σ.msize.eval env) ([(x, len % W)].map fun r => ((r.1.eval env).toNat, r.2)) := by
     show Gas.keccak256 + Gas.keccak256Word * ceilDiv (Nat.toU256 len).toNat 32 +
-      expCosts σ.msize [((Nat.toU256 off).toNat, (Nat.toU256 len).toNat)] = _
-    rw [lit_toNat, lit_toNat]; rfl
+      expCosts _ [((x.eval env).toNat, (Nat.toU256 len).toNat)] = _
+    rw [lit_toNat]; rfl
   rw [← e]
   refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := .keccak (readData σ.mem (off % W) (len % W)) :: rest
-                    msize := memorySizeAfterAccess σ.msize (off % W) (len % W) })
-    hat keccak_family rfl (Nat.toU256 off, Nat.toU256 len) [.lit off, .lit len] rest
-    hσ rfl (stack_room (pre := [.lit off, .lit len]) hσ hlen (by simp))
-    (pushed := some ((Expr.keccak (readData σ.mem (off % W) (len % W))).eval env))
-    (fun s hm => ⟨(s.machine.memory.read (off % W) (len % W)).2, ?_, ?_⟩) rfl rfl
+    (σ' := { σ with pc := σ.pc + 1, stack := .keccak (readAt σ.mem x (len % W)) :: rest
+                    msize := σ.msize.grow x (len % W) })
+    hat keccak_family rfl (x.eval env, Nat.toU256 len) [x, .lit len] rest
+    hσ rfl (stack_room (pre := [x, .lit len]) hσ hlen (by simp))
+    (pushed := some ((Expr.keccak (readAt σ.mem x (len % W))).eval env))
+    (fun s hm => ⟨(s.machine.memory.read (x.eval env).toNat (len % W)).2, ?_, ?_⟩) rfl rfl
     (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccess σ.msize (Nat.toU256 off).toNat (Nat.toU256 len).toNat
-        rw [lit_toNat, lit_toNat])
+    (by rw [Size.eval_grow]; show _ = memorySizeAfterAccess _ _ (Nat.toU256 len).toNat; rw [lit_toNat])
     rfl rfl
-  · show MemoryEffect.digest.apply _ _ _ (Nat.toU256 off, Nat.toU256 len) s.machine.memory = _
-    rw [MemoryEffect.apply_digest, lit_toNat, lit_toNat, read_of_match hm.mem]
+  · show MemoryEffect.digest.apply _ _ _ (x.eval env, Nat.toU256 len) s.machine.memory = _
+    rw [MemoryEffect.apply_digest, lit_toNat, read_of_match hm.mem]
     rfl
   · exact (mb_extend _ _ _).trans hm.mem
 
@@ -301,90 +327,95 @@ theorem mcopy_family : PlainOp.family .mcopy = .memory mcopyRow := rfl
 
 theorem mstore8_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .mstore8)
-    {off : Nat} {x : Expr} {rest : List Expr} (hσ : σ.stack = .lit off :: x :: rest)
+    {x v : Expr} {rest : List Expr} (hσ : σ.stack = x :: v :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + expCost σ.msize (off % W) 1))
-      { σ with pc := σ.pc + 1, stack := rest, mem := (off % W, Data.mkPart x 31 1 .nil) :: σ.mem,
-               msize := memorySizeAfterAccess σ.msize (off % W) 1 } := by
-  have e : mstore8Row.base (Nat.toU256 off, x.eval env) +
-      expCosts σ.msize (mstore8Row.effect.ranges (Nat.toU256 off, x.eval env)) =
-      Gas.veryLow + expCost σ.msize (off % W) 1 := by
-    show Gas.veryLow + expCosts σ.msize [((Nat.toU256 off).toNat, 1)] = _
-    rw [lit_toNat]; rfl
-  rw [← e]
-  refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := (off % W, Data.mkPart x 31 1 .nil) :: σ.mem
-                    msize := memorySizeAfterAccess σ.msize (off % W) 1 })
-    hat mstore8_family rfl (Nat.toU256 off, x.eval env) [.lit off, x] rest hσ rfl
-    (stack_room (pre := [.lit off, x]) hσ hlen (by simp)) (pushed := none)
+    Lifts env σ (chargeMem Gas.veryLow σ.msize [(x, 1)])
+      { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put x (Data.mkPart v 31 1 .nil),
+               msize := σ.msize.grow x 1 } := by
+  refine Lifts.congr (chargeMem_run env _ _ _) ?_
+  refine memory_lifts (row := mstore8Row)
+    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put x (Data.mkPart v 31 1 .nil)
+                    msize := σ.msize.grow x 1 })
+    hat mstore8_family rfl (x.eval env, v.eval env) [x, v] rest hσ rfl
+    (stack_room (pre := [x, v]) hσ hlen (by simp)) (pushed := none)
     (fun s hm => ⟨_, rfl, ?_⟩) rfl rfl
-    (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccess σ.msize (Nat.toU256 off).toNat 1; rw [lit_toNat])
-    rfl rfl
-  show mb (s.machine.memory.write (Nat.toU256 off).toNat [(x.eval env).2.2.toUInt8]) = _
-  rw [lit_toNat, ← low_byte, show Jaune.List.sliceD (x.eval env).toBytes 31 1 0 =
-    (Data.mkPart x 31 1 .nil).bytes env by rw [Data.mkPart_bytes]; rfl]
+    (by rw [hσ] at hlen; simp at hlen ⊢; omega) (by rw [Size.eval_grow]; rfl) rfl rfl
+  show mb (s.machine.memory.write (x.eval env).toNat [(v.eval env).2.2.toUInt8]) = _
+  rw [← low_byte, show Jaune.List.sliceD (v.eval env).toBytes 31 1 0 =
+    (Data.mkPart v 31 1 .nil).bytes env by rw [Data.mkPart_bytes]; rfl]
   exact mb_write_data hm.mem _ _
 
-/-- A copy into memory at literal offsets: the charge of its base price `price` per word and the
-extension, and the bytes `x` at the destination. `hx` is what the source holds. -/
+/-- A copy into memory at the offset word `d` from the source offset word `y`, of a literal
+length: the charge of its base price `price` per word and the extension, and the bytes `x` at the
+destination. `hx` is what the source holds. -/
 theorem copy_lifts {env : Env} {σ : SymState} {op : PlainOp} {b : MemoryBuffer}
     {price : Nat} (hat : PlainOp.At env.ctx.code σ.pc op) (hf : PlainOp.family op = .memory (copyRow b price))
-    {d n : Nat} {y : Expr} {rest : List Expr} (hσ : σ.stack = .lit d :: y :: .lit n :: rest)
+    {d y : Expr} {n : Nat} {rest : List Expr} (hσ : σ.stack = d :: y :: .lit n :: rest)
     (hlen : σ.stack.length ≤ 1024) (x : Data)
     (hx : ∀ s, Match env σ s → ∃ bs, (copyRow b price).effect.apply env.ctx.calldata env.ctx.code
-      s.machine.returnData (Nat.toU256 d, y.eval env, Nat.toU256 n) s.machine.memory =
-        some (s.machine.memory.write (d % W) bs, none) ∧ bs = x.bytes env) :
-    Lifts env σ (.charge (Gas.veryLow + price * ceilDiv (n % W) 32 + expCost σ.msize (d % W) (n % W)))
-      { σ with pc := σ.pc + 1, stack := rest, mem := (d % W, x) :: σ.mem,
-               msize := memorySizeAfterAccess σ.msize (d % W) (n % W) } := by
-  have e : (copyRow b price).base (Nat.toU256 d, y.eval env, Nat.toU256 n) +
-      expCosts σ.msize ((copyRow b price).effect.ranges (Nat.toU256 d, y.eval env, Nat.toU256 n)) =
-      Gas.veryLow + price * ceilDiv (n % W) 32 + expCost σ.msize (d % W) (n % W) := by
+      s.machine.returnData (d.eval env, y.eval env, Nat.toU256 n) s.machine.memory =
+        some (s.machine.memory.write (d.eval env).toNat bs, none) ∧ bs = x.bytes env) :
+    Lifts env σ (.charge (Gas.veryLow + price * ceilDiv (n % W) 32 +
+        expCosts (σ.msize.eval env) [((d.eval env).toNat, n % W)]))
+      { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put d x,
+               msize := σ.msize.grow d (n % W) } := by
+  have e : (copyRow b price).base (d.eval env, y.eval env, Nat.toU256 n) +
+      expCosts (σ.msize.eval env) ((copyRow b price).effect.ranges (d.eval env, y.eval env, Nat.toU256 n)) =
+      Gas.veryLow + price * ceilDiv (n % W) 32 + expCosts (σ.msize.eval env) [((d.eval env).toNat, n % W)] := by
     show Gas.veryLow + price * ceilDiv (Nat.toU256 n).toNat 32 +
-      expCosts σ.msize [((Nat.toU256 d).toNat, (Nat.toU256 n).toNat)] = _
-    rw [lit_toNat, lit_toNat]; rfl
+      expCosts _ [((d.eval env).toNat, (Nat.toU256 n).toNat)] = _
+    rw [lit_toNat]
   rw [← e]
   refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := (d % W, x) :: σ.mem
-                    msize := memorySizeAfterAccess σ.msize (d % W) (n % W) })
-    hat hf rfl (Nat.toU256 d, y.eval env, Nat.toU256 n) [.lit d, y, .lit n] rest hσ rfl
-    (stack_room (pre := [.lit d, y, .lit n]) hσ hlen (by simp)) (pushed := none)
+    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put d x
+                    msize := σ.msize.grow d (n % W) })
+    hat hf rfl (d.eval env, y.eval env, Nat.toU256 n) [d, y, .lit n] rest hσ rfl
+    (stack_room (pre := [d, y, .lit n]) hσ hlen (by simp)) (pushed := none)
     (fun s hm => ?_) rfl rfl
     (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccess σ.msize (Nat.toU256 d).toNat (Nat.toU256 n).toNat
-        rw [lit_toNat, lit_toNat])
+    (by rw [Size.eval_grow]; show _ = memorySizeAfterAccess _ _ (Nat.toU256 n).toNat; rw [lit_toNat])
     rfl rfl
   obtain ⟨bs, happ, rfl⟩ := hx s hm
   exact ⟨_, happ, mb_write_data hm.mem _ _⟩
 
+/-- `copy_lifts` with the charge as the lifter builds it. -/
+theorem copy_lifts' {env : Env} {σ : SymState} {op : PlainOp} {b : MemoryBuffer}
+    {price : Nat} (hat : PlainOp.At env.ctx.code σ.pc op) (hf : PlainOp.family op = .memory (copyRow b price))
+    {d y : Expr} {n : Nat} {rest : List Expr} (hσ : σ.stack = d :: y :: .lit n :: rest)
+    (hlen : σ.stack.length ≤ 1024) (x : Data)
+    (hx : ∀ s, Match env σ s → ∃ bs, (copyRow b price).effect.apply env.ctx.calldata env.ctx.code
+      s.machine.returnData (d.eval env, y.eval env, Nat.toU256 n) s.machine.memory =
+        some (s.machine.memory.write (d.eval env).toNat bs, none) ∧ bs = x.bytes env) :
+    Lifts env σ (chargeMem (Gas.veryLow + price * ceilDiv (n % W) 32) σ.msize [(d, n % W)])
+      { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put d x,
+               msize := σ.msize.grow d (n % W) } :=
+  Lifts.congr (chargeMem_run env _ _ _) (copy_lifts hat hf hσ hlen x hx)
+
 theorem calldatacopy_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .calldatacopy)
-    {d n : Nat} {y : Expr} {rest : List Expr} (hσ : σ.stack = .lit d :: y :: .lit n :: rest)
+    {d y : Expr} {n : Nat} {rest : List Expr} (hσ : σ.stack = d :: y :: .lit n :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 +
-      expCost σ.msize (d % W) (n % W)))
+    Lifts env σ (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(d, n % W)])
       { σ with pc := σ.pc + 1, stack := rest,
-               mem := (d % W, Data.mkCd (cdBase y) (cdOff y) (n % W) .nil) :: σ.mem
-               msize := memorySizeAfterAccess σ.msize (d % W) (n % W) } :=
-  copy_lifts hat calldatacopy_family hσ hlen _ (fun s _ => ⟨_, by
-    show some (s.machine.memory.write (Nat.toU256 d).toNat
+               mem := σ.mem.put d (Data.mkCd (offBase y) (offDisp y) (n % W) .nil)
+               msize := σ.msize.grow d (n % W) } :=
+  copy_lifts' hat calldatacopy_family hσ hlen _ (fun s _ => ⟨_, by
+    show some (s.machine.memory.write (d.eval env).toNat
       (env.ctx.calldata.sliceD (y.eval env).toNat (Nat.toU256 n).toNat 0), none) = _
-    rw [lit_toNat, lit_toNat], by
-      rw [Data.mkCd_bytes, cdBase_toNat]; exact (List.append_nil _).symm⟩)
+    rw [lit_toNat], by
+      rw [Data.mkCd_bytes, offBase_toNat]; exact (List.append_nil _).symm⟩)
 
 theorem codecopy_lifts {env : Env} {σ : SymState} {c : Code} (hc : c.Bytes env.ctx.code)
     (hat : PlainOp.At env.ctx.code σ.pc .codecopy)
-    {d o n : Nat} {rest : List Expr} (hσ : σ.stack = .lit d :: .lit o :: .lit n :: rest)
+    {d : Expr} {o n : Nat} {rest : List Expr} (hσ : σ.stack = d :: .lit o :: .lit n :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 +
-      expCost σ.msize (d % W) (n % W)))
-      { σ with pc := σ.pc + 1, stack := rest, mem := (d % W, c.copy (o % W) (n % W)) :: σ.mem
-               msize := memorySizeAfterAccess σ.msize (d % W) (n % W) } :=
-  copy_lifts hat codecopy_family hσ hlen _ (fun s _ => ⟨_, by
-    show some (s.machine.memory.write (Nat.toU256 d).toNat
+    Lifts env σ (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(d, n % W)])
+      { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put d (c.copy (o % W) (n % W))
+               msize := σ.msize.grow d (n % W) } :=
+  copy_lifts' hat codecopy_family hσ hlen _ (fun s _ => ⟨_, by
+    show some (s.machine.memory.write (d.eval env).toNat
       (env.ctx.code.sliceD (Nat.toU256 o).toNat (Nat.toU256 n).toNat (HaltOp.toUInt8 .stop)), none) = _
-    rw [lit_toNat, lit_toNat, lit_toNat], (Code.copy_bytes hc env _ _).symm⟩)
+    rw [lit_toNat, lit_toNat], (Code.copy_bytes hc env _ _).symm⟩)
 
 /-- A Memory row whose effect does not apply halts exceptionally. -/
 theorem memory_halt {env : Env} {σ : SymState} {op : PlainOp} {row : MemoryRow}
@@ -435,16 +466,16 @@ theorem rd_lt_iff {env : Env} {j m : Nat} (hl : (env.rd j).length < W) (hm : m <
 shorter than `o + n`, else the copy of its bytes. -/
 theorem returndatacopy_lifts {env : Env} {σ : SymState} {j : Nat} (hj : σ.rd = some j)
     (hat : PlainOp.At env.ctx.code σ.pc .returndatacopy)
-    {d o n : Nat} {rest : List Expr} (hσ : σ.stack = .lit d :: .lit o :: .lit n :: rest)
+    {d : Expr} {o n : Nat} {rest : List Expr} (hσ : σ.stack = d :: .lit o :: .lit n :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (rdCopy j (o % W) (n % W) (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32 +
-      expCost σ.msize (d % W) (n % W)))
+    Lifts env σ (rdCopy j (o % W) (n % W)
+        (chargeMem (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32) σ.msize [(d, n % W)]))
       { σ with pc := σ.pc + 1, stack := rest,
-               mem := (d % W, Data.mkRd j (o % W) (n % W) .nil) :: σ.mem
-               msize := memorySizeAfterAccess σ.msize (d % W) (n % W) } := by
+               mem := σ.mem.put d (Data.mkRd j (o % W) (n % W) .nil)
+               msize := σ.msize.grow d (n % W) } := by
   have hs : ∀ s : Frame.State, Match env σ s →
       s.machine.stack = Jaune.Words.toList (copyRow .returnData Gas.returnDataCopy).arity
-        (Nat.toU256 d, Nat.toU256 o, Nat.toU256 n) ++ rest.map (Expr.eval env) := by
+        (d.eval env, Nat.toU256 o, Nat.toU256 n) ++ rest.map (Expr.eval env) := by
     intro s hm; rw [hm.stack, hσ]; rfl
   intro s hm
   obtain ⟨hrd, hlW⟩ := hm.rd j hj
@@ -463,17 +494,18 @@ theorem returndatacopy_lifts {env : Env} {σ : SymState} {j : Nat} (hj : σ.rd =
       rw [if_neg (fun h0 => (rd_lt_iff hlW (by omega)).mp h0 hshort)]
       rfl
   · have hW : ¬ W ≤ o % W + n % W := by omega
-    have hcp := copy_lifts hat returndatacopy_family hσ hlen (Data.mkRd j (o % W) (n % W) .nil)
+    have hcp := copy_lifts' hat returndatacopy_family hσ hlen (Data.mkRd j (o % W) (n % W) .nil)
       (fun s' hm' => ⟨s'.machine.returnData.sliceD (o % W) (n % W) 0, by
         show (if s'.machine.returnData.length < (Nat.toU256 o).toNat + (Nat.toU256 n).toNat then none
-          else some (s'.machine.memory.write (Nat.toU256 d).toNat
+          else some (s'.machine.memory.write (d.eval env).toNat
             (s'.machine.returnData.sliceD (Nat.toU256 o).toNat (Nat.toU256 n).toNat 0), none)) = _
-        rw [lit_toNat, lit_toNat, lit_toNat, (hm'.rd j hj).1, if_neg hshort], by
+        rw [lit_toNat, lit_toNat, (hm'.rd j hj).1, if_neg hshort], by
         rw [Data.mkRd_bytes, (hm'.rd j hj).1]; exact (List.append_nil _).symm⟩)
-    have e : ∀ k, (rdCopy j (o % W) (n % W) (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32 +
-        expCost σ.msize (d % W) (n % W)) k).run env (strip s) =
-        (Tree.charge (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32 +
-          expCost σ.msize (d % W) (n % W)) k).run env (strip s) := by
+    have e : ∀ k, (rdCopy j (o % W) (n % W)
+        (chargeMem (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32) σ.msize [(d, n % W)]) k).run
+          env (strip s) =
+        (chargeMem (Gas.veryLow + Gas.returnDataCopy * ceilDiv (n % W) 32) σ.msize [(d, n % W)] k).run
+          env (strip s) := by
       intro k
       unfold rdCopy
       rw [if_neg hW]
@@ -487,34 +519,36 @@ theorem returndatacopy_lifts {env : Env} {σ : SymState} {j : Nat} (hj : σ.rd =
 theorem mcopy_lifts {env : Env} {σ : SymState}
     (hat : PlainOp.At env.ctx.code σ.pc .mcopy)
     (hav : OpcodeRules.mcopy env.ctx.block.rules.opcodes = true)
-    {d s n : Nat} {rest : List Expr} (hσ : σ.stack = .lit d :: .lit s :: .lit n :: rest)
+    {d x : Expr} {n : Nat} {rest : List Expr} (hσ : σ.stack = d :: x :: .lit n :: rest)
     (hlen : σ.stack.length ≤ 1024) :
-    Lifts env σ (.charge (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 +
-      expCosts σ.msize [(s % W, n % W), (d % W, n % W)]))
+    Lifts env σ (chargeMem (Gas.veryLow + Gas.copy * ceilDiv (n % W) 32) σ.msize [(x, n % W), (d, n % W)])
       { σ with pc := σ.pc + 1, stack := rest,
-               mem := (d % W, readData σ.mem (s % W) (n % W)) :: σ.mem
-               msize := memorySizeAfterAccesses σ.msize [(s % W, n % W), (d % W, n % W)] } := by
-  have e : mcopyRow.base (Nat.toU256 d, Nat.toU256 s, Nat.toU256 n) +
-      expCosts σ.msize (mcopyRow.effect.ranges (Nat.toU256 d, Nat.toU256 s, Nat.toU256 n)) =
-      Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 + expCosts σ.msize [(s % W, n % W), (d % W, n % W)] := by
-    show Gas.veryLow + Gas.copy * ceilDiv (Nat.toU256 n).toNat 32 + expCosts σ.msize
-      [((Nat.toU256 s).toNat, (Nat.toU256 n).toNat), ((Nat.toU256 d).toNat, (Nat.toU256 n).toNat)] = _
-    rw [lit_toNat, lit_toNat, lit_toNat]
+               mem := σ.mem.put d (readAt σ.mem x (n % W))
+               msize := σ.msize.grows [(x, n % W), (d, n % W)] } := by
+  refine Lifts.congr (chargeMem_run env _ _ _) ?_
+  have e : mcopyRow.base (d.eval env, x.eval env, Nat.toU256 n) +
+      expCosts (σ.msize.eval env) (mcopyRow.effect.ranges (d.eval env, x.eval env, Nat.toU256 n)) =
+      Gas.veryLow + Gas.copy * ceilDiv (n % W) 32 + expCosts (σ.msize.eval env)
+        ([(x, n % W), (d, n % W)].map fun r => ((r.1.eval env).toNat, r.2)) := by
+    show Gas.veryLow + Gas.copy * ceilDiv (Nat.toU256 n).toNat 32 + expCosts _
+      [((x.eval env).toNat, (Nat.toU256 n).toNat), ((d.eval env).toNat, (Nat.toU256 n).toNat)] = _
+    rw [lit_toNat]; rfl
   rw [← e]
   refine memory_lifts
-    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := (d % W, readData σ.mem (s % W) (n % W)) :: σ.mem
-                    msize := memorySizeAfterAccesses σ.msize [(s % W, n % W), (d % W, n % W)] })
-    hat mcopy_family hav (Nat.toU256 d, Nat.toU256 s, Nat.toU256 n) [.lit d, .lit s, .lit n] rest hσ rfl
-    (stack_room (pre := [.lit d, .lit s, .lit n]) hσ hlen (by simp)) (pushed := none)
+    (σ' := { σ with pc := σ.pc + 1, stack := rest, mem := σ.mem.put d (readAt σ.mem x (n % W))
+                    msize := σ.msize.grows [(x, n % W), (d, n % W)] })
+    hat mcopy_family hav (d.eval env, x.eval env, Nat.toU256 n) [d, x, .lit n] rest hσ rfl
+    (stack_room (pre := [d, x, .lit n]) hσ hlen (by simp)) (pushed := none)
     (fun st hm => ⟨_, rfl, ?_⟩) rfl rfl
     (by rw [hσ] at hlen; simp at hlen ⊢; omega)
-    (by show _ = memorySizeAfterAccesses σ.msize
-          [((Nat.toU256 s).toNat, (Nat.toU256 n).toNat), ((Nat.toU256 d).toNat, (Nat.toU256 n).toNat)]
-        rw [lit_toNat, lit_toNat, lit_toNat])
+    (by rw [Size.eval_grows]
+        show _ = memorySizeAfterAccesses _
+          [((x.eval env).toNat, (Nat.toU256 n).toNat), ((d.eval env).toNat, (Nat.toU256 n).toNat)]
+        rw [lit_toNat]; rfl)
     rfl rfl
-  show mb ((st.machine.memory.read (Nat.toU256 s).toNat (Nat.toU256 n).toNat).2.write (Nat.toU256 d).toNat
-    (st.machine.memory.read (Nat.toU256 s).toNat (Nat.toU256 n).toNat).1) = _
-  rw [lit_toNat, lit_toNat, lit_toNat, read_of_match hm.mem]
+  show mb ((st.machine.memory.read (x.eval env).toNat (Nat.toU256 n).toNat).2.write (d.eval env).toNat
+    (st.machine.memory.read (x.eval env).toNat (Nat.toU256 n).toNat).1) = _
+  rw [lit_toNat, read_of_match hm.mem]
   exact mb_write_data ((mb_extend _ _ _).trans hm.mem) _ _
 
 end Dreggference.Evm.Sym

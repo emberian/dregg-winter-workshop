@@ -70,6 +70,7 @@ def Data.simp : Data → Data
   | .lit bs ws => .lit bs ws.simp
   | .rd j o l ws => .rd j o l ws.simp
   | .zeros l ws => .zeros l ws.simp
+  | .mem h c o l ws => .mem h c o l ws.simp
 def Store.simp : Store → Store
   | .init => .init
   | .write h k v => .write h.simp k.simp v.simp
@@ -221,6 +222,9 @@ theorem Data.bytes_simp (env : Env) : (ws : Data) → ws.simp.bytes env = ws.byt
   | .zeros l ws => by
     show _ ++ ws.simp.bytes env = _ ++ ws.bytes env
     rw [Data.bytes_simp env ws]
+  | .mem h c o l ws => by
+    show (List.range l).map _ ++ ws.simp.bytes env = (List.range l).map _ ++ ws.bytes env
+    rw [Data.bytes_simp env ws]
 theorem Store.eval_simp (env : Env) : (h : Store) → h.simp.eval env = h.eval env
   | .init => rfl
   | .write h k v => by
@@ -243,6 +247,7 @@ def Tree.charged : Nat → Tree → Tree
 
 def Tree.simp : Tree → Tree
   | .charge n k => Tree.charged n k.simp
+  | .grow n sz rs k => .grow n sz rs k.simp
   | .sload k t => .sload k.simp t.simp
   | .sstore k v t => .sstore k.simp v.simp t.simp
   | .log ts d k => .log (ts.map Expr.simp) d.simp k.simp
@@ -322,6 +327,14 @@ theorem run_charged (env : Env) : ∀ (n : Nat) (t : Tree) (e : Frame.State),
       rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
       rfl
     | succ n => rfl
+  | grow m sz rs t _ =>
+    intro e
+    cases n with
+    | zero =>
+      show (Tree.grow m sz rs t).run env e = _
+      rw [run_charge, if_pos (Nat.zero_le _), Nat.sub_zero]
+      rfl
+    | succ n => rfl
   | guard c d t _ =>
     intro e
     cases n with
@@ -386,6 +399,12 @@ theorem Tree.run_simp (env : Env) : ∀ (t : Tree) (e : Frame.State), t.simp.run
   | charge n k ih =>
     intro e
     rw [Tree.simp, run_charged, run_charge, run_charge]
+    split
+    · rw [ih]
+    · rfl
+  | grow n sz rs k ih =>
+    intro e
+    simp only [Tree.simp, Tree.run]
     split
     · rw [ih]
     · rfl

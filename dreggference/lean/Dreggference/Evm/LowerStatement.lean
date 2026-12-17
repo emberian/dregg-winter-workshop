@@ -47,7 +47,7 @@ and `call` nodes (`Tree.leaf` stops at them). `SELFDESTRUCT` finishes the frame 
 as `STOP` does (`selfdestruct_ends`); what it does to the world (the balance it moves, the
 deletion it schedules) is Jaune's own step in `Tree.run`. -/
 def Tree.ends : Tree → Option (Ending × Data × Nat)
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.ends
   | .ret d n => some (.ret, d, n)
   | .revert d n => some (.revert, d, n)
@@ -57,7 +57,7 @@ def Tree.ends : Tree → Option (Ending × Data × Nat)
 /-- The storage writes of a path through state reads and calls, in order (`Tree.writes` stops at
 them). -/
 def Tree.allWrites : Tree → List (Expr × Expr)
-  | .charge _ k | .sload _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k
   | .call _ _ _ _ _ _ k => k.allWrites
   | .sstore key v k => (key, v) :: k.allWrites
   | _ => []
@@ -65,13 +65,13 @@ def Tree.allWrites : Tree → List (Expr × Expr)
 /-- The recipient's storage keys a branch-free path touches: its `SLOAD` and `SSTORE` keys, in
 path order. -/
 def Tree.touched : Tree → List Expr
-  | .charge _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => k.touched
+  | .charge _ k | .grow _ _ _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => k.touched
   | .sload key k => key :: k.touched
   | .sstore key _ k => key :: k.touched
   | _ => []
 
 theorem Tree.mem_touched_of_write : ∀ {t : Tree} {k v : Expr}, (k, v) ∈ t.allWrites → k ∈ t.touched
-  | .charge _ t, _, _, h | .log _ _ t, _, _, h | .eff _ _ _ t, _, _, h | .extcopy _ _ _ t, _, _, h
+  | .charge _ t, _, _, h | .grow _ _ _ t, _, _, h | .log _ _ t, _, _, h | .eff _ _ _ t, _, _, h | .extcopy _ _ _ t, _, _, h
   | .call _ _ _ _ _ _ t, _, _, h => Tree.mem_touched_of_write (t := t) h
   | .sload _ t, _, _, h => List.mem_cons_of_mem _ (Tree.mem_touched_of_write (t := t) h)
   | .sstore key v' t, k, v, h => by
@@ -101,7 +101,7 @@ def Tree.finalStore (t : Tree) : Store := Store.ofWrites .init t.allWrites
 
 theorem Tree.ends_of_leaf : ∀ {t : Tree} {x : Ending × Data × Nat}, t.leaf = some x →
     t.ends = some x ∧ t.allWrites = t.writes
-  | .charge _ k, _, h | .sload _ k, _, h | .log _ _ k, _, h => Tree.ends_of_leaf (t := k) h
+  | .charge _ k, _, h | .grow _ _ _ k, _, h | .sload _ k, _, h | .log _ _ k, _, h => Tree.ends_of_leaf (t := k) h
   | .sstore key v k, _, h => by
     obtain ⟨h1, h2⟩ := Tree.ends_of_leaf (t := k) h
     exact ⟨h1, by simp only [Tree.allWrites, Tree.writes, h2]⟩
@@ -118,7 +118,7 @@ def Tree.bound : Tree → List Nat
   | .eff _ _ out k => out ++ k.bound
   | .call _ _ _ _ i _ k => i :: k.bound
   | .extcopy _ _ j k => j :: k.bound
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.bound
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.bound
   | .branch _ nz z => nz.bound ++ z.bound
   | _ => []
 
@@ -570,6 +570,12 @@ theorem run_ends (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat},
   intro t
   induction t with
   | charge m k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+  | grow m sz rs k ih =>
     intro o d n hl e
     simp only [Tree.run]
     split

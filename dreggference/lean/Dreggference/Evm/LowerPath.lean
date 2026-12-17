@@ -110,7 +110,7 @@ def Data.planS (dfd : List Nat) : Data → Plan × List Expr → Plan × List Ex
     let b := (List.range ((l + 31) / 32)).foldl
       (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
     xs.planS dfd ({ st.1 with base := b }, st.2)
-  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd st
+  | .lit _ xs, st | .zeros _ xs, st | .mem _ _ _ _ xs, st => xs.planS dfd st
 def Store.planLoad (dfd : List Nat) : Store → Expr → Plan × List Expr → Plan × List Expr
   | .init, x, st => ({ st.1 with loads := addP st.1.loads x }, st.2)
   | .write h k v, x, st => h.planLoad dfd x (v.planS dfd (k.planS dfd st))
