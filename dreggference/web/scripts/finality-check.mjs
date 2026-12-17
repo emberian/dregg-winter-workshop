@@ -25,10 +25,28 @@ try {
     errors.push("Unexpected request to " + req.origin);
     return route.abort();
   });
+  if (file && process.env.DWW_FINALITY_START) {
+    await page.goto(url.href);
+    const picker = page.getByLabel("Evidence capture");
+    await picker.waitFor();
+    assert.equal(await picker.inputValue(),"mainnet");
+    await page.getByRole("button",{name:"Verify in browser"}).click();
+    await page.locator('.fn-check output[data-status="ok"]').waitFor();
+    console.log("Offline launch verified the mainnet selection.");
+  }
+  if (!file) {
+    await page.goto(url.href + "#protocol");
+    await page.locator("#find-page").click();
+    await page.locator("#df-jump input").fill("Chain finality");
+    await page.locator("#jump-results").getByText("Chain finality", { exact: true }).click();
+    await page.waitForURL(root + "sol-eth-paid/finality/mainnet");
+    await page.getByLabel("Evidence capture").waitFor();
+    assert.equal(await page.getByLabel("Evidence capture").inputValue(),"mainnet");
+  }
   await page.goto(root + "sol-eth-paid/finality");
   const tool = page.locator(".fn-check");
   const output = tool.locator("output");
-  const select = tool.locator("select");
+  const select = tool.getByLabel("Evidence capture");
   async function finish() {
     await tool.locator('output:is([data-status="ok"],[data-status="error"])').waitFor();
     assert.equal(await output.getAttribute("data-status"), "ok", await output.textContent());
@@ -57,6 +75,7 @@ try {
     assert.equal(sha(raw), report.digest);
     assert.deepEqual(raw, await readFile("public/finality/" + name));
     assert.equal(report.signatures, signatures);
+    assert.equal(report.wasmDigest,sha(await readFile("public/dregg_finality.wasm")));
     const r = report.report;
     if (value === "paid") {
       assert.equal(r.paid_lamports, 5_000_000_000);
@@ -67,6 +86,13 @@ try {
       assert.deepEqual(r.updates.map(u => u.participants), [512,511]);
       assert.equal(r.execution.blockNumber,26635692);
       assert.equal(r.transfer.valueWei,"180971000000000000");
+      assert.equal(await tool.locator("circle").count(),512);
+      assert.match(await tool.locator(".fn-roster small").textContent(),/Position 381/);
+      const committee = tool.getByLabel("Committee", {exact:true});
+      await committee.selectOption({index:0});
+      assert.equal(await tool.locator(".fn-missing").count(),0);
+      await committee.selectOption({index:1});
+      assert.equal(await tool.locator(".fn-missing").count(),1);
     } else {
       assert.deepEqual(r.banks.map(b => b.slot),[10,12]);
       assert.deepEqual(r.records.map(m => m.record.length), [394,394,394]);

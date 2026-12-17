@@ -17,7 +17,9 @@ const TRACE: usize = 2326;
 const PIN: &[u8; 92] = include_bytes!(
     "../../dreggference/crates/dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin"
 );
-const RECEIPTS: &[u8] = include_bytes!(
+const RECEIPT_BYTES: usize = 3432;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+const RECEIPTS: &[u8; RECEIPT_BYTES] = include_bytes!(
     "../../dreggference/crates/dreggference-wire/tests/fixtures/solana-fill-evidence/fill.bin"
 );
 const ORDER: &[u8; 852] =
@@ -58,13 +60,19 @@ fn prior(pin: Anchor) -> [u8; ETH_HEAD_BYTES] {
     head
 }
 
-/// Concatenated paid.head (424 bytes), paid.bin (2326 bytes), paid.update
-/// (bounded Fulu JSON). All amounts in this fixed order fit JS safe integers.
+/// The downloaded artifact is paid.head (424 bytes), paid.bin (2326 bytes),
+/// paid.update (Fulu JSON) and the full 3432-byte Osaka proof. The receiver
+/// pins its network, checkpoint, order and code independently of these bytes.
 pub fn browser(evidence: &[u8]) -> Result<Value, String> {
-    replay(evidence).map_err(String::from)
+    let end = evidence
+        .len()
+        .checked_sub(RECEIPT_BYTES)
+        .ok_or("missing receipt")?;
+    let (frame, receipt) = evidence.split_at(end);
+    replay(frame, receipt).map_err(String::from)
 }
 
-fn replay(bytes: &[u8]) -> Check<Value> {
+fn replay(bytes: &[u8], receipt: &[u8]) -> Check<Value> {
     if !(HEADS + TRACE + 1..=HEADS + TRACE + ethereum::UPDATE_LIMIT).contains(&bytes.len()) {
         return Err("paid evidence length");
     }
@@ -87,7 +95,7 @@ fn replay(bytes: &[u8]) -> Check<Value> {
     if &expected[40..132] != PIN {
         return Err("paid execution block");
     }
-    let verified = evidence::verify(&checkpoint, RECEIPTS)?;
+    let verified = evidence::verify(&checkpoint, receipt)?;
     let log = &verified.legacy;
     let fill = &verified.fill;
     let intent = fill.claim.intent_id;
@@ -166,6 +174,7 @@ fn replay(bytes: &[u8]) -> Check<Value> {
         return Err("paid balances");
     }
     let id = |b: [u8; 32]| format!("0x{}", hex::encode(b));
+    let id_vault = hex::encode(checkpoint.vault);
     Ok(json!({
         "chain_id": checkpoint.chain_id,
         "prior_slot": pin.slot, "prior_beacon": id(pin.beacon),
@@ -176,7 +185,8 @@ fn replay(bytes: &[u8]) -> Check<Value> {
         "delivered_wei": reservation.delivered, "minimum_wei": reservation.terms.min_buy_amount,
         "order_lamports": amount, "paid_lamports": solver_after,
         "escrow_before": before, "escrow_after": after, "rent_lamports": after,
-        "vm_state_trusted": true
+        "vault": id_vault, "code_hash": id(checkpoint.code_hash), "opening_hash": OPEN_SHA256,
+        "record": hex::encode(record), "vm_state_trusted": true
     }))
 }
 
@@ -187,12 +197,12 @@ mod tests {
     #[test]
     fn framing_and_anchor_precede_cryptography() {
         let mut frame = vec![0; HEADS + TRACE];
-        assert_eq!(replay(&frame), Err("paid evidence length"));
+        assert_eq!(replay(&frame, RECEIPTS), Err("paid evidence length"));
         frame.push(0);
-        assert_eq!(replay(&frame), Err("paid bootstrap"));
+        assert_eq!(replay(&frame, RECEIPTS), Err("paid bootstrap"));
         frame[..ETH_HEAD_BYTES].copy_from_slice(&prior(anchor()));
         frame[132] ^= 1;
-        assert_eq!(replay(&frame), Err("paid bootstrap"));
+        assert_eq!(replay(&frame, RECEIPTS), Err("paid bootstrap"));
     }
 
     #[test]
@@ -205,7 +215,7 @@ mod tests {
         } else {
             include_bytes!("../research/eth/paid.bin").to_vec()
         };
-        let facts = browser(&bytes).unwrap();
+        let facts = browser(&[bytes.as_slice(), RECEIPTS].concat()).unwrap();
         assert_eq!(facts["finalized_slot"], 15_867_936);
         assert_eq!(facts["participants"], 512);
         assert_eq!(facts["paid_lamports"], 5_000_000_000u64);
@@ -219,7 +229,7 @@ mod tests {
             json!(format!("0xfe{}", "ff".repeat(63)));
         let mut changed = bytes[..HEADS + TRACE].to_vec();
         serde_json::to_writer(&mut changed, &update).unwrap();
-        assert_eq!(replay(&changed), Err("aggregate"));
+        assert_eq!(replay(&changed, RECEIPTS), Err("aggregate"));
         for (offset, error) in [
             (40, "paid finalized checkpoint"),
             (212 + 724, "paid fill or order"),
@@ -230,7 +240,11 @@ mod tests {
             (2325, "paid Spine record"),
         ] {
             bytes[HEADS + offset] ^= 1;
-            assert_eq!(replay(&bytes), Err(error), "paid.bin byte {offset}");
+            assert_eq!(
+                replay(&bytes, RECEIPTS),
+                Err(error),
+                "paid.bin byte {offset}"
+            );
             bytes[HEADS + offset] ^= 1;
         }
         // Preserve the transfer amount, but shift both escrow observations.
@@ -238,11 +252,11 @@ mod tests {
         for start in [1104, 1112] {
             changed[HEADS + start + 7] ^= 1;
         }
-        assert_eq!(replay(&changed), Err("paid balances"));
+        assert_eq!(replay(&changed, RECEIPTS), Err("paid balances"));
         // Keep the two images mutually consistent while substituting a maker.
         for start in [1140, 1681] {
             bytes[HEADS + start + 384] ^= 1;
         }
-        assert_eq!(replay(&bytes), Err("paid opening account"));
+        assert_eq!(replay(&bytes, RECEIPTS), Err("paid opening account"));
     }
 }

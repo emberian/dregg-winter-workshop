@@ -12,6 +12,7 @@ type Input = { mode: number; wasm: ArrayBuffer; evidence: ArrayBuffer };
 
 async function verify({ mode, wasm, evidence }: Input) {
   const source = new Uint8Array(evidence);
+  const wasmDigest = bytesToHex(sha256(new Uint8Array(wasm)));
   const cache = new Map<string, PublicKey>();
   let api: { memory: WebAssembly.Memory; check(mode: number, length: number): number };
   let answer: string | undefined;
@@ -76,7 +77,7 @@ async function verify({ mode, wasm, evidence }: Input) {
   const report = answer && JSON.parse(answer);
   if (ok !== 1 || !report || report.error) throw Error(report?.error || "Incomplete evidence");
   if (signatures < (mode === 1 ? 1 : 2)) throw Error("Missing signature checks");
-  postMessage({ report, signatures, digest: bytesToHex(sha256(source)), bytes: source.length });
+  postMessage({ report, signatures, wasmDigest, digest: bytesToHex(sha256(source)), bytes: source.length });
 }
 
 self.onmessage = (event: MessageEvent<Input>) => {

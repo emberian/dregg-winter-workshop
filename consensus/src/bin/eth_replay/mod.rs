@@ -435,6 +435,7 @@ pub fn browser(evidence: &[u8]) -> Result<Value, String> {
             "attestedSlot": attested,
             "signatureSlot": number(&data["signature_slot"])?,
             "attestationGap": attested.checked_sub(update.slot).ok_or("slots")?,
+            "bitmap": hex::encode(bytes(&data["sync_aggregate"]["sync_committee_bits"], 64)?),
             "participants": update.participants,
             "memberCount": 512
         }))

@@ -379,3 +379,10 @@
 .fn-trust b { font-weight: 580 }
 .fn-trust p { margin-block: 4px 0 }
 .fn-check code { overflow-wrap: anywhere; user-select: all }
+
+.fn-roster { padding-block: 6px 14px; border-bottom: 1px solid var(--rule) }
+.fn-roster div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; justify-content: space-between }
+.fn-roster strong { font-size: 13px; font-weight: 580 }
+.fn-check .fn-roster select { width: auto; font-size: 13px; min-height: 32px }
+.fn-roster svg { display: block; width: 100%; margin-block: 10px; fill: var(--blue) }
+.fn-roster .fn-missing { fill: var(--panel); stroke: var(--negative); stroke-width: 2 }
