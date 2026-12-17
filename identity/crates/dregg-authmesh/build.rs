@@ -10,7 +10,7 @@ use std::{
 
 /// Each export with the C prototype the Rust declares. The C compiler
 /// compares these with the prototypes Lean wrote.
-const EXPORTS: [(&str, &str); 14] = [
+const EXPORTS: [(&str, &str); 16] = [
     ("dww_authmesh_covers", "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
     (
         "dww_authmesh_narrows",
@@ -51,6 +51,15 @@ const EXPORTS: [(&str, &str); 14] = [
         "dww_authmesh_spend_admits",
         "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
          uint64_t,uint64_t,uint64_t,uint64_t)",
+    ),
+    (
+        "dww_authmesh_delegate_slot",
+        "uint8_t %(uint8_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint8_t)",
+    ),
+    (
+        "dww_authmesh_invoke_slot",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t)",
     ),
 ];
 

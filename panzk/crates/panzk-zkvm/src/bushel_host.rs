@@ -5849,6 +5849,21 @@ pub enum CapRefusal {
     WrongSequence,
 }
 
+impl From<dregg_authmesh::SlotRefusal> for CapRefusal {
+    fn from(r: dregg_authmesh::SlotRefusal) -> Self {
+        use dregg_authmesh::SlotRefusal as S;
+        match r {
+            S::NotAnAttenuation => Self::NotAnAttenuation,
+            S::NotHolder => Self::NotHolder,
+            S::WrongRecipient => Self::WrongRecipient,
+            S::SlotOutOfRange => Self::SlotOutOfRange,
+            S::SlotTaken => Self::SlotTaken,
+            S::NotPermitted => Self::NotPermitted,
+            S::OutOfScope => Self::OutOfScope,
+        }
+    }
+}
+
 /// The slots of every object (`PanZk.Bushel.CapSys`). After [`CapTable::genesis`] it changes
 /// by turns only, and a turn puts a capability in another object's slot only by
 /// [`CapTable::delegate_slot`], which takes a capability to that object: an object with no path
@@ -5925,7 +5940,8 @@ impl CapTable {
         digest50(b"bushel.cap.table", &[&buf])
     }
 
-    /// Check whether [`Self::delegate_slot`] would succeed without mutating the table.
+    /// Check whether [`Self::delegate_slot`] would succeed without mutating the table, and name
+    /// the recipient. The guard is `delegateSlot64` (`delegateSlot_isSome_iff`).
     pub fn check_delegate_slot(
         &self,
         actor: PrincipalId,
@@ -5936,22 +5952,17 @@ impl CapTable {
     ) -> Result<PrincipalId, CapRefusal> {
         let c = self.slot(actor, cap_slot).ok_or(CapRefusal::SlotEmpty)?;
         let v = self.slot(actor, via_slot).ok_or(CapRefusal::SlotEmpty)?;
-        if !child.attenuates(&c.grant) {
-            return Err(CapRefusal::NotAnAttenuation);
-        }
-        if c.grant.holder != actor {
-            return Err(CapRefusal::NotHolder);
-        }
         let dst = v.grant.root;
-        if child.holder != dst {
-            return Err(CapRefusal::WrongRecipient);
-        }
-        if dst_slot >= CAP_NODE_SLOTS {
-            return Err(CapRefusal::SlotOutOfRange);
-        }
-        if self.slot(dst, dst_slot).is_some() {
-            return Err(CapRefusal::SlotTaken);
-        }
+        dregg_authmesh::word::delegate_slot(
+            child.attenuates(&c.grant),
+            c.grant.holder,
+            actor,
+            child.holder,
+            dst,
+            u64::from(dst_slot),
+            u64::from(CAP_NODE_SLOTS),
+            self.slot(dst, dst_slot).is_none(),
+        )?;
         Ok(dst)
     }
 
@@ -5973,26 +5984,10 @@ impl CapTable {
 
     /// `CapSys.delegateSlot`. Returns the identity of the new capability.
     pub fn delegate_slot(&mut self, actor: PrincipalId, cap_slot: u32, via_slot: u32, child: &AuthGrant, dst_slot: u32) -> Result<u64, CapRefusal> {
+        let dst = self.check_delegate_slot(actor, cap_slot, via_slot, child, dst_slot)?;
         let c = self.slot(actor, cap_slot).ok_or(CapRefusal::SlotEmpty)?;
-        let v = self.slot(actor, via_slot).ok_or(CapRefusal::SlotEmpty)?;
-        if !child.attenuates(&c.grant) {
-            return Err(CapRefusal::NotAnAttenuation);
-        }
-        if c.grant.holder != actor {
-            return Err(CapRefusal::NotHolder);
-        }
-        let dst = v.grant.root;
-        if child.holder != dst {
-            return Err(CapRefusal::WrongRecipient);
-        }
-        if dst_slot >= CAP_NODE_SLOTS {
-            return Err(CapRefusal::SlotOutOfRange);
-        }
         let mut ancestors = vec![c.id];
         ancestors.extend_from_slice(&c.ancestors);
-        if self.slot(dst, dst_slot).is_some() {
-            return Err(CapRefusal::SlotTaken);
-        }
         Ok(self.put(dst, dst_slot, ancestors, child.clone()))
     }
 
@@ -6023,18 +6018,10 @@ impl CapTable {
     }
 
     /// `CapSys.invokeViaSlot`: the grant in `actor`'s `slot`, when it is `actor`'s, permits
-    /// operation `bit` and covers `target`.
+    /// operation `bit` and covers `target`, decided by `invokeSlot64` (`invokeViaSlot_isSome_iff`).
     pub fn invoke_via_slot(&self, actor: PrincipalId, slot: u32, target: Target, bit: u32) -> Result<&AuthGrant, CapRefusal> {
         let c = self.slot(actor, slot).ok_or(CapRefusal::SlotEmpty)?;
-        if c.grant.holder != actor {
-            return Err(CapRefusal::NotHolder);
-        }
-        if !c.grant.permits(bit) {
-            return Err(CapRefusal::NotPermitted);
-        }
-        if !c.grant.scope.covers(target) {
-            return Err(CapRefusal::OutOfScope);
-        }
+        dregg_authmesh::word::invoke_slot(c.grant.holder, actor, c.grant.ops_mask, u64::from(bit), &c.grant.scope, target)?;
         Ok(&c.grant)
     }
 
