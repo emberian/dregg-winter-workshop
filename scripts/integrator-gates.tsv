@@ -149,3 +149,4 @@ curves	dsig-curves	test:ed25519	-	ed25519_accepts ed25519_rejects	light	-	--noca
 curves	dsig-curves	test:unit_costs	-	measure_	heavy	-	--ignored --nocapture --test-threads=1
 curves	dsig-curves	test:ed25519	-	measure_ed25519_proof	heavy	-	--ignored --nocapture
 mesh-offers	dreggference-node	example:offer_fixture	-	signed_fixture_offers_meet_the_registry_the_fixture_packs	light	-	-
+pyret	dreggference-node	bin:dreggfi-devnetd	-	association_fixture	light	-	-
