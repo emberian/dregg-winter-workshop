@@ -245,14 +245,14 @@ pub fn ecfft_domain<B: PrimeField + Scalar<Base = B>>(params: &EcfftParams<B>, m
         g = iso.map(g);
         curve = iso.image();
     }
-    let mut distinct = tw0[0].clone();
-    distinct.extend_from_slice(&tw1[0]);
-    distinct.sort_by_key(|x| {
-        let mut buf = vec![0u8; <B as PrimeField>::BYTES];
-        x.write_le(&mut buf);
-        buf
-    });
-    assert!(distinct.windows(2).all(|w| w[0] != w[1]), "domain x-coordinates must be distinct");
+    let width = <B as PrimeField>::BYTES;
+    let mut keys = vec![0u8; width * (tw0[0].len() + tw1[0].len())];
+    for (x, k) in tw0[0].iter().chain(&tw1[0]).zip(keys.chunks_exact_mut(width)) {
+        x.write_le(k);
+    }
+    let mut keys: Vec<&[u8]> = keys.chunks_exact(width).collect();
+    keys.sort_unstable();
+    assert!(keys.windows(2).all(|w| w[0] != w[1]), "domain x-coordinates must be distinct");
     FoldDomain::general(m, tw0, tw1)
 }
 
