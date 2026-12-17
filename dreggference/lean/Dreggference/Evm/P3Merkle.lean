@@ -121,8 +121,11 @@ def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
 -- ExitP folds 5 then 4: 23 rows of 32 Poly64 words in a tree of height 18,
 -- then 17 rows of 16 Poly192 in a tree of height 17. A 320-byte salted leaf
 -- stays below 0x600; the frontier starts at 0x800.
-def exit1 : EvmProg :=
-  framed true 0x800 [(18, 23, 256), (17, 17, 384)]
+-- `exitAt n0 n1` authenticates `n0` and `n1` rows; the deployed `exit1` 23 and 17.
+def exitAt (n0 n1 : Nat) : EvmProg :=
+  framed true 0x800 [(18, n0, 256), (17, n1, 384)]
+
+def exit1 : EvmProg := exitAt 23 17
 
 def scheduled := profile false
 

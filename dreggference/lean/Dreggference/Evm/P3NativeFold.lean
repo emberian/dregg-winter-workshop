@@ -248,8 +248,11 @@ def prog (rate : Nat) : EvmProg :=
 -- 32 symbols (fold draws 11 to 15, 10 selector bits of an 18-bit index),
 -- then 17 rows of 16 extension symbols (draws 18 to 21, 6 bits of 17). 28
 -- draws.
-def exit1 : EvmProg :=
-  framed true (28*24) [(23, 11, 32, 18, 10), (17, 18, 16, 17, 6)]
+-- `exitAt n0 n1` folds `n0` and `n1` queries; the deployed `exit1` 23 and 17.
+def exitAt (n0 n1 : Nat) : EvmProg :=
+  framed true (28*24) [(n0, 11, 32, 18, 10), (n1, 18, 16, 17, 6)]
+
+def exit1 : EvmProg := exitAt 23 17
 
 theorem prog_refines (rate : Nat) (code : ByteArray)
     (hc : (prog rate).compile = .ok code)
