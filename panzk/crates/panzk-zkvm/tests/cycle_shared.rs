@@ -449,3 +449,68 @@ fn held_payment_nodes_join_under_one_opening() {
         started.elapsed()
     );
 }
+
+/// Two held payment Steps and their shared Join proved on the CPU and then inside one Vulkan scope
+/// ([`dsig_slab::gpu`]): the Steps' tables are committed on the GPU and stay there, and the shared
+/// Join opens both through one `pcs::forest` opening on those GPU-held tables. Every byte of the
+/// GPU receipt is the CPU receipt's. Prints both times and what ran on the device
+/// (`JOIN_GPU_REPS` GPU runs, default 2; the first includes pipeline creation).
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn shared_join_on_vulkan_has_the_cpu_receipt_bytes() {
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
+    set_gpu_policy(GpuPolicy::Off);
+    let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
+    let tree = register(FIRST);
+    let witness = |book: Book, ops: Ops| {
+        let given: Vec<u64> = book.into_iter().chain(ops).collect();
+        step.witness(&given).unwrap()
+    };
+    let zero = count(0);
+    let leaf = tree.leaf([1; 32]).unwrap();
+    let (ops_a, ops_b) = (ops(0, 0), ops(1, 0));
+    let (book_a, book_b) = (pay(FIRST, ops_a), pay(FIRST, ops_b));
+    let prove = || {
+        let t = Instant::now();
+        let held_a = tree.advance_held(zero, &leaf, &witness(FIRST, ops_a), [2; 32]).unwrap();
+        let held_b = tree.advance_held(zero, &leaf, &witness(FIRST, ops_b), [4; 32]).unwrap();
+        let held = t.elapsed().as_secs_f64() * 1e3;
+        let t = Instant::now();
+        let shared = tree.join_shared(vec![held_a, held_b], &merge_trace(book_a, book_b), [5; 32]).unwrap();
+        (shared, held, t.elapsed().as_secs_f64() * 1e3)
+    };
+    let (cpu, cpu_held, cpu_join) = prove();
+    tree.verify(count(3), &cpu).unwrap();
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+    let gpu = service.client();
+    println!(
+        "shared join on {} ({}): CPU two held Steps {cpu_held:.1} ms, shared Join {cpu_join:.1} ms, receipt {} B",
+        gpu.info().name,
+        gpu.info().device_type,
+        cpu.len()
+    );
+    let reps: usize = std::env::var("JOIN_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    for rep in 0..reps {
+        let transfers = gpu.transfer_stats();
+        let ((shared, held, join), stats) = try_with_gpu(&gpu, prove).expect("a GPU scope");
+        let moved = gpu.transfer_stats().since(&transfers);
+        assert!(shared == cpu, "GPU shared Join receipt bytes differ from the CPU receipt's");
+        println!(
+            "  GPU run {rep}: two held Steps {held:.1} ms, shared Join {join:.1} ms, bytes identical; device: {} commits, \
+             {} opens, pcs kernels {:.1} ms, {} dense sessions ({:.1} ms), {} CPU fallbacks; {} jobs, {} uploads {} B, \
+             {} downloads {} B",
+            stats.binpcs_commits,
+            stats.binpcs_opens,
+            stats.binpcs_gpu_kernel_ms,
+            stats.dense_sessions_started,
+            stats.dense_gpu_kernel_ms,
+            stats.cpu_fallbacks,
+            moved.jobs,
+            moved.uploads,
+            moved.upload_bytes,
+            moved.downloads,
+            moved.download_bytes,
+        );
+    }
+}
