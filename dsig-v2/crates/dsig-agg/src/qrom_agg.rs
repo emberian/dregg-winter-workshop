@@ -32,7 +32,7 @@ use dsig_keccak_gkr::{BatchCommitProof, GkrError, Variant, prove_committed_with,
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::{ZkPcsMode, ZkSlabOpening};
+use dsig_slab::zk::ZkSlabOpening;
 
 use crate::leanxmss;
 use crate::wiring::{self, Call, Seg, WiringError, WiringProof};
@@ -1441,7 +1441,6 @@ pub fn prove_anonymous_quorum_zku1(
         &words,
         &stmt.to_bytes(),
         BinZkProfile::Standard128,
-        ZkPcsMode::Uniform,
         rng,
     )?;
     Ok(AnonymousQuorumProof { proof })
@@ -1459,7 +1458,6 @@ pub fn verify_anonymous_quorum_zku1(
         &pub_io,
         &stmt.to_bytes(),
         BinZkProfile::Standard128,
-        ZkPcsMode::Uniform,
         &proof.proof,
     )?;
     Ok(())

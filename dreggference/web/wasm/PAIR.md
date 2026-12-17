@@ -2,7 +2,7 @@
 
 The opt-in `poi-pair-lab` feature exports a depth-six, Both-mode
 SLB1 proof over the two existing association statements. The prover
-uses `BinZkProfile::Qrom148` with `ZkPcsMode::Uniform` and one common
+uses `BinZkProfile::Qrom148` with the uniform opening (`ZKU1`) and one common
 opening. The existing `dw_prove_poi` export continues to produce two
 Qrom128 MicroVOLE proofs. The public Wasm artifact is unchanged.
 

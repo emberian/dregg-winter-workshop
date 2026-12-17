@@ -441,7 +441,6 @@ mod tests {
     #[test]
     fn aligned_link_hiding_mode_accepts_simulates_and_refuses_lie() {
         use crate::hidden::harness::{Cheat, one_view_two_witnesses, refusals, run as run_hid};
-        use crate::zk::ZkPcsMode;
 
         let (layout, wa, co, _) = setup(3, |_| {});
         let (_, wb, _, _) = setup(3, |w| {
@@ -455,7 +454,7 @@ mod tests {
             w[hw + 32..hw + 57].copy_from_slice(&s);
             w[kw + half..kw + half + 25].copy_from_slice(&s);
         });
-        run_hid(&layout, &wa, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        run_hid(&layout, &wa, &co, Cheat::default()).unwrap();
         one_view_two_witnesses(&layout, &co, &wa, &wb, &|pf| {
             let mut out = Vec::new();
             for h in &pf.hosts {

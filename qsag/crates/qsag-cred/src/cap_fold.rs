@@ -47,7 +47,6 @@ use dsig_slab::blinded_port::{digest50_pub_words, turboshake12_commit_trace};
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::tab::{Digest32, PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
 
@@ -78,7 +77,6 @@ const DOM_CAP_REVOKE: &[u8] = b"QSAG.CAPFOLD.REVOKE/v1";
 const DOM_CAP_PRESENT: &[u8] = b"QSAG.CAPFOLD.PRESENT/v1";
 const CONTEXT_TAG: &[u8] = b"qsag-cred/cap-fold/v1";
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
-const PCS_MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 // Word layout of `capFoldSlabCircuit` (Lean `rootC`, `stRec`, `stDg`, `hb`, `lvB` and the
 // per-hop offsets).
@@ -639,7 +637,6 @@ impl CapFoldCircuit {
             &witness,
             &proof_context(context),
             PROFILE,
-            PCS_MODE,
             &mut rng,
         )
         .map_err(CapFoldError::Circuit)?;
@@ -672,7 +669,7 @@ impl CapFoldCircuit {
         ) {
             return Err(CapFoldError::BadSignature);
         }
-        verify_slab_circuit(&self.circuit, &st.pub_io(), &proof_context(context), PROFILE, PCS_MODE, &presentation.proof)
+        verify_slab_circuit(&self.circuit, &st.pub_io(), &proof_context(context), PROFILE, &presentation.proof)
             .map_err(CapFoldError::Circuit)?;
         Ok((st.offset, st.budget, st.expiry_era, st.ops_mask))
     }

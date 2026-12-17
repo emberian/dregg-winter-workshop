@@ -210,7 +210,7 @@ fn zolean_default_wit_proves_transparent_zk_and_wire_roundtrips_with_tamper_refu
         .verify_closed(&env.env_root, &goal, BinZkProfile::Standard128, BinTarget::Qrom128)
         .expect("verify plain .zolean");
 
-    // 2. Hiding Zero-Knowledge `Zk` `.zolean` (`run_hidden` over 48B `EnvRoot` under `ZkPcsMode::Uniform`):
+    // 2. Hiding Zero-Knowledge `Zk` `.zolean` (`run_hidden` over 48B `EnvRoot` under `ZKU1`):
     let cert_zk =
         ZoleanCert::prove_zklean_zk(&env, &wit, BinZkProfile::Standard128, seed(0x22)).expect("prove zk");
     assert!(matches!(

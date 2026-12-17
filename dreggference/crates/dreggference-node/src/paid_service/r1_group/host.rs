@@ -212,7 +212,6 @@ impl GroupHost {
             expiry_era: None,
             parent: self.parent,
             profile: self.host.zk_profile(),
-            mode: self.host.zk_pcs_mode(),
         };
         let tag = sign(&self.owner, &self.host, &form.digest())?;
         self.pending = Some(

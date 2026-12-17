@@ -2,7 +2,7 @@
 //! pins are rebuilt from the compiler bundle shipped with dsig-hypergraph.
 //! A custom kernel needs its own durable registration source.
 
-use super::{BinZkProfile, Digest50, ToolKernels, TwistPageVk, ZkPcsMode};
+use super::{BinZkProfile, Digest50, ToolKernels, TwistPageVk};
 use crate::wire::{MAX_WIRE_BYTES, WireError, WireReader, WireWriter};
 use dsig_hypergraph::kernel_receipt::{KernelDigest, ReceiptError, pinned};
 use std::collections::BTreeMap;
@@ -81,8 +81,7 @@ fn write_page(w: &mut WireWriter, key: &Digest50, vk: &TwistPageVk) -> Result<()
     validate_page(key, vk)?;
     w.raw(key);
     w.u8(vk.profile.id());
-    let ZkPcsMode::Uniform = vk.mode;
-    w.u8(2);
+    w.u8(dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG);
     w.u8(vk.params.log_k as u8);
     w.u8(vk.params.log_t as u8);
     w.blob(vk.prefix.as_bytes());
@@ -105,7 +104,7 @@ fn text(r: &mut WireReader<'_>) -> Result<String, WireError> {
 fn read_page(r: &mut WireReader<'_>) -> Result<(Digest50, TwistPageVk), WireError> {
     let key = r.arr()?;
     let profile = BinZkProfile::from_id(r.u8()?).ok_or(WireError::Invalid("Twist profile"))?;
-    if r.u8()? != 2 {
+    if r.u8()? != dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG {
         return Err(WireError::Invalid("Twist PCS mode"));
     }
     let log_k = r.u8()? as usize;
@@ -122,7 +121,6 @@ fn read_page(r: &mut WireReader<'_>) -> Result<(Digest50, TwistPageVk), WireErro
         prefix,
         params,
         profile,
-        mode: ZkPcsMode::Uniform,
     };
     validate_page(&key, &vk)?;
     Ok((key, vk))
@@ -201,7 +199,7 @@ mod tests {
             BinZkProfile::Standard128,
             BinZkProfile::Qrom148,
         ] {
-            let mut vk = TwistPageVk::ram("a/b", 4, 5, profile, ZkPcsMode::Uniform).unwrap();
+            let mut vk = TwistPageVk::ram("a/b", 4, 5, profile).unwrap();
             vk.segments.insert(1, ("extra".to_owned(), 7));
             pages.insert(vk.digest(), vk);
         }
@@ -241,7 +239,7 @@ mod tests {
 
         let tools = ToolKernels::new();
         let mut vk =
-            TwistPageVk::ram("a", 6, 4, BinZkProfile::Everyday80, ZkPcsMode::Uniform).unwrap();
+            TwistPageVk::ram("a", 6, 4, BinZkProfile::Everyday80).unwrap();
         let key = vk.digest();
         let mut wire = tools
             .registry_bytes(&PageKeys::from([(key, vk.clone())]))

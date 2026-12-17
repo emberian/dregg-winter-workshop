@@ -21,7 +21,6 @@ fn main() {
         slab_circuit::{
             SlabBatchItem, SlabBatchProof, SlabCircuitProof, verify_slab_circuit_batch,
         },
-        zk::ZkPcsMode,
     };
     use panzk_zkvm::layerless_spine::{
         EnvelopeBucket, NullifierClass, PermutedBatchMember, PermutedConservationK4Proof,
@@ -114,7 +113,6 @@ fn main() {
     }
     let direct_ns = start.elapsed().as_nanos() / SAMPLES;
     eprintln!("public arithmetic only: {} statement bytes, 0 proof bytes, {direct_ns} ns/turn", pub_io.len() * 8);
-    let mode = ZkPcsMode::Uniform;
     println!(
         "profile,turns,separate_bytes,separate_openings_bytes,joint_bytes,joint_opening_bytes,separate_prove_us,separate_verify_us,joint_prove_us,joint_verify_us"
     );
@@ -135,7 +133,6 @@ fn main() {
                 target,
                 legs,
                 profile,
-                mode,
                 [1; 32],
             )
             .unwrap();
@@ -151,7 +148,6 @@ fn main() {
                 m.cms,
                 m.expiry_era,
                 profile,
-                mode,
             )
             .unwrap();
             verifying += t.elapsed().as_micros();
@@ -162,13 +158,13 @@ fn main() {
                 continue;
             }
             let t = Instant::now();
-            let batch = prove_permuted_conservation_k4_batch(&members[..n], profile, mode, [2; 32])
+            let batch = prove_permuted_conservation_k4_batch(&members[..n], profile, [2; 32])
                 .unwrap();
             let wire = batch.to_wire_bytes();
             let joint_proving = t.elapsed().as_micros();
             let t = Instant::now();
             let decoded = SlabBatchProof::from_wire_bytes(&wire).unwrap();
-            verify_slab_circuit_batch(&items[..n], profile, mode, &decoded).unwrap();
+            verify_slab_circuit_batch(&items[..n], profile, &decoded).unwrap();
             let joint_verifying = t.elapsed().as_micros();
             println!(
                 "{profile:?},{n},{separate},{openings},{},{},{proving},{verifying},{joint_proving},{joint_verifying}",

@@ -30,7 +30,6 @@ use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dreggference_wire::{mldsa44::MLDSA44_PK_LEN, receipt::sha256};
 use dsig_binfield::BinZkProfile;
 use dsig_calltree::{policy, ActionKind, PublicAction, TranscriptSigner, TrustedPins};
-use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::{
     agent_continuation::{
         resume_message, ActionBounds, AgentPendingForm, CallTreeSpec, ResumeAction, ToolCallSpec,
@@ -44,7 +43,7 @@ use panzk_zkvm::{
     co_receipt::HolePredicate,
     prefix_umem::BitPrefix,
     residual_membrane::{
-        canonical_vault_caveat_spec, capture_membrane, prove_membrane_fill_with_mode,
+        canonical_vault_caveat_spec, capture_membrane, prove_membrane_fill,
     },
     spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
@@ -54,7 +53,6 @@ const ADMIN: u64 = 1;
 const AGENT: u64 = 7;
 const ERA: u64 = 20;
 const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-const MODE: ZkPcsMode = ZkPcsMode::Uniform;
 const INSTANCE: u64 = 17;
 const ASSET: u64 = 0xA55E_0001;
 const LIMIT: u64 = 12;
@@ -125,8 +123,7 @@ fn base(admin: PublicKey, agent: PublicKey, domain: [u8; 32]) -> Host {
         },
     )
     .with_host_id(domain)
-    .with_zk_profile(PROFILE)
-    .with_zk_pcs_mode(MODE);
+    .with_zk_profile(PROFILE);
     assert!(host.bind_pay_vaults(domain));
     host
 }
@@ -226,7 +223,6 @@ fn refund_crosses_role_delivery_and_cold_resume() {
         expiry_era: Some(ERA + 1),
         parent: None,
         profile: PROFILE,
-        mode: MODE,
     };
     let encoded = form.to_wire_bytes().unwrap();
     let pending = AgentPendingForm::from_wire_bytes(&encoded).unwrap();
@@ -259,11 +255,10 @@ fn refund_crosses_role_delivery_and_cold_resume() {
         .agent_parked_reply(META_BUSHEL_ID, INSTANCE, &hole)
         .unwrap();
     assert_eq!(parked.output_digest(), output);
-    let (fill_stmt, fill_proof) = prove_membrane_fill_with_mode(
+    let (fill_stmt, fill_proof) = prove_membrane_fill(
         &membrane,
         &[1, 0, 0],
         PROFILE,
-        MODE,
         draw_os_bytes().unwrap(),
     )
     .unwrap();

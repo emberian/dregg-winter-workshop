@@ -4890,7 +4890,7 @@ impl ZoleanCert {
         ))
     }
 
-    /// Prove a HOL derivation in hiding zero-knowledge (`ZkPcsMode::Uniform`) while exporting its
+    /// Prove a HOL derivation in hiding zero-knowledge (`ZKU1`) while exporting its
     /// authenticated sequent hash on `DRGLINK/BUS/v1` [`BusPortDir::Export`] ports (`R_11: zhFoldBusSrc`).
     pub fn prove_zkhol_zk_with_bus(
         dag: &HolDag,

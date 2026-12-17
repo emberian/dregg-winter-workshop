@@ -1443,7 +1443,6 @@ mod tests {
     #[test]
     fn intmul_co_runs_hiding_across_all_pcs_modes_with_refusals_tamper_and_two_witnesses() {
         use crate::hidden::harness::{self, Cheat};
-        use crate::zk::ZkPcsMode;
 
         let general_a = vec![
             IntMulInstance::from_u64(u64::MAX, u64::MAX),
@@ -1472,9 +1471,8 @@ mod tests {
             co.fill(&layout, &insts_b, &mut wb);
 
             // Round-trip under Uniform.
-            let pcs_mode = ZkPcsMode::Uniform;
-            let proof = harness::run(&layout, &wa, &co, pcs_mode, Cheat::default())
-                .unwrap_or_else(|e| panic!("{mode:?} {pcs_mode:?}: {e}"));
+            let proof = harness::run(&layout, &wa, &co, Cheat::default())
+                .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             assert_eq!(intmul_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
             assert_eq!(proof.products().len(), 18);
             // Tampering each component of the hidden proof is refused at the opening.
@@ -1488,8 +1486,8 @@ mod tests {
                 ("opened product", &|p| p.tamper_for_test(|_, _, _, o| o[0] ^= BinExt::ONE)),
             ];
             for (name, f) in tampers {
-                let err = harness::run_tampered(&layout, &wa, &co, pcs_mode, Cheat::default(), f).unwrap_err();
-                assert!(err.starts_with("finish: "), "{mode:?} {pcs_mode:?} {name}: {err}");
+                let err = harness::run_tampered(&layout, &wa, &co, Cheat::default(), f).unwrap_err();
+                assert!(err.starts_with("finish: "), "{mode:?} {name}: {err}");
             }
 
             // Two-witness view-equivalence under shifted pads.

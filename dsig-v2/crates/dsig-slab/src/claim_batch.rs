@@ -520,7 +520,7 @@ fn prove_claim_batch_with_gammas<V: ClaimView + ?Sized>(
     Ok((ClaimBatchProof { rounds, value }, point))
 }
 
-/// Inside-proof hiding claim batch (`hiding.md` §8 item 5, `ZkPcsMode::Uniform`): absorbs the
+/// Inside-proof hiding claim batch (`hiding.md` §8 item 5, `ZKU1`): absorbs the
 /// claim count and each claim's public constant part `h.c`, draws `gamma`, runs the degree-2
 /// claim-batch sum-check on `words` with every round's `[c0, c2]` padded through `Tx::padded`
 /// (`2 * view.committed_vars()` bank slots at `batch_base .. batch_base + 2 * nc`), reveals the

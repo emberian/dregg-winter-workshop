@@ -5,7 +5,7 @@
 //!    (`v_2(p_256 + 1) = 96`, zero `Fp61` limb emulation, zero heuristic-FS `Ring71Tail`, `< 8 MB`
 //!    RSS).
 //! 2. **Binary half ([`ZkSpinePasskeyProof`]):** `GF(2^64)` `ZkSlab` spine under
-//!    `ZkPcsMode::Uniform` (`UniformPlan J = 16` single coset `BinPcs` opening + folded bank
+//!    `ZKU1` (`UniformPlan J = 16` single coset `BinPcs` opening + folded bank
 //!    `WordClaim`, zero `b = 1` blinding rows) running [`XorAndCo`] (lowered Pancake glue, the
 //!    SHA-256 compressions, the `clientDataJSON` DFA, and optional BLAKE3 Merkle pool) plus one
 //!    batched linear coprocessor (`PasskeyLinearCo`) checking all fixed statement bits, output
@@ -793,7 +793,7 @@ impl ZkPasskeySystem {
         for _ in 0..MAX_GP_RETRIES {
             let mut tr = BinTranscript::new(SPINE_PASSKEY_PROTOCOL);
 
-            // Phase 1: Commit binary spine (`ZkPcsMode::Uniform`) and Circle-P256 concurrently.
+            // Phase 1: Commit binary spine (`ZKU1`) and Circle-P256 concurrently.
             let (bin_res, p256_res) = dsig_field::par::join(
                 || {
                     ZkSlabProver::commit_uniform(

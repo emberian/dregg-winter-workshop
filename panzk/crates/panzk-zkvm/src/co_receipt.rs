@@ -55,7 +55,6 @@ use dsig_slab::blinded_port::{
     verify_blinded_port_composition,
 };
 use dsig_slab::slab_circuit::LoadedSlabCircuit;
-use dsig_slab::zk::ZkPcsMode;
 use panzk_zktls::pqtlsn_bridge::{
     JORTS_EV80_PK_LEN, PQTLSN_STATEMENT_MLDSA_CONTEXT, PQTLSN_STATEMENT_SHARED_LEN, PqSeatPin,
     PqSeatScheme, PqTlsnCommittee, PqTlsnSeatEndorsement, PqTlsnWireStatement, jorts_ev80_verify,
@@ -80,7 +79,7 @@ use crate::layerless_spine::{
 use crate::residual_membrane::{
     CapturedMembrane, MembraneError, MembraneFillProof, MembraneFillStatement, ResidualCircuitVk,
     SemDslMembraneFillProof, SemDslMembraneFillStatement, SemDslMembraneVk,
-    prove_membrane_fill_with_mode, verify_membrane_fill_with_mode,
+    prove_membrane_fill, verify_membrane_fill,
     verify_semdsl_membrane_fill,
 };
 use crate::sem_vm::{SemOutcome, SemVmStatement, SemVmZkProof};
@@ -752,9 +751,7 @@ impl SemBusPredicateDischarge {
         pin: &SemBusPredicatePin,
         traded_amount: u64,
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> Result<(), CoReceiptError> {
-        let ZkPcsMode::Uniform = mode;
         if let Some(req) = &pin.required_commit48 {
             if &self.commit48 != req {
                 return Err(CoReceiptError::SemBusPredicateRejected(
@@ -1000,7 +997,6 @@ pub struct CoReceipt {
     /// (`commit48`) predicate pin bound into `port_ticket` and `leg_a_statement`.
     pub sem_bus_pin: Option<SemBusPredicatePin>,
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 /// Canonical alias matching the `PendingForm` terminology.
@@ -1342,7 +1338,6 @@ pub fn create_co_receipt(
     hole_predicate: HolePredicate,
     expiry_era: Option<u64>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
     create_co_receipt_with_handoff(
@@ -1362,7 +1357,6 @@ pub fn create_co_receipt(
         expiry_era,
         None,
         profile,
-        mode,
         seed,
     )
 }
@@ -1393,7 +1387,6 @@ pub fn create_co_receipt_parametric(
     expiry_era: Option<u64>,
     cap_handoff: Option<CapHandoff>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
     create_co_receipt_parametric_with_sem_bus(
@@ -1416,7 +1409,6 @@ pub fn create_co_receipt_parametric(
         cap_handoff,
         None,
         profile,
-        mode,
         seed,
     )
 }
@@ -1444,7 +1436,6 @@ pub fn create_co_receipt_parametric_with_sem_bus(
     cap_handoff: Option<CapHandoff>,
     sem_bus_pin: Option<SemBusPredicatePin>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
     if y_port.is_empty() || y_port.len() > MAX_BLIND_PORT_WORDS || port_words_a.len() != y_port.len() {
@@ -1482,7 +1473,6 @@ pub fn create_co_receipt_parametric_with_sem_bus(
         inner_pub_io: inner_pub_io_a,
         public_statement: &pub_stmt,
         profile,
-        mode,
     };
     let fresh = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_a/fresh-seed/v1", seed)
         .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
@@ -1513,7 +1503,6 @@ pub fn create_co_receipt_parametric_with_sem_bus(
         cap_handoff,
         sem_bus_pin,
         profile,
-        mode,
     })
 }
 
@@ -1537,7 +1526,6 @@ pub fn create_co_receipt_with_sem_bus(
     expiry_era: Option<u64>,
     sem_bus_pin: SemBusPredicatePin,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
     if port_amount == 0 || port_amount > BUYER_SPEND_CAP || port_amount > init_bal_a {
@@ -1583,7 +1571,6 @@ pub fn create_co_receipt_with_sem_bus(
         None,
         Some(sem_bus_pin),
         profile,
-        mode,
         seed,
     )
 }
@@ -1612,7 +1599,6 @@ pub fn create_co_receipt_with_handoff(
     expiry_era: Option<u64>,
     cap_handoff: Option<CapHandoff>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<CoReceipt, CoReceiptError> {
     if port_amount == 0 || port_amount > BUYER_SPEND_CAP || port_amount > init_bal_a {
@@ -1657,7 +1643,6 @@ pub fn create_co_receipt_with_handoff(
         expiry_era,
         cap_handoff,
         profile,
-        mode,
         seed,
     )
 }
@@ -1764,13 +1749,12 @@ pub fn fill_co_receipt_parametric_with_sem_bus(
         &sem_bus_discharge,
         expected_transfer_amount,
     ) {
-        dis.verify(pin, amt, co_receipt.profile, co_receipt.mode)?;
+        dis.verify(pin, amt, co_receipt.profile)?;
     }
-    let (fill_stmt, fill_proof) = prove_membrane_fill_with_mode(
+    let (fill_stmt, fill_proof) = prove_membrane_fill(
         captured_membrane,
         counterparty_holes,
         co_receipt.profile,
-        co_receipt.mode,
         seed_membrane,
     )?;
     co_receipt.hole_predicate.check(&fill_stmt, expected_transfer_amount)?;
@@ -1794,7 +1778,6 @@ pub fn fill_co_receipt_parametric_with_sem_bus(
         inner_pub_io: inner_pub_io_b,
         public_statement: &pub_stmt_b,
         profile: co_receipt.profile,
-        mode: co_receipt.mode,
     };
     let fresh_b = crate::fresh_zk_seed(b"panzk-zkvm/co_receipt/leg_b/fresh-seed/v1", seed_port)
         .map_err(|e| CoReceiptError::Spine(SpineError::Circuit(format!("operating-system entropy unavailable: {e}"))))?;
@@ -2012,11 +1995,10 @@ pub fn verify_co_receipt_pair_with_circuits(
     if fill.fill_stmt.vk_digest != co_receipt.membrane_vk.vk_digest {
         return Err(CoReceiptError::MembraneVkMismatch);
     }
-    verify_membrane_fill_with_mode(
+    verify_membrane_fill(
         &co_receipt.membrane_vk,
         &fill.fill_stmt,
         co_receipt.profile,
-        co_receipt.mode,
         &fill.fill_proof,
     )?;
     co_receipt.hole_predicate.check(&fill.fill_stmt, Some(traded_amount))?;
@@ -2024,7 +2006,7 @@ pub fn verify_co_receipt_pair_with_circuits(
     match (&co_receipt.sem_bus_pin, &fill.sem_bus_discharge) {
         (None, None) => {}
         (Some(pin), Some(dis)) => {
-            dis.verify(pin, traded_amount, co_receipt.profile, co_receipt.mode)?;
+            dis.verify(pin, traded_amount, co_receipt.profile)?;
         }
         _ => {
             return Err(CoReceiptError::SemBusPredicateRejected(
@@ -2049,7 +2031,6 @@ pub fn verify_co_receipt_pair_with_circuits(
         inner_pub_io: &co_receipt.leg_a_inner_pub_io,
         public_statement: &stmt_a,
         profile: co_receipt.profile,
-        mode: co_receipt.mode,
     };
     let spec_b = BlindedPortLegSpec {
         side: PortSide::Right,
@@ -2057,7 +2038,6 @@ pub fn verify_co_receipt_pair_with_circuits(
         inner_pub_io: &fill.leg_b_inner_pub_io,
         public_statement: &stmt_b,
         profile: co_receipt.profile,
-        mode: co_receipt.mode,
     };
     verify_blinded_port_composition(
         &co_receipt.port_ticket.anchor,
@@ -2120,7 +2100,6 @@ pub fn assemble_co_receipt_turn_with_circuits<P>(
         fee,
         legs,
         co_receipt.profile,
-        co_receipt.mode,
         seed_conservation,
     )?;
     let expiry_era = co_receipt.expiry_era;
@@ -2232,7 +2211,6 @@ pub fn verify_assembled_co_receipt_with_circuits(
         cms,
         assembled.co_receipt.expiry_era,
         assembled.co_receipt.profile,
-        assembled.co_receipt.mode,
     )?;
 
     Ok((traded_asset, traded_amount))
@@ -2526,8 +2504,8 @@ where
     let mut seen = std::collections::BTreeSet::new();
     for e in edges {
         let co = &e.co_receipt;
-        if co.expiry_era != first.expiry_era || co.profile != first.profile || co.mode != first.mode {
-            return Err(CoReceiptError::ConservationMismatch("batch edges disagree on expiry, profile or mode".into()));
+        if co.expiry_era != first.expiry_era || co.profile != first.profile {
+            return Err(CoReceiptError::ConservationMismatch("batch edges disagree on expiry or profile".into()));
         }
         if co.cap_handoff.is_some() {
             return Err(CoReceiptError::CapHandoffMismatch("a batch edge carries no capability handoff"));
@@ -2706,7 +2684,6 @@ where
         [native_asset, 0, fee],
         legs,
         first.profile,
-        first.mode,
         seed_conservation,
     )?;
     Ok(TurnEnvelope {
@@ -2793,7 +2770,6 @@ where
         cms,
         first.expiry_era,
         first.profile,
-        first.mode,
     )?;
     Ok(trades)
 }
@@ -2805,7 +2781,6 @@ pub(crate) fn four_party_ring_edges(
     bushel_id: BushelId,
     expiry_era: Option<u64>,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     commit: impl Fn(u8) -> Digest50,
 ) -> (Vec<BatchEdge>, Vec<u64>) {
     use crate::residual_membrane::{canonical_vault_caveat_spec, capture_membrane};
@@ -2838,7 +2813,6 @@ pub(crate) fn four_party_ring_edges(
             HolePredicate::default(),
             expiry_era,
             profile,
-            mode,
             [0x60 + i; 32],
         )
         .expect("payer posts its half-turn");
@@ -2893,7 +2867,6 @@ mod tests {
     #[test]
     fn two_party_blind_co_receipt_assembly_succeeds_and_bushel_host_accepts() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x42; 32]);
         let r_port = sample_port_salt(&mut rng);
 
@@ -2927,7 +2900,6 @@ mod tests {
             },
             Some(5), // mortal co-receipt expiring at era 5!
             profile,
-            mode,
             [0x11; 32],
         )
         .expect("Party A creates CoReceipt without Party B's witness");
@@ -3027,7 +2999,6 @@ mod tests {
     #[test]
     fn co_receipt_rejects_mismatched_delta_wrong_hole_predicate_and_tampered_port() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x77; 32]);
         let r_port = sample_port_salt(&mut rng);
         let cap_b = sample_captured_membrane([1_000, 2], [5, 6, 7, 8]);
@@ -3057,7 +3028,6 @@ mod tests {
             },
             None,
             profile,
-            mode,
             [0x51; 32],
         )
         .unwrap();
@@ -3107,7 +3077,6 @@ mod tests {
             HolePredicate::default(),
             None,
             profile,
-            mode,
             [0x54; 32],
         )
         .unwrap();
@@ -3130,11 +3099,10 @@ mod tests {
 
         //    (b) Even if Party B submits a valid membrane proof with `ok == 0` directly to the
         //        verifier, `verify_co_receipt_pair` MUST reject it!
-        let (bad_stmt, bad_proof) = prove_membrane_fill_with_mode(
+        let (bad_stmt, bad_proof) = prove_membrane_fill(
             &poor_cap_b,
             &[100, 1, 2],
             profile,
-            mode,
             [0x57; 32],
         )
         .unwrap();
@@ -3179,7 +3147,6 @@ mod tests {
             HolePredicate::default(),
             None,
             profile,
-            mode,
             [0x58; 32],
         )
         .unwrap();
@@ -3326,7 +3293,6 @@ mod tests {
         };
 
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let mut rng = XofRng::from_seed([0x88; 32]);
         let r_port = sample_port_salt(&mut rng);
         let cap_carol = sample_captured_membrane([1_000, 2], [1, 3, 5, 7]);
@@ -3352,7 +3318,6 @@ mod tests {
             Some(10),
             Some(handoff),
             profile,
-            mode,
             [0x61; 32],
         )
         .expect("Party A creates CoReceipt bound to CapHandoff");
@@ -3491,7 +3456,6 @@ mod tests {
         const ADMIN: PrincipalId = 10;
         const CUSTOM_BUSHEL: BushelId = 42;
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
 
         let mut k = MacKeyring::new();
         k.enroll(ADMIN, [ADMIN as u8; 32]);
@@ -3602,7 +3566,6 @@ mod tests {
             Some(16),
             None,
             profile,
-            mode,
             [0xA1; 32],
         )
         .expect("Party A proves custom MetaBushel leg vk");
@@ -3699,11 +3662,10 @@ mod tests {
     #[test]
     fn four_party_multi_asset_ring_clears_in_one_batch_and_bushel_host_accepts() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let native = 0xA55E_0001u64;
         let fee = 10;
         let anchor = [0xAB; 50];
-        let (edges, clearing) = four_party_ring_edges(7, None, profile, mode, |t| digest50(b"ring.commit", &[&[t]]));
+        let (edges, clearing) = four_party_ring_edges(7, None, profile, |t| digest50(b"ring.commit", &[&[t]]));
 
         // Refused before any proving: a clearing vector some membrane was not filled with, an
         // input spent twice, more than eight half-turns, a fee with no native edge to burn it.
@@ -3786,10 +3748,9 @@ mod tests {
     #[test]
     fn matcher_fee_edge_pays_exactly_what_its_maker_posted() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let native = 0xA55E_0001u64;
         let anchor = [0xAB; 50];
-        let (ring, clearing) = four_party_ring_edges(7, None, profile, mode, |t| digest50(b"fee.commit", &[&[t]]));
+        let (ring, clearing) = four_party_ring_edges(7, None, profile, |t| digest50(b"fee.commit", &[&[t]]));
         // Edge 0: 101 pays 202. Edge 1: 202 pays 303. Party 303 takes part in nothing else, so
         // edge 1 is a fee edge with 303 as the matcher.
         let edges = vec![ring[0].clone(), ring[1].clone()];

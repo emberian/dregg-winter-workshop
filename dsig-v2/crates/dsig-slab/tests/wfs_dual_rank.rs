@@ -13,7 +13,6 @@
 use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
-use dsig_slab::zk::ZkPcsMode;
 
 const DEMO_SLBC: &[u8] = include_bytes!("descriptors/wfs_dual_rank_demo.slbc");
 
@@ -142,7 +141,6 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
 
     // End-to-end hiding ZkSlab proof & verification on Uniform + SLP1 wire roundtrip.
     let mut rng = XofRng::from_seed([0xD7; 32]);
-    let mode = ZkPcsMode::Uniform;
     {
         let proof = prove_slab_circuit(
             &circuit,
@@ -150,7 +148,6 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &witness,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
-            mode,
             &mut rng,
         )
         .expect("prove honest WFS(P) on ZkSlab");
@@ -161,7 +158,6 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &pub_io,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
-            mode,
             &decoded,
         )
         .expect("verify honest WFS(P) on ZkSlab");
@@ -175,7 +171,6 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &forged_pub_admin,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
-            mode,
             &decoded,
         )
         .is_err());
@@ -188,7 +183,6 @@ fn wfs_dual_rank_honest_verifies_on_zkslab_and_spoofs_rejected() {
             &forged_pub_conflict,
             b"reasons/wfs-dual-rank/v1",
             BinZkProfile::Everyday80,
-            mode,
             &decoded,
         )
         .is_err());

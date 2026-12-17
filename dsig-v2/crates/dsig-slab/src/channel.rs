@@ -1827,7 +1827,7 @@ mod tests {
     #[test]
     fn channel_co_runs_hiding_under_uniform_with_two_witnesses() {
         use crate::hidden::harness::{self, Cheat};
-        use crate::zk::{ZkPcsMode, assert_hiding};
+        use crate::zk::assert_hiding;
 
         // Compile-time witness that `HiddenProof<ChannelProof>` satisfies `HidingProof`.
         const _: () = assert_hiding::<crate::hidden::HiddenProof<ChannelProof>>();
@@ -1874,9 +1874,9 @@ mod tests {
         let table_a = build_table(0x1111_2222_3333_4444, [4, 2, 0, 3, 1]);
         let table_b = build_table(0xAAAA_BBBB_CCCC_DDDD, [1, 4, 3, 0, 2]);
 
-        // 1. Honest hiding roundtrip under `ZkPcsMode::Uniform`.
+        // 1. Honest hiding roundtrip under `ZKU1`.
         let shape = co.hidden_shape(&layout);
-        let proof = harness::run(&layout, &table_a, &co, ZkPcsMode::Uniform, Cheat::default())
+        let proof = harness::run(&layout, &table_a, &co, Cheat::default())
             .expect("ChannelCo hiding Uniform roundtrip");
         assert_eq!(proof.added_bytes(), 3 * shape.products * BIN_EXT_BYTES);
 
@@ -1890,7 +1890,7 @@ mod tests {
             ("seg_val", &|p| p.tamper_for_test(|inn, _, _, _| inn.recv[0].seg_val ^= BinExt::ONE)),
         ];
         for (name, tamper) in tampers {
-            let err = harness::run_tampered(&layout, &table_a, &co, ZkPcsMode::Uniform, Cheat::default(), tamper)
+            let err = harness::run_tampered(&layout, &table_a, &co, Cheat::default(), tamper)
                 .expect_err(&format!("tampered {name} must be rejected"));
             assert!(err.starts_with("finish: "), "{name}: {err}");
         }

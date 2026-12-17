@@ -9,7 +9,6 @@ use dreggference_sdk::{
     dreggfi_router::draw_os_bytes,
 };
 use dsig_binfield::BinZkProfile;
-use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::{
     agent_continuation::{
         resume_message, AgentPendingForm, CallTreeSpec, ToolCallSpec, ToolEvidence, UmemBoundary,
@@ -94,7 +93,6 @@ pub(super) fn export(
         expiry_era: None,
         parent: None,
         profile: BinZkProfile::Everyday80,
-        mode: ZkPcsMode::Uniform,
     };
     let hole = host
         .suspend_agent_turn(&form, &sign(&form.digest())?)

@@ -48,7 +48,7 @@ impl AgentTable {
                         && form.parent.is_none_or(|p| slot.resumed.contains(&p))
                         && form.bounds.is_some() == form.membrane_vk.is_some()
                         && (form.bounds.is_none()
-                            || (form.profile == host.zk_profile && form.mode == host.zk_pcs_mode))
+                            || form.profile == host.zk_profile)
                         && registered
                 })
         })
@@ -248,7 +248,6 @@ mod tests {
             expiry_era: Some(expiry),
             parent: Some(parent),
             profile: host.zk_profile,
-            mode: host.zk_pcs_mode,
         };
         let first = make(1, 20);
         let second = make(2, 130);

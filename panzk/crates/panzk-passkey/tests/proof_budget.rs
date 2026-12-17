@@ -2,7 +2,7 @@
 //! `Standard128`), on every vector of `vectors/assertions.json`.
 //!
 //! The budget is [`STANDARD128_PROOF_BUDGET_BYTES`] (300 KiB). Under `run_hidden` +
-//! `ZkPcsMode::Uniform`, a 132-byte `clientDataJSON` measures ~263–266 KB and even a 241-byte
+//! `ZKU1`, a 132-byte `clientDataJSON` measures ~263–266 KB and even a 241-byte
 //! Chrome desktop `clientDataJSON` measures ~294 KB, so every valid vector fits comfortably within
 //! the 300 KiB budget and [`standard128_is_within_the_300_kib_budget`] runs live.
 

@@ -1272,7 +1272,7 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
     pending.fold(&mid, &fpf, &mut parent_t.clone()).unwrap();
     pending.decide(&oracle).unwrap();
 
-    // Hiding `ZkPcsMode::Uniform` ZK proving & recursive verification of `vpBook` (`AlignedLinkCo`
+    // Hiding `ZKU1` ZK proving & recursive verification of `vpBook` (`AlignedLinkCo`
     // + companion `KeccakInPlaceCo` via `run_hidden`) under BOTH `Everyday80` AND `Standard128`!
     for (profile, seed_b) in [
         (BinZkProfile::Everyday80, 0x78u8),

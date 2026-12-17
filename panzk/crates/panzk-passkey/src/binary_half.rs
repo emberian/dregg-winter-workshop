@@ -2,7 +2,7 @@
 //!
 //! Everything outside P-256 is compiled into one XOR-AND circuit over `GF(2)` (`panzk_xorand::Circuit`),
 //! which [`crate::zk_passkey::ZkPasskeySystem`] proves in zero knowledge on the `GF(2^64)` `ZkSlab`
-//! spine (`XorAndCo` via `run_hidden` + `ZkPcsMode::Uniform`):
+//! spine (`XorAndCo` via `run_hidden` + `ZKU1`):
 //!
 //! * the glue program lowered to XOR-AND rows (`glue_gen::generate_lowered_glue`);
 //! * SHA-256 compression circuits for the three hashed messages (skipping full public prefix blocks

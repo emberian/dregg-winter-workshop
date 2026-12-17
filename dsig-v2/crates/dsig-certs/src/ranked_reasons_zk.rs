@@ -30,7 +30,6 @@ use dsig_field::rng::XofRng;
 use dsig_slab::slab_circuit::{
     LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 const PROTOCOL_GL: &[u8] = b"dsig-certs/ranked-reasons-gl/v2";
 const PROTOCOL_WFS: &[u8] = b"dsig-certs/ranked-reasons-wfs/v2";
@@ -695,7 +694,6 @@ pub fn prove_gl_slab_with_witness(
     model: &[bool],
     wit: &GlWitness,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(GlStatement, GlZkProof), ReasonsZkError> {
     prog.validate()?;
@@ -707,7 +705,7 @@ pub fn prove_gl_slab_with_witness(
     let pub_io = gl_pub_io(model);
     let stmt = GlStatement { program_pin: prog.program_pin(), model: model.to_vec() };
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &gl_context(&stmt), profile, mode, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &gl_context(&stmt), profile, &mut rng)
         .map_err(map_prove_err)?;
     Ok((stmt, proof))
 }
@@ -718,7 +716,6 @@ pub fn verify_gl_slab_equilibrium(
     prog: &NormalProgram,
     stmt: &GlStatement,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &GlZkProof,
 ) -> Result<(), ReasonsZkError> {
     prog.validate()?;
@@ -728,7 +725,7 @@ pub fn verify_gl_slab_equilibrium(
     if stmt.model.len() != prog.num_atoms {
         return Err(ReasonsZkError::Rejected { coprocessor: "statement", reason: "model length mismatch".into() });
     }
-    verify_slab_circuit(circuit, &gl_pub_io(&stmt.model), &gl_context(stmt), profile, mode, proof)
+    verify_slab_circuit(circuit, &gl_pub_io(&stmt.model), &gl_context(stmt), profile, proof)
         .map_err(ReasonsZkError::Circuit)
 }
 
@@ -741,7 +738,7 @@ pub fn prove_gl_with_witness(
     seed: [u8; 32],
 ) -> Result<(GlStatement, GlZkProof), ReasonsZkError> {
     let circuit = load_pinned_gl_circuit(prog)?;
-    prove_gl_slab_with_witness(&circuit, prog, model, wit, profile, ZkPcsMode::Uniform, seed)
+    prove_gl_slab_with_witness(&circuit, prog, model, wit, profile, seed)
 }
 
 /// Synthesize canonical ranks and prove a 2-valued Gelfond–Lifschitz stable equilibrium on `ZkSlab`.
@@ -763,7 +760,7 @@ pub fn verify_gl_equilibrium(
     proof: &GlZkProof,
 ) -> Result<(), ReasonsZkError> {
     let circuit = load_pinned_gl_circuit(prog)?;
-    verify_gl_slab_equilibrium(&circuit, prog, stmt, profile, ZkPcsMode::Uniform, proof)
+    verify_gl_slab_equilibrium(&circuit, prog, stmt, profile, proof)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -803,7 +800,6 @@ pub fn prove_wfs_slab_with_witness(
     statuses: &[WfStatus],
     wit: &WfsWitness,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     seed: [u8; 32],
 ) -> Result<(WfsStatement, WfsZkProof), ReasonsZkError> {
     prog.validate()?;
@@ -821,7 +817,7 @@ pub fn prove_wfs_slab_with_witness(
     let pub_io = wfs_pub_io(statuses);
     let stmt = WfsStatement { program_pin: prog.program_pin(), statuses: statuses.to_vec() };
     let mut rng = XofRng::from_seed(seed);
-    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &wfs_context(&stmt), profile, mode, &mut rng)
+    let proof = prove_slab_circuit(circuit, &pub_io, &witness, &wfs_context(&stmt), profile, &mut rng)
         .map_err(map_prove_err)?;
     Ok((stmt, proof))
 }
@@ -832,7 +828,6 @@ pub fn verify_wfs_slab(
     prog: &NormalProgram,
     stmt: &WfsStatement,
     profile: BinZkProfile,
-    mode: ZkPcsMode,
     proof: &WfsZkProof,
 ) -> Result<(), ReasonsZkError> {
     prog.validate()?;
@@ -842,7 +837,7 @@ pub fn verify_wfs_slab(
     if stmt.statuses.len() != prog.num_atoms {
         return Err(ReasonsZkError::Rejected { coprocessor: "statement", reason: "statuses length mismatch".into() });
     }
-    verify_slab_circuit(circuit, &wfs_pub_io(&stmt.statuses), &wfs_context(stmt), profile, mode, proof)
+    verify_slab_circuit(circuit, &wfs_pub_io(&stmt.statuses), &wfs_context(stmt), profile, proof)
         .map_err(ReasonsZkError::Circuit)
 }
 
@@ -855,7 +850,7 @@ pub fn prove_wfs_with_witness(
     seed: [u8; 32],
 ) -> Result<(WfsStatement, WfsZkProof), ReasonsZkError> {
     let circuit = load_pinned_wfs_circuit(prog)?;
-    prove_wfs_slab_with_witness(&circuit, prog, statuses, wit, profile, ZkPcsMode::Uniform, seed)
+    prove_wfs_slab_with_witness(&circuit, prog, statuses, wit, profile, seed)
 }
 
 /// Compute the canonical 3-valued Van Gelder well-founded fixpoint and prove it in zero knowledge on `ZkSlab`.
@@ -876,7 +871,7 @@ pub fn verify_wfs(
     proof: &WfsZkProof,
 ) -> Result<(), ReasonsZkError> {
     let circuit = load_pinned_wfs_circuit(prog)?;
-    verify_wfs_slab(&circuit, prog, stmt, profile, ZkPcsMode::Uniform, proof)
+    verify_wfs_slab(&circuit, prog, stmt, profile, proof)
 }
 
 #[cfg(test)]
@@ -939,11 +934,10 @@ mod tests {
             &statuses,
             &wfs_wit,
             BinZkProfile::Everyday80,
-            ZkPcsMode::Uniform,
             [0x19; 32],
         )
         .unwrap();
-        verify_wfs_slab(&wfs_circuit, &prog_active, &uni_stmt, BinZkProfile::Everyday80, ZkPcsMode::Uniform, &uni_proof)
+        verify_wfs_slab(&wfs_circuit, &prog_active, &uni_stmt, BinZkProfile::Everyday80, &uni_proof)
             .unwrap();
 
         // Tampering with public status or profile downgrade MUST fail verification!

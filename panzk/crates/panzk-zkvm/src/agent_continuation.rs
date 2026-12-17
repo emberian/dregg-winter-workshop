@@ -69,7 +69,6 @@ use dsig_hypergraph::kernel_receipt::{
     examples_digest, verify_chained_learning, verify_compute,
 };
 use dsig_hypergraph::pancake_catena_weld::Val;
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{
     AssetDelta, BushelId, CapRefusal, CapTable, Digest50, InstanceId, PrincipalId, Target,
@@ -77,7 +76,7 @@ use crate::bushel_host::{
 };
 use crate::co_receipt::{CapHandoff, HolePredicate, MAX_BATCH_HALF_TURNS};
 use crate::residual_membrane::{
-    MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill_with_mode,
+    MembraneFillProof, MembraneFillStatement, ResidualCircuitVk, verify_membrane_fill,
 };
 use crate::prefix_umem::{
     BitPrefix, CertRegime, PrefixRadixUmem, PrefixUmemError, SealCarrier, SealFunctor, UmemRegionSlot,
@@ -290,25 +289,24 @@ impl UmemBoundary {
 
 /// What a verifier pins about the Twist turns that may move an agent's RAM page: the `ZkSlab`
 /// column segments and prefix of the turn's layout, the Twist parameters (`log_k` words of
-/// memory, `log_t` cycles), and the hiding proof profile and commitment mode.
+/// memory, `log_t` cycles), and the hiding proof profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TwistPageVk {
     pub segments: Vec<(String, usize)>,
     pub prefix: String,
     pub params: dsig_twist::TwistParams,
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 impl TwistPageVk {
     /// The layout of a bare RAM turn: the four Twist zero-knowledge segments under `prefix`.
-    pub fn ram(prefix: &str, log_k: usize, log_t: usize, profile: BinZkProfile, mode: ZkPcsMode) -> Result<Self, ContinuationError> {
+    pub fn ram(prefix: &str, log_k: usize, log_t: usize, profile: BinZkProfile) -> Result<Self, ContinuationError> {
         let params = dsig_slab::twist::params(log_k, log_t).map_err(|e| ContinuationError::ToolProof(format!("twist params: {e:?}")))?;
         if log_k > u8::MAX as usize {
             return Err(ContinuationError::Store(PrefixUmemError::UnexpectedSlotKind("a page has at most 2^255 words")));
         }
         let segments = dsig_slab::twist::segments(&params).iter().map(|(s, v)| (format!("{prefix}/{s}"), *v)).collect();
-        Ok(Self { segments, prefix: prefix.to_owned(), params, profile, mode })
+        Ok(Self { segments, prefix: prefix.to_owned(), params, profile})
     }
 
     pub fn layout(&self) -> Result<dsig_slab::Layout, ContinuationError> {
@@ -335,9 +333,7 @@ impl TwistPageVk {
                 BinZkProfile::Standard128 => 1,
                 BinZkProfile::Qrom148 => 2,
             },
-            match self.mode {
-                ZkPcsMode::Uniform => 2u8,
-            },
+            dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG,
         ];
         digest50(
             b"bushel.agent.twist.page.vk.v1",
@@ -351,7 +347,7 @@ impl TwistPageVk {
             return Err(ContinuationError::SpecMismatch("the Twist turn names another page key"));
         }
         let layout = self.layout()?;
-        dsig_slab::twist::verify_umem_chain(&layout, &self.prefix, &self.params, &turn.chain, self.profile, self.mode)
+        dsig_slab::twist::verify_umem_chain(&layout, &self.prefix, &self.params, &turn.chain, self.profile)
             .map_err(|e| ContinuationError::ToolProof(format!("umem twist chain: {e:?}")))?;
         turn.boundary().ok_or(ContinuationError::ToolProof("umem twist chain: no roots".into()))
     }
@@ -920,7 +916,6 @@ pub struct AgentPendingForm {
     /// The digest of the earlier form whose result asked for this call.
     pub parent: Option<Digest50>,
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 impl AgentPendingForm {
@@ -952,9 +947,7 @@ impl AgentPendingForm {
                 BinZkProfile::Standard128 => 1,
                 BinZkProfile::Qrom148 => 2,
             },
-            match self.mode {
-                ZkPcsMode::Uniform => 2u8,
-            },
+            dsig_slab::zk::UNIFORM_OPENING_WIRE_TAG,
         ];
         digest50(
             b"bushel.agent.pending_form.v1",
@@ -1110,7 +1103,7 @@ pub(crate) fn resume_with_parked(
             "the fill is at another hidden state",
         ));
     }
-    verify_membrane_fill_with_mode(vk, stmt, form.profile, form.mode, &action.fill_proof)
+    verify_membrane_fill(vk, stmt, form.profile, &action.fill_proof)
         .map_err(|_| ContinuationError::Membrane("the fill proof does not verify"))?;
     form.hole_predicate
         .check(stmt, None)
@@ -1368,7 +1361,7 @@ mod tests {
     };
     use crate::residual_membrane::{
         CapturedMembrane, canonical_vault_caveat_spec, capture_membrane,
-        prove_membrane_fill_with_mode,
+        prove_membrane_fill,
     };
     use dreggference_wire::pq_receipt::MldsaJobKind;
     use dsig_field::Fp;
@@ -1395,7 +1388,6 @@ mod tests {
     const ASSET: BushelId = 0xA55E_0001;
     const GRANT_CAP: u64 = 500;
     const PROFILE: BinZkProfile = BinZkProfile::Everyday80;
-    const MODE: ZkPcsMode = ZkPcsMode::Uniform;
     /// The result cell of every form here: region `[1, 0, 1]` of the genesis store.
     fn result_cell() -> UmemCell {
         BitPrefix::from_bits([true, false, true])
@@ -1548,7 +1540,6 @@ mod tests {
             expiry_era: Some(5),
             parent: None,
             profile: PROFILE,
-            mode: MODE,
         }
     }
 
@@ -1622,7 +1613,7 @@ mod tests {
     /// A fill of `cap`'s membrane asking for `amount`.
     fn action(cap: &CapturedMembrane, amount: u64, seed: u8) -> ResumeAction {
         let (fill_stmt, fill_proof) =
-            prove_membrane_fill_with_mode(cap, &[amount, 0, 0], PROFILE, MODE, [seed; 32]).unwrap();
+            prove_membrane_fill(cap, &[amount, 0, 0], PROFILE, [seed; 32]).unwrap();
         ResumeAction {
             fill_stmt,
             fill_proof,
@@ -2646,7 +2637,7 @@ mod tests {
         use dsig_twist::{Init, Op as TwistOp, TwistWitness};
         const LOG_K: usize = 5;
         const LOG_T: usize = 10;
-        let vk = TwistPageVk::ram("ram", LOG_K, LOG_T, PROFILE, ZkPcsMode::Uniform).unwrap();
+        let vk = TwistPageVk::ram("ram", LOG_K, LOG_T, PROFILE).unwrap();
         let layout = vk.layout().unwrap();
         let mem0: Vec<u64> = (0..32u64).map(|k| 0xABCD_0000 + k).collect();
         let ops: Vec<TwistOp> = (0..(1 << LOG_T))
@@ -2654,7 +2645,7 @@ mod tests {
             .collect();
         let (w1, mem1) = TwistWitness::execute_ops(&vk.params, &Init::Image(mem0.clone()), &ops).unwrap();
         let mut rng = XofRng::from_seed([0x61; 32]);
-        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, ZkPcsMode::Uniform, &mut rng)
+        let chain = prove_umem_chain(&layout, "ram", &vk.params, mem0, &[w1], vec![mem1], PROFILE, &mut rng)
             .unwrap();
         let (r0, r1) = (chain.roots[0], chain.roots[1]);
         let page = BitPrefix::from_bits([false]);
@@ -2701,7 +2692,7 @@ mod tests {
         let t1 = twist_tag(&host, &after.root(), &turn);
         assert_eq!(what(host.step_agent_twist(AGENT_BUSHEL, 2, &turn, &t1)), "twist turn does not start at the root the page holds");
         // A turn under another key, or on a page that is not RAM, is refused by the boundary itself.
-        let other_vk = TwistPageVk::ram("ram", LOG_K, LOG_T, BinZkProfile::Standard128, ZkPcsMode::Uniform).unwrap();
+        let other_vk = TwistPageVk::ram("ram", LOG_K, LOG_T, BinZkProfile::Standard128).unwrap();
         assert_eq!(genesis.step_twist(&other_vk, &turn), Err(ContinuationError::SpecMismatch("the Twist turn names another page key")));
         let on_result_cell = TwistPageTurn { page: BitPrefix::from_bits([true, false]), ..turn.clone() };
         assert!(matches!(genesis.step_twist(&vk, &on_result_cell), Err(ContinuationError::Store(_))));

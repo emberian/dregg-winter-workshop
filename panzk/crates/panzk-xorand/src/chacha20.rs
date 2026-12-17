@@ -19,7 +19,7 @@
 //!    * Links ChaCha20 block `0`'s keystream `(r, s)` to every Poly1305 step segment via [`Wiring`]
 //!      copy constraints (`equal_run`), links the shared 256-bit `key` across all ChaCha20 blocks,
 //!      chains `acc_out -> acc_in` across Poly1305 steps, and binds public `(nonce, aad, ciphertext, tag)`
-//!      while keeping `(key, plaintext, otk)` secret (and hidden under `run_hidden` + `ZkPcsMode::Uniform`).
+//!      while keeping `(key, plaintext, otk)` secret (and hidden under `run_hidden` + `ZKU1`).
 
 use std::sync::OnceLock;
 
@@ -542,7 +542,7 @@ impl ChaCha20Poly1305Proof {
 }
 
 /// Zero-knowledge binary-spine proof of an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + MAC
-/// (`run_hidden` + `ZkPcsMode::Uniform`, hiding the 256-bit key, the one-time Poly1305 key `(r, s)`,
+/// (`run_hidden` + `ZKU1`, hiding the 256-bit key, the one-time Poly1305 key `(r, s)`,
 /// and the plaintext with zero `b = 1` blinding rows).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChaCha20Poly1305ZkProof {
@@ -887,7 +887,7 @@ mod zk_rng_tests {
 }
 
 /// Prove an entire RFC 8439 ChaCha20-Poly1305 AEAD encryption + Poly1305 tag in zero knowledge
-/// (`XorAndCo` + `Wiring` via `run_hidden` under `ZkPcsMode::Uniform`, `Everyday80 -> Classical128`),
+/// (`XorAndCo` + `Wiring` via `run_hidden` under `ZKU1`, `Everyday80 -> Classical128`),
 /// keeping `(key, plaintext, otk)` hidden.
 pub fn prove_chacha20_poly1305_zk(
     key: &[u8; 32],

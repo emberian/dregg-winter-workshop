@@ -2430,7 +2430,6 @@ mod compact_wiring_tests {
     use super::*;
     use crate::hidden::harness;
     use crate::slab::{SlabProver, SlabVerifier};
-    use crate::zk::ZkPcsMode;
     use dsig_binfield::BinTarget;
 
     fn set_bit(words: &mut [u64], pos: usize, bit: bool) {
@@ -2628,8 +2627,8 @@ mod compact_wiring_tests {
         sv.run(&w, &proof, &mut tv).unwrap();
         sv.finish(&open, &mut tv).unwrap();
 
-        // Hiding mode roundtrip via `Wiring` + `run_hidden` + `ZkPcsMode::Uniform`.
-        harness::run(&layout, &words, &w, ZkPcsMode::Uniform, harness::Cheat::default()).unwrap();
+        // Hiding mode roundtrip via `Wiring` + `run_hidden` + `ZKU1`.
+        harness::run(&layout, &words, &w, harness::Cheat::default()).unwrap();
 
         // Every single descriptor kind catches a 1-bit tamper in both `holds` and hiding mode.
         for (idx, &bit_pos) in tamper_bits.iter().enumerate() {
@@ -2638,7 +2637,7 @@ mod compact_wiring_tests {
             set_bit(&mut bad, bit_pos, flipped);
             assert!(!w.holds(&Bits { layout: &layout, words: &bad }), "tamper {idx} undetected by holds()");
             assert!(
-                harness::run(&layout, &bad, &w, ZkPcsMode::Uniform, harness::Cheat::default()).is_err(),
+                harness::run(&layout, &bad, &w, harness::Cheat::default()).is_err(),
                 "tamper {idx} undetected by hiding Wiring"
             );
         }
@@ -2832,7 +2831,6 @@ mod block_wiring_tests {
     #[test]
     fn wiring_runs_hiding_with_refusals_and_two_witnesses() {
         use crate::hidden::harness;
-        use crate::zk::ZkPcsMode;
 
         let layout = Layout::new(&[("a", 8), ("b", 8)]).unwrap();
         let a = layout.word_range(layout.id("a").unwrap()).start;
@@ -2851,7 +2849,7 @@ mod block_wiring_tests {
         wb[b] = wb[a];
         wb[a + 2] ^= 0xFFFF_0000_FFFF_0000;
 
-        harness::run(&layout, &wa, &w, ZkPcsMode::Uniform, harness::Cheat::default()).unwrap();
+        harness::run(&layout, &wa, &w, harness::Cheat::default()).unwrap();
         // Check 0 is the block-sum total check (`sum_B s_B == target`), which fails when a copy constraint is violated.
         let mut bad = wa.clone();
         bad[b] ^= 1;

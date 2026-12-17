@@ -27,7 +27,7 @@ use dreggference_wire::{
 use panzk_zkvm::{
     agent_continuation::{verify_tool_evidence, ResumeAction, ToolCallSpec, ToolEvidence},
     bushel_host::{AssetDelta, Digest50},
-    residual_membrane::{prove_membrane_fill_with_mode, MembraneFillProof},
+    residual_membrane::{prove_membrane_fill, MembraneFillProof},
     spined::MLDSA44_AUTH_CONTEXT,
 };
 use rand_core::{OsRng, RngCore};
@@ -158,11 +158,10 @@ fn suspend(store: &Store<'_>, order: Ticket) -> Result<()> {
         use_id,
         order.model(auth.query_root)?,
     );
-    let (stmt, proof) = prove_membrane_fill_with_mode(
+    let (stmt, proof) = prove_membrane_fill(
         &cap,
         &holes(order.tick, &form),
         form.profile,
-        form.mode,
         random(),
     )
     .map_err(|e| format!("membrane proof: {e:?}"))?;

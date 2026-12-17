@@ -1,5 +1,5 @@
 //! Official BLAKE3 and IETF RFC 8439 `ChaCha20-Poly1305` test vectors, transparent (`XorAndCo`)
-//! and hiding (`run_hidden` + `ZkPcsMode::Uniform`) `dsig-slab` proofs, and soundness / tamper
+//! and hiding (`run_hidden` + `ZKU1`) `dsig-slab` proofs, and soundness / tamper
 //! falsifier tests.
 
 use dsig_binfield::{BinExt, BinTarget};

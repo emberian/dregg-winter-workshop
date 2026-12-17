@@ -15,7 +15,6 @@ use dsig_field::rng::XofRng;
 use dsig_slab::{
     Layout,
     twist::{UmemChainError, params, prove_umem_chain, segments, verify_umem_chain},
-    zk::ZkPcsMode,
 };
 use dsig_twist::{Init, TwistWitness, UmemError};
 use panzk_zkvm::pancake_weld::{
@@ -23,7 +22,6 @@ use panzk_zkvm::pancake_weld::{
 };
 
 const PROFILE: BinZkProfile = BinZkProfile::Standard128;
-const MODE: ZkPcsMode = ZkPcsMode::Uniform;
 
 #[derive(Default)]
 struct Stats {
@@ -66,11 +64,11 @@ impl Stats {
         }
         let start = Instant::now();
         let chain = prove_umem_chain(
-            &layout, "ram", &p, initial, &witnesses, snapshots, PROFILE, MODE, rng,
+            &layout, "ram", &p, initial, &witnesses, snapshots, PROFILE, rng,
         )?;
         self.prove += start.elapsed();
         let start = Instant::now();
-        verify_umem_chain(&layout, "ram", &p, &chain, PROFILE, MODE)?;
+        verify_umem_chain(&layout, "ram", &p, &chain, PROFILE)?;
         self.verify += start.elapsed();
         assert_eq!(chain.turns.len(), trace.len() / fuse);
         assert_eq!(chain.boundary_openings.len(), chain.turns.len() + 1);

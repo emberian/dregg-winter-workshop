@@ -1,5 +1,5 @@
 //! The SHA-256 XOR-AND circuit in zero knowledge via `dsig_slab::hidden::Coprocessor`
-//! (`run_hidden`) + `ZkPcsMode::Uniform`.
+//! (`run_hidden`) + `ZKU1`.
 //!
 //! * The zero-knowledge spine proves a compression with a public digest and a secret block on the
 //!   transparent segment geometry (zero `b = 1` blinding rows), under both `Everyday80 ->

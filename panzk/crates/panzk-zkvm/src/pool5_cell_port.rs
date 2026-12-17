@@ -34,7 +34,6 @@ use dreggference_wire::pool_spend::{quad_path_root, QuadStep};
 use dsig_binfield::{BinDigest, BinZkProfile};
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{AssetDelta, BushelId, CellId, Digest50};
 use crate::co_receipt::deltas_balanced;
@@ -809,7 +808,6 @@ pub enum CellTurnAuthEvidence {
         stmt: SemDslMembraneFillStatement,
         proof: SemDslMembraneFillProof,
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     },
     MlDsa44Attestation {
         authority_pk: [u8; MLDSA44_PK_LEN],
@@ -1199,7 +1197,7 @@ impl UnifiedPool5CellLedger {
         match (&cell_rec.authority, &authorized_turn.auth_evidence) {
             (
                 CellAuthorityPolicy::SemVmBook(vk),
-                CellTurnAuthEvidence::SemVmBookProof { stmt, proof, profile, mode: ZkPcsMode::Uniform },
+                CellTurnAuthEvidence::SemVmBookProof { stmt, proof, profile},
             ) => {
                 if stmt.vk_digest != vk.vk_digest || vk.bus_schema != SCHEMA_AUTHORIZED_CELL_TURN_V1 {
                     return Err(Pool5CellPortError::UnauthorizedCellTurn(

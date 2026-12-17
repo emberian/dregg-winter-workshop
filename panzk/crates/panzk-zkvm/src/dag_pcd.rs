@@ -5,7 +5,7 @@
 //!
 //! 1. **In-Circuit Child Sumcheck & `CarriedMatrixClaim` RLC Folding ([`InCircuitRecursiveFolder`]):**
 //!    Executes the Lean-authored `recursive_claim_fold.sembook` inside `sem_vm` (proved in hiding
-//!    `ZkPcsMode::Uniform` `Everyday80` / `Standard128` ZK with OS CSPRNG entropy), replaying the
+//!    `ZKU1` `Everyday80` / `Standard128` ZK with OS CSPRNG entropy), replaying the
 //!    `0x30` `TurboSHAKE12` word-duplex Fiat–Shamir transcript, verifying `K` deferred child step
 //!    proofs' `GF(2^320)` (`BinExt`) sumcheck rounds, and verifying `CarriedMatrixClaim` RLC
 //!    folding in-circuit — reducing `K` child proofs down to **one** parent `SemVmZkProof` plus
@@ -855,7 +855,7 @@ fn record_child_sumcheck_chain(
 }
 
 /// Driver compiling & proving `K` child step sumchecks + `CarriedMatrixClaim` RLC folds inside
-/// `sem_vm` (`recursive_claim_fold.sembook`) under hiding `ZkPcsMode::Uniform` ZK.
+/// `sem_vm` (`recursive_claim_fold.sembook`) under hiding `ZKU1` ZK.
 pub struct InCircuitRecursiveFolder;
 
 impl InCircuitRecursiveFolder {
@@ -863,7 +863,7 @@ impl InCircuitRecursiveFolder {
     /// child's `BinPcsParams` digest in `binpcs_opening_stmt_digest`, checking optional `vpBook`
     /// `settled_root` links, extracting every child's **genuine deferred `CarriedMatrixClaim`**
     /// obligations via [`SemVmProgram::verify_binpcs_deferred`], and proving all `CarriedMatrixClaim`
-    /// RLC folds **in-circuit** inside `recursive_claim_fold.sembook` under hiding `ZkPcsMode::Uniform` ZK!
+    /// RLC folds **in-circuit** inside `recursive_claim_fold.sembook` under hiding `ZKU1` ZK!
     pub fn prove_batch_zk<'a>(
         children: &[ChildRecursiveInput<'a>],
         profile: BinZkProfile,
@@ -1543,7 +1543,7 @@ impl MegacircuitSharder {
         Ok((shards, final_egress))
     }
 
-    /// Execute and prove all horizontal shards in hiding `ZkPcsMode::Uniform` ZK (`Everyday80` or
+    /// Execute and prove all horizontal shards in hiding `ZKU1` ZK (`Everyday80` or
     /// `Standard128` using fresh OS CSPRNG entropy per shard) with zero-column `ChannelCo`!
     pub fn prove_shards_hiding_zk(
         env_root: BinDigest,
@@ -2204,7 +2204,7 @@ impl DagPcdBushelCut {
 pub struct DagPcdEngine;
 
 impl DagPcdEngine {
-    /// Evaluate the compliance function `Φ` natively and prove a hiding `ZkPcsMode::Uniform`
+    /// Evaluate the compliance function `Φ` natively and prove a hiding `ZKU1`
     /// [`DagPcdCertificate`] (`Everyday80` or `Standard128`) for `node` with `m >= 0` parents,
     /// drawing both the fresh 256-bit `DRGLINK/BUS/v1` export salt and hiding ZK masks from the
     /// operating system's CSPRNG mixed with `caller_entropy`!

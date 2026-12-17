@@ -13,7 +13,7 @@ use panzk_zkvm::{
     },
     bushel_host::{cap_turn_message, AnchorView, AssetDelta, CapTurn, MetaState},
     prefix_umem::BitPrefix,
-    residual_membrane::{prove_membrane_fill_with_mode, MembraneFillProof},
+    residual_membrane::{prove_membrane_fill, MembraneFillProof},
 };
 use rand_core::{OsRng, RngCore};
 use serde_json::Value;
@@ -144,11 +144,10 @@ fn approve(dir: &Path) {
     fs::write(dir.join("drop.tag"), tag(&owner, &host, &drop)).unwrap();
     // Both quotes have genuine proofs and fit the grant. Approve only one.
     for price in [PRICE, PRICE + 1] {
-        let (stmt, proof) = prove_membrane_fill_with_mode(
+        let (stmt, proof) = prove_membrane_fill(
             &cap,
             &holes(price, &form),
             form.profile,
-            form.mode,
             [price as u8; 32],
         )
         .unwrap();

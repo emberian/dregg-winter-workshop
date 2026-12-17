@@ -1030,9 +1030,8 @@ fn scenario9_zk_pointer_links_reject_lies_and_keep_oblivious_silhouettes() {
 
 #[test]
 fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
-    use dsig_slab::zk::ZkPcsMode;
 
-    // Two trees of different depth inside one `CondSClkEnvelope` proved under `ZkPcsMode::Uniform`:
+    // Two trees of different depth inside one `CondSClkEnvelope` proved under `ZKU1`:
     // identical proof silhouettes across every coprocessor & opening batch, both verifying cleanly
     // against their quantized statements (and rejected under `Ligero` or wrong profile).
     let tree_prog = build_recursive_tree_program();
@@ -1051,8 +1050,6 @@ fn sem_vm_oblivious_uniform_zkpcs_hides_branch_and_tree_depth() {
 
     let pa = tree_prog.prove(&small, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x91; 32])).unwrap();
     let pb = tree_prog.prove(&big, &SemProveOptions::with_fixed_seed_for_testing(SemHidingPolicy::oblivious(profile, &envelope), [0x92; 32])).unwrap();
-    assert_eq!(pa.opening.mode(), ZkPcsMode::Uniform);
-    assert_eq!(pb.opening.mode(), ZkPcsMode::Uniform);
     assert_eq!(pa.trace_shape, pb.trace_shape);
     assert_eq!(pa.entry.inner().byte_len(), pb.entry.inner().byte_len());
     assert_eq!(pa.regions.inner().byte_len(), pb.regions.inner().byte_len());

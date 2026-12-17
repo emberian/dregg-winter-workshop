@@ -2257,7 +2257,6 @@ mod tests {
     use crate::hidden::harness::{self, Cheat};
     use crate::slab::{SlabError, SlabProver, SlabVerifier};
     use crate::wiring::WordWiring;
-    use crate::zk::ZkPcsMode;
     use dsig_binfield::BinTarget;
     use std::time::Instant;
 
@@ -2732,15 +2731,15 @@ mod tests {
         };
         let words_a = pack_single(&slots_a);
         let words_b = pack_single(&slots_b);
-        for mode in [ZkPcsMode::Uniform] {
-            let proof = harness::run(&layout, &words_a, &co, mode, Cheat::default())
-                .unwrap_or_else(|e| panic!("BinExtMulCo {mode:?}: {e}"));
+        {
+            let proof = harness::run(&layout, &words_a, &co, Cheat::default())
+                .unwrap_or_else(|e| panic!("BinExtMulCo: {e}"));
             assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES);
-            let err = harness::run_tampered(&layout, &words_a, &co, mode, Cheat::default(), &|p| {
+            let err = harness::run_tampered(&layout, &words_a, &co, Cheat::default(), &|p| {
                 p.inner.finals[0] += BinExt::ONE;
             })
             .unwrap_err();
-            assert!(err.starts_with("finish: "), "{mode:?}: {err}");
+            assert!(err.starts_with("finish: "), "{err}");
         }
         let mut bad_prod = words_a.clone();
         let p_prod = co.bit_position(&layout, 9, 44);
@@ -2805,15 +2804,15 @@ mod tests {
         };
         let simd_a = make_simd_table(&mut rng);
         let simd_b = make_simd_table(&mut rng);
-        for mode in [ZkPcsMode::Uniform] {
-            let proof = harness::run(&simd_layout, &simd_a, &simd_co, mode, Cheat::default())
-                .unwrap_or_else(|e| panic!("SimdBinExtMulCo {mode:?}: {e}"));
+        {
+            let proof = harness::run(&simd_layout, &simd_a, &simd_co, Cheat::default())
+                .unwrap_or_else(|e| panic!("SimdBinExtMulCo: {e}"));
             assert_eq!(proof.added_bytes(), 3 * BIN_EXT_BYTES);
-            let err = harness::run_tampered(&simd_layout, &simd_a, &simd_co, mode, Cheat::default(), &|p| {
+            let err = harness::run_tampered(&simd_layout, &simd_a, &simd_co, Cheat::default(), &|p| {
                 p.inner.seg_val += BinExt::ONE;
             })
             .unwrap_err();
-            assert!(err.starts_with("finish: "), "{mode:?}: {err}");
+            assert!(err.starts_with("finish: "), "{err}");
         }
         let mut simd_bad_prod = simd_a.clone();
         let p = simd_co.bit_position(&simd_layout, 3, 3, 211);

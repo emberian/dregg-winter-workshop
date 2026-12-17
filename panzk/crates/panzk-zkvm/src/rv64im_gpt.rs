@@ -24,7 +24,6 @@ use dsig_slab::twist::{
     UmemChainError, UmemChainProof, params as twist_params, prove_umem_chain_from_states,
     segments as twist_segments, verify_umem_chain,
 };
-use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, UmemRoot, UmemUniformState};
 
 use crate::ts12;
@@ -1770,7 +1769,6 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
         &tp,
         vec![init_state, post_state],
         &[twist_wit],
-        ZkPcsMode::Uniform,
         &mut twist_rng,
     )?;
     let pre_umem_root = umem_chain.roots[0];
@@ -1870,7 +1868,7 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::BusPortLinkMismatch("UmemTwistCo boundary roots mismatch"));
     }
 
-    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile, ZkPcsMode::Uniform)?;
+    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile)?;
 
     // 2. Verify `settled_root` cryptographically pins `(pre_mem, post_mem, program_gpt_digest, ev_acc, final_a0, mmap_c48, portal_c48)`:
     let pre_mem = compress_rv64_umem_root(cert.pre_umem_root);

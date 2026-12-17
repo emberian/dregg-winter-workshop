@@ -1,4 +1,4 @@
-//! Attacks on the hiding `IntMulCo` (`run_hidden` + `ZkPcsMode::Uniform`): every prover message
+//! Attacks on the hiding `IntMulCo` (`run_hidden` + `ZKU1`): every prover message
 //! of its `HiddenProof<IntMulProof>` must be bound by the coprocessor's linear queries or by the
 //! spine's mask-bank opening, in both batch modes.
 

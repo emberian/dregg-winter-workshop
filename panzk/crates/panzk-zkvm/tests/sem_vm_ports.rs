@@ -211,7 +211,7 @@ fn fc_butterfly_matches_final_codeword_layers() {
 /// Adjacent loops + field rows + carried inputs (`fc_butterfly`, `fc_butterfly_rows`) AND aligned
 /// ports (`perm_chain` via `KeccakInPlaceCo`, `digest50_climb` via `KeccakInPlaceCo`, and
 /// `lazy_merkle_adjacent` / `lazy_merkle_carried` via `AlignedLinkCo` + companion sponge) all
-/// prove and verify in hiding `ZkPcsMode::Uniform` mode (`Everyday80` and `Standard128`), and
+/// prove and verify in hiding `ZKU1` mode (`Everyday80` and `Standard128`), and
 /// refuse tampered proof components.
 #[test]
 fn adjacent_field_and_aligned_ports_prove_and_verify_hiding_zk() {

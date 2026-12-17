@@ -1,5 +1,5 @@
 //! Binary `WPRG` 64-bit word bundles (`WordAndCo` + optional `IntMulCo` + `Wiring`) on the
-//! hiding zero-knowledge binary slab spine (`run_hidden` + `ZkPcsMode::Uniform`, `ZKU1`).
+//! hiding zero-knowledge binary slab spine (`run_hidden` + `ZKU1`).
 //!
 //! Loads Lean-emitted `WordCompile.WordCircuit` (`WPRG`) artifacts directly, solves witnesses via
 //! [`CompiledWordWitness`] (or topological evaluation for interleaved 64x64->128 multiplications),

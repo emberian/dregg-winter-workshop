@@ -8,14 +8,12 @@ use dsig_binfield::BinZkProfile;
 use dsig_field::rng::XofRng;
 use dsig_slab::{
     slab_circuit::{SlabBatchItem, SlabBatchProof, prove_slab_circuit_batch, verify_slab_circuit_batch},
-    zk::ZkPcsMode,
 };
 use zeroize::Zeroizing;
 
 const CONTEXT: &[u8] = b"DWW/Pool5/PoI/SLB1/D6/both/qrom148/v1";
 const DEPTH: usize = 6;
 const PROFILE: BinZkProfile = BinZkProfile::Qrom148;
-const MODE: ZkPcsMode = ZkPcsMode::Uniform;
 type Word = [u8; 32];
 
 struct Policy {
@@ -62,7 +60,7 @@ fn items(words: &[[u64; 18]; 2]) -> Result<[SlabBatchItem<'_>; 2], String> {
 
 fn verify(words: &[[u64; 18]; 2], bytes: &[u8]) -> Result<(), String> {
     let proof = SlabBatchProof::from_wire_bytes(bytes).map_err(|e| format!("Invalid SLB1: {e:?}"))?;
-    verify_slab_circuit_batch(&items(words)?, PROFILE, MODE, &proof)
+    verify_slab_circuit_batch(&items(words)?, PROFILE, &proof)
         .map_err(|e| format!("Pair verification failed: {e:?}"))
 }
 
@@ -107,7 +105,7 @@ pub unsafe extern "C" fn dw_prove_poi_pair(ptr: *const u8, len: usize) -> i32 {
         }
         let words = policy.words([link0, link1])?;
         let mut rng = XofRng::bound(*seed0, CONTEXT, &[seed1.as_slice()], &[]);
-        let proof = prove_slab_circuit_batch(&items(&words)?, &[&trace0, &trace1], PROFILE, MODE, &mut rng)
+        let proof = prove_slab_circuit_batch(&items(&words)?, &[&trace0, &trace1], PROFILE, &mut rng)
             .map_err(|e| format!("Pair proof failed: {e:?}"))?;
         let wire = proof.to_wire_bytes();
         verify(&words, &wire)?;

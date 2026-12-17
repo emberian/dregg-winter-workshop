@@ -33,7 +33,6 @@ use dsig_field::keccak::{DIGEST_BYTES, RATE, RC, round, turboshake256};
 use dsig_field::rng::XofRng;
 
 use crate::slab_circuit::{LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
-use crate::zk::ZkPcsMode;
 
 /// Canonical 13-byte ASCII prefix absorbed before `y_port_words || r_port_256`.
 pub const BLIND_PORT_DOMAIN_TAG: &[u8] = b"BLIND_PORT_V1";
@@ -210,7 +209,6 @@ pub struct BlindedPortLegSpec<'a> {
     /// Additional public context bound into this leg's pre-challenge statement.
     pub public_statement: &'a [u8],
     pub profile: BinZkProfile,
-    pub mode: ZkPcsMode,
 }
 
 /// Hiding proof for one leg. It contains no plaintext `x_A`, `z_B`, `y_port` or `r_port` and does
@@ -270,7 +268,7 @@ pub fn prove_blinded_port_leg(
     let trace =
         turboshake12_commit_trace(&preimage, BLIND_PORT_DOMAIN_BYTE).ok_or(BlindedPortError::InvalidPortWidth)?;
     let witness = [inner_witness, &salt_words(r_port_256), &trace].concat();
-    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, spec.mode, rng)
+    prove_slab_circuit(spec.circuit, &spec.pub_io(c_port), &witness, &spec.context(), spec.profile, rng)
         .map_err(BlindedPortError::Circuit)
 }
 
@@ -282,7 +280,7 @@ pub fn verify_blinded_port_leg(
     proof: &BlindedPortLegProof,
 ) -> Result<(), BlindedPortError> {
     spec.inner_words()?;
-    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, spec.mode, proof)
+    verify_slab_circuit(spec.circuit, &spec.pub_io(c_port), &spec.context(), spec.profile, proof)
         .map_err(BlindedPortError::Circuit)
 }
 
@@ -330,9 +328,8 @@ mod tests {
         circuit: &'a LoadedSlabCircuit,
         public_statement: &'a [u8],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> BlindedPortLegSpec<'a> {
-        BlindedPortLegSpec { side, circuit, inner_pub_io: &[], public_statement, profile, mode }
+        BlindedPortLegSpec { side, circuit, inner_pub_io: &[], public_statement, profile}
     }
 
     /// Buyer inner words: `[init_bal_a, post_bal_a, limit_slack_a, port_asset, port_amount,
@@ -374,12 +371,12 @@ mod tests {
         let wit_a = buyer_witness(900_000, &y_port);
         let wit_b = seller_witness(3_000_000, &y_port);
 
-        for (profile, mode) in [
-            (BinZkProfile::Everyday80, ZkPcsMode::Uniform),
-            (BinZkProfile::Standard128, ZkPcsMode::Uniform),
+        for profile in [
+            BinZkProfile::Everyday80,
+            BinZkProfile::Standard128,
         ] {
-            let spec_a = spec(PortSide::Left, &buyer, b"buyer-leg-v1", profile, mode);
-            let spec_b = spec(PortSide::Right, &seller, b"seller-leg-v1", profile, mode);
+            let spec_a = spec(PortSide::Left, &buyer, b"buyer-leg-v1", profile);
+            let spec_b = spec(PortSide::Right, &seller, b"seller-leg-v1", profile);
             let mut rng_a = XofRng::from_seed([0x11 ^ profile.id(); 32]);
             let mut rng_b = XofRng::from_seed([0x22 ^ profile.id(); 32]);
             let proof_a = prove_blinded_port_leg(&spec_a, &BUYER_PORT, &wit_a, &r_port, &c_port, &mut rng_a)
@@ -405,9 +402,9 @@ mod tests {
 
         let wit_a = buyer_witness(100_000, &y_port);
         let wit_b = seller_witness(500_000, &y_port);
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
-        let spec_a = spec(PortSide::Left, &buyer, b"unlink-a", profile, mode);
-        let spec_b = spec(PortSide::Right, &seller, b"unlink-b", profile, mode);
+        let profile = BinZkProfile::Everyday80;
+        let spec_a = spec(PortSide::Left, &buyer, b"unlink-a", profile);
+        let spec_b = spec(PortSide::Right, &seller, b"unlink-b", profile);
 
         let pa1 = prove_blinded_port_leg(&spec_a, &BUYER_PORT, &wit_a, &r1, &c1, &mut rng).unwrap();
         let pb1 = prove_blinded_port_leg(&spec_b, &SELLER_PORT, &wit_b, &r1, &c1, &mut rng).unwrap();
@@ -436,9 +433,9 @@ mod tests {
         let wit_a1 = buyer_witness(80_000, &y1);
         let wit_b1 = seller_witness(10_000, &y1);
         let wit_b2 = seller_witness(10_000, &y2);
-        let (profile, mode) = (BinZkProfile::Everyday80, ZkPcsMode::Uniform);
-        let spec_a = spec(PortSide::Left, &buyer, b"splice-a", profile, mode);
-        let spec_b = spec(PortSide::Right, &seller, b"splice-b", profile, mode);
+        let profile = BinZkProfile::Everyday80;
+        let spec_a = spec(PortSide::Left, &buyer, b"splice-a", profile);
+        let spec_b = spec(PortSide::Right, &seller, b"splice-b", profile);
 
         let pa1 = prove_blinded_port_leg(&spec_a, &BUYER_PORT, &wit_a1, &r1, &c1, &mut rng).unwrap();
         let pb1 = prove_blinded_port_leg(&spec_b, &SELLER_PORT, &wit_b1, &r1, &c1, &mut rng).unwrap();

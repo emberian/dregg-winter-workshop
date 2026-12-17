@@ -5,7 +5,6 @@ use super::{JoinSplitContext, JoinSplitRequest, JoinSplitSettlement, LeafTree};
 use dreggference_wire::pool5_joinsplit::POOL5_POI_BUS_SCHEMA_V1;
 use dsig_binfield::BinZkProfile;
 use dsig_slab::slab_circuit::{verify_slab_circuit_batch, SlabBatchItem, SlabBatchProof};
-use dsig_slab::zk::ZkPcsMode;
 use panzk_zkvm::pool5_joinsplit_poi::{loaded_poi_circuit, PoiMode, Pool5PoiPublic};
 
 pub(super) const PROFILE_NAME: &str = "SLB1-D6-Both-Qrom148-Uniform-v1";
@@ -70,7 +69,7 @@ pub(super) fn verify(
         pub_io,
         context: DOMAIN,
     });
-    verify_slab_circuit_batch(&items, PROFILE, ZkPcsMode::Uniform, &proof)
+    verify_slab_circuit_batch(&items, PROFILE, &proof)
         .map_err(|_| "paired association proof did not verify")
 }
 

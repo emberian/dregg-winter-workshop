@@ -1,6 +1,6 @@
 //! End-to-end integration tests & benchmarks for `PanZk.Pool.Pool5JoinSplitAndPoi`:
 //! 1. Zero-wait Association-Set Proof-of-Innocence (`CleanInclusion`, `BadGapExclusion`, `Both`)
-//!    over `MicroVoleithProver` (`d = 2, 6, 12`) and hiding `UniformPlan` (`ZkPcsMode::Uniform`).
+//!    over `MicroVoleithProver` (`d = 2, 6, 12`) and hiding `UniformPlan` (`ZKU1`).
 //! 2. Atomic `Pool5JoinSplit` (`2-in / 2-out` gasless `relayer_fee` + random-nullifier dummy slot)
 //!    linked via `DRGLINK/BUS/v1` to dual `Pool5AssociationProof`s (`Pool5JoinSplitWithPoiBundle`).
 //! 3. Hostile tamper rejection: sanctioned deposit exclusion refusal, clean-root/gap-root flip,
@@ -108,7 +108,7 @@ fn poi_inclusion_exclusion_both_micro_voleith_and_uniform_plan() {
     bad_dep_wit.note_cm = cm_bad;
     assert!(bad_dep_wit.build_statement_and_trace().is_err());
 
-    // 2. Hiding UniformPlan (`ZkPcsMode::Uniform`, `Everyday80`) at d=2:
+    // 2. Hiding UniformPlan (`ZKU1`, `Everyday80`) at d=2:
     let mut c2 = CleanAssociationTree::new(2).unwrap();
     let s2_slot = c2.insert_clean(3, cm_clean).unwrap();
     let (_, s2_path) = c2.inclusion_proof(3, cm_clean).unwrap();
@@ -364,12 +364,10 @@ fn association_pair_batch_receiver_checks() {
     use dsig_slab::slab_circuit::{
         prove_slab_circuit_batch, verify_slab_circuit_batch, SlabBatchItem, SlabBatchProof,
     };
-    use dsig_slab::zk::ZkPcsMode;
     use panzk_zkvm::pool5_joinsplit_poi::{loaded_poi_circuit, Pool5PoiPublic};
 
     const DEPTH: usize = 6;
     const PROFILE: BinZkProfile = BinZkProfile::Standard128;
-    const MODE: ZkPcsMode = ZkPcsMode::Uniform;
     const CONTEXT: &[u8] = b"DWW/Pool5/PoI/SLB1/D6/both/standard128/v1";
     type Word = [u8; 32];
 
@@ -406,7 +404,7 @@ fn association_pair_batch_receiver_checks() {
         let Ok(proof) = SlabBatchProof::from_wire_bytes(bytes) else {
             return false;
         };
-        verify_slab_circuit_batch(&items(&request.statements()), PROFILE, MODE, &proof).is_ok()
+        verify_slab_circuit_batch(&items(&request.statements()), PROFILE, &proof).is_ok()
     }
     fn prove(request: &Request, witnesses: &[Pool5PoiWitness; 2], seed: u8) -> Vec<u8> {
         let words = request.statements();
@@ -418,7 +416,6 @@ fn association_pair_batch_receiver_checks() {
             &items(&words),
             &[&traces[0].1, &traces[1].1],
             PROFILE,
-            MODE,
             &mut XofRng::from_seed([seed; 32]),
         )
         .unwrap()
@@ -475,8 +472,8 @@ fn association_pair_batch_receiver_checks() {
 
     let mut other = items(&ordered);
     other[1].context = b"other application";
-    assert!(verify_slab_circuit_batch(&other, PROFILE, MODE, &decoded).is_err());
-    assert!(verify_slab_circuit_batch(&items(&ordered), BinZkProfile::Everyday80, MODE, &decoded).is_err());
+    assert!(verify_slab_circuit_batch(&other, PROFILE, &decoded).is_err());
+    assert!(verify_slab_circuit_batch(&items(&ordered), BinZkProfile::Everyday80, &decoded).is_err());
 
     let mut reversed = req;
     reversed.links.swap(0, 1);
@@ -489,7 +486,7 @@ fn association_pair_batch_receiver_checks() {
         for k in 0..2 {
             let mut wrong = req.statements();
             wrong[k][i] ^= 1;
-            assert!(verify_slab_circuit_batch(&items(&wrong), PROFILE, MODE, &decoded).is_err());
+            assert!(verify_slab_circuit_batch(&items(&wrong), PROFILE, &decoded).is_err());
         }
     }
     assert!(!check(&req, &batch[1..]));

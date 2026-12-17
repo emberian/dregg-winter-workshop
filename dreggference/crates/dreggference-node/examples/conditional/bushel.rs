@@ -169,7 +169,6 @@ pub(super) fn open_purchase(
         expiry_era: Some(5),
         parent: None,
         profile: host.zk_profile(),
-        mode: host.zk_pcs_mode(),
     };
     let suspension = tag(owner, host, &form.digest());
     let id = host.suspend_agent_turn(&form, &suspension).unwrap();

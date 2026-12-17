@@ -81,7 +81,6 @@ use dsig_slab::micro_voleith::{
 use dsig_slab::slab_circuit::{
     prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitError, SlabCircuitProof,
 };
-use dsig_slab::zk::ZkPcsMode;
 use panzk_passkey::prf_custody::{
     compute_dir_id, compute_owner_root, derive_pk_prf, seal_note_discovery, NoteDiscoveryEnvelope,
 };
@@ -880,7 +879,6 @@ pub fn prove_zero_reveal_action_with_rng(
                 &witness,
                 &ctx,
                 profile,
-                ZkPcsMode::Uniform,
                 rng,
             )?;
             ZeroRevealProof::UniformPlan {
@@ -934,7 +932,7 @@ pub fn verify_zero_reveal_action(
                 .map_err(|e| NamingError::ProofVerificationFailed(format!("MicroVoleith: {e:?}")))
         }
         ZeroRevealProof::UniformPlan { profile, proof } => {
-            verify_slab_circuit(circuit, &pub_io, &ctx, *profile, ZkPcsMode::Uniform, proof)
+            verify_slab_circuit(circuit, &pub_io, &ctx, *profile, proof)
                 .map_err(|e| NamingError::ProofVerificationFailed(format!("UniformPlan: {e:?}")))
         }
     }

@@ -31,7 +31,6 @@ use dsig_slab::blinded_port::PortSalt256;
 use dsig_slab::slab_circuit::{
     prove_slab_circuit, verify_slab_circuit, LoadedSlabCircuit, SlabCircuitProof,
 };
-use dsig_slab::zk::ZkPcsMode;
 
 use crate::bushel_host::{
     BushelHost, BushelId, CallAuthenticator, Digest50, FloorChecker, HostError, PrincipalId,
@@ -724,7 +723,6 @@ impl ZkSpineOutboxSettlement {
         &self,
         program_id: &[u8; 32],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> Result<(), LayerlessBridgeError> {
         if outbox_root32(&self.claim.outbox_root) != self.outbox_root32 {
             return Err(LayerlessBridgeError::SpineOutbox(
@@ -746,7 +744,7 @@ impl ZkSpineOutboxSettlement {
         let circuit = pinned_prefix_spine_d4_circuit()?;
         let pub_io = self.claim.public_words(program_id);
         let ctx = [PROTOCOL_SPINE_OUTBOX_ZK, &self.claim_ix_body[..]].concat();
-        verify_slab_circuit(circuit, &pub_io, &ctx, profile, mode, &self.zk_slab_proof)
+        verify_slab_circuit(circuit, &pub_io, &ctx, profile, &self.zk_slab_proof)
             .map_err(|e| LayerlessBridgeError::SpineOutbox(format!("verify_slab_circuit: {e:?}")))
     }
 }
@@ -881,7 +879,6 @@ impl LayerlessBridgeSolver {
         amount_lamports: u64,
         payout_nonce: [u8; 32],
         profile: BinZkProfile,
-        mode: ZkPcsMode,
     ) -> Result<ZkSpineOutboxSettlement, LayerlessBridgeError> {
         let mut staged = outbox_tree.clone();
         let leaf = payout_leaf(&vault_pda, &recipient, amount_lamports, &payout_nonce);
@@ -912,7 +909,7 @@ impl LayerlessBridgeSolver {
         let ctx = [PROTOCOL_SPINE_OUTBOX_ZK, &claim_ix_body[..]].concat();
         let seed = draw_os_bytes::<32>()?;
         let mut rng = XofRng::from_seed(seed);
-        let zk_slab_proof = prove_slab_circuit(circuit, &pub_words, &trace, &ctx, profile, mode, &mut rng)
+        let zk_slab_proof = prove_slab_circuit(circuit, &pub_words, &trace, &ctx, profile, &mut rng)
             .map_err(|e| LayerlessBridgeError::SpineOutbox(format!("prove_slab_circuit: {e:?}")))?;
         let settlement = ZkSpineOutboxSettlement {
             claim,
@@ -921,7 +918,7 @@ impl LayerlessBridgeSolver {
             statements_root: claim.statements_root(program_id),
             zk_slab_proof,
         };
-        settlement.verify(program_id, profile, mode)?;
+        settlement.verify(program_id, profile)?;
         *outbox_tree = staged;
         Ok(settlement)
     }
@@ -1090,9 +1087,8 @@ impl LayerlessBridgeSolver {
 
         // 2. Verify optional `ZkSpineVault` outbox payout settlement BEFORE mutating `bushel_host`:
         let profile = co_receipt.profile;
-        let mode = co_receipt.mode;
         if let Some(outbox) = &spine_outbox {
-            outbox.verify(program_id, profile, mode)?;
+            outbox.verify(program_id, profile)?;
         }
 
         // 3. Assemble off-chain `CoReceipt` turn and commit onto `bushel_host` LAST (failure-atomic!):
@@ -1234,7 +1230,6 @@ mod tests {
     #[test]
     fn expressive_semdsl_defeasible_zolean_and_pqtlsn_membranes_gate_co_receipts() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let asset: BushelId = 0xA55E_0010;
         let (tables, spec) = canonical_vault_caveat_spec();
         let cap_b = capture_membrane(&tables, &spec, &[0, 0x3, 100], &[2_000, 2], [3, 5, 7, 11])
@@ -1440,7 +1435,6 @@ mod tests {
                 Some(5),
                 pin,
                 profile,
-                mode,
                 [0x61 + tag; 32],
             )
             .expect("create CoReceipt with SemBusPredicatePin");
@@ -1581,7 +1575,6 @@ mod tests {
     #[test]
     fn dark_fba_cow_batch_on_spine_and_cross_anchor_pool5_zk_spine_vault_bridge_e2e() {
         let profile = BinZkProfile::Everyday80;
-        let mode = ZkPcsMode::Uniform;
         let mut host = make_host(profile);
         let solver = LayerlessBridgeSolver::new([0x5E; 32], 0xA55E_0001);
 
@@ -1678,7 +1671,6 @@ mod tests {
             fba_pred,
             Some(4),
             profile,
-            mode,
             [0xB1; 32],
         )
         .unwrap();
@@ -1715,7 +1707,6 @@ mod tests {
             fba_pred,
             Some(4),
             profile,
-            mode,
             [0xB4; 32],
         )
         .unwrap();
@@ -1846,7 +1837,6 @@ mod tests {
             Some(4),
             pin,
             profile,
-            mode,
             [0xE1; 32],
         )
         .unwrap();
@@ -1878,7 +1868,6 @@ mod tests {
                 400_000,
                 [0x83; 32],
                 profile,
-                mode,
             )
             .expect("prove ZkSpineVault prefix_spine_d4.slbc outbox payout");
 

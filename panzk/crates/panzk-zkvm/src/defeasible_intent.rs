@@ -1,6 +1,6 @@
 //! Hardened `Obend` 3-valued defeasible `Reasons`, zero-re-sign `ShieldedIntention` renewal,
 //! cryptographic `CheckedCarry` schema migration, and coalgebraic `u64` partial-fill membrane
-//! (`step_fill64`), bridged into `sem_vm` (`ZkPcsMode::Uniform`) and `DRGLINK/BUS/v1`.
+//! (`step_fill64`), bridged into `sem_vm` (`ZKU1`) and `DRGLINK/BUS/v1`.
 //!
 //! Single-source Lean theorem & artifact mirror:
 //! `panzk/lean/PanZk/Bushel/DefeasibleReasonsAndIntention.lean`.
@@ -336,7 +336,7 @@ pub fn words4_to_bytes32(words: [u64; 4]) -> [u8; 32] {
     out
 }
 
-/// Hiding `ZkPcsMode::Uniform` zero-knowledge certificate for `defeasiblePolicySrc`,
+/// Hiding `ZKU1` zero-knowledge certificate for `defeasiblePolicySrc`,
 /// exposing its salted 256-bit `DRGLINK/BUS/v1` bus-port commitment in `statement.settled_root`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefeasiblePolicyCert {
@@ -378,7 +378,7 @@ pub fn execute_raw_defeasible_policy(
     Ok(prog.execute(0, a0, a1, 16, pre_root, initial_arena)?)
 }
 
-/// Execute and prove a hiding `ZkPcsMode::Uniform` [`DefeasiblePolicyCert`] over
+/// Execute and prove a hiding `ZKU1` [`DefeasiblePolicyCert`] over
 /// Lean-emitted `defeasible_policy.sembook` under `profile` (`Everyday80` or `Standard128`).
 pub fn prove_defeasible_policy(
     fact_input: PolicyFactInput,
@@ -422,7 +422,7 @@ pub fn prove_defeasible_policy(
 }
 
 /// Verify a [`DefeasiblePolicyCert`] against the pinned Lean-emitted `defeasible_policy.sembook`
-/// under `ZkPcsMode::Uniform`.
+/// under `ZKU1`.
 pub fn verify_defeasible_policy(cert: &DefeasiblePolicyCert) -> Result<(), DefeasibleIntentError> {
     let prog = pinned_defeasible_policy_program()?;
     if cert.book_digest != *prog.book_digest() {
@@ -457,7 +457,7 @@ pub struct DefeasibleBusPortLink {
 }
 
 impl DefeasibleBusPortLink {
-    /// Verify that `cert` is a valid `ZkPcsMode::Uniform` policy proof AND that its public
+    /// Verify that `cert` is a valid `ZKU1` policy proof AND that its public
     /// `DRGLINK/BUS/v1` commitment opens to `(a0, a1, supported_mask, possible_mask)` under `salt`.
     pub fn verify_with_cert(
         cert: &DefeasiblePolicyCert,
@@ -1258,7 +1258,7 @@ mod tests {
             0xCAFE_BABE_DEAD_BEEF,
             0x0123_4567_89AB_CDEF,
         ];
-        // Case A: Baseline valid policy under Everyday80 (ZkPcsMode::Uniform).
+        // Case A: Baseline valid policy under Everyday80 (`ZKU1`).
         let fact_a = valid_baseline_fact(0);
         let win_a = valid_baseline_window();
         let t0 = Instant::now();
@@ -1294,7 +1294,7 @@ mod tests {
         tampered.bus_commit[0] ^= 1;
         assert!(verify_defeasible_policy(&tampered).is_err());
 
-        // Case B: Governance override defeating active circuit-breaker halt under Standard128 (ZkPcsMode::Uniform)!
+        // Case B: Governance override defeating active circuit-breaker halt under Standard128 (`ZKU1`)!
         let fact_b = valid_baseline_fact(
             (bit_of(ATOM_HALT_SIGNAL) | bit_of(ATOM_OVERRIDE_EXEMPT)) as u8,
         );

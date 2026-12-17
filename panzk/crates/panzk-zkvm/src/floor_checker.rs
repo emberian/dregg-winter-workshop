@@ -1,7 +1,7 @@
 //! Floor checkers for `MetaBushel` upgrades that verify hiding zero-knowledge `.zolean` proofs of
 //! a Lean theorem ([`ZkLeanFloorChecker`], `zklean_semvm.sembook` + [`UpgradeFloorGate`]) or of a
 //! HOL sequent ([`ZkHolFloorChecker`], universal rule-hiding `zkhol_semvm.sembook`) under
-//! `ZkPcsMode::Uniform`.
+//! `ZKU1`.
 //!
 //! **A ZkLean floor** is an interface of public Lean declarations: the floor's reference
 //! transition, `Refines`, `Live`, the step-code type `Code` and its interpreter `evalStep`, and
@@ -19,7 +19,7 @@
 //!
 //! **What binds the code to the proof.** Every method of a certified table names the circuit
 //! digest [`code_circuit`]`(floor, code)`. The checker finds the statement whose code that is
-//! and verifies the hiding `.zolean` proof (`ZkPcsMode::Uniform`) against that statement's
+//! and verifies the hiding `.zolean` proof (`ZKU1`) against that statement's
 //! 48-byte `(env_root, goal_hash)` alone. A proof about other code (the floor's own reference
 //! code, the regression, a statement of another floor) does not verify against it, and a table
 //! naming code no admitted statement is about is refused.
@@ -323,7 +323,7 @@ impl ZkLeanFace {
 }
 
 /// The certificate of an upgrade: the new method table and its hiding `.zolean` proof
-/// (`ZkPcsMode::Uniform`).
+/// (`ZKU1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloorCert {
     pub table: Vec<MethodEntry>,
@@ -574,7 +574,7 @@ impl ZkLeanFloor {
     }
 
     /// Prove the statement the tables `tab` are a witness of on `zklean_semvm.sembook` under
-    /// `ZkPcsMode::Uniform` and certify a table of `methods` naming its code, at [`FLOOR_PROFILE`].
+    /// `ZKU1` and certify a table of `methods` naming its code, at [`FLOOR_PROFILE`].
     /// Refuses tables of a statement the floor does not admit.
     pub fn certify(
         &self,
@@ -721,7 +721,7 @@ impl ZkHolFloor {
     }
 
     /// Prove that step `target` of `d` derives the floor's sequent in rule-hiding zero knowledge
-    /// under `ZkPcsMode::Uniform` and certify a table of `methods` naming the floor's code, at
+    /// under `ZKU1` and certify a table of `methods` naming the floor's code, at
     /// [`FLOOR_PROFILE`].
     pub fn certify(
         &self,

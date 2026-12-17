@@ -128,7 +128,7 @@ pub fn branch_outlined_program() -> &'static SemVmProgram {
     })
 }
 
-/// Measured zero-knowledge proving & verification metrics under `ZkPcsMode::Uniform`.
+/// Measured zero-knowledge proving & verification metrics under `ZKU1`.
 #[derive(Clone, Debug)]
 pub struct ZkBenchMetrics {
     pub profile: BinZkProfile,
@@ -145,7 +145,7 @@ pub struct ZkBenchMetrics {
     pub active_region_breakdown: Vec<(usize, String, usize, usize, usize)>,
 }
 
-/// Prove and verify a `SemExecution` under `ZkPcsMode::Uniform` and capture exact metrics.
+/// Prove and verify a `SemExecution` under `ZKU1` and capture exact metrics.
 pub fn prove_and_verify_zk_uniform(
     prog: &SemVmProgram,
     exec: &SemExecution,

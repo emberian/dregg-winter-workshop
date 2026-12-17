@@ -1,6 +1,6 @@
 //! The semantic zkVM (`sem_vm`), Lean-emitted `WPRG` word bundles, `.zolean` proof-carrying
 //! certificates (`zklean_semvm.sembook`, `zkhol_semvm.sembook`), and the Bushel / layerless
-//! settlement spine on `dsig-slab` (`ZkPcsMode::Uniform`).
+//! settlement spine on `dsig-slab` (`ZKU1`).
 
 #![deny(warnings)]
 

@@ -1150,7 +1150,7 @@ impl<'a> FixedPointVerifier<'a> {
 }
 
 /// Closed fixed-point recursive prover & constant-arity verifier driving
-/// `fixed_point_semvm_verifier.sembook` in hiding `ZkPcsMode::Uniform` (`Qrom148` / `Standard128`) ZK.
+/// `fixed_point_semvm_verifier.sembook` in hiding `ZKU1` (`Qrom148` / `Standard128`) ZK.
 pub struct ClosedFixedPointRecursiveProver;
 
 // One leaf proof and one wrapper proof per transition. This is a
@@ -1338,7 +1338,6 @@ impl ClosedFixedPointRecursiveProver {
                             tw.turn_idx,
                             tw.turn_proof,
                             profile,
-                            dsig_slab::zk::ZkPcsMode::Uniform,
                         ) {
                             return Err(DagPcdError::SemVm(SemVmError::Opening(format!("Twist verify: {e:?}"))));
                         }
@@ -1572,7 +1571,7 @@ impl ClosedFixedPointRecursiveProver {
 
         // 3. Compute the frontier and `vpBook` `DRGLINK/BUS/v1`
         //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,
-        //    and prove in hiding `ZkPcsMode::Uniform` ZK!
+        //    and prove in hiding `ZKU1` ZK!
         let mut vp_acc = [0u64; 4];
         let mut front_pre = [0u64; 4];
         let mut front_post = [0u64; 4];
