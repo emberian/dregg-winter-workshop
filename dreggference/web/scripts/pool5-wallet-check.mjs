@@ -9,22 +9,27 @@ import { createServer } from "vite";
 import { fixture } from "./pool5-fixture.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const args = process.argv.slice(2);
+const pairOnly = args[0] === "--pair-wire-only";
 const pairLab = args[0] === "--pair-lab";
-if (pairLab && (!process.env.DREGGFI_WASM_OUT || !args[1])) throw new Error("Expected private pair Wasm directory and empty fixture directory");
+if ((pairLab || pairOnly) && (!process.env.DREGGFI_WASM_OUT || !args[1])) throw new Error("Expected private pair Wasm directory and empty fixture directory");
 const save = (name,data) => writeFileSync(resolve(args[1],name),data,{flag:"wx",mode:0o600});
 const live = args[0] === "--devnet";
 const swapOnly = live && args[1] === "--swap-only";
 const swap = !live || args[1] === "--swap" || swapOnly;
-if (args.length !== (pairLab ? 2 : live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--pair-lab DIR | --devnet [--swap | --swap-only]]");
+if (args.length !== (pairLab || pairOnly ? 2 : live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--pair-wire-only DIR | --pair-lab DIR | --devnet [--swap | --swap-only]]");
 let server, browser, relay;
 try {
   let origin = "https://fi-demo.dregg.pro";
   if (!live) {
-    server = await createServer({optimizeDeps:{include:["@noble/curves/ed25519.js"]},server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}});
+    server = await createServer({define:{"import.meta.env.VITE_POOL5_PAIR_LAB":JSON.stringify(pairOnly?"1":"0")},optimizeDeps:{include:["@noble/curves/ed25519.js"]},server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}});
     await server.listen();
     origin = new URL(server.resolvedUrls.local[0].replace("127.0.0.1","localhost")).origin;
     relay = await fixture(server);
     relay.status.joinsplit_wire = "DRGJSB01";
+    if (pairOnly) {
+      relay.status.joinsplit_pair_wire = "DRGJSP01";
+      relay.status.relayer_pubkey = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    }
   }
   const url = new URL("/?task=wallet",origin);
   if (!live) url.searchParams.set("api",origin);
@@ -49,8 +54,8 @@ try {
       const req = route.request();
       const target = new URL(req.url());
       if (target.origin !== origin) return route.abort();
-      if (pairLab && target.pathname === "/dreggfi_vault.wasm")
-        return route.fulfill({path:resolve(process.env.DREGGFI_WASM_OUT,"dreggfi_vault.wasm"),contentType:"application/wasm"});
+      if ((pairOnly || pairLab) && /^\/dreggfi_vault(_mt)?\.wasm$/.test(target.pathname))
+        return route.fulfill({path:resolve(process.env.DREGGFI_WASM_OUT,target.pathname.slice(1)),contentType:"application/wasm"});
       if (req.method() === "POST") {
         const allowed = ["/v1/devnet/faucet"];
         if (!swapOnly) allowed.push("/v1/relay/joinsplit","/v1/relay/joinsplit");
@@ -60,8 +65,43 @@ try {
       } else if (req.method() !== "GET") return route.abort();
       if (!relay || !target.pathname.startsWith("/v1/")) return route.continue();
       try {
-        let body;
-        if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_wire) {
+        let body, checkedPair;
+        if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_pair_wire) {
+          const data = req.postDataBuffer();
+          assert.equal(req.headers()["content-type"],"application/octet-stream");
+          assert.equal(data.subarray(0,8).toString(),"DRGJSP01");
+          const pins = await relay.handle("/v1/sync");
+          save("fixture-pins",Buffer.from(pins.pool_root+pins.clean_assoc_root+pins.bad_gap_root,"hex"));
+          save("fixture-leaves",Buffer.concat(pins.association_witnesses.map(w=>Buffer.from(w.note_cm,"hex"))));
+          save("request.pair",data);
+          let offset=28;
+          const [meta,spend,pair,left,right]=Array.from({length:5},(_,i)=>{
+            const n=data.readUInt32LE(8+4*i), field=data.subarray(offset,offset+n);
+            assert.equal(field.length,n); offset+=n;
+            return field;
+          });
+          assert.equal(offset,data.length);
+          body=JSON.parse(meta);
+          assert.equal(body.association_proofs,undefined);
+          body.drgdisc3_memos=[left.toString("base64"),right.toString("base64")];
+          // Publish no fixture effects until the full Rust host checks the
+          // packet, rechecks its policy and reproduces this root after restart.
+          const expectedRoot = relay.previewJoinRoot(body.joinsplit.statement);
+          save("committed-root",Buffer.from(expectedRoot,"hex"));
+          const test = "joinsplit_pair::rehearsal::paired_browser_capture_survives_mirror_restart";
+          const runner = process.env.DREGG_PAIR_DAEMON_TEST;
+          const flags = ["--ignored","--exact",test,"--test-threads=1","--nocapture"];
+          const result = execFileSync(runner || "cargo", runner ? flags : [
+            "test","--locked","--offline","-j2","-p","dreggference-node","--bin","dreggfi-devnetd",
+            "--features","pool5-pair-lab","--",...flags,
+          ],{cwd:resolve("../.."),encoding:"utf8",env:{...process.env,DREGG_PAIR_CAPTURE:resolve(args[1])}});
+          assert.match(result,/test result: ok\. 1 passed; 0 failed/);
+          console.log("Rust relay admitted the paired-only payment and recovered the exact mirror.");
+          checkedPair={links:[body.joinsplit.statement.poi_link_commit0,body.joinsplit.statement.poi_link_commit1],
+            clean:pins.clean_assoc_root,gap:pins.bad_gap_root,expectedRoot};
+          console.log("Paired-only payment",JSON.stringify({body:data.length,metadata:meta.length,
+            spend:spend.length,pair:pair.length,memos:left.length+right.length}));
+        } else if (target.pathname === "/v1/relay/joinsplit" && relay.status.joinsplit_wire) {
           assert.equal(req.headers()["content-type"],"application/octet-stream");
           const data = req.postDataBuffer();
           const json = execFileSync("../../scripts/check-pool5-association-wire",["--decode"],
@@ -84,7 +124,8 @@ try {
           if (target.pathname === "/v1/relay/joinsplit") assert.equal(req.headers()["content-type"],"application/json");
           body = req.postDataJSON();
         }
-        const json = await relay.handle(target.pathname,body);
+        const json = await relay.handle(target.pathname,body,checkedPair);
+        if (checkedPair) assert.equal(json.output_tree_root,checkedPair.expectedRoot);
         await route.fulfill({json});
       } catch(e) {
         errors.push(e.message);
@@ -175,7 +216,28 @@ try {
         };
       });
     }
+    if (pairOnly) {
+      await alice.page.click("#tab-send");
+      assert.equal(await alice.page.isChecked("#pair-proof"),false);
+      await alice.page.check("#pair-proof");
+      // A profile change while proving must not silently send another
+      // construction. Require a new explicit choice after the refusal.
+      await alice.page.fill("#send-recipient",destination);
+      await alice.page.fill("#send-amount","1");
+      const before = posts.length;
+      delete relay.status.joinsplit_pair_wire;
+      await alice.page.click("#send-submit");
+      await alice.page.locator("#send-result").filter({hasText:"relay or association roots changed"}).waitFor({timeout:120000});
+      assert.equal(posts.length,before);
+      assert.equal(await alice.page.isChecked("#pair-proof"),false);
+      relay.status.joinsplit_pair_wire = "DRGJSP01";
+      await alice.page.check("#pair-proof");
+    }
     await alice.send(destination,"1");
+    if (pairOnly) {
+      assert.equal(await alice.page.isChecked("#pair-proof"),false);
+      assert.match(await alice.page.innerText("#send-result"),/Paired Qrom148 Uniform/);
+    }
     if (pairLab) {
       const timing = await alice.page.evaluate(()=>window.publicPair);
       assert.equal(timing.dummy,true);
@@ -188,7 +250,10 @@ try {
     console.log("The recipient recovered 1 USDC with only the device passkey.");
     // Switch capability while the recipient tab is open. The wallet
     // must use the status it reconfirms immediately before submission.
-    if (relay) delete relay.status.joinsplit_wire;
+    if (relay) {
+      delete relay.status.joinsplit_pair_wire;
+      delete relay.status.joinsplit_wire;
+    }
     await bob.send(sender,"0.5");
     await bob.balance("0.5");
     await bob.cold();

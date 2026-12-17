@@ -13,7 +13,7 @@ import {
   bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
   asArrayBuffer, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
-import { joinSplitPayload } from "./joinsplit-wire";
+import { joinSplitPayload, pairedPayload, PAIR_WIRE } from "./joinsplit-wire";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, OwnedNote, SendPlacement, SyncInfo, TreeSync } from "./sync";
 import {
@@ -21,7 +21,7 @@ import {
   makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
-  PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
+  PoiProveInput, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
 import { installCipherclerkBridge } from "./cipherclerk";
 import {
@@ -135,10 +135,22 @@ let network: NetworkInfo | undefined;
 let keys: PoolKeys | undefined;
 const keysByDepth = new Map<number, Promise<PoolKeys>>();
 let online = false;
+// A remote status response alone can never change the proof construction.
+// Even the opt-in build is restricted to same-origin loopback rehearsals.
+const pairBuild = import.meta.env.VITE_POOL5_PAIR_LAB === "1" &&
+  ["localhost","127.0.0.1","[::1]"].includes(location.hostname) &&
+  new URL(api.baseUrl).origin === location.origin;
+function canPair(info: NetworkInfo | undefined) {
+  return pairBuild && info?.poolDepth === 12 && info.raw.joinsplit_pair_wire === PAIR_WIRE &&
+    syncState?.poiDepth === 6 && input("settlement-direct").checked;
+}
 function renderRoutes(): void {
   const usable = (route: Route) => !!(online && network && keys && routeKey(network.raw, keys, route));
   const direct = usable("direct_l1"), spine = usable("layerless_spine"), swap = usable("atomic_flash_swap");
   input("settlement-direct").disabled = !direct;
+  const offerPair = direct && canPair(network);
+  byId("pair-option").hidden = !offerPair;
+  if (!offerPair) input("pair-proof").checked = false;
   input("settlement-layerless").disabled = !spine;
   setText("direct-route-status", direct ? "Both notes settle in the Devnet pool." : "The relay has no matching Pool5 registration.");
   setText("spine-route-status", spine ? "Outputs stay on the Spine. Only Spine sends can spend them." : "No matching Spine key available.");
@@ -979,6 +991,8 @@ async function send(event: SubmitEvent): Promise<void> {
     return;
   }
   setBusy(submit, true);
+  const paired = input("pair-proof").checked;
+  input("pair-proof").disabled = true;
   setText("poi-status", "PROVING");
   showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit", pending: true });
   let submitted = false;
@@ -1047,11 +1061,12 @@ async function send(event: SubmitEvent): Promise<void> {
       return associationWitness(inputTree.associationWitnesses, realNote, false, activeBusSalts[index]!, poiDepth);
     })) as [PoiWitnessInput, PoiWitnessInput];
     const poiMode = "Both";
-    const poiProofs = await activeVault.provePoi({
+    const policy: PoiProveInput = {
       depth: poiDepth, poolScope: scope, cleanAssociationRoot,
       badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
-    });
-    poiProofs.forEach((poi, index) => {
+    };
+    const evidence = paired ? await activeVault.provePoiPairLab(policy, proof) : await activeVault.provePoi(policy);
+    if (Array.isArray(evidence)) evidence.forEach((poi, index) => {
       const expected = proof.statement[`poi_link_commit${index}`];
       if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
     });
@@ -1072,7 +1087,14 @@ async function send(event: SubmitEvent): Promise<void> {
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
       input_tree: tree,
     };
-    const payload = joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, poiProofs, memos);
+    if (paired && (!canPair(confirmed) || !input("pair-proof").checked ||
+        !confirmed.cleanAssociationRoot || !confirmed.badGapRoot ||
+        bytesToHex(confirmed.cleanAssociationRoot) !== bytesToHex(cleanAssociationRoot) ||
+        bytesToHex(confirmed.badGapRoot) !== bytesToHex(badGapRoot)))
+      throw new Error("The relay or association roots changed. Scan again before approving a new send.");
+    const payload = Array.isArray(evidence)
+      ? joinSplitPayload(confirmed.raw.joinsplit_wire, request, depth, proof, evidence, memos)
+      : pairedPayload(request,proof,evidence,memos,cleanAssociationRoot,badGapRoot);
     new OperationRecovery(scope, activeDescriptor.ownerRoot, sessionStorage).beginSend(request.memo_hash);
     select("recovered-send").value = "";
     input("send-reference").value = request.memo_hash;
@@ -1106,6 +1128,7 @@ async function send(event: SubmitEvent): Promise<void> {
         ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
         ["JoinSplit wall time", `${joinSplitMs.toFixed(1)} ms`],
+        ["Association proof", paired ? "Paired Qrom148 Uniform · local test" : "Two Qrom128 proofs"],
         ["PoI wall time", `${poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
         ["Proof of Innocence", verified ? "Relay verified" : "Unverified"],
         ["Settlement", objectString(response, "settlement_mode") ?? "Unknown"],
@@ -1124,6 +1147,8 @@ async function send(event: SubmitEvent): Promise<void> {
     showResult("send-result", relayFailure(error, submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted"));
   } finally {
     busSalts?.forEach((salt) => salt.fill(0));
+    input("pair-proof").checked = false;
+    input("pair-proof").disabled = false;
     setBusy(submit, false);
     renderRoutes();
   }

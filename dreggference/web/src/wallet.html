@@ -234,6 +234,10 @@
               <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span>Solana Devnet<small id="direct-route-status">Checking Pool5 registration…</small></span></label>
               <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span>Layerless Spine<small id="spine-route-status">Checking the Spine key…</small></span></label>
             </fieldset>
+            <label id="pair-option" hidden>
+              <span><input type="checkbox" id="pair-proof" autocomplete="off"> Use one paired proof for this send</span>
+              <small>Local test only. Both inputs are checked together with experimental Qrom148 Uniform. The standard proofs stay off this request.</small>
+            </label>
             <div class="split"><span>Association proof</span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
             <button class="primary" id="send-submit" type="submit" disabled>Prove and send privately</button>
             <p>The relay covers gas. This tab keeps a send reference until a scan finds your change or you forget it. <a href="#recover">Check a previous send →</a></p>

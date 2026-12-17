@@ -73,3 +73,69 @@ pub(super) fn verify(
     verify_slab_circuit_batch(&items, PROFILE, ZkPcsMode::Uniform, &proof)
         .map_err(|_| "paired association proof did not verify")
 }
+
+/// Offline host integration. The browser supplies a public capture from a
+/// synthetic deposit. Only the chain-confirmation boundary is simulated.
+#[cfg(test)]
+mod rehearsal {
+    use super::super::*;
+
+    #[test]
+    #[ignore = "set DREGG_PAIR_CAPTURE to the --pair-wire-only Chrome directory"]
+    fn paired_browser_capture_survives_mirror_restart() {
+        let dir = std::path::PathBuf::from(std::env::var_os("DREGG_PAIR_CAPTURE").unwrap());
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let frame = read("request.pair");
+        assert!(joinsplit_wire::decode_pair(&frame, false).is_err());
+        let (body, js, evidence) = joinsplit_wire::decode_pair(&frame, true).unwrap();
+        let route = JoinSplitSettlement::DirectL1;
+        let (req, envelopes) = parse_relay_request(&body, route, Some(js)).unwrap();
+        let (tmp, state) = tests::test_daemon_state();
+        let fixture = read("fixture-leaves");
+        assert_eq!(fixture.len(), 32);
+        let expected = read("fixture-pins");
+        assert_eq!(expected.len(), 96);
+        {
+            let mut st = state.lock().unwrap();
+            st.cfg.pool_scope_hex =
+                "704a8d9fd26d31b68595ca13470485450f9576e586709dfe8016873750bd6034".into();
+            st.relayer = Keypair::new_from_array([7; 32]);
+            st.cfg.relayer_pubkey = st.relayer.pubkey().to_string();
+            st.record_leaf(fixture.try_into().unwrap()).unwrap();
+            assert_eq!(st.tree.root(), expected[..32]);
+            let (clean, gap) = st.association_roots_of(LeafTree::Pool5L1);
+            assert_eq!(clean, expected[32..64]);
+            assert_eq!(gap, expected[64..]);
+            st.min_tier = SolanaSecurityTier::Everyday80;
+            st.pair_enabled = true;
+            let current = joinsplit_context(&st, &req, route).unwrap();
+            st.pair_enabled = false;
+            assert_eq!(
+                recheck_joinsplit(&st, &req, route, &current).unwrap_err().0,
+                409
+            );
+            st.pair_enabled = true;
+        }
+        let (mut st, source) =
+            verify_before_settlement(&state, &req, &body, route, Some(evidence)).unwrap();
+        let (i, j, root) = st
+            .commit_joinsplit_outputs(route, source, &req.stmt, envelopes, "offline-confirmation")
+            .unwrap();
+        assert_eq!((i, j), (1, 2));
+        assert_eq!(root.as_slice(), read("committed-root"));
+        assert_eq!(joinsplit_context(&st, &req, route).err().unwrap().0, 409);
+        let cfg = st.cfg.clone();
+        drop(st);
+        drop(state);
+        let ledger = load_persisted_ledger_strict(tmp.path()).unwrap();
+        let mut onion = OnionBlindRelayerIngress::new(777);
+        let rebuilt = rebuild_state_from_ledger(&cfg, &ledger, &mut onion).unwrap();
+        assert_eq!(rebuilt.tree.root(), root);
+        assert_eq!(rebuilt.spent_nullifiers.len(), 2);
+        for marker in [req.stmt.nf0, req.stmt.nf1] {
+            assert!(rebuilt.spent_nullifiers.contains(&marker));
+        }
+        let stored = ledger.leaves[1].discovery_v3.as_ref().unwrap();
+        assert_eq!(json!(stored.memos), body["drgdisc3_memos"]);
+    }
+}

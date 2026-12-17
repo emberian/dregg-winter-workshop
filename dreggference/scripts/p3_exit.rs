@@ -1,5 +1,10 @@
 //! Local greenfield cash-out experiment. Synthetic secrets only.
 //! The native receiver derives the entire relation from its own request.
+#[cfg(exit_private)]
+mod p3_private_exit;
+#[cfg(exit_private)]
+use p3_private_exit::{Opening, PROFILE, Request};
+#[cfg_attr(exit_private, allow(dead_code))]
 mod p3_exit_wire;
 #[allow(dead_code)]
 mod p3_native_gate;
@@ -26,6 +31,9 @@ struct Permutation {
     rc: [u64; 24],
     rho: [u8; 25],
 }
+#[cfg(exit_private)]
+const KECCAK: Permutation = p3_private_exit::PERMUTATION;
+#[cfg(not(exit_private))]
 const KECCAK: Permutation = include!(env!("EXIT_KECCAK"));
 use p3_native_wire as wire;
 use p3_symmetric::CryptographicHasher;
@@ -34,6 +42,7 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{fs, path::Path, time::Instant};
 
 const WORDS: usize = 1 << 14;
+#[cfg(not(exit_private))]
 const KECCAK_LANES: usize = 25;
 const STATE_STRIDE: usize = 32;
 // The path has 16 ports, and the owner, note and nullifier occupy three
@@ -41,6 +50,7 @@ const STATE_STRIDE: usize = 32;
 const ORDINARY: usize = 480 * STATE_STRIDE;
 const KEY_AT: usize = 16160;
 
+#[cfg(not(exit_private))]
 fn state_base(port: usize, round: usize) -> usize {
     let state = match (port, round) {
         (0..=15, 0..=23) => 16 * round + port,
@@ -58,15 +68,19 @@ const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
 #[cfg(exit_two_trees)]
 const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/54/104/8/salt8";
-#[cfg(not(exit_two_trees))]
+#[cfg(not(any(exit_two_trees, exit_private)))]
 const PROFILE: &[u8] = b"DWW/Exit2/19x24/quad16/Poly64-192/21/433/104/8/salt8";
+#[cfg(not(exit_private))]
 type Hash = [u64; 4];
+#[cfg(not(exit_private))]
 type PathNodes = [[Hash; 4]; 16];
 type Challenger<H = salted::Tag<2>> = BinaryChallenger<K, HashChallenger<u8, H, 32>>;
 type Pcs<H = salted::Tag<2>> = BitCommitment<K, F, salted::Tree, Challenger<H>>;
 
 // Statement: scope, root, nullifier, asset, amount, destination (padded to 24 bytes).
+#[cfg(not(exit_private))]
 type Request = [u64; 21];
+#[cfg(not(exit_private))]
 struct Opening {
     key: Hash,
     salt: Hash,
@@ -77,15 +91,18 @@ struct Opening {
 fn bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
+#[cfg(not(exit_private))]
 fn keccak(words: &[u64]) -> Hash {
     let hash = Keccak256Hash.hash_slice(&bytes(words));
     std::array::from_fn(|i| u64::from_le_bytes(hash[i * 8..i * 8 + 8].try_into().unwrap()))
 }
+#[cfg(not(exit_private))]
 fn tag(label: &[u8; 8]) -> u64 {
     u64::from_le_bytes(*label)
 }
 
 // Independent public request construction using the library sponge.
+#[cfg(not(exit_private))]
 fn fixture() -> (Request, Opening) {
     let sample = |i| keccak(&[tag(b"EXIT/KAT"), i]);
     let key = sample(1);
@@ -184,10 +201,13 @@ fn eval(side: &Side, values: &[u64]) -> u64 {
 struct Circuit {
     values: Vec<u64>,
     gates: Vec<[Side; 3]>,
+    #[cfg(not(exit_private))]
     proving: bool,
+    #[cfg(not(exit_private))]
     cursor: usize,
 }
 
+#[cfg(not(exit_private))]
 impl Circuit {
     fn input(&mut self, x: u64) -> Side {
         let i = self.cursor;
@@ -336,6 +356,9 @@ impl Circuit {
         assert_eq!(cs.gates.len(), ORDINARY + 512 + 83);
         cs
     }
+}
+
+impl Circuit {
     fn terms(&self, u: &[F], gamma: F, eta: F) -> [wire::Terms; 2] {
         let gates = wire::affine(u, gamma, |emit| {
             for (word, gate) in self.gates.iter().enumerate() {
@@ -433,6 +456,12 @@ fn prove(
         .map(|row| std::array::from_fn(|j| eval(&row[j], &cs.values)))
         .collect();
     gates.resize(WORDS, [0; 3]);
+    // The local private issuer can reject a mismatched witness before
+    // committing. prove_rows also checks every gate after commitment.
+    #[cfg(exit_private)]
+    if gates.iter().any(|&[a, b, c]| a & b != c) {
+        return Err("inconsistent exit witness".into());
+    }
     let mut rng = StdRng::from_seed(seed);
     let mut words = cs.values.clone();
     // Randomize every unused coordinate, including the explicit masks.
@@ -505,9 +534,13 @@ fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
     packet: &[u8],
     hash: H,
 ) -> Result<Verified, String> {
-    if packet.len() <= OUTER_BYTES
-        || packet.len() > 200000
-        || public[8..12] == [0; 4]
+    if !(OUTER_BYTES + 1..=200000).contains(&packet.len()) {
+        return Err("bad framing".into());
+    }
+    #[cfg(exit_private)]
+    p3_private_exit::validate(public)?;
+    #[cfg(not(exit_private))]
+    if public[8..12] == [0; 4]
         || public[16..18] == [0; 2]
         || public[18..] == [0; 3]
         || public[20] >> 32 != 0
@@ -566,7 +599,7 @@ fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
         value: y,
     })
 }
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(exit_private)))]
 mod browser {
     use super::*;
     use std::cell::RefCell;
@@ -680,7 +713,12 @@ mod browser {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(exit_private)]
+fn main() -> Result<(), String> {
+    p3_private_exit::run()
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(exit_private)))]
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     let dir = Path::new(&args[2]);

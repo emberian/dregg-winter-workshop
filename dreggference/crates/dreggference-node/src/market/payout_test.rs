@@ -489,7 +489,9 @@ fn replay(mode: Mode) -> Result<()> {
         );
         assert!(LocalMarket::open(&ledger)?.pin() == Some(later));
     }
-    if mode == Mode::Retain {
+    // Buyer recovery reads the historical claim while the head may also
+    // include the worker's later withdrawal and another unrelated deposit.
+    let final_pin = if mode == Mode::Retain {
         let redeem = || {
             command(&compact)
                 .env("DREGG_LOCAL_WORKER", "43")
@@ -506,7 +508,7 @@ fn replay(mode: Mode) -> Result<()> {
             String::from_utf8_lossy(&exit.stderr)
         );
         let exit_pin: [u8; 32] = exit.stdout.try_into().unwrap();
-        {
+        let advanced = {
             let mut host = LocalMarket::open(&ledger)?;
             assert_eq!(host.pin(), Some(exit_pin));
             let mut after = host.snapshot(exit_pin)?;
@@ -516,8 +518,8 @@ fn replay(mode: Mode) -> Result<()> {
             after
                 .deposit_note(DrgPool5Note::standard([19; 32], 1, [20; 32], [100; 24]))
                 .map_err(|e| format!("{e:?}"))?;
-            host.commit(after)?;
-        }
+            host.commit(after)?
+        };
         let retried = redeem()?;
         assert!(retried.status.success() && retried.stdout == exit_pin);
         let original = collect_from(&compact, "1")?;
@@ -529,7 +531,11 @@ fn replay(mode: Mode) -> Result<()> {
                 .vault_balance(&QUOTE),
             before - 3
         );
-    }
+        assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(advanced));
+        advanced
+    } else {
+        later
+    };
     drop(restarted);
     assert!(!order.try_exists()?);
     fs::DirBuilder::new().mode(0o700).create(&order)?;
@@ -574,7 +580,7 @@ fn replay(mode: Mode) -> Result<()> {
         assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout)? == bill);
     }
     assert!(!order.join("exit").try_exists()?);
-    assert!(LocalMarket::open(&ledger)?.pin() == Some(later));
+    assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(final_pin));
     Ok(())
 }
 

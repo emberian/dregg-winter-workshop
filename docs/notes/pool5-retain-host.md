@@ -136,3 +136,10 @@ The 266,313 bytes of attempt files on their own failed, as did an altered
 signature. A cold buyer recovered six unused units and a three-unit
 worker payment without a withdrawal. These byte counts exclude network
 framing and depend on randomized proof output and endpoint descriptors.
+
+The [integrated replay](pool5-preproduction.md) also exercised the
+separately signed reserved withdrawal. The current head advanced with
+that debit and an unrelated deposit. The operator recovered the exact
+withdrawal again, the claim still returned its original pin, and the
+buyer recovered its original bill without changing that newer head.
+The encrypted signer variant has not been exercised end to end.
