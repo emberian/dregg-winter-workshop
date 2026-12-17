@@ -309,3 +309,4 @@ costmodel	dsig-binfield	test:opening_timing	-	-	heavy	DSIG_THREADS=1 RAYON_NUM_T
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_updates_verify_with_their_aggregates_proved	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--ignored --nocapture
 ethlc	panzk-zkvm	test:eth_light_bls	-	recorded_mainnet_aggregates_verify_natively_with_blst	light	-	--nocapture
 intmul-leanc	dsig-slab	lib	-	intmul_lean::tests::	light	-	-
+memtable	dsig-slab	lib	-	mem_table::tests::	light	-	-
