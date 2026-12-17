@@ -22,15 +22,20 @@
 //!   the body's skeleton rendered (`render`, escaping as `esc`), and the byte ranges pqtlsn's seats
 //!   must not see (the credential, the hidden and committed slot values).
 //!
+//! * [`episode`]: an operatorless agent's calls in one episode, a function of its thought under
+//!   its plan (`PanZk.ToolCall.Episode`).
+//!
 //! Every byte layout and digest here is pinned to the Lean definitions by known answers computed
 //! in Lean (`tests` below).
 
 mod capability;
+pub mod episode;
 mod record;
 mod request;
 pub mod shapes;
 mod wire;
 
+pub use episode::{Episode, Intent, PlannedCall, Source, ToolPlan, token_text};
 pub use capability::{Capability, HeaderValue, HoleView, Piece, ResponseForm, methods, method_bit};
 pub use record::{CallAuth, CallRecord, Clause, Outcome, call_clause, presentation_action, witnessed_context};
 pub use request::{Filled, RenderError, SlotFill, TemplateMismatch, check_template, esc, render};

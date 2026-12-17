@@ -128,3 +128,50 @@ fn each_clause_is_named() {
         Err(Clause::Expired)
     );
 }
+
+/// `PanZk.ToolCall.Episode.Kat`: the plan, the episode's run, and the thought `0 2 7 1 0` calling a
+/// note, the git comment (another host), nothing, a note and a note over the slice.
+#[test]
+fn episode_plan_run_and_calls_are_leans() {
+    use crate::shapes::GIT_ISSUE_COMMENT;
+    let notes = notes();
+    let git = Capability::from_bytes(&unhex(GIT_ISSUE_COMMENT)).unwrap();
+    let plan = ToolPlan {
+        intents: vec![
+            Intent { capability: notes.clone(), slots: vec![(b"title".to_vec(), Source::Lit(b"episode".to_vec())), (b"text".to_vec(), Source::Thought)] },
+            Intent { capability: notes.clone(), slots: vec![(b"title".to_vec(), Source::Mail(0)), (b"text".to_vec(), Source::Lit(b"from mail".to_vec()))] },
+            Intent { capability: git, slots: vec![(b"comment".to_vec(), Source::Thought)] },
+        ],
+        scope: GrantScope::Bushel(Capability::host_bushel(&notes.server)),
+        ops: 4,
+        cap: 12,
+    };
+    assert_eq!(hex(&plan.digest()), "4543879f32142aa8996300bf28b8fcb0697be0ac1f06a1ccf8af470fa18e31e9");
+    assert_eq!(ToolPlan::from_bytes(&plan.bytes()), Ok(plan.clone()));
+    let episode = Episode {
+        agent: 1,
+        canonical: [0x11; 50],
+        seed: [0x22; 50],
+        thought: vec![0, 2, 7, 1, 0],
+        mail: vec![vec![9, 10]],
+        epoch: 3,
+        start: 0,
+        era: 3,
+    };
+    assert_eq!(token_text(&episode.thought), b"0 2 7 1 0");
+    assert_eq!(hex(&episode.run()), "a1a95d2d487464a08bbc323e567af5fcc59fedf7da11c22696c67beb9567bc94");
+    let planned = episode.planned(&plan);
+    let outcomes: Vec<(u64, Result<(), Clause>)> = planned.iter().map(|p| (p.auth.spent, p.clause.clone())).collect();
+    assert_eq!(outcomes, [(0, Ok(())), (5, Err(Clause::Scope)), (5, Ok(())), (10, Err(Clause::Budget))]);
+    assert_eq!(episode.spent(&plan), 10);
+    let digests: Vec<String> = planned.iter().map(|p| hex(&p.auth.digest())).collect();
+    assert_eq!(
+        digests,
+        [
+            "1ab5356683d0cfd338c97eccde2924890e54dd0ada56d71d7e562c20bd264694",
+            "3f347ea2f47a11350f50f2ae18dec47fa435644a72b201140e73516f842cc444",
+            "7d74e3c087e2cb69765601c11188aa78f6afbcddf8dd5d200f97fff8dca56b4f",
+            "6826e1707d5b96f57c55569e49b4a77081b0c41cda522daa020a52afc0b6cd4d",
+        ]
+    );
+}
