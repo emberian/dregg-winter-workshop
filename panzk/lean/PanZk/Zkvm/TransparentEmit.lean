@@ -4,6 +4,7 @@ import PanZk.Zkvm.TransparentClosing
 import PanZk.Zkvm.TransparentLinks
 import PanZk.Zkvm.TransparentMults
 import PanZk.Zkvm.TransparentFlow
+import PanZk.Zkvm.SemVmLinkChecks
 
 /-! # Emitting the transparent child verifier's run regions
 
@@ -175,12 +176,14 @@ def book (steps : List Step) (calls : List (Nat × Bool)) : SemBook :=
 `TransparentDuplex.driver_sound_real` takes as given: every step's program
 names only the lane's streams (`wellFormed 1`) and reads stream 1 only below
 the `drawnWords calls` words the call table draws (`readsBelow`); the table
-is not empty and every block has at most 16 words; and the table and the
-step list are shorter than `2 ^ 64`. -/
+is not empty and every block has at most 16 words; the table and the step
+list are shorter than `2 ^ 64`; and the widths of the book's ports agree with
+their links' records (`SemVmLinks.LinksWF`, what `sem_vm.rs` checks when it
+loads a book), the hypothesis `SemVmLinks.trace_sound_real` takes. -/
 def bookChecked (steps : List Step) (calls : List (Nat × Bool)) : Bool :=
   steps.all (fun s => wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog) &&
     !calls.isEmpty && calls.all (·.1 ≤ 16) && decide (calls.length < 2 ^ 64) &&
-    decide (steps.length + 1 < 2 ^ 64)
+    decide (steps.length + 1 < 2 ^ 64) && decide (SemVmLinks.LinksWF (book steps calls))
 
 def emit (dir : String) : IO Unit := do
   let header ← (rows (← IO.FS.readFile s!"{dir}/header.txt")).mapM fun r =>
@@ -238,7 +241,8 @@ def emit (dir : String) : IO Unit := do
     let bad := steps.filter fun s => !(wellFormed 1 s.prog && readsBelow 1 (drawnWords calls) s.prog)
     throw (IO.userError (s!"the book fails bookChecked: steps {bad.map (·.name)} name a stream the region " ++
       s!"does not have or read stream 1 at or past word {drawnWords calls}; {calls.length} calls, " ++
-      s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}"))
+      s!"every block at most 16 words: {calls.all (·.1 ≤ 16)}, " ++
+      s!"port widths agree: {decide (SemVmLinks.LinksWF (book steps calls))}"))
   match cursors.find? (·.name == "close") with
   | some close =>
     unless close.cur.squeezing || close.cur.pend == 0 do
