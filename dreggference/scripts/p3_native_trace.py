@@ -1,29 +1,12 @@
-"""Compile the direct Boolean Pool5 payment relation from public gate data.
+"""Layout of the direct Boolean Pool5 payment relation, for the tape compiler.
 
-The static DRGBOOL1 encoding stores the round constants, rotations, map
-from 6,176 native words to grid addresses, 384 aliases and 2,195 ordinary
-word equations. Rust expands the repeated 25-lane Keccak template and 45
-statement/zero equations, so there are no prover-selected gate flags.
-
-From the repository root run with a warm row-lab wire rlib and a new output
-directory. A test-only member_witness.rs binary produces three deterministic
-examples. --fixture can be omitted to emit just the fixed plan.
-
-    DSIG_THREADS=2 rustc --edition=2024 -C codegen-units=1 -L dependency=target/debug/deps \
-      --extern dreggference_wire="$lib" dreggference/scripts/member_witness.rs -o "$tmp/member"
-    python3 -B dreggference/scripts/p3_native_trace.py --out "$tmp" --fixture "$tmp/member"
-    rustc --edition=2024 --test -O -C codegen-units=1 dreggference/scripts/p3_native_trace.rs -o "$tmp/test"
-    P3_NATIVE_FIXTURES="$tmp" "$tmp/test" --ignored --test-threads 1
-
-No prior proof, key or verifier is executed. The optional witness generator
-is the deterministic member_witness.rs testing executable. Never publish the
-test trace files or use this fixture driver to transport real note data.
+The graph bytes the prover and verifier load are emitted and checked by
+dreggference/lean/Dreggference/Evm/P3S03Graph.lean. This class repeats that
+layout only so p3_native_ordinary.py and p3_native_air.py can still read it
+and hash it until the ordinary tape is authored in Lean too. It writes nothing.
 """
 
-import argparse
 import struct
-import subprocess
-from pathlib import Path
 
 from member_cut import MASK, read
 from p3_payment_shape import evaluate
@@ -37,7 +20,6 @@ PUBLIC = 53760
 ZERO = 859
 GATES = 1 << 16
 WITNESS = 1 << 17
-CASES = ("transfer", "partial", "withdraw")
 
 
 # Keep the final 16 words of each of the three complete 256-word
@@ -149,67 +131,3 @@ class Plan:
             gates[PUBLIC + i] = MASK, trace[START + i], value
         gates[PUBLIC + 44] = MASK, trace[START + ZERO], 0
         return gates
-
-
-def write(path, data):
-    if path.exists():
-        if path.read_bytes() != data:
-            raise FileExistsError(path)
-    else:
-        with path.open("xb") as f:
-            f.write(data)
-
-
-def samples(plan, exe, out):
-    raw = subprocess.check_output([exe.resolve()])
-    for name, w in zip(CASES, struct.iter_unpack("<6176Q", raw), strict=True):
-        trace = plan.build(w)
-        gates = plan.gates(trace, w[:44])
-        assert all((x & y) == z for x, y, z in gates)
-        root = out / name
-        root.mkdir(mode=0o700, exist_ok=True)
-        write(root / "words.bin", struct.pack("<6176Q", *w))
-        write(root / "public.bin", struct.pack("<44Q", *w[:44]))
-        write(root / "trace.bin", struct.pack(f"<{WITNESS}Q", *trace))
-        write(root / "gates.bin", b"".join(struct.pack("<3Q", *g) for g in gates))
-        for i, k in enumerate("abc"):
-            write(root / f"{k}.bin", struct.pack(f"<{GATES}Q", *(g[i] for g in gates)))
-        # Every private derivation or linked capacity can be changed
-        # consistently with every local hash equation. The remaining
-        # constraints must distinguish these from an authorized spend.
-        linked = {j // 1024 for j, source in plan.copies if source < START}
-        assert linked == {1, 19, 37, 39, 41}
-        for p in sorted(linked | set(range(42, 48))):
-            altered = trace.copy()
-            altered[1024 * p + 32 * first(p) + (17 if p < 42 else 0)] ^= 1
-            for t in range(first(p), 24):
-                j = 1024 * p + 32 * t
-                altered[j + 32 : j + 57] = dense_round(altered[j : j + 25], RC[t])
-            bad = [
-                i
-                for i, (x, y, z) in enumerate(plan.gates(altered, w[:44]))
-                if (x & y) != z
-            ]
-            assert bad and min(bad) >= START
-            if p in linked:
-                assert any(COPY <= i < COPY + 384 for i in bad)
-        print(
-            name,
-            "direct witness and gates matched; 11 unrelated hash traces refused",
-            flush=True,
-        )
-
-
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--fixture", type=Path)
-    args = ap.parse_args()
-    if not __debug__:
-        ap.error("require Python assertions")
-    plan = Plan()
-    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write(args.out / "plan.bin", plan.encode())
-    print("static bytes", len(plan.encode()))
-    if args.fixture:
-        samples(plan, args.fixture, args.out)

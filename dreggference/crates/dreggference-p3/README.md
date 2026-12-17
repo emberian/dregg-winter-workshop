@@ -20,13 +20,21 @@ The test verifies an ordinary S03 withdrawal and the specialized ExitP proof
 of the same statement. It compares every public word, the spend digest and
 the recipient nullifier derived from the sent commitment and its leaf index.
 
-The pinned [S03 graph](graphs/s03.bin) is the public compiled quarter-trace program.
-[The build](build.rs) checks its digest and that of the Lean linker's
-[ExitP graph](../../lean/Dreggference/Evm/ExitP.json), then encodes ExitP in Rust.
-The program key is asserted against the local S03 vault plan. Graph generation and
-semantic equivalence to the intended relation remain outside the test. No Python,
-external compiler driver, generated witness, local Plonky3 checkout, browser, or
-Anvil is needed by Cargo. Old standalone Rust paths link to these same modules.
+The S03 graph is authored in Lean.
+[P3S03Graph.lean](../../lean/Dreggference/Evm/P3S03Graph.lean) places the words of the
+depth-16 JoinSplit glue circuit in the table and lists every gate. Its build compares the
+encoding with [P3S03Graph.bin](../../lean/Dreggference/Evm/P3S03Graph.bin), the bytes this
+crate includes and [the build](build.rs) pins. The theorem `valid` there says that a table
+satisfying every gate carries a valid JoinSplit for the statement, with both input openings
+read from that table. This crate regenerates the round, copy and statement gates in
+`Plan::forms`. The test `forms_are_the_lean_gates` compares that expansion, term for term,
+with the Lean gates through the digest in
+[P3S03Forms.keccak](../../lean/Dreggference/Evm/P3S03Forms.keccak).
+
+The [ExitP graph](../../lean/Dreggference/Evm/ExitP.json) is a pinned file with no Lean
+source yet. The build checks its digest and encodes it in Rust. The program key is asserted
+against the local S03 vault plan. No Python, external compiler driver, generated witness,
+local Plonky3 checkout, browser, or Anvil is needed by Cargo.
 
 ## What the profile buys
 

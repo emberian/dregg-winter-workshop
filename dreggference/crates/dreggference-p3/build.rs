@@ -31,7 +31,7 @@ fn main() {
         println!("cargo:rustc-check-cfg=cfg({flag})");
     }
     pinned(
-        "graphs/s03.bin",
+        "../../lean/Dreggference/Evm/P3S03Graph.bin",
         "07340c5a7d93b81857cbd52a6c348c692cebba58ca11f5e59eeca07c8a683e48",
     );
     let graph = pinned(
