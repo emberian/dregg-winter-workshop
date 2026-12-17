@@ -16,7 +16,7 @@ subscription from a 1,305-byte checkpoint, an independently trusted digest
 and one signed packet, given the registered verifier and policy. A new
 operator can propose the next answers. Publishing them once requires a
 shared ordering authority with rollback protection. Today the experiment
-uses local SQLite. A future [recursive history](../recursive-trees.md)
+uses local SQLite. A future recursive history
 could shorten the evidence a joining reader checks. The reader still needs
 an independent current head and the actual response bytes.
 

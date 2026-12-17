@@ -84,19 +84,8 @@ impl Query {
             .collect()
     }
 
-    pub fn link_width(&self) -> usize {
-        self.link_coordinates.len()
-    }
-
     pub fn len(&self) -> usize {
         self.slots.len()
-    }
-
-    pub fn link_point(&self, coords: &[E]) -> Result<Vec<E>, String> {
-        if coords.len() != self.len() {
-            return Err("wrong link coordinate count".into());
-        }
-        Ok(self.link_coordinates.iter().map(|&i| coords[i]).collect())
     }
 
     pub fn evaluate(
@@ -210,96 +199,5 @@ impl Query {
             return Err("inconsistent public query schedule".into());
         }
         Ok([correction, weight(&rho)])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::structured::LinkRangeRule;
-    use crate::transition::join::{prefix::matrix::Plan, wrap::opening::empty};
-    use dsig_binfield::{BinTranscript, poly::eq_table};
-
-    #[test]
-    fn singleton_and_mixed_matrices_preserve_order() {
-        let layout = Layout::new(&[("left", 10), ("right", 10)]).unwrap();
-        let second = Layout::new(&[("other", 10), ("further", 10)]).unwrap();
-        let mut a = empty();
-        a.link_ranges.push(LinkRangeRule {
-            src_seg: layout.id("left").unwrap(),
-            src_word_base: 0,
-            src_stride_log: 0,
-            dst_seg: layout.id("right").unwrap(),
-            dst_word_base: 2,
-            dst_stride_log: 1,
-            count: 3,
-            word_pairs: vec![(0, 0), (1, 1)],
-        });
-        let mut b = a.clone();
-        b.dynamic_positions.push(4);
-        assert_ne!(a.spec_digest(), b.spec_digest());
-        let mut c = b.clone();
-        c.link_ranges[0].dst_word_base = 3;
-        // Single row, two pairs, three lanes, padded word address bits.
-        let n = 1 + 1 + 2 + layout.bit_vars() - 6;
-        let order: Vec<_> = (0..n).collect();
-        let q = Query {
-            slots: order.clone(),
-            link_coordinates: order,
-        };
-        let mut cut = q.clone();
-        cut.link_coordinates.pop();
-        assert!(Plan::new([(&layout, &a, &cut)].into_iter()).is_err());
-        let mut tx = BinTranscript::new(b"matrix-order-test");
-        let points = tx.challenge_exts(3 * n);
-        let singleton = Plan::new([(&layout, &a, &q)].into_iter()).unwrap();
-        let advice = singleton.issue(b"s", b"p", &points[..n]).unwrap();
-        assert!(advice.is_empty());
-        let got = singleton.decide(b"s", b"p", &points[..n], &[]).unwrap();
-        assert_eq!(
-            got[0],
-            a.link_weight(
-                &layout,
-                &eq_table(&[]),
-                &points[2..4],
-                &points[1..2],
-                points[0],
-                &points[4..n]
-            )
-        );
-        assert!(singleton.decide(b"s", b"p", &points[..n], &[0]).is_err());
-        // Two different specs with identical static links share a
-        // group. The other matrix of the same width must stay separate.
-        let plan = Plan::new([(&layout, &a, &q), (&layout, &c, &q), (&second, &b, &q)].into_iter())
-            .unwrap();
-        let mut groups = plan.summary();
-        groups.sort_unstable();
-        assert_eq!(groups, vec![(n, 1), (n, 2)]);
-        let packet = plan.issue(b"s", b"p", &points).unwrap();
-        assert_eq!(packet.len(), plan.bytes());
-        let verified = plan.decide(b"s", b"p", &points, &packet).unwrap();
-        for ((layout, s), (point, value)) in [(&layout, &a), (&layout, &c), (&second, &b)]
-            .into_iter()
-            .zip(points.chunks_exact(n).zip(verified))
-        {
-            assert_eq!(
-                value,
-                s.link_weight(
-                    layout,
-                    &eq_table(&[]),
-                    &point[2..4],
-                    &point[1..2],
-                    point[0],
-                    &point[4..]
-                )
-            );
-        }
-        assert!(plan.decide(b"other", b"p", &points, &packet).is_err());
-        assert!(plan.decide(b"s", b"other", &points, &packet).is_err());
-        assert!(
-            plan.decide(b"s", b"p", &points[..3 * n - 1], &packet)
-                .is_err()
-        );
-        assert!(plan.decide(b"s", b"p", &points, &packet[1..]).is_err());
     }
 }

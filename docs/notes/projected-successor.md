@@ -21,7 +21,7 @@ present. The receiver already knew the program, profiles and graph.
 | New terminal opening | 228,112 |
 | **Full SFQ1 receipt** | **308,624** |
 
-The [SFC1 control](authenticated-opening.md) kept 84,264 bytes of graph
+The SFC1 control kept 84,264 bytes of graph
 and reductions plus the outer root. The projected circuit derives that
 root's binding, the aligned 25-word state, the 29-coordinate point and the
 value on internal wires. The old 181-word interface and both inner roots
@@ -154,7 +154,7 @@ scripts/check-folded-journal target/debug/examples/folded_journal --project --ne
 
 ## What prevents a fixed point
 
-[The next experiment](recursive-trees.md) now consumes SFQ1 itself
+The next experiment now consumes SFQ1 itself
 and combines two or three such receipts in a tree. Repeated wrapping
 still forwards all previous public query coordinates. The outstanding
 matrix work and the tree parent's own registration remain open.

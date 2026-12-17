@@ -1,19 +1,14 @@
-//! Prove the entire ThreeStage PCS opening. The prefix must supply
-//! the aligned state, commitment root and evaluation claim.
+//! Rows that authenticate the entire ThreeStage PCS opening inside a
+//! verifier circuit. The prefix supplies the aligned state, commitment
+//! root and evaluation claim.
 use super::super::prefix::FoldProfile;
 use super::{
-    branch, fold_arith, leaves,
-    opening::Key,
-    pathdata, selector,
-    successor::{self, Scope},
-    sumcheck,
-    transcript::Ports,
-    twiddle,
+    branch, fold_arith, leaves, pathdata, selector, sumcheck, transcript::Ports, twiddle,
 };
 use crate::structured::{LinkRangeRule, StructWordLin as L, StructWordRegion, StructWordTerm as T};
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::{BinDigest, BinExt as E, BinPcsParams, BinTarget};
-use dsig_slab::{Claim, Layout, SlabOpening, word_ops::ShiftOp};
+use dsig_binfield::{BinPcsParams, BinTarget};
+use dsig_slab::{Layout, SlabOpening, word_ops::ShiftOp};
 
 pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("route", 18),
@@ -80,73 +75,6 @@ impl PathLayout {
     fn fits(self, base: usize, calls: usize) -> bool {
         let per_draw = self.last[2] + 1 + self.heights.into_iter().sum::<usize>();
         calls <= base && self.draws * per_draw <= INSTANCES.saturating_sub(base)
-    }
-}
-
-pub struct AuthenticatedOpening {
-    key: Key,
-    params: BinPcsParams,
-}
-fn pins(
-    state: [u64; 25],
-    root: &BinDigest,
-    claim: &Claim,
-    bits: usize,
-) -> Result<Vec<u64>, String> {
-    if claim.0.len() != bits {
-        return Err("opening coordinate width".into());
-    }
-    let mut out = state.to_vec();
-    out.extend(
-        root.chunks_exact(8)
-            .map(|w| u64::from_le_bytes(w.try_into().unwrap())),
-    );
-    out.extend(sumcheck::pins(&claim.0, claim.1));
-    Ok(out)
-}
-impl AuthenticatedOpening {
-    pub fn register() -> Result<Self, String> {
-        let params = PROFILE.params(29)?;
-        Self::register_params(params)
-    }
-
-    /// Register the complete leaf/path argument for an explicit fixed
-    /// ThreeStage plan, including the 26-bit forest outer opening.
-    pub fn register_params(params: BinPcsParams) -> Result<Self, String> {
-        let key = successor::assemble(
-            PROFILE,
-            &params,
-            [0; 25],
-            &(vec![E::ZERO; params.bit_vars], E::ZERO),
-            &successor::dummy(&params),
-            Scope::Register,
-        )?
-        .key;
-        Ok(Self { key, params })
-    }
-    pub fn prove(
-        &self,
-        state: [u64; 25],
-        claim: &Claim,
-        op: &SlabOpening,
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, String> {
-        let a = successor::assemble(PROFILE, &self.params, state, claim, op, Scope::Authenticate)?;
-        if !self.key.same_registration(&a.key) {
-            return Err("SFA1 wiring drift".into());
-        }
-        let public = pins(state, &op.commitment.root, claim, self.params.bit_vars)?;
-        self.key.prove_values(&public, a.words, seed)
-    }
-    pub fn verify(
-        &self,
-        state: [u64; 25],
-        root: &BinDigest,
-        claim: &Claim,
-        packet: &[u8],
-    ) -> Result<(), String> {
-        self.key
-            .verify_values(&pins(state, root, claim, self.params.bit_vars)?, packet)
     }
 }
 
@@ -312,8 +240,6 @@ pub(super) fn wire(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_binfield::wire::Reader;
-    use dsig_slab::Bits;
     #[test]
     fn path_reservation_matches_both_registered_profiles() {
         for (compact, heights, last, room) in [
@@ -329,103 +255,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn forest_outer_26_bit_path_registration() {
-        let params = BinPcsParams::for_target(26, BinTarget::Classical128).unwrap();
-        let shape = PathLayout::for_params(&params).unwrap();
-        assert_eq!(shape.depths, [5, 3, 3]);
-        assert_eq!(shape.heights, [19, 16, 13]);
-        assert_eq!(shape.last, [1, 4, 7]);
-        assert_eq!(shape.draws, 88);
-        assert!(shape.fits(2304, 2304));
-        assert!(!shape.fits(3265, 3265));
-        AuthenticatedOpening::register_params(params).unwrap();
-    }
-
-    #[test]
-    #[ignore = "DWW_SFX_DIR native differential"]
-    fn actual_authenticated_opening() {
-        let path = std::path::PathBuf::from(std::env::var_os("DWW_SFX_DIR").unwrap());
-        let bytes = std::fs::read(path.join("three.sfx")).unwrap();
-        let mut r = Reader::new(&bytes);
-        r.tag(b"SFX1").unwrap();
-        let state = std::array::from_fn(|_| r.word().unwrap());
-        let claim = (r.exts(29).unwrap(), r.ext().unwrap());
-        let op = SlabOpening::from_bytes(r.rest()).unwrap();
-        let root = op.commitment.root;
-        let key = AuthenticatedOpening::register().unwrap();
-        let a = successor::assemble(
-            PROFILE,
-            &key.params,
-            state,
-            &claim,
-            &op,
-            Scope::Authenticate,
-        )
-        .unwrap();
-        assert!(key.key.same_registration(&a.key));
-        let spec = &a.key.spec;
-        let layout = &a.key.layout;
-        eprintln!(
-            "SFA1 vars={} pins={} ranges={} triples={}",
-            layout.bit_vars(),
-            spec.dynamic_positions.len(),
-            spec.link_ranges.len(),
-            spec.link_triples.len()
-        );
-        let values = pins(state, &root, &claim, 29).unwrap();
-        spec.check_witness(
-            &Bits {
-                layout,
-                words: &a.words,
-            },
-            &values,
-        )
-        .unwrap();
-        let start = std::time::Instant::now();
-        let packet = key.key.prove_values(&values, a.words, [63; 32]).unwrap();
-        let prove = start.elapsed();
-        key.verify(state, &root, &claim, &packet).unwrap();
-        eprintln!(
-            "SFA1 {} B issue {prove:?} verify {:?}",
-            packet.len(),
-            start.elapsed() - prove
-        );
-        let mut wrong = state;
-        wrong[24] ^= 1;
-        assert!(key.verify(wrong, &root, &claim, &packet).is_err());
-        let mut wrong = root;
-        wrong[0] ^= 1;
-        assert!(key.verify(state, &wrong, &claim, &packet).is_err());
-        assert!(
-            key.verify(state, &root, &(claim.0.clone(), claim.1 ^ E::ONE), &packet)
-                .is_err()
-        );
-        let mut bad = op.clone();
-        bad.pcs.openings.clear();
-        assert!(key.prove(state, &claim, &bad, [64; 32]).is_err());
-        // Mutate each stage separately, then reorder a correctly sized
-        // frontier, and modify a base leaf.
-        // No failed conversion counts as a verifier refusal.
-        for stage in 0..3 {
-            let mut bad = op.clone();
-            bad.pcs.openings[stage].siblings[0][0] ^= 1;
-            let proof = key
-                .prove(state, &claim, &bad, [65 + stage as u8; 32])
-                .unwrap();
-            let err = key.verify(state, &root, &claim, &proof).unwrap_err();
-            eprintln!("stage {stage} sibling, {} B refused {err}", proof.len());
-        }
-        let mut swapped = op.clone();
-        swapped.pcs.openings[1].siblings.swap(0, 1);
-        let mut leaf = op.clone();
-        leaf.pcs.openings[0].base_fibers[0].0 ^= 1;
-        for (case, bad) in [("swapped", swapped), ("base", leaf)] {
-            let proof = key.prove(state, &claim, &bad, [68; 32]).unwrap();
-            let err = key.verify(state, &root, &claim, &proof).unwrap_err();
-            eprintln!("{case} {} B refused {err}", proof.len());
-        }
-        // A different nonce changes all query shapes, so exercise the
-        // regenerated work check in the terminal proof's dedicated test.
-    }
 }

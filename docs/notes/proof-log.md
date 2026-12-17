@@ -8,7 +8,7 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
-[Registered link accumulation](matrix-accumulator.md) turns the real
+Registered link accumulation turns the real
 copy and XOR weights into carried MLE claims. Six evaluations across
 three siblings became two. All twelve layers had distinct matrices.
 [HOL compaction](hol-kernel-sharing.md) eliminated 33,301 memo rows
@@ -16,13 +16,13 @@ from seven articles. [Retention trees](proof-retention/README.md) now
 distinguish two histories that end at the same configuration. The
 [recorder](guest-privacy.md) has an exact conditional joint criterion.
 
-[Projected layers and payment trees](recursive-trees.md) exercised
+Projected layers and payment trees exercised
 12 nested receipts, a shared evidence edge and three independent
 children under one opening. Five Lean modules cover the induction,
 conditional privacy, affine fold, matrix accumulator and multi-view
 mixing. Receiver work and query bytes still grow.
 
-[SCY1](fixed-cycle.md) closed a fixed registration over one complete
+SCY1 closed a fixed registration over one complete
 projected payment statement. Fresh receivers accepted a base proof and
 13 successors under one 27-variable Step key. The public vector stayed
 at 3,230 words, and every complete receipt fits a 334,184-byte frame.
@@ -30,7 +30,7 @@ A false quotient survives local issuance but fails the terminal scalar
 test, including after another successor. `CycleSound.lean` proves the
 conditional finite induction and 32-bit no-wrap bound.
 
-[SCW1](fixed-cycle.md#changing-payment-state-under-the-same-step-key)
+SCW1
 executes four public payments per edge. The base constrains the original
 balances and history to the SFQ1 graph tip. A fixed Step key linked 13
 changing successors and 64 total calls. Fourteen cold receivers accepted
@@ -39,7 +39,7 @@ shape. The graph-specific raw ceiling is 334,624 bytes. Wrong anchors,
 detached history, zero mandatory payments and same-balance reordered
 operations were independently reproved and distinguished.
 
-[SFJ1](forest-wrap.md) proves real two- and three-leaf SFT2 arithmetic
+SFJ1 proves real two- and three-leaf SFT2 arithmetic
 inside a new Slab receipt. Fresh receivers accepted 607,296 and
 661,920-byte complete wraps, including the retained PCS. Reproved
 false source arithmetic failed the new outer final equation. Query
@@ -53,7 +53,7 @@ matrix responses at 207 proof-bound coordinates. SCY1 now folds those
 responses through one recurring Step key for this fixed graph, within
 a nonwrapping 32-bit count.
 
-The [ThreeStage opening](authenticated-opening.md) remains the
+The ThreeStage opening remains the
 control with a native prefix.
 
 [Resumed journal and successor](folded-successor.md) connects SFR2 to
@@ -110,8 +110,8 @@ recorder transport, roots and later PCS remain to be proved.
 
 | Priority | Work | Decisive experiment |
 |---|---|---|
-| 1 | Stabilize recursive registration and fold outstanding queries | Isolate the header, embedded key digest and growing pins. Compile twice under different authorized instances and show the same fixed matrix is reused, with substituted digests refused. Compare a [public-polynomial fold](incremental-fold-research.md) to the [link accumulator](matrix-accumulator.md). Measure through depth 13 with unchanged public width and bounded decision work. |
-| 1 | Make tree parents reusable | Consume two [forest receipts](recursive-trees.md) under an ordered parent. Repeat with three real branches, a shared dependency, a detached history and no earlier files. Preserve checkpoint and Lair policy. |
+| 1 | Stabilize recursive registration and fold outstanding queries | Isolate the header, embedded key digest and growing pins. Compile twice under different authorized instances and show the same fixed matrix is reused, with substituted digests refused. Compare a [public-polynomial fold](incremental-fold-research.md) to the link accumulator. Measure through depth 13 with unchanged public width and bounded decision work. |
+| 1 | Make tree parents reusable | Consume two forest receipts under an ordered parent. Repeat with three real branches, a shared dependency, a detached history and no earlier files. Preserve checkpoint and Lair policy. |
 | 1 | Put full mathematical work through SemVM | Combine [calls](ivc-calls.md) and [allocation](ivc-arena.md) in one ordered trace. Verify HOL substitution on a compacted real export and Lean conversion under the same requested theorem. Require altered argument, pointer, fuel and return failures. |
 | 2 | Let the computation choose the certificate | Give the [linker](judgment-plans.md) direct, shared, sealed-import, rewrite and unification candidates. Price complete prover and reader work after padding. Preserve the exact theorem, imports and assumptions. |
 | 2 | Close implementation and hiding obligations | Relate the actual Rust recorder and mask maps to [the Lean criteria](guest-privacy.md). Account for all correlated opening, batch, root, challenge and retry observations. Give explicit composition and Fiat–Shamir bounds. |

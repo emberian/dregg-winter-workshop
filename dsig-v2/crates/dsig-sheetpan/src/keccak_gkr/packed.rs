@@ -147,20 +147,6 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
-    pub(crate) fn forest(
-        seg: SegId,
-        bits: usize,
-        header: &'static [u8],
-    ) -> Result<Self, &'static str> {
-        if bits > MAX_POINT - FOLDED_POINT {
-            return Err("forest Keccak exceeds Slab width");
-        }
-        Ok(Self {
-            seg,
-            point: FOLDED_POINT + bits,
-            header,
-        })
-    }
     fn rounds(self) -> usize {
         self.point - INPUT
     }

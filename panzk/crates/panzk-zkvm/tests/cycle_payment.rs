@@ -146,6 +146,25 @@ fn payment_cycle_admitted_to_journal() {
         .unwrap();
     let anchored = started.elapsed();
 
+    // The journal can admit the projected pair directly, without a cycle.
+    let suffix = journal
+        .verify_folded_extension(&requests[LANES..], LANES, &projected)
+        .unwrap();
+    assert_eq!(suffix.head().count(), 12);
+    assert_eq!((suffix.state(), suffix.head().digest()), (end.root, end.history));
+    assert!(
+        journal
+            .verify_folded_extension(&requests[LANES..], LANES, &folded)
+            .is_err()
+    );
+    let mut other_requests = requests[LANES..].to_vec();
+    other_requests[5].1[0] ^= 1;
+    assert!(
+        journal
+            .verify_folded_extension(&other_requests, LANES, &projected)
+            .is_err()
+    );
+
     // The cycle: payment program, first state fixed to the tip's balances.
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let cycle = graph

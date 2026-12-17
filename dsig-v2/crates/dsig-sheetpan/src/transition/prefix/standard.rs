@@ -691,10 +691,6 @@ impl ProjectedVerifier<'_, '_> {
     }
 }
 
-#[path = "ladder.rs"]
-mod ladder;
-pub use ladder::LayeredVerifier;
-
 #[path = "cycle.rs"]
 pub(super) mod cycle;
 pub use cycle::{Accepted, Count, Cycle};

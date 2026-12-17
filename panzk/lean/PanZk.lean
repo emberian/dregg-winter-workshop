@@ -106,7 +106,6 @@ import PanZk.Zkvm.BinExtRecursion
 import PanZk.Zkvm.FoldedWeight
 import PanZk.Zkvm.LinkMatrix
 import PanZk.Zkvm.RecorderCoupling
-import PanZk.Zkvm.ForestInner
 import PanZk.Zkvm.FoldedPrivacy
 import PanZk.Zkvm.MatrixFold
 import PanZk.Zkvm.LineFold
