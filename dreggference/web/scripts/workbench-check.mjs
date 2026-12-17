@@ -99,7 +99,7 @@ try {
     await page.getByRole("button", { name: "Audit report" }).click();
     assert.match(await text(".pr-check [data-result]"), /6,436,640/);
     await page.click(".pr-check [data-record]");
-    assert.match(await text(".pr-check [data-result]"), /Totals match/);
+    assert.match(await text(".pr-check [data-result]"), /totals match/);
     await run("endwithhold");
     const pay = page.locator(".pr-check button");
     assert.match(await result(), /Worker 6/);

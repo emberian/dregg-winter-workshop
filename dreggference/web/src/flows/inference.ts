@@ -36,7 +36,7 @@ export const inference: Flow = {
   platform: "Bonsai 2B, local fixture",
   method: "PayWord",
   chapter: [21, "ch-purchase"],
-  links: [["Buy inference", "buy"], ["Projection", "lab/roles/projection"], ["Auction proceeds", "protocol/market/fill"]],
+  links: [["Where the reserve came from: a sealed auction", "protocol/market/fill"]],
   environment: "Recorded 15 Dec 2026 on a local ledger fixture: Bonsai 2B on a Vulkan worker, with Everyday80 parameters.",
   actors: ["Buyer", "Worker", "Supervisor", "Ledger"],
   runs: [
