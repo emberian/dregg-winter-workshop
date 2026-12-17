@@ -2,9 +2,10 @@
 # `Dsig.Spine.IntMulSound` — public-coin reductions between claims, counted round by round
 
 The framework the soundness of `dsig_slab::intmul::IntMulCo` is stated in, and its primitives.
-The multiplier's steps are `Dsig.Spine.IntMulSound.Steps` (root, columns and Frobenius step, tree
-leaves, base forest batching, mask) and `Dsig.Spine.IntMulSound.Bits` (the bit batching and the
-gather); `Dsig.Spine.IntMulSound.Instance` builds their tables from the rows of a shape and
+The multiplier's steps are `Dsig.Spine.IntMulSound.Tree` (the batched tree GKR),
+`Dsig.Spine.IntMulSound.Steps` (root, columns and Frobenius step, tree leaves) and
+`Dsig.Spine.IntMulSound.Bits` (the bit batching with the mask claims, and the two gathers);
+`Dsig.Spine.IntMulSound.Instance` builds their tables from the row groups of a plan and
 `Dsig.Spine.IntMulSound.Compose` chains them into one counted reduction.
 
 Claims are Lean values over a `LawfulIntegralDomain`, the challenges are arguments, and the
@@ -31,14 +32,13 @@ second claim alongside, `Red.step_sound` is a check on a message with no challen
 * `scRed_sound`: the sum-check of a sum of products of tables
   (`Dsig.Piop.Twist.sumcheck_flip_bound` with the round polynomials of
   `Dsig.Piop.Twist.TwistMultilinear`).
-* `lineRed_sound`: two values claimed for an affine function at `0` and `1` become one value
-  at a challenge (one flip).
+* `affine_agree_le`: two affine functions that differ at `0` or `1` agree at most once (the
+  line step of a tree layer, `Dsig.Spine.IntMulSound.Tree.vlineRed_sound`).
 * `powRed_sound`: values claimed zero, batched by the powers of one challenge (degree flips).
-* `levelRed_sound`, `treeRed_sound`, `tree_count`: one layer of a product tree is a cubic
-  sum-check over the layer's `d` variables, the two children with the check
-  `c' = eq(pt, ρ) child₀ child₁`, and the line; a whole tree of depth `k` costs
-  `Dsig.Spine.IntMulExponent.treeNumerator d k`. `lay_prod`: a node of the root layer is the
-  product of its `2^k` leaves.
+* `lay`, `treeIn`, `levelTerms`: the layers of a product tree, the claim on a layer and the
+  summand of one layer's sum-check (`cubeSum_levelTerms`, `evalMle_levelTerms`); `lay_prod`: a
+  node of the root layer is the product of its `2^k` leaves. The batched tree GKR built on them
+  is `Dsig.Spine.IntMulSound.Tree`.
 -/
 import Dsig.Spine.IntMulExponent
 import Dsig.Piop.TwistClosedForms
@@ -497,41 +497,6 @@ theorem affine_agree_le (S : List R) (hS : S.Nodup) (a b c d : R) (h : ¬ (a = c
   apply decide_eq_true
   rw [← sub_affine, ht', LawfulCommRing.sub_self]
 
-/-- The line step: values `u₀`, `u₁` claimed for `f x 0` and `f x 1`, with `f x` affine,
-become the value `u₀ + t (u₁ - u₀)` claimed for `f x t` at a challenge `t`. -/
-def lineRed {X : Type} (ok : X → Bool) (f : X → R → R) : Red R (X × R × R) (X × R × R) where
-  N := 1
-  deg := fun _ => 1
-  run _ xu rs := some (xu.1, rs.headD zero, add xu.2.1 (mul (rs.headD zero) (sub xu.2.2 xu.2.1)))
-  live _ xu pref := match pref with
-    | [] => ok xu.1 && decide (xu.2.1 = f xu.1 zero) && decide (xu.2.2 = f xu.1 one)
-    | t :: _ => ok xu.1 && decide (add xu.2.1 (mul t (sub xu.2.2 xu.2.1)) = f xu.1 t)
-
-theorem lineRed_sound {X : Type} (ok : X → Bool) (f : X → R → R)
-    (haff : ∀ x t, f x t = add (f x zero) (mul t (sub (f x one) (f x zero)))) :
-    (lineRed ok f).Sound
-      (fun xu => ok xu.1 && decide (xu.2.1 = f xu.1 zero) && decide (xu.2.2 = f xu.1 one))
-      (fun o => ok o.1 && decide (o.2.2 = f o.1 o.2.1)) where
-  start _ _ hl := hl
-  finish P xu rs hlen hacc := by
-    simp only [lineRed] at hlen
-    match rs, hlen with
-    | [t], _ => simpa only [Red.accepts, lineRed, List.headD] using hacc
-  flip S hS P xu pref hlen hdead := by
-    simp only [lineRed] at hlen
-    match pref, hlen with
-    | [], _ =>
-      simp only [lineRed, List.nil_append] at hdead ⊢
-      cases hok : ok xu.1 with
-      | false => simp only [Bool.false_and]; exact filter_false_length S _
-      | true =>
-        simp only [hok, Bool.true_and] at hdead ⊢
-        refine Nat.le_trans (length_filter_mono S _ _ fun t _ ht => ?_)
-          (affine_agree_le S hS xu.2.1 xu.2.2 (f xu.1 zero) (f xu.1 one) fun ⟨h0, h1⟩ => by
-            rw [h0, h1] at hdead; simp at hdead)
-        rw [← haff]
-        exact ht
-
 /-! ### Product trees -/
 
 /-- The layers of a product tree: `lay L d k` is the root layer, on `d` variables, of the tree
@@ -550,22 +515,6 @@ def treeIn (L : Nat → R) (d k : Nat) (pc : List R × R) : Bool :=
 def levelTerms (L : Nat → R) (d k : Nat) (pt : List R) : List (Term R) :=
   [(one, [Factor.full (eqTab pt), Factor.full (lay L (d + 1) k),
     Factor.full (fun y => lay L (d + 1) k (y + 2 ^ d))])]
-
-/-- The layer check on the two children `msg = [child₀, child₁]`: `c' = eq(pt, ρ) child₀ child₁`. -/
-def levelCheck (d : Nat) (o : List R × List R × R) (msg : List R) : Option (List R × R × R) :=
-  if o.1.length = d ∧ o.2.1.length = d ∧
-      o.2.2 = mul (eqPoints o.1 o.2.1) (mul (msg.getD 0 zero) (msg.getD 1 zero))
-  then some (o.2.1, msg.getD 0 zero, msg.getD 1 zero)
-  else none
-
-/-- One layer: the sum-check over `d` variables (round messages of step `tagR`), the children
-(step `tagC`), the line. -/
-def levelRed (tagR tagC : Nat) (L : Nat → R) (d k : Nat) : Red R (List R × R) (List R × R) :=
-  (((scRed tagR d (fun _ => 3) (levelTerms L d k) (fun pt => decide (pt.length = d))).comp
-    (Red.step tagC (levelCheck d) (scOut d (levelTerms L d k) (fun pt => decide (pt.length = d))))).comp
-    (lineRed (fun rs => decide (rs.length = d)) (fun rs t => mle (lay L (d + 1) k) (rs ++ [t])))).comp
-    (Red.step 0 (fun o (_ : List R) => some (o.1 ++ [o.2.1], o.2.2))
-      (fun o => decide (o.1.length = d) && decide (o.2.2 = mle (lay L (d + 1) k) (o.1 ++ [o.2.1]))))
 
 omit [DecidableEq R] in
 /-- Binding the low variables of a table at the index `j` of what remains is binding them in
@@ -636,113 +585,6 @@ theorem levelTerms_deg (L : Nat → R) (d k : Nat) (pt : List R) :
   subst ht
   simp [termDeg, Factor.full]
 
-/-- **One layer of a product tree.** A false claim on the root layer of a tree of depth `k + 1`
-leaves, after the layer's sum-check, children and line, a false claim on the root layer of the
-subtree of depth `k`, except on at most `3 d + 1` of the `d + 1` challenges' values, round by
-round. -/
-theorem levelRed_sound (tagR tagC : Nat) (L : Nat → R) (d k : Nat) :
-    (levelRed tagR tagC L d k).Sound (treeIn L d (k + 1)) (treeIn L (d + 1) k) := by
-  have hin : scIn d (levelTerms L d k) (fun pt => decide (pt.length = d)) = treeIn L d (k + 1) := by
-    funext pc
-    simp only [scIn, treeIn]
-    cases h : decide (pc.1.length = d) with
-    | false => rfl
-    | true => rw [cubeSum_levelTerms L d k pc.1 (of_decide_eq_true h)]
-  have h1 := scRed_sound tagR d (fun _ => 3) (levelTerms L d k) (fun pt => decide (pt.length = d))
-    (levelTerms_valid L d k) (levelTerms_deg L d k)
-  rw [hin] at h1
-  have h2 := Red.step_sound tagC (levelCheck d) (scOut d (levelTerms L d k) (fun pt => decide (pt.length = d)))
-    (fun xu => (fun rs : List R => decide (rs.length = d)) xu.1
-      && decide (xu.2.1 = (fun rs t => mle (lay L (d + 1) k) (rs ++ [t])) xu.1 zero)
-      && decide (xu.2.2 = (fun rs t => mle (lay L (d + 1) k) (rs ++ [t])) xu.1 one))
-    (fun o msg b hb hout => by
-      simp only [levelCheck] at hb
-      split at hb
-      · next hc =>
-        cases hb
-        simp only [Bool.and_eq_true, decide_eq_true_eq] at hout
-        simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
-        refine ⟨⟨hc.1, hc.2.1⟩, ?_⟩
-        rw [evalMle_levelTerms L d k _ _ hc.2.1, mle_eqTab _ _ (by rw [hc.1, hc.2.1]),
-          ← hout.1.2, ← hout.2]
-        exact hc.2.2
-      · cases hb)
-  have h3 := lineRed_sound (fun rs : List R => decide (rs.length = d))
-    (fun rs t => mle (lay L (d + 1) k) (rs ++ [t]))
-    (fun rs t => by rw [mle_snoc, mle_snoc_zero, mle_snoc_one])
-  have h4 := Red.step_sound_of_iff (R := R) 0 (fun o : List R × R × R => (o.1 ++ [o.2.1], o.2.2))
-    (fun o => decide (o.1.length = d) && decide (o.2.2 = mle (lay L (d + 1) k) (o.1 ++ [o.2.1])))
-    (treeIn L (d + 1) k) (fun o => by simp [treeIn])
-  exact Red.comp_sound (Red.comp_sound (Red.comp_sound h1 h2) h3) h4
-
-/-- A product tree of depth `k` from a claim on its root layer (`d` variables) to a claim on its
-leaves (`d + k` variables). -/
-def treeRed (tagR tagC : Nat) (L : Nat → R) : Nat → Nat → Red R (List R × R) (List R × R)
-  | d, 0 => Red.step 0 (fun a (_ : List R) => some a) (treeIn L d 0)
-  | d, k + 1 => (levelRed tagR tagC L d k).comp (treeRed tagR tagC L (d + 1) k)
-
-/-- **A whole product tree.** A false claim on the root layer leaves a false claim on the
-leaves, round by round. -/
-theorem treeRed_sound (tagR tagC : Nat) (L : Nat → R) :
-    ∀ k d, (treeRed tagR tagC L d k).Sound (treeIn L d k) (treeIn L (d + k) 0)
-  | 0, d => Red.step_sound_of_iff 0 (fun a => a) (treeIn L d 0) (treeIn L (d + 0) 0) fun _ => rfl
-  | k + 1, d => by
-    have h := Red.comp_sound (levelRed_sound tagR tagC L d k) (treeRed_sound tagR tagC L k (d + 1))
-    rw [show d + 1 + k = d + (k + 1) by omega] at h
-    exact h
-
-/-- The flip budget of a tree of depth `k` over `d` root variables: layer `l` has `d + l`
-cubic rounds and one line challenge. -/
-def treeNum (d : Nat) : Nat → Nat
-  | 0 => 0
-  | k + 1 => 3 * d + 1 + treeNum (d + 1) k
-
-theorem levelRed_degSum (tagR tagC : Nat) (L : Nat → R) (d k : Nat) :
-    degSum (levelRed tagR tagC L d k).deg 0 (levelRed tagR tagC L d k).N = 3 * d + 1 := by
-  simp only [levelRed, Red.comp_degSum]
-  show degSum (fun _ => 3) 0 d + degSum _ 0 0 + degSum _ 0 1 + degSum _ 0 0 = _
-  rw [degSum_const _ 3 d 0 (fun _ _ => rfl)]
-  simp only [degSum, Nat.add_zero, Nat.mul_comm]
-  rfl
-
-theorem treeRed_degSum (tagR tagC : Nat) (L : Nat → R) :
-    ∀ k d, degSum (treeRed tagR tagC L d k).deg 0 (treeRed tagR tagC L d k).N = treeNum d k
-  | 0, d => rfl
-  | k + 1, d => by
-    simp only [treeRed]
-    rw [Red.comp_degSum, levelRed_degSum, treeRed_degSum tagR tagC L k (d + 1)]
-    rfl
-
-theorem treeNum_eq (d k : Nat) : treeNum d k = Dsig.Spine.IntMulExponent.treeNumerator d k := by
-  induction k generalizing d with
-  | zero => rfl
-  | succ k ih =>
-    have shift : ∀ k d, Dsig.Spine.IntMulExponent.treeNumerator (d + 1) k + (3 * d + 1)
-        = Dsig.Spine.IntMulExponent.treeNumerator d k + (3 * (d + k) + 1) := by
-      intro k
-      induction k with
-      | zero => intro d; simp [Dsig.Spine.IntMulExponent.treeNumerator]
-      | succ k ih2 =>
-        intro d
-        simp only [Dsig.Spine.IntMulExponent.treeNumerator]
-        have := ih2 d
-        omega
-    rw [treeNum, ih (d + 1), Dsig.Spine.IntMulExponent.treeNumerator]
-    have := shift k d
-    omega
-
-/-- **Product-tree soundness by counting.** For a false claim on the root layer of a tree of
-depth `k` over `d` root variables and any prover strategy, the challenge tuples on which every
-layer check passes and the final leaf claim is true are at most a
-`treeNumerator d k / |S|` fraction of all tuples. -/
-theorem tree_count (S : List R) (hS : S.Nodup) (tagR tagC : Nat) (L : Nat → R) (k d : Nat)
-    (P : Strat R) (pc : List R × R) (hfalse : treeIn L d k pc = false) :
-    ((tuples S (treeRed tagR tagC L d k).N).filter
-        ((treeRed tagR tagC L d k).accepts (treeIn L (d + k) 0) P pc)).length * S.length
-      ≤ Dsig.Spine.IntMulExponent.treeNumerator d k * S.length ^ (treeRed tagR tagC L d k).N := by
-  have h := Red.count (treeRed_sound tagR tagC L k d) S hS P pc hfalse
-  rwa [treeRed_degSum, treeNum_eq] at h
-
 
 omit [DecidableEq R] in
 theorem prodTo_double (f : Nat → R) : ∀ n,
@@ -810,6 +652,13 @@ theorem sumTo_mul_right' (c : R) (f : Nat → R) : ∀ n,
   | n + 1 => by
     show mul (add (sumTo f n) (f n)) c = add (sumTo _ n) (mul (f n) c)
     rw [right_distrib, sumTo_mul_right' c f n]
+
+theorem sumTo_mul_left' (c : R) (f : Nat → R) : ∀ n,
+    sumTo (fun i => mul c (f i)) n = mul c (sumTo f n)
+  | 0 => (LawfulCommRing.mul_zero c).symm
+  | n + 1 => by
+    show add (sumTo _ n) (mul c (f n)) = mul c (add (sumTo f n) (f n))
+    rw [sumTo_mul_left' c f n, left_distrib]
 
 theorem sumTo_zero' (n : Nat) : sumTo (fun _ => (zero : R)) n = zero :=
   sumTo_eq_zero _ fun _ _ => rfl
@@ -954,6 +803,13 @@ theorem powRed_sound {X : Type} (M : Nat) (cs : X → List R) (ok : X → Bool)
           omega
         exact schwartzZippel_roots_le_deg (M - 1) ⟨cs x⟩ S hS
           (by show (cs x).length ≤ M - 1 + 1; have := hM x; omega) hnz
+
+omit [DecidableEq R] in
+theorem cubeSum_append' (a b : List (Term R)) (m : Nat) :
+    cubeSum (a ++ b) m = add (cubeSum a m) (cubeSum b m) := by
+  unfold cubeSum
+  rw [← sumTo_add]
+  exact sumTo_congr _ fun x _ => evalTerms_append a b x
 
 omit [DecidableEq R] in
 theorem cubeSum_single (A B : Nat → R) (m : Nat) :

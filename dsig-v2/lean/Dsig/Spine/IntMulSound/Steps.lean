@@ -1,36 +1,31 @@
 /-
-# `Dsig.Spine.IntMulSound.Steps` — the multiplier's steps up to the bit batching, and the mask
+# `Dsig.Spine.IntMulSound.Steps` — the root, the columns and the Frobenius step
 
-The receiver's steps of `dsig_slab::intmul::IntMulCo` as reductions of
-`Dsig.Spine.IntMulSound` (step numbers as in the protocol: root 1, variable-base tree 2, columns
-3, Frobenius step 4, base forest 5, linear tree 6, bit batching 7, gather 8, mask 9). The trees
-are `Dsig.Spine.IntMulSound.treeRed`; steps 7 and 8 are `Dsig.Spine.IntMulSound.Bits`.
+The receiver's steps of `dsig_slab::intmul::IntMulCo` (protocol v3) between the batched tree
+GKRs of `Dsig.Spine.IntMulSound.Tree`, as reductions of `Dsig.Spine.IntMulSound`. A proof's rows
+come in `G` row groups over the same `2^n` rows; group `g` has a variable-base tree (batch tree
+`2 g` of the first GKR) and a linear tree (batch tree `2 g + 1`).
 
-* `rootRed_sound` (step 1): the two root tables, unequal on some row, leave a false tree claim
-  at `(r0, y0)` except on `n` values.
-* `colRed_sound` (steps 3 and 4, `Cols` a family of leaf columns `sel(b_c, base_c)` whose
-  bases square `j_c` times to their product term's base): from the variable-base tree's leaf
-  claim to the mask claims `A` (the leaf identity
-  `Σ eq(ρ, c) q_c = s_v + 1 + Σ eq(ρ, c) (ŝ_c + 1)`) and `C` (`Q = Σ eq(γ, c) q_c^(2^j_c)`), the
-  sent product bases `Âbar_k = Abar_k~(r2)` and the sent `B_k = Σ_{c ∈ k} W_c(r2) b_c~(r2)`
-  (`bSum`), through the batching `γ` of the Frobenius images of the columns (`kb`) and the cubic
-  sum-check of `Σ_x Σ_c W_c(x) (1 + b_c(x) (Abar(x) + 1))` (`3 n`), whose final check is
-  `frobCheck`: `Σ_c W_c(r2) + Σ_k (Âbar_k + 1) B_k`.
-* `selLeaf_mle`: the leaves `sel(bit, G)` of the base forest and of the linear tree, with public
-  constants `G`, have the extension `1 + Σ_col eq(ρ, col) (G_col + 1) bit_col~(r)`; the
-  receiver does not check the leaves: `L = s + 1` goes to the bit batching as a claim.
-* `forestBatch_sound` (step 5's batching): sent product bases `Âbar_k`, one of them false,
-  leave a false claim on the forest's root layer at `(r2, μ)` except on `κ` values; the forest
-  itself is `treeRed` over `n + κ` root variables.
-* `maskRed_sound` (step 9, `Mask` the committed mask segment, slot `c` the field element of its
-  `2^9` bits): the leaf identity and the twisted mask value, as linear forms in the mask's bits
-  against public weights (`maskA_linear`, `maskC_linear`), batched by `η_m` (one value) and
-  reduced by the quadratic sum-check over `kb + 9` variables to the mask segment's extension.
+* `rootRed_sound` (step 1): if the two root tables of some group differ on some row, the claims
+  `y0_g` at the one row point `r0` are false except on `n` values.
+* `colRed_sound` (steps 3 and 4, `Cols` the variable-base leaf columns of every group, column
+  `c` of group `g(c)` a leaf column `sel(b_c, base_c)` whose base squares `j_c` times to its
+  product term's base): from the variable-base trees' leaf claims, each at its own point
+  `(r1_g, ρ_g)`, to the mask claims `A_g` (the leaf identity
+  `Σ_i eq(ρ_g, i) q_(c0_g + i) = s_g + 1 + Σ_i eq(ρ_g, i) (ŝ_(c0_g + i) + 1)`) and `C`
+  (`Q = Σ_c eq(γ, c) q_c^(2^j_c)`), the sent product bases `Âbar_k = Abar_k~(r2)` and the sent
+  `B_k = Σ_{c ∈ k} W_c(r2) b_c~(r2)` (`bSum`), through the batching `γ` of the Frobenius images
+  of all columns (`kb` flips) and one cubic sum-check over the rows of
+  `Σ_x Σ_c W_c(x) (1 + b_c(x) (Abar(x) + 1))`, `W_c(x) = eq(γ, c) eq(r1_(g(c)), x)^(2^j_c)`
+  (`3 n` flips), whose final check is `frobCheck`.
+* `selLeaf_mle`: the leaves `sel(bit, G)` of the base and linear trees, with public constants
+  `G`, have the extension `1 + Σ_col eq(ρ, col) (G_col + 1) bit_col~(r)`; the receiver does not
+  check the leaves: `L = s + 1` goes to the bit batching as a claim.
 
 The link from these definitions to `verify_in` in `crates/dsig-slab/src/intmul.rs` is by
 reading only.
 -/
-import Dsig.Spine.IntMulSound
+import Dsig.Spine.IntMulSound.Tree
 
 namespace Dsig.Spine.IntMulSound
 
@@ -39,39 +34,165 @@ set_option autoImplicit false
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
 open Dsig.BinField (sqIter npow)
 
+/-! ## Blocks of indices -/
+
+/-- `Σ_{k < K} len k`: where block `K` starts. -/
+def blockOff (len : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => blockOff len k + len k
+
+theorem blockOff_mono (len : Nat → Nat) {a b : Nat} (h : a ≤ b) : blockOff len a ≤ blockOff len b := by
+  induction b with
+  | zero => rw [Nat.le_zero.1 h]; exact Nat.le_refl _
+  | succ b ih =>
+    rcases Nat.lt_or_eq_of_le h with h' | h'
+    · have := ih (by omega)
+      show _ ≤ blockOff len b + len b
+      omega
+    · rw [h']; exact Nat.le_refl _
+
+/-- An index of block `k < K` lies below the end of the first `K` blocks. -/
+theorem blockOff_lt (len : Nat → Nat) {K k i : Nat} (hk : k < K) (hi : i < len k) :
+    blockOff len k + i < blockOff len K := by
+  have h1 : blockOff len (k + 1) ≤ blockOff len K := blockOff_mono len hk
+  have h1' : blockOff len k + len k ≤ blockOff len K := h1
+  omega
+
+/-- The block of index `c` among the first `K` blocks and its place in the block. -/
+def blockOf (len : Nat → Nat) : Nat → Nat → Nat × Nat
+  | 0, c => (0, c)
+  | K + 1, c => if c < blockOff len K then blockOf len K c else (K, c - blockOff len K)
+
+theorem blockOf_off (len : Nat → Nat) : ∀ K k i, k < K → i < len k →
+    blockOf len K (blockOff len k + i) = (k, i)
+  | 0, _, _, h, _ => absurd h (Nat.not_lt_zero _)
+  | K + 1, k, i, hk, hi => by
+    show (if blockOff len k + i < blockOff len K then blockOf len K (blockOff len k + i)
+      else (K, blockOff len k + i - blockOff len K)) = (k, i)
+    rcases Nat.lt_or_eq_of_le (Nat.le_of_lt_succ hk) with hk' | hk'
+    · have h1 : blockOff len (k + 1) ≤ blockOff len K := blockOff_mono len hk'
+      have h1' : blockOff len k + len k ≤ blockOff len K := h1
+      rw [ite_eq_left (by omega)]
+      exact blockOf_off len K k i hk' hi
+    · subst hk'
+      rw [ite_eq_right (by omega), Nat.add_sub_cancel_left]
+
+theorem blockOf_lt (len : Nat → Nat) : ∀ K c, c < blockOff len K →
+    (blockOf len K c).1 < K ∧ (blockOf len K c).2 < len (blockOf len K c).1
+  | 0, _, h => absurd h (Nat.not_lt_zero _)
+  | K + 1, c, h => by
+    have h' : c < blockOff len K + len K := h
+    unfold blockOf
+    split
+    · next hc =>
+      obtain ⟨a, b⟩ := blockOf_lt len K c hc
+      exact ⟨by omega, b⟩
+    · next hc => exact ⟨Nat.lt_succ_self K, by show c - blockOff len K < len K; omega⟩
+
+/-- Every index below the end of the blocks is `blockOff` of its block plus its place. -/
+theorem blockOf_eq (len : Nat → Nat) : ∀ K c, c < blockOff len K →
+    blockOff len (blockOf len K c).1 + (blockOf len K c).2 = c
+  | 0, _, h => absurd h (Nat.not_lt_zero _)
+  | K + 1, c, h => by
+    unfold blockOf
+    split
+    · next hc => exact blockOf_eq len K c hc
+    · next hc => show blockOff len K + (c - blockOff len K) = c; omega
+
+theorem sumTo_blocks {R : Type} [LawfulCommRing R] (f : Nat → R) (len : Nat → Nat) : ∀ K,
+    sumTo f (blockOff len K) = sumTo (fun k => sumTo (fun i => f (blockOff len k + i)) (len k)) K
+  | 0 => rfl
+  | K + 1 => by
+    show sumTo f (blockOff len K + len K) = add _ _
+    rw [sumTo_add_len, sumTo_blocks f len K]
+
+/-- A sum over the indices of block `k` only, read over all the blocks. -/
+theorem sumTo_block_of {R : Type} [LawfulCommRing R] (len : Nat → Nat) (K k : Nat) (hk : k < K)
+    (f : Nat → R) :
+    sumTo (fun c => if (blockOf len K c).1 = k then f c else zero) (blockOff len K)
+      = sumTo (fun i => f (blockOff len k + i)) (len k) := by
+  rw [sumTo_blocks]
+  have e : ∀ k', k' < K → sumTo (fun i => if (blockOf len K (blockOff len k' + i)).1 = k then
+      f (blockOff len k' + i) else zero) (len k')
+      = if k' = k then sumTo (fun i => f (blockOff len k' + i)) (len k') else zero := by
+    intro k' hk'
+    by_cases he : k' = k
+    · rw [ite_eq_left he]
+      exact sumTo_congr _ fun i hi => by rw [blockOf_off len K k' i hk' hi, ite_eq_left he]
+    · rw [ite_eq_right he]
+      exact sumTo_eq_zero _ fun i hi => by rw [blockOf_off len K k' i hk' hi, ite_eq_right he]
+  rw [sumTo_congr _ e]
+  clear e
+  induction K with
+  | zero => exact absurd hk (Nat.not_lt_zero _)
+  | succ K ih =>
+    show add (sumTo _ K) (if K = k then _ else zero) = _
+    by_cases hK : K = k
+    · subst hK
+      rw [ite_eq_left rfl, sumTo_eq_zero _ fun i hi => ite_eq_right (by omega), zero_add]
+    · rw [ite_eq_right hK, add_zero, ih (by omega)]
+
 /-! ## 1. The root comparison (step 1) -/
 
 section Root
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- The root: the variable-base roots `lay LV n kb` and the linear roots `lay LC n kc`, claimed
-equal on every row, become at the row point `r0` and the sent `y0` (step `0`) the two tree
-claims `y0 = V~(r0)` and `y0 = C~(r0)`. -/
-def rootRed (n kb kc : Nat) (LV LC : Nat → R) : Red R Unit ((List R × R) × (List R × R)) :=
-  (zeroRed n (fun _ x => sub (lay LV n kb x) (lay LC n kc x)) (fun _ => true)).comp
-    (Red.step 0 (fun o msg => some ((o.2, msg.getD 0 zero), (o.2, msg.getD 0 zero)))
-      (fun o => true && decide (o.2.length = n)
-        && decide (mle (fun x => sub (lay LV n kb x) (lay LC n kc x)) o.2 = zero)))
+/-- The root layer of tree `t` of a batch. -/
+def Trees.root (F : Trees R) (t : Nat) : Nat → R := lay (F.L t) F.n (F.d t)
 
-/-- **The root comparison.** If the two root tables differ on some row, the root leaves a false
-tree claim except on at most `n` of the `n` coordinates' values, one per coordinate. -/
-theorem rootRed_sound (n kb kc : Nat) (LV LC : Nat → R) :
-    (rootRed n kb kc LV LC).Sound
-      (fun _ => true && allZero (fun x => sub (lay LV n kb x) (lay LC n kc x)) n)
-      (fun cl => treeIn LV n kb cl.1 && treeIn LC n kc cl.2) :=
-  Red.comp_sound (zeroRed_sound n _ _) (Red.step_sound 0 _ _ _ fun o msg b hb hout => by
-    cases hb
-    simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq] at hout
-    simp only [Bool.true_and, Bool.and_eq_true, decide_eq_true_eq]
-    refine ⟨hout.1.1, ?_⟩
-    rw [mle_sub, ← hout.1.2, ← hout.2.2, LawfulCommRing.sub_self])
+/-- Group `g`'s root comparison: the root of tree `2 g` (variable base) minus the root of tree
+`2 g + 1` (linear). -/
+def Trees.rootDiff (F : Trees R) (g : Nat) : Nat → R := fun x => sub (F.root (2 * g) x) (F.root (2 * g + 1) x)
 
-theorem rootRed_degSum (n kb kc : Nat) (LV LC : Nat → R) :
-    degSum (rootRed n kb kc LV LC).deg 0 (rootRed n kb kc LV LC).N = n := by
+/-- The state the root hands to the first batched GKR: the row point `r0` and, for trees `2 g`
+and `2 g + 1`, the sent `y0_g` (also as the leaf claim of a tree of depth zero). -/
+def rootState (r0 msg : List R) : BT R :=
+  (r0, fun t => msg.getD (t / 2) zero, fun t => (r0, msg.getD (t / 2) zero))
+
+/-- The root (step 1): the groups' root comparisons, claimed zero on every row, at one row point
+`r0`; then the sent `y0_g`, `g < G` (step `0`), as the claims of trees `2 g` and `2 g + 1`. -/
+def rootRed (F : Trees R) (G : Nat) : Red R Unit (BT R) :=
+  (vzeroRed F.n G (fun _ => F.rootDiff) (fun _ => true)).comp
+    (Red.step 0 (fun o msg => some (rootState o.2 msg))
+      (fun o => true && decide (o.2.length = F.n)
+        && (List.range G).all (fun g => decide (mle (F.rootDiff g) o.2 = zero))))
+
+theorem Trees.inAt_zero_root (F : Trees R) (x : BT R) (hx : F.inAt 0 x = true)
+    (hfin : ∀ t, x.2.2 t = (x.1, x.2.1 t)) (t : Nat) (ht : t < F.T) :
+    x.2.1 t = mle (F.root t) x.1 := by
+  obtain ⟨_, h⟩ := (F.inAt_iff 0 x).1 hx
+  by_cases hd : 0 < F.d t
+  · have := (h t ht).1 hd
+    simpa only [Nat.add_zero, Nat.sub_zero, Trees.root] using this
+  · have := (h t ht).2 hd
+    simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq, hfin] at this
+    rw [this.2, Trees.root, show F.d t = 0 by omega]
+    rfl
+
+/-- **The root comparison.** If the root tables of some group differ on some row, the claims at
+`(r0, y0)` are false except on at most `n` of the coordinates' values, one per coordinate.
+Hypothesis `hT`: the batch has the two trees of each of `G` groups. -/
+theorem rootRed_sound (F : Trees R) (G : Nat) (hT : F.T = 2 * G) :
+    (rootRed F G).Sound
+      (fun _ => true && (List.range G).all (fun g => allZero (F.rootDiff g) F.n)) (F.inAt 0) :=
+  Red.comp_sound (vzeroRed_sound F.n G (fun _ => F.rootDiff) (fun _ => true))
+    (Red.step_sound 0 _ _ _ fun o msg b hb hout => by
+      cases hb
+      have hlen := ((F.inAt_iff 0 _).1 hout).1
+      simp only [Bool.true_and, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range]
+      refine ⟨by simpa [rootState] using hlen, fun g hg => ?_⟩
+      have h0 := F.inAt_zero_root _ hout (fun _ => rfl) (2 * g) (by omega)
+      have h1 := F.inAt_zero_root _ hout (fun _ => rfl) (2 * g + 1) (by omega)
+      simp only [rootState, show 2 * g / 2 = g by omega, show (2 * g + 1) / 2 = g by omega] at h0 h1
+      show mle (fun x => sub (F.root (2 * g) x) (F.root (2 * g + 1) x)) o.2 = zero
+      rw [mle_sub, ← h0, ← h1, LawfulCommRing.sub_self])
+
+theorem rootRed_degSum (F : Trees R) (G : Nat) :
+    degSum (rootRed F G).deg 0 (rootRed F G).N = F.n := by
   simp only [rootRed, Red.comp_degSum]
-  show degSum (fun _ => 1) 0 n + degSum _ 0 0 = n
-  rw [degSum_const _ 1 n 0 (fun _ _ => rfl), Nat.mul_one]
+  show degSum (fun _ => 1) 0 F.n + degSum _ 0 0 = F.n
+  rw [degSum_const _ 1 F.n 0 (fun _ _ => rfl), Nat.mul_one]
   rfl
 
 theorem allZero_false_of_ne (v : Nat → R) (n x : Nat) (hx : x < 2 ^ n) (hv : v x ≠ zero) :
@@ -88,18 +209,29 @@ section Columns
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- The variable-base tree's leaf columns: `LB` columns over `2^n` rows, column `c` a bit table
+/-- The variable-base trees' leaf columns of `G` row groups over `2^n` rows: group `g` has
+`len g` columns, numbered globally from `off g = Σ_{g' < g} len g'`; column `c` a bit table
 `bits c` and a base table `base c`, its leaf `sel (bits c x) (base c x)`; `jc c` squarings take
 its base to the base of its product term `kc c < K`, `abar (kc c)` (`twisted_leaf_column` with
 `i + j = lb - 1`). -/
 structure Cols (R : Type) where
   K : Nat
-  LB : Nat
+  G : Nat
+  len : Nat → Nat
   kc : Nat → Nat
   jc : Nat → Nat
   bits : Nat → Nat → Bool
   base : Nat → Nat → R
   abar : Nat → Nat → R
+
+/-- The number of columns over all groups. -/
+def Cols.LB (C : Cols R) : Nat := blockOff C.len C.G
+
+/-- The first column of group `g`. -/
+def Cols.off (C : Cols R) (g : Nat) : Nat := blockOff C.len g
+
+/-- The group of column `c`. -/
+def Cols.grp (C : Cols R) (c : Nat) : Nat := (blockOf C.len C.G c).1
 
 /-- The relation the columns' bases satisfy (true of the multiplier's columns by construction). -/
 def Cols.OK (C : Cols R) : Prop :=
@@ -108,22 +240,28 @@ def Cols.OK (C : Cols R) : Prop :=
 /-- Column `c` as a table over rows. -/
 def Cols.col (C : Cols R) (c : Nat) : Nat → R := fun x => Dsig.Spine.IntMulExponent.sel (C.bits c x) (C.base c x)
 
-/-- The leaf table on `n + kb` variables, rows low: column `c` at `x + 2^n c`, ones past `LB`. -/
-def Cols.leaf (C : Cols R) (n : Nat) : Nat → R := fun y =>
-  if y / 2 ^ n < C.LB then C.col (y / 2 ^ n) (y % 2 ^ n) else one
+/-- Group `g`'s leaf table on `n + kb_g` variables, rows low: its column `i` at `x + 2^n i`, ones
+past `len g`. -/
+def Cols.leaf (C : Cols R) (n g : Nat) : Nat → R := fun y =>
+  if y / 2 ^ n < C.len g then C.col (C.off g + y / 2 ^ n) (y % 2 ^ n) else one
 
 /-- The bit table of column `c` as field elements. -/
 def Cols.bitTab (C : Cols R) (c : Nat) : Nat → R := fun x => bitVal (C.bits c x)
 
-open Dsig.Spine.IntMulExponent (sel sqIter_mul sqIter_add_char2 sqIter_one')
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem Cols.grp_off (C : Cols R) {g i : Nat} (hg : g < C.G) (hi : i < C.len g) :
+    C.grp (C.off g + i) = g := by
+  simp only [Cols.grp, Cols.off, blockOf_off C.len C.G g i hg hi]
 
-omit [DecidableEq R] in
-theorem sumTo_mul_left' (c : R) (f : Nat → R) : ∀ n,
-    sumTo (fun i => mul c (f i)) n = mul c (sumTo f n)
-  | 0 => (LawfulCommRing.mul_zero c).symm
-  | n + 1 => by
-    show add (sumTo _ n) (mul c (f n)) = mul c (add (sumTo f n) (f n))
-    rw [sumTo_mul_left' c f n, left_distrib]
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem Cols.off_lt (C : Cols R) {g i : Nat} (hg : g < C.G) (hi : i < C.len g) :
+    C.off g + i < C.LB := blockOff_lt C.len hg hi
+
+omit [LawfulIntegralDomain R] [DecidableEq R] in
+theorem Cols.grp_lt (C : Cols R) {c : Nat} (hc : c < C.LB) : C.grp c < C.G :=
+  (blockOf_lt C.len C.G c hc).1
+
+open Dsig.Spine.IntMulExponent (sel sqIter_mul sqIter_add_char2 sqIter_one')
 
 omit [DecidableEq R] in
 /-- A sum whose terms vanish from `M` on stops at `M`. -/
@@ -198,19 +336,27 @@ theorem sqIter_inj (h2 : Char2 R) (j : Nat) {a b : R} (h : sqIter a j = sqIter b
   have := sqIter_eq_zero j _ hz
   rw [← add_cancel_left_char2 h2 a b, this, add_zero]
 
+
+omit [DecidableEq R] in
+theorem sqIter_bitVal (b : Bool) (j : Nat) : sqIter (bitVal b : R) j = bitVal b := by
+  cases b
+  · exact Dsig.Spine.IntMulExponent.sqIter_zero' j
+  · exact sqIter_one' j
+
 omit [DecidableEq R] in
 /-- **The leaf claim in terms of the columns.** With rows low and columns high, the extension
-of the leaf table at `(r1, ρ)` is `1 + Σ_{c < LB} eq(ρ, c) (s_c + 1)` with `s_c = col_c~(r1)`. -/
-theorem leaf_mle (h2 : Char2 R) (C : Cols R) (n kb : Nat) (r1 rho : List R) (h1 : r1.length = n)
-    (hr : rho.length = kb) (hLB : C.LB ≤ 2 ^ kb) :
-    mle (C.leaf n) (r1 ++ rho)
-      = add one (sumTo (fun c => mul (eqTab rho c) (add (mle (C.col c) r1) one)) C.LB) := by
+of group `g`'s leaf table at `(r1, ρ)` is `1 + Σ_{i < len g} eq(ρ, i) (s_i + 1)` with
+`s_i = col_(off g + i)~(r1)`. -/
+theorem leaf_mle (h2 : Char2 R) (C : Cols R) (n kb g : Nat) (r1 rho : List R) (h1 : r1.length = n)
+    (hr : rho.length = kb) (hlen : C.len g ≤ 2 ^ kb) :
+    mle (C.leaf n g) (r1 ++ rho)
+      = add one (sumTo (fun i => mul (eqTab rho i) (add (mle (C.col (C.off g + i)) r1) one)) (C.len g)) := by
   rw [mle_append]
-  have hin : ∀ hi, mle (fun lo => C.leaf n (lo + 2 ^ r1.length * hi)) r1
-      = add one (if hi < C.LB then add (mle (C.col hi) r1) one else zero) := by
+  have hin : ∀ hi, mle (fun lo => C.leaf n g (lo + 2 ^ r1.length * hi)) r1
+      = add one (if hi < C.len g then add (mle (C.col (C.off g + hi)) r1) one else zero) := by
     intro hi
-    have hc : mle (fun lo => C.leaf n (lo + 2 ^ r1.length * hi)) r1
-        = mle (fun lo => if hi < C.LB then C.col hi lo else one) r1 := by
+    have hc : mle (fun lo => C.leaf n g (lo + 2 ^ r1.length * hi)) r1
+        = mle (fun lo => if hi < C.len g then C.col (C.off g + hi) lo else one) r1 := by
       apply mle_congr
       intro lo hlo
       rw [h1] at hlo ⊢
@@ -223,15 +369,18 @@ theorem leaf_mle (h2 : Char2 R) (C : Cols R) (n kb : Nat) (r1 rho : List R) (h1 
     split
     · rw [add_comm (mle _ r1) one, add_cancel_left_char2 h2]
     · rw [mle_const, add_zero]
-  rw [show (fun hi => mle (fun lo => C.leaf n (lo + 2 ^ r1.length * hi)) r1)
-      = fun hi => add one (if hi < C.LB then add (mle (C.col hi) r1) one else zero) from funext hin]
+  rw [show (fun hi => mle (fun lo => C.leaf n g (lo + 2 ^ r1.length * hi)) r1)
+      = fun hi => add one (if hi < C.len g then add (mle (C.col (C.off g + hi)) r1) one else zero)
+      from funext hin]
   rw [← sum_eq_mul_eq_mle, hr]
-  have : (fun x => mul (eqTab rho x) (add one (if x < C.LB then add (mle (C.col x) r1) one else zero)))
+  have : (fun x => mul (eqTab rho x)
+        (add one (if x < C.len g then add (mle (C.col (C.off g + x)) r1) one else zero)))
       = fun x => add (eqTab rho x)
-          (mul (eqTab rho x) (if x < C.LB then add (mle (C.col x) r1) one else zero)) := by
+          (mul (eqTab rho x) (if x < C.len g then add (mle (C.col (C.off g + x)) r1) one else zero)) := by
     funext x; rw [left_distrib, mul_one]
   rw [this, sumTo_add, ← hr, sum_eqTab, hr,
-    sumTo_stop _ C.LB (fun i hi => by rw [ite_eq_right (by omega), LawfulCommRing.mul_zero]) _ hLB]
+    sumTo_stop _ (C.len g) (fun i hi => by rw [ite_eq_right (by omega), LawfulCommRing.mul_zero]) _
+      hlen]
   congr 1
   exact sumTo_congr _ fun c hc => by rw [ite_eq_left hc]
 
@@ -257,10 +406,11 @@ def frobCol (C : Cols R) (r1 γ : List R) (c : Nat) : List (Term R) :=
      Factor.full (C.abar (C.kc c))]),
    (eqTab γ c, [Factor.full (eqTab (r1.map fun r => sqIter r (C.jc c))), Factor.full (C.bitTab c)])]
 
-/-- The Frobenius summand over the first `m` columns. -/
-def frobTerms (C : Cols R) (r1 γ : List R) : Nat → List (Term R)
+
+/-- The Frobenius summand over the first `m` columns, column `c` at its own row point `r1 c`. -/
+def frobTerms (C : Cols R) (r1 : Nat → List R) (γ : List R) : Nat → List (Term R)
   | 0 => []
-  | m + 1 => frobTerms C r1 γ m ++ frobCol C r1 γ m
+  | m + 1 => frobTerms C r1 γ m ++ frobCol C (r1 m) γ m
 
 omit [DecidableEq R] in
 theorem alg3 (w e b a : R) :
@@ -270,45 +420,41 @@ theorem alg3 (w e b a : R) :
   simp only [mul_one, add_zero, left_distrib]
 
 omit [DecidableEq R] in
-theorem cubeSum_append' (a b : List (Term R)) (m : Nat) :
-    cubeSum (a ++ b) m = add (cubeSum a m) (cubeSum b m) := by
-  unfold cubeSum
-  rw [← sumTo_add]
-  exact sumTo_congr _ fun x _ => evalTerms_append a b x
-
-omit [DecidableEq R] in
-theorem cubeSum_frobTerms (h2 : Char2 R) (C : Cols R) (hC : C.OK) (r1 γ : List R) :
-    ∀ m, m ≤ C.LB → cubeSum (frobTerms C r1 γ m) r1.length
-      = sumTo (fun c => mul (eqTab γ c) (sqIter (mle (C.col c) r1) (C.jc c))) m
-  | 0, _ => by simp [frobTerms, cubeSum, sumTo_eq_zero]; exact sumTo_eq_zero _ fun _ _ => rfl
+theorem cubeSum_frobTerms (h2 : Char2 R) (C : Cols R) (hC : C.OK) (r1 : Nat → List R)
+    (γ : List R) (n : Nat) (hr : ∀ c, c < C.LB → (r1 c).length = n) :
+    ∀ m, m ≤ C.LB → cubeSum (frobTerms C r1 γ m) n
+      = sumTo (fun c => mul (eqTab γ c) (sqIter (mle (C.col c) (r1 c)) (C.jc c))) m
+  | 0, _ => cubeSum_nil _
   | m + 1, hm => by
-    rw [frobTerms, cubeSum_append', cubeSum_frobTerms h2 C hC r1 γ m (by omega)]
+    rw [frobTerms, cubeSum_append', cubeSum_frobTerms h2 C hC r1 γ n hr m (by omega)]
     show _ = add _ _
     congr 1
-    show cubeSum (frobCol C r1 γ m) r1.length = mul (eqTab γ m) (sqIter (mle (C.col m) r1) (C.jc m))
-    rw [col_frobenius h2 C hC m (by omega), ← sumTo_mul_left']
+    show cubeSum (frobCol C (r1 m) γ m) n
+      = mul (eqTab γ m) (sqIter (mle (C.col m) (r1 m)) (C.jc m))
+    rw [col_frobenius h2 C hC m (by omega), ← sumTo_mul_left', hr m (by omega)]
     unfold cubeSum
     exact sumTo_congr _ fun x _ => alg3 _ _ _ _
 
 omit [DecidableEq R] in
-theorem evalMle_frobTerms (h2 : Char2 R) (C : Cols R) (r1 γ r2 : List R)
-    (hl : r1.length = r2.length) : ∀ m,
+theorem evalMle_frobTerms (C : Cols R) (r1 : Nat → List R) (γ r2 : List R) :
+    ∀ m, (∀ c, c < m → (r1 c).length = r2.length) →
     evalMle (frobTerms C r1 γ m) r2
-      = sumTo (fun c => mul (mul (eqTab γ c) (eqPoints (r1.map fun r => sqIter r (C.jc c)) r2))
+      = sumTo (fun c => mul (mul (eqTab γ c) (eqPoints ((r1 c).map fun r => sqIter r (C.jc c)) r2))
           (add one (mul (mle (C.bitTab c) r2) (add (mle (C.abar (C.kc c)) r2) one)))) m
-  | 0 => rfl
-  | m + 1 => by
-    rw [frobTerms, evalMle_append, evalMle_frobTerms h2 C r1 γ r2 hl m]
+  | 0, _ => rfl
+  | m + 1, hl => by
+    rw [frobTerms, evalMle_append, evalMle_frobTerms C r1 γ r2 m (fun c hc => hl c (by omega))]
     show _ = add _ _
     congr 1
-    show evalMle (frobCol C r1 γ m) r2 = mul (mul (eqTab γ m)
-      (eqPoints (r1.map fun r => sqIter r (C.jc m)) r2))
+    show evalMle (frobCol C (r1 m) γ m) r2 = mul (mul (eqTab γ m)
+      (eqPoints ((r1 m).map fun r => sqIter r (C.jc m)) r2))
       (add one (mul (mle (C.bitTab m) r2) (add (mle (C.abar (C.kc m)) r2) one)))
-    rw [← mle_eqTab _ _ (by rw [List.length_map, hl]), mul_assoc]
+    rw [← mle_eqTab _ _ (by rw [List.length_map, hl m (by omega)]), mul_assoc]
     exact alg3 _ _ _ _
 
 omit [DecidableEq R] in
-theorem frobTerms_valid (C : Cols R) (r1 γ : List R) : ∀ m, TermsValid (frobTerms C r1 γ m)
+theorem frobTerms_valid (C : Cols R) (r1 : Nat → List R) (γ : List R) :
+    ∀ m, TermsValid (frobTerms C r1 γ m)
   | 0 => fun t ht => by cases ht
   | m + 1 => fun t ht f hf => by
     rw [frobTerms, List.mem_append] at ht
@@ -321,7 +467,7 @@ theorem frobTerms_valid (C : Cols R) (r1 γ : List R) : ∀ m, TermsValid (frobT
         (try subst hf) <;> exact Factor.full_valid _
 
 omit [DecidableEq R] in
-theorem frobTerms_deg (C : Cols R) (r1 γ : List R) :
+theorem frobTerms_deg (C : Cols R) (r1 : Nat → List R) (γ : List R) :
     ∀ m t, t ∈ frobTerms C r1 γ m → ∀ i, termDeg t i ≤ 3
   | 0 => fun t ht => by cases ht
   | m + 1 => fun t ht i => by
@@ -363,152 +509,197 @@ theorem sumTo_regroup (key : Nat → Nat) (g f : Nat → R) (K : Nat) :
 
 /-! ### The column phase as one reduction -/
 
-/-- The context after the columns are sent: `(r1, ρ, s_v, ŝ)`. -/
-abbrev Ctx3 (R : Type) := List R × List R × R × List R
+/-- The context after the columns are sent: the first batched GKR's state (holding the leaf
+claims of every group's trees) and the sent columns `ŝ`. -/
+abbrev Ctx3 (R : Type) := BT R × List R
+
+/-- Group `g`'s variable-base leaf claim `((r1_g, ρ_g), s_g)`: tree `2 g` of the first batch. -/
+def vClaim (x : Ctx3 R) (g : Nat) : List R × R := x.1.2.2 (2 * g)
+
+/-- `r1_g`: the row coordinates of group `g`'s variable-base leaf point. -/
+def r1Of (n : Nat) (x : Ctx3 R) (g : Nat) : List R := (vClaim x g).1.take n
+
+/-- `ρ_g`: the slot coordinates of group `g`'s variable-base leaf point. -/
+def rhoOf (n : Nat) (x : Ctx3 R) (g : Nat) : List R := (vClaim x g).1.drop n
 
 /-- The sent column value `ŝ_c`. -/
-def sHatAt (x : Ctx3 R) (c : Nat) : R := x.2.2.2.getD c zero
+def sHatAt (x : Ctx3 R) (c : Nat) : R := x.2.getD c zero
 
-/-- The leaf identity as a claim on the mask slots `q`:
-`Σ_{c < LB} eq(ρ, c) q_c = s_v + 1 + Σ_{c < LB} eq(ρ, c) (ŝ_c + 1)`. -/
-def claimA (C : Cols R) (q : Nat → R) (x : Ctx3 R) : Bool :=
-  decide (sumTo (fun c => mul (eqTab x.2.1 c) (q c)) C.LB
-    = add (add x.2.2.1 one) (sumTo (fun c => mul (eqTab x.2.1 c) (add (sHatAt x c) one)) C.LB))
+/-- Column `c`'s row point: the `r1` of its group. -/
+def colPt (C : Cols R) (n : Nat) (x : Ctx3 R) (c : Nat) : List R := r1Of n x (C.grp c)
 
-def ok3 (C : Cols R) (q : Nat → R) (n kb : Nat) (x : Ctx3 R) : Bool :=
-  decide (x.1.length = n) && decide (x.2.1.length = kb) && claimA C q x
+/-- Mask claim `A_g`, the leaf identity of group `g` as a claim on the mask values `q`:
+`Σ_{i < len g} eq(ρ_g, i) q_(off g + i) = s_g + 1 + Σ_{i < len g} eq(ρ_g, i) (ŝ_(off g + i) + 1)`. -/
+def claimA (C : Cols R) (q : Nat → R) (n : Nat) (x : Ctx3 R) (g : Nat) : Bool :=
+  decide (sumTo (fun i => mul (eqTab (rhoOf n x g) i) (q (C.off g + i))) (C.len g)
+    = add (add (vClaim x g).2 one)
+        (sumTo (fun i => mul (eqTab (rhoOf n x g) i) (add (sHatAt x (C.off g + i)) one)) (C.len g)))
 
-/-- The column defects after the Frobenius map: `(ŝ_c + q_c)^(2^j_c) - s_c^(2^j_c)`. -/
-def dTab (C : Cols R) (q : Nat → R) (x : Ctx3 R) : Nat → R := fun c =>
-  if c < C.LB then sub (sqIter (add (sHatAt x c) (q c)) (C.jc c)) (sqIter (mle (C.col c) x.1) (C.jc c))
+/-- What the column phase carries: the claims `carry` on the first batch's state (the linear
+trees' leaf claims), the lengths of the variable-base leaf points and the mask claims `A_g`. -/
+def ok3 (C : Cols R) (q : Nat → R) (n : Nat) (kbg : Nat → Nat) (carry : BT R → Bool)
+    (x : Ctx3 R) : Bool :=
+  carry x.1 && (List.range C.G).all fun g =>
+    decide ((vClaim x g).1.length = n + kbg g) && claimA C q n x g
+
+/-- The column defects after the Frobenius map: `(ŝ_c + q_c)^(2^j_c) - s_c^(2^j_c)`,
+`s_c = col_c~(r1_(g(c)))`. -/
+def dTab (C : Cols R) (q : Nat → R) (n : Nat) (x : Ctx3 R) : Nat → R := fun c =>
+  if c < C.LB then
+    sub (sqIter (add (sHatAt x c) (q c)) (C.jc c)) (sqIter (mle (C.col c) (colPt C n x c)) (C.jc c))
   else zero
 
-/-- Step 3: the columns `ŝ` (step `3`) after the leaf claim at `(r1, ρ)`. -/
-def colsStep (n kb : Nat) (o : List R × R) (msg : List R) : Option (Ctx3 R) :=
-  if o.1.length = n + kb then some (o.1.take n, o.1.drop n, o.2, msg) else none
+/-- The column phase's input: the claims `carry` and every group's variable-base leaf claim. -/
+def colIn (C : Cols R) (n : Nat) (kbg : Nat → Nat) (carry : BT R → Bool) (x : BT R) : Bool :=
+  carry x && (List.range C.G).all fun g => treeIn (C.leaf n g) (n + kbg g) 0 (x.2.2 (2 * g))
 
 /-- The context of the Frobenius sum-check: `((x3, γ), Q)`. -/
 abbrev Ctx4 (R : Type) := (Ctx3 R × List R) × R
 
-/-- The mask part of the twisted claim: `Q = Σ_{c < LB} eq(γ, c) q_c^(2^j_c)`. -/
+/-- Mask claim `C`: `Q = Σ_{c < LB} eq(γ, c) q_c^(2^j_c)`. -/
 def claimC (C : Cols R) (q : Nat → R) (x : Ctx4 R) : Bool :=
   decide (x.2 = sumTo (fun c => mul (eqTab x.1.2 c) (sqIter (q c) (C.jc c))) C.LB)
 
-def ok4 (C : Cols R) (q : Nat → R) (n kb : Nat) (x : Ctx4 R) : Bool :=
-  ok3 C q n kb x.1.1 && decide (x.1.2.length = kb) && claimC C q x
+def ok4 (C : Cols R) (q : Nat → R) (n kb : Nat) (kbg : Nat → Nat) (carry : BT R → Bool)
+    (x : Ctx4 R) : Bool :=
+  ok3 C q n kbg carry x.1.1 && decide (x.1.2.length = kb) && claimC C q x
 
 /-- Step 4: `Q` (step `4`) after `γ`; the twisted claim `Σ eq(γ, c) ŝ_c^(2^j_c) + Q`. -/
 def twistStep (C : Cols R) (o : Ctx3 R × List R) (msg : List R) : Option (Ctx4 R × R) :=
   some ((o, msg.getD 0 zero),
     add (sumTo (fun c => mul (eqTab o.2 c) (sqIter (sHatAt o.1 c) (C.jc c))) C.LB) (msg.getD 0 zero))
 
-/-- `W_c(r2) = eq(γ, c) eq(r1^(2^j_c), r2)`: the weight of column `c` at the Frobenius
-sum-check's point. -/
-def wCol (C : Cols R) (r1 γ r2 : List R) (c : Nat) : R :=
-  mul (eqTab γ c) (eqPoints (r1.map fun r => sqIter r (C.jc c)) r2)
+/-- `W_c(r2) = eq(γ, c) eq(r1_c^(2^j_c), r2)`: the weight of column `c` at the Frobenius
+sum-check's point, `r1 c` the column's row point. -/
+def wCol (C : Cols R) (r1 : Nat → List R) (γ r2 : List R) (c : Nat) : R :=
+  mul (eqTab γ c) (eqPoints ((r1 c).map fun r => sqIter r (C.jc c)) r2)
 
 /-- `B_k = Σ_{c ∈ k} W_c(r2) b_c~(r2)`: product `k`'s column weights against its bits'
 extensions at `r2`. -/
-def bSum (C : Cols R) (r1 γ r2 : List R) (k : Nat) : R :=
+def bSum (C : Cols R) (r1 : Nat → List R) (γ r2 : List R) (k : Nat) : R :=
   sumTo (fun c => if C.kc c = k then mul (wCol C r1 γ r2 c) (mle (C.bitTab c) r2) else zero) C.LB
 
 /-- The receiver's final check of the Frobenius sum-check on the sent `Âbar_k` and `B_k`:
 `Σ_c W_c(r2) + Σ_k (Âbar_k + 1) B_k`. -/
-def frobCheck (C : Cols R) (r1 γ r2 : List R) (Ahat B : Nat → R) : R :=
+def frobCheck (C : Cols R) (r1 : Nat → List R) (γ r2 : List R) (Ahat B : Nat → R) : R :=
   add (sumTo (wCol C r1 γ r2) C.LB) (sumTo (fun k => mul (add (Ahat k) one) (B k)) C.K)
 
 /-- The sent `Âbar_k~(r2)` (positions `k < K`) and `B_k` (positions `K + k`), step `5`. -/
 def frobFinal (C : Cols R) (n : Nat) (o : Ctx4 R × List R × R) (msg : List R) :
     Option (Ctx4 R × List R × List R) :=
-  if o.2.1.length = n ∧ o.2.2 = frobCheck C o.1.1.1.1 o.1.1.2 o.2.1 (fun k => msg.getD k zero)
-      (fun k => msg.getD (C.K + k) zero)
+  if o.2.1.length = n ∧ o.2.2 = frobCheck C (colPt C n o.1.1.1) o.1.1.2 o.2.1
+      (fun k => msg.getD k zero) (fun k => msg.getD (C.K + k) zero)
   then some (o.1, o.2.1, msg) else none
 
-/-- What the column phase ends in: the mask claims `A` and `C`, the sent product bases are
-`Abar_k~(r2)` and the sent `B_k` are `bSum`. -/
-def colOut (C : Cols R) (q : Nat → R) (n kb : Nat) (o : Ctx4 R × List R × List R) : Bool :=
-  ok4 C q n kb o.1 && decide (o.2.1.length = n)
+/-- What the column phase ends in: the carried claims, the mask claims `A_g` and `C`, the sent
+product bases are `Abar_k~(r2)` and the sent `B_k` are `bSum`. -/
+def colOut (C : Cols R) (q : Nat → R) (n kb : Nat) (kbg : Nat → Nat) (carry : BT R → Bool)
+    (o : Ctx4 R × List R × List R) : Bool :=
+  ok4 C q n kb kbg carry o.1 && decide (o.2.1.length = n)
     && (List.range C.K).all (fun k => decide (o.2.2.getD k zero = mle (C.abar k) o.2.1))
     && (List.range C.K).all (fun k =>
-      decide (o.2.2.getD (C.K + k) zero = bSum C o.1.1.1.1 o.1.1.2 o.2.1 k))
+      decide (o.2.2.getD (C.K + k) zero = bSum C (colPt C n o.1.1.1) o.1.1.2 o.2.1 k))
 
-/-- The column phase: steps 3 and 4 of the multiplier, from the variable-base tree's leaf claim
-to `colOut`. -/
-def colRed (C : Cols R) (q : Nat → R) (n kb : Nat) : Red R (List R × R) (Ctx4 R × List R × List R) :=
-  ((((Red.step 3 (colsStep n kb) (treeIn (C.leaf n) (n + kb) 0)).comp
-    (zeroRed kb (dTab C q) (ok3 C q n kb))).comp
-    (Red.step 4 (twistStep C) (fun o => ok3 C q n kb o.1 && decide (o.2.length = kb)
-      && decide (mle (dTab C q o.1) o.2 = zero)))).comp
-    (scRed 6 n (fun _ => 3) (fun x : Ctx4 R => frobTerms C x.1.1.1 x.1.2 C.LB) (ok4 C q n kb))).comp
-    (Red.step 5 (frobFinal C n) (scOut n (fun x : Ctx4 R => frobTerms C x.1.1.1 x.1.2 C.LB) (ok4 C q n kb)))
+/-- The column phase: steps 3 and 4 of the multiplier, from the groups' variable-base leaf
+claims to `colOut`. -/
+def colRed (C : Cols R) (q : Nat → R) (n kb : Nat) (kbg : Nat → Nat) (carry : BT R → Bool) :
+    Red R (BT R) (Ctx4 R × List R × List R) :=
+  ((((Red.step 3 (fun o msg => some (o, msg)) (colIn C n kbg carry)).comp
+    (zeroRed kb (dTab C q n) (ok3 C q n kbg carry))).comp
+    (Red.step 4 (twistStep C) (fun o => ok3 C q n kbg carry o.1 && decide (o.2.length = kb)
+      && decide (mle (dTab C q n o.1) o.2 = zero)))).comp
+    (scRed 6 n (fun _ => 3) (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
+      (ok4 C q n kb kbg carry))).comp
+    (Red.step 5 (frobFinal C n) (scOut n (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
+      (ok4 C q n kb kbg carry)))
 
-/-- **Columns and the Frobenius step.** A false leaf claim of the variable-base tree leaves a
-false claim among the mask claims `A`, `C`, the sent product bases and the sent `B_k`, except on
-at most
-`kb + 3 n` challenge values: `kb` for the column batching `γ`, `3 n` for the cubic sum-check.
-Hypotheses: `h2` (characteristic 2) and `hC` (the columns' bases square to their product's
-base) hold for the multiplier's field and columns; `hLB` is the shape's column count. -/
+theorem colPt_length (C : Cols R) (q : Nat → R) (n : Nat) (kbg : Nat → Nat) (carry : BT R → Bool)
+    (x : Ctx3 R) (h : ok3 C q n kbg carry x = true) (c : Nat) (hc : c < C.LB) :
+    (colPt C n x c).length = n := by
+  simp only [ok3, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at h
+  have := (h.2 (C.grp c) (C.grp_lt hc)).1
+  simp only [colPt, r1Of, List.length_take, this]
+  omega
+
+/-- **Columns and the Frobenius step.** False variable-base leaf claims of some group leave a
+false claim among the mask claims `A_g`, `C`, the sent product bases and the sent `B_k`, except
+on at most `kb + 3 n` challenge values: `kb` for the column batching `γ`, `3 n` for the cubic
+sum-check. Hypotheses: `h2` (characteristic 2) and `hC` (the columns' bases square to their
+product's base) hold for the multiplier's field and columns (`Plan.cols_ok`); `hLB` and `hlen`
+(the columns fit `γ` and each group's slots) hold for the plan's depths (`Plan.depth_ge`). -/
 theorem colRed_sound (h2 : Char2 R) (C : Cols R) (hC : C.OK) (q : Nat → R) (n kb : Nat)
-    (hLB : C.LB ≤ 2 ^ kb) :
-    (colRed C q n kb).Sound (treeIn (C.leaf n) (n + kb) 0) (colOut C q n kb) := by
-  have s3 := Red.step_sound (R := R) 3 (colsStep n kb) (treeIn (C.leaf n) (n + kb) 0)
-    (fun x => ok3 C q n kb x && allZero (dTab C q x) kb) (fun o msg x hx hout => by
-      simp only [colsStep] at hx
-      split at hx
-      · next hl =>
-        cases hx
-        simp only [ok3, claimA, Bool.and_eq_true, decide_eq_true_eq] at hout
-        obtain ⟨⟨⟨hr1, hrho⟩, hA⟩, hz⟩ := hout
-        have hcol : ∀ c, c < C.LB → add (msg.getD c zero) (q c) = mle (C.col c) (o.1.take n) := by
-          intro c hc
-          have := (allZero_iff _ _).1 hz c (by omega)
-          simp only [dTab, ite_eq_left hc] at this
-          exact sqIter_inj h2 _ (eq_of_sub_eq_zero this)
-        simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq]
-        refine ⟨hl, ?_⟩
-        show o.2 = mle (C.leaf n) o.1
-        have hpt : o.1 = o.1.take n ++ o.1.drop n := (List.take_append_drop n o.1).symm
-        rw [hpt, leaf_mle h2 C n kb _ _ hr1 hrho hLB]
-        have hsum : sumTo (fun c => mul (eqTab (o.1.drop n) c) (add (mle (C.col c) (o.1.take n)) one)) C.LB
-            = add (sumTo (fun c => mul (eqTab (o.1.drop n) c) (add (msg.getD c zero) one)) C.LB)
-                (sumTo (fun c => mul (eqTab (o.1.drop n) c) (q c)) C.LB) := by
-          rw [← sumTo_add]
-          apply sumTo_congr
-          intro c hc
-          show _ = add _ _
-          rw [← hcol c hc, ← left_distrib, add_assoc, add_comm (q c) one, ← add_assoc]
-        rw [hsum]
-        simp only [sHatAt] at hA
-        rw [hA, add_comm (add o.2 one), add_cancel_left_char2 h2, add_comm o.2 one,
-          add_cancel_left_char2 h2]
-      · cases hx)
-  have z := zeroRed_sound (R := R) kb (dTab C q) (ok3 C q n kb)
+    (kbg : Nat → Nat) (carry : BT R → Bool) (hLB : C.LB ≤ 2 ^ kb)
+    (hlen : ∀ g, g < C.G → C.len g ≤ 2 ^ kbg g) :
+    (colRed C q n kb kbg carry).Sound (colIn C n kbg carry) (colOut C q n kb kbg carry) := by
+  have s3 := Red.step_sound (R := R) 3 (fun o msg => some (o, msg)) (colIn C n kbg carry)
+    (fun x => ok3 C q n kbg carry x && allZero (dTab C q n x) kb) (fun o msg x hx hout => by
+      cases hx
+      simp only [ok3, claimA, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+        List.mem_range] at hout
+      obtain ⟨⟨hcarry, hg⟩, hz⟩ := hout
+      simp only [colIn, Bool.and_eq_true, List.all_eq_true, List.mem_range]
+      refine ⟨hcarry, fun g hgG => ?_⟩
+      obtain ⟨hl, hA⟩ := hg g hgG
+      simp only [vClaim] at hl hA
+      have hcol : ∀ i, i < C.len g → add (msg.getD (C.off g + i) zero) (q (C.off g + i))
+          = mle (C.col (C.off g + i)) ((o.2.2 (2 * g)).1.take n) := by
+        intro i hi
+        have hc := C.off_lt hgG hi
+        have := (allZero_iff _ _).1 hz (C.off g + i) (by omega)
+        simp only [dTab, ite_eq_left hc, colPt, r1Of, vClaim, C.grp_off hgG hi, sHatAt] at this
+        exact sqIter_inj h2 _ (eq_of_sub_eq_zero this)
+      simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨hl, ?_⟩
+      have hpt : (o.2.2 (2 * g)).1 = (o.2.2 (2 * g)).1.take n ++ (o.2.2 (2 * g)).1.drop n :=
+        (List.take_append_drop n _).symm
+      rw [lay, hpt, leaf_mle h2 C n (kbg g) g _ _ (by rw [List.length_take, hl]; omega)
+        (by rw [List.length_drop, hl]; omega) (hlen g hgG)]
+      have hsum : sumTo (fun i => mul (eqTab ((o.2.2 (2 * g)).1.drop n) i)
+            (add (mle (C.col (C.off g + i)) ((o.2.2 (2 * g)).1.take n)) one)) (C.len g)
+          = add (sumTo (fun i => mul (eqTab ((o.2.2 (2 * g)).1.drop n) i)
+                (add (msg.getD (C.off g + i) zero) one)) (C.len g))
+              (sumTo (fun i => mul (eqTab ((o.2.2 (2 * g)).1.drop n) i) (q (C.off g + i))) (C.len g)) := by
+        rw [← sumTo_add]
+        apply sumTo_congr
+        intro i hi
+        show _ = add _ _
+        rw [← hcol i hi, ← left_distrib, add_assoc, add_comm (q _) one, ← add_assoc]
+      rw [hsum]
+      simp only [rhoOf, sHatAt, vClaim] at hA
+      rw [hA, add_comm (add (o.2.2 (2 * g)).2 one), add_cancel_left_char2 h2,
+        add_comm (o.2.2 (2 * g)).2 one, add_cancel_left_char2 h2])
+  have z := zeroRed_sound (R := R) kb (dTab C q n) (ok3 C q n kbg carry)
   have s4 := Red.step_sound (R := R) 4 (twistStep C)
-    (fun o => ok3 C q n kb o.1 && decide (o.2.length = kb) && decide (mle (dTab C q o.1) o.2 = zero))
-    (scIn n (fun x : Ctx4 R => frobTerms C x.1.1.1 x.1.2 C.LB) (ok4 C q n kb))
+    (fun o => ok3 C q n kbg carry o.1 && decide (o.2.length = kb)
+      && decide (mle (dTab C q n o.1) o.2 = zero))
+    (scIn n (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB) (ok4 C q n kb kbg carry))
     (fun o msg x hx hout => by
       simp only [twistStep] at hx
       cases hx
-      simp only [scIn, ok4, ok3, claimC, Bool.and_eq_true, decide_eq_true_eq] at hout
-      obtain ⟨⟨⟨⟨⟨hr1, hrho⟩, hA⟩, hγ⟩, hQ⟩, hT⟩ := hout
-      simp only [ok3, Bool.and_eq_true, decide_eq_true_eq]
-      refine ⟨⟨⟨⟨hr1, hrho⟩, hA⟩, hγ⟩, ?_⟩
-      rw [← hr1, cubeSum_frobTerms h2 C hC _ _ C.LB (Nat.le_refl _)] at hT
+      simp only [scIn, ok4, claimC, Bool.and_eq_true, decide_eq_true_eq] at hout
+      obtain ⟨⟨⟨hok, hγ⟩, hQ⟩, hT⟩ := hout
+      simp only [Bool.and_eq_true, decide_eq_true_eq]
+      refine ⟨⟨hok, hγ⟩, ?_⟩
+      rw [cubeSum_frobTerms h2 C hC _ _ n (colPt_length C q n kbg carry o.1 hok) C.LB
+        (Nat.le_refl _)] at hT
       rw [← sum_eq_mul_eq_mle, hγ,
         sumTo_stop _ C.LB (fun c hc => by simp only [dTab, ite_eq_right (show ¬ c < C.LB by omega),
           LawfulCommRing.mul_zero]) _ hLB]
-      have e : ∀ c, c < C.LB → mul (eqTab o.2 c) (dTab C q o.1 c)
+      have e : ∀ c, c < C.LB → mul (eqTab o.2 c) (dTab C q n o.1 c)
           = add (add (mul (eqTab o.2 c) (sqIter (sHatAt o.1 c) (C.jc c)))
               (mul (eqTab o.2 c) (sqIter (q c) (C.jc c))))
-            (mul (eqTab o.2 c) (sqIter (mle (C.col c) o.1.1) (C.jc c))) := by
+            (mul (eqTab o.2 c) (sqIter (mle (C.col c) (colPt C n o.1 c)) (C.jc c))) := by
         intro c hc
         simp only [dTab, ite_eq_left hc]
         rw [sub_char2 h2, sqIter_add_char2 h2, left_distrib, left_distrib]
       rw [sumTo_congr _ e, sumTo_add, sumTo_add, ← hQ, ← hT, add_self_char2 h2])
-  have sc := scRed_sound (R := R) 6 n (fun _ => 3) (fun x : Ctx4 R => frobTerms C x.1.1.1 x.1.2 C.LB)
-    (ok4 C q n kb) (fun x => frobTerms_valid C _ _ _) (fun x t ht i => frobTerms_deg C _ _ _ t ht i)
+  have sc := scRed_sound (R := R) 6 n (fun _ => 3)
+    (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB)
+    (ok4 C q n kb kbg carry) (fun x => frobTerms_valid C _ _ _)
+    (fun x t ht i => frobTerms_deg C _ _ _ t ht i)
   have s5 := Red.step_sound (R := R) 5 (frobFinal C n)
-    (scOut n (fun x : Ctx4 R => frobTerms C x.1.1.1 x.1.2 C.LB) (ok4 C q n kb)) (colOut C q n kb)
+    (scOut n (fun x : Ctx4 R => frobTerms C (colPt C n x.1.1) x.1.2 C.LB) (ok4 C q n kb kbg carry))
+    (colOut C q n kb kbg carry)
     (fun o msg x hx hout => by
       simp only [frobFinal] at hx
       split at hx
@@ -518,16 +709,20 @@ theorem colRed_sound (h2 : Char2 R) (C : Cols R) (hC : C.OK) (q : Nat → R) (n 
           at hout
         obtain ⟨⟨⟨hok, hr2⟩, hE⟩, hF⟩ := hout
         have hok' := hok
-        simp only [ok4, ok3, Bool.and_eq_true, decide_eq_true_eq] at hok'
+        simp only [ok4, Bool.and_eq_true] at hok'
         simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
         refine ⟨⟨hok, hc.1⟩, ?_⟩
-        rw [hc.2, evalMle_frobTerms h2 C _ _ _ (by rw [hok'.1.1.1.1, hr2])]
+        rw [hc.2, evalMle_frobTerms C _ _ _ C.LB (fun c hc' => by
+          rw [colPt_length C q n kbg carry _ hok'.1.1 c hc', hr2])]
         unfold frobCheck wCol
-        have hW : ∀ c, mul (mul (eqTab o.1.1.2 c) (eqPoints (o.1.1.1.1.map fun r => sqIter r (C.jc c)) o.2.1))
+        have hW : ∀ c, mul (mul (eqTab o.1.1.2 c)
+                (eqPoints ((colPt C n o.1.1.1 c).map fun r => sqIter r (C.jc c)) o.2.1))
               (add one (mul (mle (C.bitTab c) o.2.1) (add (mle (C.abar (C.kc c)) o.2.1) one)))
-            = add (mul (eqTab o.1.1.2 c) (eqPoints (o.1.1.1.1.map fun r => sqIter r (C.jc c)) o.2.1))
+            = add (mul (eqTab o.1.1.2 c)
+                (eqPoints ((colPt C n o.1.1.1 c).map fun r => sqIter r (C.jc c)) o.2.1))
               (mul (add (mle (C.abar (C.kc c)) o.2.1) one)
-                (mul (mul (eqTab o.1.1.2 c) (eqPoints (o.1.1.1.1.map fun r => sqIter r (C.jc c)) o.2.1))
+                (mul (mul (eqTab o.1.1.2 c)
+                  (eqPoints ((colPt C n o.1.1.1 c).map fun r => sqIter r (C.jc c)) o.2.1))
                   (mle (C.bitTab c) o.2.1))) := by
           intro c
           rw [left_distrib, mul_one, mul_comm (mle (C.bitTab c) o.2.1), ← mul_assoc,
@@ -544,8 +739,9 @@ theorem colRed_sound (h2 : Char2 R) (C : Cols R) (hC : C.OK) (q : Nat → R) (n 
       · cases hx)
   exact Red.comp_sound (Red.comp_sound (Red.comp_sound (Red.comp_sound s3 z) s4) sc) s5
 
-theorem colRed_degSum (C : Cols R) (q : Nat → R) (n kb : Nat) :
-    degSum (colRed C q n kb).deg 0 (colRed C q n kb).N = kb + 3 * n := by
+theorem colRed_degSum (C : Cols R) (q : Nat → R) (n kb : Nat) (kbg : Nat → Nat)
+    (carry : BT R → Bool) :
+    degSum (colRed C q n kb kbg carry).deg 0 (colRed C q n kb kbg carry).N = kb + 3 * n := by
   simp only [colRed, Red.comp_degSum]
   show degSum _ 0 0 + degSum (fun _ => 1) 0 kb + degSum _ 0 0 + degSum (fun _ => 3) 0 n
     + degSum _ 0 0 = _
@@ -624,267 +820,5 @@ theorem selLeaf_mle (h2 : Char2 R) (S : SelCols R) (n : Nat) (r ρ : List R) (hr
   rfl
 
 end SelLeaves
-
-/-! ## 5. The mask reduction (step 9) -/
-
-section MaskSec
-
-variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-
-open Dsig.Spine.IntMulExponent (sqIter_mul sqIter_one')
-
-/-- The committed mask segment: `2^kb` slots of `2^9` bits, slot `c` the field element
-`q_c = Σ_{β < 512} bit_{β + 512 c} basis_β`; `LB` slots are used, slot `c` twisted `jc c` times. -/
-structure Mask (R : Type) where
-  kb : Nat
-  LB : Nat
-  jc : Nat → Nat
-  basis : Nat → R
-  mbit : Nat → Bool
-
-def Mask.tab (Mk : Mask R) : Nat → R := fun y => bitVal (Mk.mbit y)
-
-def Mask.q (Mk : Mask R) (c : Nat) : R := sumTo (fun β => mul (Mk.tab (β + 512 * c)) (Mk.basis β)) 512
-
-/-- The public weights of the leaf identity's mask side, `eq(ρ_v, c) basis_β`. -/
-def Mask.wA (Mk : Mask R) (ρ : List R) : Nat → R := fun y =>
-  if y / 512 < Mk.LB then mul (eqTab ρ (y / 512)) (Mk.basis (y % 512)) else zero
-
-/-- The public weights of the twisted mask value, `eq(γ, c) basis_β^(2^j_c)`. -/
-def Mask.wC (Mk : Mask R) (γ : List R) : Nat → R := fun y =>
-  if y / 512 < Mk.LB then mul (eqTab γ (y / 512)) (sqIter (Mk.basis (y % 512)) (Mk.jc (y / 512)))
-  else zero
-
-omit [DecidableEq R] in
-theorem sqIter_bitVal (b : Bool) (j : Nat) : sqIter (bitVal b : R) j = bitVal b := by
-  cases b
-  · exact Dsig.Spine.IntMulExponent.sqIter_zero' j
-  · exact sqIter_one' j
-
-omit [DecidableEq R] in
-/-- A sum over the used slots of a slot weight times the slot's value, as a sum over the mask's
-bits against public weights. -/
-theorem mask_linear (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (e : Nat → R) (f : Nat → Nat → R)
-    (hf : ∀ c, c < Mk.LB → e c = sumTo (fun β => mul (Mk.tab (β + 512 * c)) (f c β)) 512) :
-    sumTo e Mk.LB
-      = sumTo (fun y => mul (if y / 512 < Mk.LB then f (y / 512) (y % 512) else zero) (Mk.tab y))
-          (2 ^ (9 + Mk.kb)) := by
-  rw [Nat.pow_add, show 2 ^ 9 = 512 from rfl, sumTo_split _ 512,
-    sumTo_stop _ Mk.LB (fun c hc => sumTo_eq_zero _ fun β hβ => by
-      rw [show (β + 512 * c) / 512 = c by omega, ite_eq_right (by omega), LawfulCommRing.zero_mul])
-      _ hLB]
-  apply sumTo_congr
-  intro c hc
-  rw [hf c hc]
-  apply sumTo_congr
-  intro β hβ
-  rw [show (β + 512 * c) / 512 = c by omega, show (β + 512 * c) % 512 = β by omega, ite_eq_left hc,
-    mul_comm]
-
-omit [DecidableEq R] in
-theorem maskA_linear (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (ρ : List R) :
-    sumTo (fun c => mul (eqTab ρ c) (Mk.q c)) Mk.LB
-      = sumTo (fun y => mul (Mk.wA ρ y) (Mk.tab y)) (2 ^ (9 + Mk.kb)) := by
-  rw [mask_linear Mk hLB _ (fun c β => mul (eqTab ρ c) (Mk.basis β)) (fun c _ => by
-    rw [Mask.q, ← sumTo_mul_left']
-    exact sumTo_congr _ fun β _ => by rw [mul_left_comm' (eqTab ρ c)])]
-  rfl
-
-omit [DecidableEq R] in
-theorem maskC_linear (h2 : Char2 R) (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb) (γ : List R) :
-    sumTo (fun c => mul (eqTab γ c) (sqIter (Mk.q c) (Mk.jc c))) Mk.LB
-      = sumTo (fun y => mul (Mk.wC γ y) (Mk.tab y)) (2 ^ (9 + Mk.kb)) := by
-  rw [mask_linear Mk hLB _ (fun c β => mul (eqTab γ c) (sqIter (Mk.basis β) (Mk.jc c))) (fun c _ => by
-    rw [Mask.q, sqIter_sumTo' h2, ← sumTo_mul_left']
-    exact sumTo_congr _ fun β _ => by
-      rw [sqIter_mul, Mask.tab, sqIter_bitVal, mul_left_comm' (eqTab γ c)])]
-  rfl
-
-/-- The mask's two claims at the context `x`: the leaf identity's slot sum is `valA x` and the
-twisted slot sum is `Qv x`; their defects, batched by `η_m`. -/
-def Mask.defects {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R) (x : X) :
-    List R :=
-  [sub (valA x) (sumTo (fun c => mul (eqTab (rhoV x) c) (Mk.q c)) Mk.LB),
-   sub (Qv x) (sumTo (fun c => mul (eqTab (gam x) c) (sqIter (Mk.q c) (Mk.jc c))) Mk.LB)]
-
-/-- The weights of the batched mask claim, `wA + η_m wC`. -/
-def Mask.weights {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (c : X × R) : Nat → R :=
-  fun y => add (Mk.wA (rhoV c.1) y) (mul c.2 (Mk.wC (gam c.1) y))
-
-def Mask.terms {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (c : X × R) : List (Term R) :=
-  [(one, [Factor.full (Mk.weights rhoV gam c), Factor.full Mk.tab])]
-
-/-- The receiver's last check of the mask sum-check: the sent mask value `v` (step `tagF`) and
-its own weight extension. -/
-def maskFinal {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (o : (X × R) × List R × R)
-    (msg : List R) : Option ((X × R) × List R × R) :=
-  if o.2.1.length = 9 + Mk.kb ∧ o.2.2 = mul (mle (Mk.weights rhoV gam o.1) o.2.1) (msg.getD 0 zero)
-  then some (o.1, o.2.1, msg.getD 0 zero) else none
-
-/-- What the mask reduction ends in: the sent value is the mask segment's extension at `ρ_m`,
-the claim the polynomial commitment discharges. -/
-def Mask.out {X : Type} (Mk : Mask R) (ok : X → Bool) (o : (X × R) × List R × R) : Bool :=
-  ok o.1.1 && decide (o.2.1.length = 9 + Mk.kb) && decide (o.2.2 = mle Mk.tab o.2.1)
-
-/-- The mask reduction (step 9): `η_m`, then the quadratic sum-check of
-`Σ_y (wA + η_m wC)(y) bit(y)` over the mask's `kb + 9` variables (rounds of step `tagR`), the
-mask value (step `tagF`). -/
-def maskRed {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R) (ok : X → Bool)
-    (tagR tagF : Nat) : Red R X ((X × R) × List R × R) :=
-  (((powRed 2 (Mk.defects rhoV gam valA Qv) ok).comp
-    (Red.step 0 (fun c (_ : List R) => some (c, add (valA c.1) (mul c.2 (Qv c.1))))
-      (fun c => ok c.1 && decide (UniPoly.eval ⟨Mk.defects rhoV gam valA Qv c.1⟩ c.2 = zero)))).comp
-    (scRed tagR (9 + Mk.kb) (fun _ => 2) (Mk.terms rhoV gam) (fun c => ok c.1))).comp
-    (Red.step tagF (maskFinal Mk rhoV gam) (scOut (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)))
-
-/-- **The mask reduction.** If the leaf identity or the twisted mask value is false of the
-committed mask, the mask claim at the end is false except on at most `1 + 2 (kb + 9)` challenge
-values. Hypotheses: `h2` and `hLB` as for `colRed_sound`. -/
-theorem maskRed_sound {X : Type} (h2 : Char2 R) (Mk : Mask R) (hLB : Mk.LB ≤ 2 ^ Mk.kb)
-    (rhoV gam : X → List R) (valA Qv : X → R) (ok : X → Bool) (tagR tagF : Nat) :
-    (maskRed Mk rhoV gam valA Qv ok tagR tagF).Sound
-      (fun x => ok x && (Mk.defects rhoV gam valA Qv x).all (fun c => decide (c = zero)))
-      (Mk.out ok) := by
-  have pw := powRed_sound (R := R) 2 (Mk.defects rhoV gam valA Qv) ok (fun _ => Nat.le_refl _)
-  have st := Red.step_sound (R := R) 0 (fun c (_ : List R) => some (c, add (valA c.1) (mul c.2 (Qv c.1))))
-    (fun c : X × R => ok c.1 && decide (UniPoly.eval ⟨Mk.defects rhoV gam valA Qv c.1⟩ c.2 = zero))
-    (scIn (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)) (fun c _ b hb hout => by
-      cases hb
-      simp only [scIn, Bool.and_eq_true, decide_eq_true_eq] at hout
-      simp only [Bool.and_eq_true, decide_eq_true_eq]
-      refine ⟨hout.1, ?_⟩
-      have hcs : cubeSum (Mk.terms rhoV gam c) (9 + Mk.kb)
-          = add (sumTo (fun c' => mul (eqTab (rhoV c.1) c') (Mk.q c')) Mk.LB)
-              (mul c.2 (sumTo (fun c' => mul (eqTab (gam c.1) c') (sqIter (Mk.q c') (Mk.jc c'))) Mk.LB)) := by
-        rw [Mask.terms, cubeSum_single, maskA_linear Mk hLB, maskC_linear h2 Mk hLB,
-          ← sumTo_mul_left', ← sumTo_add]
-        apply sumTo_congr
-        intro y _
-        simp only [Mask.weights]
-        rw [right_distrib, mul_assoc]
-      have ht := hout.2
-      rw [hcs] at ht
-      show add (sub (valA c.1) _) (mul c.2 (add (sub (Qv c.1) _) (mul c.2 zero))) = zero
-      rw [LawfulCommRing.mul_zero, add_zero, LawfulCommRing.mul_sub, add_sub_sub_comm, ht,
-        LawfulCommRing.sub_self])
-  have sc := scRed_sound (R := R) tagR (9 + Mk.kb) (fun _ => 2) (Mk.terms rhoV gam) (fun c => ok c.1)
-    (fun c t ht f hf => by
-      simp only [Mask.terms, List.mem_singleton] at ht
-      subst ht
-      simp only [List.mem_cons, List.not_mem_nil, or_false] at hf
-      rcases hf with rfl | rfl <;> exact Factor.full_valid _)
-    (fun c t ht i => by
-      simp only [Mask.terms, List.mem_singleton] at ht
-      subst ht
-      simp [termDeg, Factor.full])
-  have fin := Red.step_sound (R := R) tagF (maskFinal Mk rhoV gam)
-    (scOut (9 + Mk.kb) (Mk.terms rhoV gam) (fun c => ok c.1)) (Mk.out ok) (fun o msg b hb hout => by
-      simp only [maskFinal] at hb
-      split at hb
-      · next hc =>
-        cases hb
-        simp only [Mask.out, Bool.and_eq_true, decide_eq_true_eq] at hout
-        simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
-        refine ⟨⟨hout.1.1, hc.1⟩, ?_⟩
-        rw [hc.2, Mask.terms, evalMle_single, hout.2]
-      · cases hb)
-  exact Red.comp_sound (Red.comp_sound (Red.comp_sound pw st) sc) fin
-
-theorem maskRed_degSum {X : Type} (Mk : Mask R) (rhoV gam : X → List R) (valA Qv : X → R)
-    (ok : X → Bool) (tagR tagF : Nat) :
-    degSum (maskRed Mk rhoV gam valA Qv ok tagR tagF).deg 0
-      (maskRed Mk rhoV gam valA Qv ok tagR tagF).N = 1 + 2 * (Mk.kb + 9) := by
-  simp only [maskRed, Red.comp_degSum]
-  show degSum (fun _ => 2 - 1) 0 1 + degSum _ 0 0 + degSum (fun _ => 2) 0 (9 + Mk.kb)
-    + degSum _ 0 0 = _
-  rw [degSum_const _ 2 (9 + Mk.kb) 0 (fun _ _ => rfl)]
-  simp only [degSum]
-  omega
-
-end MaskSec
-
-/-! ## 4. The base forest's batching (step 5) -/
-
-section Forest
-
-variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
-
-/-- The forest's batched root value `Σ_{k < 2^κ} eq(μ, k) Âbar_k`, padded trees (`k ≥ K`, all
-leaves one) contributing `1`. -/
-def forestValue (K : Nat) (μ : List R) (Ahat : Nat → R) : R :=
-  sumTo (fun k => mul (eqTab μ k) (if k < K then Ahat k else one)) (2 ^ μ.length)
-
-/-- The defects of the sent product bases at `r2`. -/
-def forestDefect {X : Type} (K : Nat) (abar : Nat → Nat → R) (r2 : X → List R) (Ahat : X → Nat → R)
-    (x : X) : Nat → R :=
-  fun k => if k < K then sub (Ahat x k) (mle (abar k) (r2 x)) else zero
-
-/-- The forest's batching (step 5): `μ` on `κ` coordinates, then the claim on the forest's root
-layer at `(r2, μ)`, the context `x` carried alongside. -/
-def forestBatch {X : Type} (n κ K : Nat) (abar : Nat → Nat → R)
-    (r2 : X → List R) (Ahat : X → Nat → R) (ok : X → Bool) : Red R X ((List R × R) × X) :=
-  (zeroRed κ (forestDefect K abar r2 Ahat) (fun x => ok x && decide ((r2 x).length = n))).comp
-    (Red.step 0 (fun o (_ : List R) => some ((r2 o.1 ++ o.2, forestValue K o.2 (Ahat o.1)), o.1))
-      (fun o => (ok o.1 && decide ((r2 o.1).length = n)) && decide (o.2.length = κ)
-        && decide (mle (forestDefect K abar r2 Ahat o.1) o.2 = zero)))
-
-/-- **The forest's batching.** If some sent product base `Âbar_k` is not `Abar_k~(r2)`, the
-forest root claim at `(r2, μ)` is false except on at most `κ` values. Hypothesis `hroot`: the
-forest's root layer is `Abar_k` on tree `k < K` and one on the padded trees `K ≤ k < 2^κ`,
-which `Dsig.Spine.IntMulSound.Plan.root_forest` proves for the multiplier's forest leaves. -/
-theorem forestBatch_sound {X : Type} (n κ ka K : Nat) (FL : Nat → R) (abar : Nat → Nat → R)
-    (hroot : ∀ x k, x < 2 ^ n → k < 2 ^ κ →
-      lay FL (n + κ) ka (x + 2 ^ n * k) = if k < K then abar k x else one)
-    (r2 : X → List R) (Ahat : X → Nat → R) (ok : X → Bool) :
-    (forestBatch n κ K abar r2 Ahat ok).Sound
-      (fun x => (ok x && decide ((r2 x).length = n)) && allZero (forestDefect K abar r2 Ahat x) κ)
-      (fun ac => treeIn FL (n + κ) ka ac.1 && (ok ac.2 && decide ((r2 ac.2).length = n))) :=
-  Red.comp_sound (zeroRed_sound κ _ _) (Red.step_sound 0 _ _ _ fun o _ b hb hout => by
-    cases hb
-    simp only [treeIn, Bool.and_eq_true, decide_eq_true_eq, List.length_append] at hout
-    obtain ⟨⟨hlen, hval⟩, hok, hr2⟩ := hout
-    simp only [Bool.and_eq_true, decide_eq_true_eq]
-    have hμ : o.2.length = κ := by omega
-    refine ⟨⟨⟨hok, hr2⟩, hμ⟩, ?_⟩
-    rw [mle_append, hr2] at hval
-    have hcol : ∀ k, k < 2 ^ κ → mle (fun lo => lay FL (n + κ) ka (lo + 2 ^ n * k)) (r2 o.1)
-        = if k < K then mle (abar k) (r2 o.1) else one := by
-      intro k hkκ
-      split
-      · next hk =>
-        apply mle_congr
-        intro lo hlo
-        rw [hr2] at hlo
-        rw [hroot lo k hlo hkκ, ite_eq_left hk]
-      · next hk =>
-        rw [← mle_const one (r2 o.1)]
-        apply mle_congr
-        intro lo hlo
-        rw [hr2] at hlo
-        rw [hroot lo k hlo hkκ, ite_eq_right hk]
-    rw [mle_congr o.2 (w := fun k => if k < K then mle (abar k) (r2 o.1) else one)
-        (fun k hk => hcol k (by rw [hμ] at hk; exact hk)),
-      ← sum_eq_mul_eq_mle] at hval
-    rw [← sum_eq_mul_eq_mle, forestValue] at *
-    rw [← LawfulCommRing.sub_self (sumTo (fun k => mul (eqTab o.2 k)
-      (if k < K then mle (abar k) (r2 o.1) else one)) (2 ^ o.2.length))]
-    conv => rhs; arg 1; rw [← hval]
-    rw [← sumTo_sub']
-    apply sumTo_congr
-    intro k _
-    unfold forestDefect
-    split
-    · rw [LawfulCommRing.mul_sub]
-    · rw [LawfulCommRing.mul_zero, LawfulCommRing.sub_self])
-
-theorem forestBatch_degSum {X : Type} (n κ K : Nat) (abar : Nat → Nat → R) (r2 : X → List R)
-    (Ahat : X → Nat → R) (ok : X → Bool) :
-    degSum (forestBatch n κ K abar r2 Ahat ok).deg 0 (forestBatch n κ K abar r2 Ahat ok).N = κ := by
-  simp only [forestBatch, Red.comp_degSum]
-  show degSum (fun _ => 1) 0 κ + degSum _ 0 0 = κ
-  rw [degSum_const _ 1 κ 0 (fun _ _ => rfl), Nat.mul_one]
-  rfl
-
-end Forest
 
 end Dsig.Spine.IntMulSound
