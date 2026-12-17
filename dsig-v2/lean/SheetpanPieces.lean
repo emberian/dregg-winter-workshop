@@ -7,6 +7,7 @@ import Dsig.Sheetpan.Work
 import Dsig.Sheetpan.Blocks
 import Dsig.Sheetpan.Leaf
 import Dsig.Sheetpan.Forest
+import Dsig.Sheetpan.Line
 
 /-!
 Emit the templates of `Dsig.Sheetpan` that `dsig-sheetpan` loads, and the
@@ -26,7 +27,11 @@ def consts : String :=
   line "PIN_VARS" PinGate.vars ++ line "PIN_STATIC" PinGate.static ++ line "PIN_TOTAL" PinGate.total ++
   line "TARGET_BASE" Target.base ++ line "TARGET_MAX_TRIPLES" Target.maxTriples ++
   line "FFT_CW_SLOT" Fft.cwOut ++ line "FFT_COEFFS_SLOT" Fft.coeffsOut ++ line "FFT_R0_SLOT" Fft.r0Out ++
-  line "FFT_R_COEFFS_SLOT" Fft.rCoeffsOut ++ line "BS_IND_TARGET_SLOT" Bs.indTarget
+  line "FFT_R_COEFFS_SLOT" Fft.rCoeffsOut ++ line "BS_IND_TARGET_SLOT" Bs.indTarget ++
+  line "LINE_VARS" Line.vars ++ line "LINE_CAP" Line.cap ++ line "LINE_OLD" Line.old ++
+  line "LINE_FRESH" Line.fresh ++ line "LINE_OUT" Line.out ++ line "LINE_QUOTIENT" Line.quot ++
+  line "LINE_T" Line.chal ++ line "LINE_CORRECTION" Line.corr ++ line "LINE_WEIGHT" Line.weight ++
+  line "LINE_ANSWER" Line.line ++ line "LINE_HORNER" Line.horner ++ line "LINE_CHUNK" Line.Bind.chunk
 
 def outputs : List (String × ByteArray) :=
   [("pin_gate.spg", PinGate.template.bytes), ("target.spg", Target.template.bytes),
@@ -35,6 +40,8 @@ def outputs : List (String × ByteArray) :=
    ("work.spg", Work.template.bytes), ("work_base.spg", Work.Base.template.bytes),
    ("blocks.spg", Blocks.template.bytes), ("leaf.spg", Leaf.template.bytes),
    ("forest_head.spg", Forest.head.bytes), ("forest_fibers.spg", Forest.fibers.bytes),
+   ("line.spg", Line.template.bytes), ("line_bind.spg", Line.Bind.template.bytes),
+   ("line_answers.spg", Line.Answers.template.bytes), ("line_publish.spg", Line.Publish.template.bytes),
    ("sheetpan_pieces.rs", consts.toUTF8)]
 
 def main (args : List String) : IO UInt32 := do

@@ -63,6 +63,33 @@ pub const LEAF: &[u8] = include_bytes!("../descriptors/leaf.spg");
 pub const FOREST_HEAD: &[u8] = include_bytes!("../descriptors/forest_head.spg");
 /// `Dsig.Sheetpan.Forest.fibers`: the tables' folded stage-0 fibers combined by the index weights.
 pub const FOREST_FIBERS: &[u8] = include_bytes!("../descriptors/forest_fibers.spg");
+/// `Dsig.Sheetpan.Line.template`: the rows of one line fold.
+pub const LINE: &[u8] = include_bytes!("../descriptors/line.spg");
+/// `Dsig.Sheetpan.Line.Bind.template`: a verified child's head, carry, fresh point and selectors tied to the fold.
+pub const LINE_BIND: &[u8] = include_bytes!("../descriptors/line_bind.spg");
+/// `Dsig.Sheetpan.Line.Answers.template`: the fold's proposed answers tied to the child verifier's.
+pub const LINE_ANSWERS: &[u8] = include_bytes!("../descriptors/line_answers.spg");
+/// `Dsig.Sheetpan.Line.Publish.template`: the kind, size and carry of a Step or Join statement.
+pub const LINE_PUBLISH: &[u8] = include_bytes!("../descriptors/line_publish.spg");
+
+/// Install template `bytes` at parameter words `ps` with piece-local
+/// segment `i` at `segs[i]`, decoding it once per `cache`.
+pub fn install_with(
+    cache: &'static std::sync::OnceLock<Result<Template, String>>,
+    bytes: &[u8],
+    ps: &[u64],
+    layout: &Layout,
+    segs: &[SegId],
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    cache
+        .get_or_init(|| Template::decode(bytes))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .piece(ps)?
+        .install(layout, segs, words, spec)
+}
 
 const MAGIC: u64 = 0x3147_5053;
 const DEPTH: usize = 64;

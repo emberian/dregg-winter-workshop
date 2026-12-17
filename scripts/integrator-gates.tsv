@@ -275,3 +275,4 @@ evmlift-data	path:consensus/ethcap	test:recording	-	committed_recordings_verify_
 evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-
 solcap	path:consensus/solcap	bin:solcap	-	block::tests::	light	-	-
 sp-comb	dsig-sheetpan	lib	-	work::tests::join_of	light	-	-
+sp-step	dsig-sheetpan	lib	-	line_gate::	light	-	-

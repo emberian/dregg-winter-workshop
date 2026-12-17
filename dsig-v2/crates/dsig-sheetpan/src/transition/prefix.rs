@@ -11,7 +11,7 @@ use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
 use dsig_slab::{Layout, SelfShoutProof, SlabOpening};
 use crate::keccak_gkr::packed::SEGMENT_VARS;
-use crate::structured::{LinkRangeRule, RowBinExtLin as L, RowBinExtRegion};
+use crate::structured::{LinkRangeRule, RowBinExtRegion};
 use crate::transcript_tape::TranscriptRecorder;
 use dsig_keccak_gkr::Variant;
 use dsig_slab::SegId;
