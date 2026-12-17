@@ -211,29 +211,7 @@ theorem checkedInput (tok : CheckedToken w) (ser : CheckedSerialized n b w srcW 
 
 #assert_std_axioms checkedInput
 
-/-! ## The two balance stores -/
-
-theorem read_apart (b : ByteArray) (x y : UInt64) (p : Nat)
-    (h₁ : p + 8 ≤ 160 ∨ 168 ≤ p) (h₂ : p + 8 ≤ 21088 ∨ 21096 ≤ p) :
-    readU64LE (write64 (write64 b 160 x) 21088 y) p = readU64LE b p := by
-  unfold write64
-  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 21088 + 8 ≤ p ∨ p + 8 ≤ 21088; omega),
-    Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 160 + 8 ≤ p ∨ p + 8 ≤ 160; omega)]
-
-theorem get_apart (b : ByteArray) (x y : UInt64) (p : Nat)
-    (h₁ : p < 160 ∨ 168 ≤ p) (h₂ : p < 21088 ∨ 21096 ≤ p) :
-    (write64 (write64 b 160 x) 21088 y).get! p = b.get! p := by
-  rw [write64_outside _ _ (by unfold within64; omega), write64_outside _ _ (by unfold within64; omega)]
-
-theorem read_debit (b : ByteArray) (x y : UInt64) (size : 168 ≤ b.size) :
-    readU64LE (write64 (write64 b 160 x) 21088 y) 160 = x := by
-  unfold write64
-  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 21088 + 8 ≤ 160 ∨ 160 + 8 ≤ 21088; omega)]
-  exact read64_write64 b 160 x size
-
-theorem read_credit (b : ByteArray) (x y : UInt64) (size : 21096 ≤ b.size) :
-    readU64LE (write64 (write64 b 160 x) 21088 y) 21088 = y :=
-  read64_write64 _ 21088 y (by rw [write64_size]; exact size)
+/-! ## The output records -/
 
 /-- A token record whose reads other than the balance word are unchanged,
     whose balance word is the new image's and whose image words other than
@@ -346,40 +324,40 @@ theorem checked_executes {elf : ByteArray} (c : CheckedCertificate elf) (tok : C
     refine {
       size := by rw [write64_size, write64_size]; exact ser.size
       bounded := by rw [write64_size, write64_size]; exact ser.bounded
-      count := by rw [get_apart _ _ _ _ (by omega) (by omega)]; exact ser.count
-      srcLen := by rw [read_apart _ _ _ _ (by omega) (by omega)]; exact ser.srcLen
-      mintMark := by rw [get_apart _ _ _ _ (by omega) (by omega)]; exact ser.mintMark
-      mintLen := by rw [read_apart _ _ _ _ (by omega) (by omega)]; exact ser.mintLen
-      dstMark := by rw [get_apart _ _ _ _ (by omega) (by omega)]; exact ser.dstMark
-      dstLen := by rw [read_apart _ _ _ _ (by omega) (by omega)]; exact ser.dstLen
-      authMark := by rw [get_apart _ _ _ _ (by omega) (by omega)]; exact ser.authMark
-      authLen := by rw [read_apart _ _ _ _ (by omega) (by omega)]; exact ser.authLen
+      count := by rw [get_after _ _ _ _ (by omega) (by omega)]; exact ser.count
+      srcLen := by rw [read_after _ _ _ _ (by omega) (by omega)]; exact ser.srcLen
+      mintMark := by rw [get_after _ _ _ _ (by omega) (by omega)]; exact ser.mintMark
+      mintLen := by rw [read_after _ _ _ _ (by omega) (by omega)]; exact ser.mintLen
+      dstMark := by rw [get_after _ _ _ _ (by omega) (by omega)]; exact ser.dstMark
+      dstLen := by rw [read_after _ _ _ _ (by omega) (by omega)]; exact ser.dstLen
+      authMark := by rw [get_after _ _ _ _ (by omega) (by omega)]; exact ser.authMark
+      authLen := by rw [read_after _ _ _ _ (by omega) (by omega)]; exact ser.authLen
       authLenWord := ser.authLenWord
-      signer := by rw [get_apart _ _ _ _ (by omega) (by omega)]; exact ser.signer
+      signer := by rw [get_after _ _ _ _ (by omega) (by omega)]; exact ser.signer
       ixLen := by
-        rw [read_apart _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
+        rw [read_after _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
         exact ser.ixLen
       tag := by
-        rw [get_apart _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
+        rw [get_after _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
         exact ser.tag
       amount := by
-        rw [read_apart _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
+        rw [read_after _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
         exact ser.amount
       decimals := by
-        rw [get_apart _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
+        rw [get_after _ _ _ _ (by unfold checkedIx; omega) (by unfold checkedIx; omega)]
         exact ser.decimals
       authKey := fun i hi => by
-        rw [read_apart _ _ _ _ (by omega) (by omega)]; exact ser.authKey i hi
+        rw [read_after _ _ _ _ (by omega) (by omega)]; exact ser.authKey i hi
       src := imageAt_carry ser.src (fun j hj ne => by simpa only [Nat.zero_add] using tok.srcFrame j hj ne)
-        (fun p lo hi ap => read_apart _ _ _ _ (by omega) (by omega))
-        (get_apart _ _ _ _ (by omega) (by omega))
-        (read_debit _ _ _ (by omega))
+        (fun p lo hi ap => read_after _ _ _ _ (by omega) (by omega))
+        (get_after _ _ _ _ (by omega) (by omega))
+        (read_debit _ _ _ (by omega) (by omega))
       mint := ser.mint.carry tok.mintFrame
-        (fun p lo hi => read_apart _ _ _ _ (by omega) (by omega))
-        (get_apart _ _ _ _ (by omega) (by omega))
+        (fun p lo hi => read_after _ _ _ _ (by omega) (by omega))
+        (get_after _ _ _ _ (by omega) (by omega))
       dst := imageAt_carry ser.dst tok.dstFrame
-        (fun p lo hi ap => read_apart _ _ _ _ (by omega) (by omega))
-        (get_apart _ _ _ _ (by omega) (by omega))
+        (fun p lo hi ap => read_after _ _ _ _ (by omega) (by omega))
+        (get_after _ _ _ _ (by omega) (by omega))
         (read_credit _ _ _ (by omega)) }
   · intro j hs hd
     change (transferChecked b 0x200001000 r2).data.get! j = b.get! j

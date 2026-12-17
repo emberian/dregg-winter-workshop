@@ -59,13 +59,6 @@ structure MintImage (w : Nat → Word) (o : Nat) : Prop where
   tail : w (o + 11) &&& 0xffffffffffff0000#64 = 0#64
   program : ∀ i, i < 4 → w (o + 13 + i) = Transfer.programWord i
 
-/-- A token account image at `o`, `Transfer.Image`, with the constant one at `one`. -/
-def tokenImageRows (one o helper : Nat) : List WordAndRow :=
-  addRows helper one o ++
-  [WordAndRow.eqLin (wd (o + 22)) (WordLin.const 0#64),
-   ⟨wd (o + 21), WordLin.const 0xffffff0000000000#64, WordLin.const 0#64⟩] ++
-  (List.range 4).map (fun i => WordAndRow.eqLin (wd (o + 23 + i)) (WordLin.const (Transfer.programWord i)))
-
 /-- A mint image at `o`, `MintImage`, with the constant one at `one`. -/
 def mintImageRows (one o helper : Nat) : List WordAndRow :=
   addRows helper one o ++
@@ -90,7 +83,8 @@ def checkedRows : List WordAndRow :=
    ⟨wd (srcW + 10), WordLin.const 0xff#64, WordLin.const 0#64⟩,
    ⟨WordLin.shift (mintW + 6) (.srl 32), WordLin.const 0xff#64, wd decimalsW⟩,
    ⟨WordLin.shift (mintW + 6) (.srl 40), WordLin.const 0xff#64, WordLin.const 1#64⟩] ++
-  tokenImageRows oneW srcW 177 ++ mintImageRows oneW mintW 178 ++ tokenImageRows oneW dstW 179 ++
+  Transfer.imageRows oneW srcW 177 ++ mintImageRows oneW mintW 178 ++
+  Transfer.imageRows oneW dstW 179 ++
   addRows (srcOutW + 9) amountW (srcW + 9) ++
   [Transfer.wrapAdd (dstW + 9) amountW (dstOutW + 9)] ++
   Transfer.frameRows srcOutW srcW ++ mintFrameRows mintOutW mintW ++
@@ -132,43 +126,10 @@ structure CheckedToken (w : Nat → Word) : Prop where
   mintFrame : ∀ j, j < 21 → w (mintOutW + j) = w (mintW + j)
   dstFrame : ∀ j, j < 31 → j ≠ 9 → w (dstOutW + j) = w (dstW + j)
 
-private theorem forall_range_map {n : Nat} {f : Nat → WordAndRow} {w : Nat → Word} :
-    (∀ r ∈ (List.range n).map f, r.Sat w) ↔ ∀ i, i < n → (f i).Sat w := by
-  simp only [List.mem_map, List.mem_range, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
-
-private theorem frameRows_eq (out pre : Nat) : Transfer.frameRows out pre =
-    ((List.range 31).filter (· ≠ 9)).map fun j =>
-      WordAndRow.eqLin (WordLin.word (out + j)) (WordLin.word (pre + j)) := rfl
-
-private theorem frameRows_iff {out pre : Nat} {w : Nat → Word} :
-    (∀ r ∈ Transfer.frameRows out pre, r.Sat w) ↔
-      ∀ j, j < 31 → j ≠ 9 → w (out + j) = w (pre + j) := by
-  rw [frameRows_eq]
-  constructor
-  · intro h j lt ne
-    have := h _ (List.mem_map.2 ⟨j, List.mem_filter.2 ⟨List.mem_range.2 lt, by simpa using ne⟩, rfl⟩)
-    simpa only [WordAndRow.sat_eqLin_iff, WordLin.eval_word] using this
-  · intro h r mem
-    obtain ⟨j, hj, rfl⟩ := List.mem_map.1 mem
-    obtain ⟨lt, ne⟩ := List.mem_filter.1 hj
-    simp only [WordAndRow.sat_eqLin_iff, WordLin.eval_word]
-    exact h j (List.mem_range.1 lt) (by simpa using ne)
-
-private theorem tokenImageRows_sound {one o helper : Nat} {w : Nat → Word} (unit : w one = 1#64)
-    (h : ∀ r ∈ tokenImageRows one o helper, r.Sat w) : Transfer.Image w o := by
-  simp only [tokenImageRows, List.forall_mem_append, List.forall_mem_cons, List.not_mem_nil,
-    false_imp_iff, implies_true, and_true, forall_range_map, addRows_iff,
-    WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const] at h
-  obtain ⟨⟨live, exec, tail⟩, program⟩ := h
-  rw [WordAndRow.sat_iff] at tail
-  simp only [WordLin.eval_const, WordLin.eval_word] at tail
-  have u : (w one).toNat = 1 := by rw [unit]; rfl
-  exact ⟨by omega, exec, tail, program⟩
-
 private theorem mintImageRows_sound {one o helper : Nat} {w : Nat → Word} (unit : w one = 1#64)
     (h : ∀ r ∈ mintImageRows one o helper, r.Sat w) : MintImage w o := by
   simp only [mintImageRows, List.forall_mem_append, List.forall_mem_cons, List.not_mem_nil,
-    false_imp_iff, implies_true, and_true, forall_range_map, addRows_iff,
+    false_imp_iff, implies_true, and_true, Transfer.forall_range_map, addRows_iff,
     WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const] at h
   obtain ⟨⟨live, exec, tail⟩, program⟩ := h
   rw [WordAndRow.sat_iff] at tail
@@ -179,7 +140,8 @@ private theorem mintImageRows_sound {one o helper : Nat} {w : Nat → Word} (uni
 /-- **Every satisfying trace is a TransferChecked.** -/
 theorem checkedRows_sound {w : Nat → Word} (h : ∀ r ∈ checkedRows, r.Sat w) : CheckedToken w := by
   simp only [checkedRows, mintFrameRows, List.forall_mem_append, List.forall_mem_cons,
-    List.not_mem_nil, false_imp_iff, implies_true, and_true, forall_range_map, frameRows_iff,
+    List.not_mem_nil, false_imp_iff, implies_true, and_true, Transfer.forall_range_map,
+    Transfer.frameRows_iff,
     addRows_iff, WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word,
     WordLin.eval_const, WordLin.eval_xor] at h
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨one, pos⟩, z⟩, nz⟩, mint⟩, owner⟩, mintKey⟩, ⟨s, d, del, dec, ini⟩⟩,
@@ -188,8 +150,8 @@ theorem checkedRows_sound {w : Nat → Word} (h : ∀ r ∈ checkedRows, r.Sat w
   simp only [WordLin.eval_shift, WordLin.eval_const, WordLin.eval_word, eval_srl32,
     eval_srl40] at s d del dec ini
   have unit : (w oneW).toNat = 1 := by rw [one]; rfl
-  refine ⟨by omega, ?_, mint, owner, mintKey, s, d, del, dec, ini, tokenImageRows_sound one si,
-    mintImageRows_sound one mi, tokenImageRows_sound one di, by omega,
+  refine ⟨by omega, ?_, mint, owner, mintKey, s, d, del, dec, ini, Transfer.imageRows_sound one si,
+    mintImageRows_sound one mi, Transfer.imageRows_sound one di, by omega,
     Transfer.wrapAdd_sound credit, sf, mf, df⟩
   intro eq
   rw [eq] at z
