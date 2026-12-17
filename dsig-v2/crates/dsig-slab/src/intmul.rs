@@ -925,7 +925,8 @@ impl Group {
     fn var_leaves(&self, bw: &[&[Vec<u64>]], bases: Vec<Vec<BinExt>>, log_n: usize) -> Vec<BinExt> {
         let kb = self.plan.kb;
         let rows = 1usize << log_n;
-        let mut leaves = vec![BinExt::ONE; rows << kb];
+        // Ones everywhere, first touched by the workers; the columns are written below.
+        let mut leaves = par::fill_vec(rows << kb, BinExt::ONE, 1 << 14, |_, _| ());
         let mut sq = vec![BinExt::ZERO; rows];
         for ((p, b), mut pw) in self.plan.prods.iter().zip(bw).zip(bases) {
             for i in 0..p.b.bits {
@@ -1094,19 +1095,17 @@ struct FixedCol<'a> {
 /// The leaves of a fixed-base tree of `2^k` columns over `rows` rows: the columns `cols`, ones
 /// elsewhere.
 fn fixed_leaves(rows: usize, k: usize, cols: &[FixedCol<'_>]) -> Vec<BinExt> {
-    let mut leaves = vec![BinExt::ONE; rows << k];
     let mut by_col = vec![usize::MAX; 1 << k];
     for (i, c) in cols.iter().enumerate() {
         by_col[c.col] = i;
     }
-    par::for_each_aligned_chunk_mut(&mut leaves, rows, 1, |at, chunk| {
+    par::fill_vec_aligned(rows << k, BinExt::ONE, rows, 1, |at, chunk| {
         for (q, col) in chunk.chunks_mut(rows).enumerate() {
             if let Some(c) = cols.get(by_col[at / rows + q]) {
                 select_column(col, c.word, c.bit, c.constant);
             }
         }
-    });
-    leaves
+    })
 }
 
 /// `sum_{x < count} eq[x] bit[x, s]` for every bit `s` of the run's words `words`.
@@ -1489,9 +1488,7 @@ fn leaf_slot(s: usize, k: usize) -> usize {
 
 /// `a[y] * b[y]`.
 fn mul_par(a: &[BinExt], b: &[BinExt]) -> Vec<BinExt> {
-    let mut dst = vec![BinExt::ZERO; a.len()];
-    par::for_each_chunk_mut(&mut dst, GRAIN, |off, chunk| mul_slice(&a[off..off + chunk.len()], &b[off..off + chunk.len()], chunk));
-    dst
+    par::fill_vec(a.len(), BinExt::ZERO, GRAIN, |off, chunk| mul_slice(&a[off..off + chunk.len()], &b[off..off + chunk.len()], chunk))
 }
 
 /// `[sum w a0 b0, sum w (a0 + a1)(b0 + b1)]` over the pairs of `a`, `b`.
@@ -1543,9 +1540,7 @@ fn c02_par(a: &[BinExt], b: &[BinExt]) -> [BinExt; 2] {
 }
 
 fn fold_par(src: &[BinExt], r: BinExt) -> Vec<BinExt> {
-    let mut dst = vec![BinExt::ZERO; src.len() / 2];
-    par::for_each_chunk_mut(&mut dst, GRAIN, |off, chunk| fold_slice(&src[2 * off..2 * (off + chunk.len())], r, chunk));
-    dst
+    par::fill_vec(src.len() / 2, BinExt::ZERO, GRAIN, |off, chunk| fold_slice(&src[2 * off..2 * (off + chunk.len())], r, chunk))
 }
 
 /// `w[k] = v[2k] + v[2k + 1]`: the `eq` table of a point without its first coordinate.
@@ -1816,8 +1811,7 @@ impl IntMulCo {
             .collect();
 
         // `w[x lb + c] = W_c(x)`; its sum over `c` is the multilinear `u`.
-        let mut w = vec![BinExt::ZERO; lb << n];
-        par::for_each_aligned_chunk_mut(&mut w, lb * ROW_BLOCK, 1, |off, chunk| {
+        let w = par::fill_vec_aligned(lb << n, BinExt::ZERO, lb * ROW_BLOCK, 1, |off, chunk| {
             let mut e = [BinExt::ZERO; ROW_BLOCK];
             let mut tmp = [BinExt::ZERO; ROW_BLOCK];
             for (q, block) in chunk.chunks_mut(lb * ROW_BLOCK).enumerate() {
@@ -1840,6 +1834,7 @@ impl IntMulCo {
                 }
             }
         });
+        let mut w = w;
         let mut u = par::map_range(1usize << n, 64, |x| w[x * lb..(x + 1) * lb].iter().fold(BinExt::ZERO, |acc, &v| acc ^ v));
         let mut ab: Vec<Vec<BinExt>> = abar.to_vec();
         // The bit columns after the first round, `bf[x lb + c]`.
@@ -1891,20 +1886,17 @@ impl IntMulCo {
             point.push(r);
 
             let fold_rows = |src: &[BinExt]| {
-                let mut dst = vec![BinExt::ZERO; pairs * lb];
-                par::for_each_aligned_chunk_mut(&mut dst, lb, 8, |off, chunk| {
+                par::fill_vec_aligned(pairs * lb, BinExt::ZERO, lb, 8, |off, chunk| {
                     for (q, row) in chunk.chunks_exact_mut(lb).enumerate() {
                         let p = off / lb + q;
                         fold_pair_slice(&src[2 * p * lb..(2 * p + 1) * lb], &src[(2 * p + 1) * lb..(2 * p + 2) * lb], r, row);
                     }
-                });
-                dst
+                })
             };
             bf = if round == 0 {
                 // `b0 + r (b0 + b1)` for the four values of `(b0, b1)`.
                 let sel = [BinExt::ZERO, BinExt::ONE ^ r, r, BinExt::ONE];
-                let mut dst = vec![BinExt::ZERO; pairs * lb];
-                par::for_each_aligned_chunk_mut(&mut dst, lb, 8, |off, chunk| {
+                par::fill_vec_aligned(pairs * lb, BinExt::ZERO, lb, 8, |off, chunk| {
                     for (q, row) in chunk.chunks_exact_mut(lb).enumerate() {
                         let p = off / lb + q;
                         for (slot, col) in row.iter_mut().zip(cols) {
@@ -1913,8 +1905,7 @@ impl IntMulCo {
                             *slot = sel[((b0 & 1) | ((b1 & 1) << 1)) as usize];
                         }
                     }
-                });
-                dst
+                })
             } else {
                 fold_rows(&bf)
             };
