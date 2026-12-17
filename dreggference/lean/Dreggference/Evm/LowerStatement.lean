@@ -12,6 +12,20 @@ the path's data and leaves the storage equal to the entry storage with the publi
 words written at the published write keys, in order.
 
 Public words are read four at a time, least significant limb first (`pubNat`).
+
+## Execution and state access
+
+A call's effect on the state root has two parts. *State access*: every account and storage
+word the call reads is an opening of the pre-state trie (the account leaf for the code hash,
+nonce, balance and storage root; each storage slot under that storage root), and the post-state
+root is those tries with the written leaves replaced along the same paths. *Execution*: the
+relation from the read words and the call to the written words, the returned data, the logs
+and the gas used. `path_statement` is the execution part, with the state access at its
+boundary: the read keys and words and the written keys and words are public, so the openings
+are checked at exactly those keys. A read whose slot is known needs no execution once the view
+is lifted (`Weth9.balanceOf_rel` says `balanceOf` returns the slot `keccak(owner ‖ 3)`); a
+write, a condition, a key computed from storage, and the gas charged to the sender all need
+the relation.
 -/
 
 namespace Dreggference.Evm.Sym
