@@ -1151,6 +1151,26 @@ def frobBy (f : Nat) (x : BinExtLin) : BinExtLin :=
 def scale (k : BinExt320) (x : BinExtLin) : BinExtLin :=
   ⟨k * x.constVal, x.terms.map fun t => ⟨t.slot, t.frob, k * t.coef⟩⟩
 
+/-- `scale` as compiled code runs it: a factor of one returns the form unchanged instead of
+multiplying every coefficient by one in the list model of `BinExt320`. -/
+def scaleFast (k : BinExt320) (x : BinExtLin) : BinExtLin :=
+  if k = 1 then x else scale k x
+
+@[csimp] theorem scale_eq_scaleFast : @scale = @scaleFast := by
+  funext k x
+  unfold scaleFast
+  split
+  · next h =>
+    subst h
+    obtain ⟨c, ts⟩ := x
+    have h1 : ∀ a : BinExt320, (1 : BinExt320) * a = a := Dsig.Piop.LawfulCommRing.one_mul
+    simp only [scale, h1]
+    congr 1
+    induction ts with
+    | nil => rfl
+    | cons t ts ih => simp only [List.map_cons, ih]
+  · rfl
+
 /-- `c + Σ_i κ_i · env[a_i]^(2^{f_i})` for the terms `(a_i, f_i, κ_i)`. -/
 def ofTerms (c : BinExt320) (env : List BinExtLin) (ts : List (Nat × Nat × BinExt320)) : BinExtLin :=
   ts.foldl (fun acc t => add acc (scale t.2.2 (frobBy t.2.1 (env.getD t.1 (const 0))))) (const c)
