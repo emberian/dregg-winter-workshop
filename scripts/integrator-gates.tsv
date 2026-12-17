@@ -260,6 +260,7 @@ runtime	panzk-zkvm	test:cell_tab	-	tab_cell_is_called_proved_forked_and_adopted	
 runtime	panzk-zkvm	test:cell_kit	-	a_voice_cell_is_opened_speaks_in_order_and_is_proved a_capability_is_minted_derived_and_exercised_only_when_vouched	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_kit	-	a_voice_turn_costs a_capability_turn_costs an_escrow_turn_costs	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime	panzk-zkvm	test:cell_kit	-	a_derived_capability_is_exercised_once_after_a_join_with_its_parent	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
+runtime	panzk-zkvm	test:cell_home	-	a_voice_a_capability_and_an_escrow_are_cells_of_one_home_registration	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 runtime-hash	panzk-zkvm	test:cell_kit	-	an_escrow_pins_the_chain_id_its_class_computes	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 authmesh	qsag-cred	lib	-	tab::tests::tab_sibling_double_grant tab::tests::tab_delegation_tree_ceiling tab::tests::tab_rolling_lease tab::tests::tab_ten_worker_fanout tab::tests::tab_payword_caveats tab::tests::partitioned_counters_spend_locally	light	-	-
 toolcalls	dregg-toolcall	lib	-	tests::	light	-	-

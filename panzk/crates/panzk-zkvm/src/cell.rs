@@ -346,7 +346,8 @@ impl Cell {
     /// under the verified context `ctx`, as the call signed at the cell's
     /// sequence number `seq` whose digest is `signed`. The words are the
     /// layout every kit class reads: the tag, the caller, the principal the
-    /// operation is done for, the first unit and the end of the grant's
+    /// operation is done for (its grant bit is the tag's low byte: a home
+    /// tag is `class * 256 + operation`, `PanZk.Bushel.Kit.home`), the first unit and the end of the grant's
     /// slice, the verified era, `seq`, the second signer `co` (zero for
     /// none), then the operands, zero filled. The turn also publishes
     /// `signed` as seven words no program reads, so a receiver that holds
@@ -379,7 +380,7 @@ impl Cell {
         args.extend([
             u64::from(tag),
             ctx.caller(),
-            ctx.acts_for(tag),
+            ctx.acts_for(tag % 256),
             ctx.grant().offset,
             ctx.slice_end(),
             ctx.verified_era(),
