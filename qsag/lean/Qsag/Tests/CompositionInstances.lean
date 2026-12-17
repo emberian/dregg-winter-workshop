@@ -983,26 +983,34 @@ theorem foreign_label_reprogram_instance :
     runOracle (fun x => toyOracle (formatted muLabel x)) twoQueryGame :=
   isolated_game_zero_drift toyOracle 0 muLabel hemMsgLabel [1] (by decide) (by decide)
     (by decide) twoQueryGame
+/-- For any oracle that is nonzero on the reprogrammed query, reprogramming it to `0` under the
+    game's own label changes the two-query game's output. -/
+private theorem same_label_reprogram_changes_game_of (o : List UInt8 → Nat)
+    (hpos : o (formatted muLabel [1]) ≠ 0) :
+    ¬ (runOracle (fun x => reprogramAt o (formatted muLabel [1]) 0
+      (formatted muLabel x)) twoQueryGame =
+    runOracle (fun x => o (formatted muLabel x)) twoQueryGame) := by
+  have h1 : formatted muLabel [2, 3] ≠ formatted muLabel [1] := by
+    rw [formatted.public_eqs, formatted.public_eqs]
+    intro h
+    exact absurd (List.append_cancel_left h) (by decide)
+  simp only [twoQueryGame, runOracle.public_eqs, reprogramAt.public_eqs, eq_self, h1, ↓reduceIte,
+    Nat.zero_mul, Nat.zero_add]
+  intro h
+  generalize o (formatted muLabel [1]) = a at h hpos
+  generalize o (formatted muLabel [2, 3]) = b at h
+  omega
+
 /-- Reprogramming the same query under the game's own label changes its output. -/
 theorem same_label_reprogram_changes_game :
     ¬ (runOracle (fun x => reprogramAt toyOracle (formatted muLabel [1]) 0
       (formatted muLabel x)) twoQueryGame =
     runOracle (fun x => toyOracle (formatted muLabel x)) twoQueryGame) := by
-  have h1 : formatted muLabel [2, 3] ≠ formatted muLabel [1] := by
-    rw [formatted.public_eqs, formatted.public_eqs]
-    intro h
-    exact absurd (List.append_cancel_left h) (by decide)
-  have hpos : toyOracle (formatted muLabel [1]) ≠ 0 := by
-    rw [formatted.public_eqs]
-    unfold toyOracle
-    rw [List.foldl_append]
-    exact Nat.succ_ne_zero _
-  simp only [twoQueryGame, runOracle.public_eqs, reprogramAt.public_eqs, eq_self, h1, ↓reduceIte,
-    Nat.zero_mul, Nat.zero_add]
-  intro h
-  generalize toyOracle (formatted muLabel [1]) = a at h hpos
-  generalize toyOracle (formatted muLabel [2, 3]) = b at h
-  omega
+  apply same_label_reprogram_changes_game_of
+  rw [formatted.public_eqs]
+  unfold toyOracle
+  rw [List.foldl_append]
+  exact Nat.succ_ne_zero _
 end Cross
 
 -- Audited here and now: every instance that does not kernel-execute a sealed primitive.
