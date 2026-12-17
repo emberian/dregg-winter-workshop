@@ -131,6 +131,7 @@ def soundnessAt (r : Row) (e : Frac) : Frac :=
   | .classical128 => classicalRomEnvelope e
   | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds e
   | .common128 => e
+  | .everyday80 => Row.everyday80Envelope r.challengeRounds e
 
 def levelOkAt (r : Row) (l mca : Nat) : Bool :=
   let e := rbrAt r l mca
@@ -355,12 +356,14 @@ def rustTarget : Target → String
   | .qrom128 => "Qrom128"
   | .qrom148 => "Qrom148"
   | .common128 => "Common128"
+  | .everyday80 => "Everyday80"
 
 def leanTarget : Target → String
   | .classical128 => ".classical128"
   | .qrom128 => ".qrom128"
   | .qrom148 => ".qrom148"
   | .common128 => ".common128"
+  | .everyday80 => ".everyday80"
 
 def commaList (xs : List Nat) : String := ", ".intercalate (xs.map toString)
 

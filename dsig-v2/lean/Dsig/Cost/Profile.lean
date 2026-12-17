@@ -8,7 +8,9 @@ import Dsig.Cost.Solana
 
 Two things decide what an opening's row should minimise, and neither is the size alone.
 
-**The profile.** `Target.common128` (`Dsig.ConcreteSecurity.BinPcsPlan`) is the level other
+**The tiers.** `Target.everyday80` is the default hiding tier by its own definition (both query
+budgets, 32-byte digests); `Target.classical128` the stricter named tier at 48 bytes; and
+`Target.common128` (`Dsig.ConcreteSecurity.BinPcsPlan`) is the level other
 deployed hash-based systems report and the Ethereum Foundation's zkEVM requirement asks for the
 end of 2026 (`soundcalc`: 128-bit provable security, the least round-by-round level over the
 rounds, in the unique-decoding or Johnson regime, grinding added in full to the query round,
@@ -103,14 +105,17 @@ def solOpening (r : Row) (bytes : Nat) : Nat × Nat :=
 /-- Intrinsic calldata gas of a proof's bytes, every byte nonzero. -/
 def evmCalldataGas (bytes : Nat) : Nat := 16 * bytes
 
-/-- One line of the profile table: the row, its expected bytes, one-core prover milliseconds,
-Solana opening compute units and upload transactions, calldata gas. -/
-def line (label : String) (x : Option (Row × Float)) : String :=
+/-- One line of the profile table: the row, one-core prover milliseconds, and at each digest width
+of `digests` (the row's own first) its expected bytes, Solana opening compute units and upload
+transactions, and calldata gas. -/
+def line (label : String) (x : Option (Row × Float)) (digests : List Nat := [32, 40, 48]) : String :=
   match x with
   | none => s!"{label}\tnone"
-  | some (r, b) =>
-    let bytes := b.round.toUInt64.toNat
-    let (cu, txs) := solOpening r bytes
-    s!"{label}\trate=1/{2 ^ r.logInvRate}\tfolds={r.folds}\tfinal={r.finalVars}\tpow={r.powBits}\tq={r.queries}\tbytes={bytes}\tprover_ms={proverPs r / 1000000000}\tsol_cu={cu}\tsol_txs={txs}\tcalldata_gas={evmCalldataGas bytes}"
+  | some (r, _) =>
+    let cols := (r.target.digestBytes :: digests.filter (· != r.target.digestBytes)).map fun d =>
+      let bytes := ((⟨r, .merged, .full⟩ : Opening).expectedBytes 1 d).total.round.toUInt64.toNat
+      let (cu, txs) := solOpening r bytes
+      s!"d{d}:bytes={bytes},sol_cu={cu},sol_txs={txs},calldata_gas={evmCalldataGas bytes}"
+    s!"{label}\trate=1/{2 ^ r.logInvRate}\tfolds={r.folds}\tfinal={r.finalVars}\tpow={r.powBits}\tq={r.queries}\tprover_ms={proverPs r / 1000000000}\t" ++ "\t".intercalate cols
 
 end Dsig.Cost.Profile

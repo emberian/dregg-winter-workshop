@@ -1,4 +1,5 @@
 import Dsig.Spine.BinPcsBridge
+import Dsig.ConcreteSecurity.BinZkPlan
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -57,12 +58,20 @@ Foundation's zkEVM requirement asks (128-bit provable security as `soundcalc` es
 end of 2026): every round's round-by-round error at most `2^-128` in a proven decoding regime (here
 the Johnson radius with the `[CWYZ26]` affine fold), grinding credited in full on the query round,
 256-bit digests, and no adversary query budget charged against the level. It asks less than
-`classical128`, which holds the same error to `2^-192` so that `2^64` hash queries leave `2^-128`. -/
+`classical128`, which holds the same error to `2^-192` so that `2^64` hash queries leave `2^-128`.
+It is a comparison profile; no deployment defaults to it.
+
+`everyday80` is the `Everyday80` tier by its definition (`accounting::EVERYDAY80`,
+`Dsig.ConcreteSecurity.SecurityTier`): soundness at most `2^-80` against `2^40` quantum queries
+(`[CDHZ25]`) and at most `2^-104` against `2^64` classical queries, with 256-bit (32-byte) Merkle
+digests; both query budgets are charged. Its rows' round-by-round error is about `2^-168`, against
+the `2^-192` of the `classical128` rows the tier ran on before. It is the default hiding tier. -/
 inductive Target
   | classical128
   | qrom128
   | qrom148
   | common128
+  | everyday80
   deriving DecidableEq, Repr
 
 /-- The target's code in descriptor lines and the measurement table: `c`, `q`, `q148`. -/
@@ -71,10 +80,12 @@ def Target.code : Target → String
   | .qrom128 => "q"
   | .qrom148 => "q148"
   | .common128 => "common128"
+  | .everyday80 => "e80"
 
-/-- The Merkle digest width of the target's openings, in bytes: 48, and 32 at `common128`. -/
+/-- The Merkle digest width of the target's openings, in bytes: 48, and 32 at `common128` and
+`everyday80`. -/
 def Target.digestBytes : Target → Nat
-  | .common128 => 32
+  | .common128 | .everyday80 => 32
   | _ => 48
 
 /-- One plan row (`BinPlan`). -/
@@ -105,11 +116,13 @@ challenge and one more) and the grinding challenge when there is one. -/
 def challengeRounds (r : Row) : Nat :=
   r.shape.challengeRounds + (if 0 < r.powBits then 1 else 0)
 
-/-- Grinding bits credited: all of them classically, `⌊powBits / 2⌋` in the QROM (Grover). -/
+/-- Grinding bits credited: all of them classically, `⌊powBits / 2⌋` in the QROM (Grover).
+`everyday80` charges both of its envelopes at the QROM credit, which only strengthens the classical
+one. -/
 def credit (r : Row) : Nat :=
   match r.target with
   | .classical128 | .common128 => r.powBits
-  | .qrom128 | .qrom148 => r.powBits / 2
+  | .qrom128 | .qrom148 | .everyday80 => r.powBits / 2
 
 /-- The most claims one opening accepts (`bind_pcs_statement`, `MAX_CLAIMS`). -/
 def maxClaims : Nat := 1024
@@ -118,37 +131,65 @@ def maxClaims : Nat := 1024
 def rbr (r : Row) : Frac := binPcsRbrErrorPow r.shape r.credit r.shape.listBound maxClaims
 
 /-- The round-by-round level the targets are held to: `2^-192` classical, `2^-264` QROM, `2^-284`
-QROM-148 (`2^-(148 + 136)`), `2^-128` common. -/
+QROM-148 (`2^-(148 + 136)`), `2^-128` common, `2^-168` Everyday80 (`104 + 64`; its envelopes,
+checked by `soundness`, ask slightly more). -/
 def rbrBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 192
   | .qrom128 => 264
   | .qrom148 => 284
   | .common128 => 128
+  | .everyday80 => 168
 
 /-- The verifier's accepting fraction on a false claim, `2^-(rbrBits - 8)`: `2^-184`, `2^-256`,
-`2^-276` and `2^-120`. -/
+`2^-276`, `2^-120` and `2^-160`. -/
 def openingBits (r : Row) : Nat :=
   match r.target with
   | .classical128 => 184
   | .qrom128 => 256
   | .qrom148 => 276
   | .common128 => 120
+  | .everyday80 => 160
 
 /-- The soundness the target asks at `2^64` adversary queries: `2^-128`, or `2^-148` for QROM-148.
-At `common128` it is the round-by-round level itself: the common convention charges no queries. -/
+At `common128` it is the round-by-round level itself: the common convention charges no queries.
+At `everyday80`, `2^-80` (see `soundness`). -/
 def soundnessBits (r : Row) : Nat :=
   match r.target with
   | .classical128 | .qrom128 | .common128 => 128
   | .qrom148 => 148
+  | .everyday80 => 80
+
+/-- `Everyday80`'s two envelopes at 32-byte digests, as one number against `2^-80`: the larger of
+the `[CDHZ25]` QROM envelope at `2^40` queries and the classical ROM envelope at `2^64` queries
+times `2^24` (so that it is at most `2^-80` exactly when the classical envelope is at most
+`2^-104`). -/
+def everyday80Envelope (k : Nat) (eps : Frac) : Frac :=
+  Frac.max (BinZkPlan.qromEnvelopeAt 40 k 256 eps)
+    (⟨2 ^ 24, 1, Nat.one_pos⟩ * BinZkPlan.classicalEnvelopeAt 256 eps)
+
+theorem everyday80Envelope_mono {k : Nat} {e₁ e₂ : Frac} (he : e₁ ≤ e₂) :
+    everyday80Envelope k e₁ ≤ everyday80Envelope k e₂ := by
+  unfold everyday80Envelope
+  rw [Dsig.Tactics.SoundnessBound.Frac.max_le_iff]
+  constructor
+  · refine Frac.le_trans ?_ (Dsig.ConcreteSecurity.Whir.Frac.le_max_left _ _)
+    unfold BinZkPlan.qromEnvelopeAt
+    apply Dsig.Spine.frac_mul_le_mul (Frac.le_refl _)
+    exact Frac.add_le_add (Dsig.Spine.frac_mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
+  · refine Frac.le_trans ?_ (Dsig.ConcreteSecurity.Whir.Frac.le_max_right _ _)
+    apply Dsig.Spine.frac_mul_le_mul (Frac.le_refl _)
+    unfold BinZkPlan.classicalEnvelopeAt
+    exact Frac.add_le_add (Dsig.Spine.frac_mul_le_mul (Frac.le_refl _) he) (Frac.le_refl _)
 
 /-- The soundness error at `2^64` adversary queries for the row's target; at `common128`, the
-round-by-round error, with no envelope. -/
+round-by-round error, with no envelope; at `everyday80`, `everyday80Envelope`. -/
 def soundness (r : Row) : Frac :=
   match r.target with
   | .classical128 => classicalRomEnvelope r.rbr
   | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds r.rbr
   | .common128 => r.rbr
+  | .everyday80 => everyday80Envelope r.challengeRounds r.rbr
 
 /-- The shape limits of `BinPcsParams::new_with_schedule`, and at least one query. -/
 def shapeOk (r : Row) : Bool :=
@@ -188,13 +229,13 @@ theorem rbr_le_of_levelOk {r : Row} (h : r.levelOk = true) : r.rbr ≤ Frac.twoN
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.1
 
-/-- At its level a row's soundness error is at most `2^-128`, whatever its target
-(`soundnessBits ≥ 128`). -/
-theorem soundness_le_of_levelOk {r : Row} (h : r.levelOk = true) : r.soundness ≤ Frac.twoNeg 128 := by
+/-- At its level a row's soundness error is at most `2^-128` when its target asks at least that
+(`soundnessBits ≥ 128`: every target but `everyday80`; for a concrete row `decide` shows it). -/
+theorem soundness_le_of_levelOk {r : Row} (h : r.levelOk = true)
+    (h128 : 128 ≤ r.soundnessBits := by decide) : r.soundness ≤ Frac.twoNeg 128 := by
   unfold levelOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   refine Frac.le_trans h.2 ?_
-  have h128 : 128 ≤ r.soundnessBits := by unfold soundnessBits; cases r.target <;> decide
   rw [Frac.le_def]
   simp only [Frac.twoNeg, Nat.one_mul]
   exact Nat.pow_le_pow_right (by decide) h128
@@ -205,10 +246,11 @@ theorem soundness_le_soundnessBits_of_meets {r : Row} (h : r.meets = true) :
   simp only [Bool.and_eq_true, decide_eq_true_eq] at h
   exact h.2.2
 
-theorem soundness_le_of_meets {r : Row} (h : r.meets = true) : r.soundness ≤ Frac.twoNeg 128 := by
+theorem soundness_le_of_meets {r : Row} (h : r.meets = true)
+    (h128 : 128 ≤ r.soundnessBits := by decide) : r.soundness ≤ Frac.twoNeg 128 := by
   unfold meets at h
   simp only [Bool.and_eq_true] at h
-  exact soundness_le_of_levelOk h.2
+  exact soundness_le_of_levelOk h.2 h128
 
 /-- A valid shape has at most `256` rounds (`wordVars ≤ 59`). -/
 theorem rounds_le_256_of_meets {r : Row} (h : r.meets = true) : 3 + r.shape.wordVars ≤ 256 := by
@@ -275,6 +317,7 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
   · exact Nat.div_le_self _ _
   · exact Nat.div_le_self _ _
   · exact Nat.le_refl _
+  · exact Nat.div_le_self _ _
 
 /-- The conditional verifier argument uses the error and round bounds.
 Keeping those premises explicit allows a research schedule to be checked

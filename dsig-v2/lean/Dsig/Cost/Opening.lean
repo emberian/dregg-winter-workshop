@@ -103,7 +103,7 @@ Stage `0` sends `2^f_0` base symbols a fiber (less five under the reduced wire);
 `2^f_i` extension symbols a fiber less one for each fiber of stage `i - 1`, which the verifier
 folds. The canopy encoding adds a length word and `2^c` digests a stage. -/
 def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (claims : Nat)
-    (opened : List (Opened α)) : Bytes α :=
+    (opened : List (Opened α)) (digest : Nat := o.row.target.digestBytes) : Bytes α :=
   let stages := o.stages
   let folds := o.row.folds
   let fiberBytes : List α :=
@@ -121,15 +121,15 @@ def bytesWith {α} [Add α] [Mul α] [Sub α] (c : Nat → α) (o : Opening) (cl
     | .canopy => stages
   let canopyBytes : List Nat := match o.encoding with
     | .merged => o.stageLeafBits.map fun _ => 0
-    | .canopy => o.stageLeafBits.map fun h => 2 ^ o.canopyDepth h * o.row.target.digestBytes
+    | .canopy => o.stageLeafBits.map fun h => 2 ^ o.canopyDepth h * digest
   { framing := c (countBytes * (7 + 3 * stages + canopyWords))
     laneEvals := c (claims * 64 * extBytes)
     sumcheck := c ((2 * o.wordVars + 2 * o.totalFolds) * extBytes)
-    innerRoots := c ((stages - 1) * o.row.target.digestBytes)
+    innerRoots := c ((stages - 1) * digest)
     finalCoeffs := c ((2 ^ o.row.finalVars + 1) * extBytes)
     fibers := fiberBytes
     siblings := (List.range stages).map fun i =>
-      (opened.getD i ⟨c 0, c 0⟩).siblings * c o.row.target.digestBytes + c (canopyBytes.getD i 0)
+      (opened.getD i ⟨c 0, c 0⟩).siblings * c digest + c (canopyBytes.getD i 0)
     powWord := c 8 }
 
 /-- The exact bytes of a proof that opened `opened` (`BinPcsParams::proof_bytes`). -/
@@ -218,9 +218,11 @@ def Opening.expectedOpened (o : Opening) : List (Opened Float) :=
   | .canopy => o.stageLeafBits.map fun h => ⟨q, q * (h - o.canopyDepth h).toFloat⟩
 
 /-- The expected bytes of a proof of `claims` claims: what the plan table minimizes
-(`Dsig.Cost.PlanTable`). -/
-def Opening.expectedBytes (o : Opening) (claims : Nat) : Bytes Float :=
-  o.bytesWith Nat.toFloat claims o.expectedOpened
+(`Dsig.Cost.PlanTable`), at the target's digest width (`Target.digestBytes`) unless `digest` names
+another (the 32-, 40- and 48-byte columns of `cost-model profile`). -/
+def Opening.expectedBytes (o : Opening) (claims : Nat) (digest : Nat := o.row.target.digestBytes) :
+    Bytes Float :=
+  o.bytesWith Nat.toFloat claims o.expectedOpened digest
 
 /-! ## The hiding plan's layout -/
 

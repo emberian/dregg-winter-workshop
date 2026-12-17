@@ -244,6 +244,7 @@ def tag : Target → Nat
   | .qrom128 => 1
   | .qrom148 => 3
   | .common128 => 4
+  | .everyday80 => 5
 
 def wordVars (r : Row) : Nat := r.shape.wordVars
 def totalFolds (r : Row) : Nat := r.shape.totalFolds

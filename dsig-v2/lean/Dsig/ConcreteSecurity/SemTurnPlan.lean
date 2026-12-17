@@ -67,7 +67,9 @@ theorem semTurnRows_opening (r : Row) (hr : r ∈ semTurnRows ++ semCompactRows)
     r.OpeningSound ∧ r.soundness ≤ Frac.twoNeg 128 := by
   have h := List.all_eq_true.mp semTurnRows_check r hr
   simp only [Bool.and_eq_true] at h
-  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1⟩
+  have h128 := List.all_eq_true.mp
+    (by decide : (semTurnRows ++ semCompactRows).all (fun r => decide (128 ≤ r.soundnessBits)) = true) r hr
+  exact ⟨Row.openingSound_of_meets h.1, Row.soundness_le_of_meets h.1 (of_decide_eq_true h128)⟩
 
 /-- Every small-table row leaves five words of its pad block beyond the opened fibers. -/
 theorem semTurnRows_pad :
