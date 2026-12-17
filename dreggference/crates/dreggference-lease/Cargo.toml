@@ -7,10 +7,12 @@ publish = false
 default-run = "dreggference-lease"
 
 # Keep the cold collector independent of the model and proof toolchains: only the
-# wire layouts (signed offers, registry records) come from dreggference-wire.
+# wire layouts (signed offers, registry records) come from dreggference-wire, and grant
+# checks from dregg-authmesh (whose Lean decisions its build compiles).
 # The pinned projection verifier is built in the node workspace.
 [dependencies]
 anyhow = "1"
+dregg-authmesh = { workspace = true }
 dreggference-wire = { workspace = true, features = ["pq-sign"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4"
@@ -32,6 +34,10 @@ futures-util = { version = "0.3", features = ["sink"] }
 subtle = "2.6"
 httparse = "1.10"
 mime_guess = "2"
+
+[dev-dependencies]
+# Signs the serving grants of the supervisor tests.
+qsag-cred = { workspace = true }
 
 [build-dependencies]
 sha2 = "0.10"

@@ -14,6 +14,14 @@
 //!   (`iroh://ID?relay=...`, [`dreggference_wire::operator_endpoint::Route`]). Its entries go
 //!   into the offer beside the session URL, and the endpoint record must list them as well
 //!   (`dreggference-node enrol --route`).
+//! * `serve_root`: the pin of the deployment's serving root (64 hex digits), the principal whose
+//!   Authmesh grant lets this operator serve the model.
+//!
+//! Beside `offer.json` the operator keeps `serve.grant`: the serving root's grant
+//! (`dregg_authmesh::GrantRecord`, issued with `market-grant serve`) giving the principal of the
+//! offer key [`authority::SERVE`] on the model. The supervisor signs no offer the grant does not
+//! cover at the check time, and a ready report carries the grant beside the offer for the buyer
+//! and the gateway to check in turn.
 //!
 //! The offer is re-signed after each successful bank check and is valid for
 //! [`OFFER_TTL_S`] from that check. The gateway and any relay in between only pass its bytes on:
@@ -23,6 +31,8 @@
 use super::*;
 use dreggference_wire::dregg_id::ed448::{Ed448SigningKey, PUBLIC_KEY_LEN};
 use dreggference_wire::operator_endpoint::{kind, push_entry};
+use dregg_authmesh::{GrantRecord, PrincipalPin};
+use dreggference_wire::service_offer::authority::{self, serve_target};
 use dreggference_wire::service_offer::{OfferSigner, ServiceOffer, Settlement};
 use serde::Deserialize;
 
@@ -40,6 +50,7 @@ struct Terms {
     session_url: String,
     #[serde(default)]
     route: Option<String>,
+    serve_root: String,
 }
 
 /// What the supervisor sells and the key it signs with.
@@ -52,6 +63,10 @@ pub struct Seller {
     model_id: u64,
     model_root: [u8; 32],
     endpoints: Vec<u8>,
+    serve_root: PrincipalPin,
+    /// `serve.grant`, read once, and its hex for the report.
+    grant: GrantRecord,
+    grant_hex: String,
     /// The last signed offer and the check time it was issued at.
     signed: Mutex<Option<(u64, String)>>,
 }
@@ -72,6 +87,9 @@ impl Seller {
         private_file(key, 57)?;
         let seed: [u8; PUBLIC_KEY_LEN] =
             fs::read(key)?.try_into().map_err(|_| anyhow::anyhow!("worker key is not 57 bytes"))?;
+        let serve_root = sponsor::unhex(&terms.serve_root).context("offer.json serve_root")?;
+        let grant_bytes = fs::read(root.join("serve.grant")).context("serve.grant")?;
+        let grant = GrantRecord::from_bytes(&grant_bytes).map_err(|e| anyhow::anyhow!("serve.grant: {e:?}"))?;
         let mut endpoints = Vec::new();
         ensure!(
             terms.session_url.starts_with("wss://")
@@ -97,8 +115,16 @@ impl Seller {
             model_id: terms.model_id,
             model_root: sponsor::unhex(&terms.model_root).context("offer.json model_root")?,
             endpoints,
+            serve_root,
+            grant,
+            grant_hex: hex::encode(&grant_bytes),
             signed: Mutex::new(None),
         })
+    }
+
+    /// The serving grant a ready report carries, in hex.
+    pub fn serve_grant(&self) -> &str {
+        &self.grant_hex
     }
 
     /// Whether the worker's HELLO reports the keys this seller signs for.
@@ -132,24 +158,70 @@ impl Seller {
             issued_unix_s: checked,
             expires_unix_s: checked + OFFER_TTL_S,
         };
-        let wire = hex::encode(
-            self.signer
-                .sign(offer)
-                .map_err(|e| anyhow::anyhow!("offer not signable: {e:?}"))?
-                .to_bytes(),
-        );
+        let signed = self.signer.sign(offer).map_err(|e| anyhow::anyhow!("offer not signable: {e:?}"))?;
+        let wire = signed.to_bytes();
+        self.grant
+            .grant_to(
+                &signed.offer.authority_host(),
+                &self.serve_root,
+                self.signer.pk(),
+                serve_target(self.model_id),
+                authority::SERVE,
+                &wire,
+                checked,
+            )
+            .map_err(|e| anyhow::anyhow!("serve.grant does not let this key serve model {}: {e:?}", self.model_id))?;
+        let wire = hex::encode(wire);
         *cache = Some((checked, wire.clone()));
         Ok(wire)
     }
 }
 
+/// The serving root of the test deployment.
+#[cfg(test)]
+fn test_root() -> ([u8; 1312], qsag_cred::MlDsaSigningKey) {
+    let (pk, sk) = qsag_cred::ml_dsa_keygen_from_seed(qsag_cred::MlDsaLevel::MlDsa44, &[0x52; 32]);
+    (pk.try_into().unwrap(), sk)
+}
+
 /// An `offer.json` for test operators: a registry entry nothing on a cluster holds.
 #[cfg(test)]
 pub fn test_terms() -> Value {
+    let root = dregg_authmesh::PrincipalGenesis::of_key(&test_root().0).pin();
     json!({
         "program_id": "01".repeat(32), "cluster_genesis": "02".repeat(32), "operator": "03".repeat(32),
         "model_id": 1, "model_root": "04".repeat(32), "session_url": "wss://worker.example/bonsai",
+        "serve_root": hex::encode(root),
     })
+}
+
+/// Write `root/serve.grant`: the test serving root's grant to the key of `root/worker.key`, for
+/// the model of [`test_terms`], until `expires_unix_s`.
+#[cfg(test)]
+pub fn put_test_grant(root: &Path, expires_unix_s: u64) {
+    use dregg_authmesh::{AuthGrant, GrantScope, PrincipalGenesis, MLDSA44_AUTH_CONTEXT};
+    let seed: [u8; PUBLIC_KEY_LEN] = fs::read(root.join("worker.key")).unwrap().try_into().unwrap();
+    let operator = OfferSigner::from_ed448_seed(&seed);
+    let (root_pk, root_sk) = test_root();
+    let root_id = PrincipalGenesis::of_key(&root_pk).id();
+    let (bushel, model) = serve_target(1);
+    let child = AuthGrant {
+        root: root_id,
+        holder: PrincipalGenesis::of_key(operator.pk()).id(),
+        scope: GrantScope::Object(bushel, model),
+        ops_mask: 1 << authority::SERVE,
+        offset: 0,
+        cap: 0,
+        expiry_era: expires_unix_s,
+        caveats: Vec::new(),
+    };
+    let mut record = GrantRecord::default();
+    let message = record.delegation_message(&authority::host_id(&[1; 32], &[2; 32]), root_id, &child);
+    let tag = qsag_cred::ml_dsa_sign_deterministic(&root_sk, &message, MLDSA44_AUTH_CONTEXT).unwrap();
+    record.push(root_pk, child, tag);
+    let path = root.join("serve.grant");
+    fs::write(&path, record.to_bytes()).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
 }
 
 /// Decode the signed offer of a `ready` report and check its signature.

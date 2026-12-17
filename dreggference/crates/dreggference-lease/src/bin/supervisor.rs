@@ -587,6 +587,7 @@ impl Service {
             worker.model.clone(),
             root.join("deployment.json"),
             root.join("offer.json"),
+            root.join("serve.grant"),
         ];
         if eth {
             paths.push(root.join("signer.key"));
@@ -649,7 +650,8 @@ impl Service {
         }
     }
     /// The public availability report. A `ready` report carries the signed `DRGOFFR1` offer (hex)
-    /// issued at the last bank check; every other status is an unsigned availability word that
+    /// issued at the last bank check and the serving grant that covers it (`serve_grant`, hex);
+    /// every other status is an unsigned availability word that
     /// can never enable funding.
     fn offer(&self) -> Value {
         let status = self.status();
@@ -660,6 +662,7 @@ impl Service {
         let mut offer = json!({"version":2,"status":status,"available":signed.is_some(),"observed_unix_s":now()});
         if let Some(wire) = signed {
             offer["offer"] = json!(wire);
+            offer["serve_grant"] = json!(self.seller.serve_grant());
         }
         offer
     }

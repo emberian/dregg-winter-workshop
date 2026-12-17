@@ -446,6 +446,50 @@ impl SignedServiceOffer {
     }
 }
 
+/// Who may serve and who may buy: the Authmesh objects and operations of a market deployment.
+///
+/// An operator's authority to serve a model is an Authmesh grant (`dregg_authmesh::GrantRecord`)
+/// from the deployment's serving root (the model registrar's `ML-DSA-44` principal, pinned in the
+/// network description) to the principal of the key that signs the operator's offers, conferring
+/// [`authority::SERVE`] on [`authority::serve_target`] of the offer's model. A buyer agent's
+/// authority to spend is a grant from its principal (the buyer) to the agent's key, conferring
+/// [`authority::PURCHASE`] on [`authority::spend_target`] of the model it buys, with the cap as
+/// the grant's slice. Tags are bound to the deployment by [`authority::host_id`]. Eras are UNIX
+/// seconds on the verifier's clock, the clock offers are already checked against.
+pub mod authority {
+    use super::{sha256, ServiceOffer};
+
+    /// The Authmesh bushel whose objects are the models of a deployment, for serving.
+    pub const SERVE_BUSHEL: u64 = u64::from_le_bytes(*b"DRGSERV1");
+    /// The Authmesh bushel whose objects are the models of a deployment, for buying.
+    pub const SPEND_BUSHEL: u64 = u64::from_le_bytes(*b"DRGSPND1");
+    /// Operation bit: serve the model and sign offers for it.
+    pub const SERVE: u32 = 0;
+    /// Operation bit: pay for inference of the model, debiting the grant's slice.
+    pub const PURCHASE: u32 = 0;
+
+    /// The deployment every market grant's tags are bound to: the registry program and the
+    /// genesis hash of the cluster it runs on.
+    pub fn host_id(program_id: &[u8; 32], cluster_genesis: &[u8; 32]) -> [u8; 32] {
+        sha256(&[b"dreggference/market-authority/v1".as_slice(), program_id, cluster_genesis])
+    }
+
+    pub fn serve_target(model_id: u64) -> (u64, u64) {
+        (SERVE_BUSHEL, model_id)
+    }
+
+    pub fn spend_target(model_id: u64) -> (u64, u64) {
+        (SPEND_BUSHEL, model_id)
+    }
+
+    impl ServiceOffer {
+        /// The deployment the offer's serving grant must be bound to.
+        pub fn authority_host(&self) -> [u8; 32] {
+            host_id(&self.program_id, &self.cluster_genesis)
+        }
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     const D: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
