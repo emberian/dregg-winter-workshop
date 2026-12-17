@@ -11,10 +11,11 @@ and that the writable accounts' lamports add up as before (`Svm.checkAfter`).
 * `checkAfter_of_start`, program-independent: if every account ends with the
   lamports, data size and owner it had when the instructions started, the
   check after execution passes.
-* `executeAdmitted_one`, program-independent: a transaction with one
-  instruction whose fee payer validates, whose accounts load, whose
-  instruction succeeds and whose result passes the check is `executed`
-  without error, and its `after` accounts are the instruction's.
+* `executeAdmitted_of_run`, program-independent: a transaction whose fee
+  payer validates, whose accounts load, whose instruction loop succeeds and
+  whose result passes the check is `executed` without error, and its `after`
+  accounts are the loop's. `runInstructions_step` and `runInstructions_done`
+  compose the loop from one top-level result per instruction.
 * `transfer_executeAdmitted`: for a one-instruction owner `Transfer`, the
   transaction is executed without error; its `after` accounts are the
   accounts before, with the fee payer charged and the source's and
@@ -159,15 +160,50 @@ def executedOk (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted) (L : Nat) (t'
         a.budget.loadedAccountsDataSizeLimit).1,
       after := t'.accounts, cuLeft := cu', returnData := t'.returnData } none
 
-/-- **A one-instruction transaction.** If the fee payer validates with
-    balance `L` left, the accounts load, the instruction succeeds at the top
-    level and its accounts pass the check after execution, the transaction is
-    executed without error and stores the instruction's accounts.
+/-- One instruction of the loop: an instruction that succeeds at the top level
+    hands its transaction and meter to the next. -/
+theorem runInstructions_step (env : Svm.ExecEnv) (tx : Svm.Txn) (w : Array Bool) (t : Svm.TxnCtx)
+    (cu i fuel : Nat) {ix : Svm.CompiledInstr} (h : tx.instrs[i]? = some ix) {t' : Svm.TxnCtx}
+    {cu' : Nat}
+    (hrun : Svm.executeTopLevel env t (tx.instrInfo w ix) cu i = ⟨t', cu', .ok ()⟩) :
+    Svm.runInstructions env tx w t cu i (fuel + 1) = Svm.runInstructions env tx w t' cu' (i + 1) fuel := by
+  simp [Svm.runInstructions, h, hrun]
+
+/-- The loop ends with success where the instructions end. -/
+theorem runInstructions_done (env : Svm.ExecEnv) (tx : Svm.Txn) (w : Array Bool) (t : Svm.TxnCtx)
+    (cu i fuel : Nat) (h : tx.instrs[i]? = none) :
+    Svm.runInstructions env tx w t cu i fuel = ⟨t, cu, .ok ()⟩ := by
+  cases fuel <;> simp [Svm.runInstructions, h]
+
+/-- **A transaction whose instructions all succeed.** If the fee payer
+    validates with balance `L` left, the accounts load, the instruction loop
+    ends with success and its accounts pass the check after execution, the
+    transaction is executed without error and stores the loop's accounts.
 
     Discharged by: `hfee`, `hload` from the bank and the transaction (fee
     payer validation and account loading are evaluations of `Svm`
-    definitions); `hrun` by the instruction's leaf; `hcheck` by
+    definitions); `hloop` by the instructions' leaves, composed with
+    `runInstructions_step` and `runInstructions_done`; `hcheck` by
     `checkAfter_of_start`. -/
+theorem executeAdmitted_of_run (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted) {L : Nat}
+    (hfee : (if tx.isWritableInMessage 0 then
+        Svm.validateFeePayer bank a.rent (a.before[0]?.getD Svm.emptyAccount)
+          (min (tx.signatureFee + a.budget.priorityFee) (2 ^ 64 - 1))
+      else .error .accountNotFound) = .ok L)
+    (hload : (Svm.loadAccounts bank tx a.keys (a.instructionContext tx L).accounts
+      a.budget.loadedAccountsDataSizeLimit).2 = .ok ())
+    {t' : Svm.TxnCtx} {cu' : Nat}
+    (hloop : Svm.runInstructions (a.executionEnv bank (a.instructionContext tx L).accounts) tx
+      a.writable (a.instructionContext tx L) a.budget.unitLimit 0 tx.instrs.size =
+        ⟨t', cu', .ok ()⟩)
+    (hcheck : Svm.checkAfter bank a.rent a.keys a.writable a.before t'.accounts L = .ok ()) :
+    Svm.executeAdmitted bank tx a = .ok (executedOk bank tx a L t' cu') := by
+  unfold Svm.executeAdmitted
+  simp only [hfee, hload, hloop, hcheck]
+  rfl
+
+/-- **A one-instruction transaction**: `executeAdmitted_of_run` with the loop
+    of one step. -/
 theorem executeAdmitted_one (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
     {ix : Svm.CompiledInstr} (hin : tx.instrs = #[ix]) {L : Nat}
     (hfee : (if tx.isWritableInMessage 0 then
@@ -182,13 +218,10 @@ theorem executeAdmitted_one (bank : Svm.Bank) (tx : Svm.Txn) (a : Svm.Admitted)
         ⟨t', cu', .ok ()⟩)
     (hcheck : Svm.checkAfter bank a.rent a.keys a.writable a.before t'.accounts L = .ok ()) :
     Svm.executeAdmitted bank tx a = .ok (executedOk bank tx a L t' cu') := by
-  have loop : Svm.runInstructions (a.executionEnv bank (a.instructionContext tx L).accounts) tx
-      a.writable (a.instructionContext tx L) a.budget.unitLimit 0 tx.instrs.size =
-      ⟨t', cu', .ok ()⟩ := by
-    simp [hin, Svm.runInstructions, hrun]
-  unfold Svm.executeAdmitted
-  simp only [hfee, hload, loop, hcheck]
-  rfl
+  refine executeAdmitted_of_run bank tx a hfee hload ?_ hcheck
+  rw [hin, show (#[ix] : Array Svm.CompiledInstr).size = 0 + 1 from rfl,
+    runInstructions_step _ _ _ _ _ _ _ (by rw [hin]; rfl) hrun]
+  exact runInstructions_done _ _ _ _ _ _ _ (by rw [hin]; rfl)
 
 /-- An admitted transaction the status cache has not seen is executed by
     `Svm.executeAdmitted`. -/
