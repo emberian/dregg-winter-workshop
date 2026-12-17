@@ -212,6 +212,13 @@ root = "Dreggference.Evm.TxEmitMain"
 name = "evm-block-cost"
 root = "Dreggference.Evm.BlockCostMain"
 
+# Segment templates and the per-instruction form: each segment execution's hand-off (stack ports,
+# links, memory table words, state accesses) under basic-block and loop-body cuts, recurrence of
+# segment keys across blocks, and form C's gadget rows and table entries.
+[[lean_exe]]
+name = "evm-seg-cost"
+root = "Dreggference.Evm.SegCost"
+
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
 [[lean_exe]]
