@@ -103,6 +103,7 @@ pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_os
 hiding	dreggference-p3	lib	-	ordinary_tape_matches_the_ordinary_terms exit_tape_matches_the_ordinary_terms exit_kernel_matches_the_dummy_rounds forms_are_the_lean_gates exit_forms_are_the_lean_gates	light	-	-
 hiding	dreggference-p3	test:payment	-	transfer_then_recipient_exit	heavy	-	--nocapture
 hiding	dreggference-p3	lib	-	s03_packet_and_screen_report_at_a_fixed_seed	heavy	-	--nocapture
+hiding	dreggference-p3	lib	-	s03_tape_at_a_fixed_seed	heavy	-	--nocapture
 hiding	dreggference-p3	lib	-	exitp_opening_ignores_the_modeled_kernel exitp_sampled_views_are_real_prover_outputs	heavy	-	--nocapture --test-threads=1
 hiding	dreggference-p3	lib	-	opening_targets_do_not_certify_workshop_profiles	light	-	--nocapture
 hiding	dreggference-p3	lib	-	exitp_high_ranks_at_a_fixed_seed	light	-	--nocapture

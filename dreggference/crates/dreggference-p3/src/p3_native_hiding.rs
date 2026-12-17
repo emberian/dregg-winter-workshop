@@ -1934,6 +1934,57 @@ mod tests {
         );
     }
 
+    /// The tape of the same packet as the Lean checker reads it
+    /// (`lake exe s03-hiding-check <file>`, Dreggference/Evm/P3HidingRunMain.lean):
+    /// one value per line, a field element as its three Poly64 coefficients
+    /// in hex. `u` (22), `gamma`, `eta`, `v` (23, the share coin last as the
+    /// screen orders it), each out-of-domain point with its squarings, the
+    /// opened high positions, the 8 low fold coins, the domain depth and the
+    /// 44 statement words. Written to `$S03_TAPE` when it is set.
+    #[test]
+    fn s03_tape_at_a_fixed_seed() {
+        let s = sample([97; 32]);
+        let (m, draws, indices, n0, n1) =
+            transcript(PLAN, &program(), &s.public, &s.proof, RATE, true).unwrap();
+        let tape = s03_tape(m, &draws, &indices, n0, n1);
+        let hex = |x: F| {
+            let [a, b, c] = to_bits(x);
+            format!("{a:016x} {b:016x} {c:016x}")
+        };
+        let g = S03.gates;
+        let mut out = String::from("s03-tape 1\n");
+        for (i, &x) in tape.meta.iter().enumerate() {
+            let name = match i {
+                _ if i < g => "u",
+                _ if i == g => "gamma",
+                _ if i == g + 1 => "eta",
+                _ => "v",
+            };
+            out += &format!("{name} {}\n", hex(x));
+        }
+        for &(x, n) in &tape.ood {
+            out += &format!("ood {} {n}\n", hex(x));
+        }
+        for &i in &tape.selected {
+            out += &format!("selected {i}\n");
+        }
+        for &x in &tape.low {
+            out += &format!("low {}\n", hex(x));
+        }
+        out += &format!("depth {}\n", tape.depth);
+        for w in s.public.chunks_exact(8) {
+            out += &format!("pub {:016x}\n", u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        assert_eq!(
+            (tape.meta.len(), tape.ood.len(), tape.low.len(), s.public.len()),
+            (g + 25, 2, 8, 352)
+        );
+        eprint!("{out}");
+        if let Some(path) = std::env::var_os("S03_TAPE") {
+            std::fs::write(path, &out).unwrap();
+        }
+    }
+
     /// Every word a gate side of the S03 plan reads is placed as
     /// `P3HidingSpare.read_placed` proves of the Lean graph: lane 0 to 24 of
     /// a 32-word row below 49,152, or one of the 908 words from 49,152. So
