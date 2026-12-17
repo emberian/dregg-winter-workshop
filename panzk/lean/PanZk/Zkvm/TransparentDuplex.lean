@@ -1067,7 +1067,8 @@ book without it (it includes `LinksWF`, `trace_sound`'s `hwf`; `hcost` is
 `SimdBinExtMulCo`); `hTab`, `hComp`, `hPerm` the sponge coprocessors
 (`sponge_co`, `companion_co`, `perm_co` of `sem_vm.rs`), at the book's hash
 kind (`book_hashKind`); `hen`, `hreg`, `hsel`, `hstatus` the entry's words, which
-the parent's statement fixes.
+the parent's statement fixes; `hcopy` the parent's wiring, which copies the
+entry's record to lane 0 of the entry region (`Trace.RootCopy`).
 
 What remains outside this statement:
 * the sum-check and opening layer that turns an accepted parent proof into a
@@ -1092,7 +1093,8 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
     (hPerm : ∀ t ∈ T.tabs, ∀ p ∈ (compile t.1).alignedPorts, isPerm p → ∀ w ∈ t.2,
       PermReal 12 (p.vals.map w))
     (hen : T.entry entryWEn = BitVec.allOnes 64) (hreg : T.entry entryWRegion = 0#64)
-    (hsel : T.entry entryWArg1 = 0#64) (hstatus : T.entry entryWStatus = 0#64) :
+    (hsel : T.entry entryWArg1 = 0#64) (hstatus : T.entry entryWStatus = 0#64)
+    (hcopy : T.RootCopy entryRecord) :
     (∃ c ∈ T.checks (R := R) (book steps calls op), c.Small S) ∨
     ((∀ n < 17 * drawn calls,
         heapStream (heapOf T.arena) (heapOf T.arena (T.entry entryWArg0)).2 n =
@@ -1118,7 +1120,7 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
     have e3 : (recOfVals (entryRecord.map T.entry)).status = T.entry entryWStatus := rfl
     have e0 : (recOfVals (entryRecord.map T.entry)).arg0 = T.entry entryWArg0 := rfl
     have h := driver_sound_real steps calls op hchk (heapOf T.arena) 12 0x1F (recOfVals (entryRecord.map T.entry))
-      (hentry hen) (e1.trans hreg) (e2.trans hsel) (e3.trans hstatus)
+      (hentry hen hcopy) (e1.trans hreg) (e2.trans hsel) (e3.trans hstatus)
     rw [e0] at h
     exact Or.inr h
   · exact Or.inl hsmall

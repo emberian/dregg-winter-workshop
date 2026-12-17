@@ -246,7 +246,8 @@ theorem stateEntry_record (abi : StateAbi) (obl : Bool) (w : Nat → BitVec 64) 
 call whose record carries `pre_root` and the public arguments. Hypotheses: `hSat` is what the
 region and field coprocessors prove; `hExec`, `hArena`, `hHash`, `hTable` are `book_sound`'s link
 facts (the pointer, shift, static, aligned and table links; `PanZk.Zkvm.SemVmLinks` when present);
-`hRoot` is the exec link at the entry's port. -/
+`hRoot` is the wiring's root copy, which holds the record words to those of lane 0 of the entry
+region (`SemVmLinks.copy_gives_root`). -/
 theorem stateEntry_sound (b : SemBook) (abi : StateAbi) (obl : Bool)
     (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64)
     (heap : Heap) (sponge : SpongeRel)

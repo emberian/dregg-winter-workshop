@@ -754,8 +754,7 @@ fn query_phase_carried_measure() {
         let field_cos = r.prog.field_cos(&layout, trace_shape).unwrap();
         let arena_link = r.prog.build_link(LinkKind::Arena, &layout, &entry, trace_shape).unwrap();
         let hash_link = r.prog.build_link(LinkKind::Hash, &layout, &entry, trace_shape).unwrap();
-        let exec_co = r.prog.exec_link(&layout, &entry, trace_shape).unwrap();
-        let wide_cos = r.prog.wide_exec_links(&layout, &entry, trace_shape).unwrap();
+        let exec_cos = r.prog.exec_links(&layout, &entry, trace_shape).unwrap();
         let adjacent_co = r.prog.adjacent_co(&layout, trace_shape).unwrap();
         let perm_co = r.prog.perm_co(&layout, trace_shape).unwrap();
         let wiring_co = r.prog.build_plain_wiring(&layout, &entry, &e.statement, trace_shape).unwrap();
@@ -786,8 +785,7 @@ fn query_phase_carried_measure() {
         if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
             sv.run(co, p, &mut t).unwrap();
         }
-        sv.run(&exec_co, &proof.inner.exec_link, &mut t).unwrap();
-        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+        for (co, p) in exec_cos.iter().zip(&proof.inner.exec_links) {
             sv.run(co, p, &mut t).unwrap();
         }
         let b_adj = snapshot();
@@ -836,8 +834,7 @@ fn query_phase_carried_measure() {
         if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
             sve.run(co, p, &mut te).unwrap();
         }
-        sve.run(&exec_co, &proof.inner.exec_link, &mut te).unwrap();
-        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+        for (co, p) in exec_cos.iter().zip(&proof.inner.exec_links) {
             sve.run(co, p, &mut te).unwrap();
         }
         if let (Some(co), Some(p)) = (&adjacent_co, &proof.inner.adjacent) {
@@ -876,8 +873,7 @@ fn query_phase_carried_measure() {
         if let (Some(co), Some(p)) = (&hash_link, &proof.inner.hash_link) {
             svd.run(co, p, &mut td).unwrap();
         }
-        svd.run(&exec_co, &proof.inner.exec_link, &mut td).unwrap();
-        for (co, p) in wide_cos.iter().zip(&proof.inner.wide_exec_links) {
+        for (co, p) in exec_cos.iter().zip(&proof.inner.exec_links) {
             svd.run(co, p, &mut td).unwrap();
         }
         if let (Some(co), Some(p)) = (&adjacent_co, &proof.inner.adjacent) {

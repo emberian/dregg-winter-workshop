@@ -225,7 +225,7 @@ fn bytes_report(p: &SemVmBinPcsProof) {
         ("keccak", opt(i.keccak.as_ref().map(|x| x.to_bytes()))),
         ("hash_link", opt(i.hash_link.as_ref().map(|x| x.to_bytes()))),
         ("intmul", opt(i.intmul.as_ref().map(|x| x.to_bytes()))),
-        ("exec_link", i.exec_link.to_bytes().len()),
+        ("exec_links", i.exec_links.iter().map(|x| x.to_bytes().len()).sum()),
         ("wiring", i.wiring.to_bytes().len()),
     ];
     let wire = p.to_bytes().len();
@@ -243,8 +243,7 @@ fn zk_bytes_report(p: &SemVmZkProof) {
         ("fields", p.fields.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("keccak", p.keccak.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("intmul", p.intmul.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
-        ("exec_link", p.exec_link.inner().byte_len() + p.exec_link.added_bytes()),
-        ("wide_exec", p.wide_exec_links.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
+        ("exec_links", p.exec_links.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
         ("arena_link", p.arena_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("hash_link", p.hash_link.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),
         ("adjacent", p.adjacent.as_ref().map_or(0, |x| x.inner().byte_len() + x.added_bytes())),

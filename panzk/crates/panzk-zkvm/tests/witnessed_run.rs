@@ -68,13 +68,11 @@ fn silhouette(p: &SemVmZkProof) -> Vec<usize> {
     let mut s = vec![
         p.entry.inner().byte_len(),
         p.regions.inner().byte_len(),
-        p.exec_link.inner().byte_len(),
-        p.exec_link.added_bytes(),
         p.wiring.inner().byte_len(),
         p.opening.batch_byte_len(),
     ];
     s.extend(p.regions.inner().inners.iter().map(Vec::len));
-    for l in [&p.arena_link, &p.hash_link].into_iter().flatten() {
+    for l in p.exec_links.iter().chain(&p.arena_link).chain(&p.hash_link) {
         s.extend([l.inner().byte_len(), l.added_bytes(), l.inner().t_vals.len(), l.inner().index_rounds.len()]);
     }
     s

@@ -508,11 +508,8 @@ theorem execLink_wf (T : Trace) (W : Nat) : (execLink T W).WF := by
     obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
     have hw : p.vals.length = W := of_decide_eq_true hp2
     have hadd : p.addr = none := by
-      rcases List.mem_cons.mp hlp with rfl | hlp
-      · simp only [entryExecPorts, List.mem_cons, List.not_mem_nil, or_false] at hp1
-        rw [hp1]
-      · obtain ⟨t, _, rfl⟩ := List.mem_map.mp hlp
-        exact (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1
+      obtain ⟨t, _, rfl⟩ := List.mem_map.mp hlp
+      exact (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1
     show portWidth p = W
     rw [portWidth_none hadd, hw]
   · show (execEntry T.tabs W j).length = W ∧ ∀ x ∈ execEntry T.tabs W j, x < 2 ^ 64
@@ -677,16 +674,16 @@ theorem tableLink_wf (b : SemBook) (hwf : LinksWF b) (t : SemSrc × List (Nat �
 
 /-! ## 7. The checks of a trace -/
 
-/-- The record widths of the lookup call ports of a trace: the entry's root call (8) and every
-lookup call of an active region (`exec_widths`). -/
+/-- The record widths of the lookup call ports of a trace: those of every lookup call of an active
+region (`exec_widths`). -/
 def execWidths (T : Trace) : List Nat :=
-  (8 :: T.tabs.flatMap fun t => (compile t.1).lookupExecPorts.map fun p => p.vals.length).eraseDups
+  (T.tabs.flatMap fun t => (compile t.1).lookupExecPorts.map fun p => p.vals.length).eraseDups
 
 /-- No lookup call port has another width, so the exec link of another width has no host. -/
 theorem execLink_ok_of_not_width (T : Trace) (W : Nat) (hW : W ∉ execWidths T) : (execLink T W).Ok := by
   apply Link.ok_of_no_hosts
   show execHosts T W = []
-  have hW' : W ∉ (8 :: T.tabs.flatMap fun t => (compile t.1).lookupExecPorts.map fun p => p.vals.length) :=
+  have hW' : W ∉ (T.tabs.flatMap fun t => (compile t.1).lookupExecPorts.map fun p => p.vals.length) :=
     fun h => hW (List.mem_eraseDups.mpr h)
   apply List.filterMap_eq_nil_iff.mpr
   intro lp hlp
@@ -695,12 +692,8 @@ theorem execLink_ok_of_not_width (T : Trace) (W : Nat) (hW : W ∉ execWidths T)
     intro p hp hw
     have hw' : p.vals.length = W := of_decide_eq_true hw
     apply hW'
-    rcases List.mem_cons.mp hlp with rfl | hlp
-    · simp only [entryExecPorts, List.mem_cons, List.not_mem_nil, or_false] at hp
-      rw [← hw', hp]
-      exact List.mem_cons_self
-    · obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
-      exact List.mem_cons_of_mem _ (List.mem_flatMap.mpr ⟨t, ht, List.mem_map.mpr ⟨p, hp, hw'⟩⟩)
+    obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
+    exact List.mem_flatMap.mpr ⟨t, ht, List.mem_map.mpr ⟨p, hp, hw'⟩⟩
   rw [hnil]
   rfl
 
@@ -748,16 +741,11 @@ section Composed
 
 variable {R : Type} [LawfulIntegralDomain R] [DecidableEq R]
 
-/-- A check that never passes: a shape the verifier refuses outright. -/
-def refuseCheck : CoinCheck R := ⟨0, fun _ => false⟩
-
 /-- **The checks of the lookup call ports of `W` words.** With an active region whose record has
 `W` words, the pointer link of that width. With none, a static link to the zero record for each
-region (`empty_target_ports`), and no proof at all for `W = 8`: the entry's root call needs an
-active region of 8-word records (`exec_link`). -/
+region (`empty_target_ports`). -/
 def execChecks (T : Trace) (W : Nat) : List (CoinCheck R) :=
-  if (execParts T.tabs W).isEmpty then
-    (if W = 8 then [refuseCheck] else []) ++ T.tabs.map fun t => (emptyTargetLink t W).staticCheck
+  if (execParts T.tabs W).isEmpty then T.tabs.map fun t => (emptyTargetLink t W).staticCheck
   else [(execLink T W).pointerCheck]
 
 /-- **An exec link that does not hold makes one of its checks pass on few coins.** -/
@@ -773,24 +761,19 @@ theorem exec_rejects (S : List R) (hS : S.Nodup) (T : Trace) (W : Nat) (hbad : �
     have hHe := hostOf_some hsome
     subst hHe
     obtain ⟨hq1, hq2⟩ := List.mem_filter.mp hq
-    have hqw : q.vals.length = W := of_decide_eq_true hq2
-    rcases List.mem_cons.mp hlp with rfl | hlp
-    · simp only [entryExecPorts, List.mem_cons, List.not_mem_nil, or_false] at hq1
-      have hW8 : W = 8 := by rw [← hqw, hq1]; rfl
-      exact ⟨refuseCheck, List.mem_append_left _ (by simp [hW8]), by simp [CoinCheck.Small, refuseCheck, tuples]⟩
-    · obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
-      refine ⟨_, List.mem_append_right _ (List.mem_map.mpr ⟨t, ht, rfl⟩),
-        Link.static_rejects S hS _ _ _ _ ⟨fun H' hH' _ p hp => ?_, fun _ => replicate_wf W⟩ (fun hok => ?_)⟩
-      · have hHe : H' = ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩ := by
-          simpa [Link.static] using hH'
-        subst hHe
-        obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
-        show portWidth p = W
-        rw [portWidth_none (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1]
-        exact of_decide_eq_true hp2
-      · obtain ⟨j', hj'⟩ := hok.mem (H := ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩)
-          List.mem_cons_self hq hw hen
-        exact hne' hj'
+    obtain ⟨t, ht, rfl⟩ := List.mem_map.mp hlp
+    refine ⟨_, List.mem_map.mpr ⟨t, ht, rfl⟩,
+      Link.static_rejects S hS _ _ _ _ ⟨fun H' hH' _ p hp => ?_, fun _ => replicate_wf W⟩ (fun hok => ?_)⟩
+    · have hHe : H' = ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩ := by
+        simpa [Link.static] using hH'
+      subst hHe
+      obtain ⟨hp1, hp2⟩ := List.mem_filter.mp hp
+      show portWidth p = W
+      rw [portWidth_none (exec_shape ((execPorts_kinds _ p).mpr (Or.inl hp1))).1]
+      exact of_decide_eq_true hp2
+    · obtain ⟨j', hj'⟩ := hok.mem (H := ⟨t.2, (compile t.1).lookupExecPorts.filter fun p => p.vals.length = W⟩)
+        List.mem_cons_self hq hw hen
+      exact hne' hj'
   · exact ⟨_, List.mem_cons_self, Link.pointer_rejects S hS _ (execLink_wf T W) hbad⟩
 
 /-- **Every check of a trace**: the exec checks by width (`execChecks`), the arena and hash links,
@@ -873,7 +856,7 @@ theorem links_ok_or_small (S : List R) (hS : S.Nodup) (b : SemBook) (hwf : Links
 For every book and every committed trace whose lanes satisfy their regions' circuits: EITHER every
 enabled lane's record is in `BookSem b (heapOf T.arena) T.spongeRel` (the heap is the committed
 arena, the sponge the instances of the committed sponge tables), and so is the entry's record when
-its `en` word is `!0`; OR some check `c` of the trace (`Trace.checks`: the lookup defect of the
+its `en` word is `!0` and the wiring copies it to lane 0 of the entry region (`Trace.RootCopy`); OR some check `c` of the trace (`Trace.checks`: the lookup defect of the
 exec, arena or hash link, the shift defect of an adjacent, static or table link, or one column of
 an aligned link, each instantiated from `compile src`'s ports and this trace) is zero on at most
 `c.coins · |S|^(c.coins - 1)` of the `|S|^c.coins` tuples of its coins drawn from `S`.
@@ -904,7 +887,7 @@ theorem trace_sound (S : List R) (hS : S.Nodup) (b : SemBook)
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2) :
     ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
-      (T.entry entryWEn = BitVec.allOnes 64 →
+      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
     ∃ c ∈ T.checks (R := R) b, c.Small S := by
   rcases links_ok_or_small S hS b hwf T (fun l hl => (hSat l hl).1) with hOk | hsmall
@@ -934,7 +917,7 @@ theorem trace_sound_real (S : List R) (hS : S.Nodup) (b : SemBook)
     ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
         BookSem b (heapOf T.arena) (fun io => SpongeReal rounds dom io ∨ PermReal rounds io)
           (recOfVals ((compile l.1).record.map l.2))) ∧
-      (T.entry entryWEn = BitVec.allOnes 64 →
+      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
         BookSem b (heapOf T.arena) (fun io => SpongeReal rounds dom io ∨ PermReal rounds io)
           (recOfVals (entryRecord.map T.entry)))) ∨
     ∃ c ∈ T.checks (R := R) b, c.Small S := by
@@ -997,7 +980,7 @@ theorem trace_sound_joint (S : List R) (hS : S.Nodup) (b : SemBook)
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2) :
     ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
-      (T.entry entryWEn = BitVec.allOnes 64 →
+      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
     ((tuples S (totalCoins (T.checks (R := R) b))).filter (allPass (T.checks b))).length * S.length
       ≤ maxCoins (T.checks (R := R) b) * S.length ^ totalCoins (T.checks (R := R) b) := by
@@ -1017,7 +1000,7 @@ theorem trace_sound_binExt (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2) :
     ((∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals ((compile l.1).record.map l.2))) ∧
-      (T.entry entryWEn = BitVec.allOnes 64 →
+      (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
         BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)))) ∨
     ∃ c ∈ T.checks (R := Dsig.BinField.BinExt320) b,
       ((tuples Dsig.BinField.BinExt320.elems c.coins).filter c.pass).length * 2 ^ 320
@@ -1042,31 +1025,33 @@ instance (L : Link) : Decidable L.Ok := by unfold Link.Ok; infer_instance
 def tinyEntry : Nat → BitVec 64 := wOf [BitVec.allOnes 64, 0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64]
 
 /-- The two-lane trace of `tinyBook` (`SemVmRefine.tooth_book_sound_satisfiable`) as a committed
-trace: `caller` and `id` each run once, with no arena cell and an unused sponge table. The exec
-link of width 8 has two hosts (the entry, then `caller`) and two parts of one lane each, at entries
-0 (`caller`) and 1 (`id`): the entry's root call points at entry 0, `caller`'s call at entry 1. -/
+trace: `caller` and `id` each run once, with no arena cell and an unused sponge table. The entry
+region is `caller` (region 0), whose lane 0 the wiring copies the entry's record to. The exec link
+of width 8 has one host (`caller`) and two parts of one lane each, at entries 0 (`caller`) and 1
+(`id`): `caller`'s call points at entry 1. -/
 def tinyTrace : Trace where
   tabs := [(callerSrc, [wCaller]), (idSrc, [wId])]
   entry := tinyEntry
   rootMode := .retWord
+  root := 0
   obl := false
   arena := []
   spongeLg := 1
   sponge := fun _ _ => 0#64
   comp := fun _ _ _ _ => 0#64
-  execPtr := fun _ k _ _ => BitVec.ofNat 64 k
+  execPtr := fun _ _ _ _ => 1#64
   arenaPtr := fun _ _ _ => 0#64
   hashPtr := fun _ _ _ => 0#64
 
 /-- **`trace_sound`'s hypotheses hold of `tinyTrace`, and so does every link of it**: the book's
-costs and widths, the lanes' circuits, the entry's `en`, and `Trace.LinksOk` with the committed
-pointers above. The `caller` lane's record and the entry's are then in the book's semantics over
+costs and widths, the lanes' circuits, the entry's `en`, the root copy, and `Trace.LinksOk` with
+the committed pointers above. The `caller` lane's record and the entry's are then in the book's semantics over
 the trace's own heap and sponge. -/
 example :
     (∀ src ∈ tinyBook.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64) ∧ LinksWF tinyBook ∧
     (∀ l ∈ tableLanes tinyTrace.tabs,
       l.1 ∈ tinyBook.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2) ∧
-    tinyTrace.entry entryWEn = BitVec.allOnes 64 ∧ tinyTrace.LinksOk tinyBook ∧
+    tinyTrace.entry entryWEn = BitVec.allOnes 64 ∧ tinyTrace.RootCopy entryRecord ∧ tinyTrace.LinksOk tinyBook ∧
     BookSem tinyBook (heapOf tinyTrace.arena) tinyTrace.spongeRel ⟨0#64, 7#64, 0#64, 5#64, 7#64, 3#64, 0#64, []⟩ ∧
     BookSem tinyBook (heapOf tinyTrace.arena) tinyTrace.spongeRel (recOfVals (entryRecord.map tinyTrace.entry)) := by
   obtain ⟨hc, hi, _⟩ := tiny_lanes_sat
@@ -1112,8 +1097,8 @@ example :
       rcases htabs t ht with rfl | rfl
       · rw [hal.1] at hp; simp at hp
       · rw [hal.2] at hp; simp at hp
-  refine ⟨hcost, hwf, hSat, by decide +kernel, hOk, ?_, links_entry_sound tinyBook hcost tinyTrace hSat hOk
-    (by decide +kernel)⟩
+  refine ⟨hcost, hwf, hSat, by decide +kernel, by decide +kernel, hOk, ?_,
+    links_entry_sound tinyBook hcost tinyTrace hSat hOk (by decide +kernel) (by decide +kernel)⟩
   have h := links_book_sound tinyBook hcost tinyTrace hSat hOk (callerSrc, wCaller)
     (by simp [tableLanes, tinyTrace]) rfl
   rw [caller_record] at h
@@ -1123,9 +1108,15 @@ example :
 record, which it does not hold, and the link does not hold. -/
 example : ¬ (execLink { tinyTrace with execPtr := fun _ _ _ _ => 0#64 } 8).Ok := by decide +kernel
 
-/-- The exec link of `tinyTrace`: two hosts, two parts of one lane, `caller`'s record at entry 0,
+/-- **The root copy has teeth**: with the entry region `id`, the entry's record is not the record
+of `id`'s lane 0, and with a changed `arg0` it is not `caller`'s. -/
+example : ¬ { tinyTrace with root := 1 }.RootCopy entryRecord ∧
+    ¬ { tinyTrace with entry := wOf [BitVec.allOnes 64, 0#64, 8#64, 0#64, 5#64, 7#64, 3#64, 0#64] }.RootCopy
+      entryRecord := by decide +kernel
+
+/-- The exec link of `tinyTrace`: one host, two parts of one lane, `caller`'s record at entry 0,
 `id`'s at entry 1, and a gap after them. -/
-example : (execLink tinyTrace 8).hosts.length = 2 ∧ execWs tinyTrace.tabs 8 = [0, 0] ∧
+example : (execLink tinyTrace 8).hosts.length = 1 ∧ execWs tinyTrace.tabs 8 = [0, 0] ∧
     (execLink tinyTrace 8).entry 0 = recWords callerSrc wCaller ∧
     (execLink tinyTrace 8).entry 1 = recWords idSrc wId ∧
     (execLink tinyTrace 8).entry 2 = List.replicate 8 0 := by decide +kernel

@@ -26,7 +26,7 @@ words as naturals (`portWords`: the port's value words, then its indexed coordin
 
 | link | Rust (`sem_vm.rs`) | hosts | entry `j` |
 |---|---|---|---|
-| `execLink T W` | `exec_link`, `wide_exec_links` (`LinkKind::Exec(W)`) | the entry (its root call, `W = 8`) and every region's `lookupExecPorts` of `W` words | `entryAt` over the Rust placement of the regions whose record has `W` words: a lane's record, zeros in a gap, zeros everywhere when no region has such records (`empty_target_ports`) |
+| `execLink T W` | `exec_links` (`LinkKind::Exec(W)`) | every region's `lookupExecPorts` of `W` words | `entryAt` over the Rust placement of the regions whose record has `W` words: a lane's record, zeros in a gap, zeros everywhere when no region has such records (`empty_target_ports`) |
 | `arenaLink T` | `build_link(LinkKind::Arena)`, `arena_target` | the entry's `entryArenaPorts`, every region's `arenaPorts` | `(fst, snd, j)` of cell `j` |
 | `hashLink T` | `build_link(LinkKind::Hash)` | every region's `lookupHashPorts` | sponge record `j mod 2^spongeLg` |
 | `adjLink t` | `adjacent_co`, `StaticTarget::Shift(1)`, `RecordSource::Host` | region `t`'s `adjPorts` | lane `j`'s record, zeros past the last lane; pointer `u ↦ u + 1` |
@@ -37,19 +37,27 @@ words as naturals (`portWords`: the port's value words, then its indexed coordin
 A table of the trace may have any number of lanes; its host has `2^⌈log2 n⌉` lanes, and past the
 last lane a record is the zero tuple. `sem_vm.rs` only builds tables of `2^lv` lanes, every one of
 them constrained by the region's circuit, where there is no such record. The hiding mode builds
-the same links (`exec_zk_link`, `build_zk_link`).
+the same links (`build_zk_link`).
+
+## The root copy
+
+The entry's root call is no port of a link. The wiring copies the entry's record words to the
+record words of lane 0 of the statement's entry region (`Trace.RootCopy`, `sem_vm.rs`
+`wire_root_call`), and the native execution lays the root's chain out first in that region's
+table, so lane 0 is the root activation.
 
 ## What is proved
 
-* `exec_gives_hLook`, `exec_gives_root`, `arena_gives_hArena` (the heap is `heapOf T.arena`, the
+* `exec_gives_hLook`, `copy_gives_root`, `arena_gives_hArena` (the heap is `heapOf T.arena`, the
   committed arena read as a function), `arena_gives_entry`, `hash_gives_hLookHash` (the sponge is
   `T.spongeRel`: the rows of the committed sponge table and companions, and the words of the
   permutation ports), `adj_gives_AdjFact`, `static_gives_StaticFact`, `table_gives_TableFact`,
-  `aligned_gives_AlignedFact`: each link's `Ok` gives its fact. An enabled port's first word is its
+  `aligned_gives_AlignedFact`: each link's `Ok` (the root copy, for `copy_gives_root`) gives its
+  fact. An enabled port's first word is its
   own `en` word, which is nonzero, so it cannot hold the zero record of a gap or of a lane past
   the table.
 * `links_book_sound`, `links_entry_sound`: `book_sound_ports` and `entry_sound` with every link
-  fact derived from `Trace.LinksOk`.
+  fact derived from `Trace.LinksOk`, and the root from `Trace.RootCopy`.
 * `sponge_row_real`, `spongeRel_real`, `bookSem_mono`, `links_book_sound_real`: a sponge record
   that is the record of a witness of `keccakSponge64Circuit` is the one-block Keccak-p sponge of
   its 8 input words, so the semantics is the one over that function when the sponge coprocessors
@@ -209,6 +217,9 @@ structure Trace where
   entry : Nat → BitVec 64
   /-- The entry circuit's variant: its arena ports depend on it. -/
   rootMode : SemRootMode
+  /-- The statement's entry region (`stmt.entry_region`): the region whose lane 0 the wiring
+  copies the entry's record to. -/
+  root : Nat
   obl : Bool
   /-- The arena: pair cell `j`. -/
   arena : List (BitVec 64 × BitVec 64)
@@ -274,13 +285,13 @@ def execRec (tabs : List (SemSrc × List (Nat → BitVec 64))) (W k u : Nat) : L
 def execEntry (tabs : List (SemSrc × List (Nat → BitVec 64))) (W : Nat) : Nat → List Nat :=
   entryAt (execWs tabs W) (execRec tabs W) W (placeAlong (execWs tabs W) (rustOrder (execWs tabs W)) 0)
 
-/-- The hosts of the exec link of width `W`: the entry and every region, with their lookup call
-ports of `W` words (`link_hosts(LinkKind::Exec(W))`). -/
+/-- The hosts of the exec link of width `W`: every region with lookup call ports of `W` words
+(`link_hosts(LinkKind::Exec(W))`). -/
 def execHosts (T : Trace) (W : Nat) : List Host :=
-  (([T.entry], entryExecPorts) :: T.tabs.map fun t => (t.2, (compile t.1).lookupExecPorts)).filterMap
+  (T.tabs.map fun t => (t.2, (compile t.1).lookupExecPorts)).filterMap
     fun lp => hostOf lp.1 (lp.2.filter fun p => p.vals.length = W)
 
-/-- **The exec link of width `W`** (`exec_link` for `W = 8`, `wide_exec_links` otherwise). -/
+/-- **The exec link of width `W`** (`exec_links`). -/
 def execLink (T : Trace) (W : Nat) : Link :=
   ⟨execHosts T W, W, execEntry T.tabs W, fun k p u => (T.execPtr W k p u).toNat⟩
 
@@ -309,25 +320,11 @@ theorem exec_gives_hLook (T : Trace) (h : ∀ W, (execLink T W).Ok) :
     List.mem_filter.mpr ⟨hp, by simp⟩
   have hH : (⟨t.2, (compile t.1).lookupExecPorts.filter fun p' => p'.vals.length = p.vals.length⟩ : Host)
       ∈ (execLink T p.vals.length).hosts :=
-    List.mem_filterMap.mpr ⟨(t.2, (compile t.1).lookupExecPorts),
-      List.mem_cons_of_mem _ (List.mem_map.mpr ⟨t, ht, rfl⟩), hostOf_mem hpf⟩
+    List.mem_filterMap.mpr ⟨(t.2, (compile t.1).lookupExecPorts), List.mem_map.mpr ⟨t, ht, rfl⟩, hostOf_mem hpf⟩
   obtain ⟨j, hj⟩ := (h p.vals.length).mem hH hpf (List.getElem_mem hi) hen
   obtain ⟨e, he, hne⟩ := portWords_head hh hen
   obtain ⟨t', ht', u, hu⟩ := execEntry_reads T.tabs _ j hj he hne
   obtain ⟨hu', hv⟩ := tabRec_eq_port hadd hh hen hu
-  exact ⟨(t'.1, t'.2[u]), mem_tableLanes.mpr ⟨t', ht', u, hu', rfl⟩, hv.symm⟩
-
-/-- **The exec link of width 8 gives the root**: the entry's root call, when enabled, holds a
-lane's record (`entry_sound`'s `hRoot`). -/
-theorem exec_gives_root (T : Trace) (h : (execLink T 8).Ok) (hen : (T.entry entryWEn).getLsbD 0 = true) :
-    ∃ m ∈ tableLanes T.tabs, entryRecord.map T.entry = (compile m.1).record.map m.2 := by
-  have hH : (⟨[T.entry], [⟨entryWEn, none, entryRecord⟩]⟩ : Host) ∈ (execLink T 8).hosts :=
-    List.mem_filterMap.mpr ⟨([T.entry], entryExecPorts), List.mem_cons_self, rfl⟩
-  obtain ⟨j, hj⟩ := h.mem hH (p := ⟨entryWEn, none, entryRecord⟩) List.mem_cons_self
-    (w := T.entry) List.mem_cons_self hen
-  obtain ⟨e, he, hne⟩ := portWords_head (p := ⟨entryWEn, none, entryRecord⟩) (w := T.entry) rfl hen
-  obtain ⟨t', ht', u, hu⟩ := execEntry_reads T.tabs _ j hj he hne
-  obtain ⟨hu', hv⟩ := tabRec_eq_port (p := ⟨entryWEn, none, entryRecord⟩) rfl rfl hen hu
   exact ⟨(t'.1, t'.2[u]), mem_tableLanes.mpr ⟨t', ht', u, hu', rfl⟩, hv.symm⟩
 
 /-! ## 4. The arena link -/
@@ -579,7 +576,33 @@ theorem aligned_gives_AlignedFact (T : Trace)
     congr 1
     simp [List.getD_eq_getElem?_getD, hc]
 
-/-! ## 10. Every link at once -/
+/-! ## 10. The root copy -/
+
+/-- **The root copy** (`sem_vm.rs` `wire_root_call`, in the wiring of both modes): the entry's
+record words `rec` hold the record words of lane 0 of the entry region's table, word for word. The
+wiring's word copies are the pairs `(rec[i], record[i])`; the receiver refuses the statement when
+the entry region has no table or its record has another width than `rec`, so the copy is
+`False` there. -/
+def Trace.RootCopy (T : Trace) (rec : List Nat) : Prop :=
+  match srcTab T.tabs T.root with
+  | some (src, w :: _) => rec.map T.entry = (compile src).record.map w
+  | _ => False
+
+instance (T : Trace) (rec : List Nat) : Decidable (T.RootCopy rec) := by
+  unfold Trace.RootCopy; split <;> infer_instance
+
+/-- **The root copy gives the root**: the entry's record is the record of a lane of the trace
+(`entry_sound`'s `hRoot`), lane 0 of the entry region's table. -/
+theorem copy_gives_root (T : Trace) (rec : List Nat) (h : T.RootCopy rec) :
+    ∃ m ∈ tableLanes T.tabs, rec.map T.entry = (compile m.1).record.map m.2 := by
+  unfold Trace.RootCopy at h
+  split at h
+  · rename_i src w ws hfind
+    refine ⟨(src, w), mem_tableLanes.mpr ⟨(src, w :: ws), List.mem_of_find?_eq_some hfind, 0,
+      Nat.zero_lt_succ _, rfl⟩, h⟩
+  · exact h.elim
+
+/-! ## 11. Every link at once -/
 
 /-- **Every link of a trace holds.** -/
 structure Trace.LinksOk (T : Trace) (b : SemBook) : Prop where
@@ -610,19 +633,21 @@ theorem links_book_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.co
     (table_gives_TableFact T.tabs hOk.table)
 
 /-- **`entry_sound` with every link fact derived.** With the entry's `en` word `!0` (the statement
-pins it, `pin_entry_statement`), the entry's record is in the book's semantics. The other
-hypotheses are `links_book_sound`'s. -/
+pins it, `pin_entry_statement`) and the root copy, the entry's record is in the book's semantics.
+Who discharges `hwe` and `hcopy`: the wiring coprocessor, which holds the entry's words to the
+statement and copies its record to lane 0 of the entry region. The other hypotheses are
+`links_book_sound`'s. -/
 theorem links_entry_sound (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ src.cost ∧ src.cost < 2 ^ 64) (T : Trace)
     (hSat : ∀ l ∈ tableLanes T.tabs, l.1 ∈ b.srcs ∧ (compile l.1).circuit.Sat l.2 ∧ (compile l.1).FieldSat l.2)
-    (hOk : T.LinksOk b) (hwe : T.entry entryWEn = BitVec.allOnes 64) :
+    (hOk : T.LinksOk b) (hwe : T.entry entryWEn = BitVec.allOnes 64) (hcopy : T.RootCopy entryRecord) :
     BookSem b (heapOf T.arena) T.spongeRel (recOfVals (entryRecord.map T.entry)) := by
-  obtain ⟨m, hm, hv⟩ := exec_gives_root T (hOk.exec 8) (by rw [hwe]; decide)
+  obtain ⟨m, hm, hv⟩ := copy_gives_root T entryRecord hcopy
   have h0 := congrArg (fun l => l.head?) hv
   simp [entryRecord, CompiledSemRegion.record, hwe] at h0
   rw [hv]
   exact links_book_sound b hcost T hSat hOk m hm h0.symm
 
-/-! ## 11. The sponge of a trace is the Keccak-p sponge -/
+/-! ## 12. The sponge of a trace is the Keccak-p sponge -/
 
 /-- The instance record of a witness of `keccakSponge64Circuit rounds dom`: its 8 input words,
 then the first 4 words of its last state. -/
@@ -760,7 +785,7 @@ theorem bookSem_mono (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64)
     exact Derives.mk r calls ⟨src, hsrc, hreg, hc, rs, h1, h2, h3, h4, fun q hq => replyOk_mono h q (h5 q hq)⟩ ih
 
 /-- **`links_book_sound` and `links_entry_sound` over the Keccak-p sponge.** Every enabled lane's
-record, and the entry's when its `en` is `!0`, is in the book's semantics over the committed heap
+record, and the entry's when its `en` is `!0` and the root copy holds, is in the book's semantics over the committed heap
 and the relation "a one-block sponge instance or a permutation instance".
 
 Hypotheses: `links_book_sound`'s, and `spongeRel_real`'s three (the sponge coprocessors). -/
@@ -776,15 +801,15 @@ theorem links_book_sound_real (b : SemBook) (hcost : ∀ src ∈ b.srcs, 1 ≤ s
     (∀ l ∈ tableLanes T.tabs, l.2 wEn = BitVec.allOnes 64 →
       BookSem b (heapOf T.arena) (fun io => SpongeReal rounds dom io ∨ PermReal rounds io)
         (recOfVals ((compile l.1).record.map l.2))) ∧
-    (T.entry entryWEn = BitVec.allOnes 64 →
+    (T.entry entryWEn = BitVec.allOnes 64 → T.RootCopy entryRecord →
       BookSem b (heapOf T.arena) (fun io => SpongeReal rounds dom io ∨ PermReal rounds io)
         (recOfVals (entryRecord.map T.entry))) :=
   ⟨fun l hl hen => bookSem_mono b _ (spongeRel_real T rounds dom hTab hComp hPerm) _
       (links_book_sound b hcost T hSat hOk l hl hen),
-   fun hwe => bookSem_mono b _ (spongeRel_real T rounds dom hTab hComp hPerm) _
-      (links_entry_sound b hcost T hSat hOk hwe)⟩
+   fun hwe hcopy => bookSem_mono b _ (spongeRel_real T rounds dom hTab hComp hPerm) _
+      (links_entry_sound b hcost T hSat hOk hwe hcopy)⟩
 
-#assert_std_axioms exec_gives_hLook exec_gives_root arena_gives_hArena arena_gives_entry hash_gives_hLookHash
+#assert_std_axioms exec_gives_hLook copy_gives_root arena_gives_hArena arena_gives_entry hash_gives_hLookHash
   adj_gives_AdjFact static_gives_StaticFact table_gives_TableFact aligned_gives_AlignedFact links_book_sound
   links_entry_sound sponge_row_real spongeRel_real bookSem_mono links_book_sound_real spongeReal_of_length
   permReal_of_length spongeReal_append replyOk_hash_real replyOk_perm_real

@@ -29,7 +29,7 @@ struct VirtualCalls {
 }
 
 impl VirtualCalls {
-    fn plan(prog: &SemVmProgram, layout: &Layout, entry: &EntrySystem, links: &[PointerLinkCo]) -> Self {
+    fn plan(prog: &SemVmProgram, layout: &Layout, links: &[PointerLinkCo]) -> Self {
         let parts: Vec<_> = links.iter().flat_map(|co| co.target.parts.iter().cloned()).collect();
         // Only reuse placement. PointerLinkCo itself requires equal physical widths.
         let (bits, first) = LinkTarget::records(parts.clone()).placement();
@@ -38,18 +38,7 @@ impl VirtualCalls {
         let mut hosts = BTreeMap::new();
         for h in links.iter().flat_map(|co| &co.hosts) {
             hosts.entry(h.seg.0).or_insert_with(|| {
-                let ports = if layout.segment(h.seg).name == "entry" {
-                    &entry.exec_ports
-                } else {
-                    &prog.regions[layout
-                        .segment(h.seg)
-                        .name
-                        .strip_prefix('r')
-                        .unwrap()
-                        .parse::<usize>()
-                        .unwrap()]
-                    .exec_ports
-                };
+                let ports = &prog.regions[layout.segment(h.seg).name.strip_prefix('r').unwrap().parse::<usize>().unwrap()].exec_ports;
                 let order = ports
                     .iter()
                     .map(|p| p.val_words.len())
@@ -155,14 +144,14 @@ fn fixed_point_virtual_width_routing() {
             .filter_map(|w| prog.build_zk_link(LinkKind::Exec(w), &layout, &entry, &shape).unwrap())
             .collect();
         assert!(links.len() > 1);
-        let joint = VirtualCalls::plan(prog, &layout, &entry, &links);
+        let joint = VirtualCalls::plan(prog, &layout, &links);
         check_tags(&joint);
         let mut stock = HiddenShape { sends: 0, products: 0 };
         let mut stock_words = 0;
         let mut pointers = BTreeSet::new();
         let mut part = 0;
         for co in &links {
-            let natural = VirtualCalls::plan(prog, &layout, &entry, std::slice::from_ref(co));
+            let natural = VirtualCalls::plan(prog, &layout, std::slice::from_ref(co));
             let (cost, words) = natural.cost(&layout);
             assert_eq!(cost, co.hidden_shape(&layout));
             stock.sends += cost.sends;
