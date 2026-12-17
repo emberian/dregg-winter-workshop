@@ -144,13 +144,12 @@ fn marker_image_lattice_term_proves_on_a_captured_bank() {
 
 /// The bank's SlotHistory image, 131,170 bytes: 129 chunks, 2,209 compressions. Its circuit is not
 /// committed: `solana-consensus-emit DIR CHANGES_JSON bank` (solana-lift/lean) writes
-/// `DIR/solana_lattice_term_131170.{slcl,vec}`.
+/// `DIR/solana_lattice_term_131170.{slcl,vec}` beside the bank step, read from `$SOLANA_STEP_DIR`.
 #[test]
-#[ignore = "needs SOLANA_TERM_DIR holding the emitted 131,170-byte term circuit"]
+#[ignore = "needs SOLANA_STEP_DIR holding the emitted 131,170-byte term circuit"]
 fn slot_history_image_lattice_term_proves() {
-    let dir = std::env::var("SOLANA_TERM_DIR").expect("SOLANA_TERM_DIR");
-    let slcl = std::fs::read(format!("{dir}/solana_lattice_term_131170.slcl")).unwrap();
-    let vec = std::fs::read(format!("{dir}/solana_lattice_term_131170.vec")).unwrap();
+    let slcl = step_file("solana_lattice_term_131170.slcl");
+    let vec = step_file("solana_lattice_term_131170.vec");
     prove_term("131,170-byte SlotHistory image (2,209 BLAKE3 compressions)", &slcl, &vec, 0x5B);
 }
 
