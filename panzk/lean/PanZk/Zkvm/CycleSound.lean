@@ -512,7 +512,12 @@ variable {A : Type}
       equations. The right child's coins are `pr`, after the left child's
       `pl`. Discharged by: the same parties as `step`, with
       `CycleWork.join_sound` (`J` of the left state followed by the right,
-      `G := joinDigest`) in place of `CycleWork.step_one`.
+      `G := joinDigest`) in place of `CycleWork.step_one`. Both children
+      are shells of the Join's own anchor `a`: over an anchor graph this is
+      the equality of the two children's anchor words that the Join key
+      registers (`cycle::one_anchor`, lowering of a Rust emitter,
+      unproved), so a tree has one anchor and a receiver evaluates its
+      queries once.
     * `shared`: an accepted shared-opening Join shell exposes the same as
       `join`, except that its children's equations hold only together, as
       `pooled`: neither child has an opening of its own. Discharged by: the

@@ -116,6 +116,8 @@ pub(super) struct Work<'a> {
     pub programs: Programs<'a>,
     pub start: &'a Start,
     pub tip_pin: usize,
+    /// The Join and Shared digests a tree's leaf carries.
+    pub tree: Option<[[u8; 50]; 2]>,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Phase<'a> {
@@ -556,6 +558,18 @@ pub(super) fn publish(
     spec.validate(&key.layout).map_err(reason)
 }
 
+/// Equate the first `words` statement words of a Join's two children:
+/// the anchor's outputs and query coordinates, which a tree carries
+/// unchanged from its leaves. A Join therefore has one anchor, the anchor
+/// of `PanZk.Zkvm.CycleSound.Residual.join`, and its own statement keeps
+/// the left child's copy.
+pub(super) fn one_anchor(spec: &mut UnifiedStepSpec, left: SegId, right: SegId, words: usize) {
+    let pairs: Vec<_> = (0..words)
+        .map(|i| (uni::compact_pin_word(i), uni::compact_pin_word(i)))
+        .collect();
+    copy(spec, left, right, &pairs);
+}
+
 fn copy(spec: &mut UnifiedStepSpec, a: SegId, b: SegId, pairs: &[(usize, usize)]) {
     for group in pairs.chunks(240) {
         spec.link_ranges.push(LinkRangeRule {
@@ -833,7 +847,32 @@ impl<'a> Graph<'a> {
         } else {
             0
         };
-        Cycle::anchored(first, program, start, tip_pin).map_err(StepError::Verifier)
+        Cycle::anchored(first, program, None, start, tip_pin).map_err(StepError::Verifier)
+    }
+
+    /// Register a tree over this graph: [`Cycle::register_tree`] whose
+    /// leaves continue an SFQ1 anchor of the graph ([`Cycle::begin`])
+    /// from `start`. The anchor is proved over the 28-variable table
+    /// ([`Graph::register_projected_sized`] at [`Size::Wide`]). Every
+    /// receipt states the anchor graph's outputs. The two children of a
+    /// Join have the same anchor: the same outputs under the same query
+    /// coordinates, so both descend from leaves of one SFQ1 proof, and a
+    /// receiver evaluates the anchor's two queries once whatever the
+    /// shape of the tree.
+    pub fn register_cycle_tree(
+        &self,
+        step: Program,
+        join: Program,
+        start: Start,
+    ) -> Result<Cycle<'_, 'a>, StepError> {
+        let (step, join) = tree_programs(step, join)?;
+        let first = self.register_projected_sized(Size::Wide)?;
+        let tip_pin = if start == Start::Tip {
+            self.tip_pin(&first)?
+        } else {
+            0
+        };
+        Cycle::anchored(first, step, Some(join), start, tip_pin).map_err(StepError::Verifier)
     }
 
     // first_values packs the folded statement, then copies its raw pins.
@@ -869,6 +908,21 @@ impl<'a> Graph<'a> {
             .ok_or(StepError::BadStatement("missing graph tip pins"))
     }
 }
+// The two programs of a tree at one statement width: a node of the
+// narrower program publishes zeros after its own words.
+fn tree_programs(step: Program, join: Program) -> Result<(Program, Program), StepError> {
+    if join.state_words() != 2 * step.state_words()
+        || join.ports().state_out.len() != step.state_words()
+        || join.copies() != 1
+    {
+        return Err(StepError::BadStatement(
+            "a join program takes two states and leaves one",
+        ));
+    }
+    let public = step.public_words().max(join.public_words());
+    Ok((step.padded(public)?, join.padded(public)?))
+}
+
 fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
     let k = &mut c.assembly.key;
     shape.apply(&k.layout, &mut k.spec)
@@ -971,16 +1025,7 @@ impl Cycle<'static, 'static> {
         join: Program,
         initial: Vec<u64>,
     ) -> Result<Self, StepError> {
-        if join.state_words() != 2 * step.state_words()
-            || join.ports().state_out.len() != step.state_words()
-            || join.copies() != 1
-        {
-            return Err(StepError::BadStatement(
-                "a join program takes two states and leaves one",
-            ));
-        }
-        let public = step.public_words().max(join.public_words());
-        let (step, join) = (step.padded(public)?, join.padded(public)?);
+        let (step, join) = tree_programs(step, join)?;
         let programs = Programs {
             step: &step,
             join: Some(&join),
@@ -1002,6 +1047,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
     fn anchored(
         first: ProjectedVerifier<'g, 'a>,
         program: Program,
+        join: Option<Program>,
         start: Start,
         tip_pin: usize,
     ) -> Result<Self, String> {
@@ -1010,10 +1056,11 @@ impl<'g, 'a> Cycle<'g, 'a> {
         let work = Work {
             programs: Programs {
                 step: &program,
-                join: None,
+                join: join.as_ref(),
             },
             start: &start,
             tip_pin,
+            tree: join.as_ref().map(|_| [[0; 50]; 2]),
         };
         let seed = compile_mode(
             &[Child {
@@ -1031,7 +1078,7 @@ impl<'g, 'a> Cycle<'g, 'a> {
             id,
             tip_pin,
         };
-        Self::settle(Some(anchor), seed.assembly.key, program, None, start)
+        Self::settle(Some(anchor), seed.assembly.key, program, join, start)
     }
 
     // Find the common message schedule of the leaf key and the keys that
@@ -1692,6 +1739,11 @@ impl Cycle<'_, '_> {
             programs: self.programs(),
             start: &self.start,
             tip_pin: first.tip_pin,
+            tree: self
+                .maps
+                .join
+                .as_ref()
+                .map(|_| [self.maps.join_id, self.maps.shared_id]),
         };
         let c = compile_mode(
             &[Child {
@@ -1905,6 +1957,32 @@ impl Cycle<'_, '_> {
         witness: &[u64],
         seed: [u8; 32],
     ) -> Result<Held, StepError> {
+        self.join_node(left, right, witness, seed, true)
+    }
+
+    /// Prove a candidate Join without the issuer's checks: the witness is
+    /// not evaluated against the join program and the two children are
+    /// not compared. Neither is trusted. A witness outside the join
+    /// relation, or children of two different anchors, give a receipt
+    /// that `verify` does not accept.
+    pub fn join_candidate(
+        &self,
+        left: (Count, &[u8]),
+        right: (Count, &[u8]),
+        witness: &[u64],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        self.close(self.join_node(left, right, witness, seed, false)?)
+    }
+
+    fn join_node(
+        &self,
+        left: (Count, &[u8]),
+        right: (Count, &[u8]),
+        witness: &[u64],
+        seed: [u8; 32],
+        checked: bool,
+    ) -> Result<Held, StepError> {
         let program = self
             .join
             .as_ref()
@@ -1912,16 +1990,36 @@ impl Cycle<'_, '_> {
         if witness.len() != program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        let frames = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
-        let s = self.program.state_words();
-        let old: Vec<u64> = frames.iter().flat_map(|f| &f.work[..s]).copied().collect();
-        program.check(&old, witness)?;
+        let [first, second] = [self.read(left.0, left.1)?, self.read(right.0, right.1)?];
+        if checked {
+            let s = self.program.state_words();
+            let old: Vec<u64> = [&first, &second]
+                .iter()
+                .flat_map(|f| &f.work[..s])
+                .copied()
+                .collect();
+            program.check(&old, witness)?;
+            // The Join key equates the two anchors.
+            if first.outputs != second.outputs || first.anchor != second.anchor {
+                return Err(StepError::BadStatement(
+                    "the children of a join have one anchor",
+                ));
+            }
+        }
+        let frames = [first, second];
         let count = sum(left.0, right.0)?;
         let m = &self.maps;
         let mut pins = vec![];
         let mut inputs = vec![];
         for (frame, size) in frames.iter().zip([left.0, right.0]) {
-            pins.push(self.public(&[], &[], frame.kind, size, &frame.carry, &frame.work)?);
+            pins.push(self.public(
+                &frame.outputs,
+                &frame.anchor,
+                frame.kind,
+                size,
+                &frame.carry,
+                &frame.work,
+            )?);
             inputs.push(Input::read(&mut Reader::new(frame.proof), true)?);
         }
         let fill = |old: &[E], fresh: &[E], out: &mut [E]| self.quotient(old, fresh, out);
@@ -1948,11 +2046,12 @@ impl Cycle<'_, '_> {
             });
         }
         let c = compile_mode(&children, false, Phase::Node(job)).map_err(StepError::Prover)?;
+        let [first, _] = frames;
         let node = Node {
-            outputs: vec![],
+            outputs: first.outputs,
             kind: ck::JOIN,
             count,
-            anchor: vec![],
+            anchor: first.anchor,
             assembly: c.assembly,
             public: c.public,
         };
