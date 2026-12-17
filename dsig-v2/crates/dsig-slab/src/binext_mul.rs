@@ -1956,6 +1956,40 @@ impl<'a> SimdBinExtMulCo<'a> {
         1usize << self.lane_vars
     }
 
+    /// The shape a transparent verifier of this coprocessor reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentMults.parse` takes; `None` when `bind` absorbs the system's digest
+    /// (not [`Self::from_seg_bound`]). A field element is its five words, `c0` first:
+    ///
+    /// ```text
+    /// bit_vars seg_vars seg_sel seg lane_vars lane_bit_vars block slot_vars rows
+    ///   per row, per side A B C: terms (slot frob coef[5])..
+    ///   per row: const_a[5] const_b[5] const_c[5]
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.digest.is_some() {
+            return None;
+        }
+        let s = &layout.segments()[self.seg.0];
+        let sys = self.system;
+        let ext = |out: &mut Vec<u64>, x: &BinExt| out.extend(x.0.iter().map(|l| l.0));
+        let mut out = vec![layout.bit_vars() as u64, s.vars as u64, (s.offset >> s.vars) as u64, self.seg.0 as u64];
+        out.extend([self.lane_vars, self.lane_bit_vars, self.block, sys.slot_vars, sys.num_rows()].map(|x| x as u64));
+        for i in 0..sys.num_rows() {
+            for side in 0..3 {
+                let terms = sys.row_terms(i, side);
+                out.push(terms.len() as u64);
+                for t in terms {
+                    out.extend([u64::from(t.slot), u64::from(t.frob % BINEXT_BITS as u16)]);
+                    ext(&mut out, &t.coef);
+                }
+            }
+            for c in &sys.consts[i] {
+                ext(&mut out, c);
+            }
+        }
+        Some(out)
+    }
+
     /// Word offset, inside the segment, of word `limb in 0..8` of `slot` in `lane`.
     pub fn lane_slot_word(&self, lane: usize, slot: usize, limb: usize) -> usize {
         assert!(lane < self.num_lanes() && slot < self.system.num_slots() && limb < SLOT_WORD_STRIDE);

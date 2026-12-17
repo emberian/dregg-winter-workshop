@@ -68,7 +68,7 @@ def check (op : VOp) : VM Unit := modify fun st => { st with rops := op :: st.ro
 /-- `Duplex::absorb`: the absorbed word's offset in stream 0. -/
 def tickAbsorb : VM Nat := modifyGet fun st =>
   let c := st.cur
-  let c := if c.squeezing then { c with squeezing := false, pend := 0 } else c
+  let c := if c.squeezing then { c with squeezing := false, pend := 0, spos := 0 } else c
   let full := c.pend == 16
   let calls := if full then (16, false) :: st.rcalls else st.rcalls
   let pend := if full then 0 else c.pend
