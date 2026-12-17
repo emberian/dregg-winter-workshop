@@ -91,7 +91,7 @@ impl Upstreams {
         let serve_root = match root["authority"]["serve_root"].as_str() {
             None => None,
             Some(text) => Some(
-                hex::decode(text)
+                hex::decode(expand(text, lookup)?)
                     .ok()
                     .and_then(|b| b.try_into().ok())
                     .ok_or("authority.serve_root is not 32 bytes of hex")?,
@@ -257,17 +257,10 @@ fn authorized(report: &[u8], serve_root: Option<&[u8; 32]>, now_unix_s: u64) -> 
     let (Ok(signed), Ok(grant)) = (SignedServiceOffer::from_bytes(&wire), dregg_authmesh::GrantRecord::from_bytes(&grant)) else {
         return false;
     };
+    let claim = signed.serving_claim();
     signed.verify_signature().is_ok()
         && grant
-            .grant_to(
-                &signed.offer.authority_host(),
-                root,
-                &signed.mldsa44_pk,
-                authority::serve_target(signed.offer.model_id),
-                authority::SERVE,
-                &wire,
-                now_unix_s,
-            )
+            .grant_to(&claim.host, root, &signed.mldsa44_pk, claim.target, authority::SERVE, &claim.message, now_unix_s)
             .is_ok()
 }
 
@@ -539,6 +532,7 @@ mod tests {
         let local = Upstreams::parse(LOCAL, &|name| match name {
             "FI_WEB_ROOT" => Some("/srv/fi".into()),
             "RUN" => Some("/run/fi".into()),
+            "SERVE_ROOT" => Some("52".repeat(32)),
             _ => None,
         })
         .unwrap();
@@ -829,6 +823,7 @@ mod tests {
             worker_ed448_pk: [9; 57],
             issued_unix_s: NOW,
             expires_unix_s: NOW + 60,
+            quote: None,
         };
         let wire = operator.sign(offer.clone()).unwrap().to_bytes();
         // A grant from the root with key seed `seed` to the operator for `model`.

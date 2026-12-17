@@ -842,7 +842,7 @@ mod tests {
                 slots_per_tick: 10,
             };
             let signed = offer
-                .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+                .sign(crate::service_offer::fixture_standing(), *signer.pk(), |m, c| signer.sign_message(m, c))
                 .unwrap();
             SignedOffer::from_bytes(&signed.to_bytes()).unwrap()
         }

@@ -7,7 +7,12 @@ use dreggference_sdk::provider_market::{
     BuyerPolicy, Market, Offer, Plan, Request, Reservation, SignedOffer, WorkerPin,
     RESERVATION_DOMAIN,
 };
-use dreggference_wire::receipt::sha256;
+use dreggference_wire::{
+    dregg_id::ed448::Ed448SigningKey,
+    operator_endpoint::{kind, push_entry},
+    receipt::sha256,
+    service_offer::{ServiceOffer, Settlement},
+};
 pub(super) use peer::{credit, pin, provision, signer};
 
 type Word = [u8; 32];
@@ -23,8 +28,45 @@ pub(super) struct Tender {
     winner: usize,
 }
 
+fn fixture_seed(i: usize) -> [u8; 57] {
+    [46 + i as u8; 57]
+}
+
 fn fixture_key(i: usize) -> ReceiptPqKey {
-    ReceiptPqKey::from_classical_seed(&[46 + i as u8; 57])
+    ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(fixture_seed(i)))
+}
+
+/// Fixture operator `i`'s standing offer.
+fn fixture_standing(i: usize, payee: Word) -> ServiceOffer {
+    standing([70 + i as u8; 32], Ed448SigningKey::from_seed(fixture_seed(i)).verifying_key().0, payee)
+}
+
+/// The standing offer an operator of the tender bids under: the fixture deployment (program
+/// `[1; 32]`, cluster `[2; 32]`, pool `[3; 32]`), the operator's Solana key `operator` and
+/// Ed448 identity, the registered plan's model, its payee, and a session endpoint under the
+/// reserved `.invalid` domain, since these operators are reached through the tender directory
+/// rather than a published endpoint.
+pub(super) fn standing(operator: Word, worker_ed448_pk: [u8; 57], payee: Word) -> ServiceOffer {
+    let mut endpoints = Vec::new();
+    push_entry(&mut endpoints, kind::SESSION, b"wss://operator.invalid/tender").expect("one short entry");
+    ServiceOffer {
+        program_id: [1; 32],
+        cluster_genesis: [2; 32],
+        operator,
+        model_id: 1,
+        model_root: REGISTERED,
+        model_sha256: REGISTERED,
+        endpoints,
+        settlement: Settlement::SolanaPool5 { pool: [3; 32], asset: QUOTE },
+        payee_owner: payee,
+        unit_price: 1,
+        max_ticks: 1,
+        ticks_per_token: 1,
+        worker_ed448_pk,
+        issued_unix_s: 1_800_000_000,
+        expires_unix_s: 1_800_000_060,
+        quote: None,
+    }
 }
 
 struct Roster {
@@ -125,7 +167,7 @@ impl Tender {
                 ready_at: NOW,
                 slots_per_tick: duration[i],
             }
-            .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+            .sign(fixture_standing(i, roster.pins[i].payee), *signer.pk(), |m, c| signer.sign_message(m, c))
         };
         let bids = [bid(0)?, bid(1)?];
         Self::from_bids(nonce, request, roster, bids, prefix.remaining)
@@ -195,7 +237,9 @@ impl Tender {
         }
         let mut award = self.nonce.to_vec();
         for bid in &self.bids {
-            award.extend_from_slice(&bid.to_bytes());
+            let wire = bid.to_bytes();
+            award.extend_from_slice(&(wire.len() as u16).to_le_bytes());
+            award.extend_from_slice(&wire);
         }
         award.extend_from_slice(&sig);
         peer::store(&dir.join("award"), &award)?;
@@ -242,7 +286,13 @@ impl Tender {
         let mut nonce = [0; 32];
         f.read_exact(&mut nonce)?;
         let mut read = || -> Result<SignedOffer> {
-            let mut bytes = [0; SignedOffer::LEN];
+            let mut len = [0; 2];
+            f.read_exact(&mut len)?;
+            let len = usize::from(u16::from_le_bytes(len));
+            if len > dreggference_wire::service_offer::SignedServiceOffer::MAX_LEN {
+                return Err("award bid too long".into());
+            }
+            let mut bytes = vec![0; len];
             f.read_exact(&mut bytes)?;
             Ok(SignedOffer::from_bytes(&bytes)?)
         };
@@ -306,7 +356,7 @@ mod tests {
                 ready_at: NOW,
                 slots_per_tick: slots,
             }
-            .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+            .sign(fixture_standing(i, roster.pins[i].payee), *signer.pk(), |m, c| signer.sign_message(m, c))
         };
         let bids = [bid(0, 3)?, bid(1, 1)?];
         let tender = Tender::from_bids(nonce, request(nonce), roster, bids, 3)?;
@@ -319,7 +369,9 @@ mod tests {
         assert_eq!(reopened.worker(), tender.worker());
         let wire = fs::read(issued.join("award"))?;
         let mut changed = Vec::new();
-        for offset in [0, 32, 32 + SignedOffer::LEN, wire.len() - 1] {
+        // The nonce, the first bid's length and body, the second bid and the signature.
+        let first = 34 + usize::from(u16::from_le_bytes([wire[32], wire[33]]));
+        for offset in [0, 32, 40, first + 8, wire.len() - 1] {
             let mut bytes = wire.clone();
             bytes[offset] ^= 1;
             changed.push(bytes);

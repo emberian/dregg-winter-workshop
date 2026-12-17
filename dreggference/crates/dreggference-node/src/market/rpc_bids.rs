@@ -6,8 +6,9 @@ use dreggference_node::paid_service::{
     peer,
 };
 use dreggference_sdk::provider_market::{
-    Acceptance, Request, ReservationRequest, SignedOffer, MAX_BIDDERS,
+    Acceptance, Request, ReservationRequest, MAX_BIDDERS,
 };
+use dreggference_node::market_authority::ServedBid;
 use iroh::Endpoint;
 use irpc::Client;
 use std::{
@@ -43,7 +44,7 @@ fn route(path: &Path) -> Result<(&str, SocketAddr), String> {
     Ok((address, peer::source(&peer::parse(address)?)))
 }
 
-async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<SignedOffer> {
+async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<ServedBid> {
     let bytes = request.to_bytes();
     for pause in BACKOFF.into_iter().map(Some).chain([None]) {
         let conn = peer::connect(&endpoint, &remote, ALPN).await.ok()?;
@@ -56,7 +57,7 @@ async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<S
         conn.close(0u32.into(), b"quote");
         match reply.ok()? {
             // The shared ranking pass checks signature, tender, payout and budget.
-            Ok(raw) => return SignedOffer::from_bytes(&raw).ok(),
+            Ok(raw) => return ServedBid::from_bytes(&raw).ok(),
             Err(AdmissionError::Declined) => return None,
             Err(AdmissionError::Busy) => tokio::time::sleep(pause?).await,
         }
@@ -67,7 +68,7 @@ async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<S
 pub(super) fn bids(
     endpoints: &[PathBuf],
     tender: Request,
-) -> Result<Vec<Option<SignedOffer>>, String> {
+) -> Result<Vec<Option<ServedBid>>, String> {
     if endpoints.is_empty() || endpoints.len() > MAX_BIDDERS {
         return Err("invalid iroh roster size".into());
     }
@@ -190,7 +191,7 @@ pub(super) fn reserve(socket: &Path, r: &ReservationRequest) -> Result<Acceptanc
 mod tests {
     use super::super::{capacity::Capacity, directory};
     use super::*;
-    use dreggference_node::{paid_service::market_rpc::MarketMessage, receipt_pq::ReceiptPqKey};
+    use dreggference_node::paid_service::market_rpc::MarketMessage;
     use dreggference_sdk::provider_market::{BuyerPolicy, Reservation};
     use dreggference_wire::pool5::pool5_scope;
     use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
@@ -200,7 +201,12 @@ mod tests {
     fn iroh_reservation_redelivers_after_lost_acceptance() -> super::super::Result<()> {
         let tmp = tempfile::tempdir()?;
         let roster = tmp.path().join("providers");
-        let key = ReceiptPqKey::from_xi(&[11; 32]);
+        let seller = dreggference_node::market_authority::Seller::workshop(
+            [11; 57],
+            dreggference_node::market_authority::local_endpoint("/operator.sock")?,
+            4_000_000_000,
+        )?;
+        let key = seller.receipt_key();
         let operator = key.pk_hash();
         let net = super::super::net();
         let mut holds = Capacity::open(tmp.path(), operator, false, net.schedule)?;
@@ -232,7 +238,7 @@ mod tests {
                                 assert_eq!(offer_request.take().unwrap(), msg.inner.request);
                                 let tender = Request::from_bytes(&msg.inner.request).unwrap();
                                 let reply =
-                                    directory::bid_reply(net, tender, &key, 2, 4, &holds).unwrap();
+                                    directory::bid_reply(net, tender, &seller, 2, 4, &holds).unwrap();
                                 msg.tx.send(Ok(reply.to_bytes().to_vec())).await.unwrap();
                             }
                             MarketMessage::Reserve(msg) => {

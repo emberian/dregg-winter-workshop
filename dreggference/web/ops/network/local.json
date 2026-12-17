@@ -11,6 +11,7 @@
     "eth_offer": "http://127.0.0.1:47925/v1/eth/inference/offer",
     "eth_feed": "${RUN}/eth-activity/feed.json"
   },
+  "authority": { "serve_root": "${SERVE_ROOT}" },
   "market": {
     "ledger": { "ordered_local": { "root": "${RUN}/ledger" } },
     "scope": {
@@ -38,7 +39,8 @@
         "args": ["operator", "-", "${RUN}/operator", "-", "3", "4", "8"],
         "env": {
           "DREGG_FUNDING_PEER": "${RUN}/observer/provider",
-          "DREGG_LISTEN": "127.0.0.1:0"
+          "DREGG_LISTEN": "127.0.0.1:0",
+          "DREGG_OPERATOR_OFFER": "${OPERATOR_OFFER}"
         },
         "after": ["funding-peer"],
         "ready_file": "${RUN}/operator/provider"

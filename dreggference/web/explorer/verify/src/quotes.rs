@@ -6,7 +6,7 @@ use super::{
     provider_market::{BuyerPolicy, MAX_BIDDERS, Market, SignedOffer, WorkerPin},
 };
 use dreggference_wire::{
-    pool5::pool5_scope, pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS, receipt::sha256,
+    pool5::pool5_scope, pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS,
 };
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use std::{cell::RefCell, collections::BTreeSet, fmt::Write};
@@ -45,13 +45,14 @@ fn verify(bytes: &[u8]) -> Option<String> {
         || !(1..=POOL5_PAYWORD_DEFAULT_MAX_STEPS).contains(&(policy.ticks as usize))
         || !(1..=workshop::EXPECTED_PROCEEDS).contains(&policy.cap)
         || !(1..=policy.cap / u64::from(policy.ticks)).contains(&policy.max_price)
-        || offers.is_empty()
-        || offers.len() > SignedOffer::LEN * MAX_BIDDERS
-        || !offers.len().is_multiple_of(SignedOffer::LEN)
     {
         return None;
     }
-    let tender = SignedOffer::from_bytes(&offers[..SignedOffer::LEN])
+    let frames = workshop::bids(offers)?;
+    if frames.is_empty() || frames.len() > MAX_BIDDERS {
+        return None;
+    }
+    let tender = SignedOffer::from_bytes(frames[0])
         .ok()?
         .offer
         .request;
@@ -77,11 +78,11 @@ fn verify(bytes: &[u8]) -> Option<String> {
         policy.max_price,
         policy.cap
     );
-    for (i, frame) in offers.chunks_exact(SignedOffer::LEN).enumerate() {
+    for (i, frame) in frames.into_iter().enumerate() {
         let signed = SignedOffer::from_bytes(frame).ok()?;
         let offer = signed.offer;
         let pin = WorkerPin {
-            key_hash: signed.attestation.pk_hash(sha256),
+            key_hash: signed.pk_hash(),
             payee: offer.payee,
         };
         if offer.ready_at != 20 || offer.slots_per_tick != 1 || !seen.insert(pin.key_hash) {

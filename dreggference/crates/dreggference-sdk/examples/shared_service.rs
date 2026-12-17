@@ -23,8 +23,13 @@ use dreggference_sdk::{
     },
 };
 use dreggference_wire::{
-    mldsa44::mldsa44_verify, pool5::pool5_scope, pool5_payword::ShieldedPayWordPayer,
-    pq_receipt::PqAttestation, receipt::sha256,
+    mldsa44::mldsa44_verify,
+    operator_endpoint::{kind, push_entry},
+    pool5::pool5_scope,
+    pool5_payword::ShieldedPayWordPayer,
+    pq_receipt::PqAttestation,
+    receipt::sha256,
+    service_offer::{ServiceOffer, Settlement},
 };
 use panzk_zkvm::{
     captp_vat::{MlDsa44VatSigner, WormholeSigner},
@@ -97,6 +102,32 @@ impl Intent {
     }
 }
 
+/// The standing offer bidder `idx` quotes under: this example's deployment (program `[9; 32]`,
+/// cluster `[7; 32]`, pool `[8; 32]`), reached through the directory rather than a published
+/// endpoint, as the session endpoint under the reserved `.invalid` domain says.
+fn standing(idx: usize) -> ServiceOffer {
+    let mut endpoints = Vec::new();
+    push_entry(&mut endpoints, kind::SESSION, b"wss://bidder.invalid/shared").expect("one short entry");
+    ServiceOffer {
+        program_id: [9; 32],
+        cluster_genesis: [7; 32],
+        operator: [90 + idx as u8; 32],
+        model_id: 1,
+        model_root: [0x5b; 32],
+        model_sha256: [0x5c; 32],
+        endpoints,
+        settlement: Settlement::SolanaPool5 { pool: [8; 32], asset: [0; 32] },
+        payee_owner: [1; 32],
+        unit_price: 1,
+        max_ticks: 1,
+        ticks_per_token: 1,
+        worker_ed448_pk: [0x5d; 57],
+        issued_unix_s: 1_800_000_000,
+        expires_unix_s: 1_800_000_060,
+        quote: None,
+    }
+}
+
 fn scoped_id(root: Digest, opaque_job: Digest) -> Digest {
     sha256(&[b"buyer-job/v1", &root, &opaque_job])
 }
@@ -148,7 +179,7 @@ fn invite(
             ready_at,
             slots_per_tick,
         }
-        .sign(*key.pk(), |m, c| key.sign_message(m, c))
+        .sign(standing(idx), *key.pk(), |m, c| key.sign_message(m, c))
     };
     let asks = [quote(0, 2, 510, 5)?, quote(1, 3, 516, 7)?];
     let mut intent = Intent {

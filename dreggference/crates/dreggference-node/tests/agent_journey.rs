@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! A `CommonsMind` agent buys its thought from a named market operator as an open run, on the
+//! local stack of `fi_journey.rs`, every role its own process.
+//!
+//! 1. **Principals and grants.** The network's serving root grants the operator `SERVE` on model
+//!    1 (`fi_journey::provision`); the operator's bids are `DRGOFFR1` offers signed by its
+//!    worker key, and the buyer takes one only with that grant. `market-grant key` makes the
+//!    buyer's and the agent's principal keys. The buyer grants its agent `PURCHASE` on model 1
+//!    (whose weights the agent's constitution pins), at most 9 quote units in all, with
+//!    `market-grant spend`; it also issues a second grant capped at 8.
+//! 2. **The episode.** Mail arrives with its gas, the host seals it and reads a beacon. The
+//!    keeper derives the episode (canonical prompt, beacon seed, prompt tokens) and the order to
+//!    place: the lease every receipt must name and both draw nonces of each of two steps.
+//! 3. **Funding.** `prepare-buy` funds a 3-tick lease of 9 units for the episode's prompt from
+//!    the operator the roster pins.
+//! 4. **Over the cap.** The keeper's order under the 8-unit grant (`DREGG_OPEN_RUN`): the
+//!    operator admits the purchase with `PurchaseBook::admit` before it opens a job, refuses 9
+//!    against a cap of 8, and the buyer gets no token.
+//! 5. **The thought.** The same order under the 9-unit grant: the operator admits it, its worker
+//!    commits to the server nonces the episode fixed and signs one receipt per token under the
+//!    episode's lease, and the buyer verifies each step with its own weights before paying.
+//! 6. **Back into the episode.** The keeper reads the order's receipts
+//!    ([`BoughtThought::from_order`]), checks them against the episode, and the host, holding
+//!    the weights, recomputes them and accepts the step: the bought tokens are now the end of
+//!    the agent's cortex. The receipts are byte for byte the ones the operator's key signs for
+//!    the episode in process. The operator's book holds 9 spent under the grant, none under
+//!    the refused one.
+//!
+//! `agent_buys_its_thought_behind_a_relay` runs the same journey with every endpoint reachable
+//! only through number 0's public relays (`DREGG_REACH`, as `fi_journey_relay.rs`).
+#![cfg(unix)]
+
+#[path = "fi_journey.rs"]
+mod fi_journey;
+#[path = "relay/mod.rs"]
+mod relay;
+
+use dregg_authmesh::GrantRecord;
+use dreggference_node::{
+    market_authority::PurchaseBook,
+    open_agent::{
+        floor_page, keeper::OpenRunFile, BoughtThought, OpenAgent, OpenHost, OpenModel,
+        OpenWorker,
+    },
+    paid_service::PaidModel,
+    receipt_pq::ReceiptPqKey,
+};
+use dreggference_wire::tab_voucher::vault::UserVault;
+use fi_journey::{field, grant_tool, provision, text, Role, Stack, LOCAL};
+use panzk_zkvm::{
+    bushel_host::PrincipalId,
+    commons_mind::{
+        constitution_digest, sealed_inbox_root, CognitionSubstrate, CommonsMindSpec,
+        CommonsMindState, ConstitutionMode, HostInboxAnchor, KeylessVaultTreasury,
+        NotaryAccessStructure, VerifiedBeacon, WakeupKind,
+    },
+    prefix_umem::{BitPrefix, PrefixRadixUmem, UmemRegionSlot},
+};
+use panzk_zktls::threshold_notary::NotaryCommittee;
+use serde_json::Value;
+use std::{collections::BTreeMap, fs, path::Path, time::Duration};
+
+const BOND: [u8; 32] = [0x99; 32];
+const KEEPER: PrincipalId = 777;
+const THOUGHT: usize = 2;
+
+/// An agent whose constitution pins `weights` at temperature 1.0, with 1000 in its keyless
+/// vault, as `open_agent`'s own tests make it.
+fn genesis(weights: &OpenModel, constitution: &[u32], cortex: &[u32]) -> OpenAgent {
+    let (settle, owner, nonce) = ([0xA1; 32], [0xB2; 32], [0xC3; 32]);
+    let spec = CommonsMindSpec {
+        bushel_id: 9,
+        instance_id: 1,
+        constitution_digest: constitution_digest(constitution),
+        constitution_mode: ConstitutionMode::Immutable,
+        initial_substrate: CognitionSubstrate::OpenWeights,
+        floor_prefix: BitPrefix::from_bits([false]),
+        extension_prefix: BitPrefix::from_bits([true]),
+        max_epoch_spend: 9,
+        floor_reserve: 990,
+        min_mail_gas: 1,
+        dormancy_eras: 8,
+        min_lease_bond: 10,
+        notary_committee: NotaryCommittee::new(2, vec![[1; 50], [2; 50], [3; 50]]).unwrap(),
+        frontier_access: NotaryAccessStructure::TeeAndCommittee {
+            min_tees_of_m: (2, 3),
+            committee_t_of_n: (2, 3),
+        },
+        successor_reaffirmations_k: 3,
+        deprecation_window_eras: 2,
+        min_worker_bond: 100,
+        treasury: KeylessVaultTreasury {
+            settle_dom: settle,
+            vault_owner_pda: owner,
+            vault_nonce: nonce,
+            asset_mint: [0; 32],
+            asset_decimals: 9,
+        },
+        open_weights: weights.pin(65_536, 3, 6),
+    };
+    spec.validate().unwrap();
+    let vault = UserVault::opened(owner, nonce, [0; 32], 9, settle, 1000, [0, 0]).unwrap();
+    let tree = PrefixRadixUmem::branch(
+        floor_page(cortex, 10),
+        PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
+            carrier_digest: [0x22; 50],
+        }),
+    );
+    OpenAgent {
+        state: CommonsMindState::new(&spec, tree.root(), 0, vault.free_balance, 0),
+        spec,
+        vault,
+        tree,
+        constitution: constitution.to_vec(),
+        cortex: cortex.to_vec(),
+        floor_log_words: 10,
+    }
+}
+
+/// `market-grant key`: a fresh principal key at `path`; returns its pin and public key (hex).
+fn principal(path: &Path) -> (String, String) {
+    let out = grant_tool(&["key", "--out", text(path)]);
+    (field(&out, "pin"), field(&out, "public_key"))
+}
+
+pub fn agent_buys_its_thought_as_an_open_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = tmp.path().canonicalize().unwrap().join("run");
+    let description: Value = serde_json::from_slice(&fs::read(LOCAL).unwrap()).unwrap();
+    let market = &description["market"];
+    let seed = market["model"]["synthetic"]["seed"].as_u64().unwrap();
+    let scope = |name: &str| market["scope"][name].as_str().unwrap().to_owned();
+    // The owner's serving root and the operator's offer, worker key and serving grant (model 1).
+    let operator_key = provision(&tmp.path().canonicalize().unwrap().join("owner"));
+
+    let mut stack = Stack::up(Path::new(LOCAL), &run);
+    if let Err(code) = stack.wait_line("up local ", Duration::from_secs(300)) {
+        panic!(
+            "fi-stack exited with {code:?}: {:?}\n{}",
+            stack.lines(),
+            stack.errors.lock().unwrap()
+        );
+    }
+    let provider = fs::read_to_string(run.join("operator/provider")).unwrap();
+    fs::write(run.join("directory"), &provider).unwrap();
+
+    // The agent thinks with the weights the market sells: its constitution pins them.
+    let paid = PaidModel::synthetic(seed).unwrap();
+    let registration = paid.registration();
+    let weights = OpenModel::new(paid.into_weights()).unwrap();
+    let mut agent = genesis(&weights, &[7, 8, 21], &[1, 2]);
+    let pinned = &agent.spec.open_weights;
+    assert_eq!((pinned.plan, pinned.model), (registration.plan, registration.commitment));
+    // The registry model the operator's offers name, which the agent's grant is scoped to.
+    let model_id = "1";
+
+    // 1. Principals and grants.
+    let keys = run.join("keys");
+    fs::create_dir(&keys).unwrap();
+    let (buyer_pin, _) = principal(&keys.join("buyer.key"));
+    let (_, agent_pk) = principal(&keys.join("agent.key"));
+    let expires = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600)
+        .to_string();
+    let spend = |cap: &str, out: &Path| -> GrantRecord {
+        grant_tool(&[
+            "spend", "--buyer-key", text(&keys.join("buyer.key")), "--agent", &agent_pk,
+            "--program", &scope("program"), "--genesis", &scope("genesis"),
+            "--model-id", model_id, "--cap", cap, "--expires", &expires, "--out", text(out),
+        ]);
+        GrantRecord::from_bytes(&fs::read(out).unwrap()).unwrap()
+    };
+    let grant = spend("9", &keys.join("agent.grant"));
+    let short = spend("8", &keys.join("short.grant"));
+    let buyer: [u8; 32] = hex::decode(&buyer_pin).unwrap().try_into().unwrap();
+
+    // 2. The episode the keeper buys a thought for.
+    agent.state.fund_mail_gas(3).unwrap();
+    let mail = vec![vec![9u32, 10, 11], vec![40]];
+    let inbox = HostInboxAnchor {
+        sealed_inbox_root: sealed_inbox_root(&mail),
+        seal_slot: 10,
+        beacon: Some(VerifiedBeacon {
+            slot: 11,
+            value: [0x88; 32],
+        }),
+    };
+    let episode = agent.episode(&inbox, &mail).unwrap();
+    let order = agent.open_run(&episode, THOUGHT);
+
+    // 3. Funding: a 3-tick lease at 3 units for the episode's prompt.
+    fs::create_dir(run.join("buyer")).unwrap();
+    let role = |open: Option<&Path>| Role {
+        run: &run,
+        dir: run.join("buyer"),
+        env: [("DREGG_BUYER_HEAD", text(&keys.join("head")).to_owned())]
+            .into_iter()
+            .chain(open.map(|p| ("DREGG_OPEN_RUN", text(p).to_owned())))
+            .collect(),
+    };
+    let csv = order.prompt_csv();
+    let steps = THOUGHT.to_string();
+    role(None).ok(
+        &["prepare-buy", "-", "order", &csv, &steps, "3", "6", "12", "-"],
+        None,
+    );
+
+    // 4. The order under a grant capped below the lease is refused before any job opens.
+    let refused_file = run.join("short.open-run");
+    order
+        .file(short.clone(), buyer, &keys.join("agent.key"))
+        .write(&refused_file)
+        .unwrap();
+    let refused = role(Some(&refused_file)).run(&["resume-buy", "-", "order"], None);
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    // The operator logs why after it has answered.
+    let reason = "purchase of 9 refused: 0 of the grant's 8 already spent";
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let operator_log = loop {
+        let log = fs::read_to_string(run.join("logs/operator.log")).unwrap();
+        if log.contains(reason) || std::time::Instant::now() >= deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(operator_log.contains(reason), "{operator_log}\n{}", refused.stderr);
+
+    // 5. The thought, under the 9-unit grant.
+    let open_file = run.join("agent.open-run");
+    let file = order.file(grant.clone(), buyer, &keys.join("agent.key"));
+    file.write(&open_file).unwrap();
+    assert_eq!(OpenRunFile::read(&open_file).unwrap(), file);
+    let bought = role(Some(&open_file)).ok(&["resume-buy", "-", "order"], None);
+    let result = bought.json();
+    assert_eq!(result["profile"], "signed-replay", "{result}");
+    assert_eq!(result["prompt"], serde_json::json!(order.tokens));
+    let tokens: Vec<u32> = serde_json::from_value(result["tokens"].clone()).unwrap();
+    assert_eq!(tokens.len(), THOUGHT, "{result}");
+    assert!(
+        bought.stderr.contains("Verified step 2 of 2"),
+        "{}",
+        bought.stderr
+    );
+    // A cold buyer process recovers the same tokens from the retained controller.
+    let recovered = role(None).ok(&["recover-result", "-", "order"], None).json();
+    assert_eq!(recovered["tokens"], result["tokens"], "{recovered}");
+
+    // 6. The keeper reads the receipts back into the episode; the host recomputes and accepts.
+    let order_dir = run.join("buyer/order");
+    let thought = BoughtThought::from_order(&order_dir, operator_key.pk(), THOUGHT).unwrap();
+    let stranger = ReceiptPqKey::from_xi(&[9; 32]);
+    assert!(BoughtThought::from_order(&order_dir, stranger.pk(), THOUGHT).is_err());
+    let in_process = OpenWorker {
+        weights: &weights,
+        key: &operator_key,
+    }
+    .think(
+        &agent.spec,
+        &episode.canonical,
+        &episode.seed,
+        &episode.prompt,
+        THOUGHT,
+    )
+    .unwrap();
+    assert_eq!(in_process, (tokens.clone(), thought.receipts.clone()));
+
+    let workers = BTreeMap::from([(BOND, (*operator_key.pk(), 100))]);
+    let host = OpenHost {
+        workers: &workers,
+        weights: Some(&weights),
+    };
+    let gas = WakeupKind::ExternalMail { mail_gas_escrow: 3 };
+    let step = agent
+        .keeper_step(&thought, BOND, KEEPER, &inbox, &mail, gas, 0, THOUGHT, None)
+        .unwrap();
+    agent.apply(&host, inbox, &step).unwrap();
+    assert_eq!(agent.cortex, [&[1, 2][..], &tokens[..]].concat());
+    assert_eq!(agent.state.episode_seq(), 1);
+
+    // The operator's book: 9 admitted under the grant, nothing under the refused one.
+    let book: PurchaseBook =
+        bincode::deserialize(&fs::read(run.join("operator/purchases.bin")).unwrap()).unwrap();
+    let tip = |record: &GrantRecord| record.tip(record.root().unwrap());
+    assert_eq!(book.spent(&tip(&grant)), 9);
+    assert_eq!(book.spent(&tip(&short)), 0);
+
+    assert_eq!(stack.stop(), Some(0), "{}", stack.errors.lock().unwrap());
+}
+
+#[test]
+fn agent_buys_its_thought_on_the_local_stack() {
+    agent_buys_its_thought_as_an_open_run();
+}
+
+#[test]
+fn agent_buys_its_thought_behind_a_relay() {
+    // Every process the journey starts inherits the variable. Run this test on its own.
+    std::env::set_var("DREGG_REACH", relay::reach());
+    agent_buys_its_thought_as_an_open_run();
+}

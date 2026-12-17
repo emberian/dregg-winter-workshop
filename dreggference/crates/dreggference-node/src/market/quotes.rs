@@ -101,7 +101,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let mut offers = Vec::with_capacity(bids.len());
     for (_, plan, bid) in bids {
         let lease = plan.leases[0];
-        bytes.extend_from_slice(&bid.to_bytes());
+        workshop::push_bid(&mut bytes, &bid);
         offers.push(serde_json::json!({
             "operator": bs58::encode(lease.key_hash).into_string(),
             "payee": bs58::encode(lease.payee).into_string(),

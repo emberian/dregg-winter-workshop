@@ -86,6 +86,31 @@ pub struct ServiceOffer {
     pub worker_ed448_pk: [u8; ED448_PK_LEN],
     pub issued_unix_s: u64,
     pub expires_unix_s: u64,
+    /// A market bid: the buyer tender this offer answers, for that tender only. `None` for a
+    /// standing offer.
+    pub quote: Option<Quote>,
+}
+
+/// The tender a market bid answers (`dreggference_sdk::provider_market::Request`) and the
+/// operator's schedule for it. The bid's lot is the offer's own terms: `max_ticks` ticks at
+/// `unit_price`, paid to `payee_owner` in the Pool5 settlement's asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quote {
+    /// The buyer's one-use tender id.
+    pub request: [u8; 32],
+    /// The execution plan digest the tender names.
+    pub model_plan: [u8; 32],
+    /// The sampling, execution and disclosure policy digest the tender names.
+    pub policy: [u8; 32],
+    /// The Pool5 scope the tender's channels are funded in.
+    pub scope: [u8; 32],
+    /// The buyer's refund owner root.
+    pub buyer: [u8; 32],
+    /// Exclusive completion slot and channel expiry.
+    pub deadline: u64,
+    /// The first slot the operator can serve.
+    pub ready_at: u64,
+    pub slots_per_tick: u64,
 }
 
 /// An offer with its signer's public key and signature.
@@ -145,7 +170,7 @@ impl<'a> Reader<'a> {
 impl ServiceOffer {
     /// Canonical body: every field in declaration order, integers little-endian, the endpoint
     /// list as `len u16 | entries`, the settlement as a tag byte (`0` Pool5, `1` Ethereum) and
-    /// its fields.
+    /// its fields, the quote as a tag byte (`0` none, `1` a quote) and its fields.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
         out.extend_from_slice(MAGIC);
@@ -180,6 +205,18 @@ impl ServiceOffer {
         out.extend_from_slice(&self.worker_ed448_pk);
         out.extend_from_slice(&self.issued_unix_s.to_le_bytes());
         out.extend_from_slice(&self.expires_unix_s.to_le_bytes());
+        match &self.quote {
+            None => out.push(0),
+            Some(q) => {
+                out.push(1);
+                for word in [&q.request, &q.model_plan, &q.policy, &q.scope, &q.buyer] {
+                    out.extend_from_slice(word);
+                }
+                for n in [q.deadline, q.ready_at, q.slots_per_tick] {
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+        }
         out
     }
 
@@ -223,6 +260,20 @@ impl ServiceOffer {
             worker_ed448_pk: r.array()?,
             issued_unix_s: r.u64()?,
             expires_unix_s: r.u64()?,
+            quote: match r.u8()? {
+                0 => None,
+                1 => Some(Quote {
+                    request: r.array()?,
+                    model_plan: r.array()?,
+                    policy: r.array()?,
+                    scope: r.array()?,
+                    buyer: r.array()?,
+                    deadline: r.u64()?,
+                    ready_at: r.u64()?,
+                    slots_per_tick: r.u64()?,
+                }),
+                _ => return Err(OfferError::Malformed("unknown quote tag")),
+            },
         };
         offer.check_shape()?;
         Ok(offer)
@@ -244,6 +295,17 @@ impl ServiceOffer {
             || self.expires_unix_s - self.issued_unix_s > MAX_LIFETIME_S
         {
             return Err(OfferError::Malformed("validity window"));
+        }
+        if let Some(q) = &self.quote {
+            if !matches!(self.settlement, Settlement::SolanaPool5 { .. })
+                || u64::try_from(self.unit_price).is_err()
+                || [q.request, q.model_plan, q.policy, q.scope, q.buyer].contains(&[0; 32])
+                || q.buyer == self.payee_owner
+                || q.slots_per_tick == 0
+                || q.ready_at >= q.deadline
+            {
+                return Err(OfferError::Malformed("quote"));
+            }
         }
         Ok(())
     }
@@ -284,6 +346,24 @@ pub struct Registry<'a> {
 }
 
 impl SignedServiceOffer {
+    /// The longest wire form: the longest endpoint list, an Ethereum settlement and a quote.
+    pub const MAX_LEN: usize = 8
+        + 3 * 32
+        + 8
+        + 2 * 32
+        + 2
+        + crate::operator_endpoint::MAX_ENTRIES_LEN
+        + (1 + 8 + 3 * 20 + 1 + 32)
+        + 32
+        + 16
+        + 2
+        + 2
+        + ED448_PK_LEN
+        + 2 * 8
+        + (1 + 5 * 32 + 3 * 8)
+        + MLDSA44_PK_LEN
+        + MLDSA44_SIG_LEN;
+
     /// The message the signature covers: `body || mldsa44_pk`.
     pub fn message(offer: &ServiceOffer, mldsa44_pk: &[u8; MLDSA44_PK_LEN]) -> Vec<u8> {
         let mut msg = offer.encode();
@@ -413,6 +493,20 @@ impl SignedServiceOffer {
                 _ => endpoints.push_str(&format!("{sep}{{\"kind\":{k},\"hex\":\"{}\"}}", hex(b))),
             }
         }
+        let quote = match &o.quote {
+            None => "null".into(),
+            Some(q) => format!(
+                "{{\"request\":\"{}\",\"model_plan\":\"{}\",\"policy\":\"{}\",\"scope\":\"{}\",\"buyer\":\"{}\",\"deadline\":{},\"ready_at\":{},\"slots_per_tick\":{}}}",
+                hex(&q.request),
+                hex(&q.model_plan),
+                hex(&q.policy),
+                hex(&q.scope),
+                hex(&q.buyer),
+                q.deadline,
+                q.ready_at,
+                q.slots_per_tick
+            ),
+        };
         let settlement = match o.settlement {
             Settlement::SolanaPool5 { pool, asset } => {
                 format!("\"settlement\":\"solana-pool5\",\"pool\":\"{}\",\"asset\":\"{}\"", hex(&pool), hex(&asset))
@@ -426,7 +520,7 @@ impl SignedServiceOffer {
             ),
         };
         format!(
-            "{{\"format\":\"DRGOFFR1\",\"program_id\":\"{}\",\"cluster_genesis\":\"{}\",\"operator\":\"{}\",\"model_id\":{},\"model_root\":\"{}\",\"model_sha256\":\"{}\",\"endpoint\":\"{}\",\"endpoints\":[{endpoints}],{settlement},\"worker_owner\":\"{}\",\"unit_price\":\"{}\",\"max_ticks\":{},\"ticks_per_token\":{},\"worker_ed448_pk\":\"{}\",\"worker_mldsa44_hash\":\"{}\",\"issued_unix_s\":{},\"expires_unix_s\":{}}}",
+            "{{\"format\":\"DRGOFFR1\",\"program_id\":\"{}\",\"cluster_genesis\":\"{}\",\"operator\":\"{}\",\"model_id\":{},\"model_root\":\"{}\",\"model_sha256\":\"{}\",\"endpoint\":\"{}\",\"endpoints\":[{endpoints}],{settlement},\"worker_owner\":\"{}\",\"unit_price\":\"{}\",\"max_ticks\":{},\"ticks_per_token\":{},\"worker_ed448_pk\":\"{}\",\"worker_mldsa44_hash\":\"{}\",\"issued_unix_s\":{},\"expires_unix_s\":{},\"quote\":{quote}}}",
             hex(&o.program_id),
             hex(&o.cluster_genesis),
             hex(&o.operator),
@@ -457,7 +551,8 @@ impl SignedServiceOffer {
 /// the grant's slice. Tags are bound to the deployment by [`authority::host_id`]. Eras are UNIX
 /// seconds on the verifier's clock, the clock offers are already checked against.
 pub mod authority {
-    use super::{sha256, ServiceOffer};
+    use super::{sha256, ServiceOffer, SignedServiceOffer};
+    use alloc::vec::Vec;
 
     /// The Authmesh bushel whose objects are the models of a deployment, for serving.
     pub const SERVE_BUSHEL: u64 = u64::from_le_bytes(*b"DRGSERV1");
@@ -486,6 +581,28 @@ pub mod authority {
         /// The deployment the offer's serving grant must be bound to.
         pub fn authority_host(&self) -> [u8; 32] {
             host_id(&self.program_id, &self.cluster_genesis)
+        }
+    }
+
+    /// What an offer's serving grant must give its signer (`mldsa44_pk`): [`SERVE`] on
+    /// [`serve_target`] of the offer's model, at the offer's deployment, for the offer's own
+    /// bytes. Every verifier checks a grant record against it with
+    /// `dregg_authmesh::GrantRecord::grant_to(&host, serve_root, &signed.mldsa44_pk, target,
+    /// SERVE, &message, now)`: the node (`market_authority::serving`) and the browser buyer's
+    /// vault module.
+    pub struct ServingClaim {
+        pub host: [u8; 32],
+        pub target: (u64, u64),
+        pub message: Vec<u8>,
+    }
+
+    impl SignedServiceOffer {
+        pub fn serving_claim(&self) -> ServingClaim {
+            ServingClaim {
+                host: self.offer.authority_host(),
+                target: serve_target(self.offer.model_id),
+                message: self.to_bytes(),
+            }
         }
     }
 }
@@ -565,6 +682,7 @@ mod tests {
             worker_ed448_pk: [8; ED448_PK_LEN],
             issued_unix_s: NOW,
             expires_unix_s: NOW + 60,
+            quote: None,
         }
     }
 
@@ -730,6 +848,60 @@ mod tests {
         let mut wire = signer.sign(offer()).unwrap().to_bytes();
         wire.push(0);
         assert!(SignedServiceOffer::from_bytes(&wire).is_err());
+    }
+
+    /// A market bid is the same signed offer answering one tender: the quote is part of what the
+    /// operator signs, and it is refused unless it settles in a Pool5 pool on a schedule that
+    /// ends before the tender's deadline.
+    #[test]
+    fn a_quote_is_signed_with_the_offer_and_answers_one_tender() {
+        let signer = OfferSigner::from_ed448_seed(&SEED);
+        let quote = Quote {
+            request: [0x31; 32],
+            model_plan: [0x32; 32],
+            policy: [0x33; 32],
+            scope: [0x34; 32],
+            buyer: [0x35; 32],
+            deadline: 500,
+            ready_at: 20,
+            slots_per_tick: 1,
+        };
+        let bid = ServiceOffer { quote: Some(quote), ..offer() };
+        let signed = signer.sign(bid.clone()).unwrap();
+        let back = SignedServiceOffer::from_bytes(&signed.to_bytes()).unwrap();
+        assert_eq!(back, signed);
+        assert_eq!(back.verify(&registry(&accounts(&signer)), NOW), Ok(&bid));
+        assert!(signed.to_bytes().len() <= SignedServiceOffer::MAX_LEN);
+        assert!(back.describe_json().contains("\"quote\":{\"request\":\"3131"));
+        assert!(signer.sign(offer()).unwrap().describe_json().ends_with("\"quote\":null}"));
+
+        // Answering another tender is another message.
+        let mut moved = signed.clone();
+        moved.offer.quote = Some(Quote { request: [0x41; 32], ..quote });
+        assert_eq!(moved.verify_signature(), Err(OfferError::Signature));
+
+        let shape = |q: Quote, settlement: Settlement| {
+            signer.sign(ServiceOffer { quote: Some(q), settlement, ..offer() }).map(|_| ())
+        };
+        let pool = offer().settlement;
+        let eth = Settlement::Ethereum {
+            chain_id: 1,
+            escrow: [1; 20],
+            worker: [2; 20],
+            p12: [3; 20],
+            early_ticks: 0,
+            asset: [0; 32],
+        };
+        assert_eq!(shape(quote, pool), Ok(()));
+        for (q, s) in [
+            (quote, eth),
+            (Quote { ready_at: 500, ..quote }, pool),
+            (Quote { slots_per_tick: 0, ..quote }, pool),
+            (Quote { buyer: [7; 32], ..quote }, pool),
+            (Quote { policy: [0; 32], ..quote }, pool),
+        ] {
+            assert_eq!(shape(q, s), Err(OfferError::Malformed("quote")));
+        }
     }
 
     #[test]

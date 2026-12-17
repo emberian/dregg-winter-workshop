@@ -111,15 +111,8 @@ pub fn serve_grant(root: &ReceiptPqKey, host: &HostId, operator: &PublicKey, mod
 /// pinned by `serve_root`, at `now_unix_s`. The offer's signature is the operator's tag here; the
 /// caller checks it ([`SignedServiceOffer::verify`]).
 pub fn serving(signed: &SignedServiceOffer, record: &GrantRecord, serve_root: &PrincipalPin, now_unix_s: u64) -> Result<AuthCtx, RecordError> {
-    record.grant_to(
-        &signed.offer.authority_host(),
-        serve_root,
-        &signed.mldsa44_pk,
-        serve_target(signed.offer.model_id),
-        SERVE,
-        &signed.to_bytes(),
-        now_unix_s,
-    )
+    let claim = signed.serving_claim();
+    record.grant_to(&claim.host, serve_root, &signed.mldsa44_pk, claim.target, SERVE, &claim.message, now_unix_s)
 }
 
 /// A buyer's grant to its agent: `PURCHASE` on `model_id` (every model for `None`), spending at
@@ -155,11 +148,10 @@ pub fn spend_grant(
     Ok(record)
 }
 
-/// The model instance of a market whose model is pinned by its execution plan rather than a
-/// registry model id (`market-node`): the first eight bytes of the plan digest, little-endian.
-/// A spending grant for that market's model is scoped `Object(SPEND_BUSHEL, plan_model(plan))`.
-pub fn plan_model(plan: &[u8; 32]) -> u64 {
-    u64::from_le_bytes(plan[..8].try_into().expect("eight bytes"))
+/// The serving root of the built-in workshop network
+/// (`market_network::Deployment::workshop`): a fixture key, as every key of that network is.
+pub fn workshop_serve_root() -> ReceiptPqKey {
+    ReceiptPqKey::from_xi(&[0x52; 32])
 }
 
 /// One purchase an agent makes under its spending grant: `amount` paid for the order `order`
@@ -245,6 +237,9 @@ impl PurchaseBook {
     }
 }
 
+
+mod bid;
+pub use bid::{local_endpoint, workshop_standing, Seller, ServedBid, BID_TTL_S};
 
 #[cfg(test)]
 mod tests;

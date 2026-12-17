@@ -6,12 +6,16 @@
 //! market-grant key --out FILE
 //!     Write a fresh principal key (a 32-byte ML-DSA-44 seed, mode 0600) and print its pin and
 //!     public key.
+//! market-grant worker-key --out FILE
+//!     Write a fresh operator worker seed (57 bytes, the `Ed448` seed its `ML-DSA-44` receipt and
+//!     offer key derives from, mode 0600) and print that key's pin and public key.
 //! market-grant show (--key FILE | --worker-key FILE)
 //!     Print the pin (64 hex) and public key (2624 hex) of a principal key, or of the ML-DSA-44
 //!     receipt key an operator's 57-byte worker seed derives (the key that signs its offers).
-//! market-grant serve --root-key FILE --operator PK_HEX --program HEX --genesis HEX --model-id N
-//!                    --expires UNIX_S --out FILE
-//!     Issue the serving root's grant to the operator whose offer key is PK_HEX: SERVE on model N
+//! market-grant serve --root-key FILE (--operator PK_HEX | --worker-key FILE) --program HEX
+//!                    --genesis HEX --model-id N --expires UNIX_S --out FILE
+//!     Issue the serving root's grant to the operator whose offer key is PK_HEX (or the key its
+//!     worker seed FILE derives): SERVE on model N
 //!     until UNIX_S, for the deployment of that registry program and cluster genesis.
 //! market-grant spend --buyer-key FILE --agent PK_HEX --program HEX --genesis HEX
 //!                    [--model-id N] --cap N --expires UNIX_S --out FILE
@@ -37,8 +41,8 @@ use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, String>;
 
-const USAGE: &str = "market-grant key --out FILE | show (--key FILE | --worker-key FILE) | \
-serve --root-key FILE --operator PK_HEX --program ID --genesis HASH --model-id N --expires UNIX_S --out FILE | \
+const USAGE: &str = "market-grant key --out FILE | worker-key --out FILE | show (--key FILE | --worker-key FILE) | \
+serve --root-key FILE (--operator PK_HEX | --worker-key FILE) --program ID --genesis HASH --model-id N --expires UNIX_S --out FILE | \
 spend --buyer-key FILE --agent PK_HEX --program ID --genesis HASH [--model-id N] --cap N --expires UNIX_S --out FILE";
 
 struct Args(Vec<(String, String)>);
@@ -113,6 +117,10 @@ fn principal_key(path: &Path) -> Result<ReceiptPqKey> {
     Ok(ReceiptPqKey::from_xi(&*read_secret::<32>(path)?))
 }
 
+fn worker_key(path: &Path) -> Result<ReceiptPqKey> {
+    Ok(ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(*read_secret::<57>(path)?)))
+}
+
 /// Create `path` (which must not exist) with mode 0600 and write `bytes`.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::OpenOptions::new()
@@ -141,19 +149,30 @@ fn run(argv: &[String]) -> Result<()> {
             write_new(&out()?, &seed[..])?;
             show(ReceiptPqKey::from_xi(&seed).pk());
         }
+        "worker-key" => {
+            a.only(&["out"])?;
+            let seed = Zeroizing::new(draw_os_bytes::<57>().map_err(|_| "no OS entropy")?);
+            write_new(&out()?, &seed[..])?;
+            show(ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(*seed)).pk());
+        }
         "show" => {
             a.only(&["key", "worker-key"])?;
             let key = match (a.opt("key"), a.opt("worker-key")) {
                 (Some(k), None) => principal_key(Path::new(k))?,
-                (None, Some(w)) => ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(*read_secret::<57>(Path::new(w))?)),
+                (None, Some(w)) => worker_key(Path::new(w))?,
                 _ => return Err("give exactly one of --key and --worker-key".into()),
             };
             show(key.pk());
         }
         "serve" => {
-            a.only(&["root-key", "operator", "program", "genesis", "model-id", "expires", "out"])?;
+            a.only(&["root-key", "operator", "worker-key", "program", "genesis", "model-id", "expires", "out"])?;
             let root = principal_key(Path::new(a.get("root-key")?))?;
-            let record = serve_grant(&root, &host()?, &public_key(a.get("operator")?)?, a.number("model-id")?, a.number("expires")?)
+            let operator = match (a.opt("operator"), a.opt("worker-key")) {
+                (Some(pk), None) => public_key(pk)?,
+                (None, Some(w)) => *worker_key(Path::new(w))?.pk(),
+                _ => return Err("give exactly one of --operator and --worker-key".into()),
+            };
+            let record = serve_grant(&root, &host()?, &operator, a.number("model-id")?, a.number("expires")?)
                 .map_err(|e| e.to_string())?;
             write_new(&out()?, &record.to_bytes())?;
             println!("serve_root {}", hex(&pin(root.pk())));

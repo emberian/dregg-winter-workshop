@@ -6,7 +6,8 @@ use super::*;
 const TENDER: &[u8; 8] = b"DRGTND01";
 const HOLD: &[u8; 8] = b"DRGHLD01";
 const LEASE: usize = 2 * 32 + 4 + 2 * 8; // key, payee, ticks, price and finish
-const FIXED: usize = 8 + 1 + 1 + 1 + 3 * 32 + 8 + SignedOffer::LEN;
+/// The hold's fields before its leases, with the longest bid.
+const FIXED: usize = 8 + 1 + 1 + 1 + 3 * 32 + 8 + 2 + SignedServiceOffer::MAX_LEN;
 
 /// A solicitation has bounded local verification and routing work. Reject
 /// an oversized batch as a whole, before examining signatures or burning IDs.
@@ -192,7 +193,9 @@ impl ReservationRequest {
     }
 
     fn validate(&self) -> Result<(), MarketError> {
-        self.offer.offer.validate()?;
+        if Offer::of(&self.offer.signed.offer)? != self.offer.offer {
+            return Err(MarketError::InvalidReservation);
+        }
         self.plan.check_schedule()?;
         let l = self
             .plan
@@ -209,7 +212,7 @@ impl ReservationRequest {
             || l.payee != ask.payee
             || l.unit_price != ask.unit_price
             || l.ticks > ask.capacity
-            || l.key_hash != self.offer.attestation.pk_hash(sha256)
+            || l.key_hash != self.offer.pk_hash()
         {
             return Err(MarketError::InvalidReservation);
         }
@@ -231,7 +234,9 @@ impl ReservationRequest {
         out.extend(self.leaf);
         out.extend(self.terms.pay_root);
         out.extend(self.activate_before.to_le_bytes());
-        out.extend_from_slice(&self.offer.to_bytes());
+        let offer = self.offer.to_bytes();
+        out.extend((offer.len() as u16).to_le_bytes());
+        out.extend_from_slice(&offer);
         for l in &self.plan.leases {
             out.extend(l.key_hash);
             out.extend(l.payee);
@@ -251,17 +256,18 @@ impl ReservationRequest {
             return Err(MarketError::InvalidWire);
         }
         let [count, index, switches] = take::<3>(&mut b)?;
-        if !(1..=2).contains(&count)
-            || index >= count
-            || b.len() != FIXED - 11 + usize::from(count) * LEASE
-        {
+        if !(1..=2).contains(&count) || index >= count {
             return Err(MarketError::InvalidWire);
         }
         let operator = take(&mut b)?;
         let leaf = take(&mut b)?;
         let pay_root = take(&mut b)?;
         let activate_before = u64::from_le_bytes(take(&mut b)?);
-        let (signed, mut b) = b.split_at(SignedOffer::LEN);
+        let n = usize::from(u16::from_le_bytes(take(&mut b)?));
+        if n > SignedServiceOffer::MAX_LEN || b.len() != n + usize::from(count) * LEASE {
+            return Err(MarketError::InvalidWire);
+        }
+        let (signed, mut b) = b.split_at(n);
         let offer = SignedOffer::from_bytes(signed)?;
         let request = offer.offer.request;
         let mut reserved = 0u64;

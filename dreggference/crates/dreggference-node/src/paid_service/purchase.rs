@@ -608,7 +608,7 @@ mod tests {
                 ready_at: 18,
                 slots_per_tick: 1,
             }
-            .sign(*key.pk(), |m, c| key.sign_message(m, c))
+            .sign(crate::service_offer::fixture_standing(), *key.pk(), |m, c| key.sign_message(m, c))
             .unwrap();
             let plan = Plan {
                 request,

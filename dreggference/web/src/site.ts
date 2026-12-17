@@ -37,6 +37,8 @@ export type Captures = {
 export type Site = {
   network: string;
   deployment?: { id?: string; created?: string; ethereum_created?: string };
+  /** The pin (hex) of the serving root whose Authmesh grant lets an operator serve a model. */
+  authority?: { serve_root: string };
   solana?: SolanaDeployment;
   ethereum?: EthereumDeployment;
   /** The captures recorded on this Solana deployment, when there are any. */
@@ -46,6 +48,12 @@ export type Site = {
 export const SITE: Site = site;
 /** A build for one machine: its services listen on loopback, not on the public demo. */
 export const LOCAL = site.network === "local";
+
+/** The serving root an operator's offer must carry a grant from (`authority.serve_root`). */
+export function serveRoot(): string {
+  if (!site.authority) throw new Error("This build names no serving root, so it accepts no worker offer.");
+  return site.authority.serve_root;
+}
 
 export function solanaDeployment(): SolanaDeployment {
   if (!site.solana) throw new Error("This build talks to no Solana deployment.");

@@ -98,6 +98,7 @@ fn offer(signer: &OfferSigner) -> SignedServiceOffer {
             worker_ed448_pk: dregg_id::ed448::Ed448SigningKey::from_seed(OPERATOR_SEED).verifying_key().0,
             issued_unix_s: NOW,
             expires_unix_s: NOW + 60,
+            quote: None,
         })
         .unwrap()
 }

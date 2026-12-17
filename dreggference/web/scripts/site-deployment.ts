@@ -158,6 +158,17 @@ export async function siteModule(path: string, publicDir: string, pinsDir: strin
   if (d.schema !== "dreggfi-network/1" || typeof d.network !== "string") fail(path, "expected a dreggfi-network/1 description");
   const site: Json = { network: d.network };
   if (d.deployment) site.deployment = d.deployment;
+  // The serving root whose grant an operator's offer must carry; the vault checks it.
+  const authority = d.authority as Json | undefined;
+  if (authority) {
+    // A description may take the root from its launcher (`${SERVE_ROOT}`), as local.json does.
+    const named = typeof authority.serve_root === "string" ? /^\$\{([A-Z_]+)\}$/.exec(authority.serve_root) : null;
+    const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env;
+    const root = named ? env?.[named[1] as string] : authority.serve_root;
+    if (typeof root !== "string" || !/^[0-9a-f]{64}$/.test(root))
+      fail(path, "authority.serve_root must be 64 lowercase hex digits" + (named ? " in $" + named[1] : ""));
+    site.authority = { serve_root: root };
+  }
   const sol = d.solana as Json | undefined;
   if (sol) {
     site.solana = solanaSection(path, d);

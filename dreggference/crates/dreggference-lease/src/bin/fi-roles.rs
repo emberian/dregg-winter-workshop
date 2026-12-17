@@ -467,6 +467,7 @@ mod tests {
             worker_ed448_pk: [6; 57],
             issued_unix_s: (NOW - 4) as u64,
             expires_unix_s: (NOW + 56) as u64,
+            quote: None,
         };
         edit(&mut o);
         hex::encode(OfferSigner::from_ed448_seed(&[7; 57]).sign(o).unwrap().to_bytes())

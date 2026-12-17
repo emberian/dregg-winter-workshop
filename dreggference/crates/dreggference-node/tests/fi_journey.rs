@@ -55,6 +55,7 @@
 #![cfg(unix)]
 
 use dreggference_node::{paid_service::PaidModel, receipt_pq::ReceiptPqKey};
+use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
 use dreggference_sdk::{
     calltree_delivery::issuer::notice, dreggfi_router::local_market::LocalMarket,
 };
@@ -69,9 +70,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NODE: &str = env!("CARGO_BIN_EXE_market-node");
-const STACK: &str = env!("CARGO_BIN_EXE_fi-stack");
-const LOCAL: &str = concat!(
+pub(crate) const NODE: &str = env!("CARGO_BIN_EXE_market-node");
+pub(crate) const STACK: &str = env!("CARGO_BIN_EXE_fi-stack");
+pub(crate) const GRANT: &str = env!("CARGO_BIN_EXE_market-grant");
+pub(crate) const LOCAL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../web/ops/network/local.json"
 );
@@ -102,9 +104,10 @@ const CLEARED: &[&str] = &[
     "DREGG_NETWORK",
     "FI_RUN",
     "EARNED_EXIT",
+    "DREGG_OPEN_RUN",
 ];
 
-fn base(exe: &str) -> Command {
+pub(crate) fn base(exe: &str) -> Command {
     let mut command = Command::new(exe);
     for name in CLEARED {
         command.env_remove(name);
@@ -117,12 +120,12 @@ fn base(exe: &str) -> Command {
     command
 }
 
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 delivers nothing. It only reports whether the pid exists.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-fn wait_within(child: &mut Child, limit: Duration, what: &str) -> ExitStatus {
+pub(crate) fn wait_within(child: &mut Child, limit: Duration, what: &str) -> ExitStatus {
     let deadline = Instant::now() + limit;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -137,16 +140,73 @@ fn wait_within(child: &mut Child, limit: Duration, what: &str) -> ExitStatus {
     }
 }
 
+/// `market-grant` with `args`; its standard output.
+pub(crate) fn grant_tool(args: &[&str]) -> String {
+    let out = base(GRANT).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "market-grant {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The value after `name ` on a line of `market-grant` output.
+pub(crate) fn field(out: &str, name: &str) -> String {
+    out.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {name} in {out}"))
+        .to_owned()
+}
+
+/// What the owner of the local network and its operator set up before the stack starts (the
+/// runbook's `### Names and grants`): the serving root's key, here the workshop network's
+/// fixture root, whose pin local.json takes from `SERVE_ROOT`; the operator's worker seed, its
+/// registry entry (`offer.json`) and the root's grant to serve model 1 (`serve.grant`), in
+/// `dir/offer`, which local.json's operator takes from `OPERATOR_OFFER`. Sets both variables
+/// for every process this test starts and returns the operator's receipt key.
+pub(crate) fn provision(dir: &Path) -> ReceiptPqKey {
+    let offer = dir.join("offer");
+    fs::create_dir_all(&offer).unwrap();
+    let root = dir.join("serve-root.key");
+    fs::write(&root, [0x52; 32]).unwrap();
+    let pin = field(&grant_tool(&["show", "--key", text(&root)]), "pin");
+    let worker = offer.join("worker.key");
+    grant_tool(&["worker-key", "--out", text(&worker)]);
+    let expires = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600)
+        .to_string();
+    let (program, genesis) = ("01".repeat(32), "02".repeat(32));
+    grant_tool(&[
+        "serve", "--root-key", text(&root), "--worker-key", text(&worker), "--program", &program,
+        "--genesis", &genesis, "--model-id", "1", "--expires", &expires, "--out",
+        text(&offer.join("serve.grant")),
+    ]);
+    let terms = serde_json::json!({
+        "operator": "05".repeat(32), "model_id": 1,
+        "model_root": "04".repeat(32), "model_sha256": "05".repeat(32),
+    });
+    fs::write(offer.join("offer.json"), serde_json::to_vec(&terms).unwrap()).unwrap();
+    std::env::set_var("SERVE_ROOT", &pin);
+    std::env::set_var("OPERATOR_OFFER", &offer);
+    let seed: [u8; 57] = fs::read(&worker).unwrap().try_into().unwrap();
+    ReceiptPqKey::from_ed448(&Ed448SigningKey::from_seed(seed))
+}
+
 /// A running `fi-stack up`. Dropping it stops the stack through the one
 /// process this test started and holds.
-struct Stack {
+pub(crate) struct Stack {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
-    errors: Arc<Mutex<String>>,
+    pub(crate) errors: Arc<Mutex<String>>,
 }
 
 impl Stack {
-    fn up(description: &Path, run: &Path) -> Self {
+    pub(crate) fn up(description: &Path, run: &Path) -> Self {
         let mut child = base(STACK)
             .arg("up")
             .arg(description)
@@ -176,12 +236,12 @@ impl Stack {
         }
     }
 
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 
     /// Wait for a printed line, or for the supervisor to exit.
-    fn wait_line(&mut self, prefix: &str, limit: Duration) -> Result<String, Option<i32>> {
+    pub(crate) fn wait_line(&mut self, prefix: &str, limit: Duration) -> Result<String, Option<i32>> {
         let deadline = Instant::now() + limit;
         loop {
             if let Some(line) = self.lines().into_iter().find(|l| l.starts_with(prefix)) {
@@ -205,7 +265,7 @@ impl Stack {
     }
 
     /// Ask the supervisor to stop and return its exit code.
-    fn stop(&mut self) -> Option<i32> {
+    pub(crate) fn stop(&mut self) -> Option<i32> {
         // SAFETY: the pid is this test's own unwaited child.
         unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) };
         wait_within(&mut self.child, Duration::from_secs(30), "fi-stack stop").code()
@@ -228,7 +288,7 @@ impl Drop for Stack {
 }
 
 /// A child of this test that is stopped when dropped.
-struct Held(Child);
+pub(crate) struct Held(pub(crate) Child);
 impl Drop for Held {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -236,29 +296,29 @@ impl Drop for Held {
     }
 }
 
-struct Output {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: String,
+pub(crate) struct Output {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: String,
     elapsed: Duration,
 }
 
 impl Output {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         serde_json::from_slice(&self.stdout)
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.stdout)))
     }
 }
 
 /// One role on the funding host: its working directory and environment.
-struct Role<'a> {
-    run: &'a Path,
-    dir: PathBuf,
-    env: Vec<(&'static str, String)>,
+pub(crate) struct Role<'a> {
+    pub(crate) run: &'a Path,
+    pub(crate) dir: PathBuf,
+    pub(crate) env: Vec<(&'static str, String)>,
 }
 
 impl Role<'_> {
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut command = base(NODE);
         command
             .args(args)
@@ -269,7 +329,7 @@ impl Role<'_> {
         command
     }
 
-    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+    pub(crate) fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
         let start = Instant::now();
         let mut child = self
             .command(args)
@@ -313,7 +373,7 @@ impl Role<'_> {
         output
     }
 
-    fn ok(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
+    pub(crate) fn ok(&self, args: &[&str], stdin: Option<&[u8]>) -> Output {
         let output = self.run(args, stdin);
         assert!(
             output.status.success(),
@@ -325,7 +385,7 @@ impl Role<'_> {
     }
 }
 
-fn last_word(log: &str, marker: &str) -> String {
+pub(crate) fn last_word(log: &str, marker: &str) -> String {
     log.lines()
         .find(|l| l.contains(marker))
         .and_then(|l| l.split_whitespace().last())
@@ -333,7 +393,7 @@ fn last_word(log: &str, marker: &str) -> String {
         .to_owned()
 }
 
-fn wait_file(path: &Path, owner: &mut Child, limit: Duration) {
+pub(crate) fn wait_file(path: &Path, owner: &mut Child, limit: Duration) {
     let deadline = Instant::now() + limit;
     while !fs::metadata(path).is_ok_and(|m| m.len() > 0) {
         assert!(
@@ -346,7 +406,7 @@ fn wait_file(path: &Path, owner: &mut Child, limit: Duration) {
     }
 }
 
-fn text(path: &Path) -> &str {
+pub(crate) fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
@@ -359,6 +419,7 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     let seed = description["market"]["model"]["synthetic"]["seed"]
         .as_u64()
         .expect("local.json selects the synthetic model");
+    let operator_key = provision(&tmp.path().canonicalize().unwrap().join("owner"));
 
     // The description is complete: every variable in every section resolves.
     let check = base(STACK)
@@ -539,9 +600,6 @@ pub fn funded_signed_replay_purchase_settles_on_the_local_stack() {
     .unwrap();
     assert_eq!(receipt.len(), 2732);
     assert!(receipt.starts_with(b"DRGRPL01"));
-    let operator_key = ReceiptPqKey::from_xi(
-        &<[u8; 32]>::try_from(fs::read(run.join("operator/operator.key")).unwrap()).unwrap(),
-    );
     assert_eq!(
         bs58::encode(operator_key.pk_hash()).into_string(),
         operator_hash
