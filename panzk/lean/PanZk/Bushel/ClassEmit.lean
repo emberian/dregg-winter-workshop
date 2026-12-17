@@ -2,6 +2,7 @@ import PanZk.Bushel.EscrowCell
 import PanZk.Bushel.VoiceCell
 import PanZk.Bushel.CapCell
 import PanZk.Bushel.Home
+import PanZk.Layerless.ChainClass
 
 /-! Write the classes of the kit as the cycle registers them. For each class
 `<name>_step.wprog` is its circuit (`Kit.Class.circuit`, as `WPRG` v1) and
@@ -15,7 +16,19 @@ the capability (`Cap.join`). The home of the voice, the capability and the
 escrow (`Kit.homeCls`, `PanZk.Bushel.Home`) is one class of the kit like the
 others: `home_step.*` is its circuit and its ports and hash ports (every
 class's, moved into the home), `home_join.*` the capability's Join at home
-(`Kit.homeJoin`). The
+(`Kit.homeJoin`). The chain (`PanZk.Layerless.ChainProg.cls`) is `chain_step.*`, with two more
+files: `chain_step.layout`, one line `name slot` for every operand, state word, refusal code and
+domain constant (`ChainProg.layout`), so the host reads positions instead of mirroring them; and
+`chain_step.hints`, the recipes of the block's quotient hints (`ChainProg.hintBytes`): `"CHNH"`,
+`u32` version `1`, `u32` number of hints, then per hint in fill order `u32` number of operand
+slots and each slot, `u32` number of numerator words and each word's expression (low word first),
+`u32` number of divisor words and each word's expression. An expression is in prefix form: tag
+`u8` `0` constant (`u64`), `1` slot (`u32`), `2` operation (`u8` add, sub, and, or, xor = `0 .. 4`,
+then both operands), `3` product (both operands; not emitted), `4` comparison (`u8` `Pancake.Cmp`
+in declaration order, then both operands; the value is `1` or `0`), `5` shift (`u8` lsl, lsr,
+asr, ror = `0 .. 3`, `u32` amount, then the operand). Words wrap modulo `2 ^ 64`; all integers
+little-endian. The hint is the quotient of the numerator by the divisor, written low word first
+into its slots; the program accepts that value and no other (`ChainWords.quot_iff`). The
 bytes are written only when they decode to a circuit of the same counters.
 Run from panzk/lean: `lake exe panzk-class-emit ../crates/panzk-zkvm/artifacts`
 (`scripts/emit-all`, job `panzk/class-steps`). `panzk-zkvm` registers each
@@ -79,6 +92,7 @@ def main (args : List String) : IO Unit := do
     IO.println s!"cap: join: {PanZk.Bushel.Cap.join.circuit.andRows.length}"
     sizes "home" PanZk.Bushel.Kit.homeCls
     IO.println s!"home: join: {PanZk.Bushel.Kit.homeJoin.circuit.andRows.length}"
+    sizes "chain" PanZk.Layerless.ChainProg.cls
     return
   let [dir] := args | throw (IO.userError "expected the artifacts directory")
   emit dir "escrow" PanZk.Bushel.Escrow.cls
@@ -87,3 +101,7 @@ def main (args : List String) : IO Unit := do
   emitJoin dir "cap" PanZk.Bushel.Cap.join
   emit dir "home" PanZk.Bushel.Kit.homeCls
   emitJoin dir "home" PanZk.Bushel.Kit.homeJoin
+  emit dir "chain" PanZk.Layerless.ChainProg.cls
+  IO.FS.writeFile s!"{dir}/chain_step.layout" PanZk.Layerless.ChainProg.layoutText
+  IO.FS.writeBinFile s!"{dir}/chain_step.hints" PanZk.Layerless.ChainProg.hintBytes
+  IO.println s!"chain_step.hints: {PanZk.Layerless.ChainProg.hintBytes.size} bytes"

@@ -712,6 +712,10 @@ dreggference/web/public/*.wasm
 /panzk/crates/panzk-zkvm/artifacts/voice_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/cap_step.ports
 /panzk/crates/panzk-zkvm/artifacts/cap_step.wprog
+/panzk/crates/panzk-zkvm/artifacts/chain_step.hints
+/panzk/crates/panzk-zkvm/artifacts/chain_step.layout
+/panzk/crates/panzk-zkvm/artifacts/chain_step.ports
+/panzk/crates/panzk-zkvm/artifacts/chain_step.wprog
 /panzk/crates/panzk-zkvm/artifacts/cap_join.ports
 /panzk/crates/panzk-zkvm/artifacts/cap_join.wprog
 /panzk/crates/panzk-zkvm/artifacts/home_step.ports

@@ -149,6 +149,9 @@ import PanZk.Layerless.DpwtForkChoice
 import PanZk.Layerless.FarkasSlackness
 import PanZk.Layerless.Mmr
 import PanZk.Layerless.ChainBlock
+import PanZk.Layerless.ChainWords
+import PanZk.Layerless.ChainProg
+import PanZk.Layerless.ChainClass
 import PanZk.Bushel.Authmesh
 import PanZk.Bushel.DelegatedOracle
 import PanZk.Bushel.CapGraph
