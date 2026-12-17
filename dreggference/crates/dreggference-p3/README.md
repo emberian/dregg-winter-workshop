@@ -233,9 +233,17 @@ proves that the two result registers of the tape's operation list hold the
 constant and the multilinear extension of the weights of the ordinary gates
 of the S03 program, for every statement and point (`program_ordinary`), and
 that the two values the verifier's last check uses are those plus the round
-gates' and the masks' parts (`close_values`). Not yet theorems: that the EVM
-interpreter run on the tape's bytes returns those registers, and that the
-round-gate and mask evaluators compute their parts.
+gates' and the masks' parts (`close_values`).
+[P3OrdinaryEvm.lean](../../lean/Dreggference/Evm/P3OrdinaryEvm.lean) proves the
+ordinary gates' share on the EVM, for S03 and for ExitP (`s03_frame`,
+`exitp_frame`): a Jaune frame running the compiled ordinary interpreter from its
+first byte, whatever contract sits at the book address, either returns exactly
+the packed constant and matrix of the ordinary gates or does not return
+normally, unless the tape has an explicit Keccak-256 collision. Its fetch
+reaches the tape only through its digest check. Not yet theorems: that the
+round-gate evaluator (`P3NativeRegular`, `P3ExitRegular` with ExitP's extra
+kernel) and the mask evaluator compute their parts, that the Rust evaluator
+does, and the rest of the verifier.
 
 The browser wallet creates the transfer and both withdrawal proofs in Wasm.
 The native verifier independently checks the transfer. A new wallet reconstructs
