@@ -44,6 +44,9 @@ its own). Operations are a type class specialised at each use and are
 * `quadRounds t claim vars`: `vars` rounds of `verify_quad_inner` from
   `claim`: per round `c0`, `c2` received, one challenge drawn and
   `quad_next_claim`, four entries a round after the pushed `claim`.
+* `quartRounds t claim q`: the `q` rounds of one FFT-GKR layer
+  (`Radix4FftGkrSpec::verify_in`): per round `c0 c2 c3 c4` received, one
+  challenge drawn and `deg4_monomial_next_claim`, six entries a round.
 
 Each kernel's result is the last entry (`top`).
 -/
@@ -193,6 +196,26 @@ decreasing_by exact pred_lt h
 @[specialize] def quadRounds (t : T) (claim : H) (vars : UInt64) : T :=
   loop vars (fun (t' : T) _ => quadRound (H := H) t') 0 (Ops.push t claim)
 
+/-- `deg4_monomial_next_claim` as `Radix4FftGkrSpec::verify_in` writes it, linear in the claim and
+    the message `[c0, c2, c3, c4]`. -/
+@[inline] def quartNext (claim c0 c2 c3 c4 r : H) : H :=
+  let r2 := r ⊠ r
+  c0 ⊞ claim ⊠ r ⊞ c2 ⊠ (r2 ⊞ r) ⊞ c3 ⊠ (r2 ⊠ r ⊞ r) ⊞ c4 ⊠ (r2 ⊠ r2 ⊞ r)
+
+/-- One round of an FFT-GKR layer on top of `t`: receive `c0 c2 c3 c4`, draw the challenge, push
+    the next claim. -/
+@[inline] def quartRound (t : T) : T :=
+  let c : H := top t
+  let t5 := Ops.draw (H := H) (Ops.recv (H := H) (Ops.recv (H := H) (Ops.recv (H := H) (Ops.recv (H := H) t))))
+  let L := Ops.len (H := H) t5
+  Ops.push t5 (quartNext c (Ops.get t5 (L - 5)) (Ops.get t5 (L - 4)) (Ops.get t5 (L - 3)) (Ops.get t5 (L - 2))
+    (Ops.get t5 (L - 1)))
+
+/-- The `q` rounds of an FFT-GKR layer from `claim`, pushed: the claim, then per round
+    `c0 c2 c3 c4 r claim'`. The layer's claim is the last entry. -/
+@[specialize] def quartRounds (t : T) (claim : H) (q : UInt64) : T :=
+  loop q (fun (t' : T) _ => quartRound (H := H) t') 0 (Ops.push t claim)
+
 end ops
 
 /-! ## Exports -/
@@ -204,6 +227,10 @@ end ops
     entry. -/
 @[export su_cubic_rounds] def cubicRoundsC (cx t claim vars : UInt64) : UInt64 :=
   cubicRounds (H := Hd cx) (T := Tk cx) t claim vars
+
+/-- `quartRounds` for the evaluation `cx`. -/
+@[export su_quart_rounds] def quartRoundsC (cx t claim q : UInt64) : UInt64 :=
+  quartRounds (H := Hd cx) (T := Tk cx) t claim q
 
 /-- `quadRounds` for the evaluation `cx`. -/
 @[export su_quad_rounds] def quadRoundsC (cx t claim vars : UInt64) : UInt64 :=
