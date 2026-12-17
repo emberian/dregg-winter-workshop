@@ -12,6 +12,7 @@ public import Qsag.Protocol.Signing.Fips205
 public import Qsag.Oracle.Sponge
 public import Qsag.Tactic.AssuranceKit
 public import Qsag.Math.Algebra
+import Qsag.Machine.Tactic.KernelRfl
 public section
 namespace Qsag.HybridSecurity
 set_option autoImplicit false
@@ -647,12 +648,403 @@ theorem decoration_row_recurrence (w S k : Nat) :
     rfl
   simpa only [Nat.zero_add] using h
 
-set_option maxRecDepth 100000 in
-set_option maxHeartbeats 12000000 in
+/-! ### Rows as base-`B` numbers (Kronecker substitution)
+
+A row whose entries are all below `B` is the base-`B` number `pf B f n = Σ_{i<n} f i · B^i`;
+multiplying two such numbers convolves the rows, so a whole row step is one product of
+natural numbers, which the kernel computes with GMP. -/
+
+/-- `Σ_{i<n} f i · B^i`. -/
+private def pf (B : Nat) (f : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => pf B f n + f n * B ^ n
+
+private theorem pf_congr {B : Nat} {f g : Nat → Nat} :
+    ∀ {n : Nat}, (∀ i, i < n → f i = g i) → pf B f n = pf B g n
+  | 0, _ => rfl
+  | n + 1, h => by
+    simp only [pf]
+    rw [pf_congr (fun i hi => h i (by omega)), h n (by omega)]
+
+private theorem pf_zero (B : Nat) : ∀ n, pf B (fun _ => 0) n = 0
+  | 0 => rfl
+  | n + 1 => by simp only [pf, pf_zero B n, Nat.zero_mul]
+
+private theorem pf_add (B : Nat) (f g : Nat → Nat) :
+    ∀ n, pf B (fun i => f i + g i) n = pf B f n + pf B g n
+  | 0 => rfl
+  | n + 1 => by
+    simp only [pf, pf_add B f g n, Nat.add_mul]
+    omega
+
+private theorem pf_mul_const (B c : Nat) (f : Nat → Nat) :
+    ∀ n, pf B (fun i => c * f i) n = c * pf B f n
+  | 0 => rfl
+  | n + 1 => by
+    simp only [pf, pf_mul_const B c f n, Nat.mul_add, Nat.mul_assoc]
+
+private theorem pf_lt {B : Nat} {f : Nat → Nat} :
+    ∀ {n : Nat}, (∀ i, i < n → f i < B) → pf B f n < B ^ n
+  | 0, _ => by simp [pf]
+  | n + 1, h => by
+    have ih := pf_lt (B := B) (f := f) (n := n) (fun i hi => h i (by omega))
+    have hn := h n (by omega)
+    have hm := Nat.mul_le_mul_right (B ^ n) (show f n + 1 ≤ B by omega)
+    rw [Nat.add_mul, Nat.one_mul] at hm
+    simp only [pf, Nat.pow_succ, Nat.mul_comm (B ^ n) B]
+    omega
+
+private theorem pf_split (B : Nat) (f : Nat → Nat) (j : Nat) :
+    ∀ m, pf B f (j + m) = pf B f j + B ^ j * pf B (fun i => f (j + i)) m
+  | 0 => by simp [pf]
+  | m + 1 => by
+    rw [← Nat.add_assoc]
+    simp only [pf]
+    rw [pf_split B f j m, Nat.pow_add, Nat.mul_add, Nat.mul_left_comm (B ^ j)]
+    omega
+
+private theorem pf_front (B : Nat) (h : Nat → Nat) (m : Nat) :
+    pf B h (m + 1) = h 0 + B * pf B (fun i => h (i + 1)) m := by
+  have e := pf_split B h 1 m
+  rw [Nat.add_comm 1 m] at e
+  rw [e, pf_congr (f := fun i => h (1 + i)) (g := fun i => h (i + 1)) (fun i _ => by rw [Nat.add_comm 1 i])]
+  simp [pf]
+
+/-- Digit `j` of a row number is entry `j` when every entry is below `B`. -/
+private theorem pf_digit {B : Nat} (hB : 0 < B) {f : Nat → Nat} {n j : Nat}
+    (hf : ∀ i, i < n → f i < B) (hj : j < n) : pf B f n / B ^ j % B = f j := by
+  obtain ⟨m, rfl⟩ : ∃ m, n = j + (m + 1) := ⟨n - j - 1, by omega⟩
+  rw [pf_split B f j (m + 1), pf_front]
+  have hlt : pf B f j < B ^ j := pf_lt (fun i hi => hf i (by omega))
+  rw [Nat.add_mul_div_left _ _ (Nat.pow_pos hB), Nat.div_eq_of_lt hlt, Nat.zero_add,
+    Nat.add_mul_mod_self_left, Nat.add_zero, Nat.mod_eq_of_lt (hf j (by omega))]
+
+/-- Shift by one place. -/
+private def sh1 (g : Nat → Nat) (u : Nat) : Nat := if u = 0 then 0 else g (u - 1)
+
+private theorem pf_sh1 (B : Nat) (g : Nat → Nat) :
+    ∀ n, B * pf B g n = pf B (sh1 g) n + (if n = 0 then 0 else B ^ n * g (n - 1))
+  | 0 => by simp [pf]
+  | n + 1 => by
+    have ih := pf_sh1 B g n
+    simp only [pf, Nat.mul_add, ih, Nat.add_one_sub_one, Nat.succ_ne_zero, if_false]
+    by_cases hn : n = 0
+    · subst hn; simp [pf, sh1]
+    · have h1 : sh1 g n = g (n - 1) := by simp [sh1, hn]
+      rw [h1, if_neg hn, Nat.pow_succ]
+      have e1 : B * (g n * B ^ n) = B ^ n * B * g n := by
+        rw [Nat.mul_comm (B ^ n) B, Nat.mul_assoc, Nat.mul_comm (B ^ n) (g n)]
+      have e2 : B ^ n * g (n - 1) = g (n - 1) * B ^ n := Nat.mul_comm _ _
+      rw [e1, e2]
+
+/-- Multiplying a row number by `Σ_{j<w} B^j` gives the windowed row, up to multiples of `B^n`. -/
+private theorem pf_window (B : Nat) (f : Nat → Nat) :
+    ∀ w n, ∃ T, pf B f n * pf B (fun _ => 1) w = pf B (windowSum f w) n + B ^ n * T
+  | 0, n => ⟨0, by
+      rw [pf_congr (f := windowSum f 0) (g := fun _ => 0) (fun i _ => rfl), pf_zero]
+      simp [pf]⟩
+  | w + 1, n => by
+    obtain ⟨T, hT⟩ := pf_window B f w n
+    refine ⟨(if n = 0 then 0 else windowSum f w (n - 1)) + B * T, ?_⟩
+    have hG : pf B (fun _ => 1) (w + 1) = 1 + B * pf B (fun _ => 1) w := pf_front B (fun _ => 1) w
+    have hW : pf B (windowSum f (w + 1)) n = pf B f n + pf B (sh1 (windowSum f w)) n :=
+      pf_add B f (sh1 (windowSum f w)) n
+    have hS := pf_sh1 B (windowSum f w) n
+    have h1 : pf B f n * (1 + B * pf B (fun _ => 1) w) =
+        pf B f n + B * (pf B f n * pf B (fun _ => 1) w) := by
+      rw [Nat.mul_add, Nat.mul_one, Nat.mul_left_comm]
+    have h2 : B * (pf B (windowSum f w) n + B ^ n * T) =
+        B * pf B (windowSum f w) n + B ^ n * (B * T) := by
+      rw [Nat.mul_add, Nat.mul_left_comm]
+    have h3 : (if n = 0 then 0 else B ^ n * windowSum f w (n - 1)) =
+        B ^ n * (if n = 0 then 0 else windowSum f w (n - 1)) := by
+      split <;> simp
+    rw [hG, hW, h1, hT, h2, hS, h3, Nat.mul_add]
+    omega
+
+private theorem windowSum_le {f : Nat → Nat} {M : Nat} (hf : ∀ u, f u ≤ M) :
+    ∀ w u, windowSum f w u ≤ w * M
+  | 0, u => by simp [windowSum]
+  | w + 1, u => by
+    have ih := windowSum_le hf w (u - 1)
+    have := hf u
+    simp only [windowSum, Nat.succ_mul]
+    split <;> omega
+
+/-! #### `decorationRow` -/
+
+private theorem decorationRow_length (w S : Nat) : ∀ k, (decorationRow w S k).length = S + 1
+  | 0 => by simp [decorationRow]
+  | k + 1 => by
+    rw [decoration_row_recurrence, List.length_ofFn, decorationRow_length w S k]
+
+private theorem decorationRow_getD_succ (w S k u : Nat) (hu : u < S + 1) :
+    (decorationRow w S (k + 1)).getD u 0 =
+      windowSum (fun v => (decorationRow w S k).getD v 0) w u := by
+  rw [decoration_row_recurrence, List.getD_eq_getElem?_getD, List.getElem?_ofFn,
+    dif_pos (by rw [decorationRow_length]; exact hu)]
+  rfl
+
+private theorem decorationRow_le (w S : Nat) : ∀ k u, (decorationRow w S k).getD u 0 ≤ w ^ k
+  | 0, u => by
+    cases u with
+    | zero => simp [decorationRow]
+    | succ u =>
+      simp only [decorationRow, List.getD_cons_succ]
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_replicate]
+      split <;> simp
+  | k + 1, u => by
+    by_cases hu : u < S + 1
+    · rw [decorationRow_getD_succ w S k u hu, Nat.pow_succ, Nat.mul_comm (w ^ k) w]
+      exact windowSum_le (fun v => decorationRow_le w S k v) w u
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [decorationRow_length]; omega)]
+      exact Nat.zero_le _
+
+/-- The packed decoration rows: one multiplication by `Σ_{j<w} B^j` per row. -/
+private def decoPacked (B G S : Nat) : Nat → Nat
+  | 0 => 1
+  | k + 1 => decoPacked B G S k * G % B ^ (S + 1)
+
+private theorem decoPacked_eq (w S B : Nat) (hw : 0 < w) :
+    ∀ k, w ^ k < B →
+      decoPacked B (pf B (fun _ => 1) w) S k = pf B (fun u => (decorationRow w S k).getD u 0) (S + 1)
+  | 0, _ => by
+    rw [pf_front]
+    simp only [decoPacked, decorationRow, List.getD_cons_zero, List.getD_cons_succ]
+    rw [pf_congr (g := fun _ => 0) (fun i _ => by
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_replicate]; split <;> rfl), pf_zero]
+    simp
+  | k + 1, hk => by
+    have hk' : w ^ k < B := Nat.lt_of_le_of_lt (Nat.pow_le_pow_right hw (Nat.le_succ k)) hk
+    simp only [decoPacked]
+    rw [decoPacked_eq w S B hw k hk']
+    obtain ⟨T, hT⟩ := pf_window B (fun u => (decorationRow w S k).getD u 0) w (S + 1)
+    have hrow : pf B (windowSum (fun u => (decorationRow w S k).getD u 0) w) (S + 1) =
+        pf B (fun u => (decorationRow w S (k + 1)).getD u 0) (S + 1) :=
+      pf_congr (fun i hi => (decorationRow_getD_succ w S k i hi).symm)
+    have hlt : pf B (fun u => (decorationRow w S (k + 1)).getD u 0) (S + 1) < B ^ (S + 1) :=
+      pf_lt (fun i _ => Nat.lt_of_le_of_lt (decorationRow_le w S (k + 1) i) hk)
+    rw [hT, hrow, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
+
+/-- Entry `S` of decoration row `k`, read off the packed row. -/
+private theorem decorationRow_getD_packed (w S B k : Nat) (hw : 0 < w) (hB : w ^ k < B) :
+    (decorationRow w S k).getD S 0 = decoPacked B (pf B (fun _ => 1) w) S k / B ^ S % B := by
+  rw [decoPacked_eq w S B hw k hB]
+  exact (pf_digit (Nat.lt_of_le_of_lt (Nat.zero_le _) hB)
+    (fun i _ => Nat.lt_of_le_of_lt (decorationRow_le w S k i) hB) (Nat.lt_succ_self S)).symm
+
+/-! #### Products of row numbers -/
+
+/-- Shift by `j` places. -/
+private def shj (j : Nat) (g : Nat → Nat) (m : Nat) : Nat := if j ≤ m then g (m - j) else 0
+
+private theorem pf_shift (B : Nat) (g : Nat → Nat) :
+    ∀ j n, ∃ E, B ^ j * pf B g n = pf B (shj j g) n + B ^ n * E
+  | 0, n => ⟨0, by
+      rw [pf_congr (f := shj 0 g) (g := g) (fun i _ => by simp [shj])]
+      simp⟩
+  | j + 1, n => by
+    obtain ⟨E, hE⟩ := pf_shift B g j n
+    have hS := pf_sh1 B (shj j g) n
+    have hsh : pf B (sh1 (shj j g)) n = pf B (shj (j + 1) g) n := pf_congr (fun i _ => by
+      unfold sh1 shj
+      by_cases h0 : i = 0
+      · simp [h0]
+      · by_cases hj : j + 1 ≤ i
+        · rw [if_neg h0, if_pos (by omega), if_pos hj, Nat.sub_sub, Nat.add_comm 1 j]
+        · rw [if_neg h0, if_neg (by omega), if_neg hj])
+    refine ⟨(if n = 0 then 0 else shj j g (n - 1)) + B * E, ?_⟩
+    have h1 : B ^ (j + 1) * pf B g n = B * (B ^ j * pf B g n) := by
+      rw [Nat.pow_succ, Nat.mul_comm (B ^ j) B, Nat.mul_assoc]
+    have h2 : B * (pf B (shj j g) n + B ^ n * E) = B * pf B (shj j g) n + B ^ n * (B * E) := by
+      rw [Nat.mul_add, Nat.mul_left_comm]
+    have h3 : (if n = 0 then 0 else B ^ n * shj j g (n - 1)) =
+        B ^ n * (if n = 0 then 0 else shj j g (n - 1)) := by
+      split <;> simp
+    rw [h1, hE, h2, hS, hsh, h3, Nat.mul_add]
+    omega
+
+/-- `Σ_{j<k, j ≤ m} f j · g (m - j)`. -/
+private def cv (f g : Nat → Nat) : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, m => cv f g k m + (if k ≤ m then f k * g (m - k) else 0)
+
+private theorem pf_mul (B : Nat) (f g : Nat → Nat) :
+    ∀ k n, ∃ T, pf B f k * pf B g n = pf B (cv f g k) n + B ^ n * T
+  | 0, n => ⟨0, by
+      rw [pf_congr (f := cv f g 0) (g := fun _ => 0) (fun i _ => rfl), pf_zero]
+      simp [pf]⟩
+  | k + 1, n => by
+    obtain ⟨T, hT⟩ := pf_mul B f g k n
+    obtain ⟨E, hE⟩ := pf_shift B g k n
+    refine ⟨T + f k * E, ?_⟩
+    have hcv : pf B (cv f g (k + 1)) n = pf B (cv f g k) n + f k * pf B (shj k g) n := by
+      rw [← pf_mul_const, ← pf_add]
+      exact pf_congr (fun i _ => by by_cases hk : k ≤ i <;> simp [cv, shj, hk])
+    have e1 : (pf B f k + f k * B ^ k) * pf B g n =
+        pf B f k * pf B g n + f k * (B ^ k * pf B g n) := by
+      rw [Nat.add_mul, Nat.mul_assoc]
+    have e2 : f k * (pf B (shj k g) n + B ^ n * E) = f k * pf B (shj k g) n + B ^ n * (f k * E) := by
+      rw [Nat.mul_add, Nat.mul_left_comm]
+    show (pf B f k + f k * B ^ k) * pf B g n = _
+    rw [e1, hT, hE, e2, hcv, Nat.mul_add]
+    omega
+
+private theorem cv_stable (f g : Nat → Nat) (m : Nat) :
+    ∀ k, m + 1 ≤ k → cv f g k m = cv f g (m + 1) m
+  | 0, h => absurd h (by omega)
+  | k + 1, h => by
+    by_cases hk : k = m
+    · subst hk; rfl
+    · simp only [cv]
+      rw [if_neg (by omega), Nat.add_zero]
+      exact cv_stable f g m k (by omega)
+
+private theorem cv_sum (f g : Nat → Nat) (m : Nat) :
+    ∀ k, k ≤ m + 1 → cv f g k m = ((List.range k).map fun j => f j * g (m - j)).sum
+  | 0, _ => rfl
+  | k + 1, h => by
+    simp only [cv, List.range_succ, List.map_append, List.sum_append, List.map_cons, List.map_nil,
+      List.sum_cons, List.sum_nil, Nat.add_zero]
+    rw [cv_sum f g m k (by omega), if_pos (by omega)]
+
+private theorem cv_le {f g : Nat → Nat} {M : Nat} (hf : ∀ i, f i ≤ M) (hg : ∀ i, g i ≤ M) :
+    ∀ k m, cv f g k m ≤ k * (M * M)
+  | 0, _ => by simp [cv]
+  | k + 1, m => by
+    have ih := cv_le hf hg k m
+    have hm : f k * g (m - k) ≤ M * M := Nat.mul_le_mul (hf k) (hg _)
+    simp only [cv, Nat.succ_mul]
+    split <;> omega
+
+/-! #### `frontierRow` -/
+
+private theorem map_range_getD (F : Nat → Nat) {n u : Nat} (hu : u < n) :
+    ((List.range n).map F).getD u 0 = F u := by
+  simp [List.getD_eq_getElem?_getD, hu]
+
+private theorem frontierRow_length_succ (L t : Nat) : (frontierRow L (t + 1)).length = L + 1 := by
+  simp [frontierRow]
+
+private theorem frontierRow_getD_zero (L : Nat) : ∀ t, (frontierRow L t).getD 0 0 = 0
+  | 0 => rfl
+  | t + 1 => by
+    rw [frontierRow, map_range_getD _ (by omega)]
+    have ih := frontierRow_getD_zero L t
+    simp only [List.getD_eq_getElem?_getD] at ih
+    simp [List.range_succ, ih]
+
+private theorem frontierRow_getD_succ (L t u : Nat) (hu : u < L + 1) :
+    (frontierRow L (t + 1)).getD u 0 =
+      cv (fun v => (frontierRow L t).getD v 0) (fun v => (frontierRow L t).getD v 0) (L + 1) u +
+        (if u = 1 then 1 else 0) := by
+  rw [frontierRow, map_range_getD _ hu, cv_stable _ _ u (L + 1) (by omega),
+    cv_sum _ _ u (u + 1) (Nat.le_refl _)]
+  by_cases h1 : u = 1
+  · subst h1
+    have h0 := frontierRow_getD_zero L t
+    simp only [List.getD_eq_getElem?_getD] at h0
+    simp [List.range_succ, h0]
+  · simp [h1]
+
+/-- Entry bound for `frontierRow L t`. -/
+private def fM (L : Nat) : Nat → Nat
+  | 0 => 1
+  | t + 1 => (L + 1) * (fM L t * fM L t) + 1
+
+private theorem fM_pos (L : Nat) : ∀ t, 1 ≤ fM L t
+  | 0 => Nat.le_refl 1
+  | _ + 1 => by simp only [fM]; omega
+
+private theorem fM_mono (L : Nat) : ∀ t s, s ≤ t → fM L s ≤ fM L t
+  | 0, s, h => by rw [show s = 0 by omega]; exact Nat.le_refl _
+  | t + 1, s, h => by
+    by_cases hs : s = t + 1
+    · rw [hs]; exact Nat.le_refl _
+    · refine Nat.le_trans (fM_mono L t s (by omega)) ?_
+      have h1 : fM L t ≤ fM L t * fM L t := Nat.le_mul_self _
+      have h2 : fM L t * fM L t ≤ (L + 1) * (fM L t * fM L t) :=
+        Nat.le_mul_of_pos_left _ (Nat.succ_pos L)
+      simp only [fM]
+      omega
+
+private theorem frontierRow_le (L : Nat) : ∀ t u, (frontierRow L t).getD u 0 ≤ fM L t
+  | 0, u => by
+    match u with
+    | 0 => simp [frontierRow, fM]
+    | 1 => simp [frontierRow, fM]
+    | u + 2 =>
+      simp only [frontierRow, List.getD_cons_succ]
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_replicate]
+      split <;> simp [fM]
+  | t + 1, u => by
+    by_cases hu : u < L + 1
+    · rw [frontierRow_getD_succ L t u hu]
+      have h := cv_le (fun i => frontierRow_le L t i) (fun i => frontierRow_le L t i) (L + 1) u
+      simp only [fM]
+      split <;> omega
+    · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by rw [frontierRow_length_succ]; omega)]
+      exact Nat.zero_le _
+
+/-- The packed frontier rows: `P ↦ (P² + B) mod B^(L+1)`. -/
+private def frontPacked (B L : Nat) : Nat → Nat
+  | 0 => B
+  | t + 1 => (frontPacked B L t * frontPacked B L t + B) % B ^ (L + 1)
+
+private theorem pf_unit_one (B L : Nat) (hL : 1 ≤ L) :
+    pf B (fun u => if u = 1 then 1 else 0) (L + 1) = B := by
+  obtain ⟨L', rfl⟩ : ∃ L', L = L' + 1 := ⟨L - 1, by omega⟩
+  rw [pf_front, pf_front, pf_congr (g := fun _ => 0) (fun i _ => if_neg (by omega)), pf_zero]
+  simp only [↓reduceIte, Nat.mul_zero, Nat.add_zero, Nat.zero_add, Nat.mul_one]
+  rw [if_neg Nat.zero_ne_one, Nat.zero_add]
+
+private theorem frontPacked_eq (B L : Nat) (hL : 1 ≤ L) :
+    ∀ t, fM L t < B → frontPacked B L t = pf B (fun u => (frontierRow L t).getD u 0) (L + 1)
+  | 0, _ => by
+    obtain ⟨L', rfl⟩ : ∃ L', L = L' + 1 := ⟨L - 1, by omega⟩
+    rw [pf_front, pf_front, pf_congr (g := fun _ => 0) (fun i _ => by
+      simp only [frontierRow, List.getD_cons_succ]
+      simp only [List.getD_eq_getElem?_getD, List.getElem?_replicate]
+      split <;> rfl), pf_zero]
+    simp [frontPacked, frontierRow]
+  | t + 1, hB => by
+    have hB' : fM L t < B := Nat.lt_of_le_of_lt (fM_mono L (t + 1) t (Nat.le_succ t)) hB
+    simp only [frontPacked]
+    rw [frontPacked_eq B L hL t hB']
+    obtain ⟨T, hT⟩ := pf_mul B (fun v => (frontierRow L t).getD v 0)
+      (fun v => (frontierRow L t).getD v 0) (L + 1) (L + 1)
+    have hrow : pf B (fun u => (frontierRow L (t + 1)).getD u 0) (L + 1) =
+        pf B (cv (fun v => (frontierRow L t).getD v 0) (fun v => (frontierRow L t).getD v 0)
+          (L + 1)) (L + 1) + B := by
+      have e := pf_add B (cv (fun v => (frontierRow L t).getD v 0) (fun v => (frontierRow L t).getD v 0)
+        (L + 1)) (fun u => if u = 1 then 1 else 0) (L + 1)
+      rw [pf_unit_one B L hL] at e
+      rw [← e]
+      exact pf_congr (fun i hi => frontierRow_getD_succ L t i hi)
+    have hlt : pf B (fun u => (frontierRow L (t + 1)).getD u 0) (L + 1) < B ^ (L + 1) :=
+      pf_lt (fun i _ => Nat.lt_of_le_of_lt (frontierRow_le L (t + 1) i) hB)
+    rw [hT, Nat.add_right_comm, ← hrow, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hlt]
+
+/-- Entry `L` of frontier row `t`, read off the packed row. -/
+private theorem frontierRow_getD_packed (L B t : Nat) (hL : 1 ≤ L) (hB : fM L t < B) :
+    (frontierRow L t).getD L 0 = frontPacked B L t / B ^ L % B := by
+  rw [frontPacked_eq B L hL t hB]
+  exact (pf_digit (Nat.lt_of_le_of_lt (Nat.zero_le _) (Nat.lt_of_le_of_lt (fM_pos L t) hB))
+    (fun i _ => Nat.lt_of_le_of_lt (frontierRow_le L t i) hB) (Nat.lt_succ_self L)).symm
+
 theorem wide_code_domains :
     2 ^ 256 < codeSize (frontierParams .compact1122) ∧
     2 ^ 256 < codeSize (frontierParams .full256Bit) := by
-  decide
+  rw [codeSize, codeSize]
+  rw [frontierRow_getD_packed (frontierParams .compact1122).len (2 ^ 1600)
+      (frontierParams .compact1122).height (by decide) (by decide +kernel),
+    frontierRow_getD_packed (frontierParams .full256Bit).len (2 ^ 1600)
+      (frontierParams .full256Bit).height (by decide) (by decide +kernel),
+    decorationRow_getD_packed (frontierParams .compact1122).w (frontierParams .compact1122).target
+      (2 ^ 256) (frontierParams .compact1122).len (by decide) (by decide +kernel),
+    decorationRow_getD_packed (frontierParams .full256Bit).w (frontierParams .full256Bit).target
+      (2 ^ 256) (frontierParams .full256Bit).len (by decide) (by decide +kernel)]
+  decide +kernel
 
 def FrontierParams.isFullWidth256 (p : FrontierParams) : Prop :=
   p.nodeBytes = 32 ∧ p.indexBits = 256 ∧ p.maxSafeUses = 1 ∧ 2 ^ 256 < codeSize p ∧
@@ -812,16 +1204,31 @@ open Qsag.HybridSecurity
 private def kZeroState : KState :=
   ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
 
+/-- Little-endian lane `laneIdx` of a rate block. The block is walked to the lane once and the
+    eight bytes are read from there, so the kernel walks the block once per lane, not per byte. -/
 private def kLoadLe64 (block : List UInt8) (laneIdx : Nat) : UInt64 :=
-  let base := 8 * laneIdx
-  (block.getD base 0).toUInt64 |||
-  ((block.getD (base + 1) 0).toUInt64 <<< 8) |||
-  ((block.getD (base + 2) 0).toUInt64 <<< 16) |||
-  ((block.getD (base + 3) 0).toUInt64 <<< 24) |||
-  ((block.getD (base + 4) 0).toUInt64 <<< 32) |||
-  ((block.getD (base + 5) 0).toUInt64 <<< 40) |||
-  ((block.getD (base + 6) 0).toUInt64 <<< 48) |||
-  ((block.getD (base + 7) 0).toUInt64 <<< 56)
+  let lane := block.drop (8 * laneIdx)
+  (lane.getD 0 0).toUInt64 |||
+  ((lane.getD 1 0).toUInt64 <<< 8) |||
+  ((lane.getD 2 0).toUInt64 <<< 16) |||
+  ((lane.getD 3 0).toUInt64 <<< 24) |||
+  ((lane.getD 4 0).toUInt64 <<< 32) |||
+  ((lane.getD 5 0).toUInt64 <<< 40) |||
+  ((lane.getD 6 0).toUInt64 <<< 48) |||
+  ((lane.getD 7 0).toUInt64 <<< 56)
+
+/-- Lane `i` is block bytes `8i, ..., 8i+7`, little-endian (zero past the end). -/
+private theorem kLoadLe64_eq (block : List UInt8) (laneIdx : Nat) :
+    kLoadLe64 block laneIdx =
+      ((block.getD (8 * laneIdx) 0).toUInt64 |||
+      ((block.getD (8 * laneIdx + 1) 0).toUInt64 <<< 8) |||
+      ((block.getD (8 * laneIdx + 2) 0).toUInt64 <<< 16) |||
+      ((block.getD (8 * laneIdx + 3) 0).toUInt64 <<< 24) |||
+      ((block.getD (8 * laneIdx + 4) 0).toUInt64 <<< 32) |||
+      ((block.getD (8 * laneIdx + 5) 0).toUInt64 <<< 40) |||
+      ((block.getD (8 * laneIdx + 6) 0).toUInt64 <<< 48) |||
+      ((block.getD (8 * laneIdx + 7) 0).toUInt64 <<< 56)) := by
+  simp only [kLoadLe64, List.getD_eq_getElem?_getD, List.getElem?_drop, Nat.add_zero]
 
 private def kXorRate136 (s : KState) (block : List UInt8) : KState :=
   { s with
@@ -876,15 +1283,79 @@ private def hybridSigPrefix136 : Bytes :=
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
 
-/-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) digest under `"QSAG.HYBRID.ENV/v1"`. -/
-def cshakeEnvDigest32 (msg : Bytes) : Bytes :=
-  evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
-    (hybridEnvPrefix136 ++ msg) 32
+/-- The sponge state after absorbing `hybridEnvPrefix136` (`envPrefixState_eq`). -/
+private def envPrefixState : KState :=
+  ⟨0x9CBC7CA6EF639B7F, 0x3B5C39A39E93935B, 0x58C1C0193331C816, 0x33CD775C2162A2EA,
+   0x733C1951E2153698, 0xC42802F9469E367D, 0x27FDA76D78270933, 0x89F5669EC0532788,
+   0x4CA04D948E5E910C, 0x30246D55774B640F, 0x9781703AF7178300, 0x7CA90C726A5F5268,
+   0x72B61D460F72B74D, 0x05AC3AFBA98C23FA, 0xFD394DEE61E5D1DF, 0xF52F1A871730DB67,
+   0xFC0C38BAB5CDAA05, 0xD7FBA14898BD5D81, 0x0C915ACC0CA1DDFA, 0x36E369EC3E2D6881,
+   0x75B7A01D80ED19EC, 0x4C1435D84ACC9CA6, 0xF33E45DC2519FB20, 0x37723E0EA0E0639E,
+   0x54FB9AD71CAFFCB8⟩
 
-/-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) tag under `"QSAG.HYBRID.SIG/v1"`. -/
+/-- The sponge state after absorbing `hybridSigPrefix136` (`sigPrefixState_eq`). -/
+private def sigPrefixState : KState :=
+  ⟨0x1A0044FB750D7CCE, 0x15D0190BC9C202EB, 0x8E895F0017E80B67, 0xE78CDA5E8B72A41F,
+   0x5ECC2968833B96A4, 0x6A4511E3CB517192, 0x75D4ED90125ED7E5, 0x4ED7B09EAD6D6C28,
+   0xC418711927296529, 0x279356DC025FBC7F, 0xDB34BB14604F5C19, 0x179A20C2748A939D,
+   0xFBDDB0F36EFCB386, 0x44970BC81692428C, 0x49AC32D9F30E7C0C, 0x8B11B704D748A85C,
+   0x61D2A91C7A848E34, 0xAD80A6D938C8B088, 0xDB39D2DBEABAA82F, 0x71AC487975D753E4,
+   0x4F505865B274393F, 0x28ABF0F97C1E0A2E, 0x98185D1486EB8B96, 0x1C65BD9713D4451A,
+   0x77A5C6B1A61A7EC5⟩
+
+private theorem envPrefixState_eq :
+    keccakF1600 (kXorRate136 kZeroState hybridEnvPrefix136) = envPrefixState := by
+  kernel_rfl
+
+private theorem sigPrefixState_eq :
+    keccakF1600 (kXorRate136 kZeroState hybridSigPrefix136) = sigPrefixState := by
+  kernel_rfl
+
+private theorem pad10star1_block_prefix (p m : Bytes) (hp : p.length = 136) :
+    pad10star1 136 0x04 (p ++ m) = p ++ pad10star1 136 0x04 m := by
+  unfold pad10star1
+  rw [List.length_append, hp, show (136 + m.length) % 136 = m.length % 136 by omega]
+  by_cases h : 136 - m.length % 136 = 1 <;> simp [h, List.append_assoc]
+
+/-- A message behind a full 136-byte block absorbs that block first. -/
+private theorem absorbPayload_block_prefix (p m : Bytes) (hp : p.length = 136) :
+    absorbPayload 136 0x04 (p ++ m) = p :: absorbPayload 136 0x04 m := by
+  simp only [absorbPayload, pad10star1_block_prefix p m hp, List.length_append, hp]
+  rw [show (136 + (pad10star1 136 0x04 m).length) / 136 =
+      (pad10star1 136 0x04 m).length / 136 + 1 by omega]
+  simp only [sliceBlocks, List.take_left' hp, List.drop_left' hp]
+
+/-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) digest under `"QSAG.HYBRID.ENV/v1"`,
+    continued from the state after the customization block (`cshakeEnvDigest32_eq_evalSponge`). -/
+def cshakeEnvDigest32 (msg : Bytes) : Bytes :=
+  spongeSqueeze 136 keccakF1600 kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600 kXorRate136 envPrefixState (absorbPayload 136 0x04 msg))
+
+/-- 32-byte NIST SP 800-185 `cSHAKE256` (`keccakF1600`, domain `0x04`) tag under `"QSAG.HYBRID.SIG/v1"`,
+    continued from the state after the customization block (`cshakeSigTag32_eq_evalSponge`). -/
 def cshakeSigTag32 (msg : Bytes) : Bytes :=
-  evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
-    (hybridSigPrefix136 ++ msg) 32
+  spongeSqueeze 136 keccakF1600 kRateBlockBytes 32
+    (spongeAbsorbBlocks keccakF1600 kXorRate136 sigPrefixState (absorbPayload 136 0x04 msg))
+
+/-- `cshakeEnvDigest32` is the whole cSHAKE256 sponge over the customization block and the message. -/
+private theorem cshakeEnvDigest32_eq_evalSponge (msg : Bytes) :
+    cshakeEnvDigest32 msg = evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
+      (hybridEnvPrefix136 ++ msg) 32 := by
+  simp only [evalSponge, absorbPayload_block_prefix hybridEnvPrefix136 msg rfl, spongeAbsorbBlocks,
+    envPrefixState_eq, cshakeEnvDigest32]
+
+/-- `cshakeSigTag32` is the whole cSHAKE256 sponge over the customization block and the message. -/
+private theorem cshakeSigTag32_eq_evalSponge (msg : Bytes) :
+    cshakeSigTag32 msg = evalSponge 136 0x04 keccakF1600 kZeroState kXorRate136 kRateBlockBytes
+      (hybridSigPrefix136 ++ msg) 32 := by
+  simp only [evalSponge, absorbPayload_block_prefix hybridSigPrefix136 msg rfl, spongeAbsorbBlocks,
+    sigPrefixState_eq, cshakeSigTag32]
+
+private theorem kRateBlockBytes_length (s : KState) : (kRateBlockBytes s).length = 136 := by
+  simp only [kRateBlockBytes, kLaneBytesLE, List.length_append, List.length_cons, List.length_nil]
+
+theorem cshakeSigTag32_length (msg : Bytes) : (cshakeSigTag32 msg).length = 32 :=
+  spongeSqueeze_length (by decide) _ _ kRateBlockBytes_length 32 _
 
 def encodePre : Preimage → Bytes
   | .key pq s pk => (if pq then 2 else 1) :: (suiteBytes s ++ pk)
@@ -922,66 +1393,9 @@ def paid : Bytes := [0x70, 0x61, 0x79]
 
 def unpaid : Bytes := [0x70, 0x61, 0x7A]
 
-theorem hybrid_honest_accepts :
-    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk hrpQs 1) ∧
-    verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor hk paid) paid := by
-  unfold validateForAddress verifyWith; decide +kernel
-
-theorem hybrid_rejects_other_message :
-    ¬ verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor hk paid) unpaid := by
-  unfold verifyWith; decide +kernel
-
-/-- The envelope carries no HRP or version, so it validates for every address derived from the
-same keys. Network exclusivity has to be bound in the message, as the source module states. -/
-theorem hybrid_envelope_valid_for_every_network :
-    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk [113, 116] 1) ∧
-    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk hrpQs 2) := by
-  unfold validateForAddress; decide +kernel
-
-/-- Address metadata is bound by the commitment: relabelling the HRP or the version without
-recomputing the commitment is rejected. -/
-theorem hybrid_rejects_relabelled_hrp :
-    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
-      { addressOf envCshakeHash hk hrpQs 1 with hrp := [113, 116] } := by
-  unfold validateForAddress; decide +kernel
-
-theorem hybrid_rejects_relabelled_version :
-    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
-      { addressOf envCshakeHash hk hrpQs 1 with version := 2 } := by
-  unfold validateForAddress; decide +kernel
-
-theorem hybrid_address_commitments_differ :
-    (addressOf envCshakeHash hk [113, 116] 1).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment ∧
-    (addressOf envCshakeHash hk hrpQs 2).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment := by
-  decide +kernel
-
-theorem hybrid_rejects_other_keys_address :
-    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
-      (addressOf envCshakeHash { hk with classical := [3, 0xA1, 0xA2] } hrpQs 1) := by
-  unfold validateForAddress; decide +kernel
-
 /-- Identical component keys and one verification algorithm: the role flag in the transcript
 alone keeps a classical-role signature from being accepted in the PQ role. -/
 def twin : Keys := ⟨.secpMl44, [9], [9]⟩
-
-theorem hybrid_rejects_swapped_roles :
-    verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor twin paid) paid ∧
-    ¬ verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier
-      ⟨twin, (envelopeFor twin paid).pqSignature, (envelopeFor twin paid).classicalSignature⟩
-      paid := by
-  unfold verifyWith; decide +kernel
-
-/-- An honest PQ signature is not accepted next to a substituted classical key. -/
-theorem hybrid_rejects_rogue_partner :
-    ¬ (cshakeTranscriptVerifier hk.pq (transcript envCshakeHash { hk with classical := [0xEE] } true paid)
-      (envelopeFor hk paid).pqSignature = true) := by decide +kernel
-
-theorem hybrid_keybound_instance : ∃ (H : HybridSecurity.Hash) (vc vp : Verifier) (k : Keys) (hrp : Bytes)
-    (v : Nat) (e : HybridPinnedEnvelope) (m : Bytes) (qs : List Bytes),
-    validateForAddress H e (addressOf H k hrp v) ∧ verifyWith H vc vp e m ∧ m ∉ qs :=
-  ⟨envCshakeHash, cshakeTranscriptVerifier, cshakeTranscriptVerifier, hk, hrpQs, 1,
-    envelopeFor hk paid, paid, [unpaid],
-    hybrid_honest_accepts.1, hybrid_honest_accepts.2, by decide⟩
 
 /-- Single-guard-dropped `cSHAKE256` tag binding `(pq, suite, pk)` while omitting `t.msg` / `t.id`
     binding: rejects malformed/wrong-key signatures (`[0]`), yet transfers across messages! -/
@@ -1001,6 +1415,126 @@ def advOut (j : Fin 2) : HybridPinnedEnvelope × Bytes :=
   else
     (envelopeFor hk paid, paid)
 
+/-- The `cSHAKE256` evaluations the instances below need, grouped so that the digests a group
+    shares (the identity commitment of `hk`, its addresses, the honest signatures) are computed
+    once in its kernel evaluation. -/
+private theorem cshake_evaluations_hk :
+    cshakeTranscriptVerifier hk.classical (transcript envCshakeHash hk false unpaid)
+      (envelopeFor hk paid).classicalSignature = false ∧
+    ((addressOf envCshakeHash hk [113, 116] 1).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment ∧
+      (addressOf envCshakeHash hk hrpQs 2).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment) ∧
+    (addressOf envCshakeHash hk hrpQs 1).commitment ≠
+      (addressOf envCshakeHash { hk with classical := [3, 0xA1, 0xA2] } hrpQs 1).commitment := by
+  decide +kernel
+
+private theorem cshake_evaluations_keys :
+    cshakeTranscriptVerifier twin.classical (transcript envCshakeHash twin false paid)
+      (envelopeFor twin paid).pqSignature = false ∧
+    cshakeTranscriptVerifier hk.pq (transcript envCshakeHash { hk with classical := [0xEE] } true paid)
+      (envelopeFor hk paid).pqSignature = false := by
+  decide +kernel
+
+private theorem cshake_evaluations_robust :
+    mass (fun _ : Fin 2 => 1) (fun j =>
+      hybridWins envCshakeHash msgBlindClassicalVerifier cshakeTranscriptVerifier hk hrpQs 1 [paid] (advOut j)) = 0 ∧
+    mass (fun _ : Fin 2 => 1) (fun j =>
+      msgBlindClassicalVerifier hk.classical (transcript envCshakeHash hk false (advOut j).2)
+        (advOut j).1.classicalSignature && decide ((advOut j).2 ∉ [paid])) = 1 ∧
+    mass (fun _ : Fin 2 => 1) (fun j =>
+      cshakeTranscriptVerifier hk.pq (transcript envCshakeHash hk true (advOut j).2)
+        (advOut j).1.pqSignature && decide ((advOut j).2 ∉ [paid])) = 0 := by
+  decide +kernel
+
+private theorem cshake_evaluations_both :
+    mass (fun _ : Fin 2 => 1) (fun j =>
+      hybridWins envCshakeHash msgBlindClassicalVerifier msgBlindClassicalVerifier hk hrpQs 1 [paid] (advOut j)) = 1 := by
+  decide +kernel
+
+/-- An honest envelope validates for every address derived from its keys. -/
+theorem envelopeFor_valid (k : Keys) (m hrp : Bytes) (v : Nat) :
+    validateForAddress envCshakeHash (envelopeFor k m) (addressOf envCshakeHash k hrp v) := by
+  simp only [validateForAddress, envelopeFor, addressOf, and_self]
+
+/-- An honest envelope verifies for its message in both roles, for every key pair and message. -/
+theorem envelopeFor_verifies (k : Keys) (m : Bytes) :
+    verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor k m) m := by
+  simp only [verifyWith, envelopeFor, cshakeTranscriptVerifier, decide_true, and_self]
+
+theorem hybrid_honest_accepts :
+    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk hrpQs 1) ∧
+    verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor hk paid) paid :=
+  ⟨envelopeFor_valid hk paid hrpQs 1, envelopeFor_verifies hk paid⟩
+
+theorem hybrid_rejects_other_message :
+    ¬ verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor hk paid) unpaid :=
+  fun h => Bool.false_ne_true (cshake_evaluations_hk.1.symm.trans h.1)
+
+/-- The envelope carries no HRP or version, so it validates for every address derived from the
+same keys. Network exclusivity has to be bound in the message, as the source module states. -/
+theorem hybrid_envelope_valid_for_every_network :
+    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk [113, 116] 1) ∧
+    validateForAddress envCshakeHash (envelopeFor hk paid) (addressOf envCshakeHash hk hrpQs 2) :=
+  ⟨envelopeFor_valid hk paid [113, 116] 1, envelopeFor_valid hk paid hrpQs 2⟩
+
+theorem hybrid_address_commitments_differ :
+    (addressOf envCshakeHash hk [113, 116] 1).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment ∧
+    (addressOf envCshakeHash hk hrpQs 2).commitment ≠ (addressOf envCshakeHash hk hrpQs 1).commitment :=
+  cshake_evaluations_hk.2.1
+
+/-- Address metadata is bound by the commitment: relabelling the HRP or the version without
+recomputing the commitment is rejected. -/
+theorem hybrid_rejects_relabelled_hrp :
+    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
+      { addressOf envCshakeHash hk hrpQs 1 with hrp := [113, 116] } := by
+  rintro ⟨_, h2⟩
+  simp only [envelopeFor, addressOf] at h2
+  exact absurd h2 (by simpa only [addressOf] using hybrid_address_commitments_differ.1)
+
+theorem hybrid_rejects_relabelled_version :
+    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
+      { addressOf envCshakeHash hk hrpQs 1 with version := 2 } := by
+  rintro ⟨_, h2⟩
+  simp only [envelopeFor, addressOf] at h2
+  exact absurd h2 (by simpa only [addressOf] using hybrid_address_commitments_differ.2)
+
+theorem hybrid_rejects_other_keys_address :
+    ¬ validateForAddress envCshakeHash (envelopeFor hk paid)
+      (addressOf envCshakeHash { hk with classical := [3, 0xA1, 0xA2] } hrpQs 1) := by
+  rintro ⟨_, h2⟩
+  simp only [envelopeFor, addressOf] at h2
+  exact absurd h2 (by simpa only [addressOf] using cshake_evaluations_hk.2.2)
+
+theorem hybrid_rejects_swapped_roles :
+    verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier (envelopeFor twin paid) paid ∧
+    ¬ verifyWith envCshakeHash cshakeTranscriptVerifier cshakeTranscriptVerifier
+      ⟨twin, (envelopeFor twin paid).pqSignature, (envelopeFor twin paid).classicalSignature⟩
+      paid :=
+  ⟨envelopeFor_verifies twin paid,
+    fun h => Bool.false_ne_true (cshake_evaluations_keys.1.symm.trans h.1)⟩
+
+/-- An honest PQ signature is not accepted next to a substituted classical key. -/
+theorem hybrid_rejects_rogue_partner :
+    ¬ (cshakeTranscriptVerifier hk.pq (transcript envCshakeHash { hk with classical := [0xEE] } true paid)
+      (envelopeFor hk paid).pqSignature = true) :=
+  fun h => Bool.false_ne_true (cshake_evaluations_keys.2.symm.trans h)
+
+theorem hybrid_keybound_instance : ∃ (H : HybridSecurity.Hash) (vc vp : Verifier) (k : Keys) (hrp : Bytes)
+    (v : Nat) (e : HybridPinnedEnvelope) (m : Bytes) (qs : List Bytes),
+    validateForAddress H e (addressOf H k hrp v) ∧ verifyWith H vc vp e m ∧ m ∉ qs :=
+  ⟨envCshakeHash, cshakeTranscriptVerifier, cshakeTranscriptVerifier, hk, hrpQs, 1,
+    envelopeFor hk paid, paid, [unpaid],
+    hybrid_honest_accepts.1, hybrid_honest_accepts.2, by decide⟩
+
+/-- The message-blind verifier rejects the one-byte signature `[0]`: its tag is 32 bytes. -/
+theorem msgBlind_rejects_short (pk : Bytes) (t : Transcript) :
+    msgBlindClassicalVerifier pk t [0] = false := by
+  unfold msgBlindClassicalVerifier
+  apply decide_eq_false
+  intro h
+  have hl := congrArg List.length h
+  simp only [msgBlindKeyTag, cshakeSigTag32_length, List.length_cons, List.length_nil] at hl
+  omega
+
 /-- Classical component dropping message-binding (`msgBlindClassicalVerifier`, still rejecting `[0]`),
     PQ component binding the full transcript (`cshakeTranscriptVerifier`): hybrid win mass is `0`
     while the mutated classical component game is won with mass `1`. -/
@@ -1013,16 +1547,16 @@ theorem robust_combiner_instance :
         (advOut j).1.classicalSignature && decide ((advOut j).2 ∉ [paid])) = 1 ∧
     mass (fun _ : Fin 2 => 1) (fun j =>
       cshakeTranscriptVerifier hk.pq (transcript envCshakeHash hk true (advOut j).2)
-        (advOut j).1.pqSignature && decide ((advOut j).2 ∉ [paid])) = 0 := by
-  decide +kernel
+        (advOut j).1.pqSignature && decide ((advOut j).2 ∉ [paid])) = 0 :=
+  ⟨msgBlind_rejects_short _ _, cshake_evaluations_robust⟩
 
 /-- When both components drop message-binding (`msgBlindClassicalVerifier`), the fresh message
     reuse wins the hybrid game with mass `1` despite `[0]` still being rejected. -/
 theorem both_components_broken_instance :
     msgBlindClassicalVerifier hk.pq (transcript envCshakeHash hk true unpaid) [0] = false ∧
     mass (fun _ : Fin 2 => 1) (fun j =>
-      hybridWins envCshakeHash msgBlindClassicalVerifier msgBlindClassicalVerifier hk hrpQs 1 [paid] (advOut j)) = 1 := by
-  decide +kernel
+      hybridWins envCshakeHash msgBlindClassicalVerifier msgBlindClassicalVerifier hk hrpQs 1 [paid] (advOut j)) = 1 :=
+  ⟨msgBlind_rejects_short _ _, cshake_evaluations_both⟩
 
 def pol : TransactionPolicy := ⟨9, [7, 8], 100, 150, [⟨50, 1⟩, ⟨100, 2⟩]⟩
 
