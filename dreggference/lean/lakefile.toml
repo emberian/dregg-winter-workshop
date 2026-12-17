@@ -76,3 +76,9 @@ root = "Slab"
 [[lean_exe]]
 name = "row-service-vectors"
 root = "RowServiceVectors"
+
+# The S03 graph and gate-form digest dreggference-p3 includes; the library
+# build compares both with P3S03Graph and P3S03Forms.
+[[lean_exe]]
+name = "emit-p3-graphs"
+root = "Dreggference.Evm.P3GraphsMain"
