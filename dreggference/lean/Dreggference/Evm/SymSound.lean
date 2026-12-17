@@ -131,12 +131,12 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {σ σ
     · cases h
 
 /-- What `exec` needs of its decoder and its jump test. -/
-structure Code.Reads (code : ByteArray) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) : Prop where
+structure Reads (code : ByteArray) (getOp : Nat → Option Op) (jumpOk : Nat → Bool) : Prop where
   getOp : ∀ pc, getOp pc = code.getOp pc
-  jump : ∀ d, jumpOk d = true → jumpable code d = true
+  jump : ∀ d, jumpOk d = true → Jaune.jumpable code d = true
 
 theorem exec_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
-    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Code.Reads env.ctx.code getOp jumpOk) :
+    {getOp : Nat → Option Op} {jumpOk : Nat → Bool} (hc : Reads env.ctx.code getOp jumpOk) :
     ∀ (fuel : Nat) (σ : SymState) (t : Tree), exec cfg getOp jumpOk fuel σ = some t → Cont env σ t := by
   intro fuel
   induction fuel with
@@ -247,5 +247,22 @@ theorem exec_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
               · cases h
             · cases h
           · cases h
+
+/-- The recipient's storage in a frame state. -/
+def storeOf (ctx : CallContext) (s : Frame.State) : U256 → U256 :=
+  fun k => (Jaune.State.get s.world.state ctx.recipient).storage.get k
+
+/-- A frame at its first instruction, with an empty stack and empty memory, runs as the tree
+lifted from the entry state, read against the recipient's storage at entry. -/
+theorem run_entry {cfg : Cfg} {getOp : Nat → Option Op} {jumpOk : Nat → Bool} {fuel : Nat}
+    {t : Tree} (h : exec cfg getOp jumpOk fuel .entry = some t)
+    (ctx : CallContext) (hc : Reads ctx.code getOp jumpOk) (hcfg : cfg.Holds ctx)
+    (s : Frame.State) (hs : s.machine.stack = []) (hm : s.machine.memory = .empty) :
+    Res.of (Frame.run ⟨0, ctx, s⟩) = t.run ⟨ctx, storeOf ctx s⟩ (strip s) := by
+  apply exec_cont (env := ⟨ctx, storeOf ctx s⟩) hcfg hc fuel .entry t h s
+  refine ⟨hs, by decide, ?_, by rw [hm]; rfl, ⟨0, rfl⟩, fun _ => rfl⟩
+  funext j
+  rw [hm]
+  rfl
 
 end Dreggference.Evm.Sym
