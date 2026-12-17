@@ -29,7 +29,9 @@ function hex(value: unknown, bytes?: number): string {
   return value.toLowerCase();
 }
 
-export interface SepoliaPins {
+/** What the deployment record fixes about the vault: its chain, scope, key and router. */
+export interface DeploymentPins {
+  chainId: number;
   scope: string;
   spendVkDigest: string;
   verifier: string;
@@ -42,18 +44,19 @@ function pin(value: string, bytes: number, name: string) {
   return raw.toLowerCase();
 }
 
-export async function readEvmHeader(provider: Provider, address: string, deployment: bigint, sepolia?: SepoliaPins) {
+export async function readEvmHeader(provider: Provider, address: string, deployment: bigint, pins?: DeploymentPins) {
   const to = hex(address.trim(), 20);
   const rpc = (method: string, ...params: unknown[]) => provider.request({ method, params });
   const chain = async () => hex(await rpc("eth_chainId"));
   const chainId = await chain();
-  if (sepolia && BigInt(chainId) !== 11155111n) {
-    throw new Error("Select Ethereum Sepolia (11155111) in your wallet and retry.");
+  if (pins && (!Number.isSafeInteger(pins.chainId) || pins.chainId <= 0 || BigInt(chainId) !== BigInt(pins.chainId))) {
+    throw new Error(`Select the deployment's chain (${pins.chainId}) in your wallet and retry.`);
   }
-  const expected = sepolia && {
-    scope: pin(sepolia.scope, 32, "pool scope"),
-    spendVkDigest: pin(sepolia.spendVkDigest, 32, "spend key digest"),
-    verifier: pin(sepolia.verifier, 20, "verifier address"),
+  const expected = pins && {
+    chainId: pins.chainId,
+    scope: pin(pins.scope, 32, "pool scope"),
+    spendVkDigest: pin(pins.spendVkDigest, 32, "spend key digest"),
+    verifier: pin(pins.verifier, 20, "verifier address"),
   };
   const block = hex(await rpc("eth_blockNumber"));
   const blockHash = async () => {
@@ -67,7 +70,7 @@ export async function readEvmHeader(provider: Provider, address: string, deploym
     for (const [name, target] of [["vault", to], ["verifier", expected.verifier]] as const) {
       const code = await rpc("eth_getCode", target, block);
       if (typeof code !== "string" || !/^0x([0-9a-f]{2})+$/i.test(code))
-        throw new Error(`No ${name} runtime found at the Sepolia snapshot block.`);
+        throw new Error(`No ${name} runtime found at the snapshot block.`);
     }
     const [capacity, verifier, digest] = await Promise.all([
       view("0x082febf0"), // MAX_LEAVES()
@@ -76,16 +79,16 @@ export async function readEvmHeader(provider: Provider, address: string, deploym
     ]);
     if (BigInt(capacity) !== 4n ** 16n) throw new Error("Browser paths require a depth-16 quaternary vault.");
     if (verifier !== "0x" + expected.verifier.slice(2).padStart(64, "0"))
-      throw new Error("Sepolia verifier address differs from the deployment record.");
-    if (digest !== expected.spendVkDigest) throw new Error("Sepolia spend key digest differs from the deployment record.");
+      throw new Error("The verifier address differs from the deployment record.");
+    if (digest !== expected.spendVkDigest) throw new Error("The spend key digest differs from the deployment record.");
   }
   const [scope, current, size, next] = await Promise.all(
     [view("0xccd666bf"), view("0xfdab463d"), view("0x7861eda1"), view("0x0be4f422")]);
-  if (expected && scope !== expected.scope) throw new Error("Sepolia pool scope differs from the deployment record.");
+  if (expected && scope !== expected.scope) throw new Error("The pool scope differs from the deployment record.");
   const count = BigInt(size);
   const total = BigInt(next);
   if (count > total || total > 1n << 32n) throw new Error("Invalid vault leaf counts.");
-  const status = { sepoliaPins: expected, chainId, block, hash, to, scope, current, count, total };
+  const status = { pins: expected, chainId, block, hash, to, scope, current, count, total };
   const stable = async () => {
     if (await chain() !== chainId || await blockHash() !== hash) throw new Error("Chain or block changed. Refresh the snapshot.");
   };
@@ -111,9 +114,9 @@ export async function verifyEvmPaths(vault: VaultWasm, status: Awaited<ReturnTyp
 }
 
 export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
-  address: string, deployment: bigint, selection: [number, number] | { invoice: Uint8Array }, sepolia?: SepoliaPins) {
+  address: string, deployment: bigint, selection: [number, number] | { invoice: Uint8Array }, pins?: DeploymentPins) {
   const indices: [number, number] = Array.isArray(selection) ? selection : [0, 0];
-  const { status, stable, checkRoot } = await readEvmHeader(provider, address, deployment, sepolia);
+  const { status, stable, checkRoot } = await readEvmHeader(provider, address, deployment, pins);
   const { count, total, to, block } = status;
   if (!indices.every(i => Number.isInteger(i) && i >= 0 && i < 2 ** 32)) throw new Error("Invalid leaf index.");
   if (indices.some(i => BigInt(i) >= count)) {

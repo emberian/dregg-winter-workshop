@@ -10,6 +10,7 @@ import { SCAN_ADDRESS } from "./evm-scan-memo";
 import { selectEvmPayment } from "./evm-select";
 import { buildEvmSpend, checkExitPDeployment, type EvmRecipient, type EvmSpendDeployment } from "./evm-wallet-spend";
 import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
+import { fetchDeploymentRecord } from "./ethereum-deployment";
 import { ethDeployment } from "./buyer/eth-pins";
 import type { VaultWasm, WalletDescriptor } from "./vault";
 
@@ -33,8 +34,6 @@ type Review = {
   payment?: Payment; additional?: Payment; recipients?: EvmRecipient[]; scan?: boolean; exitP?: true;
 };
 const SEPOLIA = 11155111;
-const ANVIL = 31337;
-const isLocal = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 const hex = (b: Uint8Array) => "0x" + bytesToHex(b);
 const word = (n: bigint) => n.toString(16).padStart(64, "0");
 const quantity = (n: bigint | number) => "0x" + n.toString(16);
@@ -62,18 +61,8 @@ function parseEth(raw: string) {
 // Pin the entire deployment including every linked proof contract.
 // User-supplied vaults remain read-only in the Lab.
 async function loadDeployment(): Promise<Deployment> {
-  const response = await fetch("/ethereum-deployment.json", { cache: "no-store", redirect: "error" });
-  if (!response.ok) throw new Error("No Ethereum vault is configured for this site.");
-  const raw = new Uint8Array(await response.arrayBuffer());
-  const expected = import.meta.env.VITE_ETHEREUM_DEPLOYMENT_SHA256;
-  let d: Deployment;
-  try { d = JSON.parse(new TextDecoder().decode(raw)); }
-  catch { throw new Error("No Ethereum deployment record is available."); }
-  const local = isLocal && d.chainId === ANVIL;
-  if (!local && d.chainId !== SEPOLIA) throw new Error("This release requires Sepolia.");
-  if (bytesToHex(sha256(raw)) !== expected)
-    throw new Error("The deployment record does not match this wallet release.");
-  if (d.atomicPublication !== undefined && (!local || d.atomicPublication !== true))
+  const d = await fetchDeploymentRecord() as unknown as Deployment;
+  if (d.atomicPublication !== undefined && d.atomicPublication !== true)
     throw new Error("Unsupported root publication mode.");
   if (d.profile !== "DWWP3S03" || d.rate !== 8) throw new Error("This wallet requires the rate-8 S03 deployment.");
   if (!Number.isSafeInteger(d.deploymentBlock) || d.deploymentBlock < 0 || !Array.isArray(d.contracts))
@@ -106,7 +95,7 @@ const directAccount = async (p: Provider, address: string) =>
 
 async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof createEvmWalletScanner>, session?: Session, previous: Payment[] = []) {
   const first = BigInt(d.deploymentBlock);
-  const { status, stable } = await readEvmHeader(p, d.vault, first, d.chainId === SEPOLIA ? d : undefined);
+  const { status, stable } = await readEvmHeader(p, d.vault, first, d);
   if (BigInt(status.chainId) !== BigInt(d.chainId) || status.scope !== d.scope)
     throw new Error("The vault scope or chain changed.");
   const deploymentBlock = await rpc(p, "eth_getBlockByNumber", quantity(first), false) as {hash: unknown} | null;
@@ -114,9 +103,6 @@ async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof c
     throw new Error("The vault deployment block changed.");
   const view = async (signature: string, args = "") =>
     checkedHex(await rpc(p, "eth_call", { to: d.vault, data: selector(signature) + args }, status.block), 32);
-  if (!status.sepoliaPins && (await view("proofVerifier()") !== "0x" + word(BigInt(d.verifier))
-      || await view("spendVkDigest()") !== d.spendVkDigest || BigInt(await view("MAX_LEAVES()")) !== 4n ** 16n))
-    throw new Error("The vault configuration differs from its deployment record.");
   if (await view("poolId()") !== d.poolId) throw new Error("Wrong pool ID.");
   await Promise.all(d.contracts.map(async c => {
     const code = checkedHex(await rpc(p, "eth_getCode", checkedHex(c.address, 20), status.block));
@@ -333,7 +319,7 @@ export function EthereumWallet(props: Props) {
   const change = (r: Review) => r.payment ? r.payment.note.amount + (r.additional?.note.amount ?? 0n) - r.amount : 0n;
   const chainId = () => deployment()?.chainId ?? SEPOLIA;
   const sepolia = () => chainId() === SEPOLIA;
-  const network = () => sepolia() ? "Ethereum Sepolia" : "Local Anvil";
+  const network = () => sepolia() ? "Ethereum Sepolia" : "Ethereum chain " + chainId();
   const disabled = () => !!busy() || !!pending() || brokenRecord() || !sender() || !direct() || !session() || !scan();
   const ready = () => !!session() && !!scan();
   const needsRoot = () => {
