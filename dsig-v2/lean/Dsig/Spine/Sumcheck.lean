@@ -76,6 +76,17 @@ def quadRounds (ch : Nat → F) : Nat → F → List (F × F) → F
   | _, claim, [] => claim
   | pos, claim, (c0, c2) :: rest => quadRounds ch (pos + 1) (Dsig.Crypto.HiddenAlgebra.quadNext claim c0 c2 (ch pos)) rest
 
+/-- The degree-two rounds read only the challenges at their own positions. -/
+theorem quadRounds_congr (ch ch' : Nat → F) : ∀ (msgs : List (F × F)) (pos pos' : Nat) (claim : F),
+    (∀ i, i < msgs.length → ch (pos + i) = ch' (pos' + i)) →
+    quadRounds ch pos claim msgs = quadRounds ch' pos' claim msgs
+  | [], _, _, _, _ => rfl
+  | (c0, c2) :: rest, pos, pos', claim, h => by
+    simp only [quadRounds]
+    rw [show ch pos = ch' pos' from by simpa using h 0 (by simp)]
+    exact quadRounds_congr ch ch' rest (pos + 1) (pos' + 1) _ fun i hi => by
+      simpa [Nat.add_assoc, Nat.add_comm 1] using h (i + 1) (by simp; omega)
+
 /-- `structured::verify_quad_inner`. -/
 def verifyQuad (claim : F) (msgs : List (F × F)) (vars : Nat) (ch : Nat → F) (pos : Nat) : Option (List F × F) :=
   if msgs.length ≠ vars then none

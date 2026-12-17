@@ -39,6 +39,14 @@ def rhos (start n : Nat) : List F := (List.range n).map fun k => C d w (start + 
 
 variable {d w}
 
+omit [CommRing F] in
+/-- Slot `i` of `main` (`GatesSound.X`, 512 slots to a lane) is slot `i % 8`
+    of lane `i / 8` when lanes have eight slots. -/
+theorem X_eq_C (lane slot : Nat) : GatesSound.X d w (lane * 8 + slot) = C d w lane slot := by
+  simp only [GatesSound.X, C, cell]
+  have e : ((lane * 8 + slot) / 512 * 2 ^ 9 + (lane * 8 + slot) % 512) = lane * 2 ^ 3 + slot := by omega
+  rw [e]
+
 /-- The rows of `deg4` hold wherever the rows its region lists at `ps` hold:
     as its own region, or appended to a region with eight slots to a lane
     (`Piece::extend`). With no rounds the region lists none, and the rows

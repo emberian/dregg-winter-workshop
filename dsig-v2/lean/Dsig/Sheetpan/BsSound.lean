@@ -1,6 +1,7 @@
 import Dsig.Sheetpan.Bs
 import Dsig.Sheetpan.GatesSound
 import Dsig.Spine.BinExtShout
+import Dsig.Sheetpan.ChainSound
 
 /-!
 # `Dsig.Sheetpan.BsSound`: what the BinExtShout finals compute
@@ -273,5 +274,30 @@ theorem verifies (hd : d.Lawful) (ho : T d one = 1) (seg : Nat → Seg) (hw : se
   have hind : Spine.BinExtShout.gammaSum (ch 61) (pf.prodFinals ++ List.ofFn pf.ohFinals) = X d w indTarget := by
     rw [f3, Spine.BinExtShout.gammaSum, gammaSum_eq, hpf, hof, ← hgamma, ← List.map_append]; grind
   rw [hind, ← htauI, ← hgamma]; rfl
+
+omit [DecidableEq F] in
+/-- **The `k` rounds from the degree-two chain rows.** With `Chain.deg2` at
+    `[lv, kl, 14]` holding, lane `kl` slot 0 holding the read claim, its
+    lanes' slots 1–2 the `k` messages and slot 3 the draws from 10 on, and
+    the `k_final` parameter word pointing at slot 0 of lane `kl + 14`, the
+    `k` reduction of `BinExtShoutSpec::verify` lands on `k_final`: the
+    hypothesis `hk` of `verifies`. The cell facts are the recorder's
+    (`standard_unified.rs`: `equal(K, bs_read)`, `Writer::rounds(K, ..)`,
+    `bs_k_final = (K + log_k) * 8`). -/
+theorem k_of_rows (hd : d.Lawful) (pf : Spine.BinExtShout.Proof F) (ch : Nat → F) (lv kl : Nat)
+    (rows : ∀ r ∈ Chain.deg2Rows, (r.inst [lv, kl, 14] []).Holds d 3 w)
+    (hread : ChainSound.C d w kl 0 = pf.read) (hmsg : ChainSound.quadMsgs d w kl 14 = pf.kRounds)
+    (hch : ∀ i, i < 14 → ChainSound.C d w (kl + i) 3 = ch (10 + i))
+    (hkf : ps.getD 2 0 = (kl + 14) * 8) :
+    (Spine.Sumcheck.verifyQuad pf.read pf.kRounds 14 ch 10).map (·.2) = some (pv d w ps 2) := by
+  have hc := ChainSound.deg2_chain hd [lv, kl, 14] rows
+  simp only [List.getD_cons_succ, List.getD_cons_zero] at hc
+  have hlen : pf.kRounds.length = 14 := by rw [← hmsg]; simp [ChainSound.quadMsgs]
+  simp only [Spine.Sumcheck.verifyQuad, hlen, ne_eq, not_true_eq_false, ↓reduceIte, Option.map_some]
+  rw [pv, hkf, ← Nat.add_zero ((kl + 14) * 8), ChainSound.X_eq_C, hc, hread, hmsg]
+  congr 1
+  symm
+  exact Spine.Sumcheck.quadRounds_congr _ _ _ _ _ _ fun i hi => by
+    rw [hlen] at hi; exact hch i hi
 
 end Dsig.Sheetpan.BsSound

@@ -487,13 +487,6 @@ theorem verifies (hd : d.Lawful) (ho : T d one = 1) (p : Profile) (hp : p ∈ pr
 
 /-! ## The round chains: `Chain.deg4` -/
 
-omit [CommRing F] [DecidableEq F] in
-/-- Slot `i` of `main` is slot `i % 8` of lane `i / 8` when lanes have eight slots. -/
-theorem X_eq_C (lane slot : Nat) : X d w (lane * 8 + slot) = ChainSound.C d w lane slot := by
-  simp only [X, ChainSound.C, cell]
-  have e : ((lane * 8 + slot) / 512 * 2 ^ 9 + (lane * 8 + slot) % 512) = lane * 2 ^ 3 + slot := by omega
-  rw [e]
-
 variable (d w ps) in
 /-- Where the round chain of layer `l` sits: its rows are `Chain.deg4` at
     `[lv, start l, q l, t3 l]`, the parameter words of the layer's initial
@@ -528,13 +521,13 @@ theorem chains_of_rows (hd : d.Lawful) (p : Profile) (ch : Nat → F) (lv : Nat)
         simp only [List.getElem_cons_succ] at this
         rwa [show l + (i + 1) = l + 1 + i by omega] at this)⟩
     have e0 : pv d w ps (layerBase p l) = ChainSound.C d w (start l) 0 := by
-      rw [pv, h0, ← X_eq_C (start l) 0, Nat.add_zero]
+      rw [pv, h0, ← ChainSound.X_eq_C (start l) 0, Nat.add_zero]
     have e1 : pv d w ps (layerBase p l + 1) = ChainSound.C d w (start l + p.q l) 0 := by
-      rw [pv, h1, ← X_eq_C _ 0, Nat.add_zero]
+      rw [pv, h1, ← ChainSound.X_eq_C _ 0, Nat.add_zero]
     have er : ChainSound.rhos d w (start l) (p.q l) = (List.range (p.q l)).map fun j => ch (pos + j) := by
       refine List.map_congr_left fun j hjm => ?_
       have hjl := List.mem_range.1 hjm
-      rw [← hrho j hjl, pv, hj j hjl, X_eq_C _ 5]
+      rw [← hrho j hjl, pv, hj j hjl, ChainSound.X_eq_C _ 5]
     rw [e0, e1, hc, hm, er]
 
 /-- **The FFT-GKR finals and round chains accept as `Radix4FftGkrSpec::verify`.**
