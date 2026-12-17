@@ -60,9 +60,21 @@ word variables and the share).
   tree query in that range has a zero row on the pairs: that opened row is a
   function of the witness alone, which is the rank refusal. A free block `g`
   adds `X_g`, the product of `W_k` over the bits `k` of `g`, never zero on
-  512..1023 and taking distinct values there for 121 of the 128 odd upper
-  blocks (no even one). The screen takes its vectors from the last free
-  columns with an odd block (511, 509, 507).
+  512..1023.
+* The switching rows vanish on the upper half, so its 512 columns (upper pairs
+  and free blocks) absorb the out-of-domain and query rows, and what is left on
+  the 256 logical pairs is a binary system: the 192 switching rows and the
+  binary coordinates of any query row at a position below 256. Each of the
+  screen's 3 kernel vectors is `Σ c_m w_m` over 6 binary kernel vectors `w_m`
+  of that system, with fixed generic coefficients and the upper columns solved
+  from it (`p3_native_hiding::upper_kernel`). Its correction rows cost one cell
+  sum per lane and binary part: at the payment test's withdrawal, 3 parts per
+  vector reach 6,336 of the 7,488 wiring bits, 4 parts 6,912, and 6 parts all.
+  The root check evaluates one combination of all 18 binary vectors with a
+  generic value on every upper column. Until 2026-12-17 the vectors were the
+  last free columns with an odd block (511, 509, 507), generic on about 222
+  logical pairs; their rows cost one cell per lane and pair, 10.3 s of a 15.5 s
+  Wasm proof.
 * Low side: the 6-fold is 3 rows over K on each 64-word block, so each block
   needs 3 free words; the graph leaves at least 4.
 * Wiring: 41 wire fields, 39 sent freely, 7,488 bits. One kernel vector D

@@ -199,7 +199,9 @@ What is established, and how:
   0.43 s of a 4.6 s S03 proof. ExitP runs the same screen at its own shape: it
   commits 2^15 words per share, the upper half read by no gate, and WHIR folds
   6 then 4, so the low side is one fold group over 64-word blocks, the upper
-  half gives 256 free blocks, and three kernel vectors cover its 7,488 wiring bits
+  half gives 256 free blocks, and three kernel vectors cover its 7,488 wiring bits,
+  each a combination of six binary kernel vectors of the logical pairs, so its
+  correction rows cost one cell sum per lane and part
   ([P3ExitGraph.lean](../../lean/Dreggference/Evm/P3ExitGraph.lean), "Layout and
   the screen before release", has the counts).
 * **Fresh coins.** The wallet passes 32 bytes from WebCrypto on every attempt.

@@ -570,12 +570,14 @@ fn attempt(
         words,
         salts,
     } = committed(plan, public, opening, seed)?;
+    crate::clock::mark("witness and shares");
     let ctx = context(public, plan);
     let mut ch = Challenger::from_hasher(ctx.clone(), salted::Tag::<2>);
     let pcs = pcs(salts);
     let (cap, data) = pcs
         .commit(words.clone(), &mut ch)
         .map_err(|e| format!("{e:?}"))?;
+    crate::clock::mark("commitment");
     let root = cap.roots()[0];
     let mut tape = Tape::new(&ctx, &root);
     let r: Vec<_> = (0..ROUNDS).map(|_| tape.draw(&[])).collect();
@@ -585,6 +587,7 @@ fn attempt(
         u.push(t);
         t
     })?;
+    crate::clock::mark("gate prover");
     let gamma = tape.draw(&abc);
     let eta = tape.draw(&[]);
     let mut point = Vec::new();
@@ -593,11 +596,13 @@ fn attempt(
         point.push(t);
         t
     })?;
+    crate::clock::mark("wiring prover");
     point.rotate_left(1);
     let point = claim_point(point);
     let proof = pcs
         .open(data, &[claim(&point, y)], &[], &mut ch)
         .map_err(|e| format!("{e:?}"))?;
+    crate::clock::mark("opening");
     let tail = postcard::to_allocvec(&proof).unwrap();
     let mut packet = root.to_vec();
     packet.extend(tape.rounds);
@@ -634,10 +639,12 @@ fn screen(
 ) -> Result<crate::p3_native::p3_native_hiding::Report, String> {
     use crate::p3_native::p3_native_hiding as hiding;
     let recorder = p3_exit_wire::Recorder::default();
+    crate::clock::mark("packet");
     let verified = verify(plan, public, packet, recorder.clone())?;
     let (draws, words) = p3_native_ring::extract(&recorder.recorded(), [27, 18], [6, 4], 6)
         .ok_or("unexpected opening transcript")?;
     let tape = hiding::exit_tape(verified.meta, &draws, &words).map_err(|e| format!("{e:?}"))?;
+    crate::clock::mark("screen: verifier replay");
     let sides = |emit: &mut dyn FnMut(usize, usize, &[Term])| forms(cs, emit);
     hiding::rank(&hiding::EXIT, &sides, used(cs), &tape).map_err(|e| format!("{e:?}"))
 }
@@ -1122,6 +1129,51 @@ mod measured {
             call += 1;
         }
         assert!(screen.is_ok(), "the screen refuses the fixed-seed packet");
+    }
+
+    /// Where a withdrawal's proving time goes: the payment test's withdrawal
+    /// proved and screened three times at one seed, with the time of each
+    /// prover phase and each step of the screen before release.
+    #[test]
+    #[ignore = "a timing: run alone, pinned to one quiet core"]
+    fn exitp_prover_phase_times() {
+        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        for run in 0..3 {
+            crate::clock::phases();
+            crate::clock::mark("start");
+            let packet = prove(&KECCAK, &public, &opening, [198; 32]).unwrap();
+            crate::clock::mark("screen: done");
+            let phases = crate::clock::phases();
+            let total: f64 = phases.iter().map(|p| p.1).sum();
+            eprintln!("ExitP run {run}: {} bytes, {total:.1} ms", packet.len());
+            for (name, ms) in phases {
+                eprintln!("  {name:<32} {ms:>10.1} ms");
+            }
+        }
+    }
+
+    /// How often the screen before release refuses the payment test's
+    /// withdrawal: proved at 64 seeds, each outcome counted by its reason.
+    #[test]
+    #[ignore = "64 proofs"]
+    fn exitp_screen_outcomes_over_64_seeds() {
+        let (statement, opening) = crate::exit_opening(&crate::p3_native::sample_exit()).unwrap();
+        let public = request_words(&crate::encode(&statement));
+        let mut outcomes: Vec<(String, usize)> = Vec::new();
+        for seed in 0..64u8 {
+            let outcome = match prove(&KECCAK, &public, &opening, [seed; 32]) {
+                Ok(_) => "released".to_string(),
+                Err(why) => why,
+            };
+            match outcomes.iter_mut().find(|(o, _)| *o == outcome) {
+                Some((_, n)) => *n += 1,
+                None => outcomes.push((outcome, 1)),
+            }
+        }
+        eprintln!("ExitP screen over 64 seeds: {outcomes:?}");
+        let released = outcomes.iter().find(|(o, _)| o == "released").map_or(0, |o| o.1);
+        assert!(released >= 60, "{released} of 64 released");
     }
 
     #[test]

@@ -22,6 +22,40 @@ pub use p3_exit::run_exit_tool;
 
 use zeroize::Zeroizing;
 
+/// Phase marks of the provers and the screen before release. A test build
+/// records each mark's name and time on the calling thread; every other
+/// build compiles the marks away.
+#[cfg(test)]
+pub(crate) mod clock {
+    use std::{cell::RefCell, time::Instant};
+    thread_local! {
+        static MARKS: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
+    }
+    /// The phase named `name` ends now.
+    pub(crate) fn mark(name: &'static str) {
+        MARKS.with(|m| m.borrow_mut().push((name, Instant::now())));
+    }
+    /// Milliseconds per phase name, in first-seen order, summed over every
+    /// interval that ends at a mark of that name; clears the record.
+    pub(crate) fn phases() -> Vec<(&'static str, f64)> {
+        let marks = MARKS.with(|m| m.take());
+        let mut out: Vec<(&'static str, f64)> = Vec::new();
+        for w in marks.windows(2) {
+            let ms = (w[1].1 - w[0].1).as_secs_f64() * 1e3;
+            match out.iter_mut().find(|(n, _)| *n == w[1].0) {
+                Some((_, t)) => *t += ms,
+                None => out.push((w[1].0, ms)),
+            }
+        }
+        out
+    }
+}
+#[cfg(not(test))]
+pub(crate) mod clock {
+    #[inline(always)]
+    pub(crate) fn mark(_: &'static str) {}
+}
+
 fn encode(statement: &Statement) -> [u8; 352] {
     statement.fields().concat().try_into().unwrap()
 }
