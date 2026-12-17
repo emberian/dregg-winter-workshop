@@ -12,7 +12,7 @@ name = "history_web"
 crate-type = ["cdylib"]
 
 [features]
-browser-finality = []
+browser-finality = ["dep:dreggference-eth-decision"]
 
 [[example]]
 name = "finality_web"
@@ -20,6 +20,7 @@ crate-type = ["cdylib"]
 required-features = ["browser-finality"]
 
 [dependencies]
+dreggference-eth-decision = { path = "../dreggference/crates/dreggference-eth-decision", optional = true }
 dreggference-wire = { path = "../dreggference/crates/dreggference-wire" }
 ed25519-dalek = "2.2"
 sha2 = "0.10"
@@ -37,5 +38,7 @@ blake3 = "1"
 base64 = "0.22"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dreggference-eth-decision = { path = "../dreggference/crates/dreggference-eth-decision" }
+dreggference-sync-bls = { path = "../dreggference/crates/dreggference-sync-bls" }
 tempfile = "3"
 blst = { version = "0.3", features = ["no-threads"] }

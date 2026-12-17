@@ -169,12 +169,12 @@ pub(super) fn exercise(
         },
     };
     let escrow = reservation(program, watch.intent);
-    let mut funded = LiteSVM::new();
-    finality::enroll(&mut funded, &lane);
+    let mut funded = finality::vm();
     funded
         .add_program_from_file(program, program_path())
         .unwrap();
     funded.add_program_from_file(adapter, so).unwrap();
+    finality::enroll(&mut funded, adapter, &lane);
     funded
         .airdrop(&maker.pubkey(), amount + 100_000_000)
         .unwrap();

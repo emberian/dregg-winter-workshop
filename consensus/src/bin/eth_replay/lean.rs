@@ -2,16 +2,7 @@
 //! This module does not duplicate its scalar acceptance predicate. Failed host
 //! checks remain available for diagnostics; only Lean success authorizes advance.
 use super::{Anchor, Check};
-
-pub(super) struct Observation {
-    pub previous: u64,
-    /// 0: same-period finality; 1: handoff; 2: next-period finality.
-    pub stage: u8,
-    pub signature: u64,
-    pub attested: u64,
-    pub finalized: u64,
-    pub participants: u64,
-}
+pub(super) use dreggference_eth_decision::Observation;
 
 pub(super) fn authorize(
     pin: Anchor,
@@ -19,23 +10,19 @@ pub(super) fn authorize(
     // Fulu, finalized opening, attested opening, BLS, next/projection.
     authentication: [Check<()>; 5],
 ) -> Check<()> {
+    use dreggference_eth_decision::{decide, reason, Clock};
     let facts = authentication.each_ref().map(|check| check.is_ok());
-    match crate::decision::decide(
-        pin.slot,
-        pin.observed,
-        observed.previous,
-        observed.stage,
-        observed.signature,
-        observed.attested,
-        observed.finalized,
-        observed.participants,
-        facts,
-    ) {
-        Err("authentication") => authentication
+    let clock = Clock {
+        window: pin.network.window,
+        fork_slot: pin.network.fork_slot,
+    };
+    match decide(clock, pin.slot, pin.observed, observed, facts) {
+        0 => Ok(()),
+        6 => authentication
             .into_iter()
             .find_map(Result::err)
             .map_or(Err("authentication"), Err),
-        decision => decision,
+        code => Err(reason(code)),
     }
 }
 

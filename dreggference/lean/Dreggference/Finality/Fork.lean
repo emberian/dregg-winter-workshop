@@ -279,7 +279,7 @@ variable {c : Consensus} {r : Registry c} {auth : Authority} {a b d : Head}
 intersection with the committee of any other duty is required. -/
 theorem header_valid (checks : Checks r auth) {id period previous : Nat} {v : Vote}
     (lane : a.lane = r.lane) (reg : r.registered period id)
-    (order : Ordered a previous period v) (signature : auth.signed a.lane id v) :
+    (order : Ordered auth.clock a previous period v) (signature : auth.signed a.lane id v) :
     r.validHeader id v.signature v.root := by
   rw [lane] at signature
   obtain ⟨m, count, supported⟩ := checks.aggregate signature
@@ -292,7 +292,7 @@ theorem header_valid (checks : Checks r auth) {id period previous : Nat} {v : Vo
 
 private theorem install (checks : Checks r auth) {id period previous : Nat} {v : Vote}
     (lane : a.lane = r.lane) (reg : r.registered period id)
-    (order : Ordered a previous period v)
+    (order : Ordered auth.clock a previous period v)
     (hdr : r.validHeader id v.signature v.root) (opening : auth.opens v) :
     Enrolled r (a.install v) := by
   obtain ⟨_,_,_,_,_,_,duty,_,fin,_,_,_⟩ := order

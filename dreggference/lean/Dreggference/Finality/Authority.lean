@@ -29,12 +29,15 @@ theorem number_injective {n : Nat} {x y : Vector UInt8 n}
 
 abbrev Signature := Vector UInt8 96
 
-/-- DOMAIN_SYNC_COMMITTEE (little-endian 7) and the first 28 bytes of
-the Fulu fork-data root, using version 06 00 00 00. -/
-def domain (H : Hash) (genesis : Word) : Word :=
-  (chunk 7).extract 0 4 ++ (H (chunk 6) genesis).extract 0 28
+/-- DOMAIN_SYNC_COMMITTEE (little-endian 7) and the first 28 bytes of the
+fork-data root. `version` is the signing fork version read as a little-endian
+word: mainnet Fulu 06 00 00 00 is `6`, Sepolia Gloas 90 00 00 76 is
+`0x76000090`. -/
+def domain (H : Hash) (version : UInt64) (genesis : Word) : Word :=
+  (chunk 7).extract 0 4 ++ (H (chunk version) genesis).extract 0 28
 
-def message (H : Hash) (genesis attested : Word) := H attested (domain H genesis)
+def message (H : Hash) (version : UInt64) (genesis attested : Word) :=
+  H attested (domain H version genesis)
 
 structure LightHeader where
   beacon : Header
@@ -63,6 +66,8 @@ structure Profile where
   scope : History.Scope
   fits : HeadBytes.ScopeFits scope
   genesis : Word
+  version : UInt64
+  clock : Clock
   roster : Nat → Committee
   bootstrap : Head → LightHeader
   currentPath : Head → List Word
@@ -94,7 +99,7 @@ structure Signed (p : Profile) (lane id : Nat) (v : Vote) : Prop where
   threshold : Quorum.quorum (Quorum.unpack (p.packet v).bitmap width) = true
   signature : p.verify (Quorum.participants (p.roster id).keys
     (Quorum.unpack (p.packet v).bitmap width))
-    (message p.hash p.genesis ((p.packet v).attested.beacon.root p.hash))
+    (message p.hash p.version p.genesis ((p.packet v).attested.beacon.root p.hash))
     (p.packet v).signature = true
 
 structure Opens (p : Profile) (v : Vote) : Prop where
@@ -114,7 +119,7 @@ structure Next (p : Profile) (v : Vote) (id : Nat) : Prop where
     nextCommittee (p.packet v).attested.beacon.state = true
 
 def authority (p : Profile) : Authority :=
-  ⟨Current p, Signed p, Opens p, Next p⟩
+  ⟨Current p, Signed p, Opens p, Next p, p.clock⟩
 
 variable {p q : Profile} {a b : Head} {id lane : Nat} {v : Vote}
 
@@ -280,11 +285,11 @@ def Authenticated (p : Profile) (lane root idx : Nat) (path : List Word) (v : Vo
 
 theorem step_paths (h : Step (authority p) a b) :
     ∃ v, b = a.install v ∧
-      ((Ordered a a.slot (a.slot / 8192) v ∧
+      ((Ordered p.clock a a.slot (a.slot / 8192) v ∧
         Authenticated p a.lane a.beacon beaconCurrent (p.bootPath a) v) ∨
-       ∃ u, Ordered a a.slot (a.slot / 8192) u ∧
+       ∃ u, Ordered p.clock a a.slot (a.slot / 8192) u ∧
          Authenticated p a.lane a.beacon beaconCurrent (p.bootPath a) u ∧
-         Ordered a u.finalized (a.slot / 8192 + 1) v ∧
+         Ordered p.clock a u.finalized (a.slot / 8192 + 1) v ∧
          Authenticated p a.lane u.root beaconNext (p.handoffPath u) v) := by
   cases h with
   | direct current order signed opened =>
@@ -314,7 +319,7 @@ structure Attribution {c : Fork.Consensus} (r : Fork.Registry c) (p : Profile) w
   /-- Link the signed bytes to a registered participant's duty. This
   evidence is external because the BLS payload omits the duty slot. -/
   duty : ∀ {id v}, Signed p r.lane id v → ∀ key,
-    signedMessage key (message p.hash p.genesis ((p.packet v).attested.beacon.root p.hash)) →
+    signedMessage key (message p.hash p.version p.genesis ((p.packet v).attested.beacon.root p.hash)) →
     r.signedRoot v.signature (number key) (number ((p.packet v).attested.beacon.root p.hash))
 
 variable {c : Fork.Consensus} {r : Fork.Registry c}

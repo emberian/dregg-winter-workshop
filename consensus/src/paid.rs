@@ -4,7 +4,7 @@
 //! state machine predicts the paid account. The captured VM balances and
 //! account identities are observations, without a Solana bank proof.
 
-use crate::ethereum::{self, Anchor};
+use crate::ethereum::{self, Anchor, Network};
 use dreggference_wire::solana_fill::{
     evidence::{self, Checkpoint, ETH_FINAL, ETH_HEAD_BYTES},
     origin::Reservation,
@@ -42,8 +42,11 @@ fn anchor() -> Anchor {
     Anchor {
         beacon,
         slot: 15_867_904,
-        genesis: [0x53; 32],
         observed: 15_868_416,
+        network: Network {
+            genesis: [0x53; 32],
+            ..Network::MAINNET
+        },
     }
 }
 
@@ -55,7 +58,7 @@ fn prior(pin: Anchor) -> [u8; ETH_HEAD_BYTES] {
     head[72..132].copy_from_slice(&PIN[32..]);
     head[132..164].copy_from_slice(&pin.beacon);
     head[164..172].copy_from_slice(&pin.slot.to_be_bytes());
-    head[172..204].copy_from_slice(&pin.genesis);
+    head[172..204].copy_from_slice(&pin.network.genesis);
     head[204..].copy_from_slice(&pin.observed.to_be_bytes());
     head
 }

@@ -52,22 +52,22 @@ checks, reopened exported evidence, and matched report hashes in Chromium.
 
 ## From a signed committee update to a paid order
 
-The native Ethereum writer now calls the compiled Lean decision in
-[Scalar](../../dreggference/lean/Dreggference/Finality/Scalar.lean).
-The [build](../../consensus/build.rs) typechecks it and links the unboxed
-export into native Rust builds. This requires the pinned Lean 4.37.0-rc2
+The native receiver, the browser and the fill adapter all call the compiled
+Lean decision in [Scalar](../../dreggference/lean/Dreggference/Finality/Scalar.lean).
+The [build](../../dreggference/crates/dreggference-eth-decision/build.rs) typechecks it
+and links the unboxed export into native, wasm32 and SBF builds. This requires the pinned Lean 4.37.0-rc2
 toolchain, leanc and host linker. The Linux artifact has no runtime
 dependency on Lean. Rust parses proposals, computes the cryptographic
 observations and supplies the five individual check results. Lean handles
 packing, chronology, the fixed trust interval, committee period, stage,
 participation and the final verdict. There is no independent Rust arithmetic
-fallback. The SBF program consumes the native writer's canonical account.
+fallback. The window and the fork slot are the receiver's arguments.
 
 Run this in a private Linux checkout with the SBF v3 toolchain and cached
 dependencies. The [gate](../../scripts/check-consensus-wave) builds the
 native verifier and both SBF programs. It uses the configured FROZEN_CERT
-or builds it from this checkout. DWW_SDK_TARGET and DWW_WRITER_TARGET can
-name separate compatible private Cargo caches.
+or builds it from this checkout. DWW_SDK_TARGET can name a separate
+compatible private Cargo cache.
 
 ```sh
 scripts/check-consensus-wave linked
@@ -148,103 +148,46 @@ findings. On hbox see `dww-ethfill.GNCL5xMw/reported.log` and
 lanes directory. The linked run also passed eight verifier, two writer
 and five SDK Cargo tests.
 
-## Native writer and SBF wire details
+## The adapter's checked head
 
-16 December 2026, board #1780. The [native checkpoint program](../../dreggference/crates/dreggference-eth-checkpoint/src/lib.rs)
-runs the [Fulu verifier](../../consensus/src/bin/eth_replay/mod.rs) in
-the Agave runtime. The adapter requires the writer ID, the **one enrolled
-account address**, the exact 212-byte layout and the published DRGXCP02 tag.
-The genesis DRGXIN02 account cannot authorize a fill. Neither can an
-identical copy under the right owner at another address. The legacy
-private relay's DRGXCP01 export has no authority over this path.
+17 December 2026. The native built-in writer is gone. The
+[fill adapter](../../dreggference/crates/dreggference-fill-adapter/src/light.rs)
+holds the head and advances it as an ordinary SBF program; stock Solana
+runs it, and Devnet has had the SIMD-0388 BLS12-381 syscalls it uses
+since slot 457,488,000. Its upgrade authority anchors a head at a beacon
+bootstrap it trusts (opcode 9: the anchor header's state must open the
+committee root). Anyone seals a committee (10: 512 affine keys and the
+aggregate key, named by the SSZ root of their compressed forms) and
+advances a head (12). The program computes the attested and finalized
+header roots, both execution openings, the finality branch and, for a
+handoff, the next committee branch; it aggregates the participating keys
+with the G1 syscall and checks the signature with a pairing, hashing the
+signing root to G2 from verified hints
+([dreggference-sync-bls](../../dreggference/crates/dreggference-sync-bls/src/lib.rs));
+then [Scalar](../../dreggference/lean/Dreggference/Finality/Scalar.lean),
+compiled from Lean's C for SBF by
+[dreggference-eth-decision](../../dreggference/crates/dreggference-eth-decision/build.rs),
+admits or refuses. The caller names the execution block it expects; a
+signed attested block is never installed. The head keeps the 212-byte
+image the receipt checks read, followed by its network (committee root,
+trust window, fork slot, signing version, layout).
 
-A permissionless [SDK submission](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter/ethereum.rs)
-uses the adapter's signed upload and close instructions. Publication
-reads the assembled evidence without trusting the upload keys. The
-caller requests a specific execution hash. Only a matching **finalized**
-execution leaf can advance the head. The writer checks the current
-committee against the retained beacon root, verifies SSZ execution and
-finality branches and a two-thirds BLS aggregate, and checks a committee
-handoff when the next period signs. It retains the new finalized beacon
-root and slot. Chain, vault, runtime digest, Spine, genesis validators
-root and the trusted observation ceiling remain unchanged.
+The trust window and the fork are parameters of the Lean statement
+(`Clock` in Core.lean, the `window` and `fork` arguments of
+`Scalar.decide64`), and the receiver supplies the anchor: a beacon root,
+its slot, the network and the date of the check. Ethereum mainnet's Fulu
+capture is a named test fixture; Sepolia under Gloas (version
+`0x90000076`, fork epoch 353024, the header carries only the execution
+block hash at index 2856 of the body) is checked from a capture taken on
+2026-12-17 (`consensus/research/eth/sepolia-2026-12-17.json`).
+`dreggference-node --bin finality` fetches a live capture, anchors a
+head and advances it.
 
-### What the tests distinguish
-
-* The historical mainnet update contains both a signed attested execution
-  block at 26,635,769 and a finalized block at 26,635,692. The first
-  request returns the writer's target-mismatch error after signature
-  verification. The second advances the checkpoint to beacon slot
-  15,876,128. The mainnet capture has no workshop fill.
-* The [funded SDK test](../../dreggference/crates/dreggference-sdk/tests/support/origin_adapter.rs)
-  uses two **real Osaka block 3 headers with the same parent**. One
-  contains a valid fill. The other reaches expiry with no fill. The
-  [test committee](../../dreggference/crates/dreggference-sdk/tests/support/finality.rs)
-  uses 512 local BLS keys and synthetic SSZ envelopes around these
-  execution hashes. The SBF programs check actual header, code, account,
-  storage, receipt and order evidence. The test binds the approved code
-  digest independently of the supplied fill.
-* In the losing branch the committee attests the fill while only its
-  parent is final. A later update finalizes the competing block and
-  attests its captured child. The original fill fails **at the adapter
-  instruction**. Escrow and solver balances stay unchanged. A separate
-  bank fork finalizes the fill's own hash and the same evidence pays the
-  solver 5,000,000,000 test lamports. The two forks diverged before
-  finalization. Neither run rolled back a finalized payment.
-
-Two writer tests and five SDK checks passed on hbox. The second-update
-test rejects an otherwise signed successor that opens a different
-same-slot parent. Changing a finality branch under an intact aggregate
-also fails. The original successor passes. A later signature past the
-receiver's fixed ceiling fails without moving the head.
-
-| Update | Payload | Uploads + publish + closes | Signatures | Temporary rent | Fees |
-|---|---:|---:|---:|---:|---:|
-| Mainnet fixture | 137,354 B | 45 + 1 + 3 | 97 | 699,891,920 | 485,000 |
-| Private committee | 59,197 B | 19 + 1 + 1 | 41 | 301,431,960 | 205,000 |
-
-Figures are for the local 4,096-byte signed frame profile. Rent and
-fees are test lamports. Closing returned all page rent. These counts
-exclude the separate escrow, claim and negative controls. The real
-mainnet capture includes transaction and receipt material the writer
-does not need. Its publication transaction took 75.68 ms in one
-optimized LiteSVM run, excluding upload and close. The private hbox
-logs are `writer.log`, `writer-only.log` and `funded.log` under
-`/home/hbox/lanes/dww-ethfill.GNCL5xMw`.
-
-### Reproduction on hbox
-
-From a private workspace with SBF v3 and cached Cargo dependencies:
-
-```sh
-export SWARM_MEM_MAX=10G CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 DSIG_THREADS=2
-export SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
-out=$(mktemp -d)
-for crate in dreggference-fill-adapter dreggference-program; do
-  swarm-build cargo-build-sbf --arch v3 -j2 --manifest-path "dreggference/crates/$crate/Cargo.toml" \
-    --sbf-out-dir "$out" -- --offline --locked
-done
-export DREGG_FILL_ADAPTER_SO="$out/dreggference_fill_adapter.so"
-export DREGG_PROGRAM_SO="$out/dreggference_program.so"
-swarm-build cargo test --locked --offline -j2 -p dreggference-eth-checkpoint --lib
-swarm-build cargo test --locked --offline -j2 -p dreggference-sdk --test solana_origin -- \
-  finality:: origin_adapter::signed_checkpoint_settlement --include-ignored --nocapture --test-threads=1
-```
-
-Use the built-in order fixtures, with SOLANA_EVIDENCE_DIR unset. Signed
-SBF tests require the two binaries. The ordinary mainnet refusal test
-can use a read-only archive account without an SBF build.
-
-**Trust boundary.** The workshop installs a native built-in and a trusted
-genesis state in LiteSVM. Stock Solana lacks this built-in. The private
-runtime must enforce the canonical account and program installation.
-The verifier assumes independently authenticated bootstrap and lane
-parameters, the Fulu domain, registered committee keys and Ethereum
-consensus safety. It does not re-execute Ethereum. The fixed observation
-ceiling spans at most two committee periods from the initial anchor.
-Later use needs a fresh independent trust decision. Missing evidence
-cannot advance the head. The built-in's fixed 100,000 CU is a local
-charge, not a calibrated price for BLS, hashing or JSON parsing.
+**Trust boundary.** The verifier assumes the anchor the owner chose, the
+fork's layout, registered committee keys and Ethereum consensus safety.
+It does not re-execute Ethereum. The head takes no update signed later
+than its anchor slot plus the window, and moves at most one sync period
+per step; past either, the authority anchors it again.
 
 ## Separate reservation audit
 

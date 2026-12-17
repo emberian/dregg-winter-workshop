@@ -55,9 +55,6 @@ linked_finality() (
     done
     export DREGG_PROGRAM_SO="$out/sbf/dreggference_program.so"
     export DREGG_FILL_ADAPTER_SO="$out/sbf/dreggference_fill_adapter.so"
-    (export CARGO_PROFILE_TEST_OPT_LEVEL=0 CARGO_PROFILE_TEST_DEBUG=0
-     export CARGO_TARGET_DIR="${DWW_WRITER_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}}"
-     require_tests writer -p dreggference-eth-checkpoint --lib --)
     CARGO_TARGET_DIR="${DWW_SDK_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}}" require_tests funded -p dreggference-sdk --test solana_origin -- \
         finality:: origin_adapter::signed_checkpoint_settlement --include-ignored
     (cd dreggference/lean && run lake env lean -j2 --run Dreggference/Finality/Replay.lean \

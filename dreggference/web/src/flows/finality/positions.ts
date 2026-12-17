@@ -23,6 +23,7 @@ export function committeeMap(root: HTMLElement, updates: Update[]) {
   const svg = panel.querySelector("svg")!;
   const caption = panel.querySelector("small")!;
   const masks = updates.map(unpack);
+  if (masks.length === 1) select.replaceChildren(new Option("Signing committee", "0", true, true));
   function draw() {
     const active = masks[select.selectedIndex]!;
     const missing: number[] = [];

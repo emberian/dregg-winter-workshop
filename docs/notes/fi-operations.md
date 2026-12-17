@@ -638,3 +638,68 @@ operator still decides which records a release pins. ExitP has no disclosure
 screen; the wallet says so at review.
 
 ### Finality checkpoints
+
+The Ethereum checkpoint a fill reads is a head account owned by the
+[fill adapter](../../dreggference/crates/dreggference-fill-adapter/src/light.rs),
+an ordinary SBF program. Its upgrade authority anchors the head once at a
+beacon root the owner trusts; from then on anyone may advance it with a
+sync-committee update that the program checks on chain (SSZ openings, the
+BLS aggregate through the SIMD-0388 syscalls, active on Devnet since slot
+457,488,000, and the compiled Lean admission decision). The anchor, the
+date it was taken and the trust window are the owner's inputs; nothing in
+an update chooses them. The tool is `cargo run --locked -p dreggference-node --bin finality -- ...`
+(written `finality` below). It needs elan's `lean` and `leanc`.
+
+1. **The adapter.** `fi-stack deploy` builds it and deploys it under
+   `FI_KEYS/authority.json`, checks the deployed bytes and authority, and
+   writes its id to `solana.fill_adapter` in `RUN/solana/network.json`
+   (`<ADAPTER>` below). By hand, the same:
+   `cargo-build-sbf --arch v3 --manifest-path dreggference/crates/dreggference-fill-adapter/Cargo.toml --sbf-out-dir RUN/solana/sbf -- --locked`,
+   then `solana-keygen new --no-bip39-passphrase -o RUN/solana/keys/fill-adapter.json` and
+   `solana program deploy --url devnet --keypair FI_KEYS/authority.json --upgrade-authority FI_KEYS/authority.json --program-id RUN/solana/keys/fill-adapter.json RUN/solana/sbf/dreggference_fill_adapter.so`.
+   Check: `solana program show $(solana-keygen pubkey RUN/solana/keys/fill-adapter.json) --url devnet`
+   names the authority. Way back: `solana program close <ADAPTER> --url devnet --keypair FI_KEYS/authority.json`
+   returns the rent; nothing else refers to the adapter yet.
+2. **Choose the Sepolia anchor.** Read a finalized beacon root from a
+   source you trust, and compare two independent ones:
+   `curl -s <beacon>/eth/v1/beacon/headers/finalized | jq -r .data.root,.data.header.message.slot`
+   against your own node or a second provider. Write the root, slot and
+   UTC time in the run log. Then
+   `finality sepolia --root <ROOT> --beacon <beacon> --out RUN/finality/sepolia-anchor.json`.
+   Check: it prints the finalized slot it reached and the execution block.
+   Way back: nothing changed on chain.
+3. **Anchor the head.**
+   `solana-keygen new --no-bip39-passphrase -o RUN/solana/keys/eth-head.json`, then
+   `finality anchor --rpc https://api.devnet.solana.com --adapter <ADAPTER> --authority FI_KEYS/authority.json --capture RUN/finality/sepolia-anchor.json --head RUN/solana/keys/eth-head.json --spine <SPINE SCOPE> --chain 11155111 --vault <SEPOLIA VAULT> --code <keccak256 of the vault's runtime code>`.
+   The vault and code digest are the Sepolia manifest's (see Sepolia
+   redeploy); the Spine scope is the pool's. `--window <slots>` sets the
+   trust window (default 16384, about 54.6 hours): the head takes no
+   update signed later than the anchor slot plus the window. Check:
+   `solana account <HEAD> --url devnet --output json` starts with
+   `DRGXIN02` and holds the root. Way back: anchor again (op 9 rewrites the
+   head; the authority alone may).
+4. **Advance the head (anyone).**
+   `finality advance --rpc https://api.devnet.solana.com --adapter <ADAPTER> --head <HEAD> --payer <any funded keypair> --beacon <beacon>`
+   fetches the bootstrap at the head's own beacon root and the current
+   finality update, uploads and seals the sync committee (about 49 kB in
+   16 signed packets), sends the step and closes the committee and the
+   upload pages again, returning their rent (0.127 SOL per committee while open, Devnet rent read 2026-12-17; the head itself holds 0.001 SOL). Check: the head starts with `DRGXCP02`
+   and holds the new execution block. A refused step changes nothing.
+   The head moves at most one sync period (8192 slots, 27.3 hours) per
+   step, so run this at least once a period (a timer on the relay host is
+   enough); a head that missed a period, or passed its window, waits for
+   step 3 again. Each step costs the fees of about 20 transactions.
+5. **Devnet checkpoint.** `finality devnet --out RUN/finality/devnet-<date>.json`
+   records the epoch's Alpenglow rank map (vote account, node, BLS key and
+   stake per rank), the genesis hash, the shred version and the epoch
+   schedule, and checks Agave's rank rules. It is a trusted pin for that
+   epoch only; take a new one each epoch (432,000 slots, about two days).
+   `checkpoint_relay::votor::verify` checks a finalization certificate
+   under it. No public RPC method returns certificates or block footers,
+   so a Devnet finality check needs a node we run that keeps them (a
+   Geyser entry notifier or the ledger shreds); until one runs, the
+   wallet's Devnet Activity reads RPC commitment, as it says.
+
+What stays with one party: the adapter's upgrade authority chooses each
+anchor and can replace the adapter's code. Advancing is open to anyone and
+needs no key the deployment holds.

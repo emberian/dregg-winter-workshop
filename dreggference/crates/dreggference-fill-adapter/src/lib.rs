@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! The enrolled native Fulu writer advances one private cluster checkpoint.
-//! Neither the uninitialized head nor another account of the same owner is a tip.
-//! The witness is untrusted. Only the adapter writes the origin root.
+//! The fill adapter holds checked Ethereum heads and proves fills and gaps
+//! against them. A head is advanced on chain by a sync-committee light-client
+//! step (`light`); neither a pending head nor another account of this
+//! program is a tip. The witness is untrusted. Only the adapter writes the
+//! origin root.
 #![cfg_attr(target_os = "solana", no_std)]
 
 use dreggference_wire::solana_fill::{
     evidence::{
         history::{self, Cursor},
-        verify, verify_empty, Checkpoint, ETH_FINAL, ETH_HEAD, ETH_HEAD_BYTES, ETH_WRITER,
+        verify, verify_empty, Checkpoint, COMMITTEE_TAG, ETH_FINAL, HEAD_ACCOUNT_BYTES,
     },
     origin::{ABSENCE_TAG, FIRST_TAG, INDEXED_TAG, STAGING_TAG},
 };
@@ -20,13 +22,43 @@ pinocchio::default_allocator!();
 #[cfg(target_os = "solana")]
 pinocchio::nostd_panic_handler!();
 
+pub mod light;
+
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
 /// 1 and 2 accept inline fill and gap. 4 uploads a signed prefix.
 /// 5 and 6 append the suffix and verify the fill or gap respectively.
 /// 3 closes a result or partial upload to the signing key's chosen address.
 /// 7 starts a signed historical cursor. 8 continues it without the tip.
+/// 9 anchors a head (upgrade authority), 10 seals a staged committee and
+/// 12 advances a head by a checked light-client step (see `light`).
 pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    match data.split_first() {
+        Some((9, body)) => return light::anchor(program, accounts, body),
+        Some((10, [])) => {
+            let [committee] = accounts else {
+                return Err(ProgramError::NotEnoughAccountKeys);
+            };
+            if !committee.owned_by(program) {
+                return Err(ProgramError::IncorrectProgramId);
+            }
+            return light::seal(committee);
+        }
+        Some((12, [n @ (1 | 2), expected @ ..])) if expected.len() == 32 => {
+            let (head, rest) = accounts.split_first_mut().ok_or(ProgramError::NotEnoughAccountKeys)?;
+            let n = usize::from(*n);
+            if !head.owned_by(program) || rest.len() <= n {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            let (committees, pages) = rest.split_at(n);
+            if committees.iter().chain(pages).any(|a| !a.owned_by(program) || a.is_writable()) {
+                return Err(ProgramError::InvalidAccountData);
+            }
+            let upload = light::assemble(pages)?;
+            return light::advance(head, committees, &upload, expected);
+        }
+        _ => {}
+    }
     let [first, second] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
@@ -54,8 +86,11 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
         let cursor = Cursor::decode(&second.try_borrow()?).ok_or(BAD)?;
         return advance(second, cursor, body);
     }
+    if !first.owned_by(program) {
+        return Err(ProgramError::InvalidAccountData);
+    }
     let checkpoint = first.try_borrow()?;
-    let historical = first.owned_by(program);
+    let historical = checkpoint.starts_with(history::TAG);
     // Privileges are shared by the transaction. A following close may
     // promote a signed adapter cursor, never the retained checkpoint.
     if first.is_writable() && !(historical && first.is_signer()) {
@@ -64,11 +99,7 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     let cursor = if historical {
         Some(Cursor::decode(&checkpoint).ok_or(BAD)?)
     } else {
-        if first.address() != &Address::new_from_array(ETH_HEAD)
-            || !first.owned_by(&Address::new_from_array(ETH_WRITER))
-            || checkpoint.len() != ETH_HEAD_BYTES
-            || &checkpoint[..8] != ETH_FINAL
-        {
+        if checkpoint.len() != HEAD_ACCOUNT_BYTES || &checkpoint[..8] != ETH_FINAL {
             return Err(ProgramError::InvalidAccountData);
         }
         None
@@ -198,6 +229,7 @@ fn close(
                 && &bytes[..8] != ABSENCE_TAG
                 && &bytes[..8] != INDEXED_TAG
                 && &bytes[..8] != STAGING_TAG
+                && &bytes[..8] != COMMITTEE_TAG
                 && &bytes[..8] != history::TAG)
         {
             return Err(ProgramError::InvalidAccountData);

@@ -76,7 +76,8 @@ async function verify({ mode, wasm, evidence }: Input) {
   const ok = api.check(mode, source.byteLength);
   const report = answer && JSON.parse(answer);
   if (ok !== 1 || !report || report.error) throw Error(report?.error || "Incomplete evidence");
-  if (signatures < (mode === 1 ? 1 : 2)) throw Error("Missing signature checks");
+  const expected = mode === 0 ? report.updates.length : mode === 1 ? 1 : 2;
+  if (signatures < expected) throw Error("Missing signature checks");
   postMessage({ report, signatures, wasmDigest, digest: bytesToHex(sha256(source)), bytes: source.length });
 }
 

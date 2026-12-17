@@ -10,20 +10,23 @@ use self::alloc::vec::Vec;
 
 type Check<T> = Result<T, &'static str>;
 
-/// Addresses reserved at private cluster genesis for the Fulu native program
-/// and its single enrolled lane. SHA256 of dregg/ethereum/fulu/{writer,checkpoint}/v1.
-pub const ETH_WRITER: Word = [
-    83, 58, 53, 16, 16, 164, 74, 80, 165, 113, 242, 185, 41, 234, 142, 124, 17, 12, 135, 27, 108,
-    125, 246, 113, 76, 27, 65, 4, 11, 251, 33, 65,
-];
-pub const ETH_HEAD: Word = [
-    223, 179, 199, 104, 233, 167, 118, 65, 215, 32, 11, 228, 126, 10, 40, 110, 243, 185, 160, 185,
-    61, 53, 21, 45, 255, 235, 142, 52, 191, 238, 37, 79,
-];
-/// Adapter prefix followed by beacon root, finalized slot, genesis validators
-/// root and the independently selected last admissible signature slot.
+/// The head image the fill adapter holds and its receipt checks read: tag,
+/// Spine scope, finalized execution block, lane (chain id, vault, code
+/// hash), then beacon root, finalized slot, genesis validators root and the
+/// independently selected last admissible signature slot.
 pub const ETH_HEAD_BYTES: usize = 132 + 32 + 8 + 32 + 8;
+/// The head account: the image, then the receiver's network (current sync
+/// committee root, trust window, fork slot, signing version, layout).
+pub const HEAD_ACCOUNT_BYTES: usize = ETH_HEAD_BYTES + 32 + 8 + 8 + 4 + 1;
+/// Anchored by the upgrade authority; no execution block yet.
+pub const ETH_PENDING: &[u8; 8] = b"DRGXIN02";
+/// Advanced by at least one checked light-client step.
 pub const ETH_FINAL: &[u8; 8] = b"DRGXCP02";
+/// A sealed sync committee: 512 affine keys and the aggregate key, named by
+/// the SSZ root of their compressed forms.
+pub const COMMITTEE_TAG: &[u8; 8] = b"DRGXSC01";
+/// An uploaded light-client step for the adapter's head.
+pub const LIGHT_TAG: &[u8; 8] = b"DRGXLU01";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Checkpoint {

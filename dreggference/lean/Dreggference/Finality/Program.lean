@@ -40,19 +40,19 @@ structure Input where
 def Route.last : Route → Vote
   | .same v | .cross _ _ v => v.vote
 
-def pass (a : Head) (previous stage : Nat) (r : Report) : Bool :=
-  Scalar.decideNat a.slot a.observed previous stage r.vote.signature
+def pass (k : Clock) (a : Head) (previous stage : Nat) (r : Report) : Bool :=
+  Scalar.decideNat k.window k.fork a.slot a.observed previous stage r.vote.signature
     r.vote.attested r.vote.finalized r.vote.count r.facts.mask.toNat == 0
 
-def evaluate (a : Head) (i : Input) : Option Vote :=
+def evaluate (k : Clock) (a : Head) (i : Input) : Option Vote :=
   match i.route with
-  | .same r => if pass a a.slot 0 r then some r.vote else none
+  | .same r => if pass k a a.slot 0 r then some r.vote else none
   | .cross r _ t =>
-    if pass a a.slot 1 r && pass a r.vote.finalized 2 t then some t.vote else none
+    if pass k a a.slot 1 r && pass k a r.vote.finalized 2 t then some t.vote else none
 
-def publish (raw expected : Bytes) (i : Input) : Option Bytes := do
+def publish (k : Clock) (raw expected : Bytes) (i : Input) : Option Bytes := do
   let (_, prior) ← decode raw
-  commit raw expected (evaluate prior i)
+  commit raw expected (evaluate k prior i)
 
 /-- What the receiver's observation bits stand for: the BLS bit means the
 aggregate verified for the selected committee (`auth.signed`), and the
@@ -75,30 +75,30 @@ def Linked (auth : Authority) (a : Head) (i : Input) : Prop :=
 
 variable {auth : Authority} {a h : Head} {r : Report} {c p j : Nat} {i : Input} {v : Vote}
 
-theorem pass_sound (e : Faithful auth a.lane c r) (ok : pass a p j r) :
-    Ordered a p (a.slot / 8192 + if j = 2 then 1 else 0) r.vote ∧
+theorem pass_sound (e : Faithful auth a.lane c r) (ok : pass auth.clock a p j r) :
+    Ordered auth.clock a p (a.slot / 8192 + if j = 2 then 1 else 0) r.vote ∧
     auth.signed a.lane c r.vote ∧ auth.opens r.vote ∧ r.facts.shape := by
   simp only [pass, beq_iff_eq, Scalar.decideNat_eq_zero_iff] at ok
   obtain ⟨⟨x,y⟩,⟨s,t,f,d⟩,⟨_,m,n,l⟩,⟨q,w⟩,u,g⟩ := ok
   obtain ⟨fork,fin,att,bls,shape⟩ := (complete _).mp g
   exact ⟨⟨x, by omega,d,f,t,s,m,n,l,q,w,u⟩,e.1 bls,e.2 fork att fin,shape⟩
 
-theorem abi (a : Head) (p j : Nat) (r : Report)
-    (bounds : a.slot < 2^64 ∧ a.observed < 2^64 ∧ p < 2^64 ∧ j < 2^8 ∧
+theorem abi (k : Clock) (a : Head) (p j : Nat) (r : Report)
+    (bounds : k.window < 2^64 ∧ k.fork < 2^64 ∧ a.slot < 2^64 ∧ a.observed < 2^64 ∧ p < 2^64 ∧ j < 2^8 ∧
       r.vote.signature < 2^64 ∧ r.vote.attested < 2^64 ∧ r.vote.finalized < 2^64 ∧
       r.vote.count < 2^64) :
-    pass a p j r = true ↔ Scalar.observed64 a.slot.toUInt64 a.observed.toUInt64
+    pass k a p j r = true ↔ Scalar.observed64 k.window.toUInt64 k.fork.toUInt64 a.slot.toUInt64 a.observed.toUInt64
       p.toUInt64 j.toUInt8 r.vote.signature.toUInt64 r.vote.attested.toUInt64
       r.vote.finalized.toUInt64 r.vote.count.toUInt64 (bit r.facts.fulu)
       (bit r.facts.finality) (bit r.facts.attested) (bit r.facts.bls) (bit r.facts.shape) = 0 := by
-  obtain ⟨ha, ho, hp, hj, hs, ht, hf, hn⟩ := bounds
+  obtain ⟨hw, hk, ha, ho, hp, hj, hs, ht, hf, hn⟩ := bounds
   rw [Scalar.observed64, Scalar.decide64_eq_zero_iff]
   simp only [pass, Observations.mask, beq_iff_eq, Scalar.decideNat_eq_zero_iff, Nat.toUInt64,
-    Nat.toUInt8, UInt64.toNat_ofNat', UInt8.toNat_ofNat', Nat.mod_eq_of_lt ha,
+    Nat.toUInt8, UInt64.toNat_ofNat', UInt8.toNat_ofNat', Nat.mod_eq_of_lt hw, Nat.mod_eq_of_lt hk, Nat.mod_eq_of_lt ha,
     Nat.mod_eq_of_lt ho, Nat.mod_eq_of_lt hp, Nat.mod_eq_of_lt hj,
     Nat.mod_eq_of_lt hs, Nat.mod_eq_of_lt ht, Nat.mod_eq_of_lt hf, Nat.mod_eq_of_lt hn]
 
-theorem accepted (link : Linked auth a i) (ok : evaluate a i = some v) :
+theorem accepted (link : Linked auth a i) (ok : evaluate auth.clock a i = some v) :
     v = i.route.last ∧ Step auth a (a.install v) := by
   rcases i with ⟨c, route⟩
   rcases route with r | ⟨r,d,t⟩
@@ -122,7 +122,7 @@ theorem accepted (link : Linked auth a i) (ok : evaluate a i = some v) :
 variable {raw expected out : Bytes} {tagged : Bool}
 
 theorem publish_sound (old : decode raw = some (tagged,a))
-    (link : Linked auth a i) (ok : publish raw expected i = some out) :
+    (link : Linked auth a i) (ok : publish auth.clock raw expected i = some out) :
     let v := i.route.last
     Step auth a (a.install v) ∧ expected = be 32 v.block ∧
     out = encode true (a.install v) ∧
@@ -147,7 +147,7 @@ def deliver (old : decode raw = some (tagged,a)) (link : Linked auth a i)
     (expected out : Bytes) (rules : Settlement.Rules) (chains : List Nat)
     (ledger : VerifiedTipLedger) (state : MultichainState) (intent : Nat)
     (fields : SpineTipFieldsSpec) (claim : TargetFillRecord) (vk : Nat) :=
-  if accepted : publish raw expected i = some out then
+  if accepted : publish auth.clock raw expected i = some out then
     Settlement.settle rules (publish_sound old link accepted).1 chains
       ledger state intent fields claim vk
   else none

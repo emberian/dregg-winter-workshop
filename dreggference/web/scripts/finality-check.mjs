@@ -62,6 +62,7 @@ try {
   }
   const cases = [
     ["paid", "paid.bin", 1],
+    ["sepolia", "sepolia-2026-12-17.json", 1],
     ["mainnet", "mainnet.json", 2],
     ["bank", "run10.bin", 2],
   ];
@@ -85,7 +86,6 @@ try {
     } else if (value === "mainnet") {
       assert.deepEqual(r.updates.map(u => u.participants), [512,511]);
       assert.equal(r.execution.blockNumber,26635692);
-      assert.equal(r.transfer.valueWei,"180971000000000000");
       assert.equal(await tool.locator("circle").count(),512);
       assert.match(await tool.locator(".fn-roster small").textContent(),/Position 381/);
       const committee = tool.getByLabel("Committee", {exact:true});
@@ -93,6 +93,11 @@ try {
       assert.equal(await tool.locator(".fn-missing").count(),0);
       await committee.selectOption({index:1});
       assert.equal(await tool.locator(".fn-missing").count(),1);
+    } else if (value === "sepolia") {
+      assert.equal(r.profile,"gloas");
+      assert.equal(r.updates.length,1);
+      assert.equal(r.updates[0].finalizedSlot,11813600);
+      assert.equal(r.execution.blockNumber,null);
     } else {
       assert.deepEqual(r.banks.map(b => b.slot),[10,12]);
       assert.deepEqual(r.records.map(m => m.record.length), [394,394,394]);
@@ -115,7 +120,7 @@ try {
     await page.goto(root+run);
     await page.locator('[data-protocol-run="'+run+'"]').waitFor();
     await page.getByRole("button",{name:"Finality",exact:true}).click();
-    assert.equal(await select.inputValue(),run.startsWith("eth-") ? "bank" : run.endsWith("paid") ? "paid" : "mainnet");
+    assert.equal(await select.inputValue(),run.startsWith("eth-") ? "bank" : run.endsWith("paid") ? "paid" : "sepolia");
   }
   await page.getByRole("button",{name:"History verifier"}).click();
   await page.getByRole("button",{name:"Verify history"}).click();
