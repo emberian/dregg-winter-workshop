@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.SymSimp
-import PanZk.Zkvm.Word256
+import Dreggference.Evm.LowerArith
 
 /-!
 # Lowering lifted EVM expressions to word-circuit limbs
@@ -9,8 +9,10 @@ import PanZk.Zkvm.Word256
 `e`. The atoms of a relation (call data words, context words, storage words at entry) are given
 in `ins` as limbs the circuit already holds (its public inputs); everything else is computed:
 literals as constants, `ADD`/`SUB` through the carry chain, `LT`/`GT` from the subtraction's
-borrow, `EQ`/`ISZERO` through the zero test, `AND`/`OR`/`XOR`/`NOT` limb-wise, and a storage
-read after writes as a select on key equality.
+borrow, `EQ`/`ISZERO` through the zero test, `AND`/`OR`/`XOR`/`NOT` limb-wise, the
+multiplicative operations through the multiplier (`LowerArith`: `MUL`, `DIV`, `MOD`, `SDIV`,
+`SMOD`, `ADDMOD`, `MULMOD`, `EXP` by a literal), and a storage read after writes as a select on
+key equality.
 
 `compileE_sound`: when every atom's limbs hold the atom's value in `env`, the returned limbs hold
 `e.eval env`, for every expression `Supported` accepts. Keccak-256 is lowered in `LowerKeccak`.
@@ -21,71 +23,6 @@ open Jaune
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
 set_option autoImplicit false
-
-/-! ## Limbs of a word -/
-
-/-- The four 64-bit limbs of a word, least significant first. -/
-def u256Limbs (x : U256) : List (BitVec 64) :=
-  [x.2.2.toBitVec, x.2.1.toBitVec, x.1.2.toBitVec, x.1.1.toBitVec]
-
-theorem linsVal_limbs {w : Nat → BitVec 64} {ls : List SlabLin} {x : U256}
-    (h : ls.map (·.eval w) = u256Limbs x) : linsVal w ls = x.toNat := by
-  have hl : ls.length = 4 := by
-    have := congrArg List.length h
-    simpa [u256Limbs] using this
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  match ls, hl, h with
-  | [l0, l1, l2, l3], _, h =>
-    simp only [List.map_cons, List.map_nil, u256Limbs, List.cons.injEq] at h
-    obtain ⟨h0, h1, h2, h3, -⟩ := h
-    show (l0.eval w).toNat + 2 ^ 64 * ((l1.eval w).toNat + 2 ^ 64 * ((l2.eval w).toNat +
-      2 ^ 64 * ((l3.eval w).toNat + 2 ^ 64 * 0))) = U256.toNat ((a, b), (c, d))
-    rw [h0, h1, h2, h3, limbs]
-    simp only [UInt64.toNat_toBitVec]
-    omega
-
-theorem limbs_of_linsVal {w : Nat → BitVec 64} {ls : List SlabLin} {x : U256}
-    (hl : ls.length = 4) (h : linsVal w ls = x.toNat) : ls.map (·.eval w) = u256Limbs x := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  match ls, hl with
-  | [l0, l1, l2, l3], _ =>
-    have e : (l0.eval w).toNat + 2 ^ 64 * ((l1.eval w).toNat + 2 ^ 64 * ((l2.eval w).toNat +
-        2 ^ 64 * ((l3.eval w).toNat + 2 ^ 64 * 0))) = U256.toNat ((a, b), (c, d)) := h
-    rw [limbs] at e
-    have := (l0.eval w).isLt; have := (l1.eval w).isLt
-    have := (l2.eval w).isLt; have := (l3.eval w).isLt
-    have := UInt64.toNat_lt a; have := UInt64.toNat_lt b
-    have := UInt64.toNat_lt c; have := UInt64.toNat_lt d
-    simp only [List.map_cons, List.map_nil, u256Limbs, List.cons.injEq, and_true]
-    refine ⟨?_, ?_, ?_, ?_⟩ <;> apply BitVec.eq_of_toNat_eq <;> simp only [UInt64.toNat_toBitVec] <;>
-      omega
-
-/-- The limbs of a natural read modulo `2 ^ 256`, as constants. -/
-def litLins (n : Nat) : List SlabLin :=
-  [SlabLin.const (BitVec.ofNat 64 n), SlabLin.const (BitVec.ofNat 64 (n / 2 ^ 64)),
-   SlabLin.const (BitVec.ofNat 64 (n / 2 ^ 128)), SlabLin.const (BitVec.ofNat 64 (n / 2 ^ 192))]
-
-theorem linsVal_litLins (w : Nat → BitVec 64) (n : Nat) :
-    linsVal w (litLins n) = (Nat.toU256 n).toNat := by
-  rw [lit_toNat]
-  show (BitVec.ofNat 64 n).toNat + 2 ^ 64 * ((BitVec.ofNat 64 (n / 2 ^ 64)).toNat +
-    2 ^ 64 * ((BitVec.ofNat 64 (n / 2 ^ 128)).toNat + 2 ^ 64 * ((BitVec.ofNat 64 (n / 2 ^ 192)).toNat +
-    2 ^ 64 * 0))) = n % W
-  simp only [BitVec.toNat_ofNat]
-  unfold W
-  omega
-
-/-- A flag value as limbs. -/
-def flagLins (f : SlabLin) : List SlabLin := [f, SlabLin.zero, SlabLin.zero, SlabLin.zero]
-
-theorem linsVal_flagLins (w : Nat → BitVec 64) (f : SlabLin) :
-    linsVal w (flagLins f) = (f.eval w).toNat := by
-  show (f.eval w).toNat + 2 ^ 64 * ((SlabLin.zero.eval w).toNat + 2 ^ 64 * ((SlabLin.zero.eval w).toNat +
-    2 ^ 64 * ((SlabLin.zero.eval w).toNat + 2 ^ 64 * 0))) = _
-  rw [eval_zero]; simp
-
-theorem flag_toNat (b : Bool) : (if b then (1 : U256) else 0).toNat = if b then 1 else 0 := by
-  cases b <;> rfl
 
 /-! ## Expressions -/
 
@@ -104,18 +41,26 @@ theorem Inputs.not_mem_of_find {ins : Inputs} {e : Expr} (h : ins.find e = none)
   subst he
   exact absurd (decide_eq_true rfl) (h _ hm2)
 
+/-- The one-operand operations `compileE` lowers. -/
+def Op1.lowered : Op1 → Bool
+  | .iszero | .not => true
+  | _ => false
+
+/-- The two-operand operations `compileE` lowers, given the second operand: `EXP` needs a
+literal exponent. -/
+def Op2.lowered : Op2 → Expr → Bool
+  | .exp, .lit _ => true
+  | .exp, _ => false
+  | .byte, _ | .signextend, _ | .shl, _ | .shr, _ | .sar, _ | .slt, _ | .sgt, _ => false
+  | _, _ => true
+
 mutual
 /-- The operations `compileE` lowers, given the atom expressions `keys`. -/
 def Supported (keys : List Expr) : Expr → Bool
   | .lit _ => true
-  | .op1 o a =>
-    (match o with
-      | .iszero | .not => true
-      | _ => false) && Supported keys a
-  | .op2 o a b =>
-    (match o with
-      | .add | .sub | .lt | .gt | .eq | .and | .or | .xor => true
-      | _ => false) && Supported keys a && Supported keys b
+  | .op1 o a => o.lowered && Supported keys a
+  | .op2 o a b => o.lowered b && Supported keys a && Supported keys b
+  | .op3 _ a b c => Supported keys a && Supported keys b && Supported keys c
   | e@(.load h x) => decide (e ∈ keys) || (Supported keys x && supLoad keys h x)
   | e => decide (e ∈ keys)
 /-- A read of `x` through the writes of `h` that `compileE` can select. -/
@@ -147,13 +92,6 @@ theorem supported_load_write {keys : List Expr} {h : Store} {k v x : Expr}
     rcases hr with hr | hr
     · exact Or.inl hr
     · exact Or.inr ⟨hx, hr⟩
-
-/-- Select `a` when the flag `f` is `1` and `b` when it is `0`, limb by limb. -/
-def selectW (f : SlabLin) (as bs : List SlabLin) : SlabM (List SlabLin) := do
-  let fw ← materializeW [f]
-  let m ← isNonZeroMaskW (fw.headD default)
-  let d ← andW (List.replicate as.length m.lin) (List.zipWith SlabLin.xor as bs)
-  return List.zipWith SlabLin.xor bs d
 
 def compileE (ins : Inputs) (e : Expr) : SlabM (List SlabLin) :=
   match ins.find e with
@@ -204,6 +142,41 @@ def compileE (ins : Inputs) (e : Expr) : SlabM (List SlabLin) :=
       let y ← compileE ins b
       let u ← andW x y
       return List.zipWith SlabLin.xor (List.zipWith SlabLin.xor x y) u
+    | .op2 .mul a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      mulL x y
+    | .op2 .div a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      let r ← divModL x y
+      return r.1
+    | .op2 .mod a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      let r ← divModL x y
+      return r.2
+    | .op2 .sdiv a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      sdivL x y
+    | .op2 .smod a b => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      smodL x y
+    | .op2 .exp a (.lit n) => do
+      let x ← compileE ins a
+      expK x (Nat.toU256 n).toNat
+    | .op3 .addmod a b c => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      let z ← compileE ins c
+      addmodL x y z
+    | .op3 .mulmod a b c => do
+      let x ← compileE ins a
+      let y ← compileE ins b
+      let z ← compileE ins c
+      mulmodL x y z
     | .load (.write h k v) x => do
       let key ← compileE ins x
       let k' ← compileE ins k
@@ -215,40 +188,6 @@ def compileE (ins : Inputs) (e : Expr) : SlabM (List SlabLin) :=
 termination_by sizeOf e
 
 /-! ## Soundness -/
-
-theorem u256Limbs_inj {x y : U256} (h : u256Limbs x = u256Limbs y) : x = y := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  obtain ⟨⟨a', b'⟩, ⟨c', d'⟩⟩ := y
-  simp only [u256Limbs, List.cons.injEq, and_true] at h
-  obtain ⟨h1, h2, h3, h4⟩ := h
-  rw [UInt64.toBitVec_inj.mp h1, UInt64.toBitVec_inj.mp h2, UInt64.toBitVec_inj.mp h3,
-    UInt64.toBitVec_inj.mp h4]
-
-theorem u256Limbs_and (x y : U256) :
-    u256Limbs (U256.and x y) = List.zipWith (· &&& ·) (u256Limbs x) (u256Limbs y) := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  obtain ⟨⟨a', b'⟩, ⟨c', d'⟩⟩ := y
-  rfl
-
-theorem u256Limbs_xor (x y : U256) :
-    u256Limbs (U256.xor x y) = List.zipWith (· ^^^ ·) (u256Limbs x) (u256Limbs y) := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  obtain ⟨⟨a', b'⟩, ⟨c', d'⟩⟩ := y
-  rfl
-
-theorem u256Limbs_or (x y : U256) :
-    u256Limbs (U256.or x y) = List.zipWith (· ||| ·) (u256Limbs x) (u256Limbs y) := by
-  obtain ⟨⟨a, b⟩, ⟨c, d⟩⟩ := x
-  obtain ⟨⟨a', b'⟩, ⟨c', d'⟩⟩ := y
-  rfl
-
-theorem map_zipWith_xor (w : Nat → BitVec 64) : ∀ (as bs : List SlabLin),
-    (List.zipWith SlabLin.xor as bs).map (·.eval w) =
-      List.zipWith (· ^^^ ·) (as.map (·.eval w)) (bs.map (·.eval w))
-  | a :: as, b :: bs => by
-    simp only [List.zipWith_cons_cons, List.map_cons, eval_xor, map_zipWith_xor w as bs]
-  | [], _ => rfl
-  | _ :: _, [] => rfl
 
 /-- Every atom's limbs hold the atom's value. -/
 def InputsHold (w : Nat → BitVec 64) (env : Env) (ins : Inputs) : Prop :=
@@ -263,119 +202,6 @@ theorem Inputs.find_mem {ins : Inputs} {e : Expr} {ls : List SlabLin} (h : ins.f
   simp only [decide_eq_true_eq] at hp
   subst hp
   exact hm
-
-/-- The value relation of a lowered word. -/
-def Holds (w : Nat → BitVec 64) (ls : List SlabLin) (x : U256) : Prop :=
-  ls.length = 4 ∧ linsVal w ls = x.toNat
-
-theorem Holds.limbs {w : Nat → BitVec 64} {ls : List SlabLin} {x : U256} (h : Holds w ls x) :
-    ls.map (·.eval w) = u256Limbs x := limbs_of_linsVal h.1 h.2
-
-theorem Holds.of_limbs {w : Nat → BitVec 64} {ls : List SlabLin} {x : U256}
-    (h : ls.map (·.eval w) = u256Limbs x) : Holds w ls x := by
-  refine ⟨?_, linsVal_limbs h⟩
-  have := congrArg List.length h
-  simpa [u256Limbs] using this
-
-theorem holds_flag {w : Nat → BitVec 64} {f : SlabLin} {b : Bool}
-    (hf : (f.eval w).toNat = if b then 1 else 0) : Holds w (flagLins f) (if b then 1 else 0) :=
-  ⟨rfl, by rw [linsVal_flagLins, hf, flag_toNat]⟩
-
-theorem eq_iff_xor_zero {w : Nat → BitVec 64} {xs ys : List SlabLin} {x y : U256}
-    (hx : Holds w xs x) (hy : Holds w ys y) :
-    linsVal w (List.zipWith SlabLin.xor xs ys) = 0 ↔ x = y := by
-  rw [linsVal_eq_zero]
-  constructor
-  · intro h
-    apply u256Limbs_inj
-    rw [← hx.limbs, ← hy.limbs]
-    have hz : ∀ v ∈ (List.zipWith SlabLin.xor xs ys).map (·.eval w), v = 0#64 := by
-      intro v hv
-      obtain ⟨a, ha, rfl⟩ := List.mem_map.mp hv
-      exact h a ha
-    rw [map_zipWith_xor] at hz
-    have hl : (xs.map (·.eval w)).length = (ys.map (·.eval w)).length := by
-      simp [hx.1, hy.1]
-    clear h hx hy
-    generalize xs.map (·.eval w) = p at *
-    generalize ys.map (·.eval w) = q at *
-    induction p generalizing q with
-    | nil => cases q <;> simp_all
-    | cons a p ih =>
-      cases q with
-      | nil => simp at hl
-      | cons b q =>
-        simp only [List.zipWith_cons_cons, List.mem_cons, forall_eq_or_imp] at hz
-        rw [BitVec.xor_eq_zero_iff.1 hz.1, ih q hz.2 (by simpa using hl)]
-  · intro hxy
-    subst hxy
-    intro a ha
-    have hm : a.eval w ∈ (List.zipWith SlabLin.xor xs ys).map (·.eval w) := List.mem_map_of_mem ha
-    rw [map_zipWith_xor, hx.limbs, hy.limbs] at hm
-    generalize u256Limbs x = p at hm
-    induction p with
-    | nil => simp at hm
-    | cons c p ih =>
-      simp only [List.zipWith_cons_cons, List.mem_cons] at hm
-      rcases hm with h | h
-      · rw [h, BitVec.xor_self]
-      · exact ih h
-
-theorem select_list (m : BitVec 64) (hm : m = BitVec.allOnes 64 ∨ m = 0#64) :
-    ∀ (p q : List (BitVec 64)), p.length = q.length →
-      List.zipWith (· ^^^ ·) q (List.zipWith (· &&& ·) (List.replicate p.length m)
-        (List.zipWith (· ^^^ ·) p q)) = if m = BitVec.allOnes 64 then p else q
-  | [], [], _ => by split <;> rfl
-  | a :: p, b :: q, hl => by
-    have ih := select_list m hm p q (by simpa using hl)
-    simp only [List.length_cons, List.replicate_succ, List.zipWith_cons_cons, ih]
-    rcases hm with rfl | rfl
-    · simp only [ite_true, BitVec.allOnes_and]
-      rw [← BitVec.xor_assoc, BitVec.xor_comm b a, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
-    · have : (0#64 : BitVec 64) ≠ BitVec.allOnes 64 := by decide
-      simp only [this, ite_false, BitVec.zero_and, BitVec.xor_zero]
-  | [], _ :: _, hl => by simp at hl
-  | _ :: _, [], hl => by simp at hl
-
-/-- Value semantics of `selectW`. -/
-theorem selectW_sound (w : Nat → BitVec 64) (f : SlabLin) (as bs : List SlabLin) (x y : U256)
-    (hf : CarryBit w f) (ha : Holds w as x) (hb : Holds w bs y) :
-    SlabSound w (selectW f as bs) (fun r => Holds w r (if bit0 w f = 1 then x else y)) := by
-  unfold selectW
-  apply (materializeW_sound w [f]).step; intro fw hfw
-  have hfw1 : fw.length = 1 := by
-    have := congrArg List.length hfw; simpa using this
-  obtain ⟨g, rfl⟩ : ∃ g, fw = [g] := by
-    match fw, hfw1 with
-    | [g], _ => exact ⟨g, rfl⟩
-  simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at hfw
-  apply (isNonZeroMaskW_sound w g).step; intro m hm
-  apply (andW_sound w _ _).step; intro d hd
-  apply SlabSound.pure
-  apply Holds.of_limbs
-  have hxl := ha.limbs
-  have hyl := hb.limbs
-  rw [map_zipWith_xor, hd, map_zipWith_xor, hxl, hyl, ha.1]
-  rw [show (List.replicate 4 m.lin).map (·.eval w) = List.replicate (u256Limbs x).length (m.val w) by
-    simp [u256Limbs]]
-  have hmask : m.val w = BitVec.allOnes 64 ∨ m.val w = 0#64 := by
-    rw [hm]; split
-    · exact Or.inr rfl
-    · exact Or.inl rfl
-  rw [select_list (m.val w) hmask (u256Limbs x) (u256Limbs y) rfl]
-  rw [hm, show g.val w = f.eval w from hfw]
-  rcases carryBit_cases hf with ⟨he, hbit⟩ | ⟨he, hbit⟩
-  · rw [he, hbit, if_pos rfl]
-    have : (0#64 : BitVec 64) ≠ BitVec.allOnes 64 := by decide
-    rw [if_neg this, if_neg (by decide)]
-  · rw [he, hbit]
-    have h10 : (1#64 : BitVec 64) ≠ 0#64 := by decide
-    rw [if_neg h10, if_pos rfl, if_pos rfl]
-
-theorem toNat_eq_zero_iff (x : U256) : x.toNat = 0 ↔ x = 0 := by
-  constructor
-  · intro h; apply U256.toNat_inj; rw [h]; rfl
-  · intro h; rw [h]; rfl
 
 theorem compileE_cases (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
     (hins : InputsHold w env ins) (e : Expr)
@@ -399,7 +225,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op1 .iszero a, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and] at hs
+    simp only [Supported, Op1.lowered, Bool.true_and] at hs
     apply (compileE_sound w env ins hins a hs).step; intro x hx
     apply (isZeroW_sound w x).step; intro f ⟨_, hfv⟩
     apply SlabSound.pure
@@ -412,7 +238,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op1 .not a, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and] at hs
+    simp only [Supported, Op1.lowered, Bool.true_and] at hs
     apply (compileE_sound w env ins hins a hs).step; intro x hx
     apply SlabSound.pure
     refine ⟨by simp [notLins, hx.1], ?_⟩
@@ -421,7 +247,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .add a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     refine (addW_sound w x y (by rw [hx.1, hy.1])).weaken fun r ⟨hl, hv⟩ => ?_
@@ -431,7 +257,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .sub a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply (subW_sound w x y (by rw [hx.1, hy.1])).step; intro r ⟨hl, hv, _, _⟩
@@ -446,7 +272,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .lt a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply (subW_sound w x y (by rw [hx.1, hy.1])).step; intro r ⟨_, _, _, hf⟩
@@ -459,7 +285,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .gt a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply (subW_sound w y x (by rw [hx.1, hy.1])).step; intro r ⟨_, _, _, hf⟩
@@ -472,7 +298,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .eq a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply (isZeroW_sound w _).step; intro f ⟨_, hfv⟩
@@ -488,7 +314,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .and a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     refine (andW_sound w x y).weaken fun r hr => ?_
@@ -498,7 +324,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .xor a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply SlabSound.pure
@@ -508,7 +334,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .op2 .or a b, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     rw [compileE, hf]
-    simp only [Supported, Bool.true_and, Bool.and_eq_true] at hs
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
     apply (compileE_sound w env ins hins a hs.1).step; intro x hx
     apply (compileE_sound w env ins hins b hs.2).step; intro y hy
     apply (andW_sound w x y).step; intro u hu
@@ -571,63 +397,106 @@ theorem compileE_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
   | .obs _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
+  | .op2 .mul a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    exact mulL_sound w hx hy
+  | .op2 .div a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    apply (divModL_sound w hx hy).step; intro r hr
+    exact SlabSound.pure w _ hr.1
+  | .op2 .mod a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    apply (divModL_sound w hx hy).step; intro r hr
+    exact SlabSound.pure w _ hr.2
+  | .op2 .sdiv a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    exact sdivL_sound w hx hy
+  | .op2 .smod a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.2).step; intro y hy
+    exact smodL_sound w hx hy
+  | .op2 .exp a b, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    cases b with
+    | lit n =>
+      rw [compileE, hf]
+      simp only [Supported, Op2.lowered, Bool.true_and, Bool.and_true] at hs
+      apply (compileE_sound w env ins hins a hs).step; intro x hx
+      refine (expK_sound w hx _).weaken fun r hr => ?_
+      show Holds w r (U256.exp (a.eval env) (Nat.toU256 n))
+      rw [← expK_exp]; exact hr
+    | _ => simp [Supported, Op2.lowered] at hs
+  | .op3 .addmod a b c, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.1.2).step; intro y hy
+    apply (compileE_sound w env ins hins c hs.2).step; intro z hz
+    exact addmodL_sound w hx hy hz
+  | .op3 .mulmod a b c, hs =>
+    refine compileE_cases w env ins hins _ (fun hf => ?_)
+    rw [compileE, hf]
+    simp only [Supported, Bool.and_eq_true] at hs
+    apply (compileE_sound w env ins hins a hs.1.1).step; intro x hx
+    apply (compileE_sound w env ins hins b hs.1.2).step; intro y hy
+    apply (compileE_sound w env ins hins c hs.2).step; intro z hz
+    exact mulmodL_sound w hx hy hz
   | .word _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .rdsize _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
     simp [Supported, Inputs.not_mem_of_find hf] at hs
-  | .op3 _ _ _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .op1 .clz _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op1.lowered] at hs
   | .op1 .blobhash _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op1.lowered] at hs
   | .op1 .blockhash _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .exp _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .mul _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .div _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .mod _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .sdiv _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
-  | .op2 .smod _ _, hs =>
-    refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op1.lowered] at hs
   | .op2 .slt _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .sgt _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .byte _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .signextend _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .shl _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .shr _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
   | .op2 .sar _ _, hs =>
     refine compileE_cases w env ins hins _ (fun hf => ?_)
-    simp [Supported] at hs
+    simp [Supported, Op2.lowered] at hs
 termination_by sizeOf e
 
 end Dreggference.Evm.Sym
