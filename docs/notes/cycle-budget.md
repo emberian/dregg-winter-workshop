@@ -1,19 +1,23 @@
-# Fixed transport for the SCY1 payment cycle
+# Fixed transport for a payment cycle receipt
 
-The [payment cycle](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle.rs)
-fits a **334,184-byte frame** at the base adapter and every successor.
-The frame is the little-endian eight-byte raw length, the raw receipt,
-then zero padding. The raw limit is 334,176 bytes. This is a sharp
-reservation over possible draw lists for the three-node payment fixture,
-with its two intermediate outputs, 207 + 151 anchor coordinates and
-224 carry fields. Recompute the fixed terms for another registration.
-The step counter is bounded to 32 bits and occupies one word throughout.
+The [recursive cycle](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/cycle.rs)
+running the payment program fits a **334,664-byte frame** at the base adapter
+and every successor. The frame is the little-endian eight-byte raw length,
+the raw receipt, then zero padding. The raw limit is 334,656 bytes. This is a
+sharp reservation over possible draw lists for the three-node payment
+fixture, with its two intermediate outputs, 207 + 151 anchor coordinates and
+224 carry fields. Recompute the fixed terms for another registration: the
+statement tail grows by eight bytes for each state or published word of the
+program. The step counter is five words and cannot wrap.
+
+The fixed terms below were measured with a one-word counter. The five-word
+counter adds 32 bytes to the first row and to both totals above.
 
 ## Fixed terms
 
 | Wire component | Bytes |
 |---|---:|
-| SCY1 tag, count, two states, 582 fields | 23,360 |
+| Tag, count, two states, 582 fields | 23,360 |
 | SFP1 tag and four lengths | 40 |
 | Packed Keccak proof | 49,776 |
 | Five-limb lookup | 6,984 |
@@ -57,28 +61,9 @@ transcript generates them.
 
 ## Reproduce
 
-Use the output directory of [check-cycle](../../scripts/check-cycle)
-to inspect complete Rust receipts. Its default transport uses fixed
-frames for every SCY1 handoff. The adapter still reads an ordinary SFQ1
-input. Use `--raw` for the unframed SCY1 control at both ends.
-
-The runner's `--negative` mode also starts a fresh lineage from the good
-count-zero receipt. At count one it supplies a zero quotient to the
-delegated prover. At count two the ordinary prover consumes just the
-previous candidate and public request. A separate receiver at each
-step must reach the terminal scalar check and refuse there. A parse
-failure or failed Slab verification does not pass that test.
-
-In a 14-receipt replay the valid raw lengths spanned 320,928–326,832
-bytes. The first three had the following counts.
-
-| Step | Distinct leaves | Siblings | Raw bytes | Padding |
-|---:|---|---|---:|---:|
-| 0 | 87, 87, 87 | 1,034, 773, 512 | 326,832 | 7,344 |
-| 1 | 87, 87, 87 | 1,024, 763, 502 | 325,392 | 8,784 |
-| 2 | 87, 87, 86 | 1,009, 748, 491 | 323,104 | 11,072 |
-
-The Rust handoff checks fixed-length round trips. It rejects truncation,
-excess bytes, oversized lengths and nonzero padding. Three rejected
-wrong-child receipts also fit the frame. Only the registered verifier
-decides validity.
+`cargo test --locked -p panzk-zkvm --test cycle_payment -- --nocapture`
+issues a base and four payment blocks, frames each receipt at the fixed
+length and has a resumed journal decide them. It prints the raw lengths,
+which stayed between 324,888 and 326,760 bytes. The test also proves a
+candidate block outside the payment relation and a receipt presented under
+other requests, and checks that the receiver decides against each.

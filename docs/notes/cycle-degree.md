@@ -1,4 +1,4 @@
-# SCY1 line degree
+# Line degree of the recursive cycle
 
 **Degree 80 suffices** for the compact envelope below. The largest term has
 degree at most 79, including the choice between base and step. This is an

@@ -320,26 +320,6 @@ fn record_with_key(
     })
 }
 
-/// A forest has two lookup priors. Its shared Keccak claims enter the
-/// joint mix after every prefix, where the one inner proof also lives.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn record_forest(
-    layout: &Layout,
-    main: SegId,
-    child_spec: &UnifiedStepSpec,
-    pins: &[u64],
-    prior: &[Claim],
-    proof: &UnifiedStepProof,
-    rec: &mut TranscriptRecorder,
-    dst: &mut Vec<SqueezeDstSpan>,
-    words: &mut [u64],
-    spec: &mut UnifiedStepSpec,
-) -> Result<Slots, String> {
-    record_core(
-        layout, main, child_spec, pins, prior, proof, rec, dst, words, spec, None, true,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn record_core(
     layout: &Layout,

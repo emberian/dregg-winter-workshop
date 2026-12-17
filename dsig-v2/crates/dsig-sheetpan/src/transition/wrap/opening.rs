@@ -597,54 +597,6 @@ impl Key {
         Ok((sv, evidence, tx))
     }
 
-    // Retain the original prefix, then send the outer root followed by
-    // SFA1. The 181 public words are derived by the receiver. Issuance
-    // never invokes the original opening verifier.
-    pub(in crate::transition::join) fn replace_opening(
-        &self,
-        values: &[u64],
-        source: &[u8],
-        key: &super::authenticated::AuthenticatedOpening,
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, String> {
-        let (sv, (op, len), mut tx) = self.reduce_with(values, source, |tail| {
-            let mut r = Reader::new(tail);
-            let op = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
-            r.finish().ok_or(BAD)?;
-            Ok((op.commitment.root, (op, source.len() - tail.len())))
-        })?;
-        let claims = sv.opening_claims(&op, &mut tx).map_err(reason)?;
-        if claims.len() != 1 || op.batch.is_some() {
-            return Err(BAD.into());
-        }
-        let proof = key.prove(*tx.state(), &claims[0], &op, seed)?;
-        let mut w = Writer::new();
-        w.part(&source[..len]);
-        w.digest(&op.commitment.root);
-        w.part(&proof);
-        Ok(w.finish())
-    }
-
-    pub(in crate::transition::join) fn verify_replacement(
-        &self,
-        values: &[u64],
-        packet: &[u8],
-        key: &super::authenticated::AuthenticatedOpening,
-    ) -> Result<(), String> {
-        let (mut sv, (root, proof), mut tx) = self.reduce_with(values, packet, |tail| {
-            let mut r = Reader::new(tail);
-            let root = r.digest().ok_or(BAD)?;
-            Ok((root, (root, r.rest())))
-        })?;
-        // Precisely the unbatched case of SlabVerifier::opening_claims.
-        let claims = sv.take_claims();
-        if self.layout.is_tiled() || claims.len() != 1 {
-            return Err(BAD.into());
-        }
-        tx.align();
-        key.verify(*tx.state(), &root, &claims[0], proof)
-    }
-
     pub(in crate::transition::join) fn inspect(
         &self,
         values: &[u64],

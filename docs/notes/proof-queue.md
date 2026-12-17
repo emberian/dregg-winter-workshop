@@ -46,24 +46,24 @@ children of the same profile also exercise the compiler's activation
 addresses, and an honest parent plus a reproved false child are the
 acceptance pair.
 
-[Static copy and XOR queries](matrix-accumulator.md) now fold across
+Static copy and XOR queries now fold across
 payment siblings. All twelve layer queries matched literal incidence
 and the registered response vectors. Every layer had a distinct ID.
 [HOL compaction](hol-kernel-sharing.md) and [retention trees](proof-retention/README.md)
 supply additional workloads for the next integration.
 
-[The registered cycle](fixed-cycle.md) consumes SFQ1 through a base key
+The registered cycle consumes SFQ1 through a base key
 and then reuses one Step key. Fresh receivers accepted 13 successors
 with 3,230 public words at every depth, including depth 13 that exceeded
 the earlier layered arena. A 334,184-byte canonical frame carries each
 complete proof. The 32-bit counter caps this implementation, and the
 current accepted cycle repeats verification of one statement.
 
-[The payment tree wrap](forest-wrap.md) proves the SFT2 arithmetic in one
+The payment tree wrap proves the SFT2 arithmetic in one
 new Slab receipt for two or three leaves. Its opening and public query
 interface still grow, so a tree parent is not yet a reusable Step child.
 The [single projection](projected-successor.md) remains the Lair
-admission route. [SCW1](fixed-cycle.md#changing-payment-state-under-the-same-step-key)
+admission route. SCW1
 now carries four new payments per successor, binds initial balances
 and original history to the SemVM graph tip, and checks the ordered
 continuation digest. Fresh receivers accepted 13 changing successors.
@@ -71,7 +71,7 @@ This closes the public payment example under the stated assumptions.
 Generalizing the book compiler to arbitrary application transitions,
 removing the 32-bit count cap and proving the Rust lowering remain work.
 
-The [authenticated opening](authenticated-opening.md) and the original
+The authenticated opening and the original
 [segmented journal](folded-successor.md) remain separate controls.
 
 [SFR2](folded-join.md) has taken the two-key SDW1 prefix and
@@ -101,7 +101,7 @@ result should be useful. Coordinate shared edits on the board first.
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
 | 1a | Stabilize the compact key. | Bind every occurrence of the child digest through authenticated ports, isolate dynamic header copies, and show reuse of a fixed matrix across successive layers. | Substitute a different table, point schedule, program digest or dynamic pin. |
-| 1b | Bound the public query frontier. | Lower the remaining public functions, including powers and the dynamic pin term. Compare [line restriction](incremental-fold-research.md) to [fixed-table MLE folding](matrix-accumulator.md) with every incoming and outgoing claim counted. | Omit an inherited claim, change order after the mixer, or recompute powers at an interpolated point. |
+| 1b | Bound the public query frontier. | Lower the remaining public functions, including powers and the dynamic pin term. Compare [line restriction](incremental-fold-research.md) to fixed-table MLE folding with every incoming and outgoing claim counted. | Omit an inherited claim, change order after the mixer, or recompute powers at an interpolated point. |
 | 1c | Close the output registration of [ProofTree](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix/forest.rs). | Consume the forest proof as an input, enforce joins across two generations and repeat with unchanged public width and verifier cost. Measure any alternating key. | Combine valid proofs with an unauthorized seam or replay an evidence-only edge as execution. |
 | 1d | Authenticate the [retention stream](proof-retention/README.md). | Replace the pinned capture with an authenticated no-skips cursor including the horizon and program scope. | Temporarily increase a window between matching endpoint snapshots and attempt to omit it. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |

@@ -40,18 +40,6 @@ mod standard_unified;
 #[path = "prefix/tuple_lookup.rs"]
 mod tuple_lookup;
 pub use standard::ProjectedVerifier;
-#[path = "prefix/forest.rs"]
-mod forest;
-#[path = "prefix/forest_co.rs"]
-mod forest_co;
-pub use forest_co::forest_input;
-#[path = "prefix/matrix.rs"]
-mod matrix;
-#[path = "prefix/sparse_fold.rs"]
-mod sparse_fold;
-pub use forest::FoldedLinks;
-pub use forest::{ProofTree, Segment, TreeNode};
-pub use standard::LayeredVerifier;
 
 #[path = "prefix/cycle_key.rs"]
 mod cycle_key;
@@ -582,18 +570,6 @@ impl<'a> Graph<'a> {
             build(self, &blank, &Evidence::dummy(), true).map_err(StepError::Verifier)?;
         Ok(FoldedVerifier { graph: self, key })
     }
-    /// Opt into the ThreeStage prefix plus a recursive opening proof.
-    /// This is a different verifier from the ordinary SFR2 reader.
-    pub fn register_compact_fold(&self) -> Result<CompactFold<'_, 'a>, StepError> {
-        if self.fold_profile != FoldProfile::ThreeStage {
-            return Err(StepError::BadStatement("SFC1 requires ThreeStage"));
-        }
-        Ok(CompactFold {
-            folded: self.register_folded()?,
-            opening: wrap::authenticated::AuthenticatedOpening::register()
-                .map_err(StepError::Verifier)?,
-        })
-    }
     pub fn verify_folded(&self, expected: State, packet: &[u8]) -> Result<(), StepError> {
         self.register_folded()?.verify(expected, packet)
     }
@@ -626,28 +602,6 @@ impl FoldedVerifier<'_, '_> {
                 .sum(),
         )
     }
-    /// Native differential fixture only. Include the verifier-derived
-    /// incoming state and claim so a successor can be tested independently.
-    /// This is never accepted as a receipt or an admission verdict.
-    pub fn opening_fixture(&self, expected: State, packet: &[u8]) -> Result<Vec<u8>, StepError> {
-        let mut r = Reader::new(packet);
-        r.tag(MAGIC).ok_or(StepError::Codec)?;
-        let outputs = read_outputs(&mut r, self.graph.nodes.len(), expected)?;
-        let (state, claim, op) = self
-            .key
-            .inspect(&self.values(&outputs)?, r.rest())
-            .map_err(StepError::Verifier)?;
-        let mut w = Writer::new();
-        w.tag(b"SFX1");
-        for word in state {
-            w.word(word);
-        }
-        w.exts(&claim.0);
-        w.ext(claim.1);
-        w.part(&op.to_bytes());
-        Ok(w.finish())
-    }
-
     /// Pin every graph output, including the seam between consecutive
     /// histories. The receipt cannot choose an existential intermediate.
     pub fn verify_outputs(&self, expected: &[State], packet: &[u8]) -> Result<(), StepError> {
@@ -669,57 +623,6 @@ impl FoldedVerifier<'_, '_> {
         let outputs = read_outputs(&mut r, self.graph.nodes.len(), expected)?;
         self.key
             .verify_values(&self.values(&outputs)?, r.rest())
-            .map_err(StepError::Verifier)
-    }
-}
-
-const COMPACT_FOLD: &[u8; 4] = b"SFC1";
-
-/// Full receipt with a native SFR2 prefix and a proved opening. The
-/// receiver checks the actual reductions. No externally supplied claim,
-/// challenge, transcript snapshot or producer decision is accepted.
-pub struct CompactFold<'g, 'a> {
-    folded: FoldedVerifier<'g, 'a>,
-    opening: wrap::authenticated::AuthenticatedOpening,
-}
-
-impl CompactFold<'_, '_> {
-    pub fn prove(
-        &self,
-        expected: State,
-        source: &[u8],
-        seed: [u8; 32],
-    ) -> Result<Vec<u8>, StepError> {
-        let mut r = Reader::new(source);
-        r.tag(MAGIC).ok_or(StepError::Codec)?;
-        let outputs = read_outputs(&mut r, self.folded.graph.nodes.len(), expected)?;
-        let packet = self
-            .folded
-            .key
-            .replace_opening(
-                &self.folded.values(&outputs)?,
-                r.rest(),
-                &self.opening,
-                seed,
-            )
-            .map_err(StepError::Prover)?;
-        let mut w = Writer::new();
-        w.tag(COMPACT_FOLD);
-        for row in &outputs[..outputs.len() - 1] {
-            for &v in row {
-                w.word(v);
-            }
-        }
-        w.part(&packet);
-        Ok(w.finish())
-    }
-    pub fn verify(&self, expected: State, packet: &[u8]) -> Result<(), StepError> {
-        let mut r = Reader::new(packet);
-        r.tag(COMPACT_FOLD).ok_or(StepError::Codec)?;
-        let outputs = read_outputs(&mut r, self.folded.graph.nodes.len(), expected)?;
-        self.folded
-            .key
-            .verify_replacement(&self.folded.values(&outputs)?, r.rest(), &self.opening)
             .map_err(StepError::Verifier)
     }
 }

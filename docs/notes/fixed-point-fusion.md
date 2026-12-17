@@ -1,6 +1,6 @@
 # Fixed-stride reductions in the recursive book
 
-The later [registered Sheetpan cycle](fixed-cycle.md) consumes a whole
+The later registered Sheetpan cycle consumes a whole
 projected child verifier with one reusable Step key and executes a
 four-payment continuation. It is a separate circuit path. The 13-region
 SemVM book measured here still has the child opening, Twist and transcript
