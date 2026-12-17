@@ -284,17 +284,74 @@ fn a_capability_turn_costs() {
     });
 }
 
-/// What registering the escrow class as a kit class gives: its program's
-/// capacity, or why it does not register.
+/// The escrow class (`Escrow.lean`, "One escrow from opening to expiry"):
+/// the payer opens a cell with a budget of 1000 and the payee settles 300
+/// under the payer's grant of units `[0, 500)`. Prints what registering,
+/// proving and verifying each turn cost.
 #[test]
-fn the_escrow_class_registration_is_reported() {
+fn an_escrow_turn_costs() {
+    use panzk_zkvm::bushel_host::GrantScope;
+    use std::time::Instant;
+    const PAYER: u64 = 7;
+    const PAYEE: u64 = 8;
+    const CELL: Target = Target::index(26, 1);
     let (wprog, ports) = emitted("escrow");
-    let t = std::time::Instant::now();
-    let class = Class::kit(&wprog, &ports);
-    let took = t.elapsed();
-    match class {
-        Ok(class) => println!("escrow [{}]: Class::kit {took:.2?}: {:?}", machine(), class.capacity()),
-        Err(e) => println!("escrow [{}]: Class::kit {took:.2?}: {e:?}", machine()),
+    let t = Instant::now();
+    let escrow = Class::kit(&wprog, &ports).unwrap();
+    let register = t.elapsed();
+    let c = escrow.capacity();
+    let ((vars, public, ..), _) = escrow.dimensions();
+    println!(
+        "escrow [{}]: Class::kit {register:.2?}; program {} words, {} rows, {} terms, {} state and {} published words, \
+         {} digest blocks, {} segment vars; Step key {vars} table vars, {public} public words",
+        machine(),
+        c.words,
+        c.rows,
+        c.terms,
+        c.state_words,
+        c.public_words,
+        c.digest_blocks,
+        c.segment_vars,
+    );
+    let mut cell = Cell::open(&escrow, CELL, [9; 32]).unwrap();
+    let signed = [7u8; 50];
+    // open: asset, budget, grace, expiry, payer, payee, then the words of
+    // `openedCalls` that name the domain and the cell's own object.
+    let open = vec![5, 1000, 10, 100, PAYER, PAYEE, 9, 1, 2, 3, 4, 5, 6, 7, 40, 41, 42, 43, 44, 45, 46, 47];
+    let payee = AuthCtx::of_grant(
+        AuthGrant {
+            root: PAYER,
+            holder: PAYEE,
+            scope: GrantScope::Any,
+            ops_mask: 1,
+            offset: 0,
+            cap: 500,
+            expiry_era: 50,
+            caveats: Vec::new(),
+        },
+        CELL,
+        3,
+    )
+    .unwrap();
+    let calls: [(AuthCtx, u32, u64, Vec<u64>); 2] = [(own(PAYER, CELL), 3, 0, open), (payee, 0, 1, vec![300])];
+    for (i, (ctx, tag, seq, ops)) in calls.into_iter().enumerate() {
+        let turn = cell.turn(&escrow, &ctx, tag, seq, 0, &ops, &signed).unwrap();
+        // The escrow's results are the asset and amount moved, the refusal
+        // code and the count (`Escrow.Result.results`).
+        assert_eq!(turn.public[CONTEXT + 22 + HEADER + 2], 0, "escrow call {i} is accepted");
+        let t = Instant::now();
+        cell.attest(&escrow, [i as u8 + 20; 32]).unwrap();
+        let prove = t.elapsed();
+        let (tip, receipt) = cell.proved();
+        let t = Instant::now();
+        escrow.verify(tip, receipt).unwrap();
+        println!(
+            "escrow [{}]: turn {} (tag {tag}): proved {prove:.2?}, verified {:.2?}, receipt {} bytes",
+            machine(),
+            tip.blocks,
+            t.elapsed(),
+            receipt.len(),
+        );
     }
 }
 
