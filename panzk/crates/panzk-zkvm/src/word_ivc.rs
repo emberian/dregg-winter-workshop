@@ -4,6 +4,7 @@
 
 pub mod arena;
 pub mod calls;
+pub mod cycle;
 pub mod sem;
 
 use crate::simd_jit::{CompiledWordWitness, SimdJitError};

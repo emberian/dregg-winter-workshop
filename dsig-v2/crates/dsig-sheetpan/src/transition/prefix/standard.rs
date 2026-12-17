@@ -200,32 +200,13 @@ fn compile_mode(
                 .ilog2() as usize,
         ),
     ]);
-    if !matches!(phase, cycle::Phase::Plain) {
+    if let Some(program) = phase.program() {
         if !compact {
             return Err("expected compact projected source".into());
         }
         segments.last_mut().unwrap().1 = 20;
         segments.extend(cycle::SEGMENTS);
-        if matches!(
-            phase,
-            cycle::Phase::Base(_, _, true)
-                | cycle::Phase::Step(cycle::Job {
-                    wide_old: Some(_),
-                    ..
-                })
-        ) {
-            segments
-                .iter_mut()
-                .find(|(name, _)| *name == "counter")
-                .unwrap()
-                .1 = super::cycle_key_wide::VARS;
-        }
-        if matches!(
-            phase,
-            cycle::Phase::Base(_, Some(_), _) | cycle::Phase::Step(cycle::Job { ops: Some(_), .. })
-        ) {
-            segments.push(("work", super::cycle_work::VARS));
-        }
+        segments.push(("work", program.vars()));
     }
     let layout = Layout::new(&segments).map_err(reason)?;
     let mut words = vec![0; layout.words()];
@@ -241,27 +222,15 @@ fn compile_mode(
 
     words[first..first + header].copy_from_slice(&public);
     if let cycle::Phase::Step(job) = phase {
-        if let Some(old) = job.wide_old {
-            super::cycle_key_wide::build(
-                &layout,
-                id("counter"),
-                &job.base,
-                &job.step,
-                old,
-                &mut words,
-                &mut spec,
-            )?;
-        } else {
-            cycle_key::build(
-                &layout,
-                id("counter"),
-                &job.base,
-                &job.step,
-                job.count,
-                &mut words,
-                &mut spec,
-            )?;
-        }
+        cycle_key::build(
+            &layout,
+            id("counter"),
+            &job.base,
+            &job.step,
+            job.old,
+            &mut words,
+            &mut spec,
+        )?;
         dynamic_header::record(
             &layout,
             h,
@@ -477,34 +446,37 @@ fn compile_mode(
     )?;
     match phase {
         cycle::Phase::Plain => {}
-        cycle::Phase::Base(step, initial, wide) => {
-            if let Some(initial) = initial {
-                super::payment::base(
-                    &assembly.key.layout,
-                    main,
-                    pins,
-                    initial,
-                    &mut assembly.words,
-                    &mut assembly.key.spec,
-                    &mut public,
-                )?;
-            }
-            cycle::base_bind(&mut assembly, &mut public, &step, wide)?;
+        cycle::Phase::Base(step, work) => {
+            super::work::base(
+                &assembly.key.layout,
+                main,
+                work.program,
+                work.start,
+                work.tip_pin,
+                pins,
+                &mut assembly.words,
+                &mut assembly.key.spec,
+                &mut public,
+            )?;
+            cycle::base_bind(&mut assembly, &mut public, &step)?;
         }
         cycle::Phase::Step(job) => {
-            if let Some(ops) = job.ops {
-                super::payment::step(
-                    &assembly.key.layout,
-                    main,
-                    pins,
-                    ops,
-                    &mut assembly.words,
-                    &mut assembly.key.spec,
-                    &mut public,
-                    job.wide_old.is_some(),
-                )?;
-            }
-            fold.unwrap().finish(&mut assembly, &mut public, job)?;
+            let at = pins
+                .len()
+                .checked_sub(cycle::EXTRA + job.program.statement_words())
+                .ok_or("work pins")?;
+            super::work::step(
+                &assembly.key.layout,
+                main,
+                job.program,
+                job.witness,
+                pins,
+                at,
+                &mut assembly.words,
+                &mut assembly.key.spec,
+                &mut public,
+            )?;
+            fold.unwrap().finish(&mut assembly, &mut public)?;
         }
     }
     Ok(Compiled {
@@ -725,4 +697,4 @@ pub use ladder::LayeredVerifier;
 
 #[path = "cycle.rs"]
 pub(super) mod cycle;
-pub use cycle::Cycle;
+pub use cycle::{Accepted, Count, Cycle};

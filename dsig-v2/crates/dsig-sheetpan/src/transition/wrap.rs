@@ -9,7 +9,7 @@ pub mod transcript;
 // Reserve 256 rows at the front of the shared tree for the opening transcript.
 const TREE_BASE: usize = 256;
 const PREFIX_TREE_BASE: usize = 2304;
-const COMPACT_TREE_BASE: usize = 3100;
+pub(super) const COMPACT_TREE_BASE: usize = 3100;
 fn depths(compact: bool) -> [usize; 3] {
     if compact { [6, 3, 3] } else { DEPTHS }
 }

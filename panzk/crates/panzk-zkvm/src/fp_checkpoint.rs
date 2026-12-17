@@ -8,7 +8,7 @@ use DagPcdError::StatementMismatch;
 pub use dsig_sheetpan::transition::join::prefix::FoldProfile;
 #[path = "fp_payment_cycle.rs"]
 mod payment_cycle;
-pub use payment_cycle::{PaymentRequest, PAYMENT_FRAME_BYTES};
+pub use payment_cycle::{payment_program, Balances, Ops, PaymentRequest, PAYMENT_FRAME_BYTES};
 
 type Root = [u64; 4];
 

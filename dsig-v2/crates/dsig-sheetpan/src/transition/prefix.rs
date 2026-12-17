@@ -55,14 +55,9 @@ pub use standard::LayeredVerifier;
 
 #[path = "prefix/cycle_key.rs"]
 mod cycle_key;
-#[path = "prefix/cycle_key_wide.rs"]
-mod cycle_key_wide;
-#[path = "prefix/cycle_work.rs"]
-pub mod cycle_work;
-#[path = "prefix/payment.rs"]
-mod payment;
-pub use payment::payment_digest;
-pub use payment::payment_digest_wide;
+#[path = "prefix/work.rs"]
+mod work;
+pub use work::{Capacity, Digest, Ports, Program, Start};
 #[path = "prefix/dynamic_header.rs"]
 mod dynamic_header;
 #[path = "prefix/line_gate.rs"]
@@ -73,7 +68,7 @@ mod line_poly;
 mod pin_gate;
 #[path = "prefix/uniform.rs"]
 mod uniform;
-pub use standard::Cycle;
+pub use standard::{Accepted, Count, Cycle};
 const MAIN: [&str; 2] = ["left", "right"];
 const EXTRA: [[&str; 6]; 2] = [
     ["l0", "l1", "l2", "l3", "l4", "l5"],
