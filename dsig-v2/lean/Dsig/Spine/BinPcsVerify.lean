@@ -1063,14 +1063,16 @@ theorem verify_accept_binPcsVerifyAt [Permutation] (db : Nat) (r : Row) (root : 
   simp only [List.nil_append] at hrun
   exact hrun.trans (congrArg some hsc'')
 
-/-- **`binPcs_opening_sound` about the verifier that runs.** At every plan-table row, with the
+/-- **`binPcs_opening_sound` about the verifier that runs.** At every row whose opening statement
+holds (`Row.OpeningSound`: every shipped row, `shippedRows_opening_sound`, and every Everyday80 row,
+`everyday*Rows_opening`), at every digest width `db`, with the
 verifier's own pieces in `binPcsVerifyAt` (those `verify_accept_binPcsVerifyAt` shows an accept of
 `verify` reaches) and the proof's messages as the prover strategy, the grinding check and the
 soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of the joint grinding
 words and coins, under `[CWYZ26]` for the query phase `baseFoldOf`, honest list members for the
 verifier's `finalEvalOf` and `wEvalOf`, every member false on some claim, and no Merkle
 collision. -/
-theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E)) (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars)
     (merkleCollision : Prop) (members : List BinPcsMember)
@@ -1090,7 +1092,7 @@ theorem verify_opening_sound [Permutation] (db : Nat) (r : Row) (hr : r ∈ ship
         (finalEvalOf r.finalVars) (wEvalOf claims) (baseFoldOf db r root pf)
         c.2.1.1 c.2.1.2 c.2.2.1 c.2.2.2
     Frac.ofDiv accPow.length AllCoinsPow.length ≤ Frac.twoNeg r.openingBits :=
-  Dsig.ConcreteSecurity.BinPcsPlan.shippedRows_opening_sound r hr N hN claims hK hclLen
+  hr N hN claims hK hclLen
     (laneEvalsOf pf) (ringPOf r claims pf) (finalOf pf) (finalEvalOf r.finalVars) (wEvalOf claims)
     (baseFoldOf db r root pf) merkleCollision members hhonest hbf hfalse hnocoll
 

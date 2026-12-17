@@ -1,5 +1,6 @@
 import Dsig.Spine.UniformZkByteCodec
 import Dsig.Spine.UniformZkVerifySound
+import Dsig.ConcreteSecurity.EverydayRows
 import Dsig.Tactics.StdAxioms
 
 /-!
@@ -10,12 +11,13 @@ Total, zero-Mathlib executable byte parser and end-to-end verifier matching
 byte-for-byte on real `SLP1` + `ZKU1` hiding `UniformPlan` `SlabCircuitProof` wire bytes:
 
 1. **Header, `planShapeValid` & `planDeployableValid` validation:**
-   enforces `"SLP1"` and `"ZKU1"` magic tags, `BinZkProfile` (`Everyday80` -> `Classical128`,
+   enforces `"SLP1"` and `"ZKU1"` magic tags, `BinZkProfile` (`Everyday80` -> `Everyday80`, tag 5,
+   32-byte digests, its plans the off-chain hiding rows `everydayHidingOffchainRows` tried in order;
    `Standard128` -> `Qrom128`, `Qrom148` -> wire `targetTag = 3` with elevated QROM-148 query
-   schedules modeled at `Target.qrom128` for `bv ∈ {19, 20}`), 48-byte stage-0 Merkle root,
-   `J = 16` uniform masking rows, `padNull = 2^padBits - queries ≥ 5` (`planShapeValid`), and
-   canonical `shippedRows` membership + `Row.meets = true` (`planDeployableValid`, rejecting weak
-   `queries = 3` toy rows).
+   schedules modeled at `Target.qrom128` for `bv ∈ {19, 20}`, both at 48 bytes), the stage-0 Merkle
+   root at the profile's width, `J = 16` uniform masking rows, `padNull = 2^padBits - queries ≥ 5`
+   (`planShapeValid`), and canonical table membership + `Row.meets = true` (`planDeployableValid`,
+   rejecting weak `queries = 3` toy rows).
 2. **Exact word-duplex Fiat–Shamir transcript replay (`Dsig.Emit.Duplex` over `Dsig.Emit.TurboShake`):**
    absorbs the `SLBC` 50-byte `TurboSHAKE256(..., 0x22)` statement digest, `UniformPlan` + `Layout`
    descriptor words, the commitment root at the profile's digest width, `WordAndCo` degree-3 outer + degree-2 inner sumcheck
@@ -42,7 +44,7 @@ open Dsig.BinField Dsig.Piop CommRingOps Dsig.Emit
 open Dsig.Spine (laneDot)
 open Dsig.Spine.BinPcsVerify Dsig.Spine.UniformZkByteCodec
 open Dsig.Spine.UniformZkVerifySound (UniformPlanSpec)
-open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows)
+open Dsig.ConcreteSecurity.BinPcsPlan (Row Target shippedRows everydayHidingOffchainRows)
 open Dsig.Compiler.SlabCircuit
 
 /-! ## 1. Security Profiles & `UniformPlan` (`J = 16`) Configuration -/
@@ -96,12 +98,13 @@ def planShapeValid (u : UniformPlanConfig) : Bool :=
 abbrev planValid (u : UniformPlanConfig) : Bool := u.planShapeValid
 
 /-- Deployable canonical `BinPcsPlan` soundness & hiding predicate: enforces hiding geometry
-(`u.planShapeValid`), canonical `shippedRows` membership, `u.row.meets = true` (`[CWYZ26]` proximity
-+ `2^-rbrBits` round-by-round soundness + `2^-128` ROM/QROM envelope), `uniformRows = 16`, and
-canonical `padBits = ceilLog2 (u.row.queries + 2)`. Rejects weak `queries = 3` toy rows. -/
+(`u.planShapeValid`), membership in a canonical table (`shippedRows`, or the Everyday80 hiding rows
+`everydayHidingOffchainRows`), `u.row.meets = true` (`[CWYZ26]` proximity + the target's
+round-by-round level + its envelopes), `uniformRows = 16`, and canonical
+`padBits = ceilLog2 (u.row.queries + 2)`. Rejects weak `queries = 3` toy rows. -/
 def planDeployableValid (u : UniformPlanConfig) : Bool :=
   u.planShapeValid &&
-  decide (u.row ∈ shippedRows) &&
+  decide (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingOffchainRows) &&
   u.row.meets &&
   decide (u.uniformRows = 16) &&
   decide (u.padBits = ceilLog2 (u.row.queries + 2))
@@ -126,7 +129,6 @@ end UniformPlanConfig
 
 /-- Certified sub-`2^20` micro-shape rows of `UniformPlan::for_slab_128`. -/
 def microRow18C : Row := ⟨18, .classical128, 6, [5], 7, 21, 140289, 1278, 48597, 59⟩
-def microRow19C : Row := ⟨19, .classical128, 4, [5], 8, 8, 274177, 419, 10153, 96⟩
 def microRow19Q : Row := ⟨19, .qrom128, 5, [5], 8, 8, 194177, 1990, 71671, 108⟩
 def microRow19Q148 : Row := ⟨19, .qrom128, 5, [5], 8, 8, 194177, 1990, 71671, 116⟩
 def qrom148Row20 : Row := ⟨20, .qrom128, 3, [5], 9, 16, 381697, 876, 19458, 190⟩
@@ -136,7 +138,8 @@ def mkPlanFromRow (r : Row) (tTag : Nat) : Option UniformPlanConfig :=
   let u : UniformPlanConfig := ⟨r, tTag, 16, padBits⟩
   if u.planShapeValid && r.shape.proximity.isSome && r.levelOk then some u else none
 
-/-- Exact Lean mirror of `UniformPlan::for_slab_128(bit_vars, uniform_target(profile))`. -/
+/-- Exact Lean mirror of `UniformPlan::for_slab_128(bit_vars, uniform_target(profile))` (none at
+`everyday80`, whose rows go by destination). -/
 def uniformPlanForSlab128 (bv : Nat) (p : BinZkProfile) : Option UniformPlanConfig :=
   let shippedOpt : Option UniformPlanConfig :=
     match p with
@@ -150,26 +153,33 @@ def uniformPlanForSlab128 (bv : Nat) (p : BinZkProfile) : Option UniformPlanConf
   | some u => some u
   | none =>
     match bv, p with
-    | 18, .everyday80 => mkPlanFromRow microRow18C 0
-    | 19, .everyday80 => mkPlanFromRow microRow19C 0
     | 19, .standard128 => mkPlanFromRow microRow19Q 1
     | 19, .qrom148 => mkPlanFromRow microRow19Q148 3
     | _, _ => none
 
-/-- Exact `resolve_uniform_plan` search step. -/
+/-- The plans `select_uniform_plan` tries at a size, in order: at `everyday80` each row of the
+size in `everydayHidingOffchainRows` (`hiding_plans(bv, Everyday80, HIDING_DESTINATION)`, the
+off-chain hiding rows), at the other profiles the plan of `uniformPlanForSlab128`. -/
+def uniformPlanCandidates (bv : Nat) (p : BinZkProfile) : List UniformPlanConfig :=
+  match p with
+  | .everyday80 =>
+    (everydayHidingOffchainRows.filter fun r => r.bitVars == bv).filterMap fun r => mkPlanFromRow r p.targetTag
+  | _ => (uniformPlanForSlab128 bv p).toList
+
+/-- A plan's place in the table (`place_with_reserved`) when its bank index needs at most `22` bits. -/
+def placePlan (segVars layoutBitVars copSlots bv : Nat) (u : UniformPlanConfig) : Option ReservedPlacement :=
+  (placeWithReserved segVars layoutBitVars bv u.dataRows u.rowBits u.padBits (5 * (copSlots + 2 * bv))).bind
+    fun rp => if popcountNat (bankIndexMask rp) ≤ 22 then some rp else none
+
+/-- Exact `select_uniform_plan` search step: the first plan of the size that places, else the next
+size. -/
 def resolveUniformPlanGo (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
     Nat → Nat → Option (UniformPlanConfig × ReservedPlacement)
   | _, 0 => none
   | bv, fuel + 1 =>
-    match uniformPlanForSlab128 bv p with
-    | some u =>
-      let totalSlots := copSlots + 2 * bv
-      let bankWords := 5 * totalSlots
-      match placeWithReserved segVars layoutBitVars bv u.dataRows u.rowBits u.padBits bankWords with
-      | some rp =>
-        if popcountNat (bankIndexMask rp) ≤ 22 then some (u, rp)
-        else resolveUniformPlanGo segVars layoutBitVars copSlots p (bv + 1) fuel
-      | none => resolveUniformPlanGo segVars layoutBitVars copSlots p (bv + 1) fuel
+    match (uniformPlanCandidates bv p).findSome? fun u =>
+        (placePlan segVars layoutBitVars copSlots bv u).map (u, ·) with
+    | some x => some x
     | none => resolveUniformPlanGo segVars layoutBitVars copSlots p (bv + 1) fuel
 
 /-- Exact `resolve_uniform_plan` search over `bv ∈ [max layoutBitVars 16 .. 40]`. -/
@@ -573,7 +583,7 @@ theorem UniformPlanConfig.planValid_iff (u : UniformPlanConfig) :
 theorem UniformPlanConfig.planDeployableValid_iff (u : UniformPlanConfig) :
     u.planDeployableValid = true ↔
       u.planShapeValid = true ∧
-      u.row ∈ shippedRows ∧
+      (u.row ∈ shippedRows ∨ u.row ∈ everydayHidingOffchainRows) ∧
       u.row.meets = true ∧
       u.uniformRows = 16 ∧
       u.padBits = ceilLog2 (u.row.queries + 2) := by
@@ -583,9 +593,9 @@ theorem UniformPlanConfig.planDeployableValid_iff (u : UniformPlanConfig) :
 theorem UniformPlanConfig.planDeployableValid_implies_specValid (u : UniformPlanConfig)
     (h : u.planDeployableValid = true) :
     u.toUniformPlanSpec.Valid ∧ u.row.meets = true ∧ u.row.OpeningSound := by
-  obtain ⟨hsh, hmem, hmeets, _, _⟩ := (UniformPlanConfig.planDeployableValid_iff u).mp h
+  obtain ⟨hsh, _, hmeets, _, _⟩ := (UniformPlanConfig.planDeployableValid_iff u).mp h
   have hiff := (UniformPlanConfig.planShapeValid_iff u).mp hsh
-  refine ⟨⟨hmem, hiff.2.1, hiff.2.2.1, hiff.2.2.2.1, hiff.2.2.2.2.2.1⟩,
+  refine ⟨⟨Row.openingSound_of_meets hmeets, hiff.2.1, hiff.2.2.1, hiff.2.2.2.1, hiff.2.2.2.2.2.1⟩,
     hmeets, Row.openingSound_of_meets hmeets⟩
 
 theorem mkPlanFromRow_valid (r : Row) (tTag : Nat) (u : UniformPlanConfig)
@@ -633,6 +643,33 @@ theorem uniformPlanForSlab128_valid (bv : Nat) (p : BinZkProfile) (u : UniformPl
       · cases hOpt
   · split at h <;> first | exact wrap _ _ h | cases h
 
+theorem uniformPlanCandidates_valid (bv : Nat) (p : BinZkProfile) (u : UniformPlanConfig)
+    (h : u ∈ uniformPlanCandidates bv p) :
+    u.planShapeValid = true ∧ u.uniformRows = 16 ∧
+      u.row.shape.proximity.isSome = true ∧ u.row.levelOk = true := by
+  cases p with
+  | everyday80 =>
+    obtain ⟨r, _, hr⟩ := List.mem_filterMap.mp h
+    have hEqRow : u.row = r := by
+      unfold mkPlanFromRow at hr; dsimp only at hr; split at hr
+      · injection hr with he; subst he; rfl
+      · cases hr
+    obtain ⟨h1, h2, h3, h4⟩ := mkPlanFromRow_valid r _ u hr
+    rw [hEqRow]; exact ⟨h1, h2, h3, h4⟩
+  | standard128 => exact uniformPlanForSlab128_valid bv _ u (Option.mem_toList.mp h)
+  | qrom148 => exact uniformPlanForSlab128_valid bv _ u (Option.mem_toList.mp h)
+
+theorem placePlan_popcount {segVars layoutBitVars copSlots bv : Nat} {u : UniformPlanConfig}
+    {rp : ReservedPlacement} (h : placePlan segVars layoutBitVars copSlots bv u = some rp) :
+    popcountNat (bankIndexMask rp) ≤ 22 := by
+  obtain ⟨rp', _, hif⟩ := Option.bind_eq_some_iff.mp h
+  by_cases hc : popcountNat (bankIndexMask rp') ≤ 22
+  · rw [ite_cond_eq_true _ _ (eq_true hc), Option.some_inj] at hif
+    subst hif
+    exact hc
+  · rw [ite_cond_eq_false _ _ (eq_false hc)] at hif
+    cases hif
+
 theorem resolveUniformPlanGo_valid (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile) :
     ∀ (fuel bv : Nat) (u : UniformPlanConfig) (rp : ReservedPlacement),
       resolveUniformPlanGo segVars layoutBitVars copSlots p bv fuel = some (u, rp) →
@@ -643,18 +680,14 @@ theorem resolveUniformPlanGo_valid (segVars layoutBitVars copSlots : Nat) (p : B
   | fuel + 1, bv, u, rp, h => by
     unfold resolveUniformPlanGo at h
     split at h
-    · rename_i u' hu'
-      dsimp only at h
-      split at h
-      · rename_i rp' hrp'
-        split at h
-        · rename_i hpc
-          injection h with hEq
-          obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq
-          obtain ⟨hv, hj, hprox, hlvl⟩ := uniformPlanForSlab128_valid bv p _ hu'
-          exact ⟨hv, hj, hprox, hlvl, hpc⟩
-        · exact resolveUniformPlanGo_valid segVars layoutBitVars copSlots p fuel (bv + 1) u rp h
-      · exact resolveUniformPlanGo_valid segVars layoutBitVars copSlots p fuel (bv + 1) u rp h
+    · rename_i x hx
+      injection h with hEq
+      subst hEq
+      obtain ⟨u', hu', hmap⟩ := List.exists_of_findSome?_eq_some hx
+      obtain ⟨rp', hrp', hpair⟩ := Option.map_eq_some_iff.mp hmap
+      obtain ⟨rfl, rfl⟩ := Prod.mk.inj hpair
+      obtain ⟨hv, hj, hprox, hlvl⟩ := uniformPlanCandidates_valid bv p _ hu'
+      exact ⟨hv, hj, hprox, hlvl, placePlan_popcount hrp'⟩
     · exact resolveUniformPlanGo_valid segVars layoutBitVars copSlots p fuel (bv + 1) u rp h
 
 theorem resolveUniformPlan_valid (segVars layoutBitVars copSlots : Nat) (p : BinZkProfile)
@@ -1063,7 +1096,7 @@ theorem tooth_weak_toy_queries3_rejected_by_deployable :
 
 #assert_std_axioms UniformPlanConfig.planShapeValid_iff UniformPlanConfig.planValid_iff
   UniformPlanConfig.planDeployableValid_iff UniformPlanConfig.planDeployableValid_implies_specValid
-  mkPlanFromRow_valid uniformPlanForSlab128_valid resolveUniformPlan_valid verifyBoundWithWords_none_eq_verifyBound
+  mkPlanFromRow_valid uniformPlanForSlab128_valid uniformPlanCandidates_valid placePlan_popcount resolveUniformPlan_valid verifyBoundWithWords_none_eq_verifyBound
   verifyBoundWithWords_none_eq_binPcsVerify verifyBoundWithWords_accept_iff
   decodeZku1Opening_root_len decodeSlabProofWire_root_len verifyUniformSlabZkBytes_accept_iff
   verifyUniformSlabZkWith_pubIoLen verifyUniformSlabZkBytes_sound_exists_sat

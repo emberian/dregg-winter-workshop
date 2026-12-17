@@ -129,13 +129,15 @@ def ofId? : Nat → Option BinZkProfile
   | 2 => some .qrom148
   | _ => none
 
+/-- The transcript tag of the opening's target (`uniform_target(profile).transcript_tag()`). -/
 def targetTag : BinZkProfile → Nat
-  | .everyday80 => 0
+  | .everyday80 => 5
   | .standard128 => 1
   | .qrom148 => 3
 
+/-- The target of the plan rows (`uniform_target`; `qrom148` takes the `qrom128` rows' shape). -/
 def planTarget : BinZkProfile → Target
-  | .everyday80 => .classical128
+  | .everyday80 => .everyday80
   | .standard128 => .qrom128
   | .qrom148 => .qrom128
 

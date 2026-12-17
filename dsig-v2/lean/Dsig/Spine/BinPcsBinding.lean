@@ -198,15 +198,16 @@ reaches, `verify_accept_binPcsVerifyAt`) and the proof's messages as the prover 
 grinding check and the soundness model accept on at most `2^-184` (classical) or `2^-256` (QROM) of
 the joint grinding words and coins, or `MerkleCollision r root pf`.
 
-Who discharges each hypothesis: `hr`, `hK`, `hclLen` are the plan table and the claims' shape, which
-`verify` checks (`claimsBad`, `rowOf`); `hfalse` is the statement being false of every list member,
+Who discharges each hypothesis: `hr` is the row's opening statement (`shippedRows_opening_sound`,
+the Everyday80 tables' `_opening`); `hK`, `hclLen` are the claims' shape, which `verify` checks
+(`claimsBad`); `hfalse` is the statement being false of every list member,
 the case soundness is about; `hhonest` holds for every word's member
 (`OpeningHonest.honestMember_honest`, the deployed fold `OpeningHonest.honestMembers_deployed`);
 `hbf` is `[CWYZ26]` for the running
 query phase, open (what its proof takes: `BinPcsVerifySound`'s module doc; it is satisfiable on the
 honest branch, `BinPcsVerifySound.CWYZ26_honest_branch`). Fiat–Shamir is not a hypothesis here: the
 bound is over the interactive verifier's coins. -/
-theorem verify_opening_sound_or_collision (db : Nat) (r : Row) (hr : r ∈ shippedRows) (root : Bytes) (pf : Proof)
+theorem verify_opening_sound_or_collision (db : Nat) (r : Row) (hr : r.OpeningSound) (root : Bytes) (pf : Proof)
     (N : Nat) (hN : 0 < N) (claims : List (Claim E))
     (hK : claims.length ≤ Dsig.ConcreteSecurity.BinPcsPlan.Row.maxClaims)
     (hclLen : ∀ cl ∈ claims, cl.1.length = 6 + r.shape.wordVars) (members : List BinPcsMember)
