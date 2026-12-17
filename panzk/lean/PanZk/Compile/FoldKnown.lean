@@ -56,7 +56,8 @@ theorem Known.get_set (K : Known) (x y : Nat) (o : Option Nat) :
   unfold Known.get
   rw [Array.getElem?_setIfInBounds]
   by_cases h : x = y
-  · by_cases hx : x < K.size <;> simp [h, hx]
+  · subst h
+    by_cases hx : x < K.size <;> simp [hx]
   · simp [h]
 
 theorem Known.get_replicate (n x : Nat) : Known.get (Array.replicate n (none : Option Nat)) x = none := by

@@ -1,6 +1,7 @@
 import PanZk.Bushel.Modality
 import PanZk.HolMeta.CompilerBridge
 import PanZk.Zkvm.WordCompile
+import PanZk.Compile.FoldKnown
 
 /-! # `PanZk.Bushel.Translate` — a bushel operation as panLang, a word circuit, and `WPRG` bytes
 
@@ -123,9 +124,11 @@ structure OpArtifact where
   circuit : WordCircuit
   wprog : ByteArray
 
-/-- The word circuit of a procedure body over the source's layout. -/
+/-- The word circuit of a procedure body over the source's layout: the circuit of its entry
+region with every branch on a known condition resolved (`entryWordRegion`), so a load or store
+at a constant address is a copy between the cell's port and a slot. -/
 def opCircuit {B : BushelSpec} (src : OpSource B) (body : Stmt) : WordCircuit :=
-  compileWordRegion (entryRegion src.L body)
+  compileWordRegion (entryWordRegion src.L body)
 
 /-- Compile an operation: translate the panLang entry function, read it as a procedure body,
 lower it to a word circuit, and serialise the circuit as `WPRG` v1 bytes. -/
@@ -169,6 +172,9 @@ theorem OpCert.boundsWord (cert : OpCert src body) : body.BoundsWord :=
 theorem OpCert.isWord (cert : OpCert src body) : (entryRegion src.L body).IsWord :=
   entryRegion_isWord_scope src.L _ body cert.wf cert.boundsWord
 
+theorem OpCert.wordIsWord (cert : OpCert src body) : (entryWordRegion src.L body).IsWord :=
+  entryWordRegion_isWord_scope src.L _ body cert.wf cert.boundsWord
+
 theorem OpCert.shapedIn (cert : OpCert src body) (c : AuthCtx) (p : B.Params) (s : B.State) (o : B.Op)
     (tmp : List Word) (clock : Word) (htmp : tmp.length = src.ntmp) :
     (src.inSt c p s o tmp clock).m.Shaped src.L :=
@@ -209,12 +215,12 @@ theorem bushel_wprg_sound (cert : OpCert src body) (c : AuthCtx) (p : B.Params) 
     ∀ j : Fin (nPortsP src.L),
       (w ((opCircuit src body).outputOffset + j.val)).toNat =
         encodeP src.L (src.outSt c p s o tmp clock) j := by
-  obtain ⟨_, hOut⟩ := word_region_eval (entryRegion src.L body) cert.isWord w hsat
+  obtain ⟨_, hOut⟩ := word_region_eval (entryWordRegion src.L body) cert.wordIsWord w hsat
   intro j
   have hfun : (fun i : Fin (nPortsP src.L) => (w i.val).toNat) =
       encodeP src.L (src.inSt c p s o tmp clock) := funext hin
   have h := hOut j
-  rw [hfun, cert.region_eval c p s o tmp clock htmp hfuel] at h
+  rw [hfun, entryWordRegion_eval_eq, cert.region_eval c p s o tmp clock htmp hfuel] at h
   exact h
 
 theorem encodeP_rv (L : Layout) (s : St) (h : nPorts L + 1 < nPortsP L) :
@@ -315,11 +321,11 @@ theorem bushel_wprg_complete (cert : OpCert src body) (c : AuthCtx) (p : B.Param
         encodeP src.L (src.inSt c p s o tmp clock) i := fun i => by
     rw [BitVec.toNat_ofNat]
     exact Nat.mod_eq_of_lt (encodeP_lt src.L _ i)
-  obtain ⟨w, hin, hsat, hout⟩ := word_region_complete (entryRegion src.L body) cert.isWord
+  obtain ⟨w, hin, hsat, hout⟩ := word_region_complete (entryWordRegion src.L body) cert.wordIsWord
     (fun i => BitVec.ofNat 64 (encodeP src.L (src.inSt c p s o tmp clock) i))
   refine ⟨w, fun i => by rw [hin i, hnat], hsat, fun j => ?_⟩
   have h := hout j
-  rw [funext hnat, cert.region_eval c p s o tmp clock htmp hfuel] at h
+  rw [funext hnat, entryWordRegion_eval_eq, cert.region_eval c p s o tmp clock htmp hfuel] at h
   exact h
 
 /-- **Soundness for the emitted bytes.** Any circuit decoded from the emitted `WPRG` bytes is

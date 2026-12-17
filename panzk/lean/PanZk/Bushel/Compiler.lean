@@ -1948,9 +1948,12 @@ structure BushelArtifact where
   circuit : WordCircuit
   wprog : ByteArray
 
-/-- The word circuit of an operation. -/
+/-- The word circuit of an operation: the circuit of `entryWordRegion`, the entry region with
+every branch on a known condition resolved. The body loads each cell and stores each written
+cell at a constant address, so a load is a copy from the cell's port into its field slot and a
+store a copy back, where `entryRegion` tests the address against every cell. -/
 def progCircuit (sg : ProgSig) (p : BushelProg) : WordCircuit :=
-  compileWordRegion (entryRegion (progLayout sg p) (progBody sg p))
+  compileWordRegion (entryWordRegion (progLayout sg p) (progBody sg p))
 
 /-- **The compiler.** For a program that passes `ok`: its panLang source, its procedure body, its
 word circuit and the `WPRG` v1 bytes of the circuit. -/
@@ -1984,6 +1987,10 @@ theorem progBody_boundsWord (sg : ProgSig) (p : BushelProg) (h : p.ok sg = true)
 theorem progRegion_isWord (sg : ProgSig) (p : BushelProg) (h : p.ok sg = true) :
     (entryRegion (progLayout sg p) (progBody sg p)).IsWord :=
   entryRegion_isWord_scope _ _ _ (progBody_wf sg p h) (progBody_boundsWord sg p h)
+
+theorem progWordRegion_isWord (sg : ProgSig) (p : BushelProg) (h : p.ok sg = true) :
+    (entryWordRegion (progLayout sg p) (progBody sg p)).IsWord :=
+  entryWordRegion_isWord_scope _ _ _ (progBody_wf sg p h) (progBody_boundsWord sg p h)
 
 theorem progIn_shaped (sg : ProgSig) (p : BushelProg) (args cells tmp : List Word) (clock : Word)
     (hargs : args.length = sg.nargs) (hcells : cells.length = sg.ncells)
@@ -2052,12 +2059,13 @@ theorem compileBushelProg_wprg_sound (sg : ProgSig) (p : BushelProg) (h : p.ok s
     ∀ j : Fin (nPortsP (progLayout sg p)),
       (w ((progCircuit sg p).outputOffset + j.val)).toNat =
         encodeP (progLayout sg p) (progOut sg p args cells tmp clock) j := by
-  obtain ⟨_, hOut⟩ := word_region_eval _ (progRegion_isWord sg p h) w hsat
+  obtain ⟨_, hOut⟩ := word_region_eval _ (progWordRegion_isWord sg p h) w hsat
   intro j
   have hfun : (fun i : Fin (nPortsP (progLayout sg p)) => (w i.val).toNat) =
       encodeP (progLayout sg p) (progIn args cells tmp clock) := funext hin
   have hj := hOut j
-  rw [hfun, progRegion_eval sg p h args cells tmp clock hargs hcells htmp hcl] at hj
+  rw [hfun, entryWordRegion_eval_eq,
+    progRegion_eval sg p h args cells tmp clock hargs hcells htmp hcl] at hj
   exact hj
 
 /-- The returned word and the cell ports of a satisfying trace: the accept word and the cells of
@@ -2166,13 +2174,13 @@ compiler. -/
 theorem compileBushelProg_fitsU32 (sg : ProgSig) (p : BushelProg) (h : p.ok sg = true)
     (hc : CountsFit (progCircuit sg p)) : (progCircuit sg p).FitsU32 :=
   hc fun hn lin hl t ht =>
-    Nat.lt_trans (compileWordRegion_bounded _ (progRegion_isWord sg p h) lin hl t ht) hn
+    Nat.lt_trans (compileWordRegion_bounded _ (progWordRegion_isWord sg p h) lin hl t ht) hn
 
 /-- The same for the circuit of any certified operation, hand-written or compiled. -/
 theorem OpCert.fitsU32 {B : BushelSpec} {src : OpSource B} {body : Stmt} (cert : OpCert src body)
     (hc : CountsFit (opCircuit src body)) : (opCircuit src body).FitsU32 :=
   hc fun hn lin hl t ht =>
-    Nat.lt_trans (compileWordRegion_bounded _ cert.isWord lin hl t ht) hn
+    Nat.lt_trans (compileWordRegion_bounded _ cert.wordIsWord lin hl t ht) hn
 
 /-- **Soundness for the emitted bytes.** Any circuit decoded from the emitted `WPRG` bytes is the
 compiled circuit, so its satisfying traces compute `BushelProg.run`. -/
