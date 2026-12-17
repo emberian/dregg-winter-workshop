@@ -571,6 +571,57 @@ impl AdjacentLinkCo {
         self
     }
 
+    /// The shape a transparent verifier of this link reads, as the natural numbers
+    /// `PanZk.Zkvm.TransparentFlow.parse` takes; `None` for a link whose `bind` absorbs its
+    /// description (not [`Self::bound`]). A segment is `vars sel`, with `sel = offset >> vars`
+    /// the bits [`Layout::lift`] appends:
+    ///
+    /// ```text
+    /// bit_vars hosts
+    ///   per host: seg lane_vars stride_vars target(0 shift, 1 row) offset chain
+    ///             source(0 host, 1 segment, 2 public) [segment: seg lane_vars stride_vars]
+    ///             [public: lane_vars rows] cols record_word.. ports (en_word val_word..)..
+    ///             [public: the rows' words, row-major]
+    /// ```
+    pub fn transparent_shape(&self, layout: &Layout) -> Option<Vec<u64>> {
+        if self.described {
+            return None;
+        }
+        let seg = |id: SegId| {
+            let s = &layout.segments()[id.0];
+            [s.vars as u64, (s.offset >> s.vars) as u64]
+        };
+        let mut out = vec![layout.bit_vars() as u64, self.hosts.len() as u64];
+        for h in &self.hosts {
+            let (kind, at) = match h.target {
+                StaticTarget::Shift(s) => (0u64, s as u64),
+                StaticTarget::Row(r) => (1u64, r as u64),
+            };
+            out.extend(seg(h.seg));
+            out.extend([h.lane_vars as u64, h.stride_vars as u64, kind, at, u64::from(h.chain)]);
+            match &h.source {
+                RecordSource::Host => out.push(0),
+                RecordSource::Segment(s) => {
+                    out.push(1);
+                    out.extend(seg(s.seg));
+                    out.extend([s.lane_vars as u64, s.stride_vars as u64]);
+                }
+                RecordSource::Public(t) => out.extend([2, t.lane_vars as u64, t.rows.len() as u64]),
+            }
+            out.push(h.record.len() as u64);
+            out.extend(h.record.iter().map(|&w| w as u64));
+            out.push(h.ports.len() as u64);
+            for p in &h.ports {
+                out.push(p.en_word as u64);
+                out.extend(p.val_words.iter().map(|&w| w as u64));
+            }
+            if let RecordSource::Public(t) = &h.source {
+                out.extend(t.rows.iter().flatten());
+            }
+        }
+        Some(out)
+    }
+
     fn bind(&self, layout: &Layout, t: &mut PublicHeader<'_>) -> Result<Coins, AdjacentLinkError> {
         self.check(layout)?;
         let mut desc: Vec<u64> = if self.described { vec![self.hosts.len() as u64] } else { Vec::new() };
