@@ -42,7 +42,7 @@
 \vspace{10pt}
 {\large Ember Arlynx\par}
 \vspace{4pt}
-{\small Technical report 0.1.0 \quad $\cdot$ \quad 16 December 2026}
+{\small Technical report 0.1.1 \quad $\cdot$ \quad 17 December 2026}
 \end{center}
 \vspace{4pt}
 \end{@twocolumnfalse}]
@@ -51,7 +51,7 @@
 \noindent
 We report an experimental investigation of confidential inputs, public verification of private weights, and exact decisions under approximate computation. The investigation spans algebraic constructions, executable proof systems, numerical counterexamples and end-to-end runs on a ternary language model. We organize the results by the statement a verifier can establish and the information it must receive.
 
-On Ternary Bonsai 2.5 27B, one substituted layer history changed 1,489,911 of 1,489,920 subsequent logit words while preserving every token. A separate client verified 1,280 encrypted projection calls on the public model with 339.5 MB of arithmetic payload after prefill. On a modified model, a private equilibrium reranker produced about 213 kB of evidence for 64 decisions, with public trunk replay still required. On a three-row private readout, two arguments for the same decisions traded a reduction from 10,304 to 2,080 bytes for an increase in verification time. We document failed constructions, their counterexamples and what remains useful under narrower assumptions. No experiment provides simultaneous input confidentiality and public verification of a fully hidden 27B checkpoint.
+On Ternary Bonsai 2.5 27B, one substituted layer history changed 1,489,911 of 1,489,920 subsequent logit words while preserving every token. In a separate run, an experimental buyer verified 1,280 encrypted projection calls on the public model while holding 339.5 MB of verification arithmetic after prefill. On a modified model, a private equilibrium reranker produced about 213 kB of evidence for 64 decisions, with public trunk replay still required. On a three-row private readout, a folded argument reduced the proof for the same decisions from 10,304 to 2,080 bytes. Its Python verifier took longer than the first argument's verifier, which used a Rust helper. We document failed constructions, their counterexamples and what remains useful under narrower assumptions. No experiment provides simultaneous input confidentiality and public verification of a fully hidden 27B checkpoint.
 \end{abstract}
 \section{Questions and experimental scope}
 Can a client delegate a large matrix product before the nonlinear inputs to later layers are known? Can an untrusted provider demonstrate that it used one model throughout an answer without publishing the model? Can an approximate execution establish an exact decision? These questions led to different constructions, sometimes on the same computation.
@@ -133,7 +133,7 @@ The buyer independently derives the tags from the private adjoint and public upl
 
 \fig{memory}{Primary buyer arithmetic payload for the 256 matrices. The full-epoch comparator is an array count. The three smaller values count live entries in the new implementation, excluding the diagnostic key and allocator overhead.}{memory}
 \subsection{The nine-position experiment}
-Five prompt positions followed by four additional positions produced five decisions. We used two independently sampled sessions under the experimental Everyday80 profile, partitioning the matrices between the keys. Alternate-key checks used disjoint slots. The client reserved each slot before sending a query and retired the corresponding verifier on an invalid reply. Simulation of this public workload tests arithmetic and data movement. It provides no empirical proof of semantic security.
+Five prompt positions followed by four additional positions produced five decisions. The buyer was an experiment driver (\texttt{scripts/epoch27/window.rs}) around the window client in the \texttt{dark-pouw} crate. It is not the buyer of the paid inference service. We used two independently sampled sessions under the experimental Everyday80 profile, partitioning the matrices between the keys. Alternate-key checks used disjoint slots. The client reserved each slot before sending a query and retired the corresponding verifier on an invalid reply. Simulation of this public workload tests arithmetic and data movement. It provides no empirical proof of semantic security.
 
 All 1,280 ordinary calls and 35,094,528 rescaled outputs matched independent local computation. Repeating the last row under the other key agreed at every matrix. A reused slot failed. A wrong-key correction at the final projection retired the group.
 
@@ -279,7 +279,7 @@ Folded vector & 2,080 & 5.540 & 1.604\\\bottomrule
 \end{tabular*}
 \end{table}
 
-The same labels were accepted in both experiments (Table~\ref{tab:proof}). An additional registration experiment checked signed trits and scale bounds with 3,488 proof bytes before any inference. The folded decision proof cut communication by a factor of 4.95 while increasing verification time. Its verifier still handles two generator families linear in the padded bit count. At 248,320 rows and 64 positions this design alone would require 1,073,741,824 generator terms. The algebraic controls do not constitute a joint adaptive zero-knowledge or Fiat--Shamir security proof.
+The same labels were accepted in both experiments (Table~\ref{tab:proof}). An additional registration experiment checked signed trits and scale bounds with 3,488 proof bytes before any inference. The folded decision proof cut communication by a factor of 4.95. Its verification took longer in this comparison, but the two verifiers differ in implementation as well as in argument. The difference in time is not a property of the folded argument alone. Its verifier still handles two generator families linear in the padded bit count. At 248,320 rows and 64 positions this design alone would require 1,073,741,824 generator terms. The algebraic controls do not constitute a joint adaptive zero-knowledge or Fiat--Shamir security proof.
 
 \section{Variational certificates}\label{sec:variational}
 We explored whether one can prove a decision without identifying every intermediate value of the reference execution. An exact solution to a relaxed problem is useful only if all admissible optima agree on the required observation.
@@ -341,7 +341,7 @@ We tested the equilibrium construction in a complete workflow. This changes the 
 The signs are untrained and reproducible from public test seeds. They exercise witness handling. These fixtures establish neither language quality nor secrecy of the test vectors.
 
 \paragraph{Private circuit.}
-A salted SHA-256 release digest binds the same sign wires used in all applications. For a proposed unsigned 15-bit vector $y$, the circuit checks $r=2y-G(y)$ in $[-2,1]$ by sign extension and derives $R=\norm{r}_\infty$ from the two-bit codes. Since $G$ is nonexpansive,
+A salted SHA-256 release digest binds the same sign wires used in all applications. The signs are witness wires of a slab proof in its hiding mode (Standard128). Their secrecy rests on the zero-knowledge property of that mode, which this report does not establish. For a proposed unsigned 15-bit vector $y$, the circuit checks $r=2y-G(y)$ in $[-2,1]$ by sign extension and derives $R=\norm{r}_\infty$ from the two-bit codes. Since $G$ is nonexpansive,
 \[
  2\norm{y-v}_\infty\le R+\norm{y-v}_\infty.
 \]
@@ -388,6 +388,9 @@ The experiments distinguish a private linear check, a public proof of a register
 Our strongest end-to-end measurements apply to narrow interfaces. The encrypted public trunk still pays for preparation, network dependencies and local nonlinear computation. The private decision experiment still requires public replay. A short argument for three secret rows does not give a practical verifier for the full vocabulary. The proposed proof compositions require additional knowledge, privacy and challenge-order arguments.
 
 Three questions remain especially useful for future experiments. How much linear preprocessing can be shared without disclosing the private model or reusing a one-time mask? When can a cheap certificate establish a decision even on a long continuation? Which intermediate quantities must be retained, reconstructed or hidden to answer a challenge that arrives after generation? The technical appendices detail our attempts, including controls that rule out simple answers.
+
+\paragraph{Changes in version 0.1.1.}
+Version 0.1.0 appeared on 16 December 2026. We then compared each statement in it that rests on an artifact with the record, code or Lean file behind it. The reported numbers stand. Five passages said more than their records support or omitted a condition, and this version corrects them. The abstract and Section~\ref{sec:encrypted} now say that the buyer in the encrypted run was an experiment driver, not the buyer of the paid service. The abstract, Section~\ref{sec:commit} and register entry E121 now say that the two readout verifiers differ in implementation, a Rust helper against Python calling libsodium. The longer verification of the folded proof is therefore not a property of the argument alone. Section~\ref{sec:adapter} now states that secrecy of the reranker signs rests on the zero-knowledge property of the slab proof's hiding mode, which this report does not establish. Appendix~\ref{app:frequency} now says that the adjacent three-symbol edits were applied to one tile per width, not to all 1,224 tiles. The source archive now includes \texttt{TrajectoryProbe.lean}, which Appendix~\ref{app:record} cites.
 
 \paragraph{Acknowledgments and disclosure.}
 Ember Arlynx directed the work. OpenAI Codex and collaborating AI agents assisted with derivations, code, experiments, analysis and writing. Suggestions from other language models also informed the hypotheses tested. This is a working paper without external peer review or a production security audit.

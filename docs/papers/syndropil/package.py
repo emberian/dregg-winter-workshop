@@ -6,8 +6,8 @@ from inventory import build
 
 here=Path(__file__).resolve().parent
 root=here.parents[2]
-out=root/'output/pdf/syndropil-v0.1.0'
-name='syndropil-v0.1.0'
+out=root/'output/pdf/syndropil-v0.1.1'
+name='syndropil-v0.1.1'
 contents={}
 
 def put(dst,data):
@@ -37,7 +37,7 @@ def graph():
             visit(dep)
         add(prefix+rel,'lean/'+rel)
         ordered.append(module)
-    for m in 'BonsaiContinuation BonsaiEvidence BonsaiBand TrajectoryMargin ProbeLifetime RepeatedView LosslessTrace EquilibriumWinner ChunkInverse RadioLock BonsaiSyndrome'.split():
+    for m in 'BonsaiContinuation BonsaiEvidence BonsaiBand TrajectoryMargin ProbeLifetime RepeatedView LosslessTrace EquilibriumWinner ChunkInverse RadioLock BonsaiSyndrome TrajectoryProbe'.split():
         visit('Hfhss.'+m)
     visit('ProximalBudget')
     add('hfhss/lean/lean-toolchain','lean/lean-toolchain')
@@ -77,7 +77,7 @@ def main():
     put('SHA256SUMS',''.join(f'{sha(v)}  {k}\n' for k,v in sorted(contents.items())).encode())
     with ZipFile(out/(name+'-source.zip'),'w') as archive:
         for k,v in sorted(contents.items()):
-            info=ZipInfo(name+'/'+k,(2026,12,16,12,0,0))
+            info=ZipInfo(name+'/'+k,(2026,12,17,12,0,0))
             info.external_attr=0o100644<<16
             archive.writestr(info,v,compress_type=ZIP_DEFLATED)
     print(len(contents),'files;',len(paths),'distinct source paths')

@@ -1,6 +1,6 @@
 # What Can a Token Prove? Experiments in Confidential and Verifiable Neural Inference
 
-Ember Arlynx, 16 December 2026. Working paper 0.1.0.
+Ember Arlynx, 17 December 2026. Working paper 0.1.1, revising 0.1.0 of 16 December 2026. The paper lists the changes before its acknowledgments.
 
 This archive contains the editable LaTeX paper, its four vector figures, a register of 162 results and controls, a selection of research implementations, Lean modules and public measurement records. The paper describes several different experiments and statements. The client checking encrypted public-model projections and the public verifier checking a private reranker have different information. The three-row proof and the 27B replay are separate experiments.
 
