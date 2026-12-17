@@ -56,8 +56,6 @@ mod joinsplit_pair;
 mod joinsplit_wire;
 #[path = "devnet/crank.rs"]
 mod crank;
-#[path = "devnet/upgrade.rs"]
-mod upgrade;
 #[path = "devnet/swap.rs"]
 mod swap;
 use helius::helius_endpoint;
@@ -107,11 +105,12 @@ use dreggference_wire::pool5::{
 };
 use dreggference_wire::pool5_discovery::{v3_envelope, TREE_LAYERLESS_SPINE, TREE_POOL5_L1};
 use dreggference_wire::pool5_joinsplit::{
-    pool5_joinsplit_memo_hash, pool5_joinsplit_vk, prove_pool5_joinsplit,
+    pool5_joinsplit_memo_hash, pool5_joinsplit_vk, pool5_joinsplit_sbf_vk, prove_pool5_joinsplit,
     verify_pool5_joinsplit, verify_pool5_joinsplit_sbf, Pool5JoinSplitForm,
     ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitPublic,
     Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness, POOL5_POI_BUS_SCHEMA_V1,
 };
+use dreggference_wire::pool5_payword::pool5_payword_d12_vk;
 use dreggference_wire::pool_spend::QuadStep;
 use dreggference_wire::protocol::{
     InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS,
@@ -8667,8 +8666,6 @@ fn main() {
             )
         }
         "import-pool" => pool_deployment::import_pool(&args),
-        "upgrade-fixtures" => upgrade::fixtures(&args),
-        "program-arms" => upgrade::program_arms(&args),
         "upload-vks" => {
             let state_dir = PathBuf::from(
                 flag_val(&args, "--state-dir").unwrap_or_else(|| "/tank/dreggfi/devnet".to_string()),
@@ -8712,8 +8709,6 @@ fn main() {
                  dreggfi-devnetd init-devnet --dreggfi-program <ID> --dsig-verifier-program <ID> --col-dispute-program <ID> [--rpc-url ...] [--state-dir ...] [--relayer-keypair ...] [--deployer-keypair ...] [--skip-vk-upload]\n  \
                  dreggfi-devnetd import-pool --from-dir OLD --state-dir NEW --pool-id HEX [--helius] [--dreggfi-program ID] [--dsig-verifier-program ID] [--apply --relayer-keypair PATH]\n  \
                  dreggfi-devnetd upload-vks [--state-dir ...] [--relayer-keypair ...] [--only coreceipt|joinsplit|spend|payword] [--dry-run]\n  \
-                 dreggfi-devnetd upgrade-fixtures --config POOL/config.json --out DIR [--helius]\n  \
-                 dreggfi-devnetd program-arms [--config POOL/config.json] [--program ID] [--helius]\n  \
                  dreggfi-devnetd serve [--bind 127.0.0.1:47920] [--state-dir ...] [--relayer-keypair ...] [--rpc-url ... | --helius]\n  \
                  dreggfi-devnetd smoke [--api http://127.0.0.1:47920]"
             );
