@@ -131,4 +131,44 @@ weights over the 2^22 table bits at `w`. -/
 def ordMatrix (pub : List (BitVec 64)) (u : List R) (g : R) (w : List R) : R :=
   mle (ordWeight pub u g) w
 
+/-! ## The rest of the verifier's last check
+
+The Keccak round gates (gate bits below `64 * start`) and the masks make up
+the rest of `P3S03Program.system`'s constant and weights
+(`constant_split`, `weight_split` in `P3OrdinarySplit`). -/
+
+/-- `ordConst` for the round gates. -/
+def roundConst (pub : List (BitVec 64)) (u : List R) (g : R) : R :=
+  mle (fun i => if ¬ ordinaryBit i then
+      add (constBit (rowAt pub (i / 64)).a (i % 64))
+        (mul g (add (constBit (rowAt pub (i / 64)).b (i % 64))
+          (mul g (constBit (rowAt pub (i / 64)).c (i % 64)))))
+    else zero) u
+
+/-- `ordWeight` for the round gates. -/
+def roundWeight (pub : List (BitVec 64)) (u : List R) (g : R) (j : Nat) : R :=
+  mle (fun i => if ¬ ordinaryBit i then
+      add (linBit (rowAt pub (i / 64)).a (i % 64) (unit j))
+        (mul g (add (linBit (rowAt pub (i / 64)).b (i % 64) (unit j))
+          (mul g (linBit (rowAt pub (i / 64)).c (i % 64) (unit j)))))
+    else zero) u
+
+/-- `ordMatrix` for the round gates. -/
+def roundMatrix (pub : List (BitVec 64)) (u : List R) (g : R) (w : List R) : R :=
+  mle (roundWeight pub u g) w
+
+/-- The weight of table bit `j` in the masks: the three endpoint masks scaled
+by `l = u₀² + u₀` and joined by powers of `g`, and `e` times the rolling
+blind of the round masks. -/
+def maskWeight (basis : Nat → R) (u : List R) (g e : R) (j : Nat) : R :=
+  let l := add (mul (u.headD zero) (u.headD zero)) (u.headD zero)
+  add (add (mul l (maskField basis 0 (unit j)))
+      (mul g (add (mul l (maskField basis 1 (unit j)))
+        (mul g (mul l (maskField basis 2 (unit j)))))))
+    (mul e (NativePaymentSound.blind (fun i => (roundMask basis i).packet (unit j)) 0 zero u))
+
+/-- The extension of the mask weights over the table bits at `w`. -/
+def maskMatrix (basis : Nat → R) (u : List R) (g e : R) (w : List R) : R :=
+  mle (maskWeight basis u g e) w
+
 end Dreggference.Evm.P3OrdinaryTape
