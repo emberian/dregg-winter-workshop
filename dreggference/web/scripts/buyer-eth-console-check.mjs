@@ -32,8 +32,9 @@ assert.equal(served.describe.endpoint, "wss://fi-demo.dregg.pro/eth/bonsai", "of
 const elsewhere = { ...service, chain_id: service.chain_id + 1 };
 const sessions = ["wss://fi-demo.dregg.pro/eth/bonsai"];
 const other = signOffers([], { solana, sessions });
-const changedOffer = now => readyReport(signOffers([offerTerms(elsewhere, "", now)], { solana, sessions }).offers[0], now);
-const fixture = await anvilFixture(Number(anvil), service);
+const operator = { escrow: served.describe.pool, worker: served.describe.worker };
+const changedOffer = now => readyReport(signOffers([offerTerms(elsewhere, operator, now)], { solana, sessions }).offers[0], now);
+const fixture = await anvilFixture(Number(anvil), service, served.describe.pool);
 const { cert, key, pin } = buyerTestOrigin();
 const server = await createServer({
   plugins: [{

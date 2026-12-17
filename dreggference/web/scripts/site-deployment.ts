@@ -83,12 +83,16 @@ export async function siteModule(path: string, publicDir: string, pinsDir: strin
     if (eth.inference_escrow !== undefined) {
       const { value: escrow } = await json(inference);
       if (escrow.chainId !== eth.chain_id || escrow.escrow !== eth.inference_escrow) fail(inference, "chain or escrow differs from " + path);
-      // The browser buyer pays the escrow its pins name; on this chain that must be the deployed one.
+      // The browser buyer pays each operator's own escrow, named in its signed offer, after
+      // checking that escrow against the kernel and escrow code its pins carry; on this chain those
+      // must be the deployment's. Pins without escrow code install no Ethereum buyer.
       const pins = pinsDir + "/eth-service-pins.json", { value: buyer } = await json(pins);
-      const service = buyer.service as Json, contracts = escrow.contracts as Json[];
-      if (service.chain_id === eth.chain_id && (service.pool !== escrow.escrow || service.worker !== escrow.worker ||
-          service.p12 !== escrow.p12 || buyer.code_hash !== contracts.find(c => c.address === escrow.escrow)?.runtimeHash))
-        fail(pins, "escrow, worker, kernel or code hash differs from " + inference);
+      const service = buyer.service as Json, code = buyer.escrow_code as Json | undefined;
+      const deployed = escrow.escrowCode as Json | undefined;
+      if (service.chain_id === eth.chain_id && code !== undefined && (service.p12 !== escrow.p12 ||
+          code.masked_hash !== deployed?.maskedRuntimeHash ||
+          JSON.stringify(code.immutables) !== JSON.stringify(deployed?.immutables)))
+        fail(pins, "kernel or escrow code differs from " + inference);
     }
     site.ethereum = { ...eth, record_sha256: bytesToHex(sha256(bytes)) };
   }

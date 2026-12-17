@@ -2,7 +2,7 @@
 // must produce the same PRF value there. No wallet data, payment grants,
 // signed vouchers, projection groups or prompts enter this format.
 import { base58ToBytes, bytesToHex, concatBytes, textBytes, u32le, utf8 } from "../encoding";
-import type { OperatorIdentity, Service, ServicePins } from "../inference-offer";
+import type { EthEscrow, OperatorIdentity, Service, ServicePins } from "../inference-offer";
 import { privateKey, type PaymentStorage } from "./payment-storage";
 import { boundary, checkReplySize, orderKey, pin, requestDigest } from "./private-recovery";
 import type { BuyerOrder } from "./session";
@@ -15,8 +15,11 @@ const maxReply = 2 << 20;
 const minFile = 12 + 16 + 4 + queryBytes;
 const digest = /^[0-9a-f]{64}$/;
 
+/** The operator an order paid; on Ethereum with its own escrow and voucher signer. */
+type PaidOperator = OperatorIdentity & Partial<EthEscrow>;
+
 type Header = {
-  id: string; created: number; service: string; operator: OperatorIdentity; limit: string;
+  id: string; created: number; service: string; operator: PaidOperator; limit: string;
   channel: string; funding: string; query: string; request: string; reply?: string;
   authorized: number; acknowledged: number; dpwBytesIn?: number; dpwBytesOut?: number;
   admittedOnInclusion?: boolean;
@@ -76,7 +79,7 @@ export async function exportPending(storage: PaymentStorage, selected: BuyerOrde
       if (pending.replyPin) reply = await storage.read(privateKey(id, "reply"));
       const header: Header = {
         id: order.orderId, created: order.created, service: await servicePin(order.service),
-        operator: identity(order.service),
+        operator: identity(order.service, "chain_id" in order.service),
         limit: String("chain_id" in order.service ? order.maxWei : order.maxLamports),
         channel, funding: signature, query: pending.pin, request: pending.requestSha256,
         authorized, acknowledged,
@@ -101,12 +104,14 @@ export async function exportPending(storage: PaymentStorage, selected: BuyerOrde
   });
 }
 
-function identity(o: OperatorIdentity): OperatorIdentity {
-  const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash } = o;
+function identity(o: PaidOperator, ethereum: boolean): PaidOperator {
+  const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash, pool, worker } = o;
   if (![operator, worker_owner, worker_mldsa44_hash].every(v => digest.test(v)) ||
-      !/^[0-9a-f]{114}$/.test(worker_ed448_pk) || typeof endpoint !== "string" || !endpoint.startsWith("wss://"))
+      !/^[0-9a-f]{114}$/.test(worker_ed448_pk) || typeof endpoint !== "string" || !endpoint.startsWith("wss://") ||
+      (ethereum && ![pool, worker].every(a => typeof a === "string" && /^0x[0-9a-f]{40}$/.test(a))))
     throw new Error("Unreadable operator in this recovery file.");
-  return { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
+  const base = { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
+  return ethereum ? { ...base, pool: pool!, worker: worker! } : base;
 }
 
 export async function importPending(storage: PaymentStorage, file: File, service: ServicePins, signal: AbortSignal) {
@@ -130,7 +135,10 @@ export async function importPending(storage: PaymentStorage, file: File, service
       const reply = end === plain.length ? undefined : plain.subarray(end);
       if (typeof h.operator !== "object" || h.operator === null)
         throw new Error("Unreadable operator in this recovery file.");
-      const paid: Service = { ...service, ...identity(h.operator) };
+      const operator = identity(h.operator, "chain_id" in service);
+      const paid: Service = "chain_id" in service
+        ? { ...service, ...operator, pool: operator.pool!, worker: operator.worker! }
+        : { ...service, ...operator };
       await check(h, paid, query, reply);
       // Rebuild a stopped observation from the allowlist above. Importing
       // cannot resume a transport or assert a live bank settlement.

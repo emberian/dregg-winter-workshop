@@ -55,7 +55,7 @@ export async function serveDemo({gateway,tmp,wasmDirectory,pin,lease}) {
   process.env.VITE_DREGG_NETWORK=description;
   await build({plugins,logLevel:"error",publicDir,cacheDir:join(tmp,"cache"),
     build:{outDir,emptyOutDir:true}});
-  if (lease) await (await import("./fi-local-lease.mjs")).localBuyer(lease.pins,outDir);
+  if (lease) await (await import("./fi-local-lease.mjs")).localBuyer(lease.pins,outDir,lease.operator);
   const node=spawn(gateway,["--local-wallet",outDir],{stdio:["ignore","pipe","inherit"]});
   try {
     const address=await new Promise((resolve,reject)=>{

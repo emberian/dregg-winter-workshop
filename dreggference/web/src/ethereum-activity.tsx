@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { render } from "solid-js/web";
 import { formatUnits } from "./encoding";
-import pins from "./flows/eth-service-pins.json";
+import { SITE } from "./site";
 import { fetchDeploymentRecord } from "./ethereum-deployment";
 
 type Tx = {
@@ -18,10 +18,11 @@ type Snapshot = {
 const endpoint = "/v1/eth/activity";
 const scan = "https://sepolia.etherscan.io/";
 type Contracts = Snapshot["contracts"];
-// The vault and router of the release's pinned deployment record, and the pinned escrow.
+// The vault and router of the release's pinned deployment record, and the escrow the site's
+// activity feed watches (the network description's inference escrow; each operator has its own).
 let expected: Promise<Contracts> | undefined;
 const contractsOf = () => expected ??= fetchDeploymentRecord().then(
-  d => ({ vault: d.vault, verifier: d.verifier, escrow: pins.service.pool }),
+  d => ({ vault: d.vault, verifier: d.verifier, escrow: SITE.ethereum?.inference_escrow ?? "" }),
   e => { expected = undefined; throw e; });
 const contract = (c: Contracts, t: Tx) => t.to === c.vault ? "Vault" : t.to === c.verifier ? "Verifier" : "Escrow";
 // Indices in proofs/sepolia.json. Other transactions can use the same

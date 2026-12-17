@@ -55,13 +55,14 @@ const OFFER_URL = "https://fi-demo.dregg.pro/v1/inference/offer";
 
 /**
  * The terms an installed buyer pays on, as one offer's fields: `pins` is service-pins.json or the
- * `service` of eth-service-pins.json; `poolId` the Pool5 pool id (64 hex digits) for Solana.
+ * `service` of eth-service-pins.json; `target` the Pool5 pool id (64 hex digits) for Solana, or
+ * the operator's own `{ escrow, worker }` (0x addresses) for Ethereum.
  */
-export function offerTerms(pins, poolId, at, lifetime = 60) {
+export function offerTerms(pins, target, at, lifetime = 60) {
   const settlement = "chain_id" in pins
-    ? { chain_id: pins.chain_id, escrow: pins.pool, worker: pins.worker, p12: pins.p12,
+    ? { chain_id: pins.chain_id, escrow: target.escrow, worker: target.worker, p12: pins.p12,
         early_ticks: pins.early_ticks ?? 0, asset: pins.asset }
-    : { pool: poolId, asset: pins.asset };
+    : { pool: target, asset: pins.asset };
   return { issued_unix_s: at, expires_unix_s: at + lifetime, model_sha256: pins.model_sha256, settlement,
     payee_owner: PAYEE, unit_price: String(pins.unit_price), max_ticks: pins.max_ticks,
     ticks_per_token: pins.ticks_per_token };
@@ -104,11 +105,14 @@ export function servedOffer(report, solana = siteSolana()) {
   return registry;
 }
 
-/** The installed Ethereum terms (eth-service-pins.json `service`) a verified offer describes. */
+/**
+ * The installed Ethereum terms (eth-service-pins.json `service`) a verified offer describes: chain,
+ * kernel, model and price. The escrow and worker stay the offer's.
+ */
 export function ethService(describe, model) {
-  const { chain_id, pool, worker, p12, early_ticks, asset, model_sha256, unit_price, max_ticks, ticks_per_token } = describe;
-  return { version: 2, network: chain_id === 31337 ? "ethereum-anvil" : "ethereum-sepolia", pool, asset,
-    model: model.model, model_sha256, unit_price, max_ticks, ticks_per_token, chain_id, worker, p12,
+  const { chain_id, p12, early_ticks, asset, model_sha256, unit_price, max_ticks, ticks_per_token } = describe;
+  return { version: 2, network: chain_id === 31337 ? "ethereum-anvil" : "ethereum-sepolia", asset,
+    model: model.model, model_sha256, unit_price, max_ticks, ticks_per_token, chain_id, p12,
     ...(early_ticks ? { early_ticks } : {}) };
 }
 

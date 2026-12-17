@@ -16,11 +16,14 @@ const bytecode = Buffer.of(1, 2, 3, 4);
 const p12 = readFileSync("../evm/artifacts/Zku1SemVmVerifier.bin");
 const server = await createServer({ server: { host: "127.0.0.1", hmr: false }, optimizeDeps: { noDiscovery: true } });
 const deployment = (await server.ssrLoadModule("/src/flows/eth-service-pins.json")).default;
-deployment.code_hash = digest(bytecode);
+// One operator's escrow and voucher signer, named by its offers. The installed pins carry only the
+// escrow code: that of the simulated escrow bytecode, which has no immutables.
+const ESCROW = "0x" + "11".repeat(20), WORKER = "0x" + "22".repeat(20);
+deployment.escrow_code = { masked_hash: digest(bytecode), immutables: [] };
 const model = (await server.ssrLoadModule("/src/flows/service-pins.json")).default;
-const s = deployment.service = { ...model, network: "ethereum-sepolia", chain_id: 11155111,
-  pool: "0x" + "11".repeat(20), worker: "0x" + "22".repeat(20), p12: "0x" + "33".repeat(20),
-  unit_price: "1000000000000" };
+const { pool: _solanaPool, ...terms } = model;
+const s = deployment.service = { ...terms, network: "ethereum-sepolia", chain_id: 11155111,
+  p12: "0x" + "33".repeat(20), unit_price: "1000000000000" };
 const opted = process.argv.includes("--early");
 if (opted) s.early_ticks = 4;
 const { ethStatus } = await server.ssrLoadModule("/src/buyer/eth-payment.ts");
@@ -36,7 +39,7 @@ const refundHash = "0x" + "d9".repeat(32);
 const blockHash = "0x" + "56".repeat(32);
 const event = digest(Buffer.from("Opened(bytes32,address,uint64,uint64)"));
 const values = new Map(["p12", "worker", "workerOwner", "modelSha256", "weiPerTick"].map((name, i) =>
-  [selector(name + "()"), "0x" + word([s.p12, s.worker, "0x" + PAYEE, "0x" + s.model_sha256, s.unit_price][i])]));
+  [selector(name + "()"), "0x" + word([s.p12, WORKER, "0x" + PAYEE, "0x" + s.model_sha256, s.unit_price][i])]));
 
 const epoch = 1_800_000_000;
 const minute = 60_000;
@@ -64,7 +67,7 @@ const registry = signOffers([], { solana, sessions });
 const signed = new Map();
 const offer = (settlement = {}) => {
   const now = Math.floor(Date.now() / 1000);
-  const terms = offerTerms(s, "", now);
+  const terms = offerTerms(s, { escrow: ESCROW, worker: WORKER }, now);
   terms.settlement = { ...terms.settlement, ...settlement };
   const key = JSON.stringify(terms);
   if (!signed.has(key)) signed.set(key, signOffers([terms], { solana, sessions }).offers[0]);
@@ -95,7 +98,7 @@ function opening(data) {
   const nonce = data.slice(10, 74), root = data.slice(74, 138);
   const scope = digest(Buffer.from(
     Buffer.from("DRGFI/ETH/DTIK/v1").toString("hex").padEnd(64, "0") +
-      word(s.chain_id) + word(s.pool) + word(payer) + word(s.worker) + PAYEE +
+      word(s.chain_id) + word(ESCROW) + word(payer) + word(WORKER) + PAYEE +
       s.model_sha256 + nonce + word(s.unit_price), "hex"));
   const channel = digest(Buffer.from(scope.slice(2) + root, "hex"));
   return { scope, channel, root, expiry: data.slice(-64) };
@@ -124,7 +127,7 @@ async function exercise(mode) {
     switch (method) {
       case "eth_chainId": return qty(s.chain_id);
       case "eth_accounts": return [payer];
-      case "eth_getCode": return hex(arg === s.pool ? bytecode : p12);
+      case "eth_getCode": return hex(arg === ESCROW ? bytecode : p12);
       case "eth_getBlockByNumber": {
         if (arg === "safe" && mode === "finalized") throw Error("Safe unavailable");
         const lag = clock < maturity || mode === "timeout";
@@ -152,7 +155,7 @@ async function exercise(mode) {
         sends++;
         deposit = arg;
         assert.equal(sends, 1);
-        assert.equal(arg.to, s.pool);
+        assert.equal(arg.to, ESCROW);
         assert.equal(arg.value, qty(BigInt(s.unit_price) * BigInt(ticks)));
         lease = opening(arg.data);
         assert.equal(lease.expiry, word(epoch + 7200));
@@ -162,17 +165,17 @@ async function exercise(mode) {
         reads++;
         assert.equal(arg, tx);
         return { ...deposit, hash: tx, blockHash: mode === "reorg" ? tx : blockHash, blockNumber: qty(100),
-          from: mode === "badSender" ? s.worker : payer, value: mode === "badValue" ? "0x1" : deposit.value,
+          from: mode === "badSender" ? WORKER : payer, value: mode === "badValue" ? "0x1" : deposit.value,
           input: mode === "badInput" ? "0x1234" : deposit.data };
       case "eth_getTransactionReceipt":
-        if (arg === refundHash) return { transactionHash: refundHash, to: s.pool, from: payer,
+        if (arg === refundHash) return { transactionHash: refundHash, to: ESCROW, from: payer,
           status: "0x1", blockNumber: qty(101), blockHash, logs: [] };
         assert.equal(arg, tx);
         receiptReads++;
         if (clock < minute) return null;
         if (clock >= 10 * minute && !lagged) { lagged = true; throw Error("RPC rate limited"); }
-        return { transactionHash: tx, to: s.pool, from: payer, status: mode === "failed" ? "0x0" : "0x1",
-          blockNumber: qty(100), blockHash: mode === "reorg" ? tx : blockHash, logs: [{ address: s.pool,
+        return { transactionHash: tx, to: ESCROW, from: payer, status: mode === "failed" ? "0x0" : "0x1",
+          blockNumber: qty(100), blockHash: mode === "reorg" ? tx : blockHash, logs: [{ address: ESCROW,
             topics: [event, lease.channel, "0x" + word(payer)], data: "0x" + word(mode === "badEvent" ? 8 : ticks) + lease.expiry }] };
       default: throw Error("Unexpected call " + method);
     }

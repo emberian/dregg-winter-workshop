@@ -193,12 +193,10 @@ fn offer(s: &Value, pins: &Value, now: i64) -> Observation {
     };
     let settled = match o.settlement {
         Settlement::SolanaPool5 { pool, .. } => !eth && Some(hex::encode(pool).as_str()) == pool_id(),
-        Settlement::Ethereum { chain_id, escrow, worker, p12, .. } => {
-            let addr = |a: [u8; 20]| format!("0x{}", hex::encode(a));
-            eth && pins["chain_id"] == chain_id
-                && pins["pool"] == addr(escrow)
-                && pins["worker"] == addr(worker)
-                && pins["p12"] == addr(p12)
+        // Each operator has its own escrow and voucher signer; the client pins the chain and the
+        // shared kernel, and checks the escrow's code and immutables before a deposit.
+        Settlement::Ethereum { chain_id, p12, .. } => {
+            eth && pins["chain_id"] == chain_id && pins["p12"] == format!("0x{}", hex::encode(p12))
         }
     };
     if !settled
@@ -224,6 +222,11 @@ fn offer(s: &Value, pins: &Value, now: i64) -> Observation {
 }
 
 /// The Devnet Pool5 pool id of the network description the gateway is installed with.
+/// The escrow the site's Ethereum activity feed watches: the network description's.
+fn inference_escrow() -> Value {
+    serde_json::from_str::<Value>(NETWORK).map_or(Value::Null, |d| d["ethereum"]["inference_escrow"].clone())
+}
+
 fn pool_id() -> Option<&'static str> {
     static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
@@ -362,7 +365,7 @@ fn main() -> ExitCode {
             Box::new(move || {
                 let activity = get(agent, "/v1/eth/activity")?;
                 let served = fetch(agent, "/ethereum-deployment.json", false)?;
-                Ok(sepolia(&activity, manifest, &served, &eth["pool"], now()))
+                Ok(sepolia(&activity, manifest, &served, &inference_escrow(), now()))
             }),
         ),
         ("Sepolia offer".into(), Box::new(move || Ok(offer(&get(agent, "/v1/eth/inference/offer")?, eth, now())))),
@@ -451,7 +454,7 @@ mod tests {
             endpoints,
             settlement: if eth {
                 Settlement::Ethereum {
-                    chain_id: SEPOLIA, escrow: addr(&e["pool"]), worker: addr(&e["worker"]),
+                    chain_id: SEPOLIA, escrow: [0x11; 20], worker: [0x22; 20],
                     p12: addr(&e["p12"]), early_ticks: 4, asset: [0; 32],
                 }
             } else {

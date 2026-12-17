@@ -163,8 +163,11 @@ export async function buy(request: Request) {
 }
 
 function sameOperator(a: Service, b: Service) {
+  // On Ethereum the operator's own escrow and voucher signer are part of who is paid.
+  const escrow = (s: Service) => "worker" in s ? s.pool + s.worker : "";
   return a.operator === b.operator && a.endpoint === b.endpoint && a.worker_owner === b.worker_owner &&
-    a.worker_ed448_pk === b.worker_ed448_pk && a.worker_mldsa44_hash === b.worker_mldsa44_hash;
+    a.worker_ed448_pk === b.worker_ed448_pk && a.worker_mldsa44_hash === b.worker_mldsa44_hash &&
+    escrow(a) === escrow(b);
 }
 
 async function run(request: Request, terms: ServicePins) {
@@ -177,8 +180,8 @@ async function run(request: Request, terms: ServicePins) {
   // The operator is whoever the first verified offer names. The worker runtime is bound to its
   // receipt keys, and every later lease must come from the same operator.
   let ready: ReadyOffer | undefined = await waitForOffer(false, signal, terms);
-  const { operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash } = ready;
-  const service: Service = { ...terms, operator, endpoint, worker_owner, worker_ed448_pk, worker_mldsa44_hash };
+  const { available: _a, status: _s, observed_unix_s: _o, checked_unix_s: _c, expires_unix_s: _e, signed_offer: _w,
+    ...service } = ready;
   const order: BuyerOrder = {
     orderId, created: Date.now(), service: { ...service }, tokens,
     ...("maxWei" in request ? { maxWei: String(request.maxWei) } : { maxLamports: request.maxLamports }),

@@ -40,6 +40,11 @@ type Account = { owner: string; executable: boolean; data: [string, string] } | 
 
 let vault: Promise<VaultWasm> | undefined;
 
+/** The vault module the offer checks run in, loaded once per page. */
+export function offerVault(): Promise<VaultWasm> {
+  return (vault ??= VaultWasm.load());
+}
+
 function registryData(account: Account | undefined): Uint8Array {
   if (!account || account.owner !== PROGRAM || account.executable !== false || account.data?.[1] !== "base64")
     return new Uint8Array(0);
@@ -49,7 +54,7 @@ function registryData(account: Account | undefined): Uint8Array {
 /** Accept the hex offer of a `ready` worker report, or throw the reason it is refused. */
 export async function verifyOffer(offerHex: string, signal: AbortSignal): Promise<VerifiedOffer> {
   const wire = hexToBytes(offerHex);
-  const wasm = await (vault ??= VaultWasm.load());
+  const wasm = await offerVault();
   const { operator, modelId } = await wasm.offerSubject(wire);
   await checkGenesis(signal);
   const addresses = [

@@ -83,7 +83,8 @@ async function exercise(saved, forget) {
     const { createHardwarePasskey } = await import("/src/webauthn_prf.ts");
     const { paymentStorage } = await import("/src/buyer/payment-storage.ts");
     const { storeOrder } = await import("/src/buyer/private-recovery.ts");
-    const { ethDeployment } = await import("/src/buyer/eth-pins.ts");
+    // The installed Ethereum terms; the escrow and worker are the snapshot operator's.
+    const ethDeployment = (await import("/src/flows/eth-service-pins.json")).default;
     const key = await createHardwarePasskey();
     const storage = await paymentStorage(key.prf);
     key.prf.fill(0);
@@ -133,7 +134,8 @@ async function exercise(saved, forget) {
     await page.reload();
     await page.evaluate(async () => {
       const { mountBuyer } = await import("/src/buyer/console.ts");
-      const { ethDeployment } = await import("/src/buyer/eth-pins.ts");
+      // The installed Ethereum terms; the escrow and worker are the snapshot operator's.
+      const ethDeployment = (await import("/src/flows/eth-service-pins.json")).default;
       const ui = mountBuyer(document.querySelector("#buyer"), document.querySelector("#quantity"), "",
         { ...ethDeployment.service, network: "ethereum-anvil", chain_id: 31337 });
       ui.update(1, undefined, "Offline");

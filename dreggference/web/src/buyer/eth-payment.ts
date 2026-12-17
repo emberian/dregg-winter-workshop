@@ -6,6 +6,7 @@ import { allowsInclusion, ethDeployment, ethNetwork, type EthDeployment } from "
 import { decodeLease, evmLease, leaseData, refundData, selector } from "./evm-lease";
 import type { PaymentStorage } from "./payment-storage";
 import type { FundLease } from "./session";
+import { offerVault } from "./registry-offer";
 import { delay, waitForOffer } from "./session-transport";
 
 export interface EthConfirmation {
@@ -22,10 +23,11 @@ const maxWaitMs = (leaseSeconds - admissionSeconds - headroomSeconds) * 1000;
 class TemporaryRpcFailure extends Error {}
 
 export interface EthPayer { address: string; provider: Provider }
-type Reservation = {
+/** The operator a deposit pays, as its verified offer named it: its own escrow, the worker
+ * address that signs its vouchers and the payee, each an immutable of that escrow. */
+type Operator = { escrow: string; worker: string; workerOwner: string };
+type Reservation = Operator & {
   deployment: EthDeployment;
-  /** The payee the operator's verified offer names; the escrow's immutable `workerOwner`. */
-  workerOwner: string;
   payer: string;
   channel: string;
   scope: string;
@@ -64,11 +66,11 @@ async function network(p: Provider, d: EthDeployment) {
     throw Error("Select " + ethNetwork(d.service) + " in your wallet.");
 }
 
-async function sender(p: Provider, d: EthDeployment, connect = false) {
+async function sender(p: Provider, d: EthDeployment, connect = false, worker?: string) {
   await network(p, d);
   const accounts = await rpc<string[]>(p, connect ? "eth_requestAccounts" : "eth_accounts");
   const address = checked(accounts[0], 20);
-  if (!BigInt(address) || address === d.service.worker) throw Error("Select a different payer.");
+  if (!BigInt(address) || address === worker) throw Error("Select a different payer.");
   await network(p, d);
   return address;
 }
@@ -99,19 +101,25 @@ async function confirmedHeader(p: Provider) {
   catch { return { ...await header(p, "finalized"), kind: "finalized" as const }; }
 }
 
-// Read the immutable parameters AND the two runtime hashes at the same block.
-// Assert the block is still canonical before acting on any snapshot.
-async function snapshot(p: Provider, deployment: EthDeployment, workerOwner: string) {
-  const { service: s } = deployment;
+// Read the escrow's immutable parameters AND the two code identities at the same block: the
+// operator's escrow must be the deployment's escrow code with only its immutables differing, and
+// those immutables must be the installed kernel, model and price and the operator's worker and
+// payee. Assert the block is still canonical before acting on any snapshot.
+async function snapshot(p: Provider, deployment: EthDeployment, operator: Operator) {
+  const { service: s, escrow_code } = deployment;
   await network(p, deployment);
   const block = await header(p, "latest");
-  const call = (data: string) => rpc<string>(p, "eth_call", { to: s.pool, data }, block.number);
-  async function code(address: string, expected: string) {
-    const raw = checked(await rpc(p, "eth_getCode", address, block.number));
-    if (hex(keccak_256(hexToBytes(raw))) !== expected) throw Error("Unexpected Ethereum contract code.");
+  const call = (data: string) => rpc<string>(p, "eth_call", { to: operator.escrow, data }, block.number);
+  const runtime = async (address: string) => hexToBytes(checked(await rpc(p, "eth_getCode", address, block.number)));
+  async function kernel() {
+    if (hex(keccak_256(await runtime(s.p12))) !== p12Hash) throw Error("Unexpected Ethereum contract code.");
   }
-  const expected = [s.p12, s.worker, "0x" + workerOwner, "0x" + s.model_sha256, s.unit_price];
-  await Promise.all([code(s.pool, deployment.code_hash), code(s.p12, p12Hash),
+  async function escrow() {
+    const masked = await (await offerVault()).escrowCodeHash(await runtime(operator.escrow), escrow_code.immutables);
+    if (hex(masked) !== escrow_code.masked_hash) throw Error("Unexpected Ethereum escrow code.");
+  }
+  const expected = [s.p12, operator.worker, "0x" + operator.workerOwner, "0x" + s.model_sha256, s.unit_price];
+  await Promise.all([escrow(), kernel(),
     ...["p12", "worker", "workerOwner", "modelSha256", "weiPerTick"].map(async (name, i) => {
       if (BigInt(checked(await call(selector(name + "()")), 32)) !== BigInt(expected[i]!))
         throw Error("The Ethereum contract and the installed terms disagree.");
@@ -124,7 +132,7 @@ async function snapshot(p: Provider, deployment: EthDeployment, workerOwner: str
 }
 
 async function observe(p: Provider, r: Reservation) {
-  const view = await snapshot(p, r.deployment, r.workerOwner);
+  const view = await snapshot(p, r.deployment, r);
   const raw = checked(await view.call(leaseData(r.channel)), 256);
   await view.stable();
   if (!BigInt(raw)) return;
@@ -136,14 +144,14 @@ async function observe(p: Provider, r: Reservation) {
 
 async function send(p: Provider, r: Reservation, data: string, value: bigint, signal: AbortSignal,
   current: () => boolean) {
-  const from = await sender(p, r.deployment);
+  const from = await sender(p, r.deployment, false, r.worker);
   if (from !== r.payer || !current()) throw Error("The payer changed or the offer expired.");
-  const { chain_id, pool } = r.deployment.service;
+  const { chain_id } = r.deployment.service;
   signal.throwIfAborted();
   // After the wallet opens, even a cancelled order may have a transaction.
   // Always journal the returned hash before respecting a later cancellation.
   return checked(await rpc(p, "eth_sendTransaction",
-    { from, to: pool, data, value: quantity(value), chainId: quantity(chain_id) }), 32);
+    { from, to: r.escrow, data, value: quantity(value), chainId: quantity(chain_id) }), 32);
 }
 
 // Retries below cannot submit a transaction. RPC transport failures can be
@@ -168,7 +176,7 @@ function observer(p: Provider, signal: AbortSignal): Provider {
 type Progress = (hash: string, status: EthConfirmation) => Promise<void>;
 
 function checkOpened(receipt: Receipt, r: Reservation) {
-  if (!receipt.logs.some(log => !log.removed && checked(log.address, 20) === r.deployment.service.pool && log.topics.length === 3 &&
+  if (!receipt.logs.some(log => !log.removed && checked(log.address, 20) === r.escrow && log.topics.length === 3 &&
       checked(log.topics[0], 32) === opened && checked(log.topics[1], 32) === r.channel &&
       checked(log.topics[2], 32) === "0x" + r.payer.slice(2).padStart(64, "0") &&
       checked(log.data, 64) === "0x" + word(r.maxTicks) + word(r.expiry))) throw Error("Deposit event mismatch.");
@@ -182,7 +190,7 @@ async function checkTransaction(p: Provider, r: Reservation, receipt: Receipt, o
   const tx = await rpc<Transaction | null>(p, "eth_getTransactionByHash", r.tx);
   if (!tx) throw new TemporaryRpcFailure("Ethereum transaction unavailable.");
   if (checked(tx.hash, 32) !== r.tx || checked(tx.from, 20) !== r.payer ||
-      checked(tx.to, 20) !== r.deployment.service.pool || checked(tx.input) !== opening.data ||
+      checked(tx.to, 20) !== r.escrow || checked(tx.input) !== opening.data ||
       BigInt(checked(tx.value)) !== opening.value || checked(tx.blockHash, 32) !== checked(receipt.blockHash, 32) ||
       BigInt(checked(tx.blockNumber)) !== BigInt(receipt.blockNumber) ||
       (tx.chainId !== undefined && BigInt(checked(tx.chainId)) !== BigInt(r.deployment.service.chain_id)))
@@ -210,7 +218,7 @@ async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortS
       if (!receipt) {
         status = { elapsed: 0 };
       } else {
-        if (checked(receipt.transactionHash, 32) !== hash || checked(receipt.to, 20) !== service.pool ||
+        if (checked(receipt.transactionHash, 32) !== hash || checked(receipt.to, 20) !== r.escrow ||
             checked(receipt.from, 20) !== r.payer || receipt.status !== "0x1")
           throw Error("Ethereum transaction failed or mismatched.");
         if (opening) checkOpened(receipt, r);
@@ -229,6 +237,9 @@ async function confirm(p: Provider, r: Reservation, hash: string, signal: AbortS
               await progress?.(hash, { ...status, waitingForWorker: true,
                 elapsed: Math.floor((Date.now() - start) / 1000) });
             });
+            // The admission goes to the operator the deposit paid, through the same escrow.
+            if (!("chain_id" in offer) || offer.pool !== r.escrow || offer.worker !== r.worker ||
+                offer.worker_owner !== r.workerOwner) throw Error("The worker changed after the deposit.");
             // The safe head can advance while the operator is busy. Send
             // fundingTx only when starting before the normal checkpoint.
             if (pending && opening.early && BigInt((await confirmedHeader(reader)).number) < included) {
@@ -274,11 +285,12 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
   current: () => boolean, progress?: Progress, offer?: WorkerReport["offer"]): FundLease {
   return async ({ orderId, offset, count, signal }) => {
     if (!ethDeployment) throw Error("Ethereum service unavailable.");
-    if (!offer) throw Error("No verified worker offer.");
+    if (!offer || !("chain_id" in offer)) throw Error("No verified worker offer.");
     const { service: s } = ethDeployment;
-    const workerOwner = offer.worker_owner;
+    const operator: Operator = { escrow: offer.pool, worker: offer.worker, workerOwner: offer.worker_owner };
+    if (payer === operator.worker) throw Error("Select a different payer.");
     const id = key(orderId, offset);
-    const view = await snapshot(p, ethDeployment, workerOwner);
+    const view = await snapshot(p, ethDeployment, operator);
     if (s.chain_id === 11155111) await confirmedHeader(p);
     const maxTicks = count * 4, expiry = view.now + leaseSeconds;
     if (s.chain_id === 11155111 && (expiry - admissionSeconds - headroomSeconds) * 1000 <= Date.now())
@@ -287,31 +299,31 @@ export function ethPayment({ provider: p, address: payer }: EthPayer, storage: P
     const admissionSecret = randomBytes(32);
     let prefix: Uint8Array | undefined;
     try {
-      const lease = evmLease({ chainId: BigInt(s.chain_id), escrow: s.pool, payer, worker: s.worker,
-        workerOwner, modelSha256: s.model_sha256, weiPerTick: BigInt(s.unit_price),
+      const lease = evmLease({ chainId: BigInt(s.chain_id), escrow: operator.escrow, payer, worker: operator.worker,
+        workerOwner: operator.workerOwner, modelSha256: s.model_sha256, weiPerTick: BigInt(s.unit_price),
         admissionSecret, seed, maxTicks, expiry, now: view.now });
       prefix = lease.prefix;
       const { channel, scope, payRoot } = lease;
       // Compare the locally derived DTIK channel against open() before
       // asking the wallet to send anything or exposing the private grant.
-      const preview = await rpc(p, "eth_call", { from: payer, to: s.pool, data: lease.openData,
+      const preview = await rpc(p, "eth_call", { from: payer, to: operator.escrow, data: lease.openData,
         value: quantity(lease.value) }, view.number);
       if (checked(preview, 32) !== channel) throw Error("Unexpected Ethereum lease identifier.");
       await view.stable();
-      const r: Reservation = { deployment: ethDeployment, workerOwner, payer, channel, scope, payRoot, expiry, maxTicks };
+      const r: Reservation = { deployment: ethDeployment, ...operator, payer, channel, scope, payRoot, expiry, maxTicks };
       // A dropped wallet response leaves the channel ID for recovery, including
       // refunds. Neither secret is needed after a disconnect.
       await storage.write(id, textBytes(JSON.stringify(r)), true);
       r.tx = await send(p, r, lease.openData, lease.value, signal, current);
       await storage.write(id, textBytes(JSON.stringify(r)));
       await progress?.(r.tx, { elapsed: 0 });
-      const early = allowsInclusion(s, count, offset) && !!offer && "chain_id" in offer && offer.early_ticks === 4;
+      const early = allowsInclusion(s, count, offset) && offer.early_ticks === 4;
       const state = await confirm(p, r, r.tx, signal, { data: lease.openData, value: lease.value, early }, progress);
       signal.throwIfAborted();
       if (state.closed || expiry - state.now < admissionSeconds + headroomSeconds)
         throw Error("Deposit unavailable or near expiry.");
       prefix.set(u64le(state.now), 216);
-      const grant = textBytes(JSON.stringify({ version: 1, network: s.network, escrow: s.pool,
+      const grant = textBytes(JSON.stringify({ version: 1, network: s.network, escrow: operator.escrow,
         channel, admissionSecret: hex(admissionSecret), ...(state.early ? { fundingTx: r.tx } : {}) }));
       return { grant, prefix, signature: r.tx };
     } catch (error) {
