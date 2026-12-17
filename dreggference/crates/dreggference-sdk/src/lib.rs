@@ -19,6 +19,7 @@ pub mod operator_endpoint;
 pub mod named_recipient;
 pub mod pay_channel;
 pub mod payment_intent;
+pub mod pool5_association;
 pub mod personal;
 pub mod pool5_ledger;
 pub mod pool5_memo;
