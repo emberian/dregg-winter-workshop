@@ -1012,7 +1012,7 @@ mod measured {
         root: [u8; 32],
         /// The digests of the released packet's opening, as its verifier
         /// drew them.
-        digests: Vec<[u8; 32]>,
+        digests: Vec<p3_exit_wire::Fixed>,
     }
 
     impl Paths for Withdrawal {
@@ -1081,7 +1081,10 @@ mod measured {
                 ctx,
                 point: verified.point,
                 root,
-                digests: recorder.digests(),
+                digests: recorder.fixed(&[
+                    verified.opening.opening.rounds[0].pow_witness.to_bits(),
+                    verified.opening.opening.final_pow_witness.to_bits(),
+                ]),
             },
         };
         // The packet's own table at its own coins reproduces its opening.

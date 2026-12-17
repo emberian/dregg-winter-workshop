@@ -128,19 +128,6 @@ pub(crate) struct Shape {
     masks: usize,
     /// Kernel vectors D whose shifts D ⊗ E restore the wiring messages.
     vectors: usize,
-    /// How the screen takes its kernel vectors.
-    kernel: Construction,
-}
-
-/// The constructions of the screen's kernel vectors (`kernel`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Construction {
-    /// The last non-pivot columns of free blocks with an odd index, each
-    /// vector generic on the share pairs (`kernel_columns`).
-    Columns,
-    /// K-combinations of binary kernel vectors of the switching rows with
-    /// parts shared by all vectors (`shared_kernel`).
-    Shared,
 }
 
 /// S03: 2^16 words, two fold groups of 4 below the high positions.
@@ -152,7 +139,6 @@ pub(crate) const S03: Shape = Shape {
     mask_at: 65024,
     masks: 71,
     vectors: 1,
-    kernel: Construction::Columns,
 };
 
 /// ExitP: 2^14 words per share, one fold group of 5 below 1,024 high
@@ -168,7 +154,6 @@ pub(crate) const EXIT: Shape = Shape {
     mask_at: 15872,
     masks: 65,
     vectors: 5,
-    kernel: Construction::Shared,
 };
 
 impl Shape {
@@ -428,30 +413,6 @@ const NF: usize = 43;
 const WIDTH: usize = 3 * NF;
 type Col = [u64; WIDTH];
 
-// S03's kernel vector: the last non-pivot column of the eliminated high
-// system that is an entirely free block with an odd index. With h high
-// variables and half = 2^(h-1), a vector supported on share pairs alone is
-// P · (1 + W_(h-1)) on the high domain: zero at positions half..2·half
-// whether or not they are opened. A free block g adds X_g, on those
-// positions the product of W_k over the bits k of g, never zero; it repeats
-// values when g is even (W_k is 2^k-to-one there for k > 0) and for odd g it
-// is injective on every block of S03's 9 variables, Poly64 Cantor basis.
-// The root check tests the vector it gets. `free` lists the free blocks in
-// the order of the columns after the `half` pairs.
-fn kernel_columns(
-    piv: &[usize],
-    free: &[usize],
-    half: usize,
-    width: usize,
-    vectors: usize,
-) -> Vec<usize> {
-    (half..width)
-        .rev()
-        .filter(|&c| !piv.contains(&c) && free[c - half] % 2 == 1)
-        .take(vectors)
-        .collect()
-}
-
 fn kernel_row(a: &[Vec<K>], piv: &[usize], free: usize) -> Vec<K> {
     let mut d = vec![O; a[0].len()];
     d[free] = J;
@@ -518,7 +479,9 @@ fn binary_reduce(rows: &mut [Vec<u64>], order: &[usize]) -> Vec<usize> {
 /// Kernel vectors for any layout, as vectors over the columns of
 /// `restricted`, with their parts. A column is costly when it is the pair of
 /// a logical block with a nonzero cell; the others (free blocks and the pairs
-/// of free logical blocks) add nothing to a correction row. The
+/// of free logical blocks) cost no cell sum in the low rounds, but the word
+/// rounds above the low block fold their changes with other blocks' weights,
+/// so every generator with a weight is a part. The
 /// 192 switching rows are binary on every column: their binary kernel has a
 /// generator for each non-pivot column (pivots taken on the costless columns
 /// first, then on the costly ones from the last down). The generators with no
@@ -648,18 +611,24 @@ fn shared_kernel(
             }
         }
         columns.push(flat(&t));
-        parts.push(
-            gens[costless..]
-                .iter()
-                .zip(&t[costless..])
-                .filter(|(_, w)| **w != O)
-                .map(|(g, &w)| Part {
-                    a: w,
-                    b: w,
-                    blocks: (0..logical).filter(|&b| g[b] && costly(b)).collect(),
-                })
-                .collect(),
-        );
+        // Every generator with a weight is a part, free columns included:
+        // the low rounds read no word of a free block, but the word rounds
+        // above the low block fold its change with the other blocks' weights.
+        let mut own = Vec::new();
+        for (g, &w) in gens.iter().zip(&t) {
+            if w == O {
+                continue;
+            }
+            let pairs: Vec<usize> = (0..logical).filter(|&b| g[b]).collect();
+            let single: Vec<usize> = (logical..width).filter(|&c| g[c]).map(|c| free[c - logical]).collect();
+            if !pairs.is_empty() {
+                own.push(Part { a: w, b: w, blocks: pairs });
+            }
+            if !single.is_empty() {
+                own.push(Part { a: w, b: O, blocks: single });
+            }
+        }
+        parts.push(own);
     }
     let mut t = vec![O; gens.len()];
     let rest = &c[shape.vectors * costly_open.len()..];
@@ -673,9 +642,9 @@ fn shared_kernel(
     Ok((columns, parts, entropy, column))
 }
 
-/// The kernel vectors the screen takes at one tape, by the shape's
-/// construction. `free` lists the free blocks in the order of the columns
-/// after the `half` share pairs.
+/// The kernel vectors the screen takes at one tape (`shared_kernel`). `free`
+/// lists the free blocks in the order of the columns after the `half` share
+/// pairs.
 pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<Kernel, Error> {
     let half = shape.half();
     // For the high recovery, arbitrary S blocks give columns
@@ -695,17 +664,7 @@ pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<K
     if piv.len() != matrix.len() {
         return Err(Error::HighRank);
     }
-    let (columns, parts, entropy, column) = if shape.kernel == Construction::Shared {
-        shared_kernel(shape, &restricted, free)?
-    } else {
-        let chosen = kernel_columns(&piv, free, half, matrix[0].len(), shape.vectors);
-        if chosen.len() != shape.vectors {
-            return Err(Error::HighRank);
-        }
-        let columns: Vec<_> = chosen.iter().map(|&f| kernel_row(&matrix, &piv, f)).collect();
-        let entropy = columns[0].clone();
-        (columns, vec![], entropy, chosen[0])
-    };
+    let (columns, parts, entropy, column) = shared_kernel(shape, &restricted, free)?;
     let positions = |x: &[K]| {
         let mut d = x[..half].to_vec();
         d.extend_from_slice(&x[..half]);
@@ -716,11 +675,6 @@ pub(crate) fn kernel(shape: &Shape, high: &[Vec<K>], free: &[usize]) -> Result<K
     };
     let vectors: Vec<_> = columns.iter().map(|x| positions(x)).collect();
     let entropy = positions(&entropy);
-    let parts = if parts.is_empty() {
-        vectors.iter().map(|d| self::parts(shape, d)).collect()
-    } else {
-        parts
-    };
     for d in vectors.iter().chain([&entropy]) {
         if !high
             .iter()
@@ -747,27 +701,6 @@ pub(crate) struct Part {
     a: K,
     b: K,
     blocks: Vec<usize>,
-}
-
-// D's parts by value: the logical blocks on which D is nonzero, grouped by
-// its values on the two shares, in order of first appearance.
-fn parts(shape: &Shape, d: &[K]) -> Vec<Part> {
-    let mut out: Vec<Part> = Vec::new();
-    for g in 0..shape.words >> shape.low {
-        let (a, b) = (d[g], d[g + shape.half()]);
-        if a == O && b == O {
-            continue;
-        }
-        match out.iter_mut().find(|x| x.a == a && x.b == b) {
-            Some(x) => x.blocks.push(g),
-            None => out.push(Part {
-                a,
-                b,
-                blocks: vec![g],
-            }),
-        }
-    }
-    out
 }
 
 // The word rounds are linear in the folded weights. For basis bit q,
@@ -2241,56 +2174,58 @@ mod tests {
         }
     }
 
-    /// The screen over `shared_kernel` beside the deployed one at S03 tapes
-    /// (free blocks 196 to 253 inside the logical table): each one's report,
-    /// with its parts, and its time.
+    /// The S03 prover over `S03_SEEDS` seeds (default 64) of the payment
+    /// test's transfer: for each, the whole proof's time with its screen,
+    /// the screen's verdict and, for a released packet, the screen again at
+    /// its tape with its parts and correction-row time. One line per seed and
+    /// a summary.
     #[test]
-    #[ignore = "a measurement over 8 S03 proofs"]
-    fn s03_shared_kernel_beside_the_deployed_one() {
+    #[ignore = "a measurement over 64 S03 proofs"]
+    fn s03_screen_over_seeds() {
         let plan = Plan::parse(PLAN).unwrap();
         let forms = |emit: &mut dyn FnMut(usize, usize, &[Term])| {
             plan.forms(&[0; 44], |i, side, _, terms| emit(i, side, terms))
         };
         let (statement, _, words) = super::super::sample_transfer().build_quarter_trace().unwrap();
         let public: [u8; 352] = statement.fields().concat().try_into().unwrap();
-        const SHARED: Shape = Shape {
-            kernel: Construction::Shared,
-            ..S03
-        };
-        let mut passed = [0; 2];
-        for seed in 0..8u8 {
-            // The deployed prover runs the deployed screen and keeps no
-            // packet it refuses.
-            let proof = match super::super::prove(&words, &public, &[150 + seed; 32]) {
-                Ok(proof) => proof,
-                Err(why) => {
-                    eprintln!("S03 seed {seed}: the prover refused: {why}");
-                    continue;
-                }
+        let seeds: u16 = std::env::var("S03_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+        let (mut released, mut proofs, mut rows_ms) = (0, Vec::new(), Vec::new());
+        for seed in 0..seeds {
+            let entropy: [u8; 32] = core::array::from_fn(|i| (seed >> (8 * (i % 2))) as u8 ^ 0x5a);
+            let start = std::time::Instant::now();
+            let proof = super::super::prove(&words, &public, &entropy);
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            proofs.push(ms);
+            let Ok(proof) = proof else {
+                eprintln!("S03 seed {seed}: {ms:.0} ms, refused: {}", proof.unwrap_err());
+                continue;
             };
+            released += 1;
             let (m, d, i, n0, n1) =
                 transcript(PLAN, &program(), &public, &proof, RATE, true).unwrap();
             let tape = s03_tape(m, &d, &i, n0, n1);
-            for shared in [false, true] {
-                crate::clock::phases();
-                crate::clock::mark("start");
-                let shape = if shared { &SHARED } else { &S03 };
-                let report = rank(shape, &forms, plan.used_words(), &tape);
-                crate::clock::mark("screen: done");
-                let phases = crate::clock::phases();
-                let total: f64 = phases.iter().map(|p| p.1).sum();
-                let rows: f64 = phases
-                    .iter()
-                    .filter(|p| p.0.contains("make_rows") || p.0.contains("word responses"))
-                    .map(|p| p.1)
-                    .sum();
-                eprintln!(
-                    "S03 seed {seed} shared {shared}: {report:?}, screen {total:.1} ms, rows {rows:.1} ms"
-                );
-                passed[shared as usize] += report.is_ok() as usize;
-            }
+            crate::clock::phases();
+            crate::clock::mark("start");
+            let report = rank(&S03, &forms, plan.used_words(), &tape).unwrap();
+            crate::clock::mark("screen: done");
+            let phases = crate::clock::phases();
+            let rows: f64 = phases
+                .iter()
+                .filter(|p| p.0.contains("make_rows") || p.0.contains("word responses"))
+                .map(|p| p.1)
+                .sum();
+            rows_ms.push(rows);
+            eprintln!("S03 seed {seed}: {ms:.0} ms, parts {}, correction rows {rows:.1} ms", report.parts);
         }
-        eprintln!("S03 screens passed over 8 seeds: deployed {}, shared {}", passed[0], passed[1]);
+        let median = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap_or(0.0)
+        };
+        eprintln!(
+            "S03 over {seeds} seeds: released {released}, median proof {:.0} ms, median correction rows {:.1} ms",
+            median(&mut proofs),
+            median(&mut rows_ms)
+        );
     }
 
     /// Where a share-pair part vanishes, `2^(h-1)` to `2^h` of the domain
@@ -2341,8 +2276,10 @@ mod tests {
 
     /// The S03 packet and the screen's report at one fixed seed. A change
     /// to the prover, the transcript or the screen that moves either shows
-    /// here first. The values are those of the integrator runs of
-    /// 2026-12-17 05:38 and 05:46, before any change to the screen.
+    /// here first. The packet is that of the integrator runs of 2026-12-17
+    /// 05:38 and 05:46. The report's vector names the column of the first
+    /// costly generator `shared_kernel` takes (0); it was 319, the last odd
+    /// free column, until S03 took `shared_kernel` on 2026-12-17.
     #[test]
     fn s03_packet_and_screen_report_at_a_fixed_seed() {
         let s = sample([97; 32]);
@@ -2363,7 +2300,7 @@ mod tests {
                 report.vector,
                 report.high_positions
             ),
-            (247, 8256, 319, 1 << 19)
+            (247, 8256, 0, 1 << 19)
         );
     }
 
