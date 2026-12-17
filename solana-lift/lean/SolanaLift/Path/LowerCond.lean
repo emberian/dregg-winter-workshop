@@ -343,14 +343,16 @@ theorem liftW_sound (w : Nat → BitVec 64) (w32 : Bool) (l : SlabLin) (a : UInt
     rw [UInt64.toBitVec_shiftLeft, BitVec.shiftLeft_eq', h32]
     rfl
 
-/-- Assert the recorded condition. -/
-def compileCond (ver : Version) (ins : Inputs) : Cond → SlabM Unit
+/-- Assert the recorded condition, lowering its operands with sharing; returns the held forms
+for the rest of the path. -/
+def compileCond (ver : Version) (ins : Inputs) : Cond → SlabM Inputs
   | .jcc w32 c a b t => do
-    let x ← compileE ver ins a
-    let y ← compileE ver ins b
-    let x' ← liftW w32 x
-    let y' ← liftW w32 y
+    let x ← shareE ver ins a
+    let y ← shareE ver x.2 b
+    let x' ← liftW w32 x.1
+    let y' ← liftW w32 y.1
     jcc64W c x' y' t
+    return y.2
 
 /-- The conditions `compileCond` lowers when `keys` are held: both operands `Supported`. -/
 def CondSupported (keys : List E) : Cond → Bool
@@ -358,23 +360,25 @@ def CondSupported (keys : List E) : Cond → Bool
 
 theorem compileCond_noPub (ver : Version) (ins : Inputs) (c : Cond) : NoPub (compileCond ver ins c) := by
   cases c
-  exact NoPub.bind (compileE_noPub _ _ _) fun _ => NoPub.bind (compileE_noPub _ _ _) fun _ =>
-    NoPub.bind (liftW_noPub _ _) fun _ => NoPub.bind (liftW_noPub _ _) fun _ => jcc64W_noPub _ _ _ _
+  exact NoPub.bind (shareE_noPub _ _ _) fun _ => NoPub.bind (shareE_noPub _ _ _) fun _ =>
+    NoPub.bind (liftW_noPub _ _) fun _ => NoPub.bind (liftW_noPub _ _) fun _ =>
+    NoPub.bind (jcc64W_noPub _ _ _ _) fun _ => NoPub.pure _
 
-/-- **A lowered condition holds.** For every witness satisfying the rows, under held words that
+/-- **A lowered condition holds.** For every witness satisfying the rows, under held forms that
 hold their expressions' values in `ρ` (`hins`, discharged by the path circuit from its input
-words) and `ρ` of version `ver` (`hver`). -/
+words) and `ρ` of version `ver` (`hver`). The returned forms hold their values too. -/
 theorem compileCond_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
     (ins : Inputs) (hins : InputsHold w ρ ins) (c : Cond) (hs : CondSupported (ins.map Prod.fst) c = true) :
-    SlabSound w (compileCond ver ins c) (fun _ => c.holds ρ) := by
+    SlabSound w (compileCond ver ins c) (fun ins' => c.holds ρ ∧ Grows w ρ ins ins') := by
   cases c with
   | jcc w32 jc a b t =>
     simp only [CondSupported, Bool.and_eq_true] at hs
-    apply (compileE_sound w ver ρ hver ins hins a hs.1).step; intro x hx
-    apply (compileE_sound w ver ρ hver ins hins b hs.2).step; intro y hy
-    apply (liftW_sound w w32 x _ hx).step; intro x' hx'
-    apply (liftW_sound w w32 y _ hy).step; intro y' hy'
-    refine (jcc64W_sound w jc x' y' _ _ t hx' hy').weaken fun _ h => ?_
+    apply (shareE_sound w ver ρ hver ins hins a hs.1).step; intro x hx
+    apply (shareE_sound w ver ρ hver x.2 hx.2.1 b (Supported_mono hx.2.2 b hs.2)).step; intro y hy
+    apply (liftW_sound w w32 x.1 _ hx.1).step; intro x' hx'
+    apply (liftW_sound w w32 y.1 _ hy.1).step; intro y' hy'
+    apply (jcc64W_sound w jc x' y' _ _ t hx' hy').step; intro _ h
+    refine SlabSound.pure w _ ⟨?_, hx.2.trans hy.2⟩
     show evalJcc w32 jc (a.eval ρ) (b.eval ρ) = t
     unfold evalJcc
     cases w32

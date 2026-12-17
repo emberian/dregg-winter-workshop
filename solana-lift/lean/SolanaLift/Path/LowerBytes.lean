@@ -30,16 +30,18 @@ set_option autoImplicit false
 
 /-! ## Held words -/
 
-/-- Expressions the circuit holds as words: the expression and the word's index. -/
-abbrev Inputs := List (E × Nat)
+/-- Expressions the circuit already holds, each with a form holding its value: the atoms'
+public words, and every node already lowered. -/
+abbrev Inputs := List (E × SlabLin)
 
-def Inputs.find (ins : Inputs) (e : E) : Option Nat := (ins.find? (fun p => decide (p.1 = e))).map (·.2)
+def Inputs.find (ins : Inputs) (e : E) : Option SlabLin :=
+  (ins.find? (fun p => decide (p.1 = e))).map (·.2)
 
-/-- Every held word holds its expression's value. -/
+/-- Every held form holds its expression's value. -/
 def InputsHold (w : Nat → BitVec 64) (ρ : Env) (ins : Inputs) : Prop :=
-  ∀ e i, (e, i) ∈ ins → w i = (e.eval ρ).toBitVec
+  ∀ e l, (e, l) ∈ ins → l.eval w = (e.eval ρ).toBitVec
 
-theorem Inputs.find_mem {ins : Inputs} {e : E} {i : Nat} (h : ins.find e = some i) :
+theorem Inputs.find_mem {ins : Inputs} {e : E} {i : SlabLin} (h : ins.find e = some i) :
     (e, i) ∈ ins := by
   unfold Inputs.find at h
   obtain ⟨⟨e', i'⟩, hf, rfl⟩ := Option.map_eq_some_iff.mp h
@@ -60,13 +62,13 @@ theorem Inputs.not_mem_of_find {ins : Inputs} {e : E} (h : ins.find e = none) :
   exact absurd (decide_eq_true rfl) (h _ hm2)
 
 theorem Inputs.find_of_mem {ins : Inputs} {e : E} (h : e ∈ ins.map Prod.fst) :
-    ∃ i, ins.find e = some i := by
+    ∃ i : SlabLin, ins.find e = some i := by
   cases hf : ins.find e with
   | some i => exact ⟨i, rfl⟩
   | none => exact absurd h (Inputs.not_mem_of_find hf)
 
 theorem InputsHold.find {w : Nat → BitVec 64} {ρ : Env} {ins : Inputs} (h : InputsHold w ρ ins)
-    {e : E} {i : Nat} (hf : ins.find e = some i) : w i = (e.eval ρ).toBitVec :=
+    {e : E} {i : SlabLin} (hf : ins.find e = some i) : i.eval w = (e.eval ρ).toBitVec :=
   h e i (Inputs.find_mem hf)
 
 /-! ## Little-endian assembly -/
@@ -180,15 +182,15 @@ theorem catW_sound (w : Nat → BitVec 64) : ∀ (k : Nat) (ps : List (SlabLin �
 /-! ## Input reads -/
 
 /-- The held words of input bytes `o, …, o + n - 1`, when all are held. -/
-def bytesFrom (ins : Inputs) (o : Nat) : Nat → Option (List Nat)
+def bytesFrom (ins : Inputs) (o : Nat) : Nat → Option (List SlabLin)
   | 0 => some []
   | n + 1 => do
     let i ← ins.find (.byte o)
     let r ← bytesFrom ins (o + 1) n
     pure (i :: r)
 
-theorem bytesFrom_spec {ins : Inputs} : ∀ {o n : Nat} {is : List Nat}, bytesFrom ins o n = some is →
-    is.length = n ∧ ∀ k, k < n → ins.find (.byte (o + k)) = some (is.getD k 0)
+theorem bytesFrom_spec {ins : Inputs} : ∀ {o n : Nat} {is : List SlabLin}, bytesFrom ins o n = some is →
+    is.length = n ∧ ∀ k, k < n → ins.find (.byte (o + k)) = some (is.getD k SlabLin.zero)
   | _, 0, is, h => by
     simp only [bytesFrom, Option.some.injEq] at h
     subst h; exact ⟨rfl, fun k hk => absurd hk (Nat.not_lt_zero k)⟩
@@ -226,7 +228,7 @@ theorem bytesFrom_of_held {ins : Inputs} : ∀ {o n : Nat}, bytesHeld (ins.map P
     rfl
 
 /-- The parts of an input read: the bytes' held words, each a byte. -/
-def byteParts (is : List Nat) : List (SlabLin × Bool) := is.map fun i => (SlabLin.word i, true)
+def byteParts (is : List SlabLin) : List (SlabLin × Bool) := is.map fun i => (i, true)
 
 theorem byte_lt (x : UInt8) : x.toUInt64.toBitVec.toNat < 256 := by
   rw [UInt8.toBitVec_toUInt64, BitVec.toNat_setWidth]
@@ -234,7 +236,7 @@ theorem byte_lt (x : UInt8) : x.toUInt64.toBitVec.toNat < 256 := by
   omega
 
 theorem readBytes_val (w : Nat → BitVec 64) (ρ : Env) (ins : Inputs) (hins : InputsHold w ρ ins)
-    (wd : MemWidth) (o : Nat) (is : List Nat) (h : bytesFrom ins o wd.bytes.toNat = some is) :
+    (wd : MemWidth) (o : Nat) (is : List SlabLin) (h : bytesFrom ins o wd.bytes.toNat = some is) :
     catVal 0 ((byteParts is).map (·.1.eval w)) = (readInput ρ.input wd o).toBitVec ∧
       ∀ p ∈ byteParts is, p.2 = true → (p.1.eval w).toNat < 256 := by
   obtain ⟨hl, hk⟩ := bytesFrom_spec h
@@ -249,7 +251,7 @@ theorem readBytes_val (w : Nat → BitVec 64) (ρ : Env) (ins : Inputs) (hins : 
     have := hins.find (hk k hk')
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hkl] at this
     simp only [Option.getD_some] at this
-    rw [eval_word, this]
+    rw [this]
     rfl
   refine ⟨BitVec.eq_of_getLsbD_eq fun t ht => ?_, ?_⟩
   · rw [catVal_bit _ 0 t ht, readInput_bit]
@@ -258,7 +260,7 @@ theorem readBytes_val (w : Nat → BitVec 64) (ρ : Env) (ins : Inputs) (hins : 
       List.length_map, byteParts, hl]
     by_cases h1 : t < 8 * wd.bytes.toNat
     · simp only [h1, decide_true, Bool.true_and]
-      rw [show List.map (fun p => p.1.eval w) (List.map (fun i => (SlabLin.word i, true)) is) =
+      rw [show List.map (fun p => p.1.eval w) (List.map (fun i => (i, true)) is) =
         (byteParts is).map (·.1.eval w) from rfl, hval (t / 8) (by omega), u8_to64_bit]
       simp [show t % 8 < 8 by omega]
     · simp [h1]
@@ -266,7 +268,6 @@ theorem readBytes_val (w : Nat → BitVec 64) (ρ : Env) (ins : Inputs) (hins : 
     simp only [byteParts, List.mem_map] at hp
     obtain ⟨i, hi, rfl⟩ := hp
     obtain ⟨k, hk', rfl⟩ := List.getElem_of_mem hi
-    rw [eval_word]
     have := hins.find (hk k (by omega))
     rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hk'] at this
     simp only [Option.getD_some] at this

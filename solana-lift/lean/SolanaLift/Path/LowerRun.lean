@@ -14,7 +14,7 @@ row beyond its binding. Unwritten cells are no outputs: they are the input's byt
 `lowerPath_run`: for every program, path and witness, if the lowering built the circuit and the
 witness satisfies it with first public words the path's atoms on input `b` and register 2 `r2`,
 then the reference machine's run from `scenarioVm loaded prog b cu r2` halts successfully with
-register 0 the first output word, every written byte the corresponding byte of its output word,
+register 0 the first output, every written byte the corresponding byte of its output word,
 and every other byte of the input region `b`'s.
 -/
 
@@ -128,7 +128,8 @@ receiver discharges the rest from its input `b`, register 2 `r2` and units `cu`:
 words are the path's atoms on `b` and `r2`).
 
 Then the reference machine halts successfully from `scenarioVm loaded prog b cu r2` in a state
-whose register 0 is the first output word, whose units are `cu` less the path's charge, whose
+whose register 0 is the first output (`PathSpec.outputs`: a constant output is its constant and
+has no public word), whose units are `cu` less the path's charge, whose
 input region keeps its size, holds byte `i` of the `k`-th written region's output word at that
 region's offset plus `i`, and holds `b`'s byte at every offset no store of the path covers. -/
 theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : SyscallHandler}
@@ -146,13 +147,13 @@ theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysca
       (runSpec (entryCtx loaded prog size known) final conds).atoms) :
     ∃ out k, (∀ F, runFuel prog sys (k + F) (scenarioVm loaded prog b cu r2) = .halt .ok out) ∧
       out.regs[0]!.toBitVec =
-        pubIo.getD (runSpec (entryCtx loaded prog size known) final conds).atoms.length 0#64 ∧
+        ((runSpec (entryCtx loaded prog size known) final conds).outputs pubIo).getD 0 0#64 ∧
       out.cu.toInt = cu.toInt - final.used ∧
       out.mem.input.data.size = size ∧
       (∀ k, k < (writes final).length → ∀ i, i < ((writes final).getD k (0, .b1)).2.bytes.toNat →
         ((writes final).getD k (0, .b1)).1 + i < size →
         (out.mem.input.data.get! (((writes final).getD k (0, .b1)).1 + i)).toBitVec =
-          (pubIo.getD ((runSpec (entryCtx loaded prog size known) final conds).atoms.length + 1 + k)
+          (((runSpec (entryCtx loaded prog size known) final conds).outputs pubIo).getD (k + 1)
             0#64).extractLsb' (8 * i) 8) ∧
       (∀ j, j < size → (∀ p ∈ writes final, ¬ (p.1 ≤ j ∧ j < p.1 + p.2.bytes.toNat)) →
         out.mem.input.data.get! j = b.get! j) := by
@@ -161,7 +162,6 @@ theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysca
     path_run slots hsys ran cu r2 hsize hknown hbud hconds
   refine ⟨out, k, hrun, ?_, hcu, hsz, ?_, ?_⟩
   · have := houts 0 (by simp [runSpec])
-    rw [Nat.add_zero] at this
     rw [this, hr0]
     rfl
   · intro m hm i hi hsz'
@@ -172,8 +172,7 @@ theorem lowerPath_run {loaded : LoadedElf} {prog : VerifiedProgram} {sys : Sysca
         pieceE (entryCtx loaded prog size known) final (writes final)[m] := by
       simp [runSpec, List.getD_eq_getElem?_getD, hm]
     have := houts (m + 1) (by simp [runSpec]; omega)
-    have e : ∀ n : Nat, n + 1 + m = n + (m + 1) := fun n => by omega
-    rw [e, this, hout, pieceE_byte _ _ _ _ i hi, hbytes _ hsz']
+    rw [this, hout, pieceE_byte _ _ _ _ i hi, hbytes _ hsz']
   · intro j hj hcov
     rw [hbytes j hj]
     exact unwritten_cell loaded prog r2 hknown final j hcov

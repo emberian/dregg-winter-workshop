@@ -28,8 +28,9 @@ Not lowered yet: `endian` `be16`, `be32`, `be64`; `lsh`, `rsh` by a register (bo
 `arsh` (both widths); `sdiv`, `smod` (both widths); `shmul`; a `byte j` or `var i` that is not
 held.
 
-Every occurrence of a shared subexpression is compiled again: the executor's expressions are
-trees whose subtrees repeat when a register is read twice.
+The executor's expressions are trees whose subtrees repeat when a register is read twice.
+`shareE` lowers each distinct subexpression once and holds its form for later uses
+(`shareE_sound`); a path threads its held forms through all its conditions and outputs.
 -/
 
 namespace SolanaLift.Path
@@ -73,7 +74,7 @@ def whenW (c : Prop) [Decidable c] (m : SlabM SlabLin) : SlabM SlabLin :=
 
 def compileE (ver : Version) (ins : Inputs) (e : E) : SlabM SlabLin :=
   match ins.find e with
-  | some i => pure (SlabLin.word i)
+  | some l => pure l
   | none => match e with
     | .k v => pure (SlabLin.const v.toBitVec)
     | .rd wd o =>
@@ -170,7 +171,7 @@ theorem compileE_cases (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (ins :
   | some i =>
     unfold compileE
     rw [hf]
-    exact SlabSound.pure w _ (by rw [eval_word]; exact hins.find hf)
+    exact SlabSound.pure w _ (hins.find hf)
   | none => exact hnode hf
 
 theorem supported_node {ins : Inputs} {e : E} (hf : ins.find e = none) (b : Bool)
@@ -300,5 +301,233 @@ theorem compileE_noPub (ver : Version) (ins : Inputs) (e : E) : NoPub (compileE 
     · exact NoPub.bind (compileE_noPub ver ins _) fun _ => endianW_noPub _ _
     · exact NoPub.pure _
 termination_by sizeOf e
+
+/-! ## Sharing
+
+`shareE` lowers each distinct subexpression once: it lowers the children first, then the node,
+and holds the node's form in `ins` from then on (a form, not a committed word: reusing it costs
+nothing). A path threads one `ins` through all its conditions and outputs. -/
+
+theorem bytesHeld_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') (o n : Nat)
+    (h : bytesHeld keys o n = true) : bytesHeld keys' o n = true := by
+  simp only [bytesHeld, List.all_eq_true, decide_eq_true_eq] at h ⊢
+  exact fun x hx => hk _ (h x hx)
+
+theorem Supported_mono {keys keys' : List E} (hk : ∀ k ∈ keys, k ∈ keys') :
+    ∀ e : E, Supported keys e = true → Supported keys' e = true
+  | .k _, _ => rfl
+  | .var _, h | .byte _, h => by
+    simp only [Supported, decide_eq_true_eq] at h ⊢; exact hk _ h
+  | .rd wd o, h => by
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq] at h ⊢
+    exact h.imp (hk _) (bytesHeld_mono hk o _)
+  | .bsel i v, h => by
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
+    exact h.imp (hk _) fun h => ⟨h.1, Supported_mono hk v h.2⟩
+  | .cat wd b0 b1 b2 b3 b4 b5 b6 b7, h => by
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
+    refine h.imp (hk _) fun h => ?_
+    obtain ⟨⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := h
+    exact ⟨⟨⟨⟨⟨⟨⟨Supported_mono hk b0 h0, h1.imp id (Supported_mono hk b1)⟩,
+      h2.imp id (Supported_mono hk b2)⟩, h3.imp id (Supported_mono hk b3)⟩,
+      h4.imp id (Supported_mono hk b4)⟩, h5.imp id (Supported_mono hk b5)⟩,
+      h6.imp id (Supported_mono hk b6)⟩, h7.imp id (Supported_mono hk b7)⟩
+  | .alu w32 imm op a b, h => by
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
+    exact h.imp (hk _) fun h => ⟨⟨h.1.1, Supported_mono hk a h.1.2⟩, Supported_mono hk b h.2⟩
+  | .endian kd a, h => by
+    simp only [Supported, Bool.or_eq_true, decide_eq_true_eq, Bool.and_eq_true] at h ⊢
+    exact h.imp (hk _) fun h => ⟨h.1, Supported_mono hk a h.2⟩
+
+/-- `ins'` holds what `ins` holds, and its forms hold their values. -/
+def Grows (w : Nat → BitVec 64) (ρ : Env) (ins ins' : Inputs) : Prop :=
+  InputsHold w ρ ins' ∧ ∀ k ∈ ins.map Prod.fst, k ∈ ins'.map Prod.fst
+
+theorem Grows.refl {w : Nat → BitVec 64} {ρ : Env} {ins : Inputs} (h : InputsHold w ρ ins) :
+    Grows w ρ ins ins := ⟨h, fun _ h => h⟩
+
+theorem Grows.trans {w : Nat → BitVec 64} {ρ : Env} {a b c : Inputs} (h1 : Grows w ρ a b)
+    (h2 : Grows w ρ b c) : Grows w ρ a c := ⟨h2.1, fun k hk => h2.2 k (h1.2 k hk)⟩
+
+/-- `m` when `c`, else `ins` unchanged. -/
+def whenI (c : Prop) [Decidable c] (m : SlabM Inputs) (ins : Inputs) : SlabM Inputs :=
+  if c then m else pure ins
+
+mutual
+def shareE (ver : Version) (ins : Inputs) (e : E) : SlabM (SlabLin × Inputs) :=
+  match ins.find e with
+  | some l => pure (l, ins)
+  | none => shareKids ver ins e >>= fun ins' =>
+      compileE ver ins' e >>= fun l => pure (l, (e, l) :: ins')
+termination_by (sizeOf e, 1)
+
+/-- The children of a node, lowered with sharing, in the order `compileE` reads them. -/
+def shareKids (ver : Version) (ins : Inputs) : E → SlabM Inputs
+  | .bsel _ v => shareE ver ins v >>= fun r => pure r.2
+  | .alu _ _ _ a b => shareE ver ins a >>= fun r => shareE ver r.2 b >>= fun r' => pure r'.2
+  | .endian _ a => shareE ver ins a >>= fun r => pure r.2
+  | .cat wd b0 b1 b2 b3 b4 b5 b6 b7 =>
+    shareE ver ins b0 >>= fun r =>
+    whenI (1 < wd.bytes.toNat) (shareE ver r.2 b1 >>= fun r => pure r.2) r.2 >>= fun i1 =>
+    whenI (2 < wd.bytes.toNat) (shareE ver i1 b2 >>= fun r => pure r.2) i1 >>= fun i2 =>
+    whenI (3 < wd.bytes.toNat) (shareE ver i2 b3 >>= fun r => pure r.2) i2 >>= fun i3 =>
+    whenI (4 < wd.bytes.toNat) (shareE ver i3 b4 >>= fun r => pure r.2) i3 >>= fun i4 =>
+    whenI (5 < wd.bytes.toNat) (shareE ver i4 b5 >>= fun r => pure r.2) i4 >>= fun i5 =>
+    whenI (6 < wd.bytes.toNat) (shareE ver i5 b6 >>= fun r => pure r.2) i5 >>= fun i6 =>
+    whenI (7 < wd.bytes.toNat) (shareE ver i6 b7 >>= fun r => pure r.2) i6
+  | .k _ | .var _ | .byte _ | .rd _ _ => pure ins
+termination_by e => (sizeOf e, 0)
+end
+
+theorem whenI_noPub (c : Prop) [Decidable c] (m : SlabM Inputs) (ins : Inputs) (h : NoPub m) :
+    NoPub (whenI c m ins) := by
+  unfold whenI; split
+  · exact h
+  · exact NoPub.pure _
+
+mutual
+theorem shareE_noPub (ver : Version) (ins : Inputs) (e : E) : NoPub (shareE ver ins e) := by
+  unfold shareE
+  split
+  · exact NoPub.pure _
+  · exact NoPub.bind (shareKids_noPub ver ins e) fun _ =>
+      NoPub.bind (compileE_noPub _ _ _) fun _ => NoPub.pure _
+termination_by (sizeOf e, 1)
+
+theorem shareKids_noPub (ver : Version) (ins : Inputs) (e : E) : NoPub (shareKids ver ins e) := by
+  match e with
+  | .bsel _ v =>
+    rw [shareKids]
+    exact NoPub.bind (shareE_noPub ver ins v) fun _ => NoPub.pure _
+  | .alu _ _ _ a b =>
+    rw [shareKids]
+    exact NoPub.bind (shareE_noPub ver ins a) fun r =>
+      NoPub.bind (shareE_noPub ver r.2 b) fun _ => NoPub.pure _
+  | .endian _ a =>
+    rw [shareKids]
+    exact NoPub.bind (shareE_noPub ver ins a) fun _ => NoPub.pure _
+  | .cat wd b0 b1 b2 b3 b4 b5 b6 b7 =>
+    rw [shareKids]
+    exact NoPub.bind (shareE_noPub ver ins b0) fun r =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver r.2 b1) fun _ => NoPub.pure _))
+      fun i1 =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i1 b2) fun _ => NoPub.pure _))
+      fun i2 =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i2 b3) fun _ => NoPub.pure _))
+      fun i3 =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i3 b4) fun _ => NoPub.pure _))
+      fun i4 =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i4 b5) fun _ => NoPub.pure _))
+      fun i5 =>
+      NoPub.bind (whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i5 b6) fun _ => NoPub.pure _))
+      fun i6 =>
+      whenI_noPub _ _ _ (NoPub.bind (shareE_noPub ver i6 b7) fun _ => NoPub.pure _)
+  | .k _ | .var _ | .byte _ | .rd _ _ => rw [shareKids]; exact NoPub.pure _
+termination_by (sizeOf e, 0)
+end
+
+theorem whenI_grows (w : Nat → BitVec 64) (ρ : Env) (c : Prop) [Decidable c] (m : SlabM Inputs)
+    (ins0 ins : Inputs) (hg : Grows w ρ ins0 ins)
+    (hm : c → SlabSound w m (fun i => Grows w ρ ins0 i)) :
+    SlabSound w (whenI c m ins) (fun i => Grows w ρ ins0 i) := by
+  unfold whenI
+  by_cases hc : c
+  · rw [if_pos hc]; exact hm hc
+  · rw [if_neg hc]; exact SlabSound.pure w _ hg
+
+mutual
+/-- **Sharing keeps every value.** Under the hypotheses of `compileE_sound`, the form `shareE`
+returns holds the expression's value, and the inputs it returns hold what they held before and
+every form they hold holds its value. -/
+theorem shareE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
+    (ins : Inputs) (hins : InputsHold w ρ ins) (e : E) (hs : Supported (ins.map Prod.fst) e = true) :
+    SlabSound w (shareE ver ins e)
+      (fun r => r.1.eval w = (e.eval ρ).toBitVec ∧ Grows w ρ ins r.2) := by
+  unfold shareE
+  split
+  · rename_i l hf
+    exact SlabSound.pure w _ ⟨hins.find hf, Grows.refl hins⟩
+  · rename_i hf
+    apply (shareKids_sound w ver ρ hver ins hins e hf hs).step; intro i hi
+    apply (compileE_sound w ver ρ hver i hi.1 e (Supported_mono hi.2 e hs)).step; intro l hl
+    refine SlabSound.pure w _ ⟨hl, ?_, ?_⟩
+    · intro e' l' hm
+      rcases List.mem_cons.mp hm with he | hm
+      · cases he; exact hl
+      · exact hi.1 e' l' hm
+    · intro k hk
+      exact List.mem_cons_of_mem _ (hi.2 k hk)
+termination_by (sizeOf e, 1)
+
+/-- The children of a supported node are lowered with their values kept. -/
+theorem shareKids_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
+    (ins : Inputs) (hins : InputsHold w ρ ins) (e : E) (hf : ins.find e = none)
+    (hs : Supported (ins.map Prod.fst) e = true) :
+    SlabSound w (shareKids ver ins e) (fun i => Grows w ρ ins i) := by
+  have hnd := supported_node hf
+  match e, hs with
+  | .bsel i v, hs =>
+    have hb := hnd _ (by simpa only [Supported] using hs)
+    simp only [Bool.and_eq_true] at hb
+    rw [shareKids]
+    apply (shareE_sound w ver ρ hver ins hins v hb.2).step; intro r hr
+    exact SlabSound.pure w _ hr.2
+  | .alu w32 imm op a b, hs =>
+    have hb := hnd _ (by simpa only [Supported] using hs)
+    simp only [Bool.and_eq_true] at hb
+    rw [shareKids]
+    apply (shareE_sound w ver ρ hver ins hins a hb.1.2).step; intro r hr
+    apply (shareE_sound w ver ρ hver r.2 hr.2.1 b (Supported_mono hr.2.2 b hb.2)).step
+    intro r' hr'
+    exact SlabSound.pure w _ (hr.2.trans hr'.2)
+  | .endian kd a, hs =>
+    have hb := hnd _ (by simpa only [Supported] using hs)
+    simp only [Bool.and_eq_true] at hb
+    rw [shareKids]
+    apply (shareE_sound w ver ρ hver ins hins a hb.2).step; intro r hr
+    exact SlabSound.pure w _ hr.2
+  | .cat wd b0 b1 b2 b3 b4 b5 b6 b7, hs =>
+    have hb := hnd _ (by simpa only [Supported] using hs)
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
+      Nat.not_lt] at hb
+    obtain ⟨⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hb
+    have hs' : ∀ {k : Nat} {b : E}, (wd.bytes.toNat ≤ k ∨ Supported (ins.map Prod.fst) b = true) →
+        k < wd.bytes.toNat → Supported (ins.map Prod.fst) b = true :=
+      fun h hk => h.resolve_left (by omega)
+    rw [shareKids]
+    apply (shareE_sound w ver ρ hver ins hins b0 h0).step; intro r hr
+    apply (whenI_grows w ρ _ _ ins r.2 hr.2 fun c =>
+      (shareE_sound w ver ρ hver r.2 hr.2.1 b1 (Supported_mono hr.2.2 b1 (hs' h1 c))).step
+        fun r' hr' => SlabSound.pure w _ (hr.2.trans hr'.2)).step
+    intro i1 g1
+    apply (whenI_grows w ρ _ _ ins i1 g1 fun c =>
+      (shareE_sound w ver ρ hver i1 g1.1 b2 (Supported_mono g1.2 b2 (hs' h2 c))).step
+        fun r' hr' => SlabSound.pure w _ (g1.trans hr'.2)).step
+    intro i2 g2
+    apply (whenI_grows w ρ _ _ ins i2 g2 fun c =>
+      (shareE_sound w ver ρ hver i2 g2.1 b3 (Supported_mono g2.2 b3 (hs' h3 c))).step
+        fun r' hr' => SlabSound.pure w _ (g2.trans hr'.2)).step
+    intro i3 g3
+    apply (whenI_grows w ρ _ _ ins i3 g3 fun c =>
+      (shareE_sound w ver ρ hver i3 g3.1 b4 (Supported_mono g3.2 b4 (hs' h4 c))).step
+        fun r' hr' => SlabSound.pure w _ (g3.trans hr'.2)).step
+    intro i4 g4
+    apply (whenI_grows w ρ _ _ ins i4 g4 fun c =>
+      (shareE_sound w ver ρ hver i4 g4.1 b5 (Supported_mono g4.2 b5 (hs' h5 c))).step
+        fun r' hr' => SlabSound.pure w _ (g4.trans hr'.2)).step
+    intro i5 g5
+    apply (whenI_grows w ρ _ _ ins i5 g5 fun c =>
+      (shareE_sound w ver ρ hver i5 g5.1 b6 (Supported_mono g5.2 b6 (hs' h6 c))).step
+        fun r' hr' => SlabSound.pure w _ (g5.trans hr'.2)).step
+    intro i6 g6
+    exact whenI_grows w ρ _ _ ins i6 g6 fun c =>
+      (shareE_sound w ver ρ hver i6 g6.1 b7 (Supported_mono g6.2 b7 (hs' h7 c))).step
+        fun r' hr' => SlabSound.pure w _ (g6.trans hr'.2)
+  | .k _, _ => rw [shareKids]; exact SlabSound.pure w _ (Grows.refl hins)
+  | .var _, _ => rw [shareKids]; exact SlabSound.pure w _ (Grows.refl hins)
+  | .byte _, _ => rw [shareKids]; exact SlabSound.pure w _ (Grows.refl hins)
+  | .rd _ _, _ => rw [shareKids]; exact SlabSound.pure w _ (Grows.refl hins)
+termination_by (sizeOf e, 0)
+end
 
 end SolanaLift.Path
