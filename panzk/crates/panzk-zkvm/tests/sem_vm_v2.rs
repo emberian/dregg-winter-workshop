@@ -813,9 +813,9 @@ fn scenario7_oblivious_cond_sclk_hides_branches_and_loop_trip_counts() {
     assert_eq!(proof_a.regions.inner().num_regions(), 5);
     assert_eq!(proof_b.regions.inner().num_regions(), 5);
     assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
-    assert_eq!(proof_a.regions.inner().byte_len(), proof_b.regions.inner().byte_len());
     assert_eq!(proof_a.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>(), proof_b.regions.inner().inners.iter().map(Vec::len).collect::<Vec<_>>());
-    assert_eq!((proof_a.regions.products().len(), proof_b.regions.products().len()), (4, 4));
+    // One product a region of the batch: the entry's and the four regions'.
+    assert_eq!((proof_a.regions.products().len(), proof_b.regions.products().len()), (5, 5));
     assert_eq!((proof_a.exec_links.len(), proof_b.exec_links.len()), (1, 1));
     assert_eq!(proof_a.exec_links[0].inner().byte_len(), proof_b.exec_links[0].inner().byte_len());
     assert_eq!(proof_a.exec_links[0].added_bytes(), proof_b.exec_links[0].added_bytes());
