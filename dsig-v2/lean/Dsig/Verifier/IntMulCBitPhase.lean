@@ -28,6 +28,9 @@ set_option linter.unusedSectionVars false
 
 variable {F : Type} [LawfulIntegralDomain F] [DecidableEq F] {env : Env F}
 
+local infixl:65 " ⊟ " => IntMulC.Ops.sub
+local infixl:70 " ⊠ " => IntMulC.Ops.mul
+
 section Defs
 
 variable (env)
@@ -40,6 +43,17 @@ noncomputable def bT23 (t3 : Tok env) : Tok env :=
       (IntMulC.gOf (Model env)))
     (IntMulC.Ops.len (H := Model env) (bT17 env t3)) (IntMulC.Ops.len (H := Model env) (bT15 env t3))
     (IntMulC.Ops.len (H := Model env) (bT20 env t3))
+
+/-- The segment check: the segment gather's last claim against `Ω~(ρ_w)` times the segment value. -/
+noncomputable def bT24 (t3 : Tok env) : Tok env :=
+  IntMulC.Ops.assertZero (bT23 env t3)
+    ((IntMulC.Ops.get (bT23 env t3) (IntMulC.Ops.len (H := Model env) (bT20 env t3) - 1) : Model env) ⊟
+      IntMulC.top (H := Model env) (bT23 env t3) ⊠
+        IntMulC.Ops.get (bT23 env t3) (IntMulC.Ops.len (H := Model env) (bT21 env t3)))
+
+/-- The segment value, message `18`. -/
+noncomputable def svv (t3 : Tok env) : F :=
+  (env.P (env.ch.take ((b2Fn env t3).d + 7 + (decode env.w).m)) 18).getD 0 zero
 
 /-- Where tree `k`'s leaf point sits in the second batch's final state. -/
 noncomputable def lp1 (t3 : Tok env) (k : Nat) : Nat :=
@@ -191,16 +205,57 @@ theorem leafPt1_eq (hS1 : ((decode env.w).n + (decode env.w).D1) + (decode env.w
 `ρ_w` of `Plan.segRuns`' `Ω` at the claims the second batch leaves, `η` and `θ`. -/
 theorem bT23_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT23 env t3 = St.mk ((bT22 env t3).s ++ L ++
     [mle (((decode env.w).segRuns env.g).omega ((decode env.w).words seg) (bt1, colOutAt env t3 bt) (etv env t3)
-      (thv env t3)) (rwv env t3)]) (bT22 env t3).d (bT22 env t3).ok := by
+      (thv env t3)) (rwv env t3)]) (bT22 env t3).d (bT22 env t3).ok ∧ L.length ≤ 2 ^ 38 := by
   have hN8 := hN8 hW t3 h hL hN
   have hR := reads22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
   have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
   unfold bT23
   rw [len_def, len_def, len_def, len_def, len_def, gOf_eq (env := env), twistPos_eq hW t3 h hL hN8 _ (Nat.le_refl _)]
-  obtain ⟨L, hL'⟩ := omegaAt_eq hW (bT22 env t3) hR (by omega) (sb0 env t3) (sb1 env t3)
+  obtain ⟨L, hL', hl⟩ := omegaAt_eq hW (bT22 env t3) hR (by omega) (sb0 env t3) (sb1 env t3)
     (fun t _ => leafPt_eq hW t3 h hL t) (fun k _ => leafPt1_eq hW t3 h hL cap bt1 hbt1 hLb hbt1.1 k) (by omega)
   rw [hL', segOmega_mle _ _ (decode_OK _ hW) seg _ _ _ _ (rwv_length hW t3 (by omega) hNb)]
-  exact ⟨L, rfl⟩
+  exact ⟨L, rfl, hl⟩
+
+/-- **The segment check**: `t24` keeps `t23`'s list and challenges and conjoins `segFinal`'s
+equation: the segment gather's last claim is `Ω~(ρ_w)` times the sent segment value. -/
+theorem bT24_eq (seg : Nat → BitVec 64) : ∃ L : List F, bT24 env t3 = St.mk ((bT22 env t3).s ++ L ++
+    [mle (((decode env.w).segRuns env.g).omega ((decode env.w).words seg) (bt1, colOutAt env t3 bt) (etv env t3)
+      (thv env t3)) (rwv env t3)]) ((b2Fn env t3).d + 7 + (decode env.w).m)
+    ((b2Fn env t3).ok && decide (scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3)
+      = mul (mle (((decode env.w).segRuns env.g).omega ((decode env.w).words seg) (bt1, colOutAt env t3 bt)
+        (etv env t3) (thv env t3)) (rwv env t3)) (svv env t3))) := by
+  have hK := K_lt20 hW; have hG := G_lt hW; have hm := m_le hW
+  have hL40 : (b2Fn env t3).s.length < 2 ^ 40 := by omega
+  have l22 := len22 hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb
+  have l20 := bT20_len hW t3 hL40 hNb
+  have l19 := bT19_len hW t3 hL40 hNb
+  have l17 := bT17_len hW t3 hL40 (by omega)
+  have l16 := bT16_len hW t3 hL40 (by omega)
+  have e22 := bT22_eq hW t3 hL40 hNb
+  have e21 := bT21_eq hW t3 hL40 hNb
+  have hrw := rwv_length hW t3 hL40 hNb
+  have l21 : (bT21 env t3).s.length = (bT20 env t3).s.length + (decode env.w).m := by rw [e21]; simp [hrw]
+  obtain ⟨L, hL', hl⟩ := bT23_eq hW t3 h hL hN cap hcap bt bt1 hbt hbt1 hLb hNb seg
+  have hd22 := bT22_eq hW t3 hL40 hNb
+  have l22' : (bT22 env t3).s.length = (bT21 env t3).s.length + 1 := by rw [e22]; simp
+  have g1 : (bT23 env t3).s.getD ((bT20 env t3).s.length - 1) zero = scRunC (segQ env t3) 2 [] (fsv env t3) (rwv env t3) := by
+    rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e22, getD_left _ _ _ (by omega), e21,
+      getD_left _ _ _ (by omega), show (bT20 env t3).s.length - 1 = (bT19 env t3).s.length + 4 * (decode env.w).m by omega,
+      bT20_claim hW t3 hL40 hNb]
+  have g2 : (bT23 env t3).s.getD (bT21 env t3).s.length zero = svv env t3 := by
+    rw [hL', List.append_assoc, getD_left _ _ _ (by omega), e22, getD_concat _ _ _ rfl]; rfl
+  have g3 : (IntMulC.top (H := Model env) (bT23 env t3) : F) = mle (((decode env.w).segRuns env.g).omega
+      ((decode env.w).words seg) (bt1, colOutAt env t3 bt) (etv env t3) (thv env t3)) (rwv env t3) := by
+    rw [hL']; exact top_eq (St.mk ((bT22 env t3).s ++ L) _ _) _ (by simp; omega)
+  refine ⟨L, ?_⟩
+  have hp1 : (UInt64.ofNat (bT20 env t3).s.length - 1).toNat = (bT20 env t3).s.length - 1 := by
+    rw [u_sub (by rw [u_ofNat (by omega)]; simp; omega), u_ofNat (by omega)]; rfl
+  have hp2 : (UInt64.ofNat (bT21 env t3).s.length).toNat = (bT21 env t3).s.length := u_ofNat (by omega)
+  unfold bT24
+  rw [assertZero_def]
+  simp only [sub_def, mul_def, get_def, len_def, hp1, hp2, g1, g2, g3, decide_sub_eq]
+  rw [hL']
+  simp only [hd22, LawfulIntegralDomain.sub_eq_zero_iff]
 
 end Reads
 
