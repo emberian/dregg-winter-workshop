@@ -1215,7 +1215,10 @@ impl UniformPlan {
     /// the module's header. `claims` and `words` are the opening's (committed indices); nothing of
     /// the table is read.
     pub fn general_position(&self, claims: &[(Vec<BinExt>, BinExt)], words: Option<&WordClaim>, coins: &OpeningCoins) -> bool {
+        // `DSIG_PCS_TRACE=1`: the family (syzygies, their rows' lanes and rounds) and the rank.
+        let mut trace = PhaseTrace::start();
         let Some(family) = self.family(claims, words, coins) else { return false };
+        trace.lap(format_args!("general position: family of {} members", family.members.len()));
         // The sum-check ties the lanes and rounds to the stage's polynomial by one relation: its
         // claim after the stage is a function of that polynomial, and it is a combination of the
         // lanes and rounds in which the last round's `c0` has coefficient one, so the relation is
@@ -1240,7 +1243,10 @@ impl UniformPlan {
                 }
             });
         }
-        mat.forward_rank(need) == target_rank
+        trace.lap(format_args!("general position: {total} x {need} views"));
+        let rank = mat.forward_rank(need);
+        trace.lap(format_args!("general position: rank {rank} of {target_rank}"));
+        rank == target_rank
     }
 }
 
