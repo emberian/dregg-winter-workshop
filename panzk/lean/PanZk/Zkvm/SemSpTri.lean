@@ -4,20 +4,22 @@ import PanZk.Zkvm.SemVmTranscriptSound
 /-! # What the values of a region builder's operations satisfy
 
 A status-`0` run of a region's operations satisfies every operation's equation
-(`TransparentReplay.run_sat`: `OpsSat` against the final log and values). The
-operations are built by an `SP` program, so the equations are best read off the
-program: `Tri E P m Q` says that `m`, started with its value counter at `n`, adds
-`simple` operations `X` (numbered from `n`), and that when their equations hold
-of the valuation `E` and `P n` holds, `Q` holds of `m`'s result and the counter
-after it. The valuation is fixed (the run's final values), so a fact proved
-about a value stays true; the counter only grows (`tri_frame`), so a bound
-`x < n` stays true.
+(`run_satX`: `OpsSatX` against the final log, word values and field values,
+extending `TransparentReplay.run_sat` to word subtraction and the field
+operations). The operations are built by an `SP` program, so the equations are
+best read off the program: `Tri E P m Q` says that `m`, started with its
+counters of word and field values at `n` and `e`, adds `simpleX` operations
+`X` (numbered from there), and that when their equations hold of the valuation
+`E` and `P n e` holds, `Q` holds of `m`'s result and the counters after it. The
+valuation is fixed (the run's final values), so a fact proved about a value
+stays true; the counters only grow (`tri_frame`), so a bound `x < n` stays
+true.
 
-The rules: one per primitive (`tri_emit`, and its instances `tri_const`,
-`tri_xor`, `tri_or`, `tri_neZero`, `tri_add`, `tri_consRead`, `tri_trapIf`,
-`tri_callC`), the composition rules `tri_pure`, `tri_bind`, `tri_ite`,
-`tri_forIn`, consequence (`tri_conseq`) and framing (`tri_frame`, and
-`tri_grows` for a program that only `Grows`, about whose values nothing is
+The rules: one per primitive (`tri_emit`, `tri_emitE`, and their instances
+`tri_const`, `tri_xor`, `tri_or`, `tri_neZero`, `tri_add`, `tri_consRead`,
+`tri_trapIf`, `tri_callC`), the composition rules `tri_pure`, `tri_bind`,
+`tri_ite`, `tri_forIn`, consequence (`tri_conseq`) and framing (`tri_frame`,
+and `tri_grows` for a program that only `Grows`, about whose values nothing is
 needed). From them, the meaning of the reading and comparing builders of the
 query phase: `readCells` and `arenaWordsAt` read the heap's words,
 `neqWords` with a clear bit means the words agree, and `orAll` with a clear bit
@@ -26,183 +28,59 @@ means every disjunct's bit is clear. -/
 namespace PanZk.Zkvm.SpTri
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
-open PanZk.Zkvm.TransparentReplay (simple OpSat OpsSat outsSum outsSum_append opsSat_append cellWord maskOf_bit)
+open PanZk.Zkvm.TransparentReplay (simple OpSat OpsSat outsSum outsSum_append opsSat_append cellWord maskOf_bit
+  step_sat)
 open PanZk.Zkvm.TransparentRun (heapStream)
-open PanZk.Zkvm.SpGrows (Grows)
+open PanZk.Zkvm.SpGrows (Grows simpleX xouts xoutsSum xoutsSum_append)
 open PanZk.Zkvm.SemVmTranscript (cellWord_ofNat)
 open PanZk.Zkvm.SemVmQueryPhase (readCells neqWords orAll arenaWordsAt)
+open PanZk.Zkvm.BinExtRecursion (frob)
+open Dsig.BinField (BinExt320)
 
 set_option autoImplicit false
 
-/-- A valuation of a run: the heap, the sponge relation, the log and the values. -/
+/-- A valuation of a run: the heap, the sponge relation, the log, the word values and the field
+values. -/
 structure Env where
   heap : BitVec 64 → BitVec 64 × BitVec 64
   sponge : List (BitVec 64) → Prop
   log : List (Query × Reply)
   w : Nat → BitVec 64
+  x : Nat → BinExt320
 
-/-- The equations of `ops`, the first at value id `n`, under `E`. -/
-abbrev Env.Sat (E : Env) (n : Nat) (ops : List SOp) : Prop := OpsSat E.heap E.sponge E.log E.w n ops
+/-- The field value of `extLin c ts` under the field values `x`. -/
+def linVal (x : Nat → BinExt320) (c : BinExt320) (ts : List (Nat × Nat × BinExt320)) : BinExt320 :=
+  ts.foldl (fun acc t => acc + t.2.2 * frob t.2.1 (x t.1)) c
 
-/-- **`m` from a counter where `P` holds ends where `Q` holds of its result**: `m` adds the simple
-operations `X` (last first) in front of those built, the counter advancing by their values, and if
-their equations hold under `E` (numbered from the counter) and `P` holds of the counter, `Q` holds
-of the result and the counter after `m`. -/
-def Tri {α : Type} (E : Env) (P : Nat → Prop) (m : SP α) (Q : α → Nat → Prop) : Prop :=
-  ∀ s : PB, ∃ X, (m.run s).2.ops = X ++ s.ops ∧ (m.run s).2.nvals = s.nvals + outsSum X.reverse ∧
-    X.all simple = true ∧ (E.Sat s.nvals X.reverse → P s.nvals → Q (m.run s).1 (m.run s).2.nvals)
+/-- The field value of five words. -/
+def ofW (ws : List (BitVec 64)) : BinExt320 :=
+  BinExt320.ofWords (ws.getD 0 0#64).toNat (ws.getD 1 0#64).toNat (ws.getD 2 0#64).toNat (ws.getD 3 0#64).toNat
+    (ws.getD 4 0#64).toNat
 
-section Rules
+/-- The equation an operation at word id `nw` and field id `ne` puts on `E`: `OpSat`'s, and for
+word subtraction and the field operations their outputs from their operands. -/
+def OpSatX (E : Env) (nw ne : Nat) : SOp → Prop
+  | .sub a b => a < nw → b < nw → E.w nw = E.w a - E.w b
+  | .extLin c ts => (∀ t ∈ ts, t.1 < ne) → E.x ne = linVal E.x c ts
+  | .extMul a b => a < ne → b < ne → E.x ne = E.x a * E.x b
+  | .extFromWords ws => (∀ i ∈ ws, i < nw) → E.x ne = ofW (ws.map E.w)
+  | .extToWords a => a < ne → ∀ k < 5, E.w (nw + k) = (limbs (E.x a)).getD k 0#64
+  | op => OpSat E.heap E.sponge E.log E.w nw op
 
-variable (E : Env)
+/-- Every operation's equation, the first at word id `nw` and field id `ne`. -/
+def OpsSatX (E : Env) : Nat → Nat → List SOp → Prop
+  | _, _, [] => True
+  | nw, ne, op :: rest => OpSatX E nw ne op ∧ OpsSatX E (nw + op.outs) (ne + xouts op) rest
 
-theorem tri_pure {α : Type} (Q : α → Nat → Prop) (a : α) : Tri E (Q a) (pure a) Q :=
-  fun _ => ⟨[], rfl, rfl, rfl, fun _ h => h⟩
+theorem opsSatX_append (E : Env) (a b : List SOp) : ∀ nw ne, OpsSatX E nw ne (a ++ b) ↔
+    OpsSatX E nw ne a ∧ OpsSatX E (nw + outsSum a) (ne + xoutsSum a) b := by
+  induction a with
+  | nil => intro nw ne; simp only [List.nil_append, OpsSatX, outsSum, xoutsSum, Nat.add_zero, true_and]
+  | cons op a ih =>
+    intro nw ne
+    simp only [List.cons_append, OpsSatX, outsSum, xoutsSum, ih, Nat.add_assoc, and_assoc]
 
-theorem tri_ret {α : Type} {P : Nat → Prop} {Q : α → Nat → Prop} (a : α) (h : ∀ n, P n → Q a n) :
-    Tri E P (pure a) Q :=
-  fun _ => ⟨[], rfl, rfl, rfl, fun _ hp => h _ hp⟩
-
-theorem tri_bind {α β : Type} {P : Nat → Prop} {m : SP α} {R : α → Nat → Prop} {f : α → SP β}
-    {Q : β → Nat → Prop} (hm : Tri E P m R) (hf : ∀ a, Tri E (R a) (f a) Q) : Tri E P (m >>= f) Q := by
-  intro s
-  obtain ⟨X, hX, nX, sX, qX⟩ := hm s
-  obtain ⟨Y, hY, nY, sY, qY⟩ := hf (m.run s).1 (m.run s).2
-  refine ⟨Y ++ X, ?_, ?_, ?_, fun hsat hP => ?_⟩
-  · show ((f (m.run s).1).run (m.run s).2).2.ops = _
-    rw [hY, hX, List.append_assoc]
-  · show ((f (m.run s).1).run (m.run s).2).2.nvals = _
-    rw [nY, nX, List.reverse_append, outsSum_append, Nat.add_assoc]
-  · rw [List.all_append, sX, sY]; rfl
-  · rw [List.reverse_append, Env.Sat, opsSat_append] at hsat
-    have h1 := qX hsat.1 hP
-    rw [← nX] at hsat
-    exact qY hsat.2 h1
-
-theorem tri_conseq {α : Type} {P P' : Nat → Prop} {m : SP α} {Q Q' : α → Nat → Prop} (h : Tri E P m Q)
-    (hP : ∀ n, P' n → P n) (hQ : ∀ a n, Q a n → Q' a n) : Tri E P' m Q' := by
-  intro s
-  obtain ⟨X, hX, nX, sX, qX⟩ := h s
-  exact ⟨X, hX, nX, sX, fun hsat hp => hQ _ _ (qX hsat (hP _ hp))⟩
-
-/-- **Framing.** A fact that survives a larger counter survives `m`. -/
-theorem tri_frame {α : Type} {P : Nat → Prop} {m : SP α} {Q : α → Nat → Prop} (h : Tri E P m Q)
-    (R : Nat → Prop) (hR : ∀ n n', n ≤ n' → R n → R n') : Tri E (fun n => P n ∧ R n) m (fun a n => Q a n ∧ R n) := by
-  intro s
-  obtain ⟨X, hX, nX, sX, qX⟩ := h s
-  exact ⟨X, hX, nX, sX, fun hsat hp => ⟨qX hsat hp.1, hR _ _ (by rw [nX]; omega) hp.2⟩⟩
-
-/-- A program that only grows keeps every fact that survives a larger counter. -/
-theorem tri_grows {α : Type} {m : SP α} (hm : Grows m) (R : Nat → Prop) (hR : ∀ n n', n ≤ n' → R n → R n') :
-    Tri E R m (fun _ => R) := by
-  intro s
-  obtain ⟨X, hX, nX, sX⟩ := hm.ops s
-  exact ⟨X, hX, nX, sX, fun _ hp => hR _ _ (by rw [nX]; omega) hp⟩
-
-/-- **A fact assumed.** For a program that grows, a fact `F` on which its triple depends may be
-taken as part of the precondition (the operations it adds do not depend on `F`). -/
-theorem tri_assume {α : Type} {P : Nat → Prop} {m : SP α} {Q : α → Nat → Prop} (F : Prop) (hm : Grows m)
-    (h : F → Tri E P m Q) : Tri E (fun n => F ∧ P n) m Q := by
-  intro s
-  obtain ⟨X, hX, nX, sX⟩ := hm.ops s
-  refine ⟨X, hX, nX, sX, fun hsat ⟨hF, hp⟩ => ?_⟩
-  obtain ⟨X', hX', -, -, qX⟩ := h hF s
-  rw [hX] at hX'
-  rw [List.append_cancel_right hX'] at hsat
-  exact qX hsat hp
-
-/-- A program that only grows, followed by `f`, under a fact that survives a larger counter. -/
-theorem tri_seq {α β : Type} {m : SP α} {f : α → SP β} {R : Nat → Prop} {Q : β → Nat → Prop}
-    (hm : Grows m) (hR : ∀ n n', n ≤ n' → R n → R n') (hf : ∀ a, Tri E R (f a) Q) : Tri E R (m >>= f) Q :=
-  tri_bind E (tri_grows E hm R hR) hf
-
-theorem tri_ite {α : Type} (c : Prop) [Decidable c] {P : Nat → Prop} {a b : SP α} {Q : α → Nat → Prop}
-    (ha : c → Tri E P a Q) (hb : ¬c → Tri E P b Q) : Tri E P (if c then a else b) Q := by
-  split
-  · exact ha ‹_›
-  · exact hb ‹_›
-
-theorem tri_emit (op : SOp) (h : simple op = true) (P : Nat → Prop) :
-    Tri E P (SP.emit op) (fun a n => P a ∧ n = a + op.outs ∧ OpSat E.heap E.sponge E.log E.w a op) :=
-  fun s => ⟨[op], rfl, by show s.nvals + op.outs = s.nvals + (op.outs + 0); rfl, by simp [h],
-    fun hsat hp => ⟨hp, rfl, hsat.1⟩⟩
-
-/-- **A loop** over `l` whose body keeps the invariant `I i` (after `i` passes) and goes on. -/
-theorem tri_forIn {α β : Type} (l : List α) (f : α → β → SP (ForInStep β)) (I : Nat → β → Nat → Prop)
-    (hf : ∀ i (hi : i < l.length) b, Tri E (I i b) (f l[i] b) (fun r n => ∃ b', r = .yield b' ∧ I (i + 1) b' n))
-    (init : β) : Tri E (I 0 init) (forIn l init f) (fun b n => I l.length b n) := by
-  induction l generalizing I init with
-  | nil => exact tri_pure E _ init
-  | cons a as ih =>
-    rw [List.forIn_cons]
-    refine tri_bind E (hf 0 (by simp) init) fun r => ?_
-    intro s
-    cases r with
-    | yield b' =>
-      obtain ⟨X, hX, nX, sX, qX⟩ := ih (fun i => I (i + 1)) (fun i hi b => hf (i + 1) (by simp; omega) b) b' s
-      exact ⟨X, hX, nX, sX, fun hsat ⟨b'', hb, hI⟩ => by
-        cases hb
-        exact qX hsat hI⟩
-    | done b' => exact ⟨[], rfl, rfl, rfl, fun _ ⟨_, hb, _⟩ => by cases hb⟩
-
-end Rules
-
-/-! ## The primitives -/
-
-section Prims
-
-variable (E : Env) (P : Nat → Prop)
-
-theorem tri_const (c : BitVec 64) : Tri E P (SP.const c) (fun a n => P a ∧ n = a + 1 ∧ E.w a = c) :=
-  tri_emit E (.const c) rfl P
-
-theorem tri_xor (x y : Nat) :
-    Tri E P (SP.xor x y) (fun a n => P a ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x ^^^ E.w y)) :=
-  tri_emit E (.xor x y) rfl P
-
-theorem tri_or (x y : Nat) :
-    Tri E P (SP.or x y) (fun a n => P a ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x ||| E.w y)) :=
-  tri_emit E (.or x y) rfl P
-
-theorem tri_add (x y : Nat) :
-    Tri E P (SP.add x y) (fun a n => P a ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x + E.w y)) :=
-  tri_emit E (.add x y) rfl P
-
-theorem tri_neZero (x : Nat) :
-    Tri E P (SP.neZero x) (fun a n => P a ∧ n = a + 1 ∧ (x < a → E.w a = maskOf (decide (E.w x ≠ 0#64)))) :=
-  tri_emit E (.neZero x) rfl P
-
-theorem tri_callC (c k a0 a1 : Nat) (cs : List Nat) :
-    Tri E P (SP.callC c k a0 a1 cs) (fun a n => P a ∧ n = a + 1 ∧ OpSat E.heap E.sponge E.log E.w a (.call c k a0 a1 cs false)) :=
-  tri_emit E (.call c k a0 a1 cs false) rfl P
-
-theorem tri_consRead (c p : Nat) :
-    Tri E P (SP.consRead c p) (fun r n => P r.1 ∧ r.2 = r.1 + 1 ∧ n = r.1 + 2 ∧
-      (c < r.1 → p < r.1 → (E.w c).getLsbD 0 = true → E.w r.1 = (E.heap (E.w p)).1 ∧ E.w r.2 = (E.heap (E.w p)).2)) :=
-  tri_bind E (tri_emit E (.consRead c p) rfl P) fun a =>
-    tri_conseq E (tri_pure E (fun r n => P r.1 ∧ r.2 = r.1 + 1 ∧ n = r.1 + 2 ∧
-      (c < r.1 → p < r.1 → (E.w c).getLsbD 0 = true → E.w r.1 = (E.heap (E.w p)).1 ∧ E.w r.2 = (E.heap (E.w p)).2))
-      (a, a + 1)) (fun _ ⟨h1, h2, h3⟩ => ⟨h1, rfl, h2, h3⟩) fun _ _ h => h
-
-theorem tri_trapIf (c : Nat) :
-    Tri E P (SP.trapIf c) (fun _ n => ∃ a, P a ∧ n = a ∧ (c < a → (E.w c).getLsbD 0 = false)) :=
-  tri_bind E (tri_emit E (.trap c) rfl P) fun a =>
-    tri_conseq E (tri_pure E (fun _ n => ∃ a, P a ∧ n = a ∧ (c < a → (E.w c).getLsbD 0 = false)) ())
-      (fun _ ⟨h1, h2, h3⟩ => ⟨a, h1, h2, h3⟩) fun _ _ h => h
-
-theorem tri_addK (x : Nat) (k : BitVec 64) :
-    Tri E P (SP.addK x k) (fun a n => (∃ b, P b ∧ a = b + 1) ∧ n = a + 1 ∧ (x < a → E.w a = E.w x + k)) :=
-  tri_bind E (tri_const E P k) fun b =>
-    tri_conseq E (tri_add E _ x b) (fun _ h => h) fun a n ⟨⟨hP, hb, hw⟩, h2, h3⟩ =>
-      ⟨⟨b, hP, hb⟩, h2, fun hx => by rw [h3 hx (by omega), hw]⟩
-
-end Prims
-
-/-! ## Reading and comparing -/
-
-section Read
-
-variable (E : Env)
+/-! ## A run of word and field operations -/
 
 theorem getD_append_lt {α : Type} (l l' : List α) (d : α) (i : Nat) (h : i < l.length) :
     (l ++ l').getD i d = l.getD i d := by
@@ -212,19 +90,338 @@ theorem getD_append_ge {α : Type} (l l' : List α) (d : α) (i : Nat) (h : l.le
     (l ++ l').getD i d = l'.getD (i - l.length) d := by
   simp only [List.getD_eq_getElem?_getD, List.getElem?_append_right h]
 
+theorem getD_prefix {α : Type} {l l' : List α} (h : l <+: l') (i : Nat) (hi : i < l.length) (d : α) :
+    l'.getD i d = l.getD i d := by
+  obtain ⟨t, rfl⟩ := h
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_append_left hi]
+
+theorem xv_prefix {xs x : List BinExt320} (h : xs <+: x) (i : Nat) (hi : i < xs.length) : xv x i = xv xs i :=
+  getD_prefix h i hi 0
+
+theorem xv_new {xs x : List BinExt320} {v : BinExt320} (h : xs ++ [v] <+: x) : xv x xs.length = v := by
+  unfold xv
+  rw [getD_prefix h _ (by simp), getD_append_ge _ _ _ _ (Nat.le_refl _), Nat.sub_self]
+  rfl
+
+theorem linVal_congr (x1 x2 : Nat → BinExt320) : ∀ (ts : List (Nat × Nat × BinExt320)) (c : BinExt320),
+    (∀ t ∈ ts, x1 t.1 = x2 t.1) → linVal x1 c ts = linVal x2 c ts
+  | [], _, _ => rfl
+  | t :: ts, c, h => by
+    unfold linVal
+    rw [List.foldl_cons, List.foldl_cons, h t List.mem_cons_self]
+    exact linVal_congr x1 x2 ts _ fun t' ht' => h t' (List.mem_cons_of_mem _ ht')
+
+theorem simple_xouts (op : SOp) (h : simple op = true) : simpleX op = true ∧ xouts op = 0 := by
+  cases op <;> simp_all [simple, simpleX, xouts]
+
+theorem all_simple_X : ∀ ops : List SOp, ops.all simple = true → ops.all simpleX = true ∧ xoutsSum ops = 0
+  | [], _ => ⟨rfl, rfl⟩
+  | op :: ops, h => by
+    rw [List.all_cons, Bool.and_eq_true] at h
+    obtain ⟨h1, h2⟩ := simple_xouts op h.1
+    obtain ⟨h3, h4⟩ := all_simple_X ops h.2
+    exact ⟨by rw [List.all_cons, h1, h3]; rfl, by simp only [xoutsSum, h2, h4]⟩
+
+theorem simple_of_simpleX (op : SOp) (h : simpleX op = true) (hn : simple op = false) :
+    (∃ a b, op = .sub a b) ∨ (∃ c ts, op = .extLin c ts) ∨ (∃ a b, op = .extMul a b) ∨
+      (∃ ws, op = .extFromWords ws) ∨ ∃ a, op = .extToWords a := by
+  cases op <;> simp_all [simpleX, simple]
+
+/-- **A run of word and field operations.** The run keeps the word values, field values and log it
+starts from, adds `outsSum` word values and `xoutsSum` field values; and if the status after it is
+`0` and the log is allowed, the same held before it and every operation's equation holds of the
+final values against the final log, the first at the starting counters. -/
+theorem run_satX (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) :
+    ∀ (ops : List SOp), ops.all simpleX = true → ∀ (es : ESt) (xs : List BinExt320),
+      xs <+: (ops.foldl estepX (es, xs)).2 ∧
+      (ops.foldl estepX (es, xs)).2.length = xs.length + xoutsSum ops ∧
+      (ops.foldl estepX (es, xs)).1.vals.length = es.vals.length + outsSum ops ∧
+      (∀ i < es.vals.length, (ops.foldl estepX (es, xs)).1.v i = es.v i) ∧
+      es.log <+: (ops.foldl estepX (es, xs)).1.log ∧
+      ((ops.foldl estepX (es, xs)).1.status = 0#64 →
+        (∀ q ∈ (ops.foldl estepX (es, xs)).1.log, ReplyOk heap sponge q) →
+        es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
+        OpsSatX ⟨heap, sponge, (ops.foldl estepX (es, xs)).1.log, (ops.foldl estepX (es, xs)).1.v,
+          xv (ops.foldl estepX (es, xs)).2⟩ es.vals.length xs.length ops)
+  | [], _, es, xs => ⟨List.prefix_refl _, rfl, rfl, fun _ _ => rfl, List.prefix_refl _,
+      fun hst hlog => ⟨hst, hlog, trivial⟩⟩
+  | op :: rest, hall, es, xs => by
+    rw [List.all_cons, Bool.and_eq_true] at hall
+    -- one step: its effect on the values, the log, the status, and its equation
+    have step : ∃ e1 x1, estepX (es, xs) op = (e1, x1) ∧ xs <+: x1 ∧ x1.length = xs.length + xouts op ∧
+        e1.vals.length = es.vals.length + op.outs ∧ (∀ i < es.vals.length, e1.v i = es.v i) ∧ es.log <+: e1.log ∧
+        (e1.status = 0#64 → (∀ q ∈ e1.log, ReplyOk heap sponge q) →
+          es.status = 0#64 ∧ (∀ q ∈ es.log, ReplyOk heap sponge q) ∧
+          ∀ (L : List (Query × Reply)) (w : Nat → BitVec 64) (x : List BinExt320), e1.log <+: L →
+            (∀ i < e1.vals.length, w i = e1.v i) → x1 <+: x →
+            OpSatX ⟨heap, sponge, L, w, xv x⟩ es.vals.length xs.length op) := by
+      by_cases hs : simple op = true
+      · obtain ⟨h2, hlen, hold, hpre, hcond⟩ := step_sat heap sponge op hs es xs
+        refine ⟨(estepX (es, xs) op).1, (estepX (es, xs) op).2, rfl, by rw [h2]; exact List.prefix_refl _, ?_, hlen, hold, hpre,
+          fun hst hlog => ?_⟩
+        · rw [h2]
+          cases op <;> simp_all [simple, xouts]
+        · obtain ⟨h1, h3, h4⟩ := hcond hst hlog
+          refine ⟨h1, h3, fun L w x hL hw _ => ?_⟩
+          have := h4 L hL w hw
+          cases op <;> simp_all [simple, OpSatX]
+      · rcases simple_of_simpleX op hall.1 (by simpa using hs) with ⟨a, b, rfl⟩ | ⟨c, ts, rfl⟩ | ⟨a, b, rfl⟩ |
+          ⟨ws, rfl⟩ | ⟨a, rfl⟩
+        · refine ⟨es.push (es.v a - es.v b), xs, rfl, List.prefix_refl _, rfl, ?_, fun i hi => ?_,
+            List.prefix_refl _, fun hst hlog => ⟨hst, hlog, fun L w x _ hw _ ha hb => ?_⟩⟩
+          · simp [ESt.push, ESt.pushAll]; rfl
+          · exact PanZk.Zkvm.TransparentRun.v_pushAll_old _ _ _ hi
+          · show w es.vals.length = w a - w b
+            have hl : (es.push (es.v a - es.v b)).vals.length = es.vals.length + 1 := by simp [ESt.push, ESt.pushAll]
+            rw [hw _ (by omega), hw a (by omega), hw b (by omega)]
+            simp only [ESt.push]
+            rw [PanZk.Zkvm.TransparentRun.v_pushAll_old _ _ _ ha, PanZk.Zkvm.TransparentRun.v_pushAll_old _ _ _ hb]
+            have := PanZk.Zkvm.TransparentRun.v_pushAll_new es [es.v a - es.v b] 0
+            simpa using this
+        · refine ⟨es, xs ++ [linVal (xv xs) c ts], rfl, List.prefix_append _ _, by simp [xouts], by simp [SOp.outs],
+            fun _ _ => rfl, List.prefix_refl _, fun hst hlog => ⟨hst, hlog, fun L w x _ _ hx hts => ?_⟩⟩
+          show xv x xs.length = linVal (xv x) c ts
+          rw [xv_new hx]
+          exact linVal_congr _ _ ts c fun t ht => (xv_prefix ((List.prefix_append _ _).trans hx) _ (hts t ht)).symm
+        · refine ⟨es, xs ++ [xv xs a * xv xs b], rfl, List.prefix_append _ _, by simp [xouts], by simp [SOp.outs],
+            fun _ _ => rfl, List.prefix_refl _, fun hst hlog => ⟨hst, hlog, fun L w x _ _ hx ha hb => ?_⟩⟩
+          show xv x xs.length = xv x a * xv x b
+          have hp := (List.prefix_append _ _).trans hx
+          rw [xv_new hx, xv_prefix hp a ha, xv_prefix hp b hb]
+        · refine ⟨es, xs ++ [ofW (ws.map es.v)], rfl, List.prefix_append _ _, by simp [xouts], by simp [SOp.outs],
+            fun _ _ => rfl, List.prefix_refl _, fun hst hlog => ⟨hst, hlog, fun L w x _ hw hx hws => ?_⟩⟩
+          show xv x xs.length = ofW (ws.map w)
+          rw [xv_new hx, List.map_congr_left fun i hi => hw i (hws i hi)]
+        · refine ⟨es.pushAll (limbs (xv xs a)), xs, rfl, List.prefix_refl _, by simp [xouts],
+            by simp [ESt.pushAll, limbs]; rfl, fun i hi => PanZk.Zkvm.TransparentRun.v_pushAll_old _ _ _ hi,
+            List.prefix_refl _, fun hst hlog => ⟨hst, hlog, fun L w x _ hw hx ha k hk => ?_⟩⟩
+          show w (es.vals.length + k) = (limbs (xv x a)).getD k 0#64
+          rw [hw _ (by simp [ESt.pushAll, limbs]; omega), PanZk.Zkvm.TransparentRun.v_pushAll_new,
+            xv_prefix hx a ha]
+    obtain ⟨e1, x1, he1, hxp, hxl, hlen, hold, hpre, hcond⟩ := step
+    obtain ⟨ixp, ixl, ilen, iold, ipre, icond⟩ := run_satX heap sponge rest hall.2 e1 x1
+    rw [List.foldl_cons, he1]
+    refine ⟨hxp.trans ixp, by rw [ixl, hxl]; simp only [xoutsSum]; omega, by rw [ilen, hlen]; simp only [outsSum]; omega,
+      fun i hi => by rw [iold i (by omega)]; exact hold i hi, hpre.trans ipre, fun hst hlog => ?_⟩
+    obtain ⟨s1, l1, sat1⟩ := icond hst hlog
+    obtain ⟨s0, l0, sat0⟩ := hcond s1 l1
+    refine ⟨s0, l0, sat0 _ _ _ ipre iold ixp, ?_⟩
+    rw [hlen, hxl] at sat1
+    exact sat1
+
+/-! ## Triples over a region builder -/
+
+/-- The equations of `ops`, the first at word id `n` and field id `e`, under `E`. -/
+abbrev Env.Sat (E : Env) (n e : Nat) (ops : List SOp) : Prop := OpsSatX E n e ops
+
+/-- **`m` from counters where `P` holds ends where `Q` holds of its result**: `m` adds the `simpleX`
+operations `X` (last first) in front of those built, the counters of word and field values advancing
+by their values, and if their equations hold under `E` (numbered from the counters) and `P` holds of
+the counters, `Q` holds of the result and the counters after `m`. -/
+def Tri {α : Type} (E : Env) (P : Nat → Nat → Prop) (m : SP α) (Q : α → Nat → Nat → Prop) : Prop :=
+  ∀ s : PB, ∃ X, (m.run s).2.ops = X ++ s.ops ∧ (m.run s).2.nvals = s.nvals + outsSum X.reverse ∧
+    (m.run s).2.nexts = s.nexts + xoutsSum X.reverse ∧ X.all simpleX = true ∧
+    (E.Sat s.nvals s.nexts X.reverse → P s.nvals s.nexts → Q (m.run s).1 (m.run s).2.nvals (m.run s).2.nexts)
+
+/-- A fact that survives larger counters. -/
+def Mono (R : Nat → Nat → Prop) : Prop := ∀ n e n' e', n ≤ n' → e ≤ e' → R n e → R n' e'
+
+section Rules
+
+variable (E : Env)
+
+theorem tri_pure {α : Type} (Q : α → Nat → Nat → Prop) (a : α) : Tri E (Q a) (pure a) Q :=
+  fun _ => ⟨[], rfl, rfl, rfl, rfl, fun _ h => h⟩
+
+theorem tri_ret {α : Type} {P : Nat → Nat → Prop} {Q : α → Nat → Nat → Prop} (a : α)
+    (h : ∀ n e, P n e → Q a n e) : Tri E P (pure a) Q :=
+  fun _ => ⟨[], rfl, rfl, rfl, rfl, fun _ hp => h _ _ hp⟩
+
+theorem tri_bind {α β : Type} {P : Nat → Nat → Prop} {m : SP α} {R : α → Nat → Nat → Prop} {f : α → SP β}
+    {Q : β → Nat → Nat → Prop} (hm : Tri E P m R) (hf : ∀ a, Tri E (R a) (f a) Q) : Tri E P (m >>= f) Q := by
+  intro s
+  obtain ⟨X, hX, nX, eX, sX, qX⟩ := hm s
+  obtain ⟨Y, hY, nY, eY, sY, qY⟩ := hf (m.run s).1 (m.run s).2
+  refine ⟨Y ++ X, ?_, ?_, ?_, ?_, fun hsat hP => ?_⟩
+  · show ((f (m.run s).1).run (m.run s).2).2.ops = _
+    rw [hY, hX, List.append_assoc]
+  · show ((f (m.run s).1).run (m.run s).2).2.nvals = _
+    rw [nY, nX, List.reverse_append, outsSum_append, Nat.add_assoc]
+  · show ((f (m.run s).1).run (m.run s).2).2.nexts = _
+    rw [eY, eX, List.reverse_append, xoutsSum_append, Nat.add_assoc]
+  · rw [List.all_append, sX, sY]; rfl
+  · rw [List.reverse_append, Env.Sat, opsSatX_append] at hsat
+    have h1 := qX hsat.1 hP
+    rw [← nX, ← eX] at hsat
+    exact qY hsat.2 h1
+
+theorem tri_conseq {α : Type} {P P' : Nat → Nat → Prop} {m : SP α} {Q Q' : α → Nat → Nat → Prop}
+    (h : Tri E P m Q) (hP : ∀ n e, P' n e → P n e) (hQ : ∀ a n e, Q a n e → Q' a n e) : Tri E P' m Q' := by
+  intro s
+  obtain ⟨X, hX, nX, eX, sX, qX⟩ := h s
+  exact ⟨X, hX, nX, eX, sX, fun hsat hp => hQ _ _ _ (qX hsat (hP _ _ hp))⟩
+
+/-- **Framing.** A fact that survives larger counters survives `m`. -/
+theorem tri_frame {α : Type} {P : Nat → Nat → Prop} {m : SP α} {Q : α → Nat → Nat → Prop} (h : Tri E P m Q)
+    (R : Nat → Nat → Prop) (hR : Mono R) :
+    Tri E (fun n e => P n e ∧ R n e) m (fun a n e => Q a n e ∧ R n e) := by
+  intro s
+  obtain ⟨X, hX, nX, eX, sX, qX⟩ := h s
+  exact ⟨X, hX, nX, eX, sX, fun hsat hp => ⟨qX hsat hp.1, hR _ _ _ _ (by rw [nX]; omega) (by rw [eX]; omega) hp.2⟩⟩
+
+/-- A program that only grows keeps every fact that survives larger counters. -/
+theorem tri_grows {α : Type} {m : SP α} (hm : Grows m) (R : Nat → Nat → Prop) (hR : Mono R) :
+    Tri E R m (fun _ => R) := by
+  intro s
+  obtain ⟨X, hX, nX, eX, sX⟩ := hm.ops s
+  exact ⟨X, hX, nX, eX, sX, fun _ hp => hR _ _ _ _ (by rw [nX]; omega) (by rw [eX]; omega) hp⟩
+
+/-- **A fact assumed.** For a program that grows, a fact `F` on which its triple depends may be
+taken as part of the precondition (the operations it adds do not depend on `F`). -/
+theorem tri_assume {α : Type} {P : Nat → Nat → Prop} {m : SP α} {Q : α → Nat → Nat → Prop} (F : Prop)
+    (hm : Grows m) (h : F → Tri E P m Q) : Tri E (fun n e => F ∧ P n e) m Q := by
+  intro s
+  obtain ⟨X, hX, nX, eX, sX⟩ := hm.ops s
+  refine ⟨X, hX, nX, eX, sX, fun hsat ⟨hF, hp⟩ => ?_⟩
+  obtain ⟨X', hX', -, -, -, qX⟩ := h hF s
+  rw [hX] at hX'
+  rw [List.append_cancel_right hX'] at hsat
+  exact qX hsat hp
+
+/-- A program that only grows, followed by `f`, under a fact that survives larger counters. -/
+theorem tri_seq {α β : Type} {m : SP α} {f : α → SP β} {R : Nat → Nat → Prop} {Q : β → Nat → Nat → Prop}
+    (hm : Grows m) (hR : Mono R) (hf : ∀ a, Tri E R (f a) Q) : Tri E R (m >>= f) Q :=
+  tri_bind E (tri_grows E hm R hR) hf
+
+theorem tri_ite {α : Type} (c : Prop) [Decidable c] {P : Nat → Nat → Prop} {a b : SP α}
+    {Q : α → Nat → Nat → Prop} (ha : c → Tri E P a Q) (hb : ¬c → Tri E P b Q) :
+    Tri E P (if c then a else b) Q := by
+  split
+  · exact ha ‹_›
+  · exact hb ‹_›
+
+theorem tri_emit (op : SOp) (h : simpleX op = true) (hx : xouts op = 0) (P : Nat → Nat → Prop) :
+    Tri E P (SP.emit op) (fun a n e => P a e ∧ n = a + op.outs ∧ OpSatX E a e op) :=
+  fun s => ⟨[op], rfl, by show s.nvals + op.outs = s.nvals + (op.outs + 0); rfl,
+    by show s.nexts = s.nexts + (xouts op + 0); rw [hx]; rfl, by simp [h], fun hsat hp => ⟨hp, rfl, hsat.1⟩⟩
+
+theorem tri_emitE (op : SOp) (h : simpleX op = true) (ho : op.outs = 0) (hx : xouts op = 1)
+    (P : Nat → Nat → Prop) :
+    Tri E P (SP.emitE op) (fun a n e => P n a ∧ e = a + 1 ∧ OpSatX E n a op) :=
+  fun s => ⟨[op], rfl, by show s.nvals = s.nvals + (op.outs + 0); rw [ho]; rfl,
+    by show s.nexts + 1 = s.nexts + (xouts op + 0); rw [hx], by simp [h], fun hsat hp => ⟨hp, rfl, hsat.1⟩⟩
+
+/-- **A loop** over `l` whose body keeps the invariant `I i` (after `i` passes) and goes on. -/
+theorem tri_forIn {α β : Type} (l : List α) (f : α → β → SP (ForInStep β)) (I : Nat → β → Nat → Nat → Prop)
+    (hf : ∀ i (hi : i < l.length) b,
+      Tri E (I i b) (f l[i] b) (fun r n e => ∃ b', r = .yield b' ∧ I (i + 1) b' n e))
+    (init : β) : Tri E (I 0 init) (forIn l init f) (fun b n e => I l.length b n e) := by
+  induction l generalizing I init with
+  | nil => exact tri_pure E _ init
+  | cons a as ih =>
+    rw [List.forIn_cons]
+    refine tri_bind E (hf 0 (by simp) init) fun r => ?_
+    intro s
+    cases r with
+    | yield b' =>
+      obtain ⟨X, hX, nX, eX, sX, qX⟩ := ih (fun i => I (i + 1)) (fun i hi b => hf (i + 1) (by simp; omega) b) b' s
+      exact ⟨X, hX, nX, eX, sX, fun hsat ⟨b'', hb, hI⟩ => by
+        cases hb
+        exact qX hsat hI⟩
+    | done b' => exact ⟨[], rfl, rfl, rfl, rfl, fun _ ⟨_, hb, _⟩ => by cases hb⟩
+
+end Rules
+
+/-! ## The primitives -/
+
+section Prims
+
+variable (E : Env) (P : Nat → Nat → Prop)
+
+theorem tri_const (c : BitVec 64) : Tri E P (SP.const c) (fun a n e => P a e ∧ n = a + 1 ∧ E.w a = c) :=
+  tri_emit E (.const c) rfl rfl P
+
+theorem tri_xor (x y : Nat) :
+    Tri E P (SP.xor x y) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x ^^^ E.w y)) :=
+  tri_emit E (.xor x y) rfl rfl P
+
+theorem tri_or (x y : Nat) :
+    Tri E P (SP.or x y) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x ||| E.w y)) :=
+  tri_emit E (.or x y) rfl rfl P
+
+theorem tri_add (x y : Nat) :
+    Tri E P (SP.add x y) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x + E.w y)) :=
+  tri_emit E (.add x y) rfl rfl P
+
+theorem tri_sub (x y : Nat) :
+    Tri E P (SP.sub x y) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → y < a → E.w a = E.w x - E.w y)) :=
+  tri_emit E (.sub x y) rfl rfl P
+
+theorem tri_neZero (x : Nat) :
+    Tri E P (SP.neZero x) (fun a n e => P a e ∧ n = a + 1 ∧ (x < a → E.w a = maskOf (decide (E.w x ≠ 0#64)))) :=
+  tri_emit E (.neZero x) rfl rfl P
+
+theorem tri_callC (c k a0 a1 : Nat) (cs : List Nat) :
+    Tri E P (SP.callC c k a0 a1 cs)
+      (fun a n e => P a e ∧ n = a + 1 ∧ OpSat E.heap E.sponge E.log E.w a (.call c k a0 a1 cs false)) :=
+  tri_emit E (.call c k a0 a1 cs false) rfl rfl P
+
+theorem tri_consRead (c p : Nat) :
+    Tri E P (SP.consRead c p) (fun r n e => P r.1 e ∧ r.2 = r.1 + 1 ∧ n = r.1 + 2 ∧
+      (c < r.1 → p < r.1 → (E.w c).getLsbD 0 = true → E.w r.1 = (E.heap (E.w p)).1 ∧ E.w r.2 = (E.heap (E.w p)).2)) :=
+  tri_bind E (tri_emit E (.consRead c p) rfl rfl P) fun a =>
+    tri_ret E (a, a + 1) fun _ _ ⟨h1, h2, h3⟩ => ⟨h1, rfl, h2, h3⟩
+
+theorem tri_trapIf (c : Nat) :
+    Tri E P (SP.trapIf c) (fun _ n e => P n e ∧ (c < n → (E.w c).getLsbD 0 = false)) :=
+  tri_bind E (tri_emit E (.trap c) rfl rfl P) fun a =>
+    tri_ret E () fun _ _ ⟨h1, h2, h3⟩ => by subst h2; exact ⟨h1, h3⟩
+
+theorem tri_addK (x : Nat) (k : BitVec 64) :
+    Tri E P (SP.addK x k) (fun a n e => (∃ b, P b e ∧ a = b + 1) ∧ n = a + 1 ∧ (x < a → E.w a = E.w x + k)) :=
+  tri_bind E (tri_const E P k) fun b =>
+    tri_conseq E (tri_add E _ x b) (fun _ _ h => h) fun a n e ⟨⟨hP, hb, hw⟩, h2, h3⟩ =>
+      ⟨⟨b, hP, hb⟩, h2, fun hx => by rw [h3 hx (by omega), hw]⟩
+
+theorem tri_extLinC (c : BinExt320) (ts : List (Nat × Nat × BinExt320)) :
+    Tri E P (SP.extLinC c ts) (fun a n e => P n a ∧ e = a + 1 ∧ ((∀ t ∈ ts, t.1 < a) → E.x a = linVal E.x c ts)) :=
+  tri_emitE E (.extLin c ts) rfl rfl rfl P
+
+theorem tri_extMul (x y : Nat) :
+    Tri E P (SP.extMul x y) (fun a n e => P n a ∧ e = a + 1 ∧ (x < a → y < a → E.x a = E.x x * E.x y)) :=
+  tri_emitE E (.extMul x y) rfl rfl rfl P
+
+theorem tri_extFromWords (ws : List Nat) :
+    Tri E P (SP.extFromWords ws) (fun a n e => P n a ∧ e = a + 1 ∧ ((∀ i ∈ ws, i < n) → E.x a = ofW (ws.map E.w))) :=
+  tri_emitE E (.extFromWords ws) rfl rfl rfl P
+
+theorem tri_extToWords (y : Nat) :
+    Tri E P (SP.extToWords y) (fun ws n e => (∃ a, P a e ∧ ws = [a, a + 1, a + 2, a + 3, a + 4] ∧ n = a + 5 ∧
+      (y < e → ∀ k < 5, E.w (a + k) = (limbs (E.x y)).getD k 0#64))) :=
+  tri_bind E (tri_emit E (.extToWords y) rfl rfl P) fun a =>
+    tri_ret E _ fun _ _ ⟨h1, h2, h3⟩ => ⟨a, h1, rfl, h2, h3⟩
+
+end Prims
+
+/-! ## Reading and comparing -/
+
+section Read
+
+variable (E : Env)
+
 /-- What `readCells en c _` has established after `i` cells, its words so far `ws`, at counter `n`. -/
-def CellsInv (en c i : Nat) (ws : List Nat) (n : Nat) : Prop :=
+def CellsInv (en c i : Nat) (ws : List Nat) (n _e : Nat) : Prop :=
   en < n ∧ c < n ∧ ws.length = 2 * i ∧ (∀ x ∈ ws, x < n) ∧ ∀ m < 2 * i, E.w (ws.getD m 0) = cellWord E.heap (E.w c) m
 
 theorem cellsInv_step (en c i : Nat) (ws : List Nat) (hen : (E.w en).getLsbD 0 = true) (m : SP Nat)
-    (hm : Tri E (CellsInv E en c i ws) m (fun ad n => CellsInv E en c i ws n ∧ ad < n ∧ E.w ad = E.w c + BitVec.ofNat 64 i)) :
+    (hm : Tri E (CellsInv E en c i ws) m
+      (fun ad n e => CellsInv E en c i ws n e ∧ ad < n ∧ E.w ad = E.w c + BitVec.ofNat 64 i)) :
     Tri E (CellsInv E en c i ws) (m >>= fun ad => SP.consRead en ad >>= fun x => pure (ForInStep.yield (ws ++ [x.1, x.2])))
-      (fun r n => ∃ b', r = .yield b' ∧ CellsInv E en c (i + 1) b' n) := by
+      (fun r n e => ∃ b', r = .yield b' ∧ CellsInv E en c (i + 1) b' n e) := by
   refine tri_bind E hm fun ad => ?_
   refine tri_bind E (tri_consRead E _ en ad) fun xy => ?_
   obtain ⟨x, y⟩ := xy
-  refine tri_conseq E (tri_pure E (fun r n => ∃ b', r = .yield b' ∧ CellsInv E en c (i + 1) b' n) _)
-    (fun n ⟨⟨⟨h1, h2, h3, h4, h5⟩, hlt, hw⟩, hy, hn, hrd⟩ => ?_) fun _ _ h => h
+  refine tri_ret E _ fun n e ⟨⟨⟨h1, h2, h3, h4, h5⟩, hlt, hw⟩, hy, hn, hrd⟩ => ?_
   dsimp only at hy hn hrd
   subst hy hn
   obtain ⟨hx0, hx1⟩ := hrd h1 hlt hen
@@ -249,19 +446,18 @@ theorem cellsInv_step (en c i : Nat) (ws : List Nat) (hen : (E.w en).getLsbD 0 =
 /-- **`readCells`.** Under an enabled reader, word `m` of the cells read is word `m` of the cells
 from the address. -/
 theorem tri_readCells (en c k : Nat) (hen : (E.w en).getLsbD 0 = true) :
-    Tri E (fun n => en < n ∧ c < n) (readCells en c k) (fun ws n => CellsInv E en c k ws n) := by
+    Tri E (fun n _ => en < n ∧ c < n) (readCells en c k) (fun ws n e => CellsInv E en c k ws n e) := by
   unfold readCells
   simp only [bind_pure]
   refine tri_conseq E (tri_forIn E (List.range k) _ (CellsInv E en c) ?_ [])
-    (fun n h => ⟨h.1, h.2, rfl, by simp, fun m hm => absurd hm (by omega)⟩) fun ws n h => by
+    (fun n _ h => ⟨h.1, h.2, rfl, by simp, fun m hm => absurd hm (by omega)⟩) fun ws n e h => by
       rwa [List.length_range] at h
   intro i hi ws
   simp only [List.getElem_range]
   refine tri_ite E _ (fun h0 => cellsInv_step E en c i ws hen _ ?_) fun h0 => cellsInv_step E en c i ws hen _ ?_
   · subst h0
-    exact tri_conseq E (tri_pure E _ c) (fun n h => ⟨h, h.2.1, (BitVec.add_zero _).symm⟩)
-      fun _ _ h => h
-  · refine tri_conseq E (tri_addK E _ c _) (fun _ h => h) fun a n ⟨⟨b, hP, hb⟩, hn, hw⟩ => ?_
+    exact tri_ret E c fun n e h => ⟨h, h.2.1, (BitVec.add_zero _).symm⟩
+  · refine tri_conseq E (tri_addK E _ c _) (fun _ _ h => h) fun a n e ⟨⟨b, hP, hb⟩, hn, hw⟩ => ?_
     subst hb hn
     obtain ⟨h1, h2, h3, h4, h5⟩ := hP
     exact ⟨⟨by omega, by omega, h3, fun x hx => by have := h4 x hx; omega, h5⟩, by omega, hw (by omega)⟩
@@ -269,14 +465,14 @@ theorem tri_readCells (en c k : Nat) (hen : (E.w en).getLsbD 0 = true) :
 /-- **`arenaWordsAt`.** Under an enabled reader, word `j` read is word `w0 + j` of the heap's words
 from cell `0`. -/
 theorem tri_arenaWordsAt (en w0 k : Nat) (hen : (E.w en).getLsbD 0 = true) :
-    Tri E (fun n => en < n) (arenaWordsAt en w0 k) (fun ws n => en < n ∧ ws.length = k ∧ (∀ x ∈ ws, x < n) ∧
+    Tri E (fun n _ => en < n) (arenaWordsAt en w0 k) (fun ws n _ => en < n ∧ ws.length = k ∧ (∀ x ∈ ws, x < n) ∧
       ∀ j < k, E.w (ws.getD j 0) = heapStream E.heap 0#64 (w0 + j)) := by
   unfold arenaWordsAt
   refine tri_bind E (tri_const E _ _) fun cb => ?_
   refine tri_bind E (tri_conseq E (tri_frame E (tri_readCells E en cb ((w0 % 2 + k + 1) / 2) hen)
-    (fun _ => E.w cb = BitVec.ofNat 64 (w0 / 2)) fun _ _ _ h => h) (fun n ⟨h1, h2, h3⟩ => ⟨⟨by omega, by omega⟩, h3⟩)
-    fun _ _ h => h) fun ws => ?_
-  refine tri_ret E _ fun n ⟨⟨h1, _, h3, h4, h5⟩, hcb⟩ => ?_
+    (fun _ _ => E.w cb = BitVec.ofNat 64 (w0 / 2)) fun _ _ _ _ _ _ h => h)
+    (fun n _ ⟨h1, h2, h3⟩ => ⟨⟨by omega, by omega⟩, h3⟩) fun _ _ _ h => h) fun ws => ?_
+  refine tri_ret E _ fun n e ⟨⟨h1, _, h3, h4, h5⟩, hcb⟩ => ?_
   have hlen : ((ws.drop (w0 % 2)).take k).length = k := by
     simp only [List.length_take, List.length_drop, h3]; omega
   refine ⟨h1, hlen, fun x hx => h4 x (List.mem_of_mem_drop (List.mem_of_mem_take hx)), fun j hj => ?_⟩
@@ -287,19 +483,19 @@ theorem tri_arenaWordsAt (en w0 k : Nat) (hen : (E.w en).getLsbD 0 = true) :
   omega
 
 theorem tri_xorMap : ∀ (ps : List (Nat × Nat)),
-    Tri E (fun n => ∀ p ∈ ps, p.1 < n ∧ p.2 < n) (ps.mapM fun p => SP.xor p.1 p.2)
-      (fun ds n => (∀ d ∈ ds, d < n) ∧ ((∀ d ∈ ds, E.w d = 0#64) → ∀ p ∈ ps, E.w p.1 = E.w p.2))
-  | [] => tri_ret E [] fun _ _ => ⟨fun _ h => (nomatch h), fun _ _ h => (nomatch h)⟩
+    Tri E (fun n _ => ∀ p ∈ ps, p.1 < n ∧ p.2 < n) (ps.mapM fun p => SP.xor p.1 p.2)
+      (fun ds n _ => (∀ d ∈ ds, d < n) ∧ ((∀ d ∈ ds, E.w d = 0#64) → ∀ p ∈ ps, E.w p.1 = E.w p.2))
+  | [] => tri_ret E [] fun _ _ _ => ⟨fun _ h => (nomatch h), fun _ _ h => (nomatch h)⟩
   | p :: ps => by
     rw [List.mapM_cons]
     refine tri_bind E (tri_xor E _ p.1 p.2) fun d => ?_
     refine tri_bind E (tri_conseq E (tri_frame E (tri_xorMap ps)
-      (fun n => d < n ∧ E.w d = E.w p.1 ^^^ E.w p.2) fun _ _ h ⟨h1, h2⟩ => ⟨by omega, h2⟩)
-      (fun n ⟨hb, hn, hw⟩ => ?_) fun _ _ h => h) fun ds => ?_
+      (fun n _ => d < n ∧ E.w d = E.w p.1 ^^^ E.w p.2) fun _ _ _ _ h _ ⟨h1, h2⟩ => ⟨by omega, h2⟩)
+      (fun n _ ⟨hb, hn, hw⟩ => ?_) fun _ _ _ h => h) fun ds => ?_
     · have h0 := hb p List.mem_cons_self
       subst hn
       exact ⟨fun q hq => by have := hb q (List.mem_cons_of_mem _ hq); omega, by omega, hw h0.1 h0.2⟩
-    · refine tri_ret E _ fun n ⟨⟨h1, h2⟩, h3, h4⟩ => ⟨fun x hx => ?_, fun hz q hq => ?_⟩
+    · refine tri_ret E _ fun n _ ⟨⟨h1, h2⟩, h3, h4⟩ => ⟨fun x hx => ?_, fun hz q hq => ?_⟩
       · rcases List.mem_cons.mp hx with rfl | hx
         · exact h3
         · exact h1 x hx
@@ -311,26 +507,26 @@ theorem tri_xorMap : ∀ (ps : List (Nat × Nat)),
 
 /-- A fold of `or`s from `acc` gives a value id below the counter. -/
 theorem tri_orFold_lt : ∀ (ds : List Nat) (acc : Nat),
-    Tri E (fun n => acc < n) (ds.foldlM (fun a d => SP.or a d) acc) (fun r n => r < n)
-  | [], acc => tri_pure E _ acc
+    Tri E (fun n _ => acc < n) (ds.foldlM (fun a d => SP.or a d) acc) (fun r n _ => r < n)
+  | [], acc => tri_ret E acc fun _ _ h => h
   | d :: ds, acc => by
     rw [List.foldlM_cons]
     exact tri_bind E (tri_or E _ acc d) fun a =>
-      tri_conseq E (tri_orFold_lt ds a) (fun n ⟨_, hn, _⟩ => by omega) fun _ _ h => h
+      tri_conseq E (tri_orFold_lt ds a) (fun n _ ⟨_, hn, _⟩ => by omega) fun _ _ _ h => h
 
 /-- **A fold of `or`s.** A property of words that an `or` passes to both sides, held by the
 result, is held by the start and every disjunct. -/
 theorem tri_orFold (Z : BitVec 64 → Prop) (hZ : ∀ a b, Z (a ||| b) → Z a ∧ Z b) :
     ∀ (ds : List Nat) (acc : Nat),
-      Tri E (fun n => acc < n ∧ ∀ d ∈ ds, d < n) (ds.foldlM (fun a d => SP.or a d) acc)
-        (fun r n => r < n ∧ (Z (E.w r) → Z (E.w acc) ∧ ∀ d ∈ ds, Z (E.w d)))
-  | [], acc => tri_ret E acc fun _ h => ⟨h.1, fun hz => ⟨hz, fun _ h => (nomatch h)⟩⟩
+      Tri E (fun n _ => acc < n ∧ ∀ d ∈ ds, d < n) (ds.foldlM (fun a d => SP.or a d) acc)
+        (fun r n _ => r < n ∧ (Z (E.w r) → Z (E.w acc) ∧ ∀ d ∈ ds, Z (E.w d)))
+  | [], acc => tri_ret E acc fun _ _ h => ⟨h.1, fun hz => ⟨hz, fun _ h => (nomatch h)⟩⟩
   | d :: ds, acc => by
     rw [List.foldlM_cons]
     refine tri_bind E (tri_or E _ acc d) fun a => ?_
-    refine tri_conseq E (tri_frame E (tri_orFold Z hZ ds a) (fun n => acc < n ∧ d < n ∧ a < n ∧
-      E.w a = E.w acc ||| E.w d) fun _ _ h ⟨h1, h2, h3, h4⟩ => ⟨by omega, by omega, by omega, h4⟩)
-      (fun n ⟨⟨h1, h2⟩, hn, hw⟩ => ?_) fun r n ⟨⟨hr, hz⟩, _, _, _, hwa⟩ => ⟨hr, fun hzr => ?_⟩
+    refine tri_conseq E (tri_frame E (tri_orFold Z hZ ds a) (fun n _ => acc < n ∧ d < n ∧ a < n ∧
+      E.w a = E.w acc ||| E.w d) fun _ _ _ _ h _ ⟨h1, h2, h3, h4⟩ => ⟨by omega, by omega, by omega, h4⟩)
+      (fun n _ ⟨⟨h1, h2⟩, hn, hw⟩ => ?_) fun r n _ ⟨⟨hr, hz⟩, _, _, _, hwa⟩ => ⟨hr, fun hzr => ?_⟩
     · have hd := h2 d List.mem_cons_self
       subst hn
       exact ⟨⟨by omega, fun x hx => by have := h2 x (List.mem_cons_of_mem _ hx); omega⟩, by omega, by omega,
@@ -344,56 +540,125 @@ theorem tri_orFold (Z : BitVec 64 → Prop) (hZ : ∀ a b, Z (a ||| b) → Z a �
         · exact hds x hx⟩
 
 /-- `neqWords` gives a value id below the counter. -/
-theorem tri_neqWords_lt (xs ys : List Nat) : Tri E (fun _ => True) (neqWords xs ys) (fun b n => b < n) := by
+theorem tri_neqWords_lt (xs ys : List Nat) : Tri E (fun _ _ => True) (neqWords xs ys) (fun b n _ => b < n) := by
   unfold neqWords
-  refine tri_seq E (SpGrows.grows_const _) (fun _ _ _ h => h) fun _ => ?_
-  refine tri_seq E (SpGrows.grows_mapM _ (fun _ => SpGrows.grows_xor ..) _) (fun _ _ _ h => h) fun _ => ?_
-  refine tri_seq E (SpGrows.grows_foldlM _ (fun _ _ => SpGrows.grows_or ..) _ _) (fun _ _ _ h => h) fun acc => ?_
-  exact tri_conseq E (tri_neZero E _ acc) (fun _ h => h) fun b n ⟨_, hn, _⟩ => by omega
+  refine tri_seq E (SpGrows.grows_const _) (fun _ _ _ _ _ _ h => h) fun _ => ?_
+  refine tri_seq E (SpGrows.grows_mapM _ (fun _ => SpGrows.grows_xor ..) _) (fun _ _ _ _ _ _ h => h) fun _ => ?_
+  refine tri_seq E (SpGrows.grows_foldlM _ (fun _ _ => SpGrows.grows_or ..) _ _) (fun _ _ _ _ _ _ h => h)
+    fun acc => ?_
+  exact tri_conseq E (tri_neZero E _ acc) (fun _ _ h => h) fun b n _ ⟨_, hn, _⟩ => by omega
 
 /-- **`neqWords`.** A clear result means each word of `xs` equals its partner in `ys`. -/
 theorem tri_neqWords (xs ys : List Nat) :
-    Tri E (fun n => ∀ x ∈ xs ++ ys, x < n) (neqWords xs ys)
-      (fun b n => b < n ∧ ((E.w b).getLsbD 0 = false → ∀ p ∈ xs.zip ys, E.w p.1 = E.w p.2)) := by
+    Tri E (fun n _ => ∀ x ∈ xs ++ ys, x < n) (neqWords xs ys)
+      (fun b n _ => b < n ∧ ((E.w b).getLsbD 0 = false → ∀ p ∈ xs.zip ys, E.w p.1 = E.w p.2)) := by
   unfold neqWords
   have hf : (fun (p : Nat × Nat) => match p with | (x, y) => SP.xor x y) = fun p => SP.xor p.1 p.2 := by
     funext p; rfl
   rw [hf]
   refine tri_bind E (tri_const E _ 0#64) fun z => ?_
-  refine tri_bind E (tri_conseq E (tri_frame E (tri_xorMap E (xs.zip ys)) (fun n => z < n ∧ E.w z = 0#64)
-    fun _ _ h ⟨h1, h2⟩ => ⟨by omega, h2⟩) (fun n ⟨hb, hn, hw⟩ => ⟨fun p hp => ?_, by omega, hw⟩) fun _ _ h => h)
-    fun ds => ?_
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_xorMap E (xs.zip ys)) (fun n _ => z < n ∧ E.w z = 0#64)
+    fun _ _ _ _ h _ ⟨h1, h2⟩ => ⟨by omega, h2⟩) (fun n _ ⟨hb, hn, hw⟩ => ⟨fun p hp => ?_, by omega, hw⟩)
+    fun _ _ _ h => h) fun ds => ?_
   · subst hn
     have := List.of_mem_zip hp
     exact ⟨by have := hb _ (List.mem_append_left _ this.1); omega,
       by have := hb _ (List.mem_append_right _ this.2); omega⟩
   refine tri_bind E (tri_conseq E (tri_frame E (tri_orFold E (· = 0#64) (fun a b h => BitVec.or_eq_zero_iff.mp h) ds z)
-    (fun _ => (∀ d ∈ ds, E.w d = 0#64) → ∀ p ∈ xs.zip ys, E.w p.1 = E.w p.2) fun _ _ _ h => h)
-    (fun n ⟨⟨h1, h2⟩, h3, _⟩ => ⟨⟨h3, h1⟩, h2⟩) fun _ _ h => h) fun acc => ?_
-  refine tri_conseq E (tri_neZero E _ acc) (fun _ h => h) fun b n ⟨⟨⟨hacc, hz⟩, hds⟩, hn, hw⟩ => ⟨by omega, fun hb => ?_⟩
+    (fun _ _ => (∀ d ∈ ds, E.w d = 0#64) → ∀ p ∈ xs.zip ys, E.w p.1 = E.w p.2) fun _ _ _ _ _ _ h => h)
+    (fun n _ ⟨⟨h1, h2⟩, h3, _⟩ => ⟨⟨h3, h1⟩, h2⟩) fun _ _ _ h => h) fun acc => ?_
+  refine tri_conseq E (tri_neZero E _ acc) (fun _ _ h => h)
+    fun b n _ ⟨⟨⟨hacc, hz⟩, hds⟩, hn, hw⟩ => ⟨by omega, fun hb => ?_⟩
   rw [hw hacc, maskOf_bit, decide_eq_false_iff_not, Classical.not_not] at hb
   exact hds (hz hb).2
 
 /-- **`orAll`.** A clear result means every disjunct of the suffix `B` is clear (only `B`'s value
 ids need to be known below the counter). -/
 theorem tri_orAll (A B : List Nat) :
-    Tri E (fun n => ∀ x ∈ B, x < n) (orAll (A ++ B))
-      (fun r n => r < n ∧ ((E.w r).getLsbD 0 = false → ∀ x ∈ B, (E.w x).getLsbD 0 = false)) := by
+    Tri E (fun n _ => ∀ x ∈ B, x < n) (orAll (A ++ B))
+      (fun r n _ => r < n ∧ ((E.w r).getLsbD 0 = false → ∀ x ∈ B, (E.w x).getLsbD 0 = false)) := by
   unfold orAll
   refine tri_bind E (tri_const E _ 0#64) fun z => ?_
   rw [List.foldlM_append]
-  refine tri_bind E (tri_conseq E (tri_frame E (tri_orFold_lt E A z) (fun n => ∀ x ∈ B, x < n)
-    fun _ _ h hB x hx => by have := hB x hx; omega) (fun n ⟨hB, hn, _⟩ => ⟨by omega, fun x hx => by have := hB x hx; omega⟩) fun _ _ h => h)
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_orFold_lt E A z) (fun n _ => ∀ x ∈ B, x < n)
+    fun _ _ _ _ h _ hB x hx => by have := hB x hx; omega)
+    (fun n _ ⟨hB, hn, _⟩ => ⟨by omega, fun x hx => by have := hB x hx; omega⟩) fun _ _ _ h => h)
     fun acc => ?_
-  refine tri_conseq E (tri_orFold E (fun x => x.getLsbD 0 = false) (fun a b h => ?_) B acc) (fun _ h => h)
-    fun r n ⟨hr, hz⟩ => ⟨hr, fun h => (hz h).2⟩
+  refine tri_conseq E (tri_orFold E (fun x => x.getLsbD 0 = false) (fun a b h => ?_) B acc) (fun _ _ h => h)
+    fun r n _ ⟨hr, hz⟩ => ⟨hr, fun h => (hz h).2⟩
   rw [BitVec.getLsbD_or, Bool.or_eq_false_iff] at h
   exact h
 
 end Read
 
-#assert_std_axioms tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite tri_emit
-  tri_forIn tri_consRead tri_trapIf tri_addK tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold
-  tri_neqWords_lt tri_neqWords tri_orAll
+/-! ## A status-`0` run of a region -/
+
+/-- **The valuation of a status-`0` run.** A record that derives with status `0` ran a source of
+the book; the final state of that run is a valuation with the book's heap and sponge whose logged
+replies are allowed, whose logged calls' records derive, whose first values are the record's
+whose value at the source's return id is the record's return, and when the source's operations are
+`simpleX`, whose first values are the record's arguments and carried words and of which their
+equations hold from the counters `2 + ncarry` and `0`. -/
+theorem src_sat (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (r : SRec) (hder : BookSem b heap sponge r) (hstatus : r.status = 0#64) :
+    ∃ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = r.region ∧ r.carry.length = src.ncarry ∧
+      ∃ E : Env, E.heap = heap ∧ E.sponge = sponge ∧ (∀ q ∈ E.log, ReplyOk heap sponge q) ∧
+        (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+          BookSem b heap sponge ⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩) ∧
+        E.w src.ret = r.ret ∧ (src.ops.all simpleX = true →
+          (∀ i < 2 + src.ncarry, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64) ∧
+          OpsSatX E (2 + src.ncarry) 0 src.ops) := by
+  cases hder with
+  | mk _ rc hruns hall =>
+    obtain ⟨src, hmem, hid, hcl, rs, hret, -, hst0, hcalls, hlog⟩ := hruns
+    unfold evalSrc at hret hst0 hcalls hlog
+    dsimp only at hret hst0 hcalls hlog
+    rw [hst0, hstatus, ite_eq_left rfl] at hret
+    refine ⟨src, hmem, hid, hcl, ⟨heap, sponge, _, (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).1.v,
+      xv (src.ops.foldl estepX (einit src r.arg0 r.arg1 r.fuelIn r.carry rs, [])).2⟩, rfl, rfl, hlog,
+      fun k a0 a1 f cs rep hq => hall _ ?_, hret, fun hsx => ?_⟩
+    · rw [← hcalls]
+      exact List.mem_filterMap.mpr ⟨_, hq, rfl⟩
+    · obtain ⟨-, -, -, hold, -, hcond⟩ := run_satX heap sponge src.ops hsx (einit src r.arg0 r.arg1 r.fuelIn r.carry rs) []
+      obtain ⟨-, -, hsat⟩ := hcond (hst0.trans hstatus) hlog
+      have hl : (einit src r.arg0 r.arg1 r.fuelIn r.carry rs).vals.length = 2 + src.ncarry := by
+        show ([r.arg0, r.arg1] ++ r.carry).length = _
+        rw [List.length_append, hcl]; simp
+      rw [hl] at hsat hold
+      exact ⟨fun i hi => hold i hi, hsat⟩
+
+/-- **A status-`0` run of a region built by `SP.regionC`.** In a book whose sources with the id
+`rid` are the region, a record of it that derives with status `0` carries `ncarry` words and has a
+valuation with the book's heap and sponge, whose logged replies are allowed and whose logged calls'
+records derive, under which every triple of the region's program from the counters `2 + ncarry` and
+`0` holds, its result the record's return value. -/
+theorem region_tri (b : SemBook) (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop)
+    (rid : Nat) (name : String) (cost ncarry : Nat) (prog : SP Nat)
+    (hsrc : ∀ src ∈ b.srcs, BitVec.ofNat 64 src.regionId = BitVec.ofNat 64 rid →
+      src = SP.regionC rid name cost ncarry prog)
+    (r : SRec) (hder : BookSem b heap sponge r) (hreg : r.region = BitVec.ofNat 64 rid) (hstatus : r.status = 0#64) :
+    r.carry.length = ncarry ∧ ∃ E : Env, E.heap = heap ∧ E.sponge = sponge ∧ (∀ q ∈ E.log, ReplyOk heap sponge q) ∧
+      (∀ (k a0 a1 f : BitVec 64) (cs : List (BitVec 64)) (rep : Reply), (Query.call k a0 a1 f cs, rep) ∈ E.log →
+        BookSem b heap sponge ⟨k, a0, a1, f, rep.getD 0 0#64, rep.getD 1 0#64, rep.getD 2 0#64, cs⟩) ∧
+      ∀ (P : Nat → Nat → Prop) (Q : Nat → Nat → Nat → Prop), Tri E P prog Q →
+        ((∀ i < 2 + ncarry, E.w i = ([r.arg0, r.arg1] ++ r.carry).getD i 0#64) → P (2 + ncarry) 0) →
+        ∃ a n e, Q a n e ∧ E.w a = r.ret := by
+  obtain ⟨src, hmem, hid, hcl, E, hE1, hE2, hlog, hcalls, hret, hsat⟩ := src_sat b heap sponge r hder hstatus
+  have hs := hsrc src hmem (hid.trans hreg)
+  subst hs
+  rw [PanZk.Zkvm.TransparentRun.regionC_ncarry] at hcl hsat
+  refine ⟨hcl, E, hE1, hE2, hlog, hcalls, fun P Q hT hP => ?_⟩
+  obtain ⟨X, hX, -, -, hsX, qX⟩ := hT ⟨2 + ncarry, 0, []⟩
+  have hops : (SP.regionC rid name cost ncarry prog).ops = X.reverse := by
+    rw [PanZk.Zkvm.TransparentRun.regionC_ops, hX, List.append_nil]
+  rw [hops, List.all_reverse] at hsat
+  obtain ⟨hin, hs⟩ := hsat hsX
+  rw [PanZk.Zkvm.TransparentReplay.regionC_ret] at hret
+  exact ⟨_, _, _, qX hs (hP hin), hret⟩
+
+#assert_std_axioms run_satX tri_pure tri_ret tri_bind tri_conseq tri_frame tri_grows tri_assume tri_seq tri_ite
+  tri_emit tri_emitE tri_forIn tri_consRead tri_trapIf tri_addK tri_extLinC tri_extMul tri_extFromWords
+  tri_extToWords tri_readCells tri_arenaWordsAt tri_xorMap tri_orFold_lt tri_orFold tri_neqWords_lt tri_neqWords
+  tri_orAll src_sat region_tri
 
 end PanZk.Zkvm.SpTri
