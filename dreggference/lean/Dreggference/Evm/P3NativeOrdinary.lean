@@ -19,23 +19,23 @@ open Dreggference.Evm EvmDsl
 private def c := pushNat
 private def ld (a : Nat) := eMload (c a)
 private def put (a : Nat) := mstore (c a)
-private def add (a : EvmStmt) (k : Nat) := if k = 0 then a else eAdd a (c k)
-private def inc (a k : Nat) := put a (add (ld a) k)
-private def need (x : EvmStmt) := require x "InvalidOrdinary()"
-private def pos := 0x400
-private def dst := 0x420
-private def endRun := 0x440
-private def input := 0x460
-private def tabPos := 0x480
-private def wordSlot := 0x4a0
-private def bound := 0x4c0
-private def regs := 261 * 32
-private def reg (i : Nat) := regs + i*32
-private def tape := 0x30000
+def add (a : EvmStmt) (k : Nat) := if k = 0 then a else eAdd a (c k)
+def inc (a k : Nat) := put a (add (ld a) k)
+def need (x : EvmStmt) := require x "InvalidOrdinary()"
+def pos := 0x400
+def dst := 0x420
+def endRun := 0x440
+def input := 0x460
+def tabPos := 0x480
+def wordSlot := 0x4a0
+def bound := 0x4c0
+def regs := 261 * 32
+def reg (i : Nat) := regs + i*32
+def tape := 0x30000
 -- The initial conversion table is dead before reading the nibble table.
 -- Later instructions may overwrite both. Registers 0 through 216 are
 -- below the table, so retain their input values through public projection.
-private def table := 0x5000
+def table := 0x5000
 
 def book (size : Nat) (words : List Nat) : EvmProg := {
   fns := #[]
@@ -45,13 +45,13 @@ def book (size : Nat) (words : List Nat) : EvmProg := {
     c size, c 0, .halt .returnOp]
 }
 
-private def fetch (addr size digest : Nat) := seqList [
+def fetch (addr size digest : Nat) := seqList [
   c size, c tape, c 0, c 0, c addr, eGas, .prim (.coreOp 0xfa),
   c pos, .prim (.coreOp 0x52),
   need (eAnd (ld pos) (eEq eReturndataSize (c size))),
   need (eEq (eKeccakMem (c tape) (c size)) (c digest))]
 
-private def decode (scalarBytes : Nat) :=
+def decode (scalarBytes : Nat) :=
   seqList [
     P3Wide.init table, put regs (c 0), put (reg 1) (c 1),
     put pos (c 0), put dst (c (reg 2)),
@@ -61,10 +61,10 @@ private def decode (scalarBytes : Nat) :=
 
 -- The prefix computes the 64 bit weights needed for public inputs.
 -- Each instruction encodes a one-bit operation and 15-bit sources.
-private def readAt (i : Nat) := eMload (add (ld pos) (4*i))
-private def operand (i off : Nat) :=
+def readAt (i : Nat) := eMload (add (ld pos) (4*i))
+def operand (i off : Nat) :=
   eAnd (eShr (readAt i) (c off)) (c 0xfffe0)
-private def bitWeights (n first : Nat) :=
+def bitWeights (n first : Nat) :=
   let x := eMload (eAdd (c regs) (operand 0 235))
   let y := eMload (eAdd (c regs) (operand 0 219))
   seqList [
@@ -77,7 +77,7 @@ private def bitWeights (n first : Nat) :=
 
 -- Each of the sixteen tables maps a nibble to the XOR of its selected
 -- bit weights. The two 32-word halves of the weights are discontiguous.
-private def buildPart (start half : Nat) :=
+def buildPart (start half : Nat) :=
   seqList [
     put input (c (reg start)), put tabPos (c (table+half*4096)),
     whileDo (eLt (ld tabPos) (c (table+(half+1)*4096))) (seqList [
@@ -90,7 +90,7 @@ private def buildPart (start half : Nat) :=
           inc pos 32])]),
       inc tabPos 512])]
 
-private def publicWords (scalarBytes frameBytes : Nat) :=
+def publicWords (scalarBytes frameBytes : Nat) :=
   let nibble (j : Nat) :=
     let shift := 248 - 8*(j/2) + 4*(j%2)
     let atByte := eAnd (eShr (ld wordSlot) (c (shift-5))) (c 480)
@@ -104,11 +104,13 @@ private def publicWords (scalarBytes frameBytes : Nat) :=
 
 -- Each two-byte header gives the run length in bytes. The compiler
 -- alternates XOR and multiplication and pre-adds the register base.
-private def run (product : Bool) :=
-  let step (i : Nat) :=
-    let x := eMload (operand i 235)
-    let y := eMload (operand i 219)
-    mstore (add (ld dst) (32*i)) (if product then P3Wide.times x y else eXor x y)
+def step (product : Bool) (i : Nat) :=
+  let x := eMload (operand i 235)
+  let y := eMload (operand i 219)
+  mstore (add (ld dst) (32*i)) (if product then P3Wide.times x y else eXor x y)
+
+def run (product : Bool) :=
+  let step := step product
   let width := 16
   seqList [
     put endRun (eShr (readAt 0) (c 240)), inc pos 2,
