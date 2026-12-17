@@ -3,6 +3,7 @@
 //! Each case has a fresh Anvil instance and disposable payer and worker.
 mod fixture;
 mod local_chain;
+mod private_return;
 mod stream;
 
 use crate::{
@@ -521,7 +522,7 @@ fn conditional(
     Ok(())
 }
 
-fn ordinary(p: &Paths, order: &Order, chain: &Chain, bank: &Bank, case: Case) -> Result<()> {
+fn ordinary(p: &Paths, order: &Order, chain: &Chain, bank: &Bank, case: Case) -> Result<Word> {
     let permit = crate::unconditional(&p.operator, &order.channel)?;
     if case != Case::Relay {
         let settlement = eth::collect(bank, &p.operator, &order.channel, &permit)?
@@ -529,7 +530,7 @@ fn ordinary(p: &Paths, order: &Order, chain: &Chain, bank: &Bank, case: Case) ->
         order.check_paid(chain, bank, &settlement.hash, 3)?;
         order.refund(chain, bank)?;
         println!("{case:?} cut around final reply: paid 3 ticks, refunded 1");
-        return Ok(());
+        return Ok(settlement.hash);
     }
     let hash = eth::select_only(bank, &p.operator, &order.channel, &permit)?;
     let witness_dir = p.dir.join("relay");
@@ -600,7 +601,7 @@ fn ordinary(p: &Paths, order: &Order, chain: &Chain, bank: &Bank, case: Case) ->
     ensure!(receipt(&first)? == hash && success(&handoff(&hash)?)? == first);
     order.check_paid(chain, bank, &hash, 4)?;
     println!("native keyless relay paid four ticks, earlier contract-valid voucher refused, retry used one nonce");
-    Ok(())
+    Ok(hash)
 }
 
 pub fn run(args: &[String]) -> Result<()> {
@@ -676,21 +677,21 @@ pub fn run(args: &[String]) -> Result<()> {
         let observer = rand::random();
         stream::session(&p, &order, &bank, case, &observer)
             .with_context(|| format!("R1 {case:?} stream"))?;
-        if case == Case::Full {
+        if case == Case::Full || !case.conditional() {
             // Make the original payer and PayWord material unavailable
             // even to the test driver before starting the first collector.
             order.payer_key.fill(0);
             order.opening.fill(0);
             order.opening.clear();
-            let outbox = p.dir.join("outbox");
-            if outbox.try_exists()? {
-                fs::remove_dir_all(outbox)?;
+            if case == Case::Full {
+                fs::remove_dir_all(p.dir.join("outbox"))?;
             }
         }
         if case.conditional() {
             conditional(&p, &order, &chain, &bank, case, &observer)
         } else {
             ordinary(&p, &order, &chain, &bank, case)
+                .and_then(|tx| private_return::read(&p, case, &order, &chain, &bank, &tx))
         }
         .with_context(|| format!("R1 {case:?} recovery"))?;
     }

@@ -26,6 +26,7 @@
 //!   the client rebuilds the self-contained `WorkerStreamReceipt`.
 
 pub(crate) mod registration;
+pub mod private_replay;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -1177,6 +1178,7 @@ pub struct DpwPackedGpuClient {
     stream: DpwPackedStream,
     broken: bool,
     before_send: Option<Box<dyn FnMut(u32, &[u8]) -> Result<(), InferenceError> + Send>>,
+    recovery: Option<private_replay::Hooks>,
     pub cfg: DpwPackedGpuConfig,
     pub worker_info: DpwPackedWorkerInfo,
     groups: HashMap<String, RegisteredLocalPackedGroup>,
@@ -1329,6 +1331,7 @@ impl DpwPackedGpuClient {
             stream,
             broken: false,
             before_send: None,
+            recovery: None,
             cfg,
             worker_info: DpwPackedWorkerInfo {
                 backend,
@@ -2203,6 +2206,10 @@ impl DpwPackedGpuClient {
             None
         };
 
+        if let Some(hooks) = &mut self.recovery {
+            let auth = qauth.as_ref().ok_or_else(|| client_err("R1 recovery requires QAUTH"))?;
+            hooks.pending(auth, req.session, &q_bytes, req.plp.base.layer)?;
+        }
         let qauth_bytes = if qauth.is_some() { WORKER_QAUTH_WIRE_BYTES } else { 0 };
         let query_flags = DPW_PACKED_QFLAG_ROW_SLICE
             | if qauth.is_some() { DPW_PACKED_QFLAG_INLINE_QAUTH } else { 0 };
@@ -2376,6 +2383,9 @@ impl DpwPackedGpuClient {
                 VerifiedReceipt::verify(&sr, expected, qauth, &resp, &clock)
                     .map_err(|_| record_pre_decrypt_reject(self, 0, StreamReject::Direct))?,
             );
+            if let Some(hooks) = &mut self.recovery {
+                hooks.arrived(qauth.seq, &sr, resp_bytes)?;
+            }
         } else if stream_receipt.is_some() {
             return Err(record_pre_decrypt_reject(self, 0, StreamReject::Shape));
         }
@@ -2847,8 +2857,10 @@ impl DpwPackedGpuClient {
             return self.maybe_prestage_next(packed_rows);
         }
 
-        let session =
-            StreamSession::new_single(&self.cfg.params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?;
+        let session = match &mut self.recovery {
+            Some(hooks) => hooks.start(&self.cfg, rows)?,
+            None => StreamSession::new_single(&self.cfg.params, &self.cfg.crs_seed, &SeedSource::OsEntropy)?,
+        };
         let ack = self.stage_packed_ksk(packed_rows, 0, &session)?;
         let mut active = ActivePrestagedPackedSession::new(ack.sid, packed_rows, session);
         active.step_row_offset = 0;

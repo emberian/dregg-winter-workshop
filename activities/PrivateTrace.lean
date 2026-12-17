@@ -88,10 +88,9 @@ def frame (k : Nat) (prev : Hash) (words : Words) : Bytes :=
 theorem interleaved (n : Nat) (p : Hash) (x : Words) :
     frame (2*n) p x = packet p 88 (n+1) x ∧
     frame (2*n+1) p x = packet p 89 (n+1) x := by
-  have odd : (2*n+1) % 2 ≠ 0 := by omega
   have halves : (2*n+1) / 2 = n := by omega
   have even : 2*n / 2 = n := by omega
-  simp [frame, odd, halves, even]
+  simp [frame, halves, even]
 
 theorem frame_exact {k : Nat} {p q : Hash} {x y : Words}
     (h : frame k p x = frame k q y) : p = q ∧ x = y := by
