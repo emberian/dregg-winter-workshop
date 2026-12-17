@@ -18,9 +18,14 @@ have the same length, a word where they differ. The trace holds every image; the
 * hash the result into Agave's bank hash (`BankSlab.bankRows`, its compressions the instances
   `BankSlab.bankInsts` of the circuit's `Sha256Arx.prog` block).
 
+* open the parent's lattice vector from the parent's bank hash (`openRows`: SHA-256 of 32 bytes
+  and the serialized vector, its compressions the instances `openInsts`), so the vector is a
+  witness, not a public input, and the circuit's public words are the two bank hashes, the
+  signature count and the last blockhash.
+
 `stepRows_sound` states what every satisfying trace holds, in terms of the images it holds
 (`Placed.oldImage`, `Placed.newImage`). `Dreggference.Finality.SolanaStep` turns that into
-`SolanaChain.Step`.
+`SolanaChain.Step`. `stepCircuit_opens` states the opening.
 
 The address order is a borrow chain over the 32 address bytes: the carry out of
 `y + ¬x` over digits of base `2^64` (one byte per digit) is `1` exactly when `x < y` as numbers,
@@ -34,6 +39,9 @@ open PanZk.Passkey.Sha256Slab (u wd andRow_eq)
 open PanZk.Solana.LatticeSlab
 open Dsig.Compiler.SlabArx (SlabArxCircuit)
 open PanZk.Solana.Blake3Arx (InstSat)
+open PanZk.Passkey.Sha256ArxChain (ShaSat hashRows chainInsts hash_sound msgBytes outVec length_msgBytes
+  msgBytes_getD)
+open PanZk.Passkey.Sha256Words (vget list_ext_getD getD_take digestBytes_getD length_digestBytes)
 
 set_option autoImplicit false
 
@@ -683,19 +691,44 @@ def changesBase : Nat := BankSlab.bankWords + 1024
 def stepCircuitRows (s : List Change) : List SlabAndRow × (Fin 1024 → Nat) :=
   stepRows (place s changesBase) parentAcc
 
+/-! ### The parent's vector, opened from the parent's bank hash
+
+The 800 words after the changes hold a SHA-256 chain of 33 compressions over 2,080 bytes: 32
+free bytes (the parent bank's inner hash), then `serialize` of the parent's vector. Its digest
+words equal the first eight inner message words, the parent bank hash. This is the opening the
+fold's Join performs before it closes a bank (`PanZk.Solana.FoldJoin`); with it a satisfying
+trace's parent vector is the one the parent's bank hash commits to. -/
+
+/-- The first word of the opening: the first word after the changes. -/
+def openBase (s : List Change) : Nat := placeEnd s changesBase
+
+/-- The opening chain's initial value, message word `j < 528`, and outputs. -/
+def openIv (s : List Change) (i : Nat) : Nat := openBase s + i
+def openMsg (s : List Change) (j : Nat) : Nat := openBase s + 8 + j
+def openOut (s : List Change) : Nat := openBase s + 536
+
+def openRows (s : List Change) : List SlabAndRow :=
+  hashRows (openIv s) (openMsg s) 2080 33 ++ BankSlab.rawLinkRows parentAcc (openMsg s) ++
+    (List.range 8).map fun j =>
+      SlabAndRow.eqLin (wd (openOut s + 8 * 32 + j)) (wd (BankSlab.innerMsg 0 j))
+
+/-- The opening's 33 SHA-256 compressions. -/
+def openInsts (s : List Change) : List (List Nat × List Nat) :=
+  chainInsts (openIv s) (openMsg s) (openOut s) 33
+
 /-- The bank of shape `s`: the AND rows, a `Blake3Arx.prog` block running every lattice term's
-compressions and a `Sha256Arx.prog` block running the bank hash's. Public words: the 18 inner
-message words (parent bank hash, signature count, last blockhash), the parent's 1024 coordinates,
-the child's 1024 coordinates, the 8 words of the bank hash. -/
+compressions and a `Sha256Arx.prog` block running the bank hash's and the parent opening's.
+Public words: the 18 inner message words (parent bank hash, signature count, last blockhash) and
+the 8 words of the bank hash. The two lattice vectors are witness words: the parent's is bound by
+the opening, the child's by the bank hash. -/
 def stepCircuit (s : List Change) : SlabArxCircuit where
   base :=
-    { numWords := placeEnd s changesBase
-      pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++ (List.finRange 1024).map parentAcc ++
-        (List.finRange 1024).map (stepCircuitRows s).2 ++
+    { numWords := openBase s + 800
+      pubIoWords := (List.range 18).map (BankSlab.innerMsg 0) ++
         (List.range 8).map (BankSlab.digestBase 0 + ·)
-      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 }
+      andRows := (stepCircuitRows s).1 ++ BankSlab.bankRows (stepCircuitRows s).2 0 ++ openRows s }
   arx := [⟨32, Blake3Arx.prog, stepInsts (place s changesBase)⟩,
-    ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0⟩]
+    ⟨32, Dsig.Curves.Sha256Arx.prog, BankSlab.bankInsts 0 ++ openInsts s⟩]
 
 /-- **What the emitted circuit of one bank says.** Every satisfying trace holds, for each change of
 the shape, images that are live, share the change's address and differ; addresses increase
@@ -715,9 +748,44 @@ theorem stepCircuit_sound (s : List Change) (hs : ∀ c ∈ s, c.WF) (pubIo : Li
   have rows : ∀ r ∈ (stepCircuit s).base.andRows, r.Sat w := fun r hr =>
     h.1.2.2.1 r (List.mem_append_right _ hr)
   have st := stepRows_sound w s changesBase parentAcc hs
-    (fun r hr => rows r (List.mem_append_left _ hr)) (h.2 _ (List.mem_cons_self ..))
+    (fun r hr => rows r (List.mem_append_left _ (List.mem_append_left _ hr)))
+    (h.2 _ (List.mem_cons_self ..))
   exact ⟨st.1, st.2.1, st.2.2,
-    BankSlab.bankRows_sound _ 0 w (fun r hr => rows r (List.mem_append_right _ hr))
-      (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _)))⟩
+    BankSlab.bankRows_sound _ 0 w
+      (fun r hr => rows r (List.mem_append_left _ (List.mem_append_right _ hr)))
+      (fun x hx => (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x
+        (List.mem_append_left _ hx))⟩
+
+/-- **The circuit opens its parent.** On every satisfying trace the parent bank hash (the first 32
+bytes of the inner message) is SHA-256 of some 32 bytes and `serialize` of the parent's vector:
+the form of a bank hash, so the vector the changes are added to is the one that hash commits to. -/
+theorem stepCircuit_opens (s : List Change) (pubIo : List (BitVec 64)) (w : Nat → BitVec 64)
+    (h : (stepCircuit s).Sat pubIo w) :
+    ∃ x : Bytes, x.length = 32 ∧ (BankSlab.innerOf w 0).take 32 =
+      PanZk.Passkey.sha256 (x ++ BankSlab.serialize (BankSlab.rawOf w parentAcc)) := by
+  have rows : ∀ r ∈ openRows s, r.Sat w := fun r hr =>
+    h.1.2.2.1 r (List.mem_append_right _ (List.mem_append_right _ hr))
+  have insts : ∀ x ∈ openInsts s, ShaSat w x := fun x hx =>
+    (h.2 _ (List.mem_cons_of_mem _ (List.mem_singleton_self _))) x (List.mem_append_right _ hx)
+  have hr : ∀ r ∈ hashRows (openIv s) (openMsg s) 2080 (32 + 1), r.Sat w := fun r hr =>
+    rows r (List.mem_append_left _ (List.mem_append_left _ hr))
+  have link : ∀ r ∈ BankSlab.rawLinkRows parentAcc (openMsg s), r.Sat w := fun r hr =>
+    rows r (List.mem_append_left _ (List.mem_append_right _ hr))
+  have opening := hash_sound w (openIv s) (openMsg s) (openOut s) 2080 32 (by decide) hr insts
+  rw [BankSlab.rawLink_msg parentAcc (openMsg s) w link] at opening
+  refine ⟨(msgBytes (openMsg s) (32 + 1) w).take 32, by rw [List.length_take, length_msgBytes]; decide, ?_⟩
+  rw [opening]
+  apply list_ext_getD
+  · rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes, length_digestBytes]
+    decide
+  · intro p hp
+    rw [List.length_take, BankSlab.innerOf, List.length_take, length_msgBytes] at hp
+    have hp : p < 32 := by omega
+    have e := (eqLin_sat_iff w _ _).1 (rows _ (List.mem_append_right _
+      (List.mem_map.2 ⟨p / 4, List.mem_range.2 (by omega), rfl⟩)))
+    rw [eval_word, eval_word] at e
+    rw [getD_take _ _ _ hp, BankSlab.innerOf, getD_take _ _ _ (by omega),
+      msgBytes_getD _ _ _ _ (by omega), digestBytes_getD _ _ hp]
+    simp [outVec, vget, show p / 4 < 8 by omega, e]
 
 end PanZk.Solana.BankStep
