@@ -46,10 +46,15 @@ try {
       return route.abort();
     });
     await page.goto(url.href + "#protocol");
+    // In the site each recorded run shows under the object it is about; the
+    // packed edition has only its own navigation.
+    const sections = { payments: "Wallet", swap: "Wallet", market: "Inference", inference: "Inference",
+      authority: "Grants", interchain: "Interchain", recursion: "Proofs" };
     const go = async (id) => {
-      await page.click('.df-tabs a[href="#protocol"], .df-nav a[href="#protocol"]');
+      await page.click('.df-tabs a[href="#protocol"], .df-nav a[href="#protocol"], .pr-return a[href="#protocol"]');
       await page.locator(`.pr-list a[href^="#protocol/${id}/"]`).first().click();
       await page.waitForSelector(".pr-check:visible");
+      if (!offline) assert.equal(await page.locator(".df-nav a[aria-current=page]").textContent(), sections[id], id);
     };
     const text = (sel) => page.locator(sel).innerText();
     const result = () => text(".pr-check:visible output");
