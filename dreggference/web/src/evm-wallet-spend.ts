@@ -2,13 +2,13 @@ import { bytesToHex, hexToBytes, randomBytes, textBytes } from "./encoding";
 import { encodeScanMemo } from "./evm-scan-memo";
 import { encodeDeliveredSpend, encodeExitP } from "./evm-delivered-exit";
 import { evmMemoHash, evmSpendDigest, type discoverUnspentEvmPayments } from "./evm-discovery";
-import type { SepoliaPins } from "./evm-snapshot";
+import type { DeploymentPins } from "./evm-snapshot";
 import type { EvmJoinSplit, EvmNote, VaultWasm, WalletDescriptor } from "./vault";
 
 type Payment = Awaited<ReturnType<typeof discoverUnspentEvmPayments>>[number];
 export type EvmRecipient = { descriptor: WalletDescriptor; amount: bigint };
-export type EvmSpendDeployment = SepoliaPins & {
-  chainId: number; vault: string; profile: string; rate: number; atomicPublication?: true; exitP?: true;
+export type EvmSpendDeployment = DeploymentPins & {
+  vault: string; profile: string; rate: number; atomicPublication?: true; exitP?: true;
   contracts: { name: string; address: string; runtimeHash: string }[];
 };
 type Destination = { recipients: EvmRecipient[]; scan?: boolean } |
@@ -17,11 +17,12 @@ const hex = (bytes: Uint8Array) => "0x" + bytesToHex(bytes);
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 /** The caller authenticates the release record and checks each runtime at
- * the discovery block. An atomic S03 router alone does not support ExitP. */
+ * the discovery block. An atomic S03 router alone does not support ExitP.
+ * The router is linked for the record's chain and reverts on any other. */
 export function checkExitPDeployment(d: EvmSpendDeployment) {
-  if (d.exitP !== true || d.atomicPublication !== true || d.chainId !== 31337 ||
+  if (d.exitP !== true || d.atomicPublication !== true || !Number.isSafeInteger(d.chainId) || d.chainId <= 0 ||
       d.profile !== "DWWP3S03" || d.rate !== 8)
-    throw new Error("ExitP requires a local deployment with the ExitP router.");
+    throw new Error("ExitP requires a deployment with the ExitP router.");
   const pins = new Map(d.contracts.map(c => [c.name, c]));
   if (pins.size !== d.contracts.length || pins.get("router")?.address !== d.verifier ||
       pins.get("vault")?.address !== d.vault)
@@ -38,7 +39,7 @@ export function checkExitPDeployment(d: EvmSpendDeployment) {
 function payoutAddress(address: string, snapshot: Payment["snapshot"]) {
   const lower = address.toLowerCase();
   if (!/^0x[0-9a-fA-F]{40}$/.test(address) || BigInt(address) === 0n ||
-      lower === snapshot.to || lower === snapshot.sepoliaPins?.verifier)
+      lower === snapshot.to || lower === snapshot.pins?.verifier)
     throw new Error("Enter a nonzero Ethereum payout address outside the pool.");
 
   // Mixed-case addresses carry an EIP-55 checksum. Preserve it through review.
@@ -80,21 +81,21 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
   if (("address" in destination && ("recipients" in destination || "descriptor" in destination || "amount" in destination)) ||
       ("recipients" in destination && ("withdrawal" in destination || "exitP" in destination)))
     throw new Error("Choose either a private payment or a withdrawal.");
-  const { poolScope, root, paths, indices, sepoliaPins } = snapshot;
+  const { poolScope, root, paths, indices, pins } = snapshot;
   const key = spendVkDigest.toLowerCase();
   const exitP = "exitP" in destination;
   if (exitP) {
     const d = destination.exitP;
     if (!d) throw new Error("Missing ExitP deployment record.");
     checkExitPDeployment(d);
-    if (sepoliaPins || BigInt(snapshot.chainId) !== BigInt(d.chainId) || snapshot.to !== d.vault ||
+    if (BigInt(snapshot.chainId) !== BigInt(d.chainId) || snapshot.to !== d.vault || (pins && pins.verifier !== d.verifier) ||
         snapshot.scope !== d.scope || d.spendVkDigest !== key || destination.address.toLowerCase() === d.verifier)
       throw new Error("Check the ExitP deployment and payout address.");
     if (second || indices[1] !== 0 || (destination.withdrawal !== undefined && destination.withdrawal !== note.amount))
       throw new Error("ExitP requires a full withdrawal from one ETH note.");
   }
   if (!/^0x[0-9a-f]{64}$/.test(key) || BigInt(key) === 0n ||
-      (sepoliaPins && (key !== sepoliaPins.spendVkDigest || snapshot.scope !== sepoliaPins.scope)) ||
+      (pins && (key !== pins.spendVkDigest || snapshot.scope !== pins.scope)) ||
       hex(await vault.evmProgramKey()) !== key)
     throw new Error("The prover key or pool scope differs from the deployment.");
   const self = await vault.descriptor();

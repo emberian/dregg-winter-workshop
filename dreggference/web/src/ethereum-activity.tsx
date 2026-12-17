@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import { render } from "solid-js/web";
 import { formatUnits } from "./encoding";
 import pins from "./flows/eth-service-pins.json";
+import { fetchDeploymentRecord } from "./ethereum-deployment";
 
 type Tx = {
   hash: string; block: number; time: number; from: string; to: string; name: string;
@@ -16,12 +17,13 @@ type Snapshot = {
 
 const endpoint = "/v1/eth/activity";
 const scan = "https://sepolia.etherscan.io/";
-const contracts = {
-  vault: "0x8461d91c0f17cfb7945646b4a911ad92f7bfef40",
-  verifier: "0xba7a2b51f7d4ab932fa1822690d0767524007d93",
-  escrow: pins.service.pool,
-};
-const contract = (t: Tx) => t.to === contracts.vault ? "Vault" : t.to === contracts.verifier ? "Verifier" : "Escrow";
+type Contracts = Snapshot["contracts"];
+// The vault and router of the release's pinned deployment record, and the pinned escrow.
+let expected: Promise<Contracts> | undefined;
+const contractsOf = () => expected ??= fetchDeploymentRecord().then(
+  d => ({ vault: d.vault, verifier: d.verifier, escrow: pins.service.pool }),
+  e => { expected = undefined; throw e; });
+const contract = (c: Contracts, t: Tx) => t.to === c.vault ? "Vault" : t.to === c.verifier ? "Verifier" : "Escrow";
 // Indices in proofs/sepolia.json. Other transactions can use the same
 // contract, payer and amount without belonging to this published run.
 const image = [
@@ -43,7 +45,7 @@ const integer = (n: number) => Number.isSafeInteger(n) && n >= 0;
 const timestamp = (n: number) => integer(n) && n < 253402300800;
 const wei = (s: string) => typeof s === "string" && /^\d{1,78}$/.test(s);
 
-function validate(d: Snapshot) {
+function validate(d: Snapshot, contracts: Contracts) {
   if (d.chain_id !== 11155111 || d.contracts.vault !== contracts.vault ||
       d.contracts.verifier !== contracts.verifier || d.contracts.escrow !== contracts.escrow ||
       !timestamp(d.observed) || !integer(d.first) || !integer(d.head) || d.first > d.head ||
@@ -74,7 +76,8 @@ export async function readSepoliaActivity(signal: AbortSignal): Promise<Snapshot
     signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
   });
   if (!response.ok) throw Error("Sepolia history unavailable");
-  return validate(await response.json());
+  const contracts = await contractsOf();
+  return validate(await response.json(), contracts);
 }
 
 function Block(props: { n: number | null }) {
@@ -121,7 +124,7 @@ function Activity(props: { id: string }) {
   const [target, setTarget] = createSignal(props.id.toLowerCase());
   const matches = createMemo(() => {
     const q = query().trim().toLowerCase();
-    return feed()?.transactions.filter(t => (!operation() || operation() === t.name) && [t.hash, t.from, t.to, t.name, contract(t),
+    return feed()?.transactions.filter(t => (!operation() || operation() === t.name) && [t.hash, t.from, t.to, t.name, contract(feed()!.contracts, t),
       t.channel ?? "", String(t.block), count(t.block), t.selector].some(s => s.toLowerCase().includes(q))) ?? [];
   });
   const rows = createMemo(() => matches().filter(t => scope() === "All" || status(t) === scope()));
@@ -180,7 +183,7 @@ function Activity(props: { id: string }) {
     <div class="ac-title">
       <div><h1>Contract activity</h1>
         <p>Ethereum Sepolia
-          <For each={Object.entries(contracts)}>{([name, address]) => <> · <a
+          <For each={Object.entries(feed()?.contracts ?? {})}>{([name, address]) => <> · <a
             href={scan + "address/" + address} title={address} target="_blank" rel="noreferrer">
             {name[0]!.toUpperCase() + name.slice(1)}</a></>}</For>
         </p>
@@ -242,7 +245,7 @@ function Activity(props: { id: string }) {
           <Show when={selected()} keyed fallback={<p>{target() ?
             "The requested transaction is outside this snapshot. Refresh or select a transaction." :
             "No transaction selected."}</p>}>{t => <>
-            <h2>{t.name}<small>{contract(t)}</small></h2>
+            <h2>{t.name}<small>{contract(d().contracts, t)}</small></h2>
             <div class="ac-actions">
               <a href={scan + "tx/" + t.hash} target="_blank" rel="noreferrer">Etherscan ↗</a>
               <Show when={image.includes(t.hash)}>
@@ -287,7 +290,7 @@ function Activity(props: { id: string }) {
             </>}</Show>
             <Identifier label="Transaction" path="tx/" value={t.hash}/>
             <Identifier label="From" path="address/" value={t.from}/>
-            <Identifier label={"To · " + contract(t)} path="address/" value={t.to}/>
+            <Identifier label={"To · " + contract(d().contracts, t)} path="address/" value={t.to}/>
             <button class="ac-back" onClick={() => {
               records.scrollIntoView({block: "start"});
               records.querySelector<HTMLAnchorElement>(".ea-rows [aria-current]")?.focus({preventScroll: true});
