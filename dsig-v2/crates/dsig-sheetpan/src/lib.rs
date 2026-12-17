@@ -56,7 +56,6 @@ pub mod circuit;
 pub mod circuit_layout;
 pub mod circuit_vm;
 pub mod clock_wheel;
-pub mod counter;
 pub mod fft_gkr;
 pub mod lean_piece;
 pub mod gadgets;

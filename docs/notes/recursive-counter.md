@@ -1,86 +1,48 @@
-# A counter with a verified parent proof
+# A public counter as a recursive cycle
 
-The SCTR0001 adapter uses Sheetpan's fixed recursive step key. Each
-step verifies the preceding Sheetpan proof inside its arithmetic relation
-and processes 64 receipt slots. A final verifier reconstructs the key
-and genesis from the caller's four starting words, count and endpoint.
+The counter is a cycle program. Its step is the Lean word circuit
+`PanZk.Zkvm.CycleCount.counterStep`, emitted to
+`dsig-v2/crates/dsig-sheetpan/descriptors/cycle_counter.wprg`: four state
+words, word 0 grows by one with a row that refuses a carry out of the top
+bit, and words 1 to 3 are carried. Nothing is published. A cycle registered
+with `Cycle::register(program, start)` begins at a leaf whose key fixes the
+start, and every later receipt proves one more application from its
+predecessor receipt alone. Receipts have the same length at every count.
 
-Every slot strictly increases a 400-bit integer. The genesis integer is
-the four initial words shifted above a zero low 64-bit limb. The final
-integer is pinned to genesis + 64 × steps. There are exactly 64 × steps
-slots. Every gap must therefore be one. Projecting each block boundary
-gives one checked increment of the first initial word. The other three
-words stay fixed. The wrapper rejects a zero count, overflow and counts
-above 2^20.
+A receiver registers the same program and start, decides the latest receipt
+at its own count `n` with `Cycle::verify`, and compares the returned state
+with the start whose first word is `n` larger. A different start is a
+different registration: its keys accept none of these receipts.
 
-The receipt carries SCTR0001, the 320-byte terminal root opening and the
-canonical SSP1 proof including both Merkle canopy vectors. Authenticated
-balances and slot metadata remain existential. Keeping the full terminal
-opening lets any accepted predecessor be carried into the next step,
-including a predecessor with a nonzero balance. The updater receives
-only this receipt and the independently supplied starting statement.
+## What the Lean says
 
-## Five processes
+- `counter_sound`: the registered relation of `counterStep` relates `s` and
+  `t` only if `t` is `s` with its first word one larger as an integer.
+- `counted_run`: a run of `n` such steps from `s` ends at `s` with its first
+  word `n` larger and the other words unchanged.
+- `counter_step`: the Step statement of `counterStep` over any number of
+  lanes is that many counts, each rolled into the digest.
 
-The local two-thread run used the same fixed key at all five steps.
-Every append ran in a separate process and verified the preceding receipt.
-A final sixth process independently verified the last receipt.
+Whether an accepted receipt implies a Step statement is the cycle's own
+soundness question (`PanZk.Zkvm.CycleSound`), shared with every program.
 
-| Step | Complete receipt | Prove | Next process verifies |
-|---|---:|---:|---:|
-| 1 | 526,192 B | 59.28 s | 24.22 ms |
-| 2 | 524,688 B | 88.50 s | 38.27 ms |
-| 3 | 526,960 B | 75.24 s | 36.00 ms |
-| 4 | 527,536 B | 76.12 s | 26.45 ms |
-| 5 | 526,576 B | 49.79 s | 20.64 ms |
+## Earlier construction
 
-Independent key construction took 59–110 ms. The 328-byte header is
-included in every number. SSP1's nominal verifier-proof byte helper
-excludes canopies that the real verifier checks. The full receipt
-exceeds that diagnostic helper by 24,920 bytes.
-
-## Guarantees and assumptions
-
-This is a specialized public counter under Sheetpan's transparent
-Classical128 schedule. The schedule uses 28 bit variables, 116 queries,
-20 grinding bits, and folds [6,4]. Its soundness accounting depends on
-the history length. The operational ceiling does not turn a per-step
-bound into a whole-history 128-bit guarantee.
-
-The implementation uses the Rust-built Sheetpan parent verifier and
-Lean-emitted receipt slot circuit. CounterContinuity.lean proves
-saturation, the exact guarded increment relation and all projected block
-boundaries. CounterSheetpan.lean connects this to the fixed-log
-ScopedSheetpan.knowledge_sound theorem, preserving its collision and
-bad-event branches. Its ReceiptLowering hypotheses include compiler and
-parent-verifier linkage. The native unframed word transcript also needs
-a correspondence argument to the framed-XOF model in the security proof.
-These are formal refinement assumptions.
-
-The hiding SemVM book follows a different relation. Its child query,
-bank, transcript and PCS components are being integrated. A counter
-proof through SCTR0001 establishes the rank projection of the recursive
-Sheetpan receipt chain. Arbitrary SemVM computations and object tags
-need their own complete relation.
+Until 2026-12-17 the counter (SCTR0001) projected the SSP1 receipt chain:
+each step proved 64 strictly increasing nullifiers, and a 328-byte header
+carried the terminal root opening. Five steps measured 49.8 to 88.5 s each
+with two threads and 525 to 528 KB per receipt. It was replaced by the
+cycle program above. `CounterContinuity.lean` still states the closed form
+of the guarded increment used by the SemVM fixed-point counter.
 
 ## Reproduction
 
 ```sh
+cd panzk/lean && lake env lean -M 8000 --run PanZk/Zkvm/CycleCountEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors
 DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -j4 -p dsig-sheetpan --test counter_receipt -- --nocapture
-cargo test --locked -j4 -p dsig-sheetpan --lib counter::tests
 ```
 
-The first command proves a two-step history from `0,17,23,41`, the
-second step extending a predecessor that a separately constructed key
-accepted. `receiver_accepts_counter_receipt_only_at_its_statement`
-checks the public scope, four-word boundary, step count, encoded tip,
-canonical proof and key. `receiver_rejects_step_with_cleared_parent_control`
-proves a height-1 step from a witness with the parent's nonzero-height
-control bit cleared, and the verifier refuses it. The lightweight adapter
-tests exercise a valid 64-slot chain with a skipped ordinal,
-authenticated nonzero balance continuation, and arithmetic bounds.
-
-The five-process table was measured with a separate producer binary,
-since removed, linked against warm workspace dependencies using rustc
-opt-level 3 and two codegen units. The cargo test above is the current
-entry point; its doc comment records its own wall time and peak memory.
+The test proves a leaf and two counts from `0,17,23,41`, then a separately
+registered receiver accepts each receipt at its own count with the expected
+state and digest, and refuses other counts, a changed byte, and a
+registration with another start.
