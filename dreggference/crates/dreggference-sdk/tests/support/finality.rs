@@ -16,6 +16,20 @@ use solana_transaction_error::TransactionError;
 
 const MAINNET: &[u8] = include_bytes!("../../../../../consensus/research/eth/mainnet.json");
 
+fn trace(name: &str, chain: &[&Account]) {
+    if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
+        use std::io::Write;
+        let mut out = std::fs::File::create_new(std::path::PathBuf::from(dir).join(name)).unwrap();
+        for pair in chain.windows(2) {
+            for account in pair {
+                assert_eq!(account.owner.to_bytes(), ETH_WRITER);
+                out.write_all(&account.data).unwrap();
+            }
+        }
+        out.sync_all().unwrap();
+    }
+}
+
 fn install(vm: &mut LiteSVM, pin: Anchor, spine: [u8; 32], policy: Checkpoint) {
     vm.add_builtin(ETH_WRITER.into(), eth::EthereumCheckpoint::register);
     let data = eth::genesis(pin, spine, policy.chain_id, policy.vault, policy.code_hash);
@@ -343,6 +357,7 @@ fn second_update_must_open_the_published_beacon_root() {
     assert_eq!(vm.get_account(&addr).unwrap(), prior);
     publish(&mut vm, &payer, &second, target).unwrap();
     let current = vm.get_account(&addr).unwrap();
+    trace("succession.head", &[&initial, &prior, &current]);
     assert_eq!(&current.data[40..72], target);
     assert_eq!(&current.data[164..172], &(FIRST + 64).to_be_bytes());
     // Cutoff is independent of submitted slots and cannot slide with progress.
@@ -467,14 +482,24 @@ fn signed_mainnet_upload() {
         .unwrap()
         .try_into()
         .unwrap();
+    let before = vm.get_account(&ETH_HEAD.into()).unwrap();
     upload(&mut vm, adapter, MAINNET, target).unwrap();
+    trace(
+        "mainnet.head",
+        &[&before, &vm.get_account(&ETH_HEAD.into()).unwrap()],
+    );
     assert_eq!(
         &vm.get_account(&ETH_HEAD.into()).unwrap().data[40..72],
         target
     );
 }
 
+#[allow(dead_code, reason = "personal harness has no paid trace")]
 pub fn write(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) -> Address {
+    write_capture(vm, adapter, raw, false)
+}
+
+pub fn write_capture(vm: &mut LiteSVM, adapter: Address, raw: &[u8], paid: bool) -> Address {
     let addr = Address::from(ETH_HEAD);
     let old = vm.get_account(&addr).unwrap();
     let target = Checkpoint::decode(raw).unwrap().block_hash;
@@ -482,6 +507,16 @@ pub fn write(vm: &mut LiteSVM, adapter: Address, raw: &[u8]) -> Address {
     upload(vm, adapter, &evidence, target).unwrap();
     let head = vm.get_account(&addr).unwrap();
     assert_eq!(&head.data[40..132], raw);
+    if paid {
+        trace("paid.head", &[&old, &head]);
+        if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
+            use std::io::Write;
+            std::fs::File::create_new(std::path::PathBuf::from(dir).join("paid.update"))
+                .unwrap()
+                .write_all(&evidence)
+                .unwrap();
+        }
+    }
     addr
 }
 

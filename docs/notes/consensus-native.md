@@ -4,9 +4,108 @@ The Lean Solana client result depends on a **patch against
 `~/dev/dregg-lean-solana` outside this repository**. The
 [patch and reproduction notes](../../consensus/research/lean-client/README.md)
 describe that fork. A workshop checkout by itself cannot reproduce the
-client result. The Ethereum checkpoint writer uses a separate Rust verifier.
+client result. The new in-workshop Lake replay and Ethereum writer below
+can run without that fork.
 
-## Ethereum finality now gates the Solana fill
+## From a signed committee update to a paid order
+
+The native Ethereum writer now calls the compiled Lean decision in
+[Scalar](../../dreggference/lean/Dreggference/Finality/Scalar.lean).
+The [build](../../consensus/build.rs) typechecks it and links the unboxed
+export into native Rust builds. This requires the pinned Lean 4.37.0-rc2
+toolchain, leanc and host linker. The Linux artifact has no runtime
+dependency on Lean. Rust parses proposals, computes the cryptographic
+observations and supplies the five individual check results. Lean handles
+packing, chronology, the fixed trust interval, committee period, stage,
+participation and the final verdict. There is no independent Rust arithmetic
+fallback. The SBF program consumes the native writer's canonical account.
+
+Run this in a private Linux checkout with the SBF v3 toolchain and cached
+dependencies. The [gate](../../scripts/check-consensus-wave) builds the
+native verifier and both SBF programs. It uses the configured FROZEN_CERT
+or builds it from this checkout. DWW_SDK_TARGET and DWW_WRITER_TARGET can
+name separate compatible private Cargo caches.
+
+```sh
+scripts/check-consensus-wave linked
+```
+
+The output directory holds real VM account reads and the bank trace.
+[Replay](../../dreggference/lean/Dreggference/Finality/Replay.lean)
+starts from registered inputs. It never infers trust from a trace's final
+hash. The traces contain local experimental state. Keep them private.
+
+### What runs and what is proved
+
+| Question | Executable evidence and theorem |
+|---|---|
+| Who authorized this update? | [Mainnet](../../dreggference/lean/Dreggference/Finality/Mainnet.lean) reconstructs SHA-256 SSZ branches, selects ordered keys from the 512-bit mask and computes signing roots. It invokes the shared native BLS primitive with those bytes. Mainnet selected 512 then 511 positions. The resulting 212-byte head matched the writer. |
+| May two readers disagree? | [Fork](../../dreggference/lean/Dreggference/Finality/Fork.lean) separates sync signatures from Casper votes. With registration, honest overlap, attribution, no double votes, no surrounding votes and valid openings, readers agree at equal finalized slots. A sync quorum alone supplies no such conclusion. Two 342-position quorums overlap by at least 172 positions. Repeated keys can concentrate that entire overlap. |
+| What did the checkpoint commit? | [Authority](../../dreggference/lean/Dreggference/Finality/Authority.lean) relates key positions and branch openings to successive committees. [HeadBytes](../../dreggference/lean/Dreggference/Finality/HeadBytes.lean) proves the fixed layout and exact adapter view. Two successive local writes preserved the lane and cutoff. |
+| What did the order receive? | [Receipt](../../dreggference/lean/Dreggference/Finality/Receipt.lean) runs the canonical RLP and trie reader, code, scope, ordered logs, commitment and publication checks. Seven recorded fills and two strict absence proofs ran. The Osaka browser capture traversed 48 and 64 header links to different targets. |
+| What actually moved? | [Linked.sound](../../dreggference/lean/Dreggference/Finality/Linked.lean) connects the accepted publication, receipt and [existing ledger](../../dreggference/lean/Dreggference/InterchainConservation.lean). The signed run delivered 100 wei against a 90-wei minimum at timestamp 1797335901. Escrow went from 5,003,378,200 to 3,378,200 test lamports, solver from zero to 5 billion. The model debits origin reserves and creates no direct Spine payout. Later modeled actions cannot pay or refund the same intent again. |
+
+The historical mainnet update and local funded order use different
+deployments. The private run uses a pinned deterministic BLS committee over
+actual captured Osaka execution hashes. Its SSZ envelopes are synthetic.
+The signed reservation, emitted adapter record, solver, balances and local
+VM state agree with Lean's reconstruction. The model uses a semantic
+singleton tip for this adapter. No full Spine proof or public payment is
+implied. For a delayed publication that crosses expiry, excluding an
+absence proof additionally needs a persistent marker in vault storage.
+[Receipt.no_conflict](../../dreggference/lean/Dreggference/Finality/Receipt.lean)
+states that premise explicitly.
+
+### The Solana direction
+
+The [Votor proof](../../dreggference/lean/Dreggference/Finality/Votor.lean)
+checks selection by the target slot and quorum under the active schedule.
+The two-signer fixture contributes 80/100 at slot 63 and 79/100 at slot
+64. The captured sole voter also passes with weight one. A certificate
+does not establish its own stake denominator. The native Agave verifier
+and frozen-cert check the votes separately. Registration, scheduled
+membership changes, source execution and authenticated footer openings
+remain prerequisites.
+
+[Run10 replay](../../dreggference/lean/Dreggference/Finality/BankReplay.lean)
+loads the independent policy and canonical preimages. Lean derives program
+addresses, hashes the 2,382,344-byte ELF, checks the deployment, Clock,
+marker, outcome, parties and funded terms, and reconstructs both bank
+hashes. The native BLAKE3 primitive returns 2,048 bytes per image. Lean
+performs all 1,024 coordinate reductions and bank SHA-256 operations.
+Slot 10 used 11 preimages and 11 postimages. Slot 12 used 12 of each.
+The credit and both expiry records matched all 197 bytes apiece.
+
+[DeltaReplay.project_sound](../../dreggference/lean/Dreggference/Finality/DeltaReplay.lean)
+gives the exact projected observation or a local hash-binding failure or
+a bounded signed relation among those images. No global injectivity claim
+is possible for an unbounded image domain and a finite lattice. Correct
+native XOF and certificate verification are external premises. This part
+does not grant EVM publication authority.
+
+### Evidence boundary and audit
+
+The top theorem depends on the actual cryptographic observations satisfying
+the named relations and the initial enrollment being authentic. It does
+not verify the Rust implementation, BLS library, native compiler, loader,
+SBF runtime, trace IO or unbounded availability. Within the fixed frame,
+[Transport](../../dreggference/lean/Dreggference/Finality/Transport.lean)
+derives a minimum of 700,356,920 test lamports for the mainnet upload,
+including the first close fee. The amount temporarily locked is different
+from the net charge.
+
+The workshop axiom gate checked 1,527 theorem declarations, including
+generated auxiliaries. Lean Audit Kit 0.3.0 at 7994515, rebuilt with the
+matching compiler, also replayed all 1,527 with no errors. The only axioms
+were propext, Classical.choice and Quot.sound. Factoring out the proof
+that whole-tip publication preserves origin balances removed the large
+proof warning. The audit still reported 176 lower-priority proof-shape
+findings. On hbox see `dww-ethfill.GNCL5xMw/reported.log` and
+`dww-ethfill.GNCL5xMw/dreggference/lean/all-audit.log` under the private
+lanes directory. The linked run also passed eight verifier, two writer
+and five SDK Cargo tests.
+
+## Native writer and SBF wire details
 
 16 December 2026, board #1780. The [native checkpoint program](../../dreggference/crates/dreggference-eth-checkpoint/src/lib.rs)
 runs the [Fulu verifier](../../consensus/src/bin/eth_replay/mod.rs) in

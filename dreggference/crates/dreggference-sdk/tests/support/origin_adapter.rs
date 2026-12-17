@@ -237,9 +237,15 @@ pub(super) fn exercise(
         });
         let mut price = funding;
         let mut vm = funded.clone();
-        let checkpoint = finality::write(&mut vm, adapter, &raw);
+        let trace_paid = rule == RefundRule::ProvenEmpty
+            && raw.as_slice()
+                == include_bytes!(
+                    "../../../dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin"
+                );
+        let checkpoint = finality::write_capture(&mut vm, adapter, &raw, trace_paid);
         let source = checkpoint;
         let retained = vm.get_account(&source).unwrap();
+        let solver_before = vm.get_balance(&solver).unwrap_or(0);
         let tip = Checkpoint::decode(&raw).unwrap();
         let cursor = Keypair::new();
         let walk_relay = Relay {
@@ -350,14 +356,7 @@ pub(super) fn exercise(
                     })
                     .unwrap()
             };
-            if claimed
-                && walk.is_none()
-                && rule == RefundRule::ProvenEmpty
-                && raw.as_slice()
-                    == include_bytes!(
-                        "../../../dreggference-wire/tests/fixtures/solana-fill-evidence/pin.bin"
-                    )
-            {
+            if claimed && walk.is_none() && trace_paid {
                 use solana_program_runtime::__private::InstructionError;
                 use solana_transaction_error::TransactionError;
                 // Same owner and exact bytes at any other address are insufficient.
@@ -730,6 +729,33 @@ pub(super) fn exercise(
             .unwrap();
         let recovered = cold.destination_opening();
         if claimed && rule == RefundRule::ProvenEmpty {
+            if let Some(dir) = std::env::var_os("DWW_FINALITY_TRACE") {
+                if trace_paid {
+                    use std::io::Write;
+                    let mut file =
+                        std::fs::File::create_new(PathBuf::from(dir).join("paid.bin")).unwrap();
+                    let verified = reference.as_ref().unwrap();
+                    file.write_all(&retained.data).unwrap();
+                    file.write_all(&verified.legacy).unwrap();
+                    file.write_all(&watch.intent).unwrap();
+                    for n in [
+                        amount,
+                        open.lamports,
+                        final_account.lamports,
+                        solver_before,
+                        vm.get_balance(&solver).unwrap(),
+                    ] {
+                        file.write_all(&n.to_be_bytes()).unwrap();
+                    }
+                    let record = verified.record().unwrap();
+                    for data in [&open.data, &final_account.data, &record] {
+                        file.write_all(&u32::try_from(data.len()).unwrap().to_be_bytes())
+                            .unwrap();
+                        file.write_all(data).unwrap();
+                    }
+                    file.sync_all().unwrap();
+                }
+            }
             let recovered = recovered.unwrap();
             let reference = reference.unwrap();
             assert_eq!(recovered.index, reference.index);

@@ -24,6 +24,43 @@ require_tests() {
     run cargo test "${opts[@]}" "$@" --nocapture --test-threads=1 2>&1 | tee "$log"
     grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log"
 }
+# This is a local SVM run. Its challenge and proven-empty paths use real
+# SBF programs with a test sync committee. No validator or RPC listener.
+linked_finality() (
+    export LEAN_NUM_THREADS=2
+    unset SOLANA_EVIDENCE_DIR SOLANA_FILL_BIN SOLANA_OPENING_BIN
+    local root=$PWD trace="$out/linked"
+    mkdir "$trace"
+    export DWW_FINALITY_TRACE=$trace
+    (cd dreggference/lean
+     run lake build Dreggference.Finality.Replay
+     run lake env lean -j2 --run ../../scripts/lean_axiom_gate/AxiomGate.lean \
+        Dreggference.Finality.Replay Dreggference.Finality)
+    build --bin eth-replay --bin bank-replay
+    check --lib ethereum:: -- --test-threads=1
+    local tools
+    tools=$(realpath "$bin")
+    if [[ -z "${FROZEN_CERT:-}" ]]; then
+        run cargo build "${opts[@]}" --manifest-path consensus/agave/Cargo.toml --bin frozen-cert
+        export FROZEN_CERT="${CARGO_TARGET_DIR:-$PWD/consensus/agave/target}/debug/frozen-cert"
+    fi
+    run "$tools/bank-replay" trace "$trace/run10"
+    run cargo build "${opts[@]}" --manifest-path consensus/research/votor/Cargo.toml --bins
+    run "$votor/check-epoch" --native "$native" --frozen-cert "$FROZEN_CERT"
+    for crate in dreggference-program dreggference-fill-adapter; do
+        run cargo-build-sbf --arch v3 -j2 --manifest-path "dreggference/crates/$crate/Cargo.toml" \
+            --sbf-out-dir "$out/sbf" -- --offline --locked
+    done
+    export DREGG_PROGRAM_SO="$out/sbf/dreggference_program.so"
+    export DREGG_FILL_ADAPTER_SO="$out/sbf/dreggference_fill_adapter.so"
+    (export CARGO_PROFILE_TEST_OPT_LEVEL=0 CARGO_PROFILE_TEST_DEBUG=0
+     export CARGO_TARGET_DIR="${DWW_WRITER_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}}"
+     require_tests writer -p dreggference-eth-checkpoint --lib --)
+    CARGO_TARGET_DIR="${DWW_SDK_TARGET:-${CARGO_TARGET_DIR:-$PWD/target}}" require_tests funded -p dreggference-sdk --test solana_origin -- \
+        finality:: origin_adapter::signed_checkpoint_settlement --include-ignored
+    (cd dreggference/lean && run lake env lean -j2 --run Dreggference/Finality/Replay.lean \
+        "$root" "$trace" "$tools") 2>&1 | tee "$out/replay.log"
+)
 if [[ $# == 0 ]]; then set -- core; fi
 for mode in "$@"; do
     case "$mode" in
@@ -31,6 +68,7 @@ for mode in "$@"; do
             if [[ ! -x "$out/dispatch" ]]; then run consensus/compiler/build-wave.sh "$out"; fi ;;
     esac
     case "$mode" in
+        linked) linked_finality ;;
         core)
             run "$out/regression" "$out/recovery" "$out/dispatch"
             run "$out/departure" check consensus/recovery/paired.json
@@ -111,6 +149,6 @@ for mode in "$@"; do
                 run "$bin/epoch-authority" "$out/client/checked" "$out/client/schedule" \
                     "$native" "${EPOCH_SNAPSHOT:?}" "${EPOCH_BLOCKS:?}" --controls
             fi ;;
-        *) echo "usage: scripts/check-consensus-wave [core history wallet routes bank join joined eth quorum authority vectors]" >&2; exit 2 ;;
+        *) echo "usage: scripts/check-consensus-wave [linked core history wallet routes bank join joined eth quorum authority vectors]" >&2; exit 2 ;;
     esac
 done
