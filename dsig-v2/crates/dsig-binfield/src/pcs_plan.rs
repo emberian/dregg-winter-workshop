@@ -17,6 +17,9 @@ use crate::pcs::{BinPcsError, BinPcsParams, BinTarget, FINAL_VARS};
 #[path = "pcs_plan_rows.rs"]
 pub mod rows;
 
+#[path = "pcs_uniform_rows.rs"]
+pub mod hiding_rows;
+
 /// One shipped shape: everything [`BinPcsParams`] needs, queries included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BinPlan {
@@ -37,6 +40,13 @@ pub struct BinPlan {
 /// The table row for `(bit_vars, target)`.
 pub fn plan(bit_vars: usize, target: BinTarget) -> Option<&'static BinPlan> {
     rows::BIN_PLANS.iter().find(|p| p.bit_vars == bit_vars && p.target == target)
+}
+
+/// The hiding plan's rows for `(bit_vars, target)`, in the order a hiding table tries them
+/// ([`hiding_rows::HIDING_ROWS`], Lean `Dsig.ConcreteSecurity.HidingRows`): each a first fold of
+/// its own, the later ones holding more data at more bytes.
+pub fn hiding_plans(bit_vars: usize, target: BinTarget) -> impl Iterator<Item = &'static BinPlan> {
+    hiding_rows::HIDING_ROWS.iter().filter(move |p| p.bit_vars == bit_vars && p.target == target)
 }
 
 /// Largest final size and fold the calculator considers (the limits of
