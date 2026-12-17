@@ -900,9 +900,9 @@ def Update.ok (U : Update) : Bool :=
     chainOk (leafLen U.leaf U.len) U.levels && chainOk (leafLen U.leaf U.len') U.levels
 
 /-- Public words: the storage root before (words 0-3, its 32 bytes little-endian per word) and
-after (4-7), the value before (8-11) and after (12-15), little-endian limbs. -/
-def updateBody (U : Update) (pub : WVec 16) : SlabM Unit := do
-  let st ← allocPrivVec (64 * U.levels.length)
+after (4-7), the value before (8-11) and after (12-15), little-endian limbs. `st` holds the
+stub digests, 64 words per level (`stubWs`). -/
+def updateBody (U : Update) (pub : WVec 16) (st : WVec (64 * U.levels.length)) : SlabM Unit := do
   let sb := (st.words.headD default).idx
   let ob ← Sym.wordMsgW (Sym.chunk pub.words 2)
   let nb ← Sym.wordMsgW (Sym.chunk pub.words 3)
@@ -919,7 +919,8 @@ def updateBody (U : Update) (pub : WVec 16) : SlabM Unit := do
 
 def updateM (U : Update) : SlabM (WVec 16) := do
   let pub ← allocPubVec 16
-  updateBody U pub
+  let st ← allocPrivVec (64 * U.levels.length)
+  updateBody U pub st
   return pub
 
 def updateCircuit (U : Update) : SlabCircuit := SlabM.build (updateM U)
@@ -1015,9 +1016,9 @@ theorem valCheckW_noPub (L : Nat) (vw : List WWord) : Sym.NoPub (valCheckW L vw)
   · exact Sym.NoPub.of fun _ => rfl
   · exact Sym.NoPub.pure _
 
-theorem updateBody_noPub (U : Update) (pub : WVec 16) : Sym.NoPub (updateBody U pub) := by
+theorem updateBody_noPub (U : Update) (pub : WVec 16) (st : WVec (64 * U.levels.length)) :
+    Sym.NoPub (updateBody U pub st) := by
   unfold updateBody
-  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
   refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
   refine Sym.NoPub.bind (Sym.wordMsgW_noPub _) fun _ => ?_
   refine Sym.NoPub.bind (valCheckW_noPub _ _) fun _ => ?_
@@ -1029,8 +1030,9 @@ theorem updateBody_noPub (U : Update) (pub : WVec 16) : Sym.NoPub (updateBody U 
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16) :
-    SlabSound w (updateBody U pub) (fun _ => UpdateConcl U w pub.words) := by
+theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) (pub : WVec 16)
+    (st : WVec (64 * U.levels.length)) :
+    SlabSound w (updateBody U pub st) (fun _ => UpdateConcl U w pub.words) := by
   simp only [Update.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hU
   obtain ⟨⟨⟨⟨⟨⟨hlv, hleaf⟩, hll⟩, hL⟩, hL'⟩, hc⟩, hc'⟩ := hU
   have hpl : pub.words.length = 16 := pub.len_eq
@@ -1039,7 +1041,6 @@ theorem updateBody_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true)
   have hlenOk : ∀ L, lenOk U.leaf L = true → 1 ≤ L ∧ L ≤ 32 := by
     intro L h; simp only [lenOk, Bool.and_eq_true, decide_eq_true_eq] at h; omega
   unfold updateBody
-  apply (allocPrivVec_sound w _).step; intro st _
   apply (wordMsg_bytes w _ (hch 2 (by decide))).step; intro ob ⟨hob, hobx⟩
   apply (wordMsg_bytes w _ (hch 3 (by decide))).step; intro nb ⟨hnb, hnbx⟩
   generalize hx : u256Of ((Sym.chunk pub.words 2).map (·.eval w)) = x at hobx
@@ -1090,10 +1091,11 @@ theorem updateM_sound (w : Nat → BitVec 64) (U : Update) (hU : U.ok = true) :
   unfold updateM
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w 16) ?_ (fun _ _ => ?_) ?_
   · intro pub s
-    exact (Sym.NoPub.bind (updateBody_noPub U pub) fun _ => Sym.NoPub.pure _) s
+    exact (Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun st =>
+      Sym.NoPub.bind (updateBody_noPub U pub st) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
-    exact (updateBody_sound w U hU pub).step fun _ h =>
+    exact (allocPrivVec_sound w _).step fun st _ => (updateBody_sound w U hU pub st).step fun _ h =>
       SlabSound.pure w pub (P := fun r : WVec 16 => UpdateConcl U w r.words) h
 
 /-- The 32 bytes of a digest published as words `4 i ..< 4 i + 4`. -/
@@ -1142,6 +1144,26 @@ theorem refines_get {P T : Node} (h : Refines P T) :
     | nil => simpa using hk
     | cons j k => rw [get_branch_cons] at hk ⊢; exact ih j _ _ hk
 
+/-- **A write on an opened path with the trie's root moves the trie's root.** An opened path `P`
+(well formed, its root opened) with the root of a storage trie `T` in Ethereum's shape, holding
+`v` at `key`, on which writing `v'` gives `P'`: either Keccak-256 has a collision, or `T` holds
+`v` at `key` and `rootOf P'` is the root of every trie in that shape holding `T`'s contents with
+`v'` written there. The circuit's part is `P` and `P'` (`UpdateConcl`); `T` is the chain's. -/
+theorem write_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false)
+    (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf P = rootOf T)
+    {key : List Nat} (hk : key.length = 64) (hkn : Nibs key) {v v' : Nat}
+    (hg : P.get key = some (some (rlpBytes (beBytes v))))
+    (hs : P.storeAll [(key, v')] = some P') :
+    Collision ∨ (T.get key = some (some (rlpBytes (beBytes v))) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(key, v')] T.get k) →
+        rootOf V = rootOf P') := by
+  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
+  · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
+    exact ((storage_root_after hT href hst (by simpa using ⟨hk, hkn⟩) hs).2 V hV hVg).symm
+  · exact .inl hc
+
+#assert_std_axioms write_root
+
 /-- **An accepted update circuit moves the storage root.** Let `T` be an account's storage
 trie in the shape Ethereum hashes, with values shorter than `2 ^ 32` bytes, whose root is the
 published pre-state root, and let `U.key` be a key of 64 nibbles. Then either two distinct byte
@@ -1158,11 +1180,8 @@ theorem update_root (U : Update) (hU : U.ok = true) (hk : U.key.length = 64) (hk
       ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = readAfter [(U.key, Sym.pubNat pubIo 3)] T.get k) →
         rootOf V = pubBytes pubIo 1) := by
   obtain ⟨P, P', hwf, hst, hr, hg, hs, hr'⟩ := update_proved U hU hsat
-  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst (hr.trans hroot.symm) with href | hc
-  · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
-    rw [← hr']
-    exact ((storage_root_after hT href hst (by simpa using ⟨hk, hkn⟩) hs).2 V hV hVg).symm
-  · exact .inl hc
+  rw [← hr']
+  exact write_root hwf hst hT hv (hr.trans hroot.symm) hk hkn hg hs
 
 #assert_std_axioms update_root
 
@@ -1256,9 +1275,9 @@ def AcctUpdate.ok (U : AcctUpdate) : Bool :=
     chainOk (acctLen U.leaf U.acct) U.levels
 
 /-- Public words: the state root before (0-3) and after (4-7), the account's storage root
-before (8-11) and after (12-15), each 32 bytes as four little-endian words. -/
-def acctBodyW (U : AcctUpdate) (pub : WVec 16) : SlabM Unit := do
-  let st ← allocPrivVec (64 * U.levels.length)
+before (8-11) and after (12-15), each 32 bytes as four little-endian words. `st` holds the stub
+digests, 64 words per level. -/
+def acctBodyW (U : AcctUpdate) (pub : WVec 16) (st : WVec (64 * U.levels.length)) : SlabM Unit := do
   let sb := (st.words.headD default).idx
   let sp := ((pub.words.drop 8).take 4).map (·.idx)
   let sq := ((pub.words.drop 12).take 4).map (·.idx)
@@ -1271,7 +1290,8 @@ def acctBodyW (U : AcctUpdate) (pub : WVec 16) : SlabM Unit := do
 
 def acctM (U : AcctUpdate) : SlabM (WVec 16) := do
   let pub ← allocPubVec 16
-  acctBodyW U pub
+  let st ← allocPrivVec (64 * U.levels.length)
+  acctBodyW U pub st
   return pub
 
 def acctCircuit (U : AcctUpdate) : SlabCircuit := SlabM.build (acctM U)
@@ -1305,9 +1325,9 @@ theorem acct_digest (w : Nat → BitVec 64) (U : AcctUpdate) (sw : List Nat) (hs
   refine (keccakLayW_digest w _ hok _ he).weaken fun out hout => ⟨hout, ?_⟩
   rw [← he, eval_length w _ 0 hok, acctLen_eq]
 
-theorem acctBodyW_noPub (U : AcctUpdate) (pub : WVec 16) : Sym.NoPub (acctBodyW U pub) := by
+theorem acctBodyW_noPub (U : AcctUpdate) (pub : WVec 16) (st : WVec (64 * U.levels.length)) :
+    Sym.NoPub (acctBodyW U pub st) := by
   unfold acctBodyW
-  refine Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => ?_
   refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
   refine Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ => ?_
   refine Sym.NoPub.bind (chainW_noPub _ _ _ _) fun _ => ?_
@@ -1315,15 +1335,15 @@ theorem acctBodyW_noPub (U : AcctUpdate) (pub : WVec 16) : Sym.NoPub (acctBodyW 
   refine Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => ?_
   exact Sym.NoPub.of fun _ => rfl
 
-theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16) :
-    SlabSound w (acctBodyW U pub) (fun _ => AcctConcl U w pub.words) := by
+theorem acctBodyW_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) (pub : WVec 16)
+    (st : WVec (64 * U.levels.length)) :
+    SlabSound w (acctBodyW U pub st) (fun _ => AcctConcl U w pub.words) := by
   simp only [AcctUpdate.ok, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, beq_iff_eq] at hU
   obtain ⟨⟨⟨⟨⟨⟨hlv, hleaf⟩, hll⟩, hn⟩, hb⟩, hcode⟩, hc⟩ := hU
   have hpl : pub.words.length = 16 := pub.len_eq
   have h4 : ∀ i, i ≤ 12 → (((pub.words.drop i).take 4).map (·.idx)).length = 4 := by
     intro i hi; simp; omega
   unfold acctBodyW
-  apply (allocPrivVec_sound w _).step; intro st _
   apply (acct_digest w U _ (h4 8 (by decide))).step; intro lp ⟨hlp, hlpl⟩
   apply (acct_digest w U _ (h4 12 (by decide))).step; intro lq ⟨hlq, hlql⟩
   apply (chainW_sound w _ U.levels 0 lp _ rfl hlp (hlpl ▸ hc)).step; intro rp ⟨hrp, _⟩
@@ -1358,10 +1378,11 @@ theorem acctM_sound (w : Nat → BitVec 64) (U : AcctUpdate) (hU : U.ok = true) 
   unfold acctM
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w 16) ?_ (fun _ _ => ?_) ?_
   · intro pub s
-    exact (Sym.NoPub.bind (acctBodyW_noPub U pub) fun _ => Sym.NoPub.pure _) s
+    exact (Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun st =>
+      Sym.NoPub.bind (acctBodyW_noPub U pub st) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
-    exact (acctBodyW_sound w U hU pub).step fun _ h =>
+    exact (allocPrivVec_sound w _).step fun st _ => (acctBodyW_sound w U hU pub st).step fun _ h =>
       SlabSound.pure w pub (P := fun r : WVec 16 => AcctConcl U w r.words) h
 
 /-- A write on an opened path is the write on the whole trie, in Ethereum's shape: the root after
@@ -1381,6 +1402,23 @@ theorem put_root_after {n : Nat} {P T : Node} (hT : CanonRoot n T) (h : Refines 
   have := canonRoot_unique hc hV (fun k' hk' => (hget k' hk').trans (hVg k' hk').symm)
   subst this
   unfold rootOf; rw [(refines_enc hr).2 hP']
+
+/-- **Replacing an account on an opened path with the state root moves the state root.** As
+`write_root`, for a leaf value replaced by another (`put`): either Keccak-256 has a collision, or
+`T` holds `a` at `key` and `rootOf P'` is the root of every trie in Ethereum's shape holding
+`T`'s contents with `a'` at `key`. The circuit's part is `P` and `P'` (`AcctConcl`). -/
+theorem put_root {P P' T : Node} (hwf : Wf true P) (hst : P.isStub = false) (hst' : P'.isStub = false)
+    (hT : CanonRoot 64 T) (hv : Vals T) (hroot : rootOf P = rootOf T)
+    {key : List Nat} (hk : key.length = 64) (hkn : Nibs key) {a a' : Raw}
+    (hg : P.get key = some (some a)) (hs : P.put key a' = some P') :
+    Collision ∨ (T.get key = some (some a) ∧
+      ∀ V, CanonRoot 64 V → (∀ k, k.length = 64 → V.get k = if k = key then some (some a') else T.get k) →
+        rootOf V = rootOf P') := by
+  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst hroot with href | hc
+  · exact .inr ⟨refines_get href _ _ hg, fun V hV hVg => (put_root_after hT href hk hkn hs hst' V hV hVg).symm⟩
+  · exact .inl hc
+
+#assert_std_axioms put_root
 
 /-- **An accepted account update moves the state root.** For every state trie `T` in Ethereum's
 shape (keys of 64 nibbles, values shorter than `2 ^ 32` bytes) whose root is the published
@@ -1406,11 +1444,8 @@ theorem acct_root (U : AcctUpdate) (hU : U.ok = true) (hk : U.key.length = 64) (
   rw [hb2] at hg; rw [hb3] at hs
   have hr0 : rootOf P = pubBytes pubIo 0 := by rw [hr, ← hb 0]; simp
   have hr1 : rootOf P' = pubBytes pubIo 1 := by rw [hr', ← hb 1]
-  rcases refines_of_root hwf (canonRoot_wf hT (by decide) hv) hst (hr0.trans hroot.symm) with href | hc
-  · refine .inr ⟨refines_get href _ _ hg, fun V hV hVg => ?_⟩
-    rw [← hr1]
-    exact (put_root_after hT href hk hkn hs hst' V hV hVg).symm
-  · exact .inl hc
+  rw [← hr1]
+  exact put_root hwf hst hst' hT hv (hr0.trans hroot.symm) hk hkn hg hs
 
 #assert_std_axioms acct_root
 

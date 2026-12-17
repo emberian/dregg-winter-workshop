@@ -101,6 +101,17 @@ theorem updDeep_ok : updDeep.ok = true := by decide +kernel
 set_option maxRecDepth 100000 in
 theorem updDeep_key : updDeep.key = slotKey slotA := by decide +kernel
 
+/-- The recipient's write at the same depth. -/
+def updDeepB : Update :=
+  { levels := ((slotKey slotB).take 6).map fun i => .branch i (List.replicate 16 true),
+    leaf := (slotKey slotB).drop 6, len := 8, len' := 8 }
+
+set_option maxRecDepth 100000 in
+theorem updDeepB_ok : updDeepB.ok = true := by decide +kernel
+
+set_option maxRecDepth 100000 in
+theorem updDeepB_key : updDeepB.key = slotKey slotB := by decide +kernel
+
 /-- Witness words from private words laid out after the 16 public words. -/
 def wOf (sec : List UInt64) : Nat → BitVec 64 := fun i => if 16 ≤ i then (sec.getD (i - 16) 0).toBitVec else 0
 
