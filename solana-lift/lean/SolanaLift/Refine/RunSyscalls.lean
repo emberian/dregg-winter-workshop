@@ -32,7 +32,9 @@ open Trjitt Trjitt.Sbpf Trjitt.SvmSyscalls
 set_option autoImplicit false
 
 /-- The syscalls whose runtime bodies are proved to match trjitt's. -/
-def memLogKeys : List UInt32 := [SYS_SOL_MEMCPY, SYS_SOL_LOG]
+def memLogKeys : List UInt32 :=
+  [SYS_SOL_MEMCPY, SYS_SOL_LOG, SYS_SOL_MEMMOVE, SYS_SOL_MEMSET, SYS_SOL_LOG_64,
+    SYS_SOL_LOG_COMPUTE_UNITS, SYS_SOL_LOG_PUBKEY]
 
 /-- trjitt's built-in handler on `memLogKeys`. -/
 def memLogHandler : SyscallHandler := restrict memLogKeys solanaBuiltinSyscallHandler
@@ -50,9 +52,18 @@ theorem keyRel_memLog {p : Svm.Program} (hv : p.vasAdjust = false) (f : Svm.Feat
     KeyRel p Eq key (memLogRel p) (Svm.syscallHandler f p.memCfg invoke) := by
   refine keyRel_restrict (fun k hk => ?_) key
   simp only [memLogKeys, List.mem_cons, List.not_mem_nil, or_false] at hk
-  rcases hk with rfl | rfl
+  have weak {k : UInt32} (h : KeyRel p Eq k solanaBuiltinSyscallHandler
+      (Svm.syscallHandler f p.memCfg invoke)) :
+      KeyRelOn (StackLow p) p Eq k solanaBuiltinSyscallHandler (Svm.syscallHandler f p.memCfg invoke) :=
+    fun j s env hs _ => h j s env hs trivial
+  rcases hk with rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact keyRel_gate (memcpy_keyRel hv f invoke)
   · exact keyRel_gate (log_keyRel f invoke)
+  · exact keyRel_gate (memmove_keyRel hv f invoke)
+  · exact keyRel_gate (memset_keyRel hv f invoke)
+  · exact keyRel_gate (weak (log64_keyRel f invoke))
+  · exact keyRel_gate (weak (logComputeUnits_keyRel f invoke))
+  · exact keyRel_gate (logPubkey_keyRel f invoke)
 
 /-- **The handlers agree** (`HandlerRel`) for every program without account
     growth on stores, every feature set, invoker and context `c`, which the
