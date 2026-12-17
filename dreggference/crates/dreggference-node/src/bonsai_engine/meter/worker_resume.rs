@@ -7,7 +7,7 @@ use super::super::{
     StapledBonsaiBackend, StapledStepChain, STAPLED_REPLAY_MAGIC,
 };
 use super::{handoff::GenerationHandoff, journal::Journal, replay, VrfServerCommitment};
-use crate::receipt_pq::ReceiptPqKey;
+use crate::{paid_service::Registration, receipt_pq::ReceiptPqKey};
 use dreggference_wire::{
     pool5_payword::{
         Pool5PayWordChannelTerms, ShieldedPayWordVerifier, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
@@ -171,11 +171,19 @@ impl RegisteredWorkerCache {
         temperature_q16: u32,
         lease: [u8; 32],
         key: &ReceiptPqKey,
+        registration: &Registration,
     ) -> Result<WorkerGeneration<'a>, InferenceError> {
         worker.check_generation()?;
+        if self.root != registration.commitment || self.plan()? != registration.plan {
+            return Err(engine_err("worker model differs from its registration"));
+        }
         let session = self.signed_session(worker, prompt, temperature_q16, lease, key)?;
-        let (state, input, chain) =
-            replay::rebuild(&self.verifier(97)?, &self.config, prompt, &worker.accepted)?;
+        let (state, input, chain) = replay::rebuild(
+            &self.verifier(registration.projections)?,
+            &self.config,
+            prompt,
+            &worker.accepted,
+        )?;
         worker.bind_generation(session)?;
         Ok(WorkerGeneration {
             model: &self.model,
@@ -187,6 +195,7 @@ impl RegisteredWorkerCache {
             backend: GenerationBackend::Signed {
                 lease,
                 signer: key.pk_hash(),
+                pin: registration.pin(),
             },
             poisoned: false,
         })
@@ -474,13 +483,15 @@ impl WorkerMeter {
         challenge: [u8; 32],
         lease: [u8; 32],
         key: &ReceiptPqKey,
+        registration: &Registration,
     ) -> Result<Vec<u8>, InferenceError> {
         let Phase::AwaitingPayment(token, _, _) = self.phase else {
             return Err(engine_err("no pending signed reply"));
         };
         let bytes = self.pending_response()?;
         let chain = self.paid_chain(stapled_prompt_digest_for_tokens(prompt));
-        if super::signed::retry(&bytes, &chain, temp, challenge, lease, key)? != token {
+        let pin = registration.pin();
+        if super::signed::retry(&pin, &bytes, &chain, temp, challenge, lease, key)? != token {
             return Err(engine_err("signed reply differs from pending token"));
         }
         Ok(bytes)
@@ -883,7 +894,11 @@ impl WorkerMeter {
 
 enum GenerationBackend {
     Stapled(StapledBonsaiBackend<ClearFp32Backend>),
-    Signed { lease: [u8; 32], signer: [u8; 32] },
+    Signed {
+        lease: [u8; 32],
+        signer: [u8; 32],
+        pin: super::signed::Pin,
+    },
 }
 
 /// Worker-owned forward state. Callers may inspect the current input and
@@ -965,10 +980,11 @@ impl WorkerGeneration<'_> {
                     super::census::encode(pass.bundle),
                 )
             }
-            (GenerationBackend::Signed { lease, signer }, Some(key))
+            (GenerationBackend::Signed { lease, signer, pin }, Some(key))
                 if *signer == key.pk_hash() =>
             {
                 super::signed::issue(
+                    pin,
                     self.model,
                     &mut self.state,
                     &self.input,

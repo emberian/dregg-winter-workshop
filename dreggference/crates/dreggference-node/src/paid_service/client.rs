@@ -6,7 +6,7 @@ mod delivery;
 mod frontier;
 mod heartbeat;
 mod recorded;
-use super::{config, hex, LiveLease, ServiceStatus, REGISTERED};
+use super::{config, hex, LiveLease, Registration, ServiceStatus};
 use crate::bonsai_engine::{
     meter::{InferenceCall, InferenceMeter, InferencePolicy, VrfServerCommitment},
     StapledReplayModel,
@@ -110,11 +110,19 @@ fn check_resume_era(lease: &LiveLease, era: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn check_model(model: &StapledReplayModel<'_>) -> Result<(), String> {
-    if model.model_commitment() != REGISTERED || model.projection_count() != 97 {
+/// Every buyer entry point starts here. The verifier must be the one its
+/// registration names: same commitment, projection count and paid plan.
+fn check_model(verifier: &super::PaidVerifier<'_>) -> Result<Registration, String> {
+    let (model, registration): (&StapledReplayModel<'_>, _) = (&verifier.0, verifier.1);
+    if model.model_commitment() != registration.commitment
+        || model.projection_count() != registration.projections
+    {
         return Err("unexpected model commitment or projection count".into());
     }
-    Ok(())
+    if verifier.plan_digest() != registration.plan {
+        return Err("model differs from its registered plan".into());
+    }
+    Ok(registration)
 }
 
 impl<'a> PaidClient<'a> {
@@ -133,8 +141,8 @@ impl<'a> PaidClient<'a> {
         outbox: &Path,
         custody: &Word,
     ) -> Result<Self, String> {
-        let model = &model.0;
         check_model(model)?;
+        let model = &model.0;
         let meter = InferenceMeter::new(
             model,
             &config(),
@@ -165,8 +173,8 @@ impl<'a> PaidClient<'a> {
         custody: &Word,
         approved: &FundingSummary,
     ) -> Result<Self, String> {
-        check_model(&model.0)?;
-        if approved.model != REGISTERED
+        let registration = check_model(model)?;
+        if approved.model != registration.commitment
             || approved.nonce == [0; 32]
             || approved.scope == [0; 32]
             || approved.amount == 0
@@ -259,7 +267,7 @@ impl<'a> PaidClient<'a> {
             scope: self.scope,
             asset,
             terms,
-            model: REGISTERED,
+            model: self.meter.model_commitment(),
             amount: terms
                 .max_ticks
                 .checked_mul(terms.unit_price)
@@ -504,8 +512,8 @@ impl<'a> PaidClient<'a> {
         frontier: ClientFrontier,
     ) -> Result<Self, String> {
         check_resume_era(lease, policy.portal.current_era())?;
-        let model = &model.0;
         check_model(model)?;
+        let model = &model.0;
         let mut client = Self::resume_inner(
             model, prompt, temp, lease, outbox, custody, policy, frontier, false,
         )?;
