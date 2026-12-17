@@ -149,64 +149,86 @@ theorem two_leaf_claims_and_tree {Vk State R : Type}
   obtain ⟨h₁, hpow₁⟩ := checkedBatch_full_relation e.opening₁ hbook₁ (hp₁ hbook₁.2.2.2)
   exact ⟨checked_two_leaves_tree_verified e hfields, hfs₀ h₀, hfs₁ h₁, hpow₀, hpow₁⟩
 
-/-- The actual emitted two-position q22 leaf book. Both child roles use the
-same registered opening program, while their transcript and bank checks
-remain separate. -/
+/-- The emitted two-position q22 leaf book: positional routes, the registered
+grammars and the receiver's source table, as `FpPcs.main --positional
+--parallel` builds it. -/
 def q22TwoLeafBook (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
-    (grammars : List PanZk.Zkvm.FpPcs.Grammar) :=
-  PanZk.Zkvm.FpPcs.inlineBook r [] .parallel false grammars [r]
+    (grammars : List PanZk.Zkvm.FpPcs.Grammar)
+    (specs : List PanZk.Zkvm.FpRaggedSourceRow.RegionSpec) :=
+  PanZk.Zkvm.FpPcs.inlineBook r [] .parallel true grammars [r] specs
 
-/-- Outstanding weakest-precondition obligation for the production book.
-The source `fpChildPlanRowWith` and `FpPcs.checkTail` must establish these
-individual checks from a successful root `BookSem` execution. This is
-intentionally a *premise*, not a theorem or an axiom declaration. -/
+/-- Weakest-precondition obligation for the production book. `extract` reads
+the two child records out of the parent's heap; the obligation is that every
+accepted root record of the book forces the child-plan and batch checks on
+*those* records. Nobody discharges it. `FpBatchTailRegionContract` proves the
+read and field steps of one of the book's 49 regions. -/
 def Q22BookExtraction {Vk State R : Type} [LawfulIntegralDomain R]
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
     (grammars : List PanZk.Zkvm.FpPcs.Grammar)
+    (specs : List PanZk.Zkvm.FpRaggedSourceRow.RegionSpec)
     (heap : BitVec 64 → BitVec 64 × BitVec 64)
     (sponge : List (BitVec 64) → Prop)
-    (e : RawTwoLeaves Vk State R) : Prop :=
+    (extract : (BitVec 64 → BitVec 64 × BitVec 64) → RawTwoLeaves Vk State R) : Prop :=
   ∀ rec : PanZk.Zkvm.SemVmRefine.SRec,
-    PanZk.Zkvm.SemVmRefine.BookSem (q22TwoLeafBook r grammars) heap sponge rec →
+    PanZk.Zkvm.SemVmRefine.BookSem (q22TwoLeafBook r grammars specs) heap sponge rec →
     rec.region = 0#64 → rec.status = 0#64 →
-    BookFieldChecks e ∧ BookBatchChecks e.opening₀ ∧ BookBatchChecks e.opening₁
+    BookFieldChecks (extract heap) ∧ BookBatchChecks (extract heap).opening₀ ∧
+      BookBatchChecks (extract heap).opening₁
 
 /-- Rust lowering must produce the same accepted root record, heap and
-registered q22 book used by the Lean semantics. -/
+registered q22 book used by the Lean semantics. This is a correspondence
+between the Rust interpreter and `BookSem`; no Lean theorem can discharge it,
+and `book_sound` supplies `BookSem` only from satisfied compiled circuits. -/
 def RustLowering {Native : Type}
     (accepted : Native → Prop)
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
     (grammars : List PanZk.Zkvm.FpPcs.Grammar)
+    (specs : List PanZk.Zkvm.FpRaggedSourceRow.RegionSpec)
     (heap : BitVec 64 → BitVec 64 × BitVec 64)
     (sponge : List (BitVec 64) → Prop) : Prop :=
   ∀ trace, accepted trace →
     ∃ rec : PanZk.Zkvm.SemVmRefine.SRec,
-      PanZk.Zkvm.SemVmRefine.BookSem (q22TwoLeafBook r grammars) heap sponge rec ∧
+      PanZk.Zkvm.SemVmRefine.BookSem (q22TwoLeafBook r grammars specs) heap sponge rec ∧
       rec.region = 0#64 ∧ rec.status = 0#64
 
+/-- Conditional consequence for the records `extract` reads from the heap.
+Undischarged premises, all four needed: `hlower` (Rust to `BookSem`),
+`hextract` (the book's weakest precondition), `hp₀`/`hp₁` (an accepted opening
+forces the batch terminal value) and `hfs₀`/`hfs₁` (the challenge avoids the
+exceptional set of the random linear combination).
+
+`hp₀`/`hp₁` do not hold for the present book. The terminal weight and offset
+of the claim batch are advice (`fpChildPlanRowWith`), and all but 82 of a
+leaf's 3493 bank coefficients are advice, so by
+`FpBankRelation.pinned_agreement_admits_any_value` an accepted opening does
+not determine the terminal value. The theorem states what would follow once
+the book derives them. -/
 theorem q22_native_two_leaf_consequence {Native Vk State R : Type}
     [DecidableEq Vk] [DecidableEq State] [LawfulIntegralDomain R]
     (r : Dsig.ConcreteSecurity.BinPcsPlan.Row)
     (grammars : List PanZk.Zkvm.FpPcs.Grammar)
+    (specs : List PanZk.Zkvm.FpRaggedSourceRow.RegionSpec)
     (heap : BitVec 64 → BitVec 64 × BitVec 64)
     (sponge : List (BitVec 64) → Prop)
     (accepted : Native → Prop) (trace : Native)
-    (e : RawTwoLeaves Vk State R)
-    (hlower : RustLowering accepted r grammars heap sponge)
-    (hextract : Q22BookExtraction r grammars heap sponge e)
-    (hp₀ : PrimitiveOpeningSound e.opening₀)
-    (hp₁ : PrimitiveOpeningSound e.opening₁)
-    (hfs₀ : FiatShamirGood e.opening₀)
-    (hfs₁ : FiatShamirGood e.opening₁)
+    (extract : (BitVec 64 → BitVec 64 × BitVec 64) → RawTwoLeaves Vk State R)
+    (hlower : RustLowering accepted r grammars specs heap sponge)
+    (hextract : Q22BookExtraction r grammars specs heap sponge extract)
+    (hp₀ : PrimitiveOpeningSound (extract heap).opening₀)
+    (hp₁ : PrimitiveOpeningSound (extract heap).opening₁)
+    (hfs₀ : FiatShamirGood (extract heap).opening₀)
+    (hfs₁ : FiatShamirGood (extract heap).opening₁)
     (haccepted : accepted trace) :
-    FixedPointTree.TreeVerified e.tree ∧
-    (∀ c ∈ e.opening₀.claims, c.Holds e.opening₀.table) ∧
-    (∀ c ∈ e.opening₁.claims, c.Holds e.opening₁.table) ∧
-    e.opening₀.scale = fieldPower e.opening₀.eta e.opening₀.claims.length ∧
-    e.opening₁.scale = fieldPower e.opening₁.eta e.opening₁.claims.length := by
+    FixedPointTree.TreeVerified (extract heap).tree ∧
+    (∀ c ∈ (extract heap).opening₀.claims, c.Holds (extract heap).opening₀.table) ∧
+    (∀ c ∈ (extract heap).opening₁.claims, c.Holds (extract heap).opening₁.table) ∧
+    (extract heap).opening₀.scale =
+      fieldPower (extract heap).opening₀.eta (extract heap).opening₀.claims.length ∧
+    (extract heap).opening₁.scale =
+      fieldPower (extract heap).opening₁.eta (extract heap).opening₁.claims.length := by
   obtain ⟨rec, hsem, hregion, hstatus⟩ := hlower trace haccepted
   obtain ⟨hfields, hbook₀, hbook₁⟩ := hextract rec hsem hregion hstatus
-  exact two_leaf_claims_and_tree e hfields hbook₀ hbook₁ hp₀ hp₁ hfs₀ hfs₁
+  exact two_leaf_claims_and_tree (extract heap) hfields hbook₀ hbook₁ hp₀ hp₁ hfs₀ hfs₁
 
 #assert_std_axioms powersFrom_one checkedBatch_full_relation
 #assert_std_axioms checked_two_leaves_tree_verified two_leaf_claims_and_tree
