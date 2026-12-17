@@ -361,6 +361,16 @@ private theorem view_out (w : Nat → Word) (i : Nat) (hi : i < 68) :
     congr 1
     omega
 
+/-- In a step of the registered relation, the owner words of both account
+    images are the SPL Token program id. -/
+theorem relation_program {s x t : List Word} (rel : Relation transferStep ports s x t) (i : Nat)
+    (hi : i < 4) :
+    view s x (srcW + 23 + i) = programWord i ∧ view s x (dstW + 23 + i) = programWord i := by
+  obtain ⟨w, sat, _, rfl, rfl, rfl⟩ := rel
+  have tok := tokenRows_sound sat.1
+  rw [view_in w _ (by omega), view_in w _ (by omega)]
+  exact ⟨tok.srcImage.program i hi, tok.dstImage.program i hi⟩
+
 /-- **The registered relation is execution of the mainnet bytecode.** For
     every state `s`, published words `x` and successor `t` in the relation
     of the emitted circuit, every certificate of the program bytes and every
