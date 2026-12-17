@@ -1,4 +1,53 @@
-# Sharing free substitutions in the existing HOL kernel
+# Compact HOL evidence under the existing checker
+
+[Builder::finish_compact](../../panzk/crates/panzk-zkvm/src/zkhol/sharing.rs)
+now removes **33,301 of 250,491 memo rows** (13.3%) across seven public
+[OpenTheory articles](math-hol.md). Compared with free substitution
+sharing alone it removes another 20,825 rows (8.75%), or 666,400 bytes
+at 32 bytes per live memo. This measures logical table contents. The
+producer still builds the original evidence before compacting it.
+
+| Whole witness | CLOSE | TYINST | TMINST | Type MAPSUB | All memos |
+|---|---:|---:|---:|---:|---:|
+| Seven articles, free-only | 48,571 | 467 | 1,497 | 67 | 238,015 |
+| Seven articles, compact | 27,823 | 428 | 1,464 | 62 | 217,190 |
+| Prime alone, free-only | 5,337 | 70 | 325 | 12 | 30,186 |
+| Prime alone, compact | 3,168 | 62 | 317 | 10 | 27,999 |
+
+The large difference comes from separating term construction from
+inference. OpenTheory `absTerm` requests a closed term. Its construction
+can produce a CLOSE derivation that no subsequent inference needs.
+`absThm` requires a checked CLOSE on each side of its equation. Start at
+these two obligations of **every** abstraction step, then walk CLOSE
+dependencies once in reverse order through applications and binders.
+The resulting union keeps shared children even if the parser happened to
+build them earlier. Leave binder coverage and every other memo kind in
+place. Rewrite surviving pointers as rows move.
+
+The second improvement reuses free substitution's support test for type
+environments. Compare first matches on type variables by their interned
+arena handles, including misses. Convert keys back to string IDs before
+emitting the environment table. Keep term and type maps separate. Rewrite
+TYINST, TMINST, type MAPSUB, and INST together. All seven articles now
+need 40 type environments containing 46 bindings, down from 45 and 55.
+Invalid shadowed entries still prevent compaction.
+
+The [article reader](../../panzk/crates/panzk-zkvm/examples/hol_library.rs)
+uses this pass for the combined library and for final rebuilt proofs.
+[Public environment observations](observation-replay.md) keep the
+free-only pass because their request indices refer to a particular
+immutable image.
+
+Compaction changed 84 of 221 separately rebuilt exports. Total memo rows
+fell from 3,582,839 to 3,581,519. For Prime, four of 13 changed and the
+total fell from 83,748 to 83,691. The export slicer already reconstructs
+only required proof dependencies, so most parser-only evidence is
+absent there. Ordinary to free-only packing crossed a power-of-two
+memo boundary on 15 of 221 exports. The additional pass crossed none.
+That distinguishes space saved in a combined library from capacity freed
+in an individual proof class.
+
+## Free-only control
 
 [Builder::finish_shared](../../panzk/crates/panzk-zkvm/src/zkhol/sharing.rs)
 removed **12,476 of 250,491 memo rows** (5.0%) from the seven
@@ -17,10 +66,9 @@ export indices, 111,674 arena nodes, name tables, type environments and
 
 Rebuilding each export from its own premises reduced the total across 221
 separate certificates from 3,783,773 to 3,582,839 memos. The 13 prime
-slices went from 88,259 to 83,748. The [article producer](../../panzk/crates/panzk-zkvm/examples/hol_library.rs)
-packs the combined article when no slices are needed. When slicing, it
-retains the ordinary source and packs only the final rebuilt DAGs, including
-those sent to the prover. Otherwise the slicer could copy irrelevant terms
+slices went from 88,259 to 83,748. When slicing, the producer
+retains the ordinary source and packs only the final rebuilt DAGs.
+Otherwise the slicer could copy irrelevant terms
 from a different proof via a merged environment. Builder callers that rely
 on stable memo numbers or the original binding lists should retain `finish`.
 
@@ -69,64 +117,15 @@ Use public fixtures for these diagnostics.
 
 ## Reproduce
 
-From the repository root with the local OpenTheory checkout at
-`7a51b621eacd1bfa75600dac3827f1a1f6a89978`, use the existing
-[standalone article reader](../../dreggference/scripts/math_sharing.py)
-and the example's actual slice routine. Each rebuilt slice checks its
-goal, hypotheses and full derivation.
+Run the [differential](../../panzk/crates/panzk-zkvm/examples/hol_compaction.py)
+from the repository root with the local OpenTheory checkout at
+`7a51b621eacd1bfa75600dac3827f1a1f6a89978`. It uses the actual
+OpenTheory parser, kernel, slicer and incremental checker. Each
+producer independently builds the same export list. The comparisons
+cover every sequent, premise, inference rule, import, arena row and name
+table. The only step fields allowed to change are evidence pointers
+and the two substitution environment indices.
 
 ```sh
-DSIG_THREADS=2 PYTHONPATH=dreggference/scripts python3 -B - <<'PY'
-from math_sharing import CRATE, NAMES, source
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from subprocess import run
-example = (CRATE / 'examples/hol_library.rs').read_text()
-probe = source().split('    let d = b.finish();')[0].replace(
-    'fn main() {', 'fn replay(shared: bool) -> (Dag, Vec<u32>) {')
-probe += '''
-    (if shared { b.finish_shared() } else { b.finish() }, exports)
-}
-fn main() {
-    let (plain, goals) = replay(false);
-    let (shared, same) = replay(true);
-    assert_eq!(goals, same);
-    assert_eq!(plain.w.ar, shared.w.ar);
-    assert_eq!(plain.w.tb, shared.w.tb);
-    assert_eq!(plain.w.ty_envs, shared.w.ty_envs);
-    assert_eq!(plain.axs, shared.axs);
-    assert_eq!(plain.steps.len(), shared.steps.len());
-    for (a,b) in plain.steps.iter().zip(&shared.steps) {
-        assert_eq!((a.rule,a.p0,a.p1,a.hyps,a.concl),(b.rule,b.p0,b.p1,b.hyps,b.concl));
-        if a.rule != R_SUBST { assert_eq!(a.aux,b.aux); }
-    }
-    for d in [&plain,&shared] {
-        check_dag(d).unwrap();
-        let mut c = CheckedDag::new(d.w.clone(), d.axs.clone()).unwrap();
-        for chunk in d.steps.chunks(4096) { c.append_pair(chunk).unwrap(); }
-        assert_eq!(c.dag(), d);
-        let n = |k| d.w.memo.iter().filter(|m| m.kind == k && m.cut == 0).count();
-        println!("{} exports {:?} FSUB={} MAPSUB={} free envs={} bindings={}",
-            goals.len(), counts(d), n(K_FSUB), n(K_MAPSUB), d.w.fv_envs.len(),
-            d.w.fv_envs.iter().map(Vec::len).sum::<usize>());
-    }
-    let mut totals = [0,0];
-    for k in goals {
-        totals[0] += rebuild(&plain,&[k]).w.memo.len();
-        totals[1] += slice(&plain,k).w.memo.len();
-    }
-    println!("individual slice totals {totals:?}");
-}
-'''
-probe += example[example.index('fn slice(d: &Dag'):example.index('fn pp(w:')]
-probe = probe.replace('fn rebuild(d: &Dag, k:', 'fn slice_dag(d: &Dag, k:').replace(
-    'rebuild(d, k, None)', 'slice_dag(d, k, None)')
-with TemporaryDirectory() as tmp:
-    path = Path(tmp) / 'shared.rs'
-    path.write_text(probe)
-    run(['rustc','--edition=2024','-Aunused','-O','-Ccodegen-units=2',str(path),'-o',str(path.with_suffix(''))],check=True)
-    base = Path.home()/'dev/opentheory/data/theories'
-    for names in (NAMES,['prime']):
-        run([path.with_suffix(''),*(base/f'natural-{n}-thm/natural-{n}-thm.art' for n in names)],check=True)
-PY
+DSIG_THREADS=2 python3 -B panzk/crates/panzk-zkvm/examples/hol_compaction.py
 ```
