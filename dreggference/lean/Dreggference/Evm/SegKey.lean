@@ -120,7 +120,7 @@ Who discharges the hypotheses: `hsat` is the proof's verification; `env.ctx.code
 features that the frame runs the code the receiver keyed at the block's fork; `KeyHyp` what the
 receiver checks of the published words: the atoms are the handed-in words (links to the
 producing segments), the entry memory words (the read/write table), call data and context words
-and the words observing instructions returned, its `defs` by `Env.withDefs`
+and the words observing instructions returned, the call data records (the frame's call data), its `defs` by `Env.withDefs`
 (`defsHold_withDefs`); the continuation `k` by the next stage's statement (`Chain`). A frame
 state is the segment entry when its stack is the `depth` handed-in words and its memory the
 `msize / 32` table words (`link_match`, `entry_link`). -/
@@ -151,7 +151,7 @@ theorem segKey_sound {feats : List Feature} {code : ByteArray} {start depth msiz
     have hvals : pubIo = pub.words.map (·.val w) := hpub
     subst hvals
     obtain ⟨hrun, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
-      hyp.atoms hyp.reads
+      hyp.atoms hyp.reads hyp.cds
     have hc : Reads env.ctx.code (codeTable code).getOp (codeTable code).jumpOk :=
       hcode ▸ codeTable_reads env.ctx.code
     have hcfg : (keyCfg feats code).Holds env.ctx := hcode ▸ keyCfg_holds hf

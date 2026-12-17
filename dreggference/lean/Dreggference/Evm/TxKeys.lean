@@ -39,12 +39,13 @@ def dirsOf (env : Env) : Tree → List Bool
 def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
 
 /-- The public words of the path circuit of `P` for the run in `env`: the atoms, the record keys,
-the words there at entry, the outputs and the record writes, each read in `env`. -/
+the words there at entry, the outputs, the record writes, the call data record bases and the call
+data words there, each read in `env`. -/
 def pubWords (P : PathSpec) (env : Env) : List Nat :=
   let ev := fun e : Expr => (e.eval env).toNat
   let keys := P.plan.loads.map ev
   P.plan.base.map ev ++ keys ++ keys.map (fun k => (env.store (Nat.toU256 k)).toNat) ++ P.outs.map ev ++
-    P.fins.map ev
+    P.fins.map ev ++ P.plan.cds.map (fun (b, _) => ev b) ++ P.plan.cds.map (fun (b, o) => ev (.arg b o))
 
 /-- The environment `keyStmt` reads a frame's path tree in, for a running frame `cr`: `Env.withDefs`
 of the frame's context, entry storage, observations and return data, each definition's value
@@ -65,7 +66,12 @@ def keyHypB (P : PathSpec) (pubV : List (BitVec 64)) (env : Env) : Bool :=
     | some e => pubNat pubV j == (e.eval env).toNat
     | none => true) &&
   ((List.range P.nl).all fun j =>
-    (env.store (Nat.toU256 (pubNat pubV (P.nb + j)))).toNat == pubNat pubV (P.nb + P.nl + j))
+    (env.store (Nat.toU256 (pubNat pubV (P.nb + j)))).toNat == pubNat pubV (P.nb + P.nl + j)) &&
+  ((List.range P.nc).all fun j =>
+    match P.plan.cds[j]? with
+    | some (_, o) => (Bytes.toU256 (env.ctx.calldata.sliceD (pubNat pubV (P.ncb + j) + o) 32 0)).toNat ==
+        pubNat pubV (P.ncb + P.nc + j)
+    | none => true)
 
 /-- One frame as a path template. -/
 structure KeyRes where

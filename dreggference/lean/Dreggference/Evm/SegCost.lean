@@ -468,6 +468,8 @@ def nodeClass : Sym.Expr → String
   | .keccak _ => "Keccak input layout and digest"
   | .load .init _ => "storage read at entry"
   | .load _ _ => "storage read through writes"
+  | .arg (.lit _) _ => "atom"
+  | .arg _ _ => "call data read at a computed offset (record base check)"
   | _ => "atom"
 
 def FormC.add (a b : FormC) : FormC :=
@@ -499,7 +501,7 @@ def exprCost (n : Nat) (roots : List Sym.Expr) : Sym.Cost :=
     let ins ← (List.range n).mapM fun i => do
       let v ← allocPrivVec 4
       pure (Sym.holeExpr i, v.words.map WWord.lin)
-    roots.foldlM (fun memo e => do let r ← Sym.compileE [] memo e; pure r.2) { ins := ins }
+    roots.foldlM (fun memo e => do let r ← Sym.compileE {} memo e; pure r.2) { ins := ins }
   Sym.Cost.delta { nextWord := 4 * n } (m.run SlabSt.empty).2
 
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl PanZk.Zkvm.Word256 in
@@ -1024,7 +1026,12 @@ def lowerNodes (L : Sym.Loads) (roots : List Sym.Expr) (memo : Sym.Memo) (s : Sl
   (postOrder roots).foldl (fun (memo, s, b) e =>
     -- atoms are left to the node that reads them (a byte string's call data base is not one of
     -- the operands `compileData` lowers)
-    if (match e with | .op1 .. | .op2 .. | .op3 .. | .keccak _ | .word _ | .load .. => false | _ => true)
+    let isAtom : Bool := match e with
+      | .op1 .. | .op2 .. | .op3 .. | .keccak _ | .word _ | .load .. => false
+      | .arg (.lit _) _ => true
+      | .arg .. => false
+      | _ => true
+    if isAtom
     then (memo, s, b) else
     let ((_, memo'), s') := (Sym.compileE L memo e).run s
     let c := Sym.Cost.delta s s'
@@ -1059,7 +1066,7 @@ def checkOut (L : Sym.Loads) (what : String) (e : Sym.Expr) (ch : List SlabLin)
 `nHand`: the handed-out stack words of a cut (`none` where the template ends the frame). -/
 def breakdown (P : Sym.PathSpec) (nW : Nat) (nHand : Option Nat) : Brk := Id.run do
   let (pub, s0) := (allocPubVec P.size).run SlabSt.empty
-  let L := Sym.mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads
+  let L := P.loadsOf pub.words
   let mut st : Sym.Memo × SlabSt × Brk :=
     ({ ins := Sym.mkIns pub.words 0 P.plan.base }, s0, ({} : Brk).bump "public words" (Sym.Cost.ofSt s0))
   for (i, e) in P.defs do
@@ -1082,7 +1089,7 @@ def breakdown (P : Sym.PathSpec) (nW : Nat) (nHand : Option Nat) : Brk := Id.run
       | none => "the ending's data"
     st := checkOut L s!"publish {place}: {outClass e}" e ch st
     j := j + 1
-  for (k, kc, _) in L do
+  for (k, kc, _) in L.st do
     st := checkOut L "storage record keys" k kc st
   for (e, ch) in Sym.mkIns pub.words P.nf P.fins do
     st := checkOut L "storage record writes" e ch st
@@ -1095,10 +1102,13 @@ structure TStat where
   terms : Nat := 0
   words : Nat := 0
   brk : Brk := {}
+  /-- Rows no witness satisfies (`Sym.failRow`: an operation the lowering does not take). -/
+  fails : Nat := 0
 deriving Inhabited
 
 def TStat.add (a b : TStat) : TStat :=
-  ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk⟩
+  ⟨a.ands + b.ands, a.muls + b.muls, a.terms + b.terms, a.words + b.words, Brk.merge a.brk b.brk,
+    a.fails + b.fails⟩
 
 /-- The path circuit of a branch-free template tree; with `brk`, its `breakdown`. -/
 def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
@@ -1108,7 +1118,8 @@ def lowerTmpl (t : Sym.Tree) (nHand : Option Nat) (brk : Bool) : TStat :=
     let cc := ((Sym.lowerPath P).run SlabSt.empty).2.toCircuit
     ⟨cc.andRows.length, cc.mulRows.length,
       cc.andRows.foldl (fun a r => a + r.a.terms.length + r.b.terms.length + r.c.terms.length) 0, cc.numWords,
-      if brk then breakdown P (2 * t'.allWrites.length) nHand else {}⟩
+      if brk then breakdown P (2 * t'.allWrites.length) nHand else {},
+      (cc.andRows.filter (· == Sym.failRow)).length⟩
   | none => {}
 
 /-- The first branch along a tree's spine: its condition's shape and which side is `invalid`. -/
@@ -1339,6 +1350,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     IO.println s!"distinct (code, start) {fmt lb.starts.size}; (code, start, entry msize) {fmt lb.shapes.size}; (code, start, msize, depth) lifted {fmt lb.lifted.size}; (code, start) lifted at more than one (msize, depth) {fmt multi}"
     IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
     IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
+    IO.println s!"rows no witness satisfies (Sym.failRow): {fmt tot.fails} in the distinct templates ({fmt (lb.tmpls.fold (fun a _ v => if v.fails > 0 then a + 1 else a) 0)} templates), {fmt lb.inst.fails} in the instances"
     let bt := lb.inst.brk.total
     IO.println s!"   breakdown sums to {fmt bt.ands} AND, {fmt bt.muls} mul, {fmt bt.words} words (the circuits: {fmt lb.inst.ands}, {fmt lb.inst.muls}, {fmt lb.inst.words})"
     IO.println "WHERE THE INSTANCES' ROWS GO (sum over covered executions), beside form C (C1) on the same executed instructions:"
