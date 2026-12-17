@@ -198,10 +198,11 @@ pub enum Roster {
     /// A trusted directory file. `None` is the built-in workshop network, whose
     /// directory is named on the command line.
     Trusted(Option<PathBuf>),
-    /// The program's on-chain operator registry. `hints` has the directory line
-    /// format and supplies endpoints only: an entry counts when its key hash
-    /// belongs to an operator the registry admits with at least `min_bond`.
-    Registry { min_bond: u64, hints: PathBuf },
+    /// The program's on-chain operator registry: every operator it admits with
+    /// at least `min_bond`, reached at the iroh route of its endpoint record
+    /// (`DRGOPEP1`). Its bids name its payee and count only when the registry
+    /// accepts their signed offer.
+    Registry { min_bond: u64 },
 }
 
 /// The Solana cluster a chain clock and a registry roster read.
@@ -360,7 +361,7 @@ enum ClockFile {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum RosterFile {
     File(String),
-    Registry { min_bond: u64, hints: String },
+    Registry { min_bond: u64 },
 }
 
 #[derive(Deserialize)]
@@ -517,14 +518,11 @@ impl Deployment {
         };
         let roster = match m.roster {
             RosterFile::File(file) => Roster::Trusted(Some(absolute("roster", file)?)),
-            RosterFile::Registry { min_bond, hints } => {
+            RosterFile::Registry { min_bond } => {
                 if solana.is_none() {
                     return Err(needs_cluster("roster"));
                 }
-                Roster::Registry {
-                    min_bond,
-                    hints: absolute("roster hints", hints)?,
-                }
+                Roster::Registry { min_bond }
             }
         };
         let (domain, asset, ledger, pool5) = match (m.ledger, m.scope, m.asset) {
@@ -763,10 +761,7 @@ mod tests {
         );
         assert_eq!(
             devnet.roster,
-            Roster::Registry {
-                min_bond: 1,
-                hints: "/run/fi/providers".into()
-            }
+            Roster::Registry { min_bond: 1 }
         );
         let solana = devnet.solana.as_ref().unwrap();
         // Channels are funded in and settled on the described pool, whose
@@ -816,7 +811,7 @@ mod tests {
         // A chain clock or a registry roster without a cluster to read.
         assert!(parse(&|m| m["clock"] = serde_json::json!({"solana": {"refresh_ms": 2000}})).is_err());
         assert!(parse(&|m| {
-            m["roster"] = serde_json::json!({"registry": {"min_bond": 1, "hints": "/h"}})
+            m["roster"] = serde_json::json!({"registry": {"min_bond": 1}})
         })
         .is_err());
         // Activation must outlast the stated skew, and a full lease must fit the horizon.

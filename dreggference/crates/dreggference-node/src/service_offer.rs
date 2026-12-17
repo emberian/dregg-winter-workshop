@@ -103,6 +103,28 @@ impl Registry {
         Ok(OperatorEndpoint::unpack(&self.read(chain, &operator_endpoint_pda(&self.program, operator).0)?))
     }
 
+    /// The signed offer `wire` if the registry agrees with it at `now_unix_s`: signed by the
+    /// operator's registered `ML-DSA-44` key, from an operator with a verified identity and an
+    /// active bond of at least `min_bond`, for a registered model, naming only endpoints the
+    /// operator's record lists ([`SignedServiceOffer::verify_accounts`]). The serving grant is
+    /// the caller's to check.
+    pub fn verify(&self, chain: &dyn ChainClient, wire: &[u8], min_bond: u64, now_unix_s: u64) -> Result<SignedServiceOffer, OfferRefusal> {
+        let claimed = SignedServiceOffer::from_bytes(wire).map_err(|e| refused(format!("offer: {e:?}")))?;
+        let operator = Address::new_from_array(claimed.offer.operator);
+        SignedServiceOffer::verify_accounts(
+            wire,
+            self.program.to_bytes(),
+            self.genesis,
+            min_bond,
+            &self.read(chain, &node_id_pda(&self.program, &operator).0)?,
+            &self.read(chain, &operator_bond_pda(&self.program, &operator).0)?,
+            &self.read(chain, &model_pda(&self.program, claimed.offer.model_id).0)?,
+            &self.read(chain, &operator_endpoint_pda(&self.program, &operator).0)?,
+            now_unix_s,
+        )
+        .map_err(|e| refused(format!("offer refused by the registry: {e:?}")))
+    }
+
     /// Accept a worker report at `now_unix_s` if it carries an offer the registry agrees with:
     /// signed by the operator's registered `ML-DSA-44` key, from an operator with a verified
     /// identity and an active bond of at least the program's `min_operator_bond`, for a
@@ -120,21 +142,8 @@ impl Registry {
             .as_str()
             .and_then(unhex)
             .ok_or_else(|| refused("ready report without a signed offer"))?;
-        let claimed = SignedServiceOffer::from_bytes(&wire).map_err(|e| refused(format!("offer: {e:?}")))?;
-        let operator = Address::new_from_array(claimed.offer.operator);
         let min_bond = chain.fetch_config(&self.program).map_err(|e| refused(format!("registry config: {e}")))?.min_operator_bond;
-        let signed = SignedServiceOffer::verify_accounts(
-            &wire,
-            self.program.to_bytes(),
-            self.genesis,
-            min_bond,
-            &self.read(chain, &node_id_pda(&self.program, &operator).0)?,
-            &self.read(chain, &operator_bond_pda(&self.program, &operator).0)?,
-            &self.read(chain, &model_pda(&self.program, claimed.offer.model_id).0)?,
-            &self.read(chain, &operator_endpoint_pda(&self.program, &operator).0)?,
-            now_unix_s,
-        )
-        .map_err(|e| refused(format!("offer refused by the registry: {e:?}")))?;
+        let signed = self.verify(chain, &wire, min_bond, now_unix_s)?;
         let grant = report["serve_grant"]
             .as_str()
             .and_then(unhex)

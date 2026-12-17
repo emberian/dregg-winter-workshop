@@ -42,8 +42,7 @@
     },
     "roster": {
       "registry": {
-        "min_bond": 1,
-        "hints": "${RUN}/providers"
+        "min_bond": 1
       }
     },
     "model": {

@@ -110,9 +110,15 @@ impl Pending {
             let selected = quotes::operator_pin()?;
             directory::roster(super::net(), path)?
                 .into_iter()
-                .filter(|(_, pin)| selected.is_none_or(|id| id == pin.key_hash))
-                .map(|(path, pin)| route(Some(&path), pin.key_hash, pin.payee))
-                .collect::<Vec<_>>()
+                .filter(|(_, pin)| selected.is_none_or(|id| id == pin.key_hash()))
+                .map(|(path, pin)| match pin {
+                    directory::Pin::Pinned(pin) => Ok(route(Some(&path), pin.key_hash, pin.payee)),
+                    // A registered operator's payee is known only from its bid.
+                    directory::Pin::Registered { .. } => {
+                        Err("a mandate pins each route's payee: issue it over a trusted directory")
+                    }
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             vec![route(
                 None,

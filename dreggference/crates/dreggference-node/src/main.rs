@@ -126,7 +126,8 @@ ON-CHAIN ADMIN, PREFLIGHT, USERVAULT/PAYCHANNEL & DRGTAB01 ESCROWS:
                          resumes an interrupted registration from the chain; an all-zero pq_root is refused)
   enrol                  From nothing to listed in the registry: register the model if absent, bond $DREGG,
                          register and prove the node identity, publish the endpoint record (DRGOPEP1)
-                         (--keypair KP --offer-url https://… --session-url wss://… [--session-url …]
+                         (--keypair KP; a confidential worker's --offer-url https://… with --session-url wss://…
+                         [--session-url …], a market operator's --route iroh://…, or both;
                          [--bond ATOMS] [--dregg-account ATA] [--model-id N] [register-node-id key flags]
                          [register-model flags, used only when the model record is absent]; resumable)
   open-vault             Open a dynamic UserVault PDA (DRGUVLT1) in SOL or Token-2022 $DREGG/SPL
@@ -1693,10 +1694,11 @@ fn print_identity(
 /// `enrol`: from nothing to listed in the registry, resumable at any point
 /// ([`dreggference_node::operator_enrolment`]). Flags: `--keypair` (the operator's Solana key,
 /// which owns the bond), `--bond ATOMS` (least `$DREGG` bonded), `--dregg-account`, the
-/// `register-node-id` key flags, `--offer-url https://…`, one or more `--session-url wss://…`
-/// and any `--route iroh://…` (the worker's iroh route, as `reach-bridge serve` prints it), which
-/// make up the endpoint record, `--model-id N`; any other flags are `register-model`'s and are used
-/// only when the model record is absent.
+/// `register-node-id` key flags, the endpoint record's entries, `--model-id N`; any other flags
+/// are `register-model`'s and are used only when the model record is absent. The record names a
+/// confidential worker's `--offer-url https://…` with one or more `--session-url wss://…`, any
+/// `--route iroh://…` (an iroh route, as `reach-bridge serve` or a `market-node` operator's
+/// `provider` file prints it, where buyers on a registry roster reach the operator), or both.
 fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     use dreggference_wire::operator_endpoint::{kind, push_entry};
     let mut kp_path: Option<PathBuf> = None;
@@ -1732,12 +1734,16 @@ fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -
         }
     }
     let kp = load_keypair_file(kp_path.as_deref().ok_or("missing --keypair")?).map_err(|e| e.to_string())?;
-    let offer_url = offer_url.ok_or("missing --offer-url")?;
-    if !offer_url.starts_with("https://") || sessions.is_empty() || !sessions.iter().all(|s| s.starts_with("wss://")) {
-        return Err("--offer-url must be https:// and at least one --session-url wss:// is required".into());
+    let served = offer_url.as_ref().is_some_and(|u| u.starts_with("https://"))
+        && !sessions.is_empty()
+        && sessions.iter().all(|s| s.starts_with("wss://"));
+    if !served && (offer_url.is_some() || !sessions.is_empty() || routes.is_empty()) {
+        return Err("give --offer-url https:// with at least one --session-url wss://, or a --route iroh://, or both".into());
     }
     let mut endpoints = Vec::new();
-    push_entry(&mut endpoints, kind::OFFER, offer_url.as_bytes()).ok_or("--offer-url is empty or over 255 bytes")?;
+    if let Some(offer_url) = &offer_url {
+        push_entry(&mut endpoints, kind::OFFER, offer_url.as_bytes()).ok_or("--offer-url is empty or over 255 bytes")?;
+    }
     for s in &sessions {
         push_entry(&mut endpoints, kind::SESSION, s.as_bytes()).ok_or("--session-url is empty or over 255 bytes")?;
     }
@@ -1767,15 +1773,20 @@ fn cmd_enrol(rpc: &mut RpcChainClient, program_id: Address, p: &mut ArgParser) -
         eprintln!("enrol | {line}")
     })?;
     let model = rpc.fetch_model(&program_id, model_id).map_err(|e| e.to_string())?;
-    // The supervisor's offer.json names the registry entry its offers are checked against.
-    println!(
-        "enrol offer.json | {{\"program_id\":\"{}\",\"cluster_genesis\":\"{}\",\"operator\":\"{}\",\"model_id\":{model_id},\"model_root\":\"{}\",\"session_url\":\"{}\"}}",
-        hex_of(&program_id.to_bytes()),
-        hex_of(&rpc.verify_not_mainnet().map_err(|e| e.to_string())?.parse::<Address>().map_err(|e| e.to_string())?.to_bytes()),
-        hex_of(&kp.pubkey().to_bytes()),
-        hex_of(&model.ptq1_merkle_root),
-        sessions[0],
-    );
+    // The supervisor's or market operator's offer.json names the registry entry its offers are
+    // checked against.
+    let genesis = rpc.verify_not_mainnet().map_err(|e| e.to_string())?.parse::<Address>().map_err(|e| e.to_string())?;
+    let mut offer = serde_json::json!({
+        "program_id": hex_of(&program_id.to_bytes()),
+        "cluster_genesis": hex_of(&genesis.to_bytes()),
+        "operator": hex_of(&kp.pubkey().to_bytes()),
+        "model_id": model_id,
+        "model_root": hex_of(&model.ptq1_merkle_root),
+    });
+    if let Some(session) = sessions.first() {
+        offer["session_url"] = serde_json::json!(session);
+    }
+    println!("enrol offer.json | {offer}");
     eprintln!(
         "enrol | registered_model={} bonded={} published_endpoint={}",
         report.registered_model, report.bonded, report.published_endpoint
