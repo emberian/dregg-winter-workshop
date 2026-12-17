@@ -276,13 +276,12 @@ theorem concat_sound {w : Nat → BitVec 64} (P : Parts w) (hc : w fC = BitVec.a
       rw [s]
   · funext i
     apply Fin.ext
-    have m : ∀ {r}, r ∈ [eqRow fC (accX i) (wd (lW (accAt + i.val))), eqRow fC (oW (accAt + i.val)) (wd (accS i))] →
+    have m : ∀ {r}, r ∈ [laneRow fC (accX i) (lW (accAt + i.val)), laneRow fC (oW (accAt + i.val)) (accS i)] →
         r.Sat w := fun hr => P.concat _ (by
           unfold concatRows; simp only [List.mem_append]
           exact .inr (List.mem_flatMap.2 ⟨i, List.mem_finRange i, hr⟩))
-    have x := eqRow_sound (m (r := eqRow fC (accX i) (wd (lW (accAt + i.val)))) (by simp)) hc
-    have o := eqRow_sound (m (r := eqRow fC (oW (accAt + i.val)) (wd (accS i))) (by simp)) hc
-    rw [eval_word] at x o
+    have x := laneRow_sound (m (r := laneRow fC (accX i) (lW (accAt + i.val))) (by simp)) hc
+    have o := laneRow_sound (m (r := laneRow fC (oW (accAt + i.val)) (accS i)) (by simp)) hc
     rw [Fold.plus, Fin.val_add, acc_view, acc_view, acc_view, ← oW, o, acc_sound P i, x, Nat.zero_add]
     rfl
 
@@ -303,7 +302,7 @@ private theorem closeWord {w : Nat → BitVec 64} (P : Parts w) {j : Nat} (hj : 
     (hr : r ∈ [lowRow fK (openOut + 8 * 32 + j) (lW (hAt + j)),
      lowRow fK (innerMsg bankBase j) (lW (hAt + j)),
      eqRow fK (oW (h0At + j)) (wd (lW (h0At + j))),
-     eqRow fK (oW (hAt + j)) (wd (BankSlab.digestBase bankBase + j))]) :
+     lowRow fK (oW (hAt + j)) (BankSlab.digestBase bankBase + j)]) :
     r.Sat w :=
   P.close r (List.mem_append_right _ (List.mem_flatMap.2 ⟨j, List.mem_range.2 hj, hr⟩))
 
@@ -346,9 +345,8 @@ theorem close_sound {w : Nat → BitVec 64} (P : Parts w) (hk : w fK = BitVec.al
     rw [digestOf, digest_stream, h_view]
     apply stream_congr
     intro j hj
-    have e := eqRow_sound (closeWord P hj (r := eqRow fK (oW (hAt + j)) (wd (BankSlab.digestBase bankBase + j)))
+    have e := lowRow_sound (closeWord P hj (r := lowRow fK (oW (hAt + j)) (BankSlab.digestBase bankBase + j))
       (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_cons_of_mem _ List.mem_cons_self)))) hk
-    rw [eval_word] at e
     simp only [oW, Nat.add_assoc] at e ⊢
     rw [e, BankSlab.digestBase, Nat.add_assoc]
   apply JAct.close _ _ _ (UInt64.ofNat (Fold.leNat (((msgBytes (innerMsg bankBase) 2 w).drop 32).take 8)))
