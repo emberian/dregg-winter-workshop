@@ -227,6 +227,18 @@ def applyChange (m : GuestMem) (va : UInt64) (b : ByteArray) : Except String Gue
     return { m with extRegions := m.extRegions.set! i (← put r (va - r.vaddr).toNat) }
   | none => throw s!"a syscall wrote at {va}, outside every region"
 
+/-- Give the input regions the sizes a syscall left them with: cut, or extended by zero bytes
+(the bytes the syscall wrote there come with its changes). -/
+def resize (m : GuestMem) (sizes : Array Nat) : Except String GuestMem := do
+  let rs := #[m.input] ++ m.extRegions
+  unless rs.size == sizes.size do
+    throw s!"a syscall left {sizes.size} input regions, the machine has {rs.size}"
+  let rs := (rs.zip sizes).map fun (r, n) =>
+    if r.data.size == n then r
+    else if n < r.data.size then { r with data := r.data.extract 0 n }
+    else { r with data := r.data ++ zeroByteArray (n - r.data.size) }
+  return { m with input := rs[0]!, extRegions := rs.extract 1 rs.size }
+
 /-! ## Cutting a run into activations -/
 
 @[inline] def mix (h x : UInt64) : UInt64 := (h ^^^ x) * 0x100000001b3
@@ -407,9 +419,8 @@ partial def replay (image : LoadedElf) (prog : VerifiedProgram) (d : Run) (acc :
       for j in [0:5] do
         unless st.getReg (j + 1).toUInt8 == e.args[j]! do
           throw s!"run {d.index}: syscall {si} argument r{j + 1} is {st.getReg (j + 1).toUInt8}, recorded {e.args[j]!}"
-      unless e.sizes == (#[st.mem.input] ++ st.mem.extRegions).map (·.data.size) do
-        throw s!"run {d.index}: syscall {si} resized the input regions (not replayed)"
-      let mut m := st.mem
+      -- a CPI may resize the caller's account regions (realloc in the callee)
+      let mut m ← resize st.mem e.sizes
       -- the syscall writes as its own activation, numbered apart from every cut's
       let sid := 2 ^ 40 + r.syscalls
       let mut rr := { r with syscalls := r.syscalls + 1 }
@@ -469,7 +480,11 @@ def program (d : Run) : Except String (LoadedElf × VerifiedProgram) := do
 def check (d : Run) (st : VmState) (c : ExitCode) : List String := Id.run do
   let mut out := []
   let code := if d.status == 0 then ExitCode.ok else if d.status == 2 then .syscallAbort else .accessViolation
-  if d.status == 1 then out := out ++ [s!"the runtime faulted (status 1); replay ended {reprStr c}"]
+  -- the record says only that the runtime faulted, not how
+  if d.status == 1 then
+    if c == .ok then out := out ++ [s!"the runtime faulted, the replay exited"]
+    else if st.cu.toInt != (d.cuLeft : Int) then
+      out := out ++ [s!"both faulted (replay {reprStr c}); units left {st.cu.toInt}, recorded {d.cuLeft}"]
   else if c != code then out := out ++ [s!"exit {reprStr c}, recorded status {d.status}"]
   if d.status == 0 then
     if st.getReg 0 != d.r0 then out := out ++ [s!"r0 {st.getReg 0}, recorded {d.r0}"]
