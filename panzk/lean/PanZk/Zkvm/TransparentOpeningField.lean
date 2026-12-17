@@ -919,43 +919,6 @@ theorem tri_advReads (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (one p :
       | zero => exact hwx
       | succ k => exact hk k (by simp at hk'; omega)
 
-/-- The sum-check end region's program: `finSrc`'s body (`finSrc_eq`). -/
-def finProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let pFC ← SP.arg0
-  let sc ← addC pFC la.sig
-  let sig ← readVal one sc
-  let mut c := sig
-  for i in List.range fd.wv do
-    let c0 ← streamExt one (fd.sc.getD i 0)
-    let c2 ← streamExt one (fd.sc.getD i 0 + 5)
-    let a ← streamExt one (fd.rp i)
-    let c2a ← SP.extMul c2 a
-    let s ← SP.extLin 0 [(c, 0), (c2, 0), (c2a, 0)]
-    let sa ← SP.extMul s a
-    if i < fd.tf then
-      let b ← streamExt one (fd.bs.getD i 0)
-      let e0 ← streamExt one (fd.terms.getD i 0)
-      let e1 ← streamExt one (fd.terms.getD i 0 + 5)
-      let e1a ← SP.extMul e1 a
-      let e ← SP.extAdd e0 e1a
-      let be ← SP.extMul b e
-      c ← SP.extLin 0 [(c0, 0), (sa, 0), (be, 0)]
-    else
-      c ← SP.extAdd c0 sa
-  let fc ← addC pFC la.fe
-  let fe ← readVal one fc
-  let ws ← (List.range fd.K).mapM fun i => do
-    let wc ← addC pFC (la.w + 3 * i)
-    readVal one wc
-  let wsum ← SP.extLin 0 (ws.map fun x => (x, 0))
-  let rhs ← SP.extMul fe wsum
-  let diff ← SP.extAdd c rhs
-  let badS ← extNonZero diff
-  SP.trapIf (if ck.sumcheck then badS else z)
-  return one
-
 theorem finSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
     finSrc rid fd la ck = SP.regionC rid "binpcs_sumcheck_end" 1 0 (finProg fd la ck) := rfl
 

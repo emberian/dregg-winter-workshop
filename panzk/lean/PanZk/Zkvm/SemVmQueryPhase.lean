@@ -1034,8 +1034,9 @@ def colsSrc (rid wId : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSr
 
 def wPer : Nat := 8
 
-def wSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_wsum" 1 (5 * fd.wv + 12) do
+/-- The weight region's program: a lane sums eight of the 320 terms of `RingFrobCoeffs::eval` and
+calls the next lane, or past term 320 checks the sum against the advice `W` cell. -/
+def wProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -1094,8 +1095,12 @@ def wSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   let r ← SP.callNext more selfId ipn ci (zfn.flatten ++ wfnw ++ accnw ++ [bn, pFC])
   SP.mux more r one
 
-def frobSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_frob" 1 0 do
+def wSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_wsum" 1 (5 * fd.wv + 12) (wProg rid fd la ck)
+
+/-- The Frobenius region's program: the tables `sT` and `tT` of the coin `alpha`, checked against the
+advice tables. -/
+def frobProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let pFC ← SP.arg0
@@ -1125,8 +1130,12 @@ def frobSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   SP.trapIf (if ck.frob then bad else z)
   return one
 
-def sigSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_sigma" 1 6 do
+def frobSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_frob" 1 0 (frobProg fd la ck)
+
+/-- The sigma region's program: a lane transposes one limb of the comb table into rows and folds them
+by `alpha`, the last checking the sum against the advice `sigma` cell. -/
+def sigProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -1162,8 +1171,12 @@ def sigSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   let r ← SP.callNext more selfId ln z (accnw ++ [pFC])
   SP.mux more r one
 
-def feSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_final_eval" 1 6 do
+def sigSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_sigma" 1 6 (sigProg rid fd la ck)
+
+/-- The final evaluation region's program: a lane adds one block's term of the final polynomial
+folded by the tail coins, the last checking the sum against the advice final evaluation cell. -/
+def feProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let selfId ← SP.const (BitVec.ofNat 64 rid)
@@ -1207,8 +1220,12 @@ def feSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   let r ← SP.callNext more selfId b1 nb (accnw ++ [pFC])
   SP.mux more r one
 
-def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
-    SP.regionC rid "binpcs_sumcheck_end" 1 0 do
+def feSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_final_eval" 1 6 (feProg rid fd la ck)
+
+/-- The sum-check end region's program: the rounds replayed from the advice `sigma`, checked against
+the advice final evaluation times the advice `W`. -/
+def finProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let pFC ← SP.arg0
@@ -1243,6 +1260,9 @@ def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
   let badS ← extNonZero diff
   SP.trapIf (if ck.sumcheck then badS else z)
   return one
+
+def finSrc (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SemSrc :=
+  SP.regionC rid "binpcs_sumcheck_end" 1 0 (finProg fd la ck)
 
 /-! ## 5. The statement (6-word root, no zero padding), entries, and `vpBook` -/
 

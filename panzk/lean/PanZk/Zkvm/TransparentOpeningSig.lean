@@ -411,43 +411,6 @@ theorem horner_step (c : Nat → BinExt320) (α h : BinExt320) (n : Nat)
 
 /-! ## A lane of the sigma region -/
 
-/-- The sigma region's program: `sigSrc`'s body (`sigSrc_eq`). -/
-def sigProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let selfId ← SP.const (BitVec.ofNat 64 rid)
-  let l ← SP.arg0
-  let accw ← (List.range 5).mapM fun k => SP.carryIn k
-  let pFC ← SP.carryIn 5
-  let alpha ← streamExt one fd.alpha
-  let cb ← addC pFC (la.comb + 192 * (fd.K - 1))
-  let lh ← SP.shr l 1
-  let base ← SP.add cb lh
-  let ws ← (List.range 64).mapM fun u => do
-    let c ← addC base (3 * u)
-    let (x, y) ← SP.consRead one c
-    SP.mux l y x
-  let rows ← transpose64 ws
-  let mut h ← SP.extFromWords [rows.getD 63 0, z, z, z, z]
-  for bb in (List.range 63).reverse do
-    let m ← SP.extMul h alpha
-    let rb ← SP.extFromWords [rows.getD bb 0, z, z, z, z]
-    h ← SP.extAdd m rb
-  let acc ← SP.extFromWords accw
-  let a64 ← SP.extLinC 0 [(alpha, 6, 1)]
-  let m ← SP.extMul acc a64
-  let accn ← SP.extAdd m h
-  let more ← SP.neZero l
-  let fin ← SP.not more
-  let sc ← addC pFC la.sig
-  let bad0 ← valBad fin sc accn
-  let bad ← SP.and bad0 fin
-  SP.trapIf (if ck.sig then bad else z)
-  let ln ← SP.subK l 1#64
-  let accnw ← SP.extToWords accn
-  let r ← SP.callNext more selfId ln z (accnw ++ [pFC])
-  SP.mux more r one
-
 theorem sigSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
     sigSrc rid fd la ck = SP.regionC rid "binpcs_sigma" 1 6 (sigProg rid fd la ck) := rfl
 
