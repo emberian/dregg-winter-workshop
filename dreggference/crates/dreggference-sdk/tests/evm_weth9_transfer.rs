@@ -40,8 +40,12 @@ fn word_be(words: &[u64], i: usize) -> [u8; 32] {
     out
 }
 
+/// A JSON-RPC quantity or 32-byte word as 32 big-endian bytes; quantities such as `0x0` have an
+/// odd number of digits.
 fn hex32(s: &str) -> [u8; 32] {
-    let raw = hex::decode(s.trim_start_matches("0x")).expect("hex");
+    let digits = s.trim_start_matches("0x");
+    let even = if digits.len() % 2 == 1 { format!("0{digits}") } else { digits.to_string() };
+    let raw = hex::decode(even).expect("hex");
     let mut out = [0u8; 32];
     out[32 - raw.len()..].copy_from_slice(&raw);
     out
