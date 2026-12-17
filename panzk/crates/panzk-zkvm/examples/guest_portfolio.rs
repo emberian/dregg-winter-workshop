@@ -23,12 +23,12 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
     eprintln!("{name} {words} words q{q} {slots} slots");
     // Reopen the serialized proof with the caller's statement, including a
     // one-bit mutation. The shape and run recipe come from this checked proof.
-    let bytes = p.prove_zk(&e, PROFILE, [0; 32]).unwrap().to_bytes();
+    let bytes = p.prove(&e, &SemProveOptions::new(SemHidingPolicy::new(PROFILE), [0; 32])).unwrap().to_bytes();
     let proof = SemVmZkProof::from_bytes(&bytes).unwrap();
-    p.verify_zk(s, PROFILE, &proof).unwrap();
+    p.verify(s, &proof, &SemHidingPolicy::new(PROFILE)).unwrap();
     let mut bad = s.clone();
     bad.settled_root[0] ^= 1;
-    assert!(p.verify_zk(&bad, PROFILE, &proof).is_err());
+    assert!(p.verify(&bad, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
     if let Some(out) = std::env::args_os().nth(1) {
         use std::io::Write;
         let raw: &[u8] = match name {
@@ -44,7 +44,7 @@ fn measure(name: &str, p: &SemVmProgram, e: SemExecution) {
         let original = SemVmProgram::from_lean_book_bytes(raw).unwrap();
         assert_eq!(p.book_digest(), original.book_digest());
         if original.hash_kind() != p.hash_kind() {
-            assert!(original.verify_zk(s, PROFILE, &proof).is_err());
+            assert!(original.verify(s, &proof, &SemHidingPolicy::new(PROFILE)).is_err());
         }
         let write = |ext: &str, data: &[u8]| {
             let path = std::path::Path::new(&out).join(format!("{name}.{ext}"));
