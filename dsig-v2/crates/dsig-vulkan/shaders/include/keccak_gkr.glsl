@@ -10,13 +10,11 @@
 //   [0, 256)       embed of the low byte of a pack      (rmfe EMBED_LO)
 //   [256, 512)     embed of the high byte               (rmfe EMBED_HI)
 //   [512, 1536)    e(1) e(v << 8 h) as (lo, hi) pairs, entry 2 (256 h + v)
-//   [1536, 1617)   the packs in each skip-grid point's box (16-bit masks)
-//   [1617, 3217)   rho_pi_src: u[j] = T[rho_pi_src[j]], T = theta(A)
+//   [1536, 3136)   rho_pi_src: u[j] = T[rho_pi_src[j]], T = theta(A)
 
 const uint KG_EMBED = 0u;
 const uint KG_TIMES1 = 512u;
-const uint KG_BOX = 1536u;
-const uint KG_RPS = 1617u;
+const uint KG_RPS = 1536u;
 
 // Column parities C[b][x][z] = XOR_y A_b[64 (x + 5 y) + z] of the four blocks of a group.
 shared uint64_t kg_par[4 * 5 * 64];

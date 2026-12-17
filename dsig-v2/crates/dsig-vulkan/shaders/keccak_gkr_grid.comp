@@ -42,29 +42,32 @@ uint embed16(uint a) {
     return sh_embed[a & 255u] ^ sh_embed[256u + (a >> 8u)];
 }
 
-// Carry-less product of a, b < 2^24 (degree below 47) as (low word, high word).
+// Carry-less product of a, b < 2^24 (degree below 47) as (low word, high word), from integer
+// products of the operands' bits four apart: every bit of a partial product is a sum of at most
+// six terms, so its carries stay below the next bit of its residue class.
 uvec2 clmul24(uint a, uint b) {
-    uint tab[16];
-    tab[0] = 0u;
-    tab[1] = a;
-    tab[2] = a << 1u;
-    tab[3] = tab[2] ^ a;
-    tab[4] = a << 2u;
-    tab[5] = tab[4] ^ a;
-    tab[6] = tab[4] ^ tab[2];
-    tab[7] = tab[6] ^ a;
-    tab[8] = a << 3u;
-    [[unroll]] for (uint i = 1u; i < 8u; ++i) {
-        tab[8u + i] = tab[8u] ^ tab[i];
-    }
-    uint lo = tab[b & 15u];
+    uint lo = 0u;
     uint hi = 0u;
-    [[unroll]] for (uint i = 1u; i < 6u; ++i) {
-        uint v = tab[(b >> (4u * i)) & 15u];
-        lo ^= v << (4u * i);
-        hi ^= v >> (32u - 4u * i);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint ai = a & (0x11111111u << i);
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            uint bj = b & (0x11111111u << j);
+            uint ph, pl;
+            umulExtended(ai, bj, ph, pl);
+            uint m = 0x11111111u << ((i + j) & 3u);
+            lo ^= pl & m;
+            hi ^= ph & m;
+        }
     }
     return uvec2(lo, hi);
+}
+
+// XOR of the quarters of w in a box with digits d0 (the quarter within a half) and d1 (the half).
+uint fold_box(uint64_t w, uint d0, uint d1) {
+    uint lo = uint(w);
+    uint hi = uint(w >> 32u);
+    uint h = d1 == 0u ? lo : (d1 == 1u ? hi : lo ^ hi);
+    return d0 == 0u ? (h & 0xFFFFu) : (d0 == 1u ? (h >> 16u) : ((h ^ (h >> 16u)) & 0xFFFFu));
 }
 
 // Bits c, c + 4, ..., c + 28 of x to bits 0..7.
@@ -92,12 +95,23 @@ void main() {
     [[unroll]] for (uint i = 0u; i < 40u; ++i) {
         acc[i] = 0u;
     }
-    // This invocation's Q-computing role: (jj, point) for tid < 216.
+    // This invocation's Q-computing role: (jj, point) for tid < 216. A point's digit v is the
+    // pack bit v: digits 2 and 3 pick the blocks of the box (pack k = 4 b + quarter), digit 1 the
+    // 32-bit half of a word and digit 0 the 16-bit quarter, a digit 2 meaning both.
     uint q_jj = tid / 27u;
     uint q_t = third * 27u + (tid - 27u * q_jj);
-    uint q_box = tid < 216u ? consts[KG_BOX + q_t] : 0u;
-    bool q_binary = bitCount(q_box) == 1;
-    uint q_k = findLSB(q_box);
+    uint dg0 = q_t % 3u;
+    uint dg1 = (q_t / 3u) % 3u;
+    uint dg2 = (q_t / 9u) % 3u;
+    uint dg3 = q_t / 27u;
+    uint64_t q_bm[4];
+    [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+        bool in_box = (dg2 == 2u || dg2 == (b & 1u)) && (dg3 == 2u || dg3 == (b >> 1u));
+        q_bm[b] = in_box ? ~0ul : 0ul;
+    }
+    bool q_binary = dg0 < 2u && dg1 < 2u && dg2 < 2u && dg3 < 2u;
+    uint q_block = dg2 + 2u * dg3;
+    uint q_shift = 16u * dg0 + 32u * dg1;
     // Accumulating role: which half of Q and which nibble.
     uint a_half = q >> 3u;
     uint a_shift = 4u * (q & 7u);
@@ -141,21 +155,17 @@ void main() {
                 sh_combo[e] = sh_half[(v & 15u) * 10u + w] ^ sh_half[160u + (v >> 4u) * 10u + w];
             }
             if (tid < 216u) {
-                uint d1 = 0u;
-                uint d2 = 0u;
-                [[unroll]] for (uint k = 0u; k < 16u; ++k) {
-                    if (((q_box >> k) & 1u) != 0u) {
-                        uint b = k >> 2u;
-                        uint sh = 16u * (k & 3u);
-                        d1 ^= uint(sh_u[q_jj * 12u + 4u + b] >> sh) & 0xFFFFu;
-                        d2 ^= uint(sh_u[q_jj * 12u + 8u + b] >> sh) & 0xFFFFu;
-                    }
+                uint64_t w1 = 0ul;
+                uint64_t w2 = 0ul;
+                [[unroll]] for (uint b = 0u; b < 4u; ++b) {
+                    w1 ^= sh_u[q_jj * 12u + 4u + b] & q_bm[b];
+                    w2 ^= sh_u[q_jj * 12u + 8u + b] & q_bm[b];
                 }
+                uint d1 = fold_box(w1, dg0, dg1);
+                uint d2 = fold_box(w2, dg0, dg1);
                 uvec2 p = clmul24(embed16(d1), embed16(d2));
                 if (q_binary) {
-                    uint b = q_k >> 2u;
-                    uint sh = 16u * (q_k & 3u);
-                    uint a = (uint(sh_u[q_jj * 12u + b] >> sh) ^ uint(sh_u[q_jj * 12u + 8u + b] >> sh)) & 0xFFFFu;
+                    uint a = uint((sh_u[q_jj * 12u + q_block] ^ sh_u[q_jj * 12u + 8u + q_block]) >> q_shift) & 0xFFFFu;
                     uint lo_i = KG_TIMES1 + 2u * (a & 255u);
                     uint hi_i = KG_TIMES1 + 2u * (256u + (a >> 8u));
                     p.x ^= consts[lo_i] ^ consts[hi_i];

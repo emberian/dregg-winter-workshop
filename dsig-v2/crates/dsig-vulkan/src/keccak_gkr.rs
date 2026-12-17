@@ -15,20 +15,34 @@ use std::rc::Rc;
 use dsig_binfield::BinExt;
 use dsig_field::keccak::State;
 use dsig_field::keccak::bitsliced::{Block, maps};
-use dsig_keccak_gkr::accel::{GRID_POINTS, MIN_INSTANCES, grid_box};
+use dsig_keccak_gkr::accel::{GRID_POINTS, MIN_INSTANCES};
 use dsig_keccak_gkr::rmfe::{PRODUCT_BITS, clmul32, embed};
 use dsig_keccak_gkr::{DeviceTrace, KeccakGkrAccelerator, Variant};
 
 use crate::cpu::{STATE_BITS, trace_rounds};
 use crate::keccak::GpuTrace;
-use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, copy_bytes_to_words, u32s_as_bytes};
+use crate::{Buffer, Device, Error, Kernel, Step, binexts_as_bytes, copy_bytes_to_binexts, u32s_as_bytes};
 
 /// Words of the constants buffer (`shaders/include/keccak_gkr.glsl`).
-const CONST_WORDS: usize = 1617 + STATE_BITS;
+const CONST_WORDS: usize = 1536 + STATE_BITS;
 /// `u32` words of the grid sums: 81 points, 47 coefficients, 10 words each.
 const GRID_WORDS: usize = GRID_POINTS * PRODUCT_BITS * 10;
 /// Largest number of group ranges the grid kernel splits a layer into (3 workgroups each).
 const MAX_RANGES: usize = 80;
+
+/// Read little-endian bytes into `BinExt`s, the copy spread over the worker threads (a layer's table
+/// is 32 MiB at 2^17 permutations).
+fn binexts_par(bytes: &[u8]) -> Vec<BinExt> {
+    let mut out = vec![BinExt::ZERO; bytes.len() / 40];
+    dsig_field::par::for_each_chunk_mut(&mut out, 1 << 14, |off, chunk| {
+        let src = &bytes[40 * off..40 * (off + chunk.len())];
+        // SAFETY: `BinExt` is `#[repr(transparent)]` over `[GF2_64; 5]`, 40 bytes with no padding,
+        // so the chunk is `40 * len` initialized bytes and every byte pattern is a value.
+        let dst = unsafe { core::slice::from_raw_parts_mut(chunk.as_mut_ptr().cast::<u8>(), 40 * chunk.len()) };
+        dst.copy_from_slice(src);
+    });
+    out
+}
 
 fn constants() -> Vec<u32> {
     let mut c = Vec::with_capacity(CONST_WORDS);
@@ -42,7 +56,6 @@ fn constants() -> Vec<u32> {
             c.push((p >> 32) as u32);
         }
     }
-    c.extend((0..GRID_POINTS).map(|t| grid_box(t) as u32));
     c.extend(maps().rho_pi_src.iter().map(|&s| s as u32));
     debug_assert_eq!(c.len(), CONST_WORDS);
     c
@@ -134,11 +147,16 @@ impl GpuKeccakTrace {
         self.check_layer(layer)?;
         let block_bytes = (STATE_BITS * 8) as u64;
         let offsets: Vec<u64> = (0..self.trace.blocks).map(|b| (b * self.layers + layer) as u64 * block_bytes).collect();
-        let words = self
-            .accel
-            .dev
-            .run_with(&[Step::DownloadGather(&self.trace.buffer, &offsets, block_bytes)], |s| copy_bytes_to_words(s[0]))?;
-        Ok(words.chunks_exact(STATE_BITS).map(|c| c.try_into().expect("a block")).collect())
+        self.accel.dev.run_with(&[Step::DownloadGather(&self.trace.buffer, &offsets, block_bytes)], |s| {
+            let bytes = s[0];
+            dsig_field::par::map_range(self.trace.blocks, 8, |b| {
+                let mut blk = [0u64; STATE_BITS];
+                for (w, c) in blk.iter_mut().zip(bytes[b * STATE_BITS * 8..(b + 1) * STATE_BITS * 8].chunks_exact(8)) {
+                    *w = u64::from_le_bytes(c.try_into().expect("eight bytes"));
+                }
+                blk
+            })
+        })
     }
 
     /// `R[t][c]` of [`dsig_keccak_gkr::accel`] for trace layer `layer`.
@@ -211,7 +229,7 @@ impl GpuKeccakTrace {
             Step::TimerStop,
             Step::Download(&out, 0, out_bytes),
         ];
-        let table = dev.run_with(&steps, |s| copy_bytes_to_binexts(s[0]))?;
+        let table = dev.run_with(&steps, |s| binexts_par(s[0]))?;
         self.accel.record(|s, ms| {
             s.table_calls += 1;
             s.table_kernel_ms += ms;
