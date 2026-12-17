@@ -168,16 +168,21 @@ impl Shape {
     fn tails(&self) -> usize {
         self.word_vars() - 1 - self.low
     }
-    /// The 9 high coordinates of the opening's claim point, least significant
-    /// first, from the wiring point `v`: the wiring's word coordinates above
-    /// the low block, a zero for each committed word variable the wiring does
-    /// not read, then the share selector.
-    fn high_point(&self, v: &[F]) -> Vec<F> {
+    /// The opening's claim point, least significant coordinate first, from
+    /// the wiring point `v`: the bit and word coordinates, a zero for each
+    /// committed word variable the wiring does not read, then the share
+    /// selector.
+    fn claim(&self, v: &[F]) -> Vec<F> {
         let w = 6 + self.word_vars();
         let extra = (self.table / self.words).trailing_zeros() as usize;
-        let mut p = v[6 + self.low..w].to_vec();
+        let mut p = v[..w].to_vec();
         p.extend(core::iter::repeat_n(Z, extra));
         p.push(v[w]);
+        p
+    }
+    /// The 9 high coordinates of the claim point.
+    fn high_point(&self, v: &[F]) -> Vec<F> {
+        let p = self.claim(v)[6 + self.low..].to_vec();
         assert_eq!(p.len(), 9);
         p
     }
@@ -1300,10 +1305,11 @@ pub(crate) mod measured {
         /// The gate sumcheck's point.
         pub(crate) r: Vec<F>,
         pub(crate) tape: Tape,
-        /// The committed shares of the released packet.
+        /// The committed shares of the released packet, `shape.table` words
+        /// each.
         pub(crate) table: Vec<u64>,
-        /// The witness's logical words, every other word and the second
-        /// share zero.
+        /// The witness's logical words, every other committed word and the
+        /// second share zero.
         pub(crate) witness: Vec<u64>,
         /// The logical words the gate sides read.
         pub(crate) used: Vec<bool>,
@@ -1334,8 +1340,8 @@ pub(crate) mod measured {
             &self.tape.low
         }
         fn logical(&self, shares: &[u64]) -> Vec<u64> {
-            let n = self.shape.words;
-            (0..n).map(|i| shares[i] ^ shares[i + n]).collect()
+            let (n, t) = (self.shape.words, self.shape.table);
+            (0..n).map(|i| shares[i] ^ shares[i + t]).collect()
         }
         /// The real wiring prover at this packet's coins.
         fn wire(&self, table: &[u64]) -> (Vec<F>, F) {
@@ -1412,13 +1418,13 @@ pub(crate) mod measured {
             };
             let gates: Vec<F> = (0..self.shape.masks).map(|_| field(&random())).collect();
             let mut wire: Vec<F> = (0..self.shape.fields()).map(|_| field(&random())).collect();
-            let table: Vec<u64> = (0..self.shape.words / 2)
+            let table: Vec<u64> = (0..self.shape.table / 2)
                 .flat_map(|_| {
                     let h = random();
                     [0, 8, 16, 24].map(|i| u64::from_le_bytes(h[i..i + 8].try_into().unwrap()))
                 })
                 .collect();
-            let value = read(&table, self.v());
+            let value = read(&table, &self.shape.claim(self.v()));
             wire.extend(self.last(&gates, &wire, value));
             View {
                 gates,
@@ -1435,9 +1441,12 @@ pub(crate) mod measured {
         fn couple(&self, view: &View) -> (Vec<u64>, Vec<F>) {
             let s = self.shape;
             let (n, l, lanes) = (s.words, s.block(), 1usize << s.group);
+            // Committed words of one share.
+            let tw = s.table;
             let rounds = s.masks - 3;
             let v = self.v();
             let mut used = self.used.clone();
+            used.resize(tw, false);
             for i in 0..s.masks {
                 for j in 0..3 {
                     used[s.mask_at + 4 * i + j] = true;
@@ -1471,11 +1480,11 @@ pub(crate) mod measured {
                 .collect();
             // Take the sampler's second share and repair the low projection
             // on the spare logical words of each block.
-            for i in 0..n {
-                diff[i] = diff[i] + diff[n + i];
-                diff[n + i] = O;
+            for i in 0..tw {
+                diff[i] = diff[i] + diff[tw + i];
+                diff[tw + i] = O;
             }
-            for (block, flags) in diff[..n].chunks_exact_mut(l).zip(used.chunks_exact(l)) {
+            for (block, flags) in diff[..tw].chunks_exact_mut(l).zip(used.chunks_exact(l)) {
                 let free: Vec<_> = (0..l).filter(|&j| !flags[j]).collect();
                 let mut a = Vec::new();
                 for row in &lows {
@@ -1514,7 +1523,7 @@ pub(crate) mod measured {
                 for (i, &x) in row[width..].iter().enumerate() {
                     if p < 256 {
                         diff[p * l + i] += x;
-                        diff[n + p * l + i] += x;
+                        diff[tw + p * l + i] += x;
                     } else {
                         diff[free[p - 256] * l + i] += x;
                     }
@@ -1595,7 +1604,7 @@ pub(crate) mod measured {
             // witness: every used logical word and gate mask is unchanged.
             for i in 0..n {
                 if used[i] {
-                    assert_eq!(trace[i] ^ trace[n + i], base[i]);
+                    assert_eq!(trace[i] ^ trace[tw + i], base[i]);
                 }
             }
             (trace, masks)
@@ -1664,7 +1673,7 @@ pub(crate) mod measured {
     /// packet's own coins. A change in any opened field element or row would
     /// show the screen is not looking at the whole opening.
     pub(crate) fn opening_ignores_the_modeled_kernel<P: Paths>(fixed: &Fixed<P>, name: &str) {
-        let (n, l) = (fixed.shape.words, fixed.shape.block());
+        let (n, l) = (fixed.shape.table, fixed.shape.block());
         let across = kernel(fixed.high());
         let within = kernel(expand(&eq(fixed.folds())));
         assert_eq!((across[0].len(), within[0].len()), (512, l));
@@ -1685,7 +1694,7 @@ pub(crate) mod measured {
             let bits: Vec<u64> = shift.iter().map(|d| d.to_bits()).collect();
             fixed
                 .paths
-                .open(&moved, fixed.value + read(&bits, fixed.v()), salts)
+                .open(&moved, fixed.value + read(&bits, &fixed.shape.claim(fixed.v())), salts)
         };
         for trial in 0..2 {
             // A uniform element of kernel(across) ⊗ kernel(within).
