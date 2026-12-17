@@ -15,6 +15,8 @@ The forms and the hypotheses tested here are those of:
 * `TxTreeStmt.rootStmt` (a transaction whose top-level frame is a `RootRuns` hypothesis):
   `hto` (not a creation), `hauth` (no authorization list), `hpre` (the target is not a
   precompile), `hdel` (the target's code is not a delegation designator);
+* `TxTreeStmt.rootCore` for a set-code transaction whose authorization tuples all skip
+  (`TxAuth.AuthSkips`);
 * `TxPlainTmpl.plainStmt` (a value transfer to a codeless account): sender, target and coinbase
   distinct, no blob fee, the target not left empty;
 * `TxPlainTmpl.tmplStmt` / `tmplStmt_legacy` (an instance of the one plain-transfer template):
@@ -39,6 +41,7 @@ open Jaune Recording
 structure TxShape where
   create : Bool
   auth : Bool
+  authSkip : Bool
   precompile : Bool
   delegatedTarget : Bool
   code : Bool
@@ -61,6 +64,21 @@ def txKind (tx : Jaune.Transaction) : String :=
   | .eip4844 .. => "4844"
   | .eip7702 .. => "7702"
 
+/-- Whether every authorization tuple skips (`TxAuth.AuthSkips`), on the state after preparation
+(the tuples skip on their own words or their authorities' words, which preparation changes only
+for the sender). -/
+def authSkips (block : BlockContext) (st : State) (snd : Option Address) (tx : Jaune.Transaction) : Bool :=
+  tx.authorizationList.all fun auth =>
+    if auth.chainId != block.chainId.toU256 && auth.chainId != 0 then true
+    else if auth.nonce = UInt64.max then true
+    else match recoverAuthority auth with
+      | .error (.invalidSignature _) => true
+      | .error _ => false
+      | .ok a =>
+        let acc := st.get a
+        let n := if snd = some a then acc.nonce + 1 else acc.nonce
+        !(acc.code.isEmpty || decide (isValidDelegation acc.code)) || n != auth.nonce
+
 def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape :=
   let snd := (recoverSender block.chainId tx).toOption
   let sCode := match snd with | some s => st.getCode s | none => .empty
@@ -69,6 +87,7 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
   let tAcc := match t with | some a => st.get a | none => Account.nil
   { create := t.isNone
     auth := !tx.authorizationList.isEmpty
+    authSkip := authSkips block st snd tx
     precompile := match t with | some a => decide (block.rules.isPrecompile a) | none => false
     delegatedTarget := decide (isValidDelegation tCode)
     code := tCode.size != 0
@@ -86,7 +105,9 @@ def shape (block : BlockContext) (st : State) (tx : Jaune.Transaction) : TxShape
 /-- The covering form and, where none covers, the hypotheses the nearest form fails. -/
 def classifyTx (s : TxShape) : String × List String :=
   if s.create then ("none", ["hto: creation"]) else
-  if s.auth then ("none", ["hauth: authorization list"]) else
+  if s.auth && !s.authSkip then ("none", ["hsk: an authorization tuple applies"]) else
+  if s.auth then
+    (if s.precompile then ("none", ["hpre: precompile target"]) else ("rootCore", ["tuples skip"])) else
   if s.precompile then ("none", ["hpre: precompile target"]) else
   if s.delegatedTarget then ("delStmt", []) else
   if s.code then ("rootStmt", []) else
@@ -141,10 +162,12 @@ def notes (s : TxShape) : List String :=
   (if s.coinbaseST then ["coinbase = sender or target"] else [])
 
 /-- A set-code transaction's authorizations as Jaune's `authorizationStep` reads them, in order:
-whether each applies or why it is skipped, its authority's words before, and whether the account
-is in the state's map (the authorization refund reads that). -/
+whether each applies or why it is skipped, its authority's words after preparation (the sender's
+nonce incremented), and whether the account is in the state's map (the authorization refund reads
+that). -/
 def authDetail (block : BlockContext) (st : State) (tx : Jaune.Transaction) : List String := Id.run do
-  let mut w := st
+  let snd0 := (recoverSender block.chainId tx).toOption
+  let mut w := match snd0 with | some s => st.incrementNonce s | none => st
   let mut out : List String := []
   for auth in tx.authorizationList do
     if auth.chainId != block.chainId.toU256 && auth.chainId != 0 then
