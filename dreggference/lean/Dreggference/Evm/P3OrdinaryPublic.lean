@@ -1,0 +1,257 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.P3OrdinaryNibble
+
+/-!
+# The statement projection
+
+`P3NativeOrdinary.publicWords sb fb` reads the statement words of the call data from byte `sb`
+on, eight bytes each, and writes into register `2 + sb / 24 + i` the XOR over the sixteen
+nibbles `j` of word `i` of entry `nibble j` of nibble table `j` (`projV`). `public_loop` proves
+it, with every byte from `0x4e0` on other than those registers unchanged.
+-/
+
+namespace Dreggference.Evm.P3OrdinaryPublic
+open Jaune Dreggference.Evm Dreggference.Evm.Straight Dreggference.Evm.P3OrdinaryRun
+open Dreggference.Evm.P3OrdinaryProg (put_run pstep_mload pstep_mstore)
+open Dreggference.Evm.P3OrdinaryNibble
+open Dreggference.Evm.P3OrdinaryTape (regBase)
+open Dreggference.Evm.P3WideTimes (word word_length)
+open Dreggference.Evm.ViewCall (HaltOk rd upd)
+open Dreggference.Evm.Tactics (EvmHoare hoare_seq)
+set_option autoImplicit false
+
+/-- The bit position of nibble `j` in the word `CALLDATALOAD` reads. -/
+def shiftOf (j : Nat) : Nat := 248 - 8 * (j / 2) + 4 * (j % 2)
+
+def nibS (j : Nat) : EvmStmt :=
+  EvmDsl.eMload (EvmDsl.eAdd (EvmDsl.pushNat (0x5000 + 512 * j))
+    (EvmDsl.eAnd (EvmDsl.eShr (ldS 0x4a0) (EvmDsl.pushNat (shiftOf j - 5))) (EvmDsl.pushNat 480)))
+
+def bindS : EvmStmt := (List.range 15).foldl (fun acc i => EvmDsl.eXor acc (nibS (i + 1))) (nibS 0)
+
+def pubBody : EvmStmt :=
+  .seq (putS 0x4a0 (EvmDsl.eCalldataLoad (ldS 0x400)))
+    (.seq (EvmDsl.mstore (ldS 0x420) bindS) (.seq (incS 0x400 8) (incS 0x420 32)))
+
+theorem publicWords_eq (sb fb : Nat) : P3NativeOrdinary.publicWords sb fb =
+    .seq (putS 0x400 (EvmDsl.pushNat sb))
+      (.seq (putS 0x420 (EvmDsl.pushNat (P3NativeOrdinary.reg (2 + sb / 24))))
+        (.whileNz (EvmDsl.eLt (ldS 0x400) (EvmDsl.pushNat fb)) pubBody)) := rfl
+
+/-- The table word nibble `j` of `W` selects. -/
+def nib (G : Nat → UInt8) (W j : Nat) : Nat :=
+  val G ((0x5000 + 512 * j + ((W >>> (shiftOf j - 5)) &&& 480)) % 2 ^ 256)
+
+def projV (G : Nat → UInt8) (W : Nat) : Nat :=
+  (List.range 15).foldl (fun acc i => acc ^^^ nib G W (i + 1)) (nib G W 0)
+
+theorem ldS_run' (cd : Bytes) (G : Nat → UInt8) (a : Nat) {st : List Nat} (ha : a < 2 ^ 256 := by decide) :
+    prun cd (ldS a) (G, st) = some (G, val G a :: st) := by
+  simp only [ldS, EvmDsl.eMload, EvmDsl.unOp, prun, prun_pushNat, Option.bind_some, pstep_mload,
+    Nat.mod_eq_of_lt ha]
+
+theorem pstep_and (cd : Bytes) (F : Nat → UInt8) (a b : Nat) (st : List Nat) :
+    pstep cd (.coreOp 0x16) (F, a :: b :: st) = some (F, (a &&& b) :: st) := rfl
+theorem pstep_shr (cd : Bytes) (F : Nat → UInt8) (a b : Nat) (st : List Nat) :
+    pstep cd (.coreOp 0x1c) (F, a :: b :: st) = some (F, (b >>> a) :: st) := rfl
+
+theorem nibS_run (cd : Bytes) (G : Nat → UInt8) (st : List Nat) (j : Nat) (hj : j < 16) :
+    prun cd (nibS j) (G, st) = some (G, nib G (val G 0x4a0) j :: st) := by
+  have h1 : shiftOf j - 5 < 2 ^ 256 := by unfold shiftOf; omega
+  have h2 : 0x5000 + 512 * j < 2 ^ 256 := by omega
+  simp only [nibS, ldS, EvmDsl.eMload, EvmDsl.eAdd, EvmDsl.eAnd, EvmDsl.eShr, EvmDsl.binOp, EvmDsl.unOp,
+    EvmDsl.seqList, prun, prun_pushNat, Option.bind_some, pstep_mload, pstep_and, pstep_shr, pstep_add,
+    Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2, nib]
+
+theorem fold_run (cd : Bytes) (G : Nat → UInt8) : ∀ (xs : List Nat) (a : EvmStmt) (v : Nat),
+    (∀ x ∈ xs, x + 1 < 16) → (∀ st, prun cd a (G, st) = some (G, v :: st)) → ∀ st,
+    prun cd (xs.foldl (fun acc i => EvmDsl.eXor acc (nibS (i + 1))) a) (G, st) =
+      some (G, xs.foldl (fun acc i => acc ^^^ nib G (val G 0x4a0) (i + 1)) v :: st)
+  | [], a, v, _, ha, st => ha st
+  | x :: xs, a, v, hx, ha, st => by
+    simp only [List.foldl_cons]
+    refine fold_run cd G xs _ _ (fun y hy => hx y (List.mem_cons_of_mem _ hy)) (fun st' => ?_) st
+    simp only [EvmDsl.eXor, EvmDsl.binOp, EvmDsl.seqList, prun]
+    rw [nibS_run _ _ _ _ (hx x (by simp)), Option.bind_some, ha, Option.bind_some]
+    rfl
+
+theorem bind_run (cd : Bytes) (G : Nat → UInt8) (st : List Nat) :
+    prun cd bindS (G, st) = some (G, projV G (val G 0x4a0) :: st) :=
+  fold_run cd G _ _ _ (by simp; omega) (fun st => nibS_run cd G st 0 (by decide)) st
+
+theorem pstep_cdl (cd : Bytes) (F : Nat → UInt8) (a : Nat) (st : List Nat) :
+    pstep cd (.coreOp 0x35) (F, a :: st) = some (F, Bytes.toNat (cd.sliceD a 32 0) :: st) := rfl
+
+/-- The word `CALLDATALOAD` reads at `a`. -/
+def cdw (cd : Bytes) (a : Nat) : Nat := Bytes.toNat (cd.sliceD a 32 0)
+
+theorem cdw_lt (cd : Bytes) (a : Nat) : cdw cd a < 2 ^ 256 := by
+  have := Bytes.toNat_lt (cd.sliceD a 32 0)
+  rwa [show (cd.sliceD a 32 0).length = 32 by simp [List.sliceD]] at this
+
+theorem load_run (cd : Bytes) (F : Nat → UInt8) :
+    prun cd (putS 0x4a0 (EvmDsl.eCalldataLoad (ldS 0x400))) (F, []) =
+      some (upd F 0x4a0 (word (cdw cd (val F 0x400))), []) := by
+  refine putS_run cd F 0x4a0 (by decide) _ _ ?_
+  simp only [EvmDsl.eCalldataLoad, EvmDsl.unOp, prun, ldS_run cd F 0x400 (by decide), Option.bind_some,
+    pstep_cdl, cdw]
+
+theorem store_run (cd : Bytes) (G : Nat → UInt8) :
+    prun cd (EvmDsl.mstore (ldS 0x420) bindS) (G, []) =
+      some (upd G (val G 0x420) (word (projV G (val G 0x4a0))), []) := by
+  simp only [EvmDsl.mstore, EvmDsl.seqList, prun_seq, bind_run, Option.bind_some]
+  rw [ldS_run' cd G 0x420]
+  simp only [Option.bind_some, prun, pstep_mstore]
+
+theorem nib_addr (W j : Nat) (hj : j < 16) :
+    0x5000 ≤ (0x5000 + 512 * j + ((W >>> (shiftOf j - 5)) &&& 480)) % 2 ^ 256 ∧
+      (0x5000 + 512 * j + ((W >>> (shiftOf j - 5)) &&& 480)) % 2 ^ 256 + 32 ≤ 0x7000 := by
+  have := Nat.and_le_right (n := W >>> (shiftOf j - 5)) (m := 480)
+  rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+theorem projV_congr {G H : Nat → UInt8} (W : Nat) (h : ∀ k, 0x5000 ≤ k → k < 0x7000 → G k = H k) :
+    projV G W = projV H W := by
+  have hn : ∀ j, j < 16 → nib G W j = nib H W j := fun j hj => by
+    obtain ⟨a1, a2⟩ := nib_addr W j hj
+    exact val_congr fun k h1 h2 => h k (by omega) (by omega)
+  unfold projV
+  rw [hn 0 (by decide)]
+  have : ∀ (xs : List Nat) (v : Nat), (∀ x ∈ xs, x + 1 < 16) →
+      xs.foldl (fun acc i => acc ^^^ nib G W (i + 1)) v = xs.foldl (fun acc i => acc ^^^ nib H W (i + 1)) v := by
+    intro xs
+    induction xs with
+    | nil => intro _ _; rw [List.foldl_nil, List.foldl_nil]
+    | cons x xs ih =>
+      intro v hx
+      simp only [List.foldl_cons]
+      rw [hn (x + 1) (hx x (by simp)), ih _ (fun y hy => hx y (List.mem_cons_of_mem _ hy))]
+  exact this _ _ (fun x hx => by rw [List.mem_range] at hx; omega)
+
+theorem projV_lt (G : Nat → UInt8) (W : Nat) : projV G W < 2 ^ 256 := by
+  unfold projV
+  have : ∀ (xs : List Nat) (v : Nat), v < 2 ^ 256 →
+      xs.foldl (fun acc i => acc ^^^ nib G W (i + 1)) v < 2 ^ 256 := by
+    intro xs
+    induction xs with
+    | nil => intro v hv; exact hv
+    | cons x xs ih => intro v hv; exact ih _ (Nat.xor_lt_two_pow hv (val_lt _ _))
+  exact this _ _ (val_lt _ _)
+
+section Loop
+variable (F0 : Nat → UInt8) (cd : Bytes) (sb words : Nat)
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- After `i` statement words: their registers from `2 + sb / 24` on hold `projV`, every other
+byte from `0x4e0` on is `F0`'s. -/
+structure PubAt (F : Nat → UInt8) (i : Nat) : Prop where
+  frame : ∀ k, 0x4e0 ≤ k → (k < regAt (2 + sb / 24) ∨ regAt (2 + sb / 24 + i) ≤ k) → F k = F0 k
+  done : ∀ i', i' < i → val F (regAt (2 + sb / 24 + i')) = projV F0 (cdw cd (sb + 8 * i'))
+  pos : val F 0x400 = sb + 8 * i
+  dst : val F 0x420 = regAt (2 + sb / 24 + i)
+  hi : i ≤ words
+
+theorem PubAt.next {F : Nat → UInt8} {i : Nat} (h : PubAt F0 cd sb words F i) (hi : i < words)
+    (hq : 2 + sb / 24 + words ≤ 379) (hfb : sb + 8 * words < 2 ^ 256) :
+    PubAt F0 cd sb words
+      (bump (bump (upd (upd F 0x4a0 (word (cdw cd (val F 0x400))))
+          (val (upd F 0x4a0 (word (cdw cd (val F 0x400)))) 0x420)
+          (word (projV (upd F 0x4a0 (word (cdw cd (val F 0x400))))
+            (val (upd F 0x4a0 (word (cdw cd (val F 0x400)))) 0x4a0)))) 0x400 8) 0x420 32) (i + 1) := by
+  have rge := regAt_ge (2 + sb / 24 + i)
+  have rlt : regAt (2 + sb / 24 + i) + 32 ≤ 0x5000 := by unfold regAt regBase; omega
+  have ap (H : Nat → UInt8) (a q v : Nat) (hq : q + 32 ≤ a ∨ a + 32 ≤ q) : val (upd H a (word v)) q = val H q :=
+    val_upd_apart _ _ (word_length _) hq
+  have e4a0 : val (upd F 0x4a0 (word (cdw cd (val F 0x400)))) 0x4a0 = cdw cd (val F 0x400) :=
+    val_word _ _ (cdw_lt _ _)
+  have e420 : val (upd F 0x4a0 (word (cdw cd (val F 0x400)))) 0x420 = regAt (2 + sb / 24 + i) := by
+    rw [ap _ _ _ _ (by omega)]; exact h.dst
+  have hpj : projV (upd F 0x4a0 (word (cdw cd (val F 0x400)))) (cdw cd (val F 0x400)) =
+      projV F0 (cdw cd (sb + 8 * i)) := by
+    rw [h.pos]
+    refine projV_congr _ fun k h1 h2 => ?_
+    rw [up_apart _ _ _ _ (by omega)]; exact h.frame k (by omega) (by right; omega)
+  rw [e4a0, e420, hpj]
+  let G := upd (upd F 0x4a0 (word (cdw cd (val F 0x400)))) (regAt (2 + sb / 24 + i))
+    (word (projV F0 (cdw cd (sb + 8 * i))))
+  have g400 : val G 0x400 = sb + 8 * i := by
+    show val (upd _ _ _) _ = _; rw [ap _ _ _ _ (by omega), ap _ _ _ _ (by omega)]; exact h.pos
+  have g420 : val G 0x420 = regAt (2 + sb / 24 + i) := by
+    show val (upd _ _ _) _ = _; rw [ap _ _ _ _ (by omega), ap _ _ _ _ (by omega)]; exact h.dst
+  unfold bump
+  rw [g400, Nat.mod_eq_of_lt (by omega), ap _ _ _ _ (by omega), g420,
+    Nat.mod_eq_of_lt (by unfold regAt regBase; omega)]
+  refine ⟨fun k h1 h2 => ?_, fun i' hi' => ?_, ?_, ?_, by omega⟩
+  · rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega)]
+    show upd (upd F _ _) _ _ k = _
+    rw [up_apart _ _ _ _ (by unfold regAt at *; omega), up_apart _ _ _ _ (by omega)]
+    exact h.frame k h1 (by unfold regAt at *; omega)
+  · have := regAt_ge (2 + sb / 24 + i')
+    rw [ap _ _ _ _ (by omega), ap _ _ _ _ (by omega)]
+    by_cases e : i' = i
+    · subst e; show val (upd _ _ _) _ = _; rw [val_word _ _ (projV_lt _ _)]
+    · show val (upd _ _ _) _ = _
+      rw [ap _ _ _ _ (by unfold regAt; omega), ap _ _ _ _ (by omega)]; exact h.done i' (by omega)
+  · rw [ap _ _ _ _ (by omega), val_word _ _ (by omega)]; omega
+  · rw [val_word _ _ (by unfold regAt regBase; omega)]; unfold regAt; omega
+
+/-- **The statement projection, at the memory level**: `publicWords sb (sb + 8 words)` writes
+into register `2 + sb / 24 + i`, for each `i < words`, `projV` of the call-data word at
+`sb + 8 i` over the tables of `F0`, and keeps every other byte from `0x4e0` on. -/
+theorem public_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hq : 2 + sb / 24 + words ≤ 379)
+    (hfb : sb + 8 * words < 2 ^ 256) :
+    EvmHoare fns ctx rank hidden (Line w F0 [])
+      (fun s => ∃ F, Line w F [] s ∧ PubAt F0 ctx.calldata sb words F words) R
+      (P3NativeOrdinary.publicWords sb (sb + 8 * words)) := by
+  rw [publicWords_eq]
+  have hreg : P3NativeOrdinary.reg (2 + sb / 24) < 2 ^ 256 := by
+    unfold P3NativeOrdinary.reg P3NativeOrdinary.regs; omega
+  have e1 := putS_run ctx.calldata F0 0x400 (by decide) _ _ (prun_pushNat ctx.calldata sb F0 [])
+  let F1 := upd F0 0x400 (word (sb % 2 ^ 256))
+  have e2 := putS_run ctx.calldata F1 0x420 (by decide) _ _
+    (prun_pushNat ctx.calldata (P3NativeOrdinary.reg (2 + sb / 24)) F1 [])
+  let F2 := upd F1 0x420 (word (P3NativeOrdinary.reg (2 + sb / 24) % 2 ^ 256))
+  have pub0 : PubAt F0 ctx.calldata sb words F2 0 := by
+    refine ⟨fun k h1 h2 => ?_, fun i' hi' => absurd hi' (by omega), ?_, ?_, by omega⟩
+    · show upd F1 _ _ k = _; rw [up_apart _ _ _ _ (by omega)]
+      show upd F0 _ _ k = _; rw [up_apart _ _ _ _ (by omega)]
+    · show val (upd F1 _ _) _ = _; rw [val_upd_apart _ _ (word_length _) (by omega)]
+      show val (upd F0 _ _) _ = _; rw [val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt (by omega)]
+      rfl
+    · show val (upd F1 _ _) _ = _
+      rw [val_word _ _ (Nat.mod_lt _ (by decide)), Nat.mod_eq_of_lt hreg, regAt_eq]; rfl
+  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ F i, Line w F [] s ∧ PubAt F0 ctx.calldata sb words F i)
+      (fun s => ∃ F, Line w F [] s ∧ PubAt F0 ctx.calldata sb words F words) R
+      (.whileNz (EvmDsl.eLt (ldS 0x400) (EvmDsl.pushNat (sb + 8 * words))) pubBody) := by
+    refine hoare_while hR hE
+      (Ib := fun s => ∃ F i, Line w F [] s ∧ PubAt F0 ctx.calldata sb words F i ∧ i < words)
+      (fun s t' ⟨F, i, hs, ha⟩ k e => ⟨F, i, line_stable w F [] s t' hs k e, ha⟩) ?_ ?_
+    · refine hoare_ex fun F => hoare_ex fun i => ?_
+      intro s ⟨hs, ha⟩
+      have := ha.hi
+      refine cond_branch hR (ltN_run ctx.calldata F 0x400 _ (by decide) hfb)
+        (fun hc t' ht => ⟨F, i, ht, ha, ?_⟩) (fun hc t' ht => ⟨F, ht, ?_⟩) s hs
+      · rw [ha.pos] at hc
+        exact Classical.byContradiction fun hn => hc (by rw [if_neg (by omega)])
+      · rw [ha.pos] at hc
+        have : i = words := Classical.byContradiction fun hn => by
+          rw [if_pos (by omega)] at hc; exact absurd hc (by decide)
+        subst this; exact ha
+    · refine hoare_ex fun F => hoare_ex fun i => ?_
+      intro s ⟨hs, ha, hi⟩
+      let G1 := upd F 0x4a0 (word (cdw ctx.calldata (val F 0x400)))
+      let G2 := upd G1 (val G1 0x420) (word (projV G1 (val G1 0x4a0)))
+      exact (hoare_seq (prun_sound hR _ (load_run ctx.calldata F))
+        (hoare_seq (prun_sound hR _ (store_run ctx.calldata G1))
+          (hoare_seq (prun_sound hR _ (incS_run ctx.calldata G2 0x400 8 (by decide) []))
+            (Tactics.hoare_weaken (fun _ h => h)
+              (fun t' ht => ⟨_, i + 1, ht, ha.next F0 ctx.calldata sb words hi hq hfb⟩) (fun _ h => h)
+              (prun_sound hR _ (incS_run ctx.calldata (bump G2 0x400 8) 0x420 32 (by decide) [])))))) s hs
+  exact hoare_seq (prun_sound hR _ e1) (hoare_seq (prun_sound hR _ e2)
+    (Tactics.hoare_weaken (fun u hu => ⟨F2, 0, hu, pub0⟩) (fun _ h => h) (fun _ h => h) loop))
+
+#assert_std_axioms public_spec
+
+end Loop
+
+end Dreggference.Evm.P3OrdinaryPublic
