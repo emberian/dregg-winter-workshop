@@ -29,7 +29,6 @@ theorem termBasis_eq (e hb hn : UInt64) (hh : hn.toNat < 2 ^ 32) :
     (termBasis (H := Model env) e hb hn : E) =
       KeyWeight.termBasis env.c (decTerm env.w e) (pv env.x hb hn hn) := by
   unfold termBasis KeyWeight.termBasis decTerm
-  rw [keptBeta_def, keptGf_def]
   dsimp only [rd_def]
   by_cases h : env.w (e + 5) = 0
   · simp only [h, beq_self_eq_true, ite_true]
@@ -197,7 +196,7 @@ theorem extConst_eq (g ib iN lb ln : UInt64) (gamma : Model env) (hl : ln.toNat 
   · simp only [h0, ite_true]
   · simp only [h0, ite_false]
     rw [mul_def, mul_def, add_def, add_def, mul_def, mul_def, eqIdx_def, ofNat_toNat_lt' hk,
-      keptRangeSum_def, rangeSum_eq _ _ _ _ (by omega) (by omega), ext_def, ext_def, ext_def]
+      rangeSum_eq _ _ _ _ (by omega) (by omega), ext_def, ext_def, ext_def]
     simp only [decLin, add_add_lit _ 2 2 4 rfl, add_add_lit _ 9 2 11 rfl, add_add_lit _ 16 2 18 rfl]
 
 end exts

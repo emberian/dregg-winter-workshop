@@ -1,4 +1,5 @@
 import PanZk.Zkvm.KeyWeightCKey
+import Dsig.Sheetpan.KeyWeightCHom
 
 /-! # The compiled weight and correction equal `KeyWeight`'s
 
@@ -345,10 +346,37 @@ theorem compiled_eq (coords alpha zeta squeeze : List E) (zw : UInt64) (w : UInt
     correction_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze zw rfl hA hZ hZw hS hl hs hd,
     weight_eq (env := envOf coords alpha zeta squeeze w c h0 h1) coords alpha zeta squeeze zw rfl hA hZ hZw hS hl hs hd⟩
 
+/-- **Replay is the key weight at every point.** `H` is any instance (in
+    `key_weight.rs`, the recording one: a value is a register of the recorded
+    steps), and `φ` maps it into the model at the point `coords`, `alpha`,
+    `zeta`, `squeeze` commuting with every operation and reading the same key
+    words (in `key_weight.rs`, the value replay gives each register at that
+    point). Then `φ` of the correction and of the weight `H` computed are
+    `Key.correction` and `Key.weight` of the decoded key at `Key.point`, and
+    `H`'s `draws` and `small` are the model's. So one recording serves every
+    point: `KeyWeightCHom.weight_hom` (the exports are straight-line in the
+    operations) and `compiled_eq`. The hypotheses: `hφ` is the one-step
+    statement about `key_weight.rs`'s recorder and replay; `KeySmall` follows
+    from `sp_small` (`small_sound`, with `small_hom`), the draws from
+    `sp_draws` (`draws_hom`), the ladder lengths from `Code::evaluate`. -/
+theorem replayed_eq {H : Type} [Ops H] (φ : H → E) (coords alpha zeta squeeze : List E) (zw : UInt64)
+    (w : UInt64 → UInt64) (c : KeyWeight.Consts E) (h0 : c.gf 0 = 0) (h1 : c.gf 1 = 1)
+    (hφ : Hom (H₂ := Model (envOf coords alpha zeta squeeze w c h0 h1)) φ)
+    (hA : alpha.length = 8) (hZ : zeta.length = zw.toNat) (hZw : zw.toNat < 2 ^ 8) (hS : squeeze.length = 16)
+    (hl : coords.length < 2 ^ 32) (hs : KeySmall w) (hd : (decKey w).draws = coords.length) :
+    (draws H).toNat = coords.length ∧
+    φ (correction (H := H) (UInt64.ofNat coords.length) zw) =
+      (decKey w).correction c ((decKey w).point coords alpha zeta squeeze) ∧
+    φ (weight (H := H) (UInt64.ofNat coords.length) zw) =
+      (decKey w).weight c ((decKey w).point coords alpha zeta squeeze) := by
+  obtain ⟨hd', hc, hw⟩ := compiled_eq coords alpha zeta squeeze zw w c h0 h1 hA hZ hZw hS hl hs hd
+  exact ⟨(draws_hom hφ).symm ▸ hd', (correction_hom hφ _ _).trans hc, (weight_hom hφ _ _).trans hw⟩
+
 end main
 
 #assert_std_axioms weight_eq
 #assert_std_axioms correction_eq
 #assert_std_axioms compiled_eq
+#assert_std_axioms replayed_eq
 
 end PanZk.Zkvm.KeyWeightCSound

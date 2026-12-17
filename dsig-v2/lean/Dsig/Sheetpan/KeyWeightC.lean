@@ -4,11 +4,19 @@
 `lean -c` turns them into C that needs no Lean runtime: every value is a
 `UInt64`, every loop a tail call, and field elements are handles that the
 operations of `Ops` combine. `dsig-sheetpan` compiles this module with
-`lean-c-link` and supplies the operations (`sp_mul`, ..., `sp_word`) over an
-arena of `BinExt` values whose address every call passes as `cx`; `Maps::at` calls `sp_weight` and `sp_correction`.
+`lean-c-link` and supplies the operations (`sp_mul`, ..., `sp_word`); every
+call passes the address of the evaluation as `cx`.
 `PanZk.Zkvm.KeyWeightCSound` relates it, loop by loop, to `KeyWeight` at the
 model instance whose operations are the field operations on a point and
 whose words are an encoded key.
+
+Nothing here inspects a field element: control flow reads only key words and
+`UInt64` arguments. So for a fixed key the exports are straight-line in the
+operations, and `Dsig.Sheetpan.KeyWeightCHom` states it: every map between
+two instances that commutes with the operations carries one instance's
+weight and correction to the other's. `key_weight.rs` runs the exports once
+per key with operations that record steps, and replays the steps at each
+point; replay at a point is such a map into the model at that point.
 
 The module imports nothing beyond the prelude (`lean-c-link` compiles it on
 its own). Two rules keep the C scalar: operations are a type class
@@ -70,10 +78,6 @@ set_option autoImplicit false
 @[extern "sp_eq", never_extract] opaque cEq : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "sp_mono", never_extract] opaque cMono : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 @[extern "sp_word", never_extract] opaque cWord : UInt64 → UInt64 → UInt64
-@[extern "sp_look", never_extract] opaque cLook :
-  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
-@[extern "sp_keep", never_extract] opaque cKeep :
-  UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64
 
 /-- The operations the evaluator is written over. -/
 class Ops (H : Type) where
@@ -87,12 +91,6 @@ class Ops (H : Type) where
   eq : UInt64 → UInt64 → UInt64 → H
   mono : UInt64 → UInt64 → UInt64 → H
   word : UInt64 → UInt64
-  /-- Whether a value was kept under the eight key words in this evaluation. -/
-  found : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Bool
-  /-- The value kept under the key. -/
-  cached : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H
-  /-- Keep a value under the key and return it. -/
-  keep : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → H → H
 
 /-- A handle of the evaluation whose state the caller passes as `cx` (a
     pointer in `dsig-sheetpan`): every operation receives it, so the compiled
@@ -100,8 +98,7 @@ class Ops (H : Type) where
 def Hd (_ : UInt64) : Type := UInt64
 
 instance instHd (cx : UInt64) : Ops (Hd cx) :=
-  ⟨cMul cx, cAdd cx, cGf cx, cExt cx, cXFrob cx, cYPow cx, cCoord cx, cEq cx, cMono cx, cWord cx,
-    fun a b c d e f g h => cLook cx a b c d e f g h != 0xFFFFFFFFFFFFFFFF, cLook cx, cKeep cx⟩
+  ⟨cMul cx, cAdd cx, cGf cx, cExt cx, cXFrob cx, cYPow cx, cCoord cx, cEq cx, cMono cx, cWord cx⟩
 
 theorem sub_succ_lt {i n : UInt64} (h : i < n) : (n - (i + 1)).toNat < (n - i).toNat := by
   have h' : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.1 h
@@ -148,14 +145,6 @@ local infixl:70 " ⊠ " => Ops.mul
 
 @[inline] def zero : H := Ops.gf 0
 @[inline] def one : H := Ops.gf 1
-
-/-- `v ()`, kept under the key `k0 .. k7` for the rest of the evaluation: a later use of the
-    same key reads the kept value. Every key below is the kernel's number in `k0` (lane
-    references `0 .. 9`, then `16 ..`) and the arguments the kernel reads, so equal keys
-    are equal computations. -/
-@[inline] def memo (k0 k1 k2 k3 k4 k5 k6 k7 : UInt64) (v : Unit → H) : H :=
-  if Ops.found (H := H) k0 k1 k2 k3 k4 k5 k6 k7 then Ops.cached k0 k1 k2 k3 k4 k5 k6 k7
-  else Ops.keep k0 k1 k2 k3 k4 k5 k6 k7 (v ())
 
 /-- `Σ_{i < n} f i`. -/
 @[inline] def sum (n : UInt64) (f : UInt64 → H) : H := loop n (fun acc i => acc ⊞ f i) 0 zero
@@ -295,10 +284,6 @@ decreasing_by exact sub_succ_lt h
     let i : UInt64 := if full then 3 else 2
     rgRun rb rn base (base + count) full 0 (ini i 0) (ini i 1) (ini i 2) (ini i 3)
 
-/-- `rangeSum`, kept per evaluation: rows share few ranges. -/
-@[inline] def keptRangeSum (rb rn base count : UInt64) : H :=
-  memo 19 rb rn base count 0 0 0 fun _ => rangeSum rb rn base count
-
 /-- `KeyWeight.child`. -/
 @[specialize] def child (rb rn hb hn baseR baseRho count : UInt64) : H :=
   if count == 0 then zero
@@ -338,8 +323,8 @@ decreasing_by exact sub_succ_lt h
 @[inline] def offset (l sign mag : UInt64) : UInt64 :=
   if sign == 0 then l + mag else sub0 l mag
 
-/-- `KeyWeight.laneWeight` of the lane reference at word `o`, computed. -/
-@[specialize] def laneWeightRaw (o rb rn hb hn start count : UInt64) : H :=
+/-- `KeyWeight.laneWeight` of the lane reference at word `o`. -/
+@[specialize] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
   let tag := rd H o
   let sign := rd H (o + 1)
   let mag := rd H (o + 2)
@@ -348,14 +333,6 @@ decreasing_by exact sub_succ_lt h
   else if tag == 2 then child rb rn hb hn start (offset (2 * start) sign mag) count
   else if tag == 3 then stride4 rb rn hb hn start (offset (4 * start) sign mag) count
   else rangeSum rb rn start count ⊠ eqIdx hb hn mag
-
-/-- `laneWeightRaw`, kept under its lane reference (the tag, whether the sign
-    is set, the magnitude: everything `laneWeightRaw` reads of it), vectors and
-    range: terms that read the same lane over the same range share one
-    computation. -/
-@[inline] def laneWeight (o rb rn hb hn start count : UInt64) : H :=
-  memo (2 * min (rd H o) 4 + (if rd H (o + 1) == 0 then 0 else 1)) (rd H (o + 2)) rb rn hb hn start count
-    fun _ => laneWeightRaw o rb rn hb hn start count
 
 /-! ## Constants and layout -/
 
@@ -419,10 +396,6 @@ decreasing_by exact sub_succ_lt h
   sumIf 64 (fun dst => srcBit op dst < 64) fun dst =>
     eqIdx jb jn dst ⊠ eqIdx hb hn (srcBit op dst)
 
-/-- `shiftBilinear`, kept per evaluation: a region's terms share few shift operations. -/
-@[inline] def keptShift (op jb jn hb hn : UInt64) : H :=
-  memo 18 op jb jn hb hn 0 0 fun _ => shiftBilinear op jb jn hb hn
-
 /-- `KeyWeight.constBits`. -/
 @[specialize] def constBits (w jb jn : UInt64) : H :=
   sumIf 64 (fun j => bit w j) fun j => eqIdx jb jn j
@@ -435,7 +408,7 @@ decreasing_by exact sub_succ_lt h
   sum (rd H o) fun t =>
     let e := off + 5 * t
     laneWeight (e + 2) lb ln hlb hln start count ⊠ eqIdx hwb hwn (rd H e) ⊠
-      keptShift (rd H (e + 1)) jb jn hjb hjn
+      shiftBilinear (rd H (e + 1)) jb jn hjb hjn
 
 /-- `KeyWeight.wordWeight` of the region at word `g`, at `rho = (hb, hn)`. -/
 @[specialize] def wordWeight (g jb jn ib iN lb ln hb hn : UInt64) (gamma : H) : H :=
@@ -471,7 +444,7 @@ decreasing_by exact sub_succ_lt h
       let hlb := hb + 6 + wv
       let hln := min lv (sub0 hn (6 + wv))
       let n := max ln hln
-      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ keptShift (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
+      gamma ⊠ eqIdx ib iN i ⊠ segSel seg hb hn ⊠ shiftBilinear (rd H (r + 17)) jb jn hb (min 6 hn) ⊠
         eqIdx hwb hwn (rd H (r + 13)) ⊠
         shifted lb ln n hlb hln n st (rd H (r + 16)) ct
 
@@ -480,24 +453,16 @@ decreasing_by exact sub_succ_lt h
   let rows := rd H (g + 5)
   sumIf (rd H (g + 4)) (fun i => rd H (rows + 18 * i + 1) != 0) fun i =>
     let r := rows + 18 * i
-    eqIdx ib iN i ⊠ keptRangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
+    eqIdx ib iN i ⊠ rangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
       (constBits (rd H (r + 4)) jb jn ⊞
         gamma ⊠ (constBits (rd H (r + 7)) jb jn ⊞ gamma ⊠ constBits (rd H (r + 10)) jb jn))
 
 /-! ## Extension regions -/
 
-/-- `tildeBeta`, kept per evaluation: a region's terms share few Frobenius indices. -/
-@[inline] def keptBeta (frob hb hn : UInt64) : H :=
-  memo 16 frob hb hn 0 0 0 0 fun _ => tildeBeta frob hb hn
-
-/-- `tildeGf`, kept per evaluation. -/
-@[inline] def keptGf (frob hb hn : UInt64) : H :=
-  memo 17 frob hb hn 0 0 0 0 fun _ => tildeGf frob hb hn
-
 /-- `KeyWeight.termBasis` of the term at word `e`, at `rhoBit = (hb, hn)`. -/
 @[specialize] def termBasis (e hb hn : UInt64) : H :=
-  if rd H (e + 5) == 0 then keptBeta (rd H (e + 1)) hb hn
-  else eqIdx (hb + 6) (min 3 (sub0 hn 6)) (rd H (e + 6)) ⊠ keptGf (rd H (e + 1)) hb hn
+  if rd H (e + 5) == 0 then tildeBeta (rd H (e + 1)) hb hn
+  else eqIdx (hb + 6) (min 3 (sub0 hn 6)) (rd H (e + 6)) ⊠ tildeGf (rd H (e + 1)) hb hn
 
 /-- `KeyWeight.extSide` of the side at word `o`. -/
 @[specialize] def extSide (o start count lb ln hbb hbn hsb hsn hlb hln : UInt64) : H :=
@@ -549,7 +514,7 @@ decreasing_by exact sub_succ_lt h
   let rowsAt := rd H (g + 9)
   sumIf (rd H (g + 8)) (fun i => rd H (rowsAt + 23 * i + 1) != 0) fun i =>
     let r := rowsAt + 23 * i
-    eqIdx ib iN i ⊠ keptRangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
+    eqIdx ib iN i ⊠ rangeSum lb ln (rd H r) (rd H (r + 1)) ⊠
       (Ops.ext (r + 4) ⊞ gamma ⊠ (Ops.ext (r + 11) ⊞ gamma ⊠ Ops.ext (r + 18)))
 
 /-! ## Links -/
@@ -562,8 +527,7 @@ decreasing_by exact sub_succ_lt h
     let hin := sub0 hn stride
     let n := max ln hin
     eqIdx hb (min stride hn) (base % pow2 stride) ⊠
-      memo 20 lb ln hb hn stride (base / pow2 stride) count fun _ =>
-        shifted lb ln n hib hin n 0 (base / pow2 stride) count
+      shifted lb ln n hib hin n 0 (base / pow2 stride) count
 
 /-- `KeyWeight.linkWeight`. -/
 @[specialize] def linkWeight (rb rn lb ln pb pn : UInt64) (betaT : H) (hb hn : UInt64) : H :=
