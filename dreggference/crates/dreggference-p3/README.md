@@ -287,6 +287,16 @@ transactions. The linked withdrawal saved 2,625,813 gas (23.65%). Deployment,
 initial funding and the extra 7-wei deposit advancing the root are separate.
 After a 739-wei payout the reserve and liability were both 271 wei.
 
+**The (6, 4) ExitP opening, December 17.** ExitP now commits 2^15-word shares
+and WHIR folds 6 then 4 (see the opening table). One single-thread Node Wasm
+run of the same harness (`p3-exit-private-fund.mjs`, the fourth run in
+[osaka.json](osaka.json)) paid the S03 withdrawal in 11,126,788 gas, ExitP on
+the matching statement in 9,667,821 and as a fresh wallet action in 9,669,273:
+the linked withdrawal saves 1,458,967 gas (13.11%). In Node the ExitP proof
+took 31.4 s and the fresh action 28.6 s at 300.1 MiB, against 33.3 s for the
+S03 proof. The Chrome rows above predate the change; their ExitP figures are
+for the earlier opening.
+
 These are individual trials. Timings exclude wallet startup, history scans
 and submission. The two matched withdrawals time proof calls. The two wallet
 actions include input validation, proof and encoding. Memory is the linear

@@ -225,7 +225,7 @@ async function run() {
   events(last,ordinary.req);
   assert.equal(gas(last),receipts.private.gas);
   await state("private");
-  return {chain:"Local Osaka Anvil 31337",profile:"ExitP 528 433 rate 8 / S03 rate 8",
+  return {chain:"Local Osaka Anvil 31337",profile:"ExitP 528 64 rate 8 / S03 rate 8",
     scope:"Same received note and withdrawal statement. Separate payer. Alternate branches.",
     original:{originalSetup,originalSend,originalExit},setup,funding,historicalRoot:true,
     matchingStatementBytes:352,paymentWei:739,remainingWei:271,
