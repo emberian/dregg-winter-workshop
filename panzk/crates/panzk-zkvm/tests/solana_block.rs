@@ -145,13 +145,19 @@ fn load() -> String {
     std::fs::read_to_string("/proc/loadavg").map(|l| l.split_whitespace().take(3).collect::<Vec<_>>().join(" ")).unwrap_or_else(|_| "n/a".into())
 }
 
+/// This crate's directory: `$CARGO_MANIFEST_DIR` when set at run time (cargo sets it; a built test
+/// binary run on another box sets it to that box's tree), else where the binary was built.
+fn manifest() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string())
+}
+
 fn repo(path: &str) -> Vec<u8> {
-    let p = format!("{}/../../../{path}", env!("CARGO_MANIFEST_DIR"));
+    let p = format!("{}/../../../{path}", manifest());
     std::fs::read(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
 }
 
 fn sidecar_circuit(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/{name}", env!("CARGO_MANIFEST_DIR")))
+    std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/{name}", manifest()))
         .unwrap_or_else(|_| panic!("dsig-sidecar/circuits/{name}: run scripts/emit-all panzk/alpenglow-cert"))
 }
 
@@ -319,7 +325,7 @@ fn signatures(slot: u64, rows: &mut Vec<Row>) -> (usize, usize) {
     let (txs, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
     let items: Vec<([u8; 32], [u8; 64], [u8; 32])> =
         sigs.iter().map(|(key, sig, msg)| (*key, *sig, ed25519::challenge(key, sig, msg))).collect();
-    let own = std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"))).ok();
+    let own = std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", manifest())).ok();
     let (status, copies, what) = match &own {
         Some(w) => (Status::Proved, ed25519::parse_witnesses(w).unwrap(), format!("the signatures of the slot's {txs} transactions")),
         None => {
@@ -677,7 +683,7 @@ fn consecutive_slots_in_parallel_keep_a_finite_lag() {
     let cert = BlsCertificate::new::<FpBls381>(n, profile).unwrap();
 
     let (_, sigs) = wire_signatures(&repo(&format!("consensus/solcap/mainnet/block-{slot}.wire")));
-    let sig_copies = match std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", env!("CARGO_MANIFEST_DIR"))) {
+    let sig_copies = match std::fs::read(format!("{}/../../../dsig-v2/crates/dsig-sidecar/circuits/ed25519_{slot}.wit", manifest())) {
         Ok(w) => ed25519::parse_witnesses(&w).unwrap(),
         Err(_) => {
             let real = ed25519::parse_witnesses(&sidecar_circuit("ed25519_vectors.wit")).unwrap();
