@@ -16,11 +16,6 @@ private def labels (ty : String) (name : α → String) (ops : List α) : String
   let variants := ops.map fun op => s!"    {(name op).capitalize} => {reprStr (name op)},"
   "activity_ops! { " ++ ty ++ ";\n" ++ String.intercalate "\n" variants ++ "\n}\n"
 
-private def outline (name : α → String) : Program α → String
-  | .done => "+"
-  | .refuse => "-"
-  | .step o y n => name o ++ "(" ++ outline name y ++ "," ++ outline name n ++ ")"
-
 private def direct [DecidableEq α] (key ty : String) (name : α → String)
     (p : Program α) : String :=
   let c := compile p
@@ -39,8 +34,7 @@ private def direct [DecidableEq α] (key ty : String) (name : α → String)
     | _ => ""
   let scope := if key = "observer" then "#[cfg(test)]\nfn" else "pub fn"
   s!"{scope} {key}<E>(mut ask: {signature}\n" ++ String.join defs ++
-    "    " ++ body c.entry "&mut ask" ++ "\n}\n\n" ++
-    s!"#[cfg(test)]\nconst {key.toUpper}_SPEC: &str = {reprStr (outline name p)};\n"
+    "    " ++ body c.entry "&mut ask" ++ "\n}\n"
 
 private def viewMap (ops : List Lease.Op) : String :=
   let cases := ops.map fun op =>

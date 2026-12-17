@@ -44,7 +44,7 @@ much. Budget for contingency and disclosure before accepting votes.
 
 ## Try the experiments first
 
-On persvati, with Python 3.10+ and the workshop checkout, give the
+On persvati, with Cargo, Lean 4.37.0-rc2, Python 3.10+ and the workshop checkout, give the
 [questions](predict.md) to participants separately before showing results.
 
 ```sh
@@ -52,11 +52,12 @@ swarm-build taskset -c 4,5 python3 -B docs/notes/node-design/predict.py
 swarm-build taskset -c 4,5 docs/notes/node-design/check
 ```
 
-All six ran on persvati. Python fixtures and local stores only.
+All six ran on persvati with local fixtures. To run only the native
+absence rehearsal use `docs/notes/node-design/check --absence`.
 
 | Probe | What changed the answer |
 | --- | --- |
-| [Absence](absence.py) | Walk the [generated ETH tables](../../../dreggference/web/ops/lease_program.py) offline. Before selection the worker needs a signer. After export the relay can follow an existing selection. Lose the independent hash and it stalls even with a receipt. An unanswered RPC never counts as an absent transaction. |
+| [Absence](../../../dreggference/crates/dreggference-lease/tests/absence.rs) | Rehearse the [native ETH functions](../../../dreggference/crates/dreggference-lease/src/program/generated.rs) offline. Before selection the worker needs a signer. After export the relay can follow an existing selection. Lose the independent hash and it stalls even with a receipt. An unanswered RPC never counts as an absent transaction. |
 | [Decision](decision.py) | Race release, withdrawal and replacement, then east against west in the [publication store](../../../panzk/research/public_agent/publication.py). Eight serial schedules and two concurrent races produced one winner per scope. Repeat the draft bytes at a new revision. Old decisions fail and the original winner remains readable. Independent stores accepted both routes. |
 | [Archive](memory.py) | A common 128-byte patch plus a 105-byte checkpoint renewed seven openings in either fill order. Omission and corruption produced the predicted reader failures. Earlier caching shifts 64 bytes off the return path. |
 | [Invoices](collective.py) | Exhaustive two through six issue model. Labelling each real block defeats all invoice cover. |

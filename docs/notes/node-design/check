@@ -1,9 +1,13 @@
 #!/bin/sh
-# Python 3.10+, standard library only. Run from a workshop checkout.
+# Run the native absence probe alone with --absence.
 set -eu
 cd "$(dirname "$0")"
+echo "== absence =="
+cargo test --manifest-path ../../../dreggference/crates/dreggference-lease/Cargo.toml \
+    -j2 --test absence -- --nocapture
+if [ "${1:-}" = --absence ]; then exit 0; fi
 unset PYTHONOPTIMIZE
-for probe in absence decision collective futures memory; do
+for probe in decision collective futures memory; do
     echo "== $probe =="
     python3 -B "$probe.py"
 done

@@ -3,6 +3,7 @@
 // branches and interrupts, independently of Lean's sharing choices.
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::{fs, path::Path, process::Command};
 
 type Ask<'a> = dyn FnMut(&'static str) -> Result<bool, &'static str> + 'a;
 type Runner = fn(&mut Ask<'_>) -> Result<bool, &'static str>;
@@ -58,7 +59,7 @@ impl Audit {
         history: &mut Vec<(&'static str, bool)>,
         run: Runner,
         ops: &mut BTreeSet<&'static str>,
-    ) -> (String, String) {
+    ) -> String {
         let mut remaining = history.iter();
         let mut cut = None;
         let outcome = run(&mut |op| {
@@ -84,7 +85,7 @@ impl Audit {
                 }
                 let end = if verdict { "done" } else { "refuse" };
                 writeln!(self.paths, " {end}").unwrap();
-                ((if verdict { "+" } else { "-" }).into(), format!(".{end}"))
+                format!(".{end}")
             }
             Err(op) => {
                 assert_eq!(cut, Some(op));
@@ -96,20 +97,16 @@ impl Audit {
                     history.pop();
                     result
                 };
-                let (a, yes) = child(true);
-                let (b, no) = child(false);
-                (
-                    format!("{op}({a},{b})"),
-                    format!(".step .{op} ({yes}) ({no})"),
-                )
+                let yes = child(true);
+                let no = child(false);
+                format!(".step .{op} ({yes}) ({no})")
             }
         }
     }
 
-    fn compare(&mut self, role: &str, spec: &str, ns: &str, source: &str, run: Runner) {
+    fn compare(&mut self, role: &str, ns: &str, source: &str, run: Runner) {
         let mut ops = BTreeSet::new();
-        let (shape, tree) = self.explore(role, &mut vec![], run, &mut ops);
-        assert_eq!(shape, spec, "{role} differs from Lean source");
+        let tree = self.explore(role, &mut vec![], run, &mut ops);
         writeln!(
             self.lean,
             "example : ({tree} : Program {ns}.Op) = {source} := by decide +kernel"
@@ -164,40 +161,139 @@ impl Audit {
     }
 }
 
+// Cargo runs this check directly. activities/build.sh has already compiled
+// the same Lean modules, so its standalone rustc --test invocation reuses
+// those oleans. Neither choice trusts test expectations in generated.rs.
+fn kernel(audit: Audit) {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let source = project.join("activities");
+    let prepared = option_env!("DWW_ACTIVITY_CHECK_DIR");
+    let out = match (prepared, option_env!("OUT_DIR")) {
+        (Some(dir), _) => Path::new(dir).to_owned(),
+        (None, Some(dir)) => Path::new(dir).join("lease-control"),
+        (None, None) => panic!("use cargo test or scripts/check-activities"),
+    };
+    fs::create_dir_all(&out).unwrap();
+    let lean = |cwd: &Path| {
+        let mut cmd = Command::new("lean");
+        cmd.current_dir(cwd)
+            .env("LEAN_PATH", &out)
+            .args(["+leanprover/lean4:v4.37.0-rc2", "-j2"]);
+        cmd
+    };
+    if prepared.is_none() {
+        let inputs = project.join("docs/notes");
+        for (dir, modules) in [
+            (&inputs, &["ExitLiquidity", "RecoveryRights"][..]),
+            (
+                &source,
+                &[
+                    "Core",
+                    "Native",
+                    "Lease",
+                    "Resources",
+                    "Projection",
+                    "Delivery",
+                    "Main",
+                ][..],
+            ),
+        ] {
+            for module in modules {
+                let status = lean(dir)
+                    .arg("-o")
+                    .arg(out.join(format!("{module}.olean")))
+                    .arg(format!("{module}.lean"))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "failed to check {module}.lean");
+            }
+        }
+    }
+    fs::write(out.join("Artifact.lean"), audit.lean).unwrap();
+    assert!(lean(&out).arg("Artifact.lean").status().unwrap().success());
+    let expected = match prepared {
+        Some(_) => fs::read(out.join("paths")).unwrap(),
+        None => {
+            let paths = lean(&source)
+                .args(["--run", "Main.lean", "paths"])
+                .output()
+                .unwrap();
+            assert!(paths.status.success());
+            paths.stdout
+        }
+    };
+    assert_eq!(audit.paths.as_bytes(), expected);
+}
+
 #[test]
 fn native_calls_match_lean() {
     let mut audit = Audit::default();
     audit.lean.push_str("import Main\nopen Activity\nset_option maxRecDepth 8192\nset_option maxHeartbeats 8000000\n");
-    audit.compare("worker", WORKER_SPEC, "Lease", "Lease.worker", run_worker);
-    audit.compare("relay", RELAY_SPEC, "Lease", "Lease.relay", |f| {
+    audit.compare("worker", "Lease", "Lease.worker", run_worker);
+    audit.compare("relay", "Lease", "Lease.relay", |f| {
         relay(|op| {
             assert_eq!(op.name(), WorkerOp::from(op).name());
             f(label(op, op.name()))
         })
     });
-    audit.compare(
-        "deliver",
-        DELIVER_SPEC,
-        "Delivery",
-        "Delivery.deliver",
-        |f| deliver(|op| f(label(op, op.name()))),
-    );
-    audit.compare(
-        "observer",
-        OBSERVER_SPEC,
-        "Lease",
-        "Projection.observer",
-        |f| observer(|op| f(label(op, op.name()))),
-    );
+    audit.compare("deliver", "Delivery", "Delivery.deliver", |f| {
+        deliver(|op| f(label(op, op.name())))
+    });
+    audit.compare("observer", "Lease", "Projection.observer", |f| {
+        observer(|op| f(label(op, op.name())))
+    });
     audit.capacity();
     eprintln!(
         "Rust visited {} terminal traces and {} interrupted dispatches.",
         audit.paths.lines().count(),
         audit.cuts
     );
-    if let Some(dir) = option_env!("DWW_ACTIVITY_CHECK_DIR") {
-        let root = std::path::Path::new(dir);
-        std::fs::write(root.join("Artifact.lean"), audit.lean).unwrap();
-        std::fs::write(root.join("rust.paths"), audit.paths).unwrap();
+    kernel(audit);
+}
+
+#[test]
+fn committed_effect_survives_interruptions_at_publication_and_hidden_probe() {
+    // The callback carries the host's log across three fresh invocations.
+    // Make the hidden probe itself leave an observable read in that log.
+    let mut events = Vec::new();
+    let mut selected = false;
+    let mut sent = false;
+    for cut in [Some("persistClaim"), Some("hasWire"), None] {
+        let start = events.len();
+        let verdict = run_worker(&mut |op| {
+            events.push(op);
+            let reply = match op {
+                "finished" | "early" | "expiredUnpaid" | "known" => false,
+                "claim" => selected,
+                "persistClaim" => {
+                    assert!(!selected);
+                    selected = true;
+                    true
+                }
+                "receipt" => sent,
+                "broadcast" => {
+                    assert!(selected && !sent);
+                    sent = true;
+                    true
+                }
+                _ => true,
+            };
+            if Some(op) == cut {
+                Err(op)
+            } else {
+                Ok(reply)
+            }
+        });
+        assert_eq!(events[start], "finished");
+        assert!(selected);
+        assert_eq!(verdict, cut.map_or(Ok(true), Err));
+        if let Some(expected) = cut {
+            assert_eq!(events.last(), Some(&expected));
+            assert!(!sent);
+        }
     }
+    assert_eq!(events.iter().filter(|&&op| op == "sign").count(), 1);
+    assert_eq!(events.iter().filter(|&&op| op == "readClaim").count(), 2);
+    assert_eq!(events.iter().filter(|&&op| op == "hasWire").count(), 2);
+    assert!(sent && events.ends_with(&["succeeded", "paidSafe", "settled"]));
 }

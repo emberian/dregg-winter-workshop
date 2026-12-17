@@ -33,8 +33,6 @@ cp "$src/program.rs" "$out/"
   cd "$out"
   rustc --edition=2021 --test -Dwarnings program.rs -o check-rust
   ./check-rust --nocapture
-  cmp paths rust.paths
-  lean "$v" -j2 Artifact.lean
 )
 if [[ ${1:-} == --write ]]; then
   mkdir -p "$src/program"
