@@ -86,7 +86,7 @@ theorem mid_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
       (fun s => ∃ F, Line w F [] s ∧ Pub p n0 inp T F) R
       (.seq (P3NativeOrdinary.bitWeights n0 (4 * p.cut)) (.seq (P3NativeOrdinary.buildPart p.bits0 0)
         (.seq (P3NativeOrdinary.buildPart p.bits1 1) (P3NativeOrdinary.publicWords sb (sb + 8 * words))))) := by
-  obtain ⟨⟨hpre, hroom, hcut, hsz⟩, ⟨h0, hb1, hb0, hb1'⟩, _⟩ := wf.all
+  obtain ⟨⟨hpre, hroom, hcut, hsz⟩, ⟨h0, hb1, hb0, hb1', _⟩, _⟩ := wf.all
   refine hoare_seq (prefix_spec p n0 (2 + sb / 24) inp T hR hE hfn hrank wf htape) ?_
   refine hoare_ex fun F1 => ?_
   intro s ⟨hs, pre⟩
@@ -345,9 +345,9 @@ theorem rest3_eq (addr : Nat) : rest 3 (P3NativeOrdinary.progLayout addr (P3Ordi
 registers, for the inputs `inp`: zero and one, the field elements whose limbs the call data holds
 (`hl`), and at each projection register the sum over the bits of statement word `i` (call-data
 bytes `sb + 8 i`, `hcd`) of `den` at the bit-weight registers (`hproj`). Partial correctness: any
-exceptional halt is allowed. `wf` is `program_reads` and the build's `fitsOf`. -/
+exceptional halt is allowed. `wf` is `program_reads` and the build's `fitsOf`, which also places
+the constant and matrix registers among the program's. -/
 theorem after_fetch (addr : Nat) (wf : WF p n0 (2 + sb / 24)) (hn : n0 = 2 + sb / 24 + words)
-    (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
     (htape : Holds T 0x30000 (bs (P3OrdinaryTape.encode p))) (hsb : sb % 24 = 0)
     (h0 : inp 0 = zero) (h1 : inp 1 = one)
     (hl : ∀ i, i < sb / 24 → Limbs ctx.calldata (24 * i) (inp (2 + i)))
@@ -364,6 +364,7 @@ theorem after_fetch (addr : Nat) (wf : WF p n0 (2 + sb / 24)) (hn : n0 = 2 + sb 
   have hE := returns_error (P3WideTimes.word (rep (den n0 p.ops inp p.constant)) ++
     P3WideTimes.word (rep (den n0 p.ops inp p.matrix)))
   have hpre := wf.bounds.1
+  obtain ⟨_, _, _, _, hc, hm⟩ := wf.all.2.1
   rw [rest3_eq]
   refine hoare_seq (decode_spec inp T sb hR hE h0 h1 hl hsb (by omega)) (hoare_of_eval (eval_seq4 _ _ _ _ _) ?_)
   exact hoare_seq (mid_spec p n0 inp T sb words xs hR hE P3WideTimes.fns_zero (by decide) wf hn htape hcd hproj hfb)

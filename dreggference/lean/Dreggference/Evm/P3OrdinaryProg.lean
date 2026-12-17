@@ -231,13 +231,14 @@ structure WF (q : Nat) : Prop where
 
 theorem WF.all {p : Program} {n0 q : Nat} (h : WF p n0 q) :
     (n0 + p.cut ≤ 379 ∧ n0 + p.ops.size ≤ 5883 ∧ p.cut ≤ p.ops.size ∧ p.ops.size ≤ 16383) ∧
-    (n0 ≤ p.bits0 ∧ n0 ≤ p.bits1 ∧ p.bits0 + 32 ≤ n0 + p.cut ∧ p.bits1 + 32 ≤ n0 + p.cut) ∧
+    (n0 ≤ p.bits0 ∧ n0 ≤ p.bits1 ∧ p.bits0 + 32 ≤ n0 + p.cut ∧ p.bits1 + 32 ≤ n0 + p.cut ∧
+      p.constant < n0 + p.ops.size ∧ p.matrix < n0 + p.ops.size) ∧
     ∀ k, k < p.cut → ∀ o, p.ops[k]? = some o →
       (o.2.1 < q ∨ n0 ≤ o.2.1) ∧ (o.2.2 < q ∨ n0 ≤ o.2.2) := by
   have := h.fits
   simp only [fitsOf, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true, List.mem_range] at this
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h5'⟩, h6⟩, h7⟩, h8⟩ := this
-  refine ⟨⟨h1, h2, h3, h4⟩, ⟨h5, h5', h6, h7⟩, fun k hk o hop => ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h5'⟩, h6⟩, h7⟩, hc⟩, hm⟩, h8⟩ := this
+  refine ⟨⟨h1, h2, h3, h4⟩, ⟨h5, h5', h6, h7, hc, hm⟩, fun k hk o hop => ?_⟩
   have := h8 k hk
   rw [hop] at this
   simpa [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] using this
