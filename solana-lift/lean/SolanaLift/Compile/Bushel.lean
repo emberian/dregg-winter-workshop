@@ -270,13 +270,16 @@ def trChks (L : Layout) : List Chk → LcnfCode → LcnfCode
   | [], k => k
   | c :: cs, k => trChk L c (trChks L cs k)
 
+/-- The checks, then `k`. A group that a zero word skips is a join point whose body is the rest:
+    its comparisons are the `then` branch, which the compiler lays out last so that they fall
+    into the join point's body, and the `else` branch is the one jump over them. -/
 def trPre (L : Layout) : List Pre → LcnfCode → LcnfCode
   | [], k => k
   | .chk c :: ps, k => trChk L c (trPre L ps k)
   | .unlessZero off cs :: ps, k =>
     .jpDecl preJp [tokP] (trPre L ps k)
       (.letMemLoad (tmpP 0) tokP .b8 (.var vBase) (L.rel off) tok
-        (.ifCond .eq (tmp 0) (.litU64 0) (.jmp preJp [tok]) (trChks L cs (.jmp preJp [tok]))))
+        (.ifCond .ne (tmp 0) (.litU64 0) (trChks L cs (.jmp preJp [tok])) (.jmp preJp [tok])))
 
 /-! ## The function -/
 
