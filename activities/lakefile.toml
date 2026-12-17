@@ -1,0 +1,20 @@
+name = "activities"
+version = "0.1.0"
+defaultTargets = ["ActivityAudit"]
+
+[[require]]
+name = "dsig"
+path = "../dsig-v2/lean"
+
+[[lean_lib]]
+name = "RecoveryInputs"
+srcDir = "../docs/notes"
+roots = ["ExitLiquidity", "RecoveryRights"]
+
+[[lean_lib]]
+name = "ActivityAudit"
+roots = ["Core", "Native", "Lease", "Delivery", "Handoff", "Safety", "Projection", "Recovery", "Resources", "Conditional", "Main", "Audit", "ConditionalAudit"]
+
+[[lean_exe]]
+name = "lease-decision"
+root = "Conditional"

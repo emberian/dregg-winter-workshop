@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Use a local private toolchain, Anvil and disposable fixture keys only.
+# Check the closed Lean programs against their native Rust implementation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export RAYON_NUM_THREADS=2 DSIG_THREADS=2
-for tool in lean leanc python3 anvil forge cast; do command -v "$tool" >/dev/null; done
-activities/build.sh --check
-export ACTIVITY_COMPILER=$PWD/activities/build/activity
-cd dreggference/web/ops
-python3 -m unittest -v test_bonsai_eth test_bonsai_worker test_lease_activity test_lease_relay
+for tool in lean leanc rustc; do command -v "$tool" >/dev/null; done
+exec activities/build.sh --check

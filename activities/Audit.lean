@@ -1,3 +1,4 @@
+import Dsig.Tactics.StdAxioms
 import Main
 import Safety
 import Recovery
@@ -5,54 +6,57 @@ import Handoff
 
 -- Deliberately name the endpoints. Adding a theorem over an unrelated model
 -- does not change this audit unless it is a dependency of an endpoint here.
-#print axioms Activity.compile_wellFormed
-#print axioms Activity.compile_correct
-#print axioms Activity.compile_prefix
-#print axioms Activity.compile_attempts_iff
-#print axioms Activity.Projection.project_iff
-#print axioms Activity.Projection.project_conflict
-#print axioms Activity.Projection.project_exec
-#print axioms Activity.Projection.project_prefix
-#print axioms Activity.Projection.worker_projection
-#print axioms Activity.Projection.reconcile_projection
-#print axioms Activity.Projection.known_needed
-#print axioms Lease.Handoff.compiled_handoff
-#print axioms Lease.Handoff.admitted
-#print axioms Lease.Handoff.selected
-#print axioms Lease.Handoff.respond_replies
-#print axioms Lease.Handoff.positive_probe
-#print axioms Lease.Handoff.wire_hosts
-#print axioms Lease.Handoff.publication_loads
-#print axioms Lease.Handoff.read_loads
-#print axioms Lease.Handoff.compiled_from_entry
-#print axioms Lease.Handoff.legacy_refuses
-#print axioms Lease.Handoff.read_required
-#print axioms Lease.Handoff.cold_jump
-#print axioms Delivery.delivery_cuts
-#print axioms Delivery.history_safe
-#print axioms Delivery.acknowledge_sound
-#print axioms Delivery.no_second_ack
-#print axioms Delivery.reversed_breaks
-#print axioms Lease.Safety.audit_compiled_iff
-#print axioms Lease.Safety.relay_no_worker_ops
-#print axioms Lease.Safety.interrupted_safe
-#print axioms Lease.Safety.signature_after_checks
-#print axioms Lease.Safety.broadcast_authority
-#print axioms Lease.Safety.settlement_order
-#print axioms Lease.Safety.expiry_requires_safe_absence
-#print axioms Lease.Safety.unsafe_mutations
-#print axioms Lease.Recovery.attempt_history
-#print axioms Lease.Recovery.history_safe
-#print axioms Lease.Recovery.one_publication
-#print axioms Lease.Recovery.fresh_send
-#print axioms Lease.Recovery.publish_pins
-#print axioms Lease.Recovery.selected_restart
-#print axioms Lease.Recovery.legacy_restart
-#print axioms Lease.Recovery.lost_acks
-#print axioms Resources.lower_compile
-#print axioms Resources.compiled_iff
-#print axioms Resources.interrupted_bound
-#print axioms Resources.no_fresh_on_retry
-#print axioms Resources.capacity_exact
-#print axioms Resources.capacity_edge
-#print axioms Resources.admitted_prefix
+#assert_std_axioms Activity.compile_wellFormed
+#assert_std_axioms Activity.compile_correct
+#assert_std_axioms Activity.compile_prefix
+#assert_std_axioms Activity.compile_attempts_iff
+#assert_std_axioms Activity.Native.link_correct
+#assert_std_axioms Activity.Native.native_correct
+#assert_std_axioms Activity.Native.native_execution
+#assert_std_axioms Activity.Projection.project_iff
+#assert_std_axioms Activity.Projection.project_conflict
+#assert_std_axioms Activity.Projection.project_exec
+#assert_std_axioms Activity.Projection.project_prefix
+#assert_std_axioms Activity.Projection.worker_projection
+#assert_std_axioms Activity.Projection.reconcile_projection
+#assert_std_axioms Activity.Projection.known_needed
+#assert_std_axioms Lease.Handoff.compiled_handoff
+#assert_std_axioms Lease.Handoff.admitted
+#assert_std_axioms Lease.Handoff.selected
+#assert_std_axioms Lease.Handoff.respond_replies
+#assert_std_axioms Lease.Handoff.positive_probe
+#assert_std_axioms Lease.Handoff.wire_hosts
+#assert_std_axioms Lease.Handoff.publication_loads
+#assert_std_axioms Lease.Handoff.read_loads
+#assert_std_axioms Lease.Handoff.compiled_from_entry
+#assert_std_axioms Lease.Handoff.legacy_refuses
+#assert_std_axioms Lease.Handoff.read_required
+#assert_std_axioms Lease.Handoff.cold_jump
+#assert_std_axioms Delivery.delivery_cuts
+#assert_std_axioms Delivery.history_safe
+#assert_std_axioms Delivery.acknowledge_sound
+#assert_std_axioms Delivery.no_second_ack
+#assert_std_axioms Delivery.reversed_breaks
+#assert_std_axioms Lease.Safety.audit_compiled_iff
+#assert_std_axioms Lease.Safety.relay_no_worker_ops
+#assert_std_axioms Lease.Safety.interrupted_safe
+#assert_std_axioms Lease.Safety.signature_after_checks
+#assert_std_axioms Lease.Safety.broadcast_authority
+#assert_std_axioms Lease.Safety.settlement_order
+#assert_std_axioms Lease.Safety.expiry_requires_safe_absence
+#assert_std_axioms Lease.Safety.unsafe_mutations
+#assert_std_axioms Lease.Recovery.attempt_history
+#assert_std_axioms Lease.Recovery.history_safe
+#assert_std_axioms Lease.Recovery.one_publication
+#assert_std_axioms Lease.Recovery.fresh_send
+#assert_std_axioms Lease.Recovery.publish_pins
+#assert_std_axioms Lease.Recovery.selected_restart
+#assert_std_axioms Lease.Recovery.legacy_restart
+#assert_std_axioms Lease.Recovery.lost_acks
+#assert_std_axioms Resources.lower_compile
+#assert_std_axioms Resources.compiled_iff
+#assert_std_axioms Resources.interrupted_bound
+#assert_std_axioms Resources.no_fresh_on_retry
+#assert_std_axioms Resources.capacity_exact
+#assert_std_axioms Resources.capacity_edge
+#assert_std_axioms Resources.admitted_prefix
