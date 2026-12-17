@@ -96,12 +96,13 @@ def fieldTerms (j : Nat) : Nat → List (List Nat) → List (Nat × SlabShiftOp)
       (if p % 8 ≠ 0 ∧ j = p / 8 + 1 then m.map (·, shrOp (64 - 8 * (p % 8))) else []) ++
       fieldTerms j (p + 8) ms
 
-/-- Limb `j` of the padded blocks of `data` with `domain`, the words of each
-field XORed in at its byte offset. `data` holds zeros where fields go. -/
-def frame (data : List UInt8) (domain : UInt8) (fields : List (Nat × List (List Nat)))
+/-- Limb `j` of the padded blocks of `pfx ++ LE(lits)` with `domain`, the
+table words `vars` XORed in word by word from byte `pfx.length`: message word
+`t` is `lits[t] ^ XOR of the table words vars[t]` (`[]` where it is literal). -/
+def frame (pfx : List UInt8) (lits : List (BitVec 64)) (vars : List (List Nat)) (domain : UInt8)
     (j : Nat) : SlabLin :=
-  ⟨limbOfBytes (padAt data domain (k256Last data.length)) j,
-    fields.flatMap fun f => fieldTerms j f.1 f.2⟩
+  ⟨limbOfBytes (padAt (pfx ++ lits.flatMap le8) domain (k256Last (pfx.length + 8 * lits.length))) j,
+    fieldTerms j pfx.length vars⟩
 
 def words (at' n : Nat) : List (List Nat) := (List.range n).map fun i => [at' + i]
 
@@ -120,9 +121,8 @@ def digest (p : Nat) : List (List Nat) := (List.range 4).map fun i => [lane p (r
 withdrawn amount (low 16 bytes of `pubOut`) at byte 7, the scope at byte 31
 followed by the nullifier domain byte, then root and both nullifiers. -/
 def projBytes (pub : List (BitVec 64)) : List UInt8 :=
-  let req := pub.flatMap le8
-  List.replicate 7 0 ++ (req.drop 272).take 16 ++ List.replicate 8 0 ++ req.take 32 ++ [31] ++
-    (req.drop 32).take 96
+  List.replicate 7 0 ++ ((pub.drop 34).take 2).flatMap le8 ++ List.replicate 8 0 ++
+    (pub.take 4).flatMap le8 ++ [31] ++ ((pub.drop 4).take 12).flatMap le8
 
 def projections (pub : List (BitVec 64)) (s : Nat) : BitVec 64 :=
   limbOfBytes (byteAt (projBytes pub)) s
@@ -194,33 +194,34 @@ def levelRows (l : Nat) : List SlabAndRow :=
   (List.range' 17 8).map (fun j => eqRow (32 * l + j) SlabLin.zero) ++
   List.replicate 6 zeroRow
 
-/-- `"DRGPN5K" || asset || amount || owner || appTag || salt` with every field zero. -/
-def noteData : List UInt8 := drgpn5kTag ++ List.replicate 136 0
-
+/-- `"DRGPN5K" || asset || amount || owner || appTag || salt`: the asset, the
+amount and the app tag are zero in the frame (the amount is a projection),
+the owner and the salt are table words. -/
 def noteFrame (owner : List (List Nat)) (salt : Nat) : Nat → SlabLin :=
-  frame noteData 1 [(55, owner), (119, words salt 3)]
+  frame drgpn5kTag (List.replicate 17 0#64) (List.replicate 6 [] ++ owner ++ List.replicate 4 [] ++
+    words salt 3) 1
 
-/-- `"DRGNF5\x01" || key || note || index || scope` with key, note and scope zero. -/
-def nullifierData (index : BitVec 64) : List UInt8 :=
-  nf5Tag ++ List.replicate 64 0 ++ le8 index ++ List.replicate 32 0
+/-- `"DRGNF5\x01" || key || note || index || scope`: the scope is a projection. -/
+def nullifierLits (index : BitVec 64) : List (BitVec 64) :=
+  List.replicate 8 0#64 ++ [index] ++ List.replicate 4 0#64
 
-def pkFrame : Nat → SlabLin := frame (pk5Tag ++ List.replicate 32 0) 31 [(14, words keyAt 4)]
+def pkFrame : Nat → SlabLin := frame pk5Tag (List.replicate 4 0#64) (words keyAt 4) 31
 
 def ownerFrame : Nat → SlabLin :=
-  frame (own5Tag ++ List.replicate 64 0) 31 [(9, digest 18), (41, words guardAt 4)]
+  frame own5Tag (List.replicate 8 0#64) (digest 18 ++ words guardAt 4) 31
 
 def realNote : Nat → SlabLin := noteFrame (digest 19) saltAt
 def dummyNote : Nat → SlabLin := noteFrame (digest 19) dummySaltAt
 
 def realNullifier : Nat → SlabLin :=
-  frame (nullifierData 0#64) 31 [(7, words keyAt 4), (39, digest 17), (71, [indexWord])]
+  frame nf5Tag (nullifierLits 0#64) (words keyAt 4 ++ digest 17 ++ [indexWord] ++ List.replicate 4 []) 31
 
 /-- A dummy's index word has bit 63 set (`Pool5JoinSplitEvmInput::index_word`),
 so its nullifier is that of no tree slot. -/
 def dummyIndex : BitVec 64 := 1#64 <<< 63
 
 def dummyNullifier : Nat → SlabLin :=
-  frame (nullifierData dummyIndex) 31 [(7, words keyAt 4), (39, digest 23)]
+  frame nf5Tag (nullifierLits dummyIndex) (words keyAt 4 ++ digest 23 ++ List.replicate 5 []) 31
 
 /-- The amount sits in limbs 4 to 6 of the real note, the scope in limbs 9 to
 13 of each nullifier block. -/
