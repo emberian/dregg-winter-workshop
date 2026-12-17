@@ -28,6 +28,6 @@ def eip155 : Option (Array K) := witness eip155Q eip155E eip155R eip155S eip155V
 #guard (eip155.map (checksVanish circuit)) == some true
 #guard ((witness eip155Q (eip155E ^^^ 1) eip155R eip155S eip155V).map (checksVanish circuit)) == some false
 #guard (eip155.map fun a => (encodeWitness a).size) == some (inSize * 32)
-#guard (eip155.map fun a => fnv1a64 (encodeWitness a)) == some 6017630858908488066
+#guard (eip155.map fun a => fnv1a64 (encodeWitness a)) == some 6415794587347849347
 
 end Dsig.Sidecar.Secp256k1.Witness

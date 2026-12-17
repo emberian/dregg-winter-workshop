@@ -20,11 +20,11 @@ use crate::field::{PrimeField, Scalar};
 use crate::fields::FpSecp256k1;
 use crate::sidecar::{Opening, Sidecar, SidecarError};
 
-/// The circuit, `QCR1` bytes (FNV-1a-64 5318099407062752957, pinned by `#guard` in Lean).
+/// The circuit, `QCR1` bytes (FNV-1a-64 7342271130838737647, pinned by `#guard` in Lean).
 pub const SECP256K1_QCIR: &[u8] = include_bytes!("../circuits/secp256k1_ecdsa.qcir");
 
 /// Input slots of one signature, the one included.
-pub const IN_SIZE: usize = 3228;
+pub const IN_SIZE: usize = 1943;
 
 /// Public bits per signature: `Q_x`, `Q_y`, `e`, `v`, `r`, `s`.
 pub const PUBLIC_BITS: usize = 1281;
