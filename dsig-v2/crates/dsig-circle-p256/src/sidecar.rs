@@ -68,13 +68,15 @@ impl<S: Scalar> SidecarProof<S> {
 
 impl<B: PrimeField> Sidecar<B> {
     /// Lay out `n` copies of `circuit` (from its `QCR1` bytes) at `profile`, choosing the smallest
-    /// `log_deg` that holds the pads, the copies and the GKR masks of scalar field `S`.
+    /// `log_deg` that holds the pads, the copies and the GKR masks of scalar field `S`. The opening
+    /// is the multi-round batch schedule ([`CircleBaseFoldParams::batch`], checked in Lean by
+    /// `Dsig.Crypto.EcfftSchedules` for every admitted size).
     pub fn new<S: Scalar<Base = B>>(qcr1: &[u8], n: usize, profile: CircleP256Profile) -> Result<Self, SidecarError> {
         let circuit = QCircuit::<B>::from_bytes(qcr1).map_err(|_| SidecarError::Layout)?;
         let digest = keccak256(qcr1);
-        let mut log_deg = 11;
+        let mut log_deg = 12;
         loop {
-            let params = CircleBaseFoldParams::for_profile(profile, log_deg);
+            let params = CircleBaseFoldParams::batch(profile, log_deg);
             let one_wire = params.pad_slots();
             let gkr_mask_base = one_wire + circuit.batch_input_slots(n);
             if gkr_mask_base < 1usize << log_deg {
