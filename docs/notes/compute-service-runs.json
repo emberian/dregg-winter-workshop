@@ -1,0 +1,66 @@
+{
+  "scope": "Private hbox + persvati, one buyer, R1 Everyday80, local D12 fixture",
+  "tests": {
+    "service": 39,
+    "tls": 10,
+    "activation": 13
+  },
+  "observed": {
+    "recovered_commit": true,
+    "handoff": {
+      "tokens": [
+        11751,
+        13
+      ],
+      "worker_quote": [
+        [
+          43,
+          2
+        ],
+        [
+          45,
+          6
+        ]
+      ]
+    },
+    "serial": {
+      "client_identities": 1,
+      "orders": [
+        {
+          "orders": 1,
+          "leases": 1,
+          "quote": 8,
+          "elapsed_s": 16.384,
+          "replay_s": 1.951
+        },
+        {
+          "orders": 2,
+          "leases": 1,
+          "quote": 8,
+          "elapsed_s": 17.448,
+          "replay_s": 2.471
+        }
+      ],
+      "duplicate_refusals": 1,
+      "changed_refusals": 2
+    },
+    "expired_refused": true,
+    "offline_replay": true
+  },
+  "failover": {
+    "first_verified": 30,
+    "first_paid_groups": 1,
+    "replacement_verified": 72,
+    "replacement_paid_groups": 3,
+    "customer_quote_remaining": 132,
+    "vault_quote_remaining": 242
+  },
+  "commit_cut": {
+    "terminal_recovered": true,
+    "transitions": 2,
+    "confirmed_generations": [
+      4,
+      18
+    ]
+  }
+}

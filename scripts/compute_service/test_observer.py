@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compute_service import observer as w
+from . import observer as w
 
 
 def u32(n):

@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Private Linux rehearsal. Trigger one failure, never authorize a retry."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+if len(sys.argv) != 5:
+    sys.exit("usage: check-service-loss BUYER NAME LOCAL_OPERATOR OPERATOR_LOG")
+buyer, name, operator, path = sys.argv[1:]
+root = Path(operator).resolve()
+exe = Path(os.environ["DPW_LIVE_WORKER_BIN"]).resolve()
+deadline = time.monotonic()+75
+with open(path) as log:
+    log.seek(0,2)
+    with subprocess.Popen([str(Path(__file__).with_name("compute-service")), "buy", buyer, name],
+                          stdout=subprocess.PIPE,stdin=subprocess.DEVNULL) as proc:
+        while proc.poll() is None and time.monotonic()<deadline:
+            if "[dpw-exec] layer=29 " in log.readline():
+                break
+            if not log.readable():
+                sys.exit("missing worker progress")
+            time.sleep(.003)
+        else:
+            sys.exit("did not reach cut")
+        # Only the real worker using this operator's admission journal.
+        # Use a stable PID handle, even if the worker exits during inspection.
+        hits = []
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                if (entry/"exe").resolve(strict=True)!=exe:
+                    continue
+                handle = os.pidfd_open(int(entry.name))
+                cmd = (entry/"cmdline").read_bytes().split(b"\0")
+                if ((entry/"exe").resolve(strict=True)==exe and b"--private-socket" in cmd
+                        and b"--pool5-admissions" in cmd and
+                        cmd[cmd.index(b"--pool5-admissions")+1]==os.fsencode(root/"admissions")):
+                    hits.append(handle)
+                else:
+                    os.close(handle)
+            except (OSError,IndexError):
+                continue
+        if len(hits)!=1:
+            sys.exit("no unique test worker")
+        signal.pidfd_send_signal(hits[0],signal.SIGKILL)
+        os.close(hits[0])
+        result, _ = proc.communicate(timeout=260)
+        if proc.returncode:
+            sys.exit("buyer failed after interruption")
+        data = json.loads(result)
+        if data["tokens"]!=[11751,13] or data["worker_quote"]!=[[43,2],[45,6]]:
+            sys.exit("unexpected result or payment split")
+        print(json.dumps(dict(tokens=data["tokens"], worker_quote=data["worker_quote"])))
