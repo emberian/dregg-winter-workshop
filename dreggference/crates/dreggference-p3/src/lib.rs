@@ -6,6 +6,7 @@ pub use dreggference_wire::pool5_joinsplit_evm::{
 
 mod p3_exit;
 mod p3_native;
+#[cfg(not(target_arch = "wasm32"))]
 pub use p3_exit::run_exit_tool;
 
 use zeroize::Zeroizing;
@@ -22,9 +23,17 @@ pub fn transfer_key() -> [u8; 32] {
 /// Prove with fresh private entropy. This also runs the S03 disclosure screen.
 /// A refusal must not release any of the attempted packet.
 pub fn prove_transfer(input: &Witness, entropy: &[u8; 32]) -> Result<(Statement, Vec<u8>), String> {
-    let (statement, _, words) = input.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
-    if statement.pub_out != 0 || statement.recipient != [0; 20] {
+    if input.pub_out != 0 || input.recipient != [0; 20] {
         return Err("expected a shielded transfer".into());
+    }
+    prove_s03(input, entropy)
+}
+
+/// The full JoinSplit relation, including ordinary withdrawals.
+pub fn prove_s03(input: &Witness, entropy: &[u8; 32]) -> Result<(Statement, Vec<u8>), String> {
+    let (statement, _, words) = input.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
+    if words.len() != 6176 || !words.starts_with(&statement.public_words()) {
+        return Err("wrong quarter-trace layout".into());
     }
     let raw = p3_native::prove(&words, &encode(&statement), entropy)?;
     let mut packet = p3_native::ENVELOPE.to_vec();
@@ -42,6 +51,11 @@ pub fn verify_transfer_bytes(statement: &[u8; 352], packet: &[u8]) -> Result<(),
     if statement[256..320].iter().any(|&b| b != 0) {
         return Err("expected a shielded transfer".into());
     }
+    verify_s03(statement, packet)
+}
+
+/// Check an ordinary S03 spend, with or without a public withdrawal.
+pub fn verify_s03(statement: &[u8; 352], packet: &[u8]) -> Result<(), String> {
     let proof = packet
         .strip_prefix(p3_native::ENVELOPE)
         .ok_or("wrong S03 envelope")?;

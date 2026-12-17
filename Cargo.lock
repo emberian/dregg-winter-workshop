@@ -5351,6 +5351,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "dregg-id",
  "dregg-tab",
+ "dreggference-p3",
  "dreggference-wire",
  "dsig-realcrypto",
  "dsig-solana-wire",

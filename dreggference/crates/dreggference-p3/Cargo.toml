@@ -12,7 +12,7 @@ dsig-field = { workspace = true, features = ["std"] }
 dsig-binfield.workspace = true
 serde_json.workspace = true
 postcard = { version = "1.1.3", features = ["alloc"], default-features = false }
-rand = { version = "0.10.1", features = ["std_rng"] }
+rand = { version = "0.10.1", default-features = false, features = ["std_rng"] }
 p3-binary-field = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
 p3-binary-pcs = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
 p3-challenger = { git = "https://github.com/Plonky3/Plonky3.git", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
