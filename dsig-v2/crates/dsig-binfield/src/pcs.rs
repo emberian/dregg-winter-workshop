@@ -1404,23 +1404,24 @@ impl OpenedCounts {
 /// [`BinPcsParams::proof_bytes`], expected values for [`BinPcsParams::expected_proof_bytes`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProofBytes {
-    /// The `u32` lengths: six vectors, and three per stage opening (`24 + 12 stages`).
+    /// The `u64` lengths: seven vectors, three per stage opening, and one per canopy in the canopy
+    /// encoding (`56 + 24 stages`, plus `8` a stage of canopies).
     pub framing: f64,
     /// `64` lane values per claim (`2560 K`).
     pub lane_evals: f64,
     /// `(c0, c2)` per round of the sum-check and `(e0, e1)` per fold round
     /// (`80 (word_vars + total_folds)`).
     pub sumcheck: f64,
-    /// One `50`-byte root per inner tree.
+    /// One `48`-byte root per inner tree.
     pub inner_roots: f64,
     /// `2^final_vars + 1` coefficients of `40` bytes.
     pub final_coeffs: f64,
     /// Per stage, the opened fibers: `2^f_0` symbols of `8` bytes in stage 0; in stage `i > 0`,
     /// `2^f_i` symbols of `40` bytes per fiber less one per fiber opened in stage `i - 1`.
     pub fibers: Vec<f64>,
-    /// Per stage, `50` bytes per Merkle sibling.
+    /// Per stage, `48` bytes per Merkle sibling, and in the canopy encoding `48` per canopy node.
     pub siblings: Vec<f64>,
-    /// `12` bytes when the grinding nonce is nonzero.
+    /// The grinding nonce word, `8` bytes, written whether or not it is zero.
     pub pow_trailer: f64,
 }
 

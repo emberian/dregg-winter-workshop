@@ -227,8 +227,9 @@ before the rows past 2²¹ bits, 90 calls were 219,816 B under the plan table's
 every call's witness, and nothing is settled between its calls.
 
 A hiding table of 2²² to 2²⁴ bits opens under rows of its own
-(`SMALL_TABLE_ROWS`, Lean `SemTurnPlan`): against the plan table's shapes at
-those sizes (174,408 B, 207,528 B, 246,376 B for the opening alone):
+(`SMALL_TABLE_ROWS`, Lean `SemTurnPlan`): against the plan table's rates and
+folds at those sizes without its grinding (182, 180 and 180 queries; 174,408 B,
+207,528 B, 246,376 B for the opening alone):
 
 | Table | Shape | Opening | Code symbols |
 | --- | --- | ---: | ---: |
