@@ -12,16 +12,16 @@ challenge is a tensor:
 2. The verifier draws, per repetition `r < R`, `β_0, β_1, …, β_k ∈ F`. Block `j`'s multiplier is
    `a_j = β_0 · Π_{t<k} (bit t of j ? β_{t+1} : 1)` (`β_0 * tw βs j`), and
    `MAC_r = Σ_j a_j X_j = β_0 · tsum βs X` with `X_j = Σ_{ℓ<128} [x(128 j + ℓ)] z^ℓ` (`blocks`).
-3. The binary side computes `MAC_r` in `F` and reveals its bits `μ_{r,c}`.
-4. The prime side cannot multiply in `F`. Each bit of `MAC_r` is a XOR of bits, so it proves it
-   by parity: the integer `S_{r,c} = Σ_p x_p · lift(p)[c]` (`lift`: the integer matrix of
-   multiplication by `a_j`, evaluated over `ℕ` without reduction) is `2 q_{r,c} + μ_{r,c}` for a
-   committed quotient `q_{r,c} < 2^Qw k`. After `μ` is fixed, a challenge `γ` folds all these
-   equations into one linear claim modulo `P` that the prime proof checks.
+3. The prime side reveals the integers `S_{r,c} = Σ_p x_p · lift(p)[c]` for every repetition and
+   bit `c < 128` (`primeSum`; `lift` is the integer matrix of multiplication by `a_j`, evaluated
+   over `ℕ` without reduction). The verifier checks `S_{r,c} ≤ 2^7 · 129^k` (`bound`) and
+   compares `S_{r,c} mod 2` with bit `c` of the binary side's `MAC_r`.
+4. A challenge `γ` drawn after `S` folds the equations `primeSum_{r,c}(x) = S_{r,c}` into one
+   linear claim on the prime side's committed vector, checked modulo `P`.
 
-The MAC carries no mask: `μ` reveals the MAC of the linked bits, so the link is for data that is
-public anyway (the batch's keys, digests and signatures). `mac`, `mac_count` and `parity_mac`
-take masks `b`, `b'` for generality; the link uses `b = b' = 0`.
+The link reveals `S`, and so the MAC, of the linked bits: it does not hide them, and is for data
+that is public anyway (the batch's keys, digests and signatures). `mac`, `mac_count` and
+`parity_mac` take masks `b`, `b'` for generality; the link uses `b = b' = 0`.
 
 ## What is proved
 
@@ -30,29 +30,30 @@ take masks `b`, `b'` for generality; the link uses `b = b' = 0`.
 * `mac_count`, `mac_reps_count`: if the two sides' blocks differ somewhere, at most
   `(k+1) |F|^k` of the `|F|^(k+1)` challenges of one repetition make the MACs agree, whatever the
   masks; over `R` independent repetitions at most `((k+1) |F|^k)^R` of `|F|^((k+1) R)`.
-* `lift_mod_two`, `parity_mac`: the parity of the prime side's integer `S` is the MAC's bit.
-* `lift_sum_le`, `honest_q_lt`, `widths_fit`: `S ≤ 2^7 · 129^k` (`bound`), so an honest quotient
-  `(S - μ) / 2 ≤ 2^6 · 129^k` fits in `Qw k` bits (the bit length of `2^6 · 129^k`), and for
-  `k ≤ 14` neither side of an equation wraps modulo secp256k1's `P`.
+* `lift_mod_two`, `parity_mac`: the parity of the prime side's integer is the MAC's bit.
+* `lift_sum_le`, `bound_lt_secpP`: `primeSum ≤ 2^7 · 129^k`, below secp256k1's `P` for `k ≤ 14`,
+  so an equation modulo `P` between it and a revealed `S ≤ 2^7 · 129^k` is an equation over `ℕ`.
 * `parity_of_eq`, `lin_count`: an equation modulo `P` between unwrapped sides is an equation
   over `ℕ`; a random linear combination of equations not all zero vanishes on at most
   `|K|^(M-1)` of `|K|^M` challenges.
-* `link_rep`, `link_rep_mod`, `link_bits`: the deterministic core. When the prime side's
-  equations hold and `μ` is the binary side's MAC, the two MACs are equal in `F`; over `R`
-  repetitions, either the two bit strings are equal at every position or the challenge lies in a
-  set of at most `((k+1) |F|^k)^R` challenges fixed by the commitments.
+* `link_rep`, `link_bits`: the deterministic core, for any decomposition
+  `primeSum_c = 2 q_c + μ_c` with `μ_c` the binary side's MAC bit: the two MACs are equal in `F`;
+  over `R` repetitions, either the two bit strings are equal at every position or the challenge
+  lies in a set of at most `((k+1) |F|^k)^R` challenges fixed by the commitments.
+  `link_rep_revealed`, `link_bits_revealed`: the same from the revealed `S` (`q = S / 2`,
+  `μ = S mod 2`) and the equations modulo `P`.
 
 ## Who discharges the hypotheses
 
 `BitRep` is the bit decomposition of `F` (for `GF(2^128)`, bit `i` is the coefficient of `z^i`;
-that instance is not built here). In `link_rep`, `link_rep_mod` and `link_bits`: `x p ≤ 1` and
-`x' p ≤ 1` are the two circuits' bit checks (the sidecar's linked slots are bits,
-`Secp256k1.pubBits_bits`); `q_c < 2^Qw k` is the prime circuit's range check of the committed
-quotient bits; the per-bit equations are the prime proof's linear claim, which gives every
-`(r, c)` equation unless `γ` lies in the set `lin_count` bounds, and gives it over `ℕ` by
-`parity_of_eq` with `widths_fit`; `hμ` is the binary proof, which computes `MAC_r` from its own
-bits `x'` and exposes its bits. The challenge `A` is drawn after both commitments, so the set in
-`link_bits` is fixed before it. `Secp256k1.linked_of_bits_eq` turns equal bits into `Linked`.
+that instance is not built here). In `link_bits_revealed`: `x p ≤ 1` and `x' p ≤ 1` are the two
+circuits' bit checks (the sidecar's linked slots are bits, `Secp256k1.slotBit_le_one`);
+`S ≤ bound k` and `S mod 2 = μ` are the verifier's checks of the revealed sums against the binary
+side's MAC bits, which the binary proof computes from its own bits `x'`; the equations modulo
+`P` are the prime proof's linear claim, which gives every `(r, c)` equation unless `γ` lies in the
+set `lin_count` bounds (`γ` is drawn after `S`); `bound k < P` is `bound_lt_secpP`. The challenge
+`A` is drawn after both commitments, so the set in `link_bits` is fixed before it.
+`Secp256k1.linked_of_bits_eq` turns equal bits into `Linked`.
 -/
 
 namespace Dsig.Sidecar.ParityLink
@@ -586,13 +587,8 @@ theorem wt_sum : ∀ k, fsum (2 ^ k) (wt k) = 129 ^ k
 /-- `2^7 · 129^k`: the bound on the prime side's integer `S`. -/
 def bound (k : Nat) : Nat := 2 ^ 7 * 129 ^ k
 
-/-- The quotient's width: the bit length of `2^6 · 129^k ≥ S / 2`. -/
-def Qw (k : Nat) : Nat := Nat.log2 (2 ^ 6 * 129 ^ k) + 1
-
 /-- secp256k1's base field prime. -/
 def secpP : Nat := 2 ^ 256 - 2 ^ 32 - 977
-
-#guard Qw 14 == 105
 
 section bits
 
@@ -834,24 +830,13 @@ theorem lin_count {K : Type} [Lean.Grind.Field K] [DecidableEq K] (univ : List K
         rw [← Nat.pow_succ', show (M - 1).succ = M by omega]] at this
       exact this
 
-theorem two_pow_Qw_gt (k : Nat) : 2 ^ 6 * 129 ^ k < 2 ^ Qw k := Nat.lt_log2_self
-
-/-- **The honest quotient fits in `Qw k` bits**: for `S ≤ 2^7 · 129^k`, `(S - μ) / 2 < 2^Qw k`. -/
-theorem honest_q_lt {S μ k : Nat} (hS : S ≤ bound k) : (S - μ) / 2 < 2 ^ Qw k := by
-  have h := two_pow_Qw_gt k
-  have e : bound k = 2 * (2 ^ 6 * 129 ^ k) := by simp only [bound, Nat.pow_succ]; omega
-  omega
-
-/-- **Neither side wraps modulo `P`** for `k ≤ 14`: `2 q + μ < 2^(Qw k + 1) ≤ P` and
-`S ≤ 2^7 · 129^k < P`. -/
-theorem widths_fit {k : Nat} (hk : k ≤ 14) : 2 ^ (Qw k + 1) + 2 ≤ secpP ∧ bound k + 2 ≤ secpP := by
+/-- **The bound is below secp256k1's `P`** for `k ≤ 14` (at most `2^21` positions). -/
+theorem bound_lt_secpP {k : Nat} (hk : k ≤ 14) : bound k < secpP := by
   have hm : 129 ^ k ≤ 129 ^ 14 := Nat.pow_le_pow_right (by decide) hk
-  have hl := Nat.log2_self_le (n := 2 ^ 6 * 129 ^ k) (Nat.ne_of_gt (Nat.mul_pos (by decide) (Nat.pow_pos (by decide))))
-  have h14 : 2 ^ 9 * 129 ^ 14 + 2 ≤ secpP := by decide
-  have e : 2 ^ (Qw k + 1) = 4 * 2 ^ Nat.log2 (2 ^ 6 * 129 ^ k) := by
-    simp only [Qw, Nat.pow_succ]; omega
+  have h14 : 2 ^ 7 * 129 ^ 14 < secpP := by decide
   simp only [bound]
-  constructor <;> omega
+  have := Nat.mul_le_mul_left (2 ^ 7) hm
+  omega
 
 section link
 
@@ -870,8 +855,9 @@ theorem BitRep.primeSum_le (β0 : F) (βs : List F) (x : Nat → Nat) (c : Nat)
 `S_c = 2 q_c + μ_c` over `ℕ` for every `c < 128` and `μ` holds the bits of the binary side's
 `β_0 · tsum βs X'`, then `β_0 · tsum βs (blocks x) = β_0 · tsum βs X'` in `F`.
 
-Who discharges: `hx` the prime circuit's bit checks; `heq` the prime proof's linear claim
-(`lin_count`, then `link_rep_mod`); `hμ` the binary proof, which computes `X'` from its bits. -/
+Who discharges: `hx` the prime circuit's bit checks; `heq` the prime proof's linear claim with
+the revealed sums (`link_rep_revealed`); `hμ` the binary proof, which computes `X'` from its
+bits. -/
 theorem BitRep.link_rep (β0 : F) (βs : List F) (x q μ : Nat → Nat) (X' : Nat → F)
     (hx : ∀ p, p < 2 ^ (7 + βs.length) → x p ≤ 1)
     (heq : ∀ c, c < 128 → R.primeSum β0 βs x c = 2 * q c + μ c)
@@ -892,26 +878,22 @@ theorem BitRep.link_rep (β0 : F) (βs : List F) (x q μ : Nat → Nat) (X' : Na
     cases R.bit (β0 * tsum βs (R.blocks x)) c <;> cases R.bit (β0 * tsum βs X') c <;> simp
   · rw [R.bit_high _ _ (by omega), R.bit_high _ _ (by omega)]
 
-/-- **One repetition, from the equations modulo `P`.** With quotients `q_c < 2^Qw k`, the
-equations `S_c ≡ 2 q_c + μ_c (mod P)` hold over `ℕ` when `P` exceeds both sides' bounds
-(`widths_fit` for secp256k1's `P` and `k ≤ 14`), so `link_rep` applies. `hq` is the prime
-circuit's range check of the committed quotient bits. -/
-theorem BitRep.link_rep_mod (P : Nat) (β0 : F) (βs : List F) (x q μ : Nat → Nat) (X' : Nat → F)
-    (hP : 2 ^ (Qw βs.length + 1) + 2 ≤ P) (hP' : bound βs.length + 2 ≤ P)
+/-- **One repetition, from the revealed sums.** If the prime side reveals `S_c ≤ 2^7 · 129^k`,
+its integer agrees with `S_c` modulo `P > 2^7 · 129^k`, and `S_c mod 2` is bit `c` of the binary
+side's MAC, then the two MACs are equal (`link_rep` with `q = S / 2`, `μ = S mod 2`). -/
+theorem BitRep.link_rep_revealed (P : Nat) (β0 : F) (βs : List F) (x S : Nat → Nat) (X' : Nat → F)
+    (hP : bound βs.length < P)
     (hx : ∀ p, p < 2 ^ (7 + βs.length) → x p ≤ 1)
-    (hq : ∀ c, c < 128 → q c < 2 ^ Qw βs.length)
-    (hmod : ∀ c, c < 128 → R.primeSum β0 βs x c % P = (2 * q c + μ c) % P)
-    (hμ : ∀ c, c < 128 → μ c = (R.bit (β0 * tsum βs X') c).toNat) :
+    (hS : ∀ c, c < 128 → S c ≤ bound βs.length)
+    (hmod : ∀ c, c < 128 → R.primeSum β0 βs x c % P = S c % P)
+    (hμ : ∀ c, c < 128 → S c % 2 = (R.bit (β0 * tsum βs X') c).toNat) :
     β0 * tsum βs (R.blocks x) = β0 * tsum βs X' :=
-  R.link_rep β0 βs x q μ X' hx (fun c hc => by
-    have hS := R.primeSum_le β0 βs x c hx
-    have hμ1 : μ c ≤ 1 := by rw [hμ c hc]; exact Bool.toNat_le _
-    have hqc := hq c hc
-    have h2 : 2 * q c + μ c < P := by rw [Nat.pow_succ] at hP; omega
-    have h1 : R.primeSum β0 βs x c < P := by omega
+  R.link_rep β0 βs x (fun c => S c / 2) (fun c => S c % 2) X' hx (fun c hc => by
+    have h1 := R.primeSum_le β0 βs x c hx
+    have h2 := hS c hc
     have := hmod c hc
-    rw [Nat.mod_eq_of_lt h1, Nat.mod_eq_of_lt h2] at this
-    exact this) hμ
+    rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+    omega) hμ
 
 /-- Equal blocks are equal bits. -/
 theorem BitRep.bits_eq_of_blocks_eq (x x' : Nat → Nat) (k : Nat)
@@ -938,7 +920,7 @@ MACs of the two (differing) commitments agree, a set fixed by the commitments of
 `((k+1) |univ|^k)^R` of the `|univ|^((k+1) R)` challenges (`mac_reps_count`).
 
 Who discharges: `hx`, `hx'` the bit checks of the two circuits; `heq` the prime proof's linear
-claim (`lin_count`, `link_rep_mod`); `hμ` the binary proof. -/
+claim with the revealed sums (`link_bits_revealed`); `hμ` the binary proof. -/
 theorem BitRep.link_bits (univ : List F) (hnd : univ.Nodup) (k Rn : Nat) (A : List (List F))
     (hA : A ∈ prodN (prodN univ (k + 1)) Rn)
     (x x' : Nat → Nat) (hx : ∀ p, p < 2 ^ (7 + k) → x p ≤ 1) (hx' : ∀ p, p < 2 ^ (7 + k) → x' p ≤ 1)
@@ -978,6 +960,47 @@ theorem BitRep.link_bits (univ : List F) (hnd : univ.Nodup) (k Rn : Nat) (A : Li
         exact e)
     simp only [repAgree, decide_eq_true_eq, hLe, macL, mac, List.headD_cons, List.tail_cons]
     rw [this]
+
+/-- **`R` repetitions, from the revealed sums.** The prime side reveals `S_{r,c}`; the verifier
+checks `S_{r,c} ≤ 2^7 · 129^k` and that `S_{r,c} mod 2` is bit `c` of the binary side's `MAC_r`,
+and the prime proof gives `primeSum_{r,c}(x) ≡ S_{r,c} (mod P)`. Then, as in `link_bits`, either
+the two bit strings agree at every position below `2^(7+k)`, or the challenge `A` lies in a set
+fixed by the commitments of at most `((k+1) |univ|^k)^R` of the `|univ|^((k+1) R)` challenges.
+
+Who discharges: `hx`, `hx'` the two circuits' bit checks; `hS`, `hμ` the verifier's checks of the
+revealed sums; `hmod` the prime proof's `γ`-combined linear claim (`lin_count`); `hP`
+`bound_lt_secpP` for `k ≤ 14`. -/
+theorem BitRep.link_bits_revealed (univ : List F) (hnd : univ.Nodup) (k Rn : Nat) (A : List (List F))
+    (hA : A ∈ prodN (prodN univ (k + 1)) Rn)
+    (x x' : Nat → Nat) (hx : ∀ p, p < 2 ^ (7 + k) → x p ≤ 1) (hx' : ∀ p, p < 2 ^ (7 + k) → x' p ≤ 1)
+    (P : Nat) (hP : bound k < P) (S : Nat → Nat → Nat)
+    (hS : ∀ r c, r < Rn → c < 128 → S r c ≤ bound k)
+    (hmod : ∀ r c, r < Rn → c < 128 →
+      R.primeSum ((A.getD r []).headD 0) (A.getD r []).tail x c % P = S r c % P)
+    (hμ : ∀ r c, r < Rn → c < 128 →
+      S r c % 2 = (R.bit (macL (A.getD r []) (R.blocks x') 0) c).toNat) :
+    (∀ p, p < 2 ^ (7 + k) → x p = x' p) ∨
+      (allReps (repAgree (R.blocks x) (R.blocks x') (fun _ => 0) (fun _ => 0)) A 0 = true ∧
+        ((prodN (prodN univ (k + 1)) Rn).filter fun A =>
+          allReps (repAgree (R.blocks x) (R.blocks x') (fun _ => 0) (fun _ => 0)) A 0).length ≤
+          ((k + 1) * univ.length ^ k) ^ Rn) := by
+  have hlen : ∀ r, r < Rn → (A.getD r []).tail.length = k := by
+    intro r hr
+    have hl := mem_prodN_length _ _ _ hA
+    have hg : A.getD r [] = A[r]'(by omega) := by
+      rw [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by omega)]; rfl
+    have hm := mem_prodN_mem _ _ _ hA (A.getD r []) (by rw [hg]; exact List.getElem_mem _)
+    obtain ⟨β0, βs, he, _, hβs⟩ := mem_prodN_cons _ _ _ hm
+    rw [he]
+    exact mem_prodN_length _ _ _ hβs
+  refine R.link_bits univ hnd k Rn A hA x x' hx hx' (fun r c => S r c / 2) (fun r c => S r c % 2)
+    (fun r c hr hc => ?_) hμ
+  have hb := R.primeSum_le ((A.getD r []).headD 0) (A.getD r []).tail x c (by rw [hlen r hr]; exact hx)
+  rw [hlen r hr] at hb
+  have h2 := hS r c hr hc
+  have := hmod r c hr hc
+  rw [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+  omega
 
 end link
 
