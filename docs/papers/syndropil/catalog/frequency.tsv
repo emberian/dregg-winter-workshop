@@ -1,0 +1,12 @@
+Fixed moments	Three trit changes in the last projection preserve both fixed signals for every input. A real output changed by (-2121, 4242, -2121).	docs/notes/bonsai-signals.md
+Private pilot	One verifier-secret M31 vector checked 2,304 rows in 35.55 ms. Probe preparation took 4.78 s after decoding and packing.	docs/notes/bonsai-gluing.md
+Masked pilot	9,216 extra bytes carried tags across the same workload. The helper took 7.74 ms for tags. The verifier still needed both operands and trusted setup.	docs/notes/bonsai-gluing.md
+Rolling equation	2,304 rows collapsed into 256 equations. The trusted observation experiment took 72.9 ms updating and 206.4 ms closing with 24,248,320 bytes.	docs/notes/bonsai-gluing.md
+Forward observation rank	All 256 input tables had rank nine on nine positions. Two additional fixed backward probes still left 24,287,547,904 field dimensions.	docs/notes/bonsai-gluing.md
+Fixed channel capacity	12,032 eligible zero trits in one real row require at least 389 M31 channels to exclude all subset differences by fixed linear checks.	docs/notes/bonsai-gluing.md
+Finite-field DC test	A constant sum missed eight coordinates. Two fresh frequency evaluations each matched reconstruction on all 3,899,392 output coordinates.	docs/notes/trajectory-frequency.json
+Live Prony inversion	Twelve moments recovered six actual projected discrepancies and locations. Eight moments failed. Both dense substitutions and genuine local equality were controlled.	docs/notes/syndropil/frequency-live.md
+Independent validation	A 19-entry alternative matched all twelve moments of a real six-entry residual. A withheld polynomial evaluation rejected the alternative.	docs/notes/syndropil/frequency-live.json
+Surface gluing	Two 24-vertex surfaces gave minimum balanced cuts of 16/72 and 30/84 but two and six unobserved bits after all triangle checks. Six loops closed the latter gap.	docs/notes/bonsai-gluing.md
+Private hidden ports	A 3 by 5 matrix with both ports committed yielded an 896-byte compressed representation proof. Crossed job, value and commitment tests failed.	docs/notes/bonsai-gluing.md
+Repeated-fault policy	The 64-slot campaign used repeated copies of real records. A persistent substituted layer was detected. A single bad layer in one job has probability 127/4096.	docs/notes/bonsai-signals.md

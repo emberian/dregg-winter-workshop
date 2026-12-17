@@ -1,0 +1,11 @@
+Precision substitution	On 64 actual input rows, dropping one group-scale bit produced rank 64 at 255 matrices and 48 at the first. A one-column change stayed rank one.	docs/notes/trajectory-precision.csv
+Time-transform roots	Among 256 one-column controls, the union contained 253 bad points. No four-column control had a common root on the tested field domain.	docs/notes/trajectory-frequency.md
+Four column strips	Over 18 checks each, one full probe took 330 ms, four strips 316 ms, and four fused full probes 1,234 ms per 24 decisions. The first two ranges overlapped.	docs/notes/trajectory-strips.md
+Repeated verdicts	Lean derives lifetime error at most 1/p^k for k independent probes used on every check, with serialized verdict-only feedback and retirement on first rejection.	docs/notes/syndropil/probe-lifetime.md
+Adaptive disclosure	Lean gives two equal single-bit marginals whose joint law distinguishes services with the same answers. An adaptive simulator must cover the complete history.	docs/notes/syndropil/repeated-view.md
+Sparse locator	An eight-moment decoder handled four residuals. A synthetic six-row support matching the layer-37 discrepancy needed twelve moments.	docs/notes/trajectory-locator.md
+Topology check	A two-edge conservation identity held for three assignments including incorrect internal operations. A separate local gate relation was necessary.	docs/notes/tellegen-audit.md
+Joint score bands	Moving 24 time rows into one reduction changed 1,296 raw fields per lane to 69. Extension-field CPU times for 72 draws were 78.52 and 78.50 s.	docs/notes/trajectory-fold.md
+Box stability	62 of 72 decisions survived one unit per coordinate at the final input. No 24-draw block was stable throughout. Every decision survived 19 sparse unit changes.	docs/notes/trajectory-tube.md
+Private coarse pass	A six-bit coarse scan with private local refinement needed at most 19 exact rows per recorded decision. The 26-bit masked arithmetic is a separate control.	docs/notes/syndropil/confidential-tube.md
+Attention projection	A finite-field toy checks a causal feature memory via one projected row and the terminal state. The recurrence excludes intermediate floating-point rounding.	docs/notes/syndropil/attention-dynamics.md

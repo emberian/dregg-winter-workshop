@@ -1,0 +1,14 @@
+Packed vocabulary	The full 64-draw CPU replay preserved every logit bit. The head fell to 0.17 s from 1.85 to 1.88 s. One whole-run pair still slowed.	docs/notes/syndropil/fast-head.md
+Causal hidden receipt	Eight outputs from a small shared private network used 76,824 B median on slab versus 611,584 B for eight proofs replaying prefixes independently.	docs/notes/trajectory-sealed.md
+Lossless gates	Across 524,288 scalar updates, an outward edit raised energy by 11 and a swap preserved energy. Each failed a different part of the combined test.	docs/notes/signal-machine.md
+Private energy check	32 hidden signed Walsh steps required 30,620 rows for bounds and endpoint energy, versus 29,024 for explicit absolute values.	docs/notes/lossless-proof.md
+Causal convolution	The six-step arithmetic control rejected 3,000 single-coordinate edits. Relaxing one degree constraint admitted a different output.	docs/notes/causal-convolution.md
+Directional refinement	At eight fractional bits the backward bound certified 128/128 after 51 additional layer visits. At two bits 7,745 visits gained one case.	docs/notes/syndropil/directional.json
+Head-specific energy	In a 32-head synthetic system with rank-eight exchange, backward weights certified 44 of 64 at six fractional bits, versus 24 by dependency tracking.	docs/notes/syndropil/head-flux.md
+Probability coupling	At 256 mass units, implicit corrected couplings raised the certified count from 66 to 96 of 128 with the same rounded state marginals.	docs/notes/global-minimum.md
+Finite sampler	All 64 synthetic choices matched at eight fractional bits but the first uncertified draw was 33. All 64 certified at twelve fractional bits.	docs/notes/syndropil/sampling.md
+Skew equilibrium	The gap test certified 480 of 512 inexact proposals. A naive residual bound accepted the wrong winner in a separate example.	docs/notes/equilibrium-gap.md
+Private equilibrium	One residual cut a slab receipt from 107,472 to 76,920 B versus fifteen solver steps. Removing either the residual or the margin admitted a wrong ID.	docs/notes/equilibrium-slab.md
+Eight-step equilibrium	A shared circuit with explicit feedback took 135,664 B versus 609,056 B for eight separate checks. Colliding histories failed the prefix check.	docs/notes/equilibrium-slab.md
+Public trunk reconstruction	Two real 64-step continuations selected 17 and 14 non-top public candidates. Independent replay matched all 41,216 bytes for each release.	docs/notes/syndropil/bonsai-engine.md
+Joint reranker proof	The first 64-step release produced 213,292 B median and took 181 ms to check after graph construction. Replay of the 27B trunk is extra.	docs/notes/syndropil/adapter-proof.json

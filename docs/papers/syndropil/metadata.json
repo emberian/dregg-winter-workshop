@@ -1,0 +1,13 @@
+{
+  "metadata": {
+    "upload_type": "publication",
+    "publication_type": "report",
+    "title": "What Can a Token Prove? Experiments in Confidential and Verifiable Neural Inference",
+    "creators": [{"name": "Arlynx, Ember"}],
+    "description": "<p>This technical report surveys experiments in neural inference with confidential inputs, private model weights and verifiable outputs. It includes semisymbolic compilation, single-provider encrypted linear operations, temporal frequency checks, sparse error localization, coded nonlinearities, hidden readout proofs and variational certificates.</p><p>On Ternary Bonsai 2.5 27B, one substituted layer history changed 1,489,911 of 1,489,920 subsequent logit words while preserving every selected token. Twelve field moments recovered the six locally inconsistent rows after authenticated local replay. In a separate experiment, 1,280 encrypted projection calls matched clear execution. A modified model paired a public 27B trunk with a private equilibrium reranker, requiring about 213 kB of evidence for 64 decisions in addition to public replay. A synthetic hidden readout compared two proofs for the same decisions, trading smaller messages for longer verification.</p><p>The report includes negative controls, mathematical derivations and a register of 162 entries across 13 research families. The source archive includes LaTeX, public measurements, Lean modules and executable checks. No experiment establishes confidential public verification of a fully hidden 27B model. The work is a technical report without external peer review. AI assistance is disclosed in the manuscript.</p>",
+    "keywords": ["verifiable inference", "confidential inference", "zero-knowledge proofs", "homomorphic encryption", "language models", "semisymbolic computation", "finite fields", "formal verification"],
+    "version": "0.1.0",
+    "language": "eng",
+    "access_right": "closed"
+  }
+}

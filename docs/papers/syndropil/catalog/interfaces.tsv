@@ -1,0 +1,10 @@
+Clipped decision menu	Across 72 real readouts, a one-logit spread retained 15 challengers plus winners. A 32-logit spread retained 15,897,268 challengers.	docs/notes/decision-research.md
+Readout equivalence	On an enumerable character model, greedy agreement on all 729 histories coexisted with 13.61% to 42.87% certification coverage at eight steps.	docs/notes/syndropil/training.md
+Transported residuals	Rank-two shifts certified a 64-token synthetic run. In a separate character control, none of 63,932 changed contexts passed the same feasibility test.	docs/notes/syndropil/equilibrium-design.md
+Private write placement	504 comparisons on a public shortlist with a synthetic adapter matched a full-vocabulary rescan. Strong corrections moved the sequence off its original path.	docs/notes/syndropil/private-split.md
+Sparse expert union	Two hypothetical fits to the same total and active parameter counts gave 2.400T and 1.226T maximum union sizes for 64 positions. Neither is a Qwen4 run.	docs/notes/route-cost.md
+Ternary parity rounding	The even-parity extension cannot cover every syndrome with three edits. The binary construction on 127 active coordinates reaches radius three.	docs/notes/binary-round.md
+Mixed temporal products	In the six-step causal convolution test, all five split points required terms coupling the old prefix and the incoming block.	docs/notes/causal-convolution.md
+One-shot feature mask	One hidden ridge function on 5,120 inputs used 10,260 online bytes but about 1.28 MB of trusted single-use material per participant.	docs/notes/syndropil/nonlinear-closure.md
+Faulty nonlinear link	Five local projection proofs passed with or without the intended SiLU. Omitting it changed 1,019 of 1,024 signed down inputs and failed program replay.	docs/notes/nonlinear-replay.md
+Nonlinear polynomial FHE	A scalar composition under one encryption exercised the polynomial interface. It did not evaluate an attention stack or the stock 27B model.	docs/notes/nonlinear-fhe.md

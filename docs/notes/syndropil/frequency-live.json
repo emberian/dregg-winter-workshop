@@ -1,0 +1,140 @@
+{
+  "p": 2147483647,
+  "rows": 16,
+  "layers": 64,
+  "generator": 7,
+  "fixture": "../trajectory-seam.json",
+  "notes": "Second run uses the 13-term suffix kernel addition. On decode failure the zero baseline is compared diagnostically. A failed decode never accepts. Times in seconds.",
+  "repeat_agrees_on_pins_counts_and_locations": true,
+  "measurements": {
+    "honest_a": {
+      "pin": "a3eec86b3db258818043392c3cd5ed378513f401a147fd535d914dd72345bde6",
+      "changed_words": 0,
+      "changed_rows": 0,
+      "projected_rows": 0,
+      "layer_replay_s": 4.034450771000001,
+      "projection_s": 0.003131467,
+      "moments_s": 3.6008e-05,
+      "s4": {
+        "decoded": true,
+        "decode_s": 1.4176999684423208e-05,
+        "locations": [],
+        "matches_point": true,
+        "matches_exact": true
+      },
+      "s6": {
+        "decoded": true,
+        "decode_s": 7.373979315161705e-06,
+        "locations": [],
+        "matches_point": true,
+        "matches_exact": true
+      },
+      "validation_point": 1565890741,
+      "validation_s": 2.1481e-05,
+      "kernel_rejected": true
+    },
+    "honest_b": {
+      "pin": "99a114bc6cf345f6fd37ec20fe8a41cb4fea037a146e21d5a6a3707088ccc80d",
+      "changed_words": 0,
+      "changed_rows": 0,
+      "projected_rows": 0,
+      "layer_replay_s": 4.00874245,
+      "projection_s": 0.003145804,
+      "moments_s": 3.6038e-05,
+      "s4": {
+        "decoded": true,
+        "decode_s": 8.956994861364365e-06,
+        "locations": [],
+        "matches_point": true,
+        "matches_exact": true
+      },
+      "s6": {
+        "decoded": true,
+        "decode_s": 1.97399640455842e-06,
+        "locations": [],
+        "matches_point": true,
+        "matches_exact": true
+      },
+      "validation_point": 1519655888,
+      "validation_s": 1.9366e-05,
+      "kernel_rejected": true
+    },
+    "crossed": {
+      "pin": "f9f2bee2d32b9f54505aecd6b9c57706fa0c794caea1a722edba39c274165f50",
+      "changed_words": 1966079,
+      "changed_rows": 384,
+      "projected_rows": 384,
+      "layer_replay_s": 4.015297769,
+      "projection_s": 0.003124483,
+      "moments_s": 3.5978e-05,
+      "s4": {
+        "decoded": false,
+        "decode_s": 0.0017724520293995738,
+        "locations": [],
+        "matches_point": false,
+        "matches_exact": false
+      },
+      "s6": {
+        "decoded": false,
+        "decode_s": 0.001878962037153542,
+        "locations": [],
+        "matches_point": false,
+        "matches_exact": false
+      },
+      "validation_point": 307316586,
+      "validation_s": 2.2182e-05
+    },
+    "one": {
+      "pin": "91b3e2ab82d1eb6f7db1c2a746b58d96e02835a698c22bbbea97998ec06d0f17",
+      "changed_words": 30720,
+      "changed_rows": 6,
+      "projected_rows": 6,
+      "layer_replay_s": 4.046095878,
+      "projection_s": 0.003129754,
+      "moments_s": 3.6198e-05,
+      "s4": {
+        "decoded": false,
+        "decode_s": 0.001626396959181875,
+        "locations": [],
+        "matches_point": false,
+        "matches_exact": false
+      },
+      "s6": {
+        "decoded": true,
+        "decode_s": 0.001980363973416388,
+        "locations": [
+          [
+            10,
+            37
+          ],
+          [
+            11,
+            37
+          ],
+          [
+            12,
+            37
+          ],
+          [
+            13,
+            37
+          ],
+          [
+            14,
+            37
+          ],
+          [
+            15,
+            37
+          ]
+        ],
+        "matches_point": true,
+        "matches_exact": true
+      },
+      "validation_point": 2018808916,
+      "validation_s": 1.9497e-05,
+      "kernel_rejected": true
+    },
+    "process_s": 43.30463471595431
+  }
+}

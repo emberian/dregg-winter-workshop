@@ -1,0 +1,25 @@
+ready_s=45.872731 scales_s=0.023167 load_prepare_send=[16.200789221000004, 29.335667822000005, 0.17493694699999995] live=582014976 incl_controls=630698008 samples=[11034624, 11052032] VmHWM:	  759872 kB VmRSS:	  704048 kB
+cursor=5 query_scan_verify=[0.07076235800000001, 1.4147089320000008, 0.08226953500000002] control_s=0.000000 checked=0 payload=388184088 VmHWM:	  759872 kB VmRSS:	  704052 kB
+driver projections=256 rows=5 rpc=1.7412 audit=3.6909
+cursor=6 query_scan_verify=[0.09040536900000001, 1.7767571979999994, 0.10503258900000001] control_s=0.000000 checked=0 payload=339681304 VmHWM:	  759872 kB VmRSS:	  704052 kB
+driver projections=512 rows=1 rpc=2.1928 audit=4.3407
+cursor=7 query_scan_verify=[0.10888185300000001, 2.1292215000000025, 0.12476412900000004] control_s=0.000000 checked=0 payload=291178520 VmHWM:	  759872 kB VmRSS:	  704056 kB
+driver projections=768 rows=1 rpc=2.6253 audit=4.9604
+cursor=8 query_scan_verify=[0.1295474, 2.4751398820000037, 0.14469069900000003] control_s=0.000000 checked=0 payload=242675736 VmHWM:	  759872 kB VmRSS:	  704056 kB
+driver projections=1024 rows=1 rpc=3.0576 audit=5.5695
+cursor=9 query_scan_verify=[0.14828865199999983, 2.830898729000005, 0.16363371700000004] control_s=0.395022 checked=256 payload=145670168 VmHWM:	  759872 kB VmRSS:	  704056 kB
+driver projections=1280 rows=1 rpc=3.8872 audit=6.1940
+completed calls=1280 rows=9
+PASS calls=1537 tx=173160452 rx=311992320 no_online_phase_reads=true retired=true
+steps_ms [5994.858482, 1241.074811, 1191.7671329999998, 1591.69631, 1643.159713]
+generation=13.050 audit=6.194 calls=1280 tokens=[11751, 13, 248046, 198, 248045] text=Some("The capital of France is Paris.<|im_end|>\n<|im_start|>")
+transcript 71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:01.67
+	Maximum resident set size (kbytes): 6716504
+steps_ms [3683.075842, 651.7081959999999, 639.026144, 988.4060850000001, 703.593884]
+generation=8.380 audit=0.000 calls=1280 tokens=[11751, 13, 248046, 198, 248045] text=Some("The capital of France is Paris.<|im_end|>\n<|im_start|>")
+transcript 71374c34827f83545ac25958675ceb014546d1aef12a867845a893c756992691
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:11.74
+255 523.5116 [7.0028947079999995, 211.18563571312063, 307.91448289600004, 112.48613984900004, 152.9292279680001, 99.63140982099999]
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 8:43.59
+	Maximum resident set size (kbytes): 2153140

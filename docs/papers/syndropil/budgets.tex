@@ -1,0 +1,297 @@
+\section{From local discrepancies to decision margins}
+\label{app:budgets}
+
+The checker knows a proposed predecessor and may have only a bound
+on its distance from the true one. To compose across layers, the energy
+inequality compares the proposed gate output with the answer at
+\emph{every} possible reference input. How much must it charge?
+
+\subsection{A convex objective on trajectories}
+
+Fix a chain of maps between finite-dimensional Euclidean spaces, with
+$x_i=F_i(x_{i-1})$ and fixed $x_0$. Let $s_i>0$ bound the \emph{squared}
+Lipschitz constant of $F_i$. For proposed states $y_0=x_0,y_1,\ldots,y_L$
+define
+\begin{align*}
+ d_i(v,w)&=\sup_a\bigl\{\|w-F_i(a)\|^2-s_i\|v-a\|^2\bigr\},\\
+ J(y_1,\ldots,y_L)&=\sum_{i=1}^L w_i d_i(y_{i-1},y_i),
+ \qquad w_i=\prod_{j>i}s_j .
+\end{align*}
+The supremum is the least charge valid for all comparison inputs $a$.
+For maps on one space at unit gain, substituting $p=(v+w)/2$, $u=(v-w)/2$ and defining
+$p_a,u_a$ analogously for $(a,F_i(a))$ gives the integrand
+$4\langle p-p_a,u_a-u\rangle$. This is the graph representation
+underlying the Fitzpatrick loss~\cite{fitzpatrick}.
+
+\begin{proposition}
+The extended-real function $J$ is convex and has unique minimum zero
+at the reference trajectory. It bounds $\|y_L-x_L\|^2$ from above.
+\end{proposition}
+\begin{proof}
+Taking $a=v$ bounds the squared local residual by $d_i$. Lipschitz
+continuity gives $d_i(v,F_i(v))=0$. Since every weight is positive,
+zero cost forces exactness successively from the input. Taking
+$a=x_{i-1}$ instead and summing gives the claimed terminal bound by
+$w_i s_i=w_{i-1}$ for $i>1$.
+
+To see convexity, subtract $\|w\|^2-s_i\|v\|^2$ from each $d_i$.
+The remainder is the supremum over $a$ of the affine functions
+\[
+ 2s_i\langle v,a\rangle-2\langle w,F_i(a)\rangle
+       +\|F_i(a)\|^2-s_i\|a\|^2 .
+\]
+The weighted sum of the subtracted terms is
+$\|y_L\|^2-(\prod_i s_i)\|x_0\|^2$. Its second term is constant.
+\end{proof}
+
+The cancellation is essential. For $F(a)=|a|$ and $s=2$, the values
+of $d(v,1)$ at $v=-1,0,1$ are $0,1,0$. The preceding layer contributes
+the missing $2v^2$, giving $2,1,2$ for this part of the objective.
+A finite charge need not exist off the graph. For the identity
+at unit gain, the supremum is infinite whenever $v\ne w$, since the
+coefficient of $a$ is then nonzero. Convexity alone gives no efficient
+verifier. It also presumes fixed maps and a real domain. Feedback that
+changes the maps requires conditioning on the decisions already proved.
+
+\subsection{Computable bounds for projections and reflections}
+
+Let $\psi$ be proper, closed and convex, with conjugate $\psi^*$.
+Write a proposed input as $z=p+u$ with both terms in their respective
+effective domains. The Fenchel--Young gap~\cite{fenchel} is
+\[
+ H(p,u)=\psi(p)+\psi^*(u)-\langle p,u\rangle .
+\]
+An exact split $z'=p'+u'$ satisfies $H(p',u')=0$, equivalently
+$p'=\operatorname{prox}_{\psi}(z')$. The proximal gate emits $p'$
+and its reflection emits $p'-u'$.
+
+\begin{lemma}
+With $\Delta$ denoting proposed minus exact values, the same witness
+satisfies
+\begin{align*}
+ \|\Delta p\|^2+\|\Delta u\|^2 &\le \|\Delta z\|^2+2H(p,u),\\
+ \|\Delta p-\Delta u\|^2 &\le \|\Delta z\|^2+4H(p,u).
+\end{align*}
+\end{lemma}
+\begin{proof}
+Adding $H(p',u)\ge0$ and $H(p,u')\ge0$ gives
+$-\langle\Delta p,\Delta u\rangle\le H(p,u)$.
+Expand the squares of the sum and difference.
+\end{proof}
+
+If $z=z'$, the two component errors have equal norm and
+$\|\Delta p\|^2\le H$. Using this smaller coefficient when the input
+is uncertain would break composition. For projection onto the
+nonnegative ray take $(p,u)=(n,-1)$ and $(p',u')=(0,0)$.
+The gap is $n$ and the excess primal squared error is
+$n^2-(n-1)^2=2n-1$. Thus even the primal term alone needs the
+coefficient two in the limit. At $n=1$ the reflected bound is tight.
+
+For the indicator of the descending cone of pairs, projection averages
+an inverted pair and reflection sorts it~\cite{groupsort}. For input
+$(a,b)$ and proposal $(h,l)$ with $h+l=a+b$ and $h\ge a,b$, the
+half-sum lies in the cone and the half-difference (input minus output,
+divided by two) lies in its polar. Thus $4H=h^2+l^2-a^2-b^2$.
+Comparing to the zero input attains this charge in the supremum.
+
+Affine wiring $z=Wv+b$ preserves convexity of the resulting weighted
+objective when $\|W\|^2\le s$. For a proximal gate expand
+\[
+ 2H=\|p\|^2+\|u\|^2-\|z\|^2+2\psi(p)+2\psi^*(u).
+\]
+For a reflection replace the first two squares by $\|p-u\|^2$ and
+double the coefficients of the functions to obtain $4H$.
+In either case the preceding output quadratic pays for
+$\|Wv+b\|^2$ because $s\|v\|^2-\|Wv+b\|^2$ is convex.
+The integer proofs in \texttt{GlobalMinimum.lean} and
+\texttt{ProximalBudget.lean} establish composition and the split
+inequalities under explicit geometric and duality hypotheses. They
+require an exact split for each reachable mixer input. Doubling
+comparator coordinates accommodates odd sums. The real convexity
+argument is separate.
+
+\subsection{A dual witness for the equilibrium ball}
+
+Suppose $0\in A(x)+\partial\psi(x)$ with $A$ $\mu$-strongly monotone,
+$\mu>0$, as in the equilibrium construction~\cite{mondeq}. For any
+feasible $y$ and dual witness $u$, put $R=A(y)+u$. Crossed duality
+against $(x,-A(x))$ gives
+\[
+ \langle R,y-x\rangle\ge\mu\|y-x\|^2-H(y,u).
+\]
+Completing the square yields the following enclosure, which retains
+the direction of the residual,
+\[
+ \|2\mu x-(2\mu y-R)\|^2\le D(u)=\|R\|^2+4\mu H(y,u).
+\]
+With $u\in\partial\psi(y)$ this is the shifted inclusion test. Allowing
+positive gap permits an alternative choice of center. In fact, let
+\[
+ g(t)=\psi(t)+\langle A(y),t-y\rangle+\mu\|t-y\|^2,\quad
+ z=\arg\min_t g(t),\quad G=\psi(y)-g(z).
+\]
+Direct expansion compares the two bounds.
+\[
+ \frac{D(u)}{4\mu}-G
+  = H(z,u)+\frac{\|R-2\mu(y-z)\|^2}{4\mu}.
+\]
+Both terms vanish for $u=2\mu(y-z)-A(y)$ by optimality of $z$.
+The minimum radius therefore recovers the proximal gap test.
+Moving the center can improve clearance. For $A(t)=t-2$,
+$\psi(t)=t^2/2$, $\mu=1$, $y=2$, the minimum-radius interval has
+lower endpoint $4/3-\sqrt{2/3}$. Choosing $u=1$ raises it to
+$(3-\sqrt{3})/2$. Only the latter proves $x>3/5$.
+
+\subsection{How an exchange moves error between heads}
+
+Consider two scalar heads at $(2,1)$. Rounding absolute values upward
+to even integers gives $(2,2)$ with local excesses $(0,3)$. Swap the
+heads by $W=I-vv^\top$ for $v=(1,-1)^\top$. The rank-one update leaves
+the proposal fixed, so both candidate energies report zero transfer.
+The reference becomes $(1,2)$. Testing the first coordinate against
+$3/2$ gives the wrong decision on the head with zero local charge.
+
+Partition a computation into $L$ segments with independent heads inside each.
+Within segment $t$ let $d_{tk}$ bound the increase in squared error
+on head $k$, measured from its entry \emph{after} the preceding exchange.
+Let $W_t$ be the exact linear exchange into the next segment. Choose
+nonnegative weights propagated backward from the readout so that
+\[
+ \Lambda_t=\operatorname{diag}_k(\lambda_{tk} I),\qquad
+ \Lambda_t-W_t^\top\Lambda_{t+1}W_t\succeq0 .
+\]
+For every error vector, the matrix inequality bounds the next
+weighted entry error by the current exit error. With a common start,
+summation gives $e^\top\Lambda_L e\le B=\sum_{t,k}\lambda_{tk}d_{tk}$
+for final error $e$. For each readout row difference $g$ (winner minus
+rival), require $g_k=0$ on zero-weight heads. Weighted Cauchy certifies
+a positive proposed margin $m$, including biases, whenever
+\[
+ m^2>B\sum_{k:\lambda_{Lk}>0}\frac{\|g_k\|^2}{\lambda_{Lk}} .
+\]
+Each rival may use different weights. For a two-port rotation, let
+the pulled-back metric have diagonal $a,b$ and off-diagonal $c$.
+Incoming weights $a+|c|,b+|c|$ suffice by the determinant test.
+Raise each to cover any untouched coordinates in its head. Rounding
+up preserves the inequality if repeated at each backward step.
+
+In the 32-head control at six fractional bits on readout heads and four
+elsewhere, rotations with cosine and sine $(399,40)/401$ gave 44
+certificates in 64 cases. A global bound gave none and binary
+dependencies alone gave 24. Swapping cosine and sine preserved rank
+but reduced weighted coverage to five, below the six binary successes.
+All proposed winners matched their respective oracles.
+
+For a few unresolved rivals one can propagate an affine bound
+instead~\cite{crown}. In candidate order, true comparator inputs
+$a,b$ contribute $g_0a+g_1b+(g_0-g_1)[b-a]_+$ to a rival-minus-winner
+bound. A prefix squared error bound $D$ and orthogonal mixing locate
+$b-a$ within $\sqrt{2D}$ of its proposed value. For a positive hinge
+coefficient, choose a line above both interval endpoints, recomputing
+its intercept after rounding the slope. Convexity covers the interior.
+For a negative coefficient zero suffices. Pull the linear part through
+the transposed mixer and stop when the affine upper bound is negative
+throughout a certified prefix ball. This allows the true order to differ.
+
+\subsection{Probability flows and an implicit coupling}
+
+Let $K$ be a fixed row-stochastic kernel, with reference update
+$p'=K^\top p$ for column probability vectors. A nonnegative flow $f$ has
+row sums $q$ and column sums $q'$. Marginalizing the two edge laws
+and then applying the relative entropy chain rule gives
+\begin{align*}
+ \operatorname{KL}(q'\|p')&\le
+ \operatorname{KL}(f\|\operatorname{diag}(p)K)\\
+ &=\operatorname{KL}(q\|p)+C,\qquad
+ C=\sum_{ij} f_{ij}\log\frac{f_{ij}}{q_iK_{ij}} .
+\end{align*}
+Zero mass contributes zero and positive flow on a forbidden edge costs
+infinity. With equal starts the sum of charges bounds terminal divergence
+in the candidate-to-reference direction. For the two largest proposed
+masses $a>b$, the least divergence to a reversed or tied ordering is
+\[
+ a\log\frac{2a}{a+b}+b\log\frac{2b}{a+b}.
+\]
+Indeed, for fixed total mass assigned to the two coordinates, the
+likelihood increases toward the unconstrained ratio $a/b$ until it
+reaches the tie constraint. Optimizing the pooled mass and all other
+coordinates recovers their proposed values by the log-sum inequality. The
+derivative in the rival mass is $\log(2b/(a+b))\le0$, so the runner-up
+is cheapest. Use continuity at zero and require strict clearance.
+
+When only the marginals matter, the witness may replace the rounding
+algorithm's actual flow. For strictly positive $K$ choose any nonzero
+$v\ge0$ and compute, with componentwise vector arithmetic,
+\[
+ z=Kv,\qquad e=q'-v\odot K^\top(q/z),\qquad
+ T_{ij}=K_{ij}v_j/z_i+e_j .
+\]
+The correction sums to zero and enforces $T^\top q=q'$. Check
+$e_j\max_i z_i+v_j\min_i K_{ij}\ge0$ for every column to ensure
+nonnegativity. Then $f_{ij}=q_iT_{ij}$ is admissible. Using
+$\log r\le r-1$ and expanding with $H_{ij}=1/K_{ij}$ gives
+\[
+ C\le\langle q/z^2,K(v^2)\rangle-1
+ +2\langle v,e\rangle\sum_i q_i/z_i+\langle e^2,H^\top q\rangle .
+\]
+The witness is a vector. The kernel and reciprocal table still require
+authentication. For a rational lower bound on the tie cost write
+$r=(a-b)/(a+b)$ and keep the first two positive terms of the expansion,
+$(a+b)(r^2/2+r^4/12)$.
+At 256 mass units on 128 four-state, eight-transition fixtures, the
+implicit bound certified 96 decisions against 66 for exact KL on the
+original flows. The looser inequality won by changing the coupling.
+Such a substitution would change a promise about individual paths.
+
+\subsection{Assigned draws and joint laws}
+
+For ideal softmax laws $q,p$ at temperature $T>0$ on proposed and
+reference logits with squared error at most $D$, both KL directions
+are bounded by $D/(4T^2)$. Each is a log-sum-exp Bregman divergence.
+The Hessian in a unit direction is the variance of its coordinates,
+at most one quarter of their squared range, hence at most $1/2$.
+Integrating the second derivative supplies another factor $1/2$.
+For joint laws $Q,P$, the chain rule sums conditional
+$\operatorname{KL}(q\|p)$ in expectation over \emph{$Q$ histories}.
+Reversal changes the history measure to $P$. Both machines must
+condition on the same prefix with their own carried state. A single
+trajectory can miss all discrepancies on another branch.
+For instance let both laws emit a fair bit, then another fair bit after
+zero. After one let $Q$ emit zero surely and $P$ emit zero with
+probability $\eta\in(0,1)$. All histories beginning with zero see
+zero discrepancy, yet $\operatorname{KL}(Q\|P)=\tfrac12\log(1/\eta)$
+and $\operatorname{KL}(P\|Q)=\infty$.
+
+For an assigned tape, add the same finite Gumbel table offsets to both
+temperature-scaled logit vectors. A positive noisy lead $m$ with
+$T^2m^2>2D$ certifies that draw by cancellation of the offsets.
+On abstention retain the tape and prefix. Resampling difficult draws
+can bias the result.
+
+For a law comparison let the nondecreasing table approximate
+$-\log(-\log u)$ at $M$ uniform cell midpoints within $\delta$.
+Couple each independent continuous uniform to its cell. Continuous
+Gumbel maximization gives softmax by the exponential race. Replace one
+coordinate at a time. Conditional on the others, winning is a single
+cut in that uniform even with fixed tie priority. The midpoint grid
+moves the cut by at most $1/(2M)$ and the table error by at most
+$\delta/\mathrm{e}$ since the Gumbel density peaks at $1/\mathrm{e}$.
+For vocabulary size $V$, total variation is thus at most
+$\epsilon=\min\{1,V(1/(2M)+\delta/\mathrm{e})\}$.
+Fresh independent words at every common prefix give disagreement
+probability at most $1-(1-\epsilon)^n$ through $n$ draws.
+Finite noise can make a sufficiently distant rival impossible, so
+even a small such bound permits infinite KL from ideal to finite law.
+
+The width-128 Walsh control illustrates how to obtain a uniform bound.
+After $t$ draws there are $N=64t$ layers and at most $64N$ pairs rounded
+outward by a half tick on \emph{any} common history. Each such pair
+contributes half a squared tick. Nonexpansive layers, permutation
+feedback and Cauchy's inequality give $D_t\le 32N^2/2^{2f}$ at $f$
+fractional bits. For $f=12$ and $T=256$, summing $D_t/(4T^2)$
+through 64 draws gives less than $0.002666$ nats, hence total variation
+below $0.03652$ by Pinsker's inequality. With $V=16$, $M=2^{16}$ and
+$\delta=2^{-25}$, the finite table adds at most $0.00780$ to this
+bound. This comparison assumes continuous operation of the rounded
+machine. An exact assigned-draw certificate with same-tape fallback
+incurs only the table term relative to the continuous reference.

@@ -8,7 +8,7 @@ bin=$(realpath "${1:?binary directory}")
 model=$(realpath "${2:?path to the 27B MTP GGUF}")
 dir=${3:?new private output directory}
 arm=${4:-epoch}
-case $arm in epoch|r1|stock|buyer|mixer|matched) ;; *) exit 2 ;; esac
+case $arm in epoch|window|r1|stock|buyer|mixer|matched) ;; *) exit 2 ;; esac
 mkdir -m 700 "$dir"
 cd "$dir"
 pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
@@ -26,15 +26,24 @@ if [[ $arm == matched ]]; then
     python3 -B "$here/matched.py" . >result.json
     exit
 fi
-if [[ $arm == epoch ]]; then
+if [[ $arm == epoch || $arm == window ]]; then
     if [[ ${GPU_REBUILD:-0} == 1 ]]; then test -x "$bin/rebuild"; fi
-    "$bin/epoch" "$model" test-namespace
+    "$bin/$arm" "$model" test-namespace
+    if [[ $arm == window ]]; then "$bin/first_use" "$model" index publish cache.bin >scales.log; fi
 fi
 /usr/bin/time -v "$bin/driver" "$model" france 5 >ref.log 2>&1
 args=()
 helper=$arm
-if [[ $arm == epoch ]]; then
-    /usr/bin/time -v "$bin/prepare" "$model" >prepare.log 2>&1
+if [[ $arm == epoch || $arm == window ]]; then
+    if [[ $arm == window && -n ${EPOCH_TRUSTED_REGISTRATION:-} ]]; then
+        # Optional authenticated *public* digit cache from the trusted rebuild.
+        if [[ -d "$EPOCH_TRUSTED_REGISTRATION/public-down" ]]; then
+            ln -s "$(realpath "$EPOCH_TRUSTED_REGISTRATION/public-down")" public-down
+        fi
+        /usr/bin/time -v "$bin/fresh_window" "$model" "$EPOCH_TRUSTED_REGISTRATION" >prepare.log 2>&1
+    else
+        /usr/bin/time -v "$bin/prepare" "$model" >prepare.log 2>&1
+    fi
     # Detect unintended changes within this private run directory. The
     # manifest is not an authentication mechanism against another writer.
     sha256sum index private-{0,1} layer-{0..255} >inventory.sha256

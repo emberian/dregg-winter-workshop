@@ -1,0 +1,286 @@
+\section{Encrypted projections with public weights}
+\label{app:encrypted}
+
+A linear projection has two useful properties for a client that can see its
+intermediate values. The worker can apply the same integer matrix to several
+encodings of a row. The client can also move an output test backwards through
+that matrix before the input exists. The separation of linear and nonlinear
+work follows the design explored in Slalom~\cite{slalom}. Here the trusted
+endpoint is the client. We describe the ring construction first, then give
+two experiments that change which party pays for the masks and how far
+evaluation can proceed without the client.
+
+\subsection{Packing 64 positions into a correction polynomial}
+
+Let \(W\) be a public integer matrix acting on rows from the right. Work one
+block of 32 output columns at a time, with local indices \(0\leq j<32\).
+The Everyday80 experiment uses
+\[
+ q=2^{58}-9\cdot2^{28}+1,\qquad
+ R=\mathbf F_q[X]/(X^{2048}+1),\qquad
+ U=X^{32},\qquad L=\mathbf F_q[U]/(U^{64}+1).
+\]
+The coefficients of \(X^{32t},\ldots,X^{32t+31}\) form row \(t\).
+The client samples three independent secrets \(s,u,v\) in the full ring,
+with centered binomial coefficients of parameter eight. The small subring
+\(L\) indexes time. Restricting the secrets to it would change the underlying
+lattice problem.
+
+For each input tile \(a\), let \(A_a\) be its public random polynomial.
+Write \([i]f\) for coefficient \(i\) of \(f\). The client transmits just the
+active rows, with coordinates
+\[
+ b_{t,32a+i}=\Delta x_{t,32a+i}+e_{t,32a+i}-[32t+i](sA_a).
+\]
+Here \(x\) is the quantized activation, \(e\) the query noise and \(\Delta\)
+the integer encoding scale. Define the public correlations
+\[
+ F_j=\sum_a A_a\sum_{i=0}^{31}W_{32a+i,j}X^{-i}.
+\]
+The missing term in \((b_tW)_j\) is exactly \([32t](sF_j)\). The negative
+exponents supply the sign at the negacyclic boundary. We need to place
+this term at coordinate \(32t+j\) for every \(t\), without giving the
+worker \(s\).
+
+\begin{lemma}[Relative trace]
+Let \(\sigma\) substitute \(X^{5^{32}}\) for \(X\), reducing exponents
+modulo \(4096\). Then
+\[
+ P(f)=\frac1{32}\sum_{k=0}^{31}\sigma^k(f)
+     =\sum_{t=0}^{63} [32t]f\,U^t.
+\]
+\end{lemma}
+\begin{proof}
+The 32 powers of \(5^{32}\) modulo \(4096\) enumerate the residues
+\(1+128h\) for \(0\leq h<32\). On \(X^i\) the sum therefore contributes
+\(X^i\sum_h X^{128hi}\). For \(32\mid i\) every summand in the inner
+sum is one. Otherwise write \(i=2^a m\) with \(m\) odd and \(a<5\).
+Shifting \(h\) cyclically by \(2^{4-a}\) negates each term since
+\(X^{2048m}=-1\). The sum vanishes in odd characteristic.
+\end{proof}
+
+The desired polynomial is \(C=\sum_j X^j P(sF_j)\). As in
+InsPIRe~\cite{inspire}, we seek to move computation on the public
+matrix ahead of the request. StreamReinsPIRe uses a baby-step giant-step
+(BSGS) factorization of this packing operation.
+Write \(k=8p+r\) with \(p<4\) and \(r<8\). Moving the outer automorphism
+outside the sum gives
+\[
+ T_{pr}=\frac1{32}\sum_j \sigma^{-8p}(X^j)\sigma^r(F_j),
+ \qquad C=\sum_p \sigma^{8p}\left(\sum_r T_{pr}\sigma^r(s)\right).
+\]
+This particular factorization makes it possible to compile both stages
+before the client supplies its keys.
+
+\subsection{Where the key enters}
+
+Let \(D(f)\) denote nine signed radix-128 digit polynomials of \(f\),
+and \(g=(1,128,\ldots,128^8)\), so \(D(f)\cdot g=f\) in \(R\).
+For public polynomial vectors \(A^1_r,A^2_p\), the client uploads
+\[
+ K^1_r=g\sigma^r(s)-A^1_r u+e^1_r,\qquad
+ K^2_p=g\sigma^{8p}(u)-A^2_p v+e^2_p.
+\]
+The two successive switches \(s\to u\to v\) use \(9(8+4)=108\)
+uploaded polynomials. The compiler forms
+\[
+ D_{pr}=D(T_{pr}),\quad
+ B_p=\sum_r D_{pr}\cdot A^1_r,\quad
+ E_p=D(\sigma^{8p}(B_p)),\quad
+ A_{\rm out}=\sum_p E_p\cdot A^2_p .
+\]
+Although digit extraction is nonlinear, all its arguments here are public.
+The worker's correction is consequently linear in the upload \(K\),
+\[
+ M=H(K)=
+ \sum_p\left[\sigma^{8p}\left(\sum_r D_{pr}\cdot K^1_r\right)
+                 +E_p\cdot K^2_p\right].
+\]
+Substitution gives the first switch's unwanted term
+\(-\sigma^{8p}(B_p)\sigma^{8p}(u)\). The second switch contributes
+precisely its opposite. Thus \(M+A_{\rm out}v=C+\epsilon\), where
+\(\epsilon\) is the same contraction applied to the two key noise arrays.
+For the worker's answer \(b_t^*=b_tW+M_t\), adding the corresponding
+row of \(A_{\rm out}v\) leaves \(\Delta x_tW+e_tW+\epsilon_t\).
+Rounding recovers the integer product provided the message stays within
+the centered range and the total noise is smaller than \(\Delta/2\)
+in magnitude.
+
+A repeated baby key makes its noise contributions dependent. Bounding
+their sum before squaring gives the implementation's conservative squared
+coefficient norm
+\[
+ \max_j\|W_{\cdot j}\|_2^2+
+ 2048\cdot9\cdot64^2(8\cdot4^2+4).
+\]
+The \(4^2\) allows four coherent uses of each baby digit. The final four
+terms use distinct giant keys. The parameter routine uses this norm in
+a centered binomial tail bound and chooses a power of two \(\Delta\)
+with a union budget of at least \(2^{30}\) cells and target failure
+probability at most \(2^{-64}\). This calculation addresses decoding.
+The separate estimator limit of \(2^{24}\) samples per key motivated
+splitting the 256 matrices into two groups. Including controls, the
+planner charged 11,034,624 and 11,052,032 coefficients. Neither count
+establishes security against an observer of the complete interaction.
+
+\subsection{A single adjoint for every time slot}
+
+Write \(H_t\) for selection of row \(t\) from \(H\), concatenating output
+blocks. Every automorphism used above fixes \(U\), so \(H\) is \(L\)-linear.
+Moving a row to the origin acts on all 108 uploaded polynomials at once.
+For a private output column \(\rho\), the client can therefore compute
+\[
+ c_0=H_0^\top\rho,\qquad
+ \langle \rho,H_t(K)\rangle
+   =\langle \rho,H_0(U^{-t}K)\rangle
+   =\langle c_0,U^{-t}K\rangle .
+\]
+The transpose here uses ordinary coefficient coordinates over
+\(\mathbf F_q\). A negacyclic correlation produces all 64 tags from this
+one adjoint. With three probes per matrix the complete tag array occupies
+\(256\cdot64\cdot3\cdot8=393{,}216\) bytes. Once the client has checked
+each planned correction against those tags, it can retain just the
+scheduled secret products, tags and pairs \((\rho,W\rho)\). It tests
+each returned row against its own query before using its decryption phase.
+In a separate inventory test, adding opposite errors to two rows failed
+because the verifier checked those rows individually.
+
+This procedure needs an independently authenticated registration and
+private probes. A worker choosing the verifier tables could make its
+own incorrect operator pass. A repeated session, matrix and slot would
+also repeat both mask and noise, disclosing \(\Delta(x-x')\) directly.
+The client reserves slots before dispatch. Restoring a pre-use snapshot
+would undo that protection. Even with fresh slots, the unpadded interface
+reveals row counts, timing and stopping.
+
+\subsection{Cost of compiling and applying the operator}
+
+There are 121,856 output blocks in the trunk. Each has
+\(9(32+4)=324\) digit polynomials. A batch of uploads shares all
+39,481,344 forward digit transforms. Each upload still requires separate
+pointwise contractions and one inverse transform per block. The signed
+digits occupy 75.30\,GiB at one byte apiece. Encoding nine digits in
+58 bits using the centered coefficient range reduces this to 60.66\,GiB,
+excluding public output polynomials and personalized corrections.
+
+The CPU compiler evaluates \(F_j\) as short correlations using AVX-512
+VNNI. Visiting starts four coefficients apart reuses seven of eight
+packed words in a 32-element window. For \(T_{pr}\) it moves the baby
+automorphism outside the inner sum, leaving signed monomial shifts.
+Each shift needs two contiguous spans with opposite signs. To divide
+a sum \(z\) by 32 modulo \(q\), add \(cq\) with \(c=(-z)\bmod 32\)
+and shift right five bits. Since \(q\equiv1\pmod{32}\), the division
+is exact and the corrected dividend is at most \(63q<2^{64}\).
+The online scan needs no number-theoretic transforms. It multiplies
+signed radix-256 digits of the centered query by unsigned weights
+\(W_{ij}+128\), then subtracts \(128\sum_i b_{t,i}\) from every
+recombined output. The five prefill rows share unpacked weights in
+groups of three and two.
+
+An independent Vulkan build processed 128-row slabs with 31 negated
+boundary coefficients while the CPU folded the preceding matrix.
+All 249,561,088 public and 499,122,176 personalized coefficients matched
+the CPU reference. The 423.79\,s wall time included two uploads and
+comparison, excluding private sketch generation. Replaying just the
+64 cached down projections took 10.51\,s including comparison, with
+uncontrolled filesystem caching. Details appear in \texttt{epoch27.md},
+\texttt{epoch27-service.md} and \texttt{syndropil/window.md}.
+
+\subsection{One-time masks over a smaller field}
+
+A client retaining \(W\) can instead prepare fresh pairs \((r,rW)\)
+over \(p=2^{31}-1\). It sends \(x+r\), checks the returned product
+with four private projections and subtracts \(rW\). The largest
+\(511\|W_{\cdot j}\|_1\) was \(697{,}866{,}057<p/2\), permitting
+a unique centered lift. In the paired CPU experiment the warm medians
+for five greedy decisions after a five-row prompt were 3.706\,s clear
+and 4.053\,s masked. Producing four inventories took
+12.45\,s separately. The client pays another full matrix application
+for every consumed row.
+
+An alternative inspired by delegated linear algebra~\cite{braverman}
+uses a public random matrix \(A\), verified hint \(J=AW\), fresh dense
+row \(h\) and sparse error \(e\). Then \(r=hA+e\) and \(rW=hJ+eW\).
+Privacy now depends on a decisional learning parity with noise assumption
+over the chosen field. Revealing the support of \(e\) compromises it
+directly. On untouched coordinates every vector \(w\) in the kernel
+of \(A\) gives \((x+r)w=xw\). Private sparse reads thus matter even
+with public weights. On the two measured four-layer periods, the sparse
+product alone took roughly as long as direct batched preparation
+(\texttt{syndropil/lpn-cost.md}).
+
+\subsection{Checking a nonlinear encrypted continuation}
+
+The C127 experiment moves the boundary past three synthetic gated
+feed-forward blocks. One ciphertext batch carries 9,216 positions in a
+degree-18,432 ring. Each block multiplies two affine expansions from
+64 channels to 128 pointwise, projects back to 64 and adds a residual.
+Ten data primes and one special prime support this circuit. The result
+checks a particular approximate CKKS computation, including its exact
+ciphertext rounding conventions. It omits attention, SiLU and sampling.
+
+The verifier reconstructs the two affine maps and their product tensor
+from the last verified ciphertext. It centers the quadratic component's
+digits separately on each source prime. It evaluates the switch at the
+special prime, then reconstructs both subsequent rounding corrections
+at the primes dropped after the gate and the output projection.
+To see the constraint for one switch and rescale, let \(S\) be the
+special modulus and \(P\) the dropped data modulus. Write \(Z\) for a
+switch accumulator and \(a\) for the direct tensor contribution. If
+\(d\) is the switch correction and \(f\) the rescale correction, then
+the surviving coefficient \(y\) must satisfy
+\[
+ SPy=Z+Sa-d-Sf
+\]
+modulo every surviving prime. The corrections must have their prescribed
+centered representatives. A separate scalar control in
+\texttt{rescale\_weld.py} tested replacing \(d+Sf\) by its centered
+residue modulo \(SP\). All 768 single-special, single-drop trials agreed.
+With three special primes and a two-prime drop, centering each limb
+separately gave different results on 197 of 768 trials.
+
+Once corrections are known, the verifier
+transports an output probe \(r\) backwards by \(W_{\rm out}r\).
+Basis extension, transforms and key products on surviving primes now
+operate on seven channel combinations.
+
+At the first changed block of a fixed trace, choose a coefficient and
+prime with nonzero channel error. Conditional on all other entries,
+at most one value of the corresponding probe entry cancels that error.
+The \(2^{20}\) possible signed values are distinct modulo the prime.
+Seven ideal independent probes therefore miss with probability at most
+\(2^{-140}\). A changed middle ciphertext followed by honest evaluation
+passed the suffix test and failed the full check.
+
+\begin{table}[htbp]
+\centering
+\caption{Warm synchronized medians in milliseconds for three C127 blocks
+on a Radeon 890M and Ryzen AI 9 HX PRO 370. The columns distinguish CPU
+verifier thread assignments.}
+\label{tab:encrypted-pipeline}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Execution through readback & 12 threads & 11 threads\\
+\midrule
+Tiled clear FP32 & 1.295 & 1.253\\
+Encrypted, final readback only & 719.8 & 772.9\\
+Three boundaries, serial checking & 3,008.8 & 3,299.0\\
+Three boundaries, overlapping checks & 2,586.6 & 2,960.9\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The GPU can continue while the CPU checks an immutable copy of the
+preceding boundary. Table~\ref{tab:encrypted-pipeline} uses three
+rotating trials per encrypted mode and twenty clear trials. It excludes
+setup, input upload, networking, final budget validation and decryption.
+Overlap saved 10--14\% while the three boundaries still required
+160,432,128 bytes. A separate TPU v5e kernel folded synthetic digits
+across seven probes by signed-byte products. For primes \(q'\equiv1
+\pmod{256}\), the identity
+\((256h+l)/256=h-l(q'-1)/256\pmod{q'}\)
+avoids wide division. All 19,611,648 coordinates matched the host oracle.
+This measures one verifier operation. The complete pipeline still faces
+a roughly 556-fold evaluation cost over clear FP32 in the first column,
+even before checking. See \texttt{vfhe-ffn.md}, \texttt{pipeline-ffn.json}
+and \texttt{tpu-bonsai.md}.

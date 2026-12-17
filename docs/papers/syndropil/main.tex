@@ -1,0 +1,434 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+\usepackage[margin=0.78in,top=0.85in,bottom=0.88in,columnsep=0.26in,headheight=13pt]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage[final]{microtype}
+\usepackage{graphicx,booktabs,array,tabularx,longtable,enumitem,caption,xcolor,fancyhdr,placeins}
+\usepackage[hyphens]{url}
+\definecolor{link}{HTML}{00574F}
+\usepackage[colorlinks,linkcolor=link,citecolor=link,urlcolor=link,bookmarksnumbered,pdfauthor={Ember Arlynx},pdftitle={What Can a Token Prove? Experiments in Confidential and Verifiable Neural Inference}]{hyperref}
+\usepackage{balance}
+\setlength{\emergencystretch}{1.5em}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt}
+\setlength{\intextsep}{9pt}
+\setlist{leftmargin=*,itemsep=1pt,parsep=0pt,topsep=3pt}
+\captionsetup{font=small,labelfont=bf,justification=raggedright,singlelinecheck=false}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+\newcommand{\ip}[2]{\langle #1,#2\rangle}
+\newcommand{\norm}[1]{\lVert #1\rVert}
+\newcommand{\F}{\mathbb F}
+\newcommand{\Z}{\mathbb Z}
+\newcommand{\R}{\mathbb R}
+\newcommand{\KL}{\mathrm{KL}}
+\newcommand{\fig}[3]{\begin{figure}[t]\centering\includegraphics[width=.99\linewidth]{figures/#1.pdf}\caption{#2}\label{fig:#3}\end{figure}}
+\pagestyle{fancy}\fancyhf{}
+\fancyhead[L]{\small\itshape What Can a Token Prove?}
+\fancyhead[R]{\small E. Arlynx}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{.3pt}
+\newcommand{\appchapter}{\clearpage}
+\begin{document}
+\twocolumn[\begin{@twocolumnfalse}
+\begin{center}
+{\LARGE\bfseries What Can a Token Prove?\\[3pt] Experiments in Confidential and Verifiable Neural Inference\par}
+\vspace{10pt}
+{\large Ember Arlynx\par}
+\vspace{4pt}
+{\small Technical report 0.1.0 \quad $\cdot$ \quad 16 December 2026}
+\end{center}
+\vspace{4pt}
+\end{@twocolumnfalse}]
+\thispagestyle{plain}
+\begin{abstract}
+\noindent
+We report an experimental investigation of confidential inputs, public verification of private weights, and exact decisions under approximate computation. The investigation spans algebraic constructions, executable proof systems, numerical counterexamples and end-to-end runs on a ternary language model. We organize the results by the statement a verifier can establish and the information it must receive.
+
+On Ternary Bonsai 2.5 27B, one substituted layer history changed 1,489,911 of 1,489,920 subsequent logit words while preserving every token. A separate client verified 1,280 encrypted projection calls on the public model with 339.5 MB of arithmetic payload after prefill. On a modified model, a private equilibrium reranker produced about 213 kB of evidence for 64 decisions, with public trunk replay still required. On a three-row private readout, two arguments for the same decisions traded a reduction from 10,304 to 2,080 bytes for an increase in verification time. We document failed constructions, their counterexamples and what remains useful under narrower assumptions. No experiment provides simultaneous input confidentiality and public verification of a fully hidden 27B checkpoint.
+\end{abstract}
+\section{Questions and experimental scope}
+Can a client delegate a large matrix product before the nonlinear inputs to later layers are known? Can an untrusted provider demonstrate that it used one model throughout an answer without publishing the model? Can an approximate execution establish an exact decision? These questions led to different constructions, sometimes on the same computation.
+
+We treat the results as a collection of studies. A reduction in the number of messages can increase verifier time. A reduction in arithmetic can increase wall time. An empirical match on every token can coexist with a different recurrent state. Reporting these outcomes together makes it possible to distinguish progress in one resource from a change in the question being answered.
+
+\paragraph{Organization.}
+Sections~\ref{sec:contracts}--\ref{sec:physical} define the interfaces, execution controls and semisymbolic compilation. Sections~\ref{sec:encrypted}--\ref{sec:cache} investigate encrypted linear outsourcing and block audits. Sections~\ref{sec:head}--\ref{sec:commit} cover numerical semantics and hidden models. Sections~\ref{sec:variational}--\ref{sec:adapter} cover variational certificates and an integrated private decision rule. The technical appendices give construction details. The experiment register includes additional work on accelerators, alternative arithmetics, proof systems and failure recovery.
+
+\section{Statements and threat models}\label{sec:contracts}
+Let $W$ denote a release, $p$ a prompt, $s_0$ an initial state, and $D$ a fixed decoding rule. Let
+\[
+ (a_t,s_{t+1})=F_{W,D}(s_t,p,a_{<t}).
+\]
+The specification includes numerical formats, rounding, ties and stopping. With sampling it also includes the source of randomness. The following interfaces use different information.
+
+\begin{enumerate}
+\item In \emph{public replay}, the verifier has the model and reconstructs the decisions.
+\item In \emph{confidential outsourcing}, the client can know $W$. The worker should learn no more about the input than specified metadata. The client can perform private consistency checks.
+\item In \emph{public verification of private weights}, the provider can know $p$. The verifier has an authenticated release commitment, the public statement and evidence of the result.
+\item In \emph{joint privacy}, the input must also be protected from the evaluator. Returning a hidden feature to the client changes the interface if the client is entitled only to the answer.
+\end{enumerate}
+
+A deterministic answer can be checked in parallel over its known prefix. Induct on the first possible incorrect token. All preceding inputs are correct, so computing the prescribed decision on that prefix detects the error. The final claim must be checked even though it is never consumed. This argument assumes a causal evaluator with the intended arithmetic. If a cache will be resumed, the verifier must also check the outgoing state or an adequate representation of it. A mathematical proof of an output does not establish which physical operations produced it.
+
+\subsection{What may be forgotten?}
+For a specified family $\mathcal C$ of future observations, put $x\sim x'$ when $c(x)=c(x')$ for every $c\in\mathcal C$. A label suffices for exact answers from retained state precisely when equality of labels implies this equivalence. For linear observations $S$ on a full vector space, appending linear evidence queries $E$ costs
+\begin{equation}
+ \operatorname{rank}\!\begin{bmatrix}S\\E\end{bmatrix}-\operatorname{rank}S
+\end{equation}
+additional dimensions, by the common kernel characterization. For finite sets, the minimum additional fixed label size in bits is the ceiling of the logarithm of the largest number of distinguishable classes within one original label. This argument fixes the original label. Storage elsewhere, recomputation and cryptographic commitments change the accounting.
+
+For example, suppose a continuation may give a nonnegative integer bonus of at most $B$ to one vocabulary item. Store the smallest bonus that makes each item win, clipped to $B+1$, with deterministic ties. This retains every allowed answer. Distinct clipped thresholds are distinguished by the smaller bonus. The single greedy ID would lose that distinction. A requirement to open any score individually refines the representation again.
+
+\subsection{Relation to prior work}
+Slalom~\cite{slalom} separates delegated linear work from local nonlinearities using trusted hardware. Braverman and Newman~\cite{braverman} study reusable preprocessing for delegated linear algebra. The server-side preparation in InsPIRe~\cite{inspire} motivates asking which request-independent work can remain with the evaluator. Our client-held consistency checks have a different verifier interface from a transferable proof.
+
+For public arguments, zkLLM~\cite{zkllm}, Sable~\cite{sable}, zk-Sable~\cite{zksable} and FlashProve~\cite{flashprove} expose distinct choices about arithmetic, model disclosure and proof aggregation. In particular hiding a batch trace with public weights does not solve the private checkpoint problem. We report our own wall times without dividing them by external systems' throughput for different tasks. Appendix~\ref{app:record} describes the evidence behind the measurements.
+
+\section{Semisymbolic computation}\label{sec:physical}
+We first considered whether all future activations could be returned together. Give every unresolved nonlinear output its own symbol $z_i$. With an extra coordinate for affine constants, the intervening linear operations yield
+\begin{equation}
+ g=Qx+Tz,\qquad z_i=f_i(g_i),
+ \quad T_{ij}=0\ \text{for }j\geq i
+\end{equation}
+on the gate rows, with additional final rows for the readout. Both matrices can be computed before the prompt. One reply can contain $Qx$. A client holding $T$ then solves the triangular system causally. Every activation-dependent scale, truncation or cache update must enter this representation or be performed locally.
+
+\paragraph{What did elimination buy?}
+A width-16 state in a synthetic 64-layer network reproduced 9,216 reads and outputs with 211,712 dependency coefficients instead of 29,229,056. These counts exclude $Q$. A second graph had 5,120 inputs, 64 square gates and four outputs over $\mathbb F_{65521}$. In that graph we varied which dependencies the client was allowed to resolve (Table~\ref{tab:ports}). The masked solve used trusted one-use preparation and a private check. All 68 returned reads agreed with the reference. Changing the sign of one gate input leaves its square and all scores unchanged. The reads distinguish models that the scores cannot distinguish.
+
+\begin{table}[t]
+\centering\small
+\caption{Causal partition of the 64-square graph. Counts exclude preparation. The first row still has 64 local nonlinear steps.}\label{tab:ports}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}rrrr@{}}
+\toprule
+Rounds & Local entries & Server entries & Online B\\\midrule
+1 & 2,272 & 348,160 & 10,376\\
+4 & 538 & 349,894 & 10,478\\
+8 & 250 & 350,182 & 10,494\\
+65 & 0 & 350,432 & 10,504\\\bottomrule
+\end{tabular*}
+\end{table}
+The dense control also has a representation obstruction. Its score decision function admits no nonzero additive period in its 68 independent base coordinates. Any factorization through a linear projection must keep all 68. A different class, scaled squaring without translation, closes on only 15 post-square powers in this field. These two constructions illustrate why gate count alone poorly predicts what can be batched.
+
+\paragraph{A second use for the compiler.}
+On a shared wire, the adjoint adds coefficients from all its consumers. Pulling a query backward through the linear pieces can remove intermediate openings. At a product, the values on both inputs and their relationship to the output remain obligations. In a synthetic replay, five projection proofs passed both with and without an intended SiLU operation. Omitting it changed 1,019 of 1,024 signed downstream inputs. Replay against the specified program rejected the different operation. The distinction between graph wiring and gate semantics recurs in Section~\ref{sec:cache}.
+
+\section{Public weights and confidential inputs}\label{sec:encrypted}
+\subsection{Experimental protocol}
+The main checkpoint is the PTQ1\_0 MTP file of Ternary Bonsai 2.5 27B~\cite{bonsai}. The trunk has 48 recurrent and 16 attention layers, four fused projections per layer and a 248,320-way readout. Unless stated, the drafter is disabled, decoding is greedy, and we continue through end-of-sequence markers to a fixed length. The portable computation uses 128-entry weight groups, ten-bit signed activation integers, a shared column scale with seven-bit group factors and a recurrent buffer of width eight. We separate comparisons of this function from tests of other numerical contracts.
+
+The client computes the nonlinear operations and retains the activation scales and recurrent state. The untrusted worker applies 256 public integer matrices. A prepared key-switching correction $M$ lets the worker answer an encrypted row $b$ by a matrix scan. Suppressing the ring indexing, the three-probe private check has the form
+\begin{align}
+ b^*&=bW+M,\\
+ \langle\rho,b^*\rangle&=\langle W\rho,b\rangle+\tau,
+ &\tau&=\langle\rho,M\rangle.
+\end{align}
+The buyer independently derives the tags from the private adjoint and public upload. Testing the second equation at $b=0$ checks the prepared correction without encrypting a query. This permits the buyer to compute only the scheduled decryption phases and discard the large adjoint and public polynomial from working memory. Every actual reply must still pass before phase use.
+
+\fig{memory}{Primary buyer arithmetic payload for the 256 matrices. The full-epoch comparator is an array count. The three smaller values count live entries in the new implementation, excluding the diagnostic key and allocator overhead.}{memory}
+\subsection{The nine-position experiment}
+Five prompt positions followed by four additional positions produced five decisions. We used two independently sampled sessions under the experimental Everyday80 profile, partitioning the matrices between the keys. Alternate-key checks used disjoint slots. The client reserved each slot before sending a query and retired the corresponding verifier on an invalid reply. Simulation of this public workload tests arithmetic and data movement. It provides no empirical proof of semantic security.
+
+All 1,280 ordinary calls and 35,094,528 rescaled outputs matched independent local computation. Repeating the last row under the other key agreed at every matrix. A reused slot failed. A wrong-key correction at the final projection retired the group.
+
+Let $K=2{,}162{,}688$ and $N=3{,}899{,}392$ be the total input and output coordinates per position over the trunk. With $r$ live rows and three probes, the primary payload in bytes is
+\begin{equation}
+ 8\left[3(K+N)+r(K+N+768)\right].
+\end{equation}
+It fell from 582.0 MB to 339.5 MB after the five-row prefill (Figure~\ref{fig:memory}). The latter value rises to 388.2 MB including diagnostic rows. The helper peaked at 759,872 KiB. Resident memory stayed near 704,056 KiB even as arrays were released. The driver still held the model for the audit. These are not measurements of a phone client.
+
+\begin{table}[t]
+\caption{Public-weight encrypted run. The independent audit and alternate-key checks are included in generation. The clear reference used the same decisions with different kernels.}\label{tab:cold}
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lr@{}}
+\toprule
+Stage & Seconds\\\midrule
+Fresh preparation, partial public cache & 523.51\\
+Buyer and worker readiness & 45.87\\
+Instrumented generation & 13.05\\
+\quad Independent audit within generation & 6.19\\
+\quad Alternate-key checks within generation & 0.40\\
+Separate clear generation & 8.38\\\bottomrule
+\end{tabular*}
+\end{table}
+
+The fresh preparation in Table~\ref{tab:cold} used an integrated Radeon 890M to rebuild 192 matrices and reused 64 trusted public digit tables. Subtracting the two controls yields 6.46 s of generation by accounting. The paths differ in kernels, process layout and cache state. The experiment provides no independent cold-start or end-to-end speedup claim. Local pipes carried 155.72 MB up and 280.76 MB down for ordinary requests. A 20 ms propagation delay alone would add 5.12 s per 256-call decode pass.
+
+\subsection{Smaller operations and larger costs}
+Extracting the 3,899,392 column maxima without expanding all the trits cut the warmed buyer scale stage from 10.06 s to 0.50 s. Replaying a pinned 7.8 MB cache took 16 ms. In the compiler, transposing packed blocks before expansion and fusing norm computation reduced a separate stage from 77.74 s to 4.25 s. Neither measurement includes the key-switching preparation.
+
+We also tried learning parity with noise (LPN) to generate corrections for a different masked protocol. A dimension-512 construction predicted 30.75\% of the direct multiply-add count. On two disjoint sets of sixteen real matrices, five trials each, it was 1.67--1.86 times slower than batched direct preparation. Memory access and wide field operations matter. The projected hint table alone occupies 7.99 GB.
+
+\section{Repeated checks and block execution}
+\subsection{When replay can be batched}
+A long fixture used seven prompt IDs and 64 decisions. We compared all 15,892,480 logit words, 22,937,600 hidden words and final state across serial and grouped execution. A packed CPU kernel shares each decoded weight vector over up to eight rows. Two signed digits represent each ten-bit activation. Exact corrections remove the weight bias. The final signed integer product fits the declared accumulator.
+
+\begin{table}[t]
+\caption{The same 64 portable decisions on a shared Ryzen host. One observation per width. Packing the trunk costs 8.57 s and 6.29 GB separately. Wider calls use the answer as input.}\label{tab:replay}
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Schedule & Calls & Projections (s) & Total (s)\\\midrule
+Stock serial & 16,384 & 32.43 & 46.75\\
+Packed serial & 16,384 & 10.89 & 24.82\\
+Packed 4 & 4,096 & 5.06 & 18.57\\
+Packed 8 & 2,048 & 4.21 & 16.70\\
+Packed 16 & 1,024 & 3.97 & 16.65\\
+Packed 64 & 256 & 3.65 & 16.04\\\bottomrule
+\end{tabular*}
+\end{table}
+Holding the packed implementation fixed isolates a $1.55\times$ gain from knowing the sequence (Table~\ref{tab:replay}). In two subsequent paired trials a packed head reduced its own time from 1.85--1.88 s to 0.17 s. The extra memory was 329 MB. Whole replay improved in one pair and slowed slightly in the other.
+
+A different native Vulkan path replayed one answer in 2.25 s against 6.42 s to generate it. All 64 IDs matched despite 15,644,064 different logit words. Two of twelve additional prompts diverged under batching, reproducibly on their respective schedules. That replay schedule cannot verify the serial arithmetic exactly.
+
+\subsection{What a time axis contributes}
+Let $E=Y-XW$ denote a fixed table of pre-rounding errors. Rows are token positions. A Freivalds check~\cite{freivalds} draws a uniform vector $v$ on the output axis after binding $E$.
+\begin{proposition}\label{prop:rank}
+Over $\F_p$, let $r=\operatorname{rank}E$ and let $u,v$ be independent and uniform, including zero. Then
+\begin{align}
+ \Pr[Ev=0]&=p^{-r},\\
+ \Pr[u^\top Ev=0]&=p^{-1}+(1-p^{-1})p^{-r}.
+\end{align}
+At most $T-r$ distinct field elements $q$ satisfy
+$(1,q,\ldots,q^{T-1})E=0$ for a matrix with $T$ rows.
+\end{proposition}
+\begin{proof}
+The right kernel has codimension $r$. Conditional on $Ev\ne0$, the scalar test imposes one equation on $u$. For the last claim, any collection of at most $T$ power vectors at distinct points is independent by the Vandermonde determinant. All vanishing vectors lie in the left kernel of dimension $T-r$.
+\end{proof}
+\fig{rank}{Ranks of the pre-rounding error tables on one 64-decision run. The dense substitutions differ in only one scale bit per affected group. A one-column substitution remains rank one on every matrix.}{rank}
+We dropped the low bit of the seven-bit group coefficients on the original inputs of each matrix. The nominal model alone advanced. This changed 249,545,834 of 249,561,088 integer outputs. Over $p=2^{31}-1$, 255 of 256 tables reached rank 64. The first reached 48, matching the number of distinct input IDs before mixing (Figure~\ref{fig:rank}). Two runs agreed. An independent scalar implementation checked 32,768 differences.
+
+\paragraph{Post-commitment frequency folding.} A finite $\mathcal Z$-transform commutes with shared linear maps. For $v(q)=(1,q,\ldots,q^{T-1})$, it suffices to compare $v(q)Y$ with $(v(q)X)W$ at a fresh point subject to the bound above. A constant sum lost eight output coordinates in the fixture. Two fresh points agreed with independent reconstruction on 3,899,392 transformed coordinates. A digest alone cannot answer the resulting late query. Appendix~\ref{app:frequency} gives the frequency census, the pilot channels and the streaming limitation. The implementation retains tables. A deployed proof would need authenticated evaluations or replay.
+
+For disjoint output strips with independent probes, testing every row gives exponent $\sum_g\operatorname{rank} E_g$. On 24 actual readouts the median times over 18 runs were 330 ms for one full probe, 316 ms for four strips and 1,234 ms for four full probes. All four strips detected an exchange of two genuine rows. A one-column change still touches only one strip.
+
+\paragraph{Probe lifetime.}
+Fix the provider's tape independently of a secret tuple of $k$ probes. Assume every reply is checked with the same complete tuple, only the verdict is visible, correct claims always pass, decisions are serialized and rejection retires the tuple. The first false claim on the ideal path is independent of the probes. Every successful false acceptance must pass that first test. Thus the lifetime error is at most $p^{-k}$ for a nonzero field discrepancy. With verdict-only retries, union-bound over the false claims on the ideal path. The Lean proof also treats selective abort. Neither argument licenses reuse of a mask slot, disclosure of internal probe responses or restoration of retired state.
+
+\section{Causal links and sampled audits}\label{sec:cache}
+We selected two seven-ID prompts differing at one index. Both generated four identical decisions. After the cut, replacing A's cache with B's gave five more identical choices, then token 328 displaced 7276. Replaying the second chunk from the supplied B state passed bit for bit. A separate intervention replaced only layer 37's cache while retaining all other layers' A histories.
+
+\fig{seam}{Each colored cell marks a difference on all six suffix positions. In B and C only the cache of layer 37 changed. Propagation through the remaining layers did not create new invalid transitions.}{seam}
+We fixed 65 ordered digests over complete two-part boundary streams, checked the embedding and applied the head locally. For each of the 64 possible layer challenges we independently reconstructed that layer's cache from the beginning of its claimed input stream. The checker compared its output digest to the next commitment. One opening was 327,680 bytes. The median local check took 54.1 ms for the full cross, excluding model loading, transport and the head.
+
+The complete cross failed at all 64 layers. The layer-37-only change preserved all ten token IDs but changed 1,489,911 of 1,489,920 suffix logit words and 27 layer boundaries. Only layer 37 failed its own transition test (Figure~\ref{fig:seam}). For $b$ bad layers among 64, sampling $k$ distinct layers catches at least one with probability
+\begin{equation}
+ 1-\binom{64-b}{k}/\binom{64}{k}.
+\end{equation}
+With $b=1$ and $k=8$, detection is only $1/8$. This assumes binding before selection. All data were available locally. The experiment implements no hidden opening protocol.
+
+In two additional whole-model runs, twelve frequency moments located the six actual residuals at layer 37 by Prony inversion. A distinct 19-entry signal had the same moments. An independent challenge detected that difference (Appendix~\ref{app:frequency}).
+
+Inspired by work on manifold steering~\cite{steering}, a second test fitted a direction to one prompt and applied it to a different twelve-decision trace after layer 55. A sustained displacement changed 2,979,813 of 2,979,840 logits without changing the winners. A pulse of equal energy flipped one. A compensating change kept that flip while nearly restoring the signed mean. These paired interventions test observability. They do not justify a detector based on naturalness or an assumption that every changed coordinate is independently faulty.
+
+\section{Readout, rounding and exclusion}\label{sec:head}
+For a fixed public trunk input, the output head has a separate scale per vocabulary entry. On this checkpoint the column scales are exact multiples of $2^{-38}$. Absorb their integer numerators into ticks $v_j$ and keep the activation scale in a common monotone conversion $F$. It includes the runtime's binary64 multiplication and binary32 cast. Two distinct ticks can give the same score.
+
+\begin{proposition}[First-index winner]
+Suppose a proposed interval $[L,U]$ lies in the tick domain, $F(L)=F(U)$ and $L$ is the first tick with that value. A sufficient condition for candidate $c$ to win is
+\begin{align}
+ v_c&\ge L, &
+ v_j &\le \begin{cases}L-1&j<c,\\U&j\ge c.\end{cases}
+\end{align}
+Every correct winner admits such an interval.
+\end{proposition}
+\begin{proof}
+The inequalities put the winner in the interval. Earlier IDs lose strictly. Later IDs can at most tie. For the converse take the entire rounding cell of the winning score.
+\end{proof}
+
+Removing the lower bound permits a cell above every realized score. In the recorded control a runner-up then passed every upper test. An interval argument has to prove exclusion of omitted rows as well as membership of included rows.
+
+\paragraph{Costs on 72 recorded decisions.}
+A dense signed-eight-bit pass with authenticated scores required only 29 additional exact row references. The joint Merkle opening for the 24 distinct rows was 33,924 B. The coarse scores still occupied 71,516,160 B. Two 12-bit limbs were inadequate for 17,879,011 of 17,879,040 upper gaps in the exact scaled comparison. Subsequently we checked a 56-bit bound on the head gaps under the pinned coefficient ranges. The augmented cost of authenticating digits, comparing scores and verifying the readout input is material even when few rows survive.
+
+At fixed activation scale, 62 of the 72 decisions were invariant under every legal one-tick change per input coordinate. None of the three 24-decision sequences was certified throughout. Restricting those changes to any 19 coordinates preserved all 72 decisions. Twenty coordinates sufficed to flip one. These results concern the final 5,120-vector, without a bound on the error accumulated in producing it.
+
+\paragraph{When scales are private.}
+The public-weight buyer held a 7.8 MB scale cache. With closed weights, a scale can be an additional observation about the operator. Hiding the scale commitment cannot hide a value independently disclosed to the client. In a clear arithmetic audit of the public trunk, a 24-bit significand and four-bit exponent per column sufficed to reproduce every rescaled output in the five-decision run. A single common denominator $2^{47}$ exceeded the centered 61-bit range on 239 actual values. The intermediate rounding order matters. The narrower factorization still exceeds the current encrypted message window on worst-case bounds. We therefore treat private rescaling and encrypted transport as separate obligations.
+
+\section{Evidence for a hidden readout}\label{sec:commit}
+The first construction links a hidden row and a private scale at registration. Write $C=\langle G,w\rangle+bH$ and $S=sU+rH$ for commitments with independent generators. The effective row has commitment
+\begin{equation}
+ E=sC+(b'-sb)H=\langle G,sw\rangle+b'H.
+\end{equation}
+Prove knowledge of the same $s$ in both representations and bound the scale. Establish trits as differences of bits. Future decisions can then use $E$ directly under this integer contract. Appendix~\ref{app:hidden} describes the arguments and the knowledge assumption at their interface~\cite{hyrax,bulletproofs}.
+
+\subsection{Two arguments for the same 64 decisions}
+Three rows of 5,120 signed trits have secret scales in $[1,255]$. Each public input is a deterministic function of the prompt and preceding IDs. The output is the first maximum of the signed 32-bit dots divided by 256 and floored. This is a controlled classification task. It does not use the floating-point vocabulary rule of Section~\ref{sec:head}.
+
+The first argument commits to each score and quotient. It folds times and rows into a logarithmic opening. An aggregate range argument consumes the very same score points. In the second argument the provider commits to a bit vector, then proves a single folded evaluation. Add $B=2^{31}$ to the signed scores. For one position, let $q$ be the 24-bit quotient for candidate $c$ and impose
+\begin{equation}
+ s_j+B=256q+\begin{cases}-1& j<c,\\255&j\ge c\end{cases}-g_j.
+\end{equation}
+All losing gaps $g_j$ are unsigned 32-bit values. Eight bits for $g_c$ put the winner inside the claimed cell. This costs 32 bits per row on average. The bit commitment must precede the time and row challenges.
+
+\begin{table}[t]
+\centering\small
+\caption{Same 64 positions, three hidden rows and 64 labels. Single runs. The first argument used a Rust range helper. The second used Python calling libsodium. Enrollment is separate.}\label{tab:proof}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Proof structure & Bytes & Prove (s) & Verify (s)\\\midrule
+Per-score points & 10,304 & 3.562 & 0.930\\
+Folded vector & 2,080 & 5.540 & 1.604\\\bottomrule
+\end{tabular*}
+\end{table}
+
+The same labels were accepted in both experiments (Table~\ref{tab:proof}). An additional registration experiment checked signed trits and scale bounds with 3,488 proof bytes before any inference. The folded decision proof cut communication by a factor of 4.95 while increasing verification time. Its verifier still handles two generator families linear in the padded bit count. At 248,320 rows and 64 positions this design alone would require 1,073,741,824 generator terms. The algebraic controls do not constitute a joint adaptive zero-knowledge or Fiat--Shamir security proof.
+
+\section{Variational certificates}\label{sec:variational}
+We explored whether one can prove a decision without identifying every intermediate value of the reference execution. An exact solution to a relaxed problem is useful only if all admissible optima agree on the required observation.
+
+\begin{theorem}[One-sided relaxation]
+Fix a sequence of isometries $U_t$. Let $x_{t+1}=|U_t x_t|$ and let the proposal start at $y_0=x_0$. Require $y_{t+1}\ge\pm U_t y_t$ coordinatewise. For every prefix $t$,
+\begin{equation}
+ \norm{x_t-y_t}_2^2\le D_t=\norm{y_t}_2^2-\norm{x_0}_2^2.
+\end{equation}
+Every gate is exact if $D_T=0$. A candidate coordinate with positive lead $m$ over every rival is the unique reference winner if $m^2>2D_t$.
+\end{theorem}
+\begin{proof}
+Write $z=U_t y_t$ and $y'=y_{t+1}$. The energy increment is $\sum_i(y'_i-z_i)(y'_i+z_i)\ge0$. Vanishing total forces equality at every gate. The overlap satisfies
+\[
+ \ip{x_{t+1}}{y_{t+1}}\ge\ip{|U_tx_t|}{|U_ty_t|}
+ \ge\ip{x_t}{y_t}.
+\]
+Expand the squared distance and use the initial overlap. For a coordinate contrast $e_c-e_j$ the norm is $\sqrt2$. Cauchy--Schwarz bounds its change by $\sqrt{2D_t}$.
+\end{proof}
+
+For a general linear readout use the norm of each row difference instead. Under token feedback this argument applies until the first possible different choice, provided the same operators are selected on every preceding decision. The fixed-operator real relaxation is convex and its unique optimal trajectory minimizes terminal energy. The argument does not extend to an arbitrary union over policies or private weights as optimization variables.
+
+\subsection{Where conservation fails}
+If $U$ is a contraction that loses information, enlarging one coordinate can cancel another at the next layer. For example let $x_0=(1,0)$, $U_0=I$ and
+\[
+ U_1=\tfrac12\begin{pmatrix}1&-1\\0&0.1\end{pmatrix}.
+\]
+The relaxation permits $y_1=(1,1)$. The final squared norm can then be $0.0025$ against $0.25$ on the exact path. In Appendix~\ref{app:budgets} we use Fenchel--Young gaps for proximal gates and distinguish projection from reflection. For signed pair sorting, $h+l=a+b$ and $h\ge a,b$ give the surplus $2(h-a)(h-b)$. Reflection through the ordered cone projection implements the comparator~\cite{groupsort}.
+
+In a 64-layer integer control with 64 draws, a change that passed all local inequalities altered the third ID and raised energy from 10,723 to 10,734. An exchange preserved energy but failed a local bound. In a separate 32-step hidden proof, two inequalities per gate plus endpoint norms required 30,620 circuit rows versus 29,024 for direct absolute values. A simpler certificate need not be cheaper in binary gates.
+
+\subsection{Proving just the remaining comparisons}
+\fig{bounds}{The same 128 synthetic inputs at eight precisions. After accounting for forced rounding, only the unresolved rivals are examined by a backward bound. The high-precision oracle is used for evaluation.}{direction}
+We applied 64 layers of signed Walsh mixing and pair sorting at width 128. Rounding the high member up and the low member down moves an odd pair by half a tick per coordinate. With $M$ odd pairs across $L$ layers, separate accounting for these steps gives squared error at most $LM/2$ by nonexpansiveness and Cauchy--Schwarz. This requires proof of the pre-round order and parity.
+
+A backward comparison starts with the rival-minus-winner direction. When the input order is certain, permute its two coefficients. Otherwise use an affine upper bound on the hinge correction over the feasible interval, then apply the transposed mixer~\cite{crown}. At eight fractional bits the scalar energy test certified 16 of 128, separate rounding certified 124 and four backward comparisons resolved the rest (Figure~\ref{fig:direction}). At two bits, all IDs agreed but 7,745 backward layer visits improved coverage only from six to seven.
+
+\section{Certifying equilibria}\label{sec:eq}
+For a contraction of constant $k<1$, a residual $\norm{y-F(y)}$ bounds distance to the fixed point by division by $1-k$. A strong monotonicity constant of a different operator cannot be substituted without proof.
+
+Suppose $0\in A(x)+\partial\psi(x)$, where $A$ is $\mu$-strongly monotone and $\psi$ is proper, closed and convex. A skew component is permitted. For feasible $y$, evaluate $A(y)$ once and form
+\begin{align}
+ g(t)&=\psi(t)+\ip{A(y)}{t-y}+\mu\norm{t-y}^2,\\
+ z&=\arg\min_t g(t),\qquad G=\psi(y)-g(z).
+\end{align}
+The supporting plane with slope $-A(x)$ and strong monotonicity give $g(x)\le\psi(y)$. Strong convexity at $z$ gives
+\begin{equation}
+ \mu\max\{\norm{x-z}^2,\norm{y-z}^2\}\le G.
+\end{equation}
+A positive lead $m$ at $z$ therefore certifies the same maximizing coordinate for $x$ and $y$ when $\mu m^2>2G$. Computing $z$ can be easy for a projection onto the nonnegative orthant. General proximal operations have their own costs~\cite{mondeq,fenchel,fitzpatrick}.
+
+On an eight-coordinate control with skew coupling, two fractional bits and 32 projected steps, 507 of 512 proposed winners matched the exact solution. The corrected literal residual test certified 263, the inclusion residual 436 and the shifted gap test 480. All 480 had inexact states. Dividing the raw unit-step fixed-point residual by $\mu$ accepted a wrong winner on a separate input. A unique equilibrium can exist without any scalar energy whose gradient is $A$.
+
+\section{A public trunk with a private decision rule}\label{sec:adapter}
+We tested the equilibrium construction in a complete workflow. This changes the model. The public Bonsai engine ranks the top 128 finite logits, taking the lower vocabulary ID first on ties. Let $u_i$ be the signed byte obtained by rounding $127-24(s_{\max}-s_i)$ to nearest with ties away from zero, then clipping. The release contains 128 private signs $d_i$ indexed by rank. The provider proves a decision of the real equilibrium $2v=G(v)$ in units of $1/256$, where
+\begin{equation}
+ G_i(y)=\max\{0,256u_i+d_i y_{(i+1)\bmod128}\}.
+\end{equation}
+The signs are untrained and reproducible from public test seeds. They exercise witness handling. These fixtures establish neither language quality nor secrecy of the test vectors.
+
+\paragraph{Private circuit.}
+A salted SHA-256 release digest binds the same sign wires used in all applications. For a proposed unsigned 15-bit vector $y$, the circuit checks $r=2y-G(y)$ in $[-2,1]$ by sign extension and derives $R=\norm{r}_\infty$ from the two-bit codes. Since $G$ is nonexpansive,
+\[
+ 2\norm{y-v}_\infty\le R+\norm{y-v}_\infty.
+\]
+A lead strictly above $2R$ suffices. The runner-up computation retains multiplicity. The public winning rank determines which vocabulary ID enters the next input. Generation used 15 simultaneous rounded iterations. The proof admits any witness passing the residual and margin tests. A complete tie produces no certificate.
+
+The original conservative test always charged four ticks. It stopped at decision 32 of the first release. The two best coordinates were 18,740 and 18,736. Independent rational iteration showed that the witness was already the exact fixed point. Charging the actual $R=0$ admitted it. On each release the residual radii $0,1,2$ occurred 46, 17 and one time, respectively.
+
+\begin{table}[t]
+\caption{Aggregate cost for 64 decisions. Medians over three jobs on an M2 Max, two workers. The proof timer excludes public replay, graph construction and process startup.}\label{tab:ring}
+\centering\small
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+Seed & Width & Total bytes & Issue ms & Check ms\\\midrule
+1 & 1 & 4,876,448 & 2,584 & 437\\
+1 & 8 & 1,087,584 & 594 & 109\\
+1 & 64 & 213,292 & 631 & 181\\
+2 & 1 & 4,879,360 & 2,574 & 436\\
+2 & 8 & 1,087,280 & 596 & 110\\
+2 & 64 & 213,236 & 517 & 175\\\bottomrule
+\end{tabular*}
+\end{table}
+
+\paragraph{Independent reconstruction.}
+The buyer reconstructed 41,216 bytes of ordered inputs and candidate lists from the fixed model, prompt and 256-byte answer. Every group bound the same complete table, release, job nonce and answer. The measurement therefore compares proof grouping after the answer is known. It does not give streaming finality.
+
+The choices differed from the public top rank on 17 and 14 of the actual prefixes respectively. The graphs used the Standard128 slab profile. In the first whole graph, 1,241,536 rows cost an additional 207 ms to construct at issuance and 200 ms for verification. Eight-draw groups verified fastest in aggregate (Table~\ref{tab:ring}). A separate Mac-issued 214,076-byte receipt passed on Linux in 28.19 s including checkpoint hashing, loading and packing, with 14.65 s in replay and 173 ms in proof checking. A different final choice, a different job, crossed groups and an omitted group were rejected.
+
+\paragraph{Scope of the split.}
+The verifier must compute the public part independently. Putting a small private module early in the trunk can make all downstream public-weight activations depend on the secret. Inserting a rank-eight correction at the first feedforward output leaves 268,656,640 potentially hidden projected entries over the remaining 70-position trace. A small private parameter fraction alone gives no corresponding bound on proof volume.
+
+\section{Coding, memory and alternative interfaces}
+\paragraph{Public signals.}
+Three allowed trit changes preserved two public linear moments for every input but changed an actual projection by $(-2121,4242,-2121)$ on three coordinates. In a different test, none of 322,048 recorded feedforward tiles intersected any of 64 tested real Walsh subspaces inside their original rounding cells. A modulo-three repair preserved all 37 observed teacher-forced winners while admitting changes by multiples of three. A synthetic convolution rounded in a different basis preserved fourteen checks on 78,336 tiles. That alternative computes a different function.
+
+\paragraph{Rounding and reversal.}
+A single rounded reciprocal square root would have rejected 313 of 1,157 live normalization factors. Integer midpoint checks for the separately rounded square root and reciprocal reproduced all 5,923,840 outputs. Reversing the sum of squares changed intermediate results even when the final cast hid them. Accumulated decay in a recurrent mixer rounded to zero on 521 of 16,128 noninitial head flushes. Selective reconstruction restored 384 tested layer boundaries, reducing retained payload from 317.33 to 187.08 MiB while reverse time rose from 2.15 to 2.22 s. The active state is excluded.
+
+\paragraph{Other scales and trust models.}
+The register preserves earlier work on smaller Qwen models, encrypted generation across processes, accelerator calibration and code-based arithmetic. A 24-layer Qwen3.5-0.8B experiment produced one decision after 16 prompt tokens, a 2,491,203-byte proof and a 38.10 ms verification time. Online proving took 212.46 s and auxiliary evaluations were visible. A 2B deployment exercised consecutive encrypted decisions and recovery, which tests a different property from hidden witness proofs. We retain the distinct scales and outcomes because one token rate cannot describe these experiments.
+
+\section{Limitations and open problems}
+The experiments distinguish a private linear check, a public proof of a registered relation and assurance about a physical execution. A correct output can still carry information about the model. A hiding commitment cannot undo disclosure of raw intermediate features. Timing, fallback, session length, availability and machine custody remain separate from the successful answer relation.
+
+Our strongest end-to-end measurements apply to narrow interfaces. The encrypted public trunk still pays for preparation, network dependencies and local nonlinear computation. The private decision experiment still requires public replay. A short argument for three secret rows does not give a practical verifier for the full vocabulary. The proposed proof compositions require additional knowledge, privacy and challenge-order arguments.
+
+Three questions remain especially useful for future experiments. How much linear preprocessing can be shared without disclosing the private model or reusing a one-time mask? When can a cheap certificate establish a decision even on a long continuation? Which intermediate quantities must be retained, reconstructed or hidden to answer a challenge that arrives after generation? The technical appendices detail our attempts, including controls that rule out simple answers.
+
+\paragraph{Acknowledgments and disclosure.}
+Ember Arlynx directed the work. OpenAI Codex and collaborating AI agents assisted with derivations, code, experiments, analysis and writing. Suggestions from other language models also informed the hypotheses tested. This is a working paper without external peer review or a production security audit.
+
+\FloatBarrier
+\begingroup
+\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1.5pt}
+\bibitem{slalom} F. Tramèr and D. Boneh. \href{https://arxiv.org/abs/1806.03287}{Slalom: Fast, Verifiable and Private Execution of Neural Networks in Trusted Hardware}. ICLR, 2019.
+\bibitem{braverman} M. Braverman and S. Newman. \href{https://arxiv.org/abs/2502.13060}{Practical Secure Delegated Linear Algebra with Trapdoored Matrices}. arXiv:2502.13060, 2025.
+\bibitem{inspire} R. Akhavan Mahdavi, S. Patel, J. Y. Seo, and K. Yeo. \href{https://eprint.iacr.org/2025/1352}{InsPIRe: Communication-Efficient PIR with Server-side Preprocessing}. IACR ePrint 2025/1352.
+\bibitem{zkllm} H. Sun, J. Li, and H. Zhang. \href{https://arxiv.org/abs/2404.16109}{zkLLM: Zero Knowledge Proofs for Large Language Models}. arXiv:2404.16109, 2024.
+\bibitem{sable} T. Solberg. \href{https://arxiv.org/abs/2611.14083}{Sable: A Small-Field Sumcheck Argument for Bit-Exact Inference of Large Language Models}. arXiv:2611.14083, 2026.
+\bibitem{zksable} T. Solberg. \href{https://arxiv.org/abs/2612.01392}{zk-Sable: Per-Client Zero-Knowledge Proofs of Batched, Bit-Exact LLM Inference with Open Weights}. arXiv:2612.01392, 2026.
+\bibitem{flashprove} R. Rinberg et al. \href{https://www.anthropic.com/research/provable-inference}{FlashProve: An Open-Source Library for Provable Inference}. Technical report, 2026.
+\bibitem{bonsai} PrismML. \href{https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/tree/28a7093cc25bc151cc2b284c5570f12ce343fdcf}{Ternary Bonsai 2.5 27B GGUF, PTQ1\_0 MTP}. Checkpoint and digest in Appendix~\ref{app:record}.
+\bibitem{freivalds} R. Freivalds. \href{https://dblp.org/rec/conf/mfcs/Freivalds79.html}{Fast Probabilistic Algorithms}. MFCS, 1979.
+\bibitem{hyrax} R. S. Wahby et al. \href{https://eprint.iacr.org/2017/1132}{Doubly-efficient zkSNARKs without Trusted Setup}. IEEE S\&P, 2018.
+\bibitem{bulletproofs} B. Bünz et al. \href{https://eprint.iacr.org/2017/1066}{Bulletproofs: Short Proofs for Confidential Transactions and More}. IEEE S\&P, 2018.
+\bibitem{groupsort} C. Anil, J. Lucas, and R. Grosse. \href{https://proceedings.mlr.press/v97/anil19a.html}{Sorting Out Lipschitz Function Approximation}. ICML, 2019.
+\bibitem{crown} H. Zhang et al. \href{https://arxiv.org/abs/1811.00866}{Efficient Neural Network Robustness Certification with General Activation Functions}. NeurIPS, 2018.
+\bibitem{mondeq} E. Winston and J. Z. Kolter. \href{https://arxiv.org/abs/2006.08591}{Monotone Operator Equilibrium Networks}. NeurIPS, 2020.
+\bibitem{fenchel} M. Blondel, A. F. T. Martins, and V. Niculae. \href{https://arxiv.org/abs/1901.02324}{Learning with Fenchel-Young Losses}. JMLR, 2020.
+\bibitem{fitzpatrick} S. Rakotomandimby et al. \href{https://arxiv.org/abs/2405.14574}{Learning with Fitzpatrick Losses}. arXiv:2405.14574, 2024.
+\bibitem{radio} L. Arola-Fernández, A. Khadraoui and A. Arenas. \href{https://arxiv.org/abs/2611.13146}{Everything in its right place: attention is a radio head}. arXiv:2611.13146, 2026.
+\bibitem{fountain} M. Krohn, M. J. Freedman and D. Mazières. \href{https://www.scs.stanford.edu/mfreed/research/authcodes-ieee04.html}{On-the-Fly Verification of Rateless Erasure Codes for Efficient Content Distribution}. IEEE S\&P, 2004.
+\bibitem{prony} M. Giesbrecht, G. Labahn and W.-s. Lee. \href{https://cs.uwaterloo.ca/research/tr/2002/23/CS-2002-23.pdf}{Prony and Ben-Or/Tiwari methods for sparse interpolation}. Waterloo technical report CS-2002-23, 2002.
+\bibitem{product} H. Randriambololona. \href{https://arxiv.org/abs/1305.4840}{An upper bound of Singleton type for componentwise products of linear codes}. arXiv:1305.4840, 2013.
+\bibitem{sheaf} U. A. First and T. Kaufman. \href{https://arxiv.org/abs/2403.19388}{Cosystolic Expansion of Sheaves on Posets with Applications to Good 2-Query Locally Testable Codes and Lifted Codes}. arXiv:2403.19388, 2024.
+\bibitem{steering} D. Wurgaft et al. \href{https://arxiv.org/abs/2605.05115}{Manifold Steering Reveals the Shared Geometry of Neural Network Representation and Behavior}. arXiv:2605.05115, 2026.
+\end{thebibliography}
+\endgroup
+\onecolumn
+\appendix
+\newgeometry{twocolumn=false,top=.92in,bottom=.93in,left=.95in,right=.95in,headheight=13pt}
+\input{record}
+\appchapter\input{semisymbolic}
+\appchapter\input{encrypted}
+\appchapter\input{hidden}
+\appchapter\input{budgets}
+\appchapter\input{frequency}
+\appchapter\input{register}
+\end{document}

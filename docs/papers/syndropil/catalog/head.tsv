@@ -1,0 +1,14 @@
+Greedy readout	After a dense 8-bit pass, 84 exact row products sufficed to recover all 72 greedy choices on three Bonsai 27B trajectories. No draw needed more than 3.	docs/notes/cox-decision.md
+Interval query order	On 72 greedy draws, opening the row with the highest upper bound as needed cost 30 exact queries. The optimum given the same intervals was 29.	docs/notes/interval-strategy.md
+Shared row openings	For 72 decisions, 29 references reduced to 24 distinct rows. Sharing Merkle paths cut the proof from 47,444 to 33,924 bytes. Coarse scores added 71,516,160 bytes.	docs/notes/head-anchor.md
+Rounded winner checks	Integer scaling reproduced 17,879,040 logits bit for bit. The bounds rejected all 72 runners-up. Omitting the lower bound let a false claim pass on the first draw.	docs/notes/band-head.md
+Seeded sampling	At temperature 1 the interval sampler matched all 72 reference draws on fixed prefixes. It used 31 exact row products after the dense pass and none on 54 draws.	docs/notes/certified-sample.md
+Static vocabulary clusters	All 1,024 learned clusters survived all 72 greedy queries. Even the best of three partitions with individual radius bounds saved only 0.174% of row products.	docs/notes/cluster-head.md
+Sphere pruning limit	A packing of 6,554 row directions forced at least 2,765 survivors on one of two captured inputs for any fixed assignment to 1,024 Euclidean spheres.	docs/notes/cluster-lower-bound.md
+Entropy and pruning	With true cluster maxima supplied, raising temperature from 1 to 4 raised mean entropy from 0.434 to 12.231 nats and cut mean row visits from 149.96 to 9.04.	docs/notes/entropy-head.md
+Group energy checks	Moving energy between groups preserved the total and let the runner-up win on all 72 draws at each of 4 group sizes. Private weighted checks rejected all 288 edits.	docs/notes/head-certificate.md
+Adaptive energy game	In a four-round F7 game, false acceptance was (1776/2401)³ with three independent lanes, 1776/2401 with shared coins and 1 if all last challenges leaked early.	docs/notes/energy-game.md
+Refinement privacy	Three prompts gave the same first output token. With groups of 32, counts of 3,633, 2,639 and 6,561 exact row products distinguished the prompts in this set.	docs/notes/private-winner.md
+Sparse layer audit	Using 8-bit activations only in layer 37 preserved all 5 greedy tokens but changed the logit digest. Replay found 1 invalid transition among 64 layers.	docs/notes/sparse-bonsai.md
+Polynomial row checks	In an 8 by 8 example over F257, a degree-7 residual passed 7 of 32 evaluation points. Omitting the square between two valid products passed all 32 at each stage.	scripts/epoch27/coded_open.py
+Local parity tests	On two 24-vertex surfaces, the minimum balanced cut grew from 16/72 to 30/84 edges while the number of global bits missed by triangle tests rose from 2 to 6.	docs/notes/bonsai-gluing.md

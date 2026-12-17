@@ -1,0 +1,286 @@
+\section{Semisymbolic evaluation and the information in a gate read}
+\label{app:semisymbolic}
+
+A provider can compute the input contribution to the last gate before the
+first gate fires. Whether this saves an interaction depends on who can
+compute the remaining contribution. We derive the two contributions, give
+an exact memory bound for the second, and ask when a client entitled to
+one decision can dispense with intermediate observations altogether.
+
+\subsection{Compiling the transfer from unresolved writes}
+
+Use column vectors over a finite field $F$. Let $h_0=x$, and for
+$0\leq i<L$ write
+\[
+  g_i=C_i h_i,\qquad z_i=f_i(g_i),\qquad
+  h_{i+1}=A_i h_i+B_i z_i,\qquad g_L=D h_L .
+\]
+Set $C_L=D$. One constant coordinate suffices for affine offsets.
+All matrices are static. Input-dependent addressing, scale choice, rounding
+and state updates must appear explicitly wherever they break linearity.
+
+Give each $z_i$ an independent symbol. This leaves every wire linear in
+$x$ and the symbols, even if successive substitutions of the actual gate
+laws would double the polynomial degree at every layer. With
+$P_{ij}=A_{i-1}\cdots A_j$ and $P_{ii}=I$, substitution gives
+\[
+ g=Qx+Tz,\qquad Q_i=C_iP_{i0},\qquad
+ T_{ij}=\begin{cases}
+ C_iP_{i,j+1}B_j & j<i,\\
+ 0 & j\geq i .
+ \end{cases}
+\]
+Thus $Q$ is the response with writes disabled. Column blocks of $T$ are
+impulse responses. Given $Qx$, the client adds $T_{ij}z_j$ for $j<i$
+to row $i$ and applies $f_i$. Each row agrees with serial execution if
+all previous writes agree, establishing exactness by induction. A circuit
+with fanout must use one symbol at every occurrence of the same write.
+
+\subsection{The least memory across a cut}
+
+Let $H_i$ comprise rows $i$ through $L$ and columns before $i$ of $T$,
+in blocks. This is the
+\href{https://sps.ewi.tudelft.nl/pubs/inverse95.pdf#page=6}{time-varying Hankel matrix}
+of the transfer, with depth as time.
+
+\begin{proposition}
+For arbitrary writes, the minimum history retained at cut $i$ by an
+exact one-pass realization of $T$ is $r_i=\operatorname{rank} H_i$
+field words. We exclude the fixed program, base reads and scratch space,
+and assume discarded history cannot be read again.
+\end{proposition}
+\begin{proof}
+With all future writes held equal, histories $v,v'$ induce the same
+future observations exactly when $H_i(v-v')=0$. There are $|F|^{r_i}$
+classes. Even a nonlinear summary must distinguish them.
+
+To attain the bound without constructing $T$, start with $O_L=D$.
+Working backwards, take $O_i$ to be a row basis of
+$\left[\begin{smallmatrix} C_i\\ O_{i+1}A_i\end{smallmatrix}\right]$.
+Its kernel is precisely the space of states invisible to all remaining
+observations with future writes fixed.
+
+Working forwards, represent the contribution of past writes by $E_i s_i$
+modulo $\ker O_i$, starting with no columns. Read $C_iE_i s_i$.
+Form $K=[A_i E_i\ \ B_i]$. In $O_{i+1}K$ retain the earliest independent
+columns $J$ and express the remaining columns $I$ in that basis by $R$.
+For $v=(s_i,z_i)$ use
+\[
+ E_{i+1}=K_J,\qquad s_{i+1}=v_J+R v_I .
+\]
+The discarded discrepancy lies in $\ker O_{i+1}$. The retained columns
+span the observable images of all reachable linear combinations of past
+writes and are independent there, hence number $r_{i+1}$. At the end
+read $D E_L s_L$.
+\end{proof}
+
+With $m$ reads and $n$ writes per gate, removing $C_i$ loses at most
+$m$ old directions. At most $n$ new columns can be discarded. The
+transition copies retained coordinates and uses at most $r_{i+1}(m+n)$
+coefficients. The read uses $m r_i$ more. Index maps cost extra.
+
+The executable \texttt{ports.py} checked every unit write and sixteen
+nonlinear executions per small network. A dense 24-dimensional state
+attained peak rank 24. Conjugating a six-dimensional invariant subspace
+into dense coordinates still gave rank six. A running product of 65
+distinct inputs required only one word across every interior cut.
+Deleting the dependency at gate 31 changed the all-ones result to zero.
+The wide control matched all 9,216 reads and outputs with 211,712
+dependency coefficients. Its separate $Q$ still contains 47,185,920
+entries.
+
+The Lean theorem \texttt{BonsaiContinuation.adequate\_iff} explains how
+the quotient depends on the requested observations.
+Joining a prefix and a continuation $S$ using only a label $\pi$ preserves
+every prefix relation exactly when
+\[
+ \pi(b)=\pi(b')\ \Longrightarrow\
+ \forall c,\quad S(b,c)\ \Longleftrightarrow\ S(b',c).
+\]
+A prefix producing only $b$ witnesses any failure. Conversely, equivalent
+continuations permit substitution of representatives. Requiring additional
+linear evidence $E$ shrinks the invisible space to
+$\ker H_i\cap\ker E$. If a summary alone must answer every later dot
+product exactly, basis queries recover the entire vector. A prover retaining
+or recomputing the witness can still publish a short commitment.
+
+\subsection{What crosses the interface}
+
+For consecutive batches split $T=S+R$ into within-batch and earlier-batch
+terms. The provider returns each ready block of $Qx+Rz$. The client solves
+the corresponding triangular block of $S$. A copyable solver that accepts
+arbitrary substitute writes discloses that block's action. Replay with zero
+writes, then with each unit write, and subtract the baseline. For $k$
+independent coefficients, setup and reply together must distinguish
+$|F|^k$ possible actions at fixed baseline.
+
+An undisclosed dependency requiring the provider to consume a resolved
+write adds a round. A locally executable edge adds none. If all ready
+rows can be answered together, assigning each row its earliest feasible
+round attains the longest weighted path, counting the initial remote
+base as round one. A weighted one-step delay has rank one at every
+interior cut yet can require a new reply at every step.
+
+For 64 scalar gates and four final scores, a batch of $m$ gates costs
+$\binom m2$ independent local coefficients, plus $4m$ if it includes
+the head. Minimizing over the last batch of each prefix gives 2,272,
+538 and zero local coefficients at one, four and 65 rounds respectively.
+The head can occupy a round alone. These counts exclude information in
+the actual reads.
+
+\paragraph{A delayed private check.}
+In the spirit of Slalom~\cite{slalom}, trusted preprocessing supplies fresh
+independent uniform pads $a,c$ for $x$ and the writes needed remotely,
+and the correction $Qa+Rc$ with $c$ zero elsewhere. Upload $x+a$ once
+and each needed masked write as it becomes available. Subtract the
+correction by rows. The schedule is fixed and the client runs every gate.
+For an independent secret uniform $r$, provision $Q^\top r,T^\top r$
+privately and check the complete trace before release using
+\[
+ \langle r,g\rangle=\langle Q^\top r,x\rangle+
+                       \langle T^\top r,z\rangle .
+\]
+One backward pass computes both products. Initialize $\lambda_L=D^\top r_L$
+and propagate
+\[
+ (T^\top r)_i=B_i^\top\lambda_{i+1},\qquad
+ \lambda_i=C_i^\top r_i+A_i^\top\lambda_{i+1},\qquad
+ Q^\top r=\lambda_0 .
+\]
+This transposes the linear wiring with the gates cut. In particular,
+fanout accumulates contributions. Online checking takes three inner
+products per probe. Each probe costs a full transpose application offline.
+
+For a fixed nonzero residual independent of the probes, a missed error
+forces one uniform coordinate given all the others. In the prime field
+of order $p=65{,}521$, nine independent checks miss with probability
+$p^{-9}<2^{-128}$. Withhold all
+probe-dependent feedback until the trace is fixed. In the wide
+$Q$-only test, exposing even $w=Q^\top r$ permitted adding $Q\delta$
+for $\delta=(w_1,-w_0,0,\ldots)$. All 9,216
+coordinates changed and the check passed. The seeded tests use public
+coins and supply no transferable receipt.
+
+A separate public experiment, \texttt{catgrad\_cut.py}, commits to 64
+product writes over the Ristretto255 scalar field. Six sumcheck rounds
+reduce the gate equations to evaluations of the two operands and the
+writes. Transposing a random combination of the operand and output
+claims leaves one linear opening against the same writes. The 1,120-byte
+argument rejected 64 altered chains with downstream gates recomputed.
+Its verifier still traverses the circuit and folds the generators.
+
+\paragraph{Disclosure even with no local coefficients.}
+Negating both incoming rows $Q_i,T_i$ of a square gate preserves its
+write and every final score for every input. Yet gate 32 changed sign
+on all 5,120 basis inputs in \texttt{semisymbolic.py}. Even access to
+the complete score function cannot explain this observation.
+
+More strongly, stack queries as columns to obtain $G=QX+TZ$. The
+client knows $Z$ by squaring the reads. Query all basis inputs and
+double the first 64 in separate queries. Subtract twice the corresponding
+unit columns from the doubled columns. The input block vanishes and the
+remaining write block has rank 64 in this fixture, determining $T$ and
+then $Q$. Repeating inputs added no rank. An ID-only release for a hidden
+model must protect the solve itself, including the link from the masked
+base to the decision. Restricted token queries need not admit this design.
+
+\subsection{How far can the nonlinear solve collapse?}
+
+Take the full input space $F^{5120}$ over the prime field of order $p$
+above. Split $Qx=(a,b)$ into 64 gate bases and four score bases. Use
+$z_i=g_i^2$, scores $b+Cz$ and the first maximizing index in canonical
+residue order. Here $C$ denotes the terminal rows of $T$.
+
+\begin{proposition}
+If $Q$ is onto and every column of $C$ is nonzero, the minimum rank of
+a linear map $A$ admitting a factorization of the winning ID as $d(Ax)$
+is 68, even for an unrestricted decoder $d$.
+\end{proposition}
+\begin{proof}
+The translations preserving a function on every input form a subspace
+over a prime field by repeated addition. Every valid kernel lies inside
+this subspace of periods. Conversely, the function is constant on each
+coset of the subspace, so the quotient admits a decoder.
+
+First argmax on free scores has no nonzero period $h$. Translate the
+all-equal vector with value $-h_0$. Index zero must still win with value
+zero, so every $h_i=h_0$. A common nonzero shift $c$ changes the winner
+on $(0,-c,0,0)$ from one to zero.
+
+Under a period in base coordinates the score difference depends only on
+$a$. Varying $b$ freely forces that difference to vanish identically.
+Take the last gate whose read changes anywhere and fix a prefix witnessing
+a nonzero change $\delta$. Vary $a_i$. Earlier writes on each side are
+fixed and later writes agree between sides. The difference in $z_i$ has
+slope $2\delta$, contradicting the nonzero column of $C$. Thus no read
+changes and the base shift is zero. The input periods are exactly $\ker Q$.
+\end{proof}
+
+\begin{proposition}
+Under the same hypotheses, no finite sum of functions of affine
+projections of rank at most two can express an injective field
+encoding of this ID.
+\end{proposition}
+\begin{proof}
+Use a linear right inverse of $Q$ to restrict to zero gate bases and
+scores $(0,u,v,w)$. Every term sums to zero on $F^3$ because each
+nonempty fiber has cardinality divisible by $p$. Index zero wins only
+at the origin. For $i=1,2,3$ the counts are
+\[
+ N_i=\sum_{t=1}^{p-1}t^{i-1}(t+1)^{3-i},
+\]
+since earlier competitors must fall strictly below $t$. The sums of
+first and second powers vanish modulo $p$, giving counts
+$(1,-1,0,0)$ including index zero. The encoded sum is therefore the
+difference of two distinct codes.
+\end{proof}
+
+The executable \texttt{nonlinear\_closure.py} checked both matrix
+hypotheses and produced a changed winner for each unit base shift.
+The proof also excludes combined shifts. A nonlinear decoder after
+an additive sum changes the second proposition's premise.
+
+\paragraph{A closed family.}
+Start instead with $z_0=u$ and iterate $z_i=(s_i z_{i-1})^2$ for
+$i=1,\ldots,64$, with arbitrary linear taps on all writes. Track
+$c_0=1$, $c_i=(s_i c_{i-1})^2$. Reduce positive exponents by
+$e\mapsto 1+((e-1)\bmod(p-1))$ to preserve zero. Doubling visits
+$2,4,\ldots,32768$ and then returns to 16. Accumulate each tap column
+times $c_i$ into its exponent bin. The resulting four-by-fifteen matrix
+needs just fifteen successive squares and sixty products online after
+$u$. All 262,084 scores matched across the field.
+
+These monomials are independent by polynomial uniqueness below degree
+$p$, and unit scales with selectable taps require each one for a
+universal linear readout. This is a concrete
+\href{https://arxiv.org/abs/2010.14601}{finite-field linear representation}.
+Translating $u$ by one already escapes the span. Every old feature is
+even, whereas $(u+1)^{32768}$ separates $1$ and $-1$.
+
+Suppose $u=q^\top x$ for an arbitrary private direction $q$. A fixed
+public feature vector of $x$ serving all such models by linear readout
+must span every $(q^\top x)^{32768}$. Expanding in monomials of $x$
+gives coefficient functions of $q$ proportional to all monomials of
+the same degree. The multinomial factors are nonzero since the degree
+is below $p$. These functions are independent on the field grid by
+univariate uniqueness applied successively in each variable. Thus the
+coefficient vectors span the full homogeneous space, requiring at least
+$\binom{5120+32768-1}{32768}$ features. The fifteen-feature construction
+remains available after a protected projection.
+
+The same executable tests a narrower release. Replace $Q$ by an outer
+product, retain the dense $T$ and tabulate the winner for each scalar
+base. With trusted single-use preparation, a masked table address and a
+nine-word aggregate tag suffice for a 20-byte reply. Omitting address
+authentication allowed substitution of a different winner. Client and
+provider setup cost 1,281,814 and 1,271,540 bytes per use respectively.
+These are packed counts in a simulation with an ideal dealer.
+
+\paragraph{Scope on the checkpoint.}
+The recorded Bonsai Catgrad graph requires a concrete rotated
+and quantized input to each remote trunk projection. All 256 occur
+along one path. The five dependent passes therefore require 1,280 calls
+under this partition. With the claimed tokens supplied, replay batches
+nine rows into 256 calls. Those are graph counts for a specified placement.
+Transferring the closed-family result to that graph would require an
+exact representation of its rounding, mixers and carried state as well.

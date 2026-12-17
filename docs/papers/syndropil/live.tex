@@ -1,0 +1,19 @@
+\paragraph{Whole-model frequency localization.}
+We subsequently collected the actual projected innovations in two runs on the 27B fixture. In each case we fixed a digest of the prompt-side IDs, answer and 65 ordered boundary digests before drawing a private vector of 10,240 independent M31 coordinates. Each binary32 word contributed two 16-bit limbs. We subtracted each claimed limb from the corresponding replayed limb and projected the resulting differences. This encoding preserves nonzero bit differences before projection. One fixed nonzero row can still be missed with probability $1/p$ under ideal uniform sampling. Shared probes correlate row outcomes.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+History & Differing words & Nonzero rows & 8 moments & 12 moments\\\midrule
+A throughout & 0 & 0 & Empty & Empty\\
+B throughout & 0 & 0 & Empty & Empty\\
+A then B & 1,966,079 & 384 & Abstain & Abstain\\
+Only layer 37 from B & 30,720 & 6 & Abstain & Exact\\\bottomrule
+\end{tabular}
+\end{center}
+The twelve moments recovered the positions $(10,37),\ldots,(15,37)$ and all six actual amplitudes. Neither the positions nor the amplitudes were inputs to the decoder. Both runs agreed on the supports. The count of differing words here covers local layer transitions. The 1,489,911 different words in Section~\ref{sec:cache} instead count downstream logits.
+
+We added thirteen nonzero suffix terms whose first twelve moments vanish. The resulting 19-entry table matched all twelve original moments. After receiving both reconstructions, a separate process holding the measured residuals sampled a fresh evaluation point. It rejected the alternative and accepted the recovered table, as did an independent coefficient comparison. For a fixed different table the probability of a spurious match at a uniform fresh point is at most $1023/p$ by degree. This bound is conditional on access to the authentic residual polynomial.
+
+In the second single-layer run, generating that polynomial still required 4.046 s of local layer replay and 3.13 ms of projection. Computing the twelve moments took about $36\,\mu$s. Solving took 1.98 ms and the fresh evaluation about $20\,\mu$s. The locator compresses a diagnostic, without eliminating the work of producing trusted residuals.

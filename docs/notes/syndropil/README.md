@@ -2,6 +2,16 @@
 
 Research on inference with private linear operators, local nonlinear computation and independently verifiable answers. We kept the experiments in the winter workshop so they use the same Bonsai engine, arithmetic, proof libraries and Lean statements. [Shared assumptions](brief.md)
 
+## Paper and experiment register
+
+The [conference-style survey](../../papers/syndropil/main.tex) includes five construction appendices and an [evidence register](../../papers/syndropil/experiments.csv). [Reproduction guide](../../papers/syndropil/README.md).
+
+* [Frequency probes and gluing](../../papers/syndropil/frequency.tex) · [Live sparse localization](frequency-live.md) · [Retrial bounds](probe-lifetime.md) · [Repeated disclosure](repeated-view.md)
+* [Public-weight encrypted run](window.md) · [Next window estimates](window-next.md) · [First-use preparation](first-use.md) · [Fast head](fast-head.md) · [LPN timings](lpn-cost.md) · [Mask algebra](mask-preparation.md)
+* [Network placement](public-placement.md) · [Return bandwidth](return-bandwidth.md) · [Confidential head](confidential-tube.md) · [Nonlinear closure](nonlinear-closure.md)
+* [Private scale link](private-scales.md) · [Exact scale arithmetic](scale-absorption.md) · [Rounding cells](rounded-cells.md) · [Logarithmic opening](log-opening.md) · [Consumer](consumer-bridge.md)
+* [Folded hidden readout](private-readout-fold.md) · [Trit enrollment](trit-registration.md) · [Coded registration](registration.md) · [Prover costs](private-prover.md)
+
 ## Where can the nonlinearities run?
 
 The [semisymbolic experiment](semisymbolic.md) eliminates static linear paths and leaves a triangular program on the client. For a restricted synthetic case this moves 64 nonlinear gates behind one linear reply. The client can see intermediate reads that the final answer does not determine. The [confidential-input analysis](confidential-input.md) prices a possible remedy. The answer depends on what the client is entitled to learn and who runs the nonlinear suffix.

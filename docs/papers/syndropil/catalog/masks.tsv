@@ -1,0 +1,12 @@
+Scale-only cache	All 3,899,392 restored scales matched. Buyer extraction on a pinned file fell from 10.06 to 0.50 s. Authenticated cache replay took 16 ms.	docs/notes/syndropil/first-use.md
+Packed transpose	All 24,326,963,200 integer weights and norms matched. Tiled expansion reduced one warmed 27B compiler stage from 77.74 to 4.25 s.	docs/notes/syndropil/first-use.md
+Compact BSGS window	Full 1,280-call run matched. Nine scheduled rows held 582 MB of buyer arithmetic, falling to 339.5 MB after prefill. Setup and local model are extra.	docs/notes/syndropil/window-run.txt
+Compressed phase model	32-bit phase storage and seeded probes predict 172.2 MB after prefill. This is arithmetic and a noise condition, without a phone timing.	docs/notes/syndropil/window-next.md
+LPN operation count	For nine rows the 512-dimensional profile projects 30.75% of direct correction operations and an extra 7.99 GB reusable table.	docs/notes/syndropil/mask-preparation.md
+LPN CPU control	Across ten paired trials on 32 real projections LPN took 1.67 to 1.86 times as long as direct batched preparation.	docs/notes/syndropil/lpn-cost.md
+Local placement	With a 2 GiB array budget and the stated masking model, 190 dependent responses remain. At 20 ms and 100 Mbps each way transport takes 5.49 s per token.	docs/notes/syndropil/public-placement.md
+Return coding	A width-dependent exact packing calculation saves 8,404,992 bytes on nine M31 rows. Conditional narrower codecs require separate tail or repair assumptions.	docs/notes/syndropil/return-bandwidth.md
+Pipeline capacity	In an eight-draw arrival model, consuming 2.088 s per batch requires six slots to avoid stalls on the finite 64-draw example. A full-answer challenge changes storage.	docs/notes/syndropil/schedule.md
+Semisymbolic masking	64 square gates and 68 returned reads matched in a one-round toy using trusted pads and 10,376 online bytes. Reads expose more information than scores.	docs/notes/syndropil/semisymbolic.md
+Encrypted column	One 3,072-bit Paillier control recovered 17 masked lanes. Full evaluation and private nonlinear composition were costed separately.	docs/notes/syndropil/confidential-input.md
+Nonlinear closure	Across 64 scaled squarings, 15 public powers sufficed. The dense control instead requires rank at least 68 for a linear projection followed by an arbitrary decoder.	docs/notes/syndropil/nonlinear-closure.md

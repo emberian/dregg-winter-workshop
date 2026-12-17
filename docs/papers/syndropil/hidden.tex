@@ -1,0 +1,267 @@
+\section{Hidden linear evaluations and decision proofs}
+\label{app:hidden}
+
+A provider holds a matrix and answers public queries. Publishing a bilinear
+evaluation can disclose the matrix one entry at a time. Take the two
+query vectors to be coordinate vectors. We instead ask
+the prover to commit to the evaluation and use that commitment in the proof
+of a public decision. The provider sees the inputs throughout. The verifier
+selects a release by digest and learns the answers, which can themselves
+reveal information across requests.
+
+\subsection{From a matrix check to one hidden value}
+
+Consider 64 pairs of inputs $x_t$ and claimed pre-rounding products $d_t$
+for a matrix $W$. Fix the trace commitments before drawing a field element
+$q$ and multilinear output weights $L$. With $X=\sum_{t=0}^{63}q^t x_t$,
+the claim becomes
+\[
+ L^\top\sum_{t=0}^{63}q^t d_t
+ =\sum_j (L^\top W)_j X_j .
+\]
+A quadratic sumcheck over the padded column index ends at the product
+$(L^\top W R)(X^\top R)$, where $R$ gives the multilinear interpolation
+weights at the final point. Running several such reductions together
+can give them a common $R$ if every round's messages are fixed across
+matrices before drawing that round's challenge. Our opening experiments
+start at this interface. A hidden trace proof would also have to protect
+the sumcheck messages, authenticate both trace vectors and connect the
+products to the subsequent arithmetic.
+
+Work in the scalar field of Ristretto255, of prime order $P$. Use generators
+with no known discrete logarithm relations. Write
+$V(v,b)=\langle v,G\rangle+bH$ and $S(y,g)=yU+gH$.
+Register independently blinded rows $C_i=V(W_i,\beta_i)$. For public $L,R$
+the verifier computes $C=\sum_i L_i C_i=V(v,\beta)$, where
+$v=L^\top W$ and $\beta=\sum_i L_i\beta_i$. Following the direct
+Hyrax construction~\cite{hyrax}, the prover sends
+\[
+ E=S(v\cdot R,\gamma),\qquad A=V(u,a),\qquad D=S(u\cdot R,b)
+\]
+with fresh independent uniform $\gamma,u,a,b$. Bind the release, request,
+queries and these three points before challenging with $c$. The replies
+$(z,s,t)=(u+cv,a+c\beta,b+c\gamma)$ must satisfy
+\[
+ V(z,s)=A+cC,\qquad S(z\cdot R,t)=D+cE .
+\]
+Two replies at distinct challenges with identical announcements recover
+$v,\beta,\gamma$ by subtraction and division. Comparing a different
+extracted vector to the enrolled opening would give a generator relation.
+
+\begin{lemma}
+For fixed public history, query and deterministic challenge rule, the
+honest direct transcript has the same distribution for every consistent
+opening of the registered rows.
+\end{lemma}
+\begin{proof}
+For width $d$, each accepting transcript has probability $P^{-(d+3)}$.
+Given the true scalar, $E$ fixes exactly one $\gamma$. Subtracting the
+challenge multiples from the responses fixes $u,a,b$. The two verification
+equations guarantee that these coins reproduce $A,D$. Conversely, every
+honest choice of coins yields an accepting transcript.
+\end{proof}
+
+Conditioning on previous transcripts repeats this argument for adaptively
+chosen queries. Reusing $u$ on the same query at distinct challenges
+reveals $v$. Reusing $\gamma$ across different queries exposes the group
+encoding of the difference of their values. The counting argument concerns
+the isolated honest prover with fresh coins, including after restarts.
+It supplies no efficient simulator for an arbitrary verifier.
+
+\subsection{Compressing the opening}
+
+Let $K$ matrices share prefixes of $R$ of maximum width $d$. Commit to
+every $E_k$ before deriving mixing coefficients $\alpha_k$ and a nonzero
+$\lambda$. Mix the $C_k,E_k,v_k$ with the same coefficients to obtain
+$C,E,v$, extending vectors by zeros. A fixed nonzero vector of scalar
+errors cancels with probability $1/P$ under independent uniform mixing.
+The prover maintains
+\[
+ T=C+\lambda E=\langle v,B\rangle+hH,\qquad B_j=G_j+\lambda R_jU .
+\]
+Split at the largest power of two strictly below the current length.
+Send $F=\langle v_1,B_0\rangle+aH$ and
+$J=\langle v_0,B_1\rangle+bH$ with fresh blinds, using only paired
+coordinates. For the ensuing nonzero challenge $x$, update
+\[
+\begin{aligned}
+ v'&=v_0+xv_1, & B'&=B_0+x^{-1}B_1,\\
+ T'&=T+xF+x^{-1}J, & h'&=h+xa+x^{-1}b .
+\end{aligned}
+\]
+Unpaired coordinates survive unchanged. Expansion gives the invariant
+again. At length one, two Schnorr proofs establish knowledge of the
+representations of the final $T$ in its remaining bases and of $E$ in
+$(U,H)$. In the interactive algebra, three distinct nonzero $x$ suffice
+to isolate the constant term in $1,x,x^{-1}$ from child representations.
+Recovering individual openings from aggregates also requires enough
+independent mixtures of the same endpoints.
+
+Why prove knowledge for $E$ separately? Take $R=(3,5)$ and $e=(5,-3)$.
+Replacing $E$ by $E+\langle e,G\rangle$ and $v$ by $v+\lambda e$
+preserves the invariant because $e\cdot R=0$. The bare fold accepts this
+construction. A separate proof using the original scalar opening fails.
+With 32 bytes per point or scalar, the standalone packet costs
+$32(K+2\lceil\log_2 d\rceil+6)$ bytes. The direct argument for one
+matrix costs $32(d+5)$ bytes. At width five the fold increases the
+packet from 320 to 416 bytes. At width 32 it reduces 1,184 bytes to 544.
+Omitting the second Schnorr proof saves 96 bytes only when a mandatory
+consumer proves knowledge of openings of the same points.
+
+\subsection{A rounded decision on those points}
+
+Let $s_j$ be signed 32-bit scores from $n$ rows. Return the first index
+$c$ maximizing $\lfloor s_j/256\rfloor$. Set $B_*=2^{31}$ and
+$t_j=s_j+B_*$. This translates all quotients by the same integer. The
+prover adds a commitment to $q$, the winning shifted quotient. The verifier
+derives commitments to the following $2n+2$ quantities by point arithmetic
+and checks an aggregated unsigned 32-bit range proof~\cite{bulletproofs}.
+\[
+\begin{gathered}
+ (t_j)_{j=0}^{n-1},\quad q,\quad r=t_c-256q,\quad 255-r,\\
+ (256q-1-t_j)_{j<c},\qquad (256q+255-t_j)_{j>c}.
+\end{gathered}
+\]
+The proof transcript binds the opening packet, request, winner and quotient
+point. Under the range argument's knowledge property the shifted points
+also supply the required scalar openings. The ranges prevent modular wrap
+in the inequalities once the physical dots have a unique signed lift.
+Earlier rows must fall strictly below the winning cell. Later rows can tie.
+
+For scores $(-257,-256,-1)$ the floors are $(-2,-1,-1)$, so index 1 wins.
+Dropping the range on $q$ lets the prover name index 2 by setting
+$q=(2^{31}-1)/256$ in the field, giving remainder zero. A real proof for
+the remaining ranges passes this weakened test. The full verifier rejects
+it. With seven rows of width eight, the joined proof uses 512 bytes for
+the openings and 896 for the decision.
+
+\subsection{One score evaluation for an entire sequence}
+
+For $N$ positions the verifier reconstructs each public $x_i$ from the
+prompt and preceding labels. Encode the winning quotient $q_i$ in 24 bits.
+For proposed winners $c_i$ impose
+\[
+ s_{ij}+B_* = 256q_i+\epsilon_{ij}-g_{ij},\qquad
+ \epsilon_{ij}=\begin{cases}-1&j<c_i,\\255&j\ge c_i.\end{cases}
+\]
+Use eight bits for $g_{i c_i}$ and 32 for every other unsigned gap.
+The winner's upper gap now enforces the lower edge of its cell as well.
+A 32-bit gap there would allow a cell above every score. Pack the
+$32Nn$ bits into $b$ and pad to a power of two $m$.
+
+Using distinct generator families $G^*,J^*$, commit
+$A=\langle b,G^*\rangle+\langle b-1,J^*\rangle+aH$.
+Bind $A$, the release, job, inputs and answers before drawing independent
+row and position weights $\alpha,u$. For effective matrix $W$ the
+weighted equations give one affine condition
+\[
+ Y=\alpha^\top W\left(\sum_i u_i x_i\right)=k+\langle f,b\rangle .
+\]
+Here $k$ sums the weighted offsets $\epsilon_{ij}-B_*$, and $f$ collects
+the signed binary place values, with zeros for padding. For any fixed
+nonzero discrepancy matrix this bilinear test misses with probability
+at most $2/P$. Indeed the first uniform projection annihilates the matrix
+with probability at most $1/P$, and otherwise the second annihilates a
+nonzero vector with probability $1/P$. Constant position weights would
+miss opposite errors in the same row.
+
+Obtain $E=S(Y,\gamma)$ by the standalone opening. Bind its entire packet
+before drawing independent nonzero $y_j,z,\lambda$. In a variant of the
+Bulletproofs inner product argument~\cite{bulletproofs}, set $D=\lambda U$,
+$J'_j=J^*_j/y_j$ and use componentwise vector operations.
+\[
+\begin{gathered}
+ \ell=b-z,\qquad r=y\odot(b-1+z)+f,\\
+ \delta=(z-z^2)\sum_j y_j-z\sum_j f_j-k .
+\end{gathered}
+\]
+The verifier constructs the left side of
+\[
+\begin{aligned}
+ T &= A+\lambda E+\delta D-z\sum_j G_j^*+\langle z+f/y,J^*\rangle\\
+   &= \langle\ell,G^*\rangle+\langle r,J'\rangle+
+      \langle\ell,r\rangle D+(a+\lambda\gamma)H .
+\end{aligned}
+\]
+If the second committed vector were $d'$ instead of $b-1$, the discrepancy
+in the inner product would be
+\[
+ \sum_j y_j\big[b_jd'_j+z(b_j-d'_j-1)\big]+\langle f,b\rangle+k-Y .
+\]
+An identity in $y,z$ thus forces both bit conditions and the affine
+equality. Varying $\lambda$ separates any fixed extra $U$ term in $A$.
+This reasoning presumes consistent extracted representations.
+
+Fold $\ell,r$ using reciprocal challenges and their bases using the
+opposite factors. Send the two cross terms with independent $H$ masks
+before each challenge. To keep the final coefficients private, write the
+leaf as $T=\ell G+rJ+\ell rD+hH$ and announce, for fresh $a,d',s,w$,
+\[
+ M=aG+d'J+(ar+d'\ell)D+sH,\qquad F=ad'D+wH .
+\]
+At challenge $t$ verify the representation of $T+tM+t^2F$ using
+$\ell+ta,r+td',h+ts+t^2w$. The resulting packet has
+$32(13+2\lceil\log_2 d\rceil+2\log_2 m)$ bytes.
+
+\subsection{What registration certifies}
+
+The same affine argument certifies raw trits by writing each coefficient
+as $b^+_{ij}-b^-_{ij}$. Both representations of zero are legal. After
+the bit commitment, draw row and column weights $\alpha_i,\rho_j$ and
+use paired coefficients $\pm\alpha_i\rho_j$ against the hidden raw
+evaluation. Controls rejected both a false bit decomposition of 2 and
+an exact decomposition using a non-bit.
+
+For each raw row $C=V(w,\beta)$ and private scale $S_0=S(s,r)$, register
+$C'=V(sw,\beta')=sC+(\beta'-s\beta)H$. Prove the same $s$ occurs twice.
+Announce $aU+bH,aC+fH$ with fresh masks and respond to one challenge
+$c$ with $(a,b,f)+c(s,r,\beta'-s\beta)$. Checking both representations
+and ranging $s-1,255-s$ as unsigned 32-bit values binds the scale in
+$[1,255]$. Pin all ordered commitments and dimensions together. Later
+queries address the effective commitments directly.
+For $d=5{,}120$ and checked $|x_j|\le511$, each effective dot has magnitude
+at most $d\cdot511\cdot255=667{,}161{,}600<2^{31}$. This certifies a
+numerical domain. Selecting the intended checkpoint and authenticating
+its quantization remain separate obligations.
+
+For three synthetic rows of this width, trit and scale proofs cost
+2,208 and 1,280 bytes once, excluding public statements and commitments.
+For the same 64 decisions the proof with 192 score points and 64 quotient
+points took 10,304 bytes. Folding reduced this to 2,080 bytes but increased
+verification from 0.93 to 1.60 seconds in one local comparison of different
+implementations.
+
+\subsection{A binary-field alternative and limits of transfer}
+
+Slab instead encodes each width-$d$ row over $\mathrm{GF}(2^{64})$ by a
+length-$4d$ Reed--Solomon map $\mathcal E$. Register salted, indexed hashes
+of the resulting columns $c_j$. Commit by fresh salted hash to
+$v=L^\top W$ before sampling columns. A hidden circuit checks both hash
+preimages, $\mathcal E(v)_j=L^\top c_j$ and the claimed low bit of $vR$
+on the same wires. With authentic encoding, a fixed wrong row agrees at
+most $d-1$ times, so $q$ independent uniform samples miss with probability
+at most $((d-1)/(4d))^q$. The $4\times4$ experiment sampled once and used
+76,408 and 76,296 proof bytes on repeated queries. Its $3/16$ bound per
+attempt permits easy retries by changing the salt. Characteristic two
+also loses integer carries. This check needs a proved arithmetic conversion
+to serve the preceding decision.
+
+The 256 recorded 27B widths, with one synthetic sparse row each, gave
+9,344 bytes for a standalone batched opening. The real 3,899,392 row
+commitments alone would take 124,780,544 bytes. At 248,320 rows and 64
+positions even the simpler integer decision would require $2m=2^{30}$
+bit generator terms to verify a 3,104-byte proof. The floating-point
+head and hidden trunk remain outside these results. The variable-time
+experiments use hash challenges. They establish neither joint
+Fiat--Shamir extraction nor adaptive zero knowledge of the composition.
+
+\begingroup
+\raggedright
+\paragraph{Source notes.}
+The notes in \texttt{docs/notes/syndropil/} describe the direct and
+folded arguments in \texttt{weight-openings.md} and \texttt{log-opening.md}.
+The two decision experiments appear in \texttt{consumer-bridge.md} and
+\texttt{private-readout-fold.md}. For enrollment see
+\texttt{trit-registration.md} and \texttt{private-scales.md}.
+The binary-field experiment appears in \texttt{registration.md}.\par
+\endgroup

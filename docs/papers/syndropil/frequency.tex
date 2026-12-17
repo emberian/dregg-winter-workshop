@@ -1,0 +1,157 @@
+\section{Frequency probes, sparse syndromes and causal spectra}\label{app:frequency}
+
+Our initial signal-processing question was whether a network could emit a small set of check signals while computing. There are several different choices of independent variable. A spatial probe combines coordinates of a single hidden vector. A temporal probe combines successive invocations of one operator. A spectral code restricts which coordinates of a transform can carry a signal. A diagnostic moment sequence supports inversion under a sparsity assumption. We obtained different guarantees from these constructions. Throughout, a finite-field frequency means an evaluation point in a field. It need not be a root of unity and need not have a physical frequency interpretation.
+
+\subsection{Fixed and secret pilot channels}
+
+For $y=xW$ and a column probe $b$, the client can store $Wb$ and check $yb=x(Wb)$. We first tried the fixed probes $b_j=1$ and $b_j=j$. They give the value and derivative at frequency one of the polynomial $Y(X)=\sum_j y_jX^j$. A single nonzero error cannot vanish in the first check. Two errors at distinct field indices that sum to zero cannot vanish in the second. However,
+\[
+ X^j(1-X)^2=X^j-2X^{j+1}+X^{j+2}
+\]
+vanishes to order two there. In the last trunk projection, three legal ternary changes at common scale 101 realized this obstruction for every possible input. On one real input the changed output difference was $(-2121,4242,-2121)$ on three consecutive coordinates. Four fresh private probes rejected that row. This control changes an in-memory projection, without altering the checkpoint file.
+
+The difficulty extends beyond the particular frequencies. Suppose a row has $z$ editable zero trits with nonzero scales and sufficient integer lift slack. The $2^z$ subsets of those positions have at most $p^k$ images under $k$ fixed checks. If $2^z>p^k$, subtract two colliding subsets to obtain a nonzero legal difference. The largest observed set had $z=12{,}032$. At least 389 fixed M31 checks are needed to rule out \emph{every} such difference by linear observations. This existence bound does not apply to computationally binding digests or to independently drawn private probes after commitment.
+
+\paragraph{Moving the helper off the buyer.}
+With secret $b$ and independent matrix-specific mask $r$, publish $t=Wb+r$ and ask for $\tau=xt$. The client tests $\tau=yb+xr$. The tag adds one field word per row. A fixed wrong $y$ requires satisfying an independently hidden linear constraint under the ideal one-shot model. The statement requires authentic $x$, a release-specific helper and the verifier's private coins. A tag on a linear combination, as in authenticated rateless coding~\cite{fountain}, only has meaning relative to an authenticated source. Reusing the same helper randomness across different models correlates their helper tables.
+
+\begin{table}[h]
+\centering\small
+\caption{Three ways of accumulating linear evidence over 2,304 projected rows of a public 27B fixture. Figures refer to different runs and do not include a proof of the nonlinear links.}
+\begin{tabularx}{\linewidth}{@{}lXl@{}}
+\toprule
+Check & Retained or transmitted quantity & Measured component\\\midrule
+Private pilot & 8,650,752 B of $Wb$ and 139,264 B of $b$ & 35.55 ms checking\\
+Masked pilot & 8,650,752 B of public helper and 9,216 B of extra tags & 7.74 ms tag creation\\
+Rolling equation & 24,248,320 B of coefficients across 256 matrices & 72.9 ms updates, 206.4 ms close\\\bottomrule
+\end{tabularx}
+\end{table}
+
+The first run spent 4.78 s preparing its probe. The second spent 4.65 s preparing helpers and 134 ms checking with a temporary cache. The third retained $A=\sum_i c_ix_i$ and $B=\sum_i c_i y_i$ for each matrix and verified $AW=B$ at close. A trusted observer chose each $c_i$ after seeing the row. Its memory is independent of sequence length. An evaluator controlling both summaries could report two zero vectors. Rolling arithmetic and proof of correct accumulation are separate problems.
+
+\subsection{Post-commitment frequency folding}
+
+Use the finite one-sided $\mathcal Z$-transform of a committed error stream. Write $q=z^{-1}$ and $p=2^{31}-1$. For $T$ ordered rows, take $z$ uniformly from $\F_p\setminus\{0,1\}$ and form
+\[
+ \widehat E(z)=\sum_{t=0}^{T-1}z^{-t}(Y_t-X_tW)
+             =\widehat Y(z)-\widehat X(z)W.
+\]
+A single transformed input row suffices on the right. This can reduce repeated verification work on the same matrix. It says nothing about the cost of computing the original causal sequence. One still reads the bound inputs and outputs. A bare digest has no operation that evaluates an arbitrary frequency retrospectively.
+
+Let $B$ be the number of allowed points at which \emph{all} output coordinates vanish. Proposition~\ref{prop:rank} yields $B\le T-\operatorname{rank}E$. If one further projects to a scalar using an independent uniform $u$, the exact miss probability on a fixed table is
+\[
+ \Pr[\widehat E(z)u=0]=\frac{B}{p-2}+
+       \left(1-\frac{B}{p-2}\right)\frac1p.
+\]
+A single shared frequency across several matrices does not give independent events. If the verifier tests every equality separately, acceptance implies acceptance of any fixed erroneous one. One can retain this bound for the first erroneous matrix. Multiplication of probabilities would require more structure.
+
+\paragraph{The alternating control.}
+A unit error with sign $(-1)^t$ across 64 positions sums to zero at the DC frequency $z=1$. At $z=-1$ it gives 64. At the first sampled frequency $z=201694722$ it gave 825780358. In contrast, a provider permitted to set the coefficients \emph{after} learning $z$ could use $(1,-z,0,\dots)$ to cancel there. A generic power sequence is a geometric progression. A quadratic-phase chirp would be a different challenge family, with different degree and root counts.
+
+\paragraph{What the census measured.}
+The experiment held the complete nominal input table $A$ fixed and examined $E=A(W-W')$ for the scale-bit substitution. It hashed the ordered tables, drew a fresh 32-byte verifier salt and derived the frequency and output probes by domain-separated expansion and rejection sampling. Repeating with a different salt produced $z=609750285$. The direct table evaluations agreed in both runs with a second calculation decoding the raw weights. Timing the first run gave 30.99 s for recording the instrumented computation, 1.14 s for its hash, 0.255 s for folding the stored discrepancies and 0.137 s for folding the inputs. Recomputing the transformed result from the weights took 4.98 s. Each frequency check used all 256 matrices.
+
+For the first column of a matrix let $P(X)$ be its polynomial in $q$. Intersect its roots with the permitted set via $\gcd(P,X^{p-1}-1)$, then remove $X-1$ if present. Modular powering avoids expanding the degree-$p-1$ polynomial. Taking a greatest common divisor across columns tests simultaneous vanishing. Taking a least common multiple across matrices counts the union.
+\begin{center}
+\begin{tabular}{@{}lrrrrrr@{}}\toprule
+Bad frequencies in column zero & 0 & 1 & 2 & 3 & 4 & 5\\\midrule
+Matrices & 99 & 86 & 51 & 16 & 3 & 1\\\bottomrule
+\end{tabular}
+\end{center}
+There were 253 distinct bad frequencies across these columns. The first four columns had no common permitted root in any matrix. This implies deterministic detection of those particular dense edits when all transformed coordinates are retained. Changing the error family changes this conclusion. The per-coordinate scalar projection has the floor above even when $B=0$.
+
+\paragraph{The timing problem for a streaming prover.}
+A polynomial fingerprint admits a Horner recurrence if the evaluation point is already available. If the evaluator knows the point and can choose later coefficients, the cancellation control applies. Alternatives include a private online observer, consuming fresh challenges after committing individual fragments, or retaining an authenticated representation that supports late openings. A worker with only a final transcript sponge and the obligation to answer arbitrary exact linear queries faces the full-rank observation problem of Section~\ref{sec:contracts}. Proof commitments and recomputation are ways of changing the storage model.
+
+\subsection{Locating innovations with Prony moments}
+
+A signal indicating distance from a reference trajectory is usually dense after the first discrepancy. For localization define an innovation relative to the \emph{claimed} incoming stream. For each position $t$ and layer $\ell$, compare the claimed output with the output obtained by advancing that layer from a verified starting state over its supplied inputs. The cache experiment used a full history starting at position zero. It therefore produced six invalid output rows of one layer when one cache was replaced. A test of consistency only between successive claimed states would use a different grid.
+
+Fix a field-valued scalar residual $e_{t,\ell}$. On the 16-by-64 schedule use
+\[
+ q_{t,\ell}=7^{t+16\ell}\pmod p,\qquad
+ m_k=\sum_{t,\ell}e_{t,\ell}q_{t,\ell}^k,\qquad 0\le k<2s.
+\]
+All 1,024 nodes are distinct. This encodes time and layer in a univariate dictionary, avoiding a full two-dimensional $2s$-by-$2s$ grid. Suppose exactly $d\le s$ nodes have nonzero amplitudes. Their monic annihilator $P(X)=\prod_{j=1}^d(X-q_j)=\sum_{i=0}^d c_i X^i$ satisfies
+\[
+  \sum_{i=0}^{d}c_i m_{i+k}=0,\qquad 0\le k<2s-d.
+\]
+Recover the minimal recurrence by a Hankel system, or equivalently by a Berlekamp--Massey recurrence algorithm on a sufficient noiseless sequence. Scan the dictionary for roots and solve the Vandermonde system for the amplitudes. For the true degree, the leading square Hankel block factors as $V\,\mathrm{diag}(e_j)V^\top$ and is invertible. This is the Prony construction~\cite{prony}.
+
+The first program used the recorded support with synthetic amplitudes. It passed 60 random cases of support zero through four. The six positions 10 through 15 of layer 37 were outside the four-error budget. Twelve moments sufficed for those six amplitudes. Eight moments also admit a nine-coordinate null vector distinct from zero. A dense signal can therefore impersonate a sparse one when the sparsity assumption fails.
+
+\input{live}
+
+\paragraph{Authentication before localization.}
+A varying vector residual needs its own post-commitment channel projection. A fixed channel can annihilate a nonzero vector. If a reconstructed sparse stream differs from a previously fixed scalar stream, test their polynomial difference at an independent fresh point. The degree bound must cover the entire dictionary. This last check requires authentic access to the actual scalar stream. It does not confer authenticity on moments supplied by the party being examined. A decoded location justifies a request for an independent opening. It is not by itself proof of a bad computation.
+
+\subsection{Walsh frequencies, Fourier support and rounding}
+
+For $H$ the unnormalized Walsh matrix of order 128, let two learned coefficient vectors $a,b$ occupy chosen subsets of the binary character group. With $A=Ha$, $B=Hb$, pointwise multiplication corresponds to XOR convolution:
+\[
+ z=H(A\odot B)/128,\qquad z_k=\sum_{i\oplus j=k}a_i b_j.
+\]
+The tested supports have 37 or 38 entries. The pairwise XORs occupy 114 positions, leaving fourteen forbidden frequencies. In 1,224 synthetic tiles all tested adjacent three-symbol changes were detected before rounding, while a weight-four codeword and a coherent change of the learned map passed. A finite-field Fourier alternative had distance 54 or 56 at the tested widths, but fourth-degree products already filled the length-128 space. Large distance at one gate does not imply closure under the next product~\cite{product}.
+
+Rounding in the value basis destroyed all fourteen-check tests on 78,336 clean shift-15 tiles. Rounding in the coefficient basis preserves zero coefficients. For $q=\lfloor(z+1)/2\rfloor$ the remainder $r=2q-z$ must be a bit. Write $T=2Hq-A\odot B$ and $U=H\mathbf 1$. Parseval gives
+\[
+ \sum_k T_k(T_k-U_k)=128\sum_j r_j(r_j-1).
+\]
+Only the DC component of $U$ is nonzero. Over the integers every term on the right is nonnegative. A single vanishing sum enforces all bit constraints if the embedding into the proof field cannot wrap. At the larger shift, the control uses radix-four digits and a quartic membership polynomial. The transform and support checks were run on all tiles. The degree-four sumcheck control ran on four tiles with a trusted evaluation oracle. Its 24-round, 1,920-byte estimate for the padded domain excludes authentication. Neither construction preserves the stock gate automatically.
+
+\paragraph{Channel probes over ciphertext primes.}
+For a degree-at-most-63 discrepancy polynomial, a late evaluation in a genuine degree-eight extension supports a much larger probe domain than a single small prime. The control checked 26 C127 primes. For the 1,024 ring, $X^8-6239$ is irreducible in all tested limbs. Across both profiles we chose a constant from 7, 11 and 13 separately per limb. $X^8-1$ instead has zero divisors. With eight independent uniform 20-bit coordinates, the root bound on a fixed bad field component is $63/2^{160}$. The powers are full field elements. The test on exported digits covered 152 source/target groups and 22,413,312 extension coordinates. It checked pullback of the channel fingerprint and changed-last-word controls. It does not establish the whole key switch.
+
+\subsection{Causal convolution and discarded sidebands}
+
+The preceding frequency tests operate on a fixed model. A separate construction changes what multiplication of two histories means. Work over a field with ordinary, noncyclic polynomials. Use $X$ for channels, $U$ for time and a fixed filter $W$ of degree below $n$ in $X$. Let $S_t$ be a state of $n$ coefficients. Define
+\[
+ Z_t=WS_t+\sum_{j=0}^t S_j S_{t-j},\qquad
+ S_{t+1}=\operatorname{crop}_{[k,k+n)}Z_t,\quad 0\le k<n.
+\]
+The crop renumbers the retained coefficients from zero. For example, the time-three product contributes $2S_0S_3+2S_1S_2$. Those terms depend only on the causal past. Pack the first $T$ input states into $S(X,U)$ and the corresponding successors into $Y(X,U)$. If the first channel of each successor is observable, collect these symbols into $O(U)$. The following three identities specify the block:
+\begin{align}
+ S + U^T S_T &= S_0+UY,\\
+ WS+S^2 &= L + X^kY+X^{k+n}H + U^TF,\\
+ Y&=O+XJ.
+\end{align}
+Here the channel degrees of $S,Y,L,H,F,J$ are strictly below $n,n,k,n-1-k,2n-1,n-1$, respectively. The time degrees are below $T$ except for $F$, whose time degree is below $T-1$. A zero bound means the polynomial vanishes. The sidebands $L,H$ cannot overlap the crop. $F$ accounts for the tail beyond the current block. Coefficient comparison forces the recurrence, while slicing an honest product supplies the witnesses.
+
+In a six-step field control, 3,000 single-coordinate edits were rejected even when sidebands were rebuilt. Relaxing the degree bound on $L$ allowed an incorrect symbol. At a cut $S=A+U^mB$, shifting past the old prefix leaves
+\[
+ \operatorname{tail}_m(A^2)+WB+2AB+U^m B^2.
+\]
+All five interior cuts needed the mixed terms. Keeping the endpoint and the old tail alone loses the coupling to future inputs. A proof system would still need hidden authenticated degree bounds and common commitments across these identities. The experiment checks exact coefficients only.
+
+\subsection{Local gluing, fountain codes and wiring}
+
+Another question was whether a sufficiently connected graph could force local signals to agree globally. In a finite control, put a bit on each vertex and its claimed difference on each edge. A triangle check asks that the sum of the three edge bits vanish in $\mathbb F_2$. Genuine differences satisfy all such checks. The converse requires every cycle to have zero sum, including cycles outside the span of the triangle boundaries. This is the distinction between a cocycle and a coboundary, a useful perspective in sheaf codes~\cite{sheaf}.
+
+\begin{center}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+24-vertex surface & Edges & Faces & Minimum balanced cut & Unseen dimensions\\\midrule
+Triangular torus & 72 & 48 & 16 & 2\\
+Degree-seven triangulation & 84 & 56 & 30 & 6\\\bottomrule
+\end{tabular}
+\end{center}
+
+The second surface exposes a balanced vertex disagreement to more edges, yet admits more locally consistent edge assignments with no global labeling. Six additional four-edge loops eliminated all nontrivial quotient classes on that fixture. An anchor is still needed to specify which labeling to accept. The calculation is exhaustive on two finite graphs, with no general conclusion about curvature.
+
+The same separation holds for a wiring matrix $B$. Tellegen's pairing $\langle B^\top\phi,j\rangle=\langle\phi,Bj\rangle$ holds independently of the laws inside the operators. If a copied wire has inconsistent endpoint values $a,b$, the uncancelled term for a dual query $q$ is $\langle q,a-b\rangle$. A fresh uniform $q$ after binding can test this discrepancy. A fixed query may miss it, and a consistent connection to a wrong operator passes. Fountain codes can reconstruct missing linear combinations or authenticate their origin relative to a bound source. Neither topology nor erasure recovery selects the intended weights or establishes a nonlinear transition.
+
+\subsection{The radio head and a slower verification process}
+
+The oscillator construction of Arola-Fernández et al.~\cite{radio} suggested a different use of frequency. In the integer control, each context item contributes a nonnegative numerator $a_i$ and positive squared detuning $b_i+1$. Let $s$ be a squared bandwidth index and let $T>0$. Put
+\[
+ M(s)=\sum_i\left\lfloor\frac{a_i}{b_i+1+s}\right\rfloor.
+\]
+A locked answer is the largest $s$ satisfying $M(s)\ge T>M(s+1)$. Silence requires $M(0)<T$. Each term is nonincreasing and eventually zero. Thus exactly one certificate exists. Two accumulators check it in one pass, with a division per term per accumulator. The Lean file \texttt{RadioLock} proves the bracket and uniqueness. These are new discrete semantics. They neither establish the inputs nor compute the value readout of the original attention rule. The practical transfer to the public model is a method for replacing search by checks on neighboring representable values, as in the two-rounding RMSNorm test.
+
+We also investigated separating execution from verification in time. For feature attention consider the exact matrix memory
+\[
+ S_t=S_{t-1}+[v_t;1]k_t^\top,\qquad z_t=S_t q_t .
+\]
+The last coordinate carries the normalizer. Fix all query, key, value and result rows and the two boundary states. A verifier can then draw $u$ and keep only $h_t=u^\top S_t$. Update $h_t=h_{t-1}+(u^\top[v_t;1])k_t^\top$, test every $h_tq_t=u^\top z_t$ and check the projected terminal state. The same rank argument applies to the concatenated read and final-state errors. The projected observer needs one row of state. The division, feature map and authenticated data access still matter. The linear recurrence is not a license to reassociate the rounded Bonsai mixer.
+
+The scheduling interpretation has a separate constraint. If a prover consumes a block more slowly than the execution engine produces it, a finite buffer buys time only on finite traces. Furthermore a single challenge issued after the whole answer requires retaining the information needed for its response, or a means to reconstruct it. In a 64-decision example with eight-row blocks, a two-slot design with no spill, no replay and no earlier challenge fills before the third block. A two-clock implementation must specify the witness that survives the cut and the moment when its commitments actually bind.

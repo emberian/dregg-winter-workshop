@@ -1,0 +1,14 @@
+Semisymbolic compilation	In 64 synthetic layers, one linear reply and 16 state values matched all 9,216 reads and scores. The local program cut the table from 29,229,056 to 211,712 coefficients.	docs/notes/cox-ports.md
+Delay and memory	Over 64 steps, a weighted one-step delay had peak cut rank 1 and displacement rank 63. A fixed 32-step delay had peak cut rank 32 and displacement rank 1.	scripts/epoch27/ports.py
+Catgrad trunk wiring	The Bonsai 27B graph passed 128 residual and 64 product checks. Swapping two down projections preserved final parameter ancestry but broke the first feedforward join.	docs/notes/bonsai-catgrad.md
+Catena score intervals	On CPU, generated code matched 17,879,040 Bonsai logits bit for bit. After a coarse scan, 54 of 72 winners needed no refinement and the other 18 needed 42 exact dots.	docs/notes/bonsai-catena.md
+Catgrad product proof	On a 64-block scalar circuit, the public proof used 1,120 bytes. All 64 single-product edits failed verification even after recomputing the subsequent gates.	docs/notes/cox-catgrad.md
+Catgrad private lookup	For a one-bit input and byte output, registration used a 9,024-byte proof. Query and reply used 224 bytes each. A valid lookup for the wrong table failed.	docs/notes/cox-catgrad.md
+Registration challenges	In a 64-step squaring circuit, two incorrect products swapped the answer table from [0,1] to [1,0]. Exactly 132 nonzero challenges hid both errors in the folded sum.	docs/notes/cox-security.md
+Residual linkage	Local product and final sum checks accepted 64 of 64 synthetic chains with a changed gate input. Checking how each residual fed later gates rejected all 64.	docs/notes/cox-adjoint.md
+Backward verification	For 8 jobs and 64 synthetic layers, replacing the ideal product opening with a backward check raised prover traffic from 196 to 3,648 field elements.	docs/notes/adjoint-variant.md
+Tagged multiplication	Packed arithmetic matched 10,027,008 synthetic bilinear gates. At product zero, a false quotient 2 passed every challenge because 512 × 2 − 3 is zero modulo 1,021.	docs/notes/cox-cosets.md
+Phase authentication	Discarding low digits rejected 12,746 of 13,230 honest scalar products. For a zero phase modulo 31, unit tolerance raised worst false acceptance from 2/30 to 6/30.	docs/notes/cox-noise.md
+Graded interpolation	At batch 8, all 226,304 register values matched across 64 synthetic layers. After squaring, truncation to 33 samples kept all public answers but lost the hidden value.	docs/notes/cox-quotient.md
+Product code distance	At length 128 and input dimension 38, Fourier products had distance 54 modulo 12,289. An integer Walsh product passed all 14 checks after four edits.	scripts/epoch27/product_code.py
+Walsh rounding	At shift 15, pointwise rounding broke parity on all 78,336 synthetic tiles. Rounding XOR convolution coefficients preserved all 14 checks on every tile.	docs/notes/cox-codes.md

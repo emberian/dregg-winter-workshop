@@ -1,0 +1,12 @@
+2B encrypted gate	With only the first layer’s fused gate and up projection encrypted, R1 continuation took 401 ms on Vulkan and 3,351 ms on CPU. All 4 backends agreed.	docs/notes/compute-backends.md
+2B packed generation	A Vulkan loopback run with eight packed rows matched all 4 reference tokens and verified 384 receipts. The 3 decode passes averaged 404.4 s each.	dreggference/README.md
+2B R1 decode	After local prefill, a loopback worker answered all 96 encrypted projections in a 12,336 ms decode. Local decode took 206 ms and produced the same transcript digest.	docs/notes/compute-log.md
+2B warm hybrid decode	Two warm R1 decodes with GPU packing and CPU scanning took 3.30–3.33 s each. All 96 outputs matched the CPU reference bit for bit.	docs/notes/compute-hbox.md
+2B shared prefill	Sharing the private prefill for 256 input tokens cut total time from 109.88 to 76.64 s in two local runs, including 96 encrypted projections and independent replay.	docs/notes/compute-prompts.md
+2B consecutive tokens	Across 2 private WebSocket leases, the buyer verified 480 encrypted projections and replayed 5 tokens in 76.4 s. A separate run took 29.63 s for 2 tokens.	docs/notes/confidential-operator.md
+2B public service	On Solana Devnet a buyer with prepared sketches verified 192 encrypted projections for 2 tokens in 139.76 s, including deposit, delivery and replay.	docs/notes/fi-operations.md
+2B final reply loss	In both R1 runs the worker answered 96 projections. A buyer crash before the final delivery left no saved token. After delivery, a fresh verifier replayed the token.	docs/notes/conditional-inference.md
+2B cross-host recovery	After the first worker died at reply 29, a second host repeated 5 projections among 72 to finish the encrypted token. Two full runs took 42.28 and 44.73 s.	docs/notes/compute-acceptance.md
+2B concurrent providers	Two local providers saw the prompts and proved one token each concurrently in 506.501 and 506.263 s. Both buyers verified their results.	docs/notes/market-network.md
+2B proof over RPC	With a checked row cache on loopback, the operator produced a 20,138,843 B reply in 257.449 s. The buyer’s 257.642 s wait overlapped proof generation.	docs/notes/market-node.md
+2B controller restart	A 1,740 B checkpoint still required the worker’s 26,050,627 B proof. After two interruptions, local recovery took 38.71 s then 3.43 s without a second request.	docs/notes/controller-restart.md
