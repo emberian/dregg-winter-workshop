@@ -82,6 +82,19 @@ theorem classical_bound : ∀ a₀ a₁ b₀ b₁,
     ok false false a₀ b₀ + ok false true a₀ b₁ +
     ok true false a₁ b₀ + ok true true a₁ b₁ ≤ 3 := by decide
 
+/-- Shared and private randomness. Each entry of `coins` is one equally
+likely outcome of all coins, fixing the strategies (a₀, a₁, b₀, b₁). Over
+uniform inputs the success count is at most three quarters of all trials. -/
+theorem shared_bound (coins : List (Bool × Bool × Bool × Bool)) :
+    (coins.map fun c => ok false false c.1 c.2.2.1 + ok false true c.1 c.2.2.2 +
+      ok true false c.2.1 c.2.2.1 + ok true true c.2.1 c.2.2.2).sum ≤ 3 * coins.length := by
+  induction coins with
+  | nil => simp
+  | cons c cs ih =>
+    have h := classical_bound c.1 c.2.1 c.2.2.1 c.2.2.2
+    simp only [List.map_cons, List.sum_cons, List.length_cons]
+    omega
+
 -- With one ideal 1-of-2 transfer, the first scheduler uses private coin
 -- r and offers r and r XOR x. The second takes the entry indexed by y.
 -- Uniform r makes either answer alone uniform for every fixed input pair.
