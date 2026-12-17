@@ -299,4 +299,60 @@ live depth-12 pool that is the last `3 × tickets` of 16,777,216.
 
 ### ExitP on Sepolia
 
+The present vault fixes its router at `initialize`, so ExitP needs a new
+vault, router and pool. Notes in the present vault stay there. The routers
+are linked for one chain id (`NativePayment.atomicWithExit_chain`); the plan
+for Sepolia comes from the same Lean source as the local one. Run steps 1–4
+on the build host (elan, cargo, `anvil`, solc 0.8.30 under `~/.svm`), from
+the repository root, with `RPC` a Sepolia RPC and
+`DEPLOYER=0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500`.
+
+1. **Nonce.** `N=$(cast nonce "$DEPLOYER" --rpc-url "$RPC")` (26 on
+   2026-12-17). Check: `cast nonce "$DEPLOYER" --block pending` gives the
+   same `N`, and `N + 21 < 128`. Nothing is sent.
+2. **Emit and plan.** `work=$(mktemp -d)`;
+   `scripts/emit-pool5 exitp 11155111 "$DEPLOYER" "$N" "$work/modules"`;
+   `cargo run --locked -p dreggference-p3 --bin pool5-plan -- "$work/modules" "$work/plan.json"`.
+   Check: `plan.json` has `"chainId": 11155111`, `"nonce": N`,
+   `"exitP": true` and 22 transactions with nonces `N … N+21`.
+3. **Rehearse.** `POOL5_EXITP_MODULES="$work/modules" cargo test --locked -p dreggference-p3 --test exitp_anvil -- --ignored --nocapture`.
+   It deploys the same 22 CREATEs as `DEPLOYER` from nonce `N` on a fresh
+   Anvil with chain id 11155111, verifies the record, deposits one note,
+   withdraws it with ExitP, and checks that the router reverts after the
+   node's chain id is changed. Check: the test passes.
+4. **Fund.** For each transaction, `cast estimate --rpc-url "$RPC" --from "$DEPLOYER" --create "$DATA"`
+   (Sepolia charges more for code than Anvil; the present twelve used
+   227,159,995 gas). Send the deployer the sum times the fee cap, with
+   headroom. Check: `cast balance "$DEPLOYER" --rpc-url "$RPC"`.
+5. **Sign, in order.** For each entry of `plan.json` `txs`, at its `nonce`:
+   `cast send --rpc-url "$RPC" --from "$DEPLOYER" --nonce "$NONCE" --gas-limit "$LIMIT" --create "$DATA"`
+   with the deployer key. Check after each: status 1, `contractAddress` is
+   the entry's `address`, and `cast codehash` is its `runtimeHash`. Stop at
+   the first failure. The bootstrap (index 11) checks the eleven runtimes
+   before it creates and initializes the vault. ExitP withdrawals revert
+   until the last of the ten ExitP programs (index 21) exists; S03 spends
+   work from the bootstrap on. Way back: a failed CREATE spends its nonce
+   and every later address moves; restart at step 1 with the new nonce.
+   Nothing here touches the present vault.
+6. **Record.** After the last receipt is safe:
+   `cargo run --locked -p dreggference-p3 --bin pool5-plan -- verify "$work/plan.json" "$RPC" "$BOOTSTRAP_TX" "$LAST_EXITP_TX" "$work/ethereum-deployment.json"`.
+   Check: it exits 0; the record has `"exitP": true`. Keep `plan.json`.
+7. **Site.** Keep the present `dreggference/web/public/ethereum-deployment.json`
+   and `/opt/dreggfi-demo/web` beside the new ones. Copy the new record to
+   `public/ethereum-deployment.json`, take `D=$(shasum -a 256 public/ethereum-deployment.json | cut -c1-64)`
+   and build with `DREGGFI_EVM_P3=1 VITE_ETHEREUM_DEPLOYMENT_SHA256=$D npm run build`.
+   Install the new record under `/opt/dreggfi-demo/sepolia` for
+   `eth-activity`; the Activity page reads its vault and router from the
+   record. Check: the wallet opens on Sepolia and shows the ExitP option on
+   a full withdrawal. Way back: restore the previous `dist` and record.
+8. **The present vault.** It stays live with no change. A wallet build
+   pins one record, so notes in the present vault are withdrawn with the
+   previous release. Serve that build at its own path until its notes are
+   withdrawn, or announce a withdrawal window before step 7.
+
+After step 5 no key controls the new contracts: `initialize` is write-once
+and the bootstrap leaves a reverting stub. The deployer key is used only
+for the 22 CREATEs. The site operator still decides which record a release
+pins. ExitP has no disclosure screen; the wallet says so at review.
+
 ### Finality checkpoints

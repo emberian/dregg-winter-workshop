@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-if (( $# != 1 )) || [[ -z $1 ]]; then
-  echo "usage: scripts/emit-pool5-s03 fresh-output-dir" >&2
-  exit 2
-fi
-case "$1" in /*) out=$1;; *) out=$PWD/$1;; esac
-exec "$(dirname "$0")/emit-pool5" s03 "$out"

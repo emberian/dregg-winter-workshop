@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
+# Build the Lake executable emit-pool5 and write one deployment's programs and
+# schedule.json (see dreggference/lean/EmitPool5.lean):
+#   scripts/emit-pool5 s03 CHAIN DEPLOYER NONCE DIR
+#   scripts/emit-pool5 exitp CHAIN DEPLOYER NONCE DIR [GRAPH]
+#   scripts/emit-pool5 s03-sepolia DIR
+# Then: pool5-plan DIR fresh-plan.json
 set -euo pipefail
-cd "$(dirname "$0")/../dreggference/lean"
-export LEAN_NUM_THREADS=1 DSIG_THREADS=2
-lake build -q --log-level=error Dreggference.Evm.P3LocalLink Dreggference.Evm.ExitP
-lake env lean -j1 -s65536 --run EmitPool5.lean "$@"
+lean="$(cd "$(dirname "$0")/../dreggference/lean" && pwd)"
+(cd "$lean" && LEAN_NUM_THREADS=1 lake build -q --log-level=error emit-pool5)
+exec "$lean/.lake/build/bin/emit-pool5" "$@"

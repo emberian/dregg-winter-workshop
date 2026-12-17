@@ -1,6 +1,5 @@
 // Local test automation only. Wallet Wasm issues all proofs, Lean emits all
 // payment verification runtimes. Test credentials only. See pool5-exit-funded.md.
-import {localModules} from "./fi-local-plan.mjs";
 import assert from "node:assert/strict";
 import {execFileSync,spawn} from "node:child_process";
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -10,12 +9,16 @@ import {createInterface} from "node:readline";
 import {randomBytes} from "node:crypto";
 import {keccak_256} from "@noble/hashes/sha3.js";
 
-const [planPath,wasm,verifier,modules,reportPath] = process.argv.slice(2);
-assert.ok(reportPath,"Expected atomic plan, Wasm, native verifier, Lean module directory and fresh report path");
-const plan=JSON.parse(readFileSync(planPath));
-assert.ok(plan.atomicPublication && plan.profile==="DWWP3S03" && plan.rate===8);
-assert.equal(plan.nonce,0);
-assert.equal(plan.chainId,31337);
+// Two pool5-plan plans for the same deployer and nonce: atomic S03 alone, and with ExitP.
+const [planPath,exitPlanPath,wasm,verifier,reportPath] = process.argv.slice(2);
+assert.ok(reportPath,"Expected S03 plan, ExitP plan, Wasm, native verifier and fresh report path");
+const plan=JSON.parse(readFileSync(planPath)), exitPlan=JSON.parse(readFileSync(exitPlanPath));
+for (const p of [plan,exitPlan]) {
+  assert.ok(p.atomicPublication && p.profile==="DWWP3S03" && p.rate===8);
+  assert.equal(p.nonce,0);
+  assert.equal(p.chainId,31337);
+}
+assert.ok(exitPlan.exitP && !plan.exitP && exitPlan.vault===plan.vault && exitPlan.verifier===plan.verifier);
 const {vault,verifier:router,spendVkDigest:vk}=plan;
 const hex=b=>"0x"+Buffer.from(b).toString("hex");
 const bytes=h=>Buffer.from(h.slice(2),"hex");
@@ -55,7 +58,6 @@ async function send(index,data,to,value=0,ok=true) {
 const control=(op,deployment)=>JSON.parse(execFileSync(process.execPath,["scripts/p3-exit-private-control.mjs",
   resolve(wasm),op,vault,router,vk,dest,port,...(deployment?[JSON.stringify(deployment)]:[])],{encoding:"utf8",timeout:360000})).result;
 const extra={};
-const artifact=(name,ext)=>readFileSync(join(modules,name+"."+ext));
 async function deploy(dual) {
   const setup={};
   async function create(name,data,address,pin) {
@@ -67,7 +69,7 @@ async function deploy(dual) {
     setup[name]=gas(r);
     return r.contractAddress;
   }
-  for(const {name,data,address,runtimeHash} of localModules(plan,dual ? modules : undefined)) {
+  for(const {name,data,address,runtimeHash} of (dual ? exitPlan : plan).txs) {
     const deployed=await create(name,data,address,runtimeHash);
     if (name.startsWith("exit_")) extra[name.slice(5)]=deployed;
   }
@@ -177,12 +179,7 @@ async function run() {
   await reserve(1003);
   // Exercise the same full withdrawal action that the opt-in wallet UI uses.
   // It discovers the funded note from scratch and creates a fresh dummy.
-  const contracts=plan.contracts.map(c=>c.name==="router"?
-    {...c,runtimeHash:hash(artifact("router","runtime"))}:c);
-  for (const [name,address] of Object.entries(extra))
-    contracts.push({name:"exit_"+name,address,runtimeHash:hash(artifact(name,"runtime"))});
-  const deployment={chainId:31337,rate:8,profile:plan.profile,atomicPublication:true,
-    vault,verifier:router,scope:plan.scope,spendVkDigest:vk,exitP:true,contracts};
+  const {txs:_,...deployment}=exitPlan;
   const resalted=packets.resalted=control("wallet-exit",deployment);
   assert.equal(resalted.req.slice(0,194),ordinary.req.slice(0,194));
   assert.equal(resalted.req.slice(258),ordinary.req.slice(258));

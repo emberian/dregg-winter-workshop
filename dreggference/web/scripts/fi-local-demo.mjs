@@ -6,16 +6,16 @@ import {cpSync,copyFileSync,mkdirSync,readFileSync,writeFileSync} from "node:fs"
 import {join} from "node:path";
 import {createInterface} from "node:readline";
 import {build} from "vite";
-import {localModules} from "./fi-local-plan.mjs";
 
-export async function installDemo({plan,modules,rpc,mined,digest,bytes,dir}) {
+export async function installDemo({plan,rpc,mined,digest,bytes,dir}) {
   assert.equal(await rpc("eth_chainId"),"0x7a69");
   assert.match(await rpc("web3_clientVersion"),/anvil/i);
   const [from,alice,bob]=await rpc("eth_accounts");
   assert.equal(plan.deployer,from);
   const contracts=[];
   let deployed;
-  for(const {name,data,address,runtimeHash} of localModules(plan,modules)) {
+  assert.equal(plan.exitP,true);
+  for(const {name,data,address,runtimeHash} of plan.txs) {
     const r=await mined(await rpc("eth_sendTransaction", {from,data,gas:"0x1000000"}));
     if(address) assert.equal(r.contractAddress,address);
     if(name==="bootstrap") deployed=r;
@@ -25,7 +25,7 @@ export async function installDemo({plan,modules,rpc,mined,digest,bytes,dir}) {
   for (const c of contracts)
     assert.equal(digest(bytes(await rpc("eth_getCode",c.address,"latest"))),c.runtimeHash,c.name);
   const {txs,contracts:_,totalGas,totalGasLimit,...params}=plan;
-  const manifest={...params,exitP:true,contracts,
+  const manifest={...params,contracts,
     deploymentBlock:Number(deployed.blockNumber),deploymentHash:deployed.blockHash};
   mkdirSync(dir);
   writeFileSync(join(dir,"ethereum-deployment.json"),JSON.stringify(manifest,null,2)+"\n");

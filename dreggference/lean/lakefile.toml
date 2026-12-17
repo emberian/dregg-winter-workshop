@@ -94,3 +94,9 @@ root = "D12RoomRust"
 [[lean_exe]]
 name = "d12-ledger-vectors"
 root = "D12LedgerVectors"
+
+# The S03 and ExitP deployment programs and schedule.json that pool5-plan plans from
+# (scripts/emit-pool5). Run from this directory.
+[[lean_exe]]
+name = "emit-pool5"
+root = "EmitPool5"
