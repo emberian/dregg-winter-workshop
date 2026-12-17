@@ -47,6 +47,13 @@ root = "SolanaLiftCensus"
 name = "solana-lift-path"
 root = "SolanaLiftPath"
 
+# The Solana program of a cell class (SolanaLift.Compile.Bushel.cellProgram) through trjitt's
+# compileToElf, with its stepBound, and the voice class's test vectors from Voice.step:
+# `solana-lift-cell <voice|cap|escrow> OUT.elf`, `solana-lift-cell vectors voice OUT`.
+[[lean_exe]]
+name = "solana-lift-cell"
+root = "SolanaLiftCell"
+
 [[require]]
 name = "panzk"
 path = "../../panzk/lean"
