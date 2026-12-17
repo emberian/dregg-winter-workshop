@@ -183,6 +183,71 @@ fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
     issuer.verify(count(1), &cpu).unwrap();
 }
 
+/// A queue of cycle Steps shared by CPU and GPU provers: `CYCLE_QUEUE_STEPS` Steps (default 8)
+/// taken one at a time by `c` threads proving on the CPU alone and `g` threads that each hold
+/// their own Vulkan device, for every `c:g` in `CYCLE_QUEUE_MIX` (default
+/// `1:0,2:0,0:1,0:2,1:1,2:1`). All of them share the CPU worker pool, and each registers its own
+/// issuer before the clock starts. Every receipt's bytes are the first CPU receipt's. Prints Steps
+/// per second and how many Steps each kind of prover took.
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn mixer_cycle_step_queue_on_cpu_and_vulkan() {
+    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    set_gpu_policy(GpuPolicy::Off);
+    let register = || Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), Size::Compact).unwrap();
+    let issuer = register();
+    let leaf = issuer.leaf([7; 32]).unwrap();
+    let witness = trace(INITIAL, 3);
+    let reference = issuer.advance(count(0), &leaf, &witness, [8; 32]).unwrap();
+    drop(issuer);
+    let total: usize = std::env::var("CYCLE_QUEUE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let mixes = std::env::var("CYCLE_QUEUE_MIX").unwrap_or_else(|_| "1:0,2:0,0:1,0:2,1:1,2:1".into());
+    for mix in mixes.split(',') {
+        let (c, g) = mix.split_once(':').map(|(c, g)| (c.parse::<usize>().unwrap(), g.parse::<usize>().unwrap())).unwrap();
+        let next = AtomicUsize::new(0);
+        let start = Barrier::new(c + g + 1);
+        let (taken, secs) = std::thread::scope(|s| {
+            let provers: Vec<_> = (0..c + g)
+                .map(|i| {
+                    let (next, start, leaf, witness, reference) = (&next, &start, &leaf, &witness, &reference);
+                    s.spawn(move || {
+                        let issuer = register();
+                        let dev = (i >= c).then(|| std::rc::Rc::new(Device::open().expect("a Vulkan device")));
+                        let step = || issuer.advance(count(0), leaf, witness, [8; 32]).unwrap();
+                        start.wait();
+                        let mut n = 0;
+                        while next.fetch_add(1, Ordering::Relaxed) < total {
+                            let receipt = match &dev {
+                                Some(d) => try_with_vulkan_device(d.clone(), step).expect("subgroup-32 compute").0,
+                                None => step(),
+                            };
+                            assert!(receipt == *reference, "a queued receipt's bytes differ from the CPU receipt's");
+                            n += 1;
+                        }
+                        n
+                    })
+                })
+                .collect();
+            start.wait();
+            let t = Instant::now();
+            let taken: Vec<usize> = provers.into_iter().map(|h| h.join().unwrap()).collect();
+            (taken, t.elapsed().as_secs_f64())
+        });
+        println!(
+            "cycle step queue, {c} CPU + {g} GPU provers: {total} Steps in {secs:.2} s, {:.2} Steps/s, {:.0} ms each; \
+             CPU provers took {}, GPU provers took {}, bytes identical (DSIG_THREADS {:?})",
+            total as f64 / secs,
+            secs * 1e3 / total as f64,
+            taken[..c].iter().sum::<usize>(),
+            taken[c..].iter().sum::<usize>(),
+            std::env::var("DSIG_THREADS").ok(),
+        );
+    }
+}
+
 fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
     let register = || Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), size).unwrap();
     let started = Instant::now();
