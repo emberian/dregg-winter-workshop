@@ -151,7 +151,7 @@ fn mixer_cycle_from_constant_leaf_wide() {
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
-    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
     set_gpu_policy(GpuPolicy::Off);
     let issuer = Cycle::register_sized(program(MIX), Start::Constant(INITIAL.to_vec()), Size::Compact).unwrap();
     let leaf = issuer.leaf([7; 32]).unwrap();
@@ -161,15 +161,18 @@ fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
         (receipt, t.elapsed().as_secs_f64() * 1e3)
     };
     let (cpu, cpu_ms) = step();
-    let dev = std::rc::Rc::new(Device::open().expect("a Vulkan device"));
-    println!("cycle step on {} ({}): CPU {cpu_ms:.1} ms, receipt {} B {}", dev.info().name, dev.info().device_type, cpu.len(), checksum(&cpu));
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+    let gpu = service.client();
+    println!("cycle step on {} ({}): CPU {cpu_ms:.1} ms, receipt {} B {}", gpu.info().name, gpu.info().device_type, cpu.len(), checksum(&cpu));
     let reps: usize = std::env::var("CYCLE_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     for rep in 0..reps {
-        let ((gpu, gpu_ms), stats) = try_with_vulkan_device(dev.clone(), step).expect("subgroup-32 compute");
-        assert!(gpu == cpu, "GPU receipt bytes differ from the CPU receipt's");
+        let transfers = gpu.transfer_stats();
+        let ((receipt, gpu_ms), stats) = try_with_gpu(&gpu, step).expect("a GPU scope");
+        let moved = gpu.transfer_stats().since(&transfers);
+        assert!(receipt == cpu, "GPU receipt bytes differ from the CPU receipt's");
         println!(
             "  GPU step {rep}: {gpu_ms:.1} ms, bytes identical; device: {} commits, {} opens, pcs kernels {:.1} ms, \
-             {} dense sessions ({:.1} ms), {} pow grinds ({:.1} ms), {} CPU fallbacks",
+             {} dense sessions ({:.1} ms), {} pow grinds ({:.1} ms), {} CPU fallbacks; {} jobs, {} uploads {} B, {} downloads {} B",
             stats.binpcs_commits,
             stats.binpcs_opens,
             stats.binpcs_gpu_kernel_ms,
@@ -178,22 +181,27 @@ fn mixer_cycle_step_on_vulkan_has_the_cpu_receipt_bytes() {
             stats.pow_grinds,
             stats.pow_gpu_kernel_ms,
             stats.cpu_fallbacks,
+            moved.jobs,
+            moved.uploads,
+            moved.upload_bytes,
+            moved.downloads,
+            moved.download_bytes,
         );
     }
     issuer.verify(count(1), &cpu).unwrap();
 }
 
 /// A queue of cycle Steps shared by CPU and GPU provers: `CYCLE_QUEUE_STEPS` Steps (default 8)
-/// taken one at a time by `c` threads proving on the CPU alone and `g` threads that each hold
-/// their own Vulkan device, for every `c:g` in `CYCLE_QUEUE_MIX` (default
-/// `1:0,2:0,0:1,0:2,1:1,2:1`). All of them share the CPU worker pool, and each registers its own
-/// issuer before the clock starts. Every receipt's bytes are the first CPU receipt's. Prints Steps
+/// taken one at a time by `c` threads proving on the CPU alone and `g` threads that share one
+/// GPU service ([`dsig_slab::gpu::GpuService`]: one device, its jobs queued from every GPU
+/// prover), for every `c:g` in `CYCLE_QUEUE_MIX` (default `1:0,2:0,0:1,0:2,1:1,2:1`). All of them
+/// share the CPU worker pool, and each registers its own issuer before the clock starts. Every receipt's bytes are the first CPU receipt's. Prints Steps
 /// per second and how many Steps each kind of prover took.
 #[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn mixer_cycle_step_queue_on_cpu_and_vulkan() {
-    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     set_gpu_policy(GpuPolicy::Off);
@@ -203,6 +211,7 @@ fn mixer_cycle_step_queue_on_cpu_and_vulkan() {
     let witness = trace(INITIAL, 3);
     let reference = issuer.advance(count(0), &leaf, &witness, [8; 32]).unwrap();
     drop(issuer);
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
     let total: usize = std::env::var("CYCLE_QUEUE_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     let mixes = std::env::var("CYCLE_QUEUE_MIX").unwrap_or_else(|_| "1:0,2:0,0:1,0:2,1:1,2:1".into());
     for mix in mixes.split(',') {
@@ -213,15 +222,15 @@ fn mixer_cycle_step_queue_on_cpu_and_vulkan() {
             let provers: Vec<_> = (0..c + g)
                 .map(|i| {
                     let (next, start, leaf, witness, reference) = (&next, &start, &leaf, &witness, &reference);
+                    let gpu = (i >= c).then(|| service.client());
                     s.spawn(move || {
                         let issuer = register();
-                        let dev = (i >= c).then(|| std::rc::Rc::new(Device::open().expect("a Vulkan device")));
                         let step = || issuer.advance(count(0), leaf, witness, [8; 32]).unwrap();
                         start.wait();
                         let mut n = 0;
                         while next.fetch_add(1, Ordering::Relaxed) < total {
-                            let receipt = match &dev {
-                                Some(d) => try_with_vulkan_device(d.clone(), step).expect("subgroup-32 compute").0,
+                            let receipt = match &gpu {
+                                Some(gpu) => try_with_gpu(gpu, step).expect("a GPU scope").0,
                                 None => step(),
                             };
                             assert!(receipt == *reference, "a queued receipt's bytes differ from the CPU receipt's");

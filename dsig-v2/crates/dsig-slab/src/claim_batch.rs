@@ -793,7 +793,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
                         fallback_from = Some(i);
                         break;
                     }
-                    Err(e) => panic!("Vulkan dense sumcheck round failed inside with_vulkan_device scope: {e}"),
+                    Err(e) => panic!("Vulkan dense sumcheck round failed inside try_with_gpu scope: {e}"),
                 }
             };
             let (sent, next_r) = step_round(round_msg);
@@ -806,7 +806,7 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
                     fallback_from = Some(i + 1);
                     break;
                 }
-                panic!("Vulkan dense sumcheck bind failed inside with_vulkan_device scope: {e}");
+                panic!("Vulkan dense sumcheck bind failed inside try_with_gpu scope: {e}");
             }
         }
         crate::gpu::record_dense_session_stats(session.stats());

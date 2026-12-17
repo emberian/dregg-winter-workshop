@@ -1,0 +1,695 @@
+//! One GPU thread serving several provers.
+//!
+//! A [`Device`] is single-threaded (it holds `Rc`s), so a prover thread used to open a device of
+//! its own: two GPU provers meant two Vulkan devices, two pipeline sets and two VRAM pools on one
+//! card. [`GpuService::start`] opens ONE device on a thread of its own. Prover threads hold a
+//! [`GpuClient`] (`Send + Sync + Clone`) and attach it with [`with_service`], which installs
+//! thread-local proxies for [`BinPcsAccelerator`], [`PrefixBinPcsAccelerator`] and
+//! [`PowGrindAccelerator`]: each request is a job sent to the service thread, and the prover
+//! blocks for its reply. Device-resident prover states ([`GpuBinProverState`], the prefix states,
+//! the dense and row sum-check sessions) live on the service thread, keyed by id; the prover
+//! keeps a handle that releases them on drop.
+//!
+//! An opening runs on the service thread with the prover's transcript moved there and back
+//! (and its [`DuplexTap`](dsig_field::duplex::DuplexTap) recorder with it). When the opening
+//! reaches its proof of work, the service hands the transcript back to the prover, which runs
+//! its own `apply_pow` closure (a grind goes back to the service as a short job), and the
+//! service keeps serving other provers' jobs until the answer returns.
+//!
+//! Scheduling: short jobs (sum-check rounds, grinds, canopies, releases) run before long ones
+//! (commitments, openings, session uploads), and long ones run in arrival order. While one
+//! prover's commitment runs on the device, the other provers continue on the CPU, and a prover
+//! waiting on a short job is not queued behind a long one.
+//!
+//! Large inputs are lent, not copied: the prover blocks until its job has run, so the job reads
+//! the prover's slice in place ([`Lent`]).
+//!
+//! A job that panics on the service thread (a Vulkan error inside an explicit accelerator)
+//! re-raises the panic on the prover thread that sent it; the service keeps running.
+
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+
+use dsig_binfield::pcs::prefix::{AcceleratedPrefixProverState, PrefixBinPcs, PrefixBinPcsAccelerator, PrefixBinPcsProof, PrefixOpeningCoins};
+use dsig_binfield::pcs::{
+    AcceleratedBinProverState, BinCommitment, BinPcsAccelerator, BinPcsError, BinPcsParams, BinPcsProof, OpeningCoins,
+    WordClaim,
+};
+use dsig_binfield::merkle::BinDigest;
+use dsig_binfield::{BinExt, BinTranscript, GF2_64};
+use dsig_field::duplex::{DuplexTap, PowGrindAccelerator, swap_duplex_tap};
+
+use crate::binpcs::{BinPcsGpuStats, GpuBinPcsAccelerator};
+use crate::pointer_link::{GpuPointerLinkRowSumcheck, PointerLinkRowStats, RowRoundEval, RowTailTables};
+use crate::sumcheck::{GpuDenseSumcheck, SumcheckStats};
+use crate::{Device, DeviceInfo, Error, TransferStats};
+
+type Job = Box<dyn FnOnce(&mut Server) + Send>;
+
+enum Msg {
+    Job { short: bool, run: Job },
+    Stop,
+}
+
+/// A borrowed slice sent to the service thread. Only [`GpuClient::call`] carries one: the
+/// prover thread blocks until the job holding it has run or been dropped, so the slice outlives
+/// every read.
+struct Lent<T> {
+    ptr: *const T,
+    len: usize,
+}
+
+// SAFETY: a `Lent<T>` is a shared borrow of `[T]` (`T: Sync`) that its lender keeps alive until
+// the job reading it has finished (see `GpuClient::call`).
+unsafe impl<T: Sync> Send for Lent<T> {}
+
+impl<T> Lent<T> {
+    fn new(s: &[T]) -> Self {
+        Self { ptr: s.as_ptr(), len: s.len() }
+    }
+
+    /// SAFETY: call only inside the job the lender is blocked on.
+    unsafe fn get(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+/// The service thread's state: the device, the accelerators of open scopes and every
+/// device-resident prover state, each under its id.
+pub struct Server {
+    dev: Rc<Device>,
+    rx: Receiver<Msg>,
+    short: VecDeque<Job>,
+    long: VecDeque<Job>,
+    stopping: bool,
+    next_id: u64,
+    scopes: HashMap<u64, GpuBinPcsAccelerator>,
+    bin: HashMap<u64, (u64, Box<dyn AcceleratedBinProverState>)>,
+    prefix: HashMap<u64, (u64, Box<dyn AcceleratedPrefixProverState>)>,
+    dense: HashMap<u64, GpuDenseSumcheck<Rc<Device>>>,
+    rows: HashMap<u64, GpuPointerLinkRowSumcheck<Rc<Device>>>,
+}
+
+impl Server {
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn scope(&self, scope: u64) -> GpuBinPcsAccelerator {
+        self.scopes.get(&scope).expect("GPU service scope open").clone()
+    }
+
+    fn enqueue(&mut self, m: Msg) {
+        match m {
+            Msg::Job { short: true, run } => self.short.push_back(run),
+            Msg::Job { short: false, run } => self.long.push_back(run),
+            Msg::Stop => self.stopping = true,
+        }
+    }
+
+    fn next_job(&mut self) -> Option<Job> {
+        loop {
+            while let Ok(m) = self.rx.try_recv() {
+                self.enqueue(m);
+            }
+            if let Some(job) = self.short.pop_front().or_else(|| self.long.pop_front()) {
+                return Some(job);
+            }
+            if self.stopping {
+                return None;
+            }
+            match self.rx.recv() {
+                Ok(m) => self.enqueue(m),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Serve other jobs until `reply` holds a value (a prover's answer to a request this
+    /// thread made mid-job).
+    fn serve_until<T>(&mut self, reply: &Receiver<T>) -> T {
+        loop {
+            if let Ok(v) = reply.try_recv() {
+                return v;
+            }
+            let job = self.next_job().expect("the GPU service lost its queue while a job waited on a prover");
+            job(self);
+        }
+    }
+
+    /// Run `f` with scope `scope`'s accelerator attached on this thread, as the prover thread
+    /// had it attached.
+    fn in_scope<R>(&self, scope: u64, f: impl FnOnce() -> R) -> R {
+        let a = Rc::new(self.scope(scope));
+        dsig_field::duplex::with_pow_accelerator(a.clone(), || {
+            dsig_binfield::pcs::with_binpcs_accelerator(a.clone(), || dsig_binfield::pcs::prefix::with_prefix_accelerator(a, f))
+        })
+    }
+}
+
+/// The owner of the GPU service thread. Dropping it lets the queued jobs finish and stops the
+/// thread; [`GpuService::detach`] keeps it for the rest of the process instead.
+pub struct GpuService {
+    client: GpuClient,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GpuService {
+    /// Open the device on a new thread. Fails with the device's error, or `Unsupported` without
+    /// compute subgroup size 32 (every prover kernel needs it).
+    pub fn start() -> Result<Self, Error> {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<DeviceInfo, Error>>();
+        let thread = std::thread::Builder::new()
+            .name("dsig-gpu-service".into())
+            .spawn(move || {
+                let dev = match Device::open() {
+                    Ok(d) if d.info().has_subgroup_size_control_32 => Rc::new(d),
+                    Ok(_) => {
+                        let _ = ready_tx.send(Err(Error::Unsupported(
+                            "VK_EXT_subgroup_size_control (compute subgroup size 32) not supported on this GPU",
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.into()));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(dev.info().clone()));
+                let mut server = Server {
+                    dev,
+                    rx,
+                    short: VecDeque::new(),
+                    long: VecDeque::new(),
+                    stopping: false,
+                    next_id: 0,
+                    scopes: HashMap::new(),
+                    bin: HashMap::new(),
+                    prefix: HashMap::new(),
+                    dense: HashMap::new(),
+                    rows: HashMap::new(),
+                };
+                while let Some(job) = server.next_job() {
+                    job(&mut server);
+                }
+            })
+            .map_err(|_| Error::Unsupported("could not spawn the GPU service thread"))?;
+        let info = ready_rx.recv().map_err(|_| Error::Unsupported("the GPU service thread stopped while opening"))??;
+        Ok(Self { client: GpuClient { tx, info: Arc::new(info) }, thread: Some(thread) })
+    }
+
+    /// A handle for a prover thread.
+    pub fn client(&self) -> GpuClient {
+        self.client.clone()
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        self.client.info()
+    }
+
+    /// Keep the service running for the rest of the process and return a handle to it.
+    pub fn detach(mut self) -> GpuClient {
+        self.thread.take();
+        self.client.clone()
+    }
+}
+
+impl Drop for GpuService {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = self.client.tx.send(Msg::Stop);
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A prover thread's handle to a [`GpuService`].
+#[derive(Clone)]
+pub struct GpuClient {
+    tx: Sender<Msg>,
+    info: Arc<DeviceInfo>,
+}
+
+fn stopped() -> ! {
+    panic!("the GPU service thread has stopped")
+}
+
+impl GpuClient {
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// Run `f` on the service thread and wait for its value (or its panic).
+    fn call<T: Send + 'static>(&self, short: bool, f: impl FnOnce(&mut Server) -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel::<Result<T, Box<dyn Any + Send>>>();
+        let run: Job = Box::new(move |s| {
+            let _ = tx.send(catch_unwind(AssertUnwindSafe(|| f(s))));
+        });
+        self.tx.send(Msg::Job { short, run }).unwrap_or_else(|_| stopped());
+        match rx.recv() {
+            Ok(Ok(v)) => v,
+            Ok(Err(p)) => resume_unwind(p),
+            Err(_) => stopped(),
+        }
+    }
+
+    /// Queue `f` on the service thread without waiting.
+    fn post(&self, short: bool, f: impl FnOnce(&mut Server) + Send + 'static) {
+        let _ = self.tx.send(Msg::Job { short, run: Box::new(f) });
+    }
+
+    /// Host<->device traffic of the service's device so far (every client's).
+    pub fn transfer_stats(&self) -> TransferStats {
+        self.call(true, |s| s.dev.transfer_stats())
+    }
+
+    /// Device time of the last job that recorded one (any client's).
+    pub fn last_kernel_ms(&self) -> Option<f64> {
+        self.call(true, |s| s.dev.last_kernel_ms())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// BinPcs, PrefixBinPcs and PoW accelerators
+// ------------------------------------------------------------------------------------------------
+
+/// The proxy accelerator of one scope on a prover thread: [`BinPcsAccelerator`],
+/// [`PrefixBinPcsAccelerator`] and [`PowGrindAccelerator`], each request run on the service
+/// thread by the scope's [`GpuBinPcsAccelerator`]. Its telemetry is the scope's alone.
+pub struct ServiceAccelerator {
+    client: GpuClient,
+    scope: u64,
+}
+
+impl ServiceAccelerator {
+    pub fn open(client: &GpuClient) -> Result<Self, Error> {
+        let scope = client.call(true, |s| -> Result<u64, Error> {
+            let a = GpuBinPcsAccelerator::new(s.dev.clone())?;
+            let id = s.id();
+            s.scopes.insert(id, a);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), scope })
+    }
+
+    /// What this scope ran on the device so far.
+    pub fn stats(&self) -> BinPcsGpuStats {
+        let scope = self.scope;
+        self.client.call(true, move |s| s.scope(scope).stats())
+    }
+}
+
+impl Drop for ServiceAccelerator {
+    fn drop(&mut self) {
+        let scope = self.scope;
+        self.client.post(true, move |s| {
+            s.scopes.remove(&scope);
+        });
+    }
+}
+
+/// Run `f` with `client`'s GPU attached for every `BinPcs` / `PrefixBinPcs` commitment and
+/// opening and every proof-of-work grind on this thread (no CPU fallback inside), and return
+/// what the scope ran on the device.
+pub fn with_service<R>(client: &GpuClient, f: impl FnOnce() -> R) -> Result<(R, BinPcsGpuStats), Error> {
+    let a = Rc::new(ServiceAccelerator::open(client)?);
+    let out = dsig_field::duplex::with_pow_accelerator(a.clone(), || {
+        dsig_binfield::pcs::with_binpcs_accelerator(a.clone(), || dsig_binfield::pcs::prefix::with_prefix_accelerator(a.clone(), f))
+    });
+    Ok((out, a.stats()))
+}
+
+impl PowGrindAccelerator for ServiceAccelerator {
+    fn find_pow_nonce(&self, base: &dsig_field::keccak::State, nonce_word: usize, bits: u32) -> u64 {
+        let (scope, base) = (self.scope, *base);
+        self.client.call(true, move |s| s.scope(scope).find_pow_nonce(&base, nonce_word, bits))
+    }
+}
+
+impl BinPcsAccelerator for ServiceAccelerator {
+    fn commit(&self, params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, Box<dyn AcceleratedBinProverState>) {
+        let (scope, params, words) = (self.scope, params.clone(), Lent::new(bit_words));
+        let (commitment, id) = self.client.call(false, move |s| {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let words = unsafe { words.get() };
+            let (commitment, state) = s.scope(scope).commit(&params, words);
+            let id = s.id();
+            s.bin.insert(id, (scope, state));
+            (commitment, id)
+        });
+        (commitment, Box::new(ServiceBinState { client: self.client.clone(), id }))
+    }
+
+    fn forward_rank_gf64(&self, data: &[GF2_64], rows: usize, cols: usize, n: usize) -> Option<usize> {
+        let (scope, data) = (self.scope, Lent::new(data));
+        self.client.call(false, move |s| {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            s.scope(scope).forward_rank_gf64(unsafe { data.get() }, rows, cols, n)
+        })
+    }
+}
+
+impl PrefixBinPcsAccelerator for ServiceAccelerator {
+    fn commit_active_rows(
+        &self,
+        plan: &PrefixBinPcs,
+        active_words: &[u64],
+    ) -> Result<(BinCommitment, Box<dyn AcceleratedPrefixProverState>), BinPcsError> {
+        let (scope, plan, words) = (self.scope, plan.clone(), Lent::new(active_words));
+        let (commitment, id) = self.client.call(false, move |s| -> Result<(BinCommitment, u64), BinPcsError> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let words = unsafe { words.get() };
+            let (commitment, state) = s.scope(scope).commit_active_rows(&plan, words)?;
+            let id = s.id();
+            s.prefix.insert(id, (scope, state));
+            Ok((commitment, id))
+        })?;
+        Ok((commitment, Box::new(ServicePrefixState { client: self.client.clone(), id })))
+    }
+}
+
+/// A prover thread's handle to a `BinPcs` prover state on the service thread.
+struct ServiceBinState {
+    client: GpuClient,
+    id: u64,
+}
+
+impl Drop for ServiceBinState {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.bin.remove(&id);
+        });
+    }
+}
+
+type OpenOut = (BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins);
+
+/// A message from an opening on the service thread to the prover waiting on it.
+enum OpenEvent<O> {
+    /// The opening reached its proof of work: run `apply_pow` on `t` and send back the transcript,
+    /// the recorder and the result.
+    Pow {
+        t: BinTranscript,
+        tap: Option<DuplexTap>,
+        bits: u32,
+        reply: Sender<(BinTranscript, Option<DuplexTap>, Result<(u64, Vec<u8>), BinPcsError>)>,
+    },
+    Done {
+        out: O,
+        t: BinTranscript,
+        tap: Option<DuplexTap>,
+    },
+    Panicked(Box<dyn Any + Send>),
+}
+
+/// Move the prover's transcript and recorder into an opening job, run `open` on the service
+/// thread, answer its proof-of-work requests with `apply_pow` on this thread, and put the
+/// transcript and recorder back.
+fn run_opening<O: Send + 'static>(
+    client: &GpuClient,
+    t: &mut BinTranscript,
+    apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    open: impl FnOnce(&mut Server, &mut BinTranscript, &Sender<OpenEvent<O>>) -> O + Send + 'static,
+) -> O {
+    let (ev_tx, ev_rx) = mpsc::channel::<OpenEvent<O>>();
+    let carried = (t.clone(), swap_duplex_tap(None));
+    let run: Job = Box::new(move |s| {
+        let (mut t, tap) = carried;
+        let prev = swap_duplex_tap(tap);
+        let out = catch_unwind(AssertUnwindSafe(|| open(s, &mut t, &ev_tx)));
+        let tap = swap_duplex_tap(prev);
+        let _ = ev_tx.send(match out {
+            Ok(out) => OpenEvent::Done { out, t, tap },
+            Err(p) => OpenEvent::Panicked(p),
+        });
+    });
+    client.tx.send(Msg::Job { short: false, run }).unwrap_or_else(|_| stopped());
+    loop {
+        match ev_rx.recv() {
+            Ok(OpenEvent::Pow { t: mut tp, tap, bits, reply }) => {
+                let prev = swap_duplex_tap(tap);
+                let res = apply_pow(&mut tp, bits);
+                let tap = swap_duplex_tap(prev);
+                client.post(true, move |_| {
+                    let _ = reply.send((tp, tap, res));
+                });
+            }
+            Ok(OpenEvent::Done { out, t: back, tap }) => {
+                *t = back;
+                swap_duplex_tap(tap);
+                return out;
+            }
+            Ok(OpenEvent::Panicked(p)) => resume_unwind(p),
+            Err(_) => stopped(),
+        }
+    }
+}
+
+/// The `apply_pow` an opening on the service thread calls: hand the transcript to the prover
+/// and serve other jobs until it answers.
+fn pow_on_prover<O>(
+    s: &mut Server,
+    ev: &Sender<OpenEvent<O>>,
+    t: &mut BinTranscript,
+    bits: u32,
+) -> Result<(u64, Vec<u8>), BinPcsError> {
+    let (reply, answer) = mpsc::channel();
+    let tap = swap_duplex_tap(None);
+    if ev.send(OpenEvent::Pow { t: t.clone(), tap, bits, reply }).is_err() {
+        stopped();
+    }
+    let (back, tap, res) = s.serve_until(&answer);
+    swap_duplex_tap(tap);
+    *t = back;
+    res
+}
+
+impl AcceleratedBinProverState for ServiceBinState {
+    fn stage0_canopy(&self, depth: usize) -> Vec<BinDigest> {
+        let id = self.id;
+        self.client.call(true, move |s| s.bin.get(&id).expect("BinPcs state live").1.stage0_canopy(depth))
+    }
+
+    fn open_after_bind(
+        &self,
+        params: &BinPcsParams,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        canopy_depth: Option<usize>,
+        t: &mut BinTranscript,
+        apply_pow: &mut dyn FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
+    ) -> Result<OpenOut, BinPcsError> {
+        let (id, params, claims, words) = (self.id, params.clone(), claims.to_vec(), words.cloned());
+        run_opening(&self.client, t, apply_pow, move |s, t, ev| {
+            let (scope, state) = s.bin.remove(&id).expect("BinPcs state live");
+            let mut pow = |t: &mut BinTranscript, bits: u32| pow_on_prover(s, ev, t, bits);
+            let out = state.open_after_bind(&params, &claims, words.as_ref(), canopy_depth, t, &mut pow);
+            s.bin.insert(id, (scope, state));
+            out
+        })
+    }
+}
+
+/// A prover thread's handle to a `PrefixBinPcs` prover state on the service thread.
+struct ServicePrefixState {
+    client: GpuClient,
+    id: u64,
+}
+
+impl Drop for ServicePrefixState {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.prefix.remove(&id);
+        });
+    }
+}
+
+impl AcceleratedPrefixProverState for ServicePrefixState {
+    fn open_after_bind(
+        &self,
+        plan: &PrefixBinPcs,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        t: &mut BinTranscript,
+    ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
+        let (id, plan, claims, words) = (self.id, plan.clone(), claims.to_vec(), words.cloned());
+        let mut no_pow = |_: &mut BinTranscript, _: u32| -> Result<(u64, Vec<u8>), BinPcsError> {
+            unreachable!("a prefix opening grinds through the attached accelerator")
+        };
+        run_opening(&self.client, t, &mut no_pow, move |s, t, _| {
+            let (scope, state) = s.prefix.remove(&id).expect("PrefixBinPcs state live");
+            let out = s.in_scope(scope, || state.open_after_bind(&plan, &claims, words.as_ref(), t));
+            s.prefix.insert(id, (scope, state));
+            out
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Dense and PointerLinkCo row sum-check sessions
+// ------------------------------------------------------------------------------------------------
+
+/// A [`GpuDenseSumcheck`] on the service thread, driven round by round from a prover thread.
+pub struct ServiceDenseSumcheck {
+    client: GpuClient,
+    id: u64,
+}
+
+impl ServiceDenseSumcheck {
+    fn start(
+        client: &GpuClient,
+        w: &[BinExt],
+        m: &[BinExt],
+        tail_threshold: usize,
+        start: fn(Rc<Device>, &[BinExt], &[BinExt], usize) -> Result<GpuDenseSumcheck<Rc<Device>>, Error>,
+    ) -> Result<Self, Error> {
+        let (w, m) = (Lent::new(w), Lent::new(m));
+        let id = client.call(false, move |s| -> Result<u64, Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let session = start(s.dev.clone(), unsafe { w.get() }, unsafe { m.get() }, tail_threshold)?;
+            let id = s.id();
+            s.dense.insert(id, session);
+            Ok(id)
+        })?;
+        Ok(Self { client: client.clone(), id })
+    }
+
+    /// [`GpuDenseSumcheck::start_c02_with_threshold`] on the service's device.
+    pub fn start_c02_with_threshold(client: &GpuClient, w: &[BinExt], m: &[BinExt], tail_threshold: usize) -> Result<Self, Error> {
+        Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_c02_with_threshold)
+    }
+
+    /// [`GpuDenseSumcheck::start_fused_round0_with_threshold`] on the service's device.
+    pub fn start_fused_round0_with_threshold(
+        client: &GpuClient,
+        w: &[BinExt],
+        m: &[BinExt],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        Self::start(client, w, m, tail_threshold, GpuDenseSumcheck::start_fused_round0_with_threshold)
+    }
+
+    fn with<T: Send + 'static>(&self, f: impl FnOnce(&mut GpuDenseSumcheck<Rc<Device>>) -> T + Send + 'static) -> T {
+        let id = self.id;
+        self.client.call(true, move |s| f(s.dense.get_mut(&id).expect("dense session live")))
+    }
+
+    pub fn round_pair_products(&mut self) -> Result<[BinExt; 3], Error> {
+        self.with(|d| d.round_pair_products())
+    }
+
+    pub fn bind_checked(&mut self, r: BinExt) -> Result<(), Error> {
+        self.with(move |d| d.bind_checked(r))
+    }
+
+    pub fn stats(&self) -> SumcheckStats {
+        self.with(|d| d.stats())
+    }
+
+    pub fn final_m(&self) -> Option<BinExt> {
+        self.with(|d| d.final_m())
+    }
+
+    pub fn final_wm(&self) -> Option<(BinExt, BinExt)> {
+        self.with(|d| d.final_wm())
+    }
+}
+
+impl Drop for ServiceDenseSumcheck {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.dense.remove(&id);
+        });
+    }
+}
+
+/// A [`GpuPointerLinkRowSumcheck`] on the service thread. Each round's evaluation comes back
+/// with the job that computed it (the start, or the bind of the round before).
+pub struct ServicePointerLinkRowSumcheck {
+    client: GpuClient,
+    id: u64,
+    pending: Option<RowRoundEval>,
+}
+
+impl ServicePointerLinkRowSumcheck {
+    /// [`GpuPointerLinkRowSumcheck::start_with_threshold`] on the service's device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_threshold(
+        client: &GpuClient,
+        v_scaled: &[BinExt],
+        chunks: &[Vec<BinExt>],
+        mirrors: &[Vec<BinExt>],
+        en: Option<&[BinExt]>,
+        tau_rest_round0: &[BinExt],
+        tail_threshold: usize,
+    ) -> Result<Self, Error> {
+        let (v, c, m, en, tau) = (Lent::new(v_scaled), Lent::new(chunks), Lent::new(mirrors), en.map(Lent::new), Lent::new(tau_rest_round0));
+        let (id, eval) = client.call(false, move |s| -> Result<(u64, RowRoundEval), Error> {
+            // SAFETY: the lender blocks in `call` until this job has finished.
+            let mut session = unsafe {
+                GpuPointerLinkRowSumcheck::start_with_threshold(
+                    s.dev.clone(),
+                    v.get(),
+                    c.get(),
+                    m.get(),
+                    en.as_ref().map(|e| e.get()),
+                    tau.get(),
+                    tail_threshold,
+                )
+            }?;
+            let eval = session.take_round_eval();
+            let id = s.id();
+            s.rows.insert(id, session);
+            Ok((id, eval))
+        })?;
+        Ok(Self { client: client.clone(), id, pending: Some(eval) })
+    }
+
+    pub fn take_round_eval(&mut self) -> RowRoundEval {
+        self.pending.take().expect("GPU round eval available")
+    }
+
+    pub fn stats(&self) -> PointerLinkRowStats {
+        let id = self.id;
+        self.client.call(true, move |s| s.rows.get(&id).expect("row session live").stats())
+    }
+
+    /// [`GpuPointerLinkRowSumcheck::bind_and_advance`]; the next round's evaluation is kept for
+    /// [`Self::take_round_eval`].
+    pub fn bind_and_advance(
+        &mut self,
+        r: BinExt,
+        next_tau_rest: &[BinExt],
+        next_need_u1: bool,
+    ) -> Result<Option<RowTailTables>, Error> {
+        let (id, tau) = (self.id, next_tau_rest.to_vec());
+        let out = self.client.call(true, move |s| -> Result<(Option<RowTailTables>, Option<RowRoundEval>), Error> {
+            let session = s.rows.get_mut(&id).expect("row session live");
+            match session.bind_and_advance(r, &tau, next_need_u1)? {
+                None => Ok((None, Some(session.take_round_eval()))),
+                Some(tail) => Ok((Some(tail), None)),
+            }
+        })?;
+        self.pending = out.1;
+        Ok(out.0)
+    }
+}
+
+impl Drop for ServicePointerLinkRowSumcheck {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.client.post(true, move |s| {
+            s.rows.remove(&id);
+        });
+    }
+}

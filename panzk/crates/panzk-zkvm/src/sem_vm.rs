@@ -5233,7 +5233,7 @@ impl SemVmProgram {
             SemDevice::Cpu => options.policy.prove(self, input, seed),
             #[cfg(feature = "vulkan")]
             SemDevice::Vulkan { device, stats } => {
-                let (proof, run) = dsig_slab::gpu::try_with_vulkan_device(device.clone(), || options.policy.prove(self, input, seed))
+                let (proof, run) = dsig_slab::gpu::try_with_gpu(device, || options.policy.prove(self, input, seed))
                     .map_err(|e| SemVmError::Prove(format!("vulkan device error: {e:?}")))?;
                 stats.set(run);
                 proof
@@ -6810,11 +6810,11 @@ impl SemRandomness {
 pub enum SemDevice {
     #[default]
     Cpu,
-    /// This Vulkan device (`dsig_slab::gpu`). `stats` receives what the last proof ran on it,
-    /// CPU fallbacks included.
+    /// The Vulkan device of this GPU service (`dsig_slab::gpu`), which other provers may share.
+    /// `stats` receives what the last proof ran on it, CPU fallbacks included.
     #[cfg(feature = "vulkan")]
     Vulkan {
-        device: std::rc::Rc<dsig_slab::gpu::Device>,
+        device: dsig_slab::gpu::GpuClient,
         stats: std::rc::Rc<std::cell::Cell<dsig_slab::gpu::GpuScopeStats>>,
     },
 }
@@ -6840,9 +6840,9 @@ impl<P: SemVerifyPolicy> SemProveOptions<P> {
         Self { policy, randomness: SemRandomness::FixedSeedForTesting(seed), device: SemDevice::Cpu }
     }
 
-    /// The same options on the Vulkan device `device`.
+    /// The same options on the Vulkan device of the GPU service `device`.
     #[cfg(feature = "vulkan")]
-    pub fn on_vulkan(self, device: std::rc::Rc<dsig_slab::gpu::Device>) -> Self {
+    pub fn on_vulkan(self, device: dsig_slab::gpu::GpuClient) -> Self {
         Self { device: SemDevice::Vulkan { device, stats: Default::default() }, ..self }
     }
 

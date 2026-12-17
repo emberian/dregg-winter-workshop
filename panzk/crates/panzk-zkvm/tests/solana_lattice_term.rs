@@ -236,7 +236,7 @@ fn bank_step_with_tree_openings_proves_agaves_frozen_bank() {
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step, and a Vulkan GPU"]
 fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
-    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
     set_gpu_policy(GpuPolicy::Off);
     let circuit = LoadedSlabCircuit::from_slcl_bytes(&step_file("solana_bank_step.slcl")).unwrap();
     let (index, values, _) = placed(&step_file("solana_bank_step.vec"));
@@ -251,16 +251,20 @@ fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
     };
     let (cpu, cpu_ms) = prove();
     let cpu_bytes = cpu.to_bytes();
-    let dev = std::rc::Rc::new(Device::open().expect("a Vulkan device"));
-    println!("bank step on {} ({}): CPU prove {cpu_ms:.1} ms, proof {} B", dev.info().name, dev.info().device_type, cpu_bytes.len());
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
+    let gpu = service.client();
+    println!("bank step on {} ({}): CPU prove {cpu_ms:.1} ms, proof {} B", gpu.info().name, gpu.info().device_type, cpu_bytes.len());
     let reps: usize = std::env::var("BANK_GPU_REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
     for rep in 0..reps {
-        let ((gpu, gpu_ms), stats) = try_with_vulkan_device(dev.clone(), prove).expect("subgroup-32 compute");
-        assert!(gpu.to_bytes() == cpu_bytes, "GPU proof bytes differ from the CPU proof's");
-        verify_slab_circuit(&circuit, &io, CONTEXT, profile, &gpu).unwrap();
+        let transfers = gpu.transfer_stats();
+        let ((proof, gpu_ms), stats) = try_with_gpu(&gpu, prove).expect("a GPU scope");
+        let moved = gpu.transfer_stats().since(&transfers);
+        assert!(proof.to_bytes() == cpu_bytes, "GPU proof bytes differ from the CPU proof's");
+        verify_slab_circuit(&circuit, &io, CONTEXT, profile, &proof).unwrap();
         println!(
             "  GPU proof {rep}: prove {gpu_ms:.1} ms, bytes identical; device: {} commits, {} opens, pcs kernels {:.1} ms, \
-             {} dense sessions ({} rounds, {:.1} ms), {} pow grinds ({:.1} ms), {} rank calls ({:.1} ms), {} CPU fallbacks",
+             {} dense sessions ({} rounds, {:.1} ms), {} pow grinds ({:.1} ms), {} rank calls ({:.1} ms), {} CPU fallbacks; \
+             {} jobs, {} uploads {} B, {} downloads {} B",
             stats.binpcs_commits,
             stats.binpcs_opens,
             stats.binpcs_gpu_kernel_ms,
@@ -272,21 +276,27 @@ fn bank_step_on_vulkan_has_the_cpu_proof_bytes() {
             stats.gf64_rank_calls,
             stats.gf64_rank_gpu_kernel_ms,
             stats.cpu_fallbacks,
+            moved.jobs,
+            moved.uploads,
+            moved.upload_bytes,
+            moved.downloads,
+            moved.download_bytes,
         );
     }
 }
 
 /// A queue of bank-step proofs shared by CPU and GPU provers: `BANK_QUEUE_PROOFS` proofs (default
-/// 8) taken one at a time by `c` threads proving on the CPU alone and `g` threads that each hold
-/// their own Vulkan device (commitments, openings and dense sum-checks on the GPU), for every
-/// `c:g` in `BANK_QUEUE_MIX` (default `1:0,2:0,0:1,0:2,1:1,2:1`). All of them share the CPU
-/// worker pool. Every proof's bytes are the first CPU proof's. Prints proofs per second and how
-/// many proofs each kind of prover took; devices are opened before the clock starts.
+/// 8) taken one at a time by `c` threads proving on the CPU alone and `g` threads that share one
+/// GPU service ([`dsig_slab::gpu::GpuService`]: commitments, openings and dense sum-checks queued
+/// as jobs on one device), for every `c:g` in `BANK_QUEUE_MIX` (default
+/// `1:0,2:0,0:1,0:2,1:1,2:1`). All of them share the CPU worker pool. Every proof's bytes are the
+/// first CPU proof's. Prints proofs per second and how many proofs each kind of prover took; the
+/// service opens its device before the clock starts.
 #[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "needs SOLANA_STEP_DIR holding the emitted bank step, and a Vulkan GPU"]
 fn bank_step_queue_on_cpu_and_vulkan() {
-    use dsig_slab::gpu::{Device, GpuPolicy, set_gpu_policy, try_with_vulkan_device};
+    use dsig_slab::gpu::{GpuPolicy, GpuService, set_gpu_policy, try_with_gpu};
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     set_gpu_policy(GpuPolicy::Off);
@@ -300,6 +310,7 @@ fn bank_step_queue_on_cpu_and_vulkan() {
         prove_slab_circuit(&circuit, &io, &witness, CONTEXT, profile, &mut rng).unwrap().to_bytes()
     };
     let reference = prove();
+    let service = GpuService::start().expect("a Vulkan device with subgroup-32 compute");
     let total: usize = std::env::var("BANK_QUEUE_PROOFS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
     let mixes = std::env::var("BANK_QUEUE_MIX").unwrap_or_else(|_| "1:0,2:0,0:1,0:2,1:1,2:1".into());
     for mix in mixes.split(',') {
@@ -310,13 +321,13 @@ fn bank_step_queue_on_cpu_and_vulkan() {
             let provers: Vec<_> = (0..c + g)
                 .map(|i| {
                     let (next, start, prove, reference) = (&next, &start, &prove, &reference);
+                    let gpu = (i >= c).then(|| service.client());
                     s.spawn(move || {
-                        let dev = (i >= c).then(|| std::rc::Rc::new(Device::open().expect("a Vulkan device")));
                         start.wait();
                         let mut n = 0;
                         while next.fetch_add(1, Ordering::Relaxed) < total {
-                            let bytes = match &dev {
-                                Some(d) => try_with_vulkan_device(d.clone(), prove).expect("subgroup-32 compute").0,
+                            let bytes = match &gpu {
+                                Some(gpu) => try_with_gpu(gpu, prove).expect("a GPU scope").0,
                                 None => prove(),
                             };
                             assert!(bytes == *reference, "a queued proof's bytes differ from the CPU proof's");
