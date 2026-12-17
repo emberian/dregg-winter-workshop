@@ -3,13 +3,14 @@ import Dsig.ConcreteSecurity.EvmJoinSplitPlan
 /-!
 # The small-table rows of the SemVM hiding opening
 
-`panzk-zkvm` opens the hiding table of a small turn (up to `2^21` bits) under rows of its own
-instead of the plan table's (`panzk/crates/panzk-zkvm/src/sem_vm.rs`, `SMALL_TABLE_ROWS` and
-`COMPACT_TABLE_ROWS`, tried smallest first): one fold stage, the rest of the polynomial sent as
-the final message.
+`panzk-zkvm` opens the hiding table of a turn or a batch of turns (up to `2^24` bits) under rows
+of its own instead of the plan table's (`panzk/crates/panzk-zkvm/src/sem_vm.rs`,
+`SMALL_TABLE_ROWS` and `COMPACT_TABLE_ROWS`, tried smallest first): one fold stage up to `2^22`
+bits, two at `2^23` and `2^24`, the rest of the polynomial sent as the final message.
 
-* `semTurnRows`: rate `2^-6`, no grinding, at both targets (`SemHidingPolicy::Standard` at
-  `Standard128` and at `Everyday80`): 90 or 91 queries (`Qrom128`), 66 (`Classical128`).
+* `semTurnRows`: no grinding, at both targets (`SemHidingPolicy::Standard` at `Standard128` and
+  at `Everyday80`); rate `2^-6` up to `2^23` bits, 90 or 91 queries (`Qrom128`), 65 or 66
+  (`Classical128`); rate `2^-5` at `2^24`, 108 (`Qrom128`) and 79 (`Classical128`).
 * `semCompactRows`: rate `2^-9` at `Qrom128`, 58 queries (`SemHidingPolicy::Compact`); the
   `2^20` row is `evmJoinSplit`.
 
@@ -38,7 +39,13 @@ def semTurnRows : List Row :=
     ⟨20, .qrom128, 6, [5], 9, 0, 135585, 6445, 467756, 90⟩,
     ⟨20, .classical128, 6, [5], 9, 0, 135585, 6445, 467756, 66⟩,
     ⟨21, .qrom128, 6, [6], 9, 0, 135585, 6445, 467756, 90⟩,
-    ⟨21, .classical128, 6, [6], 9, 0, 135585, 6445, 467756, 66⟩ ]
+    ⟨21, .classical128, 6, [6], 9, 0, 135585, 6445, 467756, 66⟩,
+    ⟨22, .qrom128, 6, [6], 10, 0, 134241, 112493, 11386187, 90⟩,
+    ⟨22, .classical128, 6, [6], 10, 0, 134241, 112493, 11386187, 65⟩,
+    ⟨23, .qrom128, 6, [5, 3], 9, 0, 135585, 6445, 467756, 90⟩,
+    ⟨23, .classical128, 6, [5, 3], 9, 0, 135585, 6445, 467756, 66⟩,
+    ⟨24, .qrom128, 5, [6, 3], 9, 0, 191553, 3107, 155001, 108⟩,
+    ⟨24, .classical128, 5, [6, 3], 9, 0, 191553, 3107, 155001, 79⟩ ]
 
 /-- `COMPACT_TABLE_ROWS` at `Qrom128`. -/
 def semCompactRows : List Row :=
@@ -76,6 +83,12 @@ binpcs n=20 target=q rate=6 folds=5 final=9 pow=0 theta=135585 m=6445 D=467756 q
 binpcs n=20 target=c rate=6 folds=5 final=9 pow=0 theta=135585 m=6445 D=467756 q=66 k=19
 binpcs n=21 target=q rate=6 folds=6 final=9 pow=0 theta=135585 m=6445 D=467756 q=90 k=20
 binpcs n=21 target=c rate=6 folds=6 final=9 pow=0 theta=135585 m=6445 D=467756 q=66 k=20
+binpcs n=22 target=q rate=6 folds=6 final=10 pow=0 theta=134241 m=112493 D=11386187 q=90 k=21
+binpcs n=22 target=c rate=6 folds=6 final=10 pow=0 theta=134241 m=112493 D=11386187 q=65 k=21
+binpcs n=23 target=q rate=6 folds=5,3 final=9 pow=0 theta=135585 m=6445 D=467756 q=90 k=23
+binpcs n=23 target=c rate=6 folds=5,3 final=9 pow=0 theta=135585 m=6445 D=467756 q=66 k=23
+binpcs n=24 target=q rate=5 folds=6,3 final=9 pow=0 theta=191553 m=3107 D=155001 q=108 k=24
+binpcs n=24 target=c rate=5 folds=6,3 final=9 pow=0 theta=191553 m=3107 D=155001 q=79 k=24
 binpcs n=19 target=q rate=9 folds=5 final=8 pow=16 theta=48729 m=4117 D=634547 q=58 k=19
 binpcs n=20 target=q rate=9 folds=6 final=8 pow=18 theta=48729 m=4117 D=634547 q=58 k=20
 binpcs n=21 target=q rate=9 folds=6 final=9 pow=16 theta=48013 m=13328 D=2852120 q=58 k=21
