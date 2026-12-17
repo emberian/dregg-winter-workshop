@@ -17,7 +17,8 @@
 //!
 //! Request: `{"action": "episode", "mail": TEXT, "scope": "host" | "call" | "other_host",
 //! "cap": UNITS, "beacon": 0..255}` (all optional; mail is read as tokens of the model's
-//! vocabulary of 16, one per byte, at most 8). Reply: the plan (its digest, scope and slice), the
+//! vocabulary of 16, one per byte, as many as the model's positions leave beside the
+//! constitution and a three-token thought). Reply: the plan (its digest, scope and slice), the
 //! thought, the episode's run, every record with its receipt, the credential check, and the
 //! receiver's verdict.
 
@@ -147,7 +148,10 @@ pub fn episode(body: &Value) -> Result<Value, String> {
         Some(v) => v.as_u64().filter(|b| *b < 256).ok_or("beacon is a byte")? as u8,
     };
     let text = body.get("mail").and_then(Value::as_str).unwrap_or("hello");
-    let mail: Vec<Vec<u32>> = vec![text.bytes().take(8).map(|b| u32::from(b) % 16).collect()];
+    // The model holds `context` positions: the constitution's one token, the mail and the
+    // thought's three draws (the last draw needs no position of its own).
+    let room = model.context().saturating_sub(3).max(1);
+    let mail: Vec<Vec<u32>> = vec![text.bytes().take(room).map(|b| u32::from(b) % 16).collect()];
     let plan = plan(&notes, scope, cap);
 
     // The keeper proves the episode's thought; the agent's host accepts the step.
