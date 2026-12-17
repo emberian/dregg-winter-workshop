@@ -69,29 +69,30 @@ theorem relation_tx (UA UB : TrieKey.UpdateK) (AU : AcctUpdate)
 
 #assert_std_axioms relation_tx
 
-variable {A ι : Type} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
+variable {A ι : Type} {L : Leaf} {H : Compress} {G : Combine} {k : Keys ι} {p : Play ι}
   {e : Experiment A ι} {a : A} {f : Frame} {κ : Kind}
   {count : PanZk.Zkvm.CycleCounter.Counter} {coins : List PanZk.Zkvm.LineFold.E}
 
 /-- **A decided receipt is a chain of transfers.** The instance of `CycleSound.reaches_chain`
 at the relation of the registered transaction step, for a registration without a Join key: the
-receipt's state root is reached from the registered first state root by exactly `value count`
-steps, each of which is a transfer between its two roots (`Weth9Tx.TxRoot`), and the published
-call words of the steps have the receipt's rolling digest. Undischarged premise: `Residual`
+receipt's state root is reached from a first state root the registration admits by exactly
+`value count` steps, each of which is a transfer between its two roots (`Weth9Tx.TxRoot`), and the
+published call words of the steps have the receipt's rolling digest from the leaf digest of that
+first state. Undischarged premise: `Residual`
 (the cycle's own soundness residue, as in `CyclePayment.payments`); `ok` is the receiver's
 decision and `clean` excludes the failure event. -/
 theorem transfers (UA UB : TrieKey.UpdateK) (AU : AcctUpdate)
     (hUA : UA.ok = true) (hUB : UB.ok = true) (hAU : AU.ok = true)
     (hAk : AU.key.length = 64) (hAn : Nibs AU.key) (inputWords : Nat)
-    (res : Residual (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) H G k p e)
+    (res : Residual (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) L H G k p e)
     (ok : Decision k e a f κ count coins)
-    (clean : ¬ Failure A (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) H G k p κ
+    (clean : ¬ Failure A (Relation (txStep UA UB AU inputWords) txPorts) (fun _ _ _ _ => False) L H G k p κ
       count coins) :
-    e.sfq a ∧ ∃ es, es.length = value count ∧
-      Executed (fun s x t => TxRoot AU (s ++ t ++ x)) (e.start a) es f.state ∧
-      rolling H es = f.digest := by
-  obtain ⟨sfq, es, len, exec, roll⟩ := reaches_chain res ok clean
-  exact ⟨sfq, es, len,
+    ∃ s es, e.start a s ∧ es.length = value count ∧
+      Executed (fun s x t => TxRoot AU (s ++ t ++ x)) s es f.state ∧
+      rolling H (L s) es = f.digest := by
+  obtain ⟨s, es, st, len, exec, roll⟩ := reaches_chain res ok clean
+  exact ⟨s, es, st, len,
     exec.mono (fun _ _ _ h => relation_tx UA UB AU hUA hUB hAU hAk hAn inputWords h), roll⟩
 
 #assert_std_axioms transfers
