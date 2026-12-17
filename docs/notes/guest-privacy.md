@@ -31,6 +31,27 @@ already distinguish requests. Either allow those differences explicitly
 or prove they are hidden. For example a 36-byte journal head fixes an
 ordered commitment. It does not make a low-entropy statement secret.
 
+## From actual recorder order to a joint view
+
+[RecorderCoupling.lean](../../panzk/lean/PanZk/Zkvm/RecorderCoupling.lean)
+tracks one send pad per recorded word and the three slots per product,
+in the order used by Slab. It constructs inverse maps between uniform pad
+banks and the adaptive prefix transcript over BinExt320. The common
+challenge can depend on all earlier masked sends, products and crosses.
+Both product equations follow for the explaining bank.
+
+`joint_exact_iff` requires one mask change to cover the opening and batch
+observations together, including the same batch slots in both maps.
+`Tail.repair` proves the algebra of a two-stage correction. For a
+deterministic commitment with the other coins fixed, `Rooted.exact_iff`
+separately requires the same compatible root-and-message pairs in both
+worlds. Revealing a pad as a root can destroy the coupling. Reusing a
+product pad at two distinct challenges can determine the original value.
+
+A real privacy claim still needs coverage for the deployed maps,
+commitment and other coins jointly, the seeded sampler, openings and
+selection. This does not give hiding to transparent SFQ1.
+
 ## A criterion for one shared vector of masks
 
 The [Lean development](../../panzk/lean/PanZk/Zkvm/GuestPrivacy.lean)
