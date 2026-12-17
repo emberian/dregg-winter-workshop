@@ -70,18 +70,18 @@ def Expected.of (d q : Nat) : Expected :=
 /-- The cost the shortest path charges stage `i` folding `k` variables after `done`: its expected
 distinct fibers at the query count times `2^k` symbols (8 bytes in stage 0, 40 after) and its
 expected siblings times the digest. -/
-def stageCost (ex : Expected) (d0 i done k : Nat) (exact : Bool) : Float :=
+def stageCost (ex : Expected) (d0 i done k : Nat) (exact : Bool) (digest : Nat := digestBytes) : Float :=
   let h := d0 - done - k
   let sym : Float := if i = 0 then 8.0 else 40.0
   let fibers :=
     if exact && i > 0 then (ex.distinct[h]! * (2 ^ k : Nat).toFloat - ex.distinct[d0 - done]!) * sym
     else ex.distinct[h]! * (2 ^ k : Nat).toFloat * sym
-  fibers + ex.siblings[h]! * digestBytes.toFloat
+  fibers + ex.siblings[h]! * digest.toFloat
 
 /-- The folds of `stages` stages over `wordVars - finalVars` folded variables with the least total
 `stageCost` at the query count of `ex`; ties to the larger fold at each stage. -/
-def shortestFolds (ex : Expected) (wordVars rate finalVars stages : Nat) (exact := false) :
-    Option (List Nat) := Id.run do
+def shortestFolds (ex : Expected) (wordVars rate finalVars stages : Nat) (exact := false)
+    (digest : Nat := digestBytes) : Option (List Nat) := Id.run do
   let total := wordVars - finalVars
   let d0 := wordVars + rate
   let inf : Float := 1.0 / 0.0
@@ -93,7 +93,7 @@ def shortestFolds (ex : Expected) (wordVars rate finalVars stages : Nat) (exact 
       let ci := cost[i]![c]!
       if ci == inf then continue
       for k in [1:(min maxFold (total - c)) + 1] do
-        let v := ci + stageCost ex d0 i c k exact
+        let v := ci + stageCost ex d0 i c k exact digest
         let cur := cost[i + 1]![c + k]!
         if v < cur || (v == cur && k > arg[i + 1]![c + k]!) then
           cost := cost.modify (i + 1) (·.set! (c + k) v)
@@ -130,6 +130,7 @@ def soundnessAt (r : Row) (e : Frac) : Frac :=
   match r.target with
   | .classical128 => classicalRomEnvelope e
   | .qrom128 | .qrom148 => qromEnvelope r.challengeRounds e
+  | .common128 => e
 
 def levelOkAt (r : Row) (l mca : Nat) : Bool :=
   let e := rbrAt r l mca
@@ -216,7 +217,7 @@ def bestScheduleWith (wit : Array (Option Witness)) (n : Nat) (target : Target)
         | some (q', ex) => if q' == q then pure ex else pure (Expected.of (w + rate) q)
         | none => pure (Expected.of (w + rate) q)
       prevEx := some (q, ex)
-      let some folds := shortestFolds ex w rate final stages exact | continue
+      let some folds := shortestFolds ex w rate final stages exact target.digestBytes | continue
       let r : Row := { r0 with folds, queries := q }
       let b := (Opening.expectedBytes ⟨r, .merged, .full⟩ 1).total
       match best with
@@ -353,11 +354,13 @@ def rustTarget : Target → String
   | .classical128 => "Classical128"
   | .qrom128 => "Qrom128"
   | .qrom148 => "Qrom148"
+  | .common128 => "Common128"
 
 def leanTarget : Target → String
   | .classical128 => ".classical128"
   | .qrom128 => ".qrom128"
   | .qrom148 => ".qrom148"
+  | .common128 => ".common128"
 
 def commaList (xs : List Nat) : String := ", ".intercalate (xs.map toString)
 
