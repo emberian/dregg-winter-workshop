@@ -23,7 +23,9 @@ holds the published storage words at the published keys, and in which each defin
 is its definition's value, the path's remaining conditions hold, the published keys are the
 keys the path reads, and the published outputs are the path's writes and returned words.
 
-Planning the atoms and entry reads (`Expr.planS`) visits each distinct node once: a node already
+The atoms are the call data words, the context words, the observed words, the return data
+sizes and the return data words (`.word (.rd j o 32 .nil)`): call data and return data bytes the
+path reads are read out of these words. Planning the atoms and entry reads (`Expr.planS`) visits each distinct node once: a node already
 visited is not entered again (pointer equality first, `Expr.beqP`), so a path whose expressions
 are exponential as trees is planned in the size of its graph.
 -/
@@ -32,6 +34,7 @@ namespace Dreggference.Evm.Sym
 open Jaune
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
+open Dreggference.Evm.SlabSolve (DivHint)
 set_option autoImplicit false
 
 /-! ## Planning: the atoms and entry reads of a path -/
@@ -59,12 +62,21 @@ def Expr.planS (dfd : List Nat) (e : Expr) (st : Plan × List Expr) : Plan × Li
   | .op3 _ a b c => c.planS dfd (b.planS dfd (a.planS dfd (st.1, e :: st.2)))
   | .keccak d => d.planS dfd (st.1, e :: st.2)
   | .load h x => h.planLoad dfd x (x.planS dfd (st.1, e :: st.2))
-  | .word d => d.planS dfd (st.1, e :: st.2)
+  | .word d => match d with
+    | .rd _ _ 32 .nil => ({ st.1 with base := addP st.1.base e }, e :: st.2)
+    | _ => d.planS dfd (st.1, e :: st.2)
 def Data.planS (dfd : List Nat) : Data → Plan × List Expr → Plan × List Expr
   | .nil, st => st
   | .cons x xs, st => xs.planS dfd (x.planS dfd st)
   | .part x _ _ xs, st => xs.planS dfd (x.planS dfd st)
-  | .cd _ _ xs, st | .lit _ xs, st | .rd _ _ _ xs, st | .zeros _ xs, st => xs.planS dfd st
+  | .cd o l xs, st =>
+    let b := (List.range ((l + 31) / 32)).foldl (fun b k => addP b (.arg (o + 32 * k))) st.1.base
+    xs.planS dfd ({ st.1 with base := b }, st.2)
+  | .rd j o l xs, st =>
+    let b := (List.range ((l + 31) / 32)).foldl
+      (fun b k => addP b (.word (.rd j (o + 32 * k) 32 .nil))) st.1.base
+    xs.planS dfd ({ st.1 with base := b }, st.2)
+  | .lit _ xs, st | .zeros _ xs, st => xs.planS dfd st
 def Store.planLoad (dfd : List Nat) : Store → Expr → Plan × List Expr → Plan × List Expr
   | .init, x, st => ({ st.1 with loads := addP st.1.loads x }, st.2)
   | .write h k v, x, st => h.planLoad dfd x (v.planS dfd (k.planS dfd st))
@@ -96,25 +108,25 @@ def mkLoads (pub : List WWord) (ks vs : Nat) : List Expr → Loads
 
 /-- Lower each guard-defined observation's definition, through the memo, and add the
 observation to the memo with its definition's limbs; returns the memo. -/
-def defsPass (L : Loads) (ins : Inputs) : List (Nat × Expr) → SlabM Inputs
-  | [] => pure ins
+def defsPass (L : Loads) (m : Memo) : List (Nat × Expr) → SlabM Memo
+  | [] => pure m
   | (i, e) :: rest => do
-    let r ← compileE L ins e
-    defsPass L ((.obs i, r.1) :: r.2) rest
+    let r ← compileE L m e
+    defsPass L (r.2.add (.obs i) r.1 []) rest
 
 /-- Check each expression against its chunk, through the memo; returns the memo. -/
-def checkOuts (L : Loads) (ins : Inputs) : Inputs → SlabM Inputs
-  | [] => pure ins
+def checkOuts (L : Loads) (m : Memo) : Inputs → SlabM Memo
+  | [] => pure m
   | (e, c) :: rest => do
-    let r ← compileE L ins e
+    let r ← compileE L m e
     assertLins r.1 c
     checkOuts L r.2 rest
 
 /-- Check each branch condition's direction, through the memo; returns the memo. -/
-def checkConds (L : Loads) (ins : Inputs) : List (Expr × Bool) → SlabM Inputs
-  | [] => pure ins
+def checkConds (L : Loads) (m : Memo) : List (Expr × Bool) → SlabM Memo
+  | [] => pure m
   | (c, d) :: rest => do
-    let r ← compileE L ins c
+    let r ← compileE L m c
     let f ← isZeroW r.1
     emitRow (SlabAndRow.eqLin f (SlabLin.const (if d then 0#64 else 1#64)))
     checkConds L r.2 rest
@@ -139,21 +151,36 @@ def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
 /-- The path circuit's rows after its public words `pub`. One memo serves the whole path: the
 definitions, the conditions, the outputs and the storage keys, so a subterm they share is
 lowered once. -/
-def pathBody (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size) := do
+def pathBodyH (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size × List DivHint) := do
   let L := mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads
-  let m1 ← defsPass L (mkIns pub.words 0 P.plan.base) P.defs
+  let m1 ← defsPass L { ins := mkIns pub.words 0 P.plan.base } P.defs
   let m2 ← checkConds L m1 P.conds
   let m3 ← checkOuts L m2 (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
-  let _ ← checkOuts L m3 (L.map fun (k, kc, _) => (k, kc))
-  return pub
+  let m4 ← checkOuts L m3 (L.map fun (k, kc, _) => (k, kc))
+  return (pub, m4.hints)
+
+/-- The rows; `pathBodyH` also returns the division hints a prover needs for the witness. -/
+def pathBody (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size) := do
+  let r ← pathBodyH P pub
+  return r.1
 
 def lowerPath (P : PathSpec) : SlabM (WVec P.size) := do
   let pub ← allocPubVec P.size
   pathBody P pub
 
+/-- `lowerPath` with the division hints of its witness (`SlabSolve.solve`). -/
+def lowerPathH (P : PathSpec) : SlabM (WVec P.size × List DivHint) := do
+  let pub ← allocPubVec P.size
+  pathBodyH P pub
+
+/-- The two build the same circuit. -/
+theorem lowerPathH_state (P : PathSpec) (s : SlabSt) :
+    ((lowerPathH P).run s).2 = ((lowerPath P).run s).2 := by
+  simp only [lowerPathH, lowerPath, pathBody, SlabM.run_bind, SlabM.run_pure]
+
 theorem pathBody_run (P : PathSpec) (pub : WVec P.size) (s : SlabSt) :
     ((pathBody P pub).run s).1 = pub := by
-  unfold pathBody
+  unfold pathBody pathBodyH
   simp only [SlabM.run_bind, SlabM.run_pure]
 
 /-! ## Soundness -/
@@ -178,31 +205,31 @@ theorem DefsHold.of_nil {env : Env} {defs : List (Nat × Expr)} (h : defs = []) 
     DefsHold env defs := fun _ _ hm => by rw [h] at hm; cases hm
 
 theorem defsPass_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
-    ∀ (defs : List (Nat × Expr)) (ins : Inputs), InputsHold w env ins → DefsHold env defs →
-      SlabSound w (defsPass L ins defs) (fun ins' => InputsHold w env ins')
-  | [], _, hins, _ => SlabSound.pure w _ hins
-  | (i, e) :: rest, ins, hins, hd => by
+    ∀ (defs : List (Nat × Expr)) (m : Memo), MemoHold w env m → DefsHold env defs →
+      SlabSound w (defsPass L m defs) (fun m' => MemoHold w env m')
+  | [], _, hm, _ => SlabSound.pure w _ hm
+  | (i, e) :: rest, m, hm, hd => by
     unfold defsPass
-    apply (compileE_sound w env L hL ins hins e).step; intro r hr
+    apply (compileE_sound w env L hL m hm e).step; intro r hr
     have he : env.obs i = e.eval env := hd i e List.mem_cons_self
-    refine defsPass_sound w env L hL rest _ (hr.memo.cons ?_)
+    refine defsPass_sound w env L hL rest _ (hr.memo.add [] ?_)
       (fun i' e' h => hd i' e' (List.mem_cons_of_mem _ h))
     show Holds w r.1 (env.obs i)
     rw [he]; exact hr.holds
 
 theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
-    ∀ (ins : Inputs), InputsHold w env ins → ∀ outs : Inputs, (∀ e c, (e, c) ∈ outs → c.length = 4) →
-      SlabSound w (checkOuts L ins outs) (fun ins' =>
+    ∀ (m : Memo), MemoHold w env m → ∀ outs : Inputs, (∀ e c, (e, c) ∈ outs → c.length = 4) →
+      SlabSound w (checkOuts L m outs) (fun m' =>
         (∀ e c, (e, c) ∈ outs → linsVal w c = (e.eval env).toNat) ∧
-        InputsHold w env ins' ∧ ins.map Prod.fst ⊆ ins'.map Prod.fst)
-  | _, hins, [], _ => SlabSound.pure w _ ⟨fun _ _ h => (by cases h), hins, List.Subset.refl _⟩
-  | ins, hins, (e, c) :: rest, hs => by
+        MemoHold w env m' ∧ m.keys ⊆ m'.keys)
+  | _, hm, [], _ => SlabSound.pure w _ ⟨fun _ _ h => (by cases h), hm, List.Subset.refl _⟩
+  | m, hm, (e, c) :: rest, hs => by
     unfold checkOuts
     have hc := hs e c List.mem_cons_self
-    apply (compileE_sound w env L hL ins hins e).step; intro r hr
+    apply (compileE_sound w env L hL m hm e).step; intro r hr
     apply (assertLins_sound w r.1 c (by rw [hr.holds.1, hc])).step; intro _ heq
     refine (checkOuts_sound w env L hL r.2 hr.memo rest
-      (fun e' c' h => hs e' c' (List.mem_cons_of_mem _ h))).weaken fun ins' ⟨hr', hm', hk'⟩ => ?_
+      (fun e' c' h => hs e' c' (List.mem_cons_of_mem _ h))).weaken fun m' ⟨hr', hm', hk'⟩ => ?_
     refine ⟨?_, hm', hr.keys.trans hk'⟩
     intro e' c' h
     rcases List.mem_cons.mp h with h | h
@@ -212,17 +239,17 @@ theorem checkOuts_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : Lo
     · exact hr' e' c' h
 
 theorem checkConds_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L) :
-    ∀ (ins : Inputs), InputsHold w env ins → ∀ cs : List (Expr × Bool),
-      SlabSound w (checkConds L ins cs) (fun ins' =>
-        CondsHold env cs ∧ InputsHold w env ins' ∧ ins.map Prod.fst ⊆ ins'.map Prod.fst)
-  | _, hins, [] => SlabSound.pure w _ ⟨fun _ h => (by cases h), hins, List.Subset.refl _⟩
-  | ins, hins, (c, d) :: rest => by
+    ∀ (m : Memo), MemoHold w env m → ∀ cs : List (Expr × Bool),
+      SlabSound w (checkConds L m cs) (fun m' =>
+        CondsHold env cs ∧ MemoHold w env m' ∧ m.keys ⊆ m'.keys)
+  | _, hm, [] => SlabSound.pure w _ ⟨fun _ h => (by cases h), hm, List.Subset.refl _⟩
+  | m, hm, (c, d) :: rest => by
     unfold checkConds
-    apply (compileE_sound w env L hL ins hins c).step; intro r hr
+    apply (compileE_sound w env L hL m hm c).step; intro r hr
     apply (isZeroW_sound w r.1).step; intro f ⟨_, hfv⟩
     apply (emitRow_sound w _).step; intro _ hrow
     refine (checkConds_sound w env L hL r.2 hr.memo rest).weaken
-      fun ins' ⟨hr', hm', hk'⟩ => ⟨?_, hm', hr.keys.trans hk'⟩
+      fun m' ⟨hr', hm', hk'⟩ => ⟨?_, hm', hr.keys.trans hk'⟩
     intro c' h
     rcases List.mem_cons.mp h with h | h
     · subst h
@@ -279,9 +306,9 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
     linsVal w kc = (k.eval env).toNat
   outs : ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → linsVal w c = (e.eval env).toNat
 
-theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
+theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
-    SlabSound w (pathBody P pub) (fun _ => PathConcl w env P pub.words) := by
+    SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
   have hlen : pub.words.length = P.size := pub.len_eq
   have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length) := rfl
   have hnl : P.nl = P.plan.loads.length := rfl
@@ -290,8 +317,9 @@ theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
     obtain ⟨j, hj, hkc, hvc, _⟩ := mem_mkLoads hm
     refine ⟨by rw [hkc]; apply chunk_length; rw [hlen, hsize]; omega,
       by rw [hvc]; apply chunk_length; rw [hlen, hsize]; omega, hyp.reads k kc vc hm⟩
-  unfold pathBody
-  apply (defsPass_sound w env _ hL P.defs _ hyp.atoms hyp.defs).step; intro m1 hm1
+  unfold pathBodyH
+  apply (defsPass_sound w env _ hL P.defs { ins := mkIns pub.words 0 P.plan.base } hyp.atoms
+    hyp.defs).step; intro m1 hm1
   apply (checkConds_sound w env _ hL m1 hm1 P.conds).step; intro m2 ⟨hconds, hm2, _⟩
   apply (checkOuts_sound w env _ hL m2 hm2 _ ?_).step
   · intro m3 ⟨houts, hm3, _⟩
@@ -307,35 +335,40 @@ theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
     obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
     rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
 
+theorem lowerPath_body_sound (w : Nat → BitVec 64) (P : PathSpec)
+    (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
+    SlabSound w (pathBody P pub) (fun _ => PathConcl w env P pub.words) :=
+  (lowerPath_bodyH_sound w P pub env hyp).step fun _ h => SlabSound.pure w _ h
+
 /-! ## Public words -/
 
-theorem defsPass_noPub (L : Loads) : ∀ (ins : Inputs) (defs : List (Nat × Expr)),
-    NoPub (defsPass L ins defs)
+theorem defsPass_noPub (L : Loads) : ∀ (m : Memo) (defs : List (Nat × Expr)),
+    NoPub (defsPass L m defs)
   | _, [] => NoPub.pure _
-  | ins, (i, e) :: rest => by
+  | m, (i, e) :: rest => by
     unfold defsPass
-    exact NoPub.bind (compileE_noPub L ins e) fun _ => defsPass_noPub L _ rest
+    exact NoPub.bind (compileE_noPub L m e) fun _ => defsPass_noPub L _ rest
 
-theorem checkOuts_noPub (L : Loads) : ∀ (ins : Inputs) (outs : Inputs), NoPub (checkOuts L ins outs)
+theorem checkOuts_noPub (L : Loads) : ∀ (m : Memo) (outs : Inputs), NoPub (checkOuts L m outs)
   | _, [] => NoPub.pure _
-  | ins, (e, c) :: rest => by
+  | m, (e, c) :: rest => by
     unfold checkOuts
-    exact NoPub.bind (compileE_noPub L ins e) fun r =>
+    exact NoPub.bind (compileE_noPub L m e) fun r =>
       NoPub.bind (NoPub.of (assertLins_pubIoRev _ _)) fun _ => checkOuts_noPub L r.2 rest
 
-theorem checkConds_noPub (L : Loads) : ∀ (ins : Inputs) (cs : List (Expr × Bool)),
-    NoPub (checkConds L ins cs)
+theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool)),
+    NoPub (checkConds L m cs)
   | _, [] => NoPub.pure _
-  | ins, (c, d) :: rest => by
+  | m, (c, d) :: rest => by
     unfold checkConds
-    exact NoPub.bind (compileE_noPub L ins c) fun r =>
+    exact NoPub.bind (compileE_noPub L m c) fun r =>
       NoPub.bind (NoPub.of (isZeroW_pubIoRev _)) fun _ =>
       NoPub.bind (NoPub.of (emitRow_pubIoRev _)) fun _ => checkConds_noPub L r.2 rest
 
 theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
-  NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
+  NoPub.bind (NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
     NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
-      NoPub.pure _
+      NoPub.pure _) fun _ => NoPub.pure _
 
 /-- **The path circuit's statement.** Every witness satisfying the circuit publishes words
 `pub` such that, for every environment whose atoms and entry storage agree with the published

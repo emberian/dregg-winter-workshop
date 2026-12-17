@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.LowerWord
 import PanZk.Zkvm.Word256Mul
+import Dreggference.Evm.SlabSolve
 
 /-!
 # The EVM's multiplicative operations as word circuits
@@ -23,6 +24,7 @@ namespace Dreggference.Evm.Sym
 open Jaune
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabGadgets Dsig.Compiler.SlabDsl
 open PanZk.Zkvm.Word256
+open Dreggference.Evm.SlabSolve (DivHint)
 set_option autoImplicit false
 
 theorem pow256 : (2 : Nat) ^ (64 * 4) = 2 ^ 256 := rfl
@@ -86,11 +88,12 @@ theorem toNat_mulmod_all (x y z : U256) :
     rw [U256.mulmod, if_pos rfl, U256.toNat_zero, if_pos rfl]
   · rw [if_neg (fun h => hz ((toNat_eq_zero_iff z).mp h))]; exact U256.toNat_mulmod hz
 
-/-- `(x + y) mod n` over the 257-bit sum. -/
-def addmodL (xs ys ns : List SlabLin) : SlabM (List SlabLin) := do
+/-- `(x + y) mod n` over the 257-bit sum, with the division's quotient and remainder words
+(`DivHint`, for the witness). -/
+def addmodL (xs ys ns : List SlabLin) : SlabM (List SlabLin × DivHint) := do
   let s ← addChainW xs ys SlabLin.zero
   let r ← divModW (s.1 ++ [s.2]) ns
-  return r.2
+  return (r.2, ⟨s.1 ++ [s.2], ns, r.1, r.2⟩)
 
 @[simp] theorem addmodL_pubIoRev (xs ys ns : List SlabLin) (s : SlabSt) :
     ((addmodL xs ys ns).run s).2.pubIoRev = s.pubIoRev := by
@@ -102,7 +105,7 @@ theorem carry_toNat {w : Nat → BitVec 64} {c : SlabLin} (h : CarryBit w c) :
 
 theorem addmodL_sound (w : Nat → BitVec 64) {xs ys ns : List SlabLin} {x y n : U256}
     (hx : Holds w xs x) (hy : Holds w ys y) (hn : Holds w ns n) :
-    SlabSound w (addmodL xs ys ns) (fun r => Holds w r (U256.addmod x y n)) := by
+    SlabSound w (addmodL xs ys ns) (fun r => Holds w r.1 (U256.addmod x y n)) := by
   unfold addmodL
   apply (addChainW_sound w xs ys SlabLin.zero (by rw [hx.1, hy.1]) (carryBit_zero w)).step
   intro s ⟨hsl, hcb, hsv⟩
@@ -117,11 +120,11 @@ theorem addmodL_sound (w : Nat → BitVec 64) {xs ys ns : List SlabLin} {x y n :
     exact hsv
   rw [hr, hd, hn.2, toNat_addmod_all]
 
-/-- `(x * y) mod n` over the 512-bit product. -/
-def mulmodL (xs ys ns : List SlabLin) : SlabM (List SlabLin) := do
+/-- `(x * y) mod n` over the 512-bit product, with the division's quotient and remainder words. -/
+def mulmodL (xs ys ns : List SlabLin) : SlabM (List SlabLin × DivHint) := do
   let p ← mulW xs ys
   let r ← divModW p ns
-  return r.2
+  return (r.2, ⟨p, ns, r.1, r.2⟩)
 
 @[simp] theorem mulmodL_pubIoRev (xs ys ns : List SlabLin) (s : SlabSt) :
     ((mulmodL xs ys ns).run s).2.pubIoRev = s.pubIoRev := by
@@ -129,7 +132,7 @@ def mulmodL (xs ys ns : List SlabLin) : SlabM (List SlabLin) := do
 
 theorem mulmodL_sound (w : Nat → BitVec 64) {xs ys ns : List SlabLin} {x y n : U256}
     (hx : Holds w xs x) (hy : Holds w ys y) (hn : Holds w ns n) :
-    SlabSound w (mulmodL xs ys ns) (fun r => Holds w r (U256.mulmod x y n)) := by
+    SlabSound w (mulmodL xs ys ns) (fun r => Holds w r.1 (U256.mulmod x y n)) := by
   unfold mulmodL
   apply (mulW_sound w xs ys).step; intro p ⟨_, hpv⟩
   apply (divModW_sound w p ns).step; intro r ⟨_, hl2, _, hr⟩
@@ -311,22 +314,24 @@ theorem sign_facts (w : Nat → BitVec 64) {xs : List SlabLin} {x : U256} (hx : 
 
 /-- `SDIV`: the magnitudes (conditional negation by each sign), their quotient (`divModW`),
 negated when exactly one sign is set. 16 multiplication rows. -/
-def sdivL (xs ys : List SlabLin) : SlabM (List SlabLin) := do
+def sdivL (xs ys : List SlabLin) : SlabM (List SlabLin × DivHint) := do
   let tx ← topWordW xs
   let ty ← topWordW ys
   let ax ← condNegW xs (signBit tx) (signMask tx)
   let ay ← condNegW ys (signBit ty) (signMask ty)
   let qr ← divModW ax ay
-  condNegW qr.1 ((signBit tx).xor (signBit ty)) ((signMask tx).xor (signMask ty))
+  let r ← condNegW qr.1 ((signBit tx).xor (signBit ty)) ((signMask tx).xor (signMask ty))
+  return (r, ⟨ax, ay, qr.1, qr.2⟩)
 
 /-- `SMOD`: the remainder of the magnitudes, negated when the dividend's sign is set. -/
-def smodL (xs ys : List SlabLin) : SlabM (List SlabLin) := do
+def smodL (xs ys : List SlabLin) : SlabM (List SlabLin × DivHint) := do
   let tx ← topWordW xs
   let ty ← topWordW ys
   let ax ← condNegW xs (signBit tx) (signMask tx)
   let ay ← condNegW ys (signBit ty) (signMask ty)
   let qr ← divModW ax ay
-  condNegW qr.2 (signBit tx) (signMask tx)
+  let r ← condNegW qr.2 (signBit tx) (signMask tx)
+  return (r, ⟨ax, ay, qr.1, qr.2⟩)
 
 @[simp] theorem sdivL_pubIoRev (xs ys : List SlabLin) (s : SlabSt) :
     ((sdivL xs ys).run s).2.pubIoRev = s.pubIoRev := by simp [sdivL, topWordW]
@@ -360,7 +365,7 @@ theorem condNeg_mag (w : Nat → BitVec 64) {xs : List SlabLin} {x : U256} (hx :
 
 theorem sdivL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
     (hx : Holds w xs x) (hy : Holds w ys y) :
-    SlabSound w (sdivL xs ys) (fun r => Holds w r (U256.sdiv x y)) := by
+    SlabSound w (sdivL xs ys) (fun r => Holds w r.1 (U256.sdiv x y)) := by
   unfold sdivL topWordW
   apply (asWordW_sound w _).step; intro tx htx
   apply (asWordW_sound w _).step; intro ty hty
@@ -377,7 +382,8 @@ theorem sdivL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
     rcases (by omega : bit0 w (signBit tx) = 0 ∨ bit0 w (signBit tx) = 1) with h1 | h1 <;>
       rcases (by omega : bit0 w (signBit ty) = 0 ∨ bit0 w (signBit ty) = 1) with h2 | h2 <;>
       simp [h1, h2]
-  refine (condNegW_sound w qr.1 _ _ hcs hms).weaken fun r ⟨hl, hv⟩ => ?_
+  apply (condNegW_sound w qr.1 _ _ hcs hms).step; intro r ⟨hl, hv⟩
+  apply SlabSound.pure
   refine ⟨by rw [hl, hq1, hal], ?_⟩
   rw [hv, hq1, hal, hqv, hav, hayv, toNat_sdiv, pow256, hbs]
   obtain ⟨hsx, hlx⟩ := sign_facts w hx htx
@@ -394,15 +400,16 @@ theorem sdivL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
 
 theorem smodL_sound (w : Nat → BitVec 64) {xs ys : List SlabLin} {x y : U256}
     (hx : Holds w xs x) (hy : Holds w ys y) :
-    SlabSound w (smodL xs ys) (fun r => Holds w r (U256.smod x y)) := by
+    SlabSound w (smodL xs ys) (fun r => Holds w r.1 (U256.smod x y)) := by
   unfold smodL topWordW
   apply (asWordW_sound w _).step; intro tx htx
   apply (asWordW_sound w _).step; intro ty hty
   apply (condNeg_mag w hx htx).step; intro ax ⟨_, hav⟩
   apply (condNeg_mag w hy hty).step; intro ay ⟨hayl, hayv⟩
   apply (divModW_sound w ax ay).step; intro qr ⟨_, hq2, _, hrv⟩
-  refine (condNegW_sound w qr.2 _ _ (signBit_carry w tx) (signMask_eval w tx)).weaken
-    fun r ⟨hl, hv⟩ => ?_
+  apply (condNegW_sound w qr.2 _ _ (signBit_carry w tx) (signMask_eval w tx)).step
+  intro r ⟨hl, hv⟩
+  apply SlabSound.pure
   refine ⟨by rw [hl, hq2, hayl], ?_⟩
   rw [hv, hq2, hayl, hrv, hav, hayv, toNat_smod, pow256]
   obtain ⟨hsx, _⟩ := sign_facts w hx htx

@@ -181,6 +181,12 @@ root = "Dreggference.Evm.LowerCostMain"
 name = "evm-block-access"
 root = "Dreggference.Evm.BlockAccessMain"
 
+# One lifted path of a recorded block as a word circuit (`lowerPath (specOf cs t)`): its cost, and
+# its emitted circuit, public words and witness, checked against the circuit's rows.
+[[lean_exe]]
+name = "emit-evm-path"
+root = "Dreggference.Evm.PathEmitMain"
+
 # The S03 and ExitP opening verifiers' gas under Jaune, per module as osaka.json records it, and
 # the fold and Merkle kernels at the layouts osaka.json measured (Dreggference.Evm.Cost).
 [[lean_exe]]

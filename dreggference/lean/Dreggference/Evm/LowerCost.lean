@@ -63,16 +63,17 @@ def Cost.rows (c : Cost) : Nat := c.ands + c.muls
 /-- Gas taken by the path's `charge` nodes. -/
 def Tree.gasCharged : Tree → Nat
   | .charge n k => n + k.gasCharged
-  | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k | .call _ _ _ _ _ _ k =>
-    k.gasCharged
-  | .branch _ _ _ | .ret _ _ | .revert _ _ | .stop | .invalid => 0
+  | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k | .call _ _ _ _ _ _ k
+  | .extcopy _ _ _ k => k.gasCharged
+  | _ => 0
 
 /-- Observed words of the path's other state reads (`eff` nodes) and calls (the pushed word). -/
 def Tree.observed : Tree → Nat
   | .eff _ _ out k => out.length + k.observed
   | .call _ _ _ _ _ _ k => 1 + k.observed
+  | .extcopy _ _ _ k => 1 + k.observed
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.observed
-  | .branch _ _ _ | .ret _ _ | .revert _ _ | .stop | .invalid => 0
+  | _ => 0
 
 /-- The Keccak-f permutations of the Keccak-256 terms, one per 136-byte rate block. -/
 def keccakPerms (ks : List Data) : Nat := (ks.map fun d => PanZk.Keccak.Keccak256Slab.k256Blocks d.size).sum
@@ -123,11 +124,11 @@ def Expr.shallow : Expr → Expr × List Expr
 /-- `compileE`'s cost for one node over fresh operand limbs. -/
 def nodeCost (e : Expr) : Cost :=
   let (e', holes) := e.shallow
-  let m : SlabM (List SlabLin × Inputs) := do
+  let m : SlabM (List SlabLin × Memo) := do
     let ins ← holes.mapM fun h => do
       let v ← allocPrivVec 4
       pure (h, v.words.map WWord.lin)
-    compileE [] ins e'
+    compileE [] { ins := ins } e'
   Cost.delta { nextWord := 4 * holes.length } (m.run SlabSt.empty).2
 
 /-- A node of the measured graph: its own cost, its kind and its operands' node indices. -/
@@ -194,6 +195,7 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
           | .op3 _ a b c => [a, b, c]
           | .load h x => h.kvs ++ [x]
           | .keccak d => d.exprs
+          | .word d => d.exprs
           | _ => []
         if done then
           let ks := kids.map fun c => idx.getD (ptrAddrUnsafe c) 0
@@ -223,6 +225,7 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
       let lowered := match e with
         | .op1 .blobhash _ | .op1 .blockhash _ => false
         | .op2 .exp _ (.lit _) => true
+        | .op2 .exp (.lit n) _ => (pow2Of? n).isSome
         | .op2 .exp _ _ => false
         | _ => true
       let o := occ[i]!
@@ -240,8 +243,8 @@ unsafe def sharedCostImpl (roots : List Expr) : SharedCost := Id.run do
       let ms := if d.whole then out.missing else bump out.missing "keccak of bytes"
       out := { out with keccaks := out.keccaks + 1, perms := out.perms + pm, missing := ms }
     | .load .init _ => out := { out with reads := out.reads + 1 }
-    | .word _ | .rdsize _ =>
-      out := { out with missing := bump out.missing (opKind e) }
+    | .word d =>
+      if d.size > 32 then out := { out with missing := bump out.missing "word of more than 32 bytes" }
     | _ => pure ()
   return out
 
@@ -339,10 +342,11 @@ def opTable : List (String × Cost) :=
    ("AND", opCost2 andW),
    ("MUL", opCost2 mulL),
    ("DIV/MOD", opCost2 fun x y => do let r ← divModL x y; return r.1),
-   ("SDIV", opCost2 sdivL),
-   ("SMOD", opCost2 smodL),
-   ("ADDMOD", opCost3 addmodL),
-   ("MULMOD", opCost3 mulmodL),
+   ("SDIV", opCost2 fun x y => do let r ← sdivL x y; return r.1),
+   ("SMOD", opCost2 fun x y => do let r ← smodL x y; return r.1),
+   ("ADDMOD", opCost3 fun x y z => do let r ← addmodL x y z; return r.1),
+   ("MULMOD", opCost3 fun x y z => do let r ← mulmodL x y z; return r.1),
+   ("EXP 256^y", opCost1 fun y => expPow2L 8 y),
    ("EXP 3", opCost1 fun x => expK x 3),
    ("EXP 2^64-1", opCost1 fun x => expK x (2 ^ 64 - 1))]
 
@@ -368,10 +372,10 @@ def toyShared : Expr :=
 
 /-- The rows `compileE` emits for `toyShared` beyond its two atoms' words. -/
 def toySharedLowered : Cost :=
-  let m : SlabM (List SlabLin × Inputs) := do
+  let m : SlabM (List SlabLin × Memo) := do
     let x ← freshLimbs 4
     let y ← freshLimbs 4
-    compileE [] [(.arg 4, x), (.arg 36, y)] toyShared
+    compileE [] { ins := [(.arg 4, x), (.arg 36, y)] } toyShared
   Cost.delta { nextWord := 8 } (m.run SlabSt.empty).2
 
 #guard (sharedCost [toyShared]).occurrences = 15

@@ -56,9 +56,10 @@ def outsOf (t : Tree) : List Expr :=
 def Tree.bound : Tree → List Nat
   | .eff _ _ out k => out ++ k.bound
   | .call _ _ _ _ i _ k => i :: k.bound
+  | .extcopy _ _ j k => j :: k.bound
   | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k => k.bound
   | .branch _ nz z => nz.bound ++ z.bound
-  | .ret _ _ | .revert _ _ | .stop | .invalid => []
+  | _ => []
 
 /-- The definition a condition makes: `obs i = e` taken, for an observation `i` that no
 instruction binds and no earlier guard defines (`dfd`). -/
