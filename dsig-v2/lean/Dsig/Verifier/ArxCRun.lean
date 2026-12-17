@@ -412,7 +412,35 @@ theorem qlam_eq (env : Env E) (hs : env.skipPt = Dsig.Compiler.ArxSkip.skipPoint
 end qlam
 
 
-#assert_std_axioms head_eq qlam_eq eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
+/-! ## The tables and the row rounds -/
+
+/-- **`denTab`, `lagTab` at `λ`, then the row rounds** from `Q(λ)`, at the denominators `denTab`
+pushed (`dn` the length before it, as `outer` takes it). -/
+theorem rows_eq (t5 : Tok env) (lam : UInt64) (qlam : F) (V : UInt64) (hlam : lam.toNat < t5.s.length)
+    (hL : t5.s.length + 1035 + 5 * V.toNat < 2 ^ 64) :
+    ArxC.cubicRounds (H := Model env) (ArxC.lagTab (H := Model env) (ArxC.denTab (H := Model env) t5) lam)
+        (ArxC.Ops.len (H := Model env) t5) qlam V 1
+      = (⟨t5.s ++ (List.range 7).map (denVal env.node) ++ lagList env (t5.s.getD lam.toNat zero)
+          ++ qlam :: (List.range V.toNat).flatMap (blk env 3 t5.d t5.n qlam),
+          t5.d + V.toNat, t5.n + V.toNat, t5.ok⟩ : St F) := by
+  rw [denTab_eq]
+  have hz : (t5.s ++ (List.range 7).map (denVal env.node)).getD lam.toNat zero = t5.s.getD lam.toNat zero :=
+    getD_left _ _ _ hlam
+  rw [Dsig.Verifier.ArxCLag.lagTab_eq _ lam (by simp; omega) (by simp; omega)]
+  simp only [hz]
+  have hl : (UInt64.ofNat t5.s.length).toNat = t5.s.length := u_ofNat (by omega)
+  rw [len_def, cubicRounds_eq _ _ _ _ _ (by simp [hl, Dsig.Verifier.ArxCLag.lagList_length])
+    (fun i hi => by
+      show (t5.s ++ (List.range 7).map (denVal env.node) ++ lagList env (t5.s.getD lam.toNat zero)).getD
+        ((UInt64.ofNat t5.s.length).toNat + 3 + i) zero = _
+      rw [hl, show t5.s.length + 3 + i = t5.s.length + (3 + i) by omega,
+        denTab_getD t5.s t5.s.length rfl _ (3 + i) (by omega)]
+      unfold denVal
+      rw [ite_eq_right (by omega), show 3 + i - 3 = i by omega])
+    (by simp [Dsig.Verifier.ArxCLag.lagList_length]; omega)]
+
+
+#assert_std_axioms rows_eq head_eq qlam_eq eqTerm_eq eqPoints_snoc eqFrom_eq eqVec_eq top_eq getD_flatMap pins_eq draws_eq recvs_eq loop_inv cubicRounds_eq pointOf_eq
   pow_eq onePlus_eq
 
 end Dsig.Verifier.ArxCRun
