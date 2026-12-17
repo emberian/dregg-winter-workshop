@@ -27,6 +27,8 @@
 //! ```sh
 //! DSIG_THREADS=4 cargo test --locked -p panzk-zkvm --test solana_lattice_term -- --nocapture
 //! ```
+use dsig_binfield::pcs::BinPcsParams;
+use dsig_binfield::pcs_plan::Destination;
 use dsig_binfield::{BinTarget, BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::deferred::{prove_deferred_block, table_instances, verify_deferred_block};
@@ -506,18 +508,66 @@ fn prove_bank_step(stem: &str, label: &str) {
     );
 }
 
+/// The bank steps named in `$SOLANA_STEP_STEMS` (comma-separated stems in `$SOLANA_STEP_DIR`,
+/// default the tree-opened step) proved transparent at `Everyday80` on the off-chain rows (rate
+/// 1/2: a bank step is chain data and is only folded, never posted), beside the same circuit's
+/// hiding proof on the default rows. Prints both with the circuit's compressions and words.
+#[test]
+#[ignore = "needs SOLANA_STEP_DIR holding emitted bank steps"]
+fn bank_step_transparent_offchain_and_hiding() {
+    let stems = std::env::var("SOLANA_STEP_STEMS").unwrap_or_else(|_| "solana_bank_step_open".into());
+    for stem in stems.split(',') {
+        let slcl = step_file(&format!("{stem}.slcl"));
+        let vec = step_file(&format!("{stem}.vec"));
+        let circuit = LoadedSlabCircuit::from_slcl_bytes(&slcl).unwrap();
+        let (index, values, frozen) = placed(&vec);
+        let t = Instant::now();
+        let witness = solve(&circuit, &index, &values);
+        let solve_ms = t.elapsed().as_secs_f64() * 1e3;
+        let io: Vec<u64> = circuit.pub_io_words().iter().map(|&i| witness[i]).collect();
+        let digest: Vec<u8> = io[io.len() - 8..].iter().flat_map(|&x| (x as u32).to_be_bytes()).collect();
+        assert_eq!(digest, frozen, "circuit output is the recorded bank hash");
+        let plan = circuit.build_plan(&io).unwrap();
+        println!(
+            "{stem}: {} words, {} rows, {:?} arx instances, table 2^{} logical, 2^{} committed; witness {solve_ms:.0} ms",
+            circuit.num_words(),
+            circuit.word_system().num_rows(),
+            circuit.arx_instances(),
+            plan.layout.bit_vars(),
+            plan.layout.committed_vars(),
+        );
+        drop(plan);
+        let (p, v, b) = inline_transparent(&circuit, &io, &witness, BinTarget::Everyday80, Destination::Offchain);
+        println!("{stem} transparent Everyday80 off-chain rows: prove {p:.1} ms, verify {v:.1} ms, proof {b} B");
+        if std::env::var("SOLANA_STEP_HIDING").is_ok() {
+            let mut rng = XofRng::from_seed([0xB6; 32]);
+            let t = Instant::now();
+            let proof = prove_slab_circuit(&circuit, &io, &witness, CONTEXT, BinZkProfile::Everyday80, &mut rng).unwrap();
+            let p = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            verify_slab_circuit(&circuit, &io, CONTEXT, BinZkProfile::Everyday80, &proof).unwrap();
+            println!(
+                "{stem} hiding Everyday80 default rows: prove {p:.1} ms, verify {:.1} ms, proof {} B",
+                t.elapsed().as_secs_f64() * 1e3,
+                proof.byte_len()
+            );
+        }
+    }
+}
+
 /// One circuit proved inline and transparent ([`SlabProver`]: every coprocessor, its arx blocks'
 /// `ArxCo`s included, in the circuit's own proof), verified; prove ms, verify ms, bytes. The
 /// like-for-like baseline of the deferred block below (the hiding `prove_slab_circuit` adds the
 /// mask bank and its products).
-fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], target: BinTarget) -> (f64, f64, usize) {
+fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], target: BinTarget, dest: Destination) -> (f64, f64, usize) {
     let mut rng = XofRng::from_seed([0xD1; 32]);
     let t0 = Instant::now();
     let plan = circuit.build_plan(io).unwrap();
     let statement = circuit.statement_bytes(io, CONTEXT);
     let data = circuit.fill_table_words(&plan, witness, &statement, &mut rng);
     let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-    let mut p = SlabProver::commit(plan.layout.clone(), data, target, &statement, &mut t).unwrap();
+    let params = BinPcsParams::for_destination(plan.layout.committed_vars(), target, dest).unwrap();
+    let mut p = SlabProver::commit_with_params(plan.layout.clone(), data, params.clone(), &statement, &mut t).unwrap();
     let word = p.run(&plan.word_co, &mut rng, &mut t).unwrap();
     let muls: Vec<_> = plan.mul_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
     let shouts: Vec<_> = plan.shout_cos.iter().map(|co| p.run(co, &mut rng, &mut t).unwrap()).collect();
@@ -543,7 +593,7 @@ fn inline_transparent(circuit: &LoadedSlabCircuit, io: &[u64], witness: &[u64], 
     let t0 = Instant::now();
     let plan = circuit.build_plan(io).unwrap();
     let mut t = BinTranscript::new(SLAB_CIRCUIT_TRANSCRIPT_TAG);
-    let mut v = SlabVerifier::new(plan.layout.clone(), &opening.commitment, target, &statement, &mut t).unwrap();
+    let mut v = SlabVerifier::new_with_params(plan.layout.clone(), &opening.commitment, params, &statement, &mut t).unwrap();
     v.run(&plan.word_co, &word, &mut t).unwrap();
     plan.mul_cos.iter().zip(&muls).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
     plan.shout_cos.iter().zip(&shouts).for_each(|(co, x)| v.run(co, x, &mut t).unwrap());
@@ -583,7 +633,7 @@ fn bank_step_and_term_with_deferred_arx_tables() {
 
     let target = BinTarget::Classical128;
     for (name, c, io, w) in [("bank step", &step, &step_io, &step_w), ("174-byte term", &term, &term_io, &term_w)] {
-        let (p, v, b) = inline_transparent(c, io, w, target);
+        let (p, v, b) = inline_transparent(c, io, w, target, Destination::Chain);
         println!("inline transparent, {name}: prove {p:.1} ms, verify {v:.1} ms, proof {b} B");
     }
 
