@@ -577,4 +577,433 @@ theorem legacyFlat_eq {F : Type} [LawfulCommRing F] {env : Env F} :
     cnt_toNat (env := env) 6 (by decide), cnt_toNat (env := env) 7 (by decide),
     cnt_toNat (env := env) 8 (by decide), UInt64.reduceToNat]
 
+/-! ## The order `walk` visits the items in -/
+
+/-- The items `WiringC.walk` visits from level `v` and item `j` on: those of variables `v` from
+`j`, then each level below down to `lo`, items in order within a level. -/
+def visits (vars : UInt64 → UInt64) (nI lo : UInt64) (v j : UInt64) : List UInt64 :=
+  if h : j < nI then
+    if vars j == v then j :: visits vars nI lo v (j + 1) else visits vars nI lo v (j + 1)
+  else if hv : lo < v then visits vars nI lo (v - 1) 0 else []
+termination_by (v.toNat, (nI - j).toNat)
+decreasing_by
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.right _ (sub_succ_lt h)
+  · exact Prod.Lex.left _ _ (pred_lt hv)
+
+theorem succ_toNat {j nI : UInt64} (h : j < nI) : (j + 1).toNat = j.toNat + 1 := by
+  have := UInt64.lt_iff_toNat_lt.1 h; have := nI.toNat_lt
+  rw [u_add (by simp only [UInt64.reduceToNat]; omega)]; rfl
+
+theorem pred_toNat {lo v : UInt64} (h : lo < v) : (v - 1).toNat = v.toNat - 1 := by
+  have := UInt64.lt_iff_toNat_lt.1 h
+  rw [u_sub (by simp only [UInt64.reduceToNat]; omega)]; rfl
+
+theorem mem_visits (vars : UInt64 → UInt64) (nI lo v j x : UInt64) :
+    x ∈ visits vars nI lo v j ↔ x.toNat < nI.toNat ∧
+      (((vars x).toNat = v.toNat ∧ j.toNat ≤ x.toNat) ∨
+        (lo.toNat ≤ (vars x).toNat ∧ (vars x).toNat < v.toNat)) := by
+  induction v, j using visits.induct vars nI lo with
+  | case1 v j h hv ih =>
+    rw [visits, dif_pos h, ite_eq_left_of hv, List.mem_cons, ih, succ_toNat h]
+    have hj := UInt64.lt_iff_toNat_lt.1 h
+    have hvv : (vars j).toNat = v.toNat := by rw [beq_iff_eq] at hv; rw [hv]
+    constructor
+    · rintro (rfl | h2)
+      · exact ⟨hj, Or.inl ⟨hvv, Nat.le_refl _⟩⟩
+      · exact ⟨h2.1, by omega⟩
+    · rintro ⟨h1, h2⟩
+      by_cases hx : x = j
+      · exact Or.inl hx
+      · have : x.toNat ≠ j.toNat := fun e => hx (UInt64.toNat_inj.mp e)
+        exact Or.inr ⟨h1, by omega⟩
+  | case2 v j h hv ih =>
+    rw [visits, dif_pos h, ite_eq_right_of_not hv, ih, succ_toNat h]
+    have hvv : (vars j).toNat ≠ v.toNat := fun e => hv (by rw [beq_iff_eq]; exact UInt64.toNat_inj.mp e)
+    constructor
+    · rintro ⟨h1, h2⟩; exact ⟨h1, by omega⟩
+    · rintro ⟨h1, h2⟩
+      by_cases hx : x = j
+      · subst hx; exact ⟨h1, by omega⟩
+      · have : x.toNat ≠ j.toNat := fun e => hx (UInt64.toNat_inj.mp e)
+        exact ⟨h1, by omega⟩
+  | case3 v j h hv ih =>
+    rw [visits, dif_neg h, dif_pos hv, ih, pred_toNat hv]
+    have hj : nI.toNat ≤ j.toNat := by have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+    have hl := UInt64.lt_iff_toNat_lt.1 hv
+    simp only [UInt64.toNat_zero, Nat.zero_le, and_true]
+    constructor
+    · rintro ⟨h1, h2⟩; exact ⟨h1, by omega⟩
+    · rintro ⟨h1, h2⟩; exact ⟨h1, by omega⟩
+  | case4 v j h hv =>
+    rw [visits, dif_neg h, dif_neg hv]
+    have hj : nI.toNat ≤ j.toNat := by have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+    have hl : v.toNat ≤ lo.toNat := by have := mt UInt64.lt_iff_toNat_lt.2 hv; omega
+    simp only [List.not_mem_nil, false_iff, not_and]
+    intro h1; omega
+
+/-- Variables descending, index ascending within a level. -/
+def VisitLt (vars : UInt64 → UInt64) (a b : UInt64) : Prop :=
+  (vars b).toNat < (vars a).toNat ∨ ((vars b).toNat = (vars a).toNat ∧ a.toNat < b.toNat)
+
+theorem visits_pairwise (vars : UInt64 → UInt64) (nI lo v j : UInt64) :
+    (visits vars nI lo v j).Pairwise (VisitLt vars) := by
+  induction v, j using visits.induct vars nI lo with
+  | case1 v j h hv ih =>
+    rw [visits, dif_pos h, ite_eq_left_of hv, List.pairwise_cons]
+    refine ⟨fun x hx => ?_, ih⟩
+    rw [mem_visits, succ_toNat h] at hx
+    have hvv : (vars j).toNat = v.toNat := by rw [beq_iff_eq] at hv; rw [hv]
+    unfold VisitLt; omega
+  | case2 v j h hv ih => rw [visits, dif_pos h, ite_eq_right_of_not hv]; exact ih
+  | case3 v j h hv ih => rw [visits, dif_neg h, dif_pos hv]; exact ih
+  | case4 v j h hv => rw [visits, dif_neg h, dif_neg hv]; exact List.Pairwise.nil
+
+/-! ## The largest and smallest levels, and the index space's size -/
+
+section levels
+
+variable {H T : Type} [Ops H T]
+
+theorem unot {a b : UInt64} (h : ¬ a < b) : b.toNat ≤ a.toNat := by
+  have := mt UInt64.lt_iff_toNat_lt.2 h; omega
+
+theorem maxStep (v acc : UInt64) :
+    acc.toNat ≤ (if (v != 255 && decide (v > acc)) = true then v else acc).toNat ∧
+      (v ≠ 255 → v.toNat ≤ (if (v != 255 && decide (v > acc)) = true then v else acc).toNat) := by
+  split
+  · rename_i hc
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at hc
+    have := UInt64.lt_iff_toNat_lt.1 hc.2; exact ⟨by omega, fun _ => Nat.le_refl _⟩
+  · rename_i hc
+    simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq, not_and] at hc
+    exact ⟨Nat.le_refl _, fun hv => unot (hc hv)⟩
+
+theorem maxFrom_ge (nI j acc : UInt64) :
+    acc.toNat ≤ (maxFrom H nI j acc).toNat ∧
+      ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+        (itemVars H k).toNat ≤ (maxFrom H nI j acc).toNat := by
+  by_cases h : j < nI
+  · rw [maxFrom, dif_pos h]; dsimp only
+    obtain ⟨a1, a2⟩ := maxStep (itemVars H j) acc
+    generalize (if (itemVars H j != 255 && decide (itemVars H j > acc)) = true then itemVars H j
+      else acc) = A at a1 a2 ⊢
+    obtain ⟨ih1, ih2⟩ := maxFrom_ge nI (j + 1) A
+    have hs := succ_toNat h
+    refine ⟨by omega, fun k hk1 hk2 hk3 => ?_⟩
+    by_cases hkj : k = j
+    · subst hkj; have := a2 hk3; omega
+    · have : k.toNat ≠ j.toNat := fun e => hkj (UInt64.toNat_inj.mp e)
+      exact ih2 k (by omega) hk2 hk3
+  · rw [maxFrom, dif_neg h]
+    refine ⟨Nat.le_refl _, fun k hk1 hk2 _ => ?_⟩
+    have := unot h; omega
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem maxFrom_le (nI j acc : UInt64) (B : Nat) (hacc : acc.toNat ≤ B)
+    (hB : ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+      (itemVars H k).toNat ≤ B) : (maxFrom H nI j acc).toNat ≤ B := by
+  by_cases h : j < nI
+  · rw [maxFrom, dif_pos h]; dsimp only
+    have hs := succ_toNat h
+    apply maxFrom_le nI (j + 1) _ B
+    · split
+      · rename_i hc
+        simp only [Bool.and_eq_true, bne_iff_ne, ne_eq, decide_eq_true_eq] at hc
+        exact hB j (Nat.le_refl _) (UInt64.lt_iff_toNat_lt.1 h) hc.1
+      · exact hacc
+    · intro k hk1 hk2 hk3; exact hB k (by omega) hk2 hk3
+  · rw [maxFrom, dif_neg h]; exact hacc
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+theorem minFrom_le (nI j acc : UInt64) :
+    (minFrom H nI j acc).toNat ≤ acc.toNat ∧
+      ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat →
+        (minFrom H nI j acc).toNat ≤ (itemVars H k).toNat := by
+  by_cases h : j < nI
+  · rw [minFrom, dif_pos h]; dsimp only
+    have a12 : (if itemVars H j < acc then itemVars H j else acc).toNat ≤ acc.toNat ∧
+        (if itemVars H j < acc then itemVars H j else acc).toNat ≤ (itemVars H j).toNat := by
+      split
+      · rename_i hc; have := UInt64.lt_iff_toNat_lt.1 hc; omega
+      · rename_i hc; have := unot hc; omega
+    generalize (if itemVars H j < acc then itemVars H j else acc) = A at a12 ⊢
+    obtain ⟨ih1, ih2⟩ := minFrom_le nI (j + 1) A
+    have hs := succ_toNat h
+    refine ⟨by omega, fun k hk1 hk2 => ?_⟩
+    by_cases hkj : k = j
+    · subst hkj; omega
+    · have : k.toNat ≠ j.toNat := fun e => hkj (UInt64.toNat_inj.mp e)
+      exact ih2 k (by omega) hk2
+  · rw [minFrom, dif_neg h]
+    refine ⟨Nat.le_refl _, fun k hk1 hk2 => ?_⟩
+    have := unot h; omega
+termination_by (nI - j).toNat
+decreasing_by exact sub_succ_lt h
+
+/-- The size the items from `j` on take: `2 ^ vars` per block. -/
+def sizeRest (nI j : UInt64) : Nat :=
+  ((List.range' j.toNat (nI.toNat - j.toNat)).map fun k =>
+    if itemVars H (UInt64.ofNat k) = 255 then 0 else 2 ^ (itemVars H (UInt64.ofNat k)).toNat).sum
+
+theorem sizeFrom_eq (nI j acc : UInt64)
+    (h62 : ∀ k : UInt64, j.toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+      (itemVars H k).toNat ≤ 62)
+    (hs : acc.toNat + sizeRest (H := H) nI j ≤ 2 ^ 63) :
+    (sizeFrom H nI j acc).toNat = acc.toNat + sizeRest (H := H) nI j := by
+  by_cases h : j < nI
+  · rw [sizeFrom, dif_pos h]; dsimp only
+    have hj := UInt64.lt_iff_toNat_lt.1 h
+    have hsu := succ_toNat h
+    have hrest : sizeRest (H := H) nI j =
+        (if itemVars H j = 255 then 0 else 2 ^ (itemVars H j).toNat) + sizeRest (H := H) nI (j + 1) := by
+      unfold sizeRest
+      rw [hsu, show nI.toNat - j.toNat = (nI.toNat - (j.toNat + 1)) + 1 by omega, List.range'_succ,
+        List.map_cons, List.sum_cons, UInt64.ofNat_toNat]
+    rw [hrest] at hs
+    have h62' : ∀ k : UInt64, (j + 1).toNat ≤ k.toNat → k.toNat < nI.toNat → itemVars H k ≠ 255 →
+        (itemVars H k).toNat ≤ 62 := fun k hk1 hk2 hk3 => h62 k (by omega) hk2 hk3
+    by_cases hv : itemVars H j = 255
+    · rw [ite_eq_left_of (by simp [hv]), sizeFrom_eq nI (j + 1) acc h62' (by simp only [hv, ite_true] at hs; omega),
+        hrest]
+      simp [hv]
+    · have hv62 := h62 j (Nat.le_refl _) hj hv
+      have hp : (pow2 (itemVars H j)).toNat = 2 ^ (itemVars H j).toNat := pow2_toNat _ (by omega)
+      simp only [hv, ite_false] at hs
+      have hacc : acc ≠ 0xFFFFFFFFFFFFFFFF := fun e => by
+        rw [e] at hs; simp only [UInt64.reduceToNat] at hs; omega
+      have hpos : 0 < 2 ^ (itemVars H j).toNat := Nat.two_pow_pos _
+      have hsum : (acc + pow2 (itemVars H j)).toNat = acc.toNat + 2 ^ (itemVars H j).toNat := by
+        rw [u_add (by rw [hp]; omega), hp]
+      have hp63 : (pow2 63).toNat = 2 ^ 63 := pow2_toNat 63 (by decide)
+      have hnot : ¬ ((acc == 0xFFFFFFFFFFFFFFFF || decide (itemVars H j > 62) ||
+          decide (acc + pow2 (itemVars H j) > pow2 63)) = true) := by
+        simp only [Bool.or_eq_true, beq_iff_eq, decide_eq_true_eq, not_or]
+        refine ⟨⟨hacc, ?_⟩, ?_⟩
+        · intro h'; have := UInt64.lt_iff_toNat_lt.1 h'; simp only [UInt64.reduceToNat] at this; omega
+        · intro h'; have := UInt64.lt_iff_toNat_lt.1 h'; rw [hsum, hp63] at this; omega
+      rw [ite_eq_right_of_not (by simp [hv]), ite_eq_right_of_not hnot,
+        sizeFrom_eq nI (j + 1) _ h62' (by rw [hsum]; omega), hsum, hrest]
+      simp only [hv, ite_false]; omega
+  · rw [sizeFrom, dif_neg h]
+    have : sizeRest (H := H) nI j = 0 := by
+      unfold sizeRest
+      rw [show nI.toNat - j.toNat = 0 by have := mt UInt64.lt_iff_toNat_lt.2 h; omega]; rfl
+    omega
+termination_by (nI - j).toNat
+decreasing_by all_goals exact sub_succ_lt h
+
+end levels
+
+/-! ## `walk` visits the plan -/
+
+theorem filterMap_filter_isSome {α β : Type} (f : α → Option β) :
+    ∀ l : List α, (l.filter fun a => (f a).isSome).filterMap f = l.filterMap f
+  | [] => rfl
+  | a :: l => by
+    cases h : f a <;> simp [List.filter_cons, h, filterMap_filter_isSome f l]
+
+theorem plan_mergeSort (W : Wiring) (hnl : W.legacyFlat = false) :
+    W.plan = W.items.mergeSort fun a b => decide (b.vars ≤ a.vars) := by
+  unfold Wiring.plan; rw [hnl]; rfl
+
+theorem items_vars_le (W : Wiring) (hok : W.ok) (hnl : W.legacyFlat = false) :
+    ∀ it ∈ W.items, it.vars ≤ 62 := by
+  rcases hok.2.2.2.2.2.2.2.2.2.2 with h | ⟨h1, -⟩
+  · rw [hnl] at h; exact absurd h (by decide)
+  intro it hit
+  exact h1 it (by rw [plan_mergeSort W hnl]; exact (List.mergeSort_perm _ _).mem_iff.mpr hit)
+
+theorem kindLt_asymm (a b : Kind) (h1 : Kind.Lt a b) (h2 : Kind.Lt b a) : False := by
+  unfold Kind.Lt at h1 h2; omega
+
+section plan
+
+variable {F : Type} [LawfulCommRing F] {env : Env F} (hw : WordsOk env.w)
+  (hok : (decode env.w).ok) (hnl : (decode env.w).legacyFlat = false)
+include hw hok hnl
+
+theorem vars_of_some (k : UInt64) (hk : k.toNat < nItemsW (decode env.w)) (it : Item)
+    (h : itemAt (decode env.w) k.toNat = some it) :
+    (itemVars (Model env) k).toNat = it.vars ∧ it.vars ≤ 62 := by
+  refine ⟨by rw [itemVars_toNat hw k hk, h], items_vars_le _ hok hnl it ?_⟩
+  rw [items_eq, List.mem_filterMap]; exact ⟨k.toNat, List.mem_range.mpr hk, h⟩
+
+omit hok hnl in
+theorem vars_of_none (k : UInt64) (hk : k.toNat < nItemsW (decode env.w))
+    (h : itemAt (decode env.w) k.toNat = none) : itemVars (Model env) k = 255 := by
+  apply UInt64.toNat_inj.mp; rw [itemVars_toNat hw k hk, h]; rfl
+
+/-- The items `walk` visits, in its order, are the plan. -/
+theorem visits_plan :
+    (visits (itemVars (Model env)) (nItems (Model env)) (minFrom (Model env) (nItems (Model env)) 0 255)
+        (maxFrom (Model env) (nItems (Model env)) 0 0) 0).filterMap
+      (fun x => itemAt (decode env.w) x.toNat) = (decode env.w).plan := by
+  have hN := nItems_toNat hw
+  have hv1 := vars_of_some hw hok hnl
+  have hv0 := vars_of_none (env := env) hw
+  generalize decode env.w = W at hok hnl hN hv1 hv0 ⊢
+  generalize nItems (Model env) = nI at hN ⊢
+  have hmax := maxFrom_ge (H := Model env) nI 0 0
+  have hmin := minFrom_le (H := Model env) nI 0 255
+  have hmle : (maxFrom (Model env) nI 0 0).toNat ≤ 62 := maxFrom_le nI 0 0 62 (by decide) (by
+    intro k _ hk hv
+    cases h : itemAt W k.toNat with
+    | none => exact absurd (hv0 k (by omega) h) hv
+    | some it => have := hv1 k (by omega) it h; omega)
+  generalize maxFrom (Model env) nI 0 0 = maxv at hmax hmle ⊢
+  generalize minFrom (Model env) nI 0 255 = lo at hmin ⊢
+  generalize itemVars (Model env) = vars at hv1 hv0 hmax hmin ⊢
+  -- membership of the visited indices
+  have hmem : ∀ a : Nat, a ∈ (visits vars nI lo maxv 0).map UInt64.toNat ↔
+      a ∈ (List.range (nItemsW W)).filter fun a => (itemAt W a).isSome := by
+    intro a
+    simp only [List.mem_map, List.mem_filter, List.mem_range, mem_visits, UInt64.toNat_zero,
+      Nat.zero_le, and_true]
+    constructor
+    · rintro ⟨x, ⟨hx1, hx2⟩, rfl⟩
+      refine ⟨by omega, ?_⟩
+      cases h : itemAt W x.toNat with
+      | none => have := hv0 x (by omega) h; rw [this] at hx2; simp only [UInt64.reduceToNat] at hx2; omega
+      | some it => rfl
+    · rintro ⟨ha, hs⟩
+      have hx : (UInt64.ofNat a).toNat = a := u_ofNat (by have := nI.toNat_lt; omega)
+      refine ⟨UInt64.ofNat a, ⟨by omega, ?_⟩, hx⟩
+      obtain ⟨it, hit⟩ := Option.isSome_iff_exists.mp hs
+      rw [← hx] at hit
+      obtain ⟨e1, e2⟩ := hv1 _ (by omega) it hit
+      have hne : vars (UInt64.ofNat a) ≠ 255 := fun e => by rw [e] at e1; simp only [UInt64.reduceToNat] at e1; omega
+      have := hmax.2 (UInt64.ofNat a) (by simp) (by omega) hne
+      have := hmin.2 (UInt64.ofNat a) (by simp) (by omega)
+      omega
+  have hnd1 : ((visits vars nI lo maxv 0).map UInt64.toNat).Nodup := by
+    refine (visits_pairwise vars nI lo maxv 0).map _ (fun a b hab e => ?_)
+    have := UInt64.toNat_inj.mp e; subst this; unfold VisitLt at hab; omega
+  have hnd2 : ((List.range (nItemsW W)).filter fun a => (itemAt W a).isSome).Nodup :=
+    List.Pairwise.filter _ List.nodup_range
+  have hperm := (List.perm_ext_iff_of_nodup hnd1 hnd2).mpr hmem
+  have hperm2 : ((visits vars nI lo maxv 0).filterMap fun x => itemAt W x.toNat).Perm W.plan := by
+    rw [plan_mergeSort W hnl]
+    refine List.Perm.trans ?_ (List.mergeSort_perm _ _).symm
+    rw [items_eq, ← filterMap_filter_isSome (itemAt W) (List.range (nItemsW W)), show ((visits vars nI lo maxv 0).filterMap
+      fun x => itemAt W x.toNat) = ((visits vars nI lo maxv 0).map UInt64.toNat).filterMap (itemAt W) by
+        rw [List.filterMap_map]; rfl]
+    exact hperm.filterMap _
+  have hpw : ((visits vars nI lo maxv 0).filterMap fun x => itemAt W x.toNat).Pairwise
+      (fun a b => b.vars < a.vars ∨ (b.vars = a.vars ∧ Kind.Lt a.kind b.kind)) := by
+    rw [List.pairwise_filterMap]
+    refine (visits_pairwise vars nI lo maxv 0).imp_of_mem (fun {a b} ha hb hab => ?_)
+    intro A hA B hB
+    rw [mem_visits] at ha hb
+    obtain ⟨ea, -⟩ := hv1 a (by omega) A (Option.mem_def.mp hA)
+    obtain ⟨eb, -⟩ := hv1 b (by omega) B (Option.mem_def.mp hB)
+    unfold VisitLt at hab
+    rcases hab with h | ⟨h1, h2⟩
+    · left; omega
+    · right; exact ⟨by omega, itemAt_lt W _ _ A B (Option.mem_def.mp hA) (Option.mem_def.mp hB) h2⟩
+  refine List.Perm.eq_of_pairwise (fun a b _ _ h1 h2 => ?_) hpw (plan_order W) hperm2
+  rcases h1 with h1 | ⟨h1, h1'⟩ <;> rcases h2 with h2 | ⟨h2, h2'⟩
+  · omega
+  · omega
+  · omega
+  · exact (kindLt_asymm _ _ h1' h2').elim
+
+end plan
+
+/-! ## `muOf` is `Wiring.mu` -/
+
+theorem sizeSum_eq_sum (l : List Item) : sizeSum l = (l.map fun it => 2 ^ it.vars).sum := by
+  induction l with
+  | nil => rfl
+  | cons it l ih => simp only [sizeSum, List.map_cons, List.sum_cons, ih]
+
+theorem sizeSum_filterMap {α : Type} (f : α → Option Item) (l : List α) :
+    sizeSum (l.filterMap f) = (l.map fun a => match f a with | some it => 2 ^ it.vars | none => 0).sum := by
+  induction l with
+  | nil => rfl
+  | cons a l ih =>
+    cases h : f a <;> simp only [List.filterMap_cons, h, sizeSum, List.map_cons, List.sum_cons, ih] <;> omega
+
+theorem ceilLog2_le (n k : Nat) (h : n ≤ 2 ^ k) : ceilLog2 n ≤ k := by
+  unfold ceilLog2
+  split
+  · omega
+  · have := (Nat.log2_lt (n := n - 1) (k := k) (by omega)).2 (by omega); omega
+
+section mu
+
+variable {F : Type} [LawfulCommRing F] {env : Env F} (hw : WordsOk env.w) (hok : (decode env.w).ok)
+include hw hok
+
+theorem sizeRest_eq (hnl : (decode env.w).legacyFlat = false) :
+    sizeRest (H := Model env) (nItems (Model env)) 0 = sizeSum (decode env.w).plan := by
+  have hperm : sizeSum (decode env.w).plan = sizeSum (decode env.w).items := by
+    rw [sizeSum_eq_sum, sizeSum_eq_sum, plan_mergeSort _ hnl]
+    exact ((List.mergeSort_perm _ _).map _).sum_nat
+  rw [hperm, items_eq, sizeSum_filterMap]
+  unfold sizeRest
+  rw [nItems_toNat hw, UInt64.toNat_zero, Nat.sub_zero, ← List.range_eq_range']
+  congr 1
+  apply List.map_congr_left
+  intro k hk
+  have hk' := List.mem_range.mp hk
+  have hx : (UInt64.ofNat k).toNat = k := u_ofNat (by rw [nItems_decode] at hk'; have := cnt_lt hw 6 (by decide); have := cnt_lt hw 7 (by decide); have := cnt_lt hw 8 (by decide); omega)
+  cases h : itemAt (decode env.w) k with
+  | none =>
+    rw [vars_of_none hw _ (by rw [hx]; exact hk') (by rw [hx]; exact h)]; rfl
+  | some it =>
+    obtain ⟨e1, e2⟩ := vars_of_some hw hok hnl _ (by rw [hx]; exact hk') it (by rw [hx]; exact h)
+    have hne : itemVars (Model env) (UInt64.ofNat k) ≠ 255 := fun e => by
+      rw [e] at e1; simp only [UInt64.reduceToNat] at e1; omega
+    rw [ite_eq_right_of_not hne, e1]
+
+/-- **`muOf` is the wiring's `μ`**, and it is below 64 (never the refusal value 255). -/
+theorem muOf_eq : muOf (Model env) = UInt64.ofNat (decode env.w).mu ∧ (decode env.w).mu < 64 := by
+  unfold muOf Wiring.mu
+  rw [legacyFlat_eq]
+  cases hnl : (decode env.w).legacyFlat
+  · simp only [Bool.false_eq_true, ite_false]
+    rcases hok.2.2.2.2.2.2.2.2.2.2 with h | ⟨h62, hS⟩
+    · rw [hnl] at h; exact absurd h (by decide)
+    have h62' : ∀ k : UInt64, (0 : UInt64).toNat ≤ k.toNat → k.toNat < (nItems (Model env)).toNat →
+        itemVars (Model env) k ≠ 255 → (itemVars (Model env) k).toNat ≤ 62 := by
+      intro k _ hk hv
+      have hk' : k.toNat < nItemsW (decode env.w) := by rw [← nItems_toNat hw]; exact hk
+      cases h : itemAt (decode env.w) k.toNat with
+      | none => exact absurd (vars_of_none hw k hk' h) hv
+      | some it => have := vars_of_some hw hok hnl k hk' it h; omega
+    have hS' : (0 : UInt64).toNat + sizeRest (H := Model env) (nItems (Model env)) 0 ≤ 2 ^ 63 := by
+      rw [sizeRest_eq hw hok hnl]; simpa using hS
+    have hsz : (sizeFrom (Model env) (nItems (Model env)) 0 0).toNat = sizeSum (decode env.w).plan := by
+      rw [sizeFrom_eq _ 0 0 h62' hS', sizeRest_eq hw hok hnl]; simp
+    generalize sizeFrom (Model env) (nItems (Model env)) 0 0 = sz at hsz
+    have hb : ceilLog2 (max (sizeSum (decode env.w).plan) 1) ≤ 63 :=
+      ceilLog2_le _ _ (by have : 1 ≤ 2 ^ 63 := Nat.one_le_two_pow; omega)
+    have hne : ¬ (sz == 0xFFFFFFFFFFFFFFFF) = true := by
+      rw [beq_iff_eq, ← UInt64.toNat_inj, hsz]; simp only [UInt64.reduceToNat]; omega
+    rw [ite_eq_right_of_not hne]
+    refine ⟨eq_ofNat ?_, by omega⟩
+    rw [clog_toNat]
+    congr 1
+    by_cases h0 : sz.toNat = 0
+    · have : sz = 0 := UInt64.toNat_inj.mp h0
+      subst this
+      simp only [beq_self_eq_true, ite_true, UInt64.reduceToNat]; omega
+    · have : (sz == 0) = false := by
+        rw [Bool.eq_false_iff]; intro e; rw [beq_iff_eq] at e; subst e; exact h0 rfl
+      rw [this]; simp only [Bool.false_eq_true, ite_false]; omega
+  · simp only [ite_true]
+    obtain ⟨e0, e1, -⟩ := decode_len env.w
+    have h0 := cnt_lt hw 0 (by decide); have h1 := cnt_lt hw 1 (by decide)
+    have c0 := cnt_toNat (env := env) 0 (by decide); have c1 := cnt_toNat (env := env) 1 (by decide)
+    simp only [UInt64.reduceToNat] at c0 c1
+    have hb : ceilLog2 ((decode env.w).equal.length + (decode env.w).fixed.length) ≤ 33 :=
+      ceilLog2_le _ _ (by rw [e0, e1]; omega)
+    refine ⟨eq_ofNat ?_, by omega⟩
+    rw [clog_toNat, u_add (by rw [c0, c1]; omega), c0, c1, e0, e1]
+
+end mu
+
 end Dsig.Verifier.WiringCWords
