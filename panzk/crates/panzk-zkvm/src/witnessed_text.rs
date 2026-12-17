@@ -41,7 +41,7 @@ pub const STR_CHECK_SEMBOOK_SHA256: &str = "4430b507c63430c050e9715a2ef30b7be65a
 /// The Lean-emitted request check (Lean `RequestRegions.reqBook`).
 pub const REQUEST_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request.sembook");
 /// SHA-256 of [`REQUEST_SEMBOOK`].
-pub const REQUEST_SEMBOOK_SHA256: &str = "b6d30a76cec7153104d110c8b7d2685f6f40809071ae6c19d46c46847e4109c1";
+pub const REQUEST_SEMBOOK_SHA256: &str = "11059f0f171123662a9553472a5d5e0cdb15274e86186f3f7d6c86be51f0e7bb";
 /// The example request (Lean `ReqExample.request`): `Example.lean`'s messages body behind a
 /// request line, `Host`, a credential header and two public headers.
 pub const REQUEST_EXAMPLE_BYTES: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call_request_example.bin");
