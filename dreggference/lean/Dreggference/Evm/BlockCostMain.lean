@@ -46,12 +46,11 @@ structure Part where
 def pad (w : Nat) (s : String) : String := String.mk (List.replicate (w - s.length) ' ') ++ s
 
 def fmt (n : Nat) : String :=
-  let s := toString n
-  let cs := s.toList.reverse
-  let rec go : List Char → Nat → List Char
-    | [], _ => []
-    | c :: cs, i => (if i > 0 && i % 3 == 0 then [c, ','] else [c]) ++ go cs (i + 1)
-  String.mk (go cs 0).reverse
+  if n < 1000 then toString n
+  else
+    let r := toString (n % 1000)
+    fmt (n / 1000) ++ "," ++ String.mk (List.replicate (3 - r.length) '0') ++ r
+decreasing_by omega
 
 def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Nat) : IO UInt32 := do
   let r ← load dir
@@ -62,11 +61,14 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
   let counts ← IO.mkRef ((0, 0, 0, 0, 0, 0) : Nat × Nat × Nat × Nat × Nat × Nat)
   let pre ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap String Nat)
   let failed ← IO.mkRef (#[] : Array String)
+  -- shapes with guarded literals and charges erased (`Census.treeKey true`), keyed with the code
+  let shapes ← IO.mkRef (Std.HashMap.emptyWithCapacity : Std.HashMap UInt64 (String × Nat × Nat × Nat))
   IO.println s!"block {r.number}: tx | frames | templates new | words | AND | MUL | Keccak-f | public | gas"
   let _ ← replay r state (fun _ ev => modify (·.note ev)) (fun _ => ({} : Acc))
     fun (t : TxRun) (acc : Acc) => do
       if t.rejected.isSome then return ()
-      let codeFrames := acc.frames.filter fun fr => fr.ranCode
+      let codeFrames := if acc.frames.any (fun fr => fr.ranCode && fr.ctx.code.size != 0) then
+        acc.frames.filter fun fr => fr.ranCode else #[]
       for fr in acc.frames do
         if !fr.ranCode then
           if let some n := precompileName fr.codeAddress then
@@ -89,6 +91,11 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
           failed.modify (·.push s!"tx {t.index} frame {fr.frame} {addrHex fr.codeAddress}")
           continue
         tx := tx.add k
+        if let some p := k.plan then
+          let sk := mixHash (hash k.codeHash) (treeKey true 7 p.tree)
+          shapes.modify fun m => match m[sk]? with
+            | some (a, rows, c, g) => m.insert sk (a, rows, c + 1, g + k.gas)
+            | none => m.insert sk (addrHex fr.codeAddress, k.andRows + k.mulRows, 1, k.gas)
         let key := (k.codeHash, hash k.shape)
         let m ← tpls.get
         match m[key]? with
@@ -110,6 +117,10 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
       IO.println s!"{t.index}\t{codeFrames.size}\t{fresh}\t{tx.numWords}\t{tx.andRows}\t{tx.mulRows}\t\
         {tx.perms}\t{tx.pubWords}\t{tx.gas}"
       (← IO.getStdout).flush
+  if let some path ← IO.getEnv "EVM_TEMPLATES" then
+    let lines := (← shapes.get).toList.map fun (sk, (a, rows, c, g)) => s!"{sk}\t{a}\t{rows}\t{c}\t{g}"
+    IO.FS.writeFile path ("\n".intercalate lines ++ "\n")
+    IO.println s!"wrote {lines.length} erased-shape templates to {path}"
   let s ← sums.get
   let (nTx, nPlain, nOther, nFrames, nTpl, nFail) ← counts.get
   let m ← tpls.get
@@ -176,10 +187,51 @@ def run (dir : System.FilePath) (andUs : Option Float) (plainAnd plainPerms : Na
   | none => IO.println "  AND row price not given: pass it as the second argument (us per row)"
   return 0
 
+/-- One erased-shape template as `EVM_TEMPLATES` writes it. -/
+structure Rec where
+  key : String
+  code : String
+  rows : Nat
+  count : Nat
+  gas : Nat
+
+def readRecs (p : System.FilePath) : IO (Array Rec) := do
+  let mut out := #[]
+  for l in (← IO.FS.lines p) do
+    match l.splitOn "\t" with
+    | [k, a, r, c, g] => out := out.push ⟨k, a, r.toNat!, c.toNat!, g.toNat!⟩
+    | _ => pure ()
+  return out
+
+/-- For each block after the first, how much of it appeared in an earlier block: templates, their
+rows (each distinct template once, as a verifier reads it), their instances, the instance rows
+and the instruction gas; and the first block's templates of at least `heavy` rows, with whether a
+later block has them. -/
+def compare (files : List String) (heavy : Nat) : IO UInt32 := do
+  let mut seen : Std.HashSet String := {}
+  let mut first : Array Rec := #[]
+  let mut later : Std.HashSet String := {}
+  for f in files, i in [0:files.length] do
+    let rs ← readRecs f
+    if i == 0 then first := rs
+    else
+      let old := rs.filter (seen.contains ·.key)
+      let sum := fun (xs : Array Rec) (g : Rec → Nat) => xs.foldl (fun a r => a + g r) 0
+      IO.println s!"{f}: templates {old.size}/{rs.size} seen before; template rows {fmt (sum old (·.rows))}/{fmt (sum rs (·.rows))}; \
+        instances {sum old (·.count)}/{sum rs (·.count)}; instance rows {fmt (sum old fun r => r.rows * r.count)}/{fmt (sum rs fun r => r.rows * r.count)}; \
+        gas {fmt (sum old (·.gas))}/{fmt (sum rs (·.gas))}"
+      for r in rs do later := later.insert r.key
+    for r in rs do seen := seen.insert r.key
+  for r in (first.qsort (·.rows > ·.rows)).toList.takeWhile (·.rows ≥ heavy) do
+    IO.println s!"  {files.headD ""} heavy template {r.code} {fmt r.rows} rows x{r.count}, gas {fmt r.gas}: \
+      {if later.contains r.key then "seen again" else "not seen again"}"
+  return 0
+
 end Dreggference.Evm.BlockCost
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | "--compare" :: files => Dreggference.Evm.BlockCost.compare files 20000
   | [dir] => Dreggference.Evm.BlockCost.run dir none 11000 182
   | [dir, a] => Dreggference.Evm.BlockCost.run dir (a.toNat?.map (·.toFloat / 1000.0)) 11000 182
   | [dir, a, pa, pk] =>
