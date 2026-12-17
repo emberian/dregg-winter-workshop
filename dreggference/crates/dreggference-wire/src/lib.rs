@@ -33,6 +33,7 @@ pub mod pool5;
 #[cfg(feature = "alloc")]
 pub mod pool5_discovery;
 pub mod pool5_joinsplit;
+pub mod pool5_memo;
 #[cfg(feature = "evm-proof")]
 pub mod evm_joinsplit;
 pub mod pool5_joinsplit_evm;

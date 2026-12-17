@@ -39,6 +39,8 @@ use crate::bond_dispute;
 use crate::coreceipt_flash;
 use crate::ed448_slash;
 use crate::pay_channel;
+use crate::pool5_memo;
+use dreggference_wire::pool5_memo::{accounts as memo_accounts, ix as memo_ix};
 use crate::pq_tab;
 use crate::scan_slash;
 use crate::spine_vault;
@@ -106,6 +108,7 @@ pub fn process_instruction(
         cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => Some(cf_accounts::PAYWORD_SYSTEM),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => Some(cf_accounts::JOINSPLIT_SYSTEM),
         cf_ix::EXECUTE_POOL5_RFQ => Some(cf_accounts::RFQ_SYSTEM),
+        memo_ix::WRITE_POOL5_MEMO => Some(memo_accounts::WRITE_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -244,6 +247,8 @@ pub fn process_instruction(
         cf_ix::EXECUTE_POOL5_RFQ => {
             coreceipt_flash::execute_pool5_rfq(program_id, accounts, body)
         }
+        memo_ix::WRITE_POOL5_MEMO => pool5_memo::write_pool5_memo(program_id, accounts, body),
+        memo_ix::PUBLISH_POOL5_MEMO => pool5_memo::publish_pool5_memo(program_id, accounts, body),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => {
             coreceipt_flash::execute_pool5_joinsplit(program_id, accounts, body)
         }

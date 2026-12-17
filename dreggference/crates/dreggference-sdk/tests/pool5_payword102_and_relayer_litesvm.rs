@@ -1505,7 +1505,15 @@ fn exercise_joinsplit_case(
         "opcode103_duplicate_nullifier",
     );
 
-    // Positive: Gasless `EXECUTE_POOL5_JOINSPLIT` (opcode 103) executes atomically!
+    // Positive: Gasless `EXECUTE_POOL5_JOINSPLIT` (opcode 103) executes atomically.
+    // The public withdrawal moves exactly 80 from the asset vault's token account to
+    // the proof-bound recipient's token account and 20 to the relayer's. No other
+    // token account in the test changes.
+    let vault_tok = dreggference_sdk::coreceipt_flash::pool5_token_vault_pda(
+        &program_id, &pool_id, &usdc_mint.to_bytes(),
+    ).0;
+    let token_accounts = [vault_tok, recipient_tok, relayer_tok, depositor_tok, attacker_tok];
+    let before = token_accounts.map(|key| token22_balance(&svm, &key));
     let meta = send_meta(
         &mut svm,
         &[ix_execute_pool5_joinsplit(
@@ -1525,8 +1533,13 @@ fn exercise_joinsplit_case(
         &relayer_kp,
         &[&relayer_kp],
     );
-    assert_eq!(token22_balance(&svm, &recipient_tok), 80);
-    assert_eq!(token22_balance(&svm, &relayer_tok), 20);
+    let after = token_accounts.map(|key| token22_balance(&svm, &key));
+    assert_eq!(
+        after,
+        [before[0] - 100, before[1] + 80, before[2] + 20, before[3], before[4]],
+        "opcode 103 pays the public amount to the bound recipient and the fee to the relayer only",
+    );
+    assert_eq!(after[1], 80);
     assert!(svm.get_account(&stage).is_none(), "ephemeral ZK stage closed");
     assert!(svm
         .get_account(&pool5_nullifier_pda(&program_id, &pool_id, &stmt.nf0).0)
