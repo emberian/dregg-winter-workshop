@@ -9,8 +9,8 @@ has no Portal recipient, nullifier or reserve.
 
 ## A public vector for the receiver
 
-The [offline check](../../dreggference/scripts/receipt_policy.py)
-reconstructs the fixture's 16 calls (20 transfers), 160 approval bytes
+The offline check
+reconstructed the fixture's 16 calls (20 transfers), 160 approval bytes
 and seven intermediate values from the public requests in
 [recursive_dag.rs](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs).
 It uses an independent TurboSHAKE256 implementation with domain 0x1f,
@@ -131,17 +131,11 @@ a changed recipient, scope, nullifier, expired era and rotated roots.
 
 ## Replay
 
-Run the public vector with no proof files. Optional arguments compare
-the exact recorded fixtures, so a freshly randomized proof may have a
-different manifest. Use four-seal outputs of the
+Use four-seal outputs of the
 [runner](../../scripts/check-recursive-dag) with the matching profile.
+A freshly randomized proof may have a different manifest.
 
 ```sh
-uv run --no-project dreggference/scripts/receipt_policy.py
-uv run --no-project dreggference/scripts/receipt_policy.py \
-  --pin "$PIN" --dag "$SDG1" --leaves "$A" "$B" "$C" "$D"
-uv run --no-project dreggference/scripts/receipt_policy.py \
-  --pin "$PIN" --packed --dag "$SDG2" --control "$WRONG_CHILD"
 "$NATIVE" --packed verify "$PIN" "$SDG2"
 "$NATIVE" --packed reject "$PIN" "$WRONG_CHILD"
 ```

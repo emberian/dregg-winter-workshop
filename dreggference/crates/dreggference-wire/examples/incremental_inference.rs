@@ -1,13 +1,9 @@
 //! Local cost and algebra control for repeated PTQ1-style inference projections.
 //! Synthetic rows and weights. No wire, payment authority or production transcript.
-//! rustc --edition 2021 -O -C codegen-units=1 dreggference/scripts/incremental_inference.rs -o /tmp/ii
+//! cargo run --locked -p dreggference-wire --example incremental_inference
 #![allow(dead_code)]
-#[path = "../../dsig-v2/crates/dsig-field/src/fp.rs"]
-mod fp;
-#[path = "../../dsig-v2/crates/dsig-solana-wire/src/keccak.rs"]
-mod keccak;
-use fp::{add_raw as add, mul_raw as mul, P};
-use keccak::host_keccak256 as hash;
+use dsig_field::fp::{self, add_raw as add, mul_raw as mul, P};
+use dsig_field::keccak::keccak256 as hash;
 use std::{hint::black_box, time::Instant};
 const D: usize = 3;
 const G: usize = 128;

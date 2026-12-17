@@ -1,7 +1,7 @@
 # One receiver checkpoint for two proof formats
 
-The [cold decision driver](../../dreggference/scripts/receipt_terminal.py)
-accepts either SDG1 or SDG2 for the same approved four-account history.
+The cold decision driver
+accepted either SDG1 or SDG2 for the same approved four-account history.
 Its only effect is recording a verified frontier in a local SQLite file.
 This gives the terminal verifier a concrete consumer and a test of what
 should identify a duplicate across compatible proof systems.
@@ -52,23 +52,3 @@ reserve or withdrawal destination. The EVM [delivery](receipt-parts.md)
 contract checks chunks. A Portal decision still needs an approved effect
 relation, on-chain verification, and live checks on the same state as
 the effect. The driver always reports `evmAuthorized: false`.
-
-## Replay
-
-Use the same trusted four-seal binary for both proof formats. Existing
-`scripts/check-recursive-dag` output directories supply `receiver/fold`
-and, with `--negative`, `receiver/wrong-child` and `receiver/wrong-origin`.
-The receiver constructs its own approval. Set `NATIVE` to the binary and
-`PLAIN` and `PACKED` to the corresponding artifact directories.
-
-```sh
-work=$(mktemp -d)
-decide_history() {
-  uv run --offline --no-project dreggference/scripts/receipt_terminal.py \
-    --verifier "$NATIVE" --db "$work/checkpoints.sqlite" --profile "$1" --proof "$2"
-}
-decide_history SDG2 "$PACKED/receiver/fold"
-decide_history SDG1 "$PLAIN/receiver/fold"
-decide_history SDG2 "$PACKED/receiver/fold"
-if decide_history SDG2 "$PACKED/receiver/wrong-child"; then exit 1; fi
-```

@@ -40,9 +40,8 @@ vector. The [ggml client hook](../../dark-pouw/dark-nonlin-client.h#L1-L15)
 collects all three outputs in one process, so it cannot provide this
 separation on an untrusted worker.
 
-Run `python3 dreggference/scripts/nonlinear_retention.py` from the root.
-The [deterministic simulator](../../dreggference/scripts/nonlinear_retention.py)
-mirrors the value equations over the product of the two 61-bit primes.
+The deterministic simulator
+mirrored the value equations over the product of the two 61-bit primes.
 It reuses a frozen 32-row prefix at positions 33 and 34, adds a fresh
 suffix, and checks all 16 × 128 channels per position. All 4,096 outputs
 equal the direct integer sum. Maximum absolute error from rounding

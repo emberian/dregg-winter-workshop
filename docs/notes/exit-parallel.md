@@ -162,7 +162,7 @@ may name the fixed single-note request at slot 5.
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 LEAN_NUM_THREADS=1
 cargo build --locked --offline --profile test -j2 -p dsig-whir --example whir_capacity
-python3 -B dreggference/scripts/exit_signs.py --two-notes --extra 6 --control
+(cd dreggference/lean && lake exe emit-evm-probes "$(mktemp -d)")
 python3 -B dreggference/scripts/exit_smallwood.py
 ```
 

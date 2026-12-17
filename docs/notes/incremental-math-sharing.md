@@ -14,7 +14,7 @@ This replaces a potential product of table sizes with expected linear work and e
 
 ## Many results from one checked base
 
-The [probe](../../dreggference/scripts/math_sharing.rs) takes the [existing translator](../../panzk/crates/panzk-zkvm/examples/hol_library.rs) and rebuilds the dependencies of each requested conclusion. It checks the original typed conclusion and hypotheses in the translated arena. Each new axiom use comes from the original assumptions. No theorem cut grants additional authority. The seven articles yield 221 exports, 133 import reuses and 539 remaining imported sequents counted with repetition.
+The probe took the [existing translator](../../panzk/crates/panzk-zkvm/examples/hol_library.rs) and rebuilds the dependencies of each requested conclusion. It checks the original typed conclusion and hypotheses in the translated arena. Each new axiom use comes from the original assumptions. No theorem cut grants additional authority. The seven articles yield 221 exports, 133 import reuses and 539 remaining imported sequents counted with repetition.
 
 | Materialization for those exports | Steps | Arena nodes | Memos | Logical total | Host check |
 |---|---:|---:|---:|---:|---:|
@@ -37,10 +37,9 @@ Computing the free-variable projection touched 96,899 source-support entries and
 
 ## Reproduce and interpret
 
-Use the [seven pinned articles](math-hol.md) from OpenTheory revision `7a51b621eacd1bfa75600dac3827f1a1f6a89978`. The [launcher](../../dreggference/scripts/math_sharing.py) extracts the example's public parser and slice routine and builds a temporary executable with rustc. It expects well-formed local files. Its timings exclude translation, rebuilding, hashing external pins, serialization and network costs. The old and indexed checks use three and five repetitions respectively. The separate total sums three-run medians. The final run is quoted above. Observed medians for the full indexed check ranged from 11.22 to 17.15 ms across processes.
+Use the [seven pinned articles](math-hol.md) from OpenTheory revision `7a51b621eacd1bfa75600dac3827f1a1f6a89978`. Its timings exclude translation, rebuilding, hashing external pins, serialization and network costs. The old and indexed checks use three and five repetitions respectively. The separate total sums three-run medians. The final run is quoted above. Observed medians for the full indexed check ranged from 11.22 to 17.15 ms across processes.
 
 ```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/math_sharing.py
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --features lean-native --lib -- \
   zkhol:: zkhol_semvm_proves_rule upgrade_books --test-threads=1
 ```
