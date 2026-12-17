@@ -86,14 +86,3 @@ pub(crate) fn active_for(variant: Variant, count: usize) -> Option<Rc<dyn Keccak
     }
     ACTIVE.with(|slot| slot.borrow().clone())
 }
-
-/// The grid point of each pack of a group of sixteen (`d_v` = bit `v` of the pack).
-pub fn grid_point_of_pack(k: usize) -> usize {
-    (0..4).fold(0, |acc, v| acc + (k >> v & 1) * 3usize.pow(v as u32))
-}
-
-/// The packs in grid point `t`'s box, as a sixteen-bit mask.
-pub fn grid_box(t: usize) -> u16 {
-    let digits: [usize; 4] = core::array::from_fn(|v| t / 3usize.pow(v as u32) % 3);
-    (0..16).filter(|&k| digits.iter().enumerate().all(|(v, &d)| d == 2 || (k >> v & 1) == d)).fold(0, |m, k| m | 1 << k)
-}

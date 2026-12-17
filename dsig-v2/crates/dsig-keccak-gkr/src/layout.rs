@@ -136,7 +136,7 @@ impl Trace {
         let last = device.layer(rounds);
         assert_eq!(last.len(), inputs.len() / 64, "the device's output layer has one block per 64 permutations");
         let firsts: Vec<Block> = par::map_range(inputs.len() / 64, 4, |b| bitsliced::pack(&inputs[64 * b..64 * b + 64]));
-        let outputs: Vec<State> = last.iter().flat_map(|blk| bitsliced::unpack(blk, 64)).collect();
+        let outputs: Vec<State> = par::map_range(last.len(), 8, |b| bitsliced::unpack(&last[b], 64)).into_iter().flatten().collect();
         let blocks = firsts.into_iter().zip(last).map(|(a, z)| vec![a, z]).collect();
         (Trace { rounds, total_halves: inputs.len(), blocks, on_device: true }, outputs, Vec::new(), Some(device))
     }
