@@ -84,6 +84,9 @@ impl<B: PrimeField> Sidecar<B> {
                 let layout = MaskLayout::compute_from_log_ins::<S>(template.log_ins(), gkr_mask_base);
                 if gkr_mask_base + layout.total_base_slots <= 1usize << log_deg {
                     params.validate()?;
+                    if B::domain(params.log_domain()).tw0.len() < log_deg {
+                        return Err(SidecarError::Layout);
+                    }
                     return Ok(Self { circuit, n, params, template, one_wire, gkr_mask_base, digest });
                 }
             }

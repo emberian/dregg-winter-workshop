@@ -70,6 +70,13 @@ impl<B: PrimeField + Scalar<Base = B>> FoldDomain<B> {
         1usize << self.log_size
     }
 
+    /// Layers that carry twiddles: codewords of up to `2^fold_depth` coefficients encode and fold
+    /// (`log_size` for the circle; the tree's order for an elliptic-curve domain of more cosets).
+    #[inline]
+    pub fn fold_depth(&self) -> usize {
+        self.tw0.len()
+    }
+
     /// The twiddle at layer `s` for position `pos` of the layer-`s` domain.
     #[inline(always)]
     pub fn twiddle(&self, s: usize, pos: usize) -> B {
