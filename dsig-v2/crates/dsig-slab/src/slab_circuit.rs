@@ -952,6 +952,12 @@ impl LoadedSlabCircuit {
         self.arx.len()
     }
 
+    /// The instances of each arx call block, in block order: the circuit's compressions, before
+    /// any padding of a proof's coprocessor.
+    pub fn arx_instances(&self) -> Vec<usize> {
+        self.arx.iter().map(|b| b.instances.len()).collect()
+    }
+
     /// Every arx output word, block by block and instance by instance. No row defines these
     /// words: a witness solver takes them as inputs and [`Self::fill_arx`] computes them.
     pub fn arx_output_words(&self) -> Vec<usize> {
