@@ -34,6 +34,18 @@ namespace Dreggference.Evm.Sym
 open Jaune
 set_option autoImplicit false
 
+/-- What a caller's settlement reads of a frame that halts exceptionally (`settle`, `resume`): its
+state-gas meter, its trail, and whether RIPEMD-160's address is among its touched accounts. A
+halted frame's gas is forfeit and its world and other substate are discarded. -/
+structure HaltView where
+  stateGas : StateGasMeter
+  trail : Trail
+  ripemd : Bool
+
+/-- The halt view of a frame state. -/
+def HaltView.of (s : Frame.State) : HaltView :=
+  ⟨s.machine.stateGas, s.trail, s.substate.touchedAccounts.contains ripemd160Address⟩
+
 /-- A memory of `msize` bytes holding `bs` from `off` (cut at `msize`), zero elsewhere: the
 memory the lifter's `call` node gives the instruction. -/
 def callMem (msize off : Nat) (bs : Bytes) : Memory :=
@@ -75,13 +87,14 @@ structure CallRel (rest : List U256) (M0 B0 : Memory) (t b : Frame.State) : Prop
   mem : mb t.machine.memory = mb M0
   bmem : mb b.machine.memory = mb B0
 
-/-- How a message operation ends on the real and the bare state: both halt; or both go on with
+/-- How a message operation ends on the real and the bare state: both halt, with the same halt
+view (`HaltView`); or both go on with
 related states, the bare one with memory of `N` bytes and no return data; or both spawn the same
 message under the same pending target, returning into the window `[wo, wo + wl)`, with related
 checkpoints, the bare one with an empty stack and memory of `N` bytes. -/
 def OutRel (rest : List U256) (M0 B0 : Memory) (N wo wl : Nat) :
     MessageOp.Outcome → MessageOp.Outcome → Prop
-  | .done (.error _), .done (.error _) => True
+  | .done (.error (_, t)), .done (.error (_, b)) => HaltView.of t = HaltView.of b
   | .done (.ok t), .done (.ok b) =>
     CallRel rest M0 B0 t b ∧ b.machine.memory.size = N ∧ b.machine.returnData = []
   | .spawn c p, .spawn c' p' =>
@@ -90,12 +103,17 @@ def OutRel (rest : List U256) (M0 B0 : Memory) (N wo wl : Nat) :
       p'.target = .call wo wl
   | _, _ => False
 
-/-- Two computations that can halt: both halt, or both give related values. -/
+/-- Two computations that can halt: both halt with the same halt view, or both give related
+values. -/
 def RelE {α : Type} (P : α → α → Prop) :
     Except (ExceptionalHalt × Frame.State) α → Except (ExceptionalHalt × Frame.State) α → Prop
-  | .error _, .error _ => True
+  | .error (_, t), .error (_, b) => HaltView.of t = HaltView.of b
   | .ok a, .ok b => P a b
   | _, _ => False
+
+theorem CallRel.view {rest : List U256} {M0 B0 : Memory} {t b : Frame.State}
+    (h : CallRel rest M0 B0 t b) : HaltView.of t = HaltView.of b := by
+  simp only [HaltView.of, h.stateGas, h.trail, h.substate]
 
 variable {rest : List U256} {M0 B0 : Memory} {N wo wl : Nat}
 
@@ -105,7 +123,7 @@ theorem ofExcept_bind {α : Type} {P : α → α → Prop} {x y : Except (Except
     OutRel rest M0 B0 N wo wl (.ofExcept (x >>= f)) (.ofExcept (y >>= g)) := by
   cases x with
   | error e => cases y with
-    | error e' => trivial
+    | error e' => obtain ⟨_, _⟩ := e; obtain ⟨_, _⟩ := e'; exact h
     | ok b => cases h
   | ok a => cases y with
     | error e' => cases h
@@ -130,6 +148,7 @@ theorem chargeGas (h : CallRel rest M0 B0 t b) (c : Nat) :
     exact ⟨⟨h.world, h.substate, h.trail, h.stack, rfl, h.stateGas, h.returnData, h.size, h.mem, h.bmem⟩,
       by first | trivial | rfl, by first | trivial | rfl⟩
   · simp only [hc, ite_false, RelE]
+    exact h.view
 
 theorem addAccessedAddress (h : CallRel rest M0 B0 t b) (a : Address) :
     CallRel rest M0 B0 (t.addAccessedAddress a) (b.addAccessedAddress a) :=
@@ -207,9 +226,20 @@ theorem prepareCall_rel {t b : Frame.State} (h : CallRel rest M0 B0 t b) (ctx : 
       rw [h.mem, h.bmem]; exact hin k hk)]
 
 
-theorem CallRel.assert (p : Prop) [Decidable p] (x y : ExceptionalHalt × Frame.State) :
+theorem CallRel.assert (p : Prop) [Decidable p] (x y : ExceptionalHalt × Frame.State)
+    (hv : HaltView.of x.2 = HaltView.of y.2) :
     RelE (fun _ _ => True) (Except.assert p x) (Except.assert p y) := by
-  unfold Except.assert; split <;> trivial
+  obtain ⟨_, _⟩ := x; obtain ⟨_, _⟩ := y
+  unfold Except.assert; split
+  · trivial
+  · exact hv
+
+/-- The halt view of the state an instruction's check halts with, from whichever relation in
+context relates it. -/
+local macro "relview" : tactic => `(tactic| first
+  | exact CallRel.view ‹_›
+  | (rename_i hh; exact CallRel.view hh)
+  | assumption)
 
 theorem ite_rel {c c' : Prop} [Decidable c] [Decidable c']
     {x y x' y' : Except (ExceptionalHalt × Frame.State) MessageOp.Outcome} (e : c ↔ c')
@@ -329,7 +359,7 @@ theorem call_rel (ctx : CallContext) (hn : ctx.block.rules.stateGas = none) {t b
     simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.account, Frame.State.state,
       Machine.memoryExpansionCost, h2.gas, h1.size, h2.world]
     refine ofExcept_bind (h2.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
-    refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+    refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
     refine ite_rel (by simp only [
       
       hv.world]) (fun _ => ?_) (fun _ => ?_)
@@ -354,7 +384,7 @@ theorem call_rel (ctx : CallContext) (hn : ctx.block.rules.stateGas = none) {t b
     simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.account, Frame.State.state,
       Machine.memoryExpansionCost, Frame.State.accessedAddresses, h2.gas, h1.size, h2.world, h1.substate]
     refine ofExcept_bind (h2.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
-    refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+    refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
     refine ite_rel (by simp only [
       
       hv.world]) (fun _ => ?_) (fun _ => ?_)
@@ -484,6 +514,7 @@ theorem chargeStateGas (h : CallRel rest M0 B0 t b) (c : Nat) :
       exact ⟨⟨h.world, h.substate, h.trail, h.stack, rfl, rfl, h.returnData, h.size, h.mem, h.bmem⟩,
         by first | trivial | rfl, by first | trivial | rfl⟩
     · simp only [h1, h2, ite_false, RelE]
+      exact h.view
 
 theorem restoreChildGas (h : CallRel rest M0 B0 t b) (g r : Nat) :
     CallRel rest M0 B0 (t.restoreChildGas g r) (b.restoreChildGas g r) :=
@@ -572,8 +603,8 @@ theorem staticcallA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.bl
   rw [e5]
   simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.accessedAddresses,
     Machine.memoryExpansionCost, h1.gas, h1.size, h1.substate, hB.gas, h5.gas]
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   refine ofExcept_bind (h5.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
   refine prepareCallAmsterdam_rel (hv.drain.2.extend _) _ _ _ _ _ _ _ _ _ _ _ _ _ _ hin hroom ?_ ?_ rfl
     (by simp [Machine.drainStateGasReservoir, hv.stateGas]) rfl rfl
@@ -604,8 +635,8 @@ theorem delegatecallA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.
   rw [e5]
   simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.accessedAddresses,
     Machine.memoryExpansionCost, h1.gas, h1.size, h1.substate, hB.gas, h5.gas]
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   refine ofExcept_bind (h5.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
   refine prepareCallAmsterdam_rel (hv.drain.2.extend _) _ _ _ _ _ _ _ _ _ _ _ _ _ _ hin hroom ?_ ?_ rfl
     (by simp [Machine.drainStateGasReservoir, hv.stateGas]) rfl rfl
@@ -636,9 +667,9 @@ theorem callA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.block.ru
   rw [e5]
   simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.accessedAddresses,
     Machine.memoryExpansionCost, h1.gas, h1.size, h1.substate, hB.gas]
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   refine ofExcept_bind (h5.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
   refine ite_rel (by simp only [Frame.State.account, Frame.State.state, hv.world]) (fun _ => ?_) (fun _ => ?_)
   · refine ofExcept_bind (hv.chargeStateGas _) fun tw bw ⟨hw, hbw, hbwm⟩ => ?_
@@ -689,8 +720,8 @@ theorem callcodeA_rel (ctx : CallContext) (state : StateGasRules) (hn : ctx.bloc
   simp only [Frame.State.gasLeft, Frame.State.memoryExpansionCost, Frame.State.accessedAddresses,
     Frame.State.account, Frame.State.state,
     Machine.memoryExpansionCost, h1.gas, h1.size, h1.substate, h1.world, hB.gas, h5.gas]
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
-  refine ofExcept_bind (CallRel.assert _ _ _) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
+  refine ofExcept_bind (CallRel.assert _ _ _ (by relview)) fun _ _ _ => ?_
   refine ofExcept_bind (h5.chargeGas _) fun tv bv ⟨hv, hbv, hbvm⟩ => ?_
   refine prepareCallAmsterdam_rel (hv.drain.2.extend _) _ _ _ _ _ _ _ _ _ _ _ _ _ _ hin hroom ?_ ?_ rfl
     (by simp [Machine.drainStateGasReservoir, hv.stateGas]) rfl rfl
