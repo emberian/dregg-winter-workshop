@@ -23,9 +23,10 @@ degree below 128, `L_j` the Lagrange basis of the skip domain `S = skipPoint 0 .
 Rust `bit_weights`); `Λ = skipPoint 128 .. 255` holds the 128 further points (`dotW 256`, the Rust
 `point_weights`). The zerocheck point is `τ = pinPoint[..d] ++ drawn`, `d = min 8 V` (`tauOf`,
 the Rust `SkipDomain::tau`); `α` is drawn after it (`ArxCo::bind`). With the region scalars
-`w_m = α^m Π_{q ≥ v_m} (1 + τ_q)` (`scal`, the Rust `region_scalars`),
-`P_ab(Z) = Σ_m w_m Σ_{x < 2^(v_m)} eq(τ[..v_m], x) A_m[x](Z) B_m[x](Z)` and
-`P_c(Z) = Σ_m w_m Σ_x eq(τ[..v_m], x) C_m[x](Z)` (`PabR`, `PcR`).
+`w_m = α^m Π_{q ≥ v_m} (1 + τ_q)` (`scal`, the Rust `region_scalars`), the zerocheck is Flock's
+plain zerocheck of `A B + C` (`A B - C` in characteristic two) with the skip, over the one
+polynomial `Q(Z) = Σ_m w_m Σ_{x < 2^(v_m)} eq(τ[..v_m], x) (A_m[x](Z) B_m[x](Z) + C_m[x](Z))`
+(`QR`, degree at most 254; `QR_eq` splits it as `P_ab + P_c`, `PabR`, `PcR`).
 
 ## Padding
 
@@ -46,27 +47,31 @@ of `v ≤ d` row variables reads only pinned coordinates and its scalar's pinned
    `relOk_of_pad`).
 2. `alphaRed` (one challenge `α`, `M - 1` flips): for each `j`, the `M` values `F_(m,j)~(ρ)`
    become `Σ_m α^m F_(m,j)~(ρ)`, a polynomial in `α` of degree below `M` (`vpowRed`). That sum is
-   `P_ab(s_j) + P_c(s_j)` (`alpha_sum`), so the step ends in `skipIn`: `P_ab = P_c` on `S`.
-3. `skipRed` (one challenge `λ`, `255` flips): the prover's 256 values, `P_c` on `S` then `P_ab`
-   on `Λ`; the receiver reads `pc = Σ_j L_j(λ) cS_j` and `pab` from the Lagrange weights of
-   the 256 points. Its two polynomials agree on `S` by construction, so when the true ones do
-   not, one of the differences is a nonzero polynomial with at most 256 coefficients
-   (`skip_flip`).
+   `Q(s_j)` (`alpha_sum`), so the step ends in `skipIn`: `Q` vanishes on `S`.
+3. `skipRed` (one challenge `λ`, `255` flips): the prover sends `Q` on `Λ` only, 128 values;
+   the receiver's `Q(λ) = Σ_{i<128} sent_i point_weights(λ)_(128 + i)` (`qAt`) is the value of
+   the interpolant of degree at most 255 through zero on `S` and the sent values on `Λ`
+   (`qAt_eq`). When the true `Q` is not zero on `S`, the difference is a nonzero polynomial
+   with at most 256 coefficients (`skip_flip`).
 4. `rowsRed`: the degree-3 sum-check `scRed` over the `V` row variables of
-   `Σ_m α^m eq(τ, x) χ_(v_m)(x) A_m~(λ, x[..v_m]) B_m~(λ, x[..v_m])` from `pab`
+   `Σ_m α^m eq(τ, x) χ_(v_m)(x) (A_m~ B_m~ + C_m~)(λ, x[..v_m])` from `Q(λ)`
    (`cubeSum_rowTerms`), `χ_v(x) = Π_{q ≥ v} (1 + x_q)` (`chi`).
-5. `finRed`: the sent `(fa_m, fb_m)` and the check `reduced + Σ_m fa_m fb_m w'_m = 0` with
-   `w'_m = eq(τ, r) α^m Π_{q ≥ v_m} (1 + r_q)` (`finW`, `finalClaim`: the Rust `final_weights`
-   and `final_claim`).
+5. `finRed`: the sent `(fa_m, fb_m, fc_m)` and the check
+   `reduced + Σ_m (fa_m fb_m + fc_m) w'_m = 0` with `w'_m = eq(τ, r) α^m Π_{q ≥ v_m} (1 + r_q)`
+   (`finW`, `finalClaim`: the Rust `final_weights` and `final_claim`). The weight carries `α^m`,
+   not the region scalar `w_m`: the factor `Π_{q ≥ v_m} (1 + τ_q)` of `w_m` is already in
+   `eq(τ, r)` through `χ`.
 
 `skipZerocheck` composes them; `skipZerocheck_sound` is its `Red.Sound` from `regOk` to `finOut`
-(`fa_m`, `fb_m` are the extensions of region `m`'s rows at `(λ, r[..v_m])` and `pc = P_c(λ)`),
+(`fa_m`, `fb_m`, `fc_m` are the extensions of region `m`'s rows at `(λ, r[..v_m])`),
 and `skipZerocheck_count` the count, with `degSum = (V - d) + (M - 1) + 255 + 3 V`;
 `skipZerocheck_count_one` is one region.
 
 `dsig_slab::arx::ArxCo::verify_in` runs these computations through `skip::verify`,
 `skip::final_weights` and `skip::final_claim`. Not here: the caller's reductions of `fa_m`, `fb_m`
-and `pc` to the committed table; Fiat–Shamir; the hiding mode.
+and `fc_m` to the committed table; Fiat–Shamir; the hiding mode. `hvs` (every `v_m ≤ V`) is
+discharged by the regions being largest first with `V = v_0` (`skip::prove` asserts it), `hS`
+by the challenge set `E`.
 
 The receiver's Lagrange weights are the formula `Π_{k ≠ j} (z - s_k) / Π_{k ≠ j} (s_j - s_k)`
 (`lagW`); `lagW_eq_rust` proves it equal to `c Π_{k ≠ j} (z + s_k)` with
@@ -611,6 +616,24 @@ theorem PcRPoly_eval (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) (
   rw [PcRPoly, sumPoly_eval]
   exact sumTo_congr _ fun _ _ => by rw [UniPoly.eval_scale, PcPoly_eval]
 
+/-- `Q(z) = Σ_m w_m Σ_{x < 2^(v_m)} eq(τ[..v_m], x) (A_m[x](z) B_m[x](z) + C_m[x](z))`: the one
+polynomial of the zerocheck of `A B + C` (Flock's plain zerocheck with the skip; `A B - C` in
+characteristic two). It has degree at most 254 and vanishes on `S` for every `τ` and `α`
+exactly when every region satisfies the relation (the pinned step and `alpha_sum`). -/
+def QR (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) (z : E) : E :=
+  sumTo (fun m => mul (scal vs τ α m)
+    (sumTo (fun x => mul (eqTab (τ.take (rv vs m)) x)
+      (add (mul (rowAt ((t m).A x) z) (rowAt ((t m).B x) z)) (rowAt ((t m).C x) z)))
+      (2 ^ rv vs m))) vs.length
+
+theorem QR_eq (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) (z : E) :
+    QR vs τ α t z = add (PabR vs τ α t z) (PcR vs τ α t z) := by
+  unfold QR PabR PcR Pab Pc
+  rw [← sumTo_add]
+  refine sumTo_congr _ fun m _ => ?_
+  rw [← left_distrib, ← sumTo_add]
+  exact congrArg _ (sumTo_congr _ fun x _ => left_distrib _ _ _)
+
 /-- **A region of fewer than `d = min 8 V` row variables.** Its rows meet only pinned
 coordinates (`τ[..v] = pinPoint[..v]`), and its scalar's product over `q ≥ v` is the pinned
 constant `Π_{v ≤ q < d} (1 + pinPoint_q)`, which is nonzero, times the drawn part. -/
@@ -738,7 +761,8 @@ theorem pinRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → r
 theorem alpha_sum (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
     (o : (Nat → Rows) × List E) (hρ : o.2.length = V - min 8 V) (α : E) {j : Nat} (hj : j < 128) :
     sumTo (fun m => mul (npow α m) (alphaCs V vs o j m)) vs.length =
-      add (PabR vs (tauOf V o.2) α o.1 (skipPoint j)) (PcR vs (tauOf V o.2) α o.1 (skipPoint j)) := by
+      QR vs (tauOf V o.2) α o.1 (skipPoint j) := by
+  rw [QR_eq]
   unfold PabR PcR
   rw [← sumTo_add]
   refine sumTo_congr _ fun m hm => ?_
@@ -746,13 +770,11 @@ theorem alpha_sum (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv v
   rw [mle_pinTabs V _ o.2 hρ hj, Pab_pad (hvs m hm) _ (tau_length hρ),
     Pc_pad (hvs m hm) _ (tau_length hρ), ← left_distrib, ← left_distrib, mul_assoc]
 
-/-- The claim after the region challenge: `P_ab = P_c` on `S` with the region scalars at
+/-- The claim after the region challenge: `Q` vanishes on `S`, with the region scalars at
 `τ = pin ++ ρ` and `α`. -/
 def skipIn (V : Nat) (vs : List Nat) (a : ((Nat → Rows) × List E) × E) : Bool :=
   decide (a.1.2.length = V - min 8 V) &&
-    (List.range 128).all fun j =>
-      decide (PabR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) =
-        PcR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j))
+    (List.range 128).all fun j => decide (QR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) = zero)
 
 theorem alphaRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V) :
     (alphaRed V vs).Sound (alphaIn V vs) (skipIn V vs) :=
@@ -763,27 +785,28 @@ theorem alphaRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length →
       simp only [vpowOut, lenOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
         List.mem_range]
       refine ⟨h.1, fun j hj => ?_⟩
-      rw [alpha_sum V vs hvs a.1 h.1 a.2 hj, h.2 j hj, add_self])
+      rw [alpha_sum V vs hvs a.1 h.1 a.2 hj, h.2 j hj])
 
 /-! ## 7. The skip round -/
 
-/-- What the row rounds carry: the regions' rows, the drawn coordinates, `α`, `λ`, and `pc`. -/
+/-- What the row rounds carry: the regions' rows, the drawn coordinates, `α` and `λ`. -/
 structure Ctx where
   t : Nat → Rows
   rho : List E
   alpha : E
   lam : E
-  pc : E
 
 /-- Region `m`'s polynomial at `λ` as a table over its rows: `A_m~(λ, x)`. -/
 def aLam (c : Ctx) (m : Nat) (x : Nat) : E := rowAt ((c.t m).A x) c.lam
 
 def bLam (c : Ctx) (m : Nat) (x : Nat) : E := rowAt ((c.t m).B x) c.lam
 
+def cLam (c : Ctx) (m : Nat) (x : Nat) : E := rowAt ((c.t m).C x) c.lam
+
 /-- `χ_v(x) = Π_{q ≥ v} (1 + x_q)` on the cube: one on the first `2^v` rows, zero above. -/
 def chi (v x : Nat) : E := if x < 2 ^ v then one else zero
 
-/-- Region `m`'s term of the row rounds: `α^m eq(τ, x) χ_(v_m)(x) A_m~(λ, x[..v_m])
+/-- Region `m`'s product term of the row rounds: `α^m eq(τ, x) χ_(v_m)(x) A_m~(λ, x[..v_m])
 B_m~(λ, x[..v_m])`, the last two factors free of the variables `q ≥ v_m` and `χ` free of the
 others, so every variable has degree at most 3. -/
 def regionTerm (V : Nat) (vs : List Nat) (c : Ctx) (m : Nat) : Term E :=
@@ -792,13 +815,19 @@ def regionTerm (V : Nat) (vs : List Nat) (c : Ctx) (m : Nat) : Term E :=
       ⟨fun x => aLam c m (x % 2 ^ rv vs m), fun i => decide (i < rv vs m)⟩,
       ⟨fun x => bLam c m (x % 2 ^ rv vs m), fun i => decide (i < rv vs m)⟩])
 
-/-- The row rounds' summand over the `V` row variables, one term per region. -/
-def rowTerms (V : Nat) (vs : List Nat) (c : Ctx) : List (Term E) :=
-  (List.range vs.length).map (regionTerm V vs c)
+/-- Region `m`'s linear term: `α^m eq(τ, x) χ_(v_m)(x) C_m~(λ, x[..v_m])`. -/
+def regionTermC (V : Nat) (vs : List Nat) (c : Ctx) (m : Nat) : Term E :=
+  (npow c.alpha m,
+    [Factor.full (eqTab (tauOf V c.rho)), ⟨chi (rv vs m), fun i => decide (rv vs m ≤ i)⟩,
+      ⟨fun x => cLam c m (x % 2 ^ rv vs m), fun i => decide (i < rv vs m)⟩])
 
-/-- The claim carried through the row rounds: `ρ` has `V - d` entries and `pc = P_c(λ)`. -/
-def rowOk (V : Nat) (vs : List Nat) (c : Ctx) : Bool :=
-  decide (c.rho.length = V - min 8 V) && decide (c.pc = PcR vs (tauOf V c.rho) c.alpha c.t c.lam)
+/-- The row rounds' summand over the `V` row variables:
+`Σ_m α^m eq(τ, x) χ_(v_m)(x) (A_m~ B_m~ + C_m~)(λ, x[..v_m])`. -/
+def rowTerms (V : Nat) (vs : List Nat) (c : Ctx) : List (Term E) :=
+  (List.range vs.length).map (regionTerm V vs c) ++ (List.range vs.length).map (regionTermC V vs c)
+
+/-- The side claim carried through the row rounds: `ρ` has `V - d` entries. -/
+def rowOk (V : Nat) (c : Ctx) : Bool := decide (c.rho.length = V - min 8 V)
 
 theorem evalTerms_range (f : Nat → Term E) (x : Nat) : ∀ M,
     evalTerms ((List.range M).map f) x = sumTo (fun m => mul (f m).1 (prodAt (f m).2 x)) M
@@ -816,38 +845,77 @@ theorem evalMle_range (f : Nat → Term E) (rs : List E) : ∀ M,
     show _ = add (sumTo _ M) _
     simp only [List.map_cons, List.map_nil, evalMle, add_zero]
 
-/-- The row rounds sum to `P_ab(λ)` with the region scalars. -/
+/-- The row rounds sum to `Q(λ)`. -/
 theorem cubeSum_rowTerms (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
     (c : Ctx) (hρ : c.rho.length = V - min 8 V) :
-    cubeSum (rowTerms V vs c) V = PabR vs (tauOf V c.rho) c.alpha c.t c.lam := by
-  unfold cubeSum rowTerms PabR
-  rw [sumTo_congr _ (fun x _ => evalTerms_range (regionTerm V vs c) x vs.length), sumTo_comm]
-  refine sumTo_congr _ fun m hm => ?_
-  have hv := hvs m hm
-  simp only [regionTerm, prodAt, Factor.full, mul_one]
-  rw [sumTo_mul_left,
-    sum_eqTab_low hv _ (tau_length hρ)
-      (fun x => mul (chi (rv vs m) x) (mul (aLam c m (x % 2 ^ rv vs m)) (bLam c m (x % 2 ^ rv vs m))))
-      (fun x hx => by rw [chi, ite_eq_right (by omega), zero_mul]),
-    scal, mul_assoc]
-  refine congrArg _ (congrArg _ (sumTo_congr _ fun x hx => ?_))
-  rw [chi, ite_eq_left hx, one_mul, Nat.mod_eq_of_lt hx]
-  rfl
+    cubeSum (rowTerms V vs c) V = QR vs (tauOf V c.rho) c.alpha c.t c.lam := by
+  have e : ∀ x, evalTerms (rowTerms V vs c) x =
+      add (sumTo (fun m => mul (regionTerm V vs c m).1 (prodAt (regionTerm V vs c m).2 x))
+          vs.length)
+        (sumTo (fun m => mul (regionTermC V vs c m).1 (prodAt (regionTermC V vs c m).2 x))
+          vs.length) := fun x => by
+    rw [rowTerms, evalTerms_append, evalTerms_range, evalTerms_range]
+  unfold cubeSum
+  rw [sumTo_congr _ fun x _ => e x, sumTo_add, QR_eq]
+  unfold PabR PcR
+  congr 1
+  · rw [sumTo_comm]
+    refine sumTo_congr _ fun m hm => ?_
+    have hv := hvs m hm
+    simp only [regionTerm, prodAt, Factor.full, mul_one]
+    rw [sumTo_mul_left,
+      sum_eqTab_low hv _ (tau_length hρ)
+        (fun x => mul (chi (rv vs m) x)
+          (mul (aLam c m (x % 2 ^ rv vs m)) (bLam c m (x % 2 ^ rv vs m))))
+        (fun x hx => by rw [chi, ite_eq_right (by omega), zero_mul]),
+      scal, mul_assoc]
+    refine congrArg _ (congrArg _ (sumTo_congr _ fun x hx => ?_))
+    rw [chi, ite_eq_left hx, one_mul, Nat.mod_eq_of_lt hx]
+    rfl
+  · rw [sumTo_comm]
+    refine sumTo_congr _ fun m hm => ?_
+    have hv := hvs m hm
+    simp only [regionTermC, prodAt, Factor.full, mul_one]
+    rw [sumTo_mul_left,
+      sum_eqTab_low hv _ (tau_length hρ)
+        (fun x => mul (chi (rv vs m) x) (cLam c m (x % 2 ^ rv vs m)))
+        (fun x hx => by rw [chi, ite_eq_right (by omega), zero_mul]),
+      scal, mul_assoc]
+    refine congrArg _ (congrArg _ (sumTo_congr _ fun x hx => ?_))
+    rw [chi, ite_eq_left hx, one_mul, Nat.mod_eq_of_lt hx]
+    rfl
 
-/-- `verify`: the 256 sent values, `P_c` on `S` then `P_ab` on `Λ`; at the challenge `λ`,
-`c_at_lambda = Σ_{j<128} sent_j bit_weights(λ)_j` and
-`ab_at_lambda = Σ_{k<256} sent_k point_weights(λ)_k`. A message of another length is refused. -/
+/-- The receiver's `Q(λ)` from the 128 sent values `Q` on `Λ`:
+`Σ_{i<128} sent_i point_weights(λ)_(128 + i)`. -/
+def qAt (msg : List E) (lam : E) : E :=
+  sumTo (fun i => mul (msg.getD i zero) (lagW 256 (128 + i) lam)) 128
+
+/-- The receiver's values on the 256 points: zero on `S`, the message on `Λ`. -/
+def qVals (msg : List E) (j : Nat) : E := if j < 128 then zero else msg.getD (j - 128) zero
+
+/-- `qAt` is the value at `λ` of the polynomial of degree below 256 through `qVals`. -/
+theorem qAt_eq (msg : List E) (lam : E) : qAt msg lam = dotW 256 (qVals msg) lam := by
+  unfold dotW qAt
+  rw [show (256 : Nat) = 128 + 128 from rfl, Twist.sumTo_add_len,
+    sumTo_eq_zero (f := fun j => mul (qVals msg j) (lagW (128 + 128) j lam)) 128
+      (fun j hj => by
+        show mul (qVals msg j) _ = zero
+        rw [qVals, ite_eq_left hj, zero_mul]),
+    zero_add]
+  exact sumTo_congr _ fun i _ => by
+    show _ = mul (qVals msg (128 + i)) _
+    rw [qVals, ite_eq_right (by omega), show 128 + i - 128 = i by omega]
+
+/-- `verify`: the 128 sent values, `Q` on `Λ`; at the challenge `λ`, the receiver's claim for
+the row rounds is `qAt`. A message of another length is refused. -/
 def skipRun (a : ((Nat → Rows) × List E) × E) (msg : List E) (lam : E) : Option (Ctx × E) :=
-  if msg.length = 256 then
-    some (⟨a.1.1, a.1.2, a.2, lam, dotW 128 (fun j => msg.getD j zero) lam⟩,
-      dotW 256 (fun j => msg.getD j zero) lam)
-  else none
+  if msg.length = 128 then some (⟨a.1.1, a.1.2, a.2, lam⟩, qAt msg lam) else none
 
-/-- After `λ`: the receiver's two values are the true ones. -/
+/-- After `λ`: the receiver's value is the true `Q(λ)`. -/
 def skipLive (V : Nat) (vs : List Nat) (a : ((Nat → Rows) × List E) × E) (msg : List E)
     (lam : E) : Bool :=
   match skipRun a msg lam with
-  | some b => scIn V (rowTerms V vs) (rowOk V vs) b
+  | some b => scIn V (rowTerms V vs) (rowOk V) b
   | none => false
 
 /-- The skip round: message of step `1`, one challenge, `255` flips. -/
@@ -865,28 +933,22 @@ theorem sub_length_le (p q : UniPoly E) {n : Nat} (hp : p.coeffs.length ≤ n)
     (hq : q.coeffs.length ≤ n) : (p.sub q).coeffs.length ≤ n :=
   Nat.le_trans (UniPoly.subCoeffs_length_le p.coeffs q.coeffs) (Nat.max_le.mpr ⟨hp, hq⟩)
 
-/-- Two differences with at most 256 coefficients, not both vanishing identically: the values
-where both vanish are at most 255 of any duplicate-free list. -/
-theorem two_poly_count (S : List E) (hS : S.Nodup) (live : E → Bool) (Dab Dc : UniPoly E)
-    (hab : Dab.coeffs.length ≤ 255 + 1) (hc : Dc.coeffs.length ≤ 255 + 1)
-    (hlive : ∀ lam, live lam = true → Dab.eval lam = zero ∧ Dc.eval lam = zero)
-    (hnz : (∀ z, Dab.eval z = zero) → (∀ z, Dc.eval z = zero) → False) :
-    (S.filter live).length ≤ 255 := by
-  have roots : ∀ D : UniPoly E, D.coeffs.length ≤ 255 + 1 → (∃ c ∈ D.coeffs, c ≠ zero) →
-      (∀ lam, live lam = true → D.eval lam = zero) → (S.filter live).length ≤ 255 :=
-    fun D hD hne hroot =>
-      Nat.le_trans (length_filter_mono S _ _ fun r _ hr => decide_eq_true (hroot r hr))
-        (schwartzZippel_roots_le_deg 255 D S hS hD hne)
-  have allz : ∀ D : UniPoly E, ¬ (∃ c ∈ D.coeffs, c ≠ zero) → ∀ z, D.eval z = zero :=
-    fun D h z => UniPoly.evalCoeffs_eq_zero_of_all_zero z D.coeffs fun c hc =>
-      Classical.byContradiction fun hne => h ⟨c, hc, hne⟩
-  by_cases h1 : ∃ c ∈ Dab.coeffs, c ≠ zero
-  · exact roots Dab hab h1 fun lam h => (hlive lam h).1
-  by_cases h2 : ∃ c ∈ Dc.coeffs, c ≠ zero
-  · exact roots Dc hc h2 fun lam h => (hlive lam h).2
-  exact (hnz (allz Dab h1) (allz Dc h2)).elim
+/-- `Q` as a polynomial: `P_ab - P_c`, which is `P_ab + P_c` in characteristic two. -/
+def QRPoly (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) : UniPoly E :=
+  (PabRPoly vs τ α t).sub (PcRPoly vs τ α t)
 
-/-- From a false `skipIn`, at most 255 values of `λ` leave both of the receiver's values true. -/
+/-- `Q` has degree at most 254. -/
+theorem QRPoly_length (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) :
+    (QRPoly vs τ α t).coeffs.length ≤ 255 :=
+  sub_length_le _ _ (PabRPoly_length _ _ _ _) (Nat.le_trans (PcRPoly_length _ _ _ _) (by decide))
+
+theorem QRPoly_eval (vs : List Nat) (τ : List E) (α : E) (t : Nat → Rows) (z : E) :
+    (QRPoly vs τ α t).eval z = QR vs τ α t z := by
+  rw [QRPoly, UniPoly.eval_sub, PabRPoly_eval, PcRPoly_eval, sub_eq_add, QR_eq]
+
+/-- From a false `skipIn`, at most 255 values of `λ` make the receiver's `Q(λ)` the true one:
+the receiver's polynomial is zero on `S` and has degree at most 255, the true `Q` is not zero
+on `S`, so their difference is a nonzero polynomial with at most 256 coefficients. -/
 theorem skip_flip (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
     (S : List E) (hS : S.Nodup) (a : ((Nat → Rows) × List E) × E) (msg : List E)
     (hdead : skipIn V vs a = false) :
@@ -895,15 +957,14 @@ theorem skip_flip (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv v
       (S.filter fun lam => skipLive V vs a msg lam).length ≤ 255 := fun h =>
     Nat.le_trans (length_filter_mono S _ (fun _ => false) fun r _ hr => by rw [h r] at hr; exact hr)
       (filter_false_length S 255)
-  by_cases hm : msg.length = 256
+  by_cases hm : msg.length = 128
   case neg => exact none_case fun lam => by simp only [skipLive, skipRun, hm, ite_false]
   by_cases hlen : a.1.2.length = V - min 8 V
   case neg =>
     exact none_case fun lam => by
       simp only [skipLive, skipRun, hm, ite_true, scIn, rowOk, hlen, decide_false,
         Bool.false_and]
-  obtain ⟨j, hj, hne⟩ : ∃ j, j < 128 ∧ PabR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) ≠
-      PcR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) :=
+  obtain ⟨j, hj, hne⟩ : ∃ j, j < 128 ∧ QR vs (tauOf V a.1.2) a.2 a.1.1 (skipPoint j) ≠ zero :=
     Classical.byContradiction fun hno => by
       have : skipIn V vs a = true := by
         simp only [skipIn, hlen, decide_true, Bool.true_and, List.all_eq_true, List.mem_range,
@@ -911,46 +972,36 @@ theorem skip_flip (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv v
         exact fun j hj => Classical.byContradiction fun h => hno ⟨j, hj, h⟩
       rw [this] at hdead
       cases hdead
-  have hDab : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 256).sub
-      (PabRPoly vs (tauOf V a.1.2) a.2 a.1.1)).eval z =
-      sub (dotW 256 (fun j => msg.getD j zero) z) (PabR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
-    fun z => by rw [UniPoly.eval_sub, lagrangePoly_eval, PabRPoly_eval, dotW_eq_interpAt]
-  have hDc : ∀ z, ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
-      (PcRPoly vs (tauOf V a.1.2) a.2 a.1.1)).eval z =
-      sub (dotW 128 (fun j => msg.getD j zero) z) (PcR vs (tauOf V a.1.2) a.2 a.1.1 z) :=
-    fun z => by rw [UniPoly.eval_sub, lagrangePoly_eval, PcRPoly_eval, dotW_eq_interpAt]
-  refine two_poly_count S hS (fun lam => skipLive V vs a msg lam)
-    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 256).sub
-      (PabRPoly vs (tauOf V a.1.2) a.2 a.1.1))
-    ((lagrangePoly skipPoint (fun j => msg.getD j zero) 128).sub
-      (PcRPoly vs (tauOf V a.1.2) a.2 a.1.1))
-    (sub_length_le _ _ (lagrangePoly_length skipPoint _ 256 (by decide))
-      (Nat.le_succ_of_le (PabRPoly_length _ _ _ _)))
-    (sub_length_le _ _ (Nat.le_trans (lagrangePoly_length skipPoint _ 128 (by decide)) (by decide))
-      (Nat.le_trans (PcRPoly_length _ _ _ _) (by decide)))
-    (fun lam hl => ?_) (fun e1 e2 => ?_)
-  · have e : skipLive V vs a msg lam = scIn V (rowTerms V vs) (rowOk V vs)
-        (⟨a.1.1, a.1.2, a.2, lam, dotW 128 (fun j => msg.getD j zero) lam⟩,
-          dotW 256 (fun j => msg.getD j zero) lam) := by
-      unfold skipLive skipRun
-      rw [ite_eq_left hm]
-    rw [e] at hl
-    unfold scIn rowOk at hl
-    simp only [Bool.and_eq_true] at hl
-    obtain ⟨⟨_, h1⟩, h2⟩ := hl
-    have h1' := of_decide_eq_true h1
-    have h2' := of_decide_eq_true h2
-    rw [cubeSum_rowTerms V vs hvs _ hlen] at h2'
-    exact ⟨by rw [hDab, h2', sub_self], by rw [hDc, h1', sub_self]⟩
-  · have f1 := e1 (skipPoint j)
-    have f2 := e2 (skipPoint j)
-    rw [hDab, dotW_node (Nat.le_refl _) _ (by omega)] at f1
-    rw [hDc, dotW_node (by decide) _ hj] at f2
-    exact hne ((LawfulCommRing.eq_of_sub_eq_zero f1).symm.trans
-      (LawfulCommRing.eq_of_sub_eq_zero f2))
+  obtain ⟨D, hDd⟩ : ∃ D, D = (lagrangePoly skipPoint (qVals msg) 256).sub
+      (QRPoly vs (tauOf V a.1.2) a.2 a.1.1) := ⟨_, rfl⟩
+  have hD : ∀ z, D.eval z = sub (qAt msg z) (QR vs (tauOf V a.1.2) a.2 a.1.1 z) := fun z => by
+    rw [hDd, UniPoly.eval_sub, lagrangePoly_eval, QRPoly_eval, qAt_eq, dotW_eq_interpAt]
+  have hnz : ∃ c ∈ D.coeffs, c ≠ zero := Classical.byContradiction fun hno => by
+    have h1 : D.eval (skipPoint j) = zero :=
+      UniPoly.evalCoeffs_eq_zero_of_all_zero (skipPoint j) D.coeffs fun c hc =>
+        Classical.byContradiction fun h => hno ⟨c, hc, h⟩
+    rw [hD, qAt_eq, dotW_node (Nat.le_refl _) _ (by omega), qVals, ite_eq_left hj, sub_eq_add,
+      zero_add] at h1
+    exact hne h1
+  have hlenD : D.coeffs.length ≤ 255 + 1 := by
+    rw [hDd]
+    exact sub_length_le _ _ (lagrangePoly_length skipPoint _ 256 (by decide))
+      (Nat.le_succ_of_le (QRPoly_length _ _ _ _))
+  refine Nat.le_trans (length_filter_mono S _ _ fun lam _ hl => ?_)
+    (schwartzZippel_roots_le_deg 255 D S hS hlenD hnz)
+  have e : skipLive V vs a msg lam =
+      scIn V (rowTerms V vs) (rowOk V) (⟨a.1.1, a.1.2, a.2, lam⟩, qAt msg lam) := by
+    unfold skipLive skipRun
+    rw [ite_eq_left hm]
+  rw [e] at hl
+  unfold scIn at hl
+  simp only [Bool.and_eq_true] at hl
+  have h2' := of_decide_eq_true hl.2
+  rw [cubeSum_rowTerms V vs hvs _ hlen] at h2'
+  exact decide_eq_true (by rw [hD, h2', sub_self])
 
 theorem skipRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V) :
-    (skipRed V vs).Sound (skipIn V vs) (scIn V (rowTerms V vs) (rowOk V vs)) where
+    (skipRed V vs).Sound (skipIn V vs) (scIn V (rowTerms V vs) (rowOk V)) where
   start _ _ hl := hl
   finish P a rs hlen hacc := by
     match rs, hlen with
@@ -1015,28 +1066,39 @@ theorem regionTerm_deg (V : Nat) (vs : List Nat) (c : Ctx) (m i : Nat) :
   · simp [termDeg, regionTerm, Factor.full, h, Nat.not_lt.mpr h]
   · simp [termDeg, regionTerm, Factor.full, h, Nat.not_le.mp h]
 
+theorem regionTermC_deg (V : Nat) (vs : List Nat) (c : Ctx) (m i : Nat) :
+    termDeg (regionTermC V vs c m) i ≤ 3 := by
+  by_cases h : rv vs m ≤ i
+  · simp [termDeg, regionTermC, Factor.full, h, Nat.not_lt.mpr h]
+  · simp [termDeg, regionTermC, Factor.full, h, Nat.not_le.mp h]
+
 /-- The degree-3 sum-check over the `V` row variables (`prove_product_rows`, messages of step
 `2`). -/
 def rowsRed (V : Nat) (vs : List Nat) : Red E (Ctx × E) (Ctx × List E × E) :=
-  scRed 2 V (fun _ => 3) (rowTerms V vs) (rowOk V vs)
+  scRed 2 V (fun _ => 3) (rowTerms V vs) (rowOk V)
 
 theorem rowsRed_sound (V : Nat) (vs : List Nat) :
-    (rowsRed V vs).Sound (scIn V (rowTerms V vs) (rowOk V vs))
-      (scOut V (rowTerms V vs) (rowOk V vs)) :=
+    (rowsRed V vs).Sound (scIn V (rowTerms V vs) (rowOk V)) (scOut V (rowTerms V vs) (rowOk V)) :=
   scRed_sound 2 V _ _ _
     (fun c t ht f hf => by
-      simp only [rowTerms, List.mem_map, List.mem_range] at ht
-      obtain ⟨m, _, rfl⟩ := ht
-      simp only [regionTerm, List.mem_cons, List.mem_nil_iff, or_false] at hf
-      rcases hf with rfl | rfl | rfl | rfl
-      · exact Factor.full_valid _
-      · exact chi_valid _
-      · exact per_valid (rv vs m) (aLam c m)
-      · exact per_valid (rv vs m) (bLam c m))
+      simp only [rowTerms, List.mem_append, List.mem_map, List.mem_range] at ht
+      rcases ht with ⟨m, _, rfl⟩ | ⟨m, _, rfl⟩
+      · simp only [regionTerm, List.mem_cons, List.mem_nil_iff, or_false] at hf
+        rcases hf with rfl | rfl | rfl | rfl
+        · exact Factor.full_valid _
+        · exact chi_valid _
+        · exact per_valid (rv vs m) (aLam c m)
+        · exact per_valid (rv vs m) (bLam c m)
+      · simp only [regionTermC, List.mem_cons, List.mem_nil_iff, or_false] at hf
+        rcases hf with rfl | rfl | rfl
+        · exact Factor.full_valid _
+        · exact chi_valid _
+        · exact per_valid (rv vs m) (cLam c m))
     (fun c t ht i => by
-      simp only [rowTerms, List.mem_map, List.mem_range] at ht
-      obtain ⟨m, _, rfl⟩ := ht
-      exact regionTerm_deg V vs c m i)
+      simp only [rowTerms, List.mem_append, List.mem_map, List.mem_range] at ht
+      rcases ht with ⟨m, _, rfl⟩ | ⟨m, _, rfl⟩
+      · exact regionTerm_deg V vs c m i
+      · exact regionTermC_deg V vs c m i)
 
 theorem mle_chi (v : Nat) (rs : List E) (hv : v ≤ rs.length) :
     mle (chi v) rs = onePlusProd (rs.drop v) := by
@@ -1071,40 +1133,42 @@ theorem mle_per (v : Nat) (f : Nat → E) (rs : List E) (hv : v ≤ rs.length) :
 def finW (vs : List Nat) (τ r : List E) (α : E) (m : Nat) : E :=
   mul (mul (eqPoints τ r) (npow α m)) (onePlusProd (r.drop (rv vs m)))
 
-/-- `final_claim`: `Σ_m (fa_m fb_m) w_m`. -/
-def finalClaim (vs : List Nat) (τ r : List E) (α : E) (fa fb : Nat → E) : E :=
-  sumTo (fun m => mul (mul (fa m) (fb m)) (finW vs τ r α m)) vs.length
+/-- `final_claim`: `Σ_m (fa_m fb_m + fc_m) w_m`. -/
+def finalClaim (vs : List Nat) (τ r : List E) (α : E) (fa fb fc : Nat → E) : E :=
+  sumTo (fun m => mul (add (mul (fa m) (fb m)) (fc m)) (finW vs τ r α m)) vs.length
 
 /-- What the last check leaves: the row-rounds context, the row point `r`, and each region's
-sent `(fa_m, fb_m)`. -/
+sent `(fa_m, fb_m, fc_m)`. -/
 structure FinOut where
   c : Ctx
   r : List E
   fa : Nat → E
   fb : Nat → E
+  fc : Nat → E
 
-/-- The last check: the sent pairs `(fa_m, fb_m)` (message of step `3`, `2 M` values) and
-`reduced + final_claim(final_weights, fa fb) = 0` (`ArxCo::verify_in`). -/
+/-- The last check: the sent triples `(fa_m, fb_m, fc_m)` (message of step `3`, `3 M` values)
+and `reduced + final_claim(final_weights, fa fb + fc) = 0` (`ArxCo::verify_in`). -/
 def finCheck (V : Nat) (vs : List Nat) (o : Ctx × List E × E) (msg : List E) : Option FinOut :=
-  if msg.length = 2 * vs.length ∧
-      add o.2.2 (finalClaim vs (tauOf V o.1.rho) o.2.1 o.1.alpha (fun m => msg.getD (2 * m) zero)
-        (fun m => msg.getD (2 * m + 1) zero)) = zero then
-    some ⟨o.1, o.2.1, fun m => msg.getD (2 * m) zero, fun m => msg.getD (2 * m + 1) zero⟩
+  if msg.length = 3 * vs.length ∧
+      add o.2.2 (finalClaim vs (tauOf V o.1.rho) o.2.1 o.1.alpha (fun m => msg.getD (3 * m) zero)
+        (fun m => msg.getD (3 * m + 1) zero) (fun m => msg.getD (3 * m + 2) zero)) = zero then
+    some ⟨o.1, o.2.1, fun m => msg.getD (3 * m) zero, fun m => msg.getD (3 * m + 1) zero,
+      fun m => msg.getD (3 * m + 2) zero⟩
   else none
 
 def finRed (V : Nat) (vs : List Nat) : Red E (Ctx × List E × E) FinOut :=
-  Red.step 3 (finCheck V vs) (scOut V (rowTerms V vs) (rowOk V vs))
+  Red.step 3 (finCheck V vs) (scOut V (rowTerms V vs) (rowOk V))
 
-/-- What is left for the caller: `ρ` has `V - d` entries, `pc = P_c(λ)` with the region scalars,
-`r` has `V` entries, and `fa_m`, `fb_m` are the extensions of region `m`'s polynomials at
-`(λ, r[..v_m])`. -/
+/-- What is left for the caller: `ρ` has `V - d` entries, `r` has `V` entries, and `fa_m`,
+`fb_m`, `fc_m` are the extensions of region `m`'s polynomials at `(λ, r[..v_m])`. -/
 def finOut (V : Nat) (vs : List Nat) (o : FinOut) : Bool :=
-  rowOk V vs o.c && decide (o.r.length = V) && (List.range vs.length).all fun m =>
+  rowOk V o.c && decide (o.r.length = V) && (List.range vs.length).all fun m =>
     decide (o.fa m = mle (aLam o.c m) (o.r.take (rv vs m))) &&
-      decide (o.fb m = mle (bLam o.c m) (o.r.take (rv vs m)))
+      decide (o.fb m = mle (bLam o.c m) (o.r.take (rv vs m))) &&
+      decide (o.fc m = mle (cLam o.c m) (o.r.take (rv vs m)))
 
 theorem finRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V) :
-    (finRed V vs).Sound (scOut V (rowTerms V vs) (rowOk V vs)) (finOut V vs) :=
+    (finRed V vs).Sound (scOut V (rowTerms V vs) (rowOk V)) (finOut V vs) :=
   Red.step_sound 3 _ _ _ fun o msg b hf hout => by
     unfold finCheck at hf
     split at hf
@@ -1114,19 +1178,19 @@ theorem finRed_sound (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → r
         List.mem_range] at hout
       obtain ⟨⟨hok, hr⟩, hfab⟩ := hout
       have hρ : o.1.rho.length = V - min 8 V := by
-        simp only [rowOk, Bool.and_eq_true, decide_eq_true_eq] at hok
-        exact hok.1
+        simp only [rowOk, decide_eq_true_eq] at hok
+        exact hok
       simp only [scOut, Bool.and_eq_true, decide_eq_true_eq]
       refine ⟨⟨hok, hr⟩, ?_⟩
       rw [eq_of_add_eq_zero hchk.2]
       unfold finalClaim rowTerms
-      rw [evalMle_range]
+      rw [evalMle_append, evalMle_range, evalMle_range, ← sumTo_add]
       refine sumTo_congr _ fun m hm => ?_
-      obtain ⟨hfa, hfb⟩ := hfab m hm
+      obtain ⟨⟨hfa, hfb⟩, hfc⟩ := hfab m hm
       have hv : rv vs m ≤ o.2.1.length := by rw [hr]; exact hvs m hm
-      simp only [regionTerm, prodMle, Factor.full, mul_one]
-      rw [hfa, hfb, mle_eqTab _ _ (by rw [tau_length hρ, hr]), mle_chi _ _ hv, mle_per _ _ _ hv,
-        mle_per _ _ _ hv, finW]
+      simp only [regionTerm, regionTermC, prodMle, Factor.full, mul_one]
+      rw [hfa, hfb, hfc, mle_eqTab _ _ (by rw [tau_length hρ, hr]), mle_chi _ _ hv,
+        mle_per _ _ _ hv, mle_per _ _ _ hv, mle_per _ _ _ hv, finW, right_distrib]
       ac_rfl
     · cases hf
 
@@ -1164,9 +1228,8 @@ bit of every row (`regOk vs t = false`), against any prover strategy `P`: among 
 challenge tuples drawn from a duplicate-free list `S` of field elements
 (`N = (V - d) + 1 + 1 + V`, `d = min 8 V`: the drawn coordinates of `τ`, `α`, `λ`, the row
 rounds), the fraction on which the receiver accepts and is left with true claims (`finOut`:
-`fa_m`, `fb_m` the extensions of region `m`'s polynomials at `(λ, r[..v_m])`, and
-`pc = Σ_m α^m Π_{q ≥ v_m} (1 + τ_q) P_c,m(λ)`) is at most
-`((V - d) + (M - 1) + 255 + 3 V) / |S|`.
+`fa_m`, `fb_m`, `fc_m` the extensions of region `m`'s polynomials `A_m, B_m, C_m` at
+`(λ, r[..v_m])`) is at most `((V - d) + (M - 1) + 255 + 3 V) / |S|`.
 
 The receiver is `ArxCo::verify_in` through `skip::verify` and `final_weights`/`final_claim`;
 one region (`vs = [V]`, as when the instance count is a power of two) is
@@ -1175,11 +1238,11 @@ one region (`vs = [V]`, as when the instance count is a power of two) is
 Hypotheses: `hvs` (every region has at most `V` row variables) is discharged by the regions
 being listed largest first with `V = v_0` (the assertion of `skip::prove`, `ArxCo::region_vars`);
 `hS` by the caller's challenge set (all of `E`, `2^320` elements); `ht` is the case the count is
-about. Not covered here: the caller's reductions of `fa_m`, `fb_m` and `pc` to the committed
+about. Not covered here: the caller's reductions of `fa_m`, `fb_m` and `fc_m` to the committed
 table (the slot weights and the positions sum-check of `dsig_slab::arx`), the Fiat–Shamir
 transcript and the hiding mode. The receiver's Lagrange weights `lagW` are the Rust
-`lagrange_into` form `c Π_{k ≠ j} (z + s_k)` by `lagW_eq_rust`; that the Rust loops compute
-these definitions is by reading. -/
+`lagrange_into` form `c Π_{k ≠ j} (z + s_k)` by `lagW_points` and `lagW_bits`; that the Rust
+loops compute these definitions is by reading. -/
 theorem skipZerocheck_count (V : Nat) (vs : List Nat) (hvs : ∀ m, m < vs.length → rv vs m ≤ V)
     (S : List E) (hS : S.Nodup) (P : Strat E) (t : Nat → Rows) (ht : regOk vs t = false) :
     ((tuples S ((V - min 8 V) + 1 + 1 + V)).filter
@@ -1202,9 +1265,10 @@ theorem skipZerocheck_count_one (V : Nat) (S : List E) (hS : S.Nodup) (P : Strat
   simpa using h
 
 #assert_std_axioms sound_mono nodes_distinct dotW_node dotW_poly prodTo_xor cst_add skipPoint_sub
-  lagW_eq_rust lagW_bits lagW_points PabPoly_length PabPoly_eval relOk_of_pinTabs sum_split mle_pinTabs onePlusProd_eq eqTab_low sum_eqTab_low relOk_of_pad
-  Pab_pad Pc_pad PabRPoly_length PabRPoly_eval small_region vpowRed_sound pinRed_sound
-  alpha_sum alphaRed_sound cubeSum_rowTerms skip_flip skipRed_sound chi_valid per_valid
+  lagW_eq_rust lagW_bits lagW_points PabPoly_length PabPoly_eval relOk_of_pinTabs sum_split
+  mle_pinTabs onePlusProd_eq eqTab_low sum_eqTab_low relOk_of_pad Pab_pad Pc_pad PabRPoly_length
+  PabRPoly_eval QR_eq small_region vpowRed_sound pinRed_sound alpha_sum alphaRed_sound
+  cubeSum_rowTerms qAt_eq QRPoly_length QRPoly_eval skip_flip skipRed_sound chi_valid per_valid
   rowsRed_sound mle_chi mle_per finRed_sound skipZerocheck_sound skipZerocheck_degSum
   skipZerocheck_count skipZerocheck_count_one
 
