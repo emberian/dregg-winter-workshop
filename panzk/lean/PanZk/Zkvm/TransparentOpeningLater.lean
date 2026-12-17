@@ -1,4 +1,5 @@
 import PanZk.Zkvm.TransparentOpeningLaterChain
+import PanZk.Zkvm.TransparentOpeningFcChain
 
 /-! # The stages after `0` from the derivation
 
@@ -219,9 +220,12 @@ theorem sum_take_le (l : List Nat) (s : Nat) : (l.take s).sum ≤ l.sum := by
 #assert_std_axioms sum_take_le
 
 /-- **The stages after `0` from the derivation.** For the book the emitter writes, in an accepted run
-over the real sponge, from any sponge state whose lanes are the arena's state words: the stages
-after `0` rebuild (`LaterOk`) and reach their inner roots (`MerkleLater`) with the queries
-`laterL` and folds `laterV`. Hypotheses as `TransparentOpeningStage0.opening_stage0`'s. -/
+over the real sponge, from any sponge state whose lanes are the arena's state words: with the
+queries `laterL` and folds `laterV`, the stages after `0` rebuild (`LaterOk`) and reach their inner
+roots (`MerkleLater`), and the last stage's folds are the final codeword's values at its queries
+(`TransparentOpeningFcChain.obligations_fc`: the last stage's queries are below
+`2 ^ (finalVars + logInvRate)`, its height). Hypotheses as
+`TransparentOpeningStage0.opening_stage0`'s. -/
 theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row) (desc : List Nat)
     (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
@@ -232,10 +236,7 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
     (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec = heapStream heap 0#64 (stateWord r + j)) :
-    LaterOk (twBases (d0 r) (wordVars r + 1)) (((coinsAt r (heapStream heap 0#64)).rs.take (totalFolds r)).toArray)
-        (arenaProof r heap) (laterL r heap) (laterV r heap) r.folds.tail 1 (r.folds.headD 0) ∧
-      MerkleLater (arenaProof r heap) r.folds.tail 1 (d0 r - r.folds.headD 0)
-        (stagesOf (arenaProof r heap) (laterL r heap) (laterV r heap) r.folds.tail 1) := by
+    TransparentOpeningSound.StagesLater r heap (laterL r heap) (laterV r heap) := by
   obtain ⟨hne, hsum, hk, hh, hnq, hnqq, -, -, -⟩ := TransparentOpeningQuery.queryChecked_facts _ _
     (TransparentOpeningQuery.opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   obtain ⟨k0, ks', hks'⟩ := List.exists_cons_of_ne_nil hne
@@ -424,7 +425,7 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
           rw [TransparentOpeningFold.chalArr_getD _ st l hl, hststep,
             TransparentOpeningStage0.foldCoins_getD r _ hsum _ hb2, hstab]
           have hl'' : l < r.folds[t + 1]?.getD 0 := by simpa [List.getD_eq_getElem?_getD] using hl'
-          simp [hl'', List.getElem?_range]
+          simp [hl'']
         have hlast : ∀ i < (laterL r heap (t + 1)).length, (laterV r heap (t + 1))[i]? =
             some (tabVal heap (if t + 1 + 1 = (qpStages r (openingPlan r)).length then
               (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2
@@ -498,9 +499,47 @@ theorem opening_later (steps : List Step) (calls : List (Nat × Bool)) (op : Ope
           obtain ⟨⟨q, Y⟩, hm, rfl⟩ := List.mem_map.mp hx
           exact hLlt q (List.of_mem_zip hm).1
   have hok : ∀ s, 1 ≤ s → s < r.folds.length → StageOk r heap s := fun s h1 h2 => (hstages s h2).2 h1
-  have := later_of_stages r heap hok (r.folds.length - 1) 1 (by rw [hks']; simp; omega) (Nat.le_refl _)
-  rw [List.drop_one, hks', List.take_one] at this
-  simpa [hks'] using this
+  have hlm := later_of_stages r heap hok (r.folds.length - 1) 1 (by rw [hks']; simp; omega) (Nat.le_refl _)
+  have hhd : r.folds.head?.toList.sum = r.folds.headD 0 := by rw [hks']; simp
+  rw [List.drop_one, List.take_one, hhd] at hlm
+  refine ⟨hlm.1, hlm.2, ?_⟩
+  -- the last stage on the final codeword
+  have hfc := TransparentOpeningFcChain.obligations_fc steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg
+    hsel hstatus
+  have hm : r.folds.tail.length + 1 = r.folds.length := by rw [hks']; simp
+  obtain ⟨⟨-, -, -, hmlt, -⟩, -⟩ := hstages r.folds.tail.length (by omega)
+  have hVm : laterV r heap r.folds.tail.length = (laterL r heap r.folds.tail.length).map (tabVal heap (pfcOf r heap)) := by
+    unfold laterV
+    by_cases h0 : r.folds.tail.length = 0
+    · rw [h0]
+      have h1 : r.folds.length = 1 := by omega
+      simp [fold0Tab, h1, laterL]
+    · rw [ite_eq_right h0, ite_eq_left hm]
+  have hhm : ((qpStages r (openingPlan r)).getD r.folds.tail.length default).h = r.finalVars + r.logInvRate := by
+    rw [(qpStages_getD r _ (by omega)).2.2.1]
+    have hall : (r.folds.take r.folds.tail.length).sum + r.folds.getD r.folds.tail.length 0 = r.folds.sum := by
+      rw [← take_succ_sum _ _ (by omega), hm, List.take_length]
+    rw [hall, hsum]
+    have hk0 : 1 ≤ k0 := (hk k0 (by rw [hks']; exact List.mem_cons_self)).1
+    have hge : k0 ≤ r.folds.sum := by rw [hks']; simp
+    have e1 : r.shape.d0 = r.shape.wordVars + r.logInvRate := rfl
+    have e2 : totalFolds r = r.shape.wordVars - r.finalVars := rfl
+    rw [hsum, e2] at hge
+    rw [e1, e2]
+    omega
+  rw [hVm]
+  have hz : ∀ (L : List Nat) (g : Nat → E), L.zip (L.map g) = L.map fun q => (q, g q) := fun L g => by
+    induction L with
+    | nil => rfl
+    | cons a L ih => simp [ih]
+  rw [hz, List.all_map, List.all_eq_true]
+  intro q hq
+  have hq' := hmlt q hq
+  rw [hhm] at hq'
+  simp only [Function.comp_apply]
+  unfold tabVal
+  rw [hfc q hq']
+  exact beq_self_eq_true _
 
 #assert_std_axioms opening_later
 

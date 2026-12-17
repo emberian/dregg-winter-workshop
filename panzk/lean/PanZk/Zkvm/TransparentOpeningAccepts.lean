@@ -3,14 +3,15 @@ import PanZk.Zkvm.TransparentOpeningField
 import PanZk.Zkvm.TransparentOpeningFe
 import PanZk.Zkvm.TransparentOpeningW
 import PanZk.Zkvm.TransparentOpeningStage0
+import PanZk.Zkvm.TransparentOpeningLater
 
-/-! # The child's opening is accepted, from the derivation and the open lemma
+/-! # The child's opening is accepted, from the derivation
 
 `opening_accepts` states, on the parent's words, that the bound verifier accepts the proof the
-opening's arena holds; what is proved of it comes from the derivation of the opening's entry
+opening's arena holds, from the derivation of the opening's entry and the emitter's checks alone
 (`TransparentOpeningEntry`, `TransparentOpeningQuery`, `TransparentOpeningField`, `TransparentOpeningFe`,
-`TransparentOpeningSig`, `TransparentOpeningW`, `TransparentOpeningStage0`),
-and what is not yet is `TransparentOpeningSound.Obligations`. -/
+`TransparentOpeningSig`, `TransparentOpeningW`, `TransparentOpeningStage0`, `TransparentOpeningLater`,
+`TransparentOpeningFcChain`). -/
 
 namespace PanZk.Zkvm.TransparentOpeningAccepts
 
@@ -25,7 +26,7 @@ open PanZk.Zkvm.TransparentOpeningQuery (queryChecked_facts opening_queryChecked
 
 set_option autoImplicit false
 
-open PanZk.Zkvm.TransparentOpeningSound (Obligations verifyBound_of_obligations digestW claimAt extW_congr
+open PanZk.Zkvm.TransparentOpeningSound (verifyBound_of_stages digestW claimAt extW_congr
   flatMap_congr arenaProof resumed coinsAt)
 open Dsig.Spine.BinPcsVerify (verifyBound)
 open PanZk.Zkvm.TransparentDuplex (perm stateOf)
@@ -34,9 +35,7 @@ open PanZk.Zkvm.TransparentDuplex (perm stateOf)
 (`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
 claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
 and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
-streams: when the open lemma holds of the arena (`Obligations`: the query phase's stages after
-`0` and the final codeword), the
-bound verifier accepts the proof the arena holds, against the six words of `A` from `rootPos` as
+streams: the bound verifier accepts the proof the arena holds, against the six words of `A` from `rootPos` as
 the commitment root and the claim the closing step exported (`r.bitVars` coordinates and the value,
 six words apart from `claimOff`), resuming from any sponge state whose lanes are the state of the
 duplex run of `calls` on `A` under Keccak-p[1600, 12]. The proof's shape, its coins, the grinding
@@ -46,11 +45,11 @@ coin and the nonce come from the derivation (`obligations_shape`, `obligations_c
 (`TransparentOpeningField.obligations_cols`), the advice final evaluation
 (`TransparentOpeningFe.obligations_fe`), the advice `sigma` (`TransparentOpeningSig.obligations_sig`),
 the advice ring-switching weight (`TransparentOpeningW.obligations_w`), stage `0`'s folds and its
-opening to the root (`TransparentOpeningStage0.opening_stage0`) and, from the advice values, the sum-check's end
-(`TransparentOpeningField.obligations_sumcheck`). Who discharges the hypotheses: `hop` and `hchk` are how
-`TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
-`TransparentDuplex.driver_sound_real`; `hobl` the open lemma, from the opening's entry
-derivation that `opening_inputs` gives. -/
+opening to the root (`TransparentOpeningStage0.opening_stage0`), the stages after `0` and the last
+stage's folds on the final codeword (`TransparentOpeningLater.opening_later`) and, from the advice
+values, the sum-check's end (`TransparentOpeningField.obligations_sumcheck`). Who discharges the
+hypotheses: `hop` and `hchk` are how `TransparentEmit.emit` builds and checks the book; `hder`,
+`hreg`, `hsel`, `hstatus` as in `TransparentDuplex.driver_sound_real`. -/
 theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat × Bool))
     (op : TransparentEmit.Opening) (r : Row) (desc : List Nat) (rootPos claimOff : Nat)
     (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
@@ -60,7 +59,7 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
     (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : PanZk.Zkvm.SemVmRefine.SRec)
     (hder : PanZk.Zkvm.SemVmRefine.BookSem (TransparentEmit.book steps calls op) heap (realSponge 12 0x1F) r0)
     (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
-    (hobl : Obligations r heap) (ks : Dsig.Emit.KeccakState)
+    (ks : Dsig.Emit.KeccakState)
     (hks : ∀ j < 25, (Dsig.Emit.getLaneKs ks j).toBitVec =
       (TransparentDuplex.stateOf (perm 12) calls (heapStream heap (heap r0.arg0).1)).getD j 0#64) :
     verifyBound (.turboShake 48) r (digestW (heapStream heap (heap r0.arg0).1) rootPos)
@@ -85,7 +84,7 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
   obtain ⟨hne, hsum, -⟩ := queryChecked_facts _ _ (opening_queryChecked steps calls op r desc rootPos claimOff hop hchk)
   have hst0 := TransparentOpeningStage0.opening_stage0 steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg
     hsel hstatus ks fun j hj => by rw [hks j hj, hS j hj]
-  exact verifyBound_of_obligations r heap (resumed ks) hne hsum
+  exact verifyBound_of_stages r heap (resumed ks) hne hsum
     (obligations_queries steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus)
     (TransparentOpeningCoins.obligations_shape r heap hsh)
     (obligations_coins steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus ks
@@ -99,7 +98,9 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat �
         hsel hstatus) (TransparentOpeningFe.obligations_fe steps calls op r desc rootPos claimOff hop hchk heap r0 hder
         hreg hsel hstatus) (TransparentOpeningW.obligations_w steps calls op r desc rootPos claimOff hop hchk heap r0 hder
         hreg hsel hstatus))
-    hst0.1 hst0.2 hobl
+    hst0.1 hst0.2 ⟨TransparentOpeningLater.laterL r heap, TransparentOpeningLater.laterV r heap, rfl,
+      by simp [TransparentOpeningLater.laterV], TransparentOpeningLater.opening_later steps calls op r desc rootPos
+        claimOff hop hchk heap r0 hder hreg hsel hstatus ks fun j hj => by rw [hks j hj, hS j hj]⟩
 
 #assert_std_axioms opening_accepts
 
