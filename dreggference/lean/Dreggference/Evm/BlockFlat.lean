@@ -21,7 +21,7 @@ The forms, by operation (each a `BlockLog.OpStmt`, the transactions' through `Tx
 | --- | --- |
 | beacon-roots and history-storage calls | `SysStmt.sysStmt` with `Q := m.Holds` (`OutW.Holds.withBuilder`) |
 | a call that runs code | `TxTreeStmt.rootStmt`, `treeStmt` (a call tree), `TxCallStmt.callStmt` (a frame circuit) |
-| a set-code call, its tuples skipped or applied to a nonempty authority other than the target and delegate | `TxTreeStmt.rootCore` with `TxAuth.Auths` |
+| a set-code call, its tuples skipped or applied to nonempty authorities | `TxTreeStmt.rootCore` with `TxAuth.Auths` |
 | a call to a delegating target (EIP-7702) | `TxTreeStmt.delStmt` |
 | a call to a precompile | `TxTreeStmt.preStmt` (`rootCore` with `pc`; its `RootRuns` is the precompile's run) |
 | a call to a codeless target | `TxTreeStmt.noCodeStmt`, `TxPlainTmpl.plainStmt`, `tmplStmt`, `tmplStmt_legacy` |
@@ -103,8 +103,7 @@ who discharges it:
     secp256k1 circuit gives through `TxSig` up to its `RecoverAgrees`;
   - a set-code transaction's `Auths`: each tuple's words, its authority's recovery
     (`recoverAuthority`, a signature circuit as for the sender) and the authority's words read
-    after preparation; `hnt`, `hnd`: the target and the delegate are not authorities a tuple
-    writes (addresses);
+    after preparation;
   - `hnet`: the read/write table (`Acc.net` of the transaction's accesses on the published words);
   - `hTc`, `hdelC`, `hcode`, `hne`, `hSf`, `hCf`, `hTe`, `hdep`: computations on published words
     (code hashes, designators, nonemptiness, the deposit events' layout);

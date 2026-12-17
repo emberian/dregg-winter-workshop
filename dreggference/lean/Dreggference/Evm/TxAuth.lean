@@ -27,9 +27,9 @@ written) with the refund `authRefund`, and the view of its world is the replay's
 
 `topRuns_auth`: on a fork without state gas and with delegation, an admitted set-code call to `t`
 runs the top-level frame of a call from the world after the loop (`aframe`, `aentry`; `adframe`,
-`adentry` when `t`'s code designates `d`), with the authorization refund `authR`, when neither `t`
-nor `d` is an authority a tuple writes (so the code reload after the loop reads the code `t` and
-`d` had).
+`adentry` when `t`'s code after the loop designates `d`), with the target's code reloaded from that
+world (`actx`, `adctx`: a tuple may apply to the target itself) and the authorization refund
+`authR`; for a precompile target, the precompile Jaune runs at entry (`aexit`).
 -/
 
 namespace Dreggference.Evm.TxAuth
@@ -118,9 +118,6 @@ def authR (rules : ForkRules) (ws : List AuthW) : Nat := (authRefund rules ws 0)
 theorem authR_nil (rules : ForkRules) : authR rules [] = 0 := by
   show U256.toNat 0 = 0
   decide
-
-/-- `x` is an authority an applied tuple writes. -/
-def Written (ws : List AuthW) (x : Address) : Prop := ∃ e ∈ ws, e.addr = x ∧ e.set.isSome = true
 
 /-- The sender's words after the tuples, from its words `S` before them. -/
 def authSnd (snd : Address) : List AuthW → AcctW → AcctW
@@ -226,19 +223,6 @@ theorem authApply_eq : ∀ (ws : List AuthW) (c : Frame.State),
     cases e.set with
     | none => rw [authApply_eq ws]; rfl
     | some tgt => rw [authApply_eq ws]; rfl
-
-theorem authApply_getCode : ∀ (ws : List AuthW) (c : Frame.State) (x : Address), ¬ Written ws x →
-    (authApply ws c).world.state.getCode x = c.world.state.getCode x
-  | [], _, _, _ => rfl
-  | e :: ws, c, x, h => by
-    simp only [authApply]
-    rw [authApply_getCode ws _ x (fun ⟨e', he', h'⟩ => h ⟨e', List.mem_cons_of_mem _ he', h'⟩)]
-    cases hs : e.set with
-    | none => rfl
-    | some tgt =>
-      have hx : x ≠ e.addr := fun hx => h ⟨e, List.mem_cons_self .., hx.symm, by rw [hs]; rfl⟩
-      simp only [writeDelegation_state, State.getCode, get_delegate, hx, ite_false]
-      rfl
 
 theorem authApply_balance : ∀ (ws : List AuthW) (c : Frame.State) (x : Address),
     (authApply ws c).world.state.balance x = c.world.state.balance x
@@ -365,7 +349,7 @@ theorem authLoop {cid : UInt64} (hc : ¬ Collision) {auths : List Authorization}
         show Acc.steps (view ((input.checkpoint.addAccessedAddress a).writeDelegation a auth.address).world.state) _ = _
         rw [hview]; exact hv')
 
-#assert_std_axioms view_delegate authApply_getCode authApply_balance authLoop
+#assert_std_axioms view_delegate authApply_balance authLoop
 
 /-! ## The accesses' replay, for the sender -/
 
@@ -452,26 +436,38 @@ def aentry (t : Address) (ws : List AuthW) : Frame.State :=
     world := aworld block st a tx t ws
     substate := { (entryState block st a tx t).substate with accessedAddresses := awarm block a tx t ws } }
 
+/-- The top-level call context after the loop: the target's code reloaded from the world after
+it (`TopLevel.applyAuthorizations`), which a tuple applied to the target changes. -/
+def actx (t : Address) (ws : List AuthW) : CallContext :=
+  { context block st a tx t with code := (acp block st a tx t ws).world.state.getCode t }
+
+/-- The top-level message after the loop. -/
+def amsg (t : Address) (ws : List AuthW) : Message := { message block st a tx t with context := actx block st a tx t ws }
+
 /-- The top-level frame, its checkpoint the world after the loop. -/
 def aframe (t : Address) (ws : List AuthW) : Frame :=
-  ⟨message block st a tx t, acp block st a tx t ws⟩
+  ⟨amsg block st a tx t ws, acp block st a tx t ws⟩
 
 /-- The frame state at the delegate's first instruction (`t`'s code designates `d`). -/
 def adentry (t d : Address) (ws : List AuthW) : Frame.State :=
   { aentry block st a tx t ws with
     substate := { (aentry block st a tx t ws).substate with accessedAddresses := (awarm block a tx t ws).insert d } }
 
+/-- The call context running the delegate `d`'s code, read from the world after the loop. -/
+def adctx (t d : Address) (ws : List AuthW) : CallContext :=
+  { context block st a tx t with code := (acp block st a tx t ws).world.state.getCode d }
+
 /-- The top-level frame after the designator is resolved. -/
 def adframe (t d : Address) (ws : List AuthW) : Frame :=
   ⟨{ message block st a tx t with
-      context := { (message block st a tx t).context with code := (charged block st a tx).getCode d }
+      context := adctx block st a tx t d ws
       codeAddress := some d, disablePrecompiles := true },
     (acp block st a tx t ws).addAccessedAddress d⟩
 
 /-- The running frame: the target's code (`none`) or its delegate's (`some d`). -/
 def arunning (t : Address) (ws : List AuthW) : Option Address → Frame.Running
-  | none => ⟨0, context block st a tx t, aentry block st a tx t ws⟩
-  | some d => ⟨0, dcontext block st a tx t d, adentry block st a tx t d ws⟩
+  | none => ⟨0, actx block st a tx t ws, aentry block st a tx t ws⟩
+  | some d => ⟨0, adctx block st a tx t d ws, adentry block st a tx t d ws⟩
 
 /-- The frame that settles it. -/
 def atop (t : Address) (ws : List AuthW) : Option Address → Frame
@@ -497,6 +493,16 @@ def aentryRes (t : Address) (pc : Bool) (r : Frame.Running) (f : Frame) : Frame.
   | false => .run r
   | true => .done (runPrecompile r t >>= settle f)
 
+/-- Without tuples the reloaded code is the target's code: preparation changes no code. -/
+theorem amsg_nil (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) : amsg block st a tx t [] = message block st a tx t := by
+  simp only [amsg, actx, acp, authApply, checkpoint_world_state, charged_getCode]; rfl
+
+/-- Without tuples the running frame is `⟨0, context, entryState⟩`. -/
+theorem arunning_nil (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
+    (t : Address) : arunning block st a tx t [] none = ⟨0, context block st a tx t, entryState block st a tx t⟩ := by
+  simp only [arunning, actx, acp, authApply, checkpoint_world_state, charged_getCode]; rfl
+
 theorem atop_facts (block : BlockContext) (st : State) (a : Transaction.Admitted) (tx : Jaune.Transaction)
     (t : Address) (ws : List AuthW) (dl : Option Address) :
     TopFacts block st a tx t (atop block st a tx t ws dl) (acp block st a tx t ws).world.state := by
@@ -513,10 +519,10 @@ theorem arunning_world (block : BlockContext) (st : State) (a : Transaction.Admi
 /-- **A set-code call runs the frame of a call from the world after its authorizations.** On a
 fork without state gas, for an admitted call to `t` whose tuples do as `ws` says (`Auths`; none
 when there are no tuples), on a fork with delegation when there are tuples, whose code designates
-`dl` (or nothing), at an address that is not a precompile, with neither `t` nor the delegate an
-authority a tuple writes: unless Keccak-256 has a collision, on every state whose view after
-preparation replays the tuples' accesses, the top level runs `arunning` and settles it with
-`atop`, with the authorization refund `authR`. -/
+`dl` (or nothing) after the tuples, with `pc` saying whether the target is a precompile Jaune
+runs at entry: unless Keccak-256 has a collision, on every state whose view after preparation
+replays the tuples' accesses, the top level runs `arunning` (or the precompile on it) and settles
+it with `atop`, with the authorization refund `authR`. -/
 theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     {tx : Jaune.Transaction} {index : Nat} {a : Transaction.Admitted} {t : Address} {dl : Option Address}
     {ws : List AuthW} {g : Key → Val} (hc : ¬ Collision)
@@ -524,20 +530,21 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     (hsk : Auths block.chainId tx.authorizationList ws)
     (hen : tx.authorizationList ≠ [] → block.rules.delegationEnabled = true)
     (hv : Acc.steps (view (charged block st a tx)) (authAcc ws) = some g)
-    (hnt : ¬ Written ws t) (hnd : ∀ d, dl = some d → ¬ Written ws d)
-    (hdel : block.rules.delegatedCodeAddress (st.getCode t) = dl) {pc : Bool}
+    (hdel : block.rules.delegatedCodeAddress ((acp block st a tx t ws).world.state.getCode t) = dl) {pc : Bool}
     (hpc : pc = true ↔ dl = none ∧ block.rules.isPrecompile t)
     (hadm : Transaction.admit block st bout tx index = .ok a) :
     TopRuns block st a tx t (atop block st a tx t ws dl) (aexit t pc (arunning block st a tx t ws dl))
       (aroot pc (arunning block st a tx t ws dl)) (authR block.rules ws) := by
   -- the loop
   have happ : TopLevel.applyAuthorizations (prepared block st a tx t).input =
-      .ok ({ (prepared block st a tx t).input with checkpoint := acp block st a tx t ws }, authR block.rules ws) := by
+      .ok ({ (prepared block st a tx t).input with
+              checkpoint := acp block st a tx t ws
+              message := amsg block st a tx t ws }, authR block.rules ws) := by
     unfold TopLevel.applyAuthorizations
     by_cases hnil : tx.authorizationList = []
     · have hws : ws = [] := by rw [hnil] at hsk; cases hsk; rfl
       subst hws
-      simp only [prepared, hnil, List.isEmpty_nil, Bool.or_true, ite_true, authR_nil]
+      simp only [prepared, hnil, List.isEmpty_nil, Bool.or_true, ite_true, authR_nil, amsg_nil]
       rfl
     · have hl : (prepared block st a tx t).input.authorizationList.isEmpty = false := by
         simp only [prepared]; exact List.isEmpty_eq_false_iff.mpr hnil
@@ -545,12 +552,6 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
       rw [if_neg (by simp [hl, hd])]
       rw [show (prepared block st a tx t).input.authorizationList = tx.authorizationList from rfl,
         (authLoop hc hsk (prepared block st a tx t).input 0 g rfl hv).1]
-      simp only [bind, Except.bind]
-      show Except.ok ({ (prepared block st a tx t).input with
-          checkpoint := acp block st a tx t ws
-          message.context.code := (acp block st a tx t ws).world.state.getCode t }, _) = _
-      rw [acp, authApply_getCode ws _ t hnt]
-      simp only [prepared, message, context, checkpoint_world_state, charged_getCode]
       rfl
   have hprep : TopLevel.prepare (prepared block st a tx t).input =
       .ok (.frame (atop block st a tx t ws dl).message (atop block st a tx t ws dl).checkpoint (authR block.rules ws)) := by
@@ -563,13 +564,12 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
     rw [happ]
     simp only [bind, Except.bind]
     unfold TopLevel.resolveCodeDelegation
-    simp only [hdel]
+    have hdel' : (amsg block st a tx t ws).context.block.rules.delegatedCodeAddress
+        (amsg block st a tx t ws).context.code = dl := hdel
+    simp only [hdel']
     cases dl with
     | none => rfl
-    | some d =>
-      have hcd : (acp block st a tx t ws).world.state.getCode d = (charged block st a tx).getCode d := by
-        rw [acp, authApply_getCode ws _ d (hnd d rfl)]; rfl
-      simp only [atop, adframe, message, context, Frame.State.addAccessedAddress, hcd]
+    | some d => rfl
   unfold TopRuns TopLevel.run
   rw [hprep]
   simp only [bind, Except.bind, TopLevel.Prepared.toPreparation, TopLevel.Preparation.run, Frame.runTop]
@@ -585,7 +585,7 @@ theorem topRuns_auth {block : BlockContext} {st : State} {bout : BlockOutput}
           .ok (aworld block st a tx t ws) := htr0
       have hE : Frame.entered (aframe block st a tx t ws) (aframe block st a tx t ws).checkpoint
           (aworld block st a tx t ws) = arunning block st a tx t ws none := by
-        simp only [arunning, Frame.entered, aframe, aentry, awarm, message, context]
+        simp only [arunning, Frame.entered, aframe, aentry, awarm, amsg, message, context]
         rw [acp, hacp]
         simp only [checkpoint, Message.initialCheckpoint, message, context, hsg, entryState,
           Frame.enteredCreatedAccounts]
