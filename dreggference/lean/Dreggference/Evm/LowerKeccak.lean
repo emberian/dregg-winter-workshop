@@ -123,7 +123,7 @@ theorem wordMsgW_sound (w : Nat → BitVec 64) (ls : List SlabLin) (x : U256) (h
   simp only [List.map_cons, List.map_nil, ha, hb, hc, hd, h0, h1, h2, h3]
 
 theorem dataMsgW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) : ∀ ws : List Expr, (∀ e ∈ ws, Supported ins e = true) →
+    (hins : InputsHold w env ins) : ∀ ws : List Expr, (∀ e ∈ ws, Supported (ins.map Prod.fst) e = true) →
     SlabSound w (dataMsgW ins ws) (fun m =>
       (m.map (·.val w)).flatMap le8 = (ws.map fun e => (e.eval env).toBytes).flatten)
   | [], _ => SlabSound.pure w _ rfl
@@ -146,7 +146,7 @@ theorem Data.bytes_toList (env : Env) : ∀ ws : Data,
     rfl
 
 theorem keccakW_sound (w : Nat → BitVec 64) (env : Env) (ins : Inputs)
-    (hins : InputsHold w env ins) (ws : Data) (hs : ∀ e ∈ ws.toList, Supported ins e = true) :
+    (hins : InputsHold w env ins) (ws : Data) (hs : ∀ e ∈ ws.toList, Supported (ins.map Prod.fst) e = true) :
     SlabSound w (keccakW ins ws) (fun ls => Holds w ls ((Expr.keccak ws).eval env)) := by
   unfold keccakW
   apply (dataMsgW_sound w env ins hins ws.toList hs).step; intro msg hmsg
