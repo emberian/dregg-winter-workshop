@@ -1,6 +1,6 @@
 # From vault bytecode to the question a wallet asks
 
-15 December 2026 · [Lift](../../dreggference/lean/Dreggference/Evm/Lift.lean) · [Jaune checks](read-jaune.md) · [Emitter](../../dreggference/research/evm-read/Emit.lean) · [Proof and receiver](../../panzk/crates/panzk-zkvm/examples/evm_read.rs)
+15 December 2026 · [Lift](../../dreggference/lean/Dreggference/Evm/Lift.lean) · [Jaune checks](read-jaune.md) · [Emitter](../../dreggference/research/evm-read/EvmReadEmit.lean) · [Proof and receiver](../../panzk/crates/panzk-zkvm/examples/evm_read.rs)
 
 Suppose the caller requires a published root no older than a specified age.
 This is a consumer policy. The vault exposes two separate views. What
@@ -81,11 +81,10 @@ one sealing operation. This comparison cannot price a full zkEVM.
 
 ## Pin the question before accepting an answer
 
-The [local capture](../../dreggference/research/evm-read/capture.py)
-fixes its block directly from a private Anvil, plus address, code,
-requested root, time, age and derived base. A separate reader reopens
-the supplied account and storage paths and reconstructs the statement
-after Anvil exits. The reader needs its own trusted policy and books.
+The local capture fixed its block directly from a private Anvil, plus
+address, code, requested root, time, age and derived base. A separate
+reader reopened the supplied account and storage paths and reconstructed
+the statement after Anvil exited. The reader needs its own trusted policy and books.
 Never take the pin, runtime or policy from a candidate proof.
 
 The reader checks the full storage word before narrowing to 64 bits.
@@ -108,15 +107,12 @@ determines which question the proof answered.
 
 ## Reproduce
 
-Use the emitted vault runtime and creation artifacts, Lean toolchains,
-Foundry, uv and a scoped Rust build. The runner creates a private local
-chain and requires a fresh output path.
+The 90 differential calls and the emitted request books run in Lean
+against the emitted vault runtime, from `dreggference/lean`:
 
 ```sh
-(cd dreggference/lean && lake build Dreggference.Evm.ReadJaune)
-(cd panzk/lean && lake build PanZk.Zkvm.SemVmRegionsEmit)
-cargo build --locked -j2 -p panzk-zkvm --example evm_read
-scripts/check-evm-logic "${CARGO_TARGET_DIR:-target}/debug/examples/evm_read" "$(mktemp -d)/case"
+lake exe evm-read-diff
+lake exe evm-read-emit ../evm/artifacts/DreggFiVault.bin "$(mktemp -d)"
 ```
 
 ## Beyond reads

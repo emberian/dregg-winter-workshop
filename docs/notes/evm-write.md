@@ -5,17 +5,12 @@ credits **100**. The note and fill event also use 100. A failed call can
 execute two persistent writes before reverting, so the transition has to
 distinguish attempted writes from committed effects.
 
-Run from the repository root with Python 3.10+, Foundry, the project's Lean
-toolchain and the emitted `DreggFiVault{,.init}.bin` artifacts available.
-The check starts a private loopback Osaka Anvil and runs single-threaded Lean.
-
-```sh
-python3 -B dreggference/research/evm-write/check.py
-```
+[Fill.lean](../../dreggference/research/evm-write/Fill.lean) imports only
+Std. Check its two proofs with `lake build EvmWrite` from `dreggference/lean`.
 
 ## What the proof consumer needs
 
-[Fill.lean](../../dreggference/research/evm-write/Fill.lean) contains the recovered
+The file contains the recovered
 decision tree, its simplified transition and two proofs. The specialization
 fixes a fresh top-level call, selector `c79b6b83`, the 516-byte ABI layout,
 the fixture's order terms, initialization and matching pool scope. The buy
@@ -57,24 +52,26 @@ Its proof bounds the frontier destination to exclude collisions.
 
 ## Where the evidence comes from
 
-[The partial evaluator](../../dreggference/research/evm-write/lift.py) starts
-at byte zero of the runtime. It retains symbolic payment, declaration, payout,
-time, replay, liability, next index and 48 frontier words. It follows both
-edges of symbolic jumps, tracks byte slices through overlapping packed hash
-inputs and records return data, events and writes. The index guard supplies
-the bound that stops symbolic loop expansion after 16 carries.
-[The renderer](../../dreggference/research/evm-write/render.py) checks all 17
-success branches against the same recurrence and checks the commitment
-preimage before replacing hashes with functions. The proof holds for all
-such functions. The Python frontend and this recognition step remain trusted.
+A partial evaluator started
+at byte zero of the runtime. It retained symbolic payment, declaration, payout,
+time, replay, liability, next index and 48 frontier words. It followed both
+edges of symbolic jumps, tracked byte slices through overlapping packed hash
+inputs and recorded return data, events and writes. The index guard supplied
+the bound that stopped symbolic loop expansion after 16 carries.
+A renderer checked all 17 success branches against the same recurrence and
+checked the commitment preimage before replacing hashes with functions. The
+proof holds for all such functions. The frontend and this recognition step
+are not verified; `Dreggference.Evm.Lift` is the Lean frontend for reads and
+refuses writes. The evaluator, renderer and regression remain in git history
+(`git log -- dreggference/research/evm-write/lift.py`).
 
-[The regression](../../dreggference/research/evm-write/check.py) checks deployed
-code against the emitted runtime and regenerates the marked Lean definition.
-It compares the complete PC sequence and each attempted SSTORE with
+The regression checked deployed code against the emitted runtime and
+regenerated the marked Lean definition.
+It compared the complete PC sequence and each attempted SSTORE with
 `debug_traceCall` on the transaction prestate at the designated time. It
-mines each case separately and checks status, return or revert bytes, logs,
+mined each case separately and checked status, return or revert bytes, logs,
 vault balance, touched slots, root and publication count, and the three
-public getters. It also evaluates both Lean formulations on the resulting
+public getters. It also evaluated both Lean formulations on the resulting
 vectors, supplying Keccak answers computed from the order and frontier.
 
 The checked runtime was 24,193 bytes with Keccak-256

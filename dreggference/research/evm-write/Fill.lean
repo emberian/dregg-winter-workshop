@@ -3,8 +3,8 @@ import Std
 
 /-!
 Native Solana-order fill, specialized to the repository fixture's terms.
-`check.py` compares the generated block below with the tree recovered from
-the emitted runtime. The kernel proves the subsequent optimization, not the
+The generated block below was recovered from the emitted runtime by a
+partial evaluator outside Lean (see docs/notes/evm-write.md). The kernel proves the subsequent optimization, not the
 bytecode frontend. Hashes are arbitrary functions throughout the proofs.
 -/
 namespace Dreggference.Evm.Fill

@@ -7,20 +7,18 @@ as PanZK, with 135-byte messages instead of the 64-byte SemVM operation.
 A single [wiring proof](../../dsig-v2/crates/dsig-slab/src/wiring.rs)
 and the permutation proof open against one committed table.
 
-## Reproduce
+## Inputs
 
-Run from the workshop root with Rust and Foundry `cast`. The optional last
-command needs `uv`, `anvil` and the locally emitted vault binaries under
-`dreggference/evm/artifacts`. It only uses a private, ephemeral local chain.
+The experiment reads one directory of `.public`, `.path` and `.literal`
+files per case. They were extracted from the pinned receipt fixtures in
+`dreggference/crates/dreggference-wire/tests/fixtures/solana-fill-evidence`
+plus three synthetic indices (2, 11 and 2^32 − 1). The extractor and the
+Osaka differential are in git history
+(`git log -- dreggference/research/evm-quad/fixtures.py`).
 
 ```sh
-quad=dreggference/research/evm-quad
-out=$(mktemp -d)
-python3 -B "$quad/fixtures.py" "$out"
-CARGO_TARGET_DIR="$out/target" DSIG_THREADS=2 RUSTFLAGS="-C target-cpu=native -C codegen-units=2" \
-  cargo run -j2 --locked --release --manifest-path "$quad/Cargo.toml" -- "$out"
-PYTHONDONTWRITEBYTECODE=1 RAYON_NUM_THREADS=2 TOKIO_WORKER_THREADS=2 \
-  uv run --script "$quad/trace.py" "$out"
+DSIG_THREADS=2 cargo run -j2 --locked --release \
+  --manifest-path dreggference/research/evm-quad/Cargo.toml -- CASE_DIRECTORY
 ```
 
 ## What is bound
@@ -85,13 +83,12 @@ establish a consistent improvement.
 
 ## Execution checks and limits
 
-[Fixture extraction](../../dreggference/research/evm-quad/fixtures.py)
-checks the pinned receipt paths with the existing pricing replay.
-The separate [Osaka differential](../../dreggference/research/evm-quad/trace.py)
-recreates the 255-deposit case. It verifies account and storage trie
-openings against three linked local headers, checks the pinned vault
-address and runtime hash, and replays the two calls with
-`debug_traceCall` at their parent states and mined timestamps. It checks
+Fixture extraction checked the pinned receipt paths with the existing
+pricing replay. The separate Osaka differential recreated the 255-deposit
+case. It verified account and storage trie openings against three linked
+local headers, checked the pinned vault address and runtime hash, and
+replayed the two calls with `debug_traceCall` at their parent states and
+mined timestamps. It checked
 the twelve sibling reads at slots 30–41, the write and forwarded read
 at 42, the counts and root. Four insertion quads and 32 publication
 quads match the 16 retained rows and two forms of empty hashes. The
