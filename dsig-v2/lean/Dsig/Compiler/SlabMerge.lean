@@ -16,6 +16,8 @@ statement. So a wrong merge cannot make a false statement provable. It can make 
 unprovable: sending two words that differ in some satisfying witness to one word leaves that
 witness without an image. The pass merges only where that cannot happen:
 
+* a row that says two words are equal (`copyOf`: its product side is zero and its `c` side is
+  the two words), which are then equal in every satisfying witness;
 * two rows that determine a word the same way (`defined`: the word occurs once, unshifted, in the
   row's `c` side and nowhere else in the row; the rest of the row is identical after the merges
   so far), whose two words are then equal in every satisfying witness;
@@ -77,7 +79,18 @@ def defined (r : SlabAndRow) : Option (Nat × SlabLin) :=
   | none => none
   | some d => some (d, ⟨r.c.constWord, r.c.terms.filter (·.1 != d)⟩)
 
-/-- One visit of the rows: merge the words of rows that determine them the same way. -/
+/-- The word a row equates its determined word with: the row's product side is zero and the
+rest of its `c` side is one unshifted word. -/
+def copyOf (r : SlabAndRow) (c' : SlabLin) : Option Nat :=
+  let zero (l : SlabLin) : Bool := l.terms.isEmpty && l.constWord == 0
+  if (zero r.a || zero r.b) && c'.constWord == 0 then
+    match c'.terms with
+    | [(y, .id)] => some y
+    | _ => none
+  else none
+
+/-- One visit of the rows: merge the two words of a row that says they are equal, and the words
+of rows that determine them the same way. -/
 def rowPass (rows : Array SlabAndRow) (rep : Array Nat) : Array Nat × Bool := Id.run do
   let mut rep := rep
   let mut seen : Std.HashMap (Array Nat) Nat := {}
@@ -88,13 +101,20 @@ def rowPass (rows : Array SlabAndRow) (rep : Array Nat) : Array Nat × Bool := I
     match defined r' with
     | none => pure ()
     | some (d, c') =>
-      let code := linCode c' (linCode r'.b (linCode r'.a #[]))
-      match seen[code]? with
-      | none => seen := seen.insert code d
-      | some d0 =>
-        if find rep d0 != find rep d then
-          rep := union rep d0 d
+      match copyOf r' c' with
+      | some y =>
+        -- The row says `d = y`.
+        if find rep y != find rep d then
+          rep := union rep y d
           changed := true
+      | none =>
+        let code := linCode c' (linCode r'.b (linCode r'.a #[]))
+        match seen[code]? with
+        | none => seen := seen.insert code d
+        | some d0 =>
+          if find rep d0 != find rep d then
+            rep := union rep d0 d
+            changed := true
   return (rep, changed)
 
 /-- One visit of the calls: merge the outputs of instances with one name, parameters and inputs. -/
@@ -198,5 +218,14 @@ def twiceCircuit : Circuit := ⟨SlabKey.Small.twice.base, []⟩
 #guard simCheck (Circuit.key (mergeCircuit twiceCircuit).1) (Circuit.key twiceCircuit) (mergeCircuit twiceCircuit).2
 #guard (mergeCircuit twiceCircuit).1.base.numWords == 3
 #guard (mergeCircuit twiceCircuit).1.base.andRows.length == 2
+
+/-- Word 2 is said to equal word 0, then both `w0 & w1` and `w2 & w1` are computed. -/
+def copyCircuit : Circuit :=
+  ⟨{ numWords := 5, pubIoWords := [0, 1],
+     andRows := [SlabAndRow.eqLin (SlabLin.word 2) (SlabLin.word 0), SlabKey.Small.andRow 0 1 3,
+       SlabKey.Small.andRow 2 1 4] }, []⟩
+
+#guard simCheck (Circuit.key (mergeCircuit copyCircuit).1) (Circuit.key copyCircuit) (mergeCircuit copyCircuit).2
+#guard (mergeCircuit copyCircuit).1.base.numWords == 3
 
 end Dsig.Compiler.SlabMerge
