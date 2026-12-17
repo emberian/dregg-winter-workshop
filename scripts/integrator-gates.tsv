@@ -204,6 +204,7 @@ sidecar	dsig-sidecar	test:measure	-	measure_bls12381_aggregate	heavy	BLS_N=512,1
 sidecar	panzk-passkey	test:proof_budget	-	-	heavy	-	--nocapture
 sidecar	panzk-passkey	test:hiding	-	-	heavy	-	-
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
+arxfloor	dsig-slab	lib	-	skip::	light	-	-
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
 intmul	dsig-slab	lib	-	slab_circuit::tests::	light	-	-
 intmul	dsig-slab	lib	-	word_ops::tests::lean_wprg_word_and_mul_	light	-	-
