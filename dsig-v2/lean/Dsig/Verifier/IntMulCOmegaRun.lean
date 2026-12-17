@@ -754,6 +754,62 @@ theorem gatherRun_eq (g r : Nat) (hg : g < (decode env.w).G) (hr : r < ((decode 
       rw [← hl.2, vec_add, List.take_left' (vec_length _ _ _)]
     exact e
 
+include hs0 hs1 in
+/-- **`omegaAt` pushes `Ω~(ρ_w)` group by group and run by run**: some entries, then
+`Σ_g Σ_r runVal g r` (by `segOmega_mle`, the extension of `segRuns.omega` at `ρ_w`). -/
+theorem omegaAt_eq (hL40 : t.s.length < 2 ^ 40) :
+    ∃ L : List F, IntMulC.omegaAt (H := Model env) t sb0 sb1 (UInt64.ofNat r2N) (UInt64.ofNat wcN) (UInt64.ofNat thN)
+        (UInt64.ofNat epN) (UInt64.ofNat rwN)
+      = St.mk (t.s ++ L ++ [sumTo (fun g => sumTo (fun r => runVal (decode env.w) env.g y η θ ρw g r)
+          ((decode env.w).Mg g)) (decode env.w).G]) t.d t.ok := by
+  have hG := G_lt hW
+  let S : Nat → F := fun j => sumTo (fun g => sumTo (fun r => runVal (decode env.w) env.g y η θ ρw g r)
+    ((decode env.w).Mg g)) j
+  unfold IntMulC.omegaAt
+  rw [gOf_eq, push_def]
+  have h := loop_pred (decode env.w).G (fun (t' : Tok env) (g : UInt64) =>
+      IntMulC.loop (2 * IntMulC.kOf (Model env) (IntMulC.grp (Model env) g) + IntMulC.jOf (Model env) (IntMulC.grp (Model env) g))
+        (fun (t'' : Tok env) r => IntMulC.gatherRun (H := Model env) sb0 sb1 (UInt64.ofNat r2N) (UInt64.ofNat wcN)
+          (UInt64.ofNat thN) (UInt64.ofNat epN) (UInt64.ofNat rwN) t'' g r) 0 t') (fun j (t' : Tok env) => ∃ L : List F,
+      t' = St.mk (t.s ++ L ++ [S j]) t.d t.ok ∧ L.length ≤ j * 2 ^ 28) (by omega)
+    ({ t with s := t.s ++ [((zero : Model env) : F)] } : St F) ⟨[], by simp only [List.append_nil]; rfl, by simp⟩ ?step
+  · obtain ⟨L, hL', _⟩ := h
+    exact ⟨L, hL'⟩
+  intro j b hj ⟨L, hb, hlen⟩
+  have hK := K_lt hW j hj; have hJ := J_lt hW j hj
+  rw [kOf_eq hW j hj, jOf_eq hW j hj, u_two, ← UInt64.ofNat_add]
+  have hjL : j * 2 ^ 28 ≤ 2 ^ 38 := by
+    have := Nat.mul_le_mul_right (2 ^ 28) (show j ≤ 2 ^ 10 by omega); omega
+  have hi := loop_pred (2 * ((decode env.w).grp j).K + ((decode env.w).grp j).J)
+    (fun (t'' : Tok env) r => IntMulC.gatherRun (H := Model env) sb0 sb1 (UInt64.ofNat r2N) (UInt64.ofNat wcN)
+          (UInt64.ofNat thN) (UInt64.ofNat epN) (UInt64.ofNat rwN) t'' (UInt64.ofNat j) r) (fun i (t'' : Tok env) =>
+      ∃ L' : List F, t'' = St.mk (t.s ++ L' ++ [add (S j) (sumTo (fun r => runVal (decode env.w) env.g y η θ ρw j r) i)])
+        t.d t.ok ∧ L'.length ≤ j * 2 ^ 28 + i * 2 ^ 15) (by omega) b
+    ⟨L, by rw [hb]; show _ = St.mk _ _ _; rw [show sumTo (fun r => runVal (decode env.w) env.g y η θ ρw j r) 0 = zero from rfl,
+      add_zero], by rw [Nat.zero_mul, Nat.add_zero]; exact hlen⟩ ?inner
+  · obtain ⟨L', hb', hlen'⟩ := hi
+    refine ⟨L', hb', ?_⟩
+    have h1 : 2 * ((decode env.w).grp j).K + ((decode env.w).grp j).J ≤ 3 * 2 ^ 10 := by omega
+    have h2 := Nat.mul_le_mul_right (2 ^ 15) h1
+    have h3 : 3 * 2 ^ 10 * 2 ^ 15 ≤ 2 ^ 28 := by decide
+    rw [Nat.add_mul, Nat.one_mul]
+    exact Nat.le_trans hlen' (Nat.add_le_add_left (Nat.le_trans h2 h3) _)
+  intro i c hi' ⟨L', hc, hlen'⟩
+  have hiB : i * 2 ^ 15 ≤ 3 * 2 ^ 25 := by
+    have := Nat.mul_le_mul_right (2 ^ 15) (show i ≤ 3 * 2 ^ 10 by omega); omega
+  have hpre : t.s <+: c.s := by rw [hc, List.append_assoc]; exact List.prefix_append _ _
+  have hcl : c.s.length < 2 ^ 41 := by rw [hc]; simp; omega
+  obtain ⟨L'', he, hl''⟩ := gatherRun_eq hW c (hR.mono hpre) hcl sb0 sb1 hs0 hs1 j i hj hi'
+  refine ⟨L' ++ [add (S j) (sumTo (fun r => runVal (decode env.w) env.g y η θ ρw j r) i)] ++ L'', ?_, by simp; omega⟩
+  rw [he, hc, top_eq (St.mk (t.s ++ L') t.d t.ok) _ (by simp; omega)]
+  show St.mk _ _ _ = St.mk _ _ _
+  simp only [List.append_assoc, add_assoc]
+  rfl
+
 end Gather
 
 end Dsig.Verifier.IntMulCOmegaRun
+
+#assert_std_axioms Dsig.Verifier.IntMulCOmegaRun.omega_mle Dsig.Verifier.IntMulCOmegaRun.segOmega_mle
+  Dsig.Verifier.IntMulCOmegaRun.decode_OK Dsig.Verifier.IntMulCOmegaRun.gatherRun_eq
+  Dsig.Verifier.IntMulCOmegaRun.omegaAt_eq
