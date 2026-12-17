@@ -170,14 +170,14 @@ set_option maxHeartbeats 1600000 in
     bytes, an executable check. `ser` is the runtime's serialization. -/
 theorem executes {elf : ByteArray} (c : Certificate elf) (tok : Token w)
     (ser : Serialized n b w srcW dstW) (sys : SyscallHandler) (cu : Int64) (fuel : Nat)
-    (budget : 76 ≤ cu.toInt) :
-    ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu) =
+    (budget : 76 ≤ cu.toInt) (r2 : UInt64 := 0) :
+    ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu r2) =
         .halt .ok out ∧
       out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
       Serialized n out.mem.input.data w srcOutW dstOutW ∧
       ∀ j, ¬within64 160 j → ¬within64 10664 j → out.mem.input.data.get! j = b.get! j := by
   have input := ownerInput tok ser
-  have run := c.scenario input.guard sys cu fuel budget
+  have run := c.scenario input.guard sys cu fuel budget r2
   have stores : (transfer b 0x200001000).data =
       write64 (write64 b 160 (readU64LE b 160 - U (w amountW))) 10664
         (readU64LE b 10664 + U (w amountW)) := by
@@ -367,8 +367,9 @@ private theorem view_out (w : Nat → Word) (i : Nat) (hi : i < 68) :
     are unchanged. -/
 theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports s x t)
     {elf : ByteArray} (c : Certificate elf) {n : UInt64} {b : ByteArray} (ser : Input n b s x)
-    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt) :
-    ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu) =
+    (sys : SyscallHandler) (cu : Int64) (fuel : Nat) (budget : 76 ≤ cu.toInt)
+    (r2 : UInt64 := 0) :
+    ∃ out, runFuel c.prog sys (fuel + 76) (MainnetBench.scenarioVm c.image c.prog b cu r2) =
         .halt .ok out ∧
       out.getReg 0 = 0 ∧ out.cu = cu - 76 ∧
       Input n out.mem.input.data t x ∧
@@ -379,7 +380,7 @@ theorem relation_executes {s x t : List Word} (rel : Relation transferStep ports
     Serialized.congr (fun j hj => (view_in w (0 + j) (by omega)).symm)
       (fun j hj => (view_in w (31 + j) (by omega)).symm)
       (fun j hj => (view_in w (62 + j) (by omega)).symm) ser
-  obtain ⟨out, run, r0, left, post, frame⟩ := executes c tok pre sys cu fuel budget
+  obtain ⟨out, run, r0, left, post, frame⟩ := executes c tok pre sys cu fuel budget r2
   refine ⟨out, run, r0, left, ?_, frame⟩
   exact Serialized.congr
     (fun j hj => by rw [view_out w (0 + j) (by omega), ite_eq_left (by omega), Nat.zero_add])
