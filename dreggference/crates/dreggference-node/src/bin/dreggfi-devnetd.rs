@@ -49,6 +49,9 @@ mod pool_deployment;
 mod helius;
 #[path = "devnet/native_history.rs"]
 mod native_history;
+#[cfg(feature = "pool5-pair-lab")]
+#[path = "devnet/joinsplit_pair.rs"]
+mod joinsplit_pair;
 #[path = "devnet/joinsplit_wire.rs"]
 mod joinsplit_wire;
 #[path = "devnet/crank.rs"]
@@ -1041,6 +1044,8 @@ struct MirrorSnapshot {
 }
 
 struct DaemonState {
+    #[cfg(feature = "pool5-pair-lab")]
+    pair_enabled: bool,
     state_dir: PathBuf,
     cfg: DevnetConfig,
     min_tier: SolanaSecurityTier,
@@ -2930,9 +2935,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
     let wsol_id = Address::from_str(&wsol_cfg.mint).unwrap().to_bytes();
     let usdc_id = Address::from_str(&usdc_cfg.mint).unwrap().to_bytes();
     let dregg_id = Address::from_str(&dregg_cfg.mint).unwrap().to_bytes();
-    (
-        200,
-        json!({
+    let mut status = json!({
             "network": network,
             "rpc_url": DEFAULT_RPC_URL,
             "min_security_tier": min_tier_label,
@@ -2941,7 +2944,6 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "col_dispute_program_id": col_dispute_program_id,
             "pool5_pda": pool5_pda,
             "pool_id": pool_id,
-            "joinsplit_wire": "DRGJSB01",
             "direct_joinsplit_vk_digest": direct_joinsplit,
             "spine_joinsplit_vk_digest": hex_encode(&pool5_joinsplit_vk(POOL_DEPTH).unwrap().1),
             "coreceipt_funding_vk_digest": coreceipt_funding,
@@ -2997,8 +2999,13 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             "pqtlsn_committee": pqtlsn_committee_json,
             "fiat_escrows": fiat_escrows_json,
             "cross_layer_spent_l1_nullifiers": cross_layer_count,
-        }),
-    )
+        });
+    status["joinsplit_wire"] = json!("DRGJSB01");
+    #[cfg(feature = "pool5-pair-lab")]
+    if state.lock().unwrap().pair_enabled {
+        status["joinsplit_pair_wire"] = json!(joinsplit_pair::WIRE);
+    }
+    (200, status)
 }
 
 /// PoI association witness for one leaf, collected under the state lock and serialized after.
@@ -4481,6 +4488,8 @@ fn parse_relay_request(
 
 /// Copy just the policy and public commitments needed for expensive host verification.
 struct JoinSplitContext {
+    #[cfg(feature = "pool5-pair-lab")]
+    pair_enabled: bool,
     settlement: JoinSplitSettlement,
     input_tree: LeafTree,
     pool_scope: [u8; 32],
@@ -4527,6 +4536,8 @@ fn joinsplit_context(
         .map_err(|e| (400, json!({"error": e})))?;
     st.check_local_inputs_unspent([stmt.nf0, stmt.nf1])?;
     Ok(JoinSplitContext {
+        #[cfg(feature = "pool5-pair-lab")]
+        pair_enabled: st.pair_enabled,
         settlement,
         input_tree,
         pool_scope,
@@ -4535,6 +4546,17 @@ fn joinsplit_context(
         roots: st.association_roots_of(input_tree),
         poi_depth: st.cfg.poi_depth,
     })
+}
+
+fn same_joinsplit_policy(current: &JoinSplitContext, verified: &JoinSplitContext) -> bool {
+    #[cfg(feature = "pool5-pair-lab")]
+    if current.pair_enabled != verified.pair_enabled {
+        return false;
+    }
+    current.settlement == verified.settlement && current.input_tree == verified.input_tree
+        && current.pool_scope == verified.pool_scope && current.roots == verified.roots
+        && current.min_tier.tag() == verified.min_tier.tag() && current.relayer == verified.relayer
+        && current.poi_depth == verified.poi_depth
 }
 
 /// Recheck under the settlement lock. A newly sanctioned leaf must invalidate even a
@@ -4546,10 +4568,7 @@ fn recheck_joinsplit(
     verified: &JoinSplitContext,
 ) -> Result<LeafTree, (u16, Value)> {
     let current = joinsplit_context(st, req, settlement)?;
-    if current.input_tree != verified.input_tree || current.roots != verified.roots
-        || current.min_tier.tag() != verified.min_tier.tag() || current.relayer != verified.relayer
-        || current.poi_depth != verified.poi_depth
-    {
+    if !same_joinsplit_policy(&current, verified) {
         return Err((409, json!({"error": "JoinSplit policy or roots changed during verification"})));
     }
     let stmt = &req.stmt;
@@ -4567,7 +4586,7 @@ fn verify_joinsplit_request(
     ctx: &JoinSplitContext,
     req: &JoinSplitRequest,
     body: &Value,
-    associations: Option<[&[u8]; 2]>,
+    associations: Option<joinsplit_wire::Evidence<'_>>,
 ) -> Result<(), (u16, Value)> {
     let stmt = &req.stmt;
     let pool_scope = ctx.pool_scope;
@@ -4599,8 +4618,27 @@ fn verify_joinsplit_request(
         return Err((400, json!({"error": format!("Pool5JoinSplit host verification failed: {e:?}")})));
     }
 
-    // Require MANDATORY Zero-Wait Qrom128 Association-Set Proof-of-Innocence proofs (exact count 2,
-    // explicit `poi_mode == Both`, exact current clean_assoc_root & bad_gap_root, `#8`)!
+    // Only the separately framed lab route can select the pinned paired
+    // receiver. Both paths consume the same already verified JoinSplit.
+    let associations = match associations {
+        #[cfg(feature = "pool5-pair-lab")]
+        Some(joinsplit_wire::Evidence::Pair(pair)) => {
+            if body["association_profile"] != joinsplit_pair::PROFILE_NAME
+                || body["poi_mode"] != "Both" || body.get("association_proofs").is_some()
+                || getu64_field(body, "relayer_fee") != Ok(stmt.relayer_fee)
+                || getu64_field(body, "public_withdraw_amount") != Ok(stmt.public_withdraw_amount)
+            {
+                return Err((400, json!({"error": "inconsistent paired JoinSplit metadata"})));
+            }
+            return joinsplit_pair::verify(ctx, req, pair).map_err(|e| (400, json!({"error": e})));
+        }
+        Some(joinsplit_wire::Evidence::Independent(pair)) => Some(pair),
+        None => None,
+    };
+    if body.get("association_profile").is_some() {
+        return Err((400, json!({"error": "unexpected paired association profile"})));
+    }
+    // Default policy requires two independent Qrom128 association proofs.
     let req_mode = match body.get("poi_mode").map(parse_poi_mode) {
         Some(Ok(PoiMode::Both)) => PoiMode::Both,
         Some(Ok(other)) => {
@@ -4704,7 +4742,7 @@ fn verify_before_settlement<'a>(
     req: &JoinSplitRequest,
     body: &Value,
     settlement: JoinSplitSettlement,
-    associations: Option<[&[u8]; 2]>,
+    associations: Option<joinsplit_wire::Evidence<'_>>,
 ) -> Result<(std::sync::MutexGuard<'a, DaemonState>, LeafTree), (u16, Value)> {
     let ctx = joinsplit_context(&state.lock().unwrap(), req, settlement)?;
     verify_joinsplit_request(&ctx, req, body, associations)?;
@@ -4857,7 +4895,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
 }
 
 fn handle_joinsplit_payload(
-    state: &Arc<Mutex<DaemonState>>, body: &Value, proofs: Option<[&[u8]; 3]>,
+    state: &Arc<Mutex<DaemonState>>, body: &Value, proofs: Option<(&[u8], joinsplit_wire::Evidence<'_>)>,
 ) -> (u16, Value) {
     let settlement = match JoinSplitSettlement::parse(
         body.get("settlement_mode")
@@ -4867,11 +4905,11 @@ fn handle_joinsplit_payload(
         Some(s) => s,
         None => return (400, json!({"error": "settlement_mode must be layerless_spine or direct_l1"})),
     };
-    let (req, pair) = match parse_relay_request(body, settlement, proofs.map(|p| p[0])) {
+    let (req, pair) = match parse_relay_request(body, settlement, proofs.map(|p| p.0)) {
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let (mut st, input_tree) = match verify_before_settlement(state, &req, body, settlement, proofs.map(|p| [p[1], p[2]])) {
+    let (mut st, input_tree) = match verify_before_settlement(state, &req, body, settlement, proofs.map(|p| p.1)) {
         Ok(t) => t,
         Err(e) => return e,
     };
@@ -7779,9 +7817,19 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
                 None => (404, json!({"error": "unknown or expired receipt pickup token"})),
             }
         }
+        #[cfg(feature = "pool5-pair-lab")]
+        ("POST", "/v1/relay/joinsplit") if raw_body.starts_with(joinsplit_pair::WIRE.as_bytes()) => {
+            let enabled = state.lock().unwrap().pair_enabled;
+            match joinsplit_wire::decode_pair(&raw_body, enabled) {
+                Ok((body, spend, pair)) => handle_joinsplit_payload(&state, &body, Some((spend, pair))),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
         ("POST", "/v1/relay/joinsplit") if raw_body.starts_with(joinsplit_wire::MAGIC) => {
             match joinsplit_wire::decode(&raw_body) {
-                Ok((body, proofs)) => handle_joinsplit_payload(&state, &body, Some(proofs)),
+                Ok((body, [spend, first, second])) => handle_joinsplit_payload(
+                    &state, &body, Some((spend, joinsplit_wire::Evidence::Independent([first, second]))),
+                ),
                 Err(e) => (400, json!({"error": e})),
             }
         }
@@ -7985,6 +8033,13 @@ fn cmd_serve(
     let cfg_raw = fs::read_to_string(state_dir.join("config.json"))
         .map_err(|e| format!("failed to read config.json: {e}"))?;
     let mut cfg: DevnetConfig = serde_json::from_str(&cfg_raw).map_err(|e| e.to_string())?;
+    #[cfg(feature = "pool5-pair-lab")]
+    let pair_enabled = {
+        let operator = std::env::var_os("DREGGFI_JOINSPLIT_PAIR_WIRE")
+            .map(|s| s.into_string().map_err(|_| "invalid paired wire setting"))
+            .transpose()?;
+        joinsplit_pair::enabled(operator.as_deref(), cfg.pool_depth, cfg.poi_depth, cfg.joinsplit_vk_pda.is_some())?
+    };
     if let Some(u) = rpc_override {
         cfg.rpc_url = u.to_string();
     }
@@ -8066,6 +8121,8 @@ fn cmd_serve(
     };
     let min_tier = relay_tier(ps.min_security_tier(), operator.as_deref())?;
     let state = Arc::new(Mutex::new(DaemonState {
+        #[cfg(feature = "pool5-pair-lab")]
+        pair_enabled,
         state_dir: state_dir.to_path_buf(),
         cfg: cfg.clone(),
         min_tier,
@@ -8708,6 +8765,8 @@ mod tests {
         let spine = SpineLeafMirror::replay(&cfg, &[]).unwrap();
         let pqtlsn_committee = PinnedPqTlsnCommittee::load(dir.path(), None).unwrap();
         let state = Arc::new(Mutex::new(DaemonState {
+            #[cfg(feature = "pool5-pair-lab")]
+            pair_enabled: false,
             state_dir: dir.path().to_path_buf(),
             cfg,
             min_tier: SolanaSecurityTier::Standard128,
