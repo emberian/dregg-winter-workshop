@@ -232,7 +232,7 @@ theorem executes {elf : ByteArray} (c : Certificate elf) (tok : Token w)
         data := fun i hi => by
           by_cases at8 : i = 8
           · subst at8
-            exact read_debit _ _ _ (by omega)
+            exact read_debit _ _ _ (by omega) (by omega)
           · rw [read_after _ _ _ _ (by omega) (by omega),
               show srcOutW + 1 + i = srcOutW + (1 + i) by omega, sf (1 + i) (by omega) (by omega),
               show srcW + (1 + i) = srcW + 1 + i by omega]

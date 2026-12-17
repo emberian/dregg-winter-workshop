@@ -88,10 +88,11 @@ def frameRows (out pre : Nat) : List WordAndRow :=
   ((List.range 31).filter (· ≠ 9)).map fun j => WordAndRow.eqLin (wd (out + j)) (wd (pre + j))
 
 /-- Image `o` is a live, non-executable data account of 165 bytes owned by the
-    token program, whose last data word holds only five bytes. `helper` is a
-    solved word for the lamport bound. -/
-def imageRows (o helper : Nat) : List WordAndRow :=
-  addRows helper oneW o ++
+    token program, whose last data word holds only five bytes. `one` is the
+    word holding the constant one and `helper` a solved word for the lamport
+    bound. -/
+def imageRows (one o helper : Nat) : List WordAndRow :=
+  addRows helper one o ++
   [WordAndRow.eqLin (wd (o + 22)) (WordLin.const 0#64),
    ⟨wd (o + 21), WordLin.const 0xffffff0000000000#64, WordLin.const 0#64⟩] ++
   (List.range 4).map (fun i => WordAndRow.eqLin (wd (o + 23 + i)) (WordLin.const (programWord i)))
@@ -106,7 +107,7 @@ def tokenRows : List WordAndRow :=
   [⟨WordLin.shift (srcW + 14) (.srl 32), WordLin.const 0xffff#64, WordLin.const 1#64⟩,
    ⟨WordLin.shift (dstW + 14) (.srl 32), WordLin.const 0xff#64, WordLin.const 1#64⟩,
    ⟨wd (srcW + 10), WordLin.const 0xff#64, WordLin.const 0#64⟩] ++
-  imageRows srcW 134 ++ imageRows dstW 135 ++
+  imageRows oneW srcW 134 ++ imageRows oneW dstW 135 ++
   addRows (srcOutW + 9) amountW (srcW + 9) ++
   [wrapAdd (dstW + 9) amountW (dstOutW + 9)] ++
   frameRows srcOutW srcW ++ frameRows dstOutW dstW
@@ -147,11 +148,11 @@ structure Token (w : Nat → Word) : Prop where
   srcFrame : ∀ j, j < 31 → j ≠ 9 → w (srcOutW + j) = w (srcW + j)
   dstFrame : ∀ j, j < 31 → j ≠ 9 → w (dstOutW + j) = w (dstW + j)
 
-private theorem forall_range_map {n : Nat} {f : Nat → WordAndRow} {w : Nat → Word} :
+theorem forall_range_map {n : Nat} {f : Nat → WordAndRow} {w : Nat → Word} :
     (∀ r ∈ (List.range n).map f, r.Sat w) ↔ ∀ i, i < n → (f i).Sat w := by
   simp only [List.mem_map, List.mem_range, forall_exists_index, and_imp, forall_apply_eq_imp_iff₂]
 
-private theorem frameRows_iff {out pre : Nat} {w : Nat → Word} :
+theorem frameRows_iff {out pre : Nat} {w : Nat → Word} :
     (∀ r ∈ frameRows out pre, r.Sat w) ↔ ∀ j, j < 31 → j ≠ 9 → w (out + j) = w (pre + j) := by
   unfold frameRows
   constructor
@@ -164,15 +165,15 @@ private theorem frameRows_iff {out pre : Nat} {w : Nat → Word} :
     simp only [WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word]
     exact h j (List.mem_range.1 lt) (by simpa using ne)
 
-private theorem imageRows_sound {o helper : Nat} {w : Nat → Word} (one : w oneW = 1#64)
-    (h : ∀ r ∈ imageRows o helper, r.Sat w) : Image w o := by
+theorem imageRows_sound {one o helper : Nat} {w : Nat → Word} (unit : w one = 1#64)
+    (h : ∀ r ∈ imageRows one o helper, r.Sat w) : Image w o := by
   simp only [imageRows, List.forall_mem_append, List.forall_mem_cons, List.not_mem_nil,
     false_imp_iff, implies_true, and_true, forall_range_map, addRows_iff,
     WordAndRow.sat_eqLin_iff, wd, WordLin.eval_word, WordLin.eval_const] at h
   obtain ⟨⟨live, exec, tail⟩, program⟩ := h
   rw [WordAndRow.sat_iff] at tail
   simp only [WordLin.eval_const, WordLin.eval_word] at tail
-  have unit : (w oneW).toNat = 1 := by rw [one]; rfl
+  have u : (w one).toNat = 1 := by rw [unit]; rfl
   exact ⟨by omega, exec, tail, program⟩
 
 /-- **Every satisfying trace is a Token transfer.** -/

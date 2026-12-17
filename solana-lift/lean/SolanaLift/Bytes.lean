@@ -58,28 +58,32 @@ theorem byte_of_mask (b : ByteArray) (i k s : Nat) (m c : Word) (v : UInt8) (x :
   congr 1
   omega
 
-/-! ## The two balance stores -/
+/-! ## The two balance stores
 
-theorem read_after (b : ByteArray) (x y : UInt64) (p : Nat)
-    (h₁ : p + 8 ≤ 160 ∨ 168 ≤ p) (h₂ : p + 8 ≤ 10664 ∨ 10672 ≤ p) :
-    readU64LE (write64 (write64 b 160 x) 10664 y) p = readU64LE b p := by
+The token paths write two balance words: Transfer at 160 and 10664,
+TransferChecked at 160 and 21088. -/
+
+theorem read_after {i j : Nat} (b : ByteArray) (x y : UInt64) (p : Nat)
+    (h₁ : p + 8 ≤ i ∨ i + 8 ≤ p) (h₂ : p + 8 ≤ j ∨ j + 8 ≤ p) :
+    readU64LE (write64 (write64 b i x) j y) p = readU64LE b p := by
   unfold write64
-  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 10664 + 8 ≤ p ∨ p + 8 ≤ 10664; omega),
-    Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 160 + 8 ≤ p ∨ p + 8 ≤ 160; omega)]
+  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change j + 8 ≤ p ∨ p + 8 ≤ j; omega),
+    Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change i + 8 ≤ p ∨ p + 8 ≤ i; omega)]
 
-theorem get_after (b : ByteArray) (x y : UInt64) (p : Nat)
-    (h₁ : p < 160 ∨ 168 ≤ p) (h₂ : p < 10664 ∨ 10672 ≤ p) :
-    (write64 (write64 b 160 x) 10664 y).get! p = b.get! p := by
+theorem get_after {i j : Nat} (b : ByteArray) (x y : UInt64) (p : Nat)
+    (h₁ : p < i ∨ i + 8 ≤ p) (h₂ : p < j ∨ j + 8 ≤ p) :
+    (write64 (write64 b i x) j y).get! p = b.get! p := by
   rw [write64_outside _ _ (by unfold within64; omega), write64_outside _ _ (by unfold within64; omega)]
 
-theorem read_debit (b : ByteArray) (x y : UInt64) (size : 168 ≤ b.size) :
-    readU64LE (write64 (write64 b 160 x) 10664 y) 160 = x := by
+theorem read_debit {i j : Nat} (b : ByteArray) (x y : UInt64) (apart : i + 8 ≤ j ∨ j + 8 ≤ i)
+    (size : i + 8 ≤ b.size) :
+    readU64LE (write64 (write64 b i x) j y) i = x := by
   unfold write64
-  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change 10664 + 8 ≤ 160 ∨ 160 + 8 ≤ 10664; omega)]
-  exact read64_write64 b 160 x size
+  rw [Ir.readU64LE_writeBytesLE_disjoint _ _ _ _ _ (by change j + 8 ≤ i ∨ i + 8 ≤ j; omega)]
+  exact read64_write64 b i x size
 
-theorem read_credit (b : ByteArray) (x y : UInt64) (size : 10672 ≤ b.size) :
-    readU64LE (write64 (write64 b 160 x) 10664 y) 10664 = y :=
-  read64_write64 _ 10664 y (by rw [write64_size]; exact size)
+theorem read_credit {i j : Nat} (b : ByteArray) (x y : UInt64) (size : j + 8 ≤ b.size) :
+    readU64LE (write64 (write64 b i x) j y) j = y :=
+  read64_write64 _ j y (by rw [write64_size]; exact size)
 
 end SolanaLift
