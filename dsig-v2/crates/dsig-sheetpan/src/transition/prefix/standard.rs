@@ -144,12 +144,7 @@ struct Compiled {
     query: Query,
     coords: Vec<BinExt>,
     public: Vec<u64>,
-    state: [u64; 25],
-    claim: Claim,
-    calls: usize,
     taps: [usize; 3],
-    residual: [BinExt; 2],
-    alpha: BinExt,
 }
 
 fn compile(
@@ -180,7 +175,7 @@ fn compile_mode(
     let (size, mut public) = packed_header(child, &digest, pins);
     let header = public.len();
     let compact = child.pcs.bit_vars == 27;
-    let mut segments = successor::segments(13, true);
+    let mut segments = successor::segments(13);
     segments.extend([
         ("kg", SEGMENT_VARS),
         (
@@ -412,8 +407,6 @@ fn compile_mode(
         }
         append_query(&mut public, &coords, [correction, weight]);
     }
-    let alpha = read(&words[layout.word_range(main)], s.alpha_in);
-    let (state, calls) = rec.checkpoint();
     let claim = (ports.point, ports.value);
     let from = Incoming {
         tape: Origin::Joined(rec, dst),
@@ -434,14 +427,13 @@ fn compile_mode(
     };
     let mut assembly = successor::assemble_in(
         &child.pcs,
-        state,
         &claim,
         &input.op,
         scope,
         layout,
         words,
         spec,
-        Some(from),
+        from,
         if step { Some(&mut append) } else { None },
     )?;
     match phase {
@@ -484,12 +476,7 @@ fn compile_mode(
         query,
         coords,
         public,
-        state,
-        claim,
-        calls,
         taps,
-        residual: [target, weight],
-        alpha,
     })
 }
 fn append_query(out: &mut Vec<u64>, coords: &[BinExt], response: [BinExt; 2]) {
@@ -549,85 +536,6 @@ impl ProjectedVerifier<'_, '_> {
         Ok((outputs, compiled))
     }
 
-    /// Compare the independently derived verifier state and table evaluation
-    /// against a complete native execution. Neither proving nor verification
-    /// depends on this diagnostic.
-    pub fn check_wiring(&self, expected: State, source: &[u8]) -> Result<String, StepError> {
-        let (outputs, c) = self.assemble(expected, source)?;
-        let mut r = Reader::new(source);
-        r.tag(MAGIC).ok_or(StepError::Codec)?;
-        read_outputs(&mut r, outputs.len(), expected)?;
-        let wire = r.rest();
-        let (state, claim, _) = self
-            .child
-            .key
-            .inspect(&self.child.values(&outputs)?, wire)
-            .map_err(StepError::Verifier)?;
-        if c.state != state || c.claim != claim {
-            return Err(StepError::Verifier(format!(
-                "differential: state={} point={} value={}",
-                c.state == state,
-                c.claim.0 == claim.0,
-                c.claim.1 == claim.1
-            )));
-        }
-        // Independent reference evaluation on the native transcript.
-        // Compare both scalars before the inner equation, not just its result.
-        let input = Input::read(&mut Reader::new(wire), false)?;
-        let pins = self.child.values(&outputs)?;
-        let child = &self.child.key;
-        let mut native = BinTranscript::new(child.label());
-        let mut sv = SlabVerifier::new_with_params(
-            child.layout.clone(),
-            &input.op.commitment,
-            child.pcs.clone(),
-            &child.statement(&pins),
-            &mut native,
-        )
-        .map_err(|e| StepError::Verifier(reason(e)))?;
-        sv.run(&child.keccak[0], &input.kg, &mut native)
-            .map_err(|e| StepError::Verifier(reason(e)))?;
-        sv.run(&child.lookup, &input.lookup, &mut native)
-            .map_err(|e| StepError::Verifier(reason(e)))?;
-        let prior: [Claim; 4] = sv.take_claims().try_into().map_err(|_| StepError::Codec)?;
-        let co = UnifiedStepCo {
-            spec: &child.spec,
-            vk_digest: child.spec.spec_digest(),
-            dynamic_values: &pins,
-            prior_claims: &prior,
-        };
-        native.absorb_word(b"run", 2);
-        let (target, weight) = co
-            .verify_prefix(&child.layout, &input.unified, &mut native)
-            .map_err(|e| StepError::Verifier(reason(e)))?;
-        let reference =
-            claims::subtract_prior(&prior, c.alpha, &claim.0, [target, weight(&claim.0)]);
-        if reference != c.residual {
-            return Err(StepError::Verifier(
-                "projected target or weight mismatch".into(),
-            ));
-        }
-        self.key
-            .spec
-            .check_witness(
-                &Bits {
-                    layout: &self.key.layout,
-                    words: &c.assembly.words,
-                },
-                &c.public,
-            )
-            .map_err(StepError::Verifier)?;
-        Ok(format!(
-            "matched claim, state, target and weight, vars={} prefix_calls={} all_calls={} pins={} public_coords={} ranges={}",
-            self.key.layout.bit_vars(),
-            c.calls,
-            self.key.spec.transcript.as_ref().unwrap().t_calls,
-            c.public.len(),
-            self.query.len(),
-            self.key.spec.link_ranges.len()
-        ))
-    }
-
     pub fn prove(
         &self,
         expected: State,
@@ -651,9 +559,6 @@ impl ProjectedVerifier<'_, '_> {
         Ok(w.finish())
     }
 
-    pub fn query_bytes(&self) -> usize {
-        self.query.len() * 40
-    }
     pub fn verify_outputs(&self, expected: &[State], packet: &[u8]) -> Result<(), StepError> {
         let tip = *expected.last().ok_or(StepError::Codec)?;
         self.decide(tip, Some(expected), packet)
