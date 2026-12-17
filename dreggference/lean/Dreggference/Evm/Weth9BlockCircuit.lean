@@ -20,11 +20,11 @@ code (`Dsig.Compiler.SlabKey.Canon`): `blockCanon` is that rewriting.
 ## Words
 
 Public: the state root before (words 0-3) and after (4-7), then per slot the address of its
-holder (four words, in slot order), then per transfer its call value and amount (eight words):
-`8 + 4 * slots + 8 * transfers` words. A transfer's sixteen call words (value, caller, amount,
-recipient) are its value, its sender's slot's holder address, its amount and its recipient's
-slot's holder address (`blockCall`), so two transfers by one holder read the same address words.
-The state roots between transfers are not public.
+holder (four words, in slot order), then per transfer its call value, amount and the gas its call
+starts with (twelve words): `8 + 4 * slots + 12 * transfers` words (`pubLen`). A transfer's twenty
+call words (value, caller, amount, recipient, gas: `blockCall`) are its value, its sender's slot's
+holder address, its amount, its recipient's slot's holder address and its gas, so two transfers
+by one holder read the same address words. The state roots between transfers are not public.
 
 Chosen by the prover, all allocated before any row, in this order:
 
@@ -46,7 +46,10 @@ Every later word is defined by a row.
    of a slot is its word before the block until a transfer writes it, then that transfer's
    written word. No row links consecutive transfers: they read the same witness words. So each
    slot has one read (its word before the block, at the opened path) and one write (its last
-   word).
+   word). Each transfer also has the rows `Weth9.transfer_of_gas` needs on its own words: each
+   written word differs from the word read and is not zero (`differW`), and its gas is at least
+   `Weth9Tx.transferGas` (`atLeastW`). A word read is not zero because it is either a slot's word
+   before the block, which its storage write says, or an earlier transfer's written word.
 2. Per slot, its trie key (`Weth9Tx.slotKeyW`, Keccak-256 of the slot words), and one storage
    write (`TrieKey.updateBodyK`) from its word before the block to its last word, between
    consecutive storage roots. For every pair of slots the two trie keys differ
@@ -55,6 +58,10 @@ Every later word is defined by a row.
    it linear.
 3. One account update (`TrieCircuit.acctBodyW`) between the two state roots, the account's
    storage root moving from the first storage root to the last.
+
+What a block holds: each transfer is its own transaction, so it runs on storage as at its start
+with both its slots cold. A transfer that empties a balance, pays an empty balance, moves zero or
+pays itself has no witness.
 
 ## Statements
 
@@ -96,9 +103,6 @@ theorem linsVal_nv (w : Nat → BitVec 64) (ws : List WWord) : linsVal w (ws.map
 theorem pubNat_seg (w : Nat → BitVec 64) (ws : List WWord) (k : Nat) :
     pubNat (ws.map (·.val w)) k = nv w (seg ws (4 * k) 4) := by
   simp [pubNat, nv, seg, List.map_take, List.map_drop]
-
-theorem wb_length (w : Nat → BitVec 64) (ws : List WWord) (h : ws.length = 4) : (wb w ws).length = 32 := by
-  simp [wb, wordBytes_length, h]
 
 /-- `n` words: `ws` when it has `n` words. -/
 def mkVec (n : Nat) (ws : List WWord) : WVec n :=
@@ -184,9 +188,10 @@ def stubLen (us : List TrieKey.UpdateK) : Nat := (us.map fun U => 64 * U.shape.l
 
 /-! ## The circuit -/
 
-/-- The sixteen call words of a transfer from the holder with address words `fa` to the holder
-with `fb`: its value (`vo`'s first four words), `fa`, its amount (`vo`'s next four), `fb`. -/
-def callGroups (vo fa fb : List WWord) : List (List WWord) := [vo.take 4, fa, seg vo 4 4, fb]
+/-- The twenty call words of a transfer from the holder with address words `fa` to the holder
+with `fb`: its value (`vo`'s first four words), `fa`, its amount (`vo`'s next four), `fb`, the gas
+its call starts with (`vo`'s last four). -/
+def callGroups (vo fa fb : List WWord) : List (List WWord) := [vo.take 4, fa, seg vo 4 4, fb, seg vo 8 4]
 
 /-- The 52 words of one transfer's execution, in `transferSpec`'s thirteen groups: the call words
 (value, caller, amount, recipient), the sender's and the recipient's slot, the two words read,
@@ -195,8 +200,10 @@ def exGroups (vo fa fb sa sb ca cb oa ob rt : List WWord) : List (List WWord) :=
   [vo.take 4, fa, seg vo 4 4, fb, sa, sb, ca, cb, sa, oa, sb, ob, rt]
 
 /-- The transfers' rows. `addr` holds each slot's holder address words and `slotA` its slot
-words; `vo` and `out` are the remaining value and amount words and written words; `cur` holds
-each slot's current word. Returns the slots' words after the last transfer. -/
+words; `vo` and `out` are the remaining value, amount and gas words and written words; `cur`
+holds each slot's current word. Per transfer: the path's rows, each written word differs from
+the word read and is not zero, and the gas is at least `Weth9Tx.transferGas`. Returns the slots'
+words after the last transfer. -/
 def stepsW (addr slotA : Array (List WWord)) :
     List WWord → List WWord → List (Nat × Nat) → Array (List WWord) → SlabM (Array (List WWord))
   | _, _, [], cur => pure cur
@@ -204,7 +211,12 @@ def stepsW (addr slotA : Array (List WWord)) :
     let _ ← pathBody transferSpec (mkVec _ (exGroups vo (addr.getD a []) (addr.getD b [])
       (slotA.getD a []) (slotA.getD b []) (cur.getD a []) (cur.getD b []) (out.take 4) (seg out 4 4)
       (seg out 8 4)).flatten)
-    stepsW addr slotA (vo.drop 8) (out.drop 12) ss
+    differW ((out.take 4).map (·.lin)) ((cur.getD a []).map (·.lin))
+    differW ((seg out 4 4).map (·.lin)) ((cur.getD b []).map (·.lin))
+    differW ((out.take 4).map (·.lin)) (constLins 0)
+    differW ((seg out 4 4).map (·.lin)) (constLins 0)
+    atLeastW ((seg vo 8 4).map (·.lin)) transferGas
+    stepsW addr slotA (vo.drop 12) (out.drop 12) ss
       ((cur.setIfInBounds a (out.take 4)).setIfInBounds b (seg out 4 4))
 
 /-- The slots' rows: each slot's trie key and its one storage write, between consecutive storage
@@ -229,9 +241,9 @@ def differAll : List (WVec 4) → SlabM Unit
   | [] => pure ()
   | k :: ks => do differOne k ks; differAll ks
 
-/-- The public words: the two state roots, each slot's holder address, each transfer's value and
-amount. -/
-def pubLen (P : BlockPlan) : Nat := 8 + 4 * P.slots.length + 8 * P.steps.length
+/-- The public words: the two state roots, each slot's holder address, each transfer's value,
+amount and gas. -/
+def pubLen (P : BlockPlan) : Nat := 8 + 4 * P.slots.length + 12 * P.steps.length
 
 /-- The rows after the public words. -/
 def blockBody (P : BlockPlan) (pub : WVec (pubLen P)) : SlabM Unit := do
@@ -262,7 +274,10 @@ theorem stepsW_noPub (addr slotA : Array (List WWord)) : ∀ (vo out : List WWor
     (cur : Array (List WWord)), NoPub (stepsW addr slotA vo out ss cur)
   | _, _, [], _ => NoPub.pure _
   | _, _, (_, _) :: ss, _ =>
-    NoPub.bind (pathBody_noPub _ _) fun _ => stepsW_noPub addr slotA _ _ ss _
+    NoPub.bind (pathBody_noPub _ _) fun _ => NoPub.bind (differW_noPub _ _) fun _ =>
+      NoPub.bind (differW_noPub _ _) fun _ => NoPub.bind (differW_noPub _ _) fun _ =>
+      NoPub.bind (differW_noPub _ _) fun _ => NoPub.bind (atLeastW_noPub _ _) fun _ =>
+      stepsW_noPub addr slotA _ _ ss _
 
 theorem slotsW_noPub (slotA cur0 fin : Array (List WWord)) : ∀ (sr st : List WWord)
     (us : List TrieKey.UpdateK) (j : Nat), NoPub (slotsW slotA cur0 fin sr st us j)
@@ -299,7 +314,7 @@ def semSteps (w : Nat → BitVec 64) (addr : Array (List WWord)) :
   | _, _, [] => []
   | vo, out, (a, b) :: ss =>
     ⟨a, b, ((callGroups vo (addr.getD a []) (addr.getD b [])).flatten).map (·.val w), nv w (out.take 4),
-      nv w (seg out 4 4)⟩ :: semSteps w addr (vo.drop 8) (out.drop 12) ss
+      nv w (seg out 4 4)⟩ :: semSteps w addr (vo.drop 12) (out.drop 12) ss
 
 theorem semSteps_length (w : Nat → BitVec 64) (addr : Array (List WWord)) :
     ∀ (vo out : List WWord) (ss : List (Nat × Nat)), (semSteps w addr vo out ss).length = ss.length
@@ -309,12 +324,12 @@ theorem semSteps_length (w : Nat → BitVec 64) (addr : Array (List WWord)) :
 theorem semSteps_calls (w : Nat → BitVec 64) (addr : Array (List WWord)) :
     ∀ (vo out : List WWord) (ss : List (Nat × Nat)),
     (semSteps w addr vo out ss).map (·.call) = (List.range ss.length).map fun i =>
-      ((callGroups (vo.drop (8 * i)) (addr.getD (ss.getD i (0, 0)).1 [])
+      ((callGroups (vo.drop (12 * i)) (addr.getD (ss.getD i (0, 0)).1 [])
         (addr.getD (ss.getD i (0, 0)).2 [])).flatten).map (·.val w)
   | _, _, [] => rfl
   | vo, out, (a, b) :: ss => by
     simp only [semSteps, List.map_cons, List.length_cons, List.range_succ_eq_map, List.map_map,
-      semSteps_calls w addr (vo.drop 8) (out.drop 12) ss, Nat.mul_zero, List.drop_zero]
+      semSteps_calls w addr (vo.drop 12) (out.drop 12) ss, Nat.mul_zero, List.drop_zero]
     congr 1
     apply List.map_congr_left
     intro i _
@@ -333,11 +348,11 @@ theorem upd_getD (cur : Array (List WWord)) (a b j : Nat) (oa ob : List WWord) (
     · subst h2; simp [h1, Ne.symm h1, ha]
     · simp [h1, h2, Ne.symm h1, Ne.symm h2]
 
-theorem callGroups_len (vo fa fb : List WWord) (hv : 8 ≤ vo.length) (ha : fa.length = 4)
+theorem callGroups_len (vo fa fb : List WWord) (hv : 12 ≤ vo.length) (ha : fa.length = 4)
     (hb : fb.length = 4) : ∀ g ∈ callGroups vo fa fb, g.length = 4 := by
   intro g hg
   simp only [callGroups, List.mem_cons, List.not_mem_nil, or_false] at hg
-  rcases hg with h | h | h | h <;> subst h <;>
+  rcases hg with h | h | h | h | h <;> subst h <;>
     first | assumption | exact seg_length _ _ _ (by omega) | (simp; omega)
 
 theorem exGroups_len (vo fa fb sa sb ca cb oa ob rt : List WWord) (hv : 8 ≤ vo.length)
@@ -350,25 +365,46 @@ theorem exGroups_len (vo fa fb sa sb ca cb oa ob rt : List WWord) (hv : 8 ≤ vo
   rcases hg with h | h | h | h | h | h | h | h | h | h | h | h | h <;> subst h <;>
     first | assumption | exact seg_length _ _ _ (by omega) | (simp; omega)
 
+theorem nv_ne (w : Nat → BitVec 64) (xs ys : List WWord) (hl : xs.length = ys.length)
+    (hd : (xs.map (·.lin)).map (·.eval w) ≠ (ys.map (·.lin)).map (·.eval w)) : nv w xs ≠ nv w ys := by
+  intro he
+  apply hd
+  simp only [List.map_map, Function.comp_def, WWord.eval_lin]
+  exact natLE_inj (by simp [hl]) he
+
+theorem nv_ne_zero (w : Nat → BitVec 64) (xs : List WWord) (hl : xs.length = 4)
+    (hd : (xs.map (·.lin)).map (·.eval w) ≠ (constLins 0).map (·.eval w)) : nv w xs ≠ 0 := by
+  intro h0
+  apply hd
+  rw [← linsVal_nv] at h0
+  have hz := (linsVal_eq_zero w _).1 h0
+  obtain ⟨a, b, c, d, rfl⟩ := four hl
+  simp only [List.map_cons, List.map_nil, List.mem_cons, List.not_mem_nil, or_false,
+    forall_eq_or_imp, forall_eq] at hz
+  simp [constLins, eval_const, eval_zero, hz]
+
 /-- **The transfers' rows run each transfer on the words the transfers before it left.** For
-every list `slots` whose slot words are the slot words the rows read, each transfer's execution
-relation (`Weth9Block.Runs`) holds on the slots' current words, which start at `cv` and move as
-`Weth9Block.Step.apply` says; and the words returned are the slots' words after the last
-transfer. -/
+every list `slots` whose slot words are the slot words the rows read, whose slots' words are
+distinct, and whose words before the block (`cv`) are not zero, each transfer's execution
+relation (`Weth9Block.Runs`, the conclusion of `Weth9.transfer_of_gas`) holds on the slots'
+current words, which start at `cv` and move as `Weth9Block.Step.apply` says; and the words
+returned are the slots' words after the last transfer. -/
 theorem stepsW_sound (w : Nat → BitVec 64) (addr slotA : Array (List WWord)) (m : Nat)
     (had : ∀ j < m, (addr.getD j []).length = 4) (hsl : ∀ j < m, (slotA.getD j []).length = 4) :
     ∀ (ss : List (Nat × Nat)) (call out : List WWord) (cur : Array (List WWord)) (cv : Nat → Nat),
-      (∀ t ∈ ss, t.1 < m ∧ t.2 < m ∧ t.1 ≠ t.2) → 8 * ss.length ≤ call.length →
+      (∀ t ∈ ss, t.1 < m ∧ t.2 < m ∧ t.1 ≠ t.2) → 12 * ss.length ≤ call.length →
       12 * ss.length ≤ out.length → cur.size = m →
       (∀ j < m, (cur.getD j []).length = 4 ∧ nv w (cur.getD j []) = cv j) →
       SlabSound w (stepsW addr slotA call out ss cur) (fun fin =>
         (∀ slots : List Weth9Block.Slot, slots.length = m →
           (∀ j < m, Weth9Block.slotAt slots j = nv w (slotA.getD j [])) →
+          (∀ i j, i < m → j < m → i ≠ j → nv w (slotA.getD i []) ≠ nv w (slotA.getD j [])) →
+          (∀ j < m, cv j ≠ 0) →
           Weth9Block.StepsRun slots cv (semSteps w addr call out ss)) ∧
         fin.size = m ∧ ∀ j < m, (fin.getD j []).length = 4 ∧
           nv w (fin.getD j []) = Weth9Block.after cv (semSteps w addr call out ss) j)
   | [], _, _, cur, _, _, _, _, hsz, hinv =>
-    SlabSound.pure w cur ⟨fun _ _ _ => trivial, hsz, fun j hj => hinv j hj⟩
+    SlabSound.pure w cur ⟨fun _ _ _ _ _ => trivial, hsz, fun j hj => hinv j hj⟩
   | (a, b) :: ss, call, out, cur, cv, hidx, hcl, hol, hsz, hinv => by
     obtain ⟨ha, hb, hab⟩ := hidx (a, b) List.mem_cons_self
     simp only [List.length_cons] at hcl hol
@@ -387,13 +423,21 @@ theorem stepsW_sound (w : Nat → BitVec 64) (addr slotA : Array (List WWord)) (
     have hcall : ∀ k, pubNat (((callGroups call (addr.getD a []) (addr.getD b [])).flatten).map (·.val w)) k =
         nv w ((callGroups call (addr.getD a []) (addr.getD b [])).getD k []) :=
       fun k => by rw [pubNat_seg, seg_flatten _ hcg]
+    have hgl : ((seg call 8 4).map (·.lin)).length = 4 := by simp [seg_length _ _ _ (show 8 + 4 ≤ call.length by omega)]
     unfold stepsW
     rw [hgs]
     apply (SlabSound.forall_imp fun env hyp =>
       lowerPath_body_sound w transferSpec transferSpec_ok (mkVec _ gs.flatten) env hyp).step
     intro _ hpath
+    apply (differW_sound w _ _).step; intro _ hdA
+    apply (differW_sound w _ _).step; intro _ hdB
+    apply (differW_sound w _ _).step; intro _ hzA
+    apply (differW_sound w _ _).step; intro _ hzB
+    apply (atLeastW_sound w _ hgl transferGas (by decide)).step; intro _ hgasC
     rw [mkVec_words hexl] at hpath
     subst hgs
+    have hnzA : nv w (out.take 4) ≠ 0 := nv_ne_zero w _ hoa hzA
+    have hnzB : nv w (seg out 4 4) ≠ 0 := nv_ne_zero w _ hob hzB
     have hcur : ∀ j < m, ((((cur.setIfInBounds a (out.take 4)).setIfInBounds b (seg out 4 4)).getD j []).length = 4 ∧
         nv w (((cur.setIfInBounds a (out.take 4)).setIfInBounds b (seg out 4 4)).getD j []) =
           Weth9Block.Step.apply ⟨a, b, ((callGroups call (addr.getD a []) (addr.getD b [])).flatten).map (·.val w),
@@ -406,26 +450,61 @@ theorem stepsW_sound (w : Nat → BitVec 64) (addr slotA : Array (List WWord)) (
       · by_cases h2 : j = a
         · subst h2; simp [h1, hoa]
         · simpa [h1, h2] using hinv j hj
-    refine (stepsW_sound w addr slotA m had hsl ss (call.drop 8) (out.drop 12) _ _
+    refine (stepsW_sound w addr slotA m had hsl ss (call.drop 12) (out.drop 12) _ _
       (fun t ht => hidx t (List.mem_cons_of_mem _ ht)) (by simp; omega) (by simp; omega)
-      (by simp [hsz]) hcur).weaken fun fin ⟨hrun, hfs, hfin⟩ => ⟨fun slots hlen hat => ?_, hfs, hfin⟩
-    refine ⟨hlen ▸ ha, hlen ▸ hb, hab, nv_lt w _ hoa, nv_lt w _ hob, ?_, hrun slots hlen hat⟩
-    intro ctx hcode args hargs hcd s hs hm hvalue hcaller hwad hto hreadA hreadB
+      (by simp [hsz]) hcur).weaken fun fin ⟨hrun, hfs, hfin⟩ =>
+        ⟨fun slots hlen hat hdis hnz => ?_, hfs, hfin⟩
+    have hnz' : ∀ j < m, Weth9Block.Step.apply ⟨a, b, ((callGroups call (addr.getD a [])
+        (addr.getD b [])).flatten).map (·.val w), nv w (out.take 4), nv w (seg out 4 4)⟩ cv j ≠ 0 := by
+      intro j hj
+      simp only [Weth9Block.Step.apply]
+      split
+      · exact hnzB
+      · split
+        · exact hnzA
+        · exact hnz j hj
+    refine ⟨hlen ▸ ha, hlen ▸ hb, hab, nv_lt w _ hoa, nv_lt w _ hob, ?_, hrun slots hlen hat hdis hnz'⟩
+    intro ctx hcode args hargs hcd hpr hnet hsen hstat s hs hm hvalue hcaller hwad hto hG hreadA hreadB
+      hoA hoB hwA hwB
     have e4 : pubNat _ 4 = Weth9Block.slotAt slots a := (hp 4).trans (hat a ha).symm
     have e5 : pubNat _ 5 = Weth9Block.slotAt slots b := (hp 5).trans (hat b hb).symm
     have e6 : pubNat _ 6 = cv a := (hp 6).trans (hinv a ha).2
     have e7 : pubNat _ 7 = cv b := (hp 7).trans (hinv b hb).2
     have e8 : pubNat _ 8 = Weth9Block.slotAt slots a := (hp 8).trans (hat a ha).symm
     have e10 : pubNat _ 10 = Weth9Block.slotAt slots b := (hp 10).trans (hat b hb).symm
-    rcases transfer_of _ hexl hpath ctx hcode args hargs hcd s hs hm
+    have la : Weth9Block.slotAt slots a < 2 ^ 256 := (hat a ha) ▸ nv_lt w _ (hsl a ha)
+    have lb : Weth9Block.slotAt slots b < 2 ^ 256 := (hat b hb) ▸ nv_lt w _ (hsl b hb)
+    have hkeys : Nat.toU256 (pubNat (List.map (·.val w) (exGroups call (addr.getD a []) (addr.getD b []) (slotA.getD a []) (slotA.getD b [])
+        (cur.getD a []) (cur.getD b []) (out.take 4) (seg out 4 4) (seg out 8 4)).flatten) 5) ≠
+        Nat.toU256 (pubNat (List.map (·.val w) (exGroups call (addr.getD a []) (addr.getD b []) (slotA.getD a []) (slotA.getD b [])
+        (cur.getD a []) (cur.getD b []) (out.take 4) (seg out 4 4) (seg out 8 4)).flatten) 4) := by
+      rw [e5, e4]
+      intro h
+      apply hdis b a hb ha (Ne.symm hab)
+      rw [← hat b hb, ← hat a ha, ← U256.toNat_toU256_of_lt lb, ← U256.toNat_toU256_of_lt la, h]
+    have hgas : 8662 + 2100 + 2100 ≤ s.machine.gasLeft := by
+      rw [hG, hcall 4]
+      rw [linsVal_nv] at hgasC
+      exact hgasC
+    obtain ⟨e', hrun', hst, hgl', href⟩ := transfer_of_gas
+      (exGroups call (addr.getD a []) (addr.getD b []) (slotA.getD a []) (slotA.getD b [])
+        (cur.getD a []) (cur.getD b []) (out.take 4) (seg out 4 4) (seg out 8 4)).flatten hexl _ rfl hpath ctx hcode args hargs hcd s hs hm
       ((hp 0).trans ((hcall 0).symm.trans hvalue))
       ((hp 1).trans ((hcall 1).symm.trans hcaller))
       ((hp 2).trans ((hcall 2).symm.trans hwad))
       ((hp 3).trans ((hcall 3).symm.trans hto))
-      (by rw [e4, e6]; exact hreadA) (by rw [e5, e7]; exact hreadB) with h | ⟨e', hrun', hst⟩
-    · exact .inl h
-    · refine .inr ⟨e', hrun', ?_⟩
-      rw [hst, e8, e10, hp 9, hp 11]
+      (by rw [e4, e6]; exact hreadA) (by rw [e5, e7]; exact hreadB) hpr hnet hsen hstat hkeys
+      ((hp 8).trans (hp 4).symm) ((hp 10).trans (hp 5).symm)
+      (by rw [e4]; exact hoA) (by rw [e5]; exact hoB)
+      (by rw [e6]; exact hnz a ha) (by rw [e7]; exact hnz b hb)
+      (by rw [hp 9, hp 6]; exact nv_ne w _ _ (hoa.trans (hinv a ha).1.symm) hdA)
+      (by rw [hp 11, hp 7]; exact nv_ne w _ _ (hob.trans (hinv b hb).1.symm) hdB)
+      (by rw [hp 9]; exact hnzA) (by rw [hp 11]; exact hnzB) 2100 2100
+      (by rw [e4, hwA]; rfl) (by rw [e5, hwB]; rfl) hgas
+    refine ⟨e', hrun', ?_, ?_, href⟩
+    · rw [hst, e8, e10, hp 9, hp 11]
+      rfl
+    · rw [hgl', hG]
       rfl
 
 /-! ## The slots -/
@@ -493,8 +572,10 @@ theorem slotsW_sound (w : Nat → BitVec 64) (slotA cur0 fin : Array (List WWord
         Weth9Block.Writes (wb w (sr.take 4)) (slotsFrom (slotOf w slotA cur0 fin) j us.length)
           (wb w ((sr.drop (4 * us.length)).take 4)) ∧
         ks.length = us.length ∧
-        ∀ i (hi : i < ks.length), keyNibs (wordBytes w ks[i].indices) = slotKey (nv w (slotA.getD (j + i) [])))
-  | [], sr, _, _, _, _, _ => SlabSound.pure w _ ⟨rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
+        (∀ i (hi : i < ks.length), keyNibs (wordBytes w ks[i].indices) = slotKey (nv w (slotA.getD (j + i) []))) ∧
+        ∀ i < us.length, nv w (cur0.getD (j + i) []) ≠ 0)
+  | [], sr, _, _, _, _, _ => SlabSound.pure w _ ⟨rfl, rfl, fun i hi => absurd hi (Nat.not_lt_zero _),
+      fun i hi => absurd hi (Nat.not_lt_zero _)⟩
   | U :: us, sr, st, j, hU, hsr, hl => by
     simp only [List.length_cons] at hsr
     obtain ⟨hl1, hl2, hl3⟩ := hl 0 (by simp)
@@ -508,22 +589,21 @@ theorem slotsW_sound (w : Nat → BitVec 64) (slotA cur0 fin : Array (List WWord
       (fun i hi => by
         have := hl (i + 1) (by simp; omega)
         rwa [show j + (i + 1) = j + 1 + i by omega] at this)).step
-    intro ks ⟨hW, hlen, hks⟩
-    refine SlabSound.pure w _ ⟨?_, by simp [hlen], fun i hi => ?_⟩
-    · have h4 : (sr.take 4).length = 4 := by simp; omega
-      have h4' : (seg sr 4 4).length = 4 := seg_length _ _ _ (by omega)
-      obtain ⟨hL, t0, t1, t2, t3⟩ := flat4 _ _ _ _ h4 h4' hl2 hl3
-      obtain ⟨P, P', hwf, hst, hr, hg, hs, hr'⟩ := hupd
-      rw [mkVec_words hL] at hr hg hs hr'
-      simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hg hs
-      rw [t0] at hr; rw [t1] at hr'; rw [t2, linsVal_nv] at hg; rw [t3, linsVal_nv] at hs
-      rw [hK] at hg hs
-      refine ⟨wb w (seg sr 4 4), fun ST hST hSv hSr => ?_, ?_⟩
+    intro ks ⟨hW, hlen, hks, hnz⟩
+    have h4 : (sr.take 4).length = 4 := by simp; omega
+    have h4' : (seg sr 4 4).length = 4 := seg_length _ _ _ (by omega)
+    obtain ⟨hL, t0, t1, t2, t3⟩ := flat4 _ _ _ _ h4 h4' hl2 hl3
+    obtain ⟨P, P', hwf, hst, hr, hg, hs, hr', hz0, -⟩ := hupd
+    rw [mkVec_words hL] at hr hg hs hr' hz0
+    simp only [chunk, show 4 * 2 = 8 from rfl, show 4 * 3 = 12 from rfl] at hg hs hz0
+    rw [t0] at hr; rw [t1] at hr'; rw [t2, linsVal_nv] at hg hz0; rw [t3, linsVal_nv] at hs
+    rw [hK] at hg hs
+    refine SlabSound.pure w _ ⟨?_, by simp [hlen], fun i hi => ?_, fun i hi => ?_⟩
+    · refine ⟨wb w (seg sr 4 4), fun ST hST hSv hSr => ?_, ?_⟩
       · obtain ⟨hk64, hkn⟩ := Weth9Block.slotKey_shape (nv w (slotA.getD j []))
         rcases write_root hwf hst hST hSv (hr.trans hSr.symm) hk64 hkn hg hs with hc | ⟨hget, hroot⟩
         · exact .inl hc
-        · exact .inr ⟨hget, fun V hV hVg => by
-            first | exact (hroot V hV hVg).trans hr'.1 | exact (hroot V hV hVg).trans hr'⟩
+        · exact .inr ⟨hget, fun V hV hVg => (hroot V hV hVg).trans hr'⟩
       · have e : (sr.drop 4).drop (4 * us.length) = sr.drop (4 * (us.length + 1)) := by
           rw [List.drop_drop]; congr 1; omega
         simp only [List.length_cons]
@@ -533,6 +613,12 @@ theorem slotsW_sound (w : Nat → BitVec 64) (slotA cur0 fin : Array (List WWord
       | zero => exact hK
       | succ i =>
         have := hks i (by simpa using hi)
+        rw [show j + 1 + i = j + (i + 1) by omega] at this
+        exact this
+    · cases i with
+      | zero => exact hz0
+      | succ i =>
+        have := hnz i (by simp at hi; omega)
         rw [show j + 1 + i = j + (i + 1) by omega] at this
         exact this
 
@@ -562,10 +648,11 @@ theorem differAll_sound (w : Nat → BitVec 64) : ∀ ks : List (WVec 4),
 address of its sender's slot's holder, its amount, the address of its recipient's slot's
 holder. -/
 def blockCall (P : BlockPlan) (pubIo : List (BitVec 64)) (i : Nat) : List (BitVec 64) :=
-  (pubIo.drop (8 + 4 * P.slots.length + 8 * i)).take 4 ++
+  (pubIo.drop (8 + 4 * P.slots.length + 12 * i)).take 4 ++
     (pubIo.drop (8 + 4 * (P.steps.getD i (0, 0)).1)).take 4 ++
-    (pubIo.drop (8 + 4 * P.slots.length + 8 * i + 4)).take 4 ++
-    (pubIo.drop (8 + 4 * (P.steps.getD i (0, 0)).2)).take 4
+    (pubIo.drop (8 + 4 * P.slots.length + 12 * i + 4)).take 4 ++
+    (pubIo.drop (8 + 4 * (P.steps.getD i (0, 0)).2)).take 4 ++
+    (pubIo.drop (8 + 4 * P.slots.length + 12 * i + 8)).take 4
 
 /-- The call words of the block's transfers, in order. -/
 def blockCalls (P : BlockPlan) (pubIo : List (BitVec 64)) : List (List (BitVec 64)) :=
@@ -581,7 +668,7 @@ def BlockFacts (P : BlockPlan) (pubIo : List (BitVec 64)) : Prop :=
     Weth9Block.StepsRun slots (fun j => (slots.getD j default).first) steps ∧
     (∀ j, j < slots.length →
       Weth9Block.after (fun j => (slots.getD j default).first) steps j = (slots.getD j default).last) ∧
-    S.length = 32 ∧ Weth9Block.Writes S slots S' ∧
+    Weth9Block.Writes S slots S' ∧
     Weth9Block.AcctAt P.acct (pubBytes pubIo 0) (pubBytes pubIo 1) S S'
 
 theorem groupsOf_getD (k : Nat) : ∀ (n : Nat) (ws : List WWord) (j : Nat), j < n →
@@ -599,7 +686,7 @@ theorem arr_getD (l : List (List WWord)) (j : Nat) : l.toArray.getD j [] = l.get
 
 theorem blockBody_sound (w : Nat → BitVec 64) (P : BlockPlan) (hP : P.Ok) (pub : WVec (pubLen P)) :
     SlabSound w (blockBody P pub) (fun _ => BlockFacts P (pub.words.map (·.val w))) := by
-  have hpl : pub.words.length = 8 + 4 * P.slots.length + 8 * P.steps.length := pub.len_eq
+  have hpl : pub.words.length = 8 + 4 * P.slots.length + 12 * P.steps.length := pub.len_eq
   unfold blockBody
   apply (allocPrivVec_sound w _).step; intro sw _
   apply (allocPrivVec_sound w _).step; intro ow _
@@ -639,7 +726,7 @@ theorem blockBody_sound (w : Nat → BitVec 64) (P : BlockPlan) (hP : P.Ok) (pub
   intro fin ⟨hrun, hfs, hfin⟩
   apply (slotsW_sound w slotA cur0 fin P.slots sr.words stS.words 0 hP.slots (by omega)
     (fun i hi => by rw [Nat.zero_add]; exact ⟨hsl i hi, hcl i hi, (hfin i hi).1⟩)).step
-  intro ks ⟨hW, hkl, hks⟩
+  intro ks ⟨hW, hkl, hks, hnz⟩
   apply (differAll_sound w ks).step; intro _ hdiff
   refine (acctBodyW_sound w P.acct hP.acct _ stT).weaken fun _ hT => ?_
   -- the slots and the steps
@@ -653,7 +740,7 @@ theorem blockBody_sound (w : Nat → BitVec 64) (P : BlockPlan) (hP : P.Ok) (pub
     · rw [hgetD j hj]; simp [cv, hj, slotOf]
     · rw [List.getD_eq_getElem?_getD, List.getElem?_eq_none (by omega)]; simp [cv, hj]; rfl
   refine ⟨slots, semSteps w addr (pub.words.drop (8 + 4 * P.slots.length)) ow.words P.steps,
-    wb w (sr.words.take 4), wb w ((sr.words.drop (4 * P.slots.length)).take 4), ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    wb w (sr.words.take 4), wb w ((sr.words.drop (4 * P.slots.length)).take 4), ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · -- the call words
     rw [semSteps_calls, blockCalls]
     apply List.map_congr_left
@@ -692,13 +779,20 @@ theorem blockBody_sound (w : Nat → BitVec 64) (P : BlockPlan) (hP : P.Ok) (pub
     rw [semSteps_length] at this
     exact hP.steps (List.eq_nil_of_length_eq_zero this)
   · rw [hfirst]
-    exact hrun slots hsll fun j hj => by
-      rw [Weth9Block.slotAt, hgetD j hj]; rfl
+    refine hrun slots hsll (fun j hj => by rw [Weth9Block.slotAt, hgetD j hj]; rfl) (fun i k hi hk hik he => ?_)
+      (fun j hj => by simpa [cv, hj] using hnz j hj)
+    have k1 := hks i (by omega)
+    have k2 := hks k (by omega)
+    rw [Nat.zero_add] at k1 k2
+    have := congrArg slotKey he
+    rw [← k1, ← k2] at this
+    rcases Nat.lt_or_gt_of_ne hik with hlt | hlt
+    · exact (List.pairwise_iff_getElem.1 hdiff i k (by omega) (by omega) hlt) (TrieKey.keyNibs_inj this)
+    · exact (List.pairwise_iff_getElem.1 hdiff k i (by omega) (by omega) hlt) (TrieKey.keyNibs_inj this).symm
   · intro j hj
     rw [hsll] at hj
     rw [hfirst, hgetD j hj, ← (hfin j hj).2]
     rfl
-  · exact wb_length w _ (by simp; omega)
   · rw [← hsl']; exact hW
   · -- the account
     have h0 : (pub.words.take 4).length = 4 := by simp; omega
@@ -752,21 +846,18 @@ theorem block_facts (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)
 /-- **An accepted block circuit is a chain of transfers.** If a witness satisfies
 `blockCircuit P` with public words `pubIo` and the plan checks, then state roots exist from
 public digest 0 to public digest 1, one per transfer of the block, each link `Weth9Block.TxAt` for
-that transfer's call words `blockCall P pubIo i`: for every state trie in Ethereum's shape with
-the link's first root, Keccak-256 has a collision or the token's account holds a storage root
-whose trie, under every frame running WETH9's `transfer` with those call words, either halts
-exceptionally or returns `1` having written the two balances, and the link's second root is the
-state root after. That is the per-transaction statement without gas, which `Weth9Tx.TxRoot`
-was before it stated gas (f6fce0dcc). Who discharges the hypotheses: `hsat` is the proof's verification; `hP` is
-`decide` on the plan. -/
+that transfer's twenty call words `blockCall P pubIo i` (value, caller, amount, recipient, gas):
+`Weth9Tx.TxRoot` of that transfer (`Weth9Block.txRoot_iff`). This is what a receipt of the
+recursive cycle states of the same transfers proved one per step. Who discharges the hypotheses:
+`hsat` is the proof's verification; `hP` is `decide` on the plan. -/
 theorem block_chain (P : BlockPlan) (hP : P.ok = true) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
     (hsat : (blockCircuit P).Sat pubIo w) :
     Weth9Block.Chain P.acct (pubBytes pubIo 0) (blockCalls P pubIo) (pubBytes pubIo 1) := by
-  obtain ⟨slots, steps, S, S', hcalls, hslot, hdist, hne, hrun, hlast, hS, hw, ha⟩ := block_facts P hP hsat
+  obtain ⟨slots, steps, S, S', hcalls, hslot, hdist, hne, hrun, hlast, hw, ha⟩ := block_facts P hP hsat
   have hOk := BlockPlan.ok_iff P hP
   rw [← hcalls]
   exact Weth9Block.chain_of_block P.acct hOk.keyLen hOk.keyNibs slots steps _ _ S S' hslot hdist hne hrun
-    hlast hS hw ha
+    hlast hw ha
 
 #assert_std_axioms block_chain
 
@@ -819,7 +910,8 @@ prints the circuit's cost beside the per-transaction circuit's. These run compil
 `emit-evm-weth9`. -/
 
 /-- The plan, the public words, the private input words and the storage trie after a block of
-`amounts.length` transfers from the caller of `ctx` to the recipient `input` names, on the storage
+`amounts.length` transfers from the caller of `ctx` to the recipient `input` names, each call
+starting with `Weth9Tx.transferGas` (as `Weth9Emit.txInputs` has it), on the storage
 trie `t0` holding the two balances `balA` and `balB`, with the account update `AU` and both
 storage paths of shape `shape`. -/
 def twoHolderBlock (ctx : CallContext) (input : List UInt8) (AU : AcctUpdate)
@@ -848,7 +940,8 @@ def twoHolderBlock (ctx : CallContext) (input : List UInt8) (AU : AcctUpdate)
     match transferPath.2.writes.map (fun (k, v) => (ev env k, ev env v)) with
     | [(k1, v1), (k2, v2)] =>
       unless k1 = sA ∧ k2 = sB do throw "the path writes other slots"
-      vo := vo ++ (Weth9Trie.limbs (base.getD 0 0) ++ Weth9Trie.limbs (base.getD 2 0)).toArray
+      vo := vo ++ (Weth9Trie.limbs (base.getD 0 0) ++ Weth9Trie.limbs (base.getD 2 0) ++
+        Weth9Trie.limbs transferGas).toArray
       outs := outs ++ (Weth9Trie.limbs v1 ++ Weth9Trie.limbs v2 ++ Weth9Trie.limbs 1).toArray
       a := v1
       b := v2
