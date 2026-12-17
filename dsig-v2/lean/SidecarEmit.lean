@@ -15,7 +15,7 @@ key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its inpu
 EIP-155's example transaction (3228 elements of 32 little-endian bytes). `p256_ecdsa.qcir` is the P-256
 ECDSA circuit (`Dsig.Sidecar.P256`), `p256_rfc6979.wit` and `p256_passkey.wit` its input vectors
 for RFC 6979 A.2.5's signature and the `valid` passkey assertion of `panzk-passkey`'s vectors
-(3228 elements of 32 little-endian bytes each). `bls_pairing.qcir` is the
+(1687 elements of 32 little-endian bytes each). `bls_pairing.qcir` is the
 pairing check of BLS12-381 aggregate verification (`Dsig.Sidecar.Bls.PairingCircuit`, over
 BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepolia
 sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes).

@@ -97,7 +97,7 @@ fn batch_deployed_params_match_lean_ecfft_schedules() {
         expected_line("ecfft25519-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
         expected_line("ecfft-bls381-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 22)),
         expected_line("ecfft-bls381-batch-standard128", CircleBaseFoldParams::batch(Standard128, 22)),
-        expected_line("circle-p256-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 13)),
+        expected_line("circle-p256-batch-everyday80", CircleBaseFoldParams::batch(Everyday80, 12)),
         expected_line("circle-p256-batch-standard128", CircleBaseFoldParams::batch(Standard128, 13)),
     ];
     assert_eq!(lean_lines.len(), expected.len(), "descriptor line count mismatch");

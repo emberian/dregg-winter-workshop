@@ -28,8 +28,10 @@ coefficients remain. Sending `g` in the clear would cost `2^(log_deg - 4)` scala
 megabytes at `log_deg = 22`) and as many multiplications in the verifier.
 
 The sidecar lays out every Lean-emitted circuit with these batch schedules, P-256's included: its
-one signature over the circle domain of `p256P` (`Dsig.Sidecar.P256`, Rust `p256.rs`) fills a
-block of `2^12` input slots, so it opens at `log_deg = 13` (`p256Batch80`, `p256Batch128`).
+one signature over the circle domain of `p256P` (`Dsig.Sidecar.P256`, Rust `p256.rs`) commits
+1,687 slots (a block of `2^11`), so at `Everyday80` its pads (`101 · 16 + 32`) and GKR masks fit
+below it at `log_deg = 12` (`p256Batch80`), and at `Standard128` (`130 · 16 + 32` pads, masks over
+the quadratic extension) at `log_deg = 13` (`p256Batch128`).
 `batch_schedules_checked_every_size` covers `p256P` at every size as it does the three
 elliptic-curve FFT primes.
 -/
@@ -62,9 +64,9 @@ def everyday80Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
 def standard128Batch (p logDeg : Nat) (name : String) : CircleBaseFoldSchedule :=
   { standard128Standalone with name := name, fieldP := p, logDeg := logDeg, logInvRate := 4, fold0 := 4, queries := 130, listM := 16, kRounds := 480, zeroChecks := 2 ^ 26, sLoNum := 1, sLoDen := 4, sHiNum := 1, sHiDen := 4, foldStep := 3, finalLog := 3 }
 
-/-- P-256's single signature in the sidecar (`Dsig.Sidecar.P256.circuit`, `lgStride 0 = 12`):
-the circle domain over `p256P` at `log_deg = 13`. -/
-def p256Batch80 : CircleBaseFoldSchedule := everyday80Batch Dsig.Emit.P256.p256P 13 "circle-p256-batch-everyday80"
+/-- P-256's single signature in the sidecar (`Dsig.Sidecar.P256.circuit`, `lgStride 0 = 11`):
+the circle domain over `p256P` at `log_deg = 12` (`Everyday80`) and `13` (`Standard128`). -/
+def p256Batch80 : CircleBaseFoldSchedule := everyday80Batch Dsig.Emit.P256.p256P 12 "circle-p256-batch-everyday80"
 def p256Batch128 : CircleBaseFoldSchedule := standard128Batch Dsig.Emit.P256.p256P 13 "circle-p256-batch-standard128"
 
 def ed25519Single80 : CircleBaseFoldSchedule := everyday80 p25519 14 "ecfft25519-everyday80"
@@ -169,7 +171,7 @@ info: circle-p256 name=ecfft25519-batch-everyday80 profile=0 log_deg=22 log_inv_
 circle-p256 name=ecfft25519-batch-standard128 profile=1 log_deg=22 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=ecfft-bls381-batch-everyday80 profile=0 log_deg=22 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=5
 circle-p256 name=ecfft-bls381-batch-standard128 profile=1 log_deg=22 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=5
-circle-p256 name=circle-p256-batch-everyday80 profile=0 log_deg=13 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=2
+circle-p256 name=circle-p256-batch-everyday80 profile=0 log_deg=12 log_inv_rate=4 fold0=4 queries=101 grind=20 digest_bytes=32 salt_bytes=16 ext_deg=1 list_m=2 qrom_log_t=40 target_bits=80 fold_step=3 final_log=3 later_rounds=2
 circle-p256 name=circle-p256-batch-standard128 profile=1 log_deg=13 log_inv_rate=4 fold0=4 queries=130 grind=22 digest_bytes=50 salt_bytes=32 ext_deg=2 list_m=16 qrom_log_t=64 target_bits=128 fold_step=3 final_log=3 later_rounds=2
 -/
 #guard_msgs in

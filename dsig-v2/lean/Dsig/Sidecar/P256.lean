@@ -8,7 +8,10 @@ import Dsig.Curves.P256
 `p = 2^256 - 2^224 + 2^192 + 2^96 - 1`: the short-Weierstrass circuit
 `Dsig.Sidecar.Weierstrass.circuit` at `inst` (Renes–Costello–Batina complete formulas,
 `a = -3`, `Dsig.Curves.P256.formulas`). It checks `e G + r Q - s R = O` with `R = (r, y_R)` on the
-curve for a committed `y_R`. It serves the passkey proof (`panzk/crates/panzk-passkey`): the
+curve for a committed `y_R`, in the compact mode of the generic circuit: `y_R` is one field-element
+slot (canonical as an element of `F_p`, with no bits), and `Q_x, Q_y < p`, `r, s < n` are
+computed in the circuit's layers from the bits (`Dsig.Sidecar.LtTree`) with nothing committed, so
+the 1,687 slots fit a 2,048-slot block. It serves the passkey proof (`panzk/crates/panzk-passkey`): the
 binary-field side hashes the client data and the key, and the MAC link ties its bits of `Q_x`,
 `Q_y` and `e` to slots `1 .. 768` here.
 
@@ -19,14 +22,15 @@ is `ecdsaP256Verify Q e r s` (`p256Sidecar_verify`). `p256Sidecar_batch_sound` i
 
 ## Input slots (one signature)
 
-The layout of `Dsig.Sidecar.Weierstrass` with:
-
 | slots | contents |
 |---|---|
+| `0` | the one |
 | `1 .. 768` | bits of `Q_x`, `Q_y`, `e` (least significant first): `linkRange` and `pubBits` |
 | `769 .. 1024` | bits of `r` |
 | `1025 .. 1280` | bits of `s` |
-| `1281 .. 1536` | bits of `y_R` |
+| `1281 .. 1287` | `Q_x, Q_y, r, s, y_R, r⁻¹, s⁻¹` as field elements |
+| `1288 .. 1299` | `G + Q`, `G - R`, `Q - R`, `G + Q - R` (projective, three slots each) |
+| `1300 .. 1686` | the accumulator `A_c` after `2 c` bit positions, `c = 0 .. 128`, three slots each |
 
 `r`, `s` and `y_R` are private: in linked mode the prover pins no public slot outside the link
 range, and stand-alone it pins `Q` and `e`. Everything from slot `769` on is witness the prover
@@ -44,7 +48,6 @@ set_option autoImplicit false
 
 def rSlots : List Nat := slots 769 256
 def sSlots : List Nat := slots 1025 256
-def yBits : List Nat := slots 1281 256
 
 /-- `y² - (x³ + a x + b)` in register 10. -/
 def curveProg : List FOp :=
@@ -85,9 +88,11 @@ def inst : Inst p where
   curve_sound := fun w x y h => onCurve_of_zero (by rw [curveProg_eval] at h; exact h)
   rBase := 769
   sBase := 1025
+  fb := 1281
+  compact := true
   yLow := []
-  yHigh := yBits
-  y_len := by simp [yBits, Weierstrass.slots_length]
+  yHigh := []
+  y_len := fun h => absurd h (by decide)
   pubLen := 768
   pub_mem := fun t ht => by
     simp only [qxSlots, qySlots, eSlots, List.mem_append, mem_slots_iff]
@@ -96,7 +101,7 @@ def inst : Inst p where
 /-- **The per-signature P-256 circuit.** -/
 def circuit : QCircuit p := Weierstrass.circuit inst
 
-def inSize : Nat := Weierstrass.inSize
+def inSize : Nat := Weierstrass.inSize inst
 
 /-! ## Soundness -/
 
@@ -107,13 +112,13 @@ variable {input : Nat → K}
 /-- **Soundness of the per-signature P-256 circuit.** On every input on which `circuit` holds,
 the committed key `Q` (slots `1 .. 512`), digest `e` (`513 .. 768`), `r` (`769 .. 1024`) and `s`
 (`1025 .. 1280`), read as little-endian integers, satisfy `Rel`: `Q` and `R = (r, y_R)` (for
-`y_R` the integer of slots `1281 .. 1536`) are on the curve with canonical coordinates,
+`y_R` the value of slot `1285`) are on the curve with canonical coordinates,
 `r, s ∈ [1, n)`, `e < 2^256`, and `e G + r Q - s R`, by the complete formulas, is the identity. -/
 theorem p256Sidecar_sound (h : circuit.Holds input) :
     Rel (bitsVal input qxSlots, bitsVal input qySlots) (bitsVal input eSlots) (bitsVal input rSlots)
       (bitsVal input sSlots) := by
-  obtain ⟨_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩ := Weierstrass.sound inst h
-  exact ⟨_, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
+  obtain ⟨_, y, _, _, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩ := Weierstrass.sound inst h
+  exact ⟨y, he, hQ, hR, hr1, hrn, hs1, hsn, hz⟩
 
 /-- **The public slots are bits** whenever the circuit holds: slots `1 .. 768`, the bits of `Q`
 and `e` the MAC link ties to the binary-field proof. -/
@@ -159,11 +164,12 @@ end Main
 def artifact : ByteArray := encode circuit
 
 #guard circuit.layers.length == 9
-#guard circuit.layers.map (fun l => l.wires.length) == [4897, 2954, 2689, 1921, 1537, 2049, 1921, 1153, 1]
+#guard circuit.layers.map (fun l => l.wires.length) == [5925, 3470, 2949, 2053, 1605, 2085, 1941, 1153, 1]
 #guard circuit.stride 0 == inSize
-#guard circuit.lgStride 0 == 12
+#guard inSize == 1687
+#guard circuit.lgStride 0 == 11
 #guard decide circuit.WF
-#guard artifact.size == 3437396
-#guard fnv1a64 artifact == 10557412619040313635
+#guard artifact.size == 3393980
+#guard fnv1a64 artifact == 5998078771966852814
 
 end Dsig.Sidecar.P256

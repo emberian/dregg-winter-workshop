@@ -74,7 +74,7 @@ def passkey : Option (Array K) := witness passkeyQ passkeyE passkeyR passkeyS
 #guard (witness passkeyQ (passkeyE ^^^ (1 <<< 200)) passkeyR passkeyS).isNone
 
 #guard (rfc6979.map fun a => (encodeWitness a).size) == some (inSize * 32)
-#guard (rfc6979.map fun a => fnv1a64 (encodeWitness a)) == some 6284489452732730451
-#guard (passkey.map fun a => fnv1a64 (encodeWitness a)) == some 6930010867182877570
+#guard (rfc6979.map fun a => fnv1a64 (encodeWitness a)) == some 15993139299446129691
+#guard (passkey.map fun a => fnv1a64 (encodeWitness a)) == some 5879685311542080114
 
 end Dsig.Sidecar.P256.Witness
