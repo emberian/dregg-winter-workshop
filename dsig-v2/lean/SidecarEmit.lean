@@ -1,6 +1,7 @@
 import Dsig.Sidecar.Ed25519Witness
 import Dsig.Sidecar.Secp256k1Witness
 import Dsig.Sidecar.Bls.PairingWitness
+import Dsig.Sidecar.Bls.KeyWitness
 
 /-! `lake exe sidecar-emit [dir]`: writes the prime-field sidecar circuits (`.qcir`, format in
 `Dsig.Sidecar.QuadCircuit`) that `dsig-v2/crates/dsig-circle-p256` loads, by default into
@@ -13,7 +14,13 @@ key-recovery circuit (`Dsig.Sidecar.Secp256k1`), `secp256k1_eip155.wit` its inpu
 EIP-155's example transaction (3228 elements of 32 little-endian bytes). `bls_pairing.qcir` is the
 pairing check of BLS12-381 aggregate verification (`Dsig.Sidecar.Bls.PairingCircuit`, over
 BLS12-381's base field), `bls_pairing_sepolia.wit` its input vector for the Sepolia
-sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes). -/
+sync-committee aggregate of `Dsig.Bls12381.Vectors` (elements of 48 little-endian bytes).
+`bls_key.qcir` is the BLS12-381 key copy circuit (`Dsig.Sidecar.Bls.Key`); `bls_keys_sepolia.wit`
+the input vectors of the 512 Sepolia committee keys with their participation bits, chained from
+the identity (3584 elements of 48 bytes per copy; 88 MB, not committed: `circuits/.gitignore`),
+and `bls_keys_sepolia8.wit` its first eight copies. Before writing them the emitter checks that
+every copy satisfies the circuit and that the chain ends at the aggregate of the participants'
+keys. -/
 
 open Dsig.Sidecar
 
@@ -27,10 +34,21 @@ def artifacts : List (String × ByteArray) :=
     [("bls_pairing.qcir", Bls.PairingCircuit.artifact)] ++
     (Bls.PairingWitness.sepolia.map fun a => [("bls_pairing_sepolia.wit", encodeWitness a)]).getD []
 
+/-- The key circuit and the Sepolia committee's chained key copies, checked. -/
+def blsKeys (_ : Unit) : IO (List (String × ByteArray)) := do
+  let some (vs, S) := Bls.Key.Witness.sepolia () | throw (IO.userError "a Sepolia committee key does not decode")
+  unless vs.size == 512 && vs.all (checksVanish Bls.Key.circuit) do
+    throw (IO.userError "a Sepolia key copy does not satisfy the key circuit")
+  let agg := (Dsig.Bls12381.Vectors.participants.mapM Dsig.Bls12381.decodeG1).map Dsig.Bls12381.aggregate
+  unless agg == some S do
+    throw (IO.userError "the Sepolia key chain does not end at the participants' aggregate")
+  return [("bls_key.qcir", Bls.Key.artifact), ("bls_keys_sepolia8.wit", Bls.Key.Witness.encodeAll (vs.extract 0 8)),
+    ("bls_keys_sepolia.wit", Bls.Key.Witness.encodeAll vs)]
+
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../crates/dsig-circle-p256/circuits"
   IO.FS.createDirAll dir
-  for (name, bytes) in artifacts do
+  for (name, bytes) in artifacts ++ (← blsKeys ()) do
     IO.FS.writeBinFile (dir ++ "/" ++ name) bytes
     IO.println s!"{name} {bytes.size} fnv1a64 {fnv1a64 bytes}"
   return 0
