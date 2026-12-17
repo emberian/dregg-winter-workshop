@@ -172,7 +172,8 @@ pub(crate) mod tests {
 
     /// Two recursive mixer blocks from advice, each accepted by a separate
     /// verifier: `cargo test --locked -j4 -p panzk-zkvm --lib -- word_ivc::tests --nocapture`
-    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`.
+    /// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: on hbox (2026-12-17), together
+    /// with the node test below, 21 s and 1.19 GiB peak RSS; receipts 526 KB.
     #[test]
     fn independently_verify_generated_history() {
         let [first, second] = mixer_history();
