@@ -65,8 +65,8 @@ high ones (1,024 positions: 9 word variables and the share).
 * Kernel vectors: `shared_kernel` takes binary kernel vectors of the 192
   switching rows over every column, pivoting on costless columns first, and
   the K-combinations of them that the out-of-domain and query rows
-  annihilate; each of the screen's 5 vectors costs one cell sum per lane and
-  shared part.
+  annihilate; the screen's 5 vectors share their parts: one cell sum per lane
+  and part, and one selection of it per lane, part and vector.
 * Wiring: 41 wire fields, 39 sent freely, 7,488 bits. One kernel vector D
   with shifts D ⊗ E, E zero on the first 4 lanes of a cell and in the 5-fold
   kernel on the other 28 (rank 3), gives 25 × 64 = 1,600 bits, so the screen

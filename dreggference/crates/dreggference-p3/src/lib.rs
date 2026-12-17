@@ -7,7 +7,7 @@
 //! and ExitP screen the condition before release, and the crate's tests
 //! reproduce sampled witness-free S03 and ExitP views with the real prover
 //! paths at one tape each. Neither is a proof. ExitP's screen is the S03
-//! screen at ExitP's shape (one fold group of 6, three kernel vectors).
+//! screen at ExitP's shape (one fold group of 5, five kernel vectors).
 pub use dreggference_wire::pool5_joinsplit_evm::{
     EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmPublic as Statement,
     Pool5JoinSplitEvmWitness as Witness,
