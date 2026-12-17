@@ -630,6 +630,7 @@ fn compact_unified_transcript_matches_native() {
         const_runs: vec![],
         const_words_table: None,
         witness_spans: vec![],
+        restarts: vec![],
     });
     child.squeeze = Some(SqueezeCheckSpec {
         keccak_seg: data,

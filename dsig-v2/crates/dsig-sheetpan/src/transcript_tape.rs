@@ -351,6 +351,8 @@ pub struct RecordedTranscript {
     pub const_runs: Vec<(usize, Vec<u64>)>,
     /// All witness spans recorded during execution.
     pub witness_spans: Vec<WitnessSpan>,
+    /// Calls that begin a new duplex from the zero state ([`TranscriptRecorder::restart`]).
+    pub restarts: Vec<usize>,
 }
 
 /// Deterministic recorder mirroring `dsig_field::Duplex` (`BinTranscript`) word-for-word.
@@ -367,6 +369,7 @@ pub struct TranscriptRecorder {
     total_squeezed_words: usize,
     const_runs: Vec<(usize, Vec<u64>)>,
     witness_spans: Vec<WitnessSpan>,
+    restarts: Vec<usize>,
 }
 
 impl TranscriptRecorder {
@@ -394,7 +397,21 @@ impl TranscriptRecorder {
             total_squeezed_words: 0,
             const_runs: Vec::new(),
             witness_spans: Vec::new(),
+            restarts: Vec::new(),
         }
+    }
+
+    /// Close this duplex and record `BinTranscript::new(context)` on the
+    /// same tape: the next call starts from the zero state. Call
+    /// positions and stream offsets keep counting across the restart.
+    pub fn restart(&mut self, context: &[u8]) {
+        self.align();
+        if !self.call_inputs.is_empty() {
+            self.restarts.push(self.call_inputs.len());
+        }
+        self.state = [0; 25];
+        self.absorb_const_word(FORMAT_WORD);
+        self.absorb_const_header(context);
     }
 
     /// Execute one duplex permutation `call(&self.pending[..k])`.
@@ -637,6 +654,7 @@ impl TranscriptRecorder {
             call_used_words: self.call_used_words,
             const_runs: self.const_runs,
             witness_spans: self.witness_spans,
+            restarts: self.restarts,
         }
     }
 }
@@ -793,9 +811,19 @@ pub struct TranscriptCheckSpec {
     pub const_words_table: Option<ConstWordsTable>,
     /// Coalesced witness spans absorbed into the duplex stream.
     pub witness_spans: Vec<WitnessSpan>,
+    /// Calls, strictly increasing in `1..T_calls`, that begin a new duplex
+    /// from the zero state, as call 0 does: their input is not chained to
+    /// the previous call's output. One tape then replays several
+    /// independent transcripts.
+    pub restarts: Vec<usize>,
 }
 
 impl TranscriptCheckSpec {
+    /// Whether call `p` starts from the zero state.
+    pub fn starts_fresh(&self, p: usize) -> bool {
+        p == 0 || self.restarts.binary_search(&p).is_ok()
+    }
+
     /// Coalesce per-call `k_p in 0..=16` into arithmetic-progression [`PadRun`]s (window 4 handles
     /// single-call rounds, 2-call fold rounds, 3-call and 4-call multi-block rounds).
     pub fn coalesce_pad_runs(call_k_words: &[usize]) -> Vec<PadRun> {
@@ -923,6 +951,12 @@ impl TranscriptCheckSpec {
                 return false;
             }
         }
+        if self.restarts.first().is_some_and(|&p| p == 0)
+            || self.restarts.last().is_some_and(|&p| p >= self.t_calls)
+            || self.restarts.windows(2).any(|w| w[0] >= w[1])
+        {
+            return false;
+        }
         self.witness_spans.iter().all(|sp| sp.validate(layout))
     }
 
@@ -972,6 +1006,14 @@ impl TranscriptCheckSpec {
                 kind_n,
             ] {
                 out.extend_from_slice(&(x as u64).to_le_bytes());
+            }
+        }
+        // A single duplex keeps the digest it had before restarts existed.
+        if !self.restarts.is_empty() {
+            out.extend_from_slice(b"restarts");
+            out.extend_from_slice(&(self.restarts.len() as u64).to_le_bytes());
+            for &p in &self.restarts {
+                out.extend_from_slice(&(p as u64).to_le_bytes());
             }
         }
     }
@@ -1034,8 +1076,9 @@ impl TranscriptCheckSpec {
             let mut zw = scale;
             for p in 0..self.t_calls {
                 let input = k_start + p * 32;
+                let fresh = self.starts_fresh(p);
                 let mut pair = |i, coeff| {
-                    if p == 0 {
+                    if fresh {
                         add(&[input + i], coeff);
                     } else {
                         add(&[input + i, input + half_words - 32 + i], coeff);
@@ -1116,8 +1159,13 @@ impl TranscriptCheckSpec {
         let in_sel = k_sel_eq * (BinExt::ONE ^ rho_kh);
         let out_sel = k_sel_eq * rho_kh;
         let g_in = geom_range_weight(z16, rho_kl, 0, self.t_calls);
+        // Output q pairs with input q + 1 under z16^(q + 1), except before
+        // a call that starts from the zero state.
         let g_out = if self.t_calls > 1 {
-            z16 * geom_range_weight(z16, rho_kl, 0, self.t_calls - 1)
+            self.restarts.iter().fold(
+                z16 * geom_range_weight(z16, rho_kl, 0, self.t_calls - 1),
+                |g, &r| g ^ pow_ext(z16, r as u64) * eq_at_index(rho_kl, r - 1),
+            )
         } else {
             BinExt::ZERO
         };
@@ -1726,6 +1774,7 @@ mod tests {
             const_runs: trace.const_runs.clone(),
             const_words_table: None,
             witness_spans: coalesced,
+            restarts: vec![],
         };
         assert!(spec.validate(&layout));
 
@@ -1873,6 +1922,7 @@ mod tests {
             const_runs: Vec::new(),
             const_words_table: Some(cw_table),
             witness_spans: TranscriptCheckSpec::coalesce_spans(&trace.witness_spans),
+            restarts: vec![],
         };
         let sqz_spec = SqueezeCheckSpec {
             keccak_seg: k_seg,
@@ -1968,6 +2018,7 @@ mod tests {
             const_runs: vec![],
             const_words_table: None,
             witness_spans: vec![],
+            restarts: vec![],
         };
         assert!(!bad_ts.validate(&layout));
 

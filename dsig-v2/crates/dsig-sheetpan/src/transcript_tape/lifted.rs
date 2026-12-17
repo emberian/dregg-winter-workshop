@@ -155,7 +155,7 @@ impl TranscriptCheckSpec {
             let mut taps = E::ZERO;
             for p in 0..self.t_calls {
                 let mut e = lane.at(first + p);
-                if p != 0 {
+                if !self.starts_fresh(p) {
                     e ^= lane.at(first + half + p - 1);
                 }
                 taps ^= z.at(BLOCK_WORDS * p) * e;
@@ -266,7 +266,7 @@ mod tests {
         let wit = layout.id("wit").unwrap();
         let runs = vec![(13, vec![251, 23]), (15, vec![33]), (29, vec![251, 23])];
         let (table, _) = ConstWordsTable::from_const_runs(layout.id("const").unwrap(), 0, 5, &runs);
-        let mut tr = TranscriptCheckSpec {
+        let single = TranscriptCheckSpec {
             keccak_seg: k,
             t_calls: 4,
             pad_runs: TranscriptCheckSpec::coalesce_pad_runs(&[16, 15, 0, 16]),
@@ -301,6 +301,7 @@ mod tests {
             ],
             const_runs: runs,
             const_words_table: None,
+            restarts: vec![],
         };
         let sq = SqueezeCheckSpec {
             keccak_seg: k,
@@ -352,7 +353,17 @@ mod tests {
         );
         assert_ne!(lifted, sq.eval_weight(&layout, scale, mixed[0], &rho));
 
-        for pinned in [false, true] {
+        let mut weights = vec![];
+        for (restarts, pinned) in [
+            (vec![], false),
+            (vec![], true),
+            (vec![2], false),
+            (vec![1, 3], true),
+        ] {
+            let mut tr = TranscriptCheckSpec {
+                restarts,
+                ..single.clone()
+            };
             if pinned {
                 tr.const_words_table = Some(table.clone());
                 tr.const_runs.clear();
@@ -380,6 +391,10 @@ mod tests {
                 reference(&mixed, |z| tr.eval_weight(&layout, scale, z, eta, &rho))
             );
             assert_ne!(lifted, tr.eval_weight(&layout, scale, mixed[0], eta, &rho));
+            weights.push(lifted);
         }
+        // A restart removes the chaining of the output before it.
+        assert_ne!(weights[0], weights[2]);
+        assert_ne!(weights[1], weights[3]);
     }
 }

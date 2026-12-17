@@ -1719,6 +1719,7 @@ mod tests {
             const_runs: trace.const_runs,
             const_words_table: None,
             witness_spans: TranscriptCheckSpec::coalesce_spans(&trace.witness_spans),
+            restarts: vec![],
         };
 
         let spec = UnifiedStepSpec {
