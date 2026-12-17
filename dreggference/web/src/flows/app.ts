@@ -4,6 +4,7 @@ import { mountNotice } from "../notice";
 import { mountProtocol } from "../protocol";
 import { mountNetwork } from "./network";
 import { mountService } from "./service";
+import { mountNativeR1 } from "./native-r1";
 
 const views = {
   protocol: document.getElementById("protocol-view")!,
@@ -13,7 +14,8 @@ const views = {
 let dispose: (() => void) | undefined;
 function route() {
   const hash = location.hash.slice(1);
-  const page = hash === "activity/receipts" ? "network" : hash === "buy" || hash === "network" ? hash : "protocol";
+  const page = hash === "activity/receipts" ? "network" : hash === "buy/native" ? "buy"
+    : hash === "buy" || hash === "network" ? hash : "protocol";
   dispose?.();
   dispose = undefined;
   for (const [id, root] of Object.entries(views)) root.hidden = id !== page;
@@ -22,6 +24,7 @@ function route() {
     else a.removeAttribute("aria-current");
   }
   if (hash === "activity/receipts") dispose = mountNotice(views.network);
+  else if (hash === "buy/native") dispose = mountNativeR1(views.buy);
   else if (page === "buy") dispose = mountService(views.buy);
   else if (page === "network") mountNetwork(views.network);
   else {

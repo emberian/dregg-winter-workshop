@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { preview } from "vite";
@@ -14,6 +15,8 @@ import { preview } from "vite";
 const existing = process.argv[4] === "--reopen";
 const refund = process.argv.at(-1) === "--refund";
 const restart = process.env.NATIVE_R1_CRASH === "1";
+const alternate = process.env.NATIVE_R1_ALTERNATE === "1";
+assert(!alternate || (!restart && !refund), "alternate text needs a paid text order");
 assert(!restart || (!existing && !refund), "mid-purchase restart needs a new paid order");
 assert(process.env.MARKET_NODE && process.argv.length === 4 + Number(existing) + Number(refund),
   "set MARKET_NODE and pass DIST PRIVATE_ROOT [--reopen] [--refund]");
@@ -111,7 +114,8 @@ async function native(reopen, crash = false) {
         await js("$('#r1-format').value = 'ids'");
         await js("$('#r1-prompt').value = '[760,6511,314,9338,369]'");
       } else {
-        await js(`$('#r1-prompt').value = "The capital of France is"`);
+        const prompt = alternate ? "The capital of Japan is" : "The capital of France is";
+        await js("$('#r1-prompt').value = " + JSON.stringify(prompt));
       }
       await js("$('#r1-prompt').dispatchEvent(new Event('input', { bubbles: true }))");
     }
@@ -136,11 +140,10 @@ async function native(reopen, crash = false) {
     const text = await js("$('[data-r1-result] pre').textContent");
     const tokens = (await js("$('[data-r1-result] code').textContent")).match(/\d+/g)?.map(Number) ?? [];
     assert.equal(await js("$('[data-r1-result]').checkVisibility()"), !refund);
-    assert.deepEqual(tokens, refund ? [] : [11751, 13]);
-    assert.equal(text, refund ? "" : " Paris.");
+    assert.deepEqual(tokens, refund ? [] : alternate ? [25358, 13] : [11751, 13]);
+    assert.equal(text, refund ? "" : alternate ? " Tokyo." : " Paris.");
     assert.equal(await js("$('[data-r1-total]').textContent"), refund ? "0 units" : "8 units");
-    const downloadPath = tmp + (reopen ? "/reopened" : "/original");
-    await mkdir(downloadPath);
+    const downloadPath = await mkdtemp(resolve(tmp, "receipt-"));
     await command("Browser.setDownloadBehavior", { behavior: "allow", downloadPath });
     await js("$('[data-r1-download]').click()");
     let file;
@@ -167,6 +170,30 @@ async function native(reopen, crash = false) {
   }
 }
 
+async function checkFile(url, first, screenshots) {
+  const { page, js, wait, close } = await pageAt(url);
+  await wait("$('[data-r1-proof]')?.checkVisibility()");
+  assert.equal(await js("!!$('[data-r1-buy]')"), false);
+  assert.equal(await js("$('[data-r1-total]').textContent"), "8 units");
+  if (screenshots && process.env.NATIVE_R1_SCREENSHOT) {
+    for (const width of [1280, 390]) {
+      await page("Emulation.setDeviceMetricsOverride", { width, height: 1100, deviceScaleFactor: 1, mobile: width < 600 });
+      await sleep(250);
+      const { data } = await page("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+      await writeFile(process.env.NATIVE_R1_SCREENSHOT + "-" + width + ".png", Buffer.from(data, "base64"), { flag: "wx" });
+    }
+  }
+  await js("$('[data-r1-import]').click()");
+  await js("$('#r1-envelope').value = " + JSON.stringify(JSON.stringify(first.envelope)));
+  await js("$('#r1-pin').value = " + JSON.stringify(first.pin));
+  await js("$('[data-r1-verify]').click()");
+  await wait(`$('[data-r1-proof]').checkVisibility() && $('[data-r1-key]').textContent === "${first.pin}"`);
+  assert.equal(await js("$('[data-r1-total]').textContent"), refund ? "0 units" : "8 units");
+  assert.equal(await js("location.hash"), "#buy/native");
+  assert.equal(outside, 0, "off-host HTTP requests");
+  await close();
+}
+
 try {
   const interrupted = restart && await native(false, true);
   const first = await native(existing || restart);
@@ -178,31 +205,16 @@ try {
   const server = await preview({ configFile: false, root: resolve(dist, ".."), build: { outDir: dist },
     preview: { host: "127.0.0.1", port: 0, cors: false } });
   try {
-    const { page, js, wait, close } = await pageAt("http://127.0.0.1:" + server.httpServer.address().port + "/#buy/native");
-    await wait("$('[data-r1-proof]')?.checkVisibility()");
-    assert.equal(await js("!!$('[data-r1-buy]')"), false);
-    assert.equal(await js("$('[data-r1-total]').textContent"), "8 units");
-    if (process.env.NATIVE_R1_SCREENSHOT) {
-      for (const width of [1280, 390]) {
-        await page("Emulation.setDeviceMetricsOverride", { width, height: 1100, deviceScaleFactor: 1, mobile: width < 600 });
-        await sleep(250);
-        const { data } = await page("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
-        await writeFile(process.env.NATIVE_R1_SCREENSHOT + "-" + width + ".png", Buffer.from(data, "base64"), { flag: "wx" });
-      }
-    }
-    await js("$('[data-r1-import]').click()");
-    await js("$('#r1-envelope').value = " + JSON.stringify(JSON.stringify(first.envelope)));
-    await js("$('#r1-pin').value = " + JSON.stringify(first.pin));
-    await js("$('[data-r1-verify]').click()");
-    await wait(`$('[data-r1-proof]').checkVisibility() && $('[data-r1-key]').textContent === "${first.pin}"`);
-    assert.equal(await js("$('[data-r1-total]').textContent"), refund ? "0 units" : "8 units");
+    await checkFile("http://127.0.0.1:" + server.httpServer.address().port + "/#buy/native", first, true);
     console.log("Static example and imported local receipt verified.");
-    assert.equal(outside, 0, "off-host HTTP requests");
-    console.log("Chrome encoded response bytes across pages:", received);
-    await close();
   } finally {
     await server.close();
   }
+  if (process.env.NATIVE_R1_PORTABLE) {
+    await checkFile(pathToFileURL(process.env.NATIVE_R1_PORTABLE).href, first, false);
+    console.log("Portable file verified example and import.");
+  }
+  console.log("Chrome encoded response bytes across pages:", received);
 } finally {
   chrome.stdio[3].end();
   const timeout = setTimeout(() => chrome.kill(), 3000);

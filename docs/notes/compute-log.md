@@ -597,3 +597,111 @@ The Lean build checked the linked statements with standard axioms.
 No Python, public deployment, external funds or production credentials
 participated. The private Cargo lane used the prior warm R1 build tree
 and matching source changes, without unrelated concurrent workshop edits.
+
+## Dec 16 · Native R1 in fi-demo Compute
+
+Choose Native R1 in Compute or Find (`#buy/native`). The static build reads a
+signed order, including a bundled real 24 + 72 handoff. The private loopback
+build also starts and reopens one local D12 order. [Launch instructions](../../dreggference/web/README.md#native-r1-in-compute).
+The browser controls the Rust buyer. The native buyer owns verification and
+the Bushel grants. Browser WASM, Solana and Sepolia settlement stay separate.
+No public origin was contacted or deployed for these tests.
+
+The host checks the original channel, ordered funding and first spend, selected
+R1 publications, buyer authorization, terminal record and recovered wallet
+notes. Idle expiry requires the selected retirement digest. No worker mirror
+determines the bill. The browser checks a domain-separated Ed25519 attestation
+and the table emitted from the same Lean policy as Rust. Local delivery opens
+a salted commitment to the two little-endian IDs and exact continuation
+bytes. The opening, prompt, answer, order path, ledger and payment credentials
+are excluded from export. A new key in the same file cannot authenticate an
+issuer. Compare a separate key pin. The host and its fixture ledger are
+trusted. This signature cannot establish model use, confidentiality or
+finality. No theorem connects the HTTP server, browser or signature to Lean.
+
+Run in the private environment above after building the web assets. Use
+new owner-only test directories. Test builds enable the interruption hooks.
+
+```sh
+umask 077
+export DREGG_R1_WEB_DIST="$PWD/dreggference/web/dist"
+check=dreggference/web/scripts/native-r1-check.mjs
+swarm-build taskset -c 12,13 scripts/check-r1-schedule
+(cd dreggference/web && swarm-build taskset -c 12,13 npm run check &&
+ swarm-build taskset -c 12,13 ./node_modules/.bin/vite build)
+swarm-build taskset -c 8,9 node "$check" "$DREGG_R1_WEB_DIST" "$PWD/fi-new"
+NATIVE_R1_CRASH=1 swarm-build taskset -c 8,9 node "$check" "$DREGG_R1_WEB_DIST" "$PWD/fi-cut"
+swarm-build taskset -c 8,9 cargo test --profile dev --locked -j2 -p dreggference-node \
+  --test native_r1 --test native_r1_peer --no-fail-fast -- --ignored --exact \
+  native_r1_partial_first_group collect_after_loss --test-threads=1 --nocapture
+```
+
+Persvati, warm sketches, two CPU threads, Everyday80, pinned Ternary Bonsai
+2B PTQ1_0, Chrome 154, Node 24.22.3. The production bundle used the workshop's
+existing WASM assets. The Rust build reused the private R1 source lane with
+the scoped changes, excluding unrelated concurrent work. Times below are
+single observations including UI polling, not distributions.
+
+* Text input `The capital of France is` delivered `[11751,13]` and exactly
+  ` Paris.` in 22.273 s. One token chosen locally, one paid continuation.
+  Four 24-projection groups at two each. One 10-unit reservation, 8 paid,
+  2 returned, buyer 140 to 132 and vault 250 to 242. Initial cold-process
+  reopen took 4.083 s. The old 2 s poll could add nearly another 2 s.
+  Completion now wakes waiting pages immediately.
+* Exact IDs `[760,6511,314,9338,369]`. Killed only the web host at 7.452 s,
+  after first authorization and before result publication. The native buyer
+  survived. Two new hosts recovered the same 638-byte envelope and delivery
+  in 2.236 and 2.235 s after clicking reopen. Native calls took 2.132 and
+  2.099 s. The market head did not change between reopens. The complete
+  crash test took 23.50 s. Browser response bytes across all pages were
+  476,362, including assets. GNU time's 851,576 KiB max RSS omits the
+  orphaned buyer. A first harness attempt reused a download folder and
+  stopped before comparison. The passing rerun used unique folders.
+* Live cut at projection 23, no voucher, funding process gone, supervisor
+  killed, worker removed, timeout spend recovered after losing even the
+  refund response. Chrome reopened with model and helpers unset in 212 ms.
+  0 paid, 10 returned, 130 change, buyer 140, vault 250. Receipt 640 bytes.
+* Pinned loopback peer quit after credit four before ACK or claim.
+  Operator collected independently with buyer files offline and provider
+  cache absent. One 272,513-byte claim, 8 withdrawn. Chrome reopened in
+  2.252 s, same delivery, receipt 637 bytes. 96 worker layers on AMD Radeon
+  Graphics RADV STRIX1 Vulkan 1.4.335, CPU scan and Horner. Stream counters
+  recorded 194 uploads (356,474,888 bytes, 105.49 ms wall) and 48 downloads
+  (4,620,288 bytes, 0.92 ms GPU). These counters cover device transfers,
+  not network traffic. Receipt sizes are compact JSON without a newline.
+  The two Cargo cases with Chrome took 59.23 s total and 2,338,616 KiB
+  GNU time max RSS. They share one private machine and fixture clock.
+
+Final text-path runs after anonymous stdin and completion notification,
+with the same DOM checks, host restart and independent static import:
+
+| Prompt | Exact output | IDs | Native buy | Click to verified delivery | Reopen |
+| --- | --- | --- | ---: | ---: | ---: |
+| The capital of France is | ` Paris.` | 11751, 13 | 18.938 s | 19.029 s | 2.255 s |
+| The capital of Japan is | ` Tokyo.` | 25358, 13 | 16.334 s | 16.498 s | 2.250 s |
+
+Both receipts were 638 bytes. The France run took 24.75 s including
+Chrome startup, restart, static verification and screenshots, 2,337,300
+KiB max RSS. The Japan case first compared DOM bytes to the private saved
+result. The test now pins that separate regression vector. The same
+receipt was checked again in the portable HTML opened from disk, without
+a buyer. The driver counted zero off-host HTTP(S) requests in the pages
+it instrumented. This is a browser observation, not network attestation.
+One early test overlapped Cargo relinking the host with a reopen and
+failed to find the old executable. Linux host launches now use
+`/proc/self/exe` to keep the same running image.
+
+```sh
+export NATIVE_R1_PORTABLE="$PWD/DreggFi-R1.html"
+swarm-build taskset -c 12,13 node dreggference/web/scripts/pack-workbench.mjs "$NATIVE_R1_PORTABLE" --native
+NATIVE_R1_ALTERNATE=1 swarm-build taskset -c 8,9 node "$check" "$DREGG_R1_WEB_DIST" "$PWD/fi-japan"
+```
+
+The assembled HTML SHA-256 was
+`c434b3ae87bcf20130ea7607f29a8a5f5a55bbb7617e899f8aa2dfc6932ca7f2`.
+It includes other workshop tools. The notice module used the current
+CallTree source in a private WASM build. Only the R1 route was exercised
+in this package. Remaining work includes an independently anchored issuer
+and ledger, separate administrative domains, and authenticated execution
+evidence a third party can verify. A portable signature alone grants none
+of those properties.
