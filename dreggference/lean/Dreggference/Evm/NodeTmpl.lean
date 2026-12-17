@@ -268,6 +268,13 @@ theorem mem_layout : ∀ {s : Nat} {lib : List (Tmpl × Nat)} {e : Entry}, e ∈
 /-- The words of every lane. -/
 def laneWords (L : List Entry) : Nat := (L.map fun e => e.count * e.n).sum
 
+/-- Reserve `n` words (the lanes) without naming them. -/
+def skipWords (n : Nat) : SlabM Unit :=
+  ⟨fun s => ((), { s with nextWord := s.nextWord + n }),
+   fun _ => ⟨by simp, fun _ h => h, ⟨[], by simp⟩, fun _ h => h⟩⟩
+
+theorem skipWords_pubIoRev (n : Nat) (s : SlabSt) : ((skipWords n).run s).2.pubIoRev = s.pubIoRev := rfl
+
 /-- An entry's instances as a uniform row block. -/
 def Entry.block (e : Entry) : UniformRowBlock :=
   ⟨e.count, 0, (List.range e.n).map fun k => .affine (e.base + k) e.n, e.c.andRows, []⟩
