@@ -57,7 +57,7 @@ below. Producer, wrapper and receiver are independent processes; the
 receiver sees only the book and the parent, copied to a cold directory.
 
 ```sh
-"$D/emit-fp-pcs" --upgrade "$D/upgrade"
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --upgrade "$D/upgrade"
 W="$D/upgrade-run"; mkdir -p "$W/cold"; cp "$D/upgrade/fp_with_leaf.sembook" "$W/cold/"
 t() { "$TEST_BINARY" --ignored --exact "fixed_point_recursion::upgrade::$1" --nocapture --test-threads=1; }
 DWW_UPGRADE_DIR="$W" t produce
@@ -121,7 +121,7 @@ directory for the cold check.
 
 ```sh
 article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
-"$D/emit-fp-pcs" --hol-pair "$D/pair"
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --hol-pair "$D/pair"
 cargo build --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
 W="$D/pair-run"; mkdir -p "$W/cold"; cp "$D/pair/fp_with_leaf.sembook" "$W/cold/"
 for b in 2026 2033; do
@@ -301,8 +301,8 @@ reject the last experimental receipt.
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d /tmp/fp-guest.XXXXXXXX)
-panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
-"$D/emit-fp-pcs" --inline "$D" 20 190 28/187 31/186 32/186
+(cd panzk/lean && lake build panzk-fp-pcs-emit)
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190 28/187 31/186 32/186
 cargo test --locked -j2 -p panzk-zkvm --no-default-features --lib --no-run
 TEST_BINARY=...   # the "unittests src/lib.rs" executable printed above
 mkdir "$D/cold"; cp "$D/fp_with_leaf.sembook" "$D/cold/"
@@ -438,21 +438,18 @@ proof lengths vary with sampled paths.
 
 ## Reproduce the standalone and leaf controls
 
-On the workshop Mac with a warm `panzk-zkvm-emit` response file,
-run under the workshop Lean and Cargo locks. The [emitter
-script](../../panzk/lean/PanZk/Zkvm/FpPcsEmit.sh) compiles the local
-modules in a private directory and reuses warm dependencies.
+Run under the workshop Lean and Cargo locks. The emitter is the
+`panzk-fp-pcs-emit` executable of `panzk/lean` (root
+`PanZk.Zkvm.FpPcs`).
 
 ```sh
 D=$(mktemp -d /tmp/fp-pcs.XXXXXXXX)
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
-panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
-"$D/emit-fp-pcs" --inline "$D" 20 190
+(cd panzk/lean && lake build panzk-fp-pcs-emit)
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190
 ```
 
-The ordinary interpreter route after building the imported modules is
-`lake env lean -j2 --run PanZk/Zkvm/FpPcs.lean --inline "$D" 20 190`
-from `panzk/lean`. The Qrom148 schedule reuses the Qrom128 folds,
+The Qrom148 schedule reuses the Qrom128 folds,
 sets target tag 3 and recomputes the query count. The emitter takes
 the native query count as input. The independent statement binds the
 descriptor. The registered parameters must match the child.
@@ -487,4 +484,4 @@ The standalone `--linked` emitter option adds a minimal caller at a
 nonzero base. The standalone `DWW_FP_PCS_BITS` filter limits checks
 to one child size. With `DWW_FP_PCS_NEST=1` and the proof flag, the
 harness also executes the next opening. Emit its shape separately in
-the same directory, for example `"$D/emit-fp-pcs" "$D" 30 186`.
+the same directory, for example `panzk/lean/.lake/build/bin/panzk-fp-pcs-emit "$D" 30 186`.

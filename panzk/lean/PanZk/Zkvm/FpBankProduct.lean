@@ -144,7 +144,8 @@ def emitEntryProductFixture (dir : String) : IO Unit := do
 
 end PanZk.Zkvm.FpBank
 
-/-- Regenerate from panzk/lean with
-`lake env lean -j2 --run PanZk/Zkvm/FpBankProduct.lean` after building FpBank. -/
-def main : IO Unit :=
-  PanZk.Zkvm.FpBank.emitEntryProductFixture "../crates/panzk-zkvm/artifacts/sem_vm"
+/-- `panzk-fp-bank-product-emit DIR` writes `fp_bank_entry_product.sembook` into `DIR`
+(`panzk-zkvm/artifacts/sem_vm`, which `panzk_zkvm::fp_bank` embeds). -/
+def main (args : List String) : IO Unit := do
+  let [dir] := args | throw (IO.userError "expected the output directory")
+  PanZk.Zkvm.FpBank.emitEntryProductFixture dir

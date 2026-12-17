@@ -38,7 +38,7 @@ of the guarded increment used by the SemVM fixed-point counter.
 ## Reproduction
 
 ```sh
-cd panzk/lean && lake env lean -M 8000 --run PanZk/Zkvm/CycleCountEmit.lean ../../dsig-v2/crates/dsig-sheetpan/descriptors
+cd panzk/lean && lake build cycle-count-emit && .lake/build/bin/cycle-count-emit ../../dsig-v2/crates/dsig-sheetpan/descriptors && cd ../..
 DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -j4 -p dsig-sheetpan --test counter_receipt -- --nocapture
 ```
 

@@ -5,8 +5,9 @@
   in `lean4export` 0.1.4 text format (`#NS`, `#NI`, `#U0`..`#UP`, `#EV`..`#EM`, `#RR`,
   `#AX`, `#DEF`, `#THM`, `#OPAQUE`, `#QUOT`, `#IND`, `#CTOR`, `#REC`).
 
-  Usage:
-    lean --run ExportLean4.lean BenchTheorems.lean bench_theorems.export \
+  Usage, from panzk/lean (the `zklean-bench-export` executable):
+    lake exe zklean-bench-export ../benchmarks/zklean_reproducible/BenchTheorems.lean \
+      ../benchmarks/zklean_reproducible/bench_theorems.export \
       ZkLeanBench.one_add_one ZkLeanBench.u64_roundtrip
 -/
 import Lean
@@ -447,7 +448,7 @@ unsafe def main (args : List String) : IO UInt32 := do
   match args with
   | srcPath :: outPath :: targets =>
     if targets.isEmpty then
-      IO.eprintln "usage: lean --run ExportLean4.lean <Bench.lean> <out.export> <Target1> [Target2 ...]"
+      IO.eprintln "usage: zklean-bench-export <Bench.lean> <out.export> <Target1> [Target2 ...]"
       return 2
     initSearchPath (← findSysroot)
     enableInitializersExecution
@@ -485,5 +486,5 @@ unsafe def main (args : List String) : IO UInt32 := do
     IO.println s!"  axioms={finalSt.axioms.toList} | str_lits={finalSt.nLitStr} big_nats(>u64::MAX)={finalSt.nBigNat}"
     return 0
   | _ =>
-    IO.eprintln "usage: lean --run ExportLean4.lean <Bench.lean> <out.export> <Target1> [Target2 ...]"
+    IO.eprintln "usage: zklean-bench-export <Bench.lean> <out.export> <Target1> [Target2 ...]"
     return 2

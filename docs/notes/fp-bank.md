@@ -145,13 +145,14 @@ buffer or check the continuation against the same authenticated view.
 The counter leaf test changes both endpoints, the pending prefix,
 region count, draws, sends and coefficients independently.
 
-Regenerate the arithmetic books with warm Lean imports.
+Regenerate the arithmetic books (`scripts/emit-all panzk/fp-bank-product panzk/fp-ragged`
+does the same).
 
 ```sh
 cd panzk/lean
-LEAN_NUM_THREADS=2 lake build PanZk.Zkvm.FpRaggedCore
-LEAN_NUM_THREADS=2 lake env lean -j2 --run PanZk/Zkvm/FpBankProduct.lean
-LEAN_NUM_THREADS=2 lake env lean -j2 --run PanZk/Zkvm/FpRagged.lean ../crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook
+LEAN_NUM_THREADS=2 lake build panzk-fp-bank-product-emit panzk-fp-ragged-emit
+.lake/build/bin/panzk-fp-bank-product-emit ../crates/panzk-zkvm/artifacts/sem_vm
+.lake/build/bin/panzk-fp-ragged-emit ../crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook
 ```
 
 [Four Lean identities](../../panzk/lean/PanZk/Zkvm/FpRaggedAlgebra.lean)
