@@ -31,6 +31,7 @@
 //! is `crate::intmul_lean`'s, with `coord(i)` the `i`-th challenge drawn, `eq(b, n, i)` read on
 //! them and the labels of [`LABELS`].
 use dsig_binfield::{BinExt, BinTranscript};
+use dsig_field::Field;
 
 use crate::hidden::Algebra;
 use crate::intmul_lean::{Arena as RecvArena, Labels};
@@ -51,14 +52,14 @@ unsafe extern "C" {
     fn sw_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64;
 }
 
-/// The compiled `WiringC.strideSum` on `arena`, for another compiled module whose scratch list is
-/// that arena (`WordRowsC.Ops.strideSum`): the `sw_*` operations it calls take the address
-/// [`call`] makes, not the arena's own.
+/// The compiled `WiringC.strideSum` on the evaluation `ops`, for another compiled module whose
+/// scratch list is that evaluation's (`WordRowsC.Ops.strideSum`, over either arena): the `sw_*`
+/// operations it calls take the address [`call`] makes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stride_sum(arena: &mut Arena, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
-    // SAFETY: the compiled code reaches `arena` only through the `sw_*` operations, each given
+pub(crate) fn stride_sum(ops: &mut dyn SwOps, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
+    // SAFETY: the compiled code reaches `ops` only through the `sw_*` operations, each given
     // the address `call` passes, for the duration of this call.
-    call(arena, |cx| unsafe { sw_stride_sum(cx, t, zb, k, wb, n, base, stride, count) })
+    call(ops, |cx| unsafe { sw_stride_sum(cx, t, zb, k, wb, n, base, stride, count) })
 }
 
 /// The messages of `WiringC.receive` by tag: the block shares (`0`), the rounds `[c0, c2]` (`1`)
@@ -69,8 +70,10 @@ pub(crate) const LABELS: Labels = &[
     Some((crate::wiring::LABEL_VALUE, false)),
 ];
 
-/// The operations of one evaluation, behind the address the compiled code carries.
-trait SwOps {
+/// The operations of one evaluation, behind the address the compiled code carries: the
+/// wiring's (`sw_*`) and the word rows' (`wr_*`, `crate::word_rows_lean`). `node` and `inv` are
+/// the word-row receiver's (`Field::domain_node`, the inverse of a public value).
+pub(crate) trait SwOps {
     fn op_mul(&mut self, a: u64, b: u64) -> u64;
     fn op_add(&mut self, a: u64, b: u64) -> u64;
     fn op_is_zero(&mut self, h: u64) -> u8;
@@ -85,6 +88,8 @@ trait SwOps {
     fn op_recv(&mut self, tk: u64, tag: u64, k: u64) -> u64;
     fn op_draw(&mut self, tk: u64) -> u64;
     fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64;
+    fn op_node(&mut self, i: u64) -> u64;
+    fn op_inv(&mut self, h: u64) -> u64;
 }
 
 impl SwOps for Arena {
@@ -133,6 +138,14 @@ impl SwOps for Arena {
         self.failed = true;
         tk
     }
+    fn op_node(&mut self, _i: u64) -> u64 {
+        self.failed = true;
+        self.op_zero()
+    }
+    fn op_inv(&mut self, _h: u64) -> u64 {
+        self.failed = true;
+        self.op_zero()
+    }
 }
 
 impl<A: Algebra> SwOps for RecvArena<'_, A> {
@@ -178,10 +191,17 @@ impl<A: Algebra> SwOps for RecvArena<'_, A> {
     fn op_assert_zero(&mut self, tk: u64, h: u64) -> u64 {
         self.assert_zero(tk, h)
     }
+    fn op_node(&mut self, i: u64) -> u64 {
+        self.pubv(BinExt::domain_node(i))
+    }
+    fn op_inv(&mut self, h: u64) -> u64 {
+        let x = self.public(h);
+        self.pubv(x.inverse())
+    }
 }
 
 /// Run `f` with the address the operations below take as `cx`.
-fn call(ops: &mut dyn SwOps, f: impl FnOnce(u64) -> u64) -> u64 {
+pub(crate) fn call(ops: &mut dyn SwOps, f: impl FnOnce(u64) -> u64) -> u64 {
     let mut ops: &mut dyn SwOps = ops;
     let cx = &mut ops as *mut &mut dyn SwOps as usize as u64;
     f(cx)
@@ -192,7 +212,7 @@ fn call(ops: &mut dyn SwOps, f: impl FnOnce(u64) -> u64) -> u64 {
 /// # Safety
 /// `cx` is the address [`call`] passed for the duration of its call into the compiled code, and
 /// nothing else borrows the arena meanwhile.
-unsafe fn ops<'b>(cx: u64) -> &'b mut dyn SwOps {
+pub(crate) unsafe fn ops<'b>(cx: u64) -> &'b mut dyn SwOps {
     unsafe { &mut **(cx as usize as *mut &mut dyn SwOps) }
 }
 

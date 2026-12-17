@@ -557,6 +557,235 @@ weights. -/
 
 end ops
 
+/-! ## The receiver
+
+`receive t` is the whole verifier of the flat word coprocessor after its header
+(`WordAndCo::verify_in`, `word_ops.rs`, runs it in both modes). The header is the caller's: it
+absorbs the system's digest (or nothing, for a system the statement already binds) and the
+segment's index. That those absorbed bytes and the words evaluated here are one system is a
+precondition of the Rust caller, as for `WiringC.receive`; the words are `word_rows_lean::words`
+of the system the digest names.
+
+With `n = 6 + rv` (`rv` the row variables, `wv` the word variables), it
+
+* draws `τ` (`n` coordinates: `τ_j` then `τ_i`);
+* runs the outer zero-check from the claim `0`: `n` rounds of degree three (message `0`, each the
+  values at the nodes `0, a, a + 1` with `a = node 2`; the value at `1` is the claim less the value
+  at `0`, `sumcheck::decode_round_evals`), the next claim the interpolant at the round's challenge
+  (`cubicNext`); the challenges are `r = (r_j, r_i)`;
+* receives the finals `A B C` (message `1`) and draws `γ`;
+* checks `f_outer + (A B + C) · eq(τ_j, r_j) · rowDot(τ_i, r_i) = 0`, the row weight `rowDotAt`
+  at `τ_i ‖ r_i` (`Focus`), `eq(τ_j, r_j) = Π (1 + τ + r)` in characteristic two;
+* from the target `A + γ B + γ² C + C(r)`, the constant offset `constAt` at `r` and the sides
+  `1, γ, γ²`, runs `6 + wv` rounds of degree two (message `2`, each `[c0, c2]`, `roundNext`), whose
+  challenges are `ρ = (ρ_j, ρ_w)`;
+* receives the segment's value `v` (message `3`) and checks `f_inner + v · W(r, ρ) = 0`, the step
+  weight `weightAt` at `r ‖ ρ` and the sides `1, γ, γ²`.
+
+It ends by pushing `v`; the segment's claim is `(ρ, v)`. The point is the challenges in the order
+drawn: `τ` (coordinates `0 .. n`), `r` (`n .. 2 n`), `γ` (`2 n`), `ρ` (from `2 n + 1`).
+Words the evaluator refuses (`wordsOk`), rows that cannot be placed or more than 63 row variables
+fail the evaluation at once. -/
+
+@[extern "wr_recv", never_extract] opaque cRecv : UInt64 → UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_draw", never_extract] opaque cDraw : UInt64 → UInt64 → UInt64
+@[extern "wr_assert_zero", never_extract] opaque cAssertZero : UInt64 → UInt64 → UInt64 → UInt64
+@[extern "wr_node", never_extract] opaque cNode : UInt64 → UInt64 → UInt64
+@[extern "wr_inv", never_extract] opaque cInv : UInt64 → UInt64 → UInt64
+
+/-- The receiver's operations on the transcript, beside the evaluator's (`ClaimBatchC.RecvOps`'s
+members of the same names): `recv t tag k` absorbs the next `k` values the prover sent as the
+message `tag` and pushes them; `draw t` draws the next challenge, pushes it and appends it to the
+point; `assertZero t h` marks the evaluation failed unless `h` is zero, the token unchanged;
+`node i` is `Field::domain_node(i)`; `inv h` the inverse of a value the receiver holds in the
+clear. -/
+class RecvOps (H : Type) (T : outParam Type) extends Ops H T where
+  recv : T → UInt64 → UInt64 → T
+  draw : T → T
+  assertZero : T → H → T
+  node : UInt64 → H
+  inv : H → H
+
+instance instRecv (cx : UInt64) : RecvOps (Hd cx) (Tk cx) :=
+  { instHd cx with
+    recv := cRecv cx, draw := cDraw cx, assertZero := cAssertZero cx, node := cNode cx, inv := cInv cx }
+
+theorem pred_lt {k : UInt64} (h : 0 < k) : (k - 1).toNat < k.toNat := by
+  have h' : 0 < k.toNat := UInt64.lt_iff_toNat_lt.1 h
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by simp; omega))]
+  simp; omega
+
+/-- The point a weight is evaluated at inside `receive`, as the evaluator's coordinates: below
+`n1` the run's coordinates from `a1`, below `n2` those from `a2`, then `ns ≤ 3` side weights
+`1, γ, γ²` (`γ` the run's coordinate `g`), zero past. -/
+def Focus (H : Type) (_a1 _n1 _a2 _n2 _g _ns : UInt64) : Type := H
+
+section focus
+
+variable {H T : Type} [Ops H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- `x` for a set bit, `1 + x` for a clear one. -/
+@[inline] def eqBit (x : H) (b : Bool) : H := if b then x else one ⊞ x
+
+/-- Coordinate `i` of the focused point. -/
+@[inline] def focusCoord (a1 n1 a2 n2 g ns i : UInt64) : H :=
+  if i < n1 then Ops.coord (a1 + i)
+  else if i < n2 then Ops.coord (a2 + (i - n1))
+  else if i - n2 < ns then
+    (if i - n2 == 0 then one else if i - n2 == 1 then Ops.coord g else Ops.coord g ⊠ Ops.coord g)
+  else zero
+
+/-- `acc · Π_{u ≤ j < n} eq(focused coordinate b + j, bit j of i)`, one coordinate at a time. -/
+def focusProd (a1 n1 a2 n2 g ns b n i u : UInt64) (acc : H) : H :=
+  if _h : u < n then
+    focusProd a1 n1 a2 n2 g ns b n i (u + 1)
+      (acc ⊠ eqBit (focusCoord (H := H) a1 n1 a2 n2 g ns (b + u)) (bit i u))
+  else acc
+termination_by (n - u).toNat
+decreasing_by exact sub_succ_lt _h
+
+/-- The coordinates `b .. b + n` lie below `n1`. -/
+@[inline] def inLow (n1 b n : UInt64) : Bool := n ≤ n1 && b ≤ n1 - n
+
+/-- The coordinates `b .. b + n` lie in `n1 .. n2`. -/
+@[inline] def inHigh (n1 n2 b n : UInt64) : Bool := n1 ≤ b && b ≤ n2 && n ≤ n2 - b
+
+/-- `eq` of the focused coordinates `b .. b + n` at `i`: the run's `eq` for a run inside one piece,
+else coordinate by coordinate. -/
+@[inline] def focusEq (a1 n1 a2 n2 g ns b n i : UInt64) : H :=
+  if inLow n1 b n then Ops.eq (a1 + b) n i
+  else if inHigh n1 n2 b n then Ops.eq (a2 + (b - n1)) n i
+  else focusProd (H := H) a1 n1 a2 n2 g ns b n i 0 one
+
+/-- `a + h · eq(focused b .. b + n, i)`, by the run's fused `addEqMul` inside one piece. -/
+@[inline] def focusAddEqMul (a1 n1 a2 n2 g ns : UInt64) (a h : H) (b n i : UInt64) : H :=
+  if inLow n1 b n then Ops.addEqMul a h (a1 + b) n i
+  else if inHigh n1 n2 b n then Ops.addEqMul a h (a2 + (b - n1)) n i
+  else a ⊞ h ⊠ focusProd (H := H) a1 n1 a2 n2 g ns b n i 0 one
+
+/-- `strideSum` at the focused point: the run's (the compiled `WiringC.strideSum`) when the
+instance bits lie in the first piece and the position bits in the second, as the step weight
+reads them; any other call term by term. -/
+@[inline] def focusStrideSum (a1 n1 a2 n2 g ns : UInt64) (t : T) (zb K wb n base stride count : UInt64) : T :=
+  if inLow n1 zb K && inHigh n1 n2 wb n then
+    Ops.strideSum (H := H) t (a1 + zb) K (a2 + (wb - n1)) n base stride count
+  else
+    Ops.push t (sum count fun k =>
+      mulz (focusEq (H := H) a1 n1 a2 n2 g ns wb n (base + k * stride)) (focusEq a1 n1 a2 n2 g ns zb K k))
+
+/-- The operations at the focused point: the run's, with `coord`, `eq`, `addEqMul` and
+`strideSum` reading the focused coordinates. -/
+instance instFocus (a1 n1 a2 n2 g ns : UInt64) : Ops (Focus H a1 n1 a2 n2 g ns) T where
+  mul a b := (Ops.mul (H := H) a b : H)
+  add a b := (Ops.add (H := H) a b : H)
+  zero := (Ops.zero : H)
+  one := (Ops.one : H)
+  coord i := (focusCoord (H := H) a1 n1 a2 n2 g ns i : H)
+  eq b n i := (focusEq (H := H) a1 n1 a2 n2 g ns b n i : H)
+  word i := Ops.word H i
+  push t h := Ops.push (H := H) t h
+  get t i := (Ops.get (H := H) t i : H)
+  len t := Ops.len (H := H) t
+  isZero h := Ops.isZero (H := H) h
+  addEqMul a h b n i := (focusAddEqMul (H := H) a1 n1 a2 n2 g ns a h b n i : H)
+  strideSum t zb K wb n base stride count := focusStrideSum (H := H) a1 n1 a2 n2 g ns t zb K wb n base stride count
+
+end focus
+
+section recv
+
+variable {H T : Type} [RecvOps H T]
+
+local infixl:65 " ⊞ " => Ops.add
+local infixl:70 " ⊠ " => Ops.mul
+
+/-- Draw `k` challenges. -/
+def drawN (k : UInt64) (t : T) : T :=
+  if h : 0 < k then drawN (k - 1) (RecvOps.draw (H := H) t) else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `p(r)` for the round of degree three whose values at the nodes `0, 1, a, a + 1` are `m0`,
+`claim + m0`, `m1`, `m2` (`poly::interpolate_at`): in characteristic two every Lagrange
+denominator is `a (a + 1)`, whose inverse is `c`. -/
+@[inline] def cubicNext (c a claim m0 m1 m2 r : H) : H :=
+  let r1 := r ⊞ one
+  let ra := r ⊞ a
+  let ra1 := ra ⊞ one
+  c ⊠ (m0 ⊠ (r1 ⊠ (ra ⊠ ra1)) ⊞ (claim ⊞ m0) ⊠ (r ⊠ (ra ⊠ ra1)) ⊞ m1 ⊠ (r ⊠ (r1 ⊠ ra1))
+    ⊞ m2 ⊠ (r ⊠ (r1 ⊠ ra)))
+
+/-- `k` degree-three rounds of message `0` from the claim on top of `t`: per round `m0 m1 m2 r`
+and the next claim, pushed. -/
+def cubicRounds (c a : H) (k : UInt64) (t : T) : T :=
+  if h : 0 < k then
+    let t4 := RecvOps.draw (H := H) (RecvOps.recv (H := H) t 0 3)
+    let L := Ops.len (H := H) t4
+    cubicRounds c a (k - 1) (Ops.push t4 (cubicNext c a (top (H := H) t) (Ops.get t4 (L - 4))
+      (Ops.get t4 (L - 3)) (Ops.get t4 (L - 2)) (Ops.get t4 (L - 1))))
+  else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `p(r)` for the round `p = c0 + (claim + c2) X + c2 X^2`, `p(0) + p(1) = claim` in
+characteristic two (`ClaimBatchC.roundNext`, `hidden::verify_quad_rounds`). -/
+@[inline] def roundNext (claim c0 c2 r : H) : H := c0 ⊞ r ⊠ ((claim ⊞ c2) ⊞ r ⊠ c2)
+
+/-- `k` degree-two rounds of message `2` from the claim on top of `t`: per round `c0 c2 r` and
+the next claim, pushed (`ClaimBatchC.rounds`). -/
+def quadRounds (k : UInt64) (t : T) : T :=
+  if h : 0 < k then
+    let t3 := RecvOps.draw (H := H) (RecvOps.recv (H := H) t 2 2)
+    let L := Ops.len (H := H) t3
+    quadRounds (k - 1) (Ops.push t3 (roundNext (top (H := H) t) (Ops.get t3 (L - 3)) (Ops.get t3 (L - 2))
+      (Ops.get t3 (L - 1))))
+  else t
+termination_by k.toNat
+decreasing_by exact pred_lt h
+
+/-- `Π_{u < 6} (1 + x_u + x_(b+u))`, `eq` of the coordinates `0 .. 6` and `b .. b + 6` in
+characteristic two. -/
+@[inline] def eqJ (b : UInt64) : H := loop 6 (fun acc u => acc ⊠ (one ⊞ Ops.coord u ⊞ Ops.coord (b + u))) 0 one
+
+/-- The words and rows are ones the receiver evaluates exactly: `wordsOk`, placed rows of at most
+63 variables, at most 64 word variables. -/
+@[inline] def recvOk (H : Type) {T : Type} [Ops H T] : Bool :=
+  wordsOk H && rowVarsOf H < 64 && wordVarsOf H ≤ 64
+
+/-- The flat word coprocessor's receiver (above). -/
+def receive (t : T) : T :=
+  if !recvOk H then RecvOps.assertZero t (one : H) else
+  let rv := rowVarsOf H
+  let wv := wordVarsOf H
+  let n := 6 + rv
+  let t1 := Ops.push (drawN (H := H) n t) (zero : H)
+  let a : H := RecvOps.node (T := T) 2
+  let t2 := cubicRounds (H := H) (RecvOps.inv (T := T) (a ⊠ a ⊞ a)) a n t1
+  let fB := Ops.len (H := H) t2
+  let t3 := RecvOps.recv (H := H) t2 1 3
+  let fa : H := Ops.get t3 fB
+  let fb : H := Ops.get t3 (fB + 1)
+  let fc : H := Ops.get t3 (fB + 2)
+  let t4 := RecvOps.draw (H := H) t3
+  let γ : H := top (H := H) t4
+  let t5 := rowDotAt (H := Focus H 6 rv (12 + rv) (2 * rv) 0 0) t4 rv
+  let row : H := top (H := H) t5
+  let t6 := RecvOps.assertZero t5 (Ops.get t5 (fB - 1) ⊞ (fa ⊠ fb ⊞ fc) ⊠ (eqJ (H := H) n ⊠ row))
+  let t7 := constAt (H := Focus H n n n n (2 * n) 3) t6 rv
+  let t8 := Ops.push t7 (fa ⊞ γ ⊠ fb ⊞ (γ ⊠ γ) ⊠ fc ⊞ top (H := H) t7)
+  let t9 := quadRounds (H := H) (6 + wv) t8
+  let vB := Ops.len (H := H) t9
+  let t10 := RecvOps.recv (H := H) t9 3 1
+  let v : H := Ops.get t10 vB
+  let t11 := weightAt (H := Focus H n n (2 * n + 1) (n + 6 + wv) (2 * n) 3) t10 rv wv
+  let t12 := RecvOps.assertZero t11 (Ops.get t11 (vB - 1) ⊞ v ⊠ top (H := H) t11)
+  Ops.push t12 v
+
+end recv
+
 /-! ## Exports -/
 
 /-- Whether the statement's words pass `wordsOk`: `1` when they do. -/
@@ -580,5 +809,10 @@ it; the result is the last entry. -/
 /-- The row weight for the evaluation `cx`. -/
 @[export wr_row_dot] def rowDotC (cx t rv : UInt64) : UInt64 :=
   rowDotAt (H := Hd cx) (T := Tk cx) t rv
+
+/-- The flat word coprocessor's receiver for the evaluation `cx` (`receive`): the token after
+it; the last entry is the segment's value. -/
+@[export wr_receive] def receiveC (cx t : UInt64) : UInt64 :=
+  receive (H := Hd cx) (T := Tk cx) t
 
 end Dsig.Verifier.WordRowsC

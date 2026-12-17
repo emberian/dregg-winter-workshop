@@ -1,9 +1,10 @@
 //! One evaluation of compiled Lean scalar code over `GF(2^320)` handles and a scratch list: the
-//! state and the operations that `Dsig.Verifier.WiringC` (`sw_*`, [`crate::wiring_lean`]) calls
-//! (the claim batch's receiver runs over the multiplier's arena, `crate::claim_batch_lean`). Each
-//! `extern "C"` operation is one call of the method of the same name here, given the [`Arena`]
-//! whose address every call carries as its first argument, so the code keeps no global or
-//! thread-local state.
+//! state and the operations that the evaluators of `Dsig.Verifier.WiringC` (`sw_*`,
+//! [`crate::wiring_lean`]) and `Dsig.Verifier.WordRowsC` (`wr_*`, [`crate::word_rows_lean`]) call
+//! (the receivers run over the multiplier's arena, `crate::intmul_lean`). Each `extern "C"`
+//! operation is one call of the method of the same name here, reached through the
+//! `wiring_lean::SwOps` object whose address every call carries as its first argument, so the
+//! code keeps no global or thread-local state.
 //!
 //! The Lean proofs (`Dsig.Verifier.WiringCSound`) relate the
 //! compiled code to its specification at the instance whose operations are the field's own and
@@ -88,11 +89,6 @@ impl Arena {
         self.eq.resize(self.coords * (EQ_BITS as usize + 1) + 1, NONE);
         self.eq_reads.clear();
         self.eq_reads.resize(self.eq.len(), 0);
-    }
-
-    /// The address the compiled code is given for this arena.
-    pub(crate) fn cx(&mut self) -> u64 {
-        self as *mut Arena as usize as u64
     }
 
     /// The value of the scratch list's last entry after a kernel returned the token `t`; `None`
@@ -323,60 +319,3 @@ impl Arena {
         self.scratch[i as usize]
     }
 }
-
-/// The arena a compiled call was given.
-///
-/// # Safety
-/// `cx` is the address a wrapper passed ([`Arena::cx`]) for the duration of its call into the
-/// compiled code, and nothing else borrows the arena meanwhile.
-pub(crate) unsafe fn arena<'a>(cx: u64) -> &'a mut Arena {
-    unsafe { &mut *(cx as usize as *mut Arena) }
-}
-
-/// The operations a compiled module calls, as `extern "C"` functions named `<prefix>_mul`, ...,
-/// `<prefix>_get`, each one call of the [`Arena`] method of the same name.
-macro_rules! arena_ops {
-    ($mul:ident, $add:ident, $is_zero:ident, $zero:ident, $one:ident, $coord:ident, $eq:ident, $word:ident, $push:ident, $get:ident) => {
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $mul(cx: u64, a: u64, b: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_mul(a, b)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $add(cx: u64, a: u64, b: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_add(a, b)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $is_zero(cx: u64, h: u64) -> u8 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_is_zero(h)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $zero(cx: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_zero()
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $one(cx: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_one()
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $coord(cx: u64, i: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_coord(i)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_eq(b, n, i)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $word(cx: u64, i: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_word(i)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $push(cx: u64, t: u64, h: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_push(t, h)
-        }
-        #[unsafe(no_mangle)]
-        unsafe extern "C" fn $get(cx: u64, t: u64, i: u64) -> u64 {
-            unsafe { $crate::lean_arena::arena(cx) }.op_get(t, i)
-        }
-    };
-}
-pub(crate) use arena_ops;

@@ -1,19 +1,29 @@
-//! The word coprocessors' public weights, the Lean definition compiled to C
-//! (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`): the step weight
-//! `eval_step_weight_sides`, the constant offset `compute_const_sum_sides` and the row weight
-//! `eval_i_dot` of a
-//! [`WordSystem`], in the closed forms `Dsig.Verifier.WordRowsBlocks` proves equal to
-//! `Dsig.Verifier.WordRowsSpec`'s sums over the system's entries (`WordSys.weight_eq_items`,
-//! `WordSys.constSum_eq_items`, `WordSys.rowDot_eq_items`).
+//! The word coprocessors' public weights and the flat coprocessor's receiver, the Lean
+//! definitions compiled to C (`dsig-v2/lean/Dsig/Verifier/WordRowsC.lean`, linked by `build.rs`):
+//! the step weight `eval_step_weight_sides`, the constant offset `compute_const_sum_sides` and
+//! the row weight `eval_i_dot` of a [`WordSystem`], in the closed forms
+//! `Dsig.Verifier.WordRowsBlocks` proves equal to `Dsig.Verifier.WordRowsSpec`'s sums over the
+//! system's entries (`WordSys.weight_eq_items`, `WordSys.constSum_eq_items`,
+//! `WordSys.rowDot_eq_items`); and [`receive`], `WordRowsC.receive`, the whole verifier of
+//! `crate::word_ops::WordAndCo` after its header.
 //!
-//! The compiled code calls the operations of [`crate::lean_arena::Arena`] (`wr_mul`, ...,
-//! `wr_get`, `wr_add_eq_mul`) and one more, `wr_stride_sum`, which is the compiled
-//! `WiringC.strideSum` (`sw_stride_sum`) on the same arena: the carry automaton over a block's
-//! instances has one definition, proved equal to `WiringSums.strideSum` by
-//! `Dsig.Verifier.WiringCSound.strideSum_eq`.
-use dsig_binfield::BinExt;
+//! The compiled code calls the operations `wr_mul`, ..., `wr_get`, `wr_add_eq_mul` and
+//! `wr_stride_sum`, which is the compiled `WiringC.strideSum` (`sw_stride_sum`) on the same
+//! evaluation: the carry automaton over a block's instances has one definition, proved equal to
+//! `WiringSums.strideSum` by `Dsig.Verifier.WiringCSound.strideSum_eq`. They reach the evaluation
+//! through `crate::wiring_lean::SwOps`, whose address the code carries: the evaluator's
+//! [`crate::lean_arena::Arena`] (its contract in that module's documentation) for
+//! [`WordRowsEval`], and for [`receive`] the multiplier's [`crate::intmul_lean::Arena`] in the
+//! mode of an [`Algebra`] (its contract in `crate::intmul_lean`), with `coord(i)` the `i`-th
+//! challenge drawn, `eq(b, n, i)` read on them, the receiver's `wr_recv`, `wr_draw`,
+//! `wr_assert_zero`, `wr_node` (`Field::domain_node`) and `wr_inv` (the inverse of a public
+//! value), and the labels of [`LABELS`].
+use dsig_binfield::{BinExt, BinTranscript};
 
-use crate::lean_arena::{Arena, arena_ops};
+use crate::hidden::Algebra;
+use crate::intmul_lean::{Arena as RecvArena, Labels};
+use crate::lean_arena::Arena;
+use crate::wiring_lean::{call, ops};
 use crate::word_ops::{WordBlockRef, WordSystem};
 
 unsafe extern "C" {
@@ -23,22 +33,115 @@ unsafe extern "C" {
     fn wr_weight(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_const(cx: u64, t: u64, rv: u64) -> u64;
     fn wr_row_dot(cx: u64, t: u64, rv: u64) -> u64;
+    fn wr_receive(cx: u64, t: u64) -> u64;
 }
 
-arena_ops!(wr_mul, wr_add, wr_is_zero, wr_zero, wr_one, wr_coord, wr_eq, wr_word, wr_push, wr_get);
-
-/// `a + h * eq(b, n, i)` as one value ([`Arena::op_add_eq_mul`]).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_mul(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_mul(a, b)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_add(cx: u64, a: u64, b: u64) -> u64 {
+    unsafe { ops(cx) }.op_add(a, b)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_is_zero(cx: u64, h: u64) -> u8 {
+    unsafe { ops(cx) }.op_is_zero(h)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_zero(cx: u64) -> u64 {
+    unsafe { ops(cx) }.op_zero()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_one(cx: u64) -> u64 {
+    unsafe { ops(cx) }.op_one()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_coord(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_coord(i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_eq(b, n, i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_word(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_word(i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_push(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_push(t, h)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_get(cx: u64, t: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_get(t, i)
+}
+/// `a + h * eq(b, n, i)` as one value.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wr_add_eq_mul(cx: u64, a: u64, h: u64, b: u64, n: u64, i: u64) -> u64 {
-    unsafe { crate::lean_arena::arena(cx) }.op_add_eq_mul(a, h, b, n, i)
+    unsafe { ops(cx) }.op_add_eq_mul(a, h, b, n, i)
 }
-
-/// `WordRowsC.Ops.strideSum`: the compiled `WiringC.strideSum` on the same arena.
+/// `WordRowsC.Ops.strideSum`: the compiled `WiringC.strideSum` on the same evaluation.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn wr_stride_sum(cx: u64, t: u64, zb: u64, k: u64, wb: u64, n: u64, base: u64, stride: u64, count: u64) -> u64 {
-    // SAFETY: the caller's `cx` is the arena of the running evaluation, and nothing else borrows
-    // it during the call.
-    crate::wiring_lean::stride_sum(unsafe { crate::lean_arena::arena(cx) }, t, zb, k, wb, n, base, stride, count)
+    // SAFETY: the caller's `cx` is the evaluation's, and nothing else borrows it during the call.
+    crate::wiring_lean::stride_sum(unsafe { ops(cx) }, t, zb, k, wb, n, base, stride, count)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_recv(cx: u64, t: u64, tag: u64, k: u64) -> u64 {
+    unsafe { ops(cx) }.op_recv(t, tag, k)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_draw(cx: u64, t: u64) -> u64 {
+    unsafe { ops(cx) }.op_draw(t)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_assert_zero(cx: u64, t: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_assert_zero(t, h)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_node(cx: u64, i: u64) -> u64 {
+    unsafe { ops(cx) }.op_node(i)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn wr_inv(cx: u64, h: u64) -> u64 {
+    unsafe { ops(cx) }.op_inv(h)
+}
+
+/// The messages of `WordRowsC.receive` by tag: the outer rounds (`0`), the finals `A B C` (`1`),
+/// the inner rounds `[c0, c2]` (`2`) and the segment's value (`3`), all carried by the mode
+/// (padded in the hiding one).
+pub(crate) const LABELS: Labels = &[
+    Some((crate::word_ops::LABEL_PLAIN_OUTER, false)),
+    Some((crate::word_ops::LABEL_PLAIN_FINALS, false)),
+    Some((crate::word_ops::LABEL_PLAIN_INNER, false)),
+    Some((crate::word_ops::LABEL_PLAIN_VAL, false)),
+];
+
+/// Run `WordRowsC.receive` on `sys` and the proof's values `sent` (the outer rounds, three values
+/// each, the finals, the inner rounds, two each, the segment's value), drawing and absorbing on
+/// `tx` in the mode of `alg`, after the caller absorbed the header. The inner point `rho` and the
+/// segment's value as the mode carries it; `None` when the evaluation failed: words the code
+/// refuses, a check that did not hold, a proof of too few or too many values.
+pub(crate) fn receive<A: Algebra>(alg: &mut A, tx: &mut BinTranscript, sys: &WordSystem, sent: &[BinExt]) -> Option<(Vec<BinExt>, A::V)> {
+    let words = words(sys);
+    let mut arena = RecvArena::new(alg, tx, LABELS, sent, &words);
+    arena.set_point([]);
+    // SAFETY: the compiled code reaches the arena only through the operations above, each given
+    // `cx`; the arena is not otherwise used until the call returns.
+    let t = call(&mut arena, |cx| unsafe { wr_receive(cx, 0) });
+    if arena.failed() || !arena.all_received() || t == 0 || t != arena.scratch().len() as u64 {
+        return None;
+    }
+    let n = 6 + sys.transparent_row_vars();
+    let point = arena.point();
+    if point.len() != 2 * n + 1 + 6 + sys.transparent_word_vars() {
+        return None;
+    }
+    let rho = point[2 * n + 1..].to_vec();
+    let h = arena.scratch()[t as usize - 1];
+    let value = arena.carried(h);
+    (!arena.failed()).then_some((rho, value))
 }
 
 /// One row table in the layout `WordRowsC`'s module doc fixes: `[n, oC, oO, oT]`, the constants,
@@ -106,16 +209,15 @@ impl WordRowsEval {
     pub(crate) fn new(sys: &WordSystem) -> Option<Self> {
         let mut arena = Arena::for_statement(words(sys));
         arena.reset([]);
-        let cx = arena.cx();
         // SAFETY: the compiled code reaches the arena only through the operations above, each
         // given `cx`; `arena` is not otherwise used until the calls return.
-        if unsafe { wr_words_ok(cx) } != 1 {
+        if call(&mut arena, |cx| u64::from(unsafe { wr_words_ok(cx) })) != 1 {
             return None;
         }
         // SAFETY: as above.
-        let rv = unsafe { wr_row_vars(cx) };
+        let rv = call(&mut arena, |cx| unsafe { wr_row_vars(cx) });
         // SAFETY: as above.
-        let wv = unsafe { wr_word_vars(cx) } as usize;
+        let wv = call(&mut arena, |cx| unsafe { wr_word_vars(cx) }) as usize;
         (rv < 64).then_some(Self { arena, rv: rv as usize, wv })
     }
 
@@ -136,9 +238,9 @@ impl WordRowsEval {
             return None;
         }
         self.arena.reset(r_j.iter().chain(r_i).chain(rho_j).chain(rho_w).chain(&sides).copied());
-        let cx = self.arena.cx();
+        let rv = self.rv as u64;
         // SAFETY: as in `new`.
-        let t = unsafe { wr_weight(cx, 0, self.rv as u64) };
+        let t = call(&mut self.arena, |cx| unsafe { wr_weight(cx, 0, rv) });
         self.arena.result(t)
     }
 
@@ -148,9 +250,9 @@ impl WordRowsEval {
             return None;
         }
         self.arena.reset(r_j.iter().chain(r_i).chain(&sides).copied());
-        let cx = self.arena.cx();
+        let rv = self.rv as u64;
         // SAFETY: as in `new`.
-        let t = unsafe { wr_const(cx, 0, self.rv as u64) };
+        let t = call(&mut self.arena, |cx| unsafe { wr_const(cx, 0, rv) });
         self.arena.result(t)
     }
 
@@ -161,9 +263,9 @@ impl WordRowsEval {
             return None;
         }
         self.arena.reset(tau_i.iter().chain(r_i).copied());
-        let cx = self.arena.cx();
+        let rv = self.rv as u64;
         // SAFETY: as in `new`.
-        let t = unsafe { wr_row_dot(cx, 0, self.rv as u64) };
+        let t = call(&mut self.arena, |cx| unsafe { wr_row_dot(cx, 0, rv) });
         self.arena.result(t)
     }
 
