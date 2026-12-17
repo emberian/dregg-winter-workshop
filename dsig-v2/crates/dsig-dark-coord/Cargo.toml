@@ -17,6 +17,9 @@ dsig-realcrypto = { path = "../dsig-realcrypto" }
 dsig-slab = { path = "../dsig-slab" }
 dsig-whir = { path = "../dsig-whir" }
 dsig-certs = { path = "../dsig-certs" }
+# pqtlsn receipts, checked natively (`panzk_zktls::pqtlsn_receipt`, `panzk_zktls::pqtlsn_https`): the
+# GitHub and web-origin gates are claimed with them.
+panzk-zktls = { workspace = true }
 dregg-authmesh = { workspace = true }
 dreggference-wire = { workspace = true }
 num-bigint = "0.4"

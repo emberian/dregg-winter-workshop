@@ -40,6 +40,11 @@ const OTC_PINS_HEX: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.pins.hex"
 ));
+/// The test server's root, the one trust anchor the fixture's chain validates to.
+const OTC_ROOT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.root.der"
+));
 
 fn otc_pins() -> Vec<[u8; 32]> {
     OTC_PINS_HEX
@@ -56,6 +61,7 @@ fn otc_pins() -> Vec<[u8; 32]> {
 fn otc_terms(sell_asset: [u8; 32], buy_asset: [u8; 32]) -> PqtlsnOtcTerms {
     PqtlsnOtcTerms {
         request_prefix: "GET /v1/quote?pair=SOL-USDC&side=sell ".to_string(),
+        trust_anchors: vec![OTC_ROOT.to_vec()],
         pair: "SOL-USDC".to_string(),
         sell_asset,
         buy_asset,
@@ -762,6 +768,16 @@ fn adversarial_tamper_rejections_relayer_darkfba_pqtlsn_fmd_and_replay() {
     let mut other_request = otc.clone();
     other_request.terms.request_prefix = "GET /v1/quote?pair=ETH-USDC".into();
     assert!(other_request.verify_quote(&other_request.active_quote).is_err());
+    let mut no_root = otc.clone();
+    no_root.terms.trust_anchors.clear();
+    assert!(no_root.verify_quote(&no_root.active_quote).is_err());
+    let mut other_root = otc.clone();
+    other_root.terms.trust_anchors = vec![include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/fiat-payment.root.der"
+    ))
+    .to_vec()];
+    assert!(other_root.verify_quote(&other_root.active_quote).is_err());
     let mut other_seats = otc.clone();
     other_seats.seat_pins = (0..3u8).map(|i| seat_key_digest(&seat_key_pair(&[0x21 * (i + 1); 32]).0)).collect();
     assert!(other_seats.verify_quote(&other_seats.active_quote).is_err());

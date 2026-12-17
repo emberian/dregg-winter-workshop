@@ -17,8 +17,9 @@
 //! - `web_attested`: `register_web_attested` needs a `VerifiedWebAttestation`, which only a
 //!   `pqtlsn` receipt yields (`VerifiedWebAttestation::verify_receipt`): the request carries
 //!   `pqtlsn_receipt_b64` (a receipt of `GET /.well-known/dregg.json` on the domain), the notary's
-//!   `seat_pins_hex`, and the `pk_prf_hex` / `owner_cap_commit_hex` whose owner root the page
-//!   states. The record is registered under that owner root. Without a receipt the route answers
+//!   `seat_pins_hex`, the DER roots its certificate chain must validate to
+//!   (`trust_anchors_der_b64`), and the `pk_prf_hex` / `owner_cap_commit_hex` whose owner root the
+//!   page states. The record is registered under that owner root. Without a receipt the route answers
 //!   422 with the reason. The page is read from the receipt's disclosed `SATS_0`; that disclosure
 //!   is temporary: the witnessed-call proof replaces it.
 //!
@@ -366,10 +367,12 @@ pub fn handle_directory(_body: &Value) -> (u16, Value) {
 }
 
 /// What a `web_attested` registration brings: a `pqtlsn` receipt of the domain's well-known page,
-/// the notary's seat pins, and the record keys whose owner root the page states.
+/// the notary's seat pins, the roots the domain's chain must validate to, and the record keys whose
+/// owner root the page states.
 struct WebClaim {
     receipt: Vec<u8>,
     seat_pins: Vec<[u8; 32]>,
+    trust_anchors: Vec<Vec<u8>>,
     pk_prf: [u8; 32],
     owner_cap_commit: [u8; 32],
 }
@@ -387,12 +390,19 @@ fn parse_web_claim(body: &Value) -> Result<Option<WebClaim>, (u16, Value)> {
         .iter()
         .map(|v| v.as_str().and_then(parse_hex32).ok_or_else(|| bad_request("each seat pin must be 64 hex chars")))
         .collect::<Result<Vec<_>, _>>()?;
+    let trust_anchors = body
+        .get("trust_anchors_der_b64")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad_request("trust_anchors_der_b64 (array of base64 DER roots) is required with a receipt"))?
+        .iter()
+        .map(|v| v.as_str().and_then(|s| BASE64.decode(s).ok()).ok_or_else(|| bad_request("each trust anchor must be base64 DER")))
+        .collect::<Result<Vec<_>, _>>()?;
     let hex32 = |field: &str| {
         str_field(body, field)
             .and_then(parse_hex32)
             .ok_or_else(|| bad_request(format!("{field} must be 64 hex chars")))
     };
-    Ok(Some(WebClaim { receipt, seat_pins, pk_prf: hex32("pk_prf_hex")?, owner_cap_commit: hex32("owner_cap_commit_hex")? }))
+    Ok(Some(WebClaim { receipt, seat_pins, trust_anchors, pk_prf: hex32("pk_prf_hex")?, owner_cap_commit: hex32("owner_cap_commit_hex")? }))
 }
 
 fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebClaim>, artifacts: bool) -> (u16, Value) {
@@ -537,7 +547,8 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebCla
                         "mode": "web_attested",
                         "domain": domain,
                         "notes": format!("send pqtlsn_receipt_b64 (a receipt of GET {WEB_OWNER_PATH} on the domain, whose \
-                                  JSON states owner_auth_root), seat_pins_hex (the notary's seat pins) and the \
+                                  JSON states owner_auth_root), seat_pins_hex (the notary's seat pins), \
+                                  trust_anchors_der_b64 (the DER roots its chain must validate to) and the \
                                   pk_prf_hex / owner_cap_commit_hex whose owner root the page states"),
                     }),
                 );
@@ -549,6 +560,7 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebCla
                 web_owner,
                 &claim.receipt,
                 &claim.seat_pins,
+                &claim.trust_anchors,
                 WEB_OWNER_PATH,
                 "owner_auth_root",
                 0,
@@ -581,8 +593,8 @@ fn register_in(lab: &mut NamingLab, req: &ModeRequest, web_claim: Option<&WebCla
                 }),
             );
             notes.push(
-                "web attestation from a pqtlsn receipt checked under the given seat pins; the page is read from \
-                 the receipt's disclosed SATS_0"
+                "web attestation from a pqtlsn receipt checked under the given seat pins and roots; the page is \
+                 read from the receipt's disclosed SATS_0"
                     .into(),
             );
         }
@@ -881,12 +893,14 @@ mod tests {
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect();
+        let root = std::fs::read(format!("{fixture}web-owner.root.der")).unwrap();
         let claim = |domain: &str| {
             json!({
                 "mode": "web_attested",
                 "name": domain,
                 "pqtlsn_receipt_b64": BASE64.encode(&receipt),
                 "seat_pins_hex": pins,
+                "trust_anchors_der_b64": [BASE64.encode(&root)],
                 "pk_prf_hex": hex(&[0x43; 32]),
                 "owner_cap_commit_hex": hex(&[0x44; 32]),
             })

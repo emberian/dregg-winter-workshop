@@ -59,6 +59,11 @@ const FIAT_PINS_HEX: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/fiat-payment.pins.hex"
 ));
+/// The test server's root, the one trust anchor the fixture's chain validates to.
+const FIAT_ROOT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/fiat-payment.root.der"
+));
 /// The response's `recipient_iban_hash` (SHA3-256 of `DE44500105175407324931|MAKER-USDC-ESCROW`).
 const MAKER_IBAN_HASH: &str = "696ec5e5334f190475425522233aa18134c9192c7c55b940e2bad8063a94edda";
 
@@ -282,6 +287,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
     let payment = verify_fiat_payment_receipt(
         FIAT_RECEIPT,
         &pins,
+        &[FIAT_ROOT.to_vec()],
         &server_id,
         notarized_at - 300,
         notarized_at + 300,
@@ -396,6 +402,7 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                 let verified_fiat = verify_fiat_payment_receipt(
                     FIAT_RECEIPT,
                     &pins,
+                    &[FIAT_ROOT.to_vec()],
                     &server_id,
                     notarized_at - 300,
                     notarized_at + 300,
@@ -558,8 +565,9 @@ fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and
     let pins = fiat_pins();
     let (server_id, at) = fiat_server_and_time();
     let spec = fiat_spec();
+    let roots = vec![FIAT_ROOT.to_vec()];
     let check = |receipt: &[u8], pins: &[[u8; 32]], server: &[u8; 32], lo: u64, hi: u64, spec: &PqtlsnFiatPaymentSpec| {
-        verify_fiat_payment_receipt(receipt, pins, server, lo, hi, spec)
+        verify_fiat_payment_receipt(receipt, pins, &roots, server, lo, hi, spec)
     };
     let payment = check(FIAT_RECEIPT, &pins, &server_id, at - 300, at + 300, &spec).expect("the fixture meets its terms");
     let refused_with = |r: Result<_, DreggFiRouterError>, needle: &str| match r {
@@ -585,6 +593,14 @@ fn pqtlsn_fiat_refusals_other_terms_seats_altered_receipt_unpinned_discharge_and
     refused_with(check(FIAT_RECEIPT, &pins, &server_id, at + 1, at + 300, &spec), "window");
     let other_pins: Vec<[u8; 32]> = (0..3u8).map(|i| seat_key_digest(&seat_key_pair(&[0x11 * (i + 1); 32]).0)).collect();
     refused_with(check(FIAT_RECEIPT, &other_pins, &server_id, at - 300, at + 300, &spec), "pqtlsn payment receipt");
+    // No root, or a root the chain does not lead to.
+    let under = |roots: &[Vec<u8>]| verify_fiat_payment_receipt(FIAT_RECEIPT, &pins, roots, &server_id, at - 300, at + 300, &spec);
+    refused_with(under(&[]), "chain");
+    let otc_root = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../panzk/crates/panzk-zktls/tests/fixtures/pqtlsn/otc-quote.root.der"
+    ));
+    refused_with(under(&[otc_root.to_vec()]), "chain");
 
     // An altered response record, or a receipt that keeps only one seat's signature, is refused.
     let original = Receipt::from_bytes(FIAT_RECEIPT).expect("the fixture parses");
