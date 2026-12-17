@@ -477,4 +477,119 @@ theorem cT8_eq (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40) :
 
 end Tokens8
 
+/-! ## The Frobenius rounds, `r2` and the sent values -/
+
+section Frob
+
+variable (env)
+
+/-- `Q`, the one value of message `4`. -/
+noncomputable def qv (t3 : Tok env) : F := (env.P (env.ch.take (cT6 env t3).d) 4).getD 0 zero
+
+/-- `r2`: the Frobenius sum-check's challenges. -/
+noncomputable def r2v (t3 : Tok env) : List F := (env.ch.drop (cT8 env t3).d).take (decode env.w).n
+
+/-- Message `5`: the sent `Âbar_k` and `B_k`. -/
+noncomputable def msg5 (t3 : Tok env) : List F := env.P (env.ch.take ((cT8 env t3).d + (decode env.w).n)) 5
+
+/-- The Frobenius sum-check's rounds as `roundsSt` pushes them. -/
+noncomputable def frobQ (t3 : Tok env) : List F → List F := fun p => stratAt env (cT8 env t3).d p 6
+
+end Frob
+
+section Tokens9
+
+variable (hW : WordsOk env.w) (t3 : Tok env) (h : SS env ≤ t3.s.length) (hL : t3.s.length < 2 ^ 40)
+include hW h hL
+
+theorem cT8_len : (cT8 env t3).s.length = (cT7 env t3).s.length + 1 + 2 * (decode env.w).K := by
+  obtain ⟨_, _, L, hs, hl, _⟩ := cT8_eq hW t3 h hL
+  rw [hs, List.length_append, hl]; omega
+
+theorem len7_bd : (cT7 env t3).s.length < 2 ^ 41 := by
+  have := LB_le hW; have := G_lt hW; have := kb_le' hW
+  rw [cT7_len, cT6_len hW, cT5_len hW t3 h hL]; omega
+
+theorem cT8_top : (IntMulC.top (H := Model env) (cT8 env t3) : F) = twTot env t3 := by
+  obtain ⟨_, _, L, hs, hl, hv⟩ := cT8_eq hW t3 h hL
+  have := len7_bd hW t3 h hL; have := K_le hW
+  simp only [IntMulC.top, get_def, len_def]
+  rw [u_sub (by rw [u_ofNat (by rw [hs]; simp; omega)]; simp; rw [hs]; simp; omega),
+    u_ofNat (by rw [hs]; simp; omega), show (1 : UInt64).toNat = 1 from rfl, hs,
+    show ((cT7 env t3).s ++ L).length - 1 = (cT7 env t3).s.length + 2 * (decode env.w).K by
+      rw [List.length_append, hl]; omega, getD_mid, hv]
+
+theorem cT8_q : (IntMulC.Ops.get (H := Model env) (cT8 env t3) (IntMulC.Ops.len (H := Model env) (cT6 env t3)) : F) = qv env t3 := by
+  obtain ⟨_, _, L, hs, _, _⟩ := cT8_eq hW t3 h hL
+  have := len7_bd hW t3 h hL
+  rw [get_def, len_def, u_ofNat (by rw [cT7_len] at this; omega), hs,
+    getD_left _ _ _ (by rw [cT7_len]; omega), cT7_eq, getD_concat _ _ _ rfl]
+  rfl
+
+theorem cT8_d : (cT8 env t3).d = (cT6 env t3).d := by
+  rw [(cT8_eq hW t3 h hL).1, cT7_d]
+
+theorem cT8_ok : (cT8 env t3).ok = (cT6 env t3).ok := by
+  rw [(cT8_eq hW t3 h hL).2.1, cT7_ok]
+
+/-- **The Frobenius rounds**: a compiled cubic sum-check of `n` rounds of message `6` from
+`twTot + Q`. -/
+theorem cT9_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    cT9 env t3 = roundsSt (cT8 env t3) (add (twTot env t3) (qv env t3)) 3 (decode env.w).n 6 (decode env.w).n := by
+  have := len7_bd hW t3 h hL; have := K_le hW; have := n_le hW
+  unfold cT9
+  rw [add_def, cT8_top hW t3 h hL, cT8_q hW t3 h hL, nOf_eq (env := env)]
+  exact cubicRounds_eq _ _ _ _ hN (by rw [cT8_len hW t3 h hL]; omega)
+
+theorem r2v_length (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    (r2v env t3).length = (decode env.w).n := by
+  unfold r2v; simp; omega
+
+theorem cT9_s (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    (cT9 env t3).s = (cT8 env t3).s ++ add (twTot env t3) (qv env t3) ::
+      rBlock (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3) := by
+  rw [cT9_eq hW t3 h hL hN]
+  simp only [roundsSt, List.take_take, Nat.min_self]
+  rfl
+
+theorem cT9_len (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    (cT9 env t3).s.length = (cT8 env t3).s.length + 1 + 5 * (decode env.w).n := by
+  rw [cT9_s hW t3 h hL hN]
+  simp only [List.length_append, List.length_cons, rBlock_length, r2v_length hW t3 h hL hN]
+  omega
+
+/-- The Frobenius sum-check's last claim, where `cT9` leaves it. -/
+theorem cT9_claim (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    (cT9 env t3).s.getD ((cT8 env t3).s.length + 5 * (decode env.w).n) zero
+      = scRunC (frobQ env t3) 3 [] (add (twTot env t3) (qv env t3)) (r2v env t3) := by
+  rw [cT9_s hW t3 h hL hN, getD_mid, ← rBlock_claim, r2v_length hW t3 h hL hN]
+
+/-- **`r2`**: `pointOf` reads the Frobenius rounds' challenges. -/
+theorem cT10_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    cT10 env t3 = St.mk ((cT9 env t3).s ++ r2v env t3) (cT9 env t3).d (cT9 env t3).ok := by
+  have := len7_bd hW t3 h hL; have := K_le hW; have := n_le hW
+  have hl := cT8_len hW t3 h hL
+  have hr := r2v_length hW t3 h hL hN
+  unfold cT10
+  rw [len_def, nOf_eq (env := env), show (5 : UInt64) = UInt64.ofNat (3 + 2) from rfl, ← hr]
+  exact pointOf_rounds _ (cT8 env t3).s [] (frobQ env t3) 3 [] _ _ (by rw [cT9_s hW t3 h hL hN, List.append_nil])
+    (by rw [cT9_len hW t3 h hL hN, hr]; omega)
+
+/-- **The sent `Âbar_k` and `B_k`**: the `2 K` entries of message `5`. -/
+theorem cT11_eq (hN : (cT8 env t3).d + (decode env.w).n ≤ env.ch.length) :
+    cT11 env t3 = St.mk ((cT10 env t3).s ++ (List.range (2 * (decode env.w).K)).map fun i => (msg5 env t3).getD i zero)
+      ((cT8 env t3).d + (decode env.w).n) (cT8 env t3).ok := by
+  have := K_le hW
+  have h10 := cT10_eq hW t3 h hL hN
+  have h9 := cT9_eq hW t3 h hL hN
+  unfold cT11
+  rw [kTot_eq hW, show (2 : UInt64) * UInt64.ofNat (decode env.w).K = UInt64.ofNat (2 * (decode env.w).K) by
+    rw [UInt64.ofNat_mul]; rfl, recv_def, u_ofNat (by omega)]
+  have hd : (cT10 env t3).d = (cT8 env t3).d + (decode env.w).n := by rw [h10, h9]; rfl
+  have hok : (cT10 env t3).ok = (cT8 env t3).ok := by rw [h10, h9]; rfl
+  simp only [hd, hok]
+  rfl
+
+end Tokens9
+
 end Dsig.Verifier.IntMulCColRun
