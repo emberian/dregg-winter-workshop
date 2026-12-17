@@ -197,7 +197,7 @@ impl<'a> PinnedLedger<'a> {
             if retained_exits.is_empty() {
                 return Err("noncanonical empty exit reservation extension".into());
             }
-            check_reservations(count, spent.len(), &refunds, &retained_exits)?;
+            check_reservations(count, spent.len(), memos.len(), &refunds, &retained_exits)?;
         }
         if !r.0.is_empty() {
             return Err("trailing ledger data".into());
@@ -220,9 +220,12 @@ impl<'a> PinnedLedger<'a> {
 // Each positive append consumes at least one leaf and one history entry.
 // MAX_PINS allows an initial checkpoint plus LEAVES appends. A full
 // withdrawal publishes no discovery memo and needs no new refund record.
-fn fits(leaves: usize, markers: usize, tickets: usize) -> bool {
+// Each retained payment also holds the supplier and change envelopes.
+fn fits(leaves: usize, markers: usize, memos: usize, tickets: usize) -> bool {
     leaves <= LEAVES
         && markers <= MARKERS
+        && memos <= MEMOS
+        && tickets <= (MEMOS - memos) / 2
         && tickets <= (LEAVES - leaves) / 3
         && tickets <= (MARKERS - markers) / 2
 }
@@ -230,10 +233,11 @@ fn fits(leaves: usize, markers: usize, tickets: usize) -> bool {
 fn check_reservations(
     leaves: usize,
     markers: usize,
+    memos: usize,
     refunds: &BTreeMap<Word, Option<(u32, usize)>>,
     tickets: &BTreeMap<Word, Word>,
 ) -> Result<(), String> {
-    if !fits(leaves, markers, tickets.len())
+    if !fits(leaves, markers, memos, tickets.len())
         || tickets
             .iter()
             .any(|(nf, tag)| *tag == [0; 32] || !refunds.contains_key(nf))
@@ -252,6 +256,7 @@ impl ChainShieldedPool {
             || !fits(
                 self.leaf_commitments.len() + deliveries + 3,
                 self.spent_nullifiers.len() + 3,
+                self.published_memos.len() + deliveries,
                 self.retained_exits.len(),
             )
         {
@@ -260,10 +265,21 @@ impl ChainShieldedPool {
         Ok(())
     }
 
-    /// Same combined resource budget as immediate payout. Only successful
-    /// LocalMarket::commit_retained actually reserves the exit share.
+    /// Keep the next use a real choice. Reserve both delivery frames
+    /// in addition to the three output positions and two nullifiers.
+    /// Only commit_retained installs the ticket.
     pub fn check_retain_room(&self, refund: bool) -> Result<(), String> {
-        self.check_payout_room(refund)
+        self.check_payout_room(refund)?;
+        let deliveries = 1 + usize::from(refund);
+        if !fits(
+            self.leaf_commitments.len() + deliveries,
+            self.spent_nullifiers.len() + 1,
+            self.published_memos.len() + deliveries,
+            self.retained_exits.len() + 1,
+        ) {
+            return Err("no space for retained private delivery".into());
+        }
+        Ok(())
     }
 
     pub fn has_retained(&self, channel: Word) -> bool {
@@ -291,6 +307,7 @@ impl ChainShieldedPool {
         check_reservations(
             leaves,
             self.spent_nullifiers.len(),
+            memos.len(),
             &self.payword_refunds,
             &self.retained_exits,
         )?;
@@ -486,6 +503,38 @@ mod tests {
             POOL5_QUAD_DEPTH,
         )
         .unwrap()
+    }
+
+    /// Dreggference.R1Circulation.room at the delivery bound. A ticket
+    /// holds two frames for its own later use. A collection needs room for
+    /// them beyond its own deliveries, and unrelated work may not take them.
+    #[test]
+    fn retained_ticket_holds_two_delivery_frames() {
+        // These checks read counts only. The frames are never parsed.
+        let mut p = pool();
+        p.published_memos = vec![vec![]; MEMOS - 4];
+        assert!(p.check_retain_room(true).is_ok());
+        p.published_memos.push(vec![]);
+        assert!(p.check_payout_room(true).is_ok());
+        assert!(p.check_retain_room(true).is_err());
+        assert!(p.check_retain_room(false).is_ok());
+        p.published_memos.push(vec![]);
+        assert!(p.check_retain_room(false).is_err());
+
+        // One outstanding ticket and exactly its two frames left.
+        p.retained_exits.insert([7; 32], [8; 32]);
+        assert!(fits(0, 0, MEMOS - 2, 1) && !fits(0, 0, MEMOS - 1, 1));
+        assert!(p.check_payout_room(false).is_err());
+        p.published_memos.pop();
+        assert!(p.check_payout_room(false).is_ok());
+        assert!(p.check_payout_room(true).is_err());
+        // consume_ticket: using the ticket takes its own reservation.
+        for (leaves, markers, memos) in [(0, 0, MEMOS - 2), (LEAVES - 3, MARKERS - 2, 0)] {
+            assert!(fits(leaves, markers, memos, 1));
+            assert!(fits(leaves + 3, markers + 2, memos + 2, 0));
+            assert!(fits(leaves + 3, markers + 2, memos, 0));
+            assert!(!fits(leaves + 3, markers + 2, memos + 2, 1));
+        }
     }
 
     #[test]
