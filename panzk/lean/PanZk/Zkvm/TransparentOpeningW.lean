@@ -165,37 +165,6 @@ theorem tri_frobTabs (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (pows po
 
 #assert_std_axioms npow_mulE linVal_frob1 tri_mapLin tri_frobTabs
 
-/-- The Frobenius region's program: `frobSrc`'s body (`frobSrc_eq`). -/
-def frobProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let pFC ← SP.arg0
-  let alpha ← streamExt one fd.alpha
-  let oneE ← SP.extConst 1
-  let mut pows : List Nat := [oneE, alpha]
-  for _ in List.range 62 do
-    let x ← SP.extMul (pows.getD (pows.length - 1) 0) alpha
-    pows := pows ++ [x]
-  let a64 ← SP.extLinC 0 [(pows.getD 32 0, 1, 1)]
-  let a128 ← SP.extLinC 0 [(pows.getD 32 0, 2, 1)]
-  let a192 ← SP.extMul a128 a64
-  let a256 ← SP.extLinC 0 [(pows.getD 32 0, 3, 1)]
-  let (sTab, tTab) ← frobTabs pows [oneE, a64, a128, a192, a256]
-  let sb ← addC pFC la.sTab
-  let mut bads : List Nat := []
-  for a in List.range 64 do
-    let c ← addC sb (3 * a)
-    let bb ← valBad one c (sTab.getD a 0)
-    bads := bads ++ [bb]
-  let tb ← addC pFC la.tTab
-  for j in List.range 12 do
-    let c ← addC tb (3 * j)
-    let bb ← valBad one c (tTab.getD (j % 5) 0)
-    bads := bads ++ [bb]
-  let bad ← orAll bads
-  SP.trapIf (if ck.frob then bad else z)
-  return one
-
 theorem frobSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
     frobSrc rid fd la ck = SP.regionC rid "binpcs_frob" 1 0 (frobProg fd la ck) := rfl
 
@@ -463,66 +432,6 @@ theorem tri_carryExts (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) :
       | succ k => exact hk k (by simp at hk'; omega)
 
 #assert_std_axioms tri_idx3v tri_carryOff tri_carryExts
-
-/-- The weight region's program: `wSrc`'s body (`wSrc_eq`). -/
-def wProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let selfId ← SP.const (BitVec.ofNat 64 rid)
-  let ip ← SP.arg0
-  let ci ← SP.arg1
-  let wv := fd.wv
-  let zf ← (List.range wv).mapM fun t => do
-    let ws ← (List.range 5).mapM fun k => SP.carryIn (5 * t + k)
-    SP.extFromWords ws
-  let wfw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + k)
-  let wf ← SP.extFromWords wfw
-  let accw ← (List.range 5).mapM fun k => SP.carryIn (5 * wv + 5 + k)
-  let acc0 ← SP.extFromWords accw
-  let b ← SP.carryIn (5 * wv + 10)
-  let pFC ← SP.carryIn (5 * wv + 11)
-  let rp ← (List.range wv).mapM fun t => streamExt one (fd.rp t)
-  let m63 ← SP.const 63#64
-  let a ← SP.and ip m63
-  let sb ← addC pFC la.sTab
-  let sa ← idx3 sb a
-  let tb ← addC pFC la.tTab
-  let ta ← idx3 tb b
-  let mut acc := acc0
-  for k in List.range wPer do
-    let sc ← addC sa (3 * k)
-    let s ← readVal one sc
-    let tc ← addC ta (3 * k)
-    let tv ← readVal one tc
-    let mut p ← SP.extLinC 0 [(wf, k, 1)]
-    for t in List.range wv do
-      let f ← SP.extLinC 1 [(rp.getD t 0, 0, 1), (zf.getD t 0, k, 1)]
-      p ← SP.extMul p f
-    let st ← SP.extMul s tv
-    let term ← SP.extMul st p
-    acc ← SP.extAdd acc term
-  let ipn ← SP.addK ip (BitVec.ofNat 64 wPer)
-  let c320 ← SP.const 320#64
-  let more ← SP.ltu ipn c320
-  let fin ← SP.not more
-  let b4 ← SP.addK b (BitVec.ofNat 64 (wPer % 5))
-  let c5 ← SP.const 5#64
-  let lt5 ← SP.ltu b4 c5
-  let b5 ← SP.sub b4 c5
-  let bn ← SP.mux lt5 b4 b5
-  let zfn ← (zf.mapM fun x => do
-    let y ← SP.extLinC 0 [(x, wPer, 1)]
-    SP.extToWords y)
-  let wfn ← SP.extLinC 0 [(wf, wPer, 1)]
-  let wfnw ← SP.extToWords wfn
-  let accnw ← SP.extToWords acc
-  let wb ← addC pFC la.w
-  let wa ← idx3 wb ci
-  let badW0 ← valBad fin wa acc
-  let badW ← SP.and badW0 fin
-  SP.trapIf (if ck.wsum then badW else z)
-  let r ← SP.callNext more selfId ipn ci (zfn.flatten ++ wfnw ++ accnw ++ [bn, pFC])
-  SP.mux more r one
 
 theorem wSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
     wSrc rid fd la ck = SP.regionC rid "binpcs_wsum" 1 (5 * fd.wv + 12) (wProg rid fd la ck) := rfl

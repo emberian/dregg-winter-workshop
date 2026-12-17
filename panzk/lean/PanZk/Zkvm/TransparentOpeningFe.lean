@@ -218,51 +218,6 @@ end Rules
 
 /-! ## The final evaluation region's lane -/
 
-/-- The final evaluation region's program: `feSrc`'s body (`feSrc_eq`). -/
-def feProg (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
-  let one ← SP.const 1#64
-  let z ← SP.const 0#64
-  let selfId ← SP.const (BitVec.ofNat 64 rid)
-  let bt ← SP.arg0
-  let nb ← SP.arg1
-  let accw ← (List.range 5).mapM fun k => SP.carryIn k
-  let pFC ← SP.carryIn 5
-  let m := fd.fm
-  let rt ← (List.range fd.fv).mapM fun t => streamExt one (fd.rp (fd.tf + t))
-  let s1 ← SP.shl bt (m + 2).toUInt8
-  let s2 ← SP.shl bt m.toUInt8
-  let s5 ← SP.add s1 s2
-  let wa ← addC s5 fd.finPos
-  let par := if m > 0 then some (fd.finPos % 2) else none
-  let fw ← arenaWordsDyn one wa (5 * 2 ^ m) par
-  let mut cur ← (List.range (2 ^ m)).mapM fun c => SP.extFromWords ((fw.drop (5 * c)).take 5)
-  for t in List.range m do
-    let mut nxt : List Nat := []
-    for j in List.range (cur.length / 2) do
-      let pr ← SP.extMul (rt.getD t 0) (cur.getD (2 * j + 1) 0)
-      let x ← SP.extAdd (cur.getD (2 * j) 0) pr
-      nxt := nxt ++ [x]
-    cur := nxt
-  let mut term := cur.headD 0
-  for t in (List.range fd.fv).drop m do
-    let bf ← bitE bt (t - m)
-    let op ← SP.extLin 1 [(rt.getD t 0, 0)]
-    let pr ← SP.extMul bf op
-    let sel ← SP.extLin 1 [(pr, 0)]
-    term ← SP.extMul term sel
-  let acc ← SP.extFromWords accw
-  let accn ← SP.extAdd acc term
-  let b1 ← SP.addK bt 1#64
-  let more ← SP.ltu b1 nb
-  let fin ← SP.not more
-  let fc ← addC pFC la.fe
-  let bad0 ← valBad fin fc accn
-  let bad ← SP.and bad0 fin
-  SP.trapIf (if ck.fe then bad else z)
-  let accnw ← SP.extToWords accn
-  let r ← SP.callNext more selfId b1 nb (accnw ++ [pFC])
-  SP.mux more r one
-
 theorem feSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
     feSrc rid fd la ck = SP.regionC rid "binpcs_final_eval" 1 6 (feProg rid fd la ck) := rfl
 
