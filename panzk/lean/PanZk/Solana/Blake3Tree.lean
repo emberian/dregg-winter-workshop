@@ -9,22 +9,27 @@ that tree in part: some chunks by their bytes, some subtrees only by their chain
 given parts alone, so a proof that hashes a tree compresses only the open chunks and the parents
 above them.
 
-* `Opens.out`, `opensImage_out`: an opening of an actual byte string computes its `node` output,
-  so an opening of an image computes `rootOutput` of it and its lattice hash is `lattice img`
-  (`lattice_eq`).
-* `Pair`, `pair_opens`, `pair_image`: two openings of one shape that share the chaining value of
-  every closed subtree. When the first opens an image, the second opens that image with its own
-  chunks put in (`patch`), so a bank step that hashes such a pair hashes only the changed chunks,
-  the parents above them and the root on each side, and the new image is the old one with the
-  changed chunks replaced.
-* `node_binds`, `rootOutput_binds`, `tree_binds`, `root_binds`: what binds. Two chunk lists of
-  the same shape with equal chaining values (or equal outputs) at a node are equal, and two
-  images of equal length with equal root outputs are equal, unless a `Collision` is exhibited:
-  two compression inputs with the same counter that differ in chaining value, message block,
-  block length or flags and give the same chaining output. An opening whose root output is that
-  of an image opens that image (its closed chaining values are the image's subtrees', its chunks
-  the image's chunks), or a `Collision` is exhibited. No property of the compression function is
-  assumed.
+* `Tree.Opens.node`, `Tree.opensImage_out`: an opening of an actual chunk list computes its
+  `node` output, so an opening of an image computes `rootOutput` of it and its lattice hash is
+  `lattice img` (`lattice_eq`).
+* `Tree.Pair`, `Tree.pair_opens`, `Tree.pair_image`: two openings of one shape that share the
+  chaining value of every closed subtree. When the first opens an image, the second opens the
+  image of the same length with its own chunks put in (`Tree.patch`), so a bank step that hashes
+  such a pair hashes only the changed chunks, the parents above them and the root on each side,
+  and the new image is the old one with the changed chunks replaced.
+* What binds, each up to an explicit `Collision` (two distinct compression inputs, the counter
+  taken modulo `2^64` as `compress` reads it, with equal chaining outputs; no property of the
+  compression function is assumed):
+  - `chunkOutput_binds`: two chunks with equal outputs at one counter are equal;
+  - `Tree.binds`, `Tree.root_binds`: an opening whose chaining value or output is that of a chunk
+    list (an image) opens it: its closed values are the chunk list's subtree chaining values and
+    its chunks are the chunks there;
+  - `Tree.same_binds`: two openings of one shape with one chaining value agree on every chunk
+    open in both;
+  - `Tree.spine_binds`: two openings of any shapes whose rightmost chunks are open and whose
+    chaining values are equal end at the same chunk with the same last chunk, so (with
+    `chunks_last`) they are openings of images of one length;
+  - `rootOutput_binds`: two images (shorter than `2^64` bytes) with one root output are equal.
 -/
 
 namespace PanZk.Solana.Blake3
@@ -42,29 +47,32 @@ def Output.lat (o : Output) (i : Fin 1024) : Fin 65536 :=
 
 theorem lattice_eq (img : List UInt8) (i : Fin 1024) : lattice img i = (rootOutput img).lat i := rfl
 
-/-- A BLAKE3 compression collision: two compression inputs with the same counter that differ in
-chaining value, message block, block length or flags, and whose chaining outputs are equal. -/
-def Collision : Prop :=
-  ∃ o o' : Output, o.counter = o'.counter ∧
-    (o.cv ≠ o'.cv ∨ o.block ≠ o'.block ∨ o.len ≠ o'.len ∨ o.flags ≠ o'.flags) ∧ o.chain = o'.chain
+/-- The compression input of an output, as `compress` reads it: chaining value, message block,
+counter modulo `2^64` (its two 32-bit words), block length and flags. -/
+def Output.input (o : Output) : W8 × W16 × Nat × UInt32 × UInt32 :=
+  (o.cv, o.block, o.counter % 2 ^ 64, o.len, o.flags)
+
+/-- A BLAKE3 compression collision: two distinct compression inputs whose chaining outputs are
+equal. -/
+def Collision : Prop := ∃ o o' : Output, o.input ≠ o'.input ∧ o.chain = o'.chain
 
 theorem Output.ext' {o o' : Output} (cv : o.cv = o'.cv) (block : o.block = o'.block)
     (ctr : o.counter = o'.counter) (len : o.len = o'.len) (flags : o.flags = o'.flags) : o = o' := by
   cases o; cases o'; simp_all
 
+/-- Equal chaining outputs: the same compression input, or a collision. -/
+theorem chain_eq {o o' : Output} (h : o.chain = o'.chain) : o.input = o'.input ∨ Collision := by
+  by_cases e : o.input = o'.input
+  · exact .inl e
+  · exact .inr ⟨o, o', e, h⟩
+
 /-- Equal chaining outputs at one counter: the same output, or a collision. -/
 theorem chain_binds {o o' : Output} (ctr : o.counter = o'.counter) (h : o.chain = o'.chain) :
     o = o' ∨ Collision := by
-  by_cases e : o.cv = o'.cv ∧ o.block = o'.block ∧ o.len = o'.len ∧ o.flags = o'.flags
-  · exact .inl (Output.ext' e.1 e.2.1 ctr e.2.2.1 e.2.2.2)
-  · refine .inr ⟨o, o', ctr, ?_, h⟩
-    by_cases a : o.cv = o'.cv
-    · by_cases b : o.block = o'.block
-      · by_cases c : o.len = o'.len
-        · exact .inr (.inr (.inr fun d => e ⟨a, b, c, d⟩))
-        · exact .inr (.inr (.inl c))
-      · exact .inr (.inl b)
-    · exact .inl a
+  rcases chain_eq h with e | c
+  · simp only [Output.input, Prod.mk.injEq] at e
+    exact .inl (Output.ext' e.1 e.2.1 ctr e.2.2.2.1 e.2.2.2.2)
+  · exact .inr c
 
 theorem append8_inj {l r l' r' : W8} (h : l ++ r = l' ++ r') : l = l' ∧ r = r' := by
   constructor
@@ -136,49 +144,6 @@ theorem pieces_flatten (k : Nat) (l : List UInt8) : (pieces k l).flatten = l := 
   | case1 l short => rw [pieces]; simp [short]
   | case2 l long ih => rw [pieces]; simp [long, ih]
 
-theorem pieces_le (k : Nat) (l : List UInt8) : ∀ x ∈ pieces k l, x.length ≤ k + 1 := by
-  induction l using pieces.induct k with
-  | case1 l short => rw [pieces]; simp [short]
-  | case2 l long ih =>
-    rw [pieces]; simp only [long, ↓reduceIte, List.mem_cons]
-    rintro x (rfl | hx)
-    · simp only [List.length_take]; omega
-    · exact ih x hx
-
-/-- Two lists of byte strings with pairwise equal lengths. -/
-def SameLens : List (List UInt8) → List (List UInt8) → Prop
-  | [], [] => True
-  | x :: xs, y :: ys => x.length = y.length ∧ SameLens xs ys
-  | _, _ => False
-
-theorem SameLens.length : ∀ {xs ys : List (List UInt8)}, SameLens xs ys → xs.length = ys.length
-  | [], [], _ => rfl
-  | _ :: _, _ :: _, h => by simp [SameLens.length h.2]
-
-theorem SameLens.take : ∀ (k : Nat) {xs ys : List (List UInt8)}, SameLens xs ys →
-    SameLens (xs.take k) (ys.take k)
-  | 0, xs, ys, _ => by simp [SameLens]
-  | _ + 1, [], [], _ => trivial
-  | k + 1, _ :: _, _ :: _, h => ⟨h.1, SameLens.take k h.2⟩
-
-theorem SameLens.drop : ∀ (k : Nat) {xs ys : List (List UInt8)}, SameLens xs ys →
-    SameLens (xs.drop k) (ys.drop k)
-  | 0, _, _, h => h
-  | _ + 1, [], [], _ => trivial
-  | k + 1, _ :: _, _ :: _, h => SameLens.drop k h.2
-
-theorem pieces_same (k : Nat) (l : List UInt8) :
-    ∀ l' : List UInt8, l.length = l'.length → SameLens (pieces k l) (pieces k l') := by
-  induction l using pieces.induct k with
-  | case1 l short =>
-    intro l' e
-    rw [pieces.eq_1 k l, pieces.eq_1 k l']; simp only [short, ← e, ↓reduceIte]
-    exact ⟨e, trivial⟩
-  | case2 l long ih =>
-    intro l' e
-    rw [pieces.eq_1 k l, pieces.eq_1 k l']; simp only [long, ← e, ↓reduceIte]
-    exact ⟨by simp [e], ih _ (by simp [e])⟩
-
 /-! ## One chunk -/
 
 theorem chunkOut_counter (first : Bool) (ctr : Nat) :
@@ -187,36 +152,104 @@ theorem chunkOut_counter (first : Bool) (ctr : Nat) :
   | [_], _ => rfl
   | _ :: b' :: bs, cv => by rw [chunkOut]; exact chunkOut_counter false ctr (b' :: bs) _
 
-/-- The blocks of one chunk: equal outputs from blocks of equal lengths mean equal chaining
-values in and equal blocks, or a collision. -/
-theorem chunkOut_binds (ctr : Nat) : ∀ (bs bs' : List (List UInt8)) (cv cv' : W8) (first : Bool),
-    SameLens bs bs' → (∀ x ∈ bs, x.length ≤ 64) →
-    chunkOut cv first ctr bs = chunkOut cv' first ctr bs' → (cv = cv' ∧ bs = bs') ∨ Collision
-  | [], [], cv, cv', first, _, _, h => .inl ⟨congrArg Output.cv h, rfl⟩
-  | [b], [b'], cv, cv', first, s, le, h => by
-    simp only [chunkOut] at h
-    have := Output.mk.inj h
-    exact .inl ⟨this.1, by rw [blockWords_inj s.1 (le b (by simp)) this.2.1]⟩
-  | b :: c :: bs, b' :: c' :: bs', cv, cv', first, s, le, h => by
-    rw [chunkOut, chunkOut] at h
-    rcases chunkOut_binds ctr (c :: bs) (c' :: bs') _ _ false s.2
-      (fun x hx => le x (List.mem_cons_of_mem _ hx)) h with ⟨e, rest⟩ | col
-    · rcases chain_binds (o := ⟨cv, blockWords b, ctr, 64, if first then chunkStart else 0⟩)
-        (o' := ⟨cv', blockWords b', ctr, 64, if first then chunkStart else 0⟩) rfl e with o | col
-      · have := Output.mk.inj o
-        exact .inl ⟨this.1, by rw [blockWords_inj s.1 (le b (by simp)) this.2.1, rest]⟩
-      · exact .inr col
-    · exact .inr col
-  | [], _ :: _, _, _, _, s, _, _ => s.elim
-  | _ :: _, [], _, _, _, s, _, _ => s.elim
-  | [_], _ :: _ :: _, _, _, _, s, _, _ => s.2.elim
-  | _ :: _ :: _, [_], _, _, _, s, _, _ => s.2.elim
+/-- The chaining value after the blocks `bs` of a chunk, from `cv`. -/
+def chunkCv (ctr : Nat) : W8 → Bool → List (List UInt8) → W8
+  | cv, _, [] => cv
+  | cv, first, b :: bs =>
+    chunkCv ctr (first8 (compress cv (blockWords b) ctr 64 (if first then chunkStart else 0))) false bs
 
-/-- Two chunks of equal length with equal outputs are equal, or a collision is exhibited. -/
-theorem chunkOutput_binds {c c' : List UInt8} {a : Nat} (hl : c.length = c'.length)
-    (h : chunkOutput c a = chunkOutput c' a) : c = c' ∨ Collision := by
-  rcases chunkOut_binds a _ _ iv iv true (pieces_same 63 c c' hl) (pieces_le 63 c) h with ⟨_, e⟩ | col
-  · exact .inl (by rw [← pieces_flatten 63 c, e, pieces_flatten])
+theorem chunkCv_snoc (ctr : Nat) (x : List UInt8) : ∀ (bs : List (List UInt8)) (cv : W8) (first : Bool),
+    chunkCv ctr cv first (bs ++ [x]) =
+      (Output.mk (chunkCv ctr cv first bs) (blockWords x) ctr 64
+        (if first && bs.isEmpty then chunkStart else 0)).chain
+  | [], cv, first => by simp [chunkCv, Output.chain]
+  | b :: bs, cv, first => by
+    simp only [List.cons_append, chunkCv]
+    rw [chunkCv_snoc ctr x bs]
+    simp
+
+theorem chunkOut_snoc (ctr : Nat) (x : List UInt8) : ∀ (bs : List (List UInt8)) (cv : W8) (first : Bool),
+    chunkOut cv first ctr (bs ++ [x]) =
+      ⟨chunkCv ctr cv first bs, blockWords x, ctr, UInt32.ofNat x.length,
+        (if first && bs.isEmpty then chunkStart else 0) ||| chunkEnd⟩
+  | [], cv, first => by simp [chunkOut, chunkCv]
+  | [b], cv, first => by simp [chunkOut, chunkCv]
+  | b :: c :: bs, cv, first => by
+    rw [List.cons_append, List.cons_append, chunkOut, ← List.cons_append, chunkOut_snoc ctr x (c :: bs)]
+    simp [chunkCv]
+
+theorem start_inj {b b' : Bool} (h : (if b then chunkStart else 0) = (if b' then chunkStart else 0)) :
+    b = b' := by
+  cases b <;> cases b' <;> revert h <;> decide
+
+theorem startEnd_inj {b b' : Bool}
+    (h : (if b then chunkStart else 0) ||| chunkEnd = (if b' then chunkStart else 0) ||| chunkEnd) :
+    b = b' := by
+  cases b <;> cases b' <;> revert h <;> decide
+
+/-- The full blocks of a chunk before its last: equal chaining values from the chunk start, the
+two lists empty together, mean equal blocks, or a collision. -/
+theorem chunkCv_binds (ctr : Nat) : ∀ (n : Nat) (P P' : List (List UInt8)), P.length = n →
+    (∀ x ∈ P, x.length = 64) → (∀ x ∈ P', x.length = 64) → P.isEmpty = P'.isEmpty →
+    chunkCv ctr iv true P = chunkCv ctr iv true P' → P = P' ∨ Collision := by
+  intro n
+  induction n with
+  | zero =>
+    intro P P' hn _ _ e _
+    have : P = [] := List.eq_nil_of_length_eq_zero hn
+    subst this
+    cases P' with
+    | nil => exact .inl rfl
+    | cons _ _ => simp at e
+  | succ n ih =>
+    intro P P' hn hP hP' e h
+    rcases List.eq_nil_or_concat P with rfl | ⟨Q, x, rfl⟩
+    · simp at hn
+    rcases List.eq_nil_or_concat P' with rfl | ⟨Q', x', rfl⟩
+    · simp at e
+    simp only [List.concat_eq_append] at *
+    rw [chunkCv_snoc, chunkCv_snoc] at h
+    rcases chain_eq h with i | c
+    · simp only [Output.input, Prod.mk.injEq] at i
+      obtain ⟨cv, blk, _, _, fl⟩ := i
+      have q : Q.isEmpty = Q'.isEmpty := by simpa using start_inj fl
+      have xx : x = x' := blockWords_inj (by rw [hP x (by simp), hP' x' (by simp)])
+        (by rw [hP x (by simp)]; exact Nat.le_refl _) blk
+      rcases ih Q Q' (by simp at hn; omega) (fun y hy => hP y (by simp [hy]))
+        (fun y hy => hP' y (by simp [hy])) q cv with qq | c
+      · exact .inl (by rw [qq, xx])
+      · exact .inr c
+    · exact .inr c
+
+/-- A chunk's blocks: full blocks, then a last block of at most 64 bytes. -/
+theorem pieces_snoc (k : Nat) (l : List UInt8) :
+    ∃ P b, pieces k l = P ++ [b] ∧ (∀ x ∈ P, x.length = k + 1) ∧ b.length ≤ k + 1 := by
+  induction l using pieces.induct k with
+  | case1 l short => exact ⟨[], l, by rw [pieces.eq_1]; simp [short], by simp, short⟩
+  | case2 l long ih =>
+    obtain ⟨P, b, e, hP, hb⟩ := ih
+    refine ⟨l.take (k + 1) :: P, b, ?_, ?_, hb⟩
+    · rw [pieces.eq_1]; simp [long, e]
+    · intro x hx
+      rcases List.mem_cons.1 hx with rfl | hx
+      · simp; omega
+      · exact hP x hx
+
+/-- Two chunks with equal outputs at one counter are equal, or a collision is exhibited. -/
+theorem chunkOutput_binds {c c' : List UInt8} {a : Nat} (h : chunkOutput c a = chunkOutput c' a) :
+    c = c' ∨ Collision := by
+  obtain ⟨P, b, e, hP, hb⟩ := pieces_snoc 63 c
+  obtain ⟨P', b', e', hP', hb'⟩ := pieces_snoc 63 c'
+  simp only [chunkOutput, e, e', chunkOut_snoc] at h
+  obtain ⟨cv, blk, _, len, fl⟩ := Output.mk.inj h
+  have hl : b.length = b'.length := by
+    have := congrArg UInt32.toNat len
+    simp only [UInt32.toNat_ofNat'] at this
+    rwa [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+  have bb := blockWords_inj hl (by omega) blk
+  have q : P.isEmpty = P'.isEmpty := by simpa using startEnd_inj fl
+  rcases chunkCv_binds a _ P P' rfl hP hP' q cv with pp | col
+  · exact .inl (by rw [← pieces_flatten 63 c, e, pp, bb, ← e', pieces_flatten])
   · exact .inr col
 
 /-! ## Subtrees -/
@@ -230,59 +263,6 @@ theorem node_counter (cs : List (List UInt8)) (a : Nat) :
 
 theorem take_lt {α : Type} (l : List α) {k : Nat} (h : k < l.length) : (l.take k).length = k := by
   simp; omega
-
-/-- **Equal outputs, or chaining values, at a node.** Two chunk lists of the same shape whose
-`node` outputs are equal (or whose chaining values are) are equal, unless a collision is
-exhibited. -/
-theorem node_binds : ∀ (n : Nat) (cs cs' : List (List UInt8)) (a : Nat), cs.length = n →
-    SameLens cs cs' →
-    (node cs a = node cs' a → cs = cs' ∨ Collision) ∧
-    ((node cs a).chain = (node cs' a).chain → cs = cs' ∨ Collision) := by
-  intro n
-  induction n using Nat.strongRecOn with
-  | _ n ih =>
-  intro cs cs' a hn s
-  have hn' : cs'.length = n := s.length ▸ hn
-  have out : node cs a = node cs' a → cs = cs' ∨ Collision := by
-    intro h
-    rw [node, node] at h
-    by_cases one : cs.length ≤ 1
-    · have one' : cs'.length ≤ 1 := by omega
-      simp only [one, one', ↓reduceDIte] at h
-      match cs, cs', s, h with
-      | [], [], _, _ => exact .inl rfl
-      | [c], [c'], s, h =>
-        rcases chunkOutput_binds s.1 h with e | col
-        · exact .inl (by rw [e])
-        · exact .inr col
-      | [], _ :: _, s, _ => exact s.elim
-      | _ :: _, [], s, _ => exact s.elim
-    · have one' : ¬ cs'.length ≤ 1 := by omega
-      simp only [one, one', ↓reduceDIte] at h
-      have two : 2 ≤ n := by omega
-      have kpos := splitAt_pos n
-      have klt := splitAt_lt two
-      rw [hn, hn'] at h
-      obtain ⟨hl, hr⟩ := append8_inj (congrArg Output.block h)
-      rcases (ih (splitAt n) klt (cs.take (splitAt n)) (cs'.take (splitAt n)) a
-        (take_lt cs (by omega)) (s.take _)).2 hl with el | col
-      · rcases (ih (n - splitAt n) (by omega) (cs.drop (splitAt n)) (cs'.drop (splitAt n))
-          (a + splitAt n) (by simp; omega) (s.drop _)).2 hr with er | col
-        · exact .inl (by rw [← List.take_append_drop (splitAt n) cs, el, er, List.take_append_drop])
-        · exact .inr col
-      · exact .inr col
-  refine ⟨out, fun h => ?_⟩
-  rcases chain_binds (by rw [node_counter, node_counter, hn, hn']) h with e | col
-  · exact out e
-  · exact .inr col
-
-/-- Two images of equal length with equal root outputs are equal, or a collision is exhibited. -/
-theorem rootOutput_binds {img img' : List UInt8} (hl : img.length = img'.length)
-    (h : rootOutput img = rootOutput img') : img = img' ∨ Collision := by
-  rcases (node_binds _ (pieces 1023 img) (pieces 1023 img') 0 rfl
-    (pieces_same 1023 img img' hl)).1 h with e | col
-  · exact .inl (by rw [← pieces_flatten 1023 img, e, pieces_flatten])
-  · exact .inr col
 
 /-! ## Openings -/
 
@@ -416,24 +396,21 @@ theorem pieces_shaped : ∀ (l : List UInt8) (a : Nat),
 is that of the chunks `cs` opens `cs`: its closed values are the chaining values of the chunks
 they stand for and its chunks are the chunks there, or a collision is exhibited. -/
 theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)), t.Fits len n a →
-    cs.length = n → Shaped len cs a →
+    cs.length = n →
     (t.chain n a = (Blake3.node cs a).chain → t.Opens cs a ∨ Collision) ∧
     (∀ o, t.out n a = some o → o = Blake3.node cs a → t.Opens cs a ∨ Collision)
-  | closed cv, n, a, cs, f, hn, _ => by
+  | closed cv, n, a, cs, f, hn => by
     refine ⟨fun h => .inl ⟨fun e => ?_, h⟩, fun o ho => by simp [out] at ho⟩
     subst e; simp only [Fits] at f; simp at hn; omega
-  | chunk c, n, a, cs, f, hn, sh => by
-    obtain ⟨n1, cl⟩ := f
+  | chunk c, n, a, cs, f, hn => by
+    obtain ⟨n1, _⟩ := f
     subst n1
-    match cs, hn, sh with
-    | [c'], _, sh =>
+    match cs, hn with
+    | [c'], _ =>
       have e : Blake3.node [c'] a = chunkOutput c' a := by rw [Blake3.node]; simp
-      have same : c.length = c'.length := by
-        have := sh 0 c' rfl; simp only [Nat.add_zero] at this
-        rw [cl, this]
       have res : chunkOutput c a = chunkOutput c' a → Opens (chunk c) [c'] a ∨ Collision := by
         intro h
-        rcases chunkOutput_binds same h with e' | col
+        rcases chunkOutput_binds h with e' | col
         · exact .inl (by rw [e']; rfl)
         · exact .inr col
       refine ⟨fun h => ?_, fun o ho ho' => ?_⟩
@@ -443,13 +420,12 @@ theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)),
         · exact .inr col
       · simp only [out, Option.some.injEq] at ho
         exact res (by rw [ho, ho', e])
-  | join l r, n, a, cs, f, hn, sh => by
+  | join l r, n, a, cs, f, hn => by
     obtain ⟨two, fl, fr⟩ := f
     have klt := splitAt_lt two
     have kpos := splitAt_pos n
-    have il := binds len l (splitAt n) a (cs.take (splitAt n)) fl (take_lt cs (by omega)) (sh.take _)
-    have ir := binds len r (n - splitAt n) (a + splitAt n) (cs.drop (splitAt n)) fr
-      (by simp; omega) (sh.drop _)
+    have il := binds len l (splitAt n) a (cs.take (splitAt n)) fl (take_lt cs (by omega))
+    have ir := binds len r (n - splitAt n) (a + splitAt n) (cs.drop (splitAt n)) fr (by simp; omega)
     have e : Blake3.node cs a = parentOutput (Blake3.node (cs.take (splitAt n)) a).chain
         (Blake3.node (cs.drop (splitAt n)) (a + splitAt n)).chain := by
       rw [Blake3.node]; simp only [hn, show ¬ n ≤ 1 by omega, ↓reduceDIte]
@@ -475,7 +451,7 @@ theorem binds (len : Nat) : ∀ (t : Tree) (n a : Nat) (cs : List (List UInt8)),
 exhibited. -/
 theorem root_binds {t : Tree} {img : List UInt8} (f : t.Fits img.length (pieces 1023 img).length 0)
     (h : t.out (pieces 1023 img).length 0 = some (rootOutput img)) : t.OpensImage img ∨ Collision :=
-  (binds img.length t _ 0 (pieces 1023 img) f rfl (by simpa using pieces_shaped img 0)).2 _ h rfl
+  (binds img.length t _ 0 (pieces 1023 img) f rfl).2 _ h rfl
 
 /-! ## Pair openings -/
 
@@ -621,6 +597,363 @@ theorem pair_image {t t' : Tree} {img : List UInt8} (h : t.OpensImage img) (p : 
   · unfold OpensImage; rw [pc]; exact op
   · have := (Opens.node op).2 o (by rw [plen]; exact ho)
     rw [this, rootOutput, pc]
+
+/-! ## Chunks of an opening, full openings, and openings of different shapes -/
+
+/-- Chunk `j` of an opening of `n` chunks from chunk `a`, when it is open. -/
+def chunkAt : Tree → Nat → Nat → Nat → Option (List UInt8)
+  | chunk c, _, a, j => if j = a then some c else none
+  | join l r, n, a, j =>
+    if j < a + splitAt n then l.chunkAt (splitAt n) a j else r.chunkAt (n - splitAt n) (a + splitAt n) j
+  | closed _, _, _, _ => none
+
+/-- Byte `p` of the image, when its chunk is open. -/
+def byteAt (t : Tree) (n a p : Nat) : Option UInt8 := (t.chunkAt n a (p / 1024)).bind (·[p % 1024]?)
+
+/-- Every open chunk of an opening of `cs` is the chunk of `cs` there. -/
+theorem Opens.chunkAt : ∀ {t : Tree} {cs : List (List UInt8)} {a j : Nat} {c : List UInt8},
+    t.Opens cs a → t.chunkAt cs.length a j = some c → a ≤ j ∧ cs[j - a]? = some c
+  | closed _, _, _, _, _, _, h => by simp [Tree.chunkAt] at h
+  | chunk c', cs, a, j, c, o, h => by
+    simp only [Opens] at o; subst o
+    simp only [Tree.chunkAt, Option.ite_none_right_eq_some, Option.some.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp
+  | join l r, cs, a, j, c, o, h => by
+    obtain ⟨two, ol, or⟩ := o
+    have klt := splitAt_lt two
+    simp only [Tree.chunkAt] at h
+    split at h
+    · rw [← take_lt cs klt] at h
+      obtain ⟨le, e⟩ := Opens.chunkAt ol h
+      rw [List.getElem?_take] at e
+      split at e
+      · exact ⟨le, e⟩
+      · simp at e
+    · rename_i hj
+      rw [show cs.length - splitAt cs.length = (cs.drop (splitAt cs.length)).length by simp] at h
+      obtain ⟨le, e⟩ := Opens.chunkAt or h
+      rw [List.getElem?_drop, show splitAt cs.length + (j - (a + splitAt cs.length)) = j - a by omega] at e
+      exact ⟨by omega, e⟩
+
+/-- The rightmost chunk of an opening is open. -/
+def Spine : Tree → Prop
+  | chunk _ => True
+  | join _ r => r.Spine
+  | closed _ => False
+
+/-- The opening with every chunk open. -/
+def full (cs : List (List UInt8)) : Tree :=
+  if h : cs.length ≤ 1 then chunk (cs.headD [])
+  else
+    have pos : 0 < splitAt cs.length := splitAt_pos _
+    have lt : splitAt cs.length < cs.length := splitAt_lt (by omega)
+    join (full (cs.take (splitAt cs.length))) (full (cs.drop (splitAt cs.length)))
+termination_by cs.length
+decreasing_by
+  · simp only [List.length_take]; omega
+  · simp only [List.length_drop]; omega
+
+theorem full_eq (cs : List (List UInt8)) : full cs = if cs.length ≤ 1 then chunk (cs.headD []) else
+    join (full (cs.take (splitAt cs.length))) (full (cs.drop (splitAt cs.length))) := by
+  rw [full]; split <;> simp_all
+
+theorem full_spine : ∀ (n : Nat) (cs : List (List UInt8)), cs.length = n → (full cs).Spine := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro cs hn
+  rw [full_eq]
+  split
+  · trivial
+  · have := splitAt_lt (n := cs.length) (by omega)
+    have := splitAt_pos cs.length
+    exact ih (cs.length - splitAt cs.length) (by omega) _ (by simp)
+
+theorem full_opens : ∀ (n : Nat) (cs : List (List UInt8)) (a : Nat), cs.length = n → 0 < n →
+    (full cs).Opens cs a := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro cs a hn pos
+  rw [full_eq]
+  split
+  · obtain ⟨c, rfl⟩ := List.length_eq_one_iff.1 (by omega : cs.length = 1)
+    rfl
+  · have two : 2 ≤ cs.length := by omega
+    have klt := splitAt_lt two
+    have kpos := splitAt_pos cs.length
+    exact ⟨two, ih (splitAt cs.length) (by omega) _ a (take_lt cs klt) kpos,
+      ih (cs.length - splitAt cs.length) (by omega) _ _ (by simp) (by omega)⟩
+
+theorem full_fits (len : Nat) : ∀ (n : Nat) (cs : List (List UInt8)) (a : Nat), cs.length = n → 0 < n →
+    Shaped len cs a → (full cs).Fits len n a := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro cs a hn pos sh
+  rw [full_eq]
+  split
+  · obtain ⟨c, rfl⟩ := List.length_eq_one_iff.1 (by omega : cs.length = 1)
+    exact ⟨hn.symm, by simpa using sh 0 c rfl⟩
+  · have two : 2 ≤ cs.length := by omega
+    have klt := splitAt_lt two
+    have kpos := splitAt_pos cs.length
+    subst hn
+    exact ⟨two, ih _ klt _ a (take_lt cs klt) kpos (sh.take _),
+      ih (cs.length - splitAt cs.length) (by omega) _ _ (by simp) (by omega) (sh.drop _)⟩
+
+theorem full_chunkAt : ∀ (n : Nat) (cs : List (List UInt8)) (a j : Nat), cs.length = n →
+    a ≤ j → j < a + n → (full cs).chunkAt n a j = cs[j - a]? := by
+  intro n
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+  intro cs a j hn lo hi
+  rw [full_eq]
+  split
+  · obtain ⟨c, rfl⟩ := List.length_eq_one_iff.1 (by omega : cs.length = 1)
+    subst hn
+    simp [Tree.chunkAt, show j = a by omega]
+  · have two : 2 ≤ cs.length := by omega
+    have klt := splitAt_lt two
+    have kpos := splitAt_pos cs.length
+    subst hn
+    simp only [Tree.chunkAt]
+    split
+    · rw [ih _ klt _ a j (take_lt cs klt) lo (by omega), List.getElem?_take]
+      simp only [show j - a < splitAt cs.length by omega, ↓reduceIte]
+    · rw [ih (cs.length - splitAt cs.length) (by omega) _ _ j (by simp) (by omega) (by omega),
+        List.getElem?_drop]
+      congr 1; omega
+
+/-- The open chunks of an opening that fits have their chunk's length. -/
+theorem Fits.chunkAt_length {len : Nat} : ∀ {t : Tree} {n a j : Nat} {c : List UInt8},
+    t.Fits len n a → t.chunkAt n a j = some c → c.length = chunkSize len j
+  | closed _, _, _, _, _, _, h => by simp [Tree.chunkAt] at h
+  | chunk c', _, a, j, c, f, h => by
+    simp only [Tree.chunkAt, Option.ite_none_right_eq_some, Option.some.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact f.2
+  | join _ _, _, _, _, _, f, h => by
+    simp only [Tree.chunkAt] at h
+    split at h
+    · exact Fits.chunkAt_length f.2.1 h
+    · exact Fits.chunkAt_length f.2.2 h
+
+theorem chunkOutput_flags (c : List UInt8) (a : Nat) : (chunkOutput c a).flags ≠ parentFlag := by
+  obtain ⟨P, b, e, _, _⟩ := pieces_snoc 63 c
+  rw [chunkOutput, e, chunkOut_snoc]
+  dsimp only
+  generalize P.isEmpty = x
+  cases x <;> decide
+
+/-- **Openings of one shape with one chaining value agree on every chunk open in both**, or a
+collision is exhibited. -/
+theorem same_binds (len : Nat) : ∀ (t t' : Tree) (n a : Nat), t.Fits len n a → t'.Fits len n a →
+    t.chain n a = t'.chain n a →
+    (∀ j c c', t.chunkAt n a j = some c → t'.chunkAt n a j = some c' → c = c') ∨ Collision
+  | closed _, _, _, _, _, _, _ => .inl fun _ _ _ h => by simp [Tree.chunkAt] at h
+  | chunk _, closed _, _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
+  | join _ _, closed _, _, _, _, _, _ => .inl fun _ _ _ _ h => by simp [Tree.chunkAt] at h
+  | chunk c, chunk c', n, a, _, _, h => by
+    rcases chain_binds (by simp [chunkOutput, chunkOut_counter]) h with e | col
+    · rcases chunkOutput_binds e with e | col
+      · subst e
+        refine .inl fun j x y hx hy => ?_
+        simp only [Tree.chunkAt, Option.ite_none_right_eq_some, Option.some.injEq] at hx hy
+        rw [← hx.2, ← hy.2]
+      · exact .inr col
+    · exact .inr col
+  | chunk _, join _ _, _, _, f, f', _ => by simp only [Fits] at f f'; omega
+  | join _ _, chunk _, _, _, f, f', _ => by simp only [Fits] at f f'; omega
+  | join l r, join l' r', n, a, f, f', h => by
+    rcases chain_binds (by rfl) h with e | col
+    · obtain ⟨hl, hr⟩ := append8_inj (congrArg Output.block e)
+      rcases same_binds len l l' _ _ f.2.1 f'.2.1 hl with el | col
+      · rcases same_binds len r r' _ _ f.2.2 f'.2.2 hr with er | col
+        · refine .inl fun j x y hx hy => ?_
+          simp only [Tree.chunkAt] at hx hy
+          split at hx
+          · rename_i hj; simp only [hj, ↓reduceIte] at hy; exact el j x y hx hy
+          · rename_i hj; simp only [hj, ↓reduceIte] at hy; exact er j x y hx hy
+        · exact .inr col
+      · exact .inr col
+    · exact .inr col
+
+/-- **Openings of any shapes with one chaining value end alike.** Two openings whose rightmost
+chunks are open and whose chaining values are equal end at the same chunk index with the same
+last chunk, or a collision is exhibited (counters below `2^64`, as in every image BLAKE3 can
+hash). -/
+theorem spine_binds (len len' : Nat) : ∀ (t t' : Tree) (n n' a a' : Nat), t.Fits len n a →
+    t'.Fits len' n' a' → t.Spine → t'.Spine → a + n ≤ 2 ^ 64 → a' + n' ≤ 2 ^ 64 →
+    t.chain n a = t'.chain n' a' →
+    (a + n = a' + n' ∧ ∃ c, t.chunkAt n a (a + n - 1) = some c ∧ t'.chunkAt n' a' (a' + n' - 1) = some c) ∨
+      Collision
+  | closed _, _, _, _, _, _, _, _, s, _, _, _, _ => s.elim
+  | _, closed _, _, _, _, _, _, _, _, s, _, _, _ => s.elim
+  | chunk c, chunk c', n, n', a, a', f, f', _, _, ba, ba', h => by
+    obtain ⟨n1, _⟩ := f
+    obtain ⟨n1', _⟩ := f'
+    subst n1 n1'
+    rcases chain_eq h with i | col
+    · simp only [Output.input, Prod.mk.injEq] at i
+      have aa : a = a' := by
+        have := i.2.2.1
+        simp only [chunkOutput, chunkOut_counter] at this
+        rwa [Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)] at this
+      subst aa
+      have o : chunkOutput c a = chunkOutput c' a :=
+        Output.ext' i.1 i.2.1 (by simp [chunkOutput, chunkOut_counter]) i.2.2.2.1 i.2.2.2.2
+      rcases chunkOutput_binds o with e | col
+      · subst e
+        exact .inl ⟨rfl, c, by simp [Tree.chunkAt], by simp [Tree.chunkAt]⟩
+      · exact .inr col
+    · exact .inr col
+  | chunk c, join _ _, _, _, a, _, _, _, _, _, _, _, h => by
+    rcases chain_eq h with i | col
+    · simp only [Output.input, Prod.mk.injEq] at i
+      exact absurd i.2.2.2.2 (chunkOutput_flags c a)
+    · exact .inr col
+  | join _ _, chunk c, _, _, _, a', _, _, _, _, _, _, h => by
+    rcases chain_eq h with i | col
+    · simp only [Output.input, Prod.mk.injEq] at i
+      exact absurd i.2.2.2.2.symm (chunkOutput_flags c a')
+    · exact .inr col
+  | join l r, join l' r', n, n', a, a', f, f', s, s', ba, ba', h => by
+    obtain ⟨two, _, fr⟩ := f
+    obtain ⟨two', _, fr'⟩ := f'
+    have klt := splitAt_lt two
+    have klt' := splitAt_lt two'
+    rcases chain_eq h with i | col
+    · simp only [Output.input, Prod.mk.injEq] at i
+      obtain ⟨_, hr⟩ := append8_inj i.2.1
+      rcases spine_binds len len' r r' _ _ _ _ fr fr' s s' (by omega) (by omega) hr with ⟨e, c, hc, hc'⟩ | col
+      · refine .inl ⟨by omega, c, ?_, ?_⟩
+        · simp only [Tree.chunkAt, show ¬ a + n - 1 < a + splitAt n by omega, ↓reduceIte]
+          rwa [show a + n - 1 = a + splitAt n + (n - splitAt n) - 1 by omega]
+        · simp only [Tree.chunkAt, show ¬ a' + n' - 1 < a' + splitAt n' by omega, ↓reduceIte]
+          rwa [show a' + n' - 1 = a' + splitAt n' + (n' - splitAt n') - 1 by omega]
+      · exact .inr col
+    · exact .inr col
+
+/-- An image is its full chunks and its last chunk. -/
+theorem length_of_pieces (l : List UInt8) :
+    l.length = 1024 * ((pieces 1023 l).length - 1) + ((pieces 1023 l).getLastD []).length := by
+  obtain ⟨P, b, e, hP, _⟩ := pieces_snoc 1023 l
+  have f := congrArg List.length (pieces_flatten 1023 l)
+  rw [e] at f ⊢
+  simp only [List.flatten_append, List.length_append, List.flatten_cons, List.flatten_nil,
+    List.append_nil, List.length_flatten] at f
+  rw [List.map_congr_left (g := fun _ => 1024) hP, List.map_const', List.sum_replicate_nat] at f
+  simp only [List.length_append, List.length_cons, List.length_nil, Nat.add_sub_cancel,
+    List.getLastD_eq_getLast?, List.getLast?_append, List.getLast?_singleton, Option.getD_some,
+    Option.some_or]
+  rw [← f]; simp [Nat.mul_comm]
+
+theorem pieces_length_le (l : List UInt8) : (pieces 1023 l).length ≤ l.length + 1 := by
+  induction l using pieces.induct 1023 with
+  | case1 l short => rw [pieces.eq_1]; simp [short]
+  | case2 l long ih =>
+    rw [pieces.eq_1]; simp only [long, ↓reduceIte, List.length_cons]
+    simp only [List.length_drop] at ih; omega
+
+theorem full_root (img : List UInt8) :
+    (full (pieces 1023 img)).out (pieces 1023 img).length 0 = some (rootOutput img) ∧
+      (full (pieces 1023 img)).Fits img.length (pieces 1023 img).length 0 ∧
+      (full (pieces 1023 img)).Spine := by
+  have pos := pieces_length_pos img
+  have o := full_opens _ (pieces 1023 img) 0 rfl pos
+  refine ⟨?_, full_fits _ _ _ 0 rfl pos (by simpa using pieces_shaped img 0), full_spine _ _ rfl⟩
+  cases e : (full (pieces 1023 img)).out (pieces 1023 img).length 0 with
+  | none =>
+    rw [full_eq] at e
+    split at e <;> simp [Tree.out] at e
+  | some x => rw [(Opens.node o).2 x e]; rfl
+
+/-- **Two images with one root output are equal**, or a collision is exhibited (images shorter
+than `2^64` bytes). -/
+theorem _root_.PanZk.Solana.Blake3.rootOutput_binds {img img' : List UInt8} (hl : img.length < 2 ^ 64)
+    (hl' : img'.length < 2 ^ 64) (h : rootOutput img = rootOutput img') : img = img' ∨ Collision := by
+  obtain ⟨o, f, s⟩ := full_root img
+  obtain ⟨o', f', s'⟩ := full_root img'
+  have b := pieces_length_le img
+  have b' := pieces_length_le img'
+  have pos := pieces_length_pos img
+  have pos' := pieces_length_pos img'
+  rcases spine_binds _ _ _ _ _ _ 0 0 f f' s s' (by omega) (by omega)
+    (by rw [chain_of_out o, chain_of_out o', h]) with ⟨n, c, hc, hc'⟩ | col
+  · simp only [Nat.zero_add] at n hc hc'
+    rw [full_chunkAt _ _ 0 _ rfl (by omega) (by omega)] at hc
+    rw [full_chunkAt _ _ 0 _ rfl (by omega) (by omega)] at hc'
+    have last : (pieces 1023 img).getLastD [] = (pieces 1023 img').getLastD [] := by
+      rw [List.getLastD_eq_getLast?, List.getLastD_eq_getLast?, List.getLast?_eq_getElem?,
+        List.getLast?_eq_getElem?]
+      simp only [Nat.sub_zero] at hc hc'
+      rw [hc, hc']
+    have len : img.length = img'.length := by
+      rw [length_of_pieces img, length_of_pieces img', n, last]
+    rcases same_binds img.length _ _ _ 0 f (len ▸ n ▸ f') (by rw [chain_of_out o, n, chain_of_out o', h])
+      with all | col
+    · left
+      have pc : pieces 1023 img = pieces 1023 img' := by
+        apply List.ext_getElem? 
+        intro j
+        by_cases hj : j < (pieces 1023 img).length
+        · obtain ⟨x, hx⟩ : ∃ x, (pieces 1023 img)[j]? = some x := ⟨_, List.getElem?_eq_getElem hj⟩
+          obtain ⟨y, hy⟩ : ∃ y, (pieces 1023 img')[j]? = some y := ⟨_, List.getElem?_eq_getElem (n ▸ hj)⟩
+          have := all j x y (by rw [full_chunkAt _ _ 0 _ rfl (by omega) (by omega)]; simpa using hx)
+            (by rw [n, full_chunkAt _ _ 0 _ rfl (by omega) (by omega)]; simpa using hy)
+          rw [hx, hy, this]
+        · rw [List.getElem?_eq_none (by omega), List.getElem?_eq_none (by omega)]
+      rw [← pieces_flatten 1023 img, pc, pieces_flatten]
+    · exact .inr col
+  · exact .inr col
+
+/-! ## Chunk counts and bytes -/
+
+/-- The number of chunks of an image of `len` bytes (the empty image is one chunk). -/
+def _root_.PanZk.Solana.Blake3.chunks (len : Nat) : Nat := if len ≤ 1024 then 1 else (len + 1023) / 1024
+
+theorem pieces_length (l : List UInt8) : (pieces 1023 l).length = chunks l.length := by
+  induction l using pieces.induct 1023 with
+  | case1 l short => rw [pieces.eq_1]; simp only [short, ↓reduceIte, chunks]; simp
+  | case2 l long ih =>
+    rw [pieces.eq_1]; simp only [long, ↓reduceIte, List.length_cons, ih, List.length_drop, chunks]
+    split <;> omega
+
+theorem chunks_le (len : Nat) : chunks len ≤ len + 1 := by unfold chunks; split <;> omega
+
+/-- An image is its full chunks and its last chunk. -/
+theorem chunks_last (len : Nat) : len = 1024 * (chunks len - 1) + chunkSize len (chunks len - 1) := by
+  unfold chunks chunkSize; split <;> omega
+
+theorem pieces_byte (l : List UInt8) : ∀ p, p < l.length →
+    ((pieces 1023 l)[p / 1024]?).bind (·[p % 1024]?) = l[p]? := by
+  induction l using pieces.induct 1023 with
+  | case1 l short =>
+    intro p hp
+    rw [pieces.eq_1]; simp only [short, ↓reduceIte]
+    rw [Nat.div_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]; rfl
+  | case2 l long ih =>
+    intro p hp
+    rw [pieces.eq_1]; simp only [long, ↓reduceIte]
+    by_cases lo : p < 1024
+    · rw [Nat.div_eq_of_lt lo, Nat.mod_eq_of_lt lo]
+      simp [lo]
+    · have := ih (p - 1024) (by simp; omega)
+      rw [show p / 1024 = (p - 1024) / 1024 + 1 by omega, List.getElem?_cons_succ,
+        show p % 1024 = (p - 1024) % 1024 by omega, this, List.getElem?_drop,
+        show 1023 + 1 + (p - 1024) = p by omega]
+
+/-- Byte `p` of the full opening of an image is the image's byte `p`. -/
+theorem full_byteAt (l : List UInt8) (p : Nat) (hp : p < l.length) :
+    (full (pieces 1023 l)).byteAt (pieces 1023 l).length 0 p = l[p]? := by
+  have c := chunks_last l.length
+  have pl := pieces_length l
+  unfold byteAt
+  rw [full_chunkAt _ _ 0 _ rfl (by omega) (by unfold chunks at pl c; unfold chunkSize at c; split at pl <;> omega),
+    Nat.sub_zero, pieces_byte l p hp]
+
 
 end Tree
 
