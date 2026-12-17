@@ -912,7 +912,10 @@ theorem trace_sound (S : List R) (hS : S.Nodup) (b : SemBook)
   · exact Or.inr hsmall
 
 /-- **`trace_sound` over the Keccak-p sponge.** The first alternative is stated over the relation
-"a one-block sponge instance or a permutation instance" (`SpongeReal`, `PermReal`).
+"a one-block sponge instance or a permutation instance" (`SpongeReal`, `PermReal`). A hash query
+names its reply's width, so the width picks the disjunct: a reply to an eight-word query with
+four outputs is the one-block sponge of its inputs (`SemVmLinks.replyOk_hash_real`), a reply to a
+25-word query with 25 outputs a permutation (`SemVmLinks.replyOk_perm_real`).
 
 Hypotheses: `trace_sound`'s, and `hTab`, `hComp`, `hPerm`: the sponge table's and the companions'
 records are records of witnesses of `keccakSponge64Circuit rounds dom`, and every permutation

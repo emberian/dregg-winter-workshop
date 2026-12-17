@@ -108,7 +108,7 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
   | hash c ins =>
     simp only [estep, hashOp]
     split
-    · exact ⟨[(.hash (ins.map es.v), es.reply)], rfl⟩
+    · exact ⟨[(.hash (ins.map es.v) 4, es.reply)], rfl⟩
     · exact ⟨[], hnil es.log⟩
   | call c k a0 a1 cs adj =>
     simp only [estep, callOp]
@@ -121,7 +121,7 @@ theorem estep_log_extends (es : ESt) (op : SOp) (h : op.noField = true) :
     · exact ⟨[(.call (BitVec.ofNat 64 src) (es.v a0) (es.v a1) es.fuel (cs.map es.v), es.reply)], rfl⟩
     · exact ⟨[], hnil es.log⟩
   | hashAl ins nout =>
-    exact ⟨[(.hash (ins.map es.v), es.reply)], rfl⟩
+    exact ⟨[(.hash (ins.map es.v) nout, es.reply)], rfl⟩
   | look c src pos a0 a1 cs =>
     simp only [estep, lookOp]
     split
@@ -725,20 +725,17 @@ theorem bwp_hash8W {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     SemBWP mem sponge CallOk V g gVal n es (hash8W w0 w1 w2 w3 w4 w5 w6 w7) (fun out n' _ =>
       n < n' ∧ out.1.id < n' ∧ out.2.1.id < n' ∧ out.2.2.1.id < n' ∧ out.2.2.2.id < n' ∧
       (gVal = true →
-        ∃ rep : Reply,
-          sponge ([V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] ++ rep) ∧
-          V out.1.id = rep.getD 0 0#64 ∧
-          V out.2.1.id = rep.getD 1 0#64 ∧
-          V out.2.2.1.id = rep.getD 2 0#64 ∧
-          V out.2.2.2.id = rep.getD 3 0#64)) := ⟨by
+        sponge ([V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] ++
+          [V out.1.id, V out.2.1.id, V out.2.2.1.id, V out.2.2.2.id]))) := ⟨by
   intro hlen hg hgVal hAg hSt hLog
   obtain ⟨hn', o0, o1, o2, o3, hT, _⟩ := (wp_hash8W h0 h1 h2 h3 h4 h5 h6 h7).hold hlen hg hgVal hAg hSt
   refine ⟨hn', o0, o1, o2, o3, fun hgT => ?_⟩
   obtain ⟨hlogEq, v0, v1, v2, v3⟩ := hT hgT
-  have hmem : (.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id], es.reply) ∈
+  have hmem : (.hash [V w0.id, V w1.id, V w2.id, V w3.id, V w4.id, V w5.id, V w6.id, V w7.id] 4, es.reply) ∈
       (evalSOps (runSem (hash8W w0 w1 w2 w3 w4 w5 w6 w7) g n).2.2 es).log := by
     rw [hlogEq]; exact List.mem_append_right _ List.mem_cons_self
-  exact ⟨es.reply, (hLog _ hmem).1, v0, v1, v2, v3⟩⟩
+  rw [v0, v1, v2, v3]
+  exact replyOk_hash4 (hLog _ hmem).1⟩
 
 /-- Direct cross-region `callW` rule: discharges callee `CallOk` (`Contracts`) automatically! -/
 theorem bwp_callW {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
@@ -1631,8 +1628,7 @@ theorem opsBWPEnv_hash {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop
     (hc : t.get c = vc) (hins : ins.map t.get = vins)
     {ops : List SOp} (hNoF : ∀ op ∈ ops, op.noField = true)
     (hk : ∀ o0 o1 o2 o3 : BitVec 64,
-      (vc.getLsbD 0 = true → ∃ rep : Reply, sponge (vins ++ rep) ∧
-        o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧ o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) →
+      (vc.getLsbD 0 = true → sponge (vins ++ [o0, o1, o2, o3])) →
       (vc.getLsbD 0 = false → o0 = 0#64 ∧ o1 = 0#64 ∧ o2 = 0#64 ∧ o3 = 0#64) →
       OpsBWPEnv mem sponge CallOk ops
         ((((t.set n o0).set (n + 1) o1).set (n + 2) o2).set (n + 3) o3) (n + 4) fuel Post) :
@@ -1671,17 +1667,15 @@ theorem opsBWPEnv_hash {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop
       simp [es₁, estep, hashOp, hrF, ESt.pushAll, hFuel]
     · have hrT : es.runs (es.v c) = true := hruns.trans hb
       simp [es₁, estep, hashOp, hrT, ESt.pushAll, ESt.ask, hFuel]
-  have hT : vc.getLsbD 0 = true → ∃ rep : Reply, sponge (vins ++ rep) ∧
-      o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧ o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64 := by
+  have hT : vc.getLsbD 0 = true → sponge (vins ++ [o0, o1, o2, o3]) := by
     intro hb
     have hrT : es.runs (es.v c) = true := hruns.trans hb
-    have hm : (.hash vins, es.reply) ∈ es₁.log := by
+    have hm : (.hash vins 4, es.reply) ∈ es₁.log := by
       simp [es₁, estep, hashOp, hrT, hmap, ESt.pushAll, ESt.ask]
-    exact ⟨es.reply, (hLog₁ _ hm).1,
-      by dsimp only [o0]; rw [ite_eq_left hb],
-      by dsimp only [o1]; rw [ite_eq_left hb],
-      by dsimp only [o2]; rw [ite_eq_left hb],
-      by dsimp only [o3]; rw [ite_eq_left hb]⟩
+    have h4 := replyOk_hash4 (hLog₁ _ hm).1
+    dsimp only [o0, o1, o2, o3]
+    simp only [hb, ↓reduceIte]
+    exact h4
   have hF : vc.getLsbD 0 = false → o0 = 0#64 ∧ o1 = 0#64 ∧ o2 = 0#64 ∧ o3 = 0#64 :=
     fun hb => by dsimp only [o0, o1, o2, o3]; rw [hb]; simp
   have hE1 := envMatches_push hlen hEnv o0
@@ -2140,8 +2134,7 @@ theorem opsBWP_hash {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop}
     {c : Nat} {ins : List Nat} {vc : BitVec 64} {vins : List (BitVec 64)}
     (hc : t.get c = vc) (hins : ins.map t.get = vins) {ops : List SOp}
     (hk : ∀ o0 o1 o2 o3 : BitVec 64,
-      (vc.getLsbD 0 = true → ∃ rep : Reply, sponge (vins ++ rep) ∧
-        o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧ o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) →
+      (vc.getLsbD 0 = true → sponge (vins ++ [o0, o1, o2, o3])) →
       (vc.getLsbD 0 = false → o0 = 0#64 ∧ o1 = 0#64 ∧ o2 = 0#64 ∧ o3 = 0#64) →
       OpsBWP mem sponge CallOk ops
         ((((t.set n o0).set (n + 1) o1).set (n + 2) o2).set (n + 3) o3) (n + 4) fuel Post) :
@@ -2156,8 +2149,7 @@ theorem opsBWP_hash_on {mem : Heap} {sponge : SpongeRel} {CallOk : SRec → Prop
     (hc : t.get c = vc) (hins : ins.map t.get = vins)
     (hOn : vc.getLsbD 0 = true) {ops : List SOp}
     (hk : ∀ o0 o1 o2 o3 : BitVec 64,
-      (∃ rep : Reply, sponge (vins ++ rep) ∧
-        o0 = rep.getD 0 0#64 ∧ o1 = rep.getD 1 0#64 ∧ o2 = rep.getD 2 0#64 ∧ o3 = rep.getD 3 0#64) →
+      sponge (vins ++ [o0, o1, o2, o3]) →
       OpsBWP mem sponge CallOk ops
         ((((t.set n o0).set (n + 1) o1).set (n + 2) o2).set (n + 3) o3) (n + 4) fuel Post) :
     OpsBWP mem sponge CallOk (.hash c ins :: ops) t n fuel Post :=
@@ -2746,17 +2738,9 @@ private partial def buildOpsBWPProof
         if vinsArr.any (isMaskLetVar lctx) then pure (mkMapGetEnvProof tCur insIdxs vars)
         else mkEqRefl vinsExpr
       let z := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)
-      let repTy := mkConst ``Reply
-      let mkSpongeBody (o0 o1 o2 o3 : Expr) : MetaM Expr :=
-        withLocalDeclD `rep repTy fun rep => do
-          let sp ← mkAppM ``HAppend.hAppend #[vinsExpr, rep]
-          let spOk := mkApp sponge sp
-          let e0 ← mkEq o0 (← mkAppM ``List.getD #[rep, mkNatLit 0, z])
-          let e1 ← mkEq o1 (← mkAppM ``List.getD #[rep, mkNatLit 1, z])
-          let e2 ← mkEq o2 (← mkAppM ``List.getD #[rep, mkNatLit 2, z])
-          let e3 ← mkEq o3 (← mkAppM ``List.getD #[rep, mkNatLit 3, z])
-          let body := mkApp2 (mkConst ``And) spOk (mkApp2 (mkConst ``And) e0 (mkApp2 (mkConst ``And) e1 (mkApp2 (mkConst ``And) e2 e3)))
-          mkAppM ``Exists #[← mkLambdaFVars #[rep] body]
+      let mkSpongeBody (o0 o1 o2 o3 : Expr) : MetaM Expr := do
+        let sp ← mkAppM ``HAppend.hAppend #[vinsExpr, mkListExpr bv64 #[o0, o1, o2, o3]]
+        return mkApp sponge sp
       if let some rflOn := lookupTruePf? vc then
         withLocalDeclD (Name.mkSimple s!"v{nCur}") bv64 fun o0 => do
           withLocalDeclD (Name.mkSimple s!"v{nCur + 1}") bv64 fun o1 => do

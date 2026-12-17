@@ -10,7 +10,8 @@ module gives the source program a meaning and proves the circuit has no other.
    an oracle trace: the replies, in order, to the queries the program makes (`Query`: a call
    `(callee, arg0, arg1, fuel)` answered by `(ret0, fuel_out, status)`, an arena read of a cell
    answered by its `(fst, snd)`, an allocation of one or two pair cells answered by the pointer, a
-   sponge instance answered by its four output words). It returns `ret0`, `fuel_out`, `status` and
+   sponge instance answered by its output words, as many as the query names: four for a one-block
+   hash, 25 for a permutation). It returns `ret0`, `fuel_out`, `status` and
    the log of `(query, reply)` pairs it made. An effect runs when its condition's bit 0 is set and
    the status is `0`; a callee's nonzero status becomes the caller's.
 2. **Refinement (`compile_refines`).** For every `src` and every assignment satisfying
@@ -68,7 +69,11 @@ inductive Query where
   | call (callee arg0 arg1 fuel : BitVec 64) (carry : List (BitVec 64))
   | read (cell : BitVec 64)
   | alloc (cells : List (BitVec 64 × BitVec 64))
-  | hash (ins : List (BitVec 64))
+  /-- A sponge instance on the input words `ins`, answered by its `nout` output words: four for a
+  one-block hash (`SOp.hash`), the port's output count for an aligned one (`SOp.hashAl`; 25 for a
+  permutation). The width is part of the query because the links fix it: a lookup hash port holds
+  a 12-word sponge record, an aligned port its companion's entry or a 50-word permutation. -/
+  | hash (ins : List (BitVec 64)) (nout : Nat)
   /-- A keyed static read: the lane of region `region` that ran on `(arg0, arg1)` and `carry`,
   answered by its record's `fuel_in, ret0, fuel_out, status`. -/
   | look (region arg0 arg1 : BitVec 64) (carry : List (BitVec 64))
@@ -82,7 +87,7 @@ inductive Query where
   deriving DecidableEq, Repr
 
 /-- A reply: `(ret0, fuel_out, status)` to a call, `(fst, snd)` to a read, the pointer to an
-allocation, the four output words to a hash. -/
+allocation, the `nout` output words to a hash. -/
 abbrev Reply := List (BitVec 64)
 
 def maskOf (b : Bool) : BitVec 64 := if b then BitVec.allOnes 64 else 0#64
@@ -133,13 +138,13 @@ def hashReadOp (en : Bool) (p : BitVec 64) (es : ESt) : ESt :=
   else es.pushAll [0#64, 0#64, 0#64, 0#64]
 
 def hashOp (en : Bool) (ins : List (BitVec 64)) (es : ESt) : ESt :=
-  if en then (es.ask (.hash ins)).pushAll
+  if en then (es.ask (.hash ins 4)).pushAll
       [es.reply.getD 0 0#64, es.reply.getD 1 0#64, es.reply.getD 2 0#64, es.reply.getD 3 0#64]
   else es.pushAll [0#64, 0#64, 0#64, 0#64]
 
 /-- An aligned hash: asked in every lane, whatever the status. -/
 def hashAlOp (ins : List (BitVec 64)) (nout : Nat) (es : ESt) : ESt :=
-  (es.ask (.hash ins)).pushAll ((List.range nout).map fun i => es.reply.getD i 0#64)
+  (es.ask (.hash ins nout)).pushAll ((List.range nout).map fun i => es.reply.getD i 0#64)
 
 /-- A call with the running fuel: the reply's `fuel_out` becomes the running fuel and its status
 the caller's. -/
@@ -255,10 +260,10 @@ def portQR (w : Nat → BitVec 64) : Effect → Option (Query × Reply)
   | .read en a f s => if w en = BitVec.allOnes 64 then some (.read (w a), [w f, w s]) else none
   | .alloc en ptr cells => if w en = BitVec.allOnes 64 then
       some (.alloc (cells.map fun c => (w c.2.1, w c.2.2)), [w ptr]) else none
-  | .hash en ins outs => if w en = BitVec.allOnes 64 then some (.hash (ins.map w), outs.map w) else none
+  | .hash en ins outs => if w en = BitVec.allOnes 64 then some (.hash (ins.map w) outs.length, outs.map w) else none
   | .mul .. => none
   | .field .. => none
-  | .hashAl ins outs => some (.hash (ins.map w), outs.map w)
+  | .hashAl ins outs => some (.hash (ins.map w) outs.length, outs.map w)
   | .look p => if w p.en = BitVec.allOnes 64 then
       (if p.keyed then
         some (.look (w p.region) ((p.vals.map w).getD 0 0#64) ((p.vals.map w).getD 1 0#64) ((p.vals.map w).drop 6),
@@ -1007,7 +1012,7 @@ theorem sim_hash (w : Nat → BitVec 64) (c : WordLin) (ins : List WordLin) (st 
   | true =>
     rw [hb] at hen1 henL
     have hq : portQR w (Effect.hash en iw [S.next, S.next + 1, S.next + 2, S.next + 3]) =
-        some (.hash (ins.map fun l => l.eval w), [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)]) := by
+        some (.hash (ins.map fun l => l.eval w) 4, [w S.next, w (S.next + 1), w (S.next + 2), w (S.next + 3)]) := by
       simp [portQR, hen1, maskOf_true, hv]
     simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
       List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
@@ -1150,7 +1155,7 @@ theorem sim_hashAl (w : Nat → BitVec 64) (ins : List WordLin) (nout : Nat) (st
   have hv := hmv (by rw [← hrows]; exact hr)
   refine ⟨_, he, fun es T hrel hrs => ?_⟩
   have hq : portQR w (Effect.hashAl (matList ins st).1 ((List.range nout).map fun i => (matList ins st).2.next + i)) =
-      some (.hash (ins.map fun l => l.eval w), ((List.range nout).map fun i => (matList ins st).2.next + i).map w) := by
+      some (.hash (ins.map fun l => l.eval w) nout, ((List.range nout).map fun i => (matList ins st).2.next + i).map w) := by
     simp [portQR, hv]
   simp only [List.reverse_cons, List.reverse_nil, List.nil_append, List.filterMap_cons, hq,
     List.filterMap_nil, List.map_cons, List.map_nil, List.singleton_append] at hrs
@@ -2082,20 +2087,34 @@ def callRec (qr : Query × Reply) : Option SRec :=
   | _ => none
 
 /-- A reply the heap and the sponge allow: a read returns the cell's pair, an allocation a pointer
-`p` whose cells `p ^ i` hold the pairs written, a hash outputs the sponge allows on its inputs.
-Calls and static reads are answered by records (`Runs`). -/
+`p` whose cells `p ^ i` hold the pairs written, a hash the `nout` output words the sponge allows on
+its inputs. Calls and static reads are answered by records (`Runs`). -/
 def ReplyOk (heap : BitVec 64 → BitVec 64 × BitVec 64) (sponge : List (BitVec 64) → Prop) :
     Query × Reply → Prop
   | (.read cell, r) => r = [(heap cell).1, (heap cell).2]
   | (.alloc cells, r) => ∃ p, r = [p] ∧ ∀ (i : Nat) (c : BitVec 64 × BitVec 64), cells[i]? = some c →
       heap (p ^^^ BitVec.ofNat 64 i) = c
-  | (.hash ins, r) => sponge (ins ++ r)
+  | (.hash ins nout, r) => r.length = nout ∧ sponge (ins ++ r)
   | (.call .., _) => True
   | (.look .., _) => True
   | (.peek .., _) => True
   | (.table tbl k, r) => ∃ j < tbl.length, k = BitVec.ofNat 64 j ∧ r = tbl.getD j []
   | (.block c ins, r) => ∃ v, c.Sat v ∧ (∀ i < c.inputWords, v i = ins.getD i 0#64) ∧
       r = (List.range c.outputWords).map fun j => v (c.outputOffset + j)
+
+/-- A reply of four words is its four words. -/
+theorem reply_eq_four {r : Reply} (h : r.length = 4) :
+    r = [r.getD 0 0#64, r.getD 1 0#64, r.getD 2 0#64, r.getD 3 0#64] := by
+  match r, h with
+  | [_, _, _, _], _ => rfl
+
+/-- **A one-block hash reply that `ReplyOk` allows** is four words the sponge allows after the
+inputs: the region's four output words (`hashOp` reads `getD 0..3`) are the reply itself. -/
+theorem replyOk_hash4 {heap : BitVec 64 → BitVec 64 × BitVec 64} {sponge : List (BitVec 64) → Prop}
+    {ins r : List (BitVec 64)} (h : ReplyOk heap sponge (.hash ins 4, r)) :
+    sponge (ins ++ [r.getD 0 0#64, r.getD 1 0#64, r.getD 2 0#64, r.getD 3 0#64]) := by
+  obtain ⟨hl, hs⟩ := h
+  rwa [← reply_eq_four hl]
 
 /-- **A region of a book runs.** Record `r` is a run of the book's region named by `r.region`
 on `(arg0, arg1, fuel_in)` and its carried inputs: for some replies, the evaluator returns `r`'s
