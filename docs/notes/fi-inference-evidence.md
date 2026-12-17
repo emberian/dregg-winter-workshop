@@ -70,8 +70,7 @@ from the accepted public statement, verifier key digest, statements root,
 tier, count, proof bytes and a digest of the exact ordered routing frames.
 Exclude discovery messages and all private custody state. Pin the expected
 pool root and channel nullifier independently before service. Recompute the
-settlement binding and public inputs as in the [independent ledger checker](../../scripts/check-earned-exit.py),
-then run the registered D12 verifier. Test that mutating a public word, the
+settlement binding and public inputs, then run the registered D12 verifier. Test that mutating a public word, the
 memo digest or a proof byte fails.
 
 The D12 statement hides the split. Establishing the exact payout requires
