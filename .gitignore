@@ -459,8 +459,10 @@ dreggference/web/public/*.wasm
 
 # emit-all (panzk): written by scripts/emit-all, listed in scripts/artifacts.tsv
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_cert_482658308_notarize.wit
+/dsig-v2/crates/dsig-sidecar/circuits/alpenglow_cert_482658395_notarize.wit
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_keys_1117.wit
 /dsig-v2/crates/dsig-sidecar/circuits/alpenglow_pairing_482658308_notarize.wit
+/dsig-v2/crates/dsig-sidecar/circuits/alpenglow_pairing_482658395_notarize.wit
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/chacha20_block.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/digest50_climb.sembook
 /panzk/crates/panzk-zkvm/artifacts/sem_vm/dynamic_dispatch.sembook
