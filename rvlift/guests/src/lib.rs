@@ -1,35 +1,70 @@
-#![no_std]
-// Minimal runtime for the census guests: _start sets sp/gp, calls main, exits through ecall.
-// ecall a7=93: exit(a0). a7=0x100: region marker a0. a7=64: write(fd=a0, ptr=a1, len=a2).
-use core::arch::asm;
+//! Runtime of the rvlift benchmark guests.
+//!
+//! On the zkVM targets (`riscv64im-succinct-zkvm-elf`, `riscv32im-succinct-zkvm-elf`), `_start`
+//! sets `sp` and calls the guest; the calls are ECALLs of the ABI of `RvLift.Isa.Exec`:
+//! `a7 = 93` exit(a0), `a7 = 64` write(fd = a0 = 1, ptr = a1, len = a2), `a7 = 0x100` marker(a0),
+//! which delimits the measured region. On any other target the same guests run natively
+//! (standard output, process exit status), which gives their expected outputs.
+#![cfg_attr(target_os = "zkvm", no_std)]
 
-#[inline(always)]
-pub fn exit(code: usize) -> ! {
-    unsafe { asm!("ecall", in("a0") code, in("a7") 93usize, options(noreturn)) }
+#[cfg(target_os = "zkvm")]
+mod rt {
+    use core::arch::asm;
+
+    #[inline(always)]
+    pub fn exit(code: usize) -> ! {
+        unsafe { asm!("ecall", in("a0") code, in("a7") 93usize, options(noreturn)) }
+    }
+    #[inline(always)]
+    pub fn marker(id: usize) {
+        unsafe { asm!("ecall", in("a0") id, in("a7") 0x100usize) }
+    }
+    pub fn write(bytes: &[u8]) {
+        unsafe { asm!("ecall", in("a0") 1usize, in("a1") bytes.as_ptr(), in("a2") bytes.len(), in("a7") 64usize) }
+    }
+
+    #[panic_handler]
+    fn panic(_: &core::panic::PanicInfo) -> ! {
+        exit(101)
+    }
 }
-#[inline(always)]
-pub fn marker(id: usize) {
-    unsafe { asm!("ecall", in("a0") id, in("a7") 0x100usize) }
+
+#[cfg(not(target_os = "zkvm"))]
+mod rt {
+    pub fn exit(code: usize) -> ! {
+        std::process::exit(code as i32)
+    }
+    pub fn marker(_id: usize) {}
+    pub fn write(bytes: &[u8]) {
+        use std::io::Write;
+        std::io::stdout().write_all(bytes).unwrap();
+    }
 }
-pub fn write(bytes: &[u8]) {
-    unsafe { asm!("ecall", in("a0") 1usize, in("a1") bytes.as_ptr(), in("a2") bytes.len(), in("a7") 64usize) }
-}
+
+pub use rt::{exit, marker, write};
+
 pub fn write_hex(bytes: &[u8]) {
     let hex = b"0123456789abcdef";
     let mut buf = [0u8; 2];
-    for b in bytes { buf[0] = hex[(b >> 4) as usize]; buf[1] = hex[(b & 15) as usize]; write(&buf); }
+    for b in bytes {
+        buf[0] = hex[(b >> 4) as usize];
+        buf[1] = hex[(b & 15) as usize];
+        write(&buf);
+    }
     write(b"\n");
 }
+
 /// Opaque value so the optimiser cannot fold the benchmark away.
 #[inline(always)]
-pub fn opaque<T>(x: T) -> T { core::hint::black_box(x) }
+pub fn opaque<T>(x: T) -> T {
+    core::hint::black_box(x)
+}
 
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! { exit(101) }
-
+/// The guest's entry: `entry!(run)` with `fn run() -> usize` returning the exit code.
 #[macro_export]
 macro_rules! entry {
-    ($main:path) => {
+    ($run:path) => {
+        #[cfg(target_os = "zkvm")]
         core::arch::global_asm!(
             ".section .text._start",
             ".global _start",
@@ -40,7 +75,14 @@ macro_rules! entry {
             "ecall",
             m = sym __rv_main,
         );
+        #[cfg(target_os = "zkvm")]
         #[no_mangle]
-        extern "C" fn __rv_main() -> usize { $main() }
+        extern "C" fn __rv_main() -> usize {
+            $run()
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        fn main() {
+            $crate::exit($run())
+        }
     };
 }
