@@ -1,6 +1,7 @@
-//! Local computation control for the registered recursive examples.
+//! Local computation control for the registered recursive examples: the
+//! node's replay of one block from its advice, digest included.
 //! Run from the workspace root with the optimized test profile.
-use panzk_zkvm::word_ivc::WordIvc;
+use panzk_zkvm::word_ivc::{Tip, WordIvc};
 use std::{hint::black_box, time::Instant};
 fn main() {
     for (name, k, advice, idx, count) in [
@@ -17,18 +18,17 @@ fn main() {
             .join("../../../dsig-v2/crates/dsig-sheetpan/descriptors");
         let bytes = std::fs::read(base.join(format!("transition_{name}.wprg"))).unwrap();
         let app = WordIvc::register(&bytes, k, &idx).unwrap();
-        let mut state = [1, 17, 23, 41];
-        let first = app.check_block(state, &advice).unwrap();
+        let mut tip = Tip::genesis(vec![1, 17, 23, 41]);
+        let first = app.check_block(&tip, &advice).unwrap();
         let start = Instant::now();
         for _ in 0..count {
-            state = app
-                .check_block(black_box(state), black_box(&advice))
-                .unwrap();
+            tip = app.check_block(black_box(&tip), black_box(&advice)).unwrap();
         }
         println!(
-            "{name} k={k} native Replay+check per block {:?} first={first:?} last={:?}",
+            "{name} k={k} native Replay+check per block {:?} first={:?} last={:?}",
             start.elapsed() / count,
-            black_box(state)
+            first.state,
+            black_box(tip.state)
         );
     }
 }
