@@ -111,7 +111,7 @@
 //! it by the committed input and output words). Positions of an instance's words:
 //! [`ArxCo::word_position`].
 
-use dsig_binfield::ext::dot;
+use dsig_binfield::ext::{dot, mul_add_slice};
 use dsig_binfield::poly::{WordBitMap, eq_table, transpose64};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::{BinExt, BinTranscript};
@@ -633,15 +633,23 @@ impl ArxProgram {
     /// of slot word `k`, bit `b`.
     fn slot_weights(&self, bitw: &[BinExt; BITS], h: usize, eq_k: &[BinExt], sides: [BinExt; 3]) -> (Vec<BinExt>, BinExt) {
         let w = self.width;
-        let eq_b = |k: usize| &bitw[64 * (k & 1) + h * w..][..w];
         let [sa, sb, sc] = sides;
+        // The bit weights times each side (and times the sum of the sides, for the carry shift
+        // `L = c << 1` that enters all three), so a constraint's seed is one scaled add of `w`
+        // products per side that is not zero.
+        let scaled = |x: BinExt| -> Option<Vec<BinExt>> { (x != BinExt::ZERO).then(|| bitw.iter().map(|&b| x * b).collect()) };
+        let [wa, wb, wc, wl] = [sa, sb, sc, sa ^ sb ^ sc].map(scaled);
+        let at = |k: usize| 64 * (k & 1) + h * w;
+        let seed = |side: &Option<Vec<BinExt>>, ek: BinExt, k: usize, out: &mut [BinExt]| {
+            if let Some(sw) = side {
+                mul_add_slice(ek, &sw[at(k)..at(k) + w], out);
+            }
+        };
         let regs = self.inputs + self.ops.len();
         let mut wr = vec![BinExt::ZERO; regs * w];
         let mut ws = vec![BinExt::ZERO; 1 << self.slot_vars()];
         let mut cst = BinExt::ZERO;
         let adv_at = |a: usize| (self.inputs + a) * w;
-        let mut e = vec![BinExt::ZERO; w];
-        let mut tmp = vec![BinExt::ZERO; w];
         // Constraint contributions.
         for (n, op) in self.ops.iter().enumerate() {
             let a = self.advice_of[n];
@@ -652,41 +660,37 @@ impl ArxProgram {
             if ek == BinExt::ZERO {
                 continue;
             }
-            let eb = eq_b(a);
-            for b in 0..w {
-                e[b] = ek * eb[b];
-            }
             let pa = adv_at(a);
             match op {
                 ArxOp::Add(..) | ArxOp::AddC(..) => {
                     let i = match op {
                         ArxOp::Add(i, j) => {
-                            add_scaled(&e, sb, &mut wr[j * w..(j + 1) * w]);
+                            seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
                             *i
                         }
                         ArxOp::AddC(i, c) => {
-                            cst ^= sb * const_dot(&e, *c);
+                            if let Some(sw) = &wb {
+                                cst ^= ek * const_dot(&sw[at(a)..at(a) + w], *c);
+                            }
                             *i
                         }
                         _ => unreachable!(),
                     };
-                    add_scaled(&e, sa, &mut wr[i * w..(i + 1) * w]);
-                    // C = c ^ L, and L = c << 1 enters all three sides.
-                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
-                    let s = sa ^ sb ^ sc;
-                    for b in 0..w {
-                        tmp[b] = s * e[b];
+                    seed(&wa, ek, a, &mut wr[i * w..(i + 1) * w]);
+                    // C = c ^ L, and L = c << 1 enters all three sides: `ws[pa + b] += e[b + 1]`.
+                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
+                    if let Some(sw) = &wl {
+                        mul_add_slice(ek, &sw[at(a) + 1..at(a) + w], &mut ws[pa..pa + w - 1]);
                     }
-                    add_shl1_transpose(&tmp, &mut ws[pa..pa + w]);
                 }
                 ArxOp::AndX(i, j, _) => {
-                    add_scaled(&e, sa, &mut wr[i * w..(i + 1) * w]);
-                    add_scaled(&e, sb, &mut wr[j * w..(j + 1) * w]);
-                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
+                    seed(&wa, ek, a, &mut wr[i * w..(i + 1) * w]);
+                    seed(&wb, ek, a, &mut wr[j * w..(j + 1) * w]);
+                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
                 }
                 ArxOp::Copy(i) => {
-                    add_scaled(&e, sc, &mut ws[pa..pa + w]);
-                    add_scaled(&e, sc, &mut wr[i * w..(i + 1) * w]);
+                    seed(&wc, ek, a, &mut ws[pa..pa + w]);
+                    seed(&wc, ek, a, &mut wr[i * w..(i + 1) * w]);
                 }
                 ArxOp::Mul(..) | ArxOp::MulHi(..) => {}
                 ArxOp::Lin(..) => unreachable!(),
@@ -699,13 +703,9 @@ impl ArxProgram {
             if ek == BinExt::ZERO {
                 continue;
             }
-            let eb = eq_b(k);
-            for b in 0..w {
-                e[b] = sc * ek * eb[b];
-            }
             let p = out_at + q * w;
-            ws[p..p + w].iter_mut().zip(&e).for_each(|(x, &v)| *x ^= v);
-            wr[o * w..(o + 1) * w].iter_mut().zip(&e).for_each(|(x, &v)| *x ^= v);
+            seed(&wc, ek, k, &mut ws[p..p + w]);
+            seed(&wc, ek, k, &mut wr[o * w..(o + 1) * w]);
         }
         // The reverse pass.
         for n in (0..self.ops.len()).rev() {
@@ -1505,21 +1505,13 @@ impl Coprocessor for ArxCo<'_> {
             }
             sum
         };
-        let n_a = 1usize << (sa + hv);
-        let mut tables = vec![ws_a, combine(&xs_a, &scal_s), wt_a, combine(&ta, &scal_t)];
+        let mut products = vec![[ws_a, combine(&xs_a, &scal_s)], [wt_a, combine(&ta, &scal_t)]];
         if sb.is_some() {
-            for mut t in [ws_b, combine(&xs_b, &scal_s), wt_b, combine(&tb, &scal_t)] {
-                t.resize(n_a, BinExt::ZERO);
-                tables.push(t);
-            }
+            products.push([ws_b, combine(&xs_b, &scal_s)]);
+            products.push([wt_b, combine(&tb, &scal_t)]);
         }
         let mut positions = Vec::with_capacity(sa + hv);
-        let (rho, _) = dsig_field::sumcheck::prove_multivariate_with(
-            tables,
-            2,
-            |t| t.chunks_exact(2).fold(BinExt::ZERO, |acc, pair| acc + pair[0] * pair[1]),
-            tx.rounds(LABEL_POSITIONS, &mut positions),
-        );
+        let rho = positions_sumcheck(products, sa + hv, tx.rounds(LABEL_POSITIONS, &mut positions));
         let eq_a = eq_table(&rho);
         let eq_b = sb.map(|sb| eq_table(&rho[..sb + hv]));
         let mut values = Vec::with_capacity(self.values_per_part() * self.parts.len());
@@ -1610,6 +1602,76 @@ impl Coprocessor for ArxCo<'_> {
         }
         Ok(self.claims(layout, &rho, s_g, tau_g, &values))
     }
+}
+
+/// The positions sum-check: `sum_x sum_p W_p(x) X_p(x)` over `vars` variables, product `p` a pair
+/// of tables of `2^v_p` entries (`v_p <= vars`) zero-extended to `vars` variables. Each round sends
+/// `[s(0), s(node 2)]` of its polynomial of degree two, exactly as
+/// [`dsig_field::sumcheck::prove_multivariate_with`] does on the zero-extended tables: a table is
+/// held with its lowest unbound variable as its top index bit (bit-reversed once), so a round's
+/// sums are dot products of contiguous halves and its fold one pass, and a zero-extended table is
+/// never padded (once bound to one entry `v` it pairs with zero: `v (1 + X)` along the round).
+fn positions_sumcheck(products: Vec<[Vec<BinExt>; 2]>, vars: usize, mut send: impl FnMut(&[BinExt]) -> BinExt) -> Vec<BinExt> {
+    let reversed = |t: Vec<BinExt>| -> Vec<BinExt> {
+        let v = t.len().trailing_zeros();
+        assert!(t.len().is_power_of_two() && v as usize <= vars, "a table of at most 2^vars entries");
+        if v == 0 {
+            return t;
+        }
+        (0..t.len()).map(|i| t[i.reverse_bits() >> (usize::BITS - v)]).collect()
+    };
+    let mut products: Vec<[Vec<BinExt>; 2]> = products.into_iter().map(|[w, x]| [reversed(w), reversed(x)]).collect();
+    use dsig_field::field::Field as _;
+    let node2 = BinExt::domain_node(2);
+    let one2 = BinExt::ONE ^ node2;
+    const CHUNK: usize = 1 << 10;
+    let mut point = Vec::with_capacity(vars);
+    for _ in 0..vars {
+        let (mut s0, mut s2) = (BinExt::ZERO, BinExt::ZERO);
+        for [w, x] in &products {
+            let half = w.len() / 2;
+            if half == 0 {
+                let p = w[0] * x[0];
+                s0 ^= p;
+                s2 ^= p * one2 * one2;
+                continue;
+            }
+            let (w0, w1) = w.split_at(half);
+            let (x0, x1) = x.split_at(half);
+            let (a, b) = par::fold_range(
+                half.div_ceil(CHUNK),
+                1,
+                || (BinExt::ZERO, BinExt::ZERO),
+                |(a, b), c| {
+                    let r = c * CHUNK..(c * CHUNK + CHUNK).min(half);
+                    let at2 = |lo: &[BinExt], hi: &[BinExt]| -> Vec<BinExt> {
+                        lo.iter().zip(hi).map(|(&l, &h)| l ^ (l ^ h).mul_node(2)).collect()
+                    };
+                    let (wa, xa) = (at2(&w0[r.clone()], &w1[r.clone()]), at2(&x0[r.clone()], &x1[r.clone()]));
+                    (a ^ dot(&w0[r.clone()], &x0[r]), b ^ dot(&wa, &xa))
+                },
+                |p, q| (p.0 ^ q.0, p.1 ^ q.1),
+            );
+            s0 ^= a;
+            s2 ^= b;
+        }
+        let r = send(&[s0, s2]);
+        for t in products.iter_mut().flatten() {
+            let half = t.len() / 2;
+            if half == 0 {
+                t[0] *= BinExt::ONE ^ r;
+                continue;
+            }
+            let (lo, hi) = t.split_at_mut(half);
+            par::for_each_chunk_mut(lo, CHUNK, |off, part| {
+                let d: Vec<BinExt> = part.iter().zip(&hi[off..off + part.len()]).map(|(&l, &h)| l ^ h).collect();
+                dsig_binfield::ext::mul_add_slice(r, &d, part);
+            });
+            t.truncate(half);
+        }
+        point.push(r);
+    }
+    point
 }
 
 /// A pointer that tasks writing disjoint ranges share.
