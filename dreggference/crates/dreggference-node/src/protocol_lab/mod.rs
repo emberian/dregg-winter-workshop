@@ -31,6 +31,7 @@ mod market;
 pub mod naming;
 pub mod poa;
 mod toolcalls;
+mod toolcall_episode;
 mod projection;
 mod tab;
 pub mod zolean;
