@@ -1,6 +1,7 @@
 // The proof artifacts the bench shows, in one place: what each establishes,
 // whether a verifier for it runs in this browser, and the measurement that
 // was recorded where it does not. The Desk and the Proofs gallery read this.
+import { SITE, captured, solanaName, type CaptureRecord, type CaptureRole } from "../site";
 export type ProofRecord = {
   id: string;
   /** Short name for a fact row. */
@@ -22,44 +23,50 @@ export type ProofRecord = {
   gap?: string;
   /** Size of the artifact in bytes (all proofs, when there are several). */
   bytes?: number;
-  /** A captured Devnet transaction whose proofs the gallery verifies here
-   *  (`signature` in verify-here.ts names the transaction). */
-  verify?: "transfer" | "funded-swap" | "payword" | "fill";
+  /** The recorded settlement whose proofs the gallery verifies here
+   *  (verify-here.ts reads its signature from the deployment's captures). */
+  verify?: CaptureRole;
 };
 
+const number = (n: number) => n.toLocaleString("en-US");
+const shortSig = (sig: string) => sig.slice(0, 8) + "…" + sig.slice(-8);
+const kindName: Record<string, string> = { transfer: "Proof", funding: "Funding proof", fill: "Fill proof", payword: "Proof" };
+
+// A Solana card reads every number from the capture recorded on this build's deployment
+// (public/captures/<network>/captures.json); without one it says nothing was recorded.
+function solanaRecord(role: CaptureRole, id: string, what: string, title: string, statement: (r: CaptureRecord) => string,
+    unrecorded: string): ProofRecord {
+  const r = captured(role), where = solanaName();
+  if (!r) return {
+    id, short: what, title: title + " on " + where, headline: "not recorded on this deployment", status: "unmeasured",
+    statement: unrecorded, numbers: [["Parameters", "Everyday80"]], source: "scripts/rebuild-proof-history.mjs",
+    gap: "No " + what.toLowerCase() + " was recorded on this deployment, so there is nothing here to verify.",
+  };
+  const bytes = r.proofs.reduce((n, p) => n + p.bytes, 0);
+  const dir = "public/captures/" + SITE.network + "/";
+  return {
+    id, short: what, title: title + " on " + where,
+    headline: (r.proofs.length > 1 ? r.proofs.length + " proofs · " : "") + number(bytes) + " B · verified here", status: "browser",
+    statement: statement(r),
+    numbers: [...r.proofs.map(p => [kindName[p.kind]!, number(p.bytes) + " B"] as [string, string]),
+      ["Compute units", number(r.cu)], ["Parameters", "Everyday80"]],
+    source: dir + [r.file, ...r.proofs.map(p => p.file)].join(", ") + "; transaction " + shortSig(r.signature),
+    href: "#explorer/" + r.signature, bytes, verify: role,
+  };
+}
+
 export const proofRecords: ProofRecord[] = [
-  {
-    id: "joinsplit", short: "Devnet JoinSplit", title: "Private send on Solana Devnet",
-    headline: "258,874 B · verified here", status: "browser",
-    statement: "Two notes in the Pool5 tree were spent and two new notes created with the same total, without publishing amounts or owners.",
-    numbers: [["Proof", "258,874 B"], ["On-chain receipt", "80 B"], ["Parameters", "Everyday80"]],
-    source: "public/transfer-proof.bin, transaction 586Yyv9p…Aaohm", href: "#explorer",
-    bytes: 258_874, verify: "transfer",
-  },
-  {
-    id: "funded-swap", short: "Devnet funded swap", title: "A funded swap on Solana Devnet",
-    headline: "two proofs · 494,498 B · verified here", status: "browser",
-    statement: "One transaction carries two proofs. The funding proof spends two pool notes into a sell order; the fill proof spends that order and commits its proceeds to one new note. The token exchange itself is public.",
-    numbers: [["Funding proof", "265,728 B"], ["Fill proof", "228,770 B"], ["Compute units", "417,857"], ["Parameters", "Everyday80"]],
-    source: "public/proofs/swap.json, swap-funding.bin, swap-fill.bin; transaction 4HZq8bYi…xgp6Aw5i", href: "#explorer",
-    bytes: 494_498, verify: "funded-swap",
-  },
-  {
-    id: "payword", short: "Devnet PayWord close", title: "A PayWord channel closed on Solana Devnet",
-    headline: "261,250 B · verified here", status: "browser",
-    statement: "The proof spends the channel's note, pays the earned ticks to the payee as a new note and refunds the rest to the payer. Neither the amount nor the tick count is in the public statement.",
-    numbers: [["Proof", "261,250 B"], ["Compute units", "360,324"], ["Parameters", "Everyday80"]],
-    source: "public/proofs/payword-2.json, payword-2-payword.bin; transaction 3YAK5GhT…x33GvjtK", href: "#explorer",
-    bytes: 261_250, verify: "payword",
-  },
-  {
-    id: "fill", short: "Devnet CoReceipt fill", title: "A swap fill on an earlier Devnet pool",
-    headline: "224,106 B · verified here", status: "browser",
-    statement: "The proof spends one order note and commits its proceeds to one new note; the exchange is a public token transfer in the same transaction.",
-    numbers: [["Proof", "224,106 B"], ["Compute units", "179,217"], ["Parameters", "Everyday80"]],
-    source: "public/coreceipt-devnet.json, coreceipt-proof.bin; transaction nUTgn3h6…5HLLoud", href: "#explorer",
-    bytes: 224_106, verify: "fill",
-  },
+  solanaRecord("transfer", "joinsplit", "Private send", "A private send",
+    () => "Two notes in the Pool5 tree were spent and two new notes created with the same total, without publishing amounts or owners.",
+    "A JoinSplit spends two Pool5 notes into two new notes with the same total, without publishing amounts or owners."),
+  solanaRecord("swap", "swap", "Swap", "A swap",
+    r => r.proofs.length > 1
+      ? "One transaction carries two proofs. The funding proof spends two pool notes into a sell order; the fill proof spends that order and commits its proceeds to one new note. The token exchange itself is public."
+      : "The proof spends one order note and commits its proceeds to one new note; the exchange is a public token transfer in the same transaction.",
+    "A swap's fill proof spends an order note and commits its proceeds to one new note; the token exchange itself is public. Swaps are run by the relay and none was recorded with this deployment's captures."),
+  solanaRecord("payword", "payword", "PayWord close", "A PayWord channel closed",
+    () => "The proof spends the channel's note, pays the earned ticks to the payee as a new note and refunds the rest to the payer. Neither the amount nor the tick count is in the public statement.",
+    "A PayWord close spends the channel's note, pays the earned ticks to the payee and refunds the rest to the payer, without publishing the amount or the tick count."),
   {
     id: "sepolia", short: "Sepolia spends", title: "Three private spends on Ethereum Sepolia",
     headline: "63,520 B · 11.7M gas · checked on chain", status: "recorded",

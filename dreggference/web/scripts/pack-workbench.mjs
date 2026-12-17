@@ -3,11 +3,11 @@
 // No wallet state, session data, server credentials or remote connections;
 // everything else links to the hosted site.
 import { createHash } from "node:crypto";
-import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { esbuildSite } from "./site-deployment.ts";
+import { capturesDir, descriptionPath, esbuildSite } from "./site-deployment.ts";
 
 const path = process.argv[2];
 if (!path || (process.argv[3] && !["--finality", "--receipts", "--native"].includes(process.argv[3])))
@@ -38,12 +38,13 @@ const file = resolve(path);
 process.chdir(fileURLToPath(new URL("../", import.meta.url)));
 const read = (name) => readFileSync(name, "utf8");
 const encode = (name) => readFileSync(name).toString("base64");
+// The captures recorded on the deployment (the recorded swap run replays its swap).
+const network = JSON.parse(read(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"))).network;
+const captures = capturesDir("public", network);
+const recorded = existsSync(captures) ? readdirSync(captures).map(name => "captures/" + network + "/" + name) : [];
 const archive = Object.fromEntries(
   [
-    "coreceipt-devnet.json",
-    "coreceipt-cost.json",
-    "coreceipt-proof.bin",
-    "coreceipt-vk.bin",
+    ...recorded,
     "dregg_explorer.wasm",
     "dregg_notice.wasm",
     "dregg_history.wasm",

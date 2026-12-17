@@ -1,4 +1,4 @@
-// One instrument for checking a captured Solana Devnet proof in this browser:
+// One instrument for checking a recorded Solana proof in this browser:
 // "Verify" runs every proof stage of the transaction through the WebAssembly
 // build of the on-chain verifier; "Change one byte" flips one bit of one
 // stage's proof first and runs the same check. Each run is a turn in a log.
@@ -6,6 +6,7 @@
 import { busy, h, key, short, type turnLog } from "../bench";
 import type { EvidenceBundle, ProofEvidence } from "../evidence";
 import type { ProofRecord } from "./proof-records";
+import { captured } from "../site";
 
 export type Capture = NonNullable<ProofRecord["verify"]>;
 
@@ -18,19 +19,23 @@ const stageName: Record<ProofEvidence["kind"], string> = {
 
 let evidence: Promise<typeof import("../evidence")> | undefined;
 const bundles = new Map<Capture, Promise<EvidenceBundle>>();
-async function signature(capture: Capture) {
-  const [{ TRANSFER, SAMPLE }, { FUNDED_SWAP }, { PAYWORD }] = await Promise.all([
-    import("../coreceipt"), import("../proof-history"), import("../payword-statement")]);
-  return { transfer: TRANSFER, fill: SAMPLE, "funded-swap": FUNDED_SWAP, payword: PAYWORD }[capture];
-}
+const recordedName: Record<Capture, string> = { transfer: "private send", swap: "swap", payword: "PayWord close", inference: "inference purchase" };
 function bundle(capture: Capture) {
   let found = bundles.get(capture);
   if (!found) {
-    found = Promise.all([evidence ??= import("../evidence"), signature(capture)]).then(([m, sig]) => m.loadEvidence(sig));
+    found = (evidence ??= import("../evidence")).then(m => {
+      const sig = captured(capture)?.signature;
+      if (!sig) throw new Unrecorded(capture);
+      return m.loadEvidence(sig);
+    });
     found.catch(() => bundles.delete(capture));
     bundles.set(capture, found);
   }
   return found;
+}
+
+class Unrecorded extends Error {
+  constructor(capture: Capture) { super("No " + recordedName[capture] + " was recorded on this deployment."); }
 }
 
 export type VerifyOptions = {
@@ -88,10 +93,9 @@ export function verifyHere(capture: Capture, { log, signal, name, onVerdict }: V
     } catch (error) {
       if (signal.aborted) return;
       const reason = error instanceof Error ? error.message : String(error);
-      // The capture's pool account is read with the layout this build was made for.
-      if (reason === "Unexpected Pool5 deployment") {
-        log.add({ kind: "note", title: title("not checked: the capture is of an earlier deployment"),
-          detail: ["This build reads the pool account of the deployment it was made for, and the bundled capture was recorded on the one before it. The verifier did not run. The captures are recorded again with each deployment."] });
+      if (error instanceof Unrecorded) {
+        log.add({ kind: "note", title: title("not checked: nothing recorded"),
+          detail: [reason, " The verifier did not run. Captures are recorded on each deployment with scripts/rebuild-proof-history.mjs."] });
         return;
       }
       log.add({ kind: "refused", title: title("could not run"), detail: [reason] });

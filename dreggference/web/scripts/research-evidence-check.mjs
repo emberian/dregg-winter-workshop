@@ -3,10 +3,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createServer } from "vite";
 import osaka from "../src/flows/osaka.json" with { type: "json" };
+import { capturesDir, descriptionPath } from "./site-deployment.ts";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
 const file = process.argv[2];
@@ -17,6 +19,11 @@ const binary = ({ bytes }) => {
   return data;
 };
 const fixture = i => Buffer.from(osaka[i], "base64");
+// The swap recorded on the site's deployment (VITE_DREGG_NETWORK, default devnet), if any.
+const network = JSON.parse(await readFile(descriptionPath(".", process.env.VITE_DREGG_NETWORK || "devnet"), "utf8")).network;
+const captures = capturesDir("public", network);
+const manifest = await readFile(captures + "/captures.json", "utf8").then(JSON.parse, () => undefined);
+const swap = manifest?.captures.swap;
 let server, browser;
 try {
   if (!file) {
@@ -53,6 +60,11 @@ try {
     const [, flow, run] = path.split("/");
     await page.goto(url.href + path);
     await page.waitForSelector('[data-protocol-run="' + run + '"]');
+    if (flow === "swap" && !swap) {
+      await page.click("[data-export]");
+      await page.waitForFunction(() => /No swap was recorded/.test(document.querySelector("[data-coverage]")?.textContent ?? ""));
+      continue;
+    }
     const [download] = await Promise.all([page.waitForEvent("download"), page.click("[data-export]")])
       .catch(async error => { throw Error(path + " · " + await page.locator("[data-coverage]").textContent(), { cause: error }); });
     const text = await readFile(await download.path(), "utf8");
@@ -60,9 +72,12 @@ try {
     assert.equal(doc.run.id, run);
     assert(doc.coverage);
     if (flow === "swap") {
-      const [stage] = doc.evidence.proofs;
-      assert.deepEqual(Buffer.from(stage.proof.base64, "base64"), await readFile("public/coreceipt-proof.bin"));
-      assert.deepEqual(Buffer.from(stage.key.base64, "base64"), await readFile("public/coreceipt-vk.bin"));
+      assert.equal(doc.evidence.signature, swap.signature);
+      for (const [i, stage] of doc.evidence.proofs.entries()) {
+        assert.deepEqual(Buffer.from(stage.proof.base64, "base64"), await readFile(captures + "/" + swap.proofs[i].file));
+        const circuit = gunzipSync(await readFile(captures + "/" + manifest.keys[stage.kind].file));
+        assert.deepEqual(Buffer.from(stage.key.base64, "base64").subarray(4, 4 + circuit.length), circuit);
+      }
       if (!file) {
         await page.click("[data-inspect-run]");
         assert.equal(await openRun.getAttribute("href"), path);

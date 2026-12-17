@@ -3,9 +3,6 @@ import { checkedReceipt, poolInfo, statement, type Account, type Tx } from "./co
 import { base58ToBytes, bytesToHex as hex, concatBytes, textBytes } from "./encoding";
 import { PROGRAM, programAddress, type Deployment } from "./pool5-deployment";
 
-export const PAYWORD = "3YAK5GhTe5g5rn1T6JqrvUT5ZewM22u7BvyvNKZJ51YZovxorTvsyikt3brj4ymMJ8eC3w7QLzee9bZcx33GvjtK";
-export const BROWSER_PAYWORD = "6pWotjc1so3jzLtd5b7G9TM7s2eMr5Mz2btEBPCVGG8mPcJWLJYbN5wmEe9j5oicmPXga14mp7rgsbmkN3Lq63h";
-
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message);
 }

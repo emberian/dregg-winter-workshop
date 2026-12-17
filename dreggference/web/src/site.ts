@@ -14,11 +14,33 @@ export type EthereumDeployment = {
   /** SHA-256 of the served `ethereum-deployment.json`, computed by the build. */
   record_sha256: string;
 };
+export type ProofKind = "transfer" | "funding" | "fill" | "payword";
+/** `inference`: a PayWord close that paid for a recorded inference purchase. */
+export type CaptureRole = "transfer" | "payword" | "swap" | "inference";
+export type CaptureFile = { file: string; bytes: number; sha256: string };
+/** One recorded settlement: its JSON (status, transaction, pool, openings, stage
+ *  histories) and one proof file per verifier stage, in log order. */
+export type CaptureRecord = CaptureFile & {
+  signature: string; slot: number; block_time: number;
+  /** Compute units and fee of the settlement transaction. */
+  cu: number; fee: number;
+  proofs: (CaptureFile & { kind: ProofKind; transactions: number })[];
+};
+/** public/captures/<network>/captures.json, checked against its files by the build
+ *  (`capturePins` in scripts/site-deployment.ts). */
+export type Captures = {
+  schema: string; network: string;
+  solana: Pick<SolanaDeployment, "genesis" | "program" | "verifier" | "pool_id">;
+  keys: Record<ProofKind, CaptureFile & { wprg_sha256: string }>;
+  captures: Partial<Record<CaptureRole, CaptureRecord>>;
+};
 export type Site = {
   network: string;
   deployment?: { id?: string; created?: string; ethereum_created?: string };
   solana?: SolanaDeployment;
   ethereum?: EthereumDeployment;
+  /** The captures recorded on this Solana deployment, when there are any. */
+  captures?: Captures;
 };
 
 export const SITE: Site = site;
@@ -28,6 +50,11 @@ export const LOCAL = site.network === "local";
 export function solanaDeployment(): SolanaDeployment {
   if (!site.solana) throw new Error("This build talks to no Solana deployment.");
   return site.solana;
+}
+
+/** The settlement recorded in `role` on this build's deployment, or undefined when it has none. */
+export function captured(role: CaptureRole): CaptureRecord | undefined {
+  return site.captures?.captures[role];
 }
 
 export function ethereumDeployment(): EthereumDeployment {

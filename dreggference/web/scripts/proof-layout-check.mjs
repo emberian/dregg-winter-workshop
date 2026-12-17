@@ -1,4 +1,5 @@
-// Run from dreggference/web with node scripts/proof-layout-check.mjs.
+// Run from dreggference/web with node scripts/proof-layout-check.mjs. It reads the proofs
+// recorded on the site's deployment (VITE_DREGG_NETWORK, default devnet).
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { keccak_256 } from "@noble/hashes/sha3.js";
@@ -7,7 +8,15 @@ import { createServer } from "vite";
 const file = name => readFileSync(new URL("../public/" + name, import.meta.url));
 const server = await createServer({ server: { middlewareMode: true, hmr: false }, optimizeDeps: { noDiscovery: true } });
 const { proofLayout, statementLayout } = await server.ssrLoadModule("/src/proof-layout.ts");
+const { SITE } = await server.ssrLoadModule("/src/site.ts");
 await server.close();
+assert.ok(SITE.captures, "No captures are recorded for " + SITE.network + "; run scripts/rebuild-proof-history.mjs");
+const dir = "captures/" + SITE.network + "/";
+// Every recorded proof, with the receipt its stage closed with.
+const recorded = Object.values(SITE.captures.captures).flatMap(record => {
+  const { stages } = JSON.parse(file(dir + record.file));
+  return record.proofs.map((p, i) => ({ kind: p.kind, proof: file(dir + p.file), receipt: Buffer.from(stages[i].receipt, "hex") }));
+});
 
 function partition(parts, length, start = 0) {
   let at = start;
@@ -73,15 +82,8 @@ function check(proof, receipt) {
   return parts;
 }
 
-for (const [name, ends] of [
-  ["coreceipt", [44,546,2058,3090,4626,5562,5570,74002,128394,170242,199778,216978,223338,224106]],
-  ["transfer", [44,466,2050,3130,4666,5698,5706,79514,139250,186650,221778,244954,256306,258874]],
-]) {
-  const tx = JSON.parse(file(name + "-devnet.json")).transaction;
-  const receipt = Buffer.from(tx.meta.logMessages.find(x => x.startsWith("Program return:")).split(" ").at(-1), "base64");
-  const proof = file(name + "-proof.bin");
+for (const { proof, receipt } of recorded.filter((r, i) => recorded.findIndex(x => x.kind === r.kind) === i)) {
   const parts = check(proof, receipt);
-  assert.deepEqual(parts.map(p => p.end), ends);
   for (const [index, message] of [[0,/SLAB v2/],[5,/SLAB v2/],[6,/dimensions/],[8,/SLAB v2/],[9,/SLAB v2/],
     [10,/input size/],[44,/input size/],[46,/index/],[48,/public inputs/],[12,/proof-of-work/],
     [parts[2].start,/proof-of-work/],[parts[6].start,/proof-of-work/]]) {
@@ -107,15 +109,10 @@ for (const [name, ends] of [
   assert.notDeepEqual(tree0(forged, parsed[7]), proof.subarray(12, 44));
 }
 
-const captures = JSON.parse(readFileSync(new URL("../src/proof-captures.json", import.meta.url)));
 const kinds = new Set();
-for (const {name} of Object.values(captures)) {
-  const {stages} = JSON.parse(file(`proofs/${name}.json`));
-  for (const {kind, receipt} of stages) {
-    kinds.add(kind);
-    const proof = file(`proofs/${name}-${kind}.bin`);
-    assert.equal(proof.readUInt16LE(44), {funding:37, fill:50, transfer:42, payword:26}[kind]);
-    check(proof, receipt);
-  }
+for (const { kind, proof, receipt } of recorded) {
+  kinds.add(kind);
+  assert.equal(proof.readUInt16LE(44), {funding:37, fill:50, transfer:42, payword:26}[kind]);
+  check(proof, receipt);
 }
-assert.deepEqual(kinds, new Set(["funding", "fill", "transfer", "payword"]));
+console.log("Laid out", recorded.length, "recorded proofs of kinds", [...kinds].join(", "));

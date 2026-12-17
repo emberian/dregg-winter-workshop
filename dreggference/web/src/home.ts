@@ -4,10 +4,19 @@
 // what is proved, checked and trusted about it.
 import { DreggFiApi, configuredApiBase, type JsonObject } from "./api";
 import { badge, busy, every, facts, h, icon, isObject, key, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
-import { LOCAL, SITE, ethereumName, solanaName } from "./site";
+import { LOCAL, SITE, captured, ethereumName, solanaName } from "./site";
 import { flows } from "./flows/records";
 import { proofRecords } from "./pages/proof-records";
 import { verifyHere } from "./pages/verify-here";
+
+function sendText(): string[] {
+  const send = captured("transfer");
+  if (!send) return ["No private send was recorded on this build's deployment (", solanaName(), "), so no Solana proof is bundled with this page. ",
+    "The finality capture below still runs here."];
+  const bytes = send.proofs.reduce((n, p) => n + p.bytes, 0);
+  return ["A private send on " + solanaName() + " published two nullifiers, two new notes and a " + bytes.toLocaleString("en-US") + "-byte proof. ",
+    "That proof is bundled with this page. Your browser runs the same verifier as the chain, compiled to WebAssembly."];
+}
 
 const terms: [string, string][] = [
   ["Note", "An encrypted record of an amount you own. A commitment to it is public; the amount and owner are not."],
@@ -61,7 +70,7 @@ export function mountDesk(root: HTMLElement): () => void {
   const checked = plate("Proof checked here");
   checked.set("—", "press Verify below", "wait");
 
-  // Verify a captured Devnet proof on this device.
+  // Verify the private send recorded on this deployment, on this device.
   const verifyLog = turnLog("Nothing checked yet. The proof is bundled with this page; no network is used.", 12);
   const { verify, flip } = verifyHere("transfer", {
     log: verifyLog, signal: life.signal,
@@ -85,8 +94,7 @@ export function mountDesk(root: HTMLElement): () => void {
   const proofPanel = h("section", { class: "bn-panel dk-verify" },
     h("header", {}, h("h2", {}, icon("verify"), "Proofs: check a real one, here"), badge("browser")),
     h("div", { class: "bn-body" },
-      h("p", {}, "A private send on Solana Devnet published two nullifiers, two new notes and a 258,874-byte proof. ",
-        "That proof is bundled with this page. Your browser runs the same verifier as the chain, compiled to WebAssembly."),
+      h("p", {}, ...sendText()),
       h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →")),
       h("div", { class: "bn-row dk-also" }, h("span", { class: "bn-label" }, "Also bundled"), finality)),
     verifyLog.el,
