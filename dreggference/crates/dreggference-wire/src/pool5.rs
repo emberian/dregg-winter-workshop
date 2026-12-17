@@ -486,21 +486,11 @@ pub enum Pool5Error {
     VkDigestsNotDistinct,
 }
 
-/// Check the verifying-key digests pinned at pool initialisation: each nonzero, and pairwise
-/// distinct across `(spend, coreceipt_fill, payword, joinsplit)`. The four circuits prove disjoint
-/// statements; a pool that aliases any pair accepts one circuit's receipts for another instruction.
-pub fn check_pool5_vk_digests(
-    spend_vk_digest: &[u8; 32],
-    coreceipt_fill_vk_digest: &[u8; 32],
-    payword_vk_digest: &[u8; 32],
-    joinsplit_vk_digest: &[u8; 32],
-) -> Result<(), Pool5Error> {
-    let digests = [
-        spend_vk_digest,
-        coreceipt_fill_vk_digest,
-        payword_vk_digest,
-        joinsplit_vk_digest,
-    ];
+/// Check the verifying-key digests pinned at pool initialisation, in the order `(spend,
+/// coreceipt_fill, payword, joinsplit, association)`: each nonzero and pairwise distinct. The five
+/// circuits prove disjoint statements; a pool that aliases any pair accepts one circuit's receipts
+/// for another instruction.
+pub fn check_pool5_vk_digests(digests: [&[u8; 32]; 5]) -> Result<(), Pool5Error> {
     for d in digests {
         if is_zero_32(d) {
             return Err(Pool5Error::ZeroVkDigest);
@@ -637,7 +627,7 @@ pub fn check_pool5_conservation(
 // Zero-Copy On-Chain `DRGPOOL5` State (`10,096 B`, Depth `12`) & Per-Asset Vault (`DRGPVLT5`)
 // -------------------------------------------------------------------------------------------------
 
-/// Byte offsets of the packed `DRGPOOL5` multi-asset 4-ary Merkle pool account (`10,096 B`).
+/// Byte offsets of the packed `DRGPOOL5` multi-asset 4-ary Merkle pool account (`10,128 B`).
 pub mod pool5_off {
     pub const DISC: usize = 0; // 8
     pub const POOL_ID: usize = 8; // 32
@@ -655,13 +645,16 @@ pub mod pool5_off {
     pub const FRONTIER: usize = 240; // POOL5_QUAD_DEPTH * 96 = 1,152 B
     pub const RECENT_ROOTS: usize = FRONTIER + super::POOL5_QUAD_DEPTH * 96; // 208 * 32 = 6,656 B
     pub const CHECKPOINT_ROOTS: usize = RECENT_ROOTS + super::POOL5_RECENT_ROOTS_CAP * 32; // 64 * 32 = 2,048 B
+    /// Key digest of the association circuit (`VERIFY_POOL5_ASSOCIATION`, opcode `121`), after the
+    /// roots so every earlier offset is the same as in a pool without it.
+    pub const ASSOCIATION_VK_DIGEST: usize = CHECKPOINT_ROOTS + super::CHECKPOINT_ROOTS_CAP * 32; // 32
 }
 
-/// Exact packed `DRGPOOL5` account size (`10,096 B`, under the `10,240 B` `create_account` CPI cap).
-pub const POOL5_STATE_LEN: usize = pool5_off::CHECKPOINT_ROOTS + CHECKPOINT_ROOTS_CAP * 32;
+/// Exact packed `DRGPOOL5` account size (`10,128 B`, under the `10,240 B` `create_account` CPI cap).
+pub const POOL5_STATE_LEN: usize = pool5_off::ASSOCIATION_VK_DIGEST + 32;
 
 const _: () = {
-    assert!(POOL5_STATE_LEN == 10_096);
+    assert!(POOL5_STATE_LEN == 10_128);
     assert!(POOL5_STATE_LEN <= 10_240);
 };
 
@@ -676,13 +669,29 @@ pub struct Pool5Params {
     pub payword_vk_digest: [u8; 32],
     /// Verifying-key digest of the gasless `2-in / 2-out` `Pool5JoinSplit` circuit (opcode `103`).
     pub joinsplit_vk_digest: [u8; 32],
+    /// Verifying-key digest of the association circuit at the depth of the association sets this
+    /// pool's publishers keep (opcode `121`).
+    pub association_vk_digest: [u8; 32],
     pub depth: u8,
     pub bump: u8,
     /// Minimum accepted `PQVERF02` receipt tier (`1` = `Everyday80`, `2` = `Standard128`).
     pub min_security_tier: u8,
 }
 
-/// Zero-copy view over a `DRGPOOL5` multi-asset 4-ary `TurboSHAKE256` pool account (`10,096 B`).
+impl Pool5Params {
+    /// The pinned key digests in [`check_pool5_vk_digests`] order.
+    pub fn vk_digests(&self) -> [&[u8; 32]; 5] {
+        [
+            &self.spend_vk_digest,
+            &self.coreceipt_fill_vk_digest,
+            &self.payword_vk_digest,
+            &self.joinsplit_vk_digest,
+            &self.association_vk_digest,
+        ]
+    }
+}
+
+/// Zero-copy view over a `DRGPOOL5` multi-asset 4-ary `TurboSHAKE256` pool account (`10,128 B`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5State<D> {
     data: D,
@@ -701,12 +710,13 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
             || is_zero_32(arr32(b, pool5_off::POOL_ID))
             || is_zero_32(arr32(b, pool5_off::CLUSTER_GENESIS))
             || is_zero_32(arr32(b, pool5_off::VERIFIER_PROGRAM))
-            || check_pool5_vk_digests(
+            || check_pool5_vk_digests([
                 arr32(b, pool5_off::SPEND_VK_DIGEST),
                 arr32(b, pool5_off::CORECEIPT_FILL_VK_DIGEST),
                 arr32(b, pool5_off::PAYWORD_VK_DIGEST),
                 arr32(b, pool5_off::JOINSPLIT_VK_DIGEST),
-            )
+                arr32(b, pool5_off::ASSOCIATION_VK_DIGEST),
+            ])
             .is_err()
             || b[pool5_off::RESERVED] != 0
         {
@@ -765,6 +775,11 @@ impl<D: AsRef<[u8]>> Pool5State<D> {
     #[inline]
     pub fn joinsplit_vk_digest(&self) -> &[u8; 32] {
         arr32(self.bytes(), pool5_off::JOINSPLIT_VK_DIGEST)
+    }
+
+    #[inline]
+    pub fn association_vk_digest(&self) -> &[u8; 32] {
+        arr32(self.bytes(), pool5_off::ASSOCIATION_VK_DIGEST)
     }
 
     #[inline]
@@ -895,12 +910,7 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> Pool5State<D> {
         if is_zero_32(&p.verifier_program) {
             return Err(Pool5Error::InvalidSpendGate);
         }
-        check_pool5_vk_digests(
-            &p.spend_vk_digest,
-            &p.coreceipt_fill_vk_digest,
-            &p.payword_vk_digest,
-            &p.joinsplit_vk_digest,
-        )?;
+        check_pool5_vk_digests(p.vk_digests())?;
         if p.depth == 0 || usize::from(p.depth) > POOL5_QUAD_DEPTH {
             return Err(Pool5Error::InvalidDepth);
         }
@@ -928,6 +938,8 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> Pool5State<D> {
             .copy_from_slice(&p.payword_vk_digest);
         b[pool5_off::JOINSPLIT_VK_DIGEST..pool5_off::JOINSPLIT_VK_DIGEST + 32]
             .copy_from_slice(&p.joinsplit_vk_digest);
+        b[pool5_off::ASSOCIATION_VK_DIGEST..pool5_off::ASSOCIATION_VK_DIGEST + 32]
+            .copy_from_slice(&p.association_vk_digest);
         b[pool5_off::DEPTH] = p.depth;
         b[pool5_off::BUMP] = p.bump;
         b[pool5_off::MIN_SECURITY_TIER] = p.min_security_tier;
@@ -1928,6 +1940,7 @@ mod tests {
             coreceipt_fill_vk_digest: [0x50; 32],
             payword_vk_digest: [0x60; 32],
             joinsplit_vk_digest: [0x70; 32],
+            association_vk_digest: [0x80; 32],
             depth: POOL5_QUAD_DEPTH as u8,
             bump: 254,
             min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
@@ -1989,6 +2002,7 @@ mod tests {
             coreceipt_fill_vk_digest: [0x50; 32],
             payword_vk_digest: [0x60; 32],
             joinsplit_vk_digest: [0x70; 32],
+            association_vk_digest: [0x80; 32],
             depth: 2,
             bump: 254,
             min_security_tier: ZK_RECEIPT_TIER,
@@ -2014,6 +2028,10 @@ mod tests {
         assert_eq!(Pool5State::new_boxed(&js_pw).err(), Some(Pool5Error::VkDigestsNotDistinct));
         let js_fill = Pool5Params { joinsplit_vk_digest: good.coreceipt_fill_vk_digest, ..good };
         assert_eq!(Pool5State::new_boxed(&js_fill).err(), Some(Pool5Error::VkDigestsNotDistinct));
+        let zero_assoc = Pool5Params { association_vk_digest: [0; 32], ..good };
+        assert_eq!(Pool5State::new_boxed(&zero_assoc).err(), Some(Pool5Error::ZeroVkDigest));
+        let assoc_js = Pool5Params { association_vk_digest: good.joinsplit_vk_digest, ..good };
+        assert_eq!(Pool5State::new_boxed(&assoc_js).err(), Some(Pool5Error::VkDigestsNotDistinct));
     }
 
     #[test]
@@ -2615,6 +2633,7 @@ mod tests {
             coreceipt_fill_vk_digest: [0x55; 32],
             payword_vk_digest: [0x66; 32],
             joinsplit_vk_digest: [0x77; 32],
+            association_vk_digest: [0x88; 32],
             depth: POOL5_QUAD_DEPTH as u8,
             bump: 254,
             min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
@@ -2629,6 +2648,7 @@ mod tests {
             pool5_off::CORECEIPT_FILL_VK_DIGEST,
             pool5_off::PAYWORD_VK_DIGEST,
             pool5_off::JOINSPLIT_VK_DIGEST,
+            pool5_off::ASSOCIATION_VK_DIGEST,
         ];
         for i in 0..vk_offsets.len() {
             for j in (i + 1)..vk_offsets.len() {

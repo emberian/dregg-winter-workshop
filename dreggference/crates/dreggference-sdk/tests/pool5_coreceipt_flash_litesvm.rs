@@ -720,6 +720,7 @@ fn run(tier: SolanaSecurityTier, direct: bool) {
                     joinsplit_vk_digest: dreggference_wire::pool5_joinsplit::pool5_joinsplit_vk(2)
                         .expect("depth-2 joinsplit vk")
                         .1,
+                    association_vk_digest: panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(2).unwrap().1,
                     depth: 2,
                     min_security_tier: tier.tag(),
                 },

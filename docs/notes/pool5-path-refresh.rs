@@ -108,6 +108,7 @@ fn main() {
         coreceipt_fill_vk_digest: [7; 32],
         payword_vk_digest: [5; 32],
         joinsplit_vk_digest: [8; 32],
+        association_vk_digest: [9; 32],
         depth: D as u8,
         bump: 1,
         min_security_tier: 1,

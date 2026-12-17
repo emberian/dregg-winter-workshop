@@ -5468,6 +5468,7 @@ dependencies = [
  "dsig-realcrypto",
  "dsig-sheetpan",
  "dsig-slab",
+ "dsig-solana-wire",
  "dsig-twist",
  "getrandom 0.2.17",
  "panzk-zktls",

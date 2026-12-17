@@ -9,10 +9,12 @@ pub(super) enum Registration {
     JoinSplit,
     Spend,
     PayWord,
+    /// The association circuit at `POI_DEPTH` (opcode `121`).
+    Association,
 }
 
 impl Registration {
-    pub const ALL: [Self; 4] = [Self::Fill, Self::JoinSplit, Self::Spend, Self::PayWord];
+    pub const ALL: [Self; 5] = [Self::Fill, Self::JoinSplit, Self::Spend, Self::PayWord, Self::Association];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -20,6 +22,7 @@ impl Registration {
             Self::JoinSplit => "joinsplit",
             Self::Spend => "spend",
             Self::PayWord => "payword",
+            Self::Association => "association",
         }
     }
 
@@ -29,6 +32,7 @@ impl Registration {
             Self::JoinSplit => 0xf2,
             Self::Spend => 0xf3,
             Self::PayWord => 0xf4,
+            Self::Association => 0xf5,
         }; 32]
     }
 
@@ -50,6 +54,9 @@ impl Registration {
                 &pool5_payword_d12_vk().0,
                 dreggference_sdk::pool_tab::payword::sbf_key_digest(),
             ),
+            Self::Association => {
+                panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(POI_DEPTH).unwrap()
+            }
         }
     }
 
@@ -59,6 +66,7 @@ impl Registration {
             Self::JoinSplit => &mut cfg.joinsplit_vk_pda,
             Self::Spend => &mut cfg.spend_vk_pda,
             Self::PayWord => &mut cfg.payword_vk_pda,
+            Self::Association => &mut cfg.association_vk_pda,
         }
     }
 
@@ -68,6 +76,7 @@ impl Registration {
             Self::JoinSplit => pool.joinsplit_vk_digest(),
             Self::Spend => pool.spend_vk_digest(),
             Self::PayWord => pool.payword_vk_digest(),
+            Self::Association => pool.association_vk_digest(),
         };
         if pin != &self.key().1 {
             return Err(format!(
@@ -104,7 +113,7 @@ impl Registration {
             .filter(|key| only.is_none_or(|s| s == key.name()))
             .collect();
         if keys.is_empty() {
-            return Err("--only expects coreceipt, joinsplit, spend or payword".into());
+            return Err("--only expects coreceipt, joinsplit, spend, payword or association".into());
         }
         Ok(keys)
     }
@@ -309,7 +318,7 @@ mod tests {
     use dsig_solana_wire::wire::VK_PHASE;
 
     #[test]
-    fn fresh_pool_checks_all_four_frozen_pins_and_rejects_host_joinsplit() {
+    fn fresh_pool_checks_all_five_frozen_pins_and_rejects_host_joinsplit() {
         for key in Registration::ALL {
             let mut header = [0; VK_HEADER_BYTES];
             let (payload, digest) = key.key();

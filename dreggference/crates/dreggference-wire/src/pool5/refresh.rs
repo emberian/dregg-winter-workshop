@@ -493,6 +493,7 @@ mod tests {
             coreceipt_fill_vk_digest: [7; 32],
             payword_vk_digest: [5; 32],
             joinsplit_vk_digest: [8; 32],
+            association_vk_digest: [9; 32],
             depth: 12,
             bump: 1,
             min_security_tier: 1,

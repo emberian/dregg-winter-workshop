@@ -141,6 +141,7 @@ pub fn with_terms(
         coreceipt_fill_vk_digest: [7; 32],
         payword_vk_digest: pool.payword_vk,
         joinsplit_vk_digest: [8; 32],
+        association_vk_digest: [9; 32],
         depth: 12,
         bump,
         min_security_tier: 1,

@@ -70,6 +70,13 @@ pub enum Pool5PoiError {
     MicroVoleith(MicroVoleithError),
     SlabCircuit(SlabCircuitError),
     OsEntropy,
+    /// The two association statements of one receipt name different depths, scopes or roots, or
+    /// the receipt is not a two-member batch under the pool's association key.
+    AssociationPairMismatch,
+    /// The Lean `SLBC` did not lower to the SBF verifier's form, or a trace did not extend.
+    SbfLowering,
+    /// The SBF verifier's host check refused the receipt with this code.
+    SbfVerify(u32),
 }
 
 impl From<Pool5Error> for Pool5PoiError {
@@ -747,6 +754,98 @@ pub fn verify_poi_uniform(
     Ok(())
 }
 
+type CachedSbfVk = OnceLock<(Vec<u8>, [u8; 32])>;
+static POI_SBF_VK: [CachedSbfVk; 3] = [CachedSbfVk::new(), CachedSbfVk::new(), CachedSbfVk::new()];
+
+fn poi_slbc(depth: usize) -> Result<(usize, &'static [u8]), Pool5PoiError> {
+    match depth {
+        2 => Ok((0, POOL5_POI_D2_SLBC)),
+        6 => Ok((1, POOL5_POI_D6_SLBC)),
+        12 => Ok((2, POOL5_POI_D12_SLBC)),
+        other => Err(Pool5PoiError::UnsupportedDepth(other)),
+    }
+}
+
+/// The association circuit at `depth` (2, 6 or 12) lowered from its Lean `SLBC` for the
+/// `dsig_solana_sbf` verifier: `(vk_payload, native key digest)`. A pool pins the digest at
+/// initialisation (`InitPool5Args::association_vk_digest`) and its verifier key account holds the
+/// payload; `VERIFY_POOL5_ASSOCIATION` (`121`) accepts receipts under that key only.
+pub fn pool5_association_sbf_vk(depth: usize) -> Result<(&'static [u8], [u8; 32]), Pool5PoiError> {
+    let (slot, slbc) = poi_slbc(depth)?;
+    let (payload, digest) = POI_SBF_VK[slot].get_or_init(|| {
+        dsig_solana_wire::prover::encode_slbc_vk_payload_for_sbf(slbc)
+            .expect("the Lean association circuit lowers for the SBF verifier")
+    });
+    Ok((payload.as_slice(), *digest))
+}
+
+/// Prove the association statements of one JoinSplit's two inputs, input 0 then input 1, as one
+/// batch for the `dsig_solana_sbf` verifier. Both witnesses must be mode `Both` for the same
+/// depth, scope and root pair. The receipt's statements root is
+/// `dreggference_wire::pool5_association::association_statements_root` of their two links, which
+/// is what opcode `121` rebuilds. `entropy` must be fresh and nonzero (the browser passes
+/// WebCrypto bytes).
+pub fn prove_pool5_association_sbf(
+    witnesses: [&Pool5PoiWitness; 2],
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> Result<dsig_solana_wire::prover::ProvedSlab, Pool5PoiError> {
+    use dsig_solana_wire::prover::{extend_slbc_witness, prove_solana_slab_batch_for_sbf};
+    let [w0, w1] = witnesses;
+    if w0.mode != PoiMode::Both || w1.mode != PoiMode::Both {
+        let other = if w0.mode != PoiMode::Both { w0.mode } else { w1.mode };
+        return Err(Pool5PoiError::InvalidMode(other.as_u64()));
+    }
+    if (w0.depth, w0.pool_scope, w0.clean_assoc_root, w0.bad_gap_root)
+        != (w1.depth, w1.pool_scope, w1.clean_assoc_root, w1.bad_gap_root)
+    {
+        return Err(Pool5PoiError::AssociationPairMismatch);
+    }
+    if *entropy == [0u8; 32] {
+        return Err(Pool5PoiError::OsEntropy);
+    }
+    let (_, slbc) = poi_slbc(w0.depth)?;
+    let (vk, _) = pool5_association_sbf_vk(w0.depth)?;
+    let mut traces = Vec::with_capacity(2);
+    let mut words = Vec::with_capacity(2);
+    for w in [w0, w1] {
+        let (stmt, lean) = w.build_statement_and_trace()?;
+        traces.push(extend_slbc_witness(slbc, &lean).map_err(|_| Pool5PoiError::SbfLowering)?);
+        words.push(stmt.public_words().iter().enumerate().map(|(i, &v)| (i as u16, v)).collect::<Vec<_>>());
+    }
+    let trace_refs: Vec<&[u64]> = traces.iter().map(Vec::as_slice).collect();
+    let word_refs: Vec<&[(u16, u64)]> = words.iter().map(Vec::as_slice).collect();
+    Ok(prove_solana_slab_batch_for_sbf(vk, &trace_refs, &word_refs, tier, entropy))
+}
+
+/// What opcode `121` checks of an association receipt, run on the host: the circuit at `depth` is
+/// the pool's pinned key `pool_key`, the receipt is a two-member batch under it, its statements
+/// root is that of `(pool_scope, links, clean_root, bad_gap_root)`, and the proof verifies at
+/// `min_tier` or above.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pool5_association_sbf(
+    depth: usize,
+    pool_key: &[u8; 32],
+    pool_scope: &[u8; 32],
+    links: &[[u8; 32]; 2],
+    clean_root: &[u8; 32],
+    bad_gap_root: &[u8; 32],
+    min_tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    proved: &dsig_solana_wire::prover::ProvedSlab,
+) -> Result<(), Pool5PoiError> {
+    use dreggference_wire::pool5_association::association_statements_root;
+    let (vk, digest) = pool5_association_sbf_vk(depth)?;
+    if digest != *pool_key || proved.vk_digest != digest || proved.batch_count != 2 {
+        return Err(Pool5PoiError::AssociationPairMismatch);
+    }
+    if proved.statements_root != association_statements_root(pool_scope, links, clean_root, bad_gap_root) {
+        return Err(Pool5PoiError::BusLinkMismatch);
+    }
+    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, proved, min_tier)
+        .map(|_| ())
+        .map_err(Pool5PoiError::SbfVerify)
+}
+
 /// Prove `Pool5JoinSplit` (`d = 2`) directly via `MicroVoleithProver` using OS `/dev/urandom` entropy.
 pub fn prove_joinsplit_d2_micro_voleith(
     wit: &Pool5JoinSplitWitness,
@@ -1191,5 +1290,46 @@ mod tests {
                 .unwrap_err(),
             Pool5PoiError::RelayerTermsMismatch
         );
+    }
+
+    /// The words opcode `121` rebuilds for one link are the circuit's public words.
+    #[test]
+    fn program_statement_words_are_the_circuit_public_words() {
+        let stmt = Pool5PoiPublic {
+            pool_scope: [3; 32],
+            bus_schema: POOL5_POI_BUS_SCHEMA_V1,
+            poi_link_commit: [4; 32],
+            clean_assoc_root: [5; 32],
+            bad_gap_root: [6; 32],
+            mode: PoiMode::Both,
+        };
+        let program = dreggference_wire::pool5_association::association_public_words(&[3; 32], &[4; 32], &[5; 32], &[6; 32]);
+        assert_eq!(program, stmt.public_words());
+    }
+
+    #[test]
+    fn association_batch_proves_and_verifies_for_its_links_and_key_only() {
+        use dsig_solana_wire::pcs::SolanaSecurityTier;
+        let depth = 6;
+        let clean = CleanAssociationTree::new(depth).unwrap().root();
+        let bad = BadDepositGapTree::new(depth).unwrap().root();
+        let scope = [0x5c; 32];
+        let wit = |salt: u8| {
+            Pool5PoiWitness::dummy_for_joinsplit(depth, scope, clean, bad, PoiMode::Both, [salt; 32], 0, [salt; 32])
+        };
+        let (w0, w1) = (wit(1), wit(2));
+        let links = [w0.build_statement_and_trace().unwrap().0.poi_link_commit,
+            w1.build_statement_and_trace().unwrap().0.poi_link_commit];
+        let tier = SolanaSecurityTier::Everyday80;
+        let proved = prove_pool5_association_sbf([&w0, &w1], tier, &[7; 32]).unwrap();
+        let key = pool5_association_sbf_vk(depth).unwrap().1;
+        verify_pool5_association_sbf(depth, &key, &scope, &links, &clean, &bad, tier, &proved).unwrap();
+        let swapped = [links[1], links[0]];
+        assert!(verify_pool5_association_sbf(depth, &key, &scope, &swapped, &clean, &bad, tier, &proved).is_err());
+        assert!(verify_pool5_association_sbf(depth, &key, &[0x5d; 32], &links, &clean, &bad, tier, &proved).is_err());
+        let other_depth = pool5_association_sbf_vk(2).unwrap().1;
+        assert_ne!(other_depth, key);
+        assert!(verify_pool5_association_sbf(depth, &other_depth, &scope, &links, &clean, &bad, tier, &proved).is_err());
+        assert!(prove_pool5_association_sbf([&w0, &w1], tier, &[0; 32]).is_err());
     }
 }

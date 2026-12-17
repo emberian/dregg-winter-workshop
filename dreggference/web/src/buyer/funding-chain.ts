@@ -128,7 +128,7 @@ function has(bytes: Uint8Array, offset: number, value: Uint8Array) {
 // dreggference-wire/src/pool5.rs, pool5_off and Pool5AssetVault.
 export function validatePool(data: Uint8Array): void {
   const keys = [104, 136, 168, 200].map(i => bytesToHex(data.subarray(i, i + 32)));
-  if (pool.address !== POOL || data.length !== 10_096 || !has(data, 0, textBytes("DRGPOOL5")) ||
+  if (pool.address !== POOL || data.length !== 10_128 || !has(data, 0, textBytes("DRGPOOL5")) ||
       !has(data, 8, POOL_ID) || !has(data, 40, base58ToBytes(DEVNET_GENESIS)) ||
       !has(data, 72, base58ToBytes(VERIFIER)) || !has(data, 168, PAYWORD_VK) ||
       new Set(keys).size !== 4 || keys.includes("0".repeat(64)) ||
@@ -167,14 +167,14 @@ export async function poolState(signal: AbortSignal, minSlot = 0, nullifier?: st
   const [accounts, rent] = await Promise.all([
     rpc<Context<Account[]>>("getMultipleAccounts", [
       addresses,
-      { commitment: "confirmed", minContextSlot: minSlot, encoding: "base64", dataSlice: { offset: 0, length: 10_096 } },
+      { commitment: "confirmed", minContextSlot: minSlot, encoding: "base64", dataSlice: { offset: 0, length: 10_128 } },
     ], signal),
     rpc<number>("getMinimumBalanceForRentExemption", [104, { commitment: "confirmed" }], signal),
   ]);
   const slot = slotOf(accounts, minSlot);
   if (accounts.value.length !== addresses.length) throw Error("Incomplete Devnet response.");
   const [poolAccount, reserve, core, verifier, registration] = accounts.value;
-  const data = readAccount(poolAccount, PROGRAM, 10_096);
+  const data = readAccount(poolAccount, PROGRAM, 10_128);
   validatePool(data);
   const native = readAccount(reserve, PROGRAM, 104);
   validateVault(native);

@@ -14,16 +14,17 @@
 //!   last [`ASSOCIATION_ROOT_RING`] pairs, so proofs made against a recent pair stay valid. Only the
 //!   publisher whose key is in the address writes it.
 //! * [`ix::VERIFY_POOL5_ASSOCIATION`] (`121`): consumes a verified stage of the pool's verifier
-//!   holding a batch of two association proofs, one per link, under an admitted association key
-//!   ([`POOL5_POI_SBF_VK_DIGESTS`]), for the pool's own scope and a root pair the publisher's
-//!   account holds ([`association_statements_root`]). The two links must be those of an
+//!   holding a batch of two association proofs, one per link, under the association key the pool
+//!   pinned at initialisation (`Pool5State::association_vk_digest`), for the pool's own scope and a
+//!   root pair the publisher's account holds ([`association_statements_root`]). The two links must be those of an
 //!   `EXECUTE_POOL5_JOINSPLIT` (`103`) of the same program and pool in the same transaction, so
 //!   the receipt answers for that transfer's inputs and no other. The program logs
 //!   [`ASSOCIATION_EVENT_TAG`] with the publisher, the roots and the links.
 //!
 //! Which publisher a reader accepts is the reader's choice: the event names it, and its roots are
-//! public on chain. The circuit keys are fixed by the program; a publisher chooses sets, never the
-//! circuit that checks membership in them.
+//! public on chain. The circuit key is fixed by the pool; a publisher chooses sets, never the
+//! circuit that checks membership in them. The pinned key fixes the depth of the association
+//! trees, so every publisher of a pool keeps its sets at that depth.
 
 use crate::anon_pool::keccak256_hash;
 use crate::pool5_joinsplit::{ExecutePool5JoinSplitArgs, POOL5_POI_BUS_SCHEMA_V1, POOL5_POI_PUB_WORDS};
@@ -45,21 +46,6 @@ pub const ASSOCIATION_EVENT_TAG: &[u8] = b"DRGP5AS1/VERIFIED";
 pub const POI_MODE_BOTH: u64 = 2;
 /// Verifier public-I/O bytes of one association statement: `count_le16 || (idx_le16 || val_le64) * 18`.
 pub const POOL5_POI_PUB_IO_BYTES: usize = 2 + 10 * POOL5_POI_PUB_WORDS;
-
-/// Native Solana key digests of the association circuit, lowered for the `dsig_solana_sbf`
-/// verifier from the Lean-emitted `SLBC` (`panzk_zkvm::pool5_joinsplit_poi::POOL5_POI_D{2,6,12}_SLBC`),
-/// as `(depth, digest)` for every emitted depth. `dreggference_sdk::pool5_association::pool5_association_sbf_vk` lowers the
-/// same bytes and its test checks it against these.
-pub const POOL5_POI_SBF_VK_DIGESTS: [(usize, [u8; 32]); 3] = [
-    (2, [0u8; 32]),
-    (6, [0u8; 32]),
-    (12, [0u8; 32]),
-];
-
-/// Whether `digest` is the native key digest of an emitted association circuit.
-pub fn poi_sbf_vk_admitted(digest: &[u8; 32]) -> bool {
-    *digest != [0u8; 32] && POOL5_POI_SBF_VK_DIGESTS.iter().any(|(_, d)| d == digest)
-}
 
 pub mod accounts {
     pub const PUBLISH_LEN: usize = 4;
@@ -174,11 +160,9 @@ pub fn decode_publish(body: &[u8]) -> Option<([u8; 32], [u8; 32])> {
     (body.len() == 64).then(|| (rd32(body, 0), rd32(body, 32)))
 }
 
-/// `VERIFY_POOL5_ASSOCIATION` arguments.
+/// `VERIFY_POOL5_ASSOCIATION` arguments. The circuit key is the pool's, so it is not an argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifyAssociationArgs {
-    /// The association circuit's native key digest ([`POOL5_POI_SBF_VK_DIGESTS`]).
-    pub vk_digest: [u8; 32],
     pub clean_root: [u8; 32],
     pub bad_gap_root: [u8; 32],
     /// The JoinSplit's `poi_link_commit0`, `poi_link_commit1`.
@@ -186,12 +170,12 @@ pub struct VerifyAssociationArgs {
 }
 
 impl VerifyAssociationArgs {
-    pub const BODY_LEN: usize = 32 * 5;
+    pub const BODY_LEN: usize = 32 * 4;
 
     pub fn encode(&self) -> [u8; 1 + Self::BODY_LEN] {
         let mut o = [0u8; 1 + Self::BODY_LEN];
         o[0] = ix::VERIFY_POOL5_ASSOCIATION;
-        for (k, f) in [&self.vk_digest, &self.clean_root, &self.bad_gap_root, &self.links[0], &self.links[1]]
+        for (k, f) in [&self.clean_root, &self.bad_gap_root, &self.links[0], &self.links[1]]
             .into_iter()
             .enumerate()
         {
@@ -205,10 +189,9 @@ impl VerifyAssociationArgs {
             return None;
         }
         Some(Self {
-            vk_digest: rd32(body, 0),
-            clean_root: rd32(body, 32),
-            bad_gap_root: rd32(body, 64),
-            links: [rd32(body, 96), rd32(body, 128)],
+            clean_root: rd32(body, 0),
+            bad_gap_root: rd32(body, 32),
+            links: [rd32(body, 64), rd32(body, 96)],
         })
     }
 }

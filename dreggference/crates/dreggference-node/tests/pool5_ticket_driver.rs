@@ -189,6 +189,7 @@ fn retained_ticket_through_118_and_onward_release_through_119_by_the_node_driver
                 coreceipt_fill_vk_digest: sbf_vk_digest(&HostKeccak256, &coreceipt_fill_d12_vk().0),
                 payword_vk_digest: sbf_key_digest(),
                 joinsplit_vk_digest: pool5_joinsplit_sbf_vk(POOL5_QUAD_DEPTH, Pool5JoinSplitForm::Flat).unwrap().1,
+                association_vk_digest: panzk_zkvm::pool5_joinsplit_poi::pool5_association_sbf_vk(6).unwrap().1,
                 depth: POOL5_QUAD_DEPTH as u8,
                 min_security_tier: ZK_RECEIPT_TIER,
             },

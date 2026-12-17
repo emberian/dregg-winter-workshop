@@ -248,6 +248,8 @@ struct DevnetConfig {
     joinsplit_vk_pda: Option<String>,
     spend_vk_pda: Option<String>,
     payword_vk_pda: Option<String>,
+    /// The association circuit's key account (opcode `121`).
+    association_vk_pda: Option<String>,
     wsol: AssetConfig,
     usdc: AssetConfig,
     dregg: AssetConfig,
@@ -2574,6 +2576,7 @@ fn cmd_init_devnet(
             coreceipt_fill_vk_digest: Registration::Fill.key().1,
             payword_vk_digest: Registration::PayWord.key().1,
             joinsplit_vk_digest: Registration::JoinSplit.key().1,
+            association_vk_digest: Registration::Association.key().1,
             depth: POOL_DEPTH as u8,
             min_security_tier: ZK_RECEIPT_TIER,
         },
@@ -2654,6 +2657,7 @@ fn cmd_init_devnet(
         joinsplit_vk_pda: None,
         spend_vk_pda: None,
         payword_vk_pda: None,
+        association_vk_pda: None,
         wsol: AssetConfig {
             mint: wsol_mint.to_string(),
             decimals: 9,
@@ -8552,6 +8556,7 @@ mod tests {
             joinsplit_vk_pda: None,
             spend_vk_pda: None,
             payword_vk_pda: None,
+            association_vk_pda: None,
             wsol: AssetConfig {
                 mint: wsol_mint.to_string(),
                 decimals: 9,
@@ -10356,6 +10361,7 @@ mod tests {
             coreceipt_fill_vk_digest: [0x62; 32],
             payword_vk_digest: [0x63; 32],
             joinsplit_vk_digest: [0x64; 32],
+            association_vk_digest: [0x65; 32],
             depth: POOL_DEPTH as u8,
             bump: 255,
             min_security_tier: ZK_RECEIPT_TIER_STANDARD128,

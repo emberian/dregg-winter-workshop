@@ -6,14 +6,16 @@
 use super::*;
 use dreggference_sdk::pool5_association::{
     ix_publish_pool5_association_roots, ix_verify_pool5_association, pool5_association_pda,
-    pool5_association_sbf_vk, prove_pool5_association_sbf,
 };
 use dreggference_wire::pool5_association::{VerifyAssociationArgs, ASSOCIATION_EVENT_TAG};
 
 /// Base64 of [`ASSOCIATION_EVENT_TAG`], the first field `sol_log_data` prints.
 const EVENT_TAG_B64: &str = "RFJHUDVBUzEvVkVSSUZJRUQ=";
 use dreggference_wire::pool5_joinsplit::POOL5_POI_BUS_SCHEMA_V1;
-use panzk_zkvm::pool5_joinsplit_poi::{BadDepositGapTree, CleanAssociationTree, PoiMode, Pool5PoiWitness};
+use panzk_zkvm::pool5_joinsplit_poi::{
+    pool5_association_sbf_vk, prove_pool5_association_sbf, BadDepositGapTree, CleanAssociationTree,
+    PoiMode, Pool5PoiWitness,
+};
 
 /// The association set of the FastD2 pool: depth 2, both deposits clean, nothing sanctioned.
 const DEPTH: usize = 2;
@@ -65,6 +67,7 @@ pub(super) fn verify_ix(svm: &mut LiteSVM, f: Fixture<'_>) -> Instruction {
     );
     let roots = pool5_association_pda(&f.program, &f.pool_id, &publisher.pubkey()).0;
 
+    // The pool pinned this key at initialisation; the verifier account holds its payload.
     let (payload, vk_digest) = pool5_association_sbf_vk(DEPTH).unwrap();
     let vk = upload_and_freeze_vk(svm, &f.verifier, f.writer, &[0xA5; 32], payload);
     let proved = prove_pool5_association_sbf(
@@ -77,7 +80,7 @@ pub(super) fn verify_ix(svm: &mut LiteSVM, f: Fixture<'_>) -> Instruction {
     );
     let ix = ix_verify_pool5_association(
         &f.program, &f.writer.pubkey(), &stage, &f.pool5, &roots, &f.verifier,
-        &VerifyAssociationArgs { vk_digest, clean_root, bad_gap_root: bad_root, links: f.links },
+        &VerifyAssociationArgs { clean_root, bad_gap_root: bad_root, links: f.links },
     );
     // Alone, with no JoinSplit carrying these links in its transaction, the receipt answers for
     // nothing and the instruction is refused; the stage is left for the real transaction.
