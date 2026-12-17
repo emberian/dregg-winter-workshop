@@ -11,11 +11,15 @@ account: the balances between transfers are words of the witness, never of a tri
 is the statement of that rewriting, apart from any circuit: what such a proof establishes, in
 the terms of the per-transaction statement.
 
-* `TxAt AU r r' call` is `Weth9Tx.TxRoot` with the two state roots as bytes and the sixteen call
-  words (call value, caller, amount, recipient) apart (`txRoot_iff`).
+* `TxAt AU r r' call` is the per-transaction statement without gas: `Weth9Tx.TxRoot` as it was
+  before its gas word, with the two state roots as bytes and the sixteen call words (call value,
+  caller, amount, recipient) apart, and the run's exceptional halt still a case. `Weth9Tx.TxRoot`
+  now also states the gas the call uses (`Weth9Gas.transfer_of_gas`); the block circuit proves
+  this gas-free form.
 * `Chain AU r calls r'`: state roots exist between `r` and `r'`, one per call, each link a
-  `TxAt`. This is what a receipt of the recursive cycle states of transfers proved one per step
-  (`Weth9Cycle.transfers`).
+  `TxAt`. A receipt of the recursive cycle over transfers proved one per step
+  (`Weth9Cycle.transfers`) states each link as `Weth9Tx.TxRoot`: with its gas, for calls with the
+  frame facts that statement names.
 * A block is `slots` (the distinct storage slots it touches, each with its word before the
   block and after) and `steps` (each transfer: which two slots, its call words, the two words it
   writes). `StepsRun`: each step's execution relation (`Runs`, the conclusion of
@@ -35,7 +39,8 @@ open Dreggference.Evm.Sym Dreggference.Evm.Weth9 Dreggference.Evm.StateTrie Dreg
 open Dreggference.Evm.Weth9Tx
 set_option autoImplicit false
 
-/-- `Weth9Tx.TxRoot` between state roots `r` and `r'` for the call words `call`. -/
+/-- The per-transaction statement without gas between state roots `r` and `r'` for the call
+words `call`. -/
 def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
   ∀ T : Node, CanonRoot 64 T → Vals T → rootOf T = r →
     Collision ∨ ∃ S0 : Raw, T.get AU.key = some (some (acctRLP AU.acct S0)) ∧
@@ -57,17 +62,6 @@ def TxAt (AU : AcctUpdate) (r r' : Raw) (call : List (BitVec 64)) : Prop :=
             (∀ k, k.length = 64 → T'.get k =
               if k = AU.key then some (some (acctRLP AU.acct (rootOf ST'))) else T.get k) →
           rootOf T' = r'
-
-theorem pubNat_drop8 (vs : List (BitVec 64)) (j : Nat) : pubNat (vs.drop 8) j = pubNat vs (j + 2) := by
-  unfold pubNat
-  rw [List.drop_drop]
-  congr 3
-  omega
-
-theorem txRoot_iff (AU : AcctUpdate) (pubIo : List (BitVec 64)) :
-    TxRoot AU pubIo ↔ TxAt AU (pubBytes pubIo 0) (pubBytes pubIo 1) (pubIo.drop 8) := by
-  unfold TxRoot TxAt
-  simp only [pubNat_drop8]
 
 /-- State roots exist between `r` and `r'`, one per call, each link a transfer. -/
 inductive Chain (AU : AcctUpdate) : Raw → List (List (BitVec 64)) → Raw → Prop

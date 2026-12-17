@@ -10,7 +10,7 @@ ports: the words holding the state a step starts from, the state it ends in, and
 publishes. `txStep` is `Weth9Tx.txCircuit` registered that way: the state is the Ethereum
 state root (four words), a step starts at the root before (words 0-3) and ends at the root
 after (words 4-7), and it publishes the transfer's call value, caller, amount and recipient
-words (8-23). Because the transaction circuit names no slot, one registered program runs every
+words (8-23) and the gas its call starts with (24-27). Because the transaction circuit names no slot, one registered program runs every
 transfer of its storage shape.
 
 `relation_tx`: the relation the cycle's Step key registers for `txStep` implies
@@ -35,8 +35,9 @@ def stepCircuit (c : SlabCircuit) (inputWords : Nat) : WordCircuit :=
     andRows := c.andRows.map slabRowToWord, mulRows := [] }
 
 /-- The ports of a transaction step: state root before, state root after, the sixteen call
-words. This is `work::Ports` as the test registers it. -/
-def txPorts : Ports := ⟨[0, 1, 2, 3], [4, 5, 6, 7], (List.range 16).map (8 + ·), []⟩
+words and the four words of the gas the call starts with. This is `work::Ports` as the test
+registers it. -/
+def txPorts : Ports := ⟨[0, 1, 2, 3], [4, 5, 6, 7], (List.range 20).map (8 + ·), []⟩
 
 /-- The transaction circuit as a step program with `inputWords` declared inputs. -/
 def txStep (UA UB : TrieKey.UpdateK) (AU : AcctUpdate) (inputWords : Nat) : WordCircuit :=
@@ -57,7 +58,7 @@ theorem relation_tx (UA UB : TrieKey.UpdateK) (AU : AcctUpdate)
       fun rd (hr : rd ∈ ([] : List ShoutReadRow)) => absurd hr List.not_mem_nil⟩
   have hpub := (txM_sound w UA UB AU hUA hUB hAU).pub_map SlabSt.empty
   rw [show (SlabSt.empty.pubIoRev.reverse).map w = [] from rfl, List.nil_append] at hpub
-  have hpv : ((txM UA UB AU).run SlabSt.empty).1 = ((allocPubVec 24).run SlabSt.empty).1 := by
+  have hpv : ((txM UA UB AU).run SlabSt.empty).1 = ((allocPubVec 28).run SlabSt.empty).1 := by
     simp only [txM, SlabM.run_bind, SlabM.run_pure]
   have hio : (txCircuit UA UB AU).pubIoWords.map w =
       txPorts.stateIn.map w ++ txPorts.stateOut.map w ++ txPorts.pub.map w := by
