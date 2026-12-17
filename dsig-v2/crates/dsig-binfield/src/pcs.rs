@@ -4078,7 +4078,7 @@ mod tests {
     fn fused_commit_tables_are_the_composition() {
         let mut rng = SplitMix64::new(0xF05E);
         for (m, r, offset) in [(14, 1, 0), (14, 3, 0), (15, 2, 1u64 << 20), (16, 1, 0), (16, 3, 5u64 << 30), (18, 1, 0), (19, 2, 0), (20, 3, 1u64 << 40)] {
-            let base = BinPcsParams::new(13, 2, 3, BinTarget::Classical128).unwrap();
+            let base = BinPcsParams::new(13, 2, 3, BinTarget::Everyday80).unwrap();
             let params = BinPcsParams { word_vars: m, log_inv_rate: r, domain_offset: offset, ..base };
             let words: Vec<u64> = (0..1usize << m).map(|_| rng.next_u64()).collect();
             let mut coeffs: Vec<GF2_64> = words.iter().map(|&w| GF2_64(w)).collect();
@@ -4099,7 +4099,7 @@ mod tests {
     fn stage_one_encoding_is_the_folded_committed_code() {
         let mut rng = SplitMix64::new(0x5E1C);
         for (m, r, k, offset) in [(8, 1, 1, 0), (9, 1, 5, 1u64 << 12), (10, 2, 3, 0), (10, 3, 5, 3u64 << 13), (11, 3, 6, 0), (12, 1, 6, 0), (18, 1, 3, 0), (19, 3, 5, 1u64 << 40)] {
-            let base = BinPcsParams::new(13, 2, 3, BinTarget::Classical128).unwrap();
+            let base = BinPcsParams::new(13, 2, 3, BinTarget::Everyday80).unwrap();
             let params = BinPcsParams { word_vars: m, log_inv_rate: r, domain_offset: offset, ..base };
             let subs = params.subspaces(m + 1);
             let coeffs: Vec<GF2_64> = (0..1usize << m).map(|_| GF2_64(rng.next_u64())).collect();
@@ -4140,7 +4140,7 @@ mod tests {
         let folded = fold_code(Code::Base(&code0), 0, &[(alpha, beta)], &subs);
         // The step-1 code of `p1 + high X_(2^(m-1))`: the final-codeword transform, at a shape whose
         // final level is step 1.
-        let params = BinPcsParams { word_vars: m, final_vars: m - 1, log_inv_rate: r, ..BinPcsParams::new(13, 2, 3, BinTarget::Classical128).unwrap() };
+        let params = BinPcsParams { word_vars: m, final_vars: m - 1, log_inv_rate: r, ..BinPcsParams::new(13, 2, 3, BinTarget::Everyday80).unwrap() };
         let mut fc = p1.clone();
         fc.push(high);
         assert_eq!(final_codeword(&params, &fc, &subs), folded);
@@ -4268,7 +4268,7 @@ mod tests {
     #[test]
     fn binpcs_round_trips_multi_claim_and_rejects_corruption() {
         let mut rng = SplitMix64::new(707);
-        for target in [BinTarget::Classical128, BinTarget::Qrom128] {
+        for target in [BinTarget::Classical128, BinTarget::Qrom128, BinTarget::Everyday80] {
             let params = BinPcsParams::new(15, 2, 3, target).unwrap();
             let words: Vec<u64> = (0..1 << 9).map(|_| rng.next_u64()).collect();
             let (comm, state) = commit(&params, &words);
@@ -4361,7 +4361,7 @@ mod tests {
         let mut rng = SplitMix64::new(3305);
         let (mut full, mut collapsed) = (0, 0);
         for bit_vars in [22usize, 13] {
-            let merged = BinPcsParams::for_target(bit_vars, BinTarget::Classical128).unwrap();
+            let merged = BinPcsParams::for_target(bit_vars, BinTarget::Everyday80).unwrap();
             let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
             let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
             let (comm, state) = commit(&params, &words);
@@ -4432,8 +4432,8 @@ mod tests {
     #[test]
     fn a_bound_opening_refuses_a_root_or_parameters_it_was_not_bound_to() {
         let mut rng = SplitMix64::new(3304);
-        let params = BinPcsParams::for_target(13, BinTarget::Classical128).unwrap();
-        let other = BinPcsParams::for_target(14, BinTarget::Classical128).unwrap();
+        let params = BinPcsParams::for_target(13, BinTarget::Everyday80).unwrap();
+        let other = BinPcsParams::for_target(14, BinTarget::Everyday80).unwrap();
         let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let (comm2, _) = commit(&params, &words.iter().map(|w| w ^ 1).collect::<Vec<_>>());
@@ -4456,7 +4456,7 @@ mod tests {
     #[test]
     fn canopy_paths_round_trip_and_each_refusal_is_its_check() {
         let mut rng = SplitMix64::new(3303);
-        let merged = BinPcsParams::for_target(22, BinTarget::Classical128).unwrap();
+        let merged = BinPcsParams::for_target(22, BinTarget::Everyday80).unwrap();
         assert!(merged.fold_schedule.len() >= 2, "{:?}", merged.fold_schedule);
         let params = merged.clone().with_encoding(OpeningEncoding::CanopyPaths);
         assert_eq!(params.canonical().unwrap(), params);
@@ -4530,7 +4530,7 @@ mod tests {
     #[test]
     fn affine_opening_refuses_forged_rounds_terms_final_and_inner_fibers() {
         let mut rng = SplitMix64::new(0xF05E);
-        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Classical128, 0).unwrap();
+        let params = BinPcsParams::new_with_schedule(19, 2, vec![4, 2], 7, BinTarget::Everyday80, 0).unwrap();
         let words: Vec<u64> = (0..1 << 13).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let z: Vec<BinExt> = (0..19).map(|_| rand_ext(&mut rng)).collect();
@@ -4591,7 +4591,7 @@ mod tests {
     fn a_word_off_the_code_at_the_lost_coordinate_is_refused_where_queried() {
         let mut rng = SplitMix64::new(0x1057);
         // One stage, so the fold of every stage-0 fiber is checked against the final codeword.
-        let params = BinPcsParams::new_with_schedule(16, 1, vec![4], 6, BinTarget::Classical128, 0).unwrap();
+        let params = BinPcsParams::new_with_schedule(16, 1, vec![4], 6, BinTarget::Everyday80, 0).unwrap();
         let words: Vec<u64> = (0..1 << 10).map(|_| rng.next_u64()).collect();
         let (_, honest) = commit(&params, &words);
         let f0 = 1usize << params.fold_schedule[0];
@@ -4627,7 +4627,7 @@ mod tests {
     #[test]
     fn extreme_input_dimensions_return_size_errors() {
         for (bits, rate) in [(13, usize::MAX), (usize::MAX, 4), (usize::MAX, usize::MAX)] {
-            assert_eq!(BinPcsParams::new(bits, rate, 2, BinTarget::Classical128), Err(BinPcsError::Size));
+            assert_eq!(BinPcsParams::new(bits, rate, 2, BinTarget::Everyday80), Err(BinPcsError::Size));
         }
     }
 
@@ -4709,7 +4709,7 @@ mod tests {
 
         // Internal SIMD PoW grinding round-trip + bad-nonce rejection.
         let mut rng = SplitMix64::new(919);
-        let params = BinPcsParams::new_with_pow(15, 4, 3, BinTarget::Classical128, 12).unwrap();
+        let params = BinPcsParams::new_with_pow(15, 4, 3, BinTarget::Everyday80, 12).unwrap();
         let words: Vec<u64> = (0..1 << 9).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let z0: Vec<BinExt> = (0..15).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
@@ -4787,7 +4787,7 @@ mod tests {
         );
 
         // Custom heterogeneous schedule + larger final_vars round-trip.
-        let sched_params = BinPcsParams::new_with_schedule(16, 3, vec![2, 1], 7, BinTarget::Classical128, 10).unwrap();
+        let sched_params = BinPcsParams::new_with_schedule(16, 3, vec![2, 1], 7, BinTarget::Everyday80, 10).unwrap();
         let w16: Vec<u64> = (0..1 << 10).map(|_| rng.next_u64()).collect();
         let (c16, s16) = commit(&sched_params, &w16);
         let z16: Vec<BinExt> = (0..16).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
@@ -4797,7 +4797,7 @@ mod tests {
         verify(&sched_params, &c16, &cl16, &p16, &mut BinTranscript::new(b"sched")).unwrap();
 
         // External PoW with `pow_bits == 0` must be rejected (never silently ignored).
-        let zero_pow = BinPcsParams::new(15, 3, 2, BinTarget::Classical128).unwrap();
+        let zero_pow = BinPcsParams::new(15, 3, 2, BinTarget::Everyday80).unwrap();
         let (cz, sz) = commit(&zero_pow, &words);
         let pz = open(&zero_pow, &sz, &claims, &mut BinTranscript::new(b"zpow")).unwrap();
         assert_eq!(
@@ -4952,7 +4952,7 @@ mod tests {
     #[test]
     fn canopy_paths_reject_wrong_length_order_fiber_and_sibling() {
         let mut rng = SplitMix64::new(0xCA40_9911);
-        let params = BinPcsParams::for_target(22, BinTarget::Classical128)
+        let params = BinPcsParams::for_target(22, BinTarget::Everyday80)
             .unwrap()
             .with_encoding(OpeningEncoding::CanopyPaths);
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
@@ -5029,7 +5029,7 @@ mod tests {
     #[test]
     fn bound_opening_alignment_binds_pending_words() {
         let mut rng = SplitMix64::new(0xA116_4BD0);
-        let params = BinPcsParams::for_target(14, BinTarget::Classical128).unwrap();
+        let params = BinPcsParams::for_target(14, BinTarget::Everyday80).unwrap();
         let words: Vec<u64> = (0..1usize << params.word_vars).map(|_| rng.next_u64()).collect();
         let (comm, state) = commit(&params, &words);
         let z: Vec<BinExt> = (0..14).map(|_| rand_ext(&mut rng)).collect();
