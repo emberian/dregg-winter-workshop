@@ -2,6 +2,11 @@
 
 16 December 2026 · Compute · persvati · Private tests only
 
+**Later result.** [Native R1 group recovery](native-r1.md) connects 24 live
+encrypted projections to one collectible local D12 tick and exercises the
+replacement through the final token. The two narrower experiments below
+remain useful controls.
+
 Two native results now meet different parts of the purchase contract.
 A real encrypted Bonsai receipt can resume a Bushel after restart. A Lair
 can pay for an accepted class upgrade and recover the spend after losing
