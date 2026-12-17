@@ -5601,7 +5601,7 @@ mod tests {
     }
 
     const MESH_HOST: HostId = [0x5E; 32];
-    const MESH_TARGET: Target = (71, 42);
+    const MESH_TARGET: Target = Target::index(71, 42);
     const SETTLE: u64 = 1 << 3;
     const MESH_MAX_ERA: u64 = 50;
 
@@ -5623,7 +5623,7 @@ mod tests {
         let gate = AuthmeshGate::of_root_key(
             MESH_HOST,
             &[0xA1; 32],
-            GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+            GrantScope::on(MESH_TARGET),
             SETTLE,
             MESH_MAX_ERA,
         );
@@ -5636,7 +5636,7 @@ mod tests {
             AuthGrant {
                 root: self.payer,
                 holder,
-                scope: GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+                scope: GrantScope::on(MESH_TARGET),
                 ops_mask,
                 offset: 0,
                 cap: 500,
@@ -5674,7 +5674,7 @@ mod tests {
                 verifier: self.notary,
                 caveat_id: 4,
                 subject: self.payee,
-                target_scope: GrantScope::Object(MESH_TARGET.0, MESH_TARGET.1),
+                target_scope: GrantScope::on(MESH_TARGET),
                 discharge_nonce: nonce,
                 call_bind: None,
                 expiry_era: MESH_MAX_ERA,

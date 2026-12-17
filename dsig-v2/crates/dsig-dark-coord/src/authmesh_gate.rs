@@ -196,9 +196,8 @@ impl<P> AuthmeshClaim<P> {
     /// under which authority, with which evidence.
     pub(crate) fn nullifier_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        for word in [self.caller, self.target.0, self.target.1] {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
+        out.extend_from_slice(&self.caller.to_le_bytes());
+        out.extend_from_slice(&self.target.bytes());
         for part in [self.authority.bytes(), self.evidence.bytes()] {
             out.extend_from_slice(&(part.len() as u64).to_le_bytes());
             out.extend_from_slice(&part);

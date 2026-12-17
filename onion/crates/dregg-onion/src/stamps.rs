@@ -1402,7 +1402,7 @@ pub const RELAY_BANDWIDTH_BUSHEL_TAG: u64 = (u32::from_be_bytes(*b"STMP") as u64
 /// The object a stamp is spent on: the bandwidth of relay `relay_id` in `epoch`. The relay id
 /// names the bushel and the epoch the instance, so two relays or two epochs are two objects.
 pub fn relay_bandwidth(relay_id: u32, epoch: u64) -> Target {
-    (RELAY_BANDWIDTH_BUSHEL_TAG | u64::from(relay_id), epoch)
+    Target::index(RELAY_BANDWIDTH_BUSHEL_TAG | u64::from(relay_id), epoch)
 }
 
 /// The holder of every stamp grant: the anonymous bearer. It is one principal fixed by a label,
@@ -1418,11 +1418,10 @@ pub fn stamp_bearer() -> PrincipalId {
 /// units, until `ctx.epoch`. A stamp whose signature and proof verify under `mint`'s key for
 /// `ctx` was issued with this grant.
 pub fn stamp_grant(mint: PrincipalId, ctx: &StampContext, slice_len: u64) -> AuthGrant {
-    let (bushel, instance) = relay_bandwidth(ctx.relay_id, ctx.epoch);
     AuthGrant {
         root: mint,
         holder: stamp_bearer(),
-        scope: GrantScope::Object(bushel, instance),
+        scope: GrantScope::on(relay_bandwidth(ctx.relay_id, ctx.epoch)),
         ops_mask: 1u64.checked_shl(u32::from(ctx.tier)).unwrap_or(0),
         offset: 0,
         cap: slice_len,
