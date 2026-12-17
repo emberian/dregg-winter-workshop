@@ -10,7 +10,7 @@ use std::{
 
 /// Each export with the C prototype the Rust declares. The C compiler
 /// compares these with the prototypes Lean wrote.
-const EXPORTS: [(&str, &str); 16] = [
+const EXPORTS: [(&str, &str); 17] = [
     ("dww_authmesh_covers", "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)"),
     (
         "dww_authmesh_narrows",
@@ -49,6 +49,11 @@ const EXPORTS: [(&str, &str); 16] = [
     ("dww_authmesh_charge_fits", "uint8_t %(uint64_t,uint64_t,uint64_t)"),
     (
         "dww_authmesh_spend_admits",
+        "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
+         uint64_t,uint64_t,uint64_t,uint64_t)",
+    ),
+    (
+        "dww_authmesh_spend_clause",
         "uint8_t %(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,\
          uint64_t,uint64_t,uint64_t,uint64_t)",
     ),
@@ -125,6 +130,18 @@ fn main() {
             .arg(root.join("include/clang"))
             .arg("-I")
             .arg(root.join("include"));
+        // The object takes the wasm features the Rust target enables. A shared-memory module
+        // (the -threads targets) links only objects built with atomics and bulk memory, and
+        // rustc does not list atomics in CARGO_CFG_TARGET_FEATURE, so the target name says it.
+        let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        for feature in features.split(',') {
+            if matches!(feature, "bulk-memory" | "mutable-globals" | "simd128") {
+                clang.arg(format!("-m{feature}"));
+            }
+        }
+        if env::var("TARGET").unwrap().ends_with("-threads") {
+            clang.args(["-matomics", "-mbulk-memory"]);
+        }
         (clang, root.join("bin/llvm-ar"), None)
     } else if solana {
         // The platform-tools clang that built the rustc cargo-build-sbf runs, with Lean's own
