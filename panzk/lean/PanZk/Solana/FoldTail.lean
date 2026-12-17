@@ -114,33 +114,33 @@ def barrelWords : Nat → Nat
   | 0 => 0
   | n + 1 => 2 ^ n + 19 + barrelWords n
 
-theorem barrel_sound (w : Nat → BitVec 64) (sbw : Nat → Nat) (Yv : Nat → Word) (q : Nat)
-    (hbit : ∀ k, top (w (sbw k)) = q.testBit k) :
-    ∀ n src base off, (∀ j, j < 2 ^ n + 19 → w (src j) = Yv (off + j)) →
+theorem barrel_sound (w : Nat → BitVec 64) (sbw : Nat → Nat) (Yv : Nat → Word) (q : Nat) :
+    ∀ n src base off, (∀ k, k < n → top (w (sbw k)) = q.testBit k) →
+      (∀ j, j < 2 ^ n + 19 → w (src j) = Yv (off + j)) →
       (∀ r ∈ (barrel sbw n src base).1, r.Sat w) →
       ∀ j, j < 19 → w ((barrel sbw n src base).2 j) = Yv (off + q % 2 ^ n + j) := by
   intro n
   induction n with
   | zero =>
-    intro src base off hs _ j hj
+    intro src base off _ hs _ j hj
     simp only [barrel, Nat.pow_zero, Nat.mod_one, Nat.add_zero]
     exact hs j (by omega)
   | succ n ih =>
-    intro src base off hs h j hj
+    intro src base off hbit hs h j hj
     have hp := Nat.two_pow_pos n
     simp only [barrel, List.mem_append] at h ⊢
     have stage : ∀ j, j < 2 ^ n + 19 →
         w (base + j) = Yv (off + 2 ^ n * (if q.testBit n then 1 else 0) + j) := by
       intro j hj
       have := selRow_sound (h _ (.inl (List.mem_map.2 ⟨j, List.mem_range.2 hj, rfl⟩))) (msk_mask w (sbw n))
-      rw [this, eval_word, hbit n]
+      rw [this, eval_word, hbit n (by omega)]
       cases q.testBit n
       · simp only [Bool.false_eq_true, ↓reduceIte, Nat.mul_zero, Nat.add_zero]; exact hs j (by omega)
       · simp only [↓reduceIte, Nat.mul_one]
         rw [hs (j + 2 ^ n) (by rw [Nat.pow_succ]; omega)]
         congr 1; omega
     have r := ih (fun j => base + j) (base + 2 ^ n + 19) (off + 2 ^ n * (if q.testBit n then 1 else 0))
-      stage (fun r hr => h r (.inr hr)) j hj
+      (fun k hk => hbit k (by omega)) stage (fun r hr => h r (.inr hr)) j hj
     have tb := Nat.toNat_testBit q n
     rw [r, Nat.mod_pow_succ, ← tb]
     cases q.testBit n <;> simp only [Bool.toNat_true, Bool.toNat_false, Bool.false_eq_true, ↓reduceIte,
