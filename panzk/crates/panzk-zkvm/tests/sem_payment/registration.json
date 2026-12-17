@@ -6,16 +6,14 @@
   "grammars": [
     [
       "21 188",
-      "0 56 1 1 2 2",
-      "1 69 1 1 2 2",
-      "6 90 1 1 2 7",
+      "1 146 3 3 4 2",
       "3 83 5 5 7 2",
       "3 102 3 3 6 2",
       "8 52 0 2 3 59"
     ]
   ],
   "registry_sha256": {
-    "fp_with_leaf.sembook": "f1eb68d366a8c43bbd52fe6f93c8ea30beec3761413a2823518ee142e86d2d54",
+    "fp_with_leaf.sembook": "b24597d7c1832b4bf058915efbc3b88f37da82978f007d0a1f84d6b7bcbb7696",
     "q21.qpplan": "6bb76562cfb78ac0da6088817c4342e0663d05458a4951b6d5778392ffa036b1",
     "q21.txplan": "89eb53fd4a764ae577205c4e3d0f3fcf198fc660742373c2aa5def1b44a8fb69",
     "q29.qpplan": "29428aec8d0cac5bdbe6fad484e22929117c3ae5f694b05903c1bfcf8725e08e",
