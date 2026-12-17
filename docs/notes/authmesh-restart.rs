@@ -31,7 +31,7 @@ fn request(keys: &[MlDsaSigningKey; 3], seq: u64, caveat_id: u64, nonce: u64) ->
     };
     let grant = AuthGrant {
         holder: id(2),
-        scope: GrantScope::Object(0, 0),
+        scope: GrantScope::on(Target::index(0, 0)),
         ops_mask: 1 << META_MIGRATE_BIT,
         caveats: vec![condition],
         expiry_era: 9,
@@ -58,7 +58,7 @@ fn request(keys: &[MlDsaSigningKey; 3], seq: u64, caveat_id: u64, nonce: u64) ->
         verifier: id(3),
         caveat_id: condition.caveat_id,
         subject: id(2),
-        target_scope: GrantScope::Object(0, 0),
+        target_scope: GrantScope::on(Target::index(0, 0)),
         discharge_nonce: nonce,
         call_bind: Some(call.action_digest()),
         expiry_era: 9,
