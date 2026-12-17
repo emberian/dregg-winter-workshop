@@ -16,7 +16,7 @@ import Dsig.Spine.BinPcsVerify
   `mle r' W`, `W(y) = φ_α(Σ_i η^i eq(z_i[6..], y))` (`trueWeight`), the weight whose hypercube sum
   against the table is the ring switch's `query` (`query_eq_rsum_trueWeight`), the value `Honest`
   starts the sum-check from. The steps:
-  - `dualBasis_eq`: the Gauss–Jordan `dualBasis` is `dualLit`, evaluated by the kernel after the
+  - `dualBasisGJ_eq`: the Gauss–Jordan `dualBasisGJ` is `dualBasis` (`dualLit`), evaluated by the kernel after the
     Gram rows are read from a table of `Tr(X^n)`, `n < 127` (`gramRow_eq`, `tau_ok`);
   - `trace_dual_mul`: bit `j` of a word `g` is `Tr(d_j g)` (`dual_ok`: `Tr(d_j X^i) = δ_ij`, and
     the trace is additive, `decompG`, `trace_mul_bits`);
@@ -30,7 +30,7 @@ import Dsig.Spine.BinPcsVerify
     `eq(z, y)^(2^i) = eq(z^(2^i), y)` on the cube and `mle r' (eq(z', ·)) = Π_t (1 + r'_t + z'_t)`
     in characteristic `2` (`mle_eqCube_mul`).
 
-The kernel evaluations (`tau_ok`, `dualBasis_eq`, `dual_ok`, `dY_ok`, `dYFrob_ok`, `Yp_val`,
+The kernel evaluations (`tau_ok`, `dualBasisGJ_eq`, `dual_ok`, `dY_ok`, `dYFrob_ok`, `Yp_val`,
 `xPow_succ_ok`) are `decide +kernel` over at most `127` traces in `GF(2^64)` and a few hundred
 products in `E`.
 -/
@@ -680,28 +680,16 @@ theorem gramRow_eq (j : Nat) (hj : j < 64) : gramRow j = gramRowT j := by
   refine foldl_congr_mem _ _ _ _ fun k hk acc => ?_
   rw [trace_xPow_mul j k hj (List.mem_range.mp hk)]
 
-def dualLit : List Nat :=
-  [0x2aaaaaaaaaaaaaa9, 0xbffffffffffffff0, 0x5ffffffffffffff8, 0x555555555555555, 0xa80000000000000e,
-   0x5400000000000007, 0xaa0000000000000e, 0x5500000000000007, 0xaa8000000000000e, 0x5540000000000007,
-   0xaaa000000000000e, 0x5550000000000007, 0xaaa800000000000e, 0x5554000000000007, 0xaaaa00000000000e,
-   0x5555000000000007, 0xaaaa80000000000e, 0x5555400000000007, 0xaaaaa0000000000e, 0x5555500000000007,
-   0xaaaaa8000000000e, 0x5555540000000007, 0xaaaaaa000000000e, 0x5555550000000007, 0xaaaaaa800000000e,
-   0x5555554000000007, 0xaaaaaaa00000000e, 0x5555555000000007, 0xaaaaaaa80000000e, 0x5555555400000007,
-   0xaaaaaaaa0000000e, 0x5555555500000007, 0xaaaaaaaa8000000e, 0x5555555540000007, 0xaaaaaaaaa000000e,
-   0x5555555550000007, 0xaaaaaaaaa800000e, 0x5555555554000007, 0xaaaaaaaaaa00000e, 0x5555555555000007,
-   0xaaaaaaaaaa80000e, 0x5555555555400007, 0xaaaaaaaaaaa0000e, 0x5555555555500007, 0xaaaaaaaaaaa8000e,
-   0x5555555555540007, 0xaaaaaaaaaaaa000e, 0x5555555555550007, 0xaaaaaaaaaaaa800e, 0x5555555555554007,
-   0xaaaaaaaaaaaaa00e, 0x5555555555555007, 0xaaaaaaaaaaaaa80e, 0x5555555555555407, 0xaaaaaaaaaaaaaa0e,
-   0x5555555555555507, 0xaaaaaaaaaaaaaa8e, 0x5555555555555547, 0xaaaaaaaaaaaaaaae, 0x5555555555555557,
-   0xaaaaaaaaaaaaaaa6, 0x5555555555555553, 0xaaaaaaaaaaaaaaa4, 0x5555555555555552]
-
-/-- `dualBasis` (the Gauss–Jordan inverse of the trace Gram matrix) is `dualLit`. -/
-theorem dualBasis_eq : dualBasis = dualLit.map GF2_64.ofNat := by
+/-- The Gauss–Jordan inverse of the trace Gram matrix (`dualBasisGJ`, the Rust's
+`gf64::dual_basis`) is the verifier's `dualBasis`, `dualLit`. -/
+theorem dualBasisGJ_eq : dualBasisGJ = dualBasis := by
   have hrows : (List.range 64).map gramRow = (List.range 64).map gramRowT :=
     List.map_congr_left fun j hj => gramRow_eq j (List.mem_range.mp hj)
-  unfold dualBasis
+  unfold dualBasisGJ
   rw [hrows]
   decide +kernel
+
+theorem dualBasis_eq : dualBasis = dualLit.map GF2_64.ofNat := rfl
 
 theorem dual_ok : ((List.range 64).all fun j => (List.range 64).all fun i =>
     rsum 64 (fun l => if (GF2_64.ofNat (dualLit.getD j 0)).val.testBit l then tauG (i + l) else zero) ==
@@ -1165,7 +1153,7 @@ theorem wEvalOf_eq_mle (claims : List (Claim E)) (η α : E) (rp : List E)
     mle_rsum]
   exact rsum_congr' 320 fun i _ => (mle_mul' _ rp _).symm
 
-#assert_std_axioms finalEvalOf_eq_monoSum dualBasis_eq trace_dual_mul limb_eq_Trel ind_extBit phi_extBit
+#assert_std_axioms finalEvalOf_eq_monoSum dualBasisGJ_eq dualBasis_eq trace_dual_mul limb_eq_Trel ind_extBit phi_extBit
   frobCoeffs_getD frobEval_mle wEvalOf_eq_mle
 
 end Dsig.Spine.BinPcsVerifyEval

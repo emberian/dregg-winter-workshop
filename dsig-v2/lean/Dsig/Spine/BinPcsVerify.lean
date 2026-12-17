@@ -319,11 +319,34 @@ def gaussCol (st : List Nat × List Nat) (col : Nat) : List Nat × List Nat :=
         let v := inv.getD r 0
         if r ≠ col ∧ (mat.getD r 0).testBit col then v ^^^ pinv else v)
 
-/-- `gf64::dual_basis`: the trace-dual basis of `{1, X, …, X^63}`, the rows of the inverse Gram
-matrix. -/
-def dualBasis : List GF2_64 :=
+/-- `gf64::dual_basis`: the trace-dual basis of `{1, X, …, X^63}` as the Rust computes it, the
+rows of the inverse Gram matrix by Gauss–Jordan elimination. -/
+def dualBasisGJ : List GF2_64 :=
   let st := (List.range 64).foldl gaussCol ((List.range 64).map gramRow, (List.range 64).map (2 ^ ·))
   st.2.map GF2_64.ofNat
+
+/-- The trace-dual basis of `{1, X, …, X^63}` as words: `dualBasisGJ`'s value
+(`BinPcsVerifyEval.dualBasisGJ_eq`), whose defining property `Tr(d_j X^i) = δ_ij` is
+`BinPcsVerifyEval.trace_dual_xPow`. -/
+def dualLit : List Nat :=
+  [0x2aaaaaaaaaaaaaa9, 0xbffffffffffffff0, 0x5ffffffffffffff8, 0x555555555555555, 0xa80000000000000e,
+   0x5400000000000007, 0xaa0000000000000e, 0x5500000000000007, 0xaa8000000000000e, 0x5540000000000007,
+   0xaaa000000000000e, 0x5550000000000007, 0xaaa800000000000e, 0x5554000000000007, 0xaaaa00000000000e,
+   0x5555000000000007, 0xaaaa80000000000e, 0x5555400000000007, 0xaaaaa0000000000e, 0x5555500000000007,
+   0xaaaaa8000000000e, 0x5555540000000007, 0xaaaaaa000000000e, 0x5555550000000007, 0xaaaaaa800000000e,
+   0x5555554000000007, 0xaaaaaaa00000000e, 0x5555555000000007, 0xaaaaaaa80000000e, 0x5555555400000007,
+   0xaaaaaaaa0000000e, 0x5555555500000007, 0xaaaaaaaa8000000e, 0x5555555540000007, 0xaaaaaaaaa000000e,
+   0x5555555550000007, 0xaaaaaaaaa800000e, 0x5555555554000007, 0xaaaaaaaaaa00000e, 0x5555555555000007,
+   0xaaaaaaaaaa80000e, 0x5555555555400007, 0xaaaaaaaaaaa0000e, 0x5555555555500007, 0xaaaaaaaaaaa8000e,
+   0x5555555555540007, 0xaaaaaaaaaaaa000e, 0x5555555555550007, 0xaaaaaaaaaaaa800e, 0x5555555555554007,
+   0xaaaaaaaaaaaaa00e, 0x5555555555555007, 0xaaaaaaaaaaaaa80e, 0x5555555555555407, 0xaaaaaaaaaaaaaa0e,
+   0x5555555555555507, 0xaaaaaaaaaaaaaa8e, 0x5555555555555547, 0xaaaaaaaaaaaaaaae, 0x5555555555555557,
+   0xaaaaaaaaaaaaaaa6, 0x5555555555555553, 0xaaaaaaaaaaaaaaa4, 0x5555555555555552]
+
+/-- The trace-dual basis the verifier uses: `dualLit`, so that a binary importing this module does
+not run the `64 × 64` Gauss–Jordan elimination over `4,096` traces when it starts (`dualBasisGJ`,
+equal to it by `BinPcsVerifyEval.dualBasisGJ_eq`). -/
+def dualBasis : List GF2_64 := dualLit.map GF2_64.ofNat
 
 def sqIterG : Nat → GF2_64 → GF2_64
   | 0, a => a
