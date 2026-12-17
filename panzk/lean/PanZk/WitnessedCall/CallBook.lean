@@ -6,10 +6,10 @@ import PanZk.WitnessedCall.RequestRegions
 `callBook` runs, from one root call, both directions of a notarized session through the record
 regions (`RecordBook`: `dir_root` 0, `kdf` 1, `rec_start` 2, `chunk` 3, `rec_end` 4) and the
 request check against the call template's layout (`RequestRegions`: `str_scan_part` 6,
-`str_scan_full` 7, `str_table` 8, `req_check` 9, `req_lits` 10, `req_runs` 11). The entry is
-`call_root` (5). Region ids equal their positions (the loader requires it); the response checks
-of `certcall-response` follow from 14 once they exist (12 and 13 are reserved for the value
-commitment regions of the request).
+`str_scan_full` 7, `str_table` 8, `req_check` 9, `req_lits` 10, `req_runs` 11) with the value
+commitment of its committed holes (`ValueCommit`: `val_commit` 12, `val_commit_block` 13). The
+entry is `call_root` (5). Region ids equal their positions (the loader requires it); the response
+checks of `certcall-response` follow from 14 once they exist.
 
 ## `call_root` on the call advice `arg0`
 
@@ -34,7 +34,8 @@ layout digest) and compares the settled root. -/
 namespace PanZk.WitnessedCall.RecordBook
 
 open PanZk.Zkvm.SemVmRegionsEmit
-open PanZk.WitnessedCall.Text (TextIds ReqIds scanPartSrc scanFullSrc tableSrc checkSrcR litsSrc runsSrc)
+open PanZk.WitnessedCall.Text (TextIds ReqIds scanPartSrc scanFullSrc tableSrc checkSrcR litsSrc runsSrc
+  commitSrc commitBlockSrc)
 
 set_option autoImplicit false
 
@@ -42,7 +43,7 @@ def ridCall : Nat := 5
 
 /-- The text and request regions' ids in the composed book. -/
 def callTextIds : TextIds := { part := 6, full := 7, table := 8 }
-def callReqIds : ReqIds := { text := callTextIds, check := 9, lits := 10, runs := 11 }
+def callReqIds : ReqIds := { text := callTextIds, check := 9, lits := 10, runs := 11, commit := 12 }
 
 /-- The four words of the hash record at `p` (cells `p` and `p ^^^ 1`). -/
 def readHash (p : V) : SP (List V) := do
@@ -90,9 +91,9 @@ def callBook : SemBook :=
   { name := "witnessed_call", hashKind := .turboShake12, rootMode := .arenaHashPtr,
     srcs := [rootSrc, kdfSrc, recStartSrc, chunkSrc, recEndSrc, callRootSrc,
       scanPartSrc callTextIds, scanFullSrc callTextIds, tableSrc callTextIds.table strScanStep,
-      checkSrcR callReqIds, litsSrc callReqIds, runsSrc callReqIds] }
+      checkSrcR callReqIds, litsSrc callReqIds, runsSrc callReqIds, commitSrc 12, commitBlockSrc 13] }
 
-#guard callBook.srcs.map SemSrc.regionId == List.range 12
+#guard callBook.srcs.map SemSrc.regionId == List.range 14
 
 /-- Write `witnessed_call.sembook` into `outDir`. -/
 def emitCallBook (outDir : String) : IO Unit := do
