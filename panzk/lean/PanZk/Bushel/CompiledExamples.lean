@@ -226,8 +226,12 @@ theorem tab_circuit_refuses_unauthorized (c : AuthCtx) (q : TabParams) (s : TabS
 
 /-! ## The hand-written circuit of the liquidity position -/
 
-set_option maxHeartbeats 4000000 in
-theorem lp_counts : CountsFit (opCircuit lpSrc lpBody) := by bushel_counts
+/-- The counters fit from `stmtWordCost` of the entry statement (`entryWordRegion_wordCost_le`),
+without folding the statement or building the region. -/
+theorem lp_counts : CountsFit (opCircuit lpSrc lpBody) :=
+  countsFit_of_counters _ (compileWordRegion_countersFit _
+    (Nat.lt_of_le_of_lt (Nat.add_le_add_right (Nat.add_le_add_left
+      (entryWordRegion_wordCost_le _ _) _) _) (by decide +kernel)))
 
 theorem lp_fits : (opCircuit lpSrc lpBody).FitsU32 := lpCert.fitsU32 lp_counts
 
