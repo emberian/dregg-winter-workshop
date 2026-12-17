@@ -42,7 +42,7 @@ pub const FUTAMURA_UPGRADE_POLICY_SEMBOOK: &[u8] =
 
 /// Canonical 48-byte `SemVmBookDigest` hex of `futamura_upgrade_policy.sembook`.
 pub const FUTAMURA_UPGRADE_POLICY_BOOK_DIGEST_HEX: &str =
-    "e182f0e7610364a714534e3095bb1e7dcab4bdfa28c5017d6e1468a05af6848497d40693d92f44e5ed523635dd20b4d7";
+    "d2470c1efa2fd26c73d0ce871839b8375d7b9265a90f10bc047b177e417bcbcab5c803d3e9960ae493bd8a48e0198d66";
 
 /// Cached specialized First-Futamura `SemVmProgram` (`futamura_upgrade_policy.sembook`).
 pub fn futamura_upgrade_policy_program() -> &'static SemVmProgram {

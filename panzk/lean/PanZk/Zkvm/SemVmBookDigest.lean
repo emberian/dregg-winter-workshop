@@ -38,7 +38,7 @@ def bookDomain : UInt8 := 0x2F
 book's digest has it, so that both move together. -/
 def digestBytes : Nat := 48
 
-/-- **The digest that names a book**: TurboSHAKE256 of its `SVB6` bytes, `digestBytes` bytes. -/
+/-- **The digest that names a book**: TurboSHAKE256 of its `SVB7` bytes, `digestBytes` bytes. -/
 def bookDigest (book : SemBook) : List UInt8 :=
   Dsig.Emit.turboShake256List (encodeSemBook book).data.toList bookDomain digestBytes
 

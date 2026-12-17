@@ -5,10 +5,10 @@ import Dsig.Compiler.SlabKeccak
 import Dsig.Tactics.StdAxioms
 import Std.Data.HashMap
 
-/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB6`/`SVE1`/`WPRG` emitter
+/-! # `PanZk.Zkvm.SemVmRegionsEmit` — the semantic zkVM's region compiler, its books, and the `SVB7`/`SVE1`/`WPRG` emitter
 
 Authors every 64-bit word constraint system `panzk-zkvm`'s `sem_vm.rs` loads and emits them as
-canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB6` region
+canonical `WPRG` v1 circuits (`PanZk.Zkvm.WordCompile`), `SVE1` entry layouts and `SVB7` region
 books. Rust builds no
 constraint system by hand and holds no copy of the compiler: it solves a region's rows in stages
 between the region's effects, and reads every port and layout word from the artifacts.
@@ -30,9 +30,9 @@ between the region's effects, and reads every port and layout word from the arti
    `hashPorts`) are functions of its effects (`mem_execPorts`, ...). What a satisfying assignment
    means for the source program is `PanZk.Zkvm.SemVmRefine`. A region may also compute in
    `GF(2^320)`: field values are affine forms over 8-word slots in an aligned block of the lane,
-   products are rows of the region's field system (`BXPR`, proved by `SimdBinExtMulCo`), and a
+   products are rows of the region's field system (`encodeFieldSystem`, proved by `SimdBinExtMulCo`), and a
    field value's limbs are words to the word rows (`SOp.extFromWords`, `SOp.extToWords`).
-3. **Books and codec:** the `SemBook`s, `encodeSemBook` (`SVB6`: per region its circuit,
+3. **Books and codec:** the `SemBook`s, `encodeSemBook` (`SVB7`: per region its circuit,
    record words, effects, ports by kind, slot base and field system) and `encodeSemEntry` (`SVE1`).
 4. **Port kinds.** A call port is a lookup (through a committed pointer) or adjacent
    (`CallPort.adj`: answered by the next lane of the caller's region, `SP.callNext`); a hash port is
@@ -987,7 +987,7 @@ def normRow (n : Nat) (row : List (BitVec 64)) : List (BitVec 64) :=
   (List.range n).map fun i => row.getD i 0#64
 
 /-- Normalize a public table's rows to rectangular width `n` so both the region semantics and the
-`SVB6` encoder (`nrows` rows of `n` words) see one canonical table. -/
+`SVB7` encoder (`nrows` rows of `n` words) see one canonical table. -/
 def normTbl (n : Nat) (tbl : List (List (BitVec 64))) : List (List (BitVec 64)) :=
   tbl.map (normRow n)
 
@@ -4502,7 +4502,7 @@ enable theorems). -/
 theorem allSemBooks_costs : ∀ b ∈ allSemBooks, ∀ s ∈ b.srcs, 1 ≤ s.cost ∧ s.cost < 2 ^ 64 := by
   decide +kernel
 
-/-! ## 6. Canonical Little-Endian `SVB6`/`SVE1` Binary Codec & Artifact Manifest -/
+/-! ## 6. Canonical Little-Endian `SVB7`/`SVE1` Binary Codec & Artifact Manifest -/
 
 private def pushU32 (ba : ByteArray) (v : Nat) : ByteArray :=
   (((ba.push (UInt8.ofNat (v % 256))).push (UInt8.ofNat ((v / 256) % 256))).push
@@ -4567,18 +4567,49 @@ private def pushU16 (ba : ByteArray) (v : Nat) : ByteArray :=
 private def pushExt (ba : ByteArray) (x : BinExt320) : ByteArray :=
   x.1.foldl (fun acc c => pushU64Nat acc c.val) ba
 
-/-- A field system in `BXPR` v2 (`binext_mul.rs` `BinExtSystem::to_bytes`): header, the CSR offsets
-of the `A, B, C` sides of each row, the rows' constants, and the `(slot, frob, coef)` terms. -/
-def encodeBxpr (sv : Nat) (rows : List BinExtRow) : ByteArray :=
+/-- Which of `bs` are set, eight to a byte, least significant bit first. -/
+def pushBitmap (ba : ByteArray) (bs : List Bool) : ByteArray :=
+  let arr := bs.toArray
+  (List.range ((arr.size + 7) / 8)).foldl (fun acc k =>
+    acc.push ((List.range 8).foldl (fun (b : UInt8) j =>
+      if arr.getD (8 * k + j) false then b ||| ((1 : UInt8) <<< j.toUInt8) else b) 0)) ba
+
+/-- The 40 little-endian bytes of a field element. -/
+def extBytes (x : BinExt320) : List UInt8 := (pushExt ByteArray.empty x).toList
+
+/-- A region's word circuit in a book: the `WPRG` v1 header fields, the CSR offsets and 6-byte
+terms of `encodeWordCircuitWprg`, and of the constants (most are zero) a bitmap of the nonzero
+ones followed by those alone. -/
+def encodeRegionCircuit (c : WordCircuit) : ByteArray :=
+  let lins := c.allLins
+  let ba := pushU32s ByteArray.empty [c.numWords, c.inputWords, c.outputOffset, c.outputWords,
+    c.andRows.length, c.mulRows.length, (lins.map fun l => l.terms.length).sum]
+  let ba := pushBitmap ba (lins.map fun l => l.constWord != 0#64)
+  let ba := lins.foldl (fun acc l => if l.constWord = 0#64 then acc else pushU64Nat acc l.constWord.toNat) ba
+  let ba := (lins.foldl (fun (acc : ByteArray × Nat) l => (pushU32 acc.1 acc.2, acc.2 + l.terms.length)) (ba, 0)) |>
+    fun p => pushU32 p.1 p.2
+  lins.foldl (fun acc l => l.terms.foldl (fun a t =>
+    let (tag, arg) := t.2.encodeTag
+    (pushU32 a t.1).push tag |>.push arg) acc) ba
+
+/-- A region's field system in a book: slot vars, row and term counts, the CSR offsets of the
+`A, B, C` sides of each row, a bitmap of the nonzero row constants followed by those alone, and
+the terms `(slot, frob | g << 15)` with the coefficient written only when `g` is set (it is not
+`1`). `binext_mul.rs` `BinExtSystem` holds the same system. -/
+def encodeFieldSystem (sv : Nat) (rows : List BinExtRow) : ByteArray :=
   let lins := rows.flatMap fun r => [r.a, r.b, r.c]
-  let offs := (lins.foldl (fun (acc : List Nat × Nat) l =>
-    ((acc.2 + l.terms.length) :: acc.1, acc.2 + l.terms.length)) ([0], 0)).1.reverse
+  let zero := extBytes 0
+  let one := extBytes 1
   let terms := lins.flatMap BinExtLin.terms
-  let ba := ByteArray.mk #[0x42, 0x58, 0x50, 0x52] -- "BXPR"
-  let ba := pushU32 (pushU32 (pushU32 (pushU32 ba 2) sv) rows.length) terms.length
-  let ba := pushU32s ba offs
-  let ba := rows.foldl (fun acc r => pushExt (pushExt (pushExt acc r.a.constVal) r.b.constVal) r.c.constVal) ba
-  terms.foldl (fun acc t => pushExt (pushU16 (pushU32 acc t.slot) (t.frob % 320)) t.coef) ba
+  let ba := pushU32s ByteArray.empty [sv, rows.length, terms.length]
+  let ba := (lins.foldl (fun (acc : ByteArray × Nat) l => (pushU32 acc.1 acc.2, acc.2 + l.terms.length)) (ba, 0)) |>
+    fun p => pushU32 p.1 p.2
+  let ba := pushBitmap ba (lins.map fun l => extBytes l.constVal != zero)
+  let ba := lins.foldl (fun acc l => if extBytes l.constVal = zero then acc else pushExt acc l.constVal) ba
+  terms.foldl (fun acc t =>
+    let g := extBytes t.coef != one
+    let ba := pushU16 (pushU32 acc t.slot) (t.frob % 320 + if g then 32768 else 0)
+    if g then pushExt ba t.coef else ba) ba
 
 /-- A port: `en`, the indexed coordinate (flag byte, then the word), the looked-up words. -/
 private def pushPort (ba : ByteArray) (p : Port) : ByteArray :=
@@ -4594,23 +4625,24 @@ private def pushPorts (ba : ByteArray) (ps : List Port) : ByteArray :=
 /-- A region: id, name, cost, its `WPRG` circuit, its carried-input count and record words
 `(en, region, arg0, arg1, fuel_in, ret0, fuel_out, status, carry..)`, its effects in program
 order, its ports by kind (lookup exec, adjacent exec, static exec, arena, lookup hash, aligned hash), and its
-field block: the slot base word and the `BXPR` system (empty without field values). -/
+field block: the slot base word and the field system (`encodeFieldSystem`, empty without field
+values). Zero constants and unit coefficients, most of them, are written as bits. -/
 private def encodeSemRegion (ba : ByteArray) (r : CompiledSemRegion) : ByteArray :=
   let ba := pushU64Nat ba r.src.regionId
   let ba := pushString ba r.src.name
   let ba := pushU64Nat ba r.src.cost
-  let ba := pushBytes ba (encodeWordCircuitWprg r.circuit)
+  let ba := pushBytes ba (encodeRegionCircuit r.circuit)
   let ba := pushU32List ba r.record
   let effs := r.effects.filter fun e => !e.isBlock
   let ba := effs.foldl encodeEffect (pushU32 ba effs.length)
   let ba := pushPorts (pushPorts (pushPorts ba r.lookupExecPorts) r.adjPorts) r.staticPorts
   let ba := pushPorts (pushPorts (pushPorts ba r.arenaPorts) r.lookupHashPorts) r.alignedPorts
-  pushBytes (pushU32 ba r.src.slotBase) (if r.nslot = 0 then ByteArray.empty else encodeBxpr r.slotVars r.bx)
+  pushBytes (pushU32 ba r.src.slotBase) (if r.nslot = 0 then ByteArray.empty else encodeFieldSystem r.slotVars r.bx)
 
-/-- Encode a `SemBook` into canonical `SVB6` bytes (each region embeds its canonical `WPRG` v1 bytes). -/
+/-- Encode a `SemBook` into canonical `SVB7` bytes (each region's circuit by `encodeRegionCircuit`). -/
 def encodeSemBook (book : SemBook) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x36] -- "SVB6"
-  let ba := pushU32 magic 6
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x37] -- "SVB7"
+  let ba := pushU32 magic 7
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
@@ -4620,8 +4652,8 @@ def encodeSemBook (book : SemBook) : ByteArray :=
 /-- `encodeSemBook` from regions the caller has already compiled (`regs = book.regions`), so an
 emitter that also checks the compiled regions compiles each one once. -/
 def encodeSemBookWith (book : SemBook) (regs : List CompiledSemRegion) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x36]
-  let ba := pushU32 magic 6
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x37]
+  let ba := pushU32 magic 7
   let ba := pushString ba book.name
   let ba := ba.push (match book.hashKind with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match book.rootMode with | .retWord => 0 | .arenaHashPtr => 1)
@@ -4657,7 +4689,7 @@ def allSemEntryArtifacts : List (String × SemRootMode × Bool) :=
     ("entry_arenahash_plain.sementry", .arenaHashPtr, false),
     ("entry_arenahash_oblivious.sementry", .arenaHashPtr, true) ]
 
-/-- The `SemVm` program book `SVB6` artifacts emitted into `artifacts/sem_vm/`. -/
+/-- The `SemVm` program book `SVB7` artifacts emitted into `artifacts/sem_vm/`. -/
 def allSemBookArtifacts : List (String × SemBook) :=
   [ ("recursive_tree.sembook", recursiveTreeBook),
     ("lazy_merkle_loop.sembook", lazyMerkleLoopBook),
@@ -4786,7 +4818,7 @@ theorem hot_regions_fit_64 :
     (SemReg.compile evalTreeSrc).circuit.numWords ≤ 64 ∧ (SemReg.compile merkleStepSrc).circuit.numWords ≤ 64 := by
   decide +kernel
 
-/-! ### 7b. Public-table `SVB6` rectangular normalization & `encodeSemBook` injectivity -/
+/-! ### 7b. Public-table `SVB7` rectangular normalization & `encodeSemBook` injectivity -/
 
 section TableCodecInjectivity
 
@@ -4897,8 +4929,8 @@ private theorem toL_encodeEffect_tread (ba : ByteArray) (p : TablePort) :
   rw [toL_foldl rowBytes hRow, toL_pushU32', List.append_assoc]
 
 private def encodeBookHdr (bname : String) (hk : SemHashKind) (rm : SemRootMode) (nregs : Nat) : ByteArray :=
-  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x36]
-  let ba := pushU32 magic 6
+  let magic : ByteArray := ByteArray.mk #[0x53, 0x56, 0x42, 0x37]
+  let ba := pushU32 magic 7
   let ba := pushString ba bname
   let ba := ba.push (match hk with | .keccak256 => 0 | .turboShake12 => 1)
   let ba := ba.push (match rm with | .retWord => 0 | .arenaHashPtr => 1)
@@ -4909,7 +4941,7 @@ private def afterTreadBytes (effPost : List Effect) (c0 : CompiledSemRegion) (sb
   let ba := effPost.foldl encodeEffect ba0
   let ba := pushPorts (pushPorts (pushPorts ba c0.lookupExecPorts) c0.adjPorts) c0.staticPorts
   let ba := pushPorts (pushPorts (pushPorts ba c0.arenaPorts) c0.lookupHashPorts) c0.alignedPorts
-  pushBytes (pushU32 ba sb) (if c0.nslot = 0 then ByteArray.empty else encodeBxpr c0.slotVars c0.bx)
+  pushBytes (pushU32 ba sb) (if c0.nslot = 0 then ByteArray.empty else encodeFieldSystem c0.slotVars c0.bx)
 
 private theorem toL_afterTreadBytes (effPost : List Effect) (c0 : CompiledSemRegion) (sb : Nat) (ba0 : ByteArray) :
     toL (afterTreadBytes effPost c0 sb ba0) =
@@ -5222,7 +5254,7 @@ theorem encodeSemBook_tread_normTbl_eq
     let ba := pushU64Nat baBeforeReg rid
     let ba := pushString ba rname
     let ba := pushU64Nat ba cost
-    let ba := pushBytes ba (encodeWordCircuitWprg c0.circuit)
+    let ba := pushBytes ba (encodeRegionCircuit c0.circuit)
     let ba := pushU32List ba c0.record
     effPre.foldl encodeEffect (pushU32 ba (effPre.length + 1 + effPost.length))
   let fullPref : List UInt8 := toL (treadHdr regHdr r1.1.1 r2.1 outs pos)
@@ -5272,7 +5304,7 @@ theorem encodeSemBook_tread_normTbl_eq
   simpa using hp
 
 /-- Ragged vs rectangular 1-word public tables from `report-t2b`: previously flattened to identical
-`SVB6` bytes while returning `0` vs `10`; under `normTbl`, `codecRowsA` normalizes to
+`SVB7` bytes while returning `0` vs `10`; under `normTbl`, `codecRowsA` normalizes to
 `[[0#64], [10#64]]` and encodes distinctly from `codecRowsB = [[10#64], [20#64]]`. -/
 def codecRowsA : List (List (BitVec 64)) := [[], [10#64, 20#64]]
 def codecRowsB : List (List (BitVec 64)) := [[10#64], [20#64]]
