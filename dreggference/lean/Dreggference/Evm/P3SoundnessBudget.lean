@@ -93,11 +93,11 @@ its verifier query count. -/
 def Relation.drawLedger (r : Relation) : Shape :=
   let (fields, rows, depth) := match r with
     | .s03 => (32, 27+22+17, 21)
-    | .exitP => (30, 27+22+18, 19)
+    | .exitP => (29, 27+18, 18)
   ⟨r.outer + fields + rows, rows, depth⟩
 
 theorem draw_ledger (r : Relation) : r.drawLedger.valid r ∧
-    r.drawLedger.rounds = (match r with | .s03 => 167 | .exitP => 160) := by
+    r.drawLedger.rounds = (match r with | .s03 => 167 | .exitP => 137) := by
   unfold Shape.valid
   cases r <;> decide +kernel
 
