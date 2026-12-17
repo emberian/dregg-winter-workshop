@@ -11,6 +11,7 @@
     "dsig-v2/lean/Dsig/ConcreteSecurity/BinZkShipped.lean": "b53aa6a57530921f7ace818d134796e89b809e41603211915e41355f8e1ea0c7",
     "dsig-v2/lean/Dsig/Crypto/OpeningMask.lean": "e52907637c10870a1a1919134633fcc0425fe964c8176c98c39cb90dd2dceaf4",
     "dsig-v2/lean/Dsig/Crypto/OpeningPads.lean": "49ac85d5abcc4b511316ca1134c74dddb68030e774f6f937b22299121995e849",
+    "dsig-v2/lean/Dsig/Curves/Core.lean": "f95c9b04d5dedd623eed0c382ebc7a2cd54dc75e343d36b5816226bcb667443b",
     "dsig-v2/lean/Dsig/Emit/Duplex.lean": "452b02fb4d4818926aaa51f45242103e299d722ae74d474dcdd277aeea1eee0f",
     "dsig-v2/lean/Dsig/Piop/KeccakRmfe.lean": "cc658539fe7e20e9047b5d8d19dc79ef47884daa90e9a1d32429f3dd6a380835",
     "dsig-v2/lean/Dsig/Piop/PointerLinkBatch.lean": "bd56c64689ea5d68b98b0a53be63da7227982b5225f833aab602f68bf31bfbfe",
@@ -21,6 +22,8 @@
     "dsig-v2/lean/Dsig/Piop/PointerLinkRust.lean": "8a99143972d87a8f0ab01ca9d93d10f8f1192183b7b1acd3138c3a0d38baf157",
     "dsig-v2/lean/Dsig/Piop/PointerLinkSound.lean": "0d98dc9d7a38f15c8f1f64a46a31b57de13d88a550b6746919d60b1b57fc7cb1",
     "dsig-v2/lean/Dsig/Piop/PointerLinkZk.lean": "6800d7c21cb28cd0125500dab0d64f7a79cd14dab82027c47a8e1d6c4cdc556e",
+    "dsig-v2/lean/Dsig/Sidecar/Prime.lean": "0becde02d2f5b108607108e58a9039638c768879f3394140b66242890eedb592",
+    "dsig-v2/lean/Dsig/Sidecar/QuadCircuit.lean": "3b66b00ce2e7aae2ca80172860ad715ce00da9ad4a450e62e506d8e8d404c531",
     "dsig-v2/lean/Dsig/Spine/BinPcsFinalLength.lean": "27134a970891b5b66eb9323edc7ee29af1ed49367d0602e08eab37f4f07a99d3",
     "dsig-v2/lean/Dsig/Spine/BinPcsPaths.lean": "56c90fe1abda7bc7874a6af643cde2f2abc9bcef0f75072424e60bce596672ad",
     "dsig-v2/lean/Dsig/Spine/BinPcsVerify.lean": "7133fbf3933a428a85e5c2e1cfbf0134256278432a0a53e840125abe1ad188dc",
@@ -121,7 +124,7 @@
         "file": "panzk/lean/PanZk/Bushel/ProofRepository.lean",
         "token": "admit",
         "max": 7,
-        "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry → Prop)`), not the tactic."
+        "reason": "`admit` is the binder name of the entry-admission predicate (`(admit : Entry \u2192 Prop)`), not the tactic."
       },
       {
         "file": "dreggference/lean/Dreggference/Evm/P3ExitForms.lean",
