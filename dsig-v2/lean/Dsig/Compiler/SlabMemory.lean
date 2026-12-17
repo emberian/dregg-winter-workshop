@@ -1,0 +1,453 @@
+import Dsig.Compiler.SlabCall
+import Dsig.Compiler.SlabGadgets
+import Dsig.Piop.MemCheck
+
+/-!
+# `Dsig.Compiler.SlabMemory` — read/write memory as words of a circuit: a multiset call and rows
+
+A circuit that reads and writes a memory at addresses it computes publishes its accesses as words:
+per access an enable word, the key, a time, the value read and the value written. This module
+says when such words are consistent memory (`MemLayout.Holds`: `Dsig.Piop.MemCheck.Valid` on
+them) and gives the construction that makes them so (`MemLayout.holds_of_sat`):
+
+* one **multiset call** (`msetCo`, tag `"multiset"`, proved by `dsig_slab::channel::ChannelCo`'s
+  grand product): the enabled tuples its emit ports carry are, as a multiset, those its receive
+  ports carry (`MsetSat`). It is one instance whose input ports are every port's enable word and
+  tuple words in order (`msetBlock`; a `Family` of count one), so the circuit form's passes carry
+  it unchanged;
+* per access two words of the checker, `src` and `gap`, and three AND rows (`orderRows`): the
+  time is odd, and `src + gap = time - 1` with no wraparound, so `src < time`.
+
+The tokens are those of `MemCheck`: an initial entry emits `(key, value)` (its time word is
+absent, so zero), an access emits `(key, wr, time)` and receives `(key, rd, src)`, a final entry
+receives `(key, value, time)` with its own time word. Tuples are compared padded with zero
+words to the width `kw + vw + 1` (`pad`), as `ChannelCo` compresses them.
+
+**Who owns which words.** The publisher (a template instance, a lane, a state circuit) holds every
+port word: for an access its enable, key, time, read and written words (a read-only access may
+name its read words as its written words) and the two checker words `src` and `gap`, which the
+witness generator fills (`MemCheck.srcOf`); for a final entry its time word (`MemCheck.lastOf`).
+The time of an access must be odd (`2 * position + 1`): the rows check it.
+
+`holds_of_sat` is unconditional on the words; `Holds` itself is the implication from distinct
+initial keys, which the publisher of the initial entries discharges (a state circuit opening
+each key once, a lane whose image words sit at distinct static keys).
+-/
+
+namespace Dsig.Compiler.SlabMemory
+
+open Dsig.Compiler.SlabCircuit
+open Dsig.Compiler.SlabCall
+open Dsig.Compiler.SlabGadgets
+open Dsig.Piop.MemCheck
+
+set_option autoImplicit false
+
+abbrev Word := BitVec 64
+
+/-! ## The multiset call -/
+
+/-- A list of words padded with zero words to width `W`. -/
+def pad (W : Nat) (l : List Word) : List Word := l ++ List.replicate (W - l.length) 0#64
+
+/-- The tuple an `(enable, words)` pair carries: its words padded to `W` when bit 0 of the
+enable word is set, none otherwise. -/
+def tupleOf (W : Nat) (p : Word × List Word) : Option (List Word) :=
+  if p.1.getLsbD 0 then some (pad W p.2) else none
+
+/-- **The multiset relation on values**: the enabled emitted tuples are a permutation of the
+enabled received tuples. -/
+def MsetVals (W : Nat) (emit recv : List (Word × List Word)) : Prop :=
+  List.Perm (emit.filterMap (tupleOf W)) (recv.filterMap (tupleOf W))
+
+/-- A port of a multiset call: an enable word and the words of its tuple. -/
+structure MsetPort where
+  en : Nat
+  words : List Nat
+  deriving DecidableEq, Repr
+
+def MsetPort.val (w : Nat → Word) (p : MsetPort) : Word × List Word := (w p.en, p.words.map w)
+
+/-- **The multiset relation on a circuit's words.** -/
+def MsetSat (W : Nat) (emit recv : List MsetPort) (w : Nat → Word) : Prop :=
+  MsetVals W (emit.map (·.val w)) (recv.map (·.val w))
+
+/-- Split a flat list of words into `(enable, words)` pairs of the given tuple lengths. -/
+def split : List Nat → List Word → List (Word × List Word) × List Word
+  | [], l => ([], l)
+  | n :: ns, l =>
+    let e := l.headD 0#64
+    let rest := l.drop 1
+    let (ps, tail) := split ns (rest.drop n)
+    ((e, rest.take n) :: ps, tail)
+
+/-- The flat port words of a list of ports: each enable word, then its tuple words. -/
+def flatWords (ps : List MsetPort) : List Nat := ps.flatMap fun p => p.en :: p.words
+
+theorem split_flat (w : Nat → Word) : ∀ (ps : List MsetPort) (rest : List Word),
+    split (ps.map (·.words.length)) ((flatWords ps).map w ++ rest) = (ps.map (·.val w), rest)
+  | [], rest => rfl
+  | p :: ps, rest => by
+    have ih := split_flat w ps rest
+    simp only [flatWords, List.flatMap_cons, List.map_append, List.map_cons, List.cons_append,
+      List.append_assoc] at ih ⊢
+    simp only [split, List.headD_cons, List.drop_one, List.tail_cons]
+    rw [List.drop_append_of_le_length (by simp), List.drop_eq_nil_of_le (by simp), List.nil_append,
+      ih, List.take_append_of_le_length (by simp), List.take_of_length_le (by simp)]
+    rfl
+
+/-- Little-endian `u32` bytes. -/
+def u32le (n : Nat) : List UInt8 :=
+  [n.toUInt8, (n >>> 8).toUInt8, (n >>> 16).toUInt8, (n >>> 24).toUInt8]
+
+/-- **The multiset coprocessor.** Parameters: the width `W`, the number of emit ports, each emit
+port's tuple length, the number of receive ports, each receive port's tuple length (`u32`s). One
+instance's input ports are `flatWords emit ++ flatWords recv`; it has no outputs. -/
+def msetCo (W : Nat) (emitLens recvLens : List Nat) : Coprocessor where
+  tag := "multiset"
+  params := u32le W ++ u32le emitLens.length ++ emitLens.flatMap u32le ++ u32le recvLens.length ++
+    recvLens.flatMap u32le
+  ins := (emitLens.map (· + 1)).sum + (recvLens.map (· + 1)).sum
+  outs := 0
+  Rel := fun ins _ =>
+    let (e, rest) := split emitLens ins
+    MsetVals W e (split recvLens rest).1
+
+/-- A multiset call as a call block: one instance on the ports' words. -/
+def msetBlock (W : Nat) (emit recv : List MsetPort) : CallBlock :=
+  ⟨msetCo W (emit.map (·.words.length)) (recv.map (·.words.length)),
+    [Family.one (flatWords emit ++ flatWords recv) []]⟩
+
+/-- **The call block means the multiset relation.** -/
+theorem msetBlock_sat (W : Nat) (emit recv : List MsetPort) (w : Nat → Word) :
+    (msetBlock W emit recv).Sat w ↔ MsetSat W emit recv w := by
+  unfold CallBlock.Sat msetBlock
+  simp only [List.mem_singleton, forall_eq]
+  constructor
+  · intro h
+    have := h 0 (by simp [Family.one])
+    rw [Family.one_inWords, Family.one_outWords] at this
+    simp only [msetCo, List.map_append] at this
+    rw [split_flat w emit, ← List.append_nil ((flatWords recv).map w), split_flat w recv] at this
+    exact this
+  · intro h r hr
+    have hr0 : r = 0 := by simpa [Family.one] using hr
+    subst hr0
+    rw [Family.one_inWords, Family.one_outWords]
+    simp only [msetCo, List.map_append]
+    rw [split_flat w emit, ← List.append_nil ((flatWords recv).map w), split_flat w recv]
+    exact h
+
+/-! ## The order rows: `src < time` -/
+
+theorem xor_one_toNat_lt (x : Word) (h : x.getLsbD 0 = true) : (x ^^^ 1#64).toNat < x.toNat := by
+  have e : x ^^^ 1#64 = (x >>> 1) <<< 1 := by
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    cases i with
+    | zero => simp [h]
+    | succ i =>
+      simp only [BitVec.getLsbD_xor, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight]
+      simp [hi, Nat.add_comm]
+  have hodd : x.toNat % 2 = 1 := by
+    have := h
+    simp only [BitVec.getLsbD, Nat.testBit_zero] at this
+    simpa using this
+  rw [e, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight, Nat.shiftLeft_eq, Nat.shiftRight_eq_div_pow]
+  have hx := x.isLt
+  have : x.toNat / 2 ^ 1 * 2 ^ 1 % 2 ^ 64 = x.toNat / 2 * 2 := by
+    rw [Nat.mod_eq_of_lt] <;> simp <;> omega
+  rw [this]; omega
+
+/-- Bit 0 of word `t` is one. -/
+def oddRow (t : Nat) : SlabAndRow := ⟨SlabLin.word t, SlabLin.const 1#64, SlabLin.const 1#64⟩
+
+/-- Carry-chain row of `w s + w g = w t ^^^ 1` (`addCarryRow` with the sum `t ^^^ 1`). -/
+def ltCarryRow (s g t : Nat) : SlabAndRow :=
+  ⟨((sl1 g).xor (sl1 t)).xor (SlabLin.const 2#64), ((sl1 s).xor (sl1 t)).xor (SlabLin.const 2#64),
+    ((((sl1 s).xor (sl1 g)).xor (sl1 t)).xor (SlabLin.const 2#64)).xor
+      ((((SlabLin.word s).xor (SlabLin.word g)).xor (SlabLin.word t)).xor (SlabLin.const 1#64))⟩
+
+/-- **The order rows of one access**: its time word `t` is odd and `w s + w g = w t - 1`. -/
+def ltRows (s g t : Nat) : List SlabAndRow := [oddRow t, ltCarryRow s g t, addTopRow s g t]
+
+theorem oddRow_sat_iff (w : Nat → Word) (t : Nat) : (oddRow t).Sat w ↔ (w t).getLsbD 0 = true := by
+  simp only [SlabAndRow.Sat, oddRow, eval_word, eval_const]
+  constructor
+  · intro h
+    have := congrArg (fun v => v.getLsbD 0) h
+    simpa using this
+  · intro h
+    apply BitVec.eq_of_getLsbD_eq
+    intro i hi
+    cases i with
+    | zero => simp [h]
+    | succ i => simp [BitVec.getLsbD_one]
+
+theorem ltCarryRow_sat_iff (w : Nat → Word) (s g t : Nat) :
+    (ltCarryRow s g t).Sat w ↔ carryEq (w s) (w g) (w t ^^^ 1#64) := by
+  simp only [SlabAndRow.Sat, ltCarryRow, eval_xor, eval_word, eval_sl1, eval_const, carryEq,
+    BitVec.shiftLeft_xor_distrib]
+  have h2 : (1#64 : Word) <<< 1 = 2#64 := rfl
+  rw [h2]
+  constructor <;> intro h <;> (rw [← h]; ac_rfl)
+
+theorem addTopRow_xor_one (w : Nat → Word) (s g t : Nat) :
+    (addTopRow s g t).Sat w ↔ topEq (w s) (w g) (w t ^^^ 1#64) := by
+  rw [addTopRow_sat_iff]
+  simp only [topEq, BitVec.ushiftRight_xor_distrib]
+  have h0 : (1#64 : Word) >>> 63 = 0#64 := rfl
+  rw [h0, BitVec.xor_zero]
+
+/-- **The order rows are `src < time`, with an odd time.** -/
+theorem ltRows_sound {w : Nat → Word} {s g t : Nat} (h : ∀ r ∈ ltRows s g t, r.Sat w) :
+    (w s).toNat < (w t).toNat ∧ (w t).getLsbD 0 = true := by
+  have ho := (oddRow_sat_iff w t).1 (h _ (by simp [ltRows]))
+  have hc := (ltCarryRow_sat_iff w s g t).1 (h _ (by simp [ltRows]))
+  have ht := (addTopRow_xor_one w s g t).1 (h _ (by simp [ltRows]))
+  have hsum := add_no_overflow_sound hc ht
+  have := xor_one_toNat_lt (w t) ho
+  exact ⟨by omega, ho⟩
+
+/-- **And every `src < time` with an odd time satisfies them**, with `gap = time - 1 - src`. -/
+theorem ltRows_complete {w : Nat → Word} {s g t : Nat} (ho : (w t).getLsbD 0 = true)
+    (hg : (w s).toNat + (w g).toNat = (w t ^^^ 1#64).toNat) : ∀ r ∈ ltRows s g t, r.Sat w := by
+  obtain ⟨hc, ht⟩ := add_no_overflow_complete hg
+  intro r hr
+  simp only [ltRows, List.mem_cons, List.not_mem_nil, or_false] at hr
+  rcases hr with rfl | rfl | rfl
+  · exact (oddRow_sat_iff w t).2 ho
+  · exact (ltCarryRow_sat_iff w s g t).2 hc
+  · exact (addTopRow_xor_one w s g t).2 ht
+
+/-! ## A memory in a circuit's words -/
+
+/-- An initial entry's words. -/
+structure EntryPorts where
+  en : Nat
+  key : List Nat
+  val : List Nat
+  deriving DecidableEq, Repr
+
+/-- An access's words: the publisher's (`en`, `key`, `time`, `rd`, `wr`) and the checker's
+(`src`, `gap`). -/
+structure AccPorts where
+  en : Nat
+  key : List Nat
+  time : Nat
+  rd : List Nat
+  wr : List Nat
+  src : Nat
+  gap : Nat
+  deriving DecidableEq, Repr
+
+/-- A final entry's words, with the time of the write it holds (a checker word). -/
+structure FinPorts where
+  en : Nat
+  key : List Nat
+  val : List Nat
+  time : Nat
+  deriving DecidableEq, Repr
+
+/-- A memory of `kw`-word keys and `vw`-word values in a circuit's words. -/
+structure MemLayout where
+  kw : Nat
+  vw : Nat
+  init : List EntryPorts
+  acc : List AccPorts
+  fin : List FinPorts
+  deriving DecidableEq, Repr
+
+namespace MemLayout
+
+variable (L : MemLayout)
+
+/-- Every key, value and time list has the layout's widths. -/
+def WF : Prop :=
+  (∀ e ∈ L.init, e.key.length = L.kw ∧ e.val.length = L.vw) ∧
+  (∀ a ∈ L.acc, a.key.length = L.kw ∧ a.rd.length = L.vw ∧ a.wr.length = L.vw) ∧
+  (∀ f ∈ L.fin, f.key.length = L.kw ∧ f.val.length = L.vw)
+
+/-- The tuple width. -/
+def width : Nat := L.kw + L.vw + 1
+
+def emitPorts : List MsetPort :=
+  L.init.map (fun e => ⟨e.en, e.key ++ e.val⟩) ++ L.acc.map (fun a => ⟨a.en, a.key ++ a.wr ++ [a.time]⟩)
+
+def recvPorts : List MsetPort :=
+  L.acc.map (fun a => ⟨a.en, a.key ++ a.rd ++ [a.src]⟩) ++ L.fin.map (fun f => ⟨f.en, f.key ++ f.val ++ [f.time]⟩)
+
+/-- The multiset call of the memory. -/
+def call : CallBlock := msetBlock L.width L.emitPorts L.recvPorts
+
+/-- The order rows of every access. -/
+def orderRows : List SlabAndRow := L.acc.flatMap fun a => ltRows a.src a.gap a.time
+
+def on (w : Nat → Word) (en : Nat) : Bool := (w en).getLsbD 0
+
+/-- The enabled initial entries, as values. -/
+def initEntries (w : Nat → Word) : List (List Word × List Word) :=
+  (L.init.filter fun e => on w e.en).map fun e => (e.key.map w, e.val.map w)
+
+/-- The enabled accesses, as values. -/
+def records (w : Nat → Word) : List (Access (List Word) (List Word)) :=
+  (L.acc.filter fun a => on w a.en).map fun a =>
+    ⟨a.key.map w, (w a.time).toNat, (w a.src).toNat, a.rd.map w, a.wr.map w⟩
+
+/-- The enabled final entries with their time words. -/
+def finTokens (w : Nat → Word) : List (List Word × List Word × Nat) :=
+  (L.fin.filter fun f => on w f.en).map fun f => (f.key.map w, f.val.map w, (w f.time).toNat)
+
+/-- **The words are consistent memory**: for distinct initial keys, every enabled read returns
+the latest earlier enabled write of its key or its initial value, and the enabled final entries
+hold the last values (`MemCheck.Valid`). -/
+def Holds (w : Nat → Word) : Prop :=
+  ((L.initEntries w).map (·.1)).Nodup →
+    Valid (L.initEntries w) (L.records w) (finVals (L.finTokens w))
+
+/-! ### Tokens as tuples -/
+
+/-- A token as the tuple of words a port carries. -/
+def enc (t : List Word × List Word × Nat) : List Word := t.1 ++ t.2.1 ++ [BitVec.ofNat 64 t.2.2]
+
+/-- A tuple read back as a token. -/
+def dec (t : List Word) : List Word × List Word × Nat :=
+  (t.take L.kw, (t.drop L.kw).take L.vw, ((t.drop (L.kw + L.vw)).headD 0#64).toNat)
+
+/-- A token of the layout's widths and a time below `2 ^ 64`. -/
+def Fits (t : List Word × List Word × Nat) : Prop :=
+  t.1.length = L.kw ∧ t.2.1.length = L.vw ∧ t.2.2 < 2 ^ 64
+
+theorem dec_enc {t : List Word × List Word × Nat} (h : L.Fits t) : L.dec (enc t) = t := by
+  obtain ⟨k, v, n⟩ := t
+  obtain ⟨hk, hv, hn⟩ := h
+  simp only at hk hv hn
+  simp only [dec, enc, List.append_assoc]
+  refine Prod.ext ?_ (Prod.ext ?_ ?_)
+  · simp [← hk]
+  · simp [← hk, ← hv]
+  · simp only
+    rw [← hk, ← hv, ← List.length_append, ← List.append_assoc, List.drop_left]
+    simp [Nat.mod_eq_of_lt hn]
+
+/-- A permutation of the tuples of fitting tokens is a permutation of the tokens. -/
+theorem perm_of_enc {A B : List (List Word × List Word × Nat)} (hA : ∀ t ∈ A, L.Fits t)
+    (hB : ∀ t ∈ B, L.Fits t) (h : List.Perm (A.map enc) (B.map enc)) : List.Perm A B := by
+  have := h.map L.dec
+  rw [List.map_map, List.map_map] at this
+  have eA : A.map (L.dec ∘ enc) = A :=
+    (List.map_congr_left (g := id) fun t ht => L.dec_enc (hA t ht)).trans (List.map_id A)
+  have eB : B.map (L.dec ∘ enc) = B :=
+    (List.map_congr_left (g := id) fun t ht => L.dec_enc (hB t ht)).trans (List.map_id B)
+  rwa [eA, eB] at this
+
+theorem pad_enc_two {W : Nat} (k v : List Word) (hW : k.length + v.length + 1 = W) :
+    pad W (k ++ v) = k ++ v ++ [0#64] := by
+  simp only [pad, List.length_append]
+  rw [show W - (k.length + v.length) = 1 by omega]
+  rfl
+
+theorem pad_full {W : Nat} (l : List Word) (hW : l.length = W) : pad W l = l := by
+  simp [pad, hW]
+
+theorem filterMap_ports {α : Type} (W : Nat) (w : Nat → Word) (ps : List α) (en : α → Nat)
+    (words : α → List Nat) (tok : α → List Word × List Word × Nat) (enc : _ → List Word)
+    (h : ∀ p ∈ ps, pad W ((words p).map w) = enc (tok p)) :
+    (ps.map fun p => (⟨en p, words p⟩ : MsetPort).val w).filterMap (tupleOf W) =
+      ((ps.filter fun p => (w (en p)).getLsbD 0).map tok).map enc := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih =>
+    have ih := ih fun q hq => h q (List.mem_cons_of_mem _ hq)
+    simp only [List.map_cons, List.filterMap_cons, MsetPort.val, tupleOf, List.filter_cons]
+    by_cases hp : (w (en p)).getLsbD 0 = true
+    · simp only [hp, ↓reduceIte, List.map_cons]
+      rw [h p (List.mem_cons_self ..)]
+      simp only [MsetPort.val] at ih
+      rw [ih]
+    · simp only [Bool.not_eq_true] at hp
+      simp only [hp, Bool.false_eq_true, ↓reduceIte]
+      simp only [MsetPort.val] at ih
+      exact ih
+
+theorem ofNat_toNat (x : Word) : BitVec.ofNat 64 x.toNat = x := by simp
+
+/-- **The emitted tuples** are the initial tokens and the accesses' written tokens. -/
+theorem emit_tuples (hwf : L.WF) (w : Nat → Word) :
+    (L.emitPorts.map (·.val w)).filterMap (tupleOf L.width) =
+      ((L.initEntries w).map (fun (e : List Word × List Word) => (e.1, e.2, 0)) ++
+        (L.records w).map (fun (a : Access (List Word) (List Word)) => (a.key, a.wr, a.time))).map
+        enc := by
+  simp only [emitPorts, List.map_append, List.filterMap_append, initEntries, records, List.map_map]
+  congr 1
+  · refine (filterMap_ports L.width w L.init (·.en) (fun e => e.key ++ e.val)
+      (fun e => (e.key.map w, e.val.map w, 0)) enc fun e he => ?_).trans (by simp [Function.comp_def, on])
+    obtain ⟨hk, hv⟩ := hwf.1 e he
+    rw [List.map_append, pad_enc_two _ _ (by simp [hk, hv, width])]
+    simp [enc]
+  · refine (filterMap_ports L.width w L.acc (·.en) (fun a => a.key ++ a.wr ++ [a.time])
+      (fun a => (a.key.map w, a.wr.map w, (w a.time).toNat)) enc fun a ha => ?_).trans
+      (by simp [Function.comp_def, on])
+    obtain ⟨hk, _, hw⟩ := hwf.2.1 a ha
+    rw [pad_full _ (by simp [hk, hw, width, Nat.add_assoc])]
+    simp [enc]
+
+/-- **The received tuples** are the accesses' read tokens and the final tokens. -/
+theorem recv_tuples (hwf : L.WF) (w : Nat → Word) :
+    (L.recvPorts.map (·.val w)).filterMap (tupleOf L.width) =
+      ((L.records w).map (fun (a : Access (List Word) (List Word)) => (a.key, a.rd, a.src)) ++
+        L.finTokens w).map enc := by
+  simp only [recvPorts, List.map_append, List.filterMap_append, finTokens, records, List.map_map]
+  congr 1
+  · refine (filterMap_ports L.width w L.acc (·.en) (fun a => a.key ++ a.rd ++ [a.src])
+      (fun a => (a.key.map w, a.rd.map w, (w a.src).toNat)) enc fun a ha => ?_).trans
+      (by simp [Function.comp_def, on])
+    obtain ⟨hk, hr, _⟩ := hwf.2.1 a ha
+    rw [pad_full _ (by simp [hk, hr, width, Nat.add_assoc])]
+    simp [enc]
+  · refine (filterMap_ports L.width w L.fin (·.en) (fun f => f.key ++ f.val ++ [f.time])
+      (fun f => (f.key.map w, f.val.map w, (w f.time).toNat)) enc fun f hf => ?_).trans
+      (by simp [Function.comp_def, on])
+    obtain ⟨hk, hv⟩ := hwf.2.2 f hf
+    rw [pad_full _ (by simp [hk, hv, width, Nat.add_assoc])]
+    simp [enc]
+
+/-- **The memory construction is sound.** For a layout of the stated widths, a witness that
+satisfies the multiset call and the order rows makes the words consistent memory. -/
+theorem holds_of_sat (hwf : L.WF) (w : Nat → Word) (hcall : L.call.Sat w)
+    (hrows : ∀ r ∈ L.orderRows, r.Sat w) : L.Holds w := by
+  intro hinit
+  have hm : MsetSat L.width L.emitPorts L.recvPorts w := (msetBlock_sat _ _ _ w).1 hcall
+  unfold MsetSat MsetVals at hm
+  rw [L.emit_tuples hwf w, L.recv_tuples hwf w] at hm
+  have hbal : Balanced (L.initEntries w) (L.records w) (L.finTokens w) := by
+    refine L.perm_of_enc ?_ ?_ hm
+    · intro t ht
+      rcases List.mem_append.1 ht with ht | ht
+      · obtain ⟨e, he, rfl⟩ := List.mem_map.1 ht
+        obtain ⟨e0, he0, rfl⟩ := List.mem_map.1 he
+        obtain ⟨hk, hv⟩ := hwf.1 e0 (List.mem_filter.1 he0).1
+        exact ⟨by simp [hk], by simp [hv], Nat.two_pow_pos 64⟩
+      · obtain ⟨a, ha, rfl⟩ := List.mem_map.1 ht
+        obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
+        obtain ⟨hk, _, hw⟩ := hwf.2.1 a0 (List.mem_filter.1 ha0).1
+        exact ⟨by simp [hk], by simp [hw], (w a0.time).isLt⟩
+    · intro t ht
+      rcases List.mem_append.1 ht with ht | ht
+      · obtain ⟨a, ha, rfl⟩ := List.mem_map.1 ht
+        obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
+        obtain ⟨hk, hr, _⟩ := hwf.2.1 a0 (List.mem_filter.1 ha0).1
+        exact ⟨by simp [hk], by simp [hr], (w a0.src).isLt⟩
+      · obtain ⟨f0, hf0, rfl⟩ := List.mem_map.1 ht
+        obtain ⟨hk, hv⟩ := hwf.2.2 f0 (List.mem_filter.1 hf0).1
+        exact ⟨by simp [hk], by simp [hv], (w f0.time).isLt⟩
+  have hord : Ordered (L.records w) := by
+    intro a ha
+    obtain ⟨a0, ha0, rfl⟩ := List.mem_map.1 ha
+    have hmem := (List.mem_filter.1 ha0).1
+    exact (ltRows_sound fun r hr => hrows r (List.mem_flatMap.2 ⟨a0, hmem, hr⟩)).1
+  exact (valid_of_checks hinit hbal hord).1
+
+end MemLayout
+
+end Dsig.Compiler.SlabMemory
