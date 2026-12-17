@@ -101,10 +101,17 @@ theorem runBook_regions : ∀ src ∈ runBook.srcs, RegionSatisfiesContract runB
         rcases hp with rfl | rfl <;> decide)
       anchors_tables rfl rfl
 
+theorem runBook_srcs :
+    runBook.srcs = callBook.srcs ++ [stepSrc 42 ridBody, rootSrc 43 42 runAnchors] := by
+  unfold runBook runBookOver
+  rw [callBook_length]
+
 /-- **The run book passes the anchor gate at `run_root`**, decided over its regions' facts
-(`SemBookFacts.checkBookAnchors_eq_facts`), which compile no region. -/
+(`SemBookFacts.checkBookAnchors_eq_facts`): the call book's from `Call.callFacts_eq`, so the kernel
+evaluates only `run_step`'s and `run_root`'s, and compiles no region. -/
 theorem runBook_anchors : checkBookAnchors runBook 43 = true := by
-  rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts]
+  rw [PanZk.Zkvm.SemBookFacts.checkBookAnchors_eq_facts, runBook_srcs, PanZk.Zkvm.SemBookFacts.facts_append,
+    Call.callFacts_eq]
   decide +kernel
 
 /-- **Soundness of the run book.** On any heap, every run of the entry `run_root` that ends with
