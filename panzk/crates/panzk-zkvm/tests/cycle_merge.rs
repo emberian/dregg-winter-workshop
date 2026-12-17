@@ -19,7 +19,7 @@
 //! Wall time, receipt bytes, the table's segments and each key's Keccak
 //! rows are printed by the test and recorded in docs/notes/cycle-budget.md.
 use dsig_sheetpan::StepError;
-use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Program};
+use dsig_sheetpan::transition::join::prefix::{Count, Cycle, Digest, Program, Start};
 use panzk_zkvm::word_ivc::cycle::{PAYMENT_WPRG, StepProgram};
 use std::time::Instant;
 
@@ -74,7 +74,7 @@ struct Node {
 fn register(first: Book) -> Cycle<'static, 'static> {
     let step = StepProgram::from_lean_wprg(PAYMENT_WPRG).unwrap();
     let join = Program::join_from_lean_wprg(MERGE_WPRG).unwrap();
-    Cycle::register_tree(step.program().clone(), join, first.to_vec()).unwrap()
+    Cycle::register_tree(step.program().clone(), join, Start::Constant(first.to_vec())).unwrap()
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn payment_shards_join_into_one_receipt() {
         count: count(0),
         receipt: tree.leaf([1; 32]).unwrap(),
         book: FIRST,
-        digest: [0; 4],
+        digest: tree.program().leaf_digest(&FIRST).unwrap(),
     };
     eprintln!("leaf in {:?}: {} bytes", t.elapsed(), leaf.receipt.len());
     let advance = |node: &Node, ops: Ops, seed: u8| {

@@ -894,17 +894,20 @@ fn normalized(c: &mut Compiled, shape: &Shape) -> Result<(), String> {
 
 const LEAF: &[u8] = b"dsig-sheetpan/cycle/leaf/v1";
 
-/// The key of a leaf without an anchor, assigned for the first state
-/// `initial`, the Step digest `step` and, in a tree, the Join and Shared
-/// digests `tree`. It verifies no child. Its
-/// equations fix the state to `initial`, the published words and digest
-/// to zero, the kind and size to zero and the carry to the neutral claim.
+/// The key of a leaf without an anchor for the starts `start` admits,
+/// assigned for the stated first state `stated` (`None` in a registration
+/// compile), the Step digest `step` and, in a tree, the Join and Shared
+/// digests `tree`. It verifies no child. Its equations publish the stated
+/// state, zero published words and the leaf digest of the state
+/// ([`Program::leaf_digest`]), and fix the kind and size to zero and the
+/// carry to the neutral claim.
 /// It has the layout, coprocessors, transcript and squeeze arguments and
 /// codeword relation of the Step key that verifies it, so the two share
 /// one message schedule. Its transcript is one header and one draw.
 fn leaf(
     programs: Programs<'_>,
-    initial: &[u64],
+    start: &Start,
+    stated: Option<&[u64]>,
     step: &[u8; 50],
     tree: Option<[&[u8; 50]; 2]>,
     vars: usize,
@@ -929,13 +932,20 @@ fn leaf(
     rowless.tail_lane_end = 0;
     spec.binext_regions.push(rowless);
     let mut public = vec![];
+    let rows = wrap::rows(
+        &layout,
+        layout.id("tree").unwrap(),
+        &wrap::compact_params(layout.committed_vars())?,
+    )?;
     super::super::work::base(
         &layout,
         layout.id("main").unwrap(),
         program,
-        &Start::Constant(initial.to_vec()),
+        start,
+        stated,
         0,
         &[],
+        rows,
         &mut words,
         &mut spec,
         &mut public,
@@ -949,7 +959,7 @@ impl Cycle<'static, 'static> {
     /// Register a cycle whose first state is `initial`, with no anchor,
     /// over the compact table.
     pub fn register(program: Program, initial: Vec<u64>) -> Result<Self, StepError> {
-        Self::register_sized(program, initial, Size::Compact)
+        Self::register_sized(program, Start::Constant(initial), Size::Compact)
     }
 
     /// [`Self::register`] over a table of the given size. The size is
@@ -957,20 +967,22 @@ impl Cycle<'static, 'static> {
     /// digests and accept none of each other's receipts.
     pub fn register_sized(
         program: Program,
-        initial: Vec<u64>,
+        start: Start,
         size: Size,
     ) -> Result<Self, StepError> {
+        if start == Start::Tip {
+            return Err(StepError::BadStatement("a tip start needs an anchor"));
+        }
         let programs = Programs {
             step: &program,
             join: None,
         };
-        let (a, _) = leaf(programs, &initial, &[0; 50], None, size.vars())
+        let (a, _) = leaf(programs, &start, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
-        Self::settle(None, a.key, program, None, Start::Constant(initial))
-            .map_err(StepError::Verifier)
+        Self::settle(None, a.key, program, None, start).map_err(StepError::Verifier)
     }
 
-    /// Register a tree: leaves at `initial`, Steps that apply `step` to
+    /// Register a tree: leaves at the starts `start` admits, Steps that apply `step` to
     /// one child and Joins that apply `join` to two. The declared input
     /// state of `join` is the left child's state followed by the right
     /// child's, and its output state has the length of one. Any receipt
@@ -987,8 +999,11 @@ impl Cycle<'static, 'static> {
     pub fn register_tree(
         step: Program,
         join: Program,
-        initial: Vec<u64>,
+        start: Start,
     ) -> Result<Self, StepError> {
+        if start == Start::Tip {
+            return Err(StepError::BadStatement("a tip start needs an anchor"));
+        }
         if join.state_words() != 2 * step.state_words()
             || join.ports().state_out.len() != step.state_words()
             || join.copies() != 1
@@ -1005,14 +1020,14 @@ impl Cycle<'static, 'static> {
         };
         let (a, _) = leaf(
             programs,
-            &initial,
+            &start,
+            None,
             &[0; 50],
             Some([&[0; 50]; 2]),
             Size::Wide.vars(),
         )
         .map_err(StepError::Verifier)?;
-        Self::settle(None, a.key, step, Some(join), Start::Constant(initial))
-            .map_err(StepError::Verifier)
+        Self::settle(None, a.key, step, Some(join), start).map_err(StepError::Verifier)
     }
 }
 
@@ -1741,8 +1756,9 @@ impl Cycle<'_, '_> {
         }
     }
 
-    /// Prove the leaf of a cycle registered with [`Cycle::register`] or
-    /// [`Cycle::register_tree`].
+    /// Prove the leaf of a cycle registered with a constant start
+    /// ([`Cycle::register`], or [`Cycle::register_tree`] at
+    /// `Start::Constant`).
     pub fn leaf(&self, seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
         self.close(self.leaf_held(seed)?)
     }
@@ -1750,16 +1766,30 @@ impl Cycle<'_, '_> {
     /// [`Self::leaf`] without its opening.
     pub fn leaf_held(&self, seed: [u8; 32]) -> Result<Held, StepError> {
         let Start::Constant(initial) = &self.start else {
-            return Err(StepError::BadStatement("cycle starts at an anchor"));
+            return Err(StepError::BadStatement("the leaf states its start: use leaf_at"));
         };
-        if self.anchor.is_some() {
+        self.leaf_at_held(initial, seed)
+    }
+
+    /// Prove a leaf that states the first state `start`, which the
+    /// registration must admit: its constant, any state for
+    /// `Start::Stated`, a state whose leaf digest is the checkpoint for
+    /// `Start::Checkpoint`.
+    pub fn leaf_at(&self, start: &[u64], seed: [u8; 32]) -> Result<Vec<u8>, StepError> {
+        self.close(self.leaf_at_held(start, seed)?)
+    }
+
+    /// [`Self::leaf_at`] without its opening.
+    pub fn leaf_at_held(&self, start: &[u64], seed: [u8; 32]) -> Result<Held, StepError> {
+        if self.anchor.is_some() || self.start == Start::Tip {
             return Err(StepError::BadStatement("cycle starts at an anchor"));
         }
         let m = &self.maps;
         let vars = m.step.layout.bit_vars();
         let tree = m.form.tree.then_some([&m.join_id, &m.shared_id]);
-        let (assembly, public) = leaf(self.programs(), initial, &m.step_id, tree, vars)
-            .map_err(StepError::Prover)?;
+        let (assembly, public) =
+            leaf(self.programs(), &self.start, Some(start), &m.step_id, tree, vars)
+                .map_err(StepError::Prover)?;
         let node = Node {
             outputs: vec![],
             kind: ck::LEAF,

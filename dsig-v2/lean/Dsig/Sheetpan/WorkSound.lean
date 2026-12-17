@@ -1668,9 +1668,12 @@ open Dsig.Sheetpan.Work.Base
 
 variable (r : Base.Reg) (env : List Nat)
 
-theorem hd_eval' (i : Nat) (h : i < 7) : (hd i).eval r.params env =
-    [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars].getD i 0 := by
-  simp only [hd, Ex.eval, Base.Reg.params]
+def header : List Nat :=
+  [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars, r.instances, r.first,
+    r.treeLaneVars]
+
+theorem hd_eval' (i : Nat) (h : i < 10) : (hd i).eval r.params env = (header r).getD i 0 := by
+  simp only [hd, Ex.eval, Base.Reg.params, header]
   exact encode_hd _ _ i (by simp; omega)
 
 @[simp] theorem tip_eval : tip.eval r.params env = if r.tip then 1 else 0 := hd_eval' r env 0 (by decide)
@@ -1680,22 +1683,24 @@ theorem hd_eval' (i : Nat) (h : i < 7) : (hd i).eval r.params env =
 @[simp] theorem pad_eval : Base.pad.eval r.params env = r.pad := hd_eval' r env 4 (by decide)
 @[simp] theorem pos_eval : Base.pos.eval r.params env = r.pos := hd_eval' r env 5 (by decide)
 @[simp] theorem wordVars_eval : Base.wordVars.eval r.params env = r.wordVars := hd_eval' r env 6 (by decide)
+@[simp] theorem instances_eval' : Base.instances.eval r.params env = r.instances := hd_eval' r env 7 (by decide)
+@[simp] theorem first_eval' : Base.first.eval r.params env = r.first := hd_eval' r env 8 (by decide)
+@[simp] theorem treeLaneVars_eval' : Base.treeLaneVars.eval r.params env = r.treeLaneVars :=
+  hd_eval' r env 9 (by decide)
 
-def lists : List (List Nat) := [r.stateOut, r.pub, r.start]
+def lists : List (List Nat) := [r.stateOut, r.pub, r.start, r.checkpoint]
 
-theorem list_eval (i : Nat) (hi : i < 3) (j : Ex) (hj : j.eval r.params env < ((lists r).getD i []).length) :
+theorem list_eval (i : Nat) (hi : i < 4) (j : Ex) (hj : j.eval r.params env < ((lists r).getD i []).length) :
     (el Base.H (.lit i) j).eval r.params env = ((lists r).getD i []).getD (j.eval r.params env) 0 := by
-  have := encode_el [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars]
-    (lists r) i _ (by simp [lists]; omega) hj
-  simp only [List.length_cons, List.length_nil] at this
+  have := encode_el (header r) (lists r) i _ (by simp [lists]; omega) hj
+  simp only [header, List.length_cons, List.length_nil] at this
   simp only [el, Base.H, Ex.eval, eval_add, eval_mul, eval_ofNat, Base.Reg.params]
   exact this
 
-theorem len_eval' (i : Nat) (hi : i < 3) :
+theorem len_eval' (i : Nat) (hi : i < 4) :
     (len Base.H (.lit i)).eval r.params env = ((lists r).getD i []).length := by
-  have := (encode_dir [if r.tip then 1 else 0, r.tipPin, r.pinWord, r.words, r.pad, r.pos, r.wordVars]
-    (lists r) i (by simp [lists]; omega)).2
-  simp only [List.length_cons, List.length_nil] at this
+  have := (encode_dir (header r) (lists r) i (by simp [lists]; omega)).2
+  simp only [header, List.length_cons, List.length_nil] at this
   simp only [len, Base.H, Ex.eval, eval_add, eval_mul, eval_ofNat, Base.Reg.params]
   exact this
 
@@ -1703,10 +1708,15 @@ theorem len_eval' (i : Nat) (hi : i < 3) :
   simp only [Base.state]; exact len_eval' r env 0 (by decide)
 @[simp] theorem pubWords_eval' : Base.pubWords.eval r.params env = r.pub.length := by
   simp only [Base.pubWords]; exact len_eval' r env 1 (by decide)
+@[simp] theorem starts_eval' : Base.starts.eval r.params env = r.start.length := by
+  simp only [Base.starts]; exact len_eval' r env 2 (by decide)
+@[simp] theorem checkpoints_eval' : Base.checkpoints.eval r.params env = r.checkpoint.length := by
+  simp only [Base.checkpoints]; exact len_eval' r env 3 (by decide)
 
 theorem items_eq' (ps : List Nat) : (Base.template.piece ps).items =
     [Base.region.inst ps []] ++ (Many.when tip (.one tipLink)).eval TItem.inst ps [] ++
-      [Base.publish.inst ps []] := rfl
+      [Base.tree.inst ps []] ++ leafChain.items.eval TItem.inst ps [] ++ [Base.check.inst ps []] ++
+      [Base.publish.inst ps []] ++ [Base.digest.inst ps []] := rfl
 
 theorem assign_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (wv : Nat) (seg : Nat → Seg)
     (ps env : List Nat) (word const : Ex)
@@ -1717,65 +1727,182 @@ theorem assign_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x
     UInt64.xor_eq_zero_iff, Nat.zero_mul, Nat.zero_add] at this
   exact this.symm
 
-/-- **The Base statement.** For every Base registration `r` and every table
-    whose word rows, links and statement words satisfy `Work.Base.template`
-    at `r.params`: the statement's state words are the registered start
-    (with `tip`, the anchor tip's words from the child's pins), and its
-    published words, padding and digest are zero. `hid` holds for the
-    reading of shift codes; `hlen` is what `work::base` checks before
-    registering a constant start; `hW`, `hL`, `hX` are the checks of
-    `StructuredWordCo`, `StructuredLinkCo` and the statement binding. -/
-theorem base_holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (x : Nat → UInt64)
-    (hid : ∀ v, ops 0 v = v) (hlen : r.tip = false → r.start.length = r.stateOut.length)
+/-- A one-lane row fixing one word of segment `s`, on lane `st`. -/
+theorem fixed_holds (ops : Nat → UInt64 → UInt64) (hid : ∀ x, ops 0 x = x) (wv s : Nat) (seg : Nat → Seg)
+    (ps env : List Nat) (st word const : Ex) (dst : Option Ex)
+    (h : ({ start := st, count := 1, dst, c := { terms := .one { word }, const } } : TWRow).inst ps env |>.Holds
+      ops wv seg s) :
+    seg s (st.eval ps env * 2 ^ wv + word.eval ps env) = UInt64.ofNat (const.eval ps env) := by
+  have := h (st.eval ps env) (by simp [TWRow.inst]) (by simp [TWRow.inst, eval_ofNat])
+  simp only [TWRow.inst, one_term ops hid, lin_zero, WRow.crossVal, UInt64.zero_and,
+    UInt64.zero_xor, UInt64.xor_eq_zero_iff] at this
+  exact this.symm
+
+/-- The values of the leaf chain's fields at `r.params`. -/
+def leafAt : ChainAt leafChain r.params where
+  seg := 2
+  instances := r.instances
+  first := r.first
+  copies := 1
+  len := r.stateOut.length
+  domain := leafDomain
+  lead := 0
+  msgSeg := 0
+  msgStride := r.wordVars
+  msgWord u := (Base.stateOut (.lit u)).eval r.params []
+  seg_eval _ := rfl
+  instances_eval env := instances_eval' r env
+  first_eval env := first_eval' r env
+  copies_eval _ := rfl
+  len_eval env := state_eval' r env
+  domain_eval _ := rfl
+  lead_eval _ := rfl
+  msgSeg_eval _ := rfl
+  msgStride_eval env := wordVars_eval r env
+  msgWord_eval _ _ := rfl
+
+/-- The start a leaf states: the state-out words of its work lane. -/
+def stated (seg : Nat → Seg) : List UInt64 := r.stateOut.map fun w => seg 0 w
+
+/-- The leaf digest of a start: one `Chain` of it from the zero digest
+    under `leafDomain` (`work.rs` `leaf_digest`). -/
+def leafDigest (perm : List UInt64 → List UInt64) (s : List UInt64) : List UInt64 :=
+  digestChain perm leafDomain [0, 0, 0, 0] s
+
+/-- **The Base statement.** For every Base registration `r` with a
+    nonempty state and every table whose word rows, links, Keccak
+    instances and statement words satisfy `Work.Base.template` at
+    `r.params`: the statement publishes the stated start `stated r seg`
+    (fixed to `r.start` where that list reaches, and with `tip` to the
+    anchor tip's words from the child's pins), zero published words and
+    padding, and the leaf digest `leafDigest perm` of the stated start,
+    fixed to the checkpoint words where that list reaches. `hid` holds for
+    the reading of shift codes; `hs` is checked by `work::base`; `hW`,
+    `hL`, `hP`, `hX` are the checks of `StructuredWordCo`,
+    `StructuredLinkCo`, the key's Keccak coprocessor and the statement
+    binding. -/
+theorem base_holds (ops : Nat → UInt64 → UInt64) (perm : List UInt64 → List UInt64)
+    (seg : Nat → Seg) (x : Nat → UInt64)
+    (hid : ∀ v, ops 0 v = v) (hs : 0 < r.stateOut.length)
     (hW : (Base.template.piece r.params).WordsHold ops seg)
     (hL : (Base.template.piece r.params).Linked seg)
+    (hP : (Base.template.piece r.params).Permuted perm seg)
     (hX : (Base.template.piece r.params).Published seg x) :
-    (∀ j < r.stateOut.length, x (r.pos + j) =
-      if r.tip then seg 1 (pinAt r.pinWord (r.tipPin + j)) else UInt64.ofNat (r.start.getD j 0)) ∧
+    (∀ j < r.stateOut.length, x (r.pos + j) = (stated r seg).getD j 0) ∧
+    (∀ j < r.start.length, j < r.stateOut.length →
+      (stated r seg).getD j 0 = UInt64.ofNat (r.start.getD j 0)) ∧
+    (r.tip = true → ∀ j < r.stateOut.length,
+      (stated r seg).getD j 0 = seg 1 (pinAt r.pinWord (r.tipPin + j))) ∧
     (∀ j < r.pub.length, x (r.pos + r.stateOut.length + j) = 0) ∧
-    (∀ j < 4 + r.pad, x (r.pos + r.stateOut.length + r.pub.length + j) = 0) := by
+    (∀ j < r.pad, x (r.pos + r.stateOut.length + r.pub.length + j) = 0) ∧
+    (∀ i < 4, x (r.pos + r.stateOut.length + r.pub.length + r.pad + i) =
+      (leafDigest perm (stated r seg)).getD i 0) ∧
+    (∀ i < r.checkpoint.length, i < 4 →
+      x (r.pos + r.stateOut.length + r.pub.length + r.pad + i) = UInt64.ofNat (r.checkpoint.getD i 0)) := by
   have hreg := hW (regionT.inst r.params []) (word_mem (p := Base.template.piece r.params)
     (by rw [items_eq']; simp [Base.region, TItem.inst]))
   simp only [regionT, TWRegion.inst, WRegion.Holds, Ex.eval, eval_ofNat, wordVars_eval] at hreg
+  have htree := hW (treeT.inst r.params []) (word_mem (p := Base.template.piece r.params)
+    (by rw [items_eq']; simp [Base.tree, TItem.inst]))
+  simp only [treeT, TWRegion.inst, WRegion.Holds, eval_ofNat] at htree
+  have hchk := hW (checkT.inst r.params []) (word_mem (p := Base.template.piece r.params)
+    (by rw [items_eq']; simp [Base.check, TItem.inst]))
+  simp only [checkT, TWRegion.inst, WRegion.Holds, eval_ofNat] at hchk
   have hpub := hX (publishT.inst r.params []) (publish_mem (p := Base.template.piece r.params)
     (by rw [items_eq']; simp [Base.publish, TItem.inst]))
   simp only [publishT, TPublish.inst, eval_ofNat] at hpub
+  have hdig := hX (digestT.inst r.params []) (publish_mem (p := Base.template.piece r.params)
+    (by rw [items_eq']; simp [Base.digest, TItem.inst]))
+  simp only [digestT, TPublish.inst, eval_ofNat] at hdig
   have outv : ∀ j < r.stateOut.length, (Base.stateOut (.var 0)).eval r.params [j] = r.stateOut.getD j 0 :=
     fun j hj => list_eval r [j] 0 (by decide) (.var 0) (by show j < _; simpa [lists] using hj)
   have pubv : ∀ j < r.pub.length, (Base.pub (.var 0)).eval r.params [j] = r.pub.getD j 0 :=
     fun j hj => list_eval r [j] 1 (by decide) (.var 0) (by show j < _; simpa [lists] using hj)
-  refine ⟨?_, ?_, ?_⟩
+  have startv : ∀ j < r.start.length, (Base.start (.var 0)).eval r.params [j] = r.start.getD j 0 :=
+    fun j hj => list_eval r [j] 2 (by decide) (.var 0) (by show j < _; simpa [lists] using hj)
+  have chkv : ∀ j < r.checkpoint.length, (Base.checkpoint (.var 0)).eval r.params [j] = r.checkpoint.getD j 0 :=
+    fun j hj => list_eval r [j] 3 (by decide) (.var 0) (by show j < _; simpa [lists] using hj)
+  have statedv : ∀ j < r.stateOut.length, (stated r seg).getD j 0 = seg 0 (r.stateOut.getD j 0) := by
+    intro j hj
+    simp [stated, List.getD, List.getElem?_eq_getElem hj]
+  -- The leaf chain.
+  let V := leafAt r
+  have hblocks : V.blocks = (r.stateOut.length + 15) / 16 := rfl
+  have hb : 1 ≤ V.blocks := by rw [hblocks]; omega
+  have hI : ∀ y ∈ leafChain.items.eval TItem.inst r.params [], y ∈ (Base.template.piece r.params).items := by
+    intro y hy; rw [items_eq']; simp [hy]
+  have hR : ∀ row ∈ leafChain.padRows.eval TWRow.inst r.params [], row.Holds ops 5 seg V.seg :=
+    fun row h => htree row (by simp only [Many.eval, List.mem_append]; exact .inl h)
+  have hchain := V.chain_holds seg ops perm _ [] hid hI hR hL hP (fun _ => rfl)
+    (Nat.zero_le 16) hs 0 Nat.one_pos
+  have henter : V.entering seg 0 = [0, 0, 0, 0] := by
+    show (List.range 4).map (fun i => seg 2 (r.first * 32 + i)) = _
+    have z : ∀ i < 4, seg 2 (r.first * 32 + i) = 0 := by
+      intro i hi
+      have := fixed_holds ops hid 5 2 seg r.params [i] Base.first (.var 0) 0 (some 0)
+        (htree _ (by
+          simp only [Many.eval, List.mem_append]
+          exact .inr (mem_range_one _ _ _ _ _ i (by simpa using hi))))
+      simpa [Ex.eval, ofNat_zero] using this
+    rw [show List.range 4 = [0, 1, 2, 3] from rfl]
+    simp only [List.map_cons, List.map_nil, z 0 (by decide), z 1 (by decide), z 2 (by decide),
+      z 3 (by decide)]
+  have hmsg : V.message seg 0 = stated r seg := by
+    refine eq_of_getD (n := r.stateOut.length) (V.message_length seg 0) (by simp [stated]) fun u hu => ?_
+    rw [V.message_get seg 0 u hu, statedv u hu]
+    show (if u < 0 then _ else seg 0 (0 * 2 ^ r.wordVars + (Base.stateOut (.lit u)).eval r.params [])) = _
+    simp only [Nat.not_lt_zero, ite_false, Nat.zero_mul, Nat.zero_add]
+    congr 1
+    exact list_eval r [] 0 (by decide) (.lit u) (by show u < _; simpa [lists] using hu)
+  have hfinal : V.entering seg 1 = leafDigest perm (stated r seg) := by
+    rw [leafDigest, ← henter, ← hmsg]; exact hchain
+  have hlast : r.first + (V.blocks - 1) * 1 + 0 = r.first + (r.stateOut.length + 15) / 16 - 1 := by
+    rw [hblocks] at hb ⊢; omega
+  have hout : ∀ i < 4, seg 2 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) =
+      (leafDigest perm (stated r seg)).getD i 0 := by
+    intro i hi
+    rw [← hfinal]
+    show _ = (V.out seg (V.first + (V.blocks - 1) * V.copies + 0)).getD i 0
+    rw [V.out_get seg _ i hi]
+    show _ = seg 2 ((r.instances + (r.first + (V.blocks - 1) * 1 + 0)) * 32 + i)
+    rw [hlast]
+  have lastv : ∀ env, Base.last.eval r.params env = r.first + (r.stateOut.length + 15) / 16 - 1 :=
+    fun env => by simp [Base.last, Chain.blocks, leafChain]
+  have outx : ∀ i < 4, x (r.pos + r.stateOut.length + r.pub.length + r.pad + i) =
+      seg 2 ((r.instances + (r.first + (r.stateOut.length + 15) / 16 - 1)) * 32 + i) := by
+    intro i hi
+    have := hdig (pairInst r.params [i] _) (mem_range_one _ _ _ _ _ i (by simpa using hi))
+    simpa [pairInst, Chain.output, leafChain, Ex.eval, lastv] using this
+  refine ⟨?_, ?_, ?_, ?_, ?_, fun i hi => (outx i hi).trans (hout i hi), ?_⟩
   · intro j hj
     have hx := hpub (pairInst r.params [j] _) (by
       simp only [Many.eval, List.mem_append]
-      exact .inl (.inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _)))))
+      exact .inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _))))
     simp only [pairInst, eval_add, pos_eval, Ex.eval, List.getD_cons_zero, outv j hj] at hx
-    rw [hx]
-    cases ht : r.tip
-    · have hw : (1 - tip : Ex).eval r.params [] ≠ 0 := by simp [Ex.eval, ht]
-      have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
-        hreg y (by
-          simp only [Many.eval, List.mem_append, hw, ite_false]
-          exact .inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) hy))))
-      rw [outv j hj] at this
-      have hs : j < r.start.length := by rw [hlen ht]; exact hj
-      rw [this]
-      exact congrArg UInt64.ofNat (list_eval r [j] 2 (by decide) (.var 0) (by show j < _; simpa [lists] using hs))
-    · have hw : tip.eval r.params [] ≠ 0 := by simp [ht]
-      have hl := hL (tipLinkT.inst r.params []) (link_mem (p := Base.template.piece r.params) (by
-        rw [items_eq']; simp only [Many.eval, hw, ite_false, List.mem_append]
-        exact .inl (.inr (mem_one _ _ _ _))))
-      have := hl 0 (by simp [TLink.inst, tipLinkT]) (pairInst r.params [j] _)
-        (by simp only [tipLinkT, TLink.inst]
-            exact mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _))
-      simp only [tipLinkT, TLink.inst, pairInst, compact_eval, eval_add, Ex.eval, eval_ofNat,
-        List.getD_cons_zero, Nat.zero_mul, Nat.zero_add, outv j hj, pinWord_eval, tipPin_eval] at this
-      simp only [ite_true, pinAt]
-      exact this.symm
+    rw [hx, statedv j hj]
+  · intro j hj hj'
+    have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
+      hreg y (by
+        simp only [Many.eval, List.mem_append]
+        exact .inl (.inl (mem_range _ _ _ _ _ j (by simpa using hj) hy))))
+    rw [outv j hj', startv j hj] at this
+    rw [statedv j hj', this]
+  · intro ht j hj
+    have hw : tip.eval r.params [] ≠ 0 := by simp [ht]
+    have hl := hL (tipLinkT.inst r.params []) (link_mem (p := Base.template.piece r.params) (by
+      rw [items_eq']; simp only [Many.eval, hw, ite_false, List.mem_append]
+      exact .inl (.inl (.inl (.inl (.inl (.inr (mem_one _ _ _ _))))))))
+    have := hl 0 (by simp [TLink.inst, tipLinkT]) (pairInst r.params [j] _)
+      (by simp only [tipLinkT, TLink.inst]
+          exact mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _))
+    simp only [tipLinkT, TLink.inst, pairInst, compact_eval, eval_add, Ex.eval, eval_ofNat,
+      List.getD_cons_zero, Nat.zero_mul, Nat.zero_add, outv j hj, pinWord_eval, tipPin_eval] at this
+    rw [statedv j hj, pinAt]
+    exact this.symm
   · intro j hj
     have hx := hpub (pairInst r.params [j] _) (by
       simp only [Many.eval, List.mem_append]
-      exact .inl (.inl (.inr (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _)))))
+      exact .inl (.inr (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _))))
     simp only [pairInst, eval_add, pos_eval, state_eval', Ex.eval, List.getD_cons_zero, pubv j hj] at hx
     rw [hx]
     have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
@@ -1785,28 +1912,23 @@ theorem base_holds (ops : Nat → UInt64 → UInt64) (seg : Nat → Seg) (x : Na
     rw [pubv j hj] at this
     simpa [Ex.eval] using this
   · intro j hj
-    have zero : ∀ i < 4 + r.pad, seg 0 (r.words + i) = 0 := fun i hi => by
-      have := assign_holds ops hid r.wordVars seg r.params [i] _ _ (fun y hy =>
-        hreg y (by
-          simp only [Many.eval, List.mem_append]
-          exact .inr (mem_range _ _ _ _ _ i (by simpa [Ex.eval] using hi) hy)))
-      simpa [Ex.eval] using this
-    by_cases hp : j < r.pad
-    · have hx := hpub (pairInst r.params [j] _) (by
+    have hx := hpub (pairInst r.params [j] _) (by
+      simp only [Many.eval, List.mem_append]
+      exact .inr (mem_range _ _ _ _ _ j (by simpa using hj) (mem_one _ _ _ _)))
+    simp only [pairInst, eval_add, pos_eval, state_eval', pubWords_eval', words_eval, Ex.eval,
+      List.getD_cons_zero] at hx
+    rw [hx]
+    have := assign_holds ops hid r.wordVars seg r.params [j] _ _ (fun y hy =>
+      hreg y (by
         simp only [Many.eval, List.mem_append]
-        exact .inl (.inr (mem_range _ _ _ _ _ j (by simpa using hp) (mem_one _ _ _ _))))
-      simp only [pairInst, eval_add, pos_eval, state_eval', pubWords_eval', words_eval, eval_ofNat, Ex.eval,
-        List.getD_cons_zero] at hx
-      rw [hx, show r.words + 4 + j = r.words + (4 + j) by omega]
-      exact zero (4 + j) (by omega)
-    · have hx := hpub (pairInst r.params [j - r.pad] _) (by
-        simp only [Many.eval, List.mem_append]
-        exact .inr (mem_range _ _ _ _ _ (j - r.pad) (by simp; omega) (mem_one _ _ _ _)))
-      simp only [pairInst, eval_add, pos_eval, state_eval', pubWords_eval', words_eval, pad_eval, Ex.eval,
-        List.getD_cons_zero] at hx
-      rw [show r.pos + r.stateOut.length + r.pub.length + j =
-        r.pos + r.stateOut.length + r.pub.length + r.pad + (j - r.pad) by omega, hx]
-      exact zero (j - r.pad) (by omega)
+        exact .inr (mem_range _ _ _ _ _ j (by simpa [Ex.eval] using hj) hy)))
+    simpa [Ex.eval] using this
+  · intro i hi hi4
+    rw [outx i hi4]
+    have := fixed_holds ops hid 5 2 seg r.params [i] (Base.instances + Base.last) (.var 0)
+      (Base.checkpoint (.var 0)) none (hchk _ (mem_range_one _ _ _ _ _ i (by simpa using hi)))
+    rw [chkv i hi] at this
+    simpa [Ex.eval, lastv, Nat.add_mul] using this
 
 end BaseSound
 

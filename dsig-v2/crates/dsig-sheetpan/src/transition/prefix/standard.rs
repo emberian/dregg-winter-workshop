@@ -355,13 +355,19 @@ fn compile_mode(
     match phase {
         cycle::Phase::Plain => {}
         cycle::Phase::Base(step, work) => {
+            let rows = {
+                let layout = &assembly.key.layout;
+                wrap::rows(layout, layout.id("tree").ok_or("missing tree segment")?, pcs)?
+            };
             super::work::base(
                 &assembly.key.layout,
                 main,
                 work.programs.step,
                 work.start,
+                None,
                 work.tip_pin,
                 pins,
+                rows,
                 &mut assembly.words,
                 &mut assembly.key.spec,
                 &mut public,

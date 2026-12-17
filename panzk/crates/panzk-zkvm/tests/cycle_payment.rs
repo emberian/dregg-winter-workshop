@@ -169,7 +169,8 @@ fn payment_cycle_admitted_to_journal() {
     };
     let mut receipts = vec![cycle.leaf([57; 32]).unwrap()];
     let base = cycle.verify(count(0), &receipts[0]).unwrap();
-    assert_eq!((base.state.as_slice(), base.digest), (&balances[..], [0; 4]));
+    let first = cycle.program().leaf_digest(&balances).unwrap();
+    assert_eq!((base.state.as_slice(), base.digest), (&balances[..], first));
     let mut states = vec![balances];
     for n in 0..4u64 {
         let state = *states.last().unwrap();
