@@ -1,113 +1,271 @@
-// Home: what this site is, the four things a visitor can do, and the
-// deployment it talks to. Every claim names what is proved, measured or
-// trusted; the pages it links to carry the detail.
+// The Desk: the bench seen from above. Every number on it is read now from
+// the relay, the Sepolia feed, the inference offer or the lab service, or
+// computed in this browser. Each object links to its own page, which holds
+// what is proved, checked and trusted about it.
+import { DreggFiApi, configuredApiBase, type JsonObject } from "./api";
+import { badge, busy, every, facts, h, icon, isObject, key, labCall, meter, num, plate, setBadge, short, str, turnLog, type Source } from "./bench";
 import { LOCAL, SITE, ethereumName, solanaName } from "./site";
-
-const short = (v: string) => v.length > 16 ? v.slice(0, 8) + "…" + v.slice(-6) : v;
-
-function card(icon: string, title: string, body: string, trust: string, links: [string, string][]) {
-  return `<section class="hm-card">
-    <h2><svg aria-hidden="true"><use href="#wi-${icon}"/></svg>${title}</h2>
-    <p>${body}</p>
-    <p class="hm-trust">${trust}</p>
-    <nav aria-label="${title}">${links.map(([href, label]) => `<a href="${href}">${label} →</a>`).join("")}</nav>
-  </section>`;
-}
+import { flows } from "./flows/records";
+import { proofRecords } from "./pages/proof-records";
 
 const terms: [string, string][] = [
   ["Note", "An encrypted record of an amount you own. A commitment to it is public; the amount and owner are not."],
   ["Pool5", "The shared pool of notes on each chain. Spending a note publishes its nullifier, which stops a second spend."],
-  ["Descriptor", "What you share to be paid: your public owner root and encryption keys. It holds no spending or viewing key."],
   ["Relay", "The service that submits Solana transactions for the wallet and pays their fees. It sees what a transaction publishes and the requests you send it."],
+  ["Grant", "A statement that its holder may act for its root: on which objects, for which operations, with what budget, until when. Delegation only narrows it."],
+  ["Principal", "Whoever a grant names: the index of an enrolled verifying key. A name in the directory can resolve to one."],
   ["Worker", "The operator that computes on your encrypted inference data and is paid per verified group of steps."],
-  ["Everyday80, Standard128", "Proof parameter sets aimed at about 80 and 128 bits of estimated security. The estimates rest on published attack costs, not on a proof."],
-  ["PayWord", "A chain of hashes that pays a worker one step at a time; the worker claims the furthest step it was given."],
-  ["Receipt", "A signed file describing a purchase. A check shows what its signer stated and which of those statements the file itself proves."],
+  ["Receipt", "A signed or proved record of one step. A check shows what it states and which of those statements the bytes themselves establish."],
+  ["Everyday80, Standard128", "Proof parameter sets aimed at about 80 and 128 bits of estimated security. The estimates rest on published costs of the best known methods, not on a proof."],
 ];
 
-export function mountHome(root: HTMLElement): () => void {
+const kinds: [RegExp, (m: RegExpMatchArray) => string, boolean][] = [
+  [/^joinsplit/, () => "Private send", true],
+  [/^flash_swap_([a-z]+)_to_([a-z]+)$/, m => `Atomic swap · ${asset(m[1]!)} → ${asset(m[2]!)}`, true],
+  [/^faucet_([a-z]+)$/, m => `Faucet deposit · ${asset(m[1]!)}`, false],
+  [/^withdraw/, () => "Withdrawal", true],
+  [/^payword/, () => "PayWord close", true],
+  [/^init_/, () => "Pool setup", false],
+];
+const asset = (id: string) => ({ usdc: "USDC", wsol: "wSOL", dregg: "DREGG" } as Record<string, string>)[id] ?? id;
+function describe(kind: string): [string, boolean] {
+  for (const [pattern, label, proof] of kinds) {
+    const m = kind.match(pattern);
+    if (m) return [label(m), proof];
+  }
+  return [kind.replaceAll("_", " "), false];
+}
+
+type Tile = { el: HTMLElement; body: HTMLElement; mark: HTMLElement };
+function tile(name: string, glyph: string, href: string, line: string, source: Source): Tile {
+  const mark = badge(source), body = h("div", { class: "dk-tile-body" });
+  const el = h("section", { class: "dk-tile", "aria-label": name },
+    h("header", {}, h("a", { href }, icon(glyph), name), mark),
+    h("p", {}, line), body);
+  return { el, body, mark };
+}
+
+export function mountDesk(root: HTMLElement): () => void {
+  const api = new DreggFiApi(configuredApiBase());
   const sol = SITE.solana, eth = SITE.ethereum;
-  root.innerHTML = `<div class="hm">
-    <header class="hm-lede">
-      <h1>Private payments and paid inference, with the proofs in view</h1>
-      <p>DreggFi is the public demo of the Dregg workshop, a research project. It runs on test networks with test assets
-        that have no value. Each page says what a proof establishes, what was only measured, and whom you trust.</p>
-      <p class="hm-local" hidden>This is a local build. Its relay, workers and lab run on this machine, not on the public demo.</p>
-    </header>
-    <div class="hm-cards">
-      ${card("wallet", "Pay privately",
-        `Hold test tokens as encrypted notes and pay with a proof your browser makes. The chain checks each proof.
-         A private transfer publishes commitments, nullifiers and encrypted notes instead of amounts and recipients.
-         Deposits, withdrawals and swaps publish their amounts.`,
-        `On Solana a relay submits your transactions and pays their fees. It can delay or refuse a request but holds no key
-         to your notes; for a swap it also builds your proceeds note. That a proof's bytes reveal nothing beyond its public
-         statement is not yet proved for either chain.`,
-        [["#wallet", solanaName() + " wallet"], ["#sepolia", ethereumName() + " wallet"]])}
-      ${card("compute", "Buy inference",
-        `Your device runs Ternary Bonsai 2B, a small open model, on your prompt and keeps the prompt and output.
-         For each token after the first it sends the 96 large matrix products, encrypted, to a paid worker, and pays
-         for each group of answers only after checking it.`,
-        `The worker sees encrypted inputs, request sizes and timing. Payments are public on chain. Your device tests
-         every answer against secret random probes; a wrong answer passes with probability about 2<sup>−116</sup>, and the
-         group holding it is not paid. The worker can still stop answering.`,
-        [["#buy", solanaName()], ["#buy/ethereum", ethereumName()], ["#buy/native", "On your machine"]])}
-      ${card("verify", "Check a proof or receipt",
-        `Open a purchase receipt, a Solana transaction or a finality capture and see what it establishes and what it
-         leaves to someone's word. Checks run in this browser and nothing is uploaded.`,
-        `Each check lists its own assumptions, such as the key that signed a receipt or the anchor a finality check
-         starts from.`,
-        [["#verify", "Check a receipt"], ["#explorer", "Inspect a Solana transaction"], ["#verify/finality", "Check chain finality"]])}
-      ${card("agent", "Watch an agent",
-        `A shared agent with a keyless treasury, run by the lab service. Post mail, schedule wakeups and watch its
-         spending rules hold. Each turn a worker runs a small synthetic model, whose words mean nothing, and signs every
-         token; the service recomputes each token before the agent keeps it.`,
-        `The rules that decide what the agent may spend are compiled from Lean. The lab service holds the agent's state
-         and draws its randomness locally: the agent is a test fixture, not a deployed contract.`,
-        [["#agent", "Open the agent"]])}
-    </div>
-    <section class="hm-deploy" aria-labelledby="hm-deploy-title">
-      <h2 id="hm-deploy-title">What this page talks to</h2>
-      <dl></dl>
-      <a href="#network">Deployment details →</a>
-    </section>
-    <section class="hm-deeper" aria-labelledby="hm-deeper-title">
-      <h2 id="hm-deeper-title">Go deeper</h2>
-      <ul>
-        <li><a href="#activity">Activity</a> lists the pool's recent transactions on each chain.</li>
-        <li><a href="#lab">Workshop</a> holds experiments, step-by-step walkthroughs of proofs and inference,
-          recorded runs of earlier experiments, and what happens when a participant is interrupted.</li>
-        <li><a data-manual target="_blank" rel="noopener">The manual ↗</a> explains each construction and what is proved about it.</li>
-      </ul>
-    </section>
-    <section class="hm-terms" aria-labelledby="hm-terms-title">
-      <h2 id="hm-terms-title">Words used on these pages</h2>
-      <dl></dl>
-    </section>
-  </div>`;
-  root.querySelector<HTMLElement>(".hm-local")!.hidden = !LOCAL;
+  const stops: (() => void)[] = [];
+  const life = new AbortController();
+
+  // Readouts.
+  const slot = plate(sol ? solanaName().replace("Solana ", "") + " slot" : "Solana slot", "#activity");
+  const leaves = plate("Pool5 notes", "#wallet");
+  const head = plate(eth ? ethereumName().replace("Ethereum ", "") + " block" : "Ethereum block", "#activity/ethereum");
+  const worker = plate("Inference worker", "#buy");
+  const vault = plate("Agent vault", "#agent");
+  const checked = plate("Proof checked here");
+  checked.set("—", "press Verify below", "wait");
+
+  // Verify a captured Devnet proof on this device.
+  const verifyLog = turnLog("Nothing checked yet. The proof is bundled with this page; no network is used.", 12);
+  const verify = key("Verify in this browser", "primary");
+  const flip = key("Change one byte and verify");
+  let bundle: Promise<typeof import("./evidence")> | undefined;
+  async function run(changed: boolean) {
+    try {
+      const evidence = await (bundle ??= import("./evidence"));
+      const { TRANSFER } = await import("./coreceipt");
+      const loaded = await evidence.loadEvidence(TRANSFER);
+      const original = loaded.proofs[0]!;
+      const proof = original.proof!.slice();
+      let at = -1;
+      if (changed) {
+        at = 4096 + Math.floor(Math.random() * (proof.length - 8192));
+        proof[at] = proof[at]! ^ 1;
+      }
+      const started = performance.now();
+      const code = await evidence.verifyProof({ ...original, proof }, life.signal);
+      const ms = Math.round(performance.now() - started);
+      const size = proof.length.toLocaleString() + " B";
+      if (code === 0) {
+        verifyLog.add({ kind: "ok", title: "Accepted", tag: ms + " ms",
+          detail: ["JoinSplit · Everyday80 · ", size, " · statement root ", h("code", {}, short(original.receipt.slice(80, 144), 10, 8))] });
+        checked.set(ms + " ms", size + " · accepted");
+      } else {
+        verifyLog.add({ kind: "refused", title: changed ? `byte ${at.toLocaleString()} differs` : "verifier code " + code, tag: ms + " ms",
+          detail: ["The same verifier, statement and key; the proof no longer satisfies them (code ", String(code), ")."] });
+        checked.set(ms + " ms", size + " · refused");
+      }
+    } catch (error) {
+      verifyLog.add({ kind: "refused", title: "could not run", detail: [error instanceof Error ? error.message : String(error)] });
+    }
+  }
+  busy(verify, () => run(false));
+  busy(flip, () => run(true));
+  const proofPanel = h("section", { class: "bn-panel dk-verify" },
+    h("header", {}, h("h2", {}, icon("verify"), "Proofs: check a real one, here"), badge("browser")),
+    h("div", { class: "bn-body" },
+      h("p", {}, "A private send on Solana Devnet published two nullifiers, two new notes and a 258,874-byte proof. ",
+        "That proof is bundled with this page. Your browser runs the same verifier as the chain, compiled to WebAssembly."),
+      h("div", { class: "bn-row" }, verify, flip, h("a", { class: "bn-key", "data-kind": "quiet", href: "#explorer" }, "Open it in the inspector →"))),
+    verifyLog.el,
+    h("footer", {},
+      h("span", {}, ...proofRecords.filter(r => r.status !== "browser").slice(0, 2).flatMap((r, i) => [i ? " · " : "", r.short + ": " + r.headline])),
+      h("a", { href: "#proofs" }, "Every proof artifact →")));
+
+  // Ledger feed.
+  const feed = h("ol", { class: "dk-feed", "data-empty": "Waiting for the relay…" });
+  const feedMark = badge("live");
+  const seen = new Set<string>();
+  function showFeed(status: JsonObject) {
+    const rows = Array.isArray(status.recent_txs) ? status.recent_txs.filter(isObject) : [];
+    const fresh = rows.filter(r => !seen.has(str(r.tx_signature) ?? ""));
+    const first = seen.size === 0;
+    for (const r of fresh.reverse()) {
+      const signature = str(r.tx_signature) ?? "";
+      if (!signature) continue;
+      seen.add(signature);
+      const [label, proof] = describe(str(r.kind) ?? "");
+      const row = h("li", first ? {} : { "data-new": true },
+        h("a", { href: proof ? "#explorer/" + signature : "#activity" }, h("strong", {}, label), h("code", {}, short(signature, 10, 6))),
+        h("span", {}, proof ? "inspect proof →" : "public"));
+      feed.prepend(row);
+    }
+    while (feed.children.length > 6) feed.lastElementChild?.remove();
+  }
+
+  // Objects on the bench.
+  const wallet = tile("Wallet", "wallet", "#wallet", "Hold test tokens as encrypted notes and pay with a proof your browser makes.", "live");
+  const walletFacts = h("div", {});
+  wallet.body.append(walletFacts, h("div", { class: "bn-row" },
+    h("a", { class: "bn-key", "data-kind": "primary", href: "#wallet" }, "Open wallet"),
+    sol ? h("a", { class: "bn-key", "data-kind": "quiet", href: "#faucet" }, "Get test tokens →") : null));
+
+  const names = tile("Names", "names", "#names", "Claim a name without revealing it to the directory, and look one up without revealing which.", "local");
+  const nameInput = h("input", { placeholder: "a name, 3–63 characters", spellcheck: "false", autocomplete: "off", "aria-label": "Name to look up", maxlength: 63 });
+  const nameForm = h("form", { class: "bn-row" }, nameInput, h("button", { class: "bn-key", "data-kind": "primary" }, "Look up"));
+  nameForm.addEventListener("submit", e => {
+    e.preventDefault();
+    location.hash = "names" + (nameInput.value.trim() ? "/" + encodeURIComponent(nameInput.value.trim()) : "");
+  });
+  names.body.append(nameForm);
+
+  const grants = tile("Grants", "grants", "#grants", "Say who may do what, on whose authority, with what budget and until when. Narrow it and hand it on.", "local");
+  grants.body.append(h("p", { class: "dk-sentence" },
+    h("b", {}, "holder"), " may ", h("b", {}, "read · call"), " on ", h("b", {}, "one object"), ", spending up to ", h("b", {}, "a budget"), ", until ", h("b", {}, "an era")),
+    h("div", { class: "bn-row" }, h("a", { class: "bn-key", "data-kind": "primary", href: "#grants" }, "Mint a grant"),
+      h("a", { class: "bn-key", "data-kind": "quiet", href: "#protocol/authority" }, "A recorded delegation →")));
+
+  const agent = tile("Agent", "agent", "#agent", "An agent nobody operates: it reads its mail, thinks, and pays from its own vault under an epoch grant.", "local");
+  const epoch = meter("Epoch grant spent"), agentFacts = h("div", {});
+  const mailInput = h("input", { placeholder: "write it a letter", maxlength: 256, "aria-label": "Mail text" });
+  const mailForm = h("form", { class: "bn-row" }, mailInput, h("button", { class: "bn-key", "data-kind": "primary" }, "Send mail"));
+  mailForm.addEventListener("submit", async e => {
+    e.preventDefault();
+    const text = mailInput.value.trim();
+    if (text) sessionStorage.setItem("dregg-agent-draft", text);
+    location.hash = "agent";
+  });
+  agent.body.append(agentFacts, epoch.el, mailForm);
+
+  const inference = tile("Inference", "compute", "#buy", "Run a small open model on your device and pay a worker for the heavy matrix products, on encrypted data.", "live");
+  const offerFacts = h("div", {});
+  inference.body.append(offerFacts, h("div", { class: "bn-row" },
+    h("a", { class: "bn-key", "data-kind": "primary", href: "#buy" }, "Buy tokens"),
+    h("a", { class: "bn-key", "data-kind": "quiet", href: "#image/inference" }, "Follow one token →")));
+
+  const journey = flows.find(f => f.id === "interchain")?.runs[0];
+  const interchain = tile("Interchain", "interchain", "#interchain", "A payment on one chain becomes an effect on the other, with the evidence a browser can check.", "recorded");
+  interchain.body.append(
+    ...(journey ? [facts(journey.metrics.map(([k, v]) => [k, v]))] : []),
+    h("div", { class: "bn-row" }, h("a", { class: "bn-key", "data-kind": "primary", href: "#interchain" }, "Follow a payment"),
+      h("a", { class: "bn-key", "data-kind": "quiet", href: "#verify/finality" }, "Check finality here →")));
+
+  // Deployment and vocabulary.
+  const deploy: [string, string][] = [];
+  if (SITE.deployment?.id) deploy.push(["Deployment", SITE.deployment.id + (SITE.deployment.created ? " · " + SITE.deployment.created.slice(0, 10) : "")]);
+  deploy.push([sol ? solanaName() : "Solana", sol ? "program " + short(sol.program, 8, 6) + " · " + new URL(sol.rpc).host : "none in this build"]);
+  deploy.push([eth ? ethereumName() : "Ethereum", eth ? "vault " + short(eth.vault, 8, 6) : "none in this build"]);
+  deploy.push(["Lab service", new URL(configuredApiBase()).host]);
+  const glossary = h("dl", { class: "dk-terms" });
+  for (const [term, meaning] of terms) glossary.append(h("dt", {}, term), h("dd", {}, meaning));
+
+  root.replaceChildren(h("div", { class: "bn dk" },
+    h("header", { class: "bn-head" },
+      h("div", {},
+        h("h1", {}, "A live bench over the ledger"),
+        h("p", {}, "DreggFi is the working surface of the Dregg workshop, a research system for private payments, names, grants, agents and paid inference. Everything below is running or recorded; reach in. Test networks, test assets, no value."),
+        LOCAL && h("p", { class: "dk-local" }, "Local build: the relay, workers and lab service are on this machine.")),
+      h("a", { class: "bn-key", "data-kind": "quiet", href: "#network" }, "What this talks to →")),
+    h("div", { class: "bn-plates dk-plates" }, slot.el, leaves.el, head.el, worker.el, vault.el, checked.el),
+    h("div", { class: "dk-top" },
+      proofPanel,
+      h("section", { class: "bn-panel dk-ledger" },
+        h("header", {}, h("h2", {}, icon("activity"), "Ledger"), feedMark),
+        feed,
+        h("footer", {}, h("span", {}, sol ? solanaName() + " · Pool5, newest first" : "No Solana deployment in this build"), h("a", { href: "#activity" }, "All activity →")))),
+    h("div", { class: "dk-tiles" }, wallet.el, names.el, grants.el, agent.el, inference.el, interchain.el),
+    h("div", { class: "dk-foot" },
+      h("section", { class: "bn-panel" },
+        h("header", {}, h("h2", {}, "This build talks to")),
+        h("div", { class: "bn-body" }, facts(deploy.map(([k, v]) => [k, v]))),
+        h("footer", {}, h("a", { href: "#network" }, "Deployment details →"), h("a", { "data-manual": true, target: "_blank", rel: "noopener" }, "The manual ↗"))),
+      h("details", { class: "bn-panel dk-words" }, h("summary", {}, "Words used on these pages"), glossary))));
   const manual = document.getElementById("book") as HTMLAnchorElement | null;
   if (manual) root.querySelector<HTMLAnchorElement>("[data-manual]")!.href = manual.href;
-  const row = (list: Element, label: string, value: string, title?: string) => {
-    const dt = document.createElement("dt"), dd = document.createElement("dd");
-    dt.textContent = label;
-    dd.textContent = value;
-    if (title) dd.title = title;
-    list.append(dt, dd);
-  };
-  const deploy = root.querySelector(".hm-deploy dl")!;
-  if (SITE.deployment?.id) row(deploy, "Deployment", SITE.deployment.id + (SITE.deployment.created ? " · " + SITE.deployment.created.slice(0, 10) : ""));
-  if (sol) row(deploy, solanaName(), "Program " + short(sol.program) + " · RPC " + new URL(sol.rpc).host, sol.program);
-  else row(deploy, "Solana", "None in this build");
-  if (eth) row(deploy, ethereumName(), "Vault " + short(eth.vault) +
-    (eth.inference_escrow ? " · inference escrow " + short(eth.inference_escrow) : ""), eth.vault);
-  else row(deploy, "Ethereum", "None in this build");
-  row(deploy, "Ethereum reads", "The wallet extension in your browser (its RPC provider)");
-  const glossary = root.querySelector(".hm-terms dl")!;
-  for (const [term, meaning] of terms) row(glossary, term, meaning);
-  for (const card of root.querySelectorAll<HTMLAnchorElement>(".hm-card nav a")) {
-    const hash = card.hash;
-    if ((!sol && /^#(wallet|buy|explorer)$/.test(hash)) || (!eth && hash === "#sepolia")
-        || (!eth?.inference_escrow && hash === "#buy/ethereum")) card.remove();
-  }
-  return () => root.replaceChildren();
+
+  // Live reads.
+  if (sol) stops.push(every(6000, async () => {
+    try {
+      const s = await api.status();
+      slot.set(Number(s.current_slot).toLocaleString(), "relay's view of the cluster");
+      leaves.set(String(s.leaf_count ?? "—"), "root " + (str(s.current_pool_root) ?? "").slice(0, 12) + "…");
+      setBadge(feedMark, "live");
+      setBadge(wallet.mark, "live");
+      walletFacts.replaceChildren(facts([
+        ["Notes in the pool", String(s.leaf_count ?? "—")],
+        ["Proof parameters", str(s.min_security_tier) ?? "—"],
+      ]));
+      showFeed(s);
+    } catch {
+      slot.set("no answer", "relay unreachable", "down");
+      leaves.set("—", "", "down");
+      setBadge(feedMark, "down");
+      setBadge(wallet.mark, "down");
+      feed.dataset.empty = "The relay did not answer. The wallet and activity pages need it.";
+    }
+  }));
+  else { slot.set("none", "no Solana deployment", "wait"); leaves.set("—", "", "wait"); }
+  if (eth) stops.push(every(15000, async () => {
+    try {
+      const a = await api.request("/v1/eth/activity", { timeoutMs: 10_000 });
+      head.set(Number(a.head).toLocaleString(), "safe " + Number(a.safe).toLocaleString());
+    } catch { head.set("no answer", "feed unreachable", "down"); }
+  }));
+  else head.set("none", "no Ethereum deployment", "wait");
+  stops.push(every(20000, async () => {
+    try {
+      const o = await api.request("/v1/inference/offer", { timeoutMs: 10_000 });
+      const ready = o.available === true;
+      worker.set(ready ? "ready" : str(o.status) ?? "away", str(o.model) ?? "", ready ? "ok" : "down");
+      setBadge(inference.mark, ready ? "live" : "down", ready ? undefined : "Worker away");
+      offerFacts.replaceChildren(facts([
+        ["Model", str(o.model) ?? "—", true],
+        ["Price", `${str(o.unit_price) ?? "—"} lamport per step · ${String(o.ticks_per_token ?? "—")} steps a token`, true],
+      ]));
+    } catch { worker.set("no answer", "offer unreachable", "down"); setBadge(inference.mark, "down"); }
+  }));
+  stops.push(every(8000, async () => {
+    const r = await labCall("/v1/lab/poa/step", { action: "status" }, 10_000);
+    const s = isObject(r.data.state) ? r.data.state : undefined;
+    if (!r.ok || !s) {
+      vault.set("no answer", "lab service unreachable", "down");
+      for (const t of [agent, names, grants]) setBadge(t.mark, "down");
+      return;
+    }
+    for (const t of [agent, names, grants]) setBadge(t.mark, "local");
+    const free = num(s.vault_free) ?? 0, floor = num(s.floor_reserve) ?? 0, spent = num(s.epoch_spent) ?? 0, cap = num(s.max_epoch_spend) ?? 0;
+    vault.set(free.toLocaleString(), `floor ${floor.toLocaleString()} · epoch ${String(s.epoch ?? 0)}`);
+    epoch.set(spent, cap, `${spent} / ${cap}`, spent >= cap ? "full" : "spent");
+    agentFacts.replaceChildren(facts([
+      ["Vault", `${free.toLocaleString()} · floor ${floor.toLocaleString()}`],
+      ["Turns taken", String(s.episode_seq ?? 0)],
+    ]));
+  }));
+
+  return () => { life.abort(); for (const stop of stops) stop(); root.replaceChildren(); };
 }

@@ -7,29 +7,31 @@
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#f6f6f2">
   <script src="/appearance.js"></script>
-  <meta name="description" content="A research demo on Solana Devnet and Ethereum Sepolia with test assets: pay with encrypted notes, buy inference that a worker computes on encrypted data, and check what each proof and receipt establishes.">
+  <meta name="description" content="A live bench over a research system on Solana Devnet and Ethereum Sepolia, with test assets: private payments, names, grants, an operatorless agent, paid inference, interchain payments, and the proofs behind each, checked in your browser.">
   <title>DreggFi</title>
   <link rel="icon" href="/dreggfi.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/src/desk.css">
   <link rel="stylesheet" href="/src/enamel.css">
   <link rel="stylesheet" href="/src/instrument-faces.css">
   <link rel="stylesheet" href="/src/workbench.css">
+  <link rel="stylesheet" href="/src/bench.css">
 </head>
 <body>
   <a class="df-skip" href="#desk-page">Skip to content</a>
   <header class="df-top">
     <div class="df-top-inner">
-      <a class="df-brand" aria-label="DreggFi home" href="#home"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
+      <a class="df-brand" aria-label="DreggFi desk" href="#desk"><img src="/dreggfi.svg" width="30" height="30" alt="">DreggFi</a>
       <nav class="df-nav" aria-label="Main">
         <a data-section="wallet" href="#wallet"><svg aria-hidden="true"><use href="#wi-wallet"/></svg>Wallet</a>
-        <a data-section="compute" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Compute</a>
-        <a data-section="verify" href="#verify"><svg aria-hidden="true"><use href="#wi-verify"/></svg>Verify</a>
+        <a data-section="names" href="#names"><svg aria-hidden="true"><use href="#wi-names"/></svg>Names</a>
+        <a data-section="grants" href="#grants"><svg aria-hidden="true"><use href="#wi-grants"/></svg>Grants</a>
         <a data-section="agent" href="#agent"><svg aria-hidden="true"><use href="#wi-agent"/></svg>Agent</a>
-        <a data-section="activity" href="#activity"><svg aria-hidden="true"><use href="#wi-activity"/></svg>Activity</a>
-        <a data-section="workshop" href="#lab" title="Tools, walkthroughs, recorded runs and recovery cases"><svg aria-hidden="true"><use href="#wi-workshop"/></svg>Workshop</a>
+        <a data-section="inference" href="#buy"><svg aria-hidden="true"><use href="#wi-compute"/></svg>Inference</a>
+        <a data-section="interchain" href="#interchain"><svg aria-hidden="true"><use href="#wi-interchain"/></svg>Interchain</a>
+        <a data-section="proofs" href="#proofs"><svg aria-hidden="true"><use href="#wi-verify"/></svg>Proofs</a>
       </nav>
       <div class="df-end">
-        <button type="button" id="find-page" aria-label="Find a page, tool or run" aria-keyshortcuts="/ Control+k Meta+k" title="Find a page, tool or run (/)">
+        <button type="button" id="find-page" aria-label="Find anything on the bench" aria-keyshortcuts="/ Control+k Meta+k" title="Find a page, experiment or recorded run (/)">
           <svg aria-hidden="true"><use href="#wi-explorer"/></svg><span>Find</span><kbd>/</kbd>
         </button>
         <label class="df-theme" title="Appearance">
@@ -54,6 +56,11 @@
     <noscript>Enable JavaScript to use DreggFi.</noscript>
     <div id="desk-message" role="status" hidden></div>
     <div id="home-view" hidden></div>
+    <div id="names-view" hidden></div>
+    <div id="grants-view" hidden></div>
+    <div id="agent-view" hidden></div>
+    <div id="interchain-view" hidden></div>
+    <div id="proofs-view" hidden></div>
     <div id="account-view" hidden></div>
     <div id="ethereum-wallet-view" hidden></div>
     <div id="compute-view" hidden></div>
@@ -69,9 +76,9 @@
   <dialog id="df-jump" aria-labelledby="df-jump-caption">
     <section>
       <header>
-        <div><label id="df-jump-caption" for="df-finder">Find a page, tool or run</label><button type="button" aria-label="Close finder">×</button></div>
+        <div><label id="df-jump-caption" for="df-finder">Find anything on the bench</label><button type="button" aria-label="Close finder">×</button></div>
         <input id="df-finder" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="jump-results"
-          placeholder="Try “swap”, “proof” or “WebGPU”" autocomplete="off" spellcheck="false" autofocus>
+          placeholder="Try “name”, “grant”, “finality” or “WebGPU”" autocomplete="off" spellcheck="false" autofocus>
       </header>
       <div id="jump-results" role="listbox" aria-label="Destinations"></div>
       <footer><span role="status"></span><span>↑ ↓ Select &nbsp; ↵ Open &nbsp; Esc Close</span></footer>

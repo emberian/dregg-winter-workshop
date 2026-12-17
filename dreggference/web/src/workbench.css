@@ -161,5 +161,5 @@
 #deployment-chip:hover {background:#184c78;color:#fff}
 @media(max-width:590px){#deployment-chip {padding:5px 7px;font-size:11px}}
 @media(max-width:449px){#deployment-chip span {display:none}}
-#lab-view[data-solo] .lab-layout {grid-template-columns:minmax(0,1fr)}
-#lab-view[data-solo] .lab-index {display:none}
+#lab-view .lab-layout[data-solo] {grid-template-columns:minmax(0,1fr)}
+#lab-view .lab-layout[data-solo] :is(.lab-index,.lab-picker) {display:none}
