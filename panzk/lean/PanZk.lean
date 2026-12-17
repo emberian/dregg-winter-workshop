@@ -110,9 +110,9 @@ import PanZk.Zkvm.ForestInner
 import PanZk.Zkvm.FoldedPrivacy
 import PanZk.Zkvm.MatrixFold
 import PanZk.Zkvm.LineFold
+import PanZk.Zkvm.CycleCounter
 import PanZk.Zkvm.CycleSound
-import PanZk.Zkvm.CycleWork
-import PanZk.Zkvm.UnboundedCycle
+import PanZk.Zkvm.CyclePayment
 import PanZk.Zkvm.ThreeStageFold
 import PanZk.Zkvm.TreeSound
 import PanZk.Zkvm.StraightlineIvcReduction

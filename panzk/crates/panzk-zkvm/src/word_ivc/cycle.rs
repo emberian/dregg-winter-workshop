@@ -82,7 +82,7 @@ impl StepProgram {
 mod tests {
     use super::*;
 
-    // Independent checked arithmetic of CycleWork.Legal on four calls.
+    // Independent checked arithmetic of CyclePayment.Legal on four calls.
     fn execute([mut a, mut b, mut fees]: [u64; 3], ops: [u64; 8]) -> Option<[u64; 3]> {
         for pair in ops.chunks_exact(2) {
             if pair[0] == 0 {

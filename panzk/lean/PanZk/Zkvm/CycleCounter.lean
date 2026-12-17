@@ -1,58 +1,25 @@
-import PanZk.Zkvm.CycleWork
+import Init.Data.BitVec.Bitblast
+import Dsig.Tactics.StdAxioms
 
 /-!
-# A count-free cycle and a wide finite alternative
+# The five-word step counter and key selection of the recursive cycle
 
-A phase bit chooses the Base or Step verifier but does not establish that
-recursive Step ancestry terminates at Base. A hash fixed point is distinct
-from a collision. The first example below has a locally supported Step
-shell with no finite Base derivation, even with an injective identity hash.
+The gates of `dsig-sheetpan/src/transition/prefix/cycle_key.rs`: an exact,
+nonwrapping increment of a 320-bit little-endian counter in five words, an OR
+reduction that is zero exactly at count zero, and the selection of the Base
+or Step key digest by that bit. `WideRaw.exact`, `SelectorGates.selected_eq`
+and `KeyGates.correct` hold for all words. That the Rust rows are these
+equations is the lowering obligation named in `CycleSound.Residual`.
 
-The five-word counter then gives an exact, nonwrapping bound of 2^320−1.
-The local extraction contract is one step only. Induction on the checked
-counter recovers a finite Base ancestry without trusting a host verdict.
-The field and Fiat–Shamir claims remain the assumptions of CycleSound.
+A phase bit or a rolling hash could not replace the counter: a local step
+relation can then admit a proof with no Base ancestor. The strictly
+decreasing counter is the well-founded measure of `CycleSound.induction_at`.
 -/
-namespace PanZk.Zkvm.UnboundedCycle
-open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleWork PanZk.Zkvm.LineFold
+namespace PanZk.Zkvm.CycleCounter
 set_option autoImplicit false
 
-structure PhaseShell where
-  phase : Bool
-  state : Nat
-  deriving DecidableEq
-
-def base (x : PhaseShell) : Prop := x = ⟨false,0⟩
-def next (child parent : PhaseShell) : Prop :=
-  child.phase = true ∧ parent.phase = true ∧ child.state = parent.state
-
-inductive Reaches : PhaseShell → Prop where
-  | start : Reaches ⟨false,0⟩
-  | push {child parent} : Reaches child → next child parent → Reaches parent
-
-def accepted (x : PhaseShell) : Prop := x = ⟨true,1⟩
-
-theorem accepted_locally_supported (x : PhaseShell) (h : accepted x) :
-    base x ∨ ∃ child, accepted child ∧ next child x := by
-  right
-  exact ⟨⟨true,1⟩,rfl,by subst x; exact ⟨rfl,rfl,rfl⟩⟩
-
-theorem reachable_only_base {x : PhaseShell} (h : Reaches x) : x = ⟨false,0⟩ := by
-  induction h with
-  | start => rfl
-  | @push child parent _ step ih =>
-    have no : False := by simpa [next,ih] using step.1
-    exact no.elim
-
-theorem local_does_not_imply_base : accepted ⟨true,1⟩ ∧ ¬ Reaches ⟨true,1⟩ := by
-  refine ⟨rfl,?_⟩
-  intro h
-  have eq := reachable_only_base h
-  cases eq
-
-theorem injective_hash_can_have_fixed_point :
-    Function.Injective (id : Nat → Nat) ∧ (id : Nat → Nat) 1 = 1 := by
-  exact ⟨fun _ _ h => h,rfl⟩
+abbrev Word := BitVec 64
+abbrev Digest := Fin 7 → Word
 
 abbrev Counter := Fin 5 → Word
 def radix : Nat := 2^64
@@ -330,7 +297,7 @@ theorem SelectRows.high_limb_step {old : Counter} {baseKey stepKey selected : Di
   exact nz (BitVec.eq_of_toNat_eq top)
 
 /-- The four word-OR rows, six shift reductions and final low-bit row
-from cycle_key_wide.rs. -/
+from cycle_key.rs. -/
 structure SelectorGates (old : Counter) where
   o1 : Word
   o2 : Word
@@ -423,83 +390,10 @@ theorem KeyGates.correct {old : Counter} {baseKey stepKey selectedKey : Digest}
   · change BitVec.allOnes 64 &&& _ = (stepKey i) ^^^ (baseKey i)
     exact BitVec.allOnes_and
 
-variable {A : Type}
-
-/-- Accepted proof equations after excluding the algebraic line failure.
-The step premise is the local extractor's child shell, not a verdict from
-the producer or a global ancestry assumption. -/
-structure Contract (base : A → Prop) (step : A → A → Prop) where
-  shell : Counter → A → Prop
-  atZero : ∀ c a, shell c a → value c = 0 → base a
-  atStep : ∀ c a, shell c a → value c ≠ 0 →
-    ∃ d b, ∃ _gates : WideRaw d c, shell d b ∧ step b a
-
-inductive History (base : A → Prop) (step : A → A → Prop) : Nat → A → Prop where
-  | start {a} : base a → History base step 0 a
-  | push {n b a} : History base step n b → step b a → History base step (n+1) a
-
-/-- Every accepted shell has finite Base ancestry, for any representable
-five-limb count. No phase-only or hash-only fixed point can pass the
-strictly decreasing counter extracted from each Step. -/
-theorem Contract.ancestry {base : A → Prop} {step : A → A → Prop}
-    (contract : UnboundedCycle.Contract base step) (c : Counter) (a : A)
-    (accepted : contract.shell c a) : History base step (value c) a := by
-  have derive (n : Nat) : ∀ c a, value c = n → contract.shell c a →
-      History base step n a := by
-    induction n using Nat.strongRecOn with
-    | ind n ih =>
-      intro c a eq shell
-      by_cases z : n = 0
-      · have zero : value c = 0 := by omega
-        simpa [z] using (History.start (contract.atZero c a shell zero))
-      · obtain ⟨d,b,gates,child,edge⟩ := contract.atStep c a shell (by omega)
-        have inc := gates.exact
-        have less : value d < n := by omega
-        have previous := ih (value d) less d b rfl child
-        rw [← eq,inc]
-        exact .push previous edge
-  exact derive (value c) c a rfl accepted
-
-/-- Two field draws per Step. This counts the algebraic failure event
-only when a single nonanticipating play bounds each first escape.
-Division by `|S|^(2*n+1)` gives at most `81*n/|S|`.
-Fiat–Shamir and primitive proof soundness are separate assumptions. -/
-theorem line_risk (S : List E) (n : Nat) (bad : List E → Bool)
-    (start : bad [] = false)
-    (one : ∀ pre, pre.length < 2*n → bad pre = false →
-      (S.filter fun t => bad (pre ++ [t])).length ≤ budget pre.length) :
-    ((Dsig.Piop.Twist.tuples S (2*n)).filter bad).length * S.length ≤
-      81*n*S.length^(2*n) := by
-  have bound := Dsig.Piop.Twist.rbr_count S bad budget (2*n) one
-    (2*n) [] (by simp) start
-  rw [Dsig.Piop.Twist.countLive_eq_filter_length] at bound
-  simpa only [List.nil_append,List.length_nil,budget_pairs] using bound
-
-set_option exponentiation.threshold 321 in
-theorem field_risk (n : Nat) (bad : List E → Bool)
-    (start : bad [] = false)
-    (one : ∀ pre, pre.length < 2*n → bad pre = false →
-      (Dsig.BinField.BinExt320.elems.filter fun t => bad (pre ++ [t])).length ≤
-        budget pre.length) :
-    ((Dsig.Piop.Twist.tuples Dsig.BinField.BinExt320.elems (2*n)).filter bad).length * 2^320 ≤
-      81*n*(2^320)^(2*n) := by
-  have h := line_risk Dsig.BinField.BinExt320.elems n bad start one
-  rw [Dsig.BinField.BinExt320.length_elems] at h
-  exact h
-
-/-- At fewer than 2^64 Steps the line-only union bound is below
-2^-249 over GF(2^320). The 2^320 counter limit alone does not give a
-useful uniform security estimate at its far end. -/
-theorem useful_depth (n : Nat) (small : n < 2^64) : 81*n*2^249 < 2^320 := by
-  omega
-
-#assert_std_axioms accepted_locally_supported reachable_only_base
-  local_does_not_imply_base injective_hash_can_have_fixed_point
-  bit_word LimbRaw.toGates LimbGates.carryBits LimbGates.exact
+#assert_std_axioms bit_word LimbRaw.toGates LimbGates.carryBits LimbGates.exact
   WideRaw.gates WideRaw.exact WideRows.exact value_bound
   WideRows.nonwrapping WideGates.rows WideGates.exact WideGates.nonwrapping
   joinRow.correct shiftRow.bits shiftRow.zero shiftRow.back
   SelectRows.correct SelectRows.high_limb_step SelectorGates.selected_eq KeyGates.correct
-  Contract.ancestry line_risk field_risk useful_depth
 
-end PanZk.Zkvm.UnboundedCycle
+end PanZk.Zkvm.CycleCounter
