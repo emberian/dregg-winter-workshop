@@ -2,6 +2,7 @@
 import Dreggference.Evm.Census
 import Dreggference.Evm.LowerCost
 import Dreggference.Evm.SlabSolve
+import Dsig.Compiler.SlabLinElim
 
 /-!
 # `emit-evm-path`: one lifted path of a recorded block as a word circuit
@@ -82,6 +83,17 @@ def dirsOf (env : Env) : Tree → List Bool
   | .branch c nz z => if c.eval env = 0 then false :: dirsOf env z else true :: dirsOf env nz
   | _ => []
 
+/-- **The emitted circuit is the path circuit after linear elimination.** A witness of the
+eliminated circuit gives one of the path circuit (`elimCompact_sound`), so `trace_path_statement`
+and `lowerPath_sound` apply to what the prover proves. Who discharges `h`: the emitter, which
+writes the eliminated circuit only when `elimCompact` returns it. -/
+theorem elim_path_sat {P : PathSpec} {c2 : Dsig.Compiler.SlabCall.Circuit} {kept : Array Nat}
+    (h : Dsig.Compiler.SlabLinElim.elimCompact [] ⟨SlabM.build (lowerPath P), []⟩ = some (c2, kept))
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c2.Sat pubIo w) :
+    (SlabM.build (lowerPath P)).Sat pubIo
+      (Dsig.Compiler.SlabLinElim.elimCompactView [] ⟨SlabM.build (lowerPath P), []⟩ w) :=
+  (Dsig.Compiler.SlabLinElim.elimCompact_sound h pubIo w hs).1
+
 /-- A 256-bit word as four little-endian 64-bit limbs. -/
 def limbs64 (n : Nat) : List (BitVec 64) := (List.range 4).map fun i => BitVec.ofNat 64 (n / 2 ^ (64 * i))
 
@@ -142,13 +154,26 @@ def run (dir : System.FilePath) (tx : Nat) (code : String) (out : Option String)
     IO.println s!"witness ({(← IO.monoMsNow) - t1} ms, {r.1.2.length} division hints): \
       {if ok then "satisfies every row" else s!"FAILS at {SlabSolve.firstFailure c pubV wf}"}"
     if ok then
-      if let some o := out then
-        let name := s!"path_{tx}_{code.take 10}"
-        IO.FS.createDirAll o
-        IO.FS.writeBinFile s!"{o}/{name}.slbc" (encodeSlabCircuitSlbc c)
-        IO.FS.writeBinFile s!"{o}/{name}.pub" (bytesOf pubV)
-        IO.FS.writeBinFile s!"{o}/{name}.wit" (bytesOf wit.toList)
-        IO.println s!"wrote {o}/{name}.slbc, .pub ({pubV.length} words), .wit ({wit.size} words)"
+      -- linear elimination: each word a row defines linearly is substituted into its readers
+      let cb := SlabM.build (lowerPath P)
+      let t2 ← IO.monoMsNow
+      match Dsig.Compiler.SlabLinElim.elimCompact [] ⟨cb, []⟩ with
+      | none => IO.println "linear elimination refused the circuit"
+      | some (c2, kept) =>
+        let w2 := (List.range c2.base.numWords).map fun k => wit.getD (kept.getD k 0) 0#64
+        let ok2 := cb == c && c2.calls.isEmpty &&
+          SlabSolve.checkB c2.base pubV (fun k => w2.getD k 0#64)
+        IO.println s!"after linear elimination ({(← IO.monoMsNow) - t2} ms): words {c2.base.numWords}, \
+          AND rows {c2.base.andRows.length}, multiplication rows {c2.base.mulRows.length}; \
+          witness {if ok2 then "satisfies every row" else "FAILS"}"
+        if ok2 then
+          if let some o := out then
+            let name := s!"path_{tx}_{code.take 10}"
+            IO.FS.createDirAll o
+            IO.FS.writeBinFile s!"{o}/{name}.slbc" (encodeSlabCircuitSlbc c2.base)
+            IO.FS.writeBinFile s!"{o}/{name}.pub" (bytesOf pubV)
+            IO.FS.writeBinFile s!"{o}/{name}.wit" (bytesOf w2)
+            IO.println s!"wrote {o}/{name}.slbc, .pub ({pubV.length} words), .wit ({w2.length} words)"
   let roots := P.defs.map Prod.snd ++ P.conds.map Prod.fst ++ P.outs
   for e in pick (fun e => match e with
       | .word _ | .op2 .exp _ _ | .keccak _ | .op2 .div _ _ | .op2 .mod _ _ | .op3 _ _ _ _

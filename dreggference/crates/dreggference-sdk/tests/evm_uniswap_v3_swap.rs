@@ -7,7 +7,10 @@
 //! instructions, 39,833 gas): `lake exe emit-evm-path consensus/ethcap/mainnet/26651203 15
 //! 0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640 <dir>`
 //! (`dreggference/lean/Dreggference/Evm/PathEmitMain.lean`) writes it as
-//! `artifacts/evm/path_15_0x88e6a0c2.slbc` with its public words (`.pub`: the path's atoms, the
+//! `artifacts/evm/path_15_0x88e6a0c2.slbc`, after linear elimination
+//! (`Dsig.Compiler.SlabLinElim.elimCompact`: every word a row defines linearly substituted into
+//! its readers; `PathEmit.elim_path_sat` carries an accepted witness back to the path circuit),
+//! with its public words (`.pub`: the path's atoms, the
 //! storage keys and words it reads at entry, and its outputs, each four little-endian limbs) and
 //! its witness (`.wit`), which the emitter computed by evaluating the path's expressions in the
 //! recorded run's environment, solving the circuit's words from them (`SlabSolve.solve`, with the
