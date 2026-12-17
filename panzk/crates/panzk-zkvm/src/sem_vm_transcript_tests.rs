@@ -285,6 +285,7 @@ pub(super) struct TxPlan {
     bits: usize,
     pub(super) nq: usize,
     pub(super) enc_tag: usize,
+    #[allow(dead_code)] // The production advice plan now owns the bound-plan check.
     pub(super) is_bound: bool,
     pub(super) lanes: usize,
     /// Per lane, its 91-word row of the public table.

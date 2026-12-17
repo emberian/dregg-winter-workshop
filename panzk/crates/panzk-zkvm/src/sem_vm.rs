@@ -7042,9 +7042,6 @@ mod transcript_tests;
 #[path = "sem_vm_pcs_advice.rs"]
 pub(crate) mod pcs_advice;
 
-#[cfg(test)]
-#[path = "sem_vm_query_tests.rs"]
-mod query_tests;
 
 /// The seed a hiding proof's masks, pads and blinds are drawn from: 32 fresh bytes of the
 /// operating system's generator mixed with `caller_entropy`. It fails where the operating system

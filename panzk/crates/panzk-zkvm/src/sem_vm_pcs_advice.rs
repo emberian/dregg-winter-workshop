@@ -1,8 +1,9 @@
 //! Production witness advice for a receiver-registered uniform PCS opening book.
-#![allow(dead_code, unused_imports)]
 use super::*;
 use dsig_binfield::merkle::{bin_hash_node, hash_leaf_ext, hash_leaf_gf64};
-use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, OpeningEncoding, RingFrobCoeffs, Subspaces, TreeOpening};
+use dsig_binfield::pcs::{dual_x_frob_tables, dual_y_frob_tables, final_codeword, powers_alpha, OpenedFibers, OpeningEncoding, RingFrobCoeffs, Subspaces};
+#[cfg(test)]
+use dsig_binfield::pcs::TreeOpening;
 use dsig_binfield::transcript::FORMAT_WORD;
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinPcsProof, GF2_64};
 use dsig_field::keccak::DOMAIN_DUPLEX;
@@ -52,7 +53,9 @@ impl PcsAdviceSelection {
             a == plan_hash(b"q22.txplan", tx) && b == plan_hash(b"q22.qpplan", qp))
     }
 }
+#[cfg(test)]
 const KAT: &str = include_str!("../../../../dsig-v2/lean/Dsig/Spine/BinPcsVerifyKatData.lean");
+#[cfg(test)]
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
 }
@@ -70,10 +73,12 @@ pub(super) struct Kat {
     pub(super) bound_state: Option<[u64; 25]>,
 }
 
+#[cfg(test)]
 pub(super) fn kat(name: &str) -> Kat {
     kat_case(name, "honest")
 }
 
+#[cfg(test)]
 pub(super) fn kat_case(name: &str, case: &str) -> Kat {
     let key = format!("\"case {name}/{case} ");
     let line = KAT.lines().find(|l| l.trim_start().starts_with(&key)).expect("the case");
@@ -211,20 +216,10 @@ impl WordDuplex {
 /// `coins`, replayed natively over the `0x30` word duplex: returns `(ReplayOut, challenges)` where
 /// `challenges` holds `eta`, `alpha`, fold `(alpha_j, beta_j)`, tail `r_j`, `pow`, and `queries`.
 pub(super) fn replay(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>>) {
-    replay_with(k, params, Forge::None)
+    replay_impl(k, params)
 }
 
-/// A forgery the replay makes consistently from there on.
-#[derive(Clone, Copy, PartialEq)]
-enum Forge {
-    None,
-    /// Flip bit 0 of the first descriptor word (`descriptor_words[0]`) in `A`.
-    Const,
-    /// Flip bit 0 of word 0 in squeezed block `k` in `O`.
-    Block(usize),
-}
-
-fn replay_with(k: &Kat, params: &BinPcsParams, forge: Forge) -> (ReplayOut, Vec<Vec<u64>>) {
+fn replay_impl(k: &Kat, params: &BinPcsParams) -> (ReplayOut, Vec<Vec<u64>>) {
     let pf = BinPcsProof::from_bytes(&k.proof).expect("a proof");
     let mut d = match k.bound_state {
         Some(st) => WordDuplex::from_aligned(st),
@@ -232,10 +227,7 @@ fn replay_with(k: &Kat, params: &BinPcsParams, forge: Forge) -> (ReplayOut, Vec<
     };
     let mut out = Vec::new();
     if k.bound_state.is_none() {
-        let mut desc_words: Vec<u64> = k.desc.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-        if forge == Forge::Const {
-            desc_words[0] ^= 1;
-        }
+        let desc_words: Vec<u64> = k.desc.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         d.absorb_words(&desc_words);
         d.absorb_word(k.claims.len() as u64);
         for (z, v) in &k.claims {
@@ -274,9 +266,6 @@ fn replay_with(k: &Kat, params: &BinPcsParams, forge: Forge) -> (ReplayOut, Vec<
     for _ in 0..params.queries {
         out.push(vec![if bits == 0 { 0 } else { d.draw_word() & ((1u64 << bits) - 1) }]);
     }
-    if let Forge::Block(idx) = forge {
-        d.squeezed[idx][0] ^= 1;
-    }
     (ReplayOut { absorbed: d.absorbed, squeezed: d.squeezed }, out)
 }
 
@@ -294,26 +283,13 @@ pub(super) struct TxPlan {
     pub(super) nq: usize,
     pub(super) enc_tag: usize,
     pub(super) is_bound: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) lanes: usize,
-    /// Per lane, its 91-word row of the public table.
-    table: Vec<Vec<u64>>,
-    chals: Vec<(usize, usize, usize)>,
-    squeeze_lanes: Vec<usize>,
 }
 
 pub(super) fn tx_plan(bytes: &[u8]) -> TxPlan {
     let w: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     let h: Vec<usize> = w[..14].iter().map(|&x| x as usize).collect();
-    let (lanes, width) = (h[12], h[13]);
-    let table = (0..lanes).map(|u| w[14 + width * u..14 + width * (u + 1)].to_vec()).collect();
-    let mut at = 14 + width * lanes;
-    let nc = w[at] as usize;
-    let chals = (0..nc)
-        .map(|i| (w[at + 1 + 3 * i] as usize, w[at + 2 + 3 * i] as usize, w[at + 3 + 3 * i] as usize))
-        .collect();
-    at += 1 + 3 * nc;
-    let ns = w[at] as usize;
-    let squeeze_lanes = w[at + 1..at + 1 + ns].iter().map(|&x| x as usize).collect();
     TxPlan {
         a_words: h[0],
         o_base: h[1],
@@ -327,10 +303,7 @@ pub(super) fn tx_plan(bytes: &[u8]) -> TxPlan {
         nq: h[9],
         enc_tag: h[10],
         is_bound: h[11] != 0,
-        lanes,
-        table,
-        chals,
-        squeeze_lanes,
+        lanes: h[12],
     }
 }
 
@@ -379,18 +352,6 @@ pub(super) fn arena(rep: &ReplayOut, plan: &TxPlan, qs: &Queries) -> Vec<u64> {
 /// The query words of a replay's coins (its last `nq`), reduced to their bits.
 pub(super) fn sampled(native: &[Vec<u64>], plan: &TxPlan) -> Vec<u64> {
     native[native.len() - plan.nq..].iter().map(|w| w[0] & ((1u64 << plan.bits) - 1)).collect()
-}
-
-/// The challenge words checked by the run (stored in `O` and verified equal to `SP.perm`'s output
-/// by each squeezing lane).
-fn run_coins(e: &SemExecution, plan: &TxPlan) -> Vec<Vec<u64>> {
-    plan.chals
-        .iter()
-        .map(|&(sq, word, n)| {
-            let off = plan.o_base + 18 * sq + word;
-            e.arena_words[off..off + n].to_vec()
-        })
-        .collect()
 }
 
 struct QpPlan {
@@ -590,6 +551,7 @@ fn stage_folds_merged(p: &BinPcsParams, pf: &BinPcsProof, qs: &[u64], fc: &[(Bin
 }
 
 /// Per stage, the folds of all `nq` drawn queries for `OpeningEncoding::CanopyPaths`.
+#[cfg(test)]
 fn stage_folds_canopy(p: &BinPcsParams, pf: &BinPcsProof, drawn: &[u64], fc: &[(BinExt, BinExt)]) -> Option<Vec<Vec<BinExt>>> {
     let d0 = p.word_vars + p.log_inv_rate;
     let subs = Subspaces::coset(d0, p.word_vars + 1);
@@ -901,6 +863,7 @@ fn field_advice(p: &BinPcsParams, pf: &BinPcsProof, k: &Kat, native: &[Vec<u64>]
     out.iter().map(ext_words).collect()
 }
 
+#[cfg(test)]
 fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
     let vars = p.final_vars + 1;
     let r = p.log_inv_rate - 1;
@@ -910,6 +873,7 @@ fn field_lanes(p: &BinPcsParams, k_claims: usize) -> [usize; 8] {
 
 /// Expected fixed activation counts for `OpeningEncoding::CanopyPaths` (independent of sampled
 /// queries!).
+#[cfg(test)]
 fn canopy_expected_activations(plan: &TxPlan, qp: &QpPlan, p: &BinPcsParams, k_claims: usize) -> Vec<usize> {
     let mut want = vec![1, plan.lanes];
     for &(_, h, c, _) in &qp.stages {
@@ -925,6 +889,7 @@ fn canopy_expected_activations(plan: &TxPlan, qp: &QpPlan, p: &BinPcsParams, k_c
     want
 }
 
+#[cfg(test)]
 struct Run {
     prog: SemVmProgram,
     plan: TxPlan,
@@ -940,3 +905,7 @@ pub(crate) mod fp_pcs;
 fn exec(prog: &SemVmProgram, arena: Vec<u64>) -> SemExecution {
     prog.execute(0, 0, 0, 1 << 30, [0; 4], arena).unwrap()
 }
+
+#[cfg(test)]
+#[path = "sem_vm_query_tests.rs"]
+mod query_tests;
