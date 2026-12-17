@@ -1,0 +1,22 @@
+[package]
+name = "ethcap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Record one Ethereum mainnet block with the pre-state its execution touches, and re-verify the recording offline"
+
+# A standalone workspace, like consensus/helius: a network client kept out of the main graph.
+[workspace]
+
+[[bin]]
+name = "ethcap"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+tiny-keccak = { version = "2", features = ["keccak"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.dev]
+debug = 0
+incremental = false
