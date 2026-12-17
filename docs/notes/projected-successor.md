@@ -120,7 +120,8 @@ truncation and trailing data.
 
 ## Local Lair publication
 
-`EndpointJournal::projected` selects a distinct registration, genesis
+`EndpointJournal::projected` (now removed: a joined segment receipt is
+admitted by `EndpointJournal::verify_joined_extension`) selected a distinct registration, genesis
 history and kernel. Existing enrollments retain their own rules. The
 new one accepts full histories or a projected two-segment suffix from
 the current pin. There is no automatic retry under SFR2. Separate

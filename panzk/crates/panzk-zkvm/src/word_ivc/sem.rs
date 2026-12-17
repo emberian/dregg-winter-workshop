@@ -1,16 +1,49 @@
-//! Compile an endpoint book to a transparent recursive relation. Each
+//! Compile an endpoint book to the Step of a recursive cycle. Each
 //! registered call consumes a fixed linear sequence of Arena cells, runs
 //! word gates and one-block hashes, and allocates an endpoint-pair hash.
 //! There are no SemVM proofs to import. The verifier checks the actual
 //! application equations and the predecessor in the same recursive key.
+//!
+//! The cycle is a tree registration of segments
+//! (`PanZk.Zkvm.CycleSegment`): a receipt states a frontier commitment a
+//! history starts at and the one it ends at. Leaves are the empty segment;
+//! a Step extends a segment by one block of calls; a Join composes two
+//! segments that meet. `CycleSegment.run_segments` states that every
+//! reachable statement is empty or a nonempty path of lane steps between
+//! its two commitments. Receipts are transparent and of one length.
 use super::arena::ArenaPlan;
 use crate::sem_vm::{HashSpongeKind, SemEffect, SemOutcome, SemVmProgram, StateRootMode};
 use dsig_sheetpan::{
     StepError,
-    transition::{HashPort, State, Transition, TransitionPorts},
+    transition::{
+        HashPort, State,
+        join::prefix::{Count, Cycle, Ports, Program},
+    },
 };
-use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystemComposer};
+use dsig_slab::word_ops::{ShiftOp, WordCircuitBundle, WordLin as L, WordSystemComposer};
+use std::sync::OnceLock;
 const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
+
+/// `PanZk.Zkvm.CycleSegment.segStep`, the fragment around each lane.
+const SEGMENT_STEP: &[u8] = include_bytes!("../../artifacts/segment_step.wprg");
+/// `PanZk.Zkvm.CycleSegment.segJoin`, the Join program.
+const SEGMENT_JOIN: &[u8] = include_bytes!("../../artifacts/segment_join.wprg");
+/// The mask word of a nonempty segment.
+const ONES: u64 = u64::MAX;
+/// Words of a segment statement: the mask, then the two commitments.
+const SEGMENT_WORDS: usize = 9;
+
+fn size(n: u64) -> Count {
+    [n, 0, 0, 0, 0]
+}
+
+/// The statement of a nonempty segment from `from` to `to`.
+fn segment_state(from: Frontier, to: Frontier) -> Vec<u64> {
+    let mut words = vec![ONES];
+    words.extend(from.commitment());
+    words.extend(to.commitment());
+    words
+}
 
 fn join(a: State, b: State) -> State {
     HASH.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
@@ -46,14 +79,16 @@ struct Arm {
 }
 
 /// A single static registration covers any mixture of the selected entries.
-/// The public scope includes the compiled key, genesis frontier, exact
-/// logical count and final frontier. Receipts are transparent.
+/// A receipt states its number of tree nodes and the frontier commitments
+/// its segment starts and ends at. The keys are built on first use.
 pub struct EndpointIvc<'a> {
     program: &'a SemVmProgram,
-    relation: Transition,
+    step: Program,
+    cycle: OnceLock<Cycle<'static, 'static>>,
     arms: Vec<(usize, Arm)>,
     io: usize,
-    bound: usize,
+    /// Lane words of the `segStep` fragment, by fragment word.
+    seg: Vec<usize>,
 }
 
 impl<'a> EndpointIvc<'a> {
@@ -134,10 +169,10 @@ impl<'a> EndpointIvc<'a> {
                     SemEffect::Alloc { .. } if bounds.is_some() => {}
                     SemEffect::Hash(h) => {
                         let port = HashPort {
-                            input: h.in_words.map(|i| base + i),
-                            output: composer.alloc_words(),
+                            input: h.in_words.map(|i| base + i).to_vec(),
+                            output: composer.alloc_words::<4>().to_vec(),
                         };
-                        arm.hashes.push((port, h.out_words.map(|i| base + i)));
+                        arm.hashes.push((port.clone(), h.out_words.map(|i| base + i)));
                         ports.push(port);
                     }
                     _ => return Err(bad),
@@ -157,28 +192,42 @@ impl<'a> EndpointIvc<'a> {
         // Common lane wires: pre, post, operation, history, next history,
         // incoming frontier commitment and outgoing frontier commitment.
         let io = composer.word_count();
-        let pre = composer.alloc_words();
-        let post = composer.alloc_words();
-        let call = composer.alloc_words();
-        let history = composer.alloc_words();
-        let next = composer.alloc_words();
-        let input = composer.alloc_words();
-        let output = composer.alloc_words();
+        let pre: [usize; 4] = composer.alloc_words();
+        let post: [usize; 4] = composer.alloc_words();
+        let call: [usize; 4] = composer.alloc_words();
+        let history: [usize; 4] = composer.alloc_words();
+        let next: [usize; 4] = composer.alloc_words();
+        let input: [usize; 4] = composer.alloc_words();
+        let output: [usize; 4] = composer.alloc_words();
         let pair = |a: [usize; 4], b: [usize; 4]| [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
         ports.extend([
             HashPort {
-                input: pair(input, call),
-                output: next,
+                input: pair(input, call).to_vec(),
+                output: next.to_vec(),
             },
             HashPort {
-                input: pair(pre, history),
-                output: input,
+                input: pair(pre, history).to_vec(),
+                output: input.to_vec(),
             },
             HashPort {
-                input: pair(post, next),
-                output,
+                input: pair(post, next).to_vec(),
+                output: output.to_vec(),
             },
         ]);
+        // The segment fragment: its start and end commitments (fragment
+        // words 13-16 and 17-20) are the lane's incoming and outgoing ones.
+        let fragment = WordCircuitBundle::from_lean_wprg_bytes(SEGMENT_STEP)
+            .map_err(|_| StepError::Codec)?;
+        let mut seg = composer.alloc_vec(13);
+        seg.extend(input);
+        seg.extend(output);
+        seg.extend(composer.alloc_vec(SEGMENT_WORDS));
+        if fragment.and_system.word_count != seg.len() || !fragment.mul_rows.is_empty() {
+            return Err(StepError::Codec);
+        }
+        composer
+            .embed(&fragment.and_system, &seg)
+            .map_err(|_| StepError::Codec)?;
         let mut sys = composer.finish().map_err(|_| StepError::Codec)?;
         let z = L::zero();
         let mut selectors = Vec::new();
@@ -200,7 +249,7 @@ impl<'a> EndpointIvc<'a> {
             selectors.push(en.clone());
             sum = sum.xor_with(&en);
             for (hash, outs) in &arm.hashes {
-                for (raw, dst) in hash.output.into_iter().zip(*outs) {
+                for (&raw, dst) in hash.output.iter().zip(*outs) {
                     sys.push_lin(&en, &L::word(raw), &L::word(dst));
                 }
             }
@@ -218,7 +267,7 @@ impl<'a> EndpointIvc<'a> {
             }
             let mut cell = 0;
             let (last, out) = arm.hashes.last().unwrap();
-            for (src, dst) in last.input.into_iter().zip(pair(pre, post)) {
+            for (&src, dst) in last.input.iter().zip(pair(pre, post)) {
                 require(L::word(src), L::word(dst));
             }
             for (index, op) in r.effects.iter().enumerate() {
@@ -256,39 +305,49 @@ impl<'a> EndpointIvc<'a> {
             }
         }
         sys.push_lin(&z, &z, &sum);
-        let relation = Transition::with_hashes(
-            sys,
-            TransitionPorts {
-                input,
-                output,
-                lanes,
-            },
-            &ports,
-        )?;
-        let bound = relation.receipt_bound();
+        let state = Ports {
+            state_in: seg[..SEGMENT_WORDS].to_vec(),
+            state_out: seg[21..].to_vec(),
+            public: vec![],
+            fixed: vec![],
+        };
+        let step = Program::new(sys, state, &ports)?.repeated(lanes)?;
         Ok(Self {
             program,
-            relation,
+            step,
+            cycle: OnceLock::new(),
             arms,
             io,
-            bound,
+            seg,
         })
     }
 
-    /// Select the merged-opening frame ceiling for both writing and
-    /// reading this registration. The receiver chooses before reading
-    /// any bytes. Legacy frames remain the default and are never probed
-    /// as a fallback. The underlying relation and key are unchanged.
-    pub fn with_tight_frame(mut self) -> Result<Self, StepError> {
-        self.bound = self.relation.tight_receipt_bound()?;
-        Ok(self)
+    /// The tree registration: this Step, the segment Join, empty leaves.
+    pub fn cycle(&self) -> Result<&Cycle<'static, 'static>, StepError> {
+        if let Some(cycle) = self.cycle.get() {
+            return Ok(cycle);
+        }
+        let join = Program::join_from_lean_wprg(SEGMENT_JOIN)?;
+        let cycle = Cycle::register_tree(self.step.clone(), join, vec![0; SEGMENT_WORDS])?;
+        Ok(self.cycle.get_or_init(|| cycle))
     }
 
-    pub fn relation(&self) -> &Transition {
-        &self.relation
+    /// The Step program, before any key is built.
+    pub fn program_words(&self) -> &Program {
+        &self.step
     }
-    pub fn receipt_bound(&self) -> usize {
-        self.bound
+
+    /// Calls per block.
+    pub fn lanes(&self) -> usize {
+        self.step.copies()
+    }
+
+    /// The digests of the leaf, Step and Join keys.
+    pub fn key_digests(&self) -> Result<[[u8; 50]; 3], StepError> {
+        let cycle = self.cycle()?;
+        let [leaf, step] = cycle.key_digests();
+        let join = cycle.join_key_digest().ok_or(StepError::Codec)?;
+        Ok([leaf, step, join])
     }
 
     fn op(&self, request: Invocation) -> Result<State, StepError> {
@@ -323,46 +382,17 @@ impl<'a> EndpointIvc<'a> {
         Ok(cursor)
     }
 
-    /// Complete receipt, including both canopies, a little-endian byte
-    /// count and canonical zero padding up to the registration's ceiling.
-    pub fn frame_bytes(&self) -> usize {
-        self.bound + 8
-    }
-
-    /// Pad a raw receipt for this transport. Framing does not verify it.
-    pub fn frame(&self, proof: &[u8]) -> Result<Vec<u8>, StepError> {
-        if proof.is_empty() || proof.len() > self.bound {
-            return Err(StepError::Codec);
-        }
-        let mut frame = Vec::with_capacity(self.frame_bytes());
-        frame.extend((proof.len() as u64).to_le_bytes());
-        frame.extend_from_slice(proof);
-        frame.resize(self.frame_bytes(), 0);
-        Ok(frame)
-    }
-
-    pub fn unframe<'b>(&self, bytes: &'b [u8]) -> Result<&'b [u8], StepError> {
-        if bytes.len() != self.frame_bytes() {
-            return Err(StepError::Codec);
-        }
-        let size = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        if size == 0
-            || size > self.bound as u64
-            || bytes[8 + size as usize..].iter().any(|&b| b != 0)
-        {
-            return Err(StepError::Codec);
-        }
-        Ok(&bytes[8..8 + size as usize])
-    }
-
+    /// One call from `prior`, in a segment that starts at the commitment
+    /// `from` (`None`: the empty segment, which this call starts at `prior`).
     fn lane(
         &self,
+        from: Option<State>,
         prior: Frontier,
         request: Invocation,
         arena: &[u64],
     ) -> Result<(Frontier, Vec<u64>), StepError> {
         let op = self.op(request)?;
-        let mut row = vec![0; self.relation.lane_words()];
+        let mut row = vec![0; self.step.witness_words() / self.step.copies()];
         let mut root = None;
         for (k, arm) in &self.arms {
             let r = &self.program.regions()[*k];
@@ -382,14 +412,14 @@ impl<'a> EndpointIvc<'a> {
                 if let Some(plan) = &arm.arena {
                     plan.fill(&mut row, arena)?;
                 }
-                let last = arm.hashes.last().unwrap().0;
+                let last = &arm.hashes.last().unwrap().0;
                 root = Some(core::array::from_fn(|i| row[last.input[i + 4]]));
             } else {
                 dst.copy_from_slice(&arm.disabled);
             }
             for (port, _) in &arm.hashes {
-                let digest = HASH.hash64(port.input.map(|i| row[i]));
-                for (i, x) in port.output.into_iter().zip(digest) {
+                let digest = HASH.hash64(core::array::from_fn(|j| row[port.input[j]]));
+                for (&i, x) in port.output.iter().zip(digest) {
                     row[i] = x;
                 }
             }
@@ -412,112 +442,117 @@ impl<'a> EndpointIvc<'a> {
         {
             row[self.io + i * 4..self.io + i * 4 + 4].copy_from_slice(part);
         }
+        // The fragment's start (13-16) and end (17-20) are the commitments
+        // just written. An empty segment starts here at the free word `a`.
+        let start = prior.commitment();
+        let (mask, s, t) = match from {
+            Some(s) => (ONES, s, start),
+            None => (0, [0; 4], [0; 4]),
+        };
+        let fill: [(usize, &[u64]); 7] = [
+            (0, &[mask]),
+            (1, &s),
+            (5, &t),
+            (9, &start),
+            (21, &[ONES]),
+            (22, &from.unwrap_or(start)),
+            (26, &after.commitment()),
+        ];
+        for (at, words) in fill {
+            for (j, &x) in words.iter().enumerate() {
+                row[self.seg[at + j]] = x;
+            }
+        }
         Ok((after, row))
     }
 
-    /// The old proof is untrusted witness data. No call verifies it on
-    /// the host before the parent checks it. Only verify() admits a tip.
+    /// The witness of the next block of the segment that starts at `from`
+    /// and so far ends at `end` (`None`: the empty segment, which the
+    /// block starts at `from`), and the frontier the block ends at.
+    pub fn block_witness(
+        &self,
+        from: Frontier,
+        end: Option<Frontier>,
+        block: &[(Invocation, Vec<u64>)],
+    ) -> Result<(Frontier, Vec<u64>), StepError> {
+        if block.len() != self.lanes() {
+            return Err(StepError::BadStatement("wrong block size"));
+        }
+        let mut segment = end.map(|_| from.commitment());
+        let mut cursor = end.unwrap_or(from);
+        let mut witness = Vec::with_capacity(self.step.witness_words());
+        for (request, arena) in block {
+            let (next, lane) = self.lane(segment, cursor, *request, arena)?;
+            witness.extend(lane);
+            segment = Some(from.commitment());
+            cursor = next;
+        }
+        Ok((cursor, witness))
+    }
+
+    /// Prove the next block of the segment that starts at `from`. `prior`
+    /// is the segment so far: its number of blocks, the frontier it ends
+    /// at and its receipt. Without one the block starts the segment at
+    /// `from`, over this registration's leaf. No receipt is decided here.
     pub fn append(
         &self,
-        genesis: Frontier,
+        from: Frontier,
         prior: Option<(u64, Frontier, &[u8])>,
         block: &[(Invocation, Vec<u64>)],
         seed: [u8; 32],
     ) -> Result<(Frontier, Vec<u8>), StepError> {
-        if block.len() != self.relation.ports().lanes {
-            return Err(StepError::BadStatement("wrong block or receipt size"));
-        }
-        let mut cursor = prior.map_or(genesis, |(_, f, _)| f);
-        let mut rows = Vec::with_capacity(block.len());
-        for (request, arena) in block {
-            let (next, lane) = self.lane(cursor, *request, arena)?;
-            rows.push(lane);
-            cursor = next;
-        }
-        let predecessor = prior
-            .map(|(n, f, b)| self.unframe(b).map(|raw| (raw, n, f.commitment())))
-            .transpose()?;
-        let proof = self
-            .relation
-            .append_receipt(genesis.commitment(), predecessor, &rows, seed)?;
-        Ok((cursor, self.frame(&proof)?))
+        let (end, witness) = self.block_witness(from, prior.map(|(_, end, _)| end), block)?;
+        let cycle = self.cycle()?;
+        let proof = match prior {
+            Some((n, _, bytes)) => cycle.advance(size(n), bytes, &witness, seed)?,
+            None => {
+                let mut leaf_seed = seed;
+                leaf_seed[31] ^= 0x80;
+                cycle.advance(size(0), &cycle.leaf(leaf_seed)?, &witness, seed)?
+            }
+        };
+        Ok((end, proof))
     }
 
-    /// Chain two independently issued histories of this book at the
-    /// same frontier. Counts are local to each proof. The second issuer
-    /// starts from the first result, with no earlier frame or witness.
-    pub fn segment_join(
+    /// Join the receipt of a segment from `from` to `mid` of `left.0` tree
+    /// nodes with one from `mid` to `end` of `right.0` nodes, into a
+    /// receipt of `left.0 + right.0 + 1` nodes from `from` to `end`.
+    /// Neither receipt is decided here.
+    pub fn join(
         &self,
-        from: Frontier,
-        counts: [u64; 2],
-    ) -> Result<dsig_sheetpan::transition::join::Graph<'_>, StepError> {
-        use dsig_sheetpan::transition::join::{Graph, Node, Source};
-        let lanes = self.relation.ports().lanes as u64;
-        if counts.iter().any(|&n| n == 0 || n % lanes != 0) {
-            return Err(StepError::BadStatement("expected two complete segments"));
-        }
-        let nodes = [
-            Node::Seal {
-                from: Source::Literal(from.commitment()),
-                steps: counts[0],
-            },
-            Node::Seal {
-                from: Source::Node(0),
-                steps: counts[1],
-            },
-        ];
-        Graph::new(&self.relation, &nodes)?.bridge()
+        left: (u64, &[u8]),
+        right: (u64, &[u8]),
+        [from, mid, end]: [Frontier; 3],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        let mut witness = segment_state(from, mid);
+        witness.extend(segment_state(mid, end));
+        witness.extend(segment_state(from, end));
+        witness.push(ONES);
+        self.cycle()?
+            .join((size(left.0), left.1), (size(right.0), right.1), &witness, seed)
     }
 
-    /// Pin both endpoints and the count from outside the proof.
+    /// Decide a receipt of `nodes` tree nodes and accept it only if it
+    /// proves a nonempty segment from `from` to `to`.
     pub fn verify(
         &self,
-        genesis: Frontier,
-        steps: u64,
-        expected: Frontier,
-        proof: &[u8],
+        nodes: u64,
+        from: Frontier,
+        to: Frontier,
+        receipt: &[u8],
     ) -> Result<(), StepError> {
-        let proof = self.unframe(proof)?;
-        self.relation
-            .verify(proof, genesis.commitment(), steps, expected.commitment())
-            .map(|_| ())
+        let accepted = self.cycle()?.verify(size(nodes), receipt)?;
+        if accepted.state != segment_state(from, to) {
+            return Err(StepError::BadStatement("receipt proves another segment"));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn payment_frame_ceiling_is_a_receiver_choice() {
-        let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
-            "../../tests/sem_payment/payment.sembook"
-        ))
-        .unwrap()
-        .with_hash_kind(HASH);
-        let legacy = EndpointIvc::register(&program, &[0, 1], 4).unwrap();
-        let tight = EndpointIvc::register(&program, &[0, 1], 4)
-            .unwrap()
-            .with_tight_frame()
-            .unwrap();
-        assert_eq!(legacy.relation().key_digest(), tight.relation().key_digest());
-        assert_eq!(legacy.frame_bytes(), 616_960);
-        assert_eq!(tight.frame_bytes(), 535_520);
-
-        // Test the transport independently of proof decoding.
-        let raw = vec![0x55; 525_240];
-        let old = legacy.frame(&raw).unwrap();
-        let mut new = tight.frame(legacy.unframe(&old).unwrap()).unwrap();
-        assert_eq!(tight.unframe(&new).unwrap(), raw);
-        assert!(legacy.unframe(&new).is_err());
-        assert!(tight.unframe(&old).is_err());
-        *new.last_mut().unwrap() = 1;
-        assert!(tight.unframe(&new).is_err());
-        assert!(tight.frame(&[]).is_err());
-        let full = vec![0x5a; tight.receipt_bound()];
-        assert_eq!(tight.unframe(&tight.frame(&full).unwrap()).unwrap(), full);
-        assert!(tight.frame(&vec![0; full.len() + 1]).is_err());
-    }
 
     #[test]
     fn bounded_arenas_preserve_the_payment_path() {
@@ -549,28 +584,24 @@ mod tests {
                 vec![82, 17, 1, 0, 17, 19, 23, 29],
             ),
         ];
-        let mut rows = Vec::new();
+        let mut witness = Vec::new();
         let mut cursor = start;
-        for (op, witness) in history {
-            let (end, lane) = bounded.lane(cursor, op, &witness).unwrap();
-            assert_eq!(end, sequential.lane(cursor, op, &witness).unwrap().0);
-            rows.push(lane);
+        let mut segment = None;
+        for (op, arena) in history {
+            let (end, lane) = bounded.lane(segment, cursor, op, &arena).unwrap();
+            assert_eq!(end, sequential.lane(segment, cursor, op, &arena).unwrap().0);
+            witness.extend(lane);
+            segment = Some(start.commitment());
             cursor = end;
         }
         assert_eq!(cursor.root, root(40, 57, 3));
-        assert_eq!(
-            bounded
-                .relation()
-                .check_block(start.commitment(), &rows)
-                .unwrap(),
-            cursor.commitment()
-        );
-        rows[1][bounded.io] ^= 1;
-        assert!(
-            bounded
-                .relation()
-                .check_block(start.commitment(), &rows)
-                .is_err()
-        );
+        // From the empty segment, the block proves the segment start..cursor.
+        let p = bounded.program_words();
+        let empty = [0; SEGMENT_WORDS];
+        p.check(&empty, &witness).unwrap();
+        assert_eq!(p.state_of(&witness), segment_state(start, cursor));
+        let lane = witness.len() / 2;
+        witness[lane + bounded.io] ^= 1;
+        assert!(p.check(&empty, &witness).is_err());
     }
 }

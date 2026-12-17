@@ -11,10 +11,9 @@ first place. Decide which case applies before comparing numbers.
 
 * [Binary memory](inner-stream.md) now uses the six-round implementation.
   The same valid join and both invalid joins reproduced byte for byte.
-* [Merged frames](merged-frame.md) are opt-in through
-  `EndpointIvc::with_tight_frame`. One current 526,584-byte payment
-  proof passed both envelope sizes under the same key. A legacy browser
-  capture still needs its own historical key.
+* [Merged frames](merged-frame.md) applied to SSP1 endpoint receipts.
+  Endpoint receipts are now cycle receipts of one fixed length, with no
+  frame.
 * [Bank planning](bank-planning.md) compared six accepted cold routes
   against the same three ordered records. The ranking changed when
   credit and subtree admissions survived at the reader.

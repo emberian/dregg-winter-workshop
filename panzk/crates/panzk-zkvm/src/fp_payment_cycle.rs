@@ -1,11 +1,12 @@
 //! A separate Lair journal for a fixed payment checkpoint and its continuation
-//! by the general recursive cycle running the Lean-emitted payment program.
+//! by the general recursive cycle running the Lean-emitted payment program,
+//! registered at the balances the checkpoint's root commits to.
 //! The receiver prepares the request as blocks arrive. Deciding its tip
 //! requires one proof and no previous calls, child receipts or execution trace.
 use super::*;
 use crate::sem_vm::HashSpongeKind;
 use crate::word_ivc::cycle::PAYMENT_WPRG;
-use dsig_sheetpan::transition::join::prefix::{Program, Start};
+use dsig_sheetpan::transition::join::prefix::{Cycle, Program};
 
 /// `[payer, recipient, accumulated unit fees]`.
 pub type Balances = [u64; 3];
@@ -14,9 +15,6 @@ pub type Ops = [u64; 8];
 
 const BLOCK: u32 = 4;
 const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
-/// Two seals, 87 draws and a fixed [6,3,3] opening schedule. The receipt
-/// carries all three anchor outputs, the tip included.
-pub const PAYMENT_FRAME_BYTES: usize = 334_696;
 const TAG: &[u8; 8] = b"SCYC\0\0\0\0";
 
 /// The registered payment program. Its rows are the emitted bytes of
@@ -32,8 +30,6 @@ fn root([payer, paid, fees]: Balances) -> Root {
 #[derive(Clone, Copy)]
 pub(super) struct Origin {
     from: Frontier,
-    middle: Root,
-    end: Frontier,
     balances: Balances,
     base_calls: u32,
 }
@@ -43,9 +39,7 @@ impl Origin {
         out.push(5);
         out.extend(TAG);
         out.extend(self.base_calls.to_le_bytes());
-        for words in [self.from.commitment(), self.middle, self.end.commitment()] {
-            out.extend(words.into_iter().flat_map(u64::to_le_bytes));
-        }
+        out.extend(self.from.commitment().into_iter().flat_map(u64::to_le_bytes));
     }
 
     pub(super) fn check_count(self, calls: u32) -> Result<(), DagPcdError> {
@@ -121,16 +115,12 @@ impl PaymentRequest {
 }
 
 impl<'a> EndpointJournal<'a> {
-    /// Enroll a distinct payment policy from a trusted projected cursor.
-    /// The first cycle receipt must cover the next two SemVM blocks as well
-    /// as the entire continuation. Ordinary SFQ1 admission stays separate.
-    pub fn payment_cycle(
-        &self,
-        steps: &[(Invocation, Root); 8],
-        balances: Balances,
-    ) -> Result<Self, DagPcdError> {
-        let Admission::Inductive(key, _, Some(SegmentProof::Projected)) = self.admission else {
-            return Err(StatementMismatch("expected projected payment origin"));
+    /// Enroll a distinct payment policy at this journal's checkpoint, whose
+    /// root must be the commitment to `balances`. Payments continue the
+    /// SemVM history from there; the endpoint registration stays separate.
+    pub fn payment_cycle(&self, balances: Balances) -> Result<Self, DagPcdError> {
+        let Admission::Inductive(key, _) = self.admission else {
+            return Err(StatementMismatch("expected inductive payment origin"));
         };
         let program = SemVmProgram::from_lean_book_bytes(include_bytes!(
             "../tests/sem_payment/payment.sembook"
@@ -139,35 +129,22 @@ impl<'a> EndpointJournal<'a> {
         .with_hash_kind(HASH);
         if self.program.book_digest() != program.book_digest()
             || self.program.hash_kind() != HASH
-            || key.relation().ports().lanes != BLOCK as usize
+            || key.lanes() != BLOCK as usize
         {
             return Err(StatementMismatch("expected four-lane payment book"));
         }
         let (_, from) = self.frontiers()?;
-        let mid = key
-            .extend(from, &steps[..4])
-            .map_err(|_| StatementMismatch("first payment seal"))?;
-        let end = key
-            .extend(mid, &steps[4..])
-            .map_err(|_| StatementMismatch("second payment seal"))?;
-        if end.root != root(balances) {
+        if from.root != root(balances) {
             return Err(StatementMismatch("payment balance root mismatch"));
         }
-        let base_calls = self
-            .head()
-            .map_or(0, StatementHead::count)
-            .checked_add(8)
-            .ok_or(StatementMismatch("payment journal exhausted"))?;
         let origin = Origin {
             from,
-            middle: mid.commitment(),
-            end,
             balances,
-            base_calls,
+            base_calls: self.head().map_or(0, StatementHead::count),
         };
         Self::register(
             self.program,
-            Admission::Payments(key, origin),
+            Admission::Payments(origin),
             self.pin(),
             from.root,
         )
@@ -176,7 +153,7 @@ impl<'a> EndpointJournal<'a> {
     /// On continuation, supply the current balances by preimage of the
     /// trusted checkpoint root. This needs no prior operations or proofs.
     pub fn payment_request(&self, current: Balances) -> Result<PaymentRequest, DagPcdError> {
-        let Admission::Payments(_, origin) = self.admission else {
+        let Admission::Payments(origin) = self.admission else {
             return Err(StatementMismatch("payment registration required"));
         };
         let (blocks, history) = if let Some(h) = self.head() {
@@ -199,16 +176,15 @@ impl<'a> EndpointJournal<'a> {
         })
     }
 
-    /// The proof contains both verified seals, every payment block and its
-    /// predecessor verification. The Base key fixes the first state to the
-    /// origin balances. Enrollment checked natively that the anchored tip
-    /// commits to those balances, so no hash of them is proved again.
-    pub fn verify_payment_frame(
+    /// The receipt states every payment block since the origin. The leaf
+    /// fixes the first state to the origin balances, which enrollment
+    /// checked against the checkpoint root.
+    pub fn verify_payment(
         &self,
         request: &PaymentRequest,
-        frame: &[u8],
+        receipt: &[u8],
     ) -> Result<CheckedSuffix, DagPcdError> {
-        let Admission::Payments(key, origin) = self.admission else {
+        let Admission::Payments(origin) = self.admission else {
             return Err(StatementMismatch("payment registration required"));
         };
         let calls = request
@@ -219,17 +195,10 @@ impl<'a> EndpointJournal<'a> {
         if request.from != self.pin() || self.head().is_some_and(|h| calls <= h.count()) {
             return Err(StatementMismatch("stale or empty payment suffix"));
         }
-        let proof = Self::unframe_payment(frame)?;
-        let graph = key
-            .segment_join(origin.from, [4, 4])
-            .map_err(|_| StatementMismatch("payment segments"))?;
-        let tip = origin.end.commitment();
-        let accepted = graph
-            .register_cycle(payment_program(), Start::Constant(origin.balances.to_vec()))
-            .and_then(|cycle| cycle.verify([request.blocks.into(), 0, 0, 0, 0], proof))
+        let accepted = Cycle::register(payment_program(), origin.balances.to_vec())
+            .and_then(|cycle| cycle.verify([request.blocks.into(), 0, 0, 0, 0], receipt))
             .map_err(|_| StatementMismatch("invalid recursive payment receipt"))?;
-        if accepted.outputs != [origin.middle, tip]
-            || accepted.state != request.balances
+        if accepted.state != request.balances
             || accepted.digest != request.history
         {
             return Err(StatementMismatch("payment request mismatch"));
@@ -243,29 +212,5 @@ impl<'a> EndpointJournal<'a> {
         ))
     }
 
-    pub fn frame_payment(proof: &[u8]) -> Result<Vec<u8>, DagPcdError> {
-        if !(16..=PAYMENT_FRAME_BYTES - 8).contains(&proof.len()) || !proof.starts_with(TAG) {
-            return Err(StatementMismatch("unexpected payment receipt"));
-        }
-        let mut frame = vec![0; PAYMENT_FRAME_BYTES];
-        frame[..8].copy_from_slice(&(proof.len() as u64).to_le_bytes());
-        frame[8..8 + proof.len()].copy_from_slice(proof);
-        Ok(frame)
-    }
 
-    pub fn unframe_payment(frame: &[u8]) -> Result<&[u8], DagPcdError> {
-        let bad = || StatementMismatch("invalid payment frame");
-        if frame.len() != PAYMENT_FRAME_BYTES {
-            return Err(bad());
-        }
-        let n = usize::try_from(u64::from_le_bytes(frame[..8].try_into().unwrap()))
-            .map_err(|_| bad())?;
-        if !(16..=PAYMENT_FRAME_BYTES - 8).contains(&n)
-            || frame[8 + n..].iter().any(|&v| v != 0)
-            || !frame[8..].starts_with(TAG)
-        {
-            return Err(bad());
-        }
-        Ok(&frame[8..8 + n])
-    }
 }

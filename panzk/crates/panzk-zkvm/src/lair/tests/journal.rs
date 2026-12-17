@@ -290,9 +290,8 @@ mod induction {
         let p = program();
         let key = EndpointIvc::register(&p, &[0, 1], LANES).unwrap();
         let other = EndpointIvc::register(&p, &[0], LANES).unwrap();
-        assert_ne!(key.relation().key_digest(), other.relation().key_digest());
+        assert_ne!(key.key_digests().unwrap(), other.key_digests().unwrap());
         assert!(EndpointIvc::register(&p, &[0, 0], LANES).is_err());
-        assert!(EndpointIvc::register(&p, &[0, 1], 8).is_err());
         assert!(
             EndpointIvc::register(
                 &p.clone().with_hash_kind(HashSpongeKind::Keccak256),
@@ -312,7 +311,6 @@ mod induction {
         );
         witness[1].1.pop();
         assert!(key.append(g, None, &witness, [0; 32]).is_err());
-        assert!(key.unframe(&vec![0; key.frame_bytes()]).is_err());
         assert!(j.verify_extension(&request, &[]).is_err());
     }
 
@@ -326,69 +324,70 @@ mod induction {
     }
 
     // Fresh processes have no verifier or prover cache. The only previous
-    // material supplied to an issuer is the frame and its public inputs.
+    // material supplied to an issuer is the receipt and its public inputs.
+    // Receipts are cumulative from genesis, one tree node per block.
     #[test]
     #[ignore = "worker for independent_processes"]
     fn worker() {
         let args = std::env::var("DWW_IVC_JOB").unwrap();
         let args: Vec<u64> = args.split(',').map(|s| s.parse().unwrap()).collect();
         let n = args[1] as usize;
+        let blocks = (n / LANES) as u64;
         let p = program();
         let key = EndpointIvc::register(&p, &[0, 1], LANES).unwrap();
         let (genesis, _) = fresh(&key).frontiers().unwrap();
         let frontier = read_frontier(&std::fs::read("frontier").unwrap());
         if args[0] == 1 {
             assert!(!Path::new("prior").exists());
-            let frame = std::fs::read("tip").unwrap();
+            let receipt = std::fs::read("tip").unwrap();
             let t = std::time::Instant::now();
-            key.verify(genesis, n as u64, frontier, &frame).unwrap();
+            key.verify(blocks, genesis, frontier, &receipt).unwrap();
             eprintln!(
-                "cold steps={n} verify={:?} SSP1={} frame={}",
+                "cold steps={n} verify={:?} receipt={}",
                 t.elapsed(),
-                key.unframe(&frame).unwrap().len(),
-                frame.len()
+                receipt.len()
             );
             let mut wrong = frontier;
             wrong.history[1] ^= 1;
-            assert!(key.verify(genesis, n as u64, wrong, &frame).is_err());
-            assert!(
-                key.verify(genesis, (n + LANES) as u64, frontier, &frame)
-                    .is_err()
-            );
-            let mut changed = frame;
-            *changed.last_mut().unwrap() = 1;
-            assert!(key.verify(genesis, n as u64, frontier, &changed).is_err());
+            assert!(key.verify(blocks, genesis, wrong, &receipt).is_err());
+            assert!(key.verify(blocks + 1, genesis, frontier, &receipt).is_err());
+            let mut changed = receipt;
+            *changed.last_mut().unwrap() ^= 1;
+            assert!(key.verify(blocks, genesis, frontier, &changed).is_err());
             return;
         }
         let (witness, _, next_state) = block(n, [args[2], args[3], args[4]]);
         let prior = (n > 0).then(|| std::fs::read("tip").unwrap());
         if n == LANES {
             // Require complete candidate bytes, then a verifier-side algebra
-            // failure at the exact claimed endpoint. No credit for a parse
-            // error, a host precheck, or a mismatching public statement.
+            // failure at the exact claimed endpoint. The candidate is proved
+            // without the issuer's evaluation of the program, so no credit
+            // goes to a parse error, a host precheck, or a mismatching
+            // public statement.
             let (continuation, _, _) = block(n + LANES, next_state);
+            let cycle = key.cycle().unwrap();
             let reject =
                 |label: &str, start: Frontier, prev: &[u8], rows: &[(Invocation, Vec<u64>)]| {
-                    let (end, bytes) = key
-                        .append(genesis, Some((n as u64, start, prev)), rows, [0; 32])
-                        .unwrap();
-                    // Give the next prover the bad proof BEFORE asking any
-                    // verifier about it. The new block itself is continuous.
-                    let (last, descendant) = key
-                        .append(
-                            genesis,
-                            Some(((n + LANES) as u64, end, &bytes)),
-                            &continuation,
-                            [1; 32],
+                    let (end, witness) = key.block_witness(genesis, Some(start), rows).unwrap();
+                    let bytes = cycle
+                        .advance_with_quotient(
+                            [blocks, 0, 0, 0, 0],
+                            prev,
+                            &witness,
+                            [0; 32],
+                            |o, f, q| cycle.quotient(o, f, q),
                         )
                         .unwrap();
-                    let err = key
-                        .verify(genesis, (n + LANES) as u64, end, &bytes)
-                        .unwrap_err();
+                    // Give the next prover the candidate BEFORE asking any
+                    // verifier about it. The new block itself is continuous.
+                    let (last, descendant) = key
+                        .append(genesis, Some((blocks + 1, end, &bytes)), &continuation, [1; 32])
+                        .unwrap();
+                    let err = key.verify(blocks + 1, genesis, end, &bytes).unwrap_err();
                     assert!(matches!(err, StepError::Verifier(_)), "{err:?}");
                     eprintln!("rejected {label}: bytes={} {err:?}", bytes.len());
                     let err = key
-                        .verify(genesis, (n + 2 * LANES) as u64, last, &descendant)
+                        .verify(blocks + 2, genesis, last, &descendant)
                         .unwrap_err();
                     assert!(matches!(err, StepError::Verifier(_)), "{err:?}");
                     eprintln!(
@@ -400,13 +399,6 @@ mod induction {
             let mut wrong = frontier;
             wrong.history[0] ^= 1;
             reject("broken predecessor link", wrong, valid, &witness);
-            let mut changed = valid.clone();
-            let mut parent =
-                dsig_sheetpan::SheetpanStepProof::from_bytes(key.unframe(valid).unwrap()).unwrap();
-            parent.canopies[0][0][0] ^= 1;
-            let raw = parent.to_bytes();
-            changed[8..8 + raw.len()].copy_from_slice(&raw);
-            reject("changed predecessor canopy", frontier, &changed, &witness);
             let mut fork = witness.clone();
             fork[1].1[0] += 1;
             reject("discontinuous account", frontier, valid, &fork);
@@ -415,17 +407,15 @@ mod induction {
         let (_, bytes) = key
             .append(
                 genesis,
-                prior.as_deref().map(|proof| (n as u64, frontier, proof)),
+                prior.as_deref().map(|proof| (blocks, frontier, proof)),
                 &witness,
                 [n as u8; 32],
             )
             .unwrap();
-        assert_eq!(bytes.len(), key.frame_bytes());
         eprintln!(
-            "issued steps={} time={:?} SSP1={} frame={}",
+            "issued steps={} time={:?} receipt={}",
             n + LANES,
             t.elapsed(),
-            key.unframe(&bytes).unwrap().len(),
             bytes.len()
         );
         std::fs::write("next", &bytes).unwrap();

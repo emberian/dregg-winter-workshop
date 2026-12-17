@@ -18,17 +18,12 @@ fixture. No old frame, issuer arena or bridge entered the receiver's
 directory. This is an incremental decision relative to the pinned position.
 A stranger starting at genesis would need evidence for that position too.
 
-* [EndpointJournal::segmented](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
-  binds the SFR2 profile into the registration, genesis history, checkpoint
-  pins and Lair kernel. It admits full histories and folded suffixes.
-  Existing inductive registrations require full histories. Everyday80
-  remains the default for native leaves. This experiment explicitly selects
-  transparent Classical128 and the ThreeStage schedule.
-* [EndpointIvc::segment_join](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
-  chains two same-book seals. The second initial frontier is the first
-  output. No extra application step or pair node intervenes. Each segment
-  has its own nonzero, block-aligned count. Each issuer starts from a
-  frontier without receiving an earlier proof.
+* The segment join described here is replaced by the cycle Join:
+  [EndpointIvc::join](../../panzk/crates/panzk-zkvm/src/word_ivc/sem.rs)
+  composes two segment receipts that meet, and
+  [EndpointJournal::verify_joined_extension](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
+  admits the result from the current pin (`PanZk.Zkvm.CycleSegment`).
+  The SFR2 registration and `segment_join` no longer exist.
 * The receiver chooses the split, reconstructs the middle and final
   commitments from the requested calls and proposed roots, and pins both
   via [verify_outputs](../../dsig-v2/crates/dsig-sheetpan/src/transition/prefix.rs).
