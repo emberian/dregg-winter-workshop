@@ -389,7 +389,9 @@ theorem word_mem {p : Piece} {r : WRegion} (h : Item.word r ∈ p.items) : r ∈
 theorem link_mem {p : Piece} {l : Link} (h : Item.link l ∈ p.items) : l ∈ p.links :=
   List.mem_filterMap.2 ⟨_, h, rfl⟩
 theorem perm_mem {p : Piece} {q : Perm} (h : Item.perm q ∈ p.items) : q ∈ p.perms :=
-  List.mem_filterMap.2 ⟨_, h, rfl⟩
+  List.mem_filterMap.2 ⟨_, h, q.asPerm_call⟩
+theorem tperm_mem {p : Piece} {ps env : List Nat} {q : TPerm}
+    (h : TItem.inst ps env (.perm q) ∈ p.items) : q.inst ps env ∈ p.perms := perm_mem h
 theorem publish_mem {p : Piece} {q : Publish} (h : Item.publish q ∈ p.items) : q ∈ p.publishes :=
   List.mem_filterMap.2 ⟨_, h, rfl⟩
 
@@ -847,7 +849,7 @@ theorem chain_perm (hI : ∀ x ∈ K.items.eval TItem.inst ps env, x ∈ p.items
       state25 (seg V.seg) ((V.instances + (V.first + j * V.copies + c)) * 32) =
         perm (state25 (seg V.seg) ((V.first + j * V.copies + c) * 32)) := by
   intro c hc j hj
-  have hq := hP _ (perm_mem (hI _ (List.mem_append_right _ (mem_range _ _ _ _ _ c
+  have hq := hP _ (tperm_mem (hI _ (List.mem_append_right _ (mem_range _ _ _ _ _ c
     (by rw [V.copies_eval]; exact hc)
     (mem_range _ _ _ _ _ j (by rw [V.blocks_eval]; exact hj)
       (by simp only [Many.eval]; exact List.mem_append_right _ (mem_one _ _ _ _)))))))
@@ -1489,13 +1491,13 @@ theorem port_next (hid : ∀ x, ops 0 x = x) (hW : (template.piece r.params).Wor
     rw [h, hK]
 
 theorem perm_at (p : TPerm) (env : List Nat) (q t c : Nat)
-    (hm : Item.perm (p.inst r.params env) ∈ (template.piece r.params).items)
+    (hm : TItem.inst r.params env (.perm p) ∈ (template.piece r.params).items)
     (hP : (template.piece r.params).Permuted perm seg) (hseg : p.seg.eval r.params env = 1)
     (hs : p.src.eval r.params env = (r.hash0 + (r.portOffset q + t) * r.copies) * 32)
     (hd : p.dst.eval r.params env = (r.instances + (r.hash0 + (r.portOffset q + t) * r.copies)) * 32)
     (hst : p.stride.eval r.params env = 5) (hcnt : c < p.count.eval r.params env) :
     state25 (seg 1) ((r.instances + portAt r q t c) * 32) = perm (state25 (seg 1) (portAt r q t c * 32)) := by
-  have := hP _ (perm_mem hm) c (by simpa [TPerm.inst] using hcnt)
+  have := hP _ (tperm_mem hm) c (by simpa [TPerm.inst] using hcnt)
   simp only [TPerm.inst, hs, hd, hst, hseg] at this
   rw [show (r.instances + portAt r q t c) * 32 =
       (r.instances + (r.hash0 + (r.portOffset q + t) * r.copies)) * 32 + c * 2 ^ 5 by

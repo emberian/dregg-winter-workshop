@@ -73,10 +73,11 @@ def Link.Holds (seg : Nat → Seg) (l : Link) : Prop :=
 def Piece.Holds (d : Decode F) (seg : Nat → Seg) (p : Piece) : Prop :=
   (∀ r ∈ p.regions, r.Holds d (seg r.seg)) ∧ ∀ l ∈ p.links, l.Holds seg
 
-/-! ## Word rows, Keccak instances and statement words
+/-! ## Word rows, calls and statement words
 
-`StructWordRegion::check_witness`, the Keccak coprocessor of a segment and
-the binding of `dynamic_positions` decide these on a concrete table. Word
+`StructWordRegion::check_witness`, the coprocessors of a key (its Keccak
+coprocessor for the calls named `keccakP12`) and the binding of
+`dynamic_positions` decide these on a concrete table. Word
 `i` of lane `l` is `w (l * 2 ^ wordVars + i)`, which is the loader's
 `(l << word_vars) | i` because it rejects a term with `i ≥ 2 ^ wordVars`. -/
 
@@ -110,6 +111,30 @@ def state25 (w : Seg) (pos : Nat) : List UInt64 := (List.range 25).map fun t => 
 def Perm.Holds (perm : List UInt64 → List UInt64) (w : Seg) (p : Perm) : Prop :=
   ∀ i, i < p.count → state25 w (p.dst + i * 2 ^ p.stride) = perm (state25 w (p.src + i * 2 ^ p.stride))
 
+/-- What the coprocessor of each name enforces on the input words and the
+    output words of one instance. -/
+abbrev Registry := String → List UInt8 → List UInt64 → List UInt64 → Prop
+
+/-- The words of the ranges `ps` in instance `i`. -/
+def Call.words (w : Seg) (stride i : Nat) (ps : List (Nat × Nat)) : List UInt64 :=
+  ps.flatMap fun p => (List.range p.2).map fun t => w (p.1 + i * 2 ^ stride + t)
+
+/-- Every instance's input and output words are in the relation of the
+    call's coprocessor. -/
+def Call.Holds (R : Registry) (w : Seg) (c : Call) : Prop :=
+  ∀ i, i < c.count → R c.tag c.params (Call.words w c.stride i c.ins) (Call.words w c.stride i c.outs)
+
+theorem Call.words_one (w : Seg) (stride i base : Nat) :
+    Call.words w stride i [(base, 25)] = state25 w (base + i * 2 ^ stride) := by
+  simp [Call.words, state25]
+
+/-- A Keccak-p instance holds exactly when its call does, under a registry
+    in which `keccakP12` is the permutation. -/
+theorem Perm.call_holds (R : Registry) (perm : List UInt64 → List UInt64)
+    (hR : ∀ i o, R keccakP12 [] i o ↔ o = perm i) (w : Seg) (p : Perm) :
+    p.call.Holds R w ↔ p.Holds perm w := by
+  simp only [Call.Holds, Perm.Holds, Perm.call, Call.words_one, hR]
+
 /-- Statement `x` carries the listed table words. -/
 def Publish.Holds (w : Seg) (x : Nat → UInt64) (p : Publish) : Prop :=
   ∀ q ∈ p.pairs, x q.1 = w q.2
@@ -125,6 +150,41 @@ def Piece.Linked (seg : Nat → Seg) (p : Piece) : Prop :=
 /-- The Keccak instances of a piece. -/
 def Piece.Permuted (perm : List UInt64 → List UInt64) (seg : Nat → Seg) (p : Piece) : Prop :=
   ∀ q ∈ p.perms, q.Holds perm (seg q.seg)
+
+/-- The calls of a piece. -/
+def Piece.Called (R : Registry) (seg : Nat → Seg) (p : Piece) : Prop :=
+  ∀ c ∈ p.calls, c.Holds R (seg c.seg)
+
+theorem Call.asPerm_eq {c : Call} {q : Perm} (h : c.asPerm = some q) : c = q.call := by
+  unfold Call.asPerm at h
+  split at h
+  · rename_i src dst hi ho
+    split at h
+    · rename_i ht
+      cases h
+      cases c
+      simp_all [Perm.call]
+    · cases h
+  · cases h
+
+/-- The Keccak-p instances of a piece hold when its calls do, under a
+    registry in which `keccakP12` enforces the permutation. Who discharges
+    `hR`: the key, whose Keccak coprocessor checks the instances of its tree
+    segment. -/
+theorem Piece.permuted_of_called (R : Registry) (perm : List UInt64 → List UInt64)
+    (hR : ∀ i o, R keccakP12 [] i o → o = perm i) (seg : Nat → Seg) (p : Piece)
+    (h : p.Called R seg) : p.Permuted perm seg := by
+  intro q hq
+  obtain ⟨item, hitem, hsome⟩ := List.mem_filterMap.1 hq
+  cases item with
+  | call c =>
+    have hc : c = q.call := Call.asPerm_eq hsome
+    subst hc
+    have := h q.call (List.mem_filterMap.2 ⟨_, hitem, rfl⟩)
+    intro i hi
+    have hh := hR _ _ (this i hi)
+    simpa only [Perm.call, Call.words_one] using hh
+  | _ => cases hsome
 
 /-- The statement words a piece publishes. -/
 def Piece.Published (seg : Nat → Seg) (x : Nat → UInt64) (p : Piece) : Prop :=
