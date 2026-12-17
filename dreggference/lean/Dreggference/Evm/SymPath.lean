@@ -25,8 +25,8 @@ def Tree.walk : Tree → List Bool → Option (List (Expr × Bool) × Tree)
   | .sload key k, ds => (k.walk ds).map fun (cs, t) => (cs, .sload key t)
   | .sstore key v k, ds => (k.walk ds).map fun (cs, t) => (cs, .sstore key v t)
   | .log ts d k, ds => (k.walk ds).map fun (cs, t) => (cs, .log ts d t)
-  | .branch c nz z, d :: ds =>
-    ((if d then nz else z).walk ds).map fun (cs, t) => ((c, d) :: cs, t)
+  | .branch c nz _, true :: ds => (nz.walk ds).map fun (cs, t) => ((c, true) :: cs, t)
+  | .branch c _ z, false :: ds => (z.walk ds).map fun (cs, t) => ((c, false) :: cs, t)
   | .branch _ _ _, [] => none
   | t, [] => some ([], t)
   | _, _ :: _ => none
@@ -81,26 +81,30 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
     · rw [ih ds cs' t'' hw hc]
   | branch c nz z ihnz ihz =>
     intro ds cs t' h hc e
-    cases ds with
-    | nil => simp [Tree.walk] at h
-    | cons d ds =>
+    match ds, h with
+    | true :: ds, h =>
       simp only [Tree.walk] at h
       obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
       simp only [Prod.mk.injEq] at he
       obtain ⟨rfl, rfl⟩ := he
       have hcd := hc _ List.mem_cons_self
       have hrest : CondsHold env cs' := fun x hx => hc x (List.mem_cons_of_mem _ hx)
-      simp only [decide_not, Bool.not_eq_eq_eq_not] at hcd
+      have h0 : ¬ c.eval env = 0 := by simpa using hcd
       simp only [Tree.run]
-      cases d with
-      | true =>
-        have h0 : ¬ c.eval env = 0 := by simpa using hcd
-        rw [if_neg h0]
-        exact ihnz ds cs' t'' hw hrest e
-      | false =>
-        have h0 : c.eval env = 0 := by simpa using hcd
-        rw [if_pos h0]
-        exact ihz ds cs' t'' hw hrest e
+      rw [if_neg h0]
+      exact ihnz ds cs' t'' hw hrest e
+    | false :: ds, h =>
+      simp only [Tree.walk] at h
+      obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+      simp only [Prod.mk.injEq] at he
+      obtain ⟨rfl, rfl⟩ := he
+      have hcd := hc _ List.mem_cons_self
+      have hrest : CondsHold env cs' := fun x hx => hc x (List.mem_cons_of_mem _ hx)
+      have h0 : c.eval env = 0 := by simpa using hcd
+      simp only [Tree.run]
+      rw [if_pos h0]
+      exact ihz ds cs' t'' hw hrest e
+    | [], h => simp [Tree.walk] at h
   | ret d =>
     intro ds cs t' h _ e
     cases ds with
@@ -228,11 +232,9 @@ theorem walk_noBranch : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr × Bool
     cases ds with
     | nil => simp [Tree.walk] at h
     | cons d ds =>
-      simp only [Tree.walk] at h
-      obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
-      simp only [Prod.mk.injEq] at he
-      obtain ⟨rfl, rfl⟩ := he
-      cases d
+      cases d <;> simp only [Tree.walk] at h <;>
+      obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h <;>
+      simp only [Prod.mk.injEq] at he <;> obtain ⟨rfl, rfl⟩ := he
       · exact ihz ds cs' t'' hw
       · exact ihnz ds cs' t'' hw
   | ret _ | revert _ | stop | invalid =>
