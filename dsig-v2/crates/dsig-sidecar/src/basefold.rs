@@ -970,12 +970,16 @@ pub fn commit<S: Scalar>(
     if coeffs.len() != deg {
         return Err(BaseFoldError::Shape);
     }
+    let mut phase = crate::sidecar::Phases::new();
     let domain = <S::Base as PrimeField>::domain(params.log_domain());
+    phase.mark("domain");
     let code0 = domain.fft_base(&coeffs);
+    phase.mark("encode");
 
     let r_deg = params.folded_deg();
     let mask_r: Vec<S> = (0..r_deg).map(|_| S::sample_rng(rng)).collect();
     let code_r = domain.fft_folded_scalar(&mask_r, params.fold0);
+    phase.mark("mask");
 
     let num_leaves = params.num_leaves();
     debug_assert_eq!(code_r.len(), num_leaves);
@@ -994,6 +998,7 @@ pub fn commit<S: Scalar>(
     let d = params.digest_bytes;
     let s_bytes = params.salt_bytes;
 
+    phase.mark("salts");
     let tree = VarMerkleTree::build(d, num_leaves, leaf_message_len::<S>(fiber_len, s_bytes), |i, buf| {
         write_leaf_message(
             &code0[i * fiber_len..(i + 1) * fiber_len],
@@ -1002,6 +1007,8 @@ pub fn commit<S: Scalar>(
             buf,
         );
     });
+    phase.mark("merkle");
+    phase.print_as(|| format!("sidecar commit log_deg={} log_domain={} leaves={num_leaves}", params.log_deg, params.log_domain()));
     let commitment = CircleCommitment { root: tree.root() };
     let state = CircleProverState {
         params: *params,

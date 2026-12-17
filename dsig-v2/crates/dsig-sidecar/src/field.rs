@@ -394,39 +394,73 @@ impl<const N: usize, P: MontParams<N>> MontFp<N, P> {
         Self(limbs, PhantomData)
     }
 
-    /// CIOS Montgomery product `a b R^-1 mod p`.
+    /// Whether the modulus leaves the top limb's high bit spare with room to carry
+    /// (`p[N - 1] < 2^63 - 1`): then no intermediate sum of [`Self::mont_mul`] exceeds `N` limbs
+    /// (the "no-carry" CIOS of Gautam Botrel et al., gnark), as for BLS12-381's base field.
+    const NO_CARRY: bool = P::MODULUS[N - 1] < (u64::MAX >> 1) - 1;
+
+    /// CIOS Montgomery product `a b R^-1 mod p`, reduced below `p` by a branch-free subtraction.
     #[inline(always)]
     const fn mont_mul(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let p = &P::MODULUS;
         let mut t = [0u64; N];
         let mut t_n = 0u64;
         let mut i = 0;
-        while i < N {
-            let mut c = 0u64;
-            let mut j = 0;
-            while j < N {
-                let (lo, hi) = mac(t[j], a[j], b[i], c);
-                t[j] = lo;
-                c = hi;
-                j += 1;
+        if Self::NO_CARRY {
+            while i < N {
+                let (lo, mut ca) = mac(t[0], a[0], b[i], 0);
+                let m = lo.wrapping_mul(P::INV);
+                let (_, mut cm) = mac(lo, m, p[0], 0);
+                let mut j = 1;
+                while j < N {
+                    let (lo, hi) = mac(t[j], a[j], b[i], ca);
+                    ca = hi;
+                    let (lo, hi) = mac(lo, m, p[j], cm);
+                    cm = hi;
+                    t[j - 1] = lo;
+                    j += 1;
+                }
+                t[N - 1] = cm + ca;
+                i += 1;
             }
-            let (s, t_n1) = adc(t_n, c, 0);
-            t_n = s;
-            let m = t[0].wrapping_mul(P::INV);
-            let (_, mut c2) = mac(t[0], m, p[0], 0);
-            let mut j = 1;
-            while j < N {
-                let (lo, hi) = mac(t[j], m, p[j], c2);
-                t[j - 1] = lo;
-                c2 = hi;
-                j += 1;
+        } else {
+            while i < N {
+                let mut c = 0u64;
+                let mut j = 0;
+                while j < N {
+                    let (lo, hi) = mac(t[j], a[j], b[i], c);
+                    t[j] = lo;
+                    c = hi;
+                    j += 1;
+                }
+                let (s, t_n1) = adc(t_n, c, 0);
+                t_n = s;
+                let m = t[0].wrapping_mul(P::INV);
+                let (_, mut c2) = mac(t[0], m, p[0], 0);
+                let mut j = 1;
+                while j < N {
+                    let (lo, hi) = mac(t[j], m, p[j], c2);
+                    t[j - 1] = lo;
+                    c2 = hi;
+                    j += 1;
+                }
+                let (s, c3) = adc(t_n, c2, 0);
+                t[N - 1] = s;
+                t_n = t_n1 + c3;
+                i += 1;
             }
-            let (s, c3) = adc(t_n, c2, 0);
-            t[N - 1] = s;
-            t_n = t_n1 + c3;
-            i += 1;
         }
-        if t_n != 0 || limbs_ge_n(&t, p) { sub_limbs(&t, p).0 } else { t }
+        // `(t_n, t) < 2p`: keep `t - p` unless the subtraction borrows past `t_n`.
+        let (d, borrow) = sub_limbs(&t, p);
+        let keep = (borrow & !t_n) & 1;
+        let mask = 0u64.wrapping_sub(keep);
+        let mut out = [0u64; N];
+        let mut k = 0;
+        while k < N {
+            out[k] = (t[k] & mask) | (d[k] & !mask);
+            k += 1;
+        }
+        out
     }
 
     /// The element with canonical integer value `limbs` (`None` if `>= p`).
@@ -1100,3 +1134,55 @@ impl<B: HasExt2> Scalar for Ext2<B> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fields::{PBls381, P25519, PSecp256k1};
+
+    /// `x y mod p` on canonical limbs by double-and-add, from modular addition alone.
+    fn mul_by_addition<const N: usize, P: MontParams<N>>(x: [u64; N], y: [u64; N]) -> [u64; N] {
+        let (x, mut r) = (MontFp::<N, P>::raw(x), MontFp::<N, P>::ZERO);
+        for k in (0..64 * N).rev() {
+            r = r + r;
+            if (y[k / 64] >> (k % 64)) & 1 == 1 {
+                r = r + x;
+            }
+        }
+        r.0
+    }
+
+    /// The Montgomery product agrees with the integer product modulo `p` (computed by modular
+    /// addition only) at `0`, `1`, `p - 1`, `p - 2`, powers of two, the top limb's extremes and
+    /// random elements, for a field on each path of [`MontFp::mont_mul`].
+    fn mont_mul_is_the_product_mod_p<const N: usize, P: MontParams<N>>(no_carry: bool) {
+        assert_eq!(MontFp::<N, P>::NO_CARRY, no_carry);
+        let p = P::MODULUS;
+        let mut one = [0u64; N];
+        one[0] = 1;
+        let less = |k: u64| sub_limbs(&p, &one.map(|l| l * k)).0;
+        let mut vals: Vec<[u64; N]> = vec![[0; N], one, less(1), less(2)];
+        for k in [1, 63, 64, 64 * N as u32 - 65, P::MODULUS_BITS - 1] {
+            let mut v = [0u64; N];
+            v[(k / 64) as usize] = 1 << (k % 64);
+            if !limbs_ge_n(&v, &p) {
+                vals.push(v);
+            }
+        }
+        let mut rng = dsig_field::rng::XofRng::from_seed([0x6d; 32]);
+        vals.extend((0..48).map(|_| <MontFp<N, P> as PrimeField>::sample_rng(&mut rng).to_canonical()));
+        for &x in &vals {
+            for &y in &vals {
+                let got = (MontFp::<N, P>::from_canonical(x).unwrap() * MontFp::<N, P>::from_canonical(y).unwrap()).to_canonical();
+                assert_eq!(got, mul_by_addition::<N, P>(x, y), "{} {x:x?} {y:x?}", P::NAME);
+            }
+        }
+    }
+
+    #[test]
+    fn montgomery_product_is_the_integer_product_mod_p() {
+        mont_mul_is_the_product_mod_p::<6, PBls381>(true);
+        mont_mul_is_the_product_mod_p::<4, P25519>(false);
+        mont_mul_is_the_product_mod_p::<4, PSecp256k1>(false);
+    }
+}
