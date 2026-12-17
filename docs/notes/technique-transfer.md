@@ -11,7 +11,6 @@ first place. Decide which case applies before comparing numbers.
 
 * [Binary memory](inner-stream.md) now uses the six-round implementation.
   The same valid join and both invalid joins reproduced byte for byte.
-  [Compact joins](compact-join.md) additionally prove the opening.
 * [Merged frames](merged-frame.md) are opt-in through
   `EndpointIvc::with_tight_frame`. One current 526,584-byte payment
   proof passed both envelope sizes under the same key. A legacy browser

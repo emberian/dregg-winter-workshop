@@ -41,18 +41,7 @@ a larger arena and a suffix of other queries in a shared verifier.
 ## Replay and scope
 
 Run the ordinary `wrap_fiber_matches_native_openings` test for merged
-draws and a small composed proof. For a two-key receiver export, run
-
-```sh
-DSIG_THREADS=2 DWW_WRAP_FIBERS="$receiver/fold.fibers" \
-  "$sheettests" gadgets::wrap_fiber --include-ignored --nocapture --test-threads=1
-```
-
-The recorded test checks the selected values against Slab's rebuilt
-fibers and the final fold against the full native codeword. It pins the
-raw draws, eleven challenge pairs, first leaf digests, high coefficient
-and queried low codeword values. These are external ports of this
-component proof. The intermediate selected values remain private.
+draws and a small composed proof.
 
 The receiver replay used a 25-variable table with 1,507 public words.
 The joint proof verified with a 10,360-byte unified proof and a

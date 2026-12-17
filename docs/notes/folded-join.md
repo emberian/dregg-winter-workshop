@@ -14,7 +14,7 @@ openings, prefix reductions, verifier programs or previously checked
 verdicts. The two intermediate four-word states remain public.
 
 **One application of the join verifier is inside the proof.** The
-earlier [SDC1](compact-join.md) reader ran all 132,136 prefix bytes
+earlier SDC1 reader ran all 132,136 prefix bytes
 natively. The SFR2 reader checks a fresh Slab proof of the underlying
 relation. SFR2 is still terminal. There is no rule here for consuming
 two SFR2s and producing another SFR2. This transparent Classical128
@@ -94,8 +94,7 @@ constraints covers 2,749 calls. The final prefix output also links all
 25 aligned words into the opening circuit. Authentication starts at row
 2,749, consumes 4,106 rows and leaves 1,337 of 8,192 rows free. Previously
 we proved the 8,192-row table and two more 2,048-row tables. The compiler
-checks aggregate capacity before materializing the tape. The separate
-SDO1 verifier keeps its external aligned state.
+checks aggregate capacity before materializing the tape.
 
 ## How the certificate is assembled
 
@@ -243,9 +242,6 @@ tests. For the differential, set FOLD to the second runner's directory.
 ```sh
 export DWW_SDW1="$RUN/receiver/fold"
 export DWW_SDW1_STATEMENT="$FOLD/issuer-fold/statement"
-export DWW_WRAP_FIBERS="$DWW_SDW1.fibers"
-export DWW_WRAP_STATE="$DWW_SDW1.state"
-export DWW_WRAP_CLAIM="$DWW_SDW1.claim"
 cargo test --locked --offline -j2 -p dsig-sheetpan --lib -- \
   transition::join::prefix:: transition::join::wrap:: unified:: weight_sink:: transcript_tape:: \
   gadgets::wrap_fiber:: fft_gkr:: bshout:: step_vk_build_and_genesis \

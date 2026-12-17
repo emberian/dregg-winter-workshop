@@ -67,8 +67,7 @@ SDW1 reductions and opening inside one proof. A cold reader accepted
 428,696 bytes by default, 374,560 for the shorter receipt and
 380,368 for fewer authentication paths. All three profiles share one
 Keccak table across the entire transcript and both authentication trees.
-The earlier [compact join](compact-join.md) still provides a native
-prefix control. The new recursion target is a bounded public query frontier and a reusable tree parent.
+The new recursion target is a bounded public query frontier and a reusable tree parent.
 
 Use the [proof queue](proof-queue.md) for the current work split and
 acceptance tests. The [public observation runner](observation-replay.md)

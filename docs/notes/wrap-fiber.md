@@ -75,8 +75,8 @@ a Slab opening, pinning the raw draw, challenges, digest and output as
 public words. Fresh candidates with a changed last-round product or
 a forged Keccak output fail verification.
 
-A separate local probe replayed the same full-size witness checks using
-`inspect_bridge` data from a 616,920-byte SDW1 payment pair. Its
+A separate local probe replayed the same full-size witness checks on
+the opening of a 616,920-byte SDW1 payment pair. Its
 460,200-byte opening contained 14,848 base symbols and 1,740 extension
 symbols. All 116 digests and selected fold outputs matched. This run
 checked the first-stage constraints on an issued opening. A recursive
@@ -93,14 +93,6 @@ Twelve Frobenius recurrences take point 11 to point 23. Four intermediate
 slots fit beside the low codeword opening, and another seven fit in one
 extra lane per query. The combined second stage occupies 814 lanes and
 41 row templates for 116 queries.
-
-On the [617,688-byte replay](proof-swarm.md) the recorded-opening test
-expands both fibers in transcript order. It independently evaluates the
-low and complete final codewords from the transmitted coefficients and
-compares all 116 folded values to the latter. Changes to the fiber,
-beta, low value, high coefficient and intermediate coordinates fail.
-A compensating change to both the high coordinate and low value that
-preserves the final product also fails.
 
 The [subsequent selector proof](wrap-selector.md) connects both
 regions, including the query alignment and symbol lookup, on all 116

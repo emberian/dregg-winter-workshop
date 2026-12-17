@@ -46,10 +46,7 @@ Fiat–Shamir, PCS and implementation correspondence open.
 uses 29 variables, one unbatched opening, two 256-node canopies and
 the `[7,4]` schedule at Classical128 with 20 work bits. This explicit
 control is separate from the Everyday80 demo default. The normal verifier
-checks canopy roots and the opening. `inspect_bridge` additionally records
-the [32,768-state Keccak reduction](wrap-gkr.md) and replays the PCS
-transcript through the next squeeze. Its exported `fold.fibers` is test
-input only. A receiver never accepts the file as evidence.
+checks canopy roots and the opening.
 
 The [fold gadgets](wrap-fiber.md) now agree with all 116 draws on the
 two-key run, from leaf absorption through evaluation against the final
@@ -64,8 +61,6 @@ receiver with just their descendant, including a false ancestry control.
 ```sh
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 scripts/check-recursive-dag target/debug/examples/recursive_dag --bridge --seals 2 --negative
-# Set RUN to the printed artifact directory.
-DWW_WRAP_FIBERS="$RUN/receiver/fold.fibers" cargo test --offline --locked -j2 -p dsig-sheetpan --lib wrap_fiber_recorded_opening -- --ignored
 ```
 
 ## How much real computation fits
