@@ -1823,9 +1823,11 @@ impl ClosedFixedPointRecursiveProver {
             eprintln!("inline PCS arena={} activations={:?} elapsed={:?}",
                 exec.arena_words.len(), exec.activation_counts, guest_start.elapsed());
             if exec.statement.outcome == SemOutcome::Ok {
-                let slots = self_prog.zk_mask_slots(&exec)?.iter().map(|c| c.slots).sum::<usize>();
+                let runs = self_prog.zk_mask_slots(&exec)?;
+                let slots = runs.iter().map(|c| c.slots).sum::<usize>();
                 let layout = self_prog.zk_layout(&exec)?;
-                eprintln!("inline PCS data_words={} cop_slots={slots}", layout.committed_data_bits() / 64);
+                let per_run: Vec<String> = runs.iter().map(|c| format!("{} {}", c.family, c.slots)).collect();
+                eprintln!("inline PCS data_words={} cop_slots={slots}: {}", layout.committed_data_bits() / 64, per_run.join(", "));
             }
         }
         if exec.statement.outcome != SemOutcome::Ok {
