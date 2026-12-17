@@ -55,6 +55,7 @@ cp "$root/host/observer/provider" "$root/operator/observer"
     unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
     cd "$root/operator"
     export DREGG_FUNDING_PEER="$PWD/observer" DREGG_LISTEN=127.0.0.1:0 DREGG_DROP_FIRST_PAYMENT=1
+    if [[ ${DREGG_INFERENCE_PROFILE:-stapled} == signed-replay ]]; then export DREGG_DROP_FIRST_RESPONSE=1; fi
     exec "$node" operator "$model" state - 3 4 1
 ) >"$root/operator/log" 2>&1 &
 operator=$!
@@ -255,6 +256,19 @@ wait "$operator"
 operator=
 cmp before-restart order/funded.bin
 test -s order/result.json
+if [[ ${DREGG_INFERENCE_PROFILE:-stapled} == signed-replay ]]; then
+    # A restarted buyer must require the originally negotiated profile.
+    if DREGG_INFERENCE_PROFILE=stapled "$node" check-reserve order >downgrade.out 2>downgrade.log; then exit 1; fi
+    test ! -s downgrade.out
+    grep -Fq 'changed order or wallet' downgrade.log
+    "$node" check-reserve order >reservation.json
+    jq -e '.profile == "signed-replay" and .reconnects >= 2' result.json >/dev/null
+    receipts=(order/buyer-*.step-0.receipt)
+    test "${#receipts[@]}" -eq 1
+    test "$(wc -c <"${receipts[0]}")" -eq 2732
+    test "$(head -c 8 "${receipts[0]}")" = DRGRPL01
+    if [[ $# == 3 ]]; then test ! -e "$root/operator/state/rows"; fi
+fi
 test ! -e order/worker
 if [[ $mode == payout || $mode == compact || $mode == retain ]]; then
     payout=payout

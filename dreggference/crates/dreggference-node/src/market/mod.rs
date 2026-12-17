@@ -117,7 +117,20 @@ use panzk_zkvm::{anchor_powercall::AnchorPortalHost, captp_vat::MembraneRegistry
 use std::os::unix::fs::DirBuilderExt;
 use std::{error::Error, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn signed_replay() -> bool {
+    std::env::var("DREGG_INFERENCE_PROFILE").as_deref() == Ok("signed-replay")
+}
+fn serving_profile(worker: PaidWorker<'_>) -> PaidWorker<'_> {
+    if signed_replay() {
+        worker.with_signed_replay()
+    } else {
+        worker
+    }
+}
 fn policy_digest() -> [u8; 32] {
+    if signed_replay() {
+        return workshop::signed_replay_policy(tier().tag());
+    }
     workshop::policy_digest(tier().tag())
 }
 fn parse_order(args: &[String], network: bool) -> Result<PurchaseRequest> {
@@ -177,6 +190,10 @@ authority or pin bytes. Feed the terminal pin to --balance on stdin.
 See docs/notes/market-resident.md for restart and settlement commands."#;
 
 pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
+    match std::env::var("DREGG_INFERENCE_PROFILE").as_deref() {
+        Ok("signed-replay" | "stapled") | Err(std::env::VarError::NotPresent) => (),
+        _ => return Err("expected DREGG_INFERENCE_PROFILE=signed-replay or stapled".into()),
+    }
     match args.first().map(String::as_str) {
         Some("--audit-prove" | "--audit-verify" | "--audit-verify-many") => {
             return audit::run(&args)
@@ -847,7 +864,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         {
             return Err("wrong worker passed authentication".into());
         }
-        local = Some(worker.with_session_key(operator));
+        local = Some(serving_profile(worker.with_session_key(operator)));
     }
     let mut reconnects = 0u32;
     let mut counter = 3;
@@ -937,7 +954,7 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     )?;
     let accounting: serde_json::Value = serde_json::from_str(&bill.json_accounting()?)?;
     let result = serde_json::json!({"funding":"local_auction", "settlement":"awaiting_collection", "budget":request.budget,
-        "buyer_resumed":resumed, "reconnects":reconnects, "prompt":request.prompt, "tokens":purchase.tokens(), "projected_accounting":accounting});
+        "profile": if signed_replay() {"signed-replay"} else {"stapled"}, "buyer_resumed":resumed, "reconnects":reconnects, "prompt":request.prompt, "tokens":purchase.tokens(), "projected_accounting":accounting});
     let result_path = dir.join("result.json");
     let result = if restart && result_path.try_exists()? {
         let meta = result_path.symlink_metadata()?;

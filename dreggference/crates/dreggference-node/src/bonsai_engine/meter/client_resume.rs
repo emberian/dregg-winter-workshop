@@ -131,7 +131,12 @@ impl Checkpoint {
     }
 }
 
+pub(super) enum Decision {
+    Stapled(super::super::StapledVerdict),
+    Recomputed(super::signed::Checked),
+}
 pub struct InferenceMeter<'a> {
+    receipt: Option<Box<super::signed::Identity>>,
     pub(super) replay: StapledReplayVerifier<'a>,
     pub(super) channel: TabTickSession,
     outbox: Journal,
@@ -213,6 +218,26 @@ impl IssuedHistory {
 }
 
 impl<'a> InferenceMeter<'a> {
+    /// Authenticated serving session, pinned for this meter's lifetime.
+    pub(crate) fn set_receipt(
+        &mut self,
+        identity: Option<super::signed::Identity>,
+    ) -> Result<(), InferenceError> {
+        if self.receipt.is_some() && self.receipt.as_deref() != identity.as_ref() {
+            return Err(engine_err("changed receipt authority"));
+        }
+        if let Some(pin) = identity {
+            if self.model_plan != dreggference_sdk::provider_market::workshop::BONSAI_PLAN
+                || !self.inherited.is_empty()
+            {
+                return Err(engine_err(
+                    "signed replay requires a registered single-operator order",
+                ));
+            }
+            self.receipt = Some(Box::new(pin));
+        }
+        Ok(())
+    }
     /// Call before funding. Retain the high-entropy custody secret separately
     /// from this journal. Every opening generates a fresh per-lease salt.
     #[allow(clippy::too_many_arguments)]
@@ -268,6 +293,7 @@ impl<'a> InferenceMeter<'a> {
             channel,
             temperature_q16,
             failed: false,
+            receipt: None,
             pending: None,
         })
     }
@@ -420,6 +446,7 @@ impl<'a> InferenceMeter<'a> {
             channel,
             temperature_q16,
             failed: false,
+            receipt: None,
             pending,
         })
     }
@@ -749,7 +776,7 @@ impl<'a> InferenceMeter<'a> {
         &mut self,
         response: Vec<u8>,
         slot: u64,
-    ) -> Result<super::super::StapledVerdict, InferenceError> {
+    ) -> Result<Decision, InferenceError> {
         if self.failed || slot >= self.terms().expiry_slot {
             return Err(engine_err("failed or expired channel"));
         }
@@ -759,8 +786,20 @@ impl<'a> InferenceMeter<'a> {
             .ok_or_else(|| engine_err("unsolicited response"))?;
         self.failed = true;
         let global_step = self.chain().steps_taken();
+        if let Some(identity) = &self.receipt {
+            return super::signed::verify(
+                &mut self.replay,
+                identity,
+                self.temperature_q16,
+                nonce,
+                commit,
+                response,
+            )
+            .map(Decision::Recomputed);
+        }
         self.replay
             .verify_next_replay_bytes(response, nonce, commit, global_step, self.temperature_q16)
+            .map(Decision::Stapled)
             .map_err(|e| engine_err(e.to_string()))
     }
 
@@ -768,14 +807,29 @@ impl<'a> InferenceMeter<'a> {
     /// snapshot and the authoritative callback, never this advanced cursor.
     pub(super) fn pay_confirmed(
         &mut self,
-        verdict: super::super::StapledVerdict,
+        verdict: Decision,
         digest: Digest,
     ) -> Result<(u32, TabTickFrame), InferenceError> {
-        if verdict.step_index() != self.inherited.len() as u64 + u64::from(self.released()) {
-            return Err(engine_err("payment cursor differs from verified step"));
-        }
-        let frame = self.channel.release_stapled_verified_tick(&verdict)?;
-        let token = verdict.selected_token();
+        let position = self.inherited.len() as u64 + u64::from(self.released());
+        let (token, frame) = match verdict {
+            Decision::Stapled(v) if self.receipt.is_none() && v.step_index() == position => (
+                v.selected_token(),
+                self.channel.release_stapled_verified_tick(&v)?,
+            ),
+            Decision::Recomputed(v)
+                if self.receipt.is_some()
+                    && v.payment().0 == position
+                    && sha256(&[&v.bytes]) == digest =>
+            {
+                self.outbox.retain_receipt(position, &v.bytes)?;
+                (v.payment().1, self.channel.issue_and_verify_next_tick()?)
+            }
+            _ => {
+                return Err(engine_err(
+                    "payment cursor or profile differs from verified step",
+                ))
+            }
+        };
         let mut next = self.checkpoint.clone();
         next.digest = digest;
         next.frame = frame.to_wire_bytes();

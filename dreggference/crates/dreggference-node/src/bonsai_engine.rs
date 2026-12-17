@@ -6248,7 +6248,7 @@ pub fn run_stapled_bonsai_pass<B: BonsaiProjectionBackend>(
         // transcript, and derives logits from the proved integer output.
         VerifiableTokenMode::ChunkBuf.validate_lm_head(true, None, state.uses_exact_fp32_gdn())?;
         let (hidden, _) = forward_trunk(
-            model, backend, state, token_ids, TokenMathMode::Portable, None, None,
+            model, backend, state, token_ids, TokenMathMode::Portable, None, |_, _| {},
         )?;
         let d = model.config.hidden_size;
         let last = &hidden[(token_ids.len() - 1) * d..token_ids.len() * d];
@@ -11410,7 +11410,7 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
     token_ids: &[u32],
     math: TokenMathMode,
     speculative: Option<SpeculativeFlush>,
-    mut transcript: Option<&mut blake3::Hasher>,
+    mut boundary: impl FnMut(usize, &[f32]),
 ) -> Result<(Vec<f32>, Vec<LayerSpecTrace>), InferenceError> {
     if token_ids.is_empty() {
         let fn_name = if speculative.is_some() {
@@ -11427,9 +11427,7 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
     let pos0 = state.pos;
     backend.begin_step(rows)?;
     let mut x = model.embed(token_ids)?;
-    if let Some(h) = transcript.as_deref_mut() {
-        hash_f32_row(h, &x);
-    }
+    boundary(0, &x);
 
     let mut layer_traces = if speculative.is_some() {
         Vec::with_capacity(model.layers.len())
@@ -11456,9 +11454,7 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
                 if speculative.is_some() {
                     layer_traces.push(trace_slot.expect("layer trace recorded in speculative mode"));
                 }
-                if let Some(h) = transcript.as_deref_mut() {
-                    hash_f32_row(h, &x);
-                }
+                boundary(idx + 1, &x);
             }
             Err(err) => {
                 if speculative.is_some() {
@@ -11514,7 +11510,11 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     };
 
     let (x, layer_traces) = forward_trunk(
-        model, backend, state, token_ids, math, speculative, transcript.as_mut(),
+        model, backend, state, token_ids, math, speculative, |_, x| {
+            if let Some(h) = transcript.as_mut() {
+                hash_f32_row(h, x);
+            }
+        },
     )?;
     if speculative.is_some() {
         let checkpoint = BonsaiSpecStepCheckpoint {

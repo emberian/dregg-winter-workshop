@@ -115,6 +115,7 @@ pub struct StepResult {
 pub struct Purchase<'a> {
     request: PurchaseRequest,
     client: PaidClient<'a>,
+    receipt_hold: Option<Word>,
     lease: Option<&'a LiveLease>,
     approval: Option<FundingSummary>,
     recovery_required: bool,
@@ -144,6 +145,7 @@ impl<'a> Purchase<'a> {
             request: request.clone(),
             client,
             lease: None,
+            receipt_hold: None,
             approval: None,
             recovery_required: false,
         })
@@ -182,6 +184,7 @@ impl<'a> Purchase<'a> {
             request: request.clone(),
             client,
             lease: Some(lease),
+            receipt_hold: session.receipt_hold(),
             approval: None,
             recovery_required: false,
         })
@@ -252,6 +255,7 @@ impl<'a> Purchase<'a> {
                 request: request.clone(),
                 client,
                 lease: Some(lease),
+                receipt_hold: session.receipt_hold(),
                 approval: None,
                 recovery_required: false,
             },
@@ -309,6 +313,7 @@ impl<'a> Purchase<'a> {
             request: request.clone(),
             client,
             lease: None,
+            receipt_hold: None,
             approval: Some(approved.clone()),
             recovery_required: false,
         })
@@ -333,6 +338,7 @@ impl<'a> Purchase<'a> {
         session.check_lease(lease, self.client.plan_digest(), now)?;
         self.client.bind(lease)?;
         self.lease = Some(lease);
+        self.receipt_hold = session.receipt_hold();
         Ok(())
     }
     pub fn terms(&self) -> &super::Pool5PayWordChannelTerms {
@@ -410,6 +416,12 @@ impl<'a> Purchase<'a> {
             self.client.plan_digest(),
             policy.portal.current_era(),
         )?;
+        // An interrupted response can resume on a new connection. Require
+        // the same signed award before releasing even a pending nonce.
+        if session.receipt_hold() != self.receipt_hold {
+            return Err("signed replay reservation changed during purchase".into());
+        }
+        self.client.set_receipt(&session)?;
         if !self.client.awaiting_ack() {
             if self.client.tokens().len() >= self.request.steps as usize {
                 return Err("purchase already complete".into());

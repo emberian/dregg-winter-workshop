@@ -230,6 +230,15 @@ impl<'a> PaidClient<'a> {
         }
     }
 
+    pub(super) fn set_receipt(
+        &mut self,
+        session: &super::session::VerifiedSession,
+    ) -> Result<(), String> {
+        self.meter
+            .set_receipt(session.receipt_identity())
+            .map_err(|e| e.to_string())
+    }
+
     pub fn terms(&self) -> &Pool5PayWordChannelTerms {
         self.meter.terms()
     }

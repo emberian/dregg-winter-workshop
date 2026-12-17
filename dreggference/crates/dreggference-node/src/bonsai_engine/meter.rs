@@ -13,6 +13,7 @@ pub(crate) mod packed_y;
 mod policy;
 pub use policy::ControllerHistory;
 mod replay;
+pub(crate) mod signed;
 pub use replay::model_plan;
 mod weight_cache;
 mod worker_resume;

@@ -290,6 +290,7 @@ fn dispatch(
             &p.state.join("rows"),
         )?
         .with_session_key(ReceiptPqKey::from_xi(&p.seed));
+        let worker = super::serving_profile(worker);
         Ok((worker, file))
     })();
     let (mut worker, file) = match opened {

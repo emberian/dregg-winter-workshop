@@ -71,6 +71,7 @@ thread_local! {
 
 struct LocalProjections<'a> {
     projections: usize,
+    vrf_head: bool,
     act_bits: u8,
     cache: Option<&'a SharedStapledWeightCache>,
 }
@@ -79,6 +80,7 @@ impl<'a> LocalProjections<'a> {
     fn new(config: &BonsaiRunConfig, cache: Option<&'a SharedStapledWeightCache>) -> Self {
         Self {
             projections: 0,
+            vrf_head: false,
             act_bits: config.act_bits,
             cache,
         }
@@ -114,7 +116,7 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
             LOCAL_PACKS.set(LOCAL_PACKS.get() + 1);
             &local
         };
-        let projection = stapled_projection(packed, weight, x_rot, rows, self.act_bits)?;
+        let mut projection = stapled_projection(packed, weight, x_rot, rows, self.act_bits)?;
         // Prover forwards i128. Replay reads centered Fp61. Refuse to
         // reconstruct if either side would see a different integer.
         if projection
@@ -123,6 +125,18 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
             .any(|&v| i128::from(fp_to_centered_i64(fp_from_i128(v))) != v)
         {
             return Err(engine_err("projection exceeds centered field range"));
+        }
+        if self.vrf_head {
+            // The paid sampler uses the f32 scale committed in the bundle,
+            // including its positive floor. Trunk rows keep their original
+            // scales. Each integer passed the centered Fp61 check above.
+            let scale = f32::from_bits(projection.last_row_scale_bits);
+            if rows != 1 || !scale.is_finite() || scale <= 0.0 {
+                return Err(engine_err("invalid receipt head scale or shape"));
+            }
+            for (out, y) in projection.proved_out.iter_mut().zip(&projection.y_i128) {
+                *out = ((*y as f64) * f64::from(scale)) as f32;
+            }
         }
         self.projections += 1;
         Ok(projection.proved_out)
@@ -233,7 +247,7 @@ fn restore(
             rows,
             TokenMathMode::Portable,
             None,
-            None,
+            |_, _| {},
         )?;
         Ok(())
     })?;
@@ -268,7 +282,7 @@ mod tests {
                 pending,
                 TokenMathMode::Portable,
                 None,
-                None,
+                |_, _| {},
             )
             .unwrap();
             chain.advance(i as u64, *token);
@@ -441,5 +455,121 @@ fn open_weight_matches_local_paid_prefill() {
         assert_eq!(checked[i].activation_digest, acts);
         assert_eq!(checked[i].logit_digest, digest);
         assert_eq!(checked[i].argmax, argmax_f32(&logits));
+    }
+}
+
+/// One portable paid-model step, without proving or sampling. The caller
+/// supplies the authenticated prefix state and must discard it on error.
+/// This root covers the current step. Bind it to the plan and previous
+/// step in the receipt, independently of the registered VRF chain.
+pub(super) fn receipt_forward(
+    model: &BonsaiGgufModel,
+    state: &mut BonsaiModelState,
+    input: &[u32],
+) -> Result<(Vec<f32>, [u8; 32], [u8; 32]), InferenceError> {
+    use super::super::{hash_f32_row, verifiable_logit_digest};
+    VerifiableTokenMode::ChunkBuf.validate_lm_head(true, None, state.uses_exact_fp32_gdn())?;
+    let config = crate::paid_service::config();
+    let mut backend = LocalProjections::new(&config, None);
+    let mut root = blake3::Hasher::new_derive_key("dreggference/bonsai-2b/step-boundaries/v1");
+    root.update(&((model.layers.len() + 1) as u64).to_le_bytes());
+    let (hidden, _) = forward_trunk(
+        model,
+        &mut backend,
+        state,
+        input,
+        TokenMathMode::Portable,
+        None,
+        |index, x| {
+            // Same leaf encoding as sparse_audit. Index zero is the embedding.
+            let mut leaf = blake3::Hasher::new_derive_key("epoch27/whole-prefix-boundary/v1");
+            leaf.update(&(index as u64).to_le_bytes());
+            hash_f32_row(&mut leaf, x);
+            root.update(leaf.finalize().as_bytes());
+        },
+    )?;
+    if state.total_gdn_wraps() != 0 {
+        return Err(engine_err("ChunkBuf wrap during receipt forward"));
+    }
+    let last = &hidden[(input.len() - 1) * model.config.hidden_size..];
+    backend.vrf_head = true;
+    let logits = model.lm_head_rows(&mut backend, last, 1, &model.output_norm, true, None)?;
+    if logits.len() != model.config.vocab_size || logits.iter().any(|v| !v.is_finite()) {
+        return Err(engine_err("invalid receipt logits"));
+    }
+    let digest = verifiable_logit_digest(&logits);
+    Ok((logits, digest, root.finalize().into()))
+}
+
+#[test]
+fn receipt_forward_matches_paid_draw_and_ordered_boundaries() {
+    use super::super::{
+        fixtures::synth_bonsai_model, run_stapled_bonsai_pass, verifiable_logit_digest,
+        BonsaiLayerReplay, ClearFp32Backend, StapledBonsaiBackend,
+    };
+    use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
+
+    let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+    let cfg = crate::paid_service::config();
+    let mut paid = StapledBonsaiBackend::new(
+        ClearFp32Backend::default(),
+        "Ternary-Bonsai-2-2B",
+        cfg.act_bits,
+        None,
+    )
+    .for_meter();
+    let fresh = || BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
+    let (mut worker, mut reader) = (fresh(), fresh());
+    let mut layers: Vec<_> = (0..model.layers.len())
+        .map(|i| BonsaiLayerReplay::new(&model, i, cfg.chunk_buf_config()).unwrap())
+        .collect();
+    let mut input = vec![1, 2];
+    let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&input));
+    for step in 0..2 {
+        let server = [10 + step as u8; 32];
+        let pass = run_stapled_bonsai_pass(
+            &model,
+            &mut paid,
+            &mut worker,
+            &input,
+            &chain,
+            65_536,
+            [3; 32],
+            VrfServerCommitment::commit(&server),
+            server,
+            step,
+            None,
+        )
+        .unwrap();
+        let (logits, digest, root) = receipt_forward(&model, &mut reader, &input).unwrap();
+        assert_eq!(digest, verifiable_logit_digest(&pass.logits));
+        assert!(logits
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(pass.logits.iter().map(|x| x.to_bits())));
+        assert_eq!(worker.pos, reader.pos);
+
+        // Rebuild the leaves from independent single-layer execution. This
+        // checks embedding inclusion, order, row counts and the exact bits.
+        let mut expected =
+            blake3::Hasher::new_derive_key("dreggference/bonsai-2b/step-boundaries/v1");
+        expected.update(&((layers.len() + 1) as u64).to_le_bytes());
+        let mut x = model.embed(&input).unwrap();
+        let mut local = LocalProjections::new(&cfg, None);
+        for index in 0..=layers.len() {
+            if index != 0 {
+                x = layers[index - 1].advance(&mut local, &x).unwrap();
+            }
+            let mut h = blake3::Hasher::new_derive_key("epoch27/whole-prefix-boundary/v1");
+            h.update(&(index as u64).to_le_bytes());
+            h.update(&(x.len() as u64).to_le_bytes());
+            for v in &x {
+                h.update(&v.to_le_bytes());
+            }
+            expected.update(h.finalize().as_bytes());
+        }
+        assert_eq!(&root, expected.finalize().as_bytes());
+        chain.advance(step, pass.bundle.selected_token);
+        input = vec![pass.bundle.selected_token];
     }
 }

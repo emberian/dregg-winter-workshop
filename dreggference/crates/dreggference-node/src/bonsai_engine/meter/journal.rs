@@ -87,3 +87,28 @@ fn parent(path: &Path) -> &Path {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
+
+// Persist the signed evidence before the corresponding payment word can
+// leave the buyer. An interrupted publication can only repeat identical bytes.
+impl Journal {
+    pub(super) fn retain_receipt(&self, step: u64, bytes: &[u8]) -> Result<(), InferenceError> {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(format!(".step-{step}.receipt"));
+        let path = PathBuf::from(name);
+        if path.try_exists().map_err(error)? {
+            let meta = path.symlink_metadata().map_err(error)?;
+            if !meta.is_file()
+                || meta.len() != bytes.len() as u64
+                || std::fs::read(&path).map_err(error)? != bytes
+            {
+                return Err(engine_err("retained worker receipt changed"));
+            }
+        } else {
+            let mut file = NamedTempFile::new_in(parent(&path)).map_err(error)?;
+            file.write_all(bytes).map_err(error)?;
+            file.as_file().sync_all().map_err(error)?;
+            file.persist_noclobber(path).map_err(error)?;
+        }
+        self.directory.sync_all().map_err(error)
+    }
+}
