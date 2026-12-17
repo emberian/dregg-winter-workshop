@@ -34,14 +34,11 @@ theorem offOf_lt (a : UInt64) : offOf a < 4096 := by
   have := Nat.and_le_right (n := a.toNat) (m := 4095)
   simp at *; omega
 
-/-- The byte at `a`. -/
-@[inline] def get (m : PMem) (a : UInt64) : UInt8 :=
-  match m.pages[pageOf a]? with
-  | some p => p[offOf a]!
-  | none => 0
-
-/-- The page holding `a`, a fresh zero page if none. -/
+/-- The page with number `k`, a zero page if none. -/
 @[inline] def pageAt (m : PMem) (k : UInt64) : ByteArray := m.pages.getD k zeroPage
+
+/-- The byte at `a`. -/
+@[inline] def get (m : PMem) (a : UInt64) : UInt8 := (m.pageAt (pageOf a))[offOf a]!
 
 theorem pageAt_size (m : PMem) (k : UInt64) : (m.pageAt k).size = 4096 := by
   simp only [pageAt, Std.HashMap.getD_eq_getD_getElem?]
@@ -78,14 +75,25 @@ theorem eq_iff_page_off (a b : UInt64) : a = b ↔ pageOf a = pageOf b ∧ offOf
       at h1 h2' ⊢
     bv_decide
 
-theorem get_eq_pageAt (m : PMem) (a : UInt64) : m.get a = (m.pageAt (pageOf a))[offOf a]! := by
-  simp only [get, pageAt, Std.HashMap.getD_eq_getD_getElem?]
-  cases h : m.pages[pageOf a]? with
-  | none =>
-    simp only [Option.getD_none, zeroPage]
-    rw [getElem!_pos _ _ (by simp [ByteArray.size]; exact offOf_lt a)]
-    simp [ByteArray.getElem_eq_getElem_data]
-  | some p => rfl
+theorem get_eq_pageAt (m : PMem) (a : UInt64) : m.get a = (m.pageAt (pageOf a))[offOf a]! := rfl
+
+/-- Within one page, `a + k` is on `a`'s page at offset `offOf a + k`. -/
+theorem page_add (a k : UInt64) (h : offOf a + k.toNat < 4096) :
+    pageOf (a + k) = pageOf a ∧ offOf (a + k) = offOf a + k.toNat := by
+  have hA := a.toNat_lt
+  have e4095 : (4095 : UInt64).toNat = 2 ^ 12 - 1 := rfl
+  simp only [offOf, UInt64.toNat_and, e4095, Nat.and_two_pow_sub_one_eq_mod] at h ⊢
+  constructor
+  · apply UInt64.toNat_inj.1
+    have e12 : (12 : UInt64).toNat % 64 = 12 := rfl
+    simp only [pageOf, UInt64.toNat_shiftRight, UInt64.toNat_add, e12, Nat.shiftRight_eq_div_pow]
+    omega
+  · simp only [UInt64.toNat_add]; omega
+
+theorem get_add (m : PMem) (a k : UInt64) (h : offOf a + k.toNat < 4096) :
+    m.get (a + k) = (m.pageAt (pageOf a))[offOf a + k.toNat]! := by
+  obtain ⟨h1, h2⟩ := page_add a k h
+  rw [get_eq_pageAt, h1, h2]
 
 theorem get_set (m : PMem) (a b : UInt64) (v : UInt8) :
     (m.set a v).get b = if b = a then v else m.get b := by
@@ -159,6 +167,91 @@ theorem read64_eq (m : PMem) (a : UInt64) :
   generalize m.abs.read32 (a + 4).toBitVec = y
   have : UInt64.toBitVec 32 = 32#64 := rfl
   rw [this]; bv_decide
+
+/-! ## Reads within one page: one page lookup -/
+
+@[inline] def read16F (m : PMem) (a : UInt64) : UInt64 :=
+  if offOf a + 1 < 4096 then
+    let p := m.pageAt (pageOf a)
+    let o := offOf a
+    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8
+  else m.read16 a
+
+@[inline] def read32F (m : PMem) (a : UInt64) : UInt64 :=
+  if offOf a + 3 < 4096 then
+    let p := m.pageAt (pageOf a)
+    let o := offOf a
+    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8 ||| p[o + 2]!.toUInt64 <<< 16 |||
+      p[o + 3]!.toUInt64 <<< 24
+  else m.read32 a
+
+@[inline] def read64F (m : PMem) (a : UInt64) : UInt64 :=
+  if offOf a + 7 < 4096 then
+    let p := m.pageAt (pageOf a)
+    let o := offOf a
+    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8 ||| p[o + 2]!.toUInt64 <<< 16 |||
+      p[o + 3]!.toUInt64 <<< 24 ||| p[o + 4]!.toUInt64 <<< 32 ||| p[o + 5]!.toUInt64 <<< 40 |||
+      p[o + 6]!.toUInt64 <<< 48 ||| p[o + 7]!.toUInt64 <<< 56
+  else m.read64 a
+
+theorem read16F_eq (m : PMem) (a : UInt64) : m.read16F a = m.read16 a := by
+  unfold read16F; split
+  · rename_i h
+    simp only [read16, read8, get_add m a 1 (by simpa using h)]
+    rfl
+  · rfl
+
+theorem read32F_eq (m : PMem) (a : UInt64) : m.read32F a = m.read32 a := by
+  unfold read32F; split
+  · rename_i h
+    simp only [read32, read16, read8, UInt64.add_assoc, UInt64.reduceAdd,
+      get_add m a 1 (by simpa using (by omega : offOf a + 1 < 4096)),
+      get_add m a 2 (by simpa using (by omega : offOf a + 2 < 4096)),
+      get_add m a 3 (by simpa using h), UInt64.reduceToNat]
+    rw [get_eq_pageAt]
+    generalize (m.pageAt (pageOf a))[offOf a]! = b0
+    generalize (m.pageAt (pageOf a))[offOf a + 1]! = b1
+    generalize (m.pageAt (pageOf a))[offOf a + 2]! = b2
+    generalize (m.pageAt (pageOf a))[offOf a + 3]! = b3
+    simp only [← UInt64.toBitVec_inj, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft,
+      UInt8.toBitVec_toUInt64]
+    have e8 : UInt64.toBitVec 8 = 8#64 := rfl
+    have e16 : UInt64.toBitVec 16 = 16#64 := rfl
+    have e24 : UInt64.toBitVec 24 = 24#64 := rfl
+    rw [e8, e16, e24]; bv_decide
+  · rfl
+
+theorem read64F_eq (m : PMem) (a : UInt64) : m.read64F a = m.read64 a := by
+  unfold read64F; split
+  · rename_i h
+    simp only [read64, read32, read16, read8, UInt64.add_assoc, UInt64.reduceAdd,
+      get_add m a 1 (by simpa using (by omega : offOf a + 1 < 4096)),
+      get_add m a 2 (by simpa using (by omega : offOf a + 2 < 4096)),
+      get_add m a 3 (by simpa using (by omega : offOf a + 3 < 4096)),
+      get_add m a 4 (by simpa using (by omega : offOf a + 4 < 4096)),
+      get_add m a 5 (by simpa using (by omega : offOf a + 5 < 4096)),
+      get_add m a 6 (by simpa using (by omega : offOf a + 6 < 4096)),
+      get_add m a 7 (by simpa using h), UInt64.reduceToNat]
+    rw [get_eq_pageAt]
+    generalize (m.pageAt (pageOf a))[offOf a]! = b0
+    generalize (m.pageAt (pageOf a))[offOf a + 1]! = b1
+    generalize (m.pageAt (pageOf a))[offOf a + 2]! = b2
+    generalize (m.pageAt (pageOf a))[offOf a + 3]! = b3
+    generalize (m.pageAt (pageOf a))[offOf a + 4]! = b4
+    generalize (m.pageAt (pageOf a))[offOf a + 5]! = b5
+    generalize (m.pageAt (pageOf a))[offOf a + 6]! = b6
+    generalize (m.pageAt (pageOf a))[offOf a + 7]! = b7
+    simp only [← UInt64.toBitVec_inj, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft,
+      UInt8.toBitVec_toUInt64]
+    have e8 : UInt64.toBitVec 8 = 8#64 := rfl
+    have e16 : UInt64.toBitVec 16 = 16#64 := rfl
+    have e24 : UInt64.toBitVec 24 = 24#64 := rfl
+    have e32 : UInt64.toBitVec 32 = 32#64 := rfl
+    have e40 : UInt64.toBitVec 40 = 40#64 := rfl
+    have e48 : UInt64.toBitVec 48 = 48#64 := rfl
+    have e56 : UInt64.toBitVec 56 = 56#64 := rfl
+    rw [e8, e16, e24, e32, e40, e48, e56]; bv_decide
+  · rfl
 
 @[inline] def write8 (m : PMem) (a v : UInt64) : PMem := m.set a v.toUInt8
 @[inline] def write16 (m : PMem) (a v : UInt64) : PMem := write8 (write8 m a v) (a + 1) (v >>> 8)

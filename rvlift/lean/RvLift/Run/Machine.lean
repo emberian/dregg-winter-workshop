@@ -7,7 +7,9 @@ import RvLift.Run.Mem
 as a list and the output as an array. `IState.abs` is the specification state it
 represents. `execI`, `stepI` and `runFromI` mirror `exec`, `step` and `runFrom` of
 `RvLift.Isa.Exec` case by case, with the `UInt64` operations of `RvLift.Run.Word`;
-the decoder is the specification's `decode` itself.
+the decoder is the specification's `decode` itself, run once per word of the
+executable segments ahead of the run (`DCache`: each entry carries `decode w = some i`,
+and is used only when the word fetched at the pc is `w`).
 
 `runI_eq` is the simulation theorem: for every concrete state `s` and fuel,
 `runI fuel s` reports the instruction count `run fuel s.abs` reports and a final state
@@ -80,17 +82,17 @@ theorem alignedU_eq (a : UInt64) : alignedU a = aligned4 a.toBitVec := by
 
 def loadI : LOp → PMem → UInt64 → UInt64
   | .lb, m, a => sext8 (m.read8 a)
-  | .lh, m, a => sext16 (m.read16 a)
-  | .lw, m, a => sext32U (m.read32 a)
-  | .ld, m, a => m.read64 a
+  | .lh, m, a => sext16 (m.read16F a)
+  | .lw, m, a => sext32U (m.read32F a)
+  | .ld, m, a => m.read64F a
   | .lbu, m, a => m.read8 a
-  | .lhu, m, a => m.read16 a
-  | .lwu, m, a => m.read32 a
+  | .lhu, m, a => m.read16F a
+  | .lwu, m, a => m.read32F a
 
 theorem toBitVec_loadI (op : LOp) (m : PMem) (a : UInt64) :
     (loadI op m a).toBitVec = op.load m.abs a.toBitVec := by
   cases op <;> simp only [loadI, LOp.load, toBitVec_sext8, toBitVec_sext16, toBitVec_sext32U,
-    PMem.read8_eq, PMem.read16_eq, PMem.read32_eq, PMem.read64_eq]
+    PMem.read16F_eq, PMem.read32F_eq, PMem.read64F_eq, PMem.read8_eq, PMem.read16_eq, PMem.read32_eq, PMem.read64_eq]
   · generalize m.abs.read8 a.toBitVec = x; bv_decide
   · generalize m.abs.read16 a.toBitVec = x; bv_decide
   · generalize m.abs.read32 a.toBitVec = x; bv_decide
@@ -245,28 +247,70 @@ theorem abs_execI (i : Instr) (s : IState) : (execI i s).abs = exec i s.abs := b
   | ebreak => rfl
 
 /-- The instruction word at the pc. -/
-@[inline] def fetchI (s : IState) : UInt32 := (s.mem.read32 s.pc).toUInt32
+@[inline] def fetchI (s : IState) : UInt32 := (s.mem.read32F s.pc).toUInt32
 
 theorem toBitVec_fetchI (s : IState) : (fetchI s).toBitVec = fetch s.abs := by
-  simp only [fetchI, fetch, UInt64.toBitVec_toUInt32, PMem.read32_eq]
+  simp only [fetchI, fetch, UInt64.toBitVec_toUInt32, PMem.read32F_eq, PMem.read32_eq]
   show BitVec.setWidth 32 (BitVec.setWidth 64 (s.mem.abs.read32 s.pc.toBitVec)) =
     s.mem.abs.read32 s.pc.toBitVec
   generalize s.mem.abs.read32 s.pc.toBitVec = x
   bv_decide
 
-def stepI (s : IState) : IState :=
+/-- A decoded instruction with the word it decodes from. -/
+abbrev Decoded := {p : UInt32 × Instr // decode p.1.toBitVec = some p.2}
+
+def Decoded.mk? (w : UInt32) : Option Decoded :=
+  match h : decode w.toBitVec with
+  | some i => some ⟨(w, i), h⟩
+  | none => none
+
+/-- Words decoded ahead of the run, by `(pc - base) / 4`. The runner still fetches the word
+at the pc from memory and uses an entry only when its word is that word, so the cache
+needs no relation to memory: each entry carries `decode w = some i`. -/
+structure DCache where
+  base : UInt64
+  arr : Array (Option Decoded)
+
+def DCache.empty : DCache := ⟨0, #[]⟩
+
+/-- Decode words `[base, base + 4 n)` of memory `m`. -/
+def DCache.build (m : PMem) (base : UInt64) (n : Nat) : DCache :=
+  ⟨base, (Array.range n).map fun k => Decoded.mk? (m.read32F (base + 4 * k.toUInt64)).toUInt32⟩
+
+@[inline] def DCache.decodeAt (c : DCache) (pc : UInt64) (w : UInt32) : Option Instr :=
+  let k := ((pc - c.base) >>> 2).toNat
+  if h : k < c.arr.size then
+    match c.arr[k] with
+    | some e => if e.1.1 = w then some e.1.2 else decode w.toBitVec
+    | none => decode w.toBitVec
+  else decode w.toBitVec
+
+theorem DCache.decodeAt_eq (c : DCache) (pc : UInt64) (w : UInt32) :
+    c.decodeAt pc w = decode w.toBitVec := by
+  unfold decodeAt
+  simp only []
+  split
+  · split
+    · rename_i e _
+      split
+      · rename_i hw; rw [← hw, e.2]
+      · rfl
+    · rfl
+  · rfl
+
+def stepI (c : DCache) (s : IState) : IState :=
   match s.status with
   | .running =>
     if alignedU s.pc then
-      match decode (fetchI s).toBitVec with
+      match c.decodeAt s.pc (fetchI s) with
       | some i => execI i s
       | none => s.stop (.illegal s.pc.toBitVec (fetchI s).toBitVec)
     else s.stop (.fetchMisaligned s.pc.toBitVec)
   | _ => s
 
-theorem abs_stepI (s : IState) : (stepI s).abs = step s.abs := by
+theorem abs_stepI (c : DCache) (s : IState) : (stepI c s).abs = step s.abs := by
   unfold stepI step
-  rw [abs_status]
+  rw [abs_status, DCache.decodeAt_eq]
   cases h : s.status with
   | running =>
     simp only [alignedU_eq, abs_pc, toBitVec_fetchI]
@@ -279,17 +323,17 @@ theorem abs_stepI (s : IState) : (stepI s).abs = step s.abs := by
   | halted c => rfl
   | fault f => rfl
 
-def runFromI : Nat → Nat → IState → Nat × IState
+def runFromI (c : DCache) : Nat → Nat → IState → Nat × IState
   | 0, k, s => (k, s)
   | n + 1, k, s =>
     match s.status with
-    | .running => runFromI n (k + 1) (stepI s)
+    | .running => runFromI c n (k + 1) (stepI c s)
     | _ => (k, s)
 
-def runI (fuel : Nat) (s : IState) : Nat × IState := runFromI fuel 0 s
+def runI (c : DCache) (fuel : Nat) (s : IState) : Nat × IState := runFromI c fuel 0 s
 
-theorem runFromI_eq (n k : Nat) (s : IState) :
-    ((runFromI n k s).1, (runFromI n k s).2.abs) = runFrom n k s.abs := by
+theorem runFromI_eq (c : DCache) (n k : Nat) (s : IState) :
+    ((runFromI c n k s).1, (runFromI c n k s).2.abs) = runFrom n k s.abs := by
   induction n generalizing k s with
   | zero => rfl
   | succ n ih =>
@@ -300,8 +344,8 @@ theorem runFromI_eq (n k : Nat) (s : IState) :
     | fault f => rfl
 
 /-- The simulation theorem: the runner computes the specification's `run`. -/
-theorem runI_eq (fuel : Nat) (s : IState) :
-    ((runI fuel s).1, (runI fuel s).2.abs) = run fuel s.abs :=
-  runFromI_eq fuel 0 s
+theorem runI_eq (c : DCache) (fuel : Nat) (s : IState) :
+    ((runI c fuel s).1, (runI c fuel s).2.abs) = run fuel s.abs :=
+  runFromI_eq c fuel 0 s
 
 end RvLift.Run
