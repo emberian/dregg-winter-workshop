@@ -4603,6 +4603,7 @@ impl SemVmProgram {
         sv.run_co("entry", &entry_co, &inner.entry, t)?;
         crate::transparent_child::run_shape("word_and", || entry_co.transparent_shape(layout));
         sv.run_co("regions", &regions_co, &inner.regions, t)?;
+        crate::transparent_child::run_shape("ragged_word_and", || regions_co.transparent_shape(layout));
         for (co, p) in field_cos.iter().zip(&inner.fields) {
             sv.run_co("field", co, p, t)?;
             crate::transparent_child::run_shape("field", || co.transparent_shape(layout));
