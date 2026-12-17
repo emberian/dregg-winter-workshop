@@ -24,10 +24,12 @@ contract outside the proof, discharged by that module and its comparison test wi
   `scRunNodes`, which `Dsig.Piop.Twist.scRunNodes_eq_scRun` identifies with the coefficient
   sum-check `scRun` of `Dsig.Spine.IntMulSound.scRed` and `Dsig.Compiler.ArxSkipSound.rowsRed`.
 * `denTab_getD`: the table's entries are those inverse denominators.
-* `bitWeight_eq`, `pointWeight_eq`: `lagTab`'s weights are `c Π_{k ≠ j} (z + s_k)` with
-  `c = (Π_{0 < u < n} s_u)⁻¹`; at `E = BinExt320` with the skip points of
-  `Dsig.Compiler.ArxSkip` they are `ArxSkipSound.lagW 128 j z` and `lagW 256 (128 + i) z`
-  (`bitWeight_lagW`, `pointWeight_lagW`), the receiver's `rowAt` and `qAt` weights.
+* `pre_suf`, `pre_shift`, `prod_eq`: the factorisation `lagTab` computes its weights by: the
+  prefix product `P_j` times the suffix product from the top is `prodSkip D j hi`, and the
+  product of `s_(u+1)` over `u < m` is `prodSkip s 0 (m + 1)`; so `lagTab`'s bit weight is
+  `c₁₂₈ Π_{k < 128, k ≠ j} (z + s_k)` (`bwOf`), which `ArxSkipSound.lagW_bits` equates with
+  `lagW 128 j z`, and its point weight is `pwOf`, `lagW 256 (128 + i) z` by `lagW_points`.
+  The list-level statement that `lagTab` pushes exactly these entries is not proved here yet.
 -/
 
 namespace Dsig.Verifier.ArxCSound
@@ -303,6 +305,88 @@ theorem nodeNext_quad (t : Tok env) (dn : UInt64) (claim m0 m1 r : F)
   congr 1
   · unfold ArxC.decoded decodeRound
     rcases (show i = 0 ∨ i = 1 ∨ i = 2 by omega) with rfl | rfl | rfl <;> rfl
+
+/-! ## The skip domain's Lagrange weights -/
+
+/-- `Π_{k < j} D k`, the first factor innermost. -/
+def pre (D : Nat → F) : Nat → F
+  | 0 => one
+  | j + 1 => mul (pre D j) (D j)
+
+/-- `Π_{hi - u ≤ k < hi} D k`, the top factor innermost. -/
+def suf (D : Nat → F) (hi : Nat) : Nat → F
+  | 0 => one
+  | u + 1 => mul (suf D hi u) (D (hi - (u + 1)))
+
+theorem prodSkip_low (D : Nat → F) (j : Nat) : ∀ n, n ≤ j → prodSkip D j n = pre D n
+  | 0, _ => rfl
+  | n + 1, h => by
+    show mul (prodSkip D j n) (if n = j then one else D n) = mul (pre D n) (D n)
+    rw [prodSkip_low D j n (by omega), ite_eq_right (by omega)]
+
+theorem suf_succ (D : Nat → F) (hi : Nat) : ∀ u, suf D (hi + 1) (u + 1) = mul (D hi) (suf D hi u)
+  | 0 => by
+    show mul one (D (hi + 1 - 1)) = mul (D hi) one
+    rw [Nat.add_sub_cancel, one_mul, mul_one]
+  | u + 1 => by
+    show mul (suf D (hi + 1) (u + 1)) (D (hi + 1 - (u + 2))) = mul (D hi) (mul (suf D hi u) (D (hi - (u + 1))))
+    rw [suf_succ D hi u, show hi + 1 - (u + 2) = hi - (u + 1) by omega, mul_assoc]
+
+theorem pre_suf_add (D : Nat → F) (j : Nat) : ∀ m,
+    mul (pre D j) (suf D (j + 1 + m) m) = prodSkip D j (j + 1 + m)
+  | 0 => by
+    show mul (pre D j) one = mul (prodSkip D j j) (if j = j then one else D j)
+    rw [prodSkip_low D j j (Nat.le_refl _), ite_eq_left rfl]
+  | m + 1 => by
+    show mul (pre D j) (suf D (j + 1 + m + 1) (m + 1)) = mul (prodSkip D j (j + 1 + m)) (if j + 1 + m = j then one else D (j + 1 + m))
+    rw [ite_eq_right (by omega), ← pre_suf_add D j m, suf_succ, mul_assoc, mul_comm (D (j + 1 + m))]
+
+/-- **Prefix times suffix is the product that skips `j`.** -/
+theorem pre_suf (D : Nat → F) (j hi : Nat) (h : j + 1 ≤ hi) :
+    mul (pre D j) (suf D hi (hi - 1 - j)) = prodSkip D j hi := by
+  obtain ⟨m, rfl⟩ : ∃ m, hi = j + 1 + m := ⟨hi - 1 - j, by omega⟩
+  rw [show j + 1 + m - 1 - j = m by omega]
+  exact pre_suf_add D j m
+
+/-- `Π_{0 < u < m + 1} s u` is `prodSkip s 0 (m + 1)`. -/
+theorem pre_shift (s : Nat → F) : ∀ m, pre (fun k => s (k + 1)) m = prodSkip s 0 (m + 1)
+  | 0 => by
+    show one = mul one (if 0 = 0 then one else s 0)
+    rw [ite_eq_left rfl, mul_one]
+  | m + 1 => by
+    show mul (pre (fun k => s (k + 1)) m) (s (m + 1)) = mul (prodSkip s 0 (m + 1)) (if m + 1 = 0 then one else s (m + 1))
+    rw [pre_shift s m, ite_eq_right (by omega)]
+
+theorem prod_eq (n : UInt64) (f : UInt64 → Model env) :
+    (ArxC.prod n f : Model env) = pre (fun k => (f (UInt64.ofNat k) : F)) n.toNat := by
+  unfold ArxC.prod
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a k => (ArxC.Ops.mul a (f (UInt64.ofNat k)) : Model env))
+      (ArxC.one : Model env) = pre (fun k => (f (UInt64.ofNat k) : F)) m from h _
+  intro m
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append]
+    simp only [List.foldl_cons, List.foldl_nil]
+    rw [ih]
+    rfl
+
+variable (env) in
+/-- `z + s_k`. -/
+def lagD (z : F) (k : Nat) : F := add z (env.skipPt k)
+
+variable (env) in
+/-- `(Π_{0 < u < n} s_u)⁻¹`. -/
+noncomputable def cOf (n : Nat) : F := LawfulField.inv (prodSkip env.skipPt 0 n)
+
+variable (env) in
+/-- The bit weight `c₁₂₈ Π_{k < 128, k ≠ j} (z + s_k)`. -/
+noncomputable def bwOf (z : F) (j : Nat) : F := mul (cOf env 128) (prodSkip (lagD env z) j 128)
+
+variable (env) in
+/-- The point weight of `Λ_i`: `c₂₅₆ Π_{k < 256, k ≠ 128 + i} (z + s_k)`. -/
+noncomputable def pwOf (z : F) (i : Nat) : F := mul (cOf env 256) (prodSkip (lagD env z) (128 + i) 256)
 
 end kernels
 
