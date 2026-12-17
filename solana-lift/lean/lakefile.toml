@@ -55,9 +55,11 @@ root = "SolanaLiftPath"
 name = "solana-lift-mixed"
 root = "SolanaLiftMixed"
 
-# The Solana program of a cell class (SolanaLift.Compile.Bushel.cellProgram) through trjitt's
-# compileToElf, with its stepBound, and the voice class's test vectors from Voice.step:
-# `solana-lift-cell <voice|cap|escrow> OUT.elf`, `solana-lift-cell vectors voice OUT`.
+# The Solana programs of the cell classes (SolanaLift.Compile.Cells) and of the principal
+# registry (SolanaLift.Compile.Principal.regProgram) through trjitt's compileToElf, with their
+# stepBound, and the voice class's test vectors from Voice.step:
+# `solana-lift-cell <voice|cap|escrow> REGISTRY OUT.elf`, `solana-lift-cell registry ROOT OUT.elf`,
+# `solana-lift-cell vectors voice CELL FIRST SECOND SLOT OUT`.
 [[lean_exe]]
 name = "solana-lift-cell"
 root = "SolanaLiftCell"
