@@ -1,4 +1,5 @@
 import Dsig.Emit.GuardrailDescriptor
+import Dsig.Ir.ValidateFast
 import Dsig.Ir.IntReflect
 import Dsig.Policy.StatefulGuardrail
 import Dsig.Piop.Ext5Inv
@@ -47,6 +48,71 @@ abbrev D : CanonicalDescriptor := guardrailTurnDescriptor
 
 /-! ## The turn table -/
 
+/-! A turn table's columns are `[on] ++ public ++ committed`. A column is looked up by its name,
+so a public name is found as its public column once `on` is not that name, and a committed name
+is found as its committed column once neither `on` nor a public column carries it: the first
+column named `c` in `L.map k` is `k c` whenever `k s` is always named `s`. -/
+
+private theorem find_name_none (l : List EmitColumn) (c : String) (h : ∀ x ∈ l, x.name ≠ c) :
+    l.find? (fun x => x.name == c) = none :=
+  List.find?_eq_none.mpr fun x hx => by simpa using h x hx
+
+private theorem find_map_named (k : String → EmitColumn) (hk : ∀ s, (k s).name = s)
+    (L : List String) {c : String} (hc : c ∈ L) :
+    (L.map k).find? (fun x => x.name == c) = some (k c) := by
+  rw [List.find?_map]
+  cases h : L.find? ((fun x => x.name == c) ∘ k) with
+  | none =>
+    have := List.find?_eq_none.mp h c hc
+    simp [hk] at this
+  | some y =>
+    have hy := List.find?_some h
+    simp only [Function.comp, hk, beq_iff_eq] at hy
+    subst hy
+    rfl
+
+theorem find_pub_col (pre : List EmitColumn) (P C : List String) {c : String}
+    (hc : c ∈ P) (hpre : ∀ x ∈ pre, x.name ≠ c) :
+    (pre ++ P.map EmitColumn.pubCol ++ C.map EmitColumn.committed).find? (fun x => x.name == c) =
+      some (.pubCol c) := by
+  rw [List.find?_append, List.find?_append, find_name_none pre c hpre,
+    find_map_named EmitColumn.pubCol (fun _ => rfl) P hc]
+  rfl
+
+theorem find_committed_col (pre : List EmitColumn) (P C : List String) {c : String}
+    (hc : c ∈ C) (hpre : ∀ x ∈ pre, x.name ≠ c) (hP : c ∉ P) :
+    (pre ++ P.map EmitColumn.pubCol ++ C.map EmitColumn.committed).find? (fun x => x.name == c) =
+      some (.committed c) := by
+  have hPn : ∀ x ∈ P.map EmitColumn.pubCol, x.name ≠ c := by
+    intro x hx
+    obtain ⟨q, hq, rfl⟩ := List.mem_map.mp hx
+    intro h
+    have hqc : q = c := h
+    exact hP (hqc ▸ hq)
+  rw [List.find?_append, List.find?_append, find_name_none pre c hpre,
+    find_name_none _ c hPn, find_map_named EmitColumn.committed (fun _ => rfl) C hc]
+  rfl
+
+/-- Every name of `C` is absent from `on :: P`, read off one `ByteTrie` of `on :: P`. -/
+def disjointFromPub (P C : List String) : Bool :=
+  match ValidateFast.ByteTrie.insertAll ValidateFast.ByteTrie.empty ("on" :: P) with
+  | some t => C.all fun c => !t.mem (strBytes c)
+  | none => false
+
+theorem not_mem_of_disjointFromPub {P C : List String} (h : disjointFromPub P C = true)
+    {c : String} (hc : c ∈ C) : c ≠ "on" ∧ c ∉ P := by
+  unfold disjointFromPub at h
+  split at h
+  · rename_i t ht
+    obtain ⟨_, _, hmem⟩ := ValidateFast.ByteTrie.insertAll_spec _ _ _ ht
+    have hf : t.mem (strBytes c) = false := by
+      simpa using List.all_eq_true.mp h c hc
+    have hn : c ∉ "on" :: P := fun hm => by
+      rw [(hmem c).mpr (Or.inl hm)] at hf
+      cases hf
+    exact ⟨fun he => hn (by rw [he]; exact List.mem_cons_self), fun hm => hn (List.mem_cons_of_mem _ hm)⟩
+  · cases h
+
 def turnT : EmitTable :=
   { name := "turn", logRows := 1
     columns := [.preprocessedValues "on" [1, 0]] ++
@@ -60,13 +126,21 @@ theorem find_turn : D.tables.find? (fun t => t.name == "turn") = some turnT := r
 
 def colOf (c : String) : Option EmitColumn := turnT.columns.find? fun x => x.name == c
 
-set_option maxRecDepth 100000 in
 theorem committed_lookup :
-    (turnCommittedColumns.all fun c => colOf c == some (.committed c)) = true := by decide
+    (turnCommittedColumns.all fun c => colOf c == some (.committed c)) = true := by
+  have hd : disjointFromPub turnPublicColumns turnCommittedColumns = true := by decide +kernel
+  refine List.all_eq_true.mpr fun c hc => beq_iff_eq.mpr ?_
+  obtain ⟨hon, hP⟩ := not_mem_of_disjointFromPub hd hc
+  exact find_committed_col _ _ _ hc (fun x hx => by
+    rw [List.mem_singleton] at hx; subst hx; exact fun h => hon h.symm) hP
 
-set_option maxRecDepth 100000 in
 theorem pub_lookup :
-    (turnPublicColumns.all fun c => colOf c == some (.pubCol c)) = true := by decide
+    (turnPublicColumns.all fun c => colOf c == some (.pubCol c)) = true := by
+  have hd : (turnPublicColumns.all fun c => c != "on") = true := by decide +kernel
+  refine List.all_eq_true.mpr fun c hc => beq_iff_eq.mpr ?_
+  have hon : c ≠ "on" := by simpa using List.all_eq_true.mp hd c hc
+  exact find_pub_col _ _ _ hc (fun x hx => by
+    rw [List.mem_singleton] at hx; subst hx; exact fun h => hon h.symm)
 
 theorem colOf_committed {c : String} (hc : c ∈ turnCommittedColumns) :
     colOf c = some (.committed c) :=
@@ -2720,13 +2794,22 @@ theorem find_turnExt5_perm : D5.tables.find? (fun t => t.name == "perm") = some 
 
 def colOf5 (c : String) : Option EmitColumn := turnExt5T.columns.find? fun x => x.name == c
 
-set_option maxRecDepth 100000 in
 theorem committed5_lookup :
-    (turnExt5CommittedColumns.all fun c => colOf5 c == some (.committed c)) = true := by decide
+    (turnExt5CommittedColumns.all fun c => colOf5 c == some (.committed c)) = true := by
+  have hd : disjointFromPub turnExt5PublicColumns turnExt5CommittedColumns = true := by
+    decide +kernel
+  refine List.all_eq_true.mpr fun c hc => beq_iff_eq.mpr ?_
+  obtain ⟨hon, hP⟩ := not_mem_of_disjointFromPub hd hc
+  exact find_committed_col _ _ _ hc (fun x hx => by
+    rw [List.mem_singleton] at hx; subst hx; exact fun h => hon h.symm) hP
 
-set_option maxRecDepth 100000 in
 theorem pub5_lookup :
-    (turnExt5PublicColumns.all fun c => colOf5 c == some (.pubCol c)) = true := by decide
+    (turnExt5PublicColumns.all fun c => colOf5 c == some (.pubCol c)) = true := by
+  have hd : (turnExt5PublicColumns.all fun c => c != "on") = true := by decide +kernel
+  refine List.all_eq_true.mpr fun c hc => beq_iff_eq.mpr ?_
+  have hon : c ≠ "on" := by simpa using List.all_eq_true.mp hd c hc
+  exact find_pub_col _ _ _ hc (fun x hx => by
+    rw [List.mem_singleton] at hx; subst hx; exact fun h => hon h.symm)
 
 theorem colOf5_committed {c : String} (hc : c ∈ turnExt5CommittedColumns) :
     colOf5 c = some (.committed c) :=
