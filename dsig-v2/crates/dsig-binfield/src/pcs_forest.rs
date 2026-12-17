@@ -691,7 +691,8 @@ mod tests {
             let mut lanes = proof.clone();
             let mut moved = claims.clone();
             lanes.lane_evals[1][0][0] ^= BinExt::ONE;
-            moved[1][0].1 ^= eq_table(&moved[1][0].0[..6])[0];
+            let shift = eq_table(&moved[1][0].0[..6])[0];
+            moved[1][0].1 ^= shift;
             assert_eq!(check(&params, &roots, &moved, &lanes), Err(BinPcsError::Sumcheck));
 
             let mut swapped = roots.clone();
