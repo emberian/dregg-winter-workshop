@@ -49,6 +49,7 @@ pub(super) struct Admission {
     pub portal: AnchorPortalHost,
     pub constraint: [u8; 50],
     pub pin: Word,
+    pub funding: dreggference_sdk::dreggfi_router::local_market::FundingAward,
 }
 
 fn route(socket: Option<&Path>, key: Word, payee: Word) -> Word {
@@ -214,7 +215,7 @@ impl Pending {
         accepted: &Acceptance,
         nonce: Word,
         recovered: u64,
-        saved: Option<(Vec<u8>, Vec<u8>)>,
+        saved: Option<(Vec<u8>, Vec<u8>, Word)>,
     ) -> Result<(Admission, u64)> {
         let amount = self.check(request, r, socket)?;
         r.plan
@@ -230,10 +231,14 @@ impl Pending {
             &sha256(&[accepted]),
             &recovered.to_le_bytes(),
         ]);
-        let recovering = saved.is_some();
+        let mode = match &saved {
+            Some((_, _, pin)) => anchor::Mode::Recover(*pin),
+            None if socket.is_some() => anchor::Mode::Prepare,
+            None => anchor::Mode::Isolated,
+        };
         let (proof, sig) = match saved {
             None => (debit::prove(award, recovered, self.cap, amount)?, None),
-            Some((proof, sig)) => (proof, Some(sig)),
+            Some((proof, sig, _)) => (proof, Some(sig)),
         };
         let change = debit::verify(award, recovered, self.cap, amount, &proof)?;
         let exercise = grant::consume(&mut self.home, &self.agent, amount, award, sig.as_deref())?;
@@ -259,22 +264,23 @@ impl Pending {
             ),
             None => dir.to_owned(),
         };
-        if !recovering {
+        if !matches!(mode, anchor::Mode::Recover(_)) {
             close::retain(dir, "reserve.bin", &bytes)?;
         }
-        let (portal, constraint) = anchor::publish(
+        let (portal, constraint, funding) = anchor::dispatch(
             &mut self.home,
             &self.agent,
             self.domain,
             winner,
             &root,
-            recovering,
+            mode,
         )?;
         Ok((
             Admission {
                 home: self.home,
                 portal,
                 constraint,
+                funding,
                 pin,
             },
             change,
@@ -291,6 +297,7 @@ pub(super) fn reopen(
     accepted: &Acceptance,
     recovered: u64,
     pin: Word,
+    funded_pin: Word,
     pending_nonce: Option<Word>,
 ) -> Result<Admission> {
     let bytes = close::read(&dir.join("reserve.bin"), LIMIT)?;
@@ -332,7 +339,7 @@ pub(super) fn reopen(
         accepted,
         nonce,
         recovered,
-        Some((proof, exercise)),
+        Some((proof, exercise, funded_pin)),
     )?;
     if admission.pin != pin {
         return Err("non-canonical buyer reserve evidence".into());
@@ -364,7 +371,17 @@ fn original_grant_rejects_repriced_or_substituted_order() -> Result<()> {
         worker: r.terms.payee_owner_root,
     };
     let check = |req: &PurchaseRequest, pin, socket: &Path| {
-        reopen(&dir, req, &r, socket, &accepted, order.recovered, pin, None)
+        reopen(
+            &dir,
+            req,
+            &r,
+            socket,
+            &accepted,
+            order.recovered,
+            pin,
+            order.funded_pin,
+            None,
+        )
     };
     let original = check(&request, order.mandate_pin, &order.socket)?;
     let capacity = request.reservation()?;
@@ -398,6 +415,7 @@ fn original_grant_rejects_repriced_or_substituted_order() -> Result<()> {
             &accepted,
             order.recovered,
             sha256(&[&changed]),
+            order.funded_pin,
             None,
         )
         .err()

@@ -86,6 +86,8 @@ Buyer on the funding host
   prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   check-reserve ORDER
   Verify the funded mandate against buyer and market heads. No model or operator required.
+  recover-reserve ORDER
+  Restore the funding acknowledgement for a selected, live order before inference.
   resume-buy MODEL ORDER
   recover-result MODEL ORDER
   archive-result MODEL ORDER NEW_RESCUE_KEY SHARD_A SHARD_B SHARD_C

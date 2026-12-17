@@ -36,7 +36,22 @@ DREGG_MARKET_ROOT="$LEDGER" DREGG_BUYER_HEAD="$HEAD" market-node check-reserve "
 
 The command needs neither model nor operator. It checks the pinned order, replays the grant and debit proof, checks the original publication and reopens the spent quote and change in the funded snapshot. The report describes funding. Use the settlement commands for the final payout. A live writer locks the checkpoint. Keep the order private, including the plaintext prompt and `reserve.bin`. The new DRGMKT02 backup includes this evidence. Prior orders and archive generations lack the mandate.
 
-The host still owns the static era, the ledger and the exclusive local publication directory. Losing that directory loses the independent record of which award won. A crash after publication and before funded checkpoint creation may strand the grant. This implementation refuses to choose a replacement. The SemVM proof covers the debit, while signed Bushel turns, admission and ledger ordering rely on local Rust hosts.
+The shared host now [orders the exact funding checkpoint with the award](native-reserve.md).
+It prepares the buyer record, grant and ledger snapshot before publishing the
+exclusive choice. If the buyer stops between selection and the final
+acknowledgement, keep the original directory, buyer head and tender key.
+Before the first inference, recover the approved live reservation with
+
+```sh
+DREGG_MARKET_ROOT="$LEDGER" DREGG_BUYER_HEAD="$HEAD" market-node recover-reserve "$ORDER"
+```
+
+The command returns the original funding pin. It never bids, issues a tick
+or chooses a replacement award. For an active purchase use `resume-buy`.
+The host still owns the static era, the ledger and the exclusive publication
+directory. Loss or rollback of that directory remains outside recovery.
+The SemVM proof covers the debit. Signed Bushel turns, admission and ledger
+ordering rely on local Rust hosts.
 
 On hbox the buyer recovered 140, reserved 9 under a ceiling of 12 and kept 131 in change. After an admission cut, a fresh process verified a 20,138,843-byte registered reply and recovered from a lost payment acknowledgment. The operator independently withdrew 3. The buyer recovered 6 unused and finished with 137. The reservation reports matched across settlement. Two of three 64,740-byte backup pieces restored the identical controller result. Separate admission testing recovered a full timeout refund.
 
