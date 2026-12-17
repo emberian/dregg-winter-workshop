@@ -36,8 +36,6 @@ theorem state_popToNat (s : Frame.State) {x : U256} {rest : List U256}
   unfold Frame.State.popToNat Frame.State.liftMachineValue Machine.popToNat Machine.pop
   rw [hs]
 
-@[simp] theorem strip_gasLeft (s : Frame.State) : (strip s).machine.gasLeft = s.machine.gasLeft := rfl
-
 /-- A frame state that is `σ'` after a charge. -/
 theorem cont_after {env : Env} {σ σ' : SymState} {k : Tree} {s : Frame.State}
     (hm : Match env σ s) (hk : Cont env σ' k)

@@ -411,6 +411,72 @@ describes the run (`Res.Agrees`). -/
 def Cont (env : Env) (σ : SymState) (k : Tree) : Prop :=
   ∀ s, Match env σ s → (Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)).Agrees (k.run env (strip s))
 
+/-! ## One instruction as one node -/
+
+/-- The node `f` ends the frame at `σ`'s instruction on `s`: whatever follows it, the node's run
+is Jaune's run of the frame. -/
+def Ends (env : Env) (σ : SymState) (f : Tree → Tree) (s : Frame.State) : Prop :=
+  ∀ k, (f k).run env (strip s) = Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)
+
+/-- **The node `f` is `σ`'s instruction, followed by `σ'`.** On every frame state that is `σ`,
+either the node ends the frame as Jaune's run does, or the frame's next state (`frameNext`) is a
+state `s'` at `σ'`'s program counter and: where `G s'` holds, `s'` is `σ'` and the node goes on as
+its continuation does from `s'`; where it fails, the node does not describe the run. `G` is what
+the node reads of the environment at the instruction's observations (for the instructions that
+observe nothing, `True`). The backward statement `Lifts.cont` and the forward one (the frame's
+next state is `σ'` wherever the environment's observations are the run's) are both read off it. -/
+def Lifts (env : Env) (σ : SymState) (f : Tree → Tree) (σ' : SymState)
+    (G : Frame.State → Prop := fun _ => True) : Prop :=
+  ∀ s, Match env σ s → Ends env σ f s ∨
+    ∃ s', frameNext ⟨σ.pc, env.ctx, s⟩ = some ⟨σ'.pc, env.ctx, s'⟩ ∧
+      (G s' → Match env σ' s' ∧ ∀ k, (f k).run env (strip s) = k.run env (strip s')) ∧
+      (¬ G s' → ∀ k, (f k).run env (strip s) = .off)
+
+theorem Lifts.cont {env : Env} {σ σ' : SymState} {f : Tree → Tree} {G : Frame.State → Prop}
+    (h : Lifts env σ f σ' G) {k : Tree} (hk : Cont env σ' k) : Cont env σ (f k) := by
+  intro s hm
+  rcases h s hm with he | ⟨s', hn, hg, hng⟩
+  · exact Res.Agrees.of_eq (he k).symm
+  · by_cases hG : G s'
+    · obtain ⟨hm', heq⟩ := hg hG
+      rw [heq k, frameNext_run hn]
+      exact hk s' hm'
+    · rw [hng hG k]
+      exact .off _
+
+/-- An instruction that observes nothing. -/
+theorem Lifts.pure {env : Env} {σ σ' : SymState} {f : Tree → Tree}
+    (h : ∀ s, Match env σ s → Ends env σ f s ∨
+      ∃ s', frameNext ⟨σ.pc, env.ctx, s⟩ = some ⟨σ'.pc, env.ctx, s'⟩ ∧ Match env σ' s' ∧
+        ∀ k, (f k).run env (strip s) = k.run env (strip s')) : Lifts env σ f σ' := by
+  intro s hm
+  rcases h s hm with he | ⟨s', hn, hm', heq⟩
+  · exact Or.inl he
+  · exact Or.inr ⟨s', hn, fun _ => ⟨hm', heq⟩, fun h => absurd trivial h⟩
+
+/-- A leaf: on every frame state that is `σ` the tree's run is Jaune's run of the frame. -/
+def Final (env : Env) (σ : SymState) (t : Tree) : Prop :=
+  ∀ s, Match env σ s → t.run env (strip s) = Res.of (Frame.run ⟨σ.pc, env.ctx, s⟩)
+
+theorem Final.cont {env : Env} {σ : SymState} {t : Tree} (h : Final env σ t) : Cont env σ t :=
+  fun s hm => Res.Agrees.of_eq (h s hm).symm
+
+/-- Guards before a node: the tree either does not describe the run, or `D` holds and the guards
+are passed; and where `D` holds they are passed. -/
+def Guarded (env : Env) (g : Tree → Tree) (D : Prop) : Prop :=
+  ∀ k e, ((g k).run env e = .off ∨ (D ∧ (g k).run env e = k.run env e)) ∧
+    (D → (g k).run env e = k.run env e)
+
+theorem Guarded.id (env : Env) : Guarded env id True :=
+  fun _ _ => ⟨Or.inr ⟨trivial, rfl⟩, fun _ => rfl⟩
+
+theorem Guarded.cont {env : Env} {g : Tree → Tree} {D : Prop} (hg : Guarded env g D)
+    {σ : SymState} {k : Tree} (hk : D → Cont env σ k) : Cont env σ (g k) := by
+  intro s hm
+  rcases (hg k (strip s)).1 with h | ⟨hD, h⟩
+  · rw [h]; exact .off _
+  · rw [h]; exact hk hD s hm
+
 /-! ## Jaune's memory and the symbolic memory -/
 
 /-- **Jaune's read of a memory range is the lifter's read** (`readData`), for a memory whose

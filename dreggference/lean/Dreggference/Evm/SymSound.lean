@@ -136,7 +136,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
   · split at h
     · rename_i a rest heq
       cases h
-      exact pop_cont hat heq hlen hk
+      exact (pop_lifts hat heq hlen).cont hk
     · cases h
   · rename_i n
     split at h
@@ -144,9 +144,9 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       split at h
       · rename_i hroom
         cases h
-        refine shuffle_cont (sh := .dup n.val)
+        refine (shuffle_lifts (sh := .dup n.val)
           (σ' := { σ with pc := σ.pc + 1, stack := x :: σ.stack }) hat rfl ?_ (Or.inl hroom) rfl rfl rfl rfl rfl
-          (by simp; omega) hk
+          (by simp; omega)).cont hk
         show ((σ.stack.map (Expr.eval env))[n.val]?).map (· :: σ.stack.map (Expr.eval env)) = _
         rw [List.getElem?_map, hx]
         rfl
@@ -156,9 +156,9 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     split at h
     · rename_i stack hsw
       cases h
-      refine shuffle_cont (sh := .swap n.val)
+      refine (shuffle_lifts (sh := .swap n.val)
         (σ' := { σ with pc := σ.pc + 1, stack := stack }) hat rfl ?_ (Or.inr rfl) rfl rfl rfl rfl rfl
-        (by rw [List.swap_length hsw]; exact hlen) hk
+        (by rw [List.swap_length hsw]; exact hlen)).cont hk
       show List.swap (σ.stack.map (Expr.eval env)) n.val = _
       rw [List.swap_map, hsw]
       rfl
@@ -166,39 +166,39 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
   · split at h
     · rename_i off rest heq
       cases h
-      exact cdl_cont hcfg hat heq hlen hk
+      exact (cdl_lifts hcfg hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i off rest heq
       cases h
-      exact mload_cont hat heq hlen hk
+      exact (mload_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i off x rest heq
       cases h
-      exact mstore_cont hat heq hlen hk
+      exact (mstore_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i off len rest heq
       cases h
-      exact keccak_cont hat heq hlen hk
+      exact (keccak_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i off x rest heq
       cases h
-      exact mstore8_cont hat heq hlen hk
+      exact (mstore8_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i d o n rest heq
       cases h
-      exact calldatacopy_cont hat heq hlen hk
+      exact (calldatacopy_lifts hat heq hlen).cont hk
     · cases h
   · split at h
     · rename_i d o n rest heq
       split at h
       · rename_i c hc
         cases h
-        exact codecopy_cont (hcfg.code c hc) hat heq hlen hk
+        exact (codecopy_lifts (hcfg.code c hc) hat heq hlen).cont hk
       · cases h
     · cases h
   · split at h
@@ -211,7 +211,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       split at h
       · rename_i j hj
         cases h
-        exact returndatacopy_cont hj hat heq hlen hk
+        exact (returndatacopy_lifts hj hat heq hlen).cont hk
       · cases h
     · cases h
   · split at h
@@ -220,7 +220,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
       · cases h
       · rename_i hmiss
         cases h
-        exact mcopy_cont hat (Cfg.avail hcfg hmiss) heq hlen hk
+        exact (mcopy_lifts hat (Cfg.avail hcfg hmiss) heq hlen).cont hk
     · cases h
   · split at h
     · rename_i kx rest heq
@@ -252,20 +252,20 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
     · rename_i a x rest heq
       split at h
       · cases h
-        exact exp_cont hcfg hat heq hlen (by rw [Expr.eval, lit_toNat]) hk
+        exact (exp_lifts hcfg hat heq hlen (by rw [Expr.eval, lit_toNat])).cont hk
       · cases h
-        exact expGuards_cont (byteLen_go_le 32 _) fun hn => exp_cont hcfg hat heq hlen hn hk
+        exact expGuards_cont (byteLen_go_le 32 _) fun hn => (exp_lifts hcfg hat heq hlen hn).cont hk
       · cases h
     · cases h
   · split at h
     · rename_i hroom
       cases h
-      exact msize_cont hat hroom hk
+      exact (msize_lifts hat hroom).cont hk
     · cases h
   · split at h
     · rename_i hroom
       cases h
-      exact pc_cont hat hroom hk
+      exact (pc_lifts hat hroom).cont hk
     · cases h
   · rename_i op _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
     split at h
@@ -289,7 +289,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
           · cases h
           · rename_i hav
             cases h
-            exact op2_cont hcfg (Op2.ofPlain_ne_exp ho) hat hav heq hlen hk
+            exact (op2_lifts hcfg (Op2.ofPlain_ne_exp ho) hat hav heq hlen).cont hk
         · cases h
       · rename_i o ho
         have e := Op1.ofPlain_spec ho
@@ -300,7 +300,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
           · cases h
           · rename_i hav
             cases h
-            exact op1_cont hcfg hat hav heq hlen hk
+            exact (op1_lifts hcfg hat hav heq hlen).cont hk
         · cases h
       · rename_i o ho
         have e := Op3.ofPlain_spec ho
@@ -308,7 +308,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
         split at h
         · rename_i a b c rest heq
           cases h
-          exact op3_cont hat heq hlen hk
+          exact (op3_lifts hat heq hlen).cont hk
         · cases h
       · rename_i e he
         have e' := EnvOp.ofPlain_spec he
@@ -319,7 +319,7 @@ theorem plainStep_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx) {ev : 
           split at h
           · rename_i hroom
             cases h
-            exact env_cont hcfg hat hav hroom hk
+            exact (env_lifts hcfg hat hav hroom).cont hk
           · cases h
       · cases h
 
@@ -463,7 +463,7 @@ theorem lift_cont {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
             split at h
             · rename_i hroom
               obtain ⟨_, _, t', hs, ht', rfl⟩ := andThen_ok h
-              exact push_cont hcfg hat hok hroom (share_cont hs (ih _ t' ht'))
+              exact (push_lifts hcfg hat hok hroom).cont (share_cont hs (ih _ t' ht'))
             · cases h
         | message x =>
           simp only at h
@@ -648,7 +648,7 @@ theorem lift_stuck {env : Env} {cfg : Cfg} (hcfg : cfg.Holds env.ctx)
             split at h
             · rename_i hroom
               obtain ⟨_, _, e, hs, he, rfl⟩ := andThen_error h
-              exact push_cont hcfg hat hok hroom (share_cont hs (ih _ e he k hk))
+              exact (push_lifts hcfg hat hok hroom).cont (share_cont hs (ih _ e he k hk))
             · cases h; exact hk
         | message x =>
           simp only at h
