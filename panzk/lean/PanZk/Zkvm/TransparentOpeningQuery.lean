@@ -2,8 +2,8 @@ import PanZk.Zkvm.TransparentOpeningEntry
 
 /-! # The opening's query phase from the derivation
 
-The open lemma `TransparentOpeningSound.Obligations.stages` and stage `0`'s queries, proved from
-the derivation of the opening's entry.
+Stage `0`'s queries and the calls where the stages' facts (`TransparentOpeningSound.StagesOk`)
+start, proved from the derivation of the opening's entry.
 
 * `obligations_queries`: the entry (`SemVmTranscript.txEntryTail`, merged, with the row's queries)
   reads the deduplicated count `K` at `kCell`, traps unless `K` is at most the number of sampled

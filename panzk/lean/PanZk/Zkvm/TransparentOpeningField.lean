@@ -4,8 +4,8 @@ import Dsig.Spine.BinPcsVerifyEval
 
 /-! # The opening's field half: the column check from the claims region's run
 
-`TransparentOpeningSound.Obligations` assumed the ring-switching column check of the arena's
-claim and proof (`BinPcsVerify.colsOk`). The claims region (`SemVmQueryPhase.colsSrc`, its body
+The ring-switching column check of the arena's claim and proof (`BinPcsVerify.colsOk`) is the
+claims region's run. The claims region (`SemVmQueryPhase.colsSrc`, its body
 `colsProg`) makes it: lane `0`, called by the opening's entry on the first claim's point and lane
 words (`TransparentOpeningEntry.opening_cols`), reads the claim's `bitVars` coordinates and value
 and the proof's 64 lane values from the arena in five-word chunks (`tri_chunks`), folds the lanes
