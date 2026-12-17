@@ -71,16 +71,6 @@ impl Trace {
         }
         let cop: usize = costs.values().sum();
         println!("  output masks before batch={cop} by_family={costs:?}");
-        let shared: usize = slots.iter().map(|r| r.experimental_shared_slots).sum();
-        let arena_saved: usize = slots
-            .iter()
-            .filter(|r| r.family == "arena_link")
-            .map(|r| r.slots - r.experimental_shared_slots)
-            .sum();
-        println!(
-            "  experimental pointer sharing: arena saves {arena_saved} masks, all links save {} (joint hiding open)",
-            cop - shared
-        );
         let layout = self.prog.zk_layout(&shape).map_err(|e| format!("{e:?}"))?;
         Ok((layout, cop))
     }

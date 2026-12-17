@@ -262,31 +262,23 @@ def checkTail (grammars : List Grammar) (route : Route) (mode : FixedPointSemVmV
   let scale ← arenaWordsDyn en last 5
   let lambdaCell ← idx3 v.rhoCell v.bits
   let lambda ← readVal en lambdaCell
-  let upgrade := match mode with | .upgrade _ => true | _ => false
-  if mode == .journal && !route.parent then
-    let mut hits := (← SP.const 0#64)
-    for g in grammars.filter (·.bits == route.width) do
-      let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
-        (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
-      FpBank.checkRegistered g.runs selected v.childCops v.cumCops v.pCops
-        v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
-      hits ← SP.add hits selected
-    SP.trapIf (← SP.neZero (← SP.xor hits en))
-  else if mode == .holPair then
-    FpBank.checkHolBatchPower en v.childCops v.cumCops v.pCops
+  -- The HOL pair's second position takes a parent route for its own region range; it is a leaf.
+  if route.parent && mode != .holPair then
+    FpBank.checkParent en v.childCops v.cumCops v.pCops
       v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
-  else if mode == .parallel then
-    let mut hits := (← SP.const 0#64)
-    for g in grammars.filter (·.bits == route.width) do
-      let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
-        (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
-      FpBank.checkRegisteredWithTwist g.runs selected v.childCops v.cumCops v.pCops
-        v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
-      hits ← SP.add hits selected
-    SP.trapIf (← SP.neZero (← SP.xor hits en))
-  else if route.parent || route.width == 20 || upgrade then
-    FpBank.checkBatchPower route.parent upgrade en v.childCops v.cumCops v.pCops
-      v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+  else
+    -- A leaf route selects its grammar by the authenticated mask and claim counts.
+    let candidates := grammars.filter (·.bits == route.width)
+    unless candidates.isEmpty do
+      let mut hits := (← SP.const 0#64)
+      for g in candidates do
+        let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
+          (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
+        let check := if mode == .parallel then FpBank.checkRegisteredWithTwist else FpBank.checkRegistered
+        check g.runs selected v.childCops v.cumCops v.pCops
+          v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+        hits ← SP.add hits selected
+      SP.trapIf (← SP.neZero (← SP.xor hits en))
   -- The entry has earlier queries, so the batch exponent is positive.
   SP.trapIf (← SP.and en (← SP.xor (← extNonZero lambda)
     (← extNonZero (← SP.extFromWords scale))))
@@ -409,13 +401,27 @@ def grammar (s : String) : Option Grammar := do
   let [bits, queries] :: xs := rows | none
   let runs ← xs.mapM fun row => do
     let [tag, sends, products, claims, checks, header] := row | none
-    guard (tag ≤ 9 && header > 0 && row.all (· < 2^32))
+    guard (tag ≤ 11 && tag != 10 && header > 0 && row.all (· < 2^32))
     return (⟨tag,sends,products,claims,checks,header⟩ : FpBank.Run)
   let some first := runs.head? | none
   guard (first.family == 0 && runs.length ≥ 2 && runs[1]?.map (·.family) == some 1)
   let g : Grammar := ⟨bits,queries,runs⟩
   guard (g.claims > 0 && g.claims < 2^32 && g.masks < 2^32)
   return g
+
+/-- Read the comma-separated grammars a leaf route registers (`-` for none). Each must match
+the route's opening row, and no two may share the mask and claim counts that select them. -/
+def readGrammars (paths : String) (row : Row) : IO (List Grammar) := do
+  if paths == "-" then return []
+  let mut gs : List Grammar := []
+  for path in paths.splitOn "," do
+    let some g := grammar (← IO.FS.readFile path) | throw (IO.userError s!"invalid grammar {path}")
+    unless g.bits == row.bitVars && g.queries == row.queries do
+      throw (IO.userError s!"grammar {path} does not match the {row.bitVars}-bit schedule")
+    if gs.any (fun p => p.masks == g.masks && p.claims == g.claims) then
+      throw (IO.userError "ambiguous grammars")
+    gs := gs ++ [g]
+  return gs
 
 def emitJournal (dest : String) (paths schedules : List String) (positional : Bool) : IO Unit := do
   let mut gs : List Grammar := []
@@ -447,9 +453,13 @@ def emitJournal (dest : String) (paths schedules : List String) (positional : Bo
 
 end PanZk.Zkvm.FpPcs
 
-/-- Emit a book for a native Qrom148 slab at the supplied query count.
-For the sequential counter leaf run from panzk/lean with
-`lake env lean -j2 --run PanZk/Zkvm/FpPcs.lean /tmp/dww-pcs 20 190`.
+/-- Emit a book for a native Qrom148 slab at the supplied query count, from the built
+`panzk-fp-pcs-emit`. The sequential counter leaf's book:
+`--positional --inline DIR 20 190 counter.txt [parentBits/queries ...]`; the HOL pair's and the
+reflected upgrade's: `--hol-pair DIR grammar.txt`, `--upgrade DIR grammar.txt`. Each leaf grammar
+is the one the verifier's recorder writes for the leaf's proofs (`SemVmProgram::registered_grammar`:
+`sem_vm::ordinals::tests::counter_registered_grammar`,
+`fixed_point_recursion::hol_pair::grammar`, `fixed_point_recursion::upgrade::produce`).
 The Rust harness checks the plan against the concrete opening.
 The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
@@ -464,15 +474,7 @@ def main (args : List String) : IO Unit := do
     let [_, dest, bits, queries, grammarPaths, sourcePath] := args
       | throw (IO.userError "expected --parallel directory bits queries grammar[,grammar...] source.txt")
     let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
-    let mut registered : List PanZk.Zkvm.FpPcs.Grammar := []
-    for path in grammarPaths.splitOn "," do
-      let some g := PanZk.Zkvm.FpPcs.grammar (← IO.FS.readFile path)
-        | throw (IO.userError s!"invalid parallel grammar {path}")
-      unless g.bits == row.bitVars && g.queries == row.queries do
-        throw (IO.userError "parallel grammar does not match PCS schedule")
-      if registered.any (fun p => p.masks == g.masks && p.claims == g.claims) then
-        throw (IO.userError "ambiguous parallel grammars")
-      registered := registered ++ [g]
+    let registered ← PanZk.Zkvm.FpPcs.readGrammars grammarPaths row
     PanZk.Zkvm.FpPcs.emit dest row (Nat.log2 (row.queries + 1) + 1) false true
     let some specs := PanZk.Zkvm.FpPcs.sourceSpecs (← IO.FS.readFile sourcePath)
       | throw (IO.userError s!"invalid receiver source table {sourcePath}")
@@ -491,24 +493,32 @@ def main (args : List String) : IO Unit := do
     return
   let pair := args.head? == some "--hol-pair"
   if pair || args.head? == some "--upgrade" then
-    let [_, dest] := args | throw (IO.userError "expected --hol-pair or --upgrade and directory")
+    let [_, dest, grammarPath] := args
+      | throw (IO.userError "expected --hol-pair or --upgrade, directory and the leaf grammar")
     let row ← if pair then PanZk.Zkvm.FpPcs.parseRow "27" "187"
       else PanZk.Zkvm.FpPcs.parseRow "31" "186"
+    let gs ← PanZk.Zkvm.FpPcs.readGrammars grammarPath row
     PanZk.Zkvm.FpPcs.emit dest row 8 false true
-    -- Both HOL proofs use the same parameters and different Shift(0)
-    -- origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
-    let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair positional
-      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913) positional
+    -- Both HOL proofs use the same parameters, grammar included, and different
+    -- Shift(0) origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
+    let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair positional gs
+      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913) positional gs
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
     return
   let linked := args.head? == some "--linked"
   let integrated := args.head? == some "--inline"
   let dest :: bits :: queries :: extra := if linked || integrated then args.tail else args
-    | throw (IO.userError "expected [--linked|--inline] directory bits queries [parentBits/queries ...]")
+    | throw (IO.userError "expected [--linked|--inline] directory bits queries [grammar[,grammar...]|- parentBits/queries ...]")
+  let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
+  -- `--inline` names the leaf's grammars (`-` for none) before the predecessor rows.
+  let (gs, extra) ← if integrated then
+      match extra with
+      | paths :: rest => pure (← PanZk.Zkvm.FpPcs.readGrammars paths row, rest)
+      | [] => throw (IO.userError "--inline needs the leaf grammars or -")
+    else pure ([], extra)
   unless integrated || extra.isEmpty do
     throw (IO.userError "predecessor rows require --inline")
-  let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
   let mut parents : List Dsig.ConcreteSecurity.BinPcsPlan.Row := []
   for pair in extra do
     let [b,q] := pair.splitOn "/" | throw (IO.userError "expected parentBits/queries")
@@ -519,6 +529,6 @@ def main (args : List String) : IO Unit := do
   for r in row :: parents do
     PanZk.Zkvm.FpPcs.emit dest r (Nat.log2 (r.queries + 1) + 1) linked (integrated && !extra.isEmpty)
   if integrated then
-    let book := PanZk.Zkvm.FpPcs.inlineBook row parents .transition positional
+    let book := PanZk.Zkvm.FpPcs.inlineBook row parents .transition positional gs
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"

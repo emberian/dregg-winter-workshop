@@ -74,8 +74,8 @@ Use the [recursive guest emitter](fp-pcs.md) with and without
 `--positional` and register the corresponding book for each run.
 
 ```sh
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --hol-pair "$D/pair-pos"
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --upgrade "$D/upgrade-pos"
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --hol-pair "$D/pair-pos" "$W/grammar.txt"
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --positional --upgrade "$D/upgrade-pos" "$W/grammar.txt"
 ```
 
 The Lean module also checks the graph and guard fixtures at elaboration.

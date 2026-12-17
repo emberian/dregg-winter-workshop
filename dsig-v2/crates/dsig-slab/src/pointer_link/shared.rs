@@ -1,4 +1,5 @@
-//! Experimental second-stage reduction. All host row finals must already be
+//! Second-stage reduction shared by all segments of a link (Lean
+//! `Dsig.Spine.SharedLinkBatch`). All host row finals must already be
 //! absorbed. Each segment gets its own coefficient challenge and independent
 //! outer mix. A smaller dot product enters exactly when its low variables can
 //! bind the remaining challenge suffix. Dummy variables cancel in char 2.

@@ -45,40 +45,62 @@ fn frontier(goal: &BinDigest) -> ([u64; 4], [u64; 4]) {
     zolean_frontier(&THEORY, fold_bus_port_commits(&[]), goal, 0)
 }
 
+/// The registered HOL proof for bound `n`: its statement, proof, post state, goal and size.
+fn input(n: u32) -> (SemVmStatement, SemVmZkProof, [u64; 4], BinDigest, usize) {
+    let leaf = zkhol_semvm_program();
+    let bytes = fs::read(location(&format!("{n}.zolean"))).unwrap();
+    let c = ZoleanCert::from_bytes(&bytes).unwrap();
+    assert_eq!(c.to_bytes(), bytes);
+    assert_eq!(c.book_digest, *leaf.book_digest());
+    assert_eq!(c.domain, ZoleanDomain::ZkHol);
+    assert_eq!(c.entry_mode, ZoleanEntryMode::Theorem);
+    assert_eq!(c.env_root, THEORY);
+    assert_eq!(c.entry_arg0, 2);
+    assert!(c.bus_port_commits.is_empty() && c.smooth_bucket.is_none());
+    let ZoleanProof::Zk(pf) = c.proof else {
+        panic!("expected a hiding proof")
+    };
+    let (a, b) = frontier(&c.goal_expr_hash);
+    let st = SemVmStatement {
+        entry_region: 0,
+        arg0: 2,
+        arg1: 0,
+        pre_root: a,
+        fuel_limit: c.fuel_limit,
+        ret0: c.ret0,
+        fuel_out: c.fuel_remaining,
+        outcome: SemOutcome::Ok,
+        settled_root: join(a, b),
+        args: Vec::new(),
+        outs: Vec::new(),
+    };
+    (st, pf, b, c.goal_expr_hash, bytes.len())
+}
+
+/// Writes the run grammar both registered HOL proofs share as `grammar.txt`, the leaf grammar of
+/// `panzk-fp-pcs-emit --hol-pair DIR grammar.txt`.
+#[test]
+#[ignore = "requires two registered HOL proofs"]
+fn grammar() {
+    let leaf = zkhol_semvm_program();
+    let profile = BUDGET.node_zk_profile().unwrap();
+    let [a, b] = BOUNDS.map(|n| {
+        let (st, pf, ..) = input(n);
+        leaf.registered_grammar(&st, &pf, profile).unwrap()
+    });
+    assert_eq!(a, b, "the pair book registers one grammar for both positions");
+    fs::File::create_new(location("grammar.txt"))
+        .unwrap()
+        .write_all(a.as_bytes())
+        .unwrap();
+}
+
 #[test]
 #[ignore = "requires two registered HOL proofs"]
 fn wrap() {
     let verifier = registry();
     let leaf = zkhol_semvm_program();
-    let inputs = BOUNDS.map(|n| {
-        let bytes = fs::read(location(&format!("{n}.zolean"))).unwrap();
-        let c = ZoleanCert::from_bytes(&bytes).unwrap();
-        assert_eq!(c.to_bytes(), bytes);
-        assert_eq!(c.book_digest, *leaf.book_digest());
-        assert_eq!(c.domain, ZoleanDomain::ZkHol);
-        assert_eq!(c.entry_mode, ZoleanEntryMode::Theorem);
-        assert_eq!(c.env_root, THEORY);
-        assert_eq!(c.entry_arg0, 2);
-        assert!(c.bus_port_commits.is_empty() && c.smooth_bucket.is_none());
-        let ZoleanProof::Zk(pf) = c.proof else {
-            panic!("expected a hiding proof")
-        };
-        let (a, b) = frontier(&c.goal_expr_hash);
-        let st = SemVmStatement {
-            entry_region: 0,
-            arg0: 2,
-            arg1: 0,
-            pre_root: a,
-            fuel_limit: c.fuel_limit,
-            ret0: c.ret0,
-            fuel_out: c.fuel_remaining,
-            outcome: SemOutcome::Ok,
-            settled_root: join(a, b),
-            args: Vec::new(),
-            outs: Vec::new(),
-        };
-        (st, pf, b, c.goal_expr_hash, bytes.len())
-    });
+    let inputs = BOUNDS.map(input);
     let children = inputs
         .each_ref()
         .map(|(st, pf, b, _, _)| FixedPointChildInput::Leaf {

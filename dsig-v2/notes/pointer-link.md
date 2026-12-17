@@ -687,13 +687,14 @@ in about 0.83M products and 59k permutations with a proof of about 0.7 MB): 855,
 Not done: the same change for the adjacent and static links (values per port and column) and
 for the permutations in place (25 values per port and boundary); the hiding link.
 
-## Experiment with one segment sumcheck per link
+## One segment sumcheck per link
 
-`PointerLinkCo::experimental_shared_batches()` keeps the index, target batches,
+`PointerLinkCo::shared_batches()` keeps the index, target batches,
 host row sumchecks and their finals. It changes the transcript domain and defers
 the host and pointer segment batches until **all** row finals are absorbed.
-In a test build of SemVM, `DSIG_SHARED_ARENA=1` selects this only for the
-hiding Arena link. Both sides must choose the same mode before allocating pads.
+SemVM runs every pointer link, hiding and transparent, in this mode. Both sides
+choose it before allocating pads. Lean `Dsig.Spine.SharedLinkBatch.shared_link_batch_sound`
+proves the error bound below for the stage as `shared::verify` runs it.
 
 For each segment group $g$, draw independent challenges $b_g$ and $c_g$.
 Use $b_g$ in the existing power batch over that segment's linear claims to
@@ -736,5 +737,5 @@ Run from the repository root with a warm test build.
 
 ```sh
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-slab --lib -- pointer_link::tests
-DSIG_THREADS=2 DSIG_SHARED_ARENA=1 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- gigacircuit_sparse_ram_qrom148 --nocapture
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- gigacircuit_sparse_ram_qrom148 --nocapture
 ```

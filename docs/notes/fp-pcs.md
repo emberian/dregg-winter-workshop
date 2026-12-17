@@ -57,10 +57,11 @@ below. Producer, wrapper and receiver are independent processes; the
 receiver sees only the book and the parent, copied to a cold directory.
 
 ```sh
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --upgrade "$D/upgrade"
-W="$D/upgrade-run"; mkdir -p "$W/cold"; cp "$D/upgrade/fp_with_leaf.sembook" "$W/cold/"
+W="$D/upgrade-run"; mkdir -p "$W/cold"
 t() { "$TEST_BINARY" --ignored --exact "fixed_point_recursion::upgrade::$1" --nocapture --test-threads=1; }
-DWW_UPGRADE_DIR="$W" t produce
+DWW_UPGRADE_DIR="$W" t produce   # also writes the leaf's run grammar, grammar.txt
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --upgrade "$D/upgrade" "$W/grammar.txt"
+cp "$D/upgrade/fp_with_leaf.sembook" "$W/cold/"
 DWW_UPGRADE_DIR="$W" DWW_FP_PCS_INLINE="$D/upgrade" t wrap   # prints guest_openings=1
 cp "$W/upgrade.fp" "$W/cold/"
 DWW_UPGRADE_DIR="$W/cold" DWW_FP_PCS_INLINE="$W/cold" t reopen
@@ -121,13 +122,15 @@ directory for the cold check.
 
 ```sh
 article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --hol-pair "$D/pair"
 cargo build --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
-W="$D/pair-run"; mkdir -p "$W/cold"; cp "$D/pair/fp_with_leaf.sembook" "$W/cold/"
+W="$D/pair-run"; mkdir -p "$W/cold"
 for b in 2026 2033; do
   /usr/bin/time -l target/debug/examples/hol_library --prime-at-least $b --guest "$W/$b.zolean" "$article"
 done
 t() { /usr/bin/time -l "$TEST_BINARY" --ignored --exact "fixed_point_recursion::hol_pair::$1" --nocapture --test-threads=1; }
+DWW_HOL_DIR="$W" t grammar   # the run grammar both proofs share, grammar.txt
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --hol-pair "$D/pair" "$W/grammar.txt"
+cp "$D/pair/fp_with_leaf.sembook" "$W/cold/"
 DWW_HOL_DIR="$W" DWW_FP_PCS_INLINE="$D/pair" t wrap   # prints guest_openings=2
 cp "$W/pair.fp" "$W/cold/"
 DWW_HOL_DIR="$W/cold" DWW_FP_PCS_INLINE="$W/cold" t reopen
@@ -302,9 +305,10 @@ reject the last experimental receipt.
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d /tmp/fp-guest.XXXXXXXX)
 (cd panzk/lean && lake build panzk-fp-pcs-emit)
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190 28/187 31/186 32/186
 cargo test --locked -j2 -p panzk-zkvm --no-default-features --lib --no-run
 TEST_BINARY=...   # the "unittests src/lib.rs" executable printed above
+DWW_WRITE_GRAMMARS="$D" "$TEST_BINARY" --ignored --exact sem_vm::ordinals::tests::counter_registered_grammar
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190 "$D/counter.txt" 28/187 31/186 32/186
 mkdir "$D/cold"; cp "$D/fp_with_leaf.sembook" "$D/cold/"
 t() { "$TEST_BINARY" --ignored --exact "$1" --nocapture --test-threads=1; }
 for n in 1 2 3 4 5; do
@@ -446,8 +450,12 @@ Run under the workshop Lean and Cargo locks. The emitter is the
 D=$(mktemp -d /tmp/fp-pcs.XXXXXXXX)
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 (cd panzk/lean && lake build panzk-fp-pcs-emit)
-panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190
+DWW_WRITE_GRAMMARS="$D" "$TEST_BINARY" --ignored --exact sem_vm::ordinals::tests::counter_registered_grammar
+panzk/lean/.lake/build/bin/panzk-fp-pcs-emit --inline "$D" 20 190 "$D/counter.txt"
 ```
+
+The last argument before any predecessor rows names the leaf's run grammars (`-` for none):
+the counter's, written by the verifier's recorder (`SemVmProgram::registered_grammar`).
 
 The Qrom148 schedule reuses the Qrom128 folds,
 sets target tag 3 and recomputes the query count. The emitter takes

@@ -1414,11 +1414,12 @@ impl PointerLinkCo {
         Ok(co)
     }
 
-    /// Experimental transcript with one ragged sumcheck for all host and
-    /// pointer segment claims. Both parties must select it in advance.
-    /// This changes the challenge schedule and masking budget. A joint
-    /// soundness and hiding analysis is still outstanding.
-    pub fn experimental_shared_batches(mut self) -> Self {
+    /// One ragged sum-check for all host and pointer segment claims in place of a claim batch
+    /// per segment ([`shared`]). Both parties select it in advance; it changes the challenge
+    /// schedule and the masking budget. Lean `Dsig.Spine.SharedLinkBatch.shared_link_batch_sound`
+    /// bounds the accepting coins by `(Σ_s (K_s − 1) + E + 2n) / |S|` (`E` segments, host then
+    /// pointer per group, `K_s` claims in segment `s`, `n` variables); SemVM runs every link so.
+    pub fn shared_batches(mut self) -> Self {
         self.shared_batches = true;
         self
     }

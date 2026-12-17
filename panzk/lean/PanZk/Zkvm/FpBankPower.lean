@@ -1,6 +1,9 @@
 import PanZk.Zkvm.FpRaggedCore
 
-/-! Query ordinals in the registered counter, reflected upgrade and HOL leaves. -/
+/-! Query ordinals of a registered leaf's hidden runs. The runs come from a grammar the
+verifier's recorder wrote for the leaf (`SemVmProgram::registered_grammar`), never from
+counts copied by hand: the counter, reflected upgrade, HOL, journal and q22 leaves all
+register theirs so. -/
 namespace PanZk.Zkvm.FpBank
 
 open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmQueryPhase
@@ -19,37 +22,6 @@ structure Run where
 
 def Run.slots (r : Run) := max 1 (r.sends + 3 * r.products)
 def Run.queries (r : Run) := r.checks + 2 * r.products
-
-/-- PointerLinkCo without shared batches. One target index check, two
-share sums, one row check per host, and one batch per lifted claim. -/
-private def pointer (sends hosts targets chunks : Nat) : Run :=
-  let claims := targets + 2 * hosts
-  ⟨3, sends, 1 + 2 * hosts * chunks, claims, 3 + hosts + claims, 1⟩
-
-private inductive Profile where
-  | counter
-  | upgrade
-  | hol
-
-private def leafRuns (profile : Profile) : List Run :=
-  let entry : Run := ⟨0, 56, 1, 1, 2, 2⟩
-  let regions (sends k : Nat) : Run := ⟨1, sends, k, k, 1 + k, 2⟩
-  let simd (sends : Nat) : Run := ⟨6, sends, 1, 1, 2, 7⟩
-  let wiring : Run := ⟨8, 24, 0, 1, 2, 43⟩
-  match profile with
-  | .hol =>
-    [entry, regions 428 11, simd 106, pointer 1211 12 1 3,
-      pointer 405 4 1 2, pointer 1023 8 11 2, wiring]
-  | .upgrade =>
-    [entry, regions 536 14, simd 118, pointer 2223 15 1 5,
-      pointer 829 7 1 3, pointer 2210 14 14 4, wiring]
-  | .counter =>
-    [entry, regions 59 1, pointer 122 2 1 1, pointer 84 1 1 1,
-      simd 79, ⟨7, 66, 0, 2, 2, 1⟩, wiring]
-
-#guard ((leafRuns .counter).map Run.queries).sum == 49
-#guard ((leafRuns .upgrade).map Run.queries).sum == 800
-#guard ((leafRuns .hol).map Run.queries).sum == 384
 
 private def word (n : Nat) : SP Nat := SP.const (BitVec.ofNat 64 n)
 
@@ -132,12 +104,8 @@ private def checkSchedule (parent : Bool) (runs : List Run) (extraFamily : Optio
       ([← word expectedCops, ← word (runs.map Run.claims).sum, ← addC batchSlots slots,
         cursor] ++ (← SP.extToWords power))))
 
-/-- The sequential register chooses counter or reflected upgrade at emission. -/
-def checkBatchPower (parent upgrade : Bool) :=
-  checkSchedule parent (leafRuns (if upgrade then .upgrade else .counter)) none
-
-/-- Both positions in the pair carry a HOL leaf, with independent banks. -/
-def checkHolBatchPower := checkSchedule false (leafRuns .hol) none
+/-- A predecessor child: only the relative scale at its terminal channel seal. -/
+def checkParent := checkSchedule true [] none
 
 /-- The verifier selects the entire run grammar before emission. -/
 def checkRegistered (runs : List Run) := checkSchedule false runs none

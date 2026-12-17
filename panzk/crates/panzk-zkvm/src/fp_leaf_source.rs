@@ -36,7 +36,16 @@ pub(super) fn check_receiver_source_table(
     program: &SemVmProgram,
     table: &[u8],
 ) -> Result<(), SemVmError> {
-    let mut expected = format!("{}\n", program.regions().len());
+    if table != receiver_source_table(program).as_bytes() {
+        return Err(SemVmError::InvalidProgram("receiver leaf source table does not match registered program".into()));
+    }
+    Ok(())
+}
+
+/// The receiver source table of `program`: its region count, then per region its ordinal, row
+/// and segment variables and the six words of each of its wiring and constant matrix ids.
+fn receiver_source_table(program: &SemVmProgram) -> String {
+    let mut table = format!("{}\n", program.regions().len());
     for (ordinal, region) in program.regions().iter().enumerate() {
         let system = &region.system;
         let mut words = vec![
@@ -48,13 +57,10 @@ pub(super) fn check_receiver_source_table(
                    WordSystemConstOracle::new(system).matrix_id()] {
             words.extend(id.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap())));
         }
-        expected.push_str(&words.iter().map(u64::to_string).collect::<Vec<_>>().join(" "));
-        expected.push('\n');
+        table.push_str(&words.iter().map(u64::to_string).collect::<Vec<_>>().join(" "));
+        table.push('\n');
     }
-    if table != expected.as_bytes() {
-        return Err(SemVmError::InvalidProgram("receiver leaf source table does not match registered program".into()));
-    }
-    Ok(())
+    table
 }
 
 /// Prover witness values for the registered source row. The emitted book
@@ -182,8 +188,33 @@ pub(super) fn build_leaf_source_descriptor(
 #[test]
 fn q22_receiver_source_registration_rows() {
     let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program().unwrap();
+    // `DWW_WRITE_SOURCE=<file>` records the table of the shard book compiled into this crate,
+    // the `source.txt` input of `panzk-fp-pcs-emit --positional --parallel`.
+    if let Some(path) = std::env::var_os("DWW_WRITE_SOURCE") {
+        std::fs::write(path, receiver_source_table(program)).unwrap();
+    }
     check_receiver_source_table(program,
         include_bytes!("../artifacts/sem_vm/fp_parallel_q22/source.txt")).unwrap();
+}
+
+/// Writes the run grammars of the two registered q22 leaf shapes (shards 0 and 3 of
+/// `q22_registered_fixture`, Qrom148) as `grammar0.txt` and `grammar3.txt` into
+/// `DWW_WRITE_GRAMMARS`, the inputs of `panzk-fp-pcs-emit --positional --parallel`.
+#[cfg(test)]
+#[test]
+#[ignore = "proves two q22 leaves; writes the registered grammars"]
+fn q22_registered_grammars() {
+    let dir = std::path::PathBuf::from(std::env::var_os("DWW_WRITE_GRAMMARS").expect("DWW_WRITE_GRAMMARS"));
+    let program = crate::gigacircuit_ram::embedded_gigacircuit_shard_program().unwrap();
+    let profile = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
+    for shard in [0usize, 3] {
+        let exec = crate::gigacircuit_ram::q22_registered_leaf_execution(shard).unwrap();
+        let proof = program
+            .prove(&exec, &crate::sem_vm::SemProveOptions::new(crate::sem_vm::SemHidingPolicy::new(profile), [0x42; 32]))
+            .unwrap();
+        let grammar = program.registered_grammar(&exec.statement, &proof, profile).unwrap();
+        std::fs::write(dir.join(format!("grammar{shard}.txt")), grammar).unwrap();
+    }
 }
 
 /// Parents whose changed leaf source descriptors the registered book refused.

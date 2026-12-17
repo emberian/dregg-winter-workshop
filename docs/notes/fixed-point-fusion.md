@@ -97,12 +97,11 @@ and addresses the existing absorbed singleton point (stride five) or folded
 challenge squeezes (stride eighteen). The source equality calculation uses
 that view directly. The earlier comparison against a fresh point copy is gone.
 
-On the updated book the standard Arena section used 86,784 bytes. With
-`DSIG_SHARED_ARENA=1` the experimental common rounds used 60,264 bytes.
+On the updated book the per-segment Arena section used 86,784 bytes; with the
+shared rounds SemVM now always runs, 60,264 bytes.
 The shared run measured 759,096 bytes for the extra Everyday80 proof and
 951,104 bytes for the Qrom148 public receipt. See the
-[paired accounting](../foundations/workshop-report-dec15.md). Keep this
-experiment opt-in pending joint hiding analysis.
+[paired accounting](../foundations/workshop-report-dec15.md).
 
 ## Recursive source binding
 
