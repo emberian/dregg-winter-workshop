@@ -151,6 +151,7 @@ impl Cursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
     const PROOF: &[u8] = include_bytes!("../../../tests/fixtures/solana-fill-evidence/v4-fill.bin");
 
     #[test]
@@ -205,5 +206,98 @@ mod tests {
         assert_eq!(prev.check_target(PROOF), Err("wrong historical block"));
         assert!(tip.advance(&[]).is_err());
         assert!(tip.advance(&publication[..publication.len() - 1]).is_err());
+    }
+
+    fn rlp_prefix(out: &mut Vec<u8>, short: u8, len: usize) {
+        if len <= 55 {
+            out.push(short + len as u8);
+        } else {
+            let be = len.to_be_bytes();
+            let skip = be.iter().take_while(|&&b| b == 0).count();
+            out.push(short + 55 + (be.len() - skip) as u8);
+            out.extend_from_slice(&be[skip..]);
+        }
+    }
+
+    fn rlp_list(fields: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for f in fields {
+            if !(f.len() == 1 && f[0] < 0x80) {
+                rlp_prefix(&mut body, 0x80, f.len());
+            }
+            body.extend_from_slice(f);
+        }
+        let mut out = Vec::new();
+        rlp_prefix(&mut out, 0xc0, body.len());
+        out.extend(body);
+        out
+    }
+
+    fn rlp_number(n: u64) -> Vec<u8> {
+        let be = n.to_be_bytes();
+        be[be.iter().take_while(|&&b| b == 0).count()..].to_vec()
+    }
+
+    /// Sixty-four synthetic descendants of the Osaka V5 receipt's header,
+    /// newest first, walked one page at a time and resumed from the encoded
+    /// cursor after every step.
+    #[test]
+    fn sixty_four_descendants_resume_after_every_step() {
+        const V5: &[u8] = include_bytes!("../../../tests/fixtures/solana-fill-evidence/v5-fill.bin");
+        let pin = include_bytes!("../../../tests/fixtures/solana-fill-evidence/v5-pin.bin");
+        let query = execution_header(V5).unwrap();
+        assert_eq!(&pin[..32], &keccak256_hash(query)[..]);
+
+        let mut fields = Vec::new();
+        let mut body = Item::parse(query).unwrap().body;
+        while !body.is_empty() {
+            fields.push(Item::take(&mut body).unwrap().bytes().unwrap().to_vec());
+        }
+        assert_eq!(fields.len(), 21);
+        assert_eq!(rlp_list(&fields), query);
+
+        let mut digest = keccak256_hash(query);
+        let mut chain = Vec::new();
+        for _ in 0..64 {
+            fields[0] = digest.to_vec();
+            fields[8] = rlp_number(integer(&fields[8]).unwrap() + 1);
+            fields[11] = rlp_number(integer(&fields[11]).unwrap() + 12);
+            let h = rlp_list(&fields);
+            digest = keccak256_hash(&h);
+            chain.insert(0, h);
+        }
+        let mut tip_pin = pin.to_vec();
+        tip_pin[..32].copy_from_slice(&digest);
+        let start = Cursor::new([9; 32], Checkpoint::decode(&tip_pin).unwrap());
+        let all = chain.concat();
+
+        let finish = start.advance(&all).unwrap();
+        finish.check_target(V5).unwrap();
+        assert_eq!(super::super::verify(&finish.pin, V5).unwrap().index, 5);
+        assert_eq!(finish.advance(&all), Err("ancestry budget"));
+
+        let mut c = start;
+        let mut used = 0;
+        for (i, h) in chain.iter().enumerate() {
+            used += h.len();
+            c = c.advance(h).unwrap();
+            let bytes = c.encode();
+            assert_eq!(&bytes[72..132], &pin[32..]);
+            let resumed = Cursor::decode(&bytes).unwrap();
+            assert_eq!(resumed, c);
+            let end = if used == all.len() {
+                resumed
+            } else {
+                resumed.advance(&all[used..]).unwrap()
+            };
+            assert_eq!(end, finish);
+            assert_eq!(c.check_target(V5).is_ok(), i == 63);
+        }
+        assert_eq!(c, finish);
+        for range in [132..140, 140..148, 40..72] {
+            let mut changed = c.encode();
+            changed[range].fill(0);
+            assert!(Cursor::decode(&changed).unwrap().check_target(V5).is_err());
+        }
     }
 }

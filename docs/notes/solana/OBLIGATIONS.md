@@ -18,15 +18,13 @@ where stronger reasoning stops and the consumer that needs it.
 
 ## Reproduce the implementation comparisons
 
-The [recovery check](../check-recovery.sh) includes both new Lean modules.
-For the focused checks, use a warm workshop build and the pinned Lean,
-Rust and Foundry tools. From the workshop root run
+The [recovery check](../check-recovery.sh) includes both new Lean modules
+and feeds the ShortReceipt vectors to the SDK test. The cursor walk is a
+dreggference-wire cargo test:
 
 ```sh
-docs/notes/check-short-receipt.sh
-# Choose a current dreggference_wire build with alloc or fill-evidence.
-WIRE_RLIB=/absolute/path/to/libdreggference_wire-HASH.rlib \
-  python3 -B docs/notes/check-cursor-replay.py
+docs/notes/check-recovery.sh
+cargo test --locked -j4 -p dreggference-wire --lib -- solana_fill::evidence::history
 ```
 
 The lease check generates **30,464** observations from the executable
@@ -41,10 +39,10 @@ on a depth-12 tree with absent, spent and unknown markers. The
 `entitlement` theorem links the observed index to ownership, positive
 amount, conservation and unspentness given the authenticated record,
 owner/path correspondence and a sound negative spent lookup.
-The [cursor comparison](../check-cursor-replay.py) uses a real Osaka V5
-receipt and 64 synthetic descendants, compares every byte of all 64 Rust
-states and checks resumption after each step. These finite comparisons
-are regression tests. The quantified proofs are about the Lean functions.
+The [cursor test](../../../dreggference/crates/dreggference-wire/src/solana_fill/evidence/history.rs)
+`sixty_four_descendants_resume_after_every_step` uses a real Osaka V5
+receipt and 64 synthetic descendants and checks resumption from the encoded
+cursor after each step. These finite comparisons are regression tests. The quantified proofs are about the Lean functions.
 
 ## Can a restart reverse an economic decision?
 
