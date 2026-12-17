@@ -282,4 +282,61 @@ theorem tri_transpose64 (E : Env) (a0 : List Nat) :
 
 #assert_std_axioms eval_srl stgN_succ done_step tri_transpose64
 
+/-! ## The 64 lane words of a limb -/
+
+open PanZk.Zkvm.TransparentReplay (cellWord)
+
+theorem srl1_eq (w : BitVec 64) : w >>> 1 = BitVec.ofNat 64 (w.toNat / 2) := by
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_ushiftRight, BitVec.toNat_ofNat, Nat.shiftRight_eq_div_pow, Nat.pow_one,
+    Nat.mod_eq_of_lt (by have := w.isLt; omega)]
+
+/-- **The lane words** of limb `l` (`E.w l`): each `u` of `us` read from cell `cbv + 3 u` and the
+next, word `l`. -/
+theorem tri_laneWords (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (one l base : Nat) (cbv : BitVec 64)
+    (hone : ∀ n e, R n e → one < n ∧ E.w one = 1#64 ∧ l < n ∧ base < n ∧ E.w base = cbv + (E.w l >>> 1)) :
+    ∀ us : List Nat, Tri E R (us.mapM fun u => do
+        let c ← addC base (3 * u)
+        let (x, y) ← SP.consRead one c
+        SP.mux l y x)
+      (fun ws n e => R n e ∧ ws.length = us.length ∧ (∀ x ∈ ws, x < n) ∧
+        ∀ k (hk : k < us.length), E.w (ws.getD k 0) = cellWord E.heap (cbv + BitVec.ofNat 64 (3 * us[k])) (E.w l).toNat)
+  | [] => tri_ret E [] fun _ _ h => ⟨h, rfl, fun _ hy => absurd hy List.not_mem_nil,
+      fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
+  | u :: us => by
+    rw [List.mapM_cons]
+    let Fu : Nat → Prop := fun w => E.w w = cellWord E.heap (cbv + BitVec.ofNat 64 (3 * u)) (E.w l).toNat
+    refine tri_bind E (R := fun w n e => R n e ∧ w < n ∧ Fu w) ?_ fun w => ?_
+    · refine tri_bind E (tri_conseq E (TransparentOpeningField.tri_addC E R hR base (3 * u))
+        (fun n e h => ⟨h, (hone n e h).2.2.2.1⟩) fun _ _ _ h => h) fun c => ?_
+      refine tri_bind E (tri_consRead E _ one c) fun xy => ?_
+      obtain ⟨x, y⟩ := xy
+      try dsimp only
+      refine tri_conseq E (tri_mux E _ l y x) (fun _ _ h => h) fun w n e ⟨⟨⟨hRn, hc, hcw⟩, hy, hn, hrd⟩, hn2, hw⟩ => ?_
+      try dsimp only at hy hn hrd
+      obtain ⟨h1, hw1, hl, hb, hbw⟩ := hone _ _ hRn
+      obtain ⟨hx0, hy0⟩ := hrd (by omega) (by omega) (by rw [hw1]; rfl)
+      refine ⟨hR _ _ _ _ (by omega) (Nat.le_refl _) hRn, by omega, ?_⟩
+      show E.w w = cellWord E.heap (cbv + BitVec.ofNat 64 (3 * u)) (E.w l).toNat
+      have haddr : E.w c = cbv + BitVec.ofNat 64 (3 * u) + BitVec.ofNat 64 ((E.w l).toNat / 2) := by
+        rw [hcw, hbw, srl1_eq, BitVec.add_assoc, BitVec.add_assoc, BitVec.add_comm (BitVec.ofNat 64 _)]
+      rw [hw (by omega) (by omega) (by omega), hx0, hy0, haddr]
+      unfold cellWord
+      rw [BitVec.getLsbD, Nat.testBit_zero]
+      by_cases h2 : (E.w l).toNat % 2 = 1
+      · simp [h2]
+      · simp [h2, show (E.w l).toNat % 2 = 0 by omega]
+    · have hm : Mono fun n e => R n e ∧ w < n ∧ Fu w := fun n e n' e' hn he ⟨h1, h2, h3⟩ =>
+        ⟨hR n e n' e' hn he h1, by omega, h3⟩
+      refine tri_bind E (tri_laneWords E _ hm one l base cbv (fun n e h => hone n e h.1) us) fun ws => ?_
+      refine tri_ret E _ fun n e ⟨⟨hR', hw, hwv⟩, hl, hws, hk⟩ => ⟨hR', by simp [hl], fun y hy => ?_, fun k hk' => ?_⟩
+      · rcases List.mem_cons.mp hy with rfl | hy
+        · exact hw
+        · exact hws y hy
+      · cases k with
+        | zero => exact hwv
+        | succ k => exact hk k (by simp at hk'; omega)
+
+#assert_std_axioms srl1_eq tri_laneWords
+
 end PanZk.Zkvm.TransparentOpeningSig
