@@ -68,7 +68,7 @@ name = "WorkshopNotes"
 srcDir = "notes"
 roots = [
   "ActionCut", "AtomicPayouts", "BinaryInner", "BoundaryReuse", "BranchBudget",
-  "CarryFusion", "ClusterPacking", "CounterContinuity", "CounterSheetpan", "CursorReplay",
+  "CarryFusion", "ClusterPacking", "CounterContinuity", "CursorReplay",
   "DelegatedChoice", "DurableEffect", "EndpointInduction", "EscrowVectors", "EscrowWindow",
   "FinalityCut", "HistoryQuery", "LeasePartition", "MergedFrame", "MergedSiblingTape",
   "MeterRecovery", "MinimalRecovery", "ObservationBatch", "OrderRecovery", "ParticipantRecovery",
