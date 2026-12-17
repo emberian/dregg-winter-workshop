@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Low-level ABI and proof-shape checks. No wallet keys, network or policy issuer.
-// Supply an ST Wasm file built with poi-pair-lab. All notes here are synthetic.
+// Low-level ABI checks with synthetic data. --cross-chrome also runs the real
+// worker loader on loopback. No wallet credentials, external services or issuer.
+// Supply a poi-pair-lab ST file. --cross-chrome needs dreggfi_vault_mt.wasm
+// from the same profile alongside it. See dreggference/web/wasm/PAIR.md.
 "use strict";
 const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
@@ -8,7 +10,7 @@ const {randomBytes,createHash} = require("node:crypto");
 const {resolve} = require("node:path");
 const requireWeb = require("node:module").createRequire(resolve(__dirname,"../dreggference/web/package.json"));
 const {turboshake256} = requireWeb("@noble/hashes/sha3-addons.js");
-const path = process.argv[2] || (process.env.DREGGFI_WASM_OUT && resolve(process.env.DREGGFI_WASM_OUT,"dreggfi_vault.wasm"));
+const path = process.argv.slice(2).find(v=>!v.startsWith("--")) || (process.env.DREGGFI_WASM_OUT && resolve(process.env.DREGGFI_WASM_OUT,"dreggfi_vault.wasm"));
 assert.ok(path,"Pass the private single-threaded Wasm path");
 const wasm = readFileSync(path), moduleBytes = new WebAssembly.Module(wasm);
 const byte = n => Buffer.of(n);
@@ -173,4 +175,216 @@ async function chrome() {
     console.log(JSON.stringify({chrome:browser.version(),...timings}));
   } finally { await browser.close(); }
 }
-if (process.argv.includes("--chrome")) chrome().catch(e=>{console.error(e); process.exitCode=1;});
+
+// Real Vite wallet loader and shared-memory workers. Serve only private artifacts
+// on loopback, and reject an unexpected fallback to single-thread mode.
+async function crossChrome() {
+  const {chromium}=require("playwright");
+  const {createServer}=requireWeb("vite");
+  const {mkdtempSync,rmSync}=require("node:fs");
+  const folder=require("node:path").dirname(path);
+  const mt=readFileSync(resolve(folder,"dreggfi_vault_mt.wasm"));
+  const mtHash=createHash("sha256").update(mt).digest("hex");
+  const cache=mkdtempSync(resolve(require("node:os").tmpdir(),"pool5-cross-"));
+  const originHost="127.0.0.1";
+  const server=await createServer({
+    root:resolve(__dirname,"../dreggference/web"), configFile:false,publicDir:false,cacheDir:cache,
+    server:{host:originHost,port:0,hmr:false,strictPort:false,headers:{
+      "Cross-Origin-Opener-Policy":"same-origin","Cross-Origin-Embedder-Policy":"require-corp",
+    }},
+    optimizeDeps:{noDiscovery:true},
+    plugins:[{name:"private-pair-fixture", configureServer(vite) {
+      vite.middlewares.use((request,response,next)=>{
+        const url=request.url;
+        if (url==="/"||url==="/fallback") {
+          if (url==="/") {
+            response.setHeader("Cross-Origin-Opener-Policy","same-origin");
+            response.setHeader("Cross-Origin-Embedder-Policy","require-corp");
+          }
+          response.setHeader("Content-Type","text/html");
+          return response.end("<!doctype html><title>Local vault</title>");
+        }
+        if (url==="/single-worker.js") {
+          // Test an ordinary dedicated worker without shared memory. No public worker file.
+          response.setHeader("Content-Type","text/javascript");
+          return response.end(`
+            import {callVault} from "/src/vault-abi.ts";
+            const {instance:{exports:x}}=await WebAssembly.instantiateStreaming(fetch("/dreggfi_vault.wasm"),{});
+            onmessage=({data})=>{
+              const proof=callVault(x,"dw_prove_poi_pair",data,"dw");
+              postMessage({proof,memory:x.memory.buffer.byteLength},[proof.buffer]);
+            };
+            postMessage("ready");
+          `);
+        }
+        if (url==="/dreggfi_vault.wasm"||url==="/dreggfi_vault_mt.wasm") {
+          response.setHeader("Content-Type","application/wasm");
+          response.setHeader("Cache-Control","no-store");
+          response.setHeader("Cross-Origin-Resource-Policy","same-origin");
+          return response.end(url.includes("_mt")?mt:wasm);
+        }
+        next();
+      });
+    }}],
+  });
+  let browser;
+  try {
+    await server.listen();
+    const origin="http://"+originHost+":"+server.httpServer.address().port;
+    browser=await chromium.launch({channel:process.env.CHROME_CHANNEL||"chrome",
+      args:["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1","--no-proxy-server"]});
+    const page=await browser.newPage();
+    await page.route("**/*",route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
+    page.on("console",entry=>{ if(["warning","error"].includes(entry.type())) console.error(entry.text()); });
+    await page.goto(origin);
+    const stats=await page.evaluate(async ({proofFields,expected})=>{
+      const {VaultWasm,multiThreadAvailable}=await import("/src/vault.ts");
+      const {bytesToHex,readU64le,unpackFields}=await import("/src/encoding.ts");
+      const {importedMemoryLimits}=await import("/src/wasi-threads.ts");
+      if(!multiThreadAvailable()) throw new Error("Shared memory required");
+      const bytes=new Uint8Array(await (await fetch("/dreggfi_vault_mt.wasm")).arrayBuffer());
+      const mtHash=bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)));
+      const limits=importedMemoryLimits(bytes);
+      const request=proofFields.map(f=>Uint8Array.fromBase64(f));
+      const header=Uint8Array.fromBase64(expected);
+      const links=unpackFields(header).slice(3);
+      const join={statement:{pool_scope:bytesToHex(request[1]),poi_link_commit0:bytesToHex(links[0]),
+        poi_link_commit1:bytesToHex(links[1])}};
+      const path=raw=>Array.from({length:6},(_,i)=>{
+        const start=97*i;
+        return {position:raw[start],siblings:[1,33,65].map(pos=>raw.slice(start+pos,start+pos+32))};
+      });
+      const witness=i=>({
+        isDummy:false,noteCommitment:request[i+1],depositLeafIndex:readU64le(request[i+2]),
+        busSalt:request[i+3],associationLeafIndex:readU64le(request[i+4]),cleanPath:path(request[i+5]),
+        badGapLow:readU64le(request[i+6]),badGapHigh:readU64le(request[i+7]),
+        gapSlotIndex:readU64le(request[i+8]),gapPath:path(request[i+9]),
+      });
+      const input=()=>({depth:6,poolScope:request[1],cleanAssociationRoot:request[2],badGapRoot:request[3],
+        mode:"Both",witnesses:[witness(5),witness(16)],
+        entropy:[crypto.getRandomValues(new Uint8Array(32)),crypto.getRandomValues(new Uint8Array(32))]});
+      const load=async threads=>{
+        const v=await VaultWasm.load({threads});
+        if (v.prover.threads!==threads||v.prover.mode!==(threads===1?"st":"mt")||!v.prover.simd128) {
+          v.dispose();
+          throw new Error("Wrong wallet backend "+JSON.stringify(v.prover));
+        }
+        return v;
+      };
+      async function timed(operation) {
+        // A callback count is a diagnostic, not a scheduling assertion.
+        let ticks=0;
+        const timer=setInterval(()=>ticks++,10);
+        const before=performance.now();
+        try {
+          const output=await operation();
+          return {output,ms:performance.now()-before,ticks};
+        } finally { clearInterval(timer); }
+      }
+      async function original(threads) {
+        const wallet=await load(threads);
+        try {
+          const samples=[];
+          for(let i=0;i<3;i++) {
+            const args=input();
+            const {output,ms,ticks}=await timed(()=>wallet.provePoi(args));
+            for (const [j,item] of output.entries()) {
+              if (item.statement.poi_link_commit!==bytesToHex(links[j])||item.profile!=="Qrom128")
+                throw new Error("Original association mismatch");
+            }
+            samples.push({proofBytes:output.reduce((n,p)=>n+p.proofBytes.length,0),ms,ticks});
+          }
+          return {prover:wallet.prover,samples,proverStats:await wallet.stats()};
+        } finally {wallet.dispose();}
+      }
+      async function direction(source,destination) {
+        const wallet=await load(source);
+        let reader;
+        try {
+          reader=await load(destination);
+          const samples=[];
+          let paired;
+          for(let i=0;i<3;i++) {
+            const args=input();
+            const {output,ms:proveMs,ticks}=await timed(()=>wallet.provePoiPairLab(args,join));
+            paired=output;
+            if(!header.every((b,j)=>paired[j]===b)) throw new Error("Wallet returned unexpected association inputs");
+            const fields=unpackFields(paired);
+            if (fields.length!==6) throw new Error("Wrong pair format");
+            const start=performance.now();
+            // Low-level test only. The wallet has no public association-only acceptance method.
+            const result=await reader.call("dw_verify_poi_pair",fields);
+            const verifyMs=performance.now()-start;
+            if (result.length) throw new Error("Unexpected pair verifier result");
+            samples.push({proofBytes:fields[5].length,proveMs,verifyMs,ticks});
+          }
+          const changed=unpackFields(paired);
+          changed[4][0]^=1;
+          let rejected=false;
+          try {await reader.call("dw_verify_poi_pair",changed);}
+          catch(error){if(!error.message.includes("Pair verification failed")) throw error; rejected=true;}
+          if (!rejected) throw new Error("Wrong link accepted");
+          await reader.call("dw_verify_poi_pair",unpackFields(paired));
+          return {prover:wallet.prover,reader:reader.prover,samples,
+            proverStats:await wallet.stats(),readerStats:await reader.stats()};
+        } finally {wallet.dispose();reader?.dispose();}
+      }
+      return {mtHash,limits,stToMt:await direction(1,2),mtToSt:await direction(2,1),
+        originalSt:await original(1),originalMt:await original(2)};
+    },{proofFields:req.map(b=>b.toString("base64")),expected:pack([...policy,...links]).toString("base64")});
+    assert.equal(stats.mtHash,mtHash);
+    assert.ok(stats.mtToSt.proverStats.threadHighWater>=1,"No prover worker thread ran");
+    assert.ok(stats.originalMt.proverStats.threadHighWater>=1,"No original prover worker thread ran");
+    assert.equal(stats.limits.maximum,65536);
+    // Start without COOP/COEP. The wallet must report single-thread mode.
+    await page.goto(origin+"/fallback");
+    const fallback=await page.evaluate(async ({proofFields,expected})=>{
+      const {VaultWasm,multiThreadAvailable}=await import("/src/vault.ts");
+      const {packFields,unpackFields}=await import("/src/encoding.ts");
+      if (multiThreadAvailable()) throw new Error("Fallback test unexpectedly isolated");
+      const v=await VaultWasm.load({threads:2});
+      const worker=new Worker("/single-worker.js",{type:"module"});
+      function receive() {
+        return new Promise((resolve,reject)=>{
+          const deadline=setTimeout(()=>reject(new Error("Single-threaded test worker timeout")),30000);
+          worker.onmessage=e=>{clearTimeout(deadline); resolve(e.data);};
+          worker.onerror=e=>{clearTimeout(deadline); reject(new Error(e.message));};
+        });
+      }
+      try {
+        if (await receive()!=="ready") throw new Error("Unexpected startup response");
+        const fields=proofFields.map(f=>Uint8Array.fromBase64(f));
+        const header=Uint8Array.fromBase64(expected);
+        const samples=[];
+        for(let i=0;i<3;i++) {
+          crypto.getRandomValues(fields[15]);
+          crypto.getRandomValues(fields[26]);
+          const input=packFields(fields);
+          let ticks=0;
+          const timer=setInterval(()=>ticks++,10);
+          try {
+            const done=receive();
+            const start=performance.now();
+            worker.postMessage(input,[input.buffer]);
+            const {proof,memory}=await done;
+            const ms=performance.now()-start;
+            if (input.buffer.byteLength!==0||!header.every((b,j)=>proof[j]===b))
+              throw new Error("Ordinary worker request or policy mismatch");
+            const opened=unpackFields(proof);
+            samples.push({ticks,ms,memory,proofBytes:opened[5].length});
+            if ((await v.call("dw_verify_poi_pair",opened)).length) throw new Error("Expected empty result");
+          } finally {clearInterval(timer);}
+        }
+        return {wallet:v.prover,ordinaryWorker:samples};
+      } finally {worker.terminate();v.dispose();}
+    },{proofFields:req.map(b=>b.toString("base64")),expected:pack([...policy,...links]).toString("base64")});
+    assert.equal(fallback.wallet.mode,"st");
+    console.log(JSON.stringify({chrome:browser.version(),...stats,fallback}));
+  } finally {
+    await browser?.close();
+    await server.close();
+    rmSync(cache,{recursive:true,force:true});
+  }
+}
+if (process.argv.includes("--cross-chrome")) crossChrome().catch(e=>{console.error(e); process.exitCode=1;});
+else if (process.argv.includes("--chrome")) chrome().catch(e=>{console.error(e); process.exitCode=1;});
