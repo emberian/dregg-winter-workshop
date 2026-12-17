@@ -21,7 +21,7 @@ slot words.
   `l` hex-prefix bytes), `aleaf l cn cb` (an account leaf; `cn`, `cb` its nonce's and balance's
   RLP shapes), `sleaf l L` (a storage leaf of an `L`-byte word at least 128), `sleafS l` (a storage
   leaf of a word below 128, whose value item is its one byte), `akey` and `skey` (an address's
-  and a slot's key).
+  and a slot's key), `lit bs` (Keccak-256 of constant bytes).
 * `Tmpl.Fact t v d`: what the template's rows say of its ports under the words `v`, its digest
   words `d`; `Tmpl.circ_fact`: every witness of `t.circ` gives `t.Fact` at `t.out`. For a branch it
   is `OT`'s one-level step: for any children whose references the ports hold, `d` is the digest of
@@ -35,7 +35,7 @@ slot words.
   family over all instances (`Entry.fams`); `lanesHold_of_blocks`: when every entry's block and
   families hold (and `Entry.ok`: the template is lifted, its shape checks and its rows read its
   own words), every instance's `Fact` holds of the words at its offset (`LanesHold`).
-* `brUse`, `extUse`, `aleafUse`, `sleafUse`, `akeyUse`, `skeyUse`: the rows that take one
+* `brUse`, `extUse`, `aleafUse`, `sleafUse`, `akeyUse`, `skeyUse`, `litUse`: the rows that take one
   instance, with the same statement as the gadget the instance runs (`TrieOpen.KidsRel` to
   `Hashed`, `BlockLeaf.acctLeafW_sound`, ...). A lane the layout does not hold is one row no
   witness satisfies.
@@ -93,6 +93,8 @@ inductive Tmpl where
   | sleafS (l : Nat)
   | akey
   | skey
+  /-- Keccak-256 of the constant bytes `bs` (the empty string's and the empty trie's digests). -/
+  | lit (bs : Raw)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The number of input words, which come first. -/
@@ -104,6 +106,7 @@ def Tmpl.nIn : Tmpl → Nat
   | .sleafS l => pwN l + 4
   | .akey => 4
   | .skey => 4
+  | .lit _ => 0
 
 /-- The template's rows over its input words: the gadget its node runs. -/
 def Tmpl.body : Tmpl → SlabM (WVec 4)
@@ -119,6 +122,7 @@ def Tmpl.body : Tmpl → SlabM (WVec 4)
   | .sleafS l => slotLeafSW (List.range (pwN l)) l (ww4 (pwN l))
   | .akey => addrKeyT (ww4 0)
   | .skey => slotKeyT (ww4 0)
+  | .lit bs => keccakLayW (segsLen [.c bs]) (segLay 0 [.c bs])
 
 def Tmpl.prog (t : Tmpl) : SlabM (WVec 4) := do
   let _ ← allocPrivVec t.nIn
@@ -139,6 +143,7 @@ def Tmpl.ok : Tmpl → Bool
   | .sleafS l => slotLeafSOk l
   | .akey => true
   | .skey => true
+  | .lit _ => true
 
 /-- What a template's rows say of its ports under the words `w`, its digest words `d`. -/
 def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
@@ -155,6 +160,7 @@ def Tmpl.Fact (t : Tmpl) (w : Nat → BitVec 64) (d : WVec 4) : Prop :=
   | .akey => valOf w (ww4 0) < 2 ^ 160 ∧ (addrOf w (ww4 0)).toNat = valOf w (ww4 0) ∧
       addrKey (addrOf w (ww4 0)) = keyNibs (wordBytes w d.indices)
   | .skey => slotKey (slotOf w (ww4 0)).toNat = keyNibs (wordBytes w d.indices)
+  | .lit bs => wordBytes w d.indices = kec bs
 
 theorem br_sound (w : Nat → BitVec 64) (js : List Nat) (h32 : 32 ≤ segsLen (brSegsO (js.map (·, z4)))) :
     SlabSound w (Tmpl.br js).body ((Tmpl.br js).Fact w) := by
@@ -224,6 +230,10 @@ theorem Tmpl.body_sound (w : Nat → BitVec 64) (t : Tmpl) (ht : t.ok = true) : 
   | sleafS l => exact slotLeafSW_sound w _ l _ rfl ht
   | akey => exact addrKeyT_sound w _ rfl
   | skey => exact slotKeyT_sound w _ rfl
+  | lit bs =>
+    refine (keccakLayW_bytes w [.c bs] ⟨trivial, trivial⟩).weaken fun out h => ?_
+    show wordBytes w out.indices = kec bs
+    simpa only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil] using h
 
 theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
   cases t with
@@ -234,6 +244,7 @@ theorem Tmpl.body_noPub (t : Tmpl) : Sym.NoPub t.body := by
   | sleafS _ => exact slotLeafSW_noPub _ _ _
   | akey => exact addrKeyT_noPub _
   | skey => exact slotKeyT_noPub _
+  | lit _ => exact Sym.NoPub.of (keccakLayW_pubIoRev _ _)
 
 theorem Tmpl.prog_noPub (t : Tmpl) : Sym.NoPub t.prog :=
   Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ => t.body_noPub
@@ -345,6 +356,10 @@ theorem Tmpl.fact_congr (t : Tmpl) {w w' : Nat → BitVec 64} {d d' : WVec 4}
       exact List.map_congr_left fun x hx => (hp x.idx (by have := mem_ww4 hx; simp [Tmpl.nIn]; omega)).symm
     show slotKey (BlockLeaf.slotOf w' (ww4 0)).toNat = keyNibs (wordBytes w' d'.indices)
     rw [hs, ← hD]; exact h
+  | lit bs =>
+    intro h
+    show wordBytes w' d'.indices = kec bs
+    rw [← hD]; exact h
 
 /-! ## A template with its permutations as calls -/
 
@@ -899,7 +914,24 @@ theorem skeyUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w
     show keyNibs (((shV o d).words.map (·.val w)).flatMap le8) = _
     rw [hkv]
 
-#assert_std_axioms brUse_sound extUse_sound aleafUse_sound sleafUse_sound akeyUse_sound skeyUse_sound
+/-- **A constant's digest, by its template**: lane `r` of `.lit bs`, whose digest words hold
+Keccak-256 of `bs`; no rows of the block's own. -/
+def litUse (L : List Entry) (r : Nat) (bs : Raw) : SlabM (WVec 4) :=
+  match lane L (.lit bs) r with
+  | none => do noLane; pure (wv4 0)
+  | some (o, d) => pure (shV o d)
+
+theorem litUse_sound (w : Nat → BitVec 64) (L : List Entry) (hL : LanesHold w L) (r : Nat) (bs : Raw) :
+    SlabSound w (litUse L r bs) (fun d => wordBytes w d.indices = kec bs) := by
+  unfold litUse
+  split
+  · exact (noLane_sound w).step fun _ h => h.elim
+  · next o d he =>
+    have hf : wordBytes (lv w o) d.indices = kec bs := lane_fact hL he
+    refine SlabSound.pure w _ ?_
+    rw [shV_indices, ← wordBytes_lv]; exact hf
+
+#assert_std_axioms brUse_sound extUse_sound aleafUse_sound sleafUse_sound akeyUse_sound skeyUse_sound litUse_sound
 
 theorem brUse_noPub (L : List Entry) (r : Nat) (ds : List (Nat × WVec 4)) : Sym.NoPub (brUse L r ds) := by
   unfold brUse; split
@@ -932,6 +964,11 @@ theorem akeyUse_noPub (L : List Entry) (r : Nat) (a : List WWord) (key : List (B
   unfold akeyUse; split
   · exact Sym.NoPub.of fun _ => rfl
   · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.of fun _ => rfl
+
+theorem litUse_noPub (L : List Entry) (r : Nat) (bs : Raw) : Sym.NoPub (litUse L r bs) := by
+  unfold litUse; split
+  · exact Sym.NoPub.bind (Sym.NoPub.of fun _ => rfl) fun _ => Sym.NoPub.pure _
+  · exact Sym.NoPub.pure _
 
 theorem skeyUse_noPub (L : List Entry) (r : Nat) (x : List WWord) (key : List (BitVec 64)) :
     Sym.NoPub (skeyUse L r x key) := by

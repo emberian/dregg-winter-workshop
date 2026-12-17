@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.Evm.BlockAccess
-import Dreggference.Evm.BlockState
+import Dreggference.Evm.BlockStateKey
 import Dreggference.Evm.Weth9Trie
 import Dsig.Cost.Circuit
 import Dsig.Emit.MlDsa.Spec
@@ -42,6 +42,7 @@ open Dreggference.Evm.StateTrie Dreggference.Evm.TrieOpen Dreggference.Evm.Block
 open Dreggference.Evm.BlockStor Dreggference.Evm.BlockState Dreggference.Evm.TrieAcct
 open Dsig.Compiler.SlabCircuit Dsig.Compiler.SlabDsl
 open Dreggference.Finality Dreggference.Evm.TrieKey Dreggference.Evm.BlockTrie Dreggference.Evm.NodeTmpl
+open Dreggference.Evm.BlockStateKey
 
 /-! ## Opening a trie at keys -/
 
@@ -55,10 +56,6 @@ structure OpenSt where
   deriving Inhabited
 
 abbrev OM := ExceptT String (StateM OpenSt)
-
-def kidsOf : List (Nat × OT) → OKids
-  | [] => .nil
-  | (j, t) :: rest => .cons j t (kidsOf rest)
 
 /-- The digest a parent holds of a child: a stub's, or the Keccak-256 of a node of 32 bytes or
 more. -/
@@ -131,17 +128,6 @@ def firstFail (t : Node) : List (List Nat × Option Raw) → Option (Node × Lis
     | some t' => firstFail t' ws
     | none => some (t, k)
 
-/-- The opened trie the symbolic writes leave, as a tree: symbols back to holes and leaves. -/
-partial def toOT : Node → Except String OT
-  | .stub r => pure (.hole (Osaka.big r))
-  | .leaf _ v => pure (.leaf (Osaka.big v / 2))
-  | .ext p c => return .ext 0 p (← toOT c)
-  | .branch cs => do
-    let js := (List.range 16).filter fun j => !(cs.getD j .empty).isEmpty
-    let kids ← js.mapM fun j => return (j, ← toOT (cs.getD j .empty))
-    pure (.br 0 (kidsOf kids))
-  | .empty => throw "an empty node inside the trie after"
-
 /-- Open `T` at the keys (`keys`: each key's nibbles and leaf number, numbered below `base`) so
 that the writes `ws` (on the symbols) go through: every sibling a removal folds is opened too. -/
 partial def openLoop (T : Node) (keys : List (List Nat × Nat)) (base : Nat) (ws : List (List Nat × Option Raw))
@@ -185,14 +171,10 @@ partial def censusKids : OKids → Census
   | .cons _ t rest => censusOT t + censusKids rest
 end
 
-/-! ## Topology and shape bytes
+/-! ## Topology
 
-What a receiver must be sent to compute the circuit (`BlockState.stateCircuit` is a function of
-`BlockS`): the opened trie before, each touched account's key and leaf shapes, each opened storage
-trie before and its slots' keys and lengths. The trie after, the holes, the input offsets and every
-lane follow from these by the emitter's own steps (`setAll` on symbols, `toOT`, `assignLanes`).
-`Topo` counts a tree's nodes and edges and the bytes of a preorder encoding: one tag byte a node, a
-branch's 16-bit mask, an extension's path length and nibbles packed two to a byte. -/
+`Topo` counts a tree's nodes, its child edges to holes and to nodes, and its leaves' depths: what
+the links of the block's own rows cost. What a receiver is sent is `BlockStateKey.encode`. -/
 
 structure Topo where
   inner : Nat := 0
@@ -200,11 +182,10 @@ structure Topo where
   holeEdges : Nat := 0
   nodeEdges : Nat := 0
   depthSum : Nat := 0
-  bytes : Nat := 0
   deriving Inhabited
 
 instance : Add Topo := ⟨fun a b => ⟨a.inner + b.inner, a.leaves + b.leaves, a.holeEdges + b.holeEdges,
-  a.nodeEdges + b.nodeEdges, a.depthSum + b.depthSum, a.bytes + b.bytes⟩⟩
+  a.nodeEdges + b.nodeEdges, a.depthSum + b.depthSum⟩⟩
 
 def edgeOf : OT → Topo
   | .hole _ => { holeEdges := 1 }
@@ -213,10 +194,10 @@ def edgeOf : OT → Topo
 mutual
 /-- A tree's counts, its top at depth `d` (extensions and branches above it). -/
 partial def topoOT (d : Nat) : OT → Topo
-  | .leaf _ => { leaves := 1, depthSum := d, bytes := 1 }
-  | .hole _ => { bytes := 1 }
-  | .ext _ p c => topoOT (d + 1) c + edgeOf c + { inner := 1, bytes := 2 + (p.length + 1) / 2 }
-  | .br _ kids => topoKids (d + 1) kids + { inner := 1, bytes := 3 }
+  | .leaf _ => { leaves := 1, depthSum := d }
+  | .hole _ => {}
+  | .ext _ _ c => topoOT (d + 1) c + edgeOf c + { inner := 1 }
+  | .br _ kids => topoKids (d + 1) kids + { inner := 1 }
 partial def topoKids (d : Nat) : OKids → Topo
   | .nil => {}
   | .cons _ t rest => topoOT d t + edgeOf t + topoKids d rest
@@ -225,134 +206,6 @@ end
 def topoOpt : Option OT → Topo
   | some t => topoOT 0 t
   | none => {}
-
-/-! ## Template lanes
-
-Every extension and branch of every opened trie, every account and slot leaf and every key gets a
-lane of its node template (`NodeTmpl.Tmpl`), counted per template; the counts are the block's
-library (`BlockS.lib`). A subtree of a trie after the block that is the subtree before at the same
-path (the same holes, and leaves the block keeps where they were) takes the lanes it had before, so
-its digests are not hashed again. -/
-
-structure LaneSt where
-  lib : Array (Tmpl × Nat) := #[]
-
-def LaneSt.next (s : LaneSt) (t : Tmpl) : LaneSt × Nat :=
-  match s.lib.findIdx? (·.1 == t) with
-  | some k => let n := (s.lib[k]!).2; ({ lib := s.lib.set! k (t, n + 1) }, n)
-  | none => ({ lib := s.lib.push (t, 1) }, 0)
-
-mutual
-partial def eqOT : OT → OT → Bool
-  | .leaf i, .leaf j => i == j
-  | .hole h, .hole g => h == g
-  | .ext _ p c, .ext _ q d => p == q && eqOT c d
-  | .br _ ks, .br _ ls => eqKids ks ls
-  | _, _ => false
-partial def eqKids : OKids → OKids → Bool
-  | .nil, .nil => true
-  | .cons j t r, .cons k u q => j == k && eqOT t u && eqKids r q
-  | _, _ => false
-end
-
-mutual
-partial def indexOT (m : Std.HashMap (List Nat) OT) (pre : List Nat) (t : OT) : Std.HashMap (List Nat) OT :=
-  let m := m.insert pre t
-  match t with
-  | .ext _ p c => indexOT m (pre ++ p) c
-  | .br _ kids => indexKids m pre kids
-  | _ => m
-partial def indexKids (m : Std.HashMap (List Nat) OT) (pre : List Nat) : OKids → Std.HashMap (List Nat) OT
-  | .nil => m
-  | .cons j t rest => indexKids (indexOT m (pre ++ [j]) t) pre rest
-end
-
-mutual
-/-- Lanes for a tree, taking the lanes of `before`'s subtree at the same path where it is the same
-and its leaves are kept (`keep`). -/
-partial def laneOT (before : Std.HashMap (List Nat) OT) (keep : Nat → Bool) (s : LaneSt) (pre : List Nat) (t : OT) :
-    LaneSt × OT :=
-  match before[pre]? with
-  | some tb => if eqOT tb t && t.bots.all keep then (s, tb) else go
-  | none => go
-where
-  go : LaneSt × OT :=
-    match t with
-    | .leaf i => (s, .leaf i)
-    | .hole h => (s, .hole h)
-    | .ext _ p c =>
-      let (s, c) := laneOT before keep s (pre ++ p) c
-      let (s, r) := s.next (.ext (hp p false).length)
-      (s, .ext r p c)
-    | .br _ kids =>
-      let (s, ks) := laneKids before keep s pre kids
-      let (s, r) := s.next (.br kids.idxs)
-      (s, .br r ks)
-partial def laneKids (before : Std.HashMap (List Nat) OT) (keep : Nat → Bool) (s : LaneSt) (pre : List Nat) :
-    OKids → LaneSt × OKids
-  | .nil => (s, .nil)
-  | .cons j t rest =>
-    let (s, t) := laneOT before keep s (pre ++ [j]) t
-    let (s, rest) := laneKids before keep s pre rest
-    (s, .cons j t rest)
-end
-
-/-- Lanes for the trie before, then the trie after. -/
-def lanePair (s : LaneSt) (tB tA : Option OT) (keep : Nat → Bool) : LaneSt × Option OT × Option OT :=
-  let (s, tB) := match tB with
-    | some t => let (s, t) := laneOT {} (fun _ => false) s [] t; (s, some t)
-    | none => (s, none)
-  let idx := match tB with | some t => indexOT {} [] t | none => {}
-  match tA with
-  | some t => let (s, t) := laneOT idx keep s [] t; (s, tB, some t)
-  | none => (s, tB, none)
-
-def leafLen (p : List Nat) : Nat := (hp p true).length
-
-/-- A storage trie's lanes: its tries, then each slot's key and leaves. -/
-def laneStor (s : LaneSt) (T : StorS) : LaneSt × StorS := Id.run do
-  let keep := fun i => (T.slot i).extra && T.pA i == T.pB i
-  let (s, tB, tA) := lanePair s T.tB T.tA keep
-  let mut s := s
-  let mut ss : Array SlotS := #[]
-  for S in T.slots, i in [0:T.slots.length] do
-    let mut S := S
-    if S.extra then
-      let (s1, b) := s.next (sleafT (leafLen (T.pB i)) S.len S.sm); s := s1; S := { S with lB := b }
-      if T.pA i != T.pB i then
-        let (s1, a) := s.next (sleafT (leafLen (T.pA i)) S.len S.sm); s := s1; S := { S with lA := a }
-    else
-      let (s1, k) := s.next .skey; s := s1; S := { S with lk := k }
-      if S.len != 0 then
-        let (s1, b) := s.next (sleafT (leafLen (T.pB i)) S.len S.sm); s := s1; S := { S with lB := b }
-      if S.len' != 0 then
-        let (s1, a) := s.next (sleafT (leafLen (T.pA i)) S.len' S.sm'); s := s1; S := { S with lA := a }
-    ss := ss.push S
-  return (s, { T with tB, tA, slots := ss.toList })
-
-/-- Every lane of the block, and its library. -/
-def assignLanes (B : BlockS) : BlockS := Id.run do
-  let keep := fun i => (B.acct i).extra && B.pA i == B.pB i
-  let (s, tB, tA) := lanePair {} (some B.tB) (some B.tA) keep
-  let mut s := s
-  let mut as : Array AcctS := #[]
-  for A in B.accts, i in [0:B.accts.length] do
-    let mut A := A
-    if A.extra then
-      if let some (cn, cb) := A.pre then
-        let (s1, b) := s.next (.aleaf (leafLen (B.pB i)) cn cb); s := s1; A := { A with lB := b }
-        if B.pA i != B.pB i then
-          let (s1, a) := s.next (.aleaf (leafLen (B.pA i)) cn cb); s := s1; A := { A with lA := a }
-    else
-      let (s1, k) := s.next .akey; s := s1; A := { A with lk := k }
-      if let some T := A.sto then
-        let (s1, T) := laneStor s T; s := s1; A := { A with sto := some T }
-      if let some (cn, cb) := A.pre then
-        let (s1, b) := s.next (.aleaf (leafLen (B.pB i)) cn cb); s := s1; A := { A with lB := b }
-      if let some (cn, cb) := A.post then
-        let (s1, a) := s.next (.aleaf (leafLen (B.pA i)) cn cb); s := s1; A := { A with lA := a }
-    as := as.push A
-  return { B with tB := tB.getD B.tB, tA := tA.getD B.tA, accts := as.toList, lib := s.lib.toList }
 
 /-! ## The shape and its inputs -/
 
@@ -382,8 +235,8 @@ structure Ins where
 
 def Ins.put (I : Ins) (ws : List UInt64) : Ins × Nat := (⟨I.words ++ ws.toArray⟩, I.words.size)
 
-/-- A storage trie's shape and inputs: open it at the touched slots, write them on symbols, read
-the trie after back. -/
+/-- A storage trie's shape before and its inputs: open it at the touched slots (so that their writes
+go through on symbols); the trie after is the receiver's to derive (`BlockStateKey.derive`). -/
 def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Except String (StorS × Ins × Census) := do
   let keys := (slots.toList.zipIdx).map fun ((k, _, _), i) => (keyNibs (kec k.toBytes), i)
   let wsSym := (slots.toList.zipIdx).map fun ((k, _, v'), i) =>
@@ -408,19 +261,8 @@ def storShape (S0 : Node) (slots : Array (U256 × Nat × Nat)) (I : Ins) : Excep
     ss := ss.push { key := kwOf (nibsBytes path), o, len := lenOf v, len' := lenOf v, extra := true, sm := decide (0 < v) && decide (v < 128), sm' := decide (0 < v) && decide (v < 128) }
   let (I', ho) := I.put (st.holes.toList.flatMap leW)
   I := I'
-  let T0 : StorS := { tB, tA := none, ho, slots := ss.toList }
-  -- the trie after, on symbols
-  let PB := optBuild symHole T0.lfB tB
-  let PA ← match setAll PB T0.ws with
-    | some n => pure n
-    | none => throw "storage: the slot writes meet a hole"
-  let tA ← match PA with
-    | .empty => pure none
-    | n => some <$> toOT n
-  let T : StorS := { T0 with tA }
   let cB := match tB with | some t => censusOT t | none => {}
-  let cA := match tA with | some t => censusOT t | none => {}
-  pure (T, I, cB + cA)
+  pure ({ tB, tA := none, ho, slots := ss.toList }, I, cB)
 
 /-- The real storage tries a storage shape spells, with the hole digests and the slot words. -/
 def storReal (T : StorS) (holes : Nat → Raw) (vB vA : Nat → Nat) : Node × Node :=
@@ -433,14 +275,14 @@ def bytesOf (ws : List UInt64) : ByteArray := ws.foldl (fun b (x : UInt64) =>
 def natAt (I : Ins) (o : Nat) : Nat :=
   (List.range 4).foldr (fun k acc => acc * 2 ^ 64 + (I.words.getD (o + k) 0).toNat) 0
 
-/-- The block's shape, inputs and census. -/
+/-- The block's shape before, its inputs, and the census of its tries before. -/
 structure Built where
+  /-- The shape before derivation: the parts `BlockStateKey.encode` sends, with the emitter's
+  input offsets (`BlockStateKey.offsets`) to compare with the receiver's. -/
   B : BlockS
   ins : Ins
   census : Census
   storCensus : Census
-  rootBefore : Raw
-  rootAfter : Raw
   extrasA : Nat
   extrasS : Nat
   inserts : Nat
@@ -505,13 +347,13 @@ def blockShape (T0 : Node) (recs : Array AcctRec) : Except String Built := do
   let (I', ho) := I.put (st.holes.toList.flatMap leW)
   I := I'
   let B0 : BlockS := { tB, tA := tB, ho, accts := accts.toList, nIns := I.words.size, lib := [] }
-  -- the trie after, on symbols
-  let PA ← match setAll (tB.build symHole B0.lfB) B0.ws with
-    | some n => pure n
-    | none => throw "state trie: the writes meet a hole"
-  let tA ← toOT PA
-  let B : BlockS := assignLanes { B0 with tA }
-  -- the real tries, from the input words: their roots
+  let inserts := (recs.filter fun a => a.pre.isNone && a.post.isSome).size
+  let removals := (recs.filter fun a => a.pre.isSome && a.post.isNone).size
+  pure { B := B0, ins := I, census := censusOT tB, storCensus := sc, extrasA := st.extras.size,
+         extrasS := extrasS, inserts := inserts, removals := removals }
+
+/-- The roots of the real tries the shape `B` spells with the input words `I`: before and after. -/
+def realRoots (B : BlockS) (I : Ins) : Raw × Raw :=
   let holeD (o : Nat) (h : Nat) : Raw := (List.range 4).flatMap fun k =>
     (List.range 8).map fun j => UInt8.ofNat ((I.words.getD (o + 4 * h + k) 0).toNat / 256 ^ j)
   let valOfAcct (A : AcctS) (after : Bool) (sroot : Raw) : Raw :=
@@ -528,24 +370,11 @@ def blockShape (T0 : Node) (recs : Array AcctRec) : Except String Built := do
     | none =>
       let s := if A.pre.isSome then holeD (A.o + 28) 0 else kec [0x80]
       (s, s)
-  let PBr := B.tB.build (fun h => rlpBytes (holeD ho h)) fun i =>
+  let PBr := B.tB.build (fun h => rlpBytes (holeD B.ho h)) fun i =>
     .leaf (B.pB i) (valOfAcct (B.acct i) false (sroots.getD i ([], [])).1)
-  let PAr := B.tA.build (fun h => rlpBytes (holeD ho h)) fun i =>
+  let PAr := B.tA.build (fun h => rlpBytes (holeD B.ho h)) fun i =>
     .leaf (B.pA i) (valOfAcct (B.acct i) true (sroots.getD i ([], [])).2)
-  let inserts := (recs.filter fun a => a.pre.isNone && a.post.isSome).size
-  let removals := (recs.filter fun a => a.pre.isSome && a.post.isNone).size
-  let built : Built :=
-    { B := B
-      ins := I
-      census := censusOT tB + censusOT tA
-      storCensus := sc
-      rootBefore := rootOf PBr
-      rootAfter := rootOf PAr
-      extrasA := st.extras.size
-      extrasS := extrasS
-      inserts := inserts
-      removals := removals }
-  pure built
+  (rootOf PBr, rootOf PAr)
 
 /-- The recorded nodes, with each leaf and extension of `post` also as it stood one nibble lower,
 before a removal folded it into its parent (a branch folds to the nibble it kept): the sibling a
@@ -717,6 +546,51 @@ def replay (r : Loaded) : IO (State × State) := do
       p ← stepOrThrow block p op "request calls"
   return (st0, p.state)
 
+/-! ## The receiver, timed
+
+`BlockStateKey.receive` step by step, each step's wall time printed: decoding the bytes, placing
+the input words, deriving the tries after, assigning lanes, each conjunct of `BlockS.ok`, the
+template layout (`BlockS.lanes`, every template lifted once), `Entry.ok` of each, and the circuit
+`stateOf B L` (the key the verifier is built from) with its SLCL bytes. -/
+
+def msSince (t : Nat) : IO Nat := return ((← IO.monoNanosNow) - t) / 1000000
+
+/-- Run `f`, printing its wall time and `disp` of its value (computed inside the timing). -/
+def timed {α : Type} (label : String) (f : Unit → α) (disp : α → String) : IO α := do
+  let t ← IO.monoNanosNow
+  let (a, s) ← IO.lazyPure fun _ => let a := f (); (a, disp a)
+  IO.println s!"  {label}: {← msSince t} ms; {s}"
+  pure a
+
+def receiveTimed (bytes : ByteArray) : IO (Option (BlockS × List Entry × Dsig.Compiler.SlabCall.Circuit)) := do
+  IO.println s!"the receiver, from {bytes.size} bytes:"
+  let t0 ← IO.monoNanosNow
+  let B0 ← timed "decode" (fun _ => decode bytes) fun
+    | Except.ok B => s!"{B.accts.length} leaves"
+    | Except.error e => e
+  let Except.ok B0 := B0 | return none
+  let B1 ← timed "place the input words" (fun _ => place B0) fun B => s!"{B.nIns} input words"
+  let B2 ← timed "derive the tries after" (fun _ => derive B1) fun
+    | Except.ok B => s!"{B.tA.bots.length} leaves after"
+    | Except.error e => e
+  let Except.ok B2 := B2 | return none
+  let B ← timed "assign lanes" (fun _ => assignLanes B2) fun B => s!"{B.lib.length} templates"
+  let a1 ← timed "ok: accounts" (fun _ => (List.range B.accts.length).all (fun i => (B.acct i).ok)) toString
+  let a2 ← timed "ok: trie before" (fun _ => treeOk (some B.tB) (fun i => decide (i < B.accts.length) &&
+    ((B.acct i).extra || (B.acct i).pre.isSome))) toString
+  let a3 ← timed "ok: trie after" (fun _ => treeOk (some B.tA) (fun i => decide (i < B.accts.length) &&
+    ((B.acct i).extra || (B.acct i).post.isSome))) toString
+  let a4 ← timed "ok: the writes on symbols (SymOk)" (fun _ =>
+    SymOk (B.tB.build symHole B.lfB) (B.tA.build symHole B.lfA) B.ws B.reads) toString
+  let a5 ← timed "ok: keys distinct" (fun _ => decide (B.touched.map fun i => keyNibsOf (B.acct i).key).Nodup) toString
+  let L ← timed "template layout (lanes, each template lifted)" (fun _ => B.lanes) fun L => s!"{L.length} entries"
+  let a6 ← timed "ok: Entry.ok of every template" (fun _ => L.all Entry.ok) toString
+  let ok := a1 && a2 && a3 && a4 && a5 && a6
+  let circ ← timed "the circuit (stateOf B L)" (fun _ => stateOf B L) fun c =>
+    s!"{c.base.numWords} words, {c.base.andRows.length} own rows, {(c.calls.map (·.instances)).sum} calls"
+  IO.println s!"the receiver: BlockS.ok {ok}; {← msSince t0} ms in all"
+  if ok then return some (B, L, circ) else return none
+
 def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 := do
   let t0 ← IO.monoMsNow
   let r ← load dir
@@ -750,12 +624,23 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   if let some k := count then recs := recs.extract 0 k
   IO.println s!"block {r.number}: {r.transactions.size} transactions; touched {recs.size} accounts, {(recs.foldl (fun n a => n + a.slots.size) 0)} slots; replayed in {(← IO.monoMsNow) - t0} ms"
   let b ← liftE "shape" (blockShape T0 recs)
-  let B := b.B
-  let ok := B.ok
-  IO.println s!"BlockS.ok: {ok}"
-  IO.println s!"the circuit's trie before {if b.rootBefore = word32 r.preRoot then "has" else "does NOT have"} header N-1's state root; after {if b.rootAfter = word32 r.postRoot then "has" else "does NOT have"} header N's"
-  let c := b.census
-  let s := b.storCensus
+  let bytes := encode b.B
+  let stors0 := b.B.accts.filterMap (·.sto)
+  let accBytes := (b.B.accts.map fun A => (putAcct .empty A).size).sum
+  let trieBytes := (putOT .empty b.B.tB).size
+  let storBytes := (stors0.map fun T => (putOpt .empty T.tB).size).sum
+  let slotBytes := (stors0.map fun T => (T.slots.map fun S => (putSlot .empty S).size).sum).sum
+  IO.println s!"the receiver's bytes (BlockStateKey.encode): {bytes.size} = leaves' keys and shapes {accBytes} + trie before {trieBytes} + storage tries before {storBytes} + slots' keys and lengths {slotBytes} + counts {bytes.size - accBytes - trieBytes - storBytes - slotBytes}"
+  let some (B, L, circ) ← receiveTimed bytes
+    | IO.println "the receiver derives no shape"; return 1
+  let ok := true
+  if offsets B != offsets b.B then
+    IO.println "the receiver's input offsets are not the emitter's"; return 1
+  let (rootBefore, rootAfter) := realRoots B b.ins
+  IO.println s!"the circuit's trie before {if rootBefore = word32 r.preRoot then "has" else "does NOT have"} header N-1's state root; after {if rootAfter = word32 r.postRoot then "has" else "does NOT have"} header N's"
+  let c := b.census + censusOT B.tA
+  let s := b.storCensus + ((B.accts.filterMap (·.sto)).map fun T => match T.tA with
+    | some t => censusOT t | none => {}).foldl (· + ·) {}
   let nSlots := recs.foldl (fun n a => n + a.slots.size) 0
   let nStor := (recs.filter (·.stor.isSome)).size
   let leafPerms := c.leaves + s.leaves
@@ -769,7 +654,7 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   let kind : Tmpl → String
     | .br _ => "branch" | .ext _ => "extension" | .aleaf .. => "account leaf"
     | .sleaf .. | .sleafS _ => "storage leaf" | .akey => "address key" | .skey => "slot key"
-  let L := B.lanes
+    | .lit _ => "constant digest"
   let calls (e : Entry) : Nat := (e.c.calls.map fun b => b.instances).sum
   let terms (e : Entry) : Nat := (e.c.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
   let range (xs : List Nat) : String :=
@@ -778,14 +663,13 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
     | _, _ => "-"
   IO.println s!"node templates: {L.length} distinct, {(L.map (·.count)).sum} instances; {(L.filter (!·.lifted)).length} not lifted"
   IO.println "  kind: templates, instances; per instance words, glue rows, Keccak-f calls; over all instances rows, words, calls; terms of each template once"
-  for k in ["branch", "extension", "account leaf", "storage leaf", "address key", "slot key"] do
+  for k in ["branch", "extension", "account leaf", "storage leaf", "address key", "slot key", "constant digest"] do
     let es := L.filter fun e => kind e.t == k
     IO.println s!"  {k}: {es.length}, {(es.map (·.count)).sum}; {range (es.map (·.n))}, {range (es.map (·.c.base.andRows.length))}, {range (es.map calls)}; {(es.map fun e => e.count * e.c.base.andRows.length).sum}, {(es.map fun e => e.count * e.n).sum}, {(es.map fun e => e.count * calls e).sum}; {(es.map terms).sum}"
   let proverRows := (L.map fun e => e.count * e.c.base.andRows.length).sum
   let tmplTerms := (L.map terms).sum
   let laneCalls := (L.map fun e => e.count * calls e).sum
   IO.println s!"template glue rows over all instances {proverRows}; lane words {laneWords L}; Keccak-f calls {laneCalls}; template terms, each template once {tmplTerms}"
-  let circ := stateOf B L
   let flatTerms := (circ.base.andRows.map Dsig.Cost.Circuit.rowTerms).sum
   IO.println s!"the block's own rows (links, constants, small checks) {circ.base.andRows.length}, {flatTerms} terms; words {circ.base.numWords}"
   -- topology: links now, reads of the topology-free form, shape bytes
@@ -798,15 +682,6 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
   IO.println s!"topology, before and after, state and storage: {all.inner} extensions and branches, {all.leaves} leaves; child edges to holes {all.holeEdges}, to nodes {all.nodeEdges}; leaf depths summed {all.depthSum}"
   IO.println s!"  before: state {tBs.inner} inner, {tBs.leaves} leaves, depth sum {tBs.depthSum}; storage {sBs.inner} inner, {sBs.leaves} leaves, depth sum {sBs.depthSum}"
   IO.println s!"  after:  state {tAs.inner} inner, {tAs.leaves} leaves, depth sum {tAs.depthSum}, edges to nodes {tAs.nodeEdges}; storage {sAs.inner} inner, {sAs.leaves} leaves, depth sum {sAs.depthSum}, edges to nodes {sAs.nodeEdges}"
-  let nTouched := B.touched.length
-  let nSlotsT := (stors.map fun T => T.touched.length).sum
-  let nExtraA := B.accts.length - nTouched
-  let nExtraS := (stors.map fun T => T.slots.length - T.touched.length).sum
-  let keyBytes := 32 * (nTouched + nSlotsT + nExtraA + nExtraS)
-  let fieldBytes := 4 * (nTouched + nExtraA) + 2 * (nSlotsT + nExtraS)
-  let libBytes := 5 * L.length
-  let shapeBytes := tBs.bytes + sBs.bytes + keyBytes + fieldBytes + libBytes
-  IO.println s!"shape data a receiver needs: {shapeBytes} bytes = trie before {tBs.bytes} + storage tries before {sBs.bytes} + keys {keyBytes} ({nTouched} accounts, {nSlotsT} slots, {nExtraA + nExtraS} extra leaves) + leaf shapes {fieldBytes} + library counts {libBytes}; the tries after, derived, would be {tAs.bytes + sAs.bytes}"
   let sh := Dsig.Cost.Circuit.Shape.ofCircuit circ
   let p := Dsig.Cost.Circuit.circuitIr
   IO.println s!"whole circuit: words {sh.words}, rows {sh.rows}, prover terms {sh.terms}, verifier terms {sh.verifierTerms}; Keccak-f calls {(circ.calls.map (·.instances)).sum}"
@@ -821,8 +696,8 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
     IO.println s!"witness: {sv.W.size} words solved in {(← IO.monoMsNow) - t1} ms; undefined {sv.undefined}, own rows failing {sv.badRows}, lane rows failing {sv.badLaneRows}, calls failing {sv.badCalls}"
     for m in sv.badTmpls.extract 0 12 do IO.println s!"  {m}"
     let pubW := sv.W.extract 0 8
-    let rootsOk := wordsBytes (pubW.extract 0 4) == ByteArray.mk b.rootBefore.toArray &&
-      wordsBytes (pubW.extract 4 8) == ByteArray.mk b.rootAfter.toArray
+    let rootsOk := wordsBytes (pubW.extract 0 4) == ByteArray.mk rootBefore.toArray &&
+      wordsBytes (pubW.extract 4 8) == ByteArray.mk rootAfter.toArray
     IO.println s!"public words: the roots before and after {if rootsOk then "are" else "are NOT"} the tries' roots"
     solvedOk := sv.undefined == 0 && sv.badRows == 0 && sv.badLaneRows == 0 && sv.badCalls == 0 && rootsOk
     if solvedOk then
@@ -830,14 +705,26 @@ def run (dir : String) (out : Option String) (count : Option Nat) : IO UInt32 :=
       IO.FS.writeBinFile s!"{o}/block_state.slcl" slcl
       IO.FS.writeBinFile s!"{o}/block_state.pub" (wordsBytes pubW)
       IO.FS.writeBinFile s!"{o}/block_state.wit" (wordsBytes sv.W)
-      IO.println s!"wrote {o}/block_state.slcl ({slcl.size} bytes), .pub (8 words), .wit ({sv.W.size} words)"
-  return if ok && solvedOk && (count.isSome || b.rootAfter = word32 r.postRoot) then 0 else 1
+      IO.FS.writeBinFile s!"{o}/block_state.key" bytes
+      IO.println s!"wrote {o}/block_state.slcl ({slcl.size} bytes), .pub (8 words), .wit ({sv.W.size} words), .key ({bytes.size} bytes)"
+  return if ok && solvedOk && (count.isSome || rootAfter = word32 r.postRoot) then 0 else 1
+
+/-- The receiver alone: the bytes `block_state.key` to the circuit and its SLCL encoding. -/
+def receiveFile (path : String) : IO UInt32 := do
+  let bytes ← IO.FS.readBinFile path
+  let some (_, _, circ) ← receiveTimed bytes | return 1
+  let slcl : ByteArray ← timed "SLCL encoding of the circuit" (fun _ => Dsig.Compiler.SlabCall.encode circ) fun b => s!"{b.size} bytes"
+  let sh : Dsig.Cost.Circuit.Shape ← timed "the circuit's shape for the cost model" (fun _ => Dsig.Cost.Circuit.Shape.ofCircuit circ) fun sh =>
+    s!"rows {sh.rows}, verifier terms {sh.verifierTerms}"
+  IO.println s!"key from bytes: {slcl.size} SLCL bytes, {sh.words} words"
+  return 0
 
 end Dreggference.Evm.BlockStateEmit
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["--receive", path] => Dreggference.Evm.BlockStateEmit.receiveFile path
   | [dir] => Dreggference.Evm.BlockStateEmit.run dir none none
   | [dir, out] => Dreggference.Evm.BlockStateEmit.run dir (some out) none
   | [dir, out, k] => Dreggference.Evm.BlockStateEmit.run dir (some out) (some k.toNat!)
-  | _ => IO.eprintln "usage: emit-evm-block-state <recording dir> [<outDir> [<accounts>]]"; return 2
+  | _ => IO.eprintln "usage: emit-evm-block-state <recording dir> [<outDir> [<accounts>]] | --receive <block_state.key>"; return 2

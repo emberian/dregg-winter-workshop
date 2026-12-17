@@ -206,8 +206,8 @@ def insOf (n : Nat) : List WWord := allocRangeWords 8 n
 
 def stateBody (B : BlockS) (L : List Entry) (pub : WVec 8) : SlabM Unit := do
   let ins := insOf B.nIns
-  let ec ← keccakLayW (segsLen []) (segLay 0 [])
-  let er ← keccakLayW (segsLen [.c [0x80]]) (segLay 0 [.c [0x80]])
+  let ec ← litUse L 0 []
+  let er ← litUse L 0 [0x80]
   let r ← acctsW B L ins ec er 0 B.accts
   let rB ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dB)).getD ec) B.tB
   let rA ← digT L (baseOf ins B.ho) (fun i => ((r[i]?).map (·.dA)).getD ec) B.tA
@@ -272,8 +272,8 @@ theorem acctsW_noPub (B : BlockS) (L : List Entry) (ins : List WWord) (ec er : W
       Sym.NoPub.bind (acctsW_noPub B L ins ec er (i + 1) As) fun _ => Sym.NoPub.pure _
 
 theorem stateBody_noPub (B : BlockS) (L : List Entry) (pub : WVec 8) : Sym.NoPub (stateBody B L pub) :=
-  Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ =>
-  Sym.NoPub.bind (Sym.NoPub.of (keccakLayW_pubIoRev _ _)) fun _ =>
+  Sym.NoPub.bind (litUse_noPub _ _ _) fun _ =>
+  Sym.NoPub.bind (litUse_noPub _ _ _) fun _ =>
   Sym.NoPub.bind (acctsW_noPub _ _ _ _ _ _ _) fun _ =>
   Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
   Sym.NoPub.bind (digT_noPub _ _ _ _) fun _ =>
@@ -470,10 +470,8 @@ theorem stateBody_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) 
   obtain ⟨hnB, hhB, hbB⟩ := treeOk_some htB
   obtain ⟨hnA, hhA, hbA⟩ := treeOk_some htA
   unfold stateBody
-  apply (keccakLayW_bytes w [] trivial).step; intro ec hec
-  simp only [List.flatMap_nil] at hec
-  apply (keccakLayW_bytes w [.c [0x80]] ⟨trivial, trivial⟩).step; intro er her
-  simp only [List.flatMap_cons, List.flatMap_nil, Seg.eval, List.append_nil] at her
+  apply (litUse_sound w L hL 0 []).step; intro ec hec
+  apply (litUse_sound w L hL 0 [0x80]).step; intro er her
   apply (acctsW_sound w B L hL (insOf B.nIns) ec er hec her 0 B.accts (fun k A h => by
     have hk : k < B.accts.length := (List.getElem?_eq_some_iff.mp h).1
     have hA : B.acct k = A := by simp [BlockS.acct, List.getD_eq_getElem?_getD, h]
