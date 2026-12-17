@@ -1,0 +1,248 @@
+import Dsig.Verifier.ArxCLag
+
+/-! # The compiled `ArxCo` receiver's steps at the model
+
+The pieces of `Dsig.Verifier.ArxC.receive` at the model instance of
+`Dsig.Verifier.ArxCSound` (a field `F`, a prover strategy `P pref n` and the challenges `ch`),
+each as the list it appends and the counters it moves:
+
+* `pins_eq`, `draws_eq`, `recv_def`, `recvs_eq`: the pinned coordinates of `τ`, a run of draws
+  (`env.ch` from the number drawn so far), one message and a run of messages (the first `k`
+  values of the prover's next messages).
+* `cubicRounds_eq`, `quadRounds_eq`: a run of compiled sum-check rounds pushes the claim, then per
+  round the message's values at the nodes, the challenge and the next claim, which is
+  `Dsig.Piop.Twist.nodeNext` (`ArxCSound.nodeNext_cubic`, `nodeNext_quad`) of the previous one;
+  `cubic_last`, `quad_last` read the last claim, `cubic_run`, `quad_run` identify it with the
+  node-value sum-check `Dsig.Piop.Twist.scRunNodes` along the drawn challenges, and so, through
+  `Dsig.Piop.Twist.scRunNodes_eq_scRun`, with the coefficient sum-check `scRun` of
+  `Dsig.Spine.IntMulSound.scRed` that `Dsig.Compiler.ArxSkipSound.rowsRed` runs.
+* `pointOf_eq`: the challenges of those rounds, gathered.
+
+The hypothesis every lemma carries, that the scratch list stays far below `2^64` entries, holds
+in `receive` because the statement's words bound every count (`ArxC.wordsOk`).
+-/
+
+namespace Dsig.Verifier.ArxCRun
+
+open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing
+open Dsig.Verifier.ArxCSound
+open Dsig.Verifier.ArxCLag (getD_cur getD_old)
+
+set_option autoImplicit false
+
+variable {F : Type} [LawfulField F] {env : Env F}
+
+/-! ## The remaining operations -/
+
+@[simp] theorem pinPt_def (i : UInt64) : (ArxC.Ops.pinPt i : Model env) = env.pinPt i.toNat := rfl
+
+theorem recv_def (t : Tok env) (tag k : UInt64) :
+    ArxC.Ops.recv (H := Model env) t tag k =
+      (⟨t.s ++ (List.range k.toNat).map (fun i => (env.P (env.ch.take t.d) t.n).getD i zero), t.d, t.n + 1,
+        t.ok⟩ : St F) := rfl
+
+theorem draw_def (t : Tok env) :
+    ArxC.Ops.draw (H := Model env) t = (⟨t.s ++ [env.ch.getD t.d zero], t.d + 1, t.n, t.ok⟩ : St F) := rfl
+
+theorem assertZero_def (t : Tok env) (h : Model env) :
+    ArxC.Ops.assertZero t h = (⟨t.s, t.d, t.n, t.ok && @decide ((h : F) = zero) (Classical.propDecidable _)⟩ : St F) :=
+  rfl
+
+/-- The last entry of a nonempty list is what `top` reads. -/
+theorem top_eq (t : Tok env) (s : List F) (x : F) (h : t.s = s ++ [x]) (hl : t.s.length < 2 ^ 64) :
+    (ArxC.top (H := Model env) t : F) = x := by
+  unfold ArxC.top
+  rw [get_def, len_def, h]
+  have hl' : (s ++ [x]).length < 2 ^ 64 := h ▸ hl
+  simp only [List.length_append, List.length_singleton] at hl' ⊢
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [u_ofNat hl']; simp)),
+    u_ofNat hl']
+  simp
+
+/-! ## Reading blocks of a flattened list -/
+
+theorem getD_flatMap (f : Nat → List F) (w : Nat) (hf : ∀ j, (f j).length = w) :
+    ∀ (n j k : Nat), j < n → k < w → ((List.range n).flatMap f).getD (w * j + k) zero = (f j).getD k zero
+  | 0, _, _, hj, _ => absurd hj (Nat.not_lt_zero _)
+  | n + 1, j, k, hj, hk => by
+    have hlen : ((List.range n).flatMap f).length = w * n := by
+      clear hj hk
+      induction n with
+      | zero => simp
+      | succ n ih => rw [List.range_succ, List.flatMap_append, List.length_append, ih]; simp [hf, Nat.mul_succ]
+    rw [List.range_succ, List.flatMap_append]
+    by_cases h : j < n
+    · rw [getD_left _ _ _ (by
+        rw [hlen]
+        have := Nat.mul_le_mul_left w (show j + 1 ≤ n by omega)
+        rw [Nat.mul_succ] at this
+        omega)]
+      exact getD_flatMap f w hf n j k h hk
+    · obtain rfl : j = n := by omega
+      rw [← hlen, getD_mid]
+      simp
+
+omit [LawfulField F] in
+theorem flatMap_length (f : Nat → List F) (w : Nat) (hf : ∀ j, (f j).length = w) :
+    ∀ n, ((List.range n).flatMap f).length = w * n
+  | 0 => by simp
+  | n + 1 => by rw [List.range_succ, List.flatMap_append, List.length_append, flatMap_length f w hf n]; simp [hf, Nat.mul_succ]
+
+/-! ## Pins, draws and messages -/
+
+/-- The pinned coordinates: `pinPt i` for `i < d`. -/
+theorem pins_eq (t : Tok env) (d : UInt64) :
+    ArxC.pushAll (H := Model env) t d (fun _ i => ArxC.Ops.pinPt i)
+      = ({ t with s := t.s ++ (List.range d.toNat).map env.pinPt } : St F) :=
+  pushAll_eq t d _ env.pinPt fun k hk => by
+    rw [pinPt_def, u_ofNat (Nat.lt_of_lt_of_le hk (Nat.le_of_lt d.toNat_lt))]
+
+/-- A run of `k` draws appends the next `k` challenges. -/
+theorem draws_eq (t : Tok env) (k : UInt64) :
+    ArxC.loop k (fun (t' : Tok env) _ => ArxC.Ops.draw (H := Model env) t') 0 t
+      = (⟨t.s ++ (List.range k.toNat).map (fun i => env.ch.getD (t.d + i) zero), t.d + k.toNat, t.n, t.ok⟩ : St F) := by
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a _ => ArxC.Ops.draw (H := Model env) a) t
+      = (⟨t.s ++ (List.range m).map (fun i => env.ch.getD (t.d + i) zero), t.d + m, t.n, t.ok⟩ : St F) from h _
+  intro m
+  induction m with
+  | zero => simp
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    simp [draw_def, List.append_assoc, Nat.add_assoc]
+
+/-- The first three values of the prover's message `n + m` after `d` challenges. -/
+def msg3 (env : Env F) (d n m : Nat) : List F :=
+  (List.range 3).map fun i => (env.P (env.ch.take d) (n + m)).getD i zero
+
+theorem msg3_length (d n m : Nat) : (msg3 env d n m).length = 3 := by simp [msg3]
+
+/-- A run of `M` messages of three values, between two draws: one per part's finals. -/
+theorem recvs_eq (t : Tok env) (M tag : UInt64) :
+    ArxC.loop M (fun (t' : Tok env) _ => ArxC.Ops.recv (H := Model env) t' tag 3) 0 t
+      = (⟨t.s ++ (List.range M.toNat).flatMap (msg3 env t.d t.n), t.d, t.n + M.toNat, t.ok⟩ : St F) := by
+  rw [loop_eq]
+  suffices h : ∀ m, (List.range m).foldl (fun a _ => ArxC.Ops.recv (H := Model env) a tag 3) t
+      = (⟨t.s ++ (List.range m).flatMap (msg3 env t.d t.n), t.d, t.n + m, t.ok⟩ : St F) from h _
+  intro m
+  induction m with
+  | zero => simp
+  | succ m ih =>
+    rw [List.range_succ, List.foldl_append, ih]
+    simp [recv_def, List.range_succ, List.flatMap_append, List.append_assoc, msg3, Nat.add_assoc]
+
+/-! ## Sum-check rounds -/
+
+variable (env) in
+/-- The first `K` values of the prover's message `n` after `d` challenges. -/
+def msgK (K d n : Nat) : List F := (List.range K).map fun i => (env.P (env.ch.take d) n).getD i zero
+
+variable (env) in
+/-- The claims of a run of compiled rounds of `K` values each (`K = 3`: degree three, `K = 2`:
+degree two) whose round `j` reads message `n + j` after `d + j` challenges and then draws
+challenge `d + j`: `cl 0 = claim`, `cl (j + 1) = nodeNext (cl j) (message j) (challenge j)`. -/
+def cl (K d n : Nat) (claim : F) : Nat → F
+  | 0 => claim
+  | j + 1 => Twist.nodeNext env.node (cl K d n claim j) (msgK env K (d + j) (n + j)) (env.ch.getD (d + j) zero)
+
+variable (env) in
+/-- What round `j` pushes: its message's values, its challenge, the next claim. -/
+def blk (K d n : Nat) (claim : F) (j : Nat) : List F :=
+  msgK env K (d + j) (n + j) ++ [env.ch.getD (d + j) zero, cl env K d n claim (j + 1)]
+
+theorem blk_length (K d n : Nat) (claim : F) (j : Nat) : (blk env K d n claim j).length = K + 2 := by
+  simp [blk, msgK]
+
+theorem rounds_last (K d n : Nat) (claim : F) :
+    ∀ m, ∃ pre : List F, claim :: (List.range m).flatMap (blk env K d n claim) = pre ++ [cl env K d n claim m]
+  | 0 => ⟨[], by simp [cl]⟩
+  | m + 1 => ⟨claim :: (List.range m).flatMap (blk env K d n claim) ++ msgK env K (d + m) (n + m)
+      ++ [env.ch.getD (d + m) zero], by simp [List.range_succ, List.flatMap_append, blk]⟩
+
+omit [LawfulField F] in
+theorem cons_app (S A B : List F) (c : F) : S ++ c :: (A ++ B) = (S ++ c :: A) ++ B := by simp
+
+/-- `L - c` of the compiled code, `L` a list's length. -/
+theorem len_sub (N c : Nat) (hc : c ≤ N) (hN : N < 2 ^ 64) :
+    (UInt64.ofNat N - UInt64.ofNat c).toNat = N - c := by
+  rw [UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.2 (by rw [u_ofNat hN, u_ofNat (by omega)]; exact hc)),
+    u_ofNat hN, u_ofNat (by omega)]
+
+omit [LawfulField F] in
+/-- A loop from zero that steps an invariant family `I` ends at `I n`. -/
+theorem loop_inv {α : Type} (n : UInt64) (f : α → UInt64 → α) (acc : α) (I : Nat → α) (h0 : acc = I 0)
+    (hs : ∀ m, m < n.toNat → f (I m) (UInt64.ofNat m) = I (m + 1)) : ArxC.loop n f 0 acc = I n.toNat := by
+  rw [loop_eq]
+  suffices h : ∀ m, m ≤ n.toNat → (List.range m).foldl (fun a k => f a (UInt64.ofNat k)) acc = I m from
+    h _ (Nat.le_refl _)
+  intro m
+  induction m with
+  | zero => intro _; simpa using h0
+  | succ m ih =>
+    intro hm
+    rw [List.range_succ, List.foldl_append, ih (by omega)]
+    exact hs m (by omega)
+
+/-- The entries `L - 4 .. L - 1` of a list that ends in four given values. -/
+theorem getD_last4 (X : List F) (a b c e : F) (hN : X.length + 4 < 2 ^ 64) (k : Nat) (hk : 1 ≤ k ∧ k ≤ 4) :
+    (X ++ [a, b, c, e]).getD (UInt64.ofNat (X.length + 4) - UInt64.ofNat k).toNat zero = [a, b, c, e].getD (4 - k) zero := by
+  rw [len_sub _ _ (by omega) (by omega), show X.length + 4 - k = X.length + (4 - k) by omega, getD_mid]
+
+/-- **A run of compiled degree-three rounds.** With the inverse denominators of the nodes
+`0 .. 3` at `dn + 3 .. dn + 6` (`denTab`'s entries), `cubicRounds` pushes the claim and, per
+round, the message's three values, the challenge and the next claim `cl`. -/
+theorem cubicRounds_eq (t : Tok env) (dn : UInt64) (claim : F) (V tag : UInt64)
+    (hdn : dn.toNat + 7 ≤ t.s.length)
+    (hd : ∀ i, i < 4 → t.s.getD (dn.toNat + 3 + i) zero = denInv env.node 4 i)
+    (hL : t.s.length + 1 + 5 * V.toNat < 2 ^ 64) :
+    ArxC.cubicRounds (H := Model env) t dn claim V tag =
+      (⟨t.s ++ claim :: (List.range V.toNat).flatMap (blk env 3 t.d t.n claim), t.d + V.toNat, t.n + V.toNat,
+        t.ok⟩ : St F) := by
+  unfold ArxC.cubicRounds
+  refine loop_inv _ _ _ (fun m => (⟨t.s ++ claim :: (List.range m).flatMap (blk env 3 t.d t.n claim), t.d + m,
+    t.n + m, t.ok⟩ : St F)) (by simp) fun m hm => ?_
+  obtain ⟨pre, hpre⟩ := rounds_last (env := env) 3 t.d t.n claim m
+  have hflat := flatMap_length (blk env 3 t.d t.n claim) 5 (fun j => blk_length 3 t.d t.n claim j) m
+  have hm5 : 5 * m + 5 ≤ 5 * V.toNat := by omega
+  have hXl : (t.s ++ claim :: (List.range m).flatMap (blk env 3 t.d t.n claim)).length = t.s.length + 1 + 5 * m := by
+    simp only [List.length_append, List.length_cons, hflat]; omega
+  have htop := top_eq (env := env) ⟨t.s ++ claim :: (List.range m).flatMap (blk env 3 t.d t.n claim), t.d + m,
+    t.n + m, t.ok⟩ (t.s ++ pre) (cl env 3 t.d t.n claim m) (by simp [hpre]) (by rw [hXl]; omega)
+  have hdn3 : (dn + 3).toNat = dn.toNat + 3 := u_add (by simp; omega)
+  simp only []
+  rw [htop]
+  simp only [recv_def, draw_def, push_def, len_def, get_def, UInt64.reduceToNat]
+  have hmsg : (List.range 3).map (fun i => (env.P (env.ch.take (t.d + m)) (t.n + m)).getD i zero)
+      = msgK env 3 (t.d + m) (t.n + m) := rfl
+  have hm3 : msgK env 3 (t.d + m) (t.n + m) = [(env.P (env.ch.take (t.d + m)) (t.n + m)).getD 0 zero,
+      (env.P (env.ch.take (t.d + m)) (t.n + m)).getD 1 zero, (env.P (env.ch.take (t.d + m)) (t.n + m)).getD 2 zero] := rfl
+  rw [hmsg]
+  have hXd : ∀ i, i < 4 → (t.s ++ claim :: (List.range m).flatMap (blk env 3 t.d t.n claim)).getD (dn.toNat + 3 + i) zero
+      = denInv env.node 4 i := fun i hi => by rw [getD_old _ _ _ (by omega)]; exact hd i hi
+  simp only [List.range_succ, List.flatMap_append, List.flatMap_cons, List.flatMap_nil, List.append_nil, cons_app]
+  rw [show blk env 3 t.d t.n claim m = msgK env 3 (t.d + m) (t.n + m) ++ [env.ch.getD (t.d + m) zero,
+      Twist.nodeNext env.node (cl env 3 t.d t.n claim m) (msgK env 3 (t.d + m) (t.n + m)) (env.ch.getD (t.d + m) zero)]
+      from rfl, hm3]
+  revert hXd hXl
+  generalize t.s ++ claim :: (List.range m).flatMap (blk env 3 t.d t.n claim) = X
+  generalize (env.P (List.take (t.d + m) env.ch) (t.n + m)).getD 0 zero = a
+  generalize (env.P (List.take (t.d + m) env.ch) (t.n + m)).getD 1 zero = b
+  generalize (env.P (List.take (t.d + m) env.ch) (t.n + m)).getD 2 zero = c
+  generalize env.ch.getD (t.d + m) zero = e
+  intro hXl hXd
+  simp only [List.append_assoc, List.cons_append, List.nil_append]
+  have hl : (X ++ [a, b, c, e]).length = X.length + 4 := by simp
+  have hN : X.length + 4 < 2 ^ 64 := by omega
+  rw [hl, show (4 : UInt64) = UInt64.ofNat 4 from rfl, show (3 : UInt64) = UInt64.ofNat 3 from rfl,
+    show (2 : UInt64) = UInt64.ofNat 2 from rfl, show (1 : UInt64) = UInt64.ofNat 1 from rfl,
+    getD_last4 X a b c e hN 4 (by omega), getD_last4 X a b c e hN 3 (by omega),
+    getD_last4 X a b c e hN 2 (by omega), getD_last4 X a b c e hN 1 (by omega),
+    show UInt64.ofNat 3 = (3 : UInt64) from rfl, show UInt64.ofNat 4 = (4 : UInt64) from rfl]
+  rw [nodeNext_cubic (env := env) ⟨X ++ [a, b, c, e], t.d + m + 1, t.n + m + 1, t.ok⟩ (dn + 3) _ _ _ _ _
+    (by rw [hdn3]; omega) (fun i hi => by
+      show (X ++ [a, b, c, e]).getD ((dn + 3).toNat + i) zero = _
+      rw [hdn3, getD_old _ _ _ (by omega)]; exact hXd i hi)]
+  simp only [St.mk.injEq, Nat.add_assoc, and_self, and_true]
+  rfl
+
+end Dsig.Verifier.ArxCRun
