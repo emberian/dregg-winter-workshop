@@ -27,7 +27,7 @@ A 571-term scalar product gave us an operation whose two complete input vectors 
 
 The proof-bearing call carried 100,420 bytes including the continuation and public inputs. The complete transfer carried 292,884 bytes and its aggregate [calldata floor](https://eips.ethereum.org/EIPS/eip-7623) was 11,645,070 gas. Further execution improvements alone cannot reach 8M at this framing.
 
-The [router](../../dreggference/scripts/RowP3.sol.in) consumes stage 11 and checks the hash of the 23,392-byte proof prefix. It binds 23,160 bytes of bank state, 23,344 bytes of the authenticated prefix and the claimed 40-byte sum to a subject digest. The [Lean decision](../../dreggference/lean/Dreggference/Evm/P3Decision.lean) verifies the certificate and returns the exact 13 row coordinates derived from it. The [operand checker](../../dreggference/scripts/p3_inputs.py) takes the ten claimed operand limbs from the same certificate. It evaluates each input vector directly at those coordinates, with the seven omitted slots and zero padding fixed by the program. The caller cannot choose new coordinates or alternate vectors.
+The [router](../../dreggference/scripts/RowP3.sol.in) consumes stage 11 and checks the hash of the 23,392-byte proof prefix. It binds 23,160 bytes of bank state, 23,344 bytes of the authenticated prefix and the claimed 40-byte sum to a subject digest. The [Lean decision](../../dreggference/lean/Dreggference/Evm/P3Decision.lean) verifies the certificate and returns the exact 13 row coordinates derived from it. The operand checker takes the ten claimed operand limbs from the same certificate. It evaluates each input vector directly at those coordinates, with the seven omitted slots and zero padding fixed by the program. The caller cannot choose new coordinates or alternate vectors.
 
 Only after both checks pass does the router XOR the sum into the original residual and emit a stage 12 continuation. The compiled start call requires stage 12. The old local dot calculation is absent from this router. The other original checks consume this result, including the derivation of later Fiat–Shamir challenges. A failed check reverts the stage consumption. The continuation has no independent authority to pay.
 
@@ -37,7 +37,7 @@ We supplied a second genuine Plonky3 proof made by interchanging A and B on **al
 
 ## The equations
 
-Keep the original GF320 words as five GF64 coefficients each. An outer proof row holds A, B and C in 15 words with a sixteenth reserved zero word. Pad to 8,192 rows. The [relay](../../dreggference/scripts/p3_dot.py) never changes the native field. Its [public sumcheck](../../dreggference/scripts/p3_reduce.rs) uses the cubic Poly192 field as an independent challenge space. Both fields contain the same GF64 base. There is no truncation or embedding of GF320 into GF192.
+Keep the original GF320 words as five GF64 coefficients each. An outer proof row holds A, B and C in 15 words with a sixteenth reserved zero word. Pad to 8,192 rows. The relay never changes the native field. Its public sumcheck uses the cubic Poly192 field as an independent challenge space. Both fields contain the same GF64 base. There is no truncation or embedding of GF320 into GF192.
 
 After the subject and Merkle root are fixed, derive beta, eta and a 13-coordinate point r. Let P be evaluation of five limbs on powers zero through four of beta. With the claimed sum S already bound, the prover establishes
 
@@ -61,13 +61,13 @@ Before specializing the sum, we tested the same deployed product-table checker w
 
 The fixed 8,192-row shape explains why the smaller table costs almost as much. The zero-table control also passed the product relation. Its valid proof did not pass the [joint wallet wiring check](p3-wiring.md) on the host. The input checker in the actual payment closes this gap only for the selected dot. The existing arithmetic pages still determine all its inputs. No PanZK matrix, receipt or registry policy is authorized by this table alone.
 
-The [EVM driver](../../dreggference/scripts/p3_decision.py) pins its module addresses at emission. It uses the [Lean reducer](../../dreggference/lean/Dreggference/Evm/P3Products.lean), [Lean dispatch](../../dreggference/lean/Dreggference/Evm/P3Decision.lean) and [Lean Merkle verifier](../../dreggference/lean/Dreggference/Evm/P3Merkle.lean). The [transcript](../../dreggference/scripts/p3_transcript.py), [folds](../../dreggference/scripts/p3_fold.py), [final equations](../../dreggference/scripts/p3_constraints.py) and optional [bit ring switch](../../dreggference/scripts/p3_ring.py) currently use generated Yul. The Lean compiler theorems connect successful compilation to Jaune execution. They do not prove the mathematical correctness of every emitted instruction or the Solidity router.
+The EVM driver pins its module addresses at emission. It uses the [Lean reducer](../../dreggference/lean/Dreggference/Evm/P3Products.lean), [Lean dispatch](../../dreggference/lean/Dreggference/Evm/P3Decision.lean) and [Lean Merkle verifier](../../dreggference/lean/Dreggference/Evm/P3Merkle.lean). The transcript, [folds](../../dreggference/scripts/p3_fold.py), [final equations](../../dreggference/scripts/p3_constraints.py) and optional bit ring switch currently use generated Yul. The Lean compiler theorems connect successful compilation to Jaune execution. They do not prove the mathematical correctness of every emitted instruction or the Solidity router.
 
 One reverse-ordered vector of 17 coordinates and the claimed value are derived inside the reducer. A single copy of the sampled rows feeds both authentication and arithmetic. The transcript supplies all indices in draw order. The membership kernel sorts its own copy, handles repeated indices and consumes the sibling stream exactly. The arithmetic kernel uses the original order. Both sets of outputs feed the final equations. Each real fixture refused 27 changes, including substitution of another certificate's PCS suffix. The meter uses a separate profiling build. The receipt is from the ordinary verifier.
 
 ## Why the prices differ
 
-The [upstream Plonky3 checkout](https://github.com/Plonky3/Plonky3/tree/0d803737b681774186cd283b1fd2d8e493655c82) supports a bit commitment and a word commitment. On this particular statement the packed bits already represent whole GF64 words. We can ask for a direct equality-weighted evaluation of those words. The [native word prover](../../dreggference/scripts/p3_words.rs) uses the upstream initial-weight interface. At the original rate its commitment equals the bit prover's commitment byte for byte. This is specific to the chosen reading.
+The [upstream Plonky3 checkout](https://github.com/Plonky3/Plonky3/tree/0d803737b681774186cd283b1fd2d8e493655c82) supports a bit commitment and a word commitment. On this particular statement the packed bits already represent whole GF64 words. We can ask for a direct equality-weighted evaluation of those words. The native word prover uses the upstream initial-weight interface. At the original rate its commitment equals the bit prover's commitment byte for byte. This is specific to the chosen reading.
 
 | Wallet product control | Receipt gas |
 |---|---:|
@@ -88,26 +88,3 @@ The configuration uses the [Johnson-bound profile](https://github.com/Plonky3/Pl
 An illustrative budget starts with 4,876,989 gas and leaves 3,123,011 for everything else. The real residual application already spends more than that extra amount on operand binding and transport. Its public output is small, but defining the operands is expensive. Replacing another small dot independently would repeat the same bill.
 
 The [direct wallet design](../foundations/direct-plonky3-settlement.md) removes the old proof from the circuit and the EVM. A public wrapper remains interesting for verifying pre-existing proofs after their producers leave. The distinction matters. A wrapper needs the old public verifier trace. The direct wallet needs the private witness and end-to-end hiding.
-
-## Reproduce the local control
-
-Follow the [wallet setup](incremental-sharing.md#reproduce) for the original browser artifacts, byte opening, tower, library and helper paths. Use a release build of the [pinned Plonky3 example](p3-binary-whir.md#reproduce). Its target directory must contain matching unambiguous release rlibs. Set P3_RUSTUP_TOOLCHAIN to the toolchain that built those upstream dependencies. The local test used nightly for that helper and the workshop toolchain for the other helpers.
-
-```sh
-export P3_RUSTUP_TOOLCHAIN=nightly DSIG_THREADS=2 LEAN_NUM_THREADS=1 CARGO_BUILD_JOBS=2
-p3=("$P3_TARGET"/release/deps/libp3_binary_field-*.rlib)
-python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --p3-rlib "${p3[0]}" --p3-swap
-python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --p3-rlib "${p3[0]}" --p3-swap --standard128
-python3 -B "$driver" direct "${base[@]}" --p3-rlib "${p3[0]}" --p3-swap
-```
-
-The commands above use Bash array indexing. The helper creates its own temporary programs. Pass a saved p3_words executable via --p3-driver instead of --p3-rlib to reuse a matching binary. The negative control proves both orders of the operands. No real note witness is written to the relay.
-
-For the matched standalone comparison, use the [raw product export](p3-wrapper.md) as the input directory, the same executable and separate fresh destinations. The measured native command was `/usr/bin/time -lp word-driver wallet destination 8` with one worker, repeated at 5. The third argument is the log inverse rate. This native comparison excludes the subsequent Ethereum transaction. For a complete export with transcript checks and an EVM comparison, use the following commands with a fresh output directory for each rate.
-
-```sh
-for r in 5 8; do
-    python3 -B dreggference/scripts/p3_words.py --exe "$P3_DRIVER" --rate "$r" --out "$work/r$r" "$fixtures/wallet" "$fixtures/panzk"
-    python3 -B dreggference/scripts/p3_decision.py --mode words --rate "$r" --negative "$work/r$r"/{wallet,panzk}-words
-done
-```

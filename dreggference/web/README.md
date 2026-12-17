@@ -609,32 +609,10 @@ running the check. No live network is involved.
 
 ### Settle a browser payment on local Osaka
 
-Run `DSIG_THREADS=2 node scripts/evm-check.mjs --settle` for Everyday80.
-Add `--standard128` for the control. The test deploys the local verifier
-before proving, submits a private transfer, publishes the root and checks
-that an independently reopened browser can find its invoice and withdraw
-150 wei. Both spends use real vault receipts. The JSON totals include
-staging and vault writes. See the [build instructions and cost breakdown](../../docs/notes/joined-row.md).
-The relay uses a scoped native test executable to expand public proof data.
-
-### Settle an atomic private quote on local Osaka
-
-Use the same Lean artifacts and row verifier as above. Build the local
-test token if its Foundry artifact is absent, then run the two-wallet check.
-
-```sh
-(cd ../evm && forge build --offline --use 0.8.30 -j2 test/DreggFiTestHelpers.sol)
-DSIG_THREADS=2 CARGO_BUILD_JOBS=2 node scripts/evm-check.mjs --rfq
-```
-
-The [quote rehearsal](../../docs/notes/settlement-rfq.md) trades ETH for
-units of a mock ERC20. Two independent browser wallets agree on an expiry
-and verify their expected invoice commitments before proving. One call
-settles both completed legs and publishes the new root. Reopened wallets
-withdraw the proceeds and each party's change. The test includes rejection
-of expired, incomplete and already spent pairs. The test conductor holds
-the invoice records and simulated identity inputs. This exercise uses no
-live assets, external RFQ service or production passkey provider.
+Run `scripts/check-pool5-preproduction exit` from the workshop root. It
+emits the S03 and ExitP verifiers through the Lean linkers, plans the
+local deployment with Cargo and settles a browser transfer and withdrawal
+on loopback Osaka. See the [dreggference-p3 README](../crates/dreggference-p3/README.md).
 
 ### Recover an Ethereum target fill
 
@@ -810,17 +788,10 @@ unrelated leaf preserves the original match and changes the root. This establish
 membership relative to the recorded root. Chain finality, ownership, and
 whether the note has already been spent require separate evidence.
 
-To regenerate both staged captures, use the prerequisites for the
-[Osaka rehearsal](../../docs/notes/joined-row.md) and run from this directory
-
-```sh
-EVM_RECOVERY_OUT=/tmp/evm-recovery.json EVM_CAPITAL_OUT=/tmp/evm-capture.json DSIG_THREADS=2 node scripts/evm-check.mjs --settle
-```
-
-Choose unused output filenames. The harness compares nonzero storage in
-the vault and verifier across consecutive Anvil snapshots, starting after
-setup, and exports only aggregate changes, proof lengths, gas and calldata
-sizes. The transfer and exit each add two nullifiers. Root publication adds
+The staged captures came from the retired row settlement harness. It
+compared nonzero storage in the vault and verifier across consecutive
+Anvil snapshots, starting after setup, and exported only aggregate
+changes, proof lengths, gas and calldata sizes. The transfer and exit each add two nullifiers. Root publication adds
 one known root. Frontier growth depends on the previous leaf count.
 The explorer reads `src/evm-capital.json` and `src/evm-recovery.json`. Keep the
 invoice archive restricted to synthetic local runs. Publishing even the

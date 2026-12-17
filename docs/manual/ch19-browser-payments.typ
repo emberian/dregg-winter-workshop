@@ -143,14 +143,11 @@ Soundness has its own assumptions. In the interactive model for the earlier N01 
 Run these independent checks from the repository root.
 
 ```sh
-check=scripts/check-direct-p3-payment
-"$check" --archive --delivery --salted --batch
-"$check" --archive --delivery --salted --batch --split
-"$check" --archive --delivery --salted --split
-"$check" --archive --delivery --salted --batch --pair-notes --rate 8
+cargo test --locked -p dreggference-p3 --test payment
+scripts/check-pool5-preproduction exit
 (cd dreggference/web && node scripts/evm-discovery-check.mjs &&
   node scripts/evm-spent-check.mjs)
 (cd dreggference/lean && lean -j1 ../../docs/notes/PreparedExit.lean)
 ```
 
-Archive mode recounts stored receipts. For Chrome and Anvil, start with the threaded build in `docs/notes/p3-salted-delivery.md`. The live commands in `p3-salted-joint.md` exercise statement substitution and the stale-row race. See `p3-paired-exits.md` for two-note payouts and `p3-salted-simulation.md` for the conditional privacy proof.
+The Cargo test proves and verifies the S03 transfer and the ExitP withdrawal natively. The preproduction run settles both from the browser on loopback Anvil. See `p3-paired-exits.md` for the recorded two-note payouts and `p3-salted-simulation.md` for the conditional privacy proof.

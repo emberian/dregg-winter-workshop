@@ -14,7 +14,7 @@ The [local router](../../dreggference/scripts/RowService.sol.in) restricts the e
 
 Ordinary settlement retires the payment opportunity. The separate judge still owes a verdict and credits under the original agreement. Recheck the vault before buying verification or paying to submit a conditional claim. With a live challenge, continue monitoring the judge even when the vault already consumed the nullifiers. Missing a response can cost the primary its bond.
 
-The [sponsor regression](../../dreggference/web/scripts/row-service.mjs) forks the same post-spend state and records the remaining calls separately from the sponsor's gas. With one open request, the expected credits are as follows.
+The sponsor regression forks the same post-spend state and records the remaining calls separately from the sponsor's gas. With one open request, the expected credits are as follows.
 
 | Remaining path | Primary | Customer | Challenger | Sponsor |
 | --- | ---: | ---: | ---: | ---: |

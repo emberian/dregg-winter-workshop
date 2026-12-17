@@ -1,6 +1,6 @@
 # Which wallet products belong to which wires?
 
-On the public transfer capture the [original product test](p3-wrapper.md) verifies an all-zero product table just as well as the actual table. The new [joint check](../../dreggference/scripts/p3_wiring.rs) accepts the wallet table and refuses the zero table. **Both tables have valid WHIR openings.** The distinguishing equation constrains where the operands came from.
+On the public transfer capture the [original product test](p3-wrapper.md) verifies an all-zero product table just as well as the actual table. The new joint check accepts the wallet table and refuses the zero table. **Both tables have valid WHIR openings.** The distinguishing equation constrains where the operands came from.
 
 | Transfer subject | Bad A words | Bad B words | Bad target words | WHIR opening | Joint equation |
 |---|---:|---:|---:|---:|---|
@@ -11,7 +11,7 @@ Each table regenerated its existing commitment. Both openings verified after a p
 
 ## Turn the wiring into one more term of the product sumcheck
 
-Expand each XOR in the [compiler](../../dreggference/scripts/p3_wiring.py) as the symmetric difference of the two source sets. Start with symbols for the 371 public input words and 571 masked sends. Each product creates a fresh C symbol. Its two operand expressions may use only the sources and already defined results. Include the final 571 products in the send dot. The first output is the corrected residual and the next 578 are the bank coefficients. Require the unused operand rows to be zero. The columns are five GF64 coefficients per GF320 word.
+Expand each XOR in the compiler as the symmetric difference of the two source sets. Start with symbols for the 371 public input words and 571 masked sends. Each product creates a fresh C symbol. Its two operand expressions may use only the sources and already defined results. Include the final 571 products in the send dot. The first output is the corrected residual and the next 578 are the bank coefficients. Require the unused operand rows to be zero. The columns are five GF64 coefficients per GF320 word.
 
 The resulting binary matrices A, B and D describe the two operand sources and the targets as linear forms in the public words U and committed C. There are 16,963 equations, 41,470 references and 116,866 bytes in the simple u16 length-and-index encoding. The largest source expression has 588 terms.
 
@@ -40,15 +40,3 @@ A candidate cut is to commit the fixed C matrix as four 8,192 × 8,192 bit plane
     weight[4k+j] = eq(last four coordinates of t, k) × [1,τ,τ²,0][j]
 
 and high point ρ followed by the first nine coordinates of t. This works even for τ = 1. That fixed polynomial needs its own authenticated opening or a justified joint opening with the dynamic table. The public source contraction remains due. No such preprocessed proof was measured here.
-
-## Replay
-
-Use the original public transfer export plus the [wallet and zero product fixtures](p3-wrapper.md). The zero fixture uses the same packet with 7,636 all-zero triples. Set P3 to the directory containing the warm native-target Plonky3 artifacts.
-
-```sh
-export DSIG_THREADS=2 RAYON_NUM_THREADS=2 RUSTUP_TOOLCHAIN=nightly
-python3 -B dreggference/scripts/p3_wiring.py \
-    --rlib "$P3"/target/release/deps/libp3_binary_field-*.rlib \
-    --original /tmp/dww-row-transfer --wallet /tmp/dww-p3-evm/wallet \
-    --zero /tmp/dww-p3-evm/zero
-```

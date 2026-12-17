@@ -41,17 +41,4 @@ The [Boolean opening](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186
 
 I would test a sumcheck over the joint row and bit coordinates. Treat each constraint as a product of two binary-affine forms plus a third form. The fixed schedule decides which three forms occur at each address. Include the affine-only constraints as extra addresses with a zero product. Fold their residuals against equality weights drawn after committing the trace. The outer sumcheck leaves three claimed evaluations at one random gate address. Combine the claims after fixing them and use a second sumcheck for the dot of the public transposed wiring weights with the single trace. This can reduce to one trace opening. The local round map and its public selector factors must still be evaluated. The expensive unknown is evaluating the resulting public wiring matrix at a pair of random addresses, especially the 5,397 fixed word terms. Test its terminal EVM cost against the savings in transmitted columns before implementing a wallet. This route needs its own soundness, hiding and transcript analysis.
 
-## Reproduce
-
-Only deterministic test data is appropriate. Point the library variable at a warm build with the quarter wallet helper and P3 at the checkout above. The diagnostic does not compile or modify Plonky3.
-
-```sh
-export DSIG_THREADS=2
-work=$(mktemp -d)
-lib=target/debug/deps/libdreggference_wire-9a89faff95d091f8.rlib
-rustc --edition=2024 -C codegen-units=1 -L dependency=target/debug/deps \
-  --extern dreggference_wire="$lib" dreggference/scripts/member_witness.rs -o "$work/witness"
-python3 -B dreggference/scripts/p3_payment_shape.py --fixture "$work/witness" --p3 "$HOME/src/Plonky3"
-```
-
-The 144 negative checks include all 44 statement words and four altered trace controls for each witness. Running without either option prints the shape from the committed descriptor alone.
+The 144 negative checks include all 44 statement words and four altered trace controls for each witness.

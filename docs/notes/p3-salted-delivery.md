@@ -218,23 +218,10 @@ base and extension symbols without omitting path checks.
 
 ## Reproduce
 
-```sh
-scripts/check-direct-p3-payment --salted --delivery --rate 5 --p3-target "$P3_WASM_TARGET"
-scripts/check-direct-p3-payment --salted --delivery --rate 8 --rank-check --p3-target "$P3_WASM_TARGET"
-scripts/check-direct-p3-payment --salted --delivery --rate 8 --rank-check --stream-salts --p3-target "$P3_WASM_TARGET"
-scripts/check-direct-p3-payment --salted --delivery --archive
-python3 -B dreggference/scripts/p3_salted_probe.py --cosets --deps "$P3_NATIVE_DEPS"
-```
-
-Use warm dependencies for the isolated build. The checker launches
-loopback Anvil and Chrome. The archive mode recomputes the bill.
-
-For cosets, use a fresh dependency directory once and reuse its target.
-Omit `--threads` for a single-threaded SIMD build. The payment commands run
-against local test wallets.
+The S03 transfer and withdrawal now prove and verify natively in Cargo.
+The browser run settles them on loopback Osaka from Lean-linked verifiers.
 
 ```sh
-python3 -B dreggference/web/scripts/p3-native-deps.py --cosets --threads --work "$COSET_WORK"
-scripts/check-direct-p3-payment --salted --delivery --stream-salts --rate 8 --rank-check --p3-target "$COSET_WORK/target"
-scripts/check-direct-p3-payment --salted --delivery --stream-salts --rate 5 --p3-target "$COSET_WORK/target"
+cargo test --locked -p dreggference-p3 --test payment
+scripts/check-pool5-preproduction exit
 ```

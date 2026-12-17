@@ -8,7 +8,7 @@ can be recomputed publicly. All 480 rounds fit the same padded Boolean
 dimensions used by [Exit2](p3-exit.md). This gives us a concrete circuit
 to try before changing the note, passkey or tree.
 
-The [executable differential](../../dreggference/scripts/pool5_exit_gap.py)
+The executable differential
 checks a synthetic full payout against the original gate plan and the
 specialization. It generates and replays the smaller ordinary wiring
 tape. **No new proof, vault acceptance or gas measurement** follows from
@@ -29,7 +29,7 @@ existing wallet need not generate that same dummy.
 See the [wire](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit_evm.rs),
 [key derivation](../../dreggference/crates/dreggference-wire/src/pool5.rs),
 [ordinary router](../../dreggference/lean/Dreggference/Evm/NativePayment.lean),
-[Exit2 circuit](../../dreggference/scripts/p3_exit.rs) and
+[Exit2 circuit](../../dreggference/crates/dreggference-p3/src/p3_exit.rs) and
 [ExitVault](../../dreggference/lean/Dreggference/Evm/ExitVault.lean).
 An isolated Exit2 proof cannot consume an ordinary S03 note. Matching the
 tree arity and witness size alone changes none of those rules.
@@ -103,7 +103,7 @@ in two six-word gaps between Keccak states. Each level uses 26 of
 32 ordinary slots. With 150 slots for the six other input states and
 12 digest equalities the ordinary schedule occupies 674 slots.
 
-The compiler combines the [Exit2 factorization](../../dreggference/scripts/p3_exit_ordinary.py)
+The compiler combines the Exit2 factorization
 with [S03 shifts](../../dreggference/scripts/row_word_opt.py). The best
 of 30 tested split pairs by product count was 5 and 6. It emits 6,400
 bytes, 1,589 instructions and 718 field products. The 26 public
@@ -139,17 +139,13 @@ before promising 8M.
    consumption in either order and cold history recovery. Count proof
    generation, retries, bytes, gas and recovery independently.
 
-## Reproduce
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/pool5_exit_gap.py
-```
+## Coverage
 
 Five synthetic traces cover positions zero, 17, the maximum index and
 two patterns spanning all child positions. Values include one wei, a
 value above 64 bits and the u128 maximum. Sibling data are synthetic.
 They do not imply a funded vault or billions of inserted leaves.
-Each trace passes the [original S03 plan](../../dreggference/scripts/p3_native_trace.py)
+Each trace passed the original S03 plan
 and the candidate. The projected compact event bytes agree. Each case
 also checks changes to root, policy, salt, key, value, index, scope and
 second burn. The experiment shares Keccak constants and witness helpers

@@ -33,7 +33,7 @@ one Keccak256 rate block with padding. The 19 permutations require
 balance addition. The public payout is the exact amount inside the
 committed note. No separate assertion of balance equality is needed.
 
-The [Rust prover and verifier](../../dreggference/scripts/p3_exit.rs)
+The [Rust prover and verifier](../../dreggference/crates/dreggference-p3/src/p3_exit.rs)
 use separate 20-bit gate and witness tables. A masked gate sumcheck with 20 rounds reduces to three
 readings. A second sumcheck contracts their affine wiring and the mask
 terms against two XOR shares of the witness. It uses one share selector
@@ -59,7 +59,7 @@ mask slots still start at 15,872 in the separate witness table.
 
 The [regular evaluator](../../dreggference/lean/Dreggference/Evm/P3ExitRegular.lean)
 sums over matching ports once and handles the last transition as a
-correction to the ordinary successor. The [ordinary compiler](../../dreggference/scripts/p3_exit_ordinary.py)
+correction to the ordinary successor. The ordinary compiler
 factors the four common high bits out of every gate address. Its
 program went from 1,069 products to 619 after the layout change and
 562 after prefix extraction. Two alternative groupings used 655 and
@@ -97,7 +97,7 @@ checks the public packet and matches its reconstruction against
 the exact browser calldata. A Python implementation independently
 matched all 3,624 advice bytes in the original Exit1 test.
 
-The [local driver](../../dreggference/scripts/p3_exit_evm.py) adds
+The local driver adds
 an eighth deposit after proving. The older root stays eligible. The
 vault checks the proof, consumes the nullifier, debits liability and
 pays the fixed address. Seven one-wei test deposits remain backed.
@@ -281,30 +281,8 @@ cryptographic soundness or economic safety.
 
 ## Reproduce
 
-Use warm native release libraries, the single-threaded coset dependency
-target from [the wallet build](p3-salted-delivery.md), warm workshop
-Wasm libraries and Lean artifacts. NODE_PATH must resolve Playwright.
-Run from the workshop root.
+The Exit prover and verifier now build in `dreggference-p3`.
+`cargo test --locked -p dreggference-p3 --test payment` proves and
+verifies the current ExitP relation natively, and
+`scripts/check-pool5-preproduction exit` settles it from the browser.
 
-```sh
-DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1 python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --settle
-```
-
-To run the two-tree browser and data-only control, then its Solana meter.
-
-```sh
-work=$(mktemp -d)
-export DSIG_THREADS=2 RAYON_NUM_THREADS=1
-python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --two-trees --meter --out "$work/two"
-export P3_INPUT="$work/meter"
-python3 -B dreggference/scripts/solana_exit_shapes.py "$work/two/browser" "$P3_INPUT"
-(cd dsig-v2/crates/dsig-solana-sbf/bench/p3 && cargo-build-sbf --features rate8 --arch v3 -j2 --sbf-out-dir "$work")
-export P3_METER_SO="$work/p3_meter.so"
-cargo test -j2 --locked -p dreggference-sdk --test p3_meter -- price_exit_sections --ignored --nocapture
-```
-
-For a funded comparison, point the exporter at the `funded` subdirectory
-of a fresh `--settle --out` run and use a new P3_INPUT directory.
-The optional `--out` takes a new directory for local test artifacts.
-Without `--settle` the command exercises a deterministic test request.
-The separate `--meter` mode measures calldata alone at an empty address.

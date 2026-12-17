@@ -1,6 +1,6 @@
 # DWWP3S02 salted Pool5 transfer fixture
 
-The [native experiment](../../dreggference/scripts/p3_salted_wire.rs) runs the
+The native experiment runs the
 direct gate and wiring sumchecks on the deterministic Pool5 transfer, commits
 the shared bit table with the [salted MMCS](p3-salted-bridge.md), and opens
 one weighted claim. A fresh process verifies the packet from the public
@@ -8,20 +8,10 @@ statement and compiled plan alone. It uses the same Rust arithmetic and
 Plonky3 library as the prover. This tests wire interoperability between
 processes, with no second implementation of the cryptography.
 
-Run from the workshop root on the warm host.
-
-```sh
-DSIG_THREADS=2 RAYON_NUM_THREADS=1 python3 -B dreggference/scripts/p3_salted_wire.py \
-  --deps /tmp/dww-p3.xaBHIh/target/release/deps \
-  --transfer /tmp/dww-direct-v2/transfer
-```
-
-The [driver](../../dreggference/scripts/p3_salted_wire.py) requires matching
-nightly release libraries from Plonky3
-`0d803737b681774186cd283b1fd2d8e493655c82`. It checks the local revision
-marker and trusts the existing build. It regenerates the plan, pins its
+The run used nightly release libraries from Plonky3
+`0d803737b681774186cd283b1fd2d8e493655c82`. It regenerated the plan, pinned its
 SHA-256 and the exact `public.bin` and `words.bin` from the
-`p3_native_trace.py` transfer fixture, and compares the packet digest after
+synthetic transfer fixture, and compared the packet digest after
 verification. Only the prover receives the 6,176 witness words. Both
 processes receive the 352-byte statement independently of the packet.
 

@@ -1,10 +1,10 @@
 # Paying someone with a promise that can change its backing
 
-[Forelog](dark-coordination-forelog.md) · [Settlement fixture](../../dreggference/evm/test/NoonSeries.sol) · [Wallet exercise](../../dreggference/web/scripts/noon-wallet.mjs) · [Budget model](NoonDelivery.lean) · [Measurements](noon-delivery.json)
+[Forelog](dark-coordination-forelog.md) · [Settlement fixture](../../dreggference/evm/test/NoonSeries.sol) · Wallet exercise · [Budget model](NoonDelivery.lean) · [Measurements](noon-delivery.json)
 
 [Follow-up on live and advance consent](noon-together.md) compares the original two payments with a single transfer agreed by the recipients.
 
-**Privacy limit.** The wallets encrypt the delivery memos. The [S03 Plonky3 prover](../../dreggference/scripts/p3_native.rs#L2) uses experimental blinding. Proof hiding is unproven. Successful settlement and recovery do not establish zero knowledge or anonymity.
+**Privacy limit.** The wallets encrypt the delivery memos. The [S03 Plonky3 prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) uses experimental blinding. Proof hiding is unproven. Successful settlement and recovery do not establish zero knowledge or anonymity.
 
 The question was whether a worker could spend a future payment *before* the institution knew who would ultimately supply the backing. On local Osaka Anvil, the worker received three units and paid one onward. After that, the issuer changed how the vault would meet the liability. None of the three holders needed to sign the change, replace a note or produce another proof.
 
@@ -59,12 +59,4 @@ The five proofs took 43.481 seconds of measured browser proving in total. The fi
 
 ## Reproduce
 
-Run `(cd docs && LEAN_NUM_THREADS=2 lake build Noon)` for the budget and meeting theorems alone. `NoonDelivery.refuse_deferred_collection` checks the 55,000 limit against the two measured thresholds. The local browser exercise supplies those measurements separately.
-
-Use the workshop's [combined S03 wallet](p3-native-browser.md), Lean dependencies and vault artifacts, local Chrome, Playwright resolvable from the web project, and Foundry with Osaka Anvil. Set SOLC to the 0.8.30 compiler if it is outside PATH and the default macOS svm location. From the repository root run
-
-```sh
-scripts/check-noon-delivery "$DREGGFI_WASM_OUT/dreggfi_vault_mt.wasm"
-```
-
-Omit the argument to use a combined build already in the web public directory. All funds, identities and time changes are local. The last JSON line contains all seven histories. Proof size, proving time and gas for proof verification can vary by run.
+Run `(cd docs && LEAN_NUM_THREADS=2 lake build Noon)` for the budget and meeting theorems alone. `NoonDelivery.refuse_deferred_collection` checks the 55,000 limit against the two measured thresholds. The measurements came from the local browser exercise recorded in [noon-delivery.json](noon-delivery.json).

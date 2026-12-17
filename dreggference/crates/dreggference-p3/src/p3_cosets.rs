@@ -1,4 +1,8 @@
 //! Retain the message and upper tree. Regenerate whole queried cosets once.
+//! Research route, compiled only with `--cfg p3_stream_salts --cfg p3_cosets`
+//! against Plonky3 0d80373 with `../p3-cosets.patch` applied (an opening-only
+//! Reed-Solomon commitment handle) and direct p3-binary-dft and p3-matrix
+//! dependencies. The stock crate build does not include it.
 use super::super::MAGIC;
 use super::{K, Matrix, SALT, SeedableRng, StdRng, Zeroizing, digest};
 use p3_binary_dft::{AdditiveNtt, LchNtt, domain_point};

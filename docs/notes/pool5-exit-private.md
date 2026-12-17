@@ -8,7 +8,7 @@ deterministic so the receiver could compute its note commitment. We can
 move those two permutations back into the circuit, preserve the ordinary
 statement byte for byte and keep the same padded dimensions.
 
-[Executable differential](../../dreggference/scripts/pool5_exit_private.py)
+Executable differential
 · [Original gate expansion](../../dreggference/scripts/p3_native_trace.py)
 · [Wasm input credentials](../../panzk/crates/panzk-passkey-wasm/src/pool5.rs)
 · [Payment builder](../../dreggference/web/src/evm-wallet-spend.ts)
@@ -36,7 +36,7 @@ liveness or indistinguishability follows from fitting the private input.
 ## Put two permutations into empty lanes
 
 A 32-word stride uses only lanes 0 through 24 for a Keccak state. Keep
-all [previous addresses](../../dreggference/scripts/pool5_exit_gap.py) for
+all previous addresses for
 the real note, owner, path and two burns. Within the unused lanes 25
 through 29, the following expression locates lane 5y + x of dummy
 commitment block p and round r, with x,y in 0..4, p in 0..1 and r
@@ -93,14 +93,9 @@ weights and their round-constant projection. The last successor targets
 (opcode 1). Add the resulting offset and linear corrections to the
 480-round regular receiver. Keep the ordinary tape separate.
 
-## Reproduce and inspect
+## Inspect
 
-```sh
-out=$(mktemp -d)
-DSIG_THREADS=2 python3 -B dreggference/scripts/pool5_exit_private.py --emit "$out/plan.json"
-```
-
-The optional public descriptor contains the 528 physical source and
+The public descriptor contains the 528 physical source and
 destination maps with constants, ordinary affine rows with symbolic
 public markers, the compiled ordinary tape, and the extra register
 DAG. Use a lossless u64 reader for JSON. The 216,031 bytes are static

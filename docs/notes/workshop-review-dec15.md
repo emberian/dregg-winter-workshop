@@ -55,5 +55,5 @@ These are source observations and acceptance criteria. They have not been reprod
 * R030 overlooked the ledger inside [MirrorSnapshot](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L959). Restoring that snapshot restores the ledger too.
 * R043 described an 11-account limit. Another lane changed that limit to 12 in `6516e776` after the snapshot. Recheck findings against the current caller before assigning fixes.
 * R044 flagged the empty input vector shipped with a replay proof. [The paid verifier](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L6257) derives it from the forward state before calling the generic checker. This is intentional bandwidth saving.
-* R110 counted the local transactions in the backup branch and missed the purchase and certification copied in from the [parent trace](../../dreggference/web/scripts/row-service.mjs#L81). Named receipts would be easier to review.
+* R110 counted the local transactions in the backup branch and missed the purchase and certification copied in from the parent trace. Named receipts would be easier to review.
 * R064 correctly identified dense opening weights. Dropping every empty branch's weights would give the wrong answer. The [late-generation experiment](prefix-weight-factor.md) retained that contribution and included the naive deletion as a failing control.

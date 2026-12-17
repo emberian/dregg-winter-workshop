@@ -126,12 +126,6 @@ a native receiver's Boolean result are substituted for the EVM decision.
 
 ## Reproduce
 
-Use a new direct wallet build containing dw_evm_spent as well as memo
-sealing and discovery. Match its rate. The command launches only Anvil.
-
 ```sh
-scripts/check-direct-p3-payment --batch --delivery --width 16 --rate 8 \
-  --wasm "$WASM" --axis-deps "$NATIVE_DEPS"
-scripts/check-direct-p3-payment --archive --batch --delivery
 (cd dreggference/web && node scripts/evm-discovery-check.mjs && node scripts/evm-spent-check.mjs)
 ```

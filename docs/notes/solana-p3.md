@@ -110,23 +110,3 @@ Only a complete decision can drive a Powercall. Reprice the entire proof
 and independent exit at the workshop's target security then. A 63 KB
 product certificate might be additional traffic if the design also
 requires the underlying 77 KB proof on chain.
-
-## Reproduce
-
-Start with [Plonky3 exports](p3-wrapper.md) including the three row and
-boundary files, indices.txt, final-poly.bin and draws.bin from the
-[transcript replay](../../dreggference/scripts/p3_transcript.py). Include
-shape.json and use distinct export directories. Only a bit-profile export
-contains tensor.bin. The exporter
-uses Foundry's local cast for Keccak. No RPC is needed.
-
-```sh
-export DSIG_THREADS=2
-bench=dsig-v2/crates/dsig-solana-sbf/bench/p3
-export P3_INPUT="$(mktemp -d)"
-python3 -B dreggference/scripts/solana_p3.py "$P3_EXPORT" "$P3_INPUT"
-# Add --features rate8 to cargo-build-sbf for log_inverse_rate = 8.
-(cd "$bench" && cargo-build-sbf --arch v3 -j2 --sbf-out-dir "$P3_INPUT")
-export P3_METER_SO="$P3_INPUT/p3_meter.so"
-cargo test -j2 --locked -p dreggference-sdk --test p3_meter -- price_binary_whir_sections --ignored --nocapture
-```

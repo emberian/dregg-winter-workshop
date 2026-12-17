@@ -4,7 +4,7 @@ The [funded joint wiring experiment](p3-joint.md) now settles eight or sixteen i
 
 **One expensive part of the verifier can be evaluated once.** Eight Chrome
 wallets generated eight distinct folded DirectP3Lab proofs at log inverse
-rate 5. The [native verifier](../../dreggference/scripts/p3_batch_child.rs)
+rate 5. A native verifier
 checked the complete public proofs. I took the ordinary wiring problem
 from each transcript and measured two ways of checking the same eight
 answers on local Osaka Anvil. Checking them in groups of four took
@@ -45,7 +45,7 @@ about 9M gas of work. Internal call costs differ from standalone receipts.
 
 | Technique | Existing consumer | Work still charged |
 |---|---|---|
-| Data parallelism | [Keccak in place](../../dsig-v2/crates/dsig-slab/src/keccak_in_place.rs) groups permutation segments and gathers eight boundary claims. The [direct gate prover](../../dreggference/scripts/p3_native_gate.rs) processes many bit gates with one sumcheck. | Those are repetitions inside a proof. Independent browser proofs have distinct commitments and challenges. |
+| Data parallelism | [Keccak in place](../../dsig-v2/crates/dsig-slab/src/keccak_in_place.rs) groups permutation segments and gathers eight boundary claims. The [direct gate prover](../../dreggference/crates/dreggference-p3/src/p3_native_gate.rs) processes many bit gates with one sumcheck. | Those are repetitions inside a proof. Independent browser proofs have distinct commitments and challenges. |
 | Specialization | [Ordinary compiler](../../dreggference/scripts/p3_native_ordinary.py) factors fixed binary incidences, eliminates dead operations, and schedules by opcode. [Regular evaluator](../../dreggference/lean/Dreggference/Evm/P3NativeRegular.lean) exploits the Keccak layout. | The fixed 20,656-byte schedule is reusable. Its intermediate values depend on the transcript. Deploying a schedule does not pay for running it. |
 | Holographic accumulation | [Carried public matrices](../../dsig-v2/crates/dsig-slab/src/carried_public.rs) fold claims against a common matrix. [PanZK](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) collects matrix IDs and builds the registered oracle lookup. | The final decider still calls the oracle at the combined point. These paths have different keys, fields and proofs from DirectP3Lab. |
 | Specialized recursion | [EndpointIvc](endpoint-recursion.md) constrains the prior proof and an application block inside a registered Sheetpan transition. A cold verifier checked 32 calls covering 43 transfers using one 525,240-byte SSP1. | That endpoint experiment uses a different, transparent SemVM relation with TurboSHAKE12. Its receipt supplies no Osaka measurement or private Pool5 authorization. |
@@ -111,13 +111,13 @@ The implementation uses Keccak Fiat–Shamir. No adaptive or quantum
 Fiat–Shamir theorem, composite security tier or new hiding property is
 inferred from the interactive calculation.
 
-The [Rust prover](../../dreggference/scripts/p3_batch_axis.rs) samples
+The Rust prover samples
 the polynomial on 47 distinct field points and interpolates it in Newton
 form. At eight it evaluates the map 47 × (4 + 2 + 1) = 329 times. Round
 construction took 5.63 ms here, excluding the initial answers, full native
 child checks, file handling, browser and EVM. The [Lean program](../../dreggference/lean/Dreggference/Evm/P3BatchAxis.lean)
 uses a fixed program digest and two immutable subprogram addresses. The
-[driver](../../dreggference/scripts/p3_batch_axis.py) compares the original
+driver compares the original
 and split entry points on every row. It derives the degree bound from the
 same graph used by the prover and compares the projected vector to Python.
 
@@ -179,25 +179,3 @@ verifier. Hashes and long dependent multiplication chains make naive
 composition very high degree. Keep those regions in low-degree tables
 or separately checked coprocessors. The [progress requirements](direct-p3-batching.md)
 for stale rows, atomic groups, availability and direct exits remain.
-
-## Reproduction
-
-Use the existing direct browser dependencies, the warm native Plonky3
-release rlibs and a fresh directory. All calls use synthetic data and
-loopback Anvil. The export contains only public statements and proofs.
-
-```sh
-export DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1
-work=$(mktemp -d)
-(cd dreggference/web && node scripts/p3-native-check.mjs "$WASM" --export-eight "$work/wallets")
-python3 -B dreggference/scripts/p3_native_trace.py --out "$work"
-mkdir "$work/check"
-cp -R "$work/wallets/0" "$work/check/packet"
-python3 -B dreggference/scripts/p3_native.py --folded --rate 5 | python3 -c 'import json,sys;sys.stdout.buffer.write(bytes.fromhex(json.load(sys.stdin)["key"][2:]))' > "$work/check/packet/program.bin"
-python3 -B dreggference/scripts/p3_batch_child.py --deps "$DEPS" --out "$work/child" --plan "$work/plan.bin" --rate 5 "$work/check/packet"
-python3 -B dreggference/scripts/p3_batch_axis.py "$work/wallets" --deps "$DEPS" --child "$work/child"
-```
-
-WASM is the absolute path to a folded rate-5 wallet, DEPS the native
-release/deps directory. Supplying the child verifier runs the complete
-off-chain checks. Omitting it only tests the map inputs and outputs.

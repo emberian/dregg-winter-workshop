@@ -164,14 +164,7 @@ opened values themselves.
 
 ## Executable evidence and alternatives
 
-Run the bounded native probe without Cargo or dependency rebuilding:
-
-```sh
-DSIG_THREADS=2 python3 -B dreggference/scripts/p3_salted_probe.py \
-  --deps /tmp/dww-p3.xaBHIh/target/release/deps
-```
-
-The source uses public, deterministic test seeds and a synthetic constant
+The bounded native probe used public, deterministic test seeds and a synthetic constant
 bit table. It checks salt retention, fresh and cloned commitment separation,
 a seed-reuse negative control, pruned multi-opening verification, altered
 salt/value/width rejection, and binary WHIR at the payment's 23-variable,

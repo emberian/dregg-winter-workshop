@@ -51,7 +51,7 @@ impl Price {
 }
 
 #[test]
-#[ignore = "P3_METER_SO and P3_INPUT prepared by solana_p3.py"]
+#[ignore = "P3_METER_SO and a P3_INPUT directory of decision, fold, profile and merkle packets"]
 fn price_binary_whir_sections() {
     let path = PathBuf::from(std::env::var_os("P3_INPUT").unwrap());
     let load = |part: &str| std::fs::read(path.join(format!("{part}.bin"))).unwrap();
@@ -245,7 +245,7 @@ fn price_binary_whir_sections() {
 }
 
 #[test]
-#[ignore = "rate8 P3_METER_SO and P3_INPUT prepared by solana_exit_shapes.py"]
+#[ignore = "rate8 P3_METER_SO and a P3_INPUT directory of Exit2 packets and their reference"]
 fn price_exit_sections() {
     let path = PathBuf::from(std::env::var_os("P3_INPUT").unwrap());
     let load = |part: &str| std::fs::read(path.join(format!("{part}.bin"))).unwrap();

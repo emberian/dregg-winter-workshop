@@ -67,7 +67,7 @@ Every child tail is still due. The chain authenticates its bytes, stores their h
 
 Both reserves ended empty. The shared route changes the verification argument. There is no shared private mask, synchronized row challenge or cooperative signing requirement.
 
-A [different arithmetic experiment](../../dreggference/scripts/binary_wrap.py) found that 571 of 578 bank weights would coincide if all prefix challenges coincided. The seven variable indices are 55, 194, 246, 298, 350, 402 and 454. Synthetic groups of 2, 4 and 8 check the corrections. Ordinary independent proofs do not share those coins. This exercise supplies no new commitment, hiding theorem, batch proof or settlement.
+A different arithmetic experiment found that 571 of 578 bank weights would coincide if all prefix challenges coincided. The seven variable indices are 55, 194, 246, 298, 350, 402 and 454. Synthetic groups of 2, 4 and 8 check the corrections. Ordinary independent proofs do not share those coins. This exercise supplies no new commitment, hiding theorem, batch proof or settlement.
 
 Related measurements cover [public-map folding](incremental-fold-research.md), [proof repository joins](incremental-math-sharing.md), [inference](incremental-inference-sharing.md) and [joint openings](shared-openings.md). The [paid dispute experiment](dispute-market.md) is a different trust model and excluded from every gas target above.
 
@@ -88,7 +88,6 @@ python3 -B "$driver" direct "${base[@]}"
 python3 -B "$driver" layers "${base[@]}" "${extras[@]}" | tee "$work/transfer.log"
 python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --standard128
 python3 -B "$driver" stream "${base[@]}" "${extras[@]}" --rfq
-python3 -B dreggference/scripts/spend_price.py "$work/transfer.log"
 ```
 
-The library hash is the local example. Use the matching row-lab artifact on another build. Pass `--target 25000000`, `--target 8000000` or `--target 2000000` to spend_price.py to require **both** solo spends to pass individually. It rejects conditional-service logs and does not score an isolated stage or a pair average. None of those targets passes on the present receipts.
+The library hash is the local example. Use the matching row-lab artifact on another build. None of those targets passes on the present receipts.

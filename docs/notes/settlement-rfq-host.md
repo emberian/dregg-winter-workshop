@@ -23,7 +23,7 @@ Both statements must contain this same memo. The host recomputes both capsules f
 
 ## State transitions
 
-1. Each wallet checks the invoice and its own outgoing terms before producing its proof. The [local relay](../../dreggference/web/scripts/row-settle.mjs) computes ordinary public proof hints. Either leg may be staged first.
+1. Each wallet checks the invoice and its own outgoing terms before producing its proof. The local relay computes ordinary public proof hints. Either leg may be staged first.
 2. `stageLeg` consumes the verified continuation for the canonical statement digest and checks the opening. Only then does it set `legReady[digest]`. It records proof validity. It does not lock inputs or guarantee a fill. A direct `finish` rejects the reserved prefix. Rewriting the memo changes the digest checked by the Lean vault.
 3. `settlePair` checks the quote, distinct statement digests, both approvals and the inclusive deadline against the block timestamp. It consumes both approvals and calls the [Lean vault](../../dreggference/lean/Dreggference/Evm/DreggFiVault.lean) twice with canonical private spend calldata. Each callback is restricted to that vault, the program key, the active digest and an empty proof. The vault checks the live nullifiers and known root for each leg. It publishes the resulting tree once. A refusal by the **second** leg reverts the first spend and restores both approvals.
 4. After expiry, anyone with both statements and the deadline may call `clearExpired` to remove stored approvals. The funds were never escrowed. A party wishing to cancel earlier can race the settlement with a competing authorized spend. There is no guaranteed cancellation or reimbursement for failed proof transport. An expired leg can still be staged because that operation sees only its own statement. The final deadline check remains mandatory. Orphaned approvals may require explicit cleanup.
@@ -45,11 +45,5 @@ DSIG_THREADS=2 python3 -B dreggference/scripts/rfq_host.py
 ```
 
 The [seven scoped tests](../../dreggference/scripts/RfqHost.t.sol.in) exercise the actual Lean vault with a test-only predecessor and opening. They cover independent staging, the deadline boundary, replay, direct-spend exclusion, changed statement or hint, modified terms, duplicate or substituted legs, both capsule components, expiry cleanup and rollback on a stale second spend. These fixture gas readings cannot price a proof.
-
-The full browser test uses the warm WASM, vault artifacts and test ERC-20 from the [web setup](../../dreggference/web/README.md). Set `ROW_TEST_BINARY` to a matching row-lab test executable to reuse the existing public relay build. Run on fresh local Anvil with
-
-```sh
-(cd dreggference/web && DSIG_THREADS=2 CARGO_BUILD_JOBS=2 node scripts/evm-check.mjs --rfq)
-```
 
 Budget both complete proof sequences and the final call as the trade. Keep setup, initial funding, experimental failure branches and independent withdrawals separate.

@@ -213,7 +213,6 @@ const paymentsFlow: Flow = {
     ["Encrypted delivery", "docs/notes/p3-joint-delivery.md"],
     ["Gas receipts", "docs/notes/p3-joint-delivery.json"],
     ["Sponsor limits","docs/notes/p3-sponsor.md"],
-    ["Batch controls","dreggference/web/scripts/p3-batch-wallet.mjs"],
     ["Wallet discovery", "docs/notes/p3-spendable.md"],
   ],
 };

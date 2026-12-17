@@ -2,7 +2,7 @@
 
 A public relay can check all the GF320 multiplications in the current bank and send dot with one Plonky3 binary WHIR opening. It uses the existing proof bytes and no note secrets. **The product table by itself gives no payment authority.** In particular, a table of all zeros also satisfies every product constraint.
 
-The [driver](../../dreggference/scripts/p3_wrapper.py) takes public exports of real browser proofs. The [Rust check](../../dreggference/scripts/p3_wrapper.rs) links the existing Plonky3 release libraries. On transfer, withdrawal and the Standard128 input control, the host replayed 264 paired Keccak challenges, checked all 2,890 addressed bank entries, recomputed the residual including 571 sends, and matched the bank's two digest pairs. This covers 1,704 prefix and 2,096 bank permutations on each input. The host checks use the exported preimages. The outer proof only checks the products.
+The driver takes public exports of real browser proofs. The Rust check links the existing Plonky3 release libraries. On transfer, withdrawal and the Standard128 input control, the host replayed 264 paired Keccak challenges, checked all 2,890 addressed bank entries, recomputed the residual including 571 sends, and matched the bank's two digest pairs. This covers 1,704 prefix and 2,096 bank permutations on each input. The host checks use the exported preimages. The outer proof only checks the products.
 
 ## Keep the original field
 
@@ -34,36 +34,11 @@ An outer verifier must pin the circuit, profile, public spend digest and byte gr
 
 I would put the product, Keccak and wiring traces into separate regions of one bit commitment, then open their terminal claims together. Make the fixed linear gathers and XORs explicit as a second relation. A single random projection of destination disagreements pulls back to source coefficients by transposing the fixed map. That map also needs a verified evaluation, otherwise the verifier pays to interpret the original graph. Include the lane, scalar, projection, query selection, tree and opening checks before comparing the wrapper with [four-call settlement](incremental-sharing.md). The host's success on known fixture preimages gives none of those guarantees.
 
-## Replay
-
-With a matching Rust toolchain and the release dependencies of the current Plonky3 binary example, run from the workshop root. Point P3 at the directory containing its target directory. Use a fresh dependency directory or one with unambiguous matching versions.
-
-```sh
-export DSIG_THREADS=2 RAYON_NUM_THREADS=2 RUSTUP_TOOLCHAIN=nightly
-python3 -B dreggference/scripts/p3_wrapper.py --reduce --sweep \
-  --rlib "$P3"/target/release/deps/libp3_binary_field-*.rlib /tmp/dww-row-transfer
-```
-
-Omit `--sweep` to test only the three-fixture control schedule. Supply each additional capture directory as another positional argument. The driver compiles its own kernel with one codegen unit and reuses the Plonky3 libraries.
-
 ## Inputs for Lean and the EVM
 
 The product kernel supports two fixture sources at a fixed shape. The browser route replays the packet and the exact optimized bank graph. The generic route takes an independently prepared public subject and a list of 1 to 8,192 product rows. Both use the same 8,192-row table, log inverse rate 5, folding 4 and first reduction 2. Use `P3_KERNEL` to build the small driver once and reuse that same executable. Change the path for a new driver or Plonky3 revision.
 
-```sh
-work=$(mktemp -d)
-export RUSTUP_TOOLCHAIN=nightly RAYON_NUM_THREADS=2 DSIG_THREADS=2
-export P3_KERNEL="$work/product-kernel"
-driver=dreggference/scripts/p3_wrapper.py
-P3_EXPORT="$work/wallet" python3 -B "$driver" --reduce \
-    --rlib "$P3"/target/release/deps/libp3_binary_field-*.rlib /tmp/dww-row-transfer
-
-P3_PRODUCT_ROWS="$work/wallet/products.bin" P3_PACKET="$work/wallet/packet.bin" \
-    P3_EXPORT="$work/replay" python3 -B "$driver"
-diff -rq "$work/wallet" "$work/replay"
-```
-
-Each input row has 15 little-endian u64 limbs in A, B, C order, five limbs per GF320 element. The driver checks C = A × B before committing the supplied rows and adds its own zero column and rows. The transfer reproduced byte-for-byte through the generic path. Changing the last byte of the first product was refused.
+Each input row has 15 little-endian u64 limbs in A, B, C order, five limbs per GF320 element. The driver checked C = A × B before committing the supplied rows and adds its own zero column and rows. The transfer reproduced byte-for-byte through the generic path. Changing the last byte of the first product was refused.
 
 The shared transcript uses the original `JSP2/public-products/control/v1` tag. The public subject for another application must bind its own application identity, expected program, statement and layout, including the intended unpadded row count. The product check alone does not enforce this binding or prove that the application emitted those rows. The generic input is a laboratory test, with no authorization to apply a payment or admit a theorem.
 

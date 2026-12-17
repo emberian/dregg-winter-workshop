@@ -10,7 +10,7 @@ is 18.8% across funding, payment, publication and cash-out.
 
 The [browser](pool5-atomic.md) now offers **Combine two notes if possible**.
 Keep single-first for users who want to separate receipts. Measure a
-complete funded trace before changing the default. The [model](../../dreggference/scripts/pool5_economy.py)
+complete funded trace before changing the default. The model
 uses actual receipt gas as unit prices. Only the underlying [standalone
 wallet](pool5-next.json) and [shared verifier](p3-paired-exits.json)
 experiments ran on Anvil. No new proofs or chain transactions ran here.
@@ -141,18 +141,10 @@ and 20 exit proofs for 902,467,548 gas. Separate bills take 110 sends
 and 20 exits for 1,469,119,088 gas. The pair-first advantage is contingent
 on wallet inventory.
 
-## Reproduce
+## What the model checked
 
-From the repository root, use Python 3 and Node with TypeScript stripping
-(the local run used Python 3.15 and Node 26). Omit the last flag for a
-Python-only replay. No network or build is required.
-
-```sh
-python3 -B dreggference/scripts/pool5_economy.py --check --compare-wallet
-```
-
-Without arguments the script prints the [forecast](pool5-economy.json).
-It checks every instruction, per-holder payout, distinct consumption,
+The [forecast](pool5-economy.json) is the model's output.
+It checked every instruction, per-holder payout, distinct consumption,
 conservation, recovery and the proof identity. The optional differential
 compares 47,520 ordinary and exact leaf selections or refusals under both preferences with
 the actual TypeScript selector. The model uses a fixed output order for

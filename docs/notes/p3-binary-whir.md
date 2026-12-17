@@ -46,11 +46,7 @@ The smallest example would cost 6,623,120 gas at the single-call floor if every 
 
 ## Reproduce
 
-[All samples](p3-binary-whir.json) are readable without building Plonky3. The second command takes a warm executable from the pinned revision.
+[All samples](p3-binary-whir.json) are readable without building Plonky3.
 
-```sh
-python3 -B dreggference/scripts/price_p3.py
-python3 -B dreggference/scripts/price_p3.py --exe "$P3_TARGET/release/examples/prove_hash_binary"
-```
 
 For the local run I used an isolated copy of the pinned source with the unrelated zkhash Git dev-dependency removed from bn254/Cargo.toml to resolve packages without that Git checkout. The upstream checkout is clean. The example and its proof code were unchanged. I used release mode without parallel features, target-cpu=native, two Cargo jobs, two codegen units and LTO disabled. The build target was `cargo build --release -j2 -p p3-examples --example prove_hash_binary`.

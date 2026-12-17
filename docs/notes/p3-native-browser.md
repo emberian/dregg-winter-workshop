@@ -17,36 +17,31 @@ the same spend. Other errors stop the call. No transaction is sent
 during these local attempts. Timing and the full privacy argument remain
 open. Use test credentials and test funds only.
 
-From the repository root, use the pinned Plonky3 checkout and local Cargo
-cache described below, both Rust WebAssembly targets, Chrome and Playwright.
-Install the web dependencies with `npm ci` in `dreggference/web` first.
-The first two commands after allocating the work directory build separate
-coset dependency caches. Reuse them for subsequent builds.
+From the repository root, use the local Cargo cache, both Rust WebAssembly
+targets, Chrome and Playwright. Install the web dependencies with `npm ci`
+in `dreggference/web` first. Cargo builds the pinned S03 and ExitP provers.
 
 ```sh
 export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 work=$(mktemp -d)
-python3 -B dreggference/web/scripts/p3-native-deps.py --cosets --work "$work/st"
-python3 -B dreggference/web/scripts/p3-native-deps.py --cosets --threads --work "$work/mt"
-export DREGGFI_P3_ST_TARGET="$work/st/target" DREGGFI_P3_MT_TARGET="$work/mt/target"
-DREGGFI_WASM_OUT="$work/vaults" bash dreggference/web/scripts/build-wasm.sh
+DREGGFI_EVM_P3=1 DREGGFI_WASM_OUT="$work/vaults" bash dreggference/web/scripts/build-wasm.sh
 (cd dreggference/web && node scripts/p3-native-check.mjs "$work/vaults" --with-standard-abi --repeat)
 ```
 
 This stages the pair outside `public/`. The Chrome check uses the regular
 client for a single-threaded payment and threaded withdrawal. It compares
 previews and spent markers and requires different commitments on repeat.
-It runs without an RPC. To package these modules with the site, keep both
-target variables exported and run the normal web build with
-`DREGGFI_WASM_OUT` unset. Omitting both target variables builds the
-standard modules without S03, which cannot fund or spend through this
-Ethereum wallet. Setting `VITE_ETHEREUM_DEPLOYMENT_SHA256` in the build
-environment requires both targets.
+It runs without an RPC. To package these modules with the site, keep
+`DREGGFI_EVM_P3=1` exported and run the normal web build with
+`DREGGFI_WASM_OUT` unset. Without it the build makes the standard modules
+without S03, which cannot fund or spend through this Ethereum wallet.
+Setting `VITE_ETHEREUM_DEPLOYMENT_SHA256` in the build environment
+requires `DREGGFI_EVM_P3=1`.
 
 The combined build selects the Rust libraries reported by that Cargo
 invocation. It checks both program keys, the selected threading modes and
 all exports of each corresponding Cargo wallet before installing either
-module. The direct-only experiment below still accepts warm dependencies.
+module.
 
 Both independent reviews flagged stale library selection. With the
 current Cargo list, removing even the wire library from the allowed set
@@ -58,9 +53,9 @@ Rust modules, while the upstream coset adapter is a source patch.
 
 ## Direct-only research harness
 
-The [local wallet build](../../dreggference/web/scripts/p3-native-build.py) compiles the [direct Plonky3 prover](../../dreggference/scripts/p3_native.rs) into the same single-threaded WASM module as the wallet custody methods. The direct module has no host imports. It exports `dw_evm_prove_direct` and omits `dw_evm_prove`. The earlier EVM proof methods are removed from the two temporary entry crates before compilation. The browser uses the existing Pool5 trace builder and credentials, without constructing an earlier proof.
+The local wallet build compiles the [direct Plonky3 prover](../../dreggference/crates/dreggference-p3/src/p3_native.rs) into the same single-threaded WASM module as the wallet custody methods. The direct module has no host imports. It exports `dw_evm_prove_direct` and omits `dw_evm_prove`. The earlier EVM proof methods are removed from the two temporary entry crates before compilation. The browser uses the existing Pool5 trace builder and credentials, without constructing an earlier proof.
 
-The [custody method](../../dreggference/web/scripts/p3-native-custody.rs) fills the two input credentials internally and checks the 6,176-word trace's first 44 words against the public statement. The prover takes the trace, the 352-byte statement and a fresh 32-byte WebCrypto seed. A successful call returns exactly three fields. These are the statement, 32-byte vault spend digest and one proof prefixed with the eight-byte ASCII marker `DWWP3N01`. The marker selects a format. The program digest and verifier must separately agree on the public plan, encoding rate and folded check.
+The custody method fills the two input credentials internally and checks the 6,176-word trace's first 44 words against the public statement. The prover takes the trace, the 352-byte statement and a fresh 32-byte WebCrypto seed. A successful call returns exactly three fields. These are the statement, 32-byte vault spend digest and one proof prefixed with the eight-byte ASCII marker `DWWP3N01`. The marker selects a format. The program digest and verifier must separately agree on the public plan, encoding rate and folded check.
 
 The [loopback harness](../../dreggference/web/scripts/p3-native-browser.mjs) routes the test wallet WASM and its matching `proveEvm` method on a single Playwright page. It refuses a module with host imports or the earlier EVM proving export. It requires the single-threaded browser profile. The old UI schedule string is retained as a local harness selector. It does not assert that a security profile has been achieved. The shipped client, public WASM and shared build targets stay unmodified.
 
@@ -81,21 +76,3 @@ The V2 plan has SHA-256 `07340c5a7d93b81857cbd52a6c348c692cebba58ca11f5e59eeca07
 Sizes include the eight-byte transport marker. Times cover the first direct proving call in each context after preview. They exclude browser startup, the approximately 10 MiB WASM download and any network or chain latency. The memory column is allocated WASM linear memory at return. It excludes JavaScript and the rest of Chrome. Different randomness changes the Merkle multiproof size. These single observations are engineering controls on a shared Mac. They are insufficient to predict mobile latency or memory availability.
 
 In the folded controls, increasing redundancy saved 10,528 bytes on the transfer but increased WASM allocation by a factor of 7.16. The cheaper client is the log inverse rate 5 build. The two rate 5 controls also passed the fresh-commitment repeat check. Use the corresponding vault's full receipts to decide whether a given client can justify the additional redundancy.
-
-## Reproduce
-
-Use the workshop's Rust 1.99.1 toolchain, `wasm32-unknown-unknown`, local Playwright and Chrome, and an existing single-threaded [browser wallet build](../../dreggference/web/scripts/build-wasm.sh). The build script discovers matching release dependencies from their Cargo fingerprints. Use `--wallet-target` for a non-default Cargo target directory. An incomplete release build or changed source interface can require a fresh dependency build. The following commands assume the pinned Plonky3 checkout at revision `0d803737b681774186cd283b1fd2d8e493655c82` and locally cached Cargo dependencies.
-
-```sh
-export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
-work=$(mktemp -d)
-python3 -B dreggference/scripts/p3_native_trace.py --out "$work"
-python3 -B dreggference/web/scripts/p3-native-deps.py \
-  --p3 "$HOME/src/Plonky3" --work "$work/deps"
-python3 -B dreggference/web/scripts/p3-native-build.py \
-  --p3-target "$work/deps/target" --plan "$work/plan.bin" \
-  --rate 5 --out "$work/payment.wasm"
-(cd dreggference/web && node scripts/p3-native-check.mjs "$work/payment.wasm" --repeat)
-```
-
-The dedicated [dependency builder](../../dreggference/web/scripts/p3-native-deps.py) runs offline once in its own empty directory. Reuse the resulting `--p3-target` for further builds. Give each module a fresh output filename. Add `--folded` to include the extra ring evaluation proof, or `--rate 8` for greater encoding redundancy. These are compile-time choices that also change the program identity. Price a specific program and its corresponding verifier together.

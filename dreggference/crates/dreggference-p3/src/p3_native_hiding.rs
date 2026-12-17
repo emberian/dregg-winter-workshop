@@ -1552,9 +1552,3 @@ mod tests {
         (0..N).map(|i| shares[i] ^ shares[i + N]).collect()
     }
 }
-
-// Available only to the isolated native coupling test.
-#[cfg(p3_privacy_test)]
-#[path = "p3_privacy.rs"]
-#[rustfmt::skip]
-pub(crate) mod privacy;
