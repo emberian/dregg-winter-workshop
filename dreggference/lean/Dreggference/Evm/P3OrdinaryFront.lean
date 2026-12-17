@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
-import Dreggference.Evm.P3OrdinaryPublic
+import Dreggference.Evm.P3WideRead
 import Dreggference.Evm.P3OrdinaryTables
 
 /-!
@@ -146,5 +146,156 @@ theorem mid_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = som
 end Mid
 
 #assert_std_axioms mid_spec
+
+/-! ## The scalar inputs -/
+
+open Dreggference.Evm.P3OrdinaryNibble (putS ldS incS incS_run bump up_apart ltN_run)
+open Dreggference.Evm.P3WideTimes (word word_length)
+open Dreggference.Evm.P3WideRead (Rows Limbs readV readF_run readV_eq init_spec hp hq)
+
+theorem decode_eq (sb : Nat) : P3NativeOrdinary.decode sb =
+    .seq (P3Wide.init 0x5000) (.seq (putS 8352 (EvmDsl.pushNat 0)) (.seq (putS 8384 (EvmDsl.pushNat 1))
+      (.seq (putS 0x400 (EvmDsl.pushNat 0)) (.seq (putS 0x420 (EvmDsl.pushNat 8416))
+        (.whileNz (EvmDsl.eLt (ldS 0x400) (EvmDsl.pushNat sb))
+          (.seq (EvmDsl.mstore (ldS 0x420) (P3Wide.readF 0x5000 (ldS 0x400)))
+            (.seq (incS 0x400 24) (incS 0x420 32)))))))) := rfl
+
+theorem store_read_run (cd : Bytes) (G : Nat → UInt8) :
+    prun cd (EvmDsl.mstore (ldS 0x420) (P3Wide.readF 0x5000 (ldS 0x400))) (G, []) =
+      some (upd G (val G 0x420) (word (readV G (cdw cd (val G 0x400)))), []) := by
+  simp only [EvmDsl.mstore, P3WideRead.prun_seqList, List.foldlM_cons, List.foldlM_nil, ldS, readF_run,
+    P3WideRead.bind_some', ldS_run' cd G 0x420]
+  rfl
+
+section Decode
+variable (inp : Nat → F) (T : Nat → UInt8) (sb : Nat)
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+  {R : Except Fault Frame.Exit → Prop} {w : World}
+
+/-- The decode loop after `i` scalars. -/
+structure DecAt (G : Nat → UInt8) (i : Nat) : Prop where
+  rows : Rows G
+  tape : Above T G
+  pos : val G 0x400 = 24 * i
+  dst : val G 0x420 = regAt (2 + i)
+  r0 : val G (regAt 0) = rep (inp 0)
+  r1 : val G (regAt 1) = rep (inp 1)
+  done : ∀ j, j < i → val G (regAt (2 + j)) = rep (inp (2 + j))
+  hi : i ≤ sb / 24
+
+theorem ap32 (H : Nat → UInt8) (a q v : Nat) (h : q + 32 ≤ a ∨ a + 32 ≤ q) : val (upd H a (word v)) q = val H q :=
+  val_upd_apart _ _ (word_length _) h
+
+theorem DecAt.next {G : Nat → UInt8} {i : Nat} (h : DecAt inp T sb G i) (hi : i < sb / 24)
+    (hq : 2 + sb / 24 ≤ 379) :
+    DecAt inp T sb (bump (bump (upd G (regAt (2 + i)) (word (rep (inp (2 + i))))) 0x400 24) 0x420 32) (i + 1) := by
+  have rl := reg_lt (r := 2 + i) (by omega)
+  have rg := regAt_ge (2 + i)
+  have rl0 := reg_lt (r := 0) (by omega)
+  have rg0 := regAt_ge 0
+  have g400 : val (upd G (regAt (2 + i)) (word (rep (inp (2 + i))))) 0x400 = 24 * i := by rw [ap32 _ _ _ _ (by omega)]; exact h.pos
+  have g420 : val (upd G (regAt (2 + i)) (word (rep (inp (2 + i))))) 0x420 = regAt (2 + i) := by rw [ap32 _ _ _ _ (by omega)]; exact h.dst
+  have fr (k : Nat) (hk : k < 0x400 ∨ 0x440 ≤ k ∧ k < regAt (2 + i) ∨ regAt (2 + i) + 32 ≤ k) :
+      bump (bump (upd G (regAt (2 + i)) (word (rep (inp (2 + i))))) 0x400 24) 0x420 32 k = G k := by
+    unfold bump
+    rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega)]
+  have vfr (q : Nat) (hk : q + 32 ≤ 0x400 ∨ 0x440 ≤ q ∧ q + 32 ≤ regAt (2 + i) ∨ regAt (2 + i) + 32 ≤ q) :
+      val (bump (bump (upd G (regAt (2 + i)) (word (rep (inp (2 + i))))) 0x400 24) 0x420 32) q = val G q :=
+    val_congr fun k k1 k2 => fr k (by omega)
+  refine ⟨fun a e ha he => ?_, fun k hk => (fr k (by omega)).trans (h.tape k hk), ?_, ?_, ?_, ?_,
+    fun j hj => ?_, by omega⟩
+  · rw [P3WideRead.rowA] at *
+    rw [vfr _ (by unfold regAt P3OrdinaryTape.regBase at *; omega)]; exact h.rows a e ha he
+  · unfold bump
+    rw [ap32 _ _ _ _ (by omega), val_word _ _ (Nat.mod_lt _ (by decide)), g400, Nat.mod_eq_of_lt (by omega)]
+    omega
+  · unfold bump
+    rw [val_word _ _ (Nat.mod_lt _ (by decide)), ap32 _ _ _ _ (by omega), g420, Nat.mod_eq_of_lt (by omega)]
+    unfold regAt; omega
+  · rw [vfr _ (by unfold regAt P3OrdinaryTape.regBase at *; omega)]; exact h.r0
+  · rw [vfr _ (by unfold regAt P3OrdinaryTape.regBase at *; omega)]; exact h.r1
+  · by_cases ej : j = i
+    · subst ej
+      unfold bump
+      rw [ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega)]
+      exact val_word _ _ (P3WideField.rep_lt _)
+    · rw [vfr _ (by unfold regAt P3OrdinaryTape.regBase at *; omega)]; exact h.done j (by omega)
+
+/-- **The scalars**: `decode sb` builds the byte tables and puts zero, one and the `sb / 24`
+field elements whose limbs the call data holds at `24 i` into registers `0`, `1` and `2 + i`. -/
+theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zero) (h1 : inp 1 = one)
+    (hl : ∀ i, i < sb / 24 → Limbs ctx.calldata (24 * i) (inp (2 + i))) (hsb : sb % 24 = 0)
+    (hroom : 2 + sb / 24 ≤ 379) :
+    EvmHoare fns ctx rank hidden (fun s => ∃ F, Line w F [] s ∧ Above T F)
+      (fun s => ∃ F, Line w F [] s ∧ Above T F ∧ ∀ r, r < 2 + sb / 24 → val F (regAt r) = rep (inp r)) R
+      (P3NativeOrdinary.decode sb) := by
+  rw [decode_eq]
+  refine hoare_ex fun F => ?_
+  intro s ⟨hs, hT⟩
+  refine (hoare_seq (init_spec hR hE F) ?_) s hs
+  refine hoare_ex fun G1 => ?_
+  intro s ⟨hs, rows, fr1⟩
+  have hsbl : sb < 2 ^ 256 := by omega
+  refine (hp hR (P3OrdinaryProg.put_run _ _ _ _ _) (hp hR (P3OrdinaryProg.put_run _ _ _ _ _)
+    (hp hR (P3OrdinaryProg.put_run _ _ _ _ _) (hp hR (P3OrdinaryProg.put_run _ _ _ _ _) ?_)))) s hs
+  simp only [show (8352 : Nat) % 2 ^ 256 = 8352 from rfl, show (8384 : Nat) % 2 ^ 256 = 8384 from rfl,
+    show (1024 : Nat) % 2 ^ 256 = 1024 from rfl, show (1056 : Nat) % 2 ^ 256 = 1056 from rfl,
+    show (0 : Nat) % 2 ^ 256 = 0 from rfl, show (1 : Nat) % 2 ^ 256 = 1 from rfl,
+    show (8416 : Nat) % 2 ^ 256 = 8416 from rfl]
+  let G2 := upd (upd (upd (upd G1 8352 (word 0)) 8384 (word 1)) 1024 (word 0)) 1056 (word 8416)
+  have dec0 : DecAt inp T sb G2 0 := by
+    have vfr (q : Nat) (hk : 8416 ≤ q) : val G2 q = val G1 q := by
+      show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega), ap32 _ _ _ _ (by omega)]
+    refine ⟨fun a e ha he => ?_, fun k hk => ?_, ?_, ?_, ?_, ?_, fun j hj => absurd hj (by omega), by omega⟩
+    · rw [vfr _ (by unfold P3WideRead.rowA; omega)]; exact rows a e ha he
+    · show upd _ _ _ k = _
+      rw [up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega), up_apart _ _ _ _ (by omega),
+        up_apart _ _ _ _ (by omega), fr1 k (by omega)]; exact hT k hk
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by omega), val_word _ _ (by decide)]
+    · show val (upd _ _ _) _ = _
+      rw [val_word _ _ (by decide)]; rfl
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide),
+        show regAt 0 = 8352 from rfl, val_word _ _ (by decide), h0,
+        rep_zero]
+    · show val (upd _ _ _) _ = _
+      rw [ap32 _ _ _ _ (by decide), ap32 _ _ _ _ (by decide), show regAt 1 = 8384 from rfl,
+        val_word _ _ (by decide), h1, rep_one]
+  have loop : EvmHoare fns ctx rank hidden (fun s => ∃ G i, Line w G [] s ∧ DecAt inp T sb G i)
+      (fun s => ∃ G, Line w G [] s ∧ DecAt inp T sb G (sb / 24)) R
+      (.whileNz (EvmDsl.eLt (ldS 0x400) (EvmDsl.pushNat sb))
+        (.seq (EvmDsl.mstore (ldS 0x420) (P3Wide.readF 0x5000 (ldS 0x400))) (.seq (incS 0x400 24) (incS 0x420 32)))) := by
+    refine hoare_while hR hE (Ib := fun s => ∃ G i, Line w G [] s ∧ DecAt inp T sb G i ∧ i < sb / 24)
+      (fun s t' ⟨G, i, hs, ha⟩ k e => ⟨G, i, line_stable w G _ s t' hs k e, ha⟩) ?_ ?_
+    · refine hoare_ex fun G => hoare_ex fun i => ?_
+      intro s ⟨hs, hd⟩
+      have := hd.hi
+      refine P3OrdinaryNibble.cond_branch hR (ltN_run ctx.calldata G 0x400 sb (by decide) hsbl)
+        (fun hc t ht => ⟨G, i, ht, hd, ?_⟩) (fun hc t ht => ⟨G, ht, ?_⟩) s hs
+      · rw [hd.pos] at hc
+        exact Classical.byContradiction fun hn => hc (by rw [if_neg (by omega)])
+      · rw [hd.pos] at hc
+        have : i = sb / 24 := Classical.byContradiction fun hn => by
+          rw [if_pos (by omega)] at hc; exact absurd hc (by decide)
+        subst this; exact hd
+    · refine hoare_ex fun G => hoare_ex fun i => ?_
+      intro s ⟨hs, hd, hi⟩
+      have hr := readV_eq hd.rows (hl i hi)
+      have e1 := store_read_run ctx.calldata G
+      rw [hd.pos, hd.dst, hr] at e1
+      exact hp hR e1 (hp hR (incS_run _ _ _ _ (by decide) []) (hq hR (incS_run _ _ _ _ (by decide) [])
+        fun t ht => ⟨_, i + 1, ht, hd.next inp T sb hi hroom⟩)) s hs
+  refine Tactics.hoare_weaken (fun t ht => ⟨G2, 0, ht, dec0⟩) (fun t ⟨G, ht, hd⟩ => ⟨G, ht, hd.tape, fun r hr => ?_⟩)
+    (fun _ h => h) loop
+  rcases r with _ | _ | r
+  · exact hd.r0
+  · exact hd.r1
+  · have := hd.done r (by omega); rwa [show 2 + r = r + 1 + 1 by omega] at this
+
+#assert_std_axioms decode_spec
+
+end Decode
 
 end Dreggference.Evm.P3OrdinaryFront
