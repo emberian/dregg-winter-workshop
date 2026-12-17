@@ -43,11 +43,6 @@ An unavailable archive, censorship or lost expected frontier can still
 prevent independent recovery. Neither receipt establishes private Pool5
 spend authority.
 
-[Recorded receipts](receipt-parts.json). The [driver](../../dreggference/scripts/receipt_parts.py)
-takes the public framed chain, raw diamond, independent approval and warm
-native receiver. It launches a local Osaka Anvil only.
-
-```sh
-DSIG_THREADS=2 LEAN_NUM_THREADS=1 python3 -B dreggference/scripts/receipt_parts.py \
-  --frame "$CHAIN" --dag "$DIAMOND" --pin "$APPROVAL" --verifier "$NATIVE"
-```
+[Recorded receipts](receipt-parts.json). The part contract is
+[ReceiptParts](../../dreggference/lean/Dreggference/Evm/ReceiptParts.lean);
+`lake exe emit-evm-probes DIR` in `dreggference/lean` writes its bytes.

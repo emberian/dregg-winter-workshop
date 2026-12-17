@@ -2,7 +2,7 @@
 
 The depth-16 private paths contain 512 duplicate 64-bit words. I eliminated them from the actual JSP2 word constraints and reindexed the remaining wires so the verifier can evaluate all 32 copies of a path step together. This keeps the current Keccak note and tree preimages, the six private TurboSHAKE derivations, both complete paths, the absolute indices and the same nullifiers. It requires no registry of visible ancestry, alternate membership root or group of users. A wallet with the original private note and authentication path already has the data this representation needs.
 
-The [executable experiment](../../dreggference/scripts/member_cut.py) changes a proof circuit. It has no authority to spend. No active verifier, browser proof or vault key changed.
+The executable experiment changed a proof circuit. It has no authority to spend. No active verifier, browser proof or vault key changed.
 
 ## The cut
 
@@ -57,8 +57,3 @@ The [earlier aligned 43-port control](verification-costs.md) cost 8,348,559 gas.
 Combining this candidate map with the six-layer curve reduction left **3,670 live products and 7,255 operations**. The 4,840-byte advice was generated at the three original public points. All 579 arithmetic outputs matched the *uncombined candidate* and the additional check was zero each time in GF320. This is a graph census with algebraic tests. The Osaka receipt above is for the uncombined candidate.
 
 Keep the quoted distinction between live cells and physical footprint. The host still has 8,192 addresses, including unused locations. The experiment retains the 12-row-bit challenge tape for direct pricing. The candidate also fits an 11-row-bit axis, but shortening the schedule requires a new challenge allocation and hidden-message layout. The descriptor, zkLean relation, proof generator, origin readers and receipt key would need to change together. A full verifier must re-establish masking and boundary conditions and independently recover and spend both notes. The path change by itself leaves per-child authentication, row projection and the terminal scalar due. Even a free path would not establish a $15 spend.
-
-## Reproduce
-
-The path elimination driver, the public layer helper and the Osaka
-measurement are in git history (`git log -- dreggference/scripts/member_cut.py`).

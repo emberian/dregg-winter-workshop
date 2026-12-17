@@ -3,7 +3,7 @@ import Hfhss.StreamReinsPire
 /-!
 # Exact quadratic attention over a commutative ring
 
-The dual features in `dreggference/scripts/nonlinear_retention.py` store the
+The dual features in the retention simulator (nonlinear-confidential.md) store the
 factor two on the query alone. Group the strict upper triangle by column j
 so its row indices are exactly i < j. No square roots or division are needed.
 

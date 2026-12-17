@@ -41,7 +41,7 @@ choose one of four children. Read the selector signs directly from
 the index in the nullifier preimage. Thus we can avoid a lookup
 table and any additional algebraic hash.
 
-The [executable check](../../dreggference/scripts/exit_signs.py) covers
+The executable check covered
 all 1,024 local sign/round-constant assignments, all selector cases
 and the 456 rounds of the fixed Exit2 example. It generates the
 permutation forward and checks the trace by inverse permutation
@@ -132,11 +132,11 @@ Set WHIR_CAPACITY to the executable when using a separate target.
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=1 LEAN_NUM_THREADS=1
 cargo build --locked --offline --profile test -j2 -p dsig-whir --example whir_capacity
-python3 -B dreggference/scripts/exit_signs.py --extra 6 --control
+(cd dreggference/lean && lake exe emit-evm-probes "$(mktemp -d)")
 ```
 
-Use --extra 4 or 5 for smaller domains. The runner always includes
-the intermediate selectors now. Only local Anvil is used.
+The emitter writes the sign-pair kernels (`ExitSignPair19`, `ExitSignPair20`)
+and the field products (`ExitFieldBenchCubic`, `ExitFieldBenchQuintic`).
 
 ## Pair packing, with the decoding check charged
 
@@ -182,8 +182,8 @@ complete system. The PCS mask alone cannot establish that privacy.
 
 ## How much smaller can the field be?
 
-The [arithmetic screen](../../dreggference/scripts/exit_field_budget.py)
-fixes the larger run's five trees, 22/15/13/11/10 draws, 22 grinding
+The arithmetic screen
+fixed the larger run's five trees, 22/15/13/11/10 draws, 22 grinding
 bits, 1,024 blinders and out-of-domain counts. It evaluates the local
 JohnsonLinear formulas at a fixed fractional slack of 1/256 above
 the square-root agreement, checking every intermediate code. The
@@ -232,11 +232,3 @@ would need an additional privacy-preserving protocol. Keep the single
 exit callable without a partner. Never make either exit depend on a
 batcher's availability.
 
-After the build above, run the following. The instrumented verifier
-is deployed separately and excluded from receipt totals.
-
-```sh
-python3 -B dreggference/scripts/exit_signs.py --pairs --extra 7
-python3 -B dreggference/scripts/exit_signs.py --pairs --extra 8 --control
-python3 -B dreggference/scripts/exit_field_budget.py --bench
-```

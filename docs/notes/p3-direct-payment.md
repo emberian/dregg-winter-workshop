@@ -19,7 +19,7 @@ Use the actual [wallet](../../dreggference/crates/dreggference-wire/src/pool5_jo
 | Ordinary words 0 through 859 | 35 | 25 words per row, including 44 public words and the zero word |
 | Spare | 224 | No assertion these suffice for masking |
 
-The [descriptor reader](../../dreggference/scripts/member_cut.py) exposes 2,195 word equations of the form A AND B = C. Each side is affine over bits. Only 661 equations have variable terms on both multiplicands. The other 1,534 are affine, including AND by constant masks. The 5,316 remaining witness words already occupy hash state rows and require no second allocation. The descriptor has 5,700 checkpoint references. Repeated reads are 344 zero-capacity lanes and 40 lanes copied from the first permutation into the second. The latter enforce all eight capacity lanes for each note. The original word equations enforce the corresponding second-rate XOR.
+The descriptor reader exposed 2,195 word equations of the form A AND B = C. Each side is affine over bits. Only 661 equations have variable terms on both multiplicands. The other 1,534 are affine, including AND by constant masks. The 5,316 remaining witness words already occupy hash state rows and require no second allocation. The descriptor has 5,700 checkpoint references. Repeated reads are 344 zero-capacity lanes and 40 lanes copied from the first permutation into the second. The latter enforce all eight capacity lanes for each note. The original word equations enforce the corresponding second-rate XOR.
 
 Reserve nine bits per row for a fixed schedule, two disjoint flags R and W and the seven potentially active iota bits. At each of 1,600 bit positions check
 

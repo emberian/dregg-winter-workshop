@@ -287,7 +287,7 @@ Two sound checks can leave a gap if they refer to different requests, histories 
   caption: [Following a result into use. Each row asks for additional evidence. A failed recovery may leave a valid payment inaccessible.],
 ) <fig-verif-trust>
 
-#link(<ch-recursion>)[Chapter 18] illustrates the third row of @fig-verif-trust. The receiver in `dreggference/scripts/receipt_terminal.py` verifies SDG1 or SDG2 for one approved history with a trusted native binary. It uses the full graph statement as the SQLite key. In `docs/notes/receipt-terminal.md` two fresh processes race and record one checkpoint. A changed child passes the statement check and fails native verification. The checkpoint covers that database. Its output explicitly sets `evmAuthorized` to false. A second database, rollback or a payout after the commit needs its own treatment.
+#link(<ch-recursion>)[Chapter 18] illustrates the third row of @fig-verif-trust. The receiver experiment in `docs/notes/receipt-terminal.md` verified SDG1 or SDG2 for one approved history with a trusted native binary. It used the full graph statement as the SQLite key. Two fresh processes raced and recorded one checkpoint. A changed child passes the statement check and fails native verification. The checkpoint covers that database. Its output explicitly sets `evmAuthorized` to false. A second database, rollback or a payout after the commit needs its own treatment.
 
 === Privacy and post-quantum claims
 

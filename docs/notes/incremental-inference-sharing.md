@@ -4,7 +4,7 @@
 
 A different design matters when the rows arrive over time. A running randomized check retained 196,680 bytes, took 9.61 ms to absorb all 64 rows and 20.34 ms to close against the matrix. The measured combined time was 30.03 ms. An immediate private check took 0.0464 ms per row after 33.24 ms of verifier setup. These three services have different disclosure, timing and failure semantics.
 
-This is a [single-thread arithmetic experiment](../../dreggference/scripts/incremental_inference.rs) on 15 December 2026. It requires authenticated model weights and clear quantized inputs and outputs at the checker. It does not produce a transferable proof, verify a whole token, or authorize a payment.
+This is a [single-thread arithmetic experiment](../../dreggference/crates/dreggference-wire/examples/incremental_inference.rs) on 15 December 2026. It requires authenticated model weights and clear quantized inputs and outputs at the checker. It does not produce a transferable proof, verify a whole token, or authorize a payment.
 
 ## Where sharing starts
 
@@ -103,12 +103,10 @@ For a batch of independent users, use separate canonical token logs and bind the
 - [LAMP](https://eprint.iacr.org/2026/1571) moves native products outside its proof and links encoded values by proximity checks. Any hidden use of our aggregate also owes a commitment link.
 - [Sketching the Error, related work and §II](https://arxiv.org/abs/2609.19758) discusses the position-weighted checksum and earlier work of Jou and Abraham. Here the coordinate is an arrival index in a field. We do not import a floating-point fault model or claim that the checksum technique is new.
 
-Run from the workshop root. No shared Cargo build is needed.
+Run from the workshop root.
 
 ```sh
-export DSIG_THREADS=2
-rustc --edition 2021 -O -C codegen-units=1 dreggference/scripts/incremental_inference.rs -o /tmp/dww-incremental-inference
-/tmp/dww-incremental-inference
+DSIG_THREADS=2 cargo run --locked -p dreggference-wire --example incremental_inference
 ```
 
 Apple M2 Max, arm64, rustc 1.99.1. Five timed repetitions per main path, three for setup and intermediate widths. Table entries are medians. Fresh inputs are independent synthetic signed bytes excluding −128. The grouped scales come from positive finite half-precision exponents 4 through 8 in exact dyadic units. Timing excludes fixture generation, common model pinning, storage I/O, fetching rows, proof wrappers, network and lifecycle work. The rolling path includes its own row hashes. The private and exact controls measure local checks alone.
