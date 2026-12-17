@@ -2,10 +2,11 @@ import Lean.Data.Json
 import PanZk.Solana.LatticeSlab
 import PanZk.Solana.BankSlab
 import PanZk.Solana.BankStep
+import PanZk.Solana.FoldJoin
 
 /-!
-`panzk-solana-emit OUT_DIR CHANGES_JSON [data N | step]`: write the lattice-term circuit for the
-image of the funded order's outcome marker in a captured Agave 4.5.0 bank, and its test vector.
+`panzk-solana-emit OUT_DIR CHANGES_JSON [data N | step | join]`: write the lattice-term circuit for
+the image of the funded order's outcome marker in a captured Agave 4.5.0 bank, and its test vector.
 
 Every circuit is a `SlabArxCircuit` written as `SLAX` (`Dsig.Compiler.SlabArx.encode`): AND rows
 and the add-rotate-xor blocks running its BLAKE3 and SHA-256 compressions.
@@ -16,6 +17,15 @@ and the add-rotate-xor blocks running its BLAKE3 and SHA-256 compressions.
   (`OUT_DIR/solana_bank_step.slax`) and its vector: the image words, the parent coordinates and
   the bank-hash message words, then Agave's frozen bank hash.
   `Dreggference.Finality.SolanaStep.stepCircuit_step` says what it proves.
+* `join`: only the Join program of the bank fold, `FoldJoin.joinCircuit` as `WPRG`
+  (`OUT_DIR/solana_fold_join.wprg`, the header `Program::join_from_lean_wprg` reads;
+  `FoldJoin.joinCircuit_jact` says what it proves), and `OUT_DIR/solana_fold_join.vec`: a close of
+  the captured bank. Its left state is the chain begun at the parent bank hash, its right state the
+  bank's run of changes (their number, first and last address, the sum of their lattice
+  contributions), its output the chain of one bank ending at Agave's frozen bank hash; the inputs
+  are those three states, the selectors, the shared adder, the opened parent vector and the
+  message words of both hashes. The emitter refuses to write it unless the states `Fold.dec` reads
+  satisfy the equations of `Fold.JAct.close`.
 
 The two large circuits are written for measurement and not committed
 (`panzk-zkvm/tests/solana_lattice_term.rs`, the ignored tests).
@@ -142,12 +152,66 @@ def emitStep (dir : String) (table : List (Option (List UInt8) × Option (List U
   IO.FS.writeBinFile s!"{dir}/solana_bank_step.vec" out
   IO.println s!"bank step: {shape.length} changes, {c.stats}, {inputs.length} inputs"
 
+/-- Big-endian 32-bit word `j` of `bs`. -/
+def beWord (bs : List UInt8) (j : Nat) : Nat :=
+  (List.range 4).foldl (fun acc r => acc * 256 + (bs.getD (4 * j + r) 0).toNat) 0
+
+/-- The `Fold.stateWords` words of a state: the listed registers, all others zero. -/
+def stateOf (regs : List (Nat × Nat)) : Array Nat :=
+  regs.foldl (fun a (i, v) => a.set! i v) (Array.replicate Fold.stateWords 0)
+
+open PanZk.Solana.FoldJoin in
+open PanZk.Solana.Fold (tagAt h0At hAt kAt nAt firstAt lastAt accAt) in
+/-- `FoldJoin.joinCircuit` and the vector closing the captured bank (see the module doc). `delta`
+is the sum of the bank's lattice contributions, `keys` the addresses of its changes in order. -/
+def emitJoin (dir : String) (parentInner : List UInt8) (coord delta : Nat → Nat) (keys : List (List UInt8))
+    (signatures : Nat) (last frozen : List UInt8) : IO UInt32 := do
+  let c := joinCircuit
+  IO.FS.writeBinFile s!"{dir}/solana_fold_join.wprg" (PanZk.Zkvm.WordCompile.encodeWordCircuitWprg c)
+  let parentRaw : BankSlab.Raw := fun i => ⟨coord i.val % 65536, Nat.mod_lt _ (by decide)⟩
+  let parent := sha256 (parentInner ++ serialize parentRaw)
+  let hashRegs (at_ : Nat) (bs : List UInt8) := (List.range 8).map fun j => (at_ + j, beWord bs j)
+  let left := stateOf ([(tagAt, 1), (kAt, 0)] ++ hashRegs h0At parent ++ hashRegs hAt parent)
+  let right := stateOf ([(nAt, keys.length)] ++
+    (List.range 8).map (fun j => (firstAt + j, imgWord keys.head! j)) ++
+    (List.range 8).map (fun j => (lastAt + j, imgWord keys.getLast! j)) ++
+    (List.range 1024).map fun i => (accAt + i, delta i))
+  let out := stateOf ([(tagAt, 1), (kAt, 1)] ++ hashRegs h0At parent ++ hashRegs hAt frozen)
+  -- The registers `Fold.dec` reads from the three states satisfy the equations of a close.
+  let words (s : Array Nat) : List Fold.Word := s.toList.map (BitVec.ofNat 64)
+  let a := Fold.dec (words left)
+  let b := Fold.dec (words right)
+  let t := Fold.dec (words out)
+  let sig := UInt64.ofNat signatures
+  unless a.banks && !b.banks && !b.active && decide (b.n ≤ 65536) && t.banks && t.h0 == a.h0 &&
+      t.k == a.k + 1 && sha256 (parentInner ++ serialize parentRaw) == a.h &&
+      bankHash a.h sig last (Fold.plus parentRaw b.acc) == t.h do
+    IO.eprintln "the vector's states are not a close of the bank"; return 1
+  let openPadded := sha256Pad (parentInner ++ serialize parentRaw)
+  let innerPadded := sha256Pad (parent ++ le64 sig ++ last)
+  let outerPadded := sha256Pad (sha256 (parent ++ le64 sig ++ last) ++ serialize (Fold.plus parentRaw b.acc))
+  let inputs := (List.range Fold.stateWords).flatMap (fun i =>
+      [(lW i, left[i]!), (rW i, right[i]!), (oW i, out[i]!)]) ++
+    [(fC, 0), (fK, 2 ^ 64 - 1), (fH, 0), (addX, 0), (addY, 1), (addS, 1)] ++
+    (List.finRange 1024).map (fun i => (accX i, coord i.val)) ++
+    (List.range 528).map (fun j => (openMsg j, beWord openPadded j)) ++
+    (List.range 32).map (fun j => (innerMsg bankBase j, beWord innerPadded j)) ++
+    (List.range 528).filterMap fun j =>
+      if j < 8 then none else some (outerMsg bankBase j, beWord outerPadded j)
+  let mut v := u64le inputs.length
+  for (k, x) in inputs do v := v ++ u64le k ++ u64le x
+  v := v ++ ByteArray.mk frozen.toArray
+  IO.FS.writeBinFile s!"{dir}/solana_fold_join.vec" v
+  IO.println s!"fold join: {c.numWords} words, {c.andRows.length} rows; close of the bank, {keys.length} changes, {inputs.length} inputs"
+  return 0
+
 def main (args : List String) : IO UInt32 := do
-  let (dir, path, want) ← match args with
-    | [dir, path] => pure (dir, path, 101)
-    | [dir, path, "data", n] => pure (dir, path, n.toNat!)
-    | [dir, path, "step"] => pure (dir, path, 0)
-    | _ => IO.eprintln "usage: panzk-solana-emit OUT_DIR CHANGES_JSON [data N | step]"; return 2
+  let (dir, path, want, join) ← match args with
+    | [dir, path] => pure (dir, path, 101, false)
+    | [dir, path, "data", n] => pure (dir, path, n.toNat!, false)
+    | [dir, path, "step"] => pure (dir, path, 0, false)
+    | [dir, path, "join"] => pure (dir, path, 0, true)
+    | _ => IO.eprintln "usage: panzk-solana-emit OUT_DIR CHANGES_JSON [data N | step | join]"; return 2
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
   let bank ← IO.ofExcept (j.getObjVal? "fill.json")
   let rows ← IO.ofExcept (bank.getObjValAs? (Array Json) "changes")
@@ -169,8 +233,10 @@ def main (args : List String) : IO UInt32 := do
   let mut child : Array Int := (List.range 1024).map (fun i => (coord i : Int)) |>.toArray
   let mut images := 0
   let mut table : Array (Option (List UInt8) × Option (List UInt8)) := #[]
+  let mut keys : Array (List UInt8) := #[]
   for r in rows do
     let key ← IO.ofExcept (unhex (← IO.ofExcept (r.getObjValAs? String "key")))
+    keys := keys.push key
     let mut sides : Array (Option (List UInt8)) := #[]
     for (side, sign) in [("old", (-1 : Int)), ("new", 1)] do
       let mut img : Option (List UInt8) := none
@@ -193,6 +259,9 @@ def main (args : List String) : IO UInt32 := do
   let computed := bankHash parent (UInt64.ofNat signatures) last raw
   unless computed == frozen do
     IO.eprintln s!"bank hash differs from Agave's: {Blake3.hex computed} vs {Blake3.hex frozen}"; return 1
+  if join then
+    let delta (i : Nat) : Nat := ((child[i]! - (coord i : Int)) % 65536).toNat
+    return ← emitJoin dir parentInner coord delta keys.toList signatures last frozen
   let innerPadded := sha256Pad (parent ++ le64 (UInt64.ofNat signatures) ++ last)
   let outerPadded := sha256Pad (sha256 (parent ++ le64 (UInt64.ofNat signatures) ++ last) ++ serialize raw)
   if want == 0 then
