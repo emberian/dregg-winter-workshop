@@ -13,8 +13,9 @@ occurs once in the row, unshifted, in its `c` side: `rowDefines`, so the row is
 `w dst = (a & b) ⊕ (c without dst)`); row `idx` is the carry row of `dst` (`SlabDsl.carryRow`
 whose carry in is a constant `0` or `1` or the top bit of a word, which fixes `dst` as the carries
 of its two operands: `carry_unique`);
-or an instance of a call block determines its output words (for a coprocessor that is a
-function: `FnOk`). A list of `Def`s in an order in which each reads
+a row of an instance of a uniform block determines `dst` or is its carry row, as a flat row does
+(`UniformRowBlock.instAnd`: the template row read in that instance); or an instance of a call
+block determines its output words (for a coprocessor that is a function: `FnOk`). A list of `Def`s in an order in which each reads
 only the circuit's inputs and words defined before it (`stepsOk`) is run by `runSteps`.
 
 `Circuit.run_eq`: for **every** satisfying witness `w` of the circuit, running the definitions
@@ -32,7 +33,8 @@ an index into the vector of input values the prover is given), then per definiti
 the carry row of `dst`: with `dst` read as zero and the row's sides `a`, `b`, `c`, the word is
 the carries of `(a ⊕ c) + (b ⊕ c) + (c & 1)`, bit `i` the carry out of bit `i`) or `1 block instance`
 (instance `instance` of call block `block`, counting the block's families in order and each
-family's instances in order).
+family's instances in order), `3 dst block instance row` or `4 dst block instance row` (template
+row `row` of instance `instance` of uniform block `block` defines `dst`, or is its carry row).
 -/
 
 namespace Dsig.Compiler.SlabCall
@@ -342,6 +344,8 @@ inductive Def where
   | row (dst idx : Nat)
   | carry (dst idx : Nat)
   | call (block fam inst : Nat)
+  | brow (dst block inst j : Nat)
+  | bcarry (dst block inst j : Nat)
   deriving DecidableEq, Repr, Inhabited
 
 /-- The function of each call block that is one, by block index. -/
@@ -351,6 +355,25 @@ abbrev Fns := Nat → Option (List (BitVec 64) → List (BitVec 64))
 determines the outputs. Who discharges it: the coprocessor's own module (`KeccakCall.fns_ok`). -/
 def FnOk (c : Circuit) (fn : Fns) : Prop :=
   ∀ k b run, c.calls[k]? = some b → fn k = some run → ∀ i o, b.co.Rel i o → o = run i
+
+/-- Template row `j` of instance `i` of uniform block `k`, read in that instance. -/
+def Circuit.blockRow (c : Circuit) (k i j : Nat) : Option SlabAndRow :=
+  match c.base.blocks[k]? with
+  | some b => if i < b.count then (b.templateAndRows[j]?).map (b.instAnd i) else none
+  | none => none
+
+theorem Circuit.blockRow_mem {c : Circuit} {k i j : Nat} {r : SlabAndRow} (h : c.blockRow k i j = some r) :
+    r ∈ c.base.allAndRows := by
+  unfold Circuit.blockRow at h
+  split at h
+  · rename_i b hb
+    split at h
+    · rename_i hi
+      obtain ⟨t, ht, rfl⟩ := Option.map_eq_some_iff.1 h
+      exact List.mem_append.2 (.inl (List.mem_flatMap.2 ⟨b, List.mem_of_getElem? hb,
+        List.mem_flatMap.2 ⟨i, List.mem_range.2 hi, List.mem_map.2 ⟨t, List.mem_of_getElem? ht, rfl⟩⟩⟩))
+    · cases h
+  · cases h
 
 def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
   | .row dst idx => (c.base.andRows[idx]?).map (Step.row dst)
@@ -362,6 +385,8 @@ def Circuit.step (c : Circuit) (fn : Fns) : Def → Option Step
       | some fam => if r < fam.count then some (.call run (fam.inWords r) (fam.outWords r)) else none
       | none => none
     | _, _ => none
+  | .brow dst k i j => (c.blockRow k i j).map (Step.row dst)
+  | .bcarry dst k i j => (c.blockRow k i j).map (carryStep dst)
 
 def Circuit.steps (c : Circuit) (fn : Fns) : List Def → Option (List Step)
   | [] => some []
@@ -396,6 +421,14 @@ theorem Circuit.step_holds (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : L
         · cases h
       · cases h
     · cases h
+  | brow dst k i j =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (Circuit.blockRow_mem hr)
+  | bcarry dst k i j =>
+    simp only [Circuit.step, Option.map_eq_some_iff] at h
+    obtain ⟨r, hr, rfl⟩ := h
+    exact hs.1.2.2.1 r (Circuit.blockRow_mem hr)
 
 theorem Circuit.steps_hold (c : Circuit) (fn : Fns) (hfn : FnOk c fn) (pubIo : List (BitVec 64))
     (w : Nat → BitVec 64) (hs : c.Sat pubIo w) : ∀ (ds : List Def) (ss : List Step),
@@ -496,7 +529,16 @@ def Circuit.instances (c : Circuit) : Array (Nat × Nat × Nat × List Nat × Li
 taking each row with one unknown word that it defines or carries and each instance whose inputs are known,
 until a pass adds nothing. Its output is checked by `Circuit.runOk`, not trusted. -/
 def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
-  let rows := c.base.andRows.toArray
+  -- every row: the flat rows, then each block's instance rows, with where it came from
+  let mut rows : Array (SlabAndRow × Option (Nat × Nat × Nat)) := c.base.andRows.toArray.map (·, none)
+  let mut bk := 0
+  for b in c.base.blocks do
+    for i in [0:b.count] do
+      let mut j := 0
+      for t in b.templateAndRows do
+        rows := rows.push (b.instAnd i t, some (bk, i, j))
+        j := j + 1
+    bk := bk + 1
   let insts := c.instances
   let mut known : Array Bool := Array.replicate c.base.numWords false
   for i in inputs do
@@ -511,18 +553,22 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
     fuel := fuel - 1
     for idx in [0:rows.size] do
       if !rowDone[idx]! then
-        let r := rows[idx]!
+        let (r, src) := rows[idx]!
         match (rowWords r).filter fun i => !(known.getD i false) with
         | [] => rowDone := rowDone.set! idx true
         | dst :: rest =>
           if rest.all (· == dst) then
             if rowDefines dst r then
-              defs := defs.push (.row dst idx)
+              defs := defs.push (match src with
+                | none => .row dst idx
+                | some (k, i, j) => .brow dst k i j)
               known := known.set! dst true
               rowDone := rowDone.set! idx true
               progress := true
             else if (carryStep dst r).wf then
-              defs := defs.push (.carry dst idx)
+              defs := defs.push (match src with
+                | none => .carry dst idx
+                | some (k, i, j) => .bcarry dst k i j)
               known := known.set! dst true
               rowDone := rowDone.set! idx true
               progress := true
@@ -536,6 +582,16 @@ def Circuit.schedule (c : Circuit) (inputs : List Nat) : List Def := Id.run do
           instDone := instDone.set! j true
           progress := true
   return defs.toList
+
+private def runDemoBlock : UniformRowBlock :=
+  { count := 2, idxBase := 0, refs := [.affine 0 2, .affine 1 2],
+    templateAndRows := [SlabAndRow.eqLin (SlabLin.word 1) (SlabLin.word 0)] }
+
+private def runDemo : Circuit := ⟨{ numWords := 4, pubIoWords := [], andRows := [], blocks := [runDemoBlock] }, []⟩
+
+-- Two instances of a one-row block (`w (2 i + 1) = w (2 i)`) are run from their input words.
+#guard runDemo.runOk (fun _ => none) [0, 2] (runDemo.schedule [0, 2]) &&
+  runDemo.schedule [0, 2] == [.brow 1 0 0 0, .brow 3 0 1 0]
 
 /-! ## `SLRN` encoding -/
 
@@ -554,6 +610,10 @@ def encodeRun (c : Circuit) (inputs : List (Nat × Nat)) (ds : List Def) : ByteA
   ds.foldl (fun a d => match d with
     | .row dst idx => pushU32LE (pushU32LE (pushU32LE a 0) dst) idx
     | .carry dst idx => pushU32LE (pushU32LE (pushU32LE a 2) dst) idx
-    | .call k f r => pushU32LE (pushU32LE (pushU32LE a 1) k) (c.flatInstance k f r)) buf
+    | .call k f r => pushU32LE (pushU32LE (pushU32LE a 1) k) (c.flatInstance k f r)
+    | .brow dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 3) dst) k) i) j
+    | .bcarry dst k i j => pushU32LE (pushU32LE (pushU32LE (pushU32LE (pushU32LE a 4) dst) k) i) j) buf
 
 end Dsig.Compiler.SlabCall
+
+#assert_std_axioms Dsig.Compiler.SlabCall.Circuit.run_eq

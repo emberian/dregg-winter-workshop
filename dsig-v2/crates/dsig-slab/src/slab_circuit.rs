@@ -74,7 +74,9 @@
 //! value `(a & b) ^ c` with `dst` read as zero), `2 dst idx` (flat AND row `idx` is the carry row
 //! of `dst`: with `dst` read as zero, `dst` is the carries of `(a ^ c) + (b ^ c) + (c & 1)`, bit
 //! `i` the carry out of bit `i`), `1 block instance` (the instance of that call block of the
-//! `SLCL` bytes, its families and their instances counted in order, writes its output words).
+//! `SLCL` bytes, its families and their instances counted in order, writes its output words),
+//! `3 dst block instance row` and `4 dst block instance row` (as kinds `0` and `2` for template
+//! row `row` of instance `instance` of uniform block `block`).
 //! Lean `Circuit.run_eq` says the result is the witness whenever the circuit has one with those
 //! input words; [`LoadedSlabCircuit::check_witness`] still decides whether it has.
 //!
@@ -831,6 +833,24 @@ impl LoadedSlabCircuit {
                     w[dst] = 0;
                     let [a, b, c] = self.system.eval_flat_row(idx, &w);
                     w[dst] = if kind == 0 {
+                        (a & b) ^ c
+                    } else {
+                        let (x, y) = (a ^ c, b ^ c);
+                        let sum = x.wrapping_add(y).wrapping_add(c & 1);
+                        (x & y) | ((x ^ y) & !sum)
+                    };
+                }
+                kind @ (3 | 4) => {
+                    let (dst, block, instance, row) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                    let Some(blk) = self.system.blocks.get(block) else {
+                        return Err(SlabCircuitError::Malformed("run block out of range"));
+                    };
+                    if dst >= self.num_words || instance >= blk.count || row >= blk.template_rows() {
+                        return Err(SlabCircuitError::Malformed("run block definition out of range"));
+                    }
+                    w[dst] = 0;
+                    let [a, b, c] = blk.eval_instance_row(instance, row, &w);
+                    w[dst] = if kind == 3 {
                         (a & b) ^ c
                     } else {
                         let (x, y) = (a ^ c, b ^ c);
