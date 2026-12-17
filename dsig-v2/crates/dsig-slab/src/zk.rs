@@ -21,7 +21,7 @@
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
-use dsig_binfield::pcs_plan::{Destination, HIDING_DESTINATION};
+use dsig_binfield::pcs_plan::{DEFAULT_DESTINATION, Destination};
 #[cfg(feature = "bilinear-probe")]
 #[path = "bilinear_probe.rs"]
 mod bilinear_probe;
@@ -238,8 +238,8 @@ pub enum PlanChoice {
 }
 
 impl PlanChoice {
-    /// The table at [`HIDING_DESTINATION`] (the chain rows).
-    pub const DEFAULT: Self = Self::Table(HIDING_DESTINATION);
+    /// The table at [`DEFAULT_DESTINATION`] (the chain rows).
+    pub const DEFAULT: Self = Self::Table(DEFAULT_DESTINATION);
 
     /// `Pinned(p)` for an application schedule, otherwise [`PlanChoice::DEFAULT`].
     pub fn pinned_or_default(params: Option<pcs::BinPcsParams>) -> Self {

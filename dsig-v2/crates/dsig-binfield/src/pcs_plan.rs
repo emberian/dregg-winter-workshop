@@ -43,12 +43,13 @@ pub enum Destination {
     Offchain,
 }
 
-/// The destination a hiding table's plan selection takes when its protocol names none (dsig-slab
-/// `PlanChoice::DEFAULT`, Twist's memory; Lean `hidingDestination`): the chain rows, so a hiding
-/// opening is never bigger than the row it replaces. A protocol whose proofs only a receiver checks
-/// natively, and whose prover time matters more than its bytes, names [`Destination::Offchain`] on
-/// both sides.
-pub const HIDING_DESTINATION: Destination = Destination::Chain;
+/// The destination an opening's plan takes when its protocol names none, transparent
+/// ([`BinPcsParams::for_target`]) and hiding (dsig-slab `PlanChoice::DEFAULT`, Twist's memory)
+/// alike; Lean `defaultDestination`: the chain rows, so an opening is never bigger than the row it
+/// replaces. A protocol whose proofs only a receiver checks natively, and whose prover time matters
+/// more than its bytes, names [`Destination::Offchain`] on both sides
+/// ([`BinPcsParams::for_destination`], `PlanChoice::Table`).
+pub const DEFAULT_DESTINATION: Destination = Destination::Chain;
 
 /// The transparent rows of `target` for `dest`, every size.
 fn transparent_table(target: BinTarget, dest: Destination) -> &'static [BinPlan] {

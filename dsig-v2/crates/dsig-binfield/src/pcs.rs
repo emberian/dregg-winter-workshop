@@ -479,13 +479,11 @@ impl BinPcsParams {
     /// Sizes the table does not cover are [`BinPcsError::Size`]. The comparison-only
     /// [`BinTarget::Conventional128`] takes the `Classical128` row's shape and sizes its queries by
     /// the conventional accounting. A tier with a row per destination
-    /// ([`BinTarget::rows_by_destination`]) is chosen with [`Self::for_destination`]; here it is
-    /// [`BinPcsError::Size`].
+    /// ([`BinTarget::rows_by_destination`]) takes its row at
+    /// [`crate::pcs_plan::DEFAULT_DESTINATION`] (the chain rows); a protocol that wants the other
+    /// names it with [`Self::for_destination`] on both sides.
     pub fn for_target(bit_vars: usize, target: BinTarget) -> Result<Self, BinPcsError> {
-        if target.rows_by_destination() {
-            return Err(BinPcsError::Size);
-        }
-        Self::for_destination(bit_vars, target, crate::pcs_plan::Destination::Chain)
+        Self::for_destination(bit_vars, target, crate::pcs_plan::DEFAULT_DESTINATION)
     }
 
     /// The parameters an opening of a `2^bit_vars`-bit table uses at `target` for a proof that
@@ -3850,7 +3848,6 @@ mod tests {
         let z: Vec<BinExt> = (0..n).map(|_| rand_ext(&mut rng)).collect();
         let claims = vec![(z.clone(), mle_eval_bits(&words, &z))];
         for keccak in [false, true] {
-            let mut rest_len = None;
             for width in DigestWidth::ALL {
                 let mut params = BinPcsParams::for_target(n, BinTarget::Classical128).unwrap().with_digest_width(width);
                 if keccak {
@@ -3867,9 +3864,12 @@ mod tests {
 
                 let wire = proof.to_bytes();
                 assert_eq!(BinPcsProof::from_bytes(&wire, width).as_ref(), Some(&proof));
+                // The queries differ by width (the descriptor binds it), so compare one proof's
+                // encodings: read at 48 bytes, only its digests grow.
                 let digests = proof.inner_roots.len() + proof.openings.iter().map(|o| o.siblings.len()).sum::<usize>();
-                let rest = wire.len() - digests * width.bytes();
-                assert_eq!(*rest_len.get_or_insert(rest), rest, "{width:?}: only the digests change size");
+                let mut wide = proof.clone();
+                wide.digest_width = DigestWidth::W48;
+                assert_eq!(wide.to_bytes().len() - wire.len(), digests * (48 - width.bytes()), "{width:?}: only the digests change size");
 
                 let mut bad = proof.clone();
                 let op = bad.openings.iter_mut().find(|o| !o.siblings.is_empty()).expect("a sibling");
