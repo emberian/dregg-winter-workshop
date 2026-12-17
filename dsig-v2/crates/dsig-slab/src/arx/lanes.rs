@@ -1,5 +1,5 @@
-//! The operand rows of an [`ArxProgram`] evaluated on whole 64-bit row words, [`LANES`] groups at
-//! a time.
+//! The operand rows and the honest slots of an [`ArxProgram`] evaluated on whole 64-bit row
+//! words, [`LANES`] groups at a time.
 //!
 //! A row word of constraint `k` and group `g` holds the instances of the group side by side (two
 //! 32-bit halves for `w = 32`, one word for `w = 64`), and every map [`ArxProgram::operands`]
@@ -9,7 +9,9 @@
 //! vector registers. The program is compiled once ([`Rows::new`]) into flat instructions with
 //! the shift masks and the committed places of the slot words precomputed. It computes exactly
 //! the `A` and `B` words of [`ArxProgram::operands`] (Lean `linOps`), which stays the reference
-//! the tests compare it with.
+//! the tests compare it with. [`Rows::run`] runs the program forward the same way, additions
+//! per half included, and writes the honest slots ([`ArxProgram::slot`], Lean `Prog.advice`)
+//! straight into the sub-slot segments.
 
 use super::{ArxOp, ArxProgram, Sh, mask};
 
@@ -37,7 +39,9 @@ enum Ins {
     Lin(u64, u32, u32),
     AndX(u32, u32, u32),
     /// `mul`, `mulhi`, `copy`: the register is its advice word and its constraint has no `A`, `B`.
-    Word,
+    Mul(u32, u32),
+    MulHi(u32, u32),
+    Copy(u32),
 }
 
 /// Where slot word `k` of an instance lies: in sub-slot B or A, and its first bit there.
@@ -56,8 +60,12 @@ pub(super) struct Rows {
     terms: Vec<Term>,
     /// The carry shift's mask: `c << 1` within each half.
     shl1: u64,
-    /// The places of the inputs and the advice words (slot words `0..inputs + advice`).
+    /// The places of the slot words: inputs, advice, outputs.
     places: Vec<Place>,
+    advice: usize,
+    outputs: Vec<u32>,
+    /// The top bit of each half.
+    top: u64,
     sa: usize,
     sb: usize,
 }
@@ -99,11 +107,13 @@ impl Rows {
                     Ins::Lin(rep(*c), from, terms.len() as u32)
                 }
                 ArxOp::AndX(i, j, k) => Ins::AndX(*i as u32, *j as u32, *k as u32),
-                ArxOp::Mul(..) | ArxOp::MulHi(..) | ArxOp::Copy(..) => Ins::Word,
+                ArxOp::Mul(i, j) => Ins::Mul(*i as u32, *j as u32),
+                ArxOp::MulHi(i, j) => Ins::MulHi(*i as u32, *j as u32),
+                ArxOp::Copy(i) => Ins::Copy(*i as u32),
             })
             .collect();
         let (sa, sb) = p.sub;
-        let places = (0..p.inputs + p.advice)
+        let places = (0..p.slot_words())
             .map(|k| {
                 let bit = p.committed_index(k) * w;
                 let (in_b, bit) = match sb {
@@ -121,13 +131,52 @@ impl Rows {
             terms,
             shl1: rep((m << 1) & m),
             places,
+            advice: p.advice,
+            outputs: p.outputs.iter().map(|&o| o as u32).collect(),
+            top: rep(1u64 << (w - 1)),
             sa,
             sb: sb.unwrap_or(0),
         }
     }
 
+    /// The register of a `lin` op: the constant XOR the shifted terms.
+    #[inline(always)]
+    fn lin(&self, k: u64, from: u32, to: u32, done: &[Lane]) -> Lane {
+        let back = self.width as u32;
+        let mut acc = [k; LANES];
+        for t in &self.terms[from as usize..to as usize] {
+            match *t {
+                Term::Id(src) => {
+                    let x = &done[src as usize];
+                    for l in 0..LANES {
+                        acc[l] ^= x[l];
+                    }
+                }
+                Term::Rot(src, k, m) => {
+                    let x = &done[src as usize];
+                    for l in 0..LANES {
+                        acc[l] ^= ((x[l] >> k) & m) | ((x[l] << (back - k)) & !m);
+                    }
+                }
+                Term::Shr(src, k, m) => {
+                    let x = &done[src as usize];
+                    for l in 0..LANES {
+                        acc[l] ^= (x[l] >> k) & m;
+                    }
+                }
+                Term::Shl(src, k, m) => {
+                    let x = &done[src as usize];
+                    for l in 0..LANES {
+                        acc[l] ^= (x[l] << k) & m;
+                    }
+                }
+            }
+        }
+        acc
+    }
+
     pub(super) fn scratch(&self) -> Scratch {
-        Scratch { regs: vec![ZERO; self.inputs + self.ins.len()], adv: vec![ZERO; self.places.len() - self.inputs] }
+        Scratch { regs: vec![ZERO; self.inputs + self.ins.len()], adv: vec![ZERO; self.advice] }
     }
 
     /// The `A` and `B` rows of the `n <= LANES` groups `g0..g0 + n` of a part whose sub-slots are
@@ -139,7 +188,7 @@ impl Rows {
         let per = 64 / w;
         let lo = mask(w);
         // The slot words of the groups, as row words.
-        for (k, pl) in self.places.iter().enumerate() {
+        for (k, pl) in self.places[..self.inputs + self.advice].iter().enumerate() {
             let mut v = ZERO;
             for (l, x) in v.iter_mut().enumerate().take(n) {
                 for h in 0..per {
@@ -196,39 +245,7 @@ impl Rows {
                     }
                     put(at, &xa, &yb);
                 }
-                Ins::Lin(k, from, to) => {
-                    let mut acc = [k; LANES];
-                    for t in &self.terms[from as usize..to as usize] {
-                        match *t {
-                            Term::Id(src) => {
-                                let x = &done[src as usize];
-                                for l in 0..LANES {
-                                    acc[l] ^= x[l];
-                                }
-                            }
-                            Term::Rot(src, k, m) => {
-                                let x = &done[src as usize];
-                                let back = w as u32 - k;
-                                for l in 0..LANES {
-                                    acc[l] ^= ((x[l] >> k) & m) | ((x[l] << back) & !m);
-                                }
-                            }
-                            Term::Shr(src, k, m) => {
-                                let x = &done[src as usize];
-                                for l in 0..LANES {
-                                    acc[l] ^= (x[l] >> k) & m;
-                                }
-                            }
-                            Term::Shl(src, k, m) => {
-                                let x = &done[src as usize];
-                                for l in 0..LANES {
-                                    acc[l] ^= (x[l] << k) & m;
-                                }
-                            }
-                        }
-                    }
-                    *out = acc;
-                }
+                Ins::Lin(k, from, to) => *out = self.lin(k, from, to, done),
                 Ins::AndX(i, j, k) => {
                     let (z, kk) = (&s.adv[at as usize], &done[k as usize]);
                     for l in 0..LANES {
@@ -236,7 +253,99 @@ impl Rows {
                     }
                     put(at, &done[i as usize], &done[j as usize]);
                 }
-                Ins::Word => *out = s.adv[at as usize],
+                Ins::Mul(..) | Ins::MulHi(..) | Ins::Copy(..) => *out = s.adv[at as usize],
+            }
+        }
+    }
+
+    /// Run the program on the inputs of the `n <= LANES` groups `g0..g0 + n` (`inputs[i]` the
+    /// input words of instance `i` of the part) and write their honest slots into the sub-slot
+    /// segments at `seg_a`, `seg_b` (pointers to the parts' first words; each instance's
+    /// sub-slots are its own words, `sa, sb >= 6`).
+    ///
+    /// # Safety
+    /// `seg_a` and `seg_b` address the part's whole sub-slot segments, and no one else touches
+    /// the sub-slots of these instances meanwhile.
+    pub(super) unsafe fn run(&self, inputs: &[Vec<u64>], g0: usize, n: usize, s: &mut Scratch, seg_a: *mut u64, seg_b: *mut u64) {
+        let w = self.width;
+        let per = 64 / w;
+        let lo = mask(w);
+        let (top, rest) = (self.top, !self.top);
+        for k in 0..self.inputs {
+            let mut v = ZERO;
+            for (l, x) in v.iter_mut().enumerate().take(n) {
+                for h in 0..per {
+                    *x |= (inputs[(g0 + l) * per + h][k] & lo) << (h * w);
+                }
+            }
+            s.regs[k] = v;
+        }
+        // The sum and the carries (bit `b` the carry out of bit `b`) of `x + y` in each half.
+        let add = |x: u64, y: u64| -> (u64, u64) {
+            let sum = ((x & rest) + (y & rest)) ^ ((x ^ y) & top);
+            let into = sum ^ x ^ y;
+            let over = ((x & y) | ((x ^ y) & into)) & top;
+            (sum, ((into >> 1) & rest) | over)
+        };
+        for (op, ins) in self.ins.iter().enumerate() {
+            let at = self.advice_of[op] as usize;
+            let r = self.inputs + op;
+            let (done, rest_regs) = s.regs.split_at_mut(r);
+            let out = &mut rest_regs[0];
+            match *ins {
+                Ins::Add(i, j) => {
+                    let (x, y) = (&done[i as usize], &done[j as usize]);
+                    for l in 0..LANES {
+                        (out[l], s.adv[at][l]) = add(x[l], y[l]);
+                    }
+                }
+                Ins::AddC(i, c) => {
+                    let x = &done[i as usize];
+                    for l in 0..LANES {
+                        (out[l], s.adv[at][l]) = add(x[l], c);
+                    }
+                }
+                Ins::Lin(k, from, to) => *out = self.lin(k, from, to, done),
+                Ins::AndX(i, j, k) => {
+                    let (x, y, z) = (&done[i as usize], &done[j as usize], &done[k as usize]);
+                    for l in 0..LANES {
+                        s.adv[at][l] = x[l] & y[l];
+                        out[l] = s.adv[at][l] ^ z[l];
+                    }
+                }
+                Ins::Mul(i, j) | Ins::MulHi(i, j) => {
+                    let (x, y) = (&done[i as usize], &done[j as usize]);
+                    let high = matches!(ins, Ins::MulHi(..));
+                    for l in 0..LANES {
+                        let prod = x[l] as u128 * y[l] as u128;
+                        out[l] = if high { (prod >> 64) as u64 } else { prod as u64 };
+                        s.adv[at][l] = out[l];
+                    }
+                }
+                Ins::Copy(i) => {
+                    *out = done[i as usize];
+                    s.adv[at] = *out;
+                }
+            }
+        }
+        for (k, pl) in self.places.iter().enumerate() {
+            let v = if k < self.inputs {
+                s.regs[k]
+            } else if k < self.inputs + self.advice {
+                s.adv[k - self.inputs]
+            } else {
+                s.regs[self.outputs[k - self.inputs - self.advice] as usize]
+            };
+            for (l, &x) in v.iter().enumerate().take(n) {
+                for h in 0..per {
+                    let i = (g0 + l) * per + h;
+                    let (seg, at) = if pl.in_b { (seg_b, (i << self.sb) + pl.bit) } else { (seg_a, (i << self.sa) + pl.bit) };
+                    // SAFETY: inside the instance's own sub-slot, which the caller hands over.
+                    unsafe {
+                        let word = seg.add(at / 64);
+                        *word = (*word & !(lo << (at % 64))) | (((x >> (h * w)) & lo) << (at % 64));
+                    }
+                }
             }
         }
     }

@@ -1200,11 +1200,44 @@ impl<'a> ArxCo<'a> {
             .collect()
     }
 
-    /// Write the honest slots of `inputs` (one input list per instance) into the table `words`.
+    /// Write the honest slots of `inputs` (one input list per instance) into the table `words`:
+    /// the program run eight groups at a time on row words ([`lanes::Rows::run`]), straight into
+    /// each part's sub-slot segments.
     pub fn fill(&self, layout: &Layout, inputs: &[Vec<u64>], words: &mut [u64]) {
         assert_eq!(inputs.len(), self.instances);
-        let slots: Vec<Vec<u64>> = par::map_range(self.instances, 16, |i| self.program.slot(&inputs[i]));
-        self.write_slots(layout, words, &slots);
+        let p = self.program;
+        let (sa, sb) = p.sub;
+        if sa < 6 || sb.is_some_and(|sb| sb < 6) {
+            // Sub-slots smaller than a word share words: one instance at a time.
+            let slots: Vec<Vec<u64>> = inputs.iter().map(|x| p.slot(x)).collect();
+            return self.write_slots(layout, words, &slots);
+        }
+        let rows = lanes::Rows::new(p);
+        for part in &self.parts {
+            let at = |seg: SegId, sv: usize| {
+                let first = layout.position(seg, 0) / 64;
+                assert!(first + ((part.instances << sv) >> 6) <= words.len(), "the segment inside the table");
+                first
+            };
+            let a_first = at(part.seg, sa);
+            let b_first = part.seg_b.zip(sb).map_or(0, |(seg, sb)| at(seg, sb));
+            let base = SendPtr(words.as_mut_ptr());
+            let ins = &inputs[part.first..part.first + part.instances];
+            let groups = part.instances / p.per_word();
+            par::fold_range(
+                groups.div_ceil(lanes::LANES),
+                4,
+                || rows.scratch(),
+                |mut s, c| {
+                    let g0 = c * lanes::LANES;
+                    // SAFETY: the part's segments lie inside `words` (asserted above), and chunk `c`
+                    // alone writes the sub-slots of its groups' instances, whole words each.
+                    unsafe { rows.run(ins, g0, (groups - g0).min(lanes::LANES), &mut s, base.get().add(a_first), base.get().add(b_first)) };
+                    s
+                },
+                |x, _| x,
+            );
+        }
     }
 
     /// Write arbitrary slot words (inputs, advice, outputs per instance) into the table `words`.
