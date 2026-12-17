@@ -200,29 +200,33 @@ duplex run of the call table on `A`) and discharges the shape
 `SpTri`), and stage `0`'s queries (`TransparentOpeningQuery.obligations_queries`:
 the entry calls the query list's chain on the count at `kCell`, and its lanes
 hold the sorted, deduplicated query words, `q_chain_sound`, `queries_sorted`)
-and the ring-switching column check (`TransparentOpeningField.obligations_cols`:
+the ring-switching column check (`TransparentOpeningField.obligations_cols`:
 the claims region's lane `0` folds the arena's 64 lane values by the claim's
-first six coordinates and checks the fold against the claimed value) from the
-derivation.
+first six coordinates and checks the fold against the claimed value) and,
+given the advice values `sig`, `fe`, `w`, the sum-check's end
+(`TransparentOpeningField.obligations_sumcheck`: the sum-check end region
+replays the rounds on the arena's messages and coins from the advice `sigma`
+and checks the claim against the advice product) from the derivation.
 
 The open lemmas, each a field of `Obligations`, to be proved from the
 derivation of the opening's entry:
-* `sumcheck`: the sum-check's end (`sumcheckOk`), from the field-half regions
-  `sigSrc` (`sigma` from the combined lanes' bit transpose), `frobSrc` and
-  `wSrc` (the ring-switching weight `W`), `feSrc` (the final polynomial's
-  evaluation) and `finSrc` (the rounds and the final product). The entry calls
-  each of them and their records derive with status `0`
-  (`TransparentOpeningEntry.opening_field`). What remains is each region's run
-  against its model.
+* `sig`, `fe`, `w`: the advice values the sum-check's end reads (`advVal` at
+  the cell `pfcOf` plus `advLay`'s offsets) are the model's `sigma`, final
+  evaluation and ring-switching weight `W`. The regions that check them are
+  `sigSrc` (`sigma` from the combined lanes' bit transpose), `feSrc` (the final
+  polynomial's evaluation), and `frobSrc` with `wSrc` (`W`, from the Frobenius
+  tables). The entry calls each of them and their records derive with status
+  `0` (`TransparentOpeningField.opening_fieldP`). What remains is each region's
+  run against its model.
 * `stages` (`StagesOk`): stage `0`'s leaf chain (`leaf0Src`: the base fibers'
   folds and leaf digests), the later stages' leaf chains (`leafSrc`: the
   rebuilt fibers, `LaterOk`), every stage's climb chain (`climbSrc`, through
   `qrun_iff_rootFromOpening`) and the final codeword (`fcaSrc`, `fcbSrc`). -/
 
 open Dsig.Spine.BinPcsVerify (Proof Opening Transcript Coins verifyBound verifyBound_ok_iff coinsBound claimsBad
-  shapeBad colsOk sumcheckOk queryPhase totalFolds le64)
+  shapeBad colsOk sumcheckOk queryPhase totalFolds le64 sigmaOf finalEvalOf wEvalOf)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
-open PanZk.Zkvm.SemVmQueryPhase (qpStages qpHdr fdShape chalWordPos)
+open PanZk.Zkvm.SemVmQueryPhase (qpStages qpHdr fdShape fcShape chalWordPos AdvLay)
 open PanZk.Zkvm.TransparentOpening (openingPlan stateWord rootWord claimWord bindPairs bindProg)
 
 /-- The field value of the five words from word `o`. -/
@@ -338,20 +342,43 @@ theorem queryPhase_of_stages (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec
 /-- The transcript the opening resumes: the duplex in state `ks`, aligned, nothing pending. -/
 def resumed (ks : Dsig.Emit.KeccakState) : Transcript := ⟨⟨ks, [], [], false, 0⟩⟩
 
+/-- The field value of the five words from the cell `a`, as the field half's regions read an
+advice value (`SemVmQueryPhase.readVal`). -/
+def advVal (heap : BitVec 64 → BitVec 64 × BitVec 64) (a : BitVec 64) : Dsig.BinField.BinExt320 :=
+  Dsig.BinField.BinExt320.ofWords (PanZk.Zkvm.TransparentReplay.cellWord heap a 0).toNat
+    (PanZk.Zkvm.TransparentReplay.cellWord heap a 1).toNat (PanZk.Zkvm.TransparentReplay.cellWord heap a 2).toNat
+    (PanZk.Zkvm.TransparentReplay.cellWord heap a 3).toNat (PanZk.Zkvm.TransparentReplay.cellWord heap a 4).toNat
+
+/-- The cell the entry passes the field half (`qpEntryMerged`'s `pFC`): the second word of the
+header cell after the stages' headers. -/
+def pfcOf (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : BitVec 64 :=
+  (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2
+
+/-- The field half's advice layout (`vpBook`'s `la`). -/
+def advLay (r : Row) : AdvLay :=
+  ⟨2 ^ ((fcShape r (openingPlan r)).fv + (fcShape r (openingPlan r)).lir), (fdShape r (openingPlan r)).K⟩
+
 /-- **The open lemmas**, on the arena of a bound, merged, one-claim opening at row `r`: with
 `W` the heap's words from cell `0`, `pf = arenaProof r heap`, the claim of `r.bitVars`
 coordinates at the claim cell and the root at the root cell. Each field names the regions whose
 derivation is to give it (the module doc). -/
 structure Obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) : Prop where
-  sumcheck : sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
-    (coinsAt r (heapStream heap 0#64)) = true
+  sig : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).sig) =
+    sigmaOf (arenaProof r heap) 1 (coinsAt r (heapStream heap 0#64)).eta (coinsAt r (heapStream heap 0#64)).alpha
+  fe : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).fe) =
+    finalEvalOf r.finalVars (arenaProof r heap).final
+      (((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst).drop (totalFolds r))
+  w : advVal heap (pfcOf r heap + BitVec.ofNat 64 (advLay r).w) =
+    wEvalOf [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (coinsAt r (heapStream heap 0#64)).eta
+      (coinsAt r (heapStream heap 0#64)).alpha ((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst)
   stages : ∃ L V, L 0 = queryList r heap ∧ StagesOk r heap L V
 
 /-- **The bound verifier accepts the arena's proof** against its root and claim, from a transcript
 `t` whose coins are the arena's (`hcoins`), when the claim and proof have the row's shape
 (`hshape`), the grinding coin is clear (`hpow`), with no grinding the nonce is `0` (`hnonce`), the
 row's folds are its fold rounds (`hne`, `hsum`), stage `0` queries the sorted, deduplicated indices
-(`hq`), the column check holds (`hcols`) and the open lemmas hold. -/
+(`hq`), the column check holds (`hcols`), the sum-check ends where it should (`hend`) and the
+open lemmas hold. -/
 theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64) (t : Transcript)
     (hne : r.folds ≠ []) (hsum : r.folds.sum = totalFolds r)
     (hq : queryList r heap = dedupSorted ((coinsAt r (heapStream heap 0#64)).qIdx.mergeSort (· ≤ ·)))
@@ -361,11 +388,13 @@ theorem verifyBound_of_obligations (r : Row) (heap : BitVec 64 → BitVec 64 × 
     (hpow : (coinsAt r (heapStream heap 0#64)).powWord % 2 ^ r.powBits = 0)
     (hnonce : r.powBits = 0 → (arenaProof r heap).nonce = 0)
     (hcols : colsOk [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) = true)
+    (hend : sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
+      (coinsAt r (heapStream heap 0#64)) = true)
     (h : Obligations r heap) :
     verifyBound r (digestW (heapStream heap 0#64) (rootWord r))
       [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap) t = .ok () := by
   rw [verifyBound_ok_iff, hcoins]
-  exact ⟨hshape.1, hshape.2, hcols, h.sumcheck, hnonce, hpow, rfl, queryPhase_of_stages r heap hne hsum hq h.stages⟩
+  exact ⟨hshape.1, hshape.2, hcols, hend, hnonce, hpow, rfl, queryPhase_of_stages r heap hne hsum hq h.stages⟩
 
 theorem flatMap_congr {α β : Type} (f g : α → List β) : ∀ (l : List α), (∀ a ∈ l, f a = g a) →
     l.flatMap f = l.flatMap g

@@ -30,15 +30,16 @@ open PanZk.Zkvm.TransparentDuplex (perm stateOf)
 (`bookChecked`), whose binding step is `bindProg (bindPairs ..)` on the opening's state, root and
 claim words of row `r` and whose opening is `openingBook r desc (4 + nRegions steps)` with its plan
 and row, in an accepted run over the real sponge, with `A` and `E` the absorbed and exports
-streams: when the open lemmas hold of the arena (`Obligations`: the sum-check and the query
-phase's stages), the bound verifier accepts the proof the arena holds, against the six words of `A`
+streams: when the open lemmas hold of the arena (`Obligations`: the field half's advice values
+and the query phase's stages), the bound verifier accepts the proof the arena holds, against the six words of `A`
 from `rootPos` as the commitment root and the claim the closing step exported (`r.bitVars`
 coordinates and the value, six words apart from `claimOff`), resuming from any sponge state whose
 lanes are the state of the duplex run of `calls` on `A` under Keccak-p[1600, 12]. The proof's
 shape, its coins, the grinding coin and the nonce come from the derivation (`obligations_shape`,
 `obligations_coins`, `powWord_clear`, `obligations_nonce`), and so do stage `0`'s queries
-(`TransparentOpeningQuery.obligations_queries`), and so does the column check
-(`TransparentOpeningField.obligations_cols`). Who discharges the hypotheses: `hop` and `hchk` are how
+(`TransparentOpeningQuery.obligations_queries`), and so do the column check
+(`TransparentOpeningField.obligations_cols`) and, from the advice values, the sum-check's end
+(`TransparentOpeningField.obligations_sumcheck`). Who discharges the hypotheses: `hop` and `hchk` are how
 `TransparentEmit.emit` builds and checks the book; `hder`, `hreg`, `hsel`, `hstatus` as in
 `TransparentDuplex.driver_sound_real`; `hobl` the open lemmas, from the opening's entry
 derivation that `opening_inputs` gives. -/
@@ -82,7 +83,9 @@ theorem opening_accepts (steps : List TransparentEmit.Step) (calls : List (Nat Ã
     (TransparentOpeningCoins.powWord_clear r heap _ hplan hco hcalls)
     (obligations_nonce steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel hstatus)
     (TransparentOpeningField.obligations_cols steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
-      hstatus) hobl
+      hstatus)
+    (TransparentOpeningField.obligations_sumcheck steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg hsel
+      hstatus hobl.sig hobl.fe hobl.w) hobl
 
 #assert_std_axioms opening_accepts
 

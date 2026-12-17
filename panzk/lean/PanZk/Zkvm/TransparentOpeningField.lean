@@ -14,7 +14,18 @@ sum is zero (`extNonZero`, `tri_extNonZero`). In characteristic two the fold is 
 inner product `Σ_u eq(z_lo, u) s_u` (`laneDot_eq_mleF`), so a status-`0` run of the lane has the
 check (`tri_colsProg`), and `obligations_cols` proves it from the derivation of the book. The
 program computes addresses in 64-bit words and the model reads word positions as natural numbers;
-the emitter checks that the claim and the lane block lie below `2 ^ 64`. -/
+the emitter checks that the claim and the lane block lie below `2 ^ 64` (`fieldChecked`).
+
+The sum-check's end (`BinPcsVerify.sumcheckOk`) is the sum-check end region's run
+(`SemVmQueryPhase.finSrc`, its body `finProg`, `finSrc_eq`): from the advice `sigma` it replays each
+round on the arena's message, fold term and coins, `q(a) + b e(a)` in a fold round and `q(a)` in a
+tail round (`affNext_fold`, `affNext_tail`), and traps unless the claim is the advice final
+evaluation times the advice `W` (`tri_finProg`). The entry passes the field half the codeword cell
+the header names (`qpEntryMerged_fieldP`, `opening_fieldP`), the record of the region derives with
+status `0` (`opening_fin`), the rounds' messages and coins are the arena's at the field shape's
+offsets (`roundsAt_coins`, from the coin positions `coinPos_fold`, `coinPos_tail`), and
+`obligations_sumcheck` proves `sumcheckOk` from the derivation and the three advice values, which
+`TransparentOpeningSound.Obligations` now holds (`sig`, `fe`, `w`). -/
 
 namespace PanZk.Zkvm.TransparentOpeningField
 
@@ -22,9 +33,10 @@ open PanZk.Zkvm.SemVmRegionsEmit PanZk.Zkvm.SemVmRefine
 open PanZk.Zkvm.SpTri
 open PanZk.Zkvm.SemVmQueryPhase
 open PanZk.Zkvm.TransparentRun (heapStream)
-open PanZk.Zkvm.TransparentOpeningSound (extW)
+open PanZk.Zkvm.TransparentOpeningSound (extW advVal)
 open Dsig.BinField (BinExt320)
 open Dsig.Piop (CommRingOps LawfulCommRing)
+open PanZk.Zkvm.TransparentReplay (cellWord)
 
 set_option autoImplicit false
 
@@ -468,7 +480,7 @@ theorem extNonZero_grows (x : Nat) : SpGrows.Grows (extNonZero x) := by
 open PanZk.Zkvm.TransparentOpening (openingPlan claimWord bindProg bindPairs stateWord rootWord openingBook)
 open PanZk.Zkvm.TransparentEmit (Step Opening book bookChecked nRegions)
 open PanZk.Zkvm.TransparentDuplex (realSponge)
-open PanZk.Zkvm.TransparentOpeningSound (claimAt arenaProof)
+open PanZk.Zkvm.TransparentOpeningSound (claimAt arenaProof coinsAt)
 open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
 theorem laneDot_congr (z : List BinExt320) (s s' : Nat → BinExt320) (h : ∀ u < 2 ^ z.length, s u = s' u) :
@@ -511,14 +523,26 @@ theorem colsOk_of_colsAt (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64)
   rw [hl, hos]
   simp [List.getD_eq_getElem?_getD, hu64]
 
-/-- The claims region's reads lie below `2 ^ 64`, from `openingChecked`. -/
-theorem openingChecked_addr (r : Row) (p : SemVmTranscript.TxPlan) (srcs : List SemSrc) (base : Nat)
+/-- **What `openingChecked` gives the field half**: the claims region's reads lie below `2 ^ 64`;
+the rounds are the fold rounds and the final variables, and the folds are the fold rounds; one lane
+block, a sum-check message per round and a fold term per fold round. -/
+theorem openingChecked_field (r : Row) (p : SemVmTranscript.TxPlan) (srcs : List SemSrc) (base : Nat)
     (h : TransparentOpening.openingChecked r p srcs base = true) :
-    2 * boundClaimsCell p.arena r.folds.length + 5 * r.bitVars + 5 < 2 ^ 64 ∧
-      ∀ o ∈ p.offsets.lanes, o + 320 < 2 ^ 64 := by
-  simp only [TransparentOpening.openingChecked, TransparentOpening.addrChecked, Bool.and_eq_true,
-    decide_eq_true_eq, List.all_eq_true] at h
-  exact h.1.2
+    (2 * boundClaimsCell p.arena r.folds.length + 5 * r.bitVars + 5 < 2 ^ 64 ∧
+      ∀ o ∈ p.offsets.lanes, o + 320 < 2 ^ 64) ∧
+    Dsig.Spine.BinPcsVerify.totalFolds r + r.finalVars = Dsig.Spine.BinPcsVerify.wordVars r ∧
+    r.folds.sum = Dsig.Spine.BinPcsVerify.totalFolds r ∧ p.offsets.lanes.length = 1 ∧
+    p.offsets.sumcheck.length = Dsig.Spine.BinPcsVerify.wordVars r ∧
+    p.offsets.terms.length = Dsig.Spine.BinPcsVerify.totalFolds r := by
+  simp only [TransparentOpening.openingChecked, Bool.and_eq_true] at h
+  have hS := h.1.1.1.2
+  have hF := h.1.2
+  have hQ := h.2
+  simp only [TransparentOpening.shapeChecked, Bool.and_eq_true, beq_iff_eq] at hS
+  simp only [TransparentOpening.fieldChecked, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+    beq_iff_eq] at hF
+  simp only [TransparentOpening.queryChecked, Bool.and_eq_true, beq_iff_eq] at hQ
+  exact ⟨hF.1, hF.2, hQ.1.1.1.1.1.1.1.2, hS.1.1.1, hS.1.1.2, hS.2⟩
 
 attribute [local irreducible] SP.regionC
 
@@ -541,7 +565,7 @@ theorem obligations_cols (steps : List Step) (calls : List (Nat × Bool)) (op : 
   obtain ⟨-, -, -, -, -, -, -, -, hoc, -, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
   rw [hop] at hoc
   have haddr : claimWord r + 5 * r.bitVars + 5 < 2 ^ 64 ∧ ∀ o ∈ (openingPlan r).offsets.lanes, o + 320 < 2 ^ 64 :=
-    openingChecked_addr _ _ _ _ hoc
+    (openingChecked_field _ _ _ _ hoc).1
   obtain ⟨hsrc, p, f, ret, fuel, hrec⟩ := TransparentOpeningEntry.opening_cols steps calls op r desc rootPos claimOff
     hop hchk heap r0 hder hreg hsel hstatus
   obtain ⟨-, -, hsh, -⟩ := TransparentOpeningEntry.opening_chain steps calls op r desc rootPos claimOff hop hchk heap r0
@@ -565,6 +589,614 @@ theorem obligations_cols (steps : List Step) (calls : List (Nat × Bool)) (op : 
 
 #assert_std_axioms linVal_add2 tri_extAdd ofW_chunk tri_chunks tri_extNonZero tri_valBad_lt mleF_append laneDot_eq_mleF
   tri_mleSP tri_addC tri_orAll_all eq_of_add_eq_zero map_eq_range tri_colsProg
-  laneDot_congr fdShape_points colsOk_of_colsAt openingChecked_addr obligations_cols
+  laneDot_congr fdShape_points colsOk_of_colsAt openingChecked_field obligations_cols
+
+/-! ## The sum-check's end -/
+
+open Dsig.Spine.BinPcsVerify (Proof claimGo qOf eOf)
+
+theorem tri_readVal (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (en c : Nat)
+    (hen : (E.w en).getLsbD 0 = true) :
+    Tri E (fun n e => R n e ∧ en < n ∧ c < n) (readVal en c)
+      (fun x n e => R n e ∧ x < e ∧ E.x x = advVal E.heap (E.w c)) := by
+  unfold readVal
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_readCells E en c 3 hen) R hR)
+    (fun n e ⟨h, h1, h2⟩ => ⟨⟨h1, h2⟩, h⟩) fun _ _ _ h => h) fun ws => ?_
+  refine tri_conseq E (tri_extFromWords E _ _) (fun _ _ h => h)
+    fun x n e ⟨⟨⟨_, _, hl, hws, hw⟩, hR'⟩, he, hx⟩ => ⟨hR n x n e (Nat.le_refl _) (by omega) hR', by omega, ?_⟩
+  rw [hx (fun i hi => hws i (List.mem_of_mem_take hi))]
+  have g : ∀ k < 5, ((ws.take 5).map E.w).getD k 0#64 = cellWord E.heap (E.w c) k := fun k hk => by
+    rw [← hw k (by omega)]
+    simp only [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem?_take, hk, ite_true]
+    rw [List.getElem?_eq_getElem (by omega)]
+    rfl
+  unfold ofW advVal
+  rw [g 0 (by decide), g 1 (by decide), g 2 (by decide), g 3 (by decide), g 4 (by decide)]
+
+theorem tri_streamExt (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (en w0 : Nat)
+    (hen : (E.w en).getLsbD 0 = true) :
+    Tri E (fun n e => R n e ∧ en < n) (streamExt en w0)
+      (fun x n e => R n e ∧ x < e ∧ E.x x = extW (heapStream E.heap 0#64) w0) := by
+  unfold streamExt
+  refine tri_bind E (tri_conseq E (tri_frame E (tri_arenaWordsAt E en w0 5 hen) R hR)
+    (fun n e ⟨h, h1⟩ => ⟨h1, h⟩) fun _ _ _ h => h) fun ws => ?_
+  refine tri_conseq E (tri_extFromWords E _ _) (fun _ _ h => h)
+    fun x n e ⟨⟨⟨_, hl, hws, hw⟩, hR'⟩, he, hx⟩ => ⟨hR n x n e (Nat.le_refl _) (by omega) hR', by omega, ?_⟩
+  have := ofW_chunk E ws (fun j => heapStream E.heap 0#64 (w0 + j)) (fun j hj => hw j (by omega)) 0 (by omega)
+  rw [List.drop_zero, List.take_of_length_le (by omega)] at this
+  rw [hx hws, this, extW_shift, Nat.add_zero]
+
+/-- A field read under the constant `1` (`one`, known in `R`). -/
+theorem tri_streamExt1 (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (one w0 : Nat)
+    (hone : ∀ n e, R n e → one < n ∧ E.w one = 1#64) :
+    Tri E R (streamExt one w0) (fun x n e => R n e ∧ x < e ∧ E.x x = extW (heapStream E.heap 0#64) w0) :=
+  tri_conseq E (tri_assume E ((E.w one).getLsbD 0 = true) (streamExt_grows ..) fun hen =>
+    tri_streamExt E R hR one w0 hen) (fun n e h => ⟨by rw [(hone n e h).2]; rfl, h, (hone n e h).1⟩) fun _ _ _ h => h
+
+theorem tri_readVal1 (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (one c : Nat)
+    (hone : ∀ n e, R n e → one < n ∧ E.w one = 1#64) :
+    Tri E (fun n e => R n e ∧ c < n) (readVal one c) (fun x n e => R n e ∧ x < e ∧ E.x x = advVal E.heap (E.w c)) :=
+  tri_conseq E (tri_assume E ((E.w one).getLsbD 0 = true) (readVal_grows ..) fun hen =>
+    tri_readVal E R hR one c hen) (fun n e h => ⟨by rw [(hone n e h.1).2]; rfl, h.1, (hone n e h.1).1, h.2⟩)
+    fun _ _ _ h => h
+
+theorem linVal_add3 (x : Nat → BinExt320) (a b c : Nat) :
+    linVal x 0 ([(a, 0), (b, 0), (c, 0)].map fun t => (t.1, t.2, (1 : BinExt320))) = x a + x b + x c := by
+  show CommRingOps.add (CommRingOps.add (CommRingOps.add CommRingOps.zero (CommRingOps.mul CommRingOps.one (x a)))
+    (CommRingOps.mul CommRingOps.one (x b))) (CommRingOps.mul CommRingOps.one (x c)) =
+      CommRingOps.add (CommRingOps.add (x a) (x b)) (x c)
+  rw [LawfulCommRing.one_mul, LawfulCommRing.one_mul, LawfulCommRing.one_mul, LawfulCommRing.zero_add]
+
+theorem linVal_one (x : Nat → BinExt320) (a : Nat) : linVal x 0 [(a, 0, (1 : BinExt320))] = x a := by
+  show CommRingOps.add CommRingOps.zero (CommRingOps.mul CommRingOps.one (x a)) = x a
+  rw [LawfulCommRing.one_mul, LawfulCommRing.zero_add]
+
+/-- A fold round of the sum-check: `q(a) + b e(a)` with `q = c0 + (c + c2) X + c2 X^2`, `e = e0 + e1 X`. -/
+theorem affNext_fold (c c0 c2 a b e0 e1 : BinExt320) :
+    Dsig.Spine.affNext true (qOf c (c0, c2)) (eOf (e0, e1)) a b = c0 + (c + c2 + c2 * a) * a + b * (e0 + e1 * a) := by
+  show CommRingOps.add (CommRingOps.add c0 (CommRingOps.mul a (CommRingOps.add (CommRingOps.add c c2)
+      (CommRingOps.mul a (CommRingOps.add c2 (CommRingOps.mul a CommRingOps.zero))))))
+    (CommRingOps.mul b (CommRingOps.add e0 (CommRingOps.mul a (CommRingOps.add e1 (CommRingOps.mul a CommRingOps.zero))))) =
+    CommRingOps.add (CommRingOps.add c0 (CommRingOps.mul (CommRingOps.add (CommRingOps.add c c2) (CommRingOps.mul c2 a)) a))
+      (CommRingOps.mul b (CommRingOps.add e0 (CommRingOps.mul e1 a)))
+  field_alg
+
+theorem affNext_tail (c c0 c2 a b : BinExt320) (e : Dsig.Piop.UniPoly BinExt320) :
+    Dsig.Spine.affNext false (qOf c (c0, c2)) e a b = c0 + (c + c2 + c2 * a) * a := by
+  show CommRingOps.add c0 (CommRingOps.mul a (CommRingOps.add (CommRingOps.add c c2)
+      (CommRingOps.mul a (CommRingOps.add c2 (CommRingOps.mul a CommRingOps.zero))))) =
+    CommRingOps.add c0 (CommRingOps.mul (CommRingOps.add (CommRingOps.add c c2) (CommRingOps.mul c2 a)) a)
+  field_alg
+
+theorem mono_ext {K : Nat → Nat → Prop} (hK : Mono K) (x : Nat) (F : Prop) : Mono fun n e => K n e ∧ x < e ∧ F :=
+  fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hK n e n' e' hn he h1, by omega, h3⟩
+
+/-- The advice values `readVal one (p + o i)` for `i` in `l`. -/
+theorem tri_advReads (E : Env) (R : Nat → Nat → Prop) (hR : Mono R) (one p : Nat) (o : Nat → Nat)
+    (hone : ∀ n e, R n e → one < n ∧ E.w one = 1#64 ∧ p < n) : ∀ l : List Nat,
+    Tri E R (l.mapM fun i => do
+        let wc ← addC p (o i)
+        readVal one wc)
+      (fun ws n e => R n e ∧ ws.length = l.length ∧ (∀ y ∈ ws, y < e) ∧
+        ∀ k (hk : k < l.length), E.x (ws.getD k 0) = advVal E.heap (E.w p + BitVec.ofNat 64 (o l[k])))
+  | [] => tri_ret E [] fun _ _ h => ⟨h, rfl, fun _ hy => absurd hy List.not_mem_nil,
+      fun _ hk => absurd hk (Nat.not_lt_zero _)⟩
+  | i :: l => by
+    rw [List.mapM_cons]
+    refine tri_bind E (tri_bind E (tri_conseq E (tri_addC E R hR p (o i)) (fun n e h => ⟨h, (hone n e h).2.2⟩)
+      fun _ _ _ h => h) fun wc => tri_conseq E (tri_readVal1 E (fun n e => R n e ∧ wc < n ∧
+        E.w wc = E.w p + BitVec.ofNat 64 (o i)) (fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hR n e n' e' hn he h1, by omega, h3⟩)
+        one wc fun n e h => ⟨(hone n e h.1).1, (hone n e h.1).2.1⟩) (fun n e h => ⟨h, h.2.1⟩)
+        (Q' := fun w n e => R n e ∧ w < e ∧ E.x w = advVal E.heap (E.w p + BitVec.ofNat 64 (o i)))
+        fun w n e ⟨⟨h1, _, h3⟩, h4, h5⟩ => ⟨h1, h4, by rw [h5, h3]⟩) fun w => ?_
+    have hm : Mono fun n e => R n e ∧ w < e ∧ E.x w = advVal E.heap (E.w p + BitVec.ofNat 64 (o i)) :=
+      fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hR n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_advReads E _ hm one p o (fun n e h => hone n e h.1) l) fun ws => ?_
+    refine tri_ret E _ fun n e ⟨⟨hR', hw, hwx⟩, hl, hws, hk⟩ => ⟨hR', by simp [hl], fun y hy => ?_, fun k hk' => ?_⟩
+    · rcases List.mem_cons.mp hy with rfl | hy
+      · exact hw
+      · exact hws y hy
+    · cases k with
+      | zero => exact hwx
+      | succ k => exact hk k (by simp at hk'; omega)
+
+/-- The sum-check end region's program: `finSrc`'s body (`finSrc_eq`). -/
+def finProg (fd : FdShape) (la : AdvLay) (ck : QpChecks) : SP Nat := do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let pFC ← SP.arg0
+  let sc ← addC pFC la.sig
+  let sig ← readVal one sc
+  let mut c := sig
+  for i in List.range fd.wv do
+    let c0 ← streamExt one (fd.sc.getD i 0)
+    let c2 ← streamExt one (fd.sc.getD i 0 + 5)
+    let a ← streamExt one (fd.rp i)
+    let c2a ← SP.extMul c2 a
+    let s ← SP.extLin 0 [(c, 0), (c2, 0), (c2a, 0)]
+    let sa ← SP.extMul s a
+    if i < fd.tf then
+      let b ← streamExt one (fd.bs.getD i 0)
+      let e0 ← streamExt one (fd.terms.getD i 0)
+      let e1 ← streamExt one (fd.terms.getD i 0 + 5)
+      let e1a ← SP.extMul e1 a
+      let e ← SP.extAdd e0 e1a
+      let be ← SP.extMul b e
+      c ← SP.extLin 0 [(c0, 0), (sa, 0), (be, 0)]
+    else
+      c ← SP.extAdd c0 sa
+  let fc ← addC pFC la.fe
+  let fe ← readVal one fc
+  let ws ← (List.range fd.K).mapM fun i => do
+    let wc ← addC pFC (la.w + 3 * i)
+    readVal one wc
+  let wsum ← SP.extLin 0 (ws.map fun x => (x, 0))
+  let rhs ← SP.extMul fe wsum
+  let diff ← SP.extAdd c rhs
+  let badS ← extNonZero diff
+  SP.trapIf (if ck.sumcheck then badS else z)
+  return one
+
+theorem finSrc_eq (rid : Nat) (fd : FdShape) (la : AdvLay) (ck : QpChecks) :
+    finSrc rid fd la ck = SP.regionC rid "binpcs_sumcheck_end" 1 0 (finProg fd la ck) := rfl
+
+/-- What the sum-check end's rounds need of the model: round `i`'s message, fold term and coins
+are the arena's field values at the shape's offsets. -/
+def RoundsAt (W : Nat → BitVec 64) (fd : FdShape) (pf : Proof) (rs : List (BinExt320 × BinExt320)) : Prop :=
+  rs.length = fd.wv ∧ ∀ i < fd.wv,
+    (rs.getD i (0, 0)).1 = extW W (fd.rp i) ∧ (i < fd.tf → (rs.getD i (0, 0)).2 = extW W (fd.bs.getD i 0)) ∧
+    pf.sumcheck.getD i (CommRingOps.zero, CommRingOps.zero) = (extW W (fd.sc.getD i 0), extW W (fd.sc.getD i 0 + 5)) ∧
+    (i < fd.tf → pf.terms.getD i (CommRingOps.zero, CommRingOps.zero) =
+      (extW W (fd.terms.getD i 0), extW W (fd.terms.getD i 0 + 5)))
+
+theorem claimGo_drop (pf : Proof) (tf : Nat) (rs : List (BinExt320 × BinExt320)) (i : Nat) (hi : i < rs.length)
+    (c : BinExt320) :
+    claimGo pf tf i c (rs.drop i) = claimGo pf tf (i + 1)
+      (Dsig.Spine.affNext (decide (i < tf)) (qOf c (pf.sumcheck.getD i (CommRingOps.zero, CommRingOps.zero)))
+        (eOf (pf.terms.getD i (CommRingOps.zero, CommRingOps.zero))) (rs.getD i (0, 0)).1 (rs.getD i (0, 0)).2)
+      (rs.drop (i + 1)) := by
+  have h : rs.getD i (0, 0) = rs[i] := by simp [List.getD_eq_getElem?_getD, hi]
+  rw [List.drop_eq_getElem_cons hi, h]
+  rfl
+
+set_option maxHeartbeats 2000000 in
+/-- **The sum-check's end.** A run of `finProg` (one claim) whose operations hold, from the
+advice cell `P0` (`arg0`), has the sum-check's claim after the rounds of the arena's messages and
+coins (`claimGo` from the advice `sigma`) equal to the advice final evaluation times the advice
+`W` value. -/
+theorem tri_finProg (E : Env) (fd : FdShape) (la : AdvLay) (pf : Proof) (rs : List (BinExt320 × BinExt320))
+    (P0 : BitVec 64) (hK : fd.K = 1) (hR : RoundsAt (heapStream E.heap 0#64) fd pf rs) :
+    Tri E (fun n _ => E.w 0 = P0 ∧ 2 ≤ n) (finProg fd la {})
+      (fun _ _ _ => claimGo pf fd.tf 0 (advVal E.heap (P0 + BitVec.ofNat 64 la.sig)) rs =
+        advVal E.heap (P0 + BitVec.ofNat 64 la.fe) * advVal E.heap (P0 + BitVec.ofNat 64 la.w)) := by
+  generalize hW : heapStream E.heap 0#64 = W at hR
+  obtain ⟨hrl, hr⟩ := hR
+  unfold finProg
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  let B : Nat → Nat → Prop := fun n _ => 2 ≤ n ∧ one < n ∧ E.w one = 1#64 ∧ E.w 0 = P0
+  have hB : Mono B := fun _ _ _ _ h _ ⟨h1, h2, h3, h4⟩ => ⟨by omega, by omega, h3, h4⟩
+  refine tri_conseq E (P := B) ?_ (fun n e ⟨⟨h0, h1⟩, hn, hw⟩ => ⟨by omega, by omega, hw, h0⟩) (fun _ _ _ h => h)
+  have hone : ∀ n e, B n e → one < n ∧ E.w one = 1#64 := fun _ _ h => ⟨h.2.1, h.2.2.1⟩
+  refine tri_seq E (SpGrows.grows_const _) hB fun z => ?_
+  refine tri_pure_bind E ?_
+  refine tri_bind E (tri_conseq E (tri_addC E B hB 0 la.sig) (fun n e h => ⟨h, by have := h.1; omega⟩)
+    fun _ _ _ h => h) fun sc => ?_
+  refine tri_bind E (tri_conseq E (tri_readVal1 E (fun n e => B n e ∧ sc < n ∧ E.w sc = E.w 0 + BitVec.ofNat 64 la.sig)
+    (fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hB n e n' e' hn he h1, by omega, h3⟩) one sc fun n e h => hone n e h.1)
+    (fun n e h => ⟨h, h.2.1⟩) fun _ _ _ h => h) fun sig => ?_
+  -- the rounds
+  let J (i c : Nat) : Nat → Nat → Prop := fun n e => B n e ∧ c < e ∧
+    claimGo pf fd.tf 0 (advVal E.heap (P0 + BitVec.ofNat 64 la.sig)) rs = claimGo pf fd.tf i (E.x c) (rs.drop i)
+  have hJ : ∀ i c, Mono (J i c) := fun i c n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hB n e n' e' hn he h1, by omega, h3⟩
+  refine tri_bind E (tri_conseq E (tri_forIn E (List.range fd.wv) _ J ?_ sig)
+    (fun n e ⟨⟨hBn, hsc, hscw⟩, hsig, hsx⟩ => ⟨hBn, hsig, by rw [hsx, hscw, hBn.2.2.2, List.drop_zero]⟩)
+    fun _ _ _ h => h) fun c => ?_
+  · intro i hi c
+    simp only [List.length_range] at hi
+    simp only [List.getElem_range]
+    have hone' : ∀ (R : Nat → Nat → Prop), (∀ n e, R n e → J i c n e) → ∀ n e, R n e → one < n ∧ E.w one = 1#64 :=
+      fun R h n e hr => hone n e (h n e hr).1
+    obtain ⟨hra, hrb, hrsc, hrt⟩ := hr i hi
+    refine tri_bind E (tri_streamExt1 E _ (hJ i c) one _ (hone' _ fun _ _ h => h)) fun c0 => ?_
+    have m1 : Mono fun n e => J i c n e ∧ c0 < e ∧ E.x c0 = extW (heapStream E.heap 0#64) (fd.sc.getD i 0) :=
+      fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hJ i c n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_streamExt1 E _ m1 one _ (hone' _ fun _ _ h => h.1)) fun c2 => ?_
+    have m2 : Mono fun n e => (J i c n e ∧ c0 < e ∧ E.x c0 = extW (heapStream E.heap 0#64) (fd.sc.getD i 0)) ∧
+        c2 < e ∧ E.x c2 = extW (heapStream E.heap 0#64) (fd.sc.getD i 0 + 5) :=
+      fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨m1 n e n' e' hn he h1, by omega, h3⟩
+    refine tri_bind E (tri_streamExt1 E _ m2 one _ (hone' _ fun _ _ h => h.1.1)) fun a => ?_
+    refine tri_bind E (tri_extMul E _ c2 a) fun c2a => ?_
+    refine tri_bind E (tri_extLinC E _ 0 _) fun s => ?_
+    refine tri_bind E (tri_extMul E _ s a) fun sa => ?_
+    let c2v := extW W (fd.sc.getD i 0 + 5)
+    let av := extW W (fd.rp i)
+    let K : Nat → Nat → Prop := fun n e => J i c n e ∧ c0 < e ∧ a < e ∧ sa < e ∧
+      E.x c0 = extW W (fd.sc.getD i 0) ∧ E.x a = av ∧ E.x sa = (E.x c + c2v + c2v * av) * av
+    have hKm : Mono K := fun n e n' e' hn he ⟨h1, h2, h3, h4, h5⟩ =>
+      ⟨hJ i c n e n' e' hn he h1, by omega, by omega, by omega, h5⟩
+    refine tri_conseq E (P := K) ?_ (fun n e h => ?_) fun _ _ _ h => h
+    rotate_left
+    · obtain ⟨⟨⟨⟨⟨⟨hJ', hc0, hx0⟩, hc2, hx2⟩, ha, hxa⟩, hs, hmul⟩, hsa, hlin⟩, he, hmul2⟩ := h
+      rw [hW] at hx0 hx2 hxa
+      have hc : c < c2a := hJ'.2.1
+      refine ⟨hJ i c n c2a n e (Nat.le_refl _) (by omega) hJ', by omega, by omega, by omega, hx0, hxa, ?_⟩
+      rw [hmul2 (by omega) (by omega), hlin (by simp; omega), linVal_add3, hmul (by omega) (by omega), hx2, hxa]
+    have honeK : ∀ (R : Nat → Nat → Prop), (∀ n e, R n e → K n e) → ∀ n e, R n e → one < n ∧ E.w one = 1#64 :=
+      fun R h n e hr => hone n e (h n e hr).1.1
+    have hstep : ∀ x : Nat, ∀ n e, J i c n e → x < e →
+        E.x x = Dsig.Spine.affNext (decide (i < fd.tf)) (qOf (E.x c) (pf.sumcheck.getD i
+          (CommRingOps.zero, CommRingOps.zero))) (eOf (pf.terms.getD i (CommRingOps.zero, CommRingOps.zero)))
+          (rs.getD i (0, 0)).1 (rs.getD i (0, 0)).2 → J (i + 1) x n e := fun x n e hj hx hxv =>
+      ⟨hj.1, hx, by rw [hj.2.2, claimGo_drop _ _ _ _ (by omega), ← hxv]⟩
+    refine tri_ite E _ (fun hf => ?_) fun hf => ?_
+    · refine tri_bind E (tri_streamExt1 E K hKm one _ (honeK _ fun _ _ h => h)) fun b => ?_
+      refine tri_bind E (tri_streamExt1 E _ (mono_ext hKm b _) one _ (honeK _ fun _ _ h => h.1)) fun e0 => ?_
+      refine tri_bind E (tri_streamExt1 E _ (mono_ext (mono_ext hKm b _) e0 _) one _
+        (honeK _ fun _ _ h => h.1.1)) fun e1 => ?_
+      refine tri_bind E (tri_extMul E _ e1 a) fun e1a => ?_
+      refine tri_bind E (tri_extAdd E _ e0 e1a) fun ee => ?_
+      refine tri_bind E (tri_extMul E _ b ee) fun be => ?_
+      refine tri_bind E (tri_extLinC E _ 0 _) fun x => ?_
+      refine tri_ret E _ fun n e h => ⟨x, rfl, ?_⟩
+      obtain ⟨⟨⟨⟨⟨⟨⟨hKn, hb, hxb⟩, he0, hxe0⟩, he1, hxe1⟩, h1, hm1⟩, h2, hadd⟩, h3, hm2⟩, h4, hlin⟩ := h
+      obtain ⟨hj, hc0, ha, hsa, hx0, hxa, hxsa⟩ := hKn
+      refine hstep x n e (hJ i c n e1a n e (Nat.le_refl _) (by omega) hj) (by omega) ?_
+      rw [hlin (by simp; omega), linVal_add3, hm2 (by omega) (by omega), hadd (by omega) (by omega),
+        hm1 (by omega) (by omega), hxsa, hx0, hxb, hxe0, hxe1, hxa, decide_eq_true hf, (hr i hi).2.2.1,
+        (hr i hi).2.2.2 hf, hra, hrb hf, hW, affNext_fold]
+    · refine tri_bind E (tri_extAdd E _ c0 sa) fun x => ?_
+      refine tri_ret E _ fun n e ⟨hKn, he, hadd⟩ => ⟨x, rfl, ?_⟩
+      obtain ⟨hj, hc0, ha, hsa, hx0, hxa, hxsa⟩ := hKn
+      refine hstep x n e (hJ i c n x n e (Nat.le_refl _) (by omega) hj) (by omega) ?_
+      rw [hadd (by omega) (by omega), hxsa, hx0, decide_eq_false hf, (hr i hi).2.2.1, hra, affNext_tail]
+  -- the claimed product
+  simp only [List.length_range]
+  have hJw := hJ fd.wv c
+  refine tri_bind E (tri_conseq E (tri_addC E _ hJw 0 la.fe) (fun n e h => ⟨h, by have := h.1.1; omega⟩)
+    fun _ _ _ h => h) fun fc => ?_
+  refine tri_bind E (tri_conseq E (tri_readVal1 E (fun n e => J fd.wv c n e ∧ fc < n ∧ E.w fc = E.w 0 + BitVec.ofNat 64 la.fe)
+    (fun n e n' e' hn he ⟨h1, h2, h3⟩ => ⟨hJw n e n' e' hn he h1, by omega, h3⟩) one fc fun n e h => hone n e h.1.1)
+    (fun n e h => ⟨h, h.2.1⟩) fun _ _ _ h => h) fun fe => ?_
+  let R1 : Nat → Nat → Prop := fun n e => (J fd.wv c n e ∧ fc < n ∧ E.w fc = E.w 0 + BitVec.ofNat 64 la.fe) ∧ fe < e ∧
+    E.x fe = advVal E.heap (E.w fc)
+  have hR1 : Mono R1 := fun n e n' e' hn he ⟨⟨h1, h2, h3⟩, h4, h5⟩ =>
+    ⟨⟨hJw n e n' e' hn he h1, by omega, h3⟩, by omega, h5⟩
+  refine tri_bind E (tri_conseq E (tri_advReads E R1 hR1 one 0 (fun i => la.w + 3 * i)
+    (fun n e h => ⟨hone n e h.1.1.1 |>.1, hone n e h.1.1.1 |>.2, by have := h.1.1.1.1; omega⟩) (List.range fd.K))
+    (fun _ _ h => h) fun ws n e ⟨hR, hl, hws, hk⟩ => (⟨hR, ws.getD 0 0, by
+      rw [List.length_range, hK] at hl
+      obtain ⟨w0, rfl⟩ := List.length_eq_one_iff.mp hl
+      rfl, hws _ (getD_mem (by rw [hl, List.length_range, hK]; decide)), by
+      rw [hk 0 (by rw [List.length_range, hK]; decide), hR.1.1.1.2.2.2]
+      simp⟩ : R1 n e ∧ ∃ w0, ws = [w0] ∧ w0 < e ∧ E.x w0 = advVal E.heap (P0 + BitVec.ofNat 64 la.w)))
+    fun ws => ?_
+  refine tri_bind E (tri_extLinC E _ 0 _) fun wsum => ?_
+  refine tri_bind E (tri_extMul E _ fe wsum) fun rhs => ?_
+  refine tri_bind E (tri_extAdd E _ c rhs) fun diff => ?_
+  refine tri_bind E (tri_conseq E (tri_extNonZero E (fun _ _ => E.x diff = 0 →
+      claimGo pf fd.tf 0 (advVal E.heap (P0 + BitVec.ofNat 64 la.sig)) rs =
+        advVal E.heap (P0 + BitVec.ofNat 64 la.fe) * advVal E.heap (P0 + BitVec.ofNat 64 la.w))
+      (fun _ _ _ _ _ _ h => h) diff) (fun n e h => ⟨fun h0 => ?_, by have := h.2.1; omega⟩) fun _ _ _ h => h)
+    fun badS => ?_
+  · obtain ⟨⟨⟨⟨hR, w0, rfl, hw0, hxw0⟩, hwl, hlin⟩, hrm, hmul⟩, he, hdiff⟩ := h
+    obtain ⟨⟨⟨hBn, hc, hcl⟩, hfc, hfcw⟩, hfe, hfex⟩ := hR
+    rw [hdiff (by omega) (by omega)] at h0
+    have h1 := eq_of_add_eq_zero _ _ h0
+    rw [hmul (by omega) (by omega), hlin (by simp; omega)] at h1
+    simp only [List.map_cons, List.map_nil] at h1
+    rw [linVal_one, hfex, hfcw, hxw0, hBn.2.2.2] at h1
+    rw [hcl, List.drop_of_length_le (by omega), h1]
+    rfl
+  refine tri_bind E (tri_trapIf E _ badS) fun _ => tri_ret E _ fun n e ⟨⟨hC, hb, hz⟩, htr⟩ => hC (hz (htr hb))
+
+
+open PanZk.Zkvm.SemVmTranscript (TxArena TxPlan)
+
+set_option maxHeartbeats 1000000 in
+/-- **The entry runs the field half on the header's codeword cell**: `TransparentOpeningEntry.
+qpEntryMerged_field`, with the cell the calls pass (`pFC`) the second word of the header cell after
+the stages' headers. -/
+theorem qpEntryMerged_fieldP (E : Env) (pws : List (BitVec 64)) (ar : TxArena) (sts : List QpStage)
+    (fs : FcShape) (fd : FdShape) (powBits : Nat) (o : Nat) (sp : List Nat) (kk r : Nat) :
+    Tri E (fun _ _ => True) (qpEntryMerged pws ar sts fs fd powBits {} o sp kk r)
+      (fun _ _ _ => FieldCalls E (o + 3 + 2 * sts.length) fs fd
+        (E.heap (BitVec.ofNat 64 (qpHdr ar + 4 * sts.length))).2) := by
+  unfold qpEntryMerged
+  refine tri_bind E (tri_const E _ 1#64) fun one => ?_
+  let B : Nat → Nat → Prop := fun n _ => one < n ∧ E.w one = 1#64
+  have hB : Mono B := fun _ _ _ _ h _ ⟨h1, h2⟩ => ⟨by omega, h2⟩
+  refine tri_conseq E (P := B) ?_ (fun n e ⟨_, hn, hw⟩ => ⟨by omega, hw⟩) fun _ _ _ h => h
+  refine tri_seq E (SpGrows.grows_const _) hB fun z => ?_
+  dsimp only
+  refine tri_seq E (SpGrows.grows_const _) hB fun dc => ?_
+  refine tri_seq E (SpGrows.readCells_grows ..) hB fun dw => ?_
+  refine tri_seq E (SpGrows.stmtWords_grows ..) hB fun sw => ?_
+  refine tri_seq E (SpGrows.neqWords_grows ..) hB fun badD => ?_
+  refine tri_bind E (tri_const E _ _) fun nc => ?_
+  refine tri_bind E (tri_conseq E (SpTri.tri_consRead E _ _ _) (fun _ _ h => h)
+    fun x n e ⟨⟨⟨h1, h2⟩, hnc, hncw⟩, hx2, hn, hrd⟩ => (show x.2 < n ∧
+      E.w x.2 = (E.heap (BitVec.ofNat 64 (qpHdr ar + 4 * sts.length))).2 from
+      ⟨by omega, by have := (hrd (by omega) (by omega) (by rw [h2]; rfl)).2; rwa [hncw] at this⟩)) fun x => ?_
+  obtain ⟨_, pFC⟩ := x
+  dsimp only
+  refine tri_bind E (tri_conseq E (tri_const E _ 1#64) (fun _ _ h => h)
+    fun q n e ⟨⟨hp, hpw⟩, hn, hw⟩ => (show (pFC < n ∧ q < n ∧ E.w q = 1#64) ∧
+      E.w pFC = (E.heap (BitVec.ofNat 64 (qpHdr ar + 4 * sts.length))).2 from ⟨⟨by omega, by omega, hw⟩, hpw⟩))
+    fun qOn => ?_
+  refine tri_bind E (tri_frame E (tri_runFieldHalf E _ fs fd pFC qOn) _ fun _ _ _ _ _ _ h => h) fun _ => ?_
+  have hm : Mono fun _ _ => FieldCalls E (o + 3 + 2 * sts.length) fs fd
+      (E.heap (BitVec.ofNat 64 (qpHdr ar + 4 * sts.length))).2 := fun _ _ _ _ _ _ h => h
+  refine tri_conseq E (tri_grows E (by
+    grows
+    all_goals first | exact SpGrows.readCells_grows .. | exact SpGrows.neqWords_grows .. |
+      exact SpGrows.arenaWordsAt_grows .. | exact SpGrows.orAll_grows ..) _ hm)
+    (fun _ _ ⟨h1, h2⟩ => by rw [← h2]; exact h1) fun _ _ _ h => h
+
+
+/-- **The field half's records on the header's codeword cell, from the derivation**:
+`TransparentOpeningEntry.opening_field` with the cell the entry passes the field half, the second
+word of the header cell after the stages' headers. Hypotheses as `opening_chain`'s. -/
+theorem opening_fieldP (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    SpTri.FieldCallsP (fun k a0 a1 cs => ∃ f ret fuel,
+      BookSem (book steps calls op) heap (realSponge 12 0x1F) ⟨k, a0, a1, f, ret, fuel, 0#64, cs⟩)
+      (4 + nRegions steps + 3 + 2 * r.folds.length) (fcShape r (openingPlan r)) (fdShape r (openingPlan r))
+      (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2 := by
+  obtain ⟨hentry, re, hent, hre, hres⟩ := TransparentOpeningEntry.opening_entry steps calls op r desc rootPos claimOff
+    hop hchk heap r0 hder hreg hsel hstatus
+  obtain ⟨E, hE, -, -, hcalls, htri⟩ := TransparentOpeningEntry.entry_tri _ heap _ _ _ _ _ _ _ hentry re hent hre hres
+  obtain ⟨_, _, _, h⟩ := htri _ (TransparentOpeningEntry.tri_txEntryTail E _ _ _ _ _ _ _ _ _ fun a b c =>
+    qpEntryMerged_fieldP E _ _ _ _ _ _ _ a b c)
+  rw [TransparentOpeningEntry.qpStages_length, hE] at h
+  exact SpTri.FieldCallsP.mono (fun k a0 a1 cs ⟨f, rep, hmem, hst⟩ =>
+    ⟨f, rep.getD 0 0#64, rep.getD 1 0#64, by have h := hcalls _ _ _ _ _ _ hmem; rw [hst] at h; exact h⟩) h
+
+/-- The opening's source after its stage regions and seven field regions is the sum-check's end. -/
+theorem openingBook_fin (r : Row) (desc : List Nat) (o : Nat) :
+    (openingBook r desc o).srcs[3 + 2 * r.folds.length + 7]? = some (finSrc
+      (o + 3 + 2 * r.folds.length + 7) (fdShape r (openingPlan r))
+      ⟨2 ^ ((fcShape r (openingPlan r)).fv + (fcShape r (openingPlan r)).lir), (fdShape r (openingPlan r)).K⟩ {}) := by
+  unfold openingBook
+  show (List.set _ 0 _)[_]? = _
+  rw [List.getElem?_set_ne (by omega)]
+  unfold SemVmQueryPhase.vpBook
+  simp only [show (openingPlan r).encoding = .merged from rfl]
+  rw [List.getElem?_append_right (by
+    rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+      TransparentOpeningEntry.qpStages_length]; simp)]
+  rw [List.length_append, TransparentOpeningEntry.flatMap_two_length, List.length_zipIdx,
+    TransparentOpeningEntry.qpStages_length]
+  simp only [List.length_cons, List.length_nil,
+    show 3 + 2 * r.folds.length + 7 - (0 + 1 + 1 + 1 + 2 * r.folds.length) = 7 by omega]
+  rfl
+
+/-- **The sum-check end's record, from the derivation**: its sources are `finSrc` of the opening's
+shape, and its record on the header's codeword cell derives with status `0`. -/
+theorem opening_fin (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64) :
+    (∀ src ∈ (book steps calls op).srcs, BitVec.ofNat 64 src.regionId =
+        BitVec.ofNat 64 (4 + nRegions steps + 3 + 2 * r.folds.length + 7) →
+      src = finSrc (4 + nRegions steps + 3 + 2 * r.folds.length + 7) (fdShape r (openingPlan r))
+        ⟨2 ^ ((fcShape r (openingPlan r)).fv + (fcShape r (openingPlan r)).lir), (fdShape r (openingPlan r)).K⟩ {}) ∧
+    ∃ f ret fuel, BookSem (book steps calls op) heap (realSponge 12 0x1F)
+      ⟨BitVec.ofNat 64 (4 + nRegions steps + 3 + 2 * r.folds.length + 7),
+        (heap (BitVec.ofNat 64 (qpHdr (openingPlan r).arena + 4 * r.folds.length))).2, 0#64, f, ret, fuel, 0#64, []⟩ := by
+  obtain ⟨-, -, -, -, -, -, hfin⟩ := opening_fieldP steps calls op r desc rootPos claimOff hop hchk heap r0
+    hder hreg hsel hstatus
+  refine ⟨fun src hs hid => ?_, hfin⟩
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, hsize, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc hsize
+  obtain ⟨-, -, -, hids⟩ := TransparentOpeningEntry.openingChecked_facts _ _ _ _ hoc
+  have hb := TransparentOpeningEntry.book_opening_at steps calls op (by rw [hop]; exact hids) (by rw [hop]; exact hsize)
+  have e := openingBook_fin r desc (4 + nRegions steps)
+  rw [List.getElem?_eq_some_iff] at e
+  obtain ⟨hlt, e⟩ := e
+  have := hb (3 + 2 * r.folds.length + 7) (by rw [hop]; exact hlt) src hs
+    (by rw [show 4 + nRegions steps + (3 + 2 * r.folds.length + 7) = 4 + nRegions steps + 3 + 2 * r.folds.length + 7
+      by omega]; exact hid)
+  rw [this]
+  simp only [hop]
+  rw [e]
+
+
+/-! ## The rounds' messages and coins in the arena -/
+
+theorem length_flatMap_range {α : Type} (f : Nat → List α) (m : Nat) (hf : ∀ i, (f i).length = m) :
+    ∀ n, ((List.range n).flatMap f).length = m * n
+  | 0 => by simp
+  | n + 1 => by
+    rw [List.range_succ, List.flatMap_append, List.length_append, length_flatMap_range f m hf n]
+    simp [hf, Nat.mul_succ]
+
+theorem getD_flatMap_range {α : Type} (f : Nat → List α) (m : Nat) (hf : ∀ i, (f i).length = m) (d : α) :
+    ∀ n j k, j < n → k < m → ((List.range n).flatMap f).getD (m * j + k) d = (f j).getD k d
+  | 0, _, _, h, _ => absurd h (Nat.not_lt_zero _)
+  | n + 1, j, k, hj, hk => by
+    have hl := length_flatMap_range f m hf n
+    rw [List.range_succ, List.flatMap_append]
+    by_cases hjn : j < n
+    · have : m * (j + 1) ≤ m * n := Nat.mul_le_mul_left m hjn
+      rw [Nat.mul_succ] at this
+      rw [getD_append_lt _ _ _ _ (by rw [hl]; omega)]
+      exact getD_flatMap_range f m hf d n j k hjn hk
+    · have hjn' : j = n := by omega
+      rw [hjn', getD_append_ge _ _ _ _ (by rw [hl]; omega), hl, show m * n + k - m * n = k by omega]
+      simp
+
+theorem getD_e5 (o k : Nat) (hk : k < 5) : ((List.range 5).map (o + ·)).getD k 0 = o + k :=
+  PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ hk
+
+theorem getD4_2 (A X Y Z : List Nat) (i : Nat) (hi : i < X.length) :
+    (A ++ X ++ Y ++ Z).getD (A.length + i) 0 = X.getD i 0 := by
+  rw [getD_append_lt _ _ _ _ (by simp; omega), getD_append_lt _ _ _ _ (by simp; omega),
+    getD_append_ge _ _ _ _ (by omega), Nat.add_sub_cancel_left]
+
+theorem getD4_3 (A X Y Z : List Nat) (i : Nat) (hi : i < Y.length) :
+    (A ++ X ++ Y ++ Z).getD (A.length + X.length + i) 0 = Y.getD i 0 := by
+  rw [getD_append_lt _ _ _ _ (by simp; omega), getD_append_ge _ _ _ _ (by simp),
+    List.length_append, Nat.add_sub_cancel_left]
+
+theorem coinPos_split (r : Row) (p : TxPlan) :
+    TransparentOpening.coinPos r p = ((List.range 5).map ((fdShape r p).eta + ·) ++
+      (List.range 5).map ((fdShape r p).alpha + ·)) ++
+      (List.range r.folds.sum).flatMap (fun j => (List.range 5).map ((fdShape r p).as.getD j 0 + ·) ++
+        (List.range 5).map ((fdShape r p).bs.getD j 0 + ·)) ++
+      (List.range r.finalVars).flatMap (fun j => (List.range 5).map ((fdShape r p).rs.getD j 0 + ·)) ++
+      [(chalWordPos p "pow").headD 0] := rfl
+
+/-- The coin positions of fold round `j`: `alpha_j` from `10 + 10 j`, `beta_j` from `15 + 10 j`. -/
+theorem coinPos_fold (r : Row) (p : TxPlan) (j k : Nat) (hj : j < r.folds.sum) (hk : k < 5) :
+    (TransparentOpening.coinPos r p).getD (10 + 10 * j + k) 0 = (fdShape r p).as.getD j 0 + k ∧
+      (TransparentOpening.coinPos r p).getD (10 + 10 * j + (5 + k)) 0 = (fdShape r p).bs.getD j 0 + k := by
+  have hl := length_flatMap_range (fun j => (List.range 5).map ((fdShape r p).as.getD j 0 + ·) ++
+    (List.range 5).map ((fdShape r p).bs.getD j 0 + ·)) 10 (fun _ => by simp) r.folds.sum
+  have hj' : 10 * (j + 1) ≤ 10 * r.folds.sum := Nat.mul_le_mul_left 10 hj
+  rw [coinPos_split]
+  constructor
+  · rw [show 10 + 10 * j + k = ((List.range 5).map ((fdShape r p).eta + ·) ++
+      (List.range 5).map ((fdShape r p).alpha + ·)).length + (10 * j + k) by simp; omega,
+      getD4_2 _ _ _ _ _ (by rw [hl]; omega), getD_flatMap_range _ 10 (fun _ => by simp) _ _ _ _ hj (by omega),
+      getD_append_lt _ _ _ _ (by simp; omega), getD_e5 _ _ hk]
+  · rw [show 10 + 10 * j + (5 + k) = ((List.range 5).map ((fdShape r p).eta + ·) ++
+      (List.range 5).map ((fdShape r p).alpha + ·)).length + (10 * j + (5 + k)) by simp; omega,
+      getD4_2 _ _ _ _ _ (by rw [hl]; omega), getD_flatMap_range _ 10 (fun _ => by simp) _ _ _ _ hj (by omega),
+      getD_append_ge _ _ _ _ (by simp), List.length_map, List.length_range, Nat.add_sub_cancel_left, getD_e5 _ _ hk]
+
+/-- The coin positions of tail round `j`: `r_j` from `10 + 10 F + 5 j`. -/
+theorem coinPos_tail (r : Row) (p : TxPlan) (j k : Nat) (hj : j < r.finalVars) (hk : k < 5) :
+    (TransparentOpening.coinPos r p).getD (10 + 10 * r.folds.sum + 5 * j + k) 0 = (fdShape r p).rs.getD j 0 + k := by
+  have hl := length_flatMap_range (fun j => (List.range 5).map ((fdShape r p).as.getD j 0 + ·) ++
+    (List.range 5).map ((fdShape r p).bs.getD j 0 + ·)) 10 (fun _ => by simp) r.folds.sum
+  have hl2 := length_flatMap_range (fun j => (List.range 5).map ((fdShape r p).rs.getD j 0 + ·)) 5 (fun _ => by simp)
+    r.finalVars
+  have hj' : 5 * (j + 1) ≤ 5 * r.finalVars := Nat.mul_le_mul_left 5 hj
+  rw [coinPos_split, show 10 + 10 * r.folds.sum + 5 * j + k = ((List.range 5).map ((fdShape r p).eta + ·) ++
+      (List.range 5).map ((fdShape r p).alpha + ·)).length + ((List.range r.folds.sum).flatMap (fun j =>
+        (List.range 5).map ((fdShape r p).as.getD j 0 + ·) ++ (List.range 5).map ((fdShape r p).bs.getD j 0 + ·))).length +
+        (5 * j + k) by rw [hl]; simp; omega,
+    getD4_3 _ _ _ _ _ (by rw [hl2]; omega), getD_flatMap_range _ 5 (fun _ => by simp) _ _ _ _ hj hk, getD_e5 _ _ hk]
+
+
+theorem extN_of (W : Nat → BitVec 64) (cp : List Nat) (base k0 : Nat)
+    (h : ∀ m < 5, cp.getD (k0 + m) 0 = base + m) :
+    TransparentOpening.extN (fun k => (W (cp.getD k 0)).toNat) k0 = extW W base := by
+  have h0 := h 0 (by decide)
+  rw [Nat.add_zero, Nat.add_zero] at h0
+  unfold TransparentOpening.extN extW
+  dsimp only
+  rw [h0, h 1 (by decide), h 2 (by decide), h 3 (by decide), h 4 (by decide)]
+
+theorem getD_map_lt {α β : Type} (f : α → β) (l : List α) (i : Nat) (d : α) (d' : β) (h : i < l.length) :
+    (l.map f).getD i d' = f (l.getD i d) := by
+  simp [List.getD_eq_getElem?_getD, h]
+
+/-- **The rounds' messages and coins are the arena's**: with the row's fold rounds `totalFolds r`
+and the plan's message offsets, round `i`'s sum-check message and fold term in the arena's proof and
+its coins (`coinsAt`) are the field values at the field shape's offsets. -/
+theorem roundsAt_coins (r : Row) (heap : BitVec 64 → BitVec 64 × BitVec 64)
+    (htf : r.folds.sum = Dsig.Spine.BinPcsVerify.totalFolds r)
+    (hwv : Dsig.Spine.BinPcsVerify.totalFolds r + r.finalVars = Dsig.Spine.BinPcsVerify.wordVars r)
+    (hsc : (openingPlan r).offsets.sumcheck.length = Dsig.Spine.BinPcsVerify.wordVars r)
+    (hte : (openingPlan r).offsets.terms.length = Dsig.Spine.BinPcsVerify.totalFolds r) :
+    RoundsAt (heapStream heap 0#64) (fdShape r (openingPlan r)) (arenaProof r heap)
+      (coinsAt r (heapStream heap 0#64)).rs := by
+  have hsum : (arenaProof r heap).sumcheck = (openingPlan r).offsets.sumcheck.map fun o =>
+      (extW (heapStream heap 0#64) o, extW (heapStream heap 0#64) (o + 5)) := rfl
+  have hterm : (arenaProof r heap).terms = (openingPlan r).offsets.terms.map fun o =>
+      (extW (heapStream heap 0#64) o, extW (heapStream heap 0#64) (o + 5)) := rfl
+  generalize hW : heapStream heap 0#64 = W at hsum hterm
+  have hrs : (coinsAt r W).rs = (List.range r.folds.sum).map (fun j =>
+        (TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (10 + 10 * j),
+        TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (15 + 10 * j))) ++
+      (List.range r.finalVars).map (fun j =>
+        (TransparentOpening.extN (fun k => (W ((TransparentOpening.coinPos r (openingPlan r)).getD k 0)).toNat)
+          (10 + 10 * r.folds.sum + 5 * j), CommRingOps.zero)) := rfl
+  have hfd : (fdShape r (openingPlan r)).tf = r.folds.sum := htf.symm
+  have hwv' : (fdShape r (openingPlan r)).wv = r.folds.sum + r.finalVars := by rw [htf, hwv]; rfl
+  refine ⟨by rw [hrs, List.length_append, List.length_map, List.length_map, List.length_range, List.length_range, hwv'],
+    fun i hi => ?_⟩
+  rw [hwv'] at hi
+  refine ⟨?_, fun hit => ?_, ?_, fun hit => ?_⟩
+  · unfold FdShape.rp
+    rw [hfd, hrs]
+    by_cases hiF : i < r.folds.sum
+    · rw [getD_append_lt _ _ _ _ (by simpa using hiF), PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ hiF]
+      simp only [hiF, ↓reduceIte]
+      exact extN_of _ _ _ _ fun m hm => (coinPos_fold r _ i m hiF hm).1
+    · rw [getD_append_ge _ _ _ _ (by simpa using hiF), List.length_map, List.length_range,
+        PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ (by omega)]
+      simp only [hiF, ↓reduceIte]
+      exact extN_of _ _ _ _ fun m hm => by
+        rw [← coinPos_tail r _ (i - r.folds.sum) m (by omega) hm, Nat.add_assoc]
+  · rw [hfd] at hit
+    rw [hrs, getD_append_lt _ _ _ _ (by simpa using hit), PanZk.Zkvm.TransparentReplay.getD_map_range _ _ _ _ hit]
+    exact extN_of _ _ _ _ fun m hm => by
+      rw [← (coinPos_fold r _ i m hit hm).2]
+      congr 1
+      omega
+  · rw [hsum, getD_map_lt _ _ _ 0 _ (by rw [hsc]; exact hwv ▸ htf ▸ hi)]
+    rfl
+  · rw [hfd] at hit
+    rw [hterm, getD_map_lt _ _ _ 0 _ (by rw [hte, ← htf]; exact hit)]
+    rfl
+
+
+open Dsig.Spine.BinPcsVerify (sumcheckOk sigmaOf finalEvalOf wEvalOf totalFolds wordVars)
+
+/-- **The sum-check's end, from the derivation**: when the advice values the field half checks are
+`sigma`, the final evaluation and `W` of the model (`hsig`, `hfe`, `hw`), the sum-check ends where
+`sumcheckOk` says. The sum-check end region's record on the header's codeword cell derives with
+status `0` (`opening_fin`); its run replays the rounds on the arena's messages and coins
+(`roundsAt_coins`) from the advice `sigma` and checks the claim against the advice product
+(`tri_finProg`). -/
+theorem obligations_sumcheck (steps : List Step) (calls : List (Nat × Bool)) (op : Opening) (r : Row)
+    (desc : List Nat) (rootPos claimOff : Nat)
+    (hop : op = ⟨bindProg (bindPairs (TransparentEmit.drawnWords calls) rootPos claimOff r.bitVars
+      (stateWord r) (rootWord r) (claimWord r)), openingBook r desc (4 + nRegions steps), openingPlan r, r⟩)
+    (hchk : bookChecked steps calls op = true)
+    (heap : BitVec 64 → BitVec 64 × BitVec 64) (r0 : SRec)
+    (hder : BookSem (book steps calls op) heap (realSponge 12 0x1F) r0)
+    (hreg : r0.region = 0#64) (hsel : r0.arg1 = 0#64) (hstatus : r0.status = 0#64)
+    (hsig : advVal heap (TransparentOpeningSound.pfcOf r heap + BitVec.ofNat 64 (TransparentOpeningSound.advLay r).sig) =
+      sigmaOf (arenaProof r heap) 1 (coinsAt r (heapStream heap 0#64)).eta (coinsAt r (heapStream heap 0#64)).alpha)
+    (hfe : advVal heap (TransparentOpeningSound.pfcOf r heap + BitVec.ofNat 64 (TransparentOpeningSound.advLay r).fe) =
+      finalEvalOf r.finalVars (arenaProof r heap).final
+        (((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst).drop (totalFolds r)))
+    (hw : advVal heap (TransparentOpeningSound.pfcOf r heap + BitVec.ofNat 64 (TransparentOpeningSound.advLay r).w) =
+      wEvalOf [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (coinsAt r (heapStream heap 0#64)).eta
+        (coinsAt r (heapStream heap 0#64)).alpha ((coinsAt r (heapStream heap 0#64)).rs.map Prod.fst)) :
+    sumcheckOk r [claimAt (heapStream heap 0#64) (claimWord r) 5 r.bitVars] (arenaProof r heap)
+      (coinsAt r (heapStream heap 0#64)) = true := by
+  obtain ⟨-, -, -, -, -, -, -, -, hoc, -, -⟩ := TransparentDuplex.bookChecked_facts steps calls op hchk
+  rw [hop] at hoc
+  obtain ⟨-, hwv, htf, hK, hsc, hte⟩ := openingChecked_field _ _ _ _ hoc
+  obtain ⟨hsrc, f, ret, fuel, hrec⟩ := opening_fin steps calls op r desc rootPos claimOff hop hchk heap r0 hder hreg
+    hsel hstatus
+  obtain ⟨-, E, hE, -, -, -, htri⟩ := region_tri _ heap _ _ "binpcs_sumcheck_end" 1 0 _
+    (fun src hs hid => (hsrc src hs hid).trans (finSrc_eq _ _ _ _)) _ hrec rfl rfl
+  obtain ⟨_, _, _, hend, -⟩ := htri _ _ (tri_finProg E _ _ (arenaProof r E.heap) _ _ (by exact hK)
+    (roundsAt_coins r E.heap htf hwv hsc hte)) fun hin => ⟨hin 0 (by omega), Nat.le_refl _⟩
+  rw [hE] at hend
+  unfold sumcheckOk
+  rw [decide_eq_true_eq, List.length_singleton, ← hsig, ← hfe, ← hw]
+  exact hend
+
+#assert_std_axioms obligations_sumcheck roundsAt_coins opening_fin opening_fieldP qpEntryMerged_fieldP coinPos_fold
+  coinPos_tail tri_readVal tri_streamExt tri_streamExt1 tri_readVal1 linVal_add3 linVal_one affNext_fold affNext_tail
+  tri_advReads finSrc_eq claimGo_drop tri_finProg openingBook_fin getD_flatMap_range length_flatMap_range extN_of
 
 end PanZk.Zkvm.TransparentOpeningField
