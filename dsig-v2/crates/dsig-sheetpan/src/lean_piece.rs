@@ -1200,9 +1200,9 @@ pub fn deg3m_chain(reg: &mut RowBinExtRegion, start: usize, count: usize) -> R<(
 /// of `reg`, a multiple of 32 (`Dsig.Sheetpan.HighDeg`): block 0 holds each
 /// round's claim, `r` and `p0, p2, …, p6`, block 1 the rest of the message,
 /// blocks 2.. the products ([`crate::gadgets::SumcheckHighDegLayout`]
-/// places the cells). `HighDegSound.deg8_chain` states that at degree 8
-/// `dsig_field::sumcheck`'s rounds accept the lanes' messages and reduce the
-/// first claim to the last.
+/// places the cells). `HighDegSound.deg8_chain`, `deg9_chain` and
+/// `deg10_chain` state that `dsig_field::sumcheck`'s rounds accept the lanes'
+/// messages and reduce the first claim to the last.
 pub fn high_deg_chain(reg: &mut RowBinExtRegion, deg: usize, base: usize, count: usize) -> R<()> {
     static T8: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();
     static T9: std::sync::OnceLock<R<Template>> = std::sync::OnceLock::new();

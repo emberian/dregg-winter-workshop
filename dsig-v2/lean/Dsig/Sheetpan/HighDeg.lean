@@ -32,8 +32,8 @@ term for term (canonical forms).
 
 Parameter words: `0` the region's lane variables, `1` base, `2` count.
 
-`Dsig.Sheetpan.HighDegSound.deg8_chain` states what a satisfying table
-holds at degree 8.
+`Dsig.Sheetpan.HighDegSound.deg8_chain`, `deg9_chain` and `deg10_chain`
+state what a satisfying table holds.
 -/
 
 namespace Dsig.Sheetpan.HighDeg
