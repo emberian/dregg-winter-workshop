@@ -353,6 +353,61 @@ theorem relayout_complete (ρ ρ' : Nat → Nat) (n : Nat) (c c' : Circuit) (h :
     exact rename_complete ρ n c hok.1 pubIo w _ (fun i hi => congrArg w (hok.2 i hi)) hs
   · simp [hok] at h
 
+/-! ## Circuits of AND rows and blocks
+
+A cycle program is read from such a circuit (`Program::from_lean_slbc`). The passes above keep
+the form, and for such a circuit `Sat` is its rows and its public words. -/
+
+/-- No multiply rows, lookups or calls. -/
+def Circuit.AndOnly (c : Circuit) : Prop :=
+  c.base.mulRows = [] ∧ c.base.shoutReads = [] ∧ c.calls = [] ∧ ∀ b ∈ c.base.blocks, b.templateShoutReads = []
+
+theorem Circuit.AndOnly.sat {c : Circuit} (hc : c.AndOnly) (w : Nat → BitVec 64)
+    (h : ∀ r ∈ c.base.allAndRows, r.Sat w) : c.Sat (c.base.pubIoWords.map w) w := by
+  obtain ⟨hmul, hrd, hcalls, hblk⟩ := hc
+  refine ⟨⟨by simp, fun k hk hkw => by simp, h, by simp [hmul], fun rd hrd' => ?_⟩, by simp [hcalls]⟩
+  simp only [SlabCircuit.allShoutReads, List.mem_append, List.mem_flatMap, hrd] at hrd'
+  rcases hrd' with ⟨b, hb, hr⟩ | hr
+  · rw [unrollReads_nil b (hblk b hb)] at hr; cases hr
+  · cases hr
+
+theorem formBlock_andOnly {b : UniformRowBlock} {c c' : Circuit} (h : formBlock b c = some c')
+    (hc : c.AndOnly) : c'.AndOnly ∧ c'.base.pubIoWords = c.base.pubIoWords := by
+  unfold formBlock at h
+  split at h
+  · rename_i hok
+    cases h
+    unfold formOk at hok
+    simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+    obtain ⟨hmul, hrd, hcalls, hblk⟩ := hc
+    refine ⟨⟨hmul, hrd, hcalls, fun b' hb' => ?_⟩, rfl⟩
+    rcases List.mem_cons.1 hb' with rfl | hb'
+    · exact hok.1
+    · exact hblk b' hb'
+  · cases h
+
+theorem rewire_andOnly {subs : List (List SlabAndRow × List SlabAndRow)} {pairs : List (Nat × Nat)}
+    {n : Nat} {c c' : Circuit} (h : rewire subs pairs n c = some c') (hc : c.AndOnly) :
+    c'.AndOnly ∧ c'.base.pubIoWords = c.base.pubIoWords := by
+  unfold rewire at h
+  split at h
+  · cases h
+    exact ⟨hc, rfl⟩
+  · cases h
+
+theorem relayout_andOnly {ρ ρ' : Nat → Nat} {n : Nat} {c c' : Circuit} (h : relayout ρ ρ' n c = some c')
+    (hc : c.AndOnly) : c'.AndOnly ∧ c'.base.pubIoWords = c.base.pubIoWords.map ρ := by
+  unfold relayout at h
+  split at h
+  · rename_i hok
+    cases h
+    unfold relayoutOk renameOk at hok
+    simp only [Bool.and_eq_true, List.isEmpty_iff] at hok
+    obtain ⟨hmul, hrd, hcalls, hblk⟩ := hc
+    refine ⟨⟨by simp [Circuit.rename, hmul], rfl, by simp [Circuit.rename, hcalls], fun b hb => ?_⟩, rfl⟩
+    simp [Circuit.rename] at hb
+  · cases h
+
 /-- The block whose instance 0 is `rows`: slot words `lo ≤ i < lo + size` move by `stride` per
 instance and are word codes `i - lo`; every other word the rows read is shared, with a code
 from `size` on. A proposal: `formBlock` checks it against the circuit. -/
@@ -364,6 +419,104 @@ def templateOf (rows : List SlabAndRow) (lo size stride count : Nat) : UniformRo
     refs := ((List.range size).map fun j => BlockRef.affine (lo + j) stride) ++
       shared.map fun i => BlockRef.affine i 0
     templateAndRows := rows.map (renRow code) }
+
+/-! ## Gathering the copies of a gadget into one block
+
+`gather L subs pairs c`: the copies' rows `old` are rewired to rows `new` reading their own port
+words (`rewire`), each copy's region and ports are moved to slot `q` of `2 ^ L.k` words from word
+`0` and every other word is packed after the slots in order (`relayout` by `L.place`, undone by
+`L.unplace`), and the copies become one block whose template is the first copy's `new` rows
+(`formBlock`). Every step is checked, so the layout and the rows may come from any search.
+`gather_sound` and `gather_complete` compose the steps' theorems. -/
+
+/-- Copy `q` writes the `size` words from `bases[q]` (ascending, disjoint) and reads its inputs
+at the `ports` words from `portBase + ports * q`; slots are `2 ^ k` words. -/
+structure SlotLayout where
+  bases : Array Nat
+  size : Nat
+  ports : Nat
+  portBase : Nat
+  k : Nat
+
+def SlotLayout.slot (L : SlotLayout) : Nat := 2 ^ L.k
+
+def SlotLayout.slots (L : SlotLayout) : Nat := L.bases.size * L.slot
+
+/-- Region words below word `i`. -/
+def SlotLayout.below (L : SlotLayout) (i : Nat) : Nat :=
+  L.bases.foldl (fun acc b => acc + min (i - b) L.size) 0
+
+/-- Where word `i` goes: a region word or a port word to its copy's slot, any other word after
+the slots, in order. -/
+def SlotLayout.place (L : SlotLayout) (i : Nat) : Nat :=
+  match L.bases.findIdx? fun b => decide (b ≤ i ∧ i < b + L.size) with
+  | some q => q * L.slot + (i - L.bases.getD q 0)
+  | none =>
+    if L.portBase ≤ i ∧ i < L.portBase + L.ports * L.bases.size then
+      (i - L.portBase) / L.ports * L.slot + L.size + (i - L.portBase) % L.ports
+    else L.slots + i - L.below i
+
+/-- Where word `k` came from. -/
+def SlotLayout.unplace (L : SlotLayout) (k : Nat) : Nat :=
+  if k < L.slots then
+    let q := k / L.slot
+    let o := k % L.slot
+    if o < L.size then L.bases.getD q 0 + o else L.portBase + L.ports * q + (o - L.size)
+  else L.bases.foldl (fun i b => if b ≤ i then i + L.size else i) (k - L.slots)
+
+/-- The circuit `rewire` then `relayout` give, before the block is formed. -/
+def gatherLaid (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow))
+    (pairs : List (Nat × Nat)) (c : Circuit) : Option Circuit :=
+  (rewire subs pairs (L.portBase + L.ports * L.bases.size) c).bind fun c1 =>
+    relayout L.place L.unplace (L.slots + (c.base.numWords - L.size * L.bases.size)) c1
+
+/-- The block: the first copy's `new` rows at slot 0, one instance per copy. -/
+def gatherBlock (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow)) : UniformRowBlock :=
+  templateOf ((subs.headD ([], [])).2.map (renRow L.place)) 0 (L.size + L.ports) L.slot L.bases.size
+
+def gather (L : SlotLayout) (subs : List (List SlabAndRow × List SlabAndRow)) (pairs : List (Nat × Nat))
+    (c : Circuit) : Option Circuit :=
+  (gatherLaid L subs pairs c).bind (formBlock (gatherBlock L subs))
+
+theorem gather_steps {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
+    {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c') :
+    ∃ c1 c2, rewire subs pairs (L.portBase + L.ports * L.bases.size) c = some c1 ∧
+      relayout L.place L.unplace (L.slots + (c.base.numWords - L.size * L.bases.size)) c1 = some c2 ∧
+      formBlock (gatherBlock L subs) c2 = some c' := by
+  unfold gather gatherLaid at h
+  obtain ⟨c2, h2, h3⟩ := Option.bind_eq_some_iff.1 h
+  obtain ⟨c1, h1, h2⟩ := Option.bind_eq_some_iff.1 h2
+  exact ⟨c1, c2, h1, h2, h3⟩
+
+/-- **Gathering is a backward simulation**: a satisfying witness of the gathered circuit, read
+through `L.place`, satisfies the circuit. Who discharges `h`: the emitter. -/
+theorem gather_sound {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
+    {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c'.Sat pubIo w) :
+    c.Sat pubIo fun i => w (L.place i) := by
+  obtain ⟨c1, c2, h1, h2, h3⟩ := gather_steps h
+  exact rewire_sound subs pairs _ c c1 h1 pubIo _
+    (relayout_sound _ _ _ c1 c2 h2 pubIo w ((formBlock_sat _ c2 c' h3 pubIo w).1 hs))
+
+/-- **Gathering is complete**: a satisfying witness of the circuit, each port given its source's
+value and read through `L.unplace`, satisfies the gathered circuit. Who discharges `h`: the
+emitter. -/
+theorem gather_complete {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
+    {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c')
+    (pubIo : List (BitVec 64)) (w : Nat → BitVec 64) (hs : c.Sat pubIo w) :
+    c'.Sat pubIo fun k => w (portSrc pairs (L.unplace k)) := by
+  obtain ⟨c1, c2, h1, h2, h3⟩ := gather_steps h
+  exact (formBlock_sat _ c2 c' h3 pubIo _).2
+    (relayout_complete _ _ _ c1 c2 h2 pubIo _ (rewire_complete subs pairs _ c c1 h1 pubIo w hs))
+
+theorem gather_andOnly {L : SlotLayout} {subs : List (List SlabAndRow × List SlabAndRow)}
+    {pairs : List (Nat × Nat)} {c c' : Circuit} (h : gather L subs pairs c = some c') (hc : c.AndOnly) :
+    c'.AndOnly ∧ c'.base.pubIoWords = c.base.pubIoWords.map L.place := by
+  obtain ⟨c1, c2, h1, h2, h3⟩ := gather_steps h
+  obtain ⟨a1, p1⟩ := rewire_andOnly h1 hc
+  obtain ⟨a2, p2⟩ := relayout_andOnly h2 a1
+  obtain ⟨a3, p3⟩ := formBlock_andOnly h3 a2
+  exact ⟨a3, by rw [p3, p2, p1]⟩
 
 /-- Three copies of a two-row gadget at stride 4, reading one shared word, become one block,
 and the row outside the gadget stays. -/
@@ -393,8 +546,16 @@ private def demoSubs : List (List SlabAndRow × List SlabAndRow) :=
 #guard (rewire demoSubs demoPorts 19 demo).isSome
 #guard (rewire demoSubs [(3, 0), (17, 0), (18, 0)] 19 demo).isNone
 
+-- The three copies gathered into slots of 8 words: one block of three instances of two rows,
+-- the row outside the gadget and the three port rows stay, and the circuit has 24 slot words
+-- and the 4 words outside the copies.
+#guard ((gather ⟨#[4, 8, 12], 4, 1, 16, 3⟩ demoSubs demoPorts demo).map fun c =>
+  (c.base.numWords, c.base.andRows.length, c.base.blocks.map fun b => (b.count, b.templateAndRows.length))) ==
+    some (28, 4, [(3, 2)])
+
 end Dsig.Compiler.SlabCall
 
 #assert_std_axioms Dsig.Compiler.SlabCall.formBlock_sat Dsig.Compiler.SlabCall.rewire_sound
   Dsig.Compiler.SlabCall.rewire_complete Dsig.Compiler.SlabCall.relayout_sound
-  Dsig.Compiler.SlabCall.relayout_complete
+  Dsig.Compiler.SlabCall.relayout_complete Dsig.Compiler.SlabCall.gather_sound
+  Dsig.Compiler.SlabCall.gather_complete
