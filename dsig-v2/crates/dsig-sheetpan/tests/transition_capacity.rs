@@ -47,13 +47,15 @@ fn registered_width_trades_lanes_for_rows() {
     assert!(register(17, 1).is_err());
 }
 
+/// Two recursive blocks of one 4,096-word lane holding 16 chained permutations.
+/// `cargo test --locked -j4 -p dsig-sheetpan --test transition_capacity -- maximum_width_recurses --nocapture`
+/// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: 14 to 20 s wall, 1.72 GiB peak RSS
+/// (this Mac, 2026-12-17; a block proves in 7 to 12 s, verifies in 20 to 31 ms, 526 KB).
 #[test]
-#[ignore = "two recursive 2,048-row blocks or set DWW_CAPACITY_DIR to use saved max-{0,1}.ssp"]
 fn maximum_width_recurses() {
-    use std::{env, fs, path::PathBuf, time::Instant};
+    use std::time::Instant;
     let app = register(16, 1).unwrap();
     let small = register(1, 16).unwrap();
-    let dir = env::var_os("DWW_CAPACITY_DIR").map(PathBuf::from);
     let mut state = INITIAL;
     let mut prior = None;
     for block in 0..2 {
@@ -63,16 +65,11 @@ fn maximum_width_recurses() {
             words[128 * i..128 * i + 132].copy_from_slice(&trace[..132]);
             state = trace[128..132].try_into().unwrap();
         }
-        let receipt = if let Some(dir) = &dir {
-            fs::read(dir.join(format!("max-{block}.ssp"))).unwrap()
-        } else {
-            let start = Instant::now();
-            let bytes = app
-                .append_wide(INITIAL, prior.as_ref(), &[words], [42 + block as u8; 32])
-                .unwrap();
-            eprintln!("block {block} prove {:?}", start.elapsed());
-            bytes
-        };
+        let start = Instant::now();
+        let receipt = app
+            .append_wide(INITIAL, prior.as_ref(), &[words], [42 + block as u8; 32])
+            .unwrap();
+        eprintln!("block {block} prove {:?}", start.elapsed());
         let start = Instant::now();
         let checked = app.verify(&receipt, INITIAL, block + 1, state).unwrap();
         eprintln!(

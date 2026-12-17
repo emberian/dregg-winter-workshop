@@ -50,9 +50,9 @@ bound into a whole-history 128-bit guarantee.
 The implementation uses the Rust-built Sheetpan parent verifier and
 Lean-emitted receipt slot circuit. CounterContinuity.lean proves
 saturation, the exact guarded increment relation and all projected block
-boundaries. CounterSheetpan.lean connects this to the existing
-receipt_ivc_knowledge_sound theorem, preserving its collision and
-bad-event branches. Its step-system hypotheses include compiler and
+boundaries. CounterSheetpan.lean connects this to the fixed-log
+ScopedSheetpan.knowledge_sound theorem, preserving its collision and
+bad-event branches. Its ReceiptLowering hypotheses include compiler and
 parent-verifier linkage. The native unframed word transcript also needs
 a correspondence argument to the framed-XOF model in the security proof.
 These are formal refinement assumptions.
@@ -65,32 +65,22 @@ need their own complete relation.
 
 ## Reproduction
 
-Use the workspace resource lock and DSIG_THREADS=2 for proving. The
-commands below create a new directory and never overwrite receipts.
-
 ```sh
-export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
-cargo build --offline --locked -j2 -p dsig-sheetpan --example recursive_counter
-counter="$PWD/target/debug/examples/recursive_counter"
-run_dir=$(mktemp -d /tmp/recursive-counter.XXXXXX)
-"$counter" start 0,17,23,41 "$run_dir/1.bin"
-for previous in 1 2 3 4; do
-  next=$((previous + 1))
-  "$counter" append 0,17,23,41 "$previous" "$run_dir/$previous.bin" "$run_dir/$next.bin"
-done
-"$counter" verify 0,17,23,41 5 5,17,23,41 "$run_dir/5.bin"
-DWW_COUNTER_RECEIPT="$run_dir/5.bin" cargo test --offline --locked -j2 -p dsig-sheetpan --test counter_receipt -- --ignored --nocapture
-DWW_COUNTER_PARENT="$run_dir/1.bin" cargo test --offline --locked -j2 -p dsig-sheetpan --test counter_parent -- --ignored --nocapture
-cargo test --offline --locked -j2 -p dsig-sheetpan --lib counter::tests
+DSIG_THREADS=4 RAYON_NUM_THREADS=4 cargo test --locked -j4 -p dsig-sheetpan --test counter_receipt -- --nocapture
+cargo test --locked -j4 -p dsig-sheetpan --lib counter::tests
 ```
 
-The interface tests verify the public scope, four-word boundary, step
-count, encoded tip, canonical proof and key. The parent-control regression
-checks the existing recursive branch equation through a proof generated
-from a changed witness. The lightweight adapter tests exercise a valid
-64-slot chain with a skipped ordinal, authenticated nonzero balance
-continuation, and arithmetic bounds.
+The first command proves a two-step history from `0,17,23,41`, the
+second step extending a predecessor that a separately constructed key
+accepted. `receiver_accepts_counter_receipt_only_at_its_statement`
+checks the public scope, four-word boundary, step count, encoded tip,
+canonical proof and key. `receiver_rejects_step_with_cleared_parent_control`
+proves a height-1 step from a witness with the parent's nonzero-height
+control bit cleared, and the verifier refuses it. The lightweight adapter
+tests exercise a valid 64-slot chain with a skipped ordinal,
+authenticated nonzero balance continuation, and arithmetic bounds.
 
-The measured executable was linked from the current Sheetpan sources
-against warm workspace dependencies using rustc opt-level 3 and two
-codegen units. The commands above are the ordinary Cargo entry points.
+The five-process table was measured with a separate producer binary,
+since removed, linked against warm workspace dependencies using rustc
+opt-level 3 and two codegen units. The cargo test above is the current
+entry point; its doc comment records its own wall time and peak memory.

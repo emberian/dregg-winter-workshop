@@ -46,25 +46,14 @@ fn permutation_trace_and_endpoints() {
     }
 }
 
-/// Verify saved SSP1 receipts in regular runs whenever supplied.
+/// Two recursive blocks of 16 permutation lanes, 256 words per lane.
+/// `cargo test --locked -j4 -p dsig-sheetpan --test permutation -- wide_permutation_ivc --nocapture`
+/// with `DSIG_THREADS=4 RAYON_NUM_THREADS=4`: 11 to 15 s wall, 1.71 GiB peak RSS
+/// (this Mac, 2026-12-17; each block proves in 5 to 6 s, verifies in 18 ms, 527 KB).
 #[test]
-fn verify_saved_wide_permutation() {
-    let Some(dir) = std::env::var_os("DWW_PERMUTATION_DIR") else {
-        eprintln!("No saved permutation receipts supplied");
-        return;
-    };
-    run_wide_permutation(Some(dir.into()));
-}
-
-#[test]
-#[ignore = "proves two complete 16-lane recursive blocks"]
 fn wide_permutation_ivc() {
-    run_wide_permutation(std::env::var_os("DWW_PERMUTATION_DIR").map(Into::into));
-}
-
-fn run_wide_permutation(dir: Option<std::path::PathBuf>) {
     use dsig_sheetpan::transition::Transition;
-    use std::{fs, time::Instant};
+    use std::time::Instant;
 
     const LANES: usize = 16;
     let initial = [1, 17, 23, 41];
@@ -82,16 +71,11 @@ fn run_wide_permutation(dir: Option<std::path::PathBuf>) {
             traces.push(trace);
             state = next;
         }
-        let bytes = if let Some(dir) = &dir {
-            fs::read(dir.join(format!("wide-{block}.ssp"))).unwrap()
-        } else {
-            let start = Instant::now();
-            let bytes = app
-                .append_wide(initial, prior.as_ref(), &traces, [42 + block as u8; 32])
-                .unwrap();
-            eprintln!("block {block} proving took {:?}", start.elapsed());
-            bytes
-        };
+        let start = Instant::now();
+        let bytes = app
+            .append_wide(initial, prior.as_ref(), &traces, [42 + block as u8; 32])
+            .unwrap();
+        eprintln!("block {block} proving took {:?}", start.elapsed());
         let count = ((block + 1) * LANES) as u64;
         let start = Instant::now();
         let tip = app.verify(&bytes, initial, count, state).unwrap();
