@@ -1,0 +1,92 @@
+#version 460
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+// The claim batch's word weights K'(y) = sum over streams t covering y of
+//   s_t[(y - base_t) >> step_log_t] * lo_t[(y - base_t) & (2^step_log_t - 1)]
+// (dsig_slab::claim_batch: each stream is a term's support [base, base + count) with its
+// StreamingEq low table lo and block scales s = coef * block_scale), bit-identical to the CPU's
+// mul_add_slice per block. Entries are gathered, never scattered: entry y reads the streams routed
+// to its block of 2^block_log entries.
+//
+// Bindings: 0 desc (6 uint a stream: base, count, step_log, lo_at, s_at, 0),
+//           1 routes (n_blocks + 1 offsets, then the stream ids of each block),
+//           2 tables (BinExt: every stream's lo table and block scales),
+//           3 w (BinExt, n entries; written whole).
+// Push: n, block_log, n_blocks.
+
+#include "include/binext_bitsliced.glsl"
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufDesc { uint desc[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BufRoutes { uint routes[]; };
+layout(std430, set = 0, binding = 2) readonly buffer BufTables { uint tables[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer BufW { uint w_out[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint block_log;
+    uint n_blocks;
+    uint unused;
+} pc;
+
+void load_table(uint idx, bool live, out uint lo[5], out uint hi[5]) {
+    uint at = idx * 10u;
+    [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+        lo[c] = live ? tables[at + 2u * c] : 0u;
+        hi[c] = live ? tables[at + 2u * c + 1u] : 0u;
+    }
+}
+
+void main() {
+    uint lid = gl_SubgroupInvocationID;
+    uint sg_global = gl_WorkGroupID.x * 4u + (gl_LocalInvocationID.x >> 5u);
+    uint sg_stride = gl_NumWorkGroups.x * 4u;
+    uint total_sg = (pc.n + 31u) >> 5u;
+    for (uint g = sg_global; g < total_sg; g += sg_stride) {
+        uint y = (g << 5u) + lid;
+        // 32 consecutive entries share one block (blocks hold at least 32 entries).
+        uint blk = (g << 5u) >> pc.block_log;
+        uint q0 = routes[blk];
+        uint q1 = routes[blk + 1u];
+        uint a0[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a1[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a2[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        uint a3[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+        bool any = false;
+        for (uint q = q0; q < q1; ++q) {
+            uint t = routes[pc.n_blocks + 1u + q] * 6u;
+            uint rel = y - desc[t];
+            bool covered = y < pc.n && rel < desc[t + 1u];
+            if (subgroupAll(!covered)) continue;
+            uint step_log = desc[t + 2u];
+            uint ll[5], lh[5], sl[5], sh[5];
+            load_table(desc[t + 3u] + (rel & ((1u << step_log) - 1u)), covered, ll, lh);
+            load_table(desc[t + 4u] + (rel >> step_log), covered, sl, sh);
+            bs_transpose_binext(ll, lh);
+            bs_transpose_binext(sl, sh);
+            bs_binext_mul_accum(sl, sh, ll, lh, a0, a1, a2, a3);
+            any = true;
+        }
+        uint ol[5], oh[5];
+        if (any) {
+            bs_binext_reduce(a0, a1, a2, a3, ol, oh);
+            bs_transpose_binext(ol, oh);
+        } else {
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) { ol[c] = 0u; oh[c] = 0u; }
+        }
+        if (y < pc.n) {
+            uint at = y * 10u;
+            [[unroll]] for (uint c = 0u; c < 5u; ++c) {
+                w_out[at + 2u * c] = ol[c];
+                w_out[at + 2u * c + 1u] = oh[c];
+            }
+        }
+    }
+}

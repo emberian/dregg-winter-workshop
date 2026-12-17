@@ -310,6 +310,39 @@ struct QueryBlocks {
     weights: Vec<BinExt>,
 }
 
+/// The streams of `K'` for the GPU (`dsig_vulkan::sumcheck::WeightStreams`): each term's low
+/// table and its block scales `c_k lane_k(rho) block_scale(j)`, routed to blocks of
+/// `ROUND_JOB` entries.
+#[cfg(feature = "vulkan")]
+fn weight_streams(streams: &[Option<(usize, usize, StreamingEq, BinExt)>], n: usize) -> dsig_vulkan::sumcheck::WeightStreams {
+    let block = ROUND_JOB.min(n);
+    let blocks = n / block;
+    let mut desc = Vec::new();
+    let mut tables = Vec::new();
+    let mut per_block: Vec<Vec<u32>> = vec![Vec::new(); blocks];
+    for (base, count, eq, scale) in streams.iter().flatten() {
+        let (base, count, step) = (*base, *count, eq.lo_len());
+        let id = (desc.len() / 6) as u32;
+        let lo_at = tables.len();
+        tables.extend_from_slice(eq.lo_table());
+        let s_at = tables.len();
+        tables.extend((0..count / step).map(|j| *scale * eq.block_scale(j)));
+        desc.extend([base, count, step.trailing_zeros() as usize, lo_at, s_at, 0].map(|x| x as u32));
+        for ids in &mut per_block[base / block..(base + count).div_ceil(block)] {
+            ids.push(id);
+        }
+    }
+    let mut routes = Vec::with_capacity(blocks + 1);
+    let mut at = 0u32;
+    for ids in &per_block {
+        routes.push(at);
+        at += ids.len() as u32;
+    }
+    routes.push(at);
+    routes.extend(per_block.into_iter().flatten());
+    dsig_vulkan::sumcheck::WeightStreams { desc, routes, tables, block_log: block.trailing_zeros(), blocks: blocks as u32 }
+}
+
 fn first_word_round(words: &[u64], lut: &ByteLut, streams: &[Option<(usize, usize, StreamingEq, BinExt)>]) -> (QueryBlocks, [BinExt; 2]) {
     // Dyadic supports and blocks are nested or disjoint. ROUND_JOB is
     // divisible by the largest StreamingEq low table (1024).
@@ -733,6 +766,19 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     });
     let n = words.len();
     let words_vars = nc - LANE_VARS;
+    // On the GPU the device builds `K'` from the streams and `M` from the words, and runs every
+    // word round.
+    #[cfg(feature = "vulkan")]
+    if words_vars >= 2
+        && let Some((weight, value)) = crate::quad::gpu_rounds_on_streams(|| weight_streams(&streams, n), words, &eq6, |msg| {
+            let (sent, r) = step_round(msg);
+            rounds.push(sent);
+            point.push(r);
+            r
+        })
+    {
+        return Ok((rounds, point, value, weight));
+    }
     let (w, mut msg) = first_word_round(words, &lut, &streams);
     drop(streams);
     let (sent, mut r) = step_round(msg);
@@ -740,61 +786,6 @@ fn prove_claim_batch_core<'a, V: ClaimView + ?Sized>(
     point.push(r);
     let (mut w2, mut m2) = (par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}), par::fill_vec(n / 2, BinExt::ZERO, ROUND_JOB, |_, _| {}));
     msg = fold_word_round(&w, words, &eq6, r, &mut w2, &mut m2);
-    #[cfg(feature = "vulkan")]
-    if words_vars >= 2
-        && let Some((mut session, auto)) = crate::gpu::maybe_start_dense_gpu(&w2, &m2)
-    {
-        drop(w);
-        let mut bound = Vec::with_capacity(words_vars - 1);
-        let mut fallback_from: Option<usize> = None;
-        for i in 1..words_vars {
-            let round_msg = if i == 1 {
-                msg
-            } else {
-                match session.round_pair_products() {
-                    Ok([c0, _, c2]) => [c0, c2],
-                    Err(_) if auto => {
-                        crate::gpu::record_cpu_fallback();
-                        fallback_from = Some(i);
-                        break;
-                    }
-                    Err(e) => panic!("Vulkan dense sumcheck round failed inside try_with_gpu scope: {e}"),
-                }
-            };
-            let (sent, next_r) = step_round(round_msg);
-            rounds.push(sent);
-            point.push(next_r);
-            bound.push(next_r);
-            if let Err(e) = session.bind_checked(next_r) {
-                if auto {
-                    crate::gpu::record_cpu_fallback();
-                    fallback_from = Some(i + 1);
-                    break;
-                }
-                panic!("Vulkan dense sumcheck bind failed inside try_with_gpu scope: {e}");
-            }
-        }
-        crate::gpu::record_dense_session_stats(session.stats());
-        let (weight, value) = match fallback_from {
-            None => session.final_wm().expect("all dense word variables bound"),
-            Some(start_i) => {
-                for b in bound {
-                    w2 = dsig_binfield::poly::fold(&w2, b);
-                    m2 = dsig_binfield::poly::fold(&m2, b);
-                }
-                for _ in start_i..words_vars {
-                    let round_msg = pair_products_c02(&w2, &m2);
-                    let (sent, next_r) = step_round(round_msg);
-                    rounds.push(sent);
-                    point.push(next_r);
-                    w2 = dsig_binfield::poly::fold(&w2, next_r);
-                    m2 = dsig_binfield::poly::fold(&m2, next_r);
-                }
-                (w2[0], m2[0])
-            }
-        };
-        return Ok((rounds, point, value, weight));
-    }
     // Recycle the compact allocation for both quarter tables.
     let mut scratch = w.weights;
     scratch.resize(n / 2, BinExt::ZERO);
