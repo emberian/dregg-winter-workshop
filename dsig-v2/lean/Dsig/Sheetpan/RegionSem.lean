@@ -1,0 +1,116 @@
+import Dsig.Sheetpan.Regions
+
+/-!
+# `Dsig.Sheetpan.RegionSem`: what a `Piece` says about a table
+
+The equations a registered piece imposes on the words of its segments, over
+any commutative ring `F` with a reading of words as elements of `F`. For a
+`dsig-sheetpan` key `F` is `BinExt320`, a slot's five low words are its
+limbs, a single word is a `GF(2^64)` element, and `frob k` is `k`
+squarings. `RowBinExtRegion::check_witness` and `StructuredLinkCo::holds`
+in `dsig-sheetpan/src/structured.rs` decide the same equations on a
+concrete table.
+-/
+
+namespace Dsig.Sheetpan
+
+open Lean.Grind
+
+set_option autoImplicit false
+
+/-- How 64-bit words denote elements of `F`. -/
+structure Decode (F : Type) where
+  /-- An element from its five limbs. -/
+  ext : UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → F
+  /-- A base-field word. -/
+  gf : UInt64 → F
+  /-- `k` squarings. -/
+  frob : Nat → F → F
+
+/-- The words of one segment. -/
+abbrev Seg := Nat → UInt64
+
+variable {F : Type} [CommRing F]
+
+/-- The element in slot `slot` of lane `lane`, with `2 ^ slotVars` slots to a lane. -/
+def cell (d : Decode F) (slotVars : Nat) (w : Seg) (lane slot : Nat) : F :=
+  let base := (lane * 2 ^ slotVars + slot) * 8
+  d.ext (w base) (w (base + 1)) (w (base + 2)) (w (base + 3)) (w (base + 4))
+
+def Term.eval (d : Decode F) (slotVars : Nat) (w : Seg) (lane : Nat) (t : Term) : F :=
+  d.frob t.frob (match t.gf with
+    | none => cell d slotVars w (t.lane.resolve lane) t.slot
+    | some k => d.gf (w (((t.lane.resolve lane) * 2 ^ slotVars + t.slot) * 8 + k)))
+
+def Limbs.eval (d : Decode F) (c : Limbs) : F := d.ext c.c0 c.c1 c.c2 c.c3 c.c4
+
+def Lin.eval (d : Decode F) (slotVars : Nat) (w : Seg) (lane : Nat) (l : Lin) : F :=
+  l.terms.foldr (fun t acc => t.eval d slotVars w lane + acc) (l.const.eval d)
+
+/-- `a * b + c = 0` on every active lane. -/
+def Row.Holds (d : Decode F) (slotVars : Nat) (w : Seg) (r : Row) : Prop :=
+  ∀ l, r.start ≤ l → l < r.start + r.count →
+    r.a.eval d slotVars w l * r.b.eval d slotVars w l + r.c.eval d slotVars w l = 0
+
+def Region.tailEndLane (r : Region) : Nat :=
+  match r.tailEnd with
+  | none => 2 ^ r.laneVars
+  | some e => min e (2 ^ r.laneVars)
+
+/-- Every row, and zero high words in the unpacked slots of the tail lanes. -/
+def Region.Holds (d : Decode F) (w : Seg) (r : Region) : Prop :=
+  (∀ row ∈ r.rows, row.Holds d r.slotVars w) ∧
+  ∀ l s, r.tailStart ≤ l → l < r.tailEndLane → s < 2 ^ r.slotVars →
+    ¬ (s < 64 ∧ r.packed.toNat.testBit s) →
+    ∀ k, 5 ≤ k → k < 8 → w ((l * 2 ^ r.slotVars + s) * 8 + k) = 0
+
+def Link.Holds (seg : Nat → Seg) (l : Link) : Prop :=
+  ∀ i, i < l.count → ∀ p ∈ l.pairs,
+    seg l.srcSeg (l.srcBase + i * 2 ^ l.srcStride + p.1) =
+      seg l.dstSeg (l.dstBase + i * 2 ^ l.dstStride + p.2)
+
+/-- All regions and links of a piece, with piece-local segment `i` read as `seg i`. -/
+def Piece.Holds (d : Decode F) (seg : Nat → Seg) (p : Piece) : Prop :=
+  (∀ r ∈ p.regions, r.Holds d (seg r.seg)) ∧ ∀ l ∈ p.links, l.Holds seg
+
+/-- The readings under which the theorems about pieces are stated: zero
+    limbs are zero, `frob` is repeated squaring, and `F` has characteristic 2. -/
+structure Decode.Lawful (d : Decode F) : Prop where
+  zero : d.ext 0 0 0 0 0 = 0
+  frob : ∀ k x, d.frob k x = x ^ (2 ^ k)
+  char2 : ∀ x : F, x + x = 0
+
+theorem Lin.eval_perm (d : Decode F) (sv : Nat) (w : Seg) (lane : Nat) (c : Limbs)
+    {a b : List Term} (h : a.Perm b) :
+    Lin.eval d sv w lane { terms := a, const := c } = Lin.eval d sv w lane { terms := b, const := c } := by
+  simp only [Lin.eval]
+  induction h with
+  | nil => rfl
+  | cons x _ ih => simp only [List.foldr_cons, ih]
+  | swap x y l => simp only [List.foldr_cons]; grind
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
+theorem Lin.eval_cancel (d : Decode F) (hd : d.Lawful) (sv : Nat) (w : Seg) (lane : Nat)
+    (c : Limbs) : ∀ l : List Term,
+    Lin.eval d sv w lane { terms := cancelPairs l, const := c } = Lin.eval d sv w lane { terms := l, const := c }
+  | [] => rfl
+  | [_] => rfl
+  | a :: b :: rest => by
+    have ih := Lin.eval_cancel d hd sv w lane c rest
+    have ih2 := Lin.eval_cancel d hd sv w lane c (b :: rest)
+    simp only [Lin.eval, List.foldr_cons] at ih ih2 ⊢
+    by_cases hab : a = b
+    · subst hab
+      simp only [cancelPairs, ite_true, ih]
+      have := hd.char2 (a.eval d sv w lane); grind
+    · simp only [cancelPairs, hab, ite_false, List.foldr_cons, ih2]
+
+/-- Ordering a form as `dsig-sheetpan` does keeps its value. -/
+theorem Lin.eval_canon (d : Decode F) (hd : d.Lawful) (sv : Nat) (w : Seg) (lane : Nat) (l : Lin) :
+    l.canon.eval d sv w lane = l.eval d sv w lane := by
+  have h := Lin.eval_cancel d hd sv w lane l.const (l.terms.mergeSort fun a b => decide (a.key ≤ b.key))
+  have p := Lin.eval_perm d sv w lane l.const (List.mergeSort_perm l.terms fun a b => decide (a.key ≤ b.key))
+  simp only [Lin.canon]
+  exact h.trans p
+
+end Dsig.Sheetpan
