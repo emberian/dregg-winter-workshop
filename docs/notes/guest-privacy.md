@@ -109,7 +109,7 @@ must be included in the earlier joint test or justified separately.
 
 ## A measured boundary on the q21 route
 
-The [Rust check](guest-privacy.rs) executes the Keccak payment fixture,
+The [Rust check](../../panzk/crates/panzk-zkvm/examples/guest_privacy.rs) executes the Keccak payment fixture,
 derives its actual Qrom148 layout and 643-slot placement, then uses
 synthetic table and bank values. Both openings use the same commitment,
 evaluation claim and five-limb weighted bank claim with different
@@ -171,22 +171,11 @@ that rank check alone says nothing about the other opening equations.
 
 ## Replay
 
-Run at the repository root with warm debug dependencies and the pinned
-Lean toolchain. The loader reuses the portfolio's fingerprint matching.
+Run at the repository root with the pinned Lean toolchain.
 
 ```sh
 D=$(mktemp -d)
-DSIG_THREADS=2 python3 -B - "$D/check" <<'PY'
-import runpy, subprocess, sys
-from pathlib import Path
-g = runpy.run_path("docs/notes/guest-portfolio.py")
-b = Path("target/debug")
-args = ["rustc", "--edition=2024", "-Ccodegen-units=1", "-Copt-level=2", "-L", f"dependency={b}/deps"]
-for name, path in g["libraries"](b, None).items():
-    args.extend(["--extern", f"{name}={path}"])
-subprocess.run([*args,"docs/notes/guest-privacy.rs","-o",sys.argv[1]],check=True)
-subprocess.run([sys.argv[1]],check=True)
-PY
+DSIG_THREADS=2 cargo run --locked -p panzk-zkvm --example guest_privacy
 (cd panzk/lean && LEAN_PATH="$PWD/../../dsig-v2/lean/.lake/build/lib/lean" \
     LEAN_NUM_THREADS=2 lean -j2 -o "$D/GuestPrivacy.olean" PanZk/Zkvm/GuestPrivacy.lean)
 ```

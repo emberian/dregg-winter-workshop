@@ -1,4 +1,5 @@
-//! Public fixed-coin measurement test. See guest-privacy.md.
+//! Public fixed-coin measurement. See docs/notes/guest-privacy.md.
+//! `cargo run --locked -p panzk-zkvm --example guest_privacy`.
 //! Two PCS openings of a synthetic table in the pay1 registration.
 //! Neither opening is a SemVM receipt.
 use dsig_binfield::{
@@ -79,7 +80,7 @@ impl Basis {
 }
 
 fn main() {
-    let raw = include_bytes!("../../panzk/crates/panzk-zkvm/tests/sem_payment/payment.sembook");
+    let raw = include_bytes!("../tests/sem_payment/payment.sembook");
     let program = SemVmProgram::from_lean_book_bytes(raw)
         .unwrap()
         .with_hash_kind(Keccak256);
