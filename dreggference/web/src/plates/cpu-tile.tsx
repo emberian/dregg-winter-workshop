@@ -73,7 +73,7 @@ export function CpuTile(){
       <a href={scan+"#L1923-L1983"} target="_blank" rel="noopener">C++ kernel ↗</a>
     </header>
     <p>Each worker task takes a 64-column tile. For every input, four sets of 16 weights split into even and odd columns.
-      Eight lanes per vector accumulate independently. Each position below shows one column’s signed subtotal.</p>
+      Eight lanes per vector accumulate independently.</p>
     <div class="ct-inputs">
       <strong>Test row B</strong>
       <div class="ct-rack"><For each={rows}>{i=><input aria-label={"Test input "+i}

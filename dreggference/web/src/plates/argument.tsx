@@ -486,7 +486,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       </svg>;
     }
     return <>
-      <p>Choose a tree to trace the gold path. Later trees group four positions per leaf. Divide the index q by four and round down to find the next leaf.</p>
+      <p>Later trees group four positions per leaf. Divide the index q by four and round down to find the next leaf.</p>
       <div class="ar-chain ar-glass">
         <For each={m.trees}>{(t,i)=>
           <button type="button" aria-pressed={stage()===i()} onClick={()=>setStage(i())}>
@@ -545,7 +545,6 @@ function Diagram(props: PlateProps & {model: Model}) {
     });
     const part = () => ruler[index()]!;
     return <>
-      <p>Browse the serialized proof by byte range.</p>
       <select aria-label="Proof byte range" value={index()} onChange={e=>setIndex(Number(e.currentTarget.value))}>
         <For each={ruler}>{(s,i)=>{
           const tree=m.trees.findIndex(t=>hit(t.p,s.p.start));
@@ -572,7 +571,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       <div>
         {cap("01","Registered circuit","wprg")}
         <Show when={m.program} fallback={<p>WPRG key unavailable</p>}>{program=><>
-        <p>Can the hidden words satisfy all {fmt(program().rows)} gate equations? Each grid maps rows to {fmt(program().words)} word positions. Tap a cluster to inspect the wiring.</p>
+        <p>Each grid maps the rows of {fmt(program().rows)} gate equations to {fmt(program().words)} word positions.</p>
         <svg viewBox="0 0 372 188" class="ar-glass" role="group" aria-label="Public wiring for A AND B equals C">
           <For each={program().sides}>{(s,i) => <g transform={`translate(${20+118*i()} 43)`}
             {...target(`Inspect ${s.label} wiring`, () => selectTerm(s.at))}
@@ -644,7 +643,7 @@ function Diagram(props: PlateProps & {model: Model}) {
       </div>
     </div>
     <div class="ar-scope">
-      <p>Choose the first byte of a field value to inspect all 24 bytes. Six bit coordinates come first, then {n-7} address bits and the blinding selector <i>s</i>.</p>
+      <p>Six bit coordinates come first, then {n-7} address bits and the blinding selector <i>s</i>.</p>
       <Show when={!compact()} fallback={compactSums()}>
         <svg viewBox="0 0 960 215" class="ar-glass ar-wide" role="group" aria-label="Sumcheck messages, arrow keys move between sockets">
           <path d={`M159 27h${6*step-5} M${159+6*step} 27H${774-step} M${779-step} 27H779`} stroke={gold}/>
@@ -675,7 +674,7 @@ function Diagram(props: PlateProps & {model: Model}) {
     <div class="ar-pair">
       <div>
         {cap("03","Ring switch","ring")}
-        <p>The verifier combines 64 bit positions into one packed claim. Inspect a bit to follow its pair in the bit lanes below.</p>
+        <p>The verifier combines 64 bit positions into one packed claim.</p>
         <Show when={!compact()} fallback={compactRing()}>
         <svg class="ar-glass" viewBox="0 0 372 129" role="group" aria-label="64 ring switch values">
           <For each={range(4)}>{i=><path d={`M18 ${21+i*28} H261 C305 ${21+i*28} 285 63 321 63`} fill="none" stroke={gold} stroke-width="1.5"/>}</For>
@@ -720,7 +719,7 @@ function Diagram(props: PlateProps & {model: Model}) {
         <button type="button" aria-label="Next query" onClick={()=>turn(1)}>+</button></div>
       </div>
       <Show when={!compact()} fallback={compactTrees()}>
-        <p>Select a branch to follow its gold path. Each step drops the two low bits of the index. Select a fold for its challenge or a root to read the commitment.</p>
+        <p>Each step drops the two low bits of the index.</p>
         <svg viewBox="0 0 960 360" class="ar-glass ar-wide" role="group" aria-label="BaseFold commitments and shared Merkle paths">
           <For each={m.trees}>{(t,i)=>{
             const x=80+132*i(), from=i()?foldX(2*i()-1):x;
@@ -775,7 +774,7 @@ function Diagram(props: PlateProps & {model: Model}) {
           revision:"27354be1925c9ca0c1a270ae70bff58bd407b4f1",name:"hash_merkle_node",scope:"Everyday80",language:"Rust"})}
           target="_blank" rel="noopener noreferrer">Rust · hash inputs ↗</a>
       </header>
-      <p>Tree 0 starts with salted leaf hashes. Keccak combines each pair with a domain byte, the level and the parent index. Move through the levels to see which siblings come from other openings.</p>
+      <p>Tree 0 starts with salted leaf hashes. Keccak combines each pair with a domain byte, the level and the parent index.</p>
       <div class="ar-bar">
         {socket(leaf(),treeTime(0),"Leaf "+focusedQuery())}
         <label>Level {level()} <input aria-label="Tree 0 Merkle level" type="range" min="0" max={replay.levels.length-1}

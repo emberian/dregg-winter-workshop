@@ -230,9 +230,9 @@ function Query(p:{narrow:boolean;layer:number;matrix:number;progress:number;insp
         <span>Signed reply · {fmt(dims().n)} residues</span>
         <svg width="97" height="24" class="im-art"><CodeRef topic="encrypted" x={48} y={12}/></svg>
       </Show>
-      <b>{dims().n/64} CPU tiles · 64 outputs each</b>
-      <Show when={dims().n%2048!==0}><span>Last mask block · {fmt(dims().n%2048)} live outputs, {fmt(2048-dims().n%2048)} padding slots</span></Show>
-      <span>Each tile reads {fmt(dims().k)} input values. Choose a band of W to follow the same columns in both branches.</span>
+      <b>{dims().n/64} CPU tiles of 64 outputs</b>
+      <Show when={dims().n%2048!==0}><span>Last mask block: {fmt(dims().n%2048)} live outputs, {fmt(2048-dims().n%2048)} padding slots</span></Show>
+      <span>Each tile reads {fmt(dims().k)} input values.</span>
       <Show when={!p.narrow && pin()!==undefined}><button onClick={()=>setPin()}>Resume sweep</button></Show>
       <small>The paths show dependencies in the CPU scan configuration. Their timing is illustrative.</small>
     </div>
