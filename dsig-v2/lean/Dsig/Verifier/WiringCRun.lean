@@ -14,8 +14,9 @@ import Dsig.Verifier.WiringCDyn
 * `pushValues_model`: the values are pushed in block order.
 * `receive_model`: started on an empty list, if `receive` accepts then the target check
   `target(r) + Σ_B s_B = 0` holds at the first `μ` challenges `r` and every block's compressed
-  rounds from its share end at `weightAt r (fullB) · value`; the run always ends its scratch list
-  with the blocks' values, which are the claims `(fullB, value)` it returns.
+  rounds from its share end at `weightAt r (fullB) · value`, and conversely; the run always ends
+  its scratch list with the blocks' values, which are the claims `(fullB, value)` it returns.
+  `receive_iff` states the equivalence, under the scratch bound of `checkBlocks`'s guard.
 
 Hypotheses and who discharges them. `Char2 F` holds of `GF(2^320)`. `recvOk` is `receive`'s own
 first check (a statement that fails it fails the evaluation). `WordsOk env.w` and
@@ -297,11 +298,16 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
       ((checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).ok = true →
         t.ok = true ∧ ∀ j, i.toNat ≤ j → j < nB.toNat →
           claims j = mul ((decode env.w).weightAt (rOf env (muOf (Model env)).toNat)
-            (fullB env bw (env.w 0).toNat (muOf (Model env)).toNat j)) (vals j))
+            (fullB env bw (env.w 0).toNat (muOf (Model env)).toNat j)) (vals j)) ∧
+      ((checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).s.length < 2 ^ 58 →
+        t.ok = true → (∀ j, i.toNat ≤ j → j < nB.toNat →
+          claims j = mul ((decode env.w).weightAt (rOf env (muOf (Model env)).toNat)
+            (fullB env bw (env.w 0).toNat (muOf (Model env)).toNat j)) (vals j)) →
+        (checkBlocks (H := Model env) (muOf (Model env)) (env.w 0) bw nB i p pb t).ok = true)
   | 0, i, p, pb, t, hm, hi, _, _, _, _, _ => by
     have h : ¬ i < nB := fun h => by have := UInt64.lt_iff_toNat_lt.1 h; omega
     rw [checkBlocks, dite_eq_right_of_eq_false (eq_false h)]
-    exact ⟨⟨[], by simp⟩, fun hok' => ⟨hok', fun j hj1 hj2 => by omega⟩⟩
+    exact ⟨⟨[], by simp⟩, fun hok' => ⟨hok', fun j hj1 hj2 => by omega⟩, fun _ hok' _ => hok'⟩
   | m + 1, i, p, pb, t, hm, hi, hp, hpb, hlen, hcov, hent => by
     have h : i < nB := UInt64.lt_iff_toNat_lt.2 (by omega)
     have hi1 : (i + 1).toNat = i.toNat + 1 := toNat_succ' h
@@ -389,19 +395,30 @@ theorem checkBlocks_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok
           simp only
           rw [getD_append_left' _ _ _ (by omega), getD_append_left' _ _ _ (by omega)]
           exact this)
-      obtain ⟨⟨mid, hmid⟩, hcheck⟩ := ih
-      refine ⟨⟨tl ++ mid, by rw [hmid]; simp⟩, fun hok' => ?_⟩
-      obtain ⟨hok2, hrest⟩ := hcheck hok'
-      simp only [Bool.and_eq_true, isZeroB_iff] at hok2
-      refine ⟨hok2.1, fun j hj1 hj2 => ?_⟩
-      rcases Nat.lt_or_ge i.toNat j with hij | hij
-      · exact hrest j (by rw [hi1]; omega) hj2
-      · have hj : j = i.toNat := by omega
-        subst hj
-        rw [eq_of_add_eq_zero h2 _ _ hok2.2, LawfulCommRing.mul_comm]
+      obtain ⟨⟨mid, hmid⟩, hcheck, hcomp⟩ := ih
+      refine ⟨⟨tl ++ mid, by rw [hmid]; simp⟩, fun hok' => ?_, fun hfit hok' hcl' => ?_⟩
+      · obtain ⟨hok2, hrest⟩ := hcheck hok'
+        simp only [Bool.and_eq_true, isZeroB_iff] at hok2
+        refine ⟨hok2.1, fun j hj1 hj2 => ?_⟩
+        rcases Nat.lt_or_ge i.toNat j with hij | hij
+        · exact hrest j (by rw [hi1]; omega) hj2
+        · have hj : j = i.toNat := by omega
+          subst hj
+          rw [eq_of_add_eq_zero h2 _ _ hok2.2, LawfulCommRing.mul_comm]
+      · refine hcomp hfit ?_ (fun j hj1 hj2 => hcl' j (by rw [hi1] at hj1; omega) hj2)
+        simp only [Bool.and_eq_true, isZeroB_iff]
+        refine ⟨hok', ?_⟩
+        rw [hcl' i.toNat (Nat.le_refl _) (by omega), LawfulCommRing.mul_comm]
+        exact add_self_char2 h2 _
     · rw [WiringCSound.ite_f _ _ hg, assertZero_def]
-      refine ⟨⟨[], by simp⟩, fun hok' => ?_⟩
-      simp only [one_def, isZeroB_one, Bool.and_false, Bool.false_eq_true] at hok'
+      refine ⟨⟨[], by simp⟩, fun hok' => ?_, fun hfit _ _ => ?_⟩
+      · simp only [one_def, isZeroB_one, Bool.and_false, Bool.false_eq_true] at hok'
+      · exfalso
+        apply hg
+        have hfit' : t.s.length < 2 ^ 58 := hfit
+        apply UInt64.lt_iff_toNat_lt.2
+        rw [len_def, u_ofNat (by omega), WiringCSound.pow2_toNat _ (by decide)]
+        exact hfit'
 
 end check
 
@@ -527,7 +544,15 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
       ∀ j, j < nB.toNat →
         scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
           = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
-              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) := by
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) ∧
+    ((receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s.length < 2 ^ 58 →
+      add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
+          = zero →
+      (∀ j, j < nB.toNat →
+        scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
+          = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) →
+      (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true) := by
   obtain ⟨hmuE, hmu64⟩ := muOf_mu env hw hok
   have hmuN : (muOf (Model env)).toNat = (decode env.w).mu := by rw [hmuE]; exact u_ofNat (by omega)
   have hbits : (decode env.w).bitVars = (env.w 0).toNat := rfl
@@ -636,17 +661,36 @@ theorem receive_model (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (
       have := (r5 j (Nat.zero_le _) hj).2
       simp only [Nat.sub_zero] at this
       exact this)]
-  refine ⟨⟨R6.s, by simp⟩, fun hok7 => ?_⟩
-  obtain ⟨hok5, hcl⟩ := hchk hok7
-  rw [r1] at hok5
-  simp only [Bool.true_and, isZeroB_iff] at hok5
-  refine ⟨hX ▸ hok5, fun j hj => ?_⟩
-  have := hcl j (Nat.zero_le _) hj
-  rw [hμ] at this
-  exact this
+  refine ⟨⟨R6.s, by simp⟩, fun hok7 => ?_, fun hfit htgt hcl' => ?_⟩
+  · obtain ⟨hok5, hcl⟩ := hchk.1 hok7
+    rw [r1] at hok5
+    simp only [Bool.true_and, isZeroB_iff] at hok5
+    refine ⟨hX ▸ hok5, fun j hj => ?_⟩
+    have := hcl j (Nat.zero_le _) hj
+    rw [hμ] at this
+    exact this
+  · refine hchk.2 (by simp at hfit; omega) (by rw [r1]; simp only [Bool.true_and, isZeroB_iff]; exact hX ▸ htgt)
+      (fun j _ hj => by rw [hμ]; exact hcl' j hj)
+
+/-- **The verdict, as an equivalence**: when the run's scratch list ends below `2^58` entries, the
+compiled receiver accepts exactly when the target check and every block's final check hold.
+Hypotheses as `receive_model`'s, and `hfit`. -/
+theorem receive_iff (h2 : Char2 F) (env : Env F) (hw : WordsOk env.w) (hok : (decode env.w).ok)
+    (bw nB : UInt64) (hrecv : recvOk (H := Model env) bw nB = true)
+    (hch : dB env bw (decode env.w).mu nB.toNat ≤ env.ch.length)
+    (hfit : (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).s.length < 2 ^ 58) :
+    (receive (H := Model env) (⟨[], 0, true⟩ : St F) bw nB).ok = true ↔
+      (add ((decode env.w).target (rOf env (decode env.w).mu)) (sumTo (share env (decode env.w).mu) nB.toNat)
+          = zero ∧
+      ∀ j, j < nB.toNat →
+        scRunC (Qb env bw (decode env.w).mu j) 2 [] (share env (decode env.w).mu j) (rhoB env bw (decode env.w).mu j)
+          = mul ((decode env.w).weightAt (rOf env (decode env.w).mu)
+              (fullB env bw (decode env.w).bitVars (decode env.w).mu j)) (valB env bw (decode env.w).mu j)) :=
+  have h := receive_model h2 env hw hok bw nB hrecv hch
+  ⟨h.2.1, fun hc => h.2.2 hfit hc.1 hc.2⟩
 
 end run
 
-#assert_std_axioms recvBlocks_model checkBlocks_model pushValues_model receive_model
+#assert_std_axioms recvBlocks_model checkBlocks_model pushValues_model receive_model receive_iff
 
 end Dsig.Verifier.WiringCRun
