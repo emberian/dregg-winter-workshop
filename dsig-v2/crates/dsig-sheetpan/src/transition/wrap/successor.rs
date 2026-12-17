@@ -58,7 +58,10 @@ pub(in crate::transition) enum Scope {
 /// The segments of one child slot's verifier: the opening's, then the
 /// prefix verifier's and the fold's. The first slot keeps the bare names.
 /// The Keccak segment `tree`, the codeword arena `tuples` and its `reads`
-/// are shared by every slot.
+/// are shared by every slot. The first two slots hold a whole opening
+/// each. A further slot holds what one table of an opening of several
+/// needs (the first tree's paths and fibers, the table's claim and
+/// weight), in narrower segments, and has no `twiddles`.
 pub(in crate::transition) struct Names {
     pub tape: &'static str,
     pub data: &'static str,
@@ -76,44 +79,29 @@ pub(in crate::transition) struct Names {
     pub line: &'static str,
 }
 
-pub(in crate::transition) const SLOTS: [Names; 2] = [
-    Names {
-        tape: "tape",
-        data: "data",
-        mle: "mle",
-        route: "route",
-        branches: "branches",
-        affine: "affine",
-        twiddles: "twiddles",
-        kg: "kg",
-        ss: "ss",
-        main: "main",
-        claims: "claims",
-        header: "header",
-        pin: "pin",
-        line: "line",
-    },
-    Names {
-        tape: "tape1",
-        data: "data1",
-        mle: "mle1",
-        route: "route1",
-        branches: "branches1",
-        affine: "affine1",
-        twiddles: "twiddles1",
-        kg: "kg1",
-        ss: "ss1",
-        main: "main1",
-        claims: "claims1",
-        header: "header1",
-        pin: "pin1",
-        line: "line1",
-    },
-];
+macro_rules! names {
+    ($slot:literal) => {
+        Names {
+            tape: concat!("tape", $slot),
+            data: concat!("data", $slot),
+            mle: concat!("mle", $slot),
+            route: concat!("route", $slot),
+            branches: concat!("branches", $slot),
+            affine: concat!("affine", $slot),
+            twiddles: concat!("twiddles", $slot),
+            kg: concat!("kg", $slot),
+            ss: concat!("ss", $slot),
+            main: concat!("main", $slot),
+            claims: concat!("claims", $slot),
+            header: concat!("header", $slot),
+            pin: concat!("pin", $slot),
+            line: concat!("line", $slot),
+        }
+    };
+}
 
-/// The unified segment of a second child slot. A layout that has it
-/// reserves Keccak rows for two openings.
-pub(in crate::transition) const SECOND: &str = SLOTS[1].main;
+pub(in crate::transition) const SLOTS: [Names; 4] =
+    [names!(""), names!("1"), names!("2"), names!("3")];
 
 /// The final coefficients of every slot, one 1,024-slot block each, in a
 /// layout whose keys verify two children. The transform to the shared
@@ -125,7 +113,7 @@ pub(in crate::transition) const COEFFS: &str = "coeffs";
 pub(in crate::transition) fn segments(d: usize, tree: usize) -> Vec<(&'static str, usize)> {
     let mut segments = vec![
         ("tree", tree),
-        ("tape", 21),
+        ("tape", 20),
         ("data", 22),
         ("mle", 22),
         ("tuples", d + 9),
@@ -380,20 +368,21 @@ fn final_reads(
 }
 
 // The root of a table and the terminal claim of its child's unified
-// argument, copied into the table's data segment `data`: the root from
-// word `off` of `root`, the point and value from `main`.
+// argument, copied into the table's data segment `data`, whose origin is
+// `origin` (`transcript::origin`): the root from word `off` of `root`, the
+// point and value from `main`.
 fn boundary(
     p: &BinPcsParams,
-    data: dsig_slab::SegId,
+    (data, origin): (dsig_slab::SegId, usize),
     root_word: usize,
     (root, off): (dsig_slab::SegId, usize),
     (main, point, value): (dsig_slab::SegId, usize, usize),
     spec: &mut crate::unified::UnifiedStepSpec,
 ) {
     for (src_seg, src_word_base, src_stride_log, dst_word_base, dst_stride_log, count, width) in [
-        (root, off, 0, root_word, 0, 1, 6),
-        (main, point, 6, sumcheck::POINT_WORD, 3, p.bit_vars, 5),
-        (main, value, 0, sumcheck::VALUE_WORD, 0, 1, 5),
+        (root, off, 0, root_word - origin, 0, 1, 6),
+        (main, point, 6, sumcheck::POINT_WORD - origin, 3, p.bit_vars, 5),
+        (main, value, 0, sumcheck::VALUE_WORD - origin, 0, 1, 5),
     ] {
         spec.link_ranges.push(LinkRangeRule {
             src_seg,
@@ -447,6 +436,8 @@ pub(in crate::transition) fn wire(
     let whole = Slot {
         index: slot,
         trees: 3,
+        // Every slot before this one holds a whole opening.
+        offset: slot * authenticated::PathLayout::rows(p, 3)?,
         root: (t.seg, t.root_word),
         twiddles: id(names.twiddles),
         combined: None,
@@ -458,7 +449,7 @@ pub(in crate::transition) fn wire(
     }
     // The combined tape binds the state. Supply the root and
     // the unified terminal evaluation by internal copies.
-    boundary(p, t.seg, t.root_word, (root, off), (main, point, value), spec);
+    boundary(p, (t.seg, 0), t.root_word, (root, off), (main, point, value), spec);
     spec.dynamic_positions = exposed;
     Ok(read)
 }
@@ -527,6 +518,12 @@ pub(in crate::transition) fn wire_pool(
     };
     let twiddles = id(SLOTS[0].twiddles)?;
     let mut affine = Vec::with_capacity(n);
+    // The first slot's rows are a whole opening's; each further slot's
+    // are one tree's and follow them.
+    let (whole, single) = (
+        authenticated::PathLayout::rows(p, 3)?,
+        authenticated::PathLayout::rows(p, 1)?,
+    );
     for (i, anchor) in pool.anchors.iter().enumerate() {
         let lead = i == 0;
         let source = match &fibers {
@@ -539,7 +536,8 @@ pub(in crate::transition) fn wire_pool(
         let slot = Slot {
             index: i,
             trees: if lead { 3 } else { 1 },
-            root: (anchor.seg, t.root_word),
+            offset: if lead { 0 } else { whole + (i - 1) * single },
+            root: (anchor.seg, t.root_word - anchor.origin),
             twiddles,
             combined: lead.then(|| fold_arith::combined(n)),
             pinned: false,
@@ -549,7 +547,7 @@ pub(in crate::transition) fn wire_pool(
     }
     fold_arith::combine(layout, words, spec, &affine, (t.seg, weights), p.queries)?;
     for ((anchor, &root), &main) in pool.anchors.iter().zip(roots).zip(mains) {
-        boundary(p, anchor.seg, t.root_word, root, main, spec);
+        boundary(p, (anchor.seg, anchor.origin), t.root_word, root, main, spec);
     }
     spec.dynamic_positions = exposed;
     Ok(read)

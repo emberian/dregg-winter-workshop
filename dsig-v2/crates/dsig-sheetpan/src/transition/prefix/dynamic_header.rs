@@ -12,10 +12,18 @@ use dsig_slab::{Layout, SegId, word_ops::ShiftOp};
 
 const TAG: u64 = u64::from_le_bytes(*b"SFP1\0\0\0\0");
 
+/// Variables of the narrowest header segment of a child whose statement
+/// has `pins` words: the packed statement with its tag and digest, the
+/// root, the digest tail and the raw pins (`record`, which takes any
+/// segment that holds them).
+pub(super) fn vars(pins: usize) -> usize {
+    6 + (2 * pins + 15).next_power_of_two().ilog2() as usize
+}
+
 pub(super) fn counter(layout: &Layout) -> Result<SegId, String> {
     layout
         .id("counter")
-        .filter(|&id| matches!(layout.segment(id).vars, 12 | 13))
+        .filter(|&id| matches!(layout.segment(id).vars, 12..=14))
         .ok_or_else(|| "missing cycle key selector".into())
 }
 
@@ -40,7 +48,7 @@ pub(super) fn record(
             .segments()
             .get(main.0)
             .is_none_or(|s| s.vars != uni::SEGMENT_VARS)
-        || layout.segments().get(h.0).is_none_or(|s| s.vars != 20)
+        || layout.segments().get(h.0).is_none()
         || pins.is_empty()
         || packed.len() != pins.len() + 8
     {
@@ -103,7 +111,7 @@ fn cycle_header_preserves_native_bytes_and_shape() {
 
     let layout = Layout::new(&[
         ("main", uni::SEGMENT_VARS),
-        ("counter", cycle_key::Gate::Chain.vars()),
+        ("counter", cycle_key::counter_vars(None)),
         ("header", 20),
         ("tree", 20),
     ])

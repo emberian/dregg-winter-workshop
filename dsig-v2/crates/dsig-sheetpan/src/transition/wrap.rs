@@ -44,8 +44,10 @@ pub(in crate::transition) struct Rows {
 
 /// The rows of a key with Keccak segment `tree` that verifies openings
 /// under `p`. An 8,192-row segment holds one opening above a fixed base.
-/// A 16,384-row segment holds one opening per child slot of the layout at
-/// its top, each of `PathLayout::rows` rows.
+/// A 16,384-row segment holds, at its top, the openings of the key of the
+/// layout that takes the most rows: an opening per child slot whose
+/// segments hold a whole one, or one opening of every slot's table, which
+/// is a whole opening's rows and one tree's for each further slot.
 pub(in crate::transition) fn rows(
     layout: &dsig_slab::Layout,
     tree: dsig_slab::SegId,
@@ -59,10 +61,20 @@ pub(in crate::transition) fn rows(
     let base = match (p.bit_vars, instances) {
         (27, 8192) => COMPACT_TREE_BASE,
         (28, 16384) => {
-            let slots = 1 + usize::from(layout.id(successor::SECOND).is_some());
-            let each = authenticated::PathLayout::rows(p)?;
+            let whole = authenticated::PathLayout::rows(p, 3)?;
+            let single = authenticated::PathLayout::rows(p, 1)?;
+            // A slot holds a whole opening when its fiber segment has
+            // the lanes of all three trees.
+            let (mut slots, mut closed) = (0, 0);
+            for names in &successor::SLOTS {
+                if let Some(fibers) = layout.id(names.affine) {
+                    slots += 1;
+                    closed += usize::from(layout.segment(fibers).vars == 24);
+                }
+            }
+            let pooled = if slots > 1 { whole + (slots - 1) * single } else { 0 };
             instances
-                .checked_sub(slots * each)
+                .checked_sub((closed * whole).max(pooled))
                 .ok_or("opening rows exceed the Keccak segment")?
         }
         _ => return Err("unsupported Keccak rows".into()),

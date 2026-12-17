@@ -148,17 +148,15 @@ fn compile_mode(
 ) -> Result<Compiled, String> {
     let first = children.first().ok_or("a verifier needs a child")?;
     let pcs = &first.key.pcs;
-    // Two children are verified by the two keys of a tree whose gates
-    // have two child slots.
-    let pair = matches!(job.gate(), cycle_key::Gate::Join | cycle_key::Gate::Shared);
-    if (children.len() > 1 && !pair)
+    // A key verifies as many children as its gate has slots.
+    if children.len() != job.gate().slots().len()
         || children
             .iter()
             .any(|c| c.key.pcs != *pcs || c.pins.len() != first.pins.len())
     {
         return Err("children of one key share its parameters".into());
     }
-    if pool.is_some() != (job.gate() == cycle_key::Gate::Shared) {
+    if pool.is_some() != matches!(job.gate(), cycle_key::Gate::Shared(_)) {
         return Err("the fourth key, and no other, verifies one opening of its children".into());
     }
     let layout = cycle_layout(job.programs, pcs.bit_vars)?;
@@ -252,7 +250,7 @@ fn compile_mode(
             .map(successor::Recorded::prefix_state)
             .collect(),
     };
-    let merge = cycle::close(job, &layout, &mut folds, &earlier, &mut rec, &mut dst)?;
+    let merges = cycle::close(job, &layout, &mut folds, &earlier, &mut rec, &mut dst)?;
     let starts: Vec<_> = match &pooled {
         Some(pooled) => pooled.anchors(),
         None => opened.iter().map(successor::Recorded::anchor).collect(),
@@ -314,12 +312,15 @@ fn compile_mode(
     let layout = &assembly.key.layout;
     let tree = layout.id("tree").ok_or("missing tree segment")?;
     let rows = wrap::rows(layout, tree, pcs)?;
-    if let [left, right] = children {
-        let id = |slot: usize| layout.id(successor::SLOTS[slot].main);
-        let mains = [id(0), id(1)].map(|m| m.ok_or("missing unified segment"));
+    if children.len() > 1 {
+        let mut joined = Vec::with_capacity(children.len());
+        for (names, child) in successor::SLOTS.iter().zip(children) {
+            let main = layout.id(names.main).ok_or("missing unified segment")?;
+            joined.push((main, child.pins));
+        }
         super::work::join(
             layout,
-            &[(mains[0]?, left.pins), (mains[1]?, right.pins)],
+            &joined,
             program,
             job.witness,
             rows,
@@ -342,7 +343,7 @@ fn compile_mode(
             &mut public,
         )?;
     }
-    cycle::publish(job, folds, merge, &mut assembly, &mut public)?;
+    cycle::publish(job, folds, merges, &mut assembly, &mut public)?;
     Ok(Compiled {
         assembly,
         query,
@@ -471,7 +472,6 @@ fn verify_child<'a>(
         pins,
         &query,
         s,
-        child,
         registration,
     )?;
     let [correction, weight] = fold.responses;
@@ -507,12 +507,16 @@ fn verify_child<'a>(
 
 /// The segments of every key of a cycle registration whose tables have
 /// `vars` variables. A chain has the compact verifier of one child, the
-/// counter, line and pin gates, and the program. A tree has that twice
-/// over one Keccak segment, one codeword arena of two blocks with its
-/// reads, the coefficients both transforms start from, a third line
-/// segment and both programs. The Keccak segment is a quarter of the
-/// table. A 28-variable table that these do not fill is completed by a
-/// segment no equation reads.
+/// counter, line and pin gates, and the program. A tree has a second
+/// child slot of the same segments over the one Keccak segment, one
+/// codeword arena of two blocks with its reads, the coefficients both
+/// transforms start from, and both programs. Its fourth key takes
+/// `programs.fan()` children: each child past the second has a slot of the
+/// prefix verifier's segments and of the narrower opening segments of one
+/// table among several (`successor::Names`), and each child past the first
+/// a merge line. The Keccak segment is a quarter of the table. A
+/// 28-variable table that these do not fill is completed by a segment no
+/// equation reads.
 fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, String> {
     if !matches!(vars, 27 | 28) {
         return Err("unsupported cycle table width".into());
@@ -537,39 +541,57 @@ fn cycle_layout(programs: cycle::Programs<'_>, vars: usize) -> Result<Layout, St
             }
         }
     }
-    let counter = form.step().vars();
+    let fan = programs.fan();
+    let counter = cycle_key::counter_vars(form.tree.then_some(fan));
+    // Every key of the registration has a statement of the same length.
+    let header = dynamic_header::vars(programs.step.statement_words() + form.extra());
     segments.extend([
         ("kg", SEGMENT_VARS),
         ("ss", ss),
         ("main", uni::SEGMENT_VARS),
         ("claims", claims::VARS),
-        ("header", 20),
+        ("header", header),
         ("counter", counter),
         ("line", line_gate::VARS),
         ("pin", pin_gate::VARS),
         ("work", programs.step.vars()),
     ]);
-    if let Some(join) = programs.join {
-        let n = &successor::SLOTS[1];
-        segments.extend([
-            (successor::COEFFS, 20),
-            (n.tape, 21),
-            (n.data, 22),
-            (n.mle, 22),
-            (n.route, 18),
-            (n.branches, 20),
-            (n.affine, 24),
-            (n.twiddles, 18),
-            (n.kg, SEGMENT_VARS),
-            (n.ss, ss),
-            (n.main, uni::SEGMENT_VARS),
-            (n.claims, claims::VARS),
-            (n.header, 20),
-            (n.pin, pin_gate::VARS),
-            (n.line, line_gate::VARS),
-            (cycle::MERGE, line_gate::VARS),
-            ("join", join.vars()),
-        ]);
+    if let Some(comb) = programs.shared {
+        segments.push((successor::COEFFS, 20));
+        for (slot, n) in successor::SLOTS.iter().enumerate().take(fan).skip(1) {
+            // The second slot holds a whole opening, which the Join key
+            // verifies. A further slot holds one table of the fourth
+            // key's one opening: the upper half of a data segment, the
+            // first tree's paths, and its fibers in lanes of half the
+            // slots, at the first slot's fold coordinates.
+            let whole = slot == 1;
+            segments.extend([
+                (n.tape, 20),
+                (n.data, if whole { 22 } else { 21 }),
+                (n.mle, 22),
+                (n.route, 18),
+                (n.branches, if whole { 20 } else { 19 }),
+                (n.affine, if whole { 24 } else { 23 }),
+            ]);
+            if whole {
+                segments.push((n.twiddles, 18));
+            }
+            segments.extend([
+                (n.kg, SEGMENT_VARS),
+                (n.ss, ss),
+                (n.main, uni::SEGMENT_VARS),
+                (n.claims, claims::VARS),
+                (n.header, header),
+                (n.pin, pin_gate::VARS),
+                (n.line, line_gate::VARS),
+            ]);
+        }
+        for &merge in cycle::MERGES.iter().take(fan - 1) {
+            segments.push((merge, line_gate::VARS));
+        }
+        // The Join key applies the join program once in the segment of
+        // the fourth key's applications.
+        segments.push(("join", comb.vars()));
     }
     let mut layout = Layout::new(&segments).map_err(reason)?;
     if layout.bit_vars() < vars {

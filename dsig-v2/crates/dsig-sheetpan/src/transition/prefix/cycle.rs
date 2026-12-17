@@ -91,14 +91,19 @@ impl Form {
 type Quotient<'a> = dyn Fn(&[E], &[E], &mut [E]) -> Result<(), String> + 'a;
 const WIRE: &[u8; 4] = b"SCYC";
 pub type Count = [u64; 5];
-/// The line segment of the fold of a Join's two folded claims.
-pub(super) const MERGE: &str = "line2";
+/// The line segments of the merges of a Join: merge `m` folds the running
+/// result (the first child's folded claim, then merge `m - 1`'s) with child
+/// `m + 1`'s folded claim. A key of `n` children has `n - 1`.
+pub(super) const MERGES: [&str; 3] = ["merge", "merge1", "merge2"];
 
-/// The registered programs: the Step's, and the Join's in a tree.
+/// The registered programs: the Step's, and in a tree the Join's and the
+/// fourth key's, which is the Join's applied once per child after the
+/// first (`Program::repeated`).
 #[derive(Clone, Copy)]
 pub(super) struct Programs<'a> {
     pub step: &'a Program,
     pub join: Option<&'a Program>,
+    pub shared: Option<&'a Program>,
 }
 
 impl Programs<'_> {
@@ -107,9 +112,15 @@ impl Programs<'_> {
             tree: self.join.is_some(),
         }
     }
+    /// Children of the fourth key of a tree, which is the number of child
+    /// slots of the registration's table. Zero in a chain.
+    pub(super) fn fan(&self) -> usize {
+        self.shared.map_or(0, Program::children)
+    }
 }
 
-/// A Step (one child), or a Join or the fourth key of a tree (two).
+/// A Step (one child), a Join (two), or the fourth key of a tree (as many
+/// as the registration's `Programs::fan`).
 #[derive(Clone, Copy)]
 pub(super) struct Job<'a> {
     pub base: [u8; 50],
@@ -136,8 +147,9 @@ impl<'a> Job<'a> {
     }
     /// The program this key applies.
     pub(super) fn program(&self) -> &'a Program {
-        match (self.gate, self.programs.join) {
-            (ck::Gate::Join | ck::Gate::Shared, Some(join)) => join,
+        match (self.gate, self.programs.join, self.programs.shared) {
+            (ck::Gate::Join, Some(join), _) => join,
+            (ck::Gate::Shared(_), _, Some(comb)) => comb,
             _ => self.programs.step,
         }
     }
@@ -165,6 +177,9 @@ struct Maps {
     step_id: [u8; 50],
     join_id: [u8; 50],
     shared_id: [u8; 50],
+    /// Each key's encoding for the compiled `KeyWeight` (`key_weight::encode`): base, Step,
+    /// Join, fourth key; empty where the key is absent.
+    codes: [Vec<u64>; 4],
 }
 fn digest_words(id: &[u8; 50]) -> [u64; 7] {
     let mut out = [0; 7];
@@ -224,6 +239,28 @@ impl Maps {
             squeeze: ladder(q, taps + 22),
         }
     }
+    /// `[correction, weight]` of the registered key of kind `kind` at the point `x`: the
+    /// compiled `KeyWeight` (`key_weight::evaluate`), which `PanZk.Zkvm.KeyWeightCMain.compiled_eq`
+    /// makes `Key.correction` and `Key.weight` of the encoded key at `Key.point`.
+    fn weigh(&self, kind: u64, x: &[E]) -> Result<[E; 2], String> {
+        let code = match kind {
+            ck::LEAF => &self.codes[0],
+            ck::STEP => &self.codes[1],
+            ck::JOIN => &self.codes[2],
+            ck::SHARED => &self.codes[3],
+            _ => return Err("no key of that kind".into()),
+        };
+        if code.is_empty() {
+            return Err("no key of that kind".into());
+        }
+        let p = self.power(x);
+        crate::key_weight::evaluate(
+            &mut crate::key_weight::Arena::default(),
+            code,
+            &x[..self.q.len()],
+            crate::key_weight::Ladders { alpha: &p.alpha, zeta: &p.zeta, squeeze: &p.squeeze },
+        )
+    }
     /// Compare, at `x`, each key's `[correction, weight]` from
     /// `Query::evaluate_at` with the compiled `KeyWeight` (`key_weight`),
     /// before `at` runs the compiled one alone.
@@ -271,27 +308,18 @@ impl Maps {
         if x.len() != S {
             return Err("cycle point length".into());
         }
-        let value = |k: &Key, id: [u8; 50]| -> Result<E, String> {
-            let [a, w] = self.q.evaluate_at(
-                &k.layout,
-                &k.spec,
-                id,
-                &[],
-                &x[..self.q.len()],
-                None,
-                Some(self.power(x)),
-            )?;
+        let value = |kind: u64| -> Result<E, String> {
+            let [a, w] = self.weigh(kind, x)?;
             Ok(w ^ x[B] * a)
         };
-        let a = value(&self.base, self.base_id)?;
+        let a = value(ck::LEAF)?;
         let lo = x[self.form.lo()];
-        let low = a ^ lo * (a ^ value(&self.step, self.step_id)?);
-        let (Some(hi), Some(join), Some(shared)) = (self.form.hi(), &self.join, &self.shared)
-        else {
+        let low = a ^ lo * (a ^ value(ck::STEP)?);
+        let (Some(hi), Some(_), Some(_)) = (self.form.hi(), &self.join, &self.shared) else {
             return Ok(low);
         };
-        let j = value(join, self.join_id)?;
-        let high = j ^ lo * (j ^ value(shared, self.shared_id)?);
+        let j = value(ck::JOIN)?;
+        let high = j ^ lo * (j ^ value(ck::SHARED)?);
         Ok(low ^ x[hi] * (low ^ high))
     }
 }
@@ -328,7 +356,7 @@ pub(super) fn base_bind(
     // the key digests: `Dsig.Sheetpan.Leaf.template`, whose statement
     // `Dsig.Sheetpan.LeafSound.leaf_holds` proves.
     let ps = [
-        gate.vars() - 6,
+        layout.segment(counter).vars - 6,
         gate.kind_word(),
         gate.new_word(),
         gate::VARS - 6,
@@ -445,10 +473,10 @@ impl Fold<'_> {
     }
 }
 
-/// The third fold of a Join: the two children's folded claims, with no
-/// projection of a fresh query. It is the last `Rows` of
-/// `CycleSound.Fork`, at weight the right claim's answer and correction
-/// zero.
+/// A merge of a Join: the running result of the children before it with
+/// the next child's folded claim, with no projection of a fresh query. It
+/// is a `Rows` of `CycleSound.Fan`'s merges, at weight the right claim's
+/// answer and correction zero.
 pub(super) struct Merge {
     left: Vec<E>,
     right: Vec<E>,
@@ -457,10 +485,11 @@ pub(super) struct Merge {
     line: SegId,
 }
 
-/// Record every fold of a Step or Join after its children's streams: the
-/// left child's projection and fold, the right child's, then the fold of
-/// the two results. This is the coin order of `CycleSound.Residual`.
-/// The folds continue the last child's duplex. `earlier` is, for each
+/// Record every fold of a Step or Join after its children's streams: each
+/// child's projection and fold in order, then the merges of their results
+/// as a left comb, the first child's result with the second's and each
+/// result with the next child's. This is the coin order of
+/// `CycleSound.Fan`. The folds continue the last child's duplex. `earlier` is, for each
 /// child before the last, the segment, word and value of the 25-word
 /// state its prefix verifier ended in, which that child's opening
 /// circuit already holds linked to the Keccak rows: absorbing it makes
@@ -472,7 +501,7 @@ pub(super) fn close(
     earlier: &[(SegId, usize, &[u64])],
     rec: &mut TranscriptRecorder,
     dst: &mut Vec<SqueezeDstSpan>,
-) -> Result<Option<Merge>, String> {
+) -> Result<Vec<Merge>, String> {
     for &(seg, word, state) in earlier {
         rec.absorb_const_header(b"dsig-sheetpan/cycle/child/v1");
         rec.absorb_witness_words(seg, word, state);
@@ -480,29 +509,33 @@ pub(super) fn close(
     for fold in folds.iter_mut() {
         fold.record(rec, dst)?;
     }
-    let [left, right] = folds else {
-        return Ok(None);
-    };
-    let line = layout.id(MERGE).ok_or("missing merge line")?;
-    let (left, right) = (
-        folded(&left.old, &left.fresh, &left.quotient, left.t),
-        folded(&right.old, &right.fresh, &right.quotient, right.t),
-    );
-    let mut quotient = vec![E::ZERO; job.form().degree() - 1];
-    if let Some(fill) = job.quotient {
-        fill(&left, &right, &mut quotient)?;
+    let mut results = folds
+        .iter()
+        .map(|f| folded(&f.old, &f.fresh, &f.quotient, f.t));
+    let mut left = results.next().ok_or("a node folds a child")?;
+    let mut merges = vec![];
+    for (m, right) in results.enumerate() {
+        let name = MERGES.get(m).ok_or("more children than merge lines")?;
+        let line = layout.id(name).ok_or("missing merge line")?;
+        let mut quotient = vec![E::ZERO; job.form().degree() - 1];
+        if let Some(fill) = job.quotient {
+            fill(&left, &right, &mut quotient)?;
+        }
+        // Both claims are folded claims, functions of what the tape holds.
+        rec.absorb_const_header(b"dsig-sheetpan/cycle/merge/v2");
+        rec.absorb_witness_exts(line, gate::QUOTIENT_WORD, &quotient);
+        let t = draw(rec, dst, line, gate::T_WORD);
+        let result = folded(&left, &right, &quotient, t);
+        merges.push(Merge {
+            left,
+            right,
+            quotient,
+            t,
+            line,
+        });
+        left = result;
     }
-    // Both claims are folded claims, functions of what the tape holds.
-    rec.absorb_const_header(b"dsig-sheetpan/cycle/merge/v2");
-    rec.absorb_witness_exts(line, gate::QUOTIENT_WORD, &quotient);
-    let t = draw(rec, dst, line, gate::T_WORD);
-    Ok(Some(Merge {
-        left,
-        right,
-        quotient,
-        t,
-        line,
-    }))
+    Ok(merges)
 }
 
 /// Register the fold rows and publish the head and carry of a Step or
@@ -511,7 +544,7 @@ pub(super) fn close(
 pub(super) fn publish(
     job: Job<'_>,
     folds: Vec<Fold<'_>>,
-    merge: Option<Merge>,
+    merges: Vec<Merge>,
     a: &mut successor::Assembly,
     public: &mut Vec<u64>,
 ) -> Result<(), String> {
@@ -522,8 +555,11 @@ pub(super) fn publish(
         out = fold.rows(a)?;
         lines.push(fold.line);
     }
+    if merges.len() + 1 != lines.len() {
+        return Err("a node of n children has n - 1 merges".into());
+    }
     let mut line = *lines.first().ok_or("a node folds a child")?;
-    if let Some(m) = merge {
+    for (m, &child) in merges.iter().zip(&lines[1..]) {
         let key = &mut a.key;
         out = gate::build(
             &key.layout,
@@ -537,11 +573,10 @@ pub(super) fn publish(
             &mut a.words,
             &mut key.spec,
         )?;
-        // Its old and fresh claims are the two children's folded claims:
-        // `Dsig.Sheetpan.Line.Merge` (`LineSound.merged`).
-        let [left, right] = lines[..] else {
-            return Err("a merge folds two children".into());
-        };
+        // Its old claim is the running result, the first child's folded
+        // claim or the merge before's, and its fresh claim the next
+        // child's folded claim: `Dsig.Sheetpan.Line.Merge`
+        // (`LineSound.merged`).
         static MERGE_LINKS: std::sync::OnceLock<Result<crate::lean_piece::Template, String>> =
             std::sync::OnceLock::new();
         crate::lean_piece::install_with(
@@ -549,7 +584,7 @@ pub(super) fn publish(
             crate::lean_piece::LINE_MERGE,
             &[WIDTH as u64],
             &key.layout,
-            &[left, right, m.line],
+            &[line, child, m.line],
             &mut a.words,
             &mut key.spec,
         )?;
@@ -629,7 +664,6 @@ pub(super) fn prepare<'a>(
     pins: &[u64],
     q: &Query,
     s: &uni::Slots,
-    child: &Key,
     registration: bool,
 ) -> Result<Fold<'a>, String> {
     let form = job.form();
@@ -725,15 +759,7 @@ pub(super) fn prepare<'a>(
         if m.taps != taps || &m.q != q {
             return Err("fresh query slots changed".into());
         }
-        q.evaluate_at(
-            &child.layout,
-            &child.spec,
-            job.digest(kind),
-            &[],
-            &fresh[..q.len()],
-            None,
-            Some(m.power(&fresh)),
-        )?
+        m.weigh(kind, &fresh)?
     };
     let correction = pin_gate::finish(layout, main, pin, s, pins.len(), a, words, spec)?;
     // `Dsig.Sheetpan.Line.Answers`: the proposed correction and weight are
@@ -779,6 +805,9 @@ pub struct Cycle {
     program: Program,
     /// The join program of a tree registration.
     join: Option<Program>,
+    /// The program of the fourth key of a tree registration: the join
+    /// program applied once per child after the first.
+    shared: Option<Program>,
     start: Start,
 }
 
@@ -915,10 +944,11 @@ impl Cycle {
         let programs = Programs {
             step: &program,
             join: None,
+            shared: None,
         };
         let (a, _) = leaf(programs, &start, None, &[0; 50], None, size.vars())
             .map_err(StepError::Verifier)?;
-        Self::settle(a.key, program, None, start).map_err(StepError::Verifier)
+        Self::settle(a.key, program, None, None, start).map_err(StepError::Verifier)
     }
 
     /// Register a tree: leaves at the starts `start` admits, Steps that apply `step` to
@@ -932,14 +962,30 @@ impl Cycle {
     /// of the other program publishes zeros after its own.
     ///
     /// The registration has a fourth key, of kind 3
-    /// ([`Cycle::shared_key_digest`]): the Join of two nodes their prover
-    /// still holds, verified through one opening of both their tables
-    /// ([`Cycle::join_shared`]). Its receipt states what a Join's states
-    /// and every key takes it as a child.
+    /// ([`Cycle::shared_key_digest`]): the Join of nodes their prover
+    /// still holds, verified through one opening of all their tables
+    /// ([`Cycle::join_shared`]). Its receipt states what the Joins of the
+    /// same nodes in order state and every key takes it as a child. It
+    /// takes two nodes here; [`Self::register_tree_with`] chooses.
     pub fn register_tree(
         step: Program,
         join: Program,
         start: Start,
+    ) -> Result<Self, StepError> {
+        Self::register_tree_with(step, join, start, 2)
+    }
+
+    /// [`Self::register_tree`] with a fourth key that takes `children`
+    /// held nodes, two or four ([`Self::shared_arity`]), and applies `join`
+    /// once per node after the first. The number is part of the
+    /// registration: every key's table has that many child slots, so a
+    /// tree of four leaves room for smaller programs and fewer of their
+    /// hashes than a tree of two.
+    pub fn register_tree_with(
+        step: Program,
+        join: Program,
+        start: Start,
+        children: usize,
     ) -> Result<Self, StepError> {
         if join.state_words() != 2 * step.state_words()
             || join.ports().state_out.len() != step.state_words()
@@ -949,11 +995,18 @@ impl Cycle {
                 "a join program takes two states and leaves one",
             ));
         }
+        if !matches!(children, 2 | 4) {
+            return Err(StepError::BadStatement(
+                "the fourth key of a tree takes two or four children",
+            ));
+        }
         let public = step.public_words().max(join.public_words());
         let (step, join) = (step.padded(public)?, join.padded(public)?);
+        let comb = join.clone().repeated(children - 1)?;
         let programs = Programs {
             step: &step,
             join: Some(&join),
+            shared: Some(&comb),
         };
         let (a, _) = leaf(
             programs,
@@ -964,7 +1017,7 @@ impl Cycle {
             Size::Wide.vars(),
         )
         .map_err(StepError::Verifier)?;
-        Self::settle(a.key, step, Some(join), start).map_err(StepError::Verifier)
+        Self::settle(a.key, step, Some(join), Some(comb), start).map_err(StepError::Verifier)
     }
 
     // Find the common message schedule of the leaf key and the keys that
@@ -974,13 +1027,16 @@ impl Cycle {
         mut base: Key,
         program: Program,
         join: Option<Program>,
+        shared: Option<Program>,
         start: Start,
     ) -> Result<Self, String> {
         let programs = Programs {
             step: &program,
             join: join.as_ref(),
+            shared: shared.as_ref(),
         };
         let form = programs.form();
+        let fan = programs.fan();
         let raw = base.spec.clone();
         let blank = vec![0; base.spec.dynamic_positions.len()];
         let mut shape = None;
@@ -1019,7 +1075,7 @@ impl Cycle {
                 })
                 .collect();
             let pool = match (gate, children.first()) {
-                (ck::Gate::Shared, Some(first)) => {
+                (ck::Gate::Shared(_), Some(first)) => {
                     Some(successor::dummy_pool(&first.key.pcs, children.len()))
                 }
                 _ => None,
@@ -1033,13 +1089,13 @@ impl Cycle {
             let base_id = base.spec.spec_digest();
             let ids = [base_id, [0; 50], [0; 50], [0; 50]];
             let mut next = node(step_gate, &[(&base, ck::LEAF, zero)], ids)?;
-            // The keys of two children in a tree: the Join, which verifies
-            // each child's own opening, and the fourth key, which verifies
-            // one opening of both children's tables.
+            // The keys of several children in a tree: the Join, which
+            // verifies each of two children's own opening, and the fourth
+            // key, which verifies one opening of all its children's tables.
             let mut pairs = vec![];
             if form.tree {
-                for gate in [ck::Gate::Join, ck::Gate::Shared] {
-                    let leaves = [(&base, ck::LEAF, zero), (&base, ck::LEAF, zero)];
+                for (gate, children) in [(ck::Gate::Join, 2), (ck::Gate::Shared(fan), fan)] {
+                    let leaves = vec![(&base, ck::LEAF, zero); children];
                     pairs.push(node(gate, &leaves, ids)?);
                 }
             }
@@ -1077,9 +1133,13 @@ impl Cycle {
                         (ck::Gate::Join, join, vec![s, j]),
                         (ck::Gate::Join, join, vec![j, l]),
                         (ck::Gate::Join, join, vec![f, s]),
-                        (ck::Gate::Shared, shared, vec![s, j]),
-                        (ck::Gate::Shared, shared, vec![f, l]),
                     ]);
+                    // The fourth key over children of every kind, in
+                    // every slot parity.
+                    for kinds in [[s, j, l, f], [f, l, j, s]] {
+                        let children = (0..fan).map(|i| kinds[i % 4]).collect();
+                        cases.push((ck::Gate::Shared(fan), shared, children));
+                    }
                 }
                 for (gate, key, children) in cases {
                     let mut check = node(gate, &children, ids)?;
@@ -1096,7 +1156,17 @@ impl Cycle {
                 for key in [&join_key, &shared_key].into_iter().flatten() {
                     Maps::check(key)?;
                 }
+                let code = |k: Option<&Key>| -> Result<Vec<u64>, String> {
+                    k.map_or(Ok(vec![]), |k| crate::key_weight::encode(&k.layout, &k.spec))
+                };
+                let codes = [
+                    code(Some(&base))?,
+                    code(Some(&step))?,
+                    code(join_key.as_ref())?,
+                    code(shared_key.as_ref())?,
+                ];
                 let maps = Maps {
+                    codes,
                     form,
                     base,
                     step,
@@ -1117,6 +1187,7 @@ impl Cycle {
                     maps,
                     program,
                     join,
+                    shared,
                     start,
                 });
             }
@@ -1154,13 +1225,11 @@ impl Cycle {
     }
 
     /// How many held nodes [`Self::join_shared`] takes, in a tree
-    /// registration: the arity of the fourth key's gate. Callers size
-    /// their batches by it; it is two today and is data of the gate.
+    /// registration: the children of the fourth key, which the
+    /// registration chose ([`Self::register_tree_with`]). Callers size
+    /// their batches by it.
     pub fn shared_arity(&self) -> Option<usize> {
-        self.maps
-            .shared
-            .as_ref()
-            .map(|_| ck::Gate::Shared.slots().len())
+        self.shared.as_ref().map(Program::children)
     }
 
     /// Table variables, public words, local query fields, transcript
@@ -1219,8 +1288,9 @@ impl Cycle {
         let (k, _) = self.maps.key(kind)?;
         let tree = k.layout.id("tree")?;
         let rows = wrap::rows(&k.layout, tree, &k.pcs).ok()?;
-        let program = match (kind, &self.join) {
-            (ck::JOIN | ck::SHARED, Some(join)) => join,
+        let program = match (kind, &self.join, &self.shared) {
+            (ck::JOIN, Some(join), _) => join,
+            (ck::SHARED, _, Some(comb)) => comb,
             _ => &self.program,
         };
         let c = program.capacity();
@@ -1564,6 +1634,7 @@ impl Cycle {
         Programs {
             step: &self.program,
             join: self.join.as_ref(),
+            shared: self.shared.as_ref(),
         }
     }
 
@@ -1831,18 +1902,22 @@ impl Cycle {
     }
 
     /// Join the nodes this prover still holds, [`Self::shared_arity`] of
-    /// them (two today) ([`Self::leaf_held`],
-    /// [`Self::advance_held`], [`Self::join_held`],
-    /// [`Self::join_shared_held`]) into one receipt of size
-    /// `left + right + 1`, under the fourth key of a tree registration
-    /// (kind 3). `witness` assigns every word of the join program and
-    /// starts at the first node's state followed by the second's, as in
-    /// [`Self::join`].
+    /// them ([`Self::leaf_held`], [`Self::advance_held`],
+    /// [`Self::join_held`], [`Self::join_shared_held`]), into one receipt
+    /// under the fourth key of a tree registration (kind 3). It states
+    /// what joining them in order states: the first with the second, the
+    /// result with the third, and so on, one application of the join
+    /// program per node after the first, so its size is the sum of the
+    /// nodes' sizes plus one per application. `witness` is the trace of
+    /// each application in order (`Program::trace`): the first starts at
+    /// the first node's state followed by the second's, as in
+    /// [`Self::join`], and each later one at the state the one before
+    /// leaves followed by the next node's.
     ///
     /// The children have no openings of their own: the new node verifies
-    /// their proofs and one opening of both their tables
-    /// ([`dsig_binfield::pcs::forest`]), which only a prover holding both
-    /// tables can make. So the children are consumed, and exist as
+    /// their proofs and one opening of all their tables
+    /// ([`dsig_binfield::pcs::forest`]), which only a prover holding every
+    /// table can make. So the children are consumed, and exist as
     /// receipts nowhere. The joined receipt is an ordinary receipt: a
     /// receiver decides it with [`Self::verify`], and it is a child of a
     /// later [`Self::advance`], [`Self::join`] or `join_shared`.
@@ -1863,13 +1938,13 @@ impl Cycle {
         seed: [u8; 32],
     ) -> Result<Held, StepError> {
         let program = self
-            .join
+            .shared
             .as_ref()
             .ok_or(StepError::BadStatement("cycle has no Join key"))?;
         if witness.len() != program.witness_words() {
             return Err(StepError::BadStatement("cycle witness length"));
         }
-        if Some(children.len()) != self.shared_arity() {
+        if children.len() != program.children() {
             return Err(StepError::BadStatement(
                 "the shared-opening Join takes as many held nodes as its gate has children",
             ));
@@ -1904,7 +1979,7 @@ impl Cycle {
             step: m.step_id,
             join: m.join_id,
             shared: m.shared_id,
-            gate: ck::Gate::Shared,
+            gate: ck::Gate::Shared(sizes.len()),
             children: &sizes,
             maps: Some(m),
             quotient: Some(&fill),

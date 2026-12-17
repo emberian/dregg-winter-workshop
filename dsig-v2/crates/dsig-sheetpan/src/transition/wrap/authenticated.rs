@@ -51,6 +51,10 @@ pub(super) struct PathLayout {
     /// authenticates: all three, or the first alone when the later stages
     /// belong to another slot of the same opening.
     pub trees: usize,
+    /// Slot variables of a draw's lane in the slot's fiber segment: eight
+    /// in a 24-variable segment, and seven in the 23-variable one of a
+    /// slot that authenticates the first tree alone.
+    pub slot_vars: usize,
 }
 
 impl PathLayout {
@@ -65,8 +69,13 @@ impl PathLayout {
         Self::build(heights, depths, DRAWS, compact, rows, 0, 3)
     }
 
+    /// Word variables of a draw's lane in the slot's fiber segment.
+    pub fn stride(self) -> usize {
+        self.slot_vars + 3
+    }
+
     /// The rows of the first `trees` trees of the opening in child slot
-    /// `slot`.
+    /// `slot`, from row `rows.base` on.
     pub fn for_params(
         p: &BinPcsParams,
         rows: Rows,
@@ -88,14 +97,14 @@ impl PathLayout {
         Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows, slot, trees))
     }
 
-    /// Keccak rows of one opening under `p`: the leaf blocks and the
-    /// path nodes of every draw.
-    pub fn rows(p: &BinPcsParams) -> Result<usize, String> {
+    /// Keccak rows of the first `trees` trees of one opening under `p`:
+    /// the leaf blocks and the path nodes of every draw.
+    pub fn rows(p: &BinPcsParams, trees: usize) -> Result<usize, String> {
         let rows = Rows {
             instances: 0,
             base: 0,
         };
-        Ok(Self::for_params(p, rows, 0, 3)?.extent())
+        Ok(Self::for_params(p, rows, 0, trees)?.extent())
     }
 
     // The leaf blocks and path nodes of the trees this slot authenticates.
@@ -119,7 +128,7 @@ impl PathLayout {
             blocks += (width + 1) / leaves::RATE + 1;
             blocks - 1
         });
-        let mut shape = Self {
+        Self {
             heights,
             depths,
             widths,
@@ -131,12 +140,9 @@ impl PathLayout {
             limit: rows.base,
             names: &SLOTS[slot],
             reads: 128 * slot,
-            trees: 3,
-        };
-        // Every slot's rows start a whole opening apart.
-        shape.base += slot * shape.extent();
-        shape.trees = trees;
-        shape
+            trees,
+            slot_vars: fold_arith::SLOT_VARS,
+        }
     }
 
     /// The transcripts end below the opening rows, and this opening's
@@ -166,6 +172,9 @@ pub(super) struct Slot {
     pub index: usize,
     /// The trees it authenticates, from stage 0.
     pub trees: usize,
+    /// Rows between the first opening row of the key (`Rows::base`) and
+    /// this slot's first.
+    pub offset: usize,
     /// The segment and word of its table's root.
     pub root: (SegId, usize),
     /// The segment holding the draws' fold coordinates. A slot that
@@ -192,7 +201,9 @@ pub(super) fn wire(
     slot: &Slot,
 ) -> Result<(), String> {
     let tree = layout.id("tree").ok_or("missing tree segment")?;
-    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?, slot.index, slot.trees)?;
+    let mut shape =
+        PathLayout::for_params(p, super::rows(layout, tree, p)?, slot.index, slot.trees)?;
+    shape.base += slot.offset;
     let heights = shape.heights;
     if !shape.compact {
         return Err("expected a compact opening".into());
@@ -214,6 +225,14 @@ pub(super) fn wire(
     let id = |s: &str| layout.id(s).unwrap();
     let route = id(shape.names.route);
     let affine = id(shape.names.affine);
+    // A draw's lane has 256 slots in a 24-variable fiber segment and 128
+    // in a 23-variable one, which holds the first tree's fibers alone.
+    shape.slot_vars = match (layout.segment(affine).vars, whole) {
+        (24, _) => fold_arith::SLOT_VARS,
+        (23, false) if slot.trees == 1 => fold_arith::SLOT_VARS - 1,
+        _ => return Err("fiber segment width".into()),
+    };
+    let stride = shape.stride();
     let data = layout.word_range(t.seg).start;
     if slot.pinned {
         // Drop only the inner roots. Each is absorbed in the transcript
@@ -264,7 +283,7 @@ pub(super) fn wire(
         t.alpha_word,
         6,
         affine,
-        fold_arith::ALPHA,
+        fold_arith::alpha(stride),
         3,
         p.total_folds(),
         5,
@@ -274,7 +293,7 @@ pub(super) fn wire(
         t.beta_word,
         3,
         affine,
-        fold_arith::BETA,
+        fold_arith::beta(stride),
         3,
         p.total_folds(),
         5,
@@ -283,7 +302,7 @@ pub(super) fn wire(
         link(
             affine,
             fold_arith::OUT[2] * 8,
-            fold_arith::STRIDE,
+            stride,
             id("reads"),
             8 * shape.reads,
             3,

@@ -1,7 +1,7 @@
 //! ThreeStage addressed leaf sponges. The route circuit bounds each index
 //! and the fold circuit supplies the same packed fiber as this hash. The
 //! caller runs TurboSHAKE12 over the whole tree segment, including paths.
-use super::fold_arith::{STRIDE, payload};
+use super::fold_arith::payload;
 use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordLin as W, StructWordRegion};
 use crate::unified::UnifiedStepSpec;
 use dsig_binfield::merkle::bin_leaf_addr;
@@ -38,9 +38,10 @@ pub(super) fn build(
     let f = layout.word_range(fibers);
     let r = layout.word_range(route);
     let instances = shape.instances;
+    let stride = shape.stride();
     if words.len() != layout.words()
         || k.len() != 2 * instances * 32
-        || f.len() != 128 << STRIDE
+        || f.len() != 128 << stride
         || r.len() != 128 * 32
         || (shape.last[shape.trees - 1] + 1) * shape.draws > instances.saturating_sub(shape.base)
     {
@@ -94,7 +95,7 @@ pub(super) fn build(
         spec.link_ranges.push(LinkRangeRule {
             src_seg: fibers,
             src_word_base: 0,
-            src_stride_log: STRIDE,
+            src_stride_log: stride,
             dst_seg: tree,
             dst_word_base: first * 32,
             dst_stride_log: 5,
@@ -132,7 +133,7 @@ pub(super) fn build(
                 a_stride_log: 5,
                 b_seg: fibers,
                 b_word_base: 0,
-                b_stride_log: STRIDE,
+                b_stride_log: stride,
                 c_seg: tree,
                 c_word_base: row * 32,
                 c_stride_log: 5,
@@ -171,7 +172,7 @@ pub(super) fn build(
         });
 
         for q in 0..shape.draws {
-            let src = f.start + (q << STRIDE);
+            let src = f.start + (q << stride);
             let index = words[r.start + 32 * q + stage + 1];
             words[r.start + 32 * q + ADDR + stage] = tag ^ index;
             let mut state = [0; 25];
@@ -226,7 +227,7 @@ fn check_leaf_blocks(shape: PathLayout) {
         };
         for (stage, width) in shape.widths.into_iter().enumerate() {
             words[r + 32 * q + 1 + stage] = base >> (shape.heights[0] - shape.heights[stage]);
-            let src = f + (q << STRIDE);
+            let src = f + (q << shape.stride());
             for i in 0..width {
                 words[src + payload(stage, i)] =
                     (src as u64 ^ ((i as u64) << 32)).wrapping_mul(0x9e3779b97f4a7c15);
@@ -269,7 +270,7 @@ fn check_leaf_blocks(shape: PathLayout) {
             }) * shape.draws;
         let last = super::TREE_BASE + shape.last[stage] * shape.draws;
         for q in 0..shape.draws {
-            let src = f + (q << STRIDE);
+            let src = f + (q << shape.stride());
             let bytes: Vec<_> = (0..width)
                 .flat_map(|i| words[src + payload(stage, i)].to_le_bytes())
                 .collect();
@@ -280,7 +281,7 @@ fn check_leaf_blocks(shape: PathLayout) {
             assert_eq!(actual, bin_hash_leaf(stage as u64, addr, &bytes));
         }
         let q = shape.draws - 1;
-        let from = f + (q << STRIDE);
+        let from = f + (q << shape.stride());
         let tail = k + (last + q) * 32;
         for pos in [
             from + payload(stage, 0),
