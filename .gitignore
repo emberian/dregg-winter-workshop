@@ -324,6 +324,7 @@ dreggference/web/public/*.wasm
 /dsig-v2/crates/dsig-slab/descriptors/sha256_compress.arxp
 /dsig-v2/crates/dsig-slab/descriptors/sha256_one_block.slcl
 /dsig-v2/crates/dsig-slab/descriptors/sha256_one_block_packed.slcl
+/dsig-v2/crates/dsig-slab/descriptors/sha256_mixed_pair.slcl
 /dsig-v2/crates/dsig-slab/descriptors/sha512_compress.arxp
 /panzk/crates/panzk-zkvm/descriptors/futamura_membrane_dark_fba_h10.slbc
 /panzk/crates/panzk-zkvm/descriptors/futamura_membrane_lcnf_multiblock_xor_eq.slbc

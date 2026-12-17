@@ -10,7 +10,8 @@ import Dsig.Compiler.ArxSkip
 compression with public outputs, `SlabArx.sha256OneBlock_sound` through
 `SlabCall.ofSlabArx_sat`), the same compression as a packed call
 `sha256_one_block_packed.slcl` (`SlabCall.sha256OneBlockPacked`, two values a port word,
-`SlabCall.sha256OneBlockPacked_sound`), and prints each file's size and its advice words per instance; and
+`SlabCall.sha256OneBlockPacked_sound`), both in one circuit `sha256_mixed_pair.slcl`
+(`SlabCall.sha256MixedPair`, `SlabCall.sha256MixedPair_sound`), and prints each file's size and its advice words per instance; and
 `arx_skip.params` (`ArxSkip.paramsBytes`: `θ` and the pinned low row coordinates of the
 zerocheck, whose weights `ArxSkip.pinned_independent` proves `GF(2)`-independent). -/
 
@@ -24,6 +25,9 @@ def artifacts : List (String × ByteArray × Nat) :=
       Dsig.Curves.Sha256Arx.prog.adviceWords),
     ("sha256_one_block_packed.slcl",
       Dsig.Compiler.SlabCall.encode Dsig.Compiler.SlabCall.sha256OneBlockPacked,
+      Dsig.Curves.Sha256Arx.prog.adviceWords),
+    ("sha256_mixed_pair.slcl",
+      Dsig.Compiler.SlabCall.encode Dsig.Compiler.SlabCall.sha256MixedPair,
       Dsig.Curves.Sha256Arx.prog.adviceWords) ]
 
 def main (args : List String) : IO UInt32 := do
