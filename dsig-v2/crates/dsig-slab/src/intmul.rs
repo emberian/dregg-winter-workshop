@@ -626,15 +626,13 @@ impl IntMulCo {
         &self.rows[x * rw..(x + 1) * rw]
     }
 
-    /// Fill the mask segment with the run's `b_bits` random field elements. In the transparent
-    /// mode any content is sound (the masks then hide nothing); the hiding mode needs them uniform.
+    /// Fill the mask segment with random words. The run's `b_bits` masks are the first 320 bits
+    /// of its first `b_bits` 512-bit slots; no check reads the other bits, which are random too so
+    /// that the segment is uniform as a whole. In the transparent mode any content is sound (the
+    /// masks then hide nothing); the hiding mode needs them uniform.
     pub fn fill_mask(&self, layout: &Layout, table_words: &mut [u64], rng: &mut XofRng) {
-        let words = &mut table_words[layout.word_range(self.mask)];
-        words.fill(0);
-        for i in 0..self.shape.b_bits {
-            for l in 0..5 {
-                words[8 * i + l] = rng.next_u64();
-            }
+        for word in &mut table_words[layout.word_range(self.mask)] {
+            *word = rng.next_u64();
         }
     }
 
