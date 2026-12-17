@@ -1,5 +1,5 @@
 import "./receipt-r1.css";
-import { verifyReceipt, type Envelope, type Receipt } from "./native-r1-receipt";
+import { settlementSummary, verifyReceipt, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";
 import example from "./native-r1-example.json";
 import type { R1Handoff } from "./receipt-handoff";
@@ -120,10 +120,9 @@ export function mountR1Receipt(
       el("legs").append(row);
     }
     el("summary").textContent = (settled
-      ? "Each group covers 24 projections. Only the final cumulative voucher per worker counts."
+      ? "Each group covers 24 projections. Only the final cumulative voucher per channel counts."
       : "The hold expired without a paid group. The buyer recovered the full deposit.") +
-      " Buyer " + (receipt.remaining + paid) + " → " + receipt.remaining +
-      " · Vault " + receipt.before + " → " + receipt.after + ".";
+      " Buyer " + (receipt.remaining + paid) + " → " + receipt.remaining + ". " + settlementSummary(receipt);
     el("trust").textContent = trust;
     el("key").textContent = envelope.public_key;
     el("model").textContent = receipt.model_sha256;

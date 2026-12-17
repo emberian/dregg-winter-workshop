@@ -1,5 +1,6 @@
 // Node 24 + Chrome. Use the native R1 environment, including MARKET_NODE.
 // node scripts/native-r1-check.mjs dist PRIVATE_ROOT [--reopen] [--refund]
+// Set DREGG_R1_RETAIN=1 for a local order with shielded worker earnings.
 // The order survives the test. Chrome's scratch profile and downloads do not.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -22,6 +23,9 @@ assert(process.env.MARKET_NODE && process.argv.length === 4 + Number(existing) +
   "set MARKET_NODE and pass DIST PRIVATE_ROOT [--reopen] [--refund]");
 const dist = resolve(process.argv[2]), root = resolve(process.argv[3]);
 if (!existing) await mkdir(root, { mode: 0o700 });
+const retained = !refund && (existing
+  ? (await readFile(resolve(root, "order/settlement.mode"))).equals(Buffer.of(3))
+  : process.env.DREGG_R1_RETAIN === "1");
 const tmp = await mkdtemp(resolve(tmpdir(), "fi-r1-check-"));
 // DevTools uses anonymous pipes. Deny off-host requests even from workers.
 const chrome = spawn(process.env.CHROME || "google-chrome", [
@@ -154,10 +158,11 @@ async function native(reopen, crash = false) {
     assert(file, "receipt download");
     const envelope = JSON.parse(await readFile(resolve(downloadPath, file), "utf8"));
     assert.equal(envelope.public_key, pin);
-    const { status, legs, before, after, remaining } = JSON.parse(envelope.payload);
+    const { status, legs, before, after, remaining, settlement } = JSON.parse(envelope.payload);
+    assert.equal(settlement, retained ? "local_worker_retained" : undefined);
     assert.deepEqual({ status, before, after, remaining }, refund
       ? { status: "refunded", before: 250, after: 250, remaining: 140 }
-      : { status: "settled", before: 250, after: 242, remaining: 132 });
+      : { status: "settled", before: 250, after: retained ? 250 : 242, remaining: 132 });
     assert.equal(legs.reduce((sum, leg) => sum + leg.ticks, 0), refund ? 0 : 4);
     if (refund) assert.equal(legs[0].refund, 10);
     console.log({ reopen, elapsed, tokens, legs, before, after, remaining, receiptBytes: Buffer.byteLength(JSON.stringify(envelope)) });
@@ -190,6 +195,13 @@ async function checkFile(url, first, screenshots) {
   await wait(`$('[data-r1-proof]').checkVisibility() && $('[data-r1-key]').textContent === "${first.pin}"`);
   assert.equal(await js("$('[data-r1-total]').textContent"), refund ? "0 units" : "8 units");
   assert.equal(await js("location.hash"), "#buy/native");
+  const summary = refund ? /vault stayed at 250/ : retained ? /shielded notes/ : /withdrew 8 units/;
+  assert.match(await js("$('[data-r1-basis]').textContent"), summary);
+  await js("$('[data-r1-activity]').click()");
+  await wait(`$('[data-r1-receipt]')?.dataset.state === "verified"`);
+  assert.equal(await js("$('#receipt-r1-key').textContent"), first.pin);
+  assert.equal(await js("$('#receipt-r1-trust').textContent"), "Expected key matched");
+  assert.match(await js("$('#receipt-r1-summary').textContent"), summary);
   assert.equal(outside, 0, "off-host HTTP requests");
   await close();
 }

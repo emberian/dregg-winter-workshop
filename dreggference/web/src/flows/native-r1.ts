@@ -1,6 +1,6 @@
 import "../native-r1.css";
 import { r1Rows } from "./native-r1-plan";
-import { checkDelivery, verifyReceipt, type Delivery, type Envelope, type Receipt } from "./native-r1-receipt";
+import { checkDelivery, settlementSummary, verifyReceipt, type Delivery, type Envelope, type Receipt } from "./native-r1-receipt";
 import { exampleKey } from "./native-r1-pin";
 import { viewR1InActivity, type R1Handoff } from "./receipt-handoff";
 import example from "./native-r1-example.json";
@@ -48,6 +48,8 @@ function launcher() {
       <button type="button" data-copy="buy">Copy command</button>
       <span role="status"></span>
     </div>
+    <p>For local Everyday80 workshop workers, prefix the command with <code>DREGG_R1_RETAIN=1</code>
+      to keep earnings in the shielded pool for later spending. By default, workers withdraw at close.</p>
     <p>Use the same private directory to reopen this order and a new directory for another purchase. Prompt and output stay on the buyer’s host.
       Bring back only the signed receipt.</p>
   </section>`;
@@ -215,10 +217,10 @@ function terms(panel: HTMLElement, receipt?: Receipt) {
   list.innerHTML = item("Buyer at start", receipt.remaining + paid) +
     receipt.legs.map((leg, i) =>
       item(i ? "Replacement hold" : "Initial hold", leg.capacity * price) +
-      item(`Worker ${leg.worker} paid`, leg.paid) + item("Returned to buyer", leg.refund)).join("") +
+      item(`Worker ${leg.worker} ${receipt.settlement ? "retained" : "paid"}`, leg.paid) + item("Returned to buyer", leg.refund)).join("") +
     item("Buyer at close", receipt.remaining) + item("Total paid", `${paid} units`, true);
   note.textContent = (split ? "Each worker has a separate hold. " : "") +
-    `The local vault went from ${receipt.before} to ${receipt.after} units. No public chain transaction took place.`;
+    settlementSummary(receipt) + " No public chain transaction took place.";
 }
 
 const bytes = (value: string) => new TextEncoder().encode(value).byteLength;
