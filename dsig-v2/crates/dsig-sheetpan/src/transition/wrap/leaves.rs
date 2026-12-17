@@ -276,8 +276,7 @@ fn check_leaf_blocks(shape: PathLayout) {
                 .collect();
             let addr = words[r + 32 * q + 1 + stage];
             let output = k + (last + q + INSTANCES) * 32;
-            let mut actual = [0; 48];
-            squeeze_bin_digest(words[output..output + 25].try_into().unwrap(), &mut actual);
+            let actual = squeeze_bin_digest(words[output..output + 25].try_into().unwrap(), dsig_binfield::merkle::DigestWidth::W48);
             assert_eq!(actual, bin_hash_leaf(dsig_binfield::merkle::DigestWidth::W48, stage as u64, addr, &bytes));
         }
         let q = shape.draws - 1;
