@@ -257,7 +257,7 @@ def hashesOf (es : List (Entry H)) : List Port :=
 
 /-- **A table of classes for one home.** The facts are about the table's small numbers and
 syntax, each decided where the table is made: the home tags are distinct words (`tags`,
-`tags_lt`), class words are distinct and not `0` (`xs`, `xs_pos`), the home's cells fit the
+`tags_lt`), class words are distinct words and not `0` (`xs`, `xs_pos`), the home's cells fit the
 compiler (`cells_lt`), the header fits (`hdr_le`), and the moved hash ports read no tag and fit
 the home (`ports_tag`, `hashes_fit`). -/
 structure Table (H : Home) : Type 1 where
@@ -265,8 +265,8 @@ structure Table (H : Home) : Type 1 where
   hdr : Nat
   tags : (tagsOf es).Nodup
   tags_lt : ∀ t ∈ tagsOf es, t < 2 ^ 64
-  xs : (es.map fun e => e.L.X).Nodup
-  xs_pos : ∀ e ∈ es, 0 < e.L.X
+  xs : (es.map fun e => (BitVec.ofNat 64 e.L.X : W)).Nodup
+  xs_pos : ∀ e ∈ es, (BitVec.ofNat 64 e.L.X : W) ≠ 0
   cells_lt : 1 + H.K + H.R < 2 ^ 61
   hdr_le : hdr ≤ 1 + H.K + H.R + 1
   ports_tag : ∀ e ∈ es, ∀ q ∈ e.cl.hashes, (∀ s ∈ q.input, s ≠ .arg 0) ∧ ∀ i ∈ q.output, i ≠ 0
