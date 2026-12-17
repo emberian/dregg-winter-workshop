@@ -20,10 +20,12 @@
 //! verifier checks each against the bound and takes the MAC bits as their parities. For `γ`
 //! drawn after them, `Σ_c γ_c S_c = ⟨W, V_D⟩` is one more linear claim in `V_D`'s opening, with
 //! `W` the [`ChainTerm`] of the `γ`-combined lift, whose fold the verifier computes per digit
-//! (`O(log n)` vectors of 128 entries). Unless the challenges fall in a set of `128 R / |S|`
-//! (`lin_count`), every `S_c` equals the committed string's sum modulo `p`, and both are below
-//! `p`, so over the integers (`parity_of_eq`, `link_bits`). The link reveals the sums, so it does
-//! not hide the linked bits; there is no mask.
+//! (`O(log n)` vectors of 128 entries; `Dsig.Sidecar.SuccinctChain.foldAll_chain`, and
+//! `chainBlock_weight` for [`chain_term`]'s weights being the lift). Unless `γ` falls in a set of
+//! at most `|S|^(128 R - 1)` (`lin_modP`), every `S_c` equals the committed string's sum modulo
+//! `p`, and both are below `p`, so over the integers (`parity_of_eq`, `link_bits_revealed`;
+//! `link_sound` composes the whole link). The link reveals the sums, so it does not hide the
+//! linked bits; there is no mask.
 
 use dsig_field::Transcript;
 use dsig_field::keccak::{DOMAIN_IDEAL_ORACLE, turboshake256};
@@ -43,7 +45,7 @@ pub const fn reps(profile: CircleP256Profile) -> usize {
 }
 
 /// `2^7 · 129^k`, the bound on every sum `S_c` (`ParityLink.lift_sum_le`); below `2^105` for
-/// `k ≤ 14`, so far below the sidecar's primes (`ParityLink.widths_fit`).
+/// `k ≤ 14`, so far below the sidecar's primes (`ParityLink.bound_lt_secpP`).
 pub fn sum_bound(k: usize) -> u128 {
     assert!(k <= 14, "at most 2^21 positions");
     (0..k).fold(1u128 << 7, |b, _| b * 129)
@@ -156,7 +158,7 @@ fn lift(cols: &[u128; 128], v: &[u128; 128]) -> [u128; 128] {
     out
 }
 
-/// `S_c = Σ_p x_p Ã(p)[c]` for every `c` (`< 2^127` by `q_bits`): the integer lift summed
+/// `S_c = Σ_p x_p Ã(p)[c]` for every `c` (at most [`sum_bound`]): the integer lift summed
 /// digit by digit from the lowest, as the MAC is.
 pub fn parity_sums(betas: &[u128], blocks: &[u128]) -> [u128; 128] {
     let mut level: Vec<Option<Box<[u128; 128]>>> = blocks
