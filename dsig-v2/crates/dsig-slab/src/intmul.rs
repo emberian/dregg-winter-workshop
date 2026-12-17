@@ -808,9 +808,10 @@ pub enum IntMulError {
 enum Rows {
     /// [`SumShape::row_words`] word indices of the segment per row.
     Listed(Vec<u32>),
-    /// `2^log_n` rows; row `x` names word `base + x 2^stride_vars + t` for every offset `t` of
-    /// `template` (each below `2^stride_vars`); `base` is a multiple of `2^(stride_vars + log_n)`.
-    Strided { template: Vec<u32>, base: u64, stride_vars: usize },
+    /// `P` template rows over `2^inst_vars` instances: row `p 2^inst_vars + x` names word
+    /// `base + x 2^stride_vars + t` for every offset `t` of template row `p` (each below
+    /// `2^stride_vars`); `base` is a multiple of `2^(stride_vars + inst_vars)`.
+    Strided { template: Vec<u32>, base: u64, stride_vars: usize, inst_vars: usize },
 }
 
 /// Sum rows over the words of segment `seg`, in place, with the mask segment `mask`
@@ -987,13 +988,14 @@ impl IntMulCo {
         Self::build(layout, seg, mask, shape, plan, Rows::Listed(rows), count, max, &buf)
     }
 
-    /// `count` rows of `shape` laid out by one template: row `x` names the words
-    /// `base + x stride + t` of segment `seg` for the offsets `t` of `template`
-    /// (`shape.row_words()` of them, in the order of [`SumShape::runs`]). The rows of `count`
-    /// instances of one program in a segment of instance slots. `stride` and `count` are powers
-    /// of two, every offset is below `stride`, and `base` is a multiple of `stride * count`. The
-    /// verifier evaluates the gather's word weights in closed form, in time independent of
-    /// `count`, and binds the template rather than every row.
+    /// The rows of `count` instances of one program in a segment of instance slots: `template`
+    /// is `P` rows of `shape.row_words()` word offsets each (in the order of
+    /// [`SumShape::runs`]), and instance `x` has, for every template row `p`, the row naming the
+    /// words `base + x stride + t` of segment `seg` for the offsets `t` of row `p` (row number
+    /// `p count + x`). `stride` and `count` are powers of two, every offset is below `stride`,
+    /// and `base` is a multiple of `stride * count`. The verifier evaluates the gather's word
+    /// weights in closed form, in time linear in the template and independent of `count`, and
+    /// binds the template rather than every row.
     #[allow(clippy::too_many_arguments)]
     pub fn strided(
         layout: &Layout,
@@ -1006,7 +1008,8 @@ impl IntMulCo {
         count: usize,
     ) -> Result<Self, IntMulError> {
         let plan = Plan::new(&shape);
-        if template.len() != plan.row_words
+        if template.is_empty()
+            || !template.len().is_multiple_of(plan.row_words)
             || !stride.is_power_of_two()
             || !count.is_power_of_two()
             || template.iter().any(|&t| u64::from(t) >= stride)
@@ -1027,7 +1030,9 @@ impl IntMulCo {
             buf.extend_from_slice(&t.to_le_bytes());
         }
         let max = base + block - 1;
-        Self::build(layout, seg, mask, shape, plan, Rows::Strided { template, base, stride_vars }, count, max, &buf)
+        let inst_vars = count.trailing_zeros() as usize;
+        let rows = count * (template.len() / plan.row_words);
+        Self::build(layout, seg, mask, shape, plan, Rows::Strided { template, base, stride_vars, inst_vars }, rows, max, &buf)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1070,7 +1075,10 @@ impl IntMulCo {
         }
         match &self.rows {
             Rows::Listed(rows) => Some(rows[x * self.plan.row_words + k]),
-            Rows::Strided { template, base, stride_vars } => Some((*base + ((x as u64) << stride_vars) + u64::from(template[k])) as u32),
+            Rows::Strided { template, base, stride_vars, inst_vars } => {
+                let (p, i) = (x >> inst_vars, x & ((1 << inst_vars) - 1));
+                Some((*base + ((i as u64) << stride_vars) + u64::from(template[p * self.plan.row_words + k])) as u32)
+            }
         }
     }
 
@@ -1208,25 +1216,32 @@ impl IntMulCo {
         omega
     }
 
-    /// `Omega~(rho_w)` from the same data, for the verifier. For strided rows, with word
-    /// `w = base + x 2^s + t`, `eq(rho_w, w) = eq(rho_lo, t) eq(rho_mid, x) eq(rho_hi, base >> (s + n))`
-    /// and `sum_x eq(r, x) eq(rho_mid, x) = eq(r, rho_mid)`: a sum over the template only.
+    /// `Omega~(rho_w)` from the same data, for the verifier. For strided rows, row `p 2^n + x`
+    /// names `w = base + x 2^s + t`, so `eq(rho_w, w) = eq(rho_lo, t) eq(rho_mid, x)
+    /// eq(rho_hi, base >> (s + n))`, and with the row point split `(r_lo, r_hi)` as the row,
+    /// `sum_x eq(r_lo, x) eq(rho_mid, x) = eq(r_lo, rho_mid)`: a sum over the template only.
     fn gather_weight_at(&self, points: [&[BinExt]; 3], zeta: &[BinExt], eta: BinExt, rho_w: &[BinExt]) -> BinExt {
-        if let Rows::Strided { template, base, stride_vars } = &self.rows {
-            let (s, n) = (*stride_vars, self.log_n);
+        if let Rows::Strided { template, base, stride_vars, inst_vars } = &self.rows {
+            let (s, n, rw) = (*stride_vars, *inst_vars, self.plan.row_words);
             let (lo, rest) = rho_w.split_at(s);
             let (mid, hi) = rest.split_at(n);
             let high = base >> (s + n);
             let at_hi = hi.iter().enumerate().fold(BinExt::ONE, |acc, (i, &r)| acc * if (high >> i) & 1 == 1 { r } else { BinExt::ONE ^ r });
             let eq_lo = eq_table(lo);
-            let side = points.map(|p| eq_eval(p, mid));
+            // Per side, `eq(r_lo, rho_mid)` and the weights `eq(r_hi, p)` of the template rows.
+            let side = points.map(|p| eq_eval(&p[..n], mid));
+            let tmpl = points.map(|p| eq_table(&p[n..]));
             let mut acc = BinExt::ZERO;
             let mut coef = BinExt::ONE;
             for (run, sd) in self.plan.runs() {
                 let z = eq_table(&zeta[..slot_vars(run.words)]);
                 let mut sum = BinExt::ZERO;
-                for (u, &zu) in z.iter().enumerate().take(run.words) {
-                    sum ^= zu * eq_lo[template[run.off + u] as usize];
+                for (p, row) in template.chunks_exact(rw).enumerate() {
+                    let mut part = BinExt::ZERO;
+                    for (u, &zu) in z.iter().enumerate().take(run.words) {
+                        part ^= zu * eq_lo[row[run.off + u] as usize];
+                    }
+                    sum ^= tmpl[sd as usize][p] * part;
                 }
                 acc ^= coef * side[sd as usize] * sum;
                 coef *= eta;
@@ -2723,7 +2738,9 @@ mod tests {
     /// `count` instances of 8-word slots at a base: slot words `[a, b, lo, hi]` at offsets 1, 4,
     /// 6, 7, the rest of each slot random.
     fn strided_instance(count: usize, base: u64, seed: u8) -> (Layout, IntMulCo, Vec<u64>) {
-        let template = vec![1u32, 4, 6, 7];
+        // Two products per instance: `[a, b, lo, hi]` at offsets 1, 4, 6, 7 and at 0, 2, 3, 5,
+        // the second of the low words.
+        let template = vec![1u32, 4, 6, 7, 0, 2, 3, 5];
         let word_vars = (base as usize + 8 * count).next_power_of_two().trailing_zeros() as usize;
         let layout = Layout::new(&[("w", 6 + word_vars), ("mask", MulShape::WORD.mask_segment_vars())]).unwrap();
         let co = IntMulCo::strided(&layout, "w", "mask", MulShape::WORD.into(), template.clone(), base, 8, count).unwrap();
@@ -2735,11 +2752,15 @@ mod tests {
         }
         for x in 0..count {
             let at = seg + base as usize + 8 * x;
-            let (a, b) = (words[at + 1], words[at + 4]);
-            let p = mul_words(&[a], &[b]);
+            let p = mul_words(&[words[at + 1]], &[words[at + 4]]);
             words[at + 6] = p[0];
             words[at + 7] = p[1];
-            assert_eq!(co.row(x), template.iter().map(|&t| (base + 8 * x as u64) as u32 + t).collect::<Vec<_>>());
+            let q = mul_words(&[words[at]], &[words[at + 2]]);
+            words[at + 3] = q[0];
+            words[at + 5] = q[1];
+            for (k, row) in template.chunks_exact(4).enumerate() {
+                assert_eq!(co.row(k * count + x), row.iter().map(|&t| (base + 8 * x as u64) as u32 + t).collect::<Vec<_>>());
+            }
         }
         co.fill_mask(&layout, &mut words, &mut rng);
         (layout, co, words)
