@@ -467,15 +467,15 @@ theorem absorbs_append : ∀ (es₁ es₂ : List Event), absorbs (es₁ ++ es₂
 
 section Schedule
 
-variable (p : List (BitVec 64) → List (BitVec 64)) (A : Nat → BitVec 64)
+variable (p : List (BitVec 64) → List (BitVec 64)) (A : Nat → BitVec 64) (st0 : List (BitVec 64))
 
-/-- The duplex model and the cursor agree, given the calls `calls` made so far
-and the stream `A` of absorbed words: the model's state is the state after
-`calls`, its pending block is the words of `A` after those `calls` absorbed,
+/-- The duplex model and the cursor agree, given the start state `st0`, the
+calls `calls` made so far and the stream `A` of absorbed words: the model's
+state is the state after `calls` from `st0`, its pending block is the words of `A` after those `calls` absorbed,
 the cursor's counters count them, and while squeezing the last call is drawn
 from and both read its rate at the same position. -/
 structure Inv (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) : Prop where
-  state : d.state = stateOf p calls A
+  state : d.state = stateFrom p A calls st0 0
   pending : d.pending = (List.range c.pend).map fun i => A (absorbed calls + i)
   pend_le : c.pend ≤ 16
   apos : c.apos = absorbed calls + c.pend
@@ -494,11 +494,21 @@ theorem padBlock_congr (st : List (BitVec 64)) (f g : Nat → BitVec 64) (len : 
   · rw [ite_eq_left hi, ite_eq_left hi, h i hi]
   · rw [ite_eq_right hi, ite_eq_right hi]
 
-theorem stateOf_snoc (calls : List (Nat × Bool)) (len : Nat) (sq : Bool) :
-    stateOf p (calls ++ [(len, sq)]) A = p (padBlock (stateOf p calls A) (fun i => A (absorbed calls + i)) len) := by
-  unfold stateOf
+theorem stateFrom_snoc (calls : List (Nat × Bool)) (len : Nat) (sq : Bool) :
+    stateFrom p A (calls ++ [(len, sq)]) st0 0 =
+      p (padBlock (stateFrom p A calls st0 0) (fun i => A (absorbed calls + i)) len) := by
   rw [stateFrom_append]
   simp [stateFrom]
+
+/-- The words a drawn-from call appended to a table draws are its state's rate words. -/
+theorem squeezedFrom_last (pre : List (Nat × Bool)) (len i : Nat) (hi : i < 17) :
+    squeezedFrom p A (pre ++ [(len, true)]) st0 0 0 (17 * drawn pre + i) =
+      (stateFrom p A (pre ++ [(len, true)]) st0 0).getD i 0#64 := by
+  rw [squeezedFrom_append_hi p A pre _ _ 0 0 _ (by omega), stateFrom_append]
+  simp only [squeezedFrom, stateFrom, Nat.zero_add]
+  rw [ite_eq_left ⟨trivial, by omega, by omega⟩]
+  congr 1
+  omega
 
 theorem call_pending (st : List (BitVec 64)) (n : Nat) (f : Nat → BitVec 64) :
     Duplex.call p st ((List.range n).map f) = p (padBlock st f n) := by
@@ -509,7 +519,7 @@ theorem call_pending (st : List (BitVec 64)) (n : Nat) (f : Nat → BitVec 64) :
   intro i hi
   simp [List.getD_eq_getElem?_getD, hi]
 
-theorem inv_new : Inv p A Duplex.new {} [] where
+theorem inv_new : Inv p A st0 ⟨st0, [], false, 0⟩ {} [] where
   state := rfl
   pending := rfl
   pend_le := by decide
@@ -535,9 +545,9 @@ theorem drawn_snoc (calls : List (Nat × Bool)) (x : Nat × Bool) :
   rw [drawn_append]; cases h : x.2 <;> simp [drawn, h]
 
 /-- One absorbed word. -/
-theorem inv_absorb (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A d c calls) (w : BitVec 64)
+theorem inv_absorb (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A st0 d c calls) (w : BitVec 64)
     (hw : A c.apos = w) :
-    Inv p A (d.absorb p w) c.absorb.1 (calls ++ c.absorb.2) ∧ c.absorb.1.apos = c.apos + 1 := by
+    Inv p A st0 (d.absorb p w) c.absorb.1 (calls ++ c.absorb.2) ∧ c.absorb.1.apos = c.apos + 1 := by
   obtain ⟨hst, hpe, hle, hap, hsq, hsp, hpos, hsb, h16⟩ := h
   cases hc : c.squeezing
   · by_cases hp : c.pend = 16
@@ -548,7 +558,7 @@ theorem inv_absorb (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : I
         simp [Duplex.absorb, hsq, hc, hl]
       rw [hca, hda]
       refine ⟨⟨?_, ?_, by simp, ?_, by simp [hsq, hc], by simp [hc], by simp [hc], ?_, ?_⟩, rfl⟩
-      · rw [stateOf_snoc, hpe, call_pending, hst, hp]
+      · rw [stateFrom_snoc, hpe, call_pending, hst, hp]
       · simp only [absorbed_snoc, List.range_one, List.map_cons, List.map_nil, Nat.add_zero]
         rw [← hw, hap, hp]
       · simp only [absorbed_snoc]; omega
@@ -574,9 +584,9 @@ theorem inv_absorb (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : I
     rw [← hw, hap, hp, Nat.add_zero]
 
 /-- One drawn word: the model's word is `squeezed` at the cursor's offset. -/
-theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A d c calls) :
-    Inv p A (d.draw p).2 c.draw.2.1 (calls ++ c.draw.2.2) ∧
-      (d.draw p).1 = squeezed p (calls ++ c.draw.2.2) A c.draw.1 ∧
+theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A st0 d c calls) :
+    Inv p A st0 (d.draw p).2 c.draw.2.1 (calls ++ c.draw.2.2) ∧
+      (d.draw p).1 = squeezedFrom p A (calls ++ c.draw.2.2) st0 0 0 c.draw.1 ∧
       c.draw.1 < 17 * drawn (calls ++ c.draw.2.2) ∧ c.draw.2.1.apos = c.apos := by
   obtain ⟨hst, hpe, hle, hap, hsq, hsp, hpos, hsb, h16⟩ := h
   cases hc : c.squeezing
@@ -586,15 +596,15 @@ theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv
     have hdd : d.draw p = ((Duplex.call p d.state d.pending).getD 0 0#64,
         { d with state := Duplex.call p d.state d.pending, pending := [], squeezing := true, pos := 1 }) := by
       simp [Duplex.draw, hsq, hc]
-    have hS : Duplex.call p d.state d.pending = stateOf p (calls ++ [(c.pend, true)]) A := by
-      rw [stateOf_snoc, hpe, call_pending, hst]
+    have hS : Duplex.call p d.state d.pending = stateFrom p A (calls ++ [(c.pend, true)]) st0 0 := by
+      rw [stateFrom_snoc, hpe, call_pending, hst]
     rw [hcd, hdd, hS]
     dsimp only
     refine ⟨⟨rfl, by simp, by simp, ?_, by simp, by simp, fun _ => ⟨rfl, by simp, calls, c.pend, rfl⟩, ?_,
       len16_snoc calls _ h16 hle⟩, ?_, ?_, rfl⟩
     · simp only [absorbed_snoc]; omega
     · simp [drawn_snoc, hsb]
-    · have := squeezed_last p A calls c.pend 0 (by decide)
+    · have := squeezedFrom_last p A st0 calls c.pend 0 (by decide)
       rw [Nat.add_zero] at this
       rw [hsb, this]
     · rw [drawn_snoc, hsb]; simp
@@ -607,8 +617,8 @@ theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv
       have hdd : d.draw p = ((Duplex.call p d.state []).getD 0 0#64,
           { d with state := Duplex.call p d.state [], pos := 1 }) := by
         simp [Duplex.draw, hsq, hc, hdp, h17]
-      have hS : Duplex.call p d.state [] = stateOf p (calls ++ [(0, true)]) A := by
-        rw [stateOf_snoc, show ([] : List (BitVec 64)) = (List.range 0).map fun i => A (absorbed calls + i) from rfl,
+      have hS : Duplex.call p d.state [] = stateFrom p A (calls ++ [(0, true)]) st0 0 := by
+        rw [stateFrom_snoc, show ([] : List (BitVec 64)) = (List.range 0).map fun i => A (absorbed calls + i) from rfl,
           call_pending, hst]
       rw [hcd, hdd, hS]
       dsimp only
@@ -617,7 +627,7 @@ theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv
       · simp [hpe0, hp]
       · simp only [absorbed_snoc]; rw [hap, hp]
       · simp [drawn_snoc, hsb]
-      · have := squeezed_last p A calls 0 0 (by decide)
+      · have := squeezedFrom_last p A st0 calls 0 0 (by decide)
         rw [Nat.add_zero] at this
         rw [hsb, this]
       · rw [drawn_snoc, hsb]; simp
@@ -629,12 +639,12 @@ theorem inv_draw (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv
       dsimp only
       have hsb' : c.sblocks = drawn pre + 1 := by rw [hsb, hpre, drawn_snoc]; rfl
       refine ⟨⟨hst, hpe, hle, hap, hsq, hsp, fun _ => ⟨rfl, by simp; omega, pre, len, hpre⟩, hsb, h16⟩, ?_, ?_, rfl⟩
-      · rw [hst, hpre, hsb', Nat.add_sub_cancel, squeezed_last p A pre len c.spos (by omega)]
+      · rw [hst, hpre, hsb', Nat.add_sub_cancel, squeezedFrom_last p A st0 pre len c.spos (by omega)]
       · rw [← hsb]; omega
 
 /-- One alignment. -/
-theorem inv_align (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A d c calls) :
-    Inv p A (d.align p) c.align.1 (calls ++ c.align.2) ∧ c.align.1.apos = c.apos := by
+theorem inv_align (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : Inv p A st0 d c calls) :
+    Inv p A st0 (d.align p) c.align.1 (calls ++ c.align.2) ∧ c.align.1.apos = c.apos := by
   obtain ⟨hst, hpe, hle, hap, hsq, hsp, hpos, hsb, h16⟩ := h
   have hl : d.pending.length = c.pend := by rw [hpe, List.length_map, List.length_range]
   by_cases hf : c.squeezing = false ∧ c.pend > 0
@@ -644,7 +654,7 @@ theorem inv_align (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)) (h : In
       simp [Duplex.align, hsq, hf.1, hl, hf.2]
     rw [hca, hda]
     refine ⟨⟨?_, by simp, by simp, ?_, rfl, by simp, by simp, ?_, len16_snoc calls _ h16 hle⟩, rfl⟩
-    · rw [stateOf_snoc, hpe, call_pending, hst]
+    · rw [stateFrom_snoc, hpe, call_pending, hst]
     · simp only [absorbed_snoc]; omega
     · simp [drawn_snoc, hsb]
   · have hp0 : c.pend = 0 := by
@@ -665,13 +675,13 @@ the cursor gives the absorbed words consecutive offsets from its position; and
 every word the model draws is `squeezed p` of the whole call table at the
 offset the cursor gave that draw, below the table's drawn words. -/
 theorem run_inv : ∀ (es : List Event) (d : Duplex) (c : Cursor) (calls : List (Nat × Bool)),
-    Inv p A d c calls → (∀ k (h : k < (absorbs es).length), A (c.apos + k) = (absorbs es)[k]) →
-    Inv p A (Duplex.run p es d).2 (cursorRun es c).cur (calls ++ (cursorRun es c).calls) ∧
+    Inv p A st0 d c calls → (∀ k (h : k < (absorbs es).length), A (c.apos + k) = (absorbs es)[k]) →
+    Inv p A st0 (Duplex.run p es d).2 (cursorRun es c).cur (calls ++ (cursorRun es c).calls) ∧
       (cursorRun es c).aoffs = List.range' c.apos (absorbs es).length ∧
       (cursorRun es c).cur.apos = c.apos + (absorbs es).length ∧
       (Duplex.run p es d).1.length = (cursorRun es c).doffs.length ∧
       ∀ k (h₁ : k < (Duplex.run p es d).1.length) (h₂ : k < (cursorRun es c).doffs.length),
-        (Duplex.run p es d).1[k] = squeezed p (calls ++ (cursorRun es c).calls) A (cursorRun es c).doffs[k] ∧
+        (Duplex.run p es d).1[k] = squeezedFrom p A (calls ++ (cursorRun es c).calls) st0 0 0 (cursorRun es c).doffs[k] ∧
           (cursorRun es c).doffs[k] < 17 * drawn (calls ++ (cursorRun es c).calls)
   | [], d, c, calls, h, _ => by
     simp only [Duplex.run, cursorRun, List.append_nil, absorbs, List.length_nil, List.range'_zero,
@@ -679,7 +689,7 @@ theorem run_inv : ∀ (es : List Event) (d : Duplex) (c : Cursor) (calls : List 
     refine ⟨h, ?_⟩
     simp
   | .absorb w :: es, d, c, calls, h, hA => by
-    obtain ⟨h1, hap⟩ := inv_absorb p A d c calls h w (by simpa [absorbs] using hA 0 (by simp [absorbs]))
+    obtain ⟨h1, hap⟩ := inv_absorb p A st0 d c calls h w (by simpa [absorbs] using hA 0 (by simp [absorbs]))
     obtain ⟨i1, i2, i3, i4, i5⟩ := run_inv es _ _ _ h1 (fun k hk => by
       rw [hap, Nat.add_assoc, Nat.add_comm 1 k]
       simpa [absorbs] using hA (k + 1) (by simp [absorbs]; omega))
@@ -687,7 +697,7 @@ theorem run_inv : ∀ (es : List Event) (d : Duplex) (c : Cursor) (calls : List 
     refine ⟨i1, ?_, by rw [i3, hap]; omega, i4, i5⟩
     rw [i2, hap, List.range'_succ]
   | .draw :: es, d, c, calls, h, hA => by
-    obtain ⟨h1, hx, hlt, hap⟩ := inv_draw p A d c calls h
+    obtain ⟨h1, hx, hlt, hap⟩ := inv_draw p A st0 d c calls h
     obtain ⟨i1, i2, i3, i4, i5⟩ := run_inv es _ _ _ h1 (fun k hk => by
       rw [hap]; simpa [absorbs] using hA k (by simpa [absorbs] using hk))
     simp only [Duplex.run, cursorRun, absorbs, List.length_cons, List.append_assoc] at i1 i2 i3 i4 i5 ⊢
@@ -695,13 +705,13 @@ theorem run_inv : ∀ (es : List Event) (d : Duplex) (c : Cursor) (calls : List 
     cases k with
     | zero =>
       simp only [List.getElem_cons_zero]
-      rw [← List.append_assoc, squeezed_append p A _ _ _ hlt, drawn_append]
+      rw [← List.append_assoc, squeezedFrom_append_lo p A _ _ _ 0 0 _ (by omega), drawn_append]
       exact ⟨hx, by omega⟩
     | succ k =>
       simp only [List.getElem_cons_succ]
       exact i5 k (by simpa using h₁) (by simpa using h₂)
   | .align :: es, d, c, calls, h, hA => by
-    obtain ⟨h1, hap⟩ := inv_align p A d c calls h
+    obtain ⟨h1, hap⟩ := inv_align p A st0 d c calls h
     obtain ⟨i1, i2, i3, i4, i5⟩ := run_inv es _ _ _ h1 (fun k hk => by
       rw [hap]; simpa [absorbs] using hA k (by simpa [absorbs] using hk))
     simp only [Duplex.run, cursorRun, absorbs, List.append_assoc] at i1 i2 i3 i4 i5 ⊢
@@ -742,7 +752,7 @@ theorem schedule_sound (p : List (BitVec 64) → List (BitVec 64)) (es : List Ev
       (Duplex.run p es Duplex.new).2.state = stateOf p (cursorRun es {}).calls A ∧
       (Duplex.run p es Duplex.new).2.pending =
         (List.range (cursorRun es {}).cur.pend).map fun i => A (absorbed (cursorRun es {}).calls + i) := by
-  obtain ⟨i1, i2, i3, i4, i5⟩ := run_inv p A es Duplex.new {} [] (inv_new p A) (fun k hk => by
+  obtain ⟨i1, i2, i3, i4, i5⟩ := run_inv p A _ es Duplex.new {} [] (inv_new p A _) (fun k hk => by
     rw [show ({} : Cursor).apos = 0 from rfl, Nat.zero_add]; exact hA k hk)
   rw [List.nil_append] at i1 i5
   refine ⟨by rw [i2, List.range_eq_range'], i4, i5, by rw [← i1.apos, i3]; exact Nat.zero_add _, i1.sq_pend, i1.len16, i1.sblocks,
@@ -771,11 +781,11 @@ theorem schedule_split (p : List (BitVec 64) → List (BitVec 64)) (es₁ es₂ 
           (cursorRun es₂ (cursorRun es₁ {}).cur).doffs[k] <
             17 * drawn ((cursorRun es₁ {}).calls ++ (cursorRun es₂ (cursorRun es₁ {}).cur).calls) := by
   rw [absorbs_append] at hA
-  obtain ⟨j1, -, j3, -, -⟩ := run_inv p A es₁ Duplex.new {} [] (inv_new p A) (fun k hk => by
+  obtain ⟨j1, -, j3, -, -⟩ := run_inv p A _ es₁ Duplex.new {} [] (inv_new p A _) (fun k hk => by
     rw [show ({} : Cursor).apos = 0 from rfl, Nat.zero_add, hA k (by rw [List.length_append]; omega),
       List.getElem_append_left])
   rw [List.nil_append] at j1
-  obtain ⟨-, -, -, i4, i5⟩ := run_inv p A es₂ _ _ _ j1 (fun k hk => by
+  obtain ⟨-, -, -, i4, i5⟩ := run_inv p A _ es₂ _ _ _ j1 (fun k hk => by
     rw [j3, show ({} : Cursor).apos = 0 from rfl, Nat.zero_add, hA _ (by rw [List.length_append]; omega),
       List.getElem_append_right (by omega)]
     congr 1; omega)
@@ -1114,7 +1124,7 @@ theorem child_steps_of_trace (S : List R) (hS : S.Nodup) (steps : List Step) (ca
 
 end Trace
 
-#assert_std_axioms permStep_real replays_real squeezed_append squeezed_last cursorRun_append duplexRun_append
+#assert_std_axioms permStep_real replays_real squeezed_append squeezed_last stateFrom_snoc squeezedFrom_last cursorRun_append duplexRun_append
   tick_run run_inv schedule_sound schedule_split accepts_congr driver_sound_real_of bookChecked_facts
   driver_sound_real opening_inputs driverSrc_cost runSrc_cost replaySrc_cost finishSrc_cost book_cost
   book_hashKind child_steps_of_trace
