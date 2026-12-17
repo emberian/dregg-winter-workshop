@@ -192,29 +192,290 @@ def dualOKA (C : CostModel) (Tnum Tden β : Nat) (adv : Int) : Bool :=
 theorem dualOKA_eq (P : LweParams) (C : CostModel) (nr Tnum Tden β : Nat) :
     dualOKA C Tnum Tden β (advLo P C nr β) = dualOK P C nr Tnum Tden β := rfl
 
+/-! ## The block-size loop in natural numbers
+
+The kernel computes `Nat` arithmetic on literals with GMP, but an `Int` operation reduces through
+constructor matches, about fifteen times the cost of the `Nat` one. The dual advantage bound and the
+band checks run once per block and block size, so `advLoN`, `bandsOKN` and `dualOKN` compute them in
+natural numbers: a signed quantity enters through its positive and negative parts
+(`Int.toNat_sub_toNat_neg`), and the one division of a signed value is taken by cases on its sign
+(`expPartsN_eq`). `advLoN_eq`, `bandsOKN_eq` and `dualOKN_eq` prove they agree with `advLoA`,
+`bandsOKρ` and `dualOKA`. -/
+
+theorem ys_of_le {D2 Pt Nt : Nat} (h : Nt ≤ Pt) :
+    (2 * ((Pt : Int) - Nt)) / (D2 : Int) = Int.ofNat ((2 * (Pt - Nt)) / D2) := by
+  rw [← Int.ofNat_sub h] <;> rfl
+
+theorem ys_of_lt {D2 Pt Nt : Nat} (h : Pt < Nt) (hD : 0 < D2) :
+    (2 * ((Pt : Int) - Nt)) / (D2 : Int) = Int.negSucc ((2 * (Nt - Pt) - 1) / D2) := by
+  have e : 2 * ((Pt : Int) - Nt) = Int.negSucc (2 * (Nt - Pt) - 1) := by
+    rw [Int.negSucc_eq]; omega
+  rw [e, Int.negSucc_ediv _ (by omega), Int.negSucc_eq] <;> rfl
+
+theorem scale_int_pos : (0 : Int) < (scale : Int) := by decide
+
+theorem toNat_neg_natCast (q : Nat) : (-(q : Int)).toNat = 0 := by omega
+theorem toNat_neg_succ (q : Nat) : (-((q : Int) + 1)).toNat = 0 := by omega
+theorem toNat_neg_neg_succ (q : Nat) : (-(-((q : Int) + 1))).toNat = q + 1 := by omega
+theorem toNat_sub_one_sub {S r : Nat} (h : r < S) : ((S : Int) - 1 - (r : Int)).toNat = S - 1 - r := by omega
+
+theorem expLo_ofNat (y : Nat) :
+    expLoNum (Int.ofNat y) = expMant (y % scale) * 2 ^ (y / scale) ∧
+      expLoDen (Int.ofNat y) = 2 ^ expBits * 2 ^ 0 := by
+  refine ⟨rfl, ?_⟩
+  unfold expLoDen
+  have h : Int.ofNat y / (scale : Int) = ((y / scale : Nat) : Int) := rfl
+  rw [h, toNat_neg_natCast]
+
+theorem expLo_negSucc (k : Nat) :
+    expLoNum (Int.negSucc k) = expMant (scale - 1 - k % scale) * 2 ^ 0 ∧
+      expLoDen (Int.negSucc k) = 2 ^ expBits * 2 ^ (k / scale + 1) := by
+  have hm : k % scale < scale := Nat.mod_lt _ (Nat.two_pow_pos _)
+  have hq : Int.negSucc k / (scale : Int) = -(((k / scale : Nat) : Int) + 1) := by
+    rw [Int.negSucc_ediv _ scale_int_pos] <;> rfl
+  have hr : Int.negSucc k % (scale : Int) = (scale : Int) - 1 - ((k % scale : Nat) : Int) := by
+    rw [Int.negSucc_emod _ scale_int_pos] <;> rfl
+  unfold expLoNum expLoDen
+  rw [hq, hr, toNat_sub_one_sub hm, toNat_neg_succ, toNat_neg_neg_succ]
+  exact ⟨rfl, rfl⟩
+
+/-- `(expLoNum ys, expLoDen ys)` for `ys = 2 (Pt - Nt) / D2`, in natural numbers (`expPartsN_eq`). -/
+def expPartsN (D2 Pt Nt : Nat) : Nat × Nat :=
+  cond (Nat.ble Nt Pt)
+    ((fun y => (expMant (y % scale) * 2 ^ (y / scale), 2 ^ expBits * 2 ^ 0)) ((2 * (Pt - Nt)) / D2))
+    (cond (Nat.beq D2 0) (expMant 0 * 2 ^ 0, 2 ^ expBits * 2 ^ 0)
+      ((fun k => (expMant (scale - 1 - k % scale) * 2 ^ 0, 2 ^ expBits * 2 ^ (k / scale + 1)))
+        ((2 * (Nt - Pt) - 1) / D2)))
+
+theorem expPartsN_eq (D2 Pt Nt : Nat) :
+    expPartsN D2 Pt Nt
+      = (expLoNum ((2 * ((Pt : Int) - Nt)) / (D2 : Int)), expLoDen ((2 * ((Pt : Int) - Nt)) / (D2 : Int))) := by
+  unfold expPartsN
+  cases h : Nat.ble Nt Pt
+  · have hlt : Pt < Nt := Nat.gt_of_not_le (Nat.not_le_of_not_ble_eq_true (by rw [h]; decide))
+    rw [Bool.cond_false]
+    cases hD : Nat.beq D2 0
+    · have hD' : 0 < D2 := Nat.pos_of_ne_zero fun h0 => by rw [h0] at hD; exact absurd hD (by decide)
+      rw [Bool.cond_false, ys_of_lt hlt hD', (expLo_negSucc _).1, (expLo_negSucc _).2]
+    · have h0 : D2 = 0 := Nat.eq_of_beq_eq_true hD
+      subst h0
+      have hz : (2 * ((Pt : Int) - Nt)) / ((0 : Nat) : Int) = 0 := Int.ediv_zero _
+      rw [Bool.cond_true, hz] <;> rfl
+  · rw [Bool.cond_true, ys_of_le (Nat.le_of_ble_eq_true h), (expLo_ofNat _).1, (expLo_ofNat _).2]
+
+/-- The atoms the advantage bound reads, as naturals: the parts of `lq.hi` and `lE.lo`, and `eLo⁺`. -/
+structure AtomsN where
+  lqp : Nat
+  lqn : Nat
+  lEp : Nat
+  lEn : Nat
+  eL : Nat
+
+def atomsN (a : Atoms) : AtomsN :=
+  ⟨a.lq.hi.toNat, (-a.lq.hi).toNat, a.lE.lo.toNat, (-a.lE.lo).toNat, a.eLo.toNat⟩
+
+def forceAtomsN {α : Type} (n : AtomsN) (k : AtomsN → α) : α :=
+  forceNat n.lqp fun a => forceNat n.lqn fun b => forceNat n.lEp fun c => forceNat n.lEn fun d =>
+    forceNat n.eL fun e => k ⟨a, b, c, d, e⟩
+
+theorem forceAtomsN_eq {α : Type} (n : AtomsN) (k : AtomsN → α) : forceAtomsN n k = k n := by
+  cases n; simp [forceAtomsN, forceNat_eq]
+
+/-- The lower end of `2 B` on `nr` coordinates (the `b2` of `advLoA`). -/
+def b2Lo (a : Atoms) (nr : Nat) : Int := (((((a.lq).smul 2).add a.ls).sub a.lE).smul nr).lo
+
+/-- `advLoA` in natural numbers (`advLoN_eq`); `w` enters through `w.lo⁺` and the parts of `w.hi`. -/
+def advLoN (C : CostModel) (n : AtomsN) (b2 β : Nat) (w : Iv) : Nat :=
+  forceNat w.lo.toNat fun wlo => forceNat w.hi.toNat fun whp => forceNat (-w.hi).toNat fun whn =>
+  cond (Nat.blt 0 wlo && Nat.blt 0 b2 && Nat.blt 0 n.eL)
+    (forceNat (2 * β * (β - 1)) fun D2 =>
+     forceNat (isqrt ((b2 * wlo) / (2 * D2))) fun rs =>
+     forceNat (β * (β - 1)) fun bb =>
+     (fun p => 4 * piLoNum * piLoNum * n.eL * p.1 / (1000000000000000 * 1000000000000000 * p.2)
+        - 2 * C.epsConst * scale)
+       (expPartsN D2 (2 * D2 * rs + C.zeta * whn + bb * n.lEp + D2 * n.lqn)
+         (C.zeta * whp + bb * n.lEn + D2 * n.lqp)))
+    0
+
+theorem max_natCast_sub (x y : Nat) : max ((x : Int) - (y : Int)) 0 = ((x - y : Nat) : Int) := by
+  rw [Int.max_def]; split <;> omega
+
+theorem advLoN_core (K M eps sc D2 rs bb zeta : Nat) (whi lEl lqh : Int) :
+    ((K * (expPartsN D2 (2 * D2 * rs + zeta * (-whi).toNat + bb * lEl.toNat + D2 * (-lqh).toNat)
+        (zeta * whi.toNat + bb * (-lEl).toNat + D2 * lqh.toNat)).1
+      / (M * (expPartsN D2 (2 * D2 * rs + zeta * (-whi).toNat + bb * lEl.toNat + D2 * (-lqh).toNat)
+        (zeta * whi.toNat + bb * (-lEl).toNat + D2 * lqh.toNat)).2) - 2 * eps * sc : Nat) : Int)
+      = max (((K * expLoNum ((2 * (2 * (D2 : Int) * rs - zeta * whi + (bb : Int) * lEl - (D2 : Int) * lqh))
+            / (D2 : Int))
+          / (M * expLoDen ((2 * (2 * (D2 : Int) * rs - zeta * whi + (bb : Int) * lEl - (D2 : Int) * lqh))
+            / (D2 : Int))) : Nat) : Int) - 2 * eps * sc) 0 := by
+  have split (c : Nat) (z : Int) : (c : Int) * z = (c : Int) * z.toNat - (c : Int) * (-z).toNat := by
+    rw [← Int.mul_sub, Int.toNat_sub_toNat_neg]
+  have hys : (2 * (((2 * D2 * rs + zeta * (-whi).toNat + bb * lEl.toNat + D2 * (-lqh).toNat : Nat) : Int)
+        - ((zeta * whi.toNat + bb * (-lEl).toNat + D2 * lqh.toNat : Nat) : Int)))
+      = 2 * (2 * (D2 : Int) * rs - zeta * whi + (bb : Int) * lEl - (D2 : Int) * lqh) := by
+    rw [split zeta whi, split bb lEl, split D2 lqh]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int]
+    omega
+  rw [expPartsN_eq, hys, ← max_natCast_sub]
+  simp only [Int.natCast_mul, Int.cast_ofNat_Int]
+
+theorem advLoN_eq (C : CostModel) (a : Atoms) (nr β : Nat) (w : Iv) :
+    ((advLoN C (atomsN a) (b2Lo a nr).toNat β w : Nat) : Int) = advLoA C nr β a w := by
+  unfold advLoN advLoA
+  simp only [forceNat_eq, forceInt_eq]
+  by_cases hc : 0 < w.lo ∧ 0 < b2Lo a nr ∧ 0 < a.eLo
+  · have hb : (Nat.blt 0 w.lo.toNat && Nat.blt 0 (b2Lo a nr).toNat && Nat.blt 0 (atomsN a).eL) = true := by
+      simp only [atomsN, Bool.and_eq_true, Nat.blt_eq]; omega
+    unfold b2Lo at hc
+    rw [hb, Bool.cond_true, ite_eq_left hc]
+    exact advLoN_core (4 * piLoNum * piLoNum * a.eLo.toNat) (1000000000000000 * 1000000000000000)
+      C.epsConst scale (2 * β * (β - 1)) _ (β * (β - 1)) C.zeta w.hi a.lE.lo a.lq.hi
+  · have hb : (Nat.blt 0 w.lo.toNat && Nat.blt 0 (b2Lo a nr).toNat && Nat.blt 0 (atomsN a).eL) = false := by
+      cases h : (Nat.blt 0 w.lo.toNat && Nat.blt 0 (b2Lo a nr).toNat && Nat.blt 0 (atomsN a).eL)
+      · rfl
+      · simp only [atomsN, Bool.and_eq_true, Nat.blt_eq] at h
+        exact absurd (by omega) hc
+    unfold b2Lo at hc
+    rw [hb, Bool.cond_false, ite_eq_right hc]
+    rfl
+
+/-- `bandOK` in natural numbers (`bandOKN_eq`): `cp`, `cn` are the parts of the credit and `ρ` is
+    `max rho 0`. -/
+def bandOKN (C : CostModel) (cp cn Tnum Tden adv νprev ρ β : Nat) : Bool :=
+  Nat.ble (2000 * Tnum * scale) (C.sieveNum * β * scale * Tden + 2000 * ρ * Tden) ||
+  Nat.ble (2000 * Tnum * scale + C.vecNum * β * scale * Tden)
+    (C.sieveNum * β * scale * Tden + 2000 * (adv + ρ) * Tden) ||
+  cond C.grover
+    (Nat.ble (2 * Tnum * scale + 2 * cp * Tden) ((νprev * scale + 2 * cn + 2 * adv + 2 * ρ) * Tden))
+    (Nat.ble (Tnum * scale + cp * Tden) ((νprev * scale + cn + adv + ρ) * Tden))
+
+theorem bandOKN_eq (C : CostModel) (credit : Int) (Tnum Tden adv νprev : Nat) (rho : Int) (β : Nat) :
+    bandOKN C credit.toNat (-credit).toNat Tnum Tden adv νprev rho.toNat β
+      = bandOK C credit Tnum Tden (adv : Int) νprev rho β := by
+  have hct : credit * (Tden : Int) = (credit.toNat : Int) * Tden - ((-credit).toNat : Int) * Tden := by
+    rw [← Int.sub_mul, Int.toNat_sub_toNat_neg]
+  have hr : max rho 0 = (rho.toNat : Int) := (Int.toNat_eq_max rho).symm
+  unfold bandOKN bandOK
+  rw [hr]
+  have e1 : Nat.ble (2000 * Tnum * scale) (C.sieveNum * β * scale * Tden + 2000 * rho.toNat * Tden)
+      = decide ((2000 * Tnum * scale : Int) ≤ C.sieveNum * β * scale * Tden + 2000 * (rho.toNat : Int) * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff, ← Int.ofNat_le]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int]
+  have e2 : Nat.ble (2000 * Tnum * scale + C.vecNum * β * scale * Tden)
+        (C.sieveNum * β * scale * Tden + 2000 * (adv + rho.toNat) * Tden)
+      = decide ((2000 * Tnum * scale : Int)
+          ≤ ((C.sieveNum : Int) - C.vecNum) * β * scale * Tden + 2000 * ((adv : Int) + (rho.toNat : Int)) * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff, ← Int.ofNat_le]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int, Int.sub_mul]
+    omega
+  have e3 : Nat.ble (Tnum * scale + credit.toNat * Tden) ((νprev * scale + (-credit).toNat + adv + rho.toNat) * Tden)
+      = decide ((Tnum * scale : Int) ≤ (νprev * scale - credit + adv + (rho.toNat : Int)) * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff, ← Int.ofNat_le]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.add_mul, Int.sub_mul, hct]
+    omega
+  have e4 : Nat.ble (2 * Tnum * scale + 2 * credit.toNat * Tden)
+        ((νprev * scale + 2 * (-credit).toNat + 2 * adv + 2 * rho.toNat) * Tden)
+      = decide ((2 * Tnum * scale : Int) ≤ (νprev * scale - 2 * credit + 2 * adv + 2 * (rho.toNat : Int)) * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff, ← Int.ofNat_le]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int, Int.add_mul, Int.sub_mul, Int.mul_assoc, hct]
+    omega
+  rw [e1, e2]
+  cases C.grover
+  · rw [Bool.cond_false, ite_eq_right (by decide), e3]
+  · rw [Bool.cond_true, ite_eq_left rfl, e4]
+
+def bandsOKN (C : CostModel) (cp cn Tnum Tden adv β : Nat) : Nat → List (Nat × Nat) → Bool
+  | νprev, [] => bandOKN C cp cn Tnum Tden adv νprev 0 β
+  | νprev, (ν, ρ) :: rest => bandOKN C cp cn Tnum Tden adv νprev ρ β && bandsOKN C cp cn Tnum Tden adv β ν rest
+
+theorem bandsOKN_eq (C : CostModel) (credit : Int) (Tnum Tden adv β : Nat) :
+    ∀ (ρs : List (Nat × Int)) (νprev : Nat),
+      bandsOKN C credit.toNat (-credit).toNat Tnum Tden adv β νprev (ρs.map fun x => (x.1, x.2.toNat))
+        = bandsOKρ C credit Tnum Tden (adv : Int) β νprev ρs
+  | [], νprev => bandOKN_eq C credit Tnum Tden adv νprev 0 β
+  | (ν, ρ) :: rest, νprev => by
+    simp only [List.map_cons, bandsOKN, bandsOKρ, bandOKN_eq, bandsOKN_eq C credit Tnum Tden adv β rest ν]
+
+/-- `dualOKA` in natural numbers (`dualOKN_eq`). -/
+def dualOKN (C : CostModel) (Tnum Tden β adv : Nat) : Bool :=
+  Nat.ble (2000 * Tnum) (C.sieveNum * β * Tden) ||
+    Nat.ble (2000 * Tnum * scale + C.vecNum * β * scale * Tden) (C.sieveNum * β * scale * Tden + 2000 * adv * Tden)
+
+theorem dualOKN_eq (C : CostModel) (Tnum Tden β adv : Nat) :
+    dualOKN C Tnum Tden β adv = dualOKA C Tnum Tden β (adv : Int) := by
+  unfold dualOKN dualOKA
+  have e2 : Nat.ble (2000 * Tnum * scale + C.vecNum * β * scale * Tden) (C.sieveNum * β * scale * Tden + 2000 * adv * Tden)
+      = decide ((2000 * Tnum * scale : Int) ≤ ((C.sieveNum : Int) - C.vecNum) * β * scale * Tden + 2000 * (adv : Int) * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff, ← Int.ofNat_le]
+    simp only [Int.natCast_add, Int.natCast_mul, Int.cast_ofNat_Int, Int.sub_mul]
+    omega
+  have e1 : Nat.ble (2000 * Tnum) (C.sieveNum * β * Tden) = decide (2000 * Tnum ≤ C.sieveNum * β * Tden) := by
+    rw [Bool.eq_iff_iff, Nat.ble_eq, decide_eq_true_iff]
+  rw [e1, e2]
+
+def forcePairsN {α : Type} : List (Nat × Nat) → (List (Nat × Nat) → α) → α
+  | [], k => k []
+  | (n, z) :: l, k => forceNat z fun z' => forcePairsN l fun l' => k ((n, z') :: l')
+
+theorem forcePairsN_eq {α : Type} : ∀ (l : List (Nat × Nat)) (k : List (Nat × Nat) → α), forcePairsN l k = k l
+  | [], _ => rfl
+  | (n, z) :: l, k => by simp [forcePairsN, forceNat_eq, forcePairsN_eq l]
+
+/-- One block size of one block, in natural numbers: below `βlo`, or every band passes. -/
+def blockBodyN (C : CostModel) (cp cn Tnum Tden : Nat) (n : AtomsN) (b2 βlo : Nat) (ρN : List (Nat × Nat))
+    (β : Nat) (wβ : Iv) : Bool :=
+  decide (β < βlo) || forceNat (advLoN C n b2 β wβ) fun adv => bandsOKN C cp cn Tnum Tden adv β 0 ρN
+
+theorem blockBodyN_eq (C : CostModel) (credit : Int) (Tnum Tden : Nat) (a : Atoms) (nr βlo : Nat)
+    (ρs : List (Nat × Int)) :
+    blockBodyN C credit.toNat (-credit).toNat Tnum Tden (atomsN a) (b2Lo a nr).toNat βlo
+        (ρs.map fun x => (x.1, x.2.toNat))
+      = fun β wβ => decide (β < βlo) ||
+          forceInt (advLoA C nr β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs := by
+  funext β wβ
+  simp only [blockBodyN, forceNat_eq, forceInt_eq, bandsOKN_eq, advLoN_eq]
+
+/-- One block size of the dual bound, in natural numbers. -/
+def dualBodyN (C : CostModel) (Tnum Tden : Nat) (n : AtomsN) (b2 β : Nat) (wβ : Iv) : Bool :=
+  forceNat (advLoN C n b2 β wβ) fun adv => dualOKN C Tnum Tden β adv
+
+theorem dualBodyN_apply (C : CostModel) (Tnum Tden : Nat) (a : Atoms) (nr β : Nat) (wβ : Iv) :
+    dualBodyN C Tnum Tden (atomsN a) (b2Lo a nr).toNat β wβ
+      = forceInt (advLoA C nr β a wβ) fun adv => dualOKA C Tnum Tden β adv := by
+  simp only [dualBodyN, forceNat_eq, forceInt_eq, dualOKN_eq, advLoN_eq]
+
+theorem dualBodyN_eq (C : CostModel) (Tnum Tden : Nat) (a : Atoms) (nr : Nat) :
+    dualBodyN C Tnum Tden (atomsN a) (b2Lo a nr).toNat
+      = fun β wβ => forceInt (advLoA C nr β a wβ) fun adv => dualOKA C Tnum Tden β adv := by
+  funext β wβ
+  simp only [dualBodyN, forceNat_eq, forceInt_eq, dualOKN_eq, advLoN_eq]
+
 /-- `allFrom (dualOK P C nr Tnum Tden) s k` with shared logarithms forced once. -/
 def dualScanFast (P : LweParams) (C : CostModel) (nr Tnum Tden s k : Nat) : Bool :=
   forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi => forceIv ivLogE fun le =>
-    allTab (fun β wβ => forceInt (advLoA C nr β a wβ) fun adv => dualOKA C Tnum Tden β adv)
-      s (wTableA lpi le s k)
+    forceAtomsN (atomsN a) fun an => forceNat (b2Lo a nr).toNat fun b2 =>
+      allTab (dualBodyN C Tnum Tden an b2) s (wTableA lpi le s k)
 
 theorem dualScanFast_eq (P : LweParams) (C : CostModel) (nr Tnum Tden s k : Nat) :
     dualScanFast P C nr Tnum Tden s k = allFrom (dualOK P C nr Tnum Tden) s k := by
-  simp only [dualScanFast, forceAtoms_eq, forceIv_eq, wTableA_eq, allTab_wTable, forceInt_eq,
-    advLoA_eq, dualOKA_eq]
+  simp only [dualScanFast, forceAtoms_eq, forceIv_eq, forceAtomsN_eq, forceNat_eq, dualBodyN_eq, wTableA_eq,
+    allTab_wTable, forceInt_eq, advLoA_eq, dualOKA_eq]
 
 def blockOKFast (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
     (wtab : List Iv) (b : Block) : Bool :=
   (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) &&
     forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
-      allTab (fun β wβ => decide (β < b.βlo) ||
-        forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) 50 wtab
+      forceNat credit.toNat fun cp => forceNat (-credit).toNat fun cn => forceAtomsN (atomsN a) fun an =>
+      forceNat (b2Lo a b.nrmin).toNat fun b2 => forcePairsN (ρs.map fun x => (x.1, x.2.toNat)) fun ρN =>
+        allTab (blockBodyN C cp cn Tnum Tden an b2 b.βlo ρN) 50 wtab
 
 theorem blockOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (b : Block) :
     blockOKFast C credit Tnum Tden w nr0 β0 (atomsOf P) (wTable 50 (βT - 50)) b
       = blockOK P C credit Tnum Tden w βT nr0 β0 b := by
-  simp only [blockOKFast, forcePairs_eq, forceInt_eq, allTab_wTable, advLoA_eq, bandsOKρ_eq]
+  simp only [blockOKFast, forcePairs_eq, forceNat_eq, forceAtomsN_eq, forcePairsN_eq, blockBodyN_eq, forceInt_eq,
+    allTab_wTable, advLoA_eq, bandsOKρ_eq]
   rfl
 
 def blocksOKFast (n : Nat) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (nr0 β0 : Nat) (a : Atoms)
@@ -242,15 +503,16 @@ def hybridOKFast (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat
     && (match blocks with | b :: _ => decide (b.ga = 0) | [] => false)
     && forceInt credit fun credit => forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
       forceIv ivLogE fun le => forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
-        allTab (fun β wβ => decide (β0 ≤ β) ||
-          forceInt (advLoA C nr0 β a wβ) fun adv => dualOKA C Tnum Tden β adv) 50 wtab
+        forceAtomsN (atomsN a) fun an => forceNat (b2Lo a nr0).toNat fun b2 =>
+          allTab (fun β wβ => decide (β0 ≤ β) || dualBodyN C Tnum Tden an b2 β wβ) 50 wtab
         && blocksOKFast P.n C credit Tnum Tden w nr0 β0 a wtab blocks
 
 theorem hybridOKFast_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat) (βT nr0 β0 : Nat)
     (blocks : List Block) :
     hybridOKFast P C credit Tnum Tden w βT nr0 β0 blocks = hybridOK P C credit Tnum Tden w βT nr0 β0 blocks := by
   simp only [hybridOKFast, hybridOK, forceAtoms_eq, forceIv_eq, forceIvList_eq, forceInt_eq, wTableA_eq,
-    allTab_wTable, advLoA_eq, dualOKA_eq, blocksOKFast_eq, Bool.and_assoc]
+    forceAtomsN_eq, forceNat_eq, dualBodyN_apply, allTab_wTable, advLoA_eq, dualOKA_eq, blocksOKFast_eq,
+    Bool.and_assoc]
   cases blocks <;> rfl
 
 /-! ## The hybrid check in pieces
@@ -314,15 +576,15 @@ def hybridPreOK (P : LweParams) (C : CostModel) (Tnum Tden : Nat) (w : List Nat)
     && blocksAdj P.n blocks
     && forceAtoms (atomsOf P) fun a => forceIv ivLogPi fun lpi =>
       forceIv ivLogE fun le => forceIvList (wTableA lpi le 50 (βT - 50)) fun wtab =>
-        allTab (fun β wβ => decide (β0 ≤ β) ||
-          forceInt (advLoA C nr0 β a wβ) fun adv => dualOKA C Tnum Tden β adv) 50 wtab
+        forceAtomsN (atomsN a) fun an => forceNat (b2Lo a nr0).toNat fun b2 =>
+          allTab (fun β wβ => decide (β0 ≤ β) || dualBodyN C Tnum Tden an b2 β wβ) 50 wtab
 
 theorem hybridOK_of_parts {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
     {βT nr0 β0 : Nat} {blocks : List Block} (hpre : hybridPreOK P C Tnum Tden w βT nr0 β0 blocks = true)
     (hch : hybridChunkOK P C credit Tnum Tden w βT nr0 β0 blocks = true) :
     hybridOK P C credit Tnum Tden w βT nr0 β0 blocks = true := by
-  simp only [hybridPreOK, forceAtoms_eq, forceIv_eq, forceIvList_eq, forceInt_eq, wTableA_eq, allTab_wTable,
-    advLoA_eq, dualOKA_eq] at hpre
+  simp only [hybridPreOK, forceAtoms_eq, forceIv_eq, forceIvList_eq, forceInt_eq, wTableA_eq, forceAtomsN_eq,
+    forceNat_eq, dualBodyN_apply, allTab_wTable, advLoA_eq, dualOKA_eq] at hpre
   rw [hybridChunkOK_eq] at hch
   unfold hybridOK
   rw [blocksOK_eq_adj]
@@ -352,8 +614,9 @@ def blockSliceOK (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat
     forceIv ivLogE fun le =>
       forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
         forceIvList (wTableA lpi le s k) fun wtab =>
-          allTab (fun β wβ => decide (β < b.βlo) ||
-            forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) s wtab
+          forceNat credit.toNat fun cp => forceNat (-credit).toNat fun cn => forceAtomsN (atomsN a) fun an =>
+          forceNat (b2Lo a b.nrmin).toNat fun b2 => forcePairsN (ρs.map fun x => (x.1, x.2.toNat)) fun ρN =>
+            allTab (blockBodyN C cp cn Tnum Tden an b2 b.βlo ρN) s wtab
 
 theorem blockSliceOK_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
     (b : Block) (s k : Nat) :
@@ -361,7 +624,7 @@ theorem blockSliceOK_eq (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tde
       = allFrom (fun β => decide (β < b.βlo) || bandsOK C credit Tnum Tden w b.ga (advLo P C b.nrmin β) β 0 b.bands)
           s k := by
   simp only [blockSliceOK, forceInt_eq, forceAtoms_eq, forceIv_eq, forcePairs_eq, forceIvList_eq, wTableA_eq,
-    allTab_wTable, advLoA_eq, bandsOKρ_eq]
+    forceNat_eq, forceAtomsN_eq, forcePairsN_eq, blockBodyN_eq, allTab_wTable, advLoA_eq, bandsOKρ_eq]
 
 theorem blockSliceOK_join {P : LweParams} {C : CostModel} {credit : Int} {Tnum Tden : Nat} {w : List Nat}
     {b : Block} {s k₁ s' k₂ k : Nat} (h₁ : blockSliceOK P C credit Tnum Tden w b s k₁ = true)
@@ -397,8 +660,9 @@ def blockOKFromFast (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List N
   decide (s ≤ b.βlo) &&
     (decide (b.βlo ≤ 50) || (decide (nr0 ≤ b.nrmin) && decide (b.βlo ≤ β0))) &&
     forcePairs (b.bands.map fun x => (x.1, rhoLo w b.ga x.1 x.2)) fun ρs =>
-      allTab (fun β wβ => decide (β < b.βlo) ||
-        forceInt (advLoA C b.nrmin β a wβ) fun adv => bandsOKρ C credit Tnum Tden adv β 0 ρs) s wtab
+      forceNat credit.toNat fun cp => forceNat (-credit).toNat fun cn => forceAtomsN (atomsN a) fun an =>
+      forceNat (b2Lo a b.nrmin).toNat fun b2 => forcePairsN (ρs.map fun x => (x.1, x.2.toNat)) fun ρN =>
+        allTab (blockBodyN C cp cn Tnum Tden an b2 b.βlo ρN) s wtab
 
 /-- `hybridChunkOK` evaluating `wTableA` only on `[s, βT)` when every block in `bs` has `s ≤ b.βlo`. -/
 def hybridChunkFromOK (P : LweParams) (C : CostModel) (credit : Int) (Tnum Tden : Nat) (w : List Nat)
@@ -418,8 +682,8 @@ theorem hybridChunkOK_of_from {P : LweParams} {C : CostModel} {credit : Int} {Tn
   rw [hybridChunkOK_eq, List.all_eq_true]
   intro b hb
   have hb' := List.all_eq_true.mp hall b hb
-  simp only [blockOKFromFast, forcePairs_eq, allTab_wTable, forceInt_eq, advLoA_eq, bandsOKρ_eq,
-    Bool.and_eq_true] at hb'
+  simp only [blockOKFromFast, forcePairs_eq, forceNat_eq, forceAtomsN_eq, forcePairsN_eq, blockBodyN_eq,
+    allTab_wTable, forceInt_eq, advLoA_eq, bandsOKρ_eq, Bool.and_eq_true] at hb'
   obtain ⟨⟨hsb, hpre⟩, htail⟩ := hb'
   have hsb' : s ≤ b.βlo := of_decide_eq_true hsb
   have hhead : allFrom (fun β => decide (β < b.βlo) ||
