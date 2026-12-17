@@ -1,6 +1,7 @@
 import Dsig.Sheetpan.WorkSound
 import Dsig.Emit.MlDsa.Spec
 import PanZk.Zkvm.CycleLanes
+import PanZk.Zkvm.CycleJournal
 
 /-! # The work segment a cycle key registers is the lane relation
 
@@ -537,5 +538,36 @@ theorem base_sound (c : WordCircuit) (p : Ports) (tip : Bool) (start : List Word
     rfl
 
 #assert_std_axioms step_sound step_one join_sound base_sound
+
+/-! ## `Program::params` is `reg`'s `Reg.params`
+
+`work.rs` writes `Program::params` by hand. The test
+`params_are_lean_reg_params` there checks that it returns `journalParams`
+for the journal program (`cycle_journal.wprg` and `.ports`, emitted from
+`CycleJournal`) with a second, two-block port and two copies; the guard
+below checks that `journalParams` is `Reg.params` of `reg` for the same
+registration. -/
+
+/-- A second port over the journal's words: twenty input words (two
+    blocks) and five output words. -/
+def wideJournalPort : HashPort := ⟨(List.range 20).map (· % 15), [10, 11, 12, 13, 0]⟩
+
+/-- Two copies at statement word 5, tree rows 100 of 128, a 14-variable
+    tree segment and `uni::PIN_WORD`. -/
+def journalLayout : Layout :=
+  { copies := 2, wordVars := 6, laneVars := 1, pos := 5, base := 100, instances := 128,
+    treeLaneVars := 3, pinWord := 1024, pad := 0 }
+
+def journalParams : List Nat :=
+  [2, 6, 1, 0, 5, 100, 128, 3, 1024, 15, 0, 2, 3, 3, 74, 5, 79, 5, 84, 4, 88, 0, 88, 0, 88, 9, 97, 8,
+    105, 4, 109, 1, 110, 20, 130, 5, 135, 1, 136, 0, 136, 0, 136, 0, 136, 0, 136, 1, 137, 1, 138, 2,
+    140, 2, 142, 2, 144, 2, 146, 6, 152, 6, 158, 2, 160, 2, 162, 2, 164, 2, 166, 3, 169, 3, 0, 1, 2,
+    3, 4, 10, 11, 12, 13, 14, 5, 6, 7, 8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 5, 6, 7, 8, 10, 11,
+    12, 13, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 10, 11, 12, 13, 0, 1,
+    9, 0, 9, 14, 257, 257, 4, 14, 257, 257, 4, 9, 14, 4, 9, 14, 257, 257, 257, 0, 0, 0, 4, 14, 16130,
+    16130, 9, 14, 16130, 16130, 4, 9, 14, 16130, 16130, 16130]
+
+#guard (reg CycleJournal.journalStep CycleJournal.journalPorts
+  [CycleJournal.journalPort, wideJournalPort] false journalLayout).params == journalParams
 
 end PanZk.Zkvm.CycleWork
