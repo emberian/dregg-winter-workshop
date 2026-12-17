@@ -277,7 +277,6 @@ dependencies = [
  "dreggference-wire",
  "pinocchio 0.12.0",
  "pinocchio-system",
- "qsag-core",
  "solana-address",
  "solana-sha256-hasher",
  "spl-token-2022-interface",
@@ -291,6 +290,8 @@ dependencies = [
  "dregg-tab",
  "dsig-field",
  "hfhss-wire",
+ "pqtlsn-sol-wire",
+ "pqtlsn-wire",
 ]
 
 [[package]]
@@ -566,6 +567,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "pqtlsn-sbf-crypto"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
+name = "pqtlsn-sol-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+dependencies = [
+ "pqtlsn-sbf-crypto",
+ "pqtlsn-wire",
+]
+
+[[package]]
+name = "pqtlsn-wire"
+version = "0.1.0"
+source = "git+https://github.com/emberian/pqtlsn.git?rev=296709103ac728834a562b2f72ebd53415d8da29#296709103ac728834a562b2f72ebd53415d8da29"
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -582,36 +602,6 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
-
-[[package]]
-name = "qsag-accel"
-version = "0.1.0"
-dependencies = [
- "qsag-asm",
- "qsag-verified",
- "qsag-whir-verified",
-]
-
-[[package]]
-name = "qsag-asm"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-core"
-version = "0.1.0"
-dependencies = [
- "qsag-accel",
- "qsag-asm",
- "qsag-verified",
-]
-
-[[package]]
-name = "qsag-verified"
-version = "0.1.0"
-
-[[package]]
-name = "qsag-whir-verified"
-version = "0.1.0"
 
 [[package]]
 name = "quote"

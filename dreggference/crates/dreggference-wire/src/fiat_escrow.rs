@@ -4,9 +4,17 @@
 //! A maker sells `terms.total_sell` of `terms.sell_mint` for a fiat payment that a `pqtlsn` notary
 //! committee attests. The escrow is a CoReceipt note, `terms.initial_note`, whose nullifier is
 //! under `coreceipt_fill_key`; the program holds its spend from funding to release or reclaim. The
-//! committee decides: each seat endorses one notarized statement with a Jorts Everyday80
-//! signature, and the release, the reclaim and every endorsement are the decisions of
-//! `Dreggference.FiatRelease` (`dreggference-fiat`). Nobody else holds a key that moves the escrow.
+//! committee decides: each seat endorses one notarized statement on chain, and the release, the
+//! reclaim and every endorsement are the decisions of `Dreggference.FiatRelease`
+//! (`dreggference-fiat`). Nobody else holds a key that moves the escrow.
+//!
+//! pqtlsn's formats are read through pqtlsn's own crates: the statement is
+//! `pqtlsn_wire::statement::Statement` (a shared kind, [`STATEMENT_LEN`] bytes), its digest
+//! `Statement::digest`, and a seat's on-chain endorsement is sol-pqtlsn's
+//! `pqtlsn_sol_wire::release::Endorsement`, a Jorts Everyday80 signature checked with
+//! `pqtlsn_sol_wire::jorts::verify` at the seat key's height. The escrow counts an endorsement
+//! whose `statement_digest` is the claim's and whose `seat` is the seat the escrow pins: the seat's
+//! own signature that it notarized that statement.
 //!
 //! Sub-operations, the byte after [`OP`]:
 //! * [`sub::OPEN`]: anyone records a [`FiatEscrowSpec`] at `[SEED_FIAT_ESCROW, pool_id,
@@ -24,18 +32,20 @@
 //!   (`proceeds_owner_root`, `proceeds_salt`). The program computes every statement fact
 //!   ([`statement_facts`]) and records only a statement with all of them: its `context` binds the
 //!   escrow and the proceeds note, so whoever sees the statement cannot redirect the proceeds.
-//! * [`sub::ENDORSE`]: one seat's Jorts signature over [`endorsement_digest`], checked under the
-//!   seat's key in the spec; `FiatRelease.endorse64` adds the seat to the claim's mask, and the
-//!   escrow's `endorsed` mask keeps every seat that endorsed any claim.
+//! * [`sub::ENDORSE`]: one seat's endorsement ([`endorsement_checks`]); `FiatRelease.endorse64`
+//!   adds the seat to the claim's mask, and the escrow's `endorsed` mask keeps every seat that
+//!   endorsed any claim.
 //! * [`sub::RELEASE`]: anyone, when `FiatRelease.release64` admits the claim: the proceeds note is
 //!   appended through the pool's `D12Room` admission and the escrow is released.
 //! * [`sub::RECLAIM`]: anyone, when `FiatRelease.cancel64` admits (after `terms.expiry_slot`, no
 //!   seat having endorsed): the refund note [`refund_note`] to `terms.owner_root` is appended and
 //!   the escrow is reclaimed. The maker's own cancel does not exist (`cancel64_owner`).
 
-use crate::anon_pool::keccak256_hash;
+use crate::anon_pool::keccak256_parts;
 use crate::coreceipt_flash::{coreceipt_note_owner_root, ShieldedCoReceiptTerms};
 use crate::pool5::{pool5_nullifier, DrgPool5Note};
+pub use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_BYTES};
+pub use pqtlsn_wire::statement::{Shared, Statement};
 
 /// Opcode of every fiat escrow instruction; the sub-operation is the next byte.
 pub const OP: u8 = 124;
@@ -60,25 +70,27 @@ pub const FIAT_EVENT_TAG: &[u8] = b"DRGFIAT1/EVENT";
 
 const SPEC_DOMAIN: &[u8] = b"DREGGFI/FIAT-ESCROW/v1";
 const CONTEXT_DOMAIN: &[u8] = b"DREGGFI/FIAT-CTX/v2";
-const ENDORSE_DOMAIN: &[u8] = b"DREGGFI/FIAT-ENDORSE/v1";
 const REFUND_SALT_DOMAIN: &[u8] = b"DREGGFI/FIAT-REFUND/v1";
-const _: () = assert!(
-    SPEC_DOMAIN.len() == 22 && CONTEXT_DOMAIN.len() == 19 && ENDORSE_DOMAIN.len() == 23 && REFUND_SALT_DOMAIN.len() == 22
-);
 
-/// Seats of a committee at most (`FiatRelease.shapeOk`).
+/// Seats of a committee at most (`FiatRelease.shapeOk`, `pqtlsn_wire::statement::MAX_SEATS`).
 pub const MAX_SEATS: usize = 4;
-/// A seat's Jorts Everyday80 key: `pk_seed (20) || pk_root (20)`, tree height
-/// [`JORTS_HEIGHT`].
-pub const JORTS_PK_LEN: usize = 40;
-pub const JORTS_HEIGHT: usize = 10;
-/// A Jorts Everyday80 signature at height 10.
-pub const JORTS_SIG_LEN: usize = 4 + 4 + 20 + 32 * 20 + JORTS_HEIGHT * 20;
-/// A shared-handshake `pqtlsn/statement` v1 (`pqtlsn_wire::statement::SHARED_LEN`).
-pub const STATEMENT_LEN: usize = 355;
-const STATEMENT_TAG: &[u8; 16] = b"pqtlsn/statement";
+const _: () = assert!(MAX_SEATS == pqtlsn_wire::statement::MAX_SEATS as usize);
+/// A seat's Jorts Everyday80 key: `pk_seed (20) || pk_root (20)`.
+pub const JORTS_PK_LEN: usize = pqtlsn_sol_wire::jorts::PK_LEN;
+/// A shared-handshake `pqtlsn/statement`.
+pub const STATEMENT_LEN: usize = pqtlsn_wire::statement::SHARED_LEN;
 /// TLS 1.3 groups with a post-quantum key exchange: `MLKEM768`, `MLKEM1024`, `X25519MLKEM768`.
 pub const PQ_GROUPS: [u16; 3] = [0x0201, 0x0202, 0x11EC];
+
+/// The workshop's Keccak-256 (`sol_keccak256` on Solana) as the hash pqtlsn's encoders take.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WireKeccak;
+
+impl pqtlsn_wire::Keccak for WireKeccak {
+    fn hashv(&self, parts: &[&[u8]]) -> [u8; 32] {
+        keccak256_parts(parts)
+    }
+}
 
 /// One bit per statement fact, in `FiatRelease.allFacts` order (the same as
 /// `dreggference_fiat::fact`).
@@ -155,6 +167,24 @@ fn rd_u64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(o)
 }
 
+/// One committee seat as an escrow pins it: the seat (its sol-pqtlsn seat account, the `seat` its
+/// endorsements name), its Jorts Everyday80 key and that key's tree height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeatPin {
+    pub seat: [u8; 32],
+    pub jorts: [u8; JORTS_PK_LEN],
+    pub height: u8,
+}
+
+impl SeatPin {
+    pub const LEN: usize = 32 + JORTS_PK_LEN + 1;
+    pub const NONE: Self = Self { seat: [0; 32], jorts: [0; JORTS_PK_LEN], height: 0 };
+
+    fn is_set(&self) -> bool {
+        self.seat != [0; 32] && self.jorts != [0; JORTS_PK_LEN] && pqtlsn_sol_wire::jorts::valid_height(usize::from(self.height))
+    }
+}
+
 /// What a maker fixes when it opens a fiat escrow: the CoReceipt order, the opening of its escrow
 /// note, what a statement must say, and the committee.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,28 +204,32 @@ pub struct FiatEscrowSpec {
     pub threshold: u8,
     /// The statement's `seat_keys`: pqtlsn's digest of the seats' ML-DSA-87 key pins.
     pub seat_keys: [u8; 32],
-    /// Seat `i`'s Jorts Everyday80 key, for `i < seats`; zero after.
-    pub jorts: [[u8; JORTS_PK_LEN]; MAX_SEATS],
+    /// Seat `i` for `i < seats`; [`SeatPin::NONE`] after.
+    pub pins: [SeatPin; MAX_SEATS],
 }
 
+const T: usize = ShieldedCoReceiptTerms::LEN;
+
 impl FiatEscrowSpec {
-    pub const LEN: usize = ShieldedCoReceiptTerms::LEN + 32 + 24 + 32 + 32 + 8 + 8 + 1 + 1 + 32 + MAX_SEATS * JORTS_PK_LEN;
+    pub const LEN: usize = T + 32 + 24 + 32 + 32 + 8 + 8 + 1 + 1 + 32 + MAX_SEATS * SeatPin::LEN;
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut o = [0u8; Self::LEN];
-        let t = ShieldedCoReceiptTerms::LEN;
-        o[..t].copy_from_slice(&self.terms.encode());
-        o[t..t + 32].copy_from_slice(&self.fill_key);
-        o[t + 32..t + 56].copy_from_slice(&self.salt);
-        o[t + 56..t + 88].copy_from_slice(&self.server_id);
-        o[t + 88..t + 120].copy_from_slice(&self.template);
-        o[t + 120..t + 128].copy_from_slice(&self.not_before.to_le_bytes());
-        o[t + 128..t + 136].copy_from_slice(&self.not_after.to_le_bytes());
-        o[t + 136] = self.seats;
-        o[t + 137] = self.threshold;
-        o[t + 138..t + 170].copy_from_slice(&self.seat_keys);
-        for (i, pk) in self.jorts.iter().enumerate() {
-            o[t + 170 + JORTS_PK_LEN * i..t + 170 + JORTS_PK_LEN * (i + 1)].copy_from_slice(pk);
+        o[..T].copy_from_slice(&self.terms.encode());
+        o[T..T + 32].copy_from_slice(&self.fill_key);
+        o[T + 32..T + 56].copy_from_slice(&self.salt);
+        o[T + 56..T + 88].copy_from_slice(&self.server_id);
+        o[T + 88..T + 120].copy_from_slice(&self.template);
+        o[T + 120..T + 128].copy_from_slice(&self.not_before.to_le_bytes());
+        o[T + 128..T + 136].copy_from_slice(&self.not_after.to_le_bytes());
+        o[T + 136] = self.seats;
+        o[T + 137] = self.threshold;
+        o[T + 138..T + 170].copy_from_slice(&self.seat_keys);
+        for (i, p) in self.pins.iter().enumerate() {
+            let at = T + 170 + SeatPin::LEN * i;
+            o[at..at + 32].copy_from_slice(&p.seat);
+            o[at + 32..at + 32 + JORTS_PK_LEN].copy_from_slice(&p.jorts);
+            o[at + 32 + JORTS_PK_LEN] = p.height;
         }
         o
     }
@@ -204,38 +238,40 @@ impl FiatEscrowSpec {
         if b.len() != Self::LEN {
             return None;
         }
-        let t = ShieldedCoReceiptTerms::LEN;
         let mut salt = [0u8; 24];
-        salt.copy_from_slice(&b[t + 32..t + 56]);
-        let mut jorts = [[0u8; JORTS_PK_LEN]; MAX_SEATS];
-        for (i, pk) in jorts.iter_mut().enumerate() {
-            pk.copy_from_slice(&b[t + 170 + JORTS_PK_LEN * i..t + 170 + JORTS_PK_LEN * (i + 1)]);
+        salt.copy_from_slice(&b[T + 32..T + 56]);
+        let mut pins = [SeatPin::NONE; MAX_SEATS];
+        for (i, p) in pins.iter_mut().enumerate() {
+            let at = T + 170 + SeatPin::LEN * i;
+            p.seat = rd32(b, at);
+            p.jorts.copy_from_slice(&b[at + 32..at + 32 + JORTS_PK_LEN]);
+            p.height = b[at + 32 + JORTS_PK_LEN];
         }
         Some(Self {
-            terms: ShieldedCoReceiptTerms::decode(&b[..t])?,
-            fill_key: rd32(b, t),
+            terms: ShieldedCoReceiptTerms::decode(&b[..T])?,
+            fill_key: rd32(b, T),
             salt,
-            server_id: rd32(b, t + 56),
-            template: rd32(b, t + 88),
-            not_before: rd_u64(b, t + 120),
-            not_after: rd_u64(b, t + 128),
-            seats: b[t + 136],
-            threshold: b[t + 137],
-            seat_keys: rd32(b, t + 138),
-            jorts,
+            server_id: rd32(b, T + 56),
+            template: rd32(b, T + 88),
+            not_before: rd_u64(b, T + 120),
+            not_after: rd_u64(b, T + 128),
+            seats: b[T + 136],
+            threshold: b[T + 137],
+            seat_keys: rd32(b, T + 138),
+            pins,
         })
     }
 
     /// The layout checks the program makes before it records a spec: valid terms, a nonzero fill
-    /// key, `not_before <= not_after`, a nonzero key for each seat and none after. The committee
-    /// shape is `FiatRelease.shape64`'s.
+    /// key, `not_before <= not_after`, a pinned seat (account, key and a height `1..=16`) for
+    /// each seat and none after. The committee shape is `FiatRelease.shape64`'s.
     pub fn well_formed(&self) -> bool {
         let seats = usize::from(self.seats);
         self.terms.validate().is_ok()
             && self.fill_key != [0u8; 32]
             && self.not_before <= self.not_after
             && seats <= MAX_SEATS
-            && self.jorts.iter().enumerate().all(|(i, pk)| (i < seats) == (*pk != [0u8; JORTS_PK_LEN]))
+            && self.pins.iter().enumerate().all(|(i, p)| if i < seats { p.is_set() } else { *p == SeatPin::NONE })
     }
 
     /// The escrow note: `terms.initial_note(fill_secret, salt)` from the fill key alone.
@@ -252,12 +288,7 @@ impl FiatEscrowSpec {
     /// What the funding JoinSplit's `memo_hash` must be, and the escrow's address seed:
     /// `keccak256(SPEC_DOMAIN || program_id || pool_id || encode())`.
     pub fn digest(&self, program_id: &[u8; 32], pool_id: &[u8; 32]) -> [u8; 32] {
-        let mut buf = [0u8; 22 + 64 + Self::LEN];
-        buf[..22].copy_from_slice(SPEC_DOMAIN);
-        buf[22..54].copy_from_slice(program_id);
-        buf[54..86].copy_from_slice(pool_id);
-        buf[86..].copy_from_slice(&self.encode());
-        keccak256_hash(&buf)
+        keccak256_parts(&[SPEC_DOMAIN, program_id, pool_id, &self.encode()])
     }
 }
 
@@ -384,10 +415,7 @@ pub fn proceeds_note(spec: &FiatEscrowSpec, owner_root: &[u8; 32], salt: [u8; 24
 /// The refund note a reclaim appends: the escrowed amount and asset to the maker's
 /// `terms.owner_root`, under a salt the maker recomputes from the escrow's nullifier.
 pub fn refund_note(spec: &FiatEscrowSpec, nullifier: &[u8; 32]) -> DrgPool5Note {
-    let mut buf = [0u8; 22 + 32];
-    buf[..22].copy_from_slice(REFUND_SALT_DOMAIN);
-    buf[22..].copy_from_slice(nullifier);
-    let h = keccak256_hash(&buf);
+    let h = keccak256_parts(&[REFUND_SALT_DOMAIN, nullifier]);
     let mut salt = [0u8; 24];
     salt.copy_from_slice(&h[..24]);
     spec.terms.refund_note(spec.terms.total_sell, salt)
@@ -403,76 +431,50 @@ pub fn fiat_context(
     template: &[u8; 32],
     proceeds_cm: &[u8; 32],
 ) -> [u8; 32] {
-    let mut buf = [0u8; 19 + 32 + 32 + 8 + 32 + 32];
-    buf[..19].copy_from_slice(CONTEXT_DOMAIN);
-    buf[19..51].copy_from_slice(escrow_cm);
-    buf[51..83].copy_from_slice(sell_mint);
-    buf[83..91].copy_from_slice(&total_sell.to_le_bytes());
-    buf[91..123].copy_from_slice(template);
-    buf[123..155].copy_from_slice(proceeds_cm);
-    keccak256_hash(&buf)
+    keccak256_parts(&[CONTEXT_DOMAIN, escrow_cm, sell_mint, &total_sell.to_le_bytes(), template, proceeds_cm])
 }
 
-/// `keccak256` of a statement's bytes, as pqtlsn names a statement.
-pub fn statement_digest(statement: &[u8]) -> [u8; 32] {
-    keccak256_hash(statement)
-}
-
-/// What a seat signs to endorse a statement for an escrow: `keccak256(ENDORSE_DOMAIN ||
-/// program_id || escrow || seat || statement_digest)`.
-pub fn endorsement_digest(program_id: &[u8; 32], escrow: &[u8; 32], seat: u8, statement_digest: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 23 + 32 + 32 + 1 + 32];
-    buf[..23].copy_from_slice(ENDORSE_DOMAIN);
-    buf[23..55].copy_from_slice(program_id);
-    buf[55..87].copy_from_slice(escrow);
-    buf[87] = seat;
-    buf[88..120].copy_from_slice(statement_digest);
-    keccak256_hash(&buf)
-}
-
-/// The fields of a shared-handshake `pqtlsn/statement` v1 (kinds 1, 2, 4) the escrow checks, at
-/// `pqtlsn_wire::statement`'s offsets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StatementView {
-    pub context: [u8; 32],
-    pub time_unix: u64,
-    pub group: u16,
-    pub server_id: [u8; 32],
-    pub template: [u8; 32],
-    pub seat_keys: [u8; 32],
-    pub seats: u8,
-    pub threshold: u8,
-}
-
-/// Read a statement: exactly [`STATEMENT_LEN`] bytes, pqtlsn's tag, version `1`, a shared kind.
-pub fn read_statement(b: &[u8]) -> Option<StatementView> {
-    if b.len() != STATEMENT_LEN || &b[..16] != STATEMENT_TAG || b[16] != 1 || !matches!(b[17], 1 | 2 | 4) {
-        return None;
+/// A shared-handshake statement read with pqtlsn's decoder, and its digest
+/// (`Statement::digest`).
+pub fn read_statement(bytes: &[u8]) -> Option<(Shared, [u8; 32])> {
+    let st = Statement::from_bytes(bytes).ok()?;
+    match &st {
+        Statement::Shared(s) => Some((*s, st.digest(&WireKeccak))),
+        Statement::Resumed(_) => None,
     }
-    Some(StatementView {
-        context: rd32(b, 50),
-        time_unix: rd_u64(b, 82),
-        group: u16::from_le_bytes([b[90], b[91]]),
-        server_id: rd32(b, 94),
-        template: rd32(b, 126),
-        seat_keys: rd32(b, 222),
-        seats: b[289],
-        threshold: b[290],
-    })
 }
 
 /// The statement facts of `stmt` for `escrow`, one [`fact`] bit each, when it pays `proceeds_cm`.
-pub fn statement_facts(escrow: &FiatEscrow, stmt: &StatementView, proceeds_cm: &[u8; 32]) -> u8 {
+pub fn statement_facts(escrow: &FiatEscrow, stmt: &Shared, proceeds_cm: &[u8; 32]) -> u8 {
     let s = &escrow.spec;
+    let c = &stmt.core;
     let context = fiat_context(&escrow.escrow_cm, &s.terms.sell_mint, s.terms.total_sell, &s.template, proceeds_cm);
     let bit = |ok: bool, f: u8| if ok { f } else { 0 };
-    bit(stmt.server_id == s.server_id, fact::SERVER)
-        | bit(stmt.template == s.template, fact::TEMPLATE)
-        | bit(stmt.context == context, fact::CONTEXT)
-        | bit(stmt.time_unix >= s.not_before, fact::NOT_BEFORE)
-        | bit(stmt.time_unix <= s.not_after, fact::NOT_AFTER)
-        | bit(stmt.seats == s.seats && stmt.threshold == s.threshold && stmt.seat_keys == s.seat_keys, fact::COMMITTEE)
-        | bit(PQ_GROUPS.contains(&stmt.group), fact::PQ_GROUP)
+    bit(c.server_id == s.server_id, fact::SERVER)
+        | bit(c.template == s.template, fact::TEMPLATE)
+        | bit(c.context == context, fact::CONTEXT)
+        | bit(c.time_unix >= s.not_before, fact::NOT_BEFORE)
+        | bit(c.time_unix <= s.not_after, fact::NOT_AFTER)
+        | bit(stmt.seats == s.seats && stmt.threshold == s.threshold && c.seat_keys == s.seat_keys, fact::COMMITTEE)
+        | bit(PQ_GROUPS.contains(&c.group), fact::PQ_GROUP)
+}
+
+/// Whether `signature` is seat `seat`'s endorsement of the claim's statement: the endorsement
+/// names `statement_digest` and the pinned seat, and its Jorts signature checks under the pinned
+/// key at the pinned height.
+pub fn endorsement_checks(
+    spec: &FiatEscrowSpec,
+    seat: u8,
+    statement_digest: &[u8; 32],
+    endorsement: &Endorsement,
+    signature: &[u8],
+) -> bool {
+    let Some(pin) = spec.pins.get(usize::from(seat)) else { return false };
+    pin.is_set()
+        && endorsement.statement_digest == *statement_digest
+        && endorsement.seat == pin.seat
+        && pqtlsn_sol_wire::jorts::verify(&WireKeccak, &pin.jorts, usize::from(pin.height), &endorsement.digest(&WireKeccak), signature)
+            .is_some()
 }
 
 /// `OPEN` instruction data: `OP || sub::OPEN || spec`.
@@ -484,7 +486,7 @@ pub fn encode_open(spec: &FiatEscrowSpec) -> [u8; 2 + FiatEscrowSpec::LEN] {
     o
 }
 
-/// `POST` body after the sub-operation: `statement (355) || proceeds_owner_root || proceeds_salt`.
+/// `POST` body after the sub-operation: `statement || proceeds_owner_root || proceeds_salt`.
 pub const POST_BODY_LEN: usize = STATEMENT_LEN + 32 + 24;
 
 pub fn encode_post(statement: &[u8; STATEMENT_LEN], proceeds_owner_root: &[u8; 32], proceeds_salt: &[u8; 24]) -> [u8; 2 + POST_BODY_LEN] {
@@ -507,31 +509,22 @@ pub fn decode_post(body: &[u8]) -> Option<(&[u8], [u8; 32], [u8; 24])> {
     Some((&body[..STATEMENT_LEN], rd32(body, STATEMENT_LEN), salt))
 }
 
-/// `ENDORSE` body after the sub-operation: `seat || jorts_signature`.
-pub const ENDORSE_BODY_LEN: usize = 1 + JORTS_SIG_LEN;
-
-pub fn encode_endorse(seat: u8, signature: &[u8; JORTS_SIG_LEN]) -> [u8; 2 + ENDORSE_BODY_LEN] {
-    let mut o = [0u8; 2 + ENDORSE_BODY_LEN];
-    o[0] = OP;
-    o[1] = sub::ENDORSE;
-    o[2] = seat;
-    o[3..].copy_from_slice(signature);
-    o
-}
-
-/// `(seat, signature)`.
-pub fn decode_endorse(body: &[u8]) -> Option<(u8, &[u8; JORTS_SIG_LEN])> {
-    if body.len() != ENDORSE_BODY_LEN {
-        return None;
-    }
-    Some((body[0], body[1..].try_into().ok()?))
+/// `ENDORSE` body after the sub-operation: `seat || endorsement (212) || signature`, the
+/// signature `pqtlsn_sol_wire::jorts::sig_len` of the seat key's height. Returns `(seat,
+/// endorsement, signature)`.
+pub fn decode_endorse(body: &[u8]) -> Option<(u8, Endorsement, &[u8])> {
+    let (&seat, rest) = body.split_first()?;
+    let e = Endorsement::from_bytes(rest.get(..ENDORSEMENT_BYTES)?)?;
+    Some((seat, e, &rest[ENDORSEMENT_BYTES..]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pqtlsn_wire::statement::{Core, Release};
 
     fn spec() -> FiatEscrowSpec {
+        let pin = |k: u8| SeatPin { seat: [k; 32], jorts: [k + 1; JORTS_PK_LEN], height: 10 };
         FiatEscrowSpec {
             terms: ShieldedCoReceiptTerms {
                 sell_mint: [1; 32],
@@ -558,25 +551,50 @@ mod tests {
             seats: 3,
             threshold: 2,
             seat_keys: [10; 32],
-            jorts: [[11; 40], [12; 40], [13; 40], [0; 40]],
+            pins: [pin(11), pin(13), pin(15), SeatPin::NONE],
         }
     }
 
-    fn statement(spec: &FiatEscrowSpec, escrow_cm: &[u8; 32], proceeds_cm: &[u8; 32]) -> [u8; STATEMENT_LEN] {
-        let mut b = [0u8; STATEMENT_LEN];
-        b[..16].copy_from_slice(STATEMENT_TAG);
-        b[16] = 1;
-        b[17] = 1;
-        let ctx = fiat_context(escrow_cm, &spec.terms.sell_mint, spec.terms.total_sell, &spec.template, proceeds_cm);
-        b[50..82].copy_from_slice(&ctx);
-        b[82..90].copy_from_slice(&150u64.to_le_bytes());
-        b[90..92].copy_from_slice(&0x11ECu16.to_le_bytes());
-        b[94..126].copy_from_slice(&spec.server_id);
-        b[126..158].copy_from_slice(&spec.template);
-        b[222..254].copy_from_slice(&spec.seat_keys);
-        b[289] = spec.seats;
-        b[290] = spec.threshold;
-        b
+    fn escrow(s: FiatEscrowSpec) -> FiatEscrow {
+        FiatEscrow {
+            escrow_cm: s.escrow_note().commitment(),
+            spec: s,
+            pool_id: [20; 32],
+            spec_digest: s.digest(&[21; 32], &[20; 32]),
+            nullifier: [22; 32],
+            leaf_index: 7,
+            status: status::OPEN,
+            endorsed: 0b101,
+            released: [0; 32],
+            bump: 250,
+        }
+    }
+
+    fn statement(e: &FiatEscrow, proceeds_cm: &[u8; 32]) -> Shared {
+        let s = &e.spec;
+        Shared {
+            core: Core {
+                sid: [1; 32],
+                context: fiat_context(&e.escrow_cm, &s.terms.sell_mint, s.terms.total_sell, &s.template, proceeds_cm),
+                time_unix: 150,
+                group: 0x11EC,
+                suite: 0x1303,
+                server_id: s.server_id,
+                template: s.template,
+                req_commit: [2; 32],
+                sats_commit: [3; 32],
+                cats_commit: [4; 32],
+                seat_keys: s.seat_keys,
+                share_root: [5; 32],
+            },
+            engine: pqtlsn_wire::statement::ENGINE_AUTHENTICATED,
+            binding: 0,
+            split: 0,
+            seats: s.seats,
+            threshold: s.threshold,
+            transcript_id: [6; 32],
+            release: Release::Relayed { resp_commit: [7; 32] },
+        }
     }
 
     #[test]
@@ -585,23 +603,15 @@ mod tests {
         assert!(s.well_formed());
         assert_eq!(FiatEscrowSpec::decode(&s.encode()), Some(s));
         let mut short = s;
-        short.jorts[2] = [0; 40];
+        short.pins[2] = SeatPin::NONE;
         assert!(!short.well_formed());
         let mut extra = s;
-        extra.jorts[3] = [1; 40];
+        extra.pins[3] = s.pins[0];
         assert!(!extra.well_formed());
-        let e = FiatEscrow {
-            spec: s,
-            pool_id: [20; 32],
-            spec_digest: s.digest(&[21; 32], &[20; 32]),
-            escrow_cm: s.escrow_note().commitment(),
-            nullifier: [22; 32],
-            leaf_index: 7,
-            status: status::OPEN,
-            endorsed: 0b101,
-            released: [0; 32],
-            bump: 250,
-        };
+        let mut tall = s;
+        tall.pins[1].height = 17;
+        assert!(!tall.well_formed());
+        let e = escrow(s);
         let mut buf = [0u8; FiatEscrow::LEN];
         e.pack(&mut buf).unwrap();
         assert_eq!(FiatEscrow::unpack(&buf), Some(e));
@@ -623,42 +633,28 @@ mod tests {
 
     #[test]
     fn every_fact_holds_only_for_its_own_field() {
-        let s = spec();
-        let e = FiatEscrow {
-            spec: s,
-            pool_id: [20; 32],
-            spec_digest: [0; 32],
-            escrow_cm: s.escrow_note().commitment(),
-            nullifier: [0; 32],
-            leaf_index: 0,
-            status: status::OPEN,
-            endorsed: 0,
-            released: [0; 32],
-            bump: 0,
-        };
+        let e = escrow(spec());
         let proceeds = [30u8; 32];
-        let good = statement(&s, &e.escrow_cm, &proceeds);
-        let view = read_statement(&good).unwrap();
-        assert_eq!(statement_facts(&e, &view, &proceeds), fact::ALL);
-        assert_eq!(statement_facts(&e, &view, &[31; 32]), fact::ALL & !fact::CONTEXT);
-        let changed = |at: usize, v: u8| {
-            let mut b = good;
-            b[at] ^= v;
-            statement_facts(&e, &read_statement(&b).unwrap(), &proceeds)
+        let good = statement(&e, &proceeds);
+        let bytes = Statement::Shared(good).to_bytes();
+        let (read, digest) = read_statement(bytes.as_bytes()).unwrap();
+        assert_eq!(read, good);
+        assert_eq!(digest, keccak256_parts(&[bytes.as_bytes()]));
+        assert_eq!(statement_facts(&e, &good, &proceeds), fact::ALL);
+        assert_eq!(statement_facts(&e, &good, &[31; 32]), fact::ALL & !fact::CONTEXT);
+        let with = |f: &dyn Fn(&mut Shared)| {
+            let mut s = good;
+            f(&mut s);
+            statement_facts(&e, &s, &proceeds)
         };
-        assert_eq!(changed(95, 1), fact::ALL & !fact::SERVER);
-        assert_eq!(changed(127, 1), fact::ALL & !fact::TEMPLATE);
-        assert_eq!(changed(83, 1), fact::ALL & !fact::NOT_AFTER);
-        assert_eq!(changed(223, 1), fact::ALL & !fact::COMMITTEE);
-        assert_eq!(changed(290, 3), fact::ALL & !fact::COMMITTEE);
-        assert_eq!(changed(90, 0xEC ^ 0x1D), fact::ALL & !fact::PQ_GROUP);
-        let mut early = good;
-        early[82..90].copy_from_slice(&99u64.to_le_bytes());
-        assert_eq!(statement_facts(&e, &read_statement(&early).unwrap(), &proceeds), fact::ALL & !fact::NOT_BEFORE);
-        let mut bad = good;
-        bad[16] = 2;
-        assert!(read_statement(&bad).is_none());
-        assert!(read_statement(&good[..354]).is_none());
+        assert_eq!(with(&|s| s.core.server_id[0] ^= 1), fact::ALL & !fact::SERVER);
+        assert_eq!(with(&|s| s.core.template[0] ^= 1), fact::ALL & !fact::TEMPLATE);
+        assert_eq!(with(&|s| s.core.time_unix = 99), fact::ALL & !fact::NOT_BEFORE);
+        assert_eq!(with(&|s| s.core.time_unix = 201), fact::ALL & !fact::NOT_AFTER);
+        assert_eq!(with(&|s| s.core.seat_keys[0] ^= 1), fact::ALL & !fact::COMMITTEE);
+        assert_eq!(with(&|s| s.threshold = 3), fact::ALL & !fact::COMMITTEE);
+        assert_eq!(with(&|s| s.core.group = 0x001D), fact::ALL & !fact::PQ_GROUP);
+        assert!(read_statement(&bytes.as_bytes()[..STATEMENT_LEN - 1]).is_none());
     }
 
     #[test]
@@ -667,10 +663,23 @@ mod tests {
         let post = encode_post(&stmt, &[1; 32], &[2; 24]);
         let (st, root, salt) = decode_post(&post[2..]).unwrap();
         assert_eq!((st, root, salt), (&stmt[..], [1; 32], [2; 24]));
-        let sig = [3u8; JORTS_SIG_LEN];
-        let e = encode_endorse(2, &sig);
-        assert_eq!(decode_endorse(&e[2..]), Some((2, &sig)));
-        assert_eq!(JORTS_SIG_LEN, 868);
+        let en = Endorsement {
+            program_id: [1; 32],
+            request: [2; 32],
+            instance: 3,
+            attempt: 4,
+            seat: [5; 32],
+            statement_digest: [6; 32],
+            resp_commit: [7; 32],
+            lock: [8; 32],
+            commit_by: 9,
+        };
+        let sig_len = pqtlsn_sol_wire::jorts::sig_len(10);
+        let sig = [3u8; 868];
+        assert_eq!(sig_len, 868);
+        let body = [&[2u8][..], &en.to_bytes()[..], &sig[..]].concat();
+        let (seat, back, s) = decode_endorse(&body).unwrap();
+        assert_eq!((seat, back, s), (2, en, &sig[..]));
         assert_eq!(encode_open(&spec())[2..], spec().encode());
     }
 }

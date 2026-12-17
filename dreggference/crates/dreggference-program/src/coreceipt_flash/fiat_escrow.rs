@@ -5,9 +5,9 @@
 //! shape an escrow may have (`shape64`), whether a seat's checked signature adds it to a claim
 //! (`endorse64`), whether a claim releases the escrow (`release64`) and whether the escrow may be
 //! reclaimed (`cancel64`, never the maker's own cancel). This module gathers the facts those
-//! decisions take (byte comparisons, the Jorts Everyday80 check of `qsag_core::jorts_keccak`, the
-//! clock) and applies the outcome: the escrow note's nullifier marker at funding, and one append
-//! through the pool's `D12Room` admission at release or reclaim.
+//! decisions take (byte comparisons, pqtlsn's statement decoder, sol-pqtlsn's Jorts Everyday80
+//! check of a seat's endorsement, the clock) and applies the outcome: the escrow note's nullifier
+//! marker at funding, and one append through the pool's `D12Room` admission at release or reclaim.
 
 use super::pool5_ledger::{admit_append, facts, split_ledger};
 use super::{
@@ -19,18 +19,15 @@ use dreggference_d12::{Facts, Kind};
 use dreggference_fiat::Status;
 use dreggference_wire::coreceipt_flash::{accounts::JOINSPLIT_POOL5, ix::EXECUTE_POOL5_JOINSPLIT};
 use dreggference_wire::fiat_escrow::{
-    decode_endorse, decode_post, endorsement_digest, fact, proceeds_note, read_statement, refund_note,
-    statement_digest, statement_facts, status, sub, FiatClaim, FiatEscrow, FiatEscrowSpec, FIAT_EVENT_TAG,
-    JORTS_PK_LEN, JORTS_SIG_LEN, MAX_SEATS, SEED_FIAT_CLAIM, SEED_FIAT_ESCROW,
+    decode_endorse, decode_post, endorsement_checks, fact, proceeds_note, read_statement, refund_note,
+    statement_facts, status, sub, FiatClaim, FiatEscrow, FiatEscrowSpec, FIAT_EVENT_TAG, SEED_FIAT_CLAIM,
+    SEED_FIAT_ESCROW,
 };
 use dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES;
 use dreggference_wire::pool5_joinsplit::ExecutePool5JoinSplitArgs;
 use pinocchio::sysvars::instructions::Instructions;
-use qsag_core::jorts_keccak::{verify_jorts_ev80_wire, Keccak256Oracle, EV80_N, EV80_SIG_BYTES};
 
 pub use dreggference_wire::fiat_escrow::OP;
-
-const _: () = assert!(EV80_SIG_BYTES == JORTS_SIG_LEN && 2 * EV80_N == JORTS_PK_LEN);
 
 fn invalid() -> ProgramError {
     err(DreggError::FiatEscrowInvalid)
@@ -218,13 +215,12 @@ fn post(program_id: &Address, accounts: &mut [AccountView], body: &[u8]) -> Prog
     if e.status != status::OPEN {
         return Err(invalid());
     }
-    let view = read_statement(statement).ok_or_else(invalid)?;
+    let (shared, digest) = read_statement(statement).ok_or_else(invalid)?;
     let proceeds_cm = proceeds_note(&e.spec, &proceeds_owner_root, proceeds_salt).commitment();
-    let facts = statement_facts(&e, &view, &proceeds_cm);
+    let facts = statement_facts(&e, &shared, &proceeds_cm);
     if facts != fact::ALL {
         return Err(invalid());
     }
-    let digest = statement_digest(statement);
     if claim.data_len() != 0 {
         return Err(err(DreggError::AlreadyInitialized));
     }
@@ -243,56 +239,18 @@ fn post(program_id: &Address, accounts: &mut [AccountView], body: &[u8]) -> Prog
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
-/// `sol_keccak256` on chain, the same Keccak-256 on the host.
-struct ChainKeccak;
-
-impl Keccak256Oracle for ChainKeccak {
-    #[inline(always)]
-    fn keccak256(&self, data: &[u8]) -> [u8; 32] {
-        #[cfg(target_os = "solana")]
-        {
-            #[repr(C)]
-            struct SolSlice {
-                ptr: *const u8,
-                len: u64,
-            }
-            let slice = SolSlice { ptr: data.as_ptr(), len: data.len() as u64 };
-            let mut out = [0u8; 32];
-            // SAFETY: one `(ptr, len)` slice that lives for the call; `out` is 32 writable bytes.
-            unsafe {
-                pinocchio::syscalls::sol_keccak256((&slice as *const SolSlice).cast::<u8>(), 1, out.as_mut_ptr());
-            }
-            out
-        }
-        #[cfg(not(target_os = "solana"))]
-        {
-            qsag_core::jorts_keccak::HostKeccak256.keccak256(data)
-        }
-    }
-}
-
-/// Whether `signature` is seat key `pk`'s Jorts Everyday80 signature on `digest`.
-#[inline(never)]
-fn jorts_checks(pk: &[u8; JORTS_PK_LEN], digest: &[u8; 32], signature: &[u8; JORTS_SIG_LEN]) -> bool {
-    let mut seed = [0u8; EV80_N];
-    let mut root = [0u8; EV80_N];
-    seed.copy_from_slice(&pk[..EV80_N]);
-    root.copy_from_slice(&pk[EV80_N..]);
-    verify_jorts_ev80_wire(&ChainKeccak, &seed, &root, digest, signature).is_some()
-}
-
-/// `ENDORSE`: `[escrow (w), claim (w)]`, body `seat || signature`. The seat's signature over
-/// [`endorsement_digest`] is checked under its key in the spec, and `endorse64` decides.
+/// `ENDORSE`: `[escrow (w), claim (w)]`, body `seat || endorsement || signature`: sol-pqtlsn's
+/// endorsement of the claim's statement by the seat the escrow pins, checked under the seat's
+/// Jorts key ([`endorsement_checks`]), and `endorse64` decides.
 #[inline(never)]
 fn endorse(program_id: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
     let [escrow, claim] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
     };
-    let (seat, signature) = decode_endorse(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let (seat, endorsement, signature) = decode_endorse(body).ok_or(err(DreggError::InvalidInstruction))?;
     let mut e = load_escrow(escrow, program_id)?;
     let mut c = load_claim(claim, program_id, escrow.address())?;
-    let digest = endorsement_digest(program_id.as_array(), escrow.address().as_array(), seat, &c.statement_digest);
-    let checked = usize::from(seat) < MAX_SEATS && jorts_checks(&e.spec.jorts[usize::from(seat)], &digest, signature);
+    let checked = endorsement_checks(&e.spec, seat, &c.statement_digest, &endorsement, signature);
     let mask = dreggference_fiat::endorse(status_of(&e)?, e.spec.seats, c.endorsed, seat, checked)
         .ok_or(err(DreggError::FiatEndorsementRefused))?;
     c.endorsed = mask;

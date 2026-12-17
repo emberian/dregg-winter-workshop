@@ -13,6 +13,7 @@ pub mod capability_directory;
 pub mod coreceipt_flash;
 pub mod delegated_watch;
 pub mod dreggfi_router;
+pub mod fiat_escrow;
 pub mod ed448_slash;
 pub mod oblivious_naming;
 pub mod operator_endpoint;

@@ -1450,6 +1450,52 @@ pub fn jorts_keccak_reference_keygen(
     build_merkle_material(profile, pk_seed, leaves)
 }
 
+/// Single-party reference `Everyday80-1TX` signature of `msg_digest` with one-time `leaf` of the
+/// key [`jorts_keccak_reference_keygen`] made from `sk_seed`, checked with
+/// [`verify_jorts_ev80_wire`] before it is returned. The caller never signs two digests with one
+/// leaf.
+pub fn jorts_ev80_reference_sign(
+    key: &JortsKeccakKeyMaterial,
+    sk_seed: &[u8; 32],
+    leaf: u32,
+    msg_digest: &[u8; 32],
+    retry_salt: [u8; EV80_N],
+) -> Result<[u8; EV80_SIG_BYTES], JortsKeccakError> {
+    let profile = key.pk.profile;
+    if profile != JortsKeccakProfile::Ev80_1TX || leaf as usize >= key.active_leaves {
+        return Err(JortsKeccakError::InvalidParameters);
+    }
+    let (ctr, digits) = KeccakDigestGrinder::new(&key.pk, leaf, &retry_salt, msg_digest)
+        .grind()
+        .ok_or(JortsKeccakError::GrindExhausted)?;
+    let chains = (0..EV80_V)
+        .map(|c| {
+            let base = ref_wots_base(profile, &key.pk.pk_seed, sk_seed, leaf, c as u32);
+            keccak_chain_steps(profile, &key.pk.pk_seed, leaf, c as u32, 0, usize::from(digits[c]), &base)
+        })
+        .collect();
+    let sig = JortsKeccakSig {
+        profile,
+        leaf,
+        ctr,
+        retry_salt: retry_salt.to_vec(),
+        chains,
+        auth: key.auth_path(leaf as usize),
+    };
+    let mut out = [0u8; EV80_SIG_BYTES];
+    out.copy_from_slice(&sig.to_bytes());
+    let (Ok(pk_seed), Ok(pk_root)) = (
+        <&[u8; EV80_N]>::try_from(&key.pk.pk_seed[..]),
+        <&[u8; EV80_N]>::try_from(&key.pk.pk_root[..]),
+    ) else {
+        return Err(JortsKeccakError::InvalidParameters);
+    };
+    if verify_jorts_ev80_wire(&HostKeccak256, pk_seed, pk_root, msg_digest, &out) != Some(leaf) {
+        return Err(JortsKeccakError::SelfCheckFailed);
+    }
+    Ok(out)
+}
+
 // ============================================================================
 // 5. Real 2-of-3 Cut-the-Hash MPC on `Rss256Engine` (Mode 3A & Mode 3B Window)
 // ============================================================================
@@ -2522,6 +2568,24 @@ mod tests {
     use crate::belt_latch::MemoryWal;
     use crate::keccak_mpc::run_dealerless_rss_dkg_2of3;
     use crate::preprocessing::PartyPrivateRng;
+
+    /// The single-party signature checks at its leaf, and only for its digest.
+    #[test]
+    fn reference_ev80_signature_checks_at_its_leaf() {
+        let profile = JortsKeccakProfile::Ev80_1TX;
+        let key = jorts_keccak_reference_keygen(profile, &[7; 32], &[9; EV80_N], 4);
+        let msg = host_keccak256(b"reference leaf 3");
+        let sig = jorts_ev80_reference_sign(&key, &[7; 32], 3, &msg, [1; EV80_N]).unwrap();
+        let (seed, root): (&[u8; EV80_N], &[u8; EV80_N]) =
+            (key.pk.pk_seed[..].try_into().unwrap(), key.pk.pk_root[..].try_into().unwrap());
+        assert_eq!(verify_jorts_ev80_wire(&HostKeccak256, seed, root, &msg, &sig), Some(3));
+        let other = host_keccak256(b"another digest");
+        assert_eq!(verify_jorts_ev80_wire(&HostKeccak256, seed, root, &other, &sig), None);
+        assert_eq!(
+            jorts_ev80_reference_sign(&key, &[7; 32], 4, &msg, [1; EV80_N]),
+            Err(JortsKeccakError::InvalidParameters)
+        );
+    }
 
     fn test_rss_engine(tag: u8) -> (Rss256Engine, [u8; 32]) {
         let sid = [tag; 32];

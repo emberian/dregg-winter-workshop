@@ -30,7 +30,7 @@
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 
-#[cfg(not(target_os = "solana"))]
+#[cfg(test)]
 use dsig_field::keccak::keccak256;
 
 use crate::pool_spend::{quad_node_hash, POOL_QUAD_DEPTH, POOL_QUAD_ZERO_HASHES};
@@ -1532,18 +1532,17 @@ const fn sol_syscall_hash(buf: &[u8]) -> usize {
 /// `dsig_field::keccak::keccak256` on host/WASM.
 #[inline]
 pub(crate) fn keccak256_hash(data: &[u8]) -> [u8; 32] {
+    keccak256_parts(&[data])
+}
+
+/// Keccak-256 of the concatenation of `parts`: one `sol_keccak256` call on Solana.
+#[inline]
+pub(crate) fn keccak256_parts(parts: &[&[u8]]) -> [u8; 32] {
     #[cfg(target_os = "solana")]
     {
-        #[repr(C)]
-        struct SolSlice {
-            ptr: *const u8,
-            len: u64,
-        }
-        let slice = SolSlice {
-            ptr: data.as_ptr(),
-            len: data.len() as u64,
-        };
         let mut out = [0u8; 32];
+        // `parts` is an array of `&[u8]` fat pointers: the `(addr, len)` slices the syscall reads,
+        // live for the call.
         #[cfg(target_feature = "static-syscalls")]
         unsafe {
             #[repr(usize)]
@@ -1552,20 +1551,24 @@ pub(crate) fn keccak256_hash(data: &[u8]) -> [u8; 32] {
             }
             let f: extern "C" fn(*const u8, u64, *mut u8) -> u64 =
                 core::mem::transmute(Syscall::Code);
-            f((&slice as *const SolSlice).cast::<u8>(), 1, out.as_mut_ptr());
+            f(parts.as_ptr().cast::<u8>(), parts.len() as u64, out.as_mut_ptr());
         }
         #[cfg(not(target_feature = "static-syscalls"))]
         unsafe {
             extern "C" {
                 fn sol_keccak256(vals: *const u8, val_len: u64, hash_result: *mut u8) -> u64;
             }
-            sol_keccak256((&slice as *const SolSlice).cast::<u8>(), 1, out.as_mut_ptr());
+            sol_keccak256(parts.as_ptr().cast::<u8>(), parts.len() as u64, out.as_mut_ptr());
         }
         out
     }
     #[cfg(not(target_os = "solana"))]
     {
-        keccak256(data)
+        let mut h = dsig_field::keccak::Keccak256::new();
+        for p in parts {
+            h.update(p);
+        }
+        h.finalize()
     }
 }
 
