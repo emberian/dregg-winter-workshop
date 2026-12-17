@@ -5,6 +5,7 @@ mod audit;
 mod audit_rpc;
 mod funding;
 mod mandate;
+pub(crate) mod r1_report;
 mod rpc;
 mod rpc_bids;
 mod rpc_client;

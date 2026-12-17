@@ -8,6 +8,9 @@ mod encrypted;
 #[cfg(unix)]
 #[path = "../market/mod.rs"]
 mod market;
+#[cfg(unix)]
+#[path = "../market/r1_web.rs"]
+mod r1_web;
 
 #[cfg(unix)]
 const HELP: &str = r#"market-node COMMAND [ARGUMENTS]
@@ -75,7 +78,13 @@ Discovery from a trusted directory
   to restrict subsequent discovery or purchase to that operator.
 
 Encrypted local buyer (private workshop, one Bonsai continuation)
-  buy-encrypted ORDER [--prompt FILE | --ids FILE]
+  fi-r1 DIST PRIVATE_DIR
+  Serve the built fi-demo on loopback for one local D12 order. Reuse
+  PRIVATE_DIR to reopen. Only serve a trusted build, on a private host.
+  r1-receipt ORDER SIGNING_KEY_FILE
+  Recheck and sign the public payment summary. Creates a private key if absent.
+
+  buy-encrypted ORDER [--prompt FILE | --ids FILE | --prompt-stdin | --ids-stdin]
   DREGG_COMPACT_ORDER=1 requires independent signers and compact payout.
   Exit 75 while waiting for operators. Repeat to verify delivery.
   Exit 76 with a refund bill when an idle local R1 order expires.
@@ -139,6 +148,13 @@ fn main() {
         || matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
     {
         println!("{HELP}");
+        return;
+    }
+    if matches!(args[0].as_str(), "fi-r1" | "r1-receipt") {
+        if let Err(e) = r1_web::run(&args) {
+            eprintln!("market-node: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if args[0] == "buy-encrypted" {

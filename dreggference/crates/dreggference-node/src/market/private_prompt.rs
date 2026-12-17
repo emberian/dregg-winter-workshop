@@ -43,6 +43,10 @@ pub(super) fn prompt(model: &BonsaiGgufModel, path: &Path, ids: bool) -> Result<
     if !f.metadata()?.is_file() {
         return Err("expected a local prompt file".into());
     }
+    read_prompt(model, f, ids)
+}
+
+pub(super) fn read_prompt(model: &BonsaiGgufModel, f: impl Read, ids: bool) -> Result<Vec<u32>> {
     let mut bytes = Zeroizing::new(Vec::new());
     f.take(16_385).read_to_end(&mut bytes)?;
     if bytes.is_empty() || bytes.len() > 16_384 {
