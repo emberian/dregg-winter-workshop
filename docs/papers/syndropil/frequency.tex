@@ -91,7 +91,7 @@ For $H$ the unnormalized Walsh matrix of order 128, let two learned coefficient 
 \[
  z=H(A\odot B)/128,\qquad z_k=\sum_{i\oplus j=k}a_i b_j.
 \]
-The tested supports have 37 or 38 entries. The pairwise XORs occupy 114 positions, leaving fourteen forbidden frequencies. In 1,224 synthetic tiles all tested adjacent three-symbol changes were detected before rounding, while a weight-four codeword and a coherent change of the learned map passed. A finite-field Fourier alternative had distance 54 or 56 at the tested widths, but fourth-degree products already filled the length-128 space. Large distance at one gate does not imply closure under the next product~\cite{product}.
+The tested supports have 37 or 38 entries. The pairwise XORs occupy 114 positions, leaving fourteen forbidden frequencies. All 1,224 honest synthetic tiles passed. Every one of 126 adjacent three-symbol edits of one tile per width was detected before rounding, while a weight-four codeword and a coherent change of the learned map passed. A finite-field Fourier alternative had distance 54 or 56 at the tested widths, but fourth-degree products already filled the length-128 space. Large distance at one gate does not imply closure under the next product~\cite{product}.
 
 Rounding in the value basis destroyed all fourteen-check tests on 78,336 clean shift-15 tiles. Rounding in the coefficient basis preserves zero coefficients. For $q=\lfloor(z+1)/2\rfloor$ the remainder $r=2q-z$ must be a bit. Write $T=2Hq-A\odot B$ and $U=H\mathbf 1$. Parseval gives
 \[

@@ -298,7 +298,7 @@ ID & Study & Result and scope\\\midrule
 \addlinespace[7pt]
 \textsf{E120} & \textbf{Hidden column scales} & Three scaled rows of width 5,120 needed 1,280 B of registration evidence and 1,856 B per proof. The first winner after flooring differed from the raw maximum. \\
 \addlinespace[7pt]
-\textsf{E121} & \textbf{Full block commitment} & Folding one 64-step sequence with three hidden scores per step reduced proof size from 10,304 to 2,080 B. Verification rose from 0.93 to 1.60 s. \\
+\textsf{E121} & \textbf{Full block commitment} & Folding one 64-step sequence with three hidden scores per step reduced proof size from 10,304 to 2,080 B. Verification took 0.93 s with a Rust range helper and 1.60 s for the fold in Python calling libsodium, so the time difference mixes implementation and argument. \\
 \addlinespace[7pt]
 \textsf{E122} & \textbf{Trit enrollment} & The 3 by 5,120 fixture used a 2,208 B bit argument plus 1,280 B scale proof. A row containing 2 failed both tested misrepresentations. \\
 \addlinespace[7pt]
