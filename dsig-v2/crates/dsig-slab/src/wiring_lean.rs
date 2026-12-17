@@ -10,9 +10,10 @@
 //! scratch list is a list; what this module must do for that to describe a run is:
 //!
 //! * `sw_mul`, `sw_add`: the product and the sum in `GF(2^320)`; `sw_zero`, `sw_one`: its
-//!   constants; `sw_coord(i)`: coordinate `i` of the point, zero past it;
+//!   constants; `sw_coord(i)`: coordinate `i` of the point, zero past it; `sw_word(i)`: word `i`
+//!   of the statement ([`words`]), zero past it;
 //! * `sw_eq(b, n, i)`: `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the
-//!   point reading zero;
+//!   point reading zero (served from a table of the run once it has been read a few times);
 //! * the scratch list only grows: `sw_push(t, h)` appends `h` when `t` is the list's length and
 //!   returns the new length; `sw_get(t, i)` is entry `i` when `i < t <= length`. A push through
 //!   a token that is not the current length, a read at or past its token, or a handle that names
@@ -20,21 +21,39 @@
 //!   So a result is what the Lean functions mean: they never see an entry other than the one
 //!   pushed at that index.
 use dsig_binfield::BinExt;
+use dsig_binfield::poly::eq_table;
+
+use crate::wiring::Wiring;
 
 unsafe extern "C" {
     fn sw_strided_side(
         cx: u64, t: u64, rkb: u64, k: u64, rbb: u64, b: u64, wb: u64, n: u64, start: u64, stride: u64, count: u64, width: u64,
     ) -> u64;
+    fn sw_wiring_mu(cx: u64) -> u64;
+    fn sw_wiring_weight(cx: u64, t: u64, mu: u64, n: u64) -> u64;
+    fn sw_wiring_target(cx: u64, t: u64, mu: u64) -> u64;
 }
 
+/// `sw_eq` reads of up to this many coordinates are served from one table; longer reads
+/// multiply two.
+const EQ_BITS: u64 = 12;
+/// A run of coordinates gets its table when it has been read this many times.
+const EQ_TABLE_AFTER: u8 = 3;
+const NONE: u32 = u32::MAX;
+
 /// The values of one evaluation: the point (handles `0 .. coords`), zero and one, then every
-/// value the compiled code makes; and its scratch list of handles.
+/// value the compiled code makes; its scratch list of handles; and the statement's words.
 #[derive(Default)]
 pub(crate) struct Arena {
     vals: Vec<BinExt>,
     coords: usize,
     scratch: Vec<u64>,
     failed: bool,
+    words: Vec<u64>,
+    /// The first handle of the table of `eq(x[b .. b + n], .)` at `b * (EQ_BITS + 1) + n`.
+    eq: Vec<u32>,
+    /// How often that run has been read without a table.
+    eq_reads: Vec<u8>,
 }
 
 impl Arena {
@@ -46,6 +65,55 @@ impl Arena {
         self.vals.push(BinExt::ONE);
         self.scratch.clear();
         self.failed = false;
+        self.eq.clear();
+        self.eq.resize(self.coords * (EQ_BITS as usize + 1) + 1, NONE);
+        self.eq_reads.clear();
+        self.eq_reads.resize(self.eq.len(), 0);
+    }
+    /// `prod_{u < n} (bit u of i ? x_{b+u} : 1 + x_{b+u})`, coordinates past the point reading
+    /// zero: from the run's table once it has one, else the product.
+    fn eq(&mut self, b: u64, n: u64, i: u64) -> u64 {
+        if n > 64 {
+            self.failed = true;
+            return self.zero();
+        }
+        if n > EQ_BITS {
+            let lo = self.eq(b, EQ_BITS, i);
+            let hi = self.eq(b.wrapping_add(EQ_BITS), n - EQ_BITS, i >> EQ_BITS);
+            let v = self.get(lo) * self.get(hi);
+            return self.push(v);
+        }
+        let i = i & ((1u64 << n) - 1);
+        let slot = b.checked_add(n).filter(|&e| e <= self.coords as u64).map(|_| b as usize * (EQ_BITS as usize + 1) + n as usize);
+        if let Some(s) = slot {
+            if self.eq[s] != NONE {
+                return self.eq[s] as u64 + i;
+            }
+            self.eq_reads[s] = self.eq_reads[s].saturating_add(1);
+            if self.eq_reads[s] >= EQ_TABLE_AFTER && self.vals.len() + (1usize << n) < NONE as usize {
+                let start = self.vals.len();
+                let table = eq_table(&self.vals[b as usize..(b + n) as usize]);
+                self.vals.extend(table);
+                self.eq[s] = start as u32;
+                return start as u64 + i;
+            }
+        }
+        let mut v = BinExt::ONE;
+        for u in 0..n {
+            let x = self.coord(b.wrapping_add(u));
+            v = v * if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x };
+        }
+        self.push(v)
+    }
+    /// The value of the scratch list's last entry after a kernel returned the token `t`; `None`
+    /// when the evaluation failed.
+    fn result(&mut self, t: u64) -> Option<BinExt> {
+        if self.failed || t == 0 || t != self.scratch.len() as u64 {
+            return None;
+        }
+        let top = self.scratch[t as usize - 1];
+        let v = self.get(top);
+        (!self.failed).then_some(v)
     }
     fn zero(&self) -> u64 {
         self.coords as u64
@@ -110,22 +178,12 @@ unsafe extern "C" fn sw_coord(cx: u64, i: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sw_eq(cx: u64, b: u64, n: u64, i: u64) -> u64 {
-    let ar = unsafe { arena(cx) };
-    if n > 64 {
-        ar.failed = true;
-        return ar.zero();
-    }
-    let mut v = BinExt::ONE;
-    for u in 0..n {
-        let x = ar.coord(b.wrapping_add(u));
-        v = v * if (i >> u) & 1 == 1 { x } else { BinExt::ONE ^ x };
-    }
-    ar.push(v)
+    unsafe { arena(cx) }.eq(b, n, i)
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn sw_word(_cx: u64, _i: u64) -> u64 {
-    0
+unsafe extern "C" fn sw_word(cx: u64, i: u64) -> u64 {
+    unsafe { arena(cx) }.words.get(i as usize).copied().unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -171,18 +229,98 @@ pub(crate) fn strided_side(
     // SAFETY: the compiled code reaches the arena only through the operations above, each given
     // `cx`; `arena` is not otherwise used until the call returns.
     let t = unsafe { sw_strided_side(cx, 0, 0, k, k, b, k + b, n, start as u64, stride as u64, count as u64, width as u64) };
-    if arena.failed || t == 0 || t != arena.scratch.len() as u64 {
-        return None;
+    arena.result(t)
+}
+
+/// The words of a wiring statement, in the layout `WiringC`'s module doc fixes (`bit_vars`, the
+/// nine counts, the records list after list, then every slice's values): what the compiled
+/// evaluator reads through `sw_word`, and what `Dsig.Verifier.WiringCEval.decode` reads back as
+/// the `Wiring` of `Dsig.Verifier.WiringSpec`.
+pub(crate) fn words(w: &Wiring, bit_vars: usize) -> Vec<u64> {
+    let counts = [
+        w.equal.len(),
+        w.fixed.len(),
+        w.word_copies.len(),
+        w.fixed_words.len(),
+        w.subword_copies.len(),
+        w.subword_fixed.len(),
+        w.strided_copies.len(),
+        w.strided_zeros.len(),
+        w.fixed_word_slices.len(),
+    ];
+    let records = 2 * (counts[0] + counts[1] + counts[2] + counts[3]) + 3 * (counts[4] + counts[5]) + 6 * counts[6] + 4 * (counts[7] + counts[8]);
+    let values: usize = w.fixed_word_slices.iter().map(|s| s.values.len()).sum();
+    let mut out = Vec::with_capacity(10 + records + values);
+    out.push(bit_vars as u64);
+    out.extend(counts.iter().map(|&c| c as u64));
+    out.extend(w.equal.iter().flat_map(|&(p, q)| [p as u64, q as u64]));
+    out.extend(w.fixed.iter().flat_map(|&(p, c)| [p as u64, c as u64]));
+    out.extend(w.word_copies.iter().flat_map(|&(p, q)| [p as u64, q as u64]));
+    out.extend(w.fixed_words.iter().flat_map(|&(p, v)| [p as u64, v]));
+    out.extend(w.subword_copies.iter().flat_map(|&(p, q, len)| [p as u64, q as u64, len as u64]));
+    out.extend(w.subword_fixed.iter().flat_map(|&(p, v, len)| [p as u64, v, len as u64]));
+    out.extend(
+        w.strided_copies.iter().flat_map(|s| [s.src_bit, s.src_stride, s.dst_bit, s.dst_stride, s.count, s.bit_width].map(|x| x as u64)),
+    );
+    out.extend(w.strided_zeros.iter().flat_map(|s| [s.start_bit, s.stride, s.count, s.bit_width].map(|x| x as u64)));
+    let mut at = 10 + records;
+    for s in &w.fixed_word_slices {
+        out.extend([s.start_bit as u64, s.stride_words as u64, s.values.len() as u64, at as u64]);
+        at += s.values.len();
     }
-    let top = arena.scratch[t as usize - 1];
-    let v = arena.get(top);
-    (!arena.failed).then_some(v)
+    debug_assert_eq!(out.len(), 10 + records);
+    out.extend(w.fixed_word_slices.iter().flat_map(|s| s.values.iter().copied()));
+    out
+}
+
+impl Arena {
+    /// An arena for the statement whose words are `words` ([`words`]).
+    pub(crate) fn for_statement(words: Vec<u64>) -> Self {
+        Self { words, ..Self::default() }
+    }
+
+    /// The number of challenges the statement's wiring draws (`WiringC.muOf`,
+    /// `WiringSpec.Wiring.mu`); `None` when its blocks cannot be placed.
+    pub(crate) fn mu(&mut self) -> Option<usize> {
+        self.reset([]);
+        let cx = self as *mut Arena as usize as u64;
+        // SAFETY: as in `strided_side`.
+        let mu = unsafe { sw_wiring_mu(cx) };
+        (mu < 64).then_some(mu as usize)
+    }
+
+    /// `W~(rho)` at the constraint point `r` (`WiringC.evalAt false`,
+    /// `WiringSpec.Wiring.weightAt`); `None` when `r` is not `mu` challenges, `rho` has more
+    /// than 64 coordinates or the evaluation failed.
+    pub(crate) fn weight(&mut self, mu: usize, r: &[BinExt], rho: &[BinExt]) -> Option<BinExt> {
+        if r.len() != mu || rho.len() > 64 {
+            return None;
+        }
+        self.reset(r.iter().chain(rho).copied());
+        let cx = self as *mut Arena as usize as u64;
+        // SAFETY: as in `strided_side`.
+        let t = unsafe { sw_wiring_weight(cx, 0, mu as u64, rho.len() as u64) };
+        self.result(t)
+    }
+
+    /// The target at the constraint point `r` (`WiringC.evalAt true`,
+    /// `WiringSpec.Wiring.target`).
+    pub(crate) fn target(&mut self, mu: usize, r: &[BinExt]) -> Option<BinExt> {
+        if r.len() != mu {
+            return None;
+        }
+        self.reset(r.iter().copied());
+        let cx = self as *mut Arena as usize as u64;
+        // SAFETY: as in `strided_side`.
+        let t = unsafe { sw_wiring_target(cx, 0, mu as u64) };
+        self.result(t)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dsig_binfield::poly::{eq_at_index, eq_table};
+    use dsig_binfield::poly::eq_at_index;
     use dsig_field::rng::XofRng;
 
     fn ceil_log2(n: usize) -> usize {
