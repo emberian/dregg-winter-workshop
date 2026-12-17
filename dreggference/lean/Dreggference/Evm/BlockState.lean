@@ -219,7 +219,7 @@ def stateM (B : BlockS) : SlabM (WVec 8) := do
   let pub ← allocPubVec 8
   let _ ← allocPrivVec B.nIns
   let L := B.lanes
-  let _ ← allocPrivVec (laneWords L)
+  skipWords (laneWords L)
   stateBody B L pub
   pure pub
 
@@ -738,11 +738,11 @@ theorem stateM_sound (w : Nat → BitVec 64) (B : BlockS) (hB : B.ok = true) (hL
   refine SlabSoundPub.then_priv (allocPubVec_pubSound w 8) ?_ (fun _ _ => ?_) ?_
   · intro pub s
     exact (Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ =>
-      Sym.NoPub.bind (Sym.NoPub.of (allocPrivVec_pubIoRev _)) fun _ =>
+      Sym.NoPub.bind (Sym.NoPub.of (skipWords_pubIoRev _)) fun _ =>
       Sym.NoPub.bind (stateBody_noPub B _ pub) fun _ => Sym.NoPub.pure _) s
   · simp only [SlabM.run_bind, SlabM.run_pure]
   · intro pub _
-    exact (allocPrivVec_sound w _).step fun _ _ => (allocPrivVec_sound w _).step fun _ _ =>
+    exact (allocPrivVec_sound w _).step fun _ _ => (⟨fun _ _ => trivial⟩ : SlabSound w (skipWords _) fun _ => True).step fun _ _ =>
       (stateBody_sound w B hB _ hL pub).step fun _ h =>
       SlabSound.pure w pub (P := fun r : WVec 8 => StateOk B w (r.words.map (·.val w))) h
 
