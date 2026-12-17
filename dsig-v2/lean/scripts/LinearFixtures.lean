@@ -3,7 +3,7 @@ import Dsig.Emit.DcborEmit
 
 /-! Writes the linear-Horn fixtures the Rust tests prove (`crates/dsig-certs/tests/linear_horn.rs`):
 
-`lake env lean --run scripts/LinearFixtures.lean <repo root>`
+`lake exe linear-fixtures [<dsig-v2 root>]` (default `..`)
 
 For each fixture: the descriptor `<name>.dsig.cbor` of the circuit the soundness theorem names
 (`compileLinearDescriptor heapCircuit`, `compileLinearDescriptor cycleCircuit`, and the latter
