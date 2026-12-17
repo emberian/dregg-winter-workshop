@@ -22,7 +22,7 @@ const FINAL: usize = 0;
 
 #[derive(Clone, Copy)]
 pub struct Segs {
-    /// 25 variables, shared with the prefix verifier's recorded tape.
+    /// 25 or 26 variables, shared with the prefix verifier's recorded tape.
     pub keccak: SegId,
     /// 21 or 22 variables, padded blocks with 32 words per lane.
     pub tape: SegId,
@@ -149,6 +149,7 @@ pub(in crate::transition::join) fn compile_with_tail(
     let compact = match (params.word_vars, n_folds, params.final_vars) {
         (23, 11, 12) | (23, 14, 9) => false,
         (21, 12, 9) if params.fold_schedule == [6, 3, 3] => true,
+        (22, 13, 9) if params.fold_schedule == [6, 4, 3] => true,
         _ => return Err("unsupported verifier schedule".into()),
     };
     // The compact tree uses fewer rows, so its prefix may run past
@@ -176,7 +177,10 @@ pub(in crate::transition::join) fn compile_with_tail(
         || keccak == data
         || keccak == tape
         || query + params.queries > ETA
-        || layout.segments().get(keccak.0).is_none_or(|s| s.vars != 25)
+        || layout
+            .segments()
+            .get(keccak.0)
+            .is_none_or(|s| !(25..=26).contains(&s.vars))
         || layout
             .segments()
             .get(tape.0)
@@ -253,11 +257,7 @@ pub(in crate::transition::join) fn compile_with_tail(
     spec.word_regions.push(ctrl);
 
     if compact || n_folds == 14 {
-        let limit = if compact {
-            super::COMPACT_TREE_BASE
-        } else {
-            super::PREFIX_TREE_BASE
-        };
+        let limit = super::rows(layout, keccak, params)?.base;
         if prior + calls > limit {
             return Err("projected transcript exceeds reserved rows".into());
         }

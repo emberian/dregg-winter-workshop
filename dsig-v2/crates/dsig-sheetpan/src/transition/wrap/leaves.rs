@@ -8,6 +8,7 @@ use dsig_binfield::merkle::bin_leaf_addr;
 use dsig_field::keccak::{DOMAIN_LEAF, keccak_p12};
 use dsig_slab::Layout;
 
+#[cfg(test)]
 use super::INSTANCES;
 pub(super) const RATE: usize = 17;
 // The route reserves its next six columns for three addresses,
@@ -22,8 +23,8 @@ const DOMAIN_COMBINED: usize = ZERO + 1;
 use super::authenticated::PathLayout;
 
 /// Blocks are stored draw-major within each round, so a previous
-/// permutation output is always INSTANCES - shape.draws lanes ahead of its
-/// successor's input. PathLayout::last gives the leaf output blocks.
+/// permutation output is always shape.instances - shape.draws lanes ahead
+/// of its successor's input. PathLayout::last gives the leaf output blocks.
 pub(super) fn build(
     layout: &Layout,
     words: &mut [u64],
@@ -36,11 +37,12 @@ pub(super) fn build(
     let k = layout.word_range(tree);
     let f = layout.word_range(fibers);
     let r = layout.word_range(route);
+    let instances = shape.instances;
     if words.len() != layout.words()
-        || k.len() != 2 * INSTANCES * 32
+        || k.len() != 2 * instances * 32
         || f.len() != 128 << STRIDE
         || r.len() != 128 * 32
-        || (shape.last[2] + 1) * shape.draws > INSTANCES.saturating_sub(super::tree_base(spec))
+        || (shape.last[2] + 1) * shape.draws > instances.saturating_sub(shape.base)
     {
         return Err("incompatible ThreeStage leaf layout".into());
     }
@@ -60,7 +62,7 @@ pub(super) fn build(
         words[row + TOP] = 1 << 63;
         words[row + ZERO] = 0;
     }
-    let mut first = super::tree_base(spec);
+    let mut first = shape.base;
     for (stage, width) in shape.widths.into_iter().enumerate() {
         let blocks = width.div_ceil(RATE);
         let last = first + (blocks - 1) * shape.draws;
@@ -113,7 +115,7 @@ pub(super) fn build(
         // All later blocks copy the previous capacity without modification.
         spec.link_ranges.push(LinkRangeRule {
             src_seg: tree,
-            src_word_base: (INSTANCES + first) * 32,
+            src_word_base: (instances + first) * 32,
             src_stride_log: 5,
             dst_seg: tree,
             dst_word_base: (first + shape.draws) * 32,
@@ -126,7 +128,7 @@ pub(super) fn build(
             let n = (width - block * RATE).min(RATE);
             spec.link_triples.push(LinkTripleRule {
                 a_seg: tree,
-                a_word_base: (INSTANCES + row - shape.draws) * 32,
+                a_word_base: (instances + row - shape.draws) * 32,
                 a_stride_log: 5,
                 b_seg: fibers,
                 b_word_base: 0,
@@ -156,7 +158,7 @@ pub(super) fn build(
             .collect();
         spec.link_triples.push(LinkTripleRule {
             a_seg: tree,
-            a_word_base: (INSTANCES + last - shape.draws) * 32,
+            a_word_base: (instances + last - shape.draws) * 32,
             a_stride_log: 5,
             b_seg: route,
             b_word_base: 0,
@@ -185,7 +187,7 @@ pub(super) fn build(
                     state[RATE - 1] ^= 1 << 63;
                 }
                 let input = k.start + (first + block * shape.draws + q) * 32;
-                let output = input + INSTANCES * 32;
+                let output = input + instances * 32;
                 words[input..input + 25].copy_from_slice(&state);
                 keccak_p12(&mut state);
                 words[output..output + 25].copy_from_slice(&state);

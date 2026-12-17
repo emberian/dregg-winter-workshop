@@ -56,7 +56,7 @@ mod line_poly;
 mod pin_gate;
 #[path = "prefix/uniform.rs"]
 mod uniform;
-pub use standard::{Accepted, Count, Cycle};
+pub use standard::{Accepted, Count, Cycle, Size};
 const MAIN: [&str; 2] = ["left", "right"];
 const EXTRA: [[&str; 6]; 2] = [
     ["l0", "l1", "l2", "l3", "l4", "l5"],

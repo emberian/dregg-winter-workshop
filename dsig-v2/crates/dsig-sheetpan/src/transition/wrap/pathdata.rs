@@ -210,7 +210,7 @@ fn directed_expansion_matches_canonical_paths() {
 #[test]
 fn compact_paths_restore_elided_symbols_and_repeated_draws() {
     use dsig_binfield::{BinMerkleTree, GF2_64, pcs::TreeOpening};
-    let p = super::compact_params().unwrap();
+    let p = super::compact_params(27).unwrap();
     let shape = PathLayout::new(true);
     // Take every leaf under one height-six subtree in a scrambled order.
     // All symbols at both later stages are now absent from the wire.

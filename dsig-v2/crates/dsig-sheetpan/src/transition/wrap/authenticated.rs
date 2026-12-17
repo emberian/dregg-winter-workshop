@@ -17,9 +17,9 @@ pub(super) const SEGMENTS: [(&str, usize); 4] = [
     ("twiddles", 18),
 ];
 const PROFILE: FoldProfile = FoldProfile::ThreeStage;
-use super::INSTANCES;
+use super::Rows;
 #[cfg(test)]
-use super::{DRAWS, HEIGHTS};
+use super::{DRAWS, HEIGHTS, INSTANCES, TREE_BASE};
 
 /// Registered parameters fix every row before assigning a witness.
 /// Hash the packed base payload or all five limbs of each extension.
@@ -32,6 +32,10 @@ pub(super) struct PathLayout {
     pub last: [usize; 3],
     pub draws: usize,
     pub compact: bool,
+    /// Instances of the shared Keccak segment.
+    pub instances: usize,
+    /// First row of this opening's leaf hashes. Its path hashes follow.
+    pub base: usize,
 }
 
 impl PathLayout {
@@ -39,10 +43,14 @@ impl PathLayout {
     pub fn new(compact: bool) -> Self {
         let heights = if compact { [19, 16, 13] } else { HEIGHTS };
         let depths = super::depths(compact);
-        Self::build(heights, depths, DRAWS, compact)
+        let rows = Rows {
+            instances: INSTANCES,
+            base: TREE_BASE,
+        };
+        Self::build(heights, depths, DRAWS, compact, rows)
     }
 
-    pub fn for_params(p: &BinPcsParams) -> Result<Self, String> {
+    pub fn for_params(p: &BinPcsParams, rows: Rows) -> Result<Self, String> {
         let depths: [usize; 3] = p
             .fold_schedule
             .as_slice()
@@ -52,10 +60,30 @@ impl PathLayout {
             .stage_leaf_bits()
             .try_into()
             .map_err(|_| "expected three PCS heights")?;
-        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29))
+        Ok(Self::build(heights, depths, p.queries, p.bit_vars != 29, rows))
     }
 
-    fn build(heights: [usize; 3], depths: [usize; 3], draws: usize, compact: bool) -> Self {
+    /// Keccak rows of one opening under `p`: the leaf blocks and the
+    /// path nodes of every draw.
+    pub fn rows(p: &BinPcsParams) -> Result<usize, String> {
+        let rows = Rows {
+            instances: 0,
+            base: 0,
+        };
+        Ok(Self::for_params(p, rows)?.extent())
+    }
+
+    fn extent(self) -> usize {
+        self.draws * (self.last[2] + 1 + self.heights.into_iter().sum::<usize>())
+    }
+
+    fn build(
+        heights: [usize; 3],
+        depths: [usize; 3],
+        draws: usize,
+        compact: bool,
+        rows: Rows,
+    ) -> Self {
         let widths = [1 << depths[0], 5 << depths[1], 5 << depths[2]];
         let mut blocks = 0;
         let last = widths.map(|width| {
@@ -69,12 +97,15 @@ impl PathLayout {
             last,
             draws,
             compact,
+            instances: rows.instances,
+            base: rows.base,
         }
     }
 
-    fn fits(self, base: usize, calls: usize) -> bool {
-        let per_draw = self.last[2] + 1 + self.heights.into_iter().sum::<usize>();
-        calls <= base && self.draws * per_draw <= INSTANCES.saturating_sub(base)
+    /// The transcript ends below the opening rows, which end inside the
+    /// segment.
+    fn fits(self, calls: usize) -> bool {
+        calls <= self.base && self.extent() <= self.instances.saturating_sub(self.base)
     }
 }
 
@@ -87,11 +118,12 @@ pub(super) fn wire(
     t: &Ports,
     registration: bool,
 ) -> Result<(), String> {
-    let shape = PathLayout::for_params(p)?;
+    let tree = layout.id("tree").ok_or("missing tree segment")?;
+    let shape = PathLayout::for_params(p, super::rows(layout, tree, p)?)?;
     let compact = shape.compact;
     let heights = shape.heights;
     let expected = if compact {
-        super::compact_params()?
+        super::compact_params(p.bit_vars)?
     } else {
         PROFILE.params(29)?
     };
@@ -103,7 +135,7 @@ pub(super) fn wire(
         return Err("unregistered directed opening shape".into());
     }
     let calls = spec.transcript.as_ref().map_or(t.calls, |rec| rec.t_calls);
-    if !shape.fits(super::tree_base(spec), calls)
+    if !shape.fits(calls)
         || t.folds.len() != p.total_folds()
         || t.raw_queries.len() != shape.draws
         || op.pcs.inner_roots.len() != 2
@@ -247,9 +279,10 @@ mod tests {
             let shape = PathLayout::new(compact);
             assert_eq!(shape.heights, heights);
             assert_eq!(shape.last, last);
-            assert!(shape.fits(room, room));
-            assert!(!shape.fits(room + 1, room));
-            assert!(!shape.fits(room, room + 1));
+            let at = |base| PathLayout { base, ..shape };
+            assert!(at(room).fits(room));
+            assert!(!at(room + 1).fits(room));
+            assert!(!at(room).fits(room + 1));
         }
     }
 

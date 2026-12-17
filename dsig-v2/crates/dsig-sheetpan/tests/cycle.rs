@@ -16,7 +16,7 @@
 //! Wall time and peak memory are in the doc comment of the test.
 use dsig_sheetpan::StepError;
 use dsig_sheetpan::transition::join::prefix::{
-    Accepted, Count, Cycle, FoldProfile, Ports, Program, Start,
+    Accepted, Count, Cycle, FoldProfile, Ports, Program, Size, Start,
 };
 use dsig_sheetpan::transition::join::{Graph, Node, Source};
 use dsig_sheetpan::transition::{Lane, State, Transition};
@@ -112,11 +112,20 @@ fn mixer_cycle_registration_digests() {
         let [base, step] = cycle.key_digests();
         println!("{name} base {} step {}", hex(&base), hex(&step));
     }
-    let leaf = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
-    let again = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
-    assert_eq!(leaf.key_digests(), again.key_digests());
-    let [base, step] = leaf.key_digests();
-    println!("leaf base {} step {}", hex(&base), hex(&step));
+    for (name, size) in [("leaf", Size::Compact), ("wide leaf", Size::Wide)] {
+        let leaf = Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
+        let again = Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
+        assert_eq!(leaf.key_digests(), again.key_digests());
+        let [base, step] = leaf.key_digests();
+        println!("{name} base {} step {}", hex(&base), hex(&step));
+        println!(
+            "{name} dimensions {:?}, links {:?}, free hash rows {}, free table bits {}",
+            leaf.dimensions(),
+            leaf.link_dimensions(),
+            leaf.free_hash_instances(),
+            leaf.free_table_bits()
+        );
+    }
 }
 
 /// A cycle with no anchor: a leaf that verifies no child fixes the first
@@ -124,8 +133,20 @@ fn mixer_cycle_registration_digests() {
 /// bytes and the first state alone.
 #[test]
 fn mixer_cycle_from_constant_leaf() {
+    constant_leaf(Size::Compact, 300_000..340_000);
+}
+
+/// The same history over the 28-variable table with 16,384 Keccak rows,
+/// the table of a registration whose keys verify two children.
+#[test]
+fn mixer_cycle_from_constant_leaf_wide() {
+    constant_leaf(Size::Wide, 300_000..420_000);
+}
+
+fn constant_leaf(size: Size, bytes: std::ops::Range<usize>) {
+    let register = || Cycle::register_sized(program(MIX), INITIAL.to_vec(), size).unwrap();
     let started = Instant::now();
-    let issuer = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    let issuer = register();
     let registered = started.elapsed();
     let messages = [3, 0xfeed, u64::MAX];
     let t = Instant::now();
@@ -152,7 +173,7 @@ fn mixer_cycle_from_constant_leaf() {
     let digests = issuer.key_digests();
     drop(issuer);
 
-    let receiver = Cycle::register(program(MIX), INITIAL.to_vec()).unwrap();
+    let receiver = register();
     assert_eq!(receiver.key_digests(), digests);
     let t = Instant::now();
     for n in (0..receipts.len()).rev() {
@@ -169,7 +190,7 @@ fn mixer_cycle_from_constant_leaf() {
     }
     let verified = t.elapsed() / receipts.len() as u32;
     let sizes: Vec<_> = receipts.iter().map(Vec::len).collect();
-    assert!(sizes.iter().all(|&n| (300_000..340_000).contains(&n)), "{sizes:?}");
+    assert!(sizes.iter().all(|n| bytes.contains(n)), "{sizes:?}");
 
     // The statement checks a receiver relies on. Word offsets: tag, five
     // count words, then state, public and digest.
@@ -197,13 +218,22 @@ fn mixer_cycle_from_constant_leaf() {
     assert!(receiver.verify(count(0), &as_leaf).is_err());
     // Another first state is another registration: its keys accept none
     // of these receipts.
-    let other = Cycle::register(program(MIX), vec![2, 17, 23, 41]).unwrap();
+    let other = Cycle::register_sized(program(MIX), vec![2, 17, 23, 41], size).unwrap();
     assert_ne!(other.key_digests()[0], digests[0]);
     assert!(other.verify(count(0), &receipts[0]).is_err());
     assert!(other.verify(count(3), last).is_err());
+    // So is the same program over the other table.
+    let resized = match size {
+        Size::Compact => Size::Wide,
+        Size::Wide => Size::Compact,
+    };
+    let resized = Cycle::register_sized(program(MIX), INITIAL.to_vec(), resized).unwrap();
+    assert_ne!(resized.key_digests(), digests);
+    assert!(resized.verify(count(0), &receipts[0]).is_err());
+    assert!(resized.verify(count(3), last).is_err());
 
     eprintln!(
-        "registration {registered:?}, leaf {leaf:?}, steps {steps:?}, mean verification {verified:?}, receipts {sizes:?}, total {:?}",
+        "{size:?}: registration {registered:?}, leaf {leaf:?}, steps {steps:?}, mean verification {verified:?}, receipts {sizes:?}, total {:?}",
         started.elapsed()
     );
 }

@@ -42,9 +42,15 @@ pub(in crate::transition::join) enum Scope {
     Authenticate,
 }
 
-pub(in crate::transition::join) fn segments(d: usize) -> Vec<(&'static str, usize)> {
+/// The unified segment of a second child slot. A layout that has it
+/// reserves Keccak rows for two openings.
+pub(in crate::transition::join) const SECOND: &str = "main1";
+
+/// The segments of one opening verifier beside a Keccak segment of
+/// `tree` variables: 25 for 8,192 instances, 26 for 16,384.
+pub(in crate::transition::join) fn segments(d: usize, tree: usize) -> Vec<(&'static str, usize)> {
     let mut segments = vec![
-        ("tree", 25),
+        ("tree", tree),
         ("tape", 21),
         ("data", 22),
         ("mle", 22),
@@ -223,20 +229,20 @@ fn codeword(layout: &Layout, p: &BinPcsParams) -> Result<(Radix4FftGkrSpec, Self
 }
 
 // Keep the ThreeStage rate and work budget. The smaller verifier table
-// removes two rounds at the same tail size.
+// removes rounds at the same tail size. One KeccakCo covers every row of
+// the tree segment.
 fn key(layout: Layout, spec: crate::unified::UnifiedStepSpec, lookup: SelfShoutCo) -> Result<Key, String> {
-    if layout.committed_vars() != 27 {
-        return Err("unexpected projected width".into());
-    }
+    let pcs = super::compact_params(layout.committed_vars())?;
     let keccak = layout.id("tree").ok_or("missing Keccak segment")?;
+    let instances = layout.word_range(keccak).len() / 64;
     Ok(Key {
         protocol: Protocol::Projected,
-        pcs: super::compact_params()?,
+        pcs,
         layout,
         spec,
         keccak: vec![KeccakCo {
             seg: keccak,
-            instances: 8192,
+            instances,
             variant: Variant::TurboShake12,
         }],
         lookup,
@@ -252,7 +258,7 @@ pub(in crate::transition::join) fn childless(
     mut words: Vec<u64>,
     mut spec: crate::unified::UnifiedStepSpec,
 ) -> Result<Assembly, String> {
-    let p = super::compact_params()?;
+    let p = super::compact_params(layout.committed_vars())?;
     let (fft, lookup) = codeword(&layout, &p)?;
     spec.fft_gkr = Some(fft);
     let d = p.final_vars + p.log_inv_rate;

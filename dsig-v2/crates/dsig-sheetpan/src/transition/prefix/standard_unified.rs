@@ -25,7 +25,9 @@ pub fn compact_pin_word(i: usize) -> usize {
 }
 
 const DIM: usize = 29;
-const COMPACT_DIM: usize = 27;
+/// Table variables of a compact child: 27, or 28 in a registration whose
+/// keys verify two children.
+const COMPACT_DIMS: std::ops::RangeInclusive<usize> = 27..=28;
 const PRODUCT: SumcheckHighDegLayout = SumcheckHighDegLayout {
     base_lane: 64,
     count: 10,
@@ -102,20 +104,22 @@ pub struct Ports {
     pub value_word: usize,
 }
 
-// Width and the optional lookup are both fixed by the registered child.
-// No witness field can select a shorter branch or change the pin packing.
-fn shape(child_spec: &UnifiedStepSpec) -> (usize, usize, usize) {
-    if child_spec.bshout.is_some() {
-        (DIM, 6, 15)
-    } else {
-        (COMPACT_DIM, 5, 13)
+// Width and the optional lookup are both fixed by the registered child,
+// whose table has `dim` variables. No witness field can select a shorter
+// branch or change the pin packing.
+fn shape(child_spec: &UnifiedStepSpec, dim: usize) -> Result<(usize, usize), String> {
+    match (child_spec.bshout.is_some(), dim) {
+        (true, DIM) => Ok((6, 15)),
+        (false, d) if COMPACT_DIMS.contains(&d) => Ok((5, 13)),
+        _ => Err("unsupported unified child width".into()),
     }
 }
 
-pub fn dummy(child_spec: &UnifiedStepSpec) -> UnifiedStepProof {
-    let (dim, layers, d_final) = shape(child_spec);
+/// Zero messages of the shape a child with a `dim`-variable table sends.
+pub fn dummy(child_spec: &UnifiedStepSpec, dim: usize) -> Result<UnifiedStepProof, String> {
+    let (layers, d_final) = shape(child_spec, dim)?;
     let z = E::ZERO;
-    UnifiedStepProof {
+    Ok(UnifiedStepProof {
         outer: vec![vec![z; 3]; child_spec.max_outer_vars()],
         word_finals: vec![[z; 3]; child_spec.word_regions.len()],
         be_finals: vec![[z; 3]; child_spec.binext_regions.len()],
@@ -141,7 +145,7 @@ pub fn dummy(child_spec: &UnifiedStepSpec) -> UnifiedStepProof {
         }),
         inner: vec![[z; 2]; dim],
         table_val: z,
-    }
+    })
 }
 
 struct Writer<'a> {
@@ -230,7 +234,7 @@ pub fn fill_inner(
 ) -> Result<E, String> {
     // The recorder checks this count against the key. This shared
     // witness helper never emits or selects verifier constraints.
-    if !matches!(proof.inner.len(), DIM | COMPACT_DIM) {
+    if proof.inner.len() != DIM && !COMPACT_DIMS.contains(&proof.inner.len()) {
         return Err("wrong inner rounds".into());
     }
     let w = segment(layout, main, words)?;
@@ -338,7 +342,9 @@ fn record_core(
     forest: bool,
 ) -> Result<Slots, String> {
     let w = segment(layout, main, words)?;
-    let (dim, layers, d_final) = shape(child_spec);
+    // Every prior claim is lifted to the child's table.
+    let dim = prior.first().map_or(0, |x| x.0.len());
+    let (layers, d_final) = shape(child_spec, dim)?;
     let fft = proof.fft_gkr.as_ref().ok_or("missing unified FFT")?;
     let f = child_spec.fft_gkr.as_ref().ok_or("SFR2 missing fft spec")?;
     let n = child_spec.max_outer_vars();
@@ -367,7 +373,7 @@ fn record_core(
         || pins.len() != child_spec.dynamic_positions.len()
         || pins.len() > pin_limit
         || prior.len() != if forest { 2 } else { 4 }
-        || (forest && dim != COMPACT_DIM)
+        || (forest && dim != 27)
         || prior.iter().any(|x| x.0.len() != dim)
         || child_spec.word_regions.is_empty()
         || child_spec.binext_regions.is_empty()
@@ -646,9 +652,9 @@ fn compact_unified_transcript_matches_native() {
     let main = layout.id("main").unwrap();
     let mut rng = BinTranscript::new(b"sfq1/compact-priors");
     let prior: Vec<_> = (0..4)
-        .map(|_| (rng.challenge_exts(COMPACT_DIM), rng.challenge_ext()))
+        .map(|_| (rng.challenge_exts(27), rng.challenge_ext()))
         .collect();
-    let mut proof = dummy(&child);
+    let mut proof = dummy(&child, 27).unwrap();
     for msg in &mut proof.inner {
         *msg = [rng.challenge_ext(), rng.challenge_ext()];
     }
@@ -686,7 +692,7 @@ fn compact_unified_transcript_matches_native() {
             .verify_prefix(&child_layout, &proof, &mut native)
             .unwrap();
         let (point, terminal) =
-            verify_quad_inner(target, &proof.inner, COMPACT_DIM, b"inner", &mut native).unwrap();
+            verify_quad_inner(target, &proof.inner, 27, b"inner", &mut native).unwrap();
         native.absorb_ext(b"value", &[proof.table_val]);
         native.align();
         assert_eq!(*native.state(), rec.checkpoint().0);
