@@ -4378,6 +4378,7 @@ fn prove_joint_outer(
 
     // While field regions bind the first six variables one by one, the
     // packed regions answer the same challenges from 729 ternary sums.
+    let mut phase = crate::slab::PhaseTimer::start();
     let mut acc = vec![BinExt::ZERO; TERN];
     let mut packed = Vec::with_capacity(k_words);
     for reg in regions {
@@ -4392,6 +4393,7 @@ fn prove_joint_outer(
         mul_add_slice(scale, &reg_acc, &mut acc);
         packed.push((reg, reg_acc));
     }
+    phase.lap("zerocheck: bit sums of the packed regions");
     let mut rounds = Vec::with_capacity(w_max);
     let mut challenges = Vec::with_capacity(w_max);
     for round_idx in 0..w_max {
@@ -4448,6 +4450,7 @@ fn prove_joint_outer(
                     *b = Becoming::Dense(DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words));
                 },
             );
+            phase.lap("zerocheck: six bit rounds and the first dense message from the words");
             for (m, weight, w_m, b) in becoming {
                 let Becoming::Dense(dense) = b else { unreachable!("every region made dense") };
                 if w_m == BIT_VARS {
@@ -4458,6 +4461,7 @@ fn prove_joint_outer(
             }
         }
     }
+    phase.lap("zerocheck: dense rounds");
     (rounds, challenges, finals)
 }
 

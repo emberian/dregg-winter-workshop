@@ -8,6 +8,8 @@ publish.workspace = true
 
 [features]
 row-lab = ["dsig-binfield/row-lab"]
+# `BinTarget::Conventional128`, for benchmarks set beside systems that use the conventional accounting.
+comparison-params = ["dsig-binfield/comparison-params"]
 vulkan = ["dep:dsig-vulkan"]
 # Test-only mutable tamper hook on `HiddenProof` for cross-crate verifier refusal tests.
 test-tamper = []
