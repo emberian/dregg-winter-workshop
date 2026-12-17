@@ -51,19 +51,23 @@ source = '\n'.join([
     *[line for line in custody.splitlines() if line.startswith(('pub const NOTE_DISCOVERY_MAGIC:', 'pub const NOTE_DISCOVERY_BUCKET_BYTES:', 'pub const MAX_NOTE_DISCOVERY_CIPHERTEXT:'))],
     segment('pub struct NoteDiscoveryEnvelope {','/// Seal a note-discovery payload',custody),
     f'#[path="{router}/ledger.rs"] mod ledger;',
-    'mod local_market;',
+    '#[allow(unused_imports)] mod local_market;',
 ])
 with tempfile.TemporaryDirectory(prefix='d12-retained-') as d:
     out = Path(d)
     (out/'sdk.rs').write_text(source)
     # Isolated temporary snapshot filenames use hex to avoid linking Solana.
+    (out/'retained.rs').write_bytes((router/'retained.rs').read_bytes())
     market = (router/'local_market.rs').read_text()
     (out/'local_market.rs').write_text(market.replace(
         "solana_address::Address::new_from_array(pin)",
         'pin.iter().map(|b|format!("{b:02x}")).collect::<String>()'))
     os.environ['CLAIM_SDK'] = str(out/'sdk.rs')
+    # check-capital reuses this runner in a temporary source projection.
+    # Resolve back to the SDK's own pinned toolchain in that case too.
+    build_root = (repo/'dreggference/crates').resolve().parents[1]
     subprocess.run(['rustc','--edition=2021','-Ccodegen-units=2','-Copt-level=1',
                     '-Ldependency='+str(deps),'--extern',lib('dreggference_wire'),
                     '--extern',lib('ml_dsa'),repo/'dreggference/scripts/pool5_claim_only.rs',
-                    '-o',out/'check'],check=True,cwd=repo)
+                    '-o',out/'check'],check=True,cwd=build_root)
     subprocess.run([out/'check',out/'market'],check=True)

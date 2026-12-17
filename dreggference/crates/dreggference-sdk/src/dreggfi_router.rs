@@ -321,6 +321,9 @@ pub struct ChainShieldedPool {
     // Public append history, keyed by the consumed channel nullifier.
     // None records a full payout with no refund leaf. Never store an opening.
     payword_refunds: BTreeMap<[u8; 32], Option<(u32, usize)>>,
+    // Durable local checkpoint room for a retained operator's later exit.
+    // Channel marker -> commitment to approving key and signed effect.
+    retained_exits: BTreeMap<[u8; 32], [u8; 32]>,
     consumed_auction_locks: HashSet<[u8; 32]>,
     vault_balances: BTreeMap<[u8; 32], u64>,
     published_memos: Vec<Vec<u8>>,
@@ -342,6 +345,7 @@ impl ChainShieldedPool {
             leaf_commitments: Vec::new(),
             spent_nullifiers: HashSet::new(),
             payword_refunds: BTreeMap::new(),
+            retained_exits: BTreeMap::new(),
             consumed_auction_locks: HashSet::new(),
             vault_balances: BTreeMap::new(),
             published_memos: Vec::new(),
