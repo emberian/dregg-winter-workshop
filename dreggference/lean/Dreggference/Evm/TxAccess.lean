@@ -196,6 +196,178 @@ theorem Acc.net_iff (evs : List Acc) (f g : Key → Val) :
   rw [hf] at this
   exact this
 
-#assert_std_axioms Acc.step_iff Acc.steps_iff Acc.net_iff
+/-! ## A key's first access, and the word before the transaction
+
+Jaune prices `SSTORE` against the slot's word when the transaction started
+(`CallContext.tx.originalState`). That word needs no form of access of its own: where every write
+of a key is preceded by an access of the key (`ReadsFirst`, which a frame's accesses satisfy
+because `SSTORE` reads its slot before it writes it), the first access of every key the
+transaction touches is a read, and the first read of a key is one of the transaction's net reads
+(`Acc.net_first`), which the block's table checks against the state before the transaction. -/
+
+mutual
+/-- The first access of `k` in one access: `some (some v)` a read of `v`, `some none` a write,
+`none` where `k` is not accessed. -/
+def Acc.firstAt (k : Key) : Acc → Option (Option Val)
+  | .rd k' v => if k' = k then some (some v) else none
+  | .wr k' _ => if k' = k then some none else none
+  | .frame evs _ => Acc.firstIn k evs
+/-- The first access of `k` in a list of accesses. -/
+def Acc.firstIn (k : Key) : List Acc → Option (Option Val)
+  | [] => none
+  | e :: es =>
+    match Acc.firstAt k e with
+    | some r => some r
+    | none => Acc.firstIn k es
+end
+
+/-- Every key's first access is a read. -/
+def Acc.ReadsFirst (evs : List Acc) : Prop := ∀ k, Acc.firstIn k evs ≠ some none
+
+theorem Acc.firstIn_append (k : Key) : ∀ (as bs : List Acc),
+    Acc.firstIn k (as ++ bs) = (Acc.firstIn k as).or (Acc.firstIn k bs)
+  | [], bs => by simp [Acc.firstIn]
+  | a :: as, bs => by
+    simp only [List.cons_append, Acc.firstIn]
+    cases Acc.firstAt k a with
+    | some r => rfl
+    | none => exact Acc.firstIn_append k as bs
+
+theorem Acc.ReadsFirst.append {as bs : List Acc} (ha : Acc.ReadsFirst as) (hb : Acc.ReadsFirst bs) :
+    Acc.ReadsFirst (as ++ bs) := by
+  intro k h
+  rw [Acc.firstIn_append] at h
+  cases hk : Acc.firstIn k as with
+  | none => rw [hk, Option.none_or] at h; exact hb k h
+  | some r => rw [hk, Option.some_or] at h; exact ha k (by rw [hk, h])
+
+theorem Acc.ReadsFirst.cons_rd {k : Key} {v : Val} {es : List Acc} (h : Acc.ReadsFirst es) :
+    Acc.ReadsFirst (.rd k v :: es) := by
+  intro x hx
+  simp only [Acc.firstIn, Acc.firstAt] at hx
+  by_cases hk : k = x
+  · subst hk; simp at hx
+  · simp only [hk, ite_false] at hx
+    exact h x hx
+
+/-- A read of `k` followed by a write of `k` and accesses whose keys' first accesses are reads. -/
+theorem Acc.ReadsFirst.rd_wr {k : Key} {v w : Val} {es : List Acc} (h : Acc.ReadsFirst es) :
+    Acc.ReadsFirst (.rd k v :: .wr k w :: es) := by
+  intro x hx
+  simp only [Acc.firstIn, Acc.firstAt] at hx
+  by_cases hk : k = x
+  · subst hk; simp at hx
+  · simp only [hk, ite_false] at hx
+    exact h x hx
+
+theorem Acc.ReadsFirst.frame {evs es : List Acc} {keep : Bool} (h1 : Acc.ReadsFirst evs)
+    (h2 : Acc.ReadsFirst es) : Acc.ReadsFirst (.frame evs keep :: es) := by
+  intro x hx
+  simp only [Acc.firstIn, Acc.firstAt] at hx
+  cases hf : Acc.firstIn x evs with
+  | none => rw [hf] at hx; exact h2 x hx
+  | some r => rw [hf] at hx; exact h1 x (by rw [hf]; exact hx)
+
+theorem Acc.ReadsFirst.nil : Acc.ReadsFirst [] := fun _ h => by cases h
+
+mutual
+/-- An access that does not touch `k` leaves no visible write of `k`. -/
+theorem Acc.chk_untouched : ∀ (e : Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key),
+    Acc.chk ws e = some (r, ws') → look ws k = none → Acc.firstAt k e = none → look ws' k = none
+  | .rd k' v, ws, r, ws', k, h, hl, _ => by
+    simp only [Acc.chk] at h
+    split at h
+    · split at h
+      · cases h; exact hl
+      · cases h
+    · cases h; exact hl
+  | .wr k' v, ws, r, ws', k, h, hl, hf => by
+    simp only [Acc.chk, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp only [Acc.firstAt] at hf
+    have hne : k' ≠ k := fun he => by simp [he] at hf
+    rw [look_append, hl]
+    simp [look, hne]
+  | .frame evs keep, ws, r, ws', k, h, hl, hf => by
+    simp only [Acc.chk] at h
+    obtain ⟨⟨r1, ws1⟩, hc, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    cases keep
+    · exact hl
+    · exact Acc.chks_untouched evs ws r1 ws1 k hc hl hf
+theorem Acc.chks_untouched : ∀ (es : List Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key),
+    Acc.chks ws es = some (r, ws') → look ws k = none → Acc.firstIn k es = none → look ws' k = none
+  | [], ws, r, ws', k, h, hl, _ => by
+    simp only [Acc.chks, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact hl
+  | e :: es, ws, r, ws', k, h, hl, hf => by
+    simp only [Acc.chks] at h
+    obtain ⟨⟨r1, ws1⟩, hc1, h2⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨⟨r2, ws2⟩, hc2, he⟩ := Option.map_eq_some_iff.mp h2
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Acc.firstIn] at hf
+    cases ha : Acc.firstAt k e with
+    | some x => rw [ha] at hf; cases hf
+    | none =>
+      rw [ha] at hf
+      exact Acc.chks_untouched es ws1 r2 ws2 k hc2 (Acc.chk_untouched e ws r1 ws1 k hc1 hl ha) hf
+end
+
+mutual
+/-- A key's first access, a read with no visible write before it, is a net read. -/
+theorem Acc.chk_first : ∀ (e : Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key) (v : Val),
+    Acc.chk ws e = some (r, ws') → look ws k = none → Acc.firstAt k e = some (some v) → (k, v) ∈ r
+  | .rd k' v', ws, r, ws', k, v, h, hl, hf => by
+    simp only [Acc.firstAt] at hf
+    split at hf
+    · rename_i hk
+      subst hk
+      cases hf
+      simp only [Acc.chk, hl, Option.some.injEq, Prod.mk.injEq] at h
+      rw [← h.1]
+      exact List.mem_singleton_self _
+    · cases hf
+  | .wr k' v', ws, r, ws', k, v, _, _, hf => by
+    simp only [Acc.firstAt] at hf
+    split at hf <;> cases hf
+  | .frame evs keep, ws, r, ws', k, v, h, hl, hf => by
+    simp only [Acc.chk] at h
+    obtain ⟨⟨r1, ws1⟩, hc, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    exact Acc.chks_first evs ws r1 ws1 k v hc hl hf
+theorem Acc.chks_first : ∀ (es : List Acc) (ws : List (Key × Val)) (r ws' : List (Key × Val)) (k : Key) (v : Val),
+    Acc.chks ws es = some (r, ws') → look ws k = none → Acc.firstIn k es = some (some v) → (k, v) ∈ r
+  | [], _, _, _, _, _, _, _, hf => by cases hf
+  | e :: es, ws, r, ws', k, v, h, hl, hf => by
+    simp only [Acc.chks] at h
+    obtain ⟨⟨r1, ws1⟩, hc1, h2⟩ := Option.bind_eq_some_iff.mp h
+    obtain ⟨⟨r2, ws2⟩, hc2, he⟩ := Option.map_eq_some_iff.mp h2
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Acc.firstIn] at hf
+    cases ha : Acc.firstAt k e with
+    | some x =>
+      rw [ha] at hf
+      cases hf
+      exact List.mem_append_left _ (Acc.chk_first e ws r1 ws1 k v hc1 hl ha)
+    | none =>
+      rw [ha] at hf
+      exact List.mem_append_right _
+        (Acc.chks_first es ws1 r2 ws2 k v hc2 (Acc.chk_untouched e ws r1 ws1 k hc1 hl ha) hf)
+end
+
+/-- **The first read of a key is a net read.** Where a transaction's accesses are consistent in
+themselves (`Acc.net`) and the first access of `k` reads `v`, the state before the transaction
+holds `v` at `k` for every view the accesses replay on (`Acc.net_iff`): for a slot the transaction
+stores to, this is the word Jaune prices `SSTORE` against, its original word. -/
+theorem Acc.net_first {evs : List Acc} {reads writes : List (Key × Val)} {k : Key} {v : Val}
+    (h : Acc.net evs = some (reads, writes)) (hf : Acc.firstIn k evs = some (some v)) : (k, v) ∈ reads :=
+  Acc.chks_first evs [] reads writes k v h rfl hf
+
+#assert_std_axioms Acc.step_iff Acc.steps_iff Acc.net_iff Acc.net_first Acc.ReadsFirst.append
 
 end Dreggference.Evm.BlockLog
