@@ -16,6 +16,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"
 
 [dependencies]
 dreggference-wire = { path = "../dreggference-wire", default-features = false }
+dreggference-d12 = { path = "../dreggference-d12" }
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
 pinocchio = { version = "0.12.0", default-features = false, features = ["account-resize", "cpi"] }
 pinocchio-system = { version = "0.7.1", default-features = false }

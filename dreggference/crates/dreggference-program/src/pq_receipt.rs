@@ -53,6 +53,13 @@ pub(crate) fn open_fraud_stmt(program: &Address, accounts: &mut [AccountView], b
     open_kind(program, accounts, body, MldsaJobKind::FraudStatement)
 }
 
+/// `OPEN_MLDSA_LEDGER_JOB` (`117`): an operator's approval of a retained exit ticket or of the
+/// spend that releases one ([`dreggference_wire::pool5_ledger`]); same body and accounts as
+/// [`open`].
+pub(crate) fn open_ledger(program: &Address, accounts: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    open_kind(program, accounts, body, MldsaJobKind::Ledger)
+}
+
 fn open_kind(
     program: &Address,
     accounts: &mut [AccountView],

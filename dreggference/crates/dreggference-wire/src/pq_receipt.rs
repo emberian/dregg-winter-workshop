@@ -47,6 +47,12 @@ pub const FRAUD_STMT_DIGEST_DOMAIN: &[u8] = b"dreggference/fraud-stmt/digest/v1"
 /// Domain of [`fraud_stmt_digest_in`].
 pub const FRAUD_STMT_DIGEST_DEPLOYMENT_DOMAIN: &[u8] = b"dreggference/fraud-stmt/digest/v2";
 
+/// `ML-DSA-44` context string of an operator's approval of a `DRGPOOL5` ledger effect: a retained
+/// exit ticket or the spend that releases one ([`crate::pool5_ledger`]).
+pub const LEDGER_MLDSA44_CTX: &[u8] = b"dreggference/pool5-ledger";
+pub const LEDGER_ATTEST_DOMAIN: &[u8; 15] = b"DRGCHN/LEDGR/v1";
+pub const LEDGER_ATTEST_DEPLOYMENT_DOMAIN: &[u8; 15] = b"DRGCHN/LEDGR/v2";
+
 /// `[SEED_MLDSA_JOB, digest, owner]`: a challenger's staged `ML-DSA-44` verification, where
 /// `digest` is a receipt digest or a [`fraud_stmt_digest`] according to the job's
 /// [`MldsaJobKind`].
@@ -55,6 +61,8 @@ pub const SEED_MLDSA_JOB: &[u8] = b"mldsajob";
 pub const MLDSA_JOB_DISC: [u8; 8] = *b"DRGMLJB1";
 /// Discriminator of a [`MldsaJobKind::FraudStatement`] job.
 pub const MLDSA_FRAUD_JOB_DISC: [u8; 8] = *b"DRGMLJF1";
+/// Discriminator of a [`MldsaJobKind::Ledger`] job.
+pub const MLDSA_LEDGER_JOB_DISC: [u8; 8] = *b"DRGMLJL1";
 
 pub mod ix {
     pub const OPEN_MLDSA_RECEIPT_JOB: u8 = 30;
@@ -88,6 +96,9 @@ pub enum MldsaJobKind {
     StreamReceipt,
     /// `"DRGCHN/FSTMT/v1" || fraud_stmt_digest` under [`FRAUD_STMT_MLDSA44_CTX`].
     FraudStatement,
+    /// `"DRGCHN/LEDGR/v1" || digest` under [`LEDGER_MLDSA44_CTX`], where `digest` is a
+    /// [`crate::pool5_ledger::retain_digest`] or [`crate::pool5_ledger::ticket_spend_digest`].
+    Ledger,
 }
 
 impl MldsaJobKind {
@@ -95,6 +106,7 @@ impl MldsaJobKind {
         match self {
             Self::StreamReceipt => MLDSA_JOB_DISC,
             Self::FraudStatement => MLDSA_FRAUD_JOB_DISC,
+            Self::Ledger => MLDSA_LEDGER_JOB_DISC,
         }
     }
 
@@ -103,6 +115,8 @@ impl MldsaJobKind {
             Some(Self::StreamReceipt)
         } else if disc == MLDSA_FRAUD_JOB_DISC {
             Some(Self::FraudStatement)
+        } else if disc == MLDSA_LEDGER_JOB_DISC {
+            Some(Self::Ledger)
         } else {
             None
         }
@@ -113,6 +127,7 @@ impl MldsaJobKind {
         match self {
             Self::StreamReceipt => STREAM_RECEIPT_MLDSA44_CTX,
             Self::FraudStatement => FRAUD_STMT_MLDSA44_CTX,
+            Self::Ledger => LEDGER_MLDSA44_CTX,
         }
     }
 
@@ -121,6 +136,7 @@ impl MldsaJobKind {
         match self {
             Self::StreamReceipt => stream_attest_message(digest),
             Self::FraudStatement => fraud_stmt_attest_message(digest),
+            Self::Ledger => framed(LEDGER_ATTEST_DOMAIN, digest),
         }
     }
 
@@ -132,8 +148,29 @@ impl MldsaJobKind {
         match self {
             Self::StreamReceipt => stream_attest_message_in(deployment, digest),
             Self::FraudStatement => fraud_stmt_attest_message_in(deployment, digest),
+            Self::Ledger => framed_in(LEDGER_ATTEST_DEPLOYMENT_DOMAIN, deployment, digest),
         }
     }
+}
+
+fn framed(domain: &[u8; 15], digest: &[u8; 32]) -> [u8; STREAM_ATTEST_MESSAGE_LEN] {
+    let mut out = [0u8; STREAM_ATTEST_MESSAGE_LEN];
+    out[..15].copy_from_slice(domain);
+    out[15..].copy_from_slice(digest);
+    out
+}
+
+fn framed_in(
+    domain: &[u8; 15],
+    deployment: &DeploymentDomain,
+    digest: &[u8; 32],
+) -> [u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN] {
+    let mut out = [0u8; STREAM_ATTEST_DEPLOYMENT_MESSAGE_LEN];
+    out[..15].copy_from_slice(domain);
+    out[15..47].copy_from_slice(&deployment.program_id);
+    out[47..79].copy_from_slice(&deployment.cluster_genesis);
+    out[79..111].copy_from_slice(digest);
+    out
 }
 
 /// `SHA-256("dreggference/fraud-stmt/digest/v1" || stmt)`: the digest of a [`FraudStatement`]'s

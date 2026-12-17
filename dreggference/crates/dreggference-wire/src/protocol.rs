@@ -333,6 +333,9 @@ pub enum DreggError {
     PayWordInvalid = 104,
     /// `SETTLE_OR_REFUND_POOL5_PAYWORD` payer refund (`settle_mode == 1`, `k == 0`) submitted before `expiry_slot`.
     PayWordRefundBeforeExpiry = 105,
+    /// A `DRGP5TK1` retained exit ticket or `DRGP5LG1` ledger account is absent, already
+    /// present, or belongs to another pool or channel.
+    Pool5TicketInvalid = 106,
 }
 
 impl From<crate::pool5::Pool5Error> for DreggError {

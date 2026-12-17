@@ -1,0 +1,9 @@
+[package]
+name = "lean-c-link"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "Build-script helper: compile a Lean module's unboxed scalar exports to C and link them for the host, wasm32 or Solana SBF."
+
+[dependencies]

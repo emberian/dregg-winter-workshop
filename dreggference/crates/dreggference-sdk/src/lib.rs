@@ -19,6 +19,7 @@ pub mod named_recipient;
 pub mod pay_channel;
 pub mod payment_intent;
 pub mod personal;
+pub mod pool5_ledger;
 pub mod pool5_short;
 pub mod pool_tab;
 pub mod pq_receipt;

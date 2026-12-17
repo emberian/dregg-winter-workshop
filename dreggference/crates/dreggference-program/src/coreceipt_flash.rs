@@ -43,6 +43,7 @@ use crate::cpi::{
 };
 use crate::processor::{check_bump, load_config, require_program_owned, verify_token_account};
 
+pub(crate) mod pool5_ledger;
 pub(crate) mod pool5_short;
 
 #[inline]
@@ -913,7 +914,19 @@ pub(crate) fn spend_pool5_private(
         &stmts_root,
         meta.min_security_tier,
     )?;
+    apply_spend(program_id, accounts, spl, &meta, &args)
+}
 
+/// The effects of a verified `2-in / 3-out` spend over the `SPEND_POOL5_PRIVATE` accounts: burn
+/// both nullifiers, append the nonzero outputs and pay `pub_out` to the bound recipient.
+#[inline(never)]
+fn apply_spend(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    spl: bool,
+    meta: &Pool5Meta,
+    args: &SpendPool5PrivateArgs,
+) -> ProgramResult {
     let slot = Clock::get()?.slot;
     {
         let (left, right) = accounts.split_at_mut(acc::SPEND_NF0);
