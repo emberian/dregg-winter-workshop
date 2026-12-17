@@ -158,11 +158,13 @@ pub(crate) struct Arena(pub(crate) Vec<u64>);
 
 impl Arena {
     /// The arena of the call book (and of the run book over it): the string automaton's table
-    /// (region [`STR_TABLE_REGION`]) at cell 0, the response automaton's (region
-    /// [`RESP_TABLE_REGION`]) at cell 4096, zero cells up to [`CALL_ADVICE`].
+    /// (the book's first region named `str_table`, Lean `callTextIds.table`) at cell 0, the
+    /// response automaton's (its second, `callStreamIds.table2`) at cell 4096, zero cells up to
+    /// [`CALL_ADVICE`]. `call_root` anchors them there (Lean `callRootSrc`).
     pub(crate) fn with_tables(prog: &SemVmProgram) -> Result<Self, SemVmError> {
         let mut ar = Arena(vec![0; 2 * CALL_ADVICE as usize]);
-        for (region, base) in [(STR_TABLE_REGION, crate::witnessed_text::TABLE_CELL), (RESP_TABLE_REGION, crate::witnessed_text::RESPONSE_TABLE2_CELL)] {
+        for (k, base) in [(0, crate::witnessed_text::TABLE_CELL), (1, crate::witnessed_text::RESPONSE_TABLE2_CELL)] {
+            let region = region_id(prog, "str_table", k)?;
             for (v, next) in crate::witnessed_response::table_rows(prog, region)?.iter().enumerate() {
                 ar.0[2 * (base as usize + v)] = *next;
             }
@@ -281,13 +283,16 @@ pub fn execute_direction(prog: &SemVmProgram, dir: Direction, secret: &[u8; 32],
 /// calls (the two automata's tables) and returns what `call_body` returns on its advice.
 pub const WITNESSED_CALL_SEMBOOK: &[u8] = include_bytes!("../artifacts/sem_vm/witnessed_call.sembook");
 
-/// The entry region of [`WITNESSED_CALL_SEMBOOK`].
-pub const CALL_ROOT: u64 = 5;
-
-/// The call book's table regions: the string automaton's (Lean `callTextIds.table`) and the
-/// response automaton's (`callStreamIds.table2`).
-pub const STR_TABLE_REGION: u64 = 8;
-pub const RESP_TABLE_REGION: u64 = 15;
+/// The id of the `k`-th region (in id order) named `name` in the loaded book: region ids are
+/// read from the emitted book, never copied from Lean by hand.
+pub fn region_id(prog: &SemVmProgram, name: &str, k: usize) -> Result<u64, SemVmError> {
+    prog.regions()
+        .iter()
+        .filter(|r| r.name == name)
+        .nth(k)
+        .map(|r| r.region_id)
+        .ok_or_else(|| SemVmError::InvalidProgram(format!("the book has no region {name} number {k}")))
+}
 
 /// The cell of the call advice (`call_root`'s `arg0`), past the two tables.
 pub const CALL_ADVICE: u64 = 8192;
@@ -372,9 +377,6 @@ impl RespShape {
         }
     }
 
-    /// The most hash records any shape's response part allocates ([`Self::allocations`]).
-    pub const MOST_ALLOCATIONS: u64 = 4;
-
     /// The hash records the call's response part allocates: the shape's root record, and for a
     /// model API the commitments of the two shown values and of the answer's text.
     pub fn allocations(&self) -> u64 {
@@ -428,7 +430,7 @@ pub fn execute_call(
     let mut ar = Arena::with_tables(prog)?;
     let (call, request, response, shape) = append_call(&mut ar, prog, request, response, blocks, salts, kind)?;
     debug_assert_eq!(call, CALL_ADVICE);
-    let execution = prog.execute(CALL_ROOT, call, 0, FUEL, [0; 4], ar.0)?;
+    let execution = prog.execute(region_id(prog, "call_root", 0)?, call, 0, FUEL, [0; 4], ar.0)?;
     Ok(CallRun { execution, request, response, shape })
 }
 
@@ -496,6 +498,7 @@ pub fn call_settled_root(
 /// `sats_commit` (`request.0`, `response.0`), the records it holds, the template's layout and the
 /// response's shape with its reveals.
 pub fn check_call_statement(
+    prog: &SemVmProgram,
     stmt: &SemVmStatement,
     request: (&[u8; 32], &[Vec<u8>]),
     response: (&[u8; 32], &[Vec<u8>]),
@@ -503,7 +506,7 @@ pub fn check_call_statement(
     shape: &RespShape,
 ) -> Result<(), SemVmError> {
     let want = call_settled_root(request, response, blocks, shape)?;
-    if stmt.entry_region != CALL_ROOT
+    if stmt.entry_region != region_id(prog, "call_root", 0)?
         || stmt.arg0 != CALL_ADVICE
         || stmt.arg1 != 0
         || stmt.fuel_limit != FUEL
