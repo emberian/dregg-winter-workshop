@@ -271,3 +271,4 @@ sp-evaluator	panzk-zkvm	test:cycle_merge	-	tree_compiled_key_weight	light	-	--no
 solana-lift-checked	panzk-zkvm	test:cycle_spl_transfer_checked	-	-	heavy	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 evmlift-data	path:consensus/ethcap	test:recording	-	committed_recordings_verify_offline	light	-	-
 evmlift-data	path:consensus/ethcap	lib	-	trie::tests::	light	-	-
+solcap	path:consensus/solcap	bin:solcap	-	block::tests::	light	-	-
