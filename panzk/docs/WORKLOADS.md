@@ -157,8 +157,14 @@ table had its query count searched again at every commitment, opening and
 verification, in exact big-number arithmetic. The parameters are now built
 once per shape. In a later run on a box 1.7 times as loaded the tab turn's
 verification took 7.0 ms, which scales to about 4 ms; a quiet run is still
-owed. The whole test process peaked at 588 MiB, which a 2²⁷-bit table in the
-same process sets, not a small turn.
+owed. Peak resident memory while proving and verifying one workload, the
+process's high-water mark reset before each: 64 MiB for the trivial book,
+70 MiB for the tab turn, 72 MiB to 78 MiB for the payment, 90 MiB for the
+ledger append; under the compact rows 101 MiB, 136 MiB, 142 MiB and 346 MiB.
+
+At the `Everyday80` profile (the 128-bit classical target, 66 queries for the
+90 of `Standard128`) the same proofs are 63,072 B, 91,320 B, 91,344 B and
+114,488 B.
 
 Where the tab turn's 31.6 ms go now, in one traced run: 15.1 ms in the opening, of which the
 opening's own phases are 1.5 ms and the rest is the check that the drawn coins
@@ -189,8 +195,19 @@ turns exists yet to measure. The prover of such a batch holds every turn's
 witness, and nothing is settled between its turns.
 
 Past 2²¹ bits the proof falls back to the plan table and more than doubles.
-The sweep now covers 2²² to 2²⁴ bits; at 2²² the rate-1/64 one-stage shape is
-125,856 B against about 174 KB for the plan table's.
+The sweep covers 2²² to 2²⁴ bits. Against the plan table's shapes at those
+sizes (174,408 B, 207,528 B, 246,376 B for the opening alone):
+
+| Table | Shape | Opening | Code symbols |
+| --- | --- | ---: | ---: |
+| 2²² bits | rate 1/64, one stage of 6, final 2¹⁰ | 125,856 B | 2²² |
+| 2²³ bits | rate 1/64, stages of 5 and 3, final 2⁹ | 151,144 B | 2²³ |
+| 2²⁴ bits | rate 1/32, stages of 6 and 3, final 2⁹ | 193,784 B | 2²³ |
+| 2²⁴ bits | rate 1/64, stages of 6 and 3, final 2⁹ | 175,208 B | 2²⁴ |
+
+These rows are not in use yet. A hiding child of 2²² bits whose opening a
+registered book consumes is verified at the plan table's shape, so the rows
+need a policy that keeps such children there.
 
 ### The floor
 
