@@ -24,7 +24,7 @@
 use super::*;
 use dsig_binfield::BinZkProfile;
 use dsig_compress::{
-    SecurityTier, SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier,
+    SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier,
 };
 use dsig_slab::SelfShoutProof;
 use dsig_slab::hidden::{Coprocessor, FieldPayload, HiddenProof};
@@ -40,8 +40,8 @@ const SEALED_PROFILE: BinZkProfile = BinZkProfile::Standard128;
 /// (`ZkSlabError::GeneralPosition`, each with probability under 2^-252).
 const SEALED_RETRIES: usize = 16;
 
-fn params(key: &Key) -> Result<SlabAkitaParams, String> {
-    SlabAkitaParams::for_layout_with_tier(&key.layout, SecurityTier::Standard128)
+fn params(key: &Key) -> Result<SlabOuterLabParams, String> {
+    SlabOuterLabParams::for_layout_with_tier(&key.layout, SecurityTier::Standard128)
         .ok_or_else(|| "no lattice parameters for this table".to_string())
 }
 
@@ -73,7 +73,7 @@ pub(super) fn prove(
     let params = params(key)?;
     let mut t = transcript(key);
     let mut rng = XofRng::from_seed(seed);
-    let mut sp = SlabAkitaProver::commit(
+    let mut sp = SlabOuterLabProver::commit(
         params.clone(),
         key.layout.clone(),
         words,
@@ -221,9 +221,9 @@ pub(super) fn verify(key: &Key, values: &[u64], packet: &[u8]) -> Result<(), Str
     let n = key.keccak.len();
     let lookup = SelfShoutProof::from_bytes(parts[n]).ok_or(BAD)?;
     let u = UnifiedStepProof::from_bytes(parts[n + 1]).ok_or(BAD)?;
-    let opening = SlabAkitaProof::from_bytes(&params, parts[n + 2]).ok_or(BAD)?;
+    let opening = SlabOuterLabProof::from_bytes(&params, parts[n + 2]).ok_or(BAD)?;
     let mut t = transcript(key);
-    let mut sv = SlabAkitaVerifier::new(
+    let mut sv = SlabOuterLabVerifier::new(
         params,
         key.layout.clone(),
         &opening.root,

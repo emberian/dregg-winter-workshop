@@ -1,5 +1,5 @@
 //! Flat block-wide linear IVC prover, verifier, wire serialization, and optional
-//! `SlabAkitaProof` (`SPA1`) chain-tip wrapper. The step it recurses over (called `SpineStep`
+//! `SlabOuterLabProof` (`SPA1`) chain-tip wrapper. The step it recurses over (called `SpineStep`
 //! below) absorbs `BATCH_LANES` conservation receipts into a receipt chain
 //! ([`crate::receipt_step`]): each is checked by the Lean-emitted slot circuit and hashed into
 //! the chain root on the step's Keccak coprocessor, and each step re-hashes the blocks behind
@@ -8,7 +8,7 @@
 use dsig_binfield::merkle::bin_canopy_root;
 use dsig_binfield::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTranscript};
-use dsig_compress::{SecurityTier, SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
+use dsig_compress::{SecurityTier, SlabOuterLabParams, SlabOuterLabProof, SlabOuterLabProver, SlabOuterLabVerifier};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::GkrProof;
 use dsig_slab::self_shout::SelfShoutProof;
@@ -25,8 +25,8 @@ use crate::unified::{UnifiedStepCo, UnifiedStepProof};
 
 /// Canonical 4-byte wire tag for [`SheetpanStepProof::to_bytes`].
 pub const SHEETPAN_STEP_MAGIC: [u8; 4] = *b"SSP1";
-/// Canonical 4-byte wire tag for [`SheetpanAkitaTipProof::to_bytes`].
-pub const SHEETPAN_STEP_AKITA_MAGIC: [u8; 4] = *b"SSA1";
+/// Canonical 4-byte wire tag for [`SheetpanOuterLabTipProof::to_bytes`].
+pub const SHEETPAN_STEP_OUTERLAB_MAGIC: [u8; 4] = *b"SSA1";
 
 /// Pure-Keccak (`BinPcs` + `TurboShake12`) recursive IVC proof for one flat block-wide `SpineStep`.
 ///
@@ -125,32 +125,32 @@ fn take_part<'a>(r: &mut Reader<'a>) -> Option<&'a [u8]> {
     r.part(len)
 }
 
-/// Compressed `Ring71` `SlabAkitaProof` (`SPA1`) chain-tip proof wrapping one flat `SpineStep`.
+/// Compressed `Ring71` `SlabOuterLabProof` (`SPA1`) chain-tip proof wrapping one flat `SpineStep`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SheetpanAkitaTipProof {
+pub struct SheetpanOuterLabTipProof {
     pub stmt: StepStmt,
-    pub akita: SlabAkitaProof,
+    pub outerlab: SlabOuterLabProof,
     pub batch: SimdWordAndProof,
     pub keccak: GkrProof,
     pub canopy: SelfShoutProof,
     pub unified: UnifiedStepProof,
 }
 
-/// Canonical [`SlabAkitaParams`] for `SSA1` chain-tip proofs: enforces [`SecurityTier::Standard128`]
+/// Canonical [`SlabOuterLabParams`] for `SSA1` chain-tip proofs: enforces [`SecurityTier::Standard128`]
 /// (`128.2`-bit quantum Core-SVP) rather than silently downgrading to `Everyday80`.
-pub fn sheetpan_akita_params(vk: &StepVk) -> Option<SlabAkitaParams> {
-    SlabAkitaParams::for_layout_with_tier(&vk.layout, SecurityTier::Standard128)
+pub fn sheetpan_outerlab_params(vk: &StepVk) -> Option<SlabOuterLabParams> {
+    SlabOuterLabParams::for_layout_with_tier(&vk.layout, SecurityTier::Standard128)
 }
 
-impl SheetpanAkitaTipProof {
-    /// Canonical binary encoding: `b"SSA1" || stmt(136B) || akita || batch || keccak || canopy || unified`.
+impl SheetpanOuterLabTipProof {
+    /// Canonical binary encoding: `b"SSA1" || stmt(136B) || outerlab || batch || keccak || canopy || unified`.
     pub fn to_bytes(&self, vk: &StepVk) -> Option<Vec<u8>> {
-        let akita_params = sheetpan_akita_params(vk)?;
+        let outerlab_params = sheetpan_outerlab_params(vk)?;
         let mut w = Writer::new();
-        w.tag(&SHEETPAN_STEP_AKITA_MAGIC);
+        w.tag(&SHEETPAN_STEP_OUTERLAB_MAGIC);
         w.part(&self.stmt.to_wire_bytes());
         for part in [
-            self.akita.to_bytes(&akita_params),
+            self.outerlab.to_bytes(&outerlab_params),
             self.batch.to_bytes(),
             self.keccak.to_bytes(),
             self.canopy.to_bytes(),
@@ -162,19 +162,19 @@ impl SheetpanAkitaTipProof {
         Some(w.finish())
     }
 
-    /// Decode a canonical [`SheetpanAkitaTipProof`] against `vk`.
+    /// Decode a canonical [`SheetpanOuterLabTipProof`] against `vk`.
     pub fn from_bytes(vk: &StepVk, bytes: &[u8]) -> Option<Self> {
-        let akita_params = sheetpan_akita_params(vk)?;
+        let outerlab_params = sheetpan_outerlab_params(vk)?;
         let mut r = Reader::new(bytes);
-        r.tag(&SHEETPAN_STEP_AKITA_MAGIC)?;
+        r.tag(&SHEETPAN_STEP_OUTERLAB_MAGIC)?;
         let stmt = StepStmt::from_wire_bytes(r.part(STEP_STMT_WIRE_BYTES)?)?;
-        let akita = SlabAkitaProof::from_bytes(&akita_params, take_part(&mut r)?)?;
+        let outerlab = SlabOuterLabProof::from_bytes(&outerlab_params, take_part(&mut r)?)?;
         let batch = SimdWordAndProof::from_bytes(take_part(&mut r)?)?;
         let keccak = GkrProof::from_bytes(take_part(&mut r)?)?;
         let canopy = SelfShoutProof::from_bytes(take_part(&mut r)?)?;
         let unified = UnifiedStepProof::from_bytes(take_part(&mut r)?)?;
         r.finish()?;
-        Some(Self { stmt, akita, batch, keccak, canopy, unified })
+        Some(Self { stmt, outerlab, batch, keccak, canopy, unified })
     }
 }
 
@@ -370,45 +370,45 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
     Ok(())
 }
 
-/// Prove a chain-tip `SpineStep` wrapped in a compressed `Ring71` [`SlabAkitaProof`] (`SPA1`)
+/// Prove a chain-tip `SpineStep` wrapped in a compressed `Ring71` [`SlabOuterLabProof`] (`SPA1`)
 /// while verifying a pure-Keccak parent [`SheetpanStepProof`] (or genesis when `parent = None`).
-pub fn prove_sheetpan_akita_tip(
+pub fn prove_sheetpan_outerlab_tip(
     vk: &StepVk,
     genesis: &ReceiptChainTip,
     prev: &ReceiptChainTip,
     receipts: &[BushelReceipt; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
-) -> Result<(SheetpanAkitaTipProof, ReceiptChainTip), StepError> {
+) -> Result<(SheetpanOuterLabTipProof, ReceiptChainTip), StepError> {
     let (stmt, tip, words) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
 
-    let akita_params = sheetpan_akita_params(vk)
-        .ok_or_else(|| StepError::Prover("SlabAkitaParams (Standard128) unsupported for layout".into()))?;
+    let outerlab_params = sheetpan_outerlab_params(vk)
+        .ok_or_else(|| StepError::Prover("SlabOuterLabParams (Standard128) unsupported for layout".into()))?;
     let mut t = BinTranscript::new(STEP_PROTOCOL_LABEL);
     let mut rng = XofRng::from_seed(seed);
     let stmt_bytes = stmt.to_bytes();
 
-    let mut sp = SlabAkitaProver::commit(
-        akita_params,
+    let mut sp = SlabOuterLabProver::commit(
+        outerlab_params,
         vk.layout.clone(),
         words,
         &stmt_bytes,
         &mut rng,
         &mut t,
     )
-    .map_err(|e| StepError::Prover(format!("akita commit failed: {e:?}")))?;
+    .map_err(|e| StepError::Prover(format!("outerlab commit failed: {e:?}")))?;
 
     let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Prover(format!("batch_co init failed: {e:?}")))?;
     let batch = sp
         .run(&batch_co, &mut rng, &mut t)
-        .map_err(|e| StepError::Prover(format!("akita batch prove failed: {e:?}")))?;
+        .map_err(|e| StepError::Prover(format!("outerlab batch prove failed: {e:?}")))?;
     let keccak = sp
         .run(&vk.keccak_co, &mut rng, &mut t)
-        .map_err(|e| StepError::Prover(format!("akita keccak prove failed: {e:?}")))?;
+        .map_err(|e| StepError::Prover(format!("outerlab keccak prove failed: {e:?}")))?;
     let canopy = sp
         .run(&vk.canopy_co, &mut rng, &mut t)
-        .map_err(|e| StepError::Prover(format!("akita canopy prove failed: {e:?}")))?;
+        .map_err(|e| StepError::Prover(format!("outerlab canopy prove failed: {e:?}")))?;
 
     let dyn_vals = stmt.to_words();
     let uni_co = UnifiedStepCo {
@@ -420,45 +420,45 @@ pub fn prove_sheetpan_akita_tip(
     };
     let unified = sp
         .run(&uni_co, &mut rng, &mut t)
-        .map_err(|e| StepError::Prover(format!("akita unified prove failed: {e:?}")))?;
+        .map_err(|e| StepError::Prover(format!("outerlab unified prove failed: {e:?}")))?;
 
-    let akita = sp
+    let outerlab = sp
         .open(&mut t)
-        .map_err(|e| StepError::Prover(format!("akita open failed: {e:?}")))?;
+        .map_err(|e| StepError::Prover(format!("outerlab open failed: {e:?}")))?;
 
-    Ok((SheetpanAkitaTipProof { stmt, akita, batch, keccak, canopy, unified }, tip))
+    Ok((SheetpanOuterLabTipProof { stmt, outerlab, batch, keccak, canopy, unified }, tip))
 }
 
-/// Verify a compressed `Ring71` [`SheetpanAkitaTipProof`] (`SPA1`) against the fixed [`StepVk`].
-pub fn verify_sheetpan_akita_tip(
+/// Verify a compressed `Ring71` [`SheetpanOuterLabTipProof`] (`SPA1`) against the fixed [`StepVk`].
+pub fn verify_sheetpan_outerlab_tip(
     vk: &StepVk,
-    proof: &SheetpanAkitaTipProof,
+    proof: &SheetpanOuterLabTipProof,
 ) -> Result<(), StepError> {
     if proof.stmt.step_vk_digest != vk.step_vk_digest {
         return Err(StepError::Verifier("step_vk_digest mismatch".into()));
     }
-    let akita_params = sheetpan_akita_params(vk)
-        .ok_or_else(|| StepError::Verifier("SlabAkitaParams (Standard128) unsupported for layout".into()))?;
+    let outerlab_params = sheetpan_outerlab_params(vk)
+        .ok_or_else(|| StepError::Verifier("SlabOuterLabParams (Standard128) unsupported for layout".into()))?;
     let mut t = BinTranscript::new(STEP_PROTOCOL_LABEL);
     let stmt_bytes = proof.stmt.to_bytes();
 
-    let mut sv = SlabAkitaVerifier::new(
-        akita_params,
+    let mut sv = SlabOuterLabVerifier::new(
+        outerlab_params,
         vk.layout.clone(),
-        &proof.akita.root,
+        &proof.outerlab.root,
         &stmt_bytes,
         &mut t,
     )
-    .map_err(|e| StepError::Verifier(format!("akita verifier init failed: {e:?}")))?;
+    .map_err(|e| StepError::Verifier(format!("outerlab verifier init failed: {e:?}")))?;
 
     let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Verifier(format!("batch_co init failed: {e:?}")))?;
     sv.run(&batch_co, &proof.batch, &mut t)
-        .map_err(|e| StepError::Verifier(format!("akita batch verify failed: {e:?}")))?;
+        .map_err(|e| StepError::Verifier(format!("outerlab batch verify failed: {e:?}")))?;
     sv.run(&vk.keccak_co, &proof.keccak, &mut t)
-        .map_err(|e| StepError::Verifier(format!("akita keccak verify failed: {e:?}")))?;
+        .map_err(|e| StepError::Verifier(format!("outerlab keccak verify failed: {e:?}")))?;
     sv.run(&vk.canopy_co, &proof.canopy, &mut t)
-        .map_err(|e| StepError::Verifier(format!("akita canopy verify failed: {e:?}")))?;
+        .map_err(|e| StepError::Verifier(format!("outerlab canopy verify failed: {e:?}")))?;
 
     let dyn_vals = proof.stmt.to_words();
     let uni_co = UnifiedStepCo {
@@ -469,9 +469,9 @@ pub fn verify_sheetpan_akita_tip(
         bound: false,
     };
     sv.run(&uni_co, &proof.unified, &mut t)
-        .map_err(|e| StepError::Verifier(format!("akita unified verify failed: {e:?}")))?;
+        .map_err(|e| StepError::Verifier(format!("outerlab unified verify failed: {e:?}")))?;
 
-    sv.finish(&proof.akita, &mut t)
-        .map_err(|e| StepError::Verifier(format!("akita finish failed: {e:?}")))?;
+    sv.finish(&proof.outerlab, &mut t)
+        .map_err(|e| StepError::Verifier(format!("outerlab finish failed: {e:?}")))?;
     Ok(())
 }

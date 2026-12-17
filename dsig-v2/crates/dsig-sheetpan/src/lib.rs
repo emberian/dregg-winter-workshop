@@ -14,7 +14,7 @@
 //! [`receipt_step`].
 //!
 //! * [`step`] is the flat recursive IVC (`[HKKTW26]` PoW grinding, top-`8` Merkle canopy,
-//!   optional `SlabAkitaProof` (`SPA1`) tip compression). Each step folds `64` receipts: the
+//!   optional `SlabOuterLabProof` (`SPA1`) tip compression). Each step folds `64` receipts: the
 //!   Lean-emitted slot circuit is the step's SIMD word system and the chain digest runs on the
 //!   step's Keccak coprocessor. The recursive verifier around them ([`circuit`]) is still built
 //!   in Rust.
@@ -43,7 +43,7 @@
 //! and the block verifiers make. The next step is sealed only over one
 //! ([`prove_sheetpan_block`] refuses a parent step other than the one the bundle verified), and a
 //! Spine tip is exported only from one ([`VerifiedBlockBundle::header`],
-//! [`export_sheetpan_akita_tip`], which verifies the block's object proofs and tree insertion
+//! [`export_sheetpan_outerlab_tip`], which verifies the block's object proofs and tree insertion
 //! before compressing the step). The bundle's binding is a hash chain over every verified
 //! block, its admitted VK root ([`SpineParams::admitted_vk_root`]) included.
 
@@ -77,7 +77,7 @@ pub mod vm;
 pub use block::{
     BlockError, FILLER_BUSHEL_ID, MAX_BLOCK_OBJECTS, OBLIGATION_WORDS, ObjectTransition, SEAL_BUSHEL_ID,
     SEAL_LANE, SheetpanSpineBlock, SpineBlockBody, SpineHeader, SpineParams, SpineTip, VerifiedBlockBundle,
-    export_sheetpan_akita_tip, inner_statements_digest, obligation_context, obligation_tag, prove_block_body,
+    export_sheetpan_outerlab_tip, inner_statements_digest, obligation_context, obligation_tag, prove_block_body,
     prove_sheetpan_block, receipt_obligation_words, sealed_nft_state, spine_genesis_tip, step_proof_digest,
     verify_block_body, verify_sheetpan_block, verify_sheetpan_chain,
 };
@@ -103,9 +103,9 @@ pub use receipt_step::{
     verify_bushel_receipt_step,
 };
 pub use step::{
-    SHEETPAN_STEP_AKITA_MAGIC, SHEETPAN_STEP_MAGIC, SheetpanAkitaTipProof, SheetpanStepProof,
-    prove_sheetpan_step, prove_sheetpan_akita_tip, prove_sheetpan_step_from_witness, verify_sheetpan_step,
-    verify_sheetpan_akita_tip,
+    SHEETPAN_STEP_OUTERLAB_MAGIC, SHEETPAN_STEP_MAGIC, SheetpanOuterLabTipProof, SheetpanStepProof,
+    prove_sheetpan_step, prove_sheetpan_outerlab_tip, prove_sheetpan_step_from_witness, verify_sheetpan_step,
+    verify_sheetpan_outerlab_tip,
 };
 pub use stateless_gap::{
     DELTA_RING_CAPACITY, DeltaRing, DeltaRingEntry, GapBatchDelta, GapSplitRecord, GapWitness,

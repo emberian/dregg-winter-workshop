@@ -2,7 +2,7 @@
 //! chain (`bit_vars = 28`):
 //! 1. Three-step self-recursive chain (`h = 0 -> h = 1 -> h = 2`, 192 receipts) under one
 //!    constant `StepVk` (`step_vk_digest`) with `SSP1` serialization round-trips.
-//! 2. `SheetpanAkitaTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
+//! 2. `SheetpanOuterLabTipProof` (`SSA1`) compressed `Ring71` chain-tip wrap at `h = 2`.
 //! 3. Verifier-level, recursive-prover-level, and direct witness-level adversarial soundness
 //!    falsifiers covering the opening's sum-check rounds and fold terms, its high coefficient, the Keccak GKR's
 //!    product, pack, position, value and input-reduction messages, stage-1 fibers, Merkle siblings/fibers/canopies,
@@ -22,9 +22,9 @@ use dsig_sheetpan::stmt::digest_to_words;
 use dsig_sheetpan::structured::RowBinExtRegion;
 use dsig_sheetpan::{
     BATCH_LANES, BushelReceipt, ReceiptChainParams, ReceiptChainTip, ReceiptStepError,
-    SheetpanAkitaTipProof, SheetpanStepProof, StepError, StepStmt, StepVk, execute_receipt_batch,
-    prove_sheetpan_step, prove_sheetpan_akita_tip, prove_sheetpan_step_from_witness,
-    synthesize_step_witness, verify_sheetpan_step, verify_sheetpan_akita_tip,
+    SheetpanOuterLabTipProof, SheetpanStepProof, StepError, StepStmt, StepVk, execute_receipt_batch,
+    prove_sheetpan_step, prove_sheetpan_outerlab_tip, prove_sheetpan_step_from_witness,
+    synthesize_step_witness, verify_sheetpan_step, verify_sheetpan_outerlab_tip,
 };
 
 const PARAMS: ReceiptChainParams = ReceiptChainParams {
@@ -68,7 +68,7 @@ fn tip_after(prev: &ReceiptChainTip, receipts: &[BushelReceipt; BATCH_LANES]) ->
 }
 
 #[test]
-fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
+fn flat_sheetpan_ivc_three_step_chain_outerlab_tip_and_adversarial_falsifiers() {
     // --------------------------------------------------------------------------------------------
     // 0. Build the static `StepVk` (shared identically across every recursive height h = 0, 1, 2).
     // --------------------------------------------------------------------------------------------
@@ -237,43 +237,43 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     );
 
     // --------------------------------------------------------------------------------------------
-    // 2. SlabAkitaProof (`SSA1`) Chain-Tip Compression at h = 2
+    // 2. SlabOuterLabProof (`SSA1`) Chain-Tip Compression at h = 2
     // --------------------------------------------------------------------------------------------
     let ta_p = Instant::now();
-    let (tip_2, _) = prove_sheetpan_akita_tip(&vk, &g_tip, &tip_c1, &txs_2, Some(&dec_1), [0x22; 32])
-        .expect("prove h=2 Akita tip");
-    let akita_prove_ms = ta_p.elapsed().as_secs_f64() * 1000.0;
+    let (tip_2, _) = prove_sheetpan_outerlab_tip(&vk, &g_tip, &tip_c1, &txs_2, Some(&dec_1), [0x22; 32])
+        .expect("prove h=2 OuterLab71 tip");
+    let outerlab_prove_ms = ta_p.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(tip_2.stmt, pi_2.stmt);
 
     let ta_v = Instant::now();
-    verify_sheetpan_akita_tip(&vk, &tip_2).expect("verify h=2 Akita tip");
-    let akita_verify_ms = ta_v.elapsed().as_secs_f64() * 1000.0;
+    verify_sheetpan_outerlab_tip(&vk, &tip_2).expect("verify h=2 OuterLab71 tip");
+    let outerlab_verify_ms = ta_v.elapsed().as_secs_f64() * 1000.0;
 
     let raw_tip = tip_2.to_bytes(&vk).expect("encode SSA1");
-    let dec_tip = SheetpanAkitaTipProof::from_bytes(&vk, &raw_tip).expect("decode SSA1");
+    let dec_tip = SheetpanOuterLabTipProof::from_bytes(&vk, &raw_tip).expect("decode SSA1");
     assert_eq!(dec_tip, tip_2);
-    assert!(SheetpanAkitaTipProof::from_bytes(&vk, &raw_tip[..raw_tip.len() - 1]).is_none());
+    assert!(SheetpanOuterLabTipProof::from_bytes(&vk, &raw_tip[..raw_tip.len() - 1]).is_none());
     assert!(
-        SheetpanAkitaTipProof::from_bytes(&vk, &[raw_tip.as_slice(), &[0u8]].concat()).is_none()
+        SheetpanOuterLabTipProof::from_bytes(&vk, &[raw_tip.as_slice(), &[0u8]].concat()).is_none()
     );
     {
         let mut bad_pad = raw_tip.clone();
         bad_pad[8 + dsig_sheetpan::STEP_STMT_BYTES] ^= 1;
-        assert!(SheetpanAkitaTipProof::from_bytes(&vk, &bad_pad).is_none());
+        assert!(SheetpanOuterLabTipProof::from_bytes(&vk, &bad_pad).is_none());
     }
-    verify_sheetpan_akita_tip(&vk, &dec_tip).expect("verify decoded SSA1");
+    verify_sheetpan_outerlab_tip(&vk, &dec_tip).expect("verify decoded SSA1");
 
-    let akita_params = dsig_sheetpan::step::sheetpan_akita_params(&vk).unwrap();
+    let outerlab_params = dsig_sheetpan::step::sheetpan_outerlab_params(&vk).unwrap();
     assert_eq!(
-        akita_params.tier(),
+        outerlab_params.tier(),
         dsig_compress::SecurityTier::Standard128,
         "SSA1 must enforce SecurityTier::Standard128 (H-05)"
     );
-    let akita_only_bytes = tip_2.akita.to_bytes(&akita_params).len();
+    let outerlab_only_bytes = tip_2.outerlab.to_bytes(&outerlab_params).len();
     println!(
-        "[IVC] h=2 SSA1 Akita tip: prove={akita_prove_ms:.1} ms | verify={akita_verify_ms:.1} ms | SSA1 total={} B (akita={} B, batch={} B, keccak={} B, canopy={} B, unified={} B) | ratio vs SSP1 verifier={:.2}x",
+        "[IVC] h=2 SSA1 OuterLab71 tip: prove={outerlab_prove_ms:.1} ms | verify={outerlab_verify_ms:.1} ms | SSA1 total={} B (outerlab={} B, batch={} B, keccak={} B, canopy={} B, unified={} B) | ratio vs SSP1 verifier={:.2}x",
         raw_tip.len(),
-        akita_only_bytes,
+        outerlab_only_bytes,
         tip_2.batch.to_bytes().len(),
         tip_2.keccak.to_bytes().len(),
         tip_2.canopy.to_bytes().len(),
@@ -285,11 +285,11 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
     {
         let mut bad_tip = tip_2.clone();
         bad_tip.unified.table_val ^= BinExt::ONE;
-        assert!(verify_sheetpan_akita_tip(&vk, &bad_tip).is_err());
+        assert!(verify_sheetpan_outerlab_tip(&vk, &bad_tip).is_err());
 
         let mut bad_tip_stmt = tip_2.clone();
         bad_tip_stmt.stmt.current_state[0] ^= 1;
-        assert!(verify_sheetpan_akita_tip(&vk, &bad_tip_stmt).is_err());
+        assert!(verify_sheetpan_outerlab_tip(&vk, &bad_tip_stmt).is_err());
     }
 
     // --------------------------------------------------------------------------------------------
@@ -585,5 +585,5 @@ fn flat_sheetpan_ivc_three_step_chain_akita_tip_and_adversarial_falsifiers() {
         );
     }
 
-    println!("[IVC] ALL 3-step self-recursive IVC, SSA1 Akita tip, and adversarial falsifier checks PASSED!");
+    println!("[IVC] ALL 3-step self-recursive IVC, SSA1 OuterLab71 tip, and adversarial falsifier checks PASSED!");
 }
