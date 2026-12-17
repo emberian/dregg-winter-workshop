@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+/-!
+# The scalar decisions of Authmesh
+
+Every yes-or-no a verifier of an Authmesh grant makes on words is made here and nowhere else.
+`identity/crates/dregg-authmesh/build.rs` compiles this file by itself and links the exports; the
+Rust has no copy of any of them. `PanZk.Authmesh.DecisionSound` proves that each export is the
+decision `PanZk.Bushel.Authmesh` states, for every input.
+
+A grant's scope travels as three words: tag `0` is every object, tag `1` the instances of bushel
+`b`, tag `2` instance `i` of bushel `b`. Any other tag is no scope: it covers nothing and narrows
+nothing.
+
+What is not here is iteration. A grant's caveats, a call's discharges and the hops of a chain
+are lists; the caller applies these decisions to their elements with `all`, `any` and set
+membership, and `DecisionSound` states each list-level decision of the kernel as exactly that
+combination.
+
+This file imports nothing, so that the build needs only the toolchain.
+-/
+namespace PanZk.Authmesh.Decision
+set_option autoImplicit false
+
+/-- Whether the scope `(tag, b, i)` contains the object `(tb, ti)`. -/
+@[export dww_authmesh_covers]
+def covers64 (tag b i tb ti : UInt64) : Bool :=
+  tag == 0 || (tag == 1 && tb == b) || (tag == 2 && tb == b && ti == i)
+
+/-- Whether the child scope contains no object the parent scope does not. -/
+@[export dww_authmesh_narrows]
+def narrows64 (ctag cb ci ptag pb pi : UInt64) : Bool :=
+  (ptag == 0 && (ctag == 0 || ctag == 1 || ctag == 2)) ||
+  (ptag == 1 && (ctag == 1 || ctag == 2) && cb == pb) ||
+  (ptag == 2 && ctag == 2 && cb == pb && ci == pi)
+
+/-- Whether operation `bit` is in the mask. No word has a bit 64. -/
+@[export dww_authmesh_permits]
+def permits64 (mask bit : UInt64) : Bool :=
+  decide (bit < 64) && (1 &&& (mask >>> bit)) != 0
+
+/-- Whether something good until `expiry` is still good at `era`. -/
+@[export dww_authmesh_live]
+def live64 (era expiry : UInt64) : Bool := decide (era ≤ expiry)
+
+/-- Whether the slice `[offset, offset + cap)` ends within a word. -/
+@[export dww_authmesh_slice_fits]
+def sliceFits64 (offset cap : UInt64) : Bool := decide (cap ≤ 18446744073709551615 - offset)
+
+/-- Everything of `Attenuates child parent` that is about words: same root, a scope no wider, a
+sub-mask, both slices within a word and the child's inside the parent's, no later expiry. The
+remaining clause, that the child keeps every caveat of the parent, is a list inclusion. -/
+@[export dww_authmesh_attenuates]
+def attenuates64 (croot ctag cb ci cmask coff ccap cexp
+    proot ptag pb pi pmask poff pcap pexp : UInt64) : Bool :=
+  croot == proot && narrows64 ctag cb ci ptag pb pi && (cmask &&& pmask) == cmask &&
+  sliceFits64 coff ccap && sliceFits64 poff pcap &&
+  decide (poff ≤ coff) && decide (coff + ccap ≤ poff + pcap) && decide (cexp ≤ pexp)
+
+/-- Whether a discharge `(dver, dcav, dsubj)` scoped to `(dtag, db, di)` answers the caveat
+`(cver, ccav)` for `holder` on the object `(tb, ti)`. `bind` says how the token is bound to a
+call: `0` not at all, `1` to the call being decided, anything else to another call. -/
+@[export dww_authmesh_discharges]
+def discharges64 (dver dcav dsubj dtag db di cver ccav holder tb ti : UInt64) (bind : UInt8) :
+    Bool :=
+  dver == cver && dcav == ccav && dsubj == holder && covers64 dtag db di tb ti &&
+  (bind == 0 || bind == 1)
+
+/-- The principal operation `bit` is done for. `applies` says the caller's grant covers the
+object and has every caveat discharged; `amp` that the caller presented a rule
+`(ruleRoot, sealer, unsealer, yields)` with a companion grant `(compRoot, compMask)`, and
+`compApplies` that the companion grant covers the object with every caveat discharged. The
+answer is `root` when the grant confers the operation, directly or by the rule, and `caller`
+otherwise. -/
+@[export dww_authmesh_acts_for]
+def actsFor64 (caller root mask bit : UInt64) (applies amp : Bool)
+    (ruleRoot sealer unsealer yields compRoot compMask : UInt64) (compApplies : Bool) : UInt64 :=
+  if (applies && permits64 mask bit) ||
+      (amp && yields == bit && ruleRoot == root && compRoot == root && permits64 mask sealer &&
+        permits64 compMask unsealer && applies && compApplies) then root
+  else caller
+
+/-- `actsFor64` for a context on the object `(ctb, cti)` asked about the object `(tb, ti)`: a
+context on another object confers nothing on this one, and the answer is `caller`. -/
+@[export dww_authmesh_acts_for_self]
+def actsForSelf64 (ctb cti tb ti caller root mask bit : UInt64) (applies amp : Bool)
+    (ruleRoot sealer unsealer yields compRoot compMask : UInt64) (compApplies : Bool) : UInt64 :=
+  if ctb == tb && cti == ti then
+    actsFor64 caller root mask bit applies amp ruleRoot sealer unsealer yields compRoot compMask
+      compApplies
+  else caller
+
+/-- The frame of a policy gate: the context is on the requested object `(tb, ti)`, the gate's
+scope `(gtag, gb, gi)` contains it, and the context was verified no later than `maxEra`. -/
+@[export dww_authmesh_gate_frame]
+def gateFrame64 (gtag gb gi tb ti ctb cti era maxEra : UInt64) : Bool :=
+  ctb == tb && cti == ti && covers64 gtag gb gi tb ti && decide (era ≤ maxEra)
+
+/-- The meter of a grant after a debit, or `0` when the debit is refused. A grant with slice
+length `cap` of which `spent` units are used admits a debit of `amount` units when the amount is
+positive and the used prefix stays inside the slice. An admitted debit returns at least `1`. -/
+@[export dww_authmesh_debit]
+def debit64 (cap spent amount : UInt64) : UInt64 :=
+  if 0 < amount ∧ spent ≤ cap ∧ amount ≤ cap - spent then spent + amount else 0
+
+/-! ## The meter -/
+
+/-- A debit is admitted exactly when it is positive and fits, and the meter then advances by it. -/
+theorem debit64_ne_zero_iff (cap spent amount : UInt64) :
+    debit64 cap spent amount ≠ 0 ↔ 0 < amount.toNat ∧ spent.toNat + amount.toNat ≤ cap.toNat := by
+  unfold debit64
+  split
+  · rename_i h
+    obtain ⟨hpos, hle, hfit⟩ := h
+    have pos := UInt64.lt_iff_toNat_lt.mp hpos
+    have le := UInt64.le_iff_toNat_le.mp hle
+    have fit := UInt64.le_iff_toNat_le.mp hfit
+    rw [UInt64.toNat_sub_of_le _ _ hle] at fit
+    have hc := cap.toNat_lt
+    simp only [UInt64.toNat_zero] at pos
+    refine ⟨fun _ => ⟨pos, by omega⟩, fun _ hz => ?_⟩
+    have := congrArg UInt64.toNat hz
+    rw [UInt64.toNat_add, UInt64.toNat_zero, Nat.mod_eq_of_lt (by omega)] at this
+    omega
+  · rename_i h
+    refine ⟨fun hne => absurd rfl hne, fun ⟨pos, fit⟩ => absurd ?_ h⟩
+    have hle : spent ≤ cap := UInt64.le_iff_toNat_le.mpr (by omega)
+    refine ⟨UInt64.lt_iff_toNat_lt.mpr (by simpa using pos), hle, UInt64.le_iff_toNat_le.mpr ?_⟩
+    rw [UInt64.toNat_sub_of_le _ _ hle]
+    omega
+
+/-- An admitted debit advances the meter by exactly its amount. -/
+theorem debit64_toNat {cap spent amount : UInt64} (h : debit64 cap spent amount ≠ 0) :
+    (debit64 cap spent amount).toNat = spent.toNat + amount.toNat := by
+  have hc := cap.toNat_lt
+  obtain ⟨_, fit⟩ := (debit64_ne_zero_iff cap spent amount).mp h
+  unfold debit64 at h ⊢
+  split
+  · rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+  · rename_i hn
+    simp [hn] at h
+
+/-- The meter after a run of debits, each admitted, starting from `spent`; `none` as soon as one
+is refused. -/
+def meter (cap : UInt64) : UInt64 → List UInt64 → Option UInt64
+  | spent, [] => some spent
+  | spent, a :: rest =>
+    if debit64 cap spent a ≠ 0 then meter cap (debit64 cap spent a) rest else none
+
+/-- **A metered grant is never overspent.** However many debits a grant's meter admits, the
+amounts sum to the meter's advance, and the meter stays within the slice length. -/
+theorem meter_sum {cap : UInt64} : ∀ {spent final : UInt64} {amounts : List UInt64},
+    meter cap spent amounts = some final → spent.toNat ≤ cap.toNat →
+    spent.toNat + (amounts.map UInt64.toNat).sum = final.toNat ∧ final.toNat ≤ cap.toNat
+  | spent, final, [], h, hs => by
+    cases h
+    exact ⟨by simp, hs⟩
+  | spent, final, a :: rest, h, _ => by
+    unfold meter at h
+    split at h
+    · rename_i hok
+      have hn := debit64_toNat hok
+      have hfit := ((debit64_ne_zero_iff cap spent a).mp hok).2
+      obtain ⟨hsum, hle⟩ := meter_sum h (by omega)
+      refine ⟨?_, hle⟩
+      simp only [List.map_cons, List.sum_cons]
+      omega
+    · cases h
+
+end PanZk.Authmesh.Decision
