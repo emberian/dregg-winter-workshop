@@ -97,12 +97,10 @@ swapped proof controls. Commits `5b4f89d7`, `9c85fc20` and `fec39317`.
 
 Use the existing [browser prerequisites](../solana-exit.md#replay),
 Foundry, warmed Lean vault and Spine artifacts and Solana platform tools.
-From the workshop root run either direction or both.
+From the workshop root run the reverse direction.
 
 ```sh
-scripts/check-solana-intents --both
-scripts/check-solana-intents --reverse
-scripts/check-solana-intents --forward
+scripts/check-solana-intents
 ```
 
 For a warm run the launcher also accepts `ROW_STAGE_TEST_BINARY`,

@@ -107,7 +107,7 @@ The public close discloses the terms and both outputs. No cost ratio
 here establishes equivalent privacy. The older RFQ and short-close
 controls do not depend on the new browser or billing code.
 
-Run `scripts/check-solana-intents --both` from a warmed checkout, as in
+Run `scripts/check-solana-intents` from a warmed checkout, as in
 the [earlier replay](AFTLOG.md#replay). To vary the reverse order use
 the built row_stage binary with the matching verifier, Chrome, Playwright,
 Foundry and the web dependencies from the current lockfile.
