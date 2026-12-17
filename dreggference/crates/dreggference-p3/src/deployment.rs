@@ -122,8 +122,14 @@ impl Schedule {
             return Err("invalid schedule".into());
         }
         // The key the Lean router and AIR were linked to must be the one this crate proves for.
-        if unhex(&s["spendVkDigest"])? != crate::transfer_key() {
-            return Err("the Lean S03 key differs from this crate's transfer key".into());
+        let key = crate::transfer_key();
+        if unhex(&s["spendVkDigest"])? != key {
+            return Err(format!(
+                "the Lean S03 key {} differs from this crate's transfer key {}",
+                s["spendVkDigest"],
+                hex(&key)
+            )
+            .into());
         }
         Ok(Self { chain, deployer, nonce, atomic, exit_p })
     }

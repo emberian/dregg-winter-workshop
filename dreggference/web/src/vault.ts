@@ -24,7 +24,7 @@ const TREE_POOL5 = 0;
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
 /** Pool5 Boolean plan v2, folded S03, log inverse rate 8. */
-export const DIRECT_P3_PROGRAM = "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45";
+export const DIRECT_P3_PROGRAM = "0x0e396c0150f7044e6f7ac8f53ceed8c711ec483871a6703d3917e513efe07e8c";
 
 export interface SolanaOrder {
   program: Uint8Array;
