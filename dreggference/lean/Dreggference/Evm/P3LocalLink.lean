@@ -29,7 +29,10 @@ def create (sender nonce : Nat) : Nat :=
   let tag := if nonce = 0 then 0x80 else nonce
   (keccak256Word ([0xd6, 0x94] ++ natToBytesBE 20 sender ++ [UInt8.ofNat tag])).toNat % (2^160)
 
-def vk := 0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45
+/-- The S03 key `dreggference_p3::transfer_key`: `salted::program` of
+P3S03Graph.bin at rate 8. It changes with the graph; `deployment::Schedule::read`
+compares the two and prints both. -/
+def vk := 0x0e396c0150f7044e6f7ac8f53ceed8c711ec483871a6703d3917e513efe07e8c
 
 def linkAt (deployer first : Nat) (router : NativePayment.Links → EvmProg) :
     Except String (List (String × EvmProg)) := do
