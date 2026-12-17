@@ -272,8 +272,7 @@ also covers a subsequent token withdrawal.
 
 The largest signed packet was 4,096 bytes. Totals exclude pool setup,
 deposits, failed controls and retries. These figures used a fixed 260-row
-schedule for the profiled Everyday80 digest; cranks are now metered by the
-verifier for every key. It took 89 cranks after upload,
+schedule for the profiled Everyday80 digest. It took 89 cranks after upload,
 down from 177. Weight evaluation alone fell from 64,489,118 CU to
 59,434,446 CU with the larger crank and then to 55,294,682 CU with
 the [five-product GF192 kernel](solana-row-compiler.md). Proof lengths vary. The collection upload included the
