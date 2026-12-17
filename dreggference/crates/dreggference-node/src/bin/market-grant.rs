@@ -21,6 +21,11 @@
 //!                    [--model-id N] --cap N --expires UNIX_S --out FILE
 //!     Issue a buyer's grant to its agent: PURCHASE on model N (every model without it), at most
 //!     N base units in all, until UNIX_S.
+//! market-grant purchase --agent-key FILE --grant FILE --buyer PIN_HEX --program HEX --genesis HEX
+//!                       --seller OWNER_HEX --offer HEX --model-id N --order HEX --amount N --out FILE
+//!     Present the agent's spending grant for one purchase: AMOUNT for ORDER under the offer
+//!     with digest OFFER, paid to the seller's wallet. The file is what the agent hands the
+//!     payer (`market-node release STATE LEAF onward FILE`).
 //! ```
 //! Program ids and genesis hashes are 64 hex digits or base58. A grant file holds the bytes of a
 //! `dregg_authmesh::GrantRecord`.
@@ -32,7 +37,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dreggference_node::market_authority::{pin, serve_grant, spend_grant, PublicKey};
+use dregg_authmesh::GrantRecord;
+use dreggference_node::market_authority::{pin, present, serve_grant, spend_grant, PublicKey, Purchase};
 use dreggference_node::receipt_pq::ReceiptPqKey;
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dreggference_wire::dregg_id::ed448::Ed448SigningKey;
@@ -43,7 +49,8 @@ type Result<T> = std::result::Result<T, String>;
 
 const USAGE: &str = "market-grant key --out FILE | worker-key --out FILE | show (--key FILE | --worker-key FILE) | \
 serve --root-key FILE (--operator PK_HEX | --worker-key FILE) --program ID --genesis HASH --model-id N --expires UNIX_S --out FILE | \
-spend --buyer-key FILE --agent PK_HEX --program ID --genesis HASH [--model-id N] --cap N --expires UNIX_S --out FILE";
+spend --buyer-key FILE --agent PK_HEX --program ID --genesis HASH [--model-id N] --cap N --expires UNIX_S --out FILE | \
+purchase --agent-key FILE --grant FILE --buyer PIN_HEX --program ID --genesis HASH --seller OWNER_HEX --offer HEX --model-id N --order HEX --amount N --out FILE";
 
 struct Args(Vec<(String, String)>);
 
@@ -186,6 +193,39 @@ fn run(argv: &[String]) -> Result<()> {
                     .map_err(|e| e.to_string())?;
             write_new(&out()?, &record.to_bytes())?;
             println!("buyer {}", hex(&pin(buyer.pk())));
+        }
+        "purchase" => {
+            a.only(&[
+                "agent-key", "grant", "buyer", "program", "genesis", "seller", "offer", "model-id", "order", "amount",
+                "out",
+            ])?;
+            let agent = principal_key(Path::new(a.get("agent-key")?))?;
+            let grant = fs::read(a.get("grant")?).map_err(|e| format!("--grant: {e}"))?;
+            let record = GrantRecord::from_bytes(&grant).map_err(|e| format!("--grant: {e:?}"))?;
+            let purchase = Purchase {
+                offer: id32(a.get("offer")?)?,
+                model_id: a.number("model-id")?,
+                order: id32(a.get("order")?)?,
+                amount: a.number("amount")?,
+            };
+            let tag = present(&agent, &record, &host()?, &purchase).map_err(|e| e.to_string())?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let file = serde_json::json!({
+                "seller": hex(&id32(a.get("seller")?)?),
+                "amount": purchase.amount,
+                "buyer": hex(&id32(a.get("buyer")?)?),
+                "agent": hex(agent.pk()),
+                "grant": hex(&grant),
+                "offer": hex(&purchase.offer),
+                "model_id": purchase.model_id,
+                "order": hex(&purchase.order),
+                "tag": hex(&tag),
+                "now_unix_s": now,
+            });
+            write_new(&out()?, file.to_string().as_bytes())?;
         }
         _ => return Err(USAGE.into()),
     }
