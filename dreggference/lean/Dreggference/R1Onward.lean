@@ -2,43 +2,44 @@
 import Dreggference.R1Circulation
 
 /-!
-Repeated private purchases on the list ledger of R1Circulation. Each
-recipient spends only the note just earned at the first newly appended
-position. Separate authorization and proof admission are required at
+Repeated private purchases on the ordered D12 ledger. Each recipient
+spends only the note just earned, the first output of the previous
+purchase. Separate authorization and proof admission are required at
 every step. `route_balance` counts exactly the residual purchasing power
-along a route of any length. It neither assumes a public exit nor gives a
-supplier discretion over upstream change.
-
-`Route` and `route_balance` are statements about that Lean model. They
-do not mention ChainShieldedPool, and a refinement from its commitments,
-nullifiers, frames and tickets to this ledger is not proved anywhere.
-The Rust is bound at one point: `onward64_purchase` and
-`purchase_of_onward64` show that the machine-word function the wallet
-links, D12Room.onward64, admits exactly the capped purchases this model
-performs and returns their change.
+along a route of any length, on `D12Ledger.State` stepped by
+`D12Ledger.step`, the ledger whose admission the Rust links. It neither
+assumes a public exit nor gives a supplier discretion over upstream
+change. `onward64_hop` shows that the machine-word function the wallet
+links, D12Room.onward64, admits exactly the capped purchases a route
+takes and returns their change.
 -/
 namespace Dreggference.R1Circulation
+open D12Ledger D12Room
 set_option autoImplicit false
 
-variable {W : Type} (nf : Nat → Nat)
-
+/-- One onward purchase: what is paid, the agent's cap, and the dummy
+nullifier and new positions (commitment, nullifier) of its outputs. -/
 structure InvoiceHop where
-  signer : Nat
-  recipient : Nat
   amount : Nat
   cap : Nat
   dummy : Nat
-  padding : Nat
+  supplier : Nat × Nat
+  change : Nat × Nat
+  pad : Nat × Nat
 
-/-- A step consumes the current payment, advances the position to
-the first appended note and leaves the payer's change behind. -/
-inductive Route : Ledger W → Nat → List InvoiceHop → Ledger W → Nat → Prop
-  | stop (s : Ledger W) (index : Nat) : Route s index [] s index
-  | next {s mid final : Ledger W} {index last : Nat} {steps : List InvoiceHop}
-      (p : InvoiceHop) (allowed : p.amount ≤ p.cap)
-      (paid : purchase nf s index p.signer p.recipient p.amount p.dummy p.padding = some mid)
-      (more : Route mid s.leaves.length steps final last) :
-      Route s index (p :: steps) final last
+/-- The note the supplier receives from a hop paid out of `n`. -/
+def received (n : Note) (p : InvoiceHop) : Note :=
+  ⟨p.supplier.1, n.asset, p.amount, p.supplier.2⟩
+
+/-- A step pays from the current note, within the payer's cap, and the
+supplier's new note pays the next step. -/
+inductive Route : State → Note → List InvoiceHop → State → Note → Prop
+  | stop (s : State) (n : Note) : Route s n [] s n
+  | next {s mid final : State} {n last : Note} {steps : List InvoiceHop}
+      (p : InvoiceHop) (price : Payable n.amount p.amount) (allowed : p.amount ≤ p.cap)
+      (paid : step s (purchase n p.amount p.dummy p.supplier p.change p.pad none) = .ok mid)
+      (more : Route mid (received n p) steps final last) :
+      Route s n (p :: steps) final last
 
 def remaining (value : Nat) : List InvoiceHop → Nat
   | [] => value
@@ -48,81 +49,65 @@ def change (value : Nat) : List InvoiceHop → List Nat
   | [] => []
   | p :: ps => (value - p.amount) :: change p.amount ps
 
-def ownerAfter (owner : Nat) : List InvoiceHop → Nat
-  | [] => owner
-  | p :: ps => ownerAfter p.recipient ps
-
-/-- Every next signer is the last payee and every debit is funded. -/
-def approved (owner value : Nat) : List InvoiceHop → Prop
-  | [] => True
-  | p :: ps => owner = p.signer ∧ D12Room.Payable value p.amount ∧
-      p.amount ≤ p.cap ∧ approved p.recipient p.amount ps
-
-theorem route_balance {s t : Ledger W} {first last owner value : Nat}
-    {steps : List InvoiceHop}
-    (start : s.leaves[first]? = some (.note owner value))
-    (path : Route nf s first steps t last) :
-    approved owner value steps ∧ t.reserve = s.reserve ∧
-    t.leaves.length = s.leaves.length + D12Room.spendLeaves * steps.length ∧
-    t.spent.length = s.spent.length + D12Room.spendMarkers * steps.length ∧
-    t.leaves[last]? = some (.note (ownerAfter owner steps) (remaining value steps)) ∧
-    (change value steps).sum + remaining value steps = value := by
-  unfold D12Room.spendLeaves D12Room.spendMarkers
-  induction path generalizing owner value with
-  | stop => simp [approved, change, remaining, ownerAfter, start]
-  | @next a mid final index last steps p allowed paid more ih =>
-    obtain ⟨right, pos, funded, reserve, burns, leaves⟩ :=
-      purchase_confined nf start paid
-    have opened : mid.leaves[a.leaves.length]? = some (.note p.recipient p.amount) := by
-      simp [leaves]
-    obtain ⟨auth, res, n, used, out, sum⟩ := ih opened
-    refine ⟨⟨right.symm, ⟨pos, funded⟩, allowed, auth⟩, res.trans reserve, ?_, ?_, out, ?_⟩
-    · simp only [leaves, List.length_append, List.length_cons, List.length_nil] at n ⊢
+/-- Along any route from a note of the ledger: every vault stays at or
+above what unspent notes claim and does not move, each hop appends three
+positions and burns two nullifiers, the last note is a position worth the
+residual, and the changes left behind plus the residual are the value the
+route started with. -/
+theorem route_balance {s t : State} {first last : Note} {steps : List InvoiceHop}
+    (backed : Backed s) (start : first ∈ s.leaves) (path : Route s first steps t last) :
+    Backed t ∧ t.vault = s.vault ∧
+    t.leaves.length = s.leaves.length + spendLeaves * steps.length ∧
+    t.spent.length = s.spent.length + spendMarkers * steps.length ∧
+    last ∈ t.leaves ∧ last.asset = first.asset ∧
+    last.amount = remaining first.amount steps ∧
+    (change first.amount steps).sum + remaining first.amount steps = first.amount := by
+  unfold spendLeaves spendMarkers
+  induction path with
+  | stop => exact ⟨backed, rfl, by simp, by simp, start, rfl, rfl, by simp [change, remaining]⟩
+  | @next a mid final n last steps p price allowed paid more ih =>
+    have midBacked := step_backed backed (purchase_proved start (Nat.le_of_lt price.2)) paid
+    obtain ⟨_, e, _, hmid, _⟩ := spend_ok paid
+    simp only [D12Ledger.held, Option.some.injEq] at e
+    have got : received n p ∈ mid.leaves := by
+      rw [hmid]; simp [received, outputs]
+    obtain ⟨b, v, l, sp, held, asset, value, sum⟩ := ih midBacked got
+    have pa := price.1
+    have pb := price.2
+    refine ⟨b, ?_, ?_, ?_, held, by rw [asset]; rfl, value, ?_⟩
+    · rw [v, hmid]
+      funext x
+      simp [debited]
+    · rw [l, hmid]
+      simp [outputs]
       omega
-    · simp only [burns, List.length_append, List.length_cons, List.length_nil] at used ⊢
+    · rw [sp, hmid]
+      simp
       omega
     · simp only [change, remaining, List.sum_cons]
+      simp only [received] at sum
       omega
 
-/-- What the wallet links decides the model's purchase. If the list
-ledger performs a purchase within a 24-bit cap, D12Room.onward64 is
-nonzero on the same balance, amount and cap, and its value is the change
-the model appends. -/
-theorem onward64_purchase {s next : Ledger W}
-    {index principal supplier dummy padding owner : Nat} {balance amount cap : UInt64}
-    (opening : s.leaves[index]? = some (.note owner balance.toNat))
-    (paid : purchase nf s index principal supplier amount.toNat dummy padding = some next)
-    (within : amount.toNat ≤ cap.toNat) (bits : cap.toNat < 16777216) :
-    D12Room.onward64 balance amount cap ≠ 0 ∧
-    next.leaves = s.leaves ++ [.note supplier amount.toNat,
-      .note owner (D12Room.onward64 balance amount cap).toNat, .note padding 0] := by
-  obtain ⟨_, pos, funded, _, _, leaves⟩ := purchase_confined nf opening paid
-  have ok := (D12Room.onward64_iff balance amount cap).mpr ⟨⟨pos, funded⟩, within, bits⟩
-  have sum := D12Room.split64_sum (D12Room.onward64_eq ok ▸ ok)
-  have change : (D12Room.onward64 balance amount cap).toNat = balance.toNat - amount.toNat := by
-    rw [D12Room.onward64_eq ok]
-    omega
-  exact ⟨ok, by rw [change]; exact leaves⟩
+/-- What the wallet links decides each hop. D12Room.onward64 is nonzero
+on a note's balance, an amount and a 24-bit cap exactly when a route can
+take that hop, and its value is the change the hop appends. -/
+theorem onward64_hop {n : Note} {p : InvoiceHop} {balance amount cap : UInt64}
+    (b : balance.toNat = n.amount) (a : amount.toNat = p.amount) (c : cap.toNat = p.cap) :
+    (onward64 balance amount cap ≠ 0 ↔
+      Payable n.amount p.amount ∧ p.amount ≤ p.cap ∧ p.cap < 16777216) ∧
+    (onward64 balance amount cap ≠ 0 →
+      (onward64 balance amount cap).toNat = n.amount - p.amount) := by
+  refine ⟨by rw [onward64_iff, Admitted, b, a, c], fun ok => ?_⟩
+  have sum := split64_sum (onward64_eq ok ▸ ok)
+  rw [onward64_eq ok]
+  omega
 
-/-- Conversely, whatever D12Room.onward64 admits, the list ledger
-performs for the note's owner, given two fresh nullifiers. -/
-theorem purchase_of_onward64 {s : Ledger W}
-    {index supplier dummy padding owner : Nat} {balance amount cap : UInt64}
-    (opening : s.leaves[index]? = some (.note owner balance.toNat))
-    (ok : D12Room.onward64 balance amount cap ≠ 0)
-    (nonzero : 0 ∉ [nf index, dummy]) (distinct : [nf index, dummy].Nodup)
-    (unused : ∀ n ∈ [nf index, dummy], n ∉ s.spent) :
-    ∃ next, purchase nf s index owner supplier amount.toNat dummy padding = some next ∧
-      next.reserve = s.reserve := by
-  have admitted := ((D12Room.onward64_iff balance amount cap).mp ok).1
-  have bought : ∃ next, purchase nf s index owner supplier amount.toNat dummy padding =
-      some next := by
-    simp only [purchase, opening, true_and, admitted, ↓reduceIte, post, nonzero, distinct]
-    simp_all
-  obtain ⟨next, done⟩ := bought
-  exact ⟨next, done, (purchase_confined nf opening done).2.2.2.1⟩
-
-#assert_std_axioms route_balance onward64_purchase purchase_of_onward64
+#assert_std_axioms route_balance onward64_hop
 #assert_std_axioms D12Room.room64_iff D12Room.consume_ticket D12Room.cash_or_private
 #assert_std_axioms D12Room.split64_iff D12Room.split64_sum D12Room.onward64_iff D12Room.onward64_eq
+#assert_std_axioms D12Room.credit64_eq D12Room.debit64_eq D12Room.creditCode_eq_zero
+  D12Room.debitCode_eq_zero
+#assert_std_axioms D12Ledger.step_ok D12Ledger.burns_distinct D12Ledger.burned_once
+  D12Ledger.collected_once D12Ledger.step_backed D12Ledger.run_backed D12Ledger.solvent
+  D12Ledger.step_vault D12Ledger.release_once
 end Dreggference.R1Circulation
