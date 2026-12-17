@@ -236,23 +236,24 @@ theorem sumTo_ite_mul (c : F) (f : Nat → Bool) (x : Nat → F) (n : Nat) :
   exact sumTo_congr n fun b _ => (mul_ite_zero c (f b) (x b)).symm
 
 /-- The bit-coin equality weight of a word: `φ(a) = Σ_{b ∈ a} eb b`. -/
-def phi (eb : Nat → F) (a : GF2_64) : F := sumTo (fun b => if a.val.testBit b then eb b else zero) 64
+def phi {R : Type} [LawfulIntegralDomain R] (eb : Nat → R) (a : GF2_64) : R := sumTo (fun b => if a.val.testBit b then eb b else zero) 64
 
 /-- The share-folded value of block `g`'s word, folded at the six bit coins. -/
-def zval (s : F) (eb : Nat → F) (V : Nat → GF2_64) (g : Nat) : F :=
+def zval {R : Type} [LawfulIntegralDomain R] (s : R) (eb : Nat → R) (V : Nat → GF2_64) (g : Nat) : R :=
   add (mul (add one s) (phi eb (V g))) (mul s (phi eb (V (g + 256))))
 
 /-- One entry per block: lane `l`'s words folded at the share and bit coins. -/
-def zent (s : F) (eb : Nat → F) (V : Nat → GF2_64) (l : Nat) : List (Nat × F) :=
+def zent {R : Type} [LawfulIntegralDomain R] (s : R) (eb : Nat → R) (V : Nat → GF2_64) (l : Nat) :
+    List (Nat × R) :=
   (List.range 256).flatMap fun g => [(l + 256 * g, zval s eb V g)]
 
 /-- `Σ_g Σ_{b ∈ V(g + 256 σ)} C(g, b)`: one share's bits weighted by coefficients. -/
-def bitSum (V : Nat → GF2_64) (σ : Nat) (C : Nat → Nat → F) : F :=
+def bitSum {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64) (σ : Nat) (C : Nat → Nat → R) : R :=
   sumTo (fun g => sumTo (fun b => if (V (g + 256 * σ)).val.testBit b then C g b else zero) 64) 256
 
 /-- `Σ_g (Λ₀ g + Λ₁ g)` over the blocks whose two shares differ: on a block
 whose shares agree the two terms are equal and cancel. -/
-def bitSumDiff (V : Nat → GF2_64) (C : Nat → Nat → F) : F :=
+def bitSumDiff {R : Type} [LawfulIntegralDomain R] (V : Nat → GF2_64) (C : Nat → Nat → R) : R :=
   sumTo (fun g => if V g = V (g + 256) then zero else
     add (sumTo (fun b => if (V g).val.testBit b then C g b else zero) 64)
       (sumTo (fun b => if (V (g + 256)).val.testBit b then C g b else zero) 64)) 256
@@ -282,8 +283,8 @@ theorem bitSum_share (s : F) (V : Nat → GF2_64) (C : Nat → Nat → F) :
 holds the twelve bit-round fields of the single entry `(b + 64 (l + 256 g), 1)`,
 `eb` the equality table of the six bit coins. The second share is read only on
 blocks where it differs from the first (`bitSum_share`). -/
-def fastLane (w : Nat → F) (as : List (Nat → F)) (v : List F) (coefT : Nat → Nat → List F)
-    (eb : Nat → F) (V : Nat → GF2_64) (l : Nat) : List F :=
+def fastLane {R : Type} [LawfulIntegralDomain R] (w : Nat → R) (as : List (Nat → R)) (v : List R)
+    (coefT : Nat → Nat → List R) (eb : Nat → R) (V : Nat → GF2_64) (l : Nat) : List R :=
   let s := v.headD zero
   let f0 := bitSum V 0 fun g b => w (b + 64 * (l + 256 * g))
   let bitsK := fun k => add (bitSum V 0 fun g b => (coefT g b).getD k zero)

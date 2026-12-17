@@ -155,7 +155,7 @@ check computes them. -/
 def columns (pl : Plan) (basis : Nat → F) (pub : List (BitVec 64)) (u : List F) (g e : F)
     (v : List F) : Array Nat :=
   let W := weightArray basis pub u g e
-  let raw := pl.rawAll (readArr W) ((arrTables W v.tail).map readArr) v
+  let raw := P3HidingWords.rawW pl W v
   Array.ofFn (n := 64 * pl.es.length) fun i => (pl.colOf raw i.val).toNat
 
 /-- Gauss–Jordan elimination over GF(2) of the columns as rows of `width`

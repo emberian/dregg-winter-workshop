@@ -72,30 +72,33 @@ def cert : P3HidingCert.Cert where
 
 /-- The bit-round coefficient table of lane `l`: entry `(g, b)` is the
 twelve bit-round fields of the single entry `(b + 64 (l + 256 g), 1)`. -/
-def coefArr (as : List (Nat → F)) (ts : List F) (l : Nat) : Array (Array (List F)) :=
+def coefArr {R : Type} [LawfulIntegralDomain R] (as : List (Nat → R)) (ts : List R) (l : Nat) :
+    Array (Array (List R)) :=
   Array.ofFn (n := 256) fun g => Array.ofFn (n := 64) fun b =>
     sparseFields (as.take 6) [(b + 64 * (l + 256 * g.val), one)] (ts.take 6)
 
-def ebArr (ts : List F) : Array F := Array.ofFn (n := 64) fun b => eqTab (ts.take 6) b.val
+def ebArr {R : Type} [LawfulIntegralDomain R] (ts : List R) : Array R := Array.ofFn (n := 64) fun b => eqTab (ts.take 6) b.val
 
 /-- Whether some pair with kernel vector `k` has lane `l` in its support. -/
 def needed (k l : Nat) : Bool := pl.es.any fun x => x.1 == k && x.2 l != zero
 
-/-- The raw lane columns of kernel vector `k` on lane `l`, one per shift `r`. -/
-def rawLane (w : Nat → F) (as : List (Nat → F)) (v : List F) (eb : Array F) (k l : Nat) :
-    Array (BitVec (192 * 43)) :=
+/-- The raw lane columns of kernel vector `k` on lane `l`, one per shift `r`, computed in a
+ring `R` whose elements `h` reads in `F`. -/
+def rawLane {R : Type} [LawfulIntegralDomain R] (h : R → F) (w : Nat → R) (as : List (Nat → R))
+    (v : List R) (eb : Array R) (k l : Nat) : Array (BitVec (192 * 43)) :=
   if pl.needed k l then
     let co := coefArr as v.tail l
     Array.ofFn (n := 64) fun r =>
       let V := fun p => mul (pl.dOf k p) (GF2_64.ofNat (2 ^ r.val))
-      pack43 (fastLane w as v (fun g b => (co.getD g #[]).getD b []) (fun b => eb.getD b zero)
-        (readMemo (Array.ofFn (n := 512) fun p => V p.val) V) l)
+      pack43 ((fastLane w as v (fun g b => (co.getD g #[]).getD b []) (fun b => eb.getD b zero)
+        (readMemo (Array.ofFn (n := 512) fun p => V p.val) V) l).map h)
   else #[]
 
 /-- Every kernel vector's raw lane columns. -/
-def rawAll (w : Nat → F) (as : List (Nat → F)) (v : List F) : Array (Array (Array (BitVec (192 * 43)))) :=
+def rawAll {R : Type} [LawfulIntegralDomain R] (h : R → F) (w : Nat → R) (as : List (Nat → R))
+    (v : List R) : Array (Array (Array (BitVec (192 * 43)))) :=
   let eb := ebArr v.tail
-  Array.ofFn (n := pl.ds.size) fun k => Array.ofFn (n := 256) fun l => pl.rawLane w as v eb k.val l.val
+  Array.ofFn (n := pl.ds.size) fun k => Array.ofFn (n := 256) fun l => pl.rawLane h w as v eb k.val l.val
 
 /-- Generator `i`'s packed wiring fields from the raw lane columns. -/
 def colOf (raw : Array (Array (Array (BitVec (192 * 43))))) (i : Nat) : BitVec (192 * 43) :=
@@ -107,8 +110,7 @@ def colOf (raw : Array (Array (Array (BitVec (192 * 43))))) (i : Nat) : BitVec (
     xorTo (fun r => if y.val.testBit r then cs.getD r 0 else 0) 64) 256
 
 /-- The wire check over the columns, computed once. -/
-def wires (w : Nat → F) (as : List (Nat → F)) (v : List F) : Bool :=
-  let raw := pl.rawAll w as v
+def wiresFrom (raw : Array (Array (Array (BitVec (192 * 43))))) (v : List F) : Bool :=
   let cols := Array.ofFn (n := 64 * pl.cert.pairs.length) fun i => pl.colOf raw i.val
   v.length == 23 && pl.es.all (fun x => decide (x.1 < pl.ds.size)) &&
     (List.range (192 * 43)).all fun j =>
@@ -117,6 +119,10 @@ def wires (w : Nat → F) (as : List (Nat → F)) (v : List F) : Bool :=
           (ofPred _ (pl.solve j)) ==
           RankColumns.unit (⟨j, h⟩ : Fin (192 * 43))
       else true
+
+/-- The wire check at the weights `w` and their round tables `as`. -/
+def wires (w : Nat → F) (as : List (Nat → F)) (v : List F) : Bool :=
+  pl.wiresFrom (pl.rawAll id w as v) v
 
 end Plan
 
@@ -155,7 +161,7 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
     (hd : pl.es.all (fun x => decide (x.1 < pl.ds.size)) = true)
     (i : Nat) (hi : i < 64 * pl.cert.pairs.length) (sym : Sym free (pl.cert.genT i)) :
     s03W basis pub u g e v (embed s03 free (pre (ofCells (pl.cert.genT i)))) =
-      pl.colOf (pl.rawAll ((P3S03Program.system basis pub).program.weight u g e)
+      pl.colOf (pl.rawAll id ((P3S03Program.system basis pub).program.weight u g e)
         (tables ((P3S03Program.system basis pub).program.weight u g e) v.tail) v) i := by
   have hv0 : v ≠ [] := by
     intro h
@@ -188,6 +194,7 @@ theorem Plan.col_eq (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub :
     rw [ite_eq_left (pl.needed_of (i / 64) hn l ne), getD_ofFn _ _ _ hr]
     dsimp only
     rw [readMemo_eq _ _ (fun p hp => by simp only [Array.getElem_ofFn])]
+    rw [List.map_id]
     refine pack43_fast _ v hv _ _ _ l hl (fun g' b hg hb => ?_) (fun b hb => ?_)
     · unfold Plan.coefArr
       rw [getD_ofFn _ _ _ hg, getD_ofFn _ _ _ hb]
@@ -273,7 +280,7 @@ theorem accepts_of_plan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (p
   rw [highOK_tab] at h
   have hw := weightArray_eq two basis pub u hu g e
   rw [arrTables_eq, hw] at wires
-  unfold Plan.wires at wires
+  unfold Plan.wires Plan.wiresFrom at wires
   dsimp only at wires
   simp only [Bool.and_eq_true, beq_iff_eq] at wires
   obtain ⟨⟨hv, hd⟩, cols⟩ := wires
@@ -288,7 +295,7 @@ theorem accepts_of_plan (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (p
   have hf : (fun i : Fin (64 * pl.cert.pairs.length) =>
       s03W basis pub u g e v (embed s03 free (pre (ofCells (pl.cert.genT i.val))))) =
       fun i => (Array.ofFn (n := 64 * pl.cert.pairs.length) fun i =>
-        pl.colOf (pl.rawAll ((P3S03Program.system basis pub).program.weight u g e)
+        pl.colOf (pl.rawAll id ((P3S03Program.system basis pub).program.weight u g e)
           (tables ((P3S03Program.system basis pub).program.weight u g e) v.tail) v) i.val).getD i.val 0 := by
     funext i
     rw [getD_ofFn _ _ _ i.isLt]

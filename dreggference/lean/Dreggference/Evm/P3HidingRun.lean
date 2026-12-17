@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.P3HidingPlan
+import Dreggference.Evm.P3HidingWords
 
 /-!
 # The S03 hiding checker as it runs
@@ -14,8 +14,9 @@ one hypothesis. This module states that hypothesis in the form the executable
   `readFree_s03`: reading that array is `s03Free pub`.
 * **The conjuncts, named.** `planChecks` lists the five checks of
   `acceptsPlan` (the gate point's length, `quietOK`, `highOK`, `lowOK`, the
-  wire check) as thunks, so that a run times each one and a refusal names its
-  check; `acceptsPlan_checks`: `acceptsPlan` is their conjunction.
+  wire check with its raw columns computed on machine words,
+  `P3HidingWords.wiresW`) as thunks, so that a run times each one and a refusal
+  names its check; `acceptsPlan_checks`: `acceptsPlan` is their conjunction.
 
 `s03_hiding_checked` is the S03 hiding theorem whose hypothesis is that every
 check of `planChecks` at the tabulated spare words returns `true`.
@@ -25,6 +26,7 @@ set_option autoImplicit false
 open Dsig.Piop Dsig.Piop.Twist CommRingOps LawfulCommRing Dsig.BinField
 open Dreggference.Evm.P3GateField Dreggference.Evm.P3HidingOpening Dreggference.Evm.P3HidingCert
 open Dreggference.Evm.P3HidingWeights Dreggference.Evm.P3HidingPlan Dreggference.Evm.P3Privacy
+open Dreggference.Evm.P3HidingWords (wiresW wiresW_eq)
 
 /-- The spare words of S03 as an array: the gates' word set built once. -/
 def s03FreeArr (pub : List (BitVec 64)) : Array Bool :=
@@ -58,9 +60,7 @@ def planChecks (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub : List
    ("quietOK", fun _ => pl.cert.quietOK free (rowsOf v ood selected) low),
    ("highOK", fun _ => pl.cert.highOK free (rowsOf v ood selected)),
    ("lowOK", fun _ => pl.cert.lowOK free low),
-   ("wires", fun _ =>
-     let W := weightArray basis pub u g e
-     pl.wires (readArr W) ((arrTables W v.tail).map readArr) v)]
+   ("wires", fun _ => wiresW pl (weightArray basis pub u g e) v)]
 
 /-- **`acceptsPlan` is the conjunction of `planChecks`.** -/
 theorem acceptsPlan_checks (pl : Plan) (free : Nat → Bool) (basis : Nat → F) (pub : List (BitVec 64))
@@ -68,7 +68,7 @@ theorem acceptsPlan_checks (pl : Plan) (free : Nat → Bool) (basis : Nat → F)
     acceptsPlan pl free basis pub u g e v ood selected low =
       (planChecks pl free basis pub u g e v ood selected low).all fun c => c.2 () := by
   unfold acceptsPlan planChecks
-  simp only [List.all_cons, List.all_nil, Bool.and_true, Bool.and_assoc]
+  simp only [wiresW_eq, List.all_cons, List.all_nil, Bool.and_true, Bool.and_assoc]
 
 /-- **Hiding at one S03 tape, for a plan every check of `planChecks` accepts
 at the tabulated spare words.** The hypothesis is what `s03-hiding-check`
