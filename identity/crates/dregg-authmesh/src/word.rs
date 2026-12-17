@@ -156,6 +156,20 @@ unsafe extern "C" {
         spent: u64,
         amount: u64,
     ) -> u8;
+    safe fn dww_authmesh_spend_clause(
+        era: u64,
+        expiry: u64,
+        tag: u64,
+        b: u64,
+        i: u64,
+        tb: u64,
+        ti: u64,
+        mask: u64,
+        bit: u64,
+        cap: u64,
+        spent: u64,
+        amount: u64,
+    ) -> u8;
     safe fn dww_authmesh_delegate_slot(
         attenuates: u8,
         cap_holder: u64,
@@ -336,6 +350,33 @@ pub struct SpendWords {
 pub fn spend_admits(g: &SpendWords, era: u64, target: Target, bit: u64, spent: u64, amount: u64) -> bool {
     let [tag, b, i] = g.scope.words();
     dww_authmesh_spend_admits(era, g.expiry_era, tag, b, i, target.0, target.1, g.ops_mask, bit, g.cap, spent, amount) != 0
+}
+
+/// The clause of [`spend_admits`] a charge fails first, so that a refusal names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendClause {
+    /// The grant expired before the era.
+    Expired,
+    /// Its scope does not contain the object.
+    Scope,
+    /// Its mask lacks the operation.
+    Operation,
+    /// The charge does not fit what is left of its slice.
+    Budget,
+}
+
+/// `spendClause64` (`spendClause64_eq`): `Ok` exactly when [`spend_admits`] admits the charge
+/// (`spendClause64_eq_zero_iff`), otherwise the first clause that fails, in the order expiry,
+/// scope, operation, slice.
+pub fn spend_clause(g: &SpendWords, era: u64, target: Target, bit: u64, spent: u64, amount: u64) -> Result<(), SpendClause> {
+    let [tag, b, i] = g.scope.words();
+    match dww_authmesh_spend_clause(era, g.expiry_era, tag, b, i, target.0, target.1, g.ops_mask, bit, g.cap, spent, amount) {
+        0 => Ok(()),
+        1 => Err(SpendClause::Expired),
+        2 => Err(SpendClause::Scope),
+        3 => Err(SpendClause::Operation),
+        _ => Err(SpendClause::Budget),
+    }
 }
 
 /// Why a turn on a capability table is refused: the first clause of `delegateSlot64` or

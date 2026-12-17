@@ -122,6 +122,17 @@ verifier with no allocator (an on-chain program) asks it in one call. -/
 def spendAdmits64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : Bool :=
   live64 era expiry && covers64 tag b i tb ti && permits64 mask bit && chargeFits64 cap spent amount
 
+/-- Which clause of `spendAdmits64` a charge fails first, so that a refusal names it: `0` admits;
+otherwise `1` the grant expired before `era`, `2` its scope does not contain the object, `3` its
+mask lacks the bit, `4` the charge does not fit what is left of the slice. -/
+@[export dww_authmesh_spend_clause]
+def spendClause64 (era expiry tag b i tb ti mask bit cap spent amount : UInt64) : UInt8 :=
+  if !live64 era expiry then 1
+  else if !covers64 tag b i tb ti then 2
+  else if !permits64 mask bit then 3
+  else if !chargeFits64 cap spent amount then 4
+  else 0
+
 /-- A delegation turn of a capability table (`CapSys.delegateSlot`), on the words its guard
 reads: `attenuates` is whether the child attenuates the capability in the actor's `capSlot`,
 `capHolder` that capability's holder, `childHolder` the child's holder, `viaRoot` the root of the
