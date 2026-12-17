@@ -1563,7 +1563,7 @@ pub struct ChatCompletionsResponse {
     pub ziv_bf16_cert: Option<crate::verifiable_math::ZivFreivaldsRoundingCert>,
 }
 
-/// Startup-cached stapled model weights + `Standard128` `Akita` commitments (`0` per-request weight re-hashing).
+/// Startup-cached stapled model weights + `Standard128` `OuterLab71` commitments (`0` per-request weight re-hashing).
 struct CachedStapledModel {
     model_name: String,
     model: Arc<crate::bonsai_engine::BonsaiGgufModel>,
@@ -1571,7 +1571,7 @@ struct CachedStapledModel {
     model_commitment: [u8; 32],
 }
 
-/// Lazily-cached matrix-0 fallback `PackedFourRussiansTernary` + `Akita` commitment.
+/// Lazily-cached matrix-0 fallback `PackedFourRussiansTernary` + `OuterLab71` commitment.
 struct CachedStapledMatrix0 {
     packed: Arc<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary>,
     weight_commit: bonsai_model::four_russians_sumcheck::WeightCommitment,
@@ -4696,7 +4696,7 @@ impl WorkerHttpServer {
     }
 
     /// Attach a [`crate::bonsai_engine::BonsaiGgufModel`] for `/v1/chat/completions` (`prove_mode: "stapled"`),
-    /// pre-packing and `Standard128` `Akita`-committing every `PTQ1_0` projection (including `lm_head`)
+    /// pre-packing and `Standard128` `OuterLab71`-committing every `PTQ1_0` projection (including `lm_head`)
     /// ONCE at attach/startup time so HTTP requests incur `0` per-request weight re-hashing!
     pub fn attach_stapled_model(
         &self,

@@ -2308,7 +2308,7 @@ pub fn derive_logits_from_final_projection(
 /// Staples:
 /// 1. Static model weight commitment (`model_commitment`) binding every projection in order;
 /// 2. Method-of-Four-Russians (`Fp61` / `B61Ext5`) ternary MatMul sumcheck proofs with real
-///    `Standard128` `Akita` PCS weight openings and verified `x_vec`/`y_vec` openings;
+///    `Standard128` `OuterLab71` PCS weight openings and verified `x_vec`/`y_vec` openings;
 /// 3. Inter-layer links (`DirectChain` or [`StapledLayerLink::UnprovedTransition`]);
 /// 4. A 1-uniform VRF Merkle-sum-tree inverse-CDF proof whose `(prob_root, total_mass)` the
 ///    verifier derives from the final projection's verified output `y_vec`, with zero-mass
@@ -2493,13 +2493,13 @@ impl StapledInferenceBundle {
             write_ext5(&mut out, p.eval_x);
             write_ext5(&mut out, p.eval_w);
 
-            // Standard128 Akita PCS WeightPcsOpening
+            // Standard128 OuterLab71 PCS WeightPcsOpening
             let wo = &p.weight_opening;
             out.extend_from_slice(&(wo.total_vars as u64).to_le_bytes());
             out.extend_from_slice(&(wo.tile_vars as u64).to_le_bytes());
             out.extend_from_slice(&(wo.active_tiles as u64).to_le_bytes());
-            out.extend_from_slice(&(wo.akita_roots_wire.len() as u32).to_le_bytes());
-            for rw in &wo.akita_roots_wire {
+            out.extend_from_slice(&(wo.outerlab_roots_wire.len() as u32).to_le_bytes());
+            for rw in &wo.outerlab_roots_wire {
                 out.extend_from_slice(&(rw.len() as u32).to_le_bytes());
                 out.extend_from_slice(rw);
             }
@@ -2507,8 +2507,8 @@ impl StapledInferenceBundle {
             for &te in &wo.tile_evals {
                 write_ext5(&mut out, te);
             }
-            out.extend_from_slice(&(wo.akita_proofs_wire.len() as u32).to_le_bytes());
-            for pw in &wo.akita_proofs_wire {
+            out.extend_from_slice(&(wo.outerlab_proofs_wire.len() as u32).to_le_bytes());
+            for pw in &wo.outerlab_proofs_wire {
                 out.extend_from_slice(&(pw.len() as u32).to_le_bytes());
                 out.extend_from_slice(pw);
             }
@@ -2678,16 +2678,16 @@ impl StapledInferenceBundle {
             let active_tiles = read_u64(&mut cur)? as usize;
             let n_roots = read_u32(&mut cur)? as usize;
             if n_roots > 1024 {
-                return Err(StapledBundleError::MalformedWire("excessive Akita tiles".into()));
+                return Err(StapledBundleError::MalformedWire("excessive OuterLab71 tiles".into()));
             }
-            let mut akita_roots_wire = Vec::with_capacity(n_roots);
+            let mut outerlab_roots_wire = Vec::with_capacity(n_roots);
             for _ in 0..n_roots {
                 let len = read_u32(&mut cur)? as usize;
-                akita_roots_wire.push(read_bytes(&mut cur, len)?.to_vec());
+                outerlab_roots_wire.push(read_bytes(&mut cur, len)?.to_vec());
             }
             let n_evals = read_u32(&mut cur)? as usize;
             if n_evals > 1024 {
-                return Err(StapledBundleError::MalformedWire("excessive Akita tile evals".into()));
+                return Err(StapledBundleError::MalformedWire("excessive OuterLab71 tile evals".into()));
             }
             let mut tile_evals = Vec::with_capacity(n_evals);
             for _ in 0..n_evals {
@@ -2695,12 +2695,12 @@ impl StapledInferenceBundle {
             }
             let n_proofs = read_u32(&mut cur)? as usize;
             if n_proofs > 1024 {
-                return Err(StapledBundleError::MalformedWire("excessive Akita tile proofs".into()));
+                return Err(StapledBundleError::MalformedWire("excessive OuterLab71 tile proofs".into()));
             }
-            let mut akita_proofs_wire = Vec::with_capacity(n_proofs);
+            let mut outerlab_proofs_wire = Vec::with_capacity(n_proofs);
             for _ in 0..n_proofs {
                 let len = read_u32(&mut cur)? as usize;
-                akita_proofs_wire.push(read_bytes(&mut cur, len)?.to_vec());
+                outerlab_proofs_wire.push(read_bytes(&mut cur, len)?.to_vec());
             }
             let has_scale = read_bytes(&mut cur, 1)?[0];
             let scale_opening = match has_scale {
@@ -2761,9 +2761,9 @@ impl StapledInferenceBundle {
                         total_vars,
                         tile_vars,
                         active_tiles,
-                        akita_roots_wire,
+                        outerlab_roots_wire,
                         tile_evals,
-                        akita_proofs_wire,
+                        outerlab_proofs_wire,
                         scale_opening,
                     },
                 },

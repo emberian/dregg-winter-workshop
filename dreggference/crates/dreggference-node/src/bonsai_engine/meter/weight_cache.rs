@@ -42,7 +42,7 @@ fn save(
         bytes.clear();
         map[&w.name]
             .0
-            .append_akita_rows(&mut bytes)
+            .append_outerlab_rows(&mut bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         total += bytes.len() as u64;
         if total > MAX_BYTES {

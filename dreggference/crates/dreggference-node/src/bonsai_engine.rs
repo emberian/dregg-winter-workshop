@@ -5636,7 +5636,7 @@ impl BonsaiProjectionBackend for InProcessBsgsStreamReinsPireBackend {
 // Stapled Four-Russians Ternary Sumcheck + 1-Uniform VRF Inference (`--prove=stapled`)
 // -----------------------------------------------------------------------------------------------
 
-/// Shared pre-packed & `Standard128` `Akita`-committed weight map reused across HTTP requests
+/// Shared pre-packed & `Standard128` `OuterLab71`-committed weight map reused across HTTP requests
 /// (`2.4#1`: eliminates multi-GB weight re-packing and re-hashing on every HTTP request!).
 pub type SharedStapledWeightCache = Arc<
     HashMap<
@@ -5669,7 +5669,7 @@ fn pack_stapled_weight(
     .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))
 }
 
-/// Pre-pack and `Standard128` `Akita`-commit every `PTQ1_0` projection in `weights` ONCE at
+/// Pre-pack and `Standard128` `OuterLab71`-commit every `PTQ1_0` projection in `weights` ONCE at
 /// startup, returning `(shared_cache, pinned_model_commitment, expected_projection_count)`.
 /// Fails closed if any weight is not `PTQ1_0` (`F1.1d`).
 pub fn precommit_stapled_model_weights(
@@ -5691,8 +5691,8 @@ fn build_weight_cache(
         } else {
             let mut packed = pack_stapled_weight(w)?;
             if let Some(input) = rows.as_mut() {
-                packed.restore_akita_rows(input)
-                    .map_err(|e| engine_err(format!("invalid cached Akita rows for {}: {e}", w.name)))?;
+                packed.restore_outerlab_rows(input)
+                    .map_err(|e| engine_err(format!("invalid cached OuterLab71 rows for {}: {e}", w.name)))?;
             }
             let wc = packed.commitment();
             map.insert(w.name.clone(), (Arc::new(packed), wc));
@@ -5701,7 +5701,7 @@ fn build_weight_cache(
         entries.push((w.name.as_str(), wc));
     }
     if rows.is_some_and(|tail| !tail.is_empty()) {
-        return Err(engine_err("trailing Akita checkpoint bytes"));
+        return Err(engine_err("trailing OuterLab71 checkpoint bytes"));
     }
     let commit = compute_stapled_model_commitment(&entries);
     Ok((Arc::new(map), commit, entries.len()))
@@ -5762,7 +5762,7 @@ impl StapledBonsaiBackend<ClearFp32Backend> {
 }
 
 /// Projection-backend wrapper that executes any underlying [`BonsaiProjectionBackend`] while
-/// producing chained Method-of-Four-Russians (`Fp61` / `B61Ext5`) + `Standard128` `Akita` PCS
+/// producing chained Method-of-Four-Russians (`Fp61` / `B61Ext5`) + `Standard128` `OuterLab71` PCS
 /// proofs for every `PTQ1_0` linear projection (including `lm_head`!), returning the exact
 /// `f16`-scaled proved outputs (never an uncompared side-car) and stapling a non-manipulable
 /// 1-uniform VRF inverse-CDF proof into a canonical [`StapledInferenceBundle`] (`b"DRGSTPL1"`).
@@ -5832,7 +5832,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
     }
 
     /// Construct a [`StapledBonsaiBackend`] borrowing a startup-cached [`SharedStapledWeightCache`]
-    /// (`0` weight re-packing and `0` `Akita` re-committing per HTTP request!).
+    /// (`0` weight re-packing and `0` `OuterLab71` re-committing per HTTP request!).
     pub fn with_shared_cache(
         inner: B,
         model_name: impl Into<String>,
@@ -5847,7 +5847,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
         s
     }
 
-    /// Precompute static `Standard128` `Akita` `WeightCommitment`s for all `PTQ1_0` projections in
+    /// Precompute static `Standard128` `OuterLab71` `WeightCommitment`s for all `PTQ1_0` projections in
     /// `weights` (in exact execution order). Fails closed if any weight is non-`PTQ1_0` (`F1.1d`).
     pub fn precommit_weights(
         &mut self,
@@ -6223,7 +6223,7 @@ pub struct StapledInferencePassOutput {
 
 /// Run a real portable (`forward_tokens_verifiable`, zero host `libm`) forward pass of `model`
 /// (including `lm_head`!) through `backend` under `--prove=stapled`, proving every `PTQ1_0` linear
-/// projection via hoisted-LUT Four-Russians sumcheck + `Standard128` `Akita` PCS and stapling the
+/// projection via hoisted-LUT Four-Russians sumcheck + `Standard128` `OuterLab71` PCS and stapling the
 /// 1-uniform VRF inverse-CDF sample into a canonical `b"DRGSTPL1"` bundle.
 ///
 /// `token_ids` are the tokens this step consumes (the whole prompt at step 0, then the previous
@@ -6363,7 +6363,7 @@ impl<'m> StapledReplayModel<'m> {
     }
 
     /// Reconstruct verifier tables for a locally registered model without
-    /// recomputing its Akita commitments. The caller must authenticate the
+    /// recomputing its OuterLab71 commitments. The caller must authenticate the
     /// exact model file AND its prior commitment independently of the worker.
     /// Use `commit` when registering a new model or checking the association.
     pub fn from_registered_commitment(

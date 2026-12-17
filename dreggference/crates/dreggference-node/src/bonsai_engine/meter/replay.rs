@@ -100,7 +100,7 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
     ) -> Result<Vec<f32>, InferenceError> {
         require_stapled_ptq1(weight)?;
         // Deliberately repack on later windows for verifier-only clients.
-        // The small disk checkpoint contains Akita rows, not packed trits.
+        // The small disk checkpoint contains OuterLab71 rows, not packed trits.
         // Keeping the whole trunk here would impose worker memory on buyers.
         // Only one locally packed matrix is live at a time.
         let local;

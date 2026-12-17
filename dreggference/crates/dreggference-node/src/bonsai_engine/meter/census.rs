@@ -18,7 +18,7 @@ pub struct ProjectionBytes {
     pub scales: usize,
     pub roots: usize,
     pub tile_evals: usize,
-    pub akita: usize,
+    pub outerlab: usize,
 }
 
 impl ProjectionBytes {
@@ -29,7 +29,7 @@ impl ProjectionBytes {
             + self.scales
             + self.roots
             + self.tile_evals
-            + self.akita
+            + self.outerlab
     }
 
     fn add(&mut self, row: &Self) {
@@ -40,7 +40,7 @@ impl ProjectionBytes {
         self.scales += row.scales;
         self.roots += row.roots;
         self.tile_evals += row.tile_evals;
-        self.akita += row.akita;
+        self.outerlab += row.outerlab;
     }
 }
 
@@ -75,16 +75,16 @@ impl ReplayCensus {
                     + 4
                     + 3 * 8
                     + 3 * 4
-                    + 4 * (w.akita_roots_wire.len() + w.akita_proofs_wire.len()),
+                    + 4 * (w.outerlab_roots_wire.len() + w.outerlab_proofs_wire.len()),
                 raw_y: p.y_vec.len() * 8,
                 packed_y: packed_y::payload_bytes(&p.y_vec),
                 matmul: (3 + 3 * p.round_polys.len()) * 40,
                 scales: 1 + w.scale_opening.as_ref().map_or(0, |s| {
                     8 + 4 + s.round_polys.len() * 160 + 80 + 32 + 4 + s.scales_fp.len() * 8
                 }),
-                roots: w.akita_roots_wire.iter().map(Vec::len).sum(),
+                roots: w.outerlab_roots_wire.iter().map(Vec::len).sum(),
                 tile_evals: w.tile_evals.len() * 40,
-                akita: w.akita_proofs_wire.iter().map(Vec::len).sum(),
+                outerlab: w.outerlab_proofs_wire.iter().map(Vec::len).sum(),
             };
             aggregate.add(&row);
             projections.push((rec.layer_name.clone(), row));
@@ -156,7 +156,7 @@ impl ReplayCensus {
             self.wire_bytes(), self.raw_wire_bytes(), self.saved_bytes(),
             self.header, self.links, self.sampling, self.rounding,
         );
-        text.push_str("projection\twire\traw_y\tpacked_y\tmatmul\tscales\troots\ttile_evals\takita\tframing\n");
+        text.push_str("projection\twire\traw_y\tpacked_y\tmatmul\tscales\troots\ttile_evals\touterlab\tframing\n");
         let mut write_row = |name: &str, r: &ProjectionBytes| {
             let _ = writeln!(
                 text,
@@ -168,7 +168,7 @@ impl ReplayCensus {
                 r.scales,
                 r.roots,
                 r.tile_evals,
-                r.akita,
+                r.outerlab,
                 r.framing
             );
         };
