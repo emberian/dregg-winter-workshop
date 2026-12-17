@@ -2966,7 +2966,9 @@ mod tests {
             }
             out
         };
-        let kernels = solver.pad_kernel_shifts(160).expect("pad kernels");
+        // Each kernel vector, scaled by the 64 bits of `GF(2^64)`, adds at most 64 dimensions over
+        // `GF(2)`, so the residual's `n_bits` need at least `n_bits / 64` of them; take twice that.
+        let kernels = solver.pad_kernel_shifts(2 * n_bits / 64).expect("pad kernels");
         let mut basis: Vec<(Vec<u64>, usize, Vec<(usize, u64)>)> = Vec::with_capacity(n_bits);
         let mut target = pack_bits(&q_1);
         let mut solved_comb: Vec<(usize, u64)> = Vec::new();
@@ -3007,7 +3009,15 @@ mod tests {
                 }
             }
         }
-        assert!(target.iter().all(|&w| w == 0), "ker(V_open) explains the entire claim-batch residual");
+        assert!(
+            target.iter().all(|&w| w == 0),
+            "ker(V_open) explains the entire claim-batch residual: {} of {n_bits} residual bits left, kernel rank {} \
+             from {} kernel vectors, batch slots {batch_slots}, active {}",
+            target.iter().map(|w| w.count_ones()).sum::<u32>(),
+            basis.len(),
+            kernels.len(),
+            active_idx.len(),
+        );
 
         for j in 0..batch_slots {
             bank_b[base_batch + j] = bank_a[base_batch + j] ^ delta_b_batch[j];
