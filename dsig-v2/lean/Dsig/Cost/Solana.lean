@@ -1,3 +1,5 @@
+import Dsig.Cost.Circuit
+
 /-!
 # What the Solana slab verifier costs: compute units and transactions
 
@@ -77,5 +79,39 @@ def run16Inputs : SolInputs :=
 against 159 under today's looser crank schedule (51 weight cranks of 260 rows where 41 hold). -/
 #guard run16Inputs.cu = 90340447
 #guard run16Inputs.txs = 138
+
+/-- The verifier's inputs for a circuit shape under an opening, at the opening's expected bytes
+plus `overhead` bytes of the proof outside the opening (claims, sum-checks, the statement). -/
+def SolInputs.of (s : Dsig.Cost.Circuit.Shape) (o : Dsig.Cost.Opening) (overhead : Nat) : SolInputs :=
+  { andRows := s.rows, words := s.words, queries := o.row.queries, trees := o.stages,
+    proofBytes := (o.expectedBytes 1).total.ceil.toUInt64.toNat + overhead }
+
+/-- A candidate's costs on the objectives a chooser ranks by. -/
+structure Costs where
+  bytes : Nat
+  proverPs : Nat
+  verifierPs : Nat
+  solanaCu : Nat
+  solanaTxs : Nat
+  deriving Repr
+
+/-- Weights per unit of each objective (`0` leaves it out); `score` is the weighted sum. -/
+structure Weights where
+  perByte : Nat := 0
+  perProverPs : Nat := 0
+  perVerifierPs : Nat := 0
+  perCu : Nat := 0
+  perTx : Nat := 0
+
+def Costs.score (c : Costs) (w : Weights) : Nat :=
+  c.bytes * w.perByte + c.proverPs * w.perProverPs + c.verifierPs * w.perVerifierPs
+    + c.solanaCu * w.perCu + c.solanaTxs * w.perTx
+
+/-- The costs of a circuit under an opening, prover and verifier time from `prices`. -/
+def costsOf (prices : Dsig.Cost.Circuit.Prices) (s : Dsig.Cost.Circuit.Shape) (o : Dsig.Cost.Opening)
+    (overhead : Nat) : Costs :=
+  let i := SolInputs.of s o overhead
+  { bytes := i.proofBytes, proverPs := Dsig.Cost.Circuit.proverPs prices s,
+    verifierPs := Dsig.Cost.Circuit.verifierPs prices s, solanaCu := i.cu, solanaTxs := i.txs }
 
 end Dsig.Cost.Solana
