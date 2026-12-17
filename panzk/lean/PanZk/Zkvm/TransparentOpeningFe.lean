@@ -2,8 +2,8 @@ import PanZk.Zkvm.TransparentOpeningField
 
 /-! # The opening's field half: the final evaluation from its chain's run
 
-`TransparentOpeningSound.Obligations` assumed that the advice cell the sum-check's end reads as the
-final evaluation (`pfcOf + advLay.fe`) holds `BinPcsVerify.finalEvalOf`: the final polynomial's
+The sum-check's end reads the final evaluation from an advice cell (`pfcOf + advLay.fe`), which must
+hold `BinPcsVerify.finalEvalOf`: the final polynomial's
 `2 ^ finalVars` low coefficients read as a multilinear's monomial coefficients, evaluated at the
 tail coins. The final evaluation region (`SemVmQueryPhase.feSrc`, its body `feProg`, `feSrc_eq`)
 checks it as a chain of lanes, lane `b` for each block of `2 ^ m` coefficients (`m = fd.fm`): it
