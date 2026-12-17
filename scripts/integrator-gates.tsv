@@ -188,6 +188,8 @@ sidecar	dsig-circle-p256	test:measure	-	ecfft_search	heavy	-	--ignored --nocaptu
 sidecar	dsig-circle-p256	test:measure	-	measure_ed25519_batch	heavy	ED25519_N=1,16,64,256	--ignored --nocapture --test-threads=1
 hashco	dsig-slab	lib	-	arx::	light	-	--nocapture
 intmul	dsig-slab	lib	-	intmul::tests::	light	-	-
+intmul	dsig-slab	lib	-	slab_circuit::tests::	light	-	-
+intmul	dsig-slab	lib	-	word_ops::tests::lean_wprg_word_and_mul_	light	-	-
 mesh-agent	dreggference-wire	lib	std,pq-sign	service_offer::	light	-	-
 mesh-agent	dreggference-sdk	lib	-	provider_market::	light	-	-
 mesh-agent	dreggference-node	lib	-	market_authority:: worker_discovery::full_pass paid_service::r1 paid_service::purchase	light	-	-
