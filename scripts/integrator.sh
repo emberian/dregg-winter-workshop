@@ -81,7 +81,7 @@ rjob() {
   R=$(hroot "$h"); Lh=$R/logs/rust
   disk_wait "$h"
   printf -v q '%q ' "$@"
-  cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$PATH
+  cmd="export PATH=\$HOME/.cargo/bin:\$HOME/.elan/bin:\$HOME/.local/bin:\$HOME/.foundry/bin:\$PATH
 cd ${JOB_DIR:-$R/wt}
 export CARGO_TARGET_DIR=${JOB_TARGET:-$R/target} CARGO_TERM_COLOR=never ${JOB_ENV:-}
 SWARM_MEM_MAX=$cap swarm-build bash -c 'cg=/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup); $q; rc=\$?; cat \$cg/memory.peak > $Lh/$id.peak 2>/dev/null; grep oom_kill \$cg/memory.events > $Lh/$id.oom 2>/dev/null; exit \$rc'"
@@ -163,10 +163,14 @@ standalone_checks() { # cycle: the standalone workspaces (own Cargo.lock) whose 
   local cyc=$1 d id f
   mkdir -p "$ST/standalone"
   for d in $(cd "$REPO" && git ls-files '*Cargo.toml' | while read -r m; do grep -q '^\[workspace\]' "$m" && [ "$m" != Cargo.toml ] && [ -f "$(dirname "$m")/Cargo.lock" ] && dirname "$m"; done); do
+    # These two build against checkouts kept outside this repository (breadstuffs' eth-lightclient;
+    # adaptor-faest at 98c53a75, docs/notes/faest-applications.md): no box holds them.
+    case "$d" in consensus/research/cost|dreggference/research/faest) continue ;; esac
+    local tgt=(); case "$d" in dreggference/web/buyer-wasm) tgt=(--target wasm32-wasip1) ;; esac
     f=$ST/standalone/$(tr / _ <<< "$d")
     if [ -f "$f.status" ] && ! grep -q "^$d/" "$ST/changed.used.$cyc"; then continue; fi
     id=sa-$cyc-$(tr / _ <<< "$d")
-    JOB_TARGET=$(hroot hbox)/target-standalone rjob hbox "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" --all-targets --keep-going --message-format=short
+    JOB_TARGET=$(hroot hbox)/target-standalone rjob hbox "$id" 8G 30m cargo check --locked --manifest-path "$d/Cargo.toml" ${tgt[@]+"${tgt[@]}"} --all-targets --keep-going --message-format=short
     echo "$( [ "$RC" = 0 ] && echo green || echo red ) $cyc $ST/logs/$id.log" > "$f.status"
     if [ "$RC" = 0 ]; then rm -f "$f.errors"; else errors_of "$ST/logs/$id.log" | head -20 > "$f.errors"; fi
   done
@@ -415,6 +419,17 @@ big() { # heavy gates, one at a time per box, on the box that built them (hbox 3
   done
 }
 
+# The program and verifier images the LiteSVM gates load (DREGG_PROGRAM_SO, DSIG_SOLANA_SBF_SO in
+# scripts/integrator-gates.tsv): built on persvati from the batch's tree into sbf/current whenever a
+# Rust source or manifest they could depend on changed; a failed build keeps the last good images.
+sbf_build() { # cycle
+  local P; P=$(hroot persvati)
+  if ! grep -qE '^(dreggference/crates|dsig-v2/crates|identity/|qsag/crates)/|^Cargo\.lock$' "$ST/changed.used.$1" \
+    && hssh persvati "test -f $P/sbf/current/dreggference_program.so && test -f $P/sbf/current/dsig_solana_sbf.so" < /dev/null; then return 0; fi
+  JOB_TARGET=$P/target-sbf rjob persvati "sbf-$1" 16G 1h bash -c "S=\$HOME/.local/share/solana/install/active_release/bin/cargo-build-sbf; rm -rf $P/sbf/next && mkdir -p $P/sbf/next && \$S --manifest-path dreggference/crates/dreggference-program/Cargo.toml --sbf-out-dir $P/sbf/next && \$S --manifest-path dsig-v2/crates/dsig-solana-sbf/Cargo.toml --sbf-out-dir $P/sbf/next && rm -rf $P/sbf/current && mv $P/sbf/next $P/sbf/current"
+  echo "$( [ "$RC" = 0 ] && echo green || echo red ) $1 $ST/logs/sbf-$1.log" > "$ST/sbf.txt"
+}
+
 fast_gate() { # cycle: scripts/fast_gate.sh on hbox
   local id=fg-$1
   JOB_TARGET=$(hroot hbox)/target-test JOB_ENV=$TEST_ENV rjob hbox "$id" 24G 1h bash scripts/fast_gate.sh
@@ -497,7 +512,9 @@ converge() {
     standalone_checks "$cyc" >> "$ST/serve.out" 2>&1 & sap=$!
     select_gates "$cyc" "$lid"
     progress "$cyc" "gate builds"
+    sbf_build "$cyc" >> "$ST/serve.out" 2>&1 & local sbp=$!
     gate_builds "$cyc"
+    wait "$sbp"
     fast_gate "$cyc" >> "$ST/serve.out" 2>&1 & fgp=$!
     progress "$cyc" "gate runs"
     gate_runs "$cyc"
@@ -526,6 +543,7 @@ write_verdict() { # cycle seconds
     echo; echo "Standalone workspaces:"
     for f in "$ST"/standalone/*.status; do [ -f "$f" ] && printf '  %-48s %s\n' "$(basename "$f" .status | tr _ /)" "$(cat "$f")"; done
     echo; echo "Fast gate: $(cat "$ST/fastgate.txt" 2>/dev/null)"
+    echo "SBF images (persvati sbf/current): $(cat "$ST/sbf.txt" 2>/dev/null)"
     echo; echo "Lean projects ($(cat "$ST/lean-run" 2>/dev/null)):"; column -t -s "$(printf '\t')" "$ST/lean.tsv" 2>/dev/null | sed 's/^/  /'
     echo; echo "Gates (lane crate target filters: status@batch; note):"
     for gid in $(ls "$GS"); do
@@ -545,6 +563,7 @@ write_verdict() { # cycle seconds
       [ "$n" -gt 0 ] && echo "workspace: $n error(s) in $(grep -E '^[^ ]+:[0-9]+:[0-9]+: error' "$ST/latest-errors.txt" | cut -d: -f1 | sort -u | tr '\n' ' ')"
       for f in "$ST"/standalone/*.status; do [ -f "$f" ] && grep -q '^red' "$f" && echo "standalone: $(basename "$f" .status | tr _ /)"; done
       grep -E '^FAIL' "$ST/fastgate.txt" 2>/dev/null | sed 's/^/fast gate: /'
+      grep -q '^red' "$ST/sbf.txt" 2>/dev/null && echo "sbf: $(cat "$ST/sbf.txt")"
       awk -F'\t' '$2 != "green" && $2 != "skipped" {print "lean: " $1 " " $2}' "$ST/lean.tsv" 2>/dev/null
       for gid in $(ls "$GS"); do
         [ -f "$GS/$gid/line" ] && grep -qxF "$(gget "$gid" line)" <<< "$lines" || continue
