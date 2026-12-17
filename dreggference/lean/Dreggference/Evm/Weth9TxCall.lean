@@ -51,7 +51,7 @@ def logs (t caller : Address) (_value : Nat) (args : List Nat) : List Log :=
 
 /-- The log nodes of a branch-free tree, as expressions. -/
 def logShape : Tree → List (List Expr × Data)
-  | .charge _ k | .sload _ k | .sstore _ _ k => logShape k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k => logShape k
   | .log ts d k => (ts, d) :: logShape k
   | _ => []
 
@@ -59,6 +59,7 @@ theorem logsOf_shape (env : Env) (t : Tree) :
     Tree.logsOf env t = (logShape t).map fun x => ⟨env.ctx.recipient, x.1.map (·.eval env), x.2.bytes env⟩ := by
   induction t with
   | charge _ k ih => simpa [Tree.logsOf, logShape] using ih
+  | grow _ _ _ k ih => simpa [Tree.logsOf, logShape] using ih
   | sload _ k ih => simpa [Tree.logsOf, logShape] using ih
   | sstore _ _ k ih => simpa [Tree.logsOf, logShape] using ih
   | log ts d k ih => simp [Tree.logsOf, logShape, ih]

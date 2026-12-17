@@ -96,6 +96,7 @@ def Data.exprs : Data → List Expr
   | .cons w ws => w :: ws.exprs
   | .part e _ _ ws => e :: ws.exprs
   | .cd b _ _ ws => b :: ws.exprs
+  | .mem _ c _ _ ws => c :: ws.exprs
   | .lit _ ws | .rd _ _ _ ws | .zeros _ ws => ws.exprs
 
 /-- The keys and values written in a store, newest first. -/

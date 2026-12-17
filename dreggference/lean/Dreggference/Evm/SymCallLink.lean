@@ -221,6 +221,10 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .charge n k, e =>
     if n ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - n))
     else .halted (HaltView.of e)
+  | .grow n sz rs k, e =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    if c ≤ e.machine.gasLeft then k.runWith sub env (setGas e (e.machine.gasLeft - c))
+    else .halted (HaltView.of e)
   | .sload key k, e =>
     match effStep env.ctx .sload [key.eval env] e with
     | .ok e' => k.runWith sub env e'
@@ -240,7 +244,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
     | .ok (e', outs) => if outs = out.map env.obs then k.runWith sub env e' else .off
   | .extcopy args msize j k, e =>
     let vs := args.map (·.eval env)
-    match PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy with
+    match PlainOp.stepCore 0 env.ctx (bareCall e vs (msize.eval env) 0 []) .extcodecopy with
     | .error (_, s) => .halted (HaltView.of s)
     | .ok s =>
       if s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
@@ -252,7 +256,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
       if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
           min (callArg op vs 3) (env.rd i).length = n then k.runWith sub env (strip s)
       else .off
-    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error (_, s)) => .halted (HaltView.of s)
     | .done (.ok s) => go s
     | .spawn child p =>
@@ -266,7 +270,7 @@ def Tree.runWith (sub : Frame → Option (Except Fault Frame.Result)) (env : Env
   | .revert data len, e => .reverted ((data.bytes env).take len) e
   | .stop, e => .finished [] e
   | .selfdestruct donee msize, e =>
-    Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] msize 0 []) .selfdestruct)
+    Res.of (HaltOp.step env.ctx (bareCall e [donee.eval env] (msize.eval env) 0 []) .selfdestruct)
   | .invalid, e => .halted (HaltView.of e)
 
 /-- A substitution of settled results that are the children's own, but for a halt's reason. -/
@@ -284,6 +288,10 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
   intro t
   induction t with
   | charge n k ih =>
+    intro e; simp only [Tree.runWith, Tree.run]; split
+    · exact ih _
+    · exact Or.inr rfl
+  | grow n sz rs k ih =>
     intro e; simp only [Tree.runWith, Tree.run]; split
     · exact ih _
     · exact Or.inr rfl
@@ -321,7 +329,7 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
       · exact Or.inr rfl
   | extcopy args msize j k ih =>
     intro e; simp only [Tree.runWith, Tree.run]
-    cases PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) msize 0 []) .extcodecopy with
+    cases PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | error p => obtain ⟨_, s⟩ := p; exact Or.inr rfl
     | ok s =>
       dsimp only
@@ -331,7 +339,7 @@ theorem Tree.runWith_offOr {sub : Frame → Option (Except Fault Frame.Result)} 
   | call op args msize input i n k ih =>
     intro e
     simp only [Tree.runWith, Tree.run]
-    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) msize
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
       (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o
     have hgo : ∀ s : Frame.State,
         (if s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧

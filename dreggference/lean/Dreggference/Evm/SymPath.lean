@@ -25,6 +25,7 @@ set_option autoImplicit false
 /-- Follow branch directions (`true`: the condition is nonzero). -/
 def Tree.walk : Tree → List Bool → Option (List (Expr × Bool) × Tree)
   | .charge n k, ds => (k.walk ds).map fun (cs, t) => (cs, .charge n t)
+  | .grow n sz rs k, ds => (k.walk ds).map fun (cs, t) => (cs, .grow n sz rs t)
   | .sload key k, ds => (k.walk ds).map fun (cs, t) => (cs, .sload key t)
   | .sstore key v k, ds => (k.walk ds).map fun (cs, t) => (cs, .sstore key v t)
   | .log ts d k, ds => (k.walk ds).map fun (cs, t) => (cs, .log ts d t)
@@ -48,6 +49,16 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
   intro t
   induction t with
   | charge n k ih =>
+    intro ds cs t' h hc e
+    simp only [Tree.walk] at h
+    obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
+    simp only [Prod.mk.injEq] at he
+    obtain ⟨rfl, rfl⟩ := he
+    simp only [Tree.run]
+    split
+    · rw [ih ds cs' t'' hw hc]
+    · rfl
+  | grow n sz rs k ih =>
     intro ds cs t' h hc e
     simp only [Tree.walk] at h
     obtain ⟨⟨cs', t''⟩, hw, he⟩ := Option.map_eq_some_iff.mp h
@@ -185,7 +196,7 @@ theorem walk_run (env : Env) : ∀ (t : Tree) (ds : List Bool) (cs : List (Expr 
 
 /-- The storage writes of a tree, in order. -/
 def Tree.writes : Tree → List (Expr × Expr)
-  | .charge _ k | .sload _ k | .log _ _ k => k.writes
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .log _ _ k => k.writes
   | .sstore key v k => (key, v) :: k.writes
   | _ => []
 
@@ -205,7 +216,7 @@ def Ending.res : Ending → Bytes → Frame.State → Res
 /-- How a branch-free tree ends, with the words and byte length of its data; `none` for a tree
 with a branch or an undefined instruction. -/
 def Tree.leaf : Tree → Option (Ending × Data × Nat)
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.leaf
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k => k.leaf
   | .ret d n => some (.ret, d, n)
   | .revert d n => some (.revert, d, n)
   | .stop => some (.ret, .nil, 0)
@@ -284,6 +295,12 @@ theorem run_linear (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n : Nat
   intro t
   induction t with
   | charge m k ih =>
+    intro o d n hl e
+    simp only [Tree.run]
+    split
+    · exact ih hl _
+    · exact Or.inl ⟨_, rfl⟩
+  | grow m sz rs k ih =>
     intro o d n hl e
     simp only [Tree.run]
     split

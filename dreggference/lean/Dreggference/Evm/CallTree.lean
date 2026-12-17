@@ -279,6 +279,9 @@ leaves the environment's status word and return data. -/
 def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : Env) :
     Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.Observed sub env (setGas e (e.machine.gasLeft - n))
+  | .grow n sz rs k, e =>
+    let c := n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))
+    c ≤ e.machine.gasLeft → k.Observed sub env (setGas e (e.machine.gasLeft - c))
   | .sload key k, e => ∀ e', effStep env.ctx .sload [key.eval env] e = .ok e' → k.Observed sub env e'
   | .sstore key val k, e =>
     ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' → k.Observed sub env e'
@@ -292,7 +295,7 @@ def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : En
       outs = out.map env.obs ∧ k.Observed sub env e'
   | .extcopy args msize j k, e =>
     let vs := args.map (·.eval env)
-    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy = .ok s →
+    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e vs (msize.eval env) 0 []) .extcodecopy = .ok s →
       (s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
         (env.rd j).length = (vs.getD 3 0).toNat) ∧ k.Observed sub env (strip s)
   | .call op args msize input i n k, e =>
@@ -300,7 +303,7 @@ def Tree.Observed (sub : Frame → Option (Except Fault Frame.Result)) (env : En
     let after : Frame.State → Prop := fun s =>
       (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
         min (callArg op vs 3) (env.rd i).length = n) ∧ k.Observed sub env (strip s)
-    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
@@ -313,6 +316,12 @@ theorem Tree.runWith_ne_off (sub : Frame → Option (Except Fault Frame.Result))
   intro t
   induction t with
   | charge n k ih =>
+    intro e ho
+    simp only [Tree.runWith]
+    split
+    · rename_i hn; exact ih _ (ho hn)
+    · exact fun h => by cases h
+  | grow n sz rs k ih =>
     intro e ho
     simp only [Tree.runWith]
     split
@@ -370,7 +379,7 @@ theorem Tree.runWith_ne_off (sub : Frame → Option (Except Fault Frame.Result))
     intro e ho
     simp only [Tree.Observed] at ho
     simp only [Tree.runWith]
-    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) msize
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
       (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at ho ⊢
     rcases o with (_ | s) | ⟨child, p⟩
     · exact fun h => by cases h

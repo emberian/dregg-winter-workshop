@@ -133,7 +133,7 @@ theorem effRun_writes {ctx : CallContext} {op : PlainOp} {args : List U256} {e e
 
 /-- A tree without message calls: no node but its own instructions writes the world. -/
 def Tree.callFree : Tree → Bool
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
   | .extcopy _ _ _ k => k.callFree
   | .branch _ nz z => nz.callFree && z.callFree
   | .call _ _ _ _ _ _ _ => false
@@ -142,7 +142,7 @@ def Tree.callFree : Tree → Bool
 
 /-- A closed tree makes no message call: a call observes its status word. -/
 theorem Tree.callFree_of_closed : ∀ {t : Tree}, t.closed = true → t.callFree = true
-  | .charge _ k, h | .sload _ k, h | .sstore _ _ k, h | .log _ _ k, h =>
+  | .charge _ k, h | .grow _ _ _ k, h | .sload _ k, h | .sstore _ _ k, h | .log _ _ k, h =>
     Tree.callFree_of_closed (t := k) h
   | .branch _ nz z, h => by
     simp only [Tree.closed, Bool.and_eq_true] at h
@@ -159,6 +159,13 @@ theorem Tree.run_finished_writesOnlyStorage (env : Env) :
     ∀ (t : Tree) (e e' : Frame.State) (out : Bytes), t.run env e = .finished out e' →
       t.callFree = true → WritesOnlyStorage env.ctx.recipient e e'
   | .charge n k, e, e', out, h => by
+    intro hc
+    simp only [Tree.run] at h
+    split at h
+    · refine writesOnlyStorage_trans ?_ (Tree.run_finished_writesOnlyStorage env k _ _ _ h hc)
+      exact writesOnlyStorage_of_eq rfl rfl rfl
+    · cases h
+  | .grow n sz rs k, e, e', out, h => by
     intro hc
     simp only [Tree.run] at h
     split at h

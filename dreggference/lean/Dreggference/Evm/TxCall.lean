@@ -179,7 +179,7 @@ theorem call_run {block : BlockContext} {state : State} {bout : BlockOutput}
 
 /-- The logs a branch-free tree appends, in order, read in `env`. -/
 def Tree.logsOf (env : Env) : Tree → List Log
-  | .charge _ k | .sload _ k | .sstore _ _ k => Tree.logsOf env k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k => Tree.logsOf env k
   | .log ts d k => ⟨env.ctx.recipient, ts.map (·.eval env), d.bytes env⟩ :: Tree.logsOf env k
   | _ => []
 
@@ -227,6 +227,12 @@ theorem run_linear_logs (env : Env) : ∀ (t : Tree) {o : Ending} {d : Data} {n 
   intro t
   induction t with
   | charge m k ih =>
+    intro o d n hl e out e' h
+    simp only [Tree.run] at h
+    split at h
+    · exact (ih hl _ out e' h).trans (by simp [Tree.logsOf]; rfl)
+    · cases o <;> cases h
+  | grow m sz rs k ih =>
     intro o d n hl e out e' h
     simp only [Tree.run] at h
     split at h

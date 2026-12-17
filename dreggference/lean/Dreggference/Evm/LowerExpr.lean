@@ -30,7 +30,8 @@ exponential as trees) is found by `Inputs.find` and lowered once. `Inputs.find` 
 `Expr.decEqP`, which answers at once for two pointers to the same node.
 
 What the lowering does not take (an atom missing from `ins`, which is where a call data word at a
-computed offset lands: the path's plan holds atoms only for call data at literal offsets, a storage key missing from `L`,
+computed offset lands: the path's plan holds atoms only for call data at literal offsets; a
+memory read the lifter did not resolve (`Data.mem`), until memory reads are published as records; a storage key missing from `L`,
 `EXP` by an operand, `BLOCKHASH`, `BLOBHASH`, `MLOAD` of more than 32 composed bytes, the return
 data size) emits `failRow`, a row no witness satisfies.
 So the decision "everything on the path is lowered" is made during the one memoised lowering
@@ -545,6 +546,7 @@ def compileData (L : Loads) (m : Memo) (o : Nat) (d : Data) : SlabM (List (Nat �
     return (p ++ rs.1, rs.2)
   | .lit bs xs => compileData L m (o + bs.length) xs
   | .zeros l xs => compileData L m (o + l) xs
+  | .mem _ _ _ _ _ => do failW; pure ([], m)
 termination_by sizeOf d
 /-- The limbs of the number the bytes of `d` spell, for `d` of at most 32 bytes: each piece
 shifted into place (`pieceW`, wiring) and added. Call data bytes and return data bytes are read
@@ -586,6 +588,7 @@ def compileWord (L : Loads) (m : Memo) (d : Data) : SlabM (List SlabLin × Memo)
       let r ← addW v rs.1
       return (r, rs.2)
     | none => do failW; pure (litLins 0, m)
+  | .mem _ _ _ _ _ => do failW; pure (litLins 0, m)
 termination_by sizeOf d
 end
 
@@ -1161,6 +1164,9 @@ theorem compileData_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : 
       atB o (List.replicate l 0 ++ xs.bytes env) p
     rw [atB_append, atB_append, atB_replicate, List.length_replicate, UInt8.zero_xor,
       UInt8.zero_xor, hrs p]
+  | .mem _ _ _ _ _ =>
+    rw [compileData.eq_def]
+    exact (failW_sound w).step fun _ h => h.elim
 termination_by sizeOf d
 /-- The lowering of a word composed of byte pieces. -/
 theorem compileWord_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : LoadsHold w env L)
@@ -1269,6 +1275,9 @@ theorem compileWord_sound (w : Nat → BitVec 64) (env : Env) (L : Loads) (hL : 
         rw [toNat_app, Data.length_bytes]
       apply (word_add hv hrs hR (hb ▸ bytes_lt env _ hd)).step; intro r hr
       exact SlabSound.pure w _ ⟨hb ▸ hr, hmr, hk⟩
+  | .mem _ _ _ _ _ =>
+    rw [compileWord.eq_def]
+    exact (failW_sound w).step fun _ h => h.elim
 termination_by sizeOf d
 end
 
@@ -1419,6 +1428,7 @@ theorem compileData_noPub (L : Loads) (m : Memo) (o : Nat) (d : Data) :
       NoPub.bind (compileData_noPub L m _ _) fun _ => NoPub.pure _
   · exact compileData_noPub L m _ _
   · exact compileData_noPub L m _ _
+  · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
 termination_by sizeOf d
 theorem compileWord_noPub (L : Loads) (m : Memo) (d : Data) : NoPub (compileWord L m d) := by
   rw [compileWord.eq_def]
@@ -1442,6 +1452,7 @@ theorem compileWord_noPub (L : Loads) (m : Memo) (d : Data) : NoPub (compileWord
     · exact NoPub.bind (pieceW_noPub _ _ _ _) fun _ => NoPub.bind (compileWord_noPub L m _) fun _ =>
         NoPub.bind (NoPub.of (addW_pubIoRev _ _)) fun _ => NoPub.pure _
     · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
+  · exact NoPub.bind failW_noPub fun _ => NoPub.pure _
 termination_by sizeOf d
 end
 

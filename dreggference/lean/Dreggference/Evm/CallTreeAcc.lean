@@ -625,6 +625,8 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
     (env : Env) : Tree → (U256 → U256) → Frame.State → List Acc
   | .charge n k, cur, e =>
     if n ≤ e.machine.gasLeft then k.acc subAcc sub wd env cur (setGas e (e.machine.gasLeft - n)) else []
+  | .grow n sz rs k, cur, e =>
+    if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft then k.acc subAcc sub wd env cur (setGas e (e.machine.gasLeft - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))))) else []
   | .sload key k, cur, e =>
     match effStep env.ctx .sload [key.eval env] e with
     | .ok e' => .rd (.slot env.ctx.recipient (key.eval env)) (.word (cur (key.eval env)).toNat) ::
@@ -649,12 +651,12 @@ def Tree.acc (subAcc : Frame → List Acc) (sub : Frame → Option (Except Fault
        | some key, [i] => [.rd key (wd.obs i)]
        | _, _ => []) ++ k.acc subAcc sub wd env cur e'
   | .extcopy args msize _ k, cur, e =>
-    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) msize 0 []) .extcodecopy with
+    match PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | .error _ => []
     | .ok s => k.acc subAcc sub wd env cur (strip s)
   | .call op args msize input i _ k, cur, e =>
     let vs := args.map (·.eval env)
-    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => []
     | .done (.ok s) => k.acc subAcc sub wd env cur (strip s)
     | .spawn child p =>
@@ -677,6 +679,8 @@ word and return data; the frame ends without `SELFDESTRUCT`. -/
 def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault Frame.Result)) (wd : Words)
     (env : Env) : Tree → Frame.State → Prop
   | .charge n k, e => n ≤ e.machine.gasLeft → k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - n))
+  | .grow n sz rs k, e =>
+    (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft → k.Linked subOk sub wd env (setGas e (e.machine.gasLeft - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2)))))
   | .sload key k, e => ∀ e', effStep env.ctx .sload [key.eval env] e = .ok e' → k.Linked subOk sub wd env e'
   | .sstore key val k, e =>
     ∀ e', effStep env.ctx .sstore [key.eval env, val.eval env] e = .ok e' → k.Linked subOk sub wd env e'
@@ -692,7 +696,7 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
        | _, _ => outs = out.map env.obs) ∧ k.Linked subOk sub wd env e'
   | .extcopy args msize j k, e =>
     let vs := args.map (·.eval env)
-    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e vs msize 0 []) .extcodecopy = .ok s →
+    ∀ s, PlainOp.stepCore 0 env.ctx (bareCall e vs (msize.eval env) 0 []) .extcodecopy = .ok s →
       (s.machine.memory.data.sliceD (vs.getD 1 0).toNat (vs.getD 3 0).toNat 0 = env.rd j ∧
         (env.rd j).length = (vs.getD 3 0).toNat) ∧ k.Linked subOk sub wd env (strip s)
   | .call op args msize input i n k, e =>
@@ -701,7 +705,7 @@ def Tree.Linked (subOk : Frame → Prop) (sub : Frame → Option (Except Fault F
       (s.machine.stack = [env.obs i] ∧ s.machine.returnData = env.rd i ∧ (env.rd i).length < W ∧
         min (callArg op vs 3) (env.rd i).length = n) ∧ k.Linked subOk sub wd env (strip s)
     (∃ m, callArity op = some m) ∧
-    match MessageOp.step env.ctx (bareCall e vs msize (callArg op vs 0) (input.bytes env)) op with
+    match MessageOp.step env.ctx (bareCall e vs (msize.eval env) (callArg op vs 0) (input.bytes env)) op with
     | .done (.error _) => True
     | .done (.ok s) => after s
     | .spawn child p =>
@@ -750,6 +754,18 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     intro cur e g hl hs
     simp only [Tree.acc] at hs
     by_cases hn : n ≤ e.machine.gasLeft
+    · rw [if_pos hn] at hs
+      obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
+      refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
+      · exact hf
+      · exact hv
+    · refine ⟨fun h => absurd h hn, ?_, ?_⟩ <;> simp only [Tree.runWith, if_neg hn]
+      · intro h; cases h
+      · intro _ _ h; cases h
+  | grow n sz rs k ih =>
+    intro cur e g hl hs
+    simp only [Tree.acc] at hs
+    by_cases hn : (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ e.machine.gasLeft
     · rw [if_pos hn] at hs
       obtain ⟨ho, hf, hv⟩ := ih cur _ g (hl hn) hs
       refine ⟨fun _ => ho, ?_, ?_⟩ <;> simp only [Tree.runWith, if_pos hn]
@@ -856,7 +872,7 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     intro cur e g hl hs
     simp only [Tree.acc] at hs
     simp only [Tree.Linked] at hl
-    cases he : PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) msize 0 []) .extcodecopy with
+    cases he : PlainOp.stepCore 0 env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env) 0 []) .extcodecopy with
     | error p =>
       obtain ⟨_, s⟩ := p
       refine ⟨fun s h => (by rw [he] at h; cases h), ?_, ?_⟩ <;> simp only [Tree.runWith, he]
@@ -878,12 +894,12 @@ theorem Tree.acc_view (hc : ¬ Collision) {subOk : Frame → Prop} {sub : Frame 
     intro cur e g hl hs
     obtain ⟨⟨m, hm⟩, hl⟩ := hl
     have hpost := step_callPost hsg hm
-      (bareCall e (args.map (·.eval env)) msize (callArg op (args.map (·.eval env)) 0) (input.bytes env))
+      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env))
     simp only [Tree.acc] at hs
     simp only [Tree.Observed, Tree.runWith]
     have hctx := @MessageOp.step_spawn_context env.ctx
-      (bareCall e (args.map (·.eval env)) msize (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
-    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) msize
+      (bareCall e (args.map (·.eval env)) (msize.eval env) (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op
+    generalize MessageOp.step env.ctx (bareCall e (args.map (·.eval env)) (msize.eval env)
       (callArg op (args.map (·.eval env)) 0) (input.bytes env)) op = o at hl hs hpost hctx ⊢
     rcases o with (⟨_, s⟩ | s) | ⟨child, p⟩ <;> dsimp only at hl hs hpost ⊢
     · refine ⟨trivial, ?_, ?_⟩

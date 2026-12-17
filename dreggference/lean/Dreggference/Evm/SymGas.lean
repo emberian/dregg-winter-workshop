@@ -282,6 +282,8 @@ or an undefined instruction, which `Tree.leaf` excludes). `orig` is the recipien
 the start of the transaction. -/
 def Tree.meter (rules : ForkRules) (orig : U256 → U256) (env : Env) : Tree → Gauge → Option Gauge
   | .charge n k, g => if n ≤ g.gas then k.meter rules orig env { g with gas := g.gas - n } else none
+  | .grow n sz rs k, g =>
+    if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ g.gas then k.meter rules orig env { g with gas := g.gas - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) } else none
   | .sload key k, g => (g.sload (key.eval env)).bind (k.meter rules orig env)
   | .sstore key val k, g =>
     (g.sstore rules orig (key.eval env) (val.eval env)).bind (k.meter rules orig env)
@@ -320,6 +322,14 @@ theorem run_linear_gas (env : Env) (hp : Priced env.ctx.block.rules) (hst : env.
       exact ih hl (setGas e (e.machine.gasLeft - m))
     · rw [if_neg hm, if_neg hm]
       exact ⟨fun _ => ⟨_, rfl⟩, fun g h => by cases h⟩
+  | grow m sz rs k ih =>
+    intro o d n hl e
+    have hg : (gaugeOf env.ctx e).gas = e.machine.gasLeft := rfl
+    simp only [Tree.run, Tree.meter, hg]
+    split
+    · exact ih hl (setGas e (e.machine.gasLeft -
+        (m + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2)))))
+    · exact ⟨fun _ => ⟨_, rfl⟩, fun g h => by cases h⟩
   | sload key k ih =>
     intro o d n hl e
     obtain ⟨hmap, horig⟩ := effStep_sload_gauge hp (key.eval env) e
@@ -413,6 +423,7 @@ theorem run_linear_metered (env : Env) (hp : Priced env.ctx.block.rules) (hst : 
 /-- One gas-relevant node of a branch-free tree. -/
 inductive Step where
   | charge (n : Nat)
+  | grow (n : Nat) (sz : Size) (rs : List (Expr × Nat))
   | sload (key : Expr)
   | sstore (key val : Expr)
   | log
@@ -421,6 +432,7 @@ inductive Step where
 /-- The gas-relevant nodes of a branch-free tree, in order. -/
 def Tree.spine : Tree → List Step
   | .charge n k => .charge n :: k.spine
+  | .grow n sz rs k => .grow n sz rs :: k.spine
   | .sload key k => .sload key :: k.spine
   | .sstore key v k => .sstore key v :: k.spine
   | .log _ _ k => .log :: k.spine
@@ -430,6 +442,8 @@ def Tree.spine : Tree → List Step
 def meterSpine (rules : ForkRules) (orig : U256 → U256) (env : Env) : List Step → Gauge → Option Gauge
   | [], g => some g
   | .charge n :: r, g => if n ≤ g.gas then meterSpine rules orig env r { g with gas := g.gas - n } else none
+  | .grow n sz rs :: r, g =>
+    if (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) ≤ g.gas then meterSpine rules orig env r { g with gas := g.gas - (n + expCosts (sz.eval env) (rs.map fun r => ((r.1.eval env).toNat, r.2))) } else none
   | .sload key :: r, g => (g.sload (key.eval env)).bind (meterSpine rules orig env r)
   | .sstore key v :: r, g =>
     (g.sstore rules orig (key.eval env) (v.eval env)).bind (meterSpine rules orig env r)
@@ -438,6 +452,8 @@ def meterSpine (rules : ForkRules) (orig : U256 → U256) (env : Env) : List Ste
 theorem meter_spine (rules : ForkRules) (orig : U256 → U256) (env : Env) :
     ∀ (t : Tree), t.leaf.isSome = true → ∀ g, t.meter rules orig env g = meterSpine rules orig env t.spine g
   | .charge n k, h, g => by
+    simp only [Tree.meter, Tree.spine, meterSpine, meter_spine rules orig env k h]
+  | .grow n sz rs k, h, g => by
     simp only [Tree.meter, Tree.spine, meterSpine, meter_spine rules orig env k h]
   | .sload key k, h, g => by
     simp only [Tree.meter, Tree.spine, meterSpine]

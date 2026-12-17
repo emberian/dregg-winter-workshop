@@ -1050,7 +1050,8 @@ def lowerNodes (L : Sym.Loads) (roots : List Sym.Expr) (memo : Sym.Memo) (s : Sl
 
 /-- What a published word is. -/
 def outClass : Sym.Expr → String
-  | .obs i => if i < Seg.memBase then "an entry stack word" else if i < Seg.ownBase then "an entry memory word" else "computed"
+  | .obs i => if i < Seg.ownBase then "an entry stack word" else "computed"
+  | .word (.mem ..) => "a memory read"
   | .lit _ => "a literal"
   | .arg .. | .env _ | .rdsize _ => "a call data or context atom"
   | _ => "computed"
@@ -1149,7 +1150,7 @@ def firstBranch : Sym.Tree → String
 
 /-- The leaf at the end of a branch-free tree's spine. -/
 def leafKind : Sym.Tree → String
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .guard _ _ k | .eff _ _ _ k
   | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => leafKind k
   | .ret .. => "ret" | .revert .. => "revert" | .stop => "stop" | .selfdestruct .. => "selfdestruct"
   | .invalid => "invalid" | .branch .. => "branch"
@@ -1169,12 +1170,12 @@ inductive Tmpl where
   | tree (key : UInt64) (t : Sym.Tree) (nHand : Option Nat)
   | stop (why : String)
 
-def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start depth msize : Nat) : Tmpl :=
-  match Seg.segLift cfg c.getOp c.jumpOk start depth msize with
+def tmplOf (cfg : Sym.Cfg) (c : Sym.Code) (start depth : Nat) : Tmpl :=
+  match Seg.segLift cfg c.getOp c.jumpOk start depth with
   | .ok t => .tree (treeKey false 7 t) t none
   | .error st =>
     if st.why == .fuel then
-      let t := st.pre (Seg.cutLeaf st.state depth msize)
+      let t := st.pre (Seg.cutLeaf st.state depth)
       .tree (treeKey false 7 t) t (some (Seg.handedOut st.state.stack depth).length)
     else .stop (stopKey st)
 
@@ -1247,13 +1248,13 @@ def liftFrame (feats : List Sym.Feature) (tables : Std.HashMap Nat Sym.Code) (lb
     let m := r.state.machine.memory.size
     lb := { lb with execs := lb.execs + 1, instrs := lb.instrs + n, starts := lb.starts.insert (h, start),
                     shapes := lb.shapes.insert (h, start, m) }
-    let k := (h, start, m, d)
+    let k := (h, start, 0, d)
     let (fc, cache, _) := formCRange lb.cache fr i j
     lb := { lb with cache }
     let key ← match lb.lifted[k]? with
       | some key => pure key
       | none =>
-        match tmplOf cfg c start d m with
+        match tmplOf cfg c start d with
         | .tree key t nHand =>
           if !lb.tmpls.contains key then
             lb := { lb with tmpls := lb.tmpls.insert key (lowerTmpl t nHand true), fcTmpl := lb.fcTmpl.add fc }
@@ -1308,7 +1309,7 @@ def library (feats : List Sym.Feature) (code : ByteArray) : Nat × Nat × Nat ×
   let starts := Seg.blockStarts c.getOp code.size
   starts.foldl (fun (nb, nt, instrs, st, stops) start =>
     let n := Seg.blockLen c.getOp start
-    match tmplOf cfg c start 64 128 with
+    match tmplOf cfg c start 64 with
     | .tree _ t nHand => (nb + 1, nt + 1, instrs + n, st.add (lowerTmpl t nHand false), stops)
     | .stop why => (nb + 1, nt, instrs, st, stops.insert why (stops.getD why 0 + 1))) (0, 0, 0, {}, {})
 
@@ -1359,7 +1360,7 @@ def runLift (contracts : System.FilePath) (dirs : List String) : IO UInt32 := do
     let multi := byStart.fold (fun a _ v => if v > 1 then a + 1 else a) 0
     IO.println s!"\n=== block {num}: basic-block templates lifted (Seg.segLift) and lowered, {(← IO.monoMsNow) - t0} ms ==="
     IO.println s!"executions {fmt lb.execs} ({fmt lb.instrs} instructions); with a code-only template {fmt lb.covered} ({fmt lb.coveredInstrs} instructions, {pct lb.coveredInstrs lb.instrs})"
-    IO.println s!"distinct (code, start) {fmt lb.starts.size}; (code, start, entry msize) {fmt lb.shapes.size}; (code, start, msize, depth) lifted {fmt lb.lifted.size}; (code, start) lifted at more than one (msize, depth) {fmt multi}"
+    IO.println s!"distinct (code, start) {fmt lb.starts.size}; (code, start, entry msize) {fmt lb.shapes.size}; (code, start, depth) lifted {fmt lb.lifted.size}; (code, start) lifted at more than one depth {fmt multi}"
     IO.println s!"distinct templates {fmt lb.tmpls.size}: {fmt tot.ands} AND rows, {fmt tot.muls} mul rows, {fmt tot.terms} terms, {fmt tot.words} words (the receiver's key work); seen in an earlier block {fmt seen.1} templates, {fmt seen.2.terms} terms"
     IO.println s!"instances (each covered execution its template's circuit, sharing lost at cuts): {fmt lb.inst.ands} AND rows, {fmt lb.inst.muls} mul rows, {fmt lb.inst.words} words"
     IO.println s!"Keccak-f calls (the keys' permutations, KeccakCall.liftKeccak): {fmt tot.calls} in the distinct templates, {fmt lb.inst.calls} in the instances; circuits the lift refused: {fmt tot.refused}"
@@ -1420,10 +1421,10 @@ def libTime (feats : List Sym.Feature) (name : String) (code : ByteArray) : IO U
   let mut sums : Array Nat := #[0, 0, 0, 0, 0]
   for start in Seg.blockStarts c.getOp code.size do
     let t0 ← IO.monoNanosNow
-    let r := Seg.segLift cfg c.getOp c.jumpOk start 64 128
+    let r := Seg.segLift cfg c.getOp c.jumpOk start 64
     let t? : Option Sym.Tree := match r with
       | .ok t => some t
-      | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf st.state 64 128)) else none
+      | .error st => if st.why == .fuel then some (st.pre (Seg.cutLeaf st.state 64)) else none
     if t?.isNone then IO.print ""
     let t1 ← IO.monoNanosNow
     let some t := t? | continue

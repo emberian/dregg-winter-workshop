@@ -56,6 +56,7 @@ where briefD (d : Nat) : Data → String
   | .lit bs ws => s!"lit[{bs.length}] :: {briefD d ws}"
   | .rd j o l ws => s!"rd({j},{o},{l}) :: {briefD d ws}"
   | .zeros l ws => s!"zeros({l}) :: {briefD d ws}"
+  | .mem _ _ o l ws => s!"mem({o},{l}) :: {briefD d ws}"
 
 /-- The nodes of `roots` an operation `p` picks, each distinct node once. -/
 partial def pick (p : Expr → Bool) (roots : List Expr) : List Expr := Id.run do
@@ -89,7 +90,7 @@ theorem elim_path_sat {P : PathSpec} {c2 : Dsig.Compiler.SlabCall.Circuit} {kept
 
 /-- The node a branch-free path ends at. -/
 def lastNode : Tree → String
-  | .charge _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k
+  | .charge _ k | .grow _ _ _ k | .sload _ k | .sstore _ _ k | .log _ _ k | .eff _ _ _ k | .guard _ _ k
   | .call _ _ _ _ _ _ k | .extcopy _ _ _ k => lastNode k
   | .branch .. => "a branch"
   | .ret .. => "RETURN"

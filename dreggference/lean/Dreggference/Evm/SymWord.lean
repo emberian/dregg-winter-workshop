@@ -31,10 +31,10 @@ theorem lit_toNat (n : Nat) : (Nat.toU256 n).toNat = n % W := by
     (Data.cd (.lit 0) o l ws).bytes env = env.ctx.calldata.sliceD o l 0 ++ ws.bytes env := by
   simp only [Data.bytes, Expr.eval, lit_toNat, Nat.zero_mod, Nat.zero_add]
 
-/-- The base and displacement a stack word names (`cdBase`, `cdOff`) address the word's offset. -/
-theorem cdBase_toNat (env : Env) (x : Expr) :
-    ((cdBase x).eval env).toNat + cdOff x = (x.eval env).toNat := by
-  cases x <;> simp [cdBase, cdOff, Expr.eval, lit_toNat]
+/-- The base and displacement a stack word names (`offBase`, `offDisp`) address the word's offset. -/
+theorem offBase_toNat (env : Env) (x : Expr) :
+    ((offBase x).eval env).toNat + offDisp x = (x.eval env).toNat := by
+  cases x <;> simp [offBase, offDisp, Expr.eval, lit_toNat]
 
 theorem toU256_mod (n : Nat) : Nat.toU256 (n % W) = Nat.toU256 n := by
   apply U256.toNat_inj
