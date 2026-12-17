@@ -64,9 +64,8 @@ theorem Ext.congr {s s' : St} {c c' : Prop} (h : Ext S s s' c) (hc : c ↔ c') :
 theorem Ext.sound {s s' : St} {c : Prop} (h : Ext S s s' c) (hok : (den S s').ok = true) :
     (den S s).ok = true ∧ c := h.ok.mp hok
 
-theorem den_push (s : St) (op : VOp) (nreg : Nat) (cur : Cursor) (rcalls : List (Nat × Bool)) (epos : Nat) :
-    den S { rops := op :: s.rops, nreg, cur, rcalls, epos } = vstep S (den S s) op := by
-  simp [den, St.prog, run, List.foldl_append]
+theorem den_push (s s' : St) (op : VOp) (h : s'.rops = op :: s.rops) : den S s' = vstep S (den S s) op := by
+  simp [den, St.prog, run, List.foldl_append, h]
 
 /-- The value a value-producing step appends, from the registers before it. -/
 def stepVal (S : Streams) (st : VSt) : VOp → Option BinExt320
@@ -92,7 +91,7 @@ theorem value_ext {s : St} (h : Inv S s) {op : VOp} {v : BinExt320} (hv : stepVa
     ((value op).run s).2.cur = s.cur ∧ ((value op).run s).2.epos = s.epos ∧
     ((value op).run s).2.rcalls = s.rcalls := by
   have hd : den S ((value op).run s).2 = { den S s with regs := (den S s).regs ++ [v] } := by
-    rw [← vstep_val hv]; exact den_push s op _ _ _ _
+    rw [← vstep_val hv]; exact den_push s _ op rfl
   refine ⟨rfl, ⟨?_, Nat.le_succ _, ?_, ?_⟩, ?_, rfl, rfl, rfl, rfl⟩
   · show (den S ((value op).run s).2).regs.length = s.nreg + 1
     rw [hd]; simp only [List.length_append, List.length_singleton]
@@ -114,7 +113,7 @@ theorem check_zero_ext {s : St} (h : Inv S s) (a : V) :
     ((check (.zero a)).run s).2.nreg = s.nreg ∧
     ((check (.zero a)).run s).2.cur = s.cur ∧ ((check (.zero a)).run s).2.epos = s.epos ∧
     ((check (.zero a)).run s).2.rcalls = s.rcalls := by
-  have hd : den S ((check (.zero a)).run s).2 = vstep S (den S s) (.zero a) := den_push s _ _ _ _ _
+  have hd : den S ((check (.zero a)).run s).2 = vstep S (den S s) (.zero a) := den_push s _ _ rfl
   refine ⟨⟨?_, Nat.le_refl _, ?_, ?_⟩, rfl, rfl, rfl, rfl⟩
   · show (den S ((check (.zero a)).run s).2).regs.length = s.nreg
     rw [hd]; exact h
@@ -129,7 +128,7 @@ theorem check_word_ext {s : St} (h : Inv S s) (st off : Nat) (w : BitVec 64) :
     ((check (.word st off w)).run s).2.cur = s.cur ∧ ((check (.word st off w)).run s).2.epos = s.epos ∧
     ((check (.word st off w)).run s).2.rcalls = s.rcalls := by
   have hd : den S ((check (.word st off w)).run s).2 = vstep S (den S s) (.word st off w) :=
-    den_push s _ _ _ _ _
+    den_push s _ _ rfl
   refine ⟨⟨?_, Nat.le_refl _, ?_, ?_⟩, rfl, rfl, rfl, rfl⟩
   · show (den S ((check (.word st off w)).run s).2).regs.length = s.nreg
     rw [hd]; exact h
@@ -544,8 +543,22 @@ theorem absorbConst_spec {s : St} (h : Inv S s) (w : BitVec 64) :
   obtain ⟨hE2, -, hc2, he2, -⟩ := check_word_ext hE.inv 0 s.cur.apos w
   exact ⟨hE2, hc2.trans hc, he2.trans he⟩
 
+/-- **A pinned word**: `absorbPinned w` checks nothing in the program; it
+records the absorbed word's offset with `w` for the step of pinned words. -/
+theorem absorbPinned_spec {s : St} (h : Inv S s) (w : BitVec 64) :
+    Spec S s (absorbPinned w) True
+      (fun _ s' => s'.cur = s.cur.absorb.1 ∧ s'.epos = s.epos ∧ s'.pins = (s.cur.apos, w) :: s.pins) :=
+  ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
+
+/-- **A skipped export**: `skipExport b` reads nothing; it passes one field
+value of the exports stream and records its offset with `b`. -/
+theorem skipExport_spec {s : St} (h : Inv S s) (b : Bool) :
+    Spec S s (skipExport b) True
+      (fun _ s' => s'.cur = s.cur ∧ s'.epos = s.epos + 5 ∧ s'.consts = (s.epos, b) :: s.consts) :=
+  ⟨ext_of_rops h rfl rfl, rfl, rfl, rfl⟩
+
 #assert_std_axioms value_spec lin_spec add_spec assertEq_spec recv1_spec challenge_spec given_spec export_spec
-  absorbConst_spec draw_five
+  absorbConst_spec absorbPinned_spec skipExport_spec draw_five
 
 #assert_std_axioms Ext.refl Ext.trans Ext.congr value_ext check_zero_ext check_word_ext tickAbsorb_ext
   tickDraw_ext align_ext accepts_iff
