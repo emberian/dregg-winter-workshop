@@ -297,6 +297,15 @@ struct ShoutTableBatch {
 
 /// One arx call block (Lean `Dsig.Compiler.SlabArx.ArxBlock`): a program and, per instance, the
 /// witness words of its inputs and of its outputs.
+/// Instances of an arx family (inside one part of its coprocessor) from which its ports are wired
+/// as strided runs. Each strided run is its own block of the wiring's constraint index, which
+/// the verifier evaluates at every touched segment: measured on the bank step (6,041 BLAKE3
+/// instances in 995 families of at most 32, 44 ports each, one persvati core), strided runs for
+/// every family cost the verifier 338 ms and the wiring prover 472 ms, against 119 ms and 183 ms
+/// with one copy per instance and port: about 6.6 us per strided run against 0.26 us per copy,
+/// so a run pays from about 25 instances for the verifier and later for the prover.
+const ARX_STRIDED_FAMILY: usize = 64;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SlabArxBlock {
     program: ArxProgram,
@@ -1249,11 +1258,13 @@ impl LoadedSlabCircuit {
         for (k, b) in self.arx.iter().enumerate() {
             let co = ArxCo::in_layout(&b.program, layout, &format!("{prefix}arx_{k}"), b.capacity()).map_err(SlabCircuitError::Arx)?;
             // Every port of every instance equals the low `width` bits of its witness word. A
-            // family's instances inside one part of the coprocessor are one strided run per port:
-            // the witness words step by the port's stride and the slot words by the instance's
-            // slot, so the wiring verifier evaluates the family in closed form.
+            // long family's instances inside one part of the coprocessor are one strided run per
+            // port (the witness words step by the port's stride and the slot words by the
+            // instance's slot), which the wiring verifier evaluates in closed form; a shorter
+            // family is one copy per instance and port.
             let width = b.program.width;
             let n_in = b.program.inputs;
+            let slot_word = |j: usize| if j < n_in { j } else { co.output_word(j - n_in) };
             let mut first = 0;
             for (count, ports) in &b.families {
                 for part in &co.parts {
@@ -1261,11 +1272,19 @@ impl LoadedSlabCircuit {
                     if lo >= hi {
                         continue;
                     }
+                    if hi - lo < ARX_STRIDED_FAMILY {
+                        for i in lo..hi {
+                            for (j, &(off, stride)) in ports.iter().enumerate() {
+                                let src = word_co.bit_position(layout, off + (i - first) * stride, 0);
+                                wiring.equal_run(src, co.word_position(layout, i, slot_word(j), 0), width);
+                            }
+                        }
+                        continue;
+                    }
                     for (j, &(off, stride)) in ports.iter().enumerate() {
-                        let slot_word = if j < n_in { j } else { co.output_word(j - n_in) };
                         let src = word_co.bit_position(layout, off + (lo - first) * stride, 0);
-                        let dst = co.word_position(layout, lo, slot_word, 0);
-                        let dst_stride = if hi - lo > 1 { co.word_position(layout, lo + 1, slot_word, 0) - dst } else { 0 };
+                        let dst = co.word_position(layout, lo, slot_word(j), 0);
+                        let dst_stride = co.word_position(layout, lo + 1, slot_word(j), 0) - dst;
                         wiring.equal_strided(src, stride << 6, dst, dst_stride, hi - lo, width);
                     }
                 }
