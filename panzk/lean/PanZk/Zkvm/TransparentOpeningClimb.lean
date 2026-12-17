@@ -839,4 +839,110 @@ theorem tri_climbProg (E : Env) (hE : E.sponge = PanZk.Zkvm.TransparentDuplex.re
 #assert_std_axioms tri_then tri_op1 tri_eqI tri_addKI tri_idx3I tri_readCells_ids tri_readCellsI tri_arenaWordsI
   tri_permI tri_nodeHashI tri_selI tri_neqI tri_orAllI tri_trapI tri_callNextI climbSrc_eq sub_maskOf tri_climbProg
 
+/-! ## Along the chain: the queue climb `qrun` -/
+
+/-- Queue item `j`: the node index and the digest in the four cells from `pQ + 4 j`. -/
+def itemAt (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (j : Nat) : Item :=
+  ((cellWord H (pQ + BitVec.ofNat 64 (4 * j)) 0).toNat, dig6 fun k => cellWord H (pQ + BitVec.ofNat 64 (4 * j)) (1 + k))
+
+/-- The queue from head `hp` to tail `tp`. -/
+def climbQ (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) : List Item :=
+  (List.range (tp - hp)).map fun i => itemAt H pQ (hp + i)
+
+/-- Sibling `j`: the digest in the three cells from `pSib + 3 j`. -/
+def sibAt (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (j : Nat) : Bytes :=
+  dig6 fun k => cellWord H (pSib + BitVec.ofNat 64 (3 * j)) k
+
+/-- The siblings from position `sp` to the count `nsib`. -/
+def sibsOf (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) : List Bytes :=
+  (List.range (nsib - sp)).map fun i => sibAt H pSib (sp + i)
+
+/-- The levels the queue's nodes still climb: the sum of their indices' logarithms. -/
+def phi (Q : List Item) : Nat := (Q.map fun x => Nat.log2 x.1).sum
+
+theorem climbQ_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp < tp) :
+    climbQ H pQ hp tp = itemAt H pQ hp :: climbQ H pQ (hp + 1) tp := by
+  unfold climbQ
+  rw [show tp - hp = (tp - (hp + 1)) + 1 by omega, List.range_succ_eq_map, List.map_cons, List.map_map]
+  simp only [Nat.add_zero]
+  congr 1
+  apply List.map_congr_left
+  intro i _
+  simp only [Function.comp_apply]
+  congr 1; omega
+
+theorem climbQ_snoc (H : BitVec 64 → BitVec 64 × BitVec 64) (pQ : BitVec 64) (hp tp : Nat) (h : hp ≤ tp) :
+    climbQ H pQ hp (tp + 1) = climbQ H pQ hp tp ++ [itemAt H pQ tp] := by
+  unfold climbQ
+  rw [show tp + 1 - hp = (tp - hp) + 1 by omega, List.range_succ, List.map_append, List.map_singleton]
+  congr 3; omega
+
+theorem sibsOf_cons (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : sp < nsib) :
+    sibsOf H pSib sp nsib = sibAt H pSib sp :: sibsOf H pSib (sp + 1) nsib := by
+  unfold sibsOf
+  rw [show nsib - sp = (nsib - (sp + 1)) + 1 by omega, List.range_succ_eq_map, List.map_cons, List.map_map]
+  simp only [Nat.add_zero]
+  congr 1
+  apply List.map_congr_left
+  intro i _
+  simp only [Function.comp_apply]
+  congr 1; omega
+
+theorem sibsOf_nil (H : BitVec 64 → BitVec 64 × BitVec 64) (pSib : BitVec 64) (sp nsib : Nat) (h : nsib ≤ sp) :
+    sibsOf H pSib sp nsib = [] := by
+  simp [sibsOf, show nsib - sp = 0 by omega]
+
+theorem phi_cons (x : Item) (Q : List Item) : phi (x :: Q) = Nat.log2 x.1 + phi Q := by
+  simp [phi]
+
+theorem phi_append (Q R : List Item) : phi (Q ++ R) = phi Q + phi R := by
+  simp [phi, List.sum_append]
+
+theorem log2_half (n : Nat) (h : 2 ≤ n) : Nat.log2 (n / 2) + 1 = Nat.log2 n := by
+  rw [Nat.log2_def n]; simp [h]
+
+theorem shl2_ofNat (x : BitVec 64) : x <<< 2 = BitVec.ofNat 64 (4 * x.toNat) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, Nat.mul_comm]
+
+theorem idx3_ofNat (x : BitVec 64) : (x <<< 1) + x = BitVec.ofNat 64 (3 * x.toNat) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq, BitVec.toNat_add]
+  omega
+
+theorem ofNat4_succ (j : Nat) : BitVec.ofNat 64 (4 * j) + 4#64 = BitVec.ofNat 64 (4 * (j + 1)) := by
+  rw [Nat.mul_succ, BitVec.ofNat_add]
+
+/-- **What the chain gives a status-`0` lane** on head `a0`, tail `a1` and carried words `cs`: when the
+queue from head to tail is nonempty, its node indices are at least `2` and at least the half, its
+tail with its levels fits below `2 ^ 64`, and the level with the half below `2 ^ 63`, the queue climb
+from the lane's level and half on the queue and the siblings from its position ends at the stage's
+root with every sibling consumed. -/
+def ClimbG (H : BitVec 64 → BitVec 64 × BitVec 64) (tree rootPos : Nat) (a0 a1 : BitVec 64)
+    (cs : List (BitVec 64)) : Prop :=
+  a0.toNat < a1.toNat →
+  (∀ x ∈ climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat, 2 ≤ x.1 ∧ (cs.getD 5 0#64).toNat ≤ x.1) →
+  a1.toNat + phi (climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat) < 2 ^ 64 →
+  (cs.getD 4 0#64).toNat + (cs.getD 5 0#64).toNat < 2 ^ 63 →
+  ∃ f, qrun tree f (cs.getD 4 0#64).toNat (cs.getD 5 0#64).toNat (climbQ H (cs.getD 1 0#64) a0.toNat a1.toNat)
+    (sibsOf H (cs.getD 2 0#64) (cs.getD 0 0#64).toNat (cs.getD 3 0#64).toNat) =
+      some (dig6 fun k => heapStream H 0#64 (rootPos + k), [])
+
+theorem climb_close {tree lvl half cl ch : Nat} {Q rest : List Item} {S S' : List Bytes} {x : Item} {R : Bytes}
+    (hstep : qstep tree lvl half Q S = some (rest, x, S', cl, ch)) (hfin : x.1 = 1 → x.2 = R ∧ S' = [])
+    (hnext : x.1 ≠ 1 → ∃ f, qrun tree f cl ch (rest ++ [x]) S' = some (R, [])) :
+    ∃ f, qrun tree f lvl half Q S = some (R, []) := by
+  by_cases h1 : x.1 = 1
+  · obtain ⟨h2, h3⟩ := hfin h1
+    exact ⟨1, by simp [qrun, hstep, h1, h2, h3]⟩
+  · obtain ⟨f, hf⟩ := hnext h1
+    exact ⟨f + 1, by simp [qrun, hstep, h1, hf]⟩
+
+theorem toNat_add_small (x : BitVec 64) (k : Nat) (h : x.toNat + k < 2 ^ 64) :
+    (x + BitVec.ofNat 64 k).toNat = x.toNat + k := by
+  rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : k < 2 ^ 64), Nat.mod_eq_of_lt h]
+
+#assert_std_axioms climbQ_cons climbQ_snoc sibsOf_cons sibsOf_nil phi_cons phi_append log2_half shl2_ofNat
+  idx3_ofNat ofNat4_succ
+
 end PanZk.Zkvm.TransparentOpeningClimb
