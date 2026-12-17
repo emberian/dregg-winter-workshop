@@ -15,7 +15,7 @@ try {
     args:["--host-resolver-rules=MAP localhost 127.0.0.1"]});
   const open=async seed=>{
     const page=await browser.newPage();
-    await page.goto(vite.resolvedUrls.local[0]+"#lab");
+    await page.goto(vite.resolvedUrls.local[0]+"#lab/prover");
     const owner=await page.evaluate(async seed=>{
       const {VaultWasm}=await import("/src/vault.ts");
       const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");

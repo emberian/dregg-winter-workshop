@@ -16,8 +16,14 @@ try {
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
-  await page.goto(url + "#lab");
-  await page.getByRole("link", { name: "Operator selection" }).click();
+  // The role traces are Inference's experiments: the lab lists only those.
+  await page.goto(url + "#lab/roles/projection");
+  await page.locator("#lab-view .lab-tool").waitFor();
+  assert.equal(await page.locator('.df-nav a[aria-current="page"]').textContent(), "Inference");
+  assert.equal(await page.locator('.df-tabs a[aria-current="page"]').textContent(), "Under the hood");
+  assert.deepEqual(await page.locator("#lab-view .lab-index a").allTextContents(),
+    ["Operator selection", "Encrypted projection", "PayWord settlement", "Inference status"]);
+  await page.locator("#lab-view .lab-index").getByRole("link", { name: "Operator selection" }).click();
   const panel = page.locator("#lab-view .lab-tool");
   const seed = panel.getByLabel(/Seed/);
   const ticks = panel.getByLabel(/Ticks/);
@@ -40,7 +46,7 @@ try {
   };
 
   await execute("market", { seed: 7 });
-  await page.getByRole("link", { name: "Encrypted projection" }).click();
+  await page.locator("#lab-view .lab-index").getByRole("link", { name: "Encrypted projection" }).click();
   await panel.getByRole("heading", { name: "Encrypted projection" }).waitFor();
   await seed.fill("65535");
   await execute("projection", { seed: 65535 });
