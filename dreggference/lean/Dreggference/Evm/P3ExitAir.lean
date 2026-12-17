@@ -197,8 +197,8 @@ private def initTranscript (wallet : Bool) :=
   pre 4,
   seqList (tag.zipIdx.map fun (word,i) =>
     put (state+32*i) (c word)),
-  calldataCopy (c (state + if wallet then 267 else 269)) (c 0) (c (if wallet then 384 else 200)),
-  put state (digest (c (if wallet then 651 else 469))),
+  calldataCopy (c (state + if wallet then 266 else 268)) (c 0) (c (if wallet then 384 else 200)),
+  put state (digest (c (if wallet then 650 else 468))),
   pre 5]
 
 -- The PCS consumes the selector first, then variables 19 down to 0.
