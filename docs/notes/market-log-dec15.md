@@ -6,6 +6,8 @@
 
 ## Forelog
 
+[Dark coordination after the preprint](dark-coordination-forelog.md) follows the policy and dispatch research. The tests below concern the paid-service implementation.
+
 **[The two-provider restart is working locally](market-disruption.md).** The child takes over after transfer, refuses a delayed competing payment and earns the successor's first tick. A second controller reopens the updated history and completes the purchase. The native CLI still uses a dedicated lease. A shared private publication directory and the trusted parent remain necessary for the multi-provider exercise.
 
 **The new question is who can move a handoff forward when one controller has stale files.** A shared [portal decision](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs) now selects one successor before donor retirement. The market receiver names a predecessor by its scope and donor lease. The winning grant commits to the paid boundary and recipient. A retry with an older donor copy competes for the same record. A retired donor needs positive readback of the original decision. The service example checks the retained assignment before requesting work and again before payment.
