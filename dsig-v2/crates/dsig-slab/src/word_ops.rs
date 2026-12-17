@@ -6062,7 +6062,7 @@ mod tests {
         let co = WordAndCo::new(&layout, "chacha", &sys).unwrap();
         let mut data = vec![0u64; layout.words()];
         co.fill(&layout, &witness, &mut data);
-        harness::run(&layout, &data, &co, Cheat::default()).unwrap();
+        harness::run(&layout, &data, &co, Variant::default()).unwrap();
 
         // Flipping a bit in any intermediate sum, keystream, or ciphertext word must be rejected!
         for bad_word in [ch_layout.intermediates[17], ch_layout.keystream[3], ch_layout.ciphertext[7]] {
@@ -6072,7 +6072,7 @@ mod tests {
             let mut bad_data = vec![0u64; layout.words()];
             co.fill(&layout, &bad_w, &mut bad_data);
             assert!(
-                harness::run(&layout, &bad_data, &co, Cheat::default()).is_err(),
+                harness::run(&layout, &bad_data, &co, Variant::default()).is_err(),
                 "corrupted word {bad_word} must be rejected"
             );
         }
@@ -7032,7 +7032,7 @@ mod tests {
         let co = WordAndCo::new(&layout, "w", &zk_sys).unwrap();
         let mut data = vec![0u64; layout.words()];
         co.fill(&layout, &witness, &mut data);
-        harness::run(&layout, &data, &co, Cheat::default()).unwrap();
+        harness::run(&layout, &data, &co, Variant::default()).unwrap();
 
         // Tamper one bit in the last block instance -> rejected!
         let mut bad_w = witness;
@@ -7040,14 +7040,14 @@ mod tests {
         assert!(!zk_sys.eval_check(&bad_w));
         let mut bad_data = vec![0u64; layout.words()];
         co.fill(&layout, &bad_w, &mut bad_data);
-        assert!(harness::run(&layout, &bad_data, &co, Cheat::default()).is_err());
+        assert!(harness::run(&layout, &bad_data, &co, Variant::default()).is_err());
     }
 
     // --------------------------------------------------------------------------------------------
     // The transparent word coprocessors in the hiding mode (`crate::hidden`)
     // --------------------------------------------------------------------------------------------
 
-    use crate::hidden::harness::{self, Cheat};
+    use crate::hidden::harness::{self, Variant};
 
     /// The 5-word system of the SIMD test: a 32-bit pair addition and one shifted AND.
     fn add_shift_system() -> WordSystem {
@@ -7139,7 +7139,7 @@ mod tests {
         };
         {
             let (layout, table, co) = one_lane(&sys, 1);
-            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
+            let proof = harness::run(&layout, &table, &co, Variant::default()).unwrap_or_else(|e| panic!("{e}"));
             let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
             assert_eq!((sent.len(), 1), (co.hidden_shape(&layout).sends, co.hidden_shape(&layout).products));
             assert_eq!((proof.products.len(), proof.cross.len(), proof.opened.len()), (1, 1, 1));
@@ -7147,7 +7147,7 @@ mod tests {
             assert_eq!(proof.inner.to_bytes().len(), plain);
 
             let (layout, table, co) = sixteen_lanes(&sys, 2);
-            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
+            let proof = harness::run(&layout, &table, &co, Variant::default()).unwrap_or_else(|e| panic!("{e}"));
             let sent = sent_one(&proof.inner.outer, &proof.inner.finals, &proof.inner.inner, proof.inner.seg_val);
             assert_eq!(sent.len(), co.hidden_shape(&layout).sends);
             assert_eq!(proof.products.len(), 1);
@@ -7155,7 +7155,7 @@ mod tests {
             assert_eq!(proof.inner.to_bytes().len(), plain);
 
             let (layout, table, co) = two_regions(&sys, &pair, 3);
-            let proof = harness::run(&layout, &table, &co, Cheat::default()).unwrap_or_else(|e| panic!("{e}"));
+            let proof = harness::run(&layout, &table, &co, Variant::default()).unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(sent_ragged(&proof.inner).len(), co.hidden_shape(&layout).sends);
             assert_eq!((proof.products.len(), co.hidden_shape(&layout).products), (2, 2));
             let plain = plain_bytes(&layout, &table, &|bits, t| co.prove(bits, &mut XofRng::from_seed([1; 32]), t).unwrap().0.to_bytes().len());
@@ -7164,7 +7164,7 @@ mod tests {
     }
 
     /// A table with one false row, on each coprocessor and both openings
-    /// ([`harness::refusals`]): the honest prover refuses it; a prover that skips the outer final
+    /// ([`harness::false_table_outcomes`]): the honest prover refuses it; a prover that skips the outer final
     /// check (check `0` of each verifier: the gate `A B + C` at the outer point) is refused at the
     /// opening; with that check skipped by both parties the false table is accepted; and a prover
     /// that makes every check and goes on is refused by the verifier.
@@ -7174,16 +7174,16 @@ mod tests {
 
         let (layout, mut table, co) = one_lane(&sys, 4);
         flip(&mut table, co.bit_position(&layout, 4, 37));
-        harness::refusals(&layout, &table, &co, 0);
+        harness::false_table_outcomes(&layout, &table, &co, 0);
 
         let (layout, mut table, co) = sixteen_lanes(&sys, 5);
         flip(&mut table, co.bit_position(&layout, 15, 2, 11));
-        harness::refusals(&layout, &table, &co, 0);
+        harness::false_table_outcomes(&layout, &table, &co, 0);
 
         // The lie is in the small region; the shared outer zerocheck carries it.
         let (layout, mut table, co) = two_regions(&sys, &pair, 6);
         flip(&mut table, co.bit_position(&layout, 1, 0, 3, 5));
-        harness::refusals(&layout, &table, &co, 0);
+        harness::false_table_outcomes(&layout, &table, &co, 0);
     }
 
     /// A hiding proof binds what it sends: one padded element changed after proving (a round
@@ -7202,7 +7202,7 @@ mod tests {
             ("a product's opened value", &|p| p.opened[0] += BinExt::ONE),
         ];
         for (what, change) in changes {
-            let verdict = harness::run_tampered(&layout, &table, &co, Cheat::default(), change).map(|_| ()).unwrap_err();
+            let verdict = harness::run_changed(&layout, &table, &co, Variant::default(), change).map(|_| ()).unwrap_err();
             assert!(verdict.starts_with("finish: "), "{what}: {verdict}");
         }
     }

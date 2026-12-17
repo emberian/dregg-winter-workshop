@@ -1226,7 +1226,7 @@ mod tests {
 
     #[test]
     fn self_shout_co_runs_hiding_across_all_pcs_modes_and_tuples() {
-        use crate::hidden::harness::{self, Cheat};
+        use crate::hidden::harness::{self, Variant};
 
         for (base, log_k, log_n, vbv, tw) in [
             (ShoutDigitBase::Base4, 4, 3, 6, 1),
@@ -1258,10 +1258,10 @@ mod tests {
             let wa = fill_pair(0x31 ^ (tw as u8));
             let wb = fill_pair(0x79 ^ (tw as u8));
 
-            let proof = harness::run(&layout, &wa, &co, Cheat::default())
+            let proof = harness::run(&layout, &wa, &co, Variant::default())
                 .unwrap_or_else(|e| panic!("{base:?} tw={tw}: {e}"));
             assert_eq!(self_shout_sent_in_order(proof.inner()).len(), co.hidden_shape(&layout).sends);
-            let err = harness::run_tampered(&layout, &wa, &co, Cheat::default(), &|p| {
+            let err = harness::run_changed(&layout, &wa, &co, Variant::default(), &|p| {
                 p.tamper_for_test(|inner, _, _, _| inner.t_val ^= BinExt::ONE);
             })
             .unwrap_err();
@@ -1274,7 +1274,7 @@ mod tests {
             let mut bad = wa.clone();
             let qbit = co.tuple_val_bit_position(&layout, 1, tw - 1, 7);
             bad[qbit / 64] ^= 1 << (qbit % 64);
-            harness::refusals(&layout, &bad, &co, 0);
+            harness::false_table_outcomes(&layout, &bad, &co, 0);
         }
     }
 }

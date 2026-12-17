@@ -1826,7 +1826,7 @@ mod tests {
 
     #[test]
     fn channel_co_runs_hiding_under_uniform_with_two_witnesses() {
-        use crate::hidden::harness::{self, Cheat};
+        use crate::hidden::harness::{self, Variant};
         use crate::zk::assert_hiding;
 
         // Compile-time witness that `HiddenProof<ChannelProof>` satisfies `HidingProof`.
@@ -1876,7 +1876,7 @@ mod tests {
 
         // 1. Honest hiding roundtrip under `ZKU1`.
         let shape = co.hidden_shape(&layout);
-        let proof = harness::run(&layout, &table_a, &co, Cheat::default())
+        let proof = harness::run(&layout, &table_a, &co, Variant::default())
             .expect("ChannelCo hiding Uniform roundtrip");
         assert_eq!(proof.added_bytes(), 3 * shape.products * BIN_EXT_BYTES);
 
@@ -1890,7 +1890,7 @@ mod tests {
             ("seg_val", &|p| p.tamper_for_test(|inn, _, _, _| inn.recv[0].seg_val ^= BinExt::ONE)),
         ];
         for (name, tamper) in tampers {
-            let err = harness::run_tampered(&layout, &table_a, &co, Cheat::default(), tamper)
+            let err = harness::run_changed(&layout, &table_a, &co, Variant::default(), tamper)
                 .expect_err(&format!("tampered {name} must be rejected"));
             assert!(err.starts_with("finish: "), "{name}: {err}");
         }
@@ -1898,11 +1898,11 @@ mod tests {
         // 3. Witness refusals: check 0 is `emit_total + recv_total == 0` (`ProductMismatch`).
         let mut bad_payload = table_a.clone();
         bad_payload[layout.word_range(seg_r0).start + (6 << 2) + 2] ^= 1 << 17;
-        harness::refusals(&layout, &bad_payload, &co, 0);
+        harness::false_table_outcomes(&layout, &bad_payload, &co, 0);
 
         let mut bad_drop = table_a.clone();
         bad_drop[layout.word_range(seg_r0).start + (5 << 2)] = 0;
-        harness::refusals(&layout, &bad_drop, &co, 0);
+        harness::false_table_outcomes(&layout, &bad_drop, &co, 0);
 
         // 4. Two-witness view-equivalence under shifted uniform pads (`one_view_two_witnesses`).
         let sent_in_order = |p: &ChannelProof| {
