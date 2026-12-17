@@ -1,4 +1,5 @@
 import Dsig.Verifier.WordRowsCSound
+import Dsig.Verifier.WordRowsCEval
 import Dsig.Verifier.WiringCRecord
 
 /-! # The compiled word-row weights as straight-line programs
@@ -506,7 +507,28 @@ theorem recordRowDot_eval {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UI
   simp only [List.map_nil] at e
   exact (linearize_getD I _ _).trans ((top_hom hH _).trans (congrArg _ e))
 
+/-- **The recorded row weight is `WordSys.rowDot`.** For words the receiver accepts (`WordsOk`,
+    the compiled `wordsOk`; row variables below 64, `WordRowsEval::new`'s check) and every point
+    `x = τ_i ++ r_i` with both halves of the row variables' length, replaying the program
+    recorded at the statement's own row variables gives `(decode w).rowDot τ_i r_i`
+    (`WordRowsCEval.rowDotAt_eq` carried through `recordRowDot_eval`). Hypotheses: `hw`, `hrv`
+    (the receiver's checks on the words), `hp` (the caller's point), `AtPoint I x`. -/
+theorem recordRowDot_spec {I : Interp F} {x : List F} (hI : AtPoint I x) (w : UInt64 → UInt64)
+    (hw : WordRowsCWords.WordsOk w) (hrv : (rowVarsOf (TreeOf w)).toNat < 64) (τI rI : List F)
+    (hp : x = τI ++ rI ∧ τI.length = (WordRowsCWords.decode w).rowVars ∧
+      rI.length = (WordRowsCWords.decode w).rowVars) :
+    (replay I (recordRowDot w (rowVarsOf (TreeOf w))).1).getD (recordRowDot w (rowVarsOf (TreeOf w))).2
+        CommRingOps.zero = (WordRowsCWords.decode w).rowDot τI rI := by
+  have hH := evalHom hI w
+  have hr := rowVarsOf_hom hH
+  rw [recordRowDot_eval hI w, rowDotVal, hr]
+  rw [hr] at hrv
+  obtain ⟨tl, e1, e2⟩ := WordRowsCEval.rowDotAt_eq (env := envAt x w) hw hrv τI rI hp [] (by simp)
+  rw [e1]
+  simp only [List.nil_append] at e2 ⊢
+  exact e2
+
 #assert_std_axioms weightAt_hom constAt_hom rowDotAt_hom rowVarsOf_hom recordWeight_eval recordConst_eval
-  recordRowDot_eval
+  recordRowDot_eval recordRowDot_spec
 
 end Dsig.Verifier.WordRowsCRecord

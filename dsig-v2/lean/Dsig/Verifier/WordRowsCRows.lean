@@ -87,9 +87,24 @@ theorem rowDotRows_spec (w : UInt64 → UInt64) (rv : UInt64)
   rw [rowDotRows, rows_slots ps hd hone inp maxT n0 _ h]
   exact @recordRowDot_eval F (lawful F) _ x (slotInterp_at inp x hx) w rv
 
+/-- **The rows compute `WordSys.rowDot`.** On a table on which the rows of the row weight,
+    recorded at the statement's own row variables, hold and the coordinate slots hold
+    `τ_i ++ r_i`, the result register's form is `(decode w).rowDot τ_i r_i`. Hypotheses as
+    `WordRowsCRecord.recordRowDot_spec`, with the `BinExt320` reading. -/
+theorem rowDotRows_eq (w : UInt64 → UInt64) (hw : WordRowsCWords.WordsOk w)
+    (hrv : (rowVarsOf (TreeOf w)).toNat < 64) (τI rI : List F)
+    (hp : x = τI ++ rI ∧ τI.length = (WordRowsCWords.decode w).rowVars ∧
+      rI.length = (WordRowsCWords.decode w).rowVars)
+    (h : AllHold (d := d) (w := seg) (ps := ps) (rowDotRows w (rowVarsOf (TreeOf w)) inp maxT n0).rows.toList) :
+    fval d seg ((rowDotRows w (rowVarsOf (TreeOf w)) inp maxT n0).forms.getD
+        (recordRowDot w (rowVarsOf (TreeOf w))).2 Form.zero) =
+      @WordRowsSpec.WordSys.rowDot F (lawful F) (WordRowsCWords.decode w) τI rI := by
+  rw [rowDotRows, rows_slots ps hd hone inp maxT n0 _ h]
+  exact @recordRowDot_spec F (lawful F) _ x (slotInterp_at inp x hx) w hw hrv τI rI hp
+
 end spec
 
-#assert_std_axioms weightRows_spec constRows_spec rowDotRows_spec
+#assert_std_axioms weightRows_spec constRows_spec rowDotRows_spec rowDotRows_eq
 
 /-! ## Cost on `WordRowsSpec`'s `tiny` -/
 
@@ -104,6 +119,8 @@ def tinyWords : List UInt64 :=
 def tinyW (i : UInt64) : UInt64 := tinyWords.getD i.toNat 0
 
 #guard rowVarsOf (TreeOf tinyW) == 4
+#guard wordsOk (TreeOf tinyW)
+#guard (WordRowsCWords.decode tinyW).rowVars == 4 && (WordRowsCWords.decode tinyW).wordVars == 4
 
 /-- Steps, products and sums of a program. -/
 def counts (p : Array Step) : Nat × Nat × Nat :=
