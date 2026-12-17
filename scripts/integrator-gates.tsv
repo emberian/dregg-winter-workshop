@@ -92,15 +92,10 @@ sp-leanverifier	dsig-sheetpan	lib	-	lean_target_rows_equal_the_hand_rows lean_pi
 sp-leanverifier	dsig-sheetpan	test:cycle	-	mixer_cycle_registration_digests	light	-	--nocapture
 sp-leanverifier	dsig-sheetpan	test:lean_pieces	-	-	light	-	-
 sp-ssp1	dsig-sheetpan	test:counter_receipt	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-ssp1	dsig-sheetpan	test:counter_receipt	-	env	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:permutation	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-ssp1	dsig-sheetpan	test:permutation	-	env	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:transition	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-ssp1	dsig-sheetpan	test:transition	-	env	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	dsig-sheetpan	test:transition_capacity	-	-	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-ssp1	dsig-sheetpan	test:transition_capacity	-	env	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 sp-ssp1	panzk-zkvm	lib	-	word_ivc::tests spined::transition	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
-sp-ssp1	panzk-zkvm	lib	-	word_ivc::tests spined::transition env	light	DSIG_THREADS=4 RAYON_NUM_THREADS=4	--nocapture
 wibe	dreggference-sdk	test:mesh_release	-	role_and_two_seats_deliver_one_bounded_delegation vm_and_role_keys_agree_on_canonical_scopes	light	-	-
 wibe	dsig-dark-coord	lib	-	authmesh_gate	light	-	-
 pyret-g2	dreggference-sdk	test:personal_continuation	-	fill_evidence_on_local_osaka	heavy	-	--ignored --exact --nocapture
