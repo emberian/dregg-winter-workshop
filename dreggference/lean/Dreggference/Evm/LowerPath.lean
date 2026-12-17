@@ -6,12 +6,25 @@ import Dreggference.Evm.SymPath
 # One path of a lifted contract as a word circuit
 
 `lowerPath` builds the circuit of one path of a lifted tree. Its public words are, four per
-256-bit word and in this order: the path's atoms (call data words, context words and the words
-observed from state-reading instructions and calls), the keys of the storage words it reads at
-entry, those storage words, and its outputs (each write's key and value in order, then the
-returned words). The circuit computes every Keccak-256 the path needs, checks each storage key it
-publishes against the key the path reads, checks every branch condition and guard the path
-takes, and checks that each published output is what the path computes.
+256-bit word, in sections in this order (`PathSpec.offAtoms` and the offsets after it):
+
+* atoms, `nb` of them: call data words, context words, the words observed from state-reading
+  instructions and calls, return data sizes and words (`plan.base`);
+* record keys, `nl`: the recipient's storage keys the path touches, every `SLOAD` and `SSTORE`
+  key first in path order (`plan.loads`);
+* record reads, `nl`: the storage word at each record key at entry;
+* outputs, `outs.length`: each write's key and value in order, then the returned words;
+* record writes, `fins.length`: the storage word at each record key after the path's writes
+  (`fins`, the final store read at the key; the entry word where the path does not write it).
+
+So record `j` is (key, word at entry, word after the path) at words `nb + j`, `nb + nl + j` and
+`nb + 2 nl + outs.length + j`: one record per touched key, which is the form the block's
+read/write table takes (`BlockTable.Rec`). Two records whose keys are equal in a run have equal
+reads and equal writes (they read one function at one key).
+
+The circuit computes every Keccak-256 the path needs, checks each storage key it publishes
+against the key the path reads, checks every branch condition and guard the path takes, and
+checks that each published output and record write is what the path computes.
 
 A guard `obs i = e` for an observation `i` that no instruction of the path binds is the
 lifter's way of naming a shared subterm (`PathSpec.defs`): the circuit lowers `e` once and uses
@@ -140,13 +153,17 @@ structure PathSpec where
   /-- The conditions the circuit checks: branch directions and the other guards. -/
   conds : List (Expr × Bool)
   outs : List Expr
+  /-- The record writes: the storage word after the path at each record key. -/
+  fins : List Expr := []
   deriving DecidableEq
 
 def PathSpec.size (P : PathSpec) : Nat :=
-  4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length)
+  4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length)
 
 def PathSpec.nb (P : PathSpec) : Nat := P.plan.base.length
 def PathSpec.nl (P : PathSpec) : Nat := P.plan.loads.length
+/-- The first word of the record writes. -/
+def PathSpec.nf (P : PathSpec) : Nat := P.nb + 2 * P.nl + P.outs.length
 
 /-- The path circuit's rows after its public words `pub`. One memo serves the whole path: the
 definitions, the conditions, the outputs and the storage keys, so a subterm they share is
@@ -157,7 +174,8 @@ def pathBodyH (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size × List Di
   let m2 ← checkConds L m1 P.conds
   let m3 ← checkOuts L m2 (mkIns pub.words (P.nb + 2 * P.nl) P.outs)
   let m4 ← checkOuts L m3 (L.map fun (k, kc, _) => (k, kc))
-  return (pub, m4.hints)
+  let m5 ← checkOuts L m4 (mkIns pub.words P.nf P.fins)
+  return (pub, m5.hints)
 
 /-- The rows; `pathBodyH` also returns the division hints a prover needs for the witness. -/
 def pathBody (P : PathSpec) (pub : WVec P.size) : SlabM (WVec P.size) := do
@@ -305,12 +323,14 @@ structure PathConcl (w : Nat → BitVec 64) (env : Env) (P : PathSpec) (pub : Li
   keys : ∀ k kc vc, (k, kc, vc) ∈ mkLoads pub P.nb (P.nb + P.nl) P.plan.loads →
     linsVal w kc = (k.eval env).toNat
   outs : ∀ e c, (e, c) ∈ mkIns pub (P.nb + 2 * P.nl) P.outs → linsVal w c = (e.eval env).toNat
+  fins : ∀ e c, (e, c) ∈ mkIns pub P.nf P.fins → linsVal w c = (e.eval env).toNat
 
 theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
     (pub : WVec P.size) (env : Env) (hyp : PathHyp w env P pub.words) :
     SlabSound w (pathBodyH P pub) (fun _ => PathConcl w env P pub.words) := by
   have hlen : pub.words.length = P.size := pub.len_eq
-  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length) := rfl
+  have hsize : P.size = 4 * (P.nb + 2 * P.nl + P.outs.length + P.fins.length) := rfl
+  have hnf : P.nf = P.nb + 2 * P.nl + P.outs.length := rfl
   have hnl : P.nl = P.plan.loads.length := rfl
   have hL : LoadsHold w env (mkLoads pub.words P.nb (P.nb + P.nl) P.plan.loads) := by
     intro k kc vc hm
@@ -324,9 +344,14 @@ theorem lowerPath_bodyH_sound (w : Nat → BitVec 64) (P : PathSpec)
   apply (checkOuts_sound w env _ hL m2 hm2 _ ?_).step
   · intro m3 ⟨houts, hm3, _⟩
     apply (checkOuts_sound w env _ hL m3 hm3 _ ?_).step
-    · intro _ ⟨hkeys, _, _⟩
-      refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, houts⟩
-      exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
+    · intro m4 ⟨hkeys, hm4, _⟩
+      apply (checkOuts_sound w env _ hL m4 hm4 _ ?_).step
+      · intro _ ⟨hfins, _, _⟩
+        refine SlabSound.pure w _ ⟨hconds, fun k kc vc hm => ?_, houts, hfins⟩
+        exact hkeys k kc (List.mem_map.mpr ⟨(k, kc, vc), hm, rfl⟩)
+      · intro e c hm
+        obtain ⟨j, hj, hcj, _⟩ := mem_mkIns hm
+        rw [hcj]; apply chunk_length; rw [hlen, hsize]; omega
     · intro e c hm
       simp only [List.mem_map, Prod.mk.injEq] at hm
       obtain ⟨⟨k, kc, vc⟩, hmem, rfl, rfl⟩ := hm
@@ -368,13 +393,14 @@ theorem checkConds_noPub (L : Loads) : ∀ (m : Memo) (cs : List (Expr × Bool))
 theorem pathBody_noPub (P : PathSpec) (pub : WVec P.size) : NoPub (pathBody P pub) :=
   NoPub.bind (NoPub.bind (defsPass_noPub _ _ _) fun _ => NoPub.bind (checkConds_noPub _ _ _) fun _ =>
     NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.bind (checkOuts_noPub _ _ _) fun _ =>
-      NoPub.pure _) fun _ => NoPub.pure _
+      NoPub.bind (checkOuts_noPub _ _ _) fun _ => NoPub.pure _) fun _ => NoPub.pure _
 
 /-- **The path circuit's statement.** Every witness satisfying the circuit publishes words
 `pub` such that, for every environment whose atoms and entry storage agree with the published
 words and whose guard-defined observations are their definitions' values, the path's checked
-conditions hold, the published keys are the keys the path reads, and the published outputs are
-the path's writes and returned words. -/
+conditions hold, the published keys are the keys the path reads, the published outputs are
+the path's writes and returned words, and the published record writes are the path's words
+after its writes. -/
 theorem lowerPath_sound (w : Nat → BitVec 64) (P : PathSpec) :
     SlabSoundPub w (lowerPath P) (fun pub => pub.vals w)
       (fun pub => ∀ env, PathHyp w env P pub.words → PathConcl w env P pub.words) := by

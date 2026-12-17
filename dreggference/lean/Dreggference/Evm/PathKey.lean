@@ -258,6 +258,52 @@ theorem pathKey_sound {feats : List Feature} {code : ByteArray} {sh : Shape}
       rw [hrun] at hag
       exact hag
 
+/-- **A path template's records, for every code and every shape.** If a witness satisfies
+`pathKey feats code sh` with public words `pubIo`, the key was built from a plan `p` whose record
+keys are `p.spec.plan.loads` (every key the path touches, then any other key it reads at entry,
+`recordKeys`) and whose record writes are the path's final store at those keys; and for every
+environment whose call runs `code` and whose words are `pubIo` (`KeyHyp`, which also makes word
+`nb + nl + j` the entry word at record key `j`), word `nb + j` is record key `j` and word
+`nf + j` is the word the path leaves at it.
+
+Who discharges the hypotheses: as for `pathKey_sound`. Where the path ends without calls,
+`path_records` states that these are the frame's storage after its run. -/
+theorem pathKey_records {feats : List Feature} {code : ByteArray} {sh : Shape}
+    {pubIo : List (BitVec 64)} {w : Nat → BitVec 64} (hsat : (pathKey feats code sh).Sat pubIo w) :
+    ∃ p, pathPlan feats code sh = some p ∧
+      p.spec.fins = p.spec.plan.loads.map (fun k => .load p.path.finalStore k) ∧
+      ∀ env : Env, env.ctx.code = code → (∀ f ∈ feats, f.get env.ctx.block.rules.opcodes = true) →
+        KeyHyp p.spec pubIo env →
+        (∀ j k, p.spec.plan.loads[j]? = some k → pubNat pubIo (p.spec.nb + j) = (k.eval env).toNat) ∧
+        (∀ j k, p.spec.plan.loads[j]? = some k →
+          pubNat pubIo (p.spec.nf + j) = (p.path.finalStore.eval env (k.eval env)).toNat) := by
+  unfold pathKey at hsat
+  cases hp : pathPlan feats code sh with
+  | none => rw [hp] at hsat; exact absurd hsat (noKey_unsat pubIo w)
+  | some p =>
+    rw [hp] at hsat
+    obtain ⟨_, hw, _, hspec⟩ := pathPlan_spec hp
+    have hfins : p.spec.fins = p.spec.plan.loads.map (fun k => .load p.path.finalStore k) := by
+      rw [hspec]; rfl
+    refine ⟨p, rfl, hfins, ?_⟩
+    intro env _ _ hyp
+    have hcs : CondsCover p.spec p.conds := hspec ▸ specOf_cover p.conds p.path
+    obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w p.spec) hsat
+    generalize ((lowerPath p.spec).run SlabSt.empty).1 = pub at hpub hP
+    have hvals : pubIo = pub.words.map (·.val w) := hpub
+    subst hvals
+    obtain ⟨_, hconc⟩ := path_run_concl hw p.spec hcs pub.words pub.len_eq hP env hyp.defs
+      hyp.atoms hyp.reads
+    refine ⟨fun j k hj => ?_, fun j k hj => ?_⟩
+    · rw [← linsVal_chunk w pub.words]
+      exact hconc.keys k _ _ (mkLoads_of_get (vs := p.spec.nb + p.spec.nl) hj)
+    · have hf : p.spec.fins[j]? = some (.load p.path.finalStore k) := by
+        rw [hfins, List.getElem?_map, hj]; rfl
+      have h2 := hconc.fins _ _ (mkIns_of_get (i := p.spec.nf) hf)
+      simp only [Expr.eval] at h2
+      rw [← linsVal_chunk w pub.words]
+      exact h2
+
 /-! ## Definitions in order -/
 
 mutual
@@ -422,6 +468,7 @@ theorem defsHold_withDefs : ∀ (env : Env) (defs : List (Nat × Expr)), defsOrd
       rw [if_pos rfl]
     · exact defsHold_withDefs env1 rest hrest i' e' h
 
-#assert_std_axioms codeTable_reads keyCfg_holds noKey_unsat pathKey_sound defsHold_withDefs
+#assert_std_axioms codeTable_reads keyCfg_holds noKey_unsat pathKey_sound pathKey_records
+  defsHold_withDefs
 
 end Dreggference.Evm.Sym

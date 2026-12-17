@@ -62,6 +62,43 @@ def Tree.allWrites : Tree → List (Expr × Expr)
   | .sstore key v k => (key, v) :: k.allWrites
   | _ => []
 
+/-- The recipient's storage keys a branch-free path touches: its `SLOAD` and `SSTORE` keys, in
+path order. -/
+def Tree.touched : Tree → List Expr
+  | .charge _ k | .log _ _ k | .eff _ _ _ k | .extcopy _ _ _ k | .call _ _ _ _ _ _ k => k.touched
+  | .sload key k => key :: k.touched
+  | .sstore key _ k => key :: k.touched
+  | _ => []
+
+theorem Tree.mem_touched_of_write : ∀ {t : Tree} {k v : Expr}, (k, v) ∈ t.allWrites → k ∈ t.touched
+  | .charge _ t, _, _, h | .log _ _ t, _, _, h | .eff _ _ _ t, _, _, h | .extcopy _ _ _ t, _, _, h
+  | .call _ _ _ _ _ _ t, _, _, h => Tree.mem_touched_of_write (t := t) h
+  | .sload _ t, _, _, h => List.mem_cons_of_mem _ (Tree.mem_touched_of_write (t := t) h)
+  | .sstore key v' t, k, v, h => by
+    simp only [Tree.allWrites, List.mem_cons, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl⟩ | h
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (Tree.mem_touched_of_write h)
+  | .ret _ _, _, _, h | .revert _ _, _, _, h | .stop, _, _, h | .branch _ _ _, _, _, h
+  | .guard _ _ _, _, _, h | .invalid, _, _, h | .selfdestruct _ _, _, _, h => by cases h
+
+/-- The store after writes, in order, over `h`. -/
+def Store.ofWrites : Store → List (Expr × Expr) → Store
+  | h, [] => h
+  | h, (k, v) :: ws => Store.ofWrites (.write h k v) ws
+
+theorem Store.ofWrites_eval (env : Env) : ∀ (ws : List (Expr × Expr)) (h : Store) (S : U256 → U256),
+    h.eval env = S → (Store.ofWrites h ws).eval env = applyWrites env ws S
+  | [], _, _, hS => hS
+  | (k, v) :: ws, h, S, hS => by
+    apply Store.ofWrites_eval env ws
+    funext x
+    simp only [Store.eval]
+    rw [hS]
+
+/-- The recipient's storage after a branch-free path's writes. -/
+def Tree.finalStore (t : Tree) : Store := Store.ofWrites .init t.allWrites
+
 theorem Tree.ends_of_leaf : ∀ {t : Tree} {x : Ending × Data × Nat}, t.leaf = some x →
     t.ends = some x ∧ t.allWrites = t.writes
   | .charge _ k, _, h | .sload _ k, _, h | .log _ _ k, _, h => Tree.ends_of_leaf (t := k) h
@@ -137,16 +174,54 @@ theorem splitConds_cover (bound : List Nat) (env : Env) : ∀ (dfd : List Nat) (
       · exact splitConds_cover bound env (i :: dfd) cs hc
           (fun i' e' h => hd i' e' (List.mem_cons_of_mem _ h)) x hx
 
+/-- The record keys of a path: every key it touches in path order, then any other key it reads
+at entry. -/
+def recordKeys (t : Tree) (planned : List Expr) : List Expr :=
+  planned.foldl addP (t.touched.foldl addP [])
+
 /-- The circuit spec of a path with conditions `cs` and branch-free tree `t`: the observations
-its guards define, the conditions it checks, its outputs, and the atoms and entry reads of all
-of them, each distinct node planned once. -/
+its guards define, the conditions it checks, its outputs, its records (`recordKeys`, each with
+the word after the path's writes), and the atoms and entry reads of all of them, each distinct
+node planned once. -/
 def specOf (cs : List (Expr × Bool)) (t : Tree) : PathSpec :=
   let outs := outsOf t
   let sp := splitConds t.bound [] cs
   let dfd := sp.1.map Prod.fst
-  let roots := sp.1.map Prod.snd ++ sp.2.map Prod.fst ++ outs
-  { plan := (roots.foldl (fun st e => e.planS dfd st) (({} : Plan), ([] : List Expr))).1,
-    defs := sp.1, conds := sp.2, outs := outs }
+  let roots := sp.1.map Prod.snd ++ sp.2.map Prod.fst ++ outs ++ t.touched
+  let pl := (roots.foldl (fun st e => e.planS dfd st) (({} : Plan), ([] : List Expr))).1
+  let keys := recordKeys t pl.loads
+  { plan := { pl with loads := keys },
+    defs := sp.1, conds := sp.2, outs := outs, fins := keys.map fun k => .load t.finalStore k }
+
+theorem mem_addP {l : List Expr} {x : Expr} (y : Expr) (h : x ∈ l) : x ∈ addP l y := by
+  unfold addP; split
+  · exact h
+  · exact List.mem_append_left _ h
+
+theorem mem_addP_self (l : List Expr) (y : Expr) : y ∈ addP l y := by
+  unfold addP; split
+  · next h =>
+    obtain ⟨z, hz, he⟩ := List.any_eq_true.mp h
+    rw [Expr.beqP_eq, decide_eq_true_eq] at he
+    exact he ▸ hz
+  · exact List.mem_append_right _ List.mem_cons_self
+
+theorem mem_foldl_addP : ∀ (ys : List Expr) {l : List Expr} {x : Expr},
+    (x ∈ l ∨ x ∈ ys) → x ∈ ys.foldl addP l
+  | [], _, _, h => h.elim id (fun h => by cases h)
+  | y :: ys, l, x, h => by
+    rw [List.foldl_cons]
+    apply mem_foldl_addP ys
+    rcases h with h | h
+    · exact Or.inl (mem_addP y h)
+    · rcases List.mem_cons.mp h with rfl | h
+      · exact Or.inl (mem_addP_self l _)
+      · exact Or.inr h
+
+/-- Every key the path touches is a record key. -/
+theorem touched_mem_recordKeys (t : Tree) (planned : List Expr) {k : Expr} (h : k ∈ t.touched) :
+    k ∈ recordKeys t planned :=
+  mem_foldl_addP planned (Or.inl (mem_foldl_addP t.touched (Or.inr h)))
 
 /-- What the checked conditions and the definitions give: every condition of the path. -/
 def CondsCover (P : PathSpec) (cs : List (Expr × Bool)) : Prop :=
@@ -266,7 +341,8 @@ theorem path_run_concl {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
     (hreads : ∀ j, j < P.nl → (env.store (Nat.toU256 (pubNat (pub.map (·.val w)) (P.nb + j)))).toNat =
       pubNat (pub.map (·.val w)) (P.nb + P.nl + j)) :
     (∀ e0, t.run env e0 = t'.run env e0) ∧ PathConcl w env P pub := by
-  have hsize : P.size = 4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length) := rfl
+  have hsize : P.size =
+      4 * (P.plan.base.length + 2 * P.plan.loads.length + P.outs.length + P.fins.length) := rfl
   have hch : ∀ i, linsVal w (chunk pub i) = pubNat (pub.map (·.val w)) i := linsVal_chunk w pub
   have hyp : PathHyp w env P pub := by
     refine ⟨fun e' c hm => ?_, fun k kc vc hm => ?_, hdefs⟩
@@ -347,6 +423,82 @@ theorem path_statement {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t
   have hvals : pubIo = pub.words.map (·.val w) := hpub
   subst hvals
   exact path_statement_of hw P hcs rd houts hleaf pub.words pub.len_eq hP env hdefs hatoms hreads e hst
+
+theorem applyWrites_out (env : Env) : ∀ (ws : List (Expr × Expr)) (S : U256 → U256) (x : U256),
+    (∀ k v, (k, v) ∈ ws → x ≠ k.eval env) → applyWrites env ws S x = S x
+  | [], _, _, _ => rfl
+  | (k, v) :: ws, S, x, h => by
+    simp only [applyWrites]
+    rw [applyWrites_out env ws _ x (fun k' v' hm => h k' v' (List.mem_cons_of_mem _ hm))]
+    rw [if_neg (h k v List.mem_cons_self)]
+
+/-- **An accepted path circuit's records are the run's storage access.** For the circuit of a
+path's spec (`specOf`), with the hypotheses of `path_statement`: the tree's run halts
+exceptionally, or ends as the path's leaf in a state whose storage holds, at each published
+record key, the published record write (`nb + j` and `nf + j`), and the entry word at every key
+that is no record key. With `hreads` (each record read, word `nb + nl + j`, is the entry word at
+its key) this is one record (key, read, write) per touched key, the form of the block's
+read/write table (`BlockTable.Rec`).
+
+Who discharges what: as for `path_statement`; `hsat` is the proof's verification, `hatoms` and
+`hreads` what the verifier checks of the words against the call and the pre-state openings. -/
+theorem path_records {t : Tree} {ds : List Bool} {cs : List (Expr × Bool)} {t' : Tree}
+    (hw : t.walk ds = some (cs, t')) {o : Ending} {d : Data} {n : Nat}
+    (hleaf : t'.leaf = some (o, d, n)) {pubIo : List (BitVec 64)} {w : Nat → BitVec 64}
+    (hsat : (SlabM.build (lowerPath (specOf cs t'))).Sat pubIo w) (env : Env)
+    (hdefs : DefsHold env (specOf cs t').defs)
+    (hatoms : ∀ j e, (specOf cs t').plan.base[j]? = some e → pubNat pubIo j = (e.eval env).toNat)
+    (hreads : ∀ j, j < (specOf cs t').nl →
+      (env.store (Nat.toU256 (pubNat pubIo ((specOf cs t').nb + j)))).toNat =
+        pubNat pubIo ((specOf cs t').nb + (specOf cs t').nl + j))
+    (e : Frame.State) (hst : storeOf env.ctx e = env.store) :
+    (∃ v, t.run env e = .halted v) ∨ ∃ e', t.run env e = o.res ((d.bytes env).take n) e' ∧
+      (∀ j, j < (specOf cs t').nl →
+        storeOf env.ctx e' (Nat.toU256 (pubNat pubIo ((specOf cs t').nb + j))) =
+          Nat.toU256 (pubNat pubIo ((specOf cs t').nf + j))) ∧
+      (∀ x, (∀ j, j < (specOf cs t').nl → x ≠ Nat.toU256 (pubNat pubIo ((specOf cs t').nb + j))) →
+        storeOf env.ctx e' x = env.store x) := by
+  generalize hPdef : specOf cs t' = P at hsat hdefs hatoms hreads ⊢
+  obtain ⟨pl, hloads⟩ : ∃ pl, P.plan.loads = recordKeys t' pl := ⟨_, by rw [← hPdef]; rfl⟩
+  have hfins : P.fins = P.plan.loads.map fun k => .load t'.finalStore k := by rw [← hPdef]; rfl
+  have hcs : CondsCover P cs := hPdef ▸ specOf_cover cs t'
+  obtain ⟨hpub, hP⟩ := SlabM.run_sound (lowerPath_sound w P) hsat
+  generalize ((lowerPath P).run SlabSt.empty).1 = pub at hpub hP
+  have hvals : pubIo = pub.words.map (·.val w) := hpub
+  subst hvals
+  obtain ⟨hrun, hc⟩ := path_run_concl hw P hcs pub.words pub.len_eq hP env hdefs hatoms hreads
+  have hch : ∀ i, linsVal w (chunk pub.words i) = pubNat (pub.words.map (·.val w)) i :=
+    linsVal_chunk w pub.words
+  have hkey : ∀ j k, P.plan.loads[j]? = some k →
+      pubNat (pub.words.map (·.val w)) (P.nb + j) = (k.eval env).toNat := fun j k hj => by
+    rw [← hch]
+    exact hc.keys k _ _ (mkLoads_of_get (vs := P.nb + P.nl) hj)
+  rw [hrun]
+  rcases run_linear env t' hleaf e with h | ⟨e', h, hs⟩
+  · exact Or.inl h
+  · right
+    obtain ⟨_, hwa⟩ := Tree.ends_of_leaf hleaf
+    have hfin : storeOf env.ctx e' = t'.finalStore.eval env := by
+      rw [hs, hst, Tree.finalStore, hwa]
+      exact (Store.ofWrites_eval env _ .init _ rfl).symm
+    refine ⟨e', h, fun j hj => ?_, fun x hx => ?_⟩
+    · have hjl : j < P.plan.loads.length := hj
+      have hget : P.plan.loads[j]? = some P.plan.loads[j] := List.getElem?_eq_getElem hjl
+      have hfget : P.fins[j]? = some (.load t'.finalStore P.plan.loads[j]) := by
+        rw [hfins, List.getElem?_map, hget]; rfl
+      have hf := hc.fins _ _ (mkIns_of_get (pub := pub.words) (i := P.nf) hfget)
+      rw [hch] at hf
+      rw [hkey j _ hget, hf, toU256_toNat, toU256_toNat, hfin]
+      rfl
+    · rw [hfin, Tree.finalStore, Store.ofWrites_eval env _ .init _ rfl]
+      apply applyWrites_out
+      intro k v hkv
+      have hk : k ∈ P.plan.loads := by
+        rw [hloads]; exact touched_mem_recordKeys t' _ (Tree.mem_touched_of_write hkv)
+      obtain ⟨j, hj⟩ := List.mem_iff_getElem?.mp hk
+      have hjl : j < P.nl := (List.getElem?_eq_some_iff.mp hj).1
+      have := hx j hjl
+      rwa [hkey j k hj, toU256_toNat] at this
 
 /-! ## Paths through state reads and calls -/
 
@@ -529,6 +681,6 @@ theorem trace_path_statement {cfg : Cfg} {getOp : Nat → Option Jaune.Op} {jump
     exact run_ends env t' hend _
 
 #assert_std_axioms path_run_concl path_statement_of path_statement run_ends trace_path_statement
-  selfdestruct_ends
+  selfdestruct_ends path_records
 
 end Dreggference.Evm.Sym
