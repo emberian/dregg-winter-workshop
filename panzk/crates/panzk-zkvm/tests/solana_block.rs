@@ -7,11 +7,12 @@
 //! 482,658,396, `consensus/helius/mainnet`); 482,658,242, the first block of the chain, is the one
 //! whose change table Svm's replay exports in a form the bank step's emitter accepts. The
 //! statement the parts add up to is
-//! `SolanaLift.Consensus.Finality.finalized_roots_are_execution`: a receipt over BLAKE3 root records
-//! (what the bank step with tree openings proves, `Solana.OpenStep.stepCircuit_step`) from a
-//! checkpoint, ending at a bank hash that evidence finalizes (`Solana.AlpenglowBlock.run_finalizes`
-//! for a certificate the receiver checks), states exactly the account images Svm's execution of
-//! the blocks changed.
+//! `SolanaLift.Consensus.Finality.received_roots_are_execution`: when Votor's receiver
+//! (`receive (runChecks w)`, the certificate and the BlockId opening) returns a target, a receipt
+//! over BLAKE3 root records (what the bank step with tree openings proves,
+//! `Solana.OpenStep.stepCircuit_step`) from an opening of the checkpoint that ends at the target's
+//! bank hash states exactly the account images Svm's execution of the blocks changed, up to a
+//! SHA-256, lattice or BLAKE3 collision, under `alpenglow_safe`'s premises.
 //!
 //! Each part runs the prover that exists for it, then a receiver built afresh checks the proof
 //! from its own inputs (keys from the epoch's stakes, bits and signature from the footer, `H`
@@ -30,11 +31,13 @@
 //!   over the same 644 voters is the stand-in;
 //! * signatures: `dsig-sidecar/circuits/ed25519_<slot>.wit` (`scripts/emit-all dsig/ed25519-slots`,
 //!   `sidecar-emit ed25519-wire` of the slot's wire); otherwise copies of `ed25519_vectors.wit`;
-//! * bank: `<dir>/<slot>/solana_bank_step.{slcl,vec}` for a directory of `$SOLANA_BLOCK_DIR`
-//!   (`:`-separated), written by `solana-consensus-emit <dir>/<slot> replay block-<slot>.bank`
-//!   (solana-lift/lean) from the `SBNK` export of Svm's replay (persvati,
-//!   `/home/ember/mdpool/solcap/caps/chain2-482658242/banks`): the bank step of the slot's whole
-//!   change table, `Solana.Step.stepCircuit_step`. Otherwise the bank step with tree openings of
+//! * bank: `<dir>/<slot>/solana_bank_step_open.{slcl,vec}` (the tree-opened step,
+//!   `Solana.OpenStep.stepCircuit_step`, the one the theorem reads) or
+//!   `<dir>/<slot>/solana_bank_step.{slcl,vec}` (whole images, `Solana.Step.stepCircuit_step`) for a
+//!   directory of `$SOLANA_BLOCK_DIR` (`:`-separated), written by
+//!   `solana-consensus-emit <dir>/<slot> replay block-<slot>.bank` (solana-lift/lean) from the
+//!   `SBNK` export of Svm's replay (persvati, `/home/ember/mdpool/solcap/caps/chain2-482658242/banks`;
+//!   the export needs the parent's inner hash, SBNK v2, before a step's parent opening holds). Otherwise the bank step with tree openings of
 //!   the captured private Agave bank `fill.json` in `$SOLANA_STEP_DIR` (`solana_lattice_term.rs`),
 //!   priced per compression and scaled to slot 482,658,242's count.
 //!
@@ -419,11 +422,14 @@ fn bank_proof(slcl: &[u8], vec: &[u8]) -> (f64, f64, usize, Option<u64>, Vec<usi
 fn bank(slot: u64, rows: &mut Vec<Row>) {
     let th = threads() as f64;
     let at = |name: &str| from_dirs("SOLANA_BLOCK_DIR", &format!("{slot}/{name}"));
-    if let (Some(slcl), Some(vec)) = (at("solana_bank_step.slcl"), at("solana_bank_step.vec")) {
+    let own = [("solana_bank_step_open", "Solana.OpenStep.stepCircuit_step", "changed chunks opened"), ("solana_bank_step", "Solana.Step.stepCircuit_step", "every image hashed whole")]
+        .into_iter()
+        .find_map(|(stem, st, how)| Some((at(&format!("{stem}.slcl"))?, at(&format!("{stem}.vec"))?, st, how)));
+    if let Some((slcl, vec, statement, how)) = own {
         let (p, v, b, mb, arx, words) = bank_proof(&slcl, &vec);
         rows.push(Row {
             part: "bank: lattice hash and bank hash",
-            statement: "Solana.Step.stepCircuit_step; Solana.BankComplete.bank_iff_key",
+            statement,
             instances: format!("{} compressions {arx:?}", arx.iter().sum::<usize>()),
             status: Status::Proved,
             prove_ms: Some(p),
@@ -431,7 +437,7 @@ fn bank(slot: u64, rows: &mut Vec<Row>) {
             bytes: Some(b),
             peak_mb: mb,
             core_s: p / 1e3 * th,
-            note: format!("the slot's whole change table from Svm's replay, every image hashed whole, {words} words, one proof, Everyday80"),
+            note: format!("the slot's whole change table from Svm's replay, {how}, {words} words, one proof, Everyday80"),
         });
         return;
     }
@@ -506,16 +512,16 @@ fn estimates(txs: usize, sigs: usize, rows: &mut Vec<Row>) {
     rows.push(Row::estimate(
         "PoH entries and signature Merkle roots",
         "PanZk.Solana.PohSlab.segCircuit; PanZk.Solana.MerkleSlab",
-        "about 2,300 SHA-256 compressions".into(),
-        0.8,
-        format!("circuit in Lean, not emitted for a slot; about 0.36 ms a compression ({note})"),
+        format!("about {} SHA-256 compressions (2(2k-1) a k-signature entry, 2 for its mixin)", 4 * sigs),
+        4.0 * sigs as f64 * 0.36e-3,
+        format!("PohSlab.segCircuit with the mixin in circuit (77f9e255b), not emitted for a slot; about 0.36 ms a compression ({note})"),
     ));
     rows.push(Row::estimate(
         "finality: BlockId opening to the bank hash",
         "Solana.AlpenglowBlock.opens",
-        "five data shreds and their FEC-set paths".into(),
-        0.0,
-        "the receiver opens it natively (alpenglow-cert-emit runs Votor.receive (runChecks w)); not in a proof".into(),
+        "about 130 SHA-256 compressions (five shred leaves, their paths, the BlockId tree)".into(),
+        130.0 * 0.36e-3,
+        "the receiver opens it natively (runChecks; alpenglow-cert-emit runs it on the capture); no circuit".into(),
     ));
     rows.push(Row::estimate(
         "chain receipt: the slot as a join leaf, joins",
