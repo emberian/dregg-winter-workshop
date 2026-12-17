@@ -27,8 +27,10 @@ registered relation with those equations, for any function `h` in place of
 the hash, and `Hashed.relation_nil` shows it is `CycleSound.Relation` when
 there are none.
 
-The correspondence between `Lanes.Step` and the rows, links and Keccak
-rows `work::step` emits is the same lowering assumption as for one copy.
+`CycleWork.step_sound` proves that every table satisfying the work
+template `work::step` installs (its word rows, links, Keccak instances and
+statement words) satisfies `Lanes.Step` between the child's pinned frame
+and the statement, with `h` one block of the sponge and `H` the block chain.
 -/
 namespace PanZk.Zkvm.CycleLanes
 open PanZk.Zkvm.CycleSound PanZk.Zkvm.CycleCounter
