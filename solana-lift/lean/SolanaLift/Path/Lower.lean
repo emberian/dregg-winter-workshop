@@ -106,24 +106,24 @@ def compileE (ver : Version) (ins : Inputs) (e : E) : SlabM SlabLin :=
     | _ => pure SlabLin.zero
 termination_by sizeOf e
 
-/-- The expressions `compileE` lowers, given the held words `ins`. -/
-def Supported (ins : Inputs) : E → Bool
+/-- The expressions `compileE` lowers when the expressions in `keys` are held. -/
+def Supported (keys : List E) : E → Bool
   | .k _ => true
-  | e@(.rd wd o) => (ins.find e).isSome || (bytesFrom ins o wd.bytes.toNat).isSome
-  | e@(.bsel i v) => (ins.find e).isSome || (decide (i < 8) && Supported ins v)
-  | e@(.cat wd b0 b1 b2 b3 b4 b5 b6 b7) => (ins.find e).isSome ||
-      (Supported ins b0 &&
-        (!decide (1 < wd.bytes.toNat) || Supported ins b1) &&
-        (!decide (2 < wd.bytes.toNat) || Supported ins b2) &&
-        (!decide (3 < wd.bytes.toNat) || Supported ins b3) &&
-        (!decide (4 < wd.bytes.toNat) || Supported ins b4) &&
-        (!decide (5 < wd.bytes.toNat) || Supported ins b5) &&
-        (!decide (6 < wd.bytes.toNat) || Supported ins b6) &&
-        (!decide (7 < wd.bytes.toNat) || Supported ins b7))
-  | e@(.alu w32 _ op a b) => (ins.find e).isSome ||
-      (aluLowered w32 op (constOf b) && Supported ins a && Supported ins b)
-  | e@(.endian k a) => (ins.find e).isSome || (endianLowered k && Supported ins a)
-  | e => (ins.find e).isSome
+  | e@(.rd wd o) => decide (e ∈ keys) || bytesHeld keys o wd.bytes.toNat
+  | e@(.bsel i v) => decide (e ∈ keys) || (decide (i < 8) && Supported keys v)
+  | e@(.cat wd b0 b1 b2 b3 b4 b5 b6 b7) => decide (e ∈ keys) ||
+      (Supported keys b0 &&
+        (!decide (1 < wd.bytes.toNat) || Supported keys b1) &&
+        (!decide (2 < wd.bytes.toNat) || Supported keys b2) &&
+        (!decide (3 < wd.bytes.toNat) || Supported keys b3) &&
+        (!decide (4 < wd.bytes.toNat) || Supported keys b4) &&
+        (!decide (5 < wd.bytes.toNat) || Supported keys b5) &&
+        (!decide (6 < wd.bytes.toNat) || Supported keys b6) &&
+        (!decide (7 < wd.bytes.toNat) || Supported keys b7))
+  | e@(.alu w32 _ op a b) => decide (e ∈ keys) ||
+      (aluLowered w32 op (constOf b) && Supported keys a && Supported keys b)
+  | e@(.endian k a) => decide (e ∈ keys) || (endianLowered k && Supported keys a)
+  | e => decide (e ∈ keys)
 
 /-! ## Soundness -/
 
@@ -174,14 +174,14 @@ theorem compileE_cases (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (ins :
   | none => exact hnode hf
 
 theorem supported_node {ins : Inputs} {e : E} (hf : ins.find e = none) (b : Bool)
-    (h : ((ins.find e).isSome || b) = true) : b = true := by
-  simpa [hf] using h
+    (h : (decide (e ∈ ins.map Prod.fst) || b) = true) : b = true := by
+  simpa [Inputs.not_mem_of_find hf] using h
 
 /-- **Every supported expression compiles to its value.** For every witness `w` under which
 each held word holds its expression's value in `ρ` (`hins`, discharged by the path circuit from
 its public input words), and `ρ` of version `ver` (`hver`, the program's version). -/
 theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver : ρ.ver = ver)
-    (ins : Inputs) (hins : InputsHold w ρ ins) (e : E) (hs : Supported ins e = true) :
+    (ins : Inputs) (hins : InputsHold w ρ ins) (e : E) (hs : Supported (ins.map Prod.fst) e = true) :
     SlabSound w (compileE ver ins e) (fun l => l.eval w = (e.eval ρ).toBitVec) := by
   match e, hs with
   | .k v, _ =>
@@ -191,7 +191,7 @@ theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver 
   | .rd wd o, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
     have hb := supported_node hf _ (by simpa only [Supported] using hs)
-    obtain ⟨is, his⟩ := Option.isSome_iff_exists.mp hb
+    obtain ⟨is, his⟩ := bytesFrom_of_held hb
     rw [compileE, hf]
     simp only [his]
     obtain ⟨hv, hbytes⟩ := readBytes_val w ρ ins hins wd o is his
@@ -215,8 +215,8 @@ theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver 
     simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
       Nat.not_lt] at hb
     obtain ⟨⟨⟨⟨⟨⟨⟨h0, h1⟩, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩ := hb
-    have hs' : ∀ {k : Nat} {b : E}, (wd.bytes.toNat ≤ k ∨ Supported ins b = true) →
-        k < wd.bytes.toNat → Supported ins b = true := fun h hk => h.resolve_left (by omega)
+    have hs' : ∀ {k : Nat} {b : E}, (wd.bytes.toNat ≤ k ∨ Supported (ins.map Prod.fst) b = true) →
+        k < wd.bytes.toNat → Supported (ins.map Prod.fst) b = true := fun h hk => h.resolve_left (by omega)
     have hn : wd.bytes.toNat ≤ 8 := by cases wd <;> decide
     rw [compileE, hf]
     apply (compileE_sound w ver ρ hver ins hins b0 h0).step; intro x0 e0
@@ -271,10 +271,10 @@ theorem compileE_sound (w : Nat → BitVec 64) (ver : Version) (ρ : Env) (hver 
     exact endianW_sound w k hb.1 x _ hx
   | .var i, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
   | .byte j, hs =>
     refine compileE_cases w ver ρ ins hins _ fun hf => ?_
-    simp [Supported, hf] at hs
+    simp [Supported, Inputs.not_mem_of_find hf] at hs
 termination_by sizeOf e
 
 theorem compileE_noPub (ver : Version) (ins : Inputs) (e : E) : NoPub (compileE ver ins e) := by
