@@ -1,7 +1,7 @@
 //! JSP2 WordAnd and fixed-public wiring factors from the replayed transcript.
 //! The caller authenticates the fixed JSP2 circuit, 44-word statement and
 //! DRGF1 frames. The sparse schedule is compiled from the same Lean book by
-//! word/compile.py. Nothing in it is derived from a proof or a sample run.
+//! the panzk Lean executable `jsp2-plan-emit` (`PanZk.Pool.Jsp2Plan`). Nothing in it is derived from a proof or a sample run.
 
 use crate::field::{Ext5 as F, SlabExt, eq_at_index_f, eq_eval_f, prefix_eq_dot_f};
 use crate::row_tree::suffix::tower_element;

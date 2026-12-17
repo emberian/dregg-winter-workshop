@@ -3,7 +3,7 @@ import Dreggference.Evm.RowScalar
 
 /-!
 Contract the fixed JSP2 word matrices. The serialized program is generated
-from the Lean circuit descriptor by dsig-solana-wire/row_bank/word/compile.py.
+from the Lean circuit descriptor by `PanZk.Pool.Jsp2Plan` (panzk `jsp2-plan-emit`).
 Its hash is fixed here. No witness selects an instruction or register.
 Input is the 264 transcript pairs followed by the 23078-byte program.
 Output is const_sum and w_rho, each five ABI words. Arithmetic only.
