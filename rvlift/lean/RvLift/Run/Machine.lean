@@ -74,11 +74,12 @@ end IState
 @[inline] def alignedU (a : UInt64) : Bool := a &&& 3 == 0
 
 theorem alignedU_eq (a : UInt64) : alignedU a = aligned4 a.toBitVec := by
-  simp only [alignedU, aligned4, beq_toBitVec, UInt64.toBitVec_and]
-  have : ∀ x : BitVec 64, (x &&& UInt64.toBitVec 3 == UInt64.toBitVec 0) = (x.extractLsb' 0 2 == 0) := by
-    intro x; have h3 : UInt64.toBitVec 3 = 3#64 := rfl; have h0 : UInt64.toBitVec 0 = 0#64 := rfl
-    rw [h3, h0]; bv_decide
-  exact this _
+  rw [alignedU, aligned4, Bool.eq_iff_iff, beq_iff_eq, beq_iff_eq, ← UInt64.toNat_inj,
+    ← BitVec.toNat_inj]
+  have e3 : (3 : UInt64).toNat = 2 ^ 2 - 1 := rfl
+  simp only [UInt64.toNat_and, e3, Nat.and_two_pow_sub_one_eq_mod, UInt64.toNat_zero,
+    BitVec.extractLsb'_toNat, Nat.shiftRight_zero, UInt64.toNat_toBitVec]
+  rfl
 
 def loadI : LOp → PMem → UInt64 → UInt64
   | .lb, m, a => sext8 (m.read8 a)
@@ -93,9 +94,9 @@ theorem toBitVec_loadI (op : LOp) (m : PMem) (a : UInt64) :
     (loadI op m a).toBitVec = op.load m.abs a.toBitVec := by
   cases op <;> simp only [loadI, LOp.load, toBitVec_sext8, toBitVec_sext16, toBitVec_sext32U,
     PMem.read16F_eq, PMem.read32F_eq, PMem.read64F_eq, PMem.read8_eq, PMem.read16_eq, PMem.read32_eq, PMem.read64_eq]
-  · generalize m.abs.read8 a.toBitVec = x; bv_decide
-  · generalize m.abs.read16 a.toBitVec = x; bv_decide
-  · generalize m.abs.read32 a.toBitVec = x; bv_decide
+  all_goals simp only [BitVec.setWidth_setWidth_of_le _ (by decide : 8 ≤ 64),
+    BitVec.setWidth_setWidth_of_le _ (by decide : 16 ≤ 64),
+    BitVec.setWidth_setWidth_of_le _ (by decide : 32 ≤ 64), BitVec.setWidth_eq]
 
 def storeI : SWidth → PMem → UInt64 → UInt64 → PMem
   | .sb, m, a, v => m.write8 a v
@@ -253,8 +254,7 @@ theorem toBitVec_fetchI (s : IState) : (fetchI s).toBitVec = fetch s.abs := by
   simp only [fetchI, fetch, UInt64.toBitVec_toUInt32, PMem.read32F_eq, PMem.read32_eq]
   show BitVec.setWidth 32 (BitVec.setWidth 64 (s.mem.abs.read32 s.pc.toBitVec)) =
     s.mem.abs.read32 s.pc.toBitVec
-  generalize s.mem.abs.read32 s.pc.toBitVec = x
-  bv_decide
+  rw [BitVec.setWidth_setWidth_of_le _ (by decide), BitVec.setWidth_eq]
 
 /-- A decoded instruction with the word it decodes from. -/
 abbrev Decoded := {p : UInt32 × Instr // decode p.1.toBitVec = some p.2}

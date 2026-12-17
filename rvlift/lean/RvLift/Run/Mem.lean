@@ -70,10 +70,13 @@ theorem eq_iff_page_off (a b : UInt64) : a = b ↔ pageOf a = pageOf b ∧ offOf
   constructor
   · rintro rfl; exact ⟨rfl, rfl⟩
   · rintro ⟨h1, h2⟩
-    have h2' : (a &&& 4095) = (b &&& 4095) := UInt64.toNat_inj.1 h2
-    simp only [pageOf, ← UInt64.toBitVec_inj, UInt64.toBitVec_shiftRight, UInt64.toBitVec_and]
-      at h1 h2' ⊢
-    bv_decide
+    apply UInt64.toNat_inj.1
+    have h1' := congrArg UInt64.toNat h1
+    have e4095 : (4095 : UInt64).toNat = 2 ^ 12 - 1 := rfl
+    have e12 : (12 : UInt64).toNat % 64 = 12 := rfl
+    simp only [pageOf, UInt64.toNat_shiftRight, e12, Nat.shiftRight_eq_div_pow] at h1'
+    simp only [offOf, UInt64.toNat_and, e4095, Nat.and_two_pow_sub_one_eq_mod] at h2
+    omega
 
 theorem get_eq_pageAt (m : PMem) (a : UInt64) : m.get a = (m.pageAt (pageOf a))[offOf a]! := rfl
 
@@ -125,48 +128,80 @@ theorem abs_set (m : PMem) (a : UInt64) (v : UInt8) :
 /-! ## Multi-byte access, little-endian -/
 
 @[inline] def read8 (m : PMem) (a : UInt64) : UInt64 := (m.get a).toUInt64
-@[inline] def read16 (m : PMem) (a : UInt64) : UInt64 := read8 m a ||| read8 m (a + 1) <<< 8
-@[inline] def read32 (m : PMem) (a : UInt64) : UInt64 := read16 m a ||| read16 m (a + 2) <<< 16
-@[inline] def read64 (m : PMem) (a : UInt64) : UInt64 := read32 m a ||| read32 m (a + 4) <<< 32
+@[inline] def read16 (m : PMem) (a : UInt64) : UInt64 := read8 m a + (read8 m (a + 1) <<< 8)
+@[inline] def read32 (m : PMem) (a : UInt64) : UInt64 := read16 m a + (read16 m (a + 2) <<< 16)
+@[inline] def read64 (m : PMem) (a : UInt64) : UInt64 := read32 m a + (read32 m (a + 4) <<< 32)
 
 theorem ofBitVec_add (a : UInt64) (k : BitVec 64) :
     UInt64.ofBitVec (a.toBitVec + k) = a + UInt64.ofBitVec k := rfl
+
+/-- `x + y * 2^k` as `UInt64` when `x < 2^k` and the sum fits. -/
+theorem toNat_add_shl (x y k : UInt64) (K : Nat) (hk : k.toNat = K) (hK : K < 64)
+    (hx : x.toNat < 2 ^ K) (hy : y.toNat * 2 ^ K < 2 ^ 64) :
+    (x + (y <<< k)).toNat = x.toNat + y.toNat * 2 ^ K := by
+  rw [UInt64.toNat_add, UInt64.toNat_shiftLeft, hk, Nat.mod_eq_of_lt hK, Nat.shiftLeft_eq,
+    Nat.mod_eq_of_lt hy]
+  apply Nat.mod_eq_of_lt
+  have : 2 ^ K * (y.toNat + 1) ≤ 2 ^ 64 := by
+    have h := Nat.pow_dvd_pow 2 (Nat.le_of_lt hK)
+    obtain ⟨c, hc⟩ := h
+    have : y.toNat * 2 ^ K < 2 ^ K * c := by rw [← hc]; exact hy
+    rw [hc]
+    exact Nat.mul_le_mul_left _ (by rw [Nat.mul_comm] at this; exact Nat.lt_of_mul_lt_mul_left this)
+  rw [Nat.mul_add, Nat.mul_one] at this
+  rw [Nat.mul_comm] at this
+  omega
 
 theorem read8_eq (m : PMem) (a : UInt64) :
     (m.read8 a).toBitVec = (m.abs.read8 a.toBitVec).setWidth 64 := by
   simp [read8, Mem.read8, abs]
 
+theorem toNat_read16 (m : PMem) (a : UInt64) :
+    (m.read16 a).toNat = (m.abs.read16 a.toBitVec).toNat := by
+  have e : m.abs.read16 a.toBitVec = (m.get (a + 1)).toBitVec ++ (m.get a).toBitVec := rfl
+  have h0 := (m.get a).toNat_lt
+  have h1 := (m.get (a + 1)).toNat_lt
+  rw [e, BitVec.toNat_append_eq_mul_add, read16, read8, read8,
+    toNat_add_shl _ _ 8 8 rfl (by decide) (by simpa using h0) (by simp; omega)]
+  simp only [UInt8.toNat_toUInt64, UInt8.toNat_toBitVec]
+  omega
+
+theorem toNat_read32 (m : PMem) (a : UInt64) :
+    (m.read32 a).toNat = (m.abs.read32 a.toBitVec).toNat := by
+  have e : m.abs.read32 a.toBitVec = m.abs.read16 (a + 2).toBitVec ++ m.abs.read16 a.toBitVec := rfl
+  have h0 := (m.abs.read16 a.toBitVec).isLt
+  have h1 := (m.abs.read16 (a + 2).toBitVec).isLt
+  rw [e, BitVec.toNat_append_eq_mul_add, read32,
+    toNat_add_shl _ _ 16 16 rfl (by decide) (by rw [toNat_read16]; exact h0)
+      (by rw [toNat_read16]; omega), toNat_read16, toNat_read16]
+  omega
+
+theorem toNat_read64 (m : PMem) (a : UInt64) :
+    (m.read64 a).toNat = (m.abs.read64 a.toBitVec).toNat := by
+  have e : m.abs.read64 a.toBitVec = m.abs.read32 (a + 4).toBitVec ++ m.abs.read32 a.toBitVec := rfl
+  have h0 := (m.abs.read32 a.toBitVec).isLt
+  have h1 := (m.abs.read32 (a + 4).toBitVec).isLt
+  rw [e, BitVec.toNat_append_eq_mul_add, read64,
+    toNat_add_shl _ _ 32 32 rfl (by decide) (by rw [toNat_read32]; exact h0)
+      (by rw [toNat_read32]; omega), toNat_read32, toNat_read32]
+  omega
+
 theorem read16_eq (m : PMem) (a : UInt64) :
     (m.read16 a).toBitVec = (m.abs.read16 a.toBitVec).setWidth 64 := by
-  have e : m.abs.read16 a.toBitVec = (m.get (a + 1)).toBitVec ++ (m.get a).toBitVec := rfl
-  rw [e]
-  simp only [read16, read8, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, UInt8.toBitVec_toUInt64]
-  generalize (m.get a).toBitVec = x
-  generalize (m.get (a + 1)).toBitVec = y
-  have : UInt64.toBitVec 8 = 8#64 := rfl
-  rw [this]; bv_decide
+  apply BitVec.eq_of_toNat_eq
+  rw [UInt64.toNat_toBitVec, toNat_read16, BitVec.toNat_setWidth,
+    Nat.mod_eq_of_lt (Nat.lt_trans (BitVec.isLt _) (by decide))]
 
 theorem read32_eq (m : PMem) (a : UInt64) :
     (m.read32 a).toBitVec = (m.abs.read32 a.toBitVec).setWidth 64 := by
-  show (m.read16 a ||| m.read16 (a + 2) <<< 16).toBitVec = _
-  rw [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, read16_eq, read16_eq]
-  have e : m.abs.read32 a.toBitVec = m.abs.read16 (a + 2).toBitVec ++ m.abs.read16 a.toBitVec := rfl
-  rw [e]
-  generalize m.abs.read16 a.toBitVec = x
-  generalize m.abs.read16 (a + 2).toBitVec = y
-  have : UInt64.toBitVec 16 = 16#64 := rfl
-  rw [this]; bv_decide
+  apply BitVec.eq_of_toNat_eq
+  rw [UInt64.toNat_toBitVec, toNat_read32, BitVec.toNat_setWidth,
+    Nat.mod_eq_of_lt (Nat.lt_trans (BitVec.isLt _) (by decide))]
 
 theorem read64_eq (m : PMem) (a : UInt64) :
     (m.read64 a).toBitVec = m.abs.read64 a.toBitVec := by
-  show (m.read32 a ||| m.read32 (a + 4) <<< 32).toBitVec = _
-  rw [UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft, read32_eq, read32_eq]
-  have e : m.abs.read64 a.toBitVec = m.abs.read32 (a + 4).toBitVec ++ m.abs.read32 a.toBitVec := rfl
-  rw [e]
-  generalize m.abs.read32 a.toBitVec = x
-  generalize m.abs.read32 (a + 4).toBitVec = y
-  have : UInt64.toBitVec 32 = 32#64 := rfl
-  rw [this]; bv_decide
+  apply BitVec.eq_of_toNat_eq
+  rw [UInt64.toNat_toBitVec, toNat_read64]
 
 /-! ## Reads within one page: one page lookup -/
 
@@ -174,24 +209,20 @@ theorem read64_eq (m : PMem) (a : UInt64) :
   if offOf a + 1 < 4096 then
     let p := m.pageAt (pageOf a)
     let o := offOf a
-    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8
+    p[o]!.toUInt64 + (p[o + 1]!.toUInt64 <<< 8)
   else m.read16 a
 
+/-- Bytes `o, o+1` of a page, little-endian (the shape of `read16`). -/
+@[inline] def pg16 (p : ByteArray) (o : Nat) : UInt64 := p[o]!.toUInt64 + (p[o + 1]!.toUInt64 <<< 8)
+@[inline] def pg32 (p : ByteArray) (o : Nat) : UInt64 := pg16 p o + (pg16 p (o + 2) <<< 16)
+
 @[inline] def read32F (m : PMem) (a : UInt64) : UInt64 :=
-  if offOf a + 3 < 4096 then
-    let p := m.pageAt (pageOf a)
-    let o := offOf a
-    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8 ||| p[o + 2]!.toUInt64 <<< 16 |||
-      p[o + 3]!.toUInt64 <<< 24
-  else m.read32 a
+  if offOf a + 3 < 4096 then pg32 (m.pageAt (pageOf a)) (offOf a) else m.read32 a
 
 @[inline] def read64F (m : PMem) (a : UInt64) : UInt64 :=
   if offOf a + 7 < 4096 then
     let p := m.pageAt (pageOf a)
-    let o := offOf a
-    p[o]!.toUInt64 ||| p[o + 1]!.toUInt64 <<< 8 ||| p[o + 2]!.toUInt64 <<< 16 |||
-      p[o + 3]!.toUInt64 <<< 24 ||| p[o + 4]!.toUInt64 <<< 32 ||| p[o + 5]!.toUInt64 <<< 40 |||
-      p[o + 6]!.toUInt64 <<< 48 ||| p[o + 7]!.toUInt64 <<< 56
+    pg32 p (offOf a) + (pg32 p (offOf a + 4) <<< 32)
   else m.read64 a
 
 theorem read16F_eq (m : PMem) (a : UInt64) : m.read16F a = m.read16 a := by
@@ -207,18 +238,8 @@ theorem read32F_eq (m : PMem) (a : UInt64) : m.read32F a = m.read32 a := by
     simp only [read32, read16, read8, UInt64.add_assoc, UInt64.reduceAdd,
       get_add m a 1 (by simpa using (by omega : offOf a + 1 < 4096)),
       get_add m a 2 (by simpa using (by omega : offOf a + 2 < 4096)),
-      get_add m a 3 (by simpa using h), UInt64.reduceToNat]
-    rw [get_eq_pageAt]
-    generalize (m.pageAt (pageOf a))[offOf a]! = b0
-    generalize (m.pageAt (pageOf a))[offOf a + 1]! = b1
-    generalize (m.pageAt (pageOf a))[offOf a + 2]! = b2
-    generalize (m.pageAt (pageOf a))[offOf a + 3]! = b3
-    simp only [← UInt64.toBitVec_inj, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft,
-      UInt8.toBitVec_toUInt64]
-    have e8 : UInt64.toBitVec 8 = 8#64 := rfl
-    have e16 : UInt64.toBitVec 16 = 16#64 := rfl
-    have e24 : UInt64.toBitVec 24 = 24#64 := rfl
-    rw [e8, e16, e24]; bv_decide
+      get_add m a 3 (by simpa using h), UInt64.reduceToNat, pg32, pg16, Nat.add_assoc]
+    rfl
   · rfl
 
 theorem read64F_eq (m : PMem) (a : UInt64) : m.read64F a = m.read64 a := by
@@ -231,32 +252,23 @@ theorem read64F_eq (m : PMem) (a : UInt64) : m.read64F a = m.read64 a := by
       get_add m a 4 (by simpa using (by omega : offOf a + 4 < 4096)),
       get_add m a 5 (by simpa using (by omega : offOf a + 5 < 4096)),
       get_add m a 6 (by simpa using (by omega : offOf a + 6 < 4096)),
-      get_add m a 7 (by simpa using h), UInt64.reduceToNat]
-    rw [get_eq_pageAt]
-    generalize (m.pageAt (pageOf a))[offOf a]! = b0
-    generalize (m.pageAt (pageOf a))[offOf a + 1]! = b1
-    generalize (m.pageAt (pageOf a))[offOf a + 2]! = b2
-    generalize (m.pageAt (pageOf a))[offOf a + 3]! = b3
-    generalize (m.pageAt (pageOf a))[offOf a + 4]! = b4
-    generalize (m.pageAt (pageOf a))[offOf a + 5]! = b5
-    generalize (m.pageAt (pageOf a))[offOf a + 6]! = b6
-    generalize (m.pageAt (pageOf a))[offOf a + 7]! = b7
-    simp only [← UInt64.toBitVec_inj, UInt64.toBitVec_or, UInt64.toBitVec_shiftLeft,
-      UInt8.toBitVec_toUInt64]
-    have e8 : UInt64.toBitVec 8 = 8#64 := rfl
-    have e16 : UInt64.toBitVec 16 = 16#64 := rfl
-    have e24 : UInt64.toBitVec 24 = 24#64 := rfl
-    have e32 : UInt64.toBitVec 32 = 32#64 := rfl
-    have e40 : UInt64.toBitVec 40 = 40#64 := rfl
-    have e48 : UInt64.toBitVec 48 = 48#64 := rfl
-    have e56 : UInt64.toBitVec 56 = 56#64 := rfl
-    rw [e8, e16, e24, e32, e40, e48, e56]; bv_decide
+      get_add m a 7 (by simpa using h), UInt64.reduceToNat, pg32, pg16, Nat.add_assoc]
+    rfl
   · rfl
 
 @[inline] def write8 (m : PMem) (a v : UInt64) : PMem := m.set a v.toUInt8
 @[inline] def write16 (m : PMem) (a v : UInt64) : PMem := write8 (write8 m a v) (a + 1) (v >>> 8)
 @[inline] def write32 (m : PMem) (a v : UInt64) : PMem := write16 (write16 m a v) (a + 2) (v >>> 16)
 @[inline] def write64 (m : PMem) (a v : UInt64) : PMem := write32 (write32 m a v) (a + 4) (v >>> 32)
+
+/-- Equations between pieces of a stored value, compared as numbers. -/
+macro "byte_eq" : tactic => `(tactic| (
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_setWidth, BitVec.extractLsb'_toNat, BitVec.toNat_ushiftRight,
+    BitVec.ushiftRight_eq', BitVec.toNat_umod, Nat.shiftRight_eq_div_pow, UInt64.toNat_toBitVec,
+    Nat.reducePow, Nat.div_one, Nat.pow_zero, BitVec.toNat_ofNat, Nat.reduceMod,
+    UInt64.reduceToNat, BitVec.ofNat_eq_ofNat]
+  omega))
 
 theorem abs_write8 (m : PMem) (a v : UInt64) :
     (m.write8 a v).abs = m.abs.write8 a.toBitVec (v.toBitVec.setWidth 8) := by
@@ -265,17 +277,17 @@ theorem abs_write8 (m : PMem) (a v : UInt64) :
 theorem abs_write16 (m : PMem) (a v : UInt64) :
     (m.write16 a v).abs = m.abs.write16 a.toBitVec (v.toBitVec.setWidth 16) := by
   simp only [write16, abs_write8, Mem.write16, UInt64.toBitVec_add, UInt64.toBitVec_shiftRight]
-  congr 1 <;> first | bv_decide | (congr 1 <;> bv_decide)
+  congr 1 <;> first | byte_eq | (congr 1 <;> byte_eq)
 
 theorem abs_write32 (m : PMem) (a v : UInt64) :
     (m.write32 a v).abs = m.abs.write32 a.toBitVec (v.toBitVec.setWidth 32) := by
   simp only [write32, abs_write16, Mem.write32, UInt64.toBitVec_add, UInt64.toBitVec_shiftRight]
-  congr 1 <;> first | bv_decide | (congr 1 <;> bv_decide)
+  congr 1 <;> first | byte_eq | (congr 1 <;> byte_eq)
 
 theorem abs_write64 (m : PMem) (a v : UInt64) :
     (m.write64 a v).abs = m.abs.write64 a.toBitVec v.toBitVec := by
   simp only [write64, abs_write32, Mem.write64, UInt64.toBitVec_add, UInt64.toBitVec_shiftRight]
-  congr 1 <;> first | bv_decide | (congr 1 <;> bv_decide)
+  congr 1 <;> first | byte_eq | (congr 1 <;> byte_eq)
 
 /-- Write a list of bytes at consecutive addresses. -/
 def writeList (m : PMem) (a : UInt64) : List UInt8 → PMem
