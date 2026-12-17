@@ -320,8 +320,9 @@ def gaussCol (st : List Nat × List Nat) (col : Nat) : List Nat × List Nat :=
         if r ≠ col ∧ (mat.getD r 0).testBit col then v ^^^ pinv else v)
 
 /-- `gf64::dual_basis`: the trace-dual basis of `{1, X, …, X^63}` as the Rust computes it, the
-rows of the inverse Gram matrix by Gauss–Jordan elimination. -/
-def dualBasisGJ : List GF2_64 :=
+rows of the inverse Gram matrix by Gauss–Jordan elimination. Not compiled: a compiled closed term
+is evaluated when its module is initialized, and only the kernel evaluates this one. -/
+noncomputable def dualBasisGJ : List GF2_64 :=
   let st := (List.range 64).foldl gaussCol ((List.range 64).map gramRow, (List.range 64).map (2 ^ ·))
   st.2.map GF2_64.ofNat
 
