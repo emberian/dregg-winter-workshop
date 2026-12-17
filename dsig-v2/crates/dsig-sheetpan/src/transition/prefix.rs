@@ -44,6 +44,11 @@ pub use standard::ProjectedVerifier;
 mod forest;
 #[path = "prefix/forest_co.rs"]
 mod forest_co;
+#[path = "prefix/matrix.rs"]
+mod matrix;
+#[path = "prefix/sparse_fold.rs"]
+mod sparse_fold;
+pub use forest::FoldedLinks;
 pub use forest::{ProofTree, Segment, TreeNode};
 pub use standard::LayeredVerifier;
 

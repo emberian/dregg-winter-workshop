@@ -221,6 +221,16 @@ fn main() {
         .with_fold_profile(profile);
     let dest = Path::new(&args[3]);
     match action {
+        "audit-links" => {
+            let depth = args[4].parse::<usize>().unwrap();
+            let key = graph.register_layered(depth).unwrap();
+            let bytes = fs::read(dest).unwrap();
+            println!("registered groups {:?}", key.link_groups().unwrap());
+            println!(
+                "literal matrix and full public vector agree {:?}",
+                key.audit_links(expected, &bytes).unwrap()
+            );
+        }
         "layer-capacity" => {
             let last = args[3].parse::<usize>().unwrap();
             let key = graph.register_layered(last).unwrap();

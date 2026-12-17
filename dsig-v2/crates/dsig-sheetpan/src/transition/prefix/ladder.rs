@@ -93,7 +93,11 @@ impl LayeredVerifier<'_, '_> {
         outputs: &[State],
         coords: &[BinExt],
         extra: usize,
+        links: Option<&[BinExt]>,
     ) -> Result<Vec<u64>, StepError> {
+        if links.is_some_and(|v| v.len() != extra + 1) {
+            return Err(StepError::Codec);
+        }
         let mut start = 0;
         let mut take = |n: usize| {
             let slice = coords.get(start..start + n).ok_or(StepError::Codec);
@@ -106,17 +110,31 @@ impl LayeredVerifier<'_, '_> {
         let result = self
             .base
             .query
-            .evaluate(&child.layout, &child.spec, self.base.digest, &pins, q)
+            .with_link(
+                &child.layout,
+                &child.spec,
+                self.base.digest,
+                &pins,
+                q,
+                links.map(|v| v[0]),
+            )
             .map_err(StepError::Verifier)?;
         let (_, mut public) = packed_header(child, &self.base.digest, &pins);
         public.extend(pins);
         append_query(&mut public, q, result);
         let mut previous = &self.base.key;
-        for layer in self.levels.iter().take(extra) {
+        for (i, layer) in self.levels.iter().take(extra).enumerate() {
             let q = take(layer.query.len())?;
             let result = layer
                 .query
-                .evaluate(&previous.layout, &previous.spec, layer.digest, &public, q)
+                .with_link(
+                    &previous.layout,
+                    &previous.spec,
+                    layer.digest,
+                    &public,
+                    q,
+                    links.map(|v| v[i + 1]),
+                )
                 .map_err(StepError::Verifier)?;
             append_query(&mut public, q, result);
             previous = &layer.key;
@@ -131,9 +149,28 @@ impl LayeredVerifier<'_, '_> {
         outputs: &[State],
         coords: &[BinExt],
     ) -> Result<Vec<u64>, StepError> {
-        self.evaluate(outputs, coords, self.levels.len())
+        self.evaluate(outputs, coords, self.levels.len(), None)
     }
 
+    pub(in crate::transition::join::prefix) fn link_sources(
+        &self,
+    ) -> impl Iterator<Item = (&Layout, &UnifiedStepSpec, &Query)> {
+        let child = &self.base.child.key;
+        std::iter::once((&child.layout, &child.spec, &self.base.query)).chain(
+            std::iter::once(&self.base.key)
+                .chain(self.levels.iter().map(|l| &l.key))
+                .zip(&self.levels)
+                .map(|(k, l)| (&k.layout, &k.spec, &l.query)),
+        )
+    }
+    pub(in crate::transition::join::prefix) fn folded_values(
+        &self,
+        outputs: &[State],
+        coords: &[BinExt],
+        links: &[BinExt],
+    ) -> Result<Vec<u64>, StepError> {
+        self.evaluate(outputs, coords, self.levels.len(), Some(links))
+    }
     pub(in crate::transition::join::prefix) fn parent(
         &self,
         tip: State,
@@ -147,7 +184,7 @@ impl LayeredVerifier<'_, '_> {
         let mut coordinates = r
             .exts(self.query_count() - level.query.len())
             .ok_or(StepError::Codec)?;
-        let pins = self.evaluate(&outputs, &coordinates, self.levels.len() - 1)?;
+        let pins = self.evaluate(&outputs, &coordinates, self.levels.len() - 1, None)?;
         let input = Input::read(&mut r, true)?;
         let child = self
             .levels
@@ -193,6 +230,31 @@ impl LayeredVerifier<'_, '_> {
         Ok(w.finish())
     }
 
+    /// Compare literal incidence against strided evaluation at every
+    /// inherited query and the full public vector. Diagnostic only.
+    pub fn audit_links(&self, tip: State, packet: &[u8]) -> Result<Vec<(usize, usize)>, StepError> {
+        let mut r = Reader::new(packet);
+        let outputs = self.read_frame(self.depth(), tip, &mut r)?;
+        let coords = r.exts(self.query_count()).ok_or(StepError::Codec)?;
+        let plan =
+            super::super::matrix::Plan::new(self.link_sources()).map_err(StepError::Verifier)?;
+        let (values, census) = plan.audit(&coords).map_err(StepError::Verifier)?;
+        let pins = self.folded_values(&outputs, &coords, &values)?;
+        if pins != self.values(&outputs, &coords)? {
+            return Err(StepError::BadStatement("link query drift"));
+        }
+        self.key()
+            .verify_values(&pins, r.rest())
+            .map_err(StepError::Verifier)?;
+        Ok(census)
+    }
+
+    pub fn link_groups(&self) -> Result<Vec<(usize, usize)>, StepError> {
+        super::super::matrix::Plan::new(self.link_sources())
+            .map(|p| p.summary())
+            .map_err(StepError::Verifier)
+    }
+
     pub fn verify(&self, tip: State, packet: &[u8]) -> Result<(), StepError> {
         let mut r = Reader::new(packet);
         let outputs = self.read_frame(self.depth(), tip, &mut r)?;
@@ -214,7 +276,7 @@ impl LayeredVerifier<'_, '_> {
         let coords = r
             .exts(self.query_count() - self.levels[n].query.len())
             .ok_or(StepError::Codec)?;
-        let pins = self.evaluate(&outputs, &coords, n)?;
+        let pins = self.evaluate(&outputs, &coords, n, None)?;
         let child = if n == 0 {
             &self.base.key
         } else {
