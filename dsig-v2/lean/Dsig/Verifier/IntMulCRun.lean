@@ -18,7 +18,9 @@ more and encodes `b` (`encB`). `Sim.comp` composes phases as `Red.comp` composes
 The rounds: `rBlock` is what a compiled sum-check of degree `D` pushes after its claim (per round
 the sent coefficients, the challenge and the next claim); its last claim is `scRunC`'s
 (`rBlock_claim`), its challenges are the drawn ones (`rBlock_chal`), and `roundsSt` is the state
-after `j` rounds.
+after `j` rounds. `cubicRounds_eq` and `quadRounds_eq`: the compiled rounds of degree three and
+two from a claim leave `roundsSt` after all of them, on the next challenges against the strategy
+after the first `t.d`; `pointOf_rounds`: `pointOf` then pushes those challenges.
 -/
 
 namespace Dsig.Verifier.IntMulCRun
@@ -262,6 +264,164 @@ theorem roundsSt_len (t : Tok env) (c : F) (D N : Nat) (tag : UInt64) (j : Nat) 
   simp only [roundsSt, List.length_append, List.length_cons, rBlock_length, List.length_take,
     List.length_drop]
   rw [Nat.min_eq_left (by omega : j ≤ min N (env.ch.length - t.d))]; omega
+
+/-- **A compiled cubic sum-check** of `N` rounds of message `tag` from the claim `c` pushes the
+claim and `rBlock` of degree three on the next `N` challenges. -/
+theorem cubicRounds_eq (t : Tok env) (c : F) (N : Nat) (tag : UInt64) (hN : t.d + N ≤ env.ch.length)
+    (hl : t.s.length + 5 * N + 6 < 2 ^ 64) :
+    IntMulC.cubicRounds (H := Model env) t c (UInt64.ofNat N) tag = roundsSt t c 3 N tag N := by
+  unfold IntMulC.cubicRounds
+  have h0 : IntMulC.Ops.push (H := Model env) t c = roundsSt t c 3 N tag 0 := by
+    simp [roundsSt, rBlock]
+  rw [h0]
+  apply loop_inv N _ _ (by omega)
+  intro j hj
+  have hlen := roundsSt_len t c 3 N tag j (by omega) hN
+  have hrsl : (((env.ch.drop t.d).take N).take j).length = j := by
+    simp only [List.length_take, List.length_drop]; omega
+  -- the claim on top
+  have htop : (IntMulC.top (H := Model env) (roundsSt t c 3 N tag j) : F)
+      = scRunC (fun p => stratAt env t.d p tag.toNat) 3 [] c (((env.ch.drop t.d).take N).take j) := by
+    unfold IntMulC.top
+    rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, get_back _ 1 (by omega) (by omega), hlen]
+    rw [show t.s.length + 1 + (3 + 2) * j - 1 = t.s.length + (3 + 2) * (((env.ch.drop t.d).take N).take j).length by
+      rw [hrsl]; omega]
+    simp only [roundsSt]
+    rw [getD_mid, rBlock_claim]
+  simp only []
+  rw [htop]
+  generalize hrs : (env.ch.drop t.d).take N = rs at hrsl htop
+  have hQ : stratAt env t.d ([] ++ rs.take j) tag.toNat = env.P (env.ch.take (t.d + j)) tag.toNat := by
+    rw [take_ch t N j (Nat.le_of_lt hj), hrs]; rfl
+  have hr : env.ch.getD (t.d + j) zero = rs.getD j zero := by rw [getD_ch t N j hj, hrs]
+  have hrl : j < rs.length := by rw [← hrs]; simp only [List.length_take, List.length_drop]; omega
+  have hT : IntMulC.Ops.draw (Model env) (IntMulC.Ops.recv (Model env) (roundsSt t c 3 N tag j) tag 3)
+      = ({ s := (roundsSt t c 3 N tag j).s ++ ((List.range 3).map
+            (fun i => (env.P (env.ch.take (t.d + j)) tag.toNat).getD i zero) ++ [rs.getD j zero]),
+           d := t.d + j + 1, ok := t.ok } : St F) := by
+    simp only [recv_def, draw_def, List.append_assoc, roundsSt, ← hr]
+    rfl
+  rw [hT]
+  have hL : (roundsSt t c 3 N tag j).s.length < 2 ^ 64 := by omega
+  simp only [show (4 : UInt64) = UInt64.ofNat 4 from rfl, show (3 : UInt64) = UInt64.ofNat 3 from rfl,
+    show (2 : UInt64) = UInt64.ofNat 2 from rfl, show (1 : UInt64) = UInt64.ofNat 1 from rfl]
+  rw [get_back _ 4 (by simp) (by simp; omega), get_back _ 3 (by simp) (by simp; omega),
+    get_back _ 2 (by simp) (by simp; omega), get_back _ 1 (by simp) (by simp; omega)]
+  simp only [List.length_append, List.length_map, List.length_range, List.length_singleton]
+  rw [show (roundsSt t c 3 N tag j).s.length + (3 + 1) - 4 = (roundsSt t c 3 N tag j).s.length + 0 by omega,
+    show (roundsSt t c 3 N tag j).s.length + (3 + 1) - 3 = (roundsSt t c 3 N tag j).s.length + 1 by omega,
+    show (roundsSt t c 3 N tag j).s.length + (3 + 1) - 2 = (roundsSt t c 3 N tag j).s.length + 2 by omega,
+    show (roundsSt t c 3 N tag j).s.length + (3 + 1) - 1 = (roundsSt t c 3 N tag j).s.length + 3 by omega,
+    getD_mid, getD_mid, getD_mid, getD_mid]
+  rw [IntMulCDyn.cubicNext_eq]
+  simp only [push_def, roundsSt]
+  rw [← hrs] at hrl ⊢
+  rw [take_succ_getD _ j hrl, rBlock_snoc, hrs, hQ]
+  simp [List.getD_eq_getElem?_getD, List.range_succ, Nat.add_assoc]
+  have h := roundCoeffs_take (F := F) 2 (scRunC (fun p => stratAt env t.d p tag.toNat) 3 [] c (List.take j rs))
+    (env.P (List.take (t.d + j) env.ch) tag.toNat)
+  simp [List.getD_eq_getElem?_getD, List.range_succ] at h
+  rw [h]
+
+/-- **A compiled quadratic sum-check** of `N` rounds of message `tag` from the claim `c` pushes
+the claim and `rBlock` of degree two on the next `N` challenges. -/
+theorem quadRounds_eq (t : Tok env) (c : F) (N : Nat) (tag : UInt64) (hN : t.d + N ≤ env.ch.length)
+    (hl : t.s.length + 4 * N + 6 < 2 ^ 64) :
+    IntMulC.quadRounds (H := Model env) t c (UInt64.ofNat N) tag = roundsSt t c 2 N tag N := by
+  unfold IntMulC.quadRounds
+  have h0 : IntMulC.Ops.push (H := Model env) t c = roundsSt t c 2 N tag 0 := by
+    simp [roundsSt, rBlock]
+  rw [h0]
+  apply loop_inv N _ _ (by omega)
+  intro j hj
+  have hlen := roundsSt_len t c 2 N tag j (by omega) hN
+  have hrsl : (((env.ch.drop t.d).take N).take j).length = j := by
+    simp only [List.length_take, List.length_drop]; omega
+  -- the claim on top
+  have htop : (IntMulC.top (H := Model env) (roundsSt t c 2 N tag j) : F)
+      = scRunC (fun p => stratAt env t.d p tag.toNat) 2 [] c (((env.ch.drop t.d).take N).take j) := by
+    unfold IntMulC.top
+    rw [show (1 : UInt64) = UInt64.ofNat 1 from rfl, get_back _ 1 (by omega) (by omega), hlen]
+    rw [show t.s.length + 1 + (2 + 2) * j - 1 = t.s.length + (2 + 2) * (((env.ch.drop t.d).take N).take j).length by
+      rw [hrsl]; omega]
+    simp only [roundsSt]
+    rw [getD_mid, rBlock_claim]
+  simp only []
+  rw [htop]
+  generalize hrs : (env.ch.drop t.d).take N = rs at hrsl htop
+  have hQ : stratAt env t.d ([] ++ rs.take j) tag.toNat = env.P (env.ch.take (t.d + j)) tag.toNat := by
+    rw [take_ch t N j (Nat.le_of_lt hj), hrs]; rfl
+  have hr : env.ch.getD (t.d + j) zero = rs.getD j zero := by rw [getD_ch t N j hj, hrs]
+  have hrl : j < rs.length := by rw [← hrs]; simp only [List.length_take, List.length_drop]; omega
+  have hT : IntMulC.Ops.draw (Model env) (IntMulC.Ops.recv (Model env) (roundsSt t c 2 N tag j) tag 2)
+      = ({ s := (roundsSt t c 2 N tag j).s ++ ((List.range 2).map
+            (fun i => (env.P (env.ch.take (t.d + j)) tag.toNat).getD i zero) ++ [rs.getD j zero]),
+           d := t.d + j + 1, ok := t.ok } : St F) := by
+    simp only [recv_def, draw_def, List.append_assoc, roundsSt, ← hr]
+    rfl
+  rw [hT]
+  have hL : (roundsSt t c 2 N tag j).s.length < 2 ^ 64 := by omega
+  simp only [show (3 : UInt64) = UInt64.ofNat 3 from rfl,
+    show (2 : UInt64) = UInt64.ofNat 2 from rfl, show (1 : UInt64) = UInt64.ofNat 1 from rfl]
+  rw [get_back _ 3 (by simp) (by simp; omega),
+    get_back _ 2 (by simp) (by simp; omega), get_back _ 1 (by simp) (by simp; omega)]
+  simp only [List.length_append, List.length_map, List.length_range, List.length_singleton]
+  rw [show (roundsSt t c 2 N tag j).s.length + (2 + 1) - 3 = (roundsSt t c 2 N tag j).s.length + 0 by omega,
+    show (roundsSt t c 2 N tag j).s.length + (2 + 1) - 2 = (roundsSt t c 2 N tag j).s.length + 1 by omega,
+    show (roundsSt t c 2 N tag j).s.length + (2 + 1) - 1 = (roundsSt t c 2 N tag j).s.length + 2 by omega,
+    getD_mid, getD_mid, getD_mid]
+  rw [IntMulCDyn.quadNext_eq]
+  simp only [push_def, roundsSt]
+  rw [← hrs] at hrl ⊢
+  rw [take_succ_getD _ j hrl, rBlock_snoc, hrs, hQ]
+  simp [List.getD_eq_getElem?_getD, List.range_succ, Nat.add_assoc]
+  have h := roundCoeffs_take (F := F) 1 (scRunC (fun p => stratAt env t.d p tag.toNat) 2 [] c (List.take j rs))
+    (env.P (List.take (t.d + j) env.ch) tag.toNat)
+  simp [List.getD_eq_getElem?_getD, List.range_succ] at h
+  rw [h]
+
+
+theorem map_getD_range (l : List F) : (List.range l.length).map (fun j => l.getD j zero) = l := by
+  apply List.ext_getElem (by simp)
+  intro i h1 h2
+  simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem (by simpa using h1)]
+
+/-- **`pointOf` reads the rounds' challenges**: after a sum-check of degree `D` whose claim sits
+at `rb`, it pushes the challenges `rs`. -/
+theorem pointOf_rounds (t : Tok env) (pre more : List F) (Q : List F → List F) (D : Nat) (pref : List F)
+    (c : F) (rs : List F) (hs : t.s = pre ++ c :: rBlock Q D pref c rs ++ more)
+    (hl : t.s.length + rs.length + (D + 2) * rs.length + D + 4 < 2 ^ 64) :
+    IntMulC.pointOf (H := Model env) t (UInt64.ofNat pre.length) (UInt64.ofNat (D + 2)) (UInt64.ofNat rs.length)
+      = ({ t with s := t.s ++ rs } : St F) := by
+  have hL : t.s.length = pre.length + 1 + (D + 2) * rs.length + more.length := by
+    rw [hs]; simp [rBlock_length]; omega
+  unfold IntMulC.pointOf
+  conv => rhs; rw [← map_getD_range rs]
+  have hn : (UInt64.ofNat rs.length).toNat = rs.length := u_ofNat (by omega)
+  refine (pushAll_eq t _ _ (fun j => rs.getD j zero) ?_).trans (by rw [hn])
+  intro k hk
+  rw [hn] at hk
+  have hk2 : (D + 2) * (k + 1) ≤ (D + 2) * rs.length := Nat.mul_le_mul_left _ hk
+  rw [Nat.mul_succ] at hk2
+  simp only [get_def]
+  have e : (UInt64.ofNat pre.length + 1 + UInt64.ofNat (D + 2) * UInt64.ofNat k + (UInt64.ofNat (D + 2) - 2)).toNat
+      = pre.length + ((D + 2) * k + D + 1) := by
+    have h2 : (UInt64.ofNat (D + 2) - 2).toNat = D := by
+      rw [show (2 : UInt64) = UInt64.ofNat 2 from rfl, u_sub (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega),
+        u_ofNat (by omega), u_ofNat (by omega)]; omega
+    have hm : (UInt64.ofNat (D + 2) * UInt64.ofNat k).toNat = (D + 2) * k := by
+      rw [u_mul (by rw [u_ofNat (by omega), u_ofNat (by omega)]; omega), u_ofNat (by omega), u_ofNat (by omega)]
+    have h1 : (UInt64.ofNat pre.length + 1).toNat = pre.length + 1 := by
+      rw [u_add (by rw [u_ofNat (by omega)]; simp; omega), u_ofNat (by omega)]; rfl
+    rw [u_add (by rw [u_add (by rw [h1, hm]; omega), h1, hm, h2]; omega), u_add (by rw [h1, hm]; omega),
+      h1, hm, h2]
+    omega
+  rw [e]
+  have h1 : pre.length + ((D + 2) * k + D + 1) < t.s.length := by omega
+  rw [getD_left _ _ _ h1, hs, List.append_assoc, getD_mid]
+  have h2 : (D + 2) * k + D + 1 < (c :: rBlock Q D pref c rs).length := by
+    simp only [List.length_cons, rBlock_length]; omega
+  rw [getD_left _ _ _ h2, rBlock_chal Q D rs pref c k hk]
 
 end RoundsRun
 
