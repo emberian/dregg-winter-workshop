@@ -10,8 +10,9 @@ on tokens of a scratch list. Here they act on a field `F` (`Dsig.Piop.LawfulFiel
 on a state `St` (`Model`, `Tok`): the field operations and inverse, `node`, `skipPt` and `pinPt`
 as the environment's constants, `eqIdx` as `Dsig.Piop.Twist.eqTab` of the scratch entries it
 names, the scratch list with `push` appending and `get` reading an entry (zero past the end),
-`recv` appending the prover's message for the challenges drawn so far, `draw` appending the next
-challenge, and `assertZero` conjoining `h = 0` to the state's verdict. That the Rust operations
+`recv` appending the first `k` values of the prover's next message (the `n`-th, after the
+challenges drawn so far), `draw` appending the next challenge, and `assertZero` conjoining
+`h = 0` to the state's verdict. That the Rust operations
 compute these (`dsig-slab/src/arx/lean.rs` over `intmul_lean`'s arena: products, sums and
 inverses of `GF(2^320)`, `Field::domain_node`, the skip domain's points, `eq` tables, the
 transcript's absorb and draw in this order, a list that refuses a stale token) is the kernels'
@@ -77,8 +78,9 @@ theorem u_beq (k : Nat) (i : UInt64) (hk : k < 2 ^ 64) : (UInt64.ofNat k == i) =
 variable {F : Type} [LawfulField F]
 
 /-- The environment of an evaluation: the interpolation nodes, the skip domain's points and
-pinned coordinates, the statement's words, the prover's strategy (the message of tag `k` after
-the challenges drawn so far) and the challenges in the order drawn. -/
+pinned coordinates, the statement's words, the prover's strategy (`P pref n`: its `n`-th message,
+counted from zero, when the challenges drawn so far are `pref`) and the challenges in the order
+drawn. -/
 structure Env (F : Type) where
   node : Nat → F
   skipPt : Nat → F
@@ -87,11 +89,12 @@ structure Env (F : Type) where
   P : List F → Nat → List F
   ch : List F
 
-/-- The state of an evaluation: the scratch list, the number of challenges drawn, and whether
-every `assertZero` so far held. -/
+/-- The state of an evaluation: the scratch list, the number of challenges drawn, the number of
+messages received, and whether every `assertZero` so far held. -/
 structure St (F : Type) where
   s : List F
   d : Nat
+  n : Nat
   ok : Bool
 
 /-- The `n` entries of `s` from `b`, zero past the end. -/
@@ -118,8 +121,8 @@ noncomputable instance model (env : Env F) : ArxC.Ops (Model env) (Tok env) wher
   push t h := { t with s := t.s ++ [h] }
   get t i := t.s.getD i.toNat zero
   len t := UInt64.ofNat t.s.length
-  recv t tag k :=
-    { t with s := t.s ++ (List.range k.toNat).map fun i => (env.P (env.ch.take t.d) tag.toNat).getD i zero }
+  recv t _ k :=
+    ⟨t.s ++ (List.range k.toNat).map (fun i => (env.P (env.ch.take t.d) t.n).getD i zero), t.d, t.n + 1, t.ok⟩
   draw t := { t with s := t.s ++ [env.ch.getD t.d zero], d := t.d + 1 }
   assertZero t h := { t with ok := t.ok && @decide ((h : F) = zero) (Classical.propDecidable _) }
 
