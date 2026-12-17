@@ -73,7 +73,8 @@ def wireBody (Y : Nat) : List EvmStmt := [
 
 /-- Outside every byte `j` wiring rounds wrote. -/
 def Out (Y j q : Nat) : Prop :=
-  (q < 0x400 ∨ 0x580 ≤ q) ∧ (q < 0x800 ∨ 0x850 ≤ q) ∧ (q < 0x1000 ∨ 0x1000 + 32 * j ≤ q) ∧
+  (q < 0x400 ∨ 0x4c0 ≤ q) ∧ (q < 0x500 ∨ 0x580 ≤ q) ∧ (q < 0x800 ∨ 0x850 ≤ q) ∧
+    (q < 0x1000 ∨ 0x1000 + 32 * j ≤ q) ∧
     (q < 0x1300 + Y ∨ 0x1300 + Y + 24 * j ≤ q)
 
 /-- After `j` wiring rounds, from the memory `M`. -/
@@ -105,7 +106,7 @@ theorem wire_pass (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
       (EvmDsl.seqList (wireBody Y ++ [inc 0x400 1])) := by
   -- absorb the packet
   have z0 : rd G 0x7f7 9 = z := by
-    rw [rd_congr fun q q1 q2 => h.keep q (by omega) ⟨by omega, by omega, by omega, by omega⟩]; exact hz
+    rw [rd_congr fun q q1 q2 => h.keep q (by omega) ⟨by omega, by omega, by omega, by omega, by omega⟩]; exact hz
   have e1 := absorb_run ctx.calldata G (pure_g ctx.calldata G (p := 0x420) (by decide))
     (pure_g ctx.calldata G (p := 0x440) (by decide)) (by rw [h.cb]; decide)
   rw [h.cp, h.cb, z0, h.st] at e1
@@ -131,7 +132,7 @@ theorem wire_pass (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
   have s2 : rd G2 0x800 32 = vS z s ctx.calldata p1 (j + 1) := by
     rw [rd_congr fun q q1 q2 => k2 q (by omega)]; exact s1
   have T2 : Rows 0x2400 G2 := rows_keep hT fun q hq => (k2 q (by omega)).trans ((k1 q (by omega)).trans
-    (h.keep q (by omega) ⟨by omega, by omega, by omega, by omega⟩))
+    (h.keep q (by omega) ⟨by omega, by omega, by omega, by omega, by omega⟩))
   -- `t ← v_j`
   have e3 := squeeze_run ctx.calldata G2 T2 (dst := 0x460) (by decide)
   rw [s2] at e3
@@ -152,7 +153,7 @@ theorem wire_pass (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
   have k4 : ∀ q, (q < 0x1000 + 32 * j ∨ 0x1000 + 32 * j + 32 ≤ q) → G4 q = G3 q := fun q hq => by
     rw [hG4]; exact up_apart _ _ _ _ hq
   have v4 : val G4 (0x1000 + 32 * j) = rep (vC z s ctx.calldata p1 j) := by rw [hG4]; exact val_word _ _ (rep_lt _)
-  have k40 : ∀ q, 96 ≤ q → (q < 0x400 ∨ 0x580 ≤ q) → (q < 0x800 ∨ 0x850 ≤ q) →
+  have k40 : ∀ q, 96 ≤ q → (q < 0x400 ∨ 0x4c0 ≤ q) → (q < 0x800 ∨ 0x850 ≤ q) →
       (q < 0x1000 + 32 * j ∨ 0x1000 + 32 * j + 32 ≤ q) →
       (q < 0x1300 + Y + 24 * j ∨ 0x1300 + Y + 24 * j + 24 ≤ q) → G4 q = G q := fun q q0 q1 q2 q3 q4 =>
     (k4 q q3).trans ((k3 q (by omega)).trans ((k2 q q4).trans (k1 q q2)))
@@ -161,7 +162,7 @@ theorem wire_pass (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
       (k1 r (by omega))))
   have T4 : Rows 0x2400 G4 := rows_keep hT fun q hq =>
     (k40 q (by omega) (by omega) (by omega) (by omega) (by omega)).trans
-      (h.keep q (by omega) ⟨by omega, by omega, by omega, by omega⟩)
+      (h.keep q (by omega) ⟨by omega, by omega, by omega, by omega, by omega⟩)
   refine hp hR e1 (hp hR e2 (hp hR e3 (hp hR e4 ?_)))
   -- the round's reduction
   refine hoare_seq (P3AirAdvance.advance_spec hR hE hfn hrank
@@ -188,29 +189,30 @@ theorem wire_pass (hR : HaltOk R) (hE : ∀ e, R (.error e)) (hfn : fns[0]? = so
       val_congr fun r r1 r2 => k4 r (by omega), c3]
   -- `j ← j + 1`
   refine hq hR (P3AirChallenges.inc_run ctx.calldata G6 j c6 (by omega)) fun t ht => ⟨_, ht, ?_⟩
-  have k86 : ∀ q, 96 ≤ q → (q < 0x400 ∨ 0x580 ≤ q) → upd G6 0x400 (word (j + 1)) q = G4 q := fun q q0 q1 => by
+  have k86 : ∀ q, 96 ≤ q → (q < 0x400 ∨ 0x4c0 ≤ q) → (q < 0x500 ∨ 0x580 ≤ q) →
+      upd G6 0x400 (word (j + 1)) q = G4 q := fun q q0 q1 q1' => by
     rw [up_apart _ _ _ _ (by omega), k6 q q0 (by omega)]
     exact k5 q q0 ⟨by unfold Scr; omega, by omega, by omega⟩
   refine ⟨by omega, val_word _ _ (by omega), ?_, ?_, ?_, ?_, ?_, fun i hi => ?_, fun i hi => ?_, fun q q0 q1 => ?_⟩
   · rw [ap32 _ _ _ _ (by omega), val_congr fun r r1 r2 => k6 r (by omega) (by omega), p5]; omega
   · rw [ap32 _ _ _ _ (by omega), val_congr fun r r1 r2 => k6 r (by omega) (by omega),
       v54 _ (.inr (.inr (.inr rfl))), v40 _ (.inr (.inl rfl)), h.cb]
-  · rw [rd_congr fun q q1 q2 => (k86 q (by omega) (by omega)).trans ((k4 q (by omega)).trans
+  · rw [rd_congr fun q q1 q2 => (k86 q (by omega) (by omega) (by omega)).trans ((k4 q (by omega)).trans
       (k3 q (by omega)))]
     exact s2
   · rw [ap32 _ _ _ _ (by omega), val_congr fun r r1 r2 => k6 r (by omega) (by omega), s5]; rfl
   · rw [ap32 _ _ _ _ (by omega), w6]; rfl
-  · rw [val_congr fun r r1 r2 => k86 r (by omega) (by omega)]
+  · rw [val_congr fun r r1 r2 => k86 r (by omega) (by omega) (by omega)]
     rcases Nat.lt_succ_iff_lt_or_eq.1 hi with hi | rfl
     · rw [val_congr fun r r1 r2 => k40 r (by omega) (by omega) (by omega) (by omega) (by omega), h.vv i hi]
     · exact v4
-  · rw [rd_congr fun r r1 r2 => k86 r (by omega) (by omega)]
+  · rw [rd_congr fun r r1 r2 => k86 r (by omega) (by omega) (by omega)]
     rcases Nat.lt_succ_iff_lt_or_eq.1 hi with hi | rfl
     · rw [rd_congr fun r r1 r2 => k40 r (by omega) (by omega) (by omega) (by omega) (by omega), h.raw i hi]
     · rw [rd_congr fun r r1 r2 => (k4 r (by omega)).trans (k3 r (by omega))]; exact r2
-  · obtain ⟨o1, o2, o3, o4⟩ := q1
-    rw [k86 q q0 o1, k40 q q0 o1 o2 (by omega) (by omega)]
-    exact h.keep q q0 ⟨o1, o2, by omega, by omega⟩
+  · obtain ⟨o0, o1, o2, o3, o4⟩ := q1
+    rw [k86 q q0 o0 o1, k40 q q0 o0 o2 (by omega) (by omega)]
+    exact h.keep q q0 ⟨o0, o1, o2, by omega, by omega⟩
 
 open Dreggference.Evm.P3AirCommon in
 /-- **The wiring rounds**: from the claim `σ0`, the weight `W0`, `pos = p1`, `bytes = 48` and the
