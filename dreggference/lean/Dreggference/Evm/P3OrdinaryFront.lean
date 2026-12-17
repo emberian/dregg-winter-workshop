@@ -298,4 +298,79 @@ theorem decode_spec (hR : HaltOk R) (hE : ∀ e, R (.error e)) (h0 : inp 0 = zer
 
 end Decode
 
+
+/-! ## From the fetched tape to the return -/
+
+section Assoc
+variable {fns : Array EvmFn} {ctx : CallContext} {rank hidden : Nat}
+
+theorem eval_assoc (a b c : EvmStmt) (s : Frame.State) :
+    evalStmt fns ctx rank (.seq (.seq a b) c) hidden s = evalStmt fns ctx rank (.seq a (.seq b c)) hidden s := by
+  simp only [evalStmt]
+  cases evalStmt fns ctx rank a hidden s <;> rfl
+
+theorem eval_right (a : EvmStmt) {X Y : EvmStmt} (e : ∀ s, evalStmt fns ctx rank X hidden s = evalStmt fns ctx rank Y hidden s)
+    (s : Frame.State) :
+    evalStmt fns ctx rank (.seq a X) hidden s = evalStmt fns ctx rank (.seq a Y) hidden s := by
+  simp only [evalStmt]
+  cases evalStmt fns ctx rank a hidden s with
+  | halt o => rfl
+  | cont t => exact e t
+
+theorem eval_seq4 (a b c d k : EvmStmt) (s : Frame.State) :
+    evalStmt fns ctx rank (.seq (.seq a (.seq b (.seq c d))) k) hidden s =
+      evalStmt fns ctx rank (.seq a (.seq b (.seq c (.seq d k)))) hidden s := by
+  rw [eval_assoc, eval_right a (eval_assoc b (.seq c d) k),
+    eval_right a (eval_right b (eval_assoc c d k))]
+
+theorem hoare_of_eval {P Q : Frame.State → Prop} {R : Except Fault Frame.Exit → Prop} {X Y : EvmStmt}
+    (e : ∀ s, evalStmt fns ctx rank X hidden s = evalStmt fns ctx rank Y hidden s)
+    (h : EvmHoare fns ctx rank hidden P Q R X) : EvmHoare fns ctx rank hidden P Q R Y := by
+  intro s hs; rw [← e s]; exact h s hs
+
+end Assoc
+
+section After
+variable (p : Program) (n0 : Nat) (inp : Nat → F) (T : Nat → UInt8) (sb words : Nat) (xs : Nat → Nat)
+variable {ctx : CallContext} {w : World}
+
+theorem rest3_eq (addr : Nat) : rest 3 (P3NativeOrdinary.progLayout addr (P3OrdinaryTape.planOf n0 p) sb (sb + 8 * words)).main =
+    .seq (P3NativeOrdinary.decode sb) (.seq (P3NativeOrdinary.bitWeights n0 (4 * p.cut))
+      (.seq (P3NativeOrdinary.buildPart p.bits0 0) (.seq (P3NativeOrdinary.buildPart p.bits1 1)
+        (.seq (P3NativeOrdinary.publicWords sb (sb + 8 * words))
+          (rest 8 (P3NativeOrdinary.progLayout addr (P3OrdinaryTape.planOf n0 p) sb (sb + 8 * words)).main))))) := rfl
+
+/-- **The interpreter after the tape is fetched.** From memory whose bytes from `0x30000` on hold
+`encode p`, the rest of `progLayout` returns the packed words of `den` at the constant and matrix
+registers, for the inputs `inp`: zero and one, the field elements whose limbs the call data holds
+(`hl`), and at each projection register the sum over the bits of statement word `i` (call-data
+bytes `sb + 8 i`, `hcd`) of `den` at the bit-weight registers (`hproj`). Partial correctness: any
+exceptional halt is allowed. `wf` is `program_reads` and the build's `fitsOf`. -/
+theorem after_fetch (addr : Nat) (wf : WF p n0 (2 + sb / 24)) (hn : n0 = 2 + sb / 24 + words)
+    (hc : p.constant < n0 + p.ops.size) (hm : p.matrix < n0 + p.ops.size)
+    (htape : Holds T 0x30000 (bs (P3OrdinaryTape.encode p))) (hsb : sb % 24 = 0)
+    (h0 : inp 0 = zero) (h1 : inp 1 = one)
+    (hl : ∀ i, i < sb / 24 → Limbs ctx.calldata (24 * i) (inp (2 + i)))
+    (hcd : ∀ i, i < words → Le8 ctx.calldata (sb + 8 * i) (xs i))
+    (hproj : ∀ i, i < words → inp (2 + sb / 24 + i) =
+      total ((List.range 64).map fun b => mul (bitVal ((xs i).testBit b)) (den n0 p.ops inp (bitReg p b))))
+    (hfb : sb + 8 * words < 2 ^ 256) :
+    EvmHoare P3Wide.fns ctx P3Wide.fns.size 0 (fun s => ∃ F, Line w F [] s ∧ Above T F) (fun _ => False)
+      (Returns (P3WideTimes.word (rep (den n0 p.ops inp p.constant)) ++
+        P3WideTimes.word (rep (den n0 p.ops inp p.matrix))))
+      (rest 3 (P3NativeOrdinary.progLayout addr (P3OrdinaryTape.planOf n0 p) sb (sb + 8 * words)).main) := by
+  have hR := returns_haltOk (P3WideTimes.word (rep (den n0 p.ops inp p.constant)) ++
+    P3WideTimes.word (rep (den n0 p.ops inp p.matrix)))
+  have hE := returns_error (P3WideTimes.word (rep (den n0 p.ops inp p.constant)) ++
+    P3WideTimes.word (rep (den n0 p.ops inp p.matrix)))
+  have hpre := wf.bounds.1
+  rw [rest3_eq]
+  refine hoare_seq (decode_spec inp T sb hR hE h0 h1 hl hsb (by omega)) (hoare_of_eval (eval_seq4 _ _ _ _ _) ?_)
+  exact hoare_seq (mid_spec p n0 inp T sb words xs hR hE P3WideTimes.fns_zero (by decide) wf hn htape hcd hproj hfb)
+    (from_pub p n0 inp T wf hc hm htape addr sb (sb + 8 * words))
+
+#assert_std_axioms after_fetch
+
+end After
+
 end Dreggference.Evm.P3OrdinaryFront
