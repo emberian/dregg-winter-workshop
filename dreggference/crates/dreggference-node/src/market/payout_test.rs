@@ -2,7 +2,7 @@
 //! directory is present on this fork until the worker has finished collecting.
 use super::super::{
     codec, funding_peer::Observation, payout, payout_apply, LocalMarket, ReservationRequest,
-    Result, QUOTE,
+    Result, quote,
 };
 use dreggference_sdk::dreggfi_router::ChainShieldedPool;
 use dreggference_wire::pool5::{DrgPool5Note, POOL5_RECENT_ROOTS_CAP};
@@ -168,7 +168,7 @@ fn replay(mode: Mode) -> Result<()> {
             .map_err(|e| format!("{e:?}"))?;
     }
     assert!(!pool.is_known_root(&old));
-    let before = pool.vault_balance(&QUOTE);
+    let before = pool.vault_balance(&quote());
     let expected_reserve = if mode == Mode::Retain {
         before
     } else {
@@ -319,7 +319,7 @@ fn replay(mode: Mode) -> Result<()> {
         })?;
         assert!(market.pin() == Some(accepted) && market.predecessor(accepted)? == Some(moved));
         assert_eq!(
-            market.pool().unwrap().vault_balance(&QUOTE),
+            market.pool().unwrap().vault_balance(&quote()),
             expected_reserve
         );
         accepted
@@ -347,21 +347,21 @@ fn replay(mode: Mode) -> Result<()> {
         assert_eq!(first, prior.tree().len());
         assert_eq!(start, prior.published_memos().len());
         assert!(settled
-            .payout_effect_since(&prior, moved, observation.nf, QUOTE, 3)
+            .payout_effect_since(&prior, moved, observation.nf, quote(), 3)
             .is_err());
         let mut bad = claim.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
-        assert!(payout_apply::claim_only(prior.clone(), observation.nf, 3, &bad).is_err());
-        assert!(payout_apply::apply(prior, observation.nf, 3, &claim, &[]).is_err());
+        assert!(payout_apply::claim_only(prior.clone(), observation.nf, 3, 500, &bad).is_err());
+        assert!(payout_apply::apply(prior, observation.nf, 3, 500, &claim, &[]).is_err());
     } else {
         spend[200] ^= 1;
-        assert!(payout_apply::apply(prior.clone(), observation.nf, 3, &claim, &spend).is_err());
+        assert!(payout_apply::apply(prior.clone(), observation.nf, 3, 500, &claim, &spend).is_err());
         assert!(prior.export_ledger()?.1 == moved);
         spend[200] ^= 1;
-        assert!(payout_apply::apply(prior.clone(), observation.nf, 4, &claim, &spend).is_err());
+        assert!(payout_apply::apply(prior.clone(), observation.nf, 4, 500, &claim, &spend).is_err());
         assert!(prior.export_ledger()?.1 == moved);
-        assert!(payout_apply::apply(prior, observation.nf, 3, &claim, &spend)?.1 == terminal);
+        assert!(payout_apply::apply(prior, observation.nf, 3, 500, &claim, &spend)?.1 == terminal);
     }
     // Start a different process with the same pinned endpoint and no buyer.
     let mut restarted = Server(
@@ -383,7 +383,7 @@ fn replay(mode: Mode) -> Result<()> {
         let mut pool = market.pool().unwrap().clone();
         pool.deposit_note(DrgPool5Note::standard([19; 32], 1, [20; 32], [99; 24]))
             .map_err(|e| format!("{e:?}"))?;
-        assert_eq!(pool.vault_balance(&QUOTE), expected_reserve);
+        assert_eq!(pool.vault_balance(&quote()), expected_reserve);
         market.commit(pool)?
     };
     assert!(later != terminal);
@@ -469,7 +469,7 @@ fn replay(mode: Mode) -> Result<()> {
         let market = LocalMarket::open(&ledger)?;
         assert_eq!(market.pin(), Some(later));
         assert_eq!(
-            market.pool().unwrap().vault_balance(&QUOTE),
+            market.pool().unwrap().vault_balance(&quote()),
             expected_reserve
         );
     }
@@ -513,7 +513,7 @@ fn replay(mode: Mode) -> Result<()> {
             assert_eq!(host.pin(), Some(exit_pin));
             let mut after = host.snapshot(exit_pin)?;
             assert!(!after.has_retained(observation.nf));
-            assert_eq!(after.vault_balance(&QUOTE), before - 3);
+            assert_eq!(after.vault_balance(&quote()), before - 3);
             assert_eq!(after.tree().len(), host.snapshot(later)?.tree().len() + 3);
             after
                 .deposit_note(DrgPool5Note::standard([19; 32], 1, [20; 32], [100; 24]))
@@ -528,7 +528,7 @@ fn replay(mode: Mode) -> Result<()> {
             LocalMarket::open(&ledger)?
                 .pool()
                 .unwrap()
-                .vault_balance(&QUOTE),
+                .vault_balance(&quote()),
             before - 3
         );
         assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(advanced));
@@ -605,13 +605,13 @@ fn exhausted_channel_uses_the_actual_ordered_position() -> Result<()> {
     let closed = host.snapshot(terminal)?;
     drop(host);
     let due = pool
-        .vault_balance(&QUOTE)
-        .checked_sub(closed.vault_balance(&QUOTE))
+        .vault_balance(&quote())
+        .checked_sub(closed.vault_balance(&quote()))
         .ok_or("wrong debit")?;
     let (opening, terms) = codec::read_opening(&order, 1, due, 500)?;
     let index = opening.index;
     let leaf = terms
-        .channel_note(QUOTE, due, &opening.secret, opening.salt)
+        .channel_note(quote(), due, &opening.secret, opening.salt)
         .commitment();
     let witness = compact_tree::witness_for_pool(&pool, index)?;
     let first = pool.tree().len();
@@ -624,6 +624,7 @@ fn exhausted_channel_uses_the_actual_ordered_position() -> Result<()> {
     let vault = WasmPool5Vault::open(escrow::worker_prf()?, None)?;
     let mut claim = Delivery {
         reserved: due,
+        expiry: 500,
         stmt: &claim.stmt,
         proof: &claim.proof,
         envelopes: &claim.envelopes,

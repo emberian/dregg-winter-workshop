@@ -23,19 +23,24 @@ use tokio::{
 
 const BID_WINDOW: Duration = Duration::from_secs(5);
 const RESERVATION_WINDOW: Duration = Duration::from_secs(5);
+/// Through a relay a client first joins the relay, then the operator's
+/// handshake crosses it: both windows grow.
+const RELAYED_WINDOW: Duration = Duration::from_secs(30);
+
+fn window(direct: Duration) -> Result<Duration, String> {
+    Ok(if peer::reach()?.relayed() {
+        RELAYED_WINDOW
+    } else {
+        direct
+    })
+}
 // A zero-capacity handoff can miss the instant the service thread returns
 // to recv(). Allow two short retries without queueing behind generation.
 const BACKOFF: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(40)];
 
 fn route(path: &Path) -> Result<(&str, SocketAddr), String> {
     let address = path.to_str().ok_or("invalid provider address")?;
-    let peer_addr = peer::parse(address)?;
-    let dest = peer_addr
-        .ip_addrs()
-        .next()
-        .copied()
-        .ok_or("missing direct provider address")?;
-    Ok((address, peer::local_addr(dest)?))
+    Ok((address, peer::source(&peer::parse(address)?)))
 }
 
 async fn quote(endpoint: Endpoint, remote: String, request: Request) -> Option<SignedOffer> {
@@ -68,7 +73,7 @@ pub(super) fn bids(
     }
     peer::runtime()?.block_on(async {
         let mut replies = vec![None; endpoints.len()];
-        let deadline = Instant::now() + BID_WINDOW;
+        let deadline = Instant::now() + window(BID_WINDOW)?;
         let mut routes = BTreeMap::<SocketAddr, Endpoint>::new();
         let mut requests = JoinSet::new();
         for (index, path) in endpoints.iter().enumerate() {
@@ -158,6 +163,7 @@ async fn reserve_once(endpoint: &Endpoint, remote: &str, bytes: &[u8]) -> Attemp
 
 pub(super) fn reserve(socket: &Path, r: &ReservationRequest) -> Result<Acceptance, String> {
     let (remote, src) = route(socket)?;
+    let budget = window(RESERVATION_WINDOW)?;
     let bytes = r.to_bytes().map_err(|e| e.to_string())?;
     peer::runtime()?.block_on(async {
         let endpoint = peer::bind(src, None, ALPN).await?;
@@ -166,7 +172,7 @@ pub(super) fn reserve(socket: &Path, r: &ReservationRequest) -> Result<Acceptanc
         // Never reissue after a refusal, malformed response or bad signature.
         for pause in BACKOFF.into_iter().map(Some).chain([None]) {
             if let Ok(Attempt::Complete(outcome)) =
-                timeout(RESERVATION_WINDOW, reserve_once(&endpoint, remote, &bytes)).await
+                timeout(budget, reserve_once(&endpoint, remote, &bytes)).await
             {
                 reply = outcome;
                 break;
@@ -196,7 +202,8 @@ mod tests {
         let roster = tmp.path().join("providers");
         let key = ReceiptPqKey::from_xi(&[11; 32]);
         let operator = key.pk_hash();
-        let mut holds = Capacity::open(tmp.path(), operator, false)?;
+        let net = super::super::net();
+        let mut holds = Capacity::open(tmp.path(), operator, false, net.schedule)?;
         let (send, receive) = mpsc::sync_channel(1);
         let listener = thread::spawn(move || {
             peer::runtime().unwrap().block_on(async move {
@@ -225,7 +232,7 @@ mod tests {
                                 assert_eq!(offer_request.take().unwrap(), msg.inner.request);
                                 let tender = Request::from_bytes(&msg.inner.request).unwrap();
                                 let reply =
-                                    directory::bid_reply(tender, &key, 2, 4, &holds).unwrap();
+                                    directory::bid_reply(net, tender, &key, 2, 4, &holds).unwrap();
                                 msg.tx.send(Ok(reply.to_bytes().to_vec())).await.unwrap();
                             }
                             MarketMessage::Reserve(msg) => {
@@ -244,7 +251,7 @@ mod tests {
                                 let r =
                                     ReservationRequest::from_bytes(&msg.inner.reservation).unwrap();
                                 let sig =
-                                    directory::hold_reply(&r, &key, 2, 4, &mut holds).unwrap();
+                                    directory::hold_reply(net, &r, &key, 2, 4, &mut holds).unwrap();
                                 if index == 3 {
                                     original = Some((msg.inner.reservation, sig));
                                     conn.close(0u32.into(), b"response lost");
@@ -281,7 +288,7 @@ mod tests {
             model_plan: [2; 32],
             policy: super::super::policy_digest(),
             scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
-            asset: super::super::QUOTE,
+            asset: super::super::quote(),
             buyer: [42; 32],
             deadline: 500,
         };
@@ -292,7 +299,7 @@ mod tests {
             incumbent: None,
             switch_cost: 0,
         };
-        let (path, plan, offer) = directory::ranked(&roster, tender, policy)?.pop().unwrap();
+        let (path, plan, offer) = directory::ranked(net, &roster, tender, policy)?.pop().unwrap();
         let terms =
             Pool5PayWordChannelTerms::open_from_seed(&[14; 32], 3, 2, 500, payee, tender.buyer)
                 .unwrap();
@@ -310,10 +317,10 @@ mod tests {
                 activate_before: 21,
             },
         )?;
-        let sig = directory::reserve(&path, &r)?;
+        let sig = directory::reserve(net, &path, &r)?;
         plan.verify_reservations(&[r.reservation()], &[sig], 20)?;
         assert_eq!(
-            directory::reserve(&path, &r).unwrap_err(),
+            directory::reserve(net, &path, &r).unwrap_err(),
             "operator declined reservation"
         );
         listener.join().unwrap();

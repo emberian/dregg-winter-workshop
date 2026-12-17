@@ -22,6 +22,7 @@ pub mod gguf_import;
 pub mod http_node;
 pub mod inference;
 pub mod inference_funding;
+pub mod market_network;
 pub mod mtp_conveyor;
 pub mod network;
 pub mod onion_transport;

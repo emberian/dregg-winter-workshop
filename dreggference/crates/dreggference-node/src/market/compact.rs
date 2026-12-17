@@ -30,7 +30,7 @@ pub(super) fn recover(host: &LocalMarket, terminal: Word, nf: Word, due: u64) ->
         .ok_or("missing payout predecessor")?;
     let prior = host.snapshot(base)?;
     let settled = host.snapshot(terminal)?;
-    let effect = settled.payout_effect_since(&prior, base, nf, super::QUOTE, due)?;
+    let effect = settled.payout_effect_since(&prior, base, nf, super::quote(), due)?;
     Ok(Receipt {
         base,
         terminal,
@@ -182,6 +182,7 @@ pub(super) fn collect(
         let vault = WasmPool5Vault::open(*paid.wallet()?, None)?;
         let delivery = Delivery {
             reserved: paid.reserved()?,
+            expiry: paid.expiry(),
             stmt: &opened.stmt,
             proof: &opened.proof,
             envelopes: &opened.envelopes,
@@ -232,7 +233,7 @@ pub(super) fn collect(
             final_root,
             nf,
             [spend[..32].try_into()?, spend[32..64].try_into()?],
-            super::QUOTE,
+            super::quote(),
             due,
             &opened.envelopes,
         );

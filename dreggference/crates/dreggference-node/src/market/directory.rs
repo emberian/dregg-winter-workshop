@@ -1,12 +1,31 @@
 //! Query pinned operators concurrently. Only a durable reservation
 //! over a proposed leaf permits funding a selected bid.
+//!
+//! Every check here is made on one network (`Deployment`). An operator dates
+//! its offer at its own current slot and a buyer takes it only while that slot
+//! is within the network's stated skew of the buyer's clock. The remaining
+//! slots of a reservation follow from the signed offer by the network schedule,
+//! so a retained reservation is rechecked from its own bytes at any later time.
+//!
+//! The operators a buyer may solicit come from the network's roster. A
+//! trusted directory file pins each operator's endpoint, receipt key hash and
+//! payee. A registry roster reads the program's on-chain operator registry:
+//! its hints file has the same lines but is not trusted. A hinted entry counts
+//! only when its key hash is the receipt key of an operator the registry
+//! admits with the required bond. The registry does not record a payee, so the
+//! payee of a hinted entry is authenticated by the operator alone: an award
+//! takes an offer only when the offer, signed by that registered key, names
+//! the same payee as the entry (`SignedOffer::verify`).
 use super::transport::{connect_timeout, is_disconnect, recv, send};
-use dreggference_node::receipt_pq::ReceiptPqKey;
+use dreggference_node::{
+    market_network::{Deployment, Roster},
+    receipt_pq::ReceiptPqKey,
+    worker_discovery::{registered_operators, RegisteredOperator},
+};
 use dreggference_sdk::provider_market::{
     Acceptance, BuyerPolicy, Market, Offer, Plan, Request, ReservationRequest, SignedOffer,
     WorkerPin, MAX_BIDDERS, RESERVATION_DOMAIN,
 };
-use dreggference_wire::pool5::pool5_scope;
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -18,7 +37,6 @@ use std::{
 
 const BID: u8 = 1;
 const RESERVE: u8 = 2;
-const SLOT: u64 = 20;
 const MAX_DIRECTORY: u64 = 256 * 1024;
 const BID_WINDOW: Duration = Duration::from_millis(750);
 type Candidate = (PathBuf, Plan, SignedOffer);
@@ -46,7 +64,67 @@ fn is_iroh(path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-pub(super) fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
+/// The operators a buyer may solicit on this network. `named` is the
+/// DIRECTORY argument: the trusted file of the built-in workshop network,
+/// and otherwise `-` or the path the description already names.
+pub(super) fn roster(net: &Deployment, named: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
+    let described = |file: &Path| {
+        if named != Path::new("-") && named != file {
+            return Err(format!(
+                "network {} names its roster ({}); pass - as DIRECTORY",
+                net.network,
+                file.display()
+            ));
+        }
+        Ok(())
+    };
+    match &net.roster {
+        Roster::Trusted(None) => endpoints(named),
+        Roster::Trusted(Some(file)) => {
+            described(file)?;
+            endpoints(file)
+        }
+        Roster::Registry { min_bond, hints } => {
+            described(hints)?;
+            let program = &net
+                .solana
+                .as_ref()
+                .ok_or("registry roster needs the solana cluster")?
+                .program;
+            // The client has checked the cluster's genesis hash.
+            let chain = net.chain()?;
+            let admitted =
+                registered_operators(&chain, program, *min_bond).map_err(|e| e.to_string())?;
+            registered(endpoints(hints)?, &admitted)
+        }
+    }
+}
+
+/// Keep the hinted entries whose key hash is a registered operator's receipt key.
+fn registered(
+    hints: Vec<(PathBuf, WorkerPin)>,
+    admitted: &[RegisteredOperator],
+) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
+    let keys: BTreeSet<[u8; 32]> = admitted.iter().map(|o| o.mldsa44_pk_hash).collect();
+    let mut kept = Vec::with_capacity(hints.len());
+    for (endpoint, pin) in hints {
+        if keys.contains(&pin.key_hash) {
+            kept.push((endpoint, pin));
+        } else {
+            eprintln!(
+                "Skipped hinted operator {} (not in the registry with the required bond)",
+                bs58::encode(pin.key_hash).into_string()
+            );
+        }
+    }
+    if kept.is_empty() {
+        return Err("no hinted operator is registered with the required bond".into());
+    }
+    Ok(kept)
+}
+
+/// Parse a directory or hints file. The lines carry no authority of their own.
+fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
     let mut input = String::new();
     File::open(directory)
         .map_err(|e| e.to_string())?
@@ -150,11 +228,14 @@ fn exchange(path: &Path, tag: u8, body: &[u8], limit: usize) -> Result<Vec<u8>, 
     Ok(data)
 }
 
-fn check_tender(t: &Request) -> Result<(), String> {
-    if t.scope != pool5_scope(&[1; 32], &[2; 32], &[3; 32])
-        || t.asset != super::QUOTE
+/// A tender belongs to this network and was open for offers at slot `at`:
+/// the operator's clock when it quotes, and afterwards the `ready_at` of the
+/// signed offer, which is that same reading.
+fn check_tender(net: &Deployment, t: &Request, at: u64) -> Result<(), String> {
+    if t.scope != net.scope()
+        || t.asset != net.asset
         || t.policy != super::policy_digest()
-        || t.deadline != 500
+        || !net.schedule.tender_is_open(t.deadline, at)
         || t.buyer == [0; 32]
     {
         return Err("wrong purchase deployment, buyer, policy or expiry".into());
@@ -201,21 +282,23 @@ fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<Sig
 
 #[cfg(test)]
 pub(super) fn ranked(
+    net: &Deployment,
     directory: &Path,
     tender: Request,
     policy: BuyerPolicy,
 ) -> Result<Vec<Candidate>, String> {
-    ranked_for(directory, tender, policy, None)
+    ranked_for(net, directory, tender, policy, None)
 }
 
 pub(super) fn ranked_for(
+    net: &Deployment,
     directory: &Path,
     tender: Request,
     policy: BuyerPolicy,
     operator: Option<[u8; 32]>,
 ) -> Result<Vec<Candidate>, String> {
-    check_tender(&tender)?;
-    let mut peers = endpoints(directory)?;
+    check_tender(net, &tender, net.now()?)?;
+    let mut peers = roster(net, directory)?;
     if let Some(key) = operator {
         // Never disclose even the tender to an unselected route.
         peers.retain(|(_, pin)| pin.key_hash == key);
@@ -232,10 +315,12 @@ pub(super) fn ranked_for(
     } else {
         local_bids(&peers, tender)
     };
-    rank_replies(peers, replies, tender, policy)
+    // The replies are compared with the buyer's clock as it reads now.
+    rank_replies(net, peers, replies, tender, policy)
 }
 
 fn rank_replies(
+    net: &Deployment,
     peers: Vec<(PathBuf, WorkerPin)>,
     replies: Vec<Option<SignedOffer>>,
     tender: Request,
@@ -244,6 +329,7 @@ fn rank_replies(
     if replies.len() != peers.len() {
         return Err("provider reply count differs from roster".into());
     }
+    let now = net.now()?;
     let mut candidates = Vec::with_capacity(peers.len());
     for ((socket, pin), reply) in peers.into_iter().zip(replies) {
         let Some(signed) = reply else {
@@ -259,10 +345,19 @@ fn rank_replies(
                 bs58::encode(pin.key_hash).into_string()
             )
         };
-        if signed.offer.ready_at != SLOT || signed.offer.slots_per_tick != 1 {
-            reason("outside workshop schedule");
+        let ask = signed.offer;
+        if !net.schedule.offer_is_current(ask.ready_at, now)
+            || ask.slots_per_tick != net.schedule.slots_per_tick
+        {
+            reason("offer dated outside the stated skew, or another schedule");
             continue;
         }
+        // Award at the last slot the lease may begin, so that its finish
+        // covers the whole activation window of this offer.
+        let Ok(start) = net.schedule.service_start(ask.ready_at) else {
+            reason("offer schedule out of range");
+            continue;
+        };
         if signed.offer.unit_price > policy.max_price || signed.offer.capacity < policy.ticks {
             reason("advertised price or capacity outside buyer limits");
             continue;
@@ -272,7 +367,7 @@ fn rank_replies(
             &policy,
             &[pin],
             std::slice::from_ref(&signed),
-            SLOT,
+            start,
         ) else {
             reason("offer failed verification or eligibility checks");
             continue;
@@ -301,28 +396,32 @@ fn rank_replies(
 
 #[cfg(test)]
 pub(super) fn select(
+    net: &Deployment,
     directory: &Path,
     tender: Request,
     policy: BuyerPolicy,
 ) -> Result<Candidate, String> {
-    ranked(directory, tender, policy)?
+    ranked(net, directory, tender, policy)?
         .into_iter()
         .next()
         .ok_or_else(|| "missing award".into())
 }
 
-pub(super) fn check_selection(r: &ReservationRequest) -> Result<(), String> {
-    check_tender(&r.plan.request)?;
+/// The reservation is the one this network's schedule derives from its signed
+/// offer. Nothing here reads a clock: whoever acts on the reservation checks
+/// its own clock against `activate_before` and the tender deadline.
+pub(super) fn check_selection(net: &Deployment, r: &ReservationRequest) -> Result<(), String> {
+    let ask = r.offer.offer;
+    check_tender(net, &r.plan.request, ask.ready_at)?;
     let [lease] = r.plan.leases.as_slice() else {
         return Err("expected one whole lease".into());
     };
     if r.index != 0
         || r.operator != lease.key_hash
-        || lease.payee != r.offer.offer.payee
-        || r.activate_before != SLOT + 1
-        || r.offer.offer.ready_at != SLOT
-        || r.offer.offer.slots_per_tick != 1
-        || lease.finish_by != SLOT + u64::from(lease.ticks)
+        || lease.payee != ask.payee
+        || Ok(r.activate_before) != net.schedule.activate_before(ask.ready_at)
+        || ask.slots_per_tick != net.schedule.slots_per_tick
+        || Ok(lease.finish_by) != net.schedule.finish_by(ask.ready_at, lease.ticks)
     {
         return Err("unexpected reservation route or schedule".into());
     }
@@ -330,10 +429,11 @@ pub(super) fn check_selection(r: &ReservationRequest) -> Result<(), String> {
 }
 
 pub(super) fn reserve(
+    net: &Deployment,
     socket: &Path,
     reservation: &ReservationRequest,
 ) -> Result<Acceptance, String> {
-    check_selection(reservation)?;
+    check_selection(net, reservation)?;
     let sig: Acceptance = if is_iroh(socket)? {
         // The typed client retries only interrupted reservation deliveries.
         super::rpc::reserve(socket, reservation)?
@@ -354,28 +454,34 @@ pub(super) fn reserve(
     };
     reservation
         .plan
-        .verify_reservations(&[reservation.reservation()], &[sig], SLOT)
+        .verify_reservations(&[reservation.reservation()], &[sig], net.now()?)
         .map_err(|e| e.to_string())?;
     Ok(sig)
 }
 
+/// The operator's acceptance of a reservation it already holds, signed again
+/// for a connecting buyer. The original hold checked the operator's clock.
+/// Here the reservation is rechecked from its own bytes, so a live lease can
+/// reconnect after its activation window has closed.
 pub(super) fn accepted(
+    net: &Deployment,
     reservation: &ReservationRequest,
     key: &ReceiptPqKey,
     price: u64,
     capacity: u32,
 ) -> Result<Acceptance, String> {
-    sign_reservation(reservation, key, price, capacity, None)
+    sign_reservation(net, reservation, key, price, capacity, None)
 }
 
 fn sign_reservation(
+    net: &Deployment,
     reservation: &ReservationRequest,
     key: &ReceiptPqKey,
     price: u64,
     capacity: u32,
     holds: Option<&mut super::capacity::Capacity>,
 ) -> Result<Acceptance, String> {
-    check_selection(reservation)?;
+    check_selection(net, reservation)?;
     if reservation.offer.offer.payee != super::escrow::worker_root()?
         || reservation.operator != key.pk_hash()
         || reservation.offer.offer.unit_price != price
@@ -386,11 +492,12 @@ fn sign_reservation(
     // hold verifies the original signed quote before persisting the slot.
     // Reuse its exact digest instead of repeating signature verification.
     let digest = if let Some(holds) = holds {
-        holds.hold(reservation)?
+        holds.hold(reservation, net.now()?)?
     } else {
+        let at = net.schedule.accepted_at(reservation.offer.offer.ready_at);
         reservation
             .plan
-            .reservation_digest(0, &reservation.reservation(), SLOT)
+            .reservation_digest(0, &reservation.reservation(), at)
             .map_err(|e| e.to_string())?
     };
     key.sign_message(&digest, RESERVATION_DOMAIN)
@@ -398,16 +505,18 @@ fn sign_reservation(
 }
 
 pub(super) fn hold_reply(
+    net: &Deployment,
     r: &ReservationRequest,
     key: &ReceiptPqKey,
     price: u64,
     capacity: u32,
     holds: &mut super::capacity::Capacity,
 ) -> Result<Acceptance, String> {
-    sign_reservation(r, key, price, capacity, Some(holds))
+    sign_reservation(net, r, key, price, capacity, Some(holds))
 }
 
 pub(super) fn bid_reply(
+    net: &Deployment,
     request: Request,
     key: &ReceiptPqKey,
     price: u64,
@@ -417,31 +526,40 @@ pub(super) fn bid_reply(
     if !holds.available() {
         return Err("provider busy".into());
     }
-    signed_quote(request, key, price, capacity)
+    signed_quote(net, request, key, price, capacity)
 }
 
 #[cfg(test)]
-fn quote(data: &[u8], key: &ReceiptPqKey, price: u64, capacity: u32) -> Result<Vec<u8>, String> {
+fn quote(
+    net: &Deployment,
+    data: &[u8],
+    key: &ReceiptPqKey,
+    price: u64,
+    capacity: u32,
+) -> Result<Vec<u8>, String> {
     let tender = Request::from_bytes(data).map_err(|e| e.to_string())?;
-    Ok(signed_quote(tender, key, price, capacity)?
+    Ok(signed_quote(net, tender, key, price, capacity)?
         .to_bytes()
         .to_vec())
 }
 
+/// The operator dates the offer at its own current slot.
 fn signed_quote(
+    net: &Deployment,
     request: Request,
     key: &ReceiptPqKey,
     price: u64,
     capacity: u32,
 ) -> Result<SignedOffer, String> {
-    check_tender(&request)?;
+    let now = net.now()?;
+    check_tender(net, &request, now)?;
     let offer = Offer {
         request,
         payee: super::escrow::worker_root()?,
         unit_price: price,
         capacity,
-        ready_at: SLOT,
-        slots_per_tick: 1,
+        ready_at: now,
+        slots_per_tick: net.schedule.slots_per_tick,
     };
     offer
         .sign(*key.pk(), |msg, ctx| key.sign_message(msg, ctx))
@@ -449,6 +567,7 @@ fn signed_quote(
 }
 
 pub(super) fn answer(
+    net: &Deployment,
     stream: &mut impl Write,
     tag: u8,
     data: &[u8],
@@ -460,11 +579,13 @@ pub(super) fn answer(
     let reply = match tag {
         BID => Request::from_bytes(data)
             .map_err(|e| e.to_string())
-            .and_then(|r| bid_reply(r, key, price, capacity, holds))
+            .and_then(|r| bid_reply(net, r, key, price, capacity, holds))
             .map(|offer| offer.to_bytes().to_vec()),
         RESERVE => ReservationRequest::from_bytes(data)
             .map_err(|e| e.to_string())
-            .and_then(|r| hold_reply(&r, key, price, capacity, holds).map(|sig| sig.to_vec())),
+            .and_then(|r| {
+                hold_reply(net, &r, key, price, capacity, holds).map(|sig| sig.to_vec())
+            }),
         _ => Err("busy or unknown market operation".into()),
     };
     match reply {
@@ -478,7 +599,22 @@ mod tests {
     use super::*;
     use dreggference_sdk::provider_market::Reservation;
     use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
+    use dreggference_node::chain::{
+        AccountInfoSummary, ChainClient, ChainError, ProgramAccount, TxReceipt,
+    };
+    use dreggference_node::worker_discovery::full_pass::queue::RETAINED_PER_SLOT as RETAINED;
+    use dreggference_sdk::{ed448_slash::node_id_pda, operator_bond_pda};
+    use dreggference_wire::{
+        ed448_slash::OperatorNodeIdentity, pool5::pool5_scope, protocol::OperatorBond,
+    };
+    use solana_address::Address;
     use std::{fs, os::unix::net::UnixListener, sync::mpsc, thread, time::Instant};
+
+    const SLOT: u64 = 20;
+    /// The built-in workshop network with its own manual clock at slot 20.
+    fn net() -> Deployment {
+        Deployment::workshop()
+    }
 
     #[test]
     fn pinned_bids_and_acceptance_across_actual_sockets() {
@@ -489,7 +625,7 @@ mod tests {
             model_plan: [8; 32],
             scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
             policy: super::super::policy_digest(),
-            asset: super::super::QUOTE,
+            asset: super::super::quote(),
             buyer: [44; 32],
             deadline: 500,
         };
@@ -518,7 +654,7 @@ mod tests {
                 let key = ReceiptPqKey::from_xi(&[30 + i as u8; 32]);
                 let state = tempfile::tempdir().unwrap();
                 let mut holds =
-                    super::super::capacity::Capacity::open(state.path(), key.pk_hash(), false)
+                    super::super::capacity::Capacity::open(state.path(), key.pk_hash(), false, net().schedule)
                         .unwrap();
                 tx.send(key.pk_hash()).unwrap();
                 let deadline = Instant::now() + Duration::from_secs(15);
@@ -540,7 +676,7 @@ mod tests {
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     let (tag, bytes) = recv(&mut stream, ReservationRequest::MAX_LEN).unwrap();
-                    answer(&mut stream, tag, &bytes, &key, price, capacity, &mut holds).unwrap();
+                    answer(&net(), &mut stream, tag, &bytes, &key, price, capacity, &mut holds).unwrap();
                 }
             }));
             let pin = rx.recv().unwrap();
@@ -553,7 +689,7 @@ mod tests {
             ));
         }
         fs::write(&directory, &roster).unwrap();
-        let (socket, plan, bid) = select(&directory, tender, policy).unwrap();
+        let (socket, plan, bid) = select(&net(), &directory, tender, policy).unwrap();
         assert_eq!(socket, tmp.path().join("op3"));
         assert_eq!(plan.reserved, 15);
         assert_eq!(plan.leases[0].key_hash, pins[3]);
@@ -581,9 +717,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(reserve(&tmp.path().join("op2"), &r).is_err());
-        let signature = reserve(&socket, &r).unwrap();
-        assert_eq!(reserve(&socket, &r).unwrap(), signature);
+        assert!(reserve(&net(), &tmp.path().join("op2"), &r).is_err());
+        let signature = reserve(&net(), &socket, &r).unwrap();
+        assert_eq!(reserve(&net(), &socket, &r).unwrap(), signature);
         let mut altered = r.clone();
         altered.leaf[0] ^= 1;
         assert!(plan
@@ -625,7 +761,7 @@ mod tests {
             model_plan: [9; 32],
             scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
             policy: super::super::policy_digest(),
-            asset: super::super::QUOTE,
+            asset: super::super::quote(),
             buyer: [42; 32],
             deadline: 500,
         };
@@ -648,9 +784,9 @@ mod tests {
             let (BID, body) = recv(&mut s, Request::LEN).unwrap() else {
                 panic!("expected bid")
             };
-            send(&mut s, BID, &quote(&body, &key, 3, 2).unwrap()).unwrap();
+            send(&mut s, BID, &quote(&net(), &body, &key, 3, 2).unwrap()).unwrap();
         });
-        let (chosen, _, _) = select(&roster, tender, policy).unwrap();
+        let (chosen, _, _) = select(&net(), &roster, tender, policy).unwrap();
         let _ = release.send(());
         assert!(guard.join().unwrap(), "buyer waited on a full listen queue");
         serve.join().unwrap();
@@ -683,7 +819,7 @@ mod tests {
             model_plan: [11; 32],
             scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
             policy: super::super::policy_digest(),
-            asset: super::super::QUOTE,
+            asset: super::super::quote(),
             buyer: [42; 32],
             deadline: 500,
         };
@@ -704,12 +840,12 @@ mod tests {
             };
             drop(primary);
             heard.recv_timeout(Duration::from_secs(2)).unwrap();
-            send(&mut s, BID, &quote(&bytes, &a, 1, 3).unwrap()).unwrap();
+            send(&mut s, BID, &quote(&net(), &bytes, &a, 1, 3).unwrap()).unwrap();
         });
         let two = thread::spawn(move || {
             let state = tempfile::tempdir().unwrap();
             let mut holds =
-                super::super::capacity::Capacity::open(state.path(), b.pk_hash(), false).unwrap();
+                super::super::capacity::Capacity::open(state.path(), b.pk_hash(), false, net().schedule).unwrap();
             let mut first_request = None;
             for expected in [BID, RESERVE, RESERVE] {
                 let (mut s, _) = fallback.accept().unwrap();
@@ -723,19 +859,19 @@ mod tests {
                     // Lose the reply after signing and committing the hold,
                     // then recover the listener's state from its durable file.
                     let r = ReservationRequest::from_bytes(&bytes).unwrap();
-                    sign_reservation(&r, &b, 3, 3, Some(&mut holds)).unwrap();
+                    sign_reservation(&net(), &r, &b, 3, 3, Some(&mut holds)).unwrap();
                     first_request = Some(bytes);
                     drop(holds);
-                    holds = super::super::capacity::Capacity::open(state.path(), b.pk_hash(), true)
+                    holds = super::super::capacity::Capacity::open(state.path(), b.pk_hash(), true, net().schedule)
                         .unwrap();
                     assert!(!holds.available());
                     continue;
                 }
-                answer(&mut s, tag, &bytes, &b, 3, 3, &mut holds).unwrap();
+                answer(&net(), &mut s, tag, &bytes, &b, 3, 3, &mut holds).unwrap();
             }
             assert!(!holds.available());
         });
-        let choices = ranked(&directory, request, policy).unwrap();
+        let choices = ranked(&net(), &directory, request, policy).unwrap();
         assert_eq!(
             choices
                 .iter()
@@ -769,7 +905,7 @@ mod tests {
                 },
             )
             .unwrap();
-            if reserve(&socket, &r).is_ok() {
+            if reserve(&net(), &socket, &r).is_ok() {
                 activated = Some(socket);
                 break;
             }
@@ -797,11 +933,11 @@ mod tests {
                 model_plan: [8; 32],
                 scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
                 policy: super::super::policy_digest(),
-                asset: super::super::QUOTE,
+                asset: super::super::quote(),
                 buyer: [id; 32],
                 deadline: 500,
             };
-            let bytes = quote(&tender.to_bytes(), &key, 3, 5).unwrap();
+            let bytes = quote(&net(), &tender.to_bytes(), &key, 3, 5).unwrap();
             let signed = SignedOffer::from_bytes(&bytes).unwrap();
             let pin = WorkerPin {
                 key_hash: key.pk_hash(),
@@ -834,10 +970,10 @@ mod tests {
                 },
             )
             .unwrap();
-            let signature = accepted(&r, &key, 3, 5).unwrap();
-            assert!(accepted(&r, &other, 3, 5).is_err());
-            assert!(accepted(&r, &key, 4, 5).is_err());
-            assert!(accepted(&r, &key, 3, 4).is_err());
+            let signature = accepted(&net(), &r, &key, 3, 5).unwrap();
+            assert!(accepted(&net(), &r, &other, 3, 5).is_err());
+            assert!(accepted(&net(), &r, &key, 4, 5).is_err());
+            assert!(accepted(&net(), &r, &key, 3, 4).is_err());
             if let Some(previous) = prior {
                 assert!(plan
                     .verify_reservations(&[r.reservation()], &[previous], SLOT)
@@ -845,7 +981,7 @@ mod tests {
             }
             let mut changed = tender;
             changed.policy[0] ^= 1;
-            assert!(quote(&changed.to_bytes(), &key, 3, 5).is_err());
+            assert!(quote(&net(), &changed.to_bytes(), &key, 3, 5).is_err());
             prior = Some(signature);
         }
     }
@@ -882,13 +1018,13 @@ mod tests {
     fn typed_bid_positions_and_acceptance_must_match_original_pins() -> super::super::Result<()> {
         let tmp = tempfile::tempdir()?;
         let key = ReceiptPqKey::from_xi(&[71; 32]);
-        let mut holds = super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false)?;
+        let mut holds = super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net().schedule)?;
         let tender = Request {
             id: [1; 32],
             model_plan: [2; 32],
             policy: super::super::policy_digest(),
             scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
-            asset: super::super::QUOTE,
+            asset: super::super::quote(),
             buyer: [42; 32],
             deadline: 500,
         };
@@ -899,7 +1035,7 @@ mod tests {
             incumbent: None,
             switch_cost: 0,
         };
-        let ask = bid_reply(tender, &key, 3, 2, &holds)?;
+        let ask = bid_reply(&net(), tender, &key, 3, 2, &holds)?;
         let payee = ask.offer.payee;
         let slots = vec![
             (
@@ -917,11 +1053,11 @@ mod tests {
                 },
             ),
         ];
-        assert!(rank_replies(slots.clone(), vec![Some(ask.clone())], tender, policy).is_err());
+        assert!(rank_replies(&net(), slots.clone(), vec![Some(ask.clone())], tender, policy).is_err());
         assert!(
-            rank_replies(slots.clone(), vec![Some(ask.clone()), None], tender, policy).is_err()
+            rank_replies(&net(), slots.clone(), vec![Some(ask.clone()), None], tender, policy).is_err()
         );
-        let ranked = rank_replies(slots, vec![None, Some(ask)], tender, policy)?;
+        let ranked = rank_replies(&net(), slots, vec![None, Some(ask)], tender, policy)?;
         let (chosen, plan, signed) = &ranked[0];
         assert_eq!(chosen, Path::new("second"));
         let terms =
@@ -941,9 +1077,9 @@ mod tests {
                 activate_before: 21,
             },
         )?;
-        let sig = hold_reply(&r, &key, 3, 2, &mut holds)?;
-        assert!(bid_reply(tender, &key, 3, 2, &holds).is_err());
-        assert_eq!(hold_reply(&r, &key, 3, 2, &mut holds)?, sig);
+        let sig = hold_reply(&net(), &r, &key, 3, 2, &mut holds)?;
+        assert!(bid_reply(&net(), tender, &key, 3, 2, &holds).is_err());
+        assert_eq!(hold_reply(&net(), &r, &key, 3, 2, &mut holds)?, sig);
         plan.verify_reservations(&[r.reservation()], &[sig], SLOT)?;
         Ok(())
     }
@@ -965,5 +1101,456 @@ mod tests {
             fs::write(&file, bad).unwrap();
             assert!(endpoints(&file).is_err());
         }
+    }
+
+    fn tender_for(net: &Deployment, id: u8, deadline: u64) -> Request {
+        Request {
+            id: [id; 32],
+            model_plan: [2; 32],
+            policy: super::super::policy_digest(),
+            scope: net.scope(),
+            asset: net.asset,
+            buyer: [42; 32],
+            deadline,
+        }
+    }
+
+    fn two_ticks() -> BuyerPolicy {
+        BuyerPolicy {
+            ticks: 2,
+            cap: 6,
+            max_price: 3,
+            incumbent: None,
+            switch_cost: 0,
+        }
+    }
+
+    fn reservation(
+        net: &Deployment,
+        plan: &Plan,
+        offer: &SignedOffer,
+        seed: u8,
+    ) -> ReservationRequest {
+        let tender = plan.request;
+        let terms = Pool5PayWordChannelTerms::open_from_seed(
+            &[seed; 32],
+            2,
+            3,
+            tender.deadline,
+            offer.offer.payee,
+            tender.buyer,
+        )
+        .unwrap();
+        let leaf = terms
+            .channel_note(tender.asset, 6, &[8; 32], [9; 24])
+            .commitment();
+        ReservationRequest::new(
+            plan,
+            0,
+            Reservation {
+                operator: offer.attestation.pk_hash(dreggference_wire::receipt::sha256),
+                offer,
+                terms,
+                leaf,
+                activate_before: net
+                    .schedule
+                    .activate_before(offer.offer.ready_at)
+                    .unwrap(),
+            },
+        )
+        .unwrap()
+    }
+
+    /// The control for the clock seam: on the workshop network every slot of
+    /// an offer, an award and a reservation is the value the fixed-slot code
+    /// wrote, so the signed bytes are the ones the local flows always signed.
+    #[test]
+    fn workshop_network_signs_the_slots_it_always_has() -> super::super::Result<()> {
+        let net = net();
+        let tmp = tempfile::tempdir()?;
+        let key = ReceiptPqKey::from_xi(&[72; 32]);
+        let mut holds =
+            super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net.schedule)?;
+        assert_eq!(net.schedule.deadline(net.now()?)?, 500);
+        let tender = tender_for(&net, 5, 500);
+        let ask = bid_reply(&net, tender, &key, 3, 2, &holds)?;
+        let fixed = Offer {
+            request: tender,
+            payee: super::super::escrow::worker_root()?,
+            unit_price: 3,
+            capacity: 2,
+            ready_at: 20,
+            slots_per_tick: 1,
+        };
+        assert_eq!(ask.offer, fixed);
+        // ML-DSA signing here is deterministic, so equal statements give equal bytes.
+        let resigned = fixed.sign(*key.pk(), |m, c| key.sign_message(m, c))?;
+        assert!(ask.to_bytes() == resigned.to_bytes());
+        let pin = WorkerPin {
+            key_hash: key.pk_hash(),
+            payee: fixed.payee,
+        };
+        let ranked = rank_replies(
+            &net,
+            vec![(PathBuf::from("only"), pin)],
+            vec![Some(ask)],
+            tender,
+            two_ticks(),
+        )?;
+        let (_, plan, signed) = &ranked[0];
+        assert_eq!(plan.leases[0].finish_by, 22);
+        let at_fixed_slot = Market::default().award(
+            &tender,
+            &two_ticks(),
+            &[pin],
+            std::slice::from_ref(signed),
+            20,
+        )?;
+        assert_eq!(plan, &at_fixed_slot);
+        let r = reservation(&net, plan, signed, 4);
+        assert_eq!(r.activate_before, 21);
+        let sig = hold_reply(&net, &r, &key, 3, 2, &mut holds)?;
+        let digest = plan.reservation_digest(0, &r.reservation(), 20)?;
+        assert!(Some(sig) == key.sign_message(&digest, RESERVATION_DOMAIN));
+        assert!(accepted(&net, &r, &key, 3, 2)? == sig);
+        Ok(())
+    }
+
+    /// Two parties of one network with separate clocks, an activation window
+    /// of eight slots and a stated skew of three.
+    #[test]
+    fn a_moving_clock_dates_offers_and_closes_their_windows() -> super::super::Result<()> {
+        let party = |slot: u64| -> super::super::Result<Deployment> {
+            let mut net = Deployment::workshop();
+            net.schedule = dreggference_node::market_network::Schedule {
+                activation_slots: 8,
+                slots_per_tick: 2,
+                horizon_slots: 400,
+                skew_slots: 3,
+            };
+            net.clock()?.tell(slot)?;
+            Ok(net)
+        };
+        let (buyer, operator) = (party(1_000)?, party(1_002)?);
+        let tmp = tempfile::tempdir()?;
+        let key = ReceiptPqKey::from_xi(&[73; 32]);
+        let open = |resume| {
+            super::super::capacity::Capacity::open(
+                tmp.path(),
+                key.pk_hash(),
+                resume,
+                operator.schedule,
+            )
+        };
+        let mut holds = open(false)?;
+        let tender = tender_for(&buyer, 6, buyer.schedule.deadline(buyer.now()?)?);
+        assert_eq!(tender.deadline, 1_400);
+        // A tender written for another horizon is not this network's.
+        assert!(bid_reply(&operator, tender_for(&buyer, 7, 1_500), &key, 3, 2, &holds).is_err());
+        let ask = bid_reply(&operator, tender, &key, 3, 2, &holds)?;
+        assert_eq!((ask.offer.ready_at, ask.offer.slots_per_tick), (1_002, 2));
+        let pin = WorkerPin {
+            key_hash: key.pk_hash(),
+            payee: ask.offer.payee,
+        };
+        let rank = |net: &Deployment| {
+            rank_replies(
+                net,
+                vec![(PathBuf::from("only"), pin)],
+                vec![Some(ask.clone())],
+                tender,
+                two_ticks(),
+            )
+        };
+        let ranked = rank(&buyer)?;
+        let (_, plan, signed) = &ranked[0];
+        // Service may begin as late as slot 1009 and takes two steps of two slots.
+        assert_eq!(plan.leases[0].finish_by, 1_013);
+        let r = reservation(&buyer, plan, signed, 4);
+        assert_eq!(r.activate_before, 1_010);
+        check_selection(&buyer, &r)?;
+        // The same offer read four slots later is outside the stated skew.
+        buyer.clock()?.tell(1_006)?;
+        assert!(rank(&buyer).is_err());
+        // A reservation for another window than the schedule derives is refused.
+        let mut shifted = r.clone();
+        shifted.activate_before += 1;
+        assert!(check_selection(&operator, &shifted).is_err());
+
+        // The operator holds capacity up to the last slot of the window.
+        operator.clock()?.tell(1_009)?;
+        let sig = hold_reply(&operator, &r, &key, 3, 2, &mut holds)?;
+        plan.verify_reservations(&[r.reservation()], &[sig], 1_009)?;
+        assert!(!holds.available());
+        // A second reservation that arrives when the window has closed is refused.
+        operator.clock()?.tell(1_010)?;
+        let late = reservation(&buyer, plan, signed, 5);
+        assert!(hold_reply(&operator, &late, &key, 3, 2, &mut holds).is_err());
+        // The first one was never activated in its window, so the clock
+        // released its hold. Its pair still refuses a replay.
+        assert!(holds.available());
+        assert_eq!(holds.remaining_jobs(), RETAINED - 1);
+        let observed = dreggference_node::paid_service::unix::funding_peer::Observation {
+            pin: [23; 32],
+            scope: tender.scope,
+            asset: tender.asset,
+            leaf: r.leaf,
+            index: 2,
+            nf: [33; 32],
+            amount: plan.reserved,
+        };
+        assert!(holds.activate_funded(&r, observed, 1_010).is_err());
+        // A held or active reservation is still recognised from its own bytes.
+        assert!(accepted(&operator, &r, &key, 3, 2)? == sig);
+        // At the tender deadline the channel can never be admitted again.
+        // The pair is dropped and its place in the replay bound is free.
+        drop(holds);
+        let mut holds = open(true)?;
+        assert!(!holds.expire(1_399)?);
+        assert!(holds.expire(1_400)?);
+        assert_eq!(holds.remaining_jobs(), RETAINED);
+        Ok(())
+    }
+
+    /// An activated lease keeps its capacity through reconnects after the
+    /// activation window and gives it back when the channel expires.
+    #[test]
+    fn an_active_lease_outlives_its_window_and_ends_at_expiry() -> super::super::Result<()> {
+        let mut net = Deployment::workshop();
+        net.schedule.activation_slots = 4;
+        net.schedule.horizon_slots = 100;
+        let tmp = tempfile::tempdir()?;
+        let key = ReceiptPqKey::from_xi(&[74; 32]);
+        let mut holds =
+            super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false, net.schedule)?;
+        let tender = tender_for(&net, 8, 120);
+        let ask = bid_reply(&net, tender, &key, 3, 2, &holds)?;
+        let pin = WorkerPin {
+            key_hash: key.pk_hash(),
+            payee: ask.offer.payee,
+        };
+        let ranked = rank_replies(
+            &net,
+            vec![(PathBuf::from("only"), pin)],
+            vec![Some(ask)],
+            tender,
+            two_ticks(),
+        )?;
+        let (_, plan, signed) = &ranked[0];
+        let r = reservation(&net, plan, signed, 4);
+        assert_eq!(r.activate_before, 24);
+        hold_reply(&net, &r, &key, 3, 2, &mut holds)?;
+        let observed = dreggference_node::paid_service::unix::funding_peer::Observation {
+            pin: [23; 32],
+            scope: tender.scope,
+            asset: tender.asset,
+            leaf: r.leaf,
+            index: 2,
+            nf: [33; 32],
+            amount: plan.reserved,
+        };
+        holds.activate_funded(&r, observed, 23)?;
+        // A reconnect of the same lease long after the window.
+        assert!(!holds.expire(90)?);
+        holds.activate_funded(&r, observed, 90)?;
+        assert!(!holds.available());
+        assert!(holds.expire(120)?);
+        assert!(holds.available());
+        assert_eq!(holds.remaining_jobs(), RETAINED);
+        Ok(())
+    }
+
+    /// A `ChainClient` over a fixed set of accounts, as the registry reads them.
+    struct Registry {
+        program: Address,
+        accounts: Vec<(Address, Vec<u8>)>,
+    }
+
+    impl Registry {
+        fn enroll(&mut self, seed: u8, key_hash: [u8; 32], verified: u8, bond: u64) {
+            let operator = Address::new_from_array([seed; 32]);
+            let identity = OperatorNodeIdentity {
+                operator: [seed; 32],
+                operator_id: [seed; 32],
+                ed448_pk: [1; 57],
+                x448_pk: [2; 56],
+                pq_root: [3; 32],
+                verified,
+                bump: 0,
+                mldsa44_pk_hash: key_hash,
+                prev_operator_id: [0; 32],
+                prev_ed448_pk: [0; 57],
+                prev_pq_root: [0; 32],
+                prev_mldsa44_pk_hash: [0; 32],
+                rotated_at_slot: 0,
+                prev_valid_until_slot: 0,
+                generation: 0,
+            };
+            let mut data = vec![0; OperatorNodeIdentity::LEN];
+            identity.pack(&mut data).unwrap();
+            self.accounts
+                .push((node_id_pda(&self.program, &operator).0, data));
+            let bond = OperatorBond {
+                operator: [seed; 32],
+                vault: [4; 32],
+                bonded_amount: bond,
+                unbonding_amount: 0,
+                unbond_requested_slot: 0,
+                unbond_ready_slot: 0,
+                withdraw_locked_until_slot: 0,
+                epochs_clean: 0,
+                reputation_weight: 0,
+                slashed_count: 0,
+                active_challenges: 0,
+                active_disputes: 0,
+                total_slashed: 0,
+                auto_compound: 0,
+                active: 1,
+                bump: 0,
+                vault_bump: 0,
+                last_clean_epoch: 0,
+            };
+            let mut data = vec![0; OperatorBond::LEN];
+            bond.pack(&mut data).unwrap();
+            self.accounts
+                .push((operator_bond_pda(&self.program, &operator).0, data));
+        }
+    }
+
+    impl ChainClient for Registry {
+        fn get_slot(&self) -> Result<u64, ChainError> {
+            Ok(0)
+        }
+        fn get_account_info(&self, _: &Address) -> Result<Option<AccountInfoSummary>, ChainError> {
+            unreachable!("not read")
+        }
+        fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
+            Ok(self
+                .accounts
+                .iter()
+                .find(|(at, _)| at == address)
+                .map(|(_, data)| data.clone()))
+        }
+        fn get_account_owner(&self, _: &Address) -> Result<Option<Address>, ChainError> {
+            unreachable!("not read")
+        }
+        fn get_lamports(&self, _: &Address) -> Result<u64, ChainError> {
+            unreachable!("not read")
+        }
+        fn get_program_accounts(
+            &self,
+            program: &Address,
+            discriminator: &[u8; 8],
+        ) -> Result<Vec<ProgramAccount>, ChainError> {
+            Ok(self
+                .accounts
+                .iter()
+                .filter(|(_, data)| program == &self.program && data.starts_with(discriminator))
+                .map(|(address, data)| ProgramAccount {
+                    address: *address,
+                    data: data.clone(),
+                    lamports: 1,
+                })
+                .collect())
+        }
+        fn send_and_confirm(
+            &mut self,
+            _: &[solana_instruction::Instruction],
+            _: &dyn solana_signer::Signer,
+            _: &[&dyn solana_signer::Signer],
+        ) -> Result<TxReceipt, ChainError> {
+            unreachable!("nothing is sent")
+        }
+        fn request_airdrop(&mut self, _: &Address, _: u64) -> Result<String, ChainError> {
+            unreachable!("nothing is sent")
+        }
+    }
+
+    #[test]
+    fn registry_roster_keeps_only_hinted_operators_the_chain_admits() -> super::super::Result<()> {
+        let mut chain = Registry {
+            program: Address::new_from_array([7; 32]),
+            accounts: Vec::new(),
+        };
+        let key = |seed: u8| ReceiptPqKey::from_xi(&[seed; 32]).pk_hash();
+        chain.enroll(1, key(81), 1, 5_000);
+        chain.enroll(2, key(82), 1, 10);
+        chain.enroll(3, key(83), 0, 5_000);
+        let tmp = tempfile::tempdir()?;
+        let hints = tmp.path().join("hints");
+        let payee = bs58::encode([9; 32]).into_string();
+        let line = |name: &str, seed: u8| {
+            format!("{name} {} {payee}\n", bs58::encode(key(seed)).into_string())
+        };
+        fs::write(
+            &hints,
+            [
+                line("bonded", 81),
+                line("thin", 82),
+                line("unverified", 83),
+                line("absent", 84),
+            ]
+            .concat(),
+        )?;
+        let admitted = |min_bond| {
+            let operators = registered_operators(&chain, &chain.program, min_bond)
+                .map_err(|e| e.to_string())?;
+            registered(endpoints(&hints)?, &operators)
+        };
+        let names = |roster: Vec<(PathBuf, WorkerPin)>| {
+            roster
+                .into_iter()
+                .map(|(endpoint, pin)| {
+                    assert_eq!(pin.payee, [9; 32]);
+                    endpoint.to_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        // An operator with no registry record, an unverified identity and a
+        // bond below the network's minimum are all left out.
+        assert_eq!(names(admitted(1_000)?), ["bonded"]);
+        assert_eq!(names(admitted(1)?), ["bonded", "thin"]);
+        assert!(admitted(5_001).is_err());
+        // The hint's payee has no authority. An offer signed by the registered
+        // key is taken only when it names the entry's payee itself.
+        let net = net();
+        let operator = ReceiptPqKey::from_xi(&[81; 32]);
+        let tender = tender_for(&net, 9, 500);
+        let offer = signed_quote(&net, tender, &operator, 3, 2)?;
+        let hinted = WorkerPin {
+            key_hash: operator.pk_hash(),
+            payee: [9; 32],
+        };
+        assert_ne!(offer.offer.payee, hinted.payee);
+        let rank = |pin| {
+            rank_replies(
+                &net,
+                vec![(PathBuf::from("bonded"), pin)],
+                vec![Some(offer.clone())],
+                tender,
+                two_ticks(),
+            )
+        };
+        assert!(rank(hinted).is_err());
+        assert!(rank(WorkerPin {
+            payee: offer.offer.payee,
+            ..hinted
+        })
+        .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_described_roster_is_not_replaced_from_the_command_line() -> super::super::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("directory");
+        fs::write(&file, format!("one {}\n", bs58::encode([1; 32]).into_string()))?;
+        let mut net = net();
+        assert_eq!(roster(&net, &file)?.len(), 1);
+        net.roster = Roster::Trusted(Some(file.clone()));
+        assert_eq!(roster(&net, &file)?.len(), 1);
+        assert_eq!(roster(&net, Path::new("-"))?.len(), 1);
+        assert!(roster(&net, &tmp.path().join("another")).is_err());
+        Ok(())
     }
 }

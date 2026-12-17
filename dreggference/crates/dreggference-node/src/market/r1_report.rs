@@ -1,13 +1,13 @@
 //! Economic receipt for an existing managed R1 order. The private host orders
 //! verified appends. This reader checks their effects and the buyer's notes,
 //! without replaying inference or treating the receipt as a spending permit.
-use super::{close::read, codec, escrow, Bill, LeaseUsage, LocalMarket, Result, QUOTE};
+use super::{close::read, codec, escrow, Bill, LeaseUsage, LocalMarket, Result, quote};
 use dreggference_node::paid_service::{r1_group, SHA256};
 use dreggference_sdk::dreggfi_router::{
     ChainShieldedPool as Pool, DreggFiClientWallet, PayWordStatus,
 };
 use dreggference_wire::{
-    pool5::{pool5_nullifier, pool5_scope},
+    pool5::pool5_nullifier,
     pool5_payword::{Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier},
     receipt::sha256,
 };
@@ -114,7 +114,7 @@ fn check_idle(dir: &Path, before: &Pool, after: &Pool, expected: Pin) -> Result<
     if after.tree().len() != before.tree().len() + 1
         || after.leaf_commitment(before.tree().len().into()) != Some(expected)
         || after.spent_nullifier_count() != before.spent_nullifier_count() + 1
-        || after.vault_balance(&QUOTE) != before.vault_balance(&QUOTE)
+        || after.vault_balance(&quote()) != before.vault_balance(&quote())
     {
         return Err("expected an idle R1 refund".into());
     }
@@ -192,9 +192,14 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         if !buyer.join("opening").symlink_metadata()?.is_file() {
             return Err("missing R1 buyer opening".into());
         }
-        let (o, terms) = codec::read_opening(&buyer, capacity, 2, 500)?;
+        let (o, terms) = codec::read_opening(
+            &buyer,
+            capacity,
+            2,
+            dreggference_node::paid_service::r1::PILOT_EXPIRY,
+        )?;
         let reserve = terms.registered_amount().map_err(|_| "bad R1 terms")?;
-        let channel = terms.channel_note(QUOTE, reserve, &o.secret, o.salt);
+        let channel = terms.channel_note(quote(), reserve, &o.secret, o.salt);
         let leaf = channel.commitment();
         let index = u64::from(o.index);
         let nf = pool5_nullifier(&terms.channel_key(&o.secret), &leaf, index, &o.scope);
@@ -207,10 +212,10 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             || pin[..32] != funded
             || pin[32..64] != nf
             || market.predecessor(funded)? != prior
-            || before.vault_balance(&QUOTE) != vault
+            || before.vault_balance(&quote()) != vault
             || before.current_root() != o.root
             || before.pool_scope() != o.scope
-            || o.scope != pool5_scope(&[1; 32], &[2; 32], &[3; 32])
+            || o.scope != super::net().scope()
             || before.tree().len() != o.first
             || o.index.checked_add(3) != Some(o.first)
             || before.live_payword_leaf(&terms, &channel, index, &o.secret) != Some(leaf)
@@ -224,7 +229,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         let after = market.snapshot(terminal)?;
         let (worker, ticks, paid, refund) = if idle {
             r1_group::require_retirement(&buyer, leaf, funded)?;
-            let expected = terms.payer_refund_note(QUOTE, reserve, o.salt).commitment();
+            let expected = terms.payer_refund_note(quote(), reserve, o.salt).commitment();
             check_idle(&dir, &before, &after, expected)?;
             (43, 0, 0, reserve)
         } else {
@@ -239,7 +244,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             if retaining {
                 after.retained_claim_since(&before, nf, row.refund != 0)?;
             } else {
-                after.payout_effect_since(&before, funded, nf, QUOTE, row.earned)?;
+                after.payout_effect_since(&before, funded, nf, quote(), row.earned)?;
             }
             (worker, ticks, row.earned, row.refund)
         };
@@ -274,7 +279,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
             return Err("missing R1 buyer change".into());
         };
         if note.leaf_idx != index + 1
-            || note.note.asset_id != QUOTE
+            || note.note.asset_id != quote()
             || note.note.amount.checked_add(reserve) != Some(change)
             || head.is_nullifier_spent(&note.nullifier) != (primary && split)
         {
@@ -284,7 +289,7 @@ pub(crate) fn inspect(order: &Path) -> Result<Report> {
         change = note.note.amount;
         refunds += refund;
         groups += ticks;
-        vault = after.vault_balance(&QUOTE);
+        vault = after.vault_balance(&quote());
         prior = Some(terminal);
         quotes.push((worker, paid));
         leases.push(LeaseUsage { terms, paid });

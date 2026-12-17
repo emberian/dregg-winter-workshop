@@ -4,7 +4,7 @@
 use super::{
     access, codec,
     rpc_client::{Failure, PeerWorker},
-    LiveLease, ReservationRequest, Result, SessionChallenge, QUOTE,
+    LiveLease, ReservationRequest, Result, SessionChallenge, quote,
 };
 use dreggference_node::paid_service::{
     market_rpc::{self as rpc, MarketProtocol},
@@ -72,8 +72,8 @@ fn opening(
         .map_err(|_| "invalid reservation amount")?;
     if t != r.terms
         || o.scope != r.plan.request.scope
-        || r.plan.request.asset != QUOTE
-        || t.channel_note(QUOTE, amount, &o.secret, o.salt)
+        || r.plan.request.asset != quote()
+        || t.channel_note(quote(), amount, &o.secret, o.salt)
             .commitment()
             != r.leaf
     {
@@ -109,14 +109,9 @@ pub(super) fn start(
         return Err("invalid prompt length".into());
     }
     let remote = socket.to_str().ok_or("invalid endpoint name")?;
-    let endpoint_addr = peer::parse(remote)?;
-    let dest = endpoint_addr
-        .ip_addrs()
-        .next()
-        .copied()
-        .ok_or("missing operator address")?;
+    let source = peer::source(&peer::parse(remote)?);
     let runtime = peer::runtime()?;
-    let endpoint = runtime.block_on(peer::bind(peer::local_addr(dest)?, None, rpc::ALPN))?;
+    let endpoint = runtime.block_on(peer::bind(source, None, rpc::ALPN))?;
     let result: Result<_> = runtime.block_on(async {
         let connection = peer::connect_with(
             &endpoint,
@@ -139,8 +134,10 @@ pub(super) fn start(
         .await?;
         verify_operator(reservation, peer::binding(&connection)?, &identity)?;
         let activation = receive(client.rpc(opening(dir, reservation, &challenge)?)).await?;
-        let session = challenge.verify(&SessionResponse::from_bytes(&activation.signature)?, 20)?;
-        session.check_lease(lease, reservation.plan.request.model_plan, 20)?;
+        // The operator's funding check can take seconds. Read the clock again.
+        let now = super::net().now()?;
+        let session = challenge.verify(&SessionResponse::from_bytes(&activation.signature)?, now)?;
+        session.check_lease(lease, reservation.plan.request.model_plan, now)?;
         let proof = access::answer(dir, reservation, session.digest(), &activation.nonce)?;
         receive(client.rpc(rpc::Begin { proof })).await?;
         receive(client.rpc(rpc::Prompt {

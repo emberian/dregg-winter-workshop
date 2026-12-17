@@ -4,7 +4,7 @@
 use super::{
     codec,
     funding_peer::{self, Observation},
-    LiveLease, ReservationRequest, Result, QUOTE,
+    net, quote, LiveLease, ReservationRequest, Result,
 };
 use dreggference_sdk::dreggfi_router::{ledger::MAX_LEDGER_BYTES, ChainShieldedPool};
 use dreggference_wire::pool5::pool5_nullifier;
@@ -24,9 +24,9 @@ pub(super) fn inspect(
         .map_err(|_| "invalid reservation")?;
     let scope = r.plan.request.scope;
     let leaf = terms
-        .channel_note(QUOTE, amount, &secret, salt)
+        .channel_note(quote(), amount, &secret, salt)
         .commitment();
-    if r.plan.request.asset != QUOTE || leaf != r.leaf {
+    if r.plan.request.asset != quote() || leaf != r.leaf {
         return Err("opening differs from reservation".into());
     }
     let nf = pool5_nullifier(&terms.channel_key(&secret), &leaf, index, &scope);
@@ -34,7 +34,7 @@ pub(super) fn inspect(
         pin,
         index,
         scope,
-        asset: QUOTE,
+        asset: quote(),
         amount,
         leaf,
         nf,
@@ -73,8 +73,21 @@ pub(super) fn local(
     }
     let obs = inspect(r, pin, o.index.into(), o.secret, o.salt)?;
     super::check_head(pin, &pool, obs.index, terms, o.secret, o.salt)?;
+    // The operator reads its clock after the ledger. A buyer within the
+    // stated skew may name a slightly earlier slot for the same lease.
+    let now = net().fresh()?;
+    if now >= terms.expiry_slot {
+        return Err("lease expired before activation".into());
+    }
     let lease = LiveLease::admit_local(
-        &pool, o.scope, QUOTE, obs.index, terms, o.secret, o.salt, 20,
+        &pool,
+        o.scope,
+        quote(),
+        obs.index,
+        terms,
+        o.secret,
+        o.salt,
+        net().schedule.earliest(now),
     )?;
     Ok((lease, obs, o.secret, o.salt))
 }
@@ -84,6 +97,6 @@ pub(super) fn remote(
     a: &dreggference_node::paid_service::market_rpc::Activate,
 ) -> Result<(LiveLease, Observation)> {
     let obs = inspect(r, a.pin, a.index, a.secret, a.salt)?;
-    let lease = funding_peer::admit(peer, &obs, r.terms, a.secret, a.salt)?;
+    let lease = funding_peer::admit(net(), peer, &obs, r.terms, a.secret, a.salt)?;
     Ok((lease, obs))
 }

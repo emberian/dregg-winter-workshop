@@ -29,20 +29,20 @@ pub(super) fn order(
     let salt = [44; 24];
     // Use the real local ledger deposit and admission checks; the socket
     // peer cannot manufacture funding by naming an opening.
-    let note = terms.channel_note(QUOTE, 6, &secret, salt);
+    let note = terms.channel_note(quote(), 6, &secret, salt);
     let leaf = note.commitment();
     let (index, _) = pool.deposit_note(note).unwrap();
     let lease =
-        LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20).unwrap();
+        LiveLease::admit_local(&pool, scope, quote(), index.into(), terms, secret, salt, 20).unwrap();
     let server_lease =
-        LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20).unwrap();
+        LiveLease::admit_local(&pool, scope, quote(), index.into(), terms, secret, salt, 20).unwrap();
     let key = ReceiptPqKey::from_xi(&[61; 32]);
     let request = Request {
         id: access::create(dir).unwrap(),
         model_plan: [46; 32],
         policy: [47; 32],
         scope,
-        asset: QUOTE,
+        asset: quote(),
         buyer,
         deadline: 500,
     };

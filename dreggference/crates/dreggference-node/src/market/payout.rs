@@ -16,7 +16,7 @@ pub(super) enum HostMode {
 
 use super::{
     close, funding_peer::Observation, operator_claim, payout_apply, payout_rpc, policy_digest,
-    LocalMarket, ReceiptPqKey, ReservationRequest, Result, QUOTE,
+    LocalMarket, ReceiptPqKey, ReservationRequest, Result, quote,
 };
 use dreggference_node::paid_service::r1;
 use dreggference_sdk::dreggfi_router::{
@@ -191,7 +191,7 @@ pub(super) fn register(
 ) -> Result<()> {
     buyer.verify().map_err(|_| "invalid buyer descriptor")?;
     if q.leaf != r.leaf
-        || q.asset != QUOTE
+        || q.asset != quote()
         || q.scope != r.plan.request.scope
         || q.amount != r.terms.registered_amount().map_err(|_| "invalid reserve")?
         || buyer.owner_root != r.terms.payer_refund_owner_root
@@ -359,7 +359,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) 
         index: g.index,
         reservation,
         channel: g.nf,
-        asset: QUOTE,
+        asset: quote(),
         reserved: amount,
         due: earned,
         ticks: tick,
@@ -370,7 +370,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) 
         } else {
             pool.check_payout_room(earned < amount)?;
         }
-        if pool.vault_balance(&QUOTE) < earned {
+        if pool.vault_balance(&quote()) < earned {
             return Err("insufficient payout reserves".into());
         }
     }
@@ -482,7 +482,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) 
             }
             let candidate = pool.clone();
             drop(host);
-            let candidate = payout_apply::claim_only(candidate, g.nf, earned, claim)?;
+            let candidate = payout_apply::claim_only(candidate, g.nf, earned, r.terms.expiry_slot, claim)?;
             let mut host = LocalMarket::open(root)?;
             if host.pin() != Some(head) {
                 return reply(Reply::Moved);
@@ -531,7 +531,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) 
             let candidate = pool.clone();
             drop(host);
             let (candidate, verified_pin) =
-                payout_apply::apply(candidate, g.nf, due, claim, spend)?;
+                payout_apply::apply(candidate, g.nf, due, r.terms.expiry_slot, claim, spend)?;
             let terminal = verified_pin;
             let mut host = LocalMarket::open(root)?;
             if host.pin() != Some(head) {
@@ -539,7 +539,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], mode: HostMode) 
             }
             let receipt = if compact {
                 let prior = host.pool().ok_or("missing payout predecessor")?;
-                let effect = candidate.payout_effect_since(prior, base, g.nf, QUOTE, due)?;
+                let effect = candidate.payout_effect_since(prior, base, g.nf, quote(), due)?;
                 if expected != effect {
                     return Err("operator and host disagree on transition".into());
                 }

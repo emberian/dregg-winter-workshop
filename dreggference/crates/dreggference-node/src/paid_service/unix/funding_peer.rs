@@ -1,8 +1,11 @@
 //! Read-only observations from a separately pinned D12 host. A remote
 //! operator derives leaf, amount and nullifier from the actual opening.
 //! Only public inputs reach the observer. Its signature attests local
-//! ordered history, subject to the host's clock and rollback assumptions.
+//! ordered history at the slot of the host's network clock, which travels in
+//! the signed report. An operator accepts a report only within the stated skew
+//! of its own clock. The host's rollback assumptions are unchanged.
 use crate::paid_service::peer;
+use crate::market_network::{self, Deployment, MarketClock};
 use crate::{paid_service::LiveLease, receipt_pq::ReceiptPqKey};
 use dreggference_sdk::dreggfi_router::{draw_os_bytes, local_market::LocalMarket};
 use dreggference_wire::{
@@ -33,7 +36,6 @@ const DOMAIN: &[u8] = b"dreggference/funding-observation/v1";
 const ABANDONED: &[u8] = b"dreggference/funding-abandoned/v1";
 const ALPN: &[u8] = b"/dreggference/funding/1";
 const TIMEOUT: Duration = Duration::from_secs(15);
-const SLOT: u64 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observation {
@@ -165,6 +167,8 @@ struct Inspect {
 struct Report {
     head: Option<Word>,
     value: bool,
+    /// The host's network slot, read after the ledger it describes.
+    slot: u64,
     public_key: Vec<u8>,
     signature: Vec<u8>,
 }
@@ -176,9 +180,14 @@ enum FundingProtocol {
     Inspect(Inspect),
 }
 
-fn statement(request: &Inspect, head: Option<Word>, value: bool) -> Result<(&'static [u8], Word)> {
+fn statement(
+    request: &Inspect,
+    head: Option<Word>,
+    value: bool,
+    slot: u64,
+) -> Result<(&'static [u8], Word)> {
     let flag = [u8::from(value)];
-    let slot = SLOT.to_le_bytes();
+    let slot = slot.to_le_bytes();
     Ok(match request.query {
         Question::Spent(q) => (
             DOMAIN,
@@ -212,7 +221,12 @@ fn statement(request: &Inspect, head: Option<Word>, value: bool) -> Result<(&'st
     })
 }
 
-fn answer(root: &Path, key: &ReceiptPqKey, request: &Inspect) -> Result<Report> {
+fn answer(
+    root: &Path,
+    key: &ReceiptPqKey,
+    request: &Inspect,
+    clock: &MarketClock,
+) -> Result<Report> {
     if request.nonce == [0; 32] {
         return Err("missing funding nonce".into());
     }
@@ -224,20 +238,24 @@ fn answer(root: &Path, key: &ReceiptPqKey, request: &Inspect) -> Result<Report> 
         }
         Question::Abandoned(leaf) => abandonment(root, leaf)?,
     };
-    let (domain, digest) = statement(request, head, value)?;
+    // Read the clock after the ledger: the head is at least this old.
+    let slot = clock.now();
+    let (domain, digest) = statement(request, head, value, slot)?;
     let signature = key
         .sign_message(&digest, domain)
         .ok_or("cannot sign funding observation")?;
     Ok(Report {
         head,
         value,
+        slot,
         public_key: key.pk().to_vec(),
         signature: signature.to_vec(),
     })
 }
 
-fn verify(pk_hash: Word, request: &Inspect, report: &Report) -> Result<bool> {
-    let (domain, digest) = statement(request, report.head, report.value)?;
+/// The answer and the host slot it was signed at.
+fn verify(pk_hash: Word, request: &Inspect, report: &Report) -> Result<(bool, u64)> {
+    let (domain, digest) = statement(request, report.head, report.value, report.slot)?;
     if report.public_key.len() != MLDSA44_PK_LEN
         || report.signature.len() != MLDSA44_SIG_LEN
         || sha256(&[&report.public_key]) != pk_hash
@@ -245,12 +263,13 @@ fn verify(pk_hash: Word, request: &Inspect, report: &Report) -> Result<bool> {
     {
         return Err("funding response differs from pinned signer or challenge".into());
     }
-    Ok(report.value)
+    Ok((report.value, report.slot))
 }
 
 struct Observer {
     root: Arc<PathBuf>,
     key: Arc<ReceiptPqKey>,
+    net: &'static Deployment,
     permits: Arc<tokio::sync::Semaphore>,
 }
 impl std::fmt::Debug for Observer {
@@ -267,11 +286,12 @@ impl ProtocolHandler for Observer {
         };
         let root = self.root.clone();
         let key = self.key.clone();
+        let net = self.net;
         let permit = self.permits.clone().try_acquire_owned().ok();
         let reply = if let Some(permit) = permit {
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                answer(&root, &key, &inner).ok()
+                answer(&root, &key, &inner, net.clock().ok()?).ok()
             })
             .await
             .ok()
@@ -287,7 +307,7 @@ impl ProtocolHandler for Observer {
     }
 }
 
-fn descriptor(file: &Path) -> Result<(String, SocketAddr, Word)> {
+fn descriptor(file: &Path) -> Result<(String, Word)> {
     let mut data = String::new();
     File::open(file)?.take(513).read_to_string(&mut data)?;
     if data.len() > 512 {
@@ -297,24 +317,19 @@ fn descriptor(file: &Path) -> Result<(String, SocketAddr, Word)> {
         .trim_end()
         .split_once(' ')
         .ok_or("missing funding pin")?;
-    let parsed = peer::parse(remote)?;
-    let addr = parsed
-        .ip_addrs()
-        .next()
-        .copied()
-        .ok_or("missing funding address")?;
+    peer::parse(remote)?;
     let key: Word = bs58::decode(pin)
         .into_vec()?
         .try_into()
         .map_err(|_| "invalid funding key hash")?;
-    if addr.port() == 0 || key == [0; 32] {
+    if key == [0; 32] {
         return Err("invalid funding descriptor".into());
     }
-    Ok((remote.to_owned(), addr, key))
+    Ok((remote.to_owned(), key))
 }
 
-async fn exchange(remote: &str, addr: SocketAddr, pk_hash: Word, query: Question) -> Result<bool> {
-    let endpoint = peer::bind(peer::local_addr(addr)?, None, ALPN).await?;
+async fn exchange(remote: &str, pk_hash: Word, query: Question) -> Result<(bool, u64)> {
+    let endpoint = peer::bind(peer::source(&peer::parse(remote)?), None, ALPN).await?;
     let conn = peer::connect(&endpoint, remote, ALPN).await?;
     let client = Client::<FundingProtocol>::boxed(conn);
     let request = Inspect {
@@ -331,25 +346,31 @@ async fn exchange(remote: &str, addr: SocketAddr, pk_hash: Word, query: Question
     )
 }
 
-fn query(file: &Path, q: Question) -> Result<bool> {
-    let (remote, addr, pin) = descriptor(file)?;
+fn query(file: &Path, q: Question) -> Result<(bool, u64)> {
+    let (remote, pin) = descriptor(file)?;
     let rt = peer::runtime()?;
-    rt.block_on(async { tokio::time::timeout(TIMEOUT, exchange(&remote, addr, pin, q)).await? })
+    // A relayed query first joins a relay, then crosses it.
+    let budget = if peer::reach()?.relayed() {
+        3 * TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    rt.block_on(async { tokio::time::timeout(budget, exchange(&remote, pin, q)).await? })
 }
 
 /// Use an independently provisioned descriptor and an observation retained
 /// at admission. True indicates that this exact nullifier is spent.
 pub fn observe(peer: &Path, observation: &Observation) -> std::result::Result<bool, String> {
-    ask(peer, Question::Spent(*observation))
+    ask(peer, Question::Spent(*observation)).map(|(spent, _)| spent)
 }
 
 /// An unactivated reservation can clear after authoritative proof of
 /// abandonment before funding, or of consumption after funding.
 pub fn abandoned(peer: &Path, leaf: Word) -> std::result::Result<bool, String> {
-    ask(peer, Question::Abandoned(leaf))
+    ask(peer, Question::Abandoned(leaf)).map(|(released, _)| released)
 }
 
-fn ask(peer: &Path, question: Question) -> std::result::Result<bool, String> {
+fn ask(peer: &Path, question: Question) -> std::result::Result<(bool, u64), String> {
     let read = || query(peer, question).map_err(|e| e.to_string());
     if tokio::runtime::Handle::try_current().is_ok() {
         std::thread::scope(|s| {
@@ -363,8 +384,12 @@ fn ask(peer: &Path, question: Question) -> std::result::Result<bool, String> {
 }
 
 /// Admit only an observation bound to the privately reconstructed opening.
-/// The signed fixture slot is fixed at 20. Reobserve on every reconnection.
+/// The host signs its network slot with the head. The operator reads its own
+/// clock after the answer arrives and requires the two to agree within the
+/// stated skew and to precede the channel expiry. The lease is observed at the
+/// earliest slot either clock allows. Reobserve on every reconnection.
 pub fn admit(
+    net: &Deployment,
     peer: &Path,
     obs: &Observation,
     terms: Terms,
@@ -382,10 +407,16 @@ pub fn admit(
             if (leaf, nf, amount) != (obs.leaf, obs.nf, obs.amount) {
                 return Err("ledger query differs from funded opening".into());
             }
-            if observe(peer, obs)? {
+            let (spent, slot) = ask(peer, Question::Spent(*obs))?;
+            if spent {
                 return Err("channel already spent".into());
             }
-            Ok(SLOT)
+            let now = net.fresh()?;
+            net.schedule.peer_slot(now, slot)?;
+            if slot.max(now) >= terms.expiry_slot {
+                return Err("lease expired at the funding host".into());
+            }
+            Ok(net.schedule.earliest(slot.min(now)))
         },
     )
     .map(|(lease, _)| lease)
@@ -428,8 +459,10 @@ fn listen(args: &[String]) -> Result<()> {
     let [_, addr, state] = args else {
         return Err("usage: --funding-peer IP:PORT PRIVATE_STATE_DIR".into());
     };
-    let root =
-        PathBuf::from(std::env::var_os("DREGG_MARKET_ROOT").ok_or("missing DREGG_MARKET_ROOT")?);
+    let net = market_network::current()?;
+    let root = net.ledger_root().ok_or("missing DREGG_MARKET_ROOT")?;
+    // Open the clock before serving: a chain clock checks its cluster here.
+    net.clock()?;
     let state = Path::new(state);
     let mut addr: SocketAddr = addr.parse()?;
 
@@ -446,11 +479,12 @@ fn listen(args: &[String]) -> Result<()> {
     let transport_key = load_seed(state, "endpoint.key")?;
     let provider = state.join("provider");
     let expected = if provider.try_exists()? {
-        let (remote, prior, pin) = descriptor(&provider)?;
-        if addr.ip() != prior.ip() || (addr.port() != 0 && addr != prior) || key.pk_hash() != pin {
-            return Err("funding endpoint or key differs from retained authority".into());
+        let (remote, pin) = descriptor(&provider)?;
+        let differs = || "funding endpoint or key differs from retained authority";
+        if key.pk_hash() != pin {
+            return Err(differs().into());
         }
-        addr = prior;
+        addr = peer::rebind(&remote, addr).map_err(|_| differs())?;
         Some(remote)
     } else {
         None
@@ -463,6 +497,7 @@ fn listen(args: &[String]) -> Result<()> {
         let service = Observer {
             root: Arc::new(root),
             key: Arc::new(key),
+            net,
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
         };
         let _router = Router::builder(endpoint).accept(ALPN, service).spawn();
@@ -494,20 +529,26 @@ mod tests {
             nonce: [21; 32],
             query: Question::Abandoned(leaf),
         };
-        assert!(answer(root, &key, &request).is_err());
+        let clock = MarketClock::manual(20);
+        assert!(answer(root, &key, &request, &clock).is_err());
         assert!(!root.join("market-head").exists());
         drop(LocalMarket::open(root)?);
-        let check =
-            || -> Result<bool> { verify(key.pk_hash(), &request, &answer(root, &key, &request)?) };
+        let check = || -> Result<bool> {
+            Ok(verify(key.pk_hash(), &request, &answer(root, &key, &request, &clock)?)?.0)
+        };
         assert!(!check()?);
         let guard =
             File::create_new(root.join(format!("funding-{}", bs58::encode(leaf).into_string())))?;
         guard.try_lock()?;
         assert!(!check()?);
         drop(guard);
-        let mut fresh = answer(root, &key, &request)?;
+        let mut fresh = answer(root, &key, &request, &clock)?;
         assert!(fresh.head.is_none());
-        assert!(verify(key.pk_hash(), &request, &fresh)?);
+        assert_eq!(verify(key.pk_hash(), &request, &fresh)?, (true, 20));
+        // The slot is part of the signed statement, not an annotation beside it.
+        fresh.slot = 21;
+        assert!(verify(key.pk_hash(), &request, &fresh).is_err());
+        fresh.slot = 20;
         assert!(verify(
             key.pk_hash(),
             &Inspect {
@@ -564,6 +605,14 @@ mod tests {
             nf,
             amount,
         };
+        // The host and the operator each read their own clock of one network.
+        let network = || -> &'static Deployment {
+            let mut net = Deployment::workshop();
+            net.schedule.activation_slots = 8;
+            net.schedule.skew_slots = 4;
+            Box::leak(Box::new(net))
+        };
+        let (host, operator) = (network(), network());
         // A separate runtime uses the same public descriptor and typed
         // RPC as a process with no access to the ledger.
         let rt = peer::runtime()?;
@@ -578,6 +627,7 @@ mod tests {
             let service = Observer {
                 root: Arc::new(dir.to_path_buf()),
                 key: Arc::new(ReceiptPqKey::from_xi(&*load_seed(dir, "funding.key")?)),
+                net: host,
                 permits: Arc::new(tokio::sync::Semaphore::new(2)),
             };
             Ok::<_, Box<dyn std::error::Error>>(Router::builder(ep).accept(ALPN, service).spawn())
@@ -597,24 +647,32 @@ mod tests {
         fs::write(&observed, bincode::serialize(&q)?)?;
         assert!(!abandoned(&peer_file, leaf)?);
 
-        assert!(admit(&peer_file, &q, terms, secret, salt).is_ok());
-        assert!(admit(
-            &peer_file,
-            &Observation { nf: [7; 32], ..q },
-            terms,
-            secret,
-            salt
-        )
-        .is_err());
+        let admitted = |q: &Observation| admit(operator, &peer_file, q, terms, secret, salt);
+        let observed_at = |q: &Observation| admitted(q).map(|lease| lease.reservation_binding().4);
+        // Both clocks at 20: the lease counts as observed from 16, the
+        // earliest slot a buyer within the stated skew of four can name.
+        assert_eq!(observed_at(&q)?, 16);
+        assert!(admitted(&Observation { nf: [7; 32], ..q }).is_err());
+        // The host's slot travels with the head. Within the stated skew the
+        // lease is observed at the earliest slot either clock allows.
+        host.clock()?.tell(27)?;
+        assert!(admitted(&q).is_err(), "host seven slots ahead of the operator");
+        operator.clock()?.tell(24)?;
+        assert_eq!(observed_at(&q)?, 20);
+        operator.clock()?.tell(32)?;
+        assert!(admitted(&q).is_err(), "operator five slots ahead of the host");
+        host.clock()?.tell(30)?;
+        assert_eq!(observed_at(&q)?, 26);
         let request = |nonce: u8, q: &Observation| Inspect {
             nonce: [nonce; 32],
             query: Question::Spent(*q),
         };
         let before = request(1, &q);
-        let reply = answer(dir, &key, &before)?;
-        assert!(!verify(key.pk_hash(), &before, &reply)?);
+        let clock = host.clock()?;
+        let reply = answer(dir, &key, &before, clock)?;
+        assert_eq!(verify(key.pk_hash(), &before, &reply)?, (false, 30));
         assert!(verify([3; 32], &before, &reply).is_err());
-        let mut changed = answer(dir, &key, &before)?;
+        let mut changed = answer(dir, &key, &before, clock)?;
         changed.value = true;
         assert!(verify(key.pk_hash(), &before, &changed).is_err());
         assert!(verify(key.pk_hash(), &request(2, &q), &reply).is_err());
@@ -644,7 +702,7 @@ mod tests {
                 ..q
             },
         ] {
-            assert!(answer(dir, &key, &request(1, &bad)).is_err());
+            assert!(answer(dir, &key, &request(1, &bad), clock).is_err());
         }
         // The committed public history is the input to this reader test.
         // The observer never synthesizes, accepts or verifies a spend proof.
@@ -665,8 +723,8 @@ mod tests {
         .unwrap();
         let spent = LocalMarket::open(dir)?.commit(pool)?;
         let next = request(2, &q);
-        let reply = answer(dir, &restored, &next)?;
-        assert!(verify(key.pk_hash(), &next, &reply)?);
+        let reply = answer(dir, &restored, &next, clock)?;
+        assert!(verify(key.pk_hash(), &next, &reply)?.0);
         assert_eq!(reply.head, Some(spent));
         assert!(observe(&peer_file, &q)?);
         assert!(abandoned(&peer_file, leaf)?);
@@ -678,14 +736,14 @@ mod tests {
             })?,
         )?;
         assert!(abandoned(&peer_file, leaf).is_err());
-        assert!(admit(&peer_file, &q, terms, secret, salt).is_err());
+        assert!(admitted(&q).is_err());
         rt.block_on(router.shutdown()).map_err(|e| e.to_string())?;
         assert!(status(dir, &Observation { pin: spent, ..q }).is_err());
         Ok(())
     }
 
     #[test]
-    fn private_descriptor_and_address_boundaries() -> Result<()> {
+    fn descriptor_keeps_its_route_across_a_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let key = ReceiptPqKey::from_xi(&*load_seed(dir.path(), "funding.key")?);
         let line = format!(
@@ -694,11 +752,13 @@ mod tests {
             bs58::encode(key.pk_hash()).into_string()
         );
         save(dir.path(), "provider", line.as_bytes())?;
-        let (_, address, identity) = descriptor(&dir.path().join("provider"))?;
-        assert_eq!(address, "127.0.0.1:4321".parse::<SocketAddr>()?);
+        let (route, identity) = descriptor(&dir.path().join("provider"))?;
         assert_eq!(identity, key.pk_hash());
-        for addr in ["0.0.0.0:0", "[::]:0", "203.0.113.1:443"] {
-            assert!(peer::local_addr(addr.parse()?).is_err());
+        let retained = "127.0.0.1:4321".parse::<SocketAddr>()?;
+        assert_eq!(peer::rebind(&route, "127.0.0.1:0".parse()?)?, retained);
+        assert_eq!(peer::rebind(&route, retained)?, retained);
+        for moved in ["127.0.0.1:4322", "10.0.0.1:4321", "10.0.0.1:0"] {
+            assert!(peer::rebind(&route, moved.parse()?).is_err());
         }
         Ok(())
     }

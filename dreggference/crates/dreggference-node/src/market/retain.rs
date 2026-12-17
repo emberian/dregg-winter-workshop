@@ -3,7 +3,7 @@
 //! after a restart. No withdrawal packet or plaintext opening crosses RPC.
 use super::{
     close, compact::Receipt, decode, ensure, operator_claim::Payment, LocalMarket, Reply, Result,
-    RetainTerms, Word, QUOTE,
+    RetainTerms, Word, quote,
 };
 use dreggference_node::paid_service::compact::RetainedNote;
 use dreggference_sdk::dreggfi_router::local_market::RETAIN_CONTEXT;
@@ -87,7 +87,7 @@ impl Authorization<'_> {
             index,
             reservation,
             channel: nf,
-            asset: QUOTE,
+            asset: quote(),
             reserved: self.paid.reserved()?,
             due: self.paid.check_host(index, nf, reservation)?,
             ticks: self.expected,

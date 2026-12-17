@@ -160,6 +160,10 @@ fn dispatch(
     first: Call,
     remaining: usize,
 ) -> super::Result<bool> {
+    let net = p.net;
+    let clock = net.clock()?;
+    // Holds and replay pairs whose window has closed free their place first.
+    p.holds.expire(clock.now())?;
     let identify = match first {
         Call::Quote(m) => {
             let reply = (|| -> super::Result<_> {
@@ -172,7 +176,7 @@ fn dispatch(
                     p.holds.check_jobs(remaining)?;
                 }
                 Ok(
-                    directory::bid_reply(request, &p.key, p.price, p.capacity, &p.holds)?
+                    directory::bid_reply(net, request, &p.key, p.price, p.capacity, &p.holds)?
                         .to_bytes()
                         .to_vec(),
                 )
@@ -191,7 +195,10 @@ fn dispatch(
                 if r.plan.request.model_plan != p.plan {
                     return Err("unsupported plan".into());
                 }
-                Ok(directory::hold_reply(&r, &p.key, p.price, p.capacity, &mut p.holds)?.to_vec())
+                Ok(
+                    directory::hold_reply(net, &r, &p.key, p.price, p.capacity, &mut p.holds)?
+                        .to_vec(),
+                )
             })();
             respond!(
                 rt,
@@ -210,7 +217,7 @@ fn dispatch(
         if r.plan.request.model_plan != p.plan {
             return Err("unsupported model plan".into());
         }
-        let acceptance = directory::accepted(&r, &p.key, p.price, p.capacity)?;
+        let acceptance = directory::accepted(net, &r, &p.key, p.price, p.capacity)?;
         let domain = b"dreggference/operator-opening/v1";
         let statement = sha256(&[domain, &peer::binding(conn)?, &body]);
         let sig = p
@@ -233,7 +240,14 @@ fn dispatch(
     let a = m.inner;
     let admitted = (|| -> super::Result<_> {
         let (lease, obs) = funding::remote(&p.ledger, &r, &a)?;
-        let challenge = SessionChallenge::from_wire(&a.challenge, &r, &acceptance, &lease, 20, 20)?;
+        let challenge = SessionChallenge::receive(
+            &a.challenge,
+            &r,
+            &acceptance,
+            &lease,
+            &net.schedule,
+            clock.now(),
+        )?;
         let signature = challenge.answer(&p.key)?.to_bytes().to_vec();
         let nonce = draw_os_bytes().map_err(|_| "operator entropy unavailable")?;
         Ok((lease, obs, challenge, signature, nonce))
@@ -251,7 +265,7 @@ fn dispatch(
     };
     let authorization = access::verify(&r, challenge.digest(), &nonce, &m.inner.proof)
         .map_err(|_| "buyer authorization refused".to_string())
-        .and_then(|_| p.holds.activate_funded(&r, obs));
+        .and_then(|_| p.holds.activate_funded(&r, obs, clock.now()));
     respond!(rt, m.tx, authorization);
     let Call::Prompt(m) = next(rt, conn, 15)? else {
         return Err("expected prompt".into());
@@ -309,6 +323,7 @@ fn dispatch(
         &r,
         &acceptance,
         &lease,
+        net,
         &mut p.holds,
         &mut p.drop_once,
         &mut p.drop_payment,
@@ -324,17 +339,29 @@ fn paid(
     r: &ReservationRequest,
     acceptance: &Acceptance,
     lease: &LiveLease,
+    net: &dreggference_node::market_network::Deployment,
     holds: &mut super::capacity::Capacity,
     drop_response: &mut bool,
     drop_payment: &mut bool,
 ) -> super::Result<bool> {
     let mut authenticated = false;
+    let clock = net.clock()?;
     loop {
         let msg = next(rt, conn, 180)?;
+        // Each request is served at the operator's clock as it reads now.
+        // The buyer names the slot, which must lie within the stated skew.
+        let now = clock.now();
         match msg {
             Call::Authenticate(m) => {
                 let answer =
-                    SessionChallenge::from_wire(&m.inner.challenge, r, acceptance, lease, 20, 20)
+                    SessionChallenge::receive(
+                        &m.inner.challenge,
+                        r,
+                        acceptance,
+                        lease,
+                        &net.schedule,
+                        now,
+                    )
                         .and_then(|challenge| worker.authenticate_session(&challenge))
                         .map(|response| response.to_bytes().to_vec());
                 respond!(rt, m.tx, answer);
@@ -342,21 +369,20 @@ fn paid(
             }
             _ if !authenticated => return Err("session required".into()),
             Call::Offer(m) => {
-                let answer = if m.inner.slot == 20 {
-                    worker.offer(20).map(|v| v.0)
-                } else {
-                    Err("wrong slot".into())
-                };
+                let answer = net
+                    .schedule
+                    .peer_slot(now, m.inner.slot)
+                    .and_then(|slot| worker.offer(slot))
+                    .map(|v| v.0);
                 respond!(rt, m.tx, answer);
             }
             Call::Prove(m) => {
                 let tx = m.tx;
                 let start = Instant::now();
-                let result = if m.inner.slot == 20 {
-                    worker.respond(m.inner.nonce, 20)
-                } else {
-                    Err("wrong slot".into())
-                };
+                let result = net
+                    .schedule
+                    .peer_slot(now, m.inner.slot)
+                    .and_then(|slot| worker.respond(m.inner.nonce, slot));
                 let bytes = match result.and_then(|data| {
                     if (1..=super::rpc_client::MAX_PROOF).contains(&data.len()) {
                         Ok(data)

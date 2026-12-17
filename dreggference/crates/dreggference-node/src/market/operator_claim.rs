@@ -1,7 +1,7 @@
 //! The operator can prove directly from its retained channel and paid worker,
 //! or separately export a signed cumulative payment to the funded host.
 //! Both parties retain the expected tick separately to detect stale prefixes.
-use super::{close, codec, escrow, LiveLease, ReservationRequest, Result, WorkerPin, QUOTE};
+use super::{close, codec, escrow, LiveLease, ReservationRequest, Result, WorkerPin, quote};
 use dreggference_node::{
     bonsai_engine::meter::{WorkerJournal, WorkerMeter},
     receipt_pq::ReceiptPqKey,
@@ -27,10 +27,6 @@ mod encrypted;
 pub(super) use encrypted::{encrypted_job, recover_encrypted};
 
 type Word = [u8; 32];
-// The ordered workshop host settles positive claims at slot 450 before
-// the registered expiry at 500. Neither is a remote clock observation.
-const CLAIM_SLOT: u64 = 450;
-const CLAIM_EXPIRY: u64 = 500;
 const LEAF_LIMIT: u32 = 1 << (2 * POOL5_QUAD_DEPTH);
 const OPEN: &str = "claim.opening";
 const MAGIC: &[u8; 8] = b"DRGEPAY1";
@@ -236,8 +232,8 @@ impl Payment {
             }
         }
         if index >= LEAF_LIMIT
-            || r.plan.request.asset != QUOTE
-            || t.expiry_slot != CLAIM_EXPIRY
+            || r.plan.request.asset != quote()
+            || t.expiry_slot != r.plan.request.deadline
             || escrow::descriptor(*self.wallet()?)?.owner_root != t.payee_owner_root
         {
             return Err("wrong local worker or settlement channel".into());
@@ -258,6 +254,10 @@ impl Payment {
 impl Payment {
     pub(super) fn key(&self) -> &ReceiptPqKey {
         &self.key
+    }
+    /// Channel expiry of the operator's own retained reservation.
+    pub(super) fn expiry(&self) -> u64 {
+        self.request.terms.expiry_slot
     }
     pub(super) fn reserved(&self) -> Result<u64> {
         self.request
@@ -349,12 +349,12 @@ pub(super) fn prove(
     LiveLease::admit_local(
         pool,
         paid.request.plan.request.scope,
-        QUOTE,
+        quote(),
         u64::from(index),
         paid.request.terms,
         *paid.secret,
         *paid.salt,
-        CLAIM_SLOT,
+        super::net().fresh()?,
     )?;
     let (_, pin) = pool.export_ledger()?;
     let (path, root) = pool
@@ -414,12 +414,14 @@ pub(super) fn prove_compact(
         .registered_amount()
         .map_err(|_| "invalid reserved amount")?;
     let leaf = terms
-        .channel_note(QUOTE, amount, &paid.secret, *paid.salt)
+        .channel_note(quote(), amount, &paid.secret, *paid.salt)
         .commitment();
+    // A positive claim settles only before the channel expires. Read the
+    // network slot now: the expiry is the one in the signed terms.
     if pin == [0; 32]
         || scope == [0; 32]
         || leaf != paid.request.leaf
-        || terms.expiry_slot <= CLAIM_SLOT
+        || terms.expiry_slot <= super::net().fresh()?
         || due == 0
         || due > amount
     {
@@ -434,13 +436,12 @@ pub(super) fn prove_compact(
     authority[32..64].copy_from_slice(&nf);
     authority[64..].copy_from_slice(&due.to_le_bytes());
     let id = sha256(&[
-        b"dreggference/operator/claim/v2",
+        b"dreggference/operator/claim/v3",
         &authority,
         &scope,
         &root,
         &index.to_le_bytes(),
         &first.to_le_bytes(),
-        &CLAIM_SLOT.to_le_bytes(),
         &paid.reservation,
         &paid.frame.to_wire_bytes(),
         &buyer.dir_id,
@@ -530,10 +531,10 @@ mod tests {
         use dreggference_wire::pool5::SparsePool5Tree;
         let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
         let terms =
-            *ShieldedPayWordPayer::new([1; 32], [2; 32], 3, 2, CLAIM_EXPIRY, [3; 32], [4; 32])
+            *ShieldedPayWordPayer::new([1; 32], [2; 32], 3, 2, 500, [3; 32], [4; 32])
                 .map_err(|e| format!("{e:?}"))?
                 .terms();
-        let leaf = terms.channel_note(QUOTE, 6, &[5; 32], [6; 24]).commitment();
+        let leaf = terms.channel_note(quote(), 6, &[5; 32], [6; 24]).commitment();
         tree.insert([7; 32]).unwrap();
         let (index, old) = tree.insert(leaf).unwrap();
         tree.insert([8; 32]).unwrap();

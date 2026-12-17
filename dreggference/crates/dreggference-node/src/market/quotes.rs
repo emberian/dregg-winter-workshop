@@ -1,15 +1,13 @@
 //! Quote before creating an order. A quote never asks for a hold, opens a
 //! channel or sends a prompt. A purchase always asks for fresh signatures.
 use super::{
-    close, directory, escrow, policy_digest, workshop, BuyerPolicy, Request, Result, QUOTE,
+    close, directory, escrow, net, policy_digest, quote, workshop, BuyerPolicy, Request, Result,
 };
 use dreggference_sdk::{
     provider_market::{Plan, SignedOffer},
     service_bill::JSON_INTEGER_MAX,
 };
-use dreggference_wire::{
-    pool5::pool5_scope, pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS, receipt::sha256,
-};
+use dreggference_wire::{pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS, receipt::sha256};
 use std::path::{Path, PathBuf};
 
 pub(super) fn policy(ticks: u32, max_price: u64, budget: u64) -> Result<BuyerPolicy> {
@@ -32,15 +30,23 @@ pub(super) fn policy(ticks: u32, max_price: u64, budget: u64) -> Result<BuyerPol
     })
 }
 
-pub(super) fn request(id: [u8; 32], model_plan: [u8; 32], buyer: [u8; 32]) -> Request {
+/// The tender of this network for a job. `deadline` is the slot the buyer
+/// chose when it wrote the order. A reopened order passes the value retained
+/// in its signed terms and never a new clock reading.
+pub(super) fn request(
+    id: [u8; 32],
+    model_plan: [u8; 32],
+    buyer: [u8; 32],
+    deadline: u64,
+) -> Request {
     Request {
         id,
         model_plan,
         policy: policy_digest(),
-        scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
-        asset: QUOTE,
+        scope: net().scope(),
+        asset: quote(),
         buyer,
-        deadline: 500,
+        deadline,
     }
 }
 
@@ -66,7 +72,7 @@ pub(super) fn discover(
     policy: BuyerPolicy,
 ) -> Result<Vec<(PathBuf, Plan, SignedOffer)>> {
     let pinned = operator_pin()?;
-    let mut ranked = directory::ranked_for(directory, tender, policy, pinned)?;
+    let mut ranked = directory::ranked_for(net(), directory, tender, policy, pinned)?;
     ranked.retain(|(_, plan, _)| {
         let lease = plan.leases[0];
         escrow::worker_descriptor(lease.payee).is_ok()
@@ -86,8 +92,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     let tender = request(
         dreggference_sdk::dreggfi_router::draw_os_bytes()
             .map_err(|_| "quote entropy unavailable")?,
-        workshop::BONSAI_PLAN,
+        super::registration()?.plan,
         escrow::buyer_root()?,
+        net().schedule.deadline(net().now()?)?,
     );
     let bids = discover(Path::new(&args[4]), tender, policy)?;
     let mut bytes = workshop::header(&policy);

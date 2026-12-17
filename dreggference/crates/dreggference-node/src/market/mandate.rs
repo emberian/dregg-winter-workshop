@@ -78,7 +78,13 @@ fn domain(
     Ok(sha256(&[
         b"dreggference/market/mandate/v1",
         &debit::book_id()?,
-        &quotes::request(tender, workshop::BONSAI_PLAN, request.buyer).to_bytes(),
+        &quotes::request(
+            tender,
+            super::registration()?.plan,
+            request.buyer,
+            request.expiry_slot,
+        )
+        .to_bytes(),
         &bincode::serialize(&(
             &request.prompt,
             request.temperature_q16,
@@ -102,7 +108,7 @@ impl Pending {
     ) -> Result<Self> {
         let routes = if let Some(path) = roster {
             let selected = quotes::operator_pin()?;
-            directory::endpoints(path)?
+            directory::roster(super::net(), path)?
                 .into_iter()
                 .filter(|(_, pin)| selected.is_none_or(|id| id == pin.key_hash))
                 .map(|(path, pin)| route(Some(&path), pin.key_hash, pin.payee))
@@ -143,12 +149,18 @@ impl Pending {
         r: &ReservationRequest,
         socket: Option<&Path>,
     ) -> Result<u64> {
-        directory::check_selection(r)?;
+        directory::check_selection(super::net(), r)?;
         let policy = quotes::policy(request.max_ticks, self.mandate.max_price, request.budget)?;
         r.plan.check_budget(&policy)?;
         let amount = request.reservation()?;
         let tender = r.plan.request;
-        if tender != quotes::request(tender.id, workshop::BONSAI_PLAN, request.buyer)
+        if tender
+            != quotes::request(
+                tender.id,
+                super::registration()?.plan,
+                request.buyer,
+                request.expiry_slot,
+            )
             || !self
                 .mandate
                 .routes
@@ -190,7 +202,7 @@ impl Pending {
             || approval.asset != request.asset
             || approval.terms != r.terms
             || approval.amount != request.reservation()?
-            || approval.model != dreggference_node::paid_service::REGISTERED
+            || approval.model != super::registration()?.commitment
         {
             return Err("buyer approval does not describe selected reservation".into());
         }
@@ -219,8 +231,14 @@ impl Pending {
         saved: Option<(Vec<u8>, Vec<u8>, Word)>,
     ) -> Result<(Admission, u64)> {
         let amount = self.check(request, r, socket)?;
-        r.plan
-            .verify_reservations(&[r.reservation()], &[*accepted], 20)?;
+        // The acceptance is rechecked from the reservation's own bytes: this
+        // also runs when an order is reopened after its activation window.
+        let schedule = super::net().schedule;
+        r.plan.verify_reservations(
+            &[r.reservation()],
+            &[*accepted],
+            schedule.accepted_at(r.offer.offer.ready_at),
+        )?;
         if recovered != workshop::EXPECTED_PROCEEDS {
             return Err("unexpected recovered quote".into());
         }
@@ -268,6 +286,8 @@ impl Pending {
         if !matches!(mode, anchor::Mode::Recover(_)) {
             close::retain(dir, "reserve.bin", &bytes)?;
         }
+        // The order's authority starts at the slot the tender was written,
+        // which a reopened order recovers from its signed expiry.
         let (portal, constraint, funding) = anchor::dispatch(
             &mut self.home,
             &self.agent,
@@ -275,6 +295,7 @@ impl Pending {
             winner,
             &root,
             mode,
+            schedule.tender_slot(request.expiry_slot)?,
         )?;
         Ok((
             Admission {
