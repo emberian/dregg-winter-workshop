@@ -13,6 +13,7 @@ members = [
     "crates/dsig-ring-switch",
     "crates/dsig-vulkan",
     "crates/dsig-calltree",
+    "crates/lean-c-link",
     "crates/dsig-certs",
     "crates/dsig-realcrypto",
     "crates/dsig-satkat",

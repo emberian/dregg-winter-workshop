@@ -67,7 +67,7 @@ pub fn encode(
     if !(1..=MAX_RECEIPT_BYTES).contains(&receipt.len()) {
         return Err(ReceiptError::Malformed);
     }
-    if action.kind != ActionKind::Webhook || !(1..1 << 24).contains(&action.amount) {
+    if action.kind != ActionKind::Webhook || action.amount == 0 || !crate::public::cap_ok(action.amount) {
         return Err(ReceiptError::ActionMismatch);
     }
     let mut bytes = Vec::with_capacity(HEADER_BYTES + receipt.len());
@@ -90,7 +90,7 @@ pub fn verify(bytes: &[u8]) -> Result<VerifiedCallTree, ReceiptError> {
     let (head, receipt) = bytes.split_at(HEADER_BYTES);
     let form = head[8..58].try_into().unwrap();
     let amount = u64::from_le_bytes(head[122..130].try_into().unwrap());
-    if !(1..1 << 24).contains(&amount) {
+    if amount == 0 || !crate::public::cap_ok(amount) {
         return Err(ReceiptError::ActionMismatch);
     }
     let action = PublicAction {

@@ -28,10 +28,8 @@ impl CallTreeSpec {
         if TrustedPins::lean_emitted(pins.policy_manifest) != pins {
             return Err(ContinuationError::SpecMismatch("calltree descriptor pins"));
         }
-        if [&action.charge, &action.recipient].iter().any(|id| {
-            !(1..=MAX_ID_LEN).contains(&id.len())
-                || !id.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        }) || action.amount >= 1 << 24
+        if ![&action.charge, &action.recipient].iter().all(|id| dsig_calltree::public::valid_id(id))
+            || !dsig_calltree::public::cap_ok(action.amount)
         {
             return Err(ContinuationError::SpecMismatch("calltree action"));
         }

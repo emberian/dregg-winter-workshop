@@ -2256,6 +2256,7 @@ dependencies = [
  "dsig-agg",
  "dsig-field",
  "dsig-piop",
+ "lean-c-link",
 ]
 
 [[package]]
@@ -4109,6 +4110,10 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 dependencies = [
  "spin 0.9.9",
 ]
+
+[[package]]
+name = "lean-c-link"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

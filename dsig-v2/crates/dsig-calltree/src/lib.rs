@@ -52,6 +52,7 @@ pub mod json;
 pub mod net;
 pub mod notice;
 pub mod policy;
+pub mod public;
 pub mod receipt;
 pub mod scenario;
 pub mod synth;
