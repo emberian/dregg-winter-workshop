@@ -150,16 +150,33 @@ def levelMcaGen (lv : Nat → Option (Nat × Nat × Nat))
 def levelMca (w r f c m bigD i : Nat) : Nat :=
   levelMcaGen (fun j => level w r f c (j + 1)) (fun n d a => levelBound n d a m bigD) i
 
+/-- `mcaSum` with its level function and bound abstracted, sharing `mcaSum`'s matcher (so it is
+public, like `mcaSum`). When the kernel compares two terms that match on `level w r f c (i + 1)`
+and are not identical, it unfolds the matchers and reduces that discriminant, running `level`'s
+`Nat` arithmetic with the literal `2 ^ agreementBits` on open terms (over two minutes and 12 GB
+for `mcaSum_eq_foldl_mcaStepGen`). Through this definition `mcaSum` unfolds to an identical term,
+and `mcaStepGen` is compared with `L` abstract. -/
+def mcaSumGen (L : Nat → Option (Nat × Nat × Nat))
+    (B : Nat → Nat → Nat → Nat → Nat → Option Nat) (m bigD k : Nat) : Option Nat :=
+  (List.range k).foldl (fun acc i => match acc, L (i + 1) with
+      | some s, some (n, d, a) => (B n d a m bigD).map (s + ·)
+      | _, _ => none) (some 0)
+
+theorem mcaSum_eq_gen (w r f c m bigD : Nat) :
+    mcaSum w r f c m bigD = mcaSumGen (level w r f c) levelBound m bigD (w - f) := rfl
+
+theorem mcaSumGen_eq (L : Nat → Option (Nat × Nat × Nat))
+    (B : Nat → Nat → Nat → Nat → Nat → Option Nat) (m bigD k : Nat) :
+    mcaSumGen L B m bigD k =
+      (List.range k).foldl (mcaStepGen (fun j => L (j + 1)) (fun n d a => B n d a m bigD))
+        (some 0) := rfl
+
 theorem mcaSum_eq_foldl_mcaStepGen (w r f c m bigD : Nat) :
     mcaSum w r f c m bigD =
       (List.range (w - f)).foldl
         (mcaStepGen (fun j => level w r f c (j + 1))
-          (fun n d a => levelBound n d a m bigD)) (some 0) := by
-  unfold mcaSum
-  refine congrArg (fun fn => (List.range (w - f)).foldl fn (some 0)) ?_
-  funext acc i
-  unfold mcaStepGen
-  dsimp only
+          (fun n d a => levelBound n d a m bigD)) (some 0) :=
+  (mcaSum_eq_gen w r f c m bigD).trans (mcaSumGen_eq (level w r f c) levelBound m bigD (w - f))
 
 theorem level_eq_some_iff {w r f c j n d a : Nat} :
     level w r f c j = some (n, d, a) ↔
